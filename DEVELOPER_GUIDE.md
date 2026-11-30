@@ -12,15 +12,17 @@ This is the entry point to the repository. It covers:
 
 It is a map: it summarises, then links to the detailed records rather than repeating them.
 
-> **State as of 2026-11-16** — the commit that follows `b467166`: firmware image 1.11, the Pi
-> serial link and firmware updates from the Pi, the Phase 7 camera handshake, and Phases 6–8
-> on board 1. [`CHANGELOG.md`](CHANGELOG.md) lists every change since `b467166`. The guide was
-> first written for commit `a8e08b3` (2026-10-09), with the changes listed in
+> **State as of 2026-11-16 (firmware baseline) / 2026-11-30 (Pi 5 integration)** — firmware baseline
+> after `b467166` (see [`CHANGELOG.md`](CHANGELOG.md) for images `1.11` → `1.23` and the
+> 2026-11-30 Board v4 PiTrac RPi 5 integration under [`Software/pitrac-rpi5/`](Software/pitrac-rpi5/README.md)).
+> The guide was first written for commit `a8e08b3` (2026-10-09), with the changes listed in
 > [Appendix D](#appendix-d-changes-made-alongside-this-guide).
 >
 > **Live status** is always [`Hardware/firmware/PROGRESS.md`](Hardware/firmware/PROGRESS.md)
-> §0 and the top block of §10. When this guide disagrees with that file, with `board.h` or with
-> the netlist, **they win** ([§1.4](#14-sources-of-truth)).
+> §0 and the top block of §10 for firmware/boards, and
+> [`Software/pitrac-rpi5/CAPABILITY_MATRIX.md`](Software/pitrac-rpi5/CAPABILITY_MATRIX.md)
+> for the Pi 5 Board v4 integration gate. When this guide disagrees with those files, with
+> `board.h`, or with the netlist, **they win** ([§1.4](#14-sources-of-truth)).
 
 ## Contents
 
@@ -241,13 +243,22 @@ PiTrac_V2/
 │
 └── Software/
     ├── README.md
-    └── camera-comparison/           Pi 5 Mira220 vs IMX296 raw NIR capture, preview, conversion (§11)
-        ├── scripts/                 bash: install-mira220.sh, configure-cameras.sh, record-dual.sh, ...
-        ├── preview/                 Python focus-preview server (+ tests)
-        ├── web/                     browser UI for the preview (+ node tests, *.test.mjs)
-        ├── conversion/              Python: raw -> MP4 viewing copies, beam composites (+ tests)
-        ├── tests/                   bash tests for the installer and writer
-        └── versions.env             pinned driver commit, kernel and validation state (data, never sourced)
+    ├── camera-comparison/           Pi 5 Mira220 vs IMX296 raw NIR capture, preview, conversion (§11.1)
+    │   ├── scripts/                 bash: install-mira220.sh, configure-cameras.sh, record-dual.sh, ...
+    │   ├── preview/                 Python focus-preview server (+ tests)
+    │   ├── web/                     browser UI for the preview (+ node tests, *.test.mjs)
+    │   ├── conversion/              Python: raw -> MP4 viewing copies, beam composites (+ tests)
+    │   ├── tests/                   bash tests for the installer and writer
+    │   └── versions.env             pinned driver commit, kernel and validation state (data, never sourced)
+    └── pitrac-rpi5/                 Board v4 PiTracLM/PiTrac RPi 5 integration mirror (GPL-2.0-only, §11.2)
+        ├── README.md                architecture, install, /board-v4 Cockpit, M5a RAW12 calibration, tests
+        ├── CAPABILITY_MATRIX.md     frozen firmware & live Board 5 (1.23) evidence gate (WP0-WP6 boundary)
+        ├── UPSTREAM_SYNC.md         upstream feature/pico provenance, Option A dual-license, patch series
+        ├── packaging/               build.sh (--profile=board_v4), hardware-profile.sh, systemd templates, polkit
+        └── Software/
+            ├── boardd/              pitrac-boardd: sole UART owner, SO_PEERCRED leases, ticket journal, OTA
+            ├── web-server/          FastAPI server, /board-v4 Cockpit UI, SQLite 005 sim ledger, M5a importer
+            └── LMSourceCode/ImageProcessing/  pitrac_lm, pitrac_v4_camd, V4L2Mira220Backend, V2ShotPipeline, C++ tests
 ```
 
 **Generated vs. hand-written.**
@@ -307,6 +318,12 @@ developer:
 | [`PITRAC_V2_STAND_GEOMETRY.html`](PITRAC_V2_STAND_GEOMETRY.html) | The same story as a single illustrated page: to-scale drawings, the decision timeline, an interactive timing model | Explaining the stand to someone |
 | [`HARDWARE_REFERENCE.md`](HARDWARE_REFERENCE.md) | Generated netlist digest: GPIO/ADC maps, test points, DNP parts, corner frequencies, PWM collisions | Any hardware value |
 | [`Software/camera-comparison/`](Software/camera-comparison/README.md) | Pi camera setup, focus preview, conversion | [§11](#11-pi-side-software-in-this-repo) |
+| [`Software/pitrac-rpi5/README.md`](Software/pitrac-rpi5/README.md) | Board v4 PiTrac RPi 5 integration: 3-user daemons (`pitrac-boardd`, `pitrac-camd`, `pitrac-web`, `pitrac_lm`), `/board-v4` Cockpit UI, M5a RAW12 calibration | Pi 5 application integration ([§11](#11-pi-side-software-in-this-repo)) |
+| [`Software/pitrac-rpi5/CAPABILITY_MATRIX.md`](Software/pitrac-rpi5/CAPABILITY_MATRIX.md) | Frozen firmware/evidence gate and live Board 5 (`1.23`) bring-up record | Checking what is live-verified vs. `BLOCKED` on WP0–WP6 |
+| [`Software/pitrac-rpi5/UPSTREAM_SYNC.md`](Software/pitrac-rpi5/UPSTREAM_SYNC.md) | Upstream `PiTracLM/PiTrac` provenance (`f198139`), Option A `pitrac_link.py` dual-license, ordered patch series | Syncing or exporting PRs upstream |
+| [`Software/pitrac-rpi5/Software/boardd/README.md`](Software/pitrac-rpi5/Software/boardd/README.md) | `pitrac-boardd` Unix-socket RPC ops, `SO_PEERCRED` roles, lease handover, ticket journal, OTA | Touching the UART daemon or IPC protocol |
+| [`Software/pitrac-rpi5/Software/web-server/API_DOCUMENTATION.md`](Software/pitrac-rpi5/Software/web-server/API_DOCUMENTATION.md) | Web server REST/WebSocket API including `/board-v4`, `/api/v2/*`, `/api/strobe-safety`, persist-first hit ingest | Web UI or simulator integration |
+| [`Software/pitrac-rpi5/Software/web-server/CONFIGURATIONS.md`](Software/pitrac-rpi5/Software/web-server/CONFIGURATIONS.md) | Web/LM config schema including Board v4 (`4`), Enclosure v4 (`4`), and validated intrinsics keys | Editing PiTrac configuration keys |
 
 ---
 
@@ -1517,9 +1534,16 @@ board answers `NO_SLOT`; everything else works.
   not exist upstream.
 - **Timing resolution.** This board's strobe program ticks at 1 µs; upstream's at sysclk.
 
-**Lineage.** This board grew out of the V3-connector-plus-Pico concept. Its Power sheet's title
-block still reads "V3 Connector + IRLED", and the J8 UART nets are named `Pi5_TX / Pico_Rx` and
-`Pi5_RX / Pico_TX`.
+**Lineage and active RPi 5 integration.** This board grew out of the V3-connector-plus-Pico
+concept. Its Power sheet's title block still reads "V3 Connector + IRLED", and the J8 UART nets
+are named `Pi5_TX / Pico_Rx` and `Pi5_RX / Pico_TX`.
+
+Since **2026-11-30**, upstream `PiTracLM/PiTrac` (`feature/pico` @ `f198139`) is staged directly
+inside this repository at [`Software/pitrac-rpi5/`](Software/pitrac-rpi5/README.md) with
+Board v4 integrated behind `HARDWARE_PROFILE=board_v4` while preserving full backward
+compatibility for Board 1/2/3 and Pico hosts. See
+[`Software/pitrac-rpi5/UPSTREAM_SYNC.md`](Software/pitrac-rpi5/UPSTREAM_SYNC.md) and
+[§11.2](#112-board-v4-pitrac-rpi-5-integration-softwarepitrac-rpi5).
 
 ---
 
@@ -1530,6 +1554,8 @@ power contract (the RPI5_ON unit, the storage-checking shutdown hook, persistent
 `pitrac-link`, the serial link and firmware updater ([§9.3](#93-the-uart-protocol),
 [§9.4](#94-firmware-updates-from-the-pi)). Written 2026-10-19/20, and running on a seated Pi since
 Phase 8 (2026-11-09).
+
+### 11.1 Standalone camera evaluation (`Software/camera-comparison/`)
 
 [`Software/camera-comparison/`](Software/camera-comparison/README.md) is a standalone camera
 evaluation on a Pi 5. **It does not talk to the RP2354.**
@@ -1575,6 +1601,48 @@ evaluation on a Pi 5. **It does not talk to the RP2354.**
   node --test web/*.test.mjs
   ```
 - **Licence.** GPL-3.0-or-later. Third-party drivers keep their own licences.
+
+### 11.2 Board v4 PiTrac RPi 5 integration (`Software/pitrac-rpi5/`)
+
+[`Software/pitrac-rpi5/`](Software/pitrac-rpi5/README.md) mirrors upstream
+`PiTracLM/PiTrac` (`feature/pico` @ `f198139`) and integrates **Board v4** (`RP2354B` +
+dual Mira220) end to end under `HARDWARE_PROFILE=board_v4` while preserving backward
+compatibility with legacy V1–V3 / Pico installations.
+
+- **Three-user least-privilege architecture:**
+  - **`pitrac-boardd.service`** (`pitrac-board`, `dialout,gpio,pitrac-board-ipc`) — sole
+    serialized owner of `/dev/ttyAMA0` via the Option A dual-licensed copy of
+    `pitrac_link.py`; serves `/run/pitrac-boardd/board.sock` (`0660`) with kernel
+    `SO_PEERCRED` role leases (`SHOT_SESSION`, `MONITOR`, `SUPERVISED_CAL`, `OTA_UPDATE`),
+    pre-write `fsync` ticket journal, four-gate operational safety, and A/B TBYB OTA
+    ([`Software/boardd/README.md`](Software/pitrac-rpi5/Software/boardd/README.md)).
+  - **`pitrac-camd.service`** (`pitrac-cam`, `video,i2c,pitrac-board-ipc,pitrac-web`) —
+    on-demand native V4L2/RP1-CFE dual-Mira220 daemon (`GREY` + `Y12P` RAW12) with warm
+    NCNN `yolo26-ball-detector` (`736×544`) and `/run/pitrac-camera/camera.lock` mutual
+    exclusion against `pitrac-lm.service`.
+  - **`pitrac-web.service`** (`pitrac-web`, `pitrac-board-ipc` only — zero `video`, `i2c`,
+    `dialout`, `gpio`, or `sudo`) — FastAPI dashboard, dedicated `/board-v4` Cockpit UI,
+    narrow polkit control (`50-pitrac-web.rules`) for `pitrac-lm.service`, interactive M5a
+    RAW12 ChArUco capture/solve/import, and persist-first SQLite hit & per-connector
+    simulator deduplication (`005_board_v4_event_ledger.sql`).
+  - **`pitrac-lm.service`** (`pitrac-cam`) — fail-closed `board_v4` startup (never claims
+    legacy `BCM24/25` or SPI1), native dual-Mira220 I²C slave trigger (`0x1003`/`0x10F0`/
+    `0x1001`), and `V2ShotPipeline` (`ShotJoiner`, `V2PulseMatcher`, `StereoReconstructor`,
+    same-camera continuous Rodrigues `V2SpinEstimator`).
+- **Live Board 5 (`1.23`) verification (2026-11-29):** Deployed on `pitrac2` (Debian 13
+  Trixie ARM64, kernel `6.18.50+rpt-rpi-2712`, `libcamera 0.8.0`): verified A/B TBYB OTA
+  `1.12 → 1.23`, dry ADC0 pre-flight, 20/20 Board 5 `cam trig` dual-Mira220 hardware-triggered
+  pairing (`mean |dt| = 8.4 µs`, `0` drops), guarded live 850 nm flash (`33%`, `50 µs`,
+  `4.293–4.322 A` plateau, auto-disarmed to `DRY`) + real `YOLO26` (`96%`/`97%` conf) +
+  `SpinPredictor` (`0.17°` error on `+20°` rotation), and persist-first hit deduplication.
+- **Frozen firmware gate ([`CAPABILITY_MATRIX.md`](Software/pitrac-rpi5/CAPABILITY_MATRIX.md)):**
+  Protocol 4 (`1.23`) does not yet implement WP0–WP6 detected-pass arming or binary shot
+  reports; `pitrac-boardd` fails closed (`CAPABILITY_UNAVAILABLE`, `can_arm_live=false`) and
+  M4–M7 hardware detected shots remain honestly `BLOCKED` until reviewed WP0–WP6 firmware and
+  formal 7c.2 logic-analyzer skew verification pass.
+- **Licence:** `GPL-2.0-only` (Option A `GPL-2.0-only OR GPL-3.0-or-later` on
+  `pitrac_link.py` copy only; zero ML weights or closed `.o` blobs committed — see
+  [`LICENSING.md`](LICENSING.md) and [`UPSTREAM_SYNC.md`](Software/pitrac-rpi5/UPSTREAM_SYNC.md)).
 
 ---
 

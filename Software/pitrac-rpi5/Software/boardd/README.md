@@ -1,0 +1,94 @@
+<!-- SPDX-License-Identifier: GPL-2.0-only -->
+<!-- Copyright (C) 2026 PiTrac contributors -->
+
+# `pitrac-boardd` — Board v4 Single-Owner UART Daemon
+
+`pitrac-boardd` is the sole Raspberry Pi 5 process allowed to open `/dev/ttyAMA0` on
+a **Board v4 (PiTrac V2 RP2354B)** host. It serializes all binary Protocol 4 UART
+traffic behind one lock, authenticates every local client using Linux kernel
+`SO_PEERCRED`, enforces exclusive hardware leases and safety interlocks, durably
+journals every ticketed CLI command before the first byte hits UART, and orchestrates
+A/B Try-Before-You-Buy (TBYB) firmware updates.
+
+See [`../../README.md`](../../README.md) for the overall 3-user architecture and
+[`../../CAPABILITY_MATRIX.md`](../../CAPABILITY_MATRIX.md) for the frozen firmware
+capability gate.
+
+---
+
+## 1. Runtime & Fail-Closed Startup
+
+- **Systemd unit:** `pitrac-boardd.service` (user `pitrac-board`, groups `dialout,gpio,pitrac-board-ipc`)
+- **Unix stream socket:** `/run/pitrac-boardd/board.sock` (`0660`, group `pitrac-board-ipc`), newline-delimited JSON RPC
+- **Durable state directory:** `/var/lib/pitrac-boardd/` (`ticket_journal.json`, `ota_intent.json`)
+- **Fail-closed profile gate:** At startup, [`pitrac_boardd/daemon.py`](pitrac_boardd/daemon.py) refuses to run unless `/etc/pitrac/hardware-profile.conf` exists and contains `HARDWARE_PROFILE=board_v4`.
+- **Environment overrides:** `PITRAC_HARDWARE_PROFILE_FILE`, `PITRAC_LINK_PORT` (default `/dev/ttyAMA0`), `PITRAC_BOARDD_SOCKET`, `PITRAC_BOARDD_STATE_DIR`.
+
+---
+
+## 2. `SO_PEERCRED` Authorization & Lease Matrix
+
+Peer roles are derived strictly from the kernel-verified peer UID (`SO_PEERCRED`),
+never from self-reported client payloads ([`pitrac_boardd/leases.py`](pitrac_boardd/leases.py)):
+
+| Linux User | `PeerRole` | Permitted Leases | Exclusive? | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| `pitrac-cam` | `pitrac-cam` | `SHOT_SESSION` | Yes | `pitrac_lm` shot session, dry test triggers, future WP6 arm/disarm |
+| `pitrac-web` | `pitrac-web` | `MONITOR`, `SUPERVISED_CAL`, `OTA_UPDATE` | `MONITOR` shared; `SUPERVISED_CAL` & `OTA_UPDATE` exclusive | Web telemetry polling, supervised strobe/CLI workflows, A/B TBYB OTA |
+| `pitrac-board` / `root` | `pitrac-board` | `MONITOR` | Shared | Daemon/admin diagnostics & reconciliation |
+| Any other UID | `unknown` | *(none — denied)* | — | Rejected with `PERMISSION_DENIED` |
+
+### Unified Handover Order & `RECONCILE_REQUIRED`
+
+When `SUPERVISED_CAL` or `OTA_UPDATE` preempts an active `SHOT_SESSION`:
+1. Block new arm requests on `SHOT_SESSION`.
+2. Explicitly disarm the RP2354B and **verify** fault-free disarmed/idle state.
+3. For `OTA_UPDATE` (or when `require_camera_release=true`), stop `pitrac-lm` / confirm camera release.
+4. Grant the exclusive lease.
+
+If MCU disarm verification fails, the lease owner disconnects while armed, UART drops while armed, or a board fault latches while armed, `pitrac-boardd` latches **`RECONCILE_REQUIRED`** — blocking all arming and exclusive lease handovers until an explicit `reconcile` RPC cancels pending tickets and verifies MCU idle.
+
+---
+
+## 3. JSON-RPC Operations (`daemon.py`)
+
+Requests are newline-delimited JSON `{"op": "<name>", "params": {...}}`; replies are `{"ok": true, "data": ...}` or `{"ok": false, "error": "<CODE>", "message": "..."}`.
+
+| `op` | Role / Lease | Behavior |
+| :--- | :--- | :--- |
+| `get_status` | Any authorized peer | Polls fresh `LINK_STATUS` (paused during foreign exclusive `SUPERVISED_CAL`/`OTA_UPDATE` leases, returning honest `{observed_monotonic_ms, age_ms, stale, busy_lease, transport_epoch, ticket_session, capabilities, gates}`) |
+| `get_capabilities` | Any authorized peer | Returns probed Protocol/FW capability flags (`detected_dry_pass_arm`, `live_strobe_attestation`, `binary_shot_report` are `false` on Protocol 4 / image `1.23`) |
+| `get_info` | Any authorized peer | Queries `LINK_INFO` (`version`, `proto`, `partitioned`, `build_stamp`, active slot) |
+| `get_hist` | Any authorized peer | Queries `LINK_HIST` (16 `uint32` persistent boot/shutdown/fault counters) |
+| `set_cameras_ready` | `pitrac-cam` | Updates camera readiness flag feeding operational gates |
+| `acquire_lease` | Per role matrix | Acquires `MONITOR`, `SHOT_SESSION`, `SUPERVISED_CAL`, or `OTA_UPDATE` (running unified handover if needed) |
+| `release_lease` | Lease owner | Verifies MCU disarmed/idle and releases the active lease |
+| `arm_shot` | `pitrac-cam` + `SHOT_SESSION` | **Fail-closed on Protocol 4 (`1.23`):** returns `CAPABILITY_UNAVAILABLE` until reviewed WP0–WP6 firmware (`proto >= 5`); live arming also requires fresh board live-readiness attestation (`LIVE_NOT_ATTESTED`) |
+| `disarm_shot` | `pitrac-cam` + `SHOT_SESSION` | Disarms and verifies MCU idle; latches `RECONCILE_REQUIRED` on verification failure |
+| `reconcile` | `WEB` / `CAM` / `BOARD` | Cancels unresolved journaled CLI tickets (`cli_cancel`), verifies MCU idle, and clears `RECONCILE_REQUIRED` |
+| `run_supervised_cli` | `pitrac-web` + `SUPERVISED_CAL` | Runs one safety-filtered Protocol 4 ticketed CLI command with pre-write `fsync` journaling and optional procedural `>= 30%` open-load check (`gate_percent`, `measured_peak_amps`) |
+| `trigger_dry_test` | `pitrac-cam` + `SHOT_SESSION` | Issues bounded `cam trig <hold_us>` (`100..200000 µs`) via ticketed CLI |
+| `ota_preflight` | `pitrac-web` | Validates image path, SHA-256, RP2350 TBYB header, and slot eligibility without touching flash |
+| `ota_apply` | `pitrac-web` + `OTA_UPDATE` | Writes `ota_intent.json`, stages image to MCU RAM, sends `UPD_APPLY`, and initiates clean Pi poweroff |
+| `ota_reconcile` | `MONITOR` | Reconciles post-reboot running version and `LINK_HIST` deltas against `ota_intent.json` |
+| `parse_shutdown_check` | Any authorized peer | Parses `pitrac-rpi5-on-shutdown.sh check` stdout verdict |
+
+---
+
+## 4. Safety Interlocks, Journals & Provenance
+
+- **Forbidden Seated-Pi CLI Commands (`leases.py`):** `pitrac-boardd` unconditionally rejects `forceoff`, `reset force`, `bootsel`, `adc5vcal`, `fault clear confirm`, `gpio 27` (`PIN_PULSE_LIMIT_DIS`), and direct `gpio 10` drive over IPC (`FORBIDDEN_COMMAND`).
+- **Procedural 30% Open-Load Stop:** When staircase readback is passed to `run_supervised_cli`, reaching `>= 30%` gate with `< 0.05 A` (and `< 0.10 A` in `V2CameraManager`'s guarded flash flow) aborts with `OPEN_LOAD_STOP`.
+- **Pre-Write `fsync` Ticket Journal ([`pitrac_boardd/ticket_journal.py`](pitrac_boardd/ticket_journal.py)):** Using the additive `on_ticket` callback in [`pitrac_boardd/pitrac_link.py`](pitrac_boardd/pitrac_link.py), `(session, ticket, intent, command, state="ISSUED")` is atomically written and `fsync`ed *before* the first CLI byte is sent over UART. On restart or crash recovery, `connect_and_reconcile()` automatically issues `cli_cancel` for any unresolved ticket.
+- **OTA Orchestrator ([`pitrac_boardd/ota.py`](pitrac_boardd/ota.py)):** Persists `ota_intent.json` with pre-update `LINK_HIST` snapshot so post-boot reconciliation proves orderly shutdown (`power_cuts` unchanged) and successful TBYB buy.
+- **Option A Dual-License Provenance:** `pitrac_boardd/pitrac_link.py` is the owner-authorized dual-licensed (`GPL-2.0-only OR GPL-3.0-or-later`) packaging copy of `Hardware/firmware/pi/pitrac_link.py` (commit `9f532ef`, image `1.23`); see [`../../UPSTREAM_SYNC.md`](../../UPSTREAM_SYNC.md) §2.
+
+---
+
+## 5. Tests
+
+Run the standalone fake-board, lease, crash-journal, and OTA suite (Linux or Windows):
+
+```bash
+python3 -m unittest Software/pitrac-rpi5/Software/boardd/tests/test_pitrac_boardd.py
+```

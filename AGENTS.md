@@ -1,9 +1,11 @@
 # Agent instructions — PiTrac V2
 
 This repo holds the PiTrac V2 golf launch monitor: hardware (KiCad), RP2354B firmware
-(C, Pico SDK 2.3.0) and Pi 5 camera software. Active work is **firmware bench bring-up** in
-`Hardware/firmware/`. The owner runs the bench; the model analyses captures, writes firmware
-and keeps the docs true.
+(C, Pico SDK 2.3.0), Pi 5 camera evaluation (`Software/camera-comparison/`), and the
+Board v4 PiTrac RPi 5 integration (`Software/pitrac-rpi5/`). Active work spans **firmware
+bench bring-up** in `Hardware/firmware/` and **Pi 5 integration** in `Software/pitrac-rpi5/`.
+The owner runs the bench; the model analyses captures, writes firmware/software and keeps
+the docs true.
 
 ## Read first, in this order
 
@@ -17,6 +19,10 @@ and keeps the docs true.
    next, now on Board 5 with board 1's Pi (Step 0 passed 2026-11-23);
    7c.3, the geometry check, passed 2026-11-20 (desk work).
    `BENCH_P8_PI.md` §8.10 passed 2026-11-12).
+4. For Pi 5 Board v4 integration work: **`Software/pitrac-rpi5/README.md`**,
+   **`Software/pitrac-rpi5/CAPABILITY_MATRIX.md`** (binding firmware/evidence gate), and
+   **`Software/pitrac-rpi5/UPSTREAM_SYNC.md`** (upstream mirror, Option A licensing, zero-weights
+   policy). Keep `Hardware/firmware/` untouched on Pi-software branches unless explicitly asked.
 
 `DEVELOPER_GUIDE.md` (repo root) is the whole-repo map. `HARDWARE_REFERENCE.md` is generated from
 the netlist. When a doc and the netlist disagree, the netlist is right.

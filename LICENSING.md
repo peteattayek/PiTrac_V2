@@ -1,13 +1,15 @@
 # Licensing — PiTrac V2
 
-This repository contains two kinds of work under two different licenses. Both are
-**strongly reciprocal**: modify and distribute, and your changes must be published
-under the same terms. There is deliberately no path here to a closed fork.
+This repository contains three license scopes. All are **strongly reciprocal**
+copyleft licenses: modify and distribute, and your changes must be published
+under the corresponding terms. There is deliberately no path here to a closed
+fork.
 
 | What | License | Full text |
 |---|---|---|
 | **Board design** — schematics, PCB, footprints, netlist, BOM, gerbers, design doc | **CERN-OHL-S v2** | `LICENSES/CERN-OHL-S-2.0.txt` |
-| **Firmware** — C sources, headers, PIO, CMake, host tools | **GPL-3.0-or-later** | `LICENSE` (repo root) |
+| **Firmware, V2 power-contract units & camera evaluation** — `Hardware/firmware/`, `Software/camera-comparison/`, root docs | **GPL-3.0-or-later** | `LICENSE` (repo root) |
+| **PiTrac RPi 5 integration mirror** — `Software/pitrac-rpi5/` (`PiTracLM/PiTrac` Board v4 integration, `pitrac-boardd`, `pitrac-camd`, web UI, `pitrac_lm`) | **GPL-2.0-only** *(Option A dual license on `pitrac_link.py` copy only)* | `Software/pitrac-rpi5/LICENSE` |
 
 ---
 
@@ -47,12 +49,15 @@ Building boards for your own use triggers nothing at all.
 
 ---
 
-## Firmware — GPL-3.0-or-later
+## Firmware, V2 Power Contract & Camera Evaluation — GPL-3.0-or-later
 
 **Covers** everything under `Hardware/firmware/`: C sources, headers, PIO programs,
-CMake files, and the host tools in `firmware/tools/`. Also the bring-up and
-architecture documentation (`START_HERE.md`, `BENCH*.md`, `PROGRESS.md`,
-`ARCHITECTURE.md`, `SETUP.md`), which is covered along with the code it describes.
+CMake files, the host tools in `firmware/tools/`, and the Pi-side V2 power-contract
+units under `Hardware/firmware/pi/` (`pitrac-rpi5-on.service`,
+`pitrac-rpi5-on-shutdown.sh`, `90-pitrac-persistent.conf`, `install.sh`). Also
+covers `Software/camera-comparison/` and the repository bring-up and architecture
+documentation (`DEVELOPER_GUIDE.md`, `START_HERE.md`, `BENCH*.md`, `PROGRESS.md`,
+`ARCHITECTURE.md`, `SETUP.md`).
 
 Every source file carries an SPDX header:
 
@@ -60,6 +65,35 @@ Every source file carries an SPDX header:
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 PiTrac contributors
 ```
+
+---
+
+## PiTrac RPi 5 Integration (`Software/pitrac-rpi5/`) — GPL-2.0-only
+
+**Covers** the upstream `PiTracLM/PiTrac` staging mirror and newly authored
+Board v4 RPi 5 integration under `Software/pitrac-rpi5/` (`packaging/`,
+`Software/boardd/`, `Software/web-server/`, and `Software/LMSourceCode/`).
+Upstream `PiTracLM/PiTrac` is licensed **GPL-2.0-only**, so keeping this tree
+`GPL-2.0-only` allows clean upstream PR export without license friction.
+
+- **Option A dual-license exception (`pitrac_link.py` only):** The packaging copy
+  at `Software/pitrac-rpi5/Software/boardd/pitrac_boardd/pitrac_link.py` is
+  authorized by the PiTrac V2 copyright holder under
+  `SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later` so `pitrac-boardd`
+  can ship alongside `GPL-2.0-only` upstream components while staying synchronized
+  with `Hardware/firmware/pi/pitrac_link.py`. See
+  [`Software/pitrac-rpi5/UPSTREAM_SYNC.md`](Software/pitrac-rpi5/UPSTREAM_SYNC.md)
+  §2 for exact provenance and SHA-256 tracking.
+- **Non-relicensed V2 units:** `Hardware/firmware/pi/pitrac-rpi5-on.service`,
+  `pitrac-rpi5-on-shutdown.sh`, `90-pitrac-persistent.conf`, and `install.sh`
+  remain strictly **GPL-3.0-or-later** and are installed on Board v4 hosts from
+  `Hardware/firmware/pi/` (or a companion V2 support package), not copied into
+  `Software/pitrac-rpi5/`.
+- **ML models and closed blobs:** Zero neural-network model weights (`*.bin`,
+  `*.param`, `*.onnx`, `*.pt`) or closed-source object files
+  (`gs_e6_response.cpp.o`) are committed into `PiTrac_V2`. On-Pi model weights
+  are loaded at runtime from `/etc/pitrac/models/` under
+  [`Software/pitrac-rpi5/LICENSE.MODEL.md`](Software/pitrac-rpi5/LICENSE.MODEL.md).
 
 ---
 
@@ -91,8 +125,9 @@ Check those before assuming CERN-OHL-S covers them.
 ## Contributing
 
 Contributions are accepted under these same licences. Opening a pull request means
-agreeing your work may be distributed under CERN-OHL-S v2 (hardware) or
-GPL-3.0-or-later (firmware), as appropriate to what you changed.
+agreeing your work may be distributed under CERN-OHL-S v2 (hardware),
+GPL-3.0-or-later (firmware, power-contract units, camera evaluation), or
+GPL-2.0-only (`Software/pitrac-rpi5/`), as appropriate to what you changed.
 
 **Relicensing later requires the consent of every copyright holder.** Settling this
 now, with one contributor, is enormously easier than after the project has several.

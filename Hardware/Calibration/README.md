@@ -96,5 +96,21 @@ Run the package's unit tests from the repository root:
 ```
 
 These tools do not change hardware controls. No `calibrate.py`, fitting engine,
-point-correction engine, or live-camera undistortion is provided; measured images
-must be analyzed and physically qualified separately.
+point-correction engine, or live-camera undistortion is provided here; measured
+images must be analyzed and physically qualified separately.
+
+## Board v4 PiTrac RPi 5 integration (M5a workflow)
+
+For live Raspberry Pi 5 Board v4 systems running `Software/pitrac-rpi5/`, an
+integrated M5a RAW12 ChArUco capture, solve, and validated-intrinsics import
+workflow implements this target geometry (`DICT_5X5_250`, `11×8`, `20 mm`
+square / `15 mm` marker) with pose-disjoint holdout gating (`rms_px <= 0.50`
+native px):
+
+- Offline CLI solver: [`../../Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/CameraTools/raw12_charuco_calibrator.py`](../../Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/CameraTools/raw12_charuco_calibrator.py)
+- Validated config importer with rollback snapshots: [`../../Software/pitrac-rpi5/Software/web-server/v2_calibration_importer.py`](../../Software/pitrac-rpi5/Software/web-server/v2_calibration_importer.py)
+- Interactive Cockpit capture/solve UI (`/board-v4` → `/api/v2/calibration/raw12/*`): documented in [`../../Software/pitrac-rpi5/README.md`](../../Software/pitrac-rpi5/README.md)
+
+The physical metrology, print-scale verification, locked-focus, and
+holdout-qualification gates in [DISTORTION_PROCEDURE.md](DISTORTION_PROCEDURE.md)
+remain binding before any solved intrinsics are used for stereo launch claims.

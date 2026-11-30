@@ -103,7 +103,32 @@ Settings shown in basic view are organized into subcategories with display order
 8. Network
 9. Advanced
 
+## Board v4 (PiTrac V2) Configuration & Host Profile
+
+Board v4 installations add a host-level hardware profile file resolved **before**
+any hardware initialization, plus Board/Enclosure v4 selections and validated
+camera-intrinsics keys stored via `ConfigurationManager`:
+
+### Host Hardware Profile (`/etc/pitrac/hardware-profile.conf`)
+Written by `packaging/build.sh dev --profile=board_v4` (override path with
+`PITRAC_HARDWARE_PROFILE_FILE`):
+- `HARDWARE_PROFILE=board_v4` — Activates Board v4 mode across `pitrac-boardd`,
+  `pitrac-camd`, `pitrac-web`, and `pitrac_lm`. Both `pitrac_lm` and
+  `pitrac-boardd` **fail closed** if the file is missing or malformed on a v4
+  install rather than falling back to legacy GPIO25/SPI1.
+
+### Board v4 Keys in `configurations.json` & `ConfigurationManager`
+
+| Key | Value / Structure | Notes |
+| :--- | :--- | :--- |
+| `gs_config.strobing.kConnectionBoardVersion` | `"4"` (`Version 4.0 (PiTrac V2 RP2354B)`) | Selectable alongside `"1"`, `"2"`, `"3"`; disables legacy V3 SPI1 DAC / GPIO10 strobe access |
+| `gs_config.system.kEnclosureVersion` | `"4"` (`Version 4.0 (PiTrac V2 Dual-Mira220 Stand)`) | Selectable alongside `"2"`, `"3"` |
+| `gs_config.board_v4.calibration.cam0.intrinsics` | Validated `1600×1400` intrinsics object (`camera_matrix`, `dist_coeffs`, `holdout_rms_px <= 0.50`, `physical_witness`, `source_sha256`, `imported_at`) | Written only through `v2_calibration_importer.py` (`POST /api/v2/calibration/raw12/solve` or `/api/v2/calibration/import/cam0`); unmeasured or fitted-only records are rejected |
+| `gs_config.board_v4.calibration.cam1.intrinsics` | Same validated structure for `CAM1` | Independent per-physical-camera calibration record |
+| `gs_config.board_v4.calibration.{cam0,cam1}.intrinsics_previous` | Prior active intrinsics snapshot | Automatically preserved before replacing active intrinsics to support instant rollback |
+
 ## Notes
 
 - pitrac_lm reads every setting from the merged config served at `/api/internal/config`
 - The `requiresRestart` flag triggers automatic process restart when changed via web UI
+- On Board v4 hosts, `pitrac-web` restarts `pitrac-lm.service` via narrow polkit authorization (`50-pitrac-web.rules`) rather than spawning `pitrac_lm` as a child process under `pitrac-web`.

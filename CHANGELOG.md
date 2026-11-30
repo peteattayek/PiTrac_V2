@@ -11,7 +11,24 @@ Earlier history is in `git log`. This file starts with the commit after `b467166
 
 ---
 
-## Not yet committed
+## 2026-11-30 — Board v4 PiTrac RPi 5 integration (`f0fd7a3`, branch `feature/pitrac-rpi5-integration`)
+
+- **Full Rev 3.1 Board v4 PiTrac RPi 5 software integration** landed under [`Software/pitrac-rpi5/`](Software/pitrac-rpi5/README.md) mirroring upstream `PiTracLM/PiTrac` (`feature/pico` @ `f198139`) without modifying `Hardware/firmware/`:
+  - **M0 fail-closed installer & boot profile:** `packaging/lib/hardware-profile.sh`, early `--profile=board_v4` resolution in `packaging/build.sh` before libcamera pinning / GPIO25 / groups / sudoers / restarts, `packaging/scripts/verify-v4-boot.sh`, Trixie `libcamera 0.8.0` Meson compatibility guards, and zero committed ML weights or closed `.o` binaries ([`UPSTREAM_SYNC.md`](Software/pitrac-rpi5/UPSTREAM_SYNC.md)).
+  - **M1 three-user least-privilege daemons:** `pitrac-boardd` (`pitrac-board`, sole `/dev/ttyAMA0` owner, `SO_PEERCRED` leases, pre-write `fsync` ticket journal, Option A dual-licensed `pitrac_link.py`, A/B TBYB OTA & `LINK_HIST` deltas, strict four-gate operational safety), `pitrac-camd` (`pitrac-cam`, on-demand native V4L2/CFE dual-Mira220 daemon + warm NCNN `YOLO26` + `/run/pitrac-camera/camera.lock`), `pitrac-web` (`pitrac-web`, zero hardware groups/sudo, narrow polkit `50-pitrac-web.rules` for `pitrac-lm.service` lifecycle), and dedicated **`/board-v4` Cockpit UI** (`templates/board_v4.html`, `static/js/board_v4.js`, `/api/v2/*`).
+  - **M2/M3 C++20 native capture & `V2ShotPipeline`:** `V4L2Mira220Backend` (native V4L2/RP1-CFE `GREY`/`Y12P` + bench-proven `0x1003`/`0x10F0`/`0x1001` I²C slave switch), `V4BoardClient`, cross-generation `ShotJoiner`, physical `V2PulseMatcher`, `StereoReconstructor`, same-camera Rodrigues `V2SpinEstimator`, unified `V2ShotPipeline`, and persist-first SQLite hit/sim admission (`005_board_v4_event_ledger.sql`).
+  - **M5a RAW12 ChArUco calibration tooling:** `raw12_charuco_calibrator.py`, `v2_calibration_importer.py` (pose-disjoint holdout `<= 0.50` native px + rollback snapshots), and interactive `/board-v4` capture/solve workflow.
+- **Autonomous live Board 5 (`UID 6093584a7790419d`) + `pitrac2` verification (`1.23`):**
+  - Reviewed A/B TBYB OTA `1.12 → 1.23` PASS (`256,484 B` in `3.7 s`, `0` retries, bought in Partition B, `1.12` fallback intact in A; `LINK_HIST` normal shutdown deltas `boots 13→14`, `pi_down_in_time 6→7`, `power_cuts 0→0`).
+  - Dry ADC0 pre-flight PASS (`adc 0 4096 = 9 codes`, `adc ringtest 100 = 200/200`, widest bracket `14 cycles`), `BCM24/25` unclaimed, `GPIO27 = 0`.
+  - Dual-Mira220 native I²C slave switch + 20-trigger Board 5 `cam trig` soak PASS (`20/20` paired, mean `|dt| = 8.4 µs`, max `9.0 µs`, `0` drops).
+  - Guarded live 850 nm flash test (`33%`, `50 µs`, `4.293–4.322 A` plateau, `0.215 mC`, auto-disarmed to `DRY`) + real `YOLO26` (`736×544`, `96%`/`97%` conf on CAM0/CAM1) + `SpinPredictor` (`0.17°` error on synthetic `+20°` rotation, cross-camera refused) PASS.
+  - **Tests:** `7/7` ARM64 C++20 `v4_replay_tests`, `21/21` Linux ARM64 Python tests, `19/19` Windows Python tests, `check_doc_links.py` (`0` problems).
+  - **Frozen gate unchanged ([`CAPABILITY_MATRIX.md`](Software/pitrac-rpi5/CAPABILITY_MATRIX.md)):** M4–M7 hardware detected-pass and live-shot execution remain `BLOCKED` on future WP0–WP6 firmware and formal 7c.2 logic-analyzer review.
+
+---
+
+## Not yet committed (firmware branch record)
 
 - **Firmware image 1.23 and matching Pi client passed [independent confirm review](Hardware/firmware/captures/review_2026-11-27_v1.23/INDEPENDENT_REVIEW_v1.23.md)** (protocol 4; the Pi can run any CLI command over the link).
   **V122-F1 closed; not flashed.** Board 5 remains on bought 1.12 in A with r5 in B.
