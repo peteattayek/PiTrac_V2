@@ -1,0 +1,67 @@
+{% extends "base.html" %}
+{% from "_macros.html" import metric_card %}
+
+{% block title %}PiTrac Launch Monitor{% endblock %}
+
+{% block extra_css %}
+<link rel="stylesheet" href="/static/css/dashboard.css?v={{ asset_version }}">
+{% endblock %}
+
+{% block content %}
+<div class="grid grid-cols-1 lg:grid-cols-[minmax(320px,1fr)_minmax(400px,1.2fr)] gap-4">
+
+    <div class="status-strip initializing col-span-full flex flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5 rounded-box bg-base-200 border border-base-300 shadow-sm"
+         id="status-strip">
+        <div class="shrink-0 flex items-center justify-center w-9 h-9">
+            <div class="ball-icon w-full h-full"></div>
+        </div>
+        <div class="flex-1 min-w-48 flex items-baseline gap-x-2 flex-wrap" role="status">
+            <span class="font-bold text-base whitespace-nowrap" id="status-strip-title">Checking PiTrac</span>
+            <span class="status-strip-separator text-base-content/40 text-sm select-none" hidden>&middot;</span>
+            <span class="status-strip-message" id="status-strip-message"></span>
+        </div>
+        <div class="ml-auto flex flex-wrap items-center justify-end gap-2">
+            <button class="btn btn-success btn-sm control-btn" id="strip-start-btn" hidden>Start PiTrac</button>
+            <a class="btn btn-primary btn-sm" id="strip-setup-btn" href="/calibration#strobe" hidden>Calibrate strobe</a>
+            <button class="btn btn-ghost btn-xs uppercase tracking-wide font-semibold border border-base-300"
+                    id="btn-reset" hidden>Reset</button>
+        </div>
+    </div>
+
+    <div class="card bg-base-200 border border-base-300 shadow-sm col-span-full" id="setup-card" hidden>
+        <div class="card-body p-2 sm:p-4 gap-1">
+            <div class="flex items-start justify-between gap-2 px-2 pt-2 sm:p-0">
+                <div class="min-w-0">
+                    <h2 class="card-title text-base">Finish setting up PiTrac</h2>
+                    <p class="text-sm mt-1" id="setup-summary"></p>
+                </div>
+                <button class="btn btn-ghost btn-sm gap-1 shrink-0" id="setup-hide-btn">
+                    <i data-lucide="x" class="icon-sm"></i> Hide
+                </button>
+            </div>
+            <ul class="list" id="setup-rows"></ul>
+        </div>
+    </div>
+
+    <div class="flex flex-col gap-3" id="metrics-panel">
+        {{ metric_card(label="Ball Speed", value_id="speed", unit="mph", card_classes="hero", body_padding="p-6") }}
+        <div class="grid grid-cols-2 gap-3">
+            {{ metric_card(label="Launch Angle", value_id="launch_angle", unit="&deg;") }}
+            {{ metric_card(label="Side Angle",   value_id="side_angle",   unit="&deg;") }}
+            {{ metric_card(label="Back Spin",    value_id="back_spin",    unit="rpm") }}
+            {{ metric_card(label="Side Spin",    value_id="side_spin",    unit="rpm") }}
+        </div>
+    </div>
+
+    <div class="card bg-base-200 border border-base-300 shadow-sm overflow-hidden">
+        <div class="image-panel-inner" id="image-panel-inner"></div>
+    </div>
+
+</div>
+<script type="application/json" id="initial-shot">{{ shot | tojson }}</script>
+{% endblock %}
+
+{% block extra_scripts %}
+<script src="/static/js/setup.js?v={{ asset_version }}"></script>
+<script src="/static/js/dashboard.js?v={{ asset_version }}"></script>
+{% endblock %}

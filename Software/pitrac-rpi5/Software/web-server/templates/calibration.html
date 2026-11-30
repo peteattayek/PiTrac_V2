@@ -1,0 +1,231 @@
+{% extends "base.html" %}
+{% from "_macros.html" import page_header, status_row %}
+
+{% block title %}PiTrac Calibration{% endblock %}
+
+{% block extra_css %}
+<link rel="stylesheet" href="/static/css/calibration.css?v={{ asset_version }}">
+{% endblock %}
+
+{% block content %}
+{{ page_header("crosshair", "Calibration", "Do these in order. Each one only needs redoing when the hardware changes.") }}
+
+<div class="flex flex-col gap-4">
+{% if is_board_v4 %}
+    <div class="alert alert-info shadow-sm">
+        <i data-lucide="circuit-board" class="w-5 h-5"></i>
+        <div>
+            <h3 class="font-bold text-sm">Board v4 (PiTrac V2) Native Calibration Available</h3>
+            <div class="text-xs">Use the Board V2 Cockpit for native V4L2/CFE Mira220 RAW12 ChArUco calibration, live focus preview, and RP2354B supervised strobe diagnostics.</div>
+        </div>
+        <a href="/board-v4" class="btn btn-sm btn-primary">Open Board V2 Cockpit</a>
+    </div>
+{% endif %}
+
+    <div class="card bg-base-200 border border-base-300 shadow-sm">
+        <div class="card-body p-2 sm:p-4">
+            <div id="checklist-error" class="alert alert-error alert-soft m-2" hidden>
+                <span>Could not load the calibration status.</span>
+                <button class="btn btn-sm" onclick="calibration.refresh()">Retry</button>
+            </div>
+            <p class="text-sm px-2 pt-2 sm:p-0" id="setup-summary"></p>
+            <ul class="list" id="checklist"></ul>
+            <div id="checklist-done" class="alert alert-success m-2" hidden>
+                <i data-lucide="circle-check"></i>
+                <span>PiTrac is calibrated. Start it from the header.</span>
+            </div>
+        </div>
+    </div>
+
+    {# ---------------- Strobe ---------------- #}
+    <section id="strobe" class="cal-section card bg-base-200 border border-base-300 shadow-sm" hidden>
+        <div class="card-body p-4 sm:p-6 gap-4">
+            <div>
+                <h2 class="card-title">Strobe</h2>
+                <p class="text-sm opacity-70">Sets the current for the IR strobe LEDs so they flash bright without being overdriven. PiTrac will not fire the strobe until this is done.</p>
+            </div>
+            <p class="text-sm">Before you start: the V3 connector board and LED array are connected and powered.</p>
+            <div id="strobe-state" class="font-semibold">Strobe: checking</div>
+
+            <div id="strobe-controls" class="flex flex-wrap items-center gap-3">
+                <label for="strobe-led-type" class="text-sm opacity-70">LED type</label>
+                <select id="strobe-led-type" class="select select-sm w-auto">
+                    <option value="v3" selected>V3 LED board (10 A)</option>
+                    <option value="legacy">Legacy 100 W LED (9 A)</option>
+                </select>
+                <button id="strobe-calibrate-btn" class="btn btn-primary btn-sm" onclick="calibration.startStrobeCalibration()">Calibrate</button>
+                <button id="strobe-cancel-btn" class="btn btn-error btn-sm" onclick="calibration.cancelStrobeCalibration()" hidden>Cancel</button>
+            </div>
+
+            <div id="strobe-progress-area" hidden>
+                <progress class="progress progress-primary w-full" id="strobe-progress-fill" value="0" max="100"></progress>
+                <div class="text-sm opacity-70 mt-1" id="strobe-progress-message">Starting</div>
+            </div>
+
+            <div id="strobe-result-area" hidden>
+                <div class="card bg-base-300 border-2 border-base-300 transition-colors" id="strobe-result-card">
+                    <div class="card-body p-4">
+                        <h3 class="font-semibold" id="strobe-result-title">Calibrated</h3>
+                        <p class="text-sm opacity-70" id="strobe-result-message"></p>
+                    </div>
+                </div>
+            </div>
+
+            <details class="collapse collapse-arrow bg-base-300 border border-base-300">
+                <summary class="collapse-title text-sm font-semibold">Hardware details</summary>
+                <div class="collapse-content">
+                    {{ status_row("Saved DAC setting", "strobe-saved-dac") }}
+                    {{ status_row("Last run DAC setting", "strobe-result-dac") }}
+                    {{ status_row("Last run LED current", "strobe-result-current") }}
+                    {{ status_row("Last run LDO voltage", "strobe-result-ldo") }}
+                </div>
+            </details>
+        </div>
+    </section>
+
+    {# ---------------- Lens ---------------- #}
+    <section id="lens" class="cal-section card bg-base-200 border border-base-300 shadow-sm" hidden>
+        <div class="card-body p-4 sm:p-6 gap-4">
+            <div class="flex flex-wrap items-start justify-between gap-3">
+                <div class="min-w-0">
+                    <h2 class="card-title">Lens calibration</h2>
+                    <p class="text-sm opacity-70">Measures how the lens bends the picture so PiTrac can straighten it. Redo it only after changing or refocusing a lens.</p>
+                </div>
+                <div class="join" role="radiogroup" aria-label="Camera">
+                    <input class="join-item btn btn-sm" type="radio" name="lens-camera" value="camera1" aria-label="Camera 1" checked>
+                    <input class="join-item btn btn-sm" type="radio" name="lens-camera" value="camera2" aria-label="Camera 2">
+                </div>
+            </div>
+
+            <div id="lens-setup" class="flex flex-col gap-4">
+                <div id="lens-locked" class="alert alert-warning alert-soft" hidden></div>
+                <div id="lens-result"></div>
+                <ol class="list-decimal list-inside space-y-1 text-sm">
+                    <li>Print the pattern at 100% scale, not "fit to page".
+                        <button class="btn btn-ghost btn-xs gap-1" onclick="distortionCalibration.printBoard()">
+                            <i data-lucide="printer" class="icon-sm"></i> Print pattern
+                        </button>
+                    </li>
+                    <li>Measure one square with a ruler. It should be 23 mm across. If not, fix the printer scale and print again.</li>
+                    <li>Mount the sheet flat on stiff card or foam board. Any bend spoils the result.</li>
+                    <li>Camera 2 only: take off its IR-pass filter so it can see the pattern. Put it back when you are done.</li>
+                    <li>Stop PiTrac from the header.</li>
+                </ol>
+                <div class="flex flex-wrap gap-2">
+                    <button class="btn btn-primary btn-sm gap-1" id="lens-start-btn" onclick="distortionCalibration.startCalibration()">
+                        <i data-lucide="camera" class="icon-sm"></i> Start lens calibration
+                    </button>
+                    <button class="btn btn-ghost btn-sm gap-1" id="undistort-preview-btn" onclick="distortionCalibration.toggleUndistortPreview()" hidden>
+                        <i data-lucide="eye" class="icon-sm"></i> Preview
+                    </button>
+                </div>
+
+                <div id="undistort-preview-section" hidden>
+                    <div class="join mb-2">
+                        <button class="btn btn-sm join-item btn-active" onclick="distortionCalibration.setPreviewMode('side_by_side')" id="mode-side_by_side">Side by side</button>
+                        <button class="btn btn-sm join-item" onclick="distortionCalibration.setPreviewMode('raw')" id="mode-raw">Raw</button>
+                        <button class="btn btn-sm join-item" onclick="distortionCalibration.setPreviewMode('undistorted')" id="mode-undistorted">Straightened</button>
+                    </div>
+                    <div class="camera-preview">
+                        <img id="undistort-feed" alt="Lens preview" hidden>
+                        <div id="undistort-placeholder" class="absolute inset-0 flex items-center justify-center p-4 text-center text-white/70">Connecting to camera</div>
+                    </div>
+                </div>
+            </div>
+
+            <div id="lens-progress" class="flex flex-col gap-4" hidden>
+                <h3 id="lens-progress-title" class="font-semibold"></h3>
+                <div class="grid grid-cols-1 md:grid-cols-[1fr_280px] gap-4">
+                    <div class="camera-preview">
+                        <img id="distortion-feed" alt="Camera feed" hidden>
+                        <div id="distortion-feed-overlay"
+                             class="absolute top-2 left-2 font-mono text-sm font-bold pointer-events-none"
+                             style="text-shadow: 0 1px 3px rgba(0,0,0,0.9);" hidden></div>
+                        <div id="distortion-feed-placeholder" class="absolute inset-0 flex items-center justify-center p-4 text-center text-white/70">Connecting to camera</div>
+                    </div>
+
+                    <div class="flex flex-col gap-3">
+                        <div>
+                            <div class="flex items-center gap-2">
+                                <progress class="progress progress-primary flex-1" id="distortion-progress-bar" value="0" max="100"></progress>
+                                <span id="distortion-progress-pct" class="text-xs font-mono w-9 text-right">0%</span>
+                            </div>
+                            <div id="distortion-status" class="text-sm font-semibold mt-1">Starting</div>
+                            <div id="distortion-hint" class="text-sm text-warning min-h-5 mt-1"></div>
+                        </div>
+
+                        <ul class="text-sm space-y-1" id="lens-requirements">
+                            <li id="req-images"></li>
+                            <li id="req-coverage"></li>
+                            <li id="req-tilt"></li>
+                            <li id="req-distance"></li>
+                        </ul>
+
+                        <div>
+                            <div class="text-xs opacity-70 mb-1">Where the board has been</div>
+                            <div id="distortion-coverage-grid" class="coverage-grid"></div>
+                        </div>
+                    </div>
+                </div>
+
+                <details class="collapse collapse-arrow bg-base-300 border border-base-300">
+                    <summary class="collapse-title text-sm font-semibold">Detailed log</summary>
+                    <div class="collapse-content">
+                        <div id="distortion-log-content" class="terminal h-48"></div>
+                    </div>
+                </details>
+
+                <div>
+                    <button class="btn btn-error btn-sm" onclick="distortionCalibration.stopCalibration()">Stop</button>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    {# ---------------- Ball ---------------- #}
+    <section id="ball" class="cal-section card bg-base-200 border border-base-300 shadow-sm" hidden>
+        <div class="card-body p-4 sm:p-6 gap-4">
+            <div class="flex flex-wrap items-start justify-between gap-3">
+                <div class="min-w-0">
+                    <h2 class="card-title">Ball calibration</h2>
+                    <p class="text-sm opacity-70">Measures where each camera points so PiTrac can place the ball in 3D. Redo it after moving or bumping a camera.</p>
+                </div>
+                <div class="join" role="radiogroup" aria-label="Camera">
+                    <input class="join-item btn btn-sm" type="radio" name="ball-camera" value="camera1" aria-label="Camera 1" checked>
+                    <input class="join-item btn btn-sm" type="radio" name="ball-camera" value="camera2" aria-label="Camera 2">
+                    <input class="join-item btn btn-sm" type="radio" name="ball-camera" value="both" aria-label="Both">
+                </div>
+            </div>
+
+            <ol class="list-decimal list-inside space-y-1 text-sm">
+                <li>Set up the calibration rig in front of PiTrac.</li>
+                <li>Camera 1: put one ball on the floor at the Ball 1 spot.</li>
+                <li>Camera 2: put one ball at the Ball 2 spot on the rig, in mid-air.</li>
+                <li>Stop PiTrac from the header.</li>
+            </ol>
+
+            <div id="position-locked" class="alert alert-warning alert-soft" hidden></div>
+
+            <div class="flex flex-wrap gap-2">
+                <button class="btn btn-primary btn-sm" id="position-start-btn" onclick="calibration.startPosition()">Calibrate</button>
+                <button class="btn btn-error btn-sm" id="position-stop-btn" onclick="calibration.stopPosition()" hidden>Stop</button>
+            </div>
+
+            <div id="position-progress" hidden>
+                <progress class="progress progress-primary w-full"></progress>
+                <div class="text-sm font-semibold mt-1" id="position-progress-title"></div>
+                <div class="text-sm opacity-70" id="position-progress-message"></div>
+            </div>
+
+            <div id="position-results" class="flex flex-col gap-2"></div>
+        </div>
+    </section>
+
+</div>
+{% endblock %}
+
+{% block extra_scripts %}
+<script src="/static/js/setup.js?v={{ asset_version }}"></script>
+<script src="/static/js/distortion_calibration.js?v={{ asset_version }}"></script>
+<script src="/static/js/calibration.js?v={{ asset_version }}"></script>
+{% endblock %}

@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 PiTrac contributors
+// Narrow polkit authorization for Board v4: allows pitrac-web ONLY to
+// start/stop/restart pitrac-lm.service. No other units, no reboot, no sudo.
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.freedesktop.systemd1.manage-units" &&
+        subject.user === "pitrac-web" &&
+        action.lookup("unit") === "pitrac-lm.service") {
+        var verb = action.lookup("verb");
+        if (verb === "start" || verb === "stop" || verb === "restart") {
+            return polkit.Result.YES;
+        }
+    }
+});

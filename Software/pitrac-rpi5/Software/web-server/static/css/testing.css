@@ -1,0 +1,43 @@
+/* Testing page: only styles daisyUI/Tailwind can't handle */
+
+/* Tool cards (built dynamically by JS) */
+.tool-card {
+    background: var(--color-base-100);
+    border: 1px solid var(--color-base-300);
+    border-radius: 0.5rem;
+    padding: 1rem;
+    transition: border-color 0.2s ease;
+}
+
+.tool-card.running {
+    border-color: var(--color-warning);
+}
+
+.tool-name {
+    margin: 0;
+    font-size: 1rem;
+    font-weight: 600;
+}
+
+.tool-description {
+    margin: 0;
+    opacity: 0.6;
+    font-size: 0.875rem;
+    line-height: 1.4;
+}
+
+.tool-actions {
+    display: flex;
+    gap: 0.5rem;
+}
+
+.tool-actions .btn {
+    flex: 1;
+}
+
+/* Upload drag-over state (JS toggles this) */
+.upload-area.drag-over {
+    border-color: var(--color-primary) !important;
+    background: color-mix(in oklch, var(--color-primary) 8%, transparent) !important;
+    transform: scale(1.02);
+}

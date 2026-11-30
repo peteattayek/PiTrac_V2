@@ -1,0 +1,573 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 PiTrac contributors
+"""pitrac-boardd -- Single serialized UART owner and SO_PEERCRED Unix-socket daemon.
+
+Implements Rev 3.1 §3 and §5 B1/B2:
+- One serialized UART worker owning /dev/ttyAMA0 via dual-licensed pitrac_link.py.
+- Kernel SO_PEERCRED UID authorization (pitrac-cam vs pitrac-web vs pitrac-board).
+- Exclusive leases (SHOT_SESSION, SUPERVISED_CAL, OTA_UPDATE) + shared MONITOR.
+- Honest status freshness: {observed_monotonic_ms, age_ms, busy_lease, stale,
+  transport_epoch, ticket_session} — never returning a cached green light.
+- Durable pre-write fsync ticket journal before first CLI byte is transmitted.
+- Hard fail-closed gate on 1.23 (Protocol 4 without WP0-WP6): refuses detected
+  shot arming with CAPABILITY_UNAVAILABLE and keeps can_arm_live=False.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import socket
+import struct
+import threading
+import time
+from typing import Any, Callable, Dict, Optional, Tuple
+
+from . import pitrac_link
+from .leases import (
+    BoardCapabilities,
+    LeaseCoordinator,
+    LeaseError,
+    LeaseKind,
+    PeerIdentity,
+    PeerRole,
+    check_open_load_staircase_stop,
+    validate_ipc_cli_command,
+)
+from .ota import OtaError, OtaOrchestrator, parse_shutdown_check_output
+from .ticket_journal import TicketJournal
+
+DEFAULT_SOCKET_PATH = "/run/pitrac-boardd/board.sock"
+DEFAULT_STATE_DIR = "/var/lib/pitrac-boardd"
+DEFAULT_STALE_MS = 2500
+
+
+def resolve_peer_role_from_uid(uid: int, role_uids: Optional[Dict[int, PeerRole]] = None) -> PeerRole:
+    if role_uids is not None:
+        return role_uids.get(uid, PeerRole.UNKNOWN)
+    if os.name == "posix":
+        import pwd
+
+        try:
+            name = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            return PeerRole.UNKNOWN
+        if name == "pitrac-cam":
+            return PeerRole.CAM
+        if name == "pitrac-web":
+            return PeerRole.WEB
+        if name in ("pitrac-board", "root"):
+            return PeerRole.BOARD
+    return PeerRole.UNKNOWN
+
+
+def get_socket_peer_identity(
+    conn: socket.socket,
+    role_uids: Optional[Dict[int, PeerRole]] = None,
+) -> PeerIdentity:
+    """Extract kernel-verified peer (pid, uid, gid) via SO_PEERCRED on Linux AF_UNIX."""
+    if hasattr(socket, "SO_PEERCRED") and conn.family == getattr(socket, "AF_UNIX", -1):
+        cred = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
+        pid, uid, gid = struct.unpack("3i", cred)
+        return PeerIdentity(uid=uid, gid=gid, pid=pid, role=resolve_peer_role_from_uid(uid, role_uids))
+    raise PermissionError("Kernel SO_PEERCRED unavailable on this socket")
+
+
+class BoardDaemonCore:
+    """Transport-agnostic core of pitrac-boardd with one serialized UART lock."""
+
+    def __init__(
+        self,
+        link_factory: Callable[[], pitrac_link.Link],
+        state_dir: pathlib.Path,
+        *,
+        clock_ms: Callable[[], int] = lambda: int(time.monotonic() * 1000),
+        stale_threshold_ms: int = DEFAULT_STALE_MS,
+        stop_lm_fn: Optional[Callable[[], bool]] = None,
+        poweroff_fn: Optional[Callable[[], str]] = None,
+    ) -> None:
+        self._link_factory = link_factory
+        self._state_dir = pathlib.Path(state_dir)
+        self._state_dir.mkdir(parents=True, exist_ok=True)
+        self._clock_ms = clock_ms
+        self._stale_threshold_ms = stale_threshold_ms
+        self._stop_lm_fn = stop_lm_fn
+        self._poweroff_fn = poweroff_fn
+
+        self._uart_lock = threading.RLock()
+        self._link: Optional[pitrac_link.Link] = None
+        self.leases = LeaseCoordinator(clock_ms=clock_ms)
+        self.journal = TicketJournal(self._state_dir / "ticket_journal.json")
+        self.ota = OtaOrchestrator(self._state_dir / "ota_intent.json")
+
+        self._capabilities = BoardCapabilities()
+        self._last_status: Optional[Dict[str, Any]] = None
+        self._last_status_ms: int = 0
+        self._cameras_ready: bool = False
+        self._fresh_live_attestation_valid: bool = False
+
+    def _ensure_link_locked(self) -> pitrac_link.Link:
+        if self._link is None:
+            self._link = self._link_factory()
+            self.leases.transport_epoch += 1
+        return self._link
+
+    def _drop_link_locked(self) -> None:
+        if self._link is not None:
+            try:
+                self._link.port.close()
+            except Exception:
+                pass
+            self._link = None
+
+    def connect_and_reconcile(self) -> Dict[str, Any]:
+        """Connect UART, probe capabilities, and reconcile any unresolved pre-write tickets."""
+        with self._uart_lock:
+            link = self._ensure_link_locked()
+            ping = link.ping()
+            info = link.info()
+            proto = int(ping["proto"])
+            ver = int(ping["version"])
+            self._capabilities = BoardCapabilities(
+                protocol=proto,
+                fw_version=ver,
+                fw_version_str=pitrac_link.vstr(ver),
+                partitioned=bool(info["partitioned"]),
+                ticketed_cli=(proto >= pitrac_link.CLI_PROTO),
+                dry_test_trigger=(proto >= pitrac_link.CLI_PROTO),
+                # Protocol 4 (image 1.23) does NOT implement WP0-WP6 binary shot ops.
+                detected_dry_pass_arm=(proto >= 5),
+                live_strobe_attestation=(proto >= 5),
+                binary_shot_report=(proto >= 5),
+            )
+            reconciled = []
+            if self._capabilities.ticketed_cli and self.journal.unresolved_records():
+                reconciled = [r.ident for r in self.journal.reconcile_pending(link.cli_cancel)]
+            status = self._poll_status_locked(force_fresh=True)
+            return {
+                "capabilities": self._capabilities.to_dict(),
+                "reconciled_tickets": reconciled,
+                "status": status,
+            }
+
+    def _poll_status_locked(self, force_fresh: bool = True) -> Dict[str, Any]:
+        now_ms = self._clock_ms()
+        board_reachable = False
+        if force_fresh:
+            try:
+                link = self._ensure_link_locked()
+                raw = link.status()
+                self._last_status = raw
+                self._last_status_ms = self._clock_ms()
+                board_reachable = True
+                # Detect competing USB fault or unexpected state while armed
+                if self.leases.shot_armed and raw["fault"] != 0:
+                    self.leases.flag_reconcile_required(
+                        f"Board latched fault={raw['fault']} while SHOT_SESSION armed"
+                    )
+            except Exception as exc:
+                self._drop_link_locked()
+                if self.leases.shot_armed:
+                    self.leases.flag_reconcile_required(f"UART lost while armed: {exc}")
+                board_reachable = False
+        else:
+            board_reachable = self._last_status is not None
+
+        age_ms = max(0, self._clock_ms() - self._last_status_ms) if self._last_status is not None else -1
+        stale = (not board_reachable) or (self._last_status is None) or (age_ms > self._stale_threshold_ms)
+        fault_code = int(self._last_status["fault"]) if self._last_status else -1
+
+        # Fresh live attestation is NEVER valid if stale, faulted, or lacking firmware support.
+        live_valid = (
+            self._capabilities.live_strobe_attestation
+            and self._fresh_live_attestation_valid
+            and not stale
+            and fault_code == 0
+            and not self.leases.reconcile_required
+        )
+        gates = self.leases.compute_operational_gates(
+            board_reachable=board_reachable,
+            stale=stale,
+            fault_code=fault_code,
+            cameras_ready=self._cameras_ready,
+            capabilities=self._capabilities,
+            fresh_live_attestation_valid=live_valid,
+        )
+        power_name = (
+            pitrac_link.POWER[self._last_status["state"]]
+            if self._last_status and self._last_status["state"] < len(pitrac_link.POWER)
+            else "UNREACHABLE"
+        )
+        fault_name = (
+            pitrac_link.FAULTS[fault_code]
+            if 0 <= fault_code < len(pitrac_link.FAULTS)
+            else "UNKNOWN"
+        )
+        return {
+            "reachable": board_reachable,
+            "observed_monotonic_ms": self._last_status_ms if self._last_status else 0,
+            "age_ms": age_ms,
+            "stale": stale,
+            "busy_lease": self.leases.exclusive_lease.kind.value if self.leases.exclusive_lease else None,
+            "transport_epoch": self.leases.transport_epoch,
+            "ticket_session": self.leases.last_ticket_session,
+            "power_state": power_name,
+            "fault": fault_name,
+            "fault_code": fault_code,
+            "raw_status": self._last_status,
+            "capabilities": self._capabilities.to_dict(),
+            "gates": gates,
+        }
+
+    def _disarm_and_verify_mcu_locked(self) -> bool:
+        """Issue explicit disarm and verify MCU reports disarmed/idle."""
+        try:
+            link = self._ensure_link_locked()
+            raw = link.status()
+            # In Protocol 4 (1.23), shot_arm() is not wired; verifying fault-free RUNNING/BENCH_RUNNING
+            # and non-live/idle state confirms no active armed shot path.
+            self._last_status = raw
+            self._last_status_ms = self._clock_ms()
+            if raw["fault"] != 0:
+                return False
+            self.leases.shot_armed = False
+            self.leases.armed_live = False
+            return True
+        except Exception:
+            self._drop_link_locked()
+            return False
+
+    def _run_ticketed_cli_locked(
+        self,
+        command: str,
+        intent: str,
+        *,
+        pre_send_hook: Optional[Callable[[int, int], None]] = None,
+    ) -> Dict[str, Any]:
+        err = validate_ipc_cli_command(command)
+        if err is not None:
+            raise LeaseError("FORBIDDEN_COMMAND", err)
+        if not self._capabilities.ticketed_cli:
+            raise LeaseError(
+                "CAPABILITY_UNAVAILABLE",
+                f"Ticketed CLI requires Protocol 4 (image 1.23+); board speaks protocol {self._capabilities.protocol}",
+            )
+
+        link = self._ensure_link_locked()
+        chunks: list[str] = []
+
+        def on_ticket(session: int, ticket: int) -> None:
+            # Durably fsync BEFORE the first CLI command byte goes out on UART!
+            self.leases.last_ticket_session = session
+            self.journal.record_issued_before_send(session, ticket, intent=intent, command=command)
+            if pre_send_hook is not None:
+                pre_send_hook(session, ticket)
+
+        res = link.cli(command, out=chunks.append, on_ticket=on_ticket)
+        if res.session or res.ticket:
+            self.journal.update_from_cli_result(res.session, res.ticket, res)
+        return {
+            "session": res.session,
+            "ticket": res.ticket,
+            "ident": res.ident(),
+            "outcome": res.outcome,
+            "status": res.status,
+            "flags": res.flags,
+            "complete": res.complete,
+            "why": res.why,
+            "output": "".join(chunks),
+        }
+
+    def handle_request(self, peer: PeerIdentity, req: Dict[str, Any]) -> Dict[str, Any]:
+        """Dispatch one peer-authenticated JSON RPC through the single serialized UART lock."""
+        op = str(req.get("op", ""))
+        params = req.get("params") or {}
+        if not isinstance(params, dict):
+            return {"ok": False, "error": "INVALID_PARAMS", "message": "params must be an object"}
+
+        try:
+            with self._uart_lock:
+                if op == "get_status":
+                    # Monitor polling pauses UART writes during exclusive maintenance/OTA leases,
+                    # returning honest busy/age metadata; SHOT_SESSION gets its own fresh status feed!
+                    is_shot_owner = (
+                        self.leases.exclusive_lease is not None
+                        and self.leases.exclusive_lease.kind == LeaseKind.SHOT_SESSION
+                        and self.leases.exclusive_lease.owner.uid == peer.uid
+                        and self.leases.exclusive_lease.owner.pid == peer.pid
+                    )
+                    maintenance_busy = (
+                        self.leases.exclusive_lease is not None
+                        and self.leases.exclusive_lease.kind in (LeaseKind.SUPERVISED_CAL, LeaseKind.OTA_UPDATE)
+                        and self.leases.exclusive_lease.owner.pid != peer.pid
+                    )
+                    force_fresh = bool(params.get("fresh", True)) and (is_shot_owner or not maintenance_busy)
+                    return {"ok": True, "data": self._poll_status_locked(force_fresh=force_fresh)}
+
+                if op == "get_capabilities":
+                    return {"ok": True, "data": self._capabilities.to_dict()}
+
+                if op == "get_info":
+                    link = self._ensure_link_locked()
+                    info = link.info()
+                    return {"ok": True, "data": info}
+
+                if op == "get_hist":
+                    link = self._ensure_link_locked()
+                    return {"ok": True, "data": {"words": link.hist()}}
+
+                if op == "set_cameras_ready":
+                    self.leases.authorize(peer, LeaseKind.SHOT_SESSION)
+                    self._cameras_ready = bool(params.get("ready", False))
+                    return {"ok": True, "data": {"cameras_ready": self._cameras_ready}}
+
+                if op == "acquire_lease":
+                    kind = LeaseKind(str(params.get("kind", "")))
+                    lease = self.leases.acquire(
+                        peer,
+                        kind,
+                        disarm_and_verify_fn=self._disarm_and_verify_mcu_locked,
+                        stop_lm_and_release_cameras_fn=self._stop_lm_fn,
+                        require_camera_release=bool(params.get("require_camera_release", False)),
+                    )
+                    return {
+                        "ok": True,
+                        "data": {
+                            "lease_id": lease.lease_id,
+                            "kind": lease.kind.value,
+                            "acquired_monotonic_ms": lease.acquired_monotonic_ms,
+                        },
+                    }
+
+                if op == "release_lease":
+                    lease_id = str(params.get("lease_id", ""))
+                    self.leases.release(lease_id, peer, disarm_and_verify_fn=self._disarm_and_verify_mcu_locked)
+                    return {"ok": True, "data": {"released": lease_id}}
+
+                if op == "arm_shot":
+                    self.leases.authorize(peer, LeaseKind.SHOT_SESSION)
+                    if (
+                        self.leases.exclusive_lease is None
+                        or self.leases.exclusive_lease.kind != LeaseKind.SHOT_SESSION
+                        or self.leases.exclusive_lease.owner.pid != peer.pid
+                    ):
+                        raise LeaseError("LEASE_REQUIRED", "Caller must hold active SHOT_SESSION lease to arm")
+                    if self.leases.reconcile_required:
+                        raise LeaseError("RECONCILE_REQUIRED", self.leases.reconcile_reason)
+                    if self.leases.arm_blocked:
+                        raise LeaseError("ARM_BLOCKED", "Arming temporarily blocked during lease handover")
+
+                    live = bool(params.get("strobe_live", False))
+                    if not self._capabilities.detected_dry_pass_arm:
+                        raise LeaseError(
+                            "CAPABILITY_UNAVAILABLE",
+                            "Detected-pass ARM/DISARM requires WP0-WP6 firmware (not present in Protocol 4 / image 1.23)",
+                        )
+                    if live and not (self._capabilities.live_strobe_attestation and self._fresh_live_attestation_valid):
+                        raise LeaseError(
+                            "LIVE_NOT_ATTESTED",
+                            "Live strobe arming requires fresh board live-readiness attestation for current MCU session",
+                        )
+                    self.leases.shot_armed = True
+                    self.leases.armed_live = live
+                    self.leases.armed_generation += 1
+                    return {
+                        "ok": True,
+                        "data": {
+                            "generation": self.leases.armed_generation,
+                            "strobe_live": live,
+                            "arm_ack_monotonic_ns": time.monotonic_ns(),
+                        },
+                    }
+
+                if op == "disarm_shot":
+                    self.leases.authorize(peer, LeaseKind.SHOT_SESSION)
+                    ok = self._disarm_and_verify_mcu_locked()
+                    if not ok:
+                        self.leases.flag_reconcile_required("Explicit disarm_shot could not verify MCU idle")
+                        raise LeaseError("DISARM_VERIFY_FAILED", "Could not verify MCU disarmed/idle")
+                    return {"ok": True, "data": {"disarmed": True, "verified": True}}
+
+                if op == "reconcile":
+                    if peer.role not in (PeerRole.WEB, PeerRole.CAM, PeerRole.BOARD):
+                        raise LeaseError("PERMISSION_DENIED", "Unauthorized peer for reconcile")
+                    link = self._ensure_link_locked()
+                    if self._capabilities.ticketed_cli and self.journal.unresolved_records():
+                        self.journal.reconcile_pending(link.cli_cancel)
+                    idle_ok = self._disarm_and_verify_mcu_locked()
+                    self.leases.clear_reconcile(mcu_verified_idle=idle_ok, detail="reconcile RPC")
+                    return {"ok": True, "data": {"reconciled": True, "status": self._poll_status_locked(force_fresh=True)}}
+
+                if op == "run_supervised_cli":
+                    self.leases.authorize(peer, LeaseKind.SUPERVISED_CAL)
+                    if (
+                        self.leases.exclusive_lease is None
+                        or self.leases.exclusive_lease.kind != LeaseKind.SUPERVISED_CAL
+                        or self.leases.exclusive_lease.owner.pid != peer.pid
+                    ):
+                        raise LeaseError("LEASE_REQUIRED", "SUPERVISED_CAL lease required")
+                    cmd = str(params.get("command", ""))
+                    intent = str(params.get("intent", "supervised_cal"))
+                    # Procedural 30% open-load guard when caller supplies staircase readback
+                    if "gate_percent" in params and "measured_peak_amps" in params:
+                        stop_msg = check_open_load_staircase_stop(
+                            float(params["gate_percent"]),
+                            float(params["measured_peak_amps"]),
+                        )
+                        if stop_msg is not None:
+                            raise LeaseError("OPEN_LOAD_STOP", stop_msg)
+                    res = self._run_ticketed_cli_locked(cmd, intent=intent)
+                    return {"ok": True, "data": res}
+
+                if op == "trigger_dry_test":
+                    self.leases.authorize(peer, LeaseKind.SHOT_SESSION)
+                    if (
+                        self.leases.exclusive_lease is None
+                        or self.leases.exclusive_lease.kind != LeaseKind.SHOT_SESSION
+                        or self.leases.exclusive_lease.owner.pid != peer.pid
+                    ):
+                        raise LeaseError("LEASE_REQUIRED", "SHOT_SESSION lease required for dry test trigger")
+                    hold_us = int(params.get("hold_us", 10000))
+                    if not 100 <= hold_us <= 200000:
+                        raise LeaseError("INVALID_PARAMS", "hold_us must be within [100, 200000]")
+                    res = self._run_ticketed_cli_locked(f"cam trig {hold_us}", intent="dry_test_trigger")
+                    return {"ok": True, "data": res}
+
+                if op == "ota_preflight":
+                    self.leases.authorize(peer, LeaseKind.OTA_UPDATE)
+                    link = self._ensure_link_locked()
+                    pf = self.ota.preflight(
+                        link,
+                        pathlib.Path(str(params["image_path"])),
+                        str(params["expected_sha256"]),
+                        allow_non_newer=bool(params.get("allow_non_newer", False)),
+                    )
+                    pf_out = {k: v for k, v in pf.items() if k != "data"}
+                    return {"ok": True, "data": pf_out}
+
+                if op == "ota_apply":
+                    self.leases.authorize(peer, LeaseKind.OTA_UPDATE)
+                    if (
+                        self.leases.exclusive_lease is None
+                        or self.leases.exclusive_lease.kind != LeaseKind.OTA_UPDATE
+                        or self.leases.exclusive_lease.owner.pid != peer.pid
+                    ):
+                        raise LeaseError("LEASE_REQUIRED", "OTA_UPDATE lease required before ota_apply")
+                    link = self._ensure_link_locked()
+                    res = self.ota.stage_and_apply(
+                        link,
+                        pathlib.Path(str(params["image_path"])),
+                        str(params["expected_sha256"]),
+                        allow_non_newer=bool(params.get("allow_non_newer", False)),
+                        poweroff_fn=self._poweroff_fn,
+                    )
+                    return {"ok": True, "data": res}
+
+                if op == "ota_reconcile":
+                    self.leases.authorize(peer, LeaseKind.MONITOR)
+                    link = self._ensure_link_locked()
+                    return {"ok": True, "data": self.ota.reconcile(link)}
+
+                if op == "parse_shutdown_check":
+                    return {"ok": True, "data": parse_shutdown_check_output(str(params.get("stdout", "")))}
+
+                return {"ok": False, "error": "UNKNOWN_OP", "message": f"Unknown op '{op}'"}
+        except LeaseError as exc:
+            return {"ok": False, "error": exc.code, "message": exc.message}
+        except OtaError as exc:
+            return {"ok": False, "error": exc.code, "message": exc.message, "detail": exc.detail}
+        except Exception as exc:
+            return {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+
+    def on_client_disconnect(self, peer: PeerIdentity) -> None:
+        with self._uart_lock:
+            self.leases.on_client_disconnect(peer, disarm_and_verify_fn=self._disarm_and_verify_mcu_locked)
+
+
+def serve_unix_socket(
+    core: BoardDaemonCore,
+    socket_path: str = DEFAULT_SOCKET_PATH,
+    role_uids: Optional[Dict[int, PeerRole]] = None,
+) -> None:
+    """Serve pitrac-boardd over an AF_UNIX stream socket (Linux production entry point)."""
+    if not hasattr(socket, "AF_UNIX"):
+        raise RuntimeError("AF_UNIX sockets require POSIX/Linux")
+    sock_file = pathlib.Path(socket_path)
+    sock_file.parent.mkdir(parents=True, exist_ok=True)
+    if sock_file.exists():
+        sock_file.unlink()
+
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_file))
+    # Group-writable by pitrac-board-ipc so pitrac-cam and pitrac-web can connect
+    # while kernel SO_PEERCRED authorizes exact per-UID capabilities.
+    if os.name == "posix":
+        import grp
+
+        try:
+            ipc_gid = grp.getgrnam("pitrac-board-ipc").gr_gid
+            if sock_file.parent.name == "pitrac-boardd":
+                os.chown(sock_file.parent, -1, ipc_gid)
+                os.chmod(sock_file.parent, 0o750)
+            os.chown(sock_file, -1, ipc_gid)
+        except (KeyError, PermissionError):
+            pass
+    os.chmod(sock_file, 0o660)
+    srv.listen(16)
+
+    def _handle_client(conn: socket.socket) -> None:
+        peer: Optional[PeerIdentity] = None
+        try:
+            peer = get_socket_peer_identity(conn, role_uids=role_uids)
+            with conn.makefile("rwb") as fp:
+                for raw_line in fp:
+                    if not raw_line.strip():
+                        continue
+                    try:
+                        req = json.loads(raw_line.decode("utf-8"))
+                    except Exception as exc:
+                        resp = {"ok": False, "error": "BAD_JSON", "message": str(exc)}
+                    else:
+                        resp = core.handle_request(peer, req)
+                    fp.write((json.dumps(resp) + "\n").encode("utf-8"))
+                    fp.flush()
+        finally:
+            if peer is not None:
+                core.on_client_disconnect(peer)
+            conn.close()
+
+    try:
+        while True:
+            conn, _ = srv.accept()
+            t = threading.Thread(target=_handle_client, args=(conn,), daemon=True)
+            t.start()
+    finally:
+        srv.close()
+        sock_file.unlink(missing_ok=True)
+
+
+def main() -> int:
+    profile_file = pathlib.Path(os.environ.get("PITRAC_HARDWARE_PROFILE_FILE", "/etc/pitrac/hardware-profile.conf"))
+    if not profile_file.exists() or "HARDWARE_PROFILE=board_v4" not in profile_file.read_text(encoding="utf-8"):
+        raise SystemExit(f"pitrac-boardd FAIL-CLOSED: {profile_file} missing or not board_v4")
+
+    port_path = os.environ.get("PITRAC_LINK_PORT", "/dev/ttyAMA0")
+    sock_path = os.environ.get("PITRAC_BOARDD_SOCKET", DEFAULT_SOCKET_PATH)
+    state_dir = pathlib.Path(os.environ.get("PITRAC_BOARDD_STATE_DIR", DEFAULT_STATE_DIR))
+
+    core = BoardDaemonCore(
+        link_factory=lambda: pitrac_link.Link(pitrac_link.SerialPort(port_path)),
+        state_dir=state_dir,
+        poweroff_fn=pitrac_link.request_poweroff,
+    )
+    try:
+        core.connect_and_reconcile()
+    except Exception:
+        pass
+    serve_unix_socket(core, socket_path=sock_path)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

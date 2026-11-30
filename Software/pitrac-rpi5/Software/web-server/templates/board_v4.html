@@ -1,0 +1,220 @@
+{# SPDX-License-Identifier: GPL-2.0-only #}
+{# Copyright (C) 2026 PiTrac contributors #}
+{% extends "base.html" %}
+{% block title %}PiTrac V2 — Board v4 &amp; Mira220 Cockpit{% endblock %}
+
+{% block content %}
+<div class="space-y-4">
+  <!-- Top Header + Live RP2354B Status Bar -->
+  <div class="card bg-base-200 border border-base-300 shadow-sm">
+    <div class="card-body p-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h1 class="text-xl font-bold flex items-center gap-2">
+            <i data-lucide="circuit-board" class="w-5 h-5 text-primary"></i>
+            PiTrac V2 — Board v4 (RP2354B) &amp; Dual Mira220
+          </h1>
+          <p class="text-xs opacity-70">Least-privilege 3-user architecture: pitrac-boardd · pitrac-camd · pitrac-web</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-2">
+          <span id="v4-conn-badge" class="badge badge-neutral gap-1">Checking board…</span>
+          <span id="v4-fw-badge" class="badge badge-outline">FW —</span>
+          <span id="v4-rail-badge" class="badge badge-outline">Rail —</span>
+          <button type="button" class="btn btn-xs btn-ghost gap-1" onclick="refreshBoardAll()">
+            <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i> Refresh
+          </button>
+          <button type="button" class="btn btn-xs btn-outline btn-warning" onclick="reconcileBoard()">
+            Reconcile
+          </button>
+        </div>
+      </div>
+
+      <!-- Operational Gates & Halt Telemetry -->
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-3" id="v4-gates-grid">
+        <div class="stat bg-base-100 rounded-box p-3 border border-base-300">
+          <div class="stat-title text-xs">Diagnostics Gate</div>
+          <div class="stat-value text-base" id="gate-diag">—</div>
+          <div class="stat-desc text-xs" id="gate-lease">Lease: none</div>
+        </div>
+        <div class="stat bg-base-100 rounded-box p-3 border border-base-300">
+          <div class="stat-title text-xs">Detected-Pass Dry / Live</div>
+          <div class="stat-value text-base" id="gate-arm">—</div>
+          <div class="stat-desc text-xs" id="gate-caps">Protocol —</div>
+        </div>
+        <div class="stat bg-base-100 rounded-box p-3 border border-base-300">
+          <div class="stat-title text-xs">Halt Telemetry (LINK_HIST)</div>
+          <div class="stat-value text-base" id="v4-hist-summary">—</div>
+          <div class="stat-desc text-xs" id="v4-hist-detail">Boots / Shutdowns / Faults</div>
+        </div>
+        <div class="stat bg-base-100 rounded-box p-3 border border-base-300">
+          <div class="stat-title text-xs">Shutdown Hook (RPI5_ON)</div>
+          <div class="stat-value text-base" id="v4-shutdown-verdict">—</div>
+          <div class="stat-desc text-xs truncate" id="v4-shutdown-raw">Checking…</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Dual Mira220 Native V4L2 Live Preview, Focus & YOLO26 Alignment -->
+  <div class="card bg-base-200 border border-base-300 shadow-sm">
+    <div class="card-body p-4">
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 class="text-lg font-semibold flex items-center gap-2">
+            <i data-lucide="camera" class="w-5 h-5 text-primary"></i>
+            Dual Mira220 Native V4L2 Preview &amp; YOLO26 Alignment
+          </h2>
+          <p class="text-xs opacity-70" id="v4-cam-status-line">Checking pitrac-camd…</p>
+        </div>
+        <div class="flex flex-wrap items-center gap-3">
+          <label class="flex items-center gap-2 text-xs">
+            <span>Exposure:</span>
+            <input type="range" id="v4-exp-slider" min="1000" max="150000" step="1000" value="25000"
+                   class="range range-xs range-primary w-28" oninput="updateExpLabel()" />
+            <span id="v4-exp-label" class="font-mono w-14">25 ms</span>
+          </label>
+          <label class="label cursor-pointer gap-1.5 py-0">
+            <input type="checkbox" id="v4-yolo-toggle" class="checkbox checkbox-xs checkbox-primary" checked />
+            <span class="label-text text-xs">YOLO26 Overlay</span>
+          </label>
+          <button type="button" class="btn btn-sm btn-primary gap-1" id="v4-snap-btn" onclick="capturePreviewSnapshot()">
+            <i data-lucide="aperture" class="w-4 h-4"></i> Snapshot
+          </button>
+          <button type="button" class="btn btn-sm btn-outline gap-1" id="v4-live-btn" onclick="toggleAutoRefresh()">
+            <i data-lucide="play" class="w-4 h-4"></i> Live Preview
+          </button>
+        </div>
+      </div>
+
+      <!-- Guarded Single-Flash Preview Controls -->
+      <div class="flex flex-wrap items-center justify-between gap-2 bg-base-100 rounded-box p-3 border border-base-300 mt-2">
+        <div class="flex flex-wrap items-center gap-3">
+          <label class="label cursor-pointer gap-2 py-0">
+            <input type="checkbox" id="v4-flash-confirm" class="checkbox checkbox-xs checkbox-warning" />
+            <span class="label-text text-xs font-medium">
+              Live 850 nm flash safety check: garage clear, no eyes in beam, heatsink verified
+            </span>
+          </label>
+          <label class="flex items-center gap-1 text-xs">
+            Target A:
+            <input type="number" id="v4-flash-amps" value="3.5" min="1.0" max="5.5" step="0.5"
+                   class="input input-xs input-bordered w-16 font-mono" />
+          </label>
+          <label class="flex items-center gap-1 text-xs">
+            Pulse µs:
+            <input type="number" id="v4-flash-us" value="50" min="15" max="80" step="5"
+                   class="input input-xs input-bordered w-16 font-mono" />
+          </label>
+        </div>
+        <button type="button" class="btn btn-sm btn-warning gap-1" id="v4-flash-btn" onclick="captureGuardedFlash()">
+          <i data-lucide="zap" class="w-4 h-4"></i> Single-Flash Ball Snapshot
+        </button>
+      </div>
+      <div id="v4-flash-result" class="text-xs font-mono opacity-80 hidden"></div>
+
+      <!-- Side-by-side CAM0 & CAM1 Viewport -->
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-2">
+        <div class="bg-base-100 rounded-box p-3 border border-base-300">
+          <div class="flex items-center justify-between text-xs mb-1">
+            <span class="font-semibold">CAM0 <span id="cam0-dev" class="opacity-60 font-mono"></span></span>
+            <span id="cam0-metrics" class="font-mono opacity-80">Waiting for capture…</span>
+          </div>
+          <div class="aspect-[8/7] bg-black rounded overflow-hidden flex items-center justify-center">
+            <img id="cam0-img" src="/images/v4_live_cam0_ball.png" alt="CAM0 preview"
+                 class="w-full h-full object-contain"
+                 onerror="this.style.opacity='0.2'" onload="this.style.opacity='1'" />
+          </div>
+          <div id="cam0-yolo" class="text-xs font-mono mt-1 opacity-80"></div>
+        </div>
+
+        <div class="bg-base-100 rounded-box p-3 border border-base-300">
+          <div class="flex items-center justify-between text-xs mb-1">
+            <span class="font-semibold">CAM1 <span id="cam1-dev" class="opacity-60 font-mono"></span></span>
+            <span id="cam1-metrics" class="font-mono opacity-80">Waiting for capture…</span>
+          </div>
+          <div class="aspect-[8/7] bg-black rounded overflow-hidden flex items-center justify-center">
+            <img id="cam1-img" src="/images/v4_live_cam1_ball.png" alt="CAM1 preview"
+                 class="w-full h-full object-contain"
+                 onerror="this.style.opacity='0.2'" onload="this.style.opacity='1'" />
+          </div>
+          <div id="cam1-yolo" class="text-xs font-mono mt-1 opacity-80"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Interactive M5a RAW12 ChArUco Calibration & Safe Diagnostics Row -->
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <!-- M5a RAW12 ChArUco Intrinsics -->
+    <div class="card bg-base-200 border border-base-300 shadow-sm">
+      <div class="card-body p-4 space-y-3">
+        <div class="flex items-center justify-between">
+          <div>
+            <h2 class="text-lg font-semibold flex items-center gap-2">
+              <i data-lucide="grid-3x3" class="w-5 h-5 text-primary"></i>
+              M5a RAW12 ChArUco Intrinsics
+            </h2>
+            <p class="text-xs opacity-70">Target: DICT_5X5_250 · 11×8 squares · 20 mm / 15 mm · Pose-disjoint holdout ≤ 0.50 px</p>
+          </div>
+          <span id="raw12-count-badge" class="badge badge-outline font-mono">0 / 25</span>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2 text-xs">
+          <label class="form-control">
+            <span class="label-text text-xs">Lens ID</span>
+            <input type="text" id="raw12-lens-id" value="mira220-stock" class="input input-xs input-bordered" />
+          </label>
+          <label class="form-control">
+            <span class="label-text text-xs">Focus Mark</span>
+            <input type="text" id="raw12-focus-mark" placeholder="e.g. 0.70m" class="input input-xs input-bordered" />
+          </label>
+        </div>
+
+        <div class="flex flex-wrap gap-2">
+          <button type="button" class="btn btn-sm btn-primary gap-1" id="raw12-cap-btn" onclick="captureRaw12Pair()">
+            <i data-lucide="camera" class="w-4 h-4"></i> Capture RAW12 Pair
+          </button>
+          <button type="button" class="btn btn-sm btn-success gap-1" id="raw12-solve-btn" onclick="solveRaw12Calibration()">
+            <i data-lucide="check-circle" class="w-4 h-4"></i> Solve &amp; Import
+          </button>
+          <button type="button" class="btn btn-sm btn-ghost gap-1" onclick="resetRaw12Session()">
+            <i data-lucide="trash-2" class="w-4 h-4"></i> Reset
+          </button>
+        </div>
+
+        <pre id="raw12-output" class="bg-base-100 rounded-box p-2 text-xs font-mono border border-base-300 max-h-48 overflow-auto">Loading calibration status…</pre>
+      </div>
+    </div>
+
+    <!-- Safe Board 5 Diagnostics CLI -->
+    <div class="card bg-base-200 border border-base-300 shadow-sm">
+      <div class="card-body p-4 space-y-3">
+        <div>
+          <h2 class="text-lg font-semibold flex items-center gap-2">
+            <i data-lucide="terminal" class="w-5 h-5 text-primary"></i>
+            RP2354B Supervised Diagnostics (DRY)
+          </h2>
+          <p class="text-xs opacity-70">Routed via pitrac-boardd ticketed Protocol 4 CLI (power-cut &amp; GPIO27 overrides blocked).</p>
+        </div>
+
+        <div class="flex flex-wrap gap-1.5">
+          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('id')">id</button>
+          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('stat')">stat</button>
+          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('strobe')">strobe</button>
+          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('cam')">cam</button>
+          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('adc 0 4096')">adc 0</button>
+          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('adc ringtest 100')">adc ringtest 100</button>
+          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('upd')">upd</button>
+          <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('cam trig 2000 5000')">cam trig (dry)</button>
+        </div>
+
+        <pre id="v4-diag-output" class="bg-base-100 rounded-box p-2 text-xs font-mono border border-base-300 h-48 overflow-auto">Click any diagnostic command above to query Board 5…</pre>
+      </div>
+    </div>
+  </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script src="/static/js/board_v4.js?v={{ asset_version }}"></script>
+{% endblock %}

@@ -1,0 +1,31 @@
+[Unit]
+Description=PiTrac Web Server
+After=network.target multi-user.target
+
+[Service]
+Type=simple
+Nice=10
+CPUWeight=50
+MemoryMax=512M
+User=@PITRAC_USER@
+Group=@PITRAC_GROUP@
+DynamicUser=no
+# Grant CAP_SYS_NICE to pitrac_lm (spawned by the web server) for SCHED_FIFO
+# in the motion detection trigger path. Uses ambient capabilities instead of
+# file capabilities (setcap) to avoid setting AT_SECURE, which would break
+# libcamera's secure_getenv() config file reading.
+AmbientCapabilities=CAP_SYS_NICE
+WorkingDirectory=/usr/lib/pitrac/web-server
+Environment="HOME=@PITRAC_HOME@"
+Environment="USER=@PITRAC_USER@"
+Environment="PATH=/usr/bin:/usr/local/bin"
+Environment="PYTHONPATH=/usr/lib/pitrac/web-server"
+ExecStart=/usr/lib/pitrac/web-server/.venv/bin/python /usr/lib/pitrac/web-server/main.py
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pitrac-web
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,42 @@
+/* Config page rows and groups rendered by config.js */
+
+.config-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.5rem;
+    padding: 0.75rem 0;
+    border-bottom: 1px solid color-mix(in oklch, var(--color-base-300) 70%, transparent);
+}
+.config-row:last-child { border-bottom: none; }
+.config-row[hidden] { display: none; }
+
+.config-row.is-pending {
+    box-shadow: inset 3px 0 0 var(--color-warning);
+    padding-left: 0.75rem;
+}
+
+.config-row-control {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.25rem;
+    min-width: 0;
+}
+.config-row-control .row-actions:empty { display: none; }
+
+@media (min-width: 768px) {
+    .config-row {
+        grid-template-columns: minmax(0, 1fr) minmax(14rem, 22rem);
+        gap: 1.5rem;
+        align-items: start;
+    }
+    .config-row-control { align-items: flex-end; }
+}
+
+.config-group-heading { margin-top: 1.25rem; }
+.config-group:first-child > .config-group-heading { margin-top: 0; }
+h3 + .config-group > .config-group-heading,
+h3 + .config-group-heading { margin-top: 0.75rem; }
+
+.config-search-group + .config-search-group { margin-top: 1.25rem; }
+.config-search-group > h3 { margin: 0.75rem 0 0.25rem; }

@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 PiTrac contributors
+[Unit]
+Description=PiTrac Board v4 Serial Link & Lease Daemon (pitrac-boardd)
+After=multi-user.target pitrac-rpi5-on.service
+Wants=pitrac-rpi5-on.service
+
+[Service]
+Type=simple
+User=pitrac-board
+Group=pitrac-board
+SupplementaryGroups=dialout gpio pitrac-board-ipc
+DynamicUser=no
+RuntimeDirectory=pitrac-boardd
+RuntimeDirectoryMode=0750
+StateDirectory=pitrac-boardd
+StateDirectoryMode=0750
+WorkingDirectory=/usr/lib/pitrac/boardd
+Environment="PYTHONPATH=/usr/lib/pitrac/boardd"
+Environment="PITRAC_HARDWARE_PROFILE_FILE=/etc/pitrac/hardware-profile.conf"
+Environment="PITRAC_LINK_PORT=/dev/ttyAMA0"
+Environment="PITRAC_BOARDD_SOCKET=/run/pitrac-boardd/board.sock"
+Environment="PITRAC_BOARDD_STATE_DIR=/var/lib/pitrac-boardd"
+ExecStartPre=/usr/lib/pitrac/verify-v4-boot.sh --boardd
+ExecStart=/usr/bin/python3 -m pitrac_boardd.daemon
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/run/pitrac-boardd /var/lib/pitrac-boardd
+DevicePolicy=closed
+DeviceAllow=/dev/ttyAMA0 rw
+DeviceAllow=char-gpiochip rw
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pitrac-boardd
+
+[Install]
+WantedBy=multi-user.target

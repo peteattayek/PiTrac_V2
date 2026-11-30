@@ -1,0 +1,49 @@
+/* Logs page: line colors inside the shared .terminal panel */
+
+.log-viewer:empty::before {
+    content: attr(data-empty);
+    opacity: 0.6;
+    font-style: italic;
+}
+
+.log-entry {
+    margin: 0;
+    padding: 0.25rem 0.5rem;
+    border-left: 3px solid transparent;
+}
+
+.log-entry:hover {
+    background: color-mix(in oklab, var(--color-neutral-content) 8%, transparent);
+}
+
+.log-entry.error {
+    color: var(--color-error);
+    border-left-color: var(--color-error);
+}
+
+.log-entry.warning {
+    color: var(--color-warning);
+    border-left-color: var(--color-warning);
+}
+
+.log-entry.info {
+    color: var(--color-info);
+    border-left-color: var(--color-info);
+}
+
+.log-entry.debug {
+    color: color-mix(in oklab, var(--color-neutral-content) 55%, transparent);
+    border-left-color: color-mix(in oklab, var(--color-neutral-content) 55%, transparent);
+}
+
+.log-timestamp {
+    opacity: 0.6;
+    margin-right: 0.5rem;
+}
+
+@media (max-width: 768px) {
+    .log-viewer {
+        font-size: 0.75rem;
+        padding: 0.75rem;
+    }
+}

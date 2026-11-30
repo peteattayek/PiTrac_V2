@@ -1,0 +1,242 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Copyright (C) 2026 PiTrac contributors
+ */
+
+#include "v4_board_client.hpp"
+
+#include <chrono>
+#include <cstring>
+
+#ifdef __linux__
+#include <cerrno>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
+
+namespace golf_sim::v4 {
+
+namespace {
+
+bool JsonContainsTrue(const std::string& json, const std::string& key) {
+    const std::string needle = "\"" + key + "\":";
+    auto pos = json.find(needle);
+    if (pos == std::string::npos) return false;
+    pos += needle.size();
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+    return json.compare(pos, 4, "true") == 0;
+}
+
+std::string JsonExtractString(const std::string& json, const std::string& key) {
+    const std::string needle = "\"" + key + "\":";
+    auto pos = json.find(needle);
+    if (pos == std::string::npos) return "";
+    pos += needle.size();
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+    if (pos >= json.size() || json[pos] != '"') return "";
+    ++pos;
+    auto end = json.find('"', pos);
+    if (end == std::string::npos) return "";
+    return json.substr(pos, end - pos);
+}
+
+int64_t JsonExtractInt64(const std::string& json, const std::string& key, int64_t fallback = 0) {
+    const std::string needle = "\"" + key + "\":";
+    auto pos = json.find(needle);
+    if (pos == std::string::npos) return fallback;
+    pos += needle.size();
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+    try {
+        return std::stoll(json.substr(pos));
+    } catch (...) {
+        return fallback;
+    }
+}
+
+}  // namespace
+
+UnixSocketBoardClient::UnixSocketBoardClient(std::string socket_path)
+    : socket_path_(std::move(socket_path)) {}
+
+UnixSocketBoardClient::~UnixSocketBoardClient() {
+    Disconnect();
+}
+
+void UnixSocketBoardClient::Disconnect() {
+#ifdef __linux__
+    if (fd_ >= 0) {
+        ::close(fd_);
+        fd_ = -1;
+    }
+#endif
+}
+
+bool UnixSocketBoardClient::EnsureConnected(std::string& err_out) {
+#ifdef __linux__
+    if (fd_ >= 0) return true;
+    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        err_out = "socket(AF_UNIX) failed: " + std::string(std::strerror(errno));
+        return false;
+    }
+    struct timeval tv{5, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (socket_path_.size() >= sizeof(addr.sun_path)) {
+        ::close(fd);
+        err_out = "pitrac-boardd socket path too long";
+        return false;
+    }
+    std::strncpy(addr.sun_path, socket_path_.c_str(), sizeof(addr.sun_path) - 1);
+    if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0) {
+        err_out = "Cannot connect to pitrac-boardd at " + socket_path_ + ": " + std::strerror(errno);
+        ::close(fd);
+        return false;
+    }
+    fd_ = fd;
+    return true;
+#else
+    err_out = "AF_UNIX pitrac-boardd client requires Linux";
+    return false;
+#endif
+}
+
+bool UnixSocketBoardClient::SendRpc(const std::string& request_json, std::string& response_json, std::string& err_out) {
+#ifdef __linux__
+    if (!EnsureConnected(err_out)) return false;
+
+    std::string line = request_json + "\n";
+    ssize_t wr = ::send(fd_, line.data(), line.size(), MSG_NOSIGNAL);
+    if (wr != static_cast<ssize_t>(line.size())) {
+        err_out = "Short send to pitrac-boardd";
+        Disconnect();
+        return false;
+    }
+
+    response_json.clear();
+    char buf[4096];
+    while (true) {
+        ssize_t n = ::recv(fd_, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            Disconnect();
+            break;
+        }
+        response_json.append(buf, static_cast<size_t>(n));
+        auto nl = response_json.find('\n');
+        if (nl != std::string::npos) {
+            response_json.resize(nl);
+            break;
+        }
+    }
+    if (response_json.empty()) {
+        err_out = "Empty response from pitrac-boardd";
+        return false;
+    }
+    return true;
+#else
+    (void)request_json;
+    response_json.clear();
+    err_out = "AF_UNIX pitrac-boardd client requires Linux";
+    return false;
+#endif
+}
+
+bool UnixSocketBoardClient::AcquireShotSessionLease(std::string& lease_id_out, std::string& err_out) {
+    std::string resp;
+    if (!SendRpc("{\"op\":\"acquire_lease\",\"params\":{\"kind\":\"SHOT_SESSION\"}}", resp, err_out)) {
+        return false;
+    }
+    if (!JsonContainsTrue(resp, "ok")) {
+        err_out = JsonExtractString(resp, "message");
+        if (err_out.empty()) err_out = "acquire_lease rejected";
+        return false;
+    }
+    lease_id_out = JsonExtractString(resp, "lease_id");
+    return !lease_id_out.empty();
+}
+
+bool UnixSocketBoardClient::ReleaseShotSessionLease(const std::string& lease_id, std::string& err_out) {
+    std::string resp;
+    bool ok = SendRpc("{\"op\":\"release_lease\",\"params\":{\"lease_id\":\"" + lease_id + "\"}}", resp, err_out);
+    Disconnect();
+    if (!ok) return false;
+    if (!JsonContainsTrue(resp, "ok")) {
+        err_out = JsonExtractString(resp, "message");
+        return false;
+    }
+    return true;
+}
+
+bool UnixSocketBoardClient::ArmOneShot(
+    bool strobe_live,
+    uint32_t& generation_out,
+    int64_t& arm_ack_monotonic_ns_out,
+    std::string& err_out) {
+
+    std::string resp;
+    const std::string live_str = strobe_live ? "true" : "false";
+    if (!SendRpc("{\"op\":\"arm_shot\",\"params\":{\"strobe_live\":" + live_str + "}}", resp, err_out)) {
+        return false;
+    }
+    if (!JsonContainsTrue(resp, "ok")) {
+        err_out = JsonExtractString(resp, "error") + ": " + JsonExtractString(resp, "message");
+        return false;
+    }
+    generation_out = static_cast<uint32_t>(JsonExtractInt64(resp, "generation", 0));
+    arm_ack_monotonic_ns_out = JsonExtractInt64(resp, "arm_ack_monotonic_ns", 0);
+    return generation_out > 0;
+}
+
+bool UnixSocketBoardClient::DisarmAndVerifyIdle(std::string& err_out) {
+    std::string resp;
+    if (!SendRpc("{\"op\":\"disarm_shot\",\"params\":{}}", resp, err_out)) {
+        return false;
+    }
+    if (!JsonContainsTrue(resp, "ok") || !JsonContainsTrue(resp, "verified")) {
+        err_out = JsonExtractString(resp, "message");
+        if (err_out.empty()) err_out = "disarm_shot verification failed";
+        return false;
+    }
+    return true;
+}
+
+bool UnixSocketBoardClient::PollFreshStatus(BoardStatusSnapshot& status_out) {
+    status_out = BoardStatusSnapshot{};
+    std::string resp, err;
+    if (!SendRpc("{\"op\":\"get_status\",\"params\":{\"fresh\":true}}", resp, err)) {
+        status_out.reachable = false;
+        status_out.stale = true;
+        status_out.error = err;
+        return false;
+    }
+    if (!JsonContainsTrue(resp, "ok")) {
+        status_out.reachable = false;
+        status_out.stale = true;
+        status_out.error = JsonExtractString(resp, "message");
+        return false;
+    }
+    status_out.reachable = JsonContainsTrue(resp, "reachable");
+    status_out.stale = JsonContainsTrue(resp, "stale");
+    status_out.observed_monotonic_ms = JsonExtractInt64(resp, "observed_monotonic_ms", 0);
+    status_out.age_ms = JsonExtractInt64(resp, "age_ms", -1);
+    status_out.transport_epoch = static_cast<uint32_t>(JsonExtractInt64(resp, "transport_epoch", 0));
+    status_out.fault_code = static_cast<int>(JsonExtractInt64(resp, "fault_code", -1));
+    status_out.can_arm_dry = JsonContainsTrue(resp, "can_arm_dry");
+    status_out.can_arm_live = JsonContainsTrue(resp, "can_arm_live");
+    status_out.reconcile_required = JsonContainsTrue(resp, "reconcile_required");
+    return status_out.reachable;
+}
+
+bool UnixSocketBoardClient::FetchRetainedReport(std::optional<BoardShotReport>& report_out, std::string& err_out) {
+    // Protocol 4 (image 1.23) does not implement WP6 binary shot reports yet;
+    // return cleanly with no report until WP6 op lands.
+    report_out.reset();
+    err_out.clear();
+    return true;
+}
+
+}  // namespace golf_sim::v4

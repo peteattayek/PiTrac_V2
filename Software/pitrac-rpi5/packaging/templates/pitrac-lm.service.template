@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 PiTrac contributors
+[Unit]
+Description=PiTrac Launch Monitor Vision & Camera Service (Board v4)
+After=network.target pitrac-boardd.service pitrac-web.service
+Requires=pitrac-boardd.service
+Wants=pitrac-web.service
+
+[Service]
+Type=simple
+User=pitrac-cam
+Group=pitrac-cam
+SupplementaryGroups=video i2c pitrac-board-ipc pitrac-web
+DynamicUser=no
+RuntimeDirectory=pitrac-camera
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+AmbientCapabilities=CAP_SYS_NICE
+WorkingDirectory=/var/lib/pitrac
+Environment="HOME=/var/log/pitrac/lm"
+Environment="PITRAC_HARDWARE_PROFILE_FILE=/etc/pitrac/hardware-profile.conf"
+Environment="PITRAC_BOARDD_SOCKET=/run/pitrac-boardd/board.sock"
+Environment="PITRAC_CAMERA_LOCK_PATH=/run/pitrac-camera/camera.lock"
+Environment="PITRAC_WEB_URL=http://127.0.0.1:8080"
+Environment="PITRAC_ROOT=/usr/lib/pitrac"
+Environment="LD_LIBRARY_PATH=/usr/lib/pitrac"
+ExecStartPre=/usr/lib/pitrac/verify-v4-boot.sh --lm
+ExecStart=/usr/lib/pitrac/pitrac_lm --system_mode=camera1 --base_image_logging_dir=/var/lib/pitrac/images/ --web_server_share_dir=/var/lib/pitrac/images/
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/run/pitrac-camera /var/lib/pitrac/shots /var/lib/pitrac/images /var/log/pitrac
+DevicePolicy=closed
+DeviceAllow=char-video4linux rw
+DeviceAllow=char-media rw
+DeviceAllow=char-i2c rw
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pitrac-lm
+
+[Install]
+WantedBy=multi-user.target

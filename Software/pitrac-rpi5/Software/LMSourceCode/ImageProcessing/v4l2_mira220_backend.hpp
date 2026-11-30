@@ -1,0 +1,141 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Copyright (C) 2026 PiTrac contributors
+ *
+ * v4l2_mira220_backend.hpp -- Native C++ V4L2/RP1-CFE + I2C Mira220 capture backend (M2).
+ *
+ * Enforces Rev 3.1 §6 C1/C2:
+ * - Machine-wide camera lease lock (/run/pitrac-camera/camera.lock, never $XDG_RUNTIME_DIR).
+ * - Native 1600x1400 GREY (Y8_1X8) & Y12P (Y12_1X12) validation:
+ *   bytesperline >= expected (16-byte aligned), bytesused >= bytesperline * height,
+ *   V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC set, V4L2_BUF_FLAG_ERROR clear, monotonic sequence.
+ * - Safe mode-switch sequence (STREAMOFF -> reconfigure -> STREAMON -> >=1 free-running
+ *   frame -> native I2C slave switch -> verify (reg 0x1001 & 0x41) == 0 -> drain startup
+ *   frames -> verify free-running watchdog quiet).
+ * - Injectable IV4L2DeviceOps / II2CDeviceOps / ICameraLockOps for deterministic fake-V4L2
+ *   & fake-I2C testing on any host.
+ */
+
+#pragma once
+
+#include "camera_backend.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace golf_sim::v4 {
+
+constexpr uint32_t kMira220Width = 1600;
+constexpr uint32_t kMira220Height = 1400;
+constexpr uint16_t kMira220RegSlaveStatus = 0x1001;
+constexpr uint8_t kMira220SlaveVerifyMask = 0x41;  // (reg 0x1001 & 0x41) == 0 confirms slave mode
+
+struct V4L2BufferMeta {
+    uint32_t width = kMira220Width;
+    uint32_t height = kMira220Height;
+    uint32_t bytes_per_line = kMira220Width;
+    uint32_t bytes_used = kMira220Width * kMira220Height;
+    CapturePixelFormat format = CapturePixelFormat::kGrey8;
+    uint32_t sequence = 0;
+    int64_t timestamp_monotonic_ns = 0;
+    bool has_monotonic_flag = true;
+    bool has_error_flag = false;
+    std::vector<uint8_t> payload;
+};
+
+class IV4L2DeviceOps {
+public:
+    virtual ~IV4L2DeviceOps() = default;
+    virtual bool ConfigureMediaGraph(const std::string& media_dev, CapturePixelFormat fmt, std::string& err) = 0;
+    virtual bool OpenStream(const std::string& video_dev, CapturePixelFormat fmt,
+                            uint32_t width, uint32_t height, uint32_t& bytes_per_line_out, std::string& err) = 0;
+    virtual bool SetFreeRunningExposure(const std::string& video_dev, uint32_t vblank,
+                                        uint32_t exposure_lines, uint32_t analogue_gain, std::string& err) = 0;
+    virtual bool StreamOn(const std::string& video_dev, std::string& err) = 0;
+    virtual bool StreamOff(const std::string& video_dev) = 0;
+    virtual bool DequeueFrame(const std::string& video_dev, int timeout_ms, V4L2BufferMeta& out) = 0;
+    virtual void CloseStream(const std::string& video_dev) = 0;
+};
+
+class II2CDeviceOps {
+public:
+    virtual ~II2CDeviceOps() = default;
+    virtual bool WriteMira220SlaveSequence(int i2c_bus, uint8_t addr, std::string& err) = 0;
+    virtual bool ReadReg16(int i2c_bus, uint8_t addr, uint16_t reg, uint8_t& val_out, std::string& err) = 0;
+};
+
+class ICameraLockOps {
+public:
+    virtual ~ICameraLockOps() = default;
+    virtual bool AcquireExclusive(const std::string& lock_path, std::string& err) = 0;
+    virtual void Release() = 0;
+};
+
+// Production Linux implementations (compiled under __linux__; stubs fail-closed on non-Linux).
+std::unique_ptr<IV4L2DeviceOps> CreateLinuxV4L2Ops();
+std::unique_ptr<II2CDeviceOps> CreateLinuxI2COps();
+std::unique_ptr<ICameraLockOps> CreatePosixCameraLockOps();
+
+class V4L2Mira220Backend final : public ICameraCaptureBackend {
+public:
+    explicit V4L2Mira220Backend(
+        std::unique_ptr<IV4L2DeviceOps> v4l2_ops = nullptr,
+        std::unique_ptr<II2CDeviceOps> i2c_ops = nullptr,
+        std::unique_ptr<ICameraLockOps> lock_ops = nullptr,
+        std::string lock_path = "/run/pitrac-camera/camera.lock");
+    ~V4L2Mira220Backend() override;
+
+    bool OpenAndCommission(const PhysicalCameraWitness& cam0,
+                           const PhysicalCameraWitness& cam1,
+                           std::string& error_out) override;
+    bool EnterSlaveTriggeredMode(std::string& error_out) override;
+    bool EnterFreeRunningMode(CapturePixelFormat format,
+                              uint32_t exposure_us,
+                              uint32_t analogue_gain,
+                              std::string& error_out) override;
+    bool ResynchronizeToKnownIdle(bool full_stream_reset,
+                                  std::string& error_out) override;
+    bool PollAndDequeue(CameraRole role, int timeout_ms, RawFrame& frame_out) override;
+    bool DrainToIdle(int max_drain_ms, uint32_t& seq0_base_out, uint32_t& seq1_base_out,
+                     std::string& error_out) override;
+    CameraOperatingMode GetMode() const override { return mode_; }
+    void Close() override;
+
+    // Validate one V4L2 buffer against all Rev 3.1 §6 C2 frame-integrity invariants.
+    static bool ValidateBufferMeta(const V4L2BufferMeta& meta,
+                                   CapturePixelFormat expected_fmt,
+                                   bool has_prev_seq,
+                                   uint32_t prev_seq,
+                                   std::string& error_out);
+
+    // Auto-discover two live Mira220 cameras from /dev/media* (lowest I2C bus = CAM0, higher = CAM1).
+    static bool DiscoverDualMira220Witnesses(PhysicalCameraWitness& cam0_out,
+                                             PhysicalCameraWitness& cam1_out,
+                                             std::string& error_out);
+
+    const PhysicalCameraWitness& GetWitness(CameraRole role) const {
+        return role == CameraRole::kCam0 ? cam0_ : cam1_;
+    }
+
+private:
+    bool SwitchOneCameraToSlave(const PhysicalCameraWitness& cam, std::string& error_out);
+
+    std::unique_ptr<IV4L2DeviceOps> v4l2_ops_;
+    std::unique_ptr<II2CDeviceOps> i2c_ops_;
+    std::unique_ptr<ICameraLockOps> lock_ops_;
+    std::string lock_path_;
+
+    bool lock_held_ = false;
+    bool commissioned_ = false;
+    CameraOperatingMode mode_ = CameraOperatingMode::kClosed;
+    CapturePixelFormat active_format_ = CapturePixelFormat::kGrey8;
+
+    PhysicalCameraWitness cam0_{};
+    PhysicalCameraWitness cam1_{};
+    bool has_seq_[2] = {false, false};
+    uint32_t last_seq_[2] = {0, 0};
+};
+
+}  // namespace golf_sim::v4

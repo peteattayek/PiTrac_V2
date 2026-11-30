@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% from "_macros.html" import page_header %}
+
+{% block title %}Testing Tools - PiTrac{% endblock %}
+
+{% block extra_css %}
+<link rel="stylesheet" href="/static/css/testing.css?v={{ asset_version }}">
+{% endblock %}
+
+{% block content %}
+<div class="flex flex-col gap-4">
+
+    {{ page_header("flask-conical", "Testing tools") }}
+
+    <div id="pitrac-running-note" class="alert alert-warning hidden -mt-2" role="status">
+        <span>PiTrac is running. Stop it to run a test.</span>
+    </div>
+
+    <div class="card bg-base-200 border border-base-300 shadow-sm">
+        <div class="card-body p-4 sm:p-6">
+            <h2 class="text-lg font-semibold mb-4">Image pipeline</h2>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
+                <div class="flex flex-col gap-4">
+                    <div class="upload-area flex flex-col items-center justify-center gap-4 w-full min-h-[200px]
+                                border-2 border-dashed border-base-300 rounded-xl p-8 cursor-pointer
+                                transition-all duration-300 bg-base-100/50
+                                hover:border-primary hover:bg-base-300/30"
+                         id="uploadArea" role="button" tabindex="0">
+                        <i data-lucide="cloud-upload" class="icon-lg opacity-40"></i>
+                        <p class="m-0 font-medium text-center">Drag and drop a strobed ball image here</p>
+                        <p class="m-0 text-sm opacity-60 text-center">Flight camera image with strobe, or click to browse</p>
+                        <input type="file" id="imageUpload" accept="image/*" hidden>
+                    </div>
+                    <div id="imagePreview" class="flex flex-col items-center gap-4 w-full hidden">
+                        <img id="previewImg" alt="Uploaded image" class="w-full h-auto rounded-lg shadow-md">
+                        <div class="flex justify-between items-center gap-2 w-full p-3 bg-base-100 rounded-lg border border-base-300">
+                            <span id="imageName" class="font-medium text-sm truncate"></span>
+                            <button class="btn btn-ghost btn-sm" id="clearImageBtn">Remove</button>
+                        </div>
+                    </div>
+                </div>
+                <div id="upload-tools"></div>
+            </div>
+        </div>
+    </div>
+
+    {% for id, title in [("hardware", "Hardware tests"), ("camera", "Camera tests"), ("calibration", "Calibration tests"), ("testing", "Testing suite")] %}
+    <div class="card bg-base-200 border border-base-300 shadow-sm">
+        <div class="card-body p-4 sm:p-6">
+            <h2 class="text-lg font-semibold mb-4">{{ title }}</h2>
+            <div class="grid grid-cols-1 sm:grid-cols-[repeat(auto-fill,minmax(280px,1fr))] gap-4" id="{{ id }}-tools"></div>
+        </div>
+    </div>
+    {% endfor %}
+
+</div>
+
+<dialog id="testModal" class="modal" aria-labelledby="modalTitle">
+    <div class="modal-box max-w-3xl">
+        <form method="dialog"><button class="btn btn-sm btn-circle btn-ghost absolute right-4 top-4" aria-label="Close">&#x2715;</button></form>
+        <h3 class="text-lg font-semibold pr-8" id="modalTitle">Test output</h3>
+        <div class="py-4 flex flex-col gap-3" id="modalBody"></div>
+    </div>
+    <form method="dialog" class="modal-backdrop"><button>close</button></form>
+</dialog>
+{% endblock %}
+
+{% block extra_scripts %}
+<script src="/static/js/testing.js?v={{ asset_version }}"></script>
+{% endblock %}

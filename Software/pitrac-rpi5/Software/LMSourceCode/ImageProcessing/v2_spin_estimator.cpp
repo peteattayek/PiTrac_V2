@@ -1,0 +1,226 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Copyright (C) 2026 PiTrac contributors
+ */
+
+#include "v2_spin_estimator.hpp"
+
+#include <algorithm>
+#include <cmath>
+
+namespace golf_sim::v4 {
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kRadPerSecToRpm = 60.0 / (2.0 * kPi);
+
+// Build right-handed optical basis centered on unit viewing ray u_mid:
+// +z = u_mid, +x aligned as closely as possible with camera +x (1,0,0), +y = z x x.
+Mat3d BuildOpticalMidpointBasis(const Vec3d& u_mid_in) {
+    const Vec3d z = VecNormalize(u_mid_in);
+    // Project camera +x=(1,0,0) orthogonal to z (fallback to (0,1,0) if z parallel to x)
+    Vec3d ref_x = {1.0, 0.0, 0.0};
+    if (std::abs(VecDot(ref_x, z)) > 0.99) {
+        ref_x = {0.0, 1.0, 0.0};
+    }
+    const double d = VecDot(ref_x, z);
+    const Vec3d x = VecNormalize({ref_x[0] - d * z[0], ref_x[1] - d * z[1], ref_x[2] - d * z[2]});
+    const Vec3d y = VecCross(z, x);  // right-handed: x x y = z
+    return {{
+        {x[0], y[0], z[0]},
+        {x[1], y[1], z[1]},
+        {x[2], y[2], z[2]},
+    }};
+}
+
+}  // namespace
+
+Mat3d SpinSurfaceToOpticalBasis() {
+    // spin_surface.cpp:220-225:
+    //   +x_spin = rows down   = +y_opt = (0, 1, 0)^T
+    //   +y_spin = cols right  = +x_opt = (1, 0, 0)^T
+    //   +z_spin = toward cam  = -z_opt = (0, 0, -1)^T
+    // det = +1, R^T * R = I.
+    return {{
+        {0.0, 1.0, 0.0},
+        {1.0, 0.0, 0.0},
+        {0.0, 0.0, -1.0},
+    }};
+}
+
+std::pair<Vec3d, Vec3d> ComputeContinuousMidpointViewOffsetsDeg(
+    const Vec3d& ball_pos_cam_1_m,
+    const Vec3d& ball_pos_cam_2_m) {
+
+    const Vec3d u1 = VecNormalize(ball_pos_cam_1_m);
+    const Vec3d u2 = VecNormalize(ball_pos_cam_2_m);
+    const Vec3d u_mid = VecNormalize({u1[0] + u2[0], u1[1] + u2[1], u1[2] + u2[2]});
+    const Mat3d R_mid_opt = BuildOpticalMidpointBasis(u_mid);
+    const Mat3d R_mid_opt_T = MatTranspose(R_mid_opt);
+
+    auto offsets_for = [&](const Vec3d& u_cam) -> Vec3d {
+        // Express ray u_cam in midpoint optical frame:
+        // horizontal angle about optical Y -> spin_surface x-axis (rows),
+        // vertical angle about optical X -> spin_surface y-axis (cols).
+        const Vec3d v = MatMulVec(R_mid_opt_T, u_cam);
+        const double az_deg = std::atan2(v[0], v[2]) * (180.0 / kPi);
+        const double el_deg = std::atan2(v[1], std::hypot(v[0], v[2])) * (180.0 / kPi);
+        return {az_deg, -el_deg, 0.0};
+    };
+
+    return {offsets_for(u1), offsets_for(u2)};
+}
+
+Mat3d BuildCameraFromMidSpinBasis(const Vec3d& ball_pos_cam_1_m, const Vec3d& ball_pos_cam_2_m) {
+    const Vec3d u1 = VecNormalize(ball_pos_cam_1_m);
+    const Vec3d u2 = VecNormalize(ball_pos_cam_2_m);
+    const Vec3d u_mid = VecNormalize({u1[0] + u2[0], u1[1] + u2[1], u1[2] + u2[2]});
+    const Mat3d R_cam_from_mid_opt = BuildOpticalMidpointBasis(u_mid);
+    return MatMul(R_cam_from_mid_opt, SpinSurfaceToOpticalBasis());
+}
+
+Mat3d RodriguesExp(const Vec3d& rot_vec_rad) {
+    const double theta = VecNorm(rot_vec_rad);
+    if (theta < 1e-12) {
+        return {{
+            {1.0, -rot_vec_rad[2], rot_vec_rad[1]},
+            {rot_vec_rad[2], 1.0, -rot_vec_rad[0]},
+            {-rot_vec_rad[1], rot_vec_rad[0], 1.0},
+        }};
+    }
+    const Vec3d k = {rot_vec_rad[0] / theta, rot_vec_rad[1] / theta, rot_vec_rad[2] / theta};
+    const double c = std::cos(theta);
+    const double s = std::sin(theta);
+    const double v = 1.0 - c;
+    return {{
+        {c + k[0] * k[0] * v,         k[0] * k[1] * v - k[2] * s, k[0] * k[2] * v + k[1] * s},
+        {k[1] * k[0] * v + k[2] * s,  c + k[1] * k[1] * v,        k[1] * k[2] * v - k[0] * s},
+        {k[2] * k[0] * v - k[1] * s,  k[2] * k[1] * v + k[0] * s, c + k[2] * k[2] * v},
+    }};
+}
+
+Vec3d RodriguesLog(const Mat3d& R) {
+    const double trace = R[0][0] + R[1][1] + R[2][2];
+    const double cos_theta = std::clamp(0.5 * (trace - 1.0), -1.0, 1.0);
+    const double theta = std::acos(cos_theta);
+
+    const Vec3d vee = {
+        0.5 * (R[2][1] - R[1][2]),
+        0.5 * (R[0][2] - R[2][0]),
+        0.5 * (R[1][0] - R[0][1]),
+    };
+
+    if (theta < 1e-7) {
+        // First-order Taylor: theta / sin(theta) = 1 + theta^2 / 6
+        const double scale = 1.0 + (theta * theta) / 6.0;
+        return {vee[0] * scale, vee[1] * scale, vee[2] * scale};
+    }
+    if (kPi - theta < 1e-5) {
+        // Near pi: extract unit axis from largest diagonal of (R + I) / 2
+        Vec3d axis = {
+            std::sqrt(std::max(0.0, 0.5 * (R[0][0] + 1.0))),
+            std::sqrt(std::max(0.0, 0.5 * (R[1][1] + 1.0))),
+            std::sqrt(std::max(0.0, 0.5 * (R[2][2] + 1.0))),
+        };
+        if (axis[0] >= axis[1] && axis[0] >= axis[2]) {
+            if (R[0][1] + R[1][0] < 0.0) axis[1] = -axis[1];
+            if (R[0][2] + R[2][0] < 0.0) axis[2] = -axis[2];
+        } else if (axis[1] >= axis[2]) {
+            if (R[0][1] + R[1][0] < 0.0) axis[0] = -axis[0];
+            if (R[1][2] + R[2][1] < 0.0) axis[2] = -axis[2];
+        } else {
+            if (R[0][2] + R[2][0] < 0.0) axis[0] = -axis[0];
+            if (R[1][2] + R[2][1] < 0.0) axis[1] = -axis[1];
+        }
+        axis = VecNormalize(axis);
+        return {axis[0] * theta, axis[1] * theta, axis[2] * theta};
+    }
+
+    const double scale = theta / std::sin(theta);
+    return {vee[0] * scale, vee[1] * scale, vee[2] * scale};
+}
+
+SpinEstimateResult EstimateSameCameraSpin(
+    const SameCameraSpinInput& input,
+    const SpinGateConfig& gates) {
+
+    SpinEstimateResult out{};
+    out.source_camera = input.role_1;
+
+    // 1. Strict same-camera-only invariant (Rev 3.1 §7 D5)
+    if (input.role_1 != input.role_2) {
+        out.reason = "Cross-camera spin pair forbidden (must be CAM0-CAM0 or CAM1-CAM1)";
+        return out;
+    }
+    if (input.dt_sec <= 1e-6 || !std::isfinite(input.dt_sec)) {
+        out.reason = "Invalid positive time interval dt_sec";
+        return out;
+    }
+
+    // 2. Quality gates
+    if (input.quality.clipped) {
+        out.reason = "Ball crop clipped at image boundary";
+        return out;
+    }
+    if (input.quality.match_score < gates.min_match_score) {
+        out.reason = "Spin match_score below quality threshold";
+        return out;
+    }
+    if (input.quality.texture_score < gates.min_texture_score) {
+        out.reason = "Ball texture score below quality threshold";
+        return out;
+    }
+    if (input.quality.overlap_fraction > gates.max_overlap_fraction) {
+        out.reason = "Overlapping multi-exposure ball images exceed overlap gate";
+        return out;
+    }
+    if (input.quality.blur_px > gates.max_blur_px) {
+        out.reason = "Motion blur exceeds spin estimation gate";
+        return out;
+    }
+
+    // 3. Full change of basis applied ONCE:
+    //    R_world_from_mid = R_world_from_camera * R_camera_from_mid
+    //    R_world          = R_world_from_mid * R_mid * R_world_from_mid^T
+    const Mat3d R_camera_from_mid = BuildCameraFromMidSpinBasis(input.ball_pos_cam_1_m, input.ball_pos_cam_2_m);
+    const Mat3d R_world_from_mid = MatMul(input.R_world_from_camera, R_camera_from_mid);
+    const Mat3d R_world = MatMul(MatMul(R_world_from_mid, input.R_mid), MatTranspose(R_world_from_mid));
+
+    // 4. Exact finite rotation log(R_world) / dt via Rodrigues
+    const Vec3d rot_vec_world = RodriguesLog(R_world);
+    const double step_angle_rad = VecNorm(rot_vec_world);
+    out.step_angle_deg = step_angle_rad * (180.0 / kPi);
+
+    if (out.step_angle_deg > gates.max_step_angle_deg) {
+        out.reason = "Rotation step exceeds wrap-ambiguity threshold";
+        return out;
+    }
+
+    out.omega_world_rad_s = {
+        rot_vec_world[0] / input.dt_sec,
+        rot_vec_world[1] / input.dt_sec,
+        rot_vec_world[2] / input.dt_sec,
+    };
+
+    // 5. Project omega_world onto orthonormal flight triad {v_hat, right_of_target = v_hat x up, up}
+    //    Exact Magnus-force sign convention for BOTH RH and LH golfers:
+    //      back_spin > 0 -> Magnus lift UP (+Z)
+    //      side_spin > 0 -> clockwise viewed from above (Magnus force toward right_of_target)
+    static constexpr Vec3d kUp = {0.0, 0.0, 1.0};
+    Vec3d v_horiz = {input.flight_dir_horiz_world[0], input.flight_dir_horiz_world[1], 0.0};
+    if (VecNorm(v_horiz) < 1e-6) {
+        v_horiz = {1.0, 0.0, 0.0};
+    }
+    const Vec3d v_hat = VecNormalize(v_horiz);
+    const Vec3d right_of_target = VecNormalize(VecCross(v_hat, kUp));
+
+    out.back_spin_rpm = VecDot(out.omega_world_rad_s, right_of_target) * kRadPerSecToRpm;
+    out.side_spin_rpm = -VecDot(out.omega_world_rad_s, kUp) * kRadPerSecToRpm;
+    out.rifle_spin_rpm = VecDot(out.omega_world_rad_s, v_hat) * kRadPerSecToRpm;
+    out.total_spin_rpm = VecNorm(out.omega_world_rad_s) * kRadPerSecToRpm;
+    out.valid = true;
+    return out;
+}
+
+}  // namespace golf_sim::v4

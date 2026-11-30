@@ -1,0 +1,11 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="Current" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
+    <LocalDebuggerCommandArguments>--base_image_logging_dir L:\ --lm_comparison_mode=0 --system_mode camera1</LocalDebuggerCommandArguments>
+    <LocalDebuggerEnvironment>PITRAC_BASE_IMAGE_LOGGING_DIR=L:\
+PATH=%PATH%;E:\Dev_Libs\opencv\build\x64\vc16\bin;E:\Dev_Libs\boost_1_90_0\lib64-msvc-14.3
+HOME=.</LocalDebuggerEnvironment>
+    <DebuggerFlavor>WindowsLocalDebugger</DebuggerFlavor>
+    <LocalDebuggerCommandArgumentsHistory>--base_image_logging_dir L:\ --lm_comparison_mode=1 --system_mode camera1|--base_image_logging_dir L:\ --lm_comparison_mode=0 --system_mode camera1|</LocalDebuggerCommandArgumentsHistory>
+  </PropertyGroup>
+</Project>

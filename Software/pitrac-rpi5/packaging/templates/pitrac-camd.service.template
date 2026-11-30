@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 PiTrac contributors
+# Least-privilege Board v4 native V4L2 Mira220 preview & RAW12 calibration helper service.
+# Runs under pitrac-cam; acquires /run/pitrac-camera/camera.lock ONLY during active capture
+# so pitrac-lm.service always takes exclusive camera ownership cleanly.
+[Unit]
+Description=PiTrac Board v4 Native Mira220 Preview & Calibration Service (pitrac-camd)
+After=multi-user.target pitrac-boardd.service
+Wants=pitrac-boardd.service
+
+[Service]
+Type=simple
+User=pitrac-cam
+Group=pitrac-cam
+SupplementaryGroups=video i2c pitrac-board-ipc pitrac-web
+DynamicUser=no
+RuntimeDirectory=pitrac-camd pitrac-camera
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+WorkingDirectory=/var/lib/pitrac
+Environment="HOME=/var/log/pitrac/lm"
+Environment="PITRAC_HARDWARE_PROFILE_FILE=/etc/pitrac/hardware-profile.conf"
+Environment="PITRAC_CAMD_SOCKET=/run/pitrac-camd/camd.sock"
+Environment="PITRAC_CAMERA_LOCK_PATH=/run/pitrac-camera/camera.lock"
+Environment="PITRAC_YOLO_MODEL_DIR=/etc/pitrac/models/yolo26-ball-detector"
+Environment="LD_LIBRARY_PATH=/usr/lib/pitrac"
+ExecStartPre=/usr/lib/pitrac/verify-v4-boot.sh --lm
+ExecStart=/usr/lib/pitrac/pitrac_v4_camd
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/run/pitrac-camd /run/pitrac-camera /var/lib/pitrac/shots /var/lib/pitrac/images /var/log/pitrac/lm
+DevicePolicy=closed
+DeviceAllow=char-video4linux rw
+DeviceAllow=char-media rw
+DeviceAllow=char-i2c rw
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pitrac-camd
+
+[Install]
+WantedBy=multi-user.target

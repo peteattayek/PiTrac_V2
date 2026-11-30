@@ -1,0 +1,854 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Copyright (C) 2026 PiTrac contributors
+ */
+
+#include "v4l2_mira220_backend.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <regex>
+#include <sstream>
+
+#ifdef __linux__
+#include <cerrno>
+#include <fcntl.h>
+#include <linux/i2c-dev.h>
+#include <linux/i2c.h>
+#include <linux/videodev2.h>
+#include <poll.h>
+#include <sys/file.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <unordered_map>
+#endif
+
+namespace golf_sim::v4 {
+
+namespace {
+
+uint32_t ExpectedMinBytesPerLine(CapturePixelFormat fmt, uint32_t width) {
+    if (fmt == CapturePixelFormat::kRaw12P) {
+        // Packed 12-bit: 3 bytes per 2 pixels = 2400 bytes for width 1600
+        return (width * 3u) / 2u;
+    }
+    return width;  // GREY 8-bit = 1600 bytes
+}
+
+#ifdef __linux__
+class PosixCameraLockOps final : public ICameraLockOps {
+public:
+    ~PosixCameraLockOps() override { Release(); }
+
+    bool AcquireExclusive(const std::string& lock_path, std::string& err) override {
+        fd_ = ::open(lock_path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0660);
+        if (fd_ < 0) {
+            err = "Cannot open machine camera lock " + lock_path + ": " + std::strerror(errno);
+            return false;
+        }
+        if (::flock(fd_, LOCK_EX | LOCK_NB) != 0) {
+            err = "Camera lock " + lock_path + " is held by another pitrac-cam owner";
+            ::close(fd_);
+            fd_ = -1;
+            return false;
+        }
+        return true;
+    }
+
+    void Release() override {
+        if (fd_ >= 0) {
+            ::flock(fd_, LOCK_UN);
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
+
+private:
+    int fd_ = -1;
+};
+
+class LinuxI2COps final : public II2CDeviceOps {
+public:
+    // Mira220 external trigger slave-mode register sequence (16-bit big-endian reg addr, 8-bit val).
+    // Verified on PiTrac V2 7c.1 & 7c.2 (Software/camera-comparison/scripts/mira220-trigger.sh):
+    //   0x1003 IMAGER_STATE: 0x02 stop at row boundary, 0x08 slave, 0x10 master
+    //   0x10F0 IMAGER_RUN:   0x00 stop, 0x01 start
+    //   0x1001 bit 6 EXT_EVENT_SEL, bit 0 EXT_EXP_PW_SEL: clear both -> expose while REQ EXP high
+    bool WriteMira220SlaveSequence(int i2c_bus, uint8_t addr, std::string& err) override {
+        const std::string dev = "/dev/i2c-" + std::to_string(i2c_bus);
+        int fd = ::open(dev.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            err = "Cannot open " + dev + ": " + std::strerror(errno);
+            return false;
+        }
+        (void)::ioctl(fd, I2C_SLAVE_FORCE, addr);
+
+        auto read_reg = [&](uint16_t reg, uint8_t& val_out) -> bool {
+            uint8_t reg_buf[2] = {static_cast<uint8_t>(reg >> 8), static_cast<uint8_t>(reg & 0xFF)};
+            uint8_t rx = 0xFF;
+            struct i2c_msg msgs[2]{};
+            msgs[0].addr = addr;
+            msgs[0].flags = 0;
+            msgs[0].len = 2;
+            msgs[0].buf = reg_buf;
+            msgs[1].addr = addr;
+            msgs[1].flags = I2C_M_RD;
+            msgs[1].len = 1;
+            msgs[1].buf = &rx;
+            struct i2c_rdwr_ioctl_data data{msgs, 2};
+            if (::ioctl(fd, I2C_RDWR, &data) < 0) return false;
+            val_out = rx;
+            return true;
+        };
+        auto write_reg = [&](uint16_t reg, uint8_t val) -> bool {
+            uint8_t buf[3] = {static_cast<uint8_t>(reg >> 8), static_cast<uint8_t>(reg & 0xFF), val};
+            struct i2c_msg msg{};
+            msg.addr = addr;
+            msg.flags = 0;
+            msg.len = 3;
+            msg.buf = buf;
+            struct i2c_rdwr_ioctl_data data{&msg, 1};
+            return ::ioctl(fd, I2C_RDWR, &data) >= 0;
+        };
+
+        uint8_t before = 0;
+        if (!read_reg(0x1001, before)) {
+            err = "I2C read 0x1001 failed on " + dev + ": " + std::strerror(errno);
+            ::close(fd);
+            return false;
+        }
+        const uint8_t target = static_cast<uint8_t>(before & ~0x41u);
+
+        bool ok = write_reg(0x1003, 0x02) && write_reg(0x10F0, 0x00);
+        if (ok) {
+            ::usleep(40000);  // 40 ms row-boundary stop settle (mira220-trigger.sh)
+            ok = write_reg(0x1001, target) &&
+                 write_reg(0x1003, 0x08) &&
+                 write_reg(0x10F0, 0x01);
+        }
+        if (!ok) {
+            err = "Mira220 slave switch I2C sequence failed on " + dev + ": " + std::strerror(errno);
+        }
+        ::close(fd);
+        return ok;
+    }
+
+    bool ReadReg16(int i2c_bus, uint8_t addr, uint16_t reg, uint8_t& val_out, std::string& err) override {
+        const std::string dev = "/dev/i2c-" + std::to_string(i2c_bus);
+        int fd = ::open(dev.c_str(), O_RDWR | O_CLOEXEC);
+        if (fd < 0) {
+            err = "Cannot open " + dev + ": " + std::strerror(errno);
+            return false;
+        }
+        (void)::ioctl(fd, I2C_SLAVE_FORCE, addr);
+        uint8_t reg_buf[2] = {static_cast<uint8_t>(reg >> 8), static_cast<uint8_t>(reg & 0xFF)};
+        uint8_t rx = 0xFF;
+        struct i2c_msg msgs[2]{};
+        msgs[0].addr = addr;
+        msgs[0].flags = 0;
+        msgs[0].len = 2;
+        msgs[0].buf = reg_buf;
+        msgs[1].addr = addr;
+        msgs[1].flags = I2C_M_RD;
+        msgs[1].len = 1;
+        msgs[1].buf = &rx;
+        struct i2c_rdwr_ioctl_data data{msgs, 2};
+        bool ok = ::ioctl(fd, I2C_RDWR, &data) >= 0;
+        if (!ok) {
+            err = "I2C read failed on " + dev + ": " + std::strerror(errno);
+        } else {
+            val_out = rx;
+        }
+        ::close(fd);
+        return ok;
+    }
+};
+
+struct MediaMiraInfo {
+    std::string media_dev;
+    std::string entity_name;
+    int i2c_bus = -1;
+    std::string subdev;
+    std::string video_dev;
+};
+
+static std::string RunCaptureStdout(const std::string& cmd) {
+    std::string out;
+    FILE* fp = ::popen(cmd.c_str(), "r");
+    if (!fp) return out;
+    char buf[512];
+    while (std::fgets(buf, sizeof(buf), fp) != nullptr) {
+        out += buf;
+    }
+    ::pclose(fp);
+    return out;
+}
+
+static bool ProbeMediaMira220(const std::string& media_dev, MediaMiraInfo& info_out) {
+    const std::string topo = RunCaptureStdout("media-ctl -d " + media_dev + " -p 2>/dev/null");
+    if (topo.empty()) return false;
+
+    std::smatch m_ent;
+    std::regex re_ent(R"(entity\s+\d+:\s+(mira220\s+(\d+)-0054)\s+\()");
+    if (!std::regex_search(topo, m_ent, re_ent)) return false;
+
+    info_out.media_dev = media_dev;
+    info_out.entity_name = m_ent[1].str();
+    info_out.i2c_bus = std::stoi(m_ent[2].str());
+
+    // Resolve sensor subdev and capture video node via media-ctl -e
+    auto trim = [](std::string s) {
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+        return s;
+    };
+    info_out.subdev = trim(RunCaptureStdout("media-ctl -d " + media_dev + " -e '" + info_out.entity_name + "' 2>/dev/null"));
+    info_out.video_dev = trim(RunCaptureStdout("media-ctl -d " + media_dev + " -e rp1-cfe-csi2_ch0 2>/dev/null"));
+    return !info_out.subdev.empty() && !info_out.video_dev.empty();
+}
+
+class LinuxV4L2Ops final : public IV4L2DeviceOps {
+public:
+    struct MmapSlot {
+        void* ptr = nullptr;
+        size_t len = 0;
+    };
+    struct StreamState {
+        int fd = -1;
+        uint32_t width = kMira220Width;
+        uint32_t height = kMira220Height;
+        uint32_t bytes_per_line = kMira220Width;
+        CapturePixelFormat fmt = CapturePixelFormat::kGrey8;
+        std::vector<MmapSlot> buffers;
+    };
+
+    ~LinuxV4L2Ops() override {
+        for (auto& [dev, _] : streams_) {
+            CloseStream(dev);
+        }
+    }
+
+    bool ConfigureMediaGraph(const std::string& media_dev, CapturePixelFormat fmt, std::string& err) override {
+        // Bench-validated RP1-CFE Mira220 media graph (Software/camera-comparison/scripts/configure-cameras.sh).
+        if (media_dev.empty()) return true;
+        MediaMiraInfo info{};
+        if (!ProbeMediaMira220(media_dev, info)) {
+            err = "No mira220 entity found on " + media_dev;
+            return false;
+        }
+        video_to_subdev_[info.video_dev] = info.subdev;
+
+        const std::string mbus = (fmt == CapturePixelFormat::kRaw12P) ? "Y12_1X12" : "Y8_1X8";
+        const std::string fmt_spec = "fmt:" + mbus + "/1600x1400 field:none";
+        const std::vector<std::string> cmds = {
+            "media-ctl -d " + media_dev + " --reset >/dev/null 2>&1",
+            "media-ctl -d " + media_dev + " --links '\"" + info.entity_name +
+                "\":0 -> \"csi2\":0 [1], \"csi2\":4 -> \"rp1-cfe-csi2_ch0\":0 [1]' >/dev/null 2>&1",
+            "media-ctl -d " + media_dev + " --set-v4l2 '\"" + info.entity_name + "\":0 [" + fmt_spec + "]' >/dev/null 2>&1",
+            "media-ctl -d " + media_dev + " --set-v4l2 '\"csi2\":0 [" + fmt_spec + "]' >/dev/null 2>&1",
+            "media-ctl -d " + media_dev + " --set-v4l2 '\"csi2\":4 [" + fmt_spec + "]' >/dev/null 2>&1",
+        };
+        for (const auto& cmd : cmds) {
+            if (std::system(cmd.c_str()) != 0) {
+                err = "media-ctl step failed on " + media_dev + ": " + cmd;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool OpenStream(const std::string& video_dev, CapturePixelFormat fmt,
+                    uint32_t width, uint32_t height, uint32_t& bytes_per_line_out, std::string& err) override {
+        CloseStream(video_dev);
+        int fd = ::open(video_dev.c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) {
+            err = "Failed to open V4L2 device " + video_dev + ": " + std::strerror(errno);
+            return false;
+        }
+
+        struct v4l2_format vfmt{};
+        vfmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        vfmt.fmt.pix.width = width;
+        vfmt.fmt.pix.height = height;
+        vfmt.fmt.pix.pixelformat = (fmt == CapturePixelFormat::kRaw12P) ? V4L2_PIX_FMT_Y12P : V4L2_PIX_FMT_GREY;
+        vfmt.fmt.pix.field = V4L2_FIELD_NONE;
+        if (::ioctl(fd, VIDIOC_S_FMT, &vfmt) < 0) {
+            err = "VIDIOC_S_FMT failed on " + video_dev + ": " + std::strerror(errno);
+            ::close(fd);
+            return false;
+        }
+
+        struct v4l2_requestbuffers req{};
+        req.count = 8;
+        req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        req.memory = V4L2_MEMORY_MMAP;
+        if (::ioctl(fd, VIDIOC_REQBUFS, &req) < 0 || req.count < 2) {
+            err = "VIDIOC_REQBUFS failed on " + video_dev;
+            ::close(fd);
+            return false;
+        }
+
+        StreamState st{};
+        st.fd = fd;
+        st.width = vfmt.fmt.pix.width;
+        st.height = vfmt.fmt.pix.height;
+        st.bytes_per_line = vfmt.fmt.pix.bytesperline;
+        st.fmt = fmt;
+        st.buffers.resize(req.count);
+
+        for (uint32_t i = 0; i < req.count; ++i) {
+            struct v4l2_buffer buf{};
+            buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+            buf.memory = V4L2_MEMORY_MMAP;
+            buf.index = i;
+            if (::ioctl(fd, VIDIOC_QUERYBUF, &buf) < 0) {
+                err = "VIDIOC_QUERYBUF failed on " + video_dev;
+                ::close(fd);
+                return false;
+            }
+            void* ptr = ::mmap(nullptr, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, buf.m.offset);
+            if (ptr == MAP_FAILED) {
+                err = "mmap failed on " + video_dev;
+                ::close(fd);
+                return false;
+            }
+            st.buffers[i] = {ptr, buf.length};
+            if (::ioctl(fd, VIDIOC_QBUF, &buf) < 0) {
+                err = "Initial VIDIOC_QBUF failed on " + video_dev;
+                ::close(fd);
+                return false;
+            }
+        }
+        bytes_per_line_out = st.bytes_per_line;
+        streams_[video_dev] = std::move(st);
+        return true;
+    }
+
+    bool SetFreeRunningExposure(const std::string& video_dev, uint32_t vblank,
+                                uint32_t exposure_lines, uint32_t analogue_gain, std::string& err) override {
+        // On RP1-CFE, Mira220 exposure/vertical_blanking live on the sensor subdev (/dev/v4l-subdev*).
+        // Order matters per Software/camera-comparison/preview/exposure.py:93-99:
+        // write vertical_blanking BEFORE exposure when growing the window.
+        auto sub_it = video_to_subdev_.find(video_dev);
+        if (sub_it != video_to_subdev_.end() && !sub_it->second.empty()) {
+            const std::string& subdev = sub_it->second;
+            std::string cmd1 = "v4l2-ctl -d " + subdev +
+                               " --set-ctrl=vertical_blanking=" + std::to_string(vblank) + " >/dev/null 2>&1";
+            std::string cmd2 = "v4l2-ctl -d " + subdev +
+                               " --set-ctrl=exposure=" + std::to_string(exposure_lines) + ",test_pattern=0 >/dev/null 2>&1";
+            if (std::system(cmd1.c_str()) != 0 || std::system(cmd2.c_str()) != 0) {
+                err = "Failed setting Mira220 vblank/exposure on " + subdev;
+                return false;
+            }
+            if (analogue_gain > 0) {
+                std::string cmd3 = "v4l2-ctl -d " + subdev +
+                                   " --set-ctrl=analogue_gain=" + std::to_string(analogue_gain) + " >/dev/null 2>&1";
+                (void)std::system(cmd3.c_str());
+            }
+            return true;
+        }
+
+        auto it = streams_.find(video_dev);
+        if (it == streams_.end() || it->second.fd < 0) {
+            err = "Stream not open for exposure control: " + video_dev;
+            return false;
+        }
+        auto set_ctrl = [&](uint32_t id, int32_t val) {
+            struct v4l2_control c{id, val};
+            return ::ioctl(it->second.fd, VIDIOC_S_CTRL, &c) >= 0;
+        };
+        (void)set_ctrl(V4L2_CID_VBLANK, static_cast<int32_t>(vblank));
+        (void)set_ctrl(V4L2_CID_EXPOSURE, static_cast<int32_t>(exposure_lines));
+        if (analogue_gain > 0) {
+            (void)set_ctrl(V4L2_CID_ANALOGUE_GAIN, static_cast<int32_t>(analogue_gain));
+        }
+        return true;
+    }
+
+    bool StreamOn(const std::string& video_dev, std::string& err) override {
+        auto it = streams_.find(video_dev);
+        if (it == streams_.end()) {
+            err = "Stream not open: " + video_dev;
+            return false;
+        }
+        enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        if (::ioctl(it->second.fd, VIDIOC_STREAMON, &type) < 0) {
+            err = "VIDIOC_STREAMON failed on " + video_dev + ": " + std::strerror(errno);
+            return false;
+        }
+        return true;
+    }
+
+    bool StreamOff(const std::string& video_dev) override {
+        auto it = streams_.find(video_dev);
+        if (it == streams_.end() || it->second.fd < 0) return true;
+        enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        return ::ioctl(it->second.fd, VIDIOC_STREAMOFF, &type) >= 0;
+    }
+
+    bool DequeueFrame(const std::string& video_dev, int timeout_ms, V4L2BufferMeta& out) override {
+        auto it = streams_.find(video_dev);
+        if (it == streams_.end() || it->second.fd < 0) return false;
+        auto& st = it->second;
+
+        struct pollfd pfd{st.fd, POLLIN, 0};
+        int pr = ::poll(&pfd, 1, timeout_ms);
+        if (pr <= 0 || !(pfd.revents & POLLIN)) return false;
+
+        struct v4l2_buffer buf{};
+        buf.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+        buf.memory = V4L2_MEMORY_MMAP;
+        if (::ioctl(st.fd, VIDIOC_DQBUF, &buf) < 0) return false;
+
+        out.width = st.width;
+        out.height = st.height;
+        out.bytes_per_line = st.bytes_per_line;
+        out.bytes_used = buf.bytesused;
+        out.format = st.fmt;
+        out.sequence = buf.sequence;
+        out.timestamp_monotonic_ns =
+            static_cast<int64_t>(buf.timestamp.tv_sec) * 1000000000LL +
+            static_cast<int64_t>(buf.timestamp.tv_usec) * 1000LL;
+        out.has_monotonic_flag =
+            (buf.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+        out.has_error_flag = (buf.flags & V4L2_BUF_FLAG_ERROR) != 0;
+
+        // Honest one-copy handoff before re-queuing mmap slot
+        const auto& slot = st.buffers[buf.index];
+        const size_t copy_bytes = std::min<size_t>(buf.bytesused, slot.len);
+        out.payload.resize(copy_bytes);
+        if (copy_bytes > 0 && slot.ptr != nullptr) {
+            std::memcpy(out.payload.data(), slot.ptr, copy_bytes);
+        }
+        (void)::ioctl(st.fd, VIDIOC_QBUF, &buf);
+        return true;
+    }
+
+    void CloseStream(const std::string& video_dev) override {
+        auto it = streams_.find(video_dev);
+        if (it == streams_.end()) return;
+        StreamOff(video_dev);
+        for (auto& slot : it->second.buffers) {
+            if (slot.ptr != nullptr && slot.ptr != MAP_FAILED) {
+                ::munmap(slot.ptr, slot.len);
+            }
+        }
+        if (it->second.fd >= 0) {
+            ::close(it->second.fd);
+        }
+        streams_.erase(it);
+    }
+
+private:
+    std::unordered_map<std::string, StreamState> streams_;
+    std::unordered_map<std::string, std::string> video_to_subdev_;
+};
+#endif
+
+class StubFailClosedV4L2Ops final : public IV4L2DeviceOps {
+public:
+    bool ConfigureMediaGraph(const std::string&, CapturePixelFormat, std::string& err) override {
+        err = "Linux V4L2 backend unavailable on this platform";
+        return false;
+    }
+    bool OpenStream(const std::string&, CapturePixelFormat, uint32_t, uint32_t, uint32_t&, std::string& err) override {
+        err = "Linux V4L2 backend unavailable on this platform";
+        return false;
+    }
+    bool SetFreeRunningExposure(const std::string&, uint32_t, uint32_t, uint32_t, std::string& err) override {
+        err = "Linux V4L2 backend unavailable on this platform";
+        return false;
+    }
+    bool StreamOn(const std::string&, std::string& err) override {
+        err = "Linux V4L2 backend unavailable on this platform";
+        return false;
+    }
+    bool StreamOff(const std::string&) override { return true; }
+    bool DequeueFrame(const std::string&, int, V4L2BufferMeta&) override { return false; }
+    void CloseStream(const std::string&) override {}
+};
+
+class StubFailClosedI2COps final : public II2CDeviceOps {
+public:
+    bool WriteMira220SlaveSequence(int, uint8_t, std::string& err) override {
+        err = "Linux I2C backend unavailable on this platform";
+        return false;
+    }
+    bool ReadReg16(int, uint8_t, uint16_t, uint8_t&, std::string& err) override {
+        err = "Linux I2C backend unavailable on this platform";
+        return false;
+    }
+};
+
+class StubFailClosedLockOps final : public ICameraLockOps {
+public:
+    bool AcquireExclusive(const std::string&, std::string& err) override {
+        err = "POSIX camera flock unavailable on this platform";
+        return false;
+    }
+    void Release() override {}
+};
+
+}  // namespace
+
+std::unique_ptr<IV4L2DeviceOps> CreateLinuxV4L2Ops() {
+#ifdef __linux__
+    return std::make_unique<LinuxV4L2Ops>();
+#else
+    return std::make_unique<StubFailClosedV4L2Ops>();
+#endif
+}
+
+std::unique_ptr<II2CDeviceOps> CreateLinuxI2COps() {
+#ifdef __linux__
+    return std::make_unique<LinuxI2COps>();
+#else
+    return std::make_unique<StubFailClosedI2COps>();
+#endif
+}
+
+std::unique_ptr<ICameraLockOps> CreatePosixCameraLockOps() {
+#ifdef __linux__
+    return std::make_unique<PosixCameraLockOps>();
+#else
+    return std::make_unique<StubFailClosedLockOps>();
+#endif
+}
+
+V4L2Mira220Backend::V4L2Mira220Backend(
+    std::unique_ptr<IV4L2DeviceOps> v4l2_ops,
+    std::unique_ptr<II2CDeviceOps> i2c_ops,
+    std::unique_ptr<ICameraLockOps> lock_ops,
+    std::string lock_path)
+    : v4l2_ops_(v4l2_ops ? std::move(v4l2_ops) : CreateLinuxV4L2Ops()),
+      i2c_ops_(i2c_ops ? std::move(i2c_ops) : CreateLinuxI2COps()),
+      lock_ops_(lock_ops ? std::move(lock_ops) : CreatePosixCameraLockOps()),
+      lock_path_(std::move(lock_path)) {}
+
+V4L2Mira220Backend::~V4L2Mira220Backend() {
+    Close();
+}
+
+bool V4L2Mira220Backend::DiscoverDualMira220Witnesses(
+    PhysicalCameraWitness& cam0_out,
+    PhysicalCameraWitness& cam1_out,
+    std::string& error_out) {
+#ifdef __linux__
+    std::vector<MediaMiraInfo> found;
+    for (int i = 0; i < 8; ++i) {
+        const std::string mdev = "/dev/media" + std::to_string(i);
+        if (::access(mdev.c_str(), R_OK) != 0) continue;
+        MediaMiraInfo info{};
+        if (ProbeMediaMira220(mdev, info)) {
+            found.push_back(std::move(info));
+        }
+    }
+    if (found.size() < 2) {
+        error_out = "Expected 2 Mira220 cameras on /dev/media*, found " + std::to_string(found.size());
+        return false;
+    }
+    std::sort(found.begin(), found.end(), [](const MediaMiraInfo& a, const MediaMiraInfo& b) {
+        return a.i2c_bus < b.i2c_bus;
+    });
+
+    cam0_out = PhysicalCameraWitness{};
+    cam0_out.role = CameraRole::kCam0;
+    cam0_out.i2c_bus = found[0].i2c_bus;
+    cam0_out.i2c_addr = 0x54;
+    cam0_out.video_device = found[0].video_dev;
+    cam0_out.media_device = found[0].media_dev;
+    cam0_out.module_id = found[0].entity_name;
+    cam0_out.witness_verified = true;
+
+    cam1_out = PhysicalCameraWitness{};
+    cam1_out.role = CameraRole::kCam1;
+    cam1_out.i2c_bus = found[1].i2c_bus;
+    cam1_out.i2c_addr = 0x54;
+    cam1_out.video_device = found[1].video_dev;
+    cam1_out.media_device = found[1].media_dev;
+    cam1_out.module_id = found[1].entity_name;
+    cam1_out.witness_verified = true;
+    return true;
+#else
+    (void)cam0_out;
+    (void)cam1_out;
+    error_out = "Mira220 media discovery requires Linux";
+    return false;
+#endif
+}
+
+bool V4L2Mira220Backend::ValidateBufferMeta(
+    const V4L2BufferMeta& meta,
+    CapturePixelFormat expected_fmt,
+    bool has_prev_seq,
+    uint32_t prev_seq,
+    std::string& error_out) {
+
+    if (meta.width != kMira220Width || meta.height != kMira220Height) {
+        error_out = "Unexpected frame geometry (expected 1600x1400)";
+        return false;
+    }
+    if (meta.format != expected_fmt) {
+        error_out = "Pixel format mismatch";
+        return false;
+    }
+    const uint32_t min_stride = ExpectedMinBytesPerLine(expected_fmt, meta.width);
+    if (meta.bytes_per_line < min_stride || (meta.bytes_per_line % 16u) != 0) {
+        error_out = "Invalid bytesperline (must be >= expected and 16-byte aligned)";
+        return false;
+    }
+    const uint32_t min_bytes = meta.bytes_per_line * meta.height;
+    if (meta.bytes_used < min_bytes || meta.payload.size() < min_bytes) {
+        error_out = "Truncated V4L2 buffer (bytesused < bytesperline * height)";
+        return false;
+    }
+    if (!meta.has_monotonic_flag) {
+        error_out = "Missing V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC";
+        return false;
+    }
+    if (meta.has_error_flag) {
+        error_out = "V4L2_BUF_FLAG_ERROR set on dequeued frame";
+        return false;
+    }
+    if (has_prev_seq && meta.sequence <= prev_seq) {
+        error_out = "Non-monotonic V4L2 sequence counter";
+        return false;
+    }
+    return true;
+}
+
+bool V4L2Mira220Backend::OpenAndCommission(
+    const PhysicalCameraWitness& cam0,
+    const PhysicalCameraWitness& cam1,
+    std::string& error_out) {
+
+    if (cam0.role != CameraRole::kCam0 || cam1.role != CameraRole::kCam1) {
+        error_out = "Physical commissioning requires distinct CAM0 and CAM1 roles";
+        return false;
+    }
+    if (!cam0.witness_verified || !cam1.witness_verified) {
+        error_out = "Physical-witness commissioning check not verified for both CAM0 and CAM1";
+        return false;
+    }
+    if (cam0.i2c_bus < 0 || cam1.i2c_bus < 0 || cam0.i2c_bus == cam1.i2c_bus) {
+        error_out = "CAM0 and CAM1 must map to distinct valid I2C buses";
+        return false;
+    }
+    if (cam0.video_device.empty() || cam1.video_device.empty() || cam0.video_device == cam1.video_device) {
+        error_out = "CAM0 and CAM1 must map to distinct video devices";
+        return false;
+    }
+
+    if (!lock_held_) {
+        if (!lock_ops_->AcquireExclusive(lock_path_, error_out)) {
+            return false;
+        }
+        lock_held_ = true;
+    }
+
+    cam0_ = cam0;
+    cam1_ = cam1;
+    commissioned_ = true;
+    has_seq_[0] = has_seq_[1] = false;
+    last_seq_[0] = last_seq_[1] = 0;
+    return true;
+}
+
+bool V4L2Mira220Backend::SwitchOneCameraToSlave(const PhysicalCameraWitness& cam, std::string& error_out) {
+    // Rev 3.1 §6 C1: Wait >= 1 free-running frame AFTER VIDIOC_STREAMON before I2C slave switch!
+    V4L2BufferMeta warmup{};
+    if (!v4l2_ops_->DequeueFrame(cam.video_device, 500, warmup)) {
+        error_out = "Camera " + cam.video_device + " produced no warmup free-running frame before slave switch";
+        return false;
+    }
+    if (!i2c_ops_->WriteMira220SlaveSequence(cam.i2c_bus, cam.i2c_addr, error_out)) {
+        return false;
+    }
+    uint8_t status_reg = 0xFF;
+    if (!i2c_ops_->ReadReg16(cam.i2c_bus, cam.i2c_addr, kMira220RegSlaveStatus, status_reg, error_out)) {
+        return false;
+    }
+    if ((status_reg & kMira220SlaveVerifyMask) != 0) {
+        error_out = "Mira220 slave-mode verify failed on bus " + std::to_string(cam.i2c_bus) +
+                    " (reg 0x1001 & 0x41 != 0)";
+        return false;
+    }
+    // Drain any in-flight free-running startup frames until quiet!
+    V4L2BufferMeta drain{};
+    int drained = 0;
+    while (drained < 16 && v4l2_ops_->DequeueFrame(cam.video_device, 30, drain)) {
+        ++drained;
+        const size_t idx = (cam.role == CameraRole::kCam0) ? 0 : 1;
+        has_seq_[idx] = true;
+        last_seq_[idx] = drain.sequence;
+    }
+    // Confirm free-running watchdog quiet: if still streaming continuously after drain, fail!
+    if (v4l2_ops_->DequeueFrame(cam.video_device, 40, drain)) {
+        error_out = "Camera " + cam.video_device + " did not stop free-running after slave switch";
+        return false;
+    }
+    return true;
+}
+
+bool V4L2Mira220Backend::EnterSlaveTriggeredMode(std::string& error_out) {
+    if (!commissioned_) {
+        error_out = "Cameras must be commissioned before entering slave mode";
+        return false;
+    }
+    v4l2_ops_->CloseStream(cam0_.video_device);
+    v4l2_ops_->CloseStream(cam1_.video_device);
+
+    active_format_ = CapturePixelFormat::kGrey8;
+    uint32_t stride0 = 0, stride1 = 0;
+    if (!v4l2_ops_->ConfigureMediaGraph(cam0_.media_device, active_format_, error_out) ||
+        !v4l2_ops_->ConfigureMediaGraph(cam1_.media_device, active_format_, error_out) ||
+        !v4l2_ops_->OpenStream(cam0_.video_device, active_format_, kMira220Width, kMira220Height, stride0, error_out) ||
+        !v4l2_ops_->OpenStream(cam1_.video_device, active_format_, kMira220Width, kMira220Height, stride1, error_out) ||
+        !v4l2_ops_->StreamOn(cam0_.video_device, error_out) ||
+        !v4l2_ops_->StreamOn(cam1_.video_device, error_out)) {
+        mode_ = CameraOperatingMode::kClosed;
+        return false;
+    }
+
+    has_seq_[0] = has_seq_[1] = false;
+    if (!SwitchOneCameraToSlave(cam0_, error_out) || !SwitchOneCameraToSlave(cam1_, error_out)) {
+        v4l2_ops_->CloseStream(cam0_.video_device);
+        v4l2_ops_->CloseStream(cam1_.video_device);
+        mode_ = CameraOperatingMode::kClosed;
+        return false;
+    }
+
+    mode_ = CameraOperatingMode::kSlaveTriggeredRaw8;
+    return true;
+}
+
+bool V4L2Mira220Backend::EnterFreeRunningMode(
+    CapturePixelFormat format,
+    uint32_t exposure_us,
+    uint32_t analogue_gain,
+    std::string& error_out) {
+
+    if (!commissioned_) {
+        error_out = "Cameras must be commissioned before entering free-running mode";
+        return false;
+    }
+    v4l2_ops_->CloseStream(cam0_.video_device);
+    v4l2_ops_->CloseStream(cam1_.video_device);
+
+    active_format_ = format;
+    uint32_t stride0 = 0, stride1 = 0;
+    if (!v4l2_ops_->ConfigureMediaGraph(cam0_.media_device, format, error_out) ||
+        !v4l2_ops_->ConfigureMediaGraph(cam1_.media_device, format, error_out) ||
+        !v4l2_ops_->OpenStream(cam0_.video_device, format, kMira220Width, kMira220Height, stride0, error_out) ||
+        !v4l2_ops_->OpenStream(cam1_.video_device, format, kMira220Width, kMira220Height, stride1, error_out)) {
+        mode_ = CameraOperatingMode::kClosed;
+        return false;
+    }
+
+    // Exact Mira220 sensor-unit conversion (Software/camera-comparison/preview/exposure.py):
+    // row = 304 / 38.4 us, offset = 18.095 us, height = 1400, minimum_blank = 18, margin = 7
+    const double row_us = 304.0 / 38.4;
+    const double raw_lines = (static_cast<double>(exposure_us) - 18.095) / row_us;
+    const uint32_t exposure_lines = static_cast<uint32_t>(std::max<double>(1.0, std::floor(raw_lines + 0.5)));
+    const int64_t needed_vblank = static_cast<int64_t>(exposure_lines) + 7 - static_cast<int64_t>(kMira220Height);
+    const uint32_t vblank = static_cast<uint32_t>(std::max<int64_t>(18, needed_vblank));
+    if (!v4l2_ops_->SetFreeRunningExposure(cam0_.video_device, vblank, exposure_lines, analogue_gain, error_out) ||
+        !v4l2_ops_->SetFreeRunningExposure(cam1_.video_device, vblank, exposure_lines, analogue_gain, error_out) ||
+        !v4l2_ops_->StreamOn(cam0_.video_device, error_out) ||
+        !v4l2_ops_->StreamOn(cam1_.video_device, error_out)) {
+        mode_ = CameraOperatingMode::kClosed;
+        return false;
+    }
+
+    has_seq_[0] = has_seq_[1] = false;
+    mode_ = (format == CapturePixelFormat::kRaw12P)
+        ? CameraOperatingMode::kFreeRunningRaw12Cal
+        : CameraOperatingMode::kFreeRunningPreview;
+    return true;
+}
+
+bool V4L2Mira220Backend::ResynchronizeToKnownIdle(bool full_stream_reset, std::string& error_out) {
+    if (full_stream_reset) {
+        return EnterSlaveTriggeredMode(error_out);
+    }
+    uint32_t s0 = 0, s1 = 0;
+    return DrainToIdle(150, s0, s1, error_out);
+}
+
+bool V4L2Mira220Backend::DrainToIdle(
+    int max_drain_ms,
+    uint32_t& seq0_base_out,
+    uint32_t& seq1_base_out,
+    std::string& error_out) {
+
+    if (mode_ != CameraOperatingMode::kSlaveTriggeredRaw8) {
+        error_out = "DrainToIdle requires slave triggered RAW8 mode";
+        return false;
+    }
+    const int step_ms = std::max(5, max_drain_ms / 10);
+    V4L2BufferMeta dummy{};
+    for (int i = 0; i < 10; ++i) {
+        bool any = false;
+        if (v4l2_ops_->DequeueFrame(cam0_.video_device, step_ms, dummy)) {
+            has_seq_[0] = true;
+            last_seq_[0] = dummy.sequence;
+            any = true;
+        }
+        if (v4l2_ops_->DequeueFrame(cam1_.video_device, step_ms, dummy)) {
+            has_seq_[1] = true;
+            last_seq_[1] = dummy.sequence;
+            any = true;
+        }
+        if (!any) break;
+    }
+    seq0_base_out = last_seq_[0];
+    seq1_base_out = last_seq_[1];
+    return true;
+}
+
+bool V4L2Mira220Backend::PollAndDequeue(CameraRole role, int timeout_ms, RawFrame& frame_out) {
+    frame_out = RawFrame{};
+    frame_out.role = role;
+    const auto& cam = (role == CameraRole::kCam0) ? cam0_ : cam1_;
+    const size_t idx = (role == CameraRole::kCam0) ? 0 : 1;
+
+    V4L2BufferMeta meta{};
+    if (!v4l2_ops_->DequeueFrame(cam.video_device, timeout_ms, meta)) {
+        return false;
+    }
+    std::string err;
+    if (!ValidateBufferMeta(meta, active_format_, has_seq_[idx], last_seq_[idx], err)) {
+        frame_out.valid = false;
+        frame_out.error = err;
+        return true;  // frame arrived, but integrity check failed -> caller triggers resync!
+    }
+    has_seq_[idx] = true;
+    last_seq_[idx] = meta.sequence;
+
+    frame_out.width = meta.width;
+    frame_out.height = meta.height;
+    frame_out.bytes_per_line = meta.bytes_per_line;
+    frame_out.bytes_used = meta.bytes_used;
+    frame_out.format = meta.format;
+    frame_out.sequence = meta.sequence;
+    frame_out.timestamp_monotonic_ns = meta.timestamp_monotonic_ns;
+    frame_out.data = std::move(meta.payload);
+    frame_out.valid = true;
+    return true;
+}
+
+void V4L2Mira220Backend::Close() {
+    if (commissioned_) {
+        v4l2_ops_->CloseStream(cam0_.video_device);
+        v4l2_ops_->CloseStream(cam1_.video_device);
+    }
+    if (lock_held_) {
+        lock_ops_->Release();
+        lock_held_ = false;
+    }
+    mode_ = CameraOperatingMode::kClosed;
+}
+
+}  // namespace golf_sim::v4

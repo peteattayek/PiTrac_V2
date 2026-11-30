@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 PiTrac contributors
+# Least-privilege Board v4 web service: NO video/i2c/dialout/gpio/spi/sudo/AmbientCapabilities.
+# Starts/stops pitrac-lm.service solely via narrow polkit rule 50-pitrac-web.rules.
+[Unit]
+Description=PiTrac Web Server (Board v4 Least-Privilege)
+After=network.target multi-user.target pitrac-boardd.service
+Wants=pitrac-boardd.service
+
+[Service]
+Type=simple
+Nice=10
+CPUWeight=50
+MemoryMax=768M
+User=pitrac-web
+Group=pitrac-web
+SupplementaryGroups=pitrac-board-ipc
+DynamicUser=no
+WorkingDirectory=/usr/lib/pitrac/web-server
+Environment="HOME=/var/lib/pitrac"
+Environment="USER=pitrac-web"
+Environment="PATH=/usr/bin:/usr/local/bin"
+Environment="PYTHONPATH=/usr/lib/pitrac/web-server"
+Environment="PITRAC_HARDWARE_PROFILE_FILE=/etc/pitrac/hardware-profile.conf"
+Environment="PITRAC_BOARDD_SOCKET=/run/pitrac-boardd/board.sock"
+Environment="PITRAC_DATA_DIR=/var/lib/pitrac"
+Environment="PITRAC_DB_PATH=/var/lib/pitrac/pitrac.db"
+Environment="PITRAC_IMAGES_DIR=/var/lib/pitrac/images"
+ExecStart=/usr/lib/pitrac/web-server/.venv/bin/python /usr/lib/pitrac/web-server/main.py
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/pitrac /var/log/pitrac
+DevicePolicy=closed
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=pitrac-web
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,160 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Copyright (C) 2026 PiTrac contributors
+ *
+ * v4_board_client.hpp -- pitrac-cam Unix-socket client for pitrac-boardd (M1/M2/M3).
+ *
+ * Enforces Rev 3.1 §3, §4, and §6 C3:
+ * - Connects as pitrac-cam (kernel SO_PEERCRED authorizes SHOT_SESSION only).
+ * - Carries honest wire observables: combined t_cam (per-camera t_cam0/t_cam1
+ *   and timeout_mask are std::optional and NEVER synthesized when omitted).
+ * - Distinguishes scheduled_pulses, completion_state, and ADC0 watched-window
+ *   readback (pulses past 30 ms flagged current_verified = false).
+ * - Separates trigger_kind (TEST|DARK|DETECTED), strobe_mode (DRY|LIVE),
+ *   and publish_eligible.
+ */
+
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace golf_sim::v4 {
+
+enum class TriggerKind {
+    kDetected = 0,
+    kTest = 1,
+    kDark = 2,
+};
+
+enum class StrobeMode {
+    kDry = 0,
+    kLive = 1,
+};
+
+enum class BurstCompletionState {
+    kUnknown = 0,
+    kComplete = 1,
+    kPartial = 2,
+    kAborted = 3,
+};
+
+enum class CamHandshakeOutcome {
+    kUnknown = 0,
+    kDone = 1,
+    kTimeout = 2,
+    kAborted = 3,
+    kEngineError = 4,
+};
+
+struct ScheduledPulse {
+    uint8_t slot_index = 0;         // LUT slot index (disabled slots skipped; time positions preserved)
+    double t_start_us = 0.0;        // Scheduled rising edge relative to burst time origin (us)
+    double width_us = 0.0;          // Scheduled pulse width (us)
+    bool current_verified = false;  // True ONLY if entire pulse fell inside ADC0 watched window (30 ms)
+
+    // Nominal scheduled midpoint (NOT a measured optical center-of-light unless waveform proven!)
+    double NominalMidpointUs() const { return t_start_us + 0.5 * width_us; }
+};
+
+struct BoardShotReport {
+    uint32_t mcu_session = 0;
+    uint32_t shot_seq = 0;
+    uint32_t host_generation = 0;   // Host-assigned armed epoch (not required from wire)
+    TriggerKind trigger_kind = TriggerKind::kDetected;
+    StrobeMode strobe_mode = StrobeMode::kDry;
+    CamHandshakeOutcome cam_outcome = CamHandshakeOutcome::kUnknown;
+    BurstCompletionState completion_state = BurstCompletionState::kUnknown;
+
+    // Required combined t_cam (us) from camera.h detect_cycles (both strobes high)
+    double t_cam_combined_us = 0.0;
+    // Explicitly OPTIONAL wire fields — NEVER synthesized when firmware omits them!
+    std::optional<double> t_cam0_us;
+    std::optional<double> t_cam1_us;
+    std::optional<uint8_t> cam_timeout_mask;
+    std::optional<std::string> board_uid;
+    std::optional<uint32_t> echoed_host_generation;
+
+    // ADC0 watched-window metadata (30 ms under D3/WP5)
+    double adc_watch_origin_us = 0.0;
+    double adc_watch_window_us = 30000.0;
+    bool overcurrent_or_clamp_fault = false;
+
+    // Beam velocity estimate (WP4 calibration diagnostic ONLY — never ground truth)
+    std::optional<double> v_beam_mps;
+
+    // Monotonic arrival timestamp when daemon/LM observed report
+    int64_t observed_monotonic_ns = 0;
+    std::vector<ScheduledPulse> scheduled_pulses;
+
+    bool IsLiveEligibleByReport() const {
+        return trigger_kind == TriggerKind::kDetected &&
+               strobe_mode == StrobeMode::kLive &&
+               cam_outcome == CamHandshakeOutcome::kDone &&
+               completion_state == BurstCompletionState::kComplete &&
+               !overcurrent_or_clamp_fault;
+    }
+
+    std::string BuildEventKey() const {
+        return "s" + std::to_string(mcu_session) + ":q" + std::to_string(shot_seq) +
+               ":g" + std::to_string(host_generation);
+    }
+};
+
+struct BoardStatusSnapshot {
+    bool reachable = false;
+    bool stale = true;
+    int64_t observed_monotonic_ms = 0;
+    int64_t age_ms = -1;
+    uint32_t transport_epoch = 0;
+    std::optional<uint32_t> ticket_session;
+    int fault_code = -1;
+    bool mcu_armed = false;
+    bool can_arm_dry = false;
+    bool can_arm_live = false;
+    bool reconcile_required = false;
+    std::string error;
+};
+
+class IBoardControlClient {
+public:
+    virtual ~IBoardControlClient() = default;
+
+    virtual bool AcquireShotSessionLease(std::string& lease_id_out, std::string& err_out) = 0;
+    virtual bool ReleaseShotSessionLease(const std::string& lease_id, std::string& err_out) = 0;
+    virtual bool ArmOneShot(bool strobe_live, uint32_t& generation_out, int64_t& arm_ack_monotonic_ns_out,
+                            std::string& err_out) = 0;
+    virtual bool DisarmAndVerifyIdle(std::string& err_out) = 0;
+    virtual bool PollFreshStatus(BoardStatusSnapshot& status_out) = 0;
+    // Fetch any retained shot report (used both on IRQ_OUT wake AND missed-IRQ reconciliation heartbeat).
+    virtual bool FetchRetainedReport(std::optional<BoardShotReport>& report_out, std::string& err_out) = 0;
+};
+
+// Production Unix-socket client communicating with /run/pitrac-boardd/board.sock.
+// Keeps ONE persistent AF_UNIX connection open while a lease is held so client
+// crash (EOF) immediately triggers pitrac-boardd's on_client_disconnect disarm.
+class UnixSocketBoardClient final : public IBoardControlClient {
+public:
+    explicit UnixSocketBoardClient(std::string socket_path = "/run/pitrac-boardd/board.sock");
+    ~UnixSocketBoardClient() override;
+
+    bool AcquireShotSessionLease(std::string& lease_id_out, std::string& err_out) override;
+    bool ReleaseShotSessionLease(const std::string& lease_id, std::string& err_out) override;
+    bool ArmOneShot(bool strobe_live, uint32_t& generation_out, int64_t& arm_ack_monotonic_ns_out,
+                    std::string& err_out) override;
+    bool DisarmAndVerifyIdle(std::string& err_out) override;
+    bool PollFreshStatus(BoardStatusSnapshot& status_out) override;
+    bool FetchRetainedReport(std::optional<BoardShotReport>& report_out, std::string& err_out) override;
+    void Disconnect();
+
+private:
+    bool EnsureConnected(std::string& err_out);
+    bool SendRpc(const std::string& request_json, std::string& response_json, std::string& err_out);
+    std::string socket_path_;
+    int fd_ = -1;
+};
+
+}  // namespace golf_sim::v4
