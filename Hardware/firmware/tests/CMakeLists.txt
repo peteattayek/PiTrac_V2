@@ -25,6 +25,9 @@ pitrac_host_test(power_fsm_test power_fsm_test.c ../src/power_fsm.c ../src/telem
 pitrac_host_test(telemetry_test telemetry_test.c ../src/telemetry.c)
 pitrac_host_test(config_store_test config_store_test.c ../src/config_store.c ../src/telemetry.c)
 pitrac_host_test(strobe_plan_test strobe_plan_test.c ../src/strobe_plan.c)
+pitrac_host_test(strobe_profile_test strobe_profile_test.c ../src/strobe_profile.c
+                 ../src/strobe_lut.c ../src/strobe_plan.c)
+pitrac_host_test(detect_shot_test detect_shot_test.c ../src/detect_shot.c)
 pitrac_host_test(strobe_live_test strobe_live_test.c ../src/strobe_live.c ../src/strobe_plan.c)
 pitrac_host_test(service_test service_test.c ../src/service.c)
 pitrac_host_test(adc_ring_test adc_ring_test.c)
@@ -57,7 +60,7 @@ if(PITRAC_PIOASM)
     set(pio_gen ${CMAKE_CURRENT_BINARY_DIR}/pio_gen)
     file(MAKE_DIRECTORY ${pio_gen})
     set(pio_headers)
-    foreach(prog IN ITEMS cam_handshake strobe_gate strobe_burst)
+    foreach(prog IN ITEMS cam_handshake strobe_gate strobe_burst detect)
         add_custom_command(
             OUTPUT ${pio_gen}/${prog}.pio.h
             COMMAND ${PITRAC_PIOASM} -o c-sdk ${CMAKE_CURRENT_LIST_DIR}/../src/${prog}.pio
@@ -67,7 +70,8 @@ if(PITRAC_PIOASM)
         list(APPEND pio_headers ${pio_gen}/${prog}.pio.h)
     endforeach()
     pitrac_host_test(cam_pio_test cam_pio_test.c pio_sim.c ../src/cam_plan.c
-                     ../src/strobe_plan.c ${pio_headers})
+                     ../src/strobe_plan.c ../src/strobe_profile.c ../src/strobe_lut.c
+                     ../src/detect_shot.c ${pio_headers})
     target_include_directories(cam_pio_test PRIVATE ${pio_gen})
     foreach(test IN ITEMS
         encodings
@@ -85,6 +89,14 @@ if(PITRAC_PIOASM)
         gate_holds_on_timeout
         nonoverlap_handover
         coherent_property
+        profile_variable_width_pio
+        two_stage_fast_start_pio
+        two_stage_fixed_d8_all_strict_lut_pio
+        two_stage_late_span_limit_and_abort_pio
+        two_stage_one_pulse_span_pio
+        detect_pio_waveform_thresholds
+        detect_pio_service_gap_and_notches
+        detect_pio_notches_during_poll
     )
         add_test(NAME campio.${test} COMMAND cam_pio_test ${test})
     endforeach()
@@ -247,6 +259,37 @@ if(PITRAC_PIOASM)
             live_with_pi_keeps_operator_watchdog
         )
             add_test(NAME engine.${test} COMMAND engine_test ${test})
+        endforeach()
+
+        # V124-F1/F2/F3, V125-F3/N1/N2, V126-F3/N1/N2, V127-F1 (images 1.25-1.28):
+        # test the VERBATIM ring_stop(), ring_start(), ring_slot_of(), ring_hw_bad(),
+        # adc_ring_poll_wrap(), adc_armed_snapshot(), adc_engine_set_mode(),
+        # adc_read_avg(), adc_read_volts(), v5in_record(), and adc_5vin_read()
+        # copied out of src/adc_engine.c, end to end with detect_shot.c and power_fsm.c.
+        add_custom_command(
+            OUTPUT ${pio_gen}/adc_snap_extract.c
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
+                    ${pio_gen}/adc_snap_extract.c
+                    ${CMAKE_CURRENT_LIST_DIR}/../src/adc_engine.c
+                    "#ADC_CLK_HZ,#V5IN_FRESH_SAMPLES,#V5IN_FRESH_TIMEOUT_US,mask_lowest_channel,mask_popcount,rate_of_div,adc_capture_rate_for,ring_stop,ring_start,ring_slot_of,ring_hw_bad,adc_ring_poll_wrap,adc_armed_snapshot,adc_engine_set_mode,adc_read_avg,adc_read_volts,v5in_record,adc_5vin_read,adc_capture,adc_capture_triggered"
+            DEPENDS ${CMAKE_CURRENT_LIST_DIR}/../src/adc_engine.c
+                    ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
+            COMMENT "copy ring, snapshot, mode-setter, supply-monitor, and capture functions out of src/adc_engine.c (host test)")
+        set_source_files_properties(${pio_gen}/adc_snap_extract.c PROPERTIES HEADER_FILE_ONLY TRUE)
+        pitrac_host_test(adc_snap_test adc_snap_test.c ../src/detect_shot.c
+                         ../src/power_fsm.c ../src/telemetry.c ${pio_gen}/adc_snap_extract.c)
+        target_include_directories(adc_snap_test PRIVATE ${pio_gen})
+        foreach(test IN ITEMS
+            f1_full_revolution_stall_bracketed
+            f2_fresh_ring_bounds_and_wrap
+            f3_errors_and_phase_loss_fail_closed
+            v125_f3_mode_switch_single_gen
+            v125_n1_n2_truncated_and_burst_no_poison
+            v126_f3_single_owner_wrap_and_metadata
+            v127_f1_unsafe_dma_supply_monitor_and_fsm
+            v128_f2_capture_vs_unsafe_dma_fsm
+        )
+            add_test(NAME adcsnap.${test} COMMAND adc_snap_test ${test})
         endforeach()
     else()
         message(WARNING "Python not found: strobe_fsm_test (the real FSM under the strobe, "
@@ -576,6 +619,39 @@ foreach(test IN ITEMS
     abort_taken_mark
     stoppable_zero_still_polls
     console_crlf_is_one_enter
+    loop_nonblocking_stats
+    loop_blocking_yield_separated
+    loop_reset_clears
 )
     add_test(NAME service.${test} COMMAND service_test ${test})
+endforeach()
+
+foreach(test IN ITEMS
+    uniform_matches_burst
+    validator_limits
+    slots_absolute_rounding_no_drift
+    slots_skipped_keep_positions
+    lut_all_134_present_bins
+    pattern_modes_all_five
+    stage0_and_stage1_encoding
+    v125_f1_late_span_and_edge_cases
+    v126_f4_one_pulse_span_limit
+    first_delay_geometry
+)
+    add_test(NAME profile.${test} COMMAND strobe_profile_test ${test})
+endforeach()
+
+foreach(test IN ITEMS
+    clean_pass_fast_trigger
+    glitch_below_min_rejected
+    chatter_merged_and_pin_high_blocks_close
+    f5_missed_poll_glitch_separation
+    v125_f2_interval_ambiguity_and_separation
+    v126_f2_multiword_chronology_and_oracle
+    refine_clean_gaussian_250k
+    refine_decim2_slow_pass_125k
+    refine_flags_and_errors
+    f6_n4_wide_age_and_exact_fit
+)
+    add_test(NAME dshot.${test} COMMAND detect_shot_test ${test})
 endforeach()

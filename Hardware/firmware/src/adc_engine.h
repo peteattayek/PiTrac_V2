@@ -91,6 +91,83 @@ bool adc_ring_avg(unsigned chan, unsigned n, uint16_t *out_code);
 // plus margin.
 size_t adc_ring_history(unsigned chan, uint16_t *dst, size_t n);
 
+// ---------------------------------------------------------------------------
+// ARMED RING SNAPSHOT (WP2.4; SHOT_PATH_PLAN.md / ARCHITECTURE.md A9)
+//
+// Copies the most recent `need_samples_per_ch` samples of ch5 (detect) and, if
+// ch7_dst != NULL, ch7 (mic) out of the ARMED {5,7} ring newest-first BEFORE
+// switching the ring to BURST. When usable_pairs > cap_per_ch, box-decimates
+// by 2x (125 ksps) into cap_per_ch so the entire ~32.7 ms ARMED ring fits in
+// 4096 samples/ch (16 KB total). Leaves the ring running untouched.
+//
+// Integrity & ownership guarantees (V124-F1/F2/F3, V125-F3/N1/N2, V126-F3/N1/N2):
+//   - Single-core Core 0 ownership: pico_multicore is not linked.
+//     adc_engine_set_mode() is single-owner and non-reentrant (nested calls are
+//     refused via s_mode_busy under IRQ mask; moving ADC work to Core 1 in a
+//     future phase requires upgrading these short IRQ-masked sections to RP2350
+//     hardware spinlocks).
+//   - Single-owner wrap tracker (V126-F3, V127-N1): s_ring_prev_w /
+//     s_ring_wrapped are written ONLY by ring_start() (reset to 0 / false) and
+//     adc_ring_poll_wrap() (DMA index read + wrap update indivisible inside
+//     save_and_disable_interrupts). adc_armed_snapshot() is strictly READ-ONLY
+//     on wrap-tracker state: it never publishes indices back into shared
+//     history. Structurally, it masks interrupts ONLY around its opening and
+//     closing register/generation/timestamp brackets, while the entire sample
+//     copy loop (and ring_start()'s ARMED 32 KB poison fill) runs outside both
+//     brackets. Entry precondition: called on Core 0 with interrupts enabled
+//     (brackets save and restore the caller's incoming PRIMASK; they do not
+//     force interrupts on).
+//   - Single-generation binding (V125-F3): opening and closing brackets verify
+//     that the same ARMED {5,7} generation owns the ring; rate_hz is derived
+//     from the generation's captured stride.
+//   - Conservative time bracket starts BEFORE w_before and ends AFTER w_after;
+//     any elapsed >= ADC_ARMED_LAP_GUARD_US (28 ms < 32.768 ms revolution at
+//     500 ksps) or clock rollback sets meta->lapped = true.
+//   - Bounded strictly to current-generation history (tracked via DMA WRITE_ADDR
+//     wrap + 0x8000 ring poison on entering ARMED; BURST and IDLE skip the 32 KB
+//     fill to keep 1.23 mode-switch latency, V125-N2).
+//
+// Return & metadata contract (4 mutually exclusive outcomes; V126-N1):
+//   1. Ineligible call -> returns false; valid_samples == 0, hw_err == false,
+//      conv_err == false, truncated == false (bad arguments, or ring not
+//      running in ADC_MODE_ARMED {5,7} at entry, e.g. BURST/IDLE/OFF).
+//   2. Pre-wrap zero settled pairs -> returns false; valid_samples == 0,
+//      truncated == true, hw_err == false, conv_err == false (eligible ARMED
+//      ring before 4 raw slots have been written).
+//   3. Integrity failure -> returns false; valid_samples == 0, hw_err == true
+//      and/or conv_err == true, truncated == false (FCS.OVER/UNDER, DMA bus
+//      error, generation/mode/layout change during snapshot, or bit 15 ERR /
+//      unwritten poison on any copied/averaged sample of a requested channel).
+//      Destination buffers must be discarded.
+//   4. Successful copy -> returns true; valid_samples > 0, hw_err == false,
+//      conv_err == false, rate_hz == 250000/decim. lapped == true warns that
+//      DMA may have overwritten the tail or the guard bracket >= 28 ms (consumer
+//      must invalidate speed). truncated == true iff valid_samples * decim <
+//      original need_samples_per_ch (covers ring capacity clamp, pre-wrap
+//      history limit, cap_per_ch clamp, and odd 2x rounding; V125-N1).
+// ---------------------------------------------------------------------------
+#define ADC_ARMED_LAP_GUARD_US  28000u
+
+typedef struct {
+    size_t   valid_samples;   // > 0 iff return true; 0 on all false paths
+    uint32_t rate_hz;         // effective per-channel sample rate (250000 or 125000)
+    uint8_t  decim;           // 1 or 2
+    bool     lapped;          // true if DMA overwrote tail or time bracket >= 28 ms
+    bool     hw_err;          // true on FCS.OVER/UNDER, DMA error, or mid-copy mode/gen change
+    bool     conv_err;        // true if any copied/averaged sample had bit 15 (ERR) set
+    bool     truncated;       // true on shortened OK copy or pre-wrap 0-pair; false on errors/ineligible
+    uint64_t t_snap_us;       // conservative bracket start (read before w_before)
+} adc_armed_snap_meta_t;
+
+bool adc_armed_snapshot(size_t need_samples_per_ch,
+                        uint16_t *ch5_dst, uint16_t *ch7_dst,
+                        size_t cap_per_ch,
+                        adc_armed_snap_meta_t *meta);
+
+// Poll DMA WRITE_ADDR progress to detect the current generation's first wrap.
+// Safe and cheap; called from detect_service() on every pitrac_service() pass.
+void adc_ring_poll_wrap(void);
+
 bool adc_ring_running(void);
 
 // ---------------------------------------------------------------------------
@@ -295,10 +372,16 @@ float    adc_read_volts(unsigned chan, unsigned n);
 // earlier version averaged whatever was in the ring and stamped it "fresh" -- a
 // stopped ring would have fed the supply monitor stale samples indefinitely.
 //   FRESH        *volts is new; adc_5vin_age_ms() resets.
-//   NOT_SAMPLED  the current mode does not convert ch1 (ARMED {5,7}, BURST {0}).
-//                *volts is the last good value, NOT a reading; the age grows.
+//   NOT_SAMPLED  the current mode does not convert ch1 (ARMED {5,7}, BURST {0}),
+//                or a HEALTHY bench capture owns the ADC (s_ring_dma_unsafe is
+//                false). *volts is the last good value, NOT a reading; age grows.
 //   STALLED      the mode should convert ch1 but the ring is down or did not
-//                advance: an unexpected failure. *volts as NOT_SAMPLED.
+//                advance, OR the ring DMA channel previously failed to stop
+//                safely (s_ring_dma_unsafe -- never masked by s_bench_capture
+//                and never falls back to direct conversions even if
+//                ADC_MODE_OFF is later selected; V127-F1, V128-F2), OR a mode
+//                transition is in progress (s_mode_busy): an unexpected failure.
+//                *volts as NOT_SAMPLED.
 //   INVALID      samples arrived but cannot be trusted (review round 6): a FIFO
 //                overflow or underflow since the ring started -- an overflow
 //                LOSES conversions and so can rotate the round-robin, putting

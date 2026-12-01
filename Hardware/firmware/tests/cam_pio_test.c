@@ -17,10 +17,13 @@
 #include "cam_handshake.pio.h"
 #include "strobe_gate.pio.h"
 #include "strobe_burst.pio.h"
+#include "detect.pio.h"
 
 #include "pio_sim.h"
 #include "cam_plan.h"
 #include "strobe_plan.h"
+#include "strobe_profile.h"
+#include "detect_shot.h"
 #include "board.h"
 
 #ifndef count_of
@@ -590,6 +593,986 @@ static bool coherent_property(void) {
     return true;
 }
 
+// WP1 PIO verification: a variable-width strobe_profile_t runs through the
+// REAL assembled cam_handshake + strobe_gate + strobe_burst PIO programs, and
+// every pulse width, gap, and IRQ0 completion matches to the exact microsecond.
+static bool profile_variable_width_pio(void) {
+    strobe_profile_t prof;
+    memset(&prof, 0, sizeof prof);
+    prof.count = 5u;
+    prof.width_us[0] = 9u;  prof.gap_us[0] = 211u;
+    prof.width_us[1] = 11u; prof.gap_us[1] = 350u;
+    prof.width_us[2] = 35u; prof.gap_us[2] = 500u;
+    prof.width_us[3] = 52u; prof.gap_us[3] = 610u;
+    prof.width_us[4] = 80u; prof.gap_us[4] = 0u;
+    CHECK(strobe_validate_profile(&prof, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_OK);
+
+    cam_model_t m = { 30u, 30u, 0u, 0u }; // Mira220 ~0.2 us
+    rig_t r;
+    rig_init(&r, m);
+    r.with_strobe = true;
+    pio_sim_t *s = &r.str;
+    pio_sim_init(s, r.irq_pio0);
+    pio_sim_load(s, strobe_burst_program_instructions,
+                 (unsigned)(sizeof strobe_burst_program_instructions / 2u), BURST_OFFSET);
+    pio_sim_load(s, strobe_gate_program_instructions, 1u, GATE_OFFSET);
+    s->wrap_bottom = BURST_OFFSET + strobe_burst_wrap_target;
+    s->wrap_top    = BURST_OFFSET + strobe_burst_wrap;
+    s->set_base = PIN_STROBE_PULSE; s->set_count = 1;
+    s->out_shift_right = false;
+    s->clkdiv = SYS_HZ / 1000000u;
+    s->clk_phase = 0u;
+    r.feed_n = strobe_encode_profile(&prof, r.feed, count_of(r.feed));
+    CHECK(r.feed_n == 11u);
+    pio_sim_set_pc(s, GATE_OFFSET);
+    s->enabled = true;
+
+    const uint32_t dur_us = strobe_profile_duration_us(&prof);
+    const cam_plan_t p = plan_us(20u, 200u, dur_us + 50u);
+    rig_run(&r, &p, (uint64_t)(dur_us + 400u) * 150u);
+
+    CHECK(!r.str.error && r.str.irq[0]);
+    CHECK(r.n_rise == prof.count && r.n_fall == prof.count);
+    for (uint32_t i = 0; i < prof.count; i++) {
+        uint64_t w_cyc = r.pulse_fall[i] - r.pulse_rise[i];
+        CHECK(w_cyc == (uint64_t)prof.width_us[i] * 150u);
+        if (i + 1u < prof.count) {
+            uint64_t g_cyc = r.pulse_rise[i + 1u] - r.pulse_fall[i];
+            CHECK(g_cyc == (uint64_t)prof.gap_us[i] * 150u);
+        }
+    }
+    // IRQ0 executes exactly STROBE_PIO_IRQ_AFTER_LAST_US (8 us) after `set pins, 0`.
+    // rig_step records pulse_fall after pio_sim_step increments s->cycle (+1 sysclk).
+    CHECK(r.str.irq_set_cycle[0] - (r.pulse_fall[prof.count - 1u] - 1u) ==
+          (uint64_t)STROBE_PIO_IRQ_AFTER_LAST_US * 150u);
+    return true;
+}
+
+// WP1.4 two-stage fast-start PIO proof: push ONLY Stage 0 (pulse 0 width) at arm,
+// let pulse 0 fire and park LOW on `pull block`, wait `wait_us` simulating ADC5
+// refinement, then push Stage 1 -- pulse 1 lands at the EXACT scheduled microsecond
+// (0 us drift) for on-time analysis, and slips predictably with pin LOW when late.
+static bool two_stage_fast_start_pio(void) {
+    strobe_profile_t prof;
+    memset(&prof, 0, sizeof prof);
+    prof.count = 3u;
+    prof.width_us[0] = 9u;  prof.gap_us[0] = 500u;
+    prof.width_us[1] = 15u; prof.gap_us[1] = 400u;
+    prof.width_us[2] = 40u; prof.gap_us[2] = 0u;
+
+    const uint32_t waits[] = { 0u, 150u, 492u, 530u }; // on-time, mid, exact edge, late
+    for (size_t wi = 0; wi < sizeof(waits) / sizeof(waits[0]); wi++) {
+        const uint32_t wait_us = waits[wi];
+        pio_sim_t s;
+        bool irq[8] = { false };
+        pio_sim_init(&s, irq);
+        pio_sim_load(&s, strobe_burst_program_instructions,
+                     (unsigned)(sizeof strobe_burst_program_instructions / 2u), BURST_OFFSET);
+        s.wrap_bottom = BURST_OFFSET + strobe_burst_wrap_target;
+        s.wrap_top    = BURST_OFFSET + strobe_burst_wrap;
+        s.set_base = PIN_STROBE_PULSE; s.set_count = 1;
+        s.out_shift_right = false;
+        s.clkdiv = 1u; // 1 tick = 1 us directly
+        pio_sim_set_pc(&s, BURST_OFFSET);
+        s.enabled = true;
+
+        // Stage 0: push ONLY pulse 0's width word.
+        uint32_t w0 = 0u;
+        CHECK(strobe_encode_stage0(prof.width_us[0], &w0) == 1u);
+        CHECK(pio_sim_tx_push(&s, w0));
+
+        uint64_t rise[4] = {0}, fall[4] = {0};
+        unsigned nr = 0u, nf = 0u;
+        bool prev = false;
+        bool stage1_pushed = false;
+        uint32_t s1[16];
+        size_t s1_n = 0u, s1_i = 0u;
+        strobe_stage1_info_t info;
+        memset(&info, 0, sizeof info);
+
+        for (uint32_t tick = 0; tick < 5000u && !irq[0]; tick++) {
+            // Once pulse 0 falls, wait `wait_us` ticks before pushing Stage 1.
+            // During the stall, GPIO25 MUST remain strictly LOW.
+            if (nf == 1u && !stage1_pushed) {
+                CHECK(((s.out_level >> PIN_STROBE_PULSE) & 1u) == 0u);
+                if (s.cycle == fall[0] + wait_us) {
+                    s1_n = strobe_encode_stage1(&prof, prof.width_us[0], wait_us, s1, 16u, &info);
+                    CHECK(s1_n == 6u);
+                    stage1_pushed = true;
+                }
+            }
+            while (stage1_pushed && s1_i < s1_n && pio_sim_tx_push(&s, s1[s1_i])) s1_i++;
+            pio_sim_step(&s);
+            CHECK(!s.error);
+            bool p = ((s.out_level >> PIN_STROBE_PULSE) & 1u) != 0u;
+            if (p && !prev && nr < 4u) rise[nr++] = s.cycle;
+            if (!p && prev && nf < 4u) fall[nf++] = s.cycle;
+            prev = p;
+        }
+        CHECK(irq[0] && nr == 3u && nf == 3u);
+        CHECK(fall[0] - rise[0] == prof.width_us[0]);
+        CHECK(fall[1] - rise[1] == prof.width_us[1]);
+        CHECK(fall[2] - rise[2] == prof.width_us[2]);
+        // Exact gap 0 match: 0 us error on-time, exact predicted slip when late!
+        CHECK(rise[1] - fall[0] == info.actual_gap0_us);
+        if (wait_us <= 492u) {
+            CHECK(!info.late && rise[1] - fall[0] == prof.gap_us[0]);
+        } else {
+            CHECK(info.late && rise[1] - fall[0] == wait_us + STROBE_PIO_GAP_OVERHEAD_US);
+        }
+        CHECK(rise[2] - fall[1] == prof.gap_us[1]);
+    }
+    return true;
+}
+
+// V124-F4 PIO proof: fixed D8 9 us Stage 0 loaded BEFORE speed is known,
+// followed by Stage 1 from EVERY ONE of the 103 strict LUT hits (RH + LH,
+// including RH 60.0 m/s where planned width[0]=14 and rise1=789 us) on the
+// real assembled strobe_burst.pio. Every pulse 1..N-1 MUST land on the exact
+// scheduled rising and falling cycle (0 us error)!
+static bool two_stage_fixed_d8_all_strict_lut_pio(void) {
+    unsigned checked = 0u;
+    for (unsigned h = 0u; h < STROBE_HAND__COUNT; h++) {
+        for (uint32_t b = 2u; b <= STROBE_LUT_BIN_MAX; b++) {
+            strobe_pattern_cfg_t cfg;
+            strobe_pattern_cfg_default(&cfg, STROBE_PAT_LUT);
+            cfg.hand = (strobe_hand_t)h;
+            cfg.require_slot0 = true;
+
+            strobe_pattern_result_t res;
+            float v = (b == 60u && h == STROBE_HAND_RH) ? 60.0f
+                    : (b == STROBE_LUT_BIN_MAX)         ? STROBE_V_MAX_MPS
+                    : ((float)b + 0.5f);
+            CHECK(strobe_build_pattern(&cfg, v, &res) == STROBE_PLAN_OK);
+            if (res.used_fallback) continue;
+            checked++;
+
+            pio_sim_t s;
+            bool irq[8] = { false };
+            pio_sim_init(&s, irq);
+            pio_sim_load(&s, strobe_burst_program_instructions,
+                         (unsigned)(sizeof strobe_burst_program_instructions / 2u), BURST_OFFSET);
+            s.wrap_bottom = BURST_OFFSET + strobe_burst_wrap_target;
+            s.wrap_top    = BURST_OFFSET + strobe_burst_wrap;
+            s.set_base = PIN_STROBE_PULSE; s.set_count = 1;
+            s.out_shift_right = false;
+            s.clkdiv = 1u;
+            pio_sim_set_pc(&s, BURST_OFFSET);
+            s.enabled = true;
+
+            uint32_t w0 = 0u;
+            CHECK(strobe_encode_stage0(STROBE_D8_PULSE0_US, &w0) == 1u);
+            CHECK(pio_sim_tx_push(&s, w0));
+
+            const uint32_t wait_us = (b == 60u && h == STROBE_HAND_RH) ? 0u : 120u;
+            uint64_t rise[STROBE_PROFILE_MAX_PULSES], fall[STROBE_PROFILE_MAX_PULSES];
+            unsigned nr = 0u, nf = 0u;
+            bool prev = false, s1_pushed = false;
+            uint32_t s1[2u * STROBE_PROFILE_MAX_PULSES + 2u];
+            size_t s1_n = 0u, s1_i = 0u;
+            strobe_stage1_info_t info;
+            memset(&info, 0, sizeof info);
+
+            const uint32_t max_ticks = strobe_profile_duration_us(&res.profile) + 500u;
+            for (uint32_t tick = 0u; tick < max_ticks && !irq[0]; tick++) {
+                if (nf == 1u && !s1_pushed && s.cycle == fall[0] + wait_us) {
+                    s1_n = strobe_encode_stage1(&res.profile, STROBE_D8_PULSE0_US, wait_us,
+                                                s1, sizeof(s1) / sizeof(s1[0]), &info);
+                    CHECK(s1_n == 2u * res.profile.count && !info.late);
+                    s1_pushed = true;
+                }
+                while (s1_pushed && s1_i < s1_n && pio_sim_tx_push(&s, s1[s1_i])) s1_i++;
+                pio_sim_step(&s);
+                CHECK(!s.error);
+                bool p = ((s.out_level >> PIN_STROBE_PULSE) & 1u) != 0u;
+                if (p && !prev && nr < STROBE_PROFILE_MAX_PULSES) rise[nr++] = s.cycle;
+                if (!p && prev && nf < STROBE_PROFILE_MAX_PULSES) fall[nf++] = s.cycle;
+                prev = p;
+            }
+            CHECK(irq[0] && nr == res.profile.count && nf == res.profile.count);
+            CHECK(fall[0] - rise[0] == STROBE_D8_PULSE0_US);
+            for (uint32_t k = 1u; k < res.profile.count; k++) {
+                CHECK(rise[k] - rise[0] == res.profile.t_rise_us[k]);
+                CHECK(fall[k] - rise[k] == res.profile.width_us[k]);
+            }
+        }
+    }
+    CHECK(checked == 103u);
+    return true;
+}
+
+// V125-F1 PIO proof: upstream putter at 9 us (original duration 145,020 us) on
+// the real assembled strobe_burst.pio.
+//   - wait=9,963 us: passes at exact 150,000 us duration (149,989 us rise-to-fall)
+//   - wait=9,964 us & 10,000 us: Stage 1 REFUSES (STROBE_BURST_SPAN); feeding
+//     strobe_encode_stage1_abort() ([0, 0]) holds GPIO25 strictly LOW after
+//     pulse 0 and raises IRQ0 8 us later with ZERO additional pulses.
+static bool two_stage_late_span_limit_and_abort_pio(void) {
+    strobe_pattern_cfg_t cfg;
+    strobe_pattern_result_t res;
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_UPSTREAM);
+    cfg.upstream_kind = STROBE_UPSTREAM_PUTTER;
+    cfg.short_width_us = STROBE_D8_PULSE0_US;
+    CHECK(strobe_build_pattern(&cfg, 0.0f, &res) == STROBE_PLAN_OK);
+
+    const uint32_t waits[] = { 9963u, 9964u, 10000u };
+    for (size_t wi = 0u; wi < sizeof(waits) / sizeof(waits[0]); wi++) {
+        const uint32_t wait_us = waits[wi];
+        const bool expect_ok = (wait_us == 9963u);
+
+        pio_sim_t s;
+        bool irq[8] = { false };
+        pio_sim_init(&s, irq);
+        pio_sim_load(&s, strobe_burst_program_instructions,
+                     (unsigned)(sizeof strobe_burst_program_instructions / 2u), BURST_OFFSET);
+        s.wrap_bottom = BURST_OFFSET + strobe_burst_wrap_target;
+        s.wrap_top    = BURST_OFFSET + strobe_burst_wrap;
+        s.set_base = PIN_STROBE_PULSE; s.set_count = 1;
+        s.out_shift_right = false;
+        s.clkdiv = 1u;
+        pio_sim_set_pc(&s, BURST_OFFSET);
+        s.enabled = true;
+
+        uint32_t w0 = 0u;
+        CHECK(strobe_encode_stage0(STROBE_D8_PULSE0_US, &w0) == 1u);
+        CHECK(pio_sim_tx_push(&s, w0));
+
+        uint64_t rise[STROBE_PROFILE_MAX_PULSES], fall[STROBE_PROFILE_MAX_PULSES];
+        unsigned nr = 0u, nf = 0u;
+        bool prev = false, s1_pushed = false;
+        uint32_t s1[2u * STROBE_PROFILE_MAX_PULSES + 2u];
+        size_t s1_n = 0u, s1_i = 0u;
+        strobe_stage1_info_t info;
+        memset(&info, 0, sizeof info);
+
+        for (uint32_t tick = 0u; tick < 160000u && !irq[0]; tick++) {
+            if (nf == 1u && !s1_pushed) {
+                CHECK(((s.out_level >> PIN_STROBE_PULSE) & 1u) == 0u);
+                if (s.cycle == fall[0] + wait_us) {
+                    s1_n = strobe_encode_stage1(&res.profile, STROBE_D8_PULSE0_US, wait_us,
+                                                s1, sizeof(s1) / sizeof(s1[0]), &info);
+                    if (expect_ok) {
+                        CHECK(s1_n == 12u && info.err == STROBE_BURST_OK &&
+                              info.realized_duration_us == 150000u);
+                    } else {
+                        CHECK(s1_n == 0u && info.err == STROBE_BURST_SPAN);
+                        s1_n = strobe_encode_stage1_abort(s1, sizeof(s1) / sizeof(s1[0]));
+                        CHECK(s1_n == 2u && s1[0] == 0u && s1[1] == 0u);
+                    }
+                    s1_pushed = true;
+                }
+            }
+            while (s1_pushed && s1_i < s1_n && pio_sim_tx_push(&s, s1[s1_i])) s1_i++;
+            pio_sim_step(&s);
+            CHECK(!s.error);
+            bool p = ((s.out_level >> PIN_STROBE_PULSE) & 1u) != 0u;
+            if (p && !prev && nr < STROBE_PROFILE_MAX_PULSES) rise[nr++] = s.cycle;
+            if (!p && prev && nf < STROBE_PROFILE_MAX_PULSES) fall[nf++] = s.cycle;
+            prev = p;
+        }
+        CHECK(irq[0]);
+        CHECK(fall[0] - rise[0] == STROBE_D8_PULSE0_US);
+        if (expect_ok) {
+            CHECK(nr == 6u && nf == 6u);
+            CHECK(fall[5] - rise[0] == 149989u);
+            CHECK((fall[5] - rise[0]) + 3u + STROBE_PIO_IRQ_AFTER_LAST_US == 150000u);
+        } else {
+            // Safe LOW termination: ONLY Stage 0's pulse 0 was emitted, pin strictly LOW after!
+            CHECK(nr == 1u && nf == 1u);
+            CHECK(((s.out_level >> PIN_STROBE_PULSE) & 1u) == 0u);
+            CHECK(s.irq_set_cycle[0] - (fall[0] - 1u) == wait_us + STROBE_PIO_IRQ_AFTER_LAST_US);
+        }
+    }
+    return true;
+}
+
+// V126-F4 PIO proof: single-pulse 9 us profile on real assembled strobe_burst.pio.
+//   - wait = 149,980 us -> Stage 1 OK (150,000 us enable->IRQ0), 1 pulse, final LOW
+//   - wait = 149,981 us -> Stage 1 REFUSED (STROBE_BURST_SPAN, buffer untouched),
+//     explicit strobe_encode_stage1_abort() finishes LOW with 1 pulse and IRQ0 +8 us.
+static bool two_stage_one_pulse_span_pio(void) {
+    strobe_profile_t prof;
+    memset(&prof, 0, sizeof prof);
+    prof.count = 1u;
+    prof.width_us[0] = STROBE_D8_PULSE0_US; // 9 us
+
+    const uint32_t waits[] = { 149980u, 149981u };
+    for (size_t wi = 0u; wi < sizeof(waits) / sizeof(waits[0]); wi++) {
+        const uint32_t wait_us = waits[wi];
+        const bool expect_ok = (wait_us == 149980u);
+
+        pio_sim_t s;
+        bool irq[8] = { false };
+        pio_sim_init(&s, irq);
+        pio_sim_load(&s, strobe_burst_program_instructions,
+                     (unsigned)(sizeof strobe_burst_program_instructions / 2u), BURST_OFFSET);
+        s.wrap_bottom = BURST_OFFSET + strobe_burst_wrap_target;
+        s.wrap_top    = BURST_OFFSET + strobe_burst_wrap;
+        s.set_base = PIN_STROBE_PULSE; s.set_count = 1;
+        s.out_shift_right = false;
+        s.clkdiv = 1u;
+        pio_sim_set_pc(&s, BURST_OFFSET);
+        s.enabled = true;
+
+        uint32_t w0 = 0u;
+        CHECK(strobe_encode_stage0(STROBE_D8_PULSE0_US, &w0) == 1u);
+        CHECK(pio_sim_tx_push(&s, w0));
+
+        uint64_t rise[2] = { 0 }, fall[2] = { 0 };
+        unsigned nr = 0u, nf = 0u;
+        bool prev = false, s1_pushed = false;
+        uint32_t s1[4] = { 0xDEADBEEFu, 0xCAFEBABEu, 0u, 0u };
+        size_t s1_n = 0u, s1_i = 0u;
+        strobe_stage1_info_t info;
+        memset(&info, 0, sizeof info);
+
+        for (uint32_t tick = 0u; tick < 155000u && !irq[0]; tick++) {
+            if (nf == 1u && !s1_pushed) {
+                CHECK(((s.out_level >> PIN_STROBE_PULSE) & 1u) == 0u);
+                if (s.cycle == fall[0] + wait_us) {
+                    s1_n = strobe_encode_stage1(&prof, STROBE_D8_PULSE0_US, wait_us, s1, 4u, &info);
+                    if (expect_ok) {
+                        CHECK(s1_n == 2u && info.err == STROBE_BURST_OK &&
+                              info.realized_duration_us == 150000u && s1[0] == 0u && s1[1] == 0u);
+                    } else {
+                        CHECK(s1_n == 0u && info.err == STROBE_BURST_SPAN &&
+                              info.realized_duration_us == 150001u &&
+                              s1[0] == 0xDEADBEEFu && s1[1] == 0xCAFEBABEu);
+                        s1_n = strobe_encode_stage1_abort(s1, 4u);
+                        CHECK(s1_n == 2u && s1[0] == 0u && s1[1] == 0u);
+                    }
+                    s1_pushed = true;
+                }
+            }
+            while (s1_pushed && s1_i < s1_n && pio_sim_tx_push(&s, s1[s1_i])) s1_i++;
+            pio_sim_step(&s);
+            CHECK(!s.error);
+            bool p = ((s.out_level >> PIN_STROBE_PULSE) & 1u) != 0u;
+            if (p && !prev && nr < 2u) rise[nr++] = s.cycle;
+            if (!p && prev && nf < 2u) fall[nf++] = s.cycle;
+            prev = p;
+        }
+        CHECK(irq[0] && nr == 1u && nf == 1u);
+        CHECK(fall[0] - rise[0] == STROBE_D8_PULSE0_US);
+        CHECK(((s.out_level >> PIN_STROBE_PULSE) & 1u) == 0u);
+        CHECK(s.irq_set_cycle[0] - (fall[0] - 1u) == wait_us + STROBE_PIO_IRQ_AFTER_LAST_US);
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// V126-F1: End-to-end physical waveform -> REAL assembled detect.pio ->
+// detect_shot_fsm_t across all 75 SM clock phases and realistic FIFO polling.
+// ---------------------------------------------------------------------------
+typedef struct {
+    uint64_t rise_cyc[4];
+    uint64_t fall_cyc[4];
+    unsigned count;
+} detect_wave_t_sim;
+
+static uint32_t detect_wave_pins(uint64_t cycle, void *ctx) {
+    const detect_wave_t_sim *w = (const detect_wave_t_sim *)ctx;
+    for (unsigned i = 0u; i < w->count; i++) {
+        if (cycle >= w->rise_cyc[i] && cycle < w->fall_cyc[i]) return 1u;
+    }
+    return 0u;
+}
+
+typedef struct {
+    unsigned shots;
+    detect_shot_event_t ev[4];
+    uint32_t glitches_rejected;
+    uint32_t ambiguous_dropped;
+    unsigned words_pushed;
+    uint32_t words[4];
+    uint64_t push_delay_min_cyc;
+    uint64_t push_delay_max_cyc;
+} detect_sim_out_t;
+
+// Simulate a physical comparator waveform through assembled detect.pio at
+// clkdiv=75 (2 MHz SM clock, 150 MHz sysclk) and feed every FIFO word to
+// detect_shot_fsm_t. If poll_period_us == 0, feed exact physical fall timestamps
+// [fall_us, fall_us]; if > 0, poll RX FIFO every poll_period_us with conservative
+// push-delay bounds [max(0, t_empty - 3), t_read].
+static bool run_detect_pio_fsm(const detect_wave_t_sim *w, uint32_t clk_phase,
+                               uint32_t poll_period_us, uint64_t sim_end_us,
+                               detect_sim_out_t *out) {
+    memset(out, 0, sizeof *out);
+    out->push_delay_min_cyc = UINT64_MAX;
+
+    pio_sim_t s;
+    bool irq[8] = { false };
+    pio_sim_init(&s, irq);
+    pio_sim_load(&s, detect_transit_program_instructions,
+                 (unsigned)(sizeof detect_transit_program_instructions / 2u), 0u);
+    s.wrap_bottom = detect_transit_wrap_target;
+    s.wrap_top    = detect_transit_wrap;
+    s.in_base     = 0u;
+    s.jmp_pin     = 0u;
+    s.clkdiv      = 75u; // 150 MHz / (2 * 1 MHz) = 75 exact (detect.c:115)
+    s.clk_phase   = clk_phase % 75u;
+    s.pins        = detect_wave_pins;
+    s.pins_ctx    = (void *)w;
+    pio_sim_set_pc(&s, 0u);
+    s.enabled     = true;
+
+    detect_shot_fsm_t fsm;
+    detect_shot_init(&fsm, NULL);
+    detect_shot_event_t ev;
+
+    uint64_t last_empty_us = 0u;
+    const uint64_t end_cyc = sim_end_us * 150u;
+    const uint64_t poll_cyc = (uint64_t)poll_period_us * 150u;
+    unsigned prev_rx_count = 0u;
+    unsigned push_idx = 0u;
+
+    for (uint64_t c = 0u; c <= end_cyc; c++) {
+        pio_sim_step(&s);
+        if (s.error) return false;
+
+        // Track exact cycle when each word enters the RX FIFO (for push-delay proof).
+        if (s.rx.count > prev_rx_count && push_idx < w->count) {
+            uint64_t d = (c >= w->fall_cyc[push_idx]) ? (c - w->fall_cyc[push_idx]) : 0u;
+            if (d < out->push_delay_min_cyc) out->push_delay_min_cyc = d;
+            if (d > out->push_delay_max_cyc) out->push_delay_max_cyc = d;
+            push_idx++;
+        }
+        prev_rx_count = s.rx.count;
+
+        if (poll_period_us == 0u) {
+            // Exact physical fall observer (matches V126-F1 reproduction):
+            // pop every FIFO word pushed by detect.pio, feed [fall_us, fall_us],
+            // then poll LOW at sim_end_us after the waveform finishes.
+            uint32_t word = 0u;
+            while (pio_sim_rx_pop(&s, &word)) {
+                unsigned wi = out->words_pushed;
+                if (wi < 4u) out->words[wi] = word;
+                out->words_pushed++;
+                uint64_t f_us = (wi < w->count) ? (w->fall_cyc[wi] / 150u) : (c / 150u);
+                if (detect_shot_feed_word(&fsm, f_us, f_us, word, &ev) == DSHOT_FEED_EMITTED) {
+                    if (out->shots < 4u) out->ev[out->shots] = ev;
+                    out->shots++;
+                }
+            }
+            prev_rx_count = s.rx.count;
+            if (c == end_cyc) {
+                const bool pio_active = detect_shot_pio_is_active(s.pc, 0u);
+                // PIO-domain quiet confirmation (V128-F1): arm at sim_end_us and
+                // confirm quiet_us + DETECT_PIO_QUIET_MARGIN_US later while SM stays idle.
+                if (detect_shot_poll(&fsm, sim_end_us, pio_active, &ev)) return false;
+                if (detect_shot_poll(&fsm, sim_end_us + DETECT_SHOT_QUIET_US_DEFAULT +
+                                           DETECT_PIO_QUIET_MARGIN_US, pio_active, &ev)) {
+                    if (out->shots < 4u) out->ev[out->shots] = ev;
+                    out->shots++;
+                }
+            }
+        } else if (c > 0u && (c % poll_cyc) == 0u) {
+            const uint64_t now_us = c / 150u;
+            if (s.rx.count == 0u) {
+                last_empty_us = now_us;
+            } else {
+                uint32_t word = 0u;
+                while (pio_sim_rx_pop(&s, &word)) {
+                    if (out->words_pushed < 4u) out->words[out->words_pushed] = word;
+                    out->words_pushed++;
+                    uint64_t f_min = 0u, f_max = 0u;
+                    detect_shot_fall_bounds_from_fifo(last_empty_us, now_us, &f_min, &f_max);
+                    if (detect_shot_feed_word(&fsm, f_min, f_max, word, &ev) == DSHOT_FEED_EMITTED) {
+                        if (out->shots < 4u) out->ev[out->shots] = ev;
+                        out->shots++;
+                    }
+                }
+                prev_rx_count = s.rx.count;
+                last_empty_us = now_us;
+            }
+            const uint32_t sm_pc = s.pc;
+            if (s.rx.count == 0u) {
+                const bool pio_active = detect_shot_pio_is_active(sm_pc, 0u);
+                if (detect_shot_poll(&fsm, now_us, pio_active, &ev)) {
+                    if (out->shots < 4u) out->ev[out->shots] = ev;
+                    out->shots++;
+                }
+            }
+        }
+    }
+    out->glitches_rejected = fsm.glitches_rejected;
+    out->ambiguous_dropped = fsm.ambiguous_dropped;
+    return true;
+}
+
+static bool detect_pio_waveform_thresholds(void) {
+    detect_sim_out_t out;
+
+    // 1. Exact V126-F1 counterexample: two 60 us HIGHs separated by 50 us LOW
+    //    ([20, 80) and [130, 190) us) across ALL 75 SM clock phases (0..74),
+    //    with BOTH exact fall times and FIFO polling -> MUST emit ZERO shots!
+    {
+        detect_wave_t_sim w = { .rise_cyc = { 20u * 150u, 130u * 150u },
+                                .fall_cyc = { 80u * 150u, 190u * 150u }, .count = 2u };
+        for (uint32_t phase = 0u; phase < 75u; phase++) {
+            CHECK(run_detect_pio_fsm(&w, phase, 0u, 260u, &out));
+            CHECK(out.words_pushed == 2u && out.shots == 0u);
+            // Prove push delay is strictly inside [1.513 us, 2.520 us) = [227, 378] sysclks.
+            CHECK(out.push_delay_min_cyc >= 225u && out.push_delay_max_cyc <= 380u);
+
+            if (phase % 15u == 0u) {
+                CHECK(run_detect_pio_fsm(&w, phase, 1u, 260u, &out));
+                CHECK(out.words_pushed == 2u && out.shots == 0u);
+                CHECK(run_detect_pio_fsm(&w, phase, 10u, 260u, &out));
+                CHECK(out.words_pushed == 2u && out.shots == 0u);
+            }
+        }
+        // Width/phase sweep around 60 us (59.5, 60.0, 60.4 us) at 50 us LOW -> ALWAYS 0 shots!
+        const uint64_t widths_cyc[] = { 59u * 150u + 75u, 60u * 150u, 60u * 150u + 60u };
+        for (size_t wi = 0u; wi < 3u; wi++) {
+            uint64_t h = widths_cyc[wi];
+            detect_wave_t_sim ws = { .rise_cyc = { 20u * 150u, 20u * 150u + h + 50u * 150u },
+                                     .fall_cyc = { 20u * 150u + h, 20u * 150u + 2u * h + 50u * 150u },
+                                     .count = 2u };
+            for (uint32_t phase = 0u; phase < 75u; phase += 5u) {
+                CHECK(run_detect_pio_fsm(&ws, phase, 0u, 260u, &out));
+                CHECK(out.shots == 0u);
+            }
+        }
+    }
+
+    // 2. Isolated 99 us (and 99.9 us) HIGHs with ample separation (60 us LOW)
+    //    across ALL 75 clock phases -> NEVER promote a sub-100 us pulse to a shot!
+    {
+        detect_wave_t_sim w99 = { .rise_cyc = { 20u * 150u, 179u * 150u },
+                                  .fall_cyc = { 119u * 150u, 278u * 150u }, .count = 2u };
+        for (uint32_t phase = 0u; phase < 75u; phase++) {
+            CHECK(run_detect_pio_fsm(&w99, phase, 0u, 360u, &out));
+            CHECK(out.words_pushed == 2u && out.shots == 0u && out.glitches_rejected == 2u);
+        }
+        // 99.9 us single pulse: 14,985 sysclks < 100 us -> MUST still emit 0 shots!
+        detect_wave_t_sim w999 = { .rise_cyc = { 20u * 150u },
+                                   .fall_cyc = { 20u * 150u + 99u * 150u + 135u }, .count = 1u };
+        for (uint32_t phase = 0u; phase < 75u; phase += 3u) {
+            CHECK(run_detect_pio_fsm(&w999, phase, 0u, 200u, &out));
+            CHECK(out.words_pushed == 1u && out.shots == 0u);
+        }
+        // Control: 101 us single pulse across all 75 phases -> MUST qualify (1 shot)!
+        detect_wave_t_sim w101 = { .rise_cyc = { 20u * 150u },
+                                   .fall_cyc = { 121u * 150u }, .count = 1u };
+        for (uint32_t phase = 0u; phase < 75u; phase += 5u) {
+            CHECK(run_detect_pio_fsm(&w101, phase, 0u, 200u, &out));
+            CHECK(out.words_pushed == 1u && out.shots == 1u && out.ev[0].cmp_transit_us == 100u);
+        }
+    }
+
+    // 3. Clearly short LOW (20 us) followed by long HIGH (980 us) after a 60 us
+    //    leading fragment -> MUST still merge and qualify as 1 shot (2 fragments)!
+    {
+        detect_wave_t_sim wch = { .rise_cyc = { 20u * 150u, 100u * 150u },
+                                  .fall_cyc = { 80u * 150u, 1080u * 150u }, .count = 2u };
+        for (uint32_t phase = 0u; phase < 75u; phase += 5u) {
+            CHECK(run_detect_pio_fsm(&wch, phase, 0u, 1160u, &out));
+            CHECK(out.words_pushed == 2u && out.shots == 1u && out.ev[0].fragments == 2u);
+            CHECK(out.ev[0].cmp_transit_us >= 1030u);
+
+            CHECK(run_detect_pio_fsm(&wch, phase, 10u, 1160u, &out));
+            CHECK(out.words_pushed == 2u && out.shots == 1u && out.ev[0].fragments == 2u);
+        }
+    }
+
+    // 4. Two clearly qualifying, clearly separated passes (200 us + 200 us LOW + 250 us)
+    //    -> MUST emit EXACTLY 2 shots in order!
+    {
+        detect_wave_t_sim w2 = { .rise_cyc = { 20u * 150u, 420u * 150u },
+                                 .fall_cyc = { 220u * 150u, 670u * 150u }, .count = 2u };
+        for (uint32_t phase = 0u; phase < 75u; phase += 5u) {
+            CHECK(run_detect_pio_fsm(&w2, phase, 0u, 760u, &out));
+            CHECK(out.words_pushed == 2u && out.shots == 2u);
+            CHECK(out.ev[0].seq == 1u && out.ev[1].seq == 2u);
+            CHECK(out.ev[0].cmp_transit_us == 199u && out.ev[1].cmp_transit_us == 249u);
+
+            CHECK(run_detect_pio_fsm(&w2, phase, 10u, 760u, &out));
+            CHECK(out.words_pushed == 2u && out.shots == 2u);
+            CHECK(out.ev[0].seq == 1u && out.ev[1].seq == 2u);
+        }
+    }
+
+    // 5. Explicit FIFO push-delay proof: an empty FIFO observed at t_empty can
+    //    occur AFTER the physical fall (because detect.pio takes 1.51..2.52 us
+    //    from physical fall to `push noblock`). Verify across all 75 phases that
+    //    empty-after-fall happens AND detect_shot_fall_bounds_from_fifo() STILL
+    //    strictly brackets the true physical fall [f_min <= fall_us <= f_max]!
+    {
+        detect_wave_t_sim wp = { .rise_cyc = { 20u * 150u },
+                                 .fall_cyc = { 140u * 150u }, .count = 1u };
+        unsigned empty_after_fall_seen = 0u;
+        for (uint32_t phase = 0u; phase < 75u; phase++) {
+            pio_sim_t s;
+            bool irq[8] = { false };
+            pio_sim_init(&s, irq);
+            pio_sim_load(&s, detect_transit_program_instructions,
+                         (unsigned)(sizeof detect_transit_program_instructions / 2u), 0u);
+            s.wrap_bottom = detect_transit_wrap_target;
+            s.wrap_top    = detect_transit_wrap;
+            s.in_base = 0u; s.jmp_pin = 0u;
+            s.clkdiv = 75u; s.clk_phase = phase;
+            s.pins = detect_wave_pins; s.pins_ctx = (void *)&wp;
+            pio_sim_set_pc(&s, 0u);
+            s.enabled = true;
+
+            uint64_t last_empty_us = 0u, pop_us = 0u;
+            bool popped = false;
+            for (uint64_t c = 0u; c <= 160u * 150u && !popped; c++) {
+                pio_sim_step(&s);
+                CHECK(!s.error);
+                if ((c % 150u) == 0u) {
+                    const uint64_t now_us = c / 150u;
+                    if (s.rx.count == 0u) {
+                        last_empty_us = now_us;
+                    } else {
+                        uint32_t word = 0u;
+                        CHECK(pio_sim_rx_pop(&s, &word));
+                        pop_us = now_us;
+                        popped = true;
+                    }
+                }
+            }
+            CHECK(popped);
+            if (last_empty_us > 140u) empty_after_fall_seen++;
+            uint64_t f_min = 0u, f_max = 0u;
+            detect_shot_fall_bounds_from_fifo(last_empty_us, pop_us, &f_min, &f_max);
+            CHECK(f_min <= 140u && 140u <= f_max);
+        }
+        CHECK(empty_after_fall_seen == 75u); // EVERY phase has FIFO still empty at fall+1 us!
+    }
+    return true;
+}
+
+// V127-F3 exact periodic-notch waveform: HIGH envelope [20, 130) us with ninety
+// 30-sysclk (0.2 us) LOW notches at integer us 30..119 inclusive (92 us physical
+// HIGH, 110 us sampled envelope).
+static uint32_t detect_periodic_notch_pins(uint64_t cycle, void *ctx) {
+    (void)ctx;
+    if (cycle < 20u * 150u || cycle >= 130u * 150u) return 0u;
+    uint64_t us = cycle / 150u;
+    uint64_t rem = cycle % 150u;
+    if (us >= 30u && us <= 119u && rem < 30u) return 0u;
+    return 1u;
+}
+
+typedef struct {
+    uint64_t gap1_after_us; // skip polls in (gap1_after_us, gap1_resume_us)
+    uint64_t gap1_resume_us;
+    uint64_t gap2_after_us; // optional second gap in (gap2_after_us, gap2_resume_us)
+    uint64_t gap2_resume_us;
+} detect_poll_sched_t;
+
+static bool run_detect_pio_sched_at(pio_sim_pins_fn pins_fn, void *pins_ctx,
+                                    uint32_t clk_phase, unsigned prog_offset,
+                                    const detect_poll_sched_t *sched,
+                                    uint64_t sim_end_us, detect_sim_out_t *out) {
+    memset(out, 0, sizeof *out);
+
+    // Verify assembled detect.pio offset 1 is `wait 1 pin, 0` (0x20a0).
+    if (detect_transit_program_instructions[DETECT_PIO_IDLE_PC_OFFSET] != 0x20a0u) return false;
+
+    pio_sim_t s;
+    bool irq[8] = { false };
+    pio_sim_init(&s, irq);
+    pio_sim_load(&s, detect_transit_program_instructions,
+                 (unsigned)(sizeof detect_transit_program_instructions / 2u), prog_offset);
+    s.wrap_bottom = prog_offset + detect_transit_wrap_target;
+    s.wrap_top    = prog_offset + detect_transit_wrap;
+    s.in_base     = 0u;
+    s.jmp_pin     = 0u;
+    s.clkdiv      = 75u;
+    s.clk_phase   = clk_phase % 75u;
+    s.pins        = pins_fn;
+    s.pins_ctx    = pins_ctx;
+    pio_sim_set_pc(&s, prog_offset);
+    s.enabled     = true;
+
+    detect_shot_fsm_t fsm;
+    detect_shot_init(&fsm, NULL);
+    detect_shot_event_t ev;
+
+    uint64_t last_empty_us = 0u;
+    unsigned prev_dropped = 0u;
+    const uint64_t end_cyc = sim_end_us * 150u;
+
+    for (uint64_t c = 0u; c <= end_cyc; c++) {
+        pio_sim_step(&s);
+        if (s.error) return false;
+        if (c == 0u || (c % 150u) != 0u) continue;
+        const uint64_t now_us = c / 150u;
+        if (sched) {
+            if (sched->gap1_resume_us > sched->gap1_after_us &&
+                now_us > sched->gap1_after_us && now_us < sched->gap1_resume_us) {
+                continue;
+            }
+            if (sched->gap2_resume_us > sched->gap2_after_us &&
+                now_us > sched->gap2_after_us && now_us < sched->gap2_resume_us) {
+                continue;
+            }
+        }
+        if (s.rx.count == 0u) {
+            last_empty_us = now_us;
+        } else {
+            uint32_t word = 0u;
+            while (pio_sim_rx_pop(&s, &word)) {
+                if (out->words_pushed < 4u) out->words[out->words_pushed] = word;
+                out->words_pushed++;
+                uint64_t f_min = 0u, f_max = 0u;
+                detect_shot_fall_bounds_from_fifo(last_empty_us, now_us, &f_min, &f_max);
+                if (detect_shot_feed_word(&fsm, f_min, f_max, word, &ev) == DSHOT_FEED_EMITTED) {
+                    if (out->shots < 4u) out->ev[out->shots] = ev;
+                    out->shots++;
+                }
+            }
+            last_empty_us = now_us;
+        }
+        if (s.rx_dropped != prev_dropped) {
+            prev_dropped = s.rx_dropped;
+            detect_shot_note_overflow(&fsm, now_us);
+        }
+        // Caller contract (V128-F1): read SM PC, then verify RX FIFO empty & no
+        // new overflow before passing PIO-domain activity to detect_shot_poll().
+        const uint32_t sm_pc = s.pc;
+        if (s.rx.count == 0u && s.rx_dropped == prev_dropped) {
+            const bool pio_active = detect_shot_pio_is_active(sm_pc, prog_offset);
+            if (detect_shot_poll(&fsm, now_us, pio_active, &ev)) {
+                if (out->shots < 4u) out->ev[out->shots] = ev;
+                out->shots++;
+            }
+        }
+    }
+    out->glitches_rejected = fsm.glitches_rejected;
+    out->ambiguous_dropped = fsm.ambiguous_dropped;
+    return true;
+}
+
+static bool run_detect_pio_sched(pio_sim_pins_fn pins_fn, void *pins_ctx,
+                                 uint32_t clk_phase, const detect_poll_sched_t *sched,
+                                 uint64_t sim_end_us, detect_sim_out_t *out) {
+    return run_detect_pio_sched_at(pins_fn, pins_ctx, clk_phase, 0u, sched, sim_end_us, out);
+}
+
+// V127-F2 + V127-F3: Service-gap chatter immunity (two-observation quiet
+// confirmation) across all 75 SM phases, plus explicit 1 MHz-sampled HIGH
+// envelope characterization (0.2 us periodic notches vs resolved 1.0 us and
+// 3.5 us LOW controls).
+static bool detect_pio_service_gap_and_notches(void) {
+    detect_sim_out_t out;
+
+    // 1. V127-F2 exact counterexample: HIGH on [20, 220) and [240, 490) us
+    //    (20 us intervening LOW < 50 us quiet -> ONE chattered pass).
+    //    Check continuous 1 us polling AND gap (1..300, resume at 491, then 1 us)
+    //    AND no-pin-HIGH gap (1..225, resume at 491, then 1 us) AND double gap
+    //    (1..300, 491, 550+) across ALL 75 SM clock phases!
+    {
+        detect_wave_t_sim wch = { .rise_cyc = { 20u * 150u, 240u * 150u },
+                                  .fall_cyc = { 220u * 150u, 490u * 150u }, .count = 2u };
+        const detect_poll_sched_t gap_300_491 = { 300u, 491u, 0u, 0u };
+        const detect_poll_sched_t gap_225_491 = { 225u, 491u, 0u, 0u };
+        const detect_poll_sched_t gap_double  = { 300u, 491u, 491u, 550u };
+
+        for (uint32_t phase = 0u; phase < 75u; phase++) {
+            // Schedule A: continuous 1 us -> 1 event, 2 fragments.
+            CHECK(run_detect_pio_sched(detect_wave_pins, &wch, phase, NULL, 600u, &out));
+            CHECK(out.words_pushed == 2u && out.shots == 1u);
+            CHECK(out.ev[0].fragments == 2u && out.ev[0].cmp_transit_us == 448u);
+
+            // Schedule B (exact V127-F2): stall 300 -> 491 us (1 us after 2nd fall,
+            // before detect.pio pushes word 2 at 491.5..492.5 us) -> MUST STILL emit
+            // 1 event, 2 fragments (NEVER 2 events!).
+            CHECK(run_detect_pio_sched(detect_wave_pins, &wch, phase, &gap_300_491, 600u, &out));
+            CHECK(out.words_pushed == 2u && out.shots == 1u);
+            CHECK(out.ev[0].fragments == 2u && out.ev[0].cmp_transit_us == 448u);
+
+            // Schedule C: stall 225 -> 491 us (never even observed fragment 2 HIGH!) ->
+            // MUST STILL merge into 1 event, 2 fragments!
+            CHECK(run_detect_pio_sched(detect_wave_pins, &wch, phase, &gap_225_491, 600u, &out));
+            CHECK(out.words_pushed == 2u && out.shots == 1u);
+            CHECK(out.ev[0].fragments == 2u && out.ev[0].cmp_transit_us == 448u);
+
+            // Schedule D: double stall (300 -> 491 -> 550) makes word 2's interval
+            // [488, 550] cross quiet_us -> MUST fail closed (0 events, NEVER 2 events!).
+            CHECK(run_detect_pio_sched(detect_wave_pins, &wch, phase, &gap_double, 650u, &out));
+            CHECK(out.words_pushed == 2u && out.shots == 0u && out.ambiguous_dropped >= 1u);
+        }
+    }
+
+    // 2. Genuinely separated two-shot control ([20, 220) + [420, 670), 200 us LOW)
+    //    under both continuous polling AND a service gap landing 1 us after 2nd fall
+    //    (1..250, resume at 671, then 1 us) -> MUST emit EXACTLY 2 events in order!
+    {
+        detect_wave_t_sim w2 = { .rise_cyc = { 20u * 150u, 420u * 150u },
+                                 .fall_cyc = { 220u * 150u, 670u * 150u }, .count = 2u };
+        const detect_poll_sched_t gap_250_671 = { 250u, 671u, 0u, 0u };
+        for (uint32_t phase = 0u; phase < 75u; phase += 5u) {
+            CHECK(run_detect_pio_sched(detect_wave_pins, &w2, phase, NULL, 760u, &out));
+            CHECK(out.words_pushed == 2u && out.shots == 2u);
+            CHECK(out.ev[0].seq == 1u && out.ev[1].seq == 2u);
+            CHECK(out.ev[0].cmp_transit_us == 199u && out.ev[1].cmp_transit_us == 249u);
+
+            CHECK(run_detect_pio_sched(detect_wave_pins, &w2, phase, &gap_250_671, 760u, &out));
+            CHECK(out.words_pushed == 2u && out.shots == 2u);
+            CHECK(out.ev[0].seq == 1u && out.ev[1].seq == 2u);
+            CHECK(out.ev[0].cmp_transit_us == 199u && out.ev[1].cmp_transit_us == 249u);
+        }
+    }
+
+    // 3. V127-F3 explicit 1 MHz-sampled HIGH envelope contract characterization:
+    //    3a. Exact reviewer periodic 0.2 us (30-sysclk) notch waveform at phase 0:
+    //        envelope [20, 130) us, 92 us physical HIGH -> falls between 1 MHz
+    //        jmp-pin samples, producing 1 word = 109 and qualifying on its
+    //        1 MHz-sampled HIGH envelope (cmp_transit_us == 109 >= 100).
+    CHECK(run_detect_pio_sched(detect_periodic_notch_pins, NULL, 0u, NULL, 210u, &out));
+    CHECK(out.words_pushed == 1u && out.words[0] == 109u);
+    CHECK(out.shots == 1u && out.ev[0].cmp_transit_us == 109u);
+
+    //    3b. Resolved 1.0 us (150-sysclk) LOW notch control across ALL 150 1-MHz
+    //        count-loop phases (75 SM phases x 2 half-us edge offsets):
+    //        a >= 1.0 us LOW ALWAYS hits jmp pin and terminates word 1 at <= 51
+    //        (never merges into word 109!).
+    for (uint32_t shift = 0u; shift <= 75u; shift += 75u) {
+        detect_wave_t_sim wn1 = { .rise_cyc = { 20u * 150u, 71u * 150u + shift },
+                                  .fall_cyc = { 70u * 150u + shift, 130u * 150u + shift }, .count = 2u };
+        for (uint32_t phase = 0u; phase < 75u; phase++) {
+            CHECK(run_detect_pio_sched(detect_wave_pins, &wn1, phase, NULL, 210u, &out));
+            CHECK(out.words_pushed >= 1u && out.words[0] <= 51u);
+        }
+    }
+
+    //    3c. Resolved 3.02 us (453-sysclk) and 3.5 us (525-sysclk) LOW separation
+    //        controls across ALL 150 1-MHz count-loop phases (75 SM phases x 2
+    //        half-us edge offsets): a >= 3.02 us LOW ALWAYS terminates word 1 AND
+    //        passes wait-0 so detect.pio pushes 2 distinct words, which the FSM
+    //        merges into 1 two-fragment event!
+    {
+        const uint32_t low_cycs[2] = { 453u, 525u };
+        for (size_t li = 0u; li < 2u; li++) {
+            for (uint32_t shift = 0u; shift <= 75u; shift += 75u) {
+                const uint64_t f1 = 80u * 150u + shift;
+                const uint64_t r2 = f1 + low_cycs[li];
+                detect_wave_t_sim wsep = { .rise_cyc = { 20u * 150u, r2 },
+                                           .fall_cyc = { f1, r2 + 60u * 150u }, .count = 2u };
+                for (uint32_t phase = 0u; phase < 75u; phase++) {
+                    CHECK(run_detect_pio_sched(detect_wave_pins, &wsep, phase, NULL, 220u, &out));
+                    CHECK(out.words_pushed == 2u && out.words[0] <= 61u && out.words[1] <= 60u);
+                    CHECK(out.shots == 1u && out.ev[0].fragments == 2u && out.ev[0].cmp_transit_us >= 116u);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+typedef struct {
+    detect_wave_t_sim base;
+    uint64_t notch_lo[96];
+    uint64_t notch_hi[96];
+    size_t   notch_n;
+} detect_notched_wave_t;
+
+static uint32_t detect_notched_wave_pins(uint64_t cycle, void *ctx) {
+    const detect_notched_wave_t *w = (const detect_notched_wave_t *)ctx;
+    if (!detect_wave_pins(cycle, (void *)&w->base)) return 0u;
+    for (size_t i = 0u; i < w->notch_n; i++) {
+        if (cycle >= w->notch_lo[i] && cycle < w->notch_hi[i]) return 0u;
+    }
+    return 1u;
+}
+
+// V128-F1: CPU-visible 0.2 us LOW notches inside an active PIO-counted HIGH
+// envelope MUST NOT split one sampled pass into two events (both with a
+// 300->350->354 service schedule AND with continuous 1 us polling).
+static bool detect_pio_notches_during_poll(void) {
+    detect_sim_out_t ctrl, out;
+
+    // 1. Reviewer's exact two-notch trace: [20,220) + [240,490) us with 30-sysclk
+    //    (0.2 us) LOW notches at [350*150-10, 350*150+20) and [354*150-10, 354*150+20).
+    //    Service every 1 us through 300, then at 350, 354, and every 1 us thereafter.
+    {
+        detect_notched_wave_t wn;
+        memset(&wn, 0, sizeof wn);
+        wn.base.rise_cyc[0] = 20u * 150u;  wn.base.fall_cyc[0] = 220u * 150u;
+        wn.base.rise_cyc[1] = 240u * 150u; wn.base.fall_cyc[1] = 490u * 150u;
+        wn.base.count = 2u;
+        wn.notch_lo[0] = 350u * 150u - 10u; wn.notch_hi[0] = 350u * 150u + 20u;
+        wn.notch_lo[1] = 354u * 150u - 10u; wn.notch_hi[1] = 354u * 150u + 20u;
+        wn.notch_n = 2u;
+        const detect_poll_sched_t sched_300_350_354 = { 300u, 350u, 350u, 354u };
+
+        unsigned same_words_phases = 0u;
+        for (uint32_t phase = 0u; phase < 75u; phase++) {
+            CHECK(run_detect_pio_sched(detect_wave_pins, &wn.base, phase,
+                                       &sched_300_350_354, 620u, &ctrl));
+            CHECK(ctrl.words_pushed == 2u && ctrl.shots == 1u);
+            CHECK(ctrl.ev[0].fragments == 2u && ctrl.ev[0].cmp_transit_us == 448u);
+
+            CHECK(run_detect_pio_sched(detect_notched_wave_pins, &wn, phase,
+                                       &sched_300_350_354, 620u, &out));
+            CHECK(out.shots <= 1u); // NEVER 2 events for one chattered pass!
+            if (out.words_pushed == 2u && out.words[0] == ctrl.words[0] &&
+                out.words[1] == ctrl.words[1]) {
+                same_words_phases++;
+                CHECK(out.shots == 1u && out.ev[0].fragments == 2u &&
+                      out.ev[0].cmp_transit_us == 448u);
+            }
+        }
+        CHECK(same_words_phases == 55u);
+    }
+
+    // 2. Reviewer's exact NO-SERVICE-GAP trace: 30-sysclk LOW notch at every
+    //    integer us poll from 300 through 380 inclusive, continuous 1 us service.
+    {
+        detect_notched_wave_t wn;
+        memset(&wn, 0, sizeof wn);
+        wn.base.rise_cyc[0] = 20u * 150u;  wn.base.fall_cyc[0] = 220u * 150u;
+        wn.base.rise_cyc[1] = 240u * 150u; wn.base.fall_cyc[1] = 490u * 150u;
+        wn.base.count = 2u;
+        for (uint64_t t = 300u; t <= 380u; t++) {
+            wn.notch_lo[wn.notch_n] = t * 150u - 10u;
+            wn.notch_hi[wn.notch_n] = t * 150u + 20u;
+            wn.notch_n++;
+        }
+        for (uint32_t phase = 0u; phase < 75u; phase++) {
+            CHECK(run_detect_pio_sched(detect_wave_pins, &wn.base, phase, NULL, 620u, &ctrl));
+            CHECK(run_detect_pio_sched(detect_notched_wave_pins, &wn, phase, NULL, 620u, &out));
+            CHECK(out.shots <= 1u); // NEVER 2 events!
+            if (phase == 0u) {
+                CHECK(out.words_pushed == 2u && out.words[0] == 199u && out.words[1] == 249u);
+                CHECK(out.shots == 1u && out.ev[0].fragments == 2u &&
+                      out.ev[0].cmp_transit_us == 448u);
+            }
+        }
+    }
+
+    // 3. Relocated program offset (offset = 24, matching RP2354B pio_add_program)
+    //    on the two-notch trace AND genuinely separated two-shot control -> 2 events.
+    {
+        detect_notched_wave_t wn;
+        memset(&wn, 0, sizeof wn);
+        wn.base.rise_cyc[0] = 20u * 150u;  wn.base.fall_cyc[0] = 220u * 150u;
+        wn.base.rise_cyc[1] = 240u * 150u; wn.base.fall_cyc[1] = 490u * 150u;
+        wn.base.count = 2u;
+        wn.notch_lo[0] = 350u * 150u - 10u; wn.notch_hi[0] = 350u * 150u + 20u;
+        wn.notch_lo[1] = 354u * 150u - 10u; wn.notch_hi[1] = 354u * 150u + 20u;
+        wn.notch_n = 2u;
+        const detect_poll_sched_t sched_300_350_354 = { 300u, 350u, 350u, 354u };
+        CHECK(run_detect_pio_sched_at(detect_notched_wave_pins, &wn, 0u, 24u,
+                                      &sched_300_350_354, 620u, &out));
+        CHECK(out.words_pushed == 2u && out.words[0] == 199u && out.words[1] == 249u);
+        CHECK(out.shots == 1u && out.ev[0].fragments == 2u && out.ev[0].cmp_transit_us == 448u);
+
+        detect_wave_t_sim w2 = { .rise_cyc = { 20u * 150u, 420u * 150u },
+                                 .fall_cyc = { 220u * 150u, 670u * 150u }, .count = 2u };
+        for (uint32_t phase = 0u; phase < 75u; phase += 5u) {
+            CHECK(run_detect_pio_sched_at(detect_wave_pins, &w2, phase, 24u, NULL, 760u, &out));
+            CHECK(out.words_pushed == 2u && out.shots == 2u);
+            CHECK(out.ev[0].seq == 1u && out.ev[1].seq == 2u);
+        }
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -598,6 +1581,13 @@ int main(int argc, char **argv) {
         TEST(exact_small_counts), TEST(first_delay_zero), TEST(back_to_back),
         TEST(gate_then_burst), TEST(gate_holds_on_timeout),
         TEST(nonoverlap_handover), TEST(coherent_property),
+        TEST(profile_variable_width_pio), TEST(two_stage_fast_start_pio),
+        TEST(two_stage_fixed_d8_all_strict_lut_pio),
+        TEST(two_stage_late_span_limit_and_abort_pio),
+        TEST(two_stage_one_pulse_span_pio),
+        TEST(detect_pio_waveform_thresholds),
+        TEST(detect_pio_service_gap_and_notches),
+        TEST(detect_pio_notches_during_poll),
 #undef TEST
     };
     if (argc == 2) {

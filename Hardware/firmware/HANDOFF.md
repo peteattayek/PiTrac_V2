@@ -184,8 +184,9 @@ $env:PATH = "$env:USERPROFILE\.pico-sdk\ninja\v1.13.2;$env:USERPROFILE\.pico-sdk
 arm-none-eabi-size build\pitrac.elf
 ```
 
-**Host tests** (native, MSVC, separate `tests/build`; 349 cases as of 2026-11-27, image 1.23). Run
-them after any change to `power_fsm.c`, `strobe_plan.c`, `strobe_live.c`, `service.c`,
+**Host tests** (native, MSVC, separate `tests/build`; 388 cases as of 2026-11-30, image 1.29). Run
+them after any change to `power_fsm.c`, `strobe_plan.c`, `strobe_profile.c`, `strobe_lut.c`,
+`strobe_live.c`, `service.c`, `detect_shot.c`,
 `telemetry.c`, `config_store.c`, `cal_math.c`, `adc_ring_math.h`, `fw_update.c`, `link_frame.c`,
 `link_proto.c`, `link_cli.c`, `pi_link.c`, `sha256.c`, `cam_plan.c`, `strobe.c`, `camera.c`,
 `shot.c`, `beam.c`, `cal.c`'s `cal_demod_model()` and `cal_scan_carrier()`, `cli.c`'s line
@@ -245,6 +246,31 @@ box. Don't rebuild a handed-over image just to check it: a doc-only change needs
 the boot ROM compares it between the two A/B partitions. **Bump the minor for every image that
 leaves this PC.** An image no newer than the running one still installs, but buying it erases
 the other partition's image whenever the old one would otherwise win the next normal boot: always for an older version, and for an equal one when the old image is in A (equal versions boot A). Then there is no fallback.
+**1.29 independent offline closure review PASS (2026-11-30, branch `feature/fw-shot-path`,
+software & artifact gate only — NOT flashed):**
+[PASS report](captures/review_2026-11-30_v1.29/INDEPENDENT_REVIEW_v1.29.md) (0 blocking
+`V129-F`; 3 non-blocking notes `V129-N1`–`N3` for Checkpoint 2). Closes `V128-F1`–`F2` and `N1`
+from rejected `1.28` ([1.28 report](captures/review_2026-11-30_v1.28/INDEPENDENT_REVIEW_v1.28.md)):
+`detect_shot_poll()` uses PIO-domain continuous idle confirmation via `detect.pio`'s
+`wait 1 pin 0` PC (`DETECT_PIO_IDLE_PC_OFFSET = 1u`, `DETECT_PIO_QUIET_MARGIN_US = 2u`,
+`detect_shot_pio_is_active()`, `src/detect.pio` unchanged) rather than raw GPIO46 samples so
+CPU-visible `0.2 us` LOW notches while the SM is counting HIGH never split one sampled pass into
+two events (F1); `adc_5vin_read()` checks `s_ring_dma_unsafe || s_mode_busy` BEFORE
+`s_bench_capture` and both `adc_capture()` and `adc_capture_triggered()` refuse entry or abort
+before arming capture DMA when `s_ring_dma_unsafe` is set, keeping `ADC_5VIN_STALLED` visible so
+real `power_fsm.c` refuses `STANDBY` immediately and drops a `BENCH_RUNNING` latch after the
+existing 500 ms debounce (6th 100 ms monitor step), while healthy capture keeps `NOT_SAMPLED`
+(F2, N1). Release `Dec  1 2026 01:20:08` (`SOURCE_DATE_EPOCH=1796088008`), BIN 271468 B
+`7A35EEFC…A8F70E57`, UF2 543232 B `E523062E…C025F4F`. Host x64 388/388, full Win32 32-bit
+388/388, `scope.py` 44/44, `pitrac-link` 135/135 on Windows (6 POSIX skips), 77/77 mutations
+caught in disposable `%TEMP%` copy (`tree_hash.py` `differ: none`).
+[Closure brief](captures/review_2026-11-30_v1.29/REVIEW_BRIEF_v1.29.md). **Software/artifact gate
+cleared (zero hardware/flash acceptance yet); never load rejected 1.24–1.28.**
+**1.28 NOT PASSED (`V128-F1`–`F2`, `N1`; all 1.27 cases confirmed closed; never flashed):** [1.28 report](captures/review_2026-11-30_v1.28/INDEPENDENT_REVIEW_v1.28.md).
+**1.27 NOT PASSED (`V127-F1`–`F3`, `N1`; all 1.26 vectors confirmed closed; never flashed):** [1.27 report](captures/review_2026-11-30_v1.27/INDEPENDENT_REVIEW_v1.27.md).
+**1.26 NOT PASSED (`V126-F1`–`F4`, `N1`–`N2`; never flashed):** [1.26 report](captures/review_2026-11-30_v1.26/INDEPENDENT_REVIEW_v1.26.md).
+**1.25 NOT PASSED (`V125-F1`–`F3`, `N1`–`N2`; all 1.24 counterexamples confirmed closed; never flashed):** [1.25 report](captures/review_2026-11-30_v1.25/INDEPENDENT_REVIEW_v1.25.md).
+**1.24 NOT PASSED (`V124-F1`–`F6`, `N1`–`N4`; never flashed):** [1.24 report](captures/review_2026-11-30_v1.24/INDEPENDENT_REVIEW_v1.24.md).
 **1.23 independent confirm review PASS**, protocol 4, with its matching Pi client.
 [Independent verdict](captures/review_2026-11-27_v1.23/INDEPENDENT_REVIEW_v1.23.md): V122-F1 closed. A stop counted during a zero-byte
 failed retry is checked before returning; the client attempts the original ticket's

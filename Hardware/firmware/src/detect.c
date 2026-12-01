@@ -459,6 +459,10 @@ bool detect_stats(uint8_t condition, detect_stats_t *out) {
 }
 
 void detect_service(void) {
+    // Keep the DMA ring's first-wrap tracker updated on every pitrac_service()
+    // pass (<= 5 ms in yields << 32.768 ms ring period; V124-F2).
+    adc_ring_poll_wrap();
+
     // Drain everything waiting. Each word is one HIGH pulse; several in quick
     // succession are one ball seen through a comparator with no hysteresis.
     while (!pio_sm_is_rx_fifo_empty(PIO_BLK_HIGH, PIO_SM_DETECT)) {
@@ -469,6 +473,9 @@ void detect_service(void) {
         uint32_t width_us = ticks + DETECT_PIO_OVERHEAD_TICKS;   // 1 tick = 1 us
 
         if (s_frag_open && (now - s_frag_last_end_us) <= (uint64_t)s_coalesce_us) {
+            uint64_t gap = (now > s_frag_last_end_us) ? (now - s_frag_last_end_us) : 0u;
+            uint32_t gap32 = (gap > UINT32_MAX) ? UINT32_MAX : (uint32_t)gap;
+            if (gap32 > s_building.max_frag_read_gap_us) s_building.max_frag_read_gap_us = gap32;
             // Same event, seen again after a notch.
             //
             // transit_us accumulates the fragments' OWN widths and therefore

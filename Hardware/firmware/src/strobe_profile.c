@@ -1,0 +1,652 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 PiTrac contributors
+// strobe_profile.c -- see strobe_profile.h. Pure C11, no SDK headers.
+
+#include "strobe_profile.h"
+#include "board.h"
+
+#include <math.h>
+#include <string.h>
+
+#define PIO_STARTUP_US 3u
+
+// Compile-time invariants matching board.h so limits cannot silently drift.
+_Static_assert(STROBE_PROFILE_MAX_PULSES == STROBE_BURST_MAX_PULSES,
+               "profile max pulses must match board.h");
+_Static_assert(STROBE_D8_PULSE0_US >= STROBE_MIN_WIDTH_US &&
+               STROBE_D8_PULSE0_US <= STROBE_SW_MAX_US,
+               "D8 default pulse width out of range");
+_Static_assert(STROBE_LIVE_SPAN_MAX_US == 30000u,
+               "live span limit stays 30 ms until WP5 independent review");
+
+// D4 upstream PiTrac driver & putter start-to-start interval vectors (us).
+// Source: PiTracLM/PiTrac main configurations.json (`kStrobePulseVectorDriver`
+// and putter vector; SHOT_PATH_PLAN.md 3a D4). Each entry is start-to-start
+// wait to the next pulse; 0 ends the list.
+static const uint32_t k_upstream_driver_intervals_us[] = {
+    700u, 1800u, 3000u, 2200u, 3000u, 7100u, 4000u, 0u
+};
+static const uint32_t k_upstream_putter_intervals_us[] = {
+    5000u, 30000u, 30000u, 30000u, 50000u, 0u
+};
+
+static bool speed_valid(float v) {
+    return (v >= STROBE_V_MIN_MPS && v <= STROBE_V_MAX_MPS);
+}
+
+static bool add_u32_checked(uint32_t a, uint32_t b, uint32_t *out) {
+    if (a > UINT32_MAX - b) return false;
+    *out = a + b;
+    return true;
+}
+
+float strobe_profile_charge_mc(const strobe_profile_t *p) {
+    if (!p || p->count == 0u || p->count > STROBE_PROFILE_MAX_PULSES) return 0.0f;
+    const uint32_t clamp = (uint32_t)STROBE_HW_LIMIT_US;
+    double q = 0.0;
+    for (uint32_t i = 0; i < p->count; i++) {
+        uint32_t eff = p->width_us[i] < clamp ? p->width_us[i] : clamp;
+        q += (double)STROBE_TARGET_CURRENT_A * (double)eff / 1000.0;
+    }
+    return (float)q;
+}
+
+static bool profile_charge_over_limit(const strobe_profile_t *p) {
+    return (double)strobe_profile_charge_mc(p) > (double)BURST_CHARGE_MAX_MC + 1e-6;
+}
+
+uint32_t strobe_profile_duration_us(const strobe_profile_t *p) {
+    if (!p || p->count == 0u || p->count > STROBE_PROFILE_MAX_PULSES) return 0u;
+    uint32_t total = PIO_STARTUP_US;
+    for (uint32_t i = 0; i < p->count; i++) {
+        if (!add_u32_checked(total, p->width_us[i], &total)) return UINT32_MAX;
+        if (i + 1u < p->count) {
+            if (!add_u32_checked(total, p->gap_us[i], &total)) return UINT32_MAX;
+        }
+    }
+    if (!add_u32_checked(total, STROBE_PIO_IRQ_AFTER_LAST_US, &total)) return UINT32_MAX;
+    return total;
+}
+
+static void profile_finalize_derived(strobe_profile_t *p) {
+    if (!p || p->count == 0u || p->count > STROBE_PROFILE_MAX_PULSES) return;
+    uint32_t t = 0u;
+    for (uint32_t i = 0; i < p->count; i++) {
+        p->t_rise_us[i] = t;
+        if (i + 1u < p->count) {
+            uint32_t step = 0u;
+            if (!add_u32_checked(p->width_us[i], p->gap_us[i], &step) ||
+                !add_u32_checked(t, step, &t)) {
+                t = UINT32_MAX;
+            }
+        }
+    }
+    p->gap_us[p->count - 1u] = 0u;
+    uint32_t last_end = 0u;
+    if (!add_u32_checked(p->t_rise_us[p->count - 1u], p->width_us[p->count - 1u], &last_end))
+        last_end = UINT32_MAX;
+    p->span_us = last_end;
+    p->charge_mc = strobe_profile_charge_mc(p);
+}
+
+strobe_burst_err_t strobe_validate_profile(const strobe_profile_t *p,
+                                           uint32_t max_width_us,
+                                           uint32_t max_span_us) {
+    if (!p) return STROBE_BURST_COUNT;
+    if (p->count < 1u || p->count > STROBE_PROFILE_MAX_PULSES)
+        return STROBE_BURST_COUNT;
+
+    uint32_t total = PIO_STARTUP_US;
+    for (uint32_t i = 0; i < p->count; i++) {
+        if (p->width_us[i] < (uint32_t)STROBE_MIN_WIDTH_US || p->width_us[i] > max_width_us)
+            return STROBE_BURST_WIDTH;
+        if (!add_u32_checked(total, p->width_us[i], &total))
+            return STROBE_BURST_SPAN;
+        if (i + 1u < p->count) {
+            if (p->gap_us[i] < (uint32_t)STROBE_MIN_GAP_US)
+                return STROBE_BURST_GAP;
+            if (!add_u32_checked(total, p->gap_us[i], &total))
+                return STROBE_BURST_SPAN;
+        }
+    }
+    if (!add_u32_checked(total, STROBE_PIO_IRQ_AFTER_LAST_US, &total))
+        return STROBE_BURST_SPAN;
+    if (profile_charge_over_limit(p))
+        return STROBE_BURST_CHARGE;
+    if (total > max_span_us)
+        return STROBE_BURST_SPAN;
+    return STROBE_BURST_OK;
+}
+
+strobe_burst_err_t strobe_validate_live_profile(const strobe_profile_t *p,
+                                                uint32_t max_width_us) {
+    return strobe_validate_profile(p, max_width_us, (uint32_t)STROBE_LIVE_SPAN_MAX_US);
+}
+
+bool strobe_profile_from_burst(const strobe_burst_t *b, strobe_profile_t *out) {
+    if (!b || !out || b->count < 1u || b->count > STROBE_PROFILE_MAX_PULSES) return false;
+    memset(out, 0, sizeof(*out));
+    out->count = b->count;
+    for (uint32_t i = 0; i < b->count; i++) {
+        out->width_us[i] = b->width_us;
+        out->gap_us[i] = (i + 1u < b->count) ? b->gap_us : 0u;
+    }
+    profile_finalize_derived(out);
+    return true;
+}
+
+strobe_burst_err_t strobe_profile_from_slots(float speed_mps,
+                                             uint32_t spacing_um,
+                                             const uint32_t *slot_widths_us,
+                                             size_t n_slots,
+                                             strobe_profile_t *out,
+                                             uint32_t *first_slot_offset_us) {
+    if (!out || !slot_widths_us || n_slots == 0u || spacing_um == 0u)
+        return STROBE_BURST_COUNT;
+    memset(out, 0, sizeof(*out));
+    if (first_slot_offset_us) *first_slot_offset_us = 0u;
+    if (!speed_valid(speed_mps)) return STROBE_BURST_COUNT;
+
+    uint32_t abs_rise[STROBE_PROFILE_MAX_PULSES];
+    uint32_t n = 0u;
+    const double v = (double)speed_mps;
+
+    for (size_t k = 0; k < n_slots; k++) {
+        const uint32_t w = slot_widths_us[k];
+        if (w == 0u) continue;
+        if (n >= STROBE_PROFILE_MAX_PULSES) return STROBE_BURST_COUNT;
+        double t_exact = (double)k * (double)spacing_um / v;
+        if (!(t_exact >= 0.0 && t_exact <= 1.0e9))
+            return STROBE_BURST_SPAN;
+        abs_rise[n] = (uint32_t)llround(t_exact);
+        out->width_us[n] = w;
+        n++;
+    }
+
+    if (n == 0u) return STROBE_BURST_COUNT;
+    out->count = n;
+    const uint32_t t0 = abs_rise[0];
+    if (first_slot_offset_us) *first_slot_offset_us = t0;
+
+    for (uint32_t i = 0; i < n; i++) {
+        out->t_rise_us[i] = abs_rise[i] - t0;
+        if (i + 1u < n) {
+            uint32_t period = abs_rise[i + 1u] - abs_rise[i];
+            if (period <= out->width_us[i]) return STROBE_BURST_GAP;
+            out->gap_us[i] = period - out->width_us[i];
+        } else {
+            out->gap_us[i] = 0u;
+        }
+    }
+    profile_finalize_derived(out);
+    return strobe_validate_profile(out, (uint32_t)STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US);
+}
+
+size_t strobe_encode_profile(const strobe_profile_t *p,
+                             uint32_t *words,
+                             size_t capacity) {
+    if (!p || !words || p->count < 1u || p->count > STROBE_PROFILE_MAX_PULSES) return 0u;
+    const size_t needed = 2u * (size_t)p->count + 1u;
+    if (capacity < needed) return 0u;
+
+    for (uint32_t i = 0; i < p->count; i++) {
+        // Never encode 0 as a width word (0 is strobe_burst.pio's end sentinel).
+        if (p->width_us[i] < STROBE_PIO_MIN_WIDTH_US) return 0u;
+        if (i + 1u < p->count && p->gap_us[i] < STROBE_PIO_GAP_OVERHEAD_US) return 0u;
+    }
+
+    size_t n = 0u;
+    for (uint32_t i = 0; i < p->count; i++) {
+        words[n++] = p->width_us[i] - STROBE_PIO_WIDTH_OVERHEAD_US;
+        bool last = (i + 1u == p->count);
+        words[n++] = last ? 0u : (p->gap_us[i] - STROBE_PIO_GAP_OVERHEAD_US);
+    }
+    words[n++] = 0u;
+    return n;
+}
+
+strobe_burst_err_t strobe_profile_reconcile_stage0(const strobe_profile_t *planned,
+                                                   uint32_t actual_pulse0_width_us,
+                                                   uint32_t max_width_us,
+                                                   uint32_t max_span_us,
+                                                   strobe_profile_t *realized_out) {
+    if (!planned || !realized_out ||
+        planned->count < 1u || planned->count > STROBE_PROFILE_MAX_PULSES)
+        return STROBE_BURST_COUNT;
+    if (actual_pulse0_width_us < (uint32_t)STROBE_MIN_WIDTH_US ||
+        actual_pulse0_width_us > max_width_us)
+        return STROBE_BURST_WIDTH;
+    if (planned->t_rise_us[0] != 0u)
+        return STROBE_BURST_GAP;
+
+    strobe_profile_t r = *planned;
+    r.width_us[0] = actual_pulse0_width_us;
+
+    if (r.count >= 2u) {
+        // Planned absolute rise times: must be consistent with width_us + gap_us
+        // whenever t_rise_us[i] is populated.
+        uint32_t sched_t = 0u;
+        for (uint32_t i = 0u; i + 1u < r.count; i++) {
+            uint32_t step = 0u;
+            if (!add_u32_checked(planned->width_us[i], planned->gap_us[i], &step) ||
+                !add_u32_checked(sched_t, step, &sched_t))
+                return STROBE_BURST_SPAN;
+            if (planned->t_rise_us[i + 1u] != 0u && planned->t_rise_us[i + 1u] != sched_t)
+                return STROBE_BURST_GAP;
+        }
+        uint32_t sched_rise1 = 0u;
+        if (!add_u32_checked(planned->width_us[0], planned->gap_us[0], &sched_rise1))
+            return STROBE_BURST_SPAN;
+        if (sched_rise1 <= actual_pulse0_width_us)
+            return STROBE_BURST_GAP;
+        r.gap_us[0] = sched_rise1 - actual_pulse0_width_us;
+    } else {
+        r.gap_us[0] = 0u;
+    }
+
+    profile_finalize_derived(&r);
+    strobe_burst_err_t err = strobe_validate_profile(&r, max_width_us, max_span_us);
+    if (err != STROBE_BURST_OK) return err;
+
+    *realized_out = r;
+    return STROBE_BURST_OK;
+}
+
+size_t strobe_encode_stage0(uint32_t pulse0_width_us, uint32_t *word_out) {
+    if (!word_out ||
+        pulse0_width_us < (uint32_t)STROBE_MIN_WIDTH_US ||
+        pulse0_width_us > (uint32_t)STROBE_SW_MAX_US)
+        return 0u;
+    *word_out = pulse0_width_us - STROBE_PIO_WIDTH_OVERHEAD_US;
+    return 1u;
+}
+
+size_t strobe_encode_stage1_abort(uint32_t *words, size_t capacity) {
+    if (!words || capacity < 2u) return 0u;
+    words[0] = 0u;
+    words[1] = 0u;
+    return 2u;
+}
+
+size_t strobe_encode_stage1(const strobe_profile_t *p,
+                            uint32_t actual_pulse0_width_us,
+                            uint32_t wait_after_fall_us,
+                            uint32_t *words,
+                            size_t capacity,
+                            strobe_stage1_info_t *info) {
+    strobe_stage1_info_t local;
+    memset(&local, 0, sizeof local);
+    local.err = STROBE_BURST_COUNT;
+
+    if (!p || !words || p->count < 1u || p->count > STROBE_PROFILE_MAX_PULSES) {
+        if (info) *info = local;
+        return 0u;
+    }
+    const size_t needed = 2u * (size_t)p->count;
+    if (capacity < needed) {
+        if (info) *info = local;
+        return 0u;
+    }
+
+    // Reconcile the planned profile with the width actually emitted in Stage 0
+    // (V124-F4) and validate the baseline realized train.
+    strobe_profile_t realized;
+    strobe_burst_err_t rerr = strobe_profile_reconcile_stage0(
+        p, actual_pulse0_width_us, (uint32_t)STROBE_SW_MAX_US,
+        STROBE_PROFILE_MAX_SPAN_US, &realized);
+    if (rerr != STROBE_BURST_OK) {
+        local.err = rerr;
+        if (info) *info = local;
+        return 0u;
+    }
+
+    local.actual_pulse0_us   = actual_pulse0_width_us;
+    local.realized_charge_mc = realized.charge_mc;
+
+    size_t n = 0u;
+    if (realized.count == 1u) {
+        // V126-F4: Single-pulse profile obeys the same 150,000 us dry span cap
+        // as multi-pulse. Validate enable->IRQ0 duration BEFORE writing words[]
+        // so an overrun returns STROBE_BURST_SPAN with caller output untouched;
+        // caller uses strobe_encode_stage1_abort() for safe LOW termination.
+        const uint32_t base_dur = strobe_profile_duration_us(&realized);
+        uint32_t total_dur = 0u;
+        const bool add_ok = add_u32_checked(base_dur, wait_after_fall_us, &total_dur);
+        local.realized_duration_us = add_ok ? total_dur : UINT32_MAX;
+        if (!add_ok || total_dur > STROBE_PROFILE_MAX_SPAN_US) {
+            local.err = STROBE_BURST_SPAN;
+            if (info) *info = local;
+            return 0u;
+        }
+        words[n++] = 0u;
+        words[n++] = 0u;
+        local.err = STROBE_BURST_OK;
+        local.word_count = n;
+        if (info) *info = local;
+        return n;
+    }
+
+    // Gap 0: physical LOW time = wait_after_fall_us + gap0_word + 8.
+    uint32_t min_total = 0u;
+    if (!add_u32_checked(wait_after_fall_us, STROBE_PIO_GAP_OVERHEAD_US, &min_total)) {
+        local.err = STROBE_BURST_SPAN;
+        if (info) *info = local;
+        return 0u;
+    }
+
+    uint32_t gap0_word = 0u;
+    if (realized.gap_us[0] >= min_total) {
+        gap0_word = realized.gap_us[0] - min_total;
+        local.late = false;
+        local.slip_us = 0u;
+        local.actual_gap0_us = realized.gap_us[0];
+    } else {
+        gap0_word = 0u;
+        local.late = true;
+        local.actual_gap0_us = min_total;
+        local.slip_us = min_total - realized.gap_us[0];
+    }
+    if (!add_u32_checked(actual_pulse0_width_us, local.actual_gap0_us, &local.actual_rise1_us)) {
+        local.err = STROBE_BURST_SPAN;
+        if (info) *info = local;
+        return 0u;
+    }
+
+    // V125-F1: Re-validate the ACTUAL emitted train WITH the realized (possibly
+    // slipped) gap0 BEFORE emitting any additional pulse. If late slip pushes the
+    // realized duration past STROBE_PROFILE_MAX_SPAN_US (150 ms dry), refuse so
+    // the caller can terminate safely LOW via strobe_encode_stage1_abort().
+    realized.gap_us[0] = local.actual_gap0_us;
+    profile_finalize_derived(&realized);
+    local.realized_duration_us = strobe_profile_duration_us(&realized);
+    strobe_burst_err_t verr = strobe_validate_profile(
+        &realized, (uint32_t)STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US);
+    if (verr != STROBE_BURST_OK) {
+        local.err = verr;
+        if (info) *info = local;
+        return 0u;
+    }
+
+    local.err = STROBE_BURST_OK;
+    words[n++] = gap0_word;
+
+    for (uint32_t i = 1u; i < realized.count; i++) {
+        words[n++] = realized.width_us[i] - STROBE_PIO_WIDTH_OVERHEAD_US;
+        bool last = (i + 1u == realized.count);
+        words[n++] = last ? 0u : (realized.gap_us[i] - STROBE_PIO_GAP_OVERHEAD_US);
+    }
+    words[n++] = 0u; // sentinel
+
+    local.word_count = n;
+    if (info) *info = local;
+    return n;
+}
+
+strobe_first_delay_t strobe_compute_first_delay(float speed_mps,
+                                                float x_exit_mm,
+                                                float x_ref_mm,
+                                                uint32_t readiness_us,
+                                                uint32_t delay_us,
+                                                uint32_t first_slot_offset_us,
+                                                uint32_t analysis_elapsed_us) {
+    strobe_first_delay_t out;
+    memset(&out, 0, sizeof out);
+
+    if (!speed_valid(speed_mps) || !isfinite(x_exit_mm) || !isfinite(x_ref_mm))
+        return out;
+
+    double travel_us = ((double)x_exit_mm - (double)x_ref_mm) * 1000.0 / (double)speed_mps;
+    double target_us = travel_us + (double)readiness_us + (double)delay_us
+                     + (double)first_slot_offset_us;
+    double remaining = target_us - (double)analysis_elapsed_us;
+
+    if (!isfinite(remaining)) return out;
+    out.valid = true;
+
+    if (remaining >= 0.0) {
+        if (remaining >= (double)UINT32_MAX) {
+            out.first_delay_us = UINT32_MAX;
+        } else {
+            long long r = llround(remaining);
+            out.first_delay_us = (r >= (long long)UINT32_MAX) ? UINT32_MAX : (uint32_t)r;
+        }
+        out.late = false;
+        out.late_us = 0u;
+    } else {
+        double neg = -remaining;
+        out.first_delay_us = 0u;
+        out.late = true;
+        if (neg >= (double)UINT32_MAX) {
+            out.late_us = UINT32_MAX;
+        } else {
+            long long l = llround(neg);
+            out.late_us = (l >= (long long)UINT32_MAX) ? UINT32_MAX : (uint32_t)l;
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// 5 Selectable Pattern Modes
+// ---------------------------------------------------------------------------
+
+void strobe_pattern_cfg_default(strobe_pattern_cfg_t *cfg, strobe_pattern_mode_t mode) {
+    if (!cfg) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->mode           = mode;
+    cfg->hand           = STROBE_HAND_RH;
+    cfg->require_slot0  = false;
+    cfg->spacing_um     = STROBE_FREEZE_SPACING_UM;
+    cfg->count          = BURST_PULSES_NOMINAL;
+    cfg->short_width_us = STROBE_D8_PULSE0_US;
+    cfg->long_width_us  = 40u;
+    cfg->n_short        = 2u;
+    cfg->n_long         = 6u;
+    cfg->upstream_kind  = STROBE_UPSTREAM_DRIVER;
+}
+
+const char *strobe_pattern_mode_name(strobe_pattern_mode_t m) {
+    switch (m) {
+        case STROBE_PAT_LUT:      return "lut";
+        case STROBE_PAT_SHORT:    return "short";
+        case STROBE_PAT_MIXED:    return "mixed";
+        case STROBE_PAT_UPSTREAM: return "upstream";
+        case STROBE_PAT_CUSTOM:   return "custom";
+        default:                  return "?";
+    }
+}
+
+strobe_burst_err_t strobe_build_upstream(strobe_upstream_kind_t kind,
+                                         uint32_t pulse_width_us,
+                                         strobe_profile_t *out) {
+    if (!out) return STROBE_BURST_COUNT;
+    memset(out, 0, sizeof(*out));
+
+    const uint32_t *vec = (kind == STROBE_UPSTREAM_PUTTER)
+                        ? k_upstream_putter_intervals_us
+                        : k_upstream_driver_intervals_us;
+    const size_t n = (kind == STROBE_UPSTREAM_PUTTER)
+                   ? (sizeof(k_upstream_putter_intervals_us) / sizeof(uint32_t))
+                   : (sizeof(k_upstream_driver_intervals_us) / sizeof(uint32_t));
+
+    if (pulse_width_us < (uint32_t)STROBE_MIN_WIDTH_US ||
+        pulse_width_us > (uint32_t)STROBE_SW_MAX_US)
+        return STROBE_BURST_WIDTH;
+
+    out->count = (uint32_t)n;
+    for (size_t i = 0; i < n; i++) {
+        out->width_us[i] = pulse_width_us;
+        if (i + 1u < n) {
+            if (vec[i] <= pulse_width_us) return STROBE_BURST_GAP;
+            out->gap_us[i] = vec[i] - pulse_width_us;
+        } else {
+            out->gap_us[i] = 0u;
+        }
+    }
+    profile_finalize_derived(out);
+    return strobe_validate_profile(out, (uint32_t)STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US);
+}
+
+static strobe_plan_err_t build_short_pattern(const strobe_pattern_cfg_t *cfg,
+                                             float speed_mps,
+                                             strobe_pattern_result_t *res) {
+    uint32_t w = cfg->short_width_us;
+    if (w == 0u) {
+        // Auto blur-budget width = floor(1000 um / v), clamped [5, 100].
+        w = (uint32_t)floor((double)STROBE_BLUR_BUDGET_UM / (double)speed_mps + 1e-9);
+        if (w > (uint32_t)STROBE_SW_MAX_US) w = (uint32_t)STROBE_SW_MAX_US;
+        if (w < (uint32_t)STROBE_MIN_WIDTH_US) w = (uint32_t)STROBE_MIN_WIDTH_US;
+    }
+    if (w < (uint32_t)STROBE_MIN_WIDTH_US || w > (uint32_t)STROBE_SW_MAX_US) {
+        res->burst_err = STROBE_BURST_WIDTH;
+        return STROBE_PLAN_OVER_CHARGE;
+    }
+
+    uint32_t spacing = cfg->spacing_um ? cfg->spacing_um : (uint32_t)STROBE_FREEZE_SPACING_UM;
+    uint32_t count = cfg->count ? cfg->count : (uint32_t)BURST_PULSES_NOMINAL;
+    if (count > STROBE_PROFILE_MAX_PULSES) count = STROBE_PROFILE_MAX_PULSES;
+
+    // V124-N2: Allow explicit small counts (1..2) to be evaluated directly;
+    // BURST_PULSES_MIN only floors automatic shedding from a larger count.
+    uint32_t slots[STROBE_PROFILE_MAX_PULSES];
+    for (;;) {
+        for (uint32_t i = 0; i < count; i++) slots[i] = w;
+        strobe_burst_err_t be = strobe_profile_from_slots(speed_mps, spacing, slots, count,
+                                                          &res->profile,
+                                                          &res->first_slot_offset_us);
+        if (be == STROBE_BURST_OK) {
+            res->burst_err = STROBE_BURST_OK;
+            res->err = STROBE_PLAN_OK;
+            return STROBE_PLAN_OK;
+        }
+        if ((be == STROBE_BURST_CHARGE || be == STROBE_BURST_SPAN) && count > BURST_PULSES_MIN) {
+            count--;
+            res->shed = true;
+            continue;
+        }
+        res->burst_err = be;
+        res->err = STROBE_PLAN_OVER_CHARGE;
+        return res->err;
+    }
+}
+
+static strobe_plan_err_t build_mixed_pattern(const strobe_pattern_cfg_t *cfg,
+                                             float speed_mps,
+                                             strobe_pattern_result_t *res) {
+    uint32_t n_short = cfg->n_short;
+    uint32_t n_long  = cfg->n_long;
+    if (n_short > STROBE_PROFILE_MAX_PULSES || n_long > STROBE_PROFILE_MAX_PULSES ||
+        (n_short + n_long) < 1u || (n_short + n_long) > STROBE_PROFILE_MAX_PULSES) {
+        res->burst_err = STROBE_BURST_COUNT;
+        res->err = STROBE_PLAN_OVER_CHARGE;
+        return res->err;
+    }
+    uint32_t w_short = cfg->short_width_us ? cfg->short_width_us : STROBE_D8_PULSE0_US;
+    uint32_t w_long  = cfg->long_width_us  ? cfg->long_width_us  : 40u;
+    uint32_t spacing = cfg->spacing_um     ? cfg->spacing_um     : (uint32_t)STROBE_FREEZE_SPACING_UM;
+
+    uint32_t total = n_short + n_long;
+    uint32_t slots[STROBE_PROFILE_MAX_PULSES];
+    while (total >= BURST_PULSES_MIN || total == n_short + n_long) {
+        for (uint32_t i = 0; i < total; i++)
+            slots[i] = (i < n_short) ? w_short : w_long;
+        strobe_burst_err_t be = strobe_profile_from_slots(speed_mps, spacing, slots, total,
+                                                          &res->profile,
+                                                          &res->first_slot_offset_us);
+        if (be == STROBE_BURST_OK) {
+            res->burst_err = STROBE_BURST_OK;
+            res->err = STROBE_PLAN_OK;
+            return STROBE_PLAN_OK;
+        }
+        if ((be == STROBE_BURST_CHARGE || be == STROBE_BURST_SPAN) && total > BURST_PULSES_MIN) {
+            total--;
+            res->shed = true;
+            continue;
+        }
+        res->burst_err = be;
+        res->err = STROBE_PLAN_OVER_CHARGE;
+        return res->err;
+    }
+    res->burst_err = STROBE_BURST_CHARGE;
+    res->err = STROBE_PLAN_OVER_CHARGE;
+    return res->err;
+}
+
+strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
+                                       float speed_mps,
+                                       strobe_pattern_result_t *out) {
+    if (!cfg || !out) return STROBE_PLAN_BAD_SPEED;
+    memset(out, 0, sizeof(*out));
+
+    if (cfg->mode != STROBE_PAT_UPSTREAM && cfg->mode != STROBE_PAT_CUSTOM) {
+        if (!speed_valid(speed_mps)) {
+            out->err = STROBE_PLAN_BAD_SPEED;
+            return out->err;
+        }
+    }
+
+    switch (cfg->mode) {
+    case STROBE_PAT_LUT: {
+        uint32_t bin = (uint32_t)floor((double)speed_mps);
+        out->lut_bin = bin;
+        const strobe_lut_bin_t *entry = strobe_lut_get(cfg->hand, bin);
+        uint8_t flags = entry ? entry->flags : STROBE_LUT_F_MISSING;
+        out->lut_flags = flags;
+
+        uint8_t reject_mask = STROBE_LUT_F_HARD_MASK;
+        if (cfg->require_slot0) reject_mask |= STROBE_LUT_F_NO_SLOT0;
+
+        if (entry && (flags & reject_mask) == 0u) {
+            uint32_t slots[STROBE_LUT_SLOTS];
+            for (size_t k = 0; k < STROBE_LUT_SLOTS; k++) slots[k] = entry->width_us[k];
+            strobe_burst_err_t be = strobe_profile_from_slots(speed_mps,
+                                                              STROBE_LUT_SPACING_UM,
+                                                              slots, STROBE_LUT_SLOTS,
+                                                              &out->profile,
+                                                              &out->first_slot_offset_us);
+            if (be == STROBE_BURST_OK) {
+                out->burst_err = STROBE_BURST_OK;
+                out->err = STROBE_PLAN_OK;
+                return STROBE_PLAN_OK;
+            }
+            // Runtime check caught something even if table flags passed -> fall back cleanly.
+            out->burst_err = be;
+        }
+
+        // D4 fallback: upstream PiTrac driver pattern at D8 pulse width.
+        out->used_fallback = true;
+        out->first_slot_offset_us = 0u;
+        uint32_t fb_w = cfg->short_width_us ? cfg->short_width_us : STROBE_D8_PULSE0_US;
+        out->burst_err = strobe_build_upstream(STROBE_UPSTREAM_DRIVER, fb_w, &out->profile);
+        out->err = (out->burst_err == STROBE_BURST_OK) ? STROBE_PLAN_OK : STROBE_PLAN_OVER_CHARGE;
+        return out->err;
+    }
+
+    case STROBE_PAT_SHORT:
+        return build_short_pattern(cfg, speed_mps, out);
+
+    case STROBE_PAT_MIXED:
+        return build_mixed_pattern(cfg, speed_mps, out);
+
+    case STROBE_PAT_UPSTREAM: {
+        uint32_t w = cfg->short_width_us ? cfg->short_width_us : STROBE_D8_PULSE0_US;
+        out->burst_err = strobe_build_upstream(cfg->upstream_kind, w, &out->profile);
+        out->err = (out->burst_err == STROBE_BURST_OK) ? STROBE_PLAN_OK : STROBE_PLAN_OVER_CHARGE;
+        return out->err;
+    }
+
+    case STROBE_PAT_CUSTOM: {
+        out->profile = cfg->custom;
+        profile_finalize_derived(&out->profile);
+        out->burst_err = strobe_validate_profile(&out->profile,
+                                                 (uint32_t)STROBE_SW_MAX_US,
+                                                 STROBE_PROFILE_MAX_SPAN_US);
+        out->err = (out->burst_err == STROBE_BURST_OK) ? STROBE_PLAN_OK : STROBE_PLAN_OVER_CHARGE;
+        return out->err;
+    }
+
+    default:
+        out->err = STROBE_PLAN_BAD_SPEED;
+        return out->err;
+    }
+}

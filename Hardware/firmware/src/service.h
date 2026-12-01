@@ -149,4 +149,37 @@ bool pitrac_abort_was_taken(void);
 void pitrac_watchdog_enable(bool on);
 bool pitrac_watchdog_enabled(void);
 
+// ---------------------------------------------------------------------------
+// SUPERLOOP LATENCY INSTRUMENTATION (WP0.1; SHOT_PATH_PLAN.md)
+//
+// Measures the elapsed interval between consecutive main() superloop passes
+// without altering any scheduling or timing behaviour. Splits intervals that
+// included a pitrac_yield_ms() call from "no-yield" passes so D1 ("Core 0 if
+// no-yield worst case < ~20 us, else Core 1") can be measured on the board.
+// Note (V124-N1): "no-yield" means no pitrac_yield_ms() ran in that iteration;
+// any USB printf / PIO / flash stall without a yield still lands in the
+// no-yield buckets and idle_max_us.
+// ---------------------------------------------------------------------------
+#define PITRAC_LOOP_BUCKETS 6u
+
+// Non-yielding superloop interval histogram buckets (us):
+//   [0]: <= 5      [1]: 6..20       [2]: 21..100
+//   [3]: 101..1000 [4]: 1001..10000 [5]: > 10000
+typedef struct {
+    uint64_t count;             // total superloop intervals measured
+    uint64_t total_us;          // sum of all measured intervals (us)
+    uint32_t max_us;            // longest interval overall (saturating u32)
+    uint32_t last_us;           // most recent interval (saturating u32)
+    bool     max_had_yield;     // true if pitrac_yield_ms() ran during max_us
+    bool     blocking_now;      // true while inside pitrac_yield_ms()
+    uint64_t idle_count;        // non-yielding superloop intervals measured
+    uint64_t idle_total_us;     // sum of non-yielding intervals (us)
+    uint32_t idle_max_us;       // longest non-yielding interval (us)
+    uint32_t buckets[PITRAC_LOOP_BUCKETS];
+} pitrac_loop_stats_t;
+
+void pitrac_loop_mark(void);
+void pitrac_loop_stats(pitrac_loop_stats_t *out);
+void pitrac_loop_reset(void);
+
 #endif // PITRAC_SERVICE_H

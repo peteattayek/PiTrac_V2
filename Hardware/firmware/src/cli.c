@@ -14,6 +14,8 @@
 #include "service.h"
 #include "strobe.h"
 #include "strobe_plan.h"
+#include "strobe_profile.h"
+#include "detect_shot.h"
 #include "camera.h"
 #include "cam_plan.h"
 #include "shot.h"
@@ -152,7 +154,7 @@ static const char *k_help =
     "PiTrac RP2354 bench CLI\n"
     "  help                       this text\n"
     "  id                         firmware + chip identity\n"
-    "  stat                       power state, rails, faults\n"
+    "  stat [reset]               power state, rails, faults, superloop latency\n"
     "  pins                       read every signal pin\n"
     "  hist                       halt telemetry (Phase 8.6): boots, Pi shutdowns,\n"
     "                             Pi down unrequested, power cuts to a Pi, faults\n"
@@ -284,6 +286,8 @@ static const char *k_help =
                                   CLI_XSTR(STROBE_CLAMPTEST_MAX_US) " us: U5 clamp (6a.1).\n"
     "                             live (6d): only at a level that measured 0.5-2.5 A\n"
     "  strobe sched <m/s> [fire]  section-15 schedule; 'fire' runs it (dry or live)\n"
+    "  strobe prof <mode> ...     WP1 pattern inspector (NEVER fires): lut | short |\n"
+    "                             mixed | driver | putter (widths, gaps, charge, span)\n"
     "  strobe off                 gate to 0, engine stopped, GPIO25 low, live mode off\n"
     "  strobe live                live state: staircase, budget, why it last ended\n"
     "  strobe live on [confirm]   'on' prints the checklist; 'on confirm' ARMS live\n"
@@ -514,6 +518,22 @@ static void cmd_stat(void) {
            (unsigned long)telemetry_get(TELE_PI_DOWN_UNREQ),
            (unsigned long)telemetry_get(TELE_PI_POWER_CUT),
            (unsigned long)telemetry_get(TELE_FAULTS));
+    {
+        pitrac_loop_stats_t ls;
+        pitrac_loop_stats(&ls);
+        uint32_t idle_mean = ls.idle_count ? (uint32_t)(ls.idle_total_us / ls.idle_count) : 0u;
+        printf("loop     : no-yield max %lu us, mean %lu us (n=%llu), last %lu us\n"
+               "           overall max %lu us (%s), in_yield %d\n"
+               "           no-yield buckets <=5/20/100/1k/10k/>10k us: %lu/%lu/%lu/%lu/%lu/%lu\n",
+               (unsigned long)ls.idle_max_us, (unsigned long)idle_mean,
+               (unsigned long long)ls.idle_count, (unsigned long)ls.last_us,
+               (unsigned long)ls.max_us,
+               ls.max_had_yield ? "with yield" : "no-yield",
+               ls.blocking_now ? 1 : 0,
+               (unsigned long)ls.buckets[0], (unsigned long)ls.buckets[1],
+               (unsigned long)ls.buckets[2], (unsigned long)ls.buckets[3],
+               (unsigned long)ls.buckets[4], (unsigned long)ls.buckets[5]);
+    }
 }
 
 static void cmd_pins(void) {
@@ -908,9 +928,16 @@ static void cmd_id_cmd(int argc, char **argv) {
 }
 
 static void cmd_stat_cmd(int argc, char **argv) {
-    (void)argc;
-    (void)argv;
- cmd_stat(); 
+    if (argc == 2 && !strcmp(argv[1], "reset")) {
+        pitrac_loop_reset();
+        printf("loop latency counters reset.\n");
+        return;
+    }
+    if (argc != 1) {
+        printf("usage: stat [reset]\n");
+        return;
+    }
+    cmd_stat();
 }
 
 static void cmd_pins_cmd(int argc, char **argv) {
@@ -1873,15 +1900,16 @@ static void cmd_detect(int argc, char **argv) {
             detect_log_clear(); printf("log cleared\n"); return;
         }
         if (argc >= 2 && !strcmp(argv[1], "log")) {
-            printf("seq,t_ms,cond,cmp_us,adc_us,peak,baseline,asym_q8,frag,thr,rate_khz,qual\n");
+            printf("seq,t_ms,cond,cmp_us,adc_us,peak,baseline,asym_q8,frag,max_read_gap_us,thr,rate_khz,qual\n");
             for (size_t i = 0; i < detect_log_count(); i++) {
                 const detect_pass_t *p = detect_log_at(i);
-                printf("%lu,%lu,%u,%lu,%lu,%u,%u,%d,%u,%u,%u,0x%02x\n",
+                printf("%lu,%lu,%u,%lu,%lu,%u,%u,%d,%u,%lu,%u,%u,0x%02x\n",
                        (unsigned long)p->seq, (unsigned long)p->t_ms, p->condition,
                        (unsigned long)p->transit_us,
                        (unsigned long)(p->adc_transit_ns / 1000u),
                        p->adc_peak, p->adc_baseline, p->adc_asym_q8,
-                       p->fragments, p->threshold_level, p->adc_rate_khz, p->quality);
+                       p->fragments, (unsigned long)p->max_frag_read_gap_us,
+                       p->threshold_level, p->adc_rate_khz, p->quality);
             }
             printf("# qual bits: 01 SAT 02 NOCROSS 04 WINCLIP 08 LAPPED 10 CHATTER 20 NOADC\n");
             return;
@@ -2638,9 +2666,128 @@ static void cmd_strobe_wave(void) {
     dump_end();
 }
 
+// V124-N3: Keep the read-only pattern inspector out of cmd_strobe()'s stack
+// frame so existing live/dry strobe commands retain their 1.23 stack footprint.
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void cmd_strobe_prof(int argc, char **argv) {
+    if (argc < 3) {
+        printf("usage (read-only pattern planner; NEVER fires):\n"
+               "  strobe prof lut <m/s> [rh|lh] [slot0]\n"
+               "  strobe prof short <m/s> [w_us 0=auto] [spacing_mm] [count]\n"
+               "  strobe prof mixed <m/s> [n_short] [w_short] [n_long] [w_long]\n"
+               "  strobe prof driver [w_us]\n"
+               "  strobe prof putter [w_us]\n");
+        return;
+    }
+    const char *mode = argv[2];
+    strobe_pattern_cfg_t cfg;
+    float v = 40.0f;
+
+    if (!strcmp(mode, "lut")) {
+        strobe_pattern_cfg_default(&cfg, STROBE_PAT_LUT);
+        if (argc < 4 || argc > 6 || !parse_float_in(argv[3], STROBE_V_MIN_MPS, STROBE_V_MAX_MPS, &v)) {
+            printf("usage: strobe prof lut <m/s %.0f-%.0f> [rh|lh] [slot0]\n",
+                   (double)STROBE_V_MIN_MPS, (double)STROBE_V_MAX_MPS);
+            return;
+        }
+        if (argc >= 5) {
+            if (!strcmp(argv[4], "rh") || !strcmp(argv[4], "RH")) cfg.hand = STROBE_HAND_RH;
+            else if (!strcmp(argv[4], "lh") || !strcmp(argv[4], "LH")) cfg.hand = STROBE_HAND_LH;
+            else { bad_arg("hand", argv[4], "rh or lh"); return; }
+        }
+        if (argc == 6) {
+            if (!strcmp(argv[5], "slot0")) cfg.require_slot0 = true;
+            else { bad_arg("option", argv[5], "slot0"); return; }
+        }
+    } else if (!strcmp(mode, "short")) {
+        strobe_pattern_cfg_default(&cfg, STROBE_PAT_SHORT);
+        if (argc < 4 || argc > 7 || !parse_float_in(argv[3], STROBE_V_MIN_MPS, STROBE_V_MAX_MPS, &v)) {
+            printf("usage: strobe prof short <m/s> [w_us 0=auto] [spacing_mm] [count]\n");
+            return;
+        }
+        if (argc >= 5 && !parse_u32_in(argv[4], 0u, (uint32_t)STROBE_SW_MAX_US, &cfg.short_width_us)) {
+            bad_arg("w_us", argv[4], "0 or 5-100");
+            return;
+        }
+        if (argc >= 6) {
+            float sp_mm = 0.0f;
+            if (!parse_float_in(argv[5], 5.0f, 200.0f, &sp_mm)) {
+                bad_arg("spacing_mm", argv[5], "5-200 mm");
+                return;
+            }
+            cfg.spacing_um = (uint32_t)lroundf(sp_mm * 1000.0f);
+        }
+        if (argc == 7 && !parse_u32_in(argv[6], 1u, STROBE_PROFILE_MAX_PULSES, &cfg.count)) {
+            bad_arg("count", argv[6], "1-16");
+            return;
+        }
+    } else if (!strcmp(mode, "mixed")) {
+        strobe_pattern_cfg_default(&cfg, STROBE_PAT_MIXED);
+        if (argc < 4 || argc > 8 || !parse_float_in(argv[3], STROBE_V_MIN_MPS, STROBE_V_MAX_MPS, &v)) {
+            printf("usage: strobe prof mixed <m/s> [n_short] [w_short] [n_long] [w_long]\n");
+            return;
+        }
+        if (argc >= 5 && !parse_u32_in(argv[4], 0u, STROBE_PROFILE_MAX_PULSES, &cfg.n_short)) {
+            bad_arg("n_short", argv[4], "0-16"); return;
+        }
+        if (argc >= 6 && !parse_u32_in(argv[5], (uint32_t)STROBE_MIN_WIDTH_US, (uint32_t)STROBE_SW_MAX_US, &cfg.short_width_us)) {
+            bad_arg("w_short", argv[5], "5-100"); return;
+        }
+        if (argc >= 7 && !parse_u32_in(argv[6], 0u, STROBE_PROFILE_MAX_PULSES, &cfg.n_long)) {
+            bad_arg("n_long", argv[6], "0-16"); return;
+        }
+        if (argc == 8 && !parse_u32_in(argv[7], (uint32_t)STROBE_MIN_WIDTH_US, (uint32_t)STROBE_SW_MAX_US, &cfg.long_width_us)) {
+            bad_arg("w_long", argv[7], "5-100"); return;
+        }
+    } else if (!strcmp(mode, "driver") || !strcmp(mode, "putter")) {
+        strobe_pattern_cfg_default(&cfg, STROBE_PAT_UPSTREAM);
+        cfg.upstream_kind = (mode[0] == 'p') ? STROBE_UPSTREAM_PUTTER : STROBE_UPSTREAM_DRIVER;
+        if (argc > 4 || (argc == 4 && !parse_u32_in(argv[3], (uint32_t)STROBE_MIN_WIDTH_US,
+                                                    (uint32_t)STROBE_SW_MAX_US, &cfg.short_width_us))) {
+            printf("usage: strobe prof %s [w_us 5-100]\n", mode);
+            return;
+        }
+    } else {
+        bad_arg("mode", mode, "lut | short | mixed | driver | putter");
+        return;
+    }
+
+    strobe_pattern_result_t r;
+    strobe_plan_err_t pe = strobe_build_pattern(&cfg, v, &r);
+    if (pe != STROBE_PLAN_OK) {
+        printf("REFUSED: %s (plan err %d)\n", strobe_burst_err_text(r.burst_err), (int)pe);
+        return;
+    }
+    uint32_t words[2u * STROBE_PROFILE_MAX_PULSES + 1u];
+    size_t nw = strobe_encode_profile(&r.profile, words, count_of(words));
+    strobe_burst_err_t live_err = strobe_validate_live_profile(&r.profile, (uint32_t)STROBE_SW_MAX_US);
+    printf("profile  : mode=%s  v=%.1f m/s  pulses=%lu  span=%lu us  dur=%lu us  charge=%.3f mC\n",
+           strobe_pattern_mode_name(cfg.mode), (double)v, (unsigned long)r.profile.count,
+           (unsigned long)r.profile.span_us, (unsigned long)strobe_profile_duration_us(&r.profile),
+           (double)r.profile.charge_mc);
+    if (cfg.mode == STROBE_PAT_LUT) {
+        printf("           lut bin=%lu flags=0x%02x %s  slot0_off=%lu us  sha=%.12s\n",
+               (unsigned long)r.lut_bin, (unsigned)r.lut_flags,
+               r.used_fallback ? "(FALLBACK -> upstream driver)" : "(LUT hit)",
+               (unsigned long)r.first_slot_offset_us, strobe_lut_source_sha256());
+    }
+    printf("           pio words=%u  live(<=30ms)=%s%s\n", (unsigned)nw,
+           live_err == STROBE_BURST_OK ? "OK" : strobe_burst_err_text(live_err),
+           r.shed ? "  [shed for 6 mC/span]" : "");
+    for (uint32_t i = 0; i < r.profile.count; i++) {
+        printf("  #%02lu  t=%6lu us  w=%3lu us  gap=%6lu us\n",
+               (unsigned long)i, (unsigned long)r.profile.t_rise_us[i],
+               (unsigned long)r.profile.width_us[i], (unsigned long)r.profile.gap_us[i]);
+    }
+}
+
 static void cmd_strobe(int argc, char **argv) {
     if (argc < 2) { strobe_status(); return; }
     const char *sub = argv[1];
+
+    if (!strcmp(sub, "prof")) { cmd_strobe_prof(argc, argv); return; }
 
     if (!strcmp(sub, "off")) {
         bool was_live = strobe_live_armed();
@@ -2765,7 +2912,7 @@ static void cmd_strobe(int argc, char **argv) {
 
     printf("ERR: '%s' is not a strobe subcommand -- NOTHING WAS DONE.\n"
            "     strobe | gate <pct> | pulse <us> | burst <w> <gap> <n> |\n"
-           "     clamptest <us> | sched <m/s> [fire] | off |\n"
+           "     clamptest <us> | sched <m/s> [fire] | prof <mode> ... | off |\n"
            "     live [on [confirm] | off] | cal [A] | wave\n", sub);
 }
 

@@ -191,6 +191,7 @@ int main(void) {
     // than the superloop does, because there is only one definition of it. See
     // service.h for what used to happen instead.
     for (;;) {
+        pitrac_loop_mark();
         pitrac_service();
         cli_service();     // NOT in pitrac_service() -- it would re-enter dispatch
         // The Pi's requests, here for the same reason: one can start an update

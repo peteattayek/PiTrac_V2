@@ -228,6 +228,7 @@ typedef struct {
     uint16_t quality;          // detect_quality_t bits
     uint8_t  condition;        // 0/1/2, tags a Phase 4 experimental condition
     uint8_t  _pad;
+    uint32_t max_frag_read_gap_us; // WP0.3 (V124-N1): max FIFO read-to-read gap, NOT physical LOW notch
 } detect_pass_t;
 
 // WHAT transit_us MEANS, AND WHEN TO TRUST IT.

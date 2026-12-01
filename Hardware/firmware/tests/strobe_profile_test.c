@@ -1,0 +1,563 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 PiTrac contributors
+//
+// Host tests for strobe_profile.c and strobe_lut.c (SHOT_PATH_PLAN.md WP1):
+// variable-width profile validator, absolute-time slot rounding, skipped slots,
+// all 134 present weighted020 LUT bins + D4 fallback, 5 selectable pattern
+// modes, two-stage Stage 0 / Stage 1 PIO encoding, and first-delay arithmetic.
+
+#include "strobe_profile.h"
+#include "strobe_plan.h"
+#include "strobe_lut.h"
+#include "board.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+static const char *test_name;
+
+#define CHECK(condition) do { \
+    if (!(condition)) { \
+        fprintf(stderr, "%s:%d: %s failed: %s\n", __FILE__, __LINE__, test_name, #condition); \
+        return false; \
+    } \
+} while (0)
+
+static bool nearf(float a, float b) { return fabsf(a - b) < 1e-4f; }
+
+// Uniform burst is the exact special case of strobe_profile_t.
+static bool uniform_matches_burst(void) {
+    const float speeds[] = { 2.0f, 10.0f, 20.0f, 50.0f, 90.0f, 100.0f };
+    for (size_t i = 0; i < sizeof(speeds) / sizeof(speeds[0]); i++) {
+        strobe_schedule_t sc;
+        CHECK(strobe_compute_schedule(speeds[i], &sc) == STROBE_PLAN_OK);
+        strobe_burst_t b = { sc.width_us, sc.gap_us, sc.count };
+        strobe_profile_t p;
+        CHECK(strobe_profile_from_burst(&b, &p));
+        CHECK(p.count == b.count);
+        CHECK(nearf(strobe_profile_charge_mc(&p), strobe_burst_charge_mc(b.width_us, b.count)));
+        CHECK(strobe_profile_duration_us(&p) == strobe_burst_duration_us(&b));
+        CHECK(strobe_validate_profile(&p, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_OK);
+
+        uint32_t w_b[2u * STROBE_PROFILE_MAX_PULSES + 1u];
+        uint32_t w_p[2u * STROBE_PROFILE_MAX_PULSES + 1u];
+        size_t nb = strobe_encode(&b, w_b, sizeof(w_b) / sizeof(w_b[0]));
+        size_t np = strobe_encode_profile(&p, w_p, sizeof(w_p) / sizeof(w_p[0]));
+        CHECK(nb > 0u && nb == np);
+        CHECK(memcmp(w_b, w_p, nb * sizeof(uint32_t)) == 0);
+    }
+    return true;
+}
+
+// Every validator limit: count, width (incl. 0), gap, charge (incl. clamp), dry vs live span.
+static bool validator_limits(void) {
+    strobe_profile_t p;
+    memset(&p, 0, sizeof p);
+
+    CHECK(strobe_validate_profile(NULL, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_COUNT);
+    CHECK(strobe_validate_profile(&p, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_COUNT);
+    p.count = STROBE_PROFILE_MAX_PULSES + 1u;
+    CHECK(strobe_validate_profile(&p, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_COUNT);
+
+    // Width 0 (PIO sentinel) and width 4 refused; width 5 and 100 accepted.
+    memset(&p, 0, sizeof p);
+    p.count = 2u; p.width_us[0] = 10u; p.width_us[1] = 0u; p.gap_us[0] = 200u;
+    CHECK(strobe_validate_profile(&p, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_WIDTH);
+    uint32_t words[8];
+    CHECK(strobe_encode_profile(&p, words, 8u) == 0u); // encoder never writes width 0
+
+    p.width_us[1] = 4u;
+    CHECK(strobe_validate_profile(&p, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_WIDTH);
+    p.width_us[1] = 101u;
+    CHECK(strobe_validate_profile(&p, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_WIDTH);
+    p.width_us[0] = 5u; p.width_us[1] = 100u;
+    CHECK(strobe_validate_profile(&p, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_OK);
+
+    // Gap boundary 149 vs 150 us.
+    p.gap_us[0] = 149u;
+    CHECK(strobe_validate_profile(&p, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_GAP);
+    p.gap_us[0] = 150u;
+    CHECK(strobe_validate_profile(&p, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_OK);
+
+    // Charge boundary: 6 x 100 us = 5.4 mC OK; 7 x 100 us = 6.3 mC refused.
+    memset(&p, 0, sizeof p);
+    p.count = 7u;
+    for (uint32_t i = 0; i < 7u; i++) { p.width_us[i] = 100u; p.gap_us[i] = (i < 6u) ? 500u : 0u; }
+    CHECK(strobe_validate_profile(&p, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_CHARGE);
+    p.count = 6u; p.gap_us[5] = 0u;
+    CHECK(strobe_validate_profile(&p, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_OK);
+
+    // Clamp-limited charge on a 1000 us clamp-test pulse uses STROBE_HW_LIMIT_US (137 us).
+    memset(&p, 0, sizeof p);
+    p.count = 1u; p.width_us[0] = 1000u;
+    CHECK(nearf(strobe_profile_charge_mc(&p), (float)(137.0 * 9.0 / 1000.0)));
+
+    // Span boundary: 40 ms passes dry 150 ms, MUST fail live 30 ms until WP5 review!
+    memset(&p, 0, sizeof p);
+    p.count = 2u; p.width_us[0] = 10u; p.width_us[1] = 10u; p.gap_us[0] = 40000u;
+    CHECK(strobe_validate_profile(&p, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_OK);
+    CHECK(strobe_validate_live_profile(&p, STROBE_SW_MAX_US) == STROBE_BURST_SPAN);
+
+    // Over 150 ms fails even dry profile validation.
+    p.gap_us[0] = 150000u;
+    CHECK(strobe_validate_profile(&p, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_SPAN);
+    return true;
+}
+
+// Absolute-time rounding keeps cumulative timing error <= 0.5 us across 10 pulses.
+static bool slots_absolute_rounding_no_drift(void) {
+    const uint32_t slots[10] = { 9, 9, 20, 20, 30, 30, 40, 40, 50, 50 };
+    strobe_profile_t p;
+    uint32_t off = 999u;
+    const float v = 37.0f; // 47331 / 37 = 1279.2162 us (non-integer period)
+    CHECK(strobe_profile_from_slots(v, 47331u, slots, 10u, &p, &off) == STROBE_BURST_OK);
+    CHECK(off == 0u && p.count == 10u);
+    for (uint32_t k = 0; k < 10u; k++) {
+        double exact = (double)k * 47331.0 / (double)v;
+        CHECK(fabs((double)p.t_rise_us[k] - exact) <= 0.5001);
+        if (k + 1u < 10u) {
+            CHECK(p.t_rise_us[k] + p.width_us[k] + p.gap_us[k] == p.t_rise_us[k + 1u]);
+        }
+    }
+    return true;
+}
+
+// Skipped slots (width == 0) preserve their exact absolute slot timestamps.
+static bool slots_skipped_keep_positions(void) {
+    const uint32_t slots[6] = { 0, 0, 30, 0, 50, 80 };
+    strobe_profile_t p;
+    uint32_t off = 0u;
+    const float v = 10.0f; // exact 4733.1 us/slot
+    CHECK(strobe_profile_from_slots(v, 47331u, slots, 6u, &p, &off) == STROBE_BURST_OK);
+    CHECK(p.count == 3u);
+    CHECK(off == (uint32_t)llround(2.0 * 47331.0 / 10.0)); // 9466 us
+    CHECK(p.t_rise_us[0] == 0u);
+    // Slot 4 is 2 slots after slot 2 -> 9466 us apart, NOT 4733 us!
+    uint32_t t4 = (uint32_t)llround(4.0 * 47331.0 / 10.0);
+    uint32_t t5 = (uint32_t)llround(5.0 * 47331.0 / 10.0);
+    CHECK(p.t_rise_us[1] == t4 - off);
+    CHECK(p.t_rise_us[2] == t5 - off);
+    CHECK(p.width_us[0] == 30u && p.width_us[1] == 50u && p.width_us[2] == 80u);
+    CHECK(p.gap_us[0] == (t4 - off) - 30u);
+
+    // Slow speed with slot 0 skipped: absolute slot 7 exceeds 150 ms from t=0
+    // (165.658 ms), but relative burst duration (142.024 ms) fits <= 150 ms.
+    const uint32_t slow[8] = { 0, 20, 20, 20, 20, 20, 20, 20 };
+    CHECK(strobe_profile_from_slots(2.0f, 47331u, slow, 8u, &p, &off) == STROBE_BURST_OK);
+    CHECK(p.count == 7u && off == (uint32_t)llround(47331.0 / 2.0));
+    return true;
+}
+
+// Sweep ALL 101 bins x 2 hands (including all 134 present weighted020 bins).
+static bool lut_all_134_present_bins(void) {
+    CHECK(strlen(strobe_lut_source_sha256()) == 64u);
+    unsigned present_total = 0u, valid_strict_total = 0u, fallback_total = 0u;
+
+    for (unsigned h = 0; h < STROBE_HAND__COUNT; h++) {
+        for (uint32_t b = 2u; b <= STROBE_LUT_BIN_MAX; b++) {
+            const strobe_lut_bin_t *e = strobe_lut_get((strobe_hand_t)h, b);
+            CHECK(e != NULL);
+            if (!(e->flags & STROBE_LUT_F_MISSING)) present_total++;
+
+            strobe_pattern_cfg_t cfg;
+            strobe_pattern_cfg_default(&cfg, STROBE_PAT_LUT);
+            cfg.hand = (strobe_hand_t)h;
+            cfg.require_slot0 = true;
+
+            strobe_pattern_result_t res;
+            float v = (b == STROBE_LUT_BIN_MAX) ? STROBE_V_MAX_MPS : ((float)b + 0.5f);
+            CHECK(strobe_build_pattern(&cfg, v, &res) == STROBE_PLAN_OK);
+            CHECK(res.lut_bin == b && res.lut_flags == e->flags);
+            CHECK(strobe_validate_profile(&res.profile, STROBE_SW_MAX_US,
+                                          STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_OK);
+
+            uint32_t words[2u * STROBE_PROFILE_MAX_PULSES + 1u];
+            size_t nw = strobe_encode_profile(&res.profile, words,
+                                              sizeof(words) / sizeof(words[0]));
+            CHECK(nw == 2u * (size_t)res.profile.count + 1u);
+            // Verify no width word is ever 0 (sentinel).
+            for (uint32_t i = 0; i < res.profile.count; i++) CHECK(words[2u * i] != 0u);
+            CHECK(words[nw - 1u] == 0u);
+
+            if (e->flags == STROBE_LUT_F_OK) {
+                CHECK(!res.used_fallback);
+                CHECK(res.first_slot_offset_us == 0u);
+                valid_strict_total++;
+            } else {
+                CHECK(res.used_fallback);
+                CHECK(res.profile.count == 8u); // D4 upstream driver fallback
+                fallback_total++;
+            }
+        }
+    }
+    // weighted020 has exactly 67 RH + 67 LH = 134 present bins (51 RH + 52 LH = 103 strict valid).
+    CHECK(present_total == 134u);
+    CHECK(valid_strict_total == 103u);
+    CHECK(fallback_total > 0u);
+
+    // Check bin 23 is EMPTY -> fallback even when require_slot0 is false.
+    strobe_pattern_cfg_t cfg;
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_LUT);
+    cfg.require_slot0 = false;
+    strobe_pattern_result_t r23;
+    CHECK(strobe_build_pattern(&cfg, 23.0f, &r23) == STROBE_PLAN_OK);
+    CHECK(r23.used_fallback && (r23.lut_flags & STROBE_LUT_F_EMPTY));
+
+    // Check bin 9 (RH, NO_SLOT0): works with require_slot0=false (nonzero offset),
+    // falls back when require_slot0=true.
+    strobe_pattern_result_t r9;
+    CHECK(strobe_build_pattern(&cfg, 9.5f, &r9) == STROBE_PLAN_OK);
+    CHECK(!r9.used_fallback && r9.first_slot_offset_us > 0u && r9.profile.count == 4u);
+    cfg.require_slot0 = true;
+    CHECK(strobe_build_pattern(&cfg, 9.5f, &r9) == STROBE_PLAN_OK);
+    CHECK(r9.used_fallback && r9.first_slot_offset_us == 0u);
+
+    // Check bin 4 (71.1 ms span) passes dry 150 ms and is refused by live 30 ms.
+    strobe_pattern_result_t r4;
+    CHECK(strobe_build_pattern(&cfg, 4.0f, &r4) == STROBE_PLAN_OK);
+    CHECK(!r4.used_fallback && r4.profile.count == 7u);
+    CHECK(r4.profile.span_us > 70000u && r4.profile.span_us < 72000u);
+    CHECK(strobe_validate_live_profile(&r4.profile, STROBE_SW_MAX_US) == STROBE_BURST_SPAN);
+    return true;
+}
+
+// All 5 selectable pattern modes (WP1 + Burndown Item #7).
+static bool pattern_modes_all_five(void) {
+    strobe_pattern_cfg_t cfg;
+    strobe_pattern_result_t res;
+
+    // 1. SHORT: overlapping 20 mm spacing at 50 m/s -> 400 us period (10 us w, 390 us gap).
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_SHORT);
+    cfg.short_width_us = 10u;
+    cfg.spacing_um = 20000u;
+    cfg.count = 10u;
+    CHECK(strobe_build_pattern(&cfg, 50.0f, &res) == STROBE_PLAN_OK);
+    CHECK(res.profile.count == 10u && res.profile.width_us[0] == 10u && res.profile.gap_us[0] == 390u);
+    CHECK(!res.shed);
+
+    // SHORT with 100 us pulses x 10 -> sheds to 6 pulses (5.4 mC <= 6.0 mC).
+    cfg.short_width_us = 100u;
+    cfg.spacing_um = 42670u;
+    CHECK(strobe_build_pattern(&cfg, 10.0f, &res) == STROBE_PLAN_OK);
+    CHECK(res.shed && res.profile.count == 6u);
+
+    // V124-N2: Explicit small SHORT counts (1 and 2) MUST succeed cleanly (0.081 mC, not over 6 mC!).
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_SHORT);
+    cfg.short_width_us = 9u;
+    cfg.spacing_um = 42670u;
+    cfg.count = 1u;
+    CHECK(strobe_build_pattern(&cfg, 40.0f, &res) == STROBE_PLAN_OK);
+    CHECK(res.profile.count == 1u && res.profile.width_us[0] == 9u && !res.shed);
+    cfg.count = 2u;
+    CHECK(strobe_build_pattern(&cfg, 40.0f, &res) == STROBE_PLAN_OK);
+    CHECK(res.profile.count == 2u && res.profile.width_us[0] == 9u && !res.shed);
+
+    // 2. MIXED: 2 sharp 9 us + 6 bright 50 us pulses at 40 m/s.
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_MIXED);
+    cfg.n_short = 2u; cfg.short_width_us = 9u;
+    cfg.n_long  = 6u; cfg.long_width_us  = 50u;
+    CHECK(strobe_build_pattern(&cfg, 40.0f, &res) == STROBE_PLAN_OK);
+    CHECK(res.profile.count == 8u);
+    CHECK(res.profile.width_us[0] == 9u && res.profile.width_us[1] == 9u);
+    CHECK(res.profile.width_us[2] == 50u && res.profile.width_us[7] == 50u);
+    CHECK(strobe_validate_live_profile(&res.profile, STROBE_SW_MAX_US) == STROBE_BURST_OK);
+
+    // 3. UPSTREAM driver (8 pulses, 21.8 ms, fits live 30 ms) and putter (6 pulses, 145 ms, dry only).
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_UPSTREAM);
+    cfg.upstream_kind = STROBE_UPSTREAM_DRIVER;
+    CHECK(strobe_build_pattern(&cfg, 0.0f, &res) == STROBE_PLAN_OK);
+    CHECK(res.profile.count == 8u);
+    CHECK(res.profile.t_rise_us[7] == 21800u && res.profile.span_us == 21809u);
+    CHECK(strobe_validate_live_profile(&res.profile, STROBE_SW_MAX_US) == STROBE_BURST_OK);
+
+    cfg.upstream_kind = STROBE_UPSTREAM_PUTTER;
+    CHECK(strobe_build_pattern(&cfg, 0.0f, &res) == STROBE_PLAN_OK);
+    CHECK(res.profile.count == 6u);
+    CHECK(res.profile.t_rise_us[5] == 145000u && res.profile.span_us == 145009u);
+    CHECK(strobe_validate_profile(&res.profile, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_OK);
+    CHECK(strobe_validate_live_profile(&res.profile, STROBE_SW_MAX_US) == STROBE_BURST_SPAN);
+
+    // 4. CUSTOM: valid arbitrary pattern accepted; invalid width-0 rejected.
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_CUSTOM);
+    cfg.custom.count = 3u;
+    cfg.custom.width_us[0] = 8u;  cfg.custom.gap_us[0] = 200u;
+    cfg.custom.width_us[1] = 12u; cfg.custom.gap_us[1] = 500u;
+    cfg.custom.width_us[2] = 60u; cfg.custom.gap_us[2] = 0u;
+    CHECK(strobe_build_pattern(&cfg, 0.0f, &res) == STROBE_PLAN_OK);
+    CHECK(res.profile.t_rise_us[1] == 208u && res.profile.t_rise_us[2] == 720u);
+
+    cfg.custom.width_us[1] = 0u;
+    CHECK(strobe_build_pattern(&cfg, 0.0f, &res) != STROBE_PLAN_OK);
+    CHECK(res.burst_err == STROBE_BURST_WIDTH);
+    return true;
+}
+
+// Two-stage fast-start encoding: Stage 0 + Stage 1 with same-width, fixed-D8
+// width reconciliation (V124-F4), exact-boundary, late, refusal, and 1-pulse.
+static bool stage0_and_stage1_encoding(void) {
+    uint32_t w0 = 0u;
+    CHECK(strobe_encode_stage0(2u, &w0) == 0u);   // below STROBE_MIN_WIDTH_US
+    CHECK(strobe_encode_stage0(4u, &w0) == 0u);   // below STROBE_MIN_WIDTH_US
+    CHECK(strobe_encode_stage0(101u, &w0) == 0u); // above STROBE_SW_MAX_US
+    CHECK(strobe_encode_stage0(9u, &w0) == 1u && w0 == 7u);
+
+    strobe_profile_t p;
+    memset(&p, 0, sizeof p);
+    p.count = 3u;
+    p.width_us[0] = 9u;  p.gap_us[0] = 500u;
+    p.width_us[1] = 15u; p.gap_us[1] = 800u;
+    p.width_us[2] = 40u; p.gap_us[2] = 0u;
+
+    uint32_t s1[2u * STROBE_PROFILE_MAX_PULSES + 2u];
+    strobe_stage1_info_t info;
+
+    // On-time wait of 200 us -> remaining gap0 word = 500 - 200 - 8 = 292.
+    CHECK(strobe_encode_stage1(&p, 9u, 200u, s1, 16u, &info) == 6u);
+    CHECK(!info.late && info.slip_us == 0u && info.actual_gap0_us == 500u && info.actual_rise1_us == 509u);
+    CHECK(s1[0] == 292u && s1[1] == 13u && s1[2] == 792u && s1[3] == 38u &&
+          s1[4] == 0u && s1[5] == 0u);
+
+    // Exact boundary wait = gap0 - 8 = 492 -> gap0 word = 0, not late.
+    CHECK(strobe_encode_stage1(&p, 9u, 492u, s1, 16u, &info) == 6u);
+    CHECK(!info.late && info.slip_us == 0u && s1[0] == 0u && info.actual_gap0_us == 500u);
+
+    // Late wait = 520 us -> gap0 word clamped to 0, late=true, actual=528, slip=28.
+    CHECK(strobe_encode_stage1(&p, 9u, 520u, s1, 16u, &info) == 6u);
+    CHECK(info.late && s1[0] == 0u && info.actual_gap0_us == 528u && info.slip_us == 28u);
+
+    // V124-F4 exact counterexample: RH 60.0 m/s LUT has planned width[0]=14, t_rise[1]=789.
+    // With fixed D8 Stage 0 = 9 us, Stage 1 MUST emit gap0 = 780 us so pulse 1 rises at 789 us!
+    strobe_pattern_cfg_t lcfg;
+    strobe_pattern_cfg_default(&lcfg, STROBE_PAT_LUT);
+    lcfg.hand = STROBE_HAND_RH;
+    lcfg.require_slot0 = true;
+    strobe_pattern_result_t lres;
+    CHECK(strobe_build_pattern(&lcfg, 60.0f, &lres) == STROBE_PLAN_OK);
+    CHECK(!lres.used_fallback && lres.profile.width_us[0] == 14u && lres.profile.t_rise_us[1] == 789u);
+    CHECK(strobe_encode_stage1(&lres.profile, STROBE_D8_PULSE0_US, 0u, s1,
+                               sizeof(s1) / sizeof(s1[0]), &info) == 2u * lres.profile.count);
+    CHECK(!info.late && info.actual_pulse0_us == 9u && info.actual_gap0_us == 780u &&
+          info.actual_rise1_us == 789u && s1[0] == 772u);
+
+    // V124-F4 sweep: ALL 103 strict LUT hits (RH + LH) reconcile cleanly with fixed 9 us Stage 0!
+    unsigned strict_ok = 0u;
+    for (unsigned h = 0u; h < STROBE_HAND__COUNT; h++) {
+        for (uint32_t b = 2u; b <= STROBE_LUT_BIN_MAX; b++) {
+            lcfg.hand = (strobe_hand_t)h;
+            float v = (b == STROBE_LUT_BIN_MAX) ? STROBE_V_MAX_MPS : ((float)b + 0.5f);
+            CHECK(strobe_build_pattern(&lcfg, v, &lres) == STROBE_PLAN_OK);
+            if (lres.used_fallback) continue;
+            strict_ok++;
+            size_t nw = strobe_encode_stage1(&lres.profile, STROBE_D8_PULSE0_US, 0u, s1,
+                                             sizeof(s1) / sizeof(s1[0]), &info);
+            CHECK(nw == 2u * lres.profile.count && !info.late);
+            if (lres.profile.count >= 2u) {
+                CHECK(info.actual_rise1_us == lres.profile.t_rise_us[1]);
+                CHECK(info.actual_gap0_us >= STROBE_MIN_GAP_US);
+            }
+            CHECK(info.realized_charge_mc <= BURST_CHARGE_MAX_MC + 1e-4f);
+        }
+    }
+    CHECK(strict_ok == 103u);
+
+    // V124-F4 refusal: realized train exceeding 6.0 mC charge cap MUST be refused!
+    strobe_profile_t heavy;
+    memset(&heavy, 0, sizeof heavy);
+    heavy.count = 7u;
+    heavy.width_us[0] = 10u; heavy.gap_us[0] = 500u; // planned: 10 + 6*100 = 610 us = 5.49 mC <= 6.0
+    for (uint32_t i = 1u; i < 7u; i++) {
+        heavy.width_us[i] = 100u;
+        heavy.gap_us[i] = (i + 1u < 7u) ? 500u : 0u;
+    }
+    CHECK(strobe_validate_profile(&heavy, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_OK);
+    // If Stage 0 actually emitted 80 us -> 80 + 600 = 680 us = 6.12 mC > 6.0 mC -> REFUSED!
+    strobe_profile_t recon;
+    CHECK(strobe_profile_reconcile_stage0(&heavy, 80u, STROBE_SW_MAX_US,
+                                          STROBE_PROFILE_MAX_SPAN_US, &recon) == STROBE_BURST_CHARGE);
+    CHECK(strobe_encode_stage1(&heavy, 80u, 0u, s1, 16u, &info) == 0u);
+    CHECK(info.err == STROBE_BURST_CHARGE);
+
+    // V124-F4 refusal: Stage 0 wider than planned shrinks gap0 below 150 us -> REFUSED!
+    strobe_profile_t tight;
+    memset(&tight, 0, sizeof tight);
+    tight.count = 2u;
+    tight.width_us[0] = 10u; tight.gap_us[0] = 160u; // sched rise1 = 170 us
+    tight.width_us[1] = 10u; tight.gap_us[1] = 0u;
+    CHECK(strobe_profile_reconcile_stage0(&tight, 30u, STROBE_SW_MAX_US,
+                                          STROBE_PROFILE_MAX_SPAN_US, &recon) == STROBE_BURST_GAP);
+    CHECK(strobe_encode_stage1(&tight, 30u, 0u, s1, 16u, &info) == 0u); // gap0=140 < 150
+    CHECK(info.err == STROBE_BURST_GAP);
+
+    // Single-pulse profile -> Stage 1 emits [0, 0] (trailing gap 0 + sentinel 0)
+    // within 150,000 us and refuses with STROBE_BURST_SPAN on overrun (V126-F4).
+    p.count = 1u; p.gap_us[0] = 0u;
+    CHECK(strobe_encode_stage1(&p, 9u, 50u, s1, 16u, &info) == 2u);
+    CHECK(s1[0] == 0u && s1[1] == 0u && !info.late && info.realized_duration_us == 3u + 9u + 50u + 8u);
+    s1[0] = 0xDEADBEEFu; s1[1] = 0xCAFEBABEu;
+    CHECK(strobe_encode_stage1(&p, 9u, UINT32_MAX, s1, 16u, &info) == 0u);
+    CHECK(info.err == STROBE_BURST_SPAN && info.realized_duration_us == UINT32_MAX);
+    CHECK(s1[0] == 0xDEADBEEFu && s1[1] == 0xCAFEBABEu);
+
+    // Full-profile encoder also rejects width == 2 us (would encode sentinel 0).
+    p.width_us[0] = 2u;
+    CHECK(strobe_encode_profile(&p, s1, 16u) == 0u);
+    return true;
+}
+
+// V125-F1 + WP1 self-audit edge cases: late Stage 1 MUST re-validate the actual
+// slipped train against STROBE_PROFILE_MAX_SPAN_US (150 ms dry) before emitting
+// any pulse, and strobe_encode_stage1_abort() produces safe LOW termination.
+static bool v125_f1_late_span_and_edge_cases(void) {
+    strobe_pattern_cfg_t cfg;
+    strobe_pattern_result_t res;
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_UPSTREAM);
+    cfg.upstream_kind = STROBE_UPSTREAM_PUTTER;
+    cfg.short_width_us = STROBE_D8_PULSE0_US; // 9 us -> original dur = 145,020 us
+    CHECK(strobe_build_pattern(&cfg, 0.0f, &res) == STROBE_PLAN_OK);
+    CHECK(strobe_profile_duration_us(&res.profile) == 145020u);
+
+    uint32_t s1[2u * STROBE_PROFILE_MAX_PULSES + 2u];
+    strobe_stage1_info_t info;
+
+    // 1. Exact dry span limit: wait=9963 -> slip=4980 -> dur=150,000 us -> PASS!
+    CHECK(strobe_encode_stage1(&res.profile, STROBE_D8_PULSE0_US, 9963u, s1,
+                               sizeof(s1) / sizeof(s1[0]), &info) == 12u);
+    CHECK(info.err == STROBE_BURST_OK && info.late && info.slip_us == 4980u);
+    CHECK(info.actual_gap0_us == 9971u && info.realized_duration_us == 150000u);
+
+    // 2. One tick over (wait=9964 -> dur=150,001 us) -> REFUSED with STROBE_BURST_SPAN!
+    s1[0] = 0xDEADBEEFu;
+    CHECK(strobe_encode_stage1(&res.profile, STROBE_D8_PULSE0_US, 9964u, s1,
+                               sizeof(s1) / sizeof(s1[0]), &info) == 0u);
+    CHECK(info.err == STROBE_BURST_SPAN && info.late && info.slip_us == 4981u);
+    CHECK(info.realized_duration_us == 150001u && info.word_count == 0u);
+    CHECK(s1[0] == 0xDEADBEEFu); // output untouched on refusal
+
+    // 3. Exact V125-F1 counterexample (wait=10,000 -> dur=150,037 us) -> REFUSED!
+    CHECK(strobe_encode_stage1(&res.profile, STROBE_D8_PULSE0_US, 10000u, s1,
+                               sizeof(s1) / sizeof(s1[0]), &info) == 0u);
+    CHECK(info.err == STROBE_BURST_SPAN && info.late && info.slip_us == 5017u);
+    CHECK(info.realized_duration_us == 150037u);
+
+    // 4. UINT32_MAX wait -> checked add catches wrap -> REFUSED with STROBE_BURST_SPAN!
+    CHECK(strobe_encode_stage1(&res.profile, STROBE_D8_PULSE0_US, UINT32_MAX, s1,
+                               sizeof(s1) / sizeof(s1[0]), &info) == 0u);
+    CHECK(info.err == STROBE_BURST_SPAN);
+
+    // 5. Safe LOW abort helper writes [0, 0] and checks capacity.
+    CHECK(strobe_encode_stage1_abort(NULL, 2u) == 0u);
+    CHECK(strobe_encode_stage1_abort(s1, 1u) == 0u);
+    CHECK(strobe_encode_stage1_abort(s1, 2u) == 2u && s1[0] == 0u && s1[1] == 0u);
+
+    // 6. Self-audit edge cases: inconsistent t_rise_us, MIXED u32 wrap, huge first_delay.
+    strobe_profile_t bad = res.profile;
+    bad.t_rise_us[0] = 10u;
+    strobe_profile_t outp;
+    CHECK(strobe_profile_reconcile_stage0(&bad, 9u, STROBE_SW_MAX_US,
+                                          STROBE_PROFILE_MAX_SPAN_US, &outp) == STROBE_BURST_GAP);
+    bad = res.profile;
+    bad.t_rise_us[2] = bad.t_rise_us[2] + 5u;
+    CHECK(strobe_profile_reconcile_stage0(&bad, 9u, STROBE_SW_MAX_US,
+                                          STROBE_PROFILE_MAX_SPAN_US, &outp) == STROBE_BURST_GAP);
+
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_MIXED);
+    cfg.n_short = UINT32_MAX;
+    cfg.n_long  = 2u; // wrap would have yielded 1 without pre-addition check!
+    CHECK(strobe_build_pattern(&cfg, 40.0f, &res) != STROBE_PLAN_OK);
+    CHECK(res.burst_err == STROBE_BURST_COUNT);
+
+    strobe_first_delay_t fd = strobe_compute_first_delay(2.0f, 1.0e20f, 0.0f, 0u, 0u, 0u, 0u);
+    CHECK(fd.valid && !fd.late && fd.first_delay_us == UINT32_MAX);
+    fd = strobe_compute_first_delay(2.0f, -1.0e20f, 0.0f, 0u, 0u, 0u, 0u);
+    CHECK(fd.valid && fd.late && fd.first_delay_us == 0u && fd.late_us == UINT32_MAX);
+    return true;
+}
+
+// V126-F4: Single-pulse Stage 1 obeys the exact same 150,000 us dry span cap
+// as multi-pulse: wait 149,980 -> OK (150,000 us); wait 149,981 or UINT32_MAX
+// -> STROBE_BURST_SPAN, returns 0, output untouched.
+static bool v126_f4_one_pulse_span_limit(void) {
+    strobe_profile_t p;
+    memset(&p, 0, sizeof p);
+    p.count = 1u;
+    p.width_us[0] = STROBE_D8_PULSE0_US; // 9 us -> base duration = 3 + 9 + 8 = 20 us
+
+    uint32_t s1[4];
+    strobe_stage1_info_t info;
+
+    // 1. Exact dry cap: wait = 149,980 -> 20 + 149,980 = 150,000 us -> OK, 2 words [0,0].
+    s1[0] = 0x11111111u; s1[1] = 0x22222222u;
+    CHECK(strobe_encode_stage1(&p, STROBE_D8_PULSE0_US, 149980u, s1, 4u, &info) == 2u);
+    CHECK(info.err == STROBE_BURST_OK && info.word_count == 2u);
+    CHECK(info.realized_duration_us == STROBE_PROFILE_MAX_SPAN_US);
+    CHECK(s1[0] == 0u && s1[1] == 0u);
+
+    // 2. Exact V126-F4 counterexample: wait = 149,981 -> 150,001 us -> REFUSED, buffer untouched!
+    s1[0] = 0xDEADBEEFu; s1[1] = 0xCAFEBABEu;
+    CHECK(strobe_encode_stage1(&p, STROBE_D8_PULSE0_US, 149981u, s1, 4u, &info) == 0u);
+    CHECK(info.err == STROBE_BURST_SPAN && info.word_count == 0u);
+    CHECK(info.realized_duration_us == STROBE_PROFILE_MAX_SPAN_US + 1u);
+    CHECK(s1[0] == 0xDEADBEEFu && s1[1] == 0xCAFEBABEu);
+
+    // 3. Arithmetic overflow: wait = UINT32_MAX -> REFUSED, buffer untouched!
+    s1[0] = 0xA5A5A5A5u; s1[1] = 0x5A5A5A5Au;
+    CHECK(strobe_encode_stage1(&p, STROBE_D8_PULSE0_US, UINT32_MAX, s1, 4u, &info) == 0u);
+    CHECK(info.err == STROBE_BURST_SPAN && info.word_count == 0u);
+    CHECK(info.realized_duration_us == UINT32_MAX);
+    CHECK(s1[0] == 0xA5A5A5A5u && s1[1] == 0x5A5A5A5Au);
+
+    // 4. Caller uses strobe_encode_stage1_abort() to obtain the safe LOW words [0, 0].
+    CHECK(strobe_encode_stage1_abort(s1, 4u) == 2u && s1[0] == 0u && s1[1] == 0u);
+    return true;
+}
+
+// First-delay geometry arithmetic for any analysis time, including late clamping.
+static bool first_delay_geometry(void) {
+    // x_exit=36.3, x_ref=26.3 -> 10 mm at 50 m/s = 200 us; + readiness 25 + delay 0 + off 0 = 225 us.
+    strobe_first_delay_t fd = strobe_compute_first_delay(50.0f, 36.3f, 26.3f, 25u, 0u, 0u, 80u);
+    CHECK(fd.valid && !fd.late && fd.late_us == 0u && fd.first_delay_us == 145u);
+
+    // With skipped-slot offset 1000 us and analysis 100 us -> 1125 us.
+    fd = strobe_compute_first_delay(50.0f, 36.3f, 26.3f, 25u, 0u, 1000u, 100u);
+    CHECK(fd.valid && !fd.late && fd.first_delay_us == 1125u);
+
+    // Analysis took 300 us (75 us past 225 us target) -> clamped to 0, late_us = 75.
+    fd = strobe_compute_first_delay(50.0f, 36.3f, 26.3f, 25u, 0u, 0u, 300u);
+    CHECK(fd.valid && fd.late && fd.first_delay_us == 0u && fd.late_us == 75u);
+
+    // Invalid speed or NaN geometry rejected.
+    fd = strobe_compute_first_delay(0.5f, 36.3f, 26.3f, 25u, 0u, 0u, 0u);
+    CHECK(!fd.valid);
+    fd = strobe_compute_first_delay(50.0f, NAN, 26.3f, 25u, 0u, 0u, 0u);
+    CHECK(!fd.valid);
+    return true;
+}
+
+int main(int argc, char **argv) {
+    static const struct { const char *name; bool (*run)(void); } cases[] = {
+#define TEST(n) { #n, n }
+        TEST(uniform_matches_burst),
+        TEST(validator_limits),
+        TEST(slots_absolute_rounding_no_drift),
+        TEST(slots_skipped_keep_positions),
+        TEST(lut_all_134_present_bins),
+        TEST(pattern_modes_all_five),
+        TEST(stage0_and_stage1_encoding),
+        TEST(v125_f1_late_span_and_edge_cases),
+        TEST(v126_f4_one_pulse_span_limit),
+        TEST(first_delay_geometry),
+#undef TEST
+    };
+    if (argc == 2) {
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            if (strcmp(argv[1], cases[i].name) != 0) continue;
+            test_name = cases[i].name;
+            if (!cases[i].run()) return 1;
+            printf("PASS %s\n", test_name);
+            return 0;
+        }
+    }
+    fprintf(stderr, "Expected one registered test name\n");
+    return 2;
+}

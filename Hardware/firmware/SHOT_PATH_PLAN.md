@@ -1,7 +1,10 @@
 # The detected-shot path: plan
 
-Written 2026-11-20. **A plan only: no firmware has changed.** The owner decided D1–D8 the same
-day (§3a).
+Written 2026-11-20. **Checkpoint 1 (WP0–WP2) image `1.29` (2026-11-30, branch
+`feature/fw-shot-path`) PASSED independent offline software & artifact review
+(0 blocking `V129-F`, 3 non-blocking `V129-N1`–`N3` for Checkpoint 2; NOT
+flashed; zero hardware acceptance; WP3–WP6 remain unimplemented).** The owner
+decided D1–D8 on 2026-11-20 (§3a).
 
 - **Source:** `Github-Personal\Faceplate\Faceplate_Design\FIRMWARE_COMPATIBILITY_HANDOFF.md`
   (2026-11-20), the workbench side's view of what the firmware needs.

@@ -13,6 +13,56 @@ Earlier history is in `git log`. This file starts with the commit after `b467166
 
 ## Not yet committed
 
+- **Firmware image 1.29 (Checkpoint 1: WP0–WP2, branch `feature/fw-shot-path`) PASSED
+  [independent offline closure review](Hardware/firmware/captures/review_2026-11-30_v1.29/INDEPENDENT_REVIEW_v1.29.md)
+  (0 blocking `V129-F`; 3 non-blocking `V129-N1`–`N3` deferred to Checkpoint 2; software &
+  artifact gate only — NOT flashed):** closes both blocking
+  (`V128-F1`–`F2`) and one non-blocking (`V128-N1`) findings from rejected `1.28`
+  ([1.28 report](Hardware/firmware/captures/review_2026-11-30_v1.28/INDEPENDENT_REVIEW_v1.28.md)),
+  retains all prior `1.24`–`1.28` closures on top of reviewed `1.23` (`9f532ef`), with **zero**
+  safety-limit or hardware-control regressions (`STROBE_LIVE_SPAN_MAX_US` locked at `30 ms` until
+  WP5, `GPIO27` untouched, beam duty `<= 25 %` untouched, `src/detect.pio` untouched, retained RAM
+  layout unchanged, `cmd_strobe` stack `288 B`, WP3 unwired).
+  - **WP0:** `stat` / `stat reset` superloop latency telemetry (`"no-yield"` / `"with yield"` /
+    `in_yield`, buckets saturated at `UINT32_MAX`); `detect log` CSV adds `max_read_gap_us`.
+  - **WP1:** `tools/lut_from_controller.py` compiles `weighted020/CONTROLLER.json` into flash-only
+    `src/strobe_lut.[ch]` (`--check` verified); `src/strobe_profile.[ch]` adds `strobe_profile_t`,
+    dry (150 ms) and live (30 ms) validators, 5 C pattern modes (`lut`, `short`, `mixed`, `upstream`,
+    `custom`), fixed-Stage-0 reconciliation + post-slip 150 ms dry-span re-validation for **both**
+    multi-pulse and single-pulse Stage 1 (`V125-F1`, `V126-F4`: `wait=149,980` OK at `150,000 us`,
+    `wait=149,981`/`UINT32_MAX` refused with buffer untouched) + `strobe_encode_stage1_abort()`
+    safe LOW termination, verified on assembled `strobe_burst.pio`; read-only `__attribute__((noinline))`
+    `strobe prof` CLI presets.
+  - **WP2:** `src/detect_shot.[ch]` derives conservative cycle-accurate **1 MHz-sampled HIGH
+    envelope** bounds `[W_min, W_max] = [n, n+2]` (equals physical HIGH for notch-free pulses;
+    authoritative speed comes from ADC5 `detect_shot_refine()`, `V127-F3`) and fall-to-push delay
+    (`< 3 us`, `detect_shot_fall_bounds_from_fifo()`) directly from `src/detect.pio` (`V126-F1`),
+    propagates feasible chronological bounds `e_m = max(a_m, e_{m-1} + W_min)` across merged
+    chatter while rejecting regressing observer endpoints (`V126-F2`), uses **PIO-domain continuous
+    idle confirmation** via `detect.pio`'s `wait 1 pin 0` PC (`DETECT_PIO_IDLE_PC_OFFSET = 1u`,
+    `DETECT_PIO_QUIET_MARGIN_US = 2u`, `detect_shot_pio_is_active()`, `V127-F2`, `V128-F1`) so
+    CPU-visible `0.2 us` LOW notches while the SM is counting HIGH never split one sampled pass
+    into two events (verified on real assembled `detect.pio` across all 75 SM phases at `offset = 0`
+    and relocated `offset = 24`), and keeps 64-bit `detect_shot_refine()` checks + direct bit-15
+    defense; `src/adc_engine.[ch]` checks `s_ring_dma_unsafe || s_mode_busy` **before**
+    `s_bench_capture` and `ADC_MODE_OFF` in `adc_5vin_read()`, makes `adc_capture()` and
+    `adc_capture_triggered()` refuse entry or abort before arming capture DMA when `s_ring_dma_unsafe`
+    is set (`V127-F1`, `V128-F2`), keeping `ADC_5VIN_STALLED` visible so real `power_fsm.c` refuses
+    `STANDBY` immediately and drops a `BENCH_RUNNING` latch after the existing 500 ms debounce
+    (6th 100 ms monitor step, `V128-N1`) while preserving healthy capture's `NOT_SAMPLED` behavior,
+    gives the wrap tracker one writer path (`ring_start` + IRQ-masked `adc_ring_poll_wrap`), makes
+    `adc_armed_snapshot()` strictly read-only on wrap state with IRQs masked only across
+    opening/closing brackets (`V126-F3`, `V127-N1`), enforces the 4-way metadata contract (`V126-N1`)
+    and `s_mode_busy` non-reentrancy (`V126-N2`), and skips the 32 KB `0x8000` poison fill on
+    BURST/IDLE (`V125-N2`).
+  - **Verification (software/host/PIO-sim/Release-object only; zero hardware acceptance):** two
+    fresh Release ARM builds at `SOURCE_DATE_EPOCH=1796088008` (`Dec  1 2026 01:20:08`) match
+    byte for byte (BIN 271468 B `7A35EEFC…A8F70E57`, UF2 543232 B `E523062E…C025F4F`); host x64
+    **388/388** and full Win32 32-bit **388/388**; `scope.py` **44/44**; `pitrac-link` **135/135**
+    on Windows (6 POSIX skips); `lut_from_controller.py --check` exit 0; **77/77** mutations caught
+    in disposable `%TEMP%` copy (`tree_hash.py` `differ: none`)
+    ([closure brief](Hardware/firmware/captures/review_2026-11-30_v1.29/REVIEW_BRIEF_v1.29.md)).
+  - **Images 1.24–1.28 NOT PASSED (`V124-F1`–`F6`, `N1`–`N4`; `V125-F1`–`F3`, `N1`–`N2`; `V126-F1`–`F4`, `N1`–`N2`; `V127-F1`–`F3`, `N1`; `V128-F1`–`F2`, `N1`; never flashed).**
 - **Firmware image 1.23 and matching Pi client passed [independent confirm review](Hardware/firmware/captures/review_2026-11-27_v1.23/INDEPENDENT_REVIEW_v1.23.md)** (protocol 4; the Pi can run any CLI command over the link).
   **V122-F1 closed; not flashed.** Board 5 remains on bought 1.12 in A with r5 in B.
   The software gate is closed; owner-run hardware acceptance starts at §8.11 Step 0.

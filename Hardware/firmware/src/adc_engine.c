@@ -21,7 +21,8 @@
 #define ADC_CLK_HZ        48000000.0f
 #define ADC_MAX_RATE_HZ   ADC_RATE_MAX_HZ   // 500000 (adc_engine.h)
 
-static adc_mode_t s_mode = ADC_MODE_OFF;
+static volatile adc_mode_t s_mode = ADC_MODE_OFF;
+static volatile bool       s_mode_busy = false;
 
 // Default +5V_IN scale correction. NOT 1.0 -- measured 2026-07-30 on the first
 // board: a true 5.200 V input reads back as 4.893 V uncalibrated, a 5.9% low bias.
@@ -72,12 +73,14 @@ static bool       s_overran;
 // ---------------------------------------------------------------------------
 static uint16_t   s_ring[ADC_RING_SAMPLES]
                       __attribute__((aligned(ADC_RING_SAMPLES * 2)));
-static int        s_ring_dma = -1;
-static bool       s_ring_on;
-static uint       s_ring_mask;          // round-robin set currently in the ring
-static uint       s_ring_nch;
-static uint64_t   s_ring_t0_us;         // when the current mode's conversions began
-static uint32_t   s_ring_gen;           // bumped by every ring_start()
+static int               s_ring_dma = -1;
+static volatile bool     s_ring_on;
+static volatile uint     s_ring_mask;     // round-robin set currently in the ring
+static volatile uint     s_ring_nch;
+static uint64_t          s_ring_t0_us;    // when the current mode's conversions began
+static volatile uint32_t s_ring_gen;      // bumped on ring_stop() and ring_start()
+static volatile size_t   s_ring_prev_w;   // last observed write index in this generation
+static volatile bool     s_ring_wrapped;  // true once DMA WRITE_ADDR wrapped in this gen
 
 // Last good +5V_IN reading and when we took it.
 static float      s_5vin_last = 0.0f;
@@ -153,29 +156,48 @@ static bool s_capture_dma_unsafe;
 static bool s_bench_capture;
 
 static void ring_stop(void) {
-    if (s_ring_dma >= 0 && s_ring_on) {
+    const uint32_t irq = save_and_disable_interrupts();
+    const bool was_on = s_ring_on;
+    s_ring_gen = s_ring_gen + 1u;
+    __dmb();
+    s_ring_on = false;
+    restore_interrupts(irq);
+    if (s_ring_dma >= 0 && was_on) {
         dma_stop_t st = dma_stop_safely((uint)s_ring_dma);
         if (!st.completed) s_ring_dma_unsafe = true;
     }
-    s_ring_on = false;
 }
 
 // Start the ring channel. `mask` is the round-robin set already programmed into
 // the ADC; we only record it so the de-interleave knows the channel order.
-static void ring_start(uint mask) {
+// `poison` fills s_ring[] with 0x8000u (bit 15 ERR) before DMA enable; enabled
+// ONLY for ADC_MODE_ARMED (V124-F2/F3 + V125-N2) so BURST and IDLE keep 1.23's
+// zero-fill mode-switch latency. Interrupts stay ENABLED across the 32 KB fill
+// while s_ring_on == false.
+static void ring_start(uint mask, bool poison) {
     if (s_ring_dma < 0 || s_ring_dma_unsafe) return;
 
-    s_ring_gen++;
-    s_ring_mask = mask;
-    s_ring_nch  = mask_popcount(mask);
     // The ring size must divide evenly by the channel count or the phase
     // rotates on wrap. Enforced by only ever using 1, 2 or 4 channels.
-    if (s_ring_nch == 0 || (ADC_RING_SAMPLES % s_ring_nch) != 0) return;
+    const uint nch = mask_popcount(mask);
+    if (nch == 0u || (ADC_RING_SAMPLES % nch) != 0u) return;
+
+    const uint32_t irq0 = save_and_disable_interrupts();
+    s_ring_gen  = s_ring_gen + 1u;
+    __dmb();
+    s_ring_on   = false;
+    s_ring_mask = mask;
+    s_ring_nch  = nch;
+    restore_interrupts(irq0);
 
     // log2(bytes) for the DMA write-address wrap.
     uint bytes = ADC_RING_SAMPLES * sizeof(uint16_t);
     uint ring_bits = 0;
     while ((1u << ring_bits) < bytes) ring_bits++;
+
+    if (poison) {
+        for (size_t i = 0; i < ADC_RING_SAMPLES; i++) s_ring[i] = 0x8000u;
+    }
 
     // A READ/WRITE_ERROR from the previous run must not be read as this one's.
     dma_clear_errors((uint)s_ring_dma);
@@ -189,9 +211,15 @@ static void ring_start(uint mask) {
     dma_channel_set_config(s_ring_dma, &c, false);
     dma_channel_set_read_addr(s_ring_dma, &adc_hw->fifo, false);
     dma_channel_set_write_addr(s_ring_dma, s_ring, false);
-    // ENDLESS: the channel never completes, so it never needs re-arming.
+
+    // Atomically reset wrap tracker, start ENDLESS DMA, and mark ring active.
+    const uint32_t irq1 = save_and_disable_interrupts();
+    s_ring_prev_w  = 0u;
+    s_ring_wrapped = false;
     dma_channel_set_trans_count(s_ring_dma, dma_encode_endless_transfer_count(), true);
+    __dmb();
     s_ring_on = true;
+    restore_interrupts(irq1);
 }
 
 bool adc_ring_running(void) { return s_ring_on; }
@@ -407,6 +435,193 @@ size_t adc_ring_history(uint chan, uint16_t *dst, size_t n) {
     return (lost >= n) ? 0 : (n - lost);
 }
 
+static bool ring_hw_bad(void) {
+    if (s_ring_dma < 0) return true;
+    const uint32_t fcs  = adc_hw->fcs;
+    const uint32_t ctrl = dma_hw->ch[s_ring_dma].ctrl_trig;
+    return (fcs & (ADC_FCS_OVER_BITS | ADC_FCS_UNDER_BITS)) != 0u ||
+           (ctrl & (DMA_CH0_CTRL_TRIG_READ_ERROR_BITS | DMA_CH0_CTRL_TRIG_WRITE_ERROR_BITS)) != 0u;
+}
+
+void adc_ring_poll_wrap(void) {
+    // V126-F3: Single-owner wrap-tracker update; index read + generation-active
+    // check + wrap publication are indivisible against preemption on Core 0.
+    const uint32_t irq = save_and_disable_interrupts();
+    if (s_ring_on && s_ring_dma >= 0 && !s_ring_wrapped) {
+        const uint32_t gen = s_ring_gen;
+        const size_t w = ring_write_index();
+        __dmb();
+        if (s_ring_gen == gen && s_ring_on) {
+            if (w < s_ring_prev_w) s_ring_wrapped = true;
+            s_ring_prev_w = w;
+        }
+    }
+    restore_interrupts(irq);
+}
+
+bool adc_armed_snapshot(size_t need_samples_per_ch, uint16_t *ch5_dst, uint16_t *ch7_dst, size_t cap_per_ch, adc_armed_snap_meta_t *meta) {
+    if (!meta) return false;
+    memset(meta, 0, sizeof(*meta));
+    if (!ch5_dst || cap_per_ch == 0u || need_samples_per_ch == 0u) return false;
+
+    const uint armed_mask = (1u << ADC_CH_DETECT) | (1u << ADC_CH_MIC);
+
+    // V124-F1 + V125-F3 + V126-F3 + V127-N1: Opening IRQ-masked bracket binds
+    // generation, ARMED {5,7} layout, READ-ONLY wrap state, t_guard_start,
+    // w_before, and hw_bad_before atomically. Restores incoming PRIMASK BEFORE
+    // the sample copy loop so the copy executes outside both brackets (when
+    // called on Core 0 with interrupts enabled). Never writes wrap state.
+    const uint32_t   irq_open    = save_and_disable_interrupts();
+    const uint32_t   gen_before  = s_ring_gen;
+    __dmb();
+    const bool       on_before   = s_ring_on;
+    const adc_mode_t mode_before = s_mode;
+    const int        dma_before  = s_ring_dma;
+    const uint       mask_before = s_ring_mask;
+    const uint       nch_before  = s_ring_nch;
+
+    if (!on_before || mode_before != ADC_MODE_ARMED || dma_before < 0 ||
+        nch_before != 2u || mask_before != armed_mask) {
+        restore_interrupts(irq_open);
+        return false;
+    }
+
+    const size_t   prev_w_before  = s_ring_prev_w;
+    const bool     wrapped_before = s_ring_wrapped;
+    const uint64_t t_guard_start  = time_us_64();
+    const size_t   w_before       = ring_write_index();
+    const bool     hw_bad_before  = ring_hw_bad();
+    __dmb();
+    const bool     gen_bad_before = (s_ring_gen != gen_before) || !s_ring_on ||
+                                    (s_mode != ADC_MODE_ARMED) ||
+                                    (s_ring_nch != nch_before) ||
+                                    (s_ring_mask != mask_before);
+    restore_interrupts(irq_open);
+
+    meta->t_snap_us = t_guard_start;
+    if (hw_bad_before || gen_bad_before) {
+        meta->hw_err = true;
+        return false;
+    }
+
+    // Ascending round-robin order over armed_mask = {ADC_CH_DETECT, ADC_CH_MIC}.
+    const size_t slot5 = (ADC_CH_DETECT < ADC_CH_MIC) ? 0u : 1u;
+    const size_t slot7 = (ADC_CH_DETECT < ADC_CH_MIC) ? 1u : 0u;
+
+    // V125-N1: Preserve the caller's original request count BEFORE clamping so
+    // meta->truncated reports every shortening on successful copies.
+    const size_t req_pairs    = need_samples_per_ch;
+    const size_t step         = (size_t)nch_before;           // 2
+    const size_t depth        = ADC_RING_SAMPLES / step;      // 8192 samples/ch
+    const size_t max_pairs    = depth - 3u;                   // reserve 2 newest pairs + odd align
+    const size_t clamped_need = (req_pairs > max_pairs) ? max_pairs : req_pairs;
+    const size_t mask         = ADC_RING_SAMPLES - 1u;
+
+    // V124-F2 + V126-F3: Infer wrap locally (READ-ONLY) from the owner's wrap
+    // state plus DMA WRITE_ADDR motion since the last poll in this generation.
+    const bool wrapped = wrapped_before || (w_before < prev_w_before);
+
+    if (!wrapped && w_before < 4u) {
+        meta->truncated = true;
+        return false;
+    }
+
+    const size_t pair_base = wrapped
+                           ? (((w_before + ADC_RING_SAMPLES - 4u) & ~(size_t)1u) & mask)
+                           : ((w_before - 4u) & ~(size_t)1u);
+    const size_t head_skip = (w_before - pair_base) & mask;   // 4 or 5 raw slots behind w_before
+
+    size_t avail_pairs = wrapped ? max_pairs : ((pair_base / 2u) + 1u);
+    if (avail_pairs > max_pairs) avail_pairs = max_pairs;
+    const size_t usable_pairs = (avail_pairs < clamped_need) ? avail_pairs : clamped_need;
+
+    const uint8_t decim = (usable_pairs > cap_per_ch) ? 2u : 1u;
+    size_t out_n = usable_pairs / decim;
+    if (out_n > cap_per_ch) out_n = cap_per_ch;
+    if (out_n == 0u) {
+        meta->truncated = true;
+        return false;
+    }
+    const bool truncated = (out_n * (size_t)decim) < req_pairs;
+
+    __dmb();
+    size_t i5 = (pair_base + slot5) & mask;
+    size_t i7 = ch7_dst ? ((pair_base + slot7) & mask) : 0u;
+
+    // V124-F3: Inspect bit 15 (ADC conversion-error / unwritten-slot poison) on
+    // every copied sample of every requested channel, including both halves of
+    // every 2x box-filtered pair. Runs with interrupts ENABLED.
+    bool conv_err = false;
+    if (decim == 1u) {
+        for (size_t k = 0; k < out_n; k++) {
+            const uint16_t r5 = s_ring[i5];
+            if (r5 & 0x8000u) conv_err = true;
+            ch5_dst[k] = r5 & 0x0FFFu;
+            i5 = (i5 + ADC_RING_SAMPLES - step) & mask;
+            if (ch7_dst) {
+                const uint16_t r7 = s_ring[i7];
+                if (r7 & 0x8000u) conv_err = true;
+                ch7_dst[k] = r7 & 0x0FFFu;
+                i7 = (i7 + ADC_RING_SAMPLES - step) & mask;
+            }
+        }
+    } else {
+        for (size_t k = 0; k < out_n; k++) {
+            const uint16_t a5 = s_ring[i5];
+            i5 = (i5 + ADC_RING_SAMPLES - step) & mask;
+            const uint16_t b5 = s_ring[i5];
+            i5 = (i5 + ADC_RING_SAMPLES - step) & mask;
+            if ((a5 | b5) & 0x8000u) conv_err = true;
+            ch5_dst[k] = (uint16_t)(((uint32_t)(a5 & 0x0FFFu) + (uint32_t)(b5 & 0x0FFFu)) / 2u);
+            if (ch7_dst) {
+                const uint16_t a7 = s_ring[i7];
+                i7 = (i7 + ADC_RING_SAMPLES - step) & mask;
+                const uint16_t b7 = s_ring[i7];
+                i7 = (i7 + ADC_RING_SAMPLES - step) & mask;
+                if ((a7 | b7) & 0x8000u) conv_err = true;
+                ch7_dst[k] = (uint16_t)(((uint32_t)(a7 & 0x0FFFu) + (uint32_t)(b7 & 0x0FFFu)) / 2u);
+            }
+        }
+    }
+
+    __dmb();
+    // V124-F1 + V125-F3 + V126-F3: Short IRQ-masked closing bracket verifies
+    // w_after, t_guard_end, HW error flags, and same ARMED generation without
+    // writing to the wrap tracker.
+    const uint32_t irq_close    = save_and_disable_interrupts();
+    const size_t   w_after      = ring_write_index();
+    const uint64_t t_guard_end  = time_us_64();
+    __dmb();
+    const bool     hw_bad_after = ring_hw_bad() || (s_ring_gen != gen_before) ||
+                                  !s_ring_on || (s_mode != ADC_MODE_ARMED) ||
+                                  (s_ring_nch != nch_before) || (s_ring_mask != mask_before);
+    restore_interrupts(irq_close);
+
+    const size_t   advanced   = (w_after - w_before) & mask;
+    const size_t   reached    = head_skip + (out_n * (size_t)decim - 1u) * step;
+    const bool     clock_bad  = (t_guard_end < t_guard_start);
+    const uint64_t elapsed_us = clock_bad ? UINT64_MAX : (t_guard_end - t_guard_start);
+    const bool     lapped     = clock_bad || (elapsed_us >= ADC_ARMED_LAP_GUARD_US) ||
+                                ((advanced != 0u) && (reached + advanced > ADC_RING_SAMPLES));
+
+    meta->decim    = decim;
+    meta->rate_hz  = (ADC_MAX_RATE_HZ / (uint32_t)step) / decim;
+    meta->lapped   = lapped;
+    meta->hw_err   = hw_bad_after;
+    meta->conv_err = conv_err;
+
+    // V126-N1: On integrity failure, valid_samples == 0 and truncated == false
+    // so callers distinguish integrity failures cleanly from shortened copies.
+    if (hw_bad_after || conv_err) {
+        meta->valid_samples = 0u;
+        meta->truncated     = false;
+        return false;
+    }
+    meta->valid_samples = out_n;
+    meta->truncated     = truncated;
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 
 void adc_engine_init(void) {
@@ -435,15 +650,28 @@ void adc_engine_init(void) {
     ring_stop();
     adc_quiesce();
     s_mode = ADC_MODE_OFF;
+    s_mode_busy = false;
 }
 
 void adc_engine_set_mode(adc_mode_t m) {
-    if (m == s_mode) return;
+    // V126-N2: Enforce single-writer non-reentrancy under IRQ mask so a nested
+    // call cannot interleave ADC round-robin registers with an active switch.
+    const uint32_t irq_enter = save_and_disable_interrupts();
+    if (s_mode_busy || m == s_mode) {
+        restore_interrupts(irq_enter);
+        return;
+    }
+    s_mode_busy = true;
+    s_mode = ADC_MODE_OFF;
+    __dmb();
+    restore_interrupts(irq_enter);
+
     ring_stop();
     adc_quiesce();
 
-    uint mask;
-    uint32_t rate;
+    adc_mode_t final_mode = ADC_MODE_OFF;
+    uint mask = 0u;
+    uint32_t rate = 0u;
     switch (m) {
         case ADC_MODE_IDLE:
             mask = (1u << ADC_CH_5VIN) | (1u << ADC_CH_TIA) |
@@ -459,8 +687,7 @@ void adc_engine_set_mode(adc_mode_t m) {
             rate = ADC_MAX_RATE_HZ;   // 500 ksps
             break;
         default:
-            s_mode = ADC_MODE_OFF;
-            return;
+            goto done;
     }
 
     // Start the sequence on a known channel so the interleave phase is defined.
@@ -470,8 +697,7 @@ void adc_engine_set_mode(adc_mode_t m) {
     // it ever refused, the ADC stays off rather than run at a stale divider.
     if (!set_rate(rate, NULL)) {
         adc_set_round_robin(0);
-        s_mode = ADC_MODE_OFF;
-        return;
+        goto done;
     }
     // dreq_en=true and threshold 1 so the DMA ring is fed. err_in_fifo=true: a
     // sample flagged with the error bit tells us the FIFO overran, which we
@@ -481,12 +707,25 @@ void adc_engine_set_mode(adc_mode_t m) {
     fifo_clear_sticky();
 
     // Ring BEFORE adc_run(), so the first conversion is captured and the
-    // channel phase in the buffer matches the round-robin start.
-    ring_start(mask);
-    adc_run(true);
-    s_ring_t0_us = time_us_64();
+    // channel phase in the buffer matches the round-robin start. Poison only
+    // ARMED (V125-N2) so BURST and IDLE keep 1.23 switch latency.
+    // Publish `final_mode = m` even if ring_start() refused an unsafe DMA
+    // channel (V127-F1), so the failed ring stays distinguishable from a
+    // deliberate ADC_MODE_OFF while adc_run() is skipped when !s_ring_on.
+    ring_start(mask, m == ADC_MODE_ARMED);
+    if (s_ring_on) {
+        adc_run(true);
+        s_ring_t0_us = time_us_64();
+    }
+    final_mode = m;
 
-    s_mode = m;
+done:
+    ;
+    const uint32_t irq_exit = save_and_disable_interrupts();
+    __dmb();
+    s_mode = final_mode;
+    s_mode_busy = false;
+    restore_interrupts(irq_exit);
 }
 
 adc_mode_t adc_engine_mode(void) { return s_mode; }
@@ -698,11 +937,18 @@ static void v5in_record(float v) {
 adc_5vin_status_t adc_5vin_read(float *volts) {
     if (volts) *volts = s_5vin_last;          // the last good value, for display
 
-    // A bench capture owns the ADC: deliberately not sampling ch1.
+    // V127-F1 + V128-F2: Once a ring DMA stop fails to complete, the channel is
+    // permanently unsafe (and s_mode_busy temporarily parks s_mode at OFF
+    // during a mode transition). Never mask an unsafe ring DMA behind
+    // s_bench_capture or fall back to synchronous direct conversions: fail
+    // closed as STALLED so the power FSM treats the supply as unreadable.
+    if (s_ring_dma_unsafe || s_mode_busy) return ADC_5VIN_STALLED;
+
+    // A healthy bench capture owns the ADC: deliberately not sampling ch1.
     if (s_bench_capture) return ADC_5VIN_NOT_SAMPLED;
 
-    // No ring at all (boot, or between modes): a blocking read is fresh by
-    // construction -- it commands its own conversions.
+    // No ring at all (deliberate boot / ADC_MODE_OFF with healthy DMA): a
+    // blocking read is fresh by construction -- it commands its own conversions.
     // A conversion error in any of its samples (the sticky CS.ERR_STICKY, cleared
     // first: write-1-to-clear, START_ONCE masked so nothing is started) voids it.
     if (s_mode == ADC_MODE_OFF) {
@@ -790,7 +1036,7 @@ size_t adc_capture(uint chan_mask, size_t n_samples, uint32_t rate_hz) {
     if (chan_mask == 0) return 0;
     if (n_samples == 0) return 0;
     if (n_samples > ADC_CAPTURE_MAX_SAMPLES) n_samples = ADC_CAPTURE_MAX_SAMPLES;
-    if (s_dma_chan < 0 || s_capture_dma_unsafe) return 0;
+    if (s_dma_chan < 0 || s_capture_dma_unsafe || s_ring_dma_unsafe) return 0;
 
     // Round down to a whole number of round-robin cycles so the caller never
     // gets a partial interleave group at the end. Checked BEFORE the ring is
@@ -803,8 +1049,13 @@ size_t adc_capture(uint chan_mask, size_t n_samples, uint32_t rate_hz) {
 
     // Bench command: deliberately disruptive. It takes the ADC for itself, so
     // the ring stops and is restarted by the set_mode(IDLE) at the end. While
-    // it owns the ADC, 5V_IN is NOT_SAMPLED, not STALLED (adc_5vin_read).
+    // a HEALTHY capture owns the ADC, 5V_IN is NOT_SAMPLED, not STALLED; if the
+    // ring stop fails (s_ring_dma_unsafe), refuse capture immediately (V128-F2).
     ring_stop();
+    if (s_ring_dma_unsafe) {
+        adc_quiesce();
+        return 0;
+    }
     s_bench_capture = true;
 
     adc_quiesce();
@@ -874,13 +1125,9 @@ size_t adc_capture(uint chan_mask, size_t n_samples, uint32_t rate_hz) {
 // the DMA continuously rather than starting it when the signal gets loud.
 // ---------------------------------------------------------------------------
 
-adc_trig_result_t adc_capture_triggered(uint chan, size_t n_samples,
-                                        uint32_t rate_hz, uint16_t threshold,
-                                        float pre_frac, uint32_t timeout_ms,
-                                        adc_wait_poll_fn poll,
-                                        uint16_t *out_base, size_t *out_trig) {
+adc_trig_result_t adc_capture_triggered(uint chan, size_t n_samples, uint32_t rate_hz, uint16_t threshold, float pre_frac, uint32_t timeout_ms, adc_wait_poll_fn poll, uint16_t *out_base, size_t *out_trig) {
     if (chan > 7 || !((ADC_VALID_MASK >> chan) & 1u)) return ADC_TRIG_ERROR;
-    if (s_dma_chan < 0 || s_capture_dma_unsafe) return ADC_TRIG_ERROR;
+    if (s_dma_chan < 0 || s_capture_dma_unsafe || s_ring_dma_unsafe) return ADC_TRIG_ERROR;
     if (n_samples == 0 || n_samples > ADC_CAPTURE_MAX_SAMPLES)
         n_samples = ADC_CAPTURE_MAX_SAMPLES;
     if (pre_frac < 0.0f) pre_frac = 0.0f;
@@ -898,8 +1145,14 @@ adc_trig_result_t adc_capture_triggered(uint chan, size_t n_samples,
     if (out_base) *out_base = base;
 
     // Up to timeout_ms with the ADC taken -- and poll() services the power FSM
-    // meanwhile -- so 5V_IN must read NOT_SAMPLED, not STALLED (adc_5vin_read).
+    // meanwhile -- so 5V_IN reads NOT_SAMPLED during a HEALTHY capture. If the
+    // required ring stop failed (either during baseline or here), refuse to
+    // enter capture so the unsafe ring DMA stays visible as STALLED (V128-F2).
     ring_stop();
+    if (s_ring_dma_unsafe) {
+        adc_quiesce();
+        return ADC_TRIG_ERROR;
+    }
     s_bench_capture = true;
     adc_quiesce();
     adc_select_input(chan);

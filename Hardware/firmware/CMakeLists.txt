@@ -57,11 +57,14 @@ add_executable(pitrac
     src/service.c
     src/shot.c
     src/detect.c
+    src/detect_shot.c
     src/cal.c
     src/cal_math.c
     src/config_store.c
     src/telemetry.c
     src/strobe_plan.c
+    src/strobe_lut.c
+    src/strobe_profile.c
     src/strobe_live.c
     src/strobe.c
     src/cam_plan.c
@@ -211,11 +214,32 @@ target_link_libraries(pitrac
 # 1.22 failed confirm review (V122-F1): a counted stop was lost on a retry wait I/O error.
 # 1.23 (2026-11-27): MCU minor only; the Pi attempts the original ticket's abort
 # after a zero-byte failed retry when it observes a pending stop.
+# 1.24 (2026-11-30): Checkpoint 1 (SHOT_PATH_PLAN.md WP0 + WP1 + WP2); failed
+# independent review (V124-F1..F6, N1..N4) and never left this PC.
+# 1.25 (2026-11-30): Checkpoint 1 confirm candidate closing V124-F1..F6 and
+# N1..N4; failed confirm review (V125-F1..F3, N1..N2) and never left this PC.
+# 1.26 (2026-11-30): Checkpoint 1 confirm candidate closing V125-F1..F3 and
+# N1..N2 plus self-audit edge cases; failed confirm review (V126-F1..F4,
+# N1..N2) and never left this PC.
+# 1.27 (2026-11-30): Checkpoint 1 closure candidate closing V126-F1..F4 and
+# N1..N2; failed closure review (V127-F1..F3, N1) and never left this PC.
+# 1.28 (2026-11-30): Checkpoint 1 closure candidate closing V127-F1..F3 and N1;
+# failed closure review (V128-F1..F2, N1) and never left this PC.
+# 1.29 (2026-11-30): Checkpoint 1 closure candidate closing V128-F1..F2 and N1:
+# detect_shot_poll uses PIO-domain continuous idle confirmation via detect.pio's
+# `wait 1 pin 0` PC (offset 1, DETECT_PIO_QUIET_MARGIN_US = 2 us) instead of raw
+# GPIO46 pin samples so CPU-visible sub-1 us LOW notches during an active PIO
+# HIGH envelope never split one pass into two events (F1); adc_5vin_read checks
+# s_ring_dma_unsafe || s_mode_busy before s_bench_capture and adc_capture /
+# adc_capture_triggered refuse entry or abort before arming capture DMA when the
+# ring DMA stop fails, preserving STALLED visibility and the 500 ms power-FSM
+# running debounce (F2, N1). Link protocol 4 and STROBE_LIVE_SPAN_MAX_US (30 ms),
+# unchanged.
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 23)
+set(PITRAC_FW_VERSION_MINOR 29)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # Try before you buy (fw_update.h): the boot ROM runs this image only on a
