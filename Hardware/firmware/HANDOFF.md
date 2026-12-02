@@ -184,7 +184,7 @@ $env:PATH = "$env:USERPROFILE\.pico-sdk\ninja\v1.13.2;$env:USERPROFILE\.pico-sdk
 arm-none-eabi-size build\pitrac.elf
 ```
 
-**Host tests** (native, MSVC, separate `tests/build`; 388 cases as of 2026-11-30, image 1.29). Run
+**Host tests** (native, MSVC, separate `tests/build`; 454 cases as of 2026-12-01, image 1.44). Run
 them after any change to `power_fsm.c`, `strobe_plan.c`, `strobe_profile.c`, `strobe_lut.c`,
 `strobe_live.c`, `service.c`, `detect_shot.c`,
 `telemetry.c`, `config_store.c`, `cal_math.c`, `adc_ring_math.h`, `fw_update.c`, `link_frame.c`,
@@ -246,6 +246,46 @@ box. Don't rebuild a handed-over image just to check it: a doc-only change needs
 the boot ROM compares it between the two A/B partitions. **Bump the minor for every image that
 leaves this PC.** An image no newer than the running one still installs, but buying it erases
 the other partition's image whenever the old one would otherwise win the next normal boot: always for an older version, and for an equal one when the old image is in A (equal versions boot A). Then there is no fallback.
+**1.46 Checkpoint 2 (WP3 dry + WP4 + WP6-dry Protocol 5; Round 17, 2026-12-01, branch `feature/fw-shot-path`, DRY ONLY — PASSED independent offline confirm review; 0 blocking, 0 non-blocking; NOT FLASHED, zero hardware acceptance):**
+Closes all Round 16 findings (`V145-F1`–`F3`, 0 non-blocking) from **NOT PASSED `1.45`** (no firmware C defect identified in `1.43`–`1.45` reviews; no firmware C changes in `1.44`–`1.46`; prior **NOT PASSED `1.30`–`1.45`**; live `WP5` is NOT assigned to `1.30`–`1.46` — next minor `1.47+` in Checkpoint 3): address-keyed executable bodies & `SymbolTable` disambiguating colliding file-local C names in both TU orders (`V145-F1`), iterative multi-hop veneer chain resolution with cycle detection (`V145-F2`), and strict allowlist-based `_prove_stack_slot0_store()` rejecting `stl`/`stlex`/`strex`/partial-width/SP-alias writes (`V145-F3`) in `stack_bound_v146.py` (`ANALYZER_VERSION = "v1.46"`, independently cross-checked on the shipping ELF: `682` operational nodes; `2,220 B` FG + `400 B` ordinary `0x80` IRQ = `2,620 B / 4,096 B`, `1,476 B` margin).
+Release `Dec  2 2026 00:00:00` (`SOURCE_DATE_EPOCH=1796169600`), BIN `301,508 B` `8B5F5F3E…E449E2B`,
+UF2 `603,136 B` `27275C38…6401D0F`, ELF `2,373,500 B` `9F678951…8736718` (all 3 byte-exact). Host x64
+454/454, Win32 454/454, `scope.py` 45/45 (0 skips), `pitrac-link` 138/138 on Windows (6 POSIX
+skips, 0 warnings/unraisables), 173/173 mutations.
+[PASS report](captures/review_2026-11-30_v1.46/INDEPENDENT_REVIEW_v1.46.md), [review brief](captures/review_2026-11-30_v1.46/REVIEW_BRIEF_v1.46.md).
+**Software & artifact gate cleared (DRY ONLY); never load rejected 1.24–1.28 or 1.30–1.45.**
+**1.45 Checkpoint 2 Round 16 (NOT PASSED: `V145-F1`–`F3`, 0 non-blocking; no firmware C defect identified; DRY ONLY; NOT FLASHED):**
+Superseded by `1.46`. [1.45 report](captures/review_2026-11-30_v1.45/INDEPENDENT_REVIEW_v1.45.md).
+**1.44 Checkpoint 2 Round 15 (NOT PASSED: `V144-F1`–`F2`, `N1`–`N2`; no firmware C defect identified; DRY ONLY; NOT FLASHED):**
+Superseded by `1.45`/`1.46`. [1.44 report](captures/review_2026-11-30_v1.44/INDEPENDENT_REVIEW_v1.44.md).
+**1.43 Checkpoint 2 Round 14 (NOT PASSED: `V143-F1`–`F2`, `N1`–`N3`; no firmware C defect identified; DRY ONLY; NOT FLASHED):**
+Superseded by `1.44`/`1.45`. [1.43 report](captures/review_2026-11-30_v1.43/INDEPENDENT_REVIEW_v1.43.md).
+**1.42 Checkpoint 2 Round 13 (NOT PASSED: `V142-F1`–`F3`, `N1`; DRY ONLY; NOT FLASHED):**
+Superseded by `1.43`/`1.44`. [1.42 report](captures/review_2026-11-30_v1.42/INDEPENDENT_REVIEW_v1.42.md).
+**1.41 Checkpoint 2 Round 12 (NOT PASSED: `V141-F1`–`F5`, `N1`–`N2`; DRY ONLY; NOT FLASHED):**
+Superseded by `1.42`/`1.43`. [1.41 report](captures/review_2026-11-30_v1.41/INDEPENDENT_REVIEW_v1.41.md).
+**1.40 Checkpoint 2 Round 11 (NOT PASSED: `V140-F1`–`F4`, `N1`–`N2`; DRY ONLY; NOT FLASHED):**
+Superseded by `1.41`/`1.42`. [1.40 report](captures/review_2026-11-30_v1.40/INDEPENDENT_REVIEW_v1.40.md).
+**1.39 Checkpoint 2 Round 10 (NOT PASSED: `V139-F1`–`F3`, `N1`; DRY ONLY; NOT FLASHED):**
+Superseded by `1.40`/`1.41`. [1.39 report](captures/review_2026-11-30_v1.39/INDEPENDENT_REVIEW_v1.39.md).
+**1.38 Checkpoint 2 Round 9 (NOT PASSED: `V138-F1`–`F3`, 0 non-blocking; DRY ONLY; NOT FLASHED):**
+Superseded by `1.39`/`1.40`. [1.38 report](captures/review_2026-11-30_v1.38/INDEPENDENT_REVIEW_v1.38.md).
+**1.37 Checkpoint 2 Round 8 (NOT PASSED: `V137-F1`–`F4`, `N1`; DRY ONLY; NOT FLASHED):**
+Superseded by `1.38`/`1.39`. [1.37 report](captures/review_2026-11-30_v1.37/INDEPENDENT_REVIEW_v1.37.md).
+**1.36 Checkpoint 2 Round 7 (NOT PASSED: `V136-F1`–`F4`, `N1`–`N2`; DRY ONLY; NOT FLASHED):**
+Superseded by `1.37`/`1.38`. [1.36 report](captures/review_2026-11-30_v1.36/INDEPENDENT_REVIEW_v1.36.md).
+**1.35 Checkpoint 2 Round 6 (NOT PASSED: `V135-F1`–`F4`, `N1`–`N2`; DRY ONLY; NOT FLASHED):**
+Superseded by `1.36`/`1.37`. [1.35 report](captures/review_2026-11-30_v1.35/INDEPENDENT_REVIEW_v1.35.md).
+**1.34 Checkpoint 2 Round 5 (NOT PASSED: `V134-F1`–`F5`, `N1`–`N3`; DRY ONLY; NOT FLASHED):**
+Superseded by `1.35`/`1.36`. [1.34 report](captures/review_2026-11-30_v1.34/INDEPENDENT_REVIEW_v1.34.md).
+**1.33 Checkpoint 2 Round 4 (NOT PASSED: `V133-F1`–`F6`, `N1`–`N4`; DRY ONLY; NOT FLASHED):**
+Superseded by `1.34`/`1.35`. [1.33 report](captures/review_2026-11-30_v1.33/INDEPENDENT_REVIEW_v1.33.md).
+**1.32 Checkpoint 2 Round 3 (NOT PASSED: `V132-F1`–`F7`, `N1`–`N4`; DRY ONLY; NOT FLASHED):**
+Superseded by `1.33`/`1.34`. [1.32 report](captures/review_2026-11-30_v1.32/INDEPENDENT_REVIEW_v1.32.md).
+**1.31 Checkpoint 2 Round 2 (NOT PASSED: `V131-F1`–`F9`, `N1`–`N5`; DRY ONLY; NOT FLASHED):**
+Superseded by `1.32`/`1.33`. [1.31 report](captures/review_2026-11-30_v1.31/INDEPENDENT_REVIEW_v1.31.md).
+**1.30 Checkpoint 2 Round 1 (NOT PASSED: `V130-F1`–`F6`, `N1`–`N3`; DRY ONLY; NOT FLASHED):**
+Superseded by `1.31`/`1.32`/`1.33`. [1.30 brief](captures/review_2026-11-30_v1.30/REVIEW_BRIEF_v1.30.md).
 **1.29 independent offline closure review PASS (2026-11-30, branch `feature/fw-shot-path`,
 software & artifact gate only — NOT flashed):**
 [PASS report](captures/review_2026-11-30_v1.29/INDEPENDENT_REVIEW_v1.29.md) (0 blocking

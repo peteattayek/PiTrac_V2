@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- Copyright (C) 2026 PiTrac contributors -->
+
 # PiTrac V2 — Hardware
 
 KiCad design and RP2354 firmware for the PiTrac launch monitor controller board:

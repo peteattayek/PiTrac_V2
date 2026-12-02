@@ -81,6 +81,50 @@ static uint64_t          s_ring_t0_us;    // when the current mode's conversions
 static volatile uint32_t s_ring_gen;      // bumped on ring_stop() and ring_start()
 static volatile size_t   s_ring_prev_w;   // last observed write index in this generation
 static volatile bool     s_ring_wrapped;  // true once DMA WRITE_ADDR wrapped in this gen
+// V132-F3 + V133-F3 + V134-F2 + V134-F3 + V135-F2: Exact continuous-time
+// 500 ksps bucketed phase-envelope over a bounded 35 ms sliding history window.
+//
+// In continuous time T (us), an ideal 500 ksps converter (2 us/conversion) has
+// cumulative conversion count C(T) with phase p(T) = 2 * C(T) - T (in integer
+// us = half-conversions). Because RP2354B clk_adc (48 MHz) and timer0 (1 MHz)
+// share the same 12 MHz XOSC, an ideal clock keeps p(T) inside a 2 us band with
+// zero accumulated floor-rounding error across odd or even poll intervals.
+//
+// Each IRQ-masked bracket reading (t_a, w1, fifo_lvl, w2, t_b) satisfies
+// t_a <= T_a <= T_w1 <= T_fifo <= T_w2 <= T_b < t_b + 1, with hardware FIFO
+// identity (no overflow):
+//   C(T_b) >= c_lo = max(W1 + fifo_lvl, W2)
+//   C(T_a) <= c_hi = min(W2 + fifo_lvl, W1 + 8)
+// giving sound phase bounds p_lo = 2*c_lo - t_b - 1 and p_hi = 2*c_hi - t_a.
+//
+// V135-F2: NO observation is ever dropped. Observations within ADC_CAD_HIST_STEP_US
+// (1000 us) of the newest bucket's t_first_a merge their exact phase extrema
+// (p_lo_max, p_hi_min, p_lo_min, p_hi_max) and t_last_b into that bucket; later
+// observations open a new bucket (failing closed if all ADC_CAD_HIST_LEN buckets
+// are still un-evictable). A bucket B[0] is evicted ONLY when its successor B[1]
+// has ALSO finished strictly before the 35 ms window (t_now - B[1].t_last_b >
+// ADC_ARMED_HISTORY_FLUSH_US), so the boundary anchor straddling t_now - 35 ms
+// is ALWAYS preserved until a newer observation proves the preceding span ended
+// strictly before the window.
+#define ADC_ARMED_CADENCE_MAX_DEFICIT_SAMPLES 16u
+#define ADC_ARMED_CADENCE_MAX_PHASE_US        (ADC_ARMED_CADENCE_MAX_DEFICIT_SAMPLES * 2u)
+#define ADC_ARMED_HISTORY_FLUSH_US            35000u
+#define ADC_CAD_HIST_LEN                      48u
+#define ADC_CAD_HIST_STEP_US                  1000u
+typedef struct {
+    uint64_t t_first_a;
+    uint64_t t_last_b;
+    int64_t  p_lo_max;
+    int64_t  p_hi_min;
+    int64_t  p_lo_min;
+    int64_t  p_hi_max;
+} adc_cad_entry_t;
+static adc_cad_entry_t   s_ring_cad_hist[ADC_CAD_HIST_LEN];
+static volatile size_t   s_ring_cad_head;
+static volatile size_t   s_ring_cad_count;
+static volatile uint64_t s_ring_total_samples;
+static volatile uint64_t s_ring_last_poll_us;
+static volatile bool     s_ring_cadence_bad;
 
 // Last good +5V_IN reading and when we took it.
 static float      s_5vin_last = 0.0f;
@@ -155,6 +199,22 @@ static bool s_capture_dma_unsafe;
 // capture can last 30 s with the power FSM serviced through its poll callback.
 static bool s_bench_capture;
 
+// The shot sequencer owns the ADC (V130-F3): disruptive bench operations are
+// refused until shot returns to SHOT_IDLE so ring DMA and capture DMA never overlap.
+static volatile bool s_shot_adc_owned;
+
+void adc_engine_set_shot_owned(bool owned) {
+    s_shot_adc_owned = owned;
+}
+
+bool adc_engine_shot_owned(void) {
+    return s_shot_adc_owned;
+}
+
+bool adc_engine_bench_capture_active(void) {
+    return s_bench_capture;
+}
+
 static void ring_stop(void) {
     const uint32_t irq = save_and_disable_interrupts();
     const bool was_on = s_ring_on;
@@ -175,7 +235,7 @@ static void ring_stop(void) {
 // zero-fill mode-switch latency. Interrupts stay ENABLED across the 32 KB fill
 // while s_ring_on == false.
 static void ring_start(uint mask, bool poison) {
-    if (s_ring_dma < 0 || s_ring_dma_unsafe) return;
+    if (s_ring_dma < 0 || s_ring_dma_unsafe || s_capture_dma_unsafe) return;
 
     // The ring size must divide evenly by the channel count or the phase
     // rotates on wrap. Enforced by only ever using 1, 2 or 4 channels.
@@ -212,17 +272,24 @@ static void ring_start(uint mask, bool poison) {
     dma_channel_set_read_addr(s_ring_dma, &adc_hw->fifo, false);
     dma_channel_set_write_addr(s_ring_dma, s_ring, false);
 
-    // Atomically reset wrap tracker, start ENDLESS DMA, and mark ring active.
+    // Atomically reset wrap & cadence trackers, start ENDLESS DMA, and mark ring active.
     const uint32_t irq1 = save_and_disable_interrupts();
-    s_ring_prev_w  = 0u;
-    s_ring_wrapped = false;
+    s_ring_prev_w        = 0u;
+    s_ring_wrapped       = false;
+    s_ring_total_samples = 0u;
+    s_ring_last_poll_us  = 0u;
+    s_ring_cad_head      = 0u;
+    s_ring_cad_count     = 0u;
+    s_ring_cadence_bad   = false;
     dma_channel_set_trans_count(s_ring_dma, dma_encode_endless_transfer_count(), true);
     __dmb();
     s_ring_on = true;
     restore_interrupts(irq1);
 }
 
-bool adc_ring_running(void) { return s_ring_on; }
+bool adc_ring_running(void) {
+    return s_ring_on;
+}
 
 // The FIFO's sticky flags, OVER and UNDER, are write-1-to-clear; every other FCS
 // field is RW or read-only. Writing the register back with those two bits set
@@ -443,17 +510,116 @@ static bool ring_hw_bad(void) {
            (ctrl & (DMA_CH0_CTRL_TRIG_READ_ERROR_BITS | DMA_CH0_CTRL_TRIG_WRITE_ERROR_BITS)) != 0u;
 }
 
+static void ring_cad_seed(uint64_t t_a, uint64_t t_b, uint64_t c_lo, uint64_t c_hi) {
+    const int64_t p_lo = 2 * (int64_t)c_lo - (int64_t)t_b - 1;
+    const int64_t p_hi = 2 * (int64_t)c_hi - (int64_t)t_a;
+    s_ring_cad_head              = 0u;
+    s_ring_cad_count             = 1u;
+    s_ring_cad_hist[0].t_first_a = t_a;
+    s_ring_cad_hist[0].t_last_b  = t_b;
+    s_ring_cad_hist[0].p_lo_max  = p_lo;
+    s_ring_cad_hist[0].p_hi_min  = p_hi;
+    s_ring_cad_hist[0].p_lo_min  = p_lo;
+    s_ring_cad_hist[0].p_hi_max  = p_hi;
+}
+
 void adc_ring_poll_wrap(void) {
-    // V126-F3: Single-owner wrap-tracker update; index read + generation-active
-    // check + wrap publication are indivisible against preemption on Core 0.
+    // V126-F3 + V132-F3 + V133-F3 + V134-F2 + V134-F3 + V135-F2: Single-owner
+    // wrap & exact continuous-time bucketed phase-envelope update over a
+    // bounded 35 ms sliding history window. Never drops observations and always
+    // preserves the preceding boundary anchor straddling t_now - 35 ms.
     const uint32_t irq = save_and_disable_interrupts();
-    if (s_ring_on && s_ring_dma >= 0 && !s_ring_wrapped) {
-        const uint32_t gen = s_ring_gen;
-        const size_t w = ring_write_index();
+    if (s_ring_on && s_ring_dma >= 0) {
+        const uint32_t gen      = s_ring_gen;
+        const uint64_t t_before = time_us_64();
+        const size_t   w1       = ring_write_index();
+        const uint32_t fifo_lvl = (adc_hw->fcs & ADC_FCS_LEVEL_BITS) >> ADC_FCS_LEVEL_LSB;
+        const size_t   w2       = ring_write_index();
+        const uint64_t t_after  = time_us_64();
         __dmb();
         if (s_ring_gen == gen && s_ring_on) {
-            if (w < s_ring_prev_w) s_ring_wrapped = true;
-            s_ring_prev_w = w;
+            const size_t d1 = (w1 - s_ring_prev_w) & (ADC_RING_SAMPLES - 1u);
+            const size_t d2 = (w2 - w1)            & (ADC_RING_SAMPLES - 1u);
+            if (w1 < s_ring_prev_w || w2 < w1) s_ring_wrapped = true;
+            s_ring_prev_w = w2;
+            const uint64_t total_at_w1 = s_ring_total_samples + (uint64_t)d1;
+            const uint64_t total_at_w2 = total_at_w1 + (uint64_t)d2;
+            s_ring_total_samples       = total_at_w2;
+
+            if (t_after < t_before) {
+                s_ring_cadence_bad = true;
+            }
+            if (s_ring_last_poll_us != 0u &&
+                (t_after < s_ring_last_poll_us ||
+                 (t_after - s_ring_last_poll_us) >= ADC_ARMED_LAP_GUARD_US)) {
+                s_ring_cadence_bad = true;
+            }
+            s_ring_last_poll_us = t_after;
+
+            if (s_ring_cad_count > 0u && t_after >= t_before) {
+                // V135-F2: Evict the oldest bucket ONLY when its successor has
+                // ALSO completed strictly before the 35 ms window, preserving
+                // the preceding boundary anchor across any gap straddling
+                // t_before - ADC_ARMED_HISTORY_FLUSH_US.
+                while (s_ring_cad_count > 1u) {
+                    const adc_cad_entry_t *next =
+                        &s_ring_cad_hist[(s_ring_cad_head + 1u) % ADC_CAD_HIST_LEN];
+                    if (t_before > next->t_last_b &&
+                        (t_before - next->t_last_b) > (uint64_t)ADC_ARMED_HISTORY_FLUSH_US) {
+                        s_ring_cad_head = (s_ring_cad_head + 1u) % ADC_CAD_HIST_LEN;
+                        s_ring_cad_count--;
+                    } else {
+                        break;
+                    }
+                }
+
+                const size_t     newest_idx = (s_ring_cad_head + s_ring_cad_count - 1u) % ADC_CAD_HIST_LEN;
+                adc_cad_entry_t *tail       = &s_ring_cad_hist[newest_idx];
+                if (t_before < tail->t_first_a) {
+                    s_ring_cadence_bad = true;
+                } else {
+                    const uint64_t c_lo = ((total_at_w1 + (uint64_t)fifo_lvl) >= total_at_w2)
+                                        ? (total_at_w1 + (uint64_t)fifo_lvl) : total_at_w2;
+                    const uint64_t c_hi = ((total_at_w2 + (uint64_t)fifo_lvl) <= (total_at_w1 + 8u))
+                                        ? (total_at_w2 + (uint64_t)fifo_lvl) : (total_at_w1 + 8u);
+                    const int64_t  p_lo = 2 * (int64_t)c_lo - (int64_t)t_after  - 1;
+                    const int64_t  p_hi = 2 * (int64_t)c_hi - (int64_t)t_before;
+
+                    int64_t hist_p_lo_max = s_ring_cad_hist[s_ring_cad_head].p_lo_max;
+                    int64_t hist_p_hi_min = s_ring_cad_hist[s_ring_cad_head].p_hi_min;
+                    for (size_t k = 1u; k < s_ring_cad_count; k++) {
+                        const adc_cad_entry_t *e = &s_ring_cad_hist[(s_ring_cad_head + k) % ADC_CAD_HIST_LEN];
+                        if (e->p_lo_max > hist_p_lo_max) hist_p_lo_max = e->p_lo_max;
+                        if (e->p_hi_min < hist_p_hi_min) hist_p_hi_min = e->p_hi_min;
+                    }
+                    if ((hist_p_lo_max - p_hi) > (int64_t)ADC_ARMED_CADENCE_MAX_PHASE_US ||
+                        (p_lo - hist_p_hi_min) > (int64_t)ADC_ARMED_CADENCE_MAX_PHASE_US) {
+                        s_ring_cadence_bad = true;
+                    }
+
+                    if ((t_before - tail->t_first_a) < (uint64_t)ADC_CAD_HIST_STEP_US) {
+                        // V135-F2: Merge rapid observation into current bucket
+                        // so ZERO in-window observations or phase extrema are lost.
+                        if (t_after > tail->t_last_b) tail->t_last_b = t_after;
+                        if (p_lo > tail->p_lo_max)    tail->p_lo_max = p_lo;
+                        if (p_hi < tail->p_hi_min)    tail->p_hi_min = p_hi;
+                        if (p_lo < tail->p_lo_min)    tail->p_lo_min = p_lo;
+                        if (p_hi > tail->p_hi_max)    tail->p_hi_max = p_hi;
+                    } else if (s_ring_cad_count == ADC_CAD_HIST_LEN) {
+                        // Fail closed instead of evicting an unexpired bucket!
+                        s_ring_cadence_bad = true;
+                    } else {
+                        const size_t dst = (s_ring_cad_head + s_ring_cad_count) % ADC_CAD_HIST_LEN;
+                        s_ring_cad_hist[dst].t_first_a = t_before;
+                        s_ring_cad_hist[dst].t_last_b  = t_after;
+                        s_ring_cad_hist[dst].p_lo_max  = p_lo;
+                        s_ring_cad_hist[dst].p_hi_min  = p_hi;
+                        s_ring_cad_hist[dst].p_lo_min  = p_lo;
+                        s_ring_cad_hist[dst].p_hi_max  = p_hi;
+                        s_ring_cad_count++;
+                    }
+                }
+            }
         }
     }
     restore_interrupts(irq);
@@ -464,10 +630,13 @@ bool adc_armed_snapshot(size_t need_samples_per_ch, uint16_t *ch5_dst, uint16_t 
     memset(meta, 0, sizeof(*meta));
     if (!ch5_dst || cap_per_ch == 0u || need_samples_per_ch == 0u) return false;
 
-    const uint armed_mask = (1u << ADC_CH_DETECT) | (1u << ADC_CH_MIC);
+    // V130-F2 (Option B): ARMED uses 4-channel {5V_IN, TIA, DETECT, MIC} @ 125 ksps/ch
+    // so +5V_IN remains continuously fresh during SHOT_ARMED.
+    const uint armed_mask = (1u << ADC_CH_5VIN) | (1u << ADC_CH_TIA) |
+                            (1u << ADC_CH_DETECT) | (1u << ADC_CH_MIC);
 
     // V124-F1 + V125-F3 + V126-F3 + V127-N1: Opening IRQ-masked bracket binds
-    // generation, ARMED {5,7} layout, READ-ONLY wrap state, t_guard_start,
+    // generation, ARMED {1,2,5,7} layout, READ-ONLY wrap state, t_guard_start,
     // w_before, and hw_bad_before atomically. Restores incoming PRIMASK BEFORE
     // the sample copy loop so the copy executes outside both brackets (when
     // called on Core 0 with interrupts enabled). Never writes wrap state.
@@ -481,16 +650,67 @@ bool adc_armed_snapshot(size_t need_samples_per_ch, uint16_t *ch5_dst, uint16_t 
     const uint       nch_before  = s_ring_nch;
 
     if (!on_before || mode_before != ADC_MODE_ARMED || dma_before < 0 ||
-        nch_before != 2u || mask_before != armed_mask) {
+        nch_before != 4u || mask_before != armed_mask) {
         restore_interrupts(irq_open);
         return false;
     }
 
-    const size_t   prev_w_before  = s_ring_prev_w;
-    const bool     wrapped_before = s_ring_wrapped;
-    const uint64_t t_guard_start  = time_us_64();
-    const size_t   w_before       = ring_write_index();
-    const bool     hw_bad_before  = ring_hw_bad();
+    const size_t   prev_w_before      = s_ring_prev_w;
+    const bool     wrapped_before     = s_ring_wrapped;
+    const uint64_t total_before       = s_ring_total_samples;
+    const uint64_t last_poll_before   = s_ring_last_poll_us;
+    const bool     cadence_bad_before = s_ring_cadence_bad;
+    const uint64_t t_open_before      = time_us_64();
+    const size_t   w_before           = ring_write_index();
+    const uint32_t fifo_lvl_before    = (adc_hw->fcs & ADC_FCS_LEVEL_BITS) >> ADC_FCS_LEVEL_LSB;
+    const size_t   w_open_after       = ring_write_index();
+    const bool     hw_bad_before      = ring_hw_bad();
+    const uint64_t t_open_after       = time_us_64();
+    // Summarize active 35 ms phase-envelope history READ-ONLY inside the short
+    // IRQ-masked bracket (0 bytes of stack array; <= 48 scalar iterations).
+    // V135-F2: Skip a bucket ONLY when its successor has ALSO completed strictly
+    // before t_open_before - 35 ms, preserving the straddling boundary anchor.
+    size_t  hist_active   = 0u;
+    bool    hist_rollback = false;
+    int64_t hist_p_lo_max = 0;
+    int64_t hist_p_hi_min = 0;
+    int64_t hist_p_hi_max = 0;
+    int64_t hist_p_lo_min = 0;
+    size_t  hist_start_k  = 0u;
+    for (size_t hk = 0u; hk < s_ring_cad_count; hk++) {
+        const adc_cad_entry_t *e = &s_ring_cad_hist[(s_ring_cad_head + hk) % ADC_CAD_HIST_LEN];
+        if (t_open_before < e->t_first_a) {
+            hist_rollback = true;
+            break;
+        }
+    }
+    if (!hist_rollback) {
+        while (hist_start_k + 1u < s_ring_cad_count) {
+            const adc_cad_entry_t *next =
+                &s_ring_cad_hist[(s_ring_cad_head + hist_start_k + 1u) % ADC_CAD_HIST_LEN];
+            if (t_open_before > next->t_last_b &&
+                (t_open_before - next->t_last_b) > (uint64_t)ADC_ARMED_HISTORY_FLUSH_US) {
+                hist_start_k++;
+            } else {
+                break;
+            }
+        }
+        for (size_t hk = hist_start_k; hk < s_ring_cad_count; hk++) {
+            const adc_cad_entry_t *e = &s_ring_cad_hist[(s_ring_cad_head + hk) % ADC_CAD_HIST_LEN];
+            if (hist_active == 0u) {
+                hist_p_lo_max = e->p_lo_max;
+                hist_p_hi_min = e->p_hi_min;
+                hist_p_hi_max = e->p_hi_max;
+                hist_p_lo_min = e->p_lo_min;
+            } else {
+                if (e->p_lo_max > hist_p_lo_max) hist_p_lo_max = e->p_lo_max;
+                if (e->p_hi_min < hist_p_hi_min) hist_p_hi_min = e->p_hi_min;
+                if (e->p_hi_max > hist_p_hi_max) hist_p_hi_max = e->p_hi_max;
+                if (e->p_lo_min < hist_p_lo_min) hist_p_lo_min = e->p_lo_min;
+            }
+            hist_active++;
+        }
+    }
     __dmb();
     const bool     gen_bad_before = (s_ring_gen != gen_before) || !s_ring_on ||
                                     (s_mode != ADC_MODE_ARMED) ||
@@ -498,55 +718,86 @@ bool adc_armed_snapshot(size_t need_samples_per_ch, uint16_t *ch5_dst, uint16_t 
                                     (s_ring_mask != mask_before);
     restore_interrupts(irq_open);
 
+    const uint64_t t_guard_start = t_open_before;
     meta->t_snap_us = t_guard_start;
-    if (hw_bad_before || gen_bad_before) {
+
+    // V132-F3 + V133-F3 + V134-F2 + V134-F3: Exact phase-envelope verification
+    // over the active 35 ms sliding history window with strict 16-sample budget.
+    const size_t   d1_open   = (w_before     - prev_w_before) & (ADC_RING_SAMPLES - 1u);
+    const size_t   d2_open   = (w_open_after - w_before)      & (ADC_RING_SAMPLES - 1u);
+    const uint64_t w1_tot    = total_before + (uint64_t)d1_open;
+    const uint64_t w2_tot    = w1_tot       + (uint64_t)d2_open;
+    const uint64_t c_lo_open = ((w1_tot + (uint64_t)fifo_lvl_before) >= w2_tot)
+                             ? (w1_tot + (uint64_t)fifo_lvl_before) : w2_tot;
+    const uint64_t c_hi_open = ((w2_tot + (uint64_t)fifo_lvl_before) <= (w1_tot + 8u))
+                             ? (w2_tot + (uint64_t)fifo_lvl_before) : (w1_tot + 8u);
+    const int64_t  snap_p_lo = 2 * (int64_t)c_lo_open - (int64_t)t_open_after  - 1;
+    const int64_t  snap_p_hi = 2 * (int64_t)c_hi_open - (int64_t)t_open_before;
+
+    bool cadence_bad = cadence_bad_before || (t_open_after < t_open_before) ||
+                       hist_rollback || (hist_active == 0u);
+    if (!cadence_bad && last_poll_before != 0u &&
+        (t_open_after < last_poll_before ||
+         (t_open_after - last_poll_before) >= ADC_ARMED_LAP_GUARD_US)) {
+        cadence_bad = true;
+    }
+    if (!cadence_bad) {
+        if ((hist_p_lo_max - snap_p_hi) > (int64_t)ADC_ARMED_CADENCE_MAX_PHASE_US ||
+            (snap_p_lo - hist_p_hi_min) > (int64_t)ADC_ARMED_CADENCE_MAX_PHASE_US) {
+            cadence_bad = true;
+        }
+    }
+
+    if (hw_bad_before || gen_bad_before || cadence_bad) {
         meta->hw_err = true;
         return false;
     }
 
-    // Ascending round-robin order over armed_mask = {ADC_CH_DETECT, ADC_CH_MIC}.
-    const size_t slot5 = (ADC_CH_DETECT < ADC_CH_MIC) ? 0u : 1u;
-    const size_t slot7 = (ADC_CH_DETECT < ADC_CH_MIC) ? 1u : 0u;
+    // Ascending round-robin order over armed_mask = {1, 2, 5, 7}.
+    _Static_assert(ADC_CH_5VIN < ADC_CH_TIA && ADC_CH_TIA < ADC_CH_DETECT &&
+                   ADC_CH_DETECT < ADC_CH_MIC, "ARMED round-robin slot order");
+    const size_t slot5 = 2u;
+    const size_t slot7 = 3u;
 
     // V125-N1: Preserve the caller's original request count BEFORE clamping so
     // meta->truncated reports every shortening on successful copies.
-    const size_t req_pairs    = need_samples_per_ch;
-    const size_t step         = (size_t)nch_before;           // 2
-    const size_t depth        = ADC_RING_SAMPLES / step;      // 8192 samples/ch
-    const size_t max_pairs    = depth - 3u;                   // reserve 2 newest pairs + odd align
-    const size_t clamped_need = (req_pairs > max_pairs) ? max_pairs : req_pairs;
+    const size_t req_groups   = need_samples_per_ch;
+    const size_t step         = (size_t)nch_before;           // 4
+    const size_t depth        = ADC_RING_SAMPLES / step;      // 4096 samples/ch
+    const size_t max_groups   = depth - 3u;                   // reserve 2 newest groups + align
+    const size_t clamped_need = (req_groups > max_groups) ? max_groups : req_groups;
     const size_t mask         = ADC_RING_SAMPLES - 1u;
 
     // V124-F2 + V126-F3: Infer wrap locally (READ-ONLY) from the owner's wrap
     // state plus DMA WRITE_ADDR motion since the last poll in this generation.
     const bool wrapped = wrapped_before || (w_before < prev_w_before);
 
-    if (!wrapped && w_before < 4u) {
+    if (!wrapped && w_before < (2u * step)) {
         meta->truncated = true;
         return false;
     }
 
-    const size_t pair_base = wrapped
-                           ? (((w_before + ADC_RING_SAMPLES - 4u) & ~(size_t)1u) & mask)
-                           : ((w_before - 4u) & ~(size_t)1u);
-    const size_t head_skip = (w_before - pair_base) & mask;   // 4 or 5 raw slots behind w_before
+    const size_t group_base = wrapped
+                            ? (((w_before + ADC_RING_SAMPLES - (2u * step)) & ~(step - 1u)) & mask)
+                            : ((w_before - (2u * step)) & ~(step - 1u));
+    const size_t head_skip  = (w_before - group_base) & mask; // 8..11 raw slots behind w_before
 
-    size_t avail_pairs = wrapped ? max_pairs : ((pair_base / 2u) + 1u);
-    if (avail_pairs > max_pairs) avail_pairs = max_pairs;
-    const size_t usable_pairs = (avail_pairs < clamped_need) ? avail_pairs : clamped_need;
+    size_t avail_groups = wrapped ? max_groups : ((group_base / step) + 1u);
+    if (avail_groups > max_groups) avail_groups = max_groups;
+    const size_t usable_groups = (avail_groups < clamped_need) ? avail_groups : clamped_need;
 
-    const uint8_t decim = (usable_pairs > cap_per_ch) ? 2u : 1u;
-    size_t out_n = usable_pairs / decim;
+    const uint8_t decim = (usable_groups > cap_per_ch) ? 2u : 1u;
+    size_t out_n = usable_groups / decim;
     if (out_n > cap_per_ch) out_n = cap_per_ch;
     if (out_n == 0u) {
         meta->truncated = true;
         return false;
     }
-    const bool truncated = (out_n * (size_t)decim) < req_pairs;
+    const bool truncated = (out_n * (size_t)decim) < req_groups;
 
     __dmb();
-    size_t i5 = (pair_base + slot5) & mask;
-    size_t i7 = ch7_dst ? ((pair_base + slot7) & mask) : 0u;
+    size_t i5 = (group_base + slot5) & mask;
+    size_t i7 = ch7_dst ? ((group_base + slot7) & mask) : 0u;
 
     // V124-F3: Inspect bit 15 (ADC conversion-error / unwritten-slot poison) on
     // every copied sample of every requested channel, including both halves of
@@ -585,17 +836,38 @@ bool adc_armed_snapshot(size_t need_samples_per_ch, uint16_t *ch5_dst, uint16_t 
     }
 
     __dmb();
-    // V124-F1 + V125-F3 + V126-F3: Short IRQ-masked closing bracket verifies
-    // w_after, t_guard_end, HW error flags, and same ARMED generation without
-    // writing to the wrap tracker.
-    const uint32_t irq_close    = save_and_disable_interrupts();
-    const size_t   w_after      = ring_write_index();
-    const uint64_t t_guard_end  = time_us_64();
+    // V124-F1 + V125-F3 + V126-F3 + V131-F3: Short IRQ-masked closing bracket
+    // verifies w_after, t_guard_end, HW error flags, and same ARMED generation.
+    // Also prove the ring DMA is actively advancing (not stationary/stalled):
+    // if w_after == w_before right after the copy, poll up to
+    // ADC_ARMED_MOTION_WAIT_US (32 us = 16 raw slots @ 500 ksps) for progress.
+    uint32_t irq_close    = save_and_disable_interrupts();
+    size_t   w_after      = ring_write_index();
+    uint64_t t_guard_end  = time_us_64();
     __dmb();
-    const bool     hw_bad_after = ring_hw_bad() || (s_ring_gen != gen_before) ||
-                                  !s_ring_on || (s_mode != ADC_MODE_ARMED) ||
-                                  (s_ring_nch != nch_before) || (s_ring_mask != mask_before);
+    bool     hw_bad_after = ring_hw_bad() || (s_ring_gen != gen_before) ||
+                            !s_ring_on || (s_mode != ADC_MODE_ARMED) ||
+                            (s_ring_nch != nch_before) || (s_ring_mask != mask_before);
     restore_interrupts(irq_close);
+
+    const bool     clock_bad0 = (t_guard_end < t_guard_start);
+    const uint64_t elapsed0   = clock_bad0 ? UINT64_MAX : (t_guard_end - t_guard_start);
+    if (!hw_bad_after && w_after == w_before && !clock_bad0 && elapsed0 < ADC_ARMED_LAP_GUARD_US) {
+        const uint64_t t_wait0 = t_guard_end;
+        for (unsigned spin = 0u; spin < 4096u && ring_write_index() == w_before; spin++) {
+            if (s_ring_gen != gen_before || !s_ring_on || s_mode != ADC_MODE_ARMED) break;
+            const uint64_t now_wait = time_us_64();
+            if (now_wait < t_wait0 || (now_wait - t_wait0) >= ADC_ARMED_MOTION_WAIT_US) break;
+        }
+        irq_close    = save_and_disable_interrupts();
+        w_after      = ring_write_index();
+        t_guard_end  = time_us_64();
+        __dmb();
+        hw_bad_after = ring_hw_bad() || (s_ring_gen != gen_before) ||
+                       !s_ring_on || (s_mode != ADC_MODE_ARMED) ||
+                       (s_ring_nch != nch_before) || (s_ring_mask != mask_before);
+        restore_interrupts(irq_close);
+    }
 
     const size_t   advanced   = (w_after - w_before) & mask;
     const size_t   reached    = head_skip + (out_n * (size_t)decim - 1u) * step;
@@ -603,6 +875,25 @@ bool adc_armed_snapshot(size_t need_samples_per_ch, uint16_t *ch5_dst, uint16_t 
     const uint64_t elapsed_us = clock_bad ? UINT64_MAX : (t_guard_end - t_guard_start);
     const bool     lapped     = clock_bad || (elapsed_us >= ADC_ARMED_LAP_GUARD_US) ||
                                 ((advanced != 0u) && (reached + advanced > ADC_RING_SAMPLES));
+    if (advanced == 0u && !lapped) hw_bad_after = true; // V131-F3: stationary/stalled DMA ring fails closed
+
+    // V131-F3 + V132-F3 + V133-F3 + V134-F2 + V134-F3: Conservative conversion-
+    // time range [t_newest_min_us, t_newest_max_us] for the actual newest copied
+    // ch5[0] sample (conversion index c_slot = w1_tot - (lag_slots - 1)),
+    // enclosed by the phase envelope [p_lo_env, p_hi_env] across the active 35 ms
+    // history and opening snapshot bracket (including FIFO occupancy, DMA drain
+    // skew, read-bracket stalls on either side, time_us_64() floor truncation,
+    // up to 2 raw slots for in-flight conversion/DMA pipeline, and decim == 2
+    // box-filter midpoint offset of 4 us).
+    const size_t  lag_slots      = head_skip - slot5;
+    const int64_t decim_extra_us = (decim == 2u) ? 4 : 0;
+    const int64_t p_hi_env       = (snap_p_hi > hist_p_hi_max) ? snap_p_hi : hist_p_hi_max;
+    const int64_t p_lo_env       = (snap_p_lo < hist_p_lo_min) ? snap_p_lo : hist_p_lo_min;
+    const int64_t c_slot         = (int64_t)w1_tot - (int64_t)(lag_slots - 1u);
+    const int64_t t_min_i        = 2 * c_slot - p_hi_env - 4 - decim_extra_us;
+    const int64_t t_max_i        = 2 * c_slot - p_lo_env - decim_extra_us;
+    meta->t_newest_min_us = (t_min_i > 0) ? (uint64_t)t_min_i : 0u;
+    meta->t_newest_max_us = (t_max_i > 0) ? (uint64_t)t_max_i : 0u;
 
     meta->decim    = decim;
     meta->rate_hz  = (ADC_MAX_RATE_HZ / (uint32_t)step) / decim;
@@ -654,10 +945,11 @@ void adc_engine_init(void) {
 }
 
 void adc_engine_set_mode(adc_mode_t m) {
-    // V126-N2: Enforce single-writer non-reentrancy under IRQ mask so a nested
-    // call cannot interleave ADC round-robin registers with an active switch.
+    // V126-N2 + V130-F3: Enforce single-writer non-reentrancy under IRQ mask
+    // AND refuse mode switches while a bench capture owns the ADC so ring DMA
+    // and capture DMA can never overlap on DREQ_ADC.
     const uint32_t irq_enter = save_and_disable_interrupts();
-    if (s_mode_busy || m == s_mode) {
+    if (s_mode_busy || s_bench_capture || m == s_mode) {
         restore_interrupts(irq_enter);
         return;
     }
@@ -679,8 +971,11 @@ void adc_engine_set_mode(adc_mode_t m) {
             rate = ADC_MAX_RATE_HZ;   // 125 ksps per channel
             break;
         case ADC_MODE_ARMED:
-            mask = (1u << ADC_CH_DETECT) | (1u << ADC_CH_MIC);
-            rate = ADC_MAX_RATE_HZ;   // 250 ksps per channel
+            // V130-F2 (Option B): keep ch1 (5V_IN) in the identical 4-channel
+            // round-robin order {1,2,5,7} so adc_5vin_read() stays FRESH while armed.
+            mask = (1u << ADC_CH_5VIN) | (1u << ADC_CH_TIA) |
+                   (1u << ADC_CH_DETECT) | (1u << ADC_CH_MIC);
+            rate = ADC_MAX_RATE_HZ;   // 125 ksps per channel
             break;
         case ADC_MODE_BURST:
             mask = (1u << ADC_CH_CURRENT);
@@ -714,8 +1009,14 @@ void adc_engine_set_mode(adc_mode_t m) {
     // deliberate ADC_MODE_OFF while adc_run() is skipped when !s_ring_on.
     ring_start(mask, m == ADC_MODE_ARMED);
     if (s_ring_on) {
+        const uint32_t irq_t0 = save_and_disable_interrupts();
+        const uint64_t t_a = time_us_64();
         adc_run(true);
-        s_ring_t0_us = time_us_64();
+        const uint64_t t_b = time_us_64();
+        s_ring_t0_us        = t_b;
+        s_ring_last_poll_us = t_b;
+        ring_cad_seed(t_a, (t_b >= t_a) ? t_b : t_a, 0u, 0u);
+        restore_interrupts(irq_t0);
     }
     final_mode = m;
 
@@ -728,7 +1029,9 @@ done:
     restore_interrupts(irq_exit);
 }
 
-adc_mode_t adc_engine_mode(void) { return s_mode; }
+adc_mode_t adc_engine_mode(void) {
+    return s_mode;
+}
 
 static uint32_t s_freeze_flags;
 uint32_t adc_ring_freeze_flags(void) { return s_freeze_flags; }
@@ -840,7 +1143,8 @@ bool adc_ring_probe(adc_ring_probe_t *p) {
     if (!p) return false;
     memset(p, 0, sizeof(*p));
     p->first_us = p->ready_us = UINT32_MAX;
-    if (s_mode != ADC_MODE_IDLE || !s_ring_on || s_ring_dma < 0) return false;
+    if (s_shot_adc_owned || s_bench_capture ||
+        s_mode != ADC_MODE_IDLE || !s_ring_on || s_ring_dma < 0) return false;
 
     uint64_t t_call = time_us_64();
     adc_engine_set_mode(ADC_MODE_BURST);
@@ -899,6 +1203,7 @@ bool adc_ring_probe(adc_ring_probe_t *p) {
 // DISRUPTIVE. Stops the ring, polls, restarts. CLI only -- everything in the
 // steady-state path should use adc_ring_avg() instead. See ARCHITECTURE.md A1.
 uint16_t adc_read_avg(uint chan, uint n) {
+    if (s_shot_adc_owned || s_bench_capture) return 0;
     if (chan > 7 || !((ADC_VALID_MASK >> chan) & 1u)) return 0;
     if (n < 1) n = 1;
     if (n > 4096) n = 4096;
@@ -916,6 +1221,33 @@ uint16_t adc_read_avg(uint chan, uint n) {
     if (prev != ADC_MODE_OFF) adc_engine_set_mode(prev);
 
     return (uint16_t)(sum / n);
+}
+
+// Status-returning variant for adc_capture_triggered() (V129-N1): if ring_stop()
+// latches s_ring_dma_unsafe, abort immediately with 0 direct conversions and
+// leave *out untouched.
+static bool adc_read_avg_safe(uint chan, uint n, uint16_t *out) {
+    if (chan > 7 || !((ADC_VALID_MASK >> chan) & 1u)) return false;
+    if (n < 1) n = 1;
+    if (n > 4096) n = 4096;
+
+    adc_mode_t prev = s_mode;
+    ring_stop();
+    if (s_ring_dma_unsafe) {
+        adc_quiesce();
+        return false;
+    }
+    adc_quiesce();
+    adc_select_input(chan);
+    (void)set_rate(ADC_MAX_RATE_HZ, NULL);
+
+    uint32_t sum = 0;
+    for (uint i = 0; i < n; i++) sum += adc_read();
+
+    s_mode = ADC_MODE_OFF;
+    if (prev != ADC_MODE_OFF) adc_engine_set_mode(prev);
+    if (out) *out = (uint16_t)(sum / n);
+    return true;
 }
 
 float adc_read_volts(uint chan, uint n) {
@@ -942,7 +1274,7 @@ adc_5vin_status_t adc_5vin_read(float *volts) {
     // during a mode transition). Never mask an unsafe ring DMA behind
     // s_bench_capture or fall back to synchronous direct conversions: fail
     // closed as STALLED so the power FSM treats the supply as unreadable.
-    if (s_ring_dma_unsafe || s_mode_busy) return ADC_5VIN_STALLED;
+    if (s_ring_dma_unsafe || s_capture_dma_unsafe || s_mode_busy) return ADC_5VIN_STALLED;
 
     // A healthy bench capture owns the ADC: deliberately not sampling ch1.
     if (s_bench_capture) return ADC_5VIN_NOT_SAMPLED;
@@ -962,7 +1294,7 @@ adc_5vin_status_t adc_5vin_read(float *volts) {
     // A mode is selected but its ring is not running (a DMA stop that did not
     // complete leaves it down): nothing is being converted into the ring.
     if (!s_ring_on) return ADC_5VIN_STALLED;
-    // ch1 is not in this mode's round-robin -- ARMED is {5,7}, BURST is {0}.
+    // ch1 is not in this mode's round-robin -- BURST is {0}.
     const int slot = ring_slot_of(ADC_CH_5VIN);
     if (slot < 0) return ADC_5VIN_NOT_SAMPLED;
 
@@ -1032,6 +1364,7 @@ float adc_default_5vin_scale(void){ return V5IN_SCALE_DEFAULT; }
 // ---------------------------------------------------------------------------
 
 size_t adc_capture(uint chan_mask, size_t n_samples, uint32_t rate_hz) {
+    if (s_shot_adc_owned || s_bench_capture) return 0;
     chan_mask &= ADC_VALID_MASK;
     if (chan_mask == 0) return 0;
     if (n_samples == 0) return 0;
@@ -1074,7 +1407,7 @@ size_t adc_capture(uint chan_mask, size_t n_samples, uint32_t rate_hz) {
     channel_config_set_write_increment(&c, true);
     channel_config_set_dreq(&c, DREQ_ADC);
 
-    dma_channel_configure(s_dma_chan, &c, s_buf, &adc_hw->fifo, n_samples, true);
+    dma_channel_configure(s_dma_chan, &c, s_buf, &adc_hw->fifo, (uint32_t)n_samples, true);
 
     adc_run(true);
     // Wait for the DMA, watching the FIFO's sticky flags WHILE it still needs
@@ -1091,10 +1424,16 @@ size_t adc_capture(uint chan_mask, size_t n_samples, uint32_t rate_hz) {
         if (f & (ADC_FCS_OVER_BITS | ADC_FCS_UNDER_BITS)) lost = true;
         if (!busy) break;
     }
+    // V131-F2: Explicitly disable capture DMA (EN=0, CHAIN_TO self, flushed)
+    // BEFORE re-enabling the ring so (capture.EN && ring.EN) is NEVER true.
+    const dma_stop_t st = dma_stop_safely((uint)s_dma_chan);
     adc_run(false);
     adc_fifo_drain();
-    const uint32_t ctrl = dma_channel_hw_addr(s_dma_chan)->ctrl_trig;
-    if (ctrl & (DMA_CH0_CTRL_TRIG_READ_ERROR_BITS | DMA_CH0_CTRL_TRIG_WRITE_ERROR_BITS)) lost = true;
+    if (!st.completed) {
+        s_capture_dma_unsafe = true;
+        lost = true;
+    }
+    if (st.read_error || st.write_error) lost = true;
 
     // "Overran" = the capture cannot be trusted: conversions lost to a FIFO
     // overflow (which also rotates a round-robin's phase), a read of an empty
@@ -1126,6 +1465,7 @@ size_t adc_capture(uint chan_mask, size_t n_samples, uint32_t rate_hz) {
 // ---------------------------------------------------------------------------
 
 adc_trig_result_t adc_capture_triggered(uint chan, size_t n_samples, uint32_t rate_hz, uint16_t threshold, float pre_frac, uint32_t timeout_ms, adc_wait_poll_fn poll, uint16_t *out_base, size_t *out_trig) {
+    if (s_shot_adc_owned || s_bench_capture) return ADC_TRIG_ERROR;
     if (chan > 7 || !((ADC_VALID_MASK >> chan) & 1u)) return ADC_TRIG_ERROR;
     if (s_dma_chan < 0 || s_capture_dma_unsafe || s_ring_dma_unsafe) return ADC_TRIG_ERROR;
     if (n_samples == 0 || n_samples > ADC_CAPTURE_MAX_SAMPLES)
@@ -1140,8 +1480,11 @@ adc_trig_result_t adc_capture_triggered(uint chan, size_t n_samples, uint32_t ra
     if (adc_capture_rate_for(rate_hz) == 0u) return ADC_TRIG_ERROR;
 
     // Baseline BEFORE arming. Taking it from the ring afterwards would race the
-    // wrap -- at 500 ksps the whole buffer is only 32.8 ms deep.
-    uint16_t base = adc_read_avg(chan, 256);
+    // wrap -- at 500 ksps the whole buffer is only 32.8 ms deep. If ring_stop()
+    // latches s_ring_dma_unsafe here, abort with 0 direct reads and leave
+    // *out_base untouched (V129-N1).
+    uint16_t base = 0u;
+    if (!adc_read_avg_safe(chan, 256, &base)) return ADC_TRIG_ERROR;
     if (out_base) *out_base = base;
 
     // Up to timeout_ms with the ADC taken -- and poll() services the power FSM

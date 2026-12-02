@@ -31,6 +31,7 @@
 #include <stdint.h>
 
 #include "strobe_plan.h"
+#include "strobe_profile.h"
 #include "strobe_live.h"
 
 // After pio_alloc_init() and panel_init(). Leaves GPIO25 SIO low and GPIO28 on
@@ -138,6 +139,19 @@ const char     *strobe_run_text(strobe_run_t r);
 // handshake's own timeout, plus its margin.
 bool strobe_gated_arm(const strobe_burst_t *b, uint32_t gate_window_us, strobe_result_t *r);
 
+// Variable-width camera-gated burst for WP3 detected shots. DRY ONLY: enforces
+// STROBE_REFUSE_GATED_LIVE unconditionally, validates against STROBE_SW_MAX_US
+// and STROBE_PROFILE_MAX_SPAN_US (150 ms dry), and shares the exact PIO/DMA/gate
+// witness machinery of strobe_gated_arm().
+//
+// Single-stage dry rehearsal (V130-N1): WP3 arms the complete planned profile in
+// one stage after refinement (raw CONTROLLER.json LUT widths with require_slot0
+// = false, so bins with non-9 us slot 0 or skipped slot 0 rehearse directly).
+// D5/D8 fixed 9 us pulse-0 fast-start (two-stage Stage 0/Stage 1 with
+// require_slot0 = true) belongs to WP5 live firing after the workbench
+// regenerates the LUT per D5.
+bool strobe_gated_arm_profile(const strobe_profile_t *p, uint32_t gate_window_us, strobe_result_t *r);
+
 typedef enum {
     STROBE_GATED_IDLE = 0,     // nothing armed since the last result was collected
     STROBE_GATED_HELD,         // armed; the gate has not opened
@@ -181,6 +195,10 @@ strobe_refusal_t strobe_live_arm(void);
 // `strobe live off`: gate to 0, engine stopped, watchdog restored.
 void strobe_live_disarm(void);
 bool strobe_live_armed(void);
+
+// V133-F1: True iff strobe is initialised, not live, not busy, and the gate
+// DAC is provably zero and settled (dry-shot admission prerequisite).
+bool strobe_dry_gate_ready(void);
 
 // `wdog on` while live: the operator wants the watchdog for its own sake, so
 // live mode must not disarm it on exit.

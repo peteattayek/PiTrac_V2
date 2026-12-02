@@ -368,9 +368,12 @@ static void cmd_id(void) {
            "           + 'reset', 'bootsel' and 'cfg save' count a Pi's 3V3 sensed now as a\n"
            "             Pi, before the power state has classified it; 'reset' and\n"
            "             'bootsel' refuse in POWERING_ON and check again just before\n"
-           "             the reboot (2026-11-12)\n");
-    printf("pending  : mic onset/veto, ball speed -> a fired shot from a detected pass, live\n"
-           "           current from the shot path, the Phase 8 shot messages on the link\n");
+           "             the reboot (2026-11-12)\n"
+           "           + Checkpoint 2 (DRY ONLY): detected-shot sequencer ('shot'), 4-ch\n"
+           "             ARMED ADC snapshot, speed refinement, LUT/D4 variable-width dry\n"
+           "             bursts, and Protocol 5 shot report on the Pi link (2026-11-30)\n");
+    printf("pending  : mic post-shot analysis (D6), WP5 live strobe current from the shot path\n"
+           "           (150 ms span + two-stage fast-start; dry only today)\n");
     printf("version  : ");
     print_version(PITRAC_FW_VERSION);
     {
@@ -656,6 +659,11 @@ static void capture_header_end(const capture_id_t *id) {
 static void cmd_capture_trig(int argc, char **argv) {
     capture_id_t id;
     if (!capture_take_id(&argc, argv, &id)) return;
+    if (shot_state() != SHOT_IDLE) {
+        printf("REFUSED: shot sequencer is active (%s). 'shot disarm' first.\n",
+               shot_state_name(shot_state()));
+        return;
+    }
     if (argc < 3) {
         printf("usage: capture trig <ch> [threshold] [rate_hz] [pre%%] [timeout_s] [id=<n>]\n"
                "  defaults: threshold 80, rate 500000, pre 25%%, timeout 30 s\n"
@@ -714,7 +722,7 @@ static void cmd_capture_trig(int argc, char **argv) {
                    thr, base, (unsigned long)(tmo / 1000u));
             return;
         case ADC_TRIG_ABORTED: pitrac_abort_taken(); printf("aborted.\n"); return;
-        case ADC_TRIG_ERROR:   printf("ERR: bad arguments\n"); return;
+        case ADC_TRIG_ERROR:   printf("ERR: capture failed (bad arguments or ADC/DMA fault)\n"); return;
         case ADC_TRIG_OK:      break;
     }
 
@@ -740,6 +748,11 @@ static void cmd_capture(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "trig")) { cmd_capture_trig(argc, argv); return; }
     capture_id_t id;
     if (!capture_take_id(&argc, argv, &id)) return;
+    if (shot_state() != SHOT_IDLE) {
+        printf("REFUSED: shot sequencer is active (%s). 'shot disarm' first.\n",
+               shot_state_name(shot_state()));
+        return;
+    }
     if (argc < 4) {
         printf("usage: capture <mask> <n> <rate_hz> [id=<n>]\n");
         printf("       capture trig <ch> [threshold] [rate_hz] [pre%%] [timeout_s] [id=<n>]\n");
@@ -833,13 +846,15 @@ static void cmd_capture(int argc, char **argv) {
 // unpowered Pi. PIN_CAM_TRIGGER is not raw-writable since 2026-11-10 (independent
 // review H7-F3): `gpio 10 <0|1>` goes through camera_manual_trigger(), which
 // refuses a high with the rail down, a fault latched, or a handshake running.
+// PIN_SYSTEM_READY and PIN_IRQ_OUT are not raw-writable (V130-F1): both are
+// Pi-facing lines owned exclusively by shot.c and driven high only when a live
+// powered Pi (PIN_PI_3V3_SENSE) and ready rails are present.
 static bool gpio_writable(uint p) {
     switch (p) {
         case PIN_LED_RED: case PIN_LED_YELLOW:
         case PIN_PWR_BTN_LED: case PIN_READY_LED:
         case PIN_USB_ENABLE:
-        case PIN_HPF_TOGGLE: case PIN_SYSTEM_READY:
-        case PIN_IRQ_OUT:
+        case PIN_HPF_TOGGLE:
             return true;
         default:
             return false;
@@ -858,7 +873,7 @@ static void cmd_gpio(int argc, char **argv) {
         // Exactly 0 or 1, then the camera's own rules (camera.h).
         if (strcmp(argv[2], "0") && strcmp(argv[2], "1")) { bad_arg("level", argv[2], "0 or 1"); return; }
         bool high = argv[2][0] == '1';
-        cam_start_t r = (high && shot_busy()) ? CAM_START_BUSY : camera_manual_trigger(high);
+        cam_start_t r = (high && shot_state() != SHOT_IDLE) ? CAM_START_BUSY : camera_manual_trigger(high);
         if (r != CAM_START_OK) {
             printf("REFUSED: %s. gpio%u unchanged at %d.\n", camera_start_text(r), p,
                    gpio_get_out_level(p));
@@ -882,10 +897,20 @@ static void cmd_gpio(int argc, char **argv) {
                    "     released otherwise, and asserted only for the %d ms shutdown\n"
                    "     request ('off').\n",
                    PI_SHUTDOWN_PULSE_MS);
+        if (p == PIN_SYSTEM_READY || p == PIN_IRQ_OUT)
+            printf("     GPIO%u is a Pi-facing signal owned exclusively by the shot\n"
+                   "     sequencer (shot.c) and driven high only when a live powered Pi\n"
+                   "     (PIN_PI_3V3_SENSE) and ready rails are present.\n", p);
         return;
     }
     // Exactly 0 or 1. Anything else used to count as 1 -- `gpio 2 o` drove it high.
     if (strcmp(argv[2], "0") && strcmp(argv[2], "1")) { bad_arg("level", argv[2], "0 or 1"); return; }
+    // V131-F5: Exclude raw HPF pad writes while the shot sequencer owns the optical baseline.
+    if (p == PIN_HPF_TOGGLE && shot_state() != SHOT_IDLE) {
+        printf("REFUSED: gpio%u (HPF) is owned by the shot sequencer (%s). Use 'shot disarm' first.\n",
+               p, shot_state_name(shot_state()));
+        return;
+    }
     gpio_put(p, argv[2][0] == '1');
     printf("gpio%u <- %d\n", p, gpio_get_out_level(p));
 }
@@ -996,6 +1021,11 @@ static void cmd_adc_ringtest(int argc, char **argv) {
     // `detect arm` leaves the engine in IDLE, so the mode alone does not show it
     // (independent review 2026-10-12): BURST would destroy the armed detector's
     // detect and mic history.
+    if (shot_state() != SHOT_IDLE) {
+        printf("REFUSED: shot sequencer is active (%s). 'shot disarm' first. Nothing was changed.\n",
+               shot_state_name(shot_state()));
+        return;
+    }
     if (detect_armed()) {
         printf("REFUSED: the detector is armed. 'detect disarm' first. Nothing was changed.\n");
         return;
@@ -1076,6 +1106,11 @@ static void cmd_adc_ringtest(int argc, char **argv) {
 static void cmd_adc(int argc, char **argv) {
 
         if (argc >= 2 && !strcmp(argv[1], "ringtest")) { cmd_adc_ringtest(argc, argv); return; }
+        if (shot_state() != SHOT_IDLE) {
+            printf("REFUSED: shot sequencer is active (%s). 'shot disarm' first.\n",
+                   shot_state_name(shot_state()));
+            return;
+        }
         if (argc < 2) { printf("usage: adc <ch> [n] | adc ringtest [n]\n"); return; }
         uint32_t ch_u, n_u = 64u;
         if (!parse_u32(argv[1], &ch_u)) { bad_arg("channel", argv[1], "0, 1, 2, 5 or 7"); return; }
@@ -1113,6 +1148,11 @@ static void cmd_adc5v(int argc, char **argv) {
 
 static void cmd_adc5vcal(int argc, char **argv) {
 
+        if (shot_state() != SHOT_IDLE) {
+            printf("REFUSED: shot sequencer is active (%s). 'shot disarm' first. Nothing changed.\n",
+                   shot_state_name(shot_state()));
+            return;
+        }
         if (argc < 2) { printf("usage: adc5vcal <volts measured with a DMM at +5V_IN>\n"); return; }
         float meas;
         if (!parse_float(argv[1], &meas)) { bad_arg("voltage", argv[1], "volts, e.g. 5.203"); return; }
@@ -1147,6 +1187,11 @@ static void cmd_adc5vcal(int argc, char **argv) {
 
 static void cmd_adcmode(int argc, char **argv) {
 
+        if (shot_state() != SHOT_IDLE) {
+            printf("REFUSED: shot sequencer is active (%s). 'shot disarm' first.\n",
+                   shot_state_name(shot_state()));
+            return;
+        }
         if (argc < 2) { printf("usage: adcmode off|idle|armed|burst\n"); return; }
         if      (!strcmp(argv[1], "off"))   adc_engine_set_mode(ADC_MODE_OFF);
         else if (!strcmp(argv[1], "idle"))  adc_engine_set_mode(ADC_MODE_IDLE);
@@ -1349,6 +1394,14 @@ static void cmd_threshold(int argc, char **argv) {
                    argv[1]);
             return;
         }
+        // V132-F1: Read-only `threshold` status (argc == 1) is allowed while
+        // armed, but any setter or sweep is refused while the shot sequencer
+        // owns detection so bench threshold changes cannot fabricate an edge.
+        if (argc >= 2 && shot_state() != SHOT_IDLE) {
+            printf("REFUSED: threshold changes are blocked while shot is %s (use 'shot disarm' first).\n",
+                   shot_state_name(shot_state()));
+            return;
+        }
         if (argc >= 3 && !strcmp(argv[1], "duty")) {
             float pct;
             if (!parse_float_in(argv[2], 0.0f, 100.0f, &pct)) { bad_arg("duty", argv[2], "0-100 %"); return; }
@@ -1437,6 +1490,14 @@ static void cmd_cfg(int argc, char **argv) {
             m->detect_coalesce_us = (uint16_t)detect_coalesce_us();
             m->adc5v_scale        = adc_get_5vin_scale();
             m->path_mm            = detect_path_mm();
+            {
+                const shot_cfg_t *sc = shot_cfg();
+                m->x_ref_mm             = sc->x_ref_mm;
+                m->detect_shot_quiet_us = (uint16_t)sc->quiet_us;
+                m->detect_shot_min_us   = (uint16_t)sc->min_transit_us;
+                m->shot_hand            = (uint8_t)sc->hand;
+                m->shot_pattern_mode    = (uint8_t)sc->pattern_mode;
+            }
             if (s_phase_model.valid) {
                 m->phase_a0 = s_phase_model.a0;
                 m->phase_a1 = s_phase_model.a1;
@@ -1477,6 +1538,13 @@ static void cmd_cfg(int argc, char **argv) {
             printf("adc5v    : scale %.4f\n", (double)k->adc5v_scale);
             printf("u12b gain: %.1f    path %.2f mm%s\n", (double)k->u12b_gain,
                    (double)k->path_mm, k->path_mm > 0.0f ? "" : "  (unset: no velocity)");
+            printf("shot cfg : xref %.2f mm   quiet %u us   min %u us   hand %s   mode %s\n",
+                   (double)(k->x_ref_mm > 0.0f ? k->x_ref_mm : STROBE_EXIT_CENTER_MM),
+                   (unsigned)(k->detect_shot_quiet_us ? k->detect_shot_quiet_us : DETECT_SHOT_QUIET_US_DEFAULT),
+                   (unsigned)(k->detect_shot_min_us ? k->detect_shot_min_us : DETECT_SHOT_MIN_TRANSIT_US_DEFAULT),
+                   k->shot_hand == STROBE_HAND_LH ? "LH" : "RH",
+                   strobe_pattern_mode_name(k->shot_pattern_mode < STROBE_PAT__COUNT
+                       ? (strobe_pattern_mode_t)k->shot_pattern_mode : STROBE_PAT_LUT));
             printf("hpf sel  : %s\n", k->hpf_sel_track == 0xff
                    ? "NEVER MEASURED -- run 'hpf test'"
                    : (k->hpf_sel_track ? "TRACK = 1" : "TRACK = 0"));
@@ -1524,6 +1592,11 @@ static void cmd_level(int argc, char **argv) {
     (void)argc;
     (void)argv;
 
+        if (shot_state() != SHOT_IDLE) {
+            printf("REFUSED: shot sequencer is active (%s). 'shot disarm' first.\n",
+                   shot_state_name(shot_state()));
+            return;
+        }
         if (!beam_enabled())      { printf("REFUSED: beam is off.\n"); return; }
         if (!power_rails_ready()) { printf("REFUSED: +5V rail is open.\n"); return; }
         if (detect_hpf_mode() != HPF_TRACK)
@@ -1589,6 +1662,12 @@ static void cmd_level(int argc, char **argv) {
 
 static void cmd_cal(int argc, char **argv) {
 
+        if (shot_state() != SHOT_IDLE && argc >= 2 &&
+            (!strcmp(argv[1], "demod") || !strcmp(argv[1], "model"))) {
+            printf("REFUSED: shot sequencer is active (%s). 'shot disarm' first.\n",
+                   shot_state_name(shot_state()));
+            return;
+        }
         if (argc >= 2 && !strcmp(argv[1], "demod")) {
             if (!beam_enabled()) { printf("REFUSED: beam is off.\n"); return; }
             if (detect_hpf_mode() != HPF_TRACK)
@@ -1836,6 +1915,11 @@ static void cmd_scan(int argc, char **argv) {
         if (argc < 2 || strcmp(argv[1], "carrier")) {
             printf("usage: scan carrier [f0] [f1] [n] [force]\n"); return;
         }
+        if (shot_state() != SHOT_IDLE) {
+            printf("REFUSED: shot sequencer is active (%s). 'shot disarm' first.\n",
+                   shot_state_name(shot_state()));
+            return;
+        }
         uint32_t f0 = 80000u, f1 = 200000u, n = 16u;
         // The carrier's range (board.h, image 1.17, V116-F1); was 1 Hz-75 MHz.
         if ((argc > 2 && !parse_u32_in(argv[2], BEAM_FREQ_MIN_HZ, BEAM_FREQ_MAX_HZ, &f0)) ||
@@ -1869,8 +1953,11 @@ static void cmd_detect(int argc, char **argv) {
         if (argc >= 2 && (!strcmp(argv[1], "arm") || !strcmp(argv[1], "disarm"))) {
             bool on = (argv[1][0] == 'a');
             if (!detect_arm(on)) {
-                printf("REFUSED: +5V rail is open (state %s). Use 'on' first.\n",
-                       power_state_name(power_fsm_state()));
+                if (detect_shot_mode_active())
+                    printf("REFUSED: detector is owned by the shot sequencer. 'shot disarm' first.\n");
+                else
+                    printf("REFUSED: +5V rail is open (state %s). Use 'on' first.\n",
+                           power_state_name(power_fsm_state()));
                 return;
             }
             printf("detect %s\n", on ? "ARMED (counters reset)" : "disarmed");
@@ -1970,8 +2057,9 @@ static void cmd_detect(int argc, char **argv) {
             }
             return;
         }
-        printf("detect   : %s   PIO block 2 (GPIOBASE %u) SM %u\n",
+        printf("detect   : %s%s   PIO block 2 (GPIOBASE %u) SM %u\n",
                detect_armed() ? "ARMED" : "disarmed",
+               detect_shot_mode_active() ? " (shot-owned)" : "",
                pio_get_gpio_base(PIO_BLK_HIGH), (unsigned)PIO_SM_DETECT);
         printf("D_Comparator(46) = %d  (%s)\n", gpio_get(PIN_D_COMPARATOR),
                detect_comparator() ? "ABOVE threshold" : "below threshold");
@@ -2008,6 +2096,11 @@ static void cmd_detect(int argc, char **argv) {
 static void cmd_hpf(int argc, char **argv) {
 
         if (argc >= 2 && !strcmp(argv[1], "test")) {
+            if (shot_state() != SHOT_IDLE) {
+                printf("REFUSED: shot sequencer is %s. Use 'shot disarm' first.\n",
+                       shot_state_name(shot_state()));
+                return;
+            }
             uint32_t w = 3000u;
             // Each window runs four times plus settling, so cap it: 60 s is ~4 min.
             if (argc > 2 && !parse_u32_in(argv[2], 1u, 60000u, &w)) { bad_arg("window", argv[2], "1-60000 ms"); return; }
@@ -2107,6 +2200,11 @@ static void cmd_hpf(int argc, char **argv) {
             return;
         }
         if (argc >= 2 && (!strcmp(argv[1], "track") || !strcmp(argv[1], "hold"))) {
+            if (shot_state() != SHOT_IDLE) {
+                printf("REFUSED: shot sequencer is %s. Use 'shot disarm' first.\n",
+                       shot_state_name(shot_state()));
+                return;
+            }
             hpf_mode_t m = (argv[1][0] == 't') ? HPF_TRACK : HPF_HOLD;
             if (!detect_hpf_set(m)) {
                 printf("REFUSED: +5V rail is open (state %s). U14 runs from +5VA, and\n"
@@ -2768,10 +2866,24 @@ static void cmd_strobe_prof(int argc, char **argv) {
            (unsigned long)r.profile.span_us, (unsigned long)strobe_profile_duration_us(&r.profile),
            (double)r.profile.charge_mc);
     if (cfg.mode == STROBE_PAT_LUT) {
-        printf("           lut bin=%lu flags=0x%02x %s  slot0_off=%lu us  sha=%.12s\n",
-               (unsigned long)r.lut_bin, (unsigned)r.lut_flags,
-               r.used_fallback ? "(FALLBACK -> upstream driver)" : "(LUT hit)",
-               (unsigned long)r.first_slot_offset_us, strobe_lut_source_sha256());
+        if (r.lut_bin == STROBE_LUT_NO_BIN) {
+            if (r.lut_attempted_bin != STROBE_LUT_NO_BIN) {
+                printf("           lut applied=none attempted=%lu flags=0x%02x %s  slot0_off=%lu us  sha=%.12s\n",
+                       (unsigned long)r.lut_attempted_bin, (unsigned)r.lut_flags,
+                       r.used_fallback ? "(FALLBACK -> upstream driver)" : "(no bin)",
+                       (unsigned long)r.first_slot_offset_us, strobe_lut_source_sha256());
+            } else {
+                printf("           lut applied=none flags=0x%02x %s  slot0_off=%lu us  sha=%.12s\n",
+                       (unsigned)r.lut_flags,
+                       r.used_fallback ? "(FALLBACK -> upstream driver)" : "(no bin)",
+                       (unsigned long)r.first_slot_offset_us, strobe_lut_source_sha256());
+            }
+        } else {
+            printf("           lut applied=%lu flags=0x%02x %s  slot0_off=%lu us  sha=%.12s\n",
+                   (unsigned long)r.lut_bin, (unsigned)r.lut_flags,
+                   r.used_fallback ? "(FALLBACK -> upstream driver)" : "(LUT hit)",
+                   (unsigned long)r.first_slot_offset_us, strobe_lut_source_sha256());
+        }
     }
     printf("           pio words=%u  live(<=30ms)=%s%s\n", (unsigned)nw,
            live_err == STROBE_BURST_OK ? "OK" : strobe_burst_err_text(live_err),
@@ -2810,6 +2922,11 @@ static void cmd_strobe(int argc, char **argv) {
             return;
         }
         uint16_t level = (uint16_t)lroundf(pct * (float)(DAC_TOP + 1u) / 100.0f);
+        if (level != 0u && shot_state() != SHOT_IDLE) {
+            printf("REFUSED: nonzero strobe gate is excluded while shot sequencer is %s. Use 'shot disarm' first.\n",
+                   shot_state_name(shot_state()));
+            return;
+        }
         bool was_live = strobe_live_armed();
         strobe_refusal_t r = strobe_gate_set(level);
         if (r != STROBE_OK) {
@@ -2986,10 +3103,21 @@ static void print_shot(const shot_result_t *s) {
            c->trigger_low_after ? "yes" : "*** NO ***");
 
     if (s->req.strobe) {
-        const strobe_burst_t *b = &s->req.burst;
-        printf("strobe   : DRY burst %lu x %lu us, gap %lu us -- %s\n",
-               (unsigned long)b->count, (unsigned long)b->width_us, (unsigned long)b->gap_us,
-               strobe_run_text(s->strobe.outcome));
+        if (s->test) {
+            const strobe_burst_t *b = &s->req.burst;
+            printf("strobe   : DRY burst %lu x %lu us, gap %lu us -- %s\n",
+                   (unsigned long)b->count, (unsigned long)b->width_us, (unsigned long)b->gap_us,
+                   strobe_run_text(s->strobe.outcome));
+        } else {
+            const strobe_profile_t *p = &s->profile;
+            uint32_t w0 = p->count ? p->width_us[0] : 0u;
+            uint32_t dur = p->count ? strobe_profile_duration_us(p) : 0u;
+            printf("strobe   : DRY profile %lu pulses (p0=%lu us, span %lu us, %s%s) -- %s\n",
+                   (unsigned long)p->count, (unsigned long)w0, (unsigned long)dur,
+                   strobe_pattern_mode_name(s->pattern_mode),
+                   s->used_fallback ? "/D4-fb" : "",
+                   strobe_run_text(s->strobe.outcome));
+        }
         if (s->end == SHOT_END_FIRED)
             printf("           %u pulses; the first rising edge %.1f-%.1f us after the trigger\n"
                    "           (FIRE + %u-%u us: the burst engine's 1 MHz start)\n",
@@ -3031,27 +3159,153 @@ static void cam_status(void) {
            (unsigned)CAM_FIRST_DELAY_MAX_US, (unsigned)CAM_HOLD_MAX_US);
     printf("J4       : 3.3 V. A Mira220 only through a TXS0108E module (CR-09);\n"
            "           t_cam ~0.2 us measured with one (7c.1, 2026-11-18).\n");
-    shot_result_t r;
-    if (shot_last(&r)) print_shot(&r);
-    else               printf("shot     : none since boot\n");
+    const shot_result_t *r = shot_last_ref();
+    if (r) print_shot(r);
+    else   printf("shot     : none since boot\n");
 }
 
 // Start a test shot, yield until it is logged, print it.
+// V131-F1: Use shot_last_ref() rather than a 584 B stack copy of shot_result_t.
 static void run_test_shot(const shot_test_req_t *q) {
-    shot_result_t r;
-    if (!shot_test_start(q, &r)) { print_shot(&r); return; }
+    const uint64_t t0 = time_us_64();
+    if (!shot_test_start(q, NULL)) {
+        const shot_result_t *r = shot_last_ref();
+        if (r) print_shot(r);
+        return;
+    }
     // The shot's own deadlines end it; this bound only keeps the CLI from hanging.
     const uint32_t hold = q->strobe ? strobe_burst_duration_us(&q->burst) + CAM_HOLD_MARGIN_US
                                     : q->hold_us;
-    const uint64_t limit = time_us_64() + (uint64_t)q->timeout_us + hold
+    const uint64_t limit = t0 + (uint64_t)q->timeout_us + hold
                          + 3u * CAM_ENGINE_MARGIN_US + 1000000u;
     while (shot_busy() && time_us_64() < limit) (void)pitrac_yield_ms(1);
     if (shot_busy()) {
         printf("*** the shot did not end within %lu us: 'cam' shows where it is ***\n",
-               (unsigned long)(limit - r.cam.t_start_us));
+               (unsigned long)(limit - t0));
         return;
     }
-    if (shot_last(&r)) print_shot(&r);
+    const shot_result_t *r = shot_last_ref();
+    if (r) print_shot(r);
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void cmd_shot(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "arm")) {
+        if (shot_arm(true)) {
+            printf("shot ARMED (dry only, hand %s, mode %s, quiet %lu us, min %lu us, xref %.2f mm).\n",
+                   shot_cfg()->hand == STROBE_HAND_LH ? "LH" : "RH",
+                   strobe_pattern_mode_name(shot_cfg()->pattern_mode),
+                   (unsigned long)shot_cfg()->quiet_us,
+                   (unsigned long)shot_cfg()->min_transit_us,
+                   (double)shot_cfg()->x_ref_mm);
+        } else {
+            printf("REFUSED: cannot arm shot (state=%s rails=%d fault=%s beam=%d live=%d cam_busy=%d).\n",
+                   shot_state_name(shot_state()),
+                   power_rails_ready() ? 1 : 0,
+                   fault_name(fault_current()),
+                   (beam_enabled() && beam_level() > 0u && beam_duty() > 0.0f) ? 1 : 0,
+                   strobe_live_armed() ? 1 : 0,
+                   camera_busy() ? 1 : 0);
+        }
+        return;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "disarm")) {
+        if (shot_arm(false)) printf("shot IDLE.\n");
+        else                 printf("REFUSED: shot in flight (%s).\n", shot_state_name(shot_state()));
+        return;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "cfg")) {
+        shot_cfg_t c = *shot_cfg();
+        if (argc == 2) {
+            printf("shot cfg : hand=%s mode=%s xref=%.2f mm quiet=%lu us min=%lu us tmo=%lu us path=%.2f mm\n",
+                   c.hand == STROBE_HAND_LH ? "LH" : "RH",
+                   strobe_pattern_mode_name(c.pattern_mode),
+                   (double)c.x_ref_mm,
+                   (unsigned long)c.quiet_us,
+                   (unsigned long)c.min_transit_us,
+                   (unsigned long)c.cam_timeout_us,
+                   (double)detect_path_mm());
+            return;
+        }
+        // V132-N1: Refuse shot cfg mutations while armed or in flight so
+        // s_det_fsm.cfg and s_cfg never split-brain.
+        if (shot_state() != SHOT_IDLE) {
+            printf("REFUSED: disarm shot first (shot is %s).\n", shot_state_name(shot_state()));
+            return;
+        }
+        if (argc >= 4 && !strcmp(argv[2], "hand")) {
+            if (!strcmp(argv[3], "rh") || !strcmp(argv[3], "RH"))      c.hand = STROBE_HAND_RH;
+            else if (!strcmp(argv[3], "lh") || !strcmp(argv[3], "LH")) c.hand = STROBE_HAND_LH;
+            else { bad_arg("hand", argv[3], "rh or lh"); return; }
+        } else if (argc >= 4 && !strcmp(argv[2], "mode")) {
+            if      (!strcmp(argv[3], "lut"))      c.pattern_mode = STROBE_PAT_LUT;
+            else if (!strcmp(argv[3], "short"))    c.pattern_mode = STROBE_PAT_SHORT;
+            else if (!strcmp(argv[3], "mixed"))    c.pattern_mode = STROBE_PAT_MIXED;
+            else if (!strcmp(argv[3], "upstream")) c.pattern_mode = STROBE_PAT_UPSTREAM;
+            else if (!strcmp(argv[3], "custom"))   c.pattern_mode = STROBE_PAT_CUSTOM;
+            else { bad_arg("mode", argv[3], "lut|short|mixed|upstream|custom"); return; }
+        } else if (argc >= 4 && !strcmp(argv[2], "xref")) {
+            float mm = 0.0f;
+            if (!parse_float(argv[3], &mm) || mm < 1.0f || mm > 100.0f) {
+                bad_arg("xref", argv[3], "1.0..100.0 mm"); return;
+            }
+            c.x_ref_mm = mm;
+        } else if (argc >= 4 && !strcmp(argv[2], "quiet")) {
+            uint32_t us = 0u;
+            if (!parse_u32_in(argv[3], 10u, DETECT_SHOT_QUIET_US_MAX, &us)) {
+                bad_arg("quiet", argv[3], "10..2000 us"); return;
+            }
+            c.quiet_us = us;
+        } else if (argc >= 4 && !strcmp(argv[2], "min")) {
+            uint32_t us = 0u;
+            if (!parse_u32_in(argv[3], 10u, 5000u, &us)) {
+                bad_arg("min", argv[3], "10..5000 us"); return;
+            }
+            c.min_transit_us = us;
+        } else {
+            printf("usage: shot cfg [hand rh|lh | mode lut|short|mixed|upstream|custom | xref <mm> | quiet <us> | min <us>]\n");
+            return;
+        }
+        shot_set_cfg(&c);
+        printf("shot cfg updated (use 'cfg save' when quiet to persist).\n");
+        return;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "last")) {
+        const shot_result_t *s = shot_last_ref();
+        if (!s) { printf("no shot recorded yet.\n"); return; }
+        printf("shot #%lu (%s, t=%lu ms): %s (ended in %s)\n",
+               (unsigned long)s->seq, s->test ? "test" : "detected",
+               (unsigned long)s->t_ms, shot_end_text(s->end), shot_state_name(s->ended_in));
+        if (!s->test) {
+            printf("  detect : cmp=%lu us (frags=%u)  adc=%lu ns  peak=%u base=%u sat=%u q=0x%04x\n",
+                   (unsigned long)s->det_ev.cmp_transit_us, (unsigned)s->det_ev.fragments,
+                   (unsigned long)s->refined.adc_transit_ns,
+                   (unsigned)s->refined.adc_peak, (unsigned)s->refined.adc_baseline,
+                   (unsigned)s->refined.adc_sat_samples, (unsigned)s->refined.quality);
+            printf("  plan   : v=%.2f m/s (%s)  hand=%s mode=%s bin=",
+                   (double)s->refined.speed_mps, s->refined.speed_valid ? "valid" : "INVALID",
+                   s->hand == STROBE_HAND_LH ? "LH" : "RH",
+                   strobe_pattern_mode_name(s->pattern_mode));
+            if (s->lut_bin == STROBE_LUT_NO_BIN) printf("none");
+            else                                 printf("%u", (unsigned)s->lut_bin);
+            printf(" flags=0x%02x fb=%d%s delay=%lu us%s  pulses=%u\n",
+                   (unsigned)s->lut_flags, s->used_fallback ? 1 : 0,
+                   s->interval_rejected ? " uncertain=1" : "",
+                   (unsigned long)s->first_delay_us, s->late ? " LATE" : "",
+                   (unsigned)s->pulses_fired);
+        }
+        return;
+    }
+    printf("shot state : %s (dry only; WP3)\n", shot_state_name(shot_state()));
+    printf("shot cfg   : hand=%s mode=%s xref=%.2f mm quiet=%lu us min=%lu us\n",
+           shot_cfg()->hand == STROBE_HAND_LH ? "LH" : "RH",
+           strobe_pattern_mode_name(shot_cfg()->pattern_mode),
+           (double)shot_cfg()->x_ref_mm,
+           (unsigned long)shot_cfg()->quiet_us,
+           (unsigned long)shot_cfg()->min_transit_us);
+    printf("usage      : shot [arm | disarm | last | cfg ...]\n");
 }
 
 static void cmd_cam(int argc, char **argv) {
@@ -3281,9 +3535,19 @@ static void cmd_beam(int argc, char **argv) {
             return;
         }
 
-        if (!strcmp(argv[1], "off")) { beam_enable(false); printf("beam off\n"); return; }
+        if (!strcmp(argv[1], "off")) {
+            beam_enable(false);
+            if (shot_state() == SHOT_ARMED) (void)shot_arm(false);
+            printf("beam off\n");
+            return;
+        }
 
         if (!strcmp(argv[1], "on")) {
+            if (shot_state() != SHOT_IDLE) {
+                printf("REFUSED: beam changes are blocked while shot is %s (use 'shot disarm' first).\n",
+                       shot_state_name(shot_state()));
+                return;
+            }
             if (!beam_enable(true)) {
                 printf("ERR: +5V rail is open (state %s). The MCP1416 gate driver and D11\n"
                        "     both run from the switched rail. Use 'on' first.\n",
@@ -3299,6 +3563,11 @@ static void cmd_beam(int argc, char **argv) {
         }
 
         if (!strcmp(argv[1], "freq")) {
+            if (shot_state() != SHOT_IDLE) {
+                printf("REFUSED: beam changes are blocked while shot is %s (use 'shot disarm' first).\n",
+                       shot_state_name(shot_state()));
+                return;
+            }
             if (argc < 3) { printf("usage: beam freq <hz>\n"); return; }
             uint32_t f;
             // The carrier's range (board.h): beam_configure() refuses the rest too.
@@ -3341,7 +3610,20 @@ static void cmd_beam(int argc, char **argv) {
                        (double)(beam_duty_ceiling() * 100.0f));
                 return;
             }
+            // V132-F1: Never refuse turning the beam dark (beam duty 0 is a
+            // safety stop); immediately disarm an armed shot and drop READY.
+            // Nonzero duty changes while armed are refused so bench edits
+            // cannot invalidate optical readiness or fabricate a pass edge.
+            if (d > 0.0f && shot_state() != SHOT_IDLE) {
+                printf("REFUSED: beam duty changes are blocked while shot is %s "
+                       "(use 'shot disarm' first, or 'beam off' / 'beam duty 0' to stop).\n",
+                       shot_state_name(shot_state()));
+                return;
+            }
             beam_set_duty(d);      // preserves TOP; no round-trip through freq
+            if ((d == 0.0f || beam_level() == 0u) && shot_state() == SHOT_ARMED) {
+                (void)shot_arm(false);
+            }
             // The pin's share; the LED's adds this board's drive stretch (image 1.17).
             printf("duty <- %.2f %%  (level %lu of %lu, on the pin)\n",
                    (double)(d * 100.0f),
@@ -3350,6 +3632,11 @@ static void cmd_beam(int argc, char **argv) {
         }
 
         if (!strcmp(argv[1], "ramp")) {
+            if (shot_state() != SHOT_IDLE) {
+                printf("REFUSED: beam changes are blocked while shot is %s (use 'shot disarm' first).\n",
+                       shot_state_name(shot_state()));
+                return;
+            }
             if (argc < 3) { printf("usage: beam ramp <pct> [step_ms]\n"); return; }
             float pct;
             uint32_t ms = 250u;
@@ -3382,6 +3669,11 @@ static void cmd_beam(int argc, char **argv) {
         }
 
         if (!strcmp(argv[1], "phase")) {
+            if (shot_state() != SHOT_IDLE) {
+                printf("REFUSED: beam changes are blocked while shot is %s (use 'shot disarm' first).\n",
+                       shot_state_name(shot_state()));
+                return;
+            }
             if (argc < 3) { printf("usage: beam phase <0..%lu>\n", (unsigned long)beam_top()); return; }
             int32_t p;
             if (!parse_i32(argv[2], &p)) { bad_arg("phase", argv[2], "whole ticks (wraps modulo TOP+1)"); return; }
@@ -3398,6 +3690,11 @@ static void cmd_beam(int argc, char **argv) {
         // high time now (image 1.16, V115-F2). 250 us is still well past every
         // clamp measured (121-135 us); one that reads 250 us is not clamping.
         if (!strcmp(argv[1], "clamp")) {
+            if (shot_state() != SHOT_IDLE) {
+                printf("REFUSED: beam changes are blocked while shot is %s (use 'shot disarm' first).\n",
+                       shot_state_name(shot_state()));
+                return;
+            }
             beam_configure(1000, BEAM_DUTY_OPERATING, beam_phase_ticks());
             {
                 // Commanded high phase in microseconds, computed from what the
@@ -3434,6 +3731,11 @@ static void cmd_beam(int argc, char **argv) {
         // frequency climbs? Its timing node has to reset via ~CLR inside each low
         // phase (6.7 us at 104 kHz).
         if (!strcmp(argv[1], "sweep")) {
+            if (shot_state() != SHOT_IDLE) {
+                printf("REFUSED: beam changes are blocked while shot is %s (use 'shot disarm' first).\n",
+                       shot_state_name(shot_state()));
+                return;
+            }
             if (argc < 6) {
                 printf("usage: beam sweep <f0_hz> <f1_hz> <steps> <dwell_ms>\n"
                        "e.g.   beam sweep 5000 200000 25 2000\n");
@@ -3825,6 +4127,7 @@ static const cli_cmd_t k_cmds[] = {
     { "beam", NULL, cmd_beam, "carrier and demod clock (Phase 2)" },
     { "strobe", NULL, cmd_strobe, "strobe: gate DAC, pulses, schedule; dry 6a/6b, live current 6c/6d" },
     { "cam", NULL, cmd_cam, "camera handshake: status, a test shot, the handshake alone (Phase 7)" },
+    { "shot", NULL, cmd_shot, "dry detected-shot sequencer: arm, disarm, last, cfg (WP3/WP4)" },
     { "fault", NULL, cmd_fault, "show / clear the latched fault" },
     { "reset", NULL, cmd_reset, "soft reset (guarded)" },
     { "bootsel", NULL, cmd_bootsel, "reboot to USB storage (guarded)" },

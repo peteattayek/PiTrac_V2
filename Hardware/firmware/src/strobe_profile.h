@@ -27,6 +27,8 @@
 #define STROBE_PROFILE_MAX_SPAN_US   150000u  // D3 dry/planned span (150 ms)
 #define STROBE_D8_PULSE0_US          9u       // D8 default sharp width at 100 m/s
 #define STROBE_EXIT_CENTER_MM        36.3f    // workbench trailing edge past sheet center
+#define STROBE_LUT_NO_BIN            0xFFu    // sentinel when no LUT bin applies (non-LUT / fallback)
+#define STROBE_LUT_F_CUSTOM_INVALID  0x80u    // custom profile empty/invalid (distinct from STROBE_LUT_F_MISSING)
 
 // A variable-width pulse train: `count` active pulses, each with its own width
 // and low gap to the next pulse. gap_us[count - 1] is 0 (no gap after last).
@@ -181,7 +183,9 @@ typedef enum {
 typedef struct {
     strobe_pattern_mode_t  mode;
     strobe_hand_t          hand;             // LUT mode
-    bool                   require_slot0;    // LUT mode: reject bins with slot 0 off
+    bool                   require_slot0;    // LUT mode: false in dry single-stage WP3 rehearsal (uses raw
+                                             // CONTROLLER.json slot widths & skipped slot 0 directly);
+                                             // true for WP5 two-stage live fast-start (D5/D8 fixed 9 us pulse 0)
     uint32_t               spacing_um;       // SHORT / MIXED (default 42670; <42670 = overlap)
     uint32_t               count;            // SHORT total pulse count (default 10)
     uint32_t               short_width_us;   // SHORT (0 = floor(1000/v)) / MIXED / UPSTREAM
@@ -197,8 +201,9 @@ typedef struct {
     strobe_burst_err_t  burst_err;
     strobe_profile_t    profile;
     uint32_t            first_slot_offset_us; // nonzero if leading LUT slots skipped
-    uint32_t            lut_bin;              // floor(speed_mps) in LUT mode
-    uint8_t             lut_flags;            // STROBE_LUT_F_* for looked-up bin
+    uint32_t            lut_bin;              // APPLIED LUT bin (0..100), or STROBE_LUT_NO_BIN (0xFF) on non-LUT or fallback
+    uint32_t            lut_attempted_bin;    // floor(speed_mps) in LUT mode (even on fallback), else STROBE_LUT_NO_BIN
+    uint8_t             lut_flags;            // STROBE_LUT_F_* (or STROBE_LUT_F_CUSTOM_INVALID on bad CUSTOM)
     bool                used_fallback;        // true when LUT fell back to D4 driver
     bool                shed;                 // true when SHORT/MIXED shed pulses for 6 mC
 } strobe_pattern_result_t;

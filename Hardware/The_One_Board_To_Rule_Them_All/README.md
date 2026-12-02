@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: CERN-OHL-S-2.0 -->
+<!-- Copyright (C) 2026 PiTrac contributors -->
+
 # The one board to rule them all
 
 This is the Rev V1 controller for the PiTrac V2 golf launch monitor. It detects the
@@ -29,3 +32,11 @@ The [external IR LED array](../IR_LED_Strobe/README.md) driven by J3 has its own
 The rename is not a new hardware revision. Historical exports and manufacturing
 files can still say “The Second Board To Rule Them All.” For the circuit's theory
 of operation, see the [original design document](../The_One_Board_To_Rule_Them_All.md).
+
+## License
+
+This hardware design is licensed under **CERN-OHL-S v2** ([`../../LICENSES/CERN-OHL-S-2.0.txt`](../../LICENSES/CERN-OHL-S-2.0.txt)).
+Source location: `https://github.com/peteattayek/PiTrac_V2`.
+See [`../../LICENSING.md`](../../LICENSING.md) for the full §3.1 notice to reproduce
+and [`../../THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md) for Raspberry Pi
+RP2350 reference provenance and footprint notices.

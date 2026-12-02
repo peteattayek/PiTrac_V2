@@ -211,15 +211,15 @@ class Reader(unittest.TestCase):
     """The board's reply, scripted. Unless echo=False, it starts with this command's own
     echo at the prompt, as the console prints it."""
 
-    def read(self, *lines, req=None, echo=True):
+    def read(self, *lines, req=None, echo=True, timeout=0.3):
         req = req or req4()
         if echo:
             lines = ('> ' + req.command,) + lines
-        return scope.read_block_on(ScriptedPort(*lines), req, timeout=0.3)
+        return scope.read_block_on(ScriptedPort(*lines), req, timeout=timeout)
 
-    def rejected(self, why, *lines, req=None, echo=True):
+    def rejected(self, why, *lines, req=None, echo=True, timeout=0.3):
         with self.assertRaisesRegex(scope.CaptureRejected, why):
-            self.read(*lines, req=req, echo=echo)
+            self.read(*lines, req=req, echo=echo, timeout=timeout)
 
     def test_whole(self):
         h, c, r = self.read(HEAD1, COLS1, '10', '11', '12', '13', '# end', '> ')
@@ -405,10 +405,17 @@ class Reader(unittest.TestCase):
         self.assertEqual(req.command, 'capture trig 5 80 500000 25 30 id=0x1a2b3c4d')
         rows = [str(i & 0xFFF) for i in range(16384)]
         head = '# capture mask=0x20 n=16384 rate=500000 overran=0 trig=4096 base=100 id=1a2b3c4d'
-        h, _, r = self.read(head, COLS1, *rows, '# end', req=req)
+        # V141-N2: 16,384-sample complete record ends with '# end' (returns immediately
+        # when parsed); give generous budget so host CPU scheduling load never flakes it.
+        h, _, r = self.read(head, COLS1, *rows, '# end', req=req, timeout=5.0)
         self.assertEqual((h['trig'], len(r)), ('4096', 16384))
         self.rejected(r'without a usable trig', head.replace('trig=4096 ', ''), req=req)
         self.rejected(r'trigger at 16384', head.replace('trig=4096', 'trig=16384'), req=req)
+
+    def test_v141_n2_subsecond_timeout_message(self):
+        # Subsecond timeouts MUST format accurately (e.g. '0.15 s', never '0 s').
+        self.rejected(r'before the 0\.15 s timeout', HEAD1, COLS1, '42', timeout=0.15)
+        self.rejected(r'before the 0\.15 s timeout', timeout=0.15, echo=False)
 
     def test_v117_n3_trigger_and_baseline(self):
         # The 1.17 review's fixture: a whole, tagged 25 % pre-trigger record with trig=1

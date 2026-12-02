@@ -126,7 +126,8 @@ if(PITRAC_PIOASM)
         set_source_files_properties(${pio_gen}/fsm_guards_extract.c PROPERTIES HEADER_FILE_ONLY TRUE)
         pitrac_host_test(strobe_fsm_test strobe_fsm_test.c ../src/strobe.c ../src/power_fsm.c
                          ../src/service.c ../src/telemetry.c ../src/camera.c ../src/shot.c
-                         ../src/strobe_plan.c ../src/strobe_live.c ../src/cam_plan.c
+                         ../src/strobe_plan.c ../src/strobe_profile.c ../src/strobe_lut.c
+                         ../src/strobe_live.c ../src/cam_plan.c ../src/detect_shot.c
                          ../src/link_cli.c ../src/link_frame.c
                          ${pio_headers} ${pio_gen}/fsm_guards_extract.c)
         target_include_directories(strobe_fsm_test BEFORE PRIVATE sdk_standin ${pio_gen})
@@ -178,6 +179,7 @@ if(PITRAC_PIOASM)
             DEPENDS ${CMAKE_CURRENT_LIST_DIR}/../src/cli.c ${CMAKE_CURRENT_LIST_DIR}/../src/cal.c
                     ${CMAKE_CURRENT_LIST_DIR}/../src/config_store.c
                     ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
+            VERBATIM
             COMMENT "copy panel, the beam sweep, capture, cal model, scan carrier and the carrier restore out of cli.c, cal.c and config_store.c (host test)")
         set_source_files_properties(${pio_gen}/cli_stop_extract.c PROPERTIES HEADER_FILE_ONLY TRUE)
         pitrac_host_test(stop_test stop_test.c ../src/service.c ../src/beam.c ${pio_gen}/cli_stop_extract.c)
@@ -205,6 +207,7 @@ if(PITRAC_PIOASM)
             beam_pin_never_stretched
             capture_says_its_id
             cfg_carrier_comes_back
+            capture_refused_while_shot_armed
         )
             add_test(NAME stop.${test} COMMAND stop_test ${test})
         endforeach()
@@ -227,7 +230,8 @@ if(PITRAC_PIOASM)
             COMMENT "copy the gpio command out of cli.c (host test)")
         set_source_files_properties(${pio_gen}/cli_gpio_extract.c PROPERTIES HEADER_FILE_ONLY TRUE)
         pitrac_host_test(engine_test engine_test.c ../src/strobe.c ../src/camera.c ../src/shot.c
-                         ../src/strobe_plan.c ../src/strobe_live.c ../src/cam_plan.c
+                         ../src/strobe_plan.c ../src/strobe_profile.c ../src/strobe_lut.c
+                         ../src/strobe_live.c ../src/cam_plan.c ../src/detect_shot.c
                          ${pio_headers} ${pio_gen}/cli_gpio_extract.c)
         target_include_directories(engine_test BEFORE PRIVATE sdk_standin ${pio_gen})
         target_compile_definitions(engine_test PRIVATE PICO_NO_HARDWARE=1)
@@ -257,8 +261,50 @@ if(PITRAC_PIOASM)
             live_pi_sense_rises
             live_arm_refused_unsettled
             live_with_pi_keeps_operator_watchdog
+            wp3_detected_shot_dry_e2e
+            wp3_detected_shot_fallback_and_guards
+            v130_f1_pi_pin_guards
+            v130_f3_shot_arm_rollback_and_ownership
+            v130_f6_decoy_rejection_and_n2_custom_and_sentinel
+            v131_f5_optical_controls_and_refused_arm_hpf
+            v131_f6_first_delay_subtracts_setup_and_reports_late
+            v131_n1_n4_early_abort_sentinel_and_timeout_cap
+            v132_f4_camera_deadline_preemption_and_bracket_stall
+            v133_f1_camera_trigger_and_dry_gate_ownership
+            v133_f4_subtick_pipeline_tolerance_and_timeout_clip
         )
             add_test(NAME engine.${test} COMMAND engine_test ${test})
+        endforeach()
+
+        # V132-F1, V132-N1, V132-N2, V132-N4, V133-F1: Common USB/Pi CLI command
+        # handler tests linking REAL unchanged beam.c + REAL shot.c + REAL camera.c +
+        # REAL strobe.c + VERBATIM extracted cmd_beam, cmd_threshold, cmd_shot,
+        # cmd_gpio, print_shot, and cmd_strobe_prof from src/cli.c.
+        add_custom_command(
+            OUTPUT ${pio_gen}/cli_optical_extract.c
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
+                    ${pio_gen}/cli_optical_extract.c
+                    ${CMAKE_CURRENT_LIST_DIR}/../src/cli.c
+                    "bad_arg,parse_u32,parse_u32_in,parse_i32,parse_float,parse_float_in,gpio_writable,cmd_gpio,cmd_threshold,cmd_strobe_prof,print_shot,cmd_shot,cmd_beam"
+            DEPENDS ${CMAKE_CURRENT_LIST_DIR}/../src/cli.c
+                    ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
+            VERBATIM
+            COMMENT "copy optical/shot/gpio/strobe-prof CLI handlers out of src/cli.c (host test)")
+        set_source_files_properties(${pio_gen}/cli_optical_extract.c PROPERTIES HEADER_FILE_ONLY TRUE)
+        pitrac_host_test(cli_optical_test cli_optical_test.c ../src/beam.c ../src/service.c
+                         ../src/strobe.c ../src/camera.c ../src/shot.c
+                         ../src/strobe_plan.c ../src/strobe_profile.c ../src/strobe_lut.c
+                         ../src/strobe_live.c ../src/cam_plan.c ../src/detect_shot.c
+                         ${pio_headers} ${pio_gen}/cli_optical_extract.c)
+        target_include_directories(cli_optical_test BEFORE PRIVATE sdk_standin ${pio_gen})
+        target_compile_definitions(cli_optical_test PRIVATE PICO_NO_HARDWARE=1)
+        foreach(test IN ITEMS
+            v132_f1_zero_duty_and_threshold_guards
+            v132_n1_shot_cfg_refused_while_armed
+            v132_n2_n4_cam_profile_text_and_strobe_prof_lut
+            v133_f1_cli_gpio10_excluded_while_armed
+        )
+            add_test(NAME cliopt.${test} COMMAND cli_optical_test ${test})
         endforeach()
 
         # V124-F1/F2/F3, V125-F3/N1/N2, V126-F3/N1/N2, V127-F1 (images 1.25-1.28):
@@ -271,9 +317,10 @@ if(PITRAC_PIOASM)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
                     ${pio_gen}/adc_snap_extract.c
                     ${CMAKE_CURRENT_LIST_DIR}/../src/adc_engine.c
-                    "#ADC_CLK_HZ,#V5IN_FRESH_SAMPLES,#V5IN_FRESH_TIMEOUT_US,mask_lowest_channel,mask_popcount,rate_of_div,adc_capture_rate_for,ring_stop,ring_start,ring_slot_of,ring_hw_bad,adc_ring_poll_wrap,adc_armed_snapshot,adc_engine_set_mode,adc_read_avg,adc_read_volts,v5in_record,adc_5vin_read,adc_capture,adc_capture_triggered"
+                    "#ADC_CLK_HZ,#V5IN_FRESH_SAMPLES,#V5IN_FRESH_TIMEOUT_US,#ADC_ARMED_CADENCE_MAX_DEFICIT_SAMPLES,#ADC_ARMED_CADENCE_MAX_PHASE_US,#ADC_ARMED_HISTORY_FLUSH_US,#ADC_CAD_HIST_LEN,#ADC_CAD_HIST_STEP_US,mask_lowest_channel,mask_popcount,rate_of_div,adc_capture_rate_for,adc_engine_set_shot_owned,adc_engine_shot_owned,adc_engine_bench_capture_active,ring_stop,ring_start,adc_ring_running,ring_slot_of,ring_hw_bad,ring_cad_seed,adc_ring_poll_wrap,adc_armed_snapshot,adc_engine_set_mode,adc_engine_mode,adc_read_avg,adc_read_avg_safe,adc_read_volts,v5in_record,adc_5vin_read,adc_capture,adc_capture_triggered"
             DEPENDS ${CMAKE_CURRENT_LIST_DIR}/../src/adc_engine.c
                     ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
+            VERBATIM
             COMMENT "copy ring, snapshot, mode-setter, supply-monitor, and capture functions out of src/adc_engine.c (host test)")
         set_source_files_properties(${pio_gen}/adc_snap_extract.c PROPERTIES HEADER_FILE_ONLY TRUE)
         pitrac_host_test(adc_snap_test adc_snap_test.c ../src/detect_shot.c
@@ -288,8 +335,76 @@ if(PITRAC_PIOASM)
             v126_f3_single_owner_wrap_and_metadata
             v127_f1_unsafe_dma_supply_monitor_and_fsm
             v128_f2_capture_vs_unsafe_dma_fsm
+            v130_f2_armed_5vin_monitor_with_real_power_fsm
+            v130_f3_zero_dma_overlap_and_shot_exclusivity
+            v131_f2_plain_capture_dma_en_nonoverlap_and_stop_fail
+            v131_f3_stationary_ring_rejected_and_ch5_slot_lag
+            v132_f3_fifo_backlog_and_pause_resume_cadence
+            v133_f3_deficit_propagation_repeated_pauses_and_fifo_drain
+            v134_f2_reanchor_bracket_stalls_both_sides
+            v134_f3_exact_phase_odd_even_and_strict_16_budget
+            v135_f2_bucketed_phase_envelope_and_boundary_expiry
         )
             add_test(NAME adcsnap.${test} COMMAND adc_snap_test ${test})
+        endforeach()
+
+        # V131-F8, V131-F3, V132-F2, V132-F6, V134-F1, V135-F1: Single integrated
+        # supply & snapshot test linking REAL shot.c + verbatim adc_engine.c + REAL power_fsm.c!
+        pitrac_host_test(shot_supply_test shot_supply_test.c ../src/shot.c
+                         ../src/power_fsm.c ../src/telemetry.c ../src/detect_shot.c
+                         ../src/strobe_profile.c ../src/strobe_lut.c ../src/strobe_plan.c
+                         ../src/cam_plan.c ${pio_gen}/adc_snap_extract.c)
+        target_include_directories(shot_supply_test BEFORE PRIVATE sdk_standin ${pio_gen})
+        target_compile_definitions(shot_supply_test PRIVATE PICO_NO_HARDWARE=1)
+        foreach(test IN ITEMS
+            v131_f8_armed_supply_loss_real_shot_adc_fsm
+            v131_f3_e2e_moving_vs_stationary_and_decoy
+            v132_f2_paired_counterexample_through_planner
+            v133_f2_valley_lift_and_shallow_hump_through_planner
+            v134_f1_valley_sweep_both_orders_and_clean_controls
+            v135_f1_high_shoulder_through_planner
+            v136_f1_overlapping_dwell_leader_pair_through_planner
+            v137_f1_cutoff_boundary_perturbation_through_planner
+            v138_f1_stepped_shelf_and_peak_noise_through_planner
+            v139_f1_crossing_ambiguity_through_planner
+            v140_f1_plan_interval_equivalence_and_shelf_sweep
+            v140_f2_unobserved_newest_edge_through_planner
+            v141_f1_fixed_mode_timing_and_n1_flags
+            v141_f2_outward_endpoint_rounding_through_planner
+            v141_f3_terminal_reentry_through_planner
+            v142_f1_translation_invariance_through_planner
+            v142_f2_interior_nonmonotonic_launch_timing
+        )
+            add_test(NAME shotsupply.${test} COMMAND shot_supply_test ${test})
+        endforeach()
+
+        # WP3 (image 1.30/1.31) + V134-N3: VERBATIM detect_arm(), detect_arm_shot(),
+        # detect_shot_mode_active(), detect_shot_step(), detect_dropped(), and
+        # detect_service() copied out of src/detect.c.
+        add_custom_command(
+            OUTPUT ${pio_gen}/detect_bridge_extract.c
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
+                    ${pio_gen}/detect_bridge_extract.c
+                    ${CMAKE_CURRENT_LIST_DIR}/../src/detect.c
+                    "#DETECT_SHOT_MAX_WORDS_PER_STEP,detect_arm,detect_arm_shot,detect_shot_mode_active,detect_shot_step,detect_dropped,detect_service"
+            DEPENDS ${CMAKE_CURRENT_LIST_DIR}/../src/detect.c
+                    ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
+            VERBATIM
+            COMMENT "copy shot-mode detect bridge functions out of src/detect.c (host test)")
+        set_source_files_properties(${pio_gen}/detect_bridge_extract.c PROPERTIES HEADER_FILE_ONLY TRUE)
+        pitrac_host_test(detect_bridge_test detect_bridge_test.c ../src/detect_shot.c
+                         ${pio_gen}/detect_bridge_extract.c)
+        target_include_directories(detect_bridge_test PRIVATE ${pio_gen})
+        foreach(test IN ITEMS
+            shot_mode_excludes_detect_service
+            exact_pc_fifo_rxstall_order
+            mid_bracket_word_and_rxstall_retry
+            v130_f4_owner_aware_disarm_and_observational_status
+            v130_f5_pre_enable_ts_bracket_split_and_drain_rxstall
+            v131_f4_closing_quiet_ts_bound
+            v134_n3_fifo_drain_budget_preserves_bounds
+        )
+            add_test(NAME dbridge.${test} COMMAND detect_bridge_test ${test})
         endforeach()
     else()
         message(WARNING "Python not found: strobe_fsm_test (the real FSM under the strobe, "
@@ -468,6 +583,7 @@ foreach(test IN ITEMS
     proto_cli_requests
     proto_info_fields
     proto_update_flow
+    proto5_shot_report
 )
     add_test(NAME fwu.${test} COMMAND fw_update_test ${test})
 endforeach()
@@ -511,6 +627,7 @@ foreach(test IN ITEMS
     threshold_out_of_range_ignored
     unblock_hint_names_the_command
     sensed_pi_blocks_writes
+    wp4_shot_cfg_persistence_and_guard
 )
     add_test(NAME cfg.${test} COMMAND config_store_test ${test})
 endforeach()
@@ -637,6 +754,7 @@ foreach(test IN ITEMS
     v125_f1_late_span_and_edge_cases
     v126_f4_one_pulse_span_limit
     first_delay_geometry
+    v130_n2_non_lut_sentinel_and_custom_err
 )
     add_test(NAME profile.${test} COMMAND strobe_profile_test ${test})
 endforeach()
@@ -652,6 +770,20 @@ foreach(test IN ITEMS
     refine_decim2_slow_pass_125k
     refine_flags_and_errors
     f6_n4_wide_age_and_exact_fit
+    v130_f6_decoy_and_n2_chatter_no_adc
+    v131_f3_louder_later_bump_and_ambiguity
+    v132_f2_per_excursion_association_and_paired_counterexample
+    v133_f6_linear_scan_bound_and_valley_split
+    v134_f1_unimodality_cutoffs_and_peak_orders
+    v135_f1_high_shoulder_and_duration_sweep
+    v136_f1_overlapping_dwell_leader_pair_and_staircase
+    v137_f1_cutoff_boundary_perturbation_and_lo_cut_symmetry
+    v138_f1_stepped_shelf_peak_noise_and_scale_controls
+    v139_f1_crossing_ambiguity_and_read_count_contract
+    v140_f2_unobserved_newest_edge_and_continuations
+    v140_n1_scan_ops_exact_on_every_exit
+    v141_f2_outward_rounding_and_f3_terminal_reentry
+    v142_f1_translation_invariance_and_rational_enclosure
 )
     add_test(NAME dshot.${test} COMMAND detect_shot_test ${test})
 endforeach()

@@ -1480,94 +1480,85 @@ static uint32_t detect_notched_wave_pins(uint64_t cycle, void *ctx) {
     return 1u;
 }
 
-// V128-F1: CPU-visible 0.2 us LOW notches inside an active PIO-counted HIGH
-// envelope MUST NOT split one sampled pass into two events (both with a
-// 300->350->354 service schedule AND with continuous 1 us polling).
+// V128-F1 + V129-N3: CPU-visible 0.2 us LOW notches inside an active PIO-counted
+// HIGH envelope MUST NOT split one sampled pass into two events (both with a
+// 300->350->354 service schedule AND with continuous 1 us polling) across ALL
+// 75 SM clock phases at BOTH program offsets 0 and 24.
 static bool detect_pio_notches_during_poll(void) {
     detect_sim_out_t ctrl, out;
+    const unsigned offsets[2] = { 0u, 24u };
 
-    // 1. Reviewer's exact two-notch trace: [20,220) + [240,490) us with 30-sysclk
-    //    (0.2 us) LOW notches at [350*150-10, 350*150+20) and [354*150-10, 354*150+20).
-    //    Service every 1 us through 300, then at 350, 354, and every 1 us thereafter.
-    {
-        detect_notched_wave_t wn;
-        memset(&wn, 0, sizeof wn);
-        wn.base.rise_cyc[0] = 20u * 150u;  wn.base.fall_cyc[0] = 220u * 150u;
-        wn.base.rise_cyc[1] = 240u * 150u; wn.base.fall_cyc[1] = 490u * 150u;
-        wn.base.count = 2u;
-        wn.notch_lo[0] = 350u * 150u - 10u; wn.notch_hi[0] = 350u * 150u + 20u;
-        wn.notch_lo[1] = 354u * 150u - 10u; wn.notch_hi[1] = 354u * 150u + 20u;
-        wn.notch_n = 2u;
-        const detect_poll_sched_t sched_300_350_354 = { 300u, 350u, 350u, 354u };
+    for (size_t oi = 0u; oi < 2u; oi++) {
+        const unsigned off = offsets[oi];
 
-        unsigned same_words_phases = 0u;
-        for (uint32_t phase = 0u; phase < 75u; phase++) {
-            CHECK(run_detect_pio_sched(detect_wave_pins, &wn.base, phase,
-                                       &sched_300_350_354, 620u, &ctrl));
-            CHECK(ctrl.words_pushed == 2u && ctrl.shots == 1u);
-            CHECK(ctrl.ev[0].fragments == 2u && ctrl.ev[0].cmp_transit_us == 448u);
+        // 1. Reviewer's exact two-notch trace: [20,220) + [240,490) us with 30-sysclk
+        //    (0.2 us) LOW notches at [350*150-10, 350*150+20) and [354*150-10, 354*150+20).
+        //    Service every 1 us through 300, then at 350, 354, and every 1 us thereafter.
+        {
+            detect_notched_wave_t wn;
+            memset(&wn, 0, sizeof wn);
+            wn.base.rise_cyc[0] = 20u * 150u;  wn.base.fall_cyc[0] = 220u * 150u;
+            wn.base.rise_cyc[1] = 240u * 150u; wn.base.fall_cyc[1] = 490u * 150u;
+            wn.base.count = 2u;
+            wn.notch_lo[0] = 350u * 150u - 10u; wn.notch_hi[0] = 350u * 150u + 20u;
+            wn.notch_lo[1] = 354u * 150u - 10u; wn.notch_hi[1] = 354u * 150u + 20u;
+            wn.notch_n = 2u;
+            const detect_poll_sched_t sched_300_350_354 = { 300u, 350u, 350u, 354u };
 
-            CHECK(run_detect_pio_sched(detect_notched_wave_pins, &wn, phase,
-                                       &sched_300_350_354, 620u, &out));
-            CHECK(out.shots <= 1u); // NEVER 2 events for one chattered pass!
-            if (out.words_pushed == 2u && out.words[0] == ctrl.words[0] &&
-                out.words[1] == ctrl.words[1]) {
-                same_words_phases++;
-                CHECK(out.shots == 1u && out.ev[0].fragments == 2u &&
-                      out.ev[0].cmp_transit_us == 448u);
+            unsigned same_words_phases = 0u;
+            for (uint32_t phase = 0u; phase < 75u; phase++) {
+                CHECK(run_detect_pio_sched_at(detect_wave_pins, &wn.base, phase, off,
+                                              &sched_300_350_354, 620u, &ctrl));
+                CHECK(ctrl.words_pushed == 2u && ctrl.shots == 1u);
+                CHECK(ctrl.ev[0].fragments == 2u && ctrl.ev[0].cmp_transit_us == 448u);
+
+                CHECK(run_detect_pio_sched_at(detect_notched_wave_pins, &wn, phase, off,
+                                              &sched_300_350_354, 620u, &out));
+                CHECK(out.shots <= 1u); // NEVER 2 events for one chattered pass!
+                if (out.words_pushed == 2u && out.words[0] == ctrl.words[0] &&
+                    out.words[1] == ctrl.words[1]) {
+                    same_words_phases++;
+                    CHECK(out.shots == 1u && out.ev[0].fragments == 2u &&
+                          out.ev[0].cmp_transit_us == 448u);
+                }
+            }
+            CHECK(same_words_phases == 55u);
+        }
+
+        // 2. Reviewer's exact NO-SERVICE-GAP trace: 30-sysclk LOW notch at every
+        //    integer us poll from 300 through 380 inclusive, continuous 1 us service.
+        {
+            detect_notched_wave_t wn;
+            memset(&wn, 0, sizeof wn);
+            wn.base.rise_cyc[0] = 20u * 150u;  wn.base.fall_cyc[0] = 220u * 150u;
+            wn.base.rise_cyc[1] = 240u * 150u; wn.base.fall_cyc[1] = 490u * 150u;
+            wn.base.count = 2u;
+            for (uint64_t t = 300u; t <= 380u; t++) {
+                wn.notch_lo[wn.notch_n] = t * 150u - 10u;
+                wn.notch_hi[wn.notch_n] = t * 150u + 20u;
+                wn.notch_n++;
+            }
+            for (uint32_t phase = 0u; phase < 75u; phase++) {
+                CHECK(run_detect_pio_sched_at(detect_wave_pins, &wn.base, phase, off, NULL, 620u, &ctrl));
+                CHECK(run_detect_pio_sched_at(detect_notched_wave_pins, &wn, phase, off, NULL, 620u, &out));
+                CHECK(out.shots <= 1u); // NEVER 2 events!
+                if (phase == 0u) {
+                    CHECK(out.words_pushed == 2u && out.words[0] == 199u && out.words[1] == 249u);
+                    CHECK(out.shots == 1u && out.ev[0].fragments == 2u &&
+                          out.ev[0].cmp_transit_us == 448u);
+                }
             }
         }
-        CHECK(same_words_phases == 55u);
-    }
 
-    // 2. Reviewer's exact NO-SERVICE-GAP trace: 30-sysclk LOW notch at every
-    //    integer us poll from 300 through 380 inclusive, continuous 1 us service.
-    {
-        detect_notched_wave_t wn;
-        memset(&wn, 0, sizeof wn);
-        wn.base.rise_cyc[0] = 20u * 150u;  wn.base.fall_cyc[0] = 220u * 150u;
-        wn.base.rise_cyc[1] = 240u * 150u; wn.base.fall_cyc[1] = 490u * 150u;
-        wn.base.count = 2u;
-        for (uint64_t t = 300u; t <= 380u; t++) {
-            wn.notch_lo[wn.notch_n] = t * 150u - 10u;
-            wn.notch_hi[wn.notch_n] = t * 150u + 20u;
-            wn.notch_n++;
-        }
-        for (uint32_t phase = 0u; phase < 75u; phase++) {
-            CHECK(run_detect_pio_sched(detect_wave_pins, &wn.base, phase, NULL, 620u, &ctrl));
-            CHECK(run_detect_pio_sched(detect_notched_wave_pins, &wn, phase, NULL, 620u, &out));
-            CHECK(out.shots <= 1u); // NEVER 2 events!
-            if (phase == 0u) {
-                CHECK(out.words_pushed == 2u && out.words[0] == 199u && out.words[1] == 249u);
-                CHECK(out.shots == 1u && out.ev[0].fragments == 2u &&
-                      out.ev[0].cmp_transit_us == 448u);
+        // 3. Genuinely separated two-shot control at both offsets -> 2 events in order.
+        {
+            detect_wave_t_sim w2 = { .rise_cyc = { 20u * 150u, 420u * 150u },
+                                     .fall_cyc = { 220u * 150u, 670u * 150u }, .count = 2u };
+            for (uint32_t phase = 0u; phase < 75u; phase += 5u) {
+                CHECK(run_detect_pio_sched_at(detect_wave_pins, &w2, phase, off, NULL, 760u, &out));
+                CHECK(out.words_pushed == 2u && out.shots == 2u);
+                CHECK(out.ev[0].seq == 1u && out.ev[1].seq == 2u);
             }
-        }
-    }
-
-    // 3. Relocated program offset (offset = 24, matching RP2354B pio_add_program)
-    //    on the two-notch trace AND genuinely separated two-shot control -> 2 events.
-    {
-        detect_notched_wave_t wn;
-        memset(&wn, 0, sizeof wn);
-        wn.base.rise_cyc[0] = 20u * 150u;  wn.base.fall_cyc[0] = 220u * 150u;
-        wn.base.rise_cyc[1] = 240u * 150u; wn.base.fall_cyc[1] = 490u * 150u;
-        wn.base.count = 2u;
-        wn.notch_lo[0] = 350u * 150u - 10u; wn.notch_hi[0] = 350u * 150u + 20u;
-        wn.notch_lo[1] = 354u * 150u - 10u; wn.notch_hi[1] = 354u * 150u + 20u;
-        wn.notch_n = 2u;
-        const detect_poll_sched_t sched_300_350_354 = { 300u, 350u, 350u, 354u };
-        CHECK(run_detect_pio_sched_at(detect_notched_wave_pins, &wn, 0u, 24u,
-                                      &sched_300_350_354, 620u, &out));
-        CHECK(out.words_pushed == 2u && out.words[0] == 199u && out.words[1] == 249u);
-        CHECK(out.shots == 1u && out.ev[0].fragments == 2u && out.ev[0].cmp_transit_us == 448u);
-
-        detect_wave_t_sim w2 = { .rise_cyc = { 20u * 150u, 420u * 150u },
-                                 .fall_cyc = { 220u * 150u, 670u * 150u }, .count = 2u };
-        for (uint32_t phase = 0u; phase < 75u; phase += 5u) {
-            CHECK(run_detect_pio_sched_at(detect_wave_pins, &w2, phase, 24u, NULL, 760u, &out));
-            CHECK(out.words_pushed == 2u && out.shots == 2u);
-            CHECK(out.ev[0].seq == 1u && out.ev[1].seq == 2u);
         }
     }
     return true;

@@ -1,10 +1,28 @@
 # The detected-shot path: plan
 
-Written 2026-11-20. **Checkpoint 1 (WP0–WP2) image `1.29` (2026-11-30, branch
-`feature/fw-shot-path`) PASSED independent offline software & artifact review
-(0 blocking `V129-F`, 3 non-blocking `V129-N1`–`N3` for Checkpoint 2; NOT
-flashed; zero hardware acceptance; WP3–WP6 remain unimplemented).** The owner
-decided D1–D8 on 2026-11-20 (§3a).
+Written 2026-11-20. **Checkpoint 2 (`1.46`, Round 17, 2026-12-01, branch
+`feature/fw-shot-path`, DRY ONLY) PASSED independent offline confirm review
+(`0` blocking, `0` non-blocking; [PASS report](captures/review_2026-11-30_v1.46/INDEPENDENT_REVIEW_v1.46.md);
+NOT flashed, zero hardware acceptance yet).** `1.46` closes Round 16 NOT PASSED
+`1.45` findings `V145-F1`–`F3` (0 non-blocking; no firmware C defect identified
+in `1.43`–`1.45` reviews; no firmware C changes in `1.44`–`1.46`) on top of
+Rounds 1–15 NOT PASSED `1.30`–`1.44`, preserving locked Option B 4-channel
+`ADC_MODE_ARMED` `{1,2,5,7}` @ 125 ksps/ch keeping `+5V_IN` fresh with unchanged
+`src/power_fsm.c`, and dry single-stage raw LUT rehearsal with
+`require_slot0 = false`, while `WP5` two-stage D5/D8 live fast-start and 150 ms
+live D3 span remain unimplemented for **Checkpoint 3 (`1.47+`)**. Checkpoint 1
+(`1.29`, `WP0`–`WP2`) also PASSED independent offline software & artifact
+review. The owner decided D1–D8 on 2026-11-20 (§3a).
+*(Timing reference note, V132-F4: detected-shot `first_delay_us` targets an
+absolute fire timestamp `target_fire_us = t_fall_ref_us + travel_us +
+readiness_us + delay_us + first_slot_offset_us` anchored to the physical fall
+midpoint `t_fall_ref_us = (t_last_fall_min_us + t_last_fall_max_us) / 2`,
+carried directly into `camera_start_for_deadline()`'s IRQ-masked PIO trigger
+launch bracket.)*
+*(External note on locked `src/power_fsm.c`, V131-N3: `src/power_fsm.c` is locked
+unchanged during Checkpoint 2; its historical comment referring to `ADC_MODE_ARMED`
+omitting `+5V_IN` is superseded by Option B 4-channel `{1,2,5,7}` ARMED where
+`adc_5vin_read()` stays continuously `ADC_5VIN_FRESH`.)*
 
 - **Source:** `Github-Personal\Faceplate\Faceplate_Design\FIRMWARE_COMPATIBILITY_HANDOFF.md`
   (2026-11-20), the workbench side's view of what the firmware needs.
@@ -15,9 +33,9 @@ decided D1–D8 on 2026-11-20 (§3a).
 
 ---
 
-## 1. Where things stand
+## 1. Where things stand *(historical baseline as of 2026-11-20, image 1.12)*
 
-Phases 3–4 (detection), 6 (strobe) and 7 (cameras) each work on their own. `shot.c` chains
+*(Historical snapshot prior to `WP0`–`WP6`; current Checkpoint 2 dry status is in the header above and `PROGRESS.md` §0/§10.)* Phases 3–4 (detection), 6 (strobe) and 7 (cameras) each work on their own. `shot.c` chains
 them only for a test shot started from the CLI (`cam shot`):
 
 - A **detected** pass ends `SHOT_END_NOT_IMPLEMENTED` after `SHOT_ANALYSING`.

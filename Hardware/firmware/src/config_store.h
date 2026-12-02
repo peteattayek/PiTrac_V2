@@ -82,7 +82,17 @@ typedef struct {
     // older record reads 0, "the operator saved this".
     uint8_t  telemetry_only;
 
-    uint8_t  reserved[123];
+    // ---- WP4 detected-shot calibration & selection (image 1.30) ----
+    // Carved out of `reserved[123]` with 0 = default so existing v1 flash
+    // records (e.g. Board 5's saved adc5v_scale) survive upgrade untouched.
+    uint8_t  _pad1[3];             // align float x_ref_mm to 4-byte boundary
+    float    x_ref_mm;             // 0.0f = default (STROBE_EXIT_CENTER_MM = 36.3)
+    uint16_t detect_shot_quiet_us; // 0 = default (50 us), clamped [10, 2000]
+    uint16_t detect_shot_min_us;   // 0 = default (100 us), clamped [10, 5000]
+    uint8_t  shot_hand;            // 0 = RH, 1 = LH
+    uint8_t  shot_pattern_mode;    // 0 = LUT .. 4 = CUSTOM
+
+    uint8_t  reserved[110];
     uint32_t crc32;                // over the record up to this field
 } pitrac_cfg_t;
 
@@ -111,6 +121,11 @@ void  cfg_apply_beam(void);
 // every reset -- the same "saved but never restored" class as the carrier and
 // phase (2026-08-14) and the phase model (2026-08-25).
 void  cfg_apply_threshold(void);
+
+// Push the saved WP4 detected-shot calibration and pattern selection into
+// shot.c (image 1.30 on). Called AFTER shot_init(). Sanitizes NaN/out-of-range
+// fields (and 0 from pre-1.30 flash records) to safe defaults.
+void  cfg_apply_shot(void);
 const pitrac_cfg_t *cfg(void);
 pitrac_cfg_t       *cfg_mut(void); // mark dirty by writing through this
 bool  cfg_save(void);              // guarded; see below. Saves the halt telemetry too

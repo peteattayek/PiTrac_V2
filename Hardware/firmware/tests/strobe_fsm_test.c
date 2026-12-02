@@ -245,14 +245,30 @@ fault_t fault_current(void) { return g_fault; }
 void fault_raise(fault_t f) { if (!g_fault) { g_fault = f; g_fault_gen++; } }
 void fault_clear(void) { g_fault = FAULT_NONE; }
 uint32_t fault_generation(void) { return g_fault_gen; }
-bool beam_enabled(void) { return false; }
-bool beam_enable(bool on) { (void)on; return true; }
+bool     beam_enabled(void) { return false; }
+uint32_t beam_level(void)   { return 0u; }
+float    beam_duty(void)    { return 0.0f; }
+bool     beam_enable(bool on) { (void)on; return true; }
 bool detect_armed(void) { return false; }
 bool detect_arm(bool on) { (void)on; return true; }
+bool detect_arm_shot(bool on, struct detect_shot_fsm *fsm) { (void)on; (void)fsm; return true; }
+bool detect_shot_mode_active(void) { return false; }
+bool detect_shot_step(struct detect_shot_fsm *fsm, struct detect_shot_event *ev) { (void)fsm; (void)ev; return false; }
+float detect_path_mm(void) { return 0.0f; }
 bool detect_hpf_set(hpf_mode_t m) { (void)m; return true; }
+hpf_mode_t detect_hpf_mode(void) { return HPF_HOLD; }
 void detect_hpf_safe_off(void) { }
 void detect_service(void) { }
 bool detect_last_pass(detect_pass_t *out) { (void)out; return false; }
+void adc_engine_set_shot_owned(bool owned) { (void)owned; }
+bool adc_engine_shot_owned(void) { return false; }
+bool adc_engine_bench_capture_active(void) { return false; }
+bool adc_armed_snapshot(size_t need, uint16_t *ch5, uint16_t *ch7,
+                        size_t cap, adc_armed_snap_meta_t *meta) {
+    (void)ch5; (void)ch7; (void)cap; (void)need;
+    if (meta) memset(meta, 0, sizeof *meta);
+    return false;
+}
 void panel_onboard_update(void) { }
 void panel_update(void) { }
 void safe_state_pi_shutdown_line(pi_line_t mode) { (void)mode; }

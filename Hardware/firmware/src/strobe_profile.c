@@ -577,6 +577,8 @@ strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
                                        strobe_pattern_result_t *out) {
     if (!cfg || !out) return STROBE_PLAN_BAD_SPEED;
     memset(out, 0, sizeof(*out));
+    out->lut_bin           = STROBE_LUT_NO_BIN;
+    out->lut_attempted_bin = STROBE_LUT_NO_BIN;
 
     if (cfg->mode != STROBE_PAT_UPSTREAM && cfg->mode != STROBE_PAT_CUSTOM) {
         if (!speed_valid(speed_mps)) {
@@ -588,7 +590,7 @@ strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
     switch (cfg->mode) {
     case STROBE_PAT_LUT: {
         uint32_t bin = (uint32_t)floor((double)speed_mps);
-        out->lut_bin = bin;
+        out->lut_attempted_bin = bin;
         const strobe_lut_bin_t *entry = strobe_lut_get(cfg->hand, bin);
         uint8_t flags = entry ? entry->flags : STROBE_LUT_F_MISSING;
         out->lut_flags = flags;
@@ -605,8 +607,9 @@ strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
                                                               &out->profile,
                                                               &out->first_slot_offset_us);
             if (be == STROBE_BURST_OK) {
+                out->lut_bin   = bin;
                 out->burst_err = STROBE_BURST_OK;
-                out->err = STROBE_PLAN_OK;
+                out->err       = STROBE_PLAN_OK;
                 return STROBE_PLAN_OK;
             }
             // Runtime check caught something even if table flags passed -> fall back cleanly.
@@ -614,6 +617,8 @@ strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
         }
 
         // D4 fallback: upstream PiTrac driver pattern at D8 pulse width.
+        // lut_bin stays STROBE_LUT_NO_BIN (applied bin); lut_attempted_bin records `bin`.
+        out->lut_bin       = STROBE_LUT_NO_BIN;
         out->used_fallback = true;
         out->first_slot_offset_us = 0u;
         uint32_t fb_w = cfg->short_width_us ? cfg->short_width_us : STROBE_D8_PULSE0_US;
@@ -641,7 +646,12 @@ strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
         out->burst_err = strobe_validate_profile(&out->profile,
                                                  (uint32_t)STROBE_SW_MAX_US,
                                                  STROBE_PROFILE_MAX_SPAN_US);
-        out->err = (out->burst_err == STROBE_BURST_OK) ? STROBE_PLAN_OK : STROBE_PLAN_OVER_CHARGE;
+        if (out->burst_err == STROBE_BURST_OK) {
+            out->err = STROBE_PLAN_OK;
+        } else {
+            out->lut_flags = STROBE_LUT_F_CUSTOM_INVALID;
+            out->err       = STROBE_PLAN_INVALID_CUSTOM;
+        }
         return out->err;
     }
 

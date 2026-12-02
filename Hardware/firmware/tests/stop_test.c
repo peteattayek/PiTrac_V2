@@ -54,6 +54,7 @@
 #include "safe_state.h"
 #include "adc_engine.h"
 #include "cal.h"
+#include "shot.h"
 #include "strobe.h"
 #include "config_store.h"
 #include "hardware/structs/watchdog.h"
@@ -73,6 +74,12 @@ static uint64_t g_now_us;
 static uint64_t g_key_at_us;        // a key arrives at this time (0: never)
 static unsigned g_key_polls;
 static unsigned g_key_on_poll;      // ...or on this poll (1-based; 0: never)
+
+static shot_state_t g_shot_state = SHOT_IDLE;
+shot_state_t shot_state(void) { return g_shot_state; }
+const char *shot_state_name(shot_state_t s) {
+    return (s == SHOT_ARMED) ? "ARMED" : (s == SHOT_IDLE ? "IDLE" : "BUSY");
+}
 
 uint64_t        time_us_64(void) { return g_now_us; }
 absolute_time_t get_absolute_time(void) { return g_now_us; }
@@ -1315,6 +1322,22 @@ static int console_pipe(int argc, char **argv) {
     return 0;
 }
 
+// V130-F3: Both `capture` and `capture trig` refuse cleanly while shot_state() != SHOT_IDLE.
+static bool capture_refused_while_shot_armed(void) {
+    char *cap_argv[]  = { k_capture, k_mask, k_count, k_rate };
+    char *trig_argv[] = { k_capture, k_trig, k_ch5 };
+    reset_fixture();
+    g_shot_state = SHOT_ARMED;
+    cmd_capture(4, cap_argv);
+    CHECK(has("REFUSED: shot sequencer is active (ARMED)") && sample_lines() == 0u);
+    reset_fixture();
+    g_shot_state = SHOT_ARMED;
+    cmd_capture(3, trig_argv);
+    CHECK(has("REFUSED: shot sequencer is active (ARMED)") && sample_lines() == 0u);
+    g_shot_state = SHOT_IDLE;
+    return true;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "console")) return console_pipe(argc, argv);
     static const struct { const char *name; bool (*run)(void); } cases[] = {
@@ -1327,6 +1350,7 @@ int main(int argc, char **argv) {
         TEST(console_whole_capture), TEST(console_stop_after_the_command),
         TEST(strobe_wave_dump_stops), TEST(beam_carrier_range), TEST(beam_pin_never_stretched),
         TEST(capture_says_its_id), TEST(cfg_carrier_comes_back),
+        TEST(capture_refused_while_shot_armed),
 #undef TEST
     };
     if (argc == 2) {

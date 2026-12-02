@@ -126,6 +126,7 @@ typedef enum {
     STROBE_PLAN_OK = 0,
     STROBE_PLAN_BAD_SPEED,     // NaN, or outside [STROBE_V_MIN_MPS, STROBE_V_MAX_MPS]
     STROBE_PLAN_OVER_CHARGE,   // still over the limit at BURST_PULSES_MIN
+    STROBE_PLAN_INVALID_CUSTOM,// STROBE_PAT_CUSTOM profile is empty or fails validation
 } strobe_plan_err_t;
 
 strobe_plan_err_t strobe_compute_schedule(float speed_mps, strobe_schedule_t *out);

@@ -106,9 +106,18 @@ uint pio_get_gpio_base(PIO p) { return p == pio2 ? 16u : 0u; }
 void pio_sm_claim(PIO p, uint sm) { (void)p; (void)sm; }
 int  pio_add_program(PIO p, const pio_program_t *prog) { (void)p; return 32 - (int)prog->length; }
 int  pio_add_program_at_offset(PIO p, const pio_program_t *prog, uint off) { (void)p; (void)prog; return (int)off; }
+static uint32_t g_cam_setup_delay_us;
+static uint32_t g_cam_launch_stall_us;
+static uint64_t g_trig_rise_us;
+static bool     g_fault_on_snap;
+
 void pio_sm_set_enabled(PIO p, uint sm, bool en) {
     g_sm[blk(p)][sm].enabled = en;
     if (en) p->ctrl |= 1u << sm; else p->ctrl &= ~(1u << sm);
+    if (en && p == PIO_BLK_CAMERA && sm == PIO_SM_CAMERA) {
+        if (g_cam_launch_stall_us) g_now_us += g_cam_launch_stall_us;
+        g_trig_rise_us = g_now_us;
+    }
 }
 void pio_sm_clear_fifos(PIO p, uint sm) { g_sm[blk(p)][sm].tx = 0; g_sm[blk(p)][sm].rx_n = 0; }
 void pio_sm_restart(PIO p, uint sm) { (void)p; (void)sm; }   // the PC is NOT reset (datasheet)
@@ -121,7 +130,12 @@ void pio_sm_set_pins_with_mask(PIO p, uint sm, uint32_t v, uint32_t m) {
     for (unsigned i = 0; i < 32; i++) if (m & (1u << i)) g_pio_drive[blk(p)][i] = (v >> i) & 1u;
 }
 void pio_sm_set_pindirs_with_mask(PIO p, uint sm, uint32_t d, uint32_t m) { (void)p; (void)sm; (void)d; (void)m; }
-void pio_gpio_init(PIO p, uint pin) { g_pin[pin].fn = (gpio_function_t)(GPIO_FUNC_PIO0 + blk(p)); }
+void pio_gpio_init(PIO p, uint pin) {
+    g_pin[pin].fn = (gpio_function_t)(GPIO_FUNC_PIO0 + blk(p));
+    if (p == PIO_BLK_CAMERA && pin == PIN_CAM_TRIGGER && g_cam_setup_delay_us) {
+        g_now_us += g_cam_setup_delay_us;
+    }
+}
 uint pio_get_dreq(PIO p, uint sm, bool tx) { (void)p; (void)sm; (void)tx; return 0u; }
 uint pio_sm_get_pc(PIO p, uint sm) {
     sm_model_t *s = &g_sm[blk(p)][sm];
@@ -152,6 +166,7 @@ void cam_handshake_program_init(PIO p, uint sm, uint off, uint a, uint b, uint c
 }
 
 static unsigned g_dma_last_count;
+static uint32_t g_strobe_arm_delay_us;
 int                dma_claim_unused_channel(bool req) { (void)req; return 3; }
 dma_channel_config dma_channel_get_default_config(uint ch) { (void)ch; dma_channel_config c = {0}; return c; }
 void channel_config_set_transfer_data_size(dma_channel_config *c, enum dma_channel_transfer_size s) { (void)c; (void)s; }
@@ -162,6 +177,7 @@ void dma_channel_configure(uint ch, const dma_channel_config *c, volatile void *
                            const volatile void *r, uint n, bool trig) {
     (void)ch; (void)c; (void)w; (void)r;
     g_dma_last_count = n;
+    if (g_strobe_arm_delay_us) g_now_us += g_strobe_arm_delay_us;
     if (trig) g_sm[0][0].tx = n < 8u ? n : 8u;        // the feed's initial fill (TX joined, 8)
 }
 dma_stop_t dma_stop_safely(unsigned ch) { (void)ch; dma_stop_t s = { true, false, false }; return s; }
@@ -204,14 +220,109 @@ yield_t pitrac_service(void) { return YIELD_OK; }
 yield_t pitrac_yield_ms(uint32_t ms) { g_now_us += (uint64_t)ms * 1000u; return YIELD_OK; }
 bool    pitrac_abort_pending(void) { return false; }
 void    pitrac_abort_taken(void) { }
-bool    beam_enabled(void) { return false; }
-bool    detect_armed(void) { return false; }
-bool    detect_arm(bool on) { (void)on; return true; }
-bool    detect_hpf_set(hpf_mode_t m) { (void)m; return true; }
+static bool       g_beam_on;
+static bool       g_detect_armed;
+static bool       g_detect_shot_mode;
+static hpf_mode_t g_hpf_mode;
+static float      g_path_mm;
+static adc_mode_t g_adc_mode = ADC_MODE_IDLE;
+static bool       g_adc_ring_running = true;
+static bool       g_shot_adc_owned;
+static bool       g_bench_capture;
+static bool       g_det_ev_pending;
+static detect_shot_event_t g_det_ev_next;
+static bool       g_snap_provide_bump;
+static bool       g_snap_provide_decoy;
+static bool       g_snap_fail;
+static char       g_a9_log[64];
+static unsigned   g_a9_n;
+static void a9_rec(char c) {
+    if (g_a9_n + 1u < sizeof g_a9_log) { g_a9_log[g_a9_n++] = c; g_a9_log[g_a9_n] = '\0'; }
+}
+
+bool     beam_enabled(void) { return g_beam_on; }
+uint32_t beam_level(void)   { return g_beam_on ? 100u : 0u; }
+float    beam_duty(void)    { return g_beam_on ? 0.05f : 0.0f; }
+bool     beam_enable(bool on) { g_beam_on = on; if (!on) a9_rec('B'); return true; }
+bool    detect_armed(void) { return g_detect_armed; }
+bool    detect_arm(bool on) {
+    if (g_detect_shot_mode) return false;
+    g_detect_armed = on;
+    return true;
+}
+bool    detect_arm_shot(bool on, struct detect_shot_fsm *fsm) {
+    (void)fsm;
+    if (on) {
+        if (g_detect_armed) return false;
+        g_detect_shot_mode = true;
+        g_detect_armed = true;
+        return true;
+    }
+    if (!g_detect_shot_mode) return true;
+    g_detect_shot_mode = false;
+    g_detect_armed = false;
+    a9_rec('D');
+    return true;
+}
+bool    detect_shot_mode_active(void) { return g_detect_shot_mode; }
+bool    detect_shot_step(struct detect_shot_fsm *fsm, struct detect_shot_event *ev) {
+    (void)fsm;
+    if (!g_detect_shot_mode || !g_det_ev_pending) return false;
+    g_det_ev_pending = false;
+    if (ev) *ev = g_det_ev_next;
+    return true;
+}
+float   detect_path_mm(void) { return g_path_mm; }
+bool    detect_hpf_set(hpf_mode_t m) {
+    if (!g_rails) return false;
+    g_hpf_mode = m;
+    gpio_put(PIN_HPF_TOGGLE, (m == HPF_TRACK) ? HPF_SEL_TRACK : HPF_SEL_HOLD);
+    return true;
+}
+hpf_mode_t detect_hpf_mode(void) { return g_hpf_mode; }
 bool    detect_last_pass(detect_pass_t *out) { (void)out; return false; }
-adc_mode_t adc_engine_mode(void) { return ADC_MODE_IDLE; }
-void    adc_engine_set_mode(adc_mode_t m) { (void)m; }
-bool    adc_ring_running(void) { return true; }
+adc_mode_t adc_engine_mode(void) { return g_adc_mode; }
+void    adc_engine_set_mode(adc_mode_t m) {
+    g_adc_mode = m;
+    if (m == ADC_MODE_IDLE) a9_rec('I');
+    else if (m == ADC_MODE_ARMED) a9_rec('A');
+}
+void    adc_engine_set_shot_owned(bool owned) { g_shot_adc_owned = owned; }
+bool    adc_engine_shot_owned(void)           { return g_shot_adc_owned; }
+bool    adc_engine_bench_capture_active(void) { return g_bench_capture; }
+bool    adc_armed_snapshot(size_t need, uint16_t *ch5, uint16_t *ch7,
+                           size_t cap, adc_armed_snap_meta_t *meta) {
+    a9_rec('S');
+    if (g_fault_on_snap) g_fault = FAULT_SUPPLY_LOST;
+    if (meta) memset(meta, 0, sizeof *meta);
+    if (g_snap_fail || g_adc_mode != ADC_MODE_ARMED || !ch5 || cap == 0u) {
+        if (meta) meta->hw_err = true;
+        return false;
+    }
+    size_t n = (need <= cap) ? need : cap;
+    if (n < 512u) n = (cap >= 512u) ? 512u : cap;
+    for (size_t i = 0u; i < n; i++) {
+        ch5[i] = 100u;
+        if (ch7) ch7[i] = 2048u;
+    }
+    if (g_snap_provide_bump) {
+        // Synthetic 42.0 m/s square bump (path_mm = 42.0 -> 1000 us = 125 samples @ 125 ksps)
+        // placed newest-first at k = 10..134 inclusive (age ~80 us).
+        for (size_t k = 10u; k <= 134u && k < n; k++) ch5[k] = 2100u;
+    }
+    if (g_snap_provide_decoy) {
+        // Small later decoy bump at age ~40 us (k = 5..30) while real pass was long ago.
+        for (size_t k = 5u; k <= 30u && k < n; k++) ch5[k] = 400u;
+    }
+    if (meta) {
+        meta->valid_samples = n;
+        meta->rate_hz       = ADC_RATE_MAX_HZ / 4u;
+        meta->decim         = 1u;
+        meta->t_snap_us     = g_now_us;
+    }
+    return true;
+}
+bool    adc_ring_running(void) { return g_adc_ring_running; }
 size_t  adc_ring_written(void) { return 0u; }
 bool    adc_ring_snapshot(adc_ring_snap_t *s) { (void)s; return false; }
 size_t  adc_ring_freeze_copy(unsigned c, uint64_t since, uint16_t *dst, size_t cap,
@@ -237,11 +348,36 @@ uint32_t adc_cycles_per_sample(void) { return 300u; }
 #define LO     28u      // its low loop (`jmp y--` with GPIO25 low)
 
 static void boot(void) {
-    for (unsigned p = 0; p < NPINS; p++) { g_pin[p].fn = GPIO_FUNC_SIO; g_pin[p].dir_out = false; }
+    for (unsigned p = 0; p < NPINS; p++) { g_pin[p].fn = GPIO_FUNC_SIO; g_pin[p].dir_out = false; g_pin[p].out = false; }
     // As safe_state_init() leaves them.
     g_pin[PIN_PULSE_LIMIT_DIS].dir_out = true;  g_pin[PIN_PULSE_LIMIT_DIS].out = false;
     g_pin[PIN_STROBE_PULSE].dir_out = true;     g_pin[PIN_STROBE_PULSE].out = false;
     g_pin[PIN_CAM_TRIGGER].dir_out = true;      g_pin[PIN_CAM_TRIGGER].out = false;
+    g_pin[PIN_SYSTEM_READY].dir_out = true;     g_pin[PIN_SYSTEM_READY].out = false;
+    g_pin[PIN_IRQ_OUT].dir_out = true;          g_pin[PIN_IRQ_OUT].out = false;
+    g_pin[PIN_HPF_TOGGLE].dir_out = true;       g_pin[PIN_HPF_TOGGLE].out = (HPF_SEL_TRACK != 0);
+    g_rails = true;
+    g_fault = FAULT_NONE;
+    g_pi = g_sensed = false;
+    g_beam_on = false;
+    g_detect_armed = g_detect_shot_mode = false;
+    g_hpf_mode = HPF_TRACK;
+    g_path_mm = 0.0f;
+    g_adc_mode = ADC_MODE_IDLE;
+    g_adc_ring_running = true;
+    g_shot_adc_owned = false;
+    g_bench_capture = false;
+    g_det_ev_pending = false;
+    g_snap_provide_bump = false;
+    g_snap_provide_decoy = false;
+    g_snap_fail = false;
+    g_strobe_arm_delay_us = 0u;
+    g_cam_setup_delay_us  = 0u;
+    g_cam_launch_stall_us = 0u;
+    g_trig_rise_us        = 0u;
+    g_fault_on_snap       = false;
+    g_a9_n = 0u;
+    g_a9_log[0] = '\0';
     strobe_init();
     camera_init();
     shot_init();
@@ -743,6 +879,691 @@ static bool live_with_pi_keeps_operator_watchdog(void) {
     return true;
 }
 
+// WP3 (image 1.30/1.31): End-to-end DRY detected shot: arm preconditions -> A9 order
+// (beam quench + detect disarm + ARMED snapshot BEFORE ADC_MODE_IDLE) -> ADC5
+// 42 m/s refinement -> LUT bin 42 -> strobe_gated_arm_profile -> camera handshake
+// -> FIRED -> SHOT_IDLE + HPF_TRACK + non-blocking PIN_IRQ_OUT pulse.
+static bool wp3_detected_shot_dry_e2e(void) {
+    boot();
+    set_pi(true, true);
+    g_path_mm = 42.0f; // 42.0 mm / 1.000 ms = 42.0 m/s -> strict present LUT bin 42
+    g_snap_provide_bump = true;
+
+    // Precondition: refuses while beam is off.
+    CHECK(!shot_arm(true) && shot_state() == SHOT_IDLE);
+
+    // Arm with beam on, rails up, live Pi present.
+    g_beam_on = true;
+    CHECK(shot_arm(true) && shot_state() == SHOT_ARMED);
+    CHECK(g_hpf_mode == HPF_HOLD && g_detect_shot_mode && g_adc_mode == ADC_MODE_ARMED);
+    CHECK(g_shot_adc_owned);
+    CHECK(gpio_get_out_level(PIN_SYSTEM_READY));
+    CHECK(!gpio_get_out_level(PIN_IRQ_OUT));
+
+    // Feed a triggering comparator event with tight feasible fall interval;
+    // verify A9 order "ABDSI" (Armed -> Beam off -> Detect disarm -> Snapshot -> ADC Idle).
+    memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
+    g_det_ev_next.seq                 = 1u;
+    g_det_ev_next.t_last_fall_min_us  = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us  = g_now_us - 80u;
+    g_det_ev_next.fall_uncertainty_us = 10u;
+    g_det_ev_next.t_ref_us            = g_now_us;
+    g_det_ev_next.age_us              = 80u;
+    g_det_ev_next.cmp_transit_us      = 980u;
+    g_det_ev_next.fragments           = 1u;
+    g_det_ev_pending = true;
+    shot_step();
+
+    CHECK(shot_state() == SHOT_CAM_WAIT);
+    CHECK(!g_beam_on && !g_detect_shot_mode && !g_detect_armed && g_adc_mode == ADC_MODE_IDLE);
+    CHECK(!gpio_get_out_level(PIN_SYSTEM_READY));
+    CHECK(strcmp(g_a9_log, "ABDSI") == 0);
+    CHECK(g_sm[1][0].enabled && g_sm[0][0].pc == GATE); // camera armed, strobe held at gate
+
+    // Camera strobes arrive, FIRE opens gate, burst completes (IRQ0).
+    cam_word(0u);
+    shot_step();
+    CHECK(shot_state() == SHOT_FIRING);
+    completed();
+    shot_step();
+    cam_word(CAM_WORD_END);
+    run_shot_steps();
+
+    CHECK(shot_state() == SHOT_IDLE && !shot_busy() && !g_shot_adc_owned);
+    CHECK(g_hpf_mode == HPF_TRACK);
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r != NULL && !r->test && r->end == SHOT_END_FIRED);
+    CHECK(r->refined.speed_valid && r->refined.speed_mps > 41.0f && r->refined.speed_mps < 43.0f);
+    CHECK(!r->used_fallback && r->lut_bin == 42u && r->profile.count >= 4u);
+    CHECK(r->pulses_fired == (uint8_t)r->profile.count && !r->strobe.live);
+
+    // WP6: non-blocking PIN_IRQ_OUT pulse stays high for SHOT_IRQ_PULSE_US, then clears!
+    CHECK(gpio_get_out_level(PIN_IRQ_OUT));
+    g_now_us += SHOT_IRQ_PULSE_US - 1u;
+    shot_step();
+    CHECK(gpio_get_out_level(PIN_IRQ_OUT));
+    g_now_us += 1u;
+    shot_step();
+    CHECK(!gpio_get_out_level(PIN_IRQ_OUT));
+    return true;
+}
+
+// WP3 guards: invalid speed falls back to D4 upstream driver; STROBE_REFUSE_GATED_LIVE
+// blocks live gated arming; CAM_TIMEOUT certifies STROBE_GATE_CLOSED; !power_pi_present
+// suppresses PIN_SYSTEM_READY and PIN_IRQ_OUT; rail/fault aborts SHOT_ARMED cleanly.
+static bool wp3_detected_shot_fallback_and_guards(void) {
+    // 1. Invalid speed (path_mm == 0) + no Pi -> D4 driver fallback (8 pulses, dry),
+    //    PIN_SYSTEM_READY and PIN_IRQ_OUT remain strictly 0 (never drive unpowered Pi).
+    boot();
+    set_pi(false, false);
+    g_path_mm = 0.0f;
+    g_snap_fail = true;
+    g_beam_on = true;
+    CHECK(shot_arm(true) && !gpio_get_out_level(PIN_SYSTEM_READY));
+    memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
+    g_det_ev_next.seq = 1u;
+    g_det_ev_next.t_last_fall_min_us = g_now_us - 60u;
+    g_det_ev_next.t_last_fall_max_us = g_now_us - 52u;
+    g_det_ev_next.fall_uncertainty_us = 8u;
+    g_det_ev_next.t_ref_us = g_now_us;
+    g_det_ev_next.cmp_transit_us = 200u; g_det_ev_next.age_us = 52u; g_det_ev_next.fragments = 1u;
+    g_det_ev_pending = true;
+    shot_step();
+    CHECK(shot_state() == SHOT_CAM_WAIT);
+    cam_word(0u);
+    shot_step();
+    completed();
+    shot_step();
+    cam_word(CAM_WORD_END);
+    run_shot_steps();
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_FIRED && !r->refined.speed_valid);
+    CHECK(r->used_fallback && r->lut_bin == STROBE_LUT_NO_BIN && r->profile.count == 8u && r->first_delay_us == 0u);
+    CHECK(r->pulses_fired == 8u && !r->strobe.live);
+    CHECK(!gpio_get_out_level(PIN_IRQ_OUT) && !gpio_get_out_level(PIN_SYSTEM_READY));
+
+    // 2. Dry-only enforcement: strobe_gated_arm_profile() refuses with STROBE_REFUSE_GATED_LIVE
+    //    when live mode is armed, and shot_arm(true) refuses while live is armed.
+    boot();
+    CHECK(strobe_live_arm() == STROBE_OK);
+    g_beam_on = true;
+    CHECK(!shot_arm(true));
+    g_beam_on = false;
+    strobe_profile_t prof;
+    CHECK(strobe_build_upstream(STROBE_UPSTREAM_DRIVER, STROBE_D8_PULSE0_US, &prof) == STROBE_BURST_OK);
+    strobe_result_t sr;
+    CHECK(!strobe_gated_arm_profile(&prof, 10000u, &sr));
+    CHECK(sr.outcome == STROBE_RUN_REFUSED && sr.refusal == STROBE_REFUSE_GATED_LIVE);
+    strobe_live_disarm();
+
+    // 3. CAM_TIMEOUT on detected shot certifies STROBE_GATE_CLOSED and latches FAULT_CAM_TIMEOUT.
+    boot();
+    set_pi(true, true);
+    g_beam_on = true;
+    CHECK(shot_arm(true));
+    g_det_ev_pending = true;
+    shot_step();
+    CHECK(shot_state() == SHOT_CAM_WAIT);
+    cam_word(CAM_WORD_TIMEOUT);
+    run_shot_steps();
+    r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_CAM_TIMEOUT && r->gate == STROBE_GATE_CLOSED);
+    CHECK(g_fault == FAULT_CAM_TIMEOUT && witnessed_stopped());
+
+    // 4. Rail drop while SHOT_ARMED disarms cleanly back to SHOT_IDLE & PIN_SYSTEM_READY low.
+    boot();
+    set_pi(true, true);
+    g_beam_on = true;
+    CHECK(shot_arm(true) && gpio_get_out_level(PIN_SYSTEM_READY));
+    g_rails = false;
+    shot_step();
+    CHECK(shot_state() == SHOT_IDLE && !g_detect_shot_mode && !g_shot_adc_owned &&
+          !gpio_get_out_level(PIN_SYSTEM_READY));
+    return true;
+}
+
+// V130-F1: Pi-facing pins (PIN_SYSTEM_READY, PIN_IRQ_OUT) require live
+// PIN_PI_3V3_SENSE (power_pi_3v3_sensed()) AND refuse raw CLI gpio writes.
+static bool v130_f1_pi_pin_guards(void) {
+    boot();
+    // (a) CLI raw write refusal on PIN_SYSTEM_READY (GPIO2) and PIN_IRQ_OUT (GPIO3),
+    //     even when Pi is powered and rails are ready.
+    set_pi(true, true);
+    gpio_cmd("2", "1");
+    CHECK(!gpio_get_out_level(PIN_SYSTEM_READY));
+    gpio_cmd("3", "1");
+    CHECK(!gpio_get_out_level(PIN_IRQ_OUT));
+
+    // (b) Sensed Pi power loss (g_sensed = false while g_pi = true, i.e., power_fsm
+    //     still in PS_RUNNING during watch_pi_down()) forces PIN_SYSTEM_READY low
+    //     immediately on shot_step(), and refuses driving it high on shot_arm(true).
+    g_beam_on = true;
+    CHECK(shot_arm(true) && gpio_get_out_level(PIN_SYSTEM_READY)); // positive control
+    set_pi(true, false); // live 3V3 sense drops while FSM still classifies Pi present!
+    shot_step();
+    CHECK(shot_state() == SHOT_ARMED && !gpio_get_out_level(PIN_SYSTEM_READY));
+    set_pi(false, true); // FSM does not classify Pi present even if sense is high -> still low!
+    shot_step();
+    CHECK(shot_state() == SHOT_ARMED && !gpio_get_out_level(PIN_SYSTEM_READY));
+
+    // (c) Positive control: live sense returns -> PIN_SYSTEM_READY drives high,
+    //     detected shot completes -> PIN_IRQ_OUT drives high, then live sense drops
+    //     mid-pulse -> PIN_IRQ_OUT drops immediately before SHOT_IRQ_PULSE_US expires!
+    set_pi(true, true);
+    shot_step();
+    CHECK(gpio_get_out_level(PIN_SYSTEM_READY));
+    g_path_mm = 42.0f;
+    g_snap_provide_bump = true;
+    memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
+    g_det_ev_next.seq = 1u;
+    g_det_ev_next.t_last_fall_min_us = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us = g_now_us - 80u;
+    g_det_ev_next.fall_uncertainty_us = 10u;
+    g_det_ev_next.t_ref_us = g_now_us;
+    g_det_ev_next.age_us = 80u;
+    g_det_ev_next.cmp_transit_us = 980u;
+    g_det_ev_next.fragments = 1u;
+    g_det_ev_pending = true;
+    shot_step();
+    cam_word(0u); shot_step(); completed(); shot_step(); cam_word(CAM_WORD_END);
+    run_shot_steps();
+    CHECK(gpio_get_out_level(PIN_IRQ_OUT)); // positive control: live Pi gets IRQ pulse
+    set_pi(true, false);                    // live 3V3 drops mid-pulse!
+    shot_step();
+    CHECK(!gpio_get_out_level(PIN_IRQ_OUT)); // immediately dropped!
+    return true;
+}
+
+// V130-F3 & V130-F4: Rollback on failed ADC_MODE_ARMED ring start, refusal during
+// bench capture, and shot_arm(false) from SHOT_IDLE preserving bench-owned detect.
+static bool v130_f3_shot_arm_rollback_and_ownership(void) {
+    // 1. Failed ADC ring start (e.g. s_ring_dma_unsafe -> adc_ring_running() == false):
+    //    shot_arm(true) must refuse and roll back HPF, detect, ADC mode, ownership, READY.
+    boot();
+    set_pi(true, true);
+    g_beam_on = true;
+    g_adc_ring_running = false;
+    CHECK(!shot_arm(true));
+    CHECK(shot_state() == SHOT_IDLE);
+    CHECK(g_hpf_mode == HPF_TRACK);
+    CHECK(!g_detect_shot_mode && !g_detect_armed);
+    CHECK(g_adc_mode == ADC_MODE_IDLE && !g_shot_adc_owned);
+    CHECK(!gpio_get_out_level(PIN_SYSTEM_READY));
+
+    // 2. Active bench capture blocks shot_arm(true).
+    boot();
+    set_pi(true, true);
+    g_beam_on = true;
+    g_bench_capture = true;
+    CHECK(!shot_arm(true) && shot_state() == SHOT_IDLE && !g_shot_adc_owned);
+
+    // 3. V130-F4: shot_arm(false) from SHOT_IDLE does NOT tear down bench-owned detect!
+    boot();
+    CHECK(detect_arm(true) && g_detect_armed && !g_detect_shot_mode);
+    CHECK(shot_arm(false));
+    CHECK(g_detect_armed && !g_detect_shot_mode);
+    return true;
+}
+
+// V130-F6 & V130-N2: Delayed-drain decoy rejection -> D4 fallback; invalid/empty
+// CUSTOM mode reports STROBE_LUT_F_CUSTOM_INVALID (not MISSING); non-LUT SHORT
+// reports lut_bin == STROBE_LUT_NO_BIN (0xFF, not 0).
+static bool v130_f6_decoy_rejection_and_n2_custom_and_sentinel(void) {
+    // 1. V130-F6: Delayed drain (fall_uncertainty_us = 4000 us >> cmp_transit_us/2)
+    //    with a decoy bump present at k=5..30 -> MUST reject speed and use D4 fallback.
+    boot();
+    set_pi(true, true);
+    g_path_mm = 42.0f;
+    g_snap_provide_decoy = true;
+    g_beam_on = true;
+    CHECK(shot_arm(true));
+    memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
+    g_det_ev_next.seq = 1u;
+    g_det_ev_next.t_last_fall_min_us  = g_now_us - 4050u;
+    g_det_ev_next.t_last_fall_max_us  = g_now_us - 50u;
+    g_det_ev_next.fall_uncertainty_us = 4000u;
+    g_det_ev_next.t_ref_us            = g_now_us;
+    g_det_ev_next.age_us              = 50u;
+    g_det_ev_next.cmp_transit_us      = 500u;
+    g_det_ev_next.fragments           = 1u;
+    g_det_ev_pending = true;
+    shot_step();
+    cam_word(0u); shot_step(); completed(); shot_step(); cam_word(CAM_WORD_END);
+    run_shot_steps();
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_FIRED);
+    CHECK(!r->refined.speed_valid && (r->refined.quality & DQ_NO_CROSSING));
+    CHECK(r->used_fallback && r->lut_bin == STROBE_LUT_NO_BIN && r->profile.count == 8u);
+
+    // 2. V130-N2: Empty CUSTOM mode -> falls back to D4 with STROBE_LUT_F_CUSTOM_INVALID
+    //    (NOT STROBE_LUT_F_MISSING) and lut_bin == STROBE_LUT_NO_BIN.
+    boot();
+    set_pi(true, true);
+    g_path_mm = 42.0f;
+    g_snap_provide_bump = true;
+    shot_cfg_t c = *shot_cfg();
+    c.pattern_mode = STROBE_PAT_CUSTOM;
+    memset(&c.custom, 0, sizeof c.custom); // empty/invalid custom
+    shot_set_cfg(&c);
+    g_beam_on = true;
+    CHECK(shot_arm(true));
+    memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
+    g_det_ev_next.seq = 1u;
+    g_det_ev_next.t_last_fall_min_us  = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us  = g_now_us - 80u;
+    g_det_ev_next.fall_uncertainty_us = 10u;
+    g_det_ev_next.t_ref_us            = g_now_us;
+    g_det_ev_next.age_us              = 80u;
+    g_det_ev_next.cmp_transit_us      = 980u;
+    g_det_ev_next.fragments           = 1u;
+    g_det_ev_pending = true;
+    shot_step();
+    cam_word(0u); shot_step(); completed(); shot_step(); cam_word(CAM_WORD_END);
+    run_shot_steps();
+    r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_FIRED && r->refined.speed_valid);
+    CHECK(r->used_fallback && r->lut_bin == STROBE_LUT_NO_BIN);
+    CHECK(r->lut_flags == STROBE_LUT_F_CUSTOM_INVALID);
+
+    // 3. V130-N2: Non-LUT STROBE_PAT_SHORT -> lut_bin == STROBE_LUT_NO_BIN (0xFF, NOT 0).
+    boot();
+    set_pi(true, true);
+    g_path_mm = 42.0f;
+    g_snap_provide_bump = true;
+    c = *shot_cfg();
+    c.pattern_mode = STROBE_PAT_SHORT;
+    shot_set_cfg(&c);
+    g_beam_on = true;
+    CHECK(shot_arm(true));
+    g_det_ev_next.t_last_fall_min_us  = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us  = g_now_us - 80u;
+    g_det_ev_next.fall_uncertainty_us = 10u;
+    g_det_ev_next.t_ref_us            = g_now_us;
+    g_det_ev_pending = true;
+    shot_step();
+    cam_word(0u); shot_step(); completed(); shot_step(); cam_word(CAM_WORD_END);
+    run_shot_steps();
+    r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_FIRED && r->refined.speed_valid && !r->used_fallback);
+    CHECK(r->lut_bin == STROBE_LUT_NO_BIN);
+    return true;
+}
+
+// V131-F5: Optical bench controls while SHOT_ARMED and refused shot_arm HPF preservation.
+static bool v131_f5_optical_controls_and_refused_arm_hpf(void) {
+    // 1. beam_enable(false) while SHOT_ARMED immediately disarms on shot_step(),
+    //    drops PIN_SYSTEM_READY, disarms detect SM, releases ADC, restores HPF_TRACK,
+    //    and produces NO false trigger!
+    boot();
+    set_pi(true, true);
+    g_beam_on = true;
+    CHECK(shot_arm(true));
+    CHECK(shot_state() == SHOT_ARMED);
+    CHECK(gpio_get_out_level(PIN_SYSTEM_READY));
+    CHECK(gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_HOLD != 0));
+
+    // Raw GPIO33 (PIN_HPF_TOGGLE) CLI write MUST be refused while SHOT_ARMED!
+    char a0[] = "gpio", a1[] = "33", a2[] = "0";
+    char *av[] = { a0, a1, a2 };
+    cmd_gpio(3, av);
+    CHECK(gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_HOLD != 0));
+    CHECK(shot_state() == SHOT_ARMED);
+
+    // Beam safety off while ARMED disarms cleanly and drops READY.
+    beam_enable(false);
+    g_det_ev_pending = true; // even if an edge was pending, beam off cancels ARMED!
+    shot_step();
+    CHECK(shot_state() == SHOT_IDLE);
+    CHECK(!gpio_get_out_level(PIN_SYSTEM_READY));
+    CHECK(!g_detect_shot_mode && !g_detect_armed);
+    CHECK(!g_shot_adc_owned && g_adc_mode == ADC_MODE_IDLE);
+    CHECK(g_hpf_mode == HPF_TRACK && gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_TRACK != 0));
+    CHECK(shot_last_ref() == NULL); // no false trigger!
+
+    // Positive re-arm after beam is re-enabled!
+    g_det_ev_pending = false;
+    beam_enable(true);
+    CHECK(shot_arm(true) && shot_state() == SHOT_ARMED && gpio_get_out_level(PIN_SYSTEM_READY));
+    CHECK(shot_arm(false) && shot_state() == SHOT_IDLE);
+
+    // 2. Refused shot_arm(true) when bench SM owns detect and bench HPF is HOLD
+    //    MUST preserve bench HPF HOLD untouched!
+    boot();
+    set_pi(true, true);
+    g_beam_on = true;
+    CHECK(detect_hpf_set(HPF_HOLD));
+    CHECK(detect_arm(true));
+    CHECK(!shot_arm(true));
+    CHECK(shot_state() == SHOT_IDLE);
+    CHECK(g_detect_armed && !g_detect_shot_mode);
+    CHECK(g_hpf_mode == HPF_HOLD && gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_HOLD != 0));
+    return true;
+}
+
+// V131-F6: first_delay_us subtracts variable setup latency (including strobe DMA
+// prefill/gate arming) right up to camera_start(), reporting late=true honestly.
+static bool v131_f6_first_delay_subtracts_setup_and_reports_late(void) {
+    // RH bin 42, v = 42.0 m/s, x_ref = 27.9 mm -> target = (36.3-27.9)*1000/42 + 25 = 225 us.
+    // (a) Delayed setup (250 us during strobe_gated_arm_profile) exhausts budget ->
+    //     first_delay_us == 0 and late == true!
+    boot();
+    set_pi(true, true);
+    g_path_mm = 42.0f;
+    g_snap_provide_bump = true;
+    shot_cfg_t c = *shot_cfg();
+    c.x_ref_mm = 27.9f;
+    shot_set_cfg(&c);
+    g_beam_on = true;
+    g_strobe_arm_delay_us = 250u;
+    CHECK(shot_arm(true));
+    memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
+    g_det_ev_next.seq = 1u;
+    g_det_ev_next.t_last_fall_min_us  = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us  = g_now_us - 80u;
+    g_det_ev_next.fall_uncertainty_us = 10u;
+    g_det_ev_next.t_ref_us            = g_now_us;
+    g_det_ev_next.age_us              = 80u;
+    g_det_ev_next.cmp_transit_us      = 980u;
+    g_det_ev_next.fragments           = 1u;
+    g_det_ev_pending = true;
+    shot_step();
+    cam_word(0u); shot_step(); completed(); shot_step(); cam_word(CAM_WORD_END);
+    run_shot_steps();
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_FIRED && !r->used_fallback);
+    CHECK(r->analysis_us >= 250u);
+    CHECK(r->first_delay_us == 0u && r->late);
+    CHECK(r->cam_req.first_delay_us == 0u);
+
+    // (b) Moderate setup delay (100 us strobe arm + 85 us physical fall lag = 185 us
+    //     of 225 us target) reduces remaining first_delay_us accurately (~40 us, late=false).
+    boot();
+    set_pi(true, true);
+    g_path_mm = 42.0f;
+    g_snap_provide_bump = true;
+    shot_set_cfg(&c);
+    g_beam_on = true;
+    g_strobe_arm_delay_us = 100u;
+    CHECK(shot_arm(true));
+    g_det_ev_next.t_last_fall_min_us = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us = g_now_us - 80u;
+    g_det_ev_next.t_ref_us           = g_now_us;
+    g_det_ev_pending = true;
+    shot_step();
+    cam_word(0u); shot_step(); completed(); shot_step(); cam_word(CAM_WORD_END);
+    run_shot_steps();
+    r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_FIRED && !r->used_fallback);
+    CHECK(!r->late && r->first_delay_us >= 35u && r->first_delay_us <= 45u);
+    CHECK(r->cam_req.first_delay_us == r->first_delay_us);
+
+    // (c) On-time positive control (0 us strobe arm + 85 us physical fall lag -> ~140 us, late=false).
+    boot();
+    set_pi(true, true);
+    g_path_mm = 42.0f;
+    g_snap_provide_bump = true;
+    shot_set_cfg(&c);
+    g_beam_on = true;
+    g_strobe_arm_delay_us = 0u;
+    CHECK(shot_arm(true));
+    g_det_ev_next.t_last_fall_min_us = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us = g_now_us - 80u;
+    g_det_ev_next.t_ref_us           = g_now_us;
+    g_det_ev_pending = true;
+    shot_step();
+    cam_word(0u); shot_step(); completed(); shot_step(); cam_word(CAM_WORD_END);
+    run_shot_steps();
+    r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_FIRED && !r->used_fallback);
+    CHECK(!r->late && r->first_delay_us >= 135u && r->first_delay_us <= 145u);
+    return true;
+}
+
+// V132-F4: Absolute launch deadline carried all the way to PIO trigger rise in
+// camera_start_for_deadline(). Exercises:
+//  (1) Preemption/delay injected AFTER strobe_gated_arm_profile() during camera
+//      setup (+130 us after +100 us strobe arm on 225 us target -> budget
+//      exhausted -> first_delay_us == 0 AND late == true!).
+//  (2) Unexpected 2 us stall inside the IRQ-masked launch bracket with 1 us
+//      residual -> post-launch re-evaluation reports late == true!
+//  (3) On-time positive control: g_trig_rise_us + first_delay_us == target_fire_us!
+static bool v132_f4_camera_deadline_preemption_and_bracket_stall(void) {
+    // RH bin 42, v = 42.0 m/s, x_ref = 27.9 mm -> target offset = 225 us from fall ref.
+    shot_cfg_t c = *shot_cfg();
+    c.x_ref_mm = 27.9f;
+
+    // 1. +100 us strobe arm + +130 us camera setup = 230 us > 225 us -> expired!
+    boot();
+    set_pi(true, true);
+    g_path_mm = 42.0f;
+    g_snap_provide_bump = true;
+    shot_set_cfg(&c);
+    g_beam_on = true;
+    g_strobe_arm_delay_us = 100u;
+    g_cam_setup_delay_us  = 130u;
+    CHECK(shot_arm(true));
+    memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
+    g_det_ev_next.seq = 1u;
+    g_det_ev_next.t_last_fall_min_us  = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us  = g_now_us - 80u;
+    g_det_ev_next.fall_uncertainty_us = 10u;
+    g_det_ev_next.t_ref_us            = g_now_us;
+    g_det_ev_next.age_us              = 80u;
+    g_det_ev_next.cmp_transit_us      = 980u;
+    g_det_ev_next.fragments           = 1u;
+    g_det_ev_pending = true;
+    shot_step();
+    cam_word(0u); shot_step(); completed(); shot_step(); cam_word(CAM_WORD_END);
+    run_shot_steps();
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_FIRED && !r->used_fallback);
+    CHECK(r->first_delay_us == 0u && r->late);
+    CHECK(r->cam_req.first_delay_us == 0u);
+
+    // 2. 1 us residual + 2 us tail stall inside launch bracket -> late == true!
+    boot();
+    set_pi(true, true);
+    g_path_mm = 42.0f;
+    g_snap_provide_bump = true;
+    shot_set_cfg(&c);
+    g_beam_on = true;
+    // Physical fall lag = 85 us; strobe arm = 100 us; cam setup = 39 us -> 224 us (1 us residual).
+    // Then 2 us stall inside launch bracket -> trigger rises at +226 us -> late == true!
+    g_strobe_arm_delay_us = 100u;
+    g_cam_setup_delay_us  = 39u;
+    g_cam_launch_stall_us = 2u;
+    CHECK(shot_arm(true));
+    g_det_ev_next.t_last_fall_min_us = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us = g_now_us - 80u;
+    g_det_ev_next.t_ref_us           = g_now_us;
+    g_det_ev_pending = true;
+    shot_step();
+    cam_word(0u); shot_step(); completed(); shot_step(); cam_word(CAM_WORD_END);
+    run_shot_steps();
+    r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_FIRED && !r->used_fallback);
+    CHECK(r->late);
+
+    // 3. On-time positive control: 85 us fall lag + 50 us strobe + 30 us cam setup = 165 us
+    //    -> 60 us remaining, late == false, g_trig_rise_us + first_delay_us == target_fire_us!
+    boot();
+    set_pi(true, true);
+    g_path_mm = 42.0f;
+    g_snap_provide_bump = true;
+    shot_set_cfg(&c);
+    g_beam_on = true;
+    g_strobe_arm_delay_us = 50u;
+    g_cam_setup_delay_us  = 30u;
+    CHECK(shot_arm(true));
+    const uint64_t fall_ref = g_now_us - 85u;
+    g_det_ev_next.t_last_fall_min_us = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us = g_now_us - 80u;
+    g_det_ev_next.t_ref_us           = g_now_us;
+    g_det_ev_pending = true;
+    shot_step();
+    cam_word(0u); shot_step(); completed(); shot_step(); cam_word(CAM_WORD_END);
+    run_shot_steps();
+    r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_FIRED && !r->used_fallback);
+    CHECK(!r->late && r->first_delay_us == 60u);
+    CHECK(g_trig_rise_us + (uint64_t)r->first_delay_us == fall_ref + 225u);
+    return true;
+}
+
+// V131-N1 & V131-N4: Early abort in step_analysing reports lut_bin == NO_BIN,
+// and shot_set_cfg() caps cam_timeout_us at CAM_TIMEOUT_MAX_US (50000 us).
+static bool v131_n1_n4_early_abort_sentinel_and_timeout_cap(void) {
+    boot();
+    shot_cfg_t c = *shot_cfg();
+    c.cam_timeout_us = CAM_TIMEOUT_MAX_US + 1u; // 50001 > 50000 -> rejected (default 20000)
+    shot_set_cfg(&c);
+    CHECK(shot_cfg()->cam_timeout_us == SHOT_CAM_TIMEOUT_DEFAULT);
+
+    c.cam_timeout_us = CAM_TIMEOUT_MAX_US; // 50000 -> accepted
+    shot_set_cfg(&c);
+    CHECK(shot_cfg()->cam_timeout_us == CAM_TIMEOUT_MAX_US);
+
+    // V132-N2: Real early detected-shot abort in step_analysing() (fault raised
+    // during adc_armed_snapshot() in step_triggered()) -> end == SHOT_END_ABORTED,
+    // ended_in == SHOT_ANALYSING, test == false, lut_bin == STROBE_LUT_NO_BIN!
+    boot();
+    set_pi(true, true);
+    g_beam_on = true;
+    g_fault_on_snap = true;
+    CHECK(shot_arm(true));
+    memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
+    g_det_ev_next.seq = 1u;
+    g_det_ev_next.t_last_fall_min_us  = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us  = g_now_us - 80u;
+    g_det_ev_next.fall_uncertainty_us = 10u;
+    g_det_ev_next.t_ref_us            = g_now_us;
+    g_det_ev_next.age_us              = 80u;
+    g_det_ev_next.cmp_transit_us      = 980u;
+    g_det_ev_next.fragments           = 1u;
+    g_det_ev_pending = true;
+    shot_step(); // TRIGGERED -> snapshot raises fault -> ANALYSING aborts early -> LOGGING
+    run_shot_steps();
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r != NULL && !r->test && r->end == SHOT_END_ABORTED &&
+          r->ended_in == SHOT_ANALYSING && r->lut_bin == STROBE_LUT_NO_BIN);
+    return true;
+}
+
+// V133-F1: Camera manual trigger high and nonzero/unsettled dry strobe gate
+// must be refused on shot_arm(true), must immediately disarm + drop READY in
+// shot_step() if invalidated while armed, and must allow clean re-arm once
+// returned to safe low/zero & settled.
+static bool v133_f1_camera_trigger_and_dry_gate_ownership(void) {
+    // 1. Camera trigger already held high -> shot_arm(true) REFUSED, READY stays 0!
+    boot();
+    set_pi(true, true);
+    g_beam_on = true;
+    CHECK(camera_manual_trigger(true) == CAM_START_OK);
+    CHECK(camera_trigger_is_high());
+    CHECK(!shot_arm(true));
+    CHECK(shot_state() == SHOT_IDLE && !gpio_get_out_level(PIN_SYSTEM_READY));
+    // Lowering trigger (safe-off) allows clean subsequent arm!
+    CHECK(camera_manual_trigger(false) == CAM_START_OK);
+    CHECK(!camera_trigger_is_high());
+    CHECK(shot_arm(true));
+    CHECK(shot_state() == SHOT_ARMED && gpio_get_out_level(PIN_SYSTEM_READY));
+
+    // 2. If trigger becomes high externally while SHOT_ARMED, shot_step()
+    //    immediately disarms and drops PIN_SYSTEM_READY!
+    CHECK(camera_manual_trigger(true) == CAM_START_OK);
+    shot_step();
+    CHECK(shot_state() == SHOT_IDLE && !gpio_get_out_level(PIN_SYSTEM_READY));
+    CHECK(camera_manual_trigger(false) == CAM_START_OK);
+
+    // 3. Nonzero dry strobe gate -> shot_arm(true) REFUSED, READY stays 0!
+    CHECK(strobe_gate_set(100u) == STROBE_OK);
+    CHECK(!strobe_dry_gate_ready());
+    CHECK(!shot_arm(true));
+    CHECK(shot_state() == SHOT_IDLE && !gpio_get_out_level(PIN_SYSTEM_READY));
+    // Returning gate to 0 and settling allows clean subsequent arm!
+    CHECK(strobe_gate_set(0u) == STROBE_OK);
+    g_now_us += (uint64_t)DAC_SETTLE_MS * 1000u + 1000u;
+    CHECK(strobe_dry_gate_ready());
+    CHECK(shot_arm(true));
+    CHECK(shot_state() == SHOT_ARMED && gpio_get_out_level(PIN_SYSTEM_READY));
+
+    // 4. If gate becomes nonzero while SHOT_ARMED, shot_step() disarms & drops READY!
+    CHECK(strobe_gate_set(50u) == STROBE_OK);
+    shot_step();
+    CHECK(shot_state() == SHOT_IDLE && !gpio_get_out_level(PIN_SYSTEM_READY));
+    // Safe zero + settle -> re-arm succeeds!
+    CHECK(strobe_gate_set(0u) == STROBE_OK);
+    g_now_us += (uint64_t)DAC_SETTLE_MS * 1000u + 1000u;
+    CHECK(shot_arm(true));
+    CHECK(shot_state() == SHOT_ARMED && gpio_get_out_level(PIN_SYSTEM_READY));
+    CHECK(shot_arm(false));
+    return true;
+}
+
+// V133-F4: Sub-tick launch phase + PIO enable-to-set pipeline tolerance, AND
+// explicit refusal when requested first_delay_us exceeds cam_timeout_us (never
+// silently clamping to timeout_us and reporting FIRED, late=0).
+static bool v133_f4_subtick_pipeline_tolerance_and_timeout_clip(void) {
+    shot_cfg_t c = *shot_cfg();
+    c.x_ref_mm = 27.9f;
+
+    // 1. Exact V133-F4 sub-tick counterexample: target = t_before + 60 us,
+    //    t_after - t_before == 1 tick (real trigger rise could be at +1.5..+1.99 us,
+    //    pushing early FIRE past target + CAM_DEADLINE_TOL_NS) -> MUST mark late == true!
+    boot();
+    set_pi(true, true);
+    g_path_mm = 42.0f;
+    g_snap_provide_bump = true;
+    shot_set_cfg(&c);
+    g_beam_on = true;
+    g_strobe_arm_delay_us = 50u;
+    g_cam_setup_delay_us  = 30u;
+    g_cam_launch_stall_us = 1u; // t_after == t_before + 1 -> upper bound > target + 1200 ns
+    CHECK(shot_arm(true));
+    g_det_ev_next.seq = 1u;
+    g_det_ev_next.t_last_fall_min_us  = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us  = g_now_us - 80u;
+    g_det_ev_next.fall_uncertainty_us = 10u;
+    g_det_ev_next.t_ref_us            = g_now_us;
+    g_det_ev_next.age_us              = 80u;
+    g_det_ev_next.cmp_transit_us      = 980u;
+    g_det_ev_next.fragments           = 1u;
+    g_det_ev_pending = true;
+    shot_step();
+    cam_word(0u); shot_step(); completed(); shot_step(); cam_word(CAM_WORD_END);
+    run_shot_steps();
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_FIRED && !r->used_fallback);
+    CHECK(r->late); // Honest! Sub-tick phase could exceed CAM_DEADLINE_TOL_NS!
+
+    // 2. Exact V133-F4 timeout-clip counterexample: cam_timeout_us = 100 us on
+    //    a 42 m/s, x_ref=27.9 mm shot targeting fall+225 launched at fall+85
+    //    (remaining delay = 140 us > 100 us). MUST refuse cleanly with
+    //    SHOT_END_REFUSED / CAM_START_DELAY_EXCEEDS_TIMEOUT (NEVER silently fire
+    //    early at fall+185 with late=0!).
+    boot();
+    set_pi(true, true);
+    g_path_mm = 42.0f;
+    g_snap_provide_bump = true;
+    c.cam_timeout_us = 100u;
+    shot_set_cfg(&c);
+    CHECK(shot_cfg()->cam_timeout_us == 100u);
+    g_beam_on = true;
+    CHECK(shot_arm(true));
+    g_det_ev_next.t_last_fall_min_us  = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us  = g_now_us - 80u;
+    g_det_ev_next.t_ref_us            = g_now_us;
+    g_det_ev_pending = true;
+    shot_step();
+    run_shot_steps();
+    r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_REFUSED);
+    CHECK(r->cam_start == CAM_START_DELAY_EXCEEDS_TIMEOUT);
+    CHECK(r->plan_err == CAM_PLAN_TIMEOUT);
+    CHECK(!camera_busy());
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -760,6 +1581,17 @@ int main(int argc, char **argv) {
         TEST(live_pi_sense_lost), TEST(live_pi_sense_rises),
         TEST(live_arm_refused_unsettled),
         TEST(live_with_pi_keeps_operator_watchdog),
+        TEST(wp3_detected_shot_dry_e2e),
+        TEST(wp3_detected_shot_fallback_and_guards),
+        TEST(v130_f1_pi_pin_guards),
+        TEST(v130_f3_shot_arm_rollback_and_ownership),
+        TEST(v130_f6_decoy_rejection_and_n2_custom_and_sentinel),
+        TEST(v131_f5_optical_controls_and_refused_arm_hpf),
+        TEST(v131_f6_first_delay_subtracts_setup_and_reports_late),
+        TEST(v131_n1_n4_early_abort_sentinel_and_timeout_cap),
+        TEST(v132_f4_camera_deadline_preemption_and_bracket_stall),
+        TEST(v133_f1_camera_trigger_and_dry_gate_ownership),
+        TEST(v133_f4_subtick_pipeline_tolerance_and_timeout_clip),
 #undef TEST
     };
     if (argc == 2) {

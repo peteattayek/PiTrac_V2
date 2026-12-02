@@ -344,6 +344,10 @@ strobe_refusal_t strobe_gate_set(uint16_t level) {
 
 uint16_t strobe_gate_level(void) { return s_gate_level; }
 
+bool strobe_dry_gate_ready(void) {
+    return s_inited && !s_live && !s_busy && !gate_output_nonzero();
+}
+
 // ---------------------------------------------------------------------------
 // The engine, shared by dry and live firings.
 // ---------------------------------------------------------------------------
@@ -701,14 +705,9 @@ const char *strobe_run_text(strobe_run_t r) {
 // Camera-gated burst (Phase 7). Dry only; see strobe.h.
 // ---------------------------------------------------------------------------
 
-bool strobe_gated_arm(const strobe_burst_t *b, uint32_t gate_window_us, strobe_result_t *out) {
-    strobe_result_t r;
-    size_t n = 0;
-    // Busy first, before prepare() touches s_words (see refuse_if_busy()). The
-    // running burst's record is left alone.
-    if (refuse_if_busy(&r)) { if (out) *out = r; return false; }
-    s_gated_done = false;
-    if (!prepare(b, (uint32_t)STROBE_SW_MAX_US, false, &r, &n)) goto fail;
+static bool gated_arm_prepared(strobe_result_t *rp, size_t n,
+                               uint32_t gate_window_us, strobe_result_t *out) {
+    strobe_result_t r = *rp;
 
     // Dry only: the live readback (ADC0 in BURST around a firing whose moment the
     // CPU knows in advance) is not built for a firing the camera times.
@@ -788,6 +787,59 @@ fail:
     s_gated_r = r;
     if (out) *out = r;
     return false;
+}
+
+bool strobe_gated_arm(const strobe_burst_t *b, uint32_t gate_window_us, strobe_result_t *out) {
+    strobe_result_t r;
+    size_t n = 0;
+    // Busy first, before prepare() touches s_words (see refuse_if_busy()). The
+    // running burst's record is left alone.
+    if (refuse_if_busy(&r)) { if (out) *out = r; return false; }
+    s_gated_done = false;
+    if (!prepare(b, (uint32_t)STROBE_SW_MAX_US, false, &r, &n)) {
+        s_last = r;
+        s_gated_r = r;
+        if (out) *out = r;
+        return false;
+    }
+    return gated_arm_prepared(&r, n, gate_window_us, out);
+}
+
+bool strobe_gated_arm_profile(const strobe_profile_t *p, uint32_t gate_window_us, strobe_result_t *out) {
+    strobe_result_t r;
+    memset(&r, 0, sizeof r);
+    if (refuse_if_busy(&r)) { if (out) *out = r; return false; }
+    s_gated_done = false;
+    if (!p) {
+        r.outcome   = STROBE_RUN_INVALID;
+        r.burst_err = STROBE_BURST_COUNT;
+        s_last = s_gated_r = r;
+        if (out) *out = r;
+        return false;
+    }
+    r.burst_err = strobe_validate_profile(p, (uint32_t)STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US);
+    if (r.burst_err != STROBE_BURST_OK) {
+        r.outcome = STROBE_RUN_INVALID;
+        s_last = s_gated_r = r;
+        if (out) *out = r;
+        return false;
+    }
+    const size_t n = strobe_encode_profile(p, s_words, sizeof(s_words) / sizeof(s_words[0]));
+    if (n == 0u) {
+        r.outcome   = STROBE_RUN_INVALID;
+        r.burst_err = STROBE_BURST_COUNT;
+        s_last = s_gated_r = r;
+        if (out) *out = r;
+        return false;
+    }
+    r.valid          = true;
+    r.burst.count    = p->count;
+    r.burst.width_us = p->width_us[0];
+    r.burst.gap_us   = (p->count > 1u) ? p->gap_us[0] : 0u;
+    r.max_width_us   = (uint32_t)STROBE_SW_MAX_US;
+    r.words          = (uint32_t)n;
+    r.expected_us    = strobe_profile_duration_us(p);
+    return gated_arm_prepared(&r, n, gate_window_us, out);
 }
 
 // Over: GPIO25 back to SIO low first (engine_reset()), then the record.

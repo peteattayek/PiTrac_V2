@@ -168,7 +168,9 @@ static bool lut_all_134_present_bins(void) {
             strobe_pattern_result_t res;
             float v = (b == STROBE_LUT_BIN_MAX) ? STROBE_V_MAX_MPS : ((float)b + 0.5f);
             CHECK(strobe_build_pattern(&cfg, v, &res) == STROBE_PLAN_OK);
-            CHECK(res.lut_bin == b && res.lut_flags == e->flags);
+            CHECK(res.lut_attempted_bin == b && res.lut_flags == e->flags);
+            if (res.used_fallback) CHECK(res.lut_bin == STROBE_LUT_NO_BIN);
+            else                   CHECK(res.lut_bin == b);
             CHECK(strobe_validate_profile(&res.profile, STROBE_SW_MAX_US,
                                           STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_OK);
 
@@ -197,21 +199,25 @@ static bool lut_all_134_present_bins(void) {
     CHECK(fallback_total > 0u);
 
     // Check bin 23 is EMPTY -> fallback even when require_slot0 is false.
+    // V131-N1: applied lut_bin MUST be STROBE_LUT_NO_BIN while lut_attempted_bin == 23.
     strobe_pattern_cfg_t cfg;
     strobe_pattern_cfg_default(&cfg, STROBE_PAT_LUT);
     cfg.require_slot0 = false;
     strobe_pattern_result_t r23;
     CHECK(strobe_build_pattern(&cfg, 23.0f, &r23) == STROBE_PLAN_OK);
     CHECK(r23.used_fallback && (r23.lut_flags & STROBE_LUT_F_EMPTY));
+    CHECK(r23.lut_bin == STROBE_LUT_NO_BIN && r23.lut_attempted_bin == 23u);
 
-    // Check bin 9 (RH, NO_SLOT0): works with require_slot0=false (nonzero offset),
-    // falls back when require_slot0=true.
+    // Check bin 9 (RH, NO_SLOT0): works with require_slot0=false (nonzero offset,
+    // lut_bin == 9), falls back when require_slot0=true (lut_bin == NO_BIN, attempted == 9).
     strobe_pattern_result_t r9;
     CHECK(strobe_build_pattern(&cfg, 9.5f, &r9) == STROBE_PLAN_OK);
     CHECK(!r9.used_fallback && r9.first_slot_offset_us > 0u && r9.profile.count == 4u);
+    CHECK(r9.lut_bin == 9u && r9.lut_attempted_bin == 9u);
     cfg.require_slot0 = true;
     CHECK(strobe_build_pattern(&cfg, 9.5f, &r9) == STROBE_PLAN_OK);
     CHECK(r9.used_fallback && r9.first_slot_offset_us == 0u);
+    CHECK(r9.lut_bin == STROBE_LUT_NO_BIN && r9.lut_attempted_bin == 9u);
 
     // Check bin 4 (71.1 ms span) passes dry 150 ms and is refused by live 30 ms.
     strobe_pattern_result_t r4;
@@ -534,6 +540,39 @@ static bool first_delay_geometry(void) {
     return true;
 }
 
+// V130-N2: Non-LUT planners emit STROBE_LUT_NO_BIN (0xFF, never 0), and
+// invalid/empty CUSTOM returns STROBE_PLAN_INVALID_CUSTOM + STROBE_LUT_F_CUSTOM_INVALID.
+static bool v130_n2_non_lut_sentinel_and_custom_err(void) {
+    strobe_pattern_cfg_t cfg;
+    strobe_pattern_result_t res;
+
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_SHORT);
+    CHECK(strobe_build_pattern(&cfg, 40.0f, &res) == STROBE_PLAN_OK);
+    CHECK(res.lut_bin == STROBE_LUT_NO_BIN);
+
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_MIXED);
+    CHECK(strobe_build_pattern(&cfg, 40.0f, &res) == STROBE_PLAN_OK);
+    CHECK(res.lut_bin == STROBE_LUT_NO_BIN);
+
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_UPSTREAM);
+    CHECK(strobe_build_pattern(&cfg, 0.0f, &res) == STROBE_PLAN_OK);
+    CHECK(res.lut_bin == STROBE_LUT_NO_BIN);
+
+    // Empty CUSTOM -> distinct error STROBE_PLAN_INVALID_CUSTOM + STROBE_LUT_F_CUSTOM_INVALID.
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_CUSTOM);
+    CHECK(strobe_build_pattern(&cfg, 40.0f, &res) == STROBE_PLAN_INVALID_CUSTOM);
+    CHECK(res.lut_bin == STROBE_LUT_NO_BIN);
+    CHECK(res.lut_flags == STROBE_LUT_F_CUSTOM_INVALID);
+    CHECK(res.lut_flags != STROBE_LUT_F_MISSING);
+
+    // Valid CUSTOM -> STROBE_PLAN_OK + STROBE_LUT_NO_BIN.
+    cfg.custom.count = 1u;
+    cfg.custom.width_us[0] = 10u;
+    CHECK(strobe_build_pattern(&cfg, 40.0f, &res) == STROBE_PLAN_OK);
+    CHECK(res.lut_bin == STROBE_LUT_NO_BIN && res.lut_flags == STROBE_LUT_F_OK);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -547,6 +586,7 @@ int main(int argc, char **argv) {
         TEST(v125_f1_late_span_and_edge_cases),
         TEST(v126_f4_one_pulse_span_limit),
         TEST(first_delay_geometry),
+        TEST(v130_n2_non_lut_sentinel_and_custom_err),
 #undef TEST
     };
     if (argc == 2) {

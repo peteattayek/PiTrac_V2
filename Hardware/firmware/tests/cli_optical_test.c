@@ -1,0 +1,669 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 PiTrac contributors
+//
+// Host tests for V132-F1, V132-N1, V132-N2, V132-N4 through the common USB/Pi
+// CLI command handlers copied VERBATIM from src/cli.c (`cmd_beam`,
+// `cmd_threshold`, `cmd_shot`, `print_shot`, `cmd_strobe_prof`), linked against
+// REAL UNCHANGED src/beam.c, REAL src/shot.c, REAL src/camera.c, REAL
+// src/strobe.c, REAL src/service.c, and REAL src/detect_shot.c.
+
+#include "adc_engine.h"
+#include "beam.h"
+#include "board.h"
+#include "cam_plan.h"
+#include "camera.h"
+#include "detect.h"
+#include "detect_shot.h"
+#include "dma_safe.h"
+#include "pio_alloc.h"
+#include "power_fsm.h"
+#include "safe_state.h"
+#include "service.h"
+#include "shot.h"
+#include "strobe.h"
+#include "strobe_live.h"
+#include "strobe_lut.h"
+#include "strobe_plan.h"
+#include "strobe_profile.h"
+
+#include "hardware/clocks.h"
+#include "hardware/dma.h"
+#include "hardware/gpio.h"
+#include "hardware/pio.h"
+#include "hardware/pwm.h"
+#include "hardware/sync.h"
+#include "pico/stdlib.h"
+
+#include "cam_handshake.pio.h"
+#include "strobe_burst.pio.h"
+#include "strobe_gate.pio.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <math.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct { uint32_t io[48]; } mock_pads_hw_t;
+static mock_pads_hw_t g_pads_hw;
+static mock_pads_hw_t *const pads_bank0_hw = &g_pads_hw;
+#define PADS_BANK0_GPIO0_ISO_BITS (1u << 8)
+
+static const char *test_name;
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "%s:%d: %s failed: %s\n", __FILE__, __LINE__, test_name, #cond); \
+        return false; \
+    } \
+} while (0)
+
+// ---------------------------------------------------------------------------
+// Captured CLI output buffer
+// ---------------------------------------------------------------------------
+static char   g_out[8192];
+static size_t g_out_n;
+
+static void out_clear(void) { g_out_n = 0u; g_out[0] = '\0'; }
+
+static int cli_cap_printf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = 0;
+    if (g_out_n + 1u < sizeof g_out) {
+        n = vsnprintf(g_out + g_out_n, sizeof g_out - g_out_n, fmt, ap);
+        if (n > 0) {
+            size_t avail = sizeof g_out - 1u - g_out_n;
+            g_out_n += ((size_t)n < avail) ? (size_t)n : avail;
+            g_out[g_out_n] = '\0';
+        }
+    }
+    va_end(ap);
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// Hardware & peripheral stand-ins (GPIO, PWM, PIO, DMA, clock, power, detect)
+// ---------------------------------------------------------------------------
+static uint64_t g_now_us = 1000000u;
+
+uint32_t clock_get_hz(int c) { (void)c; return SYSCLK_HZ; }
+uint64_t time_us_64(void) { return g_now_us; }
+absolute_time_t get_absolute_time(void) { return g_now_us; }
+uint32_t to_ms_since_boot(absolute_time_t t) { return (uint32_t)(t / 1000u); }
+void sleep_ms(uint32_t ms) { g_now_us += (uint64_t)ms * 1000u; }
+void sleep_us(uint64_t us) { g_now_us += us; }
+void busy_wait_us(uint64_t us) { g_now_us += us; }
+void tight_loop_contents(void) {}
+int getchar_timeout_us(uint32_t us) { (void)us; return -1; }
+void watchdog_update(void) {}
+void watchdog_enable(uint32_t ms, bool pause) { (void)ms; (void)pause; }
+void watchdog_disable(void) {}
+uint32_t save_and_disable_interrupts(void) { return 0u; }
+void restore_interrupts(uint32_t s) { (void)s; }
+void standin_hard_assert(int ok, const char *what, const char *file, int line) {
+    if (!ok) {
+        fprintf(stderr, "hard_assert(%s) failed at %s:%d\n", what, file, line);
+        abort();
+    }
+}
+
+// GPIO model
+typedef struct { gpio_function_t fn; bool out, dir, pad; } pin_model_t;
+static pin_model_t g_pin[48];
+void gpio_init(uint p) { if (p < 48u) g_pin[p].fn = GPIO_FUNC_SIO; }
+void gpio_put(uint p, bool v) { if (p < 48u) { g_pin[p].out = v; if (g_pin[p].dir) g_pin[p].pad = v; } }
+void gpio_set_dir(uint p, bool out) { if (p < 48u) { g_pin[p].dir = out; if (out) g_pin[p].pad = g_pin[p].out; } }
+void gpio_set_function(uint p, gpio_function_t fn) { if (p < 48u) g_pin[p].fn = fn; }
+gpio_function_t gpio_get_function(uint p) { return p < 48u ? g_pin[p].fn : GPIO_FUNC_NULL; }
+bool gpio_is_dir_out(uint p) { return p < 48u ? g_pin[p].dir : false; }
+bool gpio_get_out_level(uint p) { return p < 48u ? g_pin[p].out : false; }
+bool gpio_get(uint p) { return p < 48u ? g_pin[p].pad : false; }
+void gpio_pull_up(uint p) { (void)p; }
+void gpio_pull_down(uint p) { (void)p; }
+void gpio_disable_pulls(uint p) { (void)p; }
+
+// PWM stand-in (used by REAL unchanged src/beam.c)
+static pwm_hw_t g_pwm;
+pwm_hw_t *pwm_hw = &g_pwm;
+uint16_t pwm_get_counter(uint s) { return s < 12u ? (uint16_t)g_pwm.slice[s].ctr : 0u; }
+uint pwm_gpio_to_slice_num(uint p) {
+    if (p >= 32u) return 8u + (((p - 32u) >> 1) & 3u);
+    return (p >> 1) & 7u;
+}
+uint pwm_gpio_to_channel(uint p) { return p & 1u; }
+pwm_config pwm_get_default_config(void) { pwm_config c = {0}; return c; }
+void pwm_config_set_clkdiv_int(pwm_config *c, uint d) { c->div = d << 4; }
+void pwm_config_set_wrap(pwm_config *c, uint16_t w) { c->top = w; }
+void pwm_init(uint s, const pwm_config *c, bool start) {
+    if (s < 12u) {
+        g_pwm.slice[s].div = c->div;
+        g_pwm.slice[s].top = c->top;
+        g_pwm.slice[s].csr = start ? 1u : 0u;
+        if (start) g_pwm.en |= (1u << s); else g_pwm.en &= ~(1u << s);
+    }
+}
+void pwm_set_chan_level(uint s, uint ch, uint16_t lvl) {
+    if (s >= 12u) return;
+    if (ch == 0u) g_pwm.slice[s].cc = (g_pwm.slice[s].cc & 0xFFFF0000u) | lvl;
+    else          g_pwm.slice[s].cc = (g_pwm.slice[s].cc & 0x0000FFFFu) | ((uint32_t)lvl << 16);
+}
+void pwm_set_counter(uint s, uint16_t v) { if (s < 12u) g_pwm.slice[s].ctr = v; }
+void pwm_set_enabled(uint s, bool en) {
+    if (s >= 12u) return;
+    if (en) { g_pwm.en |= (1u << s); g_pwm.slice[s].csr |= 1u; }
+    else    { g_pwm.en &= ~(1u << s); g_pwm.slice[s].csr &= ~1u; }
+}
+
+// PIO stand-in (used by REAL strobe.c and REAL camera.c)
+pio_hw_t standin_pio[3];
+static uint blk(PIO p) { return (uint)(p - standin_pio); }
+static bool g_pio_sm_en[3][4];
+static uint g_pio_pc[3][4];
+static uint g_pio_tx[3][4];
+static uint32_t g_pio_irq[3];
+static uint32_t g_pio_rx[3][4][8];
+static uint g_pio_rx_n[3][4];
+
+const pio_program_t strobe_burst_program = {
+    strobe_burst_program_instructions, (uint8_t)count_of(strobe_burst_program_instructions), -1
+};
+const pio_program_t strobe_gate_program = {
+    strobe_gate_program_instructions, (uint8_t)count_of(strobe_gate_program_instructions), -1
+};
+const pio_program_t cam_handshake_program = {
+    cam_handshake_program_instructions, (uint8_t)count_of(cam_handshake_program_instructions), -1
+};
+void strobe_burst_program_init(PIO p, uint sm, uint off, uint pin) { (void)p; (void)sm; (void)off; (void)pin; }
+void cam_handshake_program_init(PIO p, uint sm, uint off, uint t, uint s0, uint s1) {
+    (void)p; (void)sm; (void)off; (void)t; (void)s0; (void)s1;
+}
+
+uint pio_get_index(PIO p) { return blk(p); }
+uint pio_get_funcsel(PIO p) { return (uint)(GPIO_FUNC_PIO0 + blk(p)); }
+uint pio_get_gpio_base(PIO p) { (void)p; return 0u; }
+void pio_sm_claim(PIO p, uint sm) { (void)p; (void)sm; }
+int  pio_add_program(PIO p, const pio_program_t *prog) { (void)p; return 32 - (int)prog->length; }
+int  pio_add_program_at_offset(PIO p, const pio_program_t *prog, uint off) { (void)p; (void)prog; return (int)off; }
+void pio_sm_set_enabled(PIO p, uint sm, bool en) {
+    g_pio_sm_en[blk(p)][sm] = en;
+    if (en) p->ctrl |= (1u << sm); else p->ctrl &= ~(1u << sm);
+}
+void pio_sm_clear_fifos(PIO p, uint sm) { g_pio_tx[blk(p)][sm] = 0u; g_pio_rx_n[blk(p)][sm] = 0u; }
+void pio_sm_restart(PIO p, uint sm) { (void)p; (void)sm; }
+uint pio_encode_jmp(uint addr) { return addr & 31u; }
+void pio_sm_exec(PIO p, uint sm, uint instr) { g_pio_pc[blk(p)][sm] = instr & 31u; }
+void pio_sm_set_pins_with_mask(PIO p, uint sm, uint32_t v, uint32_t m) { (void)p; (void)sm; (void)v; (void)m; }
+void pio_sm_set_pindirs_with_mask(PIO p, uint sm, uint32_t d, uint32_t m) { (void)p; (void)sm; (void)d; (void)m; }
+void pio_gpio_init(PIO p, uint pin) { if (pin < 48u) g_pin[pin].fn = (gpio_function_t)(GPIO_FUNC_PIO0 + blk(p)); }
+uint pio_get_dreq(PIO p, uint sm, bool tx) { (void)p; (void)sm; (void)tx; return 0u; }
+uint pio_sm_get_pc(PIO p, uint sm) { return g_pio_pc[blk(p)][sm]; }
+uint pio_sm_get_tx_fifo_level(PIO p, uint sm) { return g_pio_tx[blk(p)][sm]; }
+uint pio_sm_get_rx_fifo_level(PIO p, uint sm) { return g_pio_rx_n[blk(p)][sm]; }
+bool pio_sm_is_rx_fifo_empty(PIO p, uint sm) { return g_pio_rx_n[blk(p)][sm] == 0u; }
+uint32_t pio_sm_get(PIO p, uint sm) {
+    uint b = blk(p);
+    if (g_pio_rx_n[b][sm] == 0u) return 0u;
+    uint32_t w = g_pio_rx[b][sm][0];
+    for (uint i = 1u; i < g_pio_rx_n[b][sm]; i++) g_pio_rx[b][sm][i - 1u] = g_pio_rx[b][sm][i];
+    g_pio_rx_n[b][sm]--;
+    return w;
+}
+void pio_sm_put(PIO p, uint sm, uint32_t v) { (void)p; (void)sm; (void)v; }
+bool pio_interrupt_get(PIO p, uint i) { return (g_pio_irq[blk(p)] & (1u << i)) != 0u; }
+void pio_interrupt_clear(PIO p, uint i) { g_pio_irq[blk(p)] &= ~(1u << i); }
+
+// DMA stand-in
+int dma_claim_unused_channel(bool req) { (void)req; return 3; }
+dma_channel_config dma_channel_get_default_config(uint ch) { (void)ch; dma_channel_config c = {0}; return c; }
+void channel_config_set_transfer_data_size(dma_channel_config *c, enum dma_channel_transfer_size s) { (void)c; (void)s; }
+void channel_config_set_read_increment(dma_channel_config *c, bool i) { (void)c; (void)i; }
+void channel_config_set_write_increment(dma_channel_config *c, bool i) { (void)c; (void)i; }
+void channel_config_set_dreq(dma_channel_config *c, uint d) { (void)c; (void)d; }
+void dma_channel_configure(uint ch, const dma_channel_config *c, volatile void *w,
+                           const volatile void *r, uint n, bool trig) {
+    (void)ch; (void)c; (void)w; (void)r;
+    if (trig) g_pio_tx[0][0] = n < 8u ? n : 8u;
+}
+dma_stop_t dma_stop_safely(unsigned ch) { (void)ch; dma_stop_t s = { true, false, false }; return s; }
+
+// Power, fault, ADC, detect stand-ins
+static bool         g_rails = true;
+static bool         g_pi_present = true;
+static bool         g_pi_3v3 = true;
+static fault_t      g_fault = FAULT_NONE;
+static adc_mode_t   g_adc_mode = ADC_MODE_IDLE;
+static bool         g_adc_shot_owned = false;
+static hpf_mode_t   g_hpf_mode = HPF_TRACK;
+static bool         g_det_armed = false;
+static bool         g_det_shot_mode = false;
+static float        g_thresh_duty = 0.50f;
+static float        g_thresh_vref = 3.30f;
+static unsigned     g_thresh_writes = 0u;
+static unsigned     g_thresh_sweeps = 0u;
+static bool         g_det_ev_pending = false;
+static detect_shot_event_t g_det_ev_next;
+
+bool power_rails_ready(void) { return g_rails; }
+bool power_pi_present(void) { return g_pi_present; }
+bool power_pi_3v3_sensed(void) { return g_pi_3v3; }
+pstate_t power_fsm_state(void) { return g_rails ? PS_RUNNING : PS_STANDBY; }
+const char *power_state_name(pstate_t s) { return s == PS_RUNNING ? "RUNNING" : "STANDBY"; }
+void panel_update(void) {}
+void panel_onboard_update(void) {}
+absolute_time_t make_timeout_time_ms(uint32_t ms) { return g_now_us + (uint64_t)ms * 1000u; }
+int64_t absolute_time_diff_us(absolute_time_t from, absolute_time_t to) { return (int64_t)to - (int64_t)from; }
+typedef struct { uint32_t ctrl; } mock_wd_t;
+static mock_wd_t g_wd;
+mock_wd_t *mock_watchdog_hw = &g_wd;
+size_t adc_ring_written(void) { return 0u; }
+bool adc_ring_snapshot(adc_ring_snap_t *s) { (void)s; return false; }
+uint32_t adc_cycles_per_sample(void) { return 300u; }
+uint16_t detect_threshold_level(void) { return (uint16_t)(g_thresh_duty * 1024.0f); }
+bool detect_comparator(void) { return false; }
+void power_fsm_step(void) {}
+void panel_step(void) {}
+void detect_service(void) {}
+void pi_link_service(void) {}
+fault_t fault_current(void) { return g_fault; }
+void fault_raise(fault_t f) { if (g_fault == FAULT_NONE) g_fault = f; }
+uint32_t fault_generation(void) { return 0u; }
+const char *fault_name(fault_t f) { return f == FAULT_NONE ? "NONE" : "FAULT"; }
+
+void adc_engine_set_mode(adc_mode_t m) { g_adc_mode = m; }
+adc_mode_t adc_engine_mode(void) { return g_adc_mode; }
+bool adc_ring_running(void) { return g_adc_mode != ADC_MODE_OFF; }
+void adc_engine_set_shot_owned(bool owned) { g_adc_shot_owned = owned; }
+bool adc_engine_shot_owned(void) { return g_adc_shot_owned; }
+bool adc_engine_bench_capture_active(void) { return false; }
+uint16_t adc_read_avg(uint ch, uint n) { (void)ch; (void)n; return 500u; }
+float adc_read_volts(uint ch, uint n) { (void)ch; (void)n; return 0.40f; }
+size_t adc_ring_freeze_copy(uint c, uint64_t s, uint16_t *d, size_t n,
+                            bool *o, uint64_t *t, size_t *w) {
+    (void)c; (void)s; (void)d; (void)n;
+    if (o) *o = false; if (t) *t = g_now_us; if (w) *w = 0u;
+    return 0u;
+}
+uint32_t adc_ring_freeze_flags(void) { return 0u; }
+bool adc_armed_snapshot(size_t need, uint16_t *ch5, uint16_t *ch7,
+                        size_t cap, adc_armed_snap_meta_t *meta) {
+    if (meta) memset(meta, 0, sizeof *meta);
+    if (!ch5 || cap == 0u) return false;
+    size_t n = (need <= cap) ? need : cap;
+    if (n < 600u) n = (cap >= 600u) ? 600u : cap;
+    for (size_t i = 0u; i < n; i++) {
+        ch5[i] = 100u;
+        if (ch7) ch7[i] = 100u;
+    }
+    // 42.0 m/s pass: width = 125 samples @ 125 ksps = 1000 us, path = 42 mm.
+    for (size_t k = 11u; k <= 135u && k < n; k++) ch5[k] = 2000u;
+    if (meta) {
+        meta->valid_samples   = n;
+        meta->decim           = 1u;
+        meta->rate_hz         = 125000u;
+        meta->t_snap_us       = g_now_us;
+        meta->t_newest_min_us = g_now_us - 4u;
+        meta->t_newest_max_us = g_now_us;
+    }
+    return true;
+}
+
+bool detect_armed(void) { return g_det_armed; }
+bool detect_arm_shot(bool on, struct detect_shot_fsm *fsm) {
+    (void)fsm;
+    if (on) {
+        if (g_det_armed) return false;
+        g_det_armed = true;
+        g_det_shot_mode = true;
+        return true;
+    }
+    if (!g_det_shot_mode) return true;
+    g_det_armed = false;
+    g_det_shot_mode = false;
+    return true;
+}
+bool detect_shot_step(struct detect_shot_fsm *fsm, struct detect_shot_event *ev) {
+    (void)fsm;
+    if (!g_det_shot_mode || !g_det_ev_pending) return false;
+    g_det_ev_pending = false;
+    if (ev) *ev = g_det_ev_next;
+    return true;
+}
+float detect_path_mm(void) { return 42.0f; }
+bool detect_hpf_set(hpf_mode_t m) {
+    if (!g_rails) return false;
+    g_hpf_mode = m;
+    gpio_put(PIN_HPF_TOGGLE, m == HPF_TRACK ? HPF_SEL_TRACK : HPF_SEL_HOLD);
+    return true;
+}
+hpf_mode_t detect_hpf_mode(void) { return g_hpf_mode; }
+bool detect_comparator_high(void) { return false; }
+void detect_threshold_set_duty(float d) { g_thresh_duty = d; g_thresh_writes++; }
+void detect_threshold_set_volts(float v) { g_thresh_duty = v / g_thresh_vref; g_thresh_writes++; }
+void detect_threshold_set_vref(float v) { g_thresh_vref = v; g_thresh_writes++; }
+float detect_threshold_duty(void) { return g_thresh_duty; }
+float detect_threshold_volts(void) { return g_thresh_duty * g_thresh_vref; }
+float detect_threshold_vref(void) { return g_thresh_vref; }
+void detect_threshold_sweep(threshold_sweep_t *out, float lo, float hi, uint16_t steps) {
+    (void)lo; (void)hi; (void)steps;
+    g_thresh_sweeps++;
+    if (out) memset(out, 0, sizeof *out);
+}
+
+static double cyc_us(uint32_t cyc, uint32_t sys_hz) {
+    return sys_hz ? (double)cyc * 1e6 / (double)sys_hz : 0.0;
+}
+
+static uint32_t beam_sweep_steps(uint32_t f0, uint32_t f1, uint32_t n, uint32_t dw, yield_t *why) {
+    (void)f0; (void)f1; (void)n; (void)dw;
+    if (why) *why = YIELD_OK;
+    return 0u;
+}
+
+// Redirect printf inside extracted CLI handlers into g_out[].
+#define printf cli_cap_printf
+#include "cli_optical_extract.c"
+#undef printf
+
+// Test tokenizer/table invoking extracted production CLI handlers (not full
+// USB/Pi transport-to-dispatch; production USB and Pi paths share these handlers).
+static void run_cli(const char *line) {
+    char buf[256];
+    snprintf(buf, sizeof buf, "%s", line);
+    char *argv[16];
+    int argc = 0;
+    char *p = buf;
+    while (*p && argc < 16) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        argv[argc++] = p;
+        while (*p && !isspace((unsigned char)*p)) p++;
+        if (*p) *p++ = '\0';
+    }
+    if (argc == 0) return;
+    out_clear();
+    if (!strcmp(argv[0], "beam"))      cmd_beam(argc, argv);
+    else if (!strcmp(argv[0], "threshold")) cmd_threshold(argc, argv);
+    else if (!strcmp(argv[0], "shot")) cmd_shot(argc, argv);
+    else if (!strcmp(argv[0], "gpio")) cmd_gpio(argc, argv);
+    else if (!strcmp(argv[0], "strobe") && argc >= 2 && !strcmp(argv[1], "prof"))
+        cmd_strobe_prof(argc, argv);
+}
+
+static void boot_all(void) {
+    memset(g_pin, 0, sizeof g_pin);
+    for (unsigned p = 0u; p < 48u; p++) g_pin[p].fn = GPIO_FUNC_SIO;
+    memset(&g_pwm, 0, sizeof g_pwm);
+    memset(standin_pio, 0, sizeof standin_pio);
+    memset(g_pio_sm_en, 0, sizeof g_pio_sm_en);
+    memset(g_pio_pc, 0, sizeof g_pio_pc);
+    memset(g_pio_tx, 0, sizeof g_pio_tx);
+    memset(g_pio_irq, 0, sizeof g_pio_irq);
+    memset(g_pio_rx_n, 0, sizeof g_pio_rx_n);
+    memset(&g_pads_hw, 0, sizeof g_pads_hw);
+    g_now_us = 1000000u;
+    g_rails = true;
+    g_pi_present = true;
+    g_pi_3v3 = true;
+    g_fault = FAULT_NONE;
+    g_adc_mode = ADC_MODE_IDLE;
+    g_adc_shot_owned = false;
+    g_hpf_mode = HPF_TRACK;
+    g_det_armed = false;
+    g_det_shot_mode = false;
+    g_thresh_duty = 0.50f;
+    g_thresh_vref = 3.30f;
+    g_thresh_writes = 0u;
+    g_thresh_sweeps = 0u;
+    g_det_ev_pending = false;
+
+    gpio_set_dir(PIN_HPF_TOGGLE, true);
+    gpio_set_dir(PIN_SYSTEM_READY, true);
+    gpio_set_dir(PIN_IRQ_OUT, true);
+    gpio_set_function(PIN_PULSE_LIMIT_DIS, GPIO_FUNC_SIO);
+    gpio_set_dir(PIN_PULSE_LIMIT_DIS, true);
+    gpio_put(PIN_PULSE_LIMIT_DIS, 0);
+    gpio_set_dir(PIN_STROBE_PULSE, true);
+    gpio_put(PIN_STROBE_PULSE, 0);
+    gpio_set_dir(PIN_CAM_TRIGGER, true);
+    gpio_put(PIN_CAM_TRIGGER, 0);
+
+    beam_init();
+    strobe_init();
+    g_now_us += 1000000u; // let strobe gate settle
+    camera_init();
+    shot_init();
+}
+
+// V132-F1: Through the common USB/Pi CLI command boundary + REAL beam.c + REAL shot.c:
+//  1. `beam duty 0` before arm -> `shot arm` REFUSED, READY stays 0!
+//  2. Restore `beam duty 5` -> `shot arm` succeeds, READY == 1!
+//  3. `threshold duty/volts/sweep` and `beam duty 10 / freq / phase` while armed ->
+//     ALL REFUSED (no threshold write, no sweep, no fabricated trigger edge)!
+//  4. Read-only `threshold` status while armed -> ALLOWED!
+//  5. `beam duty 0` while armed -> NEVER refused (safety stop!), immediately disarms
+//     to SHOT_IDLE and drops READY to 0!
+//  6. Positive re-arm after `beam duty 5` succeeds cleanly!
+static bool v132_f1_zero_duty_and_threshold_guards(void) {
+    boot_all();
+
+    // Turn beam on at 5%, then set duty 0 before arm -> shot arm MUST refuse!
+    run_cli("beam on");
+    run_cli("beam duty 0");
+    CHECK(beam_enabled() && beam_level() == 0u);
+    run_cli("shot arm");
+    CHECK(strstr(g_out, "REFUSED") != NULL);
+    CHECK(shot_state() == SHOT_IDLE);
+    CHECK(!gpio_get_out_level(PIN_SYSTEM_READY));
+
+    // Restore beam duty to 5% -> shot arm succeeds!
+    run_cli("beam duty 5");
+    CHECK(beam_enabled() && beam_level() > 0u);
+    run_cli("shot arm");
+    CHECK(shot_state() == SHOT_ARMED);
+    CHECK(gpio_get_out_level(PIN_SYSTEM_READY));
+
+    // Disruptive threshold setters & sweep while armed -> ALL REFUSED!
+    const unsigned w0 = g_thresh_writes, s0 = g_thresh_sweeps;
+    run_cli("threshold duty 20");
+    CHECK(strstr(g_out, "REFUSED") != NULL && g_thresh_writes == w0);
+    run_cli("threshold volts 1.0");
+    CHECK(strstr(g_out, "REFUSED") != NULL && g_thresh_writes == w0);
+    run_cli("threshold sweep 10 90 4");
+    CHECK(strstr(g_out, "REFUSED") != NULL && g_thresh_sweeps == s0);
+
+    // Disruptive nonzero beam setters while armed -> ALL REFUSED!
+    const uint32_t lvl_before = beam_level();
+    const uint32_t freq_before = beam_actual_freq_hz();
+    run_cli("beam duty 10");
+    CHECK(strstr(g_out, "REFUSED") != NULL && beam_level() == lvl_before);
+    run_cli("beam freq 100000");
+    CHECK(strstr(g_out, "REFUSED") != NULL && beam_actual_freq_hz() == freq_before);
+    run_cli("beam phase 10");
+    CHECK(strstr(g_out, "REFUSED") != NULL);
+
+    // Read-only `threshold` status while armed -> ALLOWED!
+    run_cli("threshold");
+    CHECK(strstr(g_out, "REFUSED") == NULL && strstr(g_out, "threshold:") != NULL);
+    CHECK(shot_state() == SHOT_ARMED && gpio_get_out_level(PIN_SYSTEM_READY));
+
+    // `beam duty 0` while armed -> safety stop NEVER refused; immediately disarms!
+    run_cli("beam duty 0");
+    CHECK(strstr(g_out, "REFUSED") == NULL);
+    CHECK(beam_level() == 0u);
+    CHECK(shot_state() == SHOT_IDLE);
+    CHECK(!gpio_get_out_level(PIN_SYSTEM_READY));
+
+    // Also verify shot_step() catches direct beam_set_duty(0) while armed!
+    run_cli("beam duty 5");
+    run_cli("shot arm");
+    CHECK(shot_state() == SHOT_ARMED && gpio_get_out_level(PIN_SYSTEM_READY));
+    beam_set_duty(0.0f);
+    shot_step();
+    CHECK(shot_state() == SHOT_IDLE && !gpio_get_out_level(PIN_SYSTEM_READY));
+
+    // Normal re-arm after restoring duty > 0 succeeds!
+    run_cli("beam duty 5");
+    run_cli("shot arm");
+    CHECK(shot_state() == SHOT_ARMED && gpio_get_out_level(PIN_SYSTEM_READY));
+    return true;
+}
+
+// V132-N1: `shot cfg` mutations refused while armed, read-only allowed, accepted in IDLE.
+static bool v132_n1_shot_cfg_refused_while_armed(void) {
+    boot_all();
+    run_cli("beam on");
+    run_cli("beam duty 5");
+    run_cli("shot arm");
+    CHECK(shot_state() == SHOT_ARMED);
+
+    const uint32_t q_before = shot_cfg()->quiet_us;
+    run_cli("shot cfg quiet 1500");
+    CHECK(strstr(g_out, "REFUSED") != NULL);
+    CHECK(shot_cfg()->quiet_us == q_before);
+
+    // Direct API guard as well:
+    shot_cfg_t c = *shot_cfg();
+    c.quiet_us = 1500u;
+    shot_set_cfg(&c);
+    CHECK(shot_cfg()->quiet_us == q_before);
+
+    // Read-only `shot cfg` while armed succeeds:
+    run_cli("shot cfg");
+    CHECK(strstr(g_out, "shot cfg :") != NULL);
+
+    // Disarm -> accepted in SHOT_IDLE:
+    run_cli("shot disarm");
+    CHECK(shot_state() == SHOT_IDLE);
+    run_cli("shot cfg quiet 1500");
+    CHECK(strstr(g_out, "updated") != NULL);
+    CHECK(shot_cfg()->quiet_us == 1500u);
+    return true;
+}
+
+// V132-N2 & V132-N4:
+//  - `print_shot()` for a detected shot prints actual profile pulse count/widths
+//    (NOT "DRY burst 0 x 0 us").
+//  - `strobe prof lut 5.0` (missing bin 5 -> fallback) prints "applied=none" and
+//    "attempted=5" (NOT raw "bin=255").
+static bool v132_n2_n4_cam_profile_text_and_strobe_prof_lut(void) {
+    boot_all();
+    run_cli("beam on");
+    run_cli("beam duty 5");
+    run_cli("shot arm");
+    CHECK(shot_state() == SHOT_ARMED);
+
+    // Trigger a real detected shot (42.0 m/s -> RH bin 42).
+    memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
+    g_det_ev_next.seq = 1u;
+    g_det_ev_next.t_last_fall_min_us  = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us  = g_now_us - 80u;
+    g_det_ev_next.fall_uncertainty_us = 10u;
+    g_det_ev_next.t_ref_us            = g_now_us;
+    g_det_ev_next.age_us              = 80u;
+    g_det_ev_next.cmp_transit_us      = 980u;
+    g_det_ev_next.fragments           = 1u;
+    g_det_ev_pending = true;
+    shot_step();
+    // Push camera ready + end words and strobe completion.
+    g_pio_rx[1][0][0] = 0u; g_pio_rx_n[1][0] = 1u;
+    shot_step();
+    g_pio_pc[0][0] = 32u - strobe_burst_program.length;
+    g_pio_irq[0] |= 1u;
+    shot_step();
+    g_pio_rx[1][0][0] = CAM_WORD_END; g_pio_rx_n[1][0] = 1u;
+    for (int i = 0; i < 6 && shot_state() != SHOT_IDLE; i++) shot_step();
+
+    const shot_result_t *s = shot_last_ref();
+    CHECK(s != NULL && !s->test && s->end == SHOT_END_FIRED && s->profile.count > 0u);
+
+    // V132-N2 + V133-N2: Check actual operator-facing `print_shot()` DRY profile
+    // line itself (exact prefix, pulse count, p0 width, and mode -- never satisfied
+    // by generic "pulses" on the FIRED line!).
+    out_clear();
+    print_shot(s);
+    CHECK(strstr(g_out, "DRY burst 0 x 0 us") == NULL);
+    {
+        char want_prof[128];
+        snprintf(want_prof, sizeof want_prof, "strobe   : DRY profile %lu pulses (p0=%lu us,",
+                 (unsigned long)s->profile.count,
+                 (unsigned long)(s->profile.count ? s->profile.width_us[0] : 0u));
+        CHECK(strstr(g_out, want_prof) != NULL);
+        CHECK(strstr(g_out, strobe_pattern_mode_name(s->pattern_mode)) != NULL);
+    }
+
+    // V132-N4: `strobe prof lut 5.0` (missing bin 5) prints applied=none attempted=5, NOT 255!
+    run_cli("strobe prof lut 5.0");
+    CHECK(strstr(g_out, "applied=none") != NULL);
+    CHECK(strstr(g_out, "attempted=5") != NULL);
+    CHECK(strstr(g_out, "255") == NULL);
+
+    // Positive control: `strobe prof lut 42.0` prints applied=42!
+    run_cli("strobe prof lut 42.0");
+    CHECK(strstr(g_out, "applied=42") != NULL);
+    return true;
+}
+
+// V133-F1: Real extracted `cmd_gpio` refuses `gpio 10 1` while SHOT_ARMED,
+// keeping READY valid; `gpio 10 0` is always permitted; arming while trigger
+// is high is refused.
+static bool v133_f1_cli_gpio10_excluded_while_armed(void) {
+    boot_all();
+    run_cli("beam on");
+    run_cli("beam duty 10");
+    run_cli("shot arm");
+    CHECK(shot_state() == SHOT_ARMED && gpio_get_out_level(PIN_SYSTEM_READY));
+
+    // Manual camera trigger high MUST be refused while SHOT_ARMED!
+    run_cli("gpio 10 1");
+    CHECK(strstr(g_out, "REFUSED") != NULL);
+    CHECK(!camera_trigger_is_high());
+    CHECK(shot_state() == SHOT_ARMED && gpio_get_out_level(PIN_SYSTEM_READY));
+
+    // Safe low (`gpio 10 0`) is always admitted!
+    run_cli("gpio 10 0");
+    CHECK(strstr(g_out, "REFUSED") == NULL);
+    CHECK(!camera_trigger_is_high());
+
+    // Disarm -> `gpio 10 1` succeeds -> `shot arm` refused while trigger high!
+    run_cli("shot disarm");
+    CHECK(shot_state() == SHOT_IDLE);
+    run_cli("gpio 10 1");
+    CHECK(camera_trigger_is_high());
+    run_cli("shot arm");
+    CHECK(shot_state() == SHOT_IDLE && !gpio_get_out_level(PIN_SYSTEM_READY));
+
+    // Lower trigger -> re-arm succeeds!
+    run_cli("gpio 10 0");
+    CHECK(!camera_trigger_is_high());
+    run_cli("shot arm");
+    CHECK(shot_state() == SHOT_ARMED && gpio_get_out_level(PIN_SYSTEM_READY));
+    run_cli("shot disarm");
+    return true;
+}
+
+int main(int argc, char **argv) {
+    static const struct { const char *name; bool (*run)(void); } cases[] = {
+#define TEST(n) { #n, n }
+        TEST(v132_f1_zero_duty_and_threshold_guards),
+        TEST(v132_n1_shot_cfg_refused_while_armed),
+        TEST(v132_n2_n4_cam_profile_text_and_strobe_prof_lut),
+        TEST(v133_f1_cli_gpio10_excluded_while_armed),
+#undef TEST
+    };
+    if (argc == 2) {
+        for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+            if (strcmp(argv[1], cases[i].name) != 0) continue;
+            test_name = cases[i].name;
+            if (!cases[i].run()) return 1;
+            printf("PASS %s\n", test_name);
+            return 0;
+        }
+    }
+    fprintf(stderr, "Expected one registered test name\n");
+    return 2;
+}

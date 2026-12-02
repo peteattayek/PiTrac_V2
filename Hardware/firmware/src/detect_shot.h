@@ -115,7 +115,7 @@ typedef struct {
     uint32_t quiet_us;         // required LOW quiet window after last falling edge
 } detect_shot_cfg_t;
 
-typedef struct {
+typedef struct detect_shot_event {
     uint32_t seq;
     uint64_t t_first_fall_min_us; // lower bound on first fragment's physical falling edge
     uint64_t t_first_fall_max_us; // upper bound on first fragment's physical falling edge
@@ -130,7 +130,7 @@ typedef struct {
     uint16_t fragments;           // number of fragments merged in this pass
 } detect_shot_event_t;
 
-typedef struct {
+typedef struct detect_shot_fsm {
     detect_shot_cfg_t   cfg;
     detect_shot_state_t state;
     uint32_t            seq;
@@ -228,46 +228,85 @@ void detect_shot_note_overflow(detect_shot_fsm_t *fsm, uint64_t now_us);
 bool detect_shot_poll(detect_shot_fsm_t *fsm, uint64_t now_us, bool pio_active,
                       detect_shot_event_t *out);
 
+// V131-F4: Bracket-bounded variant separating the lower bound on the SM PC
+// observation (`t_pc_min_us`, sampled BEFORE pio_sm_get_pc) from the upper
+// bound on bracket completion (`t_obs_max_us`, sampled AFTER rx_empty/rxstall).
+// Arming the quiet span and recording active SM observations use `t_obs_max_us`
+// (conservative upper bound); confirming elapsed quiet duration requires
+// `t_pc_min_us - t_quiet_arm_us >= quiet_us + DETECT_PIO_QUIET_MARGIN_US`
+// (conservative lower bound on separation between actual idle-PC observations).
+bool detect_shot_poll_bounded(detect_shot_fsm_t *fsm,
+                              uint64_t t_pc_min_us,
+                              uint64_t t_obs_max_us,
+                              bool pio_active,
+                              detect_shot_event_t *out);
+
 // ---------------------------------------------------------------------------
 // Snapshot-based ADC5 refinement (decoupled from live DMA ring; A9 / D2(A))
 // ---------------------------------------------------------------------------
 
 typedef struct {
-    const uint16_t *ch5;       // newest-first 12-bit detect samples
-    const uint16_t *ch7;       // optional newest-first 12-bit mic samples (may be NULL)
-    size_t          len;       // valid samples in ch5[]
-    size_t          mic_len;   // valid samples in ch7[]
-    uint32_t        rate_hz;   // effective per-channel sample rate (250k or 125k)
-    uint8_t         decim;     // 1 (250 ksps) or 2 (125 ksps)
-    bool            lapped;    // true if DMA overtook tail or guard bracket >= 28 ms
-    bool            hw_err;    // true if FCS.OVER/UNDER, DMA bus error, or ring restart
-    bool            conv_err;  // true if any copied/averaged sample had bit 15 set
-    uint64_t        t_snap_us; // conservative bracket timestamp when snapshot began
+    const uint16_t *ch5;             // newest-first 12-bit detect samples
+    const uint16_t *ch7;             // optional newest-first 12-bit mic samples (may be NULL)
+    size_t          len;             // valid samples in ch5[]
+    size_t          mic_len;         // valid samples in ch7[]
+    uint32_t        rate_hz;         // effective per-channel sample rate (125k or 62.5k in 4-ch Option B)
+    uint8_t         decim;           // 1 (125 ksps) or 2 (62.5 ksps)
+    bool            lapped;          // true if DMA overtook tail or guard bracket >= 28 ms
+    bool            hw_err;          // true if FCS.OVER/UNDER, DMA bus error, stalled ring, or restart
+    bool            conv_err;        // true if any copied/averaged sample had bit 15 set
+    uint64_t        t_snap_us;       // conservative bracket timestamp when snapshot began
+    uint64_t        t_newest_min_us; // conservative lower bound on ch5[0] sample time (0 => use t_snap_us)
+    uint64_t        t_newest_max_us; // conservative upper bound on ch5[0] sample time (0 => use t_snap_us)
 } detect_shot_snap_t;
 
 typedef struct {
     uint16_t quality;          // detect_quality_t bitmask (DQ_*)
     uint32_t adc_transit_ns;   // 50 %-of-own-peak interpolated width (ns); 0 if invalid
+    uint32_t adc_transit_lo_ns;// inner crossing-bracket width at thr_hi (ns); <= adc_transit_ns
+    uint32_t adc_transit_hi_ns;// outer crossing-bracket width at thr_lo (ns); >= adc_transit_ns
     uint16_t adc_peak;         // peak above baseline (codes)
     uint16_t adc_baseline;     // pre-bump baseline (codes)
     uint16_t adc_sat_samples;  // samples >= DETECT_SAT_CODE
     int16_t  adc_asym_q8;      // (midpoint - peak) / span, Q8
     float    speed_mps;        // path_mm / adc_transit_ns when speed_valid, else 0
+    float    speed_lo_mps;     // lower speed bound from adc_transit_hi_ns when speed_valid, else 0
+    float    speed_hi_mps;     // upper speed bound from adc_transit_lo_ns when speed_valid, else 0
     bool     speed_valid;      // true only when path_mm > 0 and no disqualifying DQ_* flag
 } detect_shot_refined_t;
 
-// Compute how many raw ARMED-rate (250 ksps) samples per channel are needed
-// to hold the bump plus its pre-bump baseline for a pass of `cmp_transit_us`
-// observed `age_us` after the falling edge.
+// Compute how many raw ARMED-rate (125 ksps in 4-ch Option B) samples per
+// channel are needed to hold the bump plus its pre-bump baseline for a pass of
+// `cmp_transit_us` observed `age_us` after the falling edge.
 size_t detect_shot_needed_samples(uint32_t cmp_transit_us, uint16_t fragments,
                                   uint64_t age_us, uint32_t raw_rate_hz);
 
-// Run 50 %-of-own-peak refinement on an immutable snapshot.
+// Run 50 %-of-own-peak refinement on an immutable snapshot for a point age_us.
+// Always preserves DQ_CHATTER when fragments > 1, even on DQ_NO_ADC (V130-N2).
 uint16_t detect_shot_refine(const detect_shot_snap_t *snap,
                             uint32_t cmp_transit_us,
                             uint16_t fragments,
                             uint64_t age_us,
                             float path_mm,
                             detect_shot_refined_t *out);
+
+// Run 50 %-of-own-peak refinement bound to the event's feasible fall interval
+// [ev->t_last_fall_min_us, ev->t_last_fall_max_us] at snapshot time
+// snap->t_snap_us (V130-F6). Accounts for both ev->fall_uncertainty_us and
+// elapsed offset (snap->t_snap_us - ev->t_ref_us). Rejects inconsistent clocks,
+// wide/ambiguous fall intervals (delayed drain), and falling crossings outside
+// the feasible interval so a decoy bump cannot certify a valid speed.
+uint16_t detect_shot_refine_event(const detect_shot_snap_t *snap,
+                                  const detect_shot_event_t *ev,
+                                  float path_mm,
+                                  detect_shot_refined_t *out);
+
+// V133-F6 + V139-N1 + V140-N1: Exact count of snap->ch5[] ADC sample reads
+// across all passes (baseline, poison/sat, excursion segmentation, edge
+// crossings, and flank flatness) of the most recent detect_shot_refine() or
+// detect_shot_refine_event() call on EVERY exit path (0 on null/hw_err/invalid-
+// timestamp exits, exact count including the poisoned read on bit-15 poison
+// exits, <= 6 * snap->len worst case on completed scans; O(1) stack).
+uint32_t detect_shot_last_scan_ops(void);
 
 #endif // PITRAC_DETECT_SHOT_H

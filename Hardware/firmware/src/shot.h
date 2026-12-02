@@ -13,15 +13,21 @@
 // power_fsm.c is power, cli.c is the operator interface. With nowhere to live,
 // it would have leaked into cli.c one command at a time.
 //
-// STATUS 2026-11-10 (Phase 7 firmware):
-//   - CAM_WAIT and FIRING are real, for a TEST shot started from the CLI
-//     (`cam shot`, `cam trig`; BENCH_P5_P7_MIC_CAMERA.md 7a/7b): the camera
-//     handshake in PIO1 (camera.h) and a DRY camera-gated burst in PIO0
-//     (strobe_gated_arm()). The strobe fires at max(first delay, t_cam), timed in
-//     hardware; a camera timeout latches FAULT_CAM_TIMEOUT and fires nothing.
-//   - A DETECTED pass (SHOT_ARMED, reached only through shot_arm(), which nothing
-//     calls yet) ends SHOT_END_NOT_IMPLEMENTED after ANALYSING: there is no ball
-//     speed, so no schedule and no first delay to fire with (audit SHOT-02).
+// STATUS 2026-11-30 (Checkpoint 2, DRY ONLY):
+//   - TEST shots (`cam shot`, `cam trig`; BENCH_P5_P7_MIC_CAMERA.md 7a/7b) run
+//     the camera handshake in PIO1 (camera.h) and a DRY camera-gated burst in
+//     PIO0 (strobe_gated_arm()). A camera timeout latches FAULT_CAM_TIMEOUT
+//     and proves the strobe gate stayed closed.
+//   - DETECTED shots (`shot arm|disarm|last|cfg`, WP3 DRY ONLY) arm the HPF
+//     (HPF_HOLD), exclusive PIO2 SM0 shot mode (detect_arm_shot()), and 4-ch
+//     ADC_MODE_ARMED ({5V_IN, TIA, DETECT, MIC} @ 125 ksps/ch, keeping +5V_IN
+//     fresh). On trigger, shot.c quenches the beam, disarms PIO2 SM0, copies
+//     the immutable ch5/ch7 snapshot into static BSS buffers BEFORE returning
+//     ADC to IDLE (A9), refines speed bound to the feasible fall interval at
+//     snapshot time, plans a variable-width profile (or D4 upstream fallback),
+//     and arms a single-stage DRY camera-gated burst (strobe_gated_arm_profile();
+//     STROBE_REFUSE_GATED_LIVE remains unconditionally enforced; WP5 live
+//     firing is not wired).
 //   - Every state that waits has a deadline (audit SHOT-01).
 //
 // ---------------------------------------------------------------------------
@@ -31,10 +37,10 @@
 // restarts it and changes the stride, so every ch5 and ch7 sample already
 // captured becomes UNREADABLE -- not stale, unreadable.
 //
-// So the firing path MUST finish all ch5/ch7 analysis before switching to
-// BURST. shot_step() is the only place that should ever select BURST for a shot,
-// and only from SHOT_FIRING, which a detected pass reaches only after
-// SHOT_ANALYSING. The test shot fires DRY and never touches the ADC mode.
+// So the firing path MUST copy the immutable ch5/ch7 snapshot into static BSS
+// buffers BEFORE leaving ADC_MODE_ARMED (to IDLE in dry WP3, or to BURST in
+// future live WP5). Analysis runs on that immutable copy while ADC is already
+// in IDLE/BURST. The test shot fires DRY and never touches the ADC mode.
 // ---------------------------------------------------------------------------
 
 #ifndef PITRAC_SHOT_H
@@ -43,18 +49,41 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "adc_engine.h"
 #include "cam_plan.h"
 #include "camera.h"
+#include "detect_shot.h"
 #include "strobe.h"
+#include "strobe_profile.h"
+
+// Minimum service-polled PIN_IRQ_OUT high deadline (us). Driven and cleared by
+// shot_step() polling (not a hardware-timed exact 1000 us pulse); dropped
+// immediately if live Pi 3V3 sense or rails are lost.
+#define SHOT_IRQ_PULSE_US         1000u
+#define SHOT_CAM_TIMEOUT_DEFAULT 20000u   // default camera strobe wait timeout (us)
+
+typedef struct {
+    float                 x_ref_mm;       // calibrated reference x (mm past sheet center)
+    uint32_t              quiet_us;       // detect_shot quiet window (us)
+    uint32_t              min_transit_us; // detect_shot min 1 MHz-sampled HIGH envelope (us)
+    strobe_hand_t         hand;           // STROBE_HAND_RH or STROBE_HAND_LH
+    strobe_pattern_mode_t pattern_mode;   // STROBE_PAT_LUT .. STROBE_PAT_CUSTOM
+    uint32_t              cam_timeout_us; // camera handshake wait timeout (us)
+    strobe_profile_t      custom;         // explicit profile when pattern_mode == CUSTOM
+} shot_cfg_t;
+
+void shot_cfg_default(shot_cfg_t *out);
+const shot_cfg_t *shot_cfg(void);
+void shot_set_cfg(const shot_cfg_t *cfg);
 
 typedef enum {
     SHOT_IDLE = 0,     // nothing running. Nothing is watching the comparator.
     SHOT_ARMED,        // HPF in HOLD, detect armed, waiting for an edge
-    SHOT_TRIGGERED,    // an edge closed a pass; hand it to analysis
-    SHOT_ANALYSING,    // ch5 refinement + ch7 mic. MUST complete before BURST
+    SHOT_TRIGGERED,    // an edge closed a pass; copy ch5/ch7 snapshot before leaving ARMED
+    SHOT_ANALYSING,    // ch5 refinement + profile planning + dry strobe gate arm before trigger
     SHOT_CAM_WAIT,     // trigger high, waiting on both strobe returns (camera.h)
     SHOT_FIRING,       // FIRE given or due; the burst and the hold running
-    SHOT_LOGGING,      // record the shot, then back to IDLE (test) or ARMED
+    SHOT_LOGGING,      // record the shot, then ALWAYS return to SHOT_IDLE (never auto-rearms)
     SHOT_ABORT,        // something unexpected; unwind safely
     SHOT__COUNT
 } shot_state_t;
@@ -72,9 +101,11 @@ void shot_init(void);
 // that yields (strobe_run(), strobe_gate_set(), pitrac_yield_ms()).
 void shot_step(void);
 
-// Arm / disarm the detected-pass sequence. Distinct from detect_arm(), which only
-// starts the PIO edge timer: this also owns the HPF mode and the ADC mode.
-// Nothing calls it yet (no CLI path): a detected pass has nothing to fire with.
+// Arm / disarm the detected-pass sequence (called by `shot arm` / `shot disarm`,
+// DRY ONLY in Checkpoint 2). Distinct from detect_arm(), which only starts the
+// PIO edge timer: this also owns the HPF mode, exclusive PIO2 SM0 shot mode,
+// exclusive ADC ownership, and PIN_SYSTEM_READY. Disarming from SHOT_IDLE is a
+// no-op and never tears down a bench-owned detector.
 bool shot_arm(bool on);
 
 typedef enum {
@@ -118,6 +149,22 @@ typedef struct {
     strobe_gate_seen_t gate;         // the strobe gate as the stopped engine showed it
                                      // (strobe.h); UNKNOWN when no burst was armed
     uint8_t          pulses_fired;   // the burst's count when it completed, else 0
+
+    // WP3 / WP6 detected-shot telemetry & plan (populated when !test; zeroed for test shots)
+    detect_shot_event_t   det_ev;
+    detect_shot_refined_t refined;
+    adc_armed_snap_meta_t snap_meta;
+    strobe_hand_t         hand;
+    strobe_pattern_mode_t pattern_mode;
+    strobe_profile_t      profile;
+    uint8_t               lut_bin;        // 0..100, or 0xFF if none/fallback
+    uint8_t               lut_flags;      // STROBE_LUT_F_* (actual table/custom flags; never overloaded for interval uncertainty)
+    bool                  used_fallback;  // D4 upstream driver fallback used
+    bool                  interval_rejected; // V141-N1: fallback triggered by [speed_lo, speed_hi] plan/timing uncertainty
+    bool                  late;           // true if target fire deadline was missed at PIO trigger-rise boundary
+    uint32_t              first_delay_us; // actual delay programmed at PIO trigger-rise boundary (ref: physical fall midpoint)
+    uint32_t              analysis_us;    // physical fall ref -> PIO trigger-rise launch elapsed (incl. delivery, refine, plan, strobe arm, cam setup)
+    uint16_t              pulse_peak_ma[STROBE_PROFILE_MAX_PULSES]; // 0 in dry WP6
 } shot_result_t;
 
 // Start a test shot. Returns at once. false: refused and nothing was driven;
@@ -128,5 +175,6 @@ bool shot_test_start(const shot_test_req_t *req, shot_result_t *out);
 bool shot_busy(void);
 
 bool shot_last(shot_result_t *out);
+const shot_result_t *shot_last_ref(void);
 
 #endif // PITRAC_SHOT_H
