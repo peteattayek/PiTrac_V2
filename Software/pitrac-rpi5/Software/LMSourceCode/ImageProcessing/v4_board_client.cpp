@@ -54,6 +54,52 @@ int64_t JsonExtractInt64(const std::string& json, const std::string& key, int64_
     }
 }
 
+double JsonExtractDouble(const std::string& json, const std::string& key, double fallback = 0.0) {
+    const std::string needle = "\"" + key + "\":";
+    auto pos = json.find(needle);
+    if (pos == std::string::npos) return fallback;
+    pos += needle.size();
+    while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t')) ++pos;
+    try {
+        return std::stod(json.substr(pos));
+    } catch (...) {
+        return fallback;
+    }
+}
+
+void ParsePulsesArray(const std::string& json, bool live_mode, std::vector<ScheduledPulse>& out) {
+    out.clear();
+    const std::string needle = "\"pulses\":";
+    auto pos = json.find(needle);
+    if (pos == std::string::npos) return;
+    auto arr_start = json.find('[', pos + needle.size());
+    if (arr_start == std::string::npos) return;
+    auto arr_end = json.find(']', arr_start + 1);
+    if (arr_end == std::string::npos) return;
+
+    size_t cur = arr_start + 1;
+    uint8_t idx = 0;
+    while (cur < arr_end) {
+        auto obj_start = json.find('{', cur);
+        if (obj_start == std::string::npos || obj_start >= arr_end) break;
+        auto obj_end = json.find('}', obj_start + 1);
+        if (obj_end == std::string::npos || obj_end > arr_end) break;
+        const std::string obj = json.substr(obj_start, obj_end - obj_start + 1);
+
+        ScheduledPulse p{};
+        p.slot_index = idx++;
+        p.t_start_us = JsonExtractDouble(obj, "t_rise_us", 0.0);
+        p.width_us = JsonExtractDouble(obj, "width_us", 0.0);
+        const int64_t peak_ma = JsonExtractInt64(obj, "peak_ma", 0);
+        // Pulses in dry mode (live_mode == false), unwatched sentinel (0xFFFF), or
+        // extending past the 30 ms ADC0 watch window are never marked current_verified.
+        p.current_verified = live_mode && peak_ma > 0 && peak_ma != 0xFFFF &&
+                             (p.t_start_us + p.width_us) <= 30000.0;
+        out.push_back(p);
+        cur = obj_end + 1;
+    }
+}
+
 }  // namespace
 
 UnixSocketBoardClient::UnixSocketBoardClient(std::string socket_path)
@@ -232,10 +278,67 @@ bool UnixSocketBoardClient::PollFreshStatus(BoardStatusSnapshot& status_out) {
 }
 
 bool UnixSocketBoardClient::FetchRetainedReport(std::optional<BoardShotReport>& report_out, std::string& err_out) {
-    // Protocol 4 (image 1.23) does not implement WP6 binary shot reports yet;
-    // return cleanly with no report until WP6 op lands.
     report_out.reset();
     err_out.clear();
+    std::string resp;
+    if (!SendRpc("{\"op\":\"get_shot_report\",\"params\":{}}", resp, err_out)) {
+        return false;
+    }
+    if (!JsonContainsTrue(resp, "ok")) {
+        const std::string code = JsonExtractString(resp, "error");
+        if (code == "CAPABILITY_UNAVAILABLE") {
+            // Protocol 4 (image 1.23) has no binary shot-report op; degrade cleanly.
+            err_out.clear();
+            return true;
+        }
+        err_out = code + ": " + JsonExtractString(resp, "message");
+        return false;
+    }
+
+    const int64_t seq = JsonExtractInt64(resp, "seq", 0);
+    const std::string end_name = JsonExtractString(resp, "end_name");
+    if (seq == 0 && (end_name.empty() || end_name == "NONE")) {
+        return true;
+    }
+
+    BoardShotReport rep{};
+    rep.mcu_session = static_cast<uint32_t>(JsonExtractInt64(resp, "mcu_session", 0));
+    rep.shot_seq = static_cast<uint32_t>(seq);
+    rep.host_generation = static_cast<uint32_t>(JsonExtractInt64(resp, "host_generation", 0));
+    rep.trigger_kind = JsonContainsTrue(resp, "test") ? TriggerKind::kTest : TriggerKind::kDetected;
+    const bool live_mode = JsonContainsTrue(resp, "live");
+    rep.strobe_mode = live_mode ? StrobeMode::kLive : StrobeMode::kDry;
+
+    if (end_name == "FIRED") {
+        rep.cam_outcome = CamHandshakeOutcome::kDone;
+        rep.completion_state = BurstCompletionState::kComplete;
+    } else if (end_name == "HANDSHAKE") {
+        rep.cam_outcome = CamHandshakeOutcome::kDone;
+        rep.completion_state = BurstCompletionState::kUnknown;
+    } else if (end_name == "CAM_TIMEOUT") {
+        rep.cam_outcome = CamHandshakeOutcome::kTimeout;
+        rep.completion_state = BurstCompletionState::kAborted;
+    } else if (end_name == "ABORTED" || end_name == "REFUSED") {
+        rep.cam_outcome = CamHandshakeOutcome::kAborted;
+        rep.completion_state = BurstCompletionState::kAborted;
+    } else if (end_name == "ENGINE") {
+        rep.cam_outcome = CamHandshakeOutcome::kEngineError;
+        rep.completion_state = BurstCompletionState::kAborted;
+    } else {
+        rep.cam_outcome = CamHandshakeOutcome::kUnknown;
+        rep.completion_state = BurstCompletionState::kUnknown;
+    }
+
+    rep.t_cam_combined_us = JsonExtractDouble(resp, "t_cam_ns", 0.0) / 1000.0;
+    if (JsonContainsTrue(resp, "speed_valid")) {
+        rep.v_beam_mps = JsonExtractDouble(resp, "speed_mps", 0.0);
+    }
+    rep.observed_monotonic_ns = JsonExtractInt64(resp, "observed_monotonic_ns", 0);
+    ParsePulsesArray(resp, live_mode, rep.scheduled_pulses);
+
+    // Optional fields (t_cam0_us, t_cam1_us, cam_timeout_mask, board_uid,
+    // echoed_host_generation) remain std::nullopt because Protocol 5 does not emit them.
+    report_out = std::move(rep);
     return true;
 }
 

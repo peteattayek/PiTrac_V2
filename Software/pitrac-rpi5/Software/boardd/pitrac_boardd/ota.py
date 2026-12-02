@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 PiTrac contributors
 """Reviewed A/B TBYB OTA orchestration, LINK_HIST 16-word deltas, and shutdown check parser.
 

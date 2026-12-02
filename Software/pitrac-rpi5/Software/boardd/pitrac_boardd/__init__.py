@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 PiTrac contributors
 """PiTrac Board v4 serial-link daemon (pitrac-boardd).
 

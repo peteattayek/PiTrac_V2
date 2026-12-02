@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 PiTrac contributors
 """Durable pre-write ticket journal for Protocol 4 CLI commands (Rev 3.1 §5 B1).
 

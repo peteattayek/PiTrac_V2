@@ -16,29 +16,33 @@ This directory (`Software/pitrac-rpi5/`) is the clean staging mirror of **`PiTra
 | **Excluded Closed / Proprietary / Non-Source Paths** | `Software/LMSourceCode/ImageProcessing/ClosedSourceObjectFiles/` (`gs_e6_response.cpp.o`), `Software/LMSourceCode/ImageProcessing/gs_e6_response.cpp.o`, `SimulatorAssets/`, `.vscode/`, `.pitrac/`, `Thumbs.db`, `__pycache__/`, `.pytest_cache/` |
 | **ML Model Policy (`LICENSE.MODEL.md`)** | Official PiTrac collaboration with permission to use `yolo26-ball-detector` and `spin-predictor` (plus E6 integration). **Zero** model weights (`*.bin`, `*.param`, `*.onnx`, `*.pt`), closed binaries, or proprietary model fixtures are committed into `PiTrac_V2`; models load at runtime from `/etc/pitrac/models/` on the Pi under [LICENSE.MODEL.md](LICENSE.MODEL.md). |
 
-## 2. Option A Dual-License Provenance Record — `pitrac_link.py` ONLY
+## 2. Strong-Copyleft License Boundary & `pitrac_link.py` Sync Record
 
-Per owner decision (Rev 3.1 §0, Option A):
+Per owner licensing decision (`LICENSING.md` on `feature/fw-shot-path`, superseding the earlier Option A `GPL-2.0-only OR GPL-3.0-or-later` dual-license):
 
 | Field | Value |
 | :--- | :--- |
 | **Source File in `PiTrac_V2`** | `Hardware/firmware/pi/pitrac_link.py` *(read-only firmware tree; NOT modified by this branch)* |
-| **Source Commit SHA** | `9f532efe985c2265aa5e5c576c6be64ff6f2b693` (image `1.23`, independently reviewed `PASS`) |
-| **Verbatim Source SHA-256** | `9D64A6DD006F21D1F619864F84D0A18CE668620EBFC6A75D4AACBE053868A8F4` |
-| **Authorized Packaging Copy** | `Software/pitrac-rpi5/Software/boardd/pitrac_boardd/pitrac_link.py` |
-| **Dual-License Notice** | `SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later` (approved by PiTrac V2 copyright holder exclusively for `pitrac_link.py` so `pitrac-boardd` can ship inside `PiTracLM/PiTrac` alongside `GPL-2.0-only` `web-server` and `pitrac_lm`) |
-| **Permitted Adaptation in Packaging Copy** | Minimal additive `on_ticket=None` pre-write callback parameter in `Link.cli()` so `pitrac-boardd` durably `fsync`s `(session, ticket, intent, state="ISSUED")` before transmitting the first command byte; all Protocol 4 framing, CRC-16, ticketed retry/abort, and TBYB update logic remain byte-faithful to `9f532ef`. |
-| **Ongoing Sync Owner** | PiTrac V2 / PiTrac integration maintainer — whenever `Hardware/firmware/pi/pitrac_link.py` advances on `main`, re-sync `Software/boardd/pitrac_boardd/pitrac_link.py`, update the SHA-256 above, and re-run the `pitrac-boardd` + `test_pitrac_link` suites. |
+| **Source Commit SHA** | `0e39ec079b7d5c70f4816561ec00376007bd0d3b` (image `1.46`, Checkpoint 2 DRY ONLY, independently reviewed `PASS`) |
+| **Verbatim Source SHA-256** | `1AE12F6600EA8FC81DE08299978CCE1DDA602C8B09ED3220B00BD87692FEE560` |
+| **Synced Standalone Copy** | `Software/pitrac-rpi5/Software/boardd/pitrac_boardd/pitrac_link.py` |
+| **License Notice** | **`SPDX-License-Identifier: GPL-3.0-or-later`** — `pitrac-boardd` runs as its own isolated OS process (`pitrac-boardd.service`) communicating strictly over `/run/pitrac-boardd/board.sock` AF_UNIX IPC and never links into `GPL-2.0-only` `pitrac_lm`, so it keeps full GPLv3 anti-Tivoization and patent protections without downgrading to `GPL-2.0-only`. |
+| **Permitted Adaptation in Synced Copy** | Minimal additive `on_ticket=None` pre-write callback parameter in `Link.cli()` so `pitrac-boardd` durably `fsync`s `(session, ticket, intent, state="ISSUED")` before transmitting the first command byte; all Protocol 4 & Protocol 5 (`LINK_SHOT_REPORT` `0x05`) framing, CRC-16, ticketed retry/abort, and TBYB update logic remain byte-faithful to `0e39ec0`. |
+| **Ongoing Sync Owner** | PiTrac V2 / PiTrac integration maintainer — whenever `Hardware/firmware/pi/pitrac_link.py` advances on `feature/fw-shot-path` / `main`, re-sync `Software/boardd/pitrac_boardd/pitrac_link.py`, update the SHA-256 above, and re-run the `pitrac-boardd` + `test_pitrac_link` suites. |
 
-### Non-Relicensed `PiTrac_V2` Files (License Boundary Enforced)
-The following `PiTrac_V2` files remain strictly **`GPL-3.0-or-later`** and are **NOT** copied or relicensed as `GPL-2.0-only`:
-- `Hardware/firmware/pi/pitrac-rpi5-on.service` (SHA-256 `384BF871…D34A671`)
-- `Hardware/firmware/pi/pitrac-rpi5-on-shutdown.sh` (SHA-256 `8FBB5104…26ECCA413`)
-- `Hardware/firmware/pi/90-pitrac-persistent.conf`
-- `Hardware/firmware/pi/install.sh`
-- All `Hardware/firmware/src/*`, `Hardware/firmware/tests/*`, `Hardware/firmware/tools/*`, and `Software/camera-comparison/*`
+### Process/IPC Copyleft Boundary Rules
+1. **Strictly `GPL-3.0-or-later`** (standalone PiTrac V2 processes & tools — never linked into `GPL-2.0-only` binaries):
+   - All of `Software/pitrac-rpi5/Software/boardd/**` (`pitrac-boardd` daemon, client library, leases, OTA, journal, tests, docs)
+   - Standalone `Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/CameraTools/raw12_charuco_calibrator.py`
+   - All `Hardware/firmware/**` (including `Hardware/firmware/pi/pitrac-rpi5-on.service`, `pitrac-rpi5-on-shutdown.sh`, `90-pitrac-persistent.conf`, `install.sh`) and `Software/camera-comparison/**`
+2. **Strictly `AGPL-3.0-or-later`:** any new standalone PiTrac V2 web/network UI or API server authored outside upstream `GPL-2.0-only` `Software/web-server/`.
+3. **Strictly `GPL-2.0-only`** (reserved ONLY for upstream `PiTracLM/PiTrac` code and modules compiled/linked directly into upstream binaries):
+   - C++ modules compiled directly into `pitrac_lm` (`v4_hardware_profile.*`, `v4_board_client.*`, `v4l2_mira220_backend.*`, `shot_joiner.*`, `v2_pulse_matcher.*`, `stereo_reconstructor.*`, `v2_spin_estimator.*`, `v2_shot_pipeline.*`, and the clean-room `worker_thread.h`/`.cpp` replacing upstream's GPL-incompatible `CPOL-1.02` header)
+   - `v4_camd_main.cpp` while `pitrac_v4_camd` links upstream `GPL-2.0-only` `ncnn_detector.cpp` (in `meson.build`)
+   - Python/template modules imported directly inside upstream `GPL-2.0-only` `Software/web-server/`
 
-On Board v4 Pi installations, the V2 power-contract units are installed from the companion `pitrac-v2-board-support` package / `Hardware/firmware/pi/` directory under their original `GPL-3.0-or-later` license; all **newly authored** RPi 5 integration files under `Software/pitrac-rpi5/` carry `SPDX-License-Identifier: GPL-2.0-only`.
+### Upstream License Compliance Fix
+- **`worker_thread.h` / `worker_thread.cpp` (`CPOL-1.02` removal):** Upstream `PiTracLM/PiTrac` inherited `CPOL-1.02` (non-free, GPL-incompatible) in `Software/LMSourceCode/ImageProcessing/worker_thread.h`. Replaced cleanly from scratch under pure `GPL-2.0-only` using standard C++17 `std::thread`, `std::mutex`, `std::condition_variable`, and `std::atomic<bool>` while preserving the `GsThread` and `TimedCallbackThread` interfaces used by `gs_fsm.cpp` (and removing the unused `WorkerThread` sample class).
 
 ## 3. Release `.deb` Packaging Scope
 

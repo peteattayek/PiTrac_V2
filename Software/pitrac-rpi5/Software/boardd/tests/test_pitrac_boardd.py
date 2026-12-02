@@ -1,6 +1,6 @@
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 PiTrac contributors
-"""M1 pitrac-boardd tests against a real Protocol 4 fake RP2354B board."""
+"""M1/M4 pitrac-boardd tests against real Protocol 4 (1.23) and Protocol 5 (1.46) fake RP2354B boards."""
 
 from __future__ import annotations
 
@@ -59,6 +59,8 @@ class FakeBoardPort:
         self.next_ticket = 0
         self.tickets: dict[tuple[int, int], dict] = {}
         self.executed_commands: list[str] = []
+        self.cli_overrides: dict[str, str] = {}
+        self.shot_report_payload: bytes | None = None
 
         self.dec = pl.Decoder()
         self.rx = bytearray()
@@ -120,6 +122,19 @@ class FakeBoardPort:
             )
         elif f.type == pl.HIST:
             self._reply(f.type, f.seq, struct.pack("<B16I", 0, *self.hist))
+        elif f.type == pl.SHOT_REPORT:
+            if self.proto < pl.SHOT_PROTO:
+                self._reply(f.type, f.seq, struct.pack("<B", pl.E_LINK_UNKNOWN))
+                return
+            if self.shot_report_payload is not None:
+                self._reply(f.type, f.seq, self.shot_report_payload)
+            else:
+                empty = struct.pack(
+                    pl.SHOT_HDR,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    pl.SHOT_NO_LUT_BIN, 0, 0, 0, 0,
+                )
+                self._reply(f.type, f.seq, empty)
         elif f.type == pl.UPD_STATUS:
             self._reply(
                 f.type,
@@ -193,7 +208,8 @@ class FakeBoardPort:
                 return
             if rec["state"] == "issued":
                 self.executed_commands.append(line)
-                out = f"OK: {line}\n".encode("ascii")
+                out_str = self.cli_overrides.get(line, f"OK: {line}\n")
+                out = out_str.encode("ascii")
                 rec["state"] = "done"
                 rec["out"] = out
                 rec["crc"] = pl.crc16(out)
@@ -463,6 +479,126 @@ class TestPitracBoarddM1(unittest.TestCase):
         h0 = [0] * 16
         h1 = [1, 0, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         self.assertFalse(compute_hist_deltas(h0, h1)["clean_board_shutdown_verified"])
+
+    def test_protocol_5_1_46_dry_shot_arm_disarm_and_binary_report(self) -> None:
+        # Protocol 4 (1.23) fails closed on get_shot_report
+        r4 = self.core.handle_request(self.cam, {"op": "get_shot_report"})
+        self.assertFalse(r4["ok"])
+        self.assertEqual(r4["error"], "CAPABILITY_UNAVAILABLE")
+
+        # Stand up a Protocol 5 / image 1.46 (Checkpoint 2 DRY ONLY) fake board
+        board5 = FakeBoardPort(proto=5, version=(1 << 16) | 46, partitioned=True)
+        with tempfile.TemporaryDirectory() as td5:
+            core5 = BoardDaemonCore(
+                link_factory=lambda: pl.Link(board5, timeout=0.02, tries=2),
+                state_dir=pathlib.Path(td5),
+                clock_ms=lambda: self.now_ms,
+                stop_lm_fn=self._stop_lm,
+                poweroff_fn=self._poweroff,
+            )
+            boot = core5.connect_and_reconcile()
+            caps = boot["capabilities"]
+            self.assertEqual(caps["protocol"], 5)
+            self.assertEqual(caps["fw_version_str"], "1.46")
+            self.assertTrue(caps["detected_dry_pass_arm"])
+            self.assertTrue(caps["binary_shot_report"])
+            # Checkpoint 2 (1.46) is DRY ONLY: live attestation MUST stay False!
+            self.assertFalse(caps["live_strobe_attestation"])
+
+            # Cameras ready -> can_arm_dry True, can_arm_live MUST stay False
+            core5.handle_request(self.cam, {"op": "set_cameras_ready", "params": {"ready": True}})
+            st = core5.handle_request(self.web, {"op": "get_status"})
+            self.assertTrue(st["data"]["gates"]["can_arm_dry"])
+            self.assertFalse(st["data"]["gates"]["can_arm_live"])
+
+            # Acquire SHOT_SESSION; live arm MUST fail closed
+            self.assertTrue(core5.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["ok"])
+            live_ref = core5.handle_request(self.cam, {"op": "arm_shot", "params": {"strobe_live": True}})
+            self.assertFalse(live_ref["ok"])
+            self.assertEqual(live_ref["error"], "LIVE_NOT_ATTESTED")
+
+            # MCU refusal on `shot arm` fails cleanly without latching shot_armed
+            board5.cli_overrides["shot arm"] = "REFUSED: beam is off.\n"
+            ref = core5.handle_request(self.cam, {"op": "arm_shot", "params": {"strobe_live": False}})
+            self.assertFalse(ref["ok"])
+            self.assertEqual(ref["error"], "BOARD_REFUSED")
+            self.assertFalse(core5.leases.shot_armed)
+
+            # Successful dry arm issues `shot arm` over ticketed CLI
+            board5.cli_overrides["shot arm"] = "shot ARMED (dry only, hand RH, mode lut).\n"
+            arm = core5.handle_request(self.cam, {"op": "arm_shot", "params": {"strobe_live": False}})
+            self.assertTrue(arm["ok"])
+            self.assertEqual(arm["data"]["generation"], 1)
+            self.assertFalse(arm["data"]["strobe_live"])
+            self.assertIn("shot arm", board5.executed_commands)
+
+            # Encode a real Protocol 5 LINK_SHOT_REPORT (dry LUT bin 60, 3 pulses, peak_ma=0)
+            pulses = [(0, 9, 0), (789, 10, 0), (1578, 12, 0)]
+            hdr = struct.pack(
+                pl.SHOT_HDR,
+                0,                      # status OK
+                7,                      # seq
+                123456,                 # t_ms
+                pl.SHOT_F_SPEED_VALID,  # flags (dry, valid speed)
+                1,                      # end = FIRED
+                6,                      # ended_in = SHOT_LOGGING
+                0,                      # hand = RH
+                0,                      # mode = lut
+                0,                      # quality
+                1200,                   # cmp_transit_us
+                1180000,                # adc_transit_ns
+                2800,                   # adc_peak
+                410,                    # adc_baseline
+                0,                      # adc_sat_samples
+                12,                     # adc_asym_q8
+                60250,                  # speed_mm_s -> 60.25 m/s
+                60,                     # lut_bin
+                0,                      # lut_flags
+                220,                    # t_cam_ns -> 0.22 us
+                195,                    # first_delay_us
+                len(pulses),
+            )
+            board5.shot_report_payload = hdr + b"".join(struct.pack(pl.SHOT_PULSE, *p) for p in pulses)
+
+            rep = core5.handle_request(self.cam, {"op": "get_shot_report"})
+            self.assertTrue(rep["ok"])
+            d = rep["data"]
+            self.assertEqual(d["seq"], 7)
+            self.assertEqual(d["end_name"], "FIRED")
+            self.assertFalse(d["live"])
+            self.assertTrue(d["speed_valid"])
+            self.assertAlmostEqual(d["speed_mps"], 60.25, places=3)
+            self.assertEqual(d["lut_bin"], 60)
+            self.assertAlmostEqual(d["t_cam_us"], 0.22, places=3)
+            self.assertEqual(len(d["pulses"]), 3)
+            self.assertEqual(d["pulses"][1], {"t_rise_us": 789, "width_us": 10, "peak_ma": 0})
+            self.assertEqual(d["host_generation"], 1)
+
+            # Fallback report with SHOT_NO_LUT_BIN (0xFF) & SHOT_F_UNCERTAIN
+            hdr_fb = struct.pack(
+                pl.SHOT_HDR,
+                0, 8, 124000,
+                pl.SHOT_F_FALLBACK | pl.SHOT_F_UNCERTAIN,
+                1, 6, 1, 0, 0x04, 1500, 0, 0, 0, 0, 0, 0,
+                pl.SHOT_NO_LUT_BIN, 0, 230, 0, 1,
+            ) + struct.pack(pl.SHOT_PULSE, 0, 9, 0)
+            board5.shot_report_payload = hdr_fb
+            rep_fb = core5.handle_request(self.web, {"op": "get_shot_report"})
+            self.assertTrue(rep_fb["ok"])
+            self.assertIsNone(rep_fb["data"]["lut_bin"])
+            self.assertTrue(rep_fb["data"]["used_fallback"])
+            self.assertTrue(rep_fb["data"]["interval_uncertain"])
+            self.assertEqual(rep_fb["data"]["hand"], "LH")
+
+            # Unauthorized peer rejected
+            unauth = core5.handle_request(self.unknown, {"op": "get_shot_report"})
+            self.assertFalse(unauth["ok"])
+            self.assertEqual(unauth["error"], "PERMISSION_DENIED")
+
+            # Explicit disarm sends `shot disarm` and verifies MCU status
+            dis = core5.handle_request(self.cam, {"op": "disarm_shot"})
+            self.assertTrue(dis["ok"])
+            self.assertIn("shot disarm", board5.executed_commands)
 
 
 if __name__ == "__main__":

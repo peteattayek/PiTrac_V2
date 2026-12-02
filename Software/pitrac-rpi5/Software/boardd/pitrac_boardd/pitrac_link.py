@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only OR GPL-3.0-or-later
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 PiTrac contributors
 #
-# Option A authorized dual-licensed packaging copy of:
-#   Hardware/firmware/pi/pitrac_link.py @ commit 9f532efe985c2265aa5e5c576c6be64ff6f2b693
-#   Verbatim source SHA-256: 9D64A6DD006F21D1F619864F84D0A18CE668620EBFC6A75D4AACBE053868A8F4
+# Synced from Hardware/firmware/pi/pitrac_link.py @ commit 0e39ec079b7d5c70f4816561ec00376007bd0d3b (image 1.46, Protocol 5)
+# Verbatim source SHA-256: 1AE12F6600EA8FC81DE08299978CCE1DDA602C8B09ED3220B00BD87692FEE560
 # Adaptation: additive optional `on_ticket=None` callback on Link.cli() so
 # pitrac-boardd durably fsyncs (session, ticket) BEFORE the first CLI byte is sent.
 """pitrac-link -- the Pi's end of the PiTrac board's serial link.
@@ -108,6 +107,7 @@ high: pitrac-rpi5-on.service (README.md in this folder).
 import argparse
 import collections
 import hashlib
+import json
 import os
 import random
 import signal
@@ -126,13 +126,25 @@ MAX_PAYLOAD = 255
 RESPONSE = 0x80
 BYTE_GAP_S = 0.050
 
-PING, INFO, STATUS, HIST = 0x01, 0x02, 0x03, 0x04
+PING, INFO, STATUS, HIST, SHOT_REPORT = 0x01, 0x02, 0x03, 0x04, 0x05
 UPD_BEGIN, UPD_DATA, UPD_END, UPD_APPLY, UPD_ABORT, UPD_STATUS = 0x10, 0x11, 0x12, 0x13, 0x14, 0x15
 CLI, CLI_OUT, CLI_ABORT, CLI_BEGIN = 0x20, 0x21, 0x22, 0x23
-PROTO_VERSION = 4
-UPDATE_PROTOS = (1, 2, 3, 4)  # the update requests are the same in all four
+PROTO_VERSION = 5
+UPDATE_PROTOS = (1, 2, 3, 4, 5)  # the update requests are the same in all five
 CLI_PROTO = 4             # the CLI with tickets and sessions: image 1.16 on (protocol 2, image
                           # 1.13, and protocol 3, images 1.14 and 1.15, were rejected unshipped)
+SHOT_PROTO = 5            # LINK_SHOT_REPORT (0x05): protocol 5 (unshipped pre-pass candidates rejected)
+SHOT_NO_LUT_BIN = 0xFF    # sentinel when no LUT bin applies (non-LUT or fallback; V130-N2)
+SHOT_HDR = '<BIIBBBBBHIIHHHhIBBIIB'
+SHOT_PULSE = '<IHH'
+SHOT_HDR_BYTES = struct.calcsize(SHOT_HDR)
+SHOT_PULSE_BYTES = struct.calcsize(SHOT_PULSE)
+SHOT_MAX_PULSES = 16
+SHOT_F_TEST, SHOT_F_SPEED_VALID, SHOT_F_FALLBACK, SHOT_F_LIVE, SHOT_F_LATE, SHOT_F_UNCERTAIN = (
+    0x01, 0x02, 0x04, 0x08, 0x10, 0x20)
+SHOT_ENDS = ['NONE', 'FIRED', 'HANDSHAKE', 'CAM_TIMEOUT', 'REFUSED',
+             'ABORTED', 'ENGINE', 'NOT_IMPLEMENTED']
+SHOT_MODES = ['lut', 'short', 'mixed', 'upstream', 'custom']
 DATA_MAX = 251            # LINK_DATA_MAX
 CHUNK = 240               # what this tool sends per UPD_DATA
 
@@ -654,6 +666,53 @@ class Link:
     def hist(self, stop=None):
         r = self.request(HIST, stop=stop)
         return list(struct.unpack_from('<16I', r, 1))
+
+    def shot_report(self, stop=None):
+        """Fetch the board's latest shot report (protocol 5, LINK_SHOT_REPORT 0x05)."""
+        r = self.request(SHOT_REPORT, stop=stop)
+        if len(r) == 1 and r[0] == E_LINK_UNKNOWN:
+            raise LinkError('this board\'s firmware has no shot-report command '
+                            '(requires protocol 5): update to a reviewed protocol 5 image first')
+        if len(r) < SHOT_HDR_BYTES:
+            raise LinkError('short shot-report reply (%d B < %d B)' % (len(r), SHOT_HDR_BYTES))
+        (st, seq, t_ms, flags, end, ended_in, hand, pmode, quality,
+         cmp_us, adc_ns, peak, base, sat, asym_q8, speed_mms, lut_bin,
+         lut_flags, t_cam_ns, delay_us, n_pulses) = struct.unpack_from(SHOT_HDR, r)
+        if st != 0:
+            raise LinkError('shot-report status %s' % err_name(st))
+        if n_pulses > SHOT_MAX_PULSES:
+            raise LinkError('shot-report pulse count %d > %d' % (n_pulses, SHOT_MAX_PULSES))
+        need = SHOT_HDR_BYTES + n_pulses * SHOT_PULSE_BYTES
+        if len(r) != need:
+            raise LinkError('shot-report length %d != %d for %d pulses' % (len(r), need, n_pulses))
+        pulses = []
+        off = SHOT_HDR_BYTES
+        for _ in range(n_pulses):
+            tr, w, ma = struct.unpack_from(SHOT_PULSE, r, off)
+            pulses.append({'t_rise_us': tr, 'width_us': w, 'peak_ma': ma})
+            off += SHOT_PULSE_BYTES
+        return {
+            'status': st, 'seq': seq, 't_ms': t_ms,
+            'test': bool(flags & SHOT_F_TEST),
+            'speed_valid': bool(flags & SHOT_F_SPEED_VALID),
+            'used_fallback': bool(flags & SHOT_F_FALLBACK),
+            'live': bool(flags & SHOT_F_LIVE),
+            'late': bool(flags & SHOT_F_LATE),
+            'interval_uncertain': bool(flags & SHOT_F_UNCERTAIN),
+            'end': end, 'end_name': SHOT_ENDS[end] if end < len(SHOT_ENDS) else '?',
+            'ended_in': ended_in,
+            'hand': 'LH' if hand == 1 else 'RH',
+            'pattern_mode': SHOT_MODES[pmode] if pmode < len(SHOT_MODES) else '?',
+            'quality': quality,
+            'cmp_transit_us': cmp_us, 'adc_transit_ns': adc_ns,
+            'adc_peak': peak, 'adc_baseline': base,
+            'adc_sat_samples': sat, 'adc_asym_q8': asym_q8,
+            'speed_mm_s': speed_mms, 'speed_mps': speed_mms / 1000.0,
+            'lut_bin': None if lut_bin == SHOT_NO_LUT_BIN else lut_bin,
+            'lut_flags': lut_flags,
+            't_cam_ns': t_cam_ns, 'first_delay_us': delay_us,
+            'pulses': pulses,
+        }
 
     def upd_status(self, stop=None):
         r = self.request(UPD_STATUS, stop=stop)
@@ -1592,6 +1651,34 @@ def show_upd_status(link, args, stop=None):
         _out('update   : none since the board was last powered on')
 
 
+def show_shot_last(link, args, stop=None):
+    s = link.shot_report(stop=stop)
+    decide(0)
+    if getattr(args, 'json', False):
+        _out(json.dumps(s, sort_keys=True))
+        return
+    if s['seq'] == 0:
+        _out('shot     : none recorded yet')
+        return
+    _out('shot     : #%d (%s, %s, t=%d ms)'
+         % (s['seq'], 'test' if s['test'] else 'detected', s['end_name'], s['t_ms']))
+    _out('detect   : cmp %d us, adc %d ns, peak %d, base %d, sat %d, quality 0x%04x'
+         % (s['cmp_transit_us'], s['adc_transit_ns'], s['adc_peak'],
+            s['adc_baseline'], s['adc_sat_samples'], s['quality']))
+    _out('plan     : v=%.3f m/s (%s), hand %s, mode %s, bin %s, flags 0x%02x, fb=%s%s, delay %d us%s, t_cam %d ns'
+         % (s['speed_mps'], 'valid' if s['speed_valid'] else 'invalid',
+            s['hand'], s['pattern_mode'],
+            'none' if s['lut_bin'] is None else str(s['lut_bin']),
+            s['lut_flags'],
+            s['used_fallback'], ' (uncertain)' if s['interval_uncertain'] else '',
+            s['first_delay_us'], ' LATE' if s['late'] else '',
+            s['t_cam_ns']))
+    _out('pulses   : %d%s' % (len(s['pulses']), ' (dry)' if not s['live'] else ' (LIVE)'))
+    for i, p in enumerate(s['pulses']):
+        _out('  [%2d] +%6d us  w=%3d us  peak=%5d mA'
+             % (i, p['t_rise_us'], p['width_us'], p['peak_ma']))
+
+
 def do_abort(link, args, stop=None):
     """An abort is waited for, Ctrl-C or not: its answer says what the board did."""
     st = link.abort()
@@ -1868,6 +1955,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest='cmd', required=True)
     for name in ('ping', 'info', 'status', 'hist', 'upd-status', 'abort'):
         sub.add_parser(name)
+    sl = sub.add_parser('shot-last', help='fetch the latest shot report (protocol 5)')
+    sl.add_argument('--json', action='store_true', help='emit machine-readable JSON')
     up = sub.add_parser('update', help='send, check and install a firmware image')
     up.add_argument('image', help='build/pitrac.bin (or build/pitrac.uf2)')
     up.add_argument('--yes', action='store_true', help='apply without asking')
@@ -1932,7 +2021,7 @@ def _run(args):
         return 2
     link = Link(port)
     handlers = {'ping': show_ping, 'info': show_info, 'status': show_status, 'hist': show_hist,
-                'upd-status': show_upd_status, 'abort': do_abort}
+                'shot-last': show_shot_last, 'upd-status': show_upd_status, 'abort': do_abort}
     try:
         if args.cmd == 'update':
             return cmd_update(link, args, stop=stop)

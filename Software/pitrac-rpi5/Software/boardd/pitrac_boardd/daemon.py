@@ -1,16 +1,18 @@
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 PiTrac contributors
 """pitrac-boardd -- Single serialized UART owner and SO_PEERCRED Unix-socket daemon.
 
 Implements Rev 3.1 §3 and §5 B1/B2:
-- One serialized UART worker owning /dev/ttyAMA0 via dual-licensed pitrac_link.py.
+- One serialized UART worker owning /dev/ttyAMA0 via GPL-3.0-or-later pitrac_link.py.
 - Kernel SO_PEERCRED UID authorization (pitrac-cam vs pitrac-web vs pitrac-board).
 - Exclusive leases (SHOT_SESSION, SUPERVISED_CAL, OTA_UPDATE) + shared MONITOR.
 - Honest status freshness: {observed_monotonic_ms, age_ms, busy_lease, stale,
   transport_epoch, ticket_session} — never returning a cached green light.
 - Durable pre-write fsync ticket journal before first CLI byte is transmitted.
-- Hard fail-closed gate on 1.23 (Protocol 4 without WP0-WP6): refuses detected
-  shot arming with CAPABILITY_UNAVAILABLE and keeps can_arm_live=False.
+- Protocol 4 (1.23): fail-closed on detected-pass arm & shot reports (CAPABILITY_UNAVAILABLE).
+- Protocol 5 (1.46, Checkpoint 2 DRY ONLY): supports ticketed dry `shot arm` / `shot disarm`
+  and binary `LINK_SHOT_REPORT` (`0x05`) via `get_shot_report`, while keeping
+  `live_strobe_attestation=False` and `can_arm_live=False` until Checkpoint 3 (`1.47+` WP5).
 """
 
 from __future__ import annotations
@@ -136,10 +138,12 @@ class BoardDaemonCore:
                 partitioned=bool(info["partitioned"]),
                 ticketed_cli=(proto >= pitrac_link.CLI_PROTO),
                 dry_test_trigger=(proto >= pitrac_link.CLI_PROTO),
-                # Protocol 4 (image 1.23) does NOT implement WP0-WP6 binary shot ops.
-                detected_dry_pass_arm=(proto >= 5),
-                live_strobe_attestation=(proto >= 5),
-                binary_shot_report=(proto >= 5),
+                # Protocol 5 (Checkpoint 2 image 1.46) adds dry WP3 detected-pass arm/disarm
+                # and WP6-dry LINK_SHOT_REPORT (0x05). Live WP5 readiness attestation remains
+                # unimplemented (Checkpoint 3, 1.47+) and stays strictly False.
+                detected_dry_pass_arm=(proto >= pitrac_link.SHOT_PROTO),
+                live_strobe_attestation=False,
+                binary_shot_report=(proto >= pitrac_link.SHOT_PROTO),
             )
             reconciled = []
             if self._capabilities.ticketed_cli and self.journal.unresolved_records():
@@ -220,13 +224,19 @@ class BoardDaemonCore:
             "gates": gates,
         }
 
-    def _disarm_and_verify_mcu_locked(self) -> bool:
-        """Issue explicit disarm and verify MCU reports disarmed/idle."""
+    def _disarm_and_verify_mcu_locked(self, *, force_cli_disarm: bool = False) -> bool:
+        """Issue explicit disarm (on Protocol 5+) and verify MCU reports disarmed/idle."""
         try:
             link = self._ensure_link_locked()
+            if (
+                self._capabilities.detected_dry_pass_arm
+                and self._capabilities.ticketed_cli
+                and (self.leases.shot_armed or force_cli_disarm)
+            ):
+                res = self._run_ticketed_cli_locked("shot disarm", intent="disarm_shot")
+                if res["outcome"] != "done" or res["status"] != 0 or "ERR:" in res["output"]:
+                    return False
             raw = link.status()
-            # In Protocol 4 (1.23), shot_arm() is not wired; verifying fault-free RUNNING/BENCH_RUNNING
-            # and non-live/idle state confirms no active armed shot path.
             self._last_status = raw
             self._last_status_ms = self._clock_ms()
             if raw["fault"] != 0:
@@ -317,6 +327,22 @@ class BoardDaemonCore:
                     link = self._ensure_link_locked()
                     return {"ok": True, "data": {"words": link.hist()}}
 
+                if op == "get_shot_report":
+                    if peer.role not in (PeerRole.CAM, PeerRole.WEB, PeerRole.BOARD):
+                        raise LeaseError("PERMISSION_DENIED", "Unauthorized peer for get_shot_report")
+                    if not self._capabilities.binary_shot_report:
+                        raise LeaseError(
+                            "CAPABILITY_UNAVAILABLE",
+                            "Binary shot report (LINK_SHOT_REPORT 0x05) requires Protocol 5 (image 1.46+)",
+                        )
+                    link = self._ensure_link_locked()
+                    rep = link.shot_report()
+                    rep["t_cam_us"] = rep["t_cam_ns"] / 1000.0
+                    rep["observed_monotonic_ns"] = time.monotonic_ns()
+                    rep["mcu_session"] = self.leases.last_ticket_session or 0
+                    rep["host_generation"] = self.leases.armed_generation
+                    return {"ok": True, "data": rep}
+
                 if op == "set_cameras_ready":
                     self.leases.authorize(peer, LeaseKind.SHOT_SESSION)
                     self._cameras_ready = bool(params.get("ready", False))
@@ -362,12 +388,24 @@ class BoardDaemonCore:
                     if not self._capabilities.detected_dry_pass_arm:
                         raise LeaseError(
                             "CAPABILITY_UNAVAILABLE",
-                            "Detected-pass ARM/DISARM requires WP0-WP6 firmware (not present in Protocol 4 / image 1.23)",
+                            "Detected-pass ARM/DISARM requires Protocol 5 (image 1.46+); not present in Protocol 4 / image 1.23",
                         )
                     if live and not (self._capabilities.live_strobe_attestation and self._fresh_live_attestation_valid):
                         raise LeaseError(
                             "LIVE_NOT_ATTESTED",
-                            "Live strobe arming requires fresh board live-readiness attestation for current MCU session",
+                            "Live strobe arming requires WP5 Checkpoint 3 (1.47+) and fresh board live-readiness attestation",
+                        )
+                    cli_res = self._run_ticketed_cli_locked("shot arm", intent="arm_shot_dry")
+                    out_text = cli_res["output"]
+                    if (
+                        cli_res["outcome"] != "done"
+                        or cli_res["status"] != 0
+                        or "REFUSED" in out_text
+                        or "ERR:" in out_text
+                    ):
+                        raise LeaseError(
+                            "BOARD_REFUSED",
+                            out_text.strip() or f"MCU refused 'shot arm' (outcome={cli_res['outcome']})",
                         )
                     self.leases.shot_armed = True
                     self.leases.armed_live = live
@@ -378,12 +416,14 @@ class BoardDaemonCore:
                             "generation": self.leases.armed_generation,
                             "strobe_live": live,
                             "arm_ack_monotonic_ns": time.monotonic_ns(),
+                            "cli_ident": cli_res["ident"],
+                            "output": out_text,
                         },
                     }
 
                 if op == "disarm_shot":
                     self.leases.authorize(peer, LeaseKind.SHOT_SESSION)
-                    ok = self._disarm_and_verify_mcu_locked()
+                    ok = self._disarm_and_verify_mcu_locked(force_cli_disarm=True)
                     if not ok:
                         self.leases.flag_reconcile_required("Explicit disarm_shot could not verify MCU idle")
                         raise LeaseError("DISARM_VERIFY_FAILED", "Could not verify MCU disarmed/idle")

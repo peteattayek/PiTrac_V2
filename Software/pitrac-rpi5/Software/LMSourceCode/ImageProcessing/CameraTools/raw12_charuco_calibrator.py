@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: GPL-2.0-only
+# SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 PiTrac contributors
 """M5a Offline RAW12 ChArUco Intrinsics Calibrator (Rev 3.1 §7 D4).
 
