@@ -67,7 +67,11 @@ from strobe_calibration_manager import StrobeCalibrationManager
 from testing_tools_manager import TestingToolsManager
 from update_manager import UpdateManager
 from v2_board_manager import V2BoardManager
-from v2_calibration_importer import CalibrationValidationError, import_v2_intrinsics_through_config
+from v2_calibration_importer import (
+    CalibrationValidationError,
+    import_v2_intrinsics_through_config,
+    import_v2_stereo_through_config,
+)
 from v2_camera_manager import V2CameraManager
 
 logger = logging.getLogger(__name__)
@@ -754,6 +758,7 @@ class PiTracServer:
             sess["active_intrinsics"] = {
                 "cam0": self.config_manager.get_config("gs_config.board_v4.calibration.cam0.intrinsics"),
                 "cam1": self.config_manager.get_config("gs_config.board_v4.calibration.cam1.intrinsics"),
+                "stereo": self.config_manager.get_config("gs_config.board_v4.calibration.stereo"),
             }
             return sess
 
@@ -764,6 +769,16 @@ class PiTracServer:
             body = await request.json() if await request.body() else {}
             return await asyncio.to_thread(
                 self.v2_camera_manager.capture_charuco_raw12_pair,
+                exposure_us=int(body.get("exposure_us", 25000)),
+            )
+
+        @self.app.post("/api/v2/calibration/raw12/capture-world")
+        async def v2_raw12_capture_world(request: Request):
+            if self.v2_camera_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            body = await request.json() if await request.body() else {}
+            return await asyncio.to_thread(
+                self.v2_camera_manager.capture_world_pose_raw12_pair,
                 exposure_us=int(body.get("exposure_us", 25000)),
             )
 
@@ -779,6 +794,17 @@ class PiTracServer:
                 focus_mark=str(body.get("focus_mark", "")),
             )
 
+        @self.app.post("/api/v2/calibration/raw12/solve-stereo")
+        async def v2_raw12_solve_stereo(request: Request):
+            if self.v2_camera_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            body = await request.json() if await request.body() else {}
+            return await asyncio.to_thread(
+                self.v2_camera_manager.solve_and_import_stereo_and_world,
+                self.config_manager,
+                board_placement=str(body.get("board_placement", "vertical_facing_lm")),
+            )
+
         @self.app.post("/api/v2/calibration/raw12/reset")
         async def v2_raw12_reset():
             if self.v2_camera_manager is None:
@@ -790,6 +816,15 @@ class PiTracServer:
             try:
                 payload = await request.json()
                 imported = import_v2_intrinsics_through_config(self.config_manager, camera_role, payload)
+                return {"ok": True, "calibration": imported}
+            except CalibrationValidationError as exc:
+                return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})
+
+        @self.app.post("/api/v2/calibration/import-stereo")
+        async def v2_import_stereo_calibration(request: Request):
+            try:
+                payload = await request.json()
+                imported = import_v2_stereo_through_config(self.config_manager, payload)
                 return {"ok": True, "calibration": imported}
             except CalibrationValidationError as exc:
                 return JSONResponse(status_code=400, content={"ok": False, "error": str(exc)})

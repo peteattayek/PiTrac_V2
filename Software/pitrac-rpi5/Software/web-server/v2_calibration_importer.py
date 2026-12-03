@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 MAX_HOLDOUT_RMS_PX = 0.50
+MAX_WORLD_3D_RMS_MM = 3.0
+MIN_STEREO_BASELINE_M = 0.02
 EXPECTED_SENSOR_WIDTH = 1600
 EXPECTED_SENSOR_HEIGHT = 1400
 
@@ -146,5 +148,136 @@ def invalidate_v2_intrinsics_on_change(
         invalidated["invalidated_at"] = datetime.now(timezone.utc).isoformat()
         invalidated["invalidation_reason"] = "physical witness changed (refocus or camera/lens swap)"
         config_manager.set_config(active_key, invalidated)
+
+        # Changing either camera's focus/module/lens also invalidates stereo extrinsics!
+        stereo_key = "gs_config.board_v4.calibration.stereo"
+        stereo = config_manager.get_config(stereo_key)
+        if isinstance(stereo, dict) and stereo.get("status") == "validated":
+            inv_st = dict(stereo)
+            inv_st["status"] = "invalidated"
+            inv_st["invalidated_at"] = invalidated["invalidated_at"]
+            inv_st["invalidation_reason"] = f"{camera_role.upper()} physical witness changed"
+            config_manager.set_config(stereo_key, inv_st)
         return True
     return False
+
+
+def _validate_mat3_rotation(mat: Any, name: str) -> list:
+    if not (isinstance(mat, list) and len(mat) == 3 and all(isinstance(r, list) and len(r) == 3 for r in mat)):
+        raise CalibrationValidationError(f"{name} must be a 3x3 list")
+    rows = [[float(x) for x in row] for row in mat]
+    for r in rows:
+        for v in r:
+            if not math.isfinite(v):
+                raise CalibrationValidationError(f"{name} contains non-finite value")
+    # Check R^T R ~= I and det(R) ~= +1 (proper right-handed rotation)
+    for i in range(3):
+        for j in range(3):
+            dot = sum(rows[k][i] * rows[k][j] for k in range(3))
+            expected = 1.0 if i == j else 0.0
+            if abs(dot - expected) > 0.05:
+                raise CalibrationValidationError(f"{name} is not orthonormal (R^T R [{i},{j}]={dot:.4f})")
+    det = (
+        rows[0][0] * (rows[1][1] * rows[2][2] - rows[1][2] * rows[2][1])
+        - rows[0][1] * (rows[1][0] * rows[2][2] - rows[1][2] * rows[2][0])
+        + rows[0][2] * (rows[1][0] * rows[2][1] - rows[1][1] * rows[2][0])
+    )
+    if not math.isfinite(det) or abs(det - 1.0) > 0.05:
+        raise CalibrationValidationError(f"{name} determinant {det:.4f} != +1 (improper rotation)")
+    return rows
+
+
+def _validate_vec3(vec: Any, name: str) -> list:
+    if not (isinstance(vec, list) and len(vec) == 3):
+        raise CalibrationValidationError(f"{name} must be a 3-element list")
+    out = [float(x) for x in vec]
+    if not all(math.isfinite(v) for v in out):
+        raise CalibrationValidationError(f"{name} contains non-finite value")
+    return out
+
+
+def validate_v2_stereo_payload(
+    payload: Dict[str, Any],
+    *,
+    max_holdout_rms_px: float = MAX_HOLDOUT_RMS_PX,
+    max_world_3d_rms_mm: float = MAX_WORLD_3D_RMS_MM,
+    min_baseline_m: float = MIN_STEREO_BASELINE_M,
+) -> Dict[str, Any]:
+    """Validate Board v4 M6 stereo extrinsics + world registration payload fail-closed."""
+    if not isinstance(payload, dict):
+        raise CalibrationValidationError("Stereo payload must be a JSON object")
+
+    status = str(payload.get("status", "")).strip().lower()
+    if status != "validated":
+        raise CalibrationValidationError(
+            f"Stereo calibration status is '{status}' — only 'validated' stereo/world records may be imported"
+        )
+
+    holdout_rms = payload.get("holdout_rms_px")
+    if holdout_rms is None and isinstance(payload.get("stereo_holdout_validation"), dict):
+        holdout_rms = payload["stereo_holdout_validation"].get("rms_px")
+    if holdout_rms is None or not isinstance(holdout_rms, (int, float)) or not math.isfinite(holdout_rms):
+        raise CalibrationValidationError("Missing or invalid stereo holdout_rms_px")
+    if float(holdout_rms) < 0.0 or float(holdout_rms) > max_holdout_rms_px:
+        raise CalibrationValidationError(
+            f"Stereo holdout RMS {float(holdout_rms):.4f} px exceeds <= {max_holdout_rms_px:.2f} px"
+        )
+
+    world_rms_mm = payload.get("world_3d_rms_mm")
+    if world_rms_mm is None and isinstance(payload.get("world_registration"), dict):
+        world_rms_mm = payload["world_registration"].get("world_3d_rms_mm")
+    if world_rms_mm is None or not isinstance(world_rms_mm, (int, float)) or not math.isfinite(world_rms_mm):
+        raise CalibrationValidationError("Missing or invalid world_3d_rms_mm")
+    if float(world_rms_mm) < 0.0 or float(world_rms_mm) > max_world_3d_rms_mm:
+        raise CalibrationValidationError(
+            f"World registration 3D RMS {float(world_rms_mm):.3f} mm exceeds <= {max_world_3d_rms_mm:.1f} mm"
+        )
+
+    R_10 = _validate_mat3_rotation(payload.get("R_10"), "R_10")
+    t_10 = _validate_vec3(payload.get("t_10"), "t_10")
+    baseline_m = math.sqrt(sum(v * v for v in t_10))
+    if baseline_m < min_baseline_m:
+        raise CalibrationValidationError(
+            f"Stereo baseline {baseline_m * 1000.0:.1f} mm is below minimum {min_baseline_m * 1000.0:.0f} mm"
+        )
+
+    R_world_from_cam0 = _validate_mat3_rotation(payload.get("R_world_from_cam0"), "R_world_from_cam0")
+    t_world_cam0 = _validate_vec3(payload.get("t_world_cam0"), "t_world_cam0")
+
+    return {
+        "status": "validated",
+        "baseline_m": float(baseline_m),
+        "holdout_rms_px": float(holdout_rms),
+        "sampson_rms_px": float(payload.get("sampson_rms_px", 0.0)),
+        "world_3d_rms_mm": float(world_rms_mm),
+        "world_3d_max_mm": float(payload.get("world_3d_max_mm", world_rms_mm)),
+        "board_placement": str(payload.get("board_placement", "vertical_facing_lm")),
+        "world_method": str(payload.get("world_method", "stereo_kabsch")),
+        "R_10": R_10,
+        "t_10": t_10,
+        "R_world_from_cam0": R_world_from_cam0,
+        "t_world_cam0": t_world_cam0,
+        "source_sha256": str(payload.get("source_sha256", "")),
+        "imported_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def import_v2_stereo_through_config(
+    config_manager: Any,
+    payload: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Validate and store Board v4 stereo extrinsics + world registration through ConfigurationManager."""
+    c0 = config_manager.get_config("gs_config.board_v4.calibration.cam0.intrinsics")
+    c1 = config_manager.get_config("gs_config.board_v4.calibration.cam1.intrinsics")
+    if not (isinstance(c0, dict) and c0.get("status") == "validated" and isinstance(c1, dict) and c1.get("status") == "validated"):
+        raise CalibrationValidationError(
+            "Both CAM0 and CAM1 intrinsics must be validated and imported before importing stereo extrinsics"
+        )
+    validated = validate_v2_stereo_payload(payload)
+    active_key = "gs_config.board_v4.calibration.stereo"
+    prev_key = "gs_config.board_v4.calibration.stereo_previous"
+    previous = config_manager.get_config(active_key)
+    if previous is not None:
+        config_manager.set_config(prev_key, previous)
+    config_manager.set_config(active_key, validated)
+    return validated

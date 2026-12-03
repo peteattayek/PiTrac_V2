@@ -243,14 +243,20 @@ async function refreshRaw12Status() {
     out.textContent = "RAW12 calibration unavailable: " + ((data && data.error) || "error");
     return;
   }
-  badge.textContent = `CAM0 ${data.cam0_frames} · CAM1 ${data.cam1_frames} / ${data.target_frames}`;
+  badge.textContent = `Pairs ${data.paired_frames ?? data.cam0_frames} / ${data.target_frames}${data.has_world_pose ? " · World OK" : ""}`;
   const act = data.active_intrinsics || {};
+  const st = act.stereo;
+  const stereoLine = st
+    ? `${st.status} (baseline ${(Number(st.baseline_m || 0) * 1000).toFixed(1)} mm · holdout ${Number(st.holdout_rms_px || 0).toFixed(3)} px · world 3D ${Number(st.world_3d_rms_mm || 0).toFixed(2)} mm)`
+    : "uncalibrated";
   const lines = [
     `Session dir: ${data.session_dir}`,
-    `Frames: CAM0=${data.cam0_frames}, CAM1=${data.cam1_frames} (min ${data.min_frames || 11}, target ${data.target_frames})`,
-    `Ready to solve: ${data.ready_to_solve ? "YES" : "NO (capture more diverse ChArUco poses)"}`,
+    `Frames: CAM0=${data.cam0_frames}, CAM1=${data.cam1_frames}, paired=${data.paired_frames ?? 0} (min ${data.min_frames || 11}, target ${data.target_frames})`,
+    `World-line reference pose: ${data.has_world_pose ? "CAPTURED" : "not captured yet"}`,
+    `Ready: intrinsics=${data.ready_to_solve ? "YES" : "NO"} · stereo+world=${data.ready_to_solve_stereo ? "YES" : "NO"}`,
     `Active CAM0 intrinsics: ${act.cam0 ? `${act.cam0.status} (holdout RMS ${Number(act.cam0.holdout_rms_px || 0).toFixed(3)} px)` : "uncalibrated"}`,
     `Active CAM1 intrinsics: ${act.cam1 ? `${act.cam1.status} (holdout RMS ${Number(act.cam1.holdout_rms_px || 0).toFixed(3)} px)` : "uncalibrated"}`,
+    `Active Stereo + World:  ${stereoLine}`,
   ];
   out.textContent = lines.join("\n");
 }
@@ -298,8 +304,57 @@ async function solveRaw12Calibration() {
       body: JSON.stringify({ lens_id, focus_mark }),
     });
     out.textContent = JSON.stringify(data, null, 2);
+    await Promise.all([refreshRaw12Status(), refreshV4SessionConfig()]);
   } finally {
     btn.disabled = false;
+  }
+}
+
+async function captureRaw12WorldPose() {
+  const btn = document.getElementById("raw12-world-btn");
+  const out = document.getElementById("raw12-output");
+  if (btn) btn.disabled = true;
+  try {
+    const exposure_us = Number(document.getElementById("v4-exp-slider").value);
+    const { data } = await fetchJson("/api/v2/calibration/raw12/capture-world", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ exposure_us }),
+    });
+    if (!data || !data.ok) {
+      out.textContent = "World-pose capture failed: " + ((data && data.message) || JSON.stringify(data));
+      return;
+    }
+    const c0 = data.data.cam0;
+    const c1 = data.data.cam1;
+    if (c0 && c0.image_url) document.getElementById("cam0-img").src = c0.image_url;
+    if (c1 && c1.image_url) document.getElementById("cam1-img").src = c1.image_url;
+    await refreshRaw12Status();
+    out.textContent +=
+      `\n\nCaptured World-Line Reference Pose:\n` +
+      `  CAM0: ChArUco corners=${c0?.charuco?.corners ?? 0} (12-bit max ${c0?.max12 ?? "?"})\n` +
+      `  CAM1: ChArUco corners=${c1?.charuco?.corners ?? 0} (12-bit max ${c1?.max12 ?? "?"})`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function solveRaw12StereoAndWorld() {
+  const btn = document.getElementById("raw12-stereo-btn");
+  const out = document.getElementById("raw12-output");
+  if (btn) btn.disabled = true;
+  out.textContent = "Solving M6 joint stereo extrinsics (R_10, t_10) + Kabsch world registration…";
+  try {
+    const board_placement = document.getElementById("raw12-world-placement")?.value || "vertical_facing_lm";
+    const { data } = await fetchJson("/api/v2/calibration/raw12/solve-stereo", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ board_placement }),
+    });
+    out.textContent = JSON.stringify(data, null, 2);
+    await Promise.all([refreshRaw12Status(), refreshV4SessionConfig()]);
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 

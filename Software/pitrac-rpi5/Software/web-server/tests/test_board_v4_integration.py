@@ -31,6 +31,7 @@ from v2_board_manager import V2BoardManager
 from v2_calibration_importer import (
     CalibrationValidationError,
     import_v2_intrinsics_through_config,
+    import_v2_stereo_through_config,
     invalidate_v2_intrinsics_on_change,
 )
 
@@ -442,14 +443,22 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         self.assertFalse(flash_denied["ok"])
         self.assertEqual(flash_denied["error"], "CONFIRMATION_REQUIRED")
 
-        # RAW12 ChArUco capture + status + reset
+        # RAW12 ChArUco capture + world pose + status + reset
         cap = cam_mgr.capture_charuco_raw12_pair(exposure_us=25000)
         self.assertTrue(cap["ok"])
         self.assertEqual(cap["data"]["session"]["cam0_frames"], 1)
         self.assertEqual(cap["data"]["session"]["cam1_frames"], 1)
+        self.assertEqual(cap["data"]["session"]["paired_frames"], 1)
+        self.assertFalse(cap["data"]["session"]["has_world_pose"])
         self.assertFalse(cap["data"]["session"]["ready_to_solve"])
+
+        wcap = cam_mgr.capture_world_pose_raw12_pair(exposure_us=25000)
+        self.assertTrue(wcap["ok"])
+        self.assertTrue(wcap["data"]["session"]["has_world_pose"])
+
         rst = cam_mgr.reset_charuco_session()
         self.assertEqual(rst["session"]["cam0_frames"], 0)
+        self.assertFalse(rst["session"]["has_world_pose"])
 
         # CalibrationManager on Board v4 MUST NOT use legacy rpicam-still or legacy trigger tools
         cfg = StubConfigManager()
@@ -700,6 +709,68 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         self.assertIs(bv4["session"]["require_ready_ball"], False)
         self.assertEqual(bv4["calibration"]["cam0"]["intrinsics"]["status"], "validated")
         self.assertAlmostEqual(bv4["calibration"]["cam0"]["intrinsics"]["holdout_rms_px"], 0.29, places=3)
+
+    def test_v2_stereo_importer_fail_closed_and_invalidation_cascade(self) -> None:
+        from config_manager import ConfigurationManager
+
+        cfg = ConfigurationManager(self.db)
+        valid_cam0 = {
+            "status": "validated",
+            "camera_role": "CAM0",
+            "image_size": [1600, 1400],
+            "camera_matrix": [[2380.0, 0.0, 800.0], [0.0, 2380.0, 700.0], [0.0, 0.0, 1.0]],
+            "dist_coeffs": [-0.08, 0.02, 0.0, 0.0, 0.0],
+            "holdout_validation": {"pose_disjoint": True, "rms_px": 0.29},
+            "physical_witness": {"i2c_bus": 10, "module_id": "m0", "lens_id": "6mm", "focus_mark": "F2"},
+        }
+        valid_cam1 = dict(valid_cam0, camera_role="CAM1", physical_witness={"i2c_bus": 11, "module_id": "m1", "lens_id": "6mm", "focus_mark": "F2"})
+        valid_stereo = {
+            "status": "validated",
+            "holdout_rms_px": 0.27,
+            "world_3d_rms_mm": 0.45,
+            "R_10": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            "t_10": [-0.24, 0.0, 0.0],
+            "R_world_from_cam0": [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
+            "t_world_cam0": [0.0, -0.70, 0.20],
+            "board_placement": "vertical_facing_lm",
+        }
+
+        # 1) Refuses stereo import before BOTH CAM0 and CAM1 intrinsics are validated
+        import_v2_intrinsics_through_config(cfg, "CAM0", valid_cam0)
+        with self.assertRaises(CalibrationValidationError):
+            import_v2_stereo_through_config(cfg, valid_stereo)
+        import_v2_intrinsics_through_config(cfg, "CAM1", valid_cam1)
+
+        # 2) Refuses invalid status, high holdout RMS, high world 3D RMS, tiny baseline, improper rotation (det=-1)
+        for bad_patch in (
+            {"status": "fitted"},
+            {"holdout_rms_px": 0.65},
+            {"world_3d_rms_mm": 4.2},
+            {"t_10": [0.005, 0.0, 0.0]},
+            {"R_10": [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]},
+        ):
+            bad = dict(valid_stereo)
+            bad.update(bad_patch)
+            with self.assertRaises(CalibrationValidationError):
+                import_v2_stereo_through_config(cfg, bad)
+
+        # 3) Valid import succeeds, exports into build_generated_config, and stores rollback on re-import
+        imp1 = import_v2_stereo_through_config(cfg, valid_stereo)
+        self.assertEqual(imp1["status"], "validated")
+        self.assertAlmostEqual(imp1["baseline_m"], 0.24, places=3)
+        gen = cfg.build_generated_config()
+        self.assertEqual(gen["gs_config"]["board_v4"]["calibration"]["stereo"]["status"], "validated")
+
+        import_v2_stereo_through_config(cfg, dict(valid_stereo, holdout_rms_px=0.22))
+        self.assertIsNotNone(cfg.get_config("gs_config.board_v4.calibration.stereo_previous"))
+
+        # 4) Refocusing CAM0 cascades invalidation to stereo extrinsics too!
+        changed = invalidate_v2_intrinsics_on_change(
+            cfg, "CAM0", {"i2c_bus": 10, "module_id": "m0", "lens_id": "6mm", "focus_mark": "F5"}
+        )
+        self.assertTrue(changed)
+        self.assertEqual(cfg.get_config("gs_config.board_v4.calibration.cam0.intrinsics")["status"], "invalidated")
+        self.assertEqual(cfg.get_config("gs_config.board_v4.calibration.stereo")["status"], "invalidated")
 
 
 if __name__ == "__main__":

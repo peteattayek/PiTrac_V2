@@ -392,6 +392,12 @@ class V2CameraManager:
     def get_charuco_session_status(self) -> Dict[str, Any]:
         cam0_files = sorted((self.charuco_dir / "cam0").glob("*.raw12")) if (self.charuco_dir / "cam0").exists() else []
         cam1_files = sorted((self.charuco_dir / "cam1").glob("*.raw12")) if (self.charuco_dir / "cam1").exists() else []
+        cam0_names = {p.name for p in cam0_files}
+        cam1_names = {p.name for p in cam1_files}
+        paired_count = len(cam0_names & cam1_names)
+        w0 = self.charuco_dir / "world" / "cam0" / "frame_0000.raw12"
+        w1 = self.charuco_dir / "world" / "cam1" / "frame_0000.raw12"
+        has_world_pose = w0.exists() and w1.exists()
         return {
             "session_dir": str(self.charuco_dir),
             "board_spec": {
@@ -403,9 +409,13 @@ class V2CameraManager:
             },
             "cam0_frames": len(cam0_files),
             "cam1_frames": len(cam1_files),
+            "paired_frames": paired_count,
+            "has_world_pose": has_world_pose,
             "target_frames": 25,
             "min_frames": 11,
+            "min_stereo_pairs": 9,
             "ready_to_solve": len(cam0_files) >= 11 and len(cam1_files) >= 11,
+            "ready_to_solve_stereo": paired_count >= 9 and has_world_pose,
         }
 
     def capture_charuco_raw12_pair(self, *, exposure_us: int = 25000) -> Dict[str, Any]:
@@ -434,13 +444,40 @@ class V2CameraManager:
         data["session"] = self.get_charuco_session_status()
         return {"ok": True, "data": data}
 
+    def capture_world_pose_raw12_pair(self, *, exposure_us: int = 25000) -> Dict[str, Any]:
+        """Capture one synchronized RAW12 ChArUco pair for world-axis registration (M6)."""
+        world_dir = self.charuco_dir / "world"
+        try:
+            resp = self._call(
+                {
+                    "op": "capture_raw12",
+                    "exposure_us": max(100, min(250000, int(exposure_us))),
+                    "session_dir": str(world_dir),
+                    "frame_index": 0,
+                }
+            )
+        except CamDaemonUnavailableError as exc:
+            return {"ok": False, "error": "CAMD_UNAVAILABLE", "message": str(exc)}
+        if not resp.get("ok"):
+            return resp
+        ts = int(time.time() * 1000)
+        data = resp.get("data", {})
+        for role in ("cam0", "cam1"):
+            if role in data and "preview_path" in data[role]:
+                pp = data[role]["preview_path"]
+                data[role]["image_url"] = f"/images/{Path(pp).name}?t={ts}"
+                data[role]["charuco"] = _count_charuco_corners_in_jpeg(pp)
+        data["session"] = self.get_charuco_session_status()
+        return {"ok": True, "data": data}
+
     def reset_charuco_session(self) -> Dict[str, Any]:
         if self.charuco_dir.exists():
-            for sub in ("cam0", "cam1"):
-                p = self.charuco_dir / sub
-                if p.exists():
-                    for f in p.glob("*.raw12"):
-                        f.unlink(missing_ok=True)
+            for base in (self.charuco_dir, self.charuco_dir / "world"):
+                for sub in ("cam0", "cam1"):
+                    p = base / sub
+                    if p.exists():
+                        for f in p.glob("*.raw12"):
+                            f.unlink(missing_ok=True)
         return {"ok": True, "session": self.get_charuco_session_status()}
 
     def solve_and_import_raw12(
@@ -505,3 +542,90 @@ class V2CameraManager:
                 all_ok = False
 
         return {"ok": all_ok, "results": results, "session": self.get_charuco_session_status()}
+
+    def solve_and_import_stereo_and_world(
+        self,
+        config_manager: Any,
+        *,
+        board_placement: str = "vertical_facing_lm",
+    ) -> Dict[str, Any]:
+        """Solve M6 joint stereo extrinsics (R_10, t_10) + world registration and import if validated."""
+        tools_dir = Path("/usr/lib/pitrac/ImageProcessing/CameraTools")
+        if not (tools_dir / "raw12_charuco_calibrator.py").exists():
+            tools_dir = Path(__file__).resolve().parent.parent / "LMSourceCode" / "ImageProcessing" / "CameraTools"
+        if str(tools_dir) not in sys.path:
+            sys.path.insert(0, str(tools_dir))
+        try:
+            import raw12_charuco_calibrator as cal
+        except Exception as exc:
+            return {"ok": False, "error": "CALIBRATOR_UNAVAILABLE", "message": str(exc)}
+
+        from v2_calibration_importer import CalibrationValidationError, import_v2_stereo_through_config
+
+        c0_intr = config_manager.get_config("gs_config.board_v4.calibration.cam0.intrinsics")
+        c1_intr = config_manager.get_config("gs_config.board_v4.calibration.cam1.intrinsics")
+        if not (isinstance(c0_intr, dict) and c0_intr.get("status") == "validated" and isinstance(c1_intr, dict) and c1_intr.get("status") == "validated"):
+            return {
+                "ok": False,
+                "error": "INTRINSICS_REQUIRED",
+                "message": "Solve & import validated CAM0 and CAM1 intrinsics first before solving stereo extrinsics.",
+            }
+
+        cam0_dir = self.charuco_dir / "cam0"
+        cam1_dir = self.charuco_dir / "cam1"
+        cam0_map = {p.name: p for p in sorted(cam0_dir.glob("*.raw12"))} if cam0_dir.exists() else {}
+        cam1_map = {p.name: p for p in sorted(cam1_dir.glob("*.raw12"))} if cam1_dir.exists() else {}
+        common_names = sorted(set(cam0_map.keys()) & set(cam1_map.keys()))
+        if len(common_names) < 9:
+            return {
+                "ok": False,
+                "error": "INSUFFICIENT_STEREO_PAIRS",
+                "message": f"Found {len(common_names)} synchronized RAW12 pairs (minimum 9 required for pose-disjoint 6+3 stereo solve).",
+            }
+
+        w0_path = self.charuco_dir / "world" / "cam0" / "frame_0000.raw12"
+        w1_path = self.charuco_dir / "world" / "cam1" / "frame_0000.raw12"
+        if not w0_path.exists():
+            return {
+                "ok": False,
+                "error": "WORLD_POSE_REQUIRED",
+                "message": "Capture a leveled target-line World-Reference Pose first before solving Stereo + World.",
+            }
+
+        try:
+            pairs = [
+                (
+                    cal.u16_to_linear_u8(cal.unpack_y12p_to_u16(cam0_map[name].read_bytes())),
+                    cal.u16_to_linear_u8(cal.unpack_y12p_to_u16(cam1_map[name].read_bytes())),
+                )
+                for name in common_names
+            ]
+            w0_img = cal.u16_to_linear_u8(cal.unpack_y12p_to_u16(w0_path.read_bytes()))
+            w1_img = cal.u16_to_linear_u8(cal.unpack_y12p_to_u16(w1_path.read_bytes())) if w1_path.exists() else None
+            solved = cal.calibrate_stereo_and_world(
+                pairs,
+                (w0_img, w1_img),
+                c0_intr,
+                c1_intr,
+                board_placement=board_placement,
+            )
+        except Exception as exc:
+            return {"ok": False, "error": "STEREO_SOLVE_FAILED", "message": str(exc)}
+
+        try:
+            imported = import_v2_stereo_through_config(config_manager, solved)
+        except CalibrationValidationError as exc:
+            return {
+                "ok": False,
+                "error": "VALIDATION_REJECTED",
+                "message": str(exc),
+                "solve": solved,
+                "session": self.get_charuco_session_status(),
+            }
+
+        return {
+            "ok": True,
+            "solve": solved,
+            "imported": imported,
+            "session": self.get_charuco_session_status(),
+        }
