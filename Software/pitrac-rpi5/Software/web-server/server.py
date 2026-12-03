@@ -516,6 +516,54 @@ class PiTracServer:
                 measured_peak_amps=body.get("measured_peak_amps"),
             )
 
+        @self.app.post("/api/v2/board/strobe-cal")
+        async def v2_board_strobe_cal(request: Request):
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            body = await request.json() if await request.body() else {}
+            return await asyncio.to_thread(
+                self.v2_board_manager.run_guided_strobe_calibration,
+                confirm_live_cal=bool(body.get("confirm_live_cal", False)),
+                target_amps=float(body.get("target_amps", 9.0)),
+                max_staircase_pct=int(body.get("max_staircase_pct", 36)),
+            )
+
+        @self.app.post("/api/v2/board/strobe-prof")
+        async def v2_board_strobe_prof(request: Request):
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            body = await request.json() if await request.body() else {}
+            return await asyncio.to_thread(
+                self.v2_board_manager.preview_strobe_profile,
+                mode=str(body.get("mode", "lut")),
+                speed_mps=float(body.get("speed_mps", 40.0)),
+                hand=str(body.get("hand", "rh")),
+            )
+
+        @self.app.post("/api/v2/board/verify-live-readiness")
+        async def v2_board_verify_live_readiness():
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            return await asyncio.to_thread(self.v2_board_manager.verify_live_readiness)
+
+        @self.app.get("/api/v2/board/ota/images")
+        async def v2_board_ota_images():
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            return await asyncio.to_thread(self.v2_board_manager.list_ota_images)
+
+        @self.app.post("/api/v2/board/ota/upload")
+        async def v2_board_ota_upload(request: Request):
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            filename = request.headers.get("X-Firmware-Filename", "pitrac_upload.bin")
+            payload = await request.body()
+            return await asyncio.to_thread(
+                self.v2_board_manager.save_uploaded_ota_image,
+                filename,
+                payload,
+            )
+
         @self.app.post("/api/v2/board/ota/preflight")
         async def v2_board_ota_preflight(request: Request) -> Dict[str, Any]:
             if self.v2_board_manager is None:
@@ -586,6 +634,16 @@ class PiTracServer:
                 exposure_us=int(body.get("exposure_us", 25000)),
                 yolo=bool(body.get("yolo", False)),
                 quality=int(body.get("quality", 82)),
+            )
+
+        @self.app.post("/api/v2/cameras/ambient-health")
+        async def v2_cameras_ambient_health(request: Request):
+            if self.v2_camera_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            body = await request.json() if await request.body() else {}
+            return await asyncio.to_thread(
+                self.v2_camera_manager.check_ambient_nir_health,
+                exposure_us=int(body.get("exposure_us", 25000)),
             )
 
         @self.app.post("/api/v2/cameras/flash-snapshot")

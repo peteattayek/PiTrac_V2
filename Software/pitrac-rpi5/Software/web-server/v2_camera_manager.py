@@ -161,6 +161,65 @@ class V2CameraManager:
                 data[role]["image_url"] = f"/images/{fname}?t={ts}"
         return {"ok": True, "data": data}
 
+    @staticmethod
+    def classify_ambient_nir(cam0: Dict[str, Any], cam1: Dict[str, Any]) -> Dict[str, Any]:
+        """Classify dry ambient 850 nm NIR floor (I6) from dual-Mira220 dark snapshots."""
+        m0 = float(cam0.get("mean", 0.0))
+        m1 = float(cam1.get("mean", 0.0))
+        x0 = float(cam0.get("max", 0.0))
+        x1 = float(cam1.get("max", 0.0))
+        worst_mean = max(m0, m1)
+        worst_max = max(x0, x1)
+        # Classify primarily by frame mean so isolated hot CMOS pixels (e.g. 135 DN at 25 ms)
+        # on a dark sensor never trigger false glare alarms; only near-saturation (>= 245 DN)
+        # downgrades a dark frame from EXCELLENT to OK.
+        if worst_mean <= 25.0 and worst_max < 245.0:
+            grade = "EXCELLENT"
+            warning = ""
+        elif worst_mean <= 45.0:
+            grade = "OK"
+            if worst_max >= 245.0:
+                warning = "Localized bright/saturated spot in dark frame; overall ambient NIR is low."
+            else:
+                warning = "Low ambient NIR detected; strobe contrast remains strong."
+        elif worst_mean <= 85.0:
+            grade = "ELEVATED_GLARE"
+            warning = "Moderate ambient 850 nm glare detected — shade direct sunlight or reduce exposure."
+        else:
+            grade = "HIGH_SUNLIGHT_GLARE"
+            warning = "High ambient NIR glare! Direct sunlight or IR source may degrade ball/dimple contrast."
+        return {
+            "grade": grade,
+            "healthy": grade in ("EXCELLENT", "OK"),
+            "worst_mean": round(worst_mean, 2),
+            "worst_max": round(worst_max, 1),
+            "warning": warning,
+        }
+
+    def check_ambient_nir_health(self, *, exposure_us: int = 25000) -> Dict[str, Any]:
+        """Run a dry dual-Mira220 dark frame check (no strobe) to measure ambient NIR glare (I6)."""
+        snap = self.capture_snapshot(camera="both", exposure_us=exposure_us, yolo=False, quality=80)
+        if not snap.get("ok"):
+            return snap
+        data = snap["data"]
+        c0 = data.get("cam0", {})
+        c1 = data.get("cam1", {})
+        health = self.classify_ambient_nir(c0, c1)
+        health["exposure_us"] = int(exposure_us)
+        health["cam0"] = {
+            "mean": c0.get("mean", 0.0),
+            "max": c0.get("max", 0.0),
+            "sharpness": c0.get("sharpness", 0.0),
+            "image_url": c0.get("image_url"),
+        }
+        health["cam1"] = {
+            "mean": c1.get("mean", 0.0),
+            "max": c1.get("max", 0.0),
+            "sharpness": c1.get("sharpness", 0.0),
+            "image_url": c1.get("image_url"),
+        }
+        return {"ok": True, "data": health}
+
     def capture_guarded_flash_snapshot(
         self,
         board_manager: Any,

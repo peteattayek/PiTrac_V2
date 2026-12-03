@@ -720,10 +720,11 @@ ENVEOF
         # Remove legacy passwordless pitrac_lm sudoers if migrating from a legacy install
         rm -f /etc/sudoers.d/pitrac-update
 
-        # Install boot verification gate & narrow polkit rule
+        # Install boot verification gate & narrow polkit rules
         install -m 755 "$SCRIPT_DIR/scripts/verify-v4-boot.sh" /usr/lib/pitrac/verify-v4-boot.sh
         mkdir -p /etc/polkit-1/rules.d
         install -m 644 "$SCRIPT_DIR/polkit/50-pitrac-web.rules" /etc/polkit-1/rules.d/50-pitrac-web.rules
+        install -m 644 "$SCRIPT_DIR/polkit/50-pitrac-board-poweroff.rules" /etc/polkit-1/rules.d/50-pitrac-board-poweroff.rules
 
         # Install pitrac-boardd
         mkdir -p /usr/lib/pitrac/boardd

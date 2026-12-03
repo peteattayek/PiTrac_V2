@@ -458,6 +458,220 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         self.assertEqual(cal_mgr._capture_backend, "v4l2-mira220-camd")
         self.assertFalse(cal_mgr._set_trigger_mode(0))
 
+    def test_guided_strobe_cal_open_load_guard_and_happy_path(self) -> None:
+        # 1) Refuses without explicit confirm_live_cal=True
+        calls: List[Dict[str, Any]] = []
+        mgr_refuse = V2BoardManager(rpc_fn=lambda req: (calls.append(req), {"ok": True})[1])
+        r0 = mgr_refuse.run_guided_strobe_calibration(confirm_live_cal=False)
+        self.assertFalse(r0["ok"])
+        self.assertEqual(r0["error"], "CONFIRMATION_REQUIRED")
+        self.assertEqual(calls, [])
+
+        # 2) Open-load stop at 30% MUST abort AND still run `strobe live off` + `release_lease`
+        open_cmds: List[str] = []
+        open_ops: List[str] = []
+
+        def fake_open_load_rpc(req: Dict[str, Any]) -> Dict[str, Any]:
+            op = req["op"]
+            open_ops.append(op)
+            if op == "acquire_lease":
+                return {"ok": True, "data": {"lease_id": "lease-open-1"}}
+            if op == "release_lease":
+                return {"ok": True}
+            if op == "run_supervised_cli":
+                cmd = req["params"]["command"]
+                open_cmds.append(cmd)
+                if cmd == "strobe pulse 20":
+                    return {"ok": True, "data": {"status": 0, "output": "strobe: no current pulse detected\n"}}
+                return {"ok": True, "data": {"status": 0, "output": "ok\n"}}
+            return {"ok": False, "error": "UNEXPECTED"}
+
+        mgr_open = V2BoardManager(rpc_fn=fake_open_load_rpc)
+        r_open = mgr_open.run_guided_strobe_calibration(confirm_live_cal=True, target_amps=9.0, step_pause_sec=0.0)
+        self.assertFalse(r_open["ok"])
+        self.assertEqual(r_open["error"], "OPEN_LOAD_STOP")
+        self.assertIn("strobe live off", open_cmds)
+        self.assertIn("release_lease", open_ops)
+        self.assertEqual(r_open["staircase"][-1]["gate_percent"], 30)
+
+        # 3) Happy path: climbs staircase, solves `strobe cal 9.0`, and ALWAYS disarms
+        happy_cmds: List[str] = []
+        happy_ops: List[str] = []
+        gate_state = {"pct": 0}
+        iv_map = {
+            0: 0.0, 3: 0.0, 6: 0.0, 9: 0.0, 12: 0.0, 15: 0.0,
+            18: 0.0, 21: 0.25, 24: 1.15, 27: 2.40, 30: 3.70, 33: 5.10, 36: 6.45,
+        }
+
+        def fake_happy_rpc(req: Dict[str, Any]) -> Dict[str, Any]:
+            op = req["op"]
+            happy_ops.append(op)
+            if op == "acquire_lease":
+                return {"ok": True, "data": {"lease_id": "lease-happy-1"}}
+            if op == "release_lease":
+                return {"ok": True}
+            if op == "run_supervised_cli":
+                cmd = req["params"]["command"]
+                happy_cmds.append(cmd)
+                if cmd == "adc 0 4096":
+                    return {"ok": True, "data": {"status": 0, "output": "ch0 mean=0.0112 V\n"}}
+                if cmd.startswith("strobe gate "):
+                    gate_state["pct"] = int(cmd.split()[2])
+                    return {"ok": True, "data": {"status": 0, "output": f"gate set {gate_state['pct']}%\n"}}
+                if cmd == "strobe pulse 20":
+                    amps = iv_map.get(gate_state["pct"], 0.0)
+                    if amps == 0.0:
+                        return {"ok": True, "data": {"status": 0, "output": "no current pulse\n"}}
+                    return {
+                        "ok": True,
+                        "data": {
+                            "status": 0,
+                            "output": f"  {amps:.3f} A plateau, peak {amps + 0.05:.3f} A, measured charge 0.120 mC, within limits\n",
+                        },
+                    }
+                if cmd == "strobe cal 9.0":
+                    return {
+                        "ok": True,
+                        "data": {
+                            "status": 0,
+                            "output": (
+                                "SOLVED: level 437 (42.68 %, TP3 nominal 5.29 V) for 9.00 A.\n"
+                                "  confirmation mean 8.999 A (-0.0 %) over 3 pulses: every pulse within 5 % -- PASS\n"
+                                "  Gate left at level 437. RAM only -- nothing is saved.\n"
+                                "  Session cap: level 462 (45.12 %, TP3 nominal 5.60 V).\n"
+                            ),
+                        },
+                    }
+                return {"ok": True, "data": {"status": 0, "output": "ok\n"}}
+            return {"ok": False, "error": "UNEXPECTED"}
+
+        mgr_happy = V2BoardManager(rpc_fn=fake_happy_rpc)
+        r_ok = mgr_happy.run_guided_strobe_calibration(confirm_live_cal=True, target_amps=9.0, step_pause_sec=0.0)
+        self.assertTrue(r_ok["ok"])
+        self.assertTrue(r_ok["data"]["disarmed"])
+        self.assertTrue(r_ok["data"]["cal"]["solved"])
+        self.assertEqual(r_ok["data"]["cal"]["level"], 437)
+        self.assertAlmostEqual(r_ok["data"]["cal"]["gate_percent"], 42.68, places=2)
+        self.assertAlmostEqual(r_ok["data"]["cal"]["confirm_mean_amps"], 8.999, places=3)
+        self.assertEqual(r_ok["data"]["cal"]["session_cap_level"], 462)
+        self.assertIn("strobe live off", happy_cmds)
+        self.assertIn("release_lease", happy_ops)
+
+    def test_strobe_prof_preview_and_ota_image_management(self) -> None:
+        import hashlib
+
+        def fake_board_rpc(req: Dict[str, Any]) -> Dict[str, Any]:
+            op = req["op"]
+            if op == "acquire_lease":
+                return {"ok": True, "data": {"lease_id": "lease-prof-1"}}
+            if op == "release_lease":
+                return {"ok": True}
+            if op == "run_supervised_cli":
+                return {
+                    "ok": True,
+                    "data": {
+                        "status": 0,
+                        "output": "pattern: pulses=5 span=7609 us charge=0.281 mC (LUT hit)\n",
+                    },
+                }
+            if op == "get_info":
+                return {
+                    "ok": True,
+                    "data": {
+                        "version": (1 << 16) | 64,
+                        "boot_partition": 0,
+                        "bought": True,
+                        "trial": False,
+                        "stamp": "Dec  3 2026 12:40:30",
+                        "capacity": 319488,
+                    },
+                }
+            return {"ok": False, "error": "UNEXPECTED"}
+
+        mgr = V2BoardManager(rpc_fn=fake_board_rpc)
+        bad_mode = mgr.preview_strobe_profile(mode="bogus")
+        self.assertFalse(bad_mode["ok"])
+        self.assertEqual(bad_mode["error"], "INVALID_MODE")
+
+        prof = mgr.preview_strobe_profile(mode="lut", speed_mps=25.0, hand="rh")
+        self.assertTrue(prof["ok"])
+        self.assertEqual(prof["data"]["command"], "strobe prof lut 25.0 rh")
+        self.assertEqual(prof["data"]["pulses"], 5)
+        self.assertEqual(prof["data"]["span_us"], 7609)
+        self.assertAlmostEqual(prof["data"]["charge_mc"], 0.281, places=3)
+        self.assertIs(prof["data"]["lut_hit"], True)
+
+        # OTA image upload validation & listing
+        ota_dir = self.root / "ota_images"
+        self.assertFalse(mgr.save_uploaded_ota_image("bad.txt", b"123", dest_dir=str(ota_dir))["ok"])
+        self.assertFalse(mgr.save_uploaded_ota_image("empty.bin", b"", dest_dir=str(ota_dir))["ok"])
+        self.assertFalse(mgr.save_uploaded_ota_image("huge.bin", b"x" * (512 * 1024 + 1), dest_dir=str(ota_dir))["ok"])
+
+        payload = b"PITRAC_TEST_BIN" * 200
+        saved = mgr.save_uploaded_ota_image("pitrac_v1.64.bin", payload, dest_dir=str(ota_dir))
+        self.assertTrue(saved["ok"])
+        self.assertEqual(saved["data"]["sha256"], hashlib.sha256(payload).hexdigest().upper())
+
+        big_payload = b"\xff" * 350000
+        mgr.save_uploaded_ota_image("too_big.bin", big_payload, dest_dir=str(ota_dir))
+
+        listed = mgr.list_ota_images(search_dirs=[str(ota_dir)])
+        self.assertTrue(listed["ok"])
+        self.assertEqual(listed["data"]["capacity"], 319488)
+        by_name = {item["name"]: item for item in listed["data"]["images"]}
+        self.assertTrue(by_name["pitrac_v1.64.bin"]["fits_capacity"])
+        self.assertFalse(by_name["too_big.bin"]["fits_capacity"])
+
+    def test_ambient_nir_health_classification(self) -> None:
+        from v2_camera_manager import V2CameraManager
+
+        # Dark garage with isolated Mira220 hot pixel (135 DN) stays EXCELLENT
+        c_exc = V2CameraManager.classify_ambient_nir({"mean": 14.94, "max": 41.0}, {"mean": 16.56, "max": 135.0})
+        self.assertEqual(c_exc["grade"], "EXCELLENT")
+        self.assertTrue(c_exc["healthy"])
+
+        # Localized saturated reflection on otherwise dark frame -> OK (not glare alarm)
+        c_spot = V2CameraManager.classify_ambient_nir({"mean": 16.0, "max": 255.0}, {"mean": 15.0, "max": 40.0})
+        self.assertEqual(c_spot["grade"], "OK")
+        self.assertTrue(c_spot["healthy"])
+
+        c_ok = V2CameraManager.classify_ambient_nir({"mean": 30.0, "max": 80.0}, {"mean": 28.0, "max": 75.0})
+        self.assertEqual(c_ok["grade"], "OK")
+        self.assertTrue(c_ok["healthy"])
+
+        c_elev = V2CameraManager.classify_ambient_nir({"mean": 60.0, "max": 140.0}, {"mean": 20.0, "max": 50.0})
+        self.assertEqual(c_elev["grade"], "ELEVATED_GLARE")
+        self.assertFalse(c_elev["healthy"])
+
+        c_high = V2CameraManager.classify_ambient_nir({"mean": 120.0, "max": 255.0}, {"mean": 15.0, "max": 40.0})
+        self.assertEqual(c_high["grade"], "HIGH_SUNLIGHT_GLARE")
+        self.assertFalse(c_high["healthy"])
+
+        def fake_camd_rpc(req: Dict[str, Any]) -> Dict[str, Any]:
+            self.assertEqual(req["op"], "snapshot")
+            self.assertFalse(req["yolo"])
+            return {
+                "ok": True,
+                "data": {
+                    "exposure_us": req["exposure_us"],
+                    "cam0": {"path": "/var/lib/pitrac/images/v4_preview_cam0.jpg", "mean": 14.5, "max": 31.0, "sharpness": 3.2},
+                    "cam1": {"path": "/var/lib/pitrac/images/v4_preview_cam1.jpg", "mean": 15.0, "max": 34.0, "sharpness": 3.5},
+                },
+            }
+
+        cam_mgr = V2CameraManager(
+            charuco_dir=str(self.root / "charuco"),
+            images_dir=str(self.root / "images"),
+            rpc_fn=fake_camd_rpc,
+        )
+        res = cam_mgr.check_ambient_nir_health(exposure_us=25000)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["data"]["grade"], "EXCELLENT")
+        self.assertTrue(res["data"]["healthy"])
+        self.assertEqual(res["data"]["worst_mean"], 15.0)
+        self.assertEqual(res["data"]["worst_max"], 34.0)
+        self.assertTrue(res["data"]["cam0"]["image_url"].startswith("/images/v4_preview_cam0.jpg?t="))
+
 
 if __name__ == "__main__":
     unittest.main()

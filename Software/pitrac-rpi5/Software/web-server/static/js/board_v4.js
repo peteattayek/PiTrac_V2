@@ -3,6 +3,7 @@
 
 let v4LiveTimer = null;
 let v4CaptureInFlight = false;
+let v4OtaImagesCache = [];
 
 function updateExpLabel() {
   const slider = document.getElementById("v4-exp-slider");
@@ -29,6 +30,7 @@ async function refreshBoardAll() {
     refreshShutdownCheck(),
     refreshCamStatus(),
     refreshRaw12Status(),
+    refreshOtaImages(),
   ]);
 }
 
@@ -62,7 +64,15 @@ async function refreshBoardStatus() {
   gLease.textContent = "Lease: " + (gates.busy_lease || "none");
 
   gArm.textContent = `${gates.can_arm_dry ? "DRY OK" : "DRY GATED"} / ${gates.can_arm_live ? "LIVE OK" : "LIVE GATED"}`;
-  gCaps.textContent = caps.binary_shot_report ? "WP6 shot report active" : "Pre-WP0..WP6 (1.23 dry/cal tier)";
+  if (data.shot_armed) {
+    gCaps.textContent = data.armed_live ? "ARMED (LIVE shot mode)" : "ARMED (DRY shot mode)";
+  } else if (caps.live_strobe_attestation) {
+    gCaps.textContent = "WP5/WP6 live tier (verify live gate to arm live)";
+  } else if (caps.binary_shot_report) {
+    gCaps.textContent = "WP6 dry shot report active (1.46+ tier)";
+  } else {
+    gCaps.textContent = "Pre-WP0..WP6 (1.23 dry/cal tier)";
+  }
 }
 
 async function refreshBoardHist() {
@@ -316,6 +326,417 @@ async function runSafeDiag(command) {
 async function reconcileBoard() {
   await fetchJson("/api/v2/board/reconcile", { method: "POST" });
   await refreshBoardAll();
+}
+
+async function checkAmbientNir() {
+  const btn = document.getElementById("v4-nir-btn");
+  const badge = document.getElementById("v4-nir-badge");
+  const detail = document.getElementById("v4-nir-detail");
+  if (btn) btn.disabled = true;
+  if (badge) {
+    badge.className = "badge badge-info text-xs";
+    badge.textContent = "Ambient NIR: checking…";
+  }
+  try {
+    const exposure_us = Number(document.getElementById("v4-exp-slider").value);
+    const { data } = await fetchJson("/api/v2/cameras/ambient-health", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ exposure_us }),
+    });
+    if (!data || !data.ok || !data.data) {
+      if (badge) {
+        badge.className = "badge badge-error text-xs";
+        badge.textContent = "Ambient NIR: error";
+      }
+      if (detail) {
+        detail.classList.remove("hidden");
+        detail.className = "text-xs font-mono text-error mt-1";
+        detail.textContent = "Ambient NIR check failed: " + ((data && data.message) || JSON.stringify(data));
+      }
+      return;
+    }
+    const h = data.data;
+    const grade = h.grade || "UNKNOWN";
+    const badgeCls =
+      grade === "EXCELLENT"
+        ? "badge-success"
+        : grade === "OK"
+          ? "badge-info"
+          : grade === "ELEVATED_GLARE"
+            ? "badge-warning"
+            : "badge-error";
+    if (badge) {
+      badge.className = `badge ${badgeCls} text-xs`;
+      badge.textContent = `Ambient NIR: ${grade}`;
+    }
+    if (h.cam0) renderCamResult("cam0", h.cam0);
+    if (h.cam1) renderCamResult("cam1", h.cam1);
+    if (detail) {
+      detail.classList.remove("hidden");
+      detail.className = "text-xs font-mono mt-1 " + (h.healthy ? "text-success" : "text-warning");
+      const c0m = h.cam0 ? `${Number(h.cam0.mean || 0).toFixed(1)}/${Number(h.cam0.max || 0).toFixed(0)}` : "—";
+      const c1m = h.cam1 ? `${Number(h.cam1.mean || 0).toFixed(1)}/${Number(h.cam1.max || 0).toFixed(0)}` : "—";
+      detail.textContent =
+        `Dark frame (${Math.round((h.exposure_us || exposure_us) / 1000)} ms, strobe OFF): ` +
+        `worst mean ${h.worst_mean} DN, worst max ${h.worst_max} DN (CAM0 ${c0m}, CAM1 ${c1m})` +
+        (h.warning ? ` — ${h.warning}` : "");
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderStrobeCalSvg(staircase, targetAmps, cal) {
+  const svg = document.getElementById("v4-cal-svg");
+  if (!svg) return;
+  const NS = "http://www.w3.org/2000/svg";
+  while (svg.firstChild) svg.removeChild(svg.firstChild);
+
+  const el = (tag, attrs, text) => {
+    const n = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs || {})) n.setAttribute(k, String(v));
+    if (text !== undefined) n.textContent = String(text);
+    svg.appendChild(n);
+    return n;
+  };
+
+  const pts = (Array.isArray(staircase) ? staircase : [])
+    .filter((p) => typeof p.gate_percent === "number" && typeof p.plateau_amps === "number")
+    .map((p) => ({ x: p.gate_percent, y: p.plateau_amps }));
+  if (cal && typeof cal.gate_percent === "number" && typeof cal.confirm_mean_amps === "number") {
+    pts.push({ x: cal.gate_percent, y: cal.confirm_mean_amps, solved: true });
+  }
+  pts.sort((a, b) => a.x - b.x);
+
+  const W = 420;
+  const H = 165;
+  const padL = 38;
+  const padR = 14;
+  const padT = 14;
+  const padB = 26;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const maxX = Math.max(45, ...pts.map((p) => p.x + 2));
+  const maxY = Math.max(10.0, Number(targetAmps || 9.0) + 1.0, ...pts.map((p) => p.y + 0.5));
+  const sx = (x) => padL + (x / maxX) * plotW;
+  const sy = (y) => padT + plotH - (y / maxY) * plotH;
+
+  // Grid lines & axes
+  for (let a = 0; a <= Math.ceil(maxY); a += 2) {
+    const yy = sy(a);
+    el("line", { x1: padL, y1: yy, x2: W - padR, y2: yy, stroke: "currentColor", "stroke-opacity": 0.14, "stroke-width": 1 });
+    el("text", { x: padL - 5, y: yy + 3, "text-anchor": "end", fill: "currentColor", opacity: 0.6, "font-size": 9, "font-family": "monospace" }, `${a}A`);
+  }
+  for (let g = 0; g <= 45; g += 9) {
+    const xx = sx(g);
+    el("line", { x1: xx, y1: padT, x2: xx, y2: padT + plotH, stroke: "currentColor", "stroke-opacity": 0.12, "stroke-width": 1 });
+    el("text", { x: xx, y: H - 8, "text-anchor": "middle", fill: "currentColor", opacity: 0.6, "font-size": 9, "font-family": "monospace" }, `${g}%`);
+  }
+  // Axes border
+  el("line", { x1: padL, y1: padT, x2: padL, y2: padT + plotH, stroke: "currentColor", "stroke-opacity": 0.35 });
+  el("line", { x1: padL, y1: padT + plotH, x2: W - padR, y2: padT + plotH, stroke: "currentColor", "stroke-opacity": 0.35 });
+
+  // Target current dashed reference line
+  if (targetAmps > 0 && targetAmps <= maxY) {
+    const ty = sy(targetAmps);
+    el("line", { x1: padL, y1: ty, x2: W - padR, y2: ty, stroke: "#f59e0b", "stroke-dasharray": "4,3", "stroke-width": 1.2 });
+    el("text", { x: W - padR - 2, y: ty - 3, "text-anchor": "end", fill: "#f59e0b", "font-size": 9, "font-family": "monospace" }, `target ${Number(targetAmps).toFixed(1)}A`);
+  }
+
+  if (pts.length === 0) {
+    el("text", { x: W / 2, y: H / 2, "text-anchor": "middle", fill: "currentColor", opacity: 0.5, "font-size": 11, "font-family": "monospace" }, "No current pulses recorded");
+    return;
+  }
+
+  const poly = pts.map((p) => `${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join(" ");
+  el("polyline", { points: poly, fill: "none", stroke: "#38bdf8", "stroke-width": 2 });
+  for (const p of pts) {
+    el("circle", {
+      cx: sx(p.x).toFixed(1),
+      cy: sy(p.y).toFixed(1),
+      r: p.solved ? 4.5 : 2.8,
+      fill: p.solved ? "#22c55e" : "#38bdf8",
+      stroke: "#0f172a",
+      "stroke-width": 1,
+    });
+  }
+}
+
+async function runGuidedStrobeCal() {
+  const confirm = document.getElementById("v4-cal-confirm").checked;
+  const summary = document.getElementById("v4-cal-summary");
+  const out = document.getElementById("v4-cal-output");
+  const badge = document.getElementById("v4-cal-badge");
+  const btn = document.getElementById("v4-cal-btn");
+  if (!confirm) {
+    summary.textContent = "Check the live 850 nm calibration safety box first.";
+    summary.className = "text-xs font-mono text-warning";
+    return;
+  }
+  const target_amps = Number(document.getElementById("v4-cal-amps").value) || 9.0;
+  btn.disabled = true;
+  if (badge) {
+    badge.className = "badge badge-warning font-mono text-xs";
+    badge.textContent = "LIVE CAL…";
+  }
+  summary.textContent = `Running 3% staircase + strobe cal ${target_amps.toFixed(1)} A (auto-disarm to DRY guaranteed)…`;
+  summary.className = "text-xs font-mono text-info";
+  out.textContent = "Executing supervised staircase and bisection solve (up to ~15 s)…";
+  try {
+    const { data } = await fetchJson("/api/v2/board/strobe-cal", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm_live_cal: true, target_amps, max_staircase_pct: 36 }),
+    });
+    if (!data || !data.ok) {
+      if (data && Array.isArray(data.staircase)) {
+        renderStrobeCalSvg(data.staircase, target_amps, null);
+      }
+      if (badge) {
+        badge.className = "badge badge-error font-mono text-xs";
+        badge.textContent = "ABORTED (DRY)";
+      }
+      summary.textContent = `Calibration stopped safely (board returned to DRY): ${(data && data.error) || "ERROR"}`;
+      summary.className = "text-xs font-mono text-error";
+      out.textContent = (data && data.message) || JSON.stringify(data, null, 2);
+      refreshBoardStatus();
+      return;
+    }
+    const d = data.data || {};
+    const cal = d.cal || {};
+    renderStrobeCalSvg(d.staircase || [], target_amps, cal);
+    if (badge) {
+      badge.className = cal.solved ? "badge badge-success font-mono text-xs" : "badge badge-warning font-mono text-xs";
+      badge.textContent = cal.solved ? `SOLVED (${cal.gate_percent}%) · DRY` : "DONE · DRY";
+    }
+    const capNote = cal.session_cap_level != null ? ` · cap lvl ${cal.session_cap_level} (${cal.session_cap_percent}%)` : "";
+    summary.textContent =
+      `Solved level ${cal.level ?? "?"} (${cal.gate_percent ?? "?"}%) → ` +
+      `${cal.confirm_mean_amps ?? cal.plateau_amps ?? "?"} A confirm mean${capNote} · Disarmed to DRY`;
+    summary.className = "text-xs font-mono text-success";
+    out.textContent =
+      `Quiescent ADC0:\n${d.baseline_adc0 || "(n/a)"}\n\n` +
+      `strobe cal ${target_amps.toFixed(1)}:\n${cal.raw_output || ""}`;
+    refreshBoardStatus();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function verifyLiveReadiness() {
+  const btn = document.getElementById("v4-live-verify-btn");
+  const out = document.getElementById("v4-cal-output");
+  const summary = document.getElementById("v4-cal-summary");
+  if (btn) btn.disabled = true;
+  try {
+    const { data } = await fetchJson("/api/v2/board/verify-live-readiness", { method: "POST" });
+    if (!data || !data.ok) {
+      summary.textContent = `Live readiness check failed: ${(data && data.message) || JSON.stringify(data)}`;
+      summary.className = "text-xs font-mono text-error";
+      out.textContent = JSON.stringify(data, null, 2);
+      return;
+    }
+    const d = data.data || {};
+    summary.textContent = d.attested
+      ? `LIVE GATE ATTESTED (epoch ${d.transport_epoch}, proven level ${d.parsed?.proven_level}, cap ${d.parsed?.session_cap_level})`
+      : `Live gate NOT ready (board is DRY or uncalibrated — expected when strobe live is OFF)`;
+    summary.className = "text-xs font-mono " + (d.attested ? "text-success" : "text-info");
+    out.textContent = JSON.stringify(d, null, 2);
+    refreshBoardStatus();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function previewStrobeProfile() {
+  const btn = document.getElementById("v4-prof-btn");
+  const out = document.getElementById("v4-prof-output");
+  const mode = document.getElementById("v4-prof-mode").value;
+  const speed_mps = Number(document.getElementById("v4-prof-speed").value) || 40;
+  const hand = document.getElementById("v4-prof-hand").value;
+  if (btn) btn.disabled = true;
+  out.textContent = "Querying RP2354B pattern planner (read-only)…";
+  try {
+    const { data } = await fetchJson("/api/v2/board/strobe-prof", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode, speed_mps, hand }),
+    });
+    if (!data || !data.ok || !data.data) {
+      out.textContent = "Pattern preview failed: " + ((data && data.message) || JSON.stringify(data));
+      return;
+    }
+    const p = data.data;
+    const hdr = `$ ${p.command}  [pulses=${p.pulses ?? "?"} span=${p.span_us ?? "?"} us charge=${p.charge_mc ?? "?"} mC lut_hit=${p.lut_hit}]`;
+    out.textContent = `${hdr}\n\n${p.raw_output || ""}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function refreshOtaImages() {
+  const sel = document.getElementById("v4-ota-select");
+  const infoEl = document.getElementById("v4-ota-info");
+  const badge = document.getElementById("v4-ota-slot-badge");
+  const { data } = await fetchJson("/api/v2/board/ota/images");
+  if (!data || !data.ok || !data.data) {
+    if (infoEl) infoEl.textContent = "OTA image listing unavailable: " + ((data && data.message) || "error");
+    return;
+  }
+  const d = data.data;
+  const bi = d.board_info;
+  if (bi) {
+    const slot = bi.boot_partition === 0 ? "A" : bi.boot_partition === 1 ? "B" : "?";
+    const maj = (bi.version >>> 16) & 0xffff;
+    const min = bi.version & 0xffff;
+    const stateStr = bi.bought ? "BOUGHT" : bi.trial ? "TRIAL" : "RAW";
+    if (badge) {
+      badge.className = bi.bought ? "badge badge-success font-mono text-xs" : "badge badge-warning font-mono text-xs";
+      badge.textContent = `Slot ${slot} · v${maj}.${min} (${stateStr})`;
+    }
+    if (infoEl) {
+      infoEl.textContent =
+        `Active: Slot ${slot} v${maj}.${min} (${bi.stamp || "?"}) · ${stateStr} · ` +
+        `Staging capacity: ${Number(d.capacity || 0).toLocaleString()} B`;
+    }
+  } else if (infoEl) {
+    infoEl.textContent = `Staging capacity: ${d.capacity ? Number(d.capacity).toLocaleString() + " B" : "unknown"}`;
+  }
+
+  v4OtaImagesCache = Array.isArray(d.images) ? d.images : [];
+  if (!sel) return;
+  const prevPath = document.getElementById("v4-ota-path")?.value || "";
+  while (sel.firstChild) sel.removeChild(sel.firstChild);
+  if (v4OtaImagesCache.length === 0) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "— No staged .bin images found (upload below) —";
+    sel.appendChild(opt);
+    return;
+  }
+  v4OtaImagesCache.forEach((img, idx) => {
+    const opt = document.createElement("option");
+    opt.value = String(idx);
+    const fit = img.fits_capacity === false ? " [OVER CAPACITY]" : img.fits_capacity === true ? " [fits]" : "";
+    opt.textContent = `${img.name} (${img.size.toLocaleString()} B${fit}) — ${img.sha256.slice(0, 12)}…`;
+    sel.appendChild(opt);
+  });
+  if (!prevPath) {
+    sel.value = "0";
+    onOtaSelectChange();
+  }
+}
+
+function onOtaSelectChange() {
+  const sel = document.getElementById("v4-ota-select");
+  if (!sel || sel.value === "") return;
+  const img = v4OtaImagesCache[Number(sel.value)];
+  if (!img) return;
+  document.getElementById("v4-ota-path").value = img.path;
+  document.getElementById("v4-ota-sha").value = img.sha256;
+}
+
+async function uploadOtaImage() {
+  const fileInput = document.getElementById("v4-ota-file");
+  const btn = document.getElementById("v4-ota-upload-btn");
+  const out = document.getElementById("v4-ota-output");
+  if (!fileInput || !fileInput.files || fileInput.files.length === 0) {
+    out.textContent = "Choose a reviewed .bin file first.";
+    return;
+  }
+  const file = fileInput.files[0];
+  btn.disabled = true;
+  out.textContent = `Uploading ${file.name} (${file.size.toLocaleString()} B)…`;
+  try {
+    const buf = await file.arrayBuffer();
+    const { data } = await fetchJson("/api/v2/board/ota/upload", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Firmware-Filename": file.name,
+      },
+      body: buf,
+    });
+    if (!data || !data.ok || !data.data) {
+      out.textContent = "Upload failed: " + ((data && data.message) || JSON.stringify(data));
+      return;
+    }
+    const u = data.data;
+    document.getElementById("v4-ota-path").value = u.path;
+    document.getElementById("v4-ota-sha").value = u.sha256;
+    out.textContent = `Uploaded ${u.name} (${u.size.toLocaleString()} B)\nPath: ${u.path}\nSHA-256: ${u.sha256}\n\nRun "1. Preflight" next.`;
+    await refreshOtaImages();
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function runOtaPreflight() {
+  const btn = document.getElementById("v4-ota-preflight-btn");
+  const out = document.getElementById("v4-ota-output");
+  const image_path = document.getElementById("v4-ota-path").value.trim();
+  const expected_sha256 = document.getElementById("v4-ota-sha").value.trim();
+  const allow_non_newer = document.getElementById("v4-ota-allow-non-newer").checked;
+  if (!image_path || !expected_sha256) {
+    out.textContent = "Image Path and Expected SHA-256 are required.";
+    return;
+  }
+  btn.disabled = true;
+  out.textContent = "Running pitrac-boardd OTA preflight (SHA-256, header, slot & capacity checks)…";
+  try {
+    const { data } = await fetchJson("/api/v2/board/ota/preflight", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ image_path, expected_sha256, allow_non_newer }),
+    });
+    out.textContent = JSON.stringify(data, null, 2);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function runOtaApply() {
+  const confirm = document.getElementById("v4-ota-confirm").checked;
+  const out = document.getElementById("v4-ota-output");
+  if (!confirm) {
+    out.textContent = "Check the A/B TBYB apply confirmation checkbox first (this triggers an orderly Pi poweroff/reboot).";
+    return;
+  }
+  const image_path = document.getElementById("v4-ota-path").value.trim();
+  const expected_sha256 = document.getElementById("v4-ota-sha").value.trim();
+  const allow_non_newer = document.getElementById("v4-ota-allow-non-newer").checked;
+  if (!image_path || !expected_sha256) {
+    out.textContent = "Image Path and Expected SHA-256 are required.";
+    return;
+  }
+  const btn = document.getElementById("v4-ota-apply-btn");
+  btn.disabled = true;
+  out.textContent = "Staging image over UART and sending UPD_APPLY (up to 90 s; Pi will power off cleanly and reboot into trial slot)…";
+  try {
+    const { data } = await fetchJson("/api/v2/board/ota/apply", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ image_path, expected_sha256, allow_non_newer }),
+    });
+    out.textContent = JSON.stringify(data, null, 2);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function runOtaReconcile() {
+  const btn = document.getElementById("v4-ota-reconcile-btn");
+  const out = document.getElementById("v4-ota-output");
+  btn.disabled = true;
+  out.textContent = "Reconciling OTA state (UPD_STATUS + LINK_HIST)…";
+  try {
+    const { data } = await fetchJson("/api/v2/board/ota/reconcile", { method: "POST" });
+    out.textContent = JSON.stringify(data, null, 2);
+    refreshBoardAll();
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 document.addEventListener("DOMContentLoaded", () => {

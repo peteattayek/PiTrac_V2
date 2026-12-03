@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 PiTrac contributors
+// Narrow polkit authorization for Board v4 OTA: allows pitrac-board ONLY to
+// invoke orderly systemd-logind poweroff after MCU UPD_APPLY acceptance.
+// No reboot, no other units, no sudo.
+polkit.addRule(function(action, subject) {
+    if ((action.id === "org.freedesktop.login1.power-off" ||
+         action.id === "org.freedesktop.login1.power-off-multiple-sessions") &&
+        subject.user === "pitrac-board") {
+        return polkit.Result.YES;
+    }
+});

@@ -67,6 +67,10 @@
           <p class="text-xs opacity-70" id="v4-cam-status-line">Checking pitrac-camd…</p>
         </div>
         <div class="flex flex-wrap items-center gap-3">
+          <span id="v4-nir-badge" class="badge badge-outline text-xs">Ambient NIR: —</span>
+          <button type="button" class="btn btn-sm btn-outline gap-1" id="v4-nir-btn" onclick="checkAmbientNir()">
+            <i data-lucide="sun" class="w-4 h-4"></i> Check Ambient NIR
+          </button>
           <label class="flex items-center gap-2 text-xs">
             <span>Exposure:</span>
             <input type="range" id="v4-exp-slider" min="1000" max="150000" step="1000" value="25000"
@@ -85,6 +89,7 @@
           </button>
         </div>
       </div>
+      <div id="v4-nir-detail" class="text-xs font-mono opacity-80 hidden mt-1"></div>
 
       <!-- Guarded Single-Flash Preview Controls -->
       <div class="flex flex-wrap items-center justify-between gap-2 bg-base-100 rounded-box p-3 border border-base-300 mt-2">
@@ -194,13 +199,18 @@
             <i data-lucide="terminal" class="w-5 h-5 text-primary"></i>
             RP2354B Supervised Diagnostics (DRY)
           </h2>
-          <p class="text-xs opacity-70">Routed via pitrac-boardd ticketed Protocol 4 CLI (power-cut &amp; GPIO27 overrides blocked).</p>
+          <p class="text-xs opacity-70">Routed via pitrac-boardd ticketed Protocol 5 CLI (power-cut &amp; GPIO27 overrides blocked).</p>
         </div>
 
         <div class="flex flex-wrap gap-1.5">
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('id')">id</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('stat')">stat</button>
+          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('pins')">pins</button>
+          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('shot')">shot</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('strobe')">strobe</button>
+          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('strobe live')">strobe live</button>
+          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('beam')">beam</button>
+          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('detect')">detect</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('cam')">cam</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('adc 0 4096')">adc 0</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('adc ringtest 100')">adc ringtest 100</button>
@@ -209,6 +219,161 @@
         </div>
 
         <pre id="v4-diag-output" class="bg-base-100 rounded-box p-2 text-xs font-mono border border-base-300 h-48 overflow-auto">Click any diagnostic command above to query Board 5…</pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- Guided Strobe Calibration (P5) & One-Click A/B TBYB Firmware OTA (P12) -->
+  <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+    <!-- Guided Strobe Calibration & Pattern Planner -->
+    <div class="card bg-base-200 border border-base-300 shadow-sm">
+      <div class="card-body p-4 space-y-3">
+        <div class="flex items-center justify-between gap-2">
+          <div>
+            <h2 class="text-lg font-semibold flex items-center gap-2">
+              <i data-lucide="activity" class="w-5 h-5 text-warning"></i>
+              Guided Strobe Calibration &amp; Pattern Planner
+            </h2>
+            <p class="text-xs opacity-70">3% staircase with hard 30% open-load stop + `strobe cal` bisection (auto-disarms to DRY).</p>
+          </div>
+          <span id="v4-cal-badge" class="badge badge-outline font-mono text-xs">DRY</span>
+        </div>
+
+        <div class="bg-base-100 rounded-box p-3 border border-base-300 space-y-2">
+          <label class="label cursor-pointer justify-start gap-2 py-0">
+            <input type="checkbox" id="v4-cal-confirm" class="checkbox checkbox-xs checkbox-warning" />
+            <span class="label-text text-xs font-medium">
+              Live 850 nm calibration safety check: garage clear, no eyes in beam, heatsink verified, GPIO27=0
+            </span>
+          </label>
+          <div class="flex flex-wrap items-center gap-2">
+            <label class="flex items-center gap-1 text-xs">
+              Target A:
+              <input type="number" id="v4-cal-amps" value="9.0" min="1.0" max="9.0" step="0.5"
+                     class="input input-xs input-bordered w-16 font-mono" />
+            </label>
+            <button type="button" class="btn btn-sm btn-warning gap-1" id="v4-cal-btn" onclick="runGuidedStrobeCal()">
+              <i data-lucide="zap" class="w-4 h-4"></i> Run 3% Staircase + Calibrate
+            </button>
+            <button type="button" class="btn btn-sm btn-outline gap-1" id="v4-live-verify-btn" onclick="verifyLiveReadiness()">
+              <i data-lucide="shield-check" class="w-4 h-4"></i> Verify Live Gate
+            </button>
+          </div>
+          <div id="v4-cal-summary" class="text-xs font-mono opacity-80">Ready. Click "Run 3% Staircase + Calibrate" to plot Gate % vs Amps.</div>
+        </div>
+
+        <div class="bg-base-100 rounded-box p-2 border border-base-300">
+          <div class="text-xs opacity-70 mb-1">Measured Staircase I-V Curve (Gate % vs Plateau Amps)</div>
+          <svg id="v4-cal-svg" viewBox="0 0 420 165" class="w-full h-40 block" role="img" aria-label="Strobe Gate vs Amps curve">
+            <rect x="0" y="0" width="420" height="165" fill="transparent" />
+            <text x="210" y="88" text-anchor="middle" fill="currentColor" opacity="0.45" font-size="11" font-family="monospace">
+              No staircase curve captured yet
+            </text>
+          </svg>
+        </div>
+
+        <pre id="v4-cal-output" class="bg-base-100 rounded-box p-2 text-xs font-mono border border-base-300 max-h-36 overflow-auto">Waiting for calibration or live readiness check…</pre>
+
+        <!-- Read-Only Pattern Planner (`strobe prof`) -->
+        <div class="border-t border-base-300 pt-3 space-y-2">
+          <div class="text-xs font-semibold opacity-80">Read-Only `strobe prof` Pattern Preview (never fires strobe)</div>
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <select id="v4-prof-mode" class="select select-xs select-bordered">
+              <option value="lut" selected>lut (speed + hand)</option>
+              <option value="driver">driver</option>
+              <option value="putter">putter</option>
+              <option value="short">short (speed)</option>
+              <option value="mixed">mixed (speed)</option>
+            </select>
+            <label class="flex items-center gap-1">
+              Speed m/s:
+              <input type="number" id="v4-prof-speed" value="40" min="1" max="110" step="1"
+                     class="input input-xs input-bordered w-16 font-mono" />
+            </label>
+            <select id="v4-prof-hand" class="select select-xs select-bordered">
+              <option value="rh" selected>RH</option>
+              <option value="lh">LH</option>
+            </select>
+            <button type="button" class="btn btn-xs btn-primary" id="v4-prof-btn" onclick="previewStrobeProfile()">
+              Preview Pattern
+            </button>
+          </div>
+          <pre id="v4-prof-output" class="bg-base-100 rounded-box p-2 text-xs font-mono border border-base-300 max-h-32 overflow-auto">Select mode/speed and click Preview Pattern…</pre>
+        </div>
+      </div>
+    </div>
+
+    <!-- A/B Try-Before-You-Buy Firmware OTA (P12) -->
+    <div class="card bg-base-200 border border-base-300 shadow-sm">
+      <div class="card-body p-4 space-y-3">
+        <div class="flex items-center justify-between gap-2">
+          <div>
+            <h2 class="text-lg font-semibold flex items-center gap-2">
+              <i data-lucide="upload-cloud" class="w-5 h-5 text-primary"></i>
+              A/B TBYB Firmware OTA (RP2354B)
+            </h2>
+            <p class="text-xs opacity-70">Zero-unplug UART OTA via pitrac-boardd (preflight SHA-256 + A/B try-before-you-buy fallback).</p>
+          </div>
+          <span id="v4-ota-slot-badge" class="badge badge-outline font-mono text-xs">Slot —</span>
+        </div>
+
+        <div id="v4-ota-info" class="bg-base-100 rounded-box p-2 text-xs font-mono border border-base-300">
+          Loading active partition &amp; staging capacity…
+        </div>
+
+        <div class="space-y-2 text-xs">
+          <div class="flex items-center gap-2">
+            <select id="v4-ota-select" class="select select-xs select-bordered flex-1 font-mono" onchange="onOtaSelectChange()">
+              <option value="">— No staged .bin images found —</option>
+            </select>
+            <button type="button" class="btn btn-xs btn-ghost" onclick="refreshOtaImages()">Refresh</button>
+          </div>
+
+          <div class="flex items-center gap-2">
+            <input type="file" id="v4-ota-file" accept=".bin" class="file-input file-input-xs file-input-bordered flex-1" />
+            <button type="button" class="btn btn-xs btn-outline btn-primary" id="v4-ota-upload-btn" onclick="uploadOtaImage()">
+              Upload .bin
+            </button>
+          </div>
+
+          <div class="grid grid-cols-1 gap-1.5">
+            <label class="form-control">
+              <span class="label-text text-xs">Image Path</span>
+              <input type="text" id="v4-ota-path" placeholder="/var/lib/pitrac/ota_images/pitrac.bin"
+                     class="input input-xs input-bordered font-mono" />
+            </label>
+            <label class="form-control">
+              <span class="label-text text-xs">Expected SHA-256</span>
+              <input type="text" id="v4-ota-sha" placeholder="64-hex SHA-256"
+                     class="input input-xs input-bordered font-mono" />
+            </label>
+          </div>
+
+          <label class="label cursor-pointer justify-start gap-2 py-0">
+            <input type="checkbox" id="v4-ota-allow-non-newer" class="checkbox checkbox-xs" />
+            <span class="label-text text-xs">Allow non-newer version (re-flash same or rollback image)</span>
+          </label>
+          <label class="label cursor-pointer justify-start gap-2 py-0">
+            <input type="checkbox" id="v4-ota-confirm" class="checkbox checkbox-xs checkbox-warning" />
+            <span class="label-text text-xs font-medium">
+              Confirm A/B TBYB apply (stages over UART, triggers orderly Pi poweroff, reboots into trial slot)
+            </span>
+          </label>
+
+          <div class="flex flex-wrap gap-2 pt-1">
+            <button type="button" class="btn btn-sm btn-outline btn-primary" id="v4-ota-preflight-btn" onclick="runOtaPreflight()">
+              1. Preflight
+            </button>
+            <button type="button" class="btn btn-sm btn-warning" id="v4-ota-apply-btn" onclick="runOtaApply()">
+              2. Apply (TBYB Reboot)
+            </button>
+            <button type="button" class="btn btn-sm btn-outline" id="v4-ota-reconcile-btn" onclick="runOtaReconcile()">
+              3. Reconcile
+            </button>
+          </div>
+        </div>
+
+        <pre id="v4-ota-output" class="bg-base-100 rounded-box p-2 text-xs font-mono border border-base-300 h-44 overflow-auto">Select or upload a reviewed pitrac.bin, then run Preflight first…</pre>
       </div>
     </div>
   </div>

@@ -17,6 +17,7 @@ BOARDD_UNIT = PACKAGING_DIR / "templates" / "pitrac-boardd.service.template"
 LM_UNIT = PACKAGING_DIR / "templates" / "pitrac-lm.service.template"
 WEB_V4_UNIT = PACKAGING_DIR / "templates" / "pitrac-web-v4.service.template"
 POLKIT_RULES = PACKAGING_DIR / "polkit" / "50-pitrac-web.rules"
+POLKIT_BOARD_POWEROFF_RULES = PACKAGING_DIR / "polkit" / "50-pitrac-board-poweroff.rules"
 
 
 def _strip_comments(text: str, prefix: str = "#") -> str:
@@ -116,6 +117,16 @@ class TestM0InstallerInvariants(unittest.TestCase):
         self.assertIn('action.lookup("unit") === "pitrac-lm.service"', rule)
         self.assertNotIn("reboot", rule.lower())
         self.assertNotIn("poweroff", rule.lower())
+
+    def test_polkit_rule_scopes_board_only_to_orderly_poweroff(self) -> None:
+        rule = _strip_comments(POLKIT_BOARD_POWEROFF_RULES.read_text(encoding="utf-8"), "//")
+        self.assertIn('subject.user === "pitrac-board"', rule)
+        self.assertIn("org.freedesktop.login1.power-off", rule)
+        self.assertIn("org.freedesktop.login1.power-off-multiple-sessions", rule)
+        self.assertNotIn("reboot", rule.lower())
+        self.assertNotIn("manage-units", rule.lower())
+        self.assertNotIn("pitrac-web", rule.lower())
+        self.assertIn("50-pitrac-board-poweroff.rules", BUILD_SH.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
