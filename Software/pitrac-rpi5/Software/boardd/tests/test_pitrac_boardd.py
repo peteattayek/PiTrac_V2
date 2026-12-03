@@ -216,7 +216,9 @@ class FakeBoardPort:
                 if self.drop_next_cli_reply:
                     self.drop_next_cli_reply = False
                     return  # Simulate crash/loss right after board executed it
-                self._reply(pl.CLI_OUT, f.seq, struct.pack(pl.OUT_HDR, s, t, 0) + out)
+                for off in range(0, len(out), pl.CHUNK):
+                    chunk = out[off : off + pl.CHUNK]
+                    self._reply(pl.CLI_OUT, f.seq, struct.pack(pl.OUT_HDR, s, t, off) + chunk)
                 self._reply(f.type, f.seq, struct.pack(pl.RESULT, 0, 0, s, t, len(out), rec["crc"]))
             elif rec["state"] == "done":
                 self._reply(
@@ -571,7 +573,10 @@ class TestPitracBoarddM1(unittest.TestCase):
             self.assertEqual(d["lut_bin"], 60)
             self.assertAlmostEqual(d["t_cam_us"], 0.22, places=3)
             self.assertEqual(len(d["pulses"]), 3)
-            self.assertEqual(d["pulses"][1], {"t_rise_us": 789, "width_us": 10, "peak_ma": 0})
+            self.assertEqual(
+                d["pulses"][1],
+                {"t_rise_us": 789, "width_us": 10, "peak_ma": 0, "unwatched": False},
+            )
             self.assertEqual(d["host_generation"], 1)
 
             # Fallback report with SHOT_NO_LUT_BIN (0xFF) & SHOT_F_UNCERTAIN
@@ -599,6 +604,121 @@ class TestPitracBoarddM1(unittest.TestCase):
             dis = core5.handle_request(self.cam, {"op": "disarm_shot"})
             self.assertTrue(dis["ok"])
             self.assertIn("shot disarm", board5.executed_commands)
+
+            # 1.46 DRY ONLY must still refuse verify_live_readiness
+            v146 = core5.handle_request(self.web, {"op": "verify_live_readiness"})
+            self.assertFalse(v146["ok"])
+            self.assertEqual(v146["error"], "CAPABILITY_UNAVAILABLE")
+
+    def test_protocol_5_1_63_wp5_live_readiness_arm_and_unwatched_tail(self) -> None:
+        board63 = FakeBoardPort(proto=5, version=(1 << 16) | 63, partitioned=True)
+        with tempfile.TemporaryDirectory() as td63:
+            core63 = BoardDaemonCore(
+                link_factory=lambda: pl.Link(board63, timeout=0.02, tries=2),
+                state_dir=pathlib.Path(td63),
+                clock_ms=lambda: self.now_ms,
+                stop_lm_fn=self._stop_lm,
+                poweroff_fn=self._poweroff,
+            )
+            boot = core63.connect_and_reconcile()
+            caps = boot["capabilities"]
+            self.assertEqual(caps["protocol"], 5)
+            self.assertEqual(caps["fw_version_str"], "1.63")
+            self.assertTrue(caps["detected_dry_pass_arm"])
+            self.assertTrue(caps["binary_shot_report"])
+            self.assertTrue(caps["live_strobe_attestation"])
+
+            # Starts fail-closed: can_arm_live MUST be False until verify_live_readiness proves live MCU state
+            core63.handle_request(self.cam, {"op": "set_cameras_ready", "params": {"ready": True}})
+            st0 = core63.handle_request(self.web, {"op": "get_status"})
+            self.assertTrue(st0["data"]["gates"]["can_arm_dry"])
+            self.assertFalse(st0["data"]["gates"]["can_arm_live"])
+
+            self.assertTrue(
+                core63.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["ok"]
+            )
+            ref0 = core63.handle_request(self.cam, {"op": "arm_shot", "params": {"strobe_live": True}})
+            self.assertFalse(ref0["ok"])
+            self.assertEqual(ref0["error"], "LIVE_NOT_ATTESTED")
+
+            # Live OFF or uncalibrated (no session cap) MUST NOT attest live readiness
+            board63.cli_overrides["strobe live"] = (
+                "live     : OFF -- last ended: never\n"
+                "may arm  : yes -- 'strobe live on' prints the checklist\n"
+            )
+            v_off = core63.handle_request(self.web, {"op": "verify_live_readiness"})
+            self.assertTrue(v_off["ok"])
+            self.assertFalse(v_off["data"]["attested"])
+            self.assertFalse(v_off["data"]["status"]["gates"]["can_arm_live"])
+
+            board63.cli_overrides["strobe live"] = (
+                "live     : *** ARMED *** for 5 s; idle exit in 295 s\n"
+                "staircase: proven to level 436 (42.58 %); may raise to 467 (45.61 %, TP3 4.56 V)\n"
+                "cap      : none yet -- a solved 'strobe cal' sets one\n"
+                "may fire : yes\n"
+            )
+            v_nocap = core63.handle_request(self.web, {"op": "verify_live_readiness"})
+            self.assertTrue(v_nocap["ok"])
+            self.assertFalse(v_nocap["data"]["attested"])
+
+            # Calibrated & armed `strobe live` output attests live readiness on current epoch
+            board63.cli_overrides["strobe live"] = (
+                "live     : *** ARMED *** for 12 s; idle exit in 288 s\n"
+                "watchdog : off: not armed with a Pi powered (a reset would cut its power)\n"
+                "staircase: proven to level 436 (42.58 %); may raise to 467 (45.61 %, TP3 4.56 V)\n"
+                "           ceiling 717 (70.02 %, TP3 7.00 V)\n"
+                "cap      : level 467 (45.61 %, TP3 4.56 V), from 'strobe cal': where the\n"
+                "           current could first reach the 10.8 A stop. Re-run the cal to move it.\n"
+                "may fire : yes\n"
+                "budget   : 0.00 of 30.0 mC used in the last 10 s; >= 100 ms between firings\n"
+            )
+            v_ok = core63.handle_request(self.web, {"op": "verify_live_readiness"})
+            self.assertTrue(v_ok["ok"])
+            self.assertTrue(v_ok["data"]["attested"])
+            self.assertTrue(v_ok["data"]["status"]["gates"]["can_arm_live"])
+
+            # Live arm issues explicit `shot arm live` over ticketed CLI
+            board63.cli_overrides["shot arm live"] = "shot ARMED (LIVE, hand RH, mode lut).\n"
+            arm_live = core63.handle_request(self.cam, {"op": "arm_shot", "params": {"strobe_live": True}})
+            self.assertTrue(arm_live["ok"])
+            self.assertTrue(arm_live["data"]["strobe_live"])
+            self.assertIn("shot arm live", board63.executed_commands)
+
+            # Live D3 long-span report: watched pulses carry real mA, tail pulses > 30 ms carry 0xFFFF
+            pulses = [
+                (0, 9, 9015),
+                (5000, 9, 8990),
+                (35000, 9, pl.SHOT_PEAK_UNWATCHED),
+                (65000, 9, pl.SHOT_PEAK_UNWATCHED),
+            ]
+            hdr_live = struct.pack(
+                pl.SHOT_HDR,
+                0, 12, 234567,
+                pl.SHOT_F_SPEED_VALID | pl.SHOT_F_LIVE,
+                1, 6, 0, 0, 0,
+                18000, 17900000, 2900, 405, 0, 4, 4200, 4, 0, 215, 210, len(pulses),
+            )
+            board63.shot_report_payload = hdr_live + b"".join(struct.pack(pl.SHOT_PULSE, *p) for p in pulses)
+            rep = core63.handle_request(self.cam, {"op": "get_shot_report"})
+            self.assertTrue(rep["ok"])
+            d = rep["data"]
+            self.assertTrue(d["live"])
+            self.assertEqual(d["pulses"][0], {"t_rise_us": 0, "width_us": 9, "peak_ma": 9015, "unwatched": False})
+            self.assertEqual(
+                d["pulses"][2],
+                {"t_rise_us": 35000, "width_us": 9, "peak_ma": 0xFFFF, "unwatched": True},
+            )
+
+            # Disarm, take SUPERVISED_CAL, run `strobe live off` -> invalidates live attestation!
+            self.assertTrue(core63.handle_request(self.cam, {"op": "disarm_shot"})["ok"])
+            self.assertTrue(
+                core63.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})["ok"]
+            )
+            self.assertTrue(
+                core63.handle_request(self.web, {"op": "run_supervised_cli", "params": {"command": "strobe live off"}})["ok"]
+            )
+            st_after = core63.handle_request(self.web, {"op": "get_status"})
+            self.assertFalse(st_after["data"]["gates"]["can_arm_live"])
 
 
 if __name__ == "__main__":

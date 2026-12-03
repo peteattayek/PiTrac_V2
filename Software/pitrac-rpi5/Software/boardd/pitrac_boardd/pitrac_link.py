@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 PiTrac contributors
 #
-# Synced from Hardware/firmware/pi/pitrac_link.py @ commit 0e39ec079b7d5c70f4816561ec00376007bd0d3b (image 1.46, Protocol 5)
-# Verbatim source SHA-256: 1AE12F6600EA8FC81DE08299978CCE1DDA602C8B09ED3220B00BD87692FEE560
+# Synced from Hardware/firmware/pi/pitrac_link.py @ commit 466d115894ab4cad4b9d937ac46047ceb68d0597 (image 1.63, Protocol 5 WP5 live)
+# Verbatim source SHA-256: 90BC49F10B5E263E12033C441B9988CE2D02BD644435AC5AC494C5B84E8A76B5
 # Adaptation: additive optional `on_ticket=None` callback on Link.cli() so
 # pitrac-boardd durably fsyncs (session, ticket) BEFORE the first CLI byte is sent.
 """pitrac-link -- the Pi's end of the PiTrac board's serial link.
@@ -142,6 +142,7 @@ SHOT_PULSE_BYTES = struct.calcsize(SHOT_PULSE)
 SHOT_MAX_PULSES = 16
 SHOT_F_TEST, SHOT_F_SPEED_VALID, SHOT_F_FALLBACK, SHOT_F_LIVE, SHOT_F_LATE, SHOT_F_UNCERTAIN = (
     0x01, 0x02, 0x04, 0x08, 0x10, 0x20)
+SHOT_PEAK_UNWATCHED = 0xFFFF
 SHOT_ENDS = ['NONE', 'FIRED', 'HANDSHAKE', 'CAM_TIMEOUT', 'REFUSED',
              'ABORTED', 'ENGINE', 'NOT_IMPLEMENTED']
 SHOT_MODES = ['lut', 'short', 'mixed', 'upstream', 'custom']
@@ -1675,8 +1676,12 @@ def show_shot_last(link, args, stop=None):
             s['t_cam_ns']))
     _out('pulses   : %d%s' % (len(s['pulses']), ' (dry)' if not s['live'] else ' (LIVE)'))
     for i, p in enumerate(s['pulses']):
-        _out('  [%2d] +%6d us  w=%3d us  peak=%5d mA'
-             % (i, p['t_rise_us'], p['width_us'], p['peak_ma']))
+        if s['live'] and p['peak_ma'] == SHOT_PEAK_UNWATCHED:
+            _out('  [%2d] +%6d us  w=%3d us  peak=unwatched (>30 ms)'
+                 % (i, p['t_rise_us'], p['width_us']))
+        else:
+            _out('  [%2d] +%6d us  w=%3d us  peak=%5d mA'
+                 % (i, p['t_rise_us'], p['width_us'], p['peak_ma']))
 
 
 def do_abort(link, args, stop=None):

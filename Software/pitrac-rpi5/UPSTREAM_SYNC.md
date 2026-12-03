@@ -23,11 +23,11 @@ Per owner licensing decision (`LICENSING.md` on `feature/fw-shot-path`, supersed
 | Field | Value |
 | :--- | :--- |
 | **Source File in `PiTrac_V2`** | `Hardware/firmware/pi/pitrac_link.py` *(read-only firmware tree; NOT modified by this branch)* |
-| **Source Commit SHA** | `0e39ec079b7d5c70f4816561ec00376007bd0d3b` (image `1.46`, Checkpoint 2 DRY ONLY, independently reviewed `PASS`) |
-| **Verbatim Source SHA-256** | `1AE12F6600EA8FC81DE08299978CCE1DDA602C8B09ED3220B00BD87692FEE560` |
+| **Source Commit SHA** | `466d115894ab4cad4b9d937ac46047ceb68d0597` (image `1.63`, Checkpoint 3 WP5 live, independently reviewed `PASS`) |
+| **Verbatim Source SHA-256** | `90BC49F10B5E263E12033C441B9988CE2D02BD644435AC5AC494C5B84E8A76B5` |
 | **Synced Standalone Copy** | `Software/pitrac-rpi5/Software/boardd/pitrac_boardd/pitrac_link.py` |
 | **License Notice** | **`SPDX-License-Identifier: GPL-3.0-or-later`** — `pitrac-boardd` runs as its own isolated OS process (`pitrac-boardd.service`) communicating strictly over `/run/pitrac-boardd/board.sock` AF_UNIX IPC and never links into `GPL-2.0-only` `pitrac_lm`, so it keeps full GPLv3 anti-Tivoization and patent protections without downgrading to `GPL-2.0-only`. |
-| **Permitted Adaptation in Synced Copy** | Minimal additive `on_ticket=None` pre-write callback parameter in `Link.cli()` so `pitrac-boardd` durably `fsync`s `(session, ticket, intent, state="ISSUED")` before transmitting the first command byte; all Protocol 4 & Protocol 5 (`LINK_SHOT_REPORT` `0x05`) framing, CRC-16, ticketed retry/abort, and TBYB update logic remain byte-faithful to `0e39ec0`. |
+| **Permitted Adaptation in Synced Copy** | Minimal additive `on_ticket=None` pre-write callback parameter in `Link.cli()` so `pitrac-boardd` durably `fsync`s `(session, ticket, intent, state="ISSUED")` before transmitting the first command byte; all Protocol 4 & Protocol 5 (`LINK_SHOT_REPORT` `0x05`, `SHOT_PEAK_UNWATCHED = 0xFFFF`) framing, CRC-16, ticketed retry/abort, and TBYB update logic remain byte-faithful to `466d115`. |
 | **Ongoing Sync Owner** | PiTrac V2 / PiTrac integration maintainer — whenever `Hardware/firmware/pi/pitrac_link.py` advances on `feature/fw-shot-path` / `main`, re-sync `Software/boardd/pitrac_boardd/pitrac_link.py`, update the SHA-256 above, and re-run the `pitrac-boardd` + `test_pitrac_link` suites. |
 
 ### Process/IPC Copyleft Boundary Rules

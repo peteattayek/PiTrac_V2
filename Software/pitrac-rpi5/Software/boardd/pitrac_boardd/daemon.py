@@ -12,7 +12,11 @@ Implements Rev 3.1 §3 and §5 B1/B2:
 - Protocol 4 (1.23): fail-closed on detected-pass arm & shot reports (CAPABILITY_UNAVAILABLE).
 - Protocol 5 (1.46, Checkpoint 2 DRY ONLY): supports ticketed dry `shot arm` / `shot disarm`
   and binary `LINK_SHOT_REPORT` (`0x05`) via `get_shot_report`, while keeping
-  `live_strobe_attestation=False` and `can_arm_live=False` until Checkpoint 3 (`1.47+` WP5).
+  `live_strobe_attestation=False` and `can_arm_live=False`.
+- Protocol 5 (1.63+, Checkpoint 3 WP5 LIVE): sets `live_strobe_attestation=True`, requires
+  fresh `verify_live_readiness` against live `strobe live` output on the current transport
+  epoch before allowing `arm_shot(strobe_live=True)` (`shot arm live`), and decodes watched
+  `peak_ma` vs `SHOT_PEAK_UNWATCHED` (`0xFFFF`) D3 tail pulses (`> 30 ms`).
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import socket
 import struct
 import threading
@@ -43,6 +48,31 @@ from .ticket_journal import TicketJournal
 DEFAULT_SOCKET_PATH = "/run/pitrac-boardd/board.sock"
 DEFAULT_STATE_DIR = "/var/lib/pitrac-boardd"
 DEFAULT_STALE_MS = 2500
+# Checkpoint 3 (WP5 live detected shot) landed in independently reviewed image 1.63.
+WP5_LIVE_MIN_FW_VERSION = (1 << 16) | 63
+
+_RE_LIVE_ARMED = re.compile(r"^\s*live\s*:\s*\*\*\*\s*ARMED\s*\*\*\*", re.MULTILINE)
+_RE_PROVEN_LEVEL = re.compile(r"staircase:\s*proven to level\s+(\d+)", re.IGNORECASE)
+_RE_SESSION_CAP = re.compile(r"^\s*cap\s*:\s*level\s+(\d+)", re.MULTILINE | re.IGNORECASE)
+_RE_MAY_FIRE_YES = re.compile(r"^\s*may fire\s*:\s*yes\s*$", re.MULTILINE | re.IGNORECASE)
+
+
+def parse_strobe_live_status(output: str) -> Dict[str, Any]:
+    """Parse `strobe live` CLI output (1.63 cli.c live_status()) fail-closed."""
+    live_armed = bool(_RE_LIVE_ARMED.search(output))
+    m_prov = _RE_PROVEN_LEVEL.search(output)
+    m_cap = _RE_SESSION_CAP.search(output)
+    proven_level = int(m_prov.group(1)) if m_prov else 0
+    session_cap_level = int(m_cap.group(1)) if m_cap else 0
+    may_fire = bool(_RE_MAY_FIRE_YES.search(output))
+    ready = live_armed and proven_level > 0 and session_cap_level > 0 and may_fire
+    return {
+        "live_armed": live_armed,
+        "proven_level": proven_level,
+        "session_cap_level": session_cap_level,
+        "may_fire": may_fire,
+        "ready_for_live_shot": ready,
+    }
 
 
 def resolve_peer_role_from_uid(uid: int, role_uids: Optional[Dict[int, PeerRole]] = None) -> PeerRole:
@@ -108,11 +138,17 @@ class BoardDaemonCore:
         self._last_status_ms: int = 0
         self._cameras_ready: bool = False
         self._fresh_live_attestation_valid: bool = False
+        self._live_attestation_epoch: int = -1
+
+    def _invalidate_live_attestation_locked(self) -> None:
+        self._fresh_live_attestation_valid = False
+        self._live_attestation_epoch = -1
 
     def _ensure_link_locked(self) -> pitrac_link.Link:
         if self._link is None:
             self._link = self._link_factory()
             self.leases.transport_epoch += 1
+            self._invalidate_live_attestation_locked()
         return self._link
 
     def _drop_link_locked(self) -> None:
@@ -122,11 +158,13 @@ class BoardDaemonCore:
             except Exception:
                 pass
             self._link = None
+        self._invalidate_live_attestation_locked()
 
     def connect_and_reconcile(self) -> Dict[str, Any]:
         """Connect UART, probe capabilities, and reconcile any unresolved pre-write tickets."""
         with self._uart_lock:
             link = self._ensure_link_locked()
+            self._invalidate_live_attestation_locked()
             ping = link.ping()
             info = link.info()
             proto = int(ping["proto"])
@@ -138,11 +176,11 @@ class BoardDaemonCore:
                 partitioned=bool(info["partitioned"]),
                 ticketed_cli=(proto >= pitrac_link.CLI_PROTO),
                 dry_test_trigger=(proto >= pitrac_link.CLI_PROTO),
-                # Protocol 5 (Checkpoint 2 image 1.46) adds dry WP3 detected-pass arm/disarm
-                # and WP6-dry LINK_SHOT_REPORT (0x05). Live WP5 readiness attestation remains
-                # unimplemented (Checkpoint 3, 1.47+) and stays strictly False.
+                # Protocol 5 (1.46+) adds dry WP3 detected-pass arm/disarm and WP6 LINK_SHOT_REPORT.
+                # Checkpoint 3 WP5 live detected shots landed in reviewed image 1.63+; live arming
+                # still stays fail-closed until `verify_live_readiness` proves live MCU state.
                 detected_dry_pass_arm=(proto >= pitrac_link.SHOT_PROTO),
-                live_strobe_attestation=False,
+                live_strobe_attestation=(proto >= pitrac_link.SHOT_PROTO and ver >= WP5_LIVE_MIN_FW_VERSION),
                 binary_shot_report=(proto >= pitrac_link.SHOT_PROTO),
             )
             reconciled = []
@@ -182,10 +220,17 @@ class BoardDaemonCore:
         stale = (not board_reachable) or (self._last_status is None) or (age_ms > self._stale_threshold_ms)
         fault_code = int(self._last_status["fault"]) if self._last_status else -1
 
-        # Fresh live attestation is NEVER valid if stale, faulted, or lacking firmware support.
+        # Fresh live attestation is NEVER valid if faulted, reconciled, or from an older transport epoch.
+        if (
+            fault_code != 0
+            or self.leases.reconcile_required
+            or self._live_attestation_epoch != self.leases.transport_epoch
+        ):
+            self._invalidate_live_attestation_locked()
         live_valid = (
             self._capabilities.live_strobe_attestation
             and self._fresh_live_attestation_valid
+            and self._live_attestation_epoch == self.leases.transport_epoch
             and not stale
             and fault_code == 0
             and not self.leases.reconcile_required
@@ -337,11 +382,57 @@ class BoardDaemonCore:
                         )
                     link = self._ensure_link_locked()
                     rep = link.shot_report()
+                    for p in rep["pulses"]:
+                        p["unwatched"] = bool(rep["live"] and p["peak_ma"] == pitrac_link.SHOT_PEAK_UNWATCHED)
                     rep["t_cam_us"] = rep["t_cam_ns"] / 1000.0
                     rep["observed_monotonic_ns"] = time.monotonic_ns()
                     rep["mcu_session"] = self.leases.last_ticket_session or 0
                     rep["host_generation"] = self.leases.armed_generation
                     return {"ok": True, "data": rep}
+
+                if op == "verify_live_readiness":
+                    if peer.role not in (PeerRole.CAM, PeerRole.WEB, PeerRole.BOARD):
+                        raise LeaseError("PERMISSION_DENIED", "Unauthorized peer for verify_live_readiness")
+                    if not self._capabilities.live_strobe_attestation:
+                        raise LeaseError(
+                            "CAPABILITY_UNAVAILABLE",
+                            "Live detected-shot readiness requires WP5 Checkpoint 3 firmware (image 1.63+)",
+                        )
+                    if self.leases.reconcile_required:
+                        raise LeaseError("RECONCILE_REQUIRED", self.leases.reconcile_reason)
+                    st_fresh = self._poll_status_locked(force_fresh=True)
+                    if st_fresh["stale"] or st_fresh["fault_code"] != 0:
+                        self._invalidate_live_attestation_locked()
+                        return {
+                            "ok": True,
+                            "data": {
+                                "attested": False,
+                                "reason": f"Board status not healthy (stale={st_fresh['stale']}, fault={st_fresh['fault']})",
+                                "status": st_fresh,
+                            },
+                        }
+                    cli_res = self._run_ticketed_cli_locked("strobe live", intent="verify_live_readiness")
+                    parsed = parse_strobe_live_status(cli_res["output"])
+                    ok_live = (
+                        cli_res["outcome"] == "done"
+                        and cli_res["status"] == 0
+                        and parsed["ready_for_live_shot"]
+                    )
+                    if ok_live:
+                        self._fresh_live_attestation_valid = True
+                        self._live_attestation_epoch = self.leases.transport_epoch
+                    else:
+                        self._invalidate_live_attestation_locked()
+                    return {
+                        "ok": True,
+                        "data": {
+                            "attested": ok_live,
+                            "transport_epoch": self.leases.transport_epoch,
+                            "parsed": parsed,
+                            "cli_ident": cli_res["ident"],
+                            "status": self._poll_status_locked(force_fresh=False),
+                        },
+                    }
 
                 if op == "set_cameras_ready":
                     self.leases.authorize(peer, LeaseKind.SHOT_SESSION)
@@ -390,12 +481,18 @@ class BoardDaemonCore:
                             "CAPABILITY_UNAVAILABLE",
                             "Detected-pass ARM/DISARM requires Protocol 5 (image 1.46+); not present in Protocol 4 / image 1.23",
                         )
-                    if live and not (self._capabilities.live_strobe_attestation and self._fresh_live_attestation_valid):
+                    if live and not (
+                        self._capabilities.live_strobe_attestation
+                        and self._fresh_live_attestation_valid
+                        and self._live_attestation_epoch == self.leases.transport_epoch
+                    ):
                         raise LeaseError(
                             "LIVE_NOT_ATTESTED",
-                            "Live strobe arming requires WP5 Checkpoint 3 (1.47+) and fresh board live-readiness attestation",
+                            "Live strobe arming requires WP5 Checkpoint 3 (1.63+) and fresh verify_live_readiness attestation",
                         )
-                    cli_res = self._run_ticketed_cli_locked("shot arm", intent="arm_shot_dry")
+                    arm_cmd = "shot arm live" if live else "shot arm"
+                    arm_intent = "arm_shot_live" if live else "arm_shot_dry"
+                    cli_res = self._run_ticketed_cli_locked(arm_cmd, intent=arm_intent)
                     out_text = cli_res["output"]
                     if (
                         cli_res["outcome"] != "done"
@@ -403,9 +500,11 @@ class BoardDaemonCore:
                         or "REFUSED" in out_text
                         or "ERR:" in out_text
                     ):
+                        if live:
+                            self._invalidate_live_attestation_locked()
                         raise LeaseError(
                             "BOARD_REFUSED",
-                            out_text.strip() or f"MCU refused 'shot arm' (outcome={cli_res['outcome']})",
+                            out_text.strip() or f"MCU refused '{arm_cmd}' (outcome={cli_res['outcome']})",
                         )
                     self.leases.shot_armed = True
                     self.leases.armed_live = live
@@ -458,6 +557,11 @@ class BoardDaemonCore:
                         if stop_msg is not None:
                             raise LeaseError("OPEN_LOAD_STOP", stop_msg)
                     res = self._run_ticketed_cli_locked(cmd, intent=intent)
+                    tokens = cmd.strip().lower().split()
+                    if (len(tokens) >= 2 and tokens[:2] == ["strobe", "off"]) or (
+                        len(tokens) >= 3 and tokens[:3] == ["strobe", "live", "off"]
+                    ):
+                        self._invalidate_live_attestation_locked()
                     return {"ok": True, "data": res}
 
                 if op == "trigger_dry_test":
