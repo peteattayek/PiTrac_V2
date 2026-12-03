@@ -11,11 +11,14 @@
 #include "v2_pulse_matcher.hpp"
 #include "v2_shot_pipeline.hpp"
 #include "v2_spin_estimator.hpp"
+#include "v4_ball_refiner.hpp"
 #include "v4_board_client.hpp"
 #include "v4_hardware_profile.hpp"
+#include "v4_rig_loader.hpp"
 #include "v4_shot_session.hpp"
 #include "v4l2_mira220_backend.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <deque>
 #include <filesystem>
@@ -1034,6 +1037,260 @@ void TestSessionControllerDryLiveAndRecoveryLoop() {
     backend.Close();
 }
 
+// ---------------------------------------------------------------------------
+// 10. Sub-Pixel Bright-Limb Ball Circle Refiner & Square Crop Extractor (D2/D5)
+// ---------------------------------------------------------------------------
+void TestSubpixelBallRefinerAndCrop() {
+    RawFrame f{};
+    f.valid = true;
+    f.width = 1600;
+    f.height = 1400;
+    f.bytes_per_line = 1600;
+    f.data.assign(static_cast<size_t>(f.width) * static_cast<size_t>(f.height), 14u);
+
+    const double true_cx = 512.37;
+    const double true_cy = 633.82;
+    const double true_r = 44.65;
+
+    // Synthesize an anti-aliased bright IR golf ball with subtle dimple texture.
+    for (int y = 550; y <= 720; ++y) {
+        uint8_t* row = f.data.data() + static_cast<size_t>(y) * f.bytes_per_line;
+        for (int x = 430; x <= 600; ++x) {
+            const double d = std::hypot(static_cast<double>(x) - true_cx, static_cast<double>(y) - true_cy);
+            const double alpha = std::clamp(0.5 + (true_r - d) / 1.2, 0.0, 1.0);
+            const double dimple = 16.0 * std::sin(0.55 * static_cast<double>(x)) * std::cos(0.55 * static_cast<double>(y));
+            const double fg = std::clamp(180.0 + dimple, 120.0, 225.0);
+            const double val = 14.0 + alpha * (fg - 14.0);
+            row[x] = static_cast<uint8_t>(std::clamp(std::llround(val), 0LL, 255LL));
+        }
+    }
+
+    // Coarse noisy YOLO box offset by (+2.4, -1.9, r + 3.1)
+    BallDetection2D coarse{true_cx + 2.4, true_cy - 1.9, true_r + 3.1, 0.95f, false, false, 0.0, 0.0};
+    RefinedBallCircle res = RefineBallCircleSubpixel(f, coarse);
+    CHECK(res.refined, "Sub-pixel refiner must succeed on high-contrast golf ball");
+    CHECK_NEAR(res.detection.cx_px, true_cx, 0.20, "Sub-pixel cx error too large");
+    CHECK_NEAR(res.detection.cy_px, true_cy, 0.20, "Sub-pixel cy error too large");
+    CHECK_NEAR(res.detection.radius_px, true_r, 0.25, "Sub-pixel radius error too large");
+    CHECK(!res.detection.clipped, "Interior unsaturated ball must not be marked clipped");
+    CHECK(res.detection.texture_score > 0.15, "Dimpled ball must yield nonzero texture_score");
+    CHECK(res.rms_radial_residual_px < 0.30, "Radial residual must be sub-pixel");
+
+    // Extract centered square ball crop matching spin_surface::kCropPadding = 1.05
+    int side = 0;
+    float crop_r = 0.0f;
+    std::vector<uint8_t> crop;
+    CHECK(ExtractSquareBallCrop(f, res.detection.cx_px, res.detection.cy_px, res.detection.radius_px, side, crop_r, crop),
+          "Square ball crop extraction must succeed");
+    CHECK(side >= 80 && (side % 2) == 0 && crop.size() == static_cast<size_t>(side) * static_cast<size_t>(side),
+          "Crop must be even-sized square");
+    const uint8_t center_px = crop[static_cast<size_t>(side / 2) * static_cast<size_t>(side) + static_cast<size_t>(side / 2)];
+    CHECK(center_px > 120, "Center of extracted crop must be bright ball interior");
+
+    // Border-clipped ball must flag clipped=true
+    BallDetection2D edge_ball{1582.0, 700.0, 40.0, 0.90f, false, false, 0.0, 0.0};
+    RefinedBallCircle edge_res = RefineBallCircleSubpixel(f, edge_ball);
+    CHECK(edge_res.detection.clipped, "Border-clipped ball must be flagged clipped");
+
+    // Saturated interior (>15% pixels >= 252 DN) must flag clipped=true
+    for (int y = 610; y <= 660; ++y) {
+        uint8_t* row = f.data.data() + static_cast<size_t>(y) * f.bytes_per_line;
+        for (int x = 490; x <= 535; ++x) row[x] = 255u;
+    }
+    RefinedBallCircle sat_res = RefineBallCircleSubpixel(f, coarse);
+    CHECK(sat_res.detection.clipped && sat_res.saturated_fraction > 0.15,
+          "Over-saturated ball must be flagged clipped");
+}
+
+// ---------------------------------------------------------------------------
+// 11. Fail-Closed Board v4 Calibration & Session Config JSON Loader
+// ---------------------------------------------------------------------------
+void TestBoardV4RigAndSessionConfigLoader() {
+    const std::string valid_json = R"({
+      "gs_config": {
+        "player": { "kGolferOrientation": "left_handed" },
+        "board_v4": {
+          "session": {
+            "mode": "live",
+            "require_ready_ball": "0",
+            "shot_analogue_gain": "4",
+            "sheet_x_boundary_px": "740.5",
+            "tee_side_is_left": "0",
+            "preview_exposure_us": "30000"
+          },
+          "calibration": {
+            "cam0": {
+              "intrinsics": {
+                "status": "validated",
+                "image_size": [1600, 1400],
+                "camera_matrix": [[2385.5, 0.0, 801.2], [0.0, 2384.0, 699.5], [0.0, 0.0, 1.0]],
+                "dist_coeffs": [-0.075, 0.018, 0.0001, -0.0002, 0.0],
+                "holdout_rms_px": 0.29
+              }
+            },
+            "cam1": {
+              "intrinsics": {
+                "status": "validated",
+                "image_size": [1600, 1400],
+                "camera_matrix": [[2379.0, 0.0, 798.0], [0.0, 2381.0, 702.0], [0.0, 0.0, 1.0]],
+                "dist_coeffs": [-0.081, 0.022, 0.0, 0.0, 0.0],
+                "holdout_rms_px": 0.34
+              }
+            },
+            "stereo": {
+              "status": "validated",
+              "holdout_rms_px": 0.31,
+              "R_10": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+              "t_10": [-0.24, 0.0, 0.0],
+              "R_world_from_cam0": [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
+              "t_world_cam0": [0.0, -0.70, 0.20]
+            }
+          }
+        }
+      }
+    })";
+
+    StereoRigCalibration rig{};
+    BoardV4CalibrationLoadStatus st = LoadBoardV4CalibrationFromJson(valid_json, rig);
+    CHECK(st.cam0_loaded && st.cam1_loaded && st.stereo_world_loaded, "Valid rig JSON must load fully: " + st.summary);
+    CHECK(rig.cam0.validated && rig.cam1.validated && rig.world_registered, "Rig flags must be set");
+    CHECK_NEAR(rig.cam0.fx, 2385.5, 1e-6, "CAM0 fx mismatch");
+    CHECK_NEAR(rig.cam1.cx, 798.0, 1e-6, "CAM1 cx mismatch");
+    CHECK_NEAR(rig.t_10[0], -0.24, 1e-6, "Stereo baseline mismatch");
+
+    BoardV4SessionConfig scfg{};
+    CHECK(LoadBoardV4SessionConfigFromJson(valid_json, scfg), "Session config JSON must parse");
+    CHECK(scfg.mode == SessionMode::kLive, "Session mode should be live");
+    CHECK(!scfg.ready_gate.require_ready_ball, "require_ready_ball should be false");
+    CHECK(scfg.shot_analogue_gain == 4, "shot_analogue_gain should be 4");
+    CHECK_NEAR(scfg.ready_gate.sheet_x_boundary_px, 740.5, 1e-6, "sheet_x_boundary_px mismatch");
+    CHECK(!scfg.ready_gate.tee_side_is_left, "tee_side_is_left should be false");
+    CHECK(scfg.ready_gate.preview_exposure_us == 30000, "preview_exposure_us mismatch");
+    CHECK_NEAR(scfg.pipeline_cfg.flight_dir_horiz_world[0], -1.0, 1e-6, "LH golfer must flip flight_dir to -X");
+
+    // Fail-closed: invalidated or high-RMS (>0.50) intrinsics MUST NOT validate!
+    const std::string bad_json = R"({
+      "gs_config": {
+        "board_v4": {
+          "calibration": {
+            "cam0": {
+              "intrinsics": {
+                "status": "invalidated",
+                "image_size": [1600, 1400],
+                "camera_matrix": [[2380.0, 0.0, 800.0], [0.0, 2380.0, 700.0], [0.0, 0.0, 1.0]],
+                "dist_coeffs": [0.0, 0.0, 0.0, 0.0, 0.0],
+                "holdout_rms_px": 0.25
+              }
+            },
+            "cam1": {
+              "intrinsics": {
+                "status": "validated",
+                "image_size": [1600, 1400],
+                "camera_matrix": [[2380.0, 0.0, 800.0], [0.0, 2380.0, 700.0], [0.0, 0.0, 1.0]],
+                "dist_coeffs": [0.0, 0.0, 0.0, 0.0, 0.0],
+                "holdout_rms_px": 0.68
+              }
+            },
+            "stereo": {
+              "status": "validated",
+              "R_10": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+              "t_10": [0.0, 0.0, 0.0],
+              "R_world_from_cam0": [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
+              "t_world_cam0": [0.0, -0.70, 0.20]
+            }
+          }
+        }
+      }
+    })";
+    StereoRigCalibration bad_rig{};
+    BoardV4CalibrationLoadStatus bad_st = LoadBoardV4CalibrationFromJson(bad_json, bad_rig);
+    CHECK(!bad_st.cam0_loaded && !bad_st.cam1_loaded && !bad_st.stereo_world_loaded,
+          "Invalidated / high-RMS / zero-baseline rig MUST fail closed");
+    CHECK(!bad_rig.cam0.validated && !bad_rig.cam1.validated && !bad_rig.world_registered,
+          "Fail-closed rig flags must all remain false");
+}
+
+// ---------------------------------------------------------------------------
+// 12. Same-Camera Best-View Spin Selection (CAM1 Fallback When CAM0 Clipped)
+// ---------------------------------------------------------------------------
+void TestBestSameCameraSpinSelection() {
+    StereoRigCalibration rig{};
+    rig.cam0.fx = rig.cam0.fy = 2380.0;
+    rig.cam0.cx = 800.0; rig.cam0.cy = 700.0;
+    rig.cam0.validated = true;
+    rig.cam1 = rig.cam0;
+    rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+    rig.t_world_cam0 = {0.0, -0.70, 0.20};
+    rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+    rig.t_10 = {-0.18, 0.0, 0.0};
+    rig.world_registered = true;
+
+    const std::vector<double> t_us = {0.0, 1500.0, 4200.0};
+    const Vec3d p0 = {-0.05, 0.0, 0.05};
+    const Vec3d v0 = {45.0 * std::cos(12.0 * kPi / 180.0), 0.0, 45.0 * std::sin(12.0 * kPi / 180.0)};
+    const Mat3d R_cam0_from_world = MatTranspose(rig.R_world_from_cam0);
+    std::vector<BallDetection2D> det0, det1;
+    std::vector<Vec3d> cam1_pts;
+    for (double tu : t_us) {
+        const double t = tu * 1e-6;
+        const Vec3d pw = {p0[0] + v0[0] * t, p0[1] + v0[1] * t, p0[2] + v0[2] * t - 0.5 * 9.80665 * t * t};
+        const Vec3d pc0 = MatMulVec(R_cam0_from_world, {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+        const Vec3d pc1 = {pc0[0] + rig.t_10[0], pc0[1] + rig.t_10[1], pc0[2] + rig.t_10[2]};
+        cam1_pts.push_back(pc1);
+        const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+        const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+        // Mark CAM0 clipped so spin MUST fall back cleanly to CAM1-CAM1!
+        det0.push_back(BallDetection2D{uv0[0], uv0[1], 50.0, 0.96f, false, true, 1.0, 0.5});
+        det1.push_back(BallDetection2D{uv1[0], uv1[1], 50.0, 0.96f, false, false, 1.0, 0.5});
+    }
+
+    BoardShotReport rep{};
+    rep.mcu_session = 1;
+    rep.shot_seq = 77;
+    rep.trigger_kind = TriggerKind::kDetected;
+    rep.strobe_mode = StrobeMode::kLive;
+    rep.cam_outcome = CamHandshakeOutcome::kDone;
+    rep.completion_state = BurstCompletionState::kComplete;
+    for (size_t k = 0; k < t_us.size(); ++k) {
+        rep.scheduled_pulses.push_back(ScheduledPulse{static_cast<uint8_t>(k), t_us[k] - 10.0, 20.0, true});
+    }
+    JoinedShotBundle bundle{};
+    bundle.outcome = JoinOutcome::kJoinedClean;
+    bundle.event_key = rep.BuildEventKey();
+    bundle.trigger_kind = TriggerKind::kDetected;
+    bundle.strobe_mode = StrobeMode::kLive;
+    bundle.publish_eligible = true;
+    bundle.report = rep;
+
+    // Synthesize exact 3000 RPM pure backspin in CAM1 midpoint frame
+    const double dt = 0.0015;
+    const Vec3d omega_world = {0.0, -3000.0 * (2.0 * kPi / 60.0), 0.0};  // right = (1,0,0)x(0,0,1) = (0,-1,0)
+    const Vec3d theta_world = {omega_world[0] * dt, omega_world[1] * dt, omega_world[2] * dt};
+    const Mat3d R_world_true = RodriguesExp(theta_world);
+    const Mat3d R_wc1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+    const Mat3d R_wm1 = MatMul(R_wc1, BuildCameraFromMidSpinBasis(cam1_pts[0], cam1_pts[1]));
+    const Mat3d R_mid1 = MatMul(MatMul(MatTranspose(R_wm1), R_world_true), R_wm1);
+
+    int cam1_calls = 0;
+    SameCameraSpinPredictFn spin_cb = [&](CameraRole role, const BallDetection2D&, const BallDetection2D&,
+                                          const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+        SpinPredictionOutput out{};
+        out.ok = true;
+        out.match_score = 0.94f;
+        if (role == CameraRole::kCam1) {
+            ++cam1_calls;
+            out.R_mid = R_mid1;
+        }
+        return out;
+    };
+
+    V2ProcessedShot shot = ProcessJoinedShotBundle(bundle, rig, det0, det1, {}, spin_cb);
+    CHECK(shot.admissible && shot.validity.spin, "CAM1 fallback must recover valid spin when CAM0 is clipped");
+    CHECK(cam1_calls == 1, "Spin callback must have evaluated CAM1 same-camera pair");
+    CHECK(shot.back_spin_rpm.has_value() && std::abs(*shot.back_spin_rpm - 3000) <= 5,
+          "Expected ~3000 RPM backspin from CAM1 fallback");
+}
+
 }  // namespace
 
 int main() {
@@ -1056,7 +1313,13 @@ int main() {
         std::cout << "[PASS] TestReadyBallGateGeometryAndModes\n";
         TestSessionControllerDryLiveAndRecoveryLoop();
         std::cout << "[PASS] TestSessionControllerDryLiveAndRecoveryLoop\n";
-        std::cout << "ALL 9 C++ M1/M2/M3/M4/M5 REPLAY SUITES PASSED.\n";
+        TestSubpixelBallRefinerAndCrop();
+        std::cout << "[PASS] TestSubpixelBallRefinerAndCrop\n";
+        TestBoardV4RigAndSessionConfigLoader();
+        std::cout << "[PASS] TestBoardV4RigAndSessionConfigLoader\n";
+        TestBestSameCameraSpinSelection();
+        std::cout << "[PASS] TestBestSameCameraSpinSelection\n";
+        std::cout << "ALL 12 C++ M1/M2/M3/M4/M5 REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

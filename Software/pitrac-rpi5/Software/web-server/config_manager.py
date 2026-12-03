@@ -761,6 +761,12 @@ class ConfigurationManager:
         if json_settings_count == 0:
             raise RuntimeError("No JSON settings found to generate config")
 
+        # Preserve dynamic Board v4 calibration & session trees (validated intrinsics,
+        # stereo/world registration, and M4/M5 session settings) for pitrac_lm.
+        board_v4_tree = self.get_config("gs_config.board_v4")
+        if isinstance(board_v4_tree, dict) and board_v4_tree:
+            config.setdefault("gs_config", {})["board_v4"] = copy.deepcopy(board_v4_tree)
+
         return _deep_merge(config, self.transient_overrides)
 
     def _set_nested_json(self, config: dict, key: str, value: Any):

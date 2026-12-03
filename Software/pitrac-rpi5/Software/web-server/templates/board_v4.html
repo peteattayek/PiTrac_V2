@@ -52,6 +52,60 @@
           <div class="stat-desc text-xs truncate" id="v4-shutdown-raw">Checking…</div>
         </div>
       </div>
+
+      <!-- Board v4 Shot Session (`pitrac-lm.service`) Controls -->
+      <div class="bg-base-100 rounded-box p-3 border border-base-300 mt-3 space-y-2">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <span class="font-semibold">Shot Session (pitrac-lm):</span>
+            <span id="v4-lm-badge" class="badge badge-neutral badge-sm">Checking…</span>
+            <span id="v4-rig-badge" class="badge badge-outline badge-sm">Rig: —</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button type="button" class="btn btn-xs btn-success btn-outline" id="v4-lm-start-btn" onclick="controlPitracLm('start')">
+              Start LM
+            </button>
+            <button type="button" class="btn btn-xs btn-error btn-outline" id="v4-lm-stop-btn" onclick="controlPitracLm('stop')">
+              Stop LM
+            </button>
+            <button type="button" class="btn btn-xs btn-primary" id="v4-sess-apply-btn" onclick="saveV4SessionConfig(true)">
+              Save &amp; Restart LM
+            </button>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center gap-3 text-xs">
+          <label class="flex items-center gap-1">
+            Mode:
+            <select id="v4-sess-mode" class="select select-xs select-bordered font-mono">
+              <option value="standby">STANDBY</option>
+              <option value="dry">DRY (Detected Pass)</option>
+              <option value="live">LIVE (WP5 — Needs Live Gate)</option>
+            </select>
+          </label>
+          <label class="label cursor-pointer gap-1.5 py-0">
+            <input type="checkbox" id="v4-sess-ready" class="checkbox checkbox-xs checkbox-primary" checked />
+            <span class="label-text text-xs">P6 Ready-for-Hit Gate</span>
+          </label>
+          <label class="flex items-center gap-1" title="Native 1600 px X boundary of IR light sheet (0 = disabled)">
+            Sheet X (px):
+            <input type="number" id="v4-sess-sheet-x" value="0" min="0" max="1600" step="10"
+                   class="input input-xs input-bordered w-16 font-mono" />
+          </label>
+          <label class="flex items-center gap-1">
+            Tee Side:
+            <select id="v4-sess-tee-side" class="select select-xs select-bordered">
+              <option value="left" selected>Left</option>
+              <option value="right">Right</option>
+            </select>
+          </label>
+          <label class="flex items-center gap-1" title="Mira220 V4L2 analogue gain (pinned driver uses 1x)">
+            Gain:
+            <input type="number" id="v4-sess-gain" value="1" min="1" max="16" step="1"
+                   class="input input-xs input-bordered w-14 font-mono" />
+          </label>
+        </div>
+        <div id="v4-sess-msg" class="text-xs font-mono opacity-75 hidden"></div>
+      </div>
     </div>
   </div>
 

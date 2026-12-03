@@ -1,0 +1,434 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Copyright (C) 2026 PiTrac contributors
+ */
+
+#include "v4_ball_refiner.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numeric>
+
+namespace golf_sim::v4 {
+
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+double SampleBilinearGray(const RawFrame& frame, double x, double y) {
+    const int w = static_cast<int>(frame.width);
+    const int h = static_cast<int>(frame.height);
+    const size_t stride = frame.bytes_per_line >= frame.width ? frame.bytes_per_line : frame.width;
+    if (w <= 0 || h <= 0 || frame.data.size() < stride * static_cast<size_t>(h)) {
+        return 0.0;
+    }
+
+    const double xc = std::clamp(x, 0.0, static_cast<double>(w - 1));
+    const double yc = std::clamp(y, 0.0, static_cast<double>(h - 1));
+    const int x0 = static_cast<int>(std::floor(xc));
+    const int y0 = static_cast<int>(std::floor(yc));
+    const int x1 = std::min(x0 + 1, w - 1);
+    const int y1 = std::min(y0 + 1, h - 1);
+    const double fx = xc - static_cast<double>(x0);
+    const double fy = yc - static_cast<double>(y0);
+
+    const uint8_t* row0 = frame.data.data() + static_cast<size_t>(y0) * stride;
+    const uint8_t* row1 = frame.data.data() + static_cast<size_t>(y1) * stride;
+    const double p00 = static_cast<double>(row0[x0]);
+    const double p10 = static_cast<double>(row0[x1]);
+    const double p01 = static_cast<double>(row1[x0]);
+    const double p11 = static_cast<double>(row1[x1]);
+
+    const double top = p00 + fx * (p10 - p00);
+    const double bot = p01 + fx * (p11 - p01);
+    return top + fy * (bot - top);
+}
+
+bool SolveLinear3x3(double A[3][3], double b[3], double x[3]) {
+    double M[3][4];
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) M[i][j] = A[i][j];
+        M[i][3] = b[i];
+    }
+    for (int col = 0; col < 3; ++col) {
+        int piv = col;
+        double best = std::abs(M[col][col]);
+        for (int r = col + 1; r < 3; ++r) {
+            if (std::abs(M[r][col]) > best) {
+                best = std::abs(M[r][col]);
+                piv = r;
+            }
+        }
+        if (best < 1e-12) return false;
+        if (piv != col) {
+            for (int j = col; j < 4; ++j) std::swap(M[col][j], M[piv][j]);
+        }
+        const double diag = M[col][col];
+        for (int j = col; j < 4; ++j) M[col][j] /= diag;
+        for (int r = 0; r < 3; ++r) {
+            if (r == col) continue;
+            const double f = M[r][col];
+            for (int j = col; j < 4; ++j) M[r][j] -= f * M[col][j];
+        }
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(M[i][3])) return false;
+        x[i] = M[i][3];
+    }
+    return true;
+}
+
+struct EdgePoint {
+    double x = 0.0;
+    double y = 0.0;
+    double blur_px = 0.0;
+};
+
+bool FitWeightedCircle(
+    const std::vector<EdgePoint>& pts,
+    const std::vector<double>& weights,
+    double& cx_out,
+    double& cy_out,
+    double& r_out) {
+    if (pts.size() < 3 || pts.size() != weights.size()) return false;
+
+    double wsum = 0.0;
+    double mx = 0.0;
+    double my = 0.0;
+    for (size_t i = 0; i < pts.size(); ++i) {
+        if (weights[i] <= 0.0) continue;
+        wsum += weights[i];
+        mx += weights[i] * pts[i].x;
+        my += weights[i] * pts[i].y;
+    }
+    if (wsum <= 1e-9) return false;
+    mx /= wsum;
+    my /= wsum;
+
+    // Solve weighted algebraic circle in centered coordinates:
+    //   2*u*a + 2*v*b + c = u^2 + v^2, where (a, b) = center offset, r = sqrt(a^2 + b^2 + c)
+    double A[3][3] = {};
+    double rhs[3] = {};
+    for (size_t i = 0; i < pts.size(); ++i) {
+        const double w = weights[i];
+        if (w <= 0.0) continue;
+        const double u = pts[i].x - mx;
+        const double v = pts[i].y - my;
+        const double z = u * u + v * v;
+        const double row[3] = {2.0 * u, 2.0 * v, 1.0};
+        for (int r = 0; r < 3; ++r) {
+            rhs[r] += w * row[r] * z;
+            for (int c = 0; c < 3; ++c) {
+                A[r][c] += w * row[r] * row[c];
+            }
+        }
+    }
+
+    double sol[3] = {};
+    if (!SolveLinear3x3(A, rhs, sol)) return false;
+    const double a = sol[0];
+    const double b = sol[1];
+    const double c = sol[2];
+    const double r_sq = a * a + b * b + c;
+    if (!std::isfinite(r_sq) || r_sq <= 1.0) return false;
+
+    cx_out = mx + a;
+    cy_out = my + b;
+    r_out = std::sqrt(r_sq);
+    return std::isfinite(cx_out) && std::isfinite(cy_out) && std::isfinite(r_out);
+}
+
+double Percentile(std::vector<double>& vals, double q) {
+    if (vals.empty()) return 0.0;
+    const size_t idx = static_cast<size_t>(std::clamp(q, 0.0, 1.0) * static_cast<double>(vals.size() - 1));
+    std::nth_element(vals.begin(), vals.begin() + static_cast<std::ptrdiff_t>(idx), vals.end());
+    return vals[idx];
+}
+
+}  // namespace
+
+RefinedBallCircle RefineBallCircleSubpixel(
+    const RawFrame& frame,
+    const BallDetection2D& initial,
+    const BallRefinerConfig& cfg) {
+
+    RefinedBallCircle result{};
+    result.detection = initial;
+
+    if (!frame.valid || frame.data.empty() || frame.width < 16 || frame.height < 16) {
+        return result;
+    }
+    if (!std::isfinite(initial.cx_px) || !std::isfinite(initial.cy_px) ||
+        !std::isfinite(initial.radius_px) || initial.radius_px < 4.0) {
+        return result;
+    }
+
+    const int w = static_cast<int>(frame.width);
+    const int h = static_cast<int>(frame.height);
+    const size_t stride = frame.bytes_per_line >= frame.width ? frame.bytes_per_line : frame.width;
+    if (frame.data.size() < stride * static_cast<size_t>(h)) {
+        return result;
+    }
+
+    // 1. Sample interior disk and exterior annulus to estimate fg, bg, texture, and saturation.
+    const double r0 = initial.radius_px;
+    const int xmin = std::max(0, static_cast<int>(std::floor(initial.cx_px - 1.45 * r0)));
+    const int xmax = std::min(w - 1, static_cast<int>(std::ceil(initial.cx_px + 1.45 * r0)));
+    const int ymin = std::max(0, static_cast<int>(std::floor(initial.cy_px - 1.45 * r0)));
+    const int ymax = std::min(h - 1, static_cast<int>(std::ceil(initial.cy_px + 1.45 * r0)));
+
+    std::vector<double> inner_vals;
+    std::vector<double> outer_vals;
+    inner_vals.reserve(static_cast<size_t>(r0 * r0 * 2.0));
+    outer_vals.reserve(static_cast<size_t>(r0 * r0 * 2.0));
+
+    size_t inner_total = 0;
+    size_t inner_sat = 0;
+    const double r_in_sq = (0.65 * r0) * (0.65 * r0);
+    const double r_bg_lo_sq = (1.18 * r0) * (1.18 * r0);
+    const double r_bg_hi_sq = (1.45 * r0) * (1.45 * r0);
+
+    for (int y = ymin; y <= ymax; ++y) {
+        const double dy = static_cast<double>(y) - initial.cy_px;
+        const uint8_t* row = frame.data.data() + static_cast<size_t>(y) * stride;
+        for (int x = xmin; x <= xmax; ++x) {
+            const double dx = static_cast<double>(x) - initial.cx_px;
+            const double d2 = dx * dx + dy * dy;
+            const uint8_t px = row[x];
+            if (d2 <= r_in_sq) {
+                ++inner_total;
+                if (px >= cfg.saturation_dn) ++inner_sat;
+                inner_vals.push_back(static_cast<double>(px));
+            } else if (d2 >= r_bg_lo_sq && d2 <= r_bg_hi_sq) {
+                outer_vals.push_back(static_cast<double>(px));
+            }
+        }
+    }
+
+    const double sat_frac = inner_total > 0
+        ? static_cast<double>(inner_sat) / static_cast<double>(inner_total)
+        : 0.0;
+    result.saturated_fraction = sat_frac;
+
+    const double fg = inner_vals.empty() ? 0.0 : Percentile(inner_vals, 0.80);
+    const double bg = outer_vals.empty() ? 0.0 : Percentile(outer_vals, 0.25);
+    const double contrast = fg - bg;
+    result.contrast_dn = contrast;
+
+    // Interior dimple texture metric: normalized standard deviation over the ball disk.
+    if (inner_vals.size() >= 16 && contrast > 1.0) {
+        double mean = std::accumulate(inner_vals.begin(), inner_vals.end(), 0.0) /
+                      static_cast<double>(inner_vals.size());
+        double var = 0.0;
+        for (double v : inner_vals) {
+            const double d = v - mean;
+            var += d * d;
+        }
+        const double sd = std::sqrt(var / static_cast<double>(inner_vals.size()));
+        // Typical lit golf-ball dimple std is ~4..20% of dynamic range; map cleanly to [0, 1].
+        result.detection.texture_score = std::clamp(sd / std::max(12.0, 0.25 * contrast), 0.0, 1.0);
+    }
+
+    auto compute_clipped = [&](double cx, double cy, double r) {
+        const bool touch_border =
+            (cx - r < cfg.border_margin_px) ||
+            (cx + r > static_cast<double>(w) - cfg.border_margin_px) ||
+            (cy - r < cfg.border_margin_px) ||
+            (cy + r > static_cast<double>(h) - cfg.border_margin_px);
+        return touch_border || (sat_frac > cfg.max_saturated_fraction);
+    };
+    result.detection.clipped = compute_clipped(initial.cx_px, initial.cy_px, initial.radius_px);
+
+    if (contrast < cfg.min_contrast_dn) {
+        return result;
+    }
+
+    // 2. Cast N radial rays and localize steepest outward negative gradient (bright -> dark).
+    const int n_rays = std::max(16, cfg.num_rays);
+    const double r_start = std::max(2.0, cfg.r_min_scale * r0);
+    const double r_end = cfg.r_max_scale * r0;
+    const double dr = std::max(0.25, cfg.radial_step_px);
+    const int n_steps = static_cast<int>(std::floor((r_end - r_start) / dr)) + 1;
+    if (n_steps < 5) {
+        return result;
+    }
+
+    std::vector<double> prof(static_cast<size_t>(n_steps));
+    std::vector<EdgePoint> edges;
+    edges.reserve(static_cast<size_t>(n_rays));
+    const double min_grad = std::max(2.0, 0.10 * contrast);
+
+    for (int i = 0; i < n_rays; ++i) {
+        const double theta = (2.0 * kPi * static_cast<double>(i)) / static_cast<double>(n_rays);
+        const double ct = std::cos(theta);
+        const double st = std::sin(theta);
+
+        // Skip rays whose limb crosses outside the image boundary.
+        const double end_x = initial.cx_px + r_end * ct;
+        const double end_y = initial.cy_px + r_end * st;
+        if (end_x < 1.0 || end_x > static_cast<double>(w - 2) ||
+            end_y < 1.0 || end_y > static_cast<double>(h - 2)) {
+            continue;
+        }
+
+        for (int s = 0; s < n_steps; ++s) {
+            const double rr = r_start + static_cast<double>(s) * dr;
+            prof[static_cast<size_t>(s)] =
+                SampleBilinearGray(frame, initial.cx_px + rr * ct, initial.cy_px + rr * st);
+        }
+
+        // Find strongest outward drop (negative central difference) where intensity transitions across limb.
+        int best_s = -1;
+        double best_drop = 0.0;
+        for (int s = 1; s + 1 < n_steps; ++s) {
+            const double drop = 0.5 * (prof[static_cast<size_t>(s - 1)] - prof[static_cast<size_t>(s + 1)]);
+            if (drop > best_drop) {
+                best_drop = drop;
+                best_s = s;
+            }
+        }
+        if (best_s < 1 || best_s + 1 >= n_steps || best_drop < min_grad * dr) {
+            continue;
+        }
+
+        // Require the bright side to be brighter than the dark side around the candidate limb.
+        const double hi = prof[static_cast<size_t>(std::max(0, best_s - 2))];
+        const double lo = prof[static_cast<size_t>(std::min(n_steps - 1, best_s + 2))];
+        if (hi - lo < 0.25 * contrast) {
+            continue;
+        }
+
+        // Parabolic sub-pixel peak refinement on the gradient magnitude.
+        double delta = 0.0;
+        if (best_s >= 2 && best_s + 2 < n_steps) {
+            const double g_prev = 0.5 * (prof[static_cast<size_t>(best_s - 2)] - prof[static_cast<size_t>(best_s)]);
+            const double g_curr = best_drop;
+            const double g_next = 0.5 * (prof[static_cast<size_t>(best_s)] - prof[static_cast<size_t>(best_s + 2)]);
+            const double denom = g_prev - 2.0 * g_curr + g_next;
+            if (std::abs(denom) > 1e-6) {
+                delta = std::clamp(0.5 * (g_prev - g_next) / denom, -0.5, 0.5);
+            }
+        }
+        const double r_edge = r_start + (static_cast<double>(best_s) + delta) * dr;
+
+        // Estimate 10%->90% limb transition width (blur_px) along this ray.
+        const double lvl90 = lo + 0.90 * (hi - lo);
+        const double lvl10 = lo + 0.10 * (hi - lo);
+        int s_hi = best_s;
+        while (s_hi > 0 && prof[static_cast<size_t>(s_hi)] < lvl90) --s_hi;
+        int s_lo = best_s;
+        while (s_lo + 1 < n_steps && prof[static_cast<size_t>(s_lo)] > lvl10) ++s_lo;
+        const double edge_blur = std::max(0.5, static_cast<double>(s_lo - s_hi) * dr);
+
+        edges.push_back(EdgePoint{
+            initial.cx_px + r_edge * ct,
+            initial.cy_px + r_edge * st,
+            edge_blur,
+        });
+    }
+
+    if (static_cast<int>(edges.size()) < cfg.min_inliers) {
+        return result;
+    }
+
+    // 3. Huber-trimmed IRLS algebraic circle fit (3 passes) to reject shadows/adjacent-ball overlaps.
+    std::vector<double> weights(edges.size(), 1.0);
+    double cx = initial.cx_px;
+    double cy = initial.cy_px;
+    double r = initial.radius_px;
+    const double inlier_tol = std::max(1.5, 0.08 * r0);
+
+    for (int iter = 0; iter < 4; ++iter) {
+        if (!FitWeightedCircle(edges, weights, cx, cy, r)) {
+            return result;
+        }
+        int active = 0;
+        for (size_t i = 0; i < edges.size(); ++i) {
+            const double res = std::abs(std::hypot(edges[i].x - cx, edges[i].y - cy) - r);
+            if (res > inlier_tol) {
+                weights[i] = 0.0;
+            } else {
+                const double huber_k = 0.75;
+                weights[i] = (res <= huber_k) ? 1.0 : (huber_k / res);
+                ++active;
+            }
+        }
+        if (active < cfg.min_inliers) {
+            return result;
+        }
+    }
+
+    // Sanity bounds vs YOLO initial detection so spurious background arcs cannot hijack the centroid.
+    const double shift = std::hypot(cx - initial.cx_px, cy - initial.cy_px);
+    const double dr_ratio = std::abs(r - initial.radius_px) / initial.radius_px;
+    if (shift > cfg.max_center_shift_ratio * initial.radius_px ||
+        dr_ratio > cfg.max_radius_change_ratio) {
+        return result;
+    }
+
+    double sq_err = 0.0;
+    double blur_sum = 0.0;
+    int inliers = 0;
+    for (size_t i = 0; i < edges.size(); ++i) {
+        if (weights[i] <= 0.0) continue;
+        const double res = std::hypot(edges[i].x - cx, edges[i].y - cy) - r;
+        sq_err += res * res;
+        blur_sum += edges[i].blur_px;
+        ++inliers;
+    }
+    if (inliers < cfg.min_inliers) {
+        return result;
+    }
+
+    result.refined = true;
+    result.rms_radial_residual_px = std::sqrt(sq_err / static_cast<double>(inliers));
+    result.inlier_fraction = static_cast<double>(inliers) / static_cast<double>(n_rays);
+    result.detection.cx_px = cx;
+    result.detection.cy_px = cy;
+    result.detection.radius_px = r;
+    result.detection.clipped = compute_clipped(cx, cy, r);
+    result.detection.blur_px = blur_sum / static_cast<double>(inliers);
+    return result;
+}
+
+bool ExtractSquareBallCrop(
+    const RawFrame& frame,
+    double cx_px,
+    double cy_px,
+    double radius_px,
+    int& side_out,
+    float& crop_radius_out,
+    std::vector<uint8_t>& gray_out,
+    double crop_padding) {
+
+    if (!frame.valid || frame.data.empty() || frame.width == 0 || frame.height == 0) {
+        return false;
+    }
+    if (!std::isfinite(cx_px) || !std::isfinite(cy_px) ||
+        !std::isfinite(radius_px) || radius_px < 4.0 || crop_padding < 1.0) {
+        return false;
+    }
+
+    const int half = std::max(8, static_cast<int>(std::llround(radius_px * crop_padding)));
+    const int side = 2 * half;
+    gray_out.assign(static_cast<size_t>(side) * static_cast<size_t>(side), 0u);
+
+    // Center pixel coordinate of the crop corresponds exactly to sub-pixel (cx_px, cy_px).
+    const double center = static_cast<double>(side) * 0.5;
+    for (int r = 0; r < side; ++r) {
+        const double sy = cy_px + (static_cast<double>(r) + 0.5 - center);
+        uint8_t* dst = gray_out.data() + static_cast<size_t>(r) * static_cast<size_t>(side);
+        for (int c = 0; c < side; ++c) {
+            const double sx = cx_px + (static_cast<double>(c) + 0.5 - center);
+            const double v = SampleBilinearGray(frame, sx, sy);
+            dst[c] = static_cast<uint8_t>(std::clamp(std::llround(v), 0LL, 255LL));
+        }
+    }
+
+    side_out = side;
+    crop_radius_out = static_cast<float>(radius_px);
+    return true;
+}
+
+}  // namespace golf_sim::v4

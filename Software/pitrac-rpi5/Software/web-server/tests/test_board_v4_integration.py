@@ -672,6 +672,35 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         self.assertEqual(res["data"]["worst_max"], 34.0)
         self.assertTrue(res["data"]["cam0"]["image_url"].startswith("/images/v4_preview_cam0.jpg?t="))
 
+    def test_config_manager_exports_board_v4_calibration_and_session_to_internal_config(self) -> None:
+        from config_manager import ConfigurationManager
+
+        cfg = ConfigurationManager(self.db)
+        valid_cam0 = {
+            "status": "validated",
+            "camera_role": "CAM0",
+            "image_size": [1600, 1400],
+            "camera_matrix": [[2380.0, 0.0, 800.0], [0.0, 2380.0, 700.0], [0.0, 0.0, 1.0]],
+            "dist_coeffs": [-0.08, 0.02, 0.0, 0.0, 0.0],
+            "holdout_validation": {"pose_disjoint": True, "rms_px": 0.29},
+            "physical_witness": {"i2c_bus": 10, "module_id": "mira220-sn01", "lens_id": "6mm-a", "focus_mark": "F2"},
+        }
+        import_v2_intrinsics_through_config(cfg, "CAM0", valid_cam0)
+        ok_m, msg_m, _ = cfg.set_config("gs_config.board_v4.session.mode", "dry")
+        self.assertTrue(ok_m, msg_m)
+        ok_g, msg_g, _ = cfg.set_config("gs_config.board_v4.session.shot_analogue_gain", 1)
+        self.assertTrue(ok_g, msg_g)
+        ok_r, msg_r, _ = cfg.set_config("gs_config.board_v4.session.require_ready_ball", False)
+        self.assertTrue(ok_r, msg_r)
+
+        generated = cfg.build_generated_config()
+        bv4 = generated.get("gs_config", {}).get("board_v4", {})
+        self.assertEqual(bv4["session"]["mode"], "dry")
+        self.assertEqual(bv4["session"]["shot_analogue_gain"], 1)
+        self.assertIs(bv4["session"]["require_ready_ball"], False)
+        self.assertEqual(bv4["calibration"]["cam0"]["intrinsics"]["status"], "validated")
+        self.assertAlmostEqual(bv4["calibration"]["cam0"]["intrinsics"]["holdout_rms_px"], 0.29, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

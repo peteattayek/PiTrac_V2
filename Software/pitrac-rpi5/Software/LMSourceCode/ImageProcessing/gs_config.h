@@ -77,9 +77,13 @@ namespace golf_sim {
 		// Returns the valiue of the environment variable PITRAC_ROOT
 		static std::string GetPiTracRootPath();
 
+		// Raw JSON payload last fetched from /api/internal/config (used by Board v4 rig/session loader).
+		static const std::string& GetRawConfigJson();
+
 	protected:
 
 		static boost::property_tree::ptree configuration_root_;
+		static std::string raw_config_json_;
 	};
 
 }

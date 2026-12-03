@@ -168,47 +168,67 @@ V2ProcessedShot ProcessJoinedShotBundle(
             out.validity.vla = true;
             out.validity.hla = true;
 
-            // Same-camera spin estimation (CAM0-CAM0 strictly — NEVER cross-camera!)
+            // Same-camera spin estimation (strictly CAM0-CAM0 or CAM1-CAM1 — NEVER cross-camera!).
+            // Evaluates CAM0 and CAM1 independently and picks the valid same-camera estimate with
+            // the higher match_score so a glare/clipped view on one camera does not drop spin.
             if (spin_predict_fn && matched.size() >= 2 && pm.relative_dt_us.size() >= 2) {
                 const auto& mA = matched[0];
                 const auto& mB = matched[1];
                 const double dt_sec = (pm.relative_dt_us[1] - pm.relative_dt_us[0]) * 1e-6;
                 if (dt_sec > 1e-6) {
-                    const auto [v1_deg, v2_deg] = ComputeContinuousMidpointViewOffsetsDeg(
-                        mA.pt.point_cam0_m, mB.pt.point_cam0_m);
-                    SpinPredictionOutput sp = spin_predict_fn(
-                        CameraRole::kCam0,
-                        cam0_detections[mA.idx0],
-                        cam0_detections[mB.idx0],
-                        v1_deg,
-                        v2_deg);
-                    if (sp.ok) {
+                    const Mat3d R_world_from_cam1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+                    struct CamSpinCand {
+                        CameraRole role;
+                        const BallDetection2D& det1;
+                        const BallDetection2D& det2;
+                        Vec3d pos1_m;
+                        Vec3d pos2_m;
+                        Mat3d R_world_from_cam;
+                    };
+                    const CamSpinCand cands[2] = {
+                        {CameraRole::kCam0, cam0_detections[mA.idx0], cam0_detections[mB.idx0],
+                         mA.pt.point_cam0_m, mB.pt.point_cam0_m, rig.R_world_from_cam0},
+                        {CameraRole::kCam1, cam1_detections[mA.idx1], cam1_detections[mB.idx1],
+                         mA.pt.point_cam1_m, mB.pt.point_cam1_m, R_world_from_cam1},
+                    };
+
+                    bool have_best = false;
+                    float best_score = -2.0f;
+                    SpinEstimateResult best_est{};
+
+                    for (const auto& c : cands) {
+                        const auto [v1_deg, v2_deg] = ComputeContinuousMidpointViewOffsetsDeg(c.pos1_m, c.pos2_m);
+                        SpinPredictionOutput sp = spin_predict_fn(c.role, c.det1, c.det2, v1_deg, v2_deg);
+                        if (!sp.ok) continue;
+
                         SameCameraSpinInput spin_in{};
-                        spin_in.role_1 = CameraRole::kCam0;
-                        spin_in.role_2 = CameraRole::kCam0;
-                        spin_in.R_world_from_camera = rig.R_world_from_cam0;
-                        spin_in.ball_pos_cam_1_m = mA.pt.point_cam0_m;
-                        spin_in.ball_pos_cam_2_m = mB.pt.point_cam0_m;
+                        spin_in.role_1 = c.role;
+                        spin_in.role_2 = c.role;
+                        spin_in.R_world_from_camera = c.R_world_from_cam;
+                        spin_in.ball_pos_cam_1_m = c.pos1_m;
+                        spin_in.ball_pos_cam_2_m = c.pos2_m;
                         spin_in.dt_sec = dt_sec;
                         spin_in.R_mid = sp.R_mid;
                         spin_in.flight_dir_horiz_world = cfg.flight_dir_horiz_world;
                         spin_in.quality.match_score = sp.match_score;
-                        spin_in.quality.texture_score = std::min(
-                            cam0_detections[mA.idx0].texture_score,
-                            cam0_detections[mB.idx0].texture_score);
-                        spin_in.quality.overlap_fraction = CircleOverlapFraction(
-                            cam0_detections[mA.idx0], cam0_detections[mB.idx0]);
-                        spin_in.quality.clipped = cam0_detections[mA.idx0].clipped || cam0_detections[mB.idx0].clipped;
-                        spin_in.quality.blur_px = std::max(
-                            cam0_detections[mA.idx0].blur_px, cam0_detections[mB.idx0].blur_px);
+                        spin_in.quality.texture_score = std::min(c.det1.texture_score, c.det2.texture_score);
+                        spin_in.quality.overlap_fraction = CircleOverlapFraction(c.det1, c.det2);
+                        spin_in.quality.clipped = c.det1.clipped || c.det2.clipped;
+                        spin_in.quality.blur_px = std::max(c.det1.blur_px, c.det2.blur_px);
 
                         SpinEstimateResult est = EstimateSameCameraSpin(spin_in, cfg.spin_cfg);
-                        if (est.valid) {
-                            out.validity.spin = true;
-                            out.back_spin_rpm = static_cast<int>(std::llround(est.back_spin_rpm));
-                            out.side_spin_rpm = static_cast<int>(std::llround(est.side_spin_rpm));
-                            out.total_spin_rpm = est.total_spin_rpm;
+                        if (est.valid && (!have_best || sp.match_score > best_score)) {
+                            have_best = true;
+                            best_score = sp.match_score;
+                            best_est = est;
                         }
+                    }
+
+                    if (have_best) {
+                        out.validity.spin = true;
+                        out.back_spin_rpm = static_cast<int>(std::llround(best_est.back_spin_rpm));
+                        out.side_spin_rpm = static_cast<int>(std::llround(best_est.side_spin_rpm));
+                        out.total_spin_rpm = best_est.total_spin_rpm;
                     }
                 }
             }

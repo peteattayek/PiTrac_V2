@@ -219,6 +219,8 @@ pitrac_lm_sources += ([
                         'v2_spin_estimator.cpp',
                         'v2_shot_pipeline.cpp',
                         'v4_shot_session.cpp',
+                        'v4_ball_refiner.cpp',
+                        'v4_rig_loader.cpp',
 ])
 
 pitrac_lm_sources += ([

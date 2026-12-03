@@ -617,6 +617,91 @@ class PiTracServer:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
             return await asyncio.to_thread(self.v2_board_manager.check_shutdown_hook)
 
+        @self.app.get("/api/v2/session/config")
+        async def v2_get_session_config() -> Dict[str, Any]:
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            raw_sess = self.config_manager.get_config("gs_config.board_v4.session") or {}
+            if not isinstance(raw_sess, dict):
+                raw_sess = {}
+            c0 = self.config_manager.get_config("gs_config.board_v4.calibration.cam0.intrinsics")
+            c1 = self.config_manager.get_config("gs_config.board_v4.calibration.cam1.intrinsics")
+            st = self.config_manager.get_config("gs_config.board_v4.calibration.stereo")
+            lm_status = await asyncio.to_thread(self.pitrac_manager.get_status)
+            return {
+                "ok": True,
+                "data": {
+                    "mode": str(raw_sess.get("mode", "standby")).lower(),
+                    "require_ready_ball": bool(raw_sess.get("require_ready_ball", True)),
+                    "shot_analogue_gain": int(raw_sess.get("shot_analogue_gain", 1)),
+                    "sheet_x_boundary_px": float(raw_sess.get("sheet_x_boundary_px", 0.0)),
+                    "tee_side_is_left": bool(raw_sess.get("tee_side_is_left", True)),
+                    "preview_exposure_us": int(raw_sess.get("preview_exposure_us", 25000)),
+                    "lm_running": bool(lm_status.get("is_running", False)),
+                    "calibration": {
+                        "cam0_validated": isinstance(c0, dict) and c0.get("status") == "validated",
+                        "cam1_validated": isinstance(c1, dict) and c1.get("status") == "validated",
+                        "stereo_registered": isinstance(st, dict) and st.get("status") == "validated",
+                    },
+                },
+            }
+
+        @self.app.post("/api/v2/session/config")
+        async def v2_set_session_config(request: Request):
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+
+            mode = str(body.get("mode", "standby")).strip().lower()
+            if mode not in ("standby", "dry", "live"):
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "INVALID_MODE", "message": "mode must be standby, dry, or live"},
+                )
+            require_ready_ball = bool(body.get("require_ready_ball", True))
+            try:
+                gain = max(1, min(16, int(body.get("shot_analogue_gain", 1))))
+                sheet_x = max(0.0, min(1600.0, float(body.get("sheet_x_boundary_px", 0.0))))
+                preview_exp = max(1000, min(150000, int(body.get("preview_exposure_us", 25000))))
+            except (TypeError, ValueError) as exc:
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_VALUE", "message": str(exc)})
+            tee_left = bool(body.get("tee_side_is_left", True))
+
+            updates = {
+                "gs_config.board_v4.session.mode": mode,
+                "gs_config.board_v4.session.require_ready_ball": require_ready_ball,
+                "gs_config.board_v4.session.shot_analogue_gain": gain,
+                "gs_config.board_v4.session.sheet_x_boundary_px": sheet_x,
+                "gs_config.board_v4.session.tee_side_is_left": tee_left,
+                "gs_config.board_v4.session.preview_exposure_us": preview_exp,
+            }
+            for k, v in updates.items():
+                ok_set, msg_set, _ = self.config_manager.set_config(k, v)
+                if not ok_set:
+                    return JSONResponse(status_code=400, content={"ok": False, "error": "CONFIG_ERROR", "message": msg_set})
+
+            restart_result = None
+            if bool(body.get("restart_lm", False)):
+                safety = await asyncio.to_thread(self.strobe_calibration_manager.is_strobe_safe)
+                if not safety["safe"]:
+                    return {"ok": False, "error": "BOARD_NOT_SAFE", "message": safety["reason"]}
+                restart_result = await self.pitrac_manager.restart()
+
+            return {
+                "ok": True,
+                "data": {
+                    "mode": mode,
+                    "require_ready_ball": require_ready_ball,
+                    "shot_analogue_gain": gain,
+                    "sheet_x_boundary_px": sheet_x,
+                    "tee_side_is_left": tee_left,
+                    "preview_exposure_us": preview_exp,
+                    "restart_result": restart_result,
+                },
+            }
+
         @self.app.get("/api/v2/cameras/status")
         async def v2_cameras_status():
             if self.v2_camera_manager is None:

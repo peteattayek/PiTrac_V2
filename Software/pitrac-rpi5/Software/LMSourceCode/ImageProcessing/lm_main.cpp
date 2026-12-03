@@ -43,7 +43,10 @@
 #include "v4_board_client.hpp"
 #include "v4l2_mira220_backend.hpp"
 #include "v4_shot_session.hpp"
+#include "v4_ball_refiner.hpp"
+#include "v4_rig_loader.hpp"
 #include "ncnn_detector.hpp"
+#include "spin_predictor.hpp"
 #include <chrono>
 #include <cstdlib>
 #include <thread>
@@ -784,8 +787,17 @@ bool TestBallDeltaCalculations() {
 static std::atomic<bool> g_shutdown_requested(false);
 
 void signal_handler(int sig) {
-    GS_LOG_MSG(info, "Received signal " + std::to_string(sig) + ", initiating clean shutdown...");
     g_shutdown_requested = true;
+    GolfSimGlobals::golf_sim_running_ = false;
+    if (golf_sim::v4::IsBoardV4Active()) {
+        // Async-signal-safe cooperative stop: lets RunBoardV4SessionLoop() cleanly
+        // disarm Board v4, close Mira220 V4L2 streams, and release SHOT_SESSION lease
+        // without touching legacy GPIO or calling exit() from a signal handler.
+        (void)sig;
+        return;
+    }
+
+    GS_LOG_MSG(info, "Received signal " + std::to_string(sig) + ", initiating clean shutdown...");
     
     try {
         GS_LOG_MSG(info, "Cleaning up GPIO system...");
@@ -901,13 +913,19 @@ static void RunBoardV4SessionLoop() {
         return;
     }
 
-    // Configure Board v4 M4/M5 session controller (defaults safely to STANDBY unless explicitly requested).
+    // Configure Board v4 M4/M5 session controller from /api/internal/config first,
+    // allowing explicit environment variables to override for CLI/bench debugging.
     BoardV4SessionConfig scfg{};
+    const std::string& raw_cfg_json = GolfSimConfiguration::GetRawConfigJson();
+    (void)LoadBoardV4SessionConfigFromJson(raw_cfg_json, scfg);
+
     const char* mode_env = std::getenv("PITRAC_V4_SESSION_MODE");
-    scfg.mode = (mode_env && *mode_env) ? ParseSessionMode(mode_env) : SessionMode::kStandby;
+    if (mode_env && *mode_env) {
+        scfg.mode = ParseSessionMode(mode_env);
+    }
     const char* ready_env = std::getenv("PITRAC_V4_REQUIRE_READY_BALL");
-    if (ready_env && (*ready_env == '0' || *ready_env == 'f' || *ready_env == 'F')) {
-        scfg.ready_gate.require_ready_ball = false;
+    if (ready_env && *ready_env) {
+        scfg.ready_gate.require_ready_ball = !(*ready_env == '0' || *ready_env == 'f' || *ready_env == 'F');
     }
     const char* gain_env = std::getenv("PITRAC_V4_SHOT_GAIN");
     if (gain_env && *gain_env) {
@@ -917,20 +935,45 @@ static void RunBoardV4SessionLoop() {
     backend.SetShotAnalogueGain(scfg.shot_analogue_gain);
     scfg.joiner_cfg.max_idle_wait_ms = 15000;
 
-    // Optional YOLO26 NCNN ball detector (initialized on demand when running dry/live shot loop).
+    // Load validated Board v4 intrinsics & stereo/world calibration fail-closed.
+    StereoRigCalibration rig{};
+    const BoardV4CalibrationLoadStatus cal_status = LoadBoardV4CalibrationFromJson(raw_cfg_json, rig);
+    GS_LOG_MSG(info, "Board v4 calibration load: " + cal_status.summary +
+        " (session_mode=" + std::string(SessionModeName(scfg.mode)) +
+        " require_ready_ball=" + std::to_string(scfg.ready_gate.require_ready_ball) +
+        " shot_gain=" + std::to_string(scfg.shot_analogue_gain) +
+        " sheet_x_px=" + std::to_string(scfg.ready_gate.sheet_x_boundary_px) + ")");
+
+    // Initialize YOLO26 ball detector and SpinPredictor on demand when running dry/live shot loop.
     std::unique_ptr<NCNNDetector> detector;
+    std::unique_ptr<SpinPredictor> spin_predictor;
     if (scfg.mode != SessionMode::kStandby) {
         NCNNDetector::Config dcfg{};
         dcfg.param_path = "/etc/pitrac/models/yolo26-ball-detector/best.ncnn.param";
         dcfg.bin_path = "/etc/pitrac/models/yolo26-ball-detector/best.ncnn.bin";
         dcfg.confidence_threshold = 0.45f;
+        dcfg.input_width = 736;
+        dcfg.input_height = 544;
+        dcfg.num_threads = 4;
+        dcfg.is_single_class_model = true;
+        dcfg.num_classes = 1;
         auto det = std::make_unique<NCNNDetector>(dcfg);
         if (det->Initialize()) {
-            det->WarmUp(1);
             detector = std::move(det);
-            GS_LOG_MSG(info, "Board v4 YOLO26 NCNN detector initialized for M4/M5 shot loop");
+            GS_LOG_MSG(info, "Board v4 YOLO26 NCNN detector (736x544) initialized for M4/M5 shot loop");
         } else {
             GS_LOG_MSG(warning, "Board v4 YOLO26 NCNN init failed; running without ML detections");
+        }
+
+        SpinPredictor::Config spcfg{};
+        spcfg.param_path = "/etc/pitrac/models/spin-predictor/best.ncnn.param";
+        spcfg.bin_path = "/etc/pitrac/models/spin-predictor/best.ncnn.bin";
+        auto sp = std::make_unique<SpinPredictor>(spcfg);
+        if (sp->Initialize()) {
+            spin_predictor = std::move(sp);
+            GS_LOG_MSG(info, "Board v4 SpinPredictor NCNN model initialized for same-camera spin");
+        } else {
+            GS_LOG_MSG(warning, "Board v4 SpinPredictor init failed; spin will report UNAVAILABLE");
         }
     }
 
@@ -959,9 +1002,64 @@ static void RunBoardV4SessionLoop() {
             b.cy_px = static_cast<double>(d.bbox.y) + 0.5 * static_cast<double>(d.bbox.height);
             b.radius_px = 0.25 * (static_cast<double>(d.bbox.width) + static_cast<double>(d.bbox.height));
             b.confidence = d.confidence;
-            out.push_back(b);
+            const RefinedBallCircle refined = RefineBallCircleSubpixel(frame, b);
+            out.push_back(refined.detection);
         }
         return out;
+    };
+    hooks.spin_predict_on_bundle = [&spin_predictor](
+        const JoinedShotBundle& bundle,
+        CameraRole role,
+        const BallDetection2D& det1,
+        const BallDetection2D& det2,
+        const Vec3d& view_offset_1_deg,
+        const Vec3d& view_offset_2_deg) -> SpinPredictionOutput {
+        SpinPredictionOutput sp_out{};
+        if (!spin_predictor || !spin_predictor->IsInitialized()) return sp_out;
+
+        const std::optional<RawFrame>& opt_frame =
+            (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
+        if (!opt_frame.has_value() || !opt_frame->valid) return sp_out;
+
+        int side1 = 0;
+        int side2 = 0;
+        float r1 = 0.0f;
+        float r2 = 0.0f;
+        std::vector<uint8_t> buf1;
+        std::vector<uint8_t> buf2;
+        if (!ExtractSquareBallCrop(*opt_frame, det1.cx_px, det1.cy_px, det1.radius_px, side1, r1, buf1) ||
+            !ExtractSquareBallCrop(*opt_frame, det2.cx_px, det2.cy_px, det2.radius_px, side2, r2, buf2)) {
+            return sp_out;
+        }
+        cv::Mat crop1(side1, side1, CV_8UC1, buf1.data());
+        cv::Mat crop2(side2, side2, CV_8UC1, buf2.data());
+        // Match SpinPredictor contract: square crops of equal size around ball center.
+        if (side1 != side2) {
+            const int target_side = std::max(side1, side2);
+            if (side1 != target_side) {
+                r1 *= static_cast<float>(target_side) / static_cast<float>(side1);
+                cv::resize(crop1, crop1, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+            }
+            if (side2 != target_side) {
+                r2 *= static_cast<float>(target_side) / static_cast<float>(side2);
+                cv::resize(crop2, crop2, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+            }
+        }
+
+        cv::Matx33d R_mid = cv::Matx33d::eye();
+        const SpinPredictor::Result res = spin_predictor->PredictContinuous(
+            crop1, r1, crop2, r2,
+            cv::Vec3d(view_offset_1_deg[0], view_offset_1_deg[1], view_offset_1_deg[2]),
+            cv::Vec3d(view_offset_2_deg[0], view_offset_2_deg[1], view_offset_2_deg[2]),
+            &R_mid);
+        sp_out.ok = std::isfinite(res.match_score) && !res.z_used_fallback;
+        sp_out.match_score = res.match_score;
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                sp_out.R_mid[static_cast<size_t>(r)][static_cast<size_t>(c)] = R_mid(r, c);
+            }
+        }
+        return sp_out;
     };
     hooks.save_images = [&img_dir](const JoinedShotBundle& bundle) {
         std::vector<std::string> saved;
@@ -989,7 +1087,6 @@ static void RunBoardV4SessionLoop() {
         return !reply.empty();
     };
 
-    StereoRigCalibration rig{};
     BoardV4SessionController controller(backend, board, rig, scfg, std::move(hooks));
     if (!controller.Start(err)) {
         GS_LOG_MSG(error, "Board v4 session controller start failed: " + err);

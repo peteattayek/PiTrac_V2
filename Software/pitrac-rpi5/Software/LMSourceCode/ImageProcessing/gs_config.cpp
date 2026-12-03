@@ -26,6 +26,11 @@
 namespace golf_sim {
 
 	boost::property_tree::ptree GolfSimConfiguration::configuration_root_;
+	std::string GolfSimConfiguration::raw_config_json_;
+
+	const std::string& GolfSimConfiguration::GetRawConfigJson() {
+		return raw_config_json_;
+	}
 
 	GolfSimConfiguration::EnclosureType GolfSimConfiguration::kEnclosureVersion = GolfSimConfiguration::EnclosureType::kEnclosureVersion_Unknown;
 
@@ -67,6 +72,7 @@ static void PopulateOptionsFromConfig() {
 			GS_LOG_MSG(error, "GolfSimConfiguration::Initialize failed: no config. The web server must be running to serve /api/internal/config.");
 			return false;
 		}
+		raw_config_json_ = config_body;
 
 		try {
 			std::istringstream config_stream(config_body);

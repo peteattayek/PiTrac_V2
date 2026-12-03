@@ -72,7 +72,7 @@ struct BoardV4SessionConfig {
     ReadyBallGateConfig ready_gate{};
     ShotJoinerConfig joiner_cfg{};
     V2ShotPipelineConfig pipeline_cfg{};
-    uint32_t shot_analogue_gain = 4;
+    uint32_t shot_analogue_gain = 1;
     int max_consecutive_recovery_failures = 3;
 };
 
@@ -81,11 +81,19 @@ struct BoardV4SessionHooks {
     using SaveImagesFn = std::function<std::vector<std::string>(const JoinedShotBundle&)>;
     using PublishResultFn = std::function<bool(const V2ProcessedShot&, const std::string& json_payload)>;
     using LogFn = std::function<void(const std::string& level, const std::string& message)>;
+    using BundleSpinPredictFn = std::function<SpinPredictionOutput(
+        const JoinedShotBundle&,
+        CameraRole,
+        const BallDetection2D&,
+        const BallDetection2D&,
+        const Vec3d& view_offset_1_deg,
+        const Vec3d& view_offset_2_deg)>;
 
     DetectBallsFn detect_balls;
     SaveImagesFn save_images;
     PublishResultFn publish_result;
     SameCameraSpinPredictFn spin_predict;
+    BundleSpinPredictFn spin_predict_on_bundle;
     ShotJoiner::ShouldStopFn should_stop;
     LogFn log;
 };

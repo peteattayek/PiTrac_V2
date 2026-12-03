@@ -318,8 +318,19 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
             det1 = hooks_.detect_balls(CameraRole::kCam1, *bundle.cam1_frame);
         }
 
+        SameCameraSpinPredictFn spin_cb = hooks_.spin_predict;
+        if (!spin_cb && hooks_.spin_predict_on_bundle) {
+            spin_cb = [&](CameraRole role,
+                          const BallDetection2D& d1,
+                          const BallDetection2D& d2,
+                          const Vec3d& v1_deg,
+                          const Vec3d& v2_deg) {
+                return hooks_.spin_predict_on_bundle(bundle, role, d1, d2, v1_deg, v2_deg);
+            };
+        }
+
         V2ProcessedShot shot = ProcessJoinedShotBundle(
-            bundle, rig_, det0, det1, cfg_.pipeline_cfg, hooks_.spin_predict, images);
+            bundle, rig_, det0, det1, cfg_.pipeline_cfg, spin_cb, images);
         const std::string json_payload = SerializeShotResultJson(shot);
 
         ++shots_processed_;

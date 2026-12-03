@@ -31,6 +31,7 @@ async function refreshBoardAll() {
     refreshCamStatus(),
     refreshRaw12Status(),
     refreshOtaImages(),
+    refreshV4SessionConfig(),
   ]);
 }
 
@@ -326,6 +327,113 @@ async function runSafeDiag(command) {
 async function reconcileBoard() {
   await fetchJson("/api/v2/board/reconcile", { method: "POST" });
   await refreshBoardAll();
+}
+
+async function refreshV4SessionConfig() {
+  const { data } = await fetchJson("/api/v2/session/config");
+  const lmBadge = document.getElementById("v4-lm-badge");
+  const rigBadge = document.getElementById("v4-rig-badge");
+  if (!data || !data.ok || !data.data) {
+    if (lmBadge) {
+      lmBadge.className = "badge badge-neutral badge-sm";
+      lmBadge.textContent = "unavailable";
+    }
+    return;
+  }
+  const s = data.data;
+  if (lmBadge) {
+    lmBadge.className = s.lm_running ? "badge badge-success badge-sm" : "badge badge-warning badge-sm";
+    lmBadge.textContent = s.lm_running ? "RUNNING" : "STOPPED";
+  }
+  if (rigBadge) {
+    const cal = s.calibration || {};
+    if (cal.cam0_validated && cal.cam1_validated && cal.stereo_registered) {
+      rigBadge.className = "badge badge-success badge-sm";
+      rigBadge.textContent = "Rig: STEREO READY";
+    } else if (cal.cam0_validated || cal.cam1_validated) {
+      rigBadge.className = "badge badge-info badge-sm";
+      rigBadge.textContent = `Rig: Intrinsics (${cal.cam0_validated ? "C0" : ""}${cal.cam1_validated ? " C1" : ""}) · No Stereo`;
+    } else {
+      rigBadge.className = "badge badge-outline badge-sm";
+      rigBadge.textContent = "Rig: Uncalibrated (MONO fallback)";
+    }
+  }
+  const modeEl = document.getElementById("v4-sess-mode");
+  const readyEl = document.getElementById("v4-sess-ready");
+  const sheetEl = document.getElementById("v4-sess-sheet-x");
+  const teeEl = document.getElementById("v4-sess-tee-side");
+  const gainEl = document.getElementById("v4-sess-gain");
+  if (modeEl) modeEl.value = s.mode || "standby";
+  if (readyEl) readyEl.checked = Boolean(s.require_ready_ball);
+  if (sheetEl) sheetEl.value = String(Number(s.sheet_x_boundary_px || 0));
+  if (teeEl) teeEl.value = s.tee_side_is_left ? "left" : "right";
+  if (gainEl) gainEl.value = String(Number(s.shot_analogue_gain || 1));
+}
+
+async function saveV4SessionConfig(restartLm) {
+  const btn = document.getElementById("v4-sess-apply-btn");
+  const msg = document.getElementById("v4-sess-msg");
+  if (btn) btn.disabled = true;
+  if (msg) {
+    msg.classList.remove("hidden");
+    msg.className = "text-xs font-mono text-info";
+    msg.textContent = restartLm ? "Saving Board v4 session config & restarting pitrac-lm…" : "Saving config…";
+  }
+  try {
+    const payload = {
+      mode: document.getElementById("v4-sess-mode").value,
+      require_ready_ball: document.getElementById("v4-sess-ready").checked,
+      sheet_x_boundary_px: Number(document.getElementById("v4-sess-sheet-x").value) || 0,
+      tee_side_is_left: document.getElementById("v4-sess-tee-side").value === "left",
+      shot_analogue_gain: Number(document.getElementById("v4-sess-gain").value) || 1,
+      restart_lm: Boolean(restartLm),
+    };
+    const { data } = await fetchJson("/api/v2/session/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!data || !data.ok) {
+      if (msg) {
+        msg.className = "text-xs font-mono text-error";
+        msg.textContent = "Session update failed: " + ((data && data.message) || JSON.stringify(data));
+      }
+      return;
+    }
+    if (msg) {
+      msg.className = "text-xs font-mono text-success";
+      const rstat = data.data?.restart_result?.status || "saved";
+      msg.textContent = `Session saved: mode=${data.data.mode.toUpperCase()} ready_gate=${data.data.require_ready_ball} gain=${data.data.shot_analogue_gain} (${rstat})`;
+    }
+    await Promise.all([refreshV4SessionConfig(), refreshBoardStatus(), refreshCamStatus()]);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function controlPitracLm(action) {
+  const startBtn = document.getElementById("v4-lm-start-btn");
+  const stopBtn = document.getElementById("v4-lm-stop-btn");
+  const msg = document.getElementById("v4-sess-msg");
+  if (startBtn) startBtn.disabled = true;
+  if (stopBtn) stopBtn.disabled = true;
+  if (msg) {
+    msg.classList.remove("hidden");
+    msg.className = "text-xs font-mono text-info";
+    msg.textContent = `${action === "stop" ? "Stopping" : "Starting"} pitrac-lm.service…`;
+  }
+  try {
+    const { data } = await fetchJson(`/api/pitrac/${action}`, { method: "POST" });
+    if (msg) {
+      const ok = data && data.status && data.status !== "error";
+      msg.className = "text-xs font-mono " + (ok ? "text-success" : "text-error");
+      msg.textContent = (data && data.message) || JSON.stringify(data);
+    }
+    await Promise.all([refreshV4SessionConfig(), refreshBoardStatus(), refreshCamStatus()]);
+  } finally {
+    if (startBtn) startBtn.disabled = false;
+    if (stopBtn) stopBtn.disabled = false;
+  }
 }
 
 async function checkAmbientNir() {
