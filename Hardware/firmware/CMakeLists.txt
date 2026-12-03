@@ -116,9 +116,11 @@ pico_generate_pio_header(pitrac ${CMAKE_CURRENT_LIST_DIR}/src/strobe_burst.pio)
 
 # Phase 7 (2026-11-10): the camera handshake on PIO1, and the one-instruction
 # gate strobe.c loads just below the burst program so the handshake's FIRE
-# starts it. Both are also assembled for the host tests (tests/cam_pio_test.c).
+# starts it. V151-F3 adds strobe_tail.pio (14 instructions, offsets 5..18) for
+# hardware-interlocked Phase B tail emission gated directly on GPIO10 via jmp pin.
 pico_generate_pio_header(pitrac ${CMAKE_CURRENT_LIST_DIR}/src/cam_handshake.pio)
 pico_generate_pio_header(pitrac ${CMAKE_CURRENT_LIST_DIR}/src/strobe_gate.pio)
+pico_generate_pio_header(pitrac ${CMAKE_CURRENT_LIST_DIR}/src/strobe_tail.pio)
 
 target_link_libraries(pitrac
     pico_stdlib
@@ -287,12 +289,26 @@ target_link_libraries(pitrac
 # stack_bound_v140.py; and consistent 1.30-1.39 NOT PASSED / Checkpoint 3 WP5
 # 1.41+ active status docs. Preserves byte-exact BIN+UF2+ELF reproduction,
 # STROBE_LIVE_SPAN_MAX_US (30 ms), STROBE_REFUSE_GATED_LIVE, locked Option B
-# 4-ch ARMED, PICO_STACK_SIZE=4096, and unchanged detect.pio/power_fsm.c/beam.c.
+# Checkpoint 3 (1.47-1.51 NOT PASSED; 1.52 Round 6 WP5 live detected shot —
+# closes V151 F1-F4 & N1):
+#   F1: adc_burst_stop_cb() quarantines handoff (s_ring_dma_unsafe=true, OFF) on
+#       NOT_READY or NOT_DRAINED so late ADC0 completion can never shift ch1 phase;
+#   F2: pre-burst supply-recovery alarm armed BEFORE adc_run(false) stops ch1
+#       and bound seamlessly to BURST generation on entry (<= 32,000 us total);
+#   F3: true hardware-interlocked strobe_tail.pio (PIO0 offsets 5..18, jmp pin
+#       on GPIO10 D_Cam_Trigger) vetoing every Phase B rising edge at 0 CPU
+#       latency when exposure ends, plus SRAM PIO1_IRQ_0 defense-in-depth;
+#   F4: monotonic committed-prefix tracking + conservative elapsed-time wrap
+#       expiry in active_ring_snapshot() / adc_ring_view_valid() / avg / history;
+#   N1: programmatic ELF size table in ACCEPTANCE/REVIEW_BRIEF + constant-based
+#       STROBE_LIVE_WAVE_MAX_SAMPLES comment in src/strobe_live.c.
+# Preserves 4-ch ARMED, PICO_STACK_SIZE=4096, retained RAM addresses, and
+# unchanged detect.pio/power_fsm.c/beam.c.
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 46)
+set(PITRAC_FW_VERSION_MINOR 63)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # Try before you buy (fw_update.h): the boot ROM runs this image only on a

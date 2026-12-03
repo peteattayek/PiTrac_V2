@@ -76,15 +76,32 @@ void shot_cfg_default(shot_cfg_t *out);
 const shot_cfg_t *shot_cfg(void);
 void shot_set_cfg(const shot_cfg_t *cfg);
 
+// F7/F8: Monitored post-beam-on optical baseline settling criteria in HPF_TRACK
+// before live `shot arm live` freezes HPF_HOLD, arms detection, and asserts
+// READY. Because the board HPF has tau = 0.653 s (cli.c:69-79), a fixed 50 ms
+// timer leaves ~93% of a step transient; SHOT_SETTLING therefore requires BOTH
+// a minimum dwell AND consecutive non-overlapping ch5 windows with bounded
+// inter-window mean drift and intra-window peak-to-peak noise (up to a hard
+// maximum timeout that cleanly disarms if the baseline never stabilizes).
+#define SHOT_LIVE_SETTLE_MIN_US           50000u   // 50 ms minimum dwell in HPF_TRACK
+#define SHOT_LIVE_SETTLE_US               SHOT_LIVE_SETTLE_MIN_US
+#define SHOT_LIVE_SETTLE_STEP_US          20000u   // 20 ms spacing between baseline probes
+#define SHOT_LIVE_SETTLE_WIN_SAMPLES        256u   // 2.048 ms @ 125 ksps ch5 window (static BSS)
+#define SHOT_LIVE_SETTLE_MAX_DRIFT_CODES     16u   // max |mean_k - mean_{k-1}| across 20 ms
+#define SHOT_LIVE_SETTLE_MAX_P2P_CODES       64u   // max peak-to-peak excursion within 2.048 ms
+#define SHOT_LIVE_SETTLE_REQ_CONSEC           3u   // 3 consecutive stable intervals (>= 60 ms flat)
+#define SHOT_LIVE_SETTLE_MAX_US         5000000u   // 5.0 s (> 7.6 * tau) hard settle timeout
+
 typedef enum {
     SHOT_IDLE = 0,     // nothing running. Nothing is watching the comparator.
     SHOT_ARMED,        // HPF in HOLD, detect armed, waiting for an edge
     SHOT_TRIGGERED,    // an edge closed a pass; copy ch5/ch7 snapshot before leaving ARMED
-    SHOT_ANALYSING,    // ch5 refinement + profile planning + dry strobe gate arm before trigger
+    SHOT_ANALYSING,    // ch5 refinement + profile planning + strobe gate arm before trigger
     SHOT_CAM_WAIT,     // trigger high, waiting on both strobe returns (camera.h)
     SHOT_FIRING,       // FIRE given or due; the burst and the hold running
     SHOT_LOGGING,      // record the shot, then ALWAYS return to SHOT_IDLE (never auto-rearms)
     SHOT_ABORT,        // something unexpected; unwind safely
+    SHOT_SETTLING,     // F8: live beam ON in HPF_TRACK settling before HOLD/detect/READY
     SHOT__COUNT
 } shot_state_t;
 
@@ -101,12 +118,21 @@ void shot_init(void);
 // that yields (strobe_run(), strobe_gate_set(), pitrac_yield_ms()).
 void shot_step(void);
 
-// Arm / disarm the detected-pass sequence (called by `shot arm` / `shot disarm`,
-// DRY ONLY in Checkpoint 2). Distinct from detect_arm(), which only starts the
-// PIO edge timer: this also owns the HPF mode, exclusive PIO2 SM0 shot mode,
-// exclusive ADC ownership, and PIN_SYSTEM_READY. Disarming from SHOT_IDLE is a
-// no-op and never tears down a bench-owned detector.
+// Arm / disarm the detected-pass sequence:
+//   - shot_arm(true):  DRY ONLY (`shot arm`). Refuses whenever strobe_live_armed()
+//                      is true so an operator can never accidentally fire 9 A
+//                      from a dry command.
+//   - shot_arm_live(): EXPLICIT LIVE (`shot arm live`, WP5). Requires strobe live
+//                      armed with a staircase-proven gate level > 0, enables the
+//                      beam, freezes HPF, arms PIO2 SM0 shot mode and 4-ch
+//                      ADC_MODE_ARMED. Rolls back every resource on failure.
+//   - shot_arm(false): disarms either dry or live SHOT_ARMED (turning beam back
+//                      off if live, returning ADC to IDLE and HPF to TRACK).
+//                      Disarming from SHOT_IDLE is a no-op and never tears down
+//                      a bench-owned detector.
 bool shot_arm(bool on);
+bool shot_arm_live(void);
+bool shot_armed_live(void);
 
 typedef enum {
     SHOT_END_NONE = 0,

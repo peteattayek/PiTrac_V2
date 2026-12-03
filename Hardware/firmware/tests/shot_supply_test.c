@@ -49,6 +49,7 @@ static const char *test_name;
 // and unchanged power_fsm.c
 // ---------------------------------------------------------------------------
 #define ADC_CS_START_ONCE_BITS             (1u << 2)
+#define ADC_CS_READY_BITS                  (1u << 8)
 #define ADC_CS_ERR_STICKY_BITS             (1u << 10)
 #define ADC_FCS_OVER_BITS                  (1u << 11)
 #define ADC_FCS_UNDER_BITS                 (1u << 10)
@@ -61,7 +62,7 @@ static const char *test_name;
 #define ADC_MAX_RATE_HZ                    ADC_RATE_MAX_HZ
 #define DREQ_ADC                           48u
 
-typedef struct { uint32_t cs; uint32_t fcs; uint32_t fifo; } mock_adc_hw_t;
+typedef struct { uint32_t cs; uint32_t result; uint32_t fcs; uint32_t fifo; } mock_adc_hw_t;
 typedef struct { uint32_t ctrl_trig; uint32_t transfer_count; } mock_dma_ch_t;
 typedef struct { mock_dma_ch_t ch[12]; } mock_dma_hw_t;
 typedef struct { bool completed; bool read_error; bool write_error; } dma_stop_t;
@@ -88,7 +89,55 @@ static volatile uint       s_ring_nch  = 0u;
 static volatile adc_mode_t s_mode      = ADC_MODE_OFF;
 static volatile uint32_t   s_ring_gen  = 1u;
 static volatile size_t     s_ring_prev_w = 0u;
+#define ADC_CS_START_MANY_BITS (1u << 3)
 static volatile bool       s_ring_wrapped = false;
+static uint16_t            s_idle_ring[ADC_IDLE_RING_SAMPLES];
+static volatile bool       s_idle_handoff_active = false;
+static volatile uint32_t   s_nb_stop_gen = 0u;
+static volatile bool       s_nb_stop_ready = false;
+static volatile bool       s_frozen_burst_held = false;
+static volatile uint64_t   s_ch1_loss_deadline_us = 0u;
+static volatile bool       s_supply_stalled_latched = false;
+#ifndef DMA_CH0_CTRL_TRIG_AHB_ERROR_BITS
+#define DMA_CH0_CTRL_TRIG_AHB_ERROR_BITS (1u << 31)
+#endif
+static void adc_retire_stop_alarm_locked(void) {}
+static void adc_restart_idle_handoff_ring(void) {}
+typedef struct {
+    const uint16_t *base;
+    size_t          samples;
+    size_t          mask;
+    uint            mask_ch;
+    uint            nch;
+    uint32_t        gen;
+    size_t          w_now;
+    size_t          valid_raw;
+    uint64_t        total_w;
+    uint64_t        start_us;
+    uint64_t        now_us;
+    uint64_t        last_us;
+    bool            gap_unconfirmed;
+} adc_active_ring_t;
+static const uint16_t *volatile s_active_base            = NULL;
+static volatile size_t          s_active_samples         = 0u;
+static volatile size_t          s_active_mask            = 0u;
+static volatile uint32_t        s_active_gen             = 0u;
+static volatile size_t          s_active_prev_w          = 0u;
+static volatile uint64_t        s_active_total_w         = 0u;
+static volatile uint64_t        s_active_start_us        = 0u;
+static volatile uint64_t        s_active_last_us         = 0u;
+static volatile uint64_t        s_active_ch1_retired     = 0u;
+static volatile uint64_t        s_active_ch1_last_us     = 0u;
+static volatile uint64_t        s_active_prev_obs_us     = 0u;
+static volatile bool            s_active_gap_unconfirmed = false;
+static bool                s_nb_stop_active = false;
+void                       tight_loop_contents(void) {}
+static bool                s_nb_want_idle = false;
+static bool                adc_fifo_is_empty(void) { return true; }
+static uint16_t            adc_fifo_get(void) { return 0u; }
+static size_t              ring_write_index_idle(void) { return 0u; }
+void adc_engine_ensure_idle_nb(void) { adc_engine_set_mode(ADC_MODE_IDLE); }
+void adc_engine_service(void) {}
 typedef struct {
     uint64_t t_first_a;
     uint64_t t_last_b;
@@ -136,7 +185,6 @@ absolute_time_t get_absolute_time(void) { return g_now_us; }
 uint32_t        to_ms_since_boot(absolute_time_t t) { return (uint32_t)(t / 1000u); }
 uint32_t        save_and_disable_interrupts(void) { return 0u; }
 void            restore_interrupts(uint32_t irq) { (void)irq; }
-static void     __dmb(void) {}
 
 void gpio_init(uint p) { (void)p; }
 void gpio_set_dir(uint p, bool out) { if (p < 48u) g_pin_dir[p] = out; }
@@ -201,6 +249,22 @@ void pi_link_uart_enable(bool on) { (void)on; }
 void strobe_safe_off(void) {}
 bool strobe_live_armed(void) { return false; }
 bool strobe_dry_gate_ready(void) { return true; }
+strobe_refusal_t strobe_live_shot_may_arm(void) { return STROBE_REFUSE_NOT_LIVE; }
+bool strobe_live_shot_hold_ok(void) { return false; }
+void strobe_live_set_shot_armed(bool on) { (void)on; }
+bool strobe_live_burst_begin(strobe_result_t *fail_out) { (void)fail_out; return false; }
+strobe_ring_wait_t strobe_live_ring_poll(strobe_result_t *fail_out) { (void)fail_out; return STROBE_RING_FAIL; }
+void strobe_live_burst_abort(void) {}
+bool strobe_gated_arm_profile_live(const strobe_profile_t *p, uint32_t t, strobe_result_t *out) {
+    (void)p; (void)t; (void)out; return false;
+}
+bool strobe_gated_note_fire(uint64_t t_fire_us) { (void)t_fire_us; return true; }
+void strobe_gated_note_cam_done(void) {}
+uint32_t strobe_live_burst_remaining_us(void) { return 30000u; }
+bool strobe_gated_budget_ok_at_launch(uint32_t t) { (void)t; return true; }
+void strobe_gated_copy_peak_ma(uint16_t out_ma[STROBE_PROFILE_MAX_PULSES]) {
+    if (out_ma) memset(out_ma, 0, sizeof(uint16_t) * STROBE_PROFILE_MAX_PULSES);
+}
 
 // Minimal camera & strobe gated stubs for E2E shot completion in V131-F3 test.
 static bool g_cam_running = false;
@@ -213,10 +277,13 @@ cam_start_t camera_start(const cam_plan_t *plan) { (void)plan; g_cam_running = t
 cam_start_t camera_start_for_deadline(uint32_t timeout_us, uint32_t hold_us,
                                       uint32_t sys_hz,
                                       bool has_deadline, uint64_t target_fire_us,
+                                      cam_pre_enable_fn_t pre_enable_ok,
+                                      void *pre_enable_ctx,
                                       cam_plan_err_t *out_plan_err,
                                       uint32_t *out_actual_delay_us,
                                       bool *out_late,
                                       uint64_t *out_trig_us) {
+    (void)pre_enable_ok; (void)pre_enable_ctx;
     (void)timeout_us; (void)hold_us; (void)sys_hz;
     if (out_plan_err) *out_plan_err = CAM_PLAN_OK;
     if (out_trig_us)  *out_trig_us  = g_now_us;
@@ -299,13 +366,15 @@ void dma_channel_configure(uint ch, const dma_channel_config *c, volatile void *
 }
 static bool dma_channel_is_busy(int ch) { (void)ch; return false; }
 static void adc_fifo_drain(void) {}
-static void adc_quiesce(void) {}
 static void adc_select_input(uint ch) { (void)ch; }
 static void adc_set_round_robin(uint mask) { (void)mask; }
 static bool set_rate(uint32_t rate, uint32_t *actual) { if (actual) *actual = rate; return true; }
 static void adc_fifo_setup(bool en, bool dreq, uint thresh, bool err, bool shift) { (void)en; (void)dreq; (void)thresh; (void)err; (void)shift; }
 static void fifo_clear_sticky(void) { mock_adc.fcs &= ~(ADC_FCS_OVER_BITS | ADC_FCS_UNDER_BITS); }
-static void adc_run(bool on) { (void)on; }
+static void adc_run(bool on) {
+    if (on) mock_adc.cs |= (ADC_CS_START_MANY_BITS | ADC_CS_READY_BITS);
+    else    mock_adc.cs = (mock_adc.cs & ~ADC_CS_START_MANY_BITS) | ADC_CS_READY_BITS;
+}
 
 // V132-F6: ALL production ADC ownership/observer/mode/ring/capture functions
 // (adc_engine_set_shot_owned, adc_engine_shot_owned,
@@ -325,6 +394,7 @@ static void fill_ring_5vin(uint16_t code_ch1) {
 
 static void reset_all(void) {
     memset(&mock_adc, 0, sizeof mock_adc);
+    mock_adc.cs = ADC_CS_READY_BITS;
     memset(&mock_dma, 0, sizeof mock_dma);
     memset(g_pin_in, 0, sizeof g_pin_in);
     memset(g_pin_out, 0, sizeof g_pin_out);

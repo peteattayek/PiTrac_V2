@@ -8,6 +8,7 @@
 #include "link_cli.h"
 #include "safe_state.h"
 #include "service.h"
+#include "shot.h"
 #include "cli.h"
 #include "board.h"
 
@@ -44,6 +45,9 @@ static uint8_t        s_last_type;
 static link_cli_book_t s_book;                        // the tickets (link_cli.h)
 static link_cli_out_t  s_cli_out;                     // output not yet sent
 static char            s_cli_line[LINK_CLI_LINE_MAX + 1u];   // the request, split by the CLI
+static char            s_deferred_pi_echo[LINK_CLI_LINE_MAX + 1u];
+static bool            s_deferred_pi_echo_pending;
+static uint32_t        s_deferred_pi_echo_suppressed;
 static uint8_t         s_cli_frame[LINK_MAX_FRAME];
 static uint8_t         s_cli_chunk[LINK_CLI_OUT_HDR + LINK_CLI_OUT_CHUNK];
 static link_dec_t      s_ahead;                       // the look-ahead's own decoder
@@ -104,6 +108,8 @@ void pi_link_init(void) {
     // ENDLESS: the channel never completes, so it never needs re-arming.
     dma_channel_set_trans_count((uint)s_dma, dma_encode_endless_transfer_count(), true);
     s_rd = 0u;
+    s_deferred_pi_echo_pending    = false;
+    s_deferred_pi_echo_suppressed = 0u;
     s_ready = true;
 }
 
@@ -221,8 +227,21 @@ static void run_cli(uint8_t seq, uint32_t ticket, const uint8_t *line, size_t n)
     memcpy(s_cli_line, line, n);
     s_cli_line[n] = '\0';
 
-    // On the USB console first, before the Pi's output is switched on: there only.
-    printf("\n[pi] %s\n", s_cli_line);
+    // V157-F1: While shot_busy(), NEVER write the `[pi]` echo to the USB CDC
+    // console (which can block up to 500 ms under USB back-pressure) BEFORE
+    // cli_run_remote() dispatches! Defer the USB echo until shot_busy() clears
+    // so an emergency Pi `strobe off` / `strobe live off` reaches
+    // strobe_safe_off() immediately with ZERO prior USB stdio calls.
+    if (!shot_busy()) {
+        // On the USB console first, before the Pi's output is switched on: there only.
+        printf("\n[pi] %s\n", s_cli_line);
+    } else {
+        // V158-N1: Coalesce busy-shot echoes without blocking, counting any
+        // earlier suppressed commands so the idle flush reports them.
+        if (s_deferred_pi_echo_pending) s_deferred_pi_echo_suppressed++;
+        memcpy(s_deferred_pi_echo, s_cli_line, n + 1u);
+        s_deferred_pi_echo_pending = true;
+    }
 
     s_cli_seq = seq;
     s_cli_ticket = ticket;
@@ -236,7 +255,9 @@ static void run_cli(uint8_t seq, uint32_t ticket, const uint8_t *line, size_t n)
     const cli_remote_t r = cli_run_remote(s_cli_line);
 
     pitrac_abort_source(NULL);
-    stdio_flush();
+    if (!shot_busy()) {
+        stdio_flush();
+    }
     link_cli_out_flush(&s_cli_out, false, cli_emit, NULL);
     stdio_set_driver_enabled(&s_link_stdio, false);
     s_cli_running = false;
@@ -305,6 +326,18 @@ static bool cli_request(uint8_t type, uint8_t seq, const uint8_t *p, size_t n, u
 
 void pi_link_service(void) {
     if (!s_ready) return;
+
+    if (s_deferred_pi_echo_pending && !shot_busy()) {
+        const uint32_t sup = s_deferred_pi_echo_suppressed;
+        s_deferred_pi_echo_pending    = false;
+        s_deferred_pi_echo_suppressed = 0u;
+        if (sup > 0u) {
+            printf("\n[pi] (+%lu earlier while busy) %s\n",
+                   (unsigned long)sup, s_deferred_pi_echo);
+        } else {
+            printf("\n[pi] %s\n", s_deferred_pi_echo);
+        }
+    }
 
     // A connect or a release starts clean: no half frame, no half answer, and
     // nothing that arrived while the lines were released (a break, at best).

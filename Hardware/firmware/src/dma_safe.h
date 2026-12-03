@@ -34,6 +34,13 @@ typedef struct {
 // the hardware spells "no chaining" (0 would chain to channel 0).
 dma_stop_t dma_stop_safely(unsigned ch);
 
+// F6: Non-blocking split of dma_stop_safely() for shot_step() substates:
+// dma_stop_nb_begin() executes steps 1-2 (EN=0, CHAIN_TO=ch, CHAN_ABORT=1<<ch),
+// dma_stop_nb_poll() checks step 3 (CHAN_ABORT==0 && BUSY==0) without spinning,
+// returning true and populating *out once stopped.
+void dma_stop_nb_begin(unsigned ch);
+bool dma_stop_nb_poll(unsigned ch, dma_stop_t *out);
+
 // Clear a STOPPED channel's READ_ERROR / WRITE_ERROR (write-1-to-clear) before
 // it is reconfigured, so a flag seen after the next run belongs to that run.
 // Writes the non-triggering CTRL alias with EN = 0: it cannot start the channel.

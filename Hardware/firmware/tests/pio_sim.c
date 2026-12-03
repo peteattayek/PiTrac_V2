@@ -65,7 +65,10 @@ static bool fifo_pop(pio_sim_fifo_t *f, uint32_t *v) {
 bool pio_sim_tx_push(pio_sim_t *s, uint32_t v) { return fifo_push(&s->tx, v); }
 bool pio_sim_rx_pop(pio_sim_t *s, uint32_t *v) { return fifo_pop(&s->rx, v); }
 
-uint32_t pio_sim_synced_inputs(const pio_sim_t *s) { return s->sync[PIO_SIM_SYNC_CYCLES]; }
+uint32_t pio_sim_synced_inputs(const pio_sim_t *s) {
+    return (s->sync[0] & s->input_sync_bypass) |
+           (s->sync[PIO_SIM_SYNC_CYCLES] & ~s->input_sync_bypass);
+}
 
 static uint32_t in_pins(const pio_sim_t *s) {
     uint32_t v = pio_sim_synced_inputs(s);
@@ -257,7 +260,17 @@ void pio_sim_step(pio_sim_t *s) {
         if (s->delay_left) {
             s->delay_left--;
         } else {
-            unsigned delay = (s->mem[s->pc] >> 8) & 0x1Fu;
+            unsigned ds = (s->mem[s->pc] >> 8) & 0x1Fu;
+            unsigned delay = ds;
+            if (s->sideset_count > 0u) {
+                unsigned nbits = s->sideset_count + (s->sideset_opt ? 1u : 0u);
+                delay = ds & ((1u << (5u - nbits)) - 1u);
+                bool apply = !s->sideset_opt || ((ds >> 4) & 1u) != 0u;
+                if (apply) {
+                    unsigned val = (ds >> (5u - nbits)) & ((1u << s->sideset_count) - 1u);
+                    write_pins(s, s->sideset_base, s->sideset_count, val, false);
+                }
+            }
             bool jumped = false;
             if (execute(s, &jumped)) {
                 if (!jumped) s->pc = s->pc == s->wrap_top ? s->wrap_bottom : (s->pc + 1u) & 31u;

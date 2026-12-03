@@ -100,6 +100,7 @@ void power_fsm_step(void) {
     if (event && services == event_at_service) event();
 }
 void detect_service(void) {}
+void adc_engine_service(void) {}
 void shot_step(void) {}
 void panel_onboard_update(void) {}
 void panel_update(void) {}

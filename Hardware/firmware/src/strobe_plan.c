@@ -54,7 +54,7 @@ const char *strobe_burst_err_text(strobe_burst_err_t e) {
 strobe_burst_err_t strobe_validate_live_burst(const strobe_burst_t *b, uint32_t max_width_us) {
     strobe_burst_err_t e = strobe_validate_burst(b, max_width_us);
     if (e != STROBE_BURST_OK) return e;
-    if (strobe_burst_duration_us(b) > (uint32_t)STROBE_LIVE_SPAN_MAX_US) return STROBE_BURST_SPAN;
+    if (strobe_burst_duration_us(b) > (uint32_t)STROBE_LIVE_WATCH_MAX_US) return STROBE_BURST_SPAN;
     return STROBE_BURST_OK;
 }
 
@@ -277,6 +277,29 @@ strobe_refusal_t strobe_live_may_fire(const strobe_snapshot_t *s, const strobe_l
     return STROBE_OK;
 }
 
+strobe_refusal_t strobe_live_may_fire_detected(const strobe_snapshot_t *s, const strobe_live_t *l,
+                                               bool burst_ring_ready) {
+    if (!s || !l) return STROBE_REFUSE_RAIL;
+    if (!l->live) return STROBE_REFUSE_NOT_LIVE;
+    strobe_refusal_t r = common_checks(s);
+    if (r != STROBE_OK) return r;
+    r = live_pi_and_watchdog(s, l);
+    if (r != STROBE_OK) return r;
+    // F4: WP5 live detected shots with a Pi present must NEVER run under a
+    // manually enabled watchdog (a watchdog reset would hard-cut Pi power).
+    if (l->pi_at_arm && l->watchdog_armed) return STROBE_REFUSE_WATCHDOG;
+    if (l->beam_on)       return STROBE_REFUSE_BEAM;
+    if (l->detect_armed)  return STROBE_REFUSE_DETECT;
+    if (!burst_ring_ready) return STROBE_REFUSE_ADC;
+    if (!l->gate_hw_match) return STROBE_REFUSE_GATE_MISMATCH;
+    if (l->gate_level > STROBE_LIVE_GATE_CEILING) return STROBE_REFUSE_CEILING;
+    if (over_session_cap(l, l->gate_level)) return STROBE_REFUSE_SESSION_CAP;
+    if (l->gate_level == 0u || l->gate_level > l->gate_proven) return STROBE_REFUSE_STEP;
+    if (!l->interval_ok) return STROBE_REFUSE_INTERVAL;
+    if (!l->budget_ok)   return STROBE_REFUSE_BUDGET;
+    return STROBE_OK;
+}
+
 strobe_refusal_t strobe_live_may_continue(const strobe_snapshot_t *s, const strobe_live_t *l) {
     if (!s || !l) return STROBE_REFUSE_RAIL;
     if (!l->live) return STROBE_REFUSE_NOT_LIVE;
@@ -291,6 +314,31 @@ strobe_refusal_t strobe_live_may_continue(const strobe_snapshot_t *s, const stro
     if (!l->gate_hw_match) return STROBE_REFUSE_GATE_MISMATCH;
     if (l->gate_level > STROBE_LIVE_GATE_CEILING) return STROBE_REFUSE_CEILING;
     if (over_session_cap(l, l->gate_level)) return STROBE_REFUSE_SESSION_CAP;
+    return STROBE_OK;
+}
+
+strobe_refusal_t strobe_live_may_hold_shot(const strobe_snapshot_t *s, const strobe_live_t *l) {
+    if (!s || !l) return STROBE_REFUSE_RAIL;
+    if (!l->live) return STROBE_REFUSE_NOT_LIVE;
+    if (!s->rails_ready)         return STROBE_REFUSE_RAIL;
+    if (s->fault_latched)        return STROBE_REFUSE_FAULT;
+    if (s->pulse_limit_defeated) return STROBE_REFUSE_PULSE_LIMIT;
+    if (s->ready_led_on_pwm)     return STROBE_REFUSE_A7;
+    strobe_refusal_t r = live_pi_and_watchdog(s, l);
+    if (r != STROBE_OK) return r;
+    if (l->pi_at_arm && l->watchdog_armed) return STROBE_REFUSE_WATCHDOG;
+    if (!l->gate_hw_match) return STROBE_REFUSE_GATE_MISMATCH;
+    if (l->gate_level > STROBE_LIVE_GATE_CEILING) return STROBE_REFUSE_CEILING;
+    if (over_session_cap(l, l->gate_level)) return STROBE_REFUSE_SESSION_CAP;
+    if (l->gate_level == 0u || l->gate_level > l->gate_proven) return STROBE_REFUSE_STEP;
+    return STROBE_OK;
+}
+
+strobe_refusal_t strobe_live_may_continue_inflight(const strobe_snapshot_t *s, const strobe_live_t *l) {
+    strobe_refusal_t r = strobe_live_may_hold_shot(s, l);
+    if (r != STROBE_OK) return r;
+    if (l->beam_on)      return STROBE_REFUSE_BEAM;
+    if (l->detect_armed) return STROBE_REFUSE_DETECT;
     return STROBE_OK;
 }
 
@@ -318,7 +366,7 @@ const char *strobe_refusal_text(strobe_refusal_t r) {
         case STROBE_REFUSE_6D:           return "clamptest needs a live firing at THIS gate level that measured 0.5-2.5 A";
         case STROBE_REFUSE_SESSION_CAP:  return "over this session's cap from 'strobe cal' (where the current could reach the overcurrent stop): re-run 'strobe cal' to move it";
         case STROBE_REFUSE_PI_UNSETTLED: return "the Pi's 3V3 and the power state disagree (a Pi powering up or down) -- wait until 'stat' settles, then 'strobe live on confirm'; if the Pi's 3V3 stays lost, 'off' and power up again";
-        case STROBE_REFUSE_GATED_LIVE:   return "live mode is armed -- camera-gated shots fire DRY only in this firmware ('strobe live off' first)";
+        case STROBE_REFUSE_GATED_LIVE:   return "live mode is armed -- 'cam shot' fires DRY only ('strobe live off' first, or use 'shot arm live')";
     }
     return "?";
 }

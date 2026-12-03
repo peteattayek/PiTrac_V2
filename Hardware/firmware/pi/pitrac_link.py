@@ -137,6 +137,7 @@ SHOT_PULSE_BYTES = struct.calcsize(SHOT_PULSE)
 SHOT_MAX_PULSES = 16
 SHOT_F_TEST, SHOT_F_SPEED_VALID, SHOT_F_FALLBACK, SHOT_F_LIVE, SHOT_F_LATE, SHOT_F_UNCERTAIN = (
     0x01, 0x02, 0x04, 0x08, 0x10, 0x20)
+SHOT_PEAK_UNWATCHED = 0xFFFF
 SHOT_ENDS = ['NONE', 'FIRED', 'HANDSHAKE', 'CAM_TIMEOUT', 'REFUSED',
              'ABORTED', 'ENGINE', 'NOT_IMPLEMENTED']
 SHOT_MODES = ['lut', 'short', 'mixed', 'upstream', 'custom']
@@ -1668,8 +1669,12 @@ def show_shot_last(link, args, stop=None):
             s['t_cam_ns']))
     _out('pulses   : %d%s' % (len(s['pulses']), ' (dry)' if not s['live'] else ' (LIVE)'))
     for i, p in enumerate(s['pulses']):
-        _out('  [%2d] +%6d us  w=%3d us  peak=%5d mA'
-             % (i, p['t_rise_us'], p['width_us'], p['peak_ma']))
+        if s['live'] and p['peak_ma'] == SHOT_PEAK_UNWATCHED:
+            _out('  [%2d] +%6d us  w=%3d us  peak=unwatched (>30 ms)'
+                 % (i, p['t_rise_us'], p['width_us']))
+        else:
+            _out('  [%2d] +%6d us  w=%3d us  peak=%5d mA'
+                 % (i, p['t_rise_us'], p['width_us'], p['peak_ma']))
 
 
 def do_abort(link, args, stop=None):

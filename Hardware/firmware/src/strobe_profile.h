@@ -7,11 +7,13 @@
 // Pure C11 arithmetic and policy: NO SDK headers and NO hardware access.
 // Compiled identically into ARM firmware and native MSVC /W4 /WX host tests.
 //
-// SAFETY BOUNDARY (WP1):
-//   - STROBE_LIVE_SPAN_MAX_US in board.h stays 30000 us (30 ms) until WP5's
-//     independent review. strobe_validate_live_profile() enforces 30 ms.
-//   - STROBE_PROFILE_MAX_SPAN_US (150 ms, D3) applies to WP1 planning and dry
-//     validation only. Nothing in WP1 fires live current with a profile.
+// SAFETY BOUNDARY (WP5 / D3):
+//   - STROBE_LIVE_WATCH_MAX_US in board.h stays 30000 us (30 ms, 2 us readback).
+//   - STROBE_LIVE_SPAN_MAX_US in board.h is 150000 us (150 ms) per owner
+//     decision D3: strobe_validate_live_profile() enforces 150 ms total span,
+//     widths 5..100 us, gaps >= 150 us, and 6.0 mC charge across ALL pulses
+//     (watched and unwatched tail).
+//   - STROBE_PROFILE_MAX_SPAN_US (150 ms) matches STROBE_LIVE_SPAN_MAX_US.
 
 #ifndef PITRAC_STROBE_PROFILE_H
 #define PITRAC_STROBE_PROFILE_H
@@ -55,7 +57,7 @@ strobe_burst_err_t strobe_validate_profile(const strobe_profile_t *p,
                                            uint32_t max_width_us,
                                            uint32_t max_span_us);
 
-// Enforces STROBE_LIVE_SPAN_MAX_US (30 ms until WP5 independent review).
+// Enforces STROBE_LIVE_SPAN_MAX_US (150 ms under D3; first 30 ms watched).
 strobe_burst_err_t strobe_validate_live_profile(const strobe_profile_t *p,
                                                 uint32_t max_width_us);
 
@@ -81,6 +83,15 @@ strobe_burst_err_t strobe_profile_from_slots(float speed_mps,
 size_t strobe_encode_profile(const strobe_profile_t *p,
                              uint32_t *words,
                              size_t capacity);
+
+// V151-F3 + V152-F1: Phase B tail encoding for zero-gap strobe_tail.pio
+// (4 us width overhead so min 5 us encodes as X=1; 8 us inter-pulse gap overhead).
+#define STROBE_PIO_TAIL_WIDTH_OVERHEAD_US 4u
+#define STROBE_PIO_TAIL_MIN_WIDTH_US      5u
+#define STROBE_PIO_TAIL_GAP_OVERHEAD_US   8u
+size_t strobe_encode_profile_tail(const strobe_profile_t *p,
+                                  uint32_t *words,
+                                  size_t capacity);
 
 // ---------------------------------------------------------------------------
 // Two-stage fast-start encoding (SHOT_PATH_PLAN.md 2a & WP1.4)

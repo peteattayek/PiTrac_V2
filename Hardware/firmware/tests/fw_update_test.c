@@ -1940,6 +1940,40 @@ static bool proto5_shot_report(void) {
     CHECK((r[9] & (LINK_SHOT_F_FALLBACK | LINK_SHOT_F_UNCERTAIN)) ==
           (LINK_SHOT_F_FALLBACK | LINK_SHOT_F_UNCERTAIN));
     CHECK(r[36] == STROBE_LUT_NO_BIN && r[37] == STROBE_LUT_F_OK);
+
+    // 5. WP5 live detected shot (F7): LINK_SHOT_F_LIVE = 1 ONLY when live_fired
+    //    is true (NEVER when gate closed OR aborted between WAIT and first SET);
+    //    watched pulses carry measured peak_ma and unwatched tail pulses > 30 ms
+    //    carry LINK_SHOT_PEAK_UNWATCHED (0xFFFF).
+    s.used_fallback     = false;
+    s.interval_rejected = false;
+    s.strobe.live       = true;
+    s.strobe.live_fired = false;
+    s.gate              = STROBE_GATE_CLOSED;
+    s.profile.count     = 6u;
+    n = req(LINK_SHOT_REPORT, NULL, 0, r);
+    CHECK(n == LINK_SHOT_HEADER_BYTES + 6u * LINK_SHOT_PULSE_BYTES);
+    CHECK((r[9] & LINK_SHOT_F_LIVE) == 0u);
+
+    // Aborted between WAIT and first rising edge SET: gate OPENED, live_fired false -> LIVE flag 0!
+    s.gate              = STROBE_GATE_OPENED;
+    s.strobe.live_fired = false;
+    n = req(LINK_SHOT_REPORT, NULL, 0, r);
+    CHECK((r[9] & LINK_SHOT_F_LIVE) == 0u);
+
+    s.strobe.live_fired = true; // live fired: 2 watched (~8950 mA) + 4 unwatched (0xFFFF)
+    s.pulse_peak_ma[0] = 8920u;
+    s.pulse_peak_ma[1] = 8980u;
+    for (uint32_t i = 2u; i < 6u; i++) s.pulse_peak_ma[i] = LINK_SHOT_PEAK_UNWATCHED;
+    n = req(LINK_SHOT_REPORT, NULL, 0, r);
+    CHECK(n == LINK_SHOT_HEADER_BYTES + 6u * LINK_SHOT_PULSE_BYTES);
+    CHECK((r[9] & LINK_SHOT_F_LIVE) == LINK_SHOT_F_LIVE);
+    CHECK(le16(&r[LINK_SHOT_HEADER_BYTES + 0u * LINK_SHOT_PULSE_BYTES + 6u]) == 8920u);
+    CHECK(le16(&r[LINK_SHOT_HEADER_BYTES + 1u * LINK_SHOT_PULSE_BYTES + 6u]) == 8980u);
+    for (unsigned i = 2u; i < 6u; i++) {
+        size_t off = LINK_SHOT_HEADER_BYTES + (size_t)i * LINK_SHOT_PULSE_BYTES;
+        CHECK(le16(&r[off + 6u]) == LINK_SHOT_PEAK_UNWATCHED);
+    }
     s_mock_shot = NULL;
     return true;
 }

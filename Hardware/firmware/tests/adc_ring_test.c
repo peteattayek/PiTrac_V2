@@ -77,8 +77,8 @@ static bool v5in_rejects_hw_flags(void) {
 static bool v5in_rejects_conv_error(void) {
     const size_t w = 600u;
     uint16_t code = 0;
-    // The window: the newest ch1 slot at least one group behind w, back N.
-    size_t newest = (w - 1u - NCH) & MASK;
+    // The window: the newest ch1 slot strictly past ADC_RING_INFLIGHT_WORDS (8) behind w, back N.
+    size_t newest = (w - 1u - ADC_RING_INFLIGHT_WORDS) & MASK;
     while (newest % NCH != SLOT_CH1) newest = (newest - 1u) & MASK;
     const size_t oldest = (newest - (N - 1u) * NCH) & MASK;
 
@@ -98,14 +98,23 @@ static bool v5in_rejects_conv_error(void) {
     return true;
 }
 
-// The newest group's write may still be in flight: its ch1 slot is skipped.
+// V154-F3: The newest 8 raw words (RP2350 DMA 8-entry write queue) may still be
+// in flight: ALL ch1 slots within [w - 8, w - 1] MUST be skipped across all
+// four write-index alignments!
 static bool v5in_skips_newest_group(void) {
-    const size_t w = 600u;                        // a group boundary: slot 0 at 596
-    fill_idle(CODE_CH1_5V2);
-    ring[596] = 0u;                               // the newest ch1 slot, maybe not landed
-    uint16_t code = 0;
-    CHECK(adc_5vin_from_ring(ring, MASK, w, NCH, SLOT_CH1, N, false, &code) == ADC_5VIN_FRESH);
-    CHECK(code == CODE_CH1_5V2);
+    // 1. Exact V154-F3 counterexample: w = 520, retired slots hold 3038
+    //    (4.89641 V < 4.90 V), unretired slots 512..519 hold stale 4095!
+    const uint16_t low_code = 3038u;
+    for (size_t align = 0u; align < 4u; align++) {
+        const size_t w = 520u + align;
+        fill_idle(low_code);
+        for (size_t k = 1u; k <= ADC_RING_INFLIGHT_WORDS; k++) {
+            ring[(w - k) & MASK] = 4095u; // all 8 newest slots still in flight!
+        }
+        uint16_t code = 0;
+        CHECK(adc_5vin_from_ring(ring, MASK, w, NCH, SLOT_CH1, N, false, &code) == ADC_5VIN_FRESH);
+        CHECK(code == low_code); // MUST NOT include unretired 4095!
+    }
     return true;
 }
 

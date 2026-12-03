@@ -88,21 +88,26 @@ static inline uint32_t adc_systick_elapsed(uint32_t earlier, uint32_t later) {
 // kept here so the host tests drive the real code (review round 6 reproduced a
 // FRESH 6.853 V from a 4.600 V supply on a copy of the old body).
 //   ring, mask : the ring and (its size - 1), a power of two
-//   w          : the write index after adc_5vin_read() waited for (n + 2) x nch
-//                transfers issued during the call
+//   w          : the write index after adc_5vin_read() waited for at least
+//                n x nch + ADC_RING_INFLIGHT_WORDS + nch transfers issued during the call
 //   nch, slot  : the round-robin's channel count and ch1's position in it
 //   hw_bad     : FCS.OVER or FCS.UNDER since the ring started, or a DMA
 //                READ/WRITE_ERROR on its channel
 // INVALID if hw_bad -- an overflow LOSES conversions, so the round-robin may have
 // rotated and these slots may hold another channel -- or if any averaged sample
 // carries the conversion-error bit (datasheet 12.4.3.4: discard them). Else
-// FRESH with *code = the mean of the n newest ch1 samples, the newest group
-// skipped because its write may still be in flight.
+// FRESH with *code = the mean of the n newest RETIRED ch1 samples, withholding
+// ADC_RING_INFLIGHT_WORDS (8 raw words = RP2350 DMA 8-entry shared transfer FIFO,
+// V154-F3) behind w across all alignments.
 static inline adc_5vin_status_t adc_5vin_from_ring(const uint16_t *ring, size_t mask, size_t w,
                                                    unsigned nch, unsigned slot, unsigned n,
                                                    bool hw_bad, uint16_t *code) {
     if (hw_bad || !ring || nch == 0u || slot >= nch || n == 0u) return ADC_5VIN_INVALID;
-    size_t i = (w + mask - nch) & mask;               // w - 1 - nch, mod the ring
+    if (mask + 1u <= (size_t)ADC_RING_INFLIGHT_WORDS + (size_t)n * (size_t)nch) return ADC_5VIN_INVALID;
+    // V154-F3: Start at (w - 1 - ADC_RING_INFLIGHT_WORDS) = (w - 9) mod ring and
+    // align backward to `slot`, so every averaged ch1 slot is >= 9 raw words
+    // behind w (strictly past the 8-word RP2350 DMA write queue for all w % nch!).
+    size_t i = (w + mask - (size_t)ADC_RING_INFLIGHT_WORDS) & mask;
     for (unsigned k = 0; k < nch && (i % nch) != slot; k++) i = (i + mask) & mask;
     uint32_t sum = 0;
     for (unsigned k = 0; k < n; k++) {

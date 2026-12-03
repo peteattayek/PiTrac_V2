@@ -55,6 +55,7 @@
 
 #include "strobe_burst.pio.h"     // PICO_NO_HARDWARE: the instruction arrays only
 #include "strobe_gate.pio.h"
+#include "strobe_tail.pio.h"
 #include "cam_handshake.pio.h"
 
 static const char *test_name;
@@ -167,8 +168,12 @@ uint32_t pio_sm_get(PIO p, uint sm) {
 }
 bool pio_interrupt_get(PIO p, uint n) { return g_irq[blk(p)][n & 7u]; }
 void pio_interrupt_clear(PIO p, uint n) { g_irq[blk(p)][n & 7u] = false; }
+void pio_set_irq0_source_enabled(PIO p, uint s, bool en) { (void)p; (void)s; (void)en; }
+void irq_set_exclusive_handler(uint num, irq_handler_t h) { (void)num; (void)h; }
+void irq_set_enabled(uint num, bool en) { (void)num; (void)en; }
 
 void strobe_burst_program_init(PIO p, uint sm, uint off, uint pin) { (void)pin; g_sm[blk(p)][sm].pc = off; }
+void strobe_tail_configure_sm(PIO p, uint sm, uint out_pin, uint cam_trig_pin) { (void)p; (void)sm; (void)out_pin; (void)cam_trig_pin; }
 void cam_handshake_program_init(PIO p, uint sm, uint off, uint a, uint b, uint c) {
     (void)a; (void)b; (void)c; g_sm[blk(p)][sm].pc = off;
 }
@@ -204,6 +209,8 @@ const pio_program_t strobe_burst_program  = { strobe_burst_program_instructions,
                                               (uint8_t)count_of(strobe_burst_program_instructions), -1 };
 const pio_program_t strobe_gate_program   = { strobe_gate_program_instructions,
                                               (uint8_t)count_of(strobe_gate_program_instructions), -1 };
+const pio_program_t strobe_tail_program   = { strobe_tail_program_instructions,
+                                              (uint8_t)count_of(strobe_tail_program_instructions), -1 };
 const pio_program_t cam_handshake_program = { cam_handshake_program_instructions,
                                               (uint8_t)count_of(cam_handshake_program_instructions), -1 };
 
@@ -280,8 +287,35 @@ void adc_engine_set_mode(adc_mode_t m) { g_adc_mode = m; }
 bool adc_ring_running(void) { return true; }
 size_t adc_ring_written(void) { return 200u; }
 bool adc_ring_snapshot(adc_ring_snap_t *s) {
-    memset(s, 0, sizeof(*s)); s->t_us = g_now_us; s->w = 200u; return true;
+    memset(s, 0, sizeof(*s)); s->t_us = g_now_us; s->w = 200u; s->total_samples = 200u; return true;
 }
+bool     adc_ring_arm_burst_stop(uint64_t stop_at_us) { (void)stop_at_us; return true; }
+bool     adc_ring_arm_pre_burst_stop(uint64_t stop_at_us) { (void)stop_at_us; return true; }
+bool     adc_ring_bind_burst_stop_gen(void) { return true; }
+void     adc_ring_cancel_burst_stop(void) {}
+void     adc_ring_release_frozen_burst(void) {}
+adc_supply_health_t adc_ring_supply_health(void) { return ADC_SUPPLY_HEALTHY; }
+bool     adc_ring_supply_healthy(void) { return true; }
+bool     adc_ring_dma_is_unsafe(void) { return false; }
+bool     adc_ring_on_idle_handoff(void) { return false; }
+bool     adc_ring_burst_stopped(adc_ring_snap_t *s) { (void)s; return false; }
+adc_retarget_t adc_ring_retarget_burst_stop(uint32_t g, uint64_t t) { (void)g; (void)t; return ADC_RETARGET_ARMED; }
+bool     adc_ring_burst_stop_armed_for(uint32_t g) { (void)g; return true; }
+bool     adc_engine_start_burst_nb(void) { return true; }
+bool     adc_ring_request_en_snap(void) { return true; }
+bool     adc_ring_en_snap_ready(adc_ring_snap_t *s) { (void)s; return true; }
+uint32_t adc_ring_generation(void) { return 1u; }
+void     adc_ring_nb_stop_begin(void) {}
+adc_nb_stop_t adc_ring_nb_stop_poll(void) { return ADC_NB_STOP_DONE; }
+bool     adc_ring_nb_stop_pending(void) { return false; }
+void     adc_engine_ensure_idle_nb(void) { adc_engine_set_mode(ADC_MODE_IDLE); }
+void     adc_engine_service(void) {}
+void     dma_stop_nb_begin(unsigned ch) { (void)ch; }
+bool     dma_stop_nb_poll(unsigned ch, dma_stop_t *o) { (void)ch; if (o) { o->completed = true; o->read_error = false; o->write_error = false; } return true; }
+size_t   adc_ring_nb_copy(unsigned c, uint64_t t, uint16_t *d, size_t n, bool *o, uint64_t *s, size_t *w) {
+    (void)c; (void)t; (void)d; (void)n; if (o) *o = false; if (s) *s = 0u; if (w) *w = 0u; return 0u;
+}
+uint64_t adc_ring_total_samples(void) { return 200u; }
 size_t adc_ring_freeze_copy(unsigned c, uint64_t since, uint16_t *dst, size_t cap,
                              bool *over, uint64_t *stop, size_t *w) {
     (void)c; (void)since; (void)dst; (void)cap;

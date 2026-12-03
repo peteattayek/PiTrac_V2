@@ -246,6 +246,54 @@ box. Don't rebuild a handed-over image just to check it: a doc-only change needs
 the boot ROM compares it between the two A/B partitions. **Bump the minor for every image that
 leaves this PC.** An image no newer than the running one still installs, but buying it erases
 the other partition's image whenever the old one would otherwise win the next normal boot: always for an older version, and for an equal one when the old image is in A (equal versions boot A). Then there is no fallback.
+**1.63 Checkpoint 3 (`WP5` live detected shot; Round 17, 2026-12-03, branch `feature/fw-shot-path`, uncommitted off `1.46` PASS `0e39ec0` — PASSED independent offline confirm review; 0 blocking, 1 minor reporting-label note `V163-N1`; NOT FLASHED, zero hardware acceptance yet):**
+Closes both blocking findings (`V162-F1`, `V162-F2`) and both non-blocking notes (`V162-N1`, `V162-N2`) from **NOT PASSED `1.62`** (and prior **NOT PASSED `1.47`–`1.61`**): in `adc_5vin_read()` (`src/adc_engine.c`, `src/power_fsm.c` 100% UNCHANGED), whenever `shot_busy()` is true and `!shot_fast_eligible` (`r.total_w < 524`, `r.gap_unconfirmed`, or stale `last_us`), NEVER falls through to the `1,048 us` blocking wait regardless of `(now - r.start_us)` — instead verifies DMA `EN|BUSY`, zero `FCS`/DMA errors, newest retired `ch1` validity via `active_ring_newest_of()` (guarded by `r.total_w > ADC_RING_INFLIGHT_WORDS + slot`), and `>= 1` live DMA write-index advance within `<= 16 us`, returning `ADC_5VIN_NOT_SAMPLED` if advancing or failing closed as `ADC_5VIN_STALLED`/`ADC_5VIN_INVALID` on stall/error while preserving the full `524`-word post-request read for ALL `!shot_busy()` calls including `PS_STANDBY` 5.05 V latch admission (`F1`); `wp5_v160_f2_supply_check_across_tail_launch_window` records exact `adc_5vin_read` entry/return timestamps and asserts strict interval intersection (`read_start_us <= ap_end && read_end_us >= ap_start`) with the exact `[rise - 3, rise + 27]` aperture for BOTH bin 4 RH and canonical 9 µs putter plus the `63,050 us` unprimed-handoff, `61,000 us` wrapped-ring, stalled-unprimed, and `w = 9` retired-slot-0 vs stale-slot-1020 controls (`F2`); `src/adc_engine.h` documents the `!shot_busy()` vs `shot_busy()` contracts explicitly with the nominal `1.024 ms` 128-sample window (`N1`); and `REVIEW_BRIEF_v1.63.md` / `elf_checks_v163.log` report the exact split-body clean shape-loop PCs (`0x10017972..0x1001799e` + `0x100179e4..0x100179e8`) (`N2`).
+Release `Dec  3 2026 03:31:55` (`SOURCE_DATE_EPOCH=1796268715`), BIN `345,460 B` `3E09794E…6855D50A`,
+UF2 `691,200 B` `6CDE8FEC…CA6D72F4`, ELF `2,626,272 B` `4133697E…336A9A97` (all 3 byte-exact; `text 351,600 / data 0 / bss 451,324 / dec 802,924`; stack bound independently cross-checked at `2,644 B / 4,096 B`, `1,452 B` margin; `detect.pio`/`power_fsm.c`/`beam.c` unchanged). Host x64 536/536, Win32 536/536, `scope.py` 45/45 (0 skips), `pitrac-link` 139/139 on Windows (6 POSIX skips, 0 warnings/unraisables), 303/303 unique consecutive mutations.
+[PASS report](captures/review_2026-12-02_v1.63/INDEPENDENT_REVIEW_v1.63.md), [review brief](captures/review_2026-12-02_v1.63/REVIEW_BRIEF_v1.63.md), [acceptance contract](captures/review_2026-12-02_v1.63/ACCEPTANCE.md). **Offline gate cleared for controlled Board 5 prototype bring-up (DRY first, then 6c-disciplined LIVE); never load rejected `1.24`–`1.28`, `1.30`–`1.45`, or `1.47`–`1.62`.**
+
+**1.62 Checkpoint 3 Round 16 (NOT PASSED: `V162-F1`, `V162-F2`, `V162-N1`–`N2`; NOT FLASHED):**
+Superseded by `1.63`. [1.62 report](captures/review_2026-12-02_v1.62/INDEPENDENT_REVIEW_v1.62.md).
+
+**1.61 Checkpoint 3 Round 15 (NOT PASSED: `V161-F1`, `V161-F2`, `V161-N1`; NOT FLASHED):**
+Superseded by `1.62`. [1.61 report](captures/review_2026-12-02_v1.61/INDEPENDENT_REVIEW_v1.61.md).
+
+**1.60 Checkpoint 3 Round 14 (NOT PASSED: `V160-F1`, `V160-F2`, `V160-N1`–`N2`; NOT FLASHED):**
+Superseded by `1.61`. [1.60 report](captures/review_2026-12-02_v1.60/INDEPENDENT_REVIEW_v1.60.md).
+
+**1.59 Checkpoint 3 Round 13 (NOT PASSED: `V159-F1`, `V159-N1`; NOT FLASHED):**
+Superseded by `1.60`. [1.59 report](captures/review_2026-12-02_v1.59/INDEPENDENT_REVIEW_v1.59.md).
+
+**1.58 Checkpoint 3 Round 12 (NOT PASSED: `V158-F1`–`F3`, `V158-N1`; NOT FLASHED):**
+Superseded by `1.59`. [1.58 report](captures/review_2026-12-02_v1.58/INDEPENDENT_REVIEW_v1.58.md).
+
+**1.57 Checkpoint 3 Round 11 (NOT PASSED: `V157-F1`, `V157-F2` external KiCad locks, `V157-N1`–`N2`; NOT FLASHED):**
+Superseded by `1.58`. [1.57 report](captures/review_2026-12-02_v1.57/INDEPENDENT_REVIEW_v1.57.md).
+
+**1.56 Checkpoint 3 Round 10 (NOT PASSED: `V156-F1`–`F2`, 0 non-blocking; NOT FLASHED):**
+Superseded by `1.57`. [1.56 report](captures/review_2026-12-02_v1.56/INDEPENDENT_REVIEW_v1.56.md).
+
+**1.55 Checkpoint 3 Round 9 (NOT PASSED: `V155-F1`–`F4`, `N1`; NOT FLASHED):**
+Superseded by `1.56`. [1.55 report](captures/review_2026-12-02_v1.55/INDEPENDENT_REVIEW_v1.55.md).
+
+**1.54 Checkpoint 3 Round 8 (NOT PASSED: `V154-F1`–`F5`, `N1`; NOT FLASHED):**
+Superseded by `1.55`. [1.54 report](captures/review_2026-12-02_v1.54/INDEPENDENT_REVIEW_v1.54.md).
+
+**1.53 Checkpoint 3 Round 7 (NOT PASSED: `V153-F1`–`F6`, `N1`–`N3`; NOT FLASHED):**
+Superseded by `1.54`. [1.53 report](captures/review_2026-12-02_v1.53/INDEPENDENT_REVIEW_v1.53.md).
+
+**1.52 Checkpoint 3 Round 6 (NOT PASSED: `V152-F1`–`F5`, `N1`–`N2`; NOT FLASHED):**
+Superseded by `1.53`. [1.52 report](captures/review_2026-12-02_v1.52/INDEPENDENT_REVIEW_v1.52.md).
+**1.51 Checkpoint 3 Round 5 (NOT PASSED: `V151-F1`–`F4`, `N1`; NOT FLASHED):**
+Superseded by `1.52`. [1.51 report](captures/review_2026-12-02_v1.51/INDEPENDENT_REVIEW_v1.51.md).
+**1.50 Checkpoint 3 Round 4 (NOT PASSED: `V150-F1`–`F8`, 0 non-blocking; NOT FLASHED):**
+Superseded by `1.51`. [1.50 report](captures/review_2026-12-01_v1.50/INDEPENDENT_REVIEW_v1.50.md).
+**1.49 Checkpoint 3 Round 3 (NOT PASSED: `V149-F1`–`F7`, `N1`; NOT FLASHED):**
+Superseded by `1.50`. [1.49 report](captures/review_2026-12-01_v1.49/INDEPENDENT_REVIEW_v1.49.md).
+**1.48 Checkpoint 3 Round 2 (NOT PASSED: `V148-F1`–`F8`, `N1`; NOT FLASHED):**
+Superseded by `1.49`. [1.48 report](captures/review_2026-12-01_v1.48/INDEPENDENT_REVIEW_v1.48.md).
+**1.47 Checkpoint 3 Round 1 (NOT PASSED: `V147-F1`–`F8`, `N1`–`N2`; NOT FLASHED):**
+Superseded by `1.48`. [1.47 report](captures/review_2026-12-01_v1.47/INDEPENDENT_REVIEW_v1.47.md).
 **1.46 Checkpoint 2 (WP3 dry + WP4 + WP6-dry Protocol 5; Round 17, 2026-12-01, branch `feature/fw-shot-path`, DRY ONLY — PASSED independent offline confirm review; 0 blocking, 0 non-blocking; NOT FLASHED, zero hardware acceptance):**
 Closes all Round 16 findings (`V145-F1`–`F3`, 0 non-blocking) from **NOT PASSED `1.45`** (no firmware C defect identified in `1.43`–`1.45` reviews; no firmware C changes in `1.44`–`1.46`; prior **NOT PASSED `1.30`–`1.45`**; live `WP5` is NOT assigned to `1.30`–`1.46` — next minor `1.47+` in Checkpoint 3): address-keyed executable bodies & `SymbolTable` disambiguating colliding file-local C names in both TU orders (`V145-F1`), iterative multi-hop veneer chain resolution with cycle detection (`V145-F2`), and strict allowlist-based `_prove_stack_slot0_store()` rejecting `stl`/`stlex`/`strex`/partial-width/SP-alias writes (`V145-F3`) in `stack_bound_v146.py` (`ANALYZER_VERSION = "v1.46"`, independently cross-checked on the shipping ELF: `682` operational nodes; `2,220 B` FG + `400 B` ordinary `0x80` IRQ = `2,620 B / 4,096 B`, `1,476 B` margin).
 Release `Dec  2 2026 00:00:00` (`SOURCE_DATE_EPOCH=1796169600`), BIN `301,508 B` `8B5F5F3E…E449E2B`,

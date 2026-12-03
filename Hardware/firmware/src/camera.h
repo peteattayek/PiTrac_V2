@@ -44,7 +44,13 @@ typedef enum {
     CAM_START_TRIGGER_HIGH,     // GPIO10 is already high ('gpio 10 0' first)
     CAM_START_STROBES_HIGH,     // a strobe input reads high BEFORE the trigger
     CAM_START_DELAY_EXCEEDS_TIMEOUT, // V133-F4: requested first_delay_us > timeout_us or max
+    CAM_START_CAPTURE_EXPIRED,  // F1: pre-enable capture-budget gate vetoed launch inside IRQ bracket
 } cam_start_t;
+
+// F1: Optional pre-enable gate evaluated INSIDE camera_start_for_deadline()'s
+// IRQ-masked bracket immediately before pio_sm_set_enabled(CAM_PIO, ..., true).
+// Returning false aborts cleanly with CAM_START_CAPTURE_EXPIRED and SM disabled.
+typedef bool (*cam_pre_enable_fn_t)(void *ctx);
 
 // V133-F4: PIO enable-to-trigger-rise pipeline cycles (pull; mov; pull; set = 4 cycles)
 // plus conservative launch tolerance in nanoseconds (1000 ns integer-us timer tick
@@ -76,6 +82,8 @@ cam_start_t camera_start(const cam_plan_t *p);
 cam_start_t camera_start_for_deadline(uint32_t timeout_us, uint32_t hold_us,
                                       uint32_t sys_hz,
                                       bool has_deadline, uint64_t target_fire_us,
+                                      cam_pre_enable_fn_t pre_enable_ok,
+                                      void *pre_enable_ctx,
                                       cam_plan_err_t *out_plan_err,
                                       uint32_t *out_actual_delay_us,
                                       bool *out_late,
@@ -128,6 +136,11 @@ bool camera_busy(void);
 // V133-F1: True if GPIO10 (D_Cam_Trigger) reads high or its SIO output latch is high
 // (e.g. manually asserted via `gpio 10 1`). Used by shot_arm() / shot_step().
 bool camera_trigger_is_high(void);
+
+// F6: Real-time hardware check (not just cached poll state): true iff the camera
+// handshake has already ended or a post-READY END word is already queued in the
+// camera PIO RX FIFO.
+bool camera_exposure_ended_now(void);
 
 // The most recent run (valid == false before the first).
 const cam_run_t *camera_last(void);

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 PiTrac contributors
 #include "service.h"
 #include "board.h"
+#include "adc_engine.h"
 #include "power_fsm.h"
 #include "safe_state.h"   // fault_generation()
 #include "detect.h"
@@ -87,6 +88,7 @@ yield_t pitrac_service(void) {
     if (s_wdog_on) watchdog_update();
 
     power_fsm_step();
+    adc_engine_service();    // F5: finish any pending non-blocking ADC stop -> IDLE recovery
     detect_service();        // drain the PIO transit FIFO and coalesce chatter
     shot_step();             // firing sequencer; does nothing until armed
     strobe_live_service();   // live strobe mode: hold conditions, idle timeout

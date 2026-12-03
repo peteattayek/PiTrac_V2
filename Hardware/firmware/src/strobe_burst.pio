@@ -52,13 +52,14 @@
 ;
 
 .program strobe_burst
+.side_set 1 opt
 
 start:
     pull block              ; width in us; 0 ends the burst
     mov x, osr
     jmp !x done
 
-    set pins, 1             ; ---- pulse high ----
+    irq nowait 1    side 1  ; ---- pulse high + atomic sticky HW emission witness (IRQ1) ----
 hi:
     jmp x-- hi
 
@@ -88,6 +89,7 @@ done:
 static inline void strobe_burst_program_init(PIO pio, uint sm, uint offset, uint pin) {
     pio_sm_config c = strobe_burst_program_get_default_config(offset);
     sm_config_set_set_pins(&c, pin, 1);
+    sm_config_set_sideset_pins(&c, pin);
 
     // 150 MHz / 1 MHz = 150 exactly. An integer divider means no fractional
     // jitter on the pulse edges; refuse to run on a clock where that fails.

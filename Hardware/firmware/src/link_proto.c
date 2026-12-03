@@ -21,6 +21,8 @@
 
 _Static_assert(LINK_SHOT_HEADER_BYTES + LINK_SHOT_MAX_PULSES * LINK_SHOT_PULSE_BYTES <= LINK_MAX_PAYLOAD,
                "shot report must fit in one link frame");
+_Static_assert(LINK_SHOT_PEAK_UNWATCHED == STROBE_PEAK_MA_UNWATCHED,
+               "unwatched peak_ma wire sentinel must match strobe_live.h");
 
 static size_t put8(uint8_t *p, size_t at, uint8_t v)   { p[at] = v; return at + 1u; }
 static size_t put16(uint8_t *p, size_t at, uint16_t v) {
@@ -98,7 +100,9 @@ static size_t shot_report(uint8_t *r) {
     if (s->test)                flags |= LINK_SHOT_F_TEST;
     if (s->refined.speed_valid) flags |= LINK_SHOT_F_SPEED_VALID;
     if (s->used_fallback)       flags |= LINK_SHOT_F_FALLBACK;
-    if (s->strobe.live)         flags |= LINK_SHOT_F_LIVE;
+    // F7: Set LINK_SHOT_F_LIVE only when live pulse emission was confirmed
+    // (not when aborted between PIO WAIT exit and the first rising edge SET).
+    if (s->strobe.live && s->strobe.live_fired) flags |= LINK_SHOT_F_LIVE;
     if (s->late)                flags |= LINK_SHOT_F_LATE;
     if (s->interval_rejected)   flags |= LINK_SHOT_F_UNCERTAIN;
 

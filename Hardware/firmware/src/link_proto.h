@@ -148,9 +148,10 @@ enum {
 #define LINK_SHOT_F_TEST        0x01u
 #define LINK_SHOT_F_SPEED_VALID 0x02u
 #define LINK_SHOT_F_FALLBACK    0x04u
-#define LINK_SHOT_F_LIVE        0x08u  // always 0 in dry Checkpoint 2 / WP6
+#define LINK_SHOT_F_LIVE        0x08u  // 1 when live strobe fired (WP5); 0 for dry or unfired
 #define LINK_SHOT_F_LATE        0x10u
 #define LINK_SHOT_F_UNCERTAIN   0x20u  // V141-N1: fallback due to speed-interval plan/timing uncertainty
+#define LINK_SHOT_PEAK_UNWATCHED 0xFFFFu // peak_ma sentinel for unwatched tail pulses (> 30 ms under D3)
 
 #define LINK_RESPONSE        0x80u
 #define LINK_DATA_MAX        251u      // LINK_MAX_PAYLOAD less UPD_DATA's offset

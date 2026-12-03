@@ -392,6 +392,7 @@ bool detect_stats(uint8_t condition, detect_stats_t *out);
 
 typedef struct {
     bool     found;
+    bool     adc_err;          // V152-F5: true if any adc_ring_avg() read failed (no fake 0)
     float    flip_duty;        // first duty where the comparator went high
     float    flip_volts;       // threshold there, nominal
     uint16_t adc5_at_flip;     // raw ADC5 code at the flip
@@ -402,7 +403,9 @@ typedef struct {
 
 // Sweeps duty from `lo` to `hi` in `steps` increments. Blocking:
 // steps x DAC_SETTLE_MS, so 64 steps is ~1.3 s. Restores the previous threshold.
-void detect_threshold_sweep(threshold_sweep_t *out,
+// Returns false (with out->adc_err = true, out->found = false) if any ADC5
+// ring average fails (V152-F5: never reports a failed read as code 0 / 0.0000 V).
+bool detect_threshold_sweep(threshold_sweep_t *out,
                             float lo, float hi, uint16_t steps);
 
 #endif // PITRAC_DETECT_H

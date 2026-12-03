@@ -29,6 +29,18 @@ static shot_state_t      s_state = SHOT_IDLE;
 static uint64_t          s_deadline_us;      // for the current state; 0 = none
 static uint32_t          s_seq;
 static bool              s_test;             // the shot in progress is a test shot
+static bool              s_shot_live;        // current armed/in-flight detected shot is LIVE (WP5)
+static bool              s_live_burst_started; // F6: ADC_MODE_BURST started for current live shot
+static bool              s_plan_ready;       // SHOT_ANALYSING finished refine + plan while overlapping RING_WAIT
+static bool              s_plan_has_deadline;
+static uint64_t          s_plan_target_fire_us;
+static uint64_t          s_plan_t_fall_ref_us;
+static uint64_t          s_settle_next_us;     // F7: next ch5 stability probe time in SHOT_SETTLING
+static uint64_t          s_settle_deadline_us; // F7: hard max settle timeout (SHOT_LIVE_SETTLE_MAX_US)
+static bool              s_settle_have_prev;   // F7: have previous stable window mean
+static uint32_t          s_settle_prev_mean;   // F7: previous 256-sample ch5 mean (codes)
+static uint32_t          s_settle_consec;      // F7: consecutive stable 20 ms intervals
+static uint16_t          s_settle_ch5[SHOT_LIVE_SETTLE_WIN_SAMPLES]; // static BSS (0 B Core-0 stack)
 static shot_cfg_t        s_cfg;
 static detect_shot_fsm_t s_det_fsm;
 static uint64_t          s_trig_us;
@@ -52,6 +64,7 @@ static const char *const k_names[SHOT__COUNT] = {
     [SHOT_FIRING]    = "FIRING",
     [SHOT_LOGGING]   = "LOGGING",
     [SHOT_ABORT]     = "ABORT",
+    [SHOT_SETTLING]  = "SETTLING",
 };
 
 static uint32_t now_ms(void) { return to_ms_since_boot(get_absolute_time()); }
@@ -71,12 +84,14 @@ const char *shot_state_name(shot_state_t s) {
 }
 shot_state_t shot_state(void) { return s_state; }
 
-bool shot_busy(void) { return s_state != SHOT_IDLE && s_state != SHOT_ARMED; }
+bool shot_busy(void) {
+    return s_state != SHOT_IDLE && s_state != SHOT_ARMED && s_state != SHOT_SETTLING;
+}
 
 const char *shot_end_text(shot_end_t e) {
     switch (e) {
         case SHOT_END_NONE:            return "none";
-        case SHOT_END_FIRED:           return "FIRED: handshake complete, dry burst complete";
+        case SHOT_END_FIRED:           return "FIRED: handshake complete, burst complete";
         case SHOT_END_HANDSHAKE:       return "HANDSHAKE: complete, no burst asked for";
         case SHOT_END_CAM_TIMEOUT:     return "CAM_TIMEOUT: trigger dropped, nothing fired, fault latched";
         case SHOT_END_REFUSED:         return "REFUSED: nothing was driven";
@@ -161,11 +176,23 @@ void shot_init(void) {
     s_seq = 0;
     s_have_last = false;
     s_snap_ok = false;
+    s_shot_live = false;
+    s_live_burst_started = false;
+    s_plan_ready = false;
+    s_plan_has_deadline = false;
+    s_plan_target_fire_us = 0u;
+    s_plan_t_fall_ref_us = 0u;
+    s_settle_next_us = 0u;
+    s_settle_deadline_us = 0u;
+    s_settle_have_prev = false;
+    s_settle_prev_mean = 0u;
+    s_settle_consec = 0u;
     s_trig_us = 0u;
     shot_cfg_default(&s_cfg);
     detect_shot_init(&s_det_fsm, NULL);
     memset(&s_cur, 0, sizeof s_cur);
     adc_engine_set_shot_owned(false);
+    strobe_live_set_shot_armed(false);
     gpio_put(PIN_SYSTEM_READY, 0);
     irq_pulse_clear();
 }
@@ -176,12 +203,16 @@ static bool beam_optically_active(void) {
     return beam_enabled() && beam_level() > 0u && beam_duty() > 0.0f;
 }
 
+bool shot_armed_live(void) {
+    return s_state != SHOT_IDLE && !s_test && s_shot_live;
+}
+
 bool shot_arm(bool on) {
     if (on) {
         if (s_state != SHOT_IDLE) return false;
-        // Dry-only Checkpoint 2 preconditions: rail up, no fault, beam enabled
-        // with nonzero carrier compare/duty (operator ensures demodulator/HPF
-        // settling), strobe not in live mode, camera idle, no bench capture owning ADC.
+        // Dry-only preconditions: rail up, no fault, beam enabled with nonzero
+        // carrier compare/duty, strobe NOT in live mode, dry gate provably zero,
+        // camera idle, no bench capture owning ADC, no bench detect SM.
         if (!power_rails_ready() || fault_current() != FAULT_NONE) return false;
         if (!beam_optically_active() || strobe_live_armed() || !strobe_dry_gate_ready() ||
             camera_busy() || camera_trigger_is_high()) return false;
@@ -218,7 +249,8 @@ bool shot_arm(bool on) {
             return false;
         }
 
-        s_test = false;
+        s_test      = false;
+        s_shot_live = false;
         gpio_put(PIN_SYSTEM_READY, pi_lines_allowed() ? 1 : 0);
         enter(SHOT_ARMED, 0u);
         return true;
@@ -230,12 +262,68 @@ bool shot_arm(bool on) {
         return true;
     }
     if (shot_busy()) return false;     // a shot in flight finishes first
+    const bool was_live = s_shot_live;
+    if (was_live) beam_enable(false);  // beam off BEFORE releasing live shot-arm hold
     detect_arm_shot(false, &s_det_fsm);
     adc_engine_set_shot_owned(false);
     adc_engine_set_mode(ADC_MODE_IDLE);
     if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
+    if (was_live) strobe_live_set_shot_armed(false);
+    s_shot_live = false;
     gpio_put(PIN_SYSTEM_READY, 0);
     enter(SHOT_IDLE, 0u);
+    return true;
+}
+
+bool shot_arm_live(void) {
+    if (s_state != SHOT_IDLE) return false;
+    if (!power_rails_ready() || fault_current() != FAULT_NONE) return false;
+    if (camera_busy() || camera_trigger_is_high()) return false;
+    if (adc_engine_bench_capture_active() || detect_armed()) return false;
+    if (beam_level() == 0u || !(beam_duty() > 0.0f)) return false;
+    if (strobe_live_shot_may_arm() != STROBE_OK) return false;
+
+    const hpf_mode_t prev_hpf = detect_hpf_mode();
+
+    // Inform strobe_live_service() before enabling beam/ARMED ADC so live
+    // hold supervision switches atomically to strobe_live_may_hold_shot().
+    strobe_live_set_shot_armed(true);
+    if (!beam_enable(true)) {
+        strobe_live_set_shot_armed(false);
+        return false;
+    }
+    // F8: Hold HPF in TRACK (NOT HOLD yet!), leave detector DISARMED, and keep
+    // PIN_SYSTEM_READY LOW while the newly lit beam & demodulator settle for
+    // SHOT_LIVE_SETTLE_US (50 ms) in non-blocking SHOT_SETTLING.
+    if (!detect_hpf_set(HPF_TRACK)) {
+        beam_enable(false);
+        strobe_live_set_shot_armed(false);
+        return false;
+    }
+
+    adc_engine_set_shot_owned(true);
+    adc_engine_set_mode(ADC_MODE_ARMED);
+    if (adc_engine_mode() != ADC_MODE_ARMED || !adc_ring_running()) {
+        adc_engine_set_shot_owned(false);
+        beam_enable(false);
+        adc_engine_set_mode(ADC_MODE_IDLE);
+        if (power_rails_ready()) detect_hpf_set(prev_hpf);
+        strobe_live_set_shot_armed(false);
+        gpio_put(PIN_SYSTEM_READY, 0);
+        return false;
+    }
+
+    const uint64_t now_us = time_us_64();
+    s_test               = false;
+    s_shot_live          = true;
+    s_live_burst_started = false;
+    s_settle_next_us     = now_us + SHOT_LIVE_SETTLE_MIN_US;
+    s_settle_deadline_us = now_us + SHOT_LIVE_SETTLE_MAX_US;
+    s_settle_have_prev   = false;
+    s_settle_prev_mean   = 0u;
+    s_settle_consec      = 0u;
+    gpio_put(PIN_SYSTEM_READY, 0);
+    enter(SHOT_SETTLING, 0u);
     return true;
 }
 
@@ -347,9 +435,10 @@ refused:
 // SHOT_CAM_WAIT: the trigger is high and the strobe engine (if asked for) holds
 // at its gate.
 static void step_cam_wait(void) {
+    // F2: Poll camera FIRST so an authoritative camera-decoded FIRE timestamp
+    // is ALWAYS handed to strobe_gated_note_fire() BEFORE strobe_gated_poll()
+    // inspects the strobe SM (never replacing real FIRE with poll time `now`).
     cam_run_state_t c = camera_poll(&s_cur.cam);
-    strobe_gated_t  g = STROBE_GATED_IDLE;
-    if (s_cur.req.strobe) g = strobe_gated_poll(&s_cur.strobe);
 
     switch (c) {
     case CAM_RUN_READY:
@@ -357,6 +446,15 @@ static void step_cam_wait(void) {
         // Both strobes seen: FIRE is given or due. FIRING's deadline is the latest
         // the trigger can still be up, plus the margin.
         uint32_t hz = s_cur.cam.plan.sys_hz;
+        if (s_cur.req.strobe && s_cur.strobe.live && hz > 0u) {
+            uint32_t fire_us = (uint32_t)cam_cycles_to_us(s_cur.cam.res.fire_cycles, hz);
+            if (!strobe_gated_note_fire(s_cur.cam.t_start_us + (uint64_t)fire_us)) {
+                stop_engines();
+                end_shot(SHOT_END_ABORTED);
+                return;
+            }
+            if (c == CAM_RUN_DONE) strobe_gated_note_cam_done();
+        }
         uint32_t end_cycles = cam_release_after_fire_cycles(&s_cur.cam.plan,
                                                             s_cur.cam.res.fire_cycles);
         uint32_t end_us = (uint32_t)cam_cycles_to_us(end_cycles, hz) + 1u;
@@ -391,12 +489,16 @@ static void step_cam_wait(void) {
         break;     // still WAITING
     }
 
-    // The strobe engine ended while the camera still waits: the rail, safe-off
-    // or a fault took it down. Nothing may continue.
+    strobe_gated_t g = STROBE_GATED_IDLE;
+    if (s_cur.req.strobe) g = strobe_gated_poll(&s_cur.strobe);
+
+    // The strobe engine ended while the camera still waits: the rail, safe-off,
+    // a fault, continuous live supervision loss, or a live ring abort took it down.
     if (s_cur.req.strobe && g == STROBE_GATED_FINISHED) {
         stop_engines();
         end_shot(s_cur.strobe.outcome == STROBE_RUN_ABORT_POWER ||
                  s_cur.strobe.outcome == STROBE_RUN_ABORT_FAULT ||
+                 (s_cur.strobe.live && s_cur.strobe.outcome == STROBE_RUN_NO_ADC) ||
                  fault_current() != FAULT_NONE ? SHOT_END_ABORTED : SHOT_END_ENGINE);
         if (s_cur.end == SHOT_END_ENGINE) fault_raise(FAULT_INTERNAL);
         return;
@@ -416,6 +518,12 @@ static void step_firing(void) {
         return;
     }
 
+    // F2: Inform live strobe engine of camera exposure END BEFORE polling
+    // strobe_gated_poll() so Phase B can NEVER launch after camera release!
+    if (c == CAM_RUN_DONE && s_cur.strobe.live) {
+        strobe_gated_note_cam_done();
+    }
+
     strobe_gated_t g = strobe_gated_poll(&s_cur.strobe);
 
     // The camera has finished its hold -- so it passed its FIRE long ago -- and
@@ -423,8 +531,12 @@ static void step_firing(void) {
     if (c == CAM_RUN_DONE && g == STROBE_GATED_HELD) { engine_fault(); return; }
 
     if (g == STROBE_GATED_FINISHED) {
+        if (!s_test && s_cur.strobe.live) {
+            strobe_gated_copy_peak_ma(s_cur.pulse_peak_ma);
+        }
         strobe_run_t o = s_cur.strobe.outcome;
-        if (o == STROBE_RUN_ABORT_POWER || o == STROBE_RUN_ABORT_FAULT) {
+        if (o == STROBE_RUN_ABORT_POWER || o == STROBE_RUN_ABORT_FAULT ||
+            (s_cur.strobe.live && (o == STROBE_RUN_NO_ADC || o == STROBE_RUN_GATE_CUT))) {
             stop_engines();
             end_shot(SHOT_END_ABORTED);
             return;
@@ -592,133 +704,225 @@ static bool plan_interval_consistent(const strobe_pattern_cfg_t *pcfg,
     return true;
 }
 
+// F1: Pre-enable gate evaluated INSIDE camera_start_for_deadline()'s IRQ-masked
+// bracket immediately before pio_sm_set_enabled(CAM_PIO, ..., true).
+static bool shot_live_pre_enable_ok(void *ctx) {
+    const uint32_t cam_timeout_us = *(const uint32_t *)ctx;
+    return strobe_gated_budget_ok_at_launch(cam_timeout_us);
+}
+
 static void step_analysing(void) {
-    if (!power_rails_ready() || fault_current() != FAULT_NONE || strobe_live_armed()) {
+    if (!power_rails_ready() || fault_current() != FAULT_NONE ||
+        (s_shot_live ? !strobe_live_armed() : strobe_live_armed())) {
+        if (s_shot_live) strobe_live_burst_abort();
         end_shot(SHOT_END_ABORTED);
         return;
     }
 
-    detect_shot_snap_t snap;
-    memset(&snap, 0, sizeof snap);
-    snap.ch5             = s_snap_ch5;
-    snap.ch7             = s_snap_ch7;
-    snap.len             = s_snap_ok ? s_cur.snap_meta.valid_samples : 0u;
-    snap.mic_len         = s_snap_ok ? s_cur.snap_meta.valid_samples : 0u;
-    snap.rate_hz         = s_cur.snap_meta.rate_hz;
-    snap.decim           = s_cur.snap_meta.decim;
-    snap.lapped          = s_cur.snap_meta.lapped;
-    snap.hw_err          = !s_snap_ok || s_cur.snap_meta.hw_err;
-    snap.conv_err        = s_cur.snap_meta.conv_err;
-    snap.t_snap_us       = s_cur.snap_meta.t_snap_us;
-    snap.t_newest_min_us = s_cur.snap_meta.t_newest_min_us;
-    snap.t_newest_max_us = s_cur.snap_meta.t_newest_max_us;
+    // D2(A) overlap: in live mode, ADC_MODE_BURST is already filling its 100-sample
+    // (200 us) baseline while refine + pattern planning run on the immutable BSS copy.
+    if (!s_plan_ready) {
+        detect_shot_snap_t snap;
+        memset(&snap, 0, sizeof snap);
+        snap.ch5             = s_snap_ch5;
+        snap.ch7             = s_snap_ch7;
+        snap.len             = s_snap_ok ? s_cur.snap_meta.valid_samples : 0u;
+        snap.mic_len         = s_snap_ok ? s_cur.snap_meta.valid_samples : 0u;
+        snap.rate_hz         = s_cur.snap_meta.rate_hz;
+        snap.decim           = s_cur.snap_meta.decim;
+        snap.lapped          = s_cur.snap_meta.lapped;
+        snap.hw_err          = !s_snap_ok || s_cur.snap_meta.hw_err;
+        snap.conv_err        = s_cur.snap_meta.conv_err;
+        snap.t_snap_us       = s_cur.snap_meta.t_snap_us;
+        snap.t_newest_min_us = s_cur.snap_meta.t_newest_min_us;
+        snap.t_newest_max_us = s_cur.snap_meta.t_newest_max_us;
 
-    // V130-F6 + V131-F3: Bind refinement to the feasible fall interval against
-    // the conservative [t_newest_min_us, t_newest_max_us] ch5 sample time range.
-    (void)detect_shot_refine_event(&snap, &s_cur.det_ev, detect_path_mm(), &s_cur.refined);
+        // V130-F6 + V131-F3: Bind refinement to the feasible fall interval against
+        // the conservative [t_newest_min_us, t_newest_max_us] ch5 sample time range.
+        (void)detect_shot_refine_event(&snap, &s_cur.det_ev, detect_path_mm(), &s_cur.refined);
 
-    s_cur.hand         = s_cfg.hand;
-    s_cur.pattern_mode = s_cfg.pattern_mode;
-    s_cur.lut_bin      = STROBE_LUT_NO_BIN;
-    s_cur.lut_flags    = STROBE_LUT_F_OK;
+        s_cur.hand         = s_cfg.hand;
+        s_cur.pattern_mode = s_cfg.pattern_mode;
+        s_cur.lut_bin      = STROBE_LUT_NO_BIN;
+        s_cur.lut_flags    = STROBE_LUT_F_OK;
 
-    uint32_t first_slot_offset_us = 0u;
-    bool plan_ok = false;
+        uint32_t first_slot_offset_us = 0u;
+        bool plan_ok = false;
 
-    if (s_cur.refined.speed_valid) {
-        // V130-N1: Single-stage dry WP3 rehearsal uses require_slot0 = false so
-        // raw CONTROLLER.json LUT bins (including non-9 us slot 0 and skipped
-        // slot 0) rehearse directly; WP5 two-stage live fast-start enforces D5/D8.
-        static strobe_pattern_cfg_t pcfg;
-        strobe_pattern_cfg_default(&pcfg, s_cfg.pattern_mode);
-        pcfg.hand = s_cfg.hand;
-        if (s_cfg.pattern_mode == STROBE_PAT_CUSTOM) {
-            pcfg.custom = s_cfg.custom;
-        }
-        static strobe_pattern_result_t pres;
-        if (strobe_build_pattern(&pcfg, s_cur.refined.speed_mps, &pres) == STROBE_PLAN_OK) {
-            uint8_t interval_bad_flags = STROBE_LUT_F_OK;
-            if (!pres.used_fallback &&
-                !plan_interval_consistent(&pcfg, &s_cur.refined, &pres, &interval_bad_flags)) {
-                // V141-N1: Preserve genuine table flags (if an attainable bin was
-                // missing/invalid, report its flags; if every attainable bin was valid
-                // and refusal was shape/timing uncertainty, keep pres.lut_flags = 0x00
-                // and flag interval_rejected instead of overloading STROBE_LUT_F_MISSING).
-                s_cur.lut_flags         = (interval_bad_flags != STROBE_LUT_F_OK)
-                                        ? interval_bad_flags : pres.lut_flags;
-                s_cur.interval_rejected = true;
-            } else {
-                s_cur.profile        = pres.profile;
-                s_cur.lut_bin        = (!pres.used_fallback && pres.lut_bin <= STROBE_LUT_BIN_MAX)
-                                     ? (uint8_t)pres.lut_bin : (uint8_t)STROBE_LUT_NO_BIN;
-                s_cur.lut_flags      = pres.lut_flags;
-                s_cur.used_fallback  = pres.used_fallback;
-                first_slot_offset_us = pres.first_slot_offset_us;
-                plan_ok              = true;
+        if (s_cur.refined.speed_valid) {
+            // Single-stage planning (N1: ordering overlaps refine + pattern
+            // planning with ADC_MODE_BURST's measured 200 us baseline startup,
+            // while profile encoding runs at arm time; worst-case ARM CPU time
+            // of refine/plan/encode is unmeasured pending Board 5 bench checks).
+            static strobe_pattern_cfg_t pcfg;
+            strobe_pattern_cfg_default(&pcfg, s_cfg.pattern_mode);
+            pcfg.hand = s_cfg.hand;
+            if (s_cfg.pattern_mode == STROBE_PAT_CUSTOM) {
+                pcfg.custom = s_cfg.custom;
             }
-        } else {
-            s_cur.lut_flags      = pres.lut_flags;
+            static strobe_pattern_result_t pres;
+            if (strobe_build_pattern(&pcfg, s_cur.refined.speed_mps, &pres) == STROBE_PLAN_OK) {
+                uint8_t interval_bad_flags = STROBE_LUT_F_OK;
+                if (!pres.used_fallback &&
+                    !plan_interval_consistent(&pcfg, &s_cur.refined, &pres, &interval_bad_flags)) {
+                    s_cur.lut_flags         = (interval_bad_flags != STROBE_LUT_F_OK)
+                                            ? interval_bad_flags : pres.lut_flags;
+                    s_cur.interval_rejected = true;
+                } else {
+                    s_cur.profile        = pres.profile;
+                    s_cur.lut_bin        = (!pres.used_fallback && pres.lut_bin <= STROBE_LUT_BIN_MAX)
+                                         ? (uint8_t)pres.lut_bin : (uint8_t)STROBE_LUT_NO_BIN;
+                    s_cur.lut_flags      = pres.lut_flags;
+                    s_cur.used_fallback  = pres.used_fallback;
+                    first_slot_offset_us = pres.first_slot_offset_us;
+                    plan_ok              = true;
+                }
+            } else {
+                s_cur.lut_flags = pres.lut_flags;
+            }
         }
+
+        if (!plan_ok) {
+            if (strobe_build_upstream(STROBE_UPSTREAM_DRIVER, STROBE_D8_PULSE0_US,
+                                      &s_cur.profile) != STROBE_BURST_OK) {
+                if (s_shot_live) strobe_live_burst_abort();
+                end_shot(SHOT_END_REFUSED);
+                return;
+            }
+            s_cur.used_fallback = true;
+            s_cur.lut_bin       = STROBE_LUT_NO_BIN;
+        }
+
+        s_plan_t_fall_ref_us = (s_cur.det_ev.t_last_fall_max_us >= s_cur.det_ev.t_last_fall_min_us &&
+                                s_cur.det_ev.t_last_fall_max_us > 0u)
+            ? (s_cur.det_ev.t_last_fall_min_us +
+               (s_cur.det_ev.t_last_fall_max_us - s_cur.det_ev.t_last_fall_min_us) / 2u)
+            : s_trig_us;
+        s_plan_has_deadline   = false;
+        s_plan_target_fire_us = 0u;
+        if (s_cur.refined.speed_valid && !s_cur.used_fallback) {
+            strobe_first_delay_t fd0 = strobe_compute_first_delay(
+                s_cur.refined.speed_mps, STROBE_EXIT_CENTER_MM, s_cfg.x_ref_mm,
+                STROBE_LUT_READINESS_US, STROBE_LUT_DELAY_US,
+                first_slot_offset_us, 0u);
+            if (fd0.valid) {
+                s_plan_has_deadline   = true;
+                s_plan_target_fire_us = s_plan_t_fall_ref_us + (uint64_t)fd0.first_delay_us;
+            }
+        }
+
+        s_cur.req.strobe         = true;
+        s_cur.cam_req.timeout_us = s_cfg.cam_timeout_us;
+        s_cur.cam_req.hold_us    = strobe_profile_duration_us(&s_cur.profile) + CAM_HOLD_MARGIN_US;
+        s_plan_ready             = true;
     }
 
-    // Owner decision (Checkpoint 2): when speed is invalid or pattern build fails,
-    // use the D4 upstream PiTrac driver fallback and report full DQ_* quality.
-    // V130-N2 + V141-N1: Preserve distinct failure flags (STROBE_LUT_F_CUSTOM_INVALID
-    // for bad CUSTOM, actual table flags for missing/invalid LUT entries, and
-    // interval_rejected with lut_flags == 0x00 for shape/timing uncertainty refusals).
-    if (!plan_ok) {
-        if (strobe_build_upstream(STROBE_UPSTREAM_DRIVER, STROBE_D8_PULSE0_US,
-                                  &s_cur.profile) != STROBE_BURST_OK) {
+    // F6: In live mode, bound total ADC_MODE_BURST / +5V_IN blackout <= 32,000 us:
+    //   1. Slow balls whose target_fire_us is far in the future dwell in ADC_MODE_IDLE
+    //      (keeping +5V_IN fresh!) until target_fire_us - STROBE_LIVE_IDLE_PRE_FIRE_US.
+    //   2. Once in BURST and RING_WAIT ready, clamp cam_timeout_us to the remaining
+    //      32 ms budget minus freeze_rel_us (refusing before emission if < CAM_TIMEOUT_MIN_US).
+    if (s_shot_live) {
+        strobe_watch_plan_t wp;
+        if (!strobe_live_watch_plan(s_cur.profile.t_rise_us, s_cur.profile.width_us,
+                                    s_cur.profile.gap_us, s_cur.profile.count,
+                                    strobe_profile_duration_us(&s_cur.profile),
+                                    STROBE_LIVE_WATCH_MAX_US, &wp)) {
+            if (s_live_burst_started) strobe_live_burst_abort();
+            s_live_burst_started = false;
             end_shot(SHOT_END_REFUSED);
             return;
         }
-        s_cur.used_fallback = true;
-        s_cur.lut_bin       = STROBE_LUT_NO_BIN;
+
+        const uint64_t now_a = time_us_64();
+        if (s_plan_has_deadline && s_plan_target_fire_us > now_a + STROBE_LIVE_IDLE_PRE_FIRE_US) {
+            const uint64_t rem_to_fire = s_plan_target_fire_us - now_a;
+            const uint32_t burst_rem   = s_live_burst_started ? strobe_live_burst_remaining_us() : 0u;
+            if (!s_live_burst_started ||
+                rem_to_fire + (uint64_t)wp.freeze_rel_us + (uint64_t)CAM_TIMEOUT_MIN_US > (uint64_t)burst_rem) {
+                if (s_live_burst_started) {
+                    strobe_live_burst_abort();
+                    s_live_burst_started = false;
+                }
+                if (past_deadline()) {
+                    end_shot(SHOT_END_ABORTED);
+                }
+                return; // dwell non-blockingly in ADC_MODE_IDLE (+5V_IN fresh!)
+            }
+        }
+
+        if (!s_live_burst_started) {
+            if (!strobe_live_burst_begin(&s_cur.strobe)) {
+                end_shot(SHOT_END_ABORTED);
+                return;
+            }
+            s_live_burst_started = true;
+            return;
+        }
+
+        strobe_ring_wait_t rw = strobe_live_ring_poll(&s_cur.strobe);
+        if (rw == STROBE_RING_WAIT) {
+            if (past_deadline()) {
+                strobe_live_burst_abort();
+                s_live_burst_started = false;
+                end_shot(SHOT_END_ABORTED);
+            }
+            return;
+        }
+        if (rw == STROBE_RING_FAIL) {
+            s_live_burst_started = false;
+            end_shot(SHOT_END_ABORTED);
+            return;
+        }
+
+        // Clamp live camera timeout strictly within remaining <= 32 ms BURST budget.
+        const uint32_t rem_burst = strobe_live_burst_remaining_us();
+        const uint32_t max_cam   = (rem_burst > wp.freeze_rel_us + 200u)
+                                 ? (rem_burst - wp.freeze_rel_us - 200u) : 0u;
+        if (max_cam < CAM_TIMEOUT_MIN_US) {
+            strobe_live_burst_abort();
+            s_live_burst_started = false;
+            s_cur.strobe.valid   = true;
+            s_cur.strobe.live    = true;
+            s_cur.strobe.outcome = STROBE_RUN_REFUSED;
+            s_cur.strobe.refusal = STROBE_REFUSE_ADC;
+            end_shot(SHOT_END_REFUSED);
+            return;
+        }
+        if (s_cur.cam_req.timeout_us > max_cam) {
+            s_cur.cam_req.timeout_us = max_cam;
+        }
     }
 
-    // V131-F6: Arm the dry gated strobe (DMA prefill + gate verification) BEFORE
-    // reading the trigger-boundary clock and computing remaining first_delay_us,
-    // so variable setup latency before camera_start() is subtracted honestly.
-    s_cur.req.strobe         = true;
-    s_cur.cam_req.timeout_us = s_cfg.cam_timeout_us;
-    s_cur.cam_req.hold_us    = strobe_profile_duration_us(&s_cur.profile) + CAM_HOLD_MARGIN_US;
-
-    if (!strobe_gated_arm_profile(&s_cur.profile,
-                                  s_cur.cam_req.timeout_us + CAM_ENGINE_MARGIN_US,
-                                  &s_cur.strobe)) {
+    // V131-F6: Arm the gated strobe (non-blocking direct FIFO push + pre-armed
+    // hardware burst stop) BEFORE reading the trigger-boundary clock.
+    const bool armed_ok = s_shot_live
+        ? strobe_gated_arm_profile_live(&s_cur.profile,
+                                        s_cur.cam_req.timeout_us,
+                                        &s_cur.strobe)
+        : strobe_gated_arm_profile(&s_cur.profile,
+                                   s_cur.cam_req.timeout_us + CAM_ENGINE_MARGIN_US,
+                                   &s_cur.strobe);
+    if (!armed_ok) {
         s_cur.gate = s_cur.strobe.gate;
         if (s_cur.gate == STROBE_GATE_OPENED) {
             fault_raise(FAULT_INTERNAL);
             end_shot(SHOT_END_ENGINE);
+        } else if (s_shot_live && s_cur.strobe.outcome == STROBE_RUN_NO_ADC) {
+            end_shot(SHOT_END_ABORTED);
         } else {
             end_shot(SHOT_END_REFUSED);
         }
         return;
     }
 
-    // V132-F4: Compute the absolute fire deadline anchored to the physical ball-
-    // exit reference instant (`t_fall_ref_us` = midpoint of the bounded fall
-    // interval [t_last_fall_min_us, t_last_fall_max_us], falling back to
-    // s_trig_us only when no fall interval was supplied) and carry it all the
-    // way into camera_start_for_deadline(), which performs all slow setup first
-    // and computes/loads D inside an IRQ-masked bracket right at PIO trigger rise.
-    bool     has_deadline   = false;
-    uint64_t target_fire_us = 0u;
-    const uint64_t t_fall_ref_us = (s_cur.det_ev.t_last_fall_max_us >= s_cur.det_ev.t_last_fall_min_us &&
-                                    s_cur.det_ev.t_last_fall_max_us > 0u)
-        ? (s_cur.det_ev.t_last_fall_min_us +
-           (s_cur.det_ev.t_last_fall_max_us - s_cur.det_ev.t_last_fall_min_us) / 2u)
-        : s_trig_us;
-
-    if (s_cur.refined.speed_valid && !s_cur.used_fallback) {
-        strobe_first_delay_t fd0 = strobe_compute_first_delay(
-            s_cur.refined.speed_mps, STROBE_EXIT_CENTER_MM, s_cfg.x_ref_mm,
-            STROBE_LUT_READINESS_US, STROBE_LUT_DELAY_US,
-            first_slot_offset_us, 0u);
-        if (fd0.valid) {
-            has_deadline   = true;
-            target_fire_us = t_fall_ref_us + (uint64_t)fd0.first_delay_us;
-        }
+    // F1: Validate capture budget right at actual camera trigger launch so a
+    // pre-camera pause (or already-expired hardware stop alarm) NEVER starts
+    // the camera with insufficient watch time remaining!
+    if (s_shot_live && !strobe_gated_budget_ok_at_launch(s_cur.cam_req.timeout_us)) {
+        s_cur.gate = strobe_gated_cancel(&s_cur.strobe);
+        end_shot(SHOT_END_ABORTED);
+        return;
     }
 
     uint32_t actual_delay_us = 0u;
@@ -727,25 +931,36 @@ static void step_analysing(void) {
     s_cur.plan_err  = CAM_PLAN_OK;
     s_cur.cam_start = camera_start_for_deadline(
         s_cur.cam_req.timeout_us, s_cur.cam_req.hold_us, clock_get_hz(clk_sys),
-        has_deadline, target_fire_us,
+        s_plan_has_deadline, s_plan_target_fire_us,
+        s_shot_live ? shot_live_pre_enable_ok : NULL,
+        s_shot_live ? (void *)&s_cur.cam_req.timeout_us : NULL,
         &s_cur.plan_err, &actual_delay_us, &actual_late, &t_trig_launch);
     if (s_cur.plan_err != CAM_PLAN_OK || s_cur.cam_start != CAM_START_OK) {
         s_cur.gate = strobe_gated_cancel(&s_cur.strobe);
         if (s_cur.gate == STROBE_GATE_OPENED) {
             fault_raise(FAULT_INTERNAL);
             end_shot(SHOT_END_ENGINE);
+        } else if (s_cur.cam_start == CAM_START_CAPTURE_EXPIRED) {
+            end_shot(SHOT_END_ABORTED);
         } else {
             end_shot(SHOT_END_REFUSED);
         }
         return;
     }
 
+    // F1: Re-check budget right after launch in case preemption delayed launch.
+    if (s_shot_live && !strobe_gated_budget_ok_at_launch(s_cur.cam_req.timeout_us)) {
+        stop_engines();
+        end_shot(SHOT_END_ABORTED);
+        return;
+    }
+
     s_cur.first_delay_us         = actual_delay_us;
     s_cur.cam_req.first_delay_us = actual_delay_us;
     s_cur.late                   = actual_late;
-    s_cur.analysis_us            = (t_trig_launch >= t_fall_ref_us &&
-                                    (t_trig_launch - t_fall_ref_us) <= UINT32_MAX)
-                                 ? (uint32_t)(t_trig_launch - t_fall_ref_us) : UINT32_MAX;
+    s_cur.analysis_us            = (t_trig_launch >= s_plan_t_fall_ref_us &&
+                                    (t_trig_launch - s_plan_t_fall_ref_us) <= UINT32_MAX)
+                                 ? (uint32_t)(t_trig_launch - s_plan_t_fall_ref_us) : UINT32_MAX;
 
     camera_poll(&s_cur.cam);
     enter(SHOT_CAM_WAIT, s_cur.cam_req.timeout_us + CAM_ENGINE_MARGIN_US);
@@ -770,10 +985,40 @@ static void step_triggered(void) {
     s_snap_ok = adc_armed_snapshot(need, s_snap_ch5, s_snap_ch7,
                                    DETECT_SHOT_SNAP_MAX_SAMPLES,
                                    &s_cur.snap_meta);
+    s_plan_ready = false;
 
-    // Snapshot complete: return ADC to IDLE (dry WP3); shot keeps exclusive ADC
-    // ownership until SHOT_IDLE so bench ADC commands cannot race a shot in flight.
-    adc_engine_set_mode(ADC_MODE_IDLE);
+    if (s_shot_live) {
+        if (!power_rails_ready() || fault_current() != FAULT_NONE || !strobe_live_armed()) {
+            adc_engine_ensure_idle_nb();
+            strobe_live_burst_abort();
+            s_live_burst_started = false;
+            end_shot(SHOT_END_ABORTED);
+            return;
+        }
+        // F6 + V152-F2: For slow balls (cmp_transit_us > 1500 us -> travel > ~3 ms),
+        // keep the healthy 4-channel ADC_MODE_ARMED ring running continuously during
+        // pre-fire dwell (identical {1,2,5,7} 125 ksps/ch layout -> +5V_IN ch1 stays
+        // FRESH with ZERO unprotected ch1 stop!) until target_fire_us - 800 us, when
+        // strobe_live_burst_begin() arms its <= 31,500 us pre-BURST recovery alarm.
+        // Fast balls switch to BURST immediately so refine() + plan() overlap the
+        // 200 us RING_WAIT (D2(A)).
+        if (s_cur.det_ev.cmp_transit_us > 1500u) {
+            s_live_burst_started = false;
+            enter(SHOT_ANALYSING, CAM_FIRST_DELAY_MAX_US + STROBE_LIVE_RING_TIMEOUT_US + 5000u);
+            return;
+        }
+        if (!strobe_live_burst_begin(&s_cur.strobe)) {
+            s_live_burst_started = false;
+            end_shot(SHOT_END_ABORTED);
+            return;
+        }
+        s_live_burst_started = true;
+        enter(SHOT_ANALYSING, CAM_FIRST_DELAY_MAX_US + STROBE_LIVE_RING_TIMEOUT_US + 5000u);
+        return;
+    }
+
+    // Dry WP3: return ADC to IDLE non-blockingly; shot keeps exclusive ADC ownership until SHOT_IDLE.
+    adc_engine_ensure_idle_nb();
     enter(SHOT_ANALYSING, 0u);
 }
 
@@ -788,18 +1033,116 @@ void shot_step(void) {
     case SHOT_IDLE:
         break;
 
+    case SHOT_SETTLING: {
+        // F7 + F8: Non-blocking monitored optical baseline settling in HPF_TRACK.
+        // Detector stays disarmed and PIN_SYSTEM_READY stays 0 until BOTH the
+        // minimum dwell (50 ms) AND SHOT_LIVE_SETTLE_REQ_CONSEC (3) consecutive
+        // 20 ms-spaced ch5 windows prove flat baseline stability (mean drift <= 16
+        // codes, peak-to-peak <= 64 codes), or cleanly disarms at 5.0 s max timeout.
+        gpio_put(PIN_SYSTEM_READY, 0);
+        const bool ok = s_shot_live &&
+                        power_rails_ready() && fault_current() == FAULT_NONE &&
+                        strobe_live_armed() && strobe_live_shot_hold_ok() &&
+                        !camera_busy() && !camera_trigger_is_high() &&
+                        beam_optically_active() &&
+                        detect_hpf_mode() == HPF_TRACK &&
+                        gpio_get_out_level(PIN_HPF_TOGGLE) == HPF_SEL_TRACK &&
+                        adc_engine_mode() == ADC_MODE_ARMED && adc_ring_running();
+        const uint64_t now_s = time_us_64();
+        if (!ok || now_s >= s_settle_deadline_us) {
+            beam_enable(false);
+            adc_engine_set_shot_owned(false);
+            adc_engine_ensure_idle_nb();
+            if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
+            strobe_live_set_shot_armed(false);
+            s_shot_live = false;
+            enter(SHOT_IDLE, 0u);
+            break;
+        }
+        if (now_s >= s_settle_next_us) {
+            s_settle_next_us = now_s + SHOT_LIVE_SETTLE_STEP_US;
+            adc_armed_snap_meta_t smeta;
+            const bool snap_ok = adc_armed_snapshot(SHOT_LIVE_SETTLE_WIN_SAMPLES,
+                                                    s_settle_ch5, NULL,
+                                                    SHOT_LIVE_SETTLE_WIN_SAMPLES,
+                                                    &smeta);
+            if (!snap_ok || smeta.valid_samples < SHOT_LIVE_SETTLE_WIN_SAMPLES ||
+                smeta.hw_err || smeta.conv_err || smeta.lapped) {
+                s_settle_have_prev = false;
+                s_settle_consec    = 0u;
+                break;
+            }
+            uint32_t sum = 0u;
+            uint16_t vmin = 4095u, vmax = 0u;
+            for (size_t i = 0u; i < SHOT_LIVE_SETTLE_WIN_SAMPLES; i++) {
+                uint16_t v = s_settle_ch5[i] & 0x0FFFu;
+                sum += v;
+                if (v < vmin) vmin = v;
+                if (v > vmax) vmax = v;
+            }
+            const uint32_t mean_v = sum / SHOT_LIVE_SETTLE_WIN_SAMPLES;
+            if ((uint32_t)(vmax - vmin) > SHOT_LIVE_SETTLE_MAX_P2P_CODES) {
+                s_settle_have_prev = false;
+                s_settle_consec    = 0u;
+                break;
+            }
+            if (!s_settle_have_prev) {
+                s_settle_prev_mean = mean_v;
+                s_settle_have_prev = true;
+                s_settle_consec    = 0u;
+                break;
+            }
+            const uint32_t drift = (mean_v >= s_settle_prev_mean)
+                                 ? (mean_v - s_settle_prev_mean)
+                                 : (s_settle_prev_mean - mean_v);
+            s_settle_prev_mean = mean_v;
+            if (drift <= SHOT_LIVE_SETTLE_MAX_DRIFT_CODES) {
+                s_settle_consec++;
+            } else {
+                s_settle_consec = 0u;
+            }
+            if (s_settle_consec >= SHOT_LIVE_SETTLE_REQ_CONSEC) {
+                detect_shot_cfg_t dcfg = {
+                    .min_transit_us = s_cfg.min_transit_us,
+                    .quiet_us       = s_cfg.quiet_us,
+                };
+                detect_shot_init(&s_det_fsm, &dcfg);
+                if (!detect_hpf_set(HPF_HOLD) || !detect_arm_shot(true, &s_det_fsm)) {
+                    beam_enable(false);
+                    detect_arm_shot(false, &s_det_fsm);
+                    adc_engine_set_shot_owned(false);
+                    adc_engine_ensure_idle_nb();
+                    if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
+                    strobe_live_set_shot_armed(false);
+                    s_shot_live = false;
+                    enter(SHOT_IDLE, 0u);
+                    break;
+                }
+                gpio_put(PIN_SYSTEM_READY, pi_lines_allowed() ? 1 : 0);
+                enter(SHOT_ARMED, 0u);
+            }
+        }
+        break;
+    }
+
     case SHOT_ARMED: {
-        // V131-F5 + V132-F1 + V133-F1: Beam off, zero carrier duty/compare, HPF
-        // leaving HOLD, manually asserted camera trigger, or nonzero/unsettled
-        // strobe gate immediately disarms and drops READY.
-        if (!power_rails_ready() || fault_current() != FAULT_NONE || strobe_live_armed() ||
-            !strobe_dry_gate_ready() || camera_busy() || camera_trigger_is_high() ||
+        // V131-F5 + V132-F1 + V133-F1 + WP5: Beam off, zero carrier duty/compare,
+        // HPF leaving HOLD, manually asserted camera trigger, or strobe dry/live
+        // hold condition loss immediately disarms and drops READY.
+        const bool strobe_ok = s_shot_live
+                             ? (strobe_live_armed() && strobe_live_shot_hold_ok())
+                             : (!strobe_live_armed() && strobe_dry_gate_ready());
+        if (!power_rails_ready() || fault_current() != FAULT_NONE || !strobe_ok ||
+            camera_busy() || camera_trigger_is_high() ||
             !beam_optically_active() || detect_hpf_mode() != HPF_HOLD ||
             gpio_get_out_level(PIN_HPF_TOGGLE) != HPF_SEL_HOLD) {
+            if (s_shot_live) beam_enable(false);
             detect_arm_shot(false, &s_det_fsm);
             adc_engine_set_shot_owned(false);
-            adc_engine_set_mode(ADC_MODE_IDLE);
+            adc_engine_ensure_idle_nb();
             if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
+            if (s_shot_live) strobe_live_set_shot_armed(false);
+            s_shot_live = false;
             gpio_put(PIN_SYSTEM_READY, 0);
             enter(SHOT_IDLE, 0u);
             break;
@@ -816,7 +1159,7 @@ void shot_step(void) {
             gpio_put(PIN_SYSTEM_READY, 0);
             enter(SHOT_TRIGGERED, 0u);
             step_triggered();
-            step_analysing();
+            if (s_state == SHOT_ANALYSING) step_analysing();
         }
         break;
     }
@@ -844,7 +1187,13 @@ void shot_step(void) {
         s_last = s_cur;
         s_have_last = true;
         if (!s_test) {
+            if (s_shot_live) {
+                strobe_live_set_shot_armed(false);
+                s_shot_live = false;
+            }
+            s_live_burst_started = false;
             adc_engine_set_shot_owned(false);
+            adc_engine_ensure_idle_nb();
             if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
             irq_pulse_start();
         }
@@ -856,6 +1205,7 @@ void shot_step(void) {
     case SHOT_ABORT:
     default:
         stop_engines();
+        if (s_shot_live) strobe_live_burst_abort();
         end_shot(SHOT_END_ABORTED);
         break;
     }

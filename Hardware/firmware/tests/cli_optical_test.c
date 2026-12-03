@@ -37,6 +37,7 @@
 #include "cam_handshake.pio.h"
 #include "strobe_burst.pio.h"
 #include "strobe_gate.pio.h"
+#include "strobe_tail.pio.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -175,10 +176,14 @@ const pio_program_t strobe_burst_program = {
 const pio_program_t strobe_gate_program = {
     strobe_gate_program_instructions, (uint8_t)count_of(strobe_gate_program_instructions), -1
 };
+const pio_program_t strobe_tail_program = {
+    strobe_tail_program_instructions, (uint8_t)count_of(strobe_tail_program_instructions), -1
+};
 const pio_program_t cam_handshake_program = {
     cam_handshake_program_instructions, (uint8_t)count_of(cam_handshake_program_instructions), -1
 };
 void strobe_burst_program_init(PIO p, uint sm, uint off, uint pin) { (void)p; (void)sm; (void)off; (void)pin; }
+void strobe_tail_configure_sm(PIO p, uint sm, uint out_pin, uint cam_trig_pin) { (void)p; (void)sm; (void)out_pin; (void)cam_trig_pin; }
 void cam_handshake_program_init(PIO p, uint sm, uint off, uint t, uint s0, uint s1) {
     (void)p; (void)sm; (void)off; (void)t; (void)s0; (void)s1;
 }
@@ -216,6 +221,9 @@ uint32_t pio_sm_get(PIO p, uint sm) {
 void pio_sm_put(PIO p, uint sm, uint32_t v) { (void)p; (void)sm; (void)v; }
 bool pio_interrupt_get(PIO p, uint i) { return (g_pio_irq[blk(p)] & (1u << i)) != 0u; }
 void pio_interrupt_clear(PIO p, uint i) { g_pio_irq[blk(p)] &= ~(1u << i); }
+void pio_set_irq0_source_enabled(PIO p, uint s, bool en) { (void)p; (void)s; (void)en; }
+void irq_set_exclusive_handler(uint num, irq_handler_t h) { (void)num; (void)h; }
+void irq_set_enabled(uint num, bool en) { (void)num; (void)en; }
 
 // DMA stand-in
 int dma_claim_unused_channel(bool req) { (void)req; return 3; }
@@ -260,8 +268,40 @@ int64_t absolute_time_diff_us(absolute_time_t from, absolute_time_t to) { return
 typedef struct { uint32_t ctrl; } mock_wd_t;
 static mock_wd_t g_wd;
 mock_wd_t *mock_watchdog_hw = &g_wd;
-size_t adc_ring_written(void) { return 0u; }
-bool adc_ring_snapshot(adc_ring_snap_t *s) { (void)s; return false; }
+size_t adc_ring_written(void) { return 200u; }
+bool adc_ring_snapshot(adc_ring_snap_t *s) {
+    if (!s) return false;
+    memset(s, 0, sizeof(*s));
+    s->w = 200u; s->total_samples = 200u; s->t_us = g_now_us; s->gen = 1u;
+    return true;
+}
+bool adc_ring_arm_burst_stop(uint64_t stop_at_us) { (void)stop_at_us; return true; }
+bool adc_ring_arm_pre_burst_stop(uint64_t stop_at_us) { (void)stop_at_us; return true; }
+bool adc_ring_bind_burst_stop_gen(void) { return true; }
+void adc_ring_cancel_burst_stop(void) {}
+void adc_ring_release_frozen_burst(void) {}
+adc_supply_health_t adc_ring_supply_health(void) { return ADC_SUPPLY_HEALTHY; }
+bool adc_ring_supply_healthy(void) { return true; }
+bool adc_ring_dma_is_unsafe(void) { return false; }
+bool adc_ring_on_idle_handoff(void) { return false; }
+bool adc_ring_burst_stopped(adc_ring_snap_t *s) { (void)s; return false; }
+adc_retarget_t adc_ring_retarget_burst_stop(uint32_t g, uint64_t t) { (void)g; (void)t; return ADC_RETARGET_ARMED; }
+bool adc_ring_burst_stop_armed_for(uint32_t g) { (void)g; return true; }
+bool adc_engine_start_burst_nb(void) { return true; }
+bool adc_ring_request_en_snap(void) { return true; }
+bool adc_ring_en_snap_ready(adc_ring_snap_t *s) { (void)s; return true; }
+uint32_t adc_ring_generation(void) { return 1u; }
+void adc_ring_nb_stop_begin(void) {}
+adc_nb_stop_t adc_ring_nb_stop_poll(void) { return ADC_NB_STOP_DONE; }
+bool adc_ring_nb_stop_pending(void) { return false; }
+void adc_engine_ensure_idle_nb(void) { adc_engine_set_mode(ADC_MODE_IDLE); }
+void adc_engine_service(void) {}
+void dma_stop_nb_begin(unsigned ch) { (void)ch; }
+bool dma_stop_nb_poll(unsigned ch, dma_stop_t *o) { (void)ch; if (o) { o->completed = true; o->read_error = false; o->write_error = false; } return true; }
+size_t adc_ring_nb_copy(unsigned c, uint64_t t, uint16_t *d, size_t n, bool *o, uint64_t *s, size_t *w) {
+    (void)c; (void)t; (void)d; (void)n; if (o) *o = false; if (s) *s = 0u; if (w) *w = 0u; return 0u;
+}
+uint64_t adc_ring_total_samples(void) { return 200u; }
 uint32_t adc_cycles_per_sample(void) { return 300u; }
 uint16_t detect_threshold_level(void) { return (uint16_t)(g_thresh_duty * 1024.0f); }
 bool detect_comparator(void) { return false; }
@@ -348,10 +388,11 @@ void detect_threshold_set_vref(float v) { g_thresh_vref = v; g_thresh_writes++; 
 float detect_threshold_duty(void) { return g_thresh_duty; }
 float detect_threshold_volts(void) { return g_thresh_duty * g_thresh_vref; }
 float detect_threshold_vref(void) { return g_thresh_vref; }
-void detect_threshold_sweep(threshold_sweep_t *out, float lo, float hi, uint16_t steps) {
+bool detect_threshold_sweep(threshold_sweep_t *out, float lo, float hi, uint16_t steps) {
     (void)lo; (void)hi; (void)steps;
     g_thresh_sweeps++;
     if (out) memset(out, 0, sizeof *out);
+    return true;
 }
 
 static double cyc_us(uint32_t cyc, uint32_t sys_hz) {
@@ -646,6 +687,93 @@ static bool v133_f1_cli_gpio10_excluded_while_armed(void) {
     return true;
 }
 
+// WP5: Real production CLI live dispatch allowlist (`allowed_while_live` +
+// `allowed_while_shot_busy` copied verbatim from src/cli.c) + `cmd_shot` (F1/F3):
+//   - With live ON and proven gate: `shot arm live` is admitted by production
+//     live dispatch and enters SHOT_SETTLING!
+//   - Plain dry `shot arm`, `shot cfg <mut>`, `beam on`, `detect arm`, `cam shot`
+//     are REFUSED by production live dispatch while live is active!
+//   - Safe read-only/disarm forms (`shot`, `shot disarm`, `shot last`, `shot cfg`)
+//     are admitted while live!
+//   - While `shot_busy()`, `help` is blocked (`allowed_while_shot_busy == false`)
+//     so 11 KB UART output cannot stall live readback, while emergency stops stay open!
+static bool wp5_cli_shot_arm_dry_vs_live(void) {
+    boot_all();
+    run_cli("beam on");
+    run_cli("beam duty 10");
+
+    // `shot arm live` refused when strobe live is OFF!
+    run_cli("shot arm live");
+    CHECK(strstr(g_out, "REFUSED") != NULL && shot_state() == SHOT_IDLE && !shot_armed_live());
+
+    // Bogus arg arms nothing!
+    run_cli("shot arm bogus");
+    CHECK(strstr(g_out, "NOTHING ARMED") != NULL && shot_state() == SHOT_IDLE);
+
+    // `shot arm` (dry) succeeds and reports dry; `shot` shows dry.
+    run_cli("shot arm");
+    CHECK(shot_state() == SHOT_ARMED && !shot_armed_live());
+    run_cli("shot");
+    CHECK(strstr(g_out, "(dry)") != NULL);
+    run_cli("shot disarm");
+    CHECK(shot_state() == SHOT_IDLE);
+
+    // Arm strobe live (beam off first) and check production `allowed_while_live()`!
+    run_cli("beam off");
+    CHECK(strobe_live_arm() == STROBE_OK);
+    CHECK(strobe_live_armed());
+
+    // F1: Production dispatch allowlist admits ONLY safe `shot` forms!
+    {
+        char *a_live[]   = { "shot", "arm", "live" };
+        char *a_dry[]    = { "shot", "arm" };
+        char *a_bogus[]  = { "shot", "arm", "bogus" };
+        char *a_stat[]   = { "shot" };
+        char *a_disarm[] = { "shot", "disarm" };
+        char *a_last[]   = { "shot", "last" };
+        char *a_cfg_ro[] = { "shot", "cfg" };
+        char *a_cfg_wr[] = { "shot", "cfg", "hand", "lh" };
+        char *a_beam[]   = { "beam", "on" };
+        char *a_det[]    = { "detect", "arm" };
+        char *a_cam[]    = { "cam", "shot" };
+        CHECK(allowed_while_live(3, a_live));
+        CHECK(!allowed_while_live(2, a_dry));
+        CHECK(!allowed_while_live(3, a_bogus));
+        CHECK(allowed_while_live(1, a_stat));
+        CHECK(allowed_while_live(2, a_disarm));
+        CHECK(allowed_while_live(2, a_last));
+        CHECK(allowed_while_live(2, a_cfg_ro));
+        CHECK(!allowed_while_live(4, a_cfg_wr));
+        CHECK(!allowed_while_live(2, a_beam));
+        CHECK(!allowed_while_live(2, a_det));
+        CHECK(!allowed_while_live(2, a_cam));
+    }
+
+    // F3: While shot_busy(), `help` is blocked while emergency stops stay open!
+    {
+        char *a_help[]  = { "help" };
+        char *a_stat[]  = { "stat" };
+        char *a_off[]   = { "off" };
+        char *a_foff[]  = { "forceoff" };
+        char *a_soff[]  = { "strobe", "off" };
+        char *a_sloff[] = { "strobe", "live", "off" };
+        CHECK(!allowed_while_shot_busy(1, a_help));
+        CHECK(!allowed_while_shot_busy(1, a_stat));
+        CHECK(allowed_while_shot_busy(1, a_off));
+        CHECK(allowed_while_shot_busy(1, a_foff));
+        CHECK(allowed_while_shot_busy(2, a_soff));
+        CHECK(allowed_while_shot_busy(3, a_sloff));
+    }
+
+    // Dry `shot arm` MUST refuse while live; unproven gate 0 refuses `shot arm live`!
+    run_cli("shot arm");
+    CHECK(strstr(g_out, "REFUSED") != NULL && shot_state() == SHOT_IDLE);
+    run_cli("shot arm live");
+    CHECK(strstr(g_out, "REFUSED") != NULL && shot_state() == SHOT_IDLE);
+    strobe_live_disarm();
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -653,6 +781,7 @@ int main(int argc, char **argv) {
         TEST(v132_n1_shot_cfg_refused_while_armed),
         TEST(v132_n2_n4_cam_profile_text_and_strobe_prof_lut),
         TEST(v133_f1_cli_gpio10_excluded_while_armed),
+        TEST(wp5_cli_shot_arm_dry_vs_live),
 #undef TEST
     };
     if (argc == 2) {

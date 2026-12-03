@@ -85,6 +85,7 @@ const char *camera_start_text(cam_start_t s) {
         case CAM_START_TRIGGER_HIGH: return "D_Cam_Trigger (GPIO10) is already high -- 'gpio 10 0' first";
         case CAM_START_STROBES_HIGH: return "a Cam_Strobe input (GPIO8/9) reads HIGH before the trigger: a camera already exposing, or a wiring fault -- the handshake would complete at once";
         case CAM_START_DELAY_EXCEEDS_TIMEOUT: return "requested first_delay_us exceeds cam_timeout_us or CAM_FIRST_DELAY_MAX_US";
+        case CAM_START_CAPTURE_EXPIRED: return "live ADC0 capture window expired before camera SM enable";
     }
     return "?";
 }
@@ -147,6 +148,8 @@ cam_start_t camera_start(const cam_plan_t *p) {
 cam_start_t camera_start_for_deadline(uint32_t timeout_us, uint32_t hold_us,
                                       uint32_t sys_hz,
                                       bool has_deadline, uint64_t target_fire_us,
+                                      cam_pre_enable_fn_t pre_enable_ok,
+                                      void *pre_enable_ctx,
                                       cam_plan_err_t *out_plan_err,
                                       uint32_t *out_actual_delay_us,
                                       bool *out_late,
@@ -242,6 +245,16 @@ cam_start_t camera_start_for_deadline(uint32_t timeout_us, uint32_t hold_us,
     pio_sm_put(CAM_PIO, CAM_SM, plan.t);
     pio_sm_put(CAM_PIO, CAM_SM, plan.h);
     s_run.plan = plan;
+    // F1: Final capture-budget gate INSIDE the IRQ-masked bracket immediately
+    // before enabling CAM_PIO SM so an expired/stopped ADC capture NEVER
+    // enables the camera SM or issues an unmonitored live FIRE!
+    if (pre_enable_ok && !pre_enable_ok(pre_enable_ctx)) {
+        restore_interrupts(irq);
+        engine_reset();
+        s_run.valid = false;
+        s_run.state = CAM_RUN_NONE;
+        return CAM_START_CAPTURE_EXPIRED;
+    }
     s_active   = true;
     pio_sm_set_enabled(CAM_PIO, CAM_SM, true);    // pull, mov, pull, set pins 1 (4 cycles)
     const uint64_t t_after = time_us_64();
@@ -337,6 +350,19 @@ bool camera_busy(void) { return s_active; }
 
 bool camera_trigger_is_high(void) {
     return gpio_get(PIN_CAM_TRIGGER) || gpio_get_out_level(PIN_CAM_TRIGGER);
+}
+
+bool camera_exposure_ended_now(void) {
+    if (!s_active) return true;
+    if (s_run.state == CAM_RUN_DONE || s_run.state == CAM_RUN_TIMEOUT ||
+        s_run.state == CAM_RUN_ABORTED || s_run.state == CAM_RUN_BAD_WORD ||
+        s_run.state == CAM_RUN_NO_REPORT) {
+        return true;
+    }
+    // Live hardware RX FIFO check: if READY was already consumed (words >= 1)
+    // and the END word is already queued in CAM_PIO RX FIFO, exposure has ended!
+    if (s_run.words >= 1u && !pio_sm_is_rx_fifo_empty(CAM_PIO, CAM_SM)) return true;
+    return false;
 }
 
 const cam_run_t *camera_last(void) { return &s_run; }

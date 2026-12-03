@@ -41,6 +41,8 @@ struct pio_sim {
     // Configuration (as pio_sm_config would set it).
     unsigned wrap_bottom, wrap_top;
     unsigned set_base, set_count;
+    unsigned sideset_base, sideset_count;
+    bool     sideset_opt;
     unsigned out_base, out_count;
     unsigned in_base, in_count;          // in_count 1..32 (RP2350 IN_COUNT)
     unsigned jmp_pin;
@@ -67,6 +69,7 @@ struct pio_sim {
     // Pins.
     uint32_t out_level;   // what this SM drives (SET/OUT/MOV pins)
     uint32_t out_dir;     // pindirs
+    uint32_t input_sync_bypass; // RP2350 INPUT_SYNC_BYPASS bitmask (1 = bypass 2-flop sync)
     uint32_t sync[PIO_SIM_SYNC_CYCLES + 1];   // input pipeline
     pio_sim_pins_fn pins;
     void    *pins_ctx;

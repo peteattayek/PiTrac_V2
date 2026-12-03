@@ -93,15 +93,16 @@ static bool validator_limits(void) {
     p.count = 1u; p.width_us[0] = 1000u;
     CHECK(nearf(strobe_profile_charge_mc(&p), (float)(137.0 * 9.0 / 1000.0)));
 
-    // Span boundary: 40 ms passes dry 150 ms, MUST fail live 30 ms until WP5 review!
+    // D3 (WP5): 40 ms passes BOTH dry 150 ms and live D3 150 ms; > 150 ms fails BOTH!
     memset(&p, 0, sizeof p);
     p.count = 2u; p.width_us[0] = 10u; p.width_us[1] = 10u; p.gap_us[0] = 40000u;
     CHECK(strobe_validate_profile(&p, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_OK);
-    CHECK(strobe_validate_live_profile(&p, STROBE_SW_MAX_US) == STROBE_BURST_SPAN);
+    CHECK(strobe_validate_live_profile(&p, STROBE_SW_MAX_US) == STROBE_BURST_OK);
 
-    // Over 150 ms fails even dry profile validation.
+    // Over 150 ms fails both dry and live profile validation.
     p.gap_us[0] = 150000u;
     CHECK(strobe_validate_profile(&p, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_SPAN);
+    CHECK(strobe_validate_live_profile(&p, STROBE_SW_MAX_US) == STROBE_BURST_SPAN);
     return true;
 }
 
@@ -219,12 +220,12 @@ static bool lut_all_134_present_bins(void) {
     CHECK(r9.used_fallback && r9.first_slot_offset_us == 0u);
     CHECK(r9.lut_bin == STROBE_LUT_NO_BIN && r9.lut_attempted_bin == 9u);
 
-    // Check bin 4 (71.1 ms span) passes dry 150 ms and is refused by live 30 ms.
+    // Check bin 4 (71.1 ms span) passes both dry and D3 live 150 ms validation (WP5).
     strobe_pattern_result_t r4;
     CHECK(strobe_build_pattern(&cfg, 4.0f, &r4) == STROBE_PLAN_OK);
     CHECK(!r4.used_fallback && r4.profile.count == 7u);
     CHECK(r4.profile.span_us > 70000u && r4.profile.span_us < 72000u);
-    CHECK(strobe_validate_live_profile(&r4.profile, STROBE_SW_MAX_US) == STROBE_BURST_SPAN);
+    CHECK(strobe_validate_live_profile(&r4.profile, STROBE_SW_MAX_US) == STROBE_BURST_OK);
     return true;
 }
 
@@ -282,7 +283,7 @@ static bool pattern_modes_all_five(void) {
     CHECK(res.profile.count == 6u);
     CHECK(res.profile.t_rise_us[5] == 145000u && res.profile.span_us == 145009u);
     CHECK(strobe_validate_profile(&res.profile, STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US) == STROBE_BURST_OK);
-    CHECK(strobe_validate_live_profile(&res.profile, STROBE_SW_MAX_US) == STROBE_BURST_SPAN);
+    CHECK(strobe_validate_live_profile(&res.profile, STROBE_SW_MAX_US) == STROBE_BURST_OK);
 
     // 4. CUSTOM: valid arbitrary pattern accepted; invalid width-0 rejected.
     strobe_pattern_cfg_default(&cfg, STROBE_PAT_CUSTOM);

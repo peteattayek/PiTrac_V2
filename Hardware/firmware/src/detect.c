@@ -748,7 +748,9 @@ static void sample_baseline(uint32_t window_ms, float *out_mean, float *out_drif
     uint32_t t0 = to_ms_since_boot(get_absolute_time());
     while (to_ms_since_boot(get_absolute_time()) - t0 < window_ms) {
         pitrac_yield_ms(50);
-        if (!adc_ring_avg(ADC_CH_DETECT, 256, &code)) continue;
+        if (!adc_ring_avg(ADC_CH_DETECT, 256, &code)) {
+            *out_mean = 0.0f; *out_drift = -1.0f; return;
+        }
         float v = adc_code_to_volts(code);
         if (v < lo) lo = v;
         if (v > hi) hi = v;
@@ -831,24 +833,27 @@ void detect_hpf_test(hpf_test_t *out, uint32_t window_ms) {
 // Threshold / comparator cross-calibration.
 // ---------------------------------------------------------------------------
 
-void detect_threshold_sweep(threshold_sweep_t *out, float lo, float hi, uint16_t steps) {
-    if (!out || steps == 0) return;
+bool detect_threshold_sweep(threshold_sweep_t *out, float lo, float hi, uint16_t steps) {
+    if (!out || steps == 0) return false;
     uint16_t restore = s_thr_level;
 
-    out->found = false;
+    *out = (threshold_sweep_t){0};
     out->steps = steps;
-    out->adc5_span_v = 0.0f;
 
     float adc_lo = 1e9f, adc_hi = -1e9f;
     bool  prev_high = false;
     bool  first = true;
+    bool  adc_ok = true;
 
     for (uint16_t i = 0; i <= steps; i++) {
         float duty = lo + (hi - lo) * ((float)i / (float)steps);
         detect_threshold_set_duty(duty);          // includes DAC_SETTLE_MS
 
         uint16_t code = 0;
-        adc_ring_avg(ADC_CH_DETECT, 256, &code);
+        if (!adc_ring_avg(ADC_CH_DETECT, 256, &code)) {
+            adc_ok = false;
+            break;
+        }
         float v = adc_code_to_volts(code);
         if (v < adc_lo) adc_lo = v;
         if (v > adc_hi) adc_hi = v;
@@ -872,14 +877,25 @@ void detect_threshold_sweep(threshold_sweep_t *out, float lo, float hi, uint16_t
         first = false;
     }
 
-    // ADC5 movement across the whole sweep. With no target and a steady beam the
-    // only thing changing is the threshold, so anything here is GPIO44 crosstalk
-    // into the detect node -- the 146.5 kHz DAC carrier is only 42 kHz from the
-    // 104.17 kHz optical carrier. Two RC poles predict ~120 dB of rejection, so
-    // the expected answer is "nothing"; the point is to have measured it.
-    out->adc5_span_v = adc_hi - adc_lo;
+    if (!adc_ok) {
+        out->found          = false;
+        out->adc_err        = true;
+        out->flip_duty      = 0.0f;
+        out->flip_volts     = 0.0f;
+        out->adc5_at_flip   = 0u;
+        out->adc5_at_flip_v = 0.0f;
+        out->adc5_span_v    = 0.0f;
+    } else {
+        // ADC5 movement across the whole sweep. With no target and a steady beam the
+        // only thing changing is the threshold, so anything here is GPIO44 crosstalk
+        // into the detect node -- the 146.5 kHz DAC carrier is only 42 kHz from the
+        // 104.17 kHz optical carrier. Two RC poles predict ~120 dB of rejection, so
+        // the expected answer is "nothing"; the point is to have measured it.
+        out->adc5_span_v = adc_hi - adc_lo;
+    }
 
     pwm_set_chan_level(s_slice_thr, s_chan_thr, restore);
     s_thr_level = restore;
     pitrac_yield_ms(DAC_SETTLE_MS);
+    return adc_ok;
 }

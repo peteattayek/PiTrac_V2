@@ -1,8 +1,84 @@
 # The detected-shot path: plan
 
-Written 2026-11-20. **Checkpoint 2 (`1.46`, Round 17, 2026-12-01, branch
-`feature/fw-shot-path`, DRY ONLY) PASSED independent offline confirm review
-(`0` blocking, `0` non-blocking; [PASS report](captures/review_2026-11-30_v1.46/INDEPENDENT_REVIEW_v1.46.md);
+Written 2026-11-20. **Checkpoint 3 (`1.63`, Round 17, 2026-12-03, branch
+`feature/fw-shot-path`, `WP5` live detected shot) PASSED the full independent
+offline confirm review (`0` blocking, 1 minor reporting-label note `V163-N1`;
+[PASS report](captures/review_2026-12-02_v1.63/INDEPENDENT_REVIEW_v1.63.md);
+[review brief](captures/review_2026-12-02_v1.63/REVIEW_BRIEF_v1.63.md); NOT
+flashed, zero hardware acceptance yet; closes both blocking findings
+`V162-F1`–`F2` and `V162-N1`–`N2` from NOT PASSED `1.62`,
+[1.62 report](captures/review_2026-12-02_v1.62/INDEPENDENT_REVIEW_v1.62.md),
+and prior NOT PASSED `1.47`–`1.61`):**
+wires unconditionally $O(N)$-bounded single-pass integer waveform judgement
+(`strobe_live_measure_window` uniform loop + exact $O(N + 128)$ 2-pass 6-bit radix
+`median_code()` + exact integer mean/baseline accumulation, zero $O(N^2)$ loops, zero
+per-sample float/soft-double calls) + contiguous 11-instruction 4-sample 32-bit
+`adc_ring_nb_copy()` (proving complete unconditional Cortex-M33 @ 150 MHz execution
+`<= 3,464 us` across EVERY accepted `STROBE_VERDICT_OK` waveform including 3×100-sample
+strictly descending plateaus + 3,696 isolated 11.0 A spikes, strictly inside both bin 4's
+`3,839 us` and canonical 9 µs putter's `5,031 us` Phase B launch budgets) + `shot_busy()`-confined
+non-blocking unprimed (`ADC_5VIN_NOT_SAMPLED` with `<= 16 us` live-motion & `active_ring_newest_of()`
+error-bit checks, zero 1,048 us spin under any `shot_busy()` condition) and 1-word primed fast path
+in `adc_5vin_read()` (keeping `!shot_busy()` / `PS_STANDBY` 5.05 V latch admission strictly on the
+full 524-word post-request read and preserving `src/power_fsm.c` unchanged), unified
+`ADC_SUPPLY_NEEDS_CONFIRM` parked-confirmation entry in `gated_live_analyse()`,
+non-blocking live readback FSM (zero transitive `dma_stop_safely()`,
+unbounded `READY`, `adc_quiesce_sync()`, or blocking waits from `shot_step()`),
+deferred USB CDC `[pi]` echo (with suppressed-count reporting `V158-N1`) &
+`stdio_flush()` in `src/pi_link.c`, synchronous `strobe_safe_off()` BEFORE any
+USB acknowledgement in `cmd_off()`/`cmd_forceoff()`, and non-blocking busy Pi
+power-rule refusal in `src/cli.c` while `shot_busy()` so every decoded Pi
+emergency stop (`strobe off`, `strobe live off`, `off`, `forceoff confirm`)
+parks optical output immediately with zero prior USB writes and zero post-request
+GPIO25 edges even under 35 ms+ USB back-pressure, monitored `ch5` baseline
+stability qualification in `SHOT_SETTLING` (`HPF_TRACK` before `HPF_HOLD`), D3
+150 ms live span / full 30 ms watched window (`STROBE_LIVE_WATCH_MAX_US = 30000u`,
+`STROBE_LIVE_SPAN_MAX_US = 150000u`, `STROBE_LIVE_BURST_MAX_US = 32000u`,
+`STROBE_LIVE_BURST_HARD_STOP_US = 31500u`, zero unsampled POST credit,
+pre-enable capture-budget gate INSIDE `camera_start_for_deadline()`'s
+IRQ-masked bracket), zero-stop slow-ball pre-fire dwell (keeping 4-ch
+`ADC_MODE_ARMED` continuously running + in-place `ARMED -> IDLE` promotion),
+explicit generation-checked `s_frozen_burst_held` / `s_frozen_burst_gen`
+frozen-record ownership decoupled from `s_idle_ring[]` supply recovery (with
+bounded `READY`/FIFO-drain/DMA-abort proof across
+`adc_restart_idle_handoff_ring()`, `adc_ring_nb_stop_poll()`, synchronous
+`adc_engine_set_mode()`, standalone `adc_capture()`, AND `adc_capture_triggered()`
+including bounded single-conversion baseline reads `adc_read_single_bounded()`
+so zero unbounded `READY` loops remain on triggered bench capture), atomic
+discard-and-redirect inside `adc_ring_release_frozen_burst()` preventing a due
+BURST stop callback at unmask from recreating frozen ownership, single absolute
+`<= 31,500 us` `s_ch1_loss_deadline_us` preserved across all explicit and
+automatic aborts via single-bracket atomic `adc_ring_convert_and_begin_nb_stop()`,
+generation-bound pre-stop alarms (`s_pre_stop_token` + `id == s_burst_stop_alarm`)
+retired atomically on mode change, uniform 8-word RP2350 DMA in-flight guard
+(`ADC_RING_INFLIGHT_WORDS = 8u`) across both ordinary readers and
+`adc_5vin_from_ring()`/`adc_5vin_read()` plus post-sum closing-bracket
+generation/FCS/DMA/lap validation in `adc_5vin_read()`, known-good
+`s_idle_ring[]` kept running through Phase B with 3-state
+`adc_ring_supply_health()` (`ADC_SUPPLY_UNHEALTHY`, `ADC_SUPPLY_NEEDS_CONFIRM`,
+`ADC_SUPPLY_HEALTHY`) keeping output parked in `TAIL_WAIT` while a healthy moving
+writer earns its post-gap confirmation after `>= 3,000 us` waveform processing
+while strictly requiring `ADC_SUPPLY_HEALTHY` before enabling SM0 (so a stalled
+writer never confirms) & post-Phase-B restoration to full 4,096-sample/ch
+`s_ring[]`, explicit `adc_ring_avg()` error propagation
+in `detect_threshold_sweep()` / `cli.c`, preserved `s_gated_copy_flags`,
+two-phase Phase A / Phase B unwatched-tail interlock (Phase B never loaded before Phase A hardware-latched
+`IRQ1` + `IRQ0` completion + `STROBE_VERDICT_OK`, post-push final END veto +
+zero-gap single-cycle `mov pins, pins` hardware-interlocked
+`src/strobe_tail.pio` at PIO0 offsets 3..18 gating every Phase B edge on
+`GPIO10` `PIN_CAM_TRIGGER` with `INPUT_SYNC_BYPASS` + SRAM `PIO1_IRQ_0`
+defense-in-depth), SM0-disable-before-pad-disconnect in `strobe_safe_off()`,
+D2(A) overlapped `refine()` + `plan()` with `RING_WAIT` (`encode()` runs after
+ring readiness), continuous in-flight live supervision, conservative
+FIRE/exit-anchored pacing & 25-day-safe 10 s charge budget, explicit `shot arm
+live` admitted by CLI live dispatch (keeping `cam shot` and dry `shot arm`
+strictly DRY ONLY with `STROBE_REFUSE_GATED_LIVE`), and Protocol 5
+`LINK_SHOT_REPORT` hardware-latched `IRQ1` `LINK_SHOT_F_LIVE` + time-matched
+per-pulse `peak_ma` + `LINK_SHOT_PEAK_UNWATCHED = 0xFFFFu`, while keeping
+`src/detect.pio`, `src/power_fsm.c`, and `src/beam.c` unchanged.
+**Checkpoint 2 (`1.46`, Round 17, 2026-12-01, committed `0e39ec0`, DRY ONLY)
+PASSED independent offline confirm review (`0` blocking, `0` non-blocking;
+[PASS report](captures/review_2026-11-30_v1.46/INDEPENDENT_REVIEW_v1.46.md);
 NOT flashed, zero hardware acceptance yet).** `1.46` closes Round 16 NOT PASSED
 `1.45` findings `V145-F1`–`F3` (0 non-blocking; no firmware C defect identified
 in `1.43`–`1.45` reviews; no firmware C changes in `1.44`–`1.46`) on top of

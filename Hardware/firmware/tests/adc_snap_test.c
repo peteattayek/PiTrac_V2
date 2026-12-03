@@ -40,6 +40,7 @@ static const char *test_name;
 
 // Minimal hardware register & static-state stand-ins matching adc_engine.c.
 #define ADC_CS_START_ONCE_BITS             (1u << 2)
+#define ADC_CS_READY_BITS                  (1u << 8)
 #define ADC_CS_ERR_STICKY_BITS             (1u << 10)
 #define ADC_FCS_OVER_BITS                  (1u << 11)
 #define ADC_FCS_UNDER_BITS                 (1u << 10)
@@ -54,7 +55,7 @@ static const char *test_name;
 #define DREQ_ADC                           48u
 
 typedef unsigned int uint;
-typedef struct { uint32_t cs; uint32_t fcs; uint32_t fifo; } mock_adc_hw_t;
+typedef struct { uint32_t cs; uint32_t result; uint32_t fcs; uint32_t fifo; } mock_adc_hw_t;
 typedef struct { uint32_t ctrl_trig; uint32_t transfer_count; } mock_dma_ch_t;
 typedef struct { mock_dma_ch_t ch[12]; } mock_dma_hw_t;
 typedef struct { bool completed; bool read_error; bool write_error; } dma_stop_t;
@@ -83,7 +84,71 @@ static volatile uint       s_ring_nch  = 4u;
 static volatile adc_mode_t s_mode      = ADC_MODE_ARMED;
 static volatile uint32_t   s_ring_gen  = 1u;
 static volatile size_t     s_ring_prev_w = 0u;
+#define ADC_CS_START_MANY_BITS (1u << 3)
 static volatile bool       s_ring_wrapped = false;
+static uint16_t            s_idle_ring[ADC_IDLE_RING_SAMPLES];
+static volatile bool       s_idle_handoff_active = false;
+static volatile uint32_t   s_nb_stop_gen = 0u;
+static volatile bool       s_nb_stop_ready = false;
+static volatile bool       s_frozen_burst_held = false;
+static volatile uint64_t   s_ch1_loss_deadline_us = 0u;
+static volatile bool       s_supply_stalled_latched = false;
+#ifndef DMA_CH0_CTRL_TRIG_AHB_ERROR_BITS
+#define DMA_CH0_CTRL_TRIG_AHB_ERROR_BITS (1u << 31)
+#endif
+static void adc_retire_stop_alarm_locked(void) {}
+static void adc_restart_idle_handoff_ring(void) {}
+typedef struct {
+    const uint16_t *base;
+    size_t          samples;
+    size_t          mask;
+    uint            mask_ch;
+    uint            nch;
+    uint32_t        gen;
+    size_t          w_now;
+    size_t          valid_raw;
+    uint64_t        total_w;
+    uint64_t        start_us;
+    uint64_t        now_us;
+    uint64_t        last_us;
+    bool            gap_unconfirmed;
+} adc_active_ring_t;
+bool shot_busy(void) { return false; }
+static const uint16_t *volatile s_active_base            = NULL;
+static volatile size_t          s_active_samples         = 0u;
+static volatile size_t          s_active_mask            = 0u;
+static volatile uint32_t        s_active_gen             = 0u;
+static volatile size_t          s_active_prev_w          = 0u;
+static volatile uint64_t        s_active_total_w         = 0u;
+static volatile uint64_t        s_active_start_us        = 0u;
+static volatile uint64_t        s_active_last_us         = 0u;
+static volatile uint64_t        s_active_ch1_retired     = 0u;
+static volatile uint64_t        s_active_ch1_last_us     = 0u;
+static volatile uint64_t        s_active_prev_obs_us     = 0u;
+static volatile bool            s_active_gap_unconfirmed = false;
+static bool                s_nb_stop_active = false;
+static bool                g_v157_n2_inflight_conv = false;
+static uint32_t            g_v157_n2_conv_polls = 0u;
+static bool                g_v157_n2_ready_stuck_low = false;
+static bool                g_v157_n2_phase_shifted = false;
+static uint32_t            g_v158_f2_conv_count = 0u;
+static uint32_t            g_v158_f2_fail_on_conv = 0u;
+static uint32_t            g_v158_f2_ready_polls = 0u;
+static uint16_t            g_v158_f2_result_code = 1234u;
+static void                tight_loop_contents(void) {
+    g_v158_f2_ready_polls++;
+    if (g_v157_n2_inflight_conv && !g_v157_n2_ready_stuck_low) {
+        if (g_v157_n2_conv_polls > 0u) g_v157_n2_conv_polls--;
+        if (g_v157_n2_conv_polls == 0u) {
+            g_v157_n2_inflight_conv = false;
+            mock_adc.cs |= ADC_CS_READY_BITS;
+        }
+    }
+}
+static bool                s_nb_want_idle = false;
+static bool                adc_fifo_is_empty(void) { return true; }
+static uint16_t            adc_fifo_get(void) { return 0u; }
+static size_t              ring_write_index_idle(void) { return 0u; }
 typedef struct {
     uint64_t t_first_a;
     uint64_t t_last_b;
@@ -194,6 +259,15 @@ static script_t sc;
 
 static void reset_fixture(bool wrapped, size_t prev_w) {
     memset(&mock_adc, 0, sizeof mock_adc);
+    mock_adc.cs = ADC_CS_READY_BITS;
+    g_v157_n2_inflight_conv = false;
+    g_v157_n2_conv_polls = 0u;
+    g_v157_n2_ready_stuck_low = false;
+    g_v157_n2_phase_shifted = false;
+    g_v158_f2_conv_count = 0u;
+    g_v158_f2_fail_on_conv = 0u;
+    g_v158_f2_ready_polls = 0u;
+    g_v158_f2_result_code = 1234u;
     memset(&mock_dma, 0, sizeof mock_dma);
     memset(&sc, 0, sizeof sc);
     memset(pf_pins, 0, sizeof pf_pins);
@@ -306,6 +380,20 @@ static size_t ring_write_index(void) {
 }
 
 static uint64_t time_us_64(void) {
+    // V158-F2 hardware-faithful single-conversion register model: when
+    // adc_read_single_bounded() asserts START_ONCE, complete conversion unless
+    // g_v158_f2_fail_on_conv holds READY low mid-baseline!
+    if (mock_adc.cs & ADC_CS_START_ONCE_BITS) {
+        mock_adc.cs &= ~ADC_CS_START_ONCE_BITS;
+        g_v158_f2_conv_count++;
+        if (g_v158_f2_fail_on_conv > 0u && g_v158_f2_conv_count == g_v158_f2_fail_on_conv) {
+            g_v157_n2_ready_stuck_low = true;
+            mock_adc.cs &= ~ADC_CS_READY_BITS;
+        } else {
+            mock_adc.result = g_v158_f2_result_code;
+            mock_adc.cs |= ADC_CS_READY_BITS;
+        }
+    }
     if (sc.in_hook) return sc.use_sim_clock ? sc.sim_clock_us : 0u;
     unsigned call_idx = sc.t_idx;
     record_obs('T');
@@ -438,11 +526,15 @@ static bool dma_channel_is_busy(int ch) {
     return false;
 }
 static void adc_fifo_drain(void) {}
-static void adc_quiesce(void) {}
 static void adc_select_input(uint ch) { (void)ch; }
 static void adc_set_round_robin(uint mask) {
     sc.last_rr_mask = mask;
-    if (sc.rr_hook_fn && !sc.in_hook) {
+    if (mask != 0u && g_v157_n2_inflight_conv) {
+        g_v157_n2_inflight_conv = false;
+        g_v157_n2_phase_shifted = true;
+        mock_adc.cs |= ADC_CS_READY_BITS;
+    }
+    if (mask != 0u && sc.rr_hook_fn && !sc.in_hook) {
         hook_fn_t fn = sc.rr_hook_fn;
         sc.rr_hook_fn = NULL;
         sc.in_hook = true;
@@ -457,7 +549,24 @@ static void adc_fifo_setup(bool en, bool dreq, uint thresh, bool err, bool shift
 static void fifo_clear_sticky(void) {
     mock_adc.fcs &= ~(ADC_FCS_OVER_BITS | ADC_FCS_UNDER_BITS);
 }
-static void adc_run(bool run) { if (run) sc.adc_runs_on++; }
+static void adc_run(bool run) {
+    const uint32_t rdy = (g_v157_n2_ready_stuck_low || (!run && g_v157_n2_inflight_conv))
+                       ? 0u : ADC_CS_READY_BITS;
+    if (run) {
+        sc.adc_runs_on++;
+        adc_hw->cs = (adc_hw->cs & ~ADC_CS_READY_BITS) | ADC_CS_START_MANY_BITS | rdy;
+        if (s_bench_capture && sc.last_rr_mask == 0x6u && s_buf_count == 0u) {
+            // Populate multichannel capture buffer for V157-N2 (ch1=1000, ch2=2000;
+            // rotated to 2000, 1000 if a late conversion shifted AINSEL!)
+            for (size_t i = 0u; i < 16u; i += 2u) {
+                s_buf[i + 0u] = g_v157_n2_phase_shifted ? 2000u : 1000u;
+                s_buf[i + 1u] = g_v157_n2_phase_shifted ? 1000u : 2000u;
+            }
+        }
+    } else {
+        adc_hw->cs = (adc_hw->cs & ~(ADC_CS_START_MANY_BITS | ADC_CS_READY_BITS)) | rdy;
+    }
+}
 
 // Verbatim extracted functions from src/adc_engine.c!
 #include "adc_snap_extract.c"
@@ -2081,6 +2190,79 @@ static bool v135_f2_bucketed_phase_envelope_and_boundary_expiry(void) {
     return true;
 }
 
+// V157-N2: Standalone multichannel adc_capture(0x6, 16, 500000) MUST prove
+// bounded READY == 1 and empty FIFO via adc_quiesce_sync() BEFORE selecting
+// AINSEL/RROBIN so a late conversion cannot rotate ch1/ch2 (2000, 1000 instead
+// of 1000, 2000), and stuck READY == 0 refuses cleanly without returning data!
+static bool v157_n2_adc_capture_proves_ready_before_rephase(void) {
+    // (a) Late in-flight conversion at capture start -> waited out, unrotated 1000, 2000!
+    reset_fixture(true, 100u);
+    g_v157_n2_inflight_conv = true;
+    g_v157_n2_conv_polls    = 2u;
+    CHECK(adc_capture(0x6u, 16u, 500000u) == 16u);
+    CHECK(!g_v157_n2_phase_shifted && !s_overran);
+    CHECK(s_buf[0] == 1000u && s_buf[1] == 2000u);
+
+    // (b) Quiescent control -> 1000, 2000!
+    reset_fixture(true, 100u);
+    CHECK(adc_capture(0x6u, 16u, 500000u) == 16u);
+    CHECK(!g_v157_n2_phase_shifted && !s_overran);
+    CHECK(s_buf[0] == 1000u && s_buf[1] == 2000u);
+
+    // (c) Permanently stuck READY == 0 -> refuses cleanly, quarantines, returns 0!
+    reset_fixture(true, 100u);
+    g_v157_n2_ready_stuck_low = true;
+    mock_adc.cs &= ~ADC_CS_READY_BITS;
+    CHECK(adc_capture(0x6u, 16u, 500000u) == 0u);
+    CHECK(s_overran && s_ring_dma_unsafe && !s_bench_capture);
+    return true;
+}
+
+static unsigned g_v158_f2_poll_calls;
+static bool v158_f2_cancel_poll(void) { g_v158_f2_poll_calls++; return true; }
+
+// V158-F2: adc_capture_triggered() baseline (256 samples in adc_read_avg_safe)
+// MUST be time- and iteration-bounded on READY == 0 both at entry AND
+// mid-baseline (never spinning forever on SDK adc_read()), leaving *out_base
+// untouched and returning ADC_TRIG_ERROR while preserving healthy baseline +
+// operator cancellation!
+static bool v158_f2_triggered_baseline_bounded_ready(void) {
+    // (a) Stuck READY == 0 at entry -> bounded refusal, 0 conversions, base untouched!
+    reset_fixture(true, 100u);
+    g_v157_n2_ready_stuck_low = true;
+    mock_adc.cs &= ~ADC_CS_READY_BITS;
+    g_v158_f2_poll_calls = 0u;
+    uint16_t base = 0xCAFEu;
+    size_t trig = 0u;
+    CHECK(adc_capture_triggered(ADC_CH_DETECT, 256u, 500000u, 100u, 0.25f,
+                                1000u, v158_f2_cancel_poll, &base, &trig) == ADC_TRIG_ERROR);
+    CHECK(base == 0xCAFEu && s_ring_dma_unsafe);
+    CHECK(g_v158_f2_conv_count == 0u && g_v158_f2_ready_polls == 4000u);
+    CHECK(g_v158_f2_poll_calls == 0u);
+
+    // (b) Stuck READY == 0 mid-baseline (conversion #10 of 256) -> bounded refusal, base untouched!
+    reset_fixture(true, 100u);
+    g_v158_f2_fail_on_conv = 10u;
+    g_v158_f2_poll_calls   = 0u;
+    base = 0xCAFEu;
+    CHECK(adc_capture_triggered(ADC_CH_DETECT, 256u, 500000u, 100u, 0.25f,
+                                1000u, v158_f2_cancel_poll, &base, &trig) == ADC_TRIG_ERROR);
+    CHECK(base == 0xCAFEu && s_ring_dma_unsafe);
+    CHECK(g_v158_f2_conv_count == 10u && g_v158_f2_ready_polls == 4000u);
+    CHECK(g_v158_f2_poll_calls == 0u);
+
+    // (c) Healthy baseline (1234) + operator cancellation -> 256 reads, 1 poll, ADC_TRIG_ABORTED!
+    reset_fixture(true, 100u);
+    g_v158_f2_result_code = 1234u;
+    g_v158_f2_poll_calls  = 0u;
+    base = 0u;
+    CHECK(adc_capture_triggered(ADC_CH_DETECT, 256u, 500000u, 100u, 0.25f,
+                                1000u, v158_f2_cancel_poll, &base, &trig) == ADC_TRIG_ABORTED);
+    CHECK(base == 1234u && g_v158_f2_conv_count == 256u && g_v158_f2_poll_calls == 1u);
+    CHECK(!s_ring_dma_unsafe);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -2101,6 +2283,8 @@ int main(int argc, char **argv) {
         TEST(v134_f2_reanchor_bracket_stalls_both_sides),
         TEST(v134_f3_exact_phase_odd_even_and_strict_16_budget),
         TEST(v135_f2_bucketed_phase_envelope_and_boundary_expiry),
+        TEST(v157_n2_adc_capture_proves_ready_before_rephase),
+        TEST(v158_f2_triggered_baseline_bounded_ready),
 #undef TEST
     };
     if (argc == 2) {

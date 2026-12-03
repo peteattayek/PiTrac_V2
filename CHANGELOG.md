@@ -13,6 +13,16 @@ Earlier history is in `git log`. This file starts with the commit after `b467166
 
 ## Not yet committed
 
+- **Firmware image 1.63 — Checkpoint 3 (`WP5` live detected shot; Round 17) PASSED independent
+  offline confirm review (`0` blocking, 1 non-blocking reporting-label note `V163-N1`; NOT
+  flashed, zero hardware acceptance yet):**
+  - **Independent review verdict:** **PASS** ([1.63 PASS report](Hardware/firmware/captures/review_2026-12-02_v1.63/INDEPENDENT_REVIEW_v1.63.md)) for controlled Board 5 prototype bring-up (closes `V162-F1`–`F2` and `V162-N1`–`N2` on top of `1.47`–`1.62` NOT PASSED rounds; branch `feature/fw-shot-path` off `0e39ec0`).
+  - **Key WP5 capabilities:** non-blocking live readback FSM (`src/strobe.[ch]`, `src/strobe_live.[ch]`, `src/strobe_tail.pio`, `src/shot.[ch]`), owner-approved D3 `150 ms` live span / `30 ms` watched window with immediate early-cut on watched-window faults, unconditionally $O(N)$-bounded single-pass integer waveform judgement + exact 2-pass 6-bit radix median + 4-sample 32-bit `adc_ring_nb_copy()` (`<= 3,464 us` modeled unconditional upper bound), `shot_busy()`-confined non-blocking `adc_5vin_read()` preserving full `524`-word reads for `PS_STANDBY` and keeping `src/{detect.pio,power_fsm.c,beam.c}` unchanged, explicit `shot arm live` (`cam shot` and dry `shot arm` remain strictly DRY ONLY), immediate `strobe_safe_off()` on Pi/USB emergency stops, and Protocol 5 `LINK_SHOT_REPORT` `LINK_SHOT_F_LIVE` + per-pulse `peak_ma` + `LINK_SHOT_PEAK_UNWATCHED = 0xFFFFu` (`pi/pitrac_link.py`).
+  - **Verification:** Deterministic Release ARM `1.63` (`SOURCE_DATE_EPOCH=1796268715`, `Dec  3 2026 03:31:55`), BIN `345,460 B` `3E09794E…6855D50A`, UF2 `691,200 B` `6CDE8FEC…CA6D72F4`, ELF `2,626,272 B` `4133697E…336A9A97` (all 3 byte-exact across path lengths 57 and 101; `text 351,600 / data 0 / bss 451,324`; stack bound independently cross-checked at `2,644 B / 4,096 B`, `1,452 B` margin across `761` functions); x64 `536/536`, Win32 `536/536`, `scope.py` `45/45` (`0` skips), `pitrac-link` `139/139` on Windows (`6` POSIX skips, `0` warnings), `303/303` verified mutations, `lut_from_controller.py --check` exit `0`, `check_doc_links.py` `0` problems ([review brief](Hardware/firmware/captures/review_2026-12-02_v1.63/REVIEW_BRIEF_v1.63.md)).
+- **Burndown update (`BURNDOWN.md`):** Marked **P1** offline firmware complete (`1.63` PASS) and added Parallel R&D Track **R2** (940 nm vs. 850 nm strobe & matched bandpass filter sunlight comparison).
+
+## 2026-12-01 (commit `0e39ec0`)
+
 - **Strong-copyleft licensing & REUSE metadata overhaul:**
   - Updated [`LICENSING.md`](LICENSING.md) with real `Source location: https://github.com/peteattayek/PiTrac_V2`,
     full directory-by-directory coverage (`Hardware/Calibration/`, `Hardware/Stand/`,

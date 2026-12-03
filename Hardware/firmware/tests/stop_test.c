@@ -76,7 +76,11 @@ static unsigned g_key_polls;
 static unsigned g_key_on_poll;      // ...or on this poll (1-based; 0: never)
 
 static shot_state_t g_shot_state = SHOT_IDLE;
+static bool         g_shot_busy  = false;
 shot_state_t shot_state(void) { return g_shot_state; }
+bool shot_busy(void) { return g_shot_busy; }
+static uint32_t s_busy_refused_pending = 0u;
+static bool     s_busy_prompt_pending = false;
 const char *shot_state_name(shot_state_t s) {
     return (s == SHOT_ARMED) ? "ARMED" : (s == SHOT_IDLE ? "IDLE" : "BUSY");
 }
@@ -134,6 +138,7 @@ void power_fsm_step(void) {
 }
 static unsigned g_services_seen(void) { return g_services; }
 void detect_service(void) { }
+void adc_engine_service(void) { }
 void shot_step(void) { }
 void strobe_live_service(void) { }
 void panel_onboard_update(void) { }
@@ -1338,6 +1343,43 @@ static bool capture_refused_while_shot_armed(void) {
     return true;
 }
 
+// V150-F4: While shot_busy(), BOTH split_line() too-many-words and
+// cli_prompt_redraw() MUST emit ZERO bytes on USB CDC, deferring cleanly
+// until shot_busy() clears!
+static bool v150_f4_cli_busy_defers_split_and_prompt_redraw(void) {
+    reset_fixture();
+    s_busy_refused_pending = 0u;
+    s_busy_prompt_pending  = false;
+    g_shot_busy = true;
+
+    // 1. Too-many-words line (> CLI_MAX_ARGS = 10) while busy -> 0 bytes printed!
+    char many[] = "a b c d e f g h i j k l";
+    char *argv[CLI_MAX_ARGS];
+    int argc = 0;
+    CHECK(!split_line(many, &argc, argv));
+    CHECK(g_out_len == 0u);
+    CHECK(s_busy_refused_pending == 1u && s_busy_prompt_pending);
+
+    // 2. Unconditional remote cli_prompt_redraw() while busy -> 0 bytes printed!
+    s_busy_prompt_pending = false;
+    cli_prompt_redraw();
+    CHECK(g_out_len == 0u);
+    CHECK(s_busy_prompt_pending);
+
+    // 3. Once shot_busy() clears, cli_service() flushes deferred prompt cleanly!
+    g_shot_busy = false;
+    cli_service();
+    CHECK(has("> "));
+    CHECK(!s_busy_prompt_pending);
+
+    // 4. Not busy: split_line() too-many-words prints normal ERR message!
+    reset_fixture();
+    char many2[] = "a b c d e f g h i j k l";
+    CHECK(!split_line(many2, &argc, argv));
+    CHECK(has("ERR: more than"));
+    return true;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "console")) return console_pipe(argc, argv);
     static const struct { const char *name; bool (*run)(void); } cases[] = {
@@ -1351,6 +1393,7 @@ int main(int argc, char **argv) {
         TEST(strobe_wave_dump_stops), TEST(beam_carrier_range), TEST(beam_pin_never_stretched),
         TEST(capture_says_its_id), TEST(cfg_carrier_comes_back),
         TEST(capture_refused_while_shot_armed),
+        TEST(v150_f4_cli_busy_defers_split_and_prompt_redraw),
 #undef TEST
     };
     if (argc == 2) {

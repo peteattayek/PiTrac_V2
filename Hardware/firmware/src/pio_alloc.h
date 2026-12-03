@@ -37,8 +37,8 @@
 #include "hardware/pio.h"
 
 // --- Block 0: base 0. The strobe (and the microphone, if it is ever built). -
-// Instruction memory: strobe_burst.pio (12) at offset 20, strobe_gate.pio (1)
-// at 19, directly below it (strobe.c). 19 free.
+// Instruction memory: strobe_burst.pio (12) at offset 20..31, strobe_gate.pio (1)
+// at 19, strobe_tail.pio (16) at 3..18. 3 free (0..2).
 #define PIO_BLK_LOW       pio0
 #define PIO_BASE_LOW      0u
 #define PIO_SM_STROBE     0u      // Phase 6, GPIO25
@@ -48,8 +48,9 @@
 #define PIO_IRQ_CAM_FIRE  4u
 
 // The I2S mic (Phase 5, GPIO4/5/6, optional, deferred) was planned for PIO1 SM0.
-// The camera now fills PIO1, so the mic belongs here, in PIO0's 19 free
-// instructions. Nothing is written for it.
+// The camera fills PIO1 and the three strobe programs fill 29 of PIO0's 32 words,
+// leaving 3 free instructions (0..2) in PIO0; any future mic program would need
+// to share or relocate before placement. Nothing is written for it.
 #define PIO_BLK_MIC       pio0
 #define PIO_BASE_MIC      0u
 #define PIO_SM_I2S        1u      // Phase 5, GPIO4/5/6 -- planned, no firmware

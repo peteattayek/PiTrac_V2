@@ -1223,22 +1223,40 @@ static void cmd_off(int argc, char **argv) {
     // outside RUNNING; this is the FSM's own check, at the moment of queuing.
     if (s_from_pi) {
         if (!power_request_shutdown_orderly()) {
-            printf("REFUSED from the Pi: 'off' in %s would cut this Pi's power with no\n"
-                   "  shutdown. NOTHING was done.\n", power_state_name(power_fsm_state()));
+            if (!shot_busy()) {
+                printf("REFUSED from the Pi: 'off' in %s would cut this Pi's power with no\n"
+                       "  shutdown. NOTHING was done.\n", power_state_name(power_fsm_state()));
+            }
             return;
         }
-        printf("requested shutdown (orderly: the board asks this Pi to shut down, and\n"
-               "  opens the latch once it reads it down)\n");
+        // V158-F1: Park optical output synchronously BEFORE any console/link
+        // acknowledgement can block on USB CDC (up to 500 ms), preserving
+        // orderly latch sequencing in power_fsm.c unchanged.
+        strobe_safe_off();
+        if (!shot_busy()) {
+            printf("requested shutdown (orderly: the board asks this Pi to shut down, and\n"
+                   "  opens the latch once it reads it down)\n");
+        }
         return;
     }
     power_request_shutdown();
-    printf("requested shutdown\n");
+    strobe_safe_off();
+    if (!shot_busy()) {
+        printf("requested shutdown\n");
+    }
 }
 
 static void cmd_forceoff(int argc, char **argv) {
     (void)argc;
     (void)argv;
- power_request_force_off(); printf("FORCE OFF\n"); 
+    power_request_force_off();
+    // V158-F1: Park optical output synchronously BEFORE printing confirmation
+    // so USB CDC back-pressure can never let an extra strobe edge fire before
+    // the next power_fsm_step()!
+    strobe_safe_off();
+    if (!shot_busy()) {
+        printf("FORCE OFF\n");
+    }
 }
 
 static void cmd_pisim(int argc, char **argv) {
@@ -1449,7 +1467,10 @@ static void cmd_threshold(int argc, char **argv) {
                    (double)(lo * 100.0f), (double)(hi * 100.0f), n,
                    (unsigned)DAC_SETTLE_MS, (unsigned long)((n + 1) * DAC_SETTLE_MS));
             threshold_sweep_t r;
-            detect_threshold_sweep(&r, lo, hi, n);
+            if (!detect_threshold_sweep(&r, lo, hi, n) || r.adc_err) {
+                printf("threshold sweep FAILED: ADC5 ring read unavailable.\n");
+                return;
+            }
             if (r.found)
                 printf("FLIP at duty %.2f%%  = %.4f V nominal at TP8\n"
                        "  ADC5 there: code %u = %.4f V\n",
@@ -2284,7 +2305,7 @@ static void print_strobe_result(const strobe_result_t *r) {
                (double)STROBE_TARGET_CURRENT_A);
         if (r->burst_err == STROBE_BURST_SPAN)
             printf("           live: enable to IRQ0 must be <= %lu us; this is %lu us\n",
-                   (unsigned long)STROBE_LIVE_SPAN_MAX_US, (unsigned long)r->expected_us);
+                   (unsigned long)STROBE_LIVE_WATCH_MAX_US, (unsigned long)r->expected_us);
         return;
     }
     if (r->outcome == STROBE_RUN_REFUSED) {
@@ -3193,6 +3214,30 @@ __attribute__((noinline))
 #endif
 static void cmd_shot(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "arm")) {
+        if (argc == 3 && !strcmp(argv[2], "live")) {
+            if (shot_arm_live()) {
+                printf("shot SETTLING (LIVE, %lu ms HPF_TRACK settle before ARMED/READY, gate level %u, hand %s, mode %s).\n",
+                       (unsigned long)(SHOT_LIVE_SETTLE_US / 1000u),
+                       (unsigned)strobe_gate_level(),
+                       shot_cfg()->hand == STROBE_HAND_LH ? "LH" : "RH",
+                       strobe_pattern_mode_name(shot_cfg()->pattern_mode));
+            } else {
+                strobe_refusal_t sr = strobe_live_shot_may_arm();
+                printf("REFUSED: cannot arm live shot (state=%s rails=%d fault=%s live=%d gate=%u strobe=%s cam_busy=%d).\n",
+                       shot_state_name(shot_state()),
+                       power_rails_ready() ? 1 : 0,
+                       fault_name(fault_current()),
+                       strobe_live_armed() ? 1 : 0,
+                       (unsigned)strobe_gate_level(),
+                       strobe_refusal_text(sr),
+                       camera_busy() ? 1 : 0);
+            }
+            return;
+        }
+        if (argc != 2) {
+            printf("usage: shot arm [live]   (NOTHING ARMED)\n");
+            return;
+        }
         if (shot_arm(true)) {
             printf("shot ARMED (dry only, hand %s, mode %s, quiet %lu us, min %lu us, xref %.2f mm).\n",
                    shot_cfg()->hand == STROBE_HAND_LH ? "LH" : "RH",
@@ -3201,7 +3246,7 @@ static void cmd_shot(int argc, char **argv) {
                    (unsigned long)shot_cfg()->min_transit_us,
                    (double)shot_cfg()->x_ref_mm);
         } else {
-            printf("REFUSED: cannot arm shot (state=%s rails=%d fault=%s beam=%d live=%d cam_busy=%d).\n",
+            printf("REFUSED: cannot arm dry shot (state=%s rails=%d fault=%s beam=%d live=%d cam_busy=%d).\n",
                    shot_state_name(shot_state()),
                    power_rails_ready() ? 1 : 0,
                    fault_name(fault_current()),
@@ -3290,22 +3335,34 @@ static void cmd_shot(int argc, char **argv) {
                    strobe_pattern_mode_name(s->pattern_mode));
             if (s->lut_bin == STROBE_LUT_NO_BIN) printf("none");
             else                                 printf("%u", (unsigned)s->lut_bin);
-            printf(" flags=0x%02x fb=%d%s delay=%lu us%s  pulses=%u\n",
+            printf(" flags=0x%02x fb=%d%s delay=%lu us%s  pulses=%u (%s)\n",
                    (unsigned)s->lut_flags, s->used_fallback ? 1 : 0,
                    s->interval_rejected ? " uncertain=1" : "",
                    (unsigned long)s->first_delay_us, s->late ? " LATE" : "",
-                   (unsigned)s->pulses_fired);
+                   (unsigned)s->pulses_fired,
+                   (s->strobe.live && s->strobe.live_fired) ? "LIVE" : "dry");
+            if (s->strobe.live && s->strobe.live_fired) {
+                const uint32_t np = s->profile.count <= STROBE_PROFILE_MAX_PULSES
+                                  ? s->profile.count : STROBE_PROFILE_MAX_PULSES;
+                printf("  peak_ma:");
+                for (uint32_t i = 0u; i < np; i++) {
+                    if (s->pulse_peak_ma[i] == STROBE_PEAK_MA_UNWATCHED) printf(" unw");
+                    else printf(" %u", (unsigned)s->pulse_peak_ma[i]);
+                }
+                printf("\n");
+            }
         }
         return;
     }
-    printf("shot state : %s (dry only; WP3)\n", shot_state_name(shot_state()));
+    printf("shot state : %s (%s)\n", shot_state_name(shot_state()),
+           shot_armed_live() ? "LIVE" : "dry");
     printf("shot cfg   : hand=%s mode=%s xref=%.2f mm quiet=%lu us min=%lu us\n",
            shot_cfg()->hand == STROBE_HAND_LH ? "LH" : "RH",
            strobe_pattern_mode_name(shot_cfg()->pattern_mode),
            (double)shot_cfg()->x_ref_mm,
            (unsigned long)shot_cfg()->quiet_us,
            (unsigned long)shot_cfg()->min_transit_us);
-    printf("usage      : shot [arm | disarm | last | cfg ...]\n");
+    printf("usage      : shot [arm [live] | disarm | last | cfg ...]\n");
 }
 
 static void cmd_cam(int argc, char **argv) {
@@ -3537,7 +3594,7 @@ static void cmd_beam(int argc, char **argv) {
 
         if (!strcmp(argv[1], "off")) {
             beam_enable(false);
-            if (shot_state() == SHOT_ARMED) (void)shot_arm(false);
+            if (shot_state() == SHOT_ARMED || shot_state() == SHOT_SETTLING) (void)shot_arm(false);
             printf("beam off\n");
             return;
         }
@@ -3621,7 +3678,8 @@ static void cmd_beam(int argc, char **argv) {
                 return;
             }
             beam_set_duty(d);      // preserves TOP; no round-trip through freq
-            if ((d == 0.0f || beam_level() == 0u) && shot_state() == SHOT_ARMED) {
+            if ((d == 0.0f || beam_level() == 0u) &&
+                (shot_state() == SHOT_ARMED || shot_state() == SHOT_SETTLING)) {
                 (void)shot_arm(false);
             }
             // The pin's share; the LED's adds this board's drive stretch (image 1.17).
@@ -3975,8 +4033,15 @@ static void cmd_hist(int argc, char **argv) {
 // The Pi-down counters and the flash failures as last announced: each new one
 // is announced once, where the operator is looking (like live_exit_notice()).
 static uint32_t s_down_shown, s_up_shown, s_tele_fail_shown;
+static uint32_t s_busy_refused_pending;
+static bool     s_busy_prompt_pending;
 
 static void background_notices(void) {
+    if (s_busy_refused_pending > 0u) {
+        printf("REFUSED: %lu command(s) blocked while shot was in flight.\n",
+               (unsigned long)s_busy_refused_pending);
+        s_busy_refused_pending = 0u;
+    }
     uint32_t down = telemetry_get(TELE_PI_DOWN_UNREQ), up = telemetry_get(TELE_PI_BACK_UP);
     if (down > s_down_shown)
         printf("*** THE PI WENT DOWN WITHOUT A REQUEST from the board. Counted in 'hist'.\n"
@@ -4127,7 +4192,7 @@ static const cli_cmd_t k_cmds[] = {
     { "beam", NULL, cmd_beam, "carrier and demod clock (Phase 2)" },
     { "strobe", NULL, cmd_strobe, "strobe: gate DAC, pulses, schedule; dry 6a/6b, live current 6c/6d" },
     { "cam", NULL, cmd_cam, "camera handshake: status, a test shot, the handshake alone (Phase 7)" },
-    { "shot", NULL, cmd_shot, "dry detected-shot sequencer: arm, disarm, last, cfg (WP3/WP4)" },
+    { "shot", NULL, cmd_shot, "detected-shot sequencer: arm [live], disarm, last, cfg (WP3-WP5)" },
     { "fault", NULL, cmd_fault, "show / clear the latched fault" },
     { "reset", NULL, cmd_reset, "soft reset (guarded)" },
     { "bootsel", NULL, cmd_bootsel, "reboot to USB storage (guarded)" },
@@ -4157,13 +4222,40 @@ static void help_check_undocumented(void) {
 // panel, threshold, pisim), writes flash (cfg), or resets the board (reset,
 // bootsel). `off` and `forceoff` stay: taking the rail down is always allowed,
 // and it ends live mode on the way. `hist` only reads, or clears RAM.
-static bool allowed_while_live(const char *name) {
+// F1: Admit ONLY the safe live `shot` forms (`shot`, `shot arm live`,
+// `shot disarm`, `shot last`, read-only `shot cfg`); plain dry `shot arm` and
+// `shot cfg <mut>` remain refused while live mode is active.
+static bool allowed_while_live(int argc, char **argv) {
+    if (argc < 1) return false;
+    const char *name = argv[0];
     static const char *const k_ok[] = {
         "help", "?", "id", "stat", "pins", "hist", "adc5v", "fault", "off", "forceoff",
         "wdog", "strobe",
     };
     for (size_t i = 0; i < count_of(k_ok); i++)
         if (!strcmp(name, k_ok[i])) return true;
+    if (!strcmp(name, "shot")) {
+        if (argc == 1) return true;                                             // `shot` status
+        if (argc == 2 && (!strcmp(argv[1], "disarm") ||
+                          !strcmp(argv[1], "last")   ||
+                          !strcmp(argv[1], "cfg"))) return true;                // read-only / safe stop
+        if (argc == 3 && !strcmp(argv[1], "arm") && !strcmp(argv[2], "live"))
+            return true;                                                        // explicit `shot arm live`
+        return false;
+    }
+    return false;
+}
+
+// F3: While a shot is actively in flight (`shot_busy()`), allow ONLY emergency
+// stop commands so a multi-kilobyte blocking print (e.g. 11 KB `help` over
+// 921600 baud UART = ~124 ms) cannot stall Core 0 during live readback.
+static bool allowed_while_shot_busy(int argc, char **argv) {
+    if (argc < 1) return false;
+    const char *name = argv[0];
+    if (!strcmp(name, "off") || !strcmp(name, "forceoff")) return true;
+    if (!strcmp(name, "strobe") && argc >= 2 && !strcmp(argv[1], "off")) return true;
+    if (!strcmp(name, "strobe") && argc >= 3 && !strcmp(argv[1], "live") && !strcmp(argv[2], "off"))
+        return true;
     return false;
 }
 
@@ -4181,21 +4273,39 @@ static void dispatch(int argc, char **argv) {
     // command that does not print it. Announce any unacknowledged exit before
     // this command runs and again after it: on 2026-10-12 an unannounced idle
     // exit turned the operator's next `strobe pulse` into a dry one.
-    live_exit_notice();
-    background_notices();
+    if (!shot_busy()) {
+        live_exit_notice();
+        background_notices();
+    }
     dispatch_command(argc, argv);
-    live_exit_notice();
-    background_notices();
+    if (!shot_busy()) {
+        live_exit_notice();
+        background_notices();
+    }
 }
 
 static void dispatch_command(int argc, char **argv) {
     if (argc == 0) return;
     const char *c = argv[0];
 
-    if (strobe_live_armed() && !allowed_while_live(c)) {
-        printf("REFUSED: '%s' is not allowed while live strobe mode is armed.\n"
-               "  Allowed: help id stat pins hist adc5v fault off forceoff wdog strobe.\n"
-               "  'strobe live off' first.\n", c);
+    // F3: While a shot is in flight, NEVER call blocking USB CDC printf() on
+    // non-emergency commands (USB stdio carries a 500 ms no-space timeout);
+    // defer the refusal notice until shot_busy() clears.
+    if (shot_busy() && !allowed_while_shot_busy(argc, argv)) {
+        s_busy_refused_pending++;
+        return;
+    }
+
+    if (strobe_live_armed() && !allowed_while_live(argc, argv)) {
+        if (!strcmp(c, "shot") && argc == 2 && !strcmp(argv[1], "arm")) {
+            printf("REFUSED: dry 'shot arm' is not allowed while live strobe mode is armed.\n"
+                   "  Use 'shot arm live' for live firing or 'strobe live off' first.\n");
+        } else {
+            printf("REFUSED: '%s' is not allowed while live strobe mode is armed.\n"
+                   "  Allowed: help id stat pins hist adc5v fault off forceoff wdog strobe\n"
+                   "           shot [arm live | disarm | last | cfg].\n"
+                   "  'strobe live off' first.\n", c);
+        }
         return;
     }
 
@@ -4226,7 +4336,13 @@ static bool split_line(char *line, int *argc, char **argv) {
     }
     while (*p == ' ' || *p == '\t') p++;
     if (*p) {
-        printf("ERR: more than %d words -- NOTHING was run.\n", CLI_MAX_ARGS);
+        // F4: Never call blocking USB printf() while shot_busy().
+        if (shot_busy()) {
+            s_busy_refused_pending++;
+            s_busy_prompt_pending = true;
+        } else {
+            printf("ERR: more than %d words -- NOTHING was run.\n", CLI_MAX_ARGS);
+        }
         return false;
     }
     return true;
@@ -4236,7 +4352,13 @@ static void handle_line(void) {
     char *argv[CLI_MAX_ARGS];
     int argc = 0;
     if (split_line(s_line, &argc, argv)) dispatch(argc, argv);
-    printf("> ");
+    // F3: Do not write USB CDC prompt while shot_busy() (500 ms USB no-space timeout).
+    if (!shot_busy()) {
+        printf("> ");
+        s_busy_prompt_pending = false;
+    } else {
+        s_busy_prompt_pending = true;
+    }
 }
 
 // The board's state for the Pi-only power rule (link_cli.h), now.
@@ -4255,6 +4377,11 @@ static bool pi_rule_admits(int *argc, char **argv) {
     const link_cli_power_t now = pi_power_now();
     const link_cli_rule_t r = link_cli_power_rule(argc, argv, &now);
     if (r == LINK_CLI_ALLOW) return true;
+    if (shot_busy()) {
+        // V157-F1: Never block on USB CDC printf() while shot_busy(); still
+        // return false so cli_run_remote() preserves CLI_REMOTE_PI_RULE!
+        return false;
+    }
     const char *c = argv[0];
     const pstate_t ps = power_fsm_state();
     if (r == LINK_CLI_NOT_ORDERLY) {
@@ -4301,6 +4428,12 @@ cli_remote_t cli_run_remote(char *line) {
 }
 
 void cli_prompt_redraw(void) {
+    // F4: Defer prompt redraw while shot_busy() so remote commands never stall
+    // Core 0 on a blocking USB CDC write during live acquisition.
+    if (shot_busy()) {
+        s_busy_prompt_pending = true;
+        return;
+    }
     printf("> %.*s", (int)s_len, s_line);
 }
 
@@ -4360,18 +4493,37 @@ void cli_init(void) {
 }
 
 void cli_service(void) {
+    // F3: Flush any deferred busy refusal/prompt once shot_busy() clears.
+    if (!shot_busy() && (s_busy_prompt_pending || s_busy_refused_pending > 0u)) {
+        live_exit_notice();
+        background_notices();
+        if (s_busy_prompt_pending) {
+            printf("> %.*s", (int)s_len, s_line);
+            s_busy_prompt_pending = false;
+        }
+    }
+
     int ch;
     // Through the console's reader, which takes CR LF as one Enter (service.h):
     // the command dispatched on the CR must not read the LF as a stop (V115-F1).
+    // F3: While shot_busy(), NEVER call putchar()/printf() for echo or errors
+    // (USB stdio carries a 500 ms no-space timeout); emergency commands still
+    // dispatch immediately on Enter.
     while ((ch = pitrac_console_getc()) != PICO_ERROR_TIMEOUT) {
+        const bool busy = shot_busy();
         if (ch == '\r' || ch == '\n') {
-            putchar('\n');
+            if (!busy) putchar('\n');
             s_line[s_len] = '\0';
             s_len = 0;
             if (s_overflow) {
                 s_overflow = false;
-                printf("ERR: line longer than %d characters -- NOTHING was run.\n> ",
-                       CLI_MAX_LINE - 1);
+                if (!busy) {
+                    printf("ERR: line longer than %d characters -- NOTHING was run.\n> ",
+                           CLI_MAX_LINE - 1);
+                } else {
+                    s_busy_refused_pending++;
+                    s_busy_prompt_pending = true;
+                }
                 continue;
             }
             handle_line();
@@ -4379,9 +4531,9 @@ void cli_service(void) {
             // Dropped characters were never echoed, so once the operator edits,
             // the screen and the buffer agree again.
             s_overflow = false;
-            if (s_len) { s_len--; printf("\b \b"); }
+            if (s_len) { s_len--; if (!busy) printf("\b \b"); }
         } else if (ch >= 32 && ch < 127) {
-            if (s_len < CLI_MAX_LINE - 1) { s_line[s_len++] = (char)ch; putchar(ch); }
+            if (s_len < CLI_MAX_LINE - 1) { s_line[s_len++] = (char)ch; if (!busy) putchar(ch); }
             else s_overflow = true;
         }
     }

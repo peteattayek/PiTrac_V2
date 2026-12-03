@@ -41,6 +41,36 @@ dma_stop_t dma_stop_safely(unsigned ch) {
     return r;
 }
 
+void dma_stop_nb_begin(unsigned ch) {
+    if (ch >= NUM_DMA_CHANNELS) return;
+    dma_channel_hw_t *hw = dma_channel_hw_addr(ch);
+    const uint32_t wc = DMA_CH0_CTRL_TRIG_READ_ERROR_BITS | DMA_CH0_CTRL_TRIG_WRITE_ERROR_BITS;
+    uint32_t ctrl = hw->al1_ctrl;
+    ctrl &= ~(wc | DMA_CH0_CTRL_TRIG_EN_BITS | DMA_CH0_CTRL_TRIG_CHAIN_TO_BITS);
+    ctrl |= (ch << DMA_CH0_CTRL_TRIG_CHAIN_TO_LSB) & DMA_CH0_CTRL_TRIG_CHAIN_TO_BITS;
+    hw->al1_ctrl = ctrl;
+    dma_hw->abort = 1u << ch;
+}
+
+bool dma_stop_nb_poll(unsigned ch, dma_stop_t *out) {
+    if (ch >= NUM_DMA_CHANNELS) {
+        if (out) { out->completed = false; out->read_error = false; out->write_error = false; }
+        return true;
+    }
+    dma_channel_hw_t *hw = dma_channel_hw_addr(ch);
+    if ((dma_hw->abort & (1u << ch)) != 0u ||
+        (hw->ctrl_trig & DMA_CH0_CTRL_TRIG_BUSY_BITS) != 0u) {
+        return false;
+    }
+    if (out) {
+        const uint32_t after = hw->ctrl_trig;
+        out->completed   = true;
+        out->read_error  = (after & DMA_CH0_CTRL_TRIG_READ_ERROR_BITS) != 0u;
+        out->write_error = (after & DMA_CH0_CTRL_TRIG_WRITE_ERROR_BITS) != 0u;
+    }
+    return true;
+}
+
 void dma_clear_errors(unsigned ch) {
     if (ch >= NUM_DMA_CHANNELS) return;
     dma_channel_hw_t *hw = dma_channel_hw_addr(ch);

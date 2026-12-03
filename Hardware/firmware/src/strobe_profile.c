@@ -16,8 +16,10 @@ _Static_assert(STROBE_PROFILE_MAX_PULSES == STROBE_BURST_MAX_PULSES,
 _Static_assert(STROBE_D8_PULSE0_US >= STROBE_MIN_WIDTH_US &&
                STROBE_D8_PULSE0_US <= STROBE_SW_MAX_US,
                "D8 default pulse width out of range");
-_Static_assert(STROBE_LIVE_SPAN_MAX_US == 30000u,
-               "live span limit stays 30 ms until WP5 independent review");
+_Static_assert(STROBE_LIVE_WATCH_MAX_US == 30000u,
+               "live watched window must stay 30 ms to fit 32.768 ms ADC0 ring");
+_Static_assert(STROBE_LIVE_SPAN_MAX_US == 150000u,
+               "D3 live span limit is 150 ms (WP5)");
 
 // D4 upstream PiTrac driver & putter start-to-start interval vectors (us).
 // Source: PiTracLM/PiTrac main configurations.json (`kStrobePulseVectorDriver`
@@ -182,27 +184,46 @@ strobe_burst_err_t strobe_profile_from_slots(float speed_mps,
     return strobe_validate_profile(out, (uint32_t)STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US);
 }
 
-size_t strobe_encode_profile(const strobe_profile_t *p,
-                             uint32_t *words,
-                             size_t capacity) {
+static size_t encode_profile_with_oh(const strobe_profile_t *p,
+                                     uint32_t width_overhead_us,
+                                     uint32_t min_width_us,
+                                     uint32_t gap_overhead_us,
+                                     uint32_t *words,
+                                     size_t capacity) {
     if (!p || !words || p->count < 1u || p->count > STROBE_PROFILE_MAX_PULSES) return 0u;
     const size_t needed = 2u * (size_t)p->count + 1u;
     if (capacity < needed) return 0u;
 
     for (uint32_t i = 0; i < p->count; i++) {
-        // Never encode 0 as a width word (0 is strobe_burst.pio's end sentinel).
-        if (p->width_us[i] < STROBE_PIO_MIN_WIDTH_US) return 0u;
-        if (i + 1u < p->count && p->gap_us[i] < STROBE_PIO_GAP_OVERHEAD_US) return 0u;
+        // Never encode 0 as a width word (0 is the PIO program's end sentinel).
+        if (p->width_us[i] < min_width_us || p->width_us[i] <= width_overhead_us) return 0u;
+        if (i + 1u < p->count && p->gap_us[i] < gap_overhead_us) return 0u;
     }
 
     size_t n = 0u;
     for (uint32_t i = 0; i < p->count; i++) {
-        words[n++] = p->width_us[i] - STROBE_PIO_WIDTH_OVERHEAD_US;
+        words[n++] = p->width_us[i] - width_overhead_us;
         bool last = (i + 1u == p->count);
-        words[n++] = last ? 0u : (p->gap_us[i] - STROBE_PIO_GAP_OVERHEAD_US);
+        words[n++] = last ? 0u : (p->gap_us[i] - gap_overhead_us);
     }
     words[n++] = 0u;
     return n;
+}
+
+size_t strobe_encode_profile(const strobe_profile_t *p,
+                             uint32_t *words,
+                             size_t capacity) {
+    return encode_profile_with_oh(p, STROBE_PIO_WIDTH_OVERHEAD_US,
+                                  STROBE_PIO_MIN_WIDTH_US,
+                                  STROBE_PIO_GAP_OVERHEAD_US, words, capacity);
+}
+
+size_t strobe_encode_profile_tail(const strobe_profile_t *p,
+                                  uint32_t *words,
+                                  size_t capacity) {
+    return encode_profile_with_oh(p, STROBE_PIO_TAIL_WIDTH_OVERHEAD_US,
+                                  STROBE_PIO_TAIL_MIN_WIDTH_US,
+                                  STROBE_PIO_TAIL_GAP_OVERHEAD_US, words, capacity);
 }
 
 strobe_burst_err_t strobe_profile_reconcile_stage0(const strobe_profile_t *planned,

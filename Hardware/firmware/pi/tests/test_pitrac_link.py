@@ -3609,6 +3609,7 @@ class InStepWithTheFirmware(Base):
                             ('SHOT_F_TEST', pl.SHOT_F_TEST), ('SHOT_F_SPEED_VALID', pl.SHOT_F_SPEED_VALID),
                             ('SHOT_F_FALLBACK', pl.SHOT_F_FALLBACK), ('SHOT_F_LIVE', pl.SHOT_F_LIVE),
                             ('SHOT_F_LATE', pl.SHOT_F_LATE),
+                            ('SHOT_PEAK_UNWATCHED', pl.SHOT_PEAK_UNWATCHED),
                             ('E_MISMATCH', pl.E_LINK_MISMATCH), ('E_STALE', pl.E_LINK_STALE),
                             ('E_SESSION', pl.E_LINK_SESSION), ('E_PI_RULE', pl.E_LINK_PI_RULE),
                             ('E_LENGTH', pl.E_LINK_LENGTH), ('E_UNKNOWN', pl.E_LINK_UNKNOWN)):
@@ -3718,6 +3719,42 @@ class WP6ShotReport(unittest.TestCase):
         self.assertEqual((rc, err), (0, ''))
         obj = _json.loads(out)
         self.assertTrue(obj['used_fallback'] and obj['interval_uncertain'] and obj['lut_flags'] == 0)
+
+    def test_live_shot_report_watched_and_unwatched(self):
+        import json as _json
+        clock = Clock()
+        board = FakeBoard(clock, proto=5, version=(1, 47))
+        live_flags = pl.SHOT_F_SPEED_VALID | pl.SHOT_F_LIVE
+        # 6-pulse D3 putter burst: 2 watched (8920, 8980 mA) + 4 unwatched (0xFFFF).
+        hdr = struct.pack(pl.SHOT_HDR, 0, 12, 234567, live_flags, 1, 5, 0, 3, 0,
+                          12000, 12100000, 2200, 100, 0, 0, 3000, pl.SHOT_NO_LUT_BIN, 0, 220, 0, 6)
+        rises = (0, 5000, 35000, 65000, 95000, 145000)
+        peaks = (8920, 8980, pl.SHOT_PEAK_UNWATCHED, pl.SHOT_PEAK_UNWATCHED,
+                 pl.SHOT_PEAK_UNWATCHED, pl.SHOT_PEAK_UNWATCHED)
+        pulses = b''.join(struct.pack(pl.SHOT_PULSE, r, 9, ma) for r, ma in zip(rises, peaks))
+        board.shot_payload = hdr + pulses
+
+        link = pl.Link(board, clock=clock)
+        s = link.shot_report()
+        self.assertTrue(s['live'] and s['speed_valid'] and not s['used_fallback'])
+        self.assertEqual(len(s['pulses']), 6)
+        self.assertEqual(s['pulses'][0]['peak_ma'], 8920)
+        self.assertEqual(s['pulses'][1]['peak_ma'], 8980)
+        for i in range(2, 6):
+            self.assertEqual(s['pulses'][i]['peak_ma'], pl.SHOT_PEAK_UNWATCHED)
+
+        rc, out, err = main_in_process(['shot-last'], board, clock)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('6 (LIVE)', out)
+        self.assertIn('peak= 8920 mA', out)
+        self.assertIn('peak= 8980 mA', out)
+        self.assertIn('peak=unwatched (>30 ms)', out)
+
+        rc, out, err = main_in_process(['shot-last', '--json'], board, clock)
+        self.assertEqual((rc, err), (0, ''))
+        obj = _json.loads(out)
+        self.assertTrue(obj['live'])
+        self.assertEqual([p['peak_ma'] for p in obj['pulses']], list(peaks))
 
 
 if __name__ == '__main__':
