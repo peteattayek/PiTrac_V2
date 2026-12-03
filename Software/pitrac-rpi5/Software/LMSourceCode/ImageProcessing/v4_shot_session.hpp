@@ -1,0 +1,157 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Copyright (C) 2026 PiTrac contributors
+ *
+ * v4_shot_session.hpp -- Board v4 M4/M5 Shot-Session Controller (P6 + P10).
+ *
+ * Orchestrates the continuous fail-closed session loop on top of:
+ *   - IBoardControlClient (pitrac-boardd Protocol 5: set_cameras_ready,
+ *     verify_live_readiness, arm_shot, disarm_shot, get_shot_report)
+ *   - ICameraCaptureBackend (dual Mira220 free-running Ready-for-Hit check
+ *     and slave-triggered shot capture)
+ *   - ShotJoiner (cross-generation isolation & ambiguity recovery)
+ *   - V2ShotPipeline (multi-pulse stereo metrology + honest MetricValidity)
+ *
+ * Pure C++20 with injectable detection/saving/publishing callbacks so the
+ * full state machine compiles and runs deterministically in host unit tests.
+ */
+
+#pragma once
+
+#include "camera_backend.hpp"
+#include "shot_joiner.hpp"
+#include "v2_shot_pipeline.hpp"
+#include "v4_board_client.hpp"
+
+#include <cstdint>
+#include <functional>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace golf_sim::v4 {
+
+enum class SessionMode {
+    kStandby = 0,
+    kDry = 1,
+    kLive = 2,
+};
+
+enum class SessionState {
+    kInit = 0,
+    kStandby = 1,
+    kWaitingForReadyBall = 2,
+    kArmed = 3,
+    kDegraded = 4,
+};
+
+const char* SessionModeName(SessionMode mode);
+const char* SessionStateName(SessionState state);
+SessionMode ParseSessionMode(const std::string& raw);
+
+struct ReadyBallGateConfig {
+    bool require_ready_ball = true;
+    float min_confidence = 0.55f;
+    double min_radius_px = 20.0;
+    double max_radius_px = 180.0;
+    // Optional light-sheet X boundary in native 1600 px coordinates (0 = disabled).
+    double sheet_x_boundary_px = 0.0;
+    bool tee_side_is_left = true;
+    int consecutive_hits_required = 2;
+    uint32_t preview_exposure_us = 25000;
+    uint32_t preview_analogue_gain = 0;
+    int preview_poll_timeout_ms = 200;
+};
+
+// P6 Ready-for-Hit geometric check: ball in FOV with valid confidence, radius,
+// sensor-border clearance, and (when configured) positioned behind the light sheet.
+bool IsBallInReadyZone(const BallDetection2D& det, const ReadyBallGateConfig& cfg);
+
+struct BoardV4SessionConfig {
+    SessionMode mode = SessionMode::kStandby;
+    ReadyBallGateConfig ready_gate{};
+    ShotJoinerConfig joiner_cfg{};
+    V2ShotPipelineConfig pipeline_cfg{};
+    uint32_t shot_analogue_gain = 4;
+    int max_consecutive_recovery_failures = 3;
+};
+
+struct BoardV4SessionHooks {
+    using DetectBallsFn = std::function<std::vector<BallDetection2D>(CameraRole, const RawFrame&)>;
+    using SaveImagesFn = std::function<std::vector<std::string>(const JoinedShotBundle&)>;
+    using PublishResultFn = std::function<bool(const V2ProcessedShot&, const std::string& json_payload)>;
+    using LogFn = std::function<void(const std::string& level, const std::string& message)>;
+
+    DetectBallsFn detect_balls;
+    SaveImagesFn save_images;
+    PublishResultFn publish_result;
+    SameCameraSpinPredictFn spin_predict;
+    ShotJoiner::ShouldStopFn should_stop;
+    LogFn log;
+};
+
+struct SessionStepReport {
+    SessionState state = SessionState::kInit;
+    bool ready_ball_seen = false;
+    bool armed_this_step = false;
+    bool shot_processed = false;
+    bool shot_published = false;
+    bool recovered_this_step = false;
+    std::optional<JoinOutcome> join_outcome;
+    std::optional<V2ProcessedShot> processed_shot;
+    std::string detail;
+};
+
+class BoardV4SessionController {
+public:
+    BoardV4SessionController(
+        ICameraCaptureBackend& backend,
+        IBoardControlClient& board,
+        StereoRigCalibration rig,
+        BoardV4SessionConfig cfg = {},
+        BoardV4SessionHooks hooks = {},
+        ShotJoiner::ClockMsFn clock_ms = nullptr);
+
+    // Notify boardd cameras_ready=true, inspect capabilities, and enter initial state.
+    bool Start(std::string& err_out);
+
+    // Execute one bounded iteration of the session state machine.
+    SessionStepReport StepOnce();
+
+    // Disarm MCU if needed and mark cameras_ready=false cleanly.
+    void Stop();
+
+    SessionMode RequestedMode() const { return cfg_.mode; }
+    SessionMode EffectiveMode() const { return effective_mode_; }
+    SessionState State() const { return state_; }
+    uint64_t ShotsProcessed() const { return shots_processed_; }
+    uint64_t ShotsPublished() const { return shots_published_; }
+    int ConsecutiveRecoveryFailures() const { return consecutive_recovery_failures_; }
+    const BoardStatusSnapshot& LastStatus() const { return last_status_; }
+
+private:
+    void Log(const std::string& level, const std::string& msg) const;
+    SessionStepReport StepStandby();
+    SessionStepReport StepWaitingForReadyBall();
+    SessionStepReport StepArmedCycle();
+
+    ICameraCaptureBackend& backend_;
+    IBoardControlClient& board_;
+    StereoRigCalibration rig_;
+    BoardV4SessionConfig cfg_;
+    BoardV4SessionHooks hooks_;
+    ShotJoiner joiner_;
+
+    bool started_ = false;
+    bool cameras_ready_sent_ = false;
+    SessionMode effective_mode_ = SessionMode::kStandby;
+    SessionState state_ = SessionState::kInit;
+    BoardStatusSnapshot last_status_{};
+
+    int ready_streak_ = 0;
+    int consecutive_recovery_failures_ = 0;
+    uint64_t shots_processed_ = 0;
+    uint64_t shots_published_ = 0;
+};
+
+}  // namespace golf_sim::v4

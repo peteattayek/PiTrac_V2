@@ -139,6 +139,7 @@ class BoardDaemonCore:
         self._cameras_ready: bool = False
         self._fresh_live_attestation_valid: bool = False
         self._live_attestation_epoch: int = -1
+        self._dry_beam_owned: bool = False
 
     def _invalidate_live_attestation_locked(self) -> None:
         self._fresh_live_attestation_valid = False
@@ -264,6 +265,8 @@ class BoardDaemonCore:
             "power_state": power_name,
             "fault": fault_name,
             "fault_code": fault_code,
+            "shot_armed": bool(self.leases.shot_armed),
+            "armed_live": bool(self.leases.armed_live),
             "raw_status": self._last_status,
             "capabilities": self._capabilities.to_dict(),
             "gates": gates,
@@ -281,6 +284,11 @@ class BoardDaemonCore:
                 res = self._run_ticketed_cli_locked("shot disarm", intent="disarm_shot")
                 if res["outcome"] != "done" or res["status"] != 0 or "ERR:" in res["output"]:
                     return False
+            if self._dry_beam_owned and self._capabilities.ticketed_cli:
+                try:
+                    self._run_ticketed_cli_locked("beam off", intent="disarm_shot_beam_off")
+                finally:
+                    self._dry_beam_owned = False
             raw = link.status()
             self._last_status = raw
             self._last_status_ms = self._clock_ms()
@@ -490,6 +498,21 @@ class BoardDaemonCore:
                             "LIVE_NOT_ATTESTED",
                             "Live strobe arming requires WP5 Checkpoint 3 (1.63+) and fresh verify_live_readiness attestation",
                         )
+                    enable_beam_for_dry = (not live) and bool(params.get("enable_beam_for_dry", False))
+                    if enable_beam_for_dry:
+                        beam_res = self._run_ticketed_cli_locked("beam on", intent="arm_shot_dry_beam_on")
+                        beam_out = beam_res["output"]
+                        if (
+                            beam_res["outcome"] != "done"
+                            or beam_res["status"] != 0
+                            or "REFUSED" in beam_out
+                            or "ERR:" in beam_out
+                        ):
+                            raise LeaseError(
+                                "BOARD_REFUSED",
+                                beam_out.strip() or f"MCU refused 'beam on' (outcome={beam_res['outcome']})",
+                            )
+                        self._dry_beam_owned = True
                     arm_cmd = "shot arm live" if live else "shot arm"
                     arm_intent = "arm_shot_live" if live else "arm_shot_dry"
                     cli_res = self._run_ticketed_cli_locked(arm_cmd, intent=arm_intent)
@@ -502,6 +525,11 @@ class BoardDaemonCore:
                     ):
                         if live:
                             self._invalidate_live_attestation_locked()
+                        if enable_beam_for_dry and self._dry_beam_owned:
+                            try:
+                                self._run_ticketed_cli_locked("beam off", intent="arm_shot_dry_beam_rollback")
+                            finally:
+                                self._dry_beam_owned = False
                         raise LeaseError(
                             "BOARD_REFUSED",
                             out_text.strip() or f"MCU refused '{arm_cmd}' (outcome={cli_res['outcome']})",

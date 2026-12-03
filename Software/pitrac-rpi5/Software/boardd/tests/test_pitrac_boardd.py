@@ -526,13 +526,16 @@ class TestPitracBoarddM1(unittest.TestCase):
             self.assertEqual(ref["error"], "BOARD_REFUSED")
             self.assertFalse(core5.leases.shot_armed)
 
-            # Successful dry arm issues `shot arm` over ticketed CLI
+            # Successful dry arm issues `shot arm` over ticketed CLI and exposes shot_armed in get_status
             board5.cli_overrides["shot arm"] = "shot ARMED (dry only, hand RH, mode lut).\n"
             arm = core5.handle_request(self.cam, {"op": "arm_shot", "params": {"strobe_live": False}})
             self.assertTrue(arm["ok"])
             self.assertEqual(arm["data"]["generation"], 1)
             self.assertFalse(arm["data"]["strobe_live"])
             self.assertIn("shot arm", board5.executed_commands)
+            st_armed = core5.handle_request(self.cam, {"op": "get_status"})
+            self.assertTrue(st_armed["data"]["shot_armed"])
+            self.assertFalse(st_armed["data"]["armed_live"])
 
             # Encode a real Protocol 5 LINK_SHOT_REPORT (dry LUT bin 60, 3 pulses, peak_ma=0)
             pulses = [(0, 9, 0), (789, 10, 0), (1578, 12, 0)]
@@ -604,6 +607,21 @@ class TestPitracBoarddM1(unittest.TestCase):
             dis = core5.handle_request(self.cam, {"op": "disarm_shot"})
             self.assertTrue(dis["ok"])
             self.assertIn("shot disarm", board5.executed_commands)
+            st_idle = core5.handle_request(self.cam, {"op": "get_status"})
+            self.assertFalse(st_idle["data"]["shot_armed"])
+
+            # Optional enable_beam_for_dry turns beam on before `shot arm` and beam off on disarm
+            board5.executed_commands.clear()
+            board5.cli_overrides["beam on"] = "beam ON at 104166 Hz, 2.00 % duty\n"
+            board5.cli_overrides["beam off"] = "beam off\n"
+            arm_b = core5.handle_request(
+                self.cam, {"op": "arm_shot", "params": {"strobe_live": False, "enable_beam_for_dry": True}}
+            )
+            self.assertTrue(arm_b["ok"])
+            self.assertEqual(board5.executed_commands[:2], ["beam on", "shot arm"])
+            dis_b = core5.handle_request(self.cam, {"op": "disarm_shot"})
+            self.assertTrue(dis_b["ok"])
+            self.assertEqual(board5.executed_commands[-2:], ["shot disarm", "beam off"])
 
             # 1.46 DRY ONLY must still refuse verify_live_readiness
             v146 = core5.handle_request(self.web, {"op": "verify_live_readiness"})

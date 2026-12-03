@@ -67,11 +67,13 @@ struct ShotJoinerConfig {
 class ShotJoiner {
 public:
     using ClockMsFn = std::function<int64_t()>;
+    using ShouldStopFn = std::function<bool()>;
 
     ShotJoiner(ICameraCaptureBackend& backend,
                IBoardControlClient& board,
                ShotJoinerConfig cfg = {},
-               ClockMsFn clock_ms = nullptr);
+               ClockMsFn clock_ms = nullptr,
+               ShouldStopFn should_stop = nullptr);
 
     // Explicitly verify MCU disarm + drain/resync cameras after ANY ambiguous generation.
     bool RecoverAfterAmbiguity(bool full_stream_reset, std::string& error_out);
@@ -97,6 +99,7 @@ private:
     IBoardControlClient& board_;
     ShotJoinerConfig cfg_;
     ClockMsFn clock_ms_;
+    ShouldStopFn should_stop_;
 
     bool armed_ = false;
     bool recovery_required_ = false;

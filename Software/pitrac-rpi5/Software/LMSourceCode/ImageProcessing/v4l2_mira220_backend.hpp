@@ -119,6 +119,10 @@ public:
         return role == CameraRole::kCam0 ? cam0_ : cam1_;
     }
 
+    // Optional Mira220 analogue gain applied before STREAMON in EnterSlaveTriggeredMode (0 = keep default).
+    void SetShotAnalogueGain(uint32_t analogue_gain) { shot_analogue_gain_ = analogue_gain; }
+    uint32_t ShotAnalogueGain() const { return shot_analogue_gain_; }
+
 private:
     bool SwitchOneCameraToSlave(const PhysicalCameraWitness& cam, std::string& error_out);
 
@@ -131,6 +135,7 @@ private:
     bool commissioned_ = false;
     CameraOperatingMode mode_ = CameraOperatingMode::kClosed;
     CapturePixelFormat active_format_ = CapturePixelFormat::kGrey8;
+    uint32_t shot_analogue_gain_ = 0;
 
     PhysicalCameraWitness cam0_{};
     PhysicalCameraWitness cam1_{};

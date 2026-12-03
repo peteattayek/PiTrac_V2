@@ -13,6 +13,7 @@
 #include "v2_spin_estimator.hpp"
 #include "v4_board_client.hpp"
 #include "v4_hardware_profile.hpp"
+#include "v4_shot_session.hpp"
 #include "v4l2_mira220_backend.hpp"
 
 #include <cmath>
@@ -149,21 +150,41 @@ public:
     uint32_t next_gen = 1;
     int64_t arm_ack_ns = 1000000000LL;
     bool mcu_armed = false;
+    bool cameras_ready = false;
+    bool detected_dry_pass_arm = true;
+    bool live_strobe_attestation = true;
+    bool live_attested = true;
+    std::string fw_version_str = "1.64";
+    int arm_calls = 0;
     int disarm_calls = 0;
+    int set_cameras_ready_calls = 0;
     bool disarm_succeeds = true;
     uint32_t transport_epoch = 1;
     int fault_code = 0;
     std::deque<BoardShotReport> reports;
+    std::function<void(bool, uint32_t)> on_arm;
 
     bool AcquireShotSessionLease(std::string& lease_id_out, std::string&) override {
         lease_id_out = "shot-1";
         return true;
     }
     bool ReleaseShotSessionLease(const std::string&, std::string&) override { return true; }
-    bool ArmOneShot(bool, uint32_t& gen_out, int64_t& ack_ns_out, std::string&) override {
+    bool SetCamerasReady(bool ready, std::string&) override {
+        cameras_ready = ready;
+        ++set_cameras_ready_calls;
+        return true;
+    }
+    bool VerifyLiveReadiness(bool& attested_out, std::string& detail_out) override {
+        attested_out = live_attested;
+        detail_out = live_attested ? "" : "strobe live is OFF";
+        return true;
+    }
+    bool ArmOneShot(bool live, uint32_t& gen_out, int64_t& ack_ns_out, std::string&) override {
+        ++arm_calls;
         mcu_armed = true;
         gen_out = next_gen++;
         ack_ns_out = arm_ack_ns;
+        if (on_arm) on_arm(live, gen_out);
         return true;
     }
     bool DisarmAndVerifyIdle(std::string& err_out) override {
@@ -181,6 +202,12 @@ public:
         status_out.fault_code = fault_code;
         status_out.mcu_armed = mcu_armed;
         status_out.transport_epoch = transport_epoch;
+        status_out.detected_dry_pass_arm = detected_dry_pass_arm;
+        status_out.live_strobe_attestation = live_strobe_attestation;
+        status_out.binary_shot_report = detected_dry_pass_arm;
+        status_out.can_arm_dry = cameras_ready && detected_dry_pass_arm && fault_code == 0;
+        status_out.can_arm_live = status_out.can_arm_dry && live_strobe_attestation && live_attested;
+        status_out.fw_version_str = fw_version_str;
         return true;
     }
     bool FetchRetainedReport(std::optional<BoardShotReport>& report_out, std::string&) override {
@@ -785,6 +812,228 @@ void TestEndToEndV2ShotPipelineStereoAndMonoWithholding() {
     CHECK(mono_json.find("\"publish_eligible\":false") != std::string::npos, "MONO JSON must set publish_eligible:false");
 }
 
+// ---------------------------------------------------------------------------
+// 8. P6 Ready-for-Hit Geometric Gate & Session Mode Parsing
+// ---------------------------------------------------------------------------
+void TestReadyBallGateGeometryAndModes() {
+    CHECK(ParseSessionMode("") == SessionMode::kStandby, "Empty mode defaults to standby");
+    CHECK(ParseSessionMode("standby") == SessionMode::kStandby, "standby parses");
+    CHECK(ParseSessionMode("DRY") == SessionMode::kDry, "DRY parses");
+    CHECK(ParseSessionMode("live") == SessionMode::kLive, "live parses");
+    CHECK(ParseSessionMode("bogus") == SessionMode::kStandby, "Unknown mode fails safe to standby");
+
+    ReadyBallGateConfig g{};
+    g.min_confidence = 0.55f;
+    g.min_radius_px = 20.0;
+    g.max_radius_px = 180.0;
+    g.sheet_x_boundary_px = 800.0;
+    g.tee_side_is_left = true;
+
+    BallDetection2D ok_ball{638.0, 900.0, 60.0, 0.95f, false, false, 1.0, 0.0};
+    CHECK(IsBallInReadyZone(ok_ball, g), "Valid ball behind left tee-side sheet must pass");
+
+    BallDetection2D low_conf = ok_ball;
+    low_conf.confidence = 0.40f;
+    CHECK(!IsBallInReadyZone(low_conf, g), "Low confidence ball must fail");
+
+    BallDetection2D clipped_edge = ok_ball;
+    clipped_edge.cx_px = 30.0;
+    CHECK(!IsBallInReadyZone(clipped_edge, g), "Ball clipped by left FOV edge must fail");
+
+    BallDetection2D crossed_sheet = ok_ball;
+    crossed_sheet.cx_px = 760.0;  // 760 + 60 = 820 > 800
+    CHECK(!IsBallInReadyZone(crossed_sheet, g), "Ball crossing sheet X boundary must fail");
+
+    g.tee_side_is_left = false;
+    BallDetection2D rh_ball{950.0, 900.0, 60.0, 0.95f, false, false, 1.0, 0.0};
+    CHECK(IsBallInReadyZone(rh_ball, g), "Ball on right tee side must pass when tee_side_is_left=false");
+    CHECK(!IsBallInReadyZone(ok_ball, g), "Ball on wrong side of sheet must fail");
+}
+
+// ---------------------------------------------------------------------------
+// 9. M4/M5 Session Controller: cameras_ready, P6 Ready Gate, Dry/Live Loop & Recovery
+// ---------------------------------------------------------------------------
+void TestSessionControllerDryLiveAndRecoveryLoop() {
+    auto v4l2 = std::make_unique<FakeV4L2Ops>();
+    auto* v4l2_raw = v4l2.get();
+    auto i2c = std::make_unique<FakeI2COps>();
+    auto lock = std::make_unique<FakeLockOps>();
+    V4L2Mira220Backend backend(std::move(v4l2), std::move(i2c), std::move(lock));
+
+    PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "F1", true};
+    PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "F1", true};
+    std::string err;
+    CHECK(backend.OpenAndCommission(c0, c1, err), "Commission must succeed: " + err);
+    backend.SetShotAnalogueGain(4);
+
+    // Build a calibrated stereo rig + synthetic 50 m/s detections (non-uniform pulse times)
+    StereoRigCalibration rig{};
+    rig.cam0.fx = 2380.0; rig.cam0.fy = 2380.0; rig.cam0.cx = 800.0; rig.cam0.cy = 700.0; rig.cam0.validated = true;
+    rig.cam1 = rig.cam0;
+    rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+    rig.t_world_cam0 = {0.0, -0.70, 0.20};
+    rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+    rig.t_10 = {-0.18, 0.0, 0.0};
+    rig.world_registered = true;
+
+    const std::vector<double> t_us = {0.0, 1500.0, 4200.0, 6200.0};
+    const Vec3d p0 = {-0.05, 0.0, 0.05};
+    const Vec3d v0 = {50.0 * std::cos(12.0 * kPi / 180.0), 0.0, 50.0 * std::sin(12.0 * kPi / 180.0)};
+    const Mat3d R_cam0_from_world = MatTranspose(rig.R_world_from_cam0);
+    std::vector<BallDetection2D> shot_det0, shot_det1;
+    for (double tu : t_us) {
+        const double t = tu * 1e-6;
+        const Vec3d pw = {p0[0] + v0[0] * t, p0[1] + v0[1] * t, p0[2] + v0[2] * t - 0.5 * 9.80665 * t * t};
+        const Vec3d pc0 = MatMulVec(R_cam0_from_world, {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+        const Vec3d pc1 = {pc0[0] + rig.t_10[0], pc0[1] + rig.t_10[1], pc0[2] + rig.t_10[2]};
+        const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+        const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+        shot_det0.push_back(BallDetection2D{uv0[0], uv0[1], 60.0, 0.96f, false, false, 1.0, 0.5});
+        shot_det1.push_back(BallDetection2D{uv1[0], uv1[1], 60.0, 0.96f, false, false, 1.0, 0.5});
+    }
+
+    // 1) LIVE controller with P6 ready ball gate: fail-closed when not attested, then live shot + CAM_TIMEOUT recovery!
+    FakeBoardClient board;
+    board.live_attested = false;
+    int64_t fake_now_ms = 1000;
+    uint32_t next_seq = 50;
+    bool inject_cam_timeout = false;
+
+    board.on_arm = [&](bool live, uint32_t gen) {
+        board.arm_ack_ns = fake_now_ms * 1000000LL;
+        const int64_t frame_ts = board.arm_ack_ns + 5000000LL;
+        v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq, frame_ts));
+        v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(next_seq, frame_ts + 200000LL));
+        ++next_seq;
+        BoardShotReport rep = MakeCleanReport(77, gen, live ? StrobeMode::kLive : StrobeMode::kDry);
+        for (size_t k = 0; k < t_us.size(); ++k) {
+            rep.scheduled_pulses.push_back(ScheduledPulse{static_cast<uint8_t>(k), t_us[k] - 10.0, 20.0, live});
+        }
+        if (inject_cam_timeout) {
+            rep.cam_outcome = CamHandshakeOutcome::kTimeout;
+            rep.completion_state = BurstCompletionState::kAborted;
+        }
+        board.reports.push_back(rep);
+        board.mcu_armed = false;
+    };
+
+    BoardV4SessionConfig cfg{};
+    cfg.mode = SessionMode::kLive;
+    cfg.ready_gate.require_ready_ball = true;
+    cfg.ready_gate.consecutive_hits_required = 2;
+    cfg.ready_gate.sheet_x_boundary_px = 800.0;
+    cfg.ready_gate.tee_side_is_left = true;
+    cfg.joiner_cfg.join_deadline_ms = 50;
+    cfg.joiner_cfg.max_idle_wait_ms = 200;
+
+    std::vector<V2ProcessedShot> published;
+    BoardV4SessionHooks hooks{};
+    bool wrong_side_phase = true;
+    hooks.detect_balls = [&](CameraRole role, const RawFrame&) -> std::vector<BallDetection2D> {
+        if (backend.GetMode() == CameraOperatingMode::kFreeRunningPreview) {
+            if (wrong_side_phase) {
+                // Wrong side of sheet on both cameras -> must NOT advance ready streak
+                return {BallDetection2D{900.0, 900.0, 60.0, 0.96f, false, false, 1.0, 0.0}};
+            }
+            return {BallDetection2D{638.0, 900.0, 60.0, 0.96f, false, false, 1.0, 0.0}};
+        }
+        return role == CameraRole::kCam0 ? shot_det0 : shot_det1;
+    };
+    hooks.publish_result = [&](const V2ProcessedShot& s, const std::string&) {
+        published.push_back(s);
+        return true;
+    };
+
+    BoardV4SessionController ctrl(backend, board, rig, cfg, hooks, [&]() { fake_now_ms += 5; return fake_now_ms; });
+    CHECK(ctrl.Start(err), "Controller Start() failed: " + err);
+    CHECK(board.cameras_ready, "Start() must notify pitrac-boardd cameras_ready=true");
+    CHECK(ctrl.State() == SessionState::kWaitingForReadyBall, "Must begin in WAITING_FOR_BALL");
+
+    // Preview step 1: wrong side on both cameras -> stays WAITING
+    v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq++, 2000000LL));
+    auto r1 = ctrl.StepOnce();
+    CHECK(!r1.ready_ball_seen && ctrl.State() == SessionState::kWaitingForReadyBall, "Wrong-side ball must not ready");
+
+    // Preview steps 2 & 3: 2 consecutive tee-side hits -> transitions to ARMED
+    wrong_side_phase = false;
+    v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq++, 3000000LL));
+    auto r2 = ctrl.StepOnce();
+    CHECK(r2.ready_ball_seen && ctrl.State() == SessionState::kWaitingForReadyBall, "Need 2 consecutive ready hits");
+    v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq++, 4000000LL));
+    auto r3 = ctrl.StepOnce();
+    CHECK(r3.ready_ball_seen && ctrl.State() == SessionState::kArmed, "2nd hit must transition to ARMED");
+
+    // Live arm MUST be blocked while live_attested == false
+    auto r_blk = ctrl.StepOnce();
+    CHECK(!r_blk.armed_this_step && board.arm_calls == 0, "Unattested live mode must NOT arm MCU");
+
+    // Attest live -> arm, join, compute stereo 50 m/s, publish_eligible=true, return to WAITING_FOR_BALL
+    board.live_attested = true;
+    auto r_live = ctrl.StepOnce();
+    CHECK(r_live.armed_this_step && r_live.shot_processed && r_live.shot_published, "Attested live shot must succeed");
+    CHECK(published.size() == 1 && published[0].publish_eligible, "Live stereo shot must be publish_eligible");
+    CHECK_NEAR(*published[0].speed_mps, 50.0, 0.3, "Session live stereo speed");
+    CHECK(ctrl.State() == SessionState::kWaitingForReadyBall, "Must return to WAITING_FOR_BALL for next shot");
+
+    // Next cycle: trigger CAM_TIMEOUT -> ZERO hit published, automatic full recovery, next shot succeeds!
+    v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq++, 5000000LL));
+    (void)ctrl.StepOnce();
+    v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq++, 6000000LL));
+    (void)ctrl.StepOnce();
+    CHECK(ctrl.State() == SessionState::kArmed, "Re-entered ARMED for shot 2");
+
+    inject_cam_timeout = true;
+    auto r_to = ctrl.StepOnce();
+    CHECK(!r_to.shot_processed && published.size() == 1, "CAM_TIMEOUT must NEVER publish a hit");
+    CHECK(r_to.join_outcome == JoinOutcome::kCameraTimeoutReported, "Expected kCameraTimeoutReported");
+    CHECK(r_to.recovered_this_step, "Controller must auto-recover after CAM_TIMEOUT");
+    CHECK(ctrl.State() == SessionState::kWaitingForReadyBall, "After recovery, return to WAITING_FOR_BALL");
+
+    // Clean stop must disarm and clear cameras_ready=false
+    ctrl.Stop();
+    CHECK(!board.cameras_ready, "Stop() must clear cameras_ready=false on pitrac-boardd");
+
+    // 2) Verify retained non-destructive LINK_SHOT_REPORT register (stale pre-arm report
+    //    stays readable on every poll until a new shot fires and must NEVER trigger false join/abort!)
+    struct RetainedRegisterBoard final : public IBoardControlClient {
+        BoardShotReport retained = MakeCleanReport(99, 1, StrobeMode::kDry);
+        bool armed = false;
+        int polls = 0;
+        bool AcquireShotSessionLease(std::string& id, std::string&) override { id = "s"; return true; }
+        bool ReleaseShotSessionLease(const std::string&, std::string&) override { return true; }
+        bool ArmOneShot(bool, uint32_t& g, int64_t& ts, std::string&) override {
+            armed = true; g = 1; ts = 10000000LL; return true;
+        }
+        bool DisarmAndVerifyIdle(std::string&) override { armed = false; return true; }
+        bool PollFreshStatus(BoardStatusSnapshot& st) override {
+            st.reachable = true; st.stale = false; st.fault_code = 0; st.mcu_armed = armed; st.transport_epoch = 1;
+            return true;
+        }
+        bool FetchRetainedReport(std::optional<BoardShotReport>& out, std::string&) override {
+            ++polls;
+            out = retained;  // Non-destructive: always returns last shot report!
+            return true;
+        }
+    } reg_board;
+    reg_board.retained.cam_outcome = CamHandshakeOutcome::kTimeout;  // Stale old CAM_TIMEOUT before arm!
+    CHECK(backend.EnterSlaveTriggeredMode(err), "Slave mode for retained-register test: " + err);
+    int64_t t_reg = 0;
+    ShotJoinerConfig jcfg{};
+    jcfg.max_idle_wait_ms = 60;
+    jcfg.join_deadline_ms = 50;
+    jcfg.heartbeat_interval_ms = 25;
+    ShotJoiner reg_joiner(backend, reg_board, jcfg, [&]() { t_reg += 10; return t_reg; });
+    uint32_t rgen = 0;
+    CHECK(reg_joiner.ArmNextGeneration(false, rgen, err), "Arm with pre-existing retained report must succeed");
+    auto rb = reg_joiner.WaitAndJoinGeneration();
+    CHECK(rb.outcome == JoinOutcome::kTimeoutMissingInputs &&
+          rb.reason.find("no shot activity") != std::string::npos,
+          "Pre-existing retained report must be ignored until idle wait expires, got: " + rb.reason);
+    CHECK(reg_board.polls >= 4, "Must have polled retained report repeatedly without false duplicate abort");
+
+    backend.Close();
+}
+
 }  // namespace
 
 int main() {
@@ -803,7 +1052,11 @@ int main() {
         std::cout << "[PASS] TestSameCameraSpinOffAxisNonzeroRotation\n";
         TestEndToEndV2ShotPipelineStereoAndMonoWithholding();
         std::cout << "[PASS] TestEndToEndV2ShotPipelineStereoAndMonoWithholding\n";
-        std::cout << "ALL 7 C++ M1/M2/M3/M5 REPLAY SUITES PASSED.\n";
+        TestReadyBallGateGeometryAndModes();
+        std::cout << "[PASS] TestReadyBallGateGeometryAndModes\n";
+        TestSessionControllerDryLiveAndRecoveryLoop();
+        std::cout << "[PASS] TestSessionControllerDryLiveAndRecoveryLoop\n";
+        std::cout << "ALL 9 C++ M1/M2/M3/M4/M5 REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

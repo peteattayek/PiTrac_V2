@@ -116,6 +116,10 @@ struct BoardStatusSnapshot {
     bool can_arm_dry = false;
     bool can_arm_live = false;
     bool reconcile_required = false;
+    bool detected_dry_pass_arm = false;
+    bool live_strobe_attestation = false;
+    bool binary_shot_report = false;
+    std::string fw_version_str;
     std::string error;
 };
 
@@ -125,6 +129,16 @@ public:
 
     virtual bool AcquireShotSessionLease(std::string& lease_id_out, std::string& err_out) = 0;
     virtual bool ReleaseShotSessionLease(const std::string& lease_id, std::string& err_out) = 0;
+    virtual bool SetCamerasReady(bool ready, std::string& err_out) {
+        (void)ready;
+        err_out.clear();
+        return true;
+    }
+    virtual bool VerifyLiveReadiness(bool& attested_out, std::string& detail_out) {
+        attested_out = false;
+        detail_out = "verify_live_readiness not implemented";
+        return false;
+    }
     virtual bool ArmOneShot(bool strobe_live, uint32_t& generation_out, int64_t& arm_ack_monotonic_ns_out,
                             std::string& err_out) = 0;
     virtual bool DisarmAndVerifyIdle(std::string& err_out) = 0;
@@ -143,6 +157,8 @@ public:
 
     bool AcquireShotSessionLease(std::string& lease_id_out, std::string& err_out) override;
     bool ReleaseShotSessionLease(const std::string& lease_id, std::string& err_out) override;
+    bool SetCamerasReady(bool ready, std::string& err_out) override;
+    bool VerifyLiveReadiness(bool& attested_out, std::string& detail_out) override;
     bool ArmOneShot(bool strobe_live, uint32_t& generation_out, int64_t& arm_ack_monotonic_ns_out,
                     std::string& err_out) override;
     bool DisarmAndVerifyIdle(std::string& err_out) override;

@@ -218,6 +218,7 @@ pitrac_lm_sources += ([
                         'stereo_reconstructor.cpp',
                         'v2_spin_estimator.cpp',
                         'v2_shot_pipeline.cpp',
+                        'v4_shot_session.cpp',
 ])
 
 pitrac_lm_sources += ([

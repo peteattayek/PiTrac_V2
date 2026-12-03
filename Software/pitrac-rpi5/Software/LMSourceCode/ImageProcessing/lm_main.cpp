@@ -42,6 +42,8 @@
 #include "v4_hardware_profile.hpp"
 #include "v4_board_client.hpp"
 #include "v4l2_mira220_backend.hpp"
+#include "v4_shot_session.hpp"
+#include "ncnn_detector.hpp"
 #include <chrono>
 #include <cstdlib>
 #include <thread>
@@ -899,25 +901,121 @@ static void RunBoardV4SessionLoop() {
         return;
     }
 
-    if (!status.can_arm_live && !status.can_arm_dry) {
-        GS_LOG_MSG(info, "Board v4 firmware is in M1-M3 pre-WP0..WP6 capability tier (1.23): "
-                         "detected-pass arming is gated (CAPABILITY_UNAVAILABLE). "
-                         "Holding verified SHOT_SESSION standby without touching legacy libcamera/lgpio.");
+    // Configure Board v4 M4/M5 session controller (defaults safely to STANDBY unless explicitly requested).
+    BoardV4SessionConfig scfg{};
+    const char* mode_env = std::getenv("PITRAC_V4_SESSION_MODE");
+    scfg.mode = (mode_env && *mode_env) ? ParseSessionMode(mode_env) : SessionMode::kStandby;
+    const char* ready_env = std::getenv("PITRAC_V4_REQUIRE_READY_BALL");
+    if (ready_env && (*ready_env == '0' || *ready_env == 'f' || *ready_env == 'F')) {
+        scfg.ready_gate.require_ready_ball = false;
+    }
+    const char* gain_env = std::getenv("PITRAC_V4_SHOT_GAIN");
+    if (gain_env && *gain_env) {
+        const long g = std::strtol(gain_env, nullptr, 10);
+        if (g >= 0 && g <= 16) scfg.shot_analogue_gain = static_cast<uint32_t>(g);
+    }
+    backend.SetShotAnalogueGain(scfg.shot_analogue_gain);
+    scfg.joiner_cfg.max_idle_wait_ms = 15000;
+
+    // Optional YOLO26 NCNN ball detector (initialized on demand when running dry/live shot loop).
+    std::unique_ptr<NCNNDetector> detector;
+    if (scfg.mode != SessionMode::kStandby) {
+        NCNNDetector::Config dcfg{};
+        dcfg.param_path = "/etc/pitrac/models/yolo26-ball-detector/best.ncnn.param";
+        dcfg.bin_path = "/etc/pitrac/models/yolo26-ball-detector/best.ncnn.bin";
+        dcfg.confidence_threshold = 0.45f;
+        auto det = std::make_unique<NCNNDetector>(dcfg);
+        if (det->Initialize()) {
+            det->WarmUp(1);
+            detector = std::move(det);
+            GS_LOG_MSG(info, "Board v4 YOLO26 NCNN detector initialized for M4/M5 shot loop");
+        } else {
+            GS_LOG_MSG(warning, "Board v4 YOLO26 NCNN init failed; running without ML detections");
+        }
     }
 
-    int tick = 0;
+    const std::string img_dir = "/var/lib/pitrac/images";
+    BoardV4SessionHooks hooks{};
+    hooks.should_stop = []() { return !GolfSimGlobals::golf_sim_running_; };
+    hooks.log = [](const std::string& level, const std::string& msg) {
+        if (level == "error") {
+            GS_LOG_MSG(error, msg);
+        } else if (level == "warning") {
+            GS_LOG_MSG(warning, msg);
+        } else {
+            GS_LOG_MSG(info, msg);
+        }
+    };
+    hooks.detect_balls = [&detector](CameraRole, const RawFrame& frame) {
+        std::vector<BallDetection2D> out;
+        if (!detector || !frame.valid || frame.data.empty()) return out;
+        cv::Mat gray(static_cast<int>(frame.height), static_cast<int>(frame.width), CV_8UC1,
+                     const_cast<uint8_t*>(frame.data.data()), static_cast<size_t>(frame.bytes_per_line));
+        cv::Mat bgr;
+        cv::cvtColor(gray, bgr, cv::COLOR_GRAY2BGR);
+        for (const auto& d : detector->Detect(bgr)) {
+            BallDetection2D b{};
+            b.cx_px = static_cast<double>(d.bbox.x) + 0.5 * static_cast<double>(d.bbox.width);
+            b.cy_px = static_cast<double>(d.bbox.y) + 0.5 * static_cast<double>(d.bbox.height);
+            b.radius_px = 0.25 * (static_cast<double>(d.bbox.width) + static_cast<double>(d.bbox.height));
+            b.confidence = d.confidence;
+            out.push_back(b);
+        }
+        return out;
+    };
+    hooks.save_images = [&img_dir](const JoinedShotBundle& bundle) {
+        std::vector<std::string> saved;
+        std::string safe_key = bundle.event_key;
+        for (char& ch : safe_key) {
+            if (ch == ':' || ch == '/' || ch == ' ') ch = '_';
+        }
+        auto write_one = [&](const std::optional<RawFrame>& f, const char* role) {
+            if (!f.has_value() || !f->valid || f->data.empty()) return;
+            cv::Mat gray(static_cast<int>(f->height), static_cast<int>(f->width), CV_8UC1,
+                         const_cast<uint8_t*>(f->data.data()), static_cast<size_t>(f->bytes_per_line));
+            const std::string fname = "v4_shot_" + safe_key + "_" + role + ".jpg";
+            const std::string full = img_dir + "/" + fname;
+            if (cv::imwrite(full, gray)) {
+                saved.push_back(fname);
+                GsHttpClient::PostImageReady(fname);
+            }
+        };
+        write_one(bundle.cam0_frame, "cam0");
+        write_one(bundle.cam1_frame, "cam1");
+        return saved;
+    };
+    hooks.publish_result = [](const V2ProcessedShot&, const std::string& json_payload) {
+        const std::string reply = GsHttpClient::PostResult(json_payload);
+        return !reply.empty();
+    };
+
+    StereoRigCalibration rig{};
+    BoardV4SessionController controller(backend, board, rig, scfg, std::move(hooks));
+    if (!controller.Start(err)) {
+        GS_LOG_MSG(error, "Board v4 session controller start failed: " + err);
+        backend.Close();
+        (void)board.ReleaseShotSessionLease(lease_id, err);
+        run_exit_code = 2;
+        return;
+    }
+
+    int standby_tick = 0;
     while (GolfSimGlobals::golf_sim_running_) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(250));
-        if (++tick >= 20) {
-            tick = 0;
-            BoardStatusSnapshot hb{};
-            if (!board.PollFreshStatus(hb) || !hb.reachable || hb.reconcile_required) {
-                GS_LOG_MSG(warning, "Board v4 heartbeat degraded (reachable=" + std::to_string(hb.reachable) +
-                    " reconcile_required=" + std::to_string(hb.reconcile_required) + ")");
+        if (controller.State() == SessionState::kStandby || controller.State() == SessionState::kDegraded) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            if (++standby_tick >= 20) {
+                standby_tick = 0;
+                (void)controller.StepOnce();
+            }
+        } else {
+            const SessionStepReport sr = controller.StepOnce();
+            if (!sr.armed_this_step && !sr.shot_processed) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
             }
         }
     }
 
+    controller.Stop();
     backend.Close();
     if (!board.ReleaseShotSessionLease(lease_id, err)) {
         GS_LOG_MSG(warning, "Board v4 lease release warning: " + err);

@@ -705,8 +705,19 @@ bool V4L2Mira220Backend::EnterSlaveTriggeredMode(std::string& error_out) {
     if (!v4l2_ops_->ConfigureMediaGraph(cam0_.media_device, active_format_, error_out) ||
         !v4l2_ops_->ConfigureMediaGraph(cam1_.media_device, active_format_, error_out) ||
         !v4l2_ops_->OpenStream(cam0_.video_device, active_format_, kMira220Width, kMira220Height, stride0, error_out) ||
-        !v4l2_ops_->OpenStream(cam1_.video_device, active_format_, kMira220Width, kMira220Height, stride1, error_out) ||
-        !v4l2_ops_->StreamOn(cam0_.video_device, error_out) ||
+        !v4l2_ops_->OpenStream(cam1_.video_device, active_format_, kMira220Width, kMira220Height, stride1, error_out)) {
+        mode_ = CameraOperatingMode::kClosed;
+        return false;
+    }
+    if (shot_analogue_gain_ > 0) {
+        // Apply calibrated Mira220 analogue gain before STREAMON; exposure lines are overridden by CAM_TRIG in slave mode.
+        if (!v4l2_ops_->SetFreeRunningExposure(cam0_.video_device, 18, 1000, shot_analogue_gain_, error_out) ||
+            !v4l2_ops_->SetFreeRunningExposure(cam1_.video_device, 18, 1000, shot_analogue_gain_, error_out)) {
+            mode_ = CameraOperatingMode::kClosed;
+            return false;
+        }
+    }
+    if (!v4l2_ops_->StreamOn(cam0_.video_device, error_out) ||
         !v4l2_ops_->StreamOn(cam1_.video_device, error_out)) {
         mode_ = CameraOperatingMode::kClosed;
         return false;

@@ -24,11 +24,13 @@ ShotJoiner::ShotJoiner(
     ICameraCaptureBackend& backend,
     IBoardControlClient& board,
     ShotJoinerConfig cfg,
-    ClockMsFn clock_ms)
+    ClockMsFn clock_ms,
+    ShouldStopFn should_stop)
     : backend_(backend),
       board_(board),
       cfg_(cfg),
-      clock_ms_(clock_ms ? std::move(clock_ms) : DefaultMonotonicMs) {}
+      clock_ms_(clock_ms ? std::move(clock_ms) : DefaultMonotonicMs),
+      should_stop_(std::move(should_stop)) {}
 
 void ShotJoiner::LatchAmbiguity(bool full_reset) {
     armed_ = false;
@@ -85,6 +87,17 @@ bool ShotJoiner::ArmNextGeneration(bool strobe_live, uint32_t& generation_out, s
     // Verify known-idle camera baseline BEFORE arming MCU.
     if (!backend_.DrainToIdle(50, seq0_base_, seq1_base_, error_out)) {
         return false;
+    }
+
+    // Snapshot any pre-existing retained MCU shot report BEFORE arming so a
+    // non-destructive-read LINK_SHOT_REPORT register from an earlier shot can
+    // never be mistaken for this newly armed generation.
+    {
+        std::optional<BoardShotReport> pre_rep;
+        std::string pre_err;
+        if (board_.FetchRetainedReport(pre_rep, pre_err) && pre_rep.has_value()) {
+            seen_reports_.insert({pre_rep->mcu_session, pre_rep->shot_seq});
+        }
     }
 
     BoardStatusSnapshot st{};
@@ -151,6 +164,12 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
     };
 
     while (true) {
+        if (!join_deadline_ms.has_value() && should_stop_ && should_stop_()) {
+            bundle.outcome = JoinOutcome::kTimeoutMissingInputs;
+            bundle.reason = "Shutdown requested while armed";
+            LatchAmbiguity(false);
+            return bundle;
+        }
         // 1. Poll CAM0
         RawFrame f0{};
         if (backend_.PollAndDequeue(CameraRole::kCam0, cfg_.poll_step_ms, f0)) {
@@ -195,22 +214,19 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
             bundle.cam1_frame = std::move(f1);
         }
 
-        // 3. Poll retained board shot report
+        // 3. Poll retained board shot report (non-destructive register: already-seen
+        //    (mcu_session, shot_seq) means no NEW shot has completed yet — keep waiting).
         if (!bundle.report.has_value()) {
             std::optional<BoardShotReport> rep;
             std::string fetch_err;
             if (board_.FetchRetainedReport(rep, fetch_err) && rep.has_value()) {
-                start_deadline_if_unset(clock_ms_());
                 const auto rep_key = std::make_pair(rep->mcu_session, rep->shot_seq);
-                if (seen_reports_.count(rep_key) > 0) {
-                    bundle.outcome = JoinOutcome::kDuplicateReport;
-                    bundle.reason = "Duplicate MCU shot report (mcu_session, shot_seq) rejected";
-                    LatchAmbiguity(false);
-                    return bundle;
+                if (seen_reports_.count(rep_key) == 0) {
+                    start_deadline_if_unset(clock_ms_());
+                    seen_reports_.insert(rep_key);
+                    rep->host_generation = active_generation_;
+                    bundle.report = std::move(rep);
                 }
-                seen_reports_.insert(rep_key);
-                rep->host_generation = active_generation_;
-                bundle.report = std::move(rep);
             }
         }
 

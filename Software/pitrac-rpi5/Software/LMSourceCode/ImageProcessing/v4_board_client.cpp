@@ -217,6 +217,39 @@ bool UnixSocketBoardClient::ReleaseShotSessionLease(const std::string& lease_id,
     return true;
 }
 
+bool UnixSocketBoardClient::SetCamerasReady(bool ready, std::string& err_out) {
+    std::string resp;
+    const std::string ready_str = ready ? "true" : "false";
+    if (!SendRpc("{\"op\":\"set_cameras_ready\",\"params\":{\"ready\":" + ready_str + "}}", resp, err_out)) {
+        return false;
+    }
+    if (!JsonContainsTrue(resp, "ok")) {
+        err_out = JsonExtractString(resp, "message");
+        if (err_out.empty()) err_out = "set_cameras_ready rejected";
+        return false;
+    }
+    return true;
+}
+
+bool UnixSocketBoardClient::VerifyLiveReadiness(bool& attested_out, std::string& detail_out) {
+    attested_out = false;
+    detail_out.clear();
+    std::string resp;
+    if (!SendRpc("{\"op\":\"verify_live_readiness\",\"params\":{}}", resp, detail_out)) {
+        return false;
+    }
+    if (!JsonContainsTrue(resp, "ok")) {
+        detail_out = JsonExtractString(resp, "error") + ": " + JsonExtractString(resp, "message");
+        return false;
+    }
+    attested_out = JsonContainsTrue(resp, "attested");
+    if (!attested_out) {
+        detail_out = JsonExtractString(resp, "reason");
+        if (detail_out.empty()) detail_out = "Board strobe live readiness not attested";
+    }
+    return true;
+}
+
 bool UnixSocketBoardClient::ArmOneShot(
     bool strobe_live,
     uint32_t& generation_out,
@@ -224,8 +257,10 @@ bool UnixSocketBoardClient::ArmOneShot(
     std::string& err_out) {
 
     std::string resp;
-    const std::string live_str = strobe_live ? "true" : "false";
-    if (!SendRpc("{\"op\":\"arm_shot\",\"params\":{\"strobe_live\":" + live_str + "}}", resp, err_out)) {
+    const std::string req = strobe_live
+        ? "{\"op\":\"arm_shot\",\"params\":{\"strobe_live\":true}}"
+        : "{\"op\":\"arm_shot\",\"params\":{\"strobe_live\":false,\"enable_beam_for_dry\":true}}";
+    if (!SendRpc(req, resp, err_out)) {
         return false;
     }
     if (!JsonContainsTrue(resp, "ok")) {
@@ -271,9 +306,14 @@ bool UnixSocketBoardClient::PollFreshStatus(BoardStatusSnapshot& status_out) {
     status_out.age_ms = JsonExtractInt64(resp, "age_ms", -1);
     status_out.transport_epoch = static_cast<uint32_t>(JsonExtractInt64(resp, "transport_epoch", 0));
     status_out.fault_code = static_cast<int>(JsonExtractInt64(resp, "fault_code", -1));
+    status_out.mcu_armed = JsonContainsTrue(resp, "shot_armed");
     status_out.can_arm_dry = JsonContainsTrue(resp, "can_arm_dry");
     status_out.can_arm_live = JsonContainsTrue(resp, "can_arm_live");
     status_out.reconcile_required = JsonContainsTrue(resp, "reconcile_required");
+    status_out.detected_dry_pass_arm = JsonContainsTrue(resp, "detected_dry_pass_arm");
+    status_out.live_strobe_attestation = JsonContainsTrue(resp, "live_strobe_attestation");
+    status_out.binary_shot_report = JsonContainsTrue(resp, "binary_shot_report");
+    status_out.fw_version_str = JsonExtractString(resp, "fw_version_str");
     return status_out.reachable;
 }
 
