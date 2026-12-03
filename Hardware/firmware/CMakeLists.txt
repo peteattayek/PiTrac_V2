@@ -304,11 +304,19 @@ target_link_libraries(pitrac
 #       STROBE_LIVE_WAVE_MAX_SAMPLES comment in src/strobe_live.c.
 # Preserves 4-ch ARMED, PICO_STACK_SIZE=4096, retained RAM addresses, and
 # unchanged detect.pio/power_fsm.c/beam.c.
+# 1.63 (2026-12-03): Checkpoint 3 (WP5 live detected shot) PASSED independent
+# offline confirm review (0 blocking, V163-N1 reporting-only).
+# 1.64 (2026-12-03): Release -Os with -O3/-O2 pinned on hot shot/ADC/strobe TUs
+# + explicit 4-sample loop in adc_ring_nb_copy() bringing pitrac.bin under
+# v1.23's 288 KiB OTA staging limit (294,912 B) with >11 KiB margin and zero
+# CLI/help changes; raises FWU_STAGE_BYTES to 312 KiB (319,488 B, >=12 KiB free
+# main RAM above .heap); adds canonical SCC loop audit tools/elf_audit.py
+# closing V163-N1.
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 63)
+set(PITRAC_FW_VERSION_MINOR 64)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # Try before you buy (fw_update.h): the boot ROM runs this image only on a
@@ -387,7 +395,23 @@ if (TARGET picotool)
 endif()
 
 # Warnings on. This firmware drives 9 A pulses; -Wall is not optional.
+# v1.64: Compile Release at -Os so pitrac.bin fits comfortably under v1.23's
+# 288 KiB OTA RAM staging limit (294,912 B), while pinning hot shot, ADC, and
+# strobe-supervision translation units to -O3/-O2 to keep linked worst-case
+# timing proofs strictly inside Phase B launch budgets.
 target_compile_options(pitrac PRIVATE
     -Wall -Wextra
     -Wno-unused-parameter
+    $<$<CONFIG:Release>:-Os>
+)
+set_source_files_properties(
+    src/strobe_live.c
+    src/dma_safe.c
+    PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-O3>"
+)
+set_source_files_properties(
+    src/adc_engine.c
+    src/detect_shot.c
+    src/strobe.c
+    PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-O2>"
 )

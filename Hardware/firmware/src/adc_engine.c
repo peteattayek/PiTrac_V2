@@ -2851,6 +2851,16 @@ size_t adc_ring_nb_copy(uint chan, uint64_t since_us, uint16_t *dst, size_t cap,
                 uint16_t       *dp = seg_d[seg];
                 const size_t    sn = seg_n[seg];
                 size_t k = 0u;
+                for (; k + 3u < sn; k += 4u) {
+                    uint32_t w0, w1;
+                    memcpy(&w0, &sp[k], sizeof(w0));
+                    memcpy(&w1, &sp[k + 2u], sizeof(w1));
+                    err_or |= w0 | w1;
+                    w0 &= 0x0FFF0FFFu;
+                    w1 &= 0x0FFF0FFFu;
+                    memcpy(&dp[k], &w0, sizeof(w0));
+                    memcpy(&dp[k + 2u], &w1, sizeof(w1));
+                }
                 for (; k + 1u < sn; k += 2u) {
                     uint32_t w;
                     memcpy(&w, &sp[k], sizeof(w));

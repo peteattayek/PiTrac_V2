@@ -559,6 +559,9 @@ static bool begin_checks(void) {
     CHECK(fwu_begin(1000u, d) == FWU_E_NO_SLOT);
     run_from(PART_A, false);
 
+    _Static_assert(FWU_STAGE_BYTES == 312u * 1024u, "FWU_STAGE_BYTES must be 312 KiB");
+    CHECK(fwu_begin(288u * 1024u + 1u, d) == FWU_OK);
+    fwu_abort();
     CHECK(fwu_begin(FWU_STAGE_BYTES, d) == FWU_OK);
     CHECK(status().state == FWU_RECEIVING);
     CHECK(fwu_scratch(NULL) == NULL);                          // no longer free for the ROM

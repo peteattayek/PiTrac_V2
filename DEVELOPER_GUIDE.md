@@ -751,7 +751,7 @@ arm-none-eabi-size build/pitrac.elf
     only (BENCH_P8 §8.7).
   - The build also writes `pitrac_pt.uf2`, the partition table, with picotool.
 - **Size.** 222,424 B text, 0 data and 421,752 B bss (the 2026-10-20 r3 image), against 2 MB
-  flash and 520 KB SRAM. 288 KB of the RAM is the update staging buffer
+  flash and 520 KB SRAM. 288 KiB of the RAM was the r3 update staging buffer
   ([§9.4](#94-firmware-updates-from-the-pi)); most of the rest is the 32 KB capture buffer, the
   32 KB ADC ring, the 30 KB live-strobe ADC0 record, and the detect pass log and waveforms.
   About 69 KB is free.
@@ -1030,7 +1030,7 @@ long "why" comment that is worth reading.
 | `link_proto.[ch]` | none | The Pi's fixed requests and their answers, and protocol 4's message codes ([§9.3](#93-the-uart-protocol)) | 🟡 written 2026-10-20; host-tested |
 | `link_cli.[ch]` | none | The pure part of the Pi's CLI over the link (protocol 4, images 1.16–1.21; protocol 3 in 1.14 and 1.15): line checks, the ticket book (at most once, cancel, the record), the Pi-only power rule with the board's state, output chunks with offsets and a CRC, the abort scan and look-ahead; from 1.16 every answer names the session | 🟡 written 2026-11-24 (1.13's failed its review; rewritten for 1.14, which failed too); 1.15 failed confirm review on 2026-11-26 (V115-F1–F7), and 1.16 (V116-F1–F4), 1.17 (V117-F1–F3), 1.18 (V118-F1, F2), 1.19 (V119-F1–F3) and 1.20 (V120-F1–F4); 1.21 failed confirm review (V121-F1-F4); 1.22 NOT PASSED (V122-F1); 1.23 passed independent software review; hardware acceptance pending |
 | `pi_link.[ch]` | UART1, 1 DMA channel | 921600 8N1; RX into a 2 KB DMA ring, TX polled from the superloop; one request at a time. From 1.14 it runs the Pi's CLI requests under their tickets at the top of the superloop, streaming their output through a stdio driver enabled only then. From 1.15 a request's own cancel is looked for in everything already received, settled (V114-F2) | ✅ fixed requests on board 1 (§8.8–8.10); 🟡 the CLI: 1.13 failed independent review 2026-11-24; 1.14 failed independent review 2026-11-25; 1.15 to 1.18 failed confirm review 2026-11-26, 1.19 and 1.20 on 2026-11-27; 1.21 NOT PASSED; 1.22 NOT PASSED (V122-F1); 1.23 passed independent software review; hardware acceptance pending |
-| `fw_update.[ch]` | 288 KB RAM staging buffer, a no-init note | Updates from the Pi: staging and SHA-256 check, install into the other A/B partition, the trial and buy at boot, rollback reporting, the Pi's power after an update ([§9.4](#94-firmware-updates-from-the-pi)) | 🟡 written 2026-10-20; 27 host tests |
+| `fw_update.[ch]` | RAM staging buffer (288 KiB through 1.63; 312 KiB in 1.64), a no-init note | Updates from the Pi: staging and SHA-256 check, install into the other A/B partition, the trial and buy at boot, rollback reporting, the Pi's power after an update ([§9.4](#94-firmware-updates-from-the-pi)) | 🟡 written 2026-10-20; 27 host tests |
 | `fw_layout.[ch]` | boot ROM calls | Where this image runs (partition table, boot info), and the flash, buy and reboot calls behind `fw_update.c` | 🟡 written 2026-10-20; checked on the board by BENCH_P8 §8.7 |
 | `sha256.[ch]` | none (pure) | SHA-256 in software, for the staged image | ✅ FIPS 180-4 vectors |
 | `service.[ch]` | Watchdog | `pitrac_service()` (now also runs `strobe_live_service()`), `pitrac_yield_ms()`, the abort latch, fault detection by latch generation, conditional watchdog (1 s); from 1.14 a stoppable wait and the "stop taken" mark; from 1.15 a 0 ms stoppable wait still polls; from 1.16 the console's reader, with CR LF one Enter | ✅ 14 host tests |
@@ -1132,7 +1132,7 @@ Phases 5–7 fill them in.
 | ADC | Continuous ring (see above) | ✅ |
 | Cores | Core 0: everything. Core 1: unused | Planned: core 1 takes the hot path |
 | UART1 | Pi link, 921600 8N1, framed binary ([§9.3](#93-the-uart-protocol)). RX by DMA ring; TX polled from the superloop (A5 had DMA both ways). GPIO36/37 connected only while a Pi is up | 🟡 written 2026-10-20, not yet run with a Pi |
-| SRAM | 288 KB staging buffer for an update from the Pi ([§9.4](#94-firmware-updates-from-the-pi)) | 🟡 written 2026-10-20; ~69 KB left free |
+| SRAM | Update staging: 288 KiB through 1.63; 312 KiB in 1.64 ([§9.4](#94-firmware-updates-from-the-pi)) | 🟡 written 2026-10-20; ~69 KB left free in that build |
 | Flash | partition table, A, B, config ([§4.5](#45-clock-flash-debug)) | 🟡 the table is installed per board by BENCH_P8 §8.7 |
 
 ### 7.7 Persistent configuration
@@ -1396,7 +1396,7 @@ Any RP2354 reset opens the latch, so the board-powered Pi cannot flash the RP235
 BOOTSEL: both end in a reset while the Pi runs. The firmware does it instead, with its one
 reset after the Pi is off:
 
-1. **Stage.** `pitrac-link update pitrac.bin` sends the image in 240-byte chunks into a 288 KB
+1. **Stage.** `pitrac-link update pitrac.bin` sends the image in 240-byte chunks into the running firmware's
    RAM buffer (~3 s). The board checks its SHA-256 and that it is an RP2350 Arm executable
    flagged try-before-you-buy (TBYB). No flash is written while the Pi is powered.
 2. **Shut down.** `UPD_APPLY` first records, in a note in no-init RAM, that the board owes the
@@ -1456,7 +1456,7 @@ board answers `NO_SLOT`; everything else works.
 
 **Limits:**
 - An image that passes its trial but cannot talk on the link can only be replaced over USB.
-- The image must fit the 288 KB staging buffer (220 KB in r4, 2026-10-20).
+- The image must fit the **running** firmware's staging buffer: 288 KiB through 1.63, 312 KiB in 1.64. `pitrac-link info` reports the receiving board's capacity.
 - An image no newer than the running one installs, but its buy erases the old image
   whenever the old one would otherwise win the next normal boot: always for an older version, and for an equal one when the old image is in A (equal versions boot A). Then there is no fallback. Bump `PITRAC_FW_VERSION_MINOR` for every image.
 - Images built with `-DPITRAC_TBYB=OFF` are refused: they could not roll back.

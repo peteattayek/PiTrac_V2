@@ -249,7 +249,7 @@ pitrac-link update pitrac.bin        # build/pitrac.bin (or build/pitrac.uf2) fr
    armed or installing -- it stops there, sends none of the image and drops nothing, since
    that update is not this run's (`pitrac-link upd-status` shows it, `pitrac-link abort`
    drops it). 1.20 could drop such an update (V120-F1). Then it sends the image in 240-byte
-   chunks into the board's RAM (288 KB at most; ~3 s for a 220 KB image), and the board checks
+   chunks into the board's RAM (312 KB at most as of 1.64; 288 KB on earlier images; ~3–4 s for a 220–285 KB image), and the board checks
    its SHA-256 and the image's header. With one actual producer, the board may hold
    this run's staging after BEGIN, or nothing (a cut frame, reset or USB abort).
    A stop, a 'no', a transfer failure or refused APPLY may trigger cleanup. If **any**
