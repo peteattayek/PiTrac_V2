@@ -4,6 +4,7 @@
 #include "adc_ring_math.h"
 #include "board.h"
 #include "dma_safe.h"
+#include "power_fsm.h"
 #include "shot.h"
 #include "safe_state.h"
 
@@ -111,6 +112,8 @@ static volatile uint64_t        s_active_ch1_retired     = 0u;
 static volatile uint64_t        s_active_ch1_last_us     = 0u;
 static volatile uint64_t        s_active_prev_obs_us     = 0u;
 static volatile bool            s_active_gap_unconfirmed = false;
+// Unwitnessed ARMED intervals invalidate the whole rolling 5V_IN sample window.
+static volatile size_t          s_armed_reprime_words;
 static volatile bool     s_nb_stop_active         = false;
 static volatile uint32_t s_nb_stop_gen            = 0u;
 static volatile bool     s_nb_stop_ready          = false;
@@ -172,6 +175,11 @@ typedef struct {
 static adc_cad_entry_t   s_ring_cad_hist[ADC_CAD_HIST_LEN];
 static volatile size_t   s_ring_cad_head;
 static volatile size_t   s_ring_cad_count;
+static uint32_t          s_ring_cad_cache_gen;
+static size_t            s_ring_cad_cache_head;
+static size_t            s_ring_cad_cache_count;
+static int64_t           s_ring_cad_p_lo_max;
+static int64_t           s_ring_cad_p_hi_min;
 static volatile uint64_t s_ring_total_samples;
 static volatile uint64_t s_ring_last_poll_us;
 static volatile bool     s_ring_cadence_bad;
@@ -416,14 +424,16 @@ static void ring_start(uint mask, bool poison) {
     s_active_ch1_retired     = 0u;
     s_active_ch1_last_us     = 0u;
     s_active_prev_obs_us     = t_active;
+    s_armed_reprime_words    = 0u;  // this generation primes from total_w == 0
     s_active_gap_unconfirmed = false;
     s_ring_prev_w        = 0u;
     s_ring_wrapped       = false;
     s_ring_total_samples = 0u;
     s_ring_last_poll_us  = 0u;
-    s_ring_cad_head      = 0u;
-    s_ring_cad_count     = 0u;
-    s_ring_cadence_bad   = false;
+    s_ring_cad_head        = 0u;
+    s_ring_cad_count       = 0u;
+    s_ring_cad_cache_count = 0u;
+    s_ring_cadence_bad     = false;
     dma_channel_set_trans_count(s_ring_dma, dma_encode_endless_transfer_count(), true);
     __dmb();
     s_ring_on = true;
@@ -474,6 +484,56 @@ static size_t active_ring_write_index(const adc_active_ring_t *r) {
 
 static int ring_slot_in_mask(uint mask, uint chan);
 
+static void active_ring_track_locked(size_t w_now, uint64_t now_us, size_t mask, uint mask_ch, uint nch) {
+    // V151-F4 + V152-F4 + V153-F5 + V156-F1 + V157-N1: Track conservative
+    // lower-bound committed raw samples AND generation-scoped retired ch1
+    // progress strictly from actual observed positive DMA write-index advances
+    // (NEVER renew timestamps on delta_w == 0!). If an observation gap
+    // >= V5IN_FRESH_TIMEOUT_US (3,000 us) elapsed since the prior observation,
+    // flag s_active_gap_unconfirmed until a SECOND recent positive retired-ch1
+    // observation proves the writer is still advancing now!
+    const uint64_t prev_obs = (s_active_prev_obs_us != 0u) ? s_active_prev_obs_us : s_active_start_us;
+    const bool long_gap = (prev_obs != 0u) && (now_us >= prev_obs) &&
+                          ((now_us - prev_obs) >= (uint64_t)V5IN_FRESH_TIMEOUT_US);
+    s_active_prev_obs_us = now_us;
+
+    const size_t delta_w = (w_now - s_active_prev_w) & mask;
+    if (s_mode == ADC_MODE_ARMED) {
+        if (long_gap) {
+            // Do not credit ambiguous motion across the gap. A later ch1 edge
+            // confirms motion, not the age of all 128 samples in the average.
+            s_armed_reprime_words = (V5IN_FRESH_SAMPLES + 1u) * nch + ADC_RING_INFLIGHT_WORDS;
+        } else if (s_armed_reprime_words != 0u) {
+            s_armed_reprime_words = delta_w >= s_armed_reprime_words ? 0u : s_armed_reprime_words - delta_w;
+        }
+    }
+    bool ch1_advanced = false;
+    if (delta_w > 0u) {
+        s_active_total_w += (uint64_t)delta_w;
+        s_active_prev_w   = w_now;
+        s_active_last_us  = now_us;
+        const int ch1_slot = ring_slot_in_mask(mask_ch, ADC_CH_5VIN);
+        if (ch1_slot >= 0 && nch > 0u) {
+            const uint64_t need_first = (uint64_t)ADC_RING_INFLIGHT_WORDS +
+                                        (uint64_t)ch1_slot + 1u;
+            if (s_active_total_w >= need_first) {
+                const uint64_t ch1_ret = (s_active_total_w - need_first) /
+                                         (uint64_t)nch + 1u;
+                if (ch1_ret > s_active_ch1_retired) {
+                    s_active_ch1_retired = ch1_ret;
+                    s_active_ch1_last_us = now_us;
+                    ch1_advanced = true;
+                }
+            }
+        }
+    }
+    if (long_gap) {
+        s_active_gap_unconfirmed = true;
+    } else if (ch1_advanced) {
+        s_active_gap_unconfirmed = false;
+    }
+}
+
 static bool active_ring_snapshot(adc_active_ring_t *out) {
     if (!out) return false;
     const uint32_t irq = save_and_disable_interrupts();
@@ -493,44 +553,8 @@ static bool active_ring_snapshot(adc_active_ring_t *out) {
     out->w_now   = active_ring_write_index(out);
     out->now_us  = time_us_64();
 
-    // V151-F4 + V152-F4 + V153-F5 + V156-F1 + V157-N1: Track conservative
-    // lower-bound committed raw samples AND generation-scoped retired ch1
-    // progress strictly from actual observed positive DMA write-index advances
-    // (NEVER renew timestamps on delta_w == 0!). If an observation gap
-    // >= V5IN_FRESH_TIMEOUT_US (3,000 us) elapsed since the prior observation,
-    // flag s_active_gap_unconfirmed until a SECOND recent positive retired-ch1
-    // observation proves the writer is still advancing now!
-    const uint64_t prev_obs = (s_active_prev_obs_us != 0u) ? s_active_prev_obs_us : s_active_start_us;
-    const bool long_gap = (prev_obs != 0u) && (out->now_us >= prev_obs) &&
-                          ((out->now_us - prev_obs) >= (uint64_t)V5IN_FRESH_TIMEOUT_US);
-    s_active_prev_obs_us = out->now_us;
+    active_ring_track_locked(out->w_now, out->now_us, out->mask, out->mask_ch, out->nch);
 
-    const size_t delta_w = (out->w_now - s_active_prev_w) & out->mask;
-    bool ch1_advanced = false;
-    if (delta_w > 0u) {
-        s_active_total_w += (uint64_t)delta_w;
-        s_active_prev_w   = out->w_now;
-        s_active_last_us  = out->now_us;
-        const int ch1_slot = ring_slot_in_mask(out->mask_ch, ADC_CH_5VIN);
-        if (ch1_slot >= 0 && out->nch > 0u) {
-            const uint64_t need_first = (uint64_t)ADC_RING_INFLIGHT_WORDS +
-                                        (uint64_t)ch1_slot + 1u;
-            if (s_active_total_w >= need_first) {
-                const uint64_t ch1_ret = (s_active_total_w - need_first) /
-                                         (uint64_t)out->nch + 1u;
-                if (ch1_ret > s_active_ch1_retired) {
-                    s_active_ch1_retired = ch1_ret;
-                    s_active_ch1_last_us = out->now_us;
-                    ch1_advanced = true;
-                }
-            }
-        }
-    }
-    if (long_gap) {
-        s_active_gap_unconfirmed = true;
-    } else if (ch1_advanced) {
-        s_active_gap_unconfirmed = false;
-    }
     out->total_w         = s_active_total_w;
     out->start_us        = s_active_start_us;
     out->last_us         = (((out->mask_ch >> ADC_CH_5VIN) & 1u) != 0u)
@@ -1590,13 +1614,36 @@ static void ring_cad_seed(uint64_t t_a, uint64_t t_b, uint64_t c_lo, uint64_t c_
     s_ring_cad_hist[0].p_hi_min  = p_hi;
     s_ring_cad_hist[0].p_lo_min  = p_lo;
     s_ring_cad_hist[0].p_hi_max  = p_hi;
+    s_ring_cad_p_lo_max          = p_lo;
+    s_ring_cad_p_hi_min          = p_hi;
+    s_ring_cad_cache_gen         = s_ring_gen;
+    s_ring_cad_cache_head        = 0u;
+    s_ring_cad_cache_count       = 1u;
+}
+
+static void ring_cad_recompute_extrema(uint32_t gen) {
+    int64_t lo_max = s_ring_cad_hist[s_ring_cad_head].p_lo_max;
+    int64_t hi_min = s_ring_cad_hist[s_ring_cad_head].p_hi_min;
+    for (size_t k = 1u; k < s_ring_cad_count; k++) {
+        const adc_cad_entry_t *e = &s_ring_cad_hist[(s_ring_cad_head + k) % ADC_CAD_HIST_LEN];
+        if (e->p_lo_max > lo_max) lo_max = e->p_lo_max;
+        if (e->p_hi_min < hi_min) hi_min = e->p_hi_min;
+    }
+    s_ring_cad_p_lo_max    = lo_max;
+    s_ring_cad_p_hi_min    = hi_min;
+    s_ring_cad_cache_gen   = gen;
+    s_ring_cad_cache_head  = s_ring_cad_head;
+    s_ring_cad_cache_count = s_ring_cad_count;
 }
 
 void adc_ring_poll_wrap(void) {
-    // V126-F3 + V132-F3 + V133-F3 + V134-F2 + V134-F3 + V135-F2: Single-owner
-    // wrap & exact continuous-time bucketed phase-envelope update over a
-    // bounded 35 ms sliding history window. Never drops observations and always
-    // preserves the preceding boundary anchor straddling t_now - 35 ms.
+    // V126-F3 + V132-F3 + V133-F3 + V134-F2 + V134-F3 + V135-F2 + v1.65 WP0.1:
+    // Single-owner wrap & exact continuous-time bucketed phase-envelope update
+    // over a bounded 35 ms sliding history window. Never drops observations and
+    // always preserves the preceding boundary anchor straddling t_now - 35 ms.
+    // Running extrema (s_ring_cad_p_lo_max / s_ring_cad_p_hi_min) are updated in
+    // O(1) on merge/append and recomputed only on bucket eviction (~1 kHz) or
+    // generation/head/count mismatch (bit-exact with full scan).
     const uint32_t irq = save_and_disable_interrupts();
     if (s_ring_on && s_ring_dma >= 0) {
         const uint32_t gen      = s_ring_gen;
@@ -1615,6 +1662,18 @@ void adc_ring_poll_wrap(void) {
             const uint64_t total_at_w2 = total_at_w1 + (uint64_t)d2;
             s_ring_total_samples       = total_at_w2;
 
+            // v1.65 WP0.1: Keep active-ring retired ch1 progress continuously
+            // tracked while ADC_MODE_ARMED owns s_ring[] so primed SHOT_ARMED
+            // supply reads never experience a 100 ms observation gap or block
+            // for 1,048 us (leaving IDLE/STANDBY and BURST/handoff untouched).
+            if (t_after >= t_before && s_mode == ADC_MODE_ARMED &&
+                !s_idle_handoff_active && !s_nb_stop_active && !s_mode_busy &&
+                !s_ring_dma_unsafe && !s_capture_dma_unsafe &&
+                s_active_base == s_ring && s_active_samples > 0u && s_ring_nch > 0u &&
+                (adc_hw->cs & ADC_CS_START_MANY_BITS) != 0u) {
+                active_ring_track_locked(w2, t_after, s_active_mask, s_ring_mask, s_ring_nch);
+            }
+
             if (t_after < t_before) {
                 s_ring_cadence_bad = true;
             }
@@ -1630,6 +1689,7 @@ void adc_ring_poll_wrap(void) {
                 // ALSO completed strictly before the 35 ms window, preserving
                 // the preceding boundary anchor across any gap straddling
                 // t_before - ADC_ARMED_HISTORY_FLUSH_US.
+                bool evicted = false;
                 while (s_ring_cad_count > 1u) {
                     const adc_cad_entry_t *next =
                         &s_ring_cad_hist[(s_ring_cad_head + 1u) % ADC_CAD_HIST_LEN];
@@ -1637,6 +1697,7 @@ void adc_ring_poll_wrap(void) {
                         (t_before - next->t_last_b) > (uint64_t)ADC_ARMED_HISTORY_FLUSH_US) {
                         s_ring_cad_head = (s_ring_cad_head + 1u) % ADC_CAD_HIST_LEN;
                         s_ring_cad_count--;
+                        evicted = true;
                     } else {
                         break;
                     }
@@ -1654,15 +1715,14 @@ void adc_ring_poll_wrap(void) {
                     const int64_t  p_lo = 2 * (int64_t)c_lo - (int64_t)t_after  - 1;
                     const int64_t  p_hi = 2 * (int64_t)c_hi - (int64_t)t_before;
 
-                    int64_t hist_p_lo_max = s_ring_cad_hist[s_ring_cad_head].p_lo_max;
-                    int64_t hist_p_hi_min = s_ring_cad_hist[s_ring_cad_head].p_hi_min;
-                    for (size_t k = 1u; k < s_ring_cad_count; k++) {
-                        const adc_cad_entry_t *e = &s_ring_cad_hist[(s_ring_cad_head + k) % ADC_CAD_HIST_LEN];
-                        if (e->p_lo_max > hist_p_lo_max) hist_p_lo_max = e->p_lo_max;
-                        if (e->p_hi_min < hist_p_hi_min) hist_p_hi_min = e->p_hi_min;
+                    if (evicted ||
+                        s_ring_cad_cache_gen   != gen ||
+                        s_ring_cad_cache_head  != s_ring_cad_head ||
+                        s_ring_cad_cache_count != s_ring_cad_count) {
+                        ring_cad_recompute_extrema(gen);
                     }
-                    if ((hist_p_lo_max - p_hi) > (int64_t)ADC_ARMED_CADENCE_MAX_PHASE_US ||
-                        (p_lo - hist_p_hi_min) > (int64_t)ADC_ARMED_CADENCE_MAX_PHASE_US) {
+                    if ((s_ring_cad_p_lo_max - p_hi) > (int64_t)ADC_ARMED_CADENCE_MAX_PHASE_US ||
+                        (p_lo - s_ring_cad_p_hi_min) > (int64_t)ADC_ARMED_CADENCE_MAX_PHASE_US) {
                         s_ring_cadence_bad = true;
                     }
 
@@ -1674,6 +1734,8 @@ void adc_ring_poll_wrap(void) {
                         if (p_hi < tail->p_hi_min)    tail->p_hi_min = p_hi;
                         if (p_lo < tail->p_lo_min)    tail->p_lo_min = p_lo;
                         if (p_hi > tail->p_hi_max)    tail->p_hi_max = p_hi;
+                        if (p_lo > s_ring_cad_p_lo_max) s_ring_cad_p_lo_max = p_lo;
+                        if (p_hi < s_ring_cad_p_hi_min) s_ring_cad_p_hi_min = p_hi;
                     } else if (s_ring_cad_count == ADC_CAD_HIST_LEN) {
                         // Fail closed instead of evicting an unexpired bucket!
                         s_ring_cadence_bad = true;
@@ -1686,6 +1748,9 @@ void adc_ring_poll_wrap(void) {
                         s_ring_cad_hist[dst].p_lo_min  = p_lo;
                         s_ring_cad_hist[dst].p_hi_max  = p_hi;
                         s_ring_cad_count++;
+                        if (p_lo > s_ring_cad_p_lo_max) s_ring_cad_p_lo_max = p_lo;
+                        if (p_hi < s_ring_cad_p_hi_min) s_ring_cad_p_hi_min = p_hi;
+                        s_ring_cad_cache_count = s_ring_cad_count;
                     }
                 }
             }
@@ -2962,33 +3027,11 @@ bool adc_ring_probe(adc_ring_probe_t *p) {
 
 // ---------------------------------------------------------------------------
 
-// DISRUPTIVE. Stops the ring, polls, restarts. CLI only -- everything in the
-// steady-state path should use adc_ring_avg() instead. See ARCHITECTURE.md A1.
-uint16_t adc_read_avg(uint chan, uint n) {
-    if (s_shot_adc_owned || s_bench_capture) return 0;
-    if (chan > 7 || !((ADC_VALID_MASK >> chan) & 1u)) return 0;
-    if (n < 1) n = 1;
-    if (n > 4096) n = 4096;
-
-    adc_mode_t prev = s_mode;
-    ring_stop();
-    adc_quiesce();
-    adc_select_input(chan);
-    (void)set_rate(ADC_MAX_RATE_HZ, NULL);       // back to back: always accepted
-
-    uint32_t sum = 0;
-    for (uint i = 0; i < n; i++) sum += adc_read();
-
-    s_mode = ADC_MODE_OFF;
-    if (prev != ADC_MODE_OFF) adc_engine_set_mode(prev);
-
-    return (uint16_t)(sum / n);
-}
-
-// Status-returning variant for adc_capture_triggered() (V129-N1): if ring_stop()
+// Shared bounded single-channel read (including the deliberate OFF supply path). If ring_stop()
 // latches s_ring_dma_unsafe, abort immediately with 0 direct conversions and
 // leave *out untouched.
 static bool adc_read_avg_safe(uint chan, uint n, uint16_t *out) {
+    if (s_shot_adc_owned || s_bench_capture || s_ring_dma_unsafe || s_capture_dma_unsafe) return false;
     if (chan > 7 || !((ADC_VALID_MASK >> chan) & 1u)) return false;
     if (n < 1) n = 1;
     if (n > 4096) n = 4096;
@@ -3027,6 +3070,12 @@ static bool adc_read_avg_safe(uint chan, uint n, uint16_t *out) {
     if (prev != ADC_MODE_OFF) adc_engine_set_mode(prev);
     if (out) *out = (uint16_t)(sum / n);
     return true;
+}
+
+uint16_t adc_read_avg(uint chan, uint n) {
+    uint16_t code = 0u;
+    (void)adc_read_avg_safe(chan, n, &code);
+    return code;
 }
 
 float adc_read_volts(uint chan, uint n) {
@@ -3159,16 +3208,19 @@ adc_5vin_status_t adc_5vin_read(float *volts) {
 
     // No ring at all (deliberate boot / ADC_MODE_OFF with healthy DMA): a
     // blocking read is fresh by construction -- it commands its own conversions.
-    // F3: NEVER take the OFF-mode adc_read_avg() fallback while shot owns the
-    // ADC (adc_read_avg() refuses and returns 0 without converting, which would
-    // fabricate a FRESH 0.000 V reading!).
+    // Do not disrupt a shot or promote a failed direct conversion to FRESH.
     if (s_mode == ADC_MODE_OFF) {
         if (s_shot_adc_owned) {
             s_supply_stalled_latched = true;
             return ADC_5VIN_STALLED;
         }
         adc_hw->cs = (adc_hw->cs & ~ADC_CS_START_ONCE_BITS) | ADC_CS_ERR_STICKY_BITS;
-        float v = adc_read_volts(ADC_CH_5VIN, 256) * V5IN_DIVIDER * s_5vin_scale;
+        uint16_t code;
+        if (!adc_read_avg_safe(ADC_CH_5VIN, 256u, &code)) {
+            s_supply_stalled_latched = true;
+            return ADC_5VIN_STALLED;
+        }
+        const float v = adc_code_to_volts(code) * V5IN_DIVIDER * s_5vin_scale;
         if (adc_hw->cs & ADC_CS_ERR_STICKY_BITS) {
             s_supply_stalled_latched = true;
             return ADC_5VIN_INVALID;
@@ -3196,35 +3248,48 @@ adc_5vin_status_t adc_5vin_read(float *volts) {
                                    DMA_CH0_CTRL_TRIG_WRITE_ERROR_BITS |
                                    DMA_CH0_CTRL_TRIG_AHB_ERROR_BITS;
 
-    // V162-F1 + V161-F2:
-    //   - Whenever !shot_busy() (ALL PS_STANDBY 5.05 V latch-admission reads,
-    //     idle monitoring, ARMED pre-shot dwell, CLI `v5in`, etc.): ALWAYS wait
-    //     for the full `need = 524` NEW raw words strictly AFTER this call begins
-    //     (1,048 us) so every averaged ch1 sample is acquired post-request and
-    //     >= 9 raw words behind `w` (100% preserving PS_STANDBY USB-only
-    //     refusal and immediate stall detection!).
-    //   - Whenever shot_busy() is true (latch is ALREADY closed in PS_RUNNING
-    //     and a 1,048 us spin would overrun the 30 us Phase B launch window):
-    //       * If the active 4-ch ring is NOT yet eligible for the primed fast
-    //         path (`r.total_w < need`, `r.gap_unconfirmed`, or stale `last_us`),
-    //         NEVER fall through to the 1,048 us blocking wait regardless of
-    //         `(now - r.start_us)`: check halted DMA, FCS/DMA errors, and
-    //         newest retired ch1 conversion-error bit via active_ring_newest_of(),
-    //         prove >= 1 live DMA write-index advance within <= 16 us (failing
-    //         closed as ADC_5VIN_STALLED if frozen), and return
-    //         ADC_5VIN_NOT_SAMPLED immediately (0-16 us, never 1,048 us)!
-    //       * Once eligible (`!r.gap_unconfirmed && r.total_w >= need` and
-    //         `last_us` within `V5IN_FRESH_TIMEOUT_US`), prove >= 1 live word
-    //         advance within <= 16 us (else ADC_5VIN_STALLED), average the
-    //         retirement-safe trailing 128 ch1 samples, and enforce full pre-
-    //         and post-sum V155-F3 closing-bracket validation!
+    // V162-F1 + V161-F2 + v1.65 WP0.1 + v1.65 Final-Gate F1:
+    //   - Whenever !power_rails_ready() (ALL PS_STANDBY 5.05 V latch-admission
+    //     reads, PS_POWERING_ON 4.60 V under-load checks, PS_PI_BOOTING,
+    //     PS_SHUTTING_DOWN, PS_FORCE_OFF, PS_FAULT -- REGARDLESS of shot_state()
+    //     or shot_busy(), including a PS_STANDBY + SHOT_LOGGING overlap after
+    //     emergency stop!) OR shot_state() == SHOT_IDLE (idle monitoring, CLI
+    //     `v5in`): ALWAYS wait for the full `need = 524` NEW raw words strictly
+    //     AFTER this call begins (1,048 us) so every averaged ch1 sample is
+    //     acquired post-request and >= 9 raw words behind `w` (NEVER taking the
+    //     1-word rolling path or the unprimed shot_busy() NOT_SAMPLED early
+    //     return; 100% preserving PS_STANDBY USB-only refusal and immediate
+    //     stall detection!).
+    //   - Whenever power_rails_ready() AND (SHOT_ARMED or SHOT_SETTLING):
+    //     the latch is ALREADY closed and a 1,048-2,270 us blocking spin on
+    //     100 ms supply polls / Pi LINK_STATUS polls would blind optical ball
+    //     detection (~100-227 mm @ 100 m/s!). When the 4-ch ARMED ring is
+    //     continuously tracked and primed (`!r.gap_unconfirmed && r.total_w >=
+    //     need` with `last_us` within `V5IN_FRESH_TIMEOUT_US` and
+    //     `s_armed_reprime_words == 0u`), prove >= 1 live word advance within
+    //     <= 16 us (else ADC_5VIN_STALLED), average the retirement-safe trailing
+    //     128 ch1 samples, and enforce full pre- and post-sum V155-F3
+    //     closing-bracket validation. If unprimed or after a >= 3 ms observation
+    //     gap, fall through to the 524-word re-confirmation so periodic
+    //     `supply_lost()` is never blinded!
+    //   - Whenever power_rails_ready() AND shot_busy() (in-flight shot with
+    //     rails up, 30 us Phase B launch window): identical to V162-F1 -- if
+    //     ineligible, NEVER fall through to the 1,048 us blocking wait; verify
+    //     DMA/FCS/newest-ch1 and >= 1 live advance within <= 16 us and return
+    //     ADC_5VIN_NOT_SAMPLED (or fail closed as STALLED/INVALID).
+    const bool rails_up = power_rails_ready();
+    const bool in_flight_fast_ok = rails_up && shot_busy();
+    const bool armed_fast_ok =
+        rails_up &&
+        (shot_state() == SHOT_ARMED || shot_state() == SHOT_SETTLING) &&
+        s_mode == ADC_MODE_ARMED && s_armed_reprime_words == 0u;
     const bool shot_fast_eligible =
-        shot_busy() && !r.gap_unconfirmed &&
+        (in_flight_fast_ok || armed_fast_ok) && !r.gap_unconfirmed &&
         (r.total_w >= (uint64_t)need) &&
         (r.last_us != 0u) && (r.now_us >= r.last_us) &&
         ((r.now_us - r.last_us) < (uint64_t)V5IN_FRESH_TIMEOUT_US);
 
-    if (shot_busy() && !shot_fast_eligible) {
+    if (in_flight_fast_ok && !shot_fast_eligible) {
         const uint32_t fcs0  = adc_hw->fcs;
         const uint32_t ctrl0 = dma_hw->ch[s_ring_dma].ctrl_trig;
         const bool dma_running0 =
@@ -3388,6 +3453,38 @@ float adc_default_5vin_scale(void){ return V5IN_SCALE_DEFAULT; }
 
 // ---------------------------------------------------------------------------
 
+bool adc_rail_latched(void) {
+    const pstate_t ps = power_fsm_state();
+    return gpio_get_out_level(PIN_LATCH_CONTROL) ||
+           ps == PS_POWERING_ON || ps == PS_PI_BOOTING ||
+           ps == PS_RUNNING || ps == PS_BENCH_RUNNING ||
+           ps == PS_SHUTTING_DOWN;
+}
+
+uint32_t adc_capture_duration_ms(size_t n_samples, uint32_t rate_hz) {
+    uint32_t div;
+    if (!n_samples || !adc_div_for_rate(ADC_CLK_HZ, ADC_MAX_RATE_HZ, rate_hz, &div)) return UINT32_MAX;
+    // Use the programmed 16.8 divider, not its nearest-Hz display value.
+    const uint64_t n = n_samples < ADC_CAPTURE_MAX_SAMPLES ? n_samples : ADC_CAPTURE_MAX_SAMPLES;
+    const uint32_t period = div ? 256u + div : 96u * 256u;
+    const uint32_t per_ms = ((uint32_t)ADC_CLK_HZ / 1000u) * 256u;
+    return (uint32_t)((n * period + per_ms - 1u) / per_ms);
+}
+
+// v1.65 r3 (r2 F1): While the switched +5V rail is latched, refuse any
+// supply-blind capture whose worst-case duration exceeds
+// ADC_LATCHED_CAPTURE_MAX_MS (200 ms, well below V5_LOW_DEBOUNCE_MS = 500 ms),
+// during PS_POWERING_ON settle, or whenever a fresh +5V_IN reading is not
+// >= V5_MIN_SUSTAINED (preventing back-to-back short captures from starving
+// power_fsm's supply_lost() monitor). No capture starts on refusal; the entry
+// supply read retains its ordinary error recovery.
+static bool adc_capture_latched_admit(uint64_t worst_case_ms) {
+    if (worst_case_ms > (uint64_t)ADC_LATCHED_CAPTURE_MAX_MS) return false;
+    if (power_fsm_state() == PS_POWERING_ON) return false;
+    float v5 = 0.0f;
+    return adc_5vin_read(&v5) == ADC_5VIN_FRESH && v5 >= V5_MIN_SUSTAINED;
+}
+
 size_t adc_capture(uint chan_mask, size_t n_samples, uint32_t rate_hz) {
     if (s_shot_adc_owned || s_bench_capture) return 0;
     chan_mask &= ADC_VALID_MASK;
@@ -3403,7 +3500,10 @@ size_t adc_capture(uint chan_mask, size_t n_samples, uint32_t rate_hz) {
     n_samples -= (n_samples % nch);
     if (n_samples == 0) return 0;
     // A rate the divider cannot make is refused here, before the ring is touched.
-    if (adc_capture_rate_for(rate_hz) == 0u) return 0;
+    const uint32_t acq_ms = adc_capture_duration_ms(n_samples, rate_hz);
+    const bool latched = adc_rail_latched();
+    if (acq_ms == UINT32_MAX || (latched && !adc_capture_latched_admit(acq_ms))) return 0;
+    const uint64_t start_us = time_us_64();  // before relinquishing the supply ring
 
     // Bench command: deliberately disruptive. It takes the ADC for itself, so
     // the ring stops and is restarted by the set_mode(IDLE) at the end. While
@@ -3443,6 +3543,10 @@ size_t adc_capture(uint chan_mask, size_t n_samples, uint32_t rate_hz) {
 
     dma_channel_configure(s_dma_chan, &c, s_buf, &adc_hw->fifo, (uint32_t)n_samples, true);
 
+    // A finite transfer count does not bound a DMA waiting for a missing DREQ.
+    // Off-rail, allow the full acquisition plus startup slack. On-rail never
+    // spin for longer than the latched budget, even with a stalled converter.
+    const uint64_t wait_us = (uint64_t)(latched ? ADC_LATCHED_CAPTURE_MAX_MS : acq_ms + 2u) * 1000u;
     adc_run(true);
     // Wait for the DMA, watching the FIFO's sticky flags WHILE it still needs
     // samples: once it has its count the ADC keeps converting into a FIFO nobody
@@ -3457,6 +3561,11 @@ size_t adc_capture(uint chan_mask, size_t n_samples, uint32_t rate_hz) {
         restore_interrupts(irq);
         if (f & (ADC_FCS_OVER_BITS | ADC_FCS_UNDER_BITS)) lost = true;
         if (!busy) break;
+        if (time_us_64() - start_us >= wait_us) {
+            n_samples = 0u;  // never publish or touch a partial DMA record
+            lost = true;
+            break;           // bounded RP2350-E5 abort below, quarantine if not stopped
+        }
     }
     // V131-F2: Explicitly disable capture DMA (EN=0, CHAIN_TO self, flushed)
     // BEFORE re-enabling the ring so (capture.EN && ring.EN) is NEVER true.
@@ -3511,7 +3620,11 @@ adc_trig_result_t adc_capture_triggered(uint chan, size_t n_samples, uint32_t ra
     size_t post = n_samples - pre;
     if (post == 0) return ADC_TRIG_ERROR;
     // A rate the divider cannot make is refused here, before the ADC is touched.
-    if (adc_capture_rate_for(rate_hz) == 0u) return ADC_TRIG_ERROR;
+    const uint32_t acq_ms = adc_capture_duration_ms(n_samples, rate_hz);
+    const bool latched = adc_rail_latched();
+    if (acq_ms == UINT32_MAX || (latched && !adc_capture_latched_admit((uint64_t)timeout_ms + acq_ms)))
+        return ADC_TRIG_ERROR;
+    const uint64_t blind_start_us = time_us_64();
 
     // Baseline BEFORE arming. Taking it from the ring afterwards would race the
     // wrap -- at 500 ksps the whole buffer is only 32.8 ms deep. If ring_stop()
@@ -3568,6 +3681,8 @@ adc_trig_result_t adc_capture_triggered(uint chan, size_t n_samples, uint32_t ra
     adc_trig_result_t res     = ADC_TRIG_TIMEOUT;
 
     for (;;) {
+        // Include baseline, pre-trigger wait, and post-trigger fill in ONE on-rail budget.
+        if (latched && time_us_64() - blind_start_us >= (uint64_t)ADC_LATCHED_CAPTURE_MAX_MS * 1000u) break;
         uint64_t written = COUNT0 - dma_channel_hw_addr(s_dma_chan)->transfer_count;
 
         if (trig == UINT64_MAX) {

@@ -18,6 +18,7 @@
 #include "detect_shot.h"
 #include "power_fsm.h"
 #include "safe_state.h"
+#include "shot.h"
 #include "strobe.h"
 #include "telemetry.h"
 #include "hardware/gpio.h"
@@ -114,6 +115,7 @@ typedef struct {
     bool            gap_unconfirmed;
 } adc_active_ring_t;
 bool shot_busy(void) { return false; }
+shot_state_t shot_state(void) { return SHOT_IDLE; }
 static const uint16_t *volatile s_active_base            = NULL;
 static volatile size_t          s_active_samples         = 0u;
 static volatile size_t          s_active_mask            = 0u;
@@ -246,6 +248,8 @@ typedef struct {
     bool      ring_auto_advance;
     size_t    ring_auto_step;
     size_t    ring_auto_w;
+    uint      selected_chan;
+    unsigned  finite_busy_ms;       // advance 1 ms per still-BUSY finite capture poll
     uint16_t  direct_adc_code;
     unsigned  direct_adc_reads;
     bool      inject_cs_err_sticky;
@@ -386,11 +390,17 @@ static uint64_t time_us_64(void) {
     if (mock_adc.cs & ADC_CS_START_ONCE_BITS) {
         mock_adc.cs &= ~ADC_CS_START_ONCE_BITS;
         g_v158_f2_conv_count++;
+        if (sc.use_sim_clock) {
+            sc.sim_clock_us += 2u;
+            pf_clock_ms = (uint32_t)(sc.sim_clock_us / 1000u);
+        }
         if (g_v158_f2_fail_on_conv > 0u && g_v158_f2_conv_count == g_v158_f2_fail_on_conv) {
             g_v157_n2_ready_stuck_low = true;
             mock_adc.cs &= ~ADC_CS_READY_BITS;
         } else {
-            mock_adc.result = g_v158_f2_result_code;
+            sc.direct_adc_reads++;
+            mock_adc.result = sc.selected_chan == ADC_CH_5VIN ? sc.direct_adc_code : g_v158_f2_result_code;
+            if (sc.inject_cs_err_sticky) mock_adc.cs |= ADC_CS_ERR_STICKY_BITS;
             mock_adc.cs |= ADC_CS_READY_BITS;
         }
     }
@@ -434,19 +444,6 @@ static dma_stop_t dma_stop_safely(uint ch) {
         (after & DMA_CH0_CTRL_TRIG_WRITE_ERROR_BITS) != 0u,
     };
     return st;
-}
-static uint16_t adc_read(void) {
-    // Emulate RP2350 CS.ERR_STICKY write-1-to-clear semantics: adc_5vin_read()
-    // writes 1 to ERR_STICKY before calling adc_read_volts(); clear it on read
-    // unless the test injects an actual conversion error during conversion.
-    if (sc.direct_adc_reads == 0u && (mock_adc.cs & ADC_CS_ERR_STICKY_BITS)) {
-        mock_adc.cs &= ~ADC_CS_ERR_STICKY_BITS;
-    }
-    if (sc.inject_cs_err_sticky) {
-        mock_adc.cs |= ADC_CS_ERR_STICKY_BITS;
-    }
-    sc.direct_adc_reads++;
-    return sc.direct_adc_code;
 }
 static void dma_clear_errors(uint ch) {
     mock_dma.ch[ch].ctrl_trig &= ~(DMA_CH0_CTRL_TRIG_READ_ERROR_BITS |
@@ -519,6 +516,12 @@ static void dma_channel_configure(int ch, const dma_channel_config *c,
 // V131-F2: dma_channel_is_busy() ONLY models BUSY deassertion on finite
 // transfer completion; it MUST NEVER clear CTRL.EN!
 static bool dma_channel_is_busy(int ch) {
+    if (ch == s_dma_chan && sc.finite_busy_ms) {
+        sc.finite_busy_ms--;
+        sc.sim_clock_us += 1000u;
+        pf_clock_ms++;
+        return true;
+    }
     if (ch >= 0 && ch < 12) {
         sc.dma_busy[ch] = false;
         mock_dma.ch[ch].ctrl_trig &= ~DMA_CH0_CTRL_TRIG_BUSY_BITS;
@@ -526,7 +529,7 @@ static bool dma_channel_is_busy(int ch) {
     return false;
 }
 static void adc_fifo_drain(void) {}
-static void adc_select_input(uint ch) { (void)ch; }
+static void adc_select_input(uint ch) { sc.selected_chan = ch; }
 static void adc_set_round_robin(uint mask) {
     sc.last_rr_mask = mask;
     if (mask != 0u && g_v157_n2_inflight_conv) {
@@ -1341,7 +1344,7 @@ static bool v128_f2_capture_vs_unsafe_dma_fsm(void) {
     v128_poll_calls = v128_not_sampled_seen = v128_stalled_seen = 0u;
     v128_inject_unsafe_in_poll = false;
     adc_trig_result_t r = adc_capture_triggered(
-        ADC_CH_DETECT, 256u, 500000u, 100u, 0.25f, 2000u, v128_trig_poll, &base, &trig);
+        ADC_CH_DETECT, 256u, 500000u, 100u, 0.25f, 150u, v128_trig_poll, &base, &trig);
     CHECK(r == ADC_TRIG_ERROR);
     CHECK(s_ring_dma_unsafe && !s_ring_on && !s_bench_capture);
     CHECK(sc.capture_dma_starts == 0u && v128_poll_calls == 0u);
@@ -1365,7 +1368,7 @@ static bool v128_f2_capture_vs_unsafe_dma_fsm(void) {
     sc.dma_stops          = 0u;
     const uint32_t gen_before_refuse = s_ring_gen;
     CHECK(adc_capture_triggered(ADC_CH_DETECT, 256u, 500000u, 100u, 0.25f,
-                                2000u, v128_trig_poll, &base, &trig) == ADC_TRIG_ERROR);
+                                150u, v128_trig_poll, &base, &trig) == ADC_TRIG_ERROR);
     CHECK(!s_bench_capture && sc.capture_dma_starts == 0u && sc.direct_adc_reads == 0u);
     CHECK(s_ring_gen == gen_before_refuse);
     CHECK(adc_capture(1u << ADC_CH_DETECT, 256u, 500000u) == 0u);
@@ -1379,7 +1382,7 @@ static bool v128_f2_capture_vs_unsafe_dma_fsm(void) {
     sc.dma_stop_fail_on_call = 2u;
     v128_poll_calls = 0u;
     r = adc_capture_triggered(
-        ADC_CH_DETECT, 256u, 500000u, 100u, 0.25f, 2000u, v128_trig_poll, &base, &trig);
+        ADC_CH_DETECT, 256u, 500000u, 100u, 0.25f, 150u, v128_trig_poll, &base, &trig);
     CHECK(r == ADC_TRIG_ERROR);
     CHECK(s_ring_dma_unsafe && !s_ring_on && !s_bench_capture);
     CHECK(sc.capture_dma_starts == 0u && v128_poll_calls == 0u);
@@ -1395,30 +1398,50 @@ static bool v128_f2_capture_vs_unsafe_dma_fsm(void) {
     // 4. Active-capture precedence (defense in depth): even if s_ring_dma_unsafe
     //    becomes true WHILE s_bench_capture == true during a triggered wait,
     //    adc_5vin_read() MUST report STALLED (never NOT_SAMPLED) and the real
-    //    power FSM MUST drop the latch after the 500 ms debounce during capture!
+    //    power FSM MUST drop the latch after the 500 ms debounce!
     CHECK(enter_healthy_bench_running());
     v128_poll_calls = v128_not_sampled_seen = v128_stalled_seen = 0u;
     v128_inject_unsafe_in_poll = true;
     r = adc_capture_triggered(
-        ADC_CH_DETECT, 256u, 500000u, 100u, 0.25f, 2000u, v128_trig_poll, &base, &trig);
+        ADC_CH_DETECT, 256u, 500000u, 100u, 0.25f, 150u, v128_trig_poll, &base, &trig);
     v128_inject_unsafe_in_poll = false;
     CHECK(r == ADC_TRIG_TIMEOUT);
-    CHECK(v128_poll_calls >= 6u && v128_not_sampled_seen == 0u && v128_stalled_seen == v128_poll_calls);
+    CHECK(v128_poll_calls == 2u && v128_not_sampled_seen == 0u && v128_stalled_seen == v128_poll_calls);
+    for (unsigned step = 0u; step < 6u && pf_pins[PIN_LATCH_CONTROL]; step++) {
+        pf_clock_ms += V5_MONITOR_INTERVAL_MS;
+        power_fsm_step();
+    }
     CHECK(!pf_pins[PIN_LATCH_CONTROL] && fault_current() == FAULT_SUPPLY_UNREADABLE);
     CHECK(!s_bench_capture && !s_ring_on && s_ring_dma_unsafe);
     CHECK(adc_5vin_read(&v) == ADC_5VIN_STALLED);
 
-    // 5. Positive control: HEALTHY triggered capture returns NOT_SAMPLED on all
-    //    21 poll steps across the 2000 ms timeout, keeps BENCH_RUNNING and latch
-    //    up with FAULT_NONE, and cleanly restores the healthy IDLE ring on exit!
+    // 5a. Positive control (latched BENCH_RUNNING, bounded <= 200 ms): HEALTHY
+    //     triggered capture returns NOT_SAMPLED on all poll steps, keeps
+    //     BENCH_RUNNING and latch up with FAULT_NONE, and restores IDLE ring!
     CHECK(enter_healthy_bench_running());
     v128_poll_calls = v128_not_sampled_seen = v128_stalled_seen = 0u;
     v128_inject_unsafe_in_poll = false;
     r = adc_capture_triggered(
+        ADC_CH_DETECT, 256u, 500000u, 100u, 0.25f, 150u, v128_trig_poll, &base, &trig);
+    CHECK(r == ADC_TRIG_TIMEOUT);
+    CHECK(v128_poll_calls == 2u && v128_not_sampled_seen == 2u && v128_stalled_seen == 0u);
+    CHECK(power_fsm_state() == PS_BENCH_RUNNING && pf_pins[PIN_LATCH_CONTROL]);
+    CHECK(fault_current() == FAULT_NONE);
+    CHECK(!s_bench_capture && !s_ring_dma_unsafe && s_ring_on && s_mode == ADC_MODE_IDLE);
+    CHECK(adc_5vin_read(&v) == ADC_5VIN_FRESH);
+
+    // 5b. Positive control (unlatched PS_STANDBY, full 2,000 ms timeout): HEALTHY
+    //     triggered capture returns NOT_SAMPLED on all 21 poll steps across
+    //     2,000 ms and cleanly restores the healthy IDLE ring on exit!
+    power_request_force_off();
+    power_fsm_step();
+    CHECK(power_fsm_state() == PS_STANDBY && !pf_pins[PIN_LATCH_CONTROL]);
+    v128_poll_calls = v128_not_sampled_seen = v128_stalled_seen = 0u;
+    r = adc_capture_triggered(
         ADC_CH_DETECT, 256u, 500000u, 100u, 0.25f, 2000u, v128_trig_poll, &base, &trig);
     CHECK(r == ADC_TRIG_TIMEOUT);
     CHECK(v128_poll_calls == 21u && v128_not_sampled_seen == 21u && v128_stalled_seen == 0u);
-    CHECK(power_fsm_state() == PS_BENCH_RUNNING && pf_pins[PIN_LATCH_CONTROL]);
+    CHECK(power_fsm_state() == PS_STANDBY && !pf_pins[PIN_LATCH_CONTROL]);
     CHECK(fault_current() == FAULT_NONE);
     CHECK(!s_bench_capture && !s_ring_dma_unsafe && s_ring_on && s_mode == ADC_MODE_IDLE);
     CHECK(adc_5vin_read(&v) == ADC_5VIN_FRESH);
@@ -1526,7 +1549,7 @@ static bool v130_f3_zero_dma_overlap_and_shot_exclusivity(void) {
     size_t trig = 0u;
     CHECK(adc_capture(1u << ADC_CH_DETECT, 256u, 500000u) == 0u);
     CHECK(adc_capture_triggered(ADC_CH_DETECT, 256u, 500000u, 100u, 0.25f,
-                                1000u, v130_f3_overlap_poll, &base, &trig) == ADC_TRIG_ERROR);
+                                150u, v130_f3_overlap_poll, &base, &trig) == ADC_TRIG_ERROR);
     CHECK(adc_read_avg(ADC_CH_DETECT, 16u) == 0u);
     CHECK(sc.capture_dma_starts == 0u && !sc.dma_overlap_seen);
     CHECK(s_mode == ADC_MODE_ARMED && s_ring_on);
@@ -1538,7 +1561,7 @@ static bool v130_f3_zero_dma_overlap_and_shot_exclusivity(void) {
     CHECK(enter_healthy_bench_running());
     sc.dma_overlap_seen = false;
     adc_trig_result_t r = adc_capture_triggered(
-        ADC_CH_DETECT, 256u, 500000u, 100u, 0.25f, 2000u,
+        ADC_CH_DETECT, 256u, 500000u, 100u, 0.25f, 150u,
         v130_f3_overlap_poll, &base, &trig);
     CHECK(r == ADC_TRIG_ABORTED);
     CHECK(!sc.dma_overlap_seen);
@@ -2263,6 +2286,353 @@ static bool v158_f2_triggered_baseline_bounded_ready(void) {
     return true;
 }
 
+// v1.65 WP0.1: O(1) cadence extrema cache in adc_ring_poll_wrap() MUST remain
+// bit-identical to a full brute-force scan across merges (< 1 ms), new-bucket
+// appends, 35 ms evictions, wrap around ADC_CAD_HIST_LEN, phase excursions,
+// and external bucket pokes.
+static bool v165_cadence_o1_cache_parity_and_eviction(void) {
+    reset_fixture(false, 1000u);
+    uint64_t t_base = 10000u;
+    ring_cad_seed(t_base, t_base, 0u, 0u);
+    s_ring_last_poll_us = t_base;
+    s_ring_total_samples = 0u;
+    s_ring_prev_w = 1000u;
+
+    // 1. Run 180 polls over 45 ms (250 us step -> 4 merges per bucket, then new
+    //    bucket every 1 ms, then continuous evictions past 35 ms + circular wrap).
+    //    Inject small deterministic jitter in [-4, +4] samples (<= 8 us << 32 us).
+    uint64_t t_cur = t_base;
+    for (int step = 1; step <= 180; step++) {
+        t_cur += 250u;
+        const int64_t jitter = ((step % 5) - 2) * 2; // -4..+4 samples
+        const uint64_t c_ideal = (t_cur - t_base) / 2u;
+        const uint64_t c_tot = (uint64_t)((int64_t)c_ideal + jitter);
+        const size_t w = (size_t)((1000u + c_tot) & (ADC_RING_SAMPLES - 1u));
+        sc.w_idx = 0u; sc.t_idx = 0u;
+        sc.w_seq[0] = w; sc.w_seq[1] = w; sc.w_len = 2u;
+        sc.t_seq[0] = t_cur; sc.t_seq[1] = t_cur; sc.t_len = 2u;
+        adc_ring_poll_wrap();
+        CHECK(!s_ring_cadence_bad);
+        CHECK(s_ring_cad_count >= 1u && s_ring_cad_count <= ADC_CAD_HIST_LEN);
+
+        // Brute-force extrema over all active buckets MUST match O(1) cache!
+        int64_t bf_lo_max = s_ring_cad_hist[s_ring_cad_head].p_lo_max;
+        int64_t bf_hi_min = s_ring_cad_hist[s_ring_cad_head].p_hi_min;
+        for (size_t k = 1u; k < s_ring_cad_count; k++) {
+            const adc_cad_entry_t *e = &s_ring_cad_hist[(s_ring_cad_head + k) % ADC_CAD_HIST_LEN];
+            if (e->p_lo_max > bf_lo_max) bf_lo_max = e->p_lo_max;
+            if (e->p_hi_min < bf_hi_min) bf_hi_min = e->p_hi_min;
+        }
+        CHECK(s_ring_cad_p_lo_max == bf_lo_max);
+        CHECK(s_ring_cad_p_hi_min == bf_hi_min);
+        CHECK(s_ring_cad_cache_gen == s_ring_gen);
+        CHECK(s_ring_cad_cache_head == s_ring_cad_head);
+        CHECK(s_ring_cad_cache_count == s_ring_cad_count);
+    }
+    CHECK(s_ring_cad_head > 0u); // proved evictions actually ran
+
+    // 2. Eviction retires an old outlier bucket: push a +12 sample (+24 us) early
+    //    shift (still legal <= 32 us), advance 37 ms at nominal 0 shift so that
+    //    bucket evicts, then step -12 samples (-24 us -> 48 us total span vs
+    //    evicted bucket, ONLY 24 us vs surviving window) -> MUST stay clean!
+    reset_fixture(false, 1000u);
+    t_base = 10000u;
+    ring_cad_seed(t_base, t_base, 12u, 12u); // +24 us early phase
+    s_ring_last_poll_us = t_base;
+    s_ring_total_samples = 12u;
+    s_ring_prev_w = 1012u;
+    t_cur = t_base;
+    for (int ms = 1; ms <= 38; ms++) {
+        t_cur += 1000u;
+        const uint64_t c_tot = (t_cur - t_base) / 2u; // back to nominal 0 phase
+        const size_t w = (size_t)((1000u + c_tot) & (ADC_RING_SAMPLES - 1u));
+        sc.w_idx = 0u; sc.t_idx = 0u;
+        sc.w_seq[0] = w; sc.w_seq[1] = w; sc.w_len = 2u;
+        sc.t_seq[0] = t_cur; sc.t_seq[1] = t_cur; sc.t_len = 2u;
+        adc_ring_poll_wrap();
+        CHECK(!s_ring_cadence_bad);
+    }
+    // Now step to -12 samples (-24 us vs nominal): would fail if old +24 us
+    // bucket was still stuck in the cache, MUST pass because eviction recomputed!
+    t_cur += 1000u;
+    {
+        const uint64_t c_tot = (t_cur - t_base) / 2u - 12u;
+        const size_t w = (size_t)((1000u + c_tot) & (ADC_RING_SAMPLES - 1u));
+        sc.w_idx = 0u; sc.t_idx = 0u;
+        sc.w_seq[0] = w; sc.w_seq[1] = w; sc.w_len = 2u;
+        sc.t_seq[0] = t_cur; sc.t_seq[1] = t_cur; sc.t_len = 2u;
+        adc_ring_poll_wrap();
+        CHECK(!s_ring_cadence_bad);
+    }
+
+    // 3. Exceeding 32 us deficit (17 samples = 34 us) MUST still latch cadence_bad!
+    t_cur += 1000u;
+    {
+        const uint64_t c_tot = (t_cur - t_base) / 2u - 17u;
+        const size_t w = (size_t)((1000u + c_tot) & (ADC_RING_SAMPLES - 1u));
+        sc.w_idx = 0u; sc.t_idx = 0u;
+        sc.w_seq[0] = w; sc.w_seq[1] = w; sc.w_len = 2u;
+        sc.t_seq[0] = t_cur; sc.t_seq[1] = t_cur; sc.t_len = 2u;
+        adc_ring_poll_wrap();
+        CHECK(s_ring_cadence_bad);
+    }
+
+    // 4. External bucket poke (changing s_ring_cad_count without seed) invalidates
+    //    the cache and still catches an excursion against the poked bucket!
+    reset_fixture(false, 1000u);
+    t_base = 10000u;
+    ring_cad_seed(t_base, t_base, 0u, 0u);
+    s_ring_cad_hist[1].t_first_a = t_base + 1000u;
+    s_ring_cad_hist[1].t_last_b  = t_base + 1000u;
+    s_ring_cad_hist[1].p_lo_max  = -9960; // +40 us higher than nominal (-10000)
+    s_ring_cad_hist[1].p_hi_min  = -9960;
+    s_ring_cad_hist[1].p_lo_min  = -9960;
+    s_ring_cad_hist[1].p_hi_max  = -9960;
+    s_ring_cad_count = 2u; // deliberately desyncs cache_count (1) != count (2)
+    s_ring_last_poll_us = t_base + 1000u;
+    s_ring_total_samples = 500u;
+    s_ring_prev_w = 1500u;
+    {
+        const size_t w = 1750u;
+        sc.w_idx = 0u; sc.t_idx = 0u;
+        sc.w_seq[0] = w; sc.w_seq[1] = w; sc.w_len = 2u;
+        sc.t_seq[0] = t_base + 1500u; sc.t_seq[1] = t_base + 1500u; sc.t_len = 2u;
+        adc_ring_poll_wrap();
+        CHECK(s_ring_cadence_bad);
+        CHECK(s_ring_cad_p_lo_max == -9960);
+    }
+    return true;
+}
+
+static bool enter_healthy_pi_running(uint16_t code_5v) {
+    reset_fixture(false, 0u);
+    s_mode = ADC_MODE_OFF;
+    s_ring_on = false;
+    s_5vin_scale = 1.0f;
+    sc.direct_adc_code = code_5v;
+    adc_engine_set_mode(ADC_MODE_IDLE);
+    CHECK(!s_ring_dma_unsafe && s_ring_on && s_mode == ADC_MODE_IDLE && s_ring_nch == 4u);
+    for (size_t i = 0; i < ADC_RING_SAMPLES; i++) {
+        s_ring[i] = ((i & 3u) == 0u) ? code_5v : 100u;
+    }
+    sc.ring_auto_advance = true;
+    sc.ring_auto_step    = 16u;
+    telemetry_init(NULL, TELE_BOOT_POWER_ON);
+    power_fsm_init();
+    pf_pins[PIN_PI_3V3_SENSE] = true;
+    pf_pins[PIN_RPI5_ON]      = true;
+    CHECK(power_request_on());
+    power_fsm_step();
+    CHECK(power_fsm_state() == PS_POWERING_ON && pf_pins[PIN_LATCH_CONTROL]);
+    pf_clock_ms += RAIL_SETTLE_MS;
+    power_fsm_step();
+    CHECK(power_fsm_state() == PS_PI_BOOTING);
+    pf_clock_ms += 10u;
+    power_fsm_step();
+    CHECK(power_fsm_state() == PS_RUNNING && power_pi_present() && pf_pins[PIN_LATCH_CONTROL]);
+    CHECK(fault_current() == FAULT_NONE);
+    return true;
+}
+
+static uint16_t v165_r2_drop_code = 0u;
+static bool v165_r2_poll_drop_on_first(void) {
+    v128_poll_calls++;
+    if (v165_r2_drop_code != 0u) {
+        for (size_t i = 0; i < ADC_RING_SAMPLES; i++) {
+            if ((i & 3u) == 0u) s_ring[i] = v165_r2_drop_code;
+        }
+        sc.direct_adc_code = v165_r2_drop_code;
+        v165_r2_drop_code = 0u;
+    }
+    pf_clock_ms += V5_MONITOR_INTERVAL_MS;
+    power_fsm_step();
+    return false;
+}
+
+// v1.65 r3 (r2 F1): While the switched +5V rail is latched, supply-blind bench
+// captures MUST NOT suspend sustained +5V_IN supervision across long trigger
+// waits (e.g., 30 s default mic capture), long blocking acquisitions (22.4 s),
+// integer-overflowed timeouts, or back-to-back short captures! Full long
+// captures stay available when unlatched (PS_STANDBY).
+static bool v165_r2_f1_latched_captures_bounded_and_anti_starve(void) {
+    const uint16_t code_519 = 3220u; // ~5.19 V
+    const uint16_t code_465 = 2885u; // ~4.65 V (< V5_MIN_SUSTAINED 4.90 V)
+    uint16_t base = 0u;
+    size_t   trig = 0u;
+    float    v    = 0.0f;
+
+    // (a) Exact r2 F1 Case 2 in PS_RUNNING (Pi present): quiet 30 s triggered mic
+    //     capture, 1 s triggered capture, UINT32_MAX overflow probe, 22.4 s block
+    //     capture, and 201 ms block capture MUST ALL be refused with 0 DMA starts
+    //     and undisturbed IDLE ring; dropping +5V_IN to 4.65 V cuts the latch!
+    CHECK(enter_healthy_pi_running(code_519));
+    sc.capture_dma_starts = 0u;
+    base = 0xBEEFu;
+    CHECK(adc_capture_triggered(ADC_CH_MIC, ADC_CAPTURE_MAX_SAMPLES, 500000u,
+                                80u, 0.25f, 30000u, v128_trig_poll, &base, &trig) == ADC_TRIG_ERROR);
+    CHECK(adc_capture_triggered(ADC_CH_MIC, ADC_CAPTURE_MAX_SAMPLES, 500000u,
+                                80u, 0.25f, 1000u, v128_trig_poll, &base, &trig) == ADC_TRIG_ERROR);
+    CHECK(adc_capture_triggered(ADC_CH_MIC, 256u, 500000u,
+                                80u, 0.25f, UINT32_MAX, v128_trig_poll, &base, &trig) == ADC_TRIG_ERROR);
+    CHECK(adc_capture(1u << ADC_CH_DETECT, ADC_CAPTURE_MAX_SAMPLES, 733u) == 0u);
+    CHECK(adc_capture(1u << ADC_CH_DETECT, 2010u, 10000u) == 0u); // 201 ms > 200 ms cap
+    CHECK(sc.capture_dma_starts == 0u && base == 0xBEEFu);
+    CHECK(s_mode == ADC_MODE_IDLE && s_ring_on && !s_bench_capture);
+
+    // Drop +5V_IN to 4.65 V -> uninterrupted IDLE ring cuts latch on 6th tick (500 ms debounce).
+    for (size_t i = 0; i < ADC_RING_SAMPLES; i++) {
+        if ((i & 3u) == 0u) s_ring[i] = code_465;
+    }
+    for (unsigned step = 1u; step <= 5u; step++) {
+        pf_clock_ms += V5_MONITOR_INTERVAL_MS;
+        power_fsm_step();
+        CHECK(pf_pins[PIN_LATCH_CONTROL] && fault_current() == FAULT_NONE);
+    }
+    pf_clock_ms += V5_MONITOR_INTERVAL_MS;
+    power_fsm_step();
+    CHECK(!pf_pins[PIN_LATCH_CONTROL] && fault_current() == FAULT_SUPPLY_LOST);
+
+    // (b) Steady-good 5.19 V control in PS_RUNNING: bounded captures <= 200 ms
+    //     (including exact 200 ms boundary) succeed and keep latch UP with FAULT_NONE.
+    CHECK(enter_healthy_pi_running(code_519));
+    CHECK(adc_capture(1u << ADC_CH_DETECT, 4096u, 500000u) == 4096u); // 8.2 ms
+    CHECK(adc_capture(1u << ADC_CH_DETECT, 2000u, 10000u) == 2000u);  // 200 ms exact
+    v128_poll_calls = v128_not_sampled_seen = v128_stalled_seen = 0u;
+    v128_inject_unsafe_in_poll = false;
+    CHECK(adc_capture_triggered(ADC_CH_MIC, 256u, 500000u, 80u, 0.25f, 150u,
+                                v128_trig_poll, &base, &trig) == ADC_TRIG_TIMEOUT);
+    CHECK(power_fsm_state() == PS_RUNNING && pf_pins[PIN_LATCH_CONTROL]);
+    CHECK(fault_current() == FAULT_NONE && s_mode == ADC_MODE_IDLE && s_ring_on);
+    CHECK(adc_5vin_read(&v) == ADC_5VIN_FRESH && v > 5.10f);
+
+    // (c) Back-to-back short-capture starvation test in PS_RUNNING:
+    //     Supply drops to 4.65 V DURING Capture #1 (150 ms). Caller immediately
+    //     hammers repeated short triggered and block captures while power_fsm
+    //     ticks every 100 ms: every post-drop capture MUST be refused and the
+    //     latch MUST open on FAULT_SUPPLY_LOST!
+    CHECK(enter_healthy_pi_running(code_519));
+    v128_poll_calls = 0u;
+    v165_r2_drop_code = code_465;
+    CHECK(adc_capture_triggered(ADC_CH_MIC, 256u, 500000u, 80u, 0.25f, 150u,
+                                v165_r2_poll_drop_on_first, &base, &trig) == ADC_TRIG_TIMEOUT);
+    sc.capture_dma_starts = 0u;
+    for (unsigned step = 0u; step < 8u && pf_pins[PIN_LATCH_CONTROL]; step++) {
+        CHECK(adc_capture_triggered(ADC_CH_MIC, 256u, 500000u, 80u, 0.25f, 150u,
+                                    v128_trig_poll, &base, &trig) == ADC_TRIG_ERROR);
+        CHECK(adc_capture(1u << ADC_CH_DETECT, 4096u, 500000u) == 0u);
+        pf_clock_ms += V5_MONITOR_INTERVAL_MS;
+        power_fsm_step();
+    }
+    CHECK(sc.capture_dma_starts == 0u);
+    CHECK(!pf_pins[PIN_LATCH_CONTROL] && fault_current() == FAULT_SUPPLY_LOST);
+
+    // (d) PS_BENCH_RUNNING (no Pi, latched) also refuses > 200 ms captures,
+    //     PS_POWERING_ON refuses all captures during soft-start, and PS_STANDBY
+    //     (unlatched) preserves full 22.4 s block and 30 s triggered captures!
+    CHECK(enter_healthy_bench_running());
+    CHECK(adc_capture_triggered(ADC_CH_DETECT, ADC_CAPTURE_MAX_SAMPLES, 500000u,
+                                80u, 0.25f, 30000u, v128_trig_poll, &base, &trig) == ADC_TRIG_ERROR);
+    CHECK(adc_capture(1u << ADC_CH_DETECT, ADC_CAPTURE_MAX_SAMPLES, 733u) == 0u);
+    power_request_force_off();
+    power_fsm_step();
+    CHECK(power_fsm_state() == PS_STANDBY && !pf_pins[PIN_LATCH_CONTROL]);
+    // Full 22.4 s block capture and 2,000 ms triggered capture succeed when unlatched!
+    CHECK(adc_capture(1u << ADC_CH_DETECT, ADC_CAPTURE_MAX_SAMPLES, 733u) == ADC_CAPTURE_MAX_SAMPLES);
+    v128_poll_calls = v128_not_sampled_seen = v128_stalled_seen = 0u;
+    v128_inject_unsafe_in_poll = false;
+    CHECK(adc_capture_triggered(ADC_CH_MIC, 256u, 500000u, 80u, 0.25f, 2000u,
+                                v128_trig_poll, &base, &trig) == ADC_TRIG_TIMEOUT);
+    CHECK(v128_poll_calls == 21u);
+    // During PS_POWERING_ON (latch closed, settling), even short capture is refused.
+    CHECK(power_request_on());
+    power_fsm_step();
+    CHECK(power_fsm_state() == PS_POWERING_ON && pf_pins[PIN_LATCH_CONTROL]);
+    CHECK(adc_capture(1u << ADC_CH_DETECT, 64u, 500000u) == 0u);
+    return true;
+}
+
+static uint64_t r3_trigger_at_us;
+static bool r3_capture_tick(void) {
+    sc.sim_clock_us += 20u;  // 10 samples at 500 ksps
+    pf_clock_ms = (uint32_t)(sc.sim_clock_us / 1000u);
+    uint32_t written = 0x0FFFFFFFu - mock_dma.ch[s_dma_chan].transfer_count;
+    for (unsigned i = 0; i < 10u; i++)
+        s_buf[(written + i) % ADC_CAPTURE_MAX_SAMPLES] = sc.sim_clock_us >= r3_trigger_at_us ? 1500u : 1234u;
+    mock_dma.ch[s_dma_chan].transfer_count -= 10u;
+    return false;
+}
+
+static bool v165_r3_capture_deadlines_and_off_mode(void) {
+    CHECK(adc_capture_duration_ms(0u, 10000u) == UINT32_MAX);
+    CHECK(adc_capture_duration_ms(10u, 0u) == UINT32_MAX);
+    CHECK(adc_capture_duration_ms(1u, ADC_RATE_MAX_HZ + 1u) == UINT32_MAX);
+    CHECK(adc_capture_duration_ms(SIZE_MAX, 500000u) == 33u);
+    CHECK(adc_capture_duration_ms(2000u, 10000u) == ADC_LATCHED_CAPTURE_MAX_MS);
+    // Nearest-Hz display says 745; the hardware divider puts 149 samples just over 200 ms.
+    CHECK(adc_capture_duration_ms(149u, 745u) == 201u);
+    CHECK(enter_healthy_pi_running(3220u));
+    CHECK(!adc_capture(1u << ADC_CH_MIC, 149u, 745u) && sc.capture_dma_starts == 0u);
+
+    for (unsigned fail_stop = 0u; fail_stop < 2u; fail_stop++) {
+        CHECK(enter_healthy_pi_running(3220u));
+        sc.use_sim_clock = true;
+        sc.finite_busy_ms = 2000u;  // stuck DREQ; safety net also bounds a broken test
+        sc.dma_stop_fails_capture_only = fail_stop != 0u;
+        const uint64_t t0 = sc.sim_clock_us;
+        CHECK(adc_capture(1u << ADC_CH_MIC, 2000u, 10000u) == 0u);
+        CHECK(sc.capture_dma_starts == 1u && sc.sim_clock_us - t0 == 200000u);
+        CHECK(!s_bench_capture && s_overran && s_buf_count == 0u && !sc.dma_overlap_seen);
+        CHECK(s_capture_dma_unsafe == (fail_stop != 0u));
+        CHECK(fail_stop ? !s_ring_on : (s_ring_on && s_mode == ADC_MODE_IDLE));
+        // After a clean stop the restored ch1 sees USB voltage; an unsafe stop
+        // stays quarantined. Either way the real monitor opens the latch.
+        for (size_t i = 0u; i < ADC_RING_SAMPLES; i += 4u) s_ring[i] = 2885u;
+        for (unsigned k = 0; k < 8u && pf_pins[PIN_LATCH_CONTROL]; k++) {
+            pf_clock_ms += V5_MONITOR_INTERVAL_MS;
+            power_fsm_step();
+        }
+        CHECK(!pf_pins[PIN_LATCH_CONTROL]);
+    }
+
+    // Each admitted request budgets 199 ms wait + 1 ms capture. Include the
+    // real 256-conversion baseline and post-trigger samples in wall time too.
+    for (unsigned late = 0u; late < 2u; late++) {
+        CHECK(enter_healthy_pi_running(3220u));
+        sc.use_sim_clock = true;
+        const uint64_t t0 = (uint64_t)pf_clock_ms * 1000u + 600u;
+        sc.sim_clock_us = t0;
+        r3_trigger_at_us = t0 + (late ? 199500u : 198000u);
+        uint16_t base = 0u;
+        size_t trig = SIZE_MAX;
+        adc_trig_result_t r = adc_capture_triggered(ADC_CH_MIC, 500u, 500000u, 80u, 0.25f,
+                                                    199u, r3_capture_tick, &base, &trig);
+        CHECK(base == 1234u && sc.capture_dma_starts == 1u && g_v158_f2_conv_count == 256u);
+        CHECK(late ? (r == ADC_TRIG_TIMEOUT && trig == SIZE_MAX) : (r == ADC_TRIG_OK && trig == 125u));
+        CHECK(sc.sim_clock_us - t0 <= 200020u && s_ring_on && s_mode == ADC_MODE_IDLE);
+    }
+
+    // Direct OFF-mode adc_5vin_read() mid-read READY failure must return STALLED
+    // on the failing call itself (never FRESH) and latch s_ring_dma_unsafe.
+    CHECK(enter_healthy_pi_running(3220u));
+    adc_engine_set_mode(ADC_MODE_OFF);
+    sc.direct_adc_reads = 0u;
+    g_v158_f2_conv_count = 0u;
+    g_v158_f2_fail_on_conv = 10u;
+    float v = 0.0f;
+    CHECK(adc_5vin_read(&v) == ADC_5VIN_STALLED);
+    CHECK(sc.direct_adc_reads == 9u && s_ring_dma_unsafe);
+
+    CHECK(enter_healthy_pi_running(3220u));
+    adc_engine_set_mode(ADC_MODE_OFF);
+    sc.direct_adc_reads = 0u;
+    g_v158_f2_conv_count = 0u;
+    g_v158_f2_fail_on_conv = 10u;  // mid-entry OFF read: no FRESH result or capture DMA
+    CHECK(!adc_capture(1u << ADC_CH_MIC, 256u, 500000u));
+    CHECK(sc.capture_dma_starts == 0u && sc.direct_adc_reads == 9u && s_ring_dma_unsafe);
+    CHECK(adc_5vin_read(&v) == ADC_5VIN_STALLED);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -2285,6 +2655,9 @@ int main(int argc, char **argv) {
         TEST(v135_f2_bucketed_phase_envelope_and_boundary_expiry),
         TEST(v157_n2_adc_capture_proves_ready_before_rephase),
         TEST(v158_f2_triggered_baseline_bounded_ready),
+        TEST(v165_cadence_o1_cache_parity_and_eviction),
+        TEST(v165_r2_f1_latched_captures_bounded_and_anti_starve),
+        TEST(v165_r3_capture_deadlines_and_off_mode),
 #undef TEST
     };
     if (argc == 2) {

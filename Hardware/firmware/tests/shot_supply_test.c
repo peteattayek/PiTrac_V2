@@ -346,7 +346,6 @@ static size_t ring_write_index(void) {
     return ret;
 }
 static dma_stop_t dma_stop_safely(uint ch) { (void)ch; dma_stop_t st = { true, false, false }; return st; }
-static uint16_t adc_read(void) { return 3250u; }
 static void dma_clear_errors(uint ch) { (void)ch; }
 dma_channel_config dma_channel_get_default_config(uint ch) { (void)ch; dma_channel_config c = { DMA_CH0_CTRL_TRIG_EN_BITS }; return c; }
 void channel_config_set_transfer_data_size(dma_channel_config *c, enum dma_channel_transfer_size sz) { (void)c; (void)sz; }

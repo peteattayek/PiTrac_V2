@@ -535,7 +535,11 @@ static void step_firing(void) {
             strobe_gated_copy_peak_ma(s_cur.pulse_peak_ma);
         }
         strobe_run_t o = s_cur.strobe.outcome;
-        if (o == STROBE_RUN_ABORT_POWER || o == STROBE_RUN_ABORT_FAULT ||
+        if (o == STROBE_RUN_OPEN_LOAD) {
+            // Every programmed edge ran; reject the shot without losing that evidence.
+            s_cur.pulses_fired = (uint8_t)s_cur.strobe.burst.count;
+        }
+        if (o == STROBE_RUN_OPEN_LOAD || o == STROBE_RUN_ABORT_POWER || o == STROBE_RUN_ABORT_FAULT ||
             (s_cur.strobe.live && (o == STROBE_RUN_NO_ADC || o == STROBE_RUN_GATE_CUT))) {
             stop_engines();
             end_shot(SHOT_END_ABORTED);

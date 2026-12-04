@@ -146,6 +146,7 @@ uint       pwm_gpio_to_slice_num(uint pin);
 uint       pwm_gpio_to_channel(uint pin);
 pwm_config pwm_get_default_config(void);
 void       pwm_config_set_wrap(pwm_config *c, uint16_t wrap);
+void       pwm_config_set_clkdiv(pwm_config *c, float div);
 void       pwm_config_set_clkdiv_int(pwm_config *c, uint div);
 void       pwm_init(uint slice, const pwm_config *c, bool start);
 void       pwm_set_chan_level(uint slice, uint chan, uint16_t level);

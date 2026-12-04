@@ -68,6 +68,7 @@ typedef enum {
     STROBE_RUN_GATE_CUT,       // stopped after the gate opened, before IRQ0 -- cut short
     STROBE_RUN_NO_GATE,        // the state machine was not holding at the gate after the
                                // enable -- NOT fired
+    STROBE_RUN_OPEN_LOAD,      // complete live burst (IRQ0), rejected on its current measurement
 } strobe_run_t;
 
 // What a camera-gated burst's engine showed when it was stopped (H7-F2,
@@ -251,6 +252,7 @@ typedef enum {
     STROBE_LIVE_EXIT_READBACK,     // no usable ADC0 record
     STROBE_LIVE_EXIT_RUN,          // timeout or abort mid-firing
     STROBE_LIVE_EXIT_SHAPE,        // NOISY or SHAPE: not one clean pulse per pulse fired
+    STROBE_LIVE_EXIT_OPEN_LOAD,    // zero current detected at >= 30 % gate (open load / J3 off)
 } strobe_live_exit_t;
 
 const char *strobe_live_exit_text(strobe_live_exit_t e);

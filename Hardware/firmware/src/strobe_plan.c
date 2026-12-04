@@ -174,10 +174,15 @@ uint16_t strobe_live_gate_limit(uint16_t proven) {
     return (uint16_t)lim;
 }
 
-uint16_t strobe_live_raise_limit(uint16_t proven, uint16_t session_cap) {
+uint16_t strobe_live_raise_limit(uint16_t proven, uint16_t session_cap, bool current_detected) {
     uint16_t lim = strobe_live_gate_limit(proven);
+    if (!current_detected && lim > STROBE_LIVE_OPEN_LOAD_GATE_MAX) lim = STROBE_LIVE_OPEN_LOAD_GATE_MAX;
     if (session_cap != 0u && session_cap < lim) return session_cap;
     return lim;
+}
+
+bool strobe_live_open_load_detected(uint16_t gate_level, bool current_detected) {
+    return gate_level >= (uint16_t)STROBE_LIVE_OPEN_LOAD_GATE_MAX && !current_detected;
 }
 
 // The session cap (board.h): 0 is "no cal has solved", not "cap at level 0".
@@ -255,7 +260,7 @@ strobe_refusal_t strobe_live_may_set_gate(const strobe_snapshot_t *s, const stro
     if (r != STROBE_OK) return r;
     if (level > STROBE_LIVE_GATE_CEILING) return STROBE_REFUSE_CEILING;
     if (over_session_cap(l, level)) return STROBE_REFUSE_SESSION_CAP;
-    if (level > strobe_live_gate_limit(l->gate_proven)) return STROBE_REFUSE_STEP;
+    if (level > strobe_live_raise_limit(l->gate_proven, l->session_cap, l->current_detected)) return STROBE_REFUSE_STEP;
     return STROBE_OK;
 }
 
@@ -271,7 +276,7 @@ strobe_refusal_t strobe_live_may_fire(const strobe_snapshot_t *s, const strobe_l
     if (!l->gate_hw_match) return STROBE_REFUSE_GATE_MISMATCH;
     if (l->gate_level > STROBE_LIVE_GATE_CEILING) return STROBE_REFUSE_CEILING;
     if (over_session_cap(l, l->gate_level)) return STROBE_REFUSE_SESSION_CAP;
-    if (l->gate_level > strobe_live_gate_limit(l->gate_proven)) return STROBE_REFUSE_STEP;
+    if (l->gate_level > strobe_live_raise_limit(l->gate_proven, l->session_cap, l->current_detected)) return STROBE_REFUSE_STEP;
     if (!l->interval_ok) return STROBE_REFUSE_INTERVAL;
     if (!l->budget_ok)   return STROBE_REFUSE_BUDGET;
     return STROBE_OK;

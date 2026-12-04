@@ -363,6 +363,7 @@ static strobe_live_t live_inputs(bool pacing, float booking_mc) {
     l.adc_idle       = adc_engine_mode() == ADC_MODE_IDLE && adc_ring_running();
     l.gate_hw_match  = gate_hw_matches();
     l.gate_level     = s_gate_level;
+    l.current_detected = s_shot.valid && s_shot.meas.detected;
     l.gate_proven    = s_live_proven;
     l.session_cap    = s_live_cap;
     l.interval_ok    = !pacing || strobe_live_interval_ok(time_us_64(), s_live_last_fire_us);
@@ -883,6 +884,10 @@ static strobe_result_t run_live(const strobe_burst_t *b, uint32_t max_width_us) 
         live_exit(STROBE_LIVE_EXIT_READBACK, STROBE_OK);
     } else if (v != STROBE_VERDICT_OK) {            // NOISY or SHAPE
         live_exit(STROBE_LIVE_EXIT_SHAPE, STROBE_OK);
+    } else if (strobe_live_open_load_detected(r.gate_level, s_shot.meas.detected)) {
+        r.outcome = STROBE_RUN_OPEN_LOAD;   // IRQ0 is real; the measurement did not pass
+        s_last = r;
+        live_exit(STROBE_LIVE_EXIT_OPEN_LOAD, STROBE_OK);
     } else if (r.gate_level > s_live_proven) {
         s_live_proven = r.gate_level;
     }
@@ -922,6 +927,7 @@ const char *strobe_run_text(strobe_run_t r) {
         case STROBE_RUN_NO_FEED:     return "NOT FIRED -- the PIO feed did not load, or its DMA could not be safely restarted";
         case STROBE_RUN_GATE_HELD:   return "NOT FIRED -- stopped with the camera gate still closed";
         case STROBE_RUN_GATE_CUT:    return "CUT SHORT -- stopped after the camera gate opened, before IRQ0";
+        case STROBE_RUN_OPEN_LOAD:   return "completed, IRQ0 seen -- OPEN LOAD: no LED current detected";
         case STROBE_RUN_NO_GATE:     return "NOT FIRED -- the engine was not holding at the camera gate";
     }
     return "?";
@@ -1716,6 +1722,16 @@ static void gated_live_analyse(void) {
         live_exit(STROBE_LIVE_EXIT_SHAPE, STROBE_OK);
         return;
     }
+    if (strobe_live_open_load_detected(s_gated_r.gate_level, s_shot.meas.detected)) {
+        // Phase A completed. Only a profile with an unlaunched tail was cut short.
+        s_gated_r.irq_seen = s_gated_watch_plan.full_burst;
+        gated_finish(s_gated_r.irq_seen ? STROBE_RUN_OPEN_LOAD : STROBE_RUN_GATE_CUT);
+        s_live_firing   = false;
+        s_live_inflight = false;
+        s_gated_live    = false;
+        live_exit(STROBE_LIVE_EXIT_OPEN_LOAD, STROBE_OK);
+        return;
+    }
 
     // Phase A ran, completed IRQ0, covered the full watched window, and passed OK!
     s_gated_r.live_fired = true;
@@ -2466,6 +2482,7 @@ const char *strobe_live_exit_text(strobe_live_exit_t e) {
         case STROBE_LIVE_EXIT_READBACK:    return "ADC0 readback unusable";
         case STROBE_LIVE_EXIT_RUN:         return "a firing timed out or was aborted";
         case STROBE_LIVE_EXIT_SHAPE:       return "the current was not one clean pulse per pulse fired";
+        case STROBE_LIVE_EXIT_OPEN_LOAD:   return "no LED current detected at >= 30 % gate (open load?)";
     }
     return "?";
 }
@@ -2559,6 +2576,9 @@ strobe_cal_t strobe_cal(float target_a, strobe_cal_report_fn report) {
 
         prev_level = p.level;
         prev_amps  = p.amps;
+        // Land the last blind coarse step on the checkpoint (300 -> 307),
+        // never fire beyond it first and only then discover an open J3.
+        if (!p.detected && next > STROBE_LIVE_OPEN_LOAD_GATE_MAX) next = STROBE_LIVE_OPEN_LOAD_GATE_MAX;
         g = strobe_gate_set(next);
         if (g != STROBE_OK) { c.res = STROBE_CAL_RES_REFUSED; c.refusal = g; break; }
     }

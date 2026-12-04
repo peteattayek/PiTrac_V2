@@ -66,8 +66,10 @@ int  panel_forced_pattern(void);
 // Which pattern the FSM state currently maps to (ignores any forcing).
 panel_pattern_t panel_pattern_for_state(void);
 
-// System_Ready mirror. The detector asserts this from Phase 3 onward; until then
-// it stays false and the ready LED is dark.
+// Ready LED (GPIO12, plain SIO on/off; A7). When not explicitly overridden via
+// panel_override(), panel_update() drives it automatically: forced OFF on any
+// latched fault, solid ON in SHOT_ARMED, 2 Hz blink in SHOT_SETTLING, and
+// otherwise mirrors panel_set_ready().
 void panel_set_ready(bool ready);
 
 // The ON-BOARD status LEDs: D6 red (GPIO18) and D5 yellow (GPIO19).

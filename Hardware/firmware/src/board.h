@@ -572,13 +572,21 @@
 // levels above the highest level already FIRED AND MEASURED within limits since
 // live mode was armed. 31 levels = 3.0 % = 0.30 V at TP3 = at most ~1.8 A. So, WHILE
 // THE LOAD STAYS CONNECTED, no typed command can jump from a measured current to an
-// unmeasured one more than ~1.8 A higher. A firing that measures ZERO current also
-// counts as "within limits", so with an open load (J3 off, an open string) the
-// staircase climbs with nothing measured (found 2026-10-07; covered procedurally
-// by the 6c Step 3 stop rule, PROGRESS.md section 9). Arming starts the staircase
-// again from 0. Typed steps of 3 % (`strobe gate 3`, 6, 9 ... 69, 70) always fit:
-// 3 % rounds to 30 or 31 levels.
+// unmeasured one more than ~1.8 A higher. Arming starts the staircase again from 0.
+// Typed steps of 3 % (`strobe gate 3`, 6, 9 ... 69, 70) always fit: 3 % rounds to
+// 30 or 31 levels.
 #define STROBE_LIVE_GATE_STEP_MAX      31u
+
+// OPEN-LOAD STAIRCASE GUARD (HANDOFF.md section 3 Rule 9; BENCH_P6_STROBE.md 6c
+// Step 3; v1.65). Below 30 % gate Q9 may still sit below Vgs(th) and legitimately
+// read zero current, so the staircase may climb through sub-threshold levels.
+// At or above 30 % (307 of 1024 = 29.98 %, what `strobe gate 30` asks for;
+// TP3 ~2.96 V), a connected LED bank conducts well above the ~72 mA detect floor.
+// A step after a dark read is capped at this checkpoint BEFORE it fires.
+// Firing at level >= STROBE_LIVE_OPEN_LOAD_GATE_MAX with zero detected current
+// (open load / unplugged J3) NEVER advances the staircase, vetoes Phase B tail,
+// drops the gate to 0, and exits live mode with STROBE_LIVE_EXIT_OPEN_LOAD.
+#define STROBE_LIVE_OPEN_LOAD_GATE_MAX 307u
 
 // Stop current: 1.2 x the 9 A design target (BENCH_P6 6c). Any of these latches
 // FAULT_STROBE_OVERCURRENT and leaves live mode with the gate at 0:

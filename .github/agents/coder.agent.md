@@ -1,9 +1,9 @@
 ---
 name: coder
-description: Implements code changes, fast ping-pong review-and-fix iterations, tests, and final release packaging using Gemini 4 Neon at high reasoning effort.
+description: Implements code changes, fast ping-pong review-and-fix iterations, tests, and final release packaging using Gemini 4 Neon at xhigh reasoning effort.
 target: github-copilot
 model: gemini-4-neon
-reasoning-effort: high
+reasoning-effort: xhigh
 tools: ['*']
 user-invocable: true
 disable-model-invocation: false

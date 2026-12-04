@@ -459,38 +459,49 @@ float    adc_read_volts(unsigned chan, unsigned n);
 // +5V latch: ~2.30-2.35 V at the pin on USB-C power vs ~2.60 V on the Meanwell.
 //
 // FRESH OR NOTHING (independent review round 5, 2026-10-12; refined V161-F2 /
-// V162-F1 / V162-N1):
-//   - Outside an active shot (`!shot_busy()`, including ALL PS_STANDBY 5.05 V
-//     latch-admission reads, idle monitoring, ARMED pre-shot dwell, and CLI
-//     `v5in`): a reading is FRESH only if all `V5IN_FRESH_SAMPLES` (128)
-//     averaged ch1 samples were written by the ring STRICTLY DURING the call
-//     (waiting `need = 524` raw words = ~1,048 us at 500 ksps, bounded at
-//     `V5IN_FRESH_TIMEOUT_US = 3,000 us`, >= 9 raw words behind `w` to stay
-//     past the 8-entry RP2350 DMA write queue). This proves the ring is alive
-//     and excludes any pre-request voltage (preventing a high->USB-only drop
-//     from closing the latch).
-//   - During an active in-flight shot (`shot_busy()`, where the latch is
-//     already closed in PS_RUNNING and a 1,048 us spin would overrun the 30 us
-//     Phase B launch window):
+// V162-F1 / V162-N1 / v1.65 WP0.1 / v1.65 Final-Gate F1):
+//   - Whenever rails are not ready (`!power_rails_ready()`, covering ALL
+//     PS_STANDBY 5.05 V latch-admission reads, PS_POWERING_ON 4.60 V
+//     under-load checks, PS_PI_BOOTING, PS_SHUTTING_DOWN, PS_FORCE_OFF, and
+//     PS_FAULT regardless of `shot_state()` / `shot_busy()`, including a
+//     `PS_STANDBY + SHOT_LOGGING` overlap after emergency stop) OR
+//     `shot_state() == SHOT_IDLE` (idle monitoring, CLI `v5in`): a reading is
+//     FRESH only if all `V5IN_FRESH_SAMPLES` (128) averaged ch1 samples were
+//     written by the ring STRICTLY DURING the call (waiting `need = 524` raw
+//     words = ~1,048 us at 500 ksps, bounded at `V5IN_FRESH_TIMEOUT_US =
+//     3,000 us`, >= 9 raw words behind `w` to stay past the 8-entry RP2350 DMA
+//     write queue). This proves the ring is alive and excludes any pre-request
+//     voltage (preventing a high->USB-only drop from closing the latch); neither
+//     the 1-word rolling read nor the unprimed `ADC_5VIN_NOT_SAMPLED` early
+//     return may run when `!power_rails_ready()`.
+//   - While armed or settling for a shot with rails up (`power_rails_ready()`
+//     and `SHOT_ARMED` or `SHOT_SETTLING`, where the latch is already closed
+//     and a 1,048 us spin would blind high-speed ball detection):
+//     once the continuously polled 4-ch ARMED ring is primed (`total_w >= 524`,
+//     `!gap_unconfirmed`, `last_us` within 3,000 us), proves live DMA motion
+//     during the call (`>= 1` raw word advance within `<= 16 us`, else
+//     `ADC_5VIN_STALLED`), averages the retirement-safe trailing 128 ch1
+//     samples (nominal 1.024 ms window, >= 9 words behind `w`), and enforces
+//     full pre- and post-sum V155-F3 closing-bracket validation. If unprimed or
+//     until 524 new words have been witnessed after a >= 3 ms observation gap,
+//     falls through to the full 524-word post-request read.
+//   - During an active in-flight shot with rails up (`power_rails_ready() &&
+//     shot_busy()`, where the latch is already closed in PS_RUNNING /
+//     PS_BENCH_RUNNING and a 1,048 us spin would overrun the 30 us Phase B
+//     launch window):
 //       * Whenever the active 4-ch ring is not yet eligible for a primed fast
 //         read (`total_w < 524`, `gap_unconfirmed`, or stale `last_us`), never
 //         spins for 1,048 us: verifies DMA running, zero FCS/DMA errors, valid
 //         newest retired ch1 word, and >= 1 live DMA advance within <= 16 us,
 //         returning `ADC_5VIN_NOT_SAMPLED` (or failing closed as
 //         `ADC_5VIN_STALLED` / `ADC_5VIN_INVALID` on stall or error).
-//       * Once primed (`total_w >= 524`, `!gap_unconfirmed`, `last_us` within
-//         3,000 us), proves live DMA motion during the call (`>= 1` raw word
-//         advance within `<= 16 us`, else `ADC_5VIN_STALLED`), averages the
-//         retirement-safe trailing 128 ch1 samples (nominal 1.024 ms 128-sample
-//         window, all from the current ring generation and >= 9 words behind
-//         `w`), and enforces full pre- and post-sum V155-F3 closing-bracket
-//         validation.
+//       * Once primed, uses the same 1-word motion-verified rolling read above.
 //   FRESH        *volts is new; adc_5vin_age_ms() resets.
 //   NOT_SAMPLED  the current mode does not convert ch1 (BURST {0}), a HEALTHY
 //                bench capture owns the ADC (s_ring_dma_unsafe is false), or a
-//                healthy advancing 4-ch ring while `shot_busy()` is not yet
-//                primed / confirmed for a fast rolling read. *volts is the
-//                last good value, NOT a reading; age grows.
+//                healthy advancing 4-ch ring while `power_rails_ready() &&
+//                shot_busy()` is not yet primed / confirmed for a fast rolling
+//                read. *volts is the last good value, NOT a reading; age grows.
 //   STALLED      the mode should convert ch1 but the ring is down or did not
 //                advance, OR the ring DMA channel previously failed to stop
 //                safely (s_ring_dma_unsafe -- never masked by s_bench_capture
@@ -558,14 +569,32 @@ float    adc_default_5vin_scale(void);
 #define ADC_RATE_MIN_HZ   733
 #define ADC_RATE_MAX_HZ   500000
 
+// Longest supply-blind diagnostic capture window permitted while the switched
+// +5V rail is latched (r2 F1, v1.65 r3): strictly below half of
+// V5_LOW_DEBOUNCE_MS (500 ms), preserving normal bench `capture` windows
+// (<= 200 ms) while refusing multi-second blocking or triggered waits that
+// would suspend sustained +5V_IN supervision.
+#define ADC_LATCHED_CAPTURE_MAX_MS  200u
+
+// True whenever the switched +5V rail latch is closed (or in a powered/powering
+// state: PS_POWERING_ON, PS_PI_BOOTING, PS_RUNNING, PS_BENCH_RUNNING,
+// PS_SHUTTING_DOWN, or PS_FAULT with PIN_LATCH_CONTROL still asserted).
+bool     adc_rail_latched(void);
+
 // The rate a capture asked for `rate_hz` really runs at -- the programmed
 // divider's, which adc_capture_rate() then reports -- or 0 if the ADC cannot
 // make it. For the CLI to validate and print before it starts anything.
 uint32_t adc_capture_rate_for(uint32_t rate_hz);
 
+// Conservative acquisition time (ms, rounded up, overflow-safe) for `n_samples`
+// clamped to ADC_CAPTURE_MAX_SAMPLES at `rate_hz`, or UINT32_MAX if invalid.
+uint32_t adc_capture_duration_ms(size_t n_samples, uint32_t rate_hz);
+
 // Returns the number of samples captured, or 0 on error (bad mask, a rate
-// outside ADC_RATE_MIN_HZ..ADC_RATE_MAX_HZ). Blocking. Restores ADC_MODE_IDLE
-// afterwards.
+// outside ADC_RATE_MIN_HZ..ADC_RATE_MAX_HZ, or refused while the switched +5V
+// rail is latched because acq_ms > ADC_LATCHED_CAPTURE_MAX_MS, PS_POWERING_ON,
+// or no fresh +5V_IN >= V5_MIN_SUSTAINED). Bounded wait: an overdue BUSY DMA
+// returns 0, not partial data. Restores IDLE unless DMA/ADC is quarantined.
 size_t adc_capture(unsigned chan_mask, size_t n_samples, uint32_t rate_hz);
 
 // ---------------------------------------------------------------------------
@@ -598,6 +627,9 @@ typedef enum {
 //   threshold  : |sample - baseline| in CODES that arms the stop
 //   pre_frac   : fraction of n_samples kept BEFORE the trigger (0.0 .. 0.9)
 //   baseline   : measured internally before arming, and returned via *out_base
+// While latched, refuses before capture (*out_base untouched) if
+// timeout_ms + capture_ms > ADC_LATCHED_CAPTURE_MAX_MS,
+// during PS_POWERING_ON, or if entry fresh +5V_IN is not >= V5_MIN_SUSTAINED.
 adc_trig_result_t adc_capture_triggered(unsigned chan, size_t n_samples,
                                         uint32_t rate_hz, uint16_t threshold,
                                         float pre_frac, uint32_t timeout_ms,

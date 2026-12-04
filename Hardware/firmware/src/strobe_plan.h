@@ -248,6 +248,7 @@ typedef struct {
     bool     detect_armed;
     bool     adc_idle;         // ADC engine in IDLE with the ring running
     bool     gate_hw_match;    // GPIO28 on PWM, compare == commanded level
+    bool     current_detected; // the last measurement in this live session saw load current
     uint16_t gate_level;       // commanded
     uint16_t gate_proven;      // highest level fired and measured within limits
     uint16_t session_cap;      // from the last solved `strobe cal` (board.h); 0 = none
@@ -259,8 +260,14 @@ typedef struct {
 uint16_t strobe_live_gate_limit(uint16_t proven);
 
 // Highest level the gate may be raised to right now: strobe_live_gate_limit(),
-// and under the session cap when there is one.
-uint16_t strobe_live_raise_limit(uint16_t proven, uint16_t session_cap);
+// under the session cap, and not past the open-load checkpoint on a dark read.
+uint16_t strobe_live_raise_limit(uint16_t proven, uint16_t session_cap, bool current_detected);
+
+// Open-load staircase guard (v1.65, HANDOFF.md section 3 Rule 9): true iff a
+// live firing at `gate_level` >= STROBE_LIVE_OPEN_LOAD_GATE_MAX (307 = ~30 %)
+// measured zero detected LED current. When true, the caller MUST NOT advance
+// gate_proven, MUST veto any Phase B tail, and MUST exit live mode at gate 0.
+bool strobe_live_open_load_detected(uint16_t gate_level, bool current_detected);
 
 // Arming: every common check, the Pi observation settled (not UNSETTLED; 1.9),
 // the gate PROVABLY ZERO (including the decay window), beam off, detector

@@ -105,6 +105,24 @@ def parse_disassembly_entries(
     return entries
 
 
+def clip_insns_to_symbol_size(
+    insns: Sequence[Tuple[int, str, str, str]],
+    entry_addr: int,
+    sym_size: int,
+) -> List[Tuple[int, str, str, str]]:
+    """Clip disassembled instructions to ELF symbol bounds [entry_addr, entry_addr + sym_size).
+
+    Closes V164-N2: excludes trailing inter-symbol alignment padding (e.g. `nop`s
+    at or past `entry_addr + st_size`) that `objdump -d` attaches to the preceding
+    symbol header.  Entries with `sym_size <= 0` (such as linker veneers) are
+    returned unchanged.
+    """
+    if sym_size <= 0:
+        return list(insns)
+    end_addr = entry_addr + sym_size
+    return [insn for insn in insns if entry_addr <= insn[0] < end_addr]
+
+
 def parse_disassembly_by_symbol(disasm_text: str) -> Dict[str, List[Tuple[int, str, str, str]]]:
     """Compatibility helper mapping unique symbol name -> instruction list."""
     funcs: Dict[str, List[Tuple[int, str, str, str]]] = {}
@@ -598,7 +616,20 @@ def self_test() -> int:
         assert not map_matches_elf(ram, sections.replace("00000800", "00000400"), syms)
         assert not map_matches_elf(ram, sections, dict(syms, __end__=(0x200760e4, 0, "B")))
 
-    print("ELF_AUDIT_SELF_TEST_PASS (9/9 CFG and RAM-layout test groups)")
+    # 10. V164-N2: Clip instructions to ELF st_size [entry, entry + st_size) so
+    # trailing alignment `nop`s past st_size are excluded from static counts.
+    padded_insns = [
+        (0x8000, "movs", "r0, #1", ""),
+        (0x8002, "bx", "lr", ""),
+        (0x8004, "nop", "", ""),   # alignment padding outside st_size=4
+    ]
+    clipped = clip_insns_to_symbol_size(padded_insns, 0x8000, 4)
+    assert len(clipped) == 2 and clipped[-1][0] == 0x8002
+    r10 = analyze_function_loops(clipped)
+    assert r10["total_insns"] == 2
+    assert len(clip_insns_to_symbol_size(padded_insns, 0x8000, 0)) == 3
+
+    print("ELF_AUDIT_SELF_TEST_PASS (10/10 CFG, symbol-clip, and RAM-layout test groups)")
     return 0
 
 
@@ -618,10 +649,14 @@ def audit_elf(elf_path: str, map_path: Optional[str], min_free_ram: int) -> int:
 
     nm_out = _run([nm_bin, "-Sn", elf_path])
     syms: Dict[str, Tuple[int, int, str]] = {}
+    sym_sizes: Dict[Tuple[int, str], int] = {}
     for line in nm_out.splitlines():
         parts = line.split()
         if len(parts) == 4:
-            syms[parts[3]] = (int(parts[0], 16), int(parts[1], 16), parts[2])
+            addr = int(parts[0], 16)
+            sz = int(parts[1], 16)
+            syms[parts[3]] = (addr, sz, parts[2])
+            sym_sizes[(addr, parts[3])] = sz
         elif len(parts) == 3:
             syms[parts[2]] = (int(parts[0], 16), 0, parts[1])
 
@@ -674,7 +709,11 @@ def audit_elf(elf_path: str, map_path: Optional[str], min_free_ram: int) -> int:
             )
 
     disasm = _run([objdump_bin, "-d", elf_path])
-    entries = parse_disassembly_entries(disasm)
+    raw_entries = parse_disassembly_entries(disasm)
+    entries = [
+        (a, name, clip_insns_to_symbol_size(insns, a, sym_sizes.get((a, name), 0)))
+        for (a, name, insns) in raw_entries
+    ]
     funcs = {name: insns for (_a, name, insns) in entries}
 
     for required in ("emit_run", "adc_ring_nb_copy", "strobe_live_measure_window",

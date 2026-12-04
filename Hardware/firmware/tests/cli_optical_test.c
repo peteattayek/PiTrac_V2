@@ -637,6 +637,16 @@ static bool v132_n2_n4_cam_profile_text_and_strobe_prof_lut(void) {
         CHECK(strstr(g_out, strobe_pattern_mode_name(s->pattern_mode)) != NULL);
     }
 
+    // The camera status command uses this same printer after live mode exits.
+    // Select the label from the historical firing, not the current mode.
+    shot_result_t live_result = *s;
+    live_result.strobe.live = true;
+    live_result.strobe.live_fired = true;
+    out_clear();
+    print_shot(&live_result);
+    CHECK(strstr(g_out, "strobe   : LIVE profile ") != NULL);
+    CHECK(strstr(g_out, "DRY profile") == NULL);
+
     // V132-N4: `strobe prof lut 5.0` (missing bin 5) prints applied=none attempted=5, NOT 255!
     run_cli("strobe prof lut 5.0");
     CHECK(strstr(g_out, "applied=none") != NULL);

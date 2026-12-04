@@ -1,9 +1,9 @@
 ---
 name: independent-reviewer
-description: "Independent reviewer (GPT-6.2 Astra, high) supporting fast cross-family ping-pong review-and-fix turns and strictly read-only final PASS/FAIL release gates."
+description: "Independent reviewer (GPT-6.2 Astra, xhigh) supporting fast cross-family ping-pong review-and-fix turns and strictly read-only final PASS/FAIL release gates."
 target: github-copilot
 model: gpt-6.2-astra
-reasoning-effort: high
+reasoning-effort: xhigh
 tools: ['*']
 user-invocable: true
 disable-model-invocation: false

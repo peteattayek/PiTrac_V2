@@ -119,9 +119,12 @@ explicit decision from the owner.
    disconnected only with PSU **and** USB off, scope on TP4 and TP3. **Never raise a live limit
    to make a test pass** (`STROBE_LIVE_*`, `STROBE_CAL_*`, `BURST_CHARGE_MAX_MC`, the ceiling,
    the staircase, the session cap's `STROBE_SESSION_CAP_A_PER_LEVEL`): a limit that blocks a
-   test is a finding to report. Known gap: a zero-current
-   firing counts as "within limits", so with an open load the staircase climbs — the 6c Step 3
-   "nothing by 30 %" stop rule covers it until the firmware fix (PROGRESS §9).
+   test is a finding to report. **Open-load staircase guard (firmware-enforced from 1.65,
+   `STROBE_LIVE_OPEN_LOAD_GATE_MAX = 307` = ~30 %):** without detected LED current the staircase
+   cannot step past level `307`, `strobe cal` lands its final blind step on `307`, and firing at
+   `>= 307` with zero detected current drops the gate to 0, vetoes any Phase B tail, and exits
+   live mode with `STROBE_LIVE_EXIT_OPEN_LOAD` (`STROBE_RUN_OPEN_LOAD` on a completed burst). Keep
+   the 6c Step 3 "nothing by 30 %" physical stop rule as defense in depth and on images before 1.65.
 10. 🔴 **Image 1.23 lets the Pi run every CLI command** over the link (`pitrac-link cli`,
     the owner's decision of 2026-11-24, `PROGRESS.md` §8). 1.21 failed independent
     confirm review (V121-F1–F4, 2026-11-27); 1.22 also failed (V122-F1). 1.23 and its
@@ -139,7 +142,7 @@ explicit decision from the owner.
       with an assumed U9 width (V114-F3, V115-F2), and 1.16 claimed the pin's bound for the LED
       at any frequency (V116-F1). Keep the procedural limit on released firmware.
     - **The rules above that are procedure, not firmware, bind Pi software too:**
-      - the 30 % open-load stop on a staircase (rule 9's gap);
+      - the 30 % open-load stop on a staircase (defense in depth alongside 1.65's firmware guard, and mandatory on pre-1.65 firmware);
       - eyes away from the LED bank;
       - the Phase 6c board state for live current.
 

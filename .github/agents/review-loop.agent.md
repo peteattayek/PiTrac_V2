@@ -1,6 +1,6 @@
 ---
 name: review-loop
-description: Coordinates a two-phase cross-family ping-pong (Gemini 4 Neon <-> GPT-6.2 Astra, high, 1M) and read-only final PASS/FAIL release gate until PASS.
+description: Coordinates a two-phase cross-family ping-pong (Gemini 4 Neon <-> GPT-6.2 Astra, xhigh, 1M) and read-only final PASS/FAIL release gate until PASS.
 target: github-copilot
 model: gemini-4-neon
 reasoning-effort: medium
@@ -26,12 +26,12 @@ Whenever you invoke the `task` tool, explicitly pass these exact overrides (unle
 - **Coder subagent** (`agent_type: "coder"`):
   - `mode: "background"` *(required for multi-turn `write_agent` reuse)*
   - `model: "gemini-4-neon"`
-  - `reasoning_effort: "high"` *(do NOT use `"xhigh"` — Gemini 4 Neon silently falls back to `"medium"` on `"xhigh"`)*
+  - `reasoning_effort: "xhigh"`
   - `context_tier: "long_context"` (1M context)
 - **Independent Reviewer subagent** (`agent_type: "independent-reviewer"`):
   - `mode: "background"` *(required for multi-turn `write_agent` reuse)*
   - `model: "gpt-6.2-astra"`
-  - `reasoning_effort: "high"`
+  - `reasoning_effort: "xhigh"`
   - `context_tier: "long_context"` (1M context)
 
 If `coder` or `independent-reviewer` is unavailable as an `agent_type`, or if a requested model/effort/context tier is rejected by the runtime, **stop immediately and report the exact error to the user**.

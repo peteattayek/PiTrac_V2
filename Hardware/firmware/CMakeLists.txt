@@ -312,11 +312,39 @@ target_link_libraries(pitrac
 # CLI/help changes; raises FWU_STAGE_BYTES to 312 KiB (319,488 B, >=12 KiB free
 # main RAM above .heap); adds canonical SCC loop audit tools/elf_audit.py
 # closing V163-N1.
+# 1.65 (2026-12-03): WP0.1 SHOT_ARMED superloop latency fix (primed 1-word
+# motion-verified adc_5vin_read() during SHOT_ARMED/SHOT_SETTLING with rails up
+# + continuous ARMED active-ring tracking + 524-word post-gap reprime witness +
+# O(1) cadence extrema cache in adc_ring_poll_wrap(); healthy 4-ch ring reads
+# when !power_rails_ready() including PS_STANDBY/PS_POWERING_ON + SHOT_LOGGING
+# overlap and SHOT_IDLE take the full 524-word post-request read, while healthy
+# deliberate OFF mode runs 256 bounded direct conversions and broken-ring /
+# unavailable-ch1 paths fail closed); owner-authorized surgical power_fsm.c
+# updates closing r1 F2 (pre-stop button-intent teardown hygiene: discard queued
+# short/long press and unsettled bounce edges until debounced release, retire
+# carried-hold 5 s deadline without replaying FORCE_OFF, refuse power_request_on
+# until carried gesture releases or matures) and r3 F1 (sustained supply_lost()
+# supervision in latched PS_FAULT and post-250 ms PS_POWERING_ON via normal
+# PS_FORCE_OFF teardown preserving FAULT_PI_BOOT_TIMEOUT in unlatched PS_FAULT,
+# with all voltage thresholds, debounce timings, Pi-detection policy, and fresh
+# 5 s long-press escape unchanged); r2 F1 latched-rail
+# diagnostic supervision guards (refuse manual adcmode burst while latched; cap
+# latched adc_capture/adc_capture_triggered via exact 16.8 divider duration at
+# ADC_LATCHED_CAPTURE_MAX_MS=200 ms + fresh entry +5V_IN check + bounded capture
+# DMA/OFF-mode READY waits + single triggered wall-clock budget; CLI non-busy
+# superloop yield between queued commands; honest ringtest/adc5v diagnostics);
+# firmware 30 % open-load staircase guard (STROBE_LIVE_OPEN_LOAD_GATE_MAX=307
+# staircase cap without detected current, STROBE_RUN_OPEN_LOAD /
+# STROBE_LIVE_EXIT_OPEN_LOAD on manual, cal landing on 307, and WP5 detected
+# live firings); automatic SIO-only panel Ready LED (SHOT_ARMED solid,
+# SHOT_SETTLING 2 Hz blink, fault OFF); print_shot() LIVE/DRY label from
+# recorded shot + cmd_id text polish; V164-N2 ELF st_size clip in
+# tools/elf_audit.py.
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 64)
+set(PITRAC_FW_VERSION_MINOR 65)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # Try before you buy (fw_update.h): the boot ROM runs this image only on a

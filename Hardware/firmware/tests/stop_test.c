@@ -145,9 +145,23 @@ void panel_onboard_update(void) { }
 void panel_update(void) { }
 
 // --- the rest of the board ------------------------------------------------------
-bool        power_rails_ready(void) { return true; }
-pstate_t    power_fsm_state(void) { return PS_BENCH_RUNNING; }
-const char *power_state_name(pstate_t s) { (void)s; return "BENCH_RUNNING"; }
+static pstate_t g_pstate = PS_BENCH_RUNNING;
+bool        power_rails_ready(void) { return g_pstate == PS_RUNNING || g_pstate == PS_BENCH_RUNNING; }
+pstate_t    power_fsm_state(void) { return g_pstate; }
+const char *power_state_name(pstate_t s) {
+    switch (s) {
+        case PS_STANDBY:       return "STANDBY";
+        case PS_RUNNING:       return "RUNNING";
+        case PS_BENCH_RUNNING: return "BENCH_RUNNING";
+        default:               return "OTHER";
+    }
+}
+bool        adc_rail_latched(void) { return g_pstate != PS_STANDBY && g_pstate != PS_FORCE_OFF; }
+uint32_t    adc_capture_duration_ms(size_t n_samples, uint32_t rate_hz) {
+    if (rate_hz == 0u || n_samples == 0u) return UINT32_MAX;
+    uint64_t n_cap = n_samples < ADC_CAPTURE_MAX_SAMPLES ? (uint64_t)n_samples : ADC_CAPTURE_MAX_SAMPLES;
+    return (uint32_t)((n_cap * 1000ULL + (uint64_t)rate_hz - 1ULL) / (uint64_t)rate_hz);
+}
 
 // The panel: what `panel test` and `panel demo` set, and when.
 static int      g_forced = -1, g_pwr = -1, g_rdy = -1;
@@ -318,6 +332,22 @@ static void out_clear(void) { g_out[0] = '\0'; g_out_len = 0u; }
 static uint16_t g_cap[ADC_CAPTURE_MAX_SAMPLES];
 static size_t   g_cap_n;
 static unsigned g_cap_mask;
+static unsigned g_probe_runs;
+static adc_5vin_status_t g_read_status;
+adc_5vin_status_t adc_5vin_read(float *v) { *v = 5.19f; return g_read_status; }
+bool adc_ring_dma_is_unsafe(void) { return g_read_status == ADC_5VIN_STALLED; }
+uint16_t adc_read_avg(uint ch, uint n) { (void)ch; (void)n; return 0u; }
+bool detect_armed(void) { return false; }
+adc_mode_t adc_engine_mode(void) { return ADC_MODE_IDLE; }
+bool adc_ring_probe(adc_ring_probe_t *p) {
+    memset(p, 0, sizeof(*p));
+    for (unsigned i = 0u; i < 2u; i++) {
+        p->pair[i].ok = true; p->pair[i].samples = 125u;
+        p->pair[i].cps = 300u; p->pair[i].span_lo = 37500u;
+    }
+    g_probe_runs++;
+    return true;
+}
 uint32_t adc_capture_rate_for(uint32_t rate_hz) { return rate_hz; }
 adc_trig_result_t adc_capture_triggered(unsigned chan, size_t n_samples, uint32_t rate_hz,
                                         uint16_t threshold, float pre_frac, uint32_t timeout_ms,
@@ -803,7 +833,15 @@ static char k_mask[] = "0x21", k_count[] = "4096", k_rate[] = "500000";
 // a stop went unseen, and the Pi was told it ran to its end.
 static bool capture_trig_dump_stops(void) {
     char *argv[] = { k_capture, k_trig, k_ch5 };
+    // r2 F1: While latched, a 30 s `capture trig` MUST be refused before arming!
+    reset_fixture();
+    g_pstate = PS_RUNNING;
+    g_cap_n = 0u;
+    cmd_capture(3, argv);
+    CHECK(has("REFUSED: triggered capture") && g_cap_n == 0u && !has("armed:"));
+    // Unlatched (PS_STANDBY): full 30 s trigger wait + 16,384-line dump runs & stops cleanly.
     reset_fixture();                                      // whole: every sample, then "# end"
+    g_pstate = PS_STANDBY;
     for (size_t i = 0; i < ADC_CAPTURE_MAX_SAMPLES; i++) g_cap[i] = (uint16_t)(i & 0xFFFu);
     cmd_capture(3, argv);
     CHECK(sample_lines() == ADC_CAPTURE_MAX_SAMPLES);
@@ -811,6 +849,7 @@ static bool capture_trig_dump_stops(void) {
     CHECK(g_services == 65u);                             // one pass per 256 lines, and the last
 
     reset_fixture();                                      // the Pi's CLI_ABORT, at the 3rd poll
+    g_pstate = PS_STANDBY;
     g_src_polls = 0u;
     g_src_true_at = 3u;
     pitrac_abort_source(src);
@@ -820,10 +859,12 @@ static bool capture_trig_dump_stops(void) {
     CHECK(sample_lines() == 513u && !has("\n# end\n") && pitrac_abort_was_taken());
 
     reset_fixture();                                      // a key at USB, at the 2nd
+    g_pstate = PS_STANDBY;
     g_key_on_poll = 2u;
     cmd_capture(3, argv);
     CHECK(has("# end PARTIAL -- stopped after 257 of 16384 samples\n"));
     CHECK(sample_lines() == 257u && pitrac_abort_was_taken());
+    g_pstate = PS_BENCH_RUNNING;
     return true;
 }
 
@@ -879,13 +920,16 @@ static bool capture_stop_on_the_last_line(void) {
 
     char *trig[] = { k_capture, k_trig, k_ch5 };          // `capture trig`: the 65th poll is the last
     reset_fixture();
+    g_pstate = PS_STANDBY;
     g_key_on_poll = 65u;
     cmd_capture(3, trig);
     CHECK(sample_lines() == ADC_CAPTURE_MAX_SAMPLES && has("\n# end\n") && !pitrac_abort_was_taken());
     reset_fixture();
+    g_pstate = PS_STANDBY;
     g_key_on_poll = 64u;                                  // after line 16129: still cut
     cmd_capture(3, trig);
     CHECK(has("# end PARTIAL -- stopped after 16129 of 16384 samples\n") && pitrac_abort_was_taken());
+    g_pstate = PS_BENCH_RUNNING;
     return true;
 }
 
@@ -934,9 +978,18 @@ static bool capture_refused_under_watchdog(void) {
     CHECK(sample_lines() == 200u && has("\n# end\n") && !has("REFUSED"));
     pitrac_watchdog_enable(false);
     out_clear();
+    // r2 F1: While latched, a 22.4 s blocking capture is STILL refused!
+    g_pstate = PS_RUNNING;
+    g_cap_n = 0u;
+    cmd_capture(4, slow);
+    CHECK(has("REFUSED: 16384 samples at 733 Hz take 22352 ms to acquire (> 200 ms") && g_cap_n == 0u);
+    // Unlatched (PS_STANDBY) without watchdog: 22.4 s bench capture runs cleanly.
+    g_pstate = PS_STANDBY;
+    out_clear();
     cmd_capture(4, slow);
     CHECK(has("acquiring for 22.4 s: a stop is seen only once the print-out starts.\n"));
     CHECK(sample_lines() == 16384u && has("\n# end\n"));
+    g_pstate = PS_BENCH_RUNNING;
     return true;
 }
 
@@ -1186,6 +1239,7 @@ static bool capture_says_its_id(void) {
     CHECK(has("# capture mask=0x20 n=257 rate=500000 overran=0\n# columns: ch5\n"));
     char *trig[] = { k_capture, k_trig, k_ch5, k_id };
     reset_fixture();
+    g_pstate = PS_STANDBY;
     cmd_capture(4, trig);
     CHECK(has(" trig=4096 base=100 id=1a2b3c4d\n# columns: ch5\n"));
     char *bad[] = { k_capture, k_mask20, k_257, k_rate, k_idbad };
@@ -1202,11 +1256,13 @@ static bool capture_says_its_id(void) {
     };
     for (size_t i = 0; i < sizeof lines / sizeof lines[0]; i++) {
         reset_fixture();
+        g_pstate = (i == 1u) ? PS_STANDBY : PS_BENCH_RUNNING;
         fill_pattern();
         type_in(lines[i].line, strlen(lines[i].line), 0u);
         console_until_read();
         CHECK(has(lines[i].want) && has("\n# end\n"));
     }
+    g_pstate = PS_BENCH_RUNNING;
     return true;
 }
 
@@ -1380,6 +1436,47 @@ static bool v150_f4_cli_busy_defers_split_and_prompt_redraw(void) {
     return true;
 }
 
+static bool r3_ringtest_abort_and_cli_fairness(void) {
+    char *av[] = { "adc", "ringtest", "200" };
+    for (unsigned i = 0u; i < 2u; i++) {
+        reset_fixture(); g_probe_runs = 0u;
+        if (i) g_fault_at_service = 1u; else g_key_on_poll = 1u;
+        cmd_adc_ringtest(3, av);
+        CHECK(g_probe_runs == 1u && has("completed 1 of 200") && !has("PASS:"));
+        CHECK(pitrac_abort_was_taken() == (i == 0u));
+    }
+    reset_fixture(); g_probe_runs = 0u;
+    av[2] = "1"; g_key_on_poll = 1u;   // already ran every requested probe
+    cmd_adc_ringtest(3, av);
+    CHECK(g_probe_runs == 1u && has("PASS:") && !pitrac_abort_was_taken());
+    reset_fixture(); g_fault_at_service = 1u;
+    cmd_adc_ringtest(3, av);
+    CHECK(has("completed 1 of 1") && !has("PASS:"));
+
+    // Even a previously good cached value must not advertise latch admission.
+    char *adc_line[] = { "adc", "1" };
+    out_clear(); g_read_status = ADC_5VIN_NOT_SAMPLED;
+    cmd_adc5v(1, NULL);
+    CHECK(has("no fresh measurement") && !has("latch permitted"));
+    out_clear(); g_read_status = ADC_5VIN_STALLED;
+    cmd_adc(2, adc_line);
+    CHECK(has("no measurement") && !has("ch1 ="));
+    out_clear(); g_read_status = ADC_5VIN_FRESH;
+    cmd_adc5v(1, NULL);
+    CHECK(has("latch permitted"));
+
+    reset_fixture(); g_pstate = PS_RUNNING;
+    const char *line = "capture 32 16384 733\r";
+    type_in(line, strlen(line), 0u); type_in(line, strlen(line), 0u);
+    cli_service();
+    CHECK(has("REFUSED:") && g_in_next == strlen(line)); // main services power before command 2
+    (void)pitrac_service();
+    cli_service();
+    CHECK(g_services > 0u && g_in_next == g_in_n);
+    g_pstate = PS_BENCH_RUNNING;
+    return true;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "console")) return console_pipe(argc, argv);
     static const struct { const char *name; bool (*run)(void); } cases[] = {
@@ -1388,7 +1485,7 @@ int main(int argc, char **argv) {
         TEST(panel_test_stops), TEST(capture_wait_polls), TEST(beam_bound_on_the_pwm),
         TEST(sweep_zero_dwell), TEST(cal_model_stops), TEST(capture_trig_dump_stops),
         TEST(capture_dump_stops), TEST(capture_stop_on_the_last_line),
-        TEST(capture_refused_under_watchdog), TEST(carrier_put_back),
+        TEST(capture_refused_under_watchdog), TEST(r3_ringtest_abort_and_cli_fairness), TEST(carrier_put_back),
         TEST(console_whole_capture), TEST(console_stop_after_the_command),
         TEST(strobe_wave_dump_stops), TEST(beam_carrier_range), TEST(beam_pin_never_stretched),
         TEST(capture_says_its_id), TEST(cfg_carrier_comes_back),

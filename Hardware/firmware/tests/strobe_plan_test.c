@@ -334,6 +334,7 @@ static strobe_live_t live_ok(void) {
     strobe_live_t l;
     memset(&l, 0, sizeof(l));
     l.live = true;
+    l.current_detected = true;
     l.watchdog_armed = true;
     l.adc_idle = true;
     l.gate_hw_match = true;
@@ -440,10 +441,10 @@ static bool live_session_cap(void) {
     strobe_live_t l = live_ok();
     l.gate_proven = 450u;
     l.session_cap = 463u;
-    CHECK(strobe_live_raise_limit(450u, 463u) == 463u);
-    CHECK(strobe_live_raise_limit(450u, 0u) == 450u + STROBE_LIVE_GATE_STEP_MAX);
-    CHECK(strobe_live_raise_limit(400u, 463u) == 400u + STROBE_LIVE_GATE_STEP_MAX);
-    CHECK(strobe_live_raise_limit(STROBE_LIVE_GATE_CEILING, 0u) == STROBE_LIVE_GATE_CEILING);
+    CHECK(strobe_live_raise_limit(450u, 463u, true) == 463u);
+    CHECK(strobe_live_raise_limit(450u, 0u, true) == 450u + STROBE_LIVE_GATE_STEP_MAX);
+    CHECK(strobe_live_raise_limit(400u, 463u, true) == 400u + STROBE_LIVE_GATE_STEP_MAX);
+    CHECK(strobe_live_raise_limit(STROBE_LIVE_GATE_CEILING, 0u, true) == STROBE_LIVE_GATE_CEILING);
     CHECK(strobe_live_may_set_gate(&s, &l, 463u) == STROBE_OK);
     CHECK(strobe_live_may_set_gate(&s, &l, 464u) == STROBE_REFUSE_SESSION_CAP);
     CHECK(strobe_live_may_set_gate(&s, &l, 0u) == STROBE_OK);
@@ -498,6 +499,7 @@ static bool live_policy_exhaustive(void) {
         s.pulse_pin_high       = (m & 64u)  != 0;
         s.gate_nonzero         = (m & 128u) != 0;
         strobe_live_t l;
+        l.current_detected = true; // blind-step boundaries tested below
         l.live           = (m & 0x100u)  != 0;
         l.watchdog_armed = (m & 0x200u)  != 0;
         l.beam_on        = (m & 0x400u)  != 0;
@@ -533,7 +535,7 @@ static bool live_policy_exhaustive(void) {
                 l.session_cap = caps[k];
                 uint16_t lim  = strobe_live_gate_limit(proven[b]);
                 bool in_cap   = caps[k] == 0u || lv <= caps[k];
-                CHECK(strobe_live_raise_limit(proven[b], caps[k])
+                CHECK(strobe_live_raise_limit(proven[b], caps[k], true)
                       == (caps[k] != 0u && caps[k] < lim ? caps[k] : lim));
 
                 bool fire = strobe_live_may_fire(&s, &l) == STROBE_OK;
@@ -549,7 +551,7 @@ static bool live_policy_exhaustive(void) {
 
                 bool gate = strobe_live_may_set_gate(&s, &l, lv) == STROBE_OK;
                 CHECK(gate == (lv == 0u || (l.live && common && pi_ok && in_cap && lv <= lim)));
-                CHECK(!(gate && lv > strobe_live_raise_limit(proven[b], caps[k])));
+                CHECK(!(gate && lv > strobe_live_raise_limit(proven[b], caps[k], true)));
 
                 bool hold = strobe_live_may_continue(&s, &l) == STROBE_OK;
                 CHECK(hold == (l.live && held && pi_ok && wd_ok && env && l.gate_hw_match
@@ -743,6 +745,39 @@ static bool live_detected_policy(void) {
     return true;
 }
 
+static bool v165_open_load_guard_policy(void) {
+    _Static_assert(STROBE_LIVE_OPEN_LOAD_GATE_MAX == 307u, "30 % open-load threshold");
+    strobe_snapshot_t s = safe_state();
+    strobe_live_t l = live_ok();
+    l.gate_proven = 306u;
+    l.current_detected = false;
+    CHECK(strobe_live_raise_limit(306u, 0u, false) == 307u);
+    CHECK(strobe_live_raise_limit(306u, 304u, false) == 304u);
+    l.gate_level = 307u;
+    CHECK(strobe_live_may_set_gate(&s, &l, 307u) == STROBE_OK);
+    CHECK(strobe_live_may_fire(&s, &l) == STROBE_OK);
+    l.gate_level = 308u;
+    CHECK(strobe_live_may_set_gate(&s, &l, 308u) == STROBE_REFUSE_STEP);
+    CHECK(strobe_live_may_fire(&s, &l) == STROBE_REFUSE_STEP);
+    l.current_detected = true;
+    CHECK(strobe_live_may_set_gate(&s, &l, 308u) == STROBE_OK);
+    CHECK(strobe_live_may_fire(&s, &l) == STROBE_OK);
+    CHECK(!strobe_live_open_load_detected(0u, false));
+    CHECK(!strobe_live_open_load_detected(200u, false));
+    CHECK(!strobe_live_open_load_detected(306u, false));
+    CHECK(strobe_live_open_load_detected(307u, false));
+    CHECK(strobe_live_open_load_detected(308u, false));
+    CHECK(strobe_live_open_load_detected(439u, false));
+    CHECK(strobe_live_open_load_detected((uint16_t)STROBE_LIVE_GATE_CEILING, false));
+
+    CHECK(!strobe_live_open_load_detected(0u, true));
+    CHECK(!strobe_live_open_load_detected(306u, true));
+    CHECK(!strobe_live_open_load_detected(307u, true));
+    CHECK(!strobe_live_open_load_detected(439u, true));
+    CHECK(!strobe_live_open_load_detected((uint16_t)STROBE_LIVE_GATE_CEILING, true));
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(name) {#name, name}
@@ -753,7 +788,8 @@ int main(int argc, char **argv) {
         TEST(refusal_texts), TEST(gate_settling), TEST(live_gate_limit),
         TEST(live_typed_steps), TEST(live_policy_reasons), TEST(live_policy_exhaustive),
         TEST(live_pi_rule),
-        TEST(live_validate_span), TEST(live_session_cap), TEST(live_detected_policy)
+        TEST(live_validate_span), TEST(live_session_cap), TEST(live_detected_policy),
+        TEST(v165_open_load_guard_policy)
 #undef TEST
     };
     if (argc == 2) {

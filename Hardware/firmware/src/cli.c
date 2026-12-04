@@ -371,9 +371,12 @@ static void cmd_id(void) {
            "             the reboot (2026-11-12)\n"
            "           + Checkpoint 2 (DRY ONLY): detected-shot sequencer ('shot'), 4-ch\n"
            "             ARMED ADC snapshot, speed refinement, LUT/D4 variable-width dry\n"
-           "             bursts, and Protocol 5 shot report on the Pi link (2026-11-30)\n");
-    printf("pending  : mic post-shot analysis (D6), WP5 live strobe current from the shot path\n"
-           "           (150 ms span + two-stage fast-start; dry only today)\n");
+           "             bursts, and Protocol 5 shot report on the Pi link (2026-11-30)\n"
+           "           + Checkpoint 3 (WP5 live detected shot): two-phase watched/tail\n"
+           "             live bursts (<= 150 ms, hardware GPIO10 tail interlock), -Os/312 KiB\n"
+           "             OTA staging, non-blocking SHOT_ARMED supply monitor, 30 %% open-load\n"
+           "             guard, and panel Ready LED (2026-12-03)\n");
+    printf("pending  : mic post-shot analysis (D6)\n");
     printf("version  : ");
     print_version(PITRAC_FW_VERSION);
     {
@@ -704,6 +707,17 @@ static void cmd_capture_trig(int argc, char **argv) {
     // The rate the divider will really run at (it rounds, and clamps near 500 k);
     // the range check above guarantees one exists.
     const uint32_t run_hz = adc_capture_rate_for(rate);
+    const uint32_t acq_ms = adc_capture_duration_ms(ADC_CAPTURE_MAX_SAMPLES, rate);
+    if (adc_rail_latched() &&
+        ((uint64_t)tmo + (uint64_t)acq_ms) > (uint64_t)ADC_LATCHED_CAPTURE_MAX_MS) {
+        printf("REFUSED: triggered capture (timeout %lu s + %.1f ms window) exceeds the %u ms\n"
+               "  supply-monitoring limit while the switched +5V rail is latched (state %s).\n"
+               "  Run 'off' first for long bench trigger waits, or use short 'capture' (<= %u ms).\n",
+               (unsigned long)tmo_s, (double)ADC_CAPTURE_MAX_SAMPLES * 1000.0 / (double)run_hz,
+               (unsigned)ADC_LATCHED_CAPTURE_MAX_MS, power_state_name(power_fsm_state()),
+               (unsigned)ADC_LATCHED_CAPTURE_MAX_MS);
+        return;
+    }
     printf("armed: ch%u, threshold %u codes, %lu Hz, %.0f%% pre-trigger.\n",
            ch, thr, (unsigned long)run_hz, (double)(pref * 100.0f));
     // "  window" must stay the line prefix: tools/scope.py keys on it.
@@ -787,13 +801,21 @@ static void cmd_capture(int argc, char **argv) {
     {
         const uint32_t run_hz = adc_capture_rate_for(rate);   // > 0: the range is checked
         const uint64_t n_cap  = n < ADC_CAPTURE_MAX_SAMPLES ? (uint64_t)n : ADC_CAPTURE_MAX_SAMPLES;
-        const uint32_t acq_ms = (uint32_t)((n_cap * 1000u + run_hz - 1u) / run_hz);
+        const uint32_t acq_ms = adc_capture_duration_ms(n, rate);
         if (pitrac_watchdog_enabled() && acq_ms > CAPTURE_WDOG_MAX_MS) {
             printf("REFUSED: %lu samples at %lu Hz take %lu ms to acquire, and nothing services\n"
                    "  the board meanwhile: the armed watchdog (1 s) would reset it. Fewer\n"
                    "  samples or a higher rate (%u ms at most), or 'wdog off'. Nothing ran.\n",
                    (unsigned long)n_cap, (unsigned long)run_hz, (unsigned long)acq_ms,
                    (unsigned)CAPTURE_WDOG_MAX_MS);
+            return;
+        }
+        if (adc_rail_latched() && acq_ms > ADC_LATCHED_CAPTURE_MAX_MS) {
+            printf("REFUSED: %lu samples at %lu Hz take %lu ms to acquire (> %u ms limit while\n"
+                   "  the switched +5V rail is latched, state %s). Fewer samples, a higher rate,\n"
+                   "  or 'off' first so +5V_IN supervision stays active. Nothing ran.\n",
+                   (unsigned long)n_cap, (unsigned long)run_hz, (unsigned long)acq_ms,
+                   (unsigned)ADC_LATCHED_CAPTURE_MAX_MS, power_state_name(power_fsm_state()));
             return;
         }
         if (acq_ms >= 1000u)
@@ -1088,7 +1110,13 @@ static void cmd_adc_ringtest(int argc, char **argv) {
                                q->ok, q->samples, q->span_lo, q->b1, q->b2, q->cps);
             }
         }
-        pitrac_yield_ms(20);
+        const yield_t y = pitrac_yield_ms(20);
+        if (y == YIELD_ABORT_FAULT || (y == YIELD_ABORT_KEY && k + 1u < reps)) {
+            if (k + 1u < reps && pitrac_abort_pending()) pitrac_abort_taken();
+            printf("STOPPED: completed %lu of %lu ringtest runs. No full result.\n",
+                   (unsigned long)(k + 1u), (unsigned long)reps);
+            return;
+        }
     }
     printf("summary: %lu runs; first sample <= +%lu us, %u written <= +%lu us%s\n",
            (unsigned long)reps, (unsigned long)first_max, (unsigned)STROBE_LIVE_RING_READY_SAMPLES,
@@ -1128,6 +1156,7 @@ static void cmd_adc(int argc, char **argv) {
             return;
         }
         uint16_t code = adc_read_avg(ch, n);
+        if (adc_ring_dma_is_unsafe()) { printf("ERR: ADC read failed; no measurement.\n"); return; }
         printf("ch%u = %u  (%.4f V at pin, n=%u)\n", ch, code,
                (double)adc_code_to_volts(code), n);
     
@@ -1137,7 +1166,12 @@ static void cmd_adc5v(int argc, char **argv) {
     (void)argc;
     (void)argv;
 
-        float v = adc_read_5vin_volts();
+        float v;
+        adc_5vin_status_t st = adc_5vin_read(&v);
+        if (st != ADC_5VIN_FRESH) {
+            printf("+5V_IN: no fresh measurement (status %d); latch admission inhibited.\n", (int)st);
+            return;
+        }
         printf("+5V_IN = %.3f V  (latch guard %.2f V -> %s)\n",
                (double)v, (double)V5_MIN_FOR_LATCH,
                v < V5_MIN_FOR_LATCH ? "USB-only, latch INHIBITED"
@@ -1196,7 +1230,16 @@ static void cmd_adcmode(int argc, char **argv) {
         if      (!strcmp(argv[1], "off"))   adc_engine_set_mode(ADC_MODE_OFF);
         else if (!strcmp(argv[1], "idle"))  adc_engine_set_mode(ADC_MODE_IDLE);
         else if (!strcmp(argv[1], "armed")) adc_engine_set_mode(ADC_MODE_ARMED);
-        else if (!strcmp(argv[1], "burst")) adc_engine_set_mode(ADC_MODE_BURST);
+        else if (!strcmp(argv[1], "burst")) {
+            if (adc_rail_latched()) {
+                printf("REFUSED: manual 'adcmode burst' samples ADC0 only (no +5V_IN) and would\n"
+                       "  blind the sustained supply monitor while the switched +5V rail is latched\n"
+                       "  (state %s). 'strobe live' and 'shot' enter bounded BURST automatically.\n"
+                       "  Nothing was changed.\n", power_state_name(power_fsm_state()));
+                return;
+            }
+            adc_engine_set_mode(ADC_MODE_BURST);
+        }
         else { printf("ERR: unknown mode\n"); return; }
         printf("adcmode = %d\n", (int)adc_engine_mode());
     
@@ -2464,7 +2507,7 @@ static void live_status(const strobe_info_t *i) {
                                      : "*** OFF ***")
                : i->live_owns_wdog ? "ARMED by live mode; disarmed when live mode ends"
                                    : "ARMED by 'wdog on'; stays armed when live mode ends");
-        uint16_t lim = strobe_live_raise_limit(l->gate_proven, l->session_cap);
+        uint16_t lim = strobe_live_raise_limit(l->gate_proven, l->session_cap, l->current_detected);
         printf("staircase: proven to level %u (%.2f %%); may raise to %u (%.2f %%, TP3 %.2f V)\n"
                "           ceiling %u (%.2f %%, TP3 %.2f V)\n",
                l->gate_proven, gate_pct(l->gate_proven), lim, gate_pct(lim),
@@ -2958,9 +3001,9 @@ static void cmd_strobe(int argc, char **argv) {
                 strobe_info_t i;
                 strobe_info(&i);
                 uint16_t lim = strobe_live_raise_limit(i.live_in.gate_proven,
-                                                       i.live_in.session_cap);
+                                                       i.live_in.session_cap, i.live_in.current_detected);
                 printf("  Asked for level %u. Highest allowed now: level %u (%.2f %%) -- proven\n"
-                       "  to %u. Each live firing judged within limits moves the staircase up.\n",
+                       "  to %u. Without detected current the next step cannot exceed 30 %%.\n",
                        level, lim, gate_pct(lim), i.live_in.gate_proven);
                 if (i.live_in.session_cap)
                     printf("  Session cap: level %u, from the last 'strobe cal'. The staircase\n"
@@ -3133,8 +3176,8 @@ static void print_shot(const shot_result_t *s) {
             const strobe_profile_t *p = &s->profile;
             uint32_t w0 = p->count ? p->width_us[0] : 0u;
             uint32_t dur = p->count ? strobe_profile_duration_us(p) : 0u;
-            printf("strobe   : DRY profile %lu pulses (p0=%lu us, span %lu us, %s%s) -- %s\n",
-                   (unsigned long)p->count, (unsigned long)w0, (unsigned long)dur,
+            printf("strobe   : %s profile %lu pulses (p0=%lu us, span %lu us, %s%s) -- %s\n",
+                   s->strobe.live ? "LIVE" : "DRY", (unsigned long)p->count, (unsigned long)w0, (unsigned long)dur,
                    strobe_pattern_mode_name(s->pattern_mode),
                    s->used_fallback ? "/D4-fb" : "",
                    strobe_run_text(s->strobe.outcome));
@@ -4527,6 +4570,10 @@ void cli_service(void) {
                 continue;
             }
             handle_line();
+            // Return to main between commands: queued low-supply capture refusals
+            // do not yield, but the power FSM must still advance its debounce.
+            // Keep draining emergency input immediately while a shot is busy.
+            if (!busy) return;
         } else if (ch == 8 || ch == 127) {          // backspace / delete
             // Dropped characters were never echoed, so once the operator edits,
             // the screen and the buffer agree again.

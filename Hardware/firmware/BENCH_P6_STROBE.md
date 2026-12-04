@@ -1025,11 +1025,14 @@ at **> 10.8 A** on its own; do not
 let it be the thing that stops you.
 
 🔴 **Stop if nothing is detected by gate 30 %** (TP3 ≈ 3.0 V, well past Q9's 1.0–2.0 V threshold):
-`strobe live off`, `off`, **PSU and USB off**, then check J3 and the strings. The firmware counts a
-zero-current firing as "within limits", so with an open load the staircase keeps climbing, and a
-connection that closes later would see the first real current at that higher level. Re-seating J3
-needs the board unpowered, which ends live mode and restarts the staircase from 0 — so the
-procedure is safe; an **intermittent** connection is the case this rule exists for.
+`strobe live off`, `off`, **PSU and USB off**, then check J3 and the strings. **From image 1.65
+onward**, firmware also enforces this guard (`STROBE_LIVE_OPEN_LOAD_GATE_MAX = 307` ≈ 30 %): without
+detected current the staircase refuses steps past level `307`, `strobe cal` lands its last blind
+step on `307`, and firing at `>= 307` with zero current drops the gate to 0, vetoes any Phase B
+tail, and exits live mode (`STROBE_LIVE_EXIT_OPEN_LOAD`). On images before 1.65, a zero-current
+firing still counted as "within limits" so an open load kept climbing — keep this physical stop
+rule in all cases, especially for an **intermittent** connection. Re-seating J3 needs the board
+unpowered, which ends live mode and restarts the staircase from 0.
 
 ### Step 4 — calibrate to 9 A
 
