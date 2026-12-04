@@ -99,11 +99,11 @@ curl -s http://localhost:8080/api/v2/cameras/status | jq '.reachable, .discovere
 
 Open `http://<pi-host>:8080/board-v4` in a browser to access the dedicated Board v4 Cockpit:
 
-1. **Board Telemetry & Four Operational Gates:** Displays live RP2354B status, freshness (`age_ms`, `stale`), firmware version/protocol, 16-word `LINK_HIST` boot/shutdown counters, `pitrac-rpi5-on-shutdown.sh check` verdict, and the four operational gates (`can_start_diagnostics`, `can_arm_dry`, `can_arm_live`, `can_run_maintenance_or_ota`).
-2. **Live Dual-Mira220 Preview & Warm `YOLO26` Overlay:** Captures synchronized on-demand `GREY` (`1600×1400`) snapshots via `pitrac-camd` with optional real-time `yolo26-ball-detector` (`736×544`) bounding boxes and confidence readout. Automatically returns `CAMERA_BUSY` if `pitrac-lm.service` holds `/run/pitrac-camera/camera.lock`.
-3. **Guarded Live 850 nm Flash Snapshot:** Requires explicit operator confirmation (`confirm_live_flash=true`), caps target current (`<= 6.0 A`) and pulse width (`<= 80 µs`), walks a `3%`-stepped gate staircase with ADC0 readback and a hard `>= 30%` open-load abort (`< 0.1 A`), triggers a single synchronized flash exposure, and unconditionally runs `strobe live off` in `finally:` so the board always returns to `DRY`.
-4. **Interactive M5a RAW12 ChArUco Calibration:** Captures `Y12P` RAW12 (`1600×1400`, `3,360,000 B`) calibration poses into `/var/lib/pitrac/shots/charuco_v4/` with live corner feedback (`DICT_5X5_250`, `11×8`, `20 mm` / `15 mm` matching [`../../Hardware/Calibration/README.md`](../../Hardware/Calibration/README.md)), invokes `raw12_charuco_calibrator.py` with pose-disjoint holdout validation (`rms_px <= 0.50` native px), and imports validated intrinsics through `ConfigurationManager` with automatic rollback snapshots (`intrinsics_previous`).
-5. **A/B TBYB Firmware OTA:** Preflights image SHA-256 and RP2350 TBYB metadata, stages over UART via `pitrac-boardd` (`OTA_UPDATE` lease), verifies `pitrac-rpi5-on-shutdown.sh check`, and reconciles `LINK_HIST` deltas on reboot.
+1. **Board Telemetry, Four Operational Gates & Session Control:** Displays live RP2354B status, freshness (`age_ms`, `stale`), firmware version/protocol, 16-word `LINK_HIST` boot/shutdown counters, `pitrac-rpi5-on-shutdown.sh check` verdict, the four operational gates (`can_start_diagnostics`, `can_arm_dry`, `can_arm_live`, `can_run_maintenance_or_ota`), and `/api/v2/session/config` controls (`standby` / `dry` / `live`, ready-ball gate, `Y12P` gain default `4×`, sheet boundary).
+2. **Live Dual-Mira220 Preview, Warm `YOLO26` Overlay & Ambient NIR Health:** Captures synchronized on-demand `GREY` (`1600×1400`) snapshots via `pitrac-camd` with optional real-time `yolo26-ball-detector` (`736×544`) bounding boxes and confidence readout, plus one-click dry ambient 850 nm NIR floor health (`EXCELLENT | OK | ELEVATED_GLARE | HIGH_SUNLIGHT_GLARE`). Automatically returns `CAMERA_BUSY` if `pitrac-lm.service` holds `/run/pitrac-camera/camera.lock`.
+3. **Guarded Live 850 nm Flash, Guided `strobe cal 9` & `strobe prof` Preview:** Guarded single-flash capture (`confirm_live_flash=true`, `<= 6.0 A`, `<= 80 µs`) and guided `3%`-stepped staircase + `strobe cal 9` bisection (`confirm_live_cal=true`, `<= 9.0 A`) both enforce ADC0 readback, a hard `>= 30%` open-load abort (`< 0.1 A`), and unconditional `strobe live off` in `finally:`. Includes read-only `strobe prof` burst-timing preview (`lut`, `driver`, `putter`, `short`, `mixed`).
+4. **Interactive M5a / M6 RAW12 ChArUco Mono, Stereo & World Calibration:** Captures `Y12P` RAW12 (`1600×1400`, `3,360,000 B`) calibration poses plus a target-line world-registration pose into `/var/lib/pitrac/shots/charuco_v4/` with live corner feedback (`DICT_5X5_250`, `11×8`, `20 mm` / `15 mm` matching [`../../Hardware/Calibration/README.md`](../../Hardware/Calibration/README.md)), invokes `raw12_charuco_calibrator.py` for pose-disjoint mono intrinsics (`rms_px <= 0.50` native px) and joint stereo extrinsics + world leveling (`world_3d_rms_mm <= 3.0 mm`), and imports validated records through `ConfigurationManager` with automatic rollback snapshots (`intrinsics_previous`, `stereo_previous`).
+5. **A/B TBYB Firmware OTA:** Supports Web `.bin` upload, preflights image SHA-256 and RP2350 TBYB metadata, stages over UART via `pitrac-boardd` (`OTA_UPDATE` lease), verifies `pitrac-rpi5-on-shutdown.sh check`, and reconciles `LINK_HIST` deltas on reboot.
 
 ---
 
@@ -113,6 +113,7 @@ The C++20 Board v4 pipeline in `Software/LMSourceCode/ImageProcessing/` implemen
 
 - **`V4L2Mira220Backend`** (`v4l2_mira220_backend.hpp/.cpp`) — native V4L2/RP1-CFE media graph setup (`Y8_1X8` / `Y12_1X12`), frame-boundary `I2C_SLAVE_FORCE` master→slave switch (`0x1003=0x04 STOP_AT_FRAME → 0x10F0=0x00 → 45 ms → 0x1001 &= ~0x41 → 0x1003=0x08 → 0x10F0=0x01`), native `Y12P` black-subtracted linear digital gain (`4×` default for motion-frozen `9 A × 9–15 µs` flashes since Mira220 hardware analog gain is fixed `1×`), physical sensor commissioning, and machine-wide `flock` camera lock.
 - **`RefineBallCircleSubpixel`** (`v4_ball_refiner.hpp/.cpp`) — Lambertian outside-in bright-limb radial detector with deterministic 3-point consensus circle seeding and tight Huber IRLS, plus sub-pixel centered square ball-crop extraction for `SpinPredictor`.
+- **`BoardV4SessionController` & `V4RigLoader`** (`v4_shot_session.*`, `v4_rig_loader.*`) — live auto-rearm state machine (`standby`/`dry`/`live`, tee-ball ready-zone gate `IsBallInReadyZone`) and fail-closed loader for validated mono/stereo/world rig JSON from `/api/internal/config`.
 - **`ShotJoiner`** (`shot_joiner.hpp/.cpp`) — associates one MCU shot report with one CAM0/CAM1 frame pair, rejects ambiguous cross-generation late frames after timeout/rearm via verified disarm + camera resynchronization, and refuses publication when ambiguous.
 - **`V2PulseMatcher` & `StereoReconstructor`** (`v2_pulse_matcher.*`, `stereo_reconstructor.*`) — physical pulse-to-blob matching and calibrated stereo 3D reconstruction (`MetricValidity` explicitly marks unsupported metrics `UNAVAILABLE` rather than sending plausible zeros).
 - **`V2SpinEstimator`** (`v2_spin_estimator.*`) — same-camera ball-crop pairing using continuous `cv::Vec3d` view offsets, full `R_world_from_mid`, and exact Rodrigues `log(R)/Δt` angular velocity (cross-camera spin pairing is refused).
@@ -126,16 +127,16 @@ The C++20 Board v4 pipeline in `Software/LMSourceCode/ImageProcessing/` implemen
 ### Python Unit & Integration Tests (Linux ARM64 or Windows)
 
 ```bash
-# M0 installer & profile guard tests (7 tests)
+# M0 installer & profile guard tests (8 tests)
 python3 -m unittest Software/pitrac-rpi5/packaging/tests/test_m0_installer.py
 
 # M1/M4 pitrac-boardd leases, journal, OTA, soft-fault reconcile & safety filter tests (9 tests)
 python3 -m unittest Software/pitrac-rpi5/Software/boardd/tests/test_pitrac_boardd.py
 
-# M1/M3/M5a web server, persist-first admission & calibration importer tests (11 tests)
+# M1/M3/M5a/M6 web server, persist-first admission & calibration importer tests (11 tests)
 python3 -m unittest Software/pitrac-rpi5/Software/web-server/tests/test_board_v4_integration.py
 
-# M5a offline RAW12 ChArUco calibrator tests (2 tests, requires OpenCV + NumPy)
+# M5a/M6 offline RAW12 ChArUco mono + stereo + world calibrator tests (4 tests, requires OpenCV + NumPy)
 python3 -m unittest Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/tests/test_raw12_charuco_calibrator.py
 ```
 

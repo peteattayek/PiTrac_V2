@@ -33,7 +33,7 @@ never from self-reported client payloads ([`pitrac_boardd/leases.py`](pitrac_boa
 
 | Linux User | `PeerRole` | Permitted Leases | Exclusive? | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
-| `pitrac-cam` | `pitrac-cam` | `SHOT_SESSION` | Yes | `pitrac_lm` shot session, dry test triggers, future WP6 arm/disarm |
+| `pitrac-cam` | `pitrac-cam` | `SHOT_SESSION` | Yes | `pitrac_lm` shot session, dry test triggers, Protocol 5 (`1.46+` / `1.65`) dry & live arm/disarm |
 | `pitrac-web` | `pitrac-web` | `MONITOR`, `SUPERVISED_CAL`, `OTA_UPDATE` | `MONITOR` shared; `SUPERVISED_CAL` & `OTA_UPDATE` exclusive | Web telemetry polling, supervised strobe/CLI workflows, A/B TBYB OTA |
 | `pitrac-board` / `root` | `pitrac-board` | `MONITOR` | Shared | Daemon/admin diagnostics & reconciliation |
 | Any other UID | `unknown` | *(none — denied)* | — | Rejected with `PERMISSION_DENIED` |
@@ -67,7 +67,7 @@ Requests are newline-delimited JSON `{"op": "<name>", "params": {...}}`; replies
 | `release_lease` | Lease owner | Verifies MCU disarmed/idle and releases the active lease |
 | `arm_shot` | `pitrac-cam` + `SHOT_SESSION` | **Protocol 4 (`1.23`):** `CAPABILITY_UNAVAILABLE`. **Protocol 5 (`1.46+`):** `strobe_live=false` issues ticketed `shot arm`. **Checkpoint 3 (`1.63+`):** `strobe_live=true` requires fresh `verify_live_readiness` attestation on the current epoch (`LIVE_NOT_ATTESTED` otherwise) and issues ticketed `shot arm live` (`BOARD_REFUSED` if MCU refuses) |
 | `disarm_shot` | `pitrac-cam` + `SHOT_SESSION` | Issues `shot disarm` on Protocol 5+ and verifies MCU fault-free idle; latches `RECONCILE_REQUIRED` on verification failure |
-| `reconcile` | `WEB` / `CAM` / `BOARD` | Cancels unresolved journaled CLI tickets (`cli_cancel`), verifies MCU idle, and clears `RECONCILE_REQUIRED` |
+| `reconcile` | `WEB` / `CAM` / `BOARD` | Cancels unresolved journaled CLI tickets (`cli_cancel`), optionally clears non-rail-dropping soft faults (`CAM_TIMEOUT=9`, `BEAM_BLOCKED=8`, `ADC_OVERRUN=7`) via non-confirm `fault clear` only when MCU is already in `PS_RUNNING` (`state == 3`, never auto-clearing hardware/power/strobe faults), verifies MCU idle, and clears `RECONCILE_REQUIRED` |
 | `run_supervised_cli` | `pitrac-web` + `SUPERVISED_CAL` | Runs one safety-filtered Protocol 4 ticketed CLI command with pre-write `fsync` journaling and optional procedural `>= 30%` open-load check (`gate_percent`, `measured_peak_amps`) |
 | `trigger_dry_test` | `pitrac-cam` + `SHOT_SESSION` | Issues bounded `cam trig <hold_us>` (`100..200000 µs`) via ticketed CLI |
 | `ota_preflight` | `pitrac-web` | Validates image path, SHA-256, RP2350 TBYB header, and slot eligibility without touching flash |
@@ -83,13 +83,13 @@ Requests are newline-delimited JSON `{"op": "<name>", "params": {...}}`; replies
 - **Procedural 30% Open-Load Stop:** When staircase readback is passed to `run_supervised_cli`, reaching `>= 30%` gate with `< 0.05 A` (and `< 0.10 A` in `V2CameraManager`'s guarded flash flow) aborts with `OPEN_LOAD_STOP`.
 - **Pre-Write `fsync` Ticket Journal ([`pitrac_boardd/ticket_journal.py`](pitrac_boardd/ticket_journal.py)):** Using the additive `on_ticket` callback in [`pitrac_boardd/pitrac_link.py`](pitrac_boardd/pitrac_link.py), `(session, ticket, intent, command, state="ISSUED")` is atomically written and `fsync`ed *before* the first CLI byte is sent over UART. On restart or crash recovery, `connect_and_reconcile()` automatically issues `cli_cancel` for any unresolved ticket.
 - **OTA Orchestrator ([`pitrac_boardd/ota.py`](pitrac_boardd/ota.py)):** Persists `ota_intent.json` with pre-update `LINK_HIST` snapshot so post-boot reconciliation proves orderly shutdown (`power_cuts` unchanged) and successful TBYB buy.
-- **License & Sync Provenance (`GPL-3.0-or-later`):** `pitrac-boardd` is a standalone PiTrac V2 daemon communicating with `pitrac_lm` and `pitrac-web` strictly over `/run/pitrac-boardd/board.sock` AF_UNIX IPC (never linked into `GPL-2.0-only` `pitrac_lm`). Every module in `Software/boardd/` — including `pitrac_boardd/pitrac_link.py`, synced verbatim from `Hardware/firmware/pi/pitrac_link.py` @ commit `466d115894ab4cad4b9d937ac46047ceb68d0597` (image `1.63`, Protocol 5 WP5 live, SHA-256 `90BC49F1…8E8A76B5`) with the single additive `on_ticket` hook — stays strictly **`GPL-3.0-or-later`**; see [`../../UPSTREAM_SYNC.md`](../../UPSTREAM_SYNC.md) §2.
+- **License & Sync Provenance (`GPL-3.0-or-later`):** `pitrac-boardd` is a standalone PiTrac V2 daemon communicating with `pitrac_lm` and `pitrac-web` strictly over `/run/pitrac-boardd/board.sock` AF_UNIX IPC (never linked into `GPL-2.0-only` `pitrac_lm`). Every module in `Software/boardd/` — including `pitrac_boardd/pitrac_link.py`, synced verbatim from `Hardware/firmware/pi/pitrac_link.py` @ commit `7b2c991` (image `1.65` r4, byte-identical to `466d115894ab4cad4b9d937ac46047ceb68d0597` `1.63`, SHA-256 `90BC49F1…8E8A76B5`) with the single additive `on_ticket` hook — stays strictly **`GPL-3.0-or-later`**; see [`../../UPSTREAM_SYNC.md`](../../UPSTREAM_SYNC.md) §2.
 
 ---
 
 ## 5. Tests
 
-Run the standalone fake-board, lease, crash-journal, and OTA suite (Linux or Windows):
+Run the standalone fake-board, lease, soft-fault reconcile, crash-journal, and OTA suite (`9` unit tests, Linux or Windows):
 
 ```bash
 python3 -m unittest Software/pitrac-rpi5/Software/boardd/tests/test_pitrac_boardd.py
