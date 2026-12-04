@@ -43,6 +43,31 @@ project(pitrac C CXX ASM)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 
+# V136-F3: Byte-exact reproducible debug ELF (as well as BIN and UF2) across
+# arbitrary source and build directory paths/lengths on Windows and POSIX.
+# Map SDK, source, and build prefixes in BOTH forward-slash and native backslash
+# forms (GCC DW_AT_comp_dir uses native getcwd() backslashes on Windows, and
+# GNU as uses -Wa,--debug-prefix-map for .S units). Source is listed before
+# build so that in-tree build dirs (e.g. Hardware/firmware/build_v1.37) match
+# the more specific build prefix (GCC/GAS last-match precedence) identically to
+# out-of-tree %TEMP% rebuilds.
+file(TO_NATIVE_PATH "${CMAKE_CURRENT_LIST_DIR}" _pitrac_src_native)
+file(TO_NATIVE_PATH "${CMAKE_CURRENT_BINARY_DIR}" _pitrac_bin_native)
+file(TO_NATIVE_PATH "${PICO_SDK_PATH}" _pitrac_sdk_native)
+foreach(_pitrac_map
+    "${PICO_SDK_PATH}=/pico-sdk"
+    "${_pitrac_sdk_native}=/pico-sdk"
+    "${CMAKE_CURRENT_LIST_DIR}=/pitrac-src"
+    "${_pitrac_src_native}=/pitrac-src"
+    "${CMAKE_CURRENT_BINARY_DIR}=/pitrac-build"
+    "${_pitrac_bin_native}=/pitrac-build"
+)
+    add_compile_options(
+        "-ffile-prefix-map=${_pitrac_map}"
+        "-Wa,--debug-prefix-map=${_pitrac_map}"
+    )
+endforeach()
+
 pico_sdk_init()
 
 add_executable(pitrac
@@ -57,11 +82,14 @@ add_executable(pitrac
     src/service.c
     src/shot.c
     src/detect.c
+    src/detect_shot.c
     src/cal.c
     src/cal_math.c
     src/config_store.c
     src/telemetry.c
     src/strobe_plan.c
+    src/strobe_lut.c
+    src/strobe_profile.c
     src/strobe_live.c
     src/strobe.c
     src/cam_plan.c
@@ -88,9 +116,11 @@ pico_generate_pio_header(pitrac ${CMAKE_CURRENT_LIST_DIR}/src/strobe_burst.pio)
 
 # Phase 7 (2026-11-10): the camera handshake on PIO1, and the one-instruction
 # gate strobe.c loads just below the burst program so the handshake's FIRE
-# starts it. Both are also assembled for the host tests (tests/cam_pio_test.c).
+# starts it. V151-F3 adds strobe_tail.pio (14 instructions, offsets 5..18) for
+# hardware-interlocked Phase B tail emission gated directly on GPIO10 via jmp pin.
 pico_generate_pio_header(pitrac ${CMAKE_CURRENT_LIST_DIR}/src/cam_handshake.pio)
 pico_generate_pio_header(pitrac ${CMAKE_CURRENT_LIST_DIR}/src/strobe_gate.pio)
+pico_generate_pio_header(pitrac ${CMAKE_CURRENT_LIST_DIR}/src/strobe_tail.pio)
 
 target_link_libraries(pitrac
     pico_stdlib
@@ -211,11 +241,110 @@ target_link_libraries(pitrac
 # 1.22 failed confirm review (V122-F1): a counted stop was lost on a retry wait I/O error.
 # 1.23 (2026-11-27): MCU minor only; the Pi attempts the original ticket's abort
 # after a zero-byte failed retry when it observes a pending stop.
+# 1.24 (2026-11-30): Checkpoint 1 (SHOT_PATH_PLAN.md WP0 + WP1 + WP2); failed
+# independent review (V124-F1..F6, N1..N4) and never left this PC.
+# 1.25 (2026-11-30): Checkpoint 1 confirm candidate closing V124-F1..F6 and
+# N1..N4; failed confirm review (V125-F1..F3, N1..N2) and never left this PC.
+# 1.26 (2026-11-30): Checkpoint 1 confirm candidate closing V125-F1..F3 and
+# N1..N2 plus self-audit edge cases; failed confirm review (V126-F1..F4,
+# N1..N2) and never left this PC.
+# 1.27 (2026-11-30): Checkpoint 1 closure candidate closing V126-F1..F4 and
+# N1..N2; failed closure review (V127-F1..F3, N1) and never left this PC.
+# 1.28 (2026-11-30): Checkpoint 1 closure candidate closing V127-F1..F3 and N1;
+# failed closure review (V128-F1..F2, N1) and never left this PC.
+# 1.29 (2026-11-30): Checkpoint 1 (WP0-WP2) PASSED independent offline review
+# (0 blocking V129-F; V129-N1..N3 non-blocking deferred to 1.30).
+# 1.30 (2026-11-30): Checkpoint 2 Round 1 (DRY ONLY); failed independent review
+# (V130-F1..F6, N1..N3) and never left this PC.
+# 1.31 (2026-11-30): Checkpoint 2 Round 2 (DRY ONLY); failed independent review
+# (V131-F1..F9, N1..N5) and never left this PC.
+# 1.32 (2026-11-30): Checkpoint 2 Round 3 (DRY ONLY); failed independent review
+# (V132-F1..F7, N1..N4) and never left this PC.
+# 1.33 (2026-11-30): Checkpoint 2 Round 4 (DRY ONLY); failed independent review
+# (V133-F1..F6, N1..N4) and never left this PC.
+# 1.34 (2026-12-01): Checkpoint 2 Round 5 (DRY ONLY); failed independent review
+# (V134-F1..F5, N1..N3) and never left this PC.
+# 1.35 (2026-12-01): Checkpoint 2 Round 6 (DRY ONLY); failed independent review
+# (V135-F1..F4, N1..N2) and never left this PC.
+# 1.36 (2026-12-01): Checkpoint 2 Round 7 (DRY ONLY); failed independent review
+# (V136-F1..F4, N1..N2) and never left this PC.
+# 1.37 (2026-12-01): Checkpoint 2 Round 8 (DRY ONLY); failed independent review
+# (V137-F1..F4, N1) and never left this PC (V136-F3 3-artifact ELF/BIN/UF2
+# reproduction closed).
+# 1.38 (2026-12-01): Checkpoint 2 Round 9 (DRY ONLY); failed independent review
+# (V138-F1..F3; V137-F3, V137-F4, V137-N1 closed; 0 non-blocking findings) and
+# never left this PC.
+# 1.39 (2026-12-01): Checkpoint 2 Round 10 (DRY ONLY); failed independent review
+# (V139-F1..F3, N1; all Round 9 counterexamples closed) and never left this PC.
+# 1.40 (2026-12-01): Checkpoint 2 Round 11 (DRY ONLY) closing V139-F1..F3 and N1:
+# median-peak crossing thresholds + direct half-height crossing-time uncertainty
+# bracketing (`[thr_lo, thr_hi]`, rejecting `(w_outer - w_inner) > 0.08*w_inner
+# + 1.5`) in detect_shot.c (blocking clean-bin flips from 1-code peak or shelf
+# perturbations on half-height shelves in both orders while preserving clean
+# quiet/noisy/fast/slow pulses) + exact per-read snap->ch5[] accounting
+# (`detect_shot_last_scan_ops() <= 6*N` contract in detect_shot.h/c); executable-
+# entry-only target resolution (rejecting data-only symbols such as `rtwopi`)
+# and strict 4-instruction canonical allowlist for word-address jump-table
+# dispatch (`cmp` -> `bhi/bcs/bhs` -> `add/adr` -> `ldr.w pc`) in
+# stack_bound_v140.py; and consistent 1.30-1.39 NOT PASSED / Checkpoint 3 WP5
+# 1.41+ active status docs. Preserves byte-exact BIN+UF2+ELF reproduction,
+# STROBE_LIVE_SPAN_MAX_US (30 ms), STROBE_REFUSE_GATED_LIVE, locked Option B
+# Checkpoint 3 (1.47-1.51 NOT PASSED; 1.52 Round 6 WP5 live detected shot —
+# closes V151 F1-F4 & N1):
+#   F1: adc_burst_stop_cb() quarantines handoff (s_ring_dma_unsafe=true, OFF) on
+#       NOT_READY or NOT_DRAINED so late ADC0 completion can never shift ch1 phase;
+#   F2: pre-burst supply-recovery alarm armed BEFORE adc_run(false) stops ch1
+#       and bound seamlessly to BURST generation on entry (<= 32,000 us total);
+#   F3: true hardware-interlocked strobe_tail.pio (PIO0 offsets 5..18, jmp pin
+#       on GPIO10 D_Cam_Trigger) vetoing every Phase B rising edge at 0 CPU
+#       latency when exposure ends, plus SRAM PIO1_IRQ_0 defense-in-depth;
+#   F4: monotonic committed-prefix tracking + conservative elapsed-time wrap
+#       expiry in active_ring_snapshot() / adc_ring_view_valid() / avg / history;
+#   N1: programmatic ELF size table in ACCEPTANCE/REVIEW_BRIEF + constant-based
+#       STROBE_LIVE_WAVE_MAX_SAMPLES comment in src/strobe_live.c.
+# Preserves 4-ch ARMED, PICO_STACK_SIZE=4096, retained RAM addresses, and
+# unchanged detect.pio/power_fsm.c/beam.c.
+# 1.63 (2026-12-03): Checkpoint 3 (WP5 live detected shot) PASSED independent
+# offline confirm review (0 blocking, V163-N1 reporting-only).
+# 1.64 (2026-12-03): Release -Os with -O3/-O2 pinned on hot shot/ADC/strobe TUs
+# + explicit 4-sample loop in adc_ring_nb_copy() bringing pitrac.bin under
+# v1.23's 288 KiB OTA staging limit (294,912 B) with >11 KiB margin and zero
+# CLI/help changes; raises FWU_STAGE_BYTES to 312 KiB (319,488 B, >=12 KiB free
+# main RAM above .heap); adds canonical SCC loop audit tools/elf_audit.py
+# closing V163-N1.
+# 1.65 (2026-12-03): WP0.1 SHOT_ARMED superloop latency fix (primed 1-word
+# motion-verified adc_5vin_read() during SHOT_ARMED/SHOT_SETTLING with rails up
+# + continuous ARMED active-ring tracking + 524-word post-gap reprime witness +
+# O(1) cadence extrema cache in adc_ring_poll_wrap(); healthy 4-ch ring reads
+# when !power_rails_ready() including PS_STANDBY/PS_POWERING_ON + SHOT_LOGGING
+# overlap and SHOT_IDLE take the full 524-word post-request read, while healthy
+# deliberate OFF mode runs 256 bounded direct conversions and broken-ring /
+# unavailable-ch1 paths fail closed); owner-authorized surgical power_fsm.c
+# updates closing r1 F2 (pre-stop button-intent teardown hygiene: discard queued
+# short/long press and unsettled bounce edges until debounced release, retire
+# carried-hold 5 s deadline without replaying FORCE_OFF, refuse power_request_on
+# until carried gesture releases or matures) and r3 F1 (sustained supply_lost()
+# supervision in latched PS_FAULT and post-250 ms PS_POWERING_ON via normal
+# PS_FORCE_OFF teardown preserving FAULT_PI_BOOT_TIMEOUT in unlatched PS_FAULT,
+# with all voltage thresholds, debounce timings, Pi-detection policy, and fresh
+# 5 s long-press escape unchanged); r2 F1 latched-rail
+# diagnostic supervision guards (refuse manual adcmode burst while latched; cap
+# latched adc_capture/adc_capture_triggered via exact 16.8 divider duration at
+# ADC_LATCHED_CAPTURE_MAX_MS=200 ms + fresh entry +5V_IN check + bounded capture
+# DMA/OFF-mode READY waits + single triggered wall-clock budget; CLI non-busy
+# superloop yield between queued commands; honest ringtest/adc5v diagnostics);
+# firmware 30 % open-load staircase guard (STROBE_LIVE_OPEN_LOAD_GATE_MAX=307
+# staircase cap without detected current, STROBE_RUN_OPEN_LOAD /
+# STROBE_LIVE_EXIT_OPEN_LOAD on manual, cal landing on 307, and WP5 detected
+# live firings); automatic SIO-only panel Ready LED (SHOT_ARMED solid,
+# SHOT_SETTLING 2 Hz blink, fault OFF); print_shot() LIVE/DRY label from
+# recorded shot + cmd_id text polish; V164-N2 ELF st_size clip in
+# tools/elf_audit.py.
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 23)
+set(PITRAC_FW_VERSION_MINOR 65)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # Try before you buy (fw_update.h): the boot ROM runs this image only on a
@@ -255,6 +384,10 @@ pico_enable_stdio_uart(pitrac 0)
 target_compile_definitions(pitrac PRIVATE
     PICO_ENABLE_USB_RESET_VIA_BAUD_RATE=0
     PICO_ENABLE_USB_RESET_VIA_VENDOR_INTERFACE=0
+    # Owner-approved (V132-F5): raise Core 0 stack reservation from 2048 B to
+    # 4096 B (0x1000) for verified worst-case call-graph + IRQ nesting margin
+    # while keeping retained RAM (s_mirror/s_notes) and cmd_strobe 288 B frame.
+    PICO_STACK_SIZE=0x1000
 )
 
 pico_add_extra_outputs(pitrac)   # .uf2, .hex, .bin, .dis, .elf.map
@@ -290,7 +423,23 @@ if (TARGET picotool)
 endif()
 
 # Warnings on. This firmware drives 9 A pulses; -Wall is not optional.
+# v1.64: Compile Release at -Os so pitrac.bin fits comfortably under v1.23's
+# 288 KiB OTA RAM staging limit (294,912 B), while pinning hot shot, ADC, and
+# strobe-supervision translation units to -O3/-O2 to keep linked worst-case
+# timing proofs strictly inside Phase B launch budgets.
 target_compile_options(pitrac PRIVATE
     -Wall -Wextra
     -Wno-unused-parameter
+    $<$<CONFIG:Release>:-Os>
+)
+set_source_files_properties(
+    src/strobe_live.c
+    src/dma_safe.c
+    PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-O3>"
+)
+set_source_files_properties(
+    src/adc_engine.c
+    src/detect_shot.c
+    src/strobe.c
+    PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Release>:-O2>"
 )

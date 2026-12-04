@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 PiTrac contributors
+// strobe_profile.h -- variable-width strobe profiles, 5 selectable pattern
+// modes, compiled LUT lookup with D4 fallback, and two-stage PIO encoding
+// (SHOT_PATH_PLAN.md WP1).
+//
+// Pure C11 arithmetic and policy: NO SDK headers and NO hardware access.
+// Compiled identically into ARM firmware and native MSVC /W4 /WX host tests.
+//
+// SAFETY BOUNDARY (WP5 / D3):
+//   - STROBE_LIVE_WATCH_MAX_US in board.h stays 30000 us (30 ms, 2 us readback).
+//   - STROBE_LIVE_SPAN_MAX_US in board.h is 150000 us (150 ms) per owner
+//     decision D3: strobe_validate_live_profile() enforces 150 ms total span,
+//     widths 5..100 us, gaps >= 150 us, and 6.0 mC charge across ALL pulses
+//     (watched and unwatched tail).
+//   - STROBE_PROFILE_MAX_SPAN_US (150 ms) matches STROBE_LIVE_SPAN_MAX_US.
+
+#ifndef PITRAC_STROBE_PROFILE_H
+#define PITRAC_STROBE_PROFILE_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "strobe_plan.h"
+#include "strobe_lut.h"
+
+#define STROBE_PROFILE_MAX_PULSES    16u      // matches STROBE_BURST_MAX_PULSES
+#define STROBE_PROFILE_MAX_SPAN_US   150000u  // D3 dry/planned span (150 ms)
+#define STROBE_D8_PULSE0_US          9u       // D8 default sharp width at 100 m/s
+#define STROBE_EXIT_CENTER_MM        36.3f    // workbench trailing edge past sheet center
+#define STROBE_LUT_NO_BIN            0xFFu    // sentinel when no LUT bin applies (non-LUT / fallback)
+#define STROBE_LUT_F_CUSTOM_INVALID  0x80u    // custom profile empty/invalid (distinct from STROBE_LUT_F_MISSING)
+
+// A variable-width pulse train: `count` active pulses, each with its own width
+// and low gap to the next pulse. gap_us[count - 1] is 0 (no gap after last).
+typedef struct {
+    uint32_t count;
+    uint32_t width_us[STROBE_PROFILE_MAX_PULSES];
+    uint32_t gap_us[STROBE_PROFILE_MAX_PULSES];
+    uint32_t t_rise_us[STROBE_PROFILE_MAX_PULSES]; // relative to pulse 0 rise
+    uint32_t span_us;                              // t_rise[last] + width[last]
+    float    charge_mc;                            // at 9 A, clamp-limited width
+} strobe_profile_t;
+
+// ---------------------------------------------------------------------------
+// Validation, duration, and PIO word encoding
+// ---------------------------------------------------------------------------
+
+float    strobe_profile_charge_mc(const strobe_profile_t *p);
+uint32_t strobe_profile_duration_us(const strobe_profile_t *p);
+
+// Validate every pulse width [STROBE_MIN_WIDTH_US, max_width_us] (never 0),
+// every gap >= STROBE_MIN_GAP_US, total clamp-limited charge <= 6.0 mC, and
+// total PIO duration <= max_span_us.
+strobe_burst_err_t strobe_validate_profile(const strobe_profile_t *p,
+                                           uint32_t max_width_us,
+                                           uint32_t max_span_us);
+
+// Enforces STROBE_LIVE_SPAN_MAX_US (150 ms under D3; first 30 ms watched).
+strobe_burst_err_t strobe_validate_live_profile(const strobe_profile_t *p,
+                                                uint32_t max_width_us);
+
+// Uniform burst as a special case of strobe_profile_t.
+bool strobe_profile_from_burst(const strobe_burst_t *b, strobe_profile_t *out);
+
+// Build a profile from fixed-spacing slot widths (0 = skipped slot; skipped
+// slots keep their absolute time positions). Rising edges are rounded to the
+// nearest microsecond in absolute time so rounding error never accumulates.
+// If first_slot_offset_us != NULL, writes the absolute offset (us) of the
+// first active slot relative to slot 0.
+strobe_burst_err_t strobe_profile_from_slots(float speed_mps,
+                                             uint32_t spacing_um,
+                                             const uint32_t *slot_widths_us,
+                                             size_t n_slots,
+                                             strobe_profile_t *out,
+                                             uint32_t *first_slot_offset_us);
+
+// Full single-stage encoding for strobe_burst.pio:
+//   (w0-2, g0-8, w1-2, g1-8, ..., w_{N-1}-2, 0, 0).
+// Never encodes a width word of 0 (end sentinel). Returns 2*count + 1, or 0
+// on invalid input or insufficient capacity.
+size_t strobe_encode_profile(const strobe_profile_t *p,
+                             uint32_t *words,
+                             size_t capacity);
+
+// V151-F3 + V152-F1: Phase B tail encoding for zero-gap strobe_tail.pio
+// (4 us width overhead so min 5 us encodes as X=1; 8 us inter-pulse gap overhead).
+#define STROBE_PIO_TAIL_WIDTH_OVERHEAD_US 4u
+#define STROBE_PIO_TAIL_MIN_WIDTH_US      5u
+#define STROBE_PIO_TAIL_GAP_OVERHEAD_US   8u
+size_t strobe_encode_profile_tail(const strobe_profile_t *p,
+                                  uint32_t *words,
+                                  size_t capacity);
+
+// ---------------------------------------------------------------------------
+// Two-stage fast-start encoding (SHOT_PATH_PLAN.md 2a & WP1.4)
+//
+// Stage 0 pushes ONLY pulse 0's width word at arm time (e.g. D8's fixed 9 us
+// pulse, before speed is known). After pulse 0 falls, strobe_burst.pio parks
+// safely LOW on `pull block` (line 66). Once speed is refined, Stage 1
+// reconciles the planned profile with `actual_pulse0_width_us` so pulse 1..N-1
+// land on their exact scheduled absolute rising edges (V124-F4), validates
+// the realized train (widths, gaps, charge, span), and pushes gap_0 minus the
+// time already spent waiting low, followed by pulses 1..N-1 and sentinel 0.
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    size_t              word_count;          // words written (2 * p->count), or 0 on error
+    strobe_burst_err_t  err;                 // STROBE_BURST_OK or refusal reason
+    bool                late;                // true if wait_after_fall_us exceeded gap_0 - 8
+    uint32_t            slip_us;             // how many us pulse 1 slipped past schedule
+    uint32_t            actual_pulse0_us;    // pulse 0 width actually emitted in Stage 0
+    uint32_t            actual_gap0_us;      // physical LOW time between pulse 0 and pulse 1
+    uint32_t            actual_rise1_us;     // physical rise-to-rise (pulse 0 -> pulse 1)
+    uint32_t            realized_duration_us;// realized PIO duration incl. any late slip (us)
+    float               realized_charge_mc;  // charge of the realized train (mC)
+} strobe_stage1_info_t;
+
+// Reconcile a planned profile with the width actually emitted in Stage 0,
+// preserving t_rise_us[1..N-1] via gap_us[0] = t_rise_us[1] - actual_pulse0_width_us,
+// and re-validate the realized train under [STROBE_MIN_WIDTH_US..max_width_us]
+// and max_span_us.
+strobe_burst_err_t strobe_profile_reconcile_stage0(const strobe_profile_t *planned,
+                                                   uint32_t actual_pulse0_width_us,
+                                                   uint32_t max_width_us,
+                                                   uint32_t max_span_us,
+                                                   strobe_profile_t *realized_out);
+
+// Encode Stage 0 (1 word: pulse0_width_us - 2). Refuses widths outside
+// [STROBE_MIN_WIDTH_US, STROBE_SW_MAX_US]. Returns 1, or 0 if invalid.
+size_t strobe_encode_stage0(uint32_t pulse0_width_us, uint32_t *word_out);
+
+// Encode safe LOW termination for strobe_burst.pio when Stage 0 already emitted
+// pulse 0 and Stage 1 refuses (e.g. V125-F1 late span overrun) or is aborted.
+// Writes [0, 0] (trailing gap 0 + sentinel 0) so GPIO25 stays strictly LOW and
+// raises IRQ0 8 us later with ZERO additional pulses. Returns 2, or 0 on error.
+size_t strobe_encode_stage1_abort(uint32_t *words, size_t capacity);
+
+// Encode Stage 1 after pulse 0 (`actual_pulse0_width_us`) has fallen and the SM
+// has waited low for `wait_after_fall_us` cycles on `pull block`. Reconciles
+// against actual_pulse0_width_us AND validates the ACTUAL realized train
+// including any late wait slip against STROBE_PROFILE_MAX_SPAN_US (150 ms dry;
+// V125-F1) before emitting any pulse. Returns 2 * p->count words, or 0 on
+// refusal (in which case caller terminates safely via strobe_encode_stage1_abort).
+size_t strobe_encode_stage1(const strobe_profile_t *p,
+                            uint32_t actual_pulse0_width_us,
+                            uint32_t wait_after_fall_us,
+                            uint32_t *words,
+                            size_t capacity,
+                            strobe_stage1_info_t *info);
+
+// ---------------------------------------------------------------------------
+// First-delay geometry arithmetic (SHOT_PATH_PLAN.md WP1.4)
+//
+//   target = (x_exit_mm - x_ref_mm) * 1000 / v + readiness_us + delay_us
+//            + first_slot_offset_us
+//   first_delay = max(0, round(target) - analysis_elapsed_us)
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    bool     valid;            // false if speed or geometry is non-finite / out of range
+    uint32_t first_delay_us;   // non-negative delay to pass to camera handshake
+    bool     late;             // true if analysis_elapsed_us exceeded target
+    uint32_t late_us;          // how far past target analysis ran (0 if !late)
+} strobe_first_delay_t;
+
+strobe_first_delay_t strobe_compute_first_delay(float speed_mps,
+                                                float x_exit_mm,
+                                                float x_ref_mm,
+                                                uint32_t readiness_us,
+                                                uint32_t delay_us,
+                                                uint32_t first_slot_offset_us,
+                                                uint32_t analysis_elapsed_us);
+
+// ---------------------------------------------------------------------------
+// 5 Selectable Pattern Modes (WP1 + Burndown Item #7)
+// ---------------------------------------------------------------------------
+
+typedef enum {
+    STROBE_PAT_LUT = 0,        // compiled CONTROLLER.json LUT + D4 fallback
+    STROBE_PAT_SHORT,          // all short, sharp pulses (configurable spacing)
+    STROBE_PAT_MIXED,          // n_short sharp spin pulses + n_long bright pulses
+    STROBE_PAT_UPSTREAM,       // D4 upstream PiTrac driver or putter vector
+    STROBE_PAT_CUSTOM,         // explicit validated strobe_profile_t
+    STROBE_PAT__COUNT
+} strobe_pattern_mode_t;
+
+typedef enum {
+    STROBE_UPSTREAM_DRIVER = 0, // [0.7, 1.8, 3.0, 2.2, 3.0, 7.1, 4.0, 0] ms (8 pulses, 21.8 ms)
+    STROBE_UPSTREAM_PUTTER = 1, // [5.0, 30.0, 30.0, 30.0, 50.0, 0] ms (6 pulses, 145 ms)
+} strobe_upstream_kind_t;
+
+typedef struct {
+    strobe_pattern_mode_t  mode;
+    strobe_hand_t          hand;             // LUT mode
+    bool                   require_slot0;    // LUT mode: false in dry single-stage WP3 rehearsal (uses raw
+                                             // CONTROLLER.json slot widths & skipped slot 0 directly);
+                                             // true for WP5 two-stage live fast-start (D5/D8 fixed 9 us pulse 0)
+    uint32_t               spacing_um;       // SHORT / MIXED (default 42670; <42670 = overlap)
+    uint32_t               count;            // SHORT total pulse count (default 10)
+    uint32_t               short_width_us;   // SHORT (0 = floor(1000/v)) / MIXED / UPSTREAM
+    uint32_t               long_width_us;    // MIXED trailing pulse width
+    uint32_t               n_short;          // MIXED number of leading sharp pulses
+    uint32_t               n_long;           // MIXED number of trailing bright pulses
+    strobe_upstream_kind_t upstream_kind;    // UPSTREAM driver vs putter
+    strobe_profile_t       custom;           // CUSTOM explicit profile
+} strobe_pattern_cfg_t;
+
+typedef struct {
+    strobe_plan_err_t   err;
+    strobe_burst_err_t  burst_err;
+    strobe_profile_t    profile;
+    uint32_t            first_slot_offset_us; // nonzero if leading LUT slots skipped
+    uint32_t            lut_bin;              // APPLIED LUT bin (0..100), or STROBE_LUT_NO_BIN (0xFF) on non-LUT or fallback
+    uint32_t            lut_attempted_bin;    // floor(speed_mps) in LUT mode (even on fallback), else STROBE_LUT_NO_BIN
+    uint8_t             lut_flags;            // STROBE_LUT_F_* (or STROBE_LUT_F_CUSTOM_INVALID on bad CUSTOM)
+    bool                used_fallback;        // true when LUT fell back to D4 driver
+    bool                shed;                 // true when SHORT/MIXED shed pulses for 6 mC
+} strobe_pattern_result_t;
+
+void strobe_pattern_cfg_default(strobe_pattern_cfg_t *cfg, strobe_pattern_mode_t mode);
+const char *strobe_pattern_mode_name(strobe_pattern_mode_t m);
+
+// Build the D4 upstream PiTrac driver or putter pattern directly.
+strobe_burst_err_t strobe_build_upstream(strobe_upstream_kind_t kind,
+                                         uint32_t pulse_width_us,
+                                         strobe_profile_t *out);
+
+// Plan a validated profile for `speed_mps` under `cfg`.
+strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
+                                       float speed_mps,
+                                       strobe_pattern_result_t *out);
+
+#endif // PITRAC_STROBE_PROFILE_H

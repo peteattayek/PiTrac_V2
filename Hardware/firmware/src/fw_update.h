@@ -138,9 +138,10 @@
 #define FWU_PAGE               256u
 
 // RAM the image is staged in while the Pi runs. Bigger images are refused at
-// UPD_BEGIN. 2026-10-20 (r4): the image is 220 KB and the firmware's other RAM
-// ~155 KB of 512; this leaves ~68 KB free. Raise it only with the RAM to spare.
-#define FWU_STAGE_BYTES        (288u * 1024u)
+// UPD_BEGIN. Originally 288 KB (2026-10-20 r4); raised to 312 KB (319,488 B)
+// in v1.64 for future OTA headroom while keeping >= 12 KB free main RAM above
+// .heap. Raise further only with the RAM to spare.
+#define FWU_STAGE_BYTES        (312u * 1024u)
 
 // UPD_APPLY must reach STANDBY within this. The orderly shutdown it starts ends
 // by PI_SHUTDOWN_MAX_WAIT_MS (60 s) whatever the Pi does; this is a backstop.

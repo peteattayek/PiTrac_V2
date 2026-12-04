@@ -572,13 +572,21 @@
 // levels above the highest level already FIRED AND MEASURED within limits since
 // live mode was armed. 31 levels = 3.0 % = 0.30 V at TP3 = at most ~1.8 A. So, WHILE
 // THE LOAD STAYS CONNECTED, no typed command can jump from a measured current to an
-// unmeasured one more than ~1.8 A higher. A firing that measures ZERO current also
-// counts as "within limits", so with an open load (J3 off, an open string) the
-// staircase climbs with nothing measured (found 2026-10-07; covered procedurally
-// by the 6c Step 3 stop rule, PROGRESS.md section 9). Arming starts the staircase
-// again from 0. Typed steps of 3 % (`strobe gate 3`, 6, 9 ... 69, 70) always fit:
-// 3 % rounds to 30 or 31 levels.
+// unmeasured one more than ~1.8 A higher. Arming starts the staircase again from 0.
+// Typed steps of 3 % (`strobe gate 3`, 6, 9 ... 69, 70) always fit: 3 % rounds to
+// 30 or 31 levels.
 #define STROBE_LIVE_GATE_STEP_MAX      31u
+
+// OPEN-LOAD STAIRCASE GUARD (HANDOFF.md section 3 Rule 9; BENCH_P6_STROBE.md 6c
+// Step 3; v1.65). Below 30 % gate Q9 may still sit below Vgs(th) and legitimately
+// read zero current, so the staircase may climb through sub-threshold levels.
+// At or above 30 % (307 of 1024 = 29.98 %, what `strobe gate 30` asks for;
+// TP3 ~2.96 V), a connected LED bank conducts well above the ~72 mA detect floor.
+// A step after a dark read is capped at this checkpoint BEFORE it fires.
+// Firing at level >= STROBE_LIVE_OPEN_LOAD_GATE_MAX with zero detected current
+// (open load / unplugged J3) NEVER advances the staircase, vetoes Phase B tail,
+// drops the gate to 0, and exits live mode with STROBE_LIVE_EXIT_OPEN_LOAD.
+#define STROBE_LIVE_OPEN_LOAD_GATE_MAX 307u
 
 // Stop current: 1.2 x the 9 A design target (BENCH_P6 6c). Any of these latches
 // FAULT_STROBE_OVERCURRENT and leaves live mode with the gate at 0:
@@ -613,14 +621,28 @@
 #define STROBE_LIVE_IDLE_TIMEOUT_MS  300000u
 
 // ADC0 readback. BURST mode is ch0 alone at 500 ksps = 2 us per sample, into the
-// 16384-sample ring (32.768 ms). A live firing's enable->IRQ0 time must fit in
-// SPAN_MAX, leaving room for the PRE (baseline) and POST (turn-off) windows.
-// The S15 schedules at 10 m/s and faster span <= 21.4 ms, so they fit.
+// 16384-sample ring (32.768 ms).
+//   WATCH_MAX : the watched first 30 ms window (fits the 32.768 ms ring with PRE
+//               baseline and POST turn-off headroom; blocking strobe_run() also
+//               requires enable->IRQ0 <= WATCH_MAX).
+//   SPAN_MAX  : total live burst span under owner decision D3 (150 ms, covering
+//               bin 4 71.1 ms and upstream's 145 ms putter pattern). Pulses
+//               after 30 ms play out unwatched ONLY after the watched first 30 ms
+//               passes STROBE_VERDICT_OK; 6 mC burst charge, booking, widths
+//               5..100 us, gaps >= 150 us, and pacing still count every pulse.
 #define STROBE_LIVE_SAMPLE_US             2u
 #define STROBE_LIVE_PRE_US              200u
 #define STROBE_LIVE_POST_US             200u
-#define STROBE_LIVE_SPAN_MAX_US       30000u
-#define STROBE_LIVE_WAVE_MAX_SAMPLES  15360u   // 30.72 ms: SPAN_MAX + PRE + POST
+#define STROBE_LIVE_WATCH_MAX_US      30000u
+#define STROBE_LIVE_SPAN_MAX_US      150000u
+#define STROBE_LIVE_BURST_MAX_US            32000u   // hard upper bound on continuous ADC_MODE_BURST / +5V_IN blackout (us)
+#define STROBE_LIVE_BURST_HANDOFF_MARGIN_US   500u   // F4: headroom for SRAM stop/handoff + resumed ch1 conversion <= 32,000 us
+#define STROBE_LIVE_BURST_HARD_STOP_US      (STROBE_LIVE_BURST_MAX_US - STROBE_LIVE_BURST_HANDOFF_MARGIN_US)
+#define STROBE_LIVE_LAUNCH_MARGIN_US           50u   // F1: conservative launch-to-FIRE PIO/tick margin inside IRQ-masked bracket
+#define STROBE_LIVE_TAIL_MIN_SLACK_US        2000u   // min slack between watch freeze and first unwatched tail pulse
+#define STROBE_LIVE_TAIL_MAX_LATE_US           30u   // max Phase B launch lateness (< CAM_HOLD_MARGIN_US = 50 us)
+#define STROBE_LIVE_IDLE_PRE_FIRE_US          800u   // slow-ball ADC_MODE_IDLE pre-fire dwell switch margin (us)
+#define STROBE_LIVE_WAVE_MAX_SAMPLES        16128u   // 32.256 ms (< 16384 ring): full STROBE_LIVE_BURST_MAX_US (32 ms) + margin
 
 // The BURST ring is not trusted to start on time (board 1, 2026-10-12: ADC0 had
 // written 122 samples ~440 us after the switch, and a copy sized by the clock

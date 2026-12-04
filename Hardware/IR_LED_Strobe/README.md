@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: CERN-OHL-S-2.0 -->
+<!-- Copyright (C) 2026 PiTrac contributors -->
+
 # IR LED strobe array
 
 This two-layer emitter board connects to J3 on the [controller](../The_One_Board_To_Rule_Them_All/README.md).
@@ -30,3 +33,10 @@ show the full design, not just the fitted parts.
 - [jlcpcb/production_files/](jlcpcb/production_files/) contains the original Gerber ZIP,
   assembly BOM and placement list. Their historical filenames are intentional.
   The BOM and placement list contain R1–R4 only; neither is a list of the fitted LEDs.
+
+## License
+
+This hardware design is licensed under **CERN-OHL-S v2** ([`../../LICENSES/CERN-OHL-S-2.0.txt`](../../LICENSES/CERN-OHL-S-2.0.txt)).
+Source location: `https://github.com/peteattayek/PiTrac_V2`.
+See [`../../LICENSING.md`](../../LICENSING.md) for the full §3.1 notice to reproduce
+and [`../../THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md) for footprint provenance.

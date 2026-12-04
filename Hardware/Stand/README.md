@@ -1,3 +1,7 @@
+<!-- SPDX-License-Identifier: CERN-OHL-S-2.0 -->
+<!-- Copyright (C) 2026 PiTrac contributors -->
+<!-- Source location: https://github.com/peteattayek/PiTrac_V2 -->
+
 # The stand: where the parts go, and why
 
 The stand on the bench (`FullStand`, SolidWorks, 2026-11-18) is built around component

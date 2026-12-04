@@ -18,6 +18,7 @@
 // index without waiting reads bytes that are not there yet. The clock moves on
 // 1 us at every read of it.
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +28,10 @@
 // s_rx's alignment: the board's DMA ring wrap needs it; ring_w() masks either way.
 #define __attribute__(x)
 #endif
+static int test_usb_printf(const char *fmt, ...);
+#define printf test_usb_printf
 #include "pi_link.c"
+#undef printf
 
 static const char *test_name;
 #define CHECK(c) do { if (!(c)) { \
@@ -102,8 +106,31 @@ bool uart_is_writable(uart_inst_t *u) { (void)u; return true; }
 void uart_putc_raw(uart_inst_t *u, char c) { (void)u; if (g_ntx < sizeof g_tx) g_tx[g_ntx++] = (uint8_t)c; }
 
 // --- the rest of the board ------------------------------------------------------------
+static bool     g_shot_busy = false;
+static bool     g_usb_backpressure = false;
+static unsigned g_usb_writes = 0u;
+static unsigned g_usb_flushes = 0u;
+static unsigned g_usb_writes_at_dispatch = 0u;
+static uint64_t g_dispatch_us = 0u;
+static char     g_usb_last[256];
+
+bool shot_busy(void) { return g_shot_busy; }
+
+static int test_usb_printf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int r = vsnprintf(g_usb_last, sizeof g_usb_last, fmt, ap);
+    va_end(ap);
+    g_usb_writes++;
+    if (g_usb_backpressure) g_us += 35000u; // modeled 35 ms USB CDC stall!
+    return r;
+}
+
 void stdio_set_driver_enabled(stdio_driver_t *d, bool on) { (void)d; (void)on; }
-void stdio_flush(void) { }
+void stdio_flush(void) {
+    g_usb_flushes++;
+    if (g_usb_backpressure) g_us += 35000u;
+}
 
 static const uint32_t *g_rand;
 static size_t g_nrand;
@@ -113,6 +140,8 @@ static unsigned g_dispatched;
 static char     g_ran[128];
 cli_remote_t cli_run_remote(char *line) {
     g_dispatched++;
+    g_usb_writes_at_dispatch = g_usb_writes;
+    g_dispatch_us = g_us;
     snprintf(g_ran, sizeof g_ran, "%s", line);
     link_out_chars("ran\n", 4);                // what printf would hand the link's driver
     return CLI_REMOTE_RAN;
@@ -325,12 +354,79 @@ static bool session_renewed_before_wrap(void) {
     return true;
 }
 
+// V157-F1: With USB CDC back-pressure (35 ms stall per USB write/flush) during
+// an active live shot (`shot_busy() == true`), a decoded ticketed Pi
+// `strobe off` MUST dispatch `cli_run_remote("strobe off")` BEFORE any USB
+// console echo or flush (0 prior USB writes, < 200 us latency, strictly before
+// a scheduled +30,003 us tail edge -> 0 extra edges!). Deferred `[pi]` echo
+// flushes once `shot_busy()` clears; ready-USB control echoes before dispatch
+// and preserves ticket/replay semantics.
+static bool v157_f1_busy_strobe_off_dispatches_before_usb_echo(void) {
+    // (a) Active live shot + 35 ms USB CDC back-pressure -> zero USB delay before dispatch!
+    g_shot_busy        = false;
+    g_usb_backpressure = false;
+    g_usb_writes       = 0u;
+    g_usb_flushes      = 0u;
+    g_usb_last[0]      = '\0';
+    boot();
+    const uint32_t t_stop = begin();
+
+    g_shot_busy        = true;
+    g_usb_backpressure = true;
+    g_usb_writes       = 0u;
+    g_usb_flushes      = 0u;
+    g_dispatched       = 0u;
+
+    const uint8_t cseq = send_cli(g_session, t_stop, "strobe off");
+    pause_us(LAND_US + 2u);
+    pass(); // settle snapshot
+    const uint64_t t_req = g_us;
+    pass(); // decodes & dispatches!
+
+    CHECK(g_dispatched == 1u && !strcmp(g_ran, "strobe off"));
+    CHECK(g_usb_writes_at_dispatch == 0u);          // ZERO USB writes before dispatch!
+    CHECK(g_usb_writes == 0u && g_usb_flushes == 0u);
+    CHECK((g_dispatch_us - t_req) < 200u);          // strictly before +30,003 us next tail edge!
+    CHECK(result_is(answer(LINK_CLI, cseq), 0u, 0u, g_session, t_stop));
+
+    // Once shot_busy() clears, next pi_link_service() flushes deferred `[pi] strobe off` echo:
+    // Also verify V158-N1: a second busy command (`stat` then `strobe off`) reports
+    // the suppressed count (+1 earlier while busy) when idle!
+    const uint32_t t_stat0 = begin();
+    g_shot_busy        = true;
+    g_usb_backpressure = true;
+    (void)send_cli(g_session, t_stat0, "stat");
+    for (int i = 0; i < 4; i++) pass();
+    CHECK(g_usb_writes == 0u && g_usb_flushes == 0u);
+    g_shot_busy        = false;
+    g_usb_backpressure = false;
+    pi_link_service();
+    CHECK(g_usb_writes == 1u && strstr(g_usb_last, "[pi] (+1 earlier while busy) stat") != NULL);
+
+    // (b) Ready-USB idle control: echoes `[pi] stat` BEFORE dispatch & preserves replay!
+    const uint32_t t_stat = begin();
+    g_usb_writes = 0u;
+    g_dispatched = 0u;
+    const uint8_t sseq = send_cli(g_session, t_stat, "stat");
+    for (int i = 0; i < 4; i++) pass();
+    CHECK(g_dispatched == 1u && !strcmp(g_ran, "stat"));
+    CHECK(g_usb_writes_at_dispatch == 1u && strstr(g_usb_last, "[pi] stat") != NULL);
+    CHECK(result_is(answer(LINK_CLI, sseq), 0u, 0u, g_session, t_stat));
+
+    const uint8_t rseq = send_cli(g_session, t_stat, "stat");
+    for (int i = 0; i < 4; i++) pass();
+    CHECK(g_dispatched == 1u);
+    CHECK(result_is(answer(LINK_CLI, rseq), 0u, LINK_CLI_F_REPEAT, g_session, t_stat));
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
         TEST(cancel_in_ram_before_dispatch), TEST(cancel_still_landing),
         TEST(cancel_across_the_wrap), TEST(runs_without_abort),
         TEST(session_renewed_before_wrap),
+        TEST(v157_f1_busy_strobe_off_dispatches_before_usb_echo),
 #undef TEST
     };
     if (argc == 2) {

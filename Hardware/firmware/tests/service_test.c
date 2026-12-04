@@ -100,6 +100,7 @@ void power_fsm_step(void) {
     if (event && services == event_at_service) event();
 }
 void detect_service(void) {}
+void adc_engine_service(void) {}
 void shot_step(void) {}
 void panel_onboard_update(void) {}
 void panel_update(void) {}
@@ -408,6 +409,93 @@ static bool strobe_hook_every_pass(void) {
     return true;
 }
 
+// WP0.1: non-blocking superloop latency stats and histogram buckets.
+static bool loop_nonblocking_stats(void) {
+    reset_fixture();
+    pitrac_loop_reset();
+    const uint32_t dts[] = { 5u, 20u, 100u, 1000u, 10000u, 20000u };
+    pitrac_loop_mark(); // first mark establishes baseline, counts 0 intervals
+    pitrac_loop_stats_t s;
+    pitrac_loop_stats(&s);
+    CHECK(s.count == 0u && s.idle_count == 0u && !s.blocking_now);
+
+    uint64_t expected_sum = 0u;
+    for (size_t i = 0; i < sizeof(dts) / sizeof(dts[0]); i++) {
+        clock_us += dts[i];
+        expected_sum += dts[i];
+        pitrac_loop_mark();
+    }
+    pitrac_loop_stats(&s);
+    CHECK(s.count == 6u && s.idle_count == 6u);
+    CHECK(s.total_us == expected_sum && s.idle_total_us == expected_sum);
+    CHECK(s.max_us == 20000u && s.idle_max_us == 20000u);
+    CHECK(s.last_us == 20000u && !s.max_had_yield && !s.blocking_now);
+    for (size_t b = 0; b < PITRAC_LOOP_BUCKETS; b++) CHECK(s.buckets[b] == 1u);
+    return true;
+}
+
+static bool s_seen_blocking_now;
+static void check_blocking_inside_yield(void) {
+    pitrac_loop_stats_t s;
+    pitrac_loop_stats(&s);
+    if (s.blocking_now) s_seen_blocking_now = true;
+}
+
+// WP0.1: a blocking yield contaminates overall max (with max_had_yield=true),
+// NEVER idle_max_us or the non-blocking buckets.
+static bool loop_blocking_yield_separated(void) {
+    reset_fixture();
+    pitrac_loop_reset();
+    s_seen_blocking_now = false;
+    pitrac_loop_mark();
+    clock_us += 12u;
+    pitrac_loop_mark(); // non-blocking 12 us
+
+    event_at_service = 1u;
+    event = check_blocking_inside_yield;
+    CHECK(pitrac_yield_ms(20u) == YIELD_OK);
+    pitrac_loop_mark(); // yielding 20000 us
+
+    clock_us += 8u;
+    pitrac_loop_mark(); // non-blocking 8 us
+
+    pitrac_loop_stats_t s;
+    pitrac_loop_stats(&s);
+    CHECK(s_seen_blocking_now);
+    CHECK(!s.blocking_now);
+    CHECK(s.count == 3u && s.idle_count == 2u);
+    CHECK(s.idle_max_us == 12u && s.idle_total_us == 20u);
+    CHECK(s.max_us == 20000u && s.max_had_yield);
+    CHECK(s.buckets[1] == 2u);
+    CHECK(s.buckets[0] == 0u && s.buckets[2] == 0u && s.buckets[3] == 0u &&
+          s.buckets[4] == 0u && s.buckets[5] == 0u);
+    return true;
+}
+
+// WP0.1: reset clears all counters and treats the next mark as fresh baseline.
+static bool loop_reset_clears(void) {
+    reset_fixture();
+    pitrac_loop_reset();
+    pitrac_loop_mark();
+    clock_us += 500u;
+    pitrac_loop_mark();
+    pitrac_loop_reset();
+    pitrac_loop_stats_t s;
+    pitrac_loop_stats(&s);
+    CHECK(s.count == 0u && s.max_us == 0u && s.idle_max_us == 0u && s.buckets[3] == 0u);
+
+    clock_us += 99999u; // elapsed before first mark after reset must be ignored
+    pitrac_loop_mark();
+    pitrac_loop_stats(&s);
+    CHECK(s.count == 0u);
+
+    clock_us += 4u;
+    pitrac_loop_mark();
+    pitrac_loop_stats(&s);
+    CHECK(s.count == 1u && s.idle_max_us == 4u && s.buckets[0] == 1u);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(name) {#name, name}
@@ -415,7 +503,9 @@ int main(int argc, char **argv) {
         TEST(same_code_relatched), TEST(cleared_fault_is_not_abort), TEST(no_overshoot),
         TEST(watchdog_kicks), TEST(strobe_hook_every_pass), TEST(disarm_clears_mark),
         TEST(abort_source_yield_only), TEST(stoppable_ends_early), TEST(abort_taken_mark),
-        TEST(stoppable_zero_still_polls), TEST(console_crlf_is_one_enter)
+        TEST(stoppable_zero_still_polls), TEST(console_crlf_is_one_enter),
+        TEST(loop_nonblocking_stats), TEST(loop_blocking_yield_separated),
+        TEST(loop_reset_clears)
 #undef TEST
     };
     if (argc == 2) {

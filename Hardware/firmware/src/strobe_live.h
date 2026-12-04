@@ -136,6 +136,72 @@ typedef struct {
 // `fired` outside 1..STROBE_BURST_MAX_PULSES is treated as the maximum.
 void        strobe_live_measure(const uint16_t *s, size_t n, size_t pre_n, uint32_t fired,
                                 strobe_live_meas_t *m);
+
+// WP5 D3 watched-window measurement: identical to strobe_live_measure() when
+// `partial_window == false`. When `partial_window == true` (unwatched tail
+// pulses > 30 ms follow `fired_watched`), a run reaching sample `n - 1` is
+// tolerated as a boundary-straddling unwatched pulse ONLY if:
+//   - it begins at or after `pre_n` AND at or after `boundary_allowed_start_us`
+//     (sample offset from s[0]),
+//   - its width is <= min(boundary_max_width_us, STROBE_LIVE_MAX_ON_US), and
+//   - total runs <= fired_watched + 1.
+// Overcurrent (max_amps, max_held_a, over_2of3, max_peak_a), clamp width
+// (> STROBE_LIVE_MAX_ON_US), baseline, and early-start checks STILL apply over
+// ALL `n` samples with zero relaxation.
+void        strobe_live_measure_window(const uint16_t *s, size_t n, size_t pre_n,
+                                       uint32_t fired_watched,
+                                       bool partial_window,
+                                       uint32_t boundary_allowed_start_us,
+                                       uint32_t boundary_max_width_us,
+                                       strobe_live_meas_t *m);
+
+// D3 two-phase watched-window planner for variable-width profiles (pure C, no HW).
+// Partitions a validated live profile into:
+//   - Phase A (watched): EVERY pulse starting < STROBE_LIVE_WATCH_MAX_US (30 ms),
+//     loaded into PIO0 before FIRE.
+//   - Phase B (unwatched tail, optional): pulses starting >= 30 ms, NEVER loaded
+//     into PIO0 until Phase A freezes and passes STROBE_VERDICT_OK (F3).
+// For long bursts (n_watched < count), `freeze_rel_us` is at least
+// STROBE_LIVE_WATCH_MAX_US (30,000 us) -- covering dark intervals up to 30 ms
+// (F2) -- and at least `last_watched_end + STROBE_LIVE_POST_US` (so a pulse
+// starting < 30 ms that straddles 30 ms finishes completely inside Phase A!).
+// Rejects (returns false) any profile whose first unwatched tail pulse lacks
+// STROBE_LIVE_TAIL_MIN_SLACK_US (2,000 us) after `freeze_rel_us` (F3).
+typedef struct {
+    bool     full_burst;             // true iff all `count` pulses fit in Phase A
+    uint32_t n_watched;              // number of Phase A watched pulses (1..count)
+    uint32_t watch_end_us;           // F1: mandatory watched coverage end relative to FIRE (zero unsampled credit!)
+    uint32_t freeze_rel_us;          // target hardware ADC stop relative to FIRE (us)
+    uint32_t next_unwatched_rise_us; // relative to FIRE: rise of pulse n_watched (0 if full)
+} strobe_watch_plan_t;
+
+bool        strobe_live_watch_plan(const uint32_t *t_rise_us,
+                                   const uint32_t *width_us,
+                                   const uint32_t *gap_us,
+                                   uint32_t count,
+                                   uint32_t duration_us,
+                                   uint32_t max_watch_us,
+                                   strobe_watch_plan_t *out);
+
+// F7: Assign per-pulse measured peak current (mA) by matching each detected run
+// in `m` against each scheduled pulse's time window [sched_start - tol,
+// sched_end + tol] in wave coordinates (never by sequential detection order).
+// Unwatched tail slots [n_watched..total_count-1] receive STROBE_PEAK_MA_UNWATCHED
+// iff `tail_fired`, else 0.
+void        strobe_live_assign_pulse_peaks(const strobe_live_meas_t *m,
+                                           const uint32_t *t_rise_us,
+                                           const uint32_t *width_us,
+                                           uint32_t n_watched,
+                                           uint32_t total_count,
+                                           int64_t fire_offset_in_wave_us,
+                                           bool tail_fired,
+                                           uint16_t out_ma[STROBE_BURST_MAX_PULSES]);
+
+// Convert measured current in amps to milliamps, clamped to [0, 0xFFFE] so
+// 0xFFFF remains exclusively reserved for LINK_SHOT_PEAK_UNWATCHED.
+#define STROBE_PEAK_MA_UNWATCHED  0xFFFFu
+uint16_t    strobe_amps_to_ma_clamped(float amps);
+
 const char *strobe_verdict_text(strobe_verdict_t v);
 const char *strobe_shape_text(strobe_shape_t s);
 
@@ -212,6 +278,10 @@ void  strobe_budget_reset(strobe_budget_t *b);
 float strobe_budget_used_mc(const strobe_budget_t *b, uint32_t now_ms);
 bool  strobe_budget_admits(const strobe_budget_t *b, uint32_t now_ms, float mc);
 void  strobe_budget_book(strobe_budget_t *b, uint32_t now_ms, float mc);
+// F5: Conservatively advance the most recent booking's timestamp forward to
+// actual FIRE / burst-end time (never backwards, never refunds). Caller passes
+// a timestamp <= current now_ms() so unsigned window diffs never wrap.
+void  strobe_budget_extend_last(strobe_budget_t *b, uint32_t new_t_ms);
 
 // At least STROBE_LIVE_MIN_INTERVAL_MS since the last live firing. last_us == 0
 // means none yet. A clock that went backwards refuses.

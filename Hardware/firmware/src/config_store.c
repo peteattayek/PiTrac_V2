@@ -4,6 +4,7 @@
 #include "board.h"
 #include "beam.h"
 #include "detect.h"
+#include "shot.h"
 #include "power_fsm.h"
 #include "adc_engine.h"
 #include "telemetry.h"
@@ -13,6 +14,7 @@
 #include "hardware/flash.h"
 #include "hardware/sync.h"
 
+#include <math.h>
 #include <string.h>
 
 #define CFG_SLOT_SIZE     FLASH_SECTOR_SIZE                          // 4096
@@ -185,6 +187,7 @@ const char *cfg_save_blocked_reason(void) {
         return "power state is not STANDBY or BENCH_RUNNING";
     if (beam_enabled())    return "the beam is on";
     if (detect_armed())    return "the detector is armed";
+    if (shot_state() != SHOT_IDLE) return "a shot is armed or in progress";
     if (power_pi_maybe_present())
         return power_pi_present() ? "a Pi is present"
                                   : "a Pi's 3V3 is sensed (GPIO24), not yet classified";
@@ -202,6 +205,8 @@ const char *cfg_save_unblock_hint(void) {
                "down first), then 'cfg save'";
     if (beam_enabled())    return "send 'beam off', then 'cfg save'";
     if (detect_armed())    return "send 'detect disarm', then 'cfg save'";
+    if (shot_state() != SHOT_IDLE)
+        return "send 'shot disarm' (or wait for the shot to finish), then 'cfg save'";
     if (power_pi_maybe_present()) {
         if (power_pi_present())
             return "send 'off', wait until 'stat' shows STANDBY (the Pi is shut down "
@@ -221,6 +226,22 @@ const char *cfg_save_unblock_hint(void) {
 void cfg_apply_threshold(void) {
     if (s_cfg.threshold_level <= DAC_TOP)
         detect_threshold_set_level(s_cfg.threshold_level);
+}
+
+void cfg_apply_shot(void) {
+    shot_cfg_t sc;
+    shot_cfg_default(&sc);
+    if (isfinite(s_cfg.x_ref_mm) && s_cfg.x_ref_mm >= 1.0f && s_cfg.x_ref_mm <= 100.0f)
+        sc.x_ref_mm = s_cfg.x_ref_mm;
+    if (s_cfg.detect_shot_quiet_us >= 10u && s_cfg.detect_shot_quiet_us <= DETECT_SHOT_QUIET_US_MAX)
+        sc.quiet_us = s_cfg.detect_shot_quiet_us;
+    if (s_cfg.detect_shot_min_us >= 10u && s_cfg.detect_shot_min_us <= 5000u)
+        sc.min_transit_us = s_cfg.detect_shot_min_us;
+    if (s_cfg.shot_hand < STROBE_HAND__COUNT)
+        sc.hand = (strobe_hand_t)s_cfg.shot_hand;
+    if (s_cfg.shot_pattern_mode < STROBE_PAT__COUNT)
+        sc.pattern_mode = (strobe_pattern_mode_t)s_cfg.shot_pattern_mode;
+    shot_set_cfg(&sc);
 }
 
 typedef struct { uint32_t off; const uint8_t *src; } write_arg_t;

@@ -251,6 +251,7 @@ class FakeBoard:
         self.queue = []
         self.stall_after, self.stall_until, self.on_wait, self.waits = None, 0.0, None, 0
         self.staged_version = 0
+        self.shot_payload = None
         self.restart()
 
     def stall(self, after=0, until=float('inf')):
@@ -513,6 +514,14 @@ class FakeBoard:
                                               60000, 50000))
         if f.type == pl.HIST:
             return self.answer(f, b'\x00' + struct.pack('<16I', *range(16)))
+        if f.type == pl.SHOT_REPORT:
+            if self.proto < 5:
+                return self.answer(f, bytes([pl.E_LINK_UNKNOWN]))
+            if self.shot_payload is not None:
+                return self.answer(f, self.shot_payload)
+            empty = bytearray(pl.SHOT_HDR_BYTES)
+            empty[36] = 0xFF                             # STROBE_LUT_NO_BIN (matches link_proto.c)
+            return self.answer(f, bytes(empty))
         if f.type == pl.UPD_STATUS:                     # its real state (image 1.21)
             st = pl.STATES.index(self.upd)
             return self.answer(f, struct.pack('<BBBIIIBIIB', 0, st, 0, self.size if st else 0,
@@ -1882,27 +1891,56 @@ class Saying(Base):
         # The request itself, with a stand-in command: its exit, a failure's words, a
         # command that cannot run, and one that does not finish in time. (The module puts a
         # stand-in in at import: the suite must never shut down the machine it runs on.)
+        # V143-N1: Own and deterministically reap the dummy timeout child OUTSIDE the
+        # timing-sensitive production call (leaving production request_poweroff() untouched
+        # so real accepted shutdowns are never killed/delayed) and fail on any unexpected
+        # sys.unraisablehook exception or ResourceWarning through teardown.
         self.assertEqual(pl.POWEROFF, [sys.executable, '-c', 'pass'])
         with open(pl.__file__, encoding='utf-8') as f:
             self.assertIn("\nPOWEROFF = ['systemctl', 'poweroff']", f.read())   # the tool's own
         real, wait = pl.POWEROFF, pl.POWEROFF_WAIT_S
+        real_popen = pl.subprocess.Popen
+        real_hook = sys.unraisablehook
+        unraisable = []
+        sys.unraisablehook = lambda args: unraisable.append(args)
+        spawned = []
         try:
+            # 1. Success path
             pl.POWEROFF = [sys.executable, '-c', 'pass']
             self.assertIn('requested', pl.request_poweroff())
+            # 2. Command failure path
             pl.POWEROFF = [sys.executable, '-c', 'import sys; sys.stderr.write("Access denied"); '
                            'sys.exit(1)']
             self.assertIn('failed (exit 1): Access denied', pl.request_poweroff())
+            # 3. Missing executable path
             pl.POWEROFF = [os.path.join(HERE, 'no-such-systemctl')]
             self.assertIn('could not run', pl.request_poweroff())
+            # 4. Timeout path: verify production request_poweroff() returns without killing
+            #    the running process, then deterministically reap the dummy child in teardown.
+            def tracking_popen(*a, **kw):
+                proc = real_popen(*a, **kw)
+                spawned.append(proc)
+                return proc
+            pl.subprocess.Popen = tracking_popen
             pl.POWEROFF, pl.POWEROFF_WAIT_S = [sys.executable, '-c', 'import time; time.sleep(5)'], 0.2
-            with warnings.catch_warnings():
-                # The tool leaves a request that has not finished running (it is the
-                # shutdown), so Python warns that its process and pipe are still open.
-                warnings.simplefilter('ignore', ResourceWarning)
-                self.assertIn('had not finished after 0.2 s', pl.request_poweroff())
-                gc.collect()
+            self.assertIn('had not finished after 0.2 s', pl.request_poweroff())
+            self.assertEqual(len(spawned), 1)
+            self.assertIsNone(spawned[0].poll())  # production code did NOT kill it
         finally:
+            pl.subprocess.Popen = real_popen
             pl.POWEROFF, pl.POWEROFF_WAIT_S = real, wait
+            for proc in spawned:
+                try:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait(timeout=5)
+                finally:
+                    if proc.stderr is not None:
+                        proc.stderr.close()
+            spawned.clear()
+            gc.collect()
+            sys.unraisablehook = real_hook
+        self.assertEqual(unraisable, [], 'unexpected unraisable exception(s): %r' % (unraisable,))
 
     def test_v118_f1_shell(self):
         # The shell with a closed stdout: each command runs, and the loss is said for each.
@@ -3556,20 +3594,30 @@ class InStepWithTheFirmware(Base):
     def test_request_codes(self):
         text = self.source('link_proto.h')
         codes = dict(re.findall(r'LINK_([A-Z_]+)\s*=\s*(0x[0-9A-Fa-f]+)', text))
-        for name in ('PING', 'INFO', 'STATUS', 'HIST', 'UPD_BEGIN', 'UPD_DATA', 'UPD_END',
-                     'UPD_APPLY', 'UPD_ABORT', 'UPD_STATUS', 'CLI', 'CLI_OUT', 'CLI_ABORT',
-                     'CLI_BEGIN'):
+        for name in ('PING', 'INFO', 'STATUS', 'HIST', 'SHOT_REPORT', 'UPD_BEGIN', 'UPD_DATA',
+                     'UPD_END', 'UPD_APPLY', 'UPD_ABORT', 'UPD_STATUS', 'CLI', 'CLI_OUT',
+                     'CLI_ABORT', 'CLI_BEGIN'):
             self.assertEqual(int(codes[name], 16), getattr(pl, name))
         self.assertIn('LINK_DATA_MAX        251u', text)
         self.assertIn('LINK_PROTO_VERSION  %du' % pl.PROTO_VERSION, text)
-        self.assertEqual(pl.CLI_PROTO, pl.PROTO_VERSION)
+        self.assertEqual(pl.SHOT_PROTO, pl.PROTO_VERSION)
+        self.assertLessEqual(pl.CLI_PROTO, pl.PROTO_VERSION)
+        self.assertIn(pl.PROTO_VERSION, pl.UPDATE_PROTOS)
         defs = dict(re.findall(r'#define LINK_([A-Z_]+)\s+(0x[0-9A-Fa-f]+)u', text))
         for name, value in (('CLI_F_REPEAT', pl.F_REPEAT), ('CLI_F_STOP_ASKED', pl.F_STOP_ASKED),
                             ('CLI_F_STOPPED', pl.F_STOPPED), ('CLI_F_CANCELLED', pl.F_CANCELLED),
+                            ('SHOT_F_TEST', pl.SHOT_F_TEST), ('SHOT_F_SPEED_VALID', pl.SHOT_F_SPEED_VALID),
+                            ('SHOT_F_FALLBACK', pl.SHOT_F_FALLBACK), ('SHOT_F_LIVE', pl.SHOT_F_LIVE),
+                            ('SHOT_F_LATE', pl.SHOT_F_LATE),
+                            ('SHOT_PEAK_UNWATCHED', pl.SHOT_PEAK_UNWATCHED),
                             ('E_MISMATCH', pl.E_LINK_MISMATCH), ('E_STALE', pl.E_LINK_STALE),
                             ('E_SESSION', pl.E_LINK_SESSION), ('E_PI_RULE', pl.E_LINK_PI_RULE),
                             ('E_LENGTH', pl.E_LINK_LENGTH), ('E_UNKNOWN', pl.E_LINK_UNKNOWN)):
             self.assertEqual(int(defs[name], 16), value, name)
+        snums = dict(re.findall(r'#define LINK_SHOT_([A-Z_]+)\s+(\d+)u', text))
+        self.assertEqual(int(snums['HEADER_BYTES']), pl.SHOT_HDR_BYTES)
+        self.assertEqual(int(snums['PULSE_BYTES']), pl.SHOT_PULSE_BYTES)
+        self.assertEqual(int(snums['MAX_PULSES']), pl.SHOT_MAX_PULSES)
         cli = self.source('link_cli.h')
         nums = dict(re.findall(r'#define LINK_CLI_([A-Z_]+)\s+(\d+)u', cli))
         self.assertEqual(int(nums['LINE_MAX']), pl.CLI_LINE_MAX)
@@ -3579,6 +3627,134 @@ class InStepWithTheFirmware(Base):
         self.assertEqual(int(nums['OUT_HDR']), pl.OUT_HDR_BYTES)
         self.assertEqual((pl.RESULT_BYTES, pl.OUT_HDR_BYTES), (16, 12))
         self.assertLess(1.0, pl.CLI_QUIET_S)                  # several keepalives of slack
+
+
+class WP6ShotReport(unittest.TestCase):
+    """Protocol 5 LINK_SHOT_REPORT (0x05) decode and CLI formatting (image 1.30)."""
+
+    def _pack_shot(self, n_pulses=8, seq=7, lut_bin=40, pattern_mode=0, lut_flags=0):
+        hdr = struct.pack(
+            pl.SHOT_HDR, 0, seq, 123456,
+            pl.SHOT_F_SPEED_VALID | pl.SHOT_F_LATE,
+            1, 5, 1, pattern_mode, 0x0004,
+            980, 1025000, 2400, 105, 0, -12,
+            40125, lut_bin, lut_flags, 200, 150, n_pulses,
+        )
+        pulses = b''.join(struct.pack(pl.SHOT_PULSE, i * 1183, 10 + i, 0) for i in range(n_pulses))
+        return hdr + pulses
+
+    def test_empty_and_multipulse_decode(self):
+        clock = Clock()
+        board = FakeBoard(clock, proto=5, version=(1, 30))
+        link = pl.Link(board, clock=clock)
+        empty = link.shot_report()
+        self.assertEqual((empty['seq'], empty['pulses']), (0, []))
+        self.assertIsNone(empty['lut_bin'])
+
+        board.shot_payload = self._pack_shot(n_pulses=8, seq=7)
+        s = link.shot_report()
+        self.assertEqual(s['seq'], 7)
+        self.assertEqual((s['hand'], s['pattern_mode'], s['end_name']), ('LH', 'lut', 'FIRED'))
+        self.assertTrue(s['speed_valid'] and s['late'] and not s['live'] and not s['used_fallback'])
+        self.assertAlmostEqual(s['speed_mps'], 40.125, places=3)
+        self.assertEqual((s['lut_bin'], s['t_cam_ns'], s['first_delay_us']), (40, 200, 150))
+        self.assertEqual(len(s['pulses']), 8)
+        self.assertEqual(s['pulses'][3], {'t_rise_us': 3549, 'width_us': 13, 'peak_ma': 0})
+
+        board.shot_payload = self._pack_shot(n_pulses=16, seq=8)
+        s16 = link.shot_report()
+        self.assertEqual(len(s16['pulses']), 16)
+        self.assertEqual(len(board.shot_payload), 175)
+
+    def test_proto4_board_refused_and_bad_lengths_rejected(self):
+        clock = Clock()
+        b4 = FakeBoard(clock, proto=4, version=(1, 29))
+        with self.assertRaises(pl.LinkError) as cm:
+            pl.Link(b4, clock=clock).shot_report()
+        self.assertIn('protocol 5', str(cm.exception))
+
+        b5 = FakeBoard(clock, proto=5, version=(1, 30))
+        b5.shot_payload = b'\x00' * 10
+        with self.assertRaises(pl.LinkError):
+            pl.Link(b5, clock=clock).shot_report()
+        b5.shot_payload = self._pack_shot(n_pulses=4)[:-2]
+        with self.assertRaises(pl.LinkError):
+            pl.Link(b5, clock=clock).shot_report()
+
+    def test_cli_shot_last_text_and_json(self):
+        import json as _json
+        clock = Clock()
+        board = FakeBoard(clock, proto=5, version=(1, 30))
+        board.shot_payload = self._pack_shot(n_pulses=4, seq=9)
+        rc, out, err = main_in_process(['shot-last'], board, clock)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('#9 (detected, FIRED', out)
+        self.assertIn('40.125 m/s', out)
+        self.assertIn('4 (dry)', out)
+
+        rc, out, err = main_in_process(['shot-last', '--json'], board, clock)
+        self.assertEqual((rc, err), (0, ''))
+        obj = _json.loads(out)
+        self.assertEqual((obj['seq'], len(obj['pulses'])), (9, 4))
+
+        # V130-N2: 0xFF no-bin sentinel decodes to None (JSON null) and formats as 'bin none'.
+        board.shot_payload = self._pack_shot(n_pulses=4, seq=10, lut_bin=pl.SHOT_NO_LUT_BIN, pattern_mode=1)
+        rc, out, err = main_in_process(['shot-last'], board, clock)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('mode short, bin none,', out)
+        rc, out, err = main_in_process(['shot-last', '--json'], board, clock)
+        self.assertEqual((rc, err), (0, ''))
+        obj = _json.loads(out)
+        self.assertIsNone(obj['lut_bin'])
+
+        # V141-N1: Interval uncertainty fallback sets SHOT_F_UNCERTAIN (0x20) with lut_flags=0x00.
+        unc_flags = pl.SHOT_F_SPEED_VALID | pl.SHOT_F_FALLBACK | pl.SHOT_F_UNCERTAIN
+        hdr = struct.pack(pl.SHOT_HDR, 0, 11, 123456, unc_flags, 1, 5, 0, 0, 0,
+                          2000, 1132000, 2000, 100, 0, 0, 7500, pl.SHOT_NO_LUT_BIN, 0, 0, 0, 1)
+        board.shot_payload = hdr + struct.pack(pl.SHOT_PULSE, 0, 9, 0)
+        rc, out, err = main_in_process(['shot-last'], board, clock)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('flags 0x00, fb=True (uncertain)', out)
+        rc, out, err = main_in_process(['shot-last', '--json'], board, clock)
+        self.assertEqual((rc, err), (0, ''))
+        obj = _json.loads(out)
+        self.assertTrue(obj['used_fallback'] and obj['interval_uncertain'] and obj['lut_flags'] == 0)
+
+    def test_live_shot_report_watched_and_unwatched(self):
+        import json as _json
+        clock = Clock()
+        board = FakeBoard(clock, proto=5, version=(1, 47))
+        live_flags = pl.SHOT_F_SPEED_VALID | pl.SHOT_F_LIVE
+        # 6-pulse D3 putter burst: 2 watched (8920, 8980 mA) + 4 unwatched (0xFFFF).
+        hdr = struct.pack(pl.SHOT_HDR, 0, 12, 234567, live_flags, 1, 5, 0, 3, 0,
+                          12000, 12100000, 2200, 100, 0, 0, 3000, pl.SHOT_NO_LUT_BIN, 0, 220, 0, 6)
+        rises = (0, 5000, 35000, 65000, 95000, 145000)
+        peaks = (8920, 8980, pl.SHOT_PEAK_UNWATCHED, pl.SHOT_PEAK_UNWATCHED,
+                 pl.SHOT_PEAK_UNWATCHED, pl.SHOT_PEAK_UNWATCHED)
+        pulses = b''.join(struct.pack(pl.SHOT_PULSE, r, 9, ma) for r, ma in zip(rises, peaks))
+        board.shot_payload = hdr + pulses
+
+        link = pl.Link(board, clock=clock)
+        s = link.shot_report()
+        self.assertTrue(s['live'] and s['speed_valid'] and not s['used_fallback'])
+        self.assertEqual(len(s['pulses']), 6)
+        self.assertEqual(s['pulses'][0]['peak_ma'], 8920)
+        self.assertEqual(s['pulses'][1]['peak_ma'], 8980)
+        for i in range(2, 6):
+            self.assertEqual(s['pulses'][i]['peak_ma'], pl.SHOT_PEAK_UNWATCHED)
+
+        rc, out, err = main_in_process(['shot-last'], board, clock)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('6 (LIVE)', out)
+        self.assertIn('peak= 8920 mA', out)
+        self.assertIn('peak= 8980 mA', out)
+        self.assertIn('peak=unwatched (>30 ms)', out)
+
+        rc, out, err = main_in_process(['shot-last', '--json'], board, clock)
+        self.assertEqual((rc, err), (0, ''))
+        obj = _json.loads(out)
+        self.assertTrue(obj['live'])
+        self.assertEqual([p['peak_ma'] for p in obj['pulses']], list(peaks))
 
 
 if __name__ == '__main__':

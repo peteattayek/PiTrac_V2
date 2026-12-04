@@ -228,6 +228,7 @@ typedef struct {
     uint16_t quality;          // detect_quality_t bits
     uint8_t  condition;        // 0/1/2, tags a Phase 4 experimental condition
     uint8_t  _pad;
+    uint32_t max_frag_read_gap_us; // WP0.3 (V124-N1): max FIFO read-to-read gap, NOT physical LOW notch
 } detect_pass_t;
 
 // WHAT transit_us MEANS, AND WHEN TO TRUST IT.
@@ -254,9 +255,22 @@ typedef struct {
 // a second word so the gaps are measured rather than inferred. That is a real
 // option, deliberately not taken before any chatter has been observed.
 
-// Enable/disable the SM. Refuses to enable unless the +5V rail is up.
+// Enable/disable the SM. Refuses to enable unless the +5V rail is up. Refuses
+// BOTH enable and disable while shot mode currently owns PIO2 SM0 (V130-F4).
 bool     detect_arm(bool on);
 bool     detect_armed(void);
+
+// Exclusive PIO2 SM0 ownership for WP3 detected shots (detect_shot.h contract).
+// While active, detect_service() still polls adc_ring_poll_wrap() but NEVER
+// drains PIO2 SM0's RX FIFO. detect_arm_shot(false, ...) is owner-aware and
+// never tears down a bench-owned SM (V130-F4). detect_shot_step() follows the
+// exact drain (+ drain-time RXSTALL check) -> IRQ-masked(sm_pc, t_before_empty,
+// rx_empty, rxstall, now_us) -> poll order (V130-F5).
+struct detect_shot_fsm;
+struct detect_shot_event;
+bool     detect_arm_shot(bool on, struct detect_shot_fsm *fsm);
+bool     detect_shot_mode_active(void);
+bool     detect_shot_step(struct detect_shot_fsm *fsm, struct detect_shot_event *ev_out);
 
 // Drain the PIO FIFO and coalesce. Call from the superloop; cheap when idle.
 void     detect_service(void);
@@ -268,8 +282,9 @@ uint32_t detect_fragments(void);     // raw FIFO words READ since arm
 // we never read -- the latch does not count, so several lost words between two
 // polls still count once. Treat it as "loss happened", not as a word count.
 // Non-zero means the fragment counts are understated and the superloop is not
-// keeping up with the chatter. Polls and drains the hardware RXSTALL latch; the
-// `detect` status calls it and warns when it is non-zero.
+// keeping up with the chatter. In bench mode, polls and drains the hardware
+// RXSTALL latch; while shot mode owns PIO2 SM0, this is strictly observational
+// and NEVER clears W1C RXSTALL so detect_shot_step() observes it (V130-F4).
 uint32_t detect_dropped(void);
 bool     detect_last_pass(detect_pass_t *out);
 
@@ -377,6 +392,7 @@ bool detect_stats(uint8_t condition, detect_stats_t *out);
 
 typedef struct {
     bool     found;
+    bool     adc_err;          // V152-F5: true if any adc_ring_avg() read failed (no fake 0)
     float    flip_duty;        // first duty where the comparator went high
     float    flip_volts;       // threshold there, nominal
     uint16_t adc5_at_flip;     // raw ADC5 code at the flip
@@ -387,7 +403,9 @@ typedef struct {
 
 // Sweeps duty from `lo` to `hi` in `steps` increments. Blocking:
 // steps x DAC_SETTLE_MS, so 64 steps is ~1.3 s. Restores the previous threshold.
-void detect_threshold_sweep(threshold_sweep_t *out,
+// Returns false (with out->adc_err = true, out->found = false) if any ADC5
+// ring average fails (V152-F5: never reports a failed read as code 0 / 0.0000 V).
+bool detect_threshold_sweep(threshold_sweep_t *out,
                             float lo, float hi, uint16_t steps);
 
 #endif // PITRAC_DETECT_H

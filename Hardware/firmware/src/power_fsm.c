@@ -24,6 +24,7 @@ static bool     s_rail_checked;    // POWERING_ON: the one-shot under-load check
 static bool     s_pi_seen;         // BENCH_RUNNING: 3V3 high, debounce in progress
 static uint32_t s_t_pi_seen;
 static bool     s_clean_off;       // SHUTTING_DOWN saw the Pi down: FORCE_OFF is no power cut
+static bool     s_force_off_to_fault; // FORCE_OFF cut a latched PS_FAULT: stay in unlatched PS_FAULT
 
 static const char *const k_state_names[PS__COUNT] = {
     [PS_STANDBY]       = "STANDBY",
@@ -48,9 +49,11 @@ static void enter(pstate_t s) { s_ps = s; s_t_state = now_ms(); }
 
 static bool     s_btn_stable;      // true = pressed
 static bool     s_btn_last_raw;
+static bool     s_btn_debouncing;  // raw edge seen, including bounce back to the old stable level
 static uint32_t s_btn_last_change;
 static uint32_t s_btn_press_start;
 static bool     s_btn_long_fired;
+static bool     s_btn_ignore_until_release; // F2: suppress pre-stop press until debounced release
 
 static bool s_evt_short_press;
 static bool s_evt_long_press;
@@ -62,15 +65,26 @@ static void button_poll(void) {
     if (raw != s_btn_last_raw) {
         s_btn_last_raw = raw;
         s_btn_last_change = t;
+        s_btn_debouncing = true;
         return;
     }
-    if (t - s_btn_last_change < BUTTON_DEBOUNCE_MS) return;
+    if (s_btn_debouncing) {
+        if (t - s_btn_last_change < BUTTON_DEBOUNCE_MS) return;
+        s_btn_debouncing = false;
+    }
     if (raw == s_btn_stable) {
+        // Pre-stop press that never finished press-debounce has now been
+        // debounced-released; clear the inhibit so a new press works.
+        if (!s_btn_stable && s_btn_ignore_until_release) {
+            s_btn_ignore_until_release = false;
+        }
         // Held: fire the long-press once, without waiting for release.
         if (s_btn_stable && !s_btn_long_fired &&
             (t - s_btn_press_start) >= BUTTON_LONG_PRESS_MS) {
             s_btn_long_fired = true;
-            s_evt_long_press = true;
+            // A teardown already acted on a carried hold. Retire its 5 s
+            // deadline without replaying FORCE_OFF (or leaving unlatched FAULT).
+            if (!s_btn_ignore_until_release) s_evt_long_press = true;
         }
         return;
     }
@@ -81,9 +95,22 @@ static void button_poll(void) {
         s_btn_long_fired = false;
     } else {
         // Release. A short press only counts if the long press didn't already
-        // fire, otherwise a 6-second hold would emit both events.
-        if (!s_btn_long_fired) s_evt_short_press = true;
+        // fire and this press did not originate before a teardown.
+        if (s_btn_ignore_until_release) {
+            s_btn_ignore_until_release = false;
+        } else if (!s_btn_long_fired) {
+            s_evt_short_press = true;
+        }
     }
+}
+
+static void button_discard_pre_stop(void) {
+    // Re-sample through the debouncer: a high rebound during a bouncing make
+    // is not a confirmed release, even if the stable level is still high.
+    button_poll();
+    s_btn_ignore_until_release = s_btn_stable || s_btn_debouncing;
+    // A simultaneous software stop and long-press must not replay a second stop.
+    s_evt_short_press = s_evt_long_press = false;
 }
 
 static bool take_short_press(void) { bool e = s_evt_short_press; s_evt_short_press = false; return e; }
@@ -247,14 +274,17 @@ bool power_pi_is_down(void) {
 
 void power_fsm_init(void) {
     s_btn_last_raw = s_btn_stable = false;
+    s_btn_debouncing = false;
     s_btn_last_change = s_btn_press_start = now_ms();
     s_btn_long_fired = false;
+    s_btn_ignore_until_release = false;
     s_evt_short_press = s_evt_long_press = false;
     s_req_on = s_req_shutdown = s_req_force_off = s_req_fault_ack = false;
     s_pi_present = false;
     s_rail_checked = false;
     s_pi_seen = false;
     s_clean_off = false;
+    s_force_off_to_fault = false;
     watch_reset();
     v5_monitor_reset();
     enter(PS_STANDBY);
@@ -263,6 +293,9 @@ void power_fsm_init(void) {
 
 bool power_request_on(void) {
     if (s_ps != PS_STANDBY || s_req_shutdown || s_req_force_off) return false;
+    // Do not re-energize under an unfinished pre-stop press. Once released
+    // or matured, no stop from that gesture can arrive in the new cycle.
+    if (s_btn_ignore_until_release && !(s_btn_stable && s_btn_long_fired)) return false;
     s_req_on = true;
     return true;
 }
@@ -351,35 +384,46 @@ void power_fsm_step(void) {
     // The escape hatch works from anywhere.
     if (s_req_force_off || take_long_press()) {
         s_req_force_off = false;
+        s_force_off_to_fault = false;
         enter(PS_FORCE_OFF);
     }
 
-    // Supply monitor: active in every state where the latch is closed and the
-    // rail has had time to settle. Deliberately NOT in POWERING_ON, which does
-    // its own one-shot check against the lower V5_MIN_UNDER_LOAD floor once the
-    // 250 ms settle has elapsed.
+    // Supply monitor: active in every settled state where the latch is closed,
+    // including POWERING_ON once the 250 ms one-shot check has passed and
+    // latched PS_FAULT (e.g. FAULT_PI_BOOT_TIMEOUT powered debug). Never polls
+    // before the initial 250 ms settle or in an unlatched PS_FAULT.
+    bool monitor_supply = false;
     switch (s_ps) {
+        case PS_POWERING_ON:
+            monitor_supply = s_rail_checked;
+            break;
         case PS_PI_BOOTING:
         case PS_RUNNING:
         case PS_BENCH_RUNNING:
         case PS_SHUTTING_DOWN:
-            if (supply_lost()) {
-                // Cannot sustain the rail from USB, so an orderly Pi shutdown is
-                // not on the table -- it would take a holdoff of trying to run a Pi 5
-                // through a 1 A diode. Drop the latch now and make the reason
-                // legible instead of letting it brown out mysteriously.
-                fault_raise(s_v5_unreadable ? FAULT_SUPPLY_UNREADABLE : FAULT_SUPPLY_LOST);
-                enter(PS_FORCE_OFF);
-            }
+            monitor_supply = true;
+            break;
+        case PS_FAULT:
+            monitor_supply = latched();
             break;
         default:
             break;
+    }
+    if (monitor_supply && supply_lost()) {
+        // Cannot sustain the rail from USB, so an orderly Pi shutdown is
+        // not on the table -- it would take a holdoff of trying to run a Pi 5
+        // through a 1 A diode. Drop the latch now and make the reason
+        // legible instead of letting it brown out mysteriously.
+        fault_raise(s_v5_unreadable ? FAULT_SUPPLY_UNREADABLE : FAULT_SUPPLY_LOST);
+        s_force_off_to_fault = (s_ps == PS_FAULT);
+        enter(PS_FORCE_OFF);
     }
 
     switch (s_ps) {
 
     case PS_STANDBY: {
-        bool go = s_req_on || take_short_press();
+        bool short_p = take_short_press();
+        bool go = s_req_on || short_p;
         s_req_on = false;
         if (!go) break;
 
@@ -435,6 +479,7 @@ void power_fsm_step(void) {
                 break;
             }
             s_rail_checked = true;
+            v5_monitor_reset();
         }
 
         // Pi detection is a WINDOW, not a single sample. See PI_DETECT_WINDOW_MS
@@ -546,8 +591,10 @@ void power_fsm_step(void) {
     }
 
     case PS_FORCE_OFF:
-        // No command from the old power cycle may restart or stop the next one.
+        // No command or button press from the old power cycle may restart or
+        // stop the next one.
         s_req_on = s_req_shutdown = s_req_force_off = s_req_fault_ack = false;
+        button_discard_pre_stop();
 
         // A powered Pi losing its rail other than after a clean shutdown (8.6):
         // the escape hatch, a timeout, a supply fault, a fault acknowledged with
@@ -596,9 +643,14 @@ void power_fsm_step(void) {
         // nothing else ever puts the pin back.
         detect_hpf_safe_off();
         s_pi_present = false;
+        s_rail_checked = false;
         watch_reset();
-        // Drop back to standby. We stay alive on +3V3 the whole time.
-        enter(PS_STANDBY);
+        v5_monitor_reset();
+        // Drop back to standby (or stay in unlatched FAULT when cutting a
+        // latched PS_FAULT on supply loss, keeping the primary fault latched).
+        pstate_t next = s_force_off_to_fault ? PS_FAULT : PS_STANDBY;
+        s_force_off_to_fault = false;
+        enter(next);
         break;
 
     case PS_FAULT:
@@ -609,6 +661,7 @@ void power_fsm_step(void) {
         if (take_short_press() || s_req_shutdown || s_req_fault_ack) {
             s_req_shutdown = false;
             s_req_fault_ack = false;
+            s_force_off_to_fault = false;
             fault_clear();
             enter(PS_FORCE_OFF);
         }
@@ -618,6 +671,7 @@ void power_fsm_step(void) {
         // Defensive only -- no transition reaches here. Route through FORCE_OFF
         // rather than straight to STANDBY so it cannot become the one path that
         // skips the teardown (latch drop, GPIO33 low, J8.37 released).
+        s_force_off_to_fault = false;
         enter(PS_FORCE_OFF);
         break;
     }

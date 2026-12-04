@@ -43,13 +43,51 @@ typedef enum {
     CAM_START_FAULT,            // a fault is latched
     CAM_START_TRIGGER_HIGH,     // GPIO10 is already high ('gpio 10 0' first)
     CAM_START_STROBES_HIGH,     // a strobe input reads high BEFORE the trigger
+    CAM_START_DELAY_EXCEEDS_TIMEOUT, // V133-F4: requested first_delay_us > timeout_us or max
+    CAM_START_CAPTURE_EXPIRED,  // F1: pre-enable capture-budget gate vetoed launch inside IRQ bracket
 } cam_start_t;
+
+// F1: Optional pre-enable gate evaluated INSIDE camera_start_for_deadline()'s
+// IRQ-masked bracket immediately before pio_sm_set_enabled(CAM_PIO, ..., true).
+// Returning false aborts cleanly with CAM_START_CAPTURE_EXPIRED and SM disabled.
+typedef bool (*cam_pre_enable_fn_t)(void *ctx);
+
+// V133-F4: PIO enable-to-trigger-rise pipeline cycles (pull; mov; pull; set = 4 cycles)
+// plus conservative launch tolerance in nanoseconds (1000 ns integer-us timer tick
+// quantization + 200 ns PIO pipeline & 5-cycle loop rounding at >= 48 MHz).
+#define CAM_PIO_ENABLE_TO_TRIG_CYCLES  4u
+#define CAM_DEADLINE_TOL_NS            1200ULL
 
 const char *camera_start_text(cam_start_t s);
 
 // Start one handshake with plan `p` (cam_plan_make()). Returns at once: the
 // trigger is high and the state machine is polling when this returns OK.
 cam_start_t camera_start(const cam_plan_t *p);
+
+// V132-F4 + V133-F4 + V134-N2: Launch a camera handshake targeting an absolute
+// fire timestamp `target_fire_us` (in `time_us_64()` units; pass `has_deadline
+// = false` for immediate fire with `first_delay_us = 0` and `late = false`,
+// e.g. D4 fallback). Performs ALL slow setup (pin/rail checks, PIO reset,
+// pin/dir init, trigger mux) BEFORE computing the final delay `D`, then
+// computes `D`, loads `D/T/H`, and enables the PIO SM inside a single short
+// IRQ-masked critical section right at the PIO trigger-rise boundary.
+// After enable, evaluates a conservative launch / early-FIRE projection in ns:
+//   fire_max_ns = (t_after + 1) * 1000
+//               + ceil((CAM_PIO_ENABLE_TO_TRIG_CYCLES + cam_fire_early_cycles) * 1e9 / sys_hz)
+// against `target_fire_us * 1000 + CAM_DEADLINE_TOL_NS` (1200 ns), setting
+// `*out_late = true` if exceeded, if `t_before >= target_fire_us`, or on clock
+// rollback. This is a launch / early-FIRE projection (upper-bounding FIRE time
+// under prompt camera exposure acknowledgement), NOT a guarantee of prompt
+// exposure acknowledgement or actual firing by an unready or missing camera.
+cam_start_t camera_start_for_deadline(uint32_t timeout_us, uint32_t hold_us,
+                                      uint32_t sys_hz,
+                                      bool has_deadline, uint64_t target_fire_us,
+                                      cam_pre_enable_fn_t pre_enable_ok,
+                                      void *pre_enable_ctx,
+                                      cam_plan_err_t *out_plan_err,
+                                      uint32_t *out_actual_delay_us,
+                                      bool *out_late,
+                                      uint64_t *out_trig_us);
 
 // The trigger driven by hand (`gpio 10 <0|1>`; the 7a static loopback check).
 // LOW is always admitted: it stops any handshake and leaves GPIO10 SIO low
@@ -94,6 +132,15 @@ const char *camera_run_text(cam_run_state_t s);
 cam_run_state_t camera_poll(cam_run_t *out);
 
 bool camera_busy(void);
+
+// V133-F1: True if GPIO10 (D_Cam_Trigger) reads high or its SIO output latch is high
+// (e.g. manually asserted via `gpio 10 1`). Used by shot_arm() / shot_step().
+bool camera_trigger_is_high(void);
+
+// F6: Real-time hardware check (not just cached poll state): true iff the camera
+// handshake has already ended or a post-READY END word is already queued in the
+// camera PIO RX FIFO.
+bool camera_exposure_ended_now(void);
 
 // The most recent run (valid == false before the first).
 const cam_run_t *camera_last(void);

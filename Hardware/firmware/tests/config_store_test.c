@@ -7,12 +7,14 @@
 // host memory behind XIP_BASE (mocks/hardware/flash.h).
 #include "config_store.h"
 #include "board.h"
+#include "shot.h"
 #include "telemetry.h"
 #include "power_fsm.h"
 #include "pico/stdlib.h"
 #include "pico/flash.h"
 #include "hardware/flash.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,6 +71,9 @@ int flash_safe_execute(void (*func)(void *), void *param, uint32_t timeout_ms) {
 static pstate_t state;
 static uint32_t state_ms, clock_ms;
 static bool     beam_on, armed, pi_present, pi_sensed;
+static shot_state_t s_shot_state;
+static shot_cfg_t   s_shot_applied;
+static unsigned     s_shot_apply_calls;
 pstate_t power_fsm_state(void)        { return state; }
 uint32_t power_state_elapsed_ms(void) { return state_ms; }
 bool     power_pi_present(void)       { return pi_present; }
@@ -76,6 +81,17 @@ bool     power_pi_present(void)       { return pi_present; }
 bool     power_pi_maybe_present(void) { return pi_present || pi_sensed; }
 bool     beam_enabled(void)           { return beam_on; }
 bool     detect_armed(void)           { return armed; }
+shot_state_t shot_state(void)         { return s_shot_state; }
+void     shot_cfg_default(shot_cfg_t *out) {
+    memset(out, 0, sizeof *out);
+    out->x_ref_mm       = STROBE_EXIT_CENTER_MM;
+    out->quiet_us       = DETECT_SHOT_QUIET_US_DEFAULT;
+    out->min_transit_us = DETECT_SHOT_MIN_TRANSIT_US_DEFAULT;
+    out->hand           = STROBE_HAND_RH;
+    out->pattern_mode   = STROBE_PAT_LUT;
+    out->cam_timeout_us = SHOT_CAM_TIMEOUT_DEFAULT;
+}
+void     shot_set_cfg(const shot_cfg_t *c) { s_shot_applied = *c; s_shot_apply_calls++; }
 float    beam_duty(void)              { return 0.02f; }
 bool     beam_configure(uint32_t f, float d, int32_t p) { (void)f; (void)d; (void)p; return true; }
 // beam.c's range (board.h's BEAM_FREQ_*, 1-200 kHz), which cfg_apply_beam() uses from
@@ -115,6 +131,9 @@ static void reset_fixture(void) {
     state_ms = 0u;
     clock_ms = 1000u;
     beam_on = armed = pi_present = pi_sensed = false;
+    s_shot_state = SHOT_IDLE;
+    memset(&s_shot_applied, 0, sizeof s_shot_applied);
+    s_shot_apply_calls = 0u;
     thr_applied = -1;
     thr_calls = 0u;
 }
@@ -482,6 +501,71 @@ static bool overlap_refuses(void) {
     return true;
 }
 
+// WP4 (image 1.30): pre-1.30 zero-byte compatibility, WP4 save/reload, NaN and
+// out-of-range sanitization on restore, and shot_state != SHOT_IDLE save guard.
+static bool wp4_shot_cfg_persistence_and_guard(void) {
+    // 1. Pre-1.30 v1 record with all-zero WP4 bytes loads cleanly as defaults.
+    pitrac_cfg_t old;
+    cfg_defaults(&old);
+    old.seq = 9u;
+    old.adc5v_scale = 1.0688f;
+    old.crc32 = crc32_ref(&old, sizeof(old) - sizeof(uint32_t));
+    memcpy(s_flash, &old, sizeof(old));
+    boot();
+    CHECK(strcmp(cfg_source(), "slot A") == 0 && fabsf(cfg()->adc5v_scale - 1.0688f) < 1e-4f);
+    cfg_apply_shot();
+    CHECK(s_shot_apply_calls == 1u);
+    CHECK(fabsf(s_shot_applied.x_ref_mm - STROBE_EXIT_CENTER_MM) < 1e-4f);
+    CHECK(s_shot_applied.quiet_us == DETECT_SHOT_QUIET_US_DEFAULT);
+    CHECK(s_shot_applied.min_transit_us == DETECT_SHOT_MIN_TRANSIT_US_DEFAULT);
+    CHECK(s_shot_applied.hand == STROBE_HAND_RH && s_shot_applied.pattern_mode == STROBE_PAT_LUT);
+
+    // 2. Save & reload valid WP4 calibration and pattern selection.
+    cfg_mut()->x_ref_mm             = 28.5f;
+    cfg_mut()->detect_shot_quiet_us = 75u;
+    cfg_mut()->detect_shot_min_us   = 120u;
+    cfg_mut()->shot_hand            = (uint8_t)STROBE_HAND_LH;
+    cfg_mut()->shot_pattern_mode    = (uint8_t)STROBE_PAT_MIXED;
+    CHECK(cfg_save());
+    boot();
+    cfg_apply_shot();
+    CHECK(fabsf(s_shot_applied.x_ref_mm - 28.5f) < 1e-4f);
+    CHECK(s_shot_applied.quiet_us == 75u && s_shot_applied.min_transit_us == 120u);
+    CHECK(s_shot_applied.hand == STROBE_HAND_LH && s_shot_applied.pattern_mode == STROBE_PAT_MIXED);
+
+    // 3. Corrupt-but-CRC-valid NaN / out-of-range WP4 fields sanitize to defaults.
+    pitrac_cfg_t bad;
+    cfg_defaults(&bad);
+    bad.seq                  = 20u;
+    bad.x_ref_mm             = NAN;
+    bad.detect_shot_quiet_us = 9999u;
+    bad.detect_shot_min_us   = 3u;
+    bad.shot_hand            = 9u;
+    bad.shot_pattern_mode    = 99u;
+    bad.crc32 = crc32_ref(&bad, sizeof(bad) - sizeof(uint32_t));
+    memcpy(s_flash, &bad, sizeof(bad));
+    boot();
+    cfg_apply_shot();
+    CHECK(fabsf(s_shot_applied.x_ref_mm - STROBE_EXIT_CENTER_MM) < 1e-4f);
+    CHECK(s_shot_applied.quiet_us == DETECT_SHOT_QUIET_US_DEFAULT);
+    CHECK(s_shot_applied.min_transit_us == DETECT_SHOT_MIN_TRANSIT_US_DEFAULT);
+    CHECK(s_shot_applied.hand == STROBE_HAND_RH && s_shot_applied.pattern_mode == STROBE_PAT_LUT);
+
+    // 4. shot_state() != SHOT_IDLE blocks cfg_save() even with beam off & detect disarmed.
+    state = PS_BENCH_RUNNING;
+    beam_on = false;
+    armed = false;
+    s_shot_state = SHOT_CAM_WAIT;
+    CHECK(!cfg_save());
+    CHECK(strstr(cfg_save_blocked_reason(), "shot") != NULL);
+    CHECK(hint_has("'shot disarm'"));
+    s_shot_state = SHOT_ARMED;
+    CHECK(!cfg_save());
+    s_shot_state = SHOT_IDLE;
+    CHECK(cfg_save_blocked_reason() == NULL && cfg_save());
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(name) {#name, name}
@@ -492,7 +576,7 @@ int main(int argc, char **argv) {
         TEST(tele_retry_and_give_up), TEST(guard_blocks_writes), TEST(overlap_refuses),
         TEST(threshold_restored_at_boot), TEST(threshold_default_zero),
         TEST(threshold_out_of_range_ignored), TEST(unblock_hint_names_the_command),
-        TEST(sensed_pi_blocks_writes)
+        TEST(sensed_pi_blocks_writes), TEST(wp4_shot_cfg_persistence_and_guard)
 #undef TEST
     };
     if (argc == 2) {

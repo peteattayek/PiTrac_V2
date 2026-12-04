@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 PiTrac contributors
+// detect_shot.h -- WP2 fast trailing-edge reference and snapshot-based ADC5
+// refinement for the detected-shot path (SHOT_PATH_PLAN.md WP2).
+//
+// Pure C11: NO SDK headers and NO hardware access. Compiled identically into
+// ARM firmware and native MSVC /W4 /WX host tests.
+//
+// WHY SEPARATE FROM detect_service()
+//   detect_service() keeps the 2000 us bench coalescer for Phase 3/4 logging
+//   (`detect log`, `detect stats`). The detected-shot path cannot wait 2 ms
+//   after the ball exits the sheet: at 100 m/s a ball moves 200 mm in 2 ms.
+//   This module provides:
+//     1. detect_shot_fsm_t -- fast trailing-edge trigger using closed fall-time
+//        observation intervals [t_fall_min_us, t_fall_max_us] (V125-F2),
+//        cycle-accurate 1 MHz-sampled HIGH envelope bounds [W_min(n), W_max(n)]
+//        derived from src/detect.pio (V126-F1, V127-F3), multi-word chronological
+//        feasibility propagation (V126-F2), and PIO-domain continuous idle
+//        confirmation via detect.pio's `wait 1 pin 0` PC (V127-F2, V128-F1).
+//        For each consecutive FIFO word n with W_min(n) = n and W_max(n) = n + 2
+//        (exact equivalence to n + 1.5 us on integer microseconds):
+//          - L_min = max(0, a2 - W_max(n2) - f1) >= quiet_us : proven separated
+//          - L_max = b2 - W_min(n2) - e1         <  quiet_us : proven chatter
+//            (propagating feasible e2 = max(a2, e1 + W_min(n2)))
+//          - impossible chronology (b2 < e1 + W_min(n2)), inverted/regressing
+//            observer bounds, or uncertainty crossing quiet_us -> DSHOT_AMBIGUOUS
+//            (fail closed; never emit a shot).
+//        Qualification requires cumulative 1 MHz-sampled HIGH envelope
+//        (sum W_min) >= cfg.min_transit_us. That equals minimum physical HIGH
+//        duration for contiguous (notch-free) pulses, and is an explicit
+//        sampled-envelope criterion when sub-1 us LOW notches fall between
+//        1 MHz PIO samples (see hardware resolution bounds below).
+//     2. detect_shot_refine() -- 50 %-of-own-peak ADC5 refinement on an
+//        IMMUTABLE snapshot copied out of the ARMED ring before switching to
+//        BURST (ARCHITECTURE.md A9 & D2(A)), so speed refinement overlaps the
+//        200 us ADC0 baseline fill and pulse 0. Authoritative ball speed comes
+//        from ADC5 refinement, not from cmp_transit_us.
+
+#ifndef PITRAC_DETECT_SHOT_H
+#define PITRAC_DETECT_SHOT_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "detect.h"
+
+#define DETECT_SHOT_MIN_TRANSIT_US_DEFAULT  100u    // rejects sub-100 us glitches
+#define DETECT_SHOT_QUIET_US_DEFAULT         50u    // de-chatter window (retune from WP0.3)
+#define DETECT_SHOT_QUIET_US_MAX           2000u    // never slower than bench coalescer
+#define DETECT_SHOT_SNAP_MAX_SAMPLES       4096u    // per channel (ch5 + ch7 = 16 KB)
+
+// Cycle-accurate bounds and hardware resolution contract of detect_transit
+// (src/detect.pio @ 150 MHz / clkdiv 75 = 2 MHz SM clock, 1 MHz 2-cycle count
+// loop, 2-flop input synchroniser; V126-F1, V127-F2, V127-F3):
+//   - Guaranteed physical edge resolution:
+//       * LOW >= 1.01 us (151 sysclks, or 150 sysclks ideal) is guaranteed to
+//         be sampled LOW by `jmp pin` and terminate the active HIGH count.
+//         Sub-1.0 us LOW notches falling between consecutive 1 MHz samples stay
+//         inside a single sampled HIGH envelope (and are << quiet_us = 50 us).
+//       * LOW >= 3.02 us (453 sysclks; 5-cycle epilogue + wait 0 + 2-flop skew)
+//         is guaranteed to terminate word 1 and re-arm `wait 0 pin 0` so any
+//         subsequent HIGH (>= 1.01 us) is captured as a separate FIFO word.
+//   - 1 MHz-sampled HIGH envelope span S for raw FIFO word n:
+//       n us <= S < n + 1.5 us < n + 2 us
+//     (over integer microsecond timestamps and thresholds, k - 1.5 >= Q iff
+//     k - 2 >= Q identically, with zero rounding loss). Equals exact physical
+//     HIGH duration H for contiguous pulses without sub-1 us LOW notches; is
+//     NOT an unconditional lower bound on physical HIGH duty time when sub-1 us
+//     LOW notches fall between 1 MHz samples (V127-F3).
+//   - Delay from physical falling edge to RX FIFO push (`push noblock`):
+//       1.5 us + 2 sysclk <= t_push - t_fall < 2.5 us + 3 sysclk < 3 us.
+//     With floor()-truncated uint64_t timestamps from time_us_64():
+//       t_fall > t_empty_us - 3 us   and   t_fall < t_read_us.
+//   - PIO-domain continuous quiet confirmation (V127-F2, V128-F1):
+//       `detect_transit` (src/detect.pio) has 8 instructions and exactly one
+//       program counter where the SM has completed every prior pulse (`push
+//       noblock` at offset 7 and `wait 0 pin 0` at offset 0) and is idle waiting
+//       for a new rising edge: offset 1 (`wait 1 pin 0`, opcode 0x20a0).
+//       Any pulse that leaves offset 1 can only return to offset 1 by executing
+//       `push noblock` (writing the RX FIFO or setting RXSTALL). Therefore,
+//       observing `sm_pc == prog_offset + 1` with RX FIFO empty and RXSTALL
+//       clear checked AFTER reading `sm_pc` at `t_arm` and again at `now_us`
+//       with no drained word or overflow in between proves the SM stayed parked
+//       at `wait 1 pin 0` on EVERY 2 MHz SM clock tick across `[t_arm, now_us]`.
+//       CPU-visible sub-1 us LOW notches while the SM is still counting HIGH
+//       leave `sm_pc` in `{3, 5}` (active), so they never trigger quiet arming
+//       or premature emission. Adding DETECT_PIO_QUIET_MARGIN_US (2 us) covers
+//       time_us_64() floor() truncation (<= 1 us) and `wait 1 pin 0` sampling
+//       skew (<= 0.52 us) so proven PIO-domain silence strictly exceeds quiet_us.
+#define DETECT_PIO_WIDTH_MIN_EXTRA_US        0u
+#define DETECT_PIO_WIDTH_MAX_EXTRA_US        2u
+#define DETECT_PIO_PUSH_DELAY_MAX_US         3u
+#define DETECT_PIO_IDLE_PC_OFFSET            1u
+#define DETECT_PIO_QUIET_MARGIN_US           2u
+
+static inline bool detect_shot_pio_is_active(uint32_t sm_pc, uint32_t prog_offset) {
+    return sm_pc != (prog_offset + DETECT_PIO_IDLE_PC_OFFSET);
+}
+
+typedef enum {
+    DSHOT_IDLE = 0,
+    DSHOT_QUIET_WAIT,
+    DSHOT_AMBIGUOUS,
+} detect_shot_state_t;
+
+typedef enum {
+    DSHOT_FEED_NONE = 0,       // word accepted (new candidate or proven-chatter merge)
+    DSHOT_FEED_EMITTED,        // prior candidate proven separated and emitted via *closed_out
+    DSHOT_FEED_AMBIGUOUS,      // timing ambiguous or non-monotonic: failed closed, 0 shots
+} detect_shot_feed_t;
+
+typedef struct {
+    uint32_t min_transit_us;   // minimum cumulative 1 MHz-sampled HIGH envelope to accept
+    uint32_t quiet_us;         // required LOW quiet window after last falling edge
+} detect_shot_cfg_t;
+
+typedef struct detect_shot_event {
+    uint32_t seq;
+    uint64_t t_first_fall_min_us; // lower bound on first fragment's physical falling edge
+    uint64_t t_first_fall_max_us; // upper bound on first fragment's physical falling edge
+    uint64_t t_last_fall_min_us;  // lower bound on final fragment's physical falling edge
+    uint64_t t_last_fall_max_us;  // upper bound on final fragment's physical falling edge
+    uint64_t fall_uncertainty_us; // t_last_fall_max_us - t_last_fall_min_us
+    uint64_t t_ref_us;            // timestamp when quiet confirmation closed (event fired)
+    uint64_t age_us;              // t_ref_us - t_last_fall_max_us (min age; max = age_us + uncertainty)
+    uint32_t cmp_transit_us;      // cumulative 1 MHz-sampled HIGH envelope (sum of W_min(ticks))
+    uint32_t raw_ticks;           // cumulative raw PIO ticks
+    uint32_t max_low_upper_us;    // largest proven upper bound L_max on merged LOW gaps (< quiet_us)
+    uint16_t fragments;           // number of fragments merged in this pass
+} detect_shot_event_t;
+
+typedef struct detect_shot_fsm {
+    detect_shot_cfg_t   cfg;
+    detect_shot_state_t state;
+    uint32_t            seq;
+    uint32_t            glitches_rejected;
+    uint32_t            ambiguous_dropped;
+    uint64_t            t_first_fall_min_us;
+    uint64_t            t_first_fall_max_us;
+    uint64_t            t_last_fall_min_us; // propagated feasible lower bound e_m
+    uint64_t            t_last_fall_max_us; // feasible upper bound f_m
+    uint64_t            obs_last_min_us;    // raw observer t_fall_min_us (monotonicity)
+    uint64_t            obs_last_max_us;    // raw observer t_fall_max_us (monotonicity)
+    uint64_t            t_last_active_us;   // last poll time PIO SM was active (pc != offset+1)
+    uint64_t            t_quiet_arm_us;     // start of uninterrupted PIO-idle span (V128-F1)
+    uint32_t            cmp_transit_us;
+    uint32_t            raw_ticks;
+    uint32_t            max_low_upper_us;
+    uint16_t            fragments;
+    bool                quiet_armed;        // true once PIO observed idle at wait 1 pin 0
+} detect_shot_fsm_t;
+
+void detect_shot_cfg_default(detect_shot_cfg_t *cfg);
+void detect_shot_init(detect_shot_fsm_t *fsm, const detect_shot_cfg_t *cfg);
+void detect_shot_reset(detect_shot_fsm_t *fsm);
+
+// Return conservative 1 MHz-sampled HIGH envelope bounds [w_min_us, w_max_us]
+// for one raw word drained from detect_transit.pio (V126-F1, V127-F3). Equals
+// physical HIGH duration bounds for contiguous pulses without sub-1 us notches.
+void detect_shot_pio_width_bounds(uint32_t pio_ticks,
+                                  uint32_t *w_min_us,
+                                  uint32_t *w_max_us);
+
+// Convert FIFO observation timestamps into a conservative closed interval
+// [t_fall_min_us, t_fall_max_us] covering the physical falling edge (V126-F1).
+// `t_empty_us` must be sampled BEFORE observing RX FIFO empty; `t_read_us`
+// AFTER popping the word. Accounts for detect.pio's fall-to-push delay (< 3 us)
+// and floor() truncation of time_us_64(). Preserves inversion if
+// t_empty_us > t_read_us so detect_shot_feed_word() fails closed.
+void detect_shot_fall_bounds_from_fifo(uint64_t t_empty_us,
+                                       uint64_t t_read_us,
+                                       uint64_t *t_fall_min_us,
+                                       uint64_t *t_fall_max_us);
+
+// Feed one word drained from PIO2 SM0 (detect_transit.pio) whose physical
+// falling edge is known to lie in the closed interval
+// [t_fall_min_us, t_fall_max_us] (e.g. from detect_shot_fall_bounds_from_fifo()).
+//
+// V125-F2 + V126-F1 + V126-F2 interval classification against the active
+// propagated feasible fall interval [e1, f1]:
+//   - Inverted (a2 > b2) or regressing observer endpoints (a2 < obs_last_min
+//     or b2 < obs_last_max) -> DSHOT_AMBIGUOUS, returns DSHOT_FEED_AMBIGUOUS.
+//   - Chronologically impossible (b2 < e1 + W_min(n2)) -> DSHOT_AMBIGUOUS,
+//     returns DSHOT_FEED_AMBIGUOUS.
+//   - L_min = max(0, a2 - W_max(n2) - f1) >= cfg.quiet_us -> proven separated:
+//     finalizes prior candidate (emitting via *closed_out if proven cumulative
+//     HIGH >= cfg.min_transit_us, else glitches_rejected++), or clears
+//     DSHOT_AMBIGUOUS, then starts a fresh candidate for this word.
+//   - Active DSHOT_QUIET_WAIT and L_max = b2 - W_min(n2) - e1 < cfg.quiet_us
+//     -> proven chatter: merges into active pass and propagates feasible
+//     e2 = max(a2, e1 + W_min(n2)), returning DSHOT_FEED_NONE.
+//   - Otherwise (L_min < quiet_us <= L_max, or already DSHOT_AMBIGUOUS) ->
+//     enters/stays DSHOT_AMBIGUOUS, zeroes candidate accumulators, increments
+//     ambiguous_dropped, and returns DSHOT_FEED_AMBIGUOUS (never emits a shot).
+detect_shot_feed_t detect_shot_feed_word(detect_shot_fsm_t *fsm,
+                                         uint64_t t_fall_min_us,
+                                         uint64_t t_fall_max_us,
+                                         uint32_t pio_ticks,
+                                         detect_shot_event_t *closed_out);
+
+// Notify the FSM that PIO RXSTALL (hardware RX FIFO overflow) was observed at
+// `now_us`: one or more words were discarded, so any in-progress pass is
+// ambiguous and fails closed into DSHOT_AMBIGUOUS until quiet_us elapses.
+void detect_shot_note_overflow(detect_shot_fsm_t *fsm, uint64_t now_us);
+
+// Advance the quiet timer at `now_us` using PIO-domain activity evidence
+// (V127-F2, V128-F1). Caller contract:
+//   1. Drain all available PIO RX FIFO words via detect_shot_feed_word() and
+//      report any RXSTALL via detect_shot_note_overflow().
+//   2. Observe `(sm_pc, rx_empty, rxstall, now_us)` with `rx_empty` and
+//      `rxstall` checked AFTER reading `sm_pc` (on RP2354B Core 0, inside a
+//      short IRQ-masked bracket so no ISR separates `now_us` from `sm_pc`).
+//      If `!rx_empty` or `rxstall`, return to step 1 instead of calling poll.
+//   3. Pass `pio_active = detect_shot_pio_is_active(sm_pc, prog_offset)`
+//      (true whenever `sm_pc != prog_offset + 1`, i.e., SM is NOT parked at
+//      `wait 1 pin 0`). If the SM is disabled or restarted, call
+//      detect_shot_reset() or detect_shot_note_overflow().
+//
+// The pass NEVER closes while `pio_active` is true. The first `pio_active ==
+// false` observation at or after `max(t_last_fall_max_us, t_last_active_us)`
+// arms `t_quiet_arm_us = now_us` and returns false; a subsequent `pio_active ==
+// false` observation with `now_us >= t_quiet_arm_us + cfg.quiet_us +
+// DETECT_PIO_QUIET_MARGIN_US` (and no intervening word, overflow, or active SM
+// poll) proves uninterrupted PIO-domain silence > quiet_us and emits `*out`
+// (returning true once) for a qualifying DSHOT_QUIET_WAIT pass, or clears
+// DSHOT_AMBIGUOUS / short glitches back to DSHOT_IDLE (returning false).
+bool detect_shot_poll(detect_shot_fsm_t *fsm, uint64_t now_us, bool pio_active,
+                      detect_shot_event_t *out);
+
+// V131-F4: Bracket-bounded variant separating the lower bound on the SM PC
+// observation (`t_pc_min_us`, sampled BEFORE pio_sm_get_pc) from the upper
+// bound on bracket completion (`t_obs_max_us`, sampled AFTER rx_empty/rxstall).
+// Arming the quiet span and recording active SM observations use `t_obs_max_us`
+// (conservative upper bound); confirming elapsed quiet duration requires
+// `t_pc_min_us - t_quiet_arm_us >= quiet_us + DETECT_PIO_QUIET_MARGIN_US`
+// (conservative lower bound on separation between actual idle-PC observations).
+bool detect_shot_poll_bounded(detect_shot_fsm_t *fsm,
+                              uint64_t t_pc_min_us,
+                              uint64_t t_obs_max_us,
+                              bool pio_active,
+                              detect_shot_event_t *out);
+
+// ---------------------------------------------------------------------------
+// Snapshot-based ADC5 refinement (decoupled from live DMA ring; A9 / D2(A))
+// ---------------------------------------------------------------------------
+
+typedef struct {
+    const uint16_t *ch5;             // newest-first 12-bit detect samples
+    const uint16_t *ch7;             // optional newest-first 12-bit mic samples (may be NULL)
+    size_t          len;             // valid samples in ch5[]
+    size_t          mic_len;         // valid samples in ch7[]
+    uint32_t        rate_hz;         // effective per-channel sample rate (125k or 62.5k in 4-ch Option B)
+    uint8_t         decim;           // 1 (125 ksps) or 2 (62.5 ksps)
+    bool            lapped;          // true if DMA overtook tail or guard bracket >= 28 ms
+    bool            hw_err;          // true if FCS.OVER/UNDER, DMA bus error, stalled ring, or restart
+    bool            conv_err;        // true if any copied/averaged sample had bit 15 set
+    uint64_t        t_snap_us;       // conservative bracket timestamp when snapshot began
+    uint64_t        t_newest_min_us; // conservative lower bound on ch5[0] sample time (0 => use t_snap_us)
+    uint64_t        t_newest_max_us; // conservative upper bound on ch5[0] sample time (0 => use t_snap_us)
+} detect_shot_snap_t;
+
+typedef struct {
+    uint16_t quality;          // detect_quality_t bitmask (DQ_*)
+    uint32_t adc_transit_ns;   // 50 %-of-own-peak interpolated width (ns); 0 if invalid
+    uint32_t adc_transit_lo_ns;// inner crossing-bracket width at thr_hi (ns); <= adc_transit_ns
+    uint32_t adc_transit_hi_ns;// outer crossing-bracket width at thr_lo (ns); >= adc_transit_ns
+    uint16_t adc_peak;         // peak above baseline (codes)
+    uint16_t adc_baseline;     // pre-bump baseline (codes)
+    uint16_t adc_sat_samples;  // samples >= DETECT_SAT_CODE
+    int16_t  adc_asym_q8;      // (midpoint - peak) / span, Q8
+    float    speed_mps;        // path_mm / adc_transit_ns when speed_valid, else 0
+    float    speed_lo_mps;     // lower speed bound from adc_transit_hi_ns when speed_valid, else 0
+    float    speed_hi_mps;     // upper speed bound from adc_transit_lo_ns when speed_valid, else 0
+    bool     speed_valid;      // true only when path_mm > 0 and no disqualifying DQ_* flag
+} detect_shot_refined_t;
+
+// Compute how many raw ARMED-rate (125 ksps in 4-ch Option B) samples per
+// channel are needed to hold the bump plus its pre-bump baseline for a pass of
+// `cmp_transit_us` observed `age_us` after the falling edge.
+size_t detect_shot_needed_samples(uint32_t cmp_transit_us, uint16_t fragments,
+                                  uint64_t age_us, uint32_t raw_rate_hz);
+
+// Run 50 %-of-own-peak refinement on an immutable snapshot for a point age_us.
+// Always preserves DQ_CHATTER when fragments > 1, even on DQ_NO_ADC (V130-N2).
+uint16_t detect_shot_refine(const detect_shot_snap_t *snap,
+                            uint32_t cmp_transit_us,
+                            uint16_t fragments,
+                            uint64_t age_us,
+                            float path_mm,
+                            detect_shot_refined_t *out);
+
+// Run 50 %-of-own-peak refinement bound to the event's feasible fall interval
+// [ev->t_last_fall_min_us, ev->t_last_fall_max_us] at snapshot time
+// snap->t_snap_us (V130-F6). Accounts for both ev->fall_uncertainty_us and
+// elapsed offset (snap->t_snap_us - ev->t_ref_us). Rejects inconsistent clocks,
+// wide/ambiguous fall intervals (delayed drain), and falling crossings outside
+// the feasible interval so a decoy bump cannot certify a valid speed.
+uint16_t detect_shot_refine_event(const detect_shot_snap_t *snap,
+                                  const detect_shot_event_t *ev,
+                                  float path_mm,
+                                  detect_shot_refined_t *out);
+
+// V133-F6 + V139-N1 + V140-N1: Exact count of snap->ch5[] ADC sample reads
+// across all passes (baseline, poison/sat, excursion segmentation, edge
+// crossings, and flank flatness) of the most recent detect_shot_refine() or
+// detect_shot_refine_event() call on EVERY exit path (0 on null/hw_err/invalid-
+// timestamp exits, exact count including the poisoned read on bit-15 poison
+// exits, <= 6 * snap->len worst case on completed scans; O(1) stack).
+uint32_t detect_shot_last_scan_ops(void);
+
+#endif // PITRAC_DETECT_SHOT_H

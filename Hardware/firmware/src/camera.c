@@ -13,6 +13,7 @@
 #include "hardware/clocks.h"
 #include "hardware/gpio.h"
 #include "hardware/pio.h"
+#include "hardware/sync.h"
 #include "pico/stdlib.h"
 
 #include <string.h>
@@ -83,6 +84,8 @@ const char *camera_start_text(cam_start_t s) {
         case CAM_START_FAULT:        return "a fault is latched ('fault' to read it, 'fault clear' to clear it)";
         case CAM_START_TRIGGER_HIGH: return "D_Cam_Trigger (GPIO10) is already high -- 'gpio 10 0' first";
         case CAM_START_STROBES_HIGH: return "a Cam_Strobe input (GPIO8/9) reads HIGH before the trigger: a camera already exposing, or a wiring fault -- the handshake would complete at once";
+        case CAM_START_DELAY_EXCEEDS_TIMEOUT: return "requested first_delay_us exceeds cam_timeout_us or CAM_FIRST_DELAY_MAX_US";
+        case CAM_START_CAPTURE_EXPIRED: return "live ADC0 capture window expired before camera SM enable";
     }
     return "?";
 }
@@ -139,6 +142,150 @@ cam_start_t camera_start(const cam_plan_t *p) {
     s_run.t_start_us = time_us_64();
     s_deadline_us    = s_run.t_start_us + end_by_us(p);
     pio_sm_set_enabled(CAM_PIO, CAM_SM, true);    // pull, pull, trigger high
+    return CAM_START_OK;
+}
+
+cam_start_t camera_start_for_deadline(uint32_t timeout_us, uint32_t hold_us,
+                                      uint32_t sys_hz,
+                                      bool has_deadline, uint64_t target_fire_us,
+                                      cam_pre_enable_fn_t pre_enable_ok,
+                                      void *pre_enable_ctx,
+                                      cam_plan_err_t *out_plan_err,
+                                      uint32_t *out_actual_delay_us,
+                                      bool *out_late,
+                                      uint64_t *out_trig_us) {
+    if (out_plan_err)        *out_plan_err        = CAM_PLAN_OK;
+    if (out_actual_delay_us) *out_actual_delay_us = 0u;
+    if (out_late)            *out_late            = false;
+    if (out_trig_us)         *out_trig_us         = 0u;
+
+    if (!s_inited) return CAM_START_NOT_INIT;
+    if (s_active)  return CAM_START_BUSY;
+    if (!power_rails_ready()) return CAM_START_RAIL;
+    if (fault_current() != FAULT_NONE) return CAM_START_FAULT;
+    if (gpio_get(PIN_CAM_TRIGGER) || gpio_get_out_level(PIN_CAM_TRIGGER)) return CAM_START_TRIGGER_HIGH;
+    if (gpio_get(PIN_CAM_STROBE_0) || gpio_get(PIN_CAM_STROBE_1)) return CAM_START_STROBES_HIGH;
+
+    // Validate static timeout/hold/clock before touching hardware.
+    {
+        cam_req_t probe_req = {
+            .first_delay_us = 0u,
+            .timeout_us     = timeout_us,
+            .hold_us        = hold_us,
+        };
+        cam_plan_t probe_plan;
+        const cam_plan_err_t perr = cam_plan_make(&probe_req, sys_hz, &probe_plan);
+        if (perr != CAM_PLAN_OK) {
+            if (out_plan_err) *out_plan_err = perr;
+            return CAM_START_NOT_INIT;
+        }
+    }
+
+    // Perform ALL slow setup BEFORE entering the IRQ-masked launch bracket so
+    // setup time and any preemption beforehand are subtracted from the deadline.
+    engine_reset();
+    const uint32_t trig = 1u << PIN_CAM_TRIGGER;
+    pio_sm_set_pins_with_mask(CAM_PIO, CAM_SM, 0u, trig);
+    pio_sm_set_pindirs_with_mask(CAM_PIO, CAM_SM, trig, trig);
+
+    memset(&s_run, 0, sizeof s_run);
+    s_run.valid = true;
+    s_run.state = CAM_RUN_WAITING;
+
+    // Hand the pad to PIO while SM is still disabled and its latch is 0.
+    pio_gpio_init(CAM_PIO, PIN_CAM_TRIGGER);
+
+    // Short IRQ-masked critical section right at the PIO trigger-rise boundary.
+    const uint32_t irq = save_and_disable_interrupts();
+    const uint64_t t_before = time_us_64();
+    uint32_t delay_us = 0u;
+    bool late = false;
+    if (has_deadline) {
+        if (t_before >= target_fire_us) {
+            delay_us = 0u;
+            late = true;
+        } else {
+            const uint64_t rem = target_fire_us - t_before;
+            uint64_t max_d = (uint64_t)timeout_us;
+            if (max_d > (uint64_t)CAM_FIRST_DELAY_MAX_US) max_d = (uint64_t)CAM_FIRST_DELAY_MAX_US;
+            // V133-F4: Refuse an unrepresentable / clipped first_delay_us cleanly
+            // instead of silently shortening the schedule and reporting FIRED/on-time.
+            if (rem > max_d) {
+                restore_interrupts(irq);
+                engine_reset();
+                s_run.valid = false;
+                s_run.state = CAM_RUN_NONE;
+                if (out_plan_err) {
+                    *out_plan_err = (rem > (uint64_t)CAM_FIRST_DELAY_MAX_US)
+                                  ? CAM_PLAN_FIRST_DELAY : CAM_PLAN_TIMEOUT;
+                }
+                return CAM_START_DELAY_EXCEEDS_TIMEOUT;
+            }
+            delay_us = (uint32_t)rem;
+        }
+    }
+
+    cam_req_t req = {
+        .first_delay_us = delay_us,
+        .timeout_us     = timeout_us,
+        .hold_us        = hold_us,
+    };
+    cam_plan_t plan;
+    const cam_plan_err_t perr = cam_plan_make(&req, sys_hz, &plan);
+    if (perr != CAM_PLAN_OK) {
+        restore_interrupts(irq);
+        engine_reset();
+        s_run.valid = false;
+        s_run.state = CAM_RUN_NONE;
+        if (out_plan_err) *out_plan_err = perr;
+        return CAM_START_NOT_INIT;
+    }
+
+    pio_sm_put(CAM_PIO, CAM_SM, plan.d);
+    pio_sm_put(CAM_PIO, CAM_SM, plan.t);
+    pio_sm_put(CAM_PIO, CAM_SM, plan.h);
+    s_run.plan = plan;
+    // F1: Final capture-budget gate INSIDE the IRQ-masked bracket immediately
+    // before enabling CAM_PIO SM so an expired/stopped ADC capture NEVER
+    // enables the camera SM or issues an unmonitored live FIRE!
+    if (pre_enable_ok && !pre_enable_ok(pre_enable_ctx)) {
+        restore_interrupts(irq);
+        engine_reset();
+        s_run.valid = false;
+        s_run.state = CAM_RUN_NONE;
+        return CAM_START_CAPTURE_EXPIRED;
+    }
+    s_active   = true;
+    pio_sm_set_enabled(CAM_PIO, CAM_SM, true);    // pull, mov, pull, set pins 1 (4 cycles)
+    const uint64_t t_after = time_us_64();
+    restore_interrupts(irq);
+
+    s_run.t_start_us = t_after;
+    s_deadline_us    = t_after + end_by_us(&plan);
+
+    // V133-F4 + V135-N2: Conservative sub-tick + PIO pipeline launch / early-FIRE
+    // projection check in ns. Real wall time at SM enable is strictly < (t_after + 1) * 1000 ns.
+    // Adding the 4-cycle enable-to-set pipeline plus encoded early-FIRE cycles
+    // gives a launch / early-FIRE projection (upper-bounding FIRE time under
+    // prompt camera exposure acknowledgement, NOT a guarantee of prompt exposure
+    // acknowledgement or actual firing by an unready or missing camera). Any real
+    // sub-tick launch consistent with (t_before, t_after) projects <= target +
+    // CAM_DEADLINE_TOL_NS whenever late == false.
+    if (has_deadline && !late) {
+        const uint64_t total_cycles = (uint64_t)CAM_PIO_ENABLE_TO_TRIG_CYCLES
+                                    + (uint64_t)cam_fire_early_cycles(&plan);
+        const uint64_t encoded_fire_ns = (total_cycles * 1000000000ULL + (uint64_t)sys_hz - 1ULL)
+                                       / (uint64_t)sys_hz;
+        const uint64_t fire_max_ns = (t_after + 1ULL) * 1000ULL + encoded_fire_ns;
+        const uint64_t target_ns   = target_fire_us * 1000ULL;
+        if (t_after < t_before || fire_max_ns > (target_ns + CAM_DEADLINE_TOL_NS)) {
+            late = true;
+        }
+    }
+
+    if (out_actual_delay_us) *out_actual_delay_us = delay_us;
+    if (out_late)            *out_late            = late;
+    if (out_trig_us)         *out_trig_us         = t_after;
     return CAM_START_OK;
 }
 
@@ -200,6 +347,23 @@ cam_run_state_t camera_poll(cam_run_t *out) {
 }
 
 bool camera_busy(void) { return s_active; }
+
+bool camera_trigger_is_high(void) {
+    return gpio_get(PIN_CAM_TRIGGER) || gpio_get_out_level(PIN_CAM_TRIGGER);
+}
+
+bool camera_exposure_ended_now(void) {
+    if (!s_active) return true;
+    if (s_run.state == CAM_RUN_DONE || s_run.state == CAM_RUN_TIMEOUT ||
+        s_run.state == CAM_RUN_ABORTED || s_run.state == CAM_RUN_BAD_WORD ||
+        s_run.state == CAM_RUN_NO_REPORT) {
+        return true;
+    }
+    // Live hardware RX FIFO check: if READY was already consumed (words >= 1)
+    // and the END word is already queued in CAM_PIO RX FIFO, exposure has ended!
+    if (s_run.words >= 1u && !pio_sm_is_rx_fifo_empty(CAM_PIO, CAM_SM)) return true;
+    return false;
+}
 
 const cam_run_t *camera_last(void) { return &s_run; }
 

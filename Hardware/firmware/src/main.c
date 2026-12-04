@@ -127,6 +127,8 @@ int main(void) {
     // The saved comparator threshold, likewise after detect_init(), which starts
     // the DAC at level 0. Image 1.6 on; before it a saved threshold was lost.
     cfg_apply_threshold();
+    // WP4 detected-shot calibration & pattern selection, after shot_init() (1.30 on).
+    cfg_apply_shot();
 
     // Give the USB host a moment to enumerate before the CLI banner, otherwise
     // the first thing you see after a reflash is a truncated help text.
@@ -191,6 +193,7 @@ int main(void) {
     // than the superloop does, because there is only one definition of it. See
     // service.h for what used to happen instead.
     for (;;) {
+        pitrac_loop_mark();
         pitrac_service();
         cli_service();     // NOT in pitrac_service() -- it would re-enter dispatch
         // The Pi's requests, here for the same reason: one can start an update

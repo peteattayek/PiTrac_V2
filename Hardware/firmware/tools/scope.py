@@ -226,6 +226,10 @@ def _checked_header(line, req):
     return header
 
 
+def _fmt_timeout(timeout):
+    return ("%.0f s" % timeout) if (timeout >= 1.0 and abs(timeout - round(timeout)) < 1e-6) else ("%g s" % timeout)
+
+
 def read_block_on(ser, req, timeout=60.0):
     """Send one Request and return its `# capture` ... `# end` CSV block as
     (header, columns, rows): ONLY a whole record OF THIS REQUEST, or CaptureRejected.
@@ -356,14 +360,15 @@ def read_block_on(ser, req, timeout=60.0):
 
     got = len(rows) * nch
     cut = f" (and a line cut short: {piece[:40]!r})" if piece else ""
+    t_str = _fmt_timeout(timeout)
     if header is not None:
-        raise CaptureRejected("no end line: %d of %d samples before the %.0f s timeout%s"
-                              % (got, want, timeout, cut))
+        raise CaptureRejected("no end line: %d of %d samples before the %s timeout%s"
+                              % (got, want, t_str, cut))
     if not ours:
-        raise CaptureRejected("no echo of this command before the %.0f s timeout%s%s" % (
-            timeout, cut, ("; %d record(s) from before it passed over" % others) if others else ""))
-    raise CaptureRejected("no `# capture` block after this command before the %.0f s timeout%s"
-                          % (timeout, cut))
+        raise CaptureRejected("no echo of this command before the %s timeout%s%s" % (
+            t_str, cut, ("; %d record(s) from before it passed over" % others) if others else ""))
+    raise CaptureRejected("no `# capture` block after this command before the %s timeout%s"
+                          % (t_str, cut))
 
 
 def out_path(name):

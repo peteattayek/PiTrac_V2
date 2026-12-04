@@ -2,6 +2,7 @@
 // Copyright (C) 2026 PiTrac contributors
 #include "service.h"
 #include "board.h"
+#include "adc_engine.h"
 #include "power_fsm.h"
 #include "safe_state.h"   // fault_generation()
 #include "detect.h"
@@ -13,6 +14,8 @@
 #include "hardware/watchdog.h"
 #include "hardware/structs/watchdog.h"
 
+#include <string.h>
+
 // Slice length for pitrac_yield_ms(). Everything downstream is debounced in
 // hundreds of milliseconds (V5 monitor 500 ms, button 5 s for the long press),
 // so 5 ms is far finer than anything needs while still costing nothing.
@@ -23,6 +26,14 @@
 
 static volatile bool s_abort;
 static bool s_abort_taken;
+
+// WP0.1 superloop period profiler. Read-only instrumentation; changes no timing
+// or control behaviour.
+static pitrac_loop_stats_t s_loop;
+static absolute_time_t     s_loop_prev;
+static bool                s_loop_have_prev;
+static uint32_t            s_yield_depth;
+static bool                s_yield_since_mark;
 
 // Faults are LATCHED until acknowledged, so "a fault exists" is the wrong test
 // -- it would make every command refuse instantly while the board sat in
@@ -77,6 +88,7 @@ yield_t pitrac_service(void) {
     if (s_wdog_on) watchdog_update();
 
     power_fsm_step();
+    adc_engine_service();    // F5: finish any pending non-blocking ADC stop -> IDLE recovery
     detect_service();        // drain the PIO transit FIFO and coalesce chatter
     shot_step();             // firing sequencer; does nothing until armed
     strobe_live_service();   // live strobe mode: hold conditions, idle timeout
@@ -140,6 +152,8 @@ static void poll_abort_key(void) {
 }
 
 yield_t pitrac_yield_ms(uint32_t ms) {
+    s_yield_depth++;
+    s_yield_since_mark = true;
     absolute_time_t end = make_timeout_time_ms(ms);
     poll_abort_key();
     yield_t r = pitrac_service();
@@ -160,6 +174,7 @@ yield_t pitrac_yield_ms(uint32_t ms) {
         yield_t s = pitrac_service();
         if (s != YIELD_OK) r = s;
     }
+    if (s_yield_depth > 0u) s_yield_depth--;
     return r;
 }
 
@@ -194,4 +209,55 @@ void pitrac_abort_clear(void) {
     s_abort = false;
     s_abort_taken = false;
     s_fault_gen_at_entry = fault_generation();
+}
+
+void pitrac_loop_mark(void) {
+    const absolute_time_t now = get_absolute_time();
+    if (!s_loop_have_prev) {
+        s_loop_prev = now;
+        s_loop_have_prev = true;
+        s_yield_since_mark = false;
+        return;
+    }
+    const int64_t dt_signed = absolute_time_diff_us(s_loop_prev, now);
+    s_loop_prev = now;
+
+    const uint64_t dt = (dt_signed > 0) ? (uint64_t)dt_signed : 0u;
+    const uint32_t dt32 = (dt > UINT32_MAX) ? UINT32_MAX : (uint32_t)dt;
+    const bool had_yield = s_yield_since_mark || (s_yield_depth > 0u);
+    s_yield_since_mark = false;
+
+    s_loop.count++;
+    s_loop.total_us += dt;
+    s_loop.last_us = dt32;
+    if (s_loop.count == 1u || dt32 > s_loop.max_us) {
+        s_loop.max_us = dt32;
+        s_loop.max_had_yield = had_yield;
+    }
+    if (!had_yield) {
+        s_loop.idle_count++;
+        s_loop.idle_total_us += dt;
+        if (s_loop.idle_count == 1u || dt32 > s_loop.idle_max_us) {
+            s_loop.idle_max_us = dt32;
+        }
+        size_t b = 5u;
+        if      (dt32 <= 5u)     b = 0u;
+        else if (dt32 <= 20u)    b = 1u;
+        else if (dt32 <= 100u)   b = 2u;
+        else if (dt32 <= 1000u)  b = 3u;
+        else if (dt32 <= 10000u) b = 4u;
+        if (s_loop.buckets[b] < UINT32_MAX) s_loop.buckets[b]++;
+    }
+}
+
+void pitrac_loop_stats(pitrac_loop_stats_t *out) {
+    if (!out) return;
+    *out = s_loop;
+    out->blocking_now = (s_yield_depth > 0u);
+}
+
+void pitrac_loop_reset(void) {
+    memset(&s_loop, 0, sizeof s_loop);
+    s_loop_have_prev = false;
+    s_yield_since_mark = false;
 }

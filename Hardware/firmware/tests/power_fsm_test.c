@@ -24,6 +24,7 @@ static adc_5vin_status_t supply_status;
 static bool beam_on;
 static fault_t fault;
 static unsigned latch_rises;
+static unsigned adc_5vin_reads;
 static unsigned strobe_offs;
 static unsigned camera_offs;
 static pi_line_t line_mode;        // J8.37, as the FSM last set it
@@ -96,6 +97,7 @@ void gpio_put(unsigned pin, bool value) {
 // The FSM decides on the STATUS (review round 5): a stale or unavailable value
 // is never a reading. supply_v is what *volts carries either way.
 adc_5vin_status_t adc_5vin_read(float *volts) {
+    adc_5vin_reads++;
     if (volts) *volts = supply_v;
     return supply_status;
 }
@@ -179,6 +181,7 @@ static void reset_fixture(void) {
     beam_on = false;
     fault = FAULT_NONE;
     latch_rises = 0;
+    adc_5vin_reads = 0;
     strobe_offs = 0;
     camera_offs = 0;
     telemetry_test_power_on();
@@ -1278,6 +1281,443 @@ static bool maybe_present_late_pi(void) {
     return true;
 }
 
+// v1.65 F2: An emergency stop / teardown MUST discard pre-stop button intent:
+// both an already-queued or in-debounce short release AND a button still held
+// across teardown (even 400+ ms later). After release + debounce, a genuinely
+// new press/release powers on normally, and the 5 s long-press escape stays intact.
+static bool forceoff_discards_pre_stop_button(void) {
+    // (a) Already-queued short press (e.g., pressed/released during POWERING_ON)
+    //     is discarded by emergency stop.
+    power_request_on();
+    step(0);
+    CHECK(power_fsm_state() == PS_POWERING_ON && pins[PIN_LATCH_CONTROL]);
+    short_press(); // queues s_evt_short_press while POWERING_ON does not consume it
+    power_request_force_off();
+    step(1);
+    CHECK(stays_off());
+    // Genuinely new press/release powers ON cleanly afterwards.
+    short_press();
+    CHECK(power_fsm_state() == PS_POWERING_ON && pins[PIN_LATCH_CONTROL]);
+
+    // (b) Release completing on the exact forceoff step is discarded.
+    reset_fixture();
+    CHECK(start_pi());
+    pins[PIN_PWR_TOGGLE] = false;
+    step(1);
+    step(BUTTON_DEBOUNCE_MS);
+    pins[PIN_PWR_TOGGLE] = true;
+    step(1);
+    step(BUTTON_DEBOUNCE_MS - 1u);
+    power_request_force_off();
+    step(1); // release debounce finishes on this step, same step as FORCE_OFF
+    CHECK(stays_off());
+    short_press();
+    CHECK(power_fsm_state() == PS_POWERING_ON && pins[PIN_LATCH_CONTROL]);
+
+    // (c) Pre-stop button release still in debounce across emergency stop MUST
+    //     NOT re-energize the board when debounce expires in PS_STANDBY.
+    reset_fixture();
+    CHECK(start_pi());
+    pins[PIN_PWR_TOGGLE] = false;
+    step(1);
+    step(BUTTON_DEBOUNCE_MS + 5u);
+    pins[PIN_PWR_TOGGLE] = true;
+    step(1);
+    step(BUTTON_DEBOUNCE_MS - 2u); // still 2 ms short of release debounce
+    power_request_force_off();
+    step(1); // PS_FORCE_OFF -> PS_STANDBY while release is still debouncing
+    CHECK(power_fsm_state() == PS_STANDBY && !pins[PIN_LATCH_CONTROL]);
+    step(BUTTON_DEBOUNCE_MS + 10u); // release debounce expires in PS_STANDBY
+    CHECK(stays_off());
+    short_press();
+    CHECK(power_fsm_state() == PS_POWERING_ON && pins[PIN_LATCH_CONTROL]);
+
+    // (d) Exact F2 reproducer: button held 35 ms in RUNNING, emergency stop
+    //     drops latch to STANDBY, button stays held for 400+ ms, then released:
+    //     MUST remain in PS_STANDBY (latch 0) — NEVER power back ON!
+    for (int with_pi = 0; with_pi < 2; with_pi++) {
+        reset_fixture();
+        CHECK(with_pi ? start_pi() : start_bench());
+        pins[PIN_PWR_TOGGLE] = false;
+        step(1);
+        step(35u); // >= BUTTON_DEBOUNCE_MS (25 ms)
+        power_request_force_off();
+        step(1);
+        CHECK(power_fsm_state() == PS_STANDBY && !pins[PIN_LATCH_CONTROL]);
+        for (unsigned i = 0; i < 20u; i++) {
+            step(20u); // 400 ms held across teardown
+            CHECK(power_fsm_state() == PS_STANDBY && !pins[PIN_LATCH_CONTROL]);
+        }
+        pins[PIN_PWR_TOGGLE] = true;
+        step(1);
+        step(BUTTON_DEBOUNCE_MS + 5u); // 30 ms after release
+        CHECK(stays_off());
+        // Genuine new press/release powers ON normally.
+        short_press();
+        CHECK(power_fsm_state() == PS_POWERING_ON && pins[PIN_LATCH_CONTROL]);
+    }
+
+    // (e) Pre-stop press still in press-debounce (< BUTTON_DEBOUNCE_MS) across
+    //     teardown: both held-then-released AND early-released variants stay OFF
+    //     and allow a subsequent genuine new press.
+    for (int early_rel = 0; early_rel < 2; early_rel++) {
+        reset_fixture();
+        CHECK(start_pi());
+        pins[PIN_PWR_TOGGLE] = false;
+        step(1);
+        step(10u); // < BUTTON_DEBOUNCE_MS
+        power_request_force_off();
+        step(1);
+        CHECK(power_fsm_state() == PS_STANDBY && !pins[PIN_LATCH_CONTROL]);
+        if (early_rel) {
+            step(5u);
+            pins[PIN_PWR_TOGGLE] = true;
+            step(1);
+            step(BUTTON_DEBOUNCE_MS + 5u);
+        } else {
+            step(BUTTON_DEBOUNCE_MS + 5u);
+            pins[PIN_PWR_TOGGLE] = true;
+            step(1);
+            step(BUTTON_DEBOUNCE_MS + 5u);
+        }
+        CHECK(stays_off());
+        short_press();
+        CHECK(power_fsm_state() == PS_POWERING_ON && pins[PIN_LATCH_CONTROL]);
+    }
+
+    // The first touch of a press can make, bounce back high across teardown,
+    // then settle low. The high rebound is NOT a release until it debounces.
+    static const uint32_t high_ms[] = {1u, BUTTON_DEBOUNCE_MS - 2u, BUTTON_DEBOUNCE_MS};
+    for (size_t i = 0u; i < sizeof(high_ms) / sizeof(high_ms[0]); i++) {
+        reset_fixture();
+        CHECK(start_pi());
+        pins[PIN_PWR_TOGGLE] = false; step(1u); // first contact
+        pins[PIN_PWR_TOGGLE] = true;  step(2u); // high bounce, press not yet stable
+        power_request_force_off();
+        step(high_ms[i]);
+        CHECK(power_fsm_state() == PS_STANDBY && !pins[PIN_LATCH_CONTROL]);
+        pins[PIN_PWR_TOGGLE] = false; step(1u); step(400u);
+        pins[PIN_PWR_TOGGLE] = true;  step(1u); step(BUTTON_DEBOUNCE_MS);
+        if (high_ms[i] < BUTTON_DEBOUNCE_MS) {
+            CHECK(stays_off());        // release of the original press
+            short_press();             // now a new press is admitted
+        }
+        // If high was already confirmed at teardown, the first new press worked.
+        CHECK(power_fsm_state() == PS_POWERING_ON && pins[PIN_LATCH_CONTROL]);
+    }
+
+    // A command and a matured long-press on the same step perform one teardown,
+    // not a second one that silently discards a subsequently accepted on request.
+    reset_fixture();
+    CHECK(start_pi());
+    pins[PIN_PWR_TOGGLE] = false; step(1u); step(BUTTON_DEBOUNCE_MS);
+    step(BUTTON_LONG_PRESS_MS - 1u);
+    power_request_force_off(); step(1u);
+    CHECK(power_fsm_state() == PS_STANDBY && !pins[PIN_LATCH_CONTROL]);
+    CHECK(power_request_on()); step(1u);
+    CHECK(power_fsm_state() == PS_POWERING_ON && pins[PIN_LATCH_CONTROL]);
+
+    // The earlier stop can precede long-press maturity, too. Never accept a
+    // restart only to cut its Pi seconds later on the carried button. A hold
+    // that has already reached 5 s has no pending event (as in the case above).
+    for (unsigned raw_only = 0u; raw_only < 2u; ++raw_only) {
+        reset_fixture();
+        CHECK(start_pi());
+        // Complete an earlier long hold, so the raw-only case cannot borrow
+        // that gesture's long_fired flag before this new make debounces.
+        pins[PIN_PWR_TOGGLE] = false; step(1u); step(BUTTON_DEBOUNCE_MS);
+        step(BUTTON_LONG_PRESS_MS);
+        pins[PIN_PWR_TOGGLE] = true; step(1u); step(BUTTON_DEBOUNCE_MS);
+        CHECK(start_pi());
+        pins[PIN_PWR_TOGGLE] = false; step(1u);
+        if (!raw_only) step(BUTTON_DEBOUNCE_MS);
+        power_request_force_off(); step(1u);
+        const unsigned off_count = strobe_offs, rises = latch_rises;
+        CHECK(!power_request_on());       // refused, not queued for release/maturity
+        step(BUTTON_DEBOUNCE_MS);
+        step(BUTTON_LONG_PRESS_MS);
+        CHECK(!pins[PIN_LATCH_CONTROL] && latch_rises == rises && strobe_offs == off_count);
+        CHECK(power_request_on());        // a genuinely new command, no stop pending
+        step(1u);
+        CHECK(pins[PIN_LATCH_CONTROL] && latch_rises == rises + 1u);
+    }
+
+    // (f) Long-press escape hatch preserved after post-teardown restart.
+    reset_fixture();
+    CHECK(start_pi());
+    pins[PIN_PWR_TOGGLE] = false;
+    step(1);
+    step(35u);
+    power_request_force_off();
+    step(1);
+    pins[PIN_PWR_TOGGLE] = true;
+    step(1);
+    step(BUTTON_DEBOUNCE_MS + 5u);
+    CHECK(stays_off());
+    short_press();
+    CHECK(power_fsm_state() == PS_POWERING_ON && pins[PIN_LATCH_CONTROL]);
+    step(RAIL_SETTLE_MS);
+    CHECK(power_fsm_state() == PS_PI_BOOTING);
+    pins[PIN_RPI5_ON] = true;
+    step(1);
+    CHECK(power_fsm_state() == PS_RUNNING);
+    pins[PIN_PWR_TOGGLE] = false;
+    step(1);
+    step(BUTTON_DEBOUNCE_MS);
+    step(BUTTON_LONG_PRESS_MS);
+    CHECK(!pins[PIN_LATCH_CONTROL] && power_fsm_state() == PS_STANDBY);
+    pins[PIN_PWR_TOGGLE] = true;
+    step(1);
+    step(BUTTON_DEBOUNCE_MS + 5u);
+    CHECK(stays_off());
+    return true;
+}
+
+// v1.65 r4 (r3 F1): Sustained supply supervision in latched PS_FAULT (e.g.
+// FAULT_PI_BOOT_TIMEOUT powered debug) and in PS_POWERING_ON once the 250 ms
+// one-shot rail check has passed.
+static bool r3_f1_latched_fault_and_powering_on_supply_supervision(void) {
+    // Helper macro to reach latched PS_FAULT via real 90 s boot timeout.
+#define ENTER_BOOT_TIMEOUT_FAULT() do { \
+    reset_fixture(); \
+    supply_v = 5.19f; \
+    supply_status = ADC_5VIN_FRESH; \
+    pins[PIN_PI_3V3_SENSE] = true; \
+    pins[PIN_RPI5_ON] = false; \
+    CHECK(power_request_on()); \
+    step(0); \
+    step(RAIL_SETTLE_MS); \
+    CHECK(power_fsm_state() == PS_PI_BOOTING && pins[PIN_LATCH_CONTROL]); \
+    step(PI_BOOT_TIMEOUT_MS + 1u); \
+    CHECK(power_fsm_state() == PS_FAULT && pins[PIN_LATCH_CONTROL]); \
+    CHECK(fault == FAULT_PI_BOOT_TIMEOUT); \
+} while (0)
+
+    // (a) Healthy 5.19 V in latched PS_FAULT: stays latched in PS_FAULT with
+    //     FAULT_PI_BOOT_TIMEOUT for 2,000 ms (intended debug retention) while
+    //     continuing 100 ms supply supervision polls.
+    ENTER_BOOT_TIMEOUT_FAULT();
+    unsigned polls0 = adc_5vin_reads;
+    for (unsigned i = 0; i < 20u; i++) {
+        step(V5_MONITOR_INTERVAL_MS);
+        CHECK(power_fsm_state() == PS_FAULT && pins[PIN_LATCH_CONTROL]);
+        CHECK(fault == FAULT_PI_BOOT_TIMEOUT);
+    }
+    CHECK(adc_5vin_reads - polls0 == 20u);
+
+    // (b) Latched PS_FAULT + supply drop to 4.65 V while button is held across
+    //     teardown: cuts latch within 500-600 ms via PS_FORCE_OFF, stays
+    //     unlatched in PS_FAULT, preserves primary FAULT_PI_BOOT_TIMEOUT
+    //     (first-fault-wins), counts 1 power cut, ignores release of pre-stop
+    //     held button, stops polling once unlatched, and cleanly acks + reboots.
+    ENTER_BOOT_TIMEOUT_FAULT();
+    pins[PIN_PWR_TOGGLE] = false;           // operator holding button before cut
+    step(1);
+    step(BUTTON_DEBOUNCE_MS);
+    supply_v = 4.65f;
+    uint32_t t_drop = clock_ms;
+    for (unsigned i = 0; i < 80u && pins[PIN_LATCH_CONTROL]; i++) {
+        step(10u);
+    }
+    CHECK(!pins[PIN_LATCH_CONTROL]);
+    CHECK((clock_ms - t_drop) >= V5_LOW_DEBOUNCE_MS && (clock_ms - t_drop) <= V5_LOW_DEBOUNCE_MS + V5_MONITOR_INTERVAL_MS);
+    CHECK(power_fsm_state() == PS_FAULT);
+    CHECK(fault == FAULT_PI_BOOT_TIMEOUT);
+    CHECK(telemetry_get(TELE_PI_POWER_CUT) == 1u);
+    // Releasing the pre-stop held button must NOT acknowledge or restart.
+    pins[PIN_PWR_TOGGLE] = true;
+    step(1);
+    step(BUTTON_DEBOUNCE_MS + 10u);
+    CHECK(power_fsm_state() == PS_FAULT && !pins[PIN_LATCH_CONTROL] && fault == FAULT_PI_BOOT_TIMEOUT);
+    // Unlatched PS_FAULT must NOT poll adc_5vin_read() as though powered.
+    polls0 = adc_5vin_reads;
+    for (unsigned i = 0; i < 20u; i++) {
+        step(V5_MONITOR_INTERVAL_MS);
+        CHECK(power_fsm_state() == PS_FAULT && !pins[PIN_LATCH_CONTROL]);
+        CHECK(fault == FAULT_PI_BOOT_TIMEOUT);
+    }
+    CHECK(adc_5vin_reads == polls0);
+    // Operator ack returns cleanly to PS_STANDBY without double-counting power cut.
+    power_request_fault_ack();
+    step(1);
+    step(1);
+    CHECK(power_fsm_state() == PS_STANDBY && !pins[PIN_LATCH_CONTROL] && fault == FAULT_NONE);
+    CHECK(telemetry_get(TELE_PI_POWER_CUT) == 1u);
+    // Fresh press boots cleanly once healthy supply returns.
+    supply_v = 5.20f;
+    short_press();
+    CHECK(power_fsm_state() == PS_POWERING_ON && pins[PIN_LATCH_CONTROL]);
+
+    // (c) Latched PS_FAULT + unreadable supply (STALLED and INVALID): cuts
+    //     latch within 500-600 ms, stays unlatched in PS_FAULT, preserves
+    //     primary FAULT_PI_BOOT_TIMEOUT, and stops polling once unlatched.
+    const adc_5vin_status_t bad_st[2] = { ADC_5VIN_STALLED, ADC_5VIN_INVALID };
+    for (unsigned k = 0; k < 2u; k++) {
+        ENTER_BOOT_TIMEOUT_FAULT();
+        supply_status = bad_st[k];
+        t_drop = clock_ms;
+        for (unsigned i = 0; i < 80u && pins[PIN_LATCH_CONTROL]; i++) {
+            step(10u);
+        }
+        CHECK(!pins[PIN_LATCH_CONTROL]);
+        CHECK((clock_ms - t_drop) >= V5_LOW_DEBOUNCE_MS && (clock_ms - t_drop) <= V5_LOW_DEBOUNCE_MS + V5_MONITOR_INTERVAL_MS);
+        CHECK(power_fsm_state() == PS_FAULT && fault == FAULT_PI_BOOT_TIMEOUT);
+        polls0 = adc_5vin_reads;
+        for (unsigned i = 0; i < 10u; i++) step(V5_MONITOR_INTERVAL_MS);
+        CHECK(adc_5vin_reads == polls0);
+    }
+
+    // (d) Unlatched PS_FAULT control (FAULT_USB_POWER_ONLY): never polls
+    //     adc_5vin_read() while unlatched; ack -> STANDBY, fresh press boots.
+    reset_fixture();
+    supply_v = 4.65f;
+    CHECK(power_request_on());
+    step(0);
+    CHECK(power_fsm_state() == PS_FAULT && !pins[PIN_LATCH_CONTROL] && fault == FAULT_USB_POWER_ONLY);
+    polls0 = adc_5vin_reads;
+    for (unsigned i = 0; i < 20u; i++) {
+        step(V5_MONITOR_INTERVAL_MS);
+        CHECK(power_fsm_state() == PS_FAULT && !pins[PIN_LATCH_CONTROL]);
+    }
+    CHECK(adc_5vin_reads == polls0);
+    power_request_fault_ack();
+    step(1);
+    step(1);
+    CHECK(power_fsm_state() == PS_STANDBY && fault == FAULT_NONE);
+    supply_v = 5.20f;
+    short_press();
+    CHECK(power_fsm_state() == PS_POWERING_ON && pins[PIN_LATCH_CONTROL]);
+
+    // (e) PS_POWERING_ON post-250 ms one-shot drop with Pi sense absent: drops
+    //     at t=300 ms -> cuts latch in 550 ms (NOT delayed to 3,201 ms!), both
+    //     for 4.65 V (FAULT_SUPPLY_LOST) and STALLED (FAULT_SUPPLY_UNREADABLE).
+    for (unsigned unreadable = 0; unreadable < 2u; unreadable++) {
+        reset_fixture();
+        supply_v = 5.20f;
+        CHECK(power_request_on());
+        step(0);
+        step(RAIL_SETTLE_MS);
+        CHECK(power_fsm_state() == PS_POWERING_ON && pins[PIN_LATCH_CONTROL]);
+        step(50u);                          // t = 300 ms (50 ms past one-shot)
+        CHECK(power_fsm_state() == PS_POWERING_ON && pins[PIN_LATCH_CONTROL]);
+        t_drop = clock_ms;
+        if (unreadable) supply_status = ADC_5VIN_STALLED;
+        else            supply_v = 4.65f;
+        for (unsigned i = 0; i < 80u && pins[PIN_LATCH_CONTROL]; i++) {
+            step(10u);
+        }
+        CHECK(!pins[PIN_LATCH_CONTROL]);
+        CHECK((clock_ms - t_drop) >= V5_LOW_DEBOUNCE_MS && (clock_ms - t_drop) <= V5_LOW_DEBOUNCE_MS + V5_MONITOR_INTERVAL_MS);
+        CHECK(clock_ms < PI_DETECT_WINDOW_MS);
+        CHECK(fault == (unreadable ? FAULT_SUPPLY_UNREADABLE : FAULT_SUPPLY_LOST));
+        supply_v = 5.20f;
+        supply_status = ADC_5VIN_FRESH;
+        CHECK(stays_off());
+    }
+
+    // (f) PS_POWERING_ON positive controls:
+    //     (f1) Legal inrush dip to 4.75 V (>= 4.60 V) at 250 ms recovering to
+    //          5.20 V at 450 ms reaches PS_BENCH_RUNNING with FAULT_NONE.
+    reset_fixture();
+    supply_v = 5.20f;
+    CHECK(power_request_on());
+    step(0);
+    supply_v = 4.75f;
+    step(RAIL_SETTLE_MS);                   // one-shot passes (>= 4.60 V)
+    CHECK(power_fsm_state() == PS_POWERING_ON && pins[PIN_LATCH_CONTROL]);
+    step(100u);                             // t = 350 ms: low debounce starts
+    supply_v = 5.20f;
+    step(100u);                             // t = 450 ms: recovers, debounce clears
+    for (unsigned i = 0; i < 26u; i++) step(100u);
+    CHECK(power_fsm_state() == PS_BENCH_RUNNING && pins[PIN_LATCH_CONTROL] && fault == FAULT_NONE);
+    //     (f2) Steady healthy 5.20 V without Pi -> PS_BENCH_RUNNING.
+    reset_fixture();
+    CHECK(start_bench());
+    CHECK(pins[PIN_LATCH_CONTROL] && fault == FAULT_NONE);
+    //     (f3) Healthy Pi-sensed boot -> PS_RUNNING.
+    reset_fixture();
+    CHECK(start_pi());
+    CHECK(pins[PIN_LATCH_CONTROL] && fault == FAULT_NONE);
+
+    // (g) Mid-debounce PS_PI_BOOTING -> PS_FAULT continuity: drop 200 ms before
+    //     PI_BOOT_TIMEOUT_MS expires does NOT reset debounce on FAULT entry.
+    reset_fixture();
+    supply_v = 5.19f;
+    pins[PIN_PI_3V3_SENSE] = true;
+    CHECK(power_request_on());
+    step(0);
+    step(RAIL_SETTLE_MS);
+    CHECK(power_fsm_state() == PS_PI_BOOTING);
+    step(PI_BOOT_TIMEOUT_MS - 200u);
+    supply_v = 4.65f;
+    t_drop = clock_ms;
+    for (unsigned i = 0; i < 80u && pins[PIN_LATCH_CONTROL]; i++) {
+        step(10u);
+    }
+    CHECK(!pins[PIN_LATCH_CONTROL]);
+    CHECK((clock_ms - t_drop) <= V5_LOW_DEBOUNCE_MS + V5_MONITOR_INTERVAL_MS);
+    CHECK(power_fsm_state() == PS_FAULT && fault == FAULT_PI_BOOT_TIMEOUT);
+
+    // An old hold can mature AFTER the automatic cut. The latch is already
+    // open: replaying FORCE_OFF would change FAULT to STANDBY without an
+    // acknowledgement. Then the next acknowledgement press closes the latch.
+    for (unsigned raw_only = 0u; raw_only < 2u; ++raw_only) {
+        ENTER_BOOT_TIMEOUT_FAULT();
+        supply_v = 4.65f;
+        step(V5_MONITOR_INTERVAL_MS);                 // first sustained-low sample
+        step(V5_LOW_DEBOUNCE_MS - V5_MONITOR_INTERVAL_MS);
+        pins[PIN_PWR_TOGGLE] = false;
+        step(raw_only ? V5_MONITOR_INTERVAL_MS - 1u : 0u);
+        step(raw_only ? 1u : V5_MONITOR_INTERVAL_MS); // cut with a raw / debounced hold
+        CHECK(power_fsm_state() == PS_FAULT && !pins[PIN_LATCH_CONTROL]);
+        CHECK(fault == FAULT_PI_BOOT_TIMEOUT && telemetry_get(TELE_PI_POWER_CUT) == 1u);
+        const unsigned off_count = strobe_offs, rises = latch_rises;
+        supply_v = 5.19f;                             // restored, but no start requested
+        step(BUTTON_DEBOUNCE_MS);
+        step(BUTTON_LONG_PRESS_MS);
+        pins[PIN_PWR_TOGGLE] = true;
+        step(1u);
+        step(BUTTON_DEBOUNCE_MS);
+        CHECK(power_fsm_state() == PS_FAULT && fault == FAULT_PI_BOOT_TIMEOUT);
+        CHECK(strobe_offs == off_count && !power_request_on());
+        // Observe what the first genuine press does, not just the state label.
+        short_press();                                // acknowledge only
+        step(1u);
+        CHECK(!pins[PIN_LATCH_CONTROL] && latch_rises == rises);
+        CHECK(power_fsm_state() == PS_STANDBY && fault == FAULT_NONE);
+        CHECK(strobe_offs == off_count + 1u && telemetry_get(TELE_PI_POWER_CUT) == 1u);
+        short_press();                                // fresh, intentional power-on
+        CHECK(power_fsm_state() == PS_POWERING_ON && latch_rises == rises + 1u);
+    }
+
+    // The global escape still acts on a powered debug FAULT at 5 s, not before.
+    ENTER_BOOT_TIMEOUT_FAULT();
+    pins[PIN_PWR_TOGGLE] = false;
+    step(1u);
+    step(BUTTON_DEBOUNCE_MS);
+    step(BUTTON_LONG_PRESS_MS - 1u);
+    CHECK(power_fsm_state() == PS_FAULT && pins[PIN_LATCH_CONTROL]);
+    step(1u);
+    CHECK(!pins[PIN_LATCH_CONTROL] && power_fsm_state() == PS_STANDBY);
+    CHECK(telemetry_get(TELE_PI_POWER_CUT) == 1u && fault == FAULT_PI_BOOT_TIMEOUT);
+
+    // A genuinely new long hold still escapes even an unpowered FAULT.
+    reset_fixture();
+    supply_v = 4.65f;
+    CHECK(power_request_on());
+    step(0u);
+    CHECK(power_fsm_state() == PS_FAULT && !pins[PIN_LATCH_CONTROL]);
+    pins[PIN_PWR_TOGGLE] = false;
+    step(1u);
+    step(BUTTON_DEBOUNCE_MS);
+    step(BUTTON_LONG_PRESS_MS);
+    CHECK(power_fsm_state() == PS_STANDBY && latch_rises == 0u);
+    CHECK(telemetry_get(TELE_PI_POWER_CUT) == 0u && fault == FAULT_USB_POWER_ONLY);
+
+#undef ENTER_BOOT_TIMEOUT_FAULT
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(name) {#name, name}
@@ -1300,7 +1740,8 @@ int main(int argc, char **argv) {
         TEST(supply_unreadable_rail), TEST(supply_stall_running),
         TEST(supply_not_sampled_running), TEST(supply_invalid_latch),
         TEST(supply_invalid_running), TEST(maybe_present_power_up),
-        TEST(maybe_present_late_pi)
+        TEST(maybe_present_late_pi), TEST(forceoff_discards_pre_stop_button),
+        TEST(r3_f1_latched_fault_and_powering_on_supply_supervision)
 #undef TEST
     };
     if (argc == 2) {

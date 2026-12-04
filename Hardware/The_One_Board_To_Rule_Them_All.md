@@ -1,3 +1,7 @@
+<!-- SPDX-License-Identifier: CERN-OHL-S-2.0 -->
+<!-- Copyright (C) 2026 PiTrac contributors -->
+<!-- Source location: https://github.com/peteattayek/PiTrac_V2 -->
+
 # PiTrac — The one board to rule them all
 
 **Standalone launch-monitor controller board — functional documentation and RP2354 firmware pseudocode**

@@ -31,6 +31,7 @@
 #include <stdint.h>
 
 #include "strobe_plan.h"
+#include "strobe_profile.h"
 #include "strobe_live.h"
 
 // After pio_alloc_init() and panel_init(). Leaves GPIO25 SIO low and GPIO28 on
@@ -67,6 +68,7 @@ typedef enum {
     STROBE_RUN_GATE_CUT,       // stopped after the gate opened, before IRQ0 -- cut short
     STROBE_RUN_NO_GATE,        // the state machine was not holding at the gate after the
                                // enable -- NOT fired
+    STROBE_RUN_OPEN_LOAD,      // complete live burst (IRQ0), rejected on its current measurement
 } strobe_run_t;
 
 // What a camera-gated burst's engine showed when it was stopped (H7-F2,
@@ -102,8 +104,9 @@ typedef struct {
     bool               readback_err;   // ADC FIFO overflow (FCS.OVER) or a conversion-error flag
     uint32_t           ring_first_us;  // BURST switch -> first ADC0 sample written (UINT32_MAX: none)
     uint32_t           ring_ready_us;  // ... -> STROBE_LIVE_RING_READY_SAMPLES written, or gave up
-    // Camera-gated only (Phase 7): the gate, as the stopped engine showed it.
+    // Camera-gated only (Phase 7 / WP5): the gate, as the stopped engine showed it.
     strobe_gate_seen_t gate;
+    bool               live_fired;     // F7: true iff live firing reached/passed first rising edge
 } strobe_result_t;
 
 // Validate, check admission, then run one uniform burst on PIO0 SM0, DMA-fed,
@@ -138,6 +141,86 @@ const char     *strobe_run_text(strobe_run_t r);
 // handshake's own timeout, plus its margin.
 bool strobe_gated_arm(const strobe_burst_t *b, uint32_t gate_window_us, strobe_result_t *r);
 
+// Variable-width camera-gated burst for WP3 detected shots. DRY ONLY: enforces
+// STROBE_REFUSE_GATED_LIVE unconditionally, validates against STROBE_SW_MAX_US
+// and STROBE_PROFILE_MAX_SPAN_US (150 ms dry), and shares the exact PIO/DMA/gate
+// witness machinery of strobe_gated_arm().
+bool strobe_gated_arm_profile(const strobe_profile_t *p, uint32_t gate_window_us, strobe_result_t *r);
+
+// --- WP5: non-blocking live detected-shot readback & firing ------------------
+// Separate explicit entry points used ONLY by shot.c's `shot arm live` path.
+// `cam shot` (strobe_gated_arm()) and dry `shot arm` (strobe_gated_arm_profile())
+// remain strictly DRY ONLY and still return STROBE_REFUSE_GATED_LIVE whenever
+// live mode is armed.
+
+// Precondition check before `shot arm live` touches beam, detect, or ADC.
+strobe_refusal_t strobe_live_shot_may_arm(void);
+
+// True iff live mode is still valid to hold `SHOT_ARMED` (rails, fault, GPIO27,
+// A7, Pi state, watchdog, gate HW match, ceiling, session cap, 0 < gate <= proven).
+bool strobe_live_shot_hold_ok(void);
+
+// Tell strobe_live_service() whether shot.c currently owns live SHOT_ARMED
+// (beam/detect/ADC_MODE_ARMED). Refuses non-zero strobe_gate_set() while true.
+void strobe_live_set_shot_armed(bool on);
+
+// Switch ADC to ADC_MODE_BURST right after A9 ch5/ch7 snapshot (D2(A)) and
+// verify the ring started. On failure (e.g. s_ring_dma_unsafe), restores
+// ADC_MODE_IDLE, calls live_exit(READBACK), fills *fail_out with NO_ADC, and
+// returns false with zero pulses fired.
+bool strobe_live_burst_begin(strobe_result_t *fail_out);
+
+typedef enum {
+    STROBE_RING_WAIT = 0,   // < STROBE_LIVE_RING_READY_SAMPLES written; keep polling
+    STROBE_RING_READY,      // >= 100 samples (200 us) of ADC0 baseline ready
+    STROBE_RING_FAIL,       // timeout or ring stopped: ADC restored IDLE, live dropped
+} strobe_ring_wait_t;
+
+// Non-blocking D2(A) RING_WAIT poll driven from shot_step(). Never blocks.
+strobe_ring_wait_t strobe_live_ring_poll(strobe_result_t *fail_out);
+
+// Abort an in-progress live burst setup before strobe_gated_arm_profile_live()
+// (e.g. fault or rail drop during SHOT_ANALYSING): restores ADC_MODE_IDLE and
+// clears s_live_firing / s_live_shot_armed without firing.
+void strobe_live_burst_abort(void);
+
+// Explicit WP5 live camera-gated profile arm. Enforces EVERY live safety guard
+// via strobe_validate_live_profile() (150 ms D3 span, 5..100 us widths, >= 150 us
+// gaps, <= 6.0 mC across ALL pulses including unwatched tail) and
+// strobe_live_may_fire_detected() (rails, fault, GPIO27, A7, Pi/watchdog,
+// !beam_on, !detect_armed, BURST ring ready, gate_hw_match, 0 < gate <= proven,
+// ceiling, session cap, 100 ms interval, 30 mC / 10 s rolling budget), books
+// full burst charge BEFORE enabling PIO, and anchors s_en via adc_ring_snapshot()
+// in the same IRQ-masked section as SM enable.
+bool strobe_gated_arm_profile_live(const strobe_profile_t *p, uint32_t gate_window_us,
+                                   strobe_result_t *r);
+
+// Inform the live gated readback FSM of the exact physical FIRE timestamp
+// (`cam.t_start_us + fire_offset_us`) once the camera handshake reports READY/DONE.
+// Computes the D3 watched-window plan (first 30 ms watched, tail up to 150 ms
+// unwatched). Returns false and aborts cleanly (zero fire or immediate cut,
+// ADC IDLE, live_exit(READBACK)) if insufficient ring headroom remains.
+bool strobe_gated_note_fire(uint64_t t_fire_us);
+
+// F2: Notify strobe engine that the camera handshake has already ended
+// (CAM_RUN_DONE / release) so Phase B unwatched tail can NEVER launch after
+// camera trigger release.
+void strobe_gated_note_cam_done(void);
+
+// F6: Current remaining ADC_MODE_BURST budget (us) before STROBE_LIVE_BURST_MAX_US
+// (32,000 us) from strobe_live_burst_begin() entry (0 if not in BURST).
+uint32_t strobe_live_burst_remaining_us(void);
+
+// F1: Validate capture budget at actual camera trigger launch (immediately
+// before/after camera_start_for_deadline): true iff hard-stop alarm has NOT
+// already fired AND sufficient time remains before burst_hard_stop_us to cover
+// cam_timeout_us + required watched span.
+bool strobe_gated_budget_ok_at_launch(uint32_t cam_timeout_us);
+
+// Copy per-pulse measured peak current (mA) for watched pulses and
+// STROBE_PEAK_MA_UNWATCHED (0xFFFF) for unwatched tail pulses (0 for dry/unfired).
+void strobe_gated_copy_peak_ma(uint16_t out_ma[STROBE_PROFILE_MAX_PULSES]);
+
 typedef enum {
     STROBE_GATED_IDLE = 0,     // nothing armed since the last result was collected
     STROBE_GATED_HELD,         // armed; the gate has not opened
@@ -169,6 +252,7 @@ typedef enum {
     STROBE_LIVE_EXIT_READBACK,     // no usable ADC0 record
     STROBE_LIVE_EXIT_RUN,          // timeout or abort mid-firing
     STROBE_LIVE_EXIT_SHAPE,        // NOISY or SHAPE: not one clean pulse per pulse fired
+    STROBE_LIVE_EXIT_OPEN_LOAD,    // zero current detected at >= 30 % gate (open load / J3 off)
 } strobe_live_exit_t;
 
 const char *strobe_live_exit_text(strobe_live_exit_t e);
@@ -181,6 +265,10 @@ strobe_refusal_t strobe_live_arm(void);
 // `strobe live off`: gate to 0, engine stopped, watchdog restored.
 void strobe_live_disarm(void);
 bool strobe_live_armed(void);
+
+// V133-F1: True iff strobe is initialised, not live, not busy, and the gate
+// DAC is provably zero and settled (dry-shot admission prerequisite).
+bool strobe_dry_gate_ready(void);
 
 // `wdog on` while live: the operator wants the watchdog for its own sake, so
 // live mode must not disarm it on exit.

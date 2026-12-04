@@ -77,8 +77,8 @@ typedef enum {
 strobe_burst_err_t strobe_validate_burst(const strobe_burst_t *b, uint32_t max_width_us);
 const char *strobe_burst_err_text(strobe_burst_err_t e);
 
-// Live firings must also fit the ADC0 readback: enable->IRQ0 at most
-// STROBE_LIVE_SPAN_MAX_US. Runs strobe_validate_burst() first.
+// Blocking live firings (strobe_run()) watch the entire burst, so enable->IRQ0
+// must fit STROBE_LIVE_WATCH_MAX_US (30 ms). Runs strobe_validate_burst() first.
 strobe_burst_err_t strobe_validate_live_burst(const strobe_burst_t *b, uint32_t max_width_us);
 
 // Encode for strobe_burst.pio: (width, gap) per pulse, then the 0 sentinel.
@@ -126,6 +126,7 @@ typedef enum {
     STROBE_PLAN_OK = 0,
     STROBE_PLAN_BAD_SPEED,     // NaN, or outside [STROBE_V_MIN_MPS, STROBE_V_MAX_MPS]
     STROBE_PLAN_OVER_CHARGE,   // still over the limit at BURST_PULSES_MIN
+    STROBE_PLAN_INVALID_CUSTOM,// STROBE_PAT_CUSTOM profile is empty or fails validation
 } strobe_plan_err_t;
 
 strobe_plan_err_t strobe_compute_schedule(float speed_mps, strobe_schedule_t *out);
@@ -247,6 +248,7 @@ typedef struct {
     bool     detect_armed;
     bool     adc_idle;         // ADC engine in IDLE with the ring running
     bool     gate_hw_match;    // GPIO28 on PWM, compare == commanded level
+    bool     current_detected; // the last measurement in this live session saw load current
     uint16_t gate_level;       // commanded
     uint16_t gate_proven;      // highest level fired and measured within limits
     uint16_t session_cap;      // from the last solved `strobe cal` (board.h); 0 = none
@@ -258,8 +260,14 @@ typedef struct {
 uint16_t strobe_live_gate_limit(uint16_t proven);
 
 // Highest level the gate may be raised to right now: strobe_live_gate_limit(),
-// and under the session cap when there is one.
-uint16_t strobe_live_raise_limit(uint16_t proven, uint16_t session_cap);
+// under the session cap, and not past the open-load checkpoint on a dark read.
+uint16_t strobe_live_raise_limit(uint16_t proven, uint16_t session_cap, bool current_detected);
+
+// Open-load staircase guard (v1.65, HANDOFF.md section 3 Rule 9): true iff a
+// live firing at `gate_level` >= STROBE_LIVE_OPEN_LOAD_GATE_MAX (307 = ~30 %)
+// measured zero detected LED current. When true, the caller MUST NOT advance
+// gate_proven, MUST veto any Phase B tail, and MUST exit live mode at gate 0.
+bool strobe_live_open_load_detected(uint16_t gate_level, bool current_detected);
 
 // Arming: every common check, the Pi observation settled (not UNSETTLED; 1.9),
 // the gate PROVABLY ZERO (including the decay window), beam off, detector
@@ -272,14 +280,39 @@ strobe_refusal_t strobe_live_may_arm(const strobe_snapshot_t *s, const strobe_li
 strobe_refusal_t strobe_live_may_set_gate(const strobe_snapshot_t *s, const strobe_live_t *l,
                                           uint16_t level);
 
-// Firing while live: everything above plus the hardware gate matching the
-// command, the gate within the ceiling, the session cap and the staircase limit,
-// the interval and the budget.
+// Firing while live (blocking strobe_run() for 6c/6d): everything above plus
+// the hardware gate matching the command, the gate within the ceiling, the
+// session cap and the staircase limit, the interval and the budget.
 strobe_refusal_t strobe_live_may_fire(const strobe_snapshot_t *s, const strobe_live_t *l);
+
+// WP5 live detected-shot firing admission: enforces EVERY guard of
+// strobe_live_may_fire() with zero relaxation, requiring:
+//   - beam off and detector disarmed (quenched at trigger),
+//   - ADC0 BURST ring running with >= STROBE_LIVE_RING_READY_SAMPLES written
+//     (`burst_ring_ready == true`, replacing IDLE),
+//   - gate_level > 0 and <= gate_proven (strictly staircase-proven; never an
+//     unproven step jump on an automated detected shot),
+//   - ceiling, session cap, 100 ms interval, 30 mC / 10 s rolling budget,
+//     Pi-present state & watchdog policy, GPIO27 low, A7, rails, no fault.
+strobe_refusal_t strobe_live_may_fire_detected(const strobe_snapshot_t *s, const strobe_live_t *l,
+                                               bool burst_ring_ready);
 
 // What must STAY true while live mode is armed and idle. Any refusal from this
 // drops live mode. Excludes busy and the interval/budget, which only gate firing.
 strobe_refusal_t strobe_live_may_continue(const strobe_snapshot_t *s, const strobe_live_t *l);
+
+// WP5 live hold supervision while `shot arm live` holds SHOT_SETTLING or
+// SHOT_ARMED: enforces EVERY guard of strobe_live_may_continue() except
+// beam/detect/ADC-idle (which live shot owns until trigger quench), PLUS
+// gate_level > 0 && <= proven AND no manual watchdog while Pi is present (F4).
+strobe_refusal_t strobe_live_may_hold_shot(const strobe_snapshot_t *s, const strobe_live_t *l);
+
+// WP5 continuous in-flight supervision during RING_WAIT, CAM_WAIT, WATCH, and
+// TAIL_WAIT/TAIL (F4): tolerates ONLY engine_busy and ADC_MODE_BURST while
+// continuously enforcing rails, fault-free, GPIO27 low, A7, fresh Pi state &
+// Pi/watchdog exclusivity, beam off, detect disarmed, gate HW match, ceiling,
+// session cap, and 0 < gate_level <= proven.
+strobe_refusal_t strobe_live_may_continue_inflight(const strobe_snapshot_t *s, const strobe_live_t *l);
 
 // The watchdog with a Pi (image 1.8, owner 2026-11-12; see "A PI ON J8" above).
 // Does `strobe live on confirm` arm it? Only with the Pi observed ABSENT -- never

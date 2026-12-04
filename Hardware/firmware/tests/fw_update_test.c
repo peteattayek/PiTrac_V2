@@ -18,6 +18,7 @@
 #include "fw_update.h"
 #include "link_proto.h"
 #include "link_frame.h"
+#include "shot.h"
 #include "sha256.h"
 #include "board.h"
 #include "power_fsm.h"
@@ -558,6 +559,9 @@ static bool begin_checks(void) {
     CHECK(fwu_begin(1000u, d) == FWU_E_NO_SLOT);
     run_from(PART_A, false);
 
+    _Static_assert(FWU_STAGE_BYTES == 312u * 1024u, "FWU_STAGE_BYTES must be 312 KiB");
+    CHECK(fwu_begin(288u * 1024u + 1u, d) == FWU_OK);
+    fwu_abort();
     CHECK(fwu_begin(FWU_STAGE_BYTES, d) == FWU_OK);
     CHECK(status().state == FWU_RECEIVING);
     CHECK(fwu_scratch(NULL) == NULL);                          // no longer free for the ROM
@@ -1744,8 +1748,14 @@ static bool note_commit_resets(void) {
 // The link's requests (link_proto.c)
 // ---------------------------------------------------------------------------
 
+static const shot_result_t *s_mock_shot;
+const shot_result_t *shot_last_ref(void) { return s_mock_shot; }
+
 static size_t req(uint8_t type, const uint8_t *p, size_t n, uint8_t *rsp) {
     return link_proto_handle(type, p, n, rsp, LINK_MAX_PAYLOAD);
+}
+static uint16_t le16(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 static uint32_t le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -1758,6 +1768,7 @@ static bool proto_shapes(void) {
     // A frame with bit 7 set is never answered: no conversation with an echo.
     for (unsigned t = 0x80; t <= 0xFF; t++) CHECK(req((uint8_t)t, NULL, 0, r) == 0u);
     static const uint8_t no_payload[] = { LINK_PING, LINK_INFO, LINK_STATUS, LINK_HIST,
+                                          LINK_SHOT_REPORT,
                                           LINK_UPD_END, LINK_UPD_APPLY, LINK_UPD_ABORT, LINK_UPD_STATUS };
     for (size_t k = 0; k < sizeof(no_payload); k++)
         CHECK(req(no_payload[k], p, 1, r) == 1u && r[0] == LINK_E_LENGTH);
@@ -1770,12 +1781,8 @@ static bool proto_shapes(void) {
     return true;
 }
 
-// Protocol 4 (image 1.16; 3 in the rejected 1.14 and 1.15). The CLI family -- CLI,
-// CLI_ABORT, CLI_BEGIN -- is pi_link.c's, through link_cli.c's book
-// (tests/link_test.c), and never reaches this function: if one ever did it is
-// refused, so nothing can run or be cancelled by that path. CLI_OUT is never a
-// request.
-_Static_assert(LINK_PROTO_VERSION == 4u, "image 1.16 speaks link protocol 4");
+// Protocol 5 (image 1.30: adds LINK_SHOT_REPORT 0x05; preserves protocols 1-4).
+_Static_assert(LINK_PROTO_VERSION == 5u, "image 1.30 speaks link protocol 5");
 // The link's statuses stay clear of every fwu_err_t, and of each other.
 _Static_assert(LINK_E_MISMATCH >= FWU_E__COUNT, "a LINK_E_* collides with a fwu_err_t");
 _Static_assert(LINK_E_MISMATCH < LINK_E_STALE && LINK_E_STALE < LINK_E_SESSION &&
@@ -1858,6 +1865,122 @@ static bool proto_update_flow(void) {
 
 // ---------------------------------------------------------------------------
 
+// WP6 (image 1.30): Protocol 5 LINK_SHOT_REPORT (0x05) encoding for empty,
+// detected multi-pulse, max 16-pulse (175 B <= 255 B), and test-shot records.
+static bool proto5_shot_report(void) {
+    uint8_t r[LINK_MAX_PAYLOAD];
+
+    // 1. No shot yet -> 47-byte header with status 0, seq 0, n_pulses 0.
+    s_mock_shot = NULL;
+    CHECK(req(LINK_SHOT_REPORT, NULL, 0, r) == LINK_SHOT_HEADER_BYTES);
+    CHECK(r[0] == FWU_OK && le32(&r[1]) == 0u && r[46] == 0u);
+
+    // 2. Detected dry 8-pulse shot with valid speed, LH, LUT bin 40, t_cam = 30 cycles @ 150 MHz (200 ns).
+    shot_result_t s;
+    memset(&s, 0, sizeof s);
+    s.seq                      = 7u;
+    s.t_ms                     = 123456u;
+    s.test                     = false;
+    s.end                      = SHOT_END_FIRED;
+    s.ended_in                 = SHOT_FIRING;
+    s.hand                     = STROBE_HAND_LH;
+    s.pattern_mode             = STROBE_PAT_LUT;
+    s.det_ev.cmp_transit_us    = 980u;
+    s.refined.quality          = DQ_CHATTER;
+    s.refined.adc_transit_ns   = 1025000u;
+    s.refined.adc_peak         = 2400u;
+    s.refined.adc_baseline     = 105u;
+    s.refined.adc_sat_samples  = 0u;
+    s.refined.adc_asym_q8      = -12;
+    s.refined.speed_mps        = 40.125f;
+    s.refined.speed_valid      = true;
+    s.lut_bin                  = 40u;
+    s.lut_flags                = STROBE_LUT_F_OK;
+    s.used_fallback            = false;
+    s.late                     = true;
+    s.first_delay_us           = 150u;
+    s.cam.plan.sys_hz          = 150000000u;
+    s.cam.res.outcome          = CAM_OUT_EARLY;
+    s.cam.res.detect_cycles    = 30u; // 200 ns
+    s.profile.count            = 8u;
+    for (uint32_t i = 0u; i < 8u; i++) {
+        s.profile.t_rise_us[i] = i * 1183u;
+        s.profile.width_us[i]  = 10u + i;
+        s.pulse_peak_ma[i]     = 0u;
+    }
+    s_mock_shot = &s;
+    size_t n = req(LINK_SHOT_REPORT, NULL, 0, r);
+    CHECK(n == LINK_SHOT_HEADER_BYTES + 8u * LINK_SHOT_PULSE_BYTES);
+    CHECK(r[0] == FWU_OK && le32(&r[1]) == 7u && le32(&r[5]) == 123456u);
+    CHECK(r[9] == (LINK_SHOT_F_SPEED_VALID | LINK_SHOT_F_LATE));
+    CHECK(r[10] == (uint8_t)SHOT_END_FIRED && r[11] == (uint8_t)SHOT_FIRING);
+    CHECK(r[12] == (uint8_t)STROBE_HAND_LH && r[13] == (uint8_t)STROBE_PAT_LUT);
+    CHECK(le16(&r[14]) == DQ_CHATTER && le32(&r[16]) == 980u && le32(&r[20]) == 1025000u);
+    CHECK(le16(&r[24]) == 2400u && le16(&r[26]) == 105u && le16(&r[28]) == 0u);
+    CHECK((int16_t)le16(&r[30]) == -12 && le32(&r[32]) == 40125u);
+    CHECK(r[36] == 40u && r[37] == 0u && le32(&r[38]) == 200u && le32(&r[42]) == 150u);
+    CHECK(r[46] == 8u);
+    for (unsigned i = 0u; i < 8u; i++) {
+        size_t off = LINK_SHOT_HEADER_BYTES + (size_t)i * LINK_SHOT_PULSE_BYTES;
+        CHECK(le32(&r[off]) == i * 1183u && le16(&r[off + 4u]) == 10u + i && le16(&r[off + 6u]) == 0u);
+    }
+
+    // 3. Max 16 pulses fits cleanly in one frame (175 B <= 255 B).
+    s.profile.count = 16u;
+    for (uint32_t i = 0u; i < 16u; i++) { s.profile.t_rise_us[i] = i * 500u; s.profile.width_us[i] = 9u; }
+    n = req(LINK_SHOT_REPORT, NULL, 0, r);
+    CHECK(n == 175u && n <= LINK_MAX_PAYLOAD && r[46] == 16u);
+
+    // 4. V141-N1: Interval uncertainty fallback sets LINK_SHOT_F_UNCERTAIN (0x20)
+    //    while keeping lut_flags == STROBE_LUT_F_OK (0x00, NEVER STROBE_LUT_F_MISSING).
+    s.profile.count     = 8u;
+    s.used_fallback     = true;
+    s.interval_rejected = true;
+    s.lut_bin           = STROBE_LUT_NO_BIN;
+    s.lut_flags         = STROBE_LUT_F_OK;
+    n = req(LINK_SHOT_REPORT, NULL, 0, r);
+    CHECK(n == LINK_SHOT_HEADER_BYTES + 8u * LINK_SHOT_PULSE_BYTES);
+    CHECK((r[9] & (LINK_SHOT_F_FALLBACK | LINK_SHOT_F_UNCERTAIN)) ==
+          (LINK_SHOT_F_FALLBACK | LINK_SHOT_F_UNCERTAIN));
+    CHECK(r[36] == STROBE_LUT_NO_BIN && r[37] == STROBE_LUT_F_OK);
+
+    // 5. WP5 live detected shot (F7): LINK_SHOT_F_LIVE = 1 ONLY when live_fired
+    //    is true (NEVER when gate closed OR aborted between WAIT and first SET);
+    //    watched pulses carry measured peak_ma and unwatched tail pulses > 30 ms
+    //    carry LINK_SHOT_PEAK_UNWATCHED (0xFFFF).
+    s.used_fallback     = false;
+    s.interval_rejected = false;
+    s.strobe.live       = true;
+    s.strobe.live_fired = false;
+    s.gate              = STROBE_GATE_CLOSED;
+    s.profile.count     = 6u;
+    n = req(LINK_SHOT_REPORT, NULL, 0, r);
+    CHECK(n == LINK_SHOT_HEADER_BYTES + 6u * LINK_SHOT_PULSE_BYTES);
+    CHECK((r[9] & LINK_SHOT_F_LIVE) == 0u);
+
+    // Aborted between WAIT and first rising edge SET: gate OPENED, live_fired false -> LIVE flag 0!
+    s.gate              = STROBE_GATE_OPENED;
+    s.strobe.live_fired = false;
+    n = req(LINK_SHOT_REPORT, NULL, 0, r);
+    CHECK((r[9] & LINK_SHOT_F_LIVE) == 0u);
+
+    s.strobe.live_fired = true; // live fired: 2 watched (~8950 mA) + 4 unwatched (0xFFFF)
+    s.pulse_peak_ma[0] = 8920u;
+    s.pulse_peak_ma[1] = 8980u;
+    for (uint32_t i = 2u; i < 6u; i++) s.pulse_peak_ma[i] = LINK_SHOT_PEAK_UNWATCHED;
+    n = req(LINK_SHOT_REPORT, NULL, 0, r);
+    CHECK(n == LINK_SHOT_HEADER_BYTES + 6u * LINK_SHOT_PULSE_BYTES);
+    CHECK((r[9] & LINK_SHOT_F_LIVE) == LINK_SHOT_F_LIVE);
+    CHECK(le16(&r[LINK_SHOT_HEADER_BYTES + 0u * LINK_SHOT_PULSE_BYTES + 6u]) == 8920u);
+    CHECK(le16(&r[LINK_SHOT_HEADER_BYTES + 1u * LINK_SHOT_PULSE_BYTES + 6u]) == 8980u);
+    for (unsigned i = 2u; i < 6u; i++) {
+        size_t off = LINK_SHOT_HEADER_BYTES + (size_t)i * LINK_SHOT_PULSE_BYTES;
+        CHECK(le16(&r[off + 6u]) == LINK_SHOT_PEAK_UNWATCHED);
+    }
+    s_mock_shot = NULL;
+    return true;
+}
+
 typedef bool (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } test_case;
 #define TEST(name) { #name, name }
@@ -1884,6 +2007,7 @@ int main(int argc, char **argv) {
         TEST(reset_during_shutdown_repowers), TEST(reset_during_install_repowers),
         TEST(note_commit_resets),
         TEST(proto_shapes), TEST(proto_cli_requests), TEST(proto_info_fields), TEST(proto_update_flow),
+        TEST(proto5_shot_report),
     };
     if (argc != 2) {
         fprintf(stderr, "usage: %s <test>\n", argv[0]);

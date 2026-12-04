@@ -1,0 +1,89 @@
+# SPDX-FileCopyrightText: 2026 PiTrac contributors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+version = 1
+SPDX-PackageName = "PiTrac V2"
+SPDX-PackageSupplier = "PiTrac contributors"
+SPDX-PackageDownloadLocation = "https://github.com/peteattayek/PiTrac_V2"
+
+# ---------------------------------------------------------------------------
+# Hardware designs and mechanical stand geometry — CERN-OHL-S v2
+# ---------------------------------------------------------------------------
+
+[[annotations]]
+path = [
+    "Hardware/The_One_Board_To_Rule_Them_All/**",
+    "Hardware/IR_LED_Strobe/**",
+    "Hardware/The_One_Board_To_Rule_Them_All.md",
+    "Hardware/Stand/README.md",
+    "Hardware/Stand/built/**",
+    "Hardware/Stand/reference_003/**",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 PiTrac contributors"
+SPDX-License-Identifier = "CERN-OHL-S-2.0"
+
+# Raspberry Pi RP2350B minimal design example provenance (controller MCU sheet
+# and matching symbol/footprint assets adapted into PiTrac V2)
+[[annotations]]
+path = [
+    "Hardware/The_One_Board_To_Rule_Them_All/RP2350_80QFN_minimal.kicad_sch",
+    "Hardware/The_One_Board_To_Rule_Them_All/MCU_RaspberryPi_RP2350.kicad_sym",
+    "Hardware/The_One_Board_To_Rule_Them_All/RP2350_80QFN_minimal.pretty/**",
+]
+precedence = "override"
+SPDX-FileCopyrightText = [
+    "2024 Raspberry Pi Ltd",
+    "2026 PiTrac contributors",
+]
+SPDX-License-Identifier = "BSD-3-Clause AND CERN-OHL-S-2.0"
+
+# ---------------------------------------------------------------------------
+# Network-facing / web UI tools authored for PiTrac V2 — AGPL-3.0-or-later
+# ---------------------------------------------------------------------------
+
+[[annotations]]
+path = [
+    "Hardware/Calibration/index.html",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 PiTrac contributors"
+SPDX-License-Identifier = "AGPL-3.0-or-later"
+
+# ---------------------------------------------------------------------------
+# Third-party Raspberry Pi CMake import shims (BSD-3-Clause)
+# ---------------------------------------------------------------------------
+
+[[annotations]]
+path = [
+    "Hardware/firmware/pico_sdk_import.cmake",
+    "Hardware/firmware/tools/pulsegen/pico_sdk_import.cmake",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2020 Raspberry Pi (Trading) Ltd."
+SPDX-License-Identifier = "BSD-3-Clause"
+
+# ---------------------------------------------------------------------------
+# Firmware, local tools, calibration data/scripts, camera tooling, and docs
+# (precedence = "closest" lets explicit per-file tags such as BSD-3-Clause in
+# Hardware/firmware/tests/rom_scan.c take precedence)
+# ---------------------------------------------------------------------------
+
+[[annotations]]
+path = [
+    "Hardware/firmware/**",
+    "Hardware/Calibration/**",
+    "Hardware/Stand/tools/**",
+    "Hardware/README.md",
+    "Software/camera-comparison/**",
+    "Software/README.md",
+    ".github/**",
+    ".gitattributes",
+    ".gitignore",
+    "*.md",
+    "*.html",
+    "REUSE.toml",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 PiTrac contributors"
+SPDX-License-Identifier = "GPL-3.0-or-later"

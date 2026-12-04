@@ -118,27 +118,40 @@
 
 // 1: the fixed requests (images 1.1-1.12). 2: image 1.13's CLI, rejected, never
 // shipped. 3: the CLI with tickets (1.14 and 1.15, rejected, never shipped). 4: the
-// same with the session in every answer (1.16). A protocol-1 board answers any CLI
-// request with LINK_E_UNKNOWN alone.
-#define LINK_PROTO_VERSION  4u
+// same with the session in every answer (1.16-1.29). 5: adds LINK_SHOT_REPORT
+// (0x05, WP6 dry shot report, image 1.30); all protocol 1-4 requests unchanged.
+#define LINK_PROTO_VERSION  5u
 #define LINK_BAUD           921600u
 
 enum {
-    LINK_PING       = 0x01,
-    LINK_INFO       = 0x02,
-    LINK_STATUS     = 0x03,
-    LINK_HIST       = 0x04,
-    LINK_UPD_BEGIN  = 0x10,
-    LINK_UPD_DATA   = 0x11,
-    LINK_UPD_END    = 0x12,
-    LINK_UPD_APPLY  = 0x13,
-    LINK_UPD_ABORT  = 0x14,
-    LINK_UPD_STATUS = 0x15,
-    LINK_CLI        = 0x20,
-    LINK_CLI_OUT    = 0x21,
-    LINK_CLI_ABORT  = 0x22,
-    LINK_CLI_BEGIN  = 0x23,
+    LINK_PING        = 0x01,
+    LINK_INFO        = 0x02,
+    LINK_STATUS      = 0x03,
+    LINK_HIST        = 0x04,
+    LINK_SHOT_REPORT = 0x05,
+    LINK_UPD_BEGIN   = 0x10,
+    LINK_UPD_DATA    = 0x11,
+    LINK_UPD_END     = 0x12,
+    LINK_UPD_APPLY   = 0x13,
+    LINK_UPD_ABORT   = 0x14,
+    LINK_UPD_STATUS  = 0x15,
+    LINK_CLI         = 0x20,
+    LINK_CLI_OUT     = 0x21,
+    LINK_CLI_ABORT   = 0x22,
+    LINK_CLI_BEGIN   = 0x23,
 };
+
+#define LINK_SHOT_HEADER_BYTES 47u     // status + fixed shot-report header
+#define LINK_SHOT_PULSE_BYTES   8u     // t_rise_us(u32) + width_us(u16) + peak_ma(u16)
+#define LINK_SHOT_MAX_PULSES   16u     // matches STROBE_PROFILE_MAX_PULSES
+
+#define LINK_SHOT_F_TEST        0x01u
+#define LINK_SHOT_F_SPEED_VALID 0x02u
+#define LINK_SHOT_F_FALLBACK    0x04u
+#define LINK_SHOT_F_LIVE        0x08u  // 1 when live strobe fired (WP5); 0 for dry or unfired
+#define LINK_SHOT_F_LATE        0x10u
+#define LINK_SHOT_F_UNCERTAIN   0x20u  // V141-N1: fallback due to speed-interval plan/timing uncertainty
+#define LINK_SHOT_PEAK_UNWATCHED 0xFFFFu // peak_ma sentinel for unwatched tail pulses (> 30 ms under D3)
 
 #define LINK_RESPONSE        0x80u
 #define LINK_DATA_MAX        251u      // LINK_MAX_PAYLOAD less UPD_DATA's offset

@@ -20,7 +20,7 @@ document map and reading order are in [`../README.md`](../README.md) and `HANDOF
 | **Additional original-board rework batch** | **Three other original boards; 2 pF parts confirmed C0G. COM10 UID `6093584a7790419d` identified 2026-11-03**, running r5 flat; **it is Board 5, brought up through §12 on 2026-11-23, and powering board 1's Pi since that day, with R80 measured at 120 kΩ across its pads (§6, §10)**. Owner confirms original R80 470 kohm retained with 162 kohm added in parallel; intended Rf **120.475 kohm**, measured 120 kΩ. **ADC2 clipped at 8% and 25% duty on 2026-11-03**, with no baffle; with one, §8 passes to 25 % (2026-11-23). ADC5V scale **1.0688 saved, slot A seq 9**. Other batch UIDs and their checks remain pending; temporary RW-A/B/C labels have not been mapped to UIDs. [Rework plan](REWORK_ORIGINAL_BOARDS.md), [check protocol](BENCH_REWORK_CHECK.md). |
 | Toolchain | Installed — VS Code Pico extension, private copies in `%USERPROFILE%\.pico-sdk`. SDK 2.3.0, toolchain 15_2_Rel1, ninja 1.13.2, cmake 4.3.4. ⚠ **Not on PATH** — see `HANDOFF.md` for the export line. |
 | Bench equipment | Saleae **Logic Pro 8** (analog inputs **±10 V / 12 V max**, ~5 MHz analog bandwidth, up to 50 MS/s; **four channels in use**, owner 2026-11-18, so 7c's analyser plans use four); **Tek MSO54B** (500 MHz, 4 ch, TPP1000 probes — **available again 2026-10-08**); Tektronix **TDS 1002** (60 MHz, 2 ch, 8-bit; the fallback, 2026-10-07); DMM, current-limited PSU, FLIR thermal camera. |
-| **Firmware** | **1.22 NOT PASSED** (V122-F1: pending stop missed on retry wait EIO). **1.23 and its matching Pi client passed independent confirm review** (V122-F1 closed; no new findings), not flashed. [PASS report](captures/review_2026-11-27_v1.23/INDEPENDENT_REVIEW_v1.23.md). Release `Nov 27 2026 22:52:29`: BIN 256484 B SHA256 `20C16DD515F4CED944C6DDBB24F3FDAE1DC688DC89351892E9BB67782570A641`; UF2 513024 B SHA256 `6F5606E7838D96F99F5C0FEACFB6C80E96ADABDDAA97B8C86F507FB86A210028`. Board 5 remains on bought 1.12 in A, r5 in B. Software gate cleared; owner-run section 8.11 starts at Step 0. No hardware acceptance yet. [1.22 report](captures/review_2026-11-27_v1.22/INDEPENDENT_REVIEW_v1.22.md); 1.21 NOT PASSED (V121-F1-F4); see sections 6 and 10. ❌ **Image 1.20, 2026-11-27: 1.19's machine code with only the version changed (15 bytes differ: the minor and the build stamp); independent confirm review NOT PASSED (V120-F1–F4, N1–N3); never left this PC.** [Independent review](captures/review_2026-11-27_v1.20/INDEPENDENT_REVIEW_v1.20.md) As submitted: `pitrac-link` counts Ctrl-C from `main()` on, and acts on it only while an outcome is still to be had; every exit passes one decision point, which `main()` returns whatever follows; a stdout or stderr that takes nothing for 2 s is given up; a command's output is queued and never holds up its stop; after an accepted apply the poweroff is requested before any line; no stdin is no answer. Step 6.3b records 200 µs at 6.25 GS/s on the MSO54B and measures over every cycle in them, the fine scale for looking only. Host tests 349/349, `scope.py` 44/44, `pitrac-link` 110 (all 110 on the Pi; 105 here, five POSIX-only), 173 mutations all caught (168 here, the five POSIX-only ones on the Pi). `build_v1.20/`, Release `Nov 27 2026 10:59:33`, 260576 text / 0 data / 424396 bss, `.bin` SHA256 `2D0F191A…E9A491B9`, UF2 `232D3498…08DFC32D`. See §6 and the top of §10. ❌ **Image 1.19, 2026-11-26: 1.18's machine code with only the version changed; independent confirm review NOT PASSED (V119-F1–F3, N1); never left this PC.** [Independent review](captures/review_2026-11-26_v1.19/INDEPENDENT_REVIEW_v1.19.md) As submitted: `pitrac-link` kept an outcome once had, for every command, whatever stdout, stderr, a Ctrl-C or the port's close then do; a line its stream cannot take goes to the other, an UNKNOWN's ticket included; `cli` output stdout cannot take is counted on stderr, and the exit is the board's. Step 6.3b takes the pin's high time from the period on the same trace, uses the worse side of the 40/60 % threshold, checks the three settings for a common interval, and claims nothing between them. Host tests 349/349, `scope.py` 44/44, `pitrac-link` 87/87 on the Pi (83 here; four POSIX-only), mutations: all 153 caught, 149 on the PC and the four POSIX-only ones (P7, P8, P31, P36) among the Pi tool's 58 on the Pi. `build_v1.19/`, Release `Nov 26 2026 22:28:40`, 260576 text / 0 data / 424396 bss, `.bin` SHA256 `1A18BDEC…03409826`, UF2 `87EEF727…6A1991DB`. See §6 and the top of §10. ❌ **Image 1.18, 2026-11-26: V117-F2/F3 and N1–N3 fixed, V117-F1 answered in `BRINGUP_NEW_BOARD.md` Step 6.3b; independent confirm review NOT PASSED (V118-F1, F2); never left this PC.** [Independent review](captures/review_2026-11-26_v1.18/INDEPENDENT_REVIEW_v1.18.md) As submitted: Step 6.3b measures the drive stretch at the carrier itself and at 150 and 200 kHz, with its uncertainty, and PASS / FAIL / INCONCLUSIVE; `scope.py` takes a record only after its command's own echo; `cli-cancel` is UNKNOWN with the ticket through open, tty setup, query, Ctrl-C and close; the pin rejoins the carrier after its dark with no counter wait (the first pulse may be short, never long); a saved carrier comes back over the beam's own range; a triggered record's trig and base are checked. Host tests 349/349, `scope.py` 44/44, `pitrac-link` 73/73 on the Pi (70 here; three POSIX-only), mutations: all 130 caught (126 on the PC; the Pi tool's 36 on the Pi, P7, P8, P31 and P36 included). `build_v1.18/`, Release `Nov 26 2026 18:30:12`, 260576 text / 0 data / 424396 bss, `.bin` SHA256 `B8A5EA64…2A6B059C`, UF2 `A4EA1491…15436D74`. See §6 and the top of §10. ❌ **Image 1.17, 2026-11-26: V116-F1–F4 fixed; independent confirm review NOT PASSED (V117-F1–F3); never left this PC.** [Independent review](captures/review_2026-11-26_v1.17/INDEPENDENT_REVIEW_v1.17.md) As submitted: the carrier stays within 1–200 kHz on every path, and no change made while the beam runs stretches a pulse on the pin; the 25 % binds the pin, and each board's drive stretch is measured (`BRINGUP_NEW_BOARD.md` Step 6.3b; the owner's decisions, §8). `capture ... id=<n>` says the id back, and `scope.py` takes only its own record, joining a line its read timeout cut. A `cli-cancel` that cannot open or lock the port is UNKNOWN, exit 5, with the ticket. Host tests 348/348, `scope.py` 38/38, `pitrac-link` 70 (68 here; two POSIX-only skipped), mutations 116 of 116 run on the PC caught (three POSIX-only for the Pi). `build_v1.17/`, Release `Nov 26 2026 17:38:39`, 260752 text / 0 data / 424396 bss, `.bin` SHA256 `B4DFE0B6…CBE0A108`, UF2 `A52C4FFC…C0F8797A`. See §6 and the top of §10. ❌ **Image 1.16, 2026-11-26: V115-F1–F7 and N1/N2 fixed; link protocol 4. Independent confirm review NOT PASSED (V116-F1–F4); never left this PC.** [Independent review](captures/review_2026-11-26/INDEPENDENT_REVIEW_v1.16.md) CR LF is one Enter at the USB console; a stop on a dump's last line is too late to cut it; the beam's 25 % is on the PWM's high time (no U9 width assumed); `cal model` and `scan carrier` put the carrier back register for register; every CLI answer names the session; a long `capture` is refused under the watchdog; `scope.py` takes only a whole record. Host tests 345/345, `pitrac-link` 66 (65 here, the POSIX lock skipped), mutations 88 of 88 run on the PC caught. `build_v1.16/`, Release `Nov 26 2026 12:11:17`, 258112 text / 0 data / 424388 bss, `.bin` SHA256 `EE5338B0…933E18AB`, UF2 `FA976500…4633A43DB`. See §6 and the top of §10. ❌ **Image 1.15 independent confirm review NOT PASSED, 2026-11-26 (V115-F1–F7). Hold §8.11. Board 5 stays on bought 1.12 in A, r5 in B.** Both images reproduced byte for byte, 336/336 firmware tests passed. The review found issues in USB capture, the 25 % beam guarantee, calibration restore and Pi outcome recovery. Release `Nov 25 2026 08:07:58`, BIN SHA256 `012CD6AA…919102A4`. [Independent review](captures/review_2026-11-25/INDEPENDENT_REVIEW_v1.15.md) ❌ **Image 1.14, protocol 3. Independent review NOT PASSED 2026-11-25 (V114-F1–F8). Hold §8.11. Board 5 stays on bought 1.12 in A, with r5 in B.** Tickets fix the earlier duplicate execution. Cancellation, the physical beam ceiling, stop handling and outcome recovery still have blockers. Clean host tests 323/323. Release `Nov 24 2026 20:46:56`, `.bin` SHA256 `93C4CAF9…FD16E01F`. See §6 and the top of §10. ❌ **Image 1.13, 2026-11-24: link protocol 2, so the Pi can run any CLI command over the link (the owner's decision, §8), under the CLI's own guards, with a shared live session; `forceoff` / `reset force` / `bootsel force` need `confirm` from the Pi.** Host tests 307/307, mutations 8/8, `pitrac-link` 33/33. **Independent review NOT PASSED (V113-F1 through F6); never left this PC** (§6, "Image 1.13 written"; `BENCH_P8_PI.md` 8.11): `build_v1.13/`, Release `Nov 24 2026 15:48:06`, 251272 text / 0 data / 423424 bss, UF2 SHA256 `E7106B98…D8302E8C`, `.bin` `7715C53E…D2DAD59ABE`. 🟡 **Image 1.12, 2026-11-18: text only.** It retires the J4 printouts and comments after 7c, quotes 7c.1's measured `t_cam` (~0.2 µs) in comments, and makes the 1.11 review's V111-N1/N2 wording changes. Built; host tests 300/300; mutations 2/2; machine code identical to 1.11 apart from the version. **Independent software review PASS with nonblocking wording findings. On Board 5 since 2026-11-23 (A, bought; r5 in B); board 1's install pending** (§6, "Image 1.12" and 2026-11-23): `build_v1.12/`, Release `Nov 18 2026 15:57:13`, 247528 text / 0 data / 422684 bss, UF2 SHA256 `5ABB297C…0D39D377`, `.bin` `DC1B64BE…A56C04EB`. 🟡 **Image 1.11, 2026-11-12: 1.10 with V110-F1 fixed -- `reset` and `bootsel` check again after their 50 ms wait, immediately before the reboot, disarm the watchdog only then, and refuse while POWERING_ON. Built, host tests 299/299, 30/30 mutations; **on board 1 since 2026-11-12, from the Pi (A, bought; 1.7 in B the fallback); `BENCH_P8_PI.md` §8.10 PASS**; independent confirm review PASS (V110-F1 closed, sampled V19-F1 closure complete; V111-N1/N2 nonblocking wording notes)** (§6, "Image 1.11"): `build_v1.11/`, Release `Nov 12 2026 15:42:51`, 247536 text / 0 data / 422684 bss, UF2 SHA256 `E940AE6A…F9B72991`, `.bin` `883D4EFA…CA1CFC31`. ❌ **Image 1.10, 2026-11-12: 1.9 with V19-F1 fixed -- plain `reset`, `bootsel` and `cfg save` count a Pi's 3V3 sensed now as a Pi (`power_pi_maybe_present()`), the FSM unchanged -- and the 1.9 review's two text notes. Built, host tests 298/298, 25/25 mutations; NOT on a board; independent confirm review NOT PASSED (V110-F1: reset/bootsel permission becomes stale during their 50 ms wait)** (§6, "Image 1.10"): `build_v1.10/`, Release `Nov 12 2026 15:13:28`, 246560 text / 0 data / 422684 bss, UF2 SHA256 `F5BF95F2…CFF48060`, `.bin` `ECB0746B…2626029A`. ❌ **Image 1.9, 2026-11-12: 1.8 with the strobe's Pi observed fresh -- the 3V3 sensed now and the power FSM's classification, UNSETTLED when they disagree (V18-F1) -- and V18-N1's comments. Built, host tests 292/292, 17/17 mutations; NOT on a board; confirm review closes V18-F1/N1, but overall NOT PASSED (V19-F1: pre-existing reset/bootsel and config guards trust cached Pi presence)** (§6, "Image 1.9"): `build_v1.9/`, Release `Nov 12 2026 11:06:20`, 245512 text / 0 data / 422684 bss, UF2 SHA256 `0004839E…52247D16`, `.bin` `32409AE6…B57766B9`. ❌ **Image 1.8, 2026-11-12: the strobe may fire with a Pi powered; live mode then arms no watchdog (owner), and a live session ends if a Pi appears or goes away; `level` worded as an aiming aid (V17-N1). Built, host tests 280/280, 11/11 mutations; NOT on a board; independent review NOT PASSED (V18-F1: cached Pi presence defeats the live-session/watchdog rule)** (§6, "Image 1.8"): `build_v1.8/`, Release `Nov 12 2026 10:25:58`, 245072 text / 0 data / 422684 bss, UF2 SHA256 `14D5CBC6…88002DB6`, `.bin` `5E691DCB…4D530463`. The owner approved `BENCH_P8_PI.md` §8.10; the failed review blocks flashing and that test. 🟡 **Image 1.7, 2026-11-11: 1.6 without the all-phase `level` (back to 1.5's current-phase reading) and with the 1.6 review's comment note (V16-N1). It keeps the `cal demod` 30 % floor and phase restore, the saved threshold restored at boot, and `cfg save` naming its fix. Board 4's next image (it shipped on 1.5). Built, host tests PASS; independent review PASS 2026-11-12; **on board 1 since 2026-11-12, from the Pi (`BENCH_P8_PI.md` §8.9b PASS)** (V16-F1/N1 closed; nonblocking wording note V17-N1)** (§6, 2026-11-11, "Image 1.7"): `build_v1.7/`, Release `Nov 11 2026 16:41:14`, 244008 text / 0 data / 422684 bss, UF2 SHA256 `CCB7B931…BA15087B`, `.bin` `F7129CD4…84C94602`, 273/273 host tests, 9/9 mutations caught. ❌ **Image 1.6: independent review NOT PASSED (V16-F1, `level`); never released** (§6, "Image 1.6"). 🟡 **Image 1.5, 2026-11-10: 1.4 with the independent review's three findings fixed (H7-F1 one coherent sample of both strobes; H7-F2 the strobe gate read with the engine stopped, and CAM_TIMEOUT certified only by it; H7-F3 `gpio 10 1` refused with the rail down, a fault or a handshake). Built, host tests PASS; Board 4 shipped on it in partition A (2026-11-11); independent confirm review PASS (H7-F1/F2/F3 closed)** (§6, 2026-11-10, "Image 1.5"): `build_v1.5/`, Release `Nov 10 2026 16:48:47`, 241824 text / 0 data / 422684 bss, UF2 SHA256 `F82A6562…F85374B7`, `.bin` `6ABFDBE4…1716A9AA`, 265/265 host tests, 34/34 mutations caught. 🔴 **Image 1.4, 2026-11-10 (superseded by 1.5; never left this PC; `build_v1.4/` removed): Phase 7 -- the camera handshake in PIO1 (trigger, both strobes, `t_cam`, FIRE at max(first delay, t_cam), `CAM_TIMEOUT`) and a dry camera-gated strobe burst; `cam`, `cam shot`, `cam trig`. Built, host tests PASS; NOT on a board; independent review NOT PASSED (H7-F1/F2/F3; review report in section 6)** (§6, 2026-11-10, "Phase 7 firmware"): `build_v1.4/`, Release `Nov 10 2026 13:46:40`, 240896 text / 0 data / 422676 bss, UF2 SHA256 `96563EF9…48B54134`, `.bin` `3C894686…4F03BCB51`, 246/246 host tests (the PIO programs run in a cycle model), 20/20 mutations caught. 🟡 **Image 1.3, 2026-11-10: the 10 s shutdown holdoff (owner), the flash-update `this boot` label and the released-J8.37 label; built, host tests PASS, not on a board yet** (§6, 2026-11-10, "Image 1.3"): `build_v1.3/`, Release `Nov 10 2026 10:25:37`, 224872 text / 0 data / 422112 bss, UF2 SHA256 `0258B97E…07C3533`, `.bin` `76762B40…766971FD7`, 228/228 host tests, 23/23 Pi-tool, 21/21 shutdown-hook. Never ran on board 1: `BENCH_P8_PI.md` §8.9b runs 1.7 instead (2026-11-12). 🟡 **Image 1.2, 2026-11-10: r5's code with only the version changed; on board 1 since 2026-11-10, installed from the Pi (`BENCH_P8_PI.md` §8.9 PASS)** (§6, 2026-11-10): `build_v1.2/`, Release `Nov 10 2026 09:47:13`, 224728 text / 0 data / 422112 bss, UF2 SHA256 `7B7DBEE3…C24AD6FF`, `.bin` `3EFB1072…2E81CD18`. 🟡 **New image r5, 2026-10-20: r4 with R4-F1 fixed (cleanup counts only when sector 0 reads back all 0x00 or all 0xFF; the test oracle is the boot ROM's own scanner); independent confirm review PASS; flashed on board 1 2026-10-30**, §8.0b PASS, partition table installed 2026-11-02, §8.7 PASS 2026-11-09 (§6, 2026-10-30, 2026-11-02 and 2026-11-09; review: §6, 2026-10-20 r5): Release `Oct 20 2026 14:59:52`, 224720 text / 0 data / 422112 bss, SHA256 `AC5F4493…C272ACF7`, version 1.1, 228/228 host tests, 23/23 Python tests, 83/83 mutations caught. 🟡 **Image r4, 2026-10-20 (superseded by r5): r3 with the review's original update reproductions fixed; R3-F2 confirmed, but confirm review NOT PASSED on R4-F1 (cleanup can miss a surviving header across the first-sector boundary); NOT flashed** (§6, 2026-10-20 r4): Release `Oct 20 2026 11:11:58`, 224568 text / 0 data / 422112 bss, SHA256 `015205B5…10A7FE96`, version 1.1, 224/224 host tests, 23/23 Python tests, 79/79 mutations caught. 🟡 **Image r3, 2026-10-20 (superseded by r4): the Pi serial link and firmware updates from the Pi (A/B partitions, try-before-you-buy, rollback), on top of r2; independent review NOT PASSED, NOT flashed** (§6, 2026-10-20): Release `Oct 20 2026 06:13:43`, 222424 text / 0 data / 421752 bss, SHA256 `BD1E45D7…AD495AA4`, version 1.1, 204/204 host tests, 21/21 Python tests, 52/52 mutations caught. It contains r2 unchanged; both r2 fixes are now confirmed. Two new update findings (failed final header write and reset before Pi restoration), fixed in r4; see the 2026-10-20 independent review in §6. 🟡 **Image r2, 2026-10-19: the review's two findings confirmed fixed in the r3 source review; NOT flashed** (§6, "Review findings fixed"): Release `Oct 19 2026 11:44:38`, 207808 text / 0 data / 123508 bss, SHA256 `841E353E…34398ABF`, 161/161 host tests and 21/21 shutdown-hook tests, 49/49 mutations caught. Round 1 (`Oct 19 2026 06:23:15`) is superseded. It adds: J8.37 driven only while a Pi's 3V3 is up; the USB reboot paths closed; Phase 8.6 halt telemetry (`hist`); the strobe session cap from `strobe cal`; a config-store sequence fix; comment corrections. ✅ **Board 1 runs the live readback fix, flashed 2026-10-16** (Session A dry checks PASS, §6): `Oct 15 2026 22:09:11` (Release, 198840 text / 0 data / 123220 bss, SHA256 `FCC1AF66…18195B57`, 117/117 host tests, 28 mutations: 27 caught, 1 equivalent; independent review: round 1's four findings fixed, rounds 2 and 3 PASS; §6). Before it, board 1 ran fix image `Oct 12 2026 14:43:50` (Release, flashed 2026-10-12): **194344 text / 0 data / 122796 bss**, SHA256 `2D3BD0C1…4FB6471D`, **102/102 host tests**, 25 mutations all caught. Six review rounds (Sol passed round 6). Then the bench found **the ADC running at half rate (DIV 95)**, now fixed, along with first-pass snapshot brackets (§6, 2026-10-12 bench entry). It fixes the ADC0 stale-baseline readback found at 6c Step 2 (§6 2026-10-12). On `14:43:50`, board 1 passed `adc ringtest 100` (200/200 covered) and 6c Steps 1–2 (§6). It replaced `Oct  7 2026 08:07:33` (Release, 184440 text / 0 data / 122720 bss, SHA256 `DE0C6676…2DE80BC2`, 78/78), on which one live pulse at gate 0 latched a false `STROBE_CLAMP` (2026-10-12; no current). 🔴 **Never fire live on the `Oct  7` image.** Board 3 still runs `Oct  5 2026 11:13:55` (13/13 smoke PASS). The 6c build is the 2026-10-05 image plus **strobe 6c/6d live mode** (`strobe live on confirm`: pulses with a setpoint under the staircase / 70 % ceiling / pacing / charge guards, ADC0 readback and verdict per firing, `STROBE_OVERCURRENT` and `STROBE_CLAMP` faults, watchdog armed by the strobe, CLI allowlist, `strobe cal`, `strobe wave`), the "before 6c" §9 items, and two fixes from an independent review (§6 2026-10-07). Dry behaviour (6a/6b) is unchanged. Written: power FSM, safe state, beam carrier + demod, ADC engine (DMA ring, block capture, **triggered capture**, freeze-and-copy), detect (threshold DAC, gated HPF, comparator PIO timing, pass log + retained waveforms), cal (`cal demod`, `cal model`, `scan carrier`), dual-slot config store, service/yield layer, shot sequencer (**test shots from 1.4**: the camera handshake and a dry camera-gated burst; a detected pass ends "not implemented"), **strobe 6a–6d** (PIO0 burst engine + DMA, gate DAC, §15 schedule, charge interlock, A7 fix, live mode), CLI (every numeric argument strictly parsed). ❌ **Not written:** reported ball velocity, Phase 5 onset detector + mic veto, a fired shot from a detected pass (the ball speed, the first delay from the geometry), live current from the shot path, the strobe with a Pi present, persisting the strobe current LUT, the Phase 8 shot messages on the Pi link. Phase 8.6 halt telemetry and the Pi serial link/updates are written; independent review passed on r5 (2026-10-20); hardware acceptance under way on board 1 (§8.0b, 2026-10-30). Phase 8.0–8.5 power/shutdown firmware exists and passed against a **simulated** Pi (1b); no real Pi has been connected. **Committed 2026-10-09 as `a8e08b3`** (all Phase 6 work, tests and docs), at the owner's request. **Everything since `b467166` (2026-10-15), through image 1.11 and the 7c.0 procedure, committed 2026-11-16 at the owner's request; `CHANGELOG.md` at the repo root lists it. Everything since, through image 1.12, Board 5's bring-up, 7c.0–7c.3, the two-camera tools and the focus tools, committed 2026-11-24 at the owner's request (`CHANGELOG.md`, the 2026-11-24 section).** |
+| **Firmware** | ✅ **Image 1.65 r4 (2026-12-04, branch `feature/fw-shot-path`, uncommitted off `1.64` PASS `dd9ed58`): PASSED independent final offline confirm review (0 blocking, 3 optional non-blocking prose/annotation notes `N1`–`N3`, closing r1 F1/F2, r2 F1/N1, and r3 F1) AND INSTALLED ON BOARD 5 OVER ZERO-UNPLUG PI OTA (`1.64 -> 1.65`, Partition B `0x100000` bought, `1.64` intact in Partition A fallback, `TRIAL_BOUGHT_OK`, `clean_board_shutdown_verified`, `power_cuts +0`, `adc ringtest 100` `200/200` widest bracket `17/40` PASS, latched `adcmode burst` & `410 ms` capture refused PASS, `WP0.1` `SHOT_ARMED` `1–10 ms` stalls eliminated `103 -> 0` / max `2,270 us -> 145 us` quiet and `1,180 us -> 151 us` polled, GPIO12 Ready LED `0 -> 1 -> 0` PASS; physical ball-pass dry-then-live bench checks still pending).** [r4 PASS report](captures/review_2026-12-03_v1.65/INDEPENDENT_REVIEW_v1.65_r4.md), [review brief](captures/review_2026-12-03_v1.65/REVIEW_BRIEF_v1.65.md), [acceptance contract](captures/review_2026-12-03_v1.65/ACCEPTANCE.md), prior fail reports [r1](captures/review_2026-12-03_v1.65/INDEPENDENT_REVIEW_v1.65.md) / [r2](captures/review_2026-12-03_v1.65/INDEPENDENT_REVIEW_v1.65_r2.md) / [r3](captures/review_2026-12-03_v1.65/INDEPENDENT_REVIEW_v1.65_r3.md). Release `Dec  4 2026 09:03:20` (`SOURCE_DATE_EPOCH=1796375000`): BIN **`286,612 B`** (`108 B` below `286,720 B` soft target, `8,300 B` below `1.23`'s `294,912 B`, `32,876 B` below `319,488 B` 312 KiB staging cap) SHA-256 `CF94623E0F4BF3C9AF7C538CAD51B864DA8CDC981544E6DD51F05126F7A8465C`; UF2 `573,440 B` SHA-256 `481C5B6A90554FB57368DB00F06E65BF10C837ED952FA154FCB3C4158698FCA0`; ELF `1,868,516 B` SHA-256 `6D84DC91BC680633A07A4252CD271E5E6D7D1923BAD037B07A2BA712216D8603` (all 3 byte-exact across distinct paths; `292,752` text / `0` data / `475,900` bss; `14,108 B` free main RAM above `.heap`; `PICO_STACK_SIZE = 4096 B`, stack bound `2,772 B / 4,096 B`, `1,324 B` margin across `877` functions; `549/549` x64 & Win32, `349/349` mutations, `45/45` `scope.py`, `139/139` Windows `pitrac-link` with 6 POSIX skips, `10/10` `elf_audit.py` + ELF PASS; `detect.pio`, `beam.c`, `strobe_tail.pio`, `strobe_live.c`, `THE GUARD`, and retained RAM unchanged; `power_fsm.c` carries owner-authorized surgical r1 F2 + r3 F1 fixes). ✅ **Image 1.64 (2026-12-03, branch `feature/fw-shot-path`, committed `dd9ed58` off `1.63` PASS `466d115`): PASSED independent final offline review (0 blocking, 1 non-blocking `V164-N2`); now Partition A bought fallback on Board 5 (superseded in B by `1.65`).** [PASS report](captures/review_2026-12-03_v1.64/INDEPENDENT_REVIEW_v1.64.md), [review brief](captures/review_2026-12-03_v1.64/REVIEW_BRIEF_v1.64.md), [acceptance contract](captures/review_2026-12-03_v1.64/ACCEPTANCE.md). Release `Dec  3 2026 12:40:30` (`SOURCE_DATE_EPOCH=1796301630`): BIN **`283,420 B`** (`11,492 B` below `1.23`'s `294,912 B` / 288 KiB OTA cap) SHA-256 `6811C97ACB6AC34064E4254191A04D380224FBD6AB5A31BB20D8277E989461CC`; UF2 `567,296 B` SHA-256 `FB3C301C116C153DFA5BC565E629DABC4218D1E290FFDD50EE763381223727FB`; ELF `1,856,716 B` SHA-256 `AD9F44520AF121DF5CFD1927C4B2F7D7C3AAEB380368B83428FC2E36CBC9800E` (all 3 byte-exact across different paths; `289,560` text / `0` data / `475,864` bss; `14,144 B` free main RAM above `.heap`; `PICO_STACK_SIZE = 4096 B`, stack bound `2,772 B / 4,096 B`, `1,324 B` margin across `870` functions; `536/536` x64 & Win32, `306/306` mutations, `45/45` `scope.py`, `139/139` `pitrac-link` on Windows with 6 POSIX skips; `THE GUARD`, retained RAM, `detect.pio`, `power_fsm.c`, `beam.c`, `strobe_tail.pio`, and `cmd_help`/CLI outputs unchanged). ✅ **Image 1.63 (2026-12-03, branch `feature/fw-shot-path`, committed `466d115` off `1.46` PASS `0e39ec0`): Checkpoint 3 (`WP5` live detected shot; Round 17) PASSED independent offline confirm review (0 blocking, 1 minor reporting-label note `V163-N1`; superseded for Board 5 OTA by `1.64`, never flashed).** [PASS report](captures/review_2026-12-02_v1.63/INDEPENDENT_REVIEW_v1.63.md), [review brief](captures/review_2026-12-02_v1.63/REVIEW_BRIEF_v1.63.md), [acceptance contract](captures/review_2026-12-02_v1.63/ACCEPTANCE.md). Closes `V162-F1`–`F2` and `V162-N1`–`N2` on top of `1.47`–`1.62` NOT PASSED live candidates: implements non-blocking `WP5` live readback FSM (`src/strobe.[ch]`, `src/strobe_live.[ch]`, `src/strobe_tail.pio`, `src/shot.[ch]`), D3 `150 ms` live span / `30 ms` watched window (`STROBE_LIVE_WATCH_MAX_US = 30000u`, `STROBE_LIVE_SPAN_MAX_US = 150000u`; blocking `strobe_run()` stays `30 ms` / behavior-identical), unconditionally $O(N)$-bounded single-pass integer waveform judgement + exact 2-pass 6-bit radix median + 4-sample 32-bit `adc_ring_nb_copy()` (`<= 3,464 us` modeled unconditional upper bound inside both bin-4 `3,839 us` and putter `5,031 us` Phase B launch budgets), `shot_busy()`-confined non-blocking unprimed/primed `adc_5vin_read()` (keeping `!shot_busy()` / `PS_STANDBY` on full `524`-word post-request reads and `src/power_fsm.c` unchanged), explicit `shot arm live` (`cam shot` and dry `shot arm` stay DRY ONLY with `STROBE_REFUSE_GATED_LIVE`), immediate `strobe_safe_off()` on Pi/USB stops, and Protocol 5 `LINK_SHOT_REPORT` `LINK_SHOT_F_LIVE` + per-pulse `peak_ma` + `LINK_SHOT_PEAK_UNWATCHED = 0xFFFFu` (`pi/pitrac_link.py`). Release `Dec  3 2026 03:31:55` (`SOURCE_DATE_EPOCH=1796268715`): BIN `345,460 B` SHA-256 `3E09794ECC9D910170C70C5975ED05163A887537D5B3AD670F8F35146855D50A`; UF2 `691,200 B` SHA-256 `6CDE8FEC23DBCCAD34C137EC9616FA656F5FBC5439B4173BBCCBC606CA6D72F4`; ELF `2,626,272 B` SHA-256 `4133697EBB57E99F9CEB2245B32123E20B50277216E109DD56F666E9336A9A97` (all 3 byte-exact across path lengths 57 and 101; `351,600` text / `0` data / `451,324` bss; `PICO_STACK_SIZE = 4096 B`, independently cross-checked stack bound `2,244 B` FG + `400 B` ordinary `0x80` IRQ = **`2,644 B / 4,096 B`**, `1,452 B` margin across `761` operational functions / `75,928` instructions; `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe` stack `288 B`, `src/{detect.pio,power_fsm.c,beam.c}` unchanged). Host x64 `536/536`, Win32 `536/536`, `scope.py` `45/45` (`0` skips), `pitrac-link` `139/139` on Windows (`6` POSIX skips, `0` warnings), `303/303` verified mutations, LUT `--check` exit `0`. Offline gate cleared for controlled Board 5 prototype bring-up; electrical, optical, and on-board latency validation remain separate bench work. ❌ **Images 1.47–1.62 NOT PASSED** (Checkpoint 3 Rounds 1–16; never flashed; see §6 and §10). ✅ **Image 1.46 (2026-12-01, branch `feature/fw-shot-path`, committed `0e39ec0`): Checkpoint 2 (WP3 dry + WP4 + WP6-dry Protocol 5; Round 17) PASSED independent offline confirm review (DRY ONLY; 0 blocking, 0 non-blocking; NOT flashed, zero hardware acceptance).** [PASS report](captures/review_2026-11-30_v1.46/INDEPENDENT_REVIEW_v1.46.md), [review brief](captures/review_2026-11-30_v1.46/REVIEW_BRIEF_v1.46.md), [acceptance contract](captures/review_2026-11-30_v1.46/ACCEPTANCE.md). Closes `V145-F1`/`V145-F2`/`V145-F3` on top of `1.30`–`1.45` NOT PASSED dry candidates (no firmware C defect identified in `1.43`–`1.45` reviews; no firmware C changes in `1.44`–`1.46`; address-keyed executable bodies & `SymbolTable` disambiguating colliding file-local C names in both TU orders while preserving same-address alias merging, iterative multi-hop veneer chain resolution `_resolve_veneer_chain()` with cycle detection across IRQ/alarm/stdio/priority scans, and strict allowlist-based `_prove_stack_slot0_store()` rejecting `stl`/`stlex`/`strex`/partial-width/SP-alias writes, with single `ANALYZER_VERSION = "v1.46"` constant in `stack_bound_v146.py`; independently cross-checked on the shipping ELF: `682` operational nodes / `61,563` unique instructions, `2,220 B` FG + `400 B` ordinary `0x80` IRQ = `2,620 B / 4,096 B`, `1,476 B` margin). Release `Dec  2 2026 00:00:00` (`SOURCE_DATE_EPOCH=1796169600`): BIN 301508 B SHA256 `8B5F5F3E44511CFD65CB2BD941D9BD2B1D7E7C23FBBFDEEFF30BD601CE449E2B`; UF2 603136 B SHA256 `27275C38AD3CA21D1E31FEB30539A96CBA2F4C800590E9F9FF3824FC26401D0F`; ELF 2373500 B SHA256 `9F6789512CB4C959E4617B45FEE2E0117500EC117D3DB51E625F8B7238736718` (all 3 byte-exact across fresh builds at path lengths 61 and 101; 307648 text / 0 data / 446116 bss; `PICO_STACK_SIZE=4096 B`, `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe` stack `288 B`, `STROBE_LIVE_SPAN_MAX_US = 30000u`, `STROBE_REFUSE_GATED_LIVE` enforced, `detect.pio`/`power_fsm.c`/`beam.c` unchanged). Host x64 454/454, Win32 454/454, `scope.py` 45/45 (0 skips), `pitrac-link` 138/138 on Windows (6 POSIX skips, 0 warnings/unraisables), 173/173 verified mutations, LUT `--check` exit 0. Software/artifact gate cleared (DRY ONLY); owner bench checks and Checkpoint 3 (`1.47+` live `WP5`) are separate gates. ❌ **Image 1.45 NOT PASSED (Checkpoint 2 Round 16, DRY ONLY; `V145-F1`–`F3`, 0 non-blocking; no firmware C defect identified; NOT flashed):** [1.45 report](captures/review_2026-11-30_v1.45/INDEPENDENT_REVIEW_v1.45.md). ❌ **Image 1.44 NOT PASSED (Checkpoint 2 Round 15, DRY ONLY; `V144-F1`–`F2`, `N1`–`N2`; no firmware C defect identified; NOT flashed):** [1.44 report](captures/review_2026-11-30_v1.44/INDEPENDENT_REVIEW_v1.44.md). ❌ **Image 1.43 NOT PASSED (Checkpoint 2 Round 14, DRY ONLY; `V143-F1`–`F2`, `N1`–`N3`; no firmware C defect identified; NOT flashed):** [1.43 report](captures/review_2026-11-30_v1.43/INDEPENDENT_REVIEW_v1.43.md). ❌ **Image 1.42 NOT PASSED (Checkpoint 2 Round 13, DRY ONLY; `V142-F1`–`F3`, `N1`; NOT flashed):** [1.42 report](captures/review_2026-11-30_v1.42/INDEPENDENT_REVIEW_v1.42.md). ❌ **Image 1.41 NOT PASSED (Checkpoint 2 Round 12, DRY ONLY; `V141-F1`–`F5`, `N1`–`N2`; NOT flashed):** [1.41 report](captures/review_2026-11-30_v1.41/INDEPENDENT_REVIEW_v1.41.md). ❌ **Image 1.40 NOT PASSED (Checkpoint 2 Round 11, DRY ONLY; `V140-F1`–`F4`, `N1`–`N2`; NOT flashed):** [1.40 report](captures/review_2026-11-30_v1.40/INDEPENDENT_REVIEW_v1.40.md). ❌ **Image 1.39 NOT PASSED (Checkpoint 2 Round 10, DRY ONLY; `V139-F1`–`F3`, `N1`; NOT flashed):** [1.39 report](captures/review_2026-11-30_v1.39/INDEPENDENT_REVIEW_v1.39.md). ❌ **Image 1.38 NOT PASSED (Checkpoint 2 Round 9, DRY ONLY; `V138-F1`–`F3`, 0 non-blocking; NOT flashed):** [1.38 report](captures/review_2026-11-30_v1.38/INDEPENDENT_REVIEW_v1.38.md). ❌ **Image 1.37 NOT PASSED (Checkpoint 2 Round 8, DRY ONLY; `V137-F1`–`F4`, `N1`; NOT flashed):** [1.37 report](captures/review_2026-11-30_v1.37/INDEPENDENT_REVIEW_v1.37.md). ❌ **Image 1.36 NOT PASSED (Checkpoint 2 Round 7, DRY ONLY; `V136-F1`–`F4`, `N1`–`N2`; NOT flashed):** [1.36 report](captures/review_2026-11-30_v1.36/INDEPENDENT_REVIEW_v1.36.md). ❌ **Image 1.35 NOT PASSED (Checkpoint 2 Round 6, DRY ONLY; `V135-F1`–`F4`, `N1`–`N2`; NOT flashed):** [1.35 report](captures/review_2026-11-30_v1.35/INDEPENDENT_REVIEW_v1.35.md). ❌ **Image 1.34 NOT PASSED (Checkpoint 2 Round 5, DRY ONLY; `V134-F1`–`F5`, `N1`–`N3`; NOT flashed):** [1.34 report](captures/review_2026-11-30_v1.34/INDEPENDENT_REVIEW_v1.34.md). ❌ **Image 1.33 NOT PASSED (Checkpoint 2 Round 4, DRY ONLY; `V133-F1`–`F6`, `N1`–`N4`; NOT flashed):** [1.33 report](captures/review_2026-11-30_v1.33/INDEPENDENT_REVIEW_v1.33.md). ❌ **Image 1.32 NOT PASSED (Checkpoint 2 Round 3, DRY ONLY; `V132-F1`–`F7`, `N1`–`N4`; never flashed; [1.32 report](captures/review_2026-11-30_v1.32/INDEPENDENT_REVIEW_v1.32.md)).** ❌ **Image 1.31 NOT PASSED (Checkpoint 2 Round 2, DRY ONLY; `V131-F1`–`F9`, `N1`–`N5`; never flashed; [1.31 report](captures/review_2026-11-30_v1.31/INDEPENDENT_REVIEW_v1.31.md)).** ❌ **Image 1.30 NOT PASSED (Checkpoint 2 Round 1, DRY ONLY; `V130-F1`–`F6`, `N1`–`N3`; never flashed; [1.30 brief](captures/review_2026-11-30_v1.30/REVIEW_BRIEF_v1.30.md)).** Checkpoint 3 (`WP5` live detected shot) is NOT assigned to `1.30`–`1.46` (next minor `1.47+` after Checkpoint 2 PASS). ✅ **Image 1.29 (2026-11-30, branch `feature/fw-shot-path`): Checkpoint 1 (WP0–WP2) PASSED independent offline software & artifact review (0 blocking `V129-F`, 3 non-blocking `V129-N1`–`N3`); NOT flashed (zero hardware acceptance).** [PASS report](captures/review_2026-11-30_v1.29/INDEPENDENT_REVIEW_v1.29.md), [closure brief](captures/review_2026-11-30_v1.29/REVIEW_BRIEF_v1.29.md). Closes `V128-F1`–`F2` and `N1` on top of all `1.24`–`1.28` closures and reviewed `1.23`: switches `detect_shot_poll()` from raw GPIO46 pin samples to PIO-domain continuous idle confirmation via `detect.pio`'s `wait 1 pin 0` PC (`DETECT_PIO_IDLE_PC_OFFSET = 1u`, `DETECT_PIO_QUIET_MARGIN_US = 2u`, `detect_shot_pio_is_active()`, `src/detect.pio` unchanged), eliminating duplicate events across all 75 SM phases at offsets 0 and 24 on both the two-notch and 81-notch traces (V128-F1); checks `s_ring_dma_unsafe || s_mode_busy` BEFORE `s_bench_capture` in `adc_5vin_read()` and makes `adc_capture()` / `adc_capture_triggered()` refuse entry or abort before arming capture DMA when `s_ring_dma_unsafe` is set, keeping `ADC_5VIN_STALLED` visible so real `power_fsm.c` refuses `STANDBY` immediately and drops a `BENCH_RUNNING` latch with `FAULT_SUPPLY_UNREADABLE` after the existing 500 ms debounce (6th 100 ms monitor step), while retaining healthy capture's `21/21` `NOT_SAMPLED` behavior (V128-F2, V128-N1). Non-blocking follow-ups for Checkpoint 2: `V129-N1` (`adc_read_avg` baseline 256 ch5 reads on first stop failure), `V129-N2` (`cli.c` mapping `ADC_TRIG_ERROR` to `ERR: bad arguments`), `V129-N3` (parameterize `cam_pio_test.c` full 75-phase notch sweeps over both offsets 0 and 24). Release `Dec  1 2026 01:20:08` (`SOURCE_DATE_EPOCH=1796088008`): BIN 271468 B SHA256 `7A35EEFC88043F38D433A634FB91FBBCA1F5BC1B69666475FEF91C44A8F70E57`; UF2 543232 B SHA256 `E523062E245D9429BA14E3E44968AC39C4ADC95FEC659114FAD91BAE6C025F4F`; ELF 275560 text / 0 data / 425532 bss (`s_mirror`/`s_notes` unchanged, `cmd_strobe` stack `288 B`, `STROBE_LIVE_SPAN_MAX_US = 30000u`). Host x64 388/388, full Win32 32-bit 388/388, `scope.py` 44/44, `pitrac-link` 135/135 on Windows (6 POSIX skips), `lut_from_controller.py --check` exit 0, 77/77 mutations caught (`tree_hash.py` `differ: none`). Software/host/PIO-sim/Release-object gate cleared; board procedures and hardware acceptance remain separate owner-run gates. ❌ **Image 1.28 NOT PASSED** (`V128-F1`–`F2`, `N1`; all `1.27` reproduction cases confirmed closed; never flashed; [1.28 report](captures/review_2026-11-30_v1.28/INDEPENDENT_REVIEW_v1.28.md)). ❌ **Image 1.27 NOT PASSED** (`V127-F1`–`F3`, `N1`; all `1.26` reproduction vectors confirmed closed; never flashed; [1.27 report](captures/review_2026-11-30_v1.27/INDEPENDENT_REVIEW_v1.27.md)). ❌ **Image 1.26 NOT PASSED** (`V126-F1`–`F4`, `N1`–`N2`; never flashed; [1.26 report](captures/review_2026-11-30_v1.26/INDEPENDENT_REVIEW_v1.26.md)). ❌ **Image 1.25 NOT PASSED** (`V125-F1`–`F3`, `N1`–`N2`; all `1.24` counterexamples confirmed closed; never flashed; [1.25 report](captures/review_2026-11-30_v1.25/INDEPENDENT_REVIEW_v1.25.md)). ❌ **Image 1.24 NOT PASSED** (`V124-F1`–`F6`, `N1`–`N4`; never flashed; [1.24 report](captures/review_2026-11-30_v1.24/INDEPENDENT_REVIEW_v1.24.md)). **1.22 NOT PASSED** (V122-F1: pending stop missed on retry wait EIO). **1.23 and its matching Pi client passed independent confirm review** (V122-F1 closed; no new findings), not flashed. [PASS report](captures/review_2026-11-27_v1.23/INDEPENDENT_REVIEW_v1.23.md). Release `Nov 27 2026 22:52:29`: BIN 256484 B SHA256 `20C16DD515F4CED944C6DDBB24F3FDAE1DC688DC89351892E9BB67782570A641`; UF2 513024 B SHA256 `6F5606E7838D96F99F5C0FEACFB6C80E96ADABDDAA97B8C86F507FB86A210028`. Board 5 remains on bought 1.12 in A, r5 in B. Software gate cleared; owner-run section 8.11 starts at Step 0. No hardware acceptance yet. [1.22 report](captures/review_2026-11-27_v1.22/INDEPENDENT_REVIEW_v1.22.md); 1.21 NOT PASSED (V121-F1-F4); see sections 6 and 10. ❌ **Image 1.20, 2026-11-27: 1.19's machine code with only the version changed (15 bytes differ: the minor and the build stamp); independent confirm review NOT PASSED (V120-F1–F4, N1–N3); never left this PC.** [Independent review](captures/review_2026-11-27_v1.20/INDEPENDENT_REVIEW_v1.20.md) As submitted: `pitrac-link` counts Ctrl-C from `main()` on, and acts on it only while an outcome is still to be had; every exit passes one decision point, which `main()` returns whatever follows; a stdout or stderr that takes nothing for 2 s is given up; a command's output is queued and never holds up its stop; after an accepted apply the poweroff is requested before any line; no stdin is no answer. Step 6.3b records 200 µs at 6.25 GS/s on the MSO54B and measures over every cycle in them, the fine scale for looking only. Host tests 349/349, `scope.py` 44/44, `pitrac-link` 110 (all 110 on the Pi; 105 here, five POSIX-only), 173 mutations all caught (168 here, the five POSIX-only ones on the Pi). `build_v1.20/`, Release `Nov 27 2026 10:59:33`, 260576 text / 0 data / 424396 bss, `.bin` SHA256 `2D0F191A…E9A491B9`, UF2 `232D3498…08DFC32D`. See §6 and the top of §10. ❌ **Image 1.19, 2026-11-26: 1.18's machine code with only the version changed; independent confirm review NOT PASSED (V119-F1–F3, N1); never left this PC.** [Independent review](captures/review_2026-11-26_v1.19/INDEPENDENT_REVIEW_v1.19.md) As submitted: `pitrac-link` kept an outcome once had, for every command, whatever stdout, stderr, a Ctrl-C or the port's close then do; a line its stream cannot take goes to the other, an UNKNOWN's ticket included; `cli` output stdout cannot take is counted on stderr, and the exit is the board's. Step 6.3b takes the pin's high time from the period on the same trace, uses the worse side of the 40/60 % threshold, checks the three settings for a common interval, and claims nothing between them. Host tests 349/349, `scope.py` 44/44, `pitrac-link` 87/87 on the Pi (83 here; four POSIX-only), mutations: all 153 caught, 149 on the PC and the four POSIX-only ones (P7, P8, P31, P36) among the Pi tool's 58 on the Pi. `build_v1.19/`, Release `Nov 26 2026 22:28:40`, 260576 text / 0 data / 424396 bss, `.bin` SHA256 `1A18BDEC…03409826`, UF2 `87EEF727…6A1991DB`. See §6 and the top of §10. ❌ **Image 1.18, 2026-11-26: V117-F2/F3 and N1–N3 fixed, V117-F1 answered in `BRINGUP_NEW_BOARD.md` Step 6.3b; independent confirm review NOT PASSED (V118-F1, F2); never left this PC.** [Independent review](captures/review_2026-11-26_v1.18/INDEPENDENT_REVIEW_v1.18.md) As submitted: Step 6.3b measures the drive stretch at the carrier itself and at 150 and 200 kHz, with its uncertainty, and PASS / FAIL / INCONCLUSIVE; `scope.py` takes a record only after its command's own echo; `cli-cancel` is UNKNOWN with the ticket through open, tty setup, query, Ctrl-C and close; the pin rejoins the carrier after its dark with no counter wait (the first pulse may be short, never long); a saved carrier comes back over the beam's own range; a triggered record's trig and base are checked. Host tests 349/349, `scope.py` 44/44, `pitrac-link` 73/73 on the Pi (70 here; three POSIX-only), mutations: all 130 caught (126 on the PC; the Pi tool's 36 on the Pi, P7, P8, P31 and P36 included). `build_v1.18/`, Release `Nov 26 2026 18:30:12`, 260576 text / 0 data / 424396 bss, `.bin` SHA256 `B8A5EA64…2A6B059C`, UF2 `A4EA1491…15436D74`. See §6 and the top of §10. ❌ **Image 1.17, 2026-11-26: V116-F1–F4 fixed; independent confirm review NOT PASSED (V117-F1–F3); never left this PC.** [Independent review](captures/review_2026-11-26_v1.17/INDEPENDENT_REVIEW_v1.17.md) As submitted: the carrier stays within 1–200 kHz on every path, and no change made while the beam runs stretches a pulse on the pin; the 25 % binds the pin, and each board's drive stretch is measured (`BRINGUP_NEW_BOARD.md` Step 6.3b; the owner's decisions, §8). `capture ... id=<n>` says the id back, and `scope.py` takes only its own record, joining a line its read timeout cut. A `cli-cancel` that cannot open or lock the port is UNKNOWN, exit 5, with the ticket. Host tests 348/348, `scope.py` 38/38, `pitrac-link` 70 (68 here; two POSIX-only skipped), mutations 116 of 116 run on the PC caught (three POSIX-only for the Pi). `build_v1.17/`, Release `Nov 26 2026 17:38:39`, 260752 text / 0 data / 424396 bss, `.bin` SHA256 `B4DFE0B6…CBE0A108`, UF2 `A52C4FFC…C0F8797A`. See §6 and the top of §10. ❌ **Image 1.16, 2026-11-26: V115-F1–F7 and N1/N2 fixed; link protocol 4. Independent confirm review NOT PASSED (V116-F1–F4); never left this PC.** [Independent review](captures/review_2026-11-26/INDEPENDENT_REVIEW_v1.16.md) CR LF is one Enter at the USB console; a stop on a dump's last line is too late to cut it; the beam's 25 % is on the PWM's high time (no U9 width assumed); `cal model` and `scan carrier` put the carrier back register for register; every CLI answer names the session; a long `capture` is refused under the watchdog; `scope.py` takes only a whole record. Host tests 345/345, `pitrac-link` 66 (65 here, the POSIX lock skipped), mutations 88 of 88 run on the PC caught. `build_v1.16/`, Release `Nov 26 2026 12:11:17`, 258112 text / 0 data / 424388 bss, `.bin` SHA256 `EE5338B0…933E18AB`, UF2 `FA976500…4633A43DB`. See §6 and the top of §10. ❌ **Image 1.15 independent confirm review NOT PASSED, 2026-11-26 (V115-F1–F7). Hold §8.11. Board 5 stays on bought 1.12 in A, r5 in B.** Both images reproduced byte for byte, 336/336 firmware tests passed. The review found issues in USB capture, the 25 % beam guarantee, calibration restore and Pi outcome recovery. Release `Nov 25 2026 08:07:58`, BIN SHA256 `012CD6AA…919102A4`. [Independent review](captures/review_2026-11-25/INDEPENDENT_REVIEW_v1.15.md) ❌ **Image 1.14, protocol 3. Independent review NOT PASSED 2026-11-25 (V114-F1–F8). Hold §8.11. Board 5 stays on bought 1.12 in A, with r5 in B.** Tickets fix the earlier duplicate execution. Cancellation, the physical beam ceiling, stop handling and outcome recovery still have blockers. Clean host tests 323/323. Release `Nov 24 2026 20:46:56`, `.bin` SHA256 `93C4CAF9…FD16E01F`. See §6 and the top of §10. ❌ **Image 1.13, 2026-11-24: link protocol 2, so the Pi can run any CLI command over the link (the owner's decision, §8), under the CLI's own guards, with a shared live session; `forceoff` / `reset force` / `bootsel force` need `confirm` from the Pi.** Host tests 307/307, mutations 8/8, `pitrac-link` 33/33. **Independent review NOT PASSED (V113-F1 through F6); never left this PC** (§6, "Image 1.13 written"; `BENCH_P8_PI.md` 8.11): `build_v1.13/`, Release `Nov 24 2026 15:48:06`, 251272 text / 0 data / 423424 bss, UF2 SHA256 `E7106B98…D8302E8C`, `.bin` `7715C53E…D2DAD59ABE`. 🟡 **Image 1.12, 2026-11-18: text only.** It retires the J4 printouts and comments after 7c, quotes 7c.1's measured `t_cam` (~0.2 µs) in comments, and makes the 1.11 review's V111-N1/N2 wording changes. Built; host tests 300/300; mutations 2/2; machine code identical to 1.11 apart from the version. **Independent software review PASS with nonblocking wording findings. On Board 5 since 2026-11-23 (A, bought; r5 in B); board 1's install pending** (§6, "Image 1.12" and 2026-11-23): `build_v1.12/`, Release `Nov 18 2026 15:57:13`, 247528 text / 0 data / 422684 bss, UF2 SHA256 `5ABB297C…0D39D377`, `.bin` `DC1B64BE…A56C04EB`. 🟡 **Image 1.11, 2026-11-12: 1.10 with V110-F1 fixed -- `reset` and `bootsel` check again after their 50 ms wait, immediately before the reboot, disarm the watchdog only then, and refuse while POWERING_ON. Built, host tests 299/299, 30/30 mutations; **on board 1 since 2026-11-12, from the Pi (A, bought; 1.7 in B the fallback); `BENCH_P8_PI.md` §8.10 PASS**; independent confirm review PASS (V110-F1 closed, sampled V19-F1 closure complete; V111-N1/N2 nonblocking wording notes)** (§6, "Image 1.11"): `build_v1.11/`, Release `Nov 12 2026 15:42:51`, 247536 text / 0 data / 422684 bss, UF2 SHA256 `E940AE6A…F9B72991`, `.bin` `883D4EFA…CA1CFC31`. ❌ **Image 1.10, 2026-11-12: 1.9 with V19-F1 fixed -- plain `reset`, `bootsel` and `cfg save` count a Pi's 3V3 sensed now as a Pi (`power_pi_maybe_present()`), the FSM unchanged -- and the 1.9 review's two text notes. Built, host tests 298/298, 25/25 mutations; NOT on a board; independent confirm review NOT PASSED (V110-F1: reset/bootsel permission becomes stale during their 50 ms wait)** (§6, "Image 1.10"): `build_v1.10/`, Release `Nov 12 2026 15:13:28`, 246560 text / 0 data / 422684 bss, UF2 SHA256 `F5BF95F2…CFF48060`, `.bin` `ECB0746B…2626029A`. ❌ **Image 1.9, 2026-11-12: 1.8 with the strobe's Pi observed fresh -- the 3V3 sensed now and the power FSM's classification, UNSETTLED when they disagree (V18-F1) -- and V18-N1's comments. Built, host tests 292/292, 17/17 mutations; NOT on a board; confirm review closes V18-F1/N1, but overall NOT PASSED (V19-F1: pre-existing reset/bootsel and config guards trust cached Pi presence)** (§6, "Image 1.9"): `build_v1.9/`, Release `Nov 12 2026 11:06:20`, 245512 text / 0 data / 422684 bss, UF2 SHA256 `0004839E…52247D16`, `.bin` `32409AE6…B57766B9`. ❌ **Image 1.8, 2026-11-12: the strobe may fire with a Pi powered; live mode then arms no watchdog (owner), and a live session ends if a Pi appears or goes away; `level` worded as an aiming aid (V17-N1). Built, host tests 280/280, 11/11 mutations; NOT on a board; independent review NOT PASSED (V18-F1: cached Pi presence defeats the live-session/watchdog rule)** (§6, "Image 1.8"): `build_v1.8/`, Release `Nov 12 2026 10:25:58`, 245072 text / 0 data / 422684 bss, UF2 SHA256 `14D5CBC6…88002DB6`, `.bin` `5E691DCB…4D530463`. The owner approved `BENCH_P8_PI.md` §8.10; the failed review blocks flashing and that test. 🟡 **Image 1.7, 2026-11-11: 1.6 without the all-phase `level` (back to 1.5's current-phase reading) and with the 1.6 review's comment note (V16-N1). It keeps the `cal demod` 30 % floor and phase restore, the saved threshold restored at boot, and `cfg save` naming its fix. Board 4's next image (it shipped on 1.5). Built, host tests PASS; independent review PASS 2026-11-12; **on board 1 since 2026-11-12, from the Pi (`BENCH_P8_PI.md` §8.9b PASS)** (V16-F1/N1 closed; nonblocking wording note V17-N1)** (§6, 2026-11-11, "Image 1.7"): `build_v1.7/`, Release `Nov 11 2026 16:41:14`, 244008 text / 0 data / 422684 bss, UF2 SHA256 `CCB7B931…BA15087B`, `.bin` `F7129CD4…84C94602`, 273/273 host tests, 9/9 mutations caught. ❌ **Image 1.6: independent review NOT PASSED (V16-F1, `level`); never released** (§6, "Image 1.6"). 🟡 **Image 1.5, 2026-11-10: 1.4 with the independent review's three findings fixed (H7-F1 one coherent sample of both strobes; H7-F2 the strobe gate read with the engine stopped, and CAM_TIMEOUT certified only by it; H7-F3 `gpio 10 1` refused with the rail down, a fault or a handshake). Built, host tests PASS; Board 4 shipped on it in partition A (2026-11-11); independent confirm review PASS (H7-F1/F2/F3 closed)** (§6, 2026-11-10, "Image 1.5"): `build_v1.5/`, Release `Nov 10 2026 16:48:47`, 241824 text / 0 data / 422684 bss, UF2 SHA256 `F82A6562…F85374B7`, `.bin` `6ABFDBE4…1716A9AA`, 265/265 host tests, 34/34 mutations caught. 🔴 **Image 1.4, 2026-11-10 (superseded by 1.5; never left this PC; `build_v1.4/` removed): Phase 7 -- the camera handshake in PIO1 (trigger, both strobes, `t_cam`, FIRE at max(first delay, t_cam), `CAM_TIMEOUT`) and a dry camera-gated strobe burst; `cam`, `cam shot`, `cam trig`. Built, host tests PASS; NOT on a board; independent review NOT PASSED (H7-F1/F2/F3; review report in section 6)** (§6, 2026-11-10, "Phase 7 firmware"): `build_v1.4/`, Release `Nov 10 2026 13:46:40`, 240896 text / 0 data / 422676 bss, UF2 SHA256 `96563EF9…48B54134`, `.bin` `3C894686…4F03BCB51`, 246/246 host tests (the PIO programs run in a cycle model), 20/20 mutations caught. 🟡 **Image 1.3, 2026-11-10: the 10 s shutdown holdoff (owner), the flash-update `this boot` label and the released-J8.37 label; built, host tests PASS, not on a board yet** (§6, 2026-11-10, "Image 1.3"): `build_v1.3/`, Release `Nov 10 2026 10:25:37`, 224872 text / 0 data / 422112 bss, UF2 SHA256 `0258B97E…07C3533`, `.bin` `76762B40…766971FD7`, 228/228 host tests, 23/23 Pi-tool, 21/21 shutdown-hook. Never ran on board 1: `BENCH_P8_PI.md` §8.9b runs 1.7 instead (2026-11-12). 🟡 **Image 1.2, 2026-11-10: r5's code with only the version changed; on board 1 since 2026-11-10, installed from the Pi (`BENCH_P8_PI.md` §8.9 PASS)** (§6, 2026-11-10): `build_v1.2/`, Release `Nov 10 2026 09:47:13`, 224728 text / 0 data / 422112 bss, UF2 SHA256 `7B7DBEE3…C24AD6FF`, `.bin` `3EFB1072…2E81CD18`. 🟡 **New image r5, 2026-10-20: r4 with R4-F1 fixed (cleanup counts only when sector 0 reads back all 0x00 or all 0xFF; the test oracle is the boot ROM's own scanner); independent confirm review PASS; flashed on board 1 2026-10-30**, §8.0b PASS, partition table installed 2026-11-02, §8.7 PASS 2026-11-09 (§6, 2026-10-30, 2026-11-02 and 2026-11-09; review: §6, 2026-10-20 r5): Release `Oct 20 2026 14:59:52`, 224720 text / 0 data / 422112 bss, SHA256 `AC5F4493…C272ACF7`, version 1.1, 228/228 host tests, 23/23 Python tests, 83/83 mutations caught. 🟡 **Image r4, 2026-10-20 (superseded by r5): r3 with the review's original update reproductions fixed; R3-F2 confirmed, but confirm review NOT PASSED on R4-F1 (cleanup can miss a surviving header across the first-sector boundary); NOT flashed** (§6, 2026-10-20 r4): Release `Oct 20 2026 11:11:58`, 224568 text / 0 data / 422112 bss, SHA256 `015205B5…10A7FE96`, version 1.1, 224/224 host tests, 23/23 Python tests, 79/79 mutations caught. 🟡 **Image r3, 2026-10-20 (superseded by r4): the Pi serial link and firmware updates from the Pi (A/B partitions, try-before-you-buy, rollback), on top of r2; independent review NOT PASSED, NOT flashed** (§6, 2026-10-20): Release `Oct 20 2026 06:13:43`, 222424 text / 0 data / 421752 bss, SHA256 `BD1E45D7…AD495AA4`, version 1.1, 204/204 host tests, 21/21 Python tests, 52/52 mutations caught. It contains r2 unchanged; both r2 fixes are now confirmed. Two new update findings (failed final header write and reset before Pi restoration), fixed in r4; see the 2026-10-20 independent review in §6. 🟡 **Image r2, 2026-10-19: the review's two findings confirmed fixed in the r3 source review; NOT flashed** (§6, "Review findings fixed"): Release `Oct 19 2026 11:44:38`, 207808 text / 0 data / 123508 bss, SHA256 `841E353E…34398ABF`, 161/161 host tests and 21/21 shutdown-hook tests, 49/49 mutations caught. Round 1 (`Oct 19 2026 06:23:15`) is superseded. It adds: J8.37 driven only while a Pi's 3V3 is up; the USB reboot paths closed; Phase 8.6 halt telemetry (`hist`); the strobe session cap from `strobe cal`; a config-store sequence fix; comment corrections. ✅ **Board 1 runs the live readback fix, flashed 2026-10-16** (Session A dry checks PASS, §6): `Oct 15 2026 22:09:11` (Release, 198840 text / 0 data / 123220 bss, SHA256 `FCC1AF66…18195B57`, 117/117 host tests, 28 mutations: 27 caught, 1 equivalent; independent review: round 1's four findings fixed, rounds 2 and 3 PASS; §6). Before it, board 1 ran fix image `Oct 12 2026 14:43:50` (Release, flashed 2026-10-12): **194344 text / 0 data / 122796 bss**, SHA256 `2D3BD0C1…4FB6471D`, **102/102 host tests**, 25 mutations all caught. Six review rounds (Sol passed round 6). Then the bench found **the ADC running at half rate (DIV 95)**, now fixed, along with first-pass snapshot brackets (§6, 2026-10-12 bench entry). It fixes the ADC0 stale-baseline readback found at 6c Step 2 (§6 2026-10-12). On `14:43:50`, board 1 passed `adc ringtest 100` (200/200 covered) and 6c Steps 1–2 (§6). It replaced `Oct  7 2026 08:07:33` (Release, 184440 text / 0 data / 122720 bss, SHA256 `DE0C6676…2DE80BC2`, 78/78), on which one live pulse at gate 0 latched a false `STROBE_CLAMP` (2026-10-12; no current). 🔴 **Never fire live on the `Oct  7` image.** Board 3 still runs `Oct  5 2026 11:13:55` (13/13 smoke PASS). The 6c build is the 2026-10-05 image plus **strobe 6c/6d live mode** (`strobe live on confirm`: pulses with a setpoint under the staircase / 70 % ceiling / pacing / charge guards, ADC0 readback and verdict per firing, `STROBE_OVERCURRENT` and `STROBE_CLAMP` faults, watchdog armed by the strobe, CLI allowlist, `strobe cal`, `strobe wave`), the "before 6c" §9 items, and two fixes from an independent review (§6 2026-10-07). Dry behaviour (6a/6b) is unchanged. Written: power FSM, safe state, beam carrier + demod, ADC engine (DMA ring, block capture, **triggered capture**, freeze-and-copy), detect (threshold DAC, gated HPF, comparator PIO timing, pass log + retained waveforms), cal (`cal demod`, `cal model`, `scan carrier`), dual-slot config store, service/yield layer, shot sequencer (**test shots from 1.4**: the camera handshake and a dry camera-gated burst; a detected pass ends "not implemented"), **strobe 6a–6d** (PIO0 burst engine + DMA, gate DAC, §15 schedule, charge interlock, A7 fix, live mode), CLI (every numeric argument strictly parsed). ❌ **Not written:** reported ball velocity, Phase 5 onset detector + mic veto, a fired shot from a detected pass (the ball speed, the first delay from the geometry), live current from the shot path, the strobe with a Pi present, persisting the strobe current LUT, the Phase 8 shot messages on the Pi link. Phase 8.6 halt telemetry and the Pi serial link/updates are written; independent review passed on r5 (2026-10-20); hardware acceptance under way on board 1 (§8.0b, 2026-10-30). Phase 8.0–8.5 power/shutdown firmware exists and passed against a **simulated** Pi (1b); no real Pi has been connected. **Committed 2026-10-09 as `a8e08b3`** (all Phase 6 work, tests and docs), at the owner's request. **Everything since `b467166` (2026-10-15), through image 1.11 and the 7c.0 procedure, committed 2026-11-16 at the owner's request; `CHANGELOG.md` at the repo root lists it. Everything since, through image 1.12, Board 5's bring-up, 7c.0–7c.3, the two-camera tools and the focus tools, committed 2026-11-24 at the owner's request (`CHANGELOG.md`, the 2026-11-24 section).** |
 | **Bench work done** | ✅ Phases 0, 0.5, 1, 1b, 1c, 2 previously passed; **power-request regression found 2026-09-18**, fixed, and ✅ **BENCH.md Test 6 PASS (owner-reported 2026-09-28)**; see §6/§10. ✅ **Phase 3 §3.1–3.6 on board 3** — §3.6b is a *design finding* (Q8 ×7.43, CR-02), §3.6 Check 2 PASS. ✅ **Phase 5 mic bring-up** (2026-08-31). ✅ Board 3 detect control-path smoke and **first real optical ball waveform** (2026-09-18), **3.102 V peak / ~22.7 ms FWHM**, no observed clipping. Comparator edge timing and full §3.7/Phase 4 remain open. ✅ **Strobe 6a and 6b PASS on board 1 (2026-10-06)** — U5 clamp 135 µs, LA timing, schedule, A7, interlock, gate DAC (§6). |
 | **Next** | 🔵 **2026-11-24: 7c.2 Steps 3–5 PASS on the firmware and Pi side** (12 handshakes, `t_cam` 0.207–0.240 µs; every frame paired; then a 50-shot soak, 50 of 50, all paired). Camera 0 is on bus 10 (CAM/DISP 0), the reverse of the table. **The first live session found no LED current; the owner fixed J3,** and 9 A solved at level 437 (42.68 %), 9.015 A. Flashes light both cameras. **New:** `tools/strobe_focus.ps1` and `focus-preview.sh --hold-flash`, for focusing by paced flashes. **Next:** focus (camera 0 is far out); then 7c.2's analyser parts (§6, §10). 🔵 **2026-11-23: Board 5 (the COM10 board) bring-up first (owner).** Steps 1.3–1.4 PASS: the partition table, and r5 in B. **1.12 in A, bought** (its first board). §2's readings at the first `on`; §3, §4 and §5 PASS; **R80 120 kΩ** (the rework check PASS). §6–§12 before the Pi (owner), with no soldered leads (§8, §10). **§8–§11 PASS:** phase 1320 ticks (400 ns), vref 3.270 V, Vos +6.2 mV; Step 6.4 assumed OK by the owner (no FLIR). **§12 PASS:** TP3 4.94 / 8.91 / 0 V; U5's clamp 134 µs; 9 A at level 436 (42.58 %). **Board 1's Pi on Board 5** (§6): `BENCH_P8_PI.md` "First seating" PASS as far as it runs from this PC, with one clean `on`/`off` and 1000 pings, 0 failed. **7c.2 Step 0 PASS:** the tests pass on the Pi, the second overlay is in, and both Mira220s (buses 11 and 10) are configured and stream. Camera 1 sees no light yet (lens or cap). **Next:** 7c.2 Steps 1–5 (module #1 and J4 wired with the power off; the analyser); the owner's call on repeating 7c.0/7c.1's module checks on Board 5 (§10); NIR light for the lenses. §13's rollback and §8.0b are skipped. 🔵 **2026-11-20: the owner decided the shot path's D1–D8** (§8; `SHOT_PATH_PLAN.md` §3a). D3 raises the live span limit to 150 ms with the first 30 ms watched, in WP5 under independent review. **Next:** 7c.2 on board 1, written 2026-11-20: a TXS0108E per camera (the owner's choice, §8), and the Pi tools for two Mira220s (§6). No reflash. Then WP0 and WP1. 🔵 **2026-11-20: 7c.3 PASS (desk; §6).** Four whole-ball freezes fit CAM0's view at 100 m/s if the first flash comes within 289 µs of the trailing edge (47.33 mm spacing). The live readback's baseline takes 198–200 µs, not ~0.4 ms as I had written (§6). **Next:** the owner's decisions D1–D8 in `SHOT_PATH_PLAN.md`, and WP0; 7c.2 when a second Mira220 is on hand. 🔵 **2026-11-18: 7c.0 and 7c.1 PASS on board 1** (§6). The Mira220 in slave mode exposes while the board's trigger is high, and its strobe follows about 0.17 µs late: `t_cam` 0.21–0.24 µs, not the assumed 100–300 µs. **Next:** at the next power-up, the fixed `trigger-capture.sh` onto the Pi and its frames pulled; prepare the Pi install instructions for the reviewed 1.12 image (§10). 7c.2 awaits a second Mira220. 🔵 **2026-11-13: 7c allowed by the owner** (a Pi on J8 and a camera on J4, the camera only through a TXS0108E module; §8). **Next: 7c.0 on board 1:** the module, the trigger's level at the camera, and the camera's strobe reaching GPIO8, with the camera free-running. 7c.1 (written 2026-11-16, runs after 7c.0) puts the Mira220 in slave mode with `trigger-capture.sh`, after each stream start; the register sequence is upstream PiTrac's (§6, 2026-11-16). The stray J4.3 edge at power-up was the Pico 2's (erratum E9), not the board's (§6). 🔵 **2026-11-13: Phase 7 on board 1 (owner), on 1.11 with no reflash. 7a and 7b PASS** (§6). 7b, with a Pico 2 running `tools/pulsegen`: t_cam reads 0.044–0.063 µs above the analyser at 50, 150, 200, 201 and 300 µs, and the burst starts 4.0–4.9 µs after FIRE in every shot. 7a: a 1000 µs timeout fires nothing, and every refusal holds (Step 3's 5000 µs repeat not run). 7b once a spare Pico runs `tools/pulsegen`. 7c is not yet allowed (§10). 🔵 **2026-11-10: Phase 7 image 1.5 fixes the review's H7-F1/F2/F3: independent confirm review PASS: reflash first with the exact 1.5 image, then `BENCH_P5_P7_MIC_CAMERA.md` 7a/7b with no Pi and no camera** (§6, §10). Image 1.4 failed its review and is not to be used. 🔵 **2026-11-10: board 1 runs 1.2 from partition A, installed from the Pi; `BENCH_P8_PI.md` §8.0b and §8.7 PASS** (§6, 2026-11-02 and 2026-11-09). **Phase 8 with the Pi seated on board 1: first seating, 8.1–8.6, 8.8 and 8.9 PASS** (2026-11-09 and 2026-11-10; §6). **6c complete on board 1 (2026-11-10)**: the session-cap check PASS and Step 6, with the Pi off the board; Phase 6 is complete on board 1 (§6). **Next: image 1.3 from the Pi** (`BENCH_P8_PI.md` §8.9b, the 10 s holdoff), if not yet done (§10). The owner relaxed the gate on 2026-11-09 (§8). Before that: 🔵 **2026-10-20: r5 confirm review PASS; reflash first** with `Oct 20 2026 14:59:52` (`captures/review_2026-10-19/SOL_REVIEW_r5.md`; R4-F1 closed), then **reflash and the no-Pi checks** (`BENCH_P8_PI.md` §8.0b and §8.7, the partition table) *(was: one review round for r2's confirm pass and r3, `REVIEW_BRIEF_r3.md`: r2 confirmed, r3 not passed, both findings fixed in r4)* and the session-cap check in 6c (§10). 6c Step 6 (`strobe live off`, `off`): done 2026-11-10. Earlier: **Strobe 6c on board 1** (`BENCH_P6_STROBE.md` 6c): ✅ Steps 0, A, 1, 2 (2026-10-12; Step 2 re-run on `14:43:50` after the readback fix). 🔴 **Step 3 stopped 2026-10-13: no current from gate 3 to 33 %. Cause: a cold joint on J3 pin 1, so the bank never saw VIR; re-soldered by the owner (§6). Step 2 re-run at gate 0 with the load: PASS. Then the staircase again reached 30 % with no current: **J3 pin 2 was also cold**, re-soldered. Step 2 then passed with the bank fully connected (VIR 36 V at J3). First current at gate 21 % (2026-10-13), but TP4 is not flat (~1 MHz ripple, decaying body) and ADC0's half-peak threshold mis-measures it. 🔴 **Step 3 stopped at 24 % on 2026-10-13 (3.3 A overshoot); **board-1 gate-drive rework verified 2026-10-15** (flat 0.70 A at 24 %, CR-23). ✅ **6d PASS at 24 % on 2026-10-15** (U5 ends 0.70 A at 135 µs of 1000 commanded, §6). Next: ✅ board 1 reflashed, and the dry and live re-checks passed (2026-10-16, §6); the readback fix is bench-verified. 6c Step 3 has reached 30 % (2.9 A), and ADC0 agrees with the Saleae within 0.5 %. Step 4 PASS: `strobe cal 9` solved level 439 (42.87 %, TP3 4.233 V on the DMM), confirmed at 9.02 A, and four runs agree within 0.3 %. Step 4b PASS (TDS photos and the firmware): ~12.4 V across Q9 at the start of a 9 A pulse. Step 5 PASS on the firmware's criteria: the boost goes into hiccup for ~125 ms after 50 µs and 100 µs pulses (not 20 µs), and the bank is ~600 µF (§6, CR-25). Step 5 complete: on the Saleae the gate node held within ±1 mV through the bursts, and TP4 agreed with ADC0 within ~1 % (§6).** (1) ✅ Step 0 done 2026-10-12: `id` confirmed `built : Oct  7 2026 08:07:33`, board in STANDBY; ✅ TP3 loop stability **PASS 2026-10-08** (MSO54B, §6); leads soldered per the 6c lead plan; (2) 6c Steps 1–6: refusals and arming, the first live pulse at gate 0, the 3 % staircase with ADC0 against TP4 (scope 20 MHz BW limit), **6d inside Step 3** (✅ 2026-10-15, at 0.70 A), `strobe cal 9`, bursts with the FLIR. Also: identify the parked 10 Ω board (Step −1 on boards 2 and 3). Optical acquisition-window constraint (~59.8 ms needed vs 32.768 ms ring at 500 ksps), §3.7 20-pass set and CR-18 mic impact remain open, deferred while strobe work proceeds. |
 
@@ -6683,46 +6683,6 @@ its 3V3 6 ms into that wait was cut, in POWERING_ON and in BENCH_RUNNING.
     which `rp110_refresh_commands.py` replaces with 1.11's.
   - `sleep_rise_witness` now fails at its reboot count: nothing was reset.
   - `powering_sleep_witness` fails one check earlier: the command is refused at entry in
-    POWERING_ON and never reaches its wait.
-  - The other 15 pass, including `command_windows`, `late_off_witness` and 2614 PIO runs.
-- **Mutations: 30 of 30 caught by the tests, none by the build** (`v1_11/mutations_1_11.md`).
-  - M26 and M27 remove the second check from each command.
-  - M28 and M29 move the watchdog disarm back before the wait.
-  - M30 drops the POWERING_ON refusal.
-- **Build:** `build_v1.11/`, Release, version 1.11, TBYB, `built : Nov 12 2026 15:42:51`,
-  247536 text / 0 data / 422684 bss.
-  - `.bin` 243444 B, SHA256 `883D4EFA56184782AEA7C8768121E556A9DE1D95CFE134871B682DD4CA1CFC31`.
-  - UF2 SHA256 `E940AE6A21A0B86985075575E36C9EC894F04E129B52E183A5EC62A8F9B72991`.
-  - No warnings. `check_retained`: unchanged. A second build after the mutation run
-    differs only in two stamp digits (`v1_11/fw_compare_1.11.log`).
-- **Baseline:** `baseline_1.10/` was snapshotted before any 1.11 edit: all 107 inputs, equal
-  to my 1.10 manifest and to the 1.10 reviewer's.
-- **I was wrong (2026-11-12), about 1.10.**
-  - `BENCH_P8_PI.md` §8.10 said a plain reset could not catch a Pi in its first 0.1–0.3 s.
-    The commands waited 50 ms after their check.
-  - My tests copied the commands verbatim, but only ever put the 3V3 up before entry. I did
-    not test it rising during the commands' own wait, which is the case the review found.
-- **Bench check added to §8.10 Step 1:** `reset` and `bootsel` with `wdog on`, the Pi off in
-  STANDBY. It confirms on silicon that `bootsel` still reaches BOOTSEL with the watchdog
-  disarmed just before the ROM call, instead of 50 ms earlier.
-- **Brief:** `captures/review_2026-11-12/v1_11/REVIEW_BRIEF_v1.11.md`. Nothing flashed, nothing
-  committed.
-
-### 2026-11-12 - Image 1.11 Sol 6.1 confirm review PASS: V110-F1 closed
-
-Report: `captures/review_2026-11-12/v1_11/INDEPENDENT_REVIEW_v1.11.md`; independent source
-copies, probes and mutations are in `independent_v111_probes/` beside it.
-
-- **V110-F1 closed:** both commands perform entry guard, output/bare 50 ms sleep, final
-  fresh guard, watchdog disarm and reboot, with no application wait/output/service after
-  the admitted final check. Initial and late refusals retain watchdog state. POWERING_ON
-  refuses with no Pi sensed as well as with one; force, open-latch STANDBY and settled
-  no-Pi BENCH_RUNNING still work. V19-F1 closure is complete at the reviewed sampling points.
-- **Independent confirmation:** 17 integration/PIO cases; a separate 20-combination
-  matrix (both commands × watchdog on/off × five states/timing conditions), force after
-  refusals, and five newly built copy-only mutations all caught. Restored copies pass.
-  The actual assembled-PIO model runs 2614 complete/truncated finite-feed cases low at
-  completion/stall. Host models do not prove physical reset, BOOTSEL or analog U5 behavior.
 - **Scope/limits accepted:** the POWERING_ON refusal is conservative and appropriate.
   Installed SDK 2.3.0 confirms delay-zero reset's trigger path and BOOTSEL's 10 ms ROM
   request. Later asynchronous sense changes/interrupts are not excluded by a sampled
@@ -9912,6 +9872,872 @@ may start §8.11 at Step 0; the live board state has not been read for that step
 
 ---
 
+### 2026-11-30 — Image 1.24 submitted for independent review (Checkpoint 1: WP0–WP2)
+
+[Review brief](captures/review_2026-11-30_v1.24/REVIEW_BRIEF_v1.24.md),
+[acceptance contract](captures/review_2026-11-30_v1.24/ACCEPTANCE.md).
+Implemented Checkpoint 1 of [`SHOT_PATH_PLAN.md`](SHOT_PATH_PLAN.md) on branch
+`feature/fw-shot-path` off `main` (`9f532ef`, image 1.23):
+
+- **WP0 (superloop latency & chatter observability):** `pitrac_loop_mark()`,
+  `pitrac_loop_stats()` and `pitrac_loop_reset()` in `src/service.[ch]`, called from the
+  core-0 superloop in `src/main.c` and printed by `stat` (reset via `stat reset`).
+  Blocking `pitrac_yield_ms()` spans are tracked separately from non-yielding superloop
+  intervals (`idle_max_us`, `idle_total_us`, `idle_count`, 6 buckets). `detect_pass_t` and
+  `detect log` CSV gain `max_frag_gap_us` without changing coalescing behaviour.
+- **WP1 (variable-width strobe profiles, LUT & 2-stage encoder):** `tools/lut_from_controller.py`
+  compiles `Faceplate_Design/designs/weighted020/CONTROLLER.json` (SHA-256 `58a0087cb200…`)
+  into flash-only `src/strobe_lut.[ch]` (0 B RAM; RH 67 present / 51 strict valid / 16
+  flagged, LH 67 present / 52 strict valid / 15 flagged; flagged bins match
+  `SHOT_PATH_PLAN.md` §2 #6a). `src/strobe_profile.[ch]` adds `strobe_profile_t`, strict
+  dry (150 ms) and live (30 ms locked via `_Static_assert` until WP5) validation,
+  absolute-time slot conversion preserving disabled slots, 5 selectable pattern modes
+  (`lut`, `short`, `mixed`, `upstream` driver/putter, `custom`), two-stage Stage 0 / Stage 1
+  PIO encoding, first-delay geometry, and the non-firing `strobe prof` CLI inspector.
+- **WP2 (fast trailing-edge FSM & snapshot refiner):** pure-C11 `src/detect_shot.[ch]`
+  implements `detect_shot_fsm_t` (`quiet_us`, `pin_high` close-interlock, chatter merge,
+  `min_transit_us` glitch reject) and `detect_shot_refine()` on immutable `1×`/`2×`
+  snapshots with `speed_valid` gated on calibrated `path_mm > 0` and disqualifying flags.
+  `adc_armed_snapshot()` in `src/adc_engine.[ch]` copies time-paired `{ch5, ch7}` samples
+  from a single `w_before` index past the newest in-flight DMA group with `__dmb()` fences
+  and overlap/stall lap detection, without stopping the ring.
+
+**Build identity & offline evidence (no board contact, no flash):**
+- Two fresh Release ARM builds at `SOURCE_DATE_EPOCH=1796051643` (`Nov 30 2026 15:14:03`)
+  match byte for byte ([`build_reproduction.txt`](captures/review_2026-11-30_v1.24/build_reproduction.txt)):
+  BIN 270380 B SHA256 `E9FE426F30823BA1B02F4BE2A0421751D312B941D835D4AB4F2D06393E93AA4C`;
+  UF2 541184 B SHA256 `BEFDB16880FFB24716D607E370358CCDF53013DAEEB5A6A4F5106E3AD318D542`;
+  ELF 274472 text / 0 data / 425524 bss (`+1,128 B` BSS vs 1.23); `s_mirror` at `0x20000110`
+  (`0xa0`), `s_notes` at `0x200001b0` (`0x58`).
+- Native host suite (MSVC `/W4 /WX`, 0 warnings): **368/368 PASSED** (19 new tests including
+  real assembled `strobe_burst.pio` variable-width and two-stage cycle-exact tests in
+  `cam_pio_test`). `scope.py`: **44/44 PASSED**. `pitrac-link` on Windows (`-W
+  error::ResourceWarning`): **135/135 PASSED** (6 POSIX-only skipped).
+  `lut_from_controller.py --check`: exit 0. WP0–WP2 mutation suite (`mutate_v124.py`):
+  **24/24 caught**, 0 survived, 607-file `tree_hash.py` identical before/after.
+  `v1.23_to_v1.24.patch` (21 paths, pure LF) applies and reverses cleanly on `9f532ef`.
+- **Not flashed; no hardware acceptance yet.** Board 5 remains on bought 1.12 in A with
+  r5 in B; image 1.23 remains the latest independently reviewed release.
+
+---
+
+### 2026-11-30 — Image 1.24 independent review NOT PASSED (V124-F1–F6, N1–N4)
+
+[Independent report](captures/review_2026-11-30_v1.24/INDEPENDENT_REVIEW_v1.24.md).
+Do not flash `1.24`. Two fresh builds reproduced `1.24` byte for byte, 368/368 host tests,
+44/44 scope tests, and 24/24 mutations passed, and no safety-limit or firing-path regressions
+were found (`STROBE_LIVE_SPAN_MAX_US` stayed `30000u`). However, independent fixtures
+exposed six blocking WP1/WP2 defects and four non-blocking items:
+
+- **V124-F1:** `adc_armed_snapshot()` read `w_before` before `t_before_us`, so a full
+  32,768 µs DMA revolution stall before the clock read produced `lapped = false`.
+- **V124-F2:** Newly started ARMED ring did not bound copies to current-generation history;
+  at `w_before = 2`, prior-mode SRAM slots produced `quality = 0, speed_valid = 1, 40.0 m/s`.
+- **V124-F3:** `adc_armed_snapshot()` masked `0x0FFF` without checking bit 15 (`ERR`) and
+  never checked `FCS.OVER`/`UNDER` or DMA errors (phase rotation).
+- **V124-F4:** Fixed `9 us` Stage 0 did not compose with LUT Stage 1 (`RH 60.0 m/s` planned
+  `w0 = 14, rise1 = 789` fired rise 1 at `784 us`, 5 µs early, with `late = false`).
+- **V124-F5:** A missed poll merged two isolated `60 us` glitches `940 us` apart into one
+  qualifying `120 us` shot.
+- **V124-F6:** On 32-bit `size_t` (RP2354B target width), `age_us = 50 + 4 * 2^32` wrapped
+  modulo `2^32` into index `12` and produced `quality = 0, speed_valid = 1, 40.0 m/s`.
+- **V124-N1–N4:** Interval labels (`no-yield`, `max_read_gap_us`, `max_est_low_us`); explicit
+  SHORT counts `1..2` falsely refused as `STROBE_BURST_CHARGE`; `cmd_strobe_prof` inlined
+  into `cmd_strobe` (`288 -> 728 B` stack); exact-fit `base_k + base_n == depth` (`893`)
+  falsely flagged `DQ_WINDOW_CLIP`.
+
+---
+
+### 2026-11-30 — Image 1.25 submitted for independent confirm review (closes V124-F1–F6, N1–N4)
+
+[Review brief](captures/review_2026-11-30_v1.25/REVIEW_BRIEF_v1.25.md),
+[acceptance contract](captures/review_2026-11-30_v1.25/ACCEPTANCE.md),
+[pre-edit 1.24 snapshot manifest](captures/review_2026-11-30_v1.25/snapshot_v124_manifest.txt).
+All six blocking findings and four non-blocking findings fixed without touching `1.24`'s
+build or review folder:
+
+- **F1–F3 (`src/adc_engine.[ch]`, `src/detect.c`, `src/detect_shot.[ch]`):** `t_guard_start`
+  now precedes `w_before` and `t_guard_end` follows `w_after` with a `28000 us` lap guard
+  (`TWWT` bracket); `ring_start()` poisons `s_ring` with `0x8000u` and tracks wrap strictly
+  from DMA `WRITE_ADDR` motion (`adc_ring_poll_wrap()` + `adc_armed_snapshot()`), bounding
+  pre-wrap copies strictly to `[0 .. pair_base + 1]` and failing closed for `w_before < 4`;
+  `ring_hw_bad()` checks `FCS.OVER/UNDER` and DMA errors before and after copy, and bit 15 is
+  checked on every requested sample including both halves of every `2x` ch5/ch7 pair (plus
+  consumer `hw_err`/`conv_err` rejection in `detect_shot_refine()`).
+- **F4 & N2 & N3 (`src/strobe_profile.[ch]`, `src/cli.c`):** Added
+  `strobe_profile_reconcile_stage0()` and required `actual_pulse0_width_us` in
+  `strobe_encode_stage1()`, preserving `t_rise_us[1..N-1]` and re-validating widths, gaps,
+  `6.0 mC` charge, and span (all 103 strict LUT hits verified cycle-exact on real assembled
+  `strobe_burst.pio` with fixed `9 us` Stage 0); `build_short_pattern()` accepts explicit
+  counts `1..2`; `cmd_strobe_prof()` marked `__attribute__((noinline))` (verified via
+  `arm-none-eabi-objdump`: `cmd_strobe` stack frame restored `728 -> 288 B`, matching `1.23`).
+- **F5, F6, N1, N4 (`src/detect_shot.[ch]`, `src/detect.[ch]`, `src/service.h`, `src/cli.c`):**
+  `detect_shot_feed_word()` separates expired candidates using `est_low_us = max(dt - width_us, 0)`
+  without breaking short-LOW/long-HIGH chatter; `detect_shot_refine()` uses wide checked
+  `uint64_t` offsets and exact half-open bound `need_end64 > depth64` before narrowing to
+  `size_t` (proven RED on `1.24` → GREEN on `1.25` in a 32-bit `Win32` build); WP0/WP2
+  labels updated to `"no-yield"`, `max_read_gap_us`, and `max_est_low_us`.
+
+**Build identity & offline evidence (software / host / PIO-sim only; NOT flashed):**
+- Two fresh Release ARM builds at `SOURCE_DATE_EPOCH=1796054478` (`Nov 30 2026 16:01:18`)
+  match byte for byte ([`build_reproduction.txt`](captures/review_2026-11-30_v1.25/build_reproduction.txt)):
+  BIN 270444 B SHA256 `CDF3868AC88FFECBDA5C81D6B310BFFFEC60A8068A5F89416B4D2DE32EACD970`;
+  UF2 541184 B SHA256 `DD30C54EE830DCFEF87433CF6EE358672A119F28BD116059A1BCCA7BD53E903E`;
+  ELF 274536 text / 0 data / 425532 bss; `s_mirror` `0x20000110`/`0xa0`, `s_notes` `0x200001b0`/`0x58`.
+- Host tests: **374/374 PASSED** (MSVC `/W4 /WX`, 0 warnings; includes verbatim extracted
+  `adc_snap_test`). 32-bit `Win32`: `1.24` RED → `1.25` GREEN (`target32_f6_red_green.txt`,
+  8/8 `dshot.*` pass). `scope.py`: **44/44 PASSED**. `pitrac-link`: **135/135 PASSED** on
+  Windows (6 POSIX skips). `lut_from_controller.py --check`: exit 0. Mutations (`mutate_v125.py`):
+  **42/42 caught**, 608-file `tree_hash.py` `differ: none`. Pure-LF `v1.23_to_v1.25.patch`
+  and `v1.24_to_v1.25.patch` both apply and reverse cleanly (`PROBLEMS: none`).
+
+### 2026-11-30 — Image 1.25 NOT PASSED (V125-F1–F3, N1–N2); Checkpoint 1 confirm candidate 1.26 prepared
+
+Independent confirm review of `1.25`
+([`INDEPENDENT_REVIEW_v1.25.md`](captures/review_2026-11-30_v1.25/INDEPENDENT_REVIEW_v1.25.md))
+returned **NOT PASSED** (do not flash `1.25`). All ten `1.24` counterexamples (`V124-F1`–`F6`,
+`N1`–`N4`) were confirmed closed, including the `789 us` PIO edge, Win32 stale-age rejection,
+retained RAM layout, and restored `288 B` `cmd_strobe` stack frame, and `build_v1.25/` matched
+byte for byte — but three neighboring blocking findings (`V125-F1`–`F3`) and two non-blocking
+findings (`V125-N1`–`N2`) were identified:
+
+- **V125-F1:** `strobe_encode_stage1()` validated the train before adding late `wait_after_fall_us`
+  slip (putter at `9 us` with `wait=9964`/`10,000 us` emitted `150,001`/`150,037 us > 150 ms` dry cap).
+- **V125-F2:** `detect_shot_feed_word()`'s point-in-time `max(dt - width, 0)` still qualified
+  delayed FIFO backlog (`[0,2000]`/`[0,2001]`) and unequal read latencies around `50 us` into a shot.
+- **V125-F3:** `adc_armed_snapshot()` admitted ARMED layout before capturing `gen_before`, so an
+  injected mode switch during setup (`time_us_64()`) returned BURST ADC0 samples as ARMED ch5/ch7.
+- **V125-N1 / V125-N2:** `meta->truncated` missed capacity/cap/rounding shortening, and the 32 KB
+  `0x8000` poison loop ran on BURST and IDLE mode switches too (adding latency before BURST baseline).
+
+**Confirm candidate `1.26` prepared on `feature/fw-shot-path` (2026-11-30; NOT flashed):**
+[Confirm brief](captures/review_2026-11-30_v1.26/REVIEW_BRIEF_v1.26.md),
+[acceptance contract](captures/review_2026-11-30_v1.26/ACCEPTANCE.md),
+[pre-edit 1.25 snapshot manifest](captures/review_2026-11-30_v1.26/snapshot_v125_manifest.txt).
+All three blocking findings, both non-blocking findings, and self-audit edge cases fixed without
+touching `1.24`'s or `1.25`'s builds or review folders:
+
+- **V125-F1 + WP1 self-audit (`src/strobe_profile.[ch]`):** `strobe_encode_stage1()` updates
+  `realized.gap_us[0] = local.actual_gap0_us` and re-validates via `strobe_validate_profile(&realized,
+  STROBE_SW_MAX_US, STROBE_PROFILE_MAX_SPAN_US)` BEFORE emitting any pulse (`wait=9963` PASS at
+  `150,000 us`, `wait=9964`/`10,000`/`UINT32_MAX` REFUSED with `STROBE_BURST_SPAN` and output
+  untouched); added `strobe_encode_stage1_abort()` (`[0, 0]`) verified on assembled
+  `strobe_burst.pio` (`nr==1, nf==1`, pin strictly LOW, `IRQ0` at `+8 us`); added `realized_duration_us`
+  (incl. 1-pulse `wait_after_fall_us`); hardened `t_rise_us` consistency checks, `build_mixed_pattern()`
+  pre-addition wrap check, `strobe_profile_from_slots()` NaN guard, and `strobe_compute_first_delay()`
+  pre-`llround()` float bounds.
+- **V125-F2 + WP2 self-audit (`src/detect_shot.[ch]`):** `detect_shot_feed_word()` now takes a closed
+  fall-time observation interval `[t_fall_min_us, t_fall_max_us]` and returns `detect_shot_feed_t`
+  (`DSHOT_FEED_NONE` / `EMITTED` / `AMBIGUOUS`), computing checked `L_min` / `L_max` bounds on the
+  physical LOW gap: `L_min >= quiet_us` separates, `DSHOT_QUIET_WAIT && L_max < quiet_us` merges,
+  and any ambiguous overlap (`L_min < quiet_us <= L_max`), inverted/non-monotonic bounds, impossible
+  overlap (`b2 < a1 + pio_ticks`), or `detect_shot_note_overflow()` fails closed in `DSHOT_AMBIGUOUS`
+  with zeroed accumulators (never emitting a shot). `detect_shot_refine()` also checks raw bit 15
+  directly on inspected `ch5[]` samples as defense-in-depth.
+- **V125-F3, N1, N2 (`src/adc_engine.[ch]`):** `adc_armed_snapshot()` captures `gen_before = s_ring_gen`
+  and `__dmb()` BEFORE any mode/running/mask/stride read, derives `slot5`/`slot7` and `meta->rate_hz`
+  strictly from that generation's captured layout, and re-verifies generation+mode+layout after
+  setup, right after `w_before` (before touching `s_ring_prev_w`/`s_ring_wrapped`), and after
+  `t_guard_end`. `ring_stop()` and `ring_start()` both bump `s_ring_gen`; `adc_engine_set_mode()`
+  clears `s_mode = ADC_MODE_OFF` before stopping and commits `s_mode = m` after `__dmb()`;
+  `adc_ring_poll_wrap()` is generation-bound. `meta->truncated` now equals
+  `(out_n * (size_t)decim) < req_pairs` (preserving original need before clamping; N1).
+  `ring_start(mask, m == ADC_MODE_ARMED)` restricts the 32 KB `0x8000` poison loop strictly to
+  ARMED (verified in `adc_engine_set_mode.part.0` disassembly: `cmp r5, #2; bne.n`; N2).
+- **WP0 soak hardening (`src/service.c`):** `s_loop.buckets[b]` saturates at `UINT32_MAX`.
+
+**Build identity & offline evidence (software / host / PIO-sim only; NOT flashed):**
+- Two fresh Release ARM builds at `SOURCE_DATE_EPOCH=1796056897` (`Nov 30 2026 16:41:37`)
+  match byte for byte ([`build_reproduction.txt`](captures/review_2026-11-30_v1.26/build_reproduction.txt)):
+  BIN 270852 B SHA256 `28EA19A77CDBDAAB8F58048B14EF5F5C4453949E176F17CAB9F411EDB6B15663`;
+  UF2 542208 B SHA256 `E0E25D2F364F0391E03DB0D535B14C65B4CCA946A0BDEC962E3C6F6482C5B4C7`;
+  ELF 274944 text / 0 data / 425532 bss; `s_mirror` `0x20000110`/`0xa0`, `s_notes` `0x200001b0`/`0x58`;
+  `cmd_strobe` stack `288 B`; `adc_engine_set_mode.part.0` skips poison on BURST/IDLE (`cmp r5, #2; bne.n`).
+- Host tests: **379/379 PASSED** (MSVC `/W4 /WX`, 0 warnings; includes verbatim extracted
+  `adc_engine_set_mode`/`ring_stop`/`ring_start`/`adc_armed_snapshot` in `adc_snap_test`).
+  32-bit `Win32` (`sizeof(size_t)==4`): **23/23 PASSED** (`adcsnap.*`, `profile.*`, `dshot.*`).
+  `scope.py`: **44/44 PASSED**. `pitrac-link`: **135/135 PASSED** on Windows (6 POSIX skips).
+  `lut_from_controller.py --check`: exit 0. Mutations (`mutate_v126.py`, run strictly in disposable
+  `%TEMP%` copy): **55/55 caught**, 608-file `tree_hash.py` `differ: none`. Pure-LF
+  `v1.23_to_v1.26.patch` (22 paths) and `v1.25_to_v1.26.patch` (13 paths) both apply, chain, and
+  reverse cleanly (`PROBLEMS: none`).
+
+### 2026-11-30 — Image 1.26 NOT PASSED (V126-F1–F4, N1–N2); Checkpoint 1 closure candidate 1.27 prepared
+
+Independent confirm review of `1.26`
+([`INDEPENDENT_REVIEW_v1.26.md`](captures/review_2026-11-30_v1.26/INDEPENDENT_REVIEW_v1.26.md))
+returned **NOT PASSED** (do not flash `1.26`). Original six-pulse putter overrun, FIFO backlog,
+and `1.24` closures were confirmed, two fresh Release builds reproduced byte for byte, 379/379
+x64 & Win32 tests, 44/44 scope tests, and 55/55 mutations passed, and the 30 ms live limit /
+retained RAM / `288 B` `cmd_strobe` stack were unchanged. Four blocking and two non-blocking
+boundary findings were recorded:
+- **V126-F1:** `detect_shot.c` treated `pio_ticks + 2` as an exact HIGH width; on assembled
+  `detect.pio`, two 60 us HIGHs separated by 50 us LOW pushed word 59, which `+ 2` inflated to
+  61 us, shrinking LOW to 49 us and emitting a false 122 us shot; isolated 99 us pulses (word 98)
+  qualified as 100 us.
+- **V126-F2:** After a chatter merge, `detect_shot_feed_word()` overwrote `t_last_fall_min_us`
+  with the raw input lower bound instead of propagating `max(a_m, e_{m-1} + W_min)`, allowing
+  impossible 3-word sequence `(1000,1000,38)/(1000,1040,38)/(1000,1041,38)` to emit a 120 us
+  shot; regressing `b2 < b1` also merged.
+- **V126-F3:** A generation check before storing `s_ring_prev_w`/`s_ring_wrapped` is not
+  indivisible against preemption: an old reader publishing `6000`/`6002` into a restarted ARMED
+  ring caused the next snapshot at `w=4` to falsely infer a wrap (and a newer poll at `w=8`
+  overtaking a snapshot at `w=4` could falsely mark the first generation wrapped).
+- **V126-F4:** The single-pulse (`count == 1`) Stage 1 branch wrote `[0, 0]` and returned
+  `STROBE_BURST_OK` even when `base_dur + wait_after_fall_us` exceeded `150,000 us` (`150,001 us`
+  at `wait=149,981` and `UINT32_MAX` saturated).
+- **V126-N1 / N2:** Unclear metadata distinction across ineligible, zero-settled, integrity-error,
+  and short-OK paths; nested `adc_engine_set_mode()` had no explicit single-writer exclusion guard.
+
+**Closure candidate `1.27` prepared on `feature/fw-shot-path` (2026-11-30; NOT flashed):**
+[Closure brief](captures/review_2026-11-30_v1.27/REVIEW_BRIEF_v1.27.md),
+[acceptance contract](captures/review_2026-11-30_v1.27/ACCEPTANCE.md),
+[pre-edit 1.26 snapshot manifest](captures/review_2026-11-30_v1.27/snapshot_v126_manifest.txt).
+All 5 new boundary tests were written and confirmed RED on unmodified `1.26` first, then fixed
+minimally without touching `1.24`/`1.25`/`1.26` builds or review folders:
+- **V126-F1 (`src/detect_shot.[ch]`, `tests/cam_pio_test.c`):** Derived exact cycle-accurate bounds
+  from `src/detect.pio` (`W_min(n) = n`, `W_max(n) = n + 2`, exact equivalence to `n + 1.5 us` on
+  integer us; fall-to-push delay `1.51..2.52 us < 3 us` in `detect_shot_fall_bounds_from_fifo()`).
+  Separation uses `W_max`, merge uses `W_min`, qualification uses cumulative proven minimum HIGH,
+  and `detect_shot_poll()` anchors `quiet_us` against live `pin_high` (`t_last_high_us`) so a poll
+  during `detect.pio`'s 2.5 us epilogue cannot split chatter. Verified end-to-end on real assembled
+  `detect.pio` across all 75 SM clock phases `0..74` (`campio.detect_pio_waveform_thresholds`).
+- **V126-F2 (`src/detect_shot.[ch]`, `tests/detect_shot_test.c`):** Propagates feasible
+  chronological fall lower bound `e_m = max(a_m, e_{m-1} + W_min(n_m))` across merges, tracks raw
+  observer endpoints (`obs_last_min_us`/`obs_last_max_us`) separately to reject regressing bounds,
+  and cross-checks against an independent exhaustive 2-/3-word discrete history oracle
+  (`dshot.v126_f2_multiword_chronology_and_oracle`).
+- **V126-F3, N1, N2 (`src/adc_engine.[ch]`, `tests/adc_snap_test.c`):** Wrap-tracker updates now
+  have one writer path (`ring_start` reset + IRQ-masked `adc_ring_poll_wrap`);
+  `adc_armed_snapshot()` is strictly read-only on `s_ring_prev_w`/`s_ring_wrapped`, masks
+  interrupts ONLY across its ~10-cycle opening/closing register brackets (`LTWULWTU`), and leaves
+  interrupts UNMASKED across the sample copy (and across ARMED's 32 KB poison fill). Specified and
+  enforced the 4-way metadata contract (`truncated=false` on integrity failures and ineligible
+  calls; N1) and single-writer non-reentrancy (`s_mode_busy`) in `adc_engine_set_mode()` (N2).
+- **V126-F4 (`src/strobe_profile.c`, `tests/strobe_profile_test.c`, `tests/cam_pio_test.c`):**
+  Single-pulse Stage 1 checks `base_dur + wait_after_fall_us <= STROBE_PROFILE_MAX_SPAN_US` before
+  writing `words[]` (`wait=149,980` OK at `150,000 us`; `149,981` & `UINT32_MAX` return `0` /
+  `STROBE_BURST_SPAN` with output untouched; caller uses `strobe_encode_stage1_abort()`).
+
+**Build identity & offline evidence (software / host / PIO-sim only; NOT flashed):**
+- Two fresh Release ARM builds at `SOURCE_DATE_EPOCH=1796062904` (`Nov 30 2026 18:21:44`)
+  match byte for byte ([`build_reproduction.txt`](captures/review_2026-11-30_v1.27/build_reproduction.txt)):
+  BIN 271220 B SHA256 `590A59228E964FBACAEDB927C2A69C6A8CB8E3DDA62C89FE5A18E5D6CDC2928F`;
+  UF2 542720 B SHA256 `B098A3AB19C170329E0B7CAA86FA11A85D86D5876FF58636CBE3AC4A61A7AF1B`;
+  ELF 275312 text / 0 data / 425532 bss (`+0 B` BSS vs `1.26`); `s_mirror` `0x20000110`/`0xa0`,
+  `s_notes` `0x200001b0`/`0x58`; `cmd_strobe` stack `288 B`; `adc_ring_poll_wrap` IRQ-masked
+  (`0x10000a34..0x10000a72`); `adc_engine_set_mode` skips poison on BURST/IDLE (`cmp r4, #2; bne.n`
+  at `0x10000dd0`, interrupts enabled across ARMED poison fill).
+- Host x64: **384/384 PASSED** (`/W4 /WX`, 0 warnings). Full 32-bit `Win32` (`sizeof(size_t)==4`):
+  **384/384 PASSED**. `scope.py`: **44/44 PASSED**. `pitrac-link`: **135/135 PASSED** on Windows
+  (6 POSIX skips). `lut_from_controller.py --check`: exit 0. Mutations (`mutate_v127.py`, run
+  strictly in disposable `%TEMP%` copy): **65/65 caught**, 608-file `tree_hash.py` `differ: none`.
+  Pure-LF `v1.23_to_v1.27.patch` (22 paths) and `v1.26_to_v1.27.patch` (11 paths) both apply,
+  chain, and reverse cleanly (`PROBLEMS: none`).
+
+#### 2026-11-30 — Image 1.27 independent review NOT PASSED (`V127-F1`–`F3`, `N1`); closure candidate `1.28` prepared (NOT flashed)
+
+**Independent review of `1.27` returned NOT PASSED**
+([`INDEPENDENT_REVIEW_v1.27.md`](captures/review_2026-11-30_v1.27/INDEPENDENT_REVIEW_v1.27.md);
+never flashed; `build_v1.27/` preserved untouched). All six specific `1.26` reproduction vectors
+were confirmed closed, artifacts reproduced byte for byte, 384/384 x64 & Win32 passed, and 65/65
+mutations were caught, but independent fixtures found three blocking issues and one non-blocking
+documentation finding:
+- **V127-F1:** In `adc_engine_set_mode()`, `final_mode` defaulted to `ADC_MODE_OFF` and was set
+  to `m` only when `s_ring_on` became true; when `dma_stop_safely()` failed (`s_ring_dma_unsafe`),
+  `ring_start()` refused to restart the channel, leaving `s_mode == ADC_MODE_OFF`, so
+  `adc_5vin_read()` fell through to 256 direct reads (`ADC_5VIN_FRESH`) instead of returning
+  `ADC_5VIN_STALLED` for `power_fsm.c`.
+- **V127-F2:** After a service gap ending during `detect.pio`'s fall-to-push epilogue (e.g.
+  `[20,220)+[240,490)` with gap `300->491 us`), a single pin-LOW poll at `491 us` saw an empty
+  FIFO and emitted event 1 before word 2 pushed, producing 2 events for 1 chattered pass across
+  all 75 SM phases.
+- **V127-F3:** `detect.pio` samples the comparator at 1 MHz (2-cycle count loop), so sub-1 us
+  LOW notches between samples (e.g. periodic `0.2 us` notches on `[20,130)` giving 92 us physical
+  HIGH but 1 word = 109) are not seen; `cmp_transit_us` is not unconditionally a lower bound on
+  cumulative physical HIGH.
+- **V127-N1:** `adc_engine.[ch]` claimed `"~10 cycles"` for `adc_armed_snapshot()`'s IRQ-masked
+  brackets without measurement (the opening bracket calls `time_us_64()`).
+
+**Closure candidate `1.28` prepared on `feature/fw-shot-path` (2026-11-30; NOT flashed):**
+[Closure brief](captures/review_2026-11-30_v1.28/REVIEW_BRIEF_v1.28.md),
+[acceptance contract](captures/review_2026-11-30_v1.28/ACCEPTANCE.md),
+[pre-edit 1.27 snapshot manifest](captures/review_2026-11-30_v1.28/snapshot_v127_manifest.txt).
+Both new boundary tests (`adcsnap.v127_f1_unsafe_dma_supply_monitor_and_fsm` and
+`campio.detect_pio_service_gap_and_notches`) were confirmed RED on unmodified `1.27` first, then
+fixed minimally without touching `1.24`–`1.27` builds or review folders:
+- **V127-F1 (`src/adc_engine.[ch]`, `tests/adc_snap_test.c`, `tests/CMakeLists.txt`):**
+  `adc_engine_set_mode()` publishes `final_mode = m` even when `ring_start()` refuses an unsafe
+  DMA channel (`adc_run(true)` remains gated on `s_ring_on`), and `adc_5vin_read()` checks
+  `if (s_ring_dma_unsafe || s_mode_busy) return ADC_5VIN_STALLED;` after the bench-capture check
+  and **before** the `ADC_MODE_OFF` direct-read fallback. `adc_snap_test` now links real
+  `power_fsm.c` + `telemetry.c` and tests unsafe stop from `STANDBY` (0 direct reads, `STALLED`,
+  `FAULT_SUPPLY_UNREADABLE`, latch never rises; stays `STALLED` after `OFF`), from
+  `BENCH_RUNNING` (latch drops with `FAULT_SUPPLY_UNREADABLE`), plus positive controls (healthy
+  `OFF` = 256 reads / `FRESH 5.2381 V` / latch closes; W1C sticky error -> `INVALID`; healthy
+  `IDLE` ring = 0 direct reads / `FRESH` / `BENCH_RUNNING`; `s_mode_busy` -> `STALLED`).
+- **V127-F2 (`src/detect_shot.[ch]`, `tests/cam_pio_test.c`, `tests/detect_shot_test.c`):**
+  Added `DETECT_PIO_PUSH_CONFIRM_US = 4u` and two-observation quiet confirmation (`quiet_armed`,
+  `t_quiet_arm_us`) in `detect_shot_poll()`: first pin-LOW poll past `quiet_anchor + quiet_us`
+  only arms; emit/reject/clear occurs only on a later empty-FIFO, pin-LOW poll `>= 4 us` later.
+  Arm clears on `pin_high`, below-quiet, reset, `start_candidate`, `enter_ambiguous`, and chatter
+  merge; clock rollback re-arms. Verified on real assembled `detect.pio` across all 75 SM phases
+  for continuous, `300->491`, and `225->491` (1 event, 2 fragments, `448 us`), double gap
+  `300->491->550` (0 events, ambiguous), and separated `[20,220)+[420,670)` with/without gap
+  `250->671` (2 events in order). Strengthened `dshot.chatter_merged_and_pin_high_blocks_close`
+  so `W18` (`pin_high` guard removal) is killed under two-step confirmation.
+- **V127-F3 (`src/detect_shot.[ch]`, `tests/cam_pio_test.c`):** `src/detect.pio` unchanged.
+  Contract explicitly renamed to **1 MHz-sampled HIGH envelope** (`[n, n+2]` bounds the sampled
+  envelope; equals physical HIGH for notch-free pulses; authoritative speed comes from ADC5
+  `detect_shot_refine()`). Characterized on assembled `detect.pio`: 0.2 us periodic notch trace
+  at phase 0 (1 word = 109, qualifies as sampled envelope); 1.0 us LOW terminates word 1
+  (`<= 51`) on all 150 1-MHz count-loop phases; 3.02 us (453-sysclk) and 3.5 us (525-sysclk) LOW
+  resolve 2 distinct words merged into 1 two-fragment event on all 150 phases.
+- **V127-N1 (`src/adc_engine.[ch]`):** Removed `"~10 cycles"`; stated structural IRQ-masking
+  scope (opening/closing brackets only, copy loop outside both), Core 0 IRQs-enabled precondition,
+  and incoming PRIMASK restore.
+
+**Build identity & offline evidence (software / host / PIO-sim / Release-object only; NOT flashed):**
+- Two fresh Release ARM builds at `SOURCE_DATE_EPOCH=1796065773` (`Nov 30 2026 19:09:33`)
+  match byte for byte ([`build_reproduction.txt`](captures/review_2026-11-30_v1.28/build_reproduction.txt)):
+  BIN 271508 B SHA256 `BDECAC5CEE168CCF8DE55473920C64FC92703BDD310A9E404B2F545D1EA53BEF`;
+  UF2 543232 B SHA256 `25B20E59168D628437944D0D7AE402FB60A0F32C5347154A5246001726F0380F`;
+  ELF 275600 text / 0 data / 425532 bss (`+0 B` BSS vs `1.25`–`1.27`); `s_mirror`
+  `0x20000110`/`0xa0`, `s_notes` `0x200001b0`/`0x58`; `cmd_strobe` stack `288 B` (`0x1001bd32`);
+  `adc_ring_poll_wrap` PRIMASK save `0x10000a34`; `adc_engine_set_mode` PRIMASK restore
+  `0x10000dcc` before `cmp r4, #2` (`0x10000dd0`); `adc_5vin_read` (`0x10001970`) checks bench
+  capture, `s_ring_dma_unsafe` (`0x2006fc0e`), and `s_mode_busy` (`0x2006fbfd`) before `s_mode`;
+  Release object `adc_armed_snapshot` (`CMakeFiles/pitrac.dir/src/adc_engine.c.obj`) masks IRQs
+  only across `0x2c..0x10e` (early exits `0xc8`/`0xde`) and `0x1f6..0x24a`.
+- Host x64: **386/386 PASSED** (`/W4 /WX`, 0 warnings). Full 32-bit `Win32` (`sizeof(size_t)==4`):
+  **386/386 PASSED**. `scope.py`: **44/44 PASSED**. `pitrac-link`: **135/135 PASSED** on Windows
+  (6 POSIX skips). `lut_from_controller.py --check`: exit 0. Mutations (`mutate_v128.py`, run
+  strictly in disposable `%TEMP%` copy): **72/72 caught**, 608-file `tree_hash.py` `differ: none`.
+  Pure-LF `v1.23_to_v1.28.patch` (22 paths, `-p1`) and `v1.27_to_v1.28.patch` (9 paths, `-p2`)
+  both apply, chain, and reverse cleanly (`PROBLEMS: none`).
+
+#### 2026-11-30 — Image 1.28 independent review NOT PASSED (`V128-F1`–`F2`, `N1`); closure candidate `1.29` prepared (NOT flashed)
+
+**Independent review of `1.28` returned NOT PASSED**
+([`INDEPENDENT_REVIEW_v1.28.md`](captures/review_2026-11-30_v1.28/INDEPENDENT_REVIEW_v1.28.md);
+never flashed; `build_v1.28/` preserved untouched). All `1.27` reproduction cases passed,
+artifacts reproduced byte for byte, 386/386 x64 & Win32 passed, and 72/72 mutations were caught,
+but independent fixtures found two blocking combinations and one non-blocking brief wording issue:
+- **V128-F1:** Two `0.2 us` LOW notches visible to CPU GPIO46 confirmation polls at `350` and
+  `354 us` while `detect.pio` was still counting HIGH split `[20,220)+[240,490)` into 2 events in
+  55/75 phases despite identical FIFO words `(199, 249)` (and likewise with continuous 1 µs
+  polling and notches at `300..380 us`).
+- **V128-F2:** `adc_capture_triggered()` continued into the timed capture and set
+  `s_bench_capture = true` after its required ring stop failed (`s_ring_dma_unsafe`), and
+  `adc_5vin_read()` checked `s_bench_capture` before `s_ring_dma_unsafe`, returning `NOT_SAMPLED`
+  on 21/21 checks across 2.1 s instead of `STALLED` for real `power_fsm.c`.
+- **V128-N1:** The `1.28` brief described the running-state latch drop as "immediately"; ordinary
+  `BENCH_RUNNING` supply faults follow the existing 500 ms debounce (dropping on the 6th 100 ms
+  monitor step), while `STANDBY` admission refusal is immediate.
+
+**Closure candidate `1.29` prepared on `feature/fw-shot-path` (2026-11-30; NOT flashed):**
+[Closure brief](captures/review_2026-11-30_v1.29/REVIEW_BRIEF_v1.29.md),
+[acceptance contract](captures/review_2026-11-30_v1.29/ACCEPTANCE.md),
+[pre-edit 1.28 snapshot manifest](captures/review_2026-11-30_v1.29/snapshot_v128_manifest.txt).
+Both new boundary tests (`campio.detect_pio_notches_during_poll` and
+`adcsnap.v128_f2_capture_vs_unsafe_dma_fsm`) were confirmed RED on `1.28` logic first, then fixed
+minimally without touching `1.24`–`1.28` builds or review folders:
+- **V128-F1 (`src/detect_shot.[ch]`, `tests/cam_pio_test.c`, `tests/detect_shot_test.c`; `src/detect.pio` unchanged):**
+  `detect_shot_poll()` now takes PIO-domain activity evidence `pio_active =
+  detect_shot_pio_is_active(sm_pc, prog_offset)` (`sm_pc != prog_offset + 1`, where offset 1 is
+  `wait 1 pin 0`, opcode `0x20a0`) and requires continuous `pio_active == false` (with RX FIFO
+  empty & RXSTALL clear checked AFTER `sm_pc`) across `>= quiet_us + DETECT_PIO_QUIET_MARGIN_US`
+  (`52 us`). Verified on assembled `detect.pio` across all 75 phases at `offset = 0` and
+  relocated `offset = 24`: 55/55 same-word phases emit 1 event (2 fragments, `448 us`), and
+  `<= 1` event across all 75 phases on both the `300->350->354` two-notch trace and the continuous
+  81-notch trace.
+- **V128-F2 & V128-N1 (`src/adc_engine.[ch]`, `tests/adc_snap_test.c`, `tests/CMakeLists.txt`):**
+  `adc_5vin_read()` now checks `if (s_ring_dma_unsafe || s_mode_busy) return ADC_5VIN_STALLED;`
+  **before** `if (s_bench_capture) return ADC_5VIN_NOT_SAMPLED;`, and both `adc_capture()` and
+  `adc_capture_triggered()` refuse entry if `s_ring_dma_unsafe` is set and abort before setting
+  `s_bench_capture = true` or arming capture DMA if `ring_stop()` fails. Verified end-to-end with
+  verbatim extracted `adc_capture` / `adc_capture_triggered` + real `power_fsm.c` + `telemetry.c`,
+  explicitly confirming the 500 ms running debounce (6th 100 ms monitor step), immediate `STANDBY`
+  refusal, active-capture `STALLED` precedence, and healthy capture's `21/21` `NOT_SAMPLED` control.
+
+**Build identity & offline evidence (software / host / PIO-sim / Release-object only; NOT flashed):**
+- Two fresh Release ARM builds at `SOURCE_DATE_EPOCH=1796088008` (`Dec  1 2026 01:20:08`)
+  match byte for byte ([`build_reproduction.txt`](captures/review_2026-11-30_v1.29/build_reproduction.txt)):
+  BIN 271468 B SHA256 `7A35EEFC88043F38D433A634FB91FBBCA1F5BC1B69666475FEF91C44A8F70E57`;
+  UF2 543232 B SHA256 `E523062E245D9429BA14E3E44968AC39C4ADC95FEC659114FAD91BAE6C025F4F`;
+  ELF 275560 text / 0 data / 425532 bss (`+0 B` BSS vs `1.25`–`1.28`); `s_mirror`
+  `0x20000110`/`0xa0`, `s_notes` `0x200001b0`/`0x58`; `cmd_strobe` stack `288 B` (`0x1001bd0a`);
+  `adc_5vin_read` (`0x10001868`) checks `s_ring_dma_unsafe` (`0x2006fc0e`) and `s_mode_busy`
+  (`0x2006fbfd`) before `s_bench_capture` (`0x2006fbd6`) and `s_mode` (`0x2006fbfc`).
+- Host x64: **388/388 PASSED** (`/W4 /WX`, 0 warnings). Full 32-bit `Win32` (`sizeof(size_t)==4`):
+  **388/388 PASSED**. `scope.py`: **44/44 PASSED**. `pitrac-link`: **135/135 PASSED** on Windows
+  (6 POSIX skips). `lut_from_controller.py --check`: exit 0. Mutations (`mutate_v129.py`, run
+  strictly in disposable `%TEMP%` copy): **77/77 caught**, 608-file `tree_hash.py` `differ: none`.
+  Pure-LF `v1.23_to_v1.29.patch` (22 paths, `-p1`) and `v1.28_to_v1.29.patch` (9 paths, `-p2`)
+  both apply, chain, and reverse cleanly (`PROBLEMS: none`).
+
+**Independent offline closure review of `1.29` returned PASS (2026-11-30; software & artifact gate only; NOT flashed):**
+[`INDEPENDENT_REVIEW_v1.29.md`](captures/review_2026-11-30_v1.29/INDEPENDENT_REVIEW_v1.29.md).
+- **Blocking findings (`V129-F`):** **none.** Both `V128-F1` (0/75 duplicate events across all 75 SM phases at offsets 0 and 24 on both two-notch and 81-notch traces, plus 2,400-trace fragment-group physical oracle with 0 unsound emissions) and `V128-F2` (`ADC_TRIG_ERROR`, 0 capture DMA starts / 0 wait callbacks on ring-stop failure; immediate `STANDBY` refusal; 6th-step / 500 ms `BENCH_RUNNING` latch drop; healthy `21/21` `NOT_SAMPLED` control; delayed poll-3 injection & second-stop checks) and `V128-N1` wording are independently verified closed, along with all prior `1.24`–`1.28` closures, `1.23` safety limits, byte-for-byte Release ARM reproduction, 388/388 x64 & Win32, 44/44 scope, 135/135 Windows pi-link, LUT `--check`, and 77/77 mutations (`608` live hashes unchanged).
+- **Non-blocking findings (`V129-N1`–`N3`, deferred to Checkpoint 2 / WP3 so `1.29` artifacts stay frozen):**
+  - `V129-N1`: `adc_read_avg()` still runs 256 ch5 baseline conversions before `adc_capture_triggered()` returns `ADC_TRIG_ERROR` on a first-discovered ring-stop failure (not a supply reading; 0 reads when already unsafe; callers discard `out_base` on error).
+  - `V129-N2`: `cli.c:717` maps every `ADC_TRIG_ERROR` to `ERR: bad arguments` even for an unsafe ring DMA refusal; use a neutral hardware/capture-failure diagnostic.
+  - `V129-N3`: parameterize `cam_pio_test.c` to run the full 75-phase sweeps of both notch traces at both offset 0 and offset 24 (verified independently on 1.29).
+- **Scope note:** software and artifact PASS only; preserves PC/FIFO/RXSTALL observation contract for WP3; zero hardware or flash acceptance.
+
+#### 2026-12-03 — Image 1.63 PASSED independent offline confirm review (Checkpoint 3: `WP5` live detected shot; 0 blocking, 1 non-blocking reporting note `V163-N1`; NOT flashed)
+
+Independent offline confirm review of Round 17 candidate `1.63` returned **PASS** for controlled Board 5 prototype bring-up — [`INDEPENDENT_REVIEW_v1.63.md`](captures/review_2026-12-02_v1.63/INDEPENDENT_REVIEW_v1.63.md):
+- **Blocking findings:** **none.** All four Round 16 findings (`V162-F1` non-blocking unprimed/wrapped `adc_5vin_read()` during `shot_busy()` + failure/standby controls, `V162-F2` strict `[rise - 3, rise + 27]` aperture overlap assertions for bin 4 and putter, `V162-N1` `adc_engine.h` freshness contract, `V162-N2` split-body shape-loop PCs `0x10017972..0x1001799e` + `0x100179e4..0x100179e8`) independently replayed and confirmed closed.
+- **Non-blocking finding (`V163-N1`, reporting-only — no code defect):** `REVIEW_BRIEF_v1.63.md` / `ACCEPTANCE.md` count `14` backward-branch ranges in `emit_run` where a cyclic-SCC count gives `15` (and `10017b18 -> 10017a94` is non-cyclic); all cyclic regions are already included in the cost analysis with zero unbudgeted repeating operations.
+- **Independent ELF & timing verification:** separate CFG walk matched `75,928` unique reachable instruction addresses across `761` operational functions (`0` missing/extra), `21` switches / `282` entries, `33` veneers, `63` indirect sites, all `6` `adc_burst_stop_cb` alarm literals, camera-END install at `1001a604`, ordinary IRQ priority `0x80`, and **`2,244 B` FG + `400 B` ordinary `0x80` IRQ = `2,644 B / 4,096 B`** (`1,452 B` margin). Verified `s_mirror=20000110/0xa0`, `s_notes=200001b0/0x58`, `cmd_strobe` `sub sp, #288`, `strobe_safe_off` SM0 disable before GPIO reconfig, zero transitive `dma_stop_safely`/`adc_engine_set_mode` from `shot_step`, and unchanged `src/{detect.pio,power_fsm.c,beam.c}`.
+- **Verified shipping artifacts & gates (`SOURCE_DATE_EPOCH=1796268715`, Release `Dec  3 2026 03:31:55`):** BIN `345,460 B` (`3E09794ECC9D910170C70C5975ED05163A887537D5B3AD670F8F35146855D50A`), UF2 `691,200 B` (`6CDE8FEC23DBCCAD34C137EC9616FA656F5FBC5439B4173BBCCBC606CA6D72F4`), ELF `2,626,272 B` (`4133697EBB57E99F9CEB2245B32123E20B50277216E109DD56F666E9336A9A97`) — all 3 reproduced byte-for-byte across path lengths 57 and 101; `536/536` x64, `536/536` Win32, `45/45` `scope.py`, `139/139` Windows `pitrac-link` (6 POSIX skips, 0 warnings), `303/303` source-verified mutations, `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems, `620/620` manifest hashes matched prior to recording this verdict.
+- **Scope note:** offline software & artifact PASS only; electrical, optical, and on-board latency validation on Board 5 remain separate owner-run bench gates ([`captures/BOARD5_BENCH_v1.63.md`](captures/BOARD5_BENCH_v1.63.md)).
+
+#### 2026-12-03 — Image 1.63 (Checkpoint 3 Round 17: `WP5` live detected shot) prepared for FINAL independent offline sign-off (NOT YET PASSED; NOT flashed)
+
+Checkpoint 3 Round 17 candidate `1.63` prepared on `feature/fw-shot-path` off committed Checkpoint 2 `1.46` PASS (`0e39ec079b7d5c70f4816561ec00376007bd0d3b`) / `main` (`9f532efe985c2265aa5e5c576c6be64ff6f2b693`): [review brief](captures/review_2026-12-02_v1.63/REVIEW_BRIEF_v1.63.md), [acceptance contract](captures/review_2026-12-02_v1.63/ACCEPTANCE.md). Closes both blocking findings (`V162-F1`, `V162-F2`) and both non-blocking notes (`V162-N1`, `V162-N2`) from **NOT PASSED `1.62`** ([1.62 report](captures/review_2026-12-02_v1.62/INDEPENDENT_REVIEW_v1.62.md)) and prior **NOT PASSED `1.47`–`1.61`**. **Safety-critical live-strobe candidate — NOT YET PASSED; do NOT flash until independent offline review returns PASS. Never load rejected `1.47`–`1.62`.**
+- **Structural fixes closing `V162-F1`–`F2` & `N1`–`N2`:**
+  - `F1`: In `adc_5vin_read()` (`src/adc_engine.c`, `src/power_fsm.c` 100% UNCHANGED), whenever `shot_busy()` is true and `!shot_fast_eligible` (`r.total_w < 524`, `r.gap_unconfirmed`, or stale `last_us`), NEVER falls through to the `1,048 us` blocking wait regardless of `(now - r.start_us)`. Verifies DMA `EN|BUSY`, zero `FCS`/DMA errors, newest retired `ch1` validity via `active_ring_newest_of()` (guarded by `r.total_w > ADC_RING_INFLIGHT_WORDS + slot`), and `>= 1` live DMA write-index advance within `<= 16 us` — returning `ADC_5VIN_NOT_SAMPLED` if advancing or failing closed as `ADC_5VIN_STALLED`/`ADC_5VIN_INVALID` on stall/error while preserving the full `524`-word post-request read for all `!shot_busy()` calls including `PS_STANDBY` 5.05 V latch admission (`W301`–`W303`).
+  - `F2`: `wp5_v160_f2_supply_check_across_tail_launch_window` (`tests/shot_live_test.c`) records exact `adc_5vin_read()` entry/return/status and asserts strict interval intersection (`read_start_us <= ap_end && read_end_us >= ap_start`) with `[rise - 3, rise + 27]` for BOTH bin 4 RH (dwells `59,258`/`59,262` → `[33,810..33,814]`) and canonical 9 µs putter (dwells `58,060`/`58,064`/`58,068` → `[35,010..35,014]`/`[35,000..35,004]`), plus `63,050 us` unprimed handoff, `61,000 us` wrapped ring, stalled unprimed, and `w = 9` retired-slot-0 vs stale-slot-1020 controls.
+  - `N1`: Updated `adc_5vin_read()` contract comment in `src/adc_engine.h` to explicitly distinguish `!shot_busy()` vs `shot_busy()` guarantees and describe `1.024 ms` as the nominal 128-sample window.
+  - `N2`: Corrected the clean split-body shape-loop PCs in `REVIEW_BRIEF_v1.63.md` / `elf_checks_v163.log` (`0x10017972..0x1001799e` + `0x100179e4..0x100179e8`, 22 cyc/sample).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796268715`, `Dec  3 2026 03:31:55`):** two fresh builds across distinct path lengths match byte-for-byte on ALL THREE outputs ([`reproduce_image.log`](captures/review_2026-12-02_v1.63/reproduce_image.log), [`reproduce_image_verifyonly.log`](captures/review_2026-12-02_v1.63/reproduce_image_verifyonly.log)): BIN `345,460 B` `3E09794ECC9D910170C70C5975ED05163A887537D5B3AD670F8F35146855D50A`, UF2 `691,200 B` `6CDE8FEC23DBCCAD34C137EC9616FA656F5FBC5439B4173BBCCBC606CA6D72F4`, ELF `2,626,272 B` `4133697EBB57E99F9CEB2245B32123E20B50277216E109DD56F666E9336A9A97` (`351,600` text / `0` data / `451,324` bss / `802,924` dec; `PICO_STACK_SIZE=4096 B`, `stack_bound_v163.py`: `761` reachable functions, `2,244 B` FG + `400 B` ordinary `0x80` IRQ = `2,644 B / 4,096 B`, `1,452 B` margin; `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe` `sub sp, #288`; `src/detect.pio`, `src/power_fsm.c`, `src/beam.c` unchanged vs both `HEAD` and `main`).
+- **Offline suites:** Host x64 `/W4 /WX` 536/536 (0 warnings), Win32 536/536 (0 warnings), `scope.py` 45/45 (0 skips), `pitrac-link` 139/139 on Windows (6 POSIX skips, `-W error::ResourceWarning` 0 warnings), 303/303 unique consecutive source-site-verified mutations (`clean_ok=True`, `candidate_before == candidate_after`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-03 — Image 1.62 NOT PASSED (Checkpoint 3 Round 16: `V162-F1`, `V162-F2`, `V162-N1`–`N2`; NOT flashed)
+
+Independent offline confirm review of Round 16 candidate `1.62` returned **NOT PASSED** ([1.62 report](captures/review_2026-12-02_v1.62/INDEPENDENT_REVIEW_v1.62.md)): closed `V161-F1` 2-pass radix median algorithm (58,580-case equivalence), closed `V161-F2` `PS_STANDBY` high→USB-only and unobserved-stall counterexamples, and passed all offline gates (whole-checkout integrity, 3-artifact reproduction, stack bound `2,644 / 4,096 B`, 536/536 x64 & Win32, 300/300 unique consecutive mutations), but identified 2 blocking findings (`F1` unprimed post-BURST `s_idle_ring` falling through to the `1,048 us` wait on `63,050 us` dwell and missing bin 4's launch budget, `F2` collision regression testing a broadened window instead of exact `[rise - 3, rise + 27]` interval intersection) and 2 non-blocking notes (`N1` stale `adc_engine.h` comment, `N2` misidentified shape-loop PCs in brief). Never flashed; superseded by `1.63`.
+
+#### 2026-12-03 — Image 1.62 (Checkpoint 3 Round 16: `WP5` live detected shot) — historical preparation log (NOT PASSED; superseded by 1.63)
+
+Checkpoint 3 Round 16 candidate `1.62` prepared on `feature/fw-shot-path` off committed Checkpoint 2 `1.46` PASS (`0e39ec079b7d5c70f4816561ec00376007bd0d3b`) / `main` (`9f532efe985c2265aa5e5c576c6be64ff6f2b693`): [review brief](captures/review_2026-12-02_v1.62/REVIEW_BRIEF_v1.62.md), [acceptance contract](captures/review_2026-12-02_v1.62/ACCEPTANCE.md). Closes both blocking findings (`V161-F1`, `V161-F2`) and the single non-blocking note (`V161-N1`) from **NOT PASSED `1.61`** ([1.61 report](captures/review_2026-12-02_v1.61/INDEPENDENT_REVIEW_v1.61.md)) and prior **NOT PASSED `1.47`–`1.60`**. **Safety-critical live-strobe candidate — NOT YET PASSED; do NOT flash until independent offline review returns PASS. Never load rejected `1.47`–`1.61`.**
+- **Structural fixes closing `V161-F1`–`F2` & `N1`:**
+  - `F1`: Replaced $O(N^2)$ insertion sort in `median_code()` (`src/strobe_live.c`) with exact data-independent $O(N + 128)$ 2-pass 6-bit radix selection (`static uint8_t s_hist[64]`, 0 extra stack, `-192 B` BSS) and converted `emit_run()` mean and baseline loops to exact `uint32_t` integer accumulation (0 per-sample soft-double `dadd`/`i2d` calls; 14 strictly disjoint $O(N)$ loops in `emit_run`). Complete unconditional Cortex-M33 @ 150 MHz upper bound including 3×100-sample strictly descending plateaus + 3,696 isolated 11.0 A spikes + all `emit_run` loops + exact continuing-sample cycles (`32`/`37`) + wrapper + IRQ/cache is **`<= 3,464 us`** (`3,500 us` charged in host tests), giving `+375 us` margin inside bin 4's `3,839 us` budget and `+1,650 us` inside canonical 9 µs putter's `5,031 us` budget (`live.v161_f1_radix_median_and_descending_plateaus`, `shotlive.wp5_v159_f1_bin4_and_putter_upper_bound_timing`, `W299`–`W300`).
+  - `F2`: Confined the primed-fresh fast path in `adc_5vin_read()` (`src/adc_engine.c`, `src/power_fsm.c` 100% UNCHANGED) STRICTLY to `shot_busy()` AND required `>= 1` fresh live DMA write-index advance during the call (`w != w0`, bounded `<= 16 us`). Every `!shot_busy()` call (including `PS_STANDBY` 5.05 V latch admission) runs the full `524`-word post-request read (`1,048 us`), refusing high→USB-only transitions with `FAULT_USB_POWER_ONLY` and detecting unobserved stalls as `ADC_5VIN_STALLED` in both `!shot_busy()` and `shot_busy()`, while all 12 pre-ball dwell launch schedules pass cleanly (`shotlive.wp5_v161_f2_standby_usb_only_and_unobserved_stall_rejected`, `shotlive.wp5_v160_f2_supply_check_across_tail_launch_window`, `W296`–`W298`).
+  - `N1`: Unified `wp5_v160_f2_supply_check_across_tail_launch_window` with the exact `3,500 us` worst-case workload charge and asserted actual `ADC_5VIN_FRESH` read overlap during `TAIL_WAIT` / launch window.
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796264813`, `Dec  3 2026 02:26:53`):** two fresh builds across distinct path lengths match byte-for-byte on ALL THREE outputs ([`reproduce_image.log`](captures/review_2026-12-02_v1.62/reproduce_image.log), [`reproduce_image_verifyonly.log`](captures/review_2026-12-02_v1.62/reproduce_image_verifyonly.log)): BIN `345,372 B` `E4AEEEA4B4895A4D93DC5FF5E9962EA58E86783C6298E4BFE67BEC5D4F7F6CF2`, UF2 `691,200 B` `C0889815AF0C49BDCC10133205C6D81FFC763AE4D1A5EE103B3E4CEABCE8A515`, ELF `2,625,028 B` `1D26D87486273C1EFAEB0536488ADD49004A859F0665C31276D500C0E9CFC65C` (`351,512` text / `0` data / `451,324` bss / `802,836` dec; `PICO_STACK_SIZE=4096 B`, `stack_bound_v162.py`: `760` reachable functions, `2,244 B` FG + `400 B` ordinary `0x80` IRQ = `2,644 B / 4,096 B`, `1,452 B` margin; `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe` `sub sp, #288`; `src/detect.pio`, `src/power_fsm.c`, `src/beam.c` unchanged vs both `HEAD` and `main`).
+- **Offline suites:** Host x64 `/W4 /WX` 536/536 (0 warnings), Win32 536/536 (0 warnings), `scope.py` 45/45 (0 skips), `pitrac-link` 139/139 on Windows (6 POSIX skips, `-W error::ResourceWarning` 0 warnings), 300/300 unique consecutive source-site-verified mutations (`clean_ok=True`, `candidate_before == candidate_after`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-03 — Image 1.61 NOT PASSED (Checkpoint 3 Round 15: `V161-F1`, `V161-F2`, `V161-N1`; NOT flashed)
+
+Independent offline confirm review of Round 15 candidate `1.61` returned **NOT PASSED** ([1.61 report](captures/review_2026-12-02_v1.61/INDEPENDENT_REVIEW_v1.61.md)): closed `V160-N1`, `V160-N2`, 57,056-case measurement equivalence, 12-sweep supply-collision launch schedule, and passed all offline gates (whole-checkout integrity, 3-artifact reproduction, stack bound `2,644 / 4,096 B`, 534/534 x64 & Win32, 297/297 unique consecutive mutations), but identified 2 blocking findings (`F1` $O(N^2)$ insertion sort in `median_code()` costing `48,774` cycles on a 98-sample descending plateau and pushing bin 4 to `3,942.2 us > 3,839 us`, `F2` zero-spin trailing-window fast path in `adc_5vin_read()` not confined to `shot_busy()`, allowing a high→USB-only transition in `PS_STANDBY` to close the latch and returning `FRESH` on an unobserved stall) and 1 non-blocking note (`N1` sharing the worst-case workload charge across timing and supply-collision tests). Never flashed; superseded by `1.62`.
+
+#### 2026-12-03 — Image 1.61 (Checkpoint 3 Round 15: `WP5` live detected shot) — historical preparation log (NOT PASSED; superseded by 1.62)
+
+Checkpoint 3 Round 15 candidate `1.61` prepared on `feature/fw-shot-path` off committed Checkpoint 2 `1.46` PASS (`0e39ec079b7d5c70f4816561ec00376007bd0d3b`) / `main` (`9f532efe985c2265aa5e5c576c6be64ff6f2b693`): [review brief](captures/review_2026-12-02_v1.61/REVIEW_BRIEF_v1.61.md), [acceptance contract](captures/review_2026-12-02_v1.61/ACCEPTANCE.md). Closes both blocking findings (`V160-F1`, `V160-F2`) and both non-blocking notes (`V160-N1`, `V160-N2`) from **NOT PASSED `1.60`** ([1.60 report](captures/review_2026-12-02_v1.60/INDEPENDENT_REVIEW_v1.60.md)) and prior **NOT PASSED `1.47`–`1.59`**. **Safety-critical live-strobe candidate — NOT YET PASSED; do NOT flash until independent offline review returns PASS. Never load rejected `1.47`–`1.60`.**
+- **Structural fixes closing `V160-F1`–`F2` & `N1`–`N2`:**
+  - `F1`: Replaced the out-of-line slow branch in `strobe_live_measure_window()` (`src/strobe_live.c`) with a uniform unconditionally-bounded single-pass integer loop (`0x10017b2e`–`0x10017b78`, using `+4`-offset `last_stop_p4` distance `<= 2` two-of-three detection with zero 3-sample dark drain penalty, inline 1-sample noise handling calling `emit_run()` only when a real `>= 2`-sample run closes, and `floor_min <= stop_min` proven unconditionally). Across EVERY accepted `STROBE_VERDICT_OK` waveform of length `15,081` (including adversarial `3,771` isolated `11.0 A` spikes!), the unconditional conservative Cortex-M33 @ 150 MHz upper bound for copy + judgement + launch + IRQ margin is **`<= 3,429 us`** (`3,450 us` charged in host tests), fitting strictly inside both bin 4's `3,839 us` (`+389 us` margin) and canonical 9 µs putter's `5,031 us` (`+1,581 us` margin) budgets (`live.v159_f1_4096_code_equivalence_and_2of3_edges`, `shotlive.wp5_v159_f1_bin4_and_putter_upper_bound_timing`, `W292`–`W294`).
+  - `F2`: Added a zero-spin primed-fresh fast path in `adc_5vin_read()` (`src/adc_engine.c`) when `!r.gap_unconfirmed && r.ch1_advanced && r.total_w >= 524 && (now - last_us) < 3,000 us`, eliminating the `1,048 us` blocking spin when routine 100 ms `power_fsm_step()` fires before/during/after the `30 us` Phase B launch window while keeping `src/power_fsm.c` 100% unchanged and preserving stalled-converter timeout (`ADC_5VIN_STALLED`), `500 ms` debounce, and full `V155-F3` closing-bracket validation (`shotlive.wp5_v160_f2_supply_check_across_tail_launch_window`, `W296`–`W297`).
+  - `N1`: Fixed duplicate `W160` label in `mutate_v161.py` (`W159`–`W160`) and added strict unique consecutive `W1`–`W297` ID verification in `--precheck`.
+  - `N2`: Updated `wp5_v159_f1_bin4_and_putter_upper_bound_timing` to build putter with canonical `STROBE_D8_PULSE0_US` (`9u`) and assert `putter.width_us[0] == 9u`.
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796261749`, `Dec  3 2026 01:35:49`):** two fresh builds across distinct path lengths match byte-for-byte on ALL THREE outputs ([`reproduce_image.log`](captures/review_2026-12-02_v1.61/reproduce_image.log), [`reproduce_image_verifyonly.log`](captures/review_2026-12-02_v1.61/reproduce_image_verifyonly.log)): BIN `345,052 B` `088625D7F7360F8D9E157AB04FB1523AB4D13E1C3A85583ACCFE0D6E5AE2F141`, UF2 `690,176 B` `96386D66F0A1B4177A3936D7276D12BE1F0B6CE00D293FA40BBBE70411898C64`, ELF `2,621,920 B` `7AC824D3EFAD5B49BAFE4998FA73551A46BB0F9234497F675432ACAF96BE0734` (`351,192` text / `0` data / `451,516` bss / `802,708` dec; `PICO_STACK_SIZE=4096 B`, `stack_bound_v161.py`: `760` reachable functions, `2,244 B` FG + `400 B` ordinary `0x80` IRQ = `2,644 B / 4,096 B`, `1,452 B` margin; `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe` `sub sp, #288`; `src/detect.pio`, `src/power_fsm.c`, `src/beam.c` unchanged vs both `HEAD` and `main`).
+- **Offline suites:** Host x64 `/W4 /WX` 534/534 (0 warnings), Win32 534/534 (0 warnings), `scope.py` 45/45 (0 skips), `pitrac-link` 139/139 on Windows (6 POSIX skips, `-W error::ResourceWarning` 0 warnings), 297/297 unique consecutive source-site-verified mutations (`clean_ok=True`, `candidate_before == candidate_after`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-03 — Image 1.60 NOT PASSED (Checkpoint 3 Round 14: `V160-F1`, `V160-F2`, `V160-N1`–`N2`; NOT flashed)
+
+Independent offline confirm review of Round 14 candidate `1.60` returned **NOT PASSED** ([1.60 report](captures/review_2026-12-02_v1.60/INDEPENDENT_REVIEW_v1.60.md)): closed `V159-N1`, verified 57,056-case measurement equivalence and 2,048-case packed-copy equivalence, and passed all offline gates (whole-checkout integrity, 3-artifact reproduction, stack bound `2,644 / 4,096 B`, 533/533 x64 & Win32, 295/295 mutations), but identified 2 blocking findings (`F1` `strobe_live_measure_window` slow-path visit count not bounded under isolated 11.0 A noise spikes, `F2` routine 100 ms `power_fsm_step()` -> `adc_5vin_read()` spinning `1,048 us` across the `30 us` Phase B launch window on clean bin 4 and putter shots) and 2 non-blocking notes (`N1` duplicate `W160` label, `N2` putter width `20u` instead of `STROBE_D8_PULSE0_US` `9u` in named timing test). Never flashed; superseded by `1.61`.
+
+#### 2026-12-03 — Image 1.60 (Checkpoint 3 Round 14: `WP5` live detected shot) — historical preparation log (NOT PASSED; superseded by 1.61)
+
+Checkpoint 3 Round 14 candidate `1.60` prepared on `feature/fw-shot-path` off committed Checkpoint 2 `1.46` PASS (`0e39ec079b7d5c70f4816561ec00376007bd0d3b`) / `main` (`9f532efe985c2265aa5e5c576c6be64ff6f2b693`): [review brief](captures/review_2026-12-02_v1.60/REVIEW_BRIEF_v1.60.md), [acceptance contract](captures/review_2026-12-02_v1.60/ACCEPTANCE.md). Closes the sole remaining blocking finding (`V159-F1`) and single non-blocking note (`V159-N1`) from **NOT PASSED `1.59`** ([1.59 report](captures/review_2026-12-02_v1.59/INDEPENDENT_REVIEW_v1.59.md)) and prior **NOT PASSED `1.47`–`1.58`**. **Safety-critical live-strobe candidate — NOT YET PASSED; do NOT flash until independent offline review returns PASS. Never load rejected `1.47`–`1.59`.**
+- **Structural fixes closing `V159-F1` & `V159-N1`:**
+  - `F1`: Replaced the per-sample modulo copy loop in `adc_ring_nb_copy()` (`src/adc_engine.c`) for 1-channel BURST captures with a contiguous 2-segment 32-bit word copy+OR+mask path (linked 4-sample unrolled loop `0x1000613c`–`0x1000615a`, 11 instructions / 4 samples) preserving exact bit-15 `ADC_FREEZE_CONV_ERROR` detection and 12-bit masking; replaced the 3-pass floating-point scan (`3x vdiv.f32`/sample) in `strobe_live_measure_window()` (`src/strobe_live.c`) with precomputed exact integer thresholds `floor_min` and 12-step binary-searched `stop_min` feeding a single fused 7-instruction integer loop (`0x100179fe`–`0x10017a10`, zero float/zero `vdiv.f32` per sample, rolling 3-bit `oc_win` two-of-three check, bit-for-bit identical across all 4,096 12-bit ADC codes). Conservative Cortex-M33 @ 150 MHz upper bound for full `15,081`-sample copy + judgement + launch + IRQ margin is **`<= 2,283 us`** (`2,300 us` charged in host timing proofs), giving `+1,539 us` margin on bin 4 (`3,839 us` budget) and `+2,731 us` margin on canonical 9 µs putter (`5,031 us` budget) (`live.v159_f1_4096_code_equivalence_and_2of3_edges`, `shotlive.wp5_v159_f1_bin4_and_putter_upper_bound_timing`, `W290`–`W294`).
+  - `N1`: Unified `gated_live_analyse()` (`src/strobe.c`) with `strobe_gated_poll()`'s parked confirmation rule when entering `TAIL_WAIT` already inside `[s_gated_tail_start_us, s_gated_tail_max_start_us)` with `ADC_SUPPLY_NEEDS_CONFIRM`, keeping output parked so a healthy moving writer confirms on the next tick while a stalled writer still gets 0 pushes and aborts cleanly at `s_gated_tail_max_start_us` (`shotlive.wp5_v159_n1_enter_tail_wait_in_window_needs_confirm`, `W295`).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796256288`, `Dec  3 2026 00:04:48`):** two fresh builds across distinct path lengths match byte-for-byte on ALL THREE outputs ([`reproduce_image.log`](captures/review_2026-12-02_v1.60/reproduce_image.log), [`reproduce_image_verifyonly.log`](captures/review_2026-12-02_v1.60/reproduce_image_verifyonly.log)): BIN `345,124 B` `C8026F67D6D2C9CA6902D1883B30250B1EC6F82BB0F967F6E0548AC3E12F2DB3`, UF2 `690,688 B` `5234D4AAD22309E6EA95C3DF3FB43EABD4CA12E145C67E8652C0E4287B532F0F`, ELF `2,622,424 B` `3A21074523A4A355903C86410E25E6A39A9D8F5509E8E56BD53C1C5AB49A1AA6` (`351,264` text / `0` data / `451,516` bss / `802,780` dec; `PICO_STACK_SIZE=4096 B`, `stack_bound_v160.py`: `2,244 B` FG + `400 B` ordinary `0x80` IRQ = `2,644 B / 4,096 B`, `1,452 B` margin; `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe` `sub sp, #288`; `src/detect.pio`, `src/power_fsm.c`, `src/beam.c` unchanged vs both `HEAD` and `main`).
+- **Offline suites:** Host x64 `/W4 /WX` 533/533 (0 warnings), Win32 533/533 (0 warnings), `scope.py` 45/45 (0 skips), `pitrac-link` 139/139 on Windows (6 POSIX skips, `-W error::ResourceWarning` 0 warnings), 295/295 source-site-verified mutations (`clean_ok=True`, `candidate_before == candidate_after`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-02 — Image 1.59 NOT PASSED (Checkpoint 3 Round 13: `V159-F1`, `V159-N1`; NOT flashed)
+
+Independent offline confirm review of Round 13 candidate `1.59` returned **NOT PASSED** ([1.59 report](captures/review_2026-12-02_v1.59/INDEPENDENT_REVIEW_v1.59.md)): closed `V158-F1`, `V158-F2`, `V158-N1` and passed all offline gates (whole-checkout integrity, 3-artifact reproduction, stack bound `2,644 / 4,096 B`, 530/530 x64 & Win32, 289/289 mutations), but identified 1 blocking finding (`F1` `adc_ring_nb_copy` + `strobe_live_measure_window` 3-pass float scan taking `>= 5,126 us` on Cortex-M33 @ 150 MHz, exceeding bin 4's `3,839 us` and canonical putter's `5,031 us` Phase B launch budgets) and 1 non-blocking note (`N1` unifying `TAIL_WAIT` parked confirmation when `gated_live_analyse()` finishes already inside `[s_gated_tail_start_us, s_gated_tail_max_start_us)`). Never flashed; superseded by `1.60`.
+
+#### 2026-12-02 — Image 1.59 (Checkpoint 3 Round 13: `WP5` live detected shot) — historical preparation log (NOT PASSED; superseded by 1.60)
+
+Checkpoint 3 Round 13 candidate `1.59` prepared on `feature/fw-shot-path` off committed Checkpoint 2 `1.46` PASS (`0e39ec079b7d5c70f4816561ec00376007bd0d3b`) / `main` (`9f532efe985c2265aa5e5c576c6be64ff6f2b693`): [review brief](captures/review_2026-12-02_v1.59/REVIEW_BRIEF_v1.59.md), [acceptance contract](captures/review_2026-12-02_v1.59/ACCEPTANCE.md). Closes all three blocking findings (`V158-F1`–`F3`) and `V158-N1` from **NOT PASSED `1.58`** ([1.58 report](captures/review_2026-12-02_v1.58/INDEPENDENT_REVIEW_v1.58.md)) and prior **NOT PASSED `1.47`–`1.57`**. **Safety-critical live-strobe candidate — NOT YET PASSED; do NOT flash until independent offline review returns PASS. Never load rejected `1.47`–`1.58`.**
+- **Structural fixes closing `V158-F1`–`F3` & `N1`:**
+  - `F1`: `cmd_off()` and `cmd_forceoff()` (`src/cli.c`) synchronously call `strobe_safe_off()` BEFORE any acknowledgement and suppress USB `printf()` while `shot_busy()`, keeping `src/power_fsm.c` unchanged and preserving Pi confirmation rules and orderly latch sequencing. Under 35 ms USB CDC back-pressure, admitted Pi `off` and `forceoff confirm` park SM0 and GPIO25 with 0 post-request rising edges in both Phase A and Phase B (`shotlive.wp5_v158_f1_power_stops_park_strobe_before_usb_ack`, `W284`–`W285`).
+  - `F2`: Replaced `adc_quiesce()` + 256 unbounded SDK `adc_read()` calls in `adc_read_avg_safe()` (`src/adc_engine.c`) with `adc_quiesce_sync()` + time-/iteration-bounded `adc_read_single_bounded()` (`<= 25 us` and `<= 4,000` polls), quarantining and returning `ADC_TRIG_ERROR` with `*out_base` untouched on stuck `READY == 0` at entry or mid-baseline (`adcsnap.v158_f2_triggered_baseline_bounded_ready`, `W286`–`W287`). Zero unbounded `READY` loops remain in `adc_capture_triggered`.
+  - `F3`: Added 3-state `adc_ring_supply_health()` (`ADC_SUPPLY_UNHEALTHY`, `ADC_SUPPLY_NEEDS_CONFIRM`, `ADC_SUPPLY_HEALTHY`) in `src/adc_engine.[ch]` and updated `inflight_check()` / `strobe_gated_poll()` / `gated_live_poll_drain()` (`src/strobe.c`) so `TAIL_WAIT` stays parked without aborting live mode after `>= 3,000 us` waveform copy+analysis while a healthy moving writer earns its second confirmation cleanly; `gated_live_launch_phase_b()` still strictly requires `ADC_SUPPLY_HEALTHY` so a stalled writer never enables SM0 (`shotlive.wp5_v158_f3_healthy_3015us_analysis_confirms_and_launches_tail`, `W288`).
+  - `N1`: `src/pi_link.c` counts suppressed busy-shot `[pi]` echoes in `s_deferred_pi_echo_suppressed` and reports `(+N earlier while busy)` when flushing after `!shot_busy()` (`pilink.v157_f1_busy_strobe_off_dispatches_before_usb_echo`, `W289`).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796253681`, `Dec  2 2026 23:21:21`):** two fresh builds across distinct path lengths match byte-for-byte on ALL THREE outputs ([`reproduce_image.log`](captures/review_2026-12-02_v1.59/reproduce_image.log), [`reproduce_image_verifyonly.log`](captures/review_2026-12-02_v1.59/reproduce_image_verifyonly.log)): BIN `344,300 B` `6DC9D39C0D366017DE1A2081F1C372E831A3E8AA1A93E34170E44825665F7724`, UF2 `688,640 B` `7AEF2983C7A5B2543E72F1377804E4E05C05AA16AC45CE8250E63B50DFDC099D`, ELF `2,617,872 B` `DC11125004C0ADC9E03D98D4D8B4F8E50624F4D47F71557039D1A48BF06A01A3` (`350,440` text / `0` data / `451,516` bss / `801,956` dec; `PICO_STACK_SIZE=4096 B`, `stack_bound_v159.py`: `760` reachable functions, `2,244 B` FG + `400 B` ordinary `0x80` IRQ = `2,644 B / 4,096 B`, `1,452 B` margin; `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe` `sub sp, #288`; `src/detect.pio`, `src/power_fsm.c`, `src/beam.c` unchanged vs both `HEAD` and `main`).
+- **Offline suites:** Host x64 `/W4 /WX` 530/530 (0 warnings), Win32 530/530 (0 warnings), `scope.py` 45/45 (0 skips), `pitrac-link` 139/139 on Windows (6 POSIX skips, `-W error::ResourceWarning` 0 warnings), 289/289 source-site-verified mutations (`clean_ok=True`, `candidate_before == candidate_after`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-02 — Image 1.58 NOT PASSED (Checkpoint 3 Round 12: `V158-F1`–`F3`, `V158-N1`; NOT flashed)
+
+Independent offline confirm review of Round 12 candidate `1.58` returned **NOT PASSED** ([1.58 report](captures/review_2026-12-02_v1.58/INDEPENDENT_REVIEW_v1.58.md)): closed `V157-F1` (`strobe off`/`strobe live off`), `V157-F2`, `V157-N1` (stale writer), and `V157-N2` (plain `adc_capture`) and passed all offline gates (including whole-checkout integrity, 3-artifact reproduction, stack bound `2,644 / 4,096 B`, 527/527 x64 & Win32, 283/283 mutations), but identified 3 blocking findings (`F1` `cmd_off`/`cmd_forceoff` printing acknowledgement before parking strobe under USB back-pressure, `F2` `adc_capture_triggered` baseline using 256 unbounded SDK `adc_read()` calls, `F3` healthy `> 3,015 us` watched-waveform processing triggering immediate `TAIL_WAIT` abort on `gap_unconfirmed`) and 1 non-blocking note (`N1` latest-only deferred Pi echo coalescing). Never flashed; superseded by `1.59`.
+
+#### 2026-12-02 — Image 1.58 (Checkpoint 3 Round 12: `WP5` live detected shot) — historical preparation log (NOT PASSED; superseded by 1.59)
+
+Checkpoint 3 Round 12 candidate `1.58` prepared on `feature/fw-shot-path` off committed Checkpoint 2 `1.46` PASS (`0e39ec079b7d5c70f4816561ec00376007bd0d3b`) / `main` (`9f532efe985c2265aa5e5c576c6be64ff6f2b693`): [review brief](captures/review_2026-12-02_v1.58/REVIEW_BRIEF_v1.58.md), [acceptance contract](captures/review_2026-12-02_v1.58/ACCEPTANCE.md). Closes the sole code blocker `V157-F1` plus both non-blocking notes (`V157-N1`–`N2`) from **NOT PASSED `1.57`** ([1.57 report](captures/review_2026-12-02_v1.57/INDEPENDENT_REVIEW_v1.57.md)) and prior **NOT PASSED `1.47`–`1.56`**. **Safety-critical live-strobe candidate — NOT YET PASSED; do NOT flash until independent offline review returns PASS. Never load rejected `1.47`–`1.57`.**
+- **Structural fixes closing `V157-F1`, `V157-N1`, `V157-N2`:**
+  - `F1`: `run_cli()` (`src/pi_link.c`) defers the USB console `[pi] <cmd>` echo into `s_deferred_pi_echo` and skips `stdio_flush()` while `shot_busy()`, flushing the deferred echo in `pi_link_service()` once `!shot_busy()`, and `pi_rule_admits()` (`src/cli.c`) returns `false` (`CLI_REMOTE_PI_RULE`) without USB `printf()` while `shot_busy()`. Decoded Pi emergency `strobe off` / `strobe live off` reaches `strobe_safe_off()` immediately with zero prior USB stdio calls even under 35 ms+ USB CDC back-pressure (`pilink.v157_f1_busy_strobe_off_dispatches_before_usb_echo`, `W280`–`W281`).
+  - `N1`: `active_ring_snapshot()` (`src/adc_engine.c`) tracks `s_active_prev_obs_us` and sets `s_active_gap_unconfirmed = true` whenever `(now_us - prev_obs) >= V5IN_FRESH_TIMEOUT_US` (`3,000 us`), requiring a second recent positive retired-`ch1` observation (`!long_gap && ch1_advanced`) to clear it; `adc_ring_supply_healthy()` rejects `r.gap_unconfirmed`, and `strobe_gated_poll()` reports hardware `s_phase_b_end_cut` (`STROBE_RUN_GATE_CUT`) ahead of `inflight_check()` (`shotlive.wp5_v157_n1_long_unobserved_gap_stalled_writer_blocks_phase_b`, `W282`).
+  - `N2`: Standalone `adc_capture()` and `adc_capture_triggered()` (`src/adc_engine.c`) now prove bounded `READY == 1` and empty FIFO via `adc_quiesce_sync()` before programming `AINSEL`/`RROBIN`, quarantining and refusing cleanly on failure (`adcsnap.v157_n2_adc_capture_proves_ready_before_rephase`, `W283`).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796250137`, `Dec  2 2026 22:22:17`):** two fresh builds across distinct path lengths match byte-for-byte on ALL THREE outputs ([`reproduce_image.log`](captures/review_2026-12-02_v1.58/reproduce_image.log), [`reproduce_image_verifyonly.log`](captures/review_2026-12-02_v1.58/reproduce_image_verifyonly.log)): BIN `342,860 B` `25E578FFC1DFFD089BAC8F58088637676F170FA187EF7A779F123247B96F3B9A`, UF2 `686,080 B` `FD51968FC8CC35773AB695A78ED218BAB21FD463C1746F77AA6BE1A6BF78DFB1`, ELF `2,613,188 B` `C26E7B79AEFFACF846A0FC7BBD3726EC6357E1EEB5011E87AECFDE3CBBDE527E` (`349,000` text / `0` data / `451,512` bss / `800,512` dec; `PICO_STACK_SIZE=4096 B`, `stack_bound_v158.py`: `758` reachable functions, `2,244 B` FG + `400 B` ordinary `0x80` IRQ = `2,644 B / 4,096 B`, `1,452 B` margin; `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe` `sub sp, #288`; `src/detect.pio`, `src/power_fsm.c`, `src/beam.c` unchanged vs both `HEAD` and `main`).
+- **Offline suites:** Host x64 `/W4 /WX` 527/527 (0 warnings), Win32 527/527 (0 warnings), `scope.py` 45/45 (0 skips), `pitrac-link` 139/139 on Windows (6 POSIX skips, `-W error::ResourceWarning` 0 warnings), 283/283 source-site-verified mutations (`clean_ok=True`, `candidate_before == candidate_after`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-02 — Image 1.57 NOT PASSED (Checkpoint 3 Round 11: `V157-F1`, `V157-F2` external KiCad locks, `V157-N1`–`N2`; NOT flashed)
+
+Independent offline confirm review of Round 11 candidate `1.57` returned **NOT PASSED** ([1.57 report](captures/review_2026-12-02_v1.57/INDEPENDENT_REVIEW_v1.57.md)): closed both `V156-F1` and `V156-F2` and passed all build/test/stack/mutation gates (3-artifact reproduction, stack bound `2,644 / 4,096 B`, 524/524 x64 & Win32, 279/279 mutations), but identified 1 code blocker (`V157-F1` `pi_link.c::run_cli` printing `[pi] <cmd>` to USB CDC before dispatching emergency `strobe off`), 1 environment checkout-snapshot failure (`V157-F2` external KiCad `.lck` files closed during review), and 2 non-blocking notes (`V157-N1` long observation gap dating prior advance to current time, `V157-N2` standalone `adc_capture` not using `adc_quiesce_sync`). Never flashed; superseded by `1.58`.
+
+#### 2026-12-02 — Image 1.57 (Checkpoint 3 Round 11: `WP5` live detected shot) — historical preparation log (NOT PASSED; superseded by 1.58)
+
+Checkpoint 3 Round 11 candidate `1.57` prepared on `feature/fw-shot-path` off committed Checkpoint 2 `1.46` PASS (`0e39ec079b7d5c70f4816561ec00376007bd0d3b`) / `main` (`9f532efe985c2265aa5e5c576c6be64ff6f2b693`): [review brief](captures/review_2026-12-02_v1.57/REVIEW_BRIEF_v1.57.md), [acceptance contract](captures/review_2026-12-02_v1.57/ACCEPTANCE.md). Closes both blocking findings (`V156-F1`–`F2`; 0 non-blocking) from **NOT PASSED `1.56`** ([1.56 report](captures/review_2026-12-02_v1.56/INDEPENDENT_REVIEW_v1.56.md)) and prior **NOT PASSED `1.47`–`1.55`**. **Safety-critical live-strobe candidate — NOT YET PASSED; do NOT flash until independent offline review returns PASS. Never load rejected `1.47`–`1.56`.**
+- **Structural fixes closing `V156-F1`–`F2`:**
+  - `F1`: `active_ring_snapshot()` (`src/adc_engine.c`) now tracks generation-scoped newly retired `ch1` progress (`s_active_ch1_retired`, `s_active_ch1_last_us`, updated strictly when retired `ch1` count advances on `delta_w > 0`, never renewed on a stalled index), and `adc_ring_supply_healthy()` enforces `(now_chk - r.last_us) < V5IN_FRESH_TIMEOUT_US` (`3,000 us`) non-blockingly so post-priming converter stalls block Phase B launch (`0` TX pushes, SM0 off) and cut running `TAIL_RUN` within `3,000 us` without depending on the 100 ms power poll (`shotlive.wp5_v156_f1_post_priming_stall_blocks_and_cuts_phase_b`, `W276`–`W277`).
+  - `F2`: Added bounded synchronous quiescence proof `adc_quiesce_sync()` (`src/adc_engine.c`), called by synchronous `adc_engine_set_mode()` after `ring_stop()` and before `adc_engine_start_mode_stopped()`: clears `START_MANY`, waits boundedly (`<= 25 us` and `<= 4,000` polls; never an unbounded SDK spin) for `ADC_CS_READY_BITS == 1`, drains FIFO boundedly (`adc_fifo_drain_bounded()`), re-verifies `READY == 1 && FIFO == 0` before touching `AINSEL`/`RROBIN`, and quarantines (`s_ring_dma_unsafe = true`, `s_supply_stalled_latched = true`, `ADC_MODE_OFF`) on failure so `shot_arm_live()` refuses cleanly rather than shifting `ch2` into `ch1` or tripping a false `FAULT_SUPPLY_LOST` (`shotlive.wp5_v156_f2_sync_arm_proves_ready_before_rephase_and_protects_pi`, `W278`–`W279`). `shot_step()` never calls `adc_engine_set_mode()` or `adc_quiesce_sync()`.
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796246560`, `Dec  2 2026 21:22:40`):** two fresh builds across distinct path lengths match byte-for-byte on ALL THREE outputs ([`reproduce_image.log`](captures/review_2026-12-02_v1.57/reproduce_image.log), [`reproduce_image_verifyonly.log`](captures/review_2026-12-02_v1.57/reproduce_image_verifyonly.log)): BIN `341,116 B` `50604A7BF936E70D3E48097F0CF22F38132FD0AC2E275A57BB63AD13083F7493`, UF2 `682,496 B` `2534A3183A2C0850E34E67434C75A8315D7A1E72F290F756F8E53014FE93F1F1`, ELF `2,609,628 B` `D597AEAACDB184FB810009464E3A225EA95284D82A5DDE024E05473D49CBA505` (`347,256` text / `0` data / `451,404` bss / `798,660` dec; `PICO_STACK_SIZE=4096 B`, `stack_bound_v157.py`: `757` reachable functions, `2,244 B` FG + `400 B` ordinary `0x80` IRQ = `2,644 B / 4,096 B`, `1,452 B` margin; `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe` `sub sp, #288`; `src/detect.pio`, `src/power_fsm.c`, `src/beam.c` unchanged vs both `HEAD` and `main`).
+- **Offline suites:** Host x64 `/W4 /WX` 524/524 (0 warnings), Win32 524/524 (0 warnings), `scope.py` 45/45 (0 skips), `pitrac-link` 139/139 on Windows (6 POSIX skips, `-W error::ResourceWarning` 0 warnings), 279/279 source-site-verified mutations (`clean_ok=True`, `candidate_before == candidate_after`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-02 — Image 1.56 NOT PASSED (Checkpoint 3 Round 10: `V156-F1`–`F2`, 0 non-blocking; NOT flashed)
+
+Independent offline confirm review of Round 10 candidate `1.56` returned **NOT PASSED** ([1.56 report](captures/review_2026-12-02_v1.56/INDEPENDENT_REVIEW_v1.56.md)): closed `V155-F2`, `V155-F3`, `V155-F4`, and `V155-N1` with zero non-blocking findings and passed all offline gates (3-artifact reproduction, stack bound `2,644 / 4,096 B`, 522/522 x64 & Win32, 275/275 mutations), but identified 2 blocking findings (`F1` `adc_ring_supply_healthy()` did not enforce a recency age bound on retired `ch1` progress after initial priming, `F2` synchronous `adc_engine_set_mode()` / `adc_quiesce()` did not wait boundedly for `ADC_CS_READY_BITS == 1` before re-phasing `AINSEL`/`RROBIN` on `IDLE -> ARMED`). Never flashed; superseded by `1.57`.
+
+#### 2026-12-02 — Image 1.56 (Checkpoint 3 Round 10: `WP5` live detected shot) — historical preparation log (NOT PASSED; superseded by 1.57)
+
+Checkpoint 3 Round 10 candidate `1.56` prepared on `feature/fw-shot-path` off committed Checkpoint 2 `1.46` PASS (`0e39ec079b7d5c70f4816561ec00376007bd0d3b`) / `main` (`9f532efe985c2265aa5e5c576c6be64ff6f2b693`): [review brief](captures/review_2026-12-02_v1.56/REVIEW_BRIEF_v1.56.md), [acceptance contract](captures/review_2026-12-02_v1.56/ACCEPTANCE.md). Closes all four blocking findings (`V155-F1`–`F4`) and `N1` from **NOT PASSED `1.55`** ([1.55 report](captures/review_2026-12-02_v1.55/INDEPENDENT_REVIEW_v1.55.md)) and prior **NOT PASSED `1.47`–`1.54`**. **Safety-critical live-strobe candidate — NOT YET PASSED; do NOT flash until independent offline review returns PASS. Never load rejected `1.47`–`1.55`.**
+- **Structural fixes closing `V155-F1`–`F4` & `N1`:**
+  - `F1`: `adc_ring_supply_healthy()` (`src/adc_engine.c`) now proves actual retired DMA progress (`r.total_w > ADC_RING_INFLIGHT_WORDS`) and valid newest retired `ch1` (`(r.base[ch1_idx] & 0x8000u) == 0u`) in the active generation, `adc_5vin_read()` latches `s_supply_stalled_latched = true` on both `ADC_5VIN_STALLED` and `ADC_5VIN_INVALID`, and `gated_live_poll_drain()` (`src/strobe.c`) keeps `s_idle_ring[]` running through Phase B based on `adc_ring_on_idle_handoff()` while Phase B admission/continuation enforce `adc_ring_supply_healthy()` (`shotlive.wp5_v155_f1_stalled_converter_and_invalid_5vin_block_phase_b`).
+  - `F2`: `adc_ring_nb_stop_poll()` (`src/adc_engine.c`) re-verifies `ADC_CS_READY_BITS` and bounded FIFO drain after DMA stop and quarantines (`s_ring_dma_unsafe = true`, `s_supply_stalled_latched = true`, `ADC_MODE_OFF`, `ADC_NB_STOP_FAIL`) whenever `ADC_FREEZE_NOT_READY`, `ADC_FREEZE_NOT_DRAINED`, or `ADC_FREEZE_DMA_ERROR` is set so primary `s_ring[]` restore never publishes a phase-rotated 4-ch ring (`shotlive.wp5_v155_f2_primary_ring_restore_not_ready_quarantines`).
+  - `F3`: Added post-sum closing-bracket validation in `adc_5vin_read()` (`src/adc_engine.c`) verifying generation/descriptor invariance, zero post-sum `FCS`/`DMA` errors, and conservative modular/monotonic/elapsed-time writer advance (`span_raw + adv <= r.samples`) before publishing `ADC_5VIN_FRESH` (`shotlive.wp5_v155_f3_5vin_read_closing_bracket_rejects_sum_wrap_and_fcs_over`).
+  - `F4`: `adc_ring_release_frozen_burst()` (`src/adc_engine.c`) atomically converts any pending BURST stop alarm into a pre-stop recovery alarm (`s_burst_pre_stop_armed = true`, `s_burst_hw_arm_gen = 0u`) inside the same IRQ-masked critical section that clears `s_frozen_burst_held`, and `adc_engine_ensure_idle_nb()` waits for `!s_shot_adc_owned && !s_frozen_burst_held` so a due callback firing at release unmask never recreates frozen ownership or strands `s_idle_ring[]` (`shotlive.wp5_v155_f4_disarm_at_release_unmask_never_recreates_frozen_held`).
+  - `N1`: Replaced the redundant OR-clause in all three `adc_ring_retarget_burst_stop()` stop-match checks (`src/adc_engine.c`) with the exact held-versus-current conditional matching `adc_ring_burst_stopped()` (`shotlive.wp5_v155_f4_disarm_at_release_unmask_never_recreates_frozen_held`).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796241059`, `Dec  2 2026 19:50:59`):** two fresh builds across distinct path lengths match byte-for-byte on ALL THREE outputs ([`reproduce_image.log`](captures/review_2026-12-02_v1.56/reproduce_image.log), [`reproduce_image_verifyonly.log`](captures/review_2026-12-02_v1.56/reproduce_image_verifyonly.log)): BIN `339,764 B` `1A3A7CDA972F8100C0F4B23CA3191C0746368AFA1A96F8F36F6C1CF211C19F97`, UF2 `679,936 B` `E0ACC4D23B0B056AB7BD95D5758209271EBCA7A04ABC35F66DEC8213316F9FF1`, ELF `2,601,588 B` `1173CC0713656CD949C712AA8D5FE18AB97AB41CB73923E48485CA12181F174F` (`345,904` text / `0` data / `451,388` bss / `797,292` dec; `PICO_STACK_SIZE=4096 B`, `stack_bound_v156.py`: `757` reachable functions, `2,244 B` FG + `400 B` ordinary `0x80` IRQ = `2,644 B / 4,096 B`, `1,452 B` margin; `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe` `sub sp, #288`; `src/detect.pio`, `src/power_fsm.c`, `src/beam.c` unchanged vs both `HEAD` and `main`).
+- **Offline suites:** Host x64 `/W4 /WX` 522/522 (0 warnings), Win32 522/522 (0 warnings), `scope.py` 45/45 (0 skips), `pitrac-link` 139/139 on Windows (6 POSIX skips, `-W error::ResourceWarning` 0 warnings), 275/275 source-site-verified mutations (`clean_ok=True`, `candidate_before == candidate_after`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-02 — Image 1.55 NOT PASSED (Checkpoint 3 Round 9: `V155-F1`–`F4`, `N1`; NOT flashed)
+
+Independent offline confirm review of Round 9 candidate `1.55` returned **NOT PASSED** ([1.55 report](captures/review_2026-12-02_v1.55/INDEPENDENT_REVIEW_v1.55.md)): closed all 5 original `1.54` regressions and passed all offline gates (3-artifact reproduction, stack bound `2,644 / 4,096 B`, 518/518 x64 & Win32, 269/269 mutations), but identified 4 blocking findings (`F1` Phase B starting without retired supply progress or after `ADC_5VIN_INVALID`, `F2` primary `s_ring[]` restore publishing IDLE despite recorded `ADC_FREEZE_NOT_READY`, `F3` `adc_5vin_read()` lacking post-sum closing-bracket wrap/`FCS.OVER` check, `F4` due BURST stop callback at `adc_ring_release_frozen_burst()` unmask recreating `s_frozen_burst_held`) and 1 non-blocking note (`N1` redundant OR-clause in `adc_ring_retarget_burst_stop()`). Never flashed; superseded by `1.56`.
+
+#### 2026-12-02 — Image 1.55 (Checkpoint 3 Round 9: `WP5` live detected shot) — historical preparation log (NOT PASSED; superseded by 1.56)
+
+Checkpoint 3 Round 9 candidate `1.55` prepared on `feature/fw-shot-path` off committed Checkpoint 2 `1.46` PASS (`0e39ec079b7d5c70f4816561ec00376007bd0d3b`) / `main` (`9f532efe985c2265aa5e5c576c6be64ff6f2b693`): [review brief](captures/review_2026-12-02_v1.55/REVIEW_BRIEF_v1.55.md), [acceptance contract](captures/review_2026-12-02_v1.55/ACCEPTANCE.md). Closes all five blocking findings (`V154-F1`–`F5`) and `N1` from **NOT PASSED `1.54`** ([1.54 report](captures/review_2026-12-02_v1.54/INDEPENDENT_REVIEW_v1.54.md)) and prior **NOT PASSED `1.47`–`1.53`**. **Safety-critical live-strobe candidate — NOT YET PASSED; do NOT flash until independent offline review returns PASS. Never load rejected `1.47`–`1.54`.**
+- **Structural fixes closing `V154-F1`–`F5` & `N1`:**
+  - `F1`: `adc_ring_supply_healthy()` (`src/adc_engine.c`) now verifies live hardware DMA state (`DMA_CH0_CTRL_TRIG_EN_BITS` and `BUSY` both set, zero `READ_ERROR`/`WRITE_ERROR`/`AHB_ERROR`), zero `FCS.OVER`/`FCS.UNDER`, and `!s_supply_stalled_latched` (latched whenever `adc_5vin_read()` returns `ADC_5VIN_STALLED`, cleared only upon a subsequent `ADC_5VIN_FRESH`) (`shotlive.wp5_v154_f1_halted_dma_bus_err_stalled_blocks_phase_b`).
+  - `F2`: Added bounded `READY == 1` wait, bounded FIFO drain, RP2350-E5 `dma_stop_safely()`, and post-drain `READY`/`FIFO`/DMA-error re-verification inside `adc_restart_idle_handoff_ring()` before touching `AINSEL` or `RROBIN`; any failure quarantines (`s_ring_dma_unsafe = true`, `ADC_5VIN_STALLED`) while preserving frozen `s_ring[]` 12 A BURST records intact (`shotlive.wp5_v154_f2_handoff_restart_not_ready_quarantines_preserves_12a_oc`).
+  - `F3`: Applied the full 8-word RP2350 DMA write-queue retirement guard (`ADC_RING_INFLIGHT_WORDS = 8u`) to `adc_5vin_from_ring()` (`src/adc_ring_math.h`) and raised `adc_5vin_read()`'s `need` threshold to `V5IN_FRESH_SAMPLES * nch + ADC_RING_INFLIGHT_WORDS + nch` (`524` raw words @ 4-ch = `1,048 us`) so every averaged `ch1` sample is strictly retired across all 4 alignments (`adc.v5in_skips_newest_group`, `shotlive.wp5_v154_f3_5vin_read_8_word_inflight_guard_rejects_4v909_stale`).
+  - `F4`: Replaced all 7 remaining `adc_ring_cancel_burst_stop()` calls in `src/strobe.c` (`strobe_gated_poll` in-flight supervision / fault / `CAM_WAIT` timeout, `strobe_gated_arm_profile_live` fail exits, and `strobe_gated_cancel`) with `adc_ring_release_frozen_burst()` so automatic aborts preserve the original `<= 31,500 us` recovery alarm even when replacement allocation fails (`shotlive.wp5_v154_f4_auto_pi_loss_preserves_recovery_alarm_on_alloc_fail`).
+  - `F5`: Combined alarm conversion/reservation and NB-stop initiation (`adc_run(false)`, `s_nb_stop_active = true`, `s_nb_stop_gen++`) inside one atomic `save_and_disable_interrupts()` critical section in `adc_ring_convert_and_begin_nb_stop()` with zero PRIMASK unmask gap (`shotlive.wp5_v154_f5_atomic_convert_and_stop_survives_boundary_irq`).
+  - `N1`: Actively enforced `s_frozen_burst_gen` match in `adc_ring_burst_stopped()`, `adc_ring_total_samples()`, `adc_ring_nb_stop_begin()`, and `adc_ring_retarget_burst_stop()`.
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796236442`, `Dec  2 2026 18:34:02`):** two fresh builds across distinct path lengths match byte-for-byte on ALL THREE outputs ([`reproduce_v155.log`](captures/review_2026-12-02_v1.55/reproduce_v155.log)): BIN `338,172 B` `A9C78834A454841752C4787488C6533378583E2F795E370A63E097FC6A2EF6FF`, UF2 `676,352 B` `DDBB903C68BA6F8B8BCA45C698C143768A50BACA6323697068B89E6E1A0CFB32`, ELF `2,592,380 B` `91CFF1E510C673625298615D8F56F67EDC35991998A0B696BD22C8458DBB099D` (`344,312` text / `0` data / `451,388` bss / `795,700` dec; `PICO_STACK_SIZE=4096 B`, `stack_bound_v155.py`: `757` reachable functions, `2,244 B` FG + `400 B` ordinary `0x80` IRQ = `2,644 B / 4,096 B`, `1,452 B` margin; `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe` `sub sp, #288`; `src/detect.pio`, `src/power_fsm.c`, `src/beam.c` unchanged vs both `HEAD` and `main`).
+- **Offline suites:** Host x64 `/W4 /WX` 518/518 (0 warnings), Win32 518/518 (0 warnings), `scope.py` 45/45 (0 skips), `pitrac-link` 139/139 on Windows (6 POSIX skips, `-W error::ResourceWarning` 0 warnings), 269/269 source-site-verified mutations (`clean_ok=True`, `candidate_before == candidate_after`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-02 — Image 1.54 NOT PASSED (Checkpoint 3 Round 8: `V154-F1`–`F5`, `N1`; NOT flashed)
+
+Independent offline confirm review of Round 8 candidate `1.54` returned **NOT PASSED** ([1.54 report](captures/review_2026-12-02_v1.54/INDEPENDENT_REVIEW_v1.54.md)): closed all 7 original `1.53` regressions and `V153-N1`–`N3` and passed all offline gates (3-artifact reproduction, stack bound `2,644 / 4,096 B`, 513/513 x64 & Win32, 263/263 mutations), but identified 5 blocking findings (`F1` `adc_ring_supply_healthy` not checking DMA hardware errors/BUSY/STALLED, `F2` `adc_restart_idle_handoff_ring` lacking bounded READY/drain proof before `AINSEL`/`RROBIN`, `F3` `adc_5vin_from_ring` withholding 4 instead of 8 in-flight words, `F4` automatic in-flight supervision abort still calling `adc_ring_cancel_burst_stop`, `F5` unmask gap between alarm conversion and NB-stop begin) and 1 non-blocking note (`N1` `s_frozen_burst_gen` unread). Never flashed; superseded by `1.55`.
+
+#### 2026-12-02 — Image 1.54 (Checkpoint 3 Round 8: `WP5` live detected shot) — historical preparation log (NOT PASSED; superseded by 1.55)
+
+Checkpoint 3 Round 8 candidate `1.54` prepared on `feature/fw-shot-path` off committed Checkpoint 2 `1.46` PASS (`0e39ec079b7d5c70f4816561ec00376007bd0d3b`) / `main` (`9f532efe985c2265aa5e5c576c6be64ff6f2b693`): [review brief](captures/review_2026-12-02_v1.54/REVIEW_BRIEF_v1.54.md), [acceptance contract](captures/review_2026-12-02_v1.54/ACCEPTANCE.md). Closes all six blocking findings (`V153-F1`–`F6`) and all three non-blocking notes (`N1`–`N3`) from **NOT PASSED `1.53`** ([1.53 report](captures/review_2026-12-02_v1.53/INDEPENDENT_REVIEW_v1.53.md)) and prior **NOT PASSED `1.47`–`1.52`**. **Safety-critical live-strobe candidate — NOT YET PASSED; do NOT flash until independent offline review returns PASS. Never load rejected `1.47`–`1.53`.**
+- **Structural fixes closing `V153-F1`–`F6` & `N1`–`N3`:**
+  - `F1`/`F6`: Introduced explicit `s_frozen_burst_held` / `s_frozen_burst_gen` frozen-record ownership in `src/adc_engine.[ch]` decoupled from `s_nb_stop_ready` and active `s_idle_ring[]` supply acquisition. `adc_5vin_read()` now restarts a faulty `s_idle_ring[]` stream (`FCS.OVER`) strictly on `s_idle_ring[]` (`adc_restart_idle_handoff_ring()`, preserving frozen `s_ring[]` and latching `FAULT_STROBE_OVERCURRENT`), and `adc_ring_release_frozen_burst()` explicitly releases ownership on discard/safe-off/abort so `adc_engine_ensure_idle_nb()` / `adc_engine_service()` always restores full 4,096-sample/ch `s_ring[]` IDLE mode (`shotlive.wp5_v153_f1_idle_fcs_over_preserves_frozen_12a_oc`, `shotlive.wp5_v153_f6_discarded_frozen_shot_restores_main_ring_and_sweep`).
+  - `F2`: `gated_live_poll_drain()` keeps the known-good `s_idle_ring[]` stream running continuously through Phase B (`TAIL_WAIT`/`TAIL_RUN`) and restores full `s_ring[]` after Phase B finishes/aborts; `gated_live_launch_phase_b()` and `inflight_check()` require `adc_ring_supply_healthy()` so Phase B never launches on a quarantined or stopped ADC channel (`shotlive.wp5_v153_f2_quarantined_adc_blocks_phase_b_and_healthy_keeps_idle_ring`).
+  - `F3`: Separated immediate strobe cut (`strobe_safe_off()` / `strobe_live_burst_abort()`) from supply-recovery alarm cancellation by tracking one absolute `s_ch1_loss_deadline_us` (`<= 31,500 us` from first ch1 loss) and promoting an active BURST/pre-stop alarm in place via `adc_ring_convert_stop_to_recovery()` (zero cancel, zero re-allocation, never extends deadline even under delayed DMA ack + alarm allocation failure; `shotlive.wp5_v153_f3_cancel_preserves_absolute_32ms_ch1_deadline`).
+  - `F4`: Generation-bound every pre-stop recovery alarm (`s_pre_stop_token` + `id == s_burst_stop_alarm`) and retired obsolete alarms atomically via `adc_retire_stop_alarm_locked()` at `adc_engine_set_mode()` and `ring_start()` entry so a leftover alarm can never hijack a newer mode or collide before `dma_clear_errors()` (`shotlive.wp5_v153_f4_retired_pre_stop_alarm_never_hijacks_new_mode`).
+  - `F5`: Defined `ADC_RING_INFLIGHT_WORDS = 8u` (RP2350 DMA 8-entry shared transfer FIFO, datasheet §12.6.2/§12.6.4) and applied it consistently across `active_ring_snapshot()`, `active_ring_newest_of()`, `active_ring_valid_ch()`, `adc_ring_depth()`, `adc_ring_view[_valid]()`, `adc_ring_avg()`, and `adc_ring_history()` so unretired multi-word DMA bursts (`w_now = 4`, slots `2..3` unretired) are never advertised as valid (`shotlive.wp5_v153_f5_multi_word_inflight_dma_guard_rejects_w4_stale`).
+  - `N1`/`N2`/`N3`: Captured `s_gated_copy_flags = adc_ring_freeze_flags()` immediately after `adc_ring_nb_copy()` before any IDLE restore (`shotlive.wp5_v153_n1_burst_freeze_flags_preserved_after_idle_restore`); expanded `campio.v152_f1_strobe_tail_zero_gap_clock_sweep` second-pulse sweep to unit stride across all 601 fall clocks `90,000..90,600` (labeled explicitly as PIO-model result); removed unproved `< 1 us` comment in `src/adc_engine.c`.
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796233247`, `Dec  2 2026 17:40:47`):** two fresh builds across distinct path lengths match byte-for-byte on ALL THREE outputs ([`reproduce_v154.log`](captures/review_2026-12-02_v1.54/reproduce_v154.log)): BIN `337,188 B` `99AE9AD6A960D21F811BAF8144A6B24187D8507CDE01E358A69646A06519CFA0`, UF2 `674,816 B` `68313BE67A7ECD403FCD766DC674A6FB316028E5CD6503E9852127A456C4205F`, ELF `2,587,972 B` `BFB5005F5AFE530CFA338B09AA3C06BBD1E758DCCAE29D20E0BE1F80F64AF737` (`343,328` text / `0` data / `451,388` bss / `794,716` dec; `PICO_STACK_SIZE=4096 B`, `stack_bound_v154.py`: `756` reachable functions, `2,244 B` FG + `400 B` ordinary `0x80` IRQ = `2,644 B / 4,096 B`, `1,452 B` margin; `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe` `sub sp, #288`; `src/detect.pio`, `src/power_fsm.c`, `src/beam.c` unchanged vs both `HEAD` and `main`).
+- **Offline suites:** Host x64 `/W4 /WX` 513/513 (0 warnings), Win32 513/513 (0 warnings), `scope.py` 45/45 (0 skips), `pitrac-link` 139/139 on Windows (6 POSIX skips, `-W error::ResourceWarning` 0 warnings), 263/263 source-site-verified mutations (`clean_ok=True`, `candidate_before == candidate_after`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-02 — Image 1.53 NOT PASSED (Checkpoint 3 Round 7: `V153-F1`–`F6`, `N1`–`N3`; NOT flashed)
+
+Independent offline confirm review of Round 7 candidate `1.53` returned **NOT PASSED** ([1.53 report](captures/review_2026-12-02_v1.53/INDEPENDENT_REVIEW_v1.53.md)): closed `V152-F1`, `V152-F2`, `V152-F3`, `V152-F5`, `V152-N1`, and `V152-N2` and passed all offline gates (3-artifact reproduction, stack bound `2,644 / 4,096 B`, 506/506 x64 & Win32, 255/255 mutations), but identified 6 blocking findings (`F1` `FCS.OVER` on resumed `s_idle_ring` restarting main `s_ring` and masking frozen 12 A overcurrent, `F2` Phase B launching on quarantined ADC after failed mid-shot restore, `F3` emergency stop cancelling/extending absolute 32 ms ch1 recovery deadline, `F4` un-tokenized leftover pre-stop alarm hijacking newer `adcmode armed`, `F5` single-word in-flight guard insufficient for multi-word queued DMA bursts, `F6` stale `s_nb_stop_ready` stranding calibration on `s_idle_ring` after discarding frozen shot) and 3 non-blocking notes (`N1` `freeze_flags` overwritten by IDLE restore, `N2` stride-10 second-pulse sweep, `N3` unproved `< 1 us` comment). Never flashed; superseded by `1.54`.
+
+#### 2026-12-02 — Image 1.53 (Checkpoint 3 Round 7: `WP5` live detected shot) — historical preparation log (NOT PASSED; superseded by 1.54)
+
+Checkpoint 3 Round 7 candidate `1.53` prepared on `feature/fw-shot-path` off committed Checkpoint 2 `1.46` PASS (`0e39ec079b7d5c70f4816561ec00376007bd0d3b`) / `main` (`9f532efe985c2265aa5e5c576c6be64ff6f2b693`): [review brief](captures/review_2026-12-02_v1.53/REVIEW_BRIEF_v1.53.md), [acceptance contract](captures/review_2026-12-02_v1.53/ACCEPTANCE.md). Closes all five blocking findings (`V152-F1`–`F5`) and both non-blocking notes (`N1`–`N2`) from **NOT PASSED `1.52`** ([1.52 report](captures/review_2026-12-02_v1.52/INDEPENDENT_REVIEW_v1.52.md)) and prior **NOT PASSED `1.47`–`1.51`**. **Safety-critical live-strobe candidate — NOT YET PASSED; do NOT flash until independent offline review returns PASS. Never load rejected `1.47`–`1.52`.**
+- **Structural fixes closing `V152-F1`–`F5` & `N1`–`N2`:**
+  - `F1`: Replaced 1-tick-gap `jmp pin` + `side 1` in `src/strobe_tail.pio` (16 instructions, PIO0 offsets 3..18, `CUT_OFFSET = 15`, 3 free at 0..2) with zero-gap single-cycle pin-to-pin `mov pins, pins` (`IN_BASE = JMP_PIN = PIN_CAM_TRIGGER (GPIO10)`, `OUT_BASE = PIN_STROBE_PULSE (GPIO25)`, `OUT_COUNT = 1`, `INPUT_SYNC_BYPASS |= 1 << GPIO10`, `4 us` width / `8 us` gap overhead, `3 us` startup lead). Verified across all 601 fall clocks `0..600` (pulse 0) and `90,000..90,600` (pulse 1) with deferred ISR: 0 rising edges strictly after `GPIO10` falls (`campio.v152_f1_strobe_tail_zero_gap_clock_sweep`, `shotlive.wp5_v152_f1_zero_gap_tail_cycle_sweep`).
+  - `F2`: Slow-shot pre-fire dwell (`src/shot.c:1001`) now keeps the healthy 4-ch `ADC_MODE_ARMED` stream running continuously (identical `{1,2,5,7}` 500 ksps layout), and `adc_engine_ensure_idle_nb()` promotes `ARMED -> IDLE` in place with zero ADC/DMA stop and guards every remaining non-blocking stop with a `<= 31,500 us` pre-stop recovery alarm (`shotlive.wp5_v152_f2_slow_shot_pre_fire_dwell_5vin_fresh`).
+  - `F3`: Arbitrated stop-completion and restart ownership in `adc_ring_nb_stop_poll()` under a short same-core `save_and_disable_interrupts()` critical section checking `s_nb_stop_active` and `s_nb_stop_gen` (bumped by both `adc_ring_nb_stop_begin()` and both branches of `adc_burst_stop_cb()`), and made `adc_engine_start_burst_nb()` / `adc_engine_start_idle_if_stopped()` atomic under IRQ mask so ISR takeover is never overwritten (`shotlive.wp5_v152_f3_nb_stop_poll_isr_takeover_ownership`).
+  - `F4`: Removed elapsed-time lap estimation from `active_ring_snapshot()` priming; committed progress tracks strictly actual observed DMA write-index advances while withholding the 1 newest issued-but-potentially-in-flight slot (`active_ring_newest_of()` starts at `w_now - 2`, `active_ring_valid_ch()` enforces exact `skip_raw` bound), keeping elapsed-time upper-bound overwrite expiry in `adc_ring_view_valid()` / `avg` / `history` (`shotlive.wp5_v152_f4_stall_partial_progress_and_inflight_word`).
+  - `F5`: Once frozen BURST data in `s_ring[]` is consumed (`!s_nb_stop_ready`) or discarded on shot end/disarm, `adc_engine_ensure_idle_nb()` transitions non-blockingly (guarded by a `<= 31,500 us` pre-stop alarm, zero `dma_stop_safely()`) from temporary 256-sample/ch `s_idle_ring[]` back to the full 4,096-sample/ch `s_ring[]` IDLE ring; `detect_threshold_sweep()` (`src/detect.[ch]`, `src/cli.c`) now returns `bool` with `out->adc_err` and fails closed on any `adc_ring_avg()` failure (never publishing `found=1, flip_code=0 / 0.0000 V`), and `sample_baseline()` fails closed on any read error (`shotlive.wp5_v152_f5_post_shot_idle_restore_and_threshold_sweep`).
+  - `N1`/`N2`: Modeled pending peripheral FIFO staging in `tests/shot_live_test.c` (`adc_select_input` -> `dma_channel_set_trans_count` slot 0 drain) with numerical negative control (`~5.16 V` wrong-channel alias without quarantine), and reconciled `src/pio_alloc.h` lines 40–41 and 50–52 to exact 3 free PIO0 instructions (`0..2`).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796229129`, `Dec  2 2026 16:32:09`):** two fresh builds across distinct path lengths match byte-for-byte on ALL THREE outputs ([`reproduce_v153.log`](captures/review_2026-12-02_v1.53/reproduce_v153.log)): BIN `334,372 B` `850CF4A0C76BE92C9816457BE764CAA61F8262B469093071158ECDB325EA2DE1`, UF2 `669,184 B` `38AF0DA961BA2BD69A971E975779F8AFABB764BD5DD7A81D46FEF8F769266227`, ELF `2,569,580 B` `6495E538C44763A415CE6077009652AC7A7B18D72E0F57F2D5BA6E9C43E76797` (`340,512` text / `0` data / `451,364` bss / `791,876` dec; `PICO_STACK_SIZE=4096 B`, `stack_bound_v153.py`: `754` reachable functions, `2,244 B` FG + `400 B` ordinary `0x80` IRQ = `2,644 B / 4,096 B`, `1,452 B` margin; `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe` `sub sp, #288`; `src/detect.pio`, `src/power_fsm.c`, `src/beam.c` unchanged vs both `HEAD` and `main`).
+- **Offline suites:** Host x64 `/W4 /WX` 506/506 (0 warnings), Win32 506/506 (0 warnings), `scope.py` 45/45 (0 skips), `pitrac-link` 139/139 on Windows (6 POSIX skips, `-W error::ResourceWarning` 0 warnings), 255/255 source-site-verified mutations (`clean_ok=True`, `candidate_before == candidate_after`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-02 — Image 1.52 NOT PASSED (Checkpoint 3 Round 6: `V152-F1`–`F5`, `N1`–`N2`; NOT flashed)
+
+Independent offline confirm review of Round 6 candidate `1.52` returned **NOT PASSED** ([1.52 report](captures/review_2026-12-02_v1.52/INDEPENDENT_REVIEW_v1.52.md)): closed `V151-F1` & `V151-N1` and passed all offline gates (3-artifact reproduction, stack bound `2,644 / 4,096 B`, 500/500 x64 & Win32, 248/248 mutations), but identified 5 blocking findings (`F1` 1-tick sample-to-edge gap in `strobe_tail.pio`, `F2` slow-shot pre-fire dwell stopping ch1 without pre-alarm, `F3` stop-to-restart ownership race after `dma_stop_nb_poll`, `F4` elapsed-time lap fabrication as priming lower bound + in-flight slot read, `F5` permanent post-shot 256-sample `s_idle_ring` + discarded `adc_ring_avg` failure in `detect_threshold_sweep`) and 2 non-blocking notes (`N1` late-FIFO model, `N2` PIO0 free-space doc). Never flashed; superseded by `1.53`.
+
+#### 2026-12-02 — Image 1.52 (Checkpoint 3 Round 6: `WP5` live detected shot) — historical preparation log (NOT PASSED; superseded by 1.53)
+
+Checkpoint 3 Round 6 candidate `1.52` prepared on `feature/fw-shot-path` off committed Checkpoint 2 `1.46` PASS (`0e39ec079b7d5c70f4816561ec00376007bd0d3b`) / `main` (`9f532efe985c2265aa5e5c576c6be64ff6f2b693`): [review brief](captures/review_2026-12-02_v1.52/REVIEW_BRIEF_v1.52.md), [acceptance contract](captures/review_2026-12-02_v1.52/ACCEPTANCE.md). Closes all four blocking findings (`V151-F1`–`F4`) and `N1` from **NOT PASSED `1.51`** ([1.51 report](captures/review_2026-12-02_v1.51/INDEPENDENT_REVIEW_v1.51.md)) and prior **NOT PASSED `1.47`–`1.50`**. **Safety-critical live-strobe candidate — NOT YET PASSED; do NOT flash until independent offline review returns PASS. Never load rejected `1.47`–`1.51`.**
+- **Structural fixes closing `V151-F1`–`F4` & `N1`:**
+  - `F1`: In `adc_burst_stop_cb()`, `handoff_safe` now requires `(hw_flags & (ADC_FREEZE_NOT_READY | ADC_FREEZE_NOT_DRAINED)) == 0u` in addition to `dma_ok && !dma_err`. Any `NOT_READY` or `NOT_DRAINED` quarantines the handoff (`s_ring_dma_unsafe = true`, `s_mode = ADC_MODE_OFF`) so a late in-flight ADC0 conversion can NEVER shift the 4-ch round-robin phase and report mic as `FRESH` `ch1` (`shotlive.wp5_v151_f1_not_ready_late_fifo_never_reports_fresh`).
+  - `F2`: Added `adc_ring_arm_pre_burst_stop()` / `adc_ring_bind_burst_stop_gen()` (`src/adc_engine.[ch]`, `src/strobe.c`) arming the `<= 31,500 us` SRAM supply-recovery alarm **before** `adc_run(false)` stops the prior `ARMED`/`IDLE` ch1 stream, and atomically binding it to the newly entered `ADC_MODE_BURST` generation with zero gap (`shotlive.wp5_v151_f2_pre_burst_recovery_alarm_covers_nb_stop`).
+  - `F3`: Added true hardware-interlocked `src/strobe_tail.pio` (PIO0 offsets 5..18, 14 instructions, `jmp pin emit` bound to `PIN_CAM_TRIGGER = GPIO10`, `strobe_encode_profile_tail()` with `9 us` gap overhead) gating EVERY Phase B rising edge at 0 CPU latency on `GPIO10`, keeping SRAM `PIO1_IRQ_0` (`strobe_cam_end_irq_handler`) as defense-in-depth (`campio.v151_f3_strobe_tail_hw_cam_trigger_veto`, `shotlive.wp5_v151_f3_hw_tail_interlock_vetoes_with_deferred_isr`).
+  - `F4`: Added monotonic committed-prefix tracking (`s_active_prev_w`, `s_active_total_w`, `s_active_start_us`, `s_active_last_us`, `active_ring_valid_ch()`) and conservative elapsed-time wrap expiry (`taken_us`, `taken_total`, `valid_samples`) to `active_ring_snapshot()`, `adc_ring_view()`, `adc_ring_view_valid()`, `adc_ring_avg()`, `adc_ring_history()`, and `adc_ring_depth()` (`shotlive.wp5_v151_f4_unprimed_prefix_and_full_wrap_expiry`).
+  - `N1`: Generated `arm-none-eabi-size` (`text`/`data`/`bss`/`dec`) programmatically directly from `build_v1.52/pitrac.elf` in both `ACCEPTANCE.md` and `REVIEW_BRIEF_v1.52.md`, and updated `src/strobe_live.c:284–288` comment to reference `STROBE_LIVE_WAVE_MAX_SAMPLES` (`16,128` samples).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796205600`, `Dec  2 2026 10:00:00`):** two fresh builds across distinct path lengths match byte-for-byte on ALL THREE outputs ([`build_reproduction.txt`](captures/review_2026-12-02_v1.52/build_reproduction.txt)): BIN `334,076 B` `CA30D1AC9E2A541052337D51EF3A21157AB084F65F7B3ABB216EBD8728D95CCA`, UF2 `668,160 B` `D1511D5EE4B05E9A65A530C131F00BC894CE037C14484CCE508A15AD366A05E6`, ELF `2,567,348 B` `FBA2CF68BF0101B76C1BB98534233E149AFC18103783032C95D3907F7902DB71` (`340,216` text / `0` data / `451,360` bss / `791,576` dec; `PICO_STACK_SIZE=4096 B`, `stack_bound_v152.py`: `754` reachable functions, `2,244 B` FG + `400 B` ordinary `0x80` IRQ = `2,644 B / 4,096 B`, `1,452 B` margin; `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `adc_burst_stop_cb 0x20000318/0x800`, `strobe_cam_end_irq_handler 0x20000b18/0x5c` 12 B SW stack, `cmd_strobe` stack `288 B`; `src/detect.pio`, `src/power_fsm.c`, `src/beam.c` unchanged vs both `HEAD` and `main`).
+- **Offline suites:** Host x64 (`0x8664`) `/W4 /WX` 500/500, Win32 (`0x014c`) 500/500 (including 38 integrated `shotlive.*` tests, `campio.v151_f3_strobe_tail_hw_cam_trigger_veto`, and `stop.v150_f4_cli_busy_defers_split_and_prompt_redraw`), `scope.py` 45/45 (0 skips), `pitrac-link` 139/139 on Windows (6 POSIX skips, 0 warnings/unraisables), 248/248 source-site-verified mutations (`clean_ok=True`, `candidate_before == candidate_after`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-02 — Image 1.51 NOT PASSED (Checkpoint 3 Round 5: `V151-F1`–`F4`, `N1`; NOT flashed)
+
+Independent offline confirm review of Round 5 candidate `1.51` returned **NOT PASSED** ([1.51 report](captures/review_2026-12-02_v1.51/INDEPENDENT_REVIEW_v1.51.md)): closed `V150-F1`, `V150-F2`, `V150-F5`, and `V150-F7`, and passed all offline gates (3-artifact reproduction, stack bound `2,644 / 4,096 B`, 495/495 x64 & Win32, 241/241 mutations, zero unbounded `READY` loop, zero transitive `dma_stop_safely` from `shot_step`), but identified 4 blocking findings (`F1` `NOT_READY` late ADC0 arrival shifting 4-ch phase in `s_idle_ring` so mic read as `FRESH` ch1, `F2` initial non-blocking `ARMED/IDLE -> BURST` stop unguarded by recovery alarm, `F3` CPU IRQ delivery latency allowing one unwatched Phase B edge after END, `F4` active-ring readers missing committed-prefix bound & full-wrap expiry) and 1 non-blocking doc note (`N1` stale `size` text & buffer comment). Never flashed; superseded by `1.52`.
+
+#### 2026-12-01 — Image 1.50 NOT PASSED (Checkpoint 3 Round 4: `V150-F1`–`F8`, 0 non-blocking; NOT flashed)
+
+Independent offline confirm review of Round 4 candidate `1.50` returned **NOT PASSED** ([1.50 report](captures/review_2026-12-01_v1.50/INDEPENDENT_REVIEW_v1.50.md)): verified all offline gates (3-artifact reproduction, stack bound `2,644 / 4,096 B`, 486/486 x64 & Win32, 228/228 mutations, zero unbounded `READY` loop in `adc_ring_nb_stop_poll`, exact published hashes, 0 non-blocking findings), but identified 8 blocking findings (`F1` pre-enable capture check outside IRQ-masked camera enable bracket, `F2` foreground deadline expiry racing pending stop alarm + retarget cancelling existing alarm before allocation, `F3` production `adc_burst_stop_cb()` ignoring READY/FIFO timeout & DMA `READ_ERROR` leaving `s_ring_dma_unsafe=false`, `F4` 32 ms supply stop installed after `RING_WAIT` + `split_line()`/`cli_prompt_redraw()` un-deferred while busy, `F5` transitive `dma_stop_safely()` from `shot_step()` live unwind, `F6` camera END veto before TX pushes & missing hardware interlock during `TAIL_RUN`, `F7` `strobe_safe_off()` disconnecting GPIO25 before disabling SM0, `F8` ordinary ADC readers returning frozen `s_ring` samples instead of active `s_idle_ring`). Never flashed; superseded by `1.51`.
+
+#### 2026-12-01 — Image 1.49 NOT PASSED (Checkpoint 3 Round 3: `V149-F1`–`F7`, `N1`; NOT flashed)
+
+Independent offline confirm review of Round 3 candidate `1.49` returned **NOT PASSED** ([1.49 report](captures/review_2026-12-01_v1.49/INDEPENDENT_REVIEW_v1.49.md)): closed `V148-F1` (closed gate), `V148-F2` (late tail), `V148-F3` (37 ms stall), `V148-F4` (aborted pacing/budget), `V148-F7` (monitored baseline settling), `V148-F8` (published hashes), `V148-N1`, stack proof (`2,644 / 4,096 B`), 478/478 x64 & Win32, 220/220 mutations, and 3-artifact reproduction, but identified 7 blocking findings (`F1` 200 us POST credit / pre-camera launch budget, `F2` non-atomic stop retarget race, `F3` `+5V_IN` blackout past 32 ms during stall + USB echo/prompt while busy, `F4` SDK `adc_fifo_drain()` unbounded `READY` loop + synchronous `dma_stop_safely`/`adc_ring_snapshot` in live paths, `F5` stranded `IDLE -> BURST` pending stop on cancel, `F6` cached camera END & unfinished `TAIL_RUN` not cut on END, `F7` PC polling not sticky across iterations / teardown order) and 1 non-blocking note (`N1` 25-day signed-age charge resurrection). Never flashed; superseded by `1.50`.
+
+#### 2026-12-01 — Image 1.48 NOT PASSED (Checkpoint 3 Round 2: `V148-F1`–`F8`, `N1`; NOT flashed)
+
+Independent offline confirm review of Round 2 candidate `1.48` returned **NOT PASSED** ([1.48 report](captures/review_2026-12-01_v1.48/INDEPENDENT_REVIEW_v1.48.md)): closed `V147-F1` (CLI), `V147-F2` (boundary pulses), `V147-F6` (ring deadline), `N1`, `N2`, stack proof (`2,620 / 4,096 B`), 471/471 x64 & Win32, 210/210 mutations, and 3-artifact reproduction, but identified 8 blocking findings (`F1` Phase B / `OK` without Phase A gate/IRQ0 evidence, `F2` missing Phase B upper launch bound & camera-END interlock, `F3` hardware stop armed after first poll + blocking busy refusal `printf`, `F4` aborted shots skipping conservative pacing/budget extension, `F5` `pc >= s_offset + 3` counting pending `SET`, `F6` blocking waits in `shot_step()` + `+5V_IN` blackout > 32 ms, `F7` fixed 50 ms settling without baseline qualification, `F8` typo in published BIN SHA-256) and 1 non-blocking wording note (`N1`). Never flashed; superseded by `1.49`.
+
+#### 2026-12-01 — Image 1.47 NOT PASSED (Checkpoint 3 Round 1: `V147-F1`–`F8`, `N1`–`N2`; NOT flashed)
+
+Independent offline adversarial review of Round 1 candidate `1.47` returned **NOT PASSED** ([1.47 report](captures/review_2026-12-01_v1.47/INDEPENDENT_REVIEW_v1.47.md)): all offline build/repro/stack/test/mutation gates passed, but independent adversarial host testing identified 8 blocking WP5 findings (`F1` CLI live dispatch rejecting `shot arm live`, `F2` early watch end / poll-time FIRE overwrite, `F3` tail pulses preloaded before OK + ring wrap on foreground stall, `F4` skipped in-flight live supervision + Pi manual watchdog, `F5` arm-time pacing/budget anchor, `F6` late `RING_WAIT` recovery accepted past 5 ms, `F7` detection-order `peak_ma` slot shift + pre-edge `LINK_SHOT_F_LIVE`, `F8` missing post-quench `HPF_TRACK` settling phase) and 2 non-blocking notes (`N1` unqualified overlap timing claim, `N2` root doc edits). Never flashed; superseded by `1.48`.
+
+#### 2026-12-01 — Image 1.46 PASSED independent offline confirm review (Checkpoint 2: WP3 dry + WP4 + WP6-dry Protocol 5; 0 blocking, 0 non-blocking; DRY ONLY; NOT flashed)
+
+Independent offline confirm review of Round 17 candidate `1.46` returned **PASS** (offline and DRY ONLY) — [`INDEPENDENT_REVIEW_v1.46.md`](captures/review_2026-11-30_v1.46/INDEPENDENT_REVIEW_v1.46.md):
+- **Blocking findings:** **none.** All three Round 16 findings (`V145-F1` same-named local C functions in both TU orders, `V145-F2` multi-hop branch veneer chains, `V145-F3` release-store / alias-store stack slot-0 validation) replayed in private full Release ELFs and independently confirmed closed.
+- **Non-blocking findings:** **none.**
+- **Shipping ELF independent stack cross-check (owner-approved Option A):** independent numeric-address CFG walk matched `61,563` unique reachable instructions across `682` operational nodes (`0` missing/extra), all `9` TBB / `9` TBH / `4` word-address switch tables, `35` veneers (`31` reachable), `11` IRQ/alarm/stdio registrations, `62` indirect sites, and NVIC `0x80808080` priority init. Independent SP walk confirmed **`2,220 B` FG + `400 B` ordinary `0x80` IRQ (`292 B` SW + `108 B` extended HW frame) = `2,620 B / 4,096 B`** (`1,476 B` margin).
+- **Verified shipping artifacts & gates (`SOURCE_DATE_EPOCH=1796169600`, Release `Dec  2 2026 00:00:00`):** BIN `301,508 B` (`8B5F5F3E44511CFD65CB2BD941D9BD2B1D7E7C23FBBFDEEFF30BD601CE449E2B`), UF2 `603,136 B` (`27275C38AD3CA21D1E31FEB30539A96CBA2F4C800590E9F9FF3824FC26401D0F`), ELF `2,373,500 B` (`9F6789512CB4C959E4617B45FEE2E0117500EC117D3DB51E625F8B7238736718`) — all 3 reproduced byte-for-byte across path lengths 61 and 101; `454/454` x64, `454/454` Win32, `45/45` `scope.py`, `138/138` Windows `pitrac-link` (6 POSIX skips, 0 warnings), `173/173` source-verified mutations, `lut_from_controller.py --check` rc 0, `check_doc_links.py` 0 problems, `611/611` live candidate hashes unchanged; `src/detect.pio`, `src/power_fsm.c`, `src/beam.c` unchanged; `STROBE_LIVE_SPAN_MAX_US = 30000u` and `STROBE_REFUSE_GATED_LIVE` intact.
+- **Scope note:** offline software & artifact PASS only (DRY ONLY); not hardware acceptance, not certification of the stack checker for arbitrary binaries, and not approval of live `WP5` (Checkpoint 3, `1.47+`).
+
+#### 2026-12-01 — Image 1.45 NOT PASSED (Round 16: `V145-F1`–`F3`, 0 non-blocking; no firmware C defect identified; DRY ONLY); Image 1.46 (Checkpoint 2 Round 17) prepared for independent offline review (NOT flashed)
+
+Independent offline confirm review of Round 16 candidate `1.45` returned **NOT PASSED** ([1.45 report](captures/review_2026-11-30_v1.45/INDEPENDENT_REVIEW_v1.45.md)): all four Round 15 findings closed, zero non-blocking findings remained, and no firmware C defect was identified (`1.43`–`1.45` C sources unchanged); three stack-checker blocking findings (`V145-F1`–`F3`) remained in `stack_bound_v145.py`. Neither `1.30`–`1.45` was flashed; none is assigned to live WP5.
+
+**Checkpoint 2 Round 17 candidate `1.46` prepared on `feature/fw-shot-path` (2026-12-01; no firmware C changes in `1.44`–`1.46`; DRY ONLY; NOT flashed):**
+[Review brief](captures/review_2026-11-30_v1.46/REVIEW_BRIEF_v1.46.md),
+[acceptance contract](captures/review_2026-11-30_v1.46/ACCEPTANCE.md).
+- **Closures:** `V145-F1` (address-keyed executable bodies, unique `node_id` disambiguating duplicate file-local C names as `name@0xADDR`, `SymbolTable` preserving all duplicate symbols in `by_name`/`by_addr`, address-first call target resolution, and same-address alias merging); `V145-F2` (iterative multi-hop veneer chain resolution `_resolve_veneer_chain()` with cycle detection across IRQ/alarm/stdio/priority scans and conditional literal-word exemption only after full chain resolution); `V145-F3` (strict allowlist-based `_prove_stack_slot0_store()` passing only proven non-memory-writing instructions or plain non-writeback `[sp, #imm]` stores with `imm >= 4`, rejecting `stl`/`stlex`/`strex`/partial-width/SP-alias writes) in `stack_bound_v146.py` (`ANALYZER_VERSION = "v1.46"`, `682` reachable functions, `2,220 B` FG + `400 B` ordinary `0x80` IRQ = `2,620 B / 4,096 B`, `1,476 B` margin).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796169600`, `Dec  2 2026 00:00:00`):** two fresh builds across distinct path lengths match byte for byte on ALL THREE outputs ([`build_reproduction.txt`](captures/review_2026-11-30_v1.46/build_reproduction.txt)): BIN 301508 B `8B5F5F3E44511CFD65CB2BD941D9BD2B1D7E7C23FBBFDEEFF30BD601CE449E2B`, UF2 603136 B `27275C38AD3CA21D1E31FEB30539A96CBA2F4C800590E9F9FF3824FC26401D0F`, ELF 2373500 B `9F6789512CB4C959E4617B45FEE2E0117500EC117D3DB51E625F8B7238736718` (307648 text / 0 data / 446116 bss; `PICO_STACK_SIZE=4096 B`, `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe 288 B`, `detect.pio`/`power_fsm.c`/`beam.c` unchanged).
+- **Offline suites:** Host x64 `/W4 /WX` 454/454, Win32 (`0x014c`) 454/454, `scope.py` 45/45 (0 skips), `pitrac-link` 138/138 on Windows (6 POSIX skips, 0 warnings/unraisables), 173/173 verified mutations (`clean_ok=True`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-01 — Image 1.44 NOT PASSED (Round 15: `V144-F1`–`F2`, `N1`–`N2`; no firmware C defect identified; DRY ONLY); Image 1.45 (Checkpoint 2 Round 16) prepared for independent offline review (NOT flashed)
+
+Independent offline confirm review of Round 15 candidate `1.44` returned **NOT PASSED** ([1.44 report](captures/review_2026-11-30_v1.44/INDEPENDENT_REVIEW_v1.44.md)): all five Round 14 findings were closed and all offline/Python/reproduction/CTest/Windows-Pi-link/mutation gates passed on the first run (no firmware C defect identified in the `1.43`–`1.44` reviews; no firmware C changes in `1.44`–`1.45`); two IRQ/callback registration discovery findings in `stack_bound_v144.py` (`V144-F1`–`F2`) and two non-blocking notes (`V144-N1`–`N2`) remained. Neither `1.30`–`1.44` was flashed; none is assigned to live WP5.
+
+**Checkpoint 2 Round 16 candidate `1.45` prepared on `feature/fw-shot-path` (2026-12-01; no firmware C changes in `1.44`–`1.45`; DRY ONLY; NOT flashed):**
+[Review brief](captures/review_2026-11-30_v1.45/REVIEW_BRIEF_v1.45.md),
+[acceptance contract](captures/review_2026-11-30_v1.45/ACCEPTANCE.md).
+- **Closures:** `V144-F1` / `V144-F2` / `V144-N2` (unified normalized transfer decoding `_decode_direct_transfer_target()` reusing `_split_ctrl_mnem()` + fail-closed address-taken API literal check + strict straight-line reaching-definition proof `_prove_reg_literal()`/`_prove_stack_slot0_store()` across IRQ, alarm, stdio, and NVIC-priority discovery, with single `ANALYZER_VERSION = "v1.45"` constant in `stack_bound_v145.py`: `682` reachable functions, `2,220 B` FG + `400 B` ordinary `0x80` IRQ = `2,620 B / 4,096 B`, `1,476 B` margin); `V144-N1` (clean-control `subprocess.TimeoutExpired` handling with safe bytes decoding and bounded 60-line tails in `mutate_v145.py`).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796169600`, `Dec  2 2026 00:00:00`):** two fresh builds across distinct path lengths match byte for byte on ALL THREE outputs ([`build_reproduction.txt`](captures/review_2026-11-30_v1.45/build_reproduction.txt)): BIN 301508 B `F6575B3DD0D3B700A56F10B4909435AE4CEDC3890958931D67EC52E5A608B12E`, UF2 603136 B `88837C55927CB0D09FDBA5D24CC88E1BF2D38562F72AD4F8F628AF140CE681E3`, ELF 2373500 B `4413E4ED064364666E0B82F7DEF6F9F8AB6146CEE973AE5764CB7BF15CF95175` (307648 text / 0 data / 446116 bss; `PICO_STACK_SIZE=4096 B`, `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe 288 B`, `detect.pio`/`power_fsm.c`/`beam.c` unchanged).
+- **Offline suites:** Host x64 `/W4 /WX` 454/454, Win32 (`0x014c`) 454/454, `scope.py` 45/45 (0 skips), `pitrac-link` 138/138 on Windows (6 POSIX skips, 0 warnings/unraisables), 173/173 verified mutations (`clean_ok=True`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-01 — Image 1.43 NOT PASSED (Round 14: `V143-F1`–`F2`, `N1`–`N3`; zero firmware C defects; DRY ONLY); Image 1.44 (Checkpoint 2 Round 15) prepared for independent offline review (NOT flashed)
+
+Independent offline confirm review of Round 14 candidate `1.43` returned **NOT PASSED** ([1.43 report](captures/review_2026-11-30_v1.43/INDEPENDENT_REVIEW_v1.43.md)): all four Round 13 findings (`V142-F1` 320/320 rational oracle checks, `V142-F2` 10,000 interior speed checks, `V142-F3`, `V142-N1`) were closed with **zero firmware C defects**; two stack-verifier blocking findings (`V143-F1`–`F2`) and three non-blocking notes (`V143-N1`–`N3`) remained. Neither `1.30`–`1.43` was flashed; none is assigned to live WP5.
+
+**Checkpoint 2 Round 15 candidate `1.44` prepared on `feature/fw-shot-path` (2026-12-01; ZERO firmware C source changes vs `1.43`; DRY ONLY; NOT flashed):**
+[Review brief](captures/review_2026-11-30_v1.44/REVIEW_BRIEF_v1.44.md),
+[acceptance contract](captures/review_2026-11-30_v1.44/ACCEPTANCE.md).
+- **Closures:** `V143-F1` / `V143-F2` / `V143-N3` (predicate normalization across ALL control-transfer instructions `bl<cc>`/`blx<cc>`/`bx<cc>`/`b<cc>`/`pop<cc>`/`ldmia<cc>`/`ldr<cc>`/`tbb<cc>`/`tbh<cc>`, strict SP-writeback `sp!,` check on LDM-to-PC returns rejecting non-SP `ldmia.w r0!, {r1, pc}` in `unsupported_pc`, and fail-closed increasing-SP loop convergence guard in `stack_bound_v144.py`: `682` reachable functions, `2,220 B` FG + `400 B` ordinary `0x80` IRQ = `2,620 B / 4,096 B`, `1,476 B` margin); `V143-N1` (deterministic dummy timeout-child reaping + `sys.unraisablehook` assertion in `pi/tests/test_pitrac_link.py`, leaving production `pi/pitrac_link.py` untouched); `V143-N2` (bounded clean-control failure diagnostics with generator/config/parallelism metadata and explicit CTest-skipped notice in `mutate_v144.py`).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796169600`, `Dec  2 2026 00:00:00`):** two fresh builds across distinct path lengths match byte for byte on ALL THREE outputs ([`build_reproduction.txt`](captures/review_2026-11-30_v1.44/build_reproduction.txt)): BIN 301508 B `798AF61180F9EC84FA133F2E04D37191361BEEB2C8FF816F6C77D9F6B66854B9`, UF2 603136 B `48E184D3E7D3AF61BD3F94E1E3A27FAE5E3E28315A4E67D82DA4B1B1D990D363`, ELF 2373500 B `876A44DBA8AE36B638DC8DA98190F785C8C2E954054CC09D446073799C7994A7` (307648 text / 0 data / 446116 bss; `PICO_STACK_SIZE=4096 B`, `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe 288 B`, `detect.pio`/`power_fsm.c`/`beam.c` unchanged).
+- **Offline suites:** Host x64 `/W4 /WX` 454/454, Win32 (`0x014c`) 454/454, `scope.py` 45/45 (0 skips), `pitrac-link` 138/138 on Windows (6 POSIX skips, 0 warnings/unraisables), 173/173 verified mutations (`clean_ok=True`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-01 — Image 1.42 NOT PASSED (Round 13: `V142-F1`–`F3`, `N1`; DRY ONLY); Image 1.43 (Checkpoint 2 Round 14) prepared for independent offline review (NOT flashed)
+
+Independent offline confirm review of Round 13 candidate `1.42` returned **NOT PASSED** ([1.42 report](captures/review_2026-11-30_v1.42/INDEPENDENT_REVIEW_v1.42.md)): all seven Round 12 controls were closed and every offline/Python/reproduction/CTest/mutation gate passed on the first run; three blocking findings (`V142-F1`–`F3`) and one non-blocking docstring note (`V142-N1`) remained. Neither `1.30`–`1.42` was flashed; none is assigned to live WP5.
+
+**Checkpoint 2 Round 14 candidate `1.43` prepared on `feature/fw-shot-path` (2026-12-01; DRY ONLY; NOT flashed):**
+[Review brief](captures/review_2026-11-30_v1.43/REVIEW_BRIEF_v1.43.md),
+[acceptance contract](captures/review_2026-11-30_v1.43/ACCEPTANCE.md).
+- **Closures:** `V142-F1` (translation-invariant exact 64-bit rational crossing widths `(idx, num, den)` -> `P/Q` via `rational_width_pq()` with directed outward `nextafter`/`floor`/`ceil`/`nextafterf` through ns and speed bounds in `src/detect_shot.c`, closing both `1505 / 43.99 mm` and `1250 / 40.61 mm` across start indices `376`/`525`/`1050`/`2000` with bit-for-bit identical intervals); `V142-F2` (interior non-monotonic discrete launch-time bound `floor(c_max_hi + 1.0) - ceil(c_min_lo - 1.0) <= 200 us` for nonzero first slot with opposite-signed travel in `src/shot.c`, closing both RH bin 9 controls while preserving the exact `200 us` fixed-mode positive control); `V142-F3` (predicated/conditional implicit-SP & explicit-SP classification `push<cc>`, `pop<cc>`, `vpush<cc>`, `vpop<cc>`, `srs*`, `rfe*` before the `"sp" not in ops` exemption in `stack_bound_v143.py`: `682` reachable functions, `2,220 B` FG + `400 B` ordinary `0x80` IRQ = `2,620 B / 4,096 B`, `1,476 B` margin); `V142-N1` (dynamic `os.path.basename(__file__)` usage + updated `mutate_v143.py` docstring).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796166000`, `Dec  1 2026 23:00:00`):** two fresh builds across distinct path lengths match byte for byte on ALL THREE outputs ([`build_reproduction.txt`](captures/review_2026-11-30_v1.43/build_reproduction.txt)): BIN 301508 B `5E3776D08D9755882F1D9C971AAEE996B4CCB8D493F7947FE6E193F328B48E73`, UF2 603136 B `9E3C2203CF24BF5A60DCFD410D99DCC3488529EA517C04F05155A3E19D57288F`, ELF 2373500 B `0FBADE2C33FDB4246B14C6490652F0AB8D6582CCF3022AC2A010BCF339E371F4` (307648 text / 0 data / 446116 bss; `PICO_STACK_SIZE=4096 B`, `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe 288 B`, `detect.pio`/`power_fsm.c`/`beam.c` unchanged).
+- **Offline suites:** Host x64 `/W4 /WX` 454/454, Win32 (`0x014c`) 454/454, `scope.py` 45/45 (0 skips), `pitrac-link` 138/138 on Windows (6 POSIX skips), 173/173 verified mutations (`clean_ok=True`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-01 — Image 1.41 NOT PASSED (Round 12: `V141-F1`–`F5`, `N1`–`N2`; DRY ONLY); Image 1.42 (Checkpoint 2 Round 13) prepared for independent offline review (NOT flashed)
+
+Independent offline confirm review of Round 12 candidate `1.41` returned **NOT PASSED** ([1.41 report](captures/review_2026-11-30_v1.41/INDEPENDENT_REVIEW_v1.41.md)): all Round 11 counterexamples were closed and all offline/Python/reproduction/mutation gates passed cleanly; five blocking findings (`V141-F1`–`F5`) and two non-blocking notes (`V141-N1`–`N2`) remained. Neither `1.30`–`1.41` was flashed; none is assigned to live WP5.
+
+**Checkpoint 2 Round 13 candidate `1.42` prepared on `feature/fw-shot-path` (2026-12-01; DRY ONLY; NOT flashed):**
+[Review brief](captures/review_2026-11-30_v1.42/REVIEW_BRIEF_v1.42.md),
+[acceptance contract](captures/review_2026-11-30_v1.42/ACCEPTANCE.md).
+- **Closures:** `V141-F1` & `V141-N1` (separated pulse-shape vs launch-time equivalence inside `plan_interval_consistent()` in `src/shot.c` so fixed-shape `UPSTREAM`/`CUSTOM` modes also enforce `<= 200 us` endpoint timing spread; preserved `STROBE_LUT_F_MISSING` strictly for absent LUT entries and added distinct `interval_rejected` / `LINK_SHOT_F_UNCERTAIN` `0x20` flag in `src/shot.h`, `src/link_proto.[ch]`, `src/cli.c`, and `pi/pitrac_link.py`); `V141-F2` (outward-rounded `adc_transit_lo/hi_ns` via `floor`/`ceil` and `speed_lo/hi_mps` via `nextafter`/`nextafterf` in `src/detect_shot.c`); `V141-F3` (cleared `f_out_ok`/`r_out_ok` on terminal reentry into `[thr_lo, ...)` in `src/detect_shot.c`); `V141-F4` & `V141-F5` (strict PC-relative canonical `tbb`/`tbh` decoding with zero table gaps and Pass-2 domination, plus fail-closed SP destination classification before writeback checks catching `ldr.w sp, [sp]`, `ldrd r0, sp, [r1]`, `ldmia r0, {r1, sp}`, `pop {r0, sp}` in `stack_bound_v142.py`: `682` reachable functions, `2,220 B` FG + `400 B` ordinary `0x80` IRQ = `2,620 B / 4,096 B`, `1,476 B` margin); `V141-N2` (subsecond `_fmt_timeout()` in `tools/scope.py` and load-resilient `5.0 s` budget on the 16k complete-record fixture in `test_scope.py`).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796162400`, `Dec  1 2026 22:00:00`):** two fresh builds across distinct path lengths match byte for byte on ALL THREE outputs ([`build_reproduction.txt`](captures/review_2026-11-30_v1.42/build_reproduction.txt)): BIN 299308 B `2334AC04B1D007768832FE990307D0F6FFB66CBF276DD665E7FF9B832D4E59F5`, UF2 599040 B `80333484B4134FDD902C1319BFF3289DD6F3FC234DE80AC5BFCE058F64AA8E4C`, ELF 2354540 B `FC59CE4FF2ADE71F23F52DE8C7F628E6185118A1C1A6ED289826227E5BFF49DC` (305448 text / 0 data / 446116 bss; `PICO_STACK_SIZE=4096 B`, `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe 288 B`, `detect.pio`/`power_fsm.c`/`beam.c` unchanged).
+- **Offline suites:** Host x64 `/W4 /WX` 451/451, Win32 (`0x014c`) 451/451, `scope.py` 45/45 (0 skips), `pitrac-link` 138/138 on Windows (6 POSIX skips), 170/170 verified mutations (`clean_ok=True`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-01 — Image 1.40 NOT PASSED (Round 11: `V140-F1`–`F4`, `N1`–`N2`; DRY ONLY); Image 1.41 (Checkpoint 2 Round 12) prepared for independent offline review (NOT flashed)
+
+Independent offline confirm review of Round 11 candidate `1.40` returned **NOT PASSED** ([1.40 report](captures/review_2026-11-30_v1.40/INDEPENDENT_REVIEW_v1.40.md)): all Round 10 counterexamples were closed and all offline/Python/reproduction/mutation gates passed cleanly; four blocking findings (`V140-F1`–`F4`) and two non-blocking notes (`V140-N1`–`N2`) remained. Neither `1.30`–`1.40` was flashed; none is assigned to live WP5.
+
+**Checkpoint 2 Round 12 candidate `1.41` prepared on `feature/fw-shot-path` (2026-12-01; DRY ONLY; NOT flashed):**
+[Review brief](captures/review_2026-11-30_v1.41/REVIEW_BRIEF_v1.41.md),
+[acceptance contract](captures/review_2026-11-30_v1.41/ACCEPTANCE.md).
+- **Closures:** `V140-F1` (exported observed `[adc_transit_lo_ns, adc_transit_hi_ns]` / `[speed_lo_mps, speed_hi_mps]` from `detect_shot.c` into `shot.c` `plan_interval_consistent()`, refusing clean plans to D4 whenever attainable bins in the speed interval are missing/invalid or differ in active slot mask / pulse count / slot-0 usage, per-slot width `> 10 us`, or first-slot target timing `> 200 us` — closing 11/12/13-sample `1100`/`1099` 3p vs 7p shelves in both orders while passing clean materially-equivalent bin transitions `20/21` and `73/74` and all clean interior controls); `V140-F2` (removed unobserved `j == 0` symmetric reflection so early snapshots before `thr_lo` is observed refuse conservatively to D4 while `refine_decim2_slow_pass_125k` observes `thr_lo` cleanly at `ch5[2] = 992 < 993`); `V140-N1` (reset `s_last_scan_ops = 0u` at entry, count every `ch5[]` read via `read_ch5()` before poison test, publish exact count on every exit path); `V140-F3` / `V140-F4` / `V140-N2` (instruction-verified 2-entry `ldr.w pc, [pc, #imm]` + `.word` veneer recognition with mandatory Thumb bit 0 == 1 and no name-only `_veneer` shortcut, two-pass unified jump-table predecessor set catching nonadjacent `bx lr`-separated and `> 127`-entry tables targeting another table's guard, and fixed `\badr\b` annotation regex in `stack_bound_v141.py`: `675` reachable functions, `2,220 B` FG + `400 B` ordinary `0x80` IRQ = `2,620 B / 4,096 B`, `1,476 B` margin).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796158800`, `Dec  1 2026 21:00:00`):** two fresh builds across distinct path lengths match byte for byte on ALL THREE outputs ([`build_reproduction.txt`](captures/review_2026-11-30_v1.41/build_reproduction.txt)): BIN 298516 B `8F045ADAF1A29080F323CA921B3CCE2B1F9CC41E8C86FD201612645B2B9FBC81`, UF2 597504 B `2F66EE6A8D902848B6813D41D278A959DA6FAB3E2777FC9FDA9EECFC564880EE`, ELF 2352972 B `9703FF080D038A492FFD2F2613B4FD3AA02615F61FC761F20520ACFDEBA55185` (304656 text / 0 data / 446116 bss; `PICO_STACK_SIZE=4096 B`, `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe 288 B`, `detect.pio`/`power_fsm.c`/`beam.c` unchanged).
+- **Offline suites:** Host x64 `/W4 /WX` 447/447, Win32 (`0x014c`) 447/447, `scope.py` 44/44 (0 skips), `pitrac-link` 138/138 on Windows (6 POSIX skips), 165/165 verified mutations (`clean_ok=True`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-01 — Image 1.39 NOT PASSED (Round 10: `V139-F1`–`F3`, `N1`; DRY ONLY); Image 1.40 (Checkpoint 2 Round 11) prepared for independent offline review (NOT flashed)
+
+Independent offline confirm review of Round 10 candidate `1.39` returned **NOT PASSED** ([1.39 report](captures/review_2026-11-30_v1.39/INDEPENDENT_REVIEW_v1.39.md)): all Round 9 counterexamples were closed and all offline/Python/reproduction/mutation gates passed cleanly; three blocking findings (`V139-F1`–`F3`) and one non-blocking note (`V139-N1`) remained. Neither `1.30`–`1.39` was flashed; none is assigned to live WP5.
+
+**Checkpoint 2 Round 11 candidate `1.40` prepared on `feature/fw-shot-path` (2026-12-01; DRY ONLY; NOT flashed):**
+[Review brief](captures/review_2026-11-30_v1.40/REVIEW_BRIEF_v1.40.md),
+[acceptance contract](captures/review_2026-11-30_v1.40/ACCEPTANCE.md).
+- **Closures:** `V139-F1` & `V139-N1` (median-peak `pk_med` crossing thresholds + direct half-height crossing-time uncertainty bracketing across `[thr_lo, thr_hi]`, refusing `(w_outer - w_inner) > 0.08*w_inner + 1.5` in `src/detect_shot.c` so 1-code peak `2101/2102` or shelf `1100/1099` perturbations on half-height shelves refuse to D4 instead of selecting conflicting clean LUT bins, while preserving clean quiet/noisy/fast/slow pulses, plus exact 1-for-1 `snap->ch5[]` read accounting `<= 6*N` in `detect_shot.h`/`c`); `V139-F2` (executable-entry-only target resolution in `stack_bound_v140.py` rejecting data-only symbols such as `rtwopi` via both veneer-to-data and direct-call-to-data checks); `V139-F3` (strict 4-instruction canonical allowlist `cmp -> bhi/bcs/bhs -> add/adr -> ldr.w pc` for word-address jump tables rejecting any intervening instruction including `ldmia r1!, {r0, r3}`: `674` reachable functions, `2,220 B` FG + `400 B` ordinary `0x80` IRQ = `2,620 B / 4,096 B`, `1,476 B` margin).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796155200`, `Dec  1 2026 20:00:00`):** two fresh builds across distinct path lengths match byte for byte on ALL THREE outputs ([`build_reproduction.txt`](captures/review_2026-11-30_v1.40/build_reproduction.txt)): BIN 296396 B `EE7D9C1A89B2214DA158F8704AE3E673F12530CD2EA1A59FC26566922EFF6745`, UF2 592896 B `7345F7DDC0F2ADF0FA1A54BA90C1447987AEF2B40AF3A73359D7A29BE99A5DC0`, ELF 2335844 B `409F3F67B951F7BBC490B98A7A5F1395DCB5FBC9E257706C2E821E671126A4AB` (302536 text / 0 data / 445860 bss; `PICO_STACK_SIZE=4096 B`, `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe 288 B`, `detect.pio`/`power_fsm.c`/`beam.c` unchanged).
+- **Offline suites:** Host x64 `/W4 /WX` 443/443, Win32 (`0x014c`) 443/443, `scope.py` 44/44 (0 skips), `pitrac-link` 138/138 on Windows (6 POSIX skips), 160/160 verified mutations (`clean_ok=True`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-01 — Image 1.38 NOT PASSED (Round 9: `V138-F1`–`F3`, 0 non-blocking; DRY ONLY; `V137-F3`/`F4`/`N1` CLOSED); Image 1.39 (Checkpoint 2 Round 10) prepared for independent offline review (NOT flashed)
+
+Independent offline confirm review of Round 9 candidate `1.38` returned **NOT PASSED** ([1.38 report](captures/review_2026-11-30_v1.38/INDEPENDENT_REVIEW_v1.38.md)): `V137-F3`, `V137-F4` (full standalone Python execution gate including unfiltered 156-mutation campaign), and `V137-N1` are **CLOSED**, with zero non-blocking findings; three blocking findings (`V138-F1`–`F3`) remained. Neither `1.30`–`1.38` was flashed; none is assigned to live WP5.
+
+**Checkpoint 2 Round 10 candidate `1.39` prepared on `feature/fw-shot-path` (2026-12-01; DRY ONLY; NOT flashed):**
+[Review brief](captures/review_2026-11-30_v1.39/REVIEW_BRIEF_v1.39.md),
+[acceptance contract](captures/review_2026-11-30_v1.39/ACCEPTANCE.md).
+- **Closures:** `V138-F1` (scale-invariant smooth-ramped stride-flatness `flank_flatness_score()` + 3-sample median peak `pk_med` + smooth upper/lower band ramps + tight `q_lim = 0.35*span + 3.0` in `src/detect_shot.c`, closing both stepped-shelf `1850/1950` `k=406=1850 vs 1849` and peak-noise `k=480=2100 vs 2101` on alternating `84/116` `shelf=2004` & quiet `shelf=2076` pairs in both orders through `shot.c` while preserving clean quiet/noisy/fast/slow positive controls and `<= 4N` work); `V138-F2` (same-address ELF alias canonicalization resolving `____aeabi_f2d_veneer` -> `__aeabi_f2d` `12 B`, `____wrap___aeabi_d2iz_veneer` -> `__wrap___aeabi_d2iz` `40 B`, `____wrap___aeabi_d2lz_veneer` -> `__wrap___aeabi_d2lz` `0 B`, and fail-closed rejection of any unresolved reachable non-excluded call target in `stack_bound_v139.py`: `674` reachable functions, `2,220 B` FG + `400 B` ordinary `0x80` IRQ = `2,620 B / 4,096 B`, `1,476 B` margin); `V138-F3` (`cmp`-to-load guard comparison dominance across `(cmp_gidx .. ldr_gidx]` including `guard_gidx` itself with both setup-bypass and guard-entry negative controls in `--self-test`).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796151600`, `Dec  1 2026 19:00:00`):** two fresh builds across distinct path lengths match byte for byte on ALL THREE outputs ([`build_reproduction.txt`](captures/review_2026-11-30_v1.39/build_reproduction.txt)): BIN 295892 B `AFA568DC2D17DBA321A63AD4FBFDA95FDA140D326A7315C51ACFC234ED6FCC18`, UF2 591872 B `55EBF391DD1B8FD6F8A6DD7632F3B8DEB8947DE59670D8C7253A598D7BB941E4`, ELF 2330856 B `0F30F525181EB8498C6549F74B934BCBB0BF1F910F913147F6DFB50FCF59376B` (302032 text / 0 data / 445860 bss; `PICO_STACK_SIZE=4096 B`, `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe 288 B`, `detect.pio`/`power_fsm.c`/`beam.c` unchanged).
+- **Offline suites:** Host x64 `/W4 /WX` 441/441, Win32 (`0x014c`) 441/441, `scope.py` 44/44 (0 skips), `pitrac-link` 138/138 on Windows (6 POSIX skips), 158/158 verified mutations (`clean_ok=True`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-01 — Image 1.37 NOT PASSED (Round 8: `V137-F1`–`F4`, `N1`; DRY ONLY; `V136-F3` 3-artifact ELF+BIN+UF2 reproduction CLOSED); Image 1.38 (Checkpoint 2 Round 9) prepared for independent offline review (NOT flashed)
+
+Independent offline confirm review of Round 8 candidate `1.37` returned **NOT PASSED** ([1.37 report](captures/review_2026-11-30_v1.37/INDEPENDENT_REVIEW_v1.37.md)): `V136-F3` (3-artifact BIN+UF2+ELF byte-exact reproduction) is **CLOSED**; remaining findings `V137-F1`–`F3` blocking, `V137-F4` standalone Python runner process gate, `V137-N1` non-blocking. Neither `1.30`, `1.31`, `1.32`, `1.33`, `1.34`, `1.35`, `1.36`, nor `1.37` was flashed; none is assigned to live WP5.
+
+**Checkpoint 2 Round 9 candidate `1.38` prepared on `feature/fw-shot-path` (2026-12-01; DRY ONLY; NOT flashed):**
+[Review brief](captures/review_2026-11-30_v1.38/REVIEW_BRIEF_v1.38.md),
+[acceptance contract](captures/review_2026-11-30_v1.38/ACCEPTANCE.md).
+- **Closures:** `V137-F1` (uninterrupted 1-Lipschitz in-band two-pointer sliding-window dwell count across both flanks in `detect_shot.c`, eliminating `hi_cut` and `thr_625` single-sample shelf-split discontinuities on quiet `2075/2076`, alternating `84/116` `2003/2004`, and `lo_cut` `225/224` pairs in both orders through `shot.c` while preserving clean quiet/noisy controls and `<= 4N` work); `V137-F2` & `V137-N1` (global-address cross-symbol CFG propagation for `cbz`/`cbnz`, `b*`, and implicit fall-through, word-table guard-target avoidance & strict guard domination over `ldr.w pc`, real-instruction-stream `--self-test` controls, and non-zero missing-ELF rejection `ExitCode=2` in `stack_bound_v138.py`: `2,220 B` FG + `400 B` ordinary `0x80` IRQ = `2,620 B / 4,096 B`, `1,476 B` margin); `V137-F3` (marking `1.30`–`1.37` NOT PASSED and aligning EVERY active Checkpoint 3 WP5 reference including `PROGRESS.md` §0 Firmware row and §10 resume block to `1.39+`).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796148000`, `Dec  1 2026 18:00:00`):** two fresh builds across distinct path lengths match byte for byte on ALL THREE outputs ([`build_reproduction.txt`](captures/review_2026-11-30_v1.38/build_reproduction.txt)): BIN 294964 B `2876CCF5395A48C67478BEAED29CCFFB0BFB553AC4F82BD0D41BDC065BAA0AA8`, UF2 590336 B `7B9036879946DBBA63F5041F39D9D52C4537535A92D8C7B029FFD6B8CF656177`, ELF 2323664 B `DE14ED8997B1A0789C37C827F2BCC42E0652752FD8BB8636970285FDF0E23A38` (301104 text / 0 data / 445860 bss; `PICO_STACK_SIZE=4096 B`, `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe 288 B`, `detect.pio`/`power_fsm.c`/`beam.c` unchanged).
+- **Offline suites:** Host x64 `/W4 /WX` 439/439, Win32 (`0x014c`) 439/439, `scope.py` 44/44 (0 skips), `pitrac-link` 138/138 on Windows (6 POSIX skips), 156/156 verified mutations (`clean_ok=True`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-01 — Image 1.36 NOT PASSED (Round 7: `V136-F1`–`F4`, `N1`–`N2`; DRY ONLY); Image 1.37 (Checkpoint 2 Round 8) prepared for independent offline review (NOT flashed)
+
+Independent offline review of Round 7 candidate `1.36` returned **NOT PASSED** ([1.36 report](captures/review_2026-11-30_v1.36/INDEPENDENT_REVIEW_v1.36.md)): `V136-F1`–`F3` image/analyzer/repro blocking, `V136-F4` incomplete independent Python runner process gate, `V136-N1`–`N2` non-blocking. Neither `1.30`, `1.31`, `1.32`, `1.33`, `1.34`, `1.35`, nor `1.36` was flashed; none is assigned to live WP5.
+
+**Checkpoint 2 Round 8 candidate `1.37` prepared on `feature/fw-shot-path` (2026-12-01; DRY ONLY; NOT flashed):**
+[Review brief](captures/review_2026-11-30_v1.37/REVIEW_BRIEF_v1.37.md),
+[acceptance contract](captures/review_2026-11-30_v1.37/ACCEPTANCE.md).
+- **Closures:** `V136-F1` (strictly $O(N)$ `<= 4N`, $O(1)$-stack two-pointer sliding-window dwell rejection in `detect_shot.c` enforcing the plateau dwell limit on EVERY overlapping contiguous `band_w` window on both flanks without greedy prefix reset, rejecting the exact `1949` vs `1950` leader pair before the 61-sample `1849`/`1870` shoulder in both orders through `shot.c` while preserving clean single-wave controls); `V136-F2` (per-site fail-closed linked ELF stack analyzer `stack_bound_v137.py` decoding and validating all 4 word-address jump tables `ldr.w pc, [rBase, rIdx, lsl #2]` in `cli_service`, `shot_step`, `tud_task_ext`, and `_strtod_l` with per-edge live SP, failing closed on ANY unsupported PC write, preserving and auditing direct self-calls `fpow_0`/`fpow_int2` plus explicit `drr_core+0xa0 -> drr_core` leaf modeling and RP2350 DCP `generic_save_state` coroutine return, and passing real-instruction-stream `--self-test` negative controls: `2,220 B` FG + `400 B` ordinary `0x80` IRQ = `2,620 B / 4,096 B`, `1,476 B` margin); `V136-F3` (byte-exact reproduction of ALL THREE ARM Release artifacts `pitrac.bin`, `pitrac.uf2`, AND `pitrac.elf` across distinct source/build paths via C/C++/ASM `-ffile-prefix-map` + `-Wa,--debug-prefix-map` in `CMakeLists.txt` and 3-artifact verification in `reproduce_image.ps1`); `V136-N1` (pre-masking C comments `//...`/`/*...*/` and string/char literals in `mutate_v137.py:_index_macro_sites` with `--precheck` negative controls); `V136-N2` (marking `1.30`–`1.36` NOT PASSED and aligning Checkpoint 3 WP5 to `1.38+` consistently across all active status docs).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796144400`, `Dec  1 2026 17:00:00`):** two fresh builds across distinct path lengths match byte for byte on ALL THREE outputs ([`build_reproduction.txt`](captures/review_2026-11-30_v1.37/build_reproduction.txt)): BIN 294980 B `4BBFF60F854742232E27F75399E5F958094D763DFA9379FB7D9F5A6A1C3816DA`, UF2 590336 B `A51EBEEA3FE8EC6934BB53EDFEA5C76650FF9D5D7E034D1604B452FE419B44CC`, ELF 2324264 B `CC6F7B2A329F8750EF4C5EE8C46C65DC1ED320495F3714E5D55EB76057B50F05` (301120 text / 0 data / 445860 bss; `PICO_STACK_SIZE=4096 B`, `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe 288 B`, `detect.pio`/`power_fsm.c`/`beam.c` unchanged).
+- **Offline suites:** Host x64 `/W4 /WX` 437/437, Win32 (`0x014c`) 437/437, `scope.py` 44/44 (0 skips), `pitrac-link` 138/138 on Windows (6 POSIX skips), 154/154 verified mutations (`clean_ok=True`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-01 — Image 1.35 NOT PASSED (Round 6: `V135-F1`–`F4`, `N1`–`N2`; DRY ONLY); Image 1.36 (Checkpoint 2 Round 7) prepared for independent offline review (NOT flashed)
+
+Independent offline review of Round 6 candidate `1.35` returned **NOT PASSED** ([1.35 report](captures/review_2026-11-30_v1.35/INDEPENDENT_REVIEW_v1.35.md)): `V135-F1`–`F3` image/analyzer blocking, `V135-F4` incomplete independent Python runner process gate, `V135-N1`–`N2` non-blocking. Neither `1.30`, `1.31`, `1.32`, `1.33`, `1.34`, nor `1.35` was flashed; none is assigned to live WP5.
+
+**Checkpoint 2 Round 7 candidate `1.36` prepared on `feature/fw-shot-path` (2026-12-01; DRY ONLY; NOT flashed):**
+[Review brief](captures/review_2026-11-30_v1.36/REVIEW_BRIEF_v1.36.md),
+[acceptance contract](captures/review_2026-11-30_v1.36/ACCEPTANCE.md).
+- **Closures:** `V135-F1` (O(N) intermediate-flank plateau dwell rejection across `[thr_625, pk_v - 1.5*dip_tol)` in `detect_shot.c`, refusing sustained flat/noisy/sloped compound shoulders above as well as below 75% up to near-peak `2075` in both peak orders while preserving clean square/Gaussian/saturated/triangular/noisy controls through `shot.c` and `<= 4N` work); `V135-F2` (bucketed continuous-time phase-envelope merging & successor-based boundary-anchor preservation in `adc_engine.c` with fail-closed bucket saturation, rejecting the `10000 -> (10002,1001) -> 20000 -> 44999..45002` shortfall both with and without the `10002` poll); `V135-F3` (per-site `(caller, pc)` fail-closed linked ELF stack analyzer `stack_bound_v136.py` binding all 61 reachable indirect sites individually including inlined `d->out_flush()` in `__wrap_vprintf`/`__wrap_puts`, `stdio_put_string` -> `stdio_out_chars_*`, auto-discovered alarm callbacks `timer_task` + `sleep_until_callback`, mechanical ELF verification of `_usbd_driver`/`s_link_stdio`/`stdio_usb`, every admissible entry of all 18 `tbb`/`tbh` switch tables validated, and `--self-test` PASS including negative controls for unbound sites inside already-bound callers and partially invalid `tbb`/`tbh` tables: `2,220 B` FG + `400 B` ordinary `0x80` IRQ = `2,620 B / 4,096 B`, `1,476 B` margin); `V135-N1` (source-site kill provenance verification in `mutate_v136.py` supporting single- and multi-line macros and rejecting bogus `tests/engine_test.c:142`); `V135-N2` (`src/camera.c` comment matched to `src/camera.h` launch / early-FIRE projection wording + `"6.25% (h/16)"` in `src/detect_shot.c`).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796112000`, `Dec  1 2026 08:00:00`):** two fresh builds match byte for byte ([`build_reproduction.txt`](captures/review_2026-11-30_v1.36/build_reproduction.txt)): BIN 294804 B `79ADFA0394B1E29938C4DAB7154C46ECAF3AFD00F015204CFC64B2A2750A1FED`, UF2 589824 B `EB29ABB01BAFB24B74A90946654DACA776A0F29956AD62EADCD4C71B66A82E7B`, ELF 300944 text / 0 data / 445860 bss (`PICO_STACK_SIZE=4096 B`, `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe 288 B`, `detect.pio`/`power_fsm.c`/`beam.c` unchanged).
+- **Offline suites:** Host x64 `/W4 /WX` 435/435, Win32 (`0x014c`) 435/435, `scope.py` 44/44 (0 skips), `pitrac-link` 138/138 on Windows (6 POSIX skips), 152/152 verified mutations (`clean_ok=True`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-01 — Image 1.34 NOT PASSED (Round 5: `V134-F1`–`F5`, `N1`–`N3`; DRY ONLY); Image 1.35 (Checkpoint 2 Round 6) prepared for independent offline review (NOT flashed)
+
+Independent offline review of Round 5 candidate `1.34` returned **NOT PASSED** ([1.34 report](captures/review_2026-11-30_v1.34/INDEPENDENT_REVIEW_v1.34.md)): `V134-F1`–`F4` image/analyzer blocking, `V134-F5` reviewer-environment isolation side effect (`.venv-1/`), `V134-N1`–`N3` non-blocking. Neither `1.30`, `1.31`, `1.32`, `1.33`, nor `1.34` was flashed; none is assigned to live WP5.
+
+**Checkpoint 2 Round 6 candidate `1.35` prepared on `feature/fw-shot-path` (2026-12-01; DRY ONLY; NOT flashed):**
+[Review brief](captures/review_2026-11-30_v1.35/REVIEW_BRIEF_v1.35.md),
+[acceptance contract](captures/review_2026-11-30_v1.35/ACCEPTANCE.md).
+- **Closures:** `V134-F1` (O(N) connected-excursion symmetric unimodality against empirical ADC noise floor `dip_tol = clamp(2*base_span, 16, 64)` + 75%/50%/25%/6.25% edge-shape shelf rejection in `detect_shot.c`, eliminating the one-code valley cliff and zero-dip shelves across both peak orders and unequal heights while accepting clean single-wave controls through `shot.c`); `V134-F2` & `V134-F3` (exact continuous-time half-conversion phase envelope `p(T) = 2*C(T) - T` over bounded 35 ms sliding history ring `ADC_CAD_HIST_LEN = 48` in `adc_engine.c`, carrying full `[t_a, t_b]` and `[c_lo, c_hi]` intervals across re-anchoring to enclose read-bracket stalls on both sides including slot 1494 @ `10990 us`, eliminating floor-rounding accumulation on odd/even poll intervals across ring wrap, and enforcing a strict non-expanding 16-sample / 32 us budget); `V134-F4` (fail-closed `stack_bound_v135.py` discovering all registered IRQs including `dcd_rp2040_irq` on IRQ 14, decoding all 18 `tbb`/`tbh` switch tables directly, resolving all reachable operational indirect edges, keeping read-only `cmd_cfg`/`cmd_upd`, auditing SP instructions and SCCs, and passing all 8 `--self-test` negative controls: `2,268 B` FG + `512 B` ordinary `0x80` IRQ = `2,780 B / 4,096 B`, `1,316 B` margin); `V134-N1` (strict C-test kill grammar in `mutate_v135.py` + parser self-tests); `V134-N2` (verbatim brief stack numbers + accurate `src/camera.h` 1200 ns launch / early-FIRE projection comments); `V134-N3` (per-service FIFO drain budget `DETECT_SHOT_MAX_WORDS_PER_STEP = 32u` in `src/detect.c` preserving `s_shot_last_empty_us` and never inferring quiet while undrained).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796112000`, `Dec  1 2026 08:00:00`):** two fresh builds match byte for byte ([`build_reproduction.txt`](captures/review_2026-11-30_v1.35/build_reproduction.txt)): BIN 294084 B `C6796F6ACFDF9968146C7A65F118FCDB75804919A9DC36FAC96D43BBCE1208CA`, UF2 588288 B `740D97D94A6E07462678F1EAAB8814B4FAA87A4905196B4897F717F805779CD8`, ELF 300224 text / 0 data / 445092 bss (`PICO_STACK_SIZE=4096 B`, `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe 288 B`, `detect.pio`/`power_fsm.c`/`beam.c` unchanged).
+- **Offline suites:** Host x64 `/W4 /WX` 432/432, Win32 (`0x014c`) 432/432, `scope.py` 44/44 (0 skips), `pitrac-link` 138/138 on Windows (6 POSIX skips), 148/148 verified mutations (`clean_ok=True`), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-12-01 — Image 1.33 NOT PASSED (Round 4: `V133-F1`–`F6`, `N1`–`N4`; DRY ONLY); Image 1.34 (Checkpoint 2 Round 5) prepared for independent offline review (NOT flashed)
+
+Independent offline review of Round 4 candidate `1.33` returned **NOT PASSED** ([1.33 report](captures/review_2026-11-30_v1.33/INDEPENDENT_REVIEW_v1.33.md)): `V133-F1`–`F6` blocking, `V133-N1`–`N4` non-blocking (entire offline execution gate passed). Neither `1.30`, `1.31`, `1.32`, nor `1.33` was flashed; none is assigned to live WP5.
+
+**Checkpoint 2 Round 5 candidate `1.34` prepared on `feature/fw-shot-path` (2026-12-01; DRY ONLY; NOT flashed):**
+[Review brief](captures/review_2026-11-30_v1.34/REVIEW_BRIEF_v1.34.md),
+[acceptance contract](captures/review_2026-11-30_v1.34/ACCEPTANCE.md).
+- **Closures:** `V133-F1` (excluded manual camera trigger high & nonzero dry strobe gate while shot-owned; `camera_trigger_is_high()` & `strobe_dry_gate_ready()` checked on arm and step); `V133-F2` & `V133-F6` (single-pass O(N) valley-splitting multi-peak excursion analysis in `detect_shot.c` bounded <= 4N inspections, failing closed on valley-lift & shallow double-hump); `V133-F3` (35 ms windowed ADC cadence-deficit tracking + propagation into `t_newest_min_us` + bracketed `w1/FCS.LEVEL/w2` DMA-drain skew); `V133-F4` (conservative ns sub-tick + 4-cycle PIO enable-to-`set` launch tolerance + explicit `CAM_START_DELAY_EXCEEDS_TIMEOUT` refusal); `V133-F5` (reproducible `stack_bound_v134.py` ELF call-site/edge proof: `2,220 B` FG + `472 B` ordinary `0x80` IRQ = `2,692 B / 4,096 B`, `1,404 B` margin); `V133-N1`–`N4` (strict `mutate_v134.py` parser + self-test, exact `DRY profile` line check, protocol-5 wording in `pi/pitrac_link.py`, `VERBATIM` Windows Ninja `$` escaping).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796112000`, `Dec  1 2026 08:00:00`):** two fresh builds match byte for byte ([`build_reproduction.txt`](captures/review_2026-11-30_v1.34/build_reproduction.txt)): BIN 293252 B `C86853F4DB35510EF9E928DC38B919A698D583111035A5DA68E450308C54B5DF`, UF2 586752 B `1D347165F6EF6531C902E4A4B94C32154C244528CBE4A20FEBDCD3A64CC904B1`, ELF 299392 text / 0 data / 443588 bss (`PICO_STACK_SIZE=4096 B`, `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe 288 B`, `detect.pio`/`power_fsm.c`/`beam.c` unchanged).
+- **Offline suites:** Host x64 `/W4 /WX` 427/427, Win32 (`0x014c`) 427/427, `scope.py` 44/44, `pitrac-link` 138/138 on Windows (6 POSIX skips), 140/140 verified mutations, `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-11-30 — Image 1.32 NOT PASSED (Round 3: `V132-F1`–`F7`, `N1`–`N4`; DRY ONLY); Image 1.33 (Checkpoint 2 Round 4) prepared for independent offline review (NOT flashed)
+
+Independent offline review of Round 3 candidate `1.32` returned **NOT PASSED** ([1.32 report](captures/review_2026-11-30_v1.32/INDEPENDENT_REVIEW_v1.32.md)): `V132-F1`–`F7` blocking, `V132-N1`–`N4` non-blocking. Neither `1.30`, `1.31`, nor `1.32` was flashed; none is assigned to live WP5.
+
+**Checkpoint 2 Round 4 candidate `1.33` prepared on `feature/fw-shot-path` (2026-11-30; DRY ONLY; NOT flashed):**
+[Review brief](captures/review_2026-11-30_v1.33/REVIEW_BRIEF_v1.33.md),
+[acceptance contract](captures/review_2026-11-30_v1.33/ACCEPTANCE.md).
+- **Closures:** `V132-F1` (`beam_optically_active()` zero-duty readiness, immediate disarm on `beam duty 0`, threshold/beam CLI guards while active, `beam.c` unchanged); `V132-F2` (independent per-excursion peak/crossing scan + index-direction fix rejecting paired ambiguity to D4); `V132-F3` (RP2350 8-entry ADC FIFO backlog bounds + O(1)-bounded continuous 500 ksps cadence rejection of paused/resumed converters); `V132-F4` (`camera_start_for_deadline()` carrying physical-fall-anchored absolute deadline to IRQ-masked PIO trigger rise with honest post-launch `late`); `V132-F5` (owner-approved `PICO_STACK_SIZE=4096` + complete link-specific call-graph + 2-level nested IRQ stack bound `2,468 B / 4,096 B`, `1,628 B` margin); `V132-F6` (verbatim production ADC ownership interface in `shot_supply_test`); `V132-N1`–`N4` (`shot cfg` active-state guard, 4 test labeling/assertion fixes, hardened `mutate_v133.py`, `strobe prof lut` applied/attempted + `id` D6 wording).
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796106000`, `Dec  1 2026 06:20:00`):** two fresh builds match byte for byte ([`build_reproduction.txt`](captures/review_2026-11-30_v1.33/build_reproduction.txt)): BIN 291308 B `80FC62CB7BBAFC90AEEF1329F214D7BB4D0A8F673FF9719714FEB02BD5BB8E47`, UF2 582656 B `E9DCB52462DBD441E19AD35662EEA343FB0BC388C21A4A768F53FAD6563F9216`, ELF 297448 text / 0 data / 443560 bss (`PICO_STACK_SIZE=4096 B`, `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe 288 B`, `detect.pio`/`power_fsm.c`/`beam.c` unchanged).
+- **Offline suites:** Host x64 `/W4 /WX` 421/421, Win32 (`0x014c`, `sizeof(size_t)==4`) 421/421, `scope.py` 44/44, `pitrac-link` 138/138 on Windows (6 POSIX skips), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-11-30 — Image 1.31 NOT PASSED (Round 2: `V131-F1`–`F9`, `N1`–`N5`; DRY ONLY); Image 1.32 (Checkpoint 2 Round 3) prepared for independent offline review (NOT flashed)
+
+Independent offline review of Round 2 candidate `1.31` returned **NOT PASSED** ([1.31 report](captures/review_2026-11-30_v1.31/INDEPENDENT_REVIEW_v1.31.md)): `V131-F1`–`F9` blocking, `V131-N1`–`N5` non-blocking. Neither `1.30` nor `1.31` was flashed; neither is assigned to live WP5.
+
+**Checkpoint 2 Round 3 candidate `1.32` prepared on `feature/fw-shot-path` (2026-11-30; DRY ONLY; NOT flashed):**
+[Review brief](captures/review_2026-11-30_v1.32/REVIEW_BRIEF_v1.32.md),
+[acceptance contract](captures/review_2026-11-30_v1.32/ACCEPTANCE.md).
+- **Closures:** `V131-F1` (Core-0 stack `cmd_cam -> run_test_shot -> shot_test_start` reduced from 2,096 B to 352 B; `step_analysing` reduced from 552 B to 104 B; `cmd_strobe` 288 B preserved); `V131-F2` (`dma_stop_safely()` on plain `adc_capture()` exit + `s_capture_dma_unsafe` guard + separate EN/BUSY mock); `V131-F3` (live DMA motion proof + ch5 `[t_newest_min_us, t_newest_max_us]` slot lag + bilateral peak/fall identity & uniqueness checks); `V131-F4` (pre-PC `t_before_pc` lower bound via `detect_shot_poll_bounded()`); `V131-F5` (`beam off` disarms `SHOT_ARMED`, `hpf track/hold/test` and raw `gpio 33` refused while shot-owned, refused `shot_arm(true)` preserves bench HPF HOLD); `V131-F6` (`strobe_gated_arm_profile()` before trigger-boundary `first_delay_us`/`late`); `V131-F7` (all docs reconciled); `V131-F8` (single integrated `shot_supply_test` linking real `shot.c` + verbatim `adc_engine.c` + real unchanged `power_fsm.c`); `V131-F9` & `V131-N5` (`reproduce_image.ps1 -VerifyOnly`, per-mutant failure logging + clean rebuild check in `mutate_v132.py`, explicit LF-canonical patch policy); `V131-N1`–`N4`.
+- **Deterministic ARM Release build (`SOURCE_DATE_EPOCH=1796102400`, `Dec  1 2026 05:20:00`):** two fresh builds match byte for byte ([`build_reproduction.txt`](captures/review_2026-11-30_v1.32/build_reproduction.txt)): BIN 288260 B `2A8CF3D6FF1C2E0B69A6E3AD7EE651C8F60B87A1F990507CB269A8685BE475CE`, UF2 577024 B `8CF7CAE724AE79A8633FB251A143399DE7C232DC783DC4C8B24026F2F519669F`, ELF 292352 text / 0 data / 443528 bss (`s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`, `cmd_strobe 288 B`, `detect.pio`/`power_fsm.c`/`beam.c` unchanged).
+- **Offline suites:** Host x64 `/W4 /WX` 414/414, Win32 414/414, `scope.py` 44/44, `pitrac-link` 138/138 on Windows (6 POSIX skips), `lut_from_controller.py --check` exit 0, `check_doc_links.py` 0 problems.
+
+#### 2026-11-30 — Image 1.30 NOT PASSED (Round 1: `V130-F1`–`F6`, `N1`–`N3`); Image 1.31 (Checkpoint 2 Round 2) prepared for independent offline review (NOT flashed)
+
+**Image `1.30` returned NOT PASSED in independent offline Round 1 review** (`V130-F1`–`F6` blocking, `V130-N1`–`N3` non-blocking; never left this PC; never load `1.24`–`1.28` or `1.30`).
+
+**Checkpoint 2 Round 2 candidate `1.31` prepared on `feature/fw-shot-path` (2026-11-30; DRY ONLY; NOT flashed):**
+[Review brief](captures/review_2026-11-30_v1.31/REVIEW_BRIEF_v1.31.md),
+[acceptance contract](captures/review_2026-11-30_v1.31/ACCEPTANCE.md).
+Closes all 6 blocking findings (`V130-F1`–`F6`) and all 3 non-blocking notes (`V130-N1`–`N3`) while keeping `src/detect.pio`, `src/power_fsm.c`, and `src/beam.c` completely unchanged, `STROBE_LIVE_SPAN_MAX_US = 30000u`, `STROBE_REFUSE_GATED_LIVE`, retained RAM (`s_mirror` `0x20000110/0xa0`, `s_notes` `0x200001b0/0x58`), and `cmd_strobe` stack frame `288 B` intact:
+- **`V130-F1` (`src/shot.c`, `src/cli.c`, `tests/engine_test.c`):** `pi_lines_allowed()` now requires live `power_pi_3v3_sensed()` in addition to `power_pi_present() && power_rails_ready()`; `shot_step()` drops `PIN_SYSTEM_READY` and `PIN_IRQ_OUT` immediately if live sense drops even while `power_fsm` stays in `PS_RUNNING`. Removed `PIN_SYSTEM_READY` and `PIN_IRQ_OUT` from `cli.c` `gpio_writable()`.
+- **`V130-F2` (locked Option B; `src/adc_engine.[ch]`, `src/shot.c`, `tests/adc_snap_test.c`):** Switched `ADC_MODE_ARMED` to 4-channel `{1, 2, 5, 7}` (`5V_IN, TIA, DETECT, MIC`) @ 125 ksps/ch (4096 samples/ch = 32.768 ms, 1:1 fit with `decim = 1`, keeping the 32 KB `0x8000` poison fill on `ADC_MODE_ARMED` entry). `adc_5vin_read()` stays `ADC_5VIN_FRESH` continuously during `SHOT_ARMED`; verified against the real unchanged `src/power_fsm.c` (`adcsnap.v130_f2_armed_5vin_monitor_with_real_power_fsm`).
+- **`V130-F3` (`src/adc_engine.[ch]`, `src/shot.c`, `src/cli.c`, `tests/adc_snap_test.c`, `tests/engine_test.c`, `tests/stop_test.c`):** `shot_arm(true)` claims exclusive ADC ownership (`adc_engine_set_shot_owned(true)`) and verifies `adc_engine_mode() == ADC_MODE_ARMED && adc_ring_running()` with full rollback (HPF, detect, ADC mode, ownership, `PIN_SYSTEM_READY`) on failure. `adc_engine.c` prevents ring/capture DMA overlap (`s_shot_adc_owned` / `s_bench_capture`); all disruptive ADC CLI commands (`capture`, `capture trig`, `adc`, `adc ringtest`, `adc5vcal`, `adcmode`, `level`, `cal`, `scan`) refuse while `shot_state() != SHOT_IDLE`.
+- **`V130-F4` (`src/detect.[ch]`, `src/shot.c`, `src/cli.c`, `tests/detect_bridge_test.c`, `tests/engine_test.c`):** Owner-aware disarm in both directions (`detect_arm(false)` refuses while shot-owned; `detect_arm_shot(false)` and `shot_arm(false)` from `SHOT_IDLE` preserve bench-owned `detect`). `detect_dropped()` is strictly observational during shot mode (peeks without clearing W1C `RXSTALL`).
+- **`V130-F5` (`src/detect.c`, `tests/detect_bridge_test.c`):** `detect_arm_shot(true)` timestamps `s_shot_last_empty_us` BEFORE enabling PIO2 SM0; `detect_shot_step()` separates `t_before_empty` (before `rx_empty`) from closing `now_us` inside the PC-first IRQ-masked bracket (`ERLPTERTU`), and accounts for pending drain-time `RXSTALL` before publishing `DSHOT_FEED_EMITTED`.
+- **`V130-F6` (`src/detect_shot.[ch]`, `src/shot.c`, `tests/detect_shot_test.c`, `tests/engine_test.c`):** Added `detect_shot_refine_event()` binding snapshot sizing and refinement to the feasible fall interval `[t_last_fall_min_us, t_last_fall_max_us]` at `snap->t_snap_us`; delayed-drain wide uncertainty or snapshot offset rejects decoy waveforms (`speed_valid = false`) and uses D4 upstream fallback.
+- **`V130-N1`–`N3` (`src/strobe.h`, `src/strobe_plan.h`, `src/strobe_profile.[ch]`, `src/detect_shot.c`, `src/shot.[ch]`, `src/link_proto.c`, `src/cli.c`, `pi/pitrac_link.py`):** Documented dry single-stage LUT rehearsal (`require_slot0 = false`) vs WP5 two-stage D5/D8; added `STROBE_LUT_NO_BIN` (`0xFFu`) sentinel for non-LUT/fallback (`None`/`bin none` in `pitrac-link`); added `STROBE_PLAN_INVALID_CUSTOM` / `STROBE_LUT_F_CUSTOM_INVALID` (`0x80u`); preserved `DQ_CHATTER` alongside `DQ_NO_ADC`; cleaned stale comments and clarified `beam_enabled()` and `SHOT_IRQ_PULSE_US`.
+- **Build identity & offline evidence (software / host / PIO-sim / Release-object only; NOT flashed):**
+  Two fresh Release ARM builds at `SOURCE_DATE_EPOCH=1796098000` (`Dec  1 2026 04:06:40`) match
+  byte for byte ([`build_reproduction.txt`](captures/review_2026-11-30_v1.31/build_reproduction.txt)):
+  BIN 286172 B SHA256 `AEF6BB1D62A93D641E0CAB50DE1098BCA46B427D03D044A974D9AF01F9C5B866`;
+  UF2 572416 B SHA256 `D5D8DBEC1088D8EFEF15980E31F47E819A6C2680A7191BF0BE8D606EBDD1C423`;
+  ELF 290264 text / 0 data / 443036 bss; `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`;
+  `cmd_strobe` stack `288 B` (`0x1001ef72`). Host x64 **405/405** (`/W4 /WX`, 0 warnings), full
+  Win32 **405/405**, `scope.py` **44/44**, Windows `pitrac-link` **138/138** (6 POSIX skips),
+  LUT `--check` exit 0, **106/106** mutations caught in disposable `%TEMP%` copy (`tree_hash.py`
+  609 files `differ: none`). Pure-LF `v1.23_to_v1.31.patch` (39 paths, `-p1`) and
+  `v1.29_to_v1.31.patch` (33 paths, `-p1`) validated (`PROBLEMS: none`).
+
+#### 2026-11-30 — Image 1.30 (Checkpoint 2 Round 1 — NOT PASSED: `V130-F1`–`F6`, `N1`–`N3`; NOT flashed)
+
+**Checkpoint 2 candidate `1.30` prepared on `feature/fw-shot-path` (2026-11-30; DRY ONLY; NOT flashed):**
+[Review brief](captures/review_2026-11-30_v1.30/REVIEW_BRIEF_v1.30.md),
+[acceptance contract](captures/review_2026-11-30_v1.30/ACCEPTANCE.md),
+[pre-edit 1.29 snapshot manifest](captures/review_2026-11-30_v1.30/snapshot_v129_manifest.txt).
+Owner design decisions locked: invalid speed uses D4 upstream driver fallback; `WP3` uses
+single-stage dry `strobe_gated_arm_profile()` (`STROBE_LIVE_SPAN_MAX_US = 30000u` and
+`STROBE_REFUSE_GATED_LIVE` untouched).
+- **`V129-N1`–`N3` (`src/adc_engine.c`, `src/cli.c`, `tests/adc_snap_test.c`, `tests/cam_pio_test.c`):**
+  `adc_read_avg_safe()` aborts on `s_ring_dma_unsafe` after `ring_stop()` with 0 baseline reads
+  and `*out_base` untouched (tested for entry, first-stop, second-stop, and mid-capture);
+  `cmd_capture_trig()` prints neutral `ERR: capture failed (bad arguments or ADC/DMA fault)`;
+  `campio.detect_pio_notches_during_poll` runs both full 75-phase notch sweeps at both offsets 0 and 24.
+- **`WP3` (`src/detect.[ch]`, `src/strobe.[ch]`, `src/shot.[ch]`, `src/cli.c`, `tests/detect_bridge_test.c`, `tests/engine_test.c`):**
+  Exclusive PIO2 SM0 shot mode (`detect_arm_shot()` / verbatim `detect_shot_step()` preserving
+  `ERLPERTU` PC→rx_empty→rxstall bracket & retry, `detect_service()` steals 0 words); dry-only
+  `strobe_gated_arm_profile()` keeping `STROBE_REFUSE_GATED_LIVE`; full `shot_step()` dry
+  detected-shot sequence enforcing A9 order (`ABDSI`: beam quench + detect disarm + static-BSS
+  `adc_armed_snapshot()` before `ADC_MODE_IDLE`), `detect_shot_refine()`, LUT/pattern build or
+  D4 driver fallback, `strobe_compute_first_delay()`, `camera_start()`, `CAM_TIMEOUT`
+  `STROBE_GATE_CLOSED` witness, return to `SHOT_IDLE` + `HPF_TRACK`, Pi-present-gated
+  `PIN_SYSTEM_READY` & non-blocking `1000 us` `PIN_IRQ_OUT`, and `noinline` `cmd_shot` CLI.
+- **`WP4` (`src/config_store.[ch]`, `src/main.c`, `tests/config_store_test.c`):** Carved
+  `x_ref_mm`, `detect_shot_quiet_us`, `detect_shot_min_us`, `shot_hand`, and `shot_pattern_mode`
+  out of `pitrac_cfg_t.reserved[123]` (`CFG_VERSION == 1u`, `256 B`, pre-1.30 zero-byte compat,
+  NaN/range sanitization in `cfg_apply_shot()`, and `shot_state() != SHOT_IDLE` flash-write guard).
+- **`WP6` (`src/link_proto.[ch]`, `pi/pitrac_link.py`, `tests/fw_update_test.c`, `pi/tests/test_pitrac_link.py`):**
+  Protocol 5 (`LINK_PROTO_VERSION = 5u`, `UPDATE_PROTOS = (1, 2, 3, 4, 5)`), `LINK_SHOT_REPORT`
+  (`0x05`, `47 + 8 * n_pulses <= 175 B`, `peak_ma = 0` & `live = 0` in dry WP6), and
+  `pitrac-link shot-last [--json]`.
+- **Build identity & offline evidence (software / host / PIO-sim / Release-object only; NOT flashed):**
+  Two fresh Release ARM builds at `SOURCE_DATE_EPOCH=1796092109` (`Dec  1 2026 02:28:29`) match
+  byte for byte ([`build_reproduction.txt`](captures/review_2026-11-30_v1.30/build_reproduction.txt)):
+  BIN 283852 B SHA256 `298BEF9160AA48F86CF9FD4186DE313C5C383D055E91262A8C14C8945EB3ACE2`;
+  UF2 567808 B SHA256 `ADDC157380B67C19365EFE4EA922190D1E791D6A0931653152B589EE641E6A61`;
+  ELF 287944 text / 0 data / 443032 bss; `s_mirror 0x20000110/0xa0`, `s_notes 0x200001b0/0x58`;
+  `cmd_strobe` stack `288 B` (`0x1001e852`). Host x64 **395/395** (`/W4 /WX`, 0 warnings), full
+  Win32 **395/395**, `scope.py` **44/44**, Windows `pitrac-link` **138/138** (6 POSIX skips),
+  LUT `--check` exit 0, **91/91** mutations caught in disposable `%TEMP%` copy (`tree_hash.py`
+  609 files `differ: none`). Pure-LF `v1.23_to_v1.30.patch` (37 paths, `-p1`) and
+  `v1.29_to_v1.30.patch` (25 paths, `-p2`) validated (`PROBLEMS: none`).
+
+---
+
 ## 7. Source layout
 
 ```
@@ -9933,6 +10759,8 @@ firmware/
   src/beam.[ch]               Phase 2 carrier + phase-locked demod clock, effective-duty ceiling
   src/detect.[ch]             Phase 3/4: threshold DAC, gated HPF, comparator PIO timing,
                               pass coalescing, pass log + retained waveforms, `hpf test`
+  src/detect_shot.[ch]        WP2: pure-C11 fast trailing-edge FSM + immutable-snapshot
+                              ADC5 refiner (1x/2x decimation). Host-tested
   src/detect.pio              comparator edge timer (PIO2 SM0, GPIOBASE 16)
   src/cal.[ch]                Phase 3: `level`, `cal demod`, `cal model`, `scan carrier`,
                               `cal gain`
@@ -9962,6 +10790,11 @@ firmware/
   src/strobe_plan.[ch]        Phase 6: §15 schedule, charge interlock, PIO encoding, DRY and
                               LIVE admission policy (staircase, ceiling). No hardware access --
                               compiled into the host tests too
+  src/strobe_lut.[ch]         WP1: compiled weighted020 flash LUT (0 B RAM), generated by
+                              tools/lut_from_controller.py from CONTROLLER.json
+  src/strobe_profile.[ch]     WP1: variable-width strobe_profile_t, dry/live validator (live
+                              30 ms locked until WP5), 5 pattern modes, 2-stage PIO encoder,
+                              first-delay geometry. Pure -- host-tested & PIO-sim verified
   src/strobe_live.[ch]        Phase 6c: ADC0 plateau/verdict math, rolling charge budget,
                               interval, idle timeout, cal steps. Pure -- host-tested
   src/strobe_burst.pio        Phase 6 PIO burst engine, loaded by strobe.c
@@ -9989,6 +10822,8 @@ firmware/
                               `--compare` does the check-7 run-to-run spread
   tools/netlist_report.py     regenerates ../../HARDWARE_REFERENCE.md from the KiCad
                               netlist; `--check` fails if it is stale
+  tools/lut_from_controller.py compiles Faceplate_Design/designs/weighted020/CONTROLLER.json
+                              into src/strobe_lut.[ch] with per-bin validation (`--check`)
   tools/openocd_pi5.cfg       SWD from a Pi 5 via linuxgpiod
   tools/flash_swd.sh          refuses from image 1.1 on unless told otherwise (its header)
 ```
@@ -10444,11 +11279,13 @@ firmware/
     - `shot.c` per-state deadlines and an explicit "not implemented" result (SHOT-01/02):
       **reclassified "before Phase 7"** — 6c does not touch the shot sequencer; Phase 7 wires it.
       ✅ **Done 2026-11-10, image 1.4** (§6, "Phase 7 firmware").
-  - **Live strobe, open-load staircase (found 2026-10-07, §6):** a zero-current firing raises
-    the proven level. Option: refuse to raise it above ~30 % without detected current, and end
-    live mode ("no current — load open?"). (The overstated `board.h` comment above
-    `STROBE_LIVE_GATE_STEP_MAX` was corrected 2026-10-12.) Covered procedurally by the 6c Step 3
-    stop rule; the owner chose to rely on it (2026-10-12).
+  - ✅ **Live strobe, open-load staircase (found 2026-10-07, §6) — firmware guard implemented in candidate `1.65` (pending independent review):**
+    previously a zero-current firing raised the proven level past 30 % and relied on the 6c Step 3
+    procedural stop rule (owner, 2026-10-12; overstated `board.h` comment fixed 2026-10-12). In
+    candidate `1.65`, `STROBE_LIVE_OPEN_LOAD_GATE_MAX = 307` (~30 %) caps any blind step without
+    detected current, lands `strobe cal`'s last blind step on `307`, and exits live mode at gate 0
+    (`STROBE_LIVE_EXIT_OPEN_LOAD`, `STROBE_RUN_OPEN_LOAD` / Phase B veto) on zero current at
+    `level >= 307`. Keep the 6c Step 3 physical stop rule as defense in depth and on pre-1.65 images.
   - ✅ **Silent idle exit (found 2026-10-12, 6c Step 2) — fixed in `Oct 12 2026 10:34:54`, reworked after review in `11:09:36`:**
     live mode's 300 s idle timeout ended it from the service loop and printed nothing; the next
     `strobe pulse` then fired DRY with no warning. Now announced before the next command.
@@ -10458,16 +11295,18 @@ firmware/
     overrun in a bench capture (round-robin phase rotated) goes unflagged. Same fix as the
     freeze: clear `FCS.OVER` at the start, check it at the end. Not in the strobe path, and not
     changed in the 2026-10-12 image.
-  - 🔴 **+5V_IN is not monitored while ARMED or during a bench capture (logged 2026-10-12,
-    review round 5).** Those modes do not convert ch1. Since the round-5 fix the monitor
-    neither judges nor refreshes a value it did not sample (NOT_SAMPLED). Before it, it
-    silently judged a stale cached value.
-    - Either way, a supply loss during a long `detect arm` with a Pi on J8 goes unseen until
-      the mode returns to IDLE.
-    - Options: add ch1 to ARMED, which needs a 4-channel round-robin or a power-of-two layout;
-      bound how long ARMED may run with the latch closed; or treat a long NOT_SAMPLED as
-      unreadable.
-    - Must be decided before Phase 7c, when a Pi is seated.
+  - ✅ **+5V_IN monitoring while ARMED and during bench diagnostics (logged 2026-10-12,
+    review round 5) — closed across `1.30` (4-ch ARMED) and candidate `1.65` r3 (latched
+    diagnostic guards, pending independent confirm review):**
+    - `1.30` moved `ADC_MODE_ARMED` to 4-ch `{5V_IN, TIA, DETECT, MIC}` so `detect arm` /
+      `shot arm` continuously samples ch1.
+    - Candidate `1.65` r3 closes the remaining latched diagnostic blind spots (`r2 F1`):
+      manual `adcmode burst` is refused while the switched +5V rail is latched; latched
+      `adc_capture()` / `adc_capture_triggered()` are bounded to `ADC_LATCHED_CAPTURE_MAX_MS = 200 ms`
+      via the exact 16.8 hardware divider with an entry fresh `+5V_IN >= V5_MIN_SUSTAINED`
+      check, bounded DMA/OFF-mode READY waits, and a single triggered wall-clock budget;
+      and `cli_service()` returns to the superloop between non-busy commands. Full
+      multi-second bench captures remain available when unlatched (`PS_STANDBY`).
   - **+5V_IN reads ~0.8 % lower at the corrected ADC rate (board 1, 2026-10-12).** `stat` went
     from 5.205 V (`13:55:58`, half rate) to 5.162 V (`14:43:50`) with the same PSU. The scale is
     unchanged (1.0630, config slot A seq 1).
@@ -10769,6 +11608,890 @@ firmware/
 ---
 
 ## 10. Next session — start here
+
+> ### 2026-12-04 — Image `1.65` r4 PASSED INDEPENDENT CONFIRM REVIEW (`VERDICT: PASS`) AND LIVE ON BOARD 5 (Zero-unplug Pi OTA `1.64 -> 1.65`, Partition B bought, `WP0.1` `SHOT_ARMED` `1–10 ms` stalls eliminated `103 -> 0` / max `2,270 us -> 145 us`)
+>
+> Branch `feature/fw-shot-path` off committed `1.64` PASS (`dd9ed58`) / `main` (`9f532ef`, reviewed `1.23`), uncommitted. **Independent confirm review ([`INDEPENDENT_REVIEW_v1.65_r4.md`](captures/review_2026-12-03_v1.65/INDEPENDENT_REVIEW_v1.65_r4.md)) returned `VERDICT: PASS` (0 blocking, 3 optional non-blocking prose/annotation notes `N1`–`N3`); prior fail reports (`1.65` [r1](captures/review_2026-12-03_v1.65/INDEPENDENT_REVIEW_v1.65.md), [r2](captures/review_2026-12-03_v1.65/INDEPENDENT_REVIEW_v1.65_r2.md), [r3](captures/review_2026-12-03_v1.65/INDEPENDENT_REVIEW_v1.65_r3.md)) are preserved untouched.** Locked files (`src/detect.pio`, `src/beam.c`, `src/strobe_tail.pio`, `src/strobe_live.c`) are unchanged vs `HEAD` (`dd9ed58`); `src/power_fsm.c` carries owner-authorized surgical updates strictly for r1 F2 button-teardown hygiene and r3 F1 sustained-supply supervision in settled latched states (all voltage thresholds 5.05 / 4.60 / 4.90 V, 100 ms poll, 500 ms debounce, 25 ms button debounce, Pi-detection policy, and fresh 5 s long-press escape are unchanged).
+> - **Board 5 live state (UID `6093584a7790419d`, `pitrac2` over Tailscale):**
+>   - **Installed over zero-unplug Pi OTA (`1.64 -> 1.65`) via `ota_preflight` -> `ota_apply` -> `ota_reconcile` (polkit `systemctl poweroff` succeeded immediately):**
+>     Partition B (`0x100000-0x1fdfff`, `1.65` `Dec  4 2026 09:03:20`) **`TRIAL_BOUGHT_OK`**, `partner A = 1.64` (bought fallback), `clean_board_shutdown_verified = true`, `LINK_HIST` deltas `boots +1 (15 -> 16), shutdown_requests +1 (8 -> 9), shutdown_clean +1 (8 -> 9), power_cuts 0, faults 0` (retained RAM mirror intact), saved `5V_IN` scale `1.0687` (`5.174–5.178 V fresh`) and `beam` `104,166 Hz / phase 1320 ticks` preserved. `id` now prints `pending : mic post-shot analysis (D6)`.
+>   - **Post-OTA remote Board 5 verification (`1.65` r4) — ALL PASS:**
+>     - `adc ringtest 100`: **`200/200` covered, `0` snapshot failures**, first sample `<= +2 us`, 100 written `<= +199 us`, widest bracket `17 cycles (<= 40)`, residual `-8..+7 cycles`.
+>     - **r2 F1 latched-rail diagnostic guards (real silicon):** manual `adcmode burst` while `RUNNING` -> **`REFUSED`** (ring undisturbed, `5V_IN 5.176 V fresh`); `capture 0x20 4096 10000` (`410 ms > 200 ms`) while `RUNNING` -> **`REFUSED`**.
+>     - **`WP0.1` superloop latency windows A–D (`beam on 2%`, direct before/after vs `1.64`):**
+>       - Window A (IDLE 10 s, `adc mode 1`): **`mean = 24 us`** (was `45 us`), `no-yield max = 1,159 us` (`101` passes in `1–10 ms` — confirming full 524-word read preserved in `SHOT_IDLE`).
+>       - Window B (IDLE + 20 fresh `LINK_STATUS` polls in `0.039 s`): **`mean = 39 us`** (was `60 us`), `no-yield max = 1,144 us` (`22` in `1–10 ms`).
+>       - Window C (`SHOT_ARMED` dry quiet 10 s, `adc mode 2`): **`mean = 35 us`** (was `60 us`), **`no-yield max = 145 us`** (was **`2,270 us`**, **`15.7x` reduction!**), **`0` passes in `1–10 ms`** (was `103`; buckets `<=5/20/100/1k/10k/>10k us: 0/0/284355/3/0/0`).
+>       - Window D (`SHOT_ARMED` dry + 20 fresh `LINK_STATUS` polls in `0.017 s`): **`mean = 37 us`** (was `80 us`), **`no-yield max = 151 us`** (was **`1,180 us`**, **`7.8x` reduction!**), **`0` passes in `1–10 ms`** (was `22`; buckets `0/0/1158/4/0/0`).
+>     - **Panel Ready LED (`P12`, GPIO12 SIO):** `gpio 12` reads `0` in `SHOT_IDLE` -> **`1` in `SHOT_ARMED`** -> `0` after `shot disarm`.
+>     - **Protocol 5 UART1 link (`link`):** `152` good frames, `0` CRC errors, `0` dropped, `921,658` baud; final state `RUNNING`, `fault: none`, `5V_IN 5.178 V fresh`, `beam: off`, `shot: IDLE`, `strobe live: OFF`, `watchdog: off`.
+> - **What is in `1.65` r4:**
+>   1. **r3 F1 closure — sustained-supply supervision in latched `PS_FAULT` & post-settle `PS_POWERING_ON` + carried-hold retirement (`src/power_fsm.c`, owner-authorized surgical exception):**
+>      - `power_fsm_step()` now dispatches `supply_lost()` (`4.90 V` floor, `100 ms` poll, `500 ms` debounce) across EVERY settled latched state: `{PS_PI_BOOTING, PS_RUNNING, PS_BENCH_RUNNING, PS_SHUTTING_DOWN}` PLUS `PS_POWERING_ON` once the 250 ms one-shot rail check succeeds (`s_rail_checked == true`, with `v5_monitor_reset()` immediately upon `s_rail_checked = true`) AND `PS_FAULT` whenever `latched()` is true (`FAULT_PI_BOOT_TIMEOUT` powered debug; unlatched `PS_FAULT` never calls `adc_5vin_read()`).
+>      - Supply loss in latched `PS_FAULT` routes through normal `PS_FORCE_OFF` teardown (cutting `PIN_LATCH_CONTROL = 0`, running `button_discard_pre_stop()`, recording one `TELE_PI_POWER_CUT` if the Pi is still at risk, otherwise none — r4 N3) and returns via `s_force_off_to_fault` to **unlatched `PS_FAULT`**, preserving first-fault-wins `FAULT_PI_BOOT_TIMEOUT` without looping or double-counting on later ack. Supply loss in settled `PS_POWERING_ON` cuts within ~550 ms (`FAULT_SUPPLY_LOST` / `FAULT_SUPPLY_UNREADABLE`) instead of waiting 3.2 s for `PS_BENCH_RUNNING`.
+>      - Carried pre-stop holds retire their 5 s deadline without replaying `PS_FORCE_OFF` (`if (!s_btn_ignore_until_release) s_evt_long_press = true;`), and `power_request_on()` refuses while an unfinished pre-stop gesture is active (`s_btn_ignore_until_release && !(s_btn_stable && s_btn_long_fired)`); genuine new 5 s holds continue to escape everywhere. Verified in `power.r3_f1_latched_fault_and_powering_on_supply_supervision`, `power.forceoff_discards_pre_stop_button`, and `shotlive.wp5_v165_r3_f1_real_adc_latched_fault_and_powering_on`.
+>   2. **r2 F1 closure — latched-rail diagnostic ADC supervision guards, bounded DMA/OFF waits & CLI fairness (`src/adc_engine.c`/`.h`, `src/cli.c`, confirmed in r3 review):**
+>      - Manual `adcmode burst` is refused while `adc_rail_latched()`; latched `adc_capture()` / `adc_capture_triggered()` are capped to `ADC_LATCHED_CAPTURE_MAX_MS = 200 ms` via the exact 16.8 hardware divider with an entry fresh `+5V_IN >= V5_MIN_SUSTAINED` check, bounded capture-DMA/OFF-mode READY waits, and a single triggered `blind_start_us` wall-clock budget; `cli_service()` returns to the superloop between non-busy commands (`if (!busy) return;`); `adc ringtest` reports `STOPPED:` with completed count on abort/fault and `adc5v` checks `ADC_5VIN_FRESH`. Full multi-second captures remain available unlatched (`PS_STANDBY`).
+>   3. **r1 F1 & r2 N1 closure + `WP0.1` `SHOT_ARMED` / `SHOT_SETTLING` fast supply monitor + O(1) cadence cache (`src/adc_engine.c`/`.h`, confirmed in r2/r3 reviews):** gates **both** the 1-word motion-verified rolling path AND the unprimed `shot_busy()` `ADC_5VIN_NOT_SAMPLED` early-return branch on `power_rails_ready()`. For **healthy 4-channel ring-based** reads whenever `!power_rails_ready()` (`PS_STANDBY`, `PS_POWERING_ON`, `PS_PI_BOOTING`, `PS_SHUTTING_DOWN`, `PS_FORCE_OFF`, `PS_FAULT` — regardless of `shot_state()` / `shot_busy()`, closing `PS_STANDBY + SHOT_LOGGING`) OR `shot_state() == SHOT_IDLE`, `adc_5vin_read()` executes the full 524-word post-request ring read; separately, deliberate healthy `ADC_MODE_OFF` executes 256 bounded direct conversions via `adc_read_avg_safe()`, and broken-ring / unavailable-ch1 paths fail closed (`ADC_5VIN_STALLED`, `ADC_5VIN_INVALID`, or `ADC_5VIN_NOT_SAMPLED`). With `power_rails_ready()`, `SHOT_ARMED`/`SHOT_SETTLING` uses the primed 1-word motion-verified path with continuous `active_ring_track_locked()`, 524-word post-gap witness (`s_armed_reprime_words`), and O(1) cadence extrema cache — now verified on Board 5 silicon above (`SHOT_ARMED` max `145–151 us`, `0` passes `>= 1 ms`).
+>   4. **r1 F2 closure — surgical pre-stop button teardown hygiene (`src/power_fsm.c`, confirmed in r2/r3 reviews):** `PS_FORCE_OFF` calls `button_discard_pre_stop()`, clearing queued short/long press events and inhibiting short-press emission (`s_btn_ignore_until_release = s_btn_stable || s_btn_debouncing`) until any held, debouncing, or contact-bouncing pre-stop press completes a debounced release (`BUTTON_DEBOUNCE_MS`); `PS_STANDBY` consumes `take_short_press()` unconditionally alongside `s_req_on`.
+>   5. **Firmware 30 % open-load staircase guard (`STROBE_LIVE_OPEN_LOAD_GATE_MAX = 307`), automatic SIO-only panel Ready LED (`src/panel.c`/`.h`, GPIO12 per A7), `print_shot()` LIVE/DRY label & `V164-N2` `elf_audit.py` clip:** all preserved intact.
+> - **Verified Release `1.65` r4 (currently LIVE in Partition B on Board 5; `1.64` in Partition A fallback):**
+>   `Dec  4 2026 09:03:20` (`SOURCE_DATE_EPOCH=1796375000`);
+>   BIN `286,612 B` (`108 B` under `286,720 B` soft target / `8,300 B` under `1.23`'s `294,912 B` / `32,876 B` under `1.64`'s `319,488 B`) SHA-256 `CF94623E0F4BF3C9AF7C538CAD51B864DA8CDC981544E6DD51F05126F7A8465C`;
+>   UF2 `573,440 B` SHA-256 `481C5B6A90554FB57368DB00F06E65BF10C837ED952FA154FCB3C4158698FCA0`;
+>   ELF `1,868,516 B` SHA-256 `6D84DC91BC680633A07A4252CD271E5E6D7D1923BAD037B07A2BA712216D8603`
+>   (all 3 byte-exact across 73 vs 121 char paths; `text 292,752 / data 0 / bss 475,900 / dec 768,652`;
+>   free main RAM above `.heap` `14,108 B` = `13.78 KiB >= 12 KiB`;
+>   stack bound `2,772 B / 4,096 B`, `1,324 B` margin across `877` operational functions;
+>   `549/549` x64 & Win32 Release `/W4 /WX`; `349/349` verified mutations (`clean_ok=True`);
+>   `45/45` `test_scope.py` (`0` skips); `139/139` Windows `pitrac-link` (`6` POSIX skips, `0` warnings);
+>   `elf_audit.py` `10/10` self-test + ELF PASS; `lut_from_controller.py --check` exit `0`; `check_doc_links.py` `0` problems).
+>   [r4 PASS report](captures/review_2026-12-03_v1.65/INDEPENDENT_REVIEW_v1.65_r4.md),
+>   [review brief](captures/review_2026-12-03_v1.65/REVIEW_BRIEF_v1.65.md),
+>   [acceptance contract](captures/review_2026-12-03_v1.65/ACCEPTANCE.md),
+>   [r1 FAIL report](captures/review_2026-12-03_v1.65/INDEPENDENT_REVIEW_v1.65.md),
+>   [r2 FAIL report](captures/review_2026-12-03_v1.65/INDEPENDENT_REVIEW_v1.65_r2.md),
+>   [r3 FAIL report](captures/review_2026-12-03_v1.65/INDEPENDENT_REVIEW_v1.65_r3.md).
+
+> ### 2026-12-03 — Image 1.64 LIVE ON BOARD 5 (Zero-unplug Pi OTA `1.23 -> 1.64`, Partition A bought, dry checks PASS; live detected-shot bench checks next)
+>
+> **Board 5 live state (UID `6093584a7790419d`, `pitrac2` over Tailscale `100.108.88.114`):**
+> - **Installed over Pi OTA (`1.23 -> 1.64`) with zero physical unplugging (`POST /api/v2/board/ota/preflight` -> `apply` -> `reconcile`):**
+>   Partition A (`0x002000`, `1.64` `Dec  3 2026 12:40:30`) **`TRIAL_BOUGHT_OK`**, `partner B = 1.23` (bought fallback), new OTA staging capacity **`319,488 B` (`312 KiB`)**, `LINK_HIST` deltas `boots +1, shutdown_requests +1, shutdown_clean +1, power_cuts 0, faults 0` (retained RAM mirror intact, `boots = 15`, `8/8` clean shutdowns), saved `5V_IN` scale `1.0687` (`5.171 V fresh`) and `beam` `104,166 Hz / phase 1320 ticks` preserved.
+> - **Pi `pitrac-boardd` upgraded to Protocol 5 (`ad691db`):** reports `protocol = 5`, `fw_version_str = "1.64"`, `detected_dry_pass_arm = true`, `live_strobe_attestation = true`, `binary_shot_report = true`.
+> - **Post-OTA Batch 1 remote dry + guarded live `1.64` bench checks (2026-12-03, over Tailscale) — ALL SAFETY & LIVE GATES PASS, 1 `WP0.1` LATENCY FINDING LOGGED:**
+>   - `adc ringtest 100` (real silicon check of `-O2` `adc_engine.c` + 4-sample `adc_ring_nb_copy()`): **`200/200` covered, `0` snapshot failures**, first sample `<= +2 us`, 100 written `<= +197 us`, widest bracket `17 cycles (<= 40)`, residual `-8..+8 cycles`.
+>   - **`WP0.1` superloop latency (`BOARD5_BENCH` Step 3, 4 windows, `beam on 2%`) — IMPORTANT REAL-SILICON FINDING FOR `1.65`:**
+>     - Window A (idle 10 s): `mean = 45 us`, `no-yield max = 1,167 us` (`103` passes in `1-10 ms` bucket = 10 Hz `adc_5vin_read()`).
+>     - Window B (idle + 20 status polls in `0.07 s`): `mean = 60 us`, `no-yield max = 1,157 us` (`22` passes in `1-10 ms`).
+>     - Window C (`shot arm` dry quiet 10 s, `adc mode 2`): `mean = 60 us`, **`no-yield max = 2,270 us`** (`103` passes in `1-10 ms`; `5V_IN` fresh `5.174 V`).
+>     - Window D (`shot arm` dry + 20 status polls in `0.07 s`): `mean = 80 us`, `no-yield max = 1,180 us` (`22` passes in `1-10 ms`).
+>     - *Root cause:* `shot_busy()` is `false` while `SHOT_ARMED` (only `true` after ball detection), so `power_fsm.c:132` still executes blocking `524`-word `adc_5vin_read()` every `100 ms` (`~1.1-2.27 ms`) while waiting for a ball, and baseline superloop is `45-60 us` vs `< 20 us` D1 target. Log for `1.65` (extend fast non-blocking `adc_5vin_read()` to `SHOT_ARMED` and profile the `45 us` baseline).
+>   - **`WP0.3` quiet-room optical trigger soak (60 s total, stationary scene):** 30 s @ `2%` (`ch5 = 12`, `0.0097 V`) -> **`0` passes / `0` FIFO words**; 30 s @ `25%` (`ch5 = 1044`, `0.8413 V`) -> **`0` passes / `0` FIFO words**.
+>   - **Protocol 5 link (`link`):** `444` good frames, `0` CRC errors, `0` dropped frames, `921,658` baud.
+>   - **Step 5b live/dry negative safety controls:** `strobe live on confirm` refused while beam ON; once live ARMED (beam OFF), `cam shot 200` REFUSED, `beam on` REFUSED, plain dry `shot arm` REFUSED, `shot arm live` at unproven gate (0 or +0.68% unproven step) REFUSED.
+>   - **Live `6c` staircase (`0% -> 42%`, `20 us`) + `strobe cal 9` + `shot arm live`:** smooth monotonic current (`21% 0.078 A` -> `30% 2.868 A` -> `36% 5.690 A` -> `42% 8.653 A`); **`strobe cal 9` solved level `437` (`42.68%`), confirmation mean `9.001 A` plateau / `9.048 A` peak (`0.180 mC`, `within limits`, `brackets 17/17`, `residual -1`)**; `shot arm live` cleanly transitioned to `SETTLING (LIVE, 50 ms HPF_TRACK)` (`adc mode 2`, `5V_IN 5.171 V fresh`, auto-enabling beam) and `shot disarm` returned cleanly to `IDLE` with beam auto-disabled.
+>   - **Live `9.0 A` single pulses & multi-pulse bursts (level `437`, `42.68%`):**
+>     - Single pulses: `9 us` (`8.978 A` / `8.990 A` peak, `0.072 mC`), `15 us` (`8.988 A` / `9.037 A`), `20 us` (`9.002 A` / `9.033 A`, `0.180 mC`), `30 us` (`9.010 A` / `9.068 A`, `0.270 mC`) — all `within limits`.
+>     - **`strobe burst 9 2000 8`** (`8 x 9 us`, `14.1 ms`): `min 8.977 A, max 8.982 A`, **`+0.0%` droop**, `7,239` ADC0 samples, `brackets 17/17`, `residual +0`, `0.647 mC`, `within limits`.
+>     - **`strobe burst 15 1500 5`** (`5 x 15 us`, `6.1 ms`): `min 8.991 A, max 8.995 A`, **`+0.0%` droop**, `3,242` ADC0 samples, `brackets 17/17`, `residual +5`, `0.665 mC`, `within limits`.
+>   - **Stationary-ball dual-Mira220 optical energy sweep (`0.100-0.573 mC`, equiv. `11.1-63.7 us @ 9 A` at default `1x` gain, `YOLO26` `0.95-0.96` on every point, `0` body sat px):**
+>     - Dark ambient NIR (`0 mC`): CAM0 `14.0 DN`, CAM1 `14.5 DN` (`0` glare).
+>     - `0.100 mC` (`7.16 A x 15 us`, equiv `9 A x 11.1 us`): CAM0 `28.2 DN` (`SNR 17.3`, `lap 5.6`), CAM1 `28.8 DN` (`SNR 7.4`, `lap 7.5`), `YOLO 0.96/0.95`.
+>     - `0.214 mC` (`7.18 A x 30 us`, equiv `9 A x 23.8 us`): CAM0 `42.1 DN` (`SNR 20.8`, `lap 10.2`), CAM1 `42.7 DN` (`SNR 8.2`, `lap 7.9`), `YOLO 0.96/0.96`.
+>     - `0.358 mC` (`7.20 A x 50 us`, equiv `9 A x 39.8 us`): CAM0 `59.8 DN` (`SNR 23.4`, `lap 18.8`), CAM1 `60.1 DN` (`SNR 8.3`, `lap 13.5`), `YOLO 0.96/0.96`.
+>     - `0.573 mC` (`7.20 A x 80 us`, equiv `9 A x 63.7 us`): CAM0 **`85.9 DN`** (`p90 105`, `SNR 24.8`, `lap 30.8`, `g2 913`), CAM1 **`85.8 DN`** (`p90 105`, `SNR 8.2`, `lap 26.9`, `g2 933`), `YOLO 0.96/0.96` — crisp 3D dimples across full ball on both cameras; linear response `~127 DN/mC` at `1x` gain -> **`~4x-6x` Mira220 analog gain** will put motion-frozen `9 A x 9-15 us` shot pulses right in the `80-110 DN` dimple sweet spot (`P8`).
+>   - **Pi stack updated & running on `pitrac2`:** rebuilt ARM64 `pitrac_lm` (`7,023,248 B`, SHA-256 `37710c6f...`, clean-room `worker_thread` + `v4_board_client.cpp` `FetchRetainedReport`) installed & active alongside Protocol 5 `pitrac-boardd` (`8/8` Pi-native tests PASS); all 4 services `active`, `strobe live: OFF`, `GPIO27 = 0`, `STROBE_PULSE = 0`, `fault: none`.
+> - **Minor cosmetic / polish notes:** `id` printout in `1.64` still lists `WP5 live` on the `pending:` line (cosmetic string in `cli.c`); `v2_board_manager.py` `supervised-cal` timeout (`< 15 s`) timed out HTTP on `strobe cal 9` even though MCU finished cleanly; `pitrac-boardd` secondary `systemctl poweroff` lacked polkit auth while Board 5 hardware `RPI5_SHUTDOWN` cleanly powered off the Pi.
+> - **Next:** Batch 2 (`lm_main.cpp` M4/M5 shot-session loop `P6`/`P10` on `feature/pitrac-rpi5-integration`) + future `1.65` `WP0.1` armed-loop latency fix; at the bench: physical ball-pass dry-then-live `1.64` shot checks (`BOARD5_BENCH_v1.63.md`) and `P4` ChArUco capture.
+>
+> **Verified Release 1.64 (currently running in Partition A on Board 5):**
+> `Dec  3 2026 12:40:30` (`SOURCE_DATE_EPOCH=1796301630`);
+> BIN `283,420 B` SHA-256 `6811C97ACB6AC34064E4254191A04D380224FBD6AB5A31BB20D8277E989461CC`;
+> UF2 `567,296 B` SHA-256 `FB3C301C116C153DFA5BC565E629DABC4218D1E290FFDD50EE763381223727FB`;
+> ELF `1,856,716 B` SHA-256 `AD9F44520AF121DF5CFD1927C4B2F7D7C3AAEB380368B83428FC2E36CBC9800E`
+> (all 3 byte-exact across 73 vs 101 char paths; `text 289,560 / data 0 / bss 475,864 / dec 765,424`;
+> stack bound `2,772 B / 4,096 B`, `1,324 B` margin across `870` operational functions;
+> `536/536` x64 & Win32; `306/306` verified mutations; `45/45` `scope.py`; `139/139` Windows
+> `pitrac-link`, 6 POSIX skips; `elf_audit.py` 9/9 self-test + ELF PASS).
+> [PASS report](captures/review_2026-12-03_v1.64/INDEPENDENT_REVIEW_v1.64.md),
+> [review brief](captures/review_2026-12-03_v1.64/REVIEW_BRIEF_v1.64.md),
+> [acceptance contract](captures/review_2026-12-03_v1.64/ACCEPTANCE.md).
+
+> ### 2026-12-03 — Image 1.63 PASSED independent offline confirm review (Checkpoint 3: `WP5` live detected shot; 0 blocking, `V163-N1` reporting-only); NOT flashed
+>
+> Branch `feature/fw-shot-path` off committed `HEAD` `0e39ec0` (Checkpoint 2 PASS `1.46`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. **Independent offline confirm review returned
+> PASS for controlled Board 5 prototype bring-up (0 blocking, 1 non-blocking reporting-label
+> note `V163-N1`; [PASS report](captures/review_2026-12-02_v1.63/INDEPENDENT_REVIEW_v1.63.md)).
+> Never load rejected `1.24`–`1.28`, `1.30`–`1.45`, or `1.47`–`1.62`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B** until reflashed. `src/detect.pio`,
+> `src/power_fsm.c`, and `src/beam.c` are unchanged vs both `HEAD` and `main`; electrical,
+> optical, and on-board latency validation remain separate bench gates.
+>
+> **Verified Release 1.63 (reflash first before any 1.63 bench check):**
+> `Dec  3 2026 03:31:55` (`SOURCE_DATE_EPOCH=1796268715`);
+> BIN `345,460 B` SHA-256 `3E09794ECC9D910170C70C5975ED05163A887537D5B3AD670F8F35146855D50A`;
+> UF2 `691,200 B` SHA-256 `6CDE8FEC23DBCCAD34C137EC9616FA656F5FBC5439B4173BBCCBC606CA6D72F4`;
+> ELF `2,626,272 B` SHA-256 `4133697EBB57E99F9CEB2245B32123E20B50277216E109DD56F666E9336A9A97`
+> (all 3 byte-exact; `text 351,600 / data 0 / bss 451,324 / dec 802,924`; stack bound independently
+> cross-checked at `2,644 B / 4,096 B`, `1,452 B` margin across `761` operational functions;
+> `536/536` x64 & Win32; `303/303` verified mutations; `45/45` `scope.py`; `139/139` Windows
+> `pitrac-link`).
+> [PASS report](captures/review_2026-12-02_v1.63/INDEPENDENT_REVIEW_v1.63.md),
+> [review brief](captures/review_2026-12-02_v1.63/REVIEW_BRIEF_v1.63.md),
+> [acceptance contract](captures/review_2026-12-02_v1.63/ACCEPTANCE.md).
+>
+> **Next (in order):**
+> 1. **Review & commit** Checkpoint 3 (`1.63` PASS) on `feature/fw-shot-path`.
+> 2. **Sync `1.63` live Protocol 5 updates (`pitrac_link.py` `SHOT_PEAK_UNWATCHED` + `shot arm live`) into `feature/pitrac-rpi5-integration`** (`pitrac-boardd` + `CAPABILITY_MATRIX.md`).
+> 3. **Board 5 bench acceptance on `1.63`** (reflash first via Pi TBYB from `build_v1.63/pitrac.bin` + updated `pi/pitrac_link.py`): **Stage 1 DRY (`J3` unplugged)** (`§8.11`, `WP0.1` superloop latency deciding D1, `WP0.3` comparator chatter, dry `7d` + `7c.2` skew), then **Stage 2 LIVE `WP5` (`J3` connected, full 6c staircase + FLIR/scope discipline)** — [`captures/BOARD5_BENCH_v1.63.md`](captures/BOARD5_BENCH_v1.63.md).
+> 4. **Close Stage 1 V1 Parity (`BURNDOWN.md` P3–P12):** camera focus & RAW12 ChArUco calibration, "Ready for hit" tee-ball gate, `WP4` `l_eff_fwhm`/`x_ref` calibration, spin validation, 50-shot auto-rearm, and simulator delivery.
+
+> ### (NOT PASSED — superseded by 1.63) 2026-12-03 — Image 1.62 (Checkpoint 3 Round 16: `V162-F1`, `V162-F2`, `V162-N1`–`N2`; NOT flashed)
+>
+> Branch `feature/fw-shot-path` off committed `HEAD` `0e39ec0` (Checkpoint 2 PASS `1.46`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. Closes both blocking findings (`V161-F1`, `V161-F2`) and `V161-N1` from **NOT PASSED `1.61`** ([1.61 report](captures/review_2026-12-02_v1.61/INDEPENDENT_REVIEW_v1.61.md)) and prior **NOT PASSED `1.47`–`1.60`**. **Safety-critical live-strobe candidate (`STROBE_LIVE_SPAN_MAX_US = 150000u` under owner decision D3, `STROBE_LIVE_WATCH_MAX_US = 30000u`, `STROBE_LIVE_BURST_MAX_US = 32000u`, `STROBE_LIVE_BURST_HARD_STOP_US = 31500u`, unconditionally $O(N)$-bounded single-pass integer `strobe_live_measure_window()` + exact $O(N + 128)$ 2-pass 6-bit radix `median_code()` + exact integer mean/baseline sums + contiguous 11-instruction 4-sample 32-bit `adc_ring_nb_copy()` proving `<= 3,464 us` complete unconditional Cortex-M33 @ 150 MHz upper bound across ALL accepted `STROBE_VERDICT_OK` waveforms including 3×100-sample strictly descending plateaus + 3,696 isolated `11.0 A` spikes strictly inside both bin 4's `3,839 us` and canonical 9 µs putter's `5,031 us` Phase B launch budgets, `shot_busy()`-confined 1-word live-motion fast path (`<= 16 us` timeout) in `adc_5vin_read()` preserving full 524-word post-request reads for all `!shot_busy()` / `PS_STANDBY` 5.05 V latch admissions and keeping `src/power_fsm.c` unchanged, unified `ADC_SUPPLY_NEEDS_CONFIRM` parked-confirmation entry in `gated_live_analyse()`, synchronous `strobe_safe_off()` BEFORE any acknowledgement in `cmd_off()`/`cmd_forceoff()`, deferred USB `[pi]` echo with suppressed-count reporting & `stdio_flush()` in `src/pi_link.c` + non-blocking busy Pi power-rule refusal in `src/cli.c` while `shot_busy()`, 3-state `adc_ring_supply_health()`, bounded `READY`/FIFO-drain + bounded single-conversion baseline `adc_read_single_bounded()` across all ADC entry paths, uniform 8-word RP2350 DMA in-flight guard plus post-sum closing-bracket wrap/`FCS` check in `adc_5vin_read()`, atomic discard-and-redirect in `adc_ring_release_frozen_burst()`, zero `adc_ring_cancel_burst_stop()` in `src/strobe.c`, single-bracket atomic `adc_ring_convert_and_begin_nb_stop()`, exact held-vs-current `s_frozen_burst_gen` matching in `adc_ring_retarget_burst_stop()`, and zero-gap `mov pins, pins` `src/strobe_tail.pio`). Do NOT flash `1.62` until independent offline review returns PASS. Never load rejected `1.24`–`1.28`, `1.30`–`1.45`, or `1.47`–`1.61`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B** (`1.46` remains the passed DRY-ONLY baseline). `src/detect.pio`, `src/power_fsm.c`, and `src/beam.c` are unchanged vs both `HEAD` and `main`; zero hardware acceptance yet.
+>
+> **Candidate Release 1.62 (DO NOT FLASH BEFORE PASS):**
+> `Dec  3 2026 02:26:53` (`SOURCE_DATE_EPOCH=1796264813`);
+> BIN `345,372 B` SHA-256 `E4AEEEA4B4895A4D93DC5FF5E9962EA58E86783C6298E4BFE67BEC5D4F7F6CF2`;
+> UF2 `691,200 B` SHA-256 `C0889815AF0C49BDCC10133205C6D81FFC763AE4D1A5EE103B3E4CEABCE8A515`;
+> ELF `2,625,028 B` SHA-256 `1D26D87486273C1EFAEB0536488ADD49004A859F0665C31276D500C0E9CFC65C`
+> (all 3 byte-exact; `text 351,512 / data 0 / bss 451,324 / dec 802,836`; stack bound `2,644 B / 4,096 B`, `1,452 B` margin; `<= 3,464 us` complete unconditional worst-case upper bound incl. 3×100-sample descending plateaus + 3,696 isolated 11 A spikes vs `3,839 us` bin 4 / `5,031 us` putter; 536/536 x64 & Win32; 300/300 unique consecutive mutations).
+> [Review brief](captures/review_2026-12-02_v1.62/REVIEW_BRIEF_v1.62.md),
+> [acceptance contract](captures/review_2026-12-02_v1.62/ACCEPTANCE.md).
+>
+> **Next (in order):**
+> 1. **Run mandatory independent offline review on `1.62`** (`v1.46_to_v1.62.patch` + `v1.23_to_v1.62.patch`, `reproduce_image.ps1 -Epoch 1796264813 -VerifyOnly`, `stack_bound_v162.py --self-test`, `mutate_v162.py`). Keep submitted code frozen during review.
+> 2. **Board 5 dry bench acceptance on `1.46`** (or `1.62` once PASSED): `§8.11`, `WP0.1` superloop latency (D1), `WP0.3` comparator chatter, and dry `7d` timing check — [`captures/BOARD5_DRY_BENCH_v1.46.md`](captures/BOARD5_DRY_BENCH_v1.46.md).
+> 3. **Board 1 live `WP5` bench acceptance** (only after `1.62+` independent offline review returns PASS, under full 6c staircase & FLIR/scope discipline).
+> 4. **M4 Pi integration on `feature/pitrac-rpi5-integration`** — sync Protocol 5 (`1.62` `pitrac_link.py`, `LINK_SHOT_REPORT` live `peak_ma` / `SHOT_PEAK_UNWATCHED`).
+
+> ### (NOT PASSED — superseded by 1.62) 2026-12-03 — Image 1.61 (Checkpoint 3 Round 15: `V161-F1`, `V161-F2`, `V161-N1`; NOT flashed)
+>
+> Branch `feature/fw-shot-path` off committed `HEAD` `0e39ec0` (Checkpoint 2 PASS `1.46`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. Closes both blocking findings (`V160-F1`, `V160-F2`) and both notes (`V160-N1`, `V160-N2`) from **NOT PASSED `1.60`** ([1.60 report](captures/review_2026-12-02_v1.60/INDEPENDENT_REVIEW_v1.60.md)) and prior **NOT PASSED `1.47`–`1.59`**. **Safety-critical live-strobe candidate (`STROBE_LIVE_SPAN_MAX_US = 150000u` under owner decision D3, `STROBE_LIVE_WATCH_MAX_US = 30000u`, `STROBE_LIVE_BURST_MAX_US = 32000u`, `STROBE_LIVE_BURST_HARD_STOP_US = 31500u`, unconditionally worst-case-bounded uniform single-pass integer `strobe_live_measure_window()` + contiguous 11-instruction 4-sample 32-bit `adc_ring_nb_copy()` proving `<= 3,429 us` unconditional Cortex-M33 @ 150 MHz upper bound across ALL accepted `STROBE_VERDICT_OK` waveforms including adversarial `3,771` isolated `11.0 A` spikes inside both bin 4's `3,839 us` and canonical 9 µs putter's `5,031 us` Phase B launch budgets, zero-spin primed-fresh fast path in `adc_5vin_read()` eliminating the `1,048 us` 100 ms supply-check spin across the `30 us` Phase B launch window while keeping `src/power_fsm.c` unchanged, unified `ADC_SUPPLY_NEEDS_CONFIRM` parked-confirmation entry in `gated_live_analyse()`, synchronous `strobe_safe_off()` BEFORE any acknowledgement in `cmd_off()`/`cmd_forceoff()`, deferred USB `[pi]` echo with suppressed-count reporting & `stdio_flush()` in `src/pi_link.c` + non-blocking busy Pi power-rule refusal in `src/cli.c` while `shot_busy()`, 3-state `adc_ring_supply_health()`, bounded `READY`/FIFO-drain + bounded single-conversion baseline `adc_read_single_bounded()` across all ADC entry paths, uniform 8-word RP2350 DMA in-flight guard plus post-sum closing-bracket wrap/`FCS` check in `adc_5vin_read()`, atomic discard-and-redirect in `adc_ring_release_frozen_burst()`, zero `adc_ring_cancel_burst_stop()` in `src/strobe.c`, single-bracket atomic `adc_ring_convert_and_begin_nb_stop()`, exact held-vs-current `s_frozen_burst_gen` matching in `adc_ring_retarget_burst_stop()`, and zero-gap `mov pins, pins` `src/strobe_tail.pio`). Do NOT flash `1.61` until independent offline review returns PASS. Never load rejected `1.24`–`1.28`, `1.30`–`1.45`, or `1.47`–`1.60`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B** (`1.46` remains the passed DRY-ONLY baseline). `src/detect.pio`, `src/power_fsm.c`, and `src/beam.c` are unchanged vs both `HEAD` and `main`; zero hardware acceptance yet.
+>
+> **Candidate Release 1.61 (DO NOT FLASH BEFORE PASS):**
+> `Dec  3 2026 01:35:49` (`SOURCE_DATE_EPOCH=1796261749`);
+> BIN `345,052 B` SHA-256 `088625D7F7360F8D9E157AB04FB1523AB4D13E1C3A85583ACCFE0D6E5AE2F141`;
+> UF2 `690,176 B` SHA-256 `96386D66F0A1B4177A3936D7276D12BE1F0B6CE00D293FA40BBBE70411898C64`;
+> ELF `2,621,920 B` SHA-256 `7AC824D3EFAD5B49BAFE4998FA73551A46BB0F9234497F675432ACAF96BE0734`
+> (all 3 byte-exact; `text 351,192 / data 0 / bss 451,516 / dec 802,708`; stack bound `2,644 B / 4,096 B`, `1,452 B` margin; `<= 3,429 us` unconditional worst-case upper bound incl. 3,771 isolated 11 A spikes vs `3,839 us` bin 4 / `5,031 us` putter; 534/534 x64 & Win32; 297/297 unique consecutive mutations).
+> [Review brief](captures/review_2026-12-02_v1.61/REVIEW_BRIEF_v1.61.md),
+> [acceptance contract](captures/review_2026-12-02_v1.61/ACCEPTANCE.md).
+>
+> **Next (in order):**
+> 1. **Run mandatory independent offline review on `1.61`** (`v1.46_to_v1.61.patch` + `v1.23_to_v1.61.patch`, `reproduce_image.ps1 -Epoch 1796261749 -VerifyOnly`, `stack_bound_v161.py --self-test`, `mutate_v161.py`). Keep submitted code frozen during review.
+> 2. **Board 5 dry bench acceptance on `1.46`** (or `1.61` once PASSED): `§8.11`, `WP0.1` superloop latency (D1), `WP0.3` comparator chatter, and dry `7d` timing check — [`captures/BOARD5_DRY_BENCH_v1.46.md`](captures/BOARD5_DRY_BENCH_v1.46.md).
+> 3. **Board 1 live `WP5` bench acceptance** (only after `1.61+` independent offline review returns PASS, under full 6c staircase & FLIR/scope discipline).
+> 4. **M4 Pi integration on `feature/pitrac-rpi5-integration`** — sync Protocol 5 (`1.61` `pitrac_link.py`, `LINK_SHOT_REPORT` live `peak_ma` / `SHOT_PEAK_UNWATCHED`).
+
+> ### (NOT PASSED — superseded by 1.61) 2026-12-03 — Image 1.60 (Checkpoint 3 Round 14: `V160-F1`, `V160-F2`, `V160-N1`–`N2`; NOT flashed)
+>
+> Branch `feature/fw-shot-path` off committed `HEAD` `0e39ec0` (Checkpoint 2 PASS `1.46`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. Closes the sole remaining blocking finding (`V159-F1`) and single note (`V159-N1`) from **NOT PASSED `1.59`** ([1.59 report](captures/review_2026-12-02_v1.59/INDEPENDENT_REVIEW_v1.59.md)) and prior **NOT PASSED `1.47`–`1.58`**. **Safety-critical live-strobe candidate (`STROBE_LIVE_SPAN_MAX_US = 150000u` under owner decision D3, `STROBE_LIVE_WATCH_MAX_US = 30000u`, `STROBE_LIVE_BURST_MAX_US = 32000u`, `STROBE_LIVE_BURST_HARD_STOP_US = 31500u`, fast bit-exact single-pass 7-instruction integer `strobe_live_measure_window()` + contiguous 11-instruction 4-sample 32-bit `adc_ring_nb_copy()` with conservative Cortex-M33 @ 150 MHz upper bound `<= 2,283 us` inside both bin 4's `3,839 us` and putter's `5,031 us` Phase B launch budgets, unified `ADC_SUPPLY_NEEDS_CONFIRM` parked-confirmation entry in `gated_live_analyse()`, synchronous `strobe_safe_off()` BEFORE any acknowledgement in `cmd_off()`/`cmd_forceoff()`, deferred USB `[pi]` echo with suppressed-count reporting & `stdio_flush()` in `src/pi_link.c` + non-blocking busy Pi power-rule refusal in `src/cli.c` while `shot_busy()`, 3-state `adc_ring_supply_health()`, bounded `READY`/FIFO-drain + bounded single-conversion baseline `adc_read_single_bounded()` across all ADC entry paths, uniform 8-word RP2350 DMA in-flight guard plus post-sum closing-bracket wrap/`FCS` check in `adc_5vin_read()`, atomic discard-and-redirect in `adc_ring_release_frozen_burst()`, zero `adc_ring_cancel_burst_stop()` in `src/strobe.c`, single-bracket atomic `adc_ring_convert_and_begin_nb_stop()`, exact held-vs-current `s_frozen_burst_gen` matching in `adc_ring_retarget_burst_stop()`, and zero-gap `mov pins, pins` `src/strobe_tail.pio`). Do NOT flash `1.60` until independent offline review returns PASS. Never load rejected `1.24`–`1.28`, `1.30`–`1.45`, or `1.47`–`1.59`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B** (`1.46` remains the passed DRY-ONLY baseline). `src/detect.pio`, `src/power_fsm.c`, and `src/beam.c` are unchanged vs both `HEAD` and `main`; zero hardware acceptance yet.
+>
+> **Candidate Release 1.60 (DO NOT FLASH BEFORE PASS):**
+> `Dec  3 2026 00:04:48` (`SOURCE_DATE_EPOCH=1796256288`);
+> BIN `345,124 B` SHA-256 `C8026F67D6D2C9CA6902D1883B30250B1EC6F82BB0F967F6E0548AC3E12F2DB3`;
+> UF2 `690,688 B` SHA-256 `5234D4AAD22309E6EA95C3DF3FB43EABD4CA12E145C67E8652C0E4287B532F0F`;
+> ELF `2,622,424 B` SHA-256 `3A21074523A4A355903C86410E25E6A39A9D8F5509E8E56BD53C1C5AB49A1AA6`
+> (all 3 byte-exact; `text 351,264 / data 0 / bss 451,516 / dec 802,780`; stack bound `2,644 B / 4,096 B`, `1,452 B` margin; `<= 2,283 us` conservative copy+judgement upper bound vs `3,839 us` bin 4 / `5,031 us` putter; 533/533 x64 & Win32; 295/295 mutations).
+> [Review brief](captures/review_2026-12-02_v1.60/REVIEW_BRIEF_v1.60.md),
+> [acceptance contract](captures/review_2026-12-02_v1.60/ACCEPTANCE.md).
+>
+> **Next (in order):**
+> 1. **Run mandatory independent offline review on `1.60`** (`v1.46_to_v1.60.patch` + `v1.23_to_v1.60.patch`, `reproduce_image.ps1 -Epoch 1796256288 -VerifyOnly`, `stack_bound_v160.py --self-test`, `mutate_v160.py`). Keep submitted code frozen during review.
+> 2. **Board 5 dry bench acceptance on `1.46`** (or `1.60` once PASSED): `§8.11`, `WP0.1` superloop latency (D1), `WP0.3` comparator chatter, and dry `7d` timing check — [`captures/BOARD5_DRY_BENCH_v1.46.md`](captures/BOARD5_DRY_BENCH_v1.46.md).
+> 3. **Board 1 live `WP5` bench acceptance** (only after `1.60+` independent offline review returns PASS, under full 6c staircase & FLIR/scope discipline).
+> 4. **M4 Pi integration on `feature/pitrac-rpi5-integration`** — sync Protocol 5 (`1.60` `pitrac_link.py`, `LINK_SHOT_REPORT` live `peak_ma` / `SHOT_PEAK_UNWATCHED`).
+
+> ### (NOT PASSED — superseded by 1.60) 2026-12-02 — Image 1.59 (Checkpoint 3 Round 13: `V159-F1`, `V159-N1`; NOT flashed)
+>
+> Branch `feature/fw-shot-path` off committed `HEAD` `0e39ec0` (Checkpoint 2 PASS `1.46`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. Closes all three blocking findings (`V158-F1`–`F3`) and `V158-N1` from **NOT PASSED `1.58`** ([1.58 report](captures/review_2026-12-02_v1.58/INDEPENDENT_REVIEW_v1.58.md)) and prior **NOT PASSED `1.47`–`1.57`**. **Safety-critical live-strobe candidate (`STROBE_LIVE_SPAN_MAX_US = 150000u` under owner decision D3, `STROBE_LIVE_WATCH_MAX_US = 30000u`, `STROBE_LIVE_BURST_MAX_US = 32000u`, `STROBE_LIVE_BURST_HARD_STOP_US = 31500u`, synchronous `strobe_safe_off()` BEFORE any acknowledgement in `cmd_off()`/`cmd_forceoff()`, deferred USB `[pi]` echo with suppressed-count reporting & `stdio_flush()` in `src/pi_link.c` + non-blocking busy Pi power-rule refusal in `src/cli.c` while `shot_busy()`, 3-state `adc_ring_supply_health()` keeping Phase B parked in `TAIL_WAIT` after `> 3,000 us` waveform processing so a healthy moving writer confirms cleanly while strictly requiring `ADC_SUPPLY_HEALTHY` before enabling SM0, bounded `READY`/FIFO-drain + bounded single-conversion baseline `adc_read_single_bounded()` across `adc_restart_idle_handoff_ring()`, `adc_ring_nb_stop_poll()`, `adc_engine_set_mode()`, `adc_capture()`, and `adc_capture_triggered()`, uniform 8-word RP2350 DMA in-flight guard plus post-sum closing-bracket wrap/`FCS` check in `adc_5vin_read()`, atomic discard-and-redirect in `adc_ring_release_frozen_burst()`, zero `adc_ring_cancel_burst_stop()` in `src/strobe.c`, single-bracket atomic `adc_ring_convert_and_begin_nb_stop()`, exact held-vs-current `s_frozen_burst_gen` matching in `adc_ring_retarget_burst_stop()`, and zero-gap `mov pins, pins` `src/strobe_tail.pio`). Do NOT flash `1.59` until independent offline review returns PASS. Never load rejected `1.24`–`1.28`, `1.30`–`1.45`, or `1.47`–`1.58`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B** (`1.46` remains the passed DRY-ONLY baseline). `src/detect.pio`, `src/power_fsm.c`, and `src/beam.c` are unchanged vs both `HEAD` and `main`; zero hardware acceptance yet.
+>
+> **Candidate Release 1.59 (DO NOT FLASH BEFORE PASS):**
+> `Dec  2 2026 23:21:21` (`SOURCE_DATE_EPOCH=1796253681`);
+> BIN `344,300 B` SHA-256 `6DC9D39C0D366017DE1A2081F1C372E831A3E8AA1A93E34170E44825665F7724`;
+> UF2 `688,640 B` SHA-256 `7AEF2983C7A5B2543E72F1377804E4E05C05AA16AC45CE8250E63B50DFDC099D`;
+> ELF `2,617,872 B` SHA-256 `DC11125004C0ADC9E03D98D4D8B4F8E50624F4D47F71557039D1A48BF06A01A3`
+> (all 3 byte-exact; `text 350,440 / data 0 / bss 451,516 / dec 801,956`; stack bound `2,644 B / 4,096 B`, `1,452 B` margin; 530/530 x64 & Win32; 289/289 mutations).
+> [Review brief](captures/review_2026-12-02_v1.59/REVIEW_BRIEF_v1.59.md),
+> [acceptance contract](captures/review_2026-12-02_v1.59/ACCEPTANCE.md).
+>
+> **Next (in order):**
+> 1. **Run mandatory independent offline review on `1.59`** (`v1.46_to_v1.59.patch` + `v1.23_to_v1.59.patch`, `reproduce_image.ps1 -Epoch 1796253681 -VerifyOnly`, `stack_bound_v159.py --self-test`, `mutate_v159.py`). Keep submitted code frozen during review.
+> 2. **Board 5 dry bench acceptance on `1.46`** (or `1.59` once PASSED): `§8.11`, `WP0.1` superloop latency (D1), `WP0.3` comparator chatter, and dry `7d` timing check — [`captures/BOARD5_DRY_BENCH_v1.46.md`](captures/BOARD5_DRY_BENCH_v1.46.md).
+> 3. **Board 1 live `WP5` bench acceptance** (only after `1.59+` independent offline review returns PASS, under full 6c staircase & FLIR/scope discipline).
+> 4. **M4 Pi integration on `feature/pitrac-rpi5-integration`** — sync Protocol 5 (`1.59` `pitrac_link.py`, `LINK_SHOT_REPORT` live `peak_ma` / `SHOT_PEAK_UNWATCHED`).
+
+> ### (NOT PASSED — superseded by 1.59) 2026-12-02 — Image 1.58 (Checkpoint 3 Round 12: `V158-F1`–`F3`, `V158-N1`; NOT flashed)
+>
+> Branch `feature/fw-shot-path` off committed `HEAD` `0e39ec0` (Checkpoint 2 PASS `1.46`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. Closes the sole code blocker `V157-F1` plus both non-blocking notes (`V157-N1`–`N2`) from **NOT PASSED `1.57`** ([1.57 report](captures/review_2026-12-02_v1.57/INDEPENDENT_REVIEW_v1.57.md)) and prior **NOT PASSED `1.47`–`1.56`**. **Safety-critical live-strobe candidate (`STROBE_LIVE_SPAN_MAX_US = 150000u` under owner decision D3, `STROBE_LIVE_WATCH_MAX_US = 30000u`, `STROBE_LIVE_BURST_MAX_US = 32000u`, `STROBE_LIVE_BURST_HARD_STOP_US = 31500u`, deferred USB `[pi]` echo & `stdio_flush()` in `src/pi_link.c` + non-blocking busy Pi power-rule refusal in `src/cli.c` while `shot_busy()`, hardware + recent retired-ch1 progress (`< 3,000 us`) + post-gap confirmation (`!gap_unconfirmed`) + validity-verified `adc_ring_supply_healthy()` with `STALLED`/`INVALID` latch, bounded `READY`/FIFO-drain quarantine across `adc_restart_idle_handoff_ring()`, `adc_ring_nb_stop_poll()`, synchronous `adc_engine_set_mode()`, AND standalone `adc_capture()`/`adc_capture_triggered()` via `adc_quiesce_sync()`, uniform 8-word RP2350 DMA in-flight guard plus post-sum closing-bracket wrap/`FCS` check in `adc_5vin_read()`, atomic discard-and-redirect in `adc_ring_release_frozen_burst()`, zero `adc_ring_cancel_burst_stop()` in `src/strobe.c`, single-bracket atomic `adc_ring_convert_and_begin_nb_stop()`, exact held-vs-current `s_frozen_burst_gen` matching in `adc_ring_retarget_burst_stop()`, and zero-gap `mov pins, pins` `src/strobe_tail.pio`). Do NOT flash `1.58` until independent offline review returns PASS. Never load rejected `1.24`–`1.28`, `1.30`–`1.45`, or `1.47`–`1.57`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B** (`1.46` remains the passed DRY-ONLY baseline). `src/detect.pio`, `src/power_fsm.c`, and `src/beam.c` are unchanged vs both `HEAD` and `main`; zero hardware acceptance yet.
+>
+> **Candidate Release 1.58 (DO NOT FLASH BEFORE PASS):**
+> `Dec  2 2026 22:22:17` (`SOURCE_DATE_EPOCH=1796250137`);
+> BIN `342,860 B` SHA-256 `25E578FFC1DFFD089BAC8F58088637676F170FA187EF7A779F123247B96F3B9A`;
+> UF2 `686,080 B` SHA-256 `FD51968FC8CC35773AB695A78ED218BAB21FD463C1746F77AA6BE1A6BF78DFB1`;
+> ELF `2,613,188 B` SHA-256 `C26E7B79AEFFACF846A0FC7BBD3726EC6357E1EEB5011E87AECFDE3CBBDE527E`
+> (all 3 byte-exact; `text 349,000 / data 0 / bss 451,512 / dec 800,512`; stack bound `2,644 B / 4,096 B`, `1,452 B` margin; 527/527 x64 & Win32; 283/283 mutations).
+> [Review brief](captures/review_2026-12-02_v1.58/REVIEW_BRIEF_v1.58.md),
+> [acceptance contract](captures/review_2026-12-02_v1.58/ACCEPTANCE.md).
+>
+> **Next (in order):**
+> 1. **Run mandatory independent offline review on `1.58`** (`v1.46_to_v1.58.patch` + `v1.23_to_v1.58.patch`, `reproduce_image.ps1 -Epoch 1796250137 -VerifyOnly`, `stack_bound_v158.py --self-test`, `mutate_v158.py`). Keep submitted code frozen during review.
+> 2. **Board 5 dry bench acceptance on `1.46`** (or `1.58` once PASSED): `§8.11`, `WP0.1` superloop latency (D1), `WP0.3` comparator chatter, and dry `7d` timing check — [`captures/BOARD5_DRY_BENCH_v1.46.md`](captures/BOARD5_DRY_BENCH_v1.46.md).
+> 3. **Board 1 live `WP5` bench acceptance** (only after `1.58+` independent offline review returns PASS, under full 6c staircase & FLIR/scope discipline).
+> 4. **M4 Pi integration on `feature/pitrac-rpi5-integration`** — sync Protocol 5 (`1.58` `pitrac_link.py`, `LINK_SHOT_REPORT` live `peak_ma` / `SHOT_PEAK_UNWATCHED`).
+
+> ### (NOT PASSED — superseded by 1.58) 2026-12-02 — Image 1.57 (Checkpoint 3 Round 11: `V157-F1`, `V157-F2`, `V157-N1`–`N2`; NOT flashed)
+>
+> Branch `feature/fw-shot-path` off committed `HEAD` `0e39ec0` (Checkpoint 2 PASS `1.46`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. Closes both blocking findings (`V156-F1`–`F2`; 0 non-blocking) from **NOT PASSED `1.56`** ([1.56 report](captures/review_2026-12-02_v1.56/INDEPENDENT_REVIEW_v1.56.md)) and prior **NOT PASSED `1.47`–`1.55`**. **Safety-critical live-strobe candidate (`STROBE_LIVE_SPAN_MAX_US = 150000u` under owner decision D3, `STROBE_LIVE_WATCH_MAX_US = 30000u`, `STROBE_LIVE_BURST_MAX_US = 32000u`, `STROBE_LIVE_BURST_HARD_STOP_US = 31500u`, hardware + recent retired-ch1 progress (`< 3,000 us`) + validity-verified `adc_ring_supply_healthy()` with `STALLED`/`INVALID` latch, bounded `READY`/FIFO-drain quarantine across `adc_restart_idle_handoff_ring()`, `adc_ring_nb_stop_poll()`, AND synchronous `adc_engine_set_mode()` via `adc_quiesce_sync()`, uniform 8-word RP2350 DMA in-flight guard plus post-sum closing-bracket wrap/`FCS` check in `adc_5vin_read()`, atomic discard-and-redirect in `adc_ring_release_frozen_burst()`, zero `adc_ring_cancel_burst_stop()` in `src/strobe.c`, single-bracket atomic `adc_ring_convert_and_begin_nb_stop()`, exact held-vs-current `s_frozen_burst_gen` matching in `adc_ring_retarget_burst_stop()`, and zero-gap `mov pins, pins` `src/strobe_tail.pio`). Do NOT flash `1.57` until independent offline review returns PASS. Never load rejected `1.24`–`1.28`, `1.30`–`1.45`, or `1.47`–`1.56`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B** (`1.46` remains the passed DRY-ONLY baseline). `src/detect.pio`, `src/power_fsm.c`, and `src/beam.c` are unchanged vs both `HEAD` and `main`; zero hardware acceptance yet.
+>
+> **Candidate Release 1.57 (DO NOT FLASH BEFORE PASS):**
+> `Dec  2 2026 21:22:40` (`SOURCE_DATE_EPOCH=1796246560`);
+> BIN `341,116 B` SHA-256 `50604A7BF936E70D3E48097F0CF22F38132FD0AC2E275A57BB63AD13083F7493`;
+> UF2 `682,496 B` SHA-256 `2534A3183A2C0850E34E67434C75A8315D7A1E72F290F756F8E53014FE93F1F1`;
+> ELF `2,609,628 B` SHA-256 `D597AEAACDB184FB810009464E3A225EA95284D82A5DDE024E05473D49CBA505`
+> (all 3 byte-exact; `text 347,256 / data 0 / bss 451,404 / dec 798,660`; stack bound `2,644 B / 4,096 B`, `1,452 B` margin; 524/524 x64 & Win32; 279/279 mutations).
+> [Review brief](captures/review_2026-12-02_v1.57/REVIEW_BRIEF_v1.57.md),
+> [acceptance contract](captures/review_2026-12-02_v1.57/ACCEPTANCE.md).
+>
+> **Next (in order):**
+> 1. **Run mandatory independent offline review on `1.57`** (`v1.46_to_v1.57.patch` + `v1.23_to_v1.57.patch`, `reproduce_image.ps1 -Epoch 1796246560 -VerifyOnly`, `stack_bound_v157.py --self-test`, `mutate_v157.py`). Keep submitted code frozen during review.
+> 2. **Board 5 dry bench acceptance on `1.46`** (or `1.57` once PASSED): `§8.11`, `WP0.1` superloop latency (D1), `WP0.3` comparator chatter, and dry `7d` timing check — [`captures/BOARD5_DRY_BENCH_v1.46.md`](captures/BOARD5_DRY_BENCH_v1.46.md).
+> 3. **Board 1 live `WP5` bench acceptance** (only after `1.57+` independent offline review returns PASS, under full 6c staircase & FLIR/scope discipline).
+> 4. **M4 Pi integration on `feature/pitrac-rpi5-integration`** — sync Protocol 5 (`1.57` `pitrac_link.py`, `LINK_SHOT_REPORT` live `peak_ma` / `SHOT_PEAK_UNWATCHED`).
+
+> ### (NOT PASSED — superseded by 1.57) 2026-12-02 — Image 1.56 (Checkpoint 3 Round 10: `V156-F1`–`F2`, 0 non-blocking; NOT flashed)
+>
+> Branch `feature/fw-shot-path` off committed `HEAD` `0e39ec0` (Checkpoint 2 PASS `1.46`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. Closes all four blocking findings (`V155-F1`–`F4`) and `N1` from **NOT PASSED `1.55`** ([1.55 report](captures/review_2026-12-02_v1.55/INDEPENDENT_REVIEW_v1.55.md)) and prior **NOT PASSED `1.47`–`1.54`**. **Safety-critical live-strobe candidate (`STROBE_LIVE_SPAN_MAX_US = 150000u` under owner decision D3, `STROBE_LIVE_WATCH_MAX_US = 30000u`, `STROBE_LIVE_BURST_MAX_US = 32000u`, `STROBE_LIVE_BURST_HARD_STOP_US = 31500u`, hardware + retired-progress + validity-verified `adc_ring_supply_healthy()` with `STALLED`/`INVALID` latch, `NOT_READY`/`NOT_DRAINED` quarantine in both `adc_restart_idle_handoff_ring()` and `adc_ring_nb_stop_poll()`, uniform 8-word RP2350 DMA in-flight guard plus post-sum closing-bracket wrap/`FCS` check in `adc_5vin_read()`, atomic discard-and-redirect in `adc_ring_release_frozen_burst()`, zero `adc_ring_cancel_burst_stop()` in `src/strobe.c`, single-bracket atomic `adc_ring_convert_and_begin_nb_stop()`, exact held-vs-current `s_frozen_burst_gen` matching in `adc_ring_retarget_burst_stop()`, and zero-gap `mov pins, pins` `src/strobe_tail.pio`). Do NOT flash `1.56` until independent offline review returns PASS. Never load rejected `1.24`–`1.28`, `1.30`–`1.45`, or `1.47`–`1.55`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B** (`1.46` remains the passed DRY-ONLY baseline). `src/detect.pio`, `src/power_fsm.c`, and `src/beam.c` are unchanged vs both `HEAD` and `main`; zero hardware acceptance yet.
+>
+> **Candidate Release 1.56 (DO NOT FLASH BEFORE PASS):**
+> `Dec  2 2026 19:50:59` (`SOURCE_DATE_EPOCH=1796241059`);
+> BIN `339,764 B` SHA-256 `1A3A7CDA972F8100C0F4B23CA3191C0746368AFA1A96F8F36F6C1CF211C19F97`;
+> UF2 `679,936 B` SHA-256 `E0ACC4D23B0B056AB7BD95D5758209271EBCA7A04ABC35F66DEC8213316F9FF1`;
+> ELF `2,601,588 B` SHA-256 `1173CC0713656CD949C712AA8D5FE18AB97AB41CB73923E48485CA12181F174F`
+> (all 3 byte-exact; `text 345,904 / data 0 / bss 451,388 / dec 797,292`; stack bound `2,644 B / 4,096 B`, `1,452 B` margin; 522/522 x64 & Win32; 275/275 mutations).
+> [Review brief](captures/review_2026-12-02_v1.56/REVIEW_BRIEF_v1.56.md),
+> [acceptance contract](captures/review_2026-12-02_v1.56/ACCEPTANCE.md).
+>
+> **Next (in order):**
+> 1. **Run mandatory independent offline review on `1.56`** (`v1.46_to_v1.56.patch` + `v1.23_to_v1.56.patch`, `reproduce_image.ps1 -Epoch 1796241059 -VerifyOnly`, `stack_bound_v156.py --self-test`, `mutate_v156.py`). Keep submitted code frozen during review.
+> 2. **Board 5 dry bench acceptance on `1.46`** (or `1.56` once PASSED): `§8.11`, `WP0.1` superloop latency (D1), `WP0.3` comparator chatter, and dry `7d` timing check — [`captures/BOARD5_DRY_BENCH_v1.46.md`](captures/BOARD5_DRY_BENCH_v1.46.md).
+> 3. **Board 1 live `WP5` bench acceptance** (only after `1.56+` independent offline review returns PASS, under full 6c staircase & FLIR/scope discipline).
+> 4. **M4 Pi integration on `feature/pitrac-rpi5-integration`** — sync Protocol 5 (`1.56` `pitrac_link.py`, `LINK_SHOT_REPORT` live `peak_ma` / `SHOT_PEAK_UNWATCHED`).
+
+> ### (NOT PASSED — superseded by 1.56) 2026-12-02 — Image 1.55 (Checkpoint 3 Round 9: `V155-F1`–`F4`, `N1`; NOT flashed)
+>
+> Branch `feature/fw-shot-path` off committed `HEAD` `0e39ec0` (Checkpoint 2 PASS `1.46`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. Closes all five blocking findings (`V154-F1`–`F5`) and `N1` from **NOT PASSED `1.54`** ([1.54 report](captures/review_2026-12-02_v1.54/INDEPENDENT_REVIEW_v1.54.md)) and prior **NOT PASSED `1.47`–`1.53`**. **Safety-critical live-strobe candidate (`STROBE_LIVE_SPAN_MAX_US = 150000u` under owner decision D3, `STROBE_LIVE_WATCH_MAX_US = 30000u`, `STROBE_LIVE_BURST_MAX_US = 32000u`, `STROBE_LIVE_BURST_HARD_STOP_US = 31500u`, hardware-verified `adc_ring_supply_healthy()` checking DMA `EN`/`BUSY`/errors + `FCS` + `STALLED` latch, bounded `READY`/drain/abort proof inside `adc_restart_idle_handoff_ring()`, uniform 8-word RP2350 DMA in-flight guard across both ordinary readers and `adc_5vin_from_ring()`/`adc_5vin_read()`, zero `adc_ring_cancel_burst_stop()` in `src/strobe.c`, single-bracket atomic `adc_ring_convert_and_begin_nb_stop()`, generation-checked `s_frozen_burst_gen`, and zero-gap `mov pins, pins` `src/strobe_tail.pio`). Do NOT flash `1.55` until independent offline review returns PASS. Never load rejected `1.24`–`1.28`, `1.30`–`1.45`, or `1.47`–`1.54`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B** (`1.46` remains the passed DRY-ONLY baseline). `src/detect.pio`, `src/power_fsm.c`, and `src/beam.c` are unchanged vs both `HEAD` and `main`; zero hardware acceptance yet.
+>
+> **Candidate Release 1.55 (DO NOT FLASH BEFORE PASS):**
+> `Dec  2 2026 18:34:02` (`SOURCE_DATE_EPOCH=1796236442`);
+> BIN `338,172 B` SHA-256 `A9C78834A454841752C4787488C6533378583E2F795E370A63E097FC6A2EF6FF`;
+> UF2 `676,352 B` SHA-256 `DDBB903C68BA6F8B8BCA45C698C143768A50BACA6323697068B89E6E1A0CFB32`;
+> ELF `2,592,380 B` SHA-256 `91CFF1E510C673625298615D8F56F67EDC35991998A0B696BD22C8458DBB099D`
+> (all 3 byte-exact; `text 344,312 / data 0 / bss 451,388 / dec 795,700`; stack bound `2,644 B / 4,096 B`, `1,452 B` margin; 518/518 x64 & Win32; 269/269 mutations).
+> [Review brief](captures/review_2026-12-02_v1.55/REVIEW_BRIEF_v1.55.md),
+> [acceptance contract](captures/review_2026-12-02_v1.55/ACCEPTANCE.md).
+>
+> **Next (in order):**
+> 1. **Run mandatory independent offline review on `1.55`** (`v1.46_to_v1.55.patch` + `v1.23_to_v1.55.patch`, `reproduce_image.ps1 -Epoch 1796236442 -VerifyOnly`, `stack_bound_v155.py --self-test`, `mutate_v155.py`). Keep submitted code frozen during review.
+> 2. **Board 5 dry bench acceptance on `1.46`** (or `1.55` once PASSED): `§8.11`, `WP0.1` superloop latency (D1), `WP0.3` comparator chatter, and dry `7d` timing check — [`captures/BOARD5_DRY_BENCH_v1.46.md`](captures/BOARD5_DRY_BENCH_v1.46.md).
+> 3. **Board 1 live `WP5` bench acceptance** (only after `1.55+` independent offline review returns PASS, under full 6c staircase & FLIR/scope discipline).
+> 4. **M4 Pi integration on `feature/pitrac-rpi5-integration`** — sync Protocol 5 (`1.55` `pitrac_link.py`, `LINK_SHOT_REPORT` live `peak_ma` / `SHOT_PEAK_UNWATCHED`).
+
+> ### (NOT PASSED — superseded by 1.55) 2026-12-02 — Image 1.54 (Checkpoint 3 Round 8: `V154-F1`–`F5`, `N1`; NOT flashed)
+>
+> Branch `feature/fw-shot-path` off committed `HEAD` `0e39ec0` (Checkpoint 2 PASS `1.46`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. Closes all six blocking findings (`V153-F1`–`F6`) and all three non-blocking notes (`N1`–`N3`) from **NOT PASSED `1.53`** ([1.53 report](captures/review_2026-12-02_v1.53/INDEPENDENT_REVIEW_v1.53.md)) and prior **NOT PASSED `1.47`–`1.52`**. **Safety-critical live-strobe candidate (`STROBE_LIVE_SPAN_MAX_US = 150000u` under owner decision D3, `STROBE_LIVE_WATCH_MAX_US = 30000u`, `STROBE_LIVE_BURST_MAX_US = 32000u`, `STROBE_LIVE_BURST_HARD_STOP_US = 31500u`, explicit `s_frozen_burst_held` / `s_frozen_burst_gen` frozen-record ownership decoupled from `s_idle_ring[]` supply recovery, known-good `s_idle_ring[]` kept through Phase B with `adc_ring_supply_healthy()` Phase B admission & post-Phase-B restore to full 4,096-sample/ch `s_ring[]`, single absolute `s_ch1_loss_deadline_us` preserved across cancel/safe-off, generation-bound pre-stop alarms retired atomically on mode change, 8-word RP2350 DMA in-flight guard `ADC_RING_INFLIGHT_WORDS = 8u`, preserved `s_gated_copy_flags`, and zero-gap `mov pins, pins` `src/strobe_tail.pio`). Do NOT flash `1.54` until independent offline review returns PASS. Never load rejected `1.24`–`1.28`, `1.30`–`1.45`, or `1.47`–`1.53`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B** (`1.46` remains the passed DRY-ONLY baseline). `src/detect.pio`, `src/power_fsm.c`, and `src/beam.c` are unchanged vs both `HEAD` and `main`; zero hardware acceptance yet.
+>
+> **Candidate Release 1.54 (DO NOT FLASH BEFORE PASS):**
+> `Dec  2 2026 17:40:47` (`SOURCE_DATE_EPOCH=1796233247`);
+> BIN `337,188 B` SHA-256 `99AE9AD6A960D21F811BAF8144A6B24187D8507CDE01E358A69646A06519CFA0`;
+> UF2 `674,816 B` SHA-256 `68313BE67A7ECD403FCD766DC674A6FB316028E5CD6503E9852127A456C4205F`;
+> ELF `2,587,972 B` SHA-256 `BFB5005F5AFE530CFA338B09AA3C06BBD1E758DCCAE29D20E0BE1F80F64AF737`
+> (all 3 byte-exact; `text 343,328 / data 0 / bss 451,388 / dec 794,716`; stack bound `2,644 B / 4,096 B`, `1,452 B` margin; 513/513 x64 & Win32; 263/263 mutations).
+> [Review brief](captures/review_2026-12-02_v1.54/REVIEW_BRIEF_v1.54.md),
+> [acceptance contract](captures/review_2026-12-02_v1.54/ACCEPTANCE.md).
+>
+> **Next (in order):**
+> 1. **Run mandatory independent offline review on `1.54`** (`v1.46_to_v1.54.patch` + `v1.23_to_v1.54.patch`, `reproduce_image.ps1 -Epoch 1796233247 -VerifyOnly`, `stack_bound_v154.py --self-test`, `mutate_v154.py`). Keep submitted code frozen during review.
+> 2. **Board 5 dry bench acceptance on `1.46`** (or `1.54` once PASSED): `§8.11`, `WP0.1` superloop latency (D1), `WP0.3` comparator chatter, and dry `7d` timing check — [`captures/BOARD5_DRY_BENCH_v1.46.md`](captures/BOARD5_DRY_BENCH_v1.46.md).
+> 3. **Board 1 live `WP5` bench acceptance** (only after `1.54+` independent offline review returns PASS, under full 6c staircase & FLIR/scope discipline).
+> 4. **M4 Pi integration on `feature/pitrac-rpi5-integration`** — sync Protocol 5 (`1.54` `pitrac_link.py`, `LINK_SHOT_REPORT` live `peak_ma` / `SHOT_PEAK_UNWATCHED`).
+
+> ### (NOT PASSED — superseded by 1.54) 2026-12-02 — Image 1.53 (Checkpoint 3 Round 7: `V153-F1`–`F6`, `N1`–`N3`; NOT flashed)
+>
+> Branch `feature/fw-shot-path` off committed `HEAD` `0e39ec0` (Checkpoint 2 PASS `1.46`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. Closes all five blocking findings (`V152-F1`–`F5`) and both non-blocking notes (`N1`–`N2`) from **NOT PASSED `1.52`** ([1.52 report](captures/review_2026-12-02_v1.52/INDEPENDENT_REVIEW_v1.52.md)) and prior **NOT PASSED `1.47`–`1.51`**. **Safety-critical live-strobe candidate (`STROBE_LIVE_SPAN_MAX_US = 150000u` under owner decision D3, `STROBE_LIVE_WATCH_MAX_US = 30000u`, `STROBE_LIVE_BURST_MAX_US = 32000u`, `STROBE_LIVE_BURST_HARD_STOP_US = 31500u`, zero-gap `mov pins, pins` hardware exposure interlock in `src/strobe_tail.pio` with `INPUT_SYNC_BYPASS`, zero-stop slow-ball dwell & in-place `ARMED -> IDLE` promotion, same-core IRQ-masked stop-to-restart ownership arbitration `s_nb_stop_gen`, strict DMA-observed priming withholding 1 in-flight slot + elapsed-time overwrite expiry, non-blocking post-shot restoration to 4,096-sample/ch `s_ring[]` + explicit `detect_threshold_sweep()` error propagation). Do NOT flash `1.53` until independent offline review returns PASS. Never load rejected `1.24`–`1.28`, `1.30`–`1.45`, or `1.47`–`1.52`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B** (`1.46` remains the passed DRY-ONLY baseline). `src/detect.pio`, `src/power_fsm.c`, and `src/beam.c` are unchanged vs both `HEAD` and `main`; zero hardware acceptance yet.
+>
+> **Candidate Release 1.53 (DO NOT FLASH BEFORE PASS):**
+> `Dec  2 2026 16:32:09` (`SOURCE_DATE_EPOCH=1796229129`);
+> BIN `334,372 B` SHA-256 `850CF4A0C76BE92C9816457BE764CAA61F8262B469093071158ECDB325EA2DE1`;
+> UF2 `669,184 B` SHA-256 `38AF0DA961BA2BD69A971E975779F8AFABB764BD5DD7A81D46FEF8F769266227`;
+> ELF `2,569,580 B` SHA-256 `6495E538C44763A415CE6077009652AC7A7B18D72E0F57F2D5BA6E9C43E76797`
+> (all 3 byte-exact; `text 340,512 / data 0 / bss 451,364 / dec 791,876`; stack bound `2,644 B / 4,096 B`, `1,452 B` margin; 506/506 x64 & Win32; 255/255 mutations).
+> [Review brief](captures/review_2026-12-02_v1.53/REVIEW_BRIEF_v1.53.md),
+> [acceptance contract](captures/review_2026-12-02_v1.53/ACCEPTANCE.md).
+>
+> **Next (in order):**
+> 1. **Run mandatory independent offline review on `1.53`** (`v1.46_to_v1.53.patch` + `v1.23_to_v1.53.patch`, `reproduce_image.ps1 -Epoch 1796229129 -VerifyOnly`, `stack_bound_v153.py --self-test`, `mutate_v153.py`). Keep submitted code frozen during review.
+> 2. **Board 5 dry bench acceptance on `1.46`** (or `1.53` once PASSED): `§8.11`, `WP0.1` superloop latency (D1), `WP0.3` comparator chatter, and dry `7d` timing check — [`captures/BOARD5_DRY_BENCH_v1.46.md`](captures/BOARD5_DRY_BENCH_v1.46.md).
+> 3. **Board 1 live `WP5` bench acceptance** (only after `1.53+` independent offline review returns PASS, under full 6c staircase & FLIR/scope discipline).
+> 4. **M4 Pi integration on `feature/pitrac-rpi5-integration`** — sync Protocol 5 (`1.53` `pitrac_link.py`, `LINK_SHOT_REPORT` live `peak_ma` / `SHOT_PEAK_UNWATCHED`).
+
+> ### (NOT PASSED — superseded by 1.53) 2026-12-02 — Image 1.52 (Checkpoint 3 Round 6: `V152-F1`–`F5`, `N1`–`N2`; NOT flashed)
+>
+> Branch `feature/fw-shot-path` off committed `HEAD` `0e39ec0` (Checkpoint 2 PASS `1.46`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. Closes all four blocking findings (`V151-F1`–`F4`) and `N1` from **NOT PASSED `1.51`** ([1.51 report](captures/review_2026-12-02_v1.51/INDEPENDENT_REVIEW_v1.51.md)) and prior **NOT PASSED `1.47`–`1.50`**. **Safety-critical live-strobe candidate (`STROBE_LIVE_SPAN_MAX_US = 150000u` under owner decision D3, `STROBE_LIVE_WATCH_MAX_US = 30000u`, `STROBE_LIVE_BURST_MAX_US = 32000u`, `STROBE_LIVE_BURST_HARD_STOP_US = 31500u`, `NOT_READY`/`NOT_DRAINED` handoff quarantine, pre-BURST supply-recovery alarm armed before `adc_run(false)`, hardware-interlocked `strobe_tail.pio` gating Phase B on `GPIO10` via `jmp pin` at 0 CPU latency + SRAM `PIO1_IRQ_0`, monotonic committed-prefix & wrap-expiry active-ring descriptor across all ADC readers). Do NOT flash `1.52` until independent offline review returns PASS. Never load rejected `1.24`–`1.28`, `1.30`–`1.45`, or `1.47`–`1.51`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B** (`1.46` remains the passed DRY-ONLY baseline). `src/detect.pio`, `src/power_fsm.c`, and `src/beam.c` are unchanged vs both `HEAD` and `main`; zero hardware acceptance yet.
+>
+> **Candidate Release 1.52 (DO NOT FLASH BEFORE PASS):**
+> `Dec  2 2026 10:00:00` (`SOURCE_DATE_EPOCH=1796205600`);
+> BIN `334,076 B` SHA-256 `CA30D1AC9E2A541052337D51EF3A21157AB084F65F7B3ABB216EBD8728D95CCA`;
+> UF2 `668,160 B` SHA-256 `D1511D5EE4B05E9A65A530C131F00BC894CE037C14484CCE508A15AD366A05E6`;
+> ELF `2,567,348 B` SHA-256 `FBA2CF68BF0101B76C1BB98534233E149AFC18103783032C95D3907F7902DB71`
+> (all 3 byte-exact; `text 340,216 / data 0 / bss 451,360 / dec 791,576`; stack bound `2,644 B / 4,096 B`, `1,452 B` margin; 500/500 x64 & Win32; 248/248 mutations).
+> [Review brief](captures/review_2026-12-02_v1.52/REVIEW_BRIEF_v1.52.md),
+> [acceptance contract](captures/review_2026-12-02_v1.52/ACCEPTANCE.md).
+>
+> **Next (in order):**
+> 1. **Run mandatory independent offline review on `1.52`** (`v1.46_to_v1.52.patch` + `v1.23_to_v1.52.patch`, `reproduce_image.ps1 -Epoch 1796205600 -VerifyOnly`, `stack_bound_v152.py --self-test`, `mutate_v152.py`). Keep submitted code frozen during review.
+> 2. **Board 5 dry bench acceptance on `1.46`** (or `1.52` once PASSED): `§8.11`, `WP0.1` superloop latency (D1), `WP0.3` comparator chatter, and dry `7d` timing check — [`captures/BOARD5_DRY_BENCH_v1.46.md`](captures/BOARD5_DRY_BENCH_v1.46.md).
+> 3. **Board 1 live `WP5` bench acceptance** (only after `1.52+` independent offline review returns PASS, under full 6c staircase & FLIR/scope discipline).
+> 4. **M4 Pi integration on `feature/pitrac-rpi5-integration`** — sync Protocol 5 (`1.52` `pitrac_link.py`, `LINK_SHOT_REPORT` live `peak_ma` / `SHOT_PEAK_UNWATCHED`).
+
+> ### (committed baseline — PASSED DRY ONLY) 2026-12-01 — Image 1.46 PASSED independent offline confirm review (Checkpoint 2: WP3 dry + WP4 + WP6-dry Protocol 5; 0 blocking, 0 non-blocking; DRY ONLY); NOT flashed
+>
+> Branch `feature/fw-shot-path` off `HEAD` `6ab47c7` (Checkpoint 1 PASS `1.29`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. **Independent offline confirm review returned
+> PASS (DRY ONLY; 0 blocking, 0 non-blocking; [PASS report](captures/review_2026-11-30_v1.46/INDEPENDENT_REVIEW_v1.46.md)).
+> Never load rejected `1.24`–`1.28` or `1.30`–`1.45`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B** until reflashed. `1.46` is **DRY ONLY**
+> (`STROBE_LIVE_SPAN_MAX_US = 30000u` and `STROBE_REFUSE_GATED_LIVE` enforced; `src/detect.pio`,
+> `src/power_fsm.c`, and `src/beam.c` unchanged; live `WP5` is **Checkpoint 3, `1.47+`**);
+> zero hardware acceptance yet.
+>
+> **Verified Release 1.46 (reflash first before any 1.46 bench check):**
+> `Dec  2 2026 00:00:00` (`SOURCE_DATE_EPOCH=1796169600`);
+> BIN `301,508 B` SHA-256 `8B5F5F3E44511CFD65CB2BD941D9BD2B1D7E7C23FBBFDEEFF30BD601CE449E2B`;
+> UF2 `603,136 B` SHA-256 `27275C38AD3CA21D1E31FEB30539A96CBA2F4C800590E9F9FF3824FC26401D0F`;
+> ELF `2,373,500 B` SHA-256 `9F6789512CB4C959E4617B45FEE2E0117500EC117D3DB51E625F8B7238736718`
+> (all 3 byte-exact; stack bound independently cross-checked at `2,620 B / 4,096 B`, `1,476 B` margin).
+> [PASS report](captures/review_2026-11-30_v1.46/INDEPENDENT_REVIEW_v1.46.md),
+> [review brief](captures/review_2026-11-30_v1.46/REVIEW_BRIEF_v1.46.md),
+> [acceptance contract](captures/review_2026-11-30_v1.46/ACCEPTANCE.md).
+>
+> **Next (in order):**
+> 1. **Review & commit** Checkpoint 2 (`1.46` PASS + licensing overhaul) on `feature/fw-shot-path`.
+> 2. **Board 5 dry bench acceptance on `1.46`** (reflash first via Pi TBYB from `build_v1.46/pitrac.bin` + updated `pi/pitrac_link.py`): `§8.11` link checks, `WP0.1` armed superloop latency (decides D1), `WP0.3` real-ball comparator chatter, and dry `7d` detected-shot timing check — see [`captures/BOARD5_DRY_BENCH_v1.46.md`](captures/BOARD5_DRY_BENCH_v1.46.md).
+> 3. **Checkpoint 3 (`1.47+`, `WP5` live detected shot)** under mandatory independent review — handoff in [`captures/CHECKPOINT3_HANDOFF.md`](captures/CHECKPOINT3_HANDOFF.md).
+> 4. **M4 Pi integration on `feature/pitrac-rpi5-integration`** — sync Protocol 5 (`1.46` `pitrac_link.py`, `LINK_SHOT_REPORT`) and clean-room replace `CPOL-1.02` `worker_thread.h` once `feature/fw-shot-path` is committed.
+
+> ### (superseded — NOT PASSED) 2026-12-01 — Image 1.45 (Checkpoint 2 Round 16: V145-F1–F3, 0 non-blocking; DRY ONLY) NOT PASSED; NOT flashed
+>
+> Branch `feature/fw-shot-path` off `HEAD` `6ab47c7` (Checkpoint 1 PASS `1.29`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. **Round 1 (`1.30`) through Round 15 (`1.44`,
+> [1.44 report](captures/review_2026-11-30_v1.44/INDEPENDENT_REVIEW_v1.44.md)) all returned
+> NOT PASSED (DRY ONLY). Do not flash `1.45` until independent offline review returns PASS.
+> Never load rejected `1.24`–`1.28` or `1.30`–`1.44`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B**. `1.45` is DRY ONLY
+> (`STROBE_LIVE_SPAN_MAX_US = 30000u` and `STROBE_REFUSE_GATED_LIVE` enforced; `src/detect.pio`,
+> `src/power_fsm.c`, and `src/beam.c` unchanged; live WP5 is Checkpoint 3 `1.46+`); zero hardware acceptance.
+>
+> **Candidate Release 1.45:** `Dec  2 2026 00:00:00` (`SOURCE_DATE_EPOCH=1796169600`);
+> BIN 301508 B SHA256 `F6575B3DD0D3B700A56F10B4909435AE4CEDC3890958931D67EC52E5A608B12E`;
+> UF2 603136 B SHA256 `88837C55927CB0D09FDBA5D24CC88E1BF2D38562F72AD4F8F628AF140CE681E3`;
+> ELF 2373500 B SHA256 `4413E4ED064364666E0B82F7DEF6F9F8AB6146CEE973AE5764CB7BF15CF95175` (all 3 byte-exact).
+> [Review brief](captures/review_2026-11-30_v1.45/REVIEW_BRIEF_v1.45.md),
+> [acceptance contract](captures/review_2026-11-30_v1.45/ACCEPTANCE.md).
+>
+> **Next:** run independent offline confirm review on `1.45` (`v1.29_to_v1.45.patch` +
+> `v1.23_to_v1.45.patch`, both `-p1`; `reproduce_image.ps1 -Epoch 1796169600 -VerifyOnly`;
+> `stack_bound_v145.py --self-test`). Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, fix and prepare `1.46`.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, `BURNDOWN.md`, then
+>   proceed to owner bench checks (WP0.1/WP0.3/7d dry) and Checkpoint 3 (`1.46+` `WP5` live detected shot).
+
+> ### (superseded — NOT PASSED) 2026-12-01 — Image 1.44 (Checkpoint 2 Round 15: V144-F1–F2 & N1–N2; DRY ONLY) NOT PASSED; NOT flashed
+>
+> Branch `feature/fw-shot-path` off `HEAD` `6ab47c7` (Checkpoint 1 PASS `1.29`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. **Round 1 (`1.30`) through Round 14 (`1.43`,
+> [1.43 report](captures/review_2026-11-30_v1.43/INDEPENDENT_REVIEW_v1.43.md)) all returned
+> NOT PASSED (DRY ONLY). Do not flash `1.44` until independent offline review returns PASS.
+> Never load rejected `1.24`–`1.28` or `1.30`–`1.43`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B**. `1.44` is DRY ONLY
+> (`STROBE_LIVE_SPAN_MAX_US = 30000u` and `STROBE_REFUSE_GATED_LIVE` enforced; `src/detect.pio`,
+> `src/power_fsm.c`, and `src/beam.c` unchanged; live WP5 is Checkpoint 3 `1.45+`); zero hardware acceptance.
+>
+> **Candidate Release 1.44:** `Dec  2 2026 00:00:00` (`SOURCE_DATE_EPOCH=1796169600`);
+> BIN 301508 B SHA256 `798AF61180F9EC84FA133F2E04D37191361BEEB2C8FF816F6C77D9F6B66854B9`;
+> UF2 603136 B SHA256 `48E184D3E7D3AF61BD3F94E1E3A27FAE5E3E28315A4E67D82DA4B1B1D990D363`;
+> ELF 2373500 B SHA256 `876A44DBA8AE36B638DC8DA98190F785C8C2E954054CC09D446073799C7994A7` (all 3 byte-exact).
+> [Review brief](captures/review_2026-11-30_v1.44/REVIEW_BRIEF_v1.44.md),
+> [acceptance contract](captures/review_2026-11-30_v1.44/ACCEPTANCE.md).
+>
+> **Next:** run independent offline confirm review on `1.44` (`v1.29_to_v1.44.patch` +
+> `v1.23_to_v1.44.patch`, both `-p1`; `reproduce_image.ps1 -Epoch 1796169600 -VerifyOnly`;
+> `stack_bound_v144.py --self-test`). Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, fix and prepare `1.45`.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, `BURNDOWN.md`, then
+>   proceed to owner bench checks (WP0.1/WP0.3/7d dry) and Checkpoint 3 (`1.45+` `WP5` live detected shot).
+
+> ### (superseded — NOT PASSED) 2026-12-01 — Image 1.43 (Checkpoint 2 Round 14: V143-F1–F2 & N1–N3; DRY ONLY) NOT PASSED; NOT flashed
+>
+> Branch `feature/fw-shot-path` off `HEAD` `6ab47c7` (Checkpoint 1 PASS `1.29`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. **Round 1 (`1.30`) through Round 13 (`1.42`,
+> [1.42 report](captures/review_2026-11-30_v1.42/INDEPENDENT_REVIEW_v1.42.md)) all returned
+> NOT PASSED (DRY ONLY). Do not flash `1.43` until independent offline review returns PASS.
+> Never load rejected `1.24`–`1.28` or `1.30`–`1.42`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B**. `1.43` is DRY ONLY
+> (`STROBE_LIVE_SPAN_MAX_US = 30000u` and `STROBE_REFUSE_GATED_LIVE` enforced; `src/detect.pio`,
+> `src/power_fsm.c`, and `src/beam.c` unchanged; live WP5 is Checkpoint 3 `1.44+`); zero hardware acceptance.
+>
+> **Candidate Release 1.43:** `Dec  1 2026 23:00:00` (`SOURCE_DATE_EPOCH=1796166000`);
+> BIN 301508 B SHA256 `5E3776D08D9755882F1D9C971AAEE996B4CCB8D493F7947FE6E193F328B48E73`;
+> UF2 603136 B SHA256 `9E3C2203CF24BF5A60DCFD410D99DCC3488529EA517C04F05155A3E19D57288F`;
+> ELF 2373500 B SHA256 `0FBADE2C33FDB4246B14C6490652F0AB8D6582CCF3022AC2A010BCF339E371F4` (all 3 byte-exact).
+> [Review brief](captures/review_2026-11-30_v1.43/REVIEW_BRIEF_v1.43.md),
+> [acceptance contract](captures/review_2026-11-30_v1.43/ACCEPTANCE.md).
+>
+> **Next:** run independent offline confirm review on `1.43` (`v1.29_to_v1.43.patch` +
+> `v1.23_to_v1.43.patch`, both `-p1`; `reproduce_image.ps1 -Epoch 1796166000 -VerifyOnly`;
+> `stack_bound_v143.py --self-test`). Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, fix and prepare `1.44`.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, `BURNDOWN.md`, then
+>   proceed to owner bench checks (WP0.1/WP0.3/7d dry) and Checkpoint 3 (`1.44+` `WP5` live detected shot).
+
+> ### (superseded — NOT PASSED) 2026-12-01 — Image 1.42 (Checkpoint 2 Round 13: V142-F1–F3 & N1; DRY ONLY) NOT PASSED; NOT flashed
+>
+> Branch `feature/fw-shot-path` off `HEAD` `6ab47c7` (Checkpoint 1 PASS `1.29`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. **Round 1 (`1.30`) through Round 12 (`1.41`,
+> [1.41 report](captures/review_2026-11-30_v1.41/INDEPENDENT_REVIEW_v1.41.md)) all returned
+> NOT PASSED (DRY ONLY). Do not flash `1.42` until independent offline review returns PASS.
+> Never load rejected `1.24`–`1.28` or `1.30`–`1.41`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B**. `1.42` is DRY ONLY
+> (`STROBE_LIVE_SPAN_MAX_US = 30000u` and `STROBE_REFUSE_GATED_LIVE` enforced; `src/detect.pio`,
+> `src/power_fsm.c`, and `src/beam.c` unchanged; live WP5 is Checkpoint 3 `1.43+`); zero hardware acceptance.
+>
+> **Candidate Release 1.42:** `Dec  1 2026 22:00:00` (`SOURCE_DATE_EPOCH=1796162400`);
+> BIN 299308 B SHA256 `2334AC04B1D007768832FE990307D0F6FFB66CBF276DD665E7FF9B832D4E59F5`;
+> UF2 599040 B SHA256 `80333484B4134FDD902C1319BFF3289DD6F3FC234DE80AC5BFCE058F64AA8E4C`;
+> ELF 2354540 B SHA256 `FC59CE4FF2ADE71F23F52DE8C7F628E6185118A1C1A6ED289826227E5BFF49DC` (all 3 byte-exact).
+> [Review brief](captures/review_2026-11-30_v1.42/REVIEW_BRIEF_v1.42.md),
+> [acceptance contract](captures/review_2026-11-30_v1.42/ACCEPTANCE.md).
+>
+> **Next:** run independent offline confirm review on `1.42` (`v1.29_to_v1.42.patch` +
+> `v1.23_to_v1.42.patch`, both `-p1`; `reproduce_image.ps1 -Epoch 1796162400 -VerifyOnly`;
+> `stack_bound_v142.py --self-test`). Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, fix and prepare `1.43`.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, `BURNDOWN.md`, then
+>   proceed to owner bench checks (WP0.1/WP0.3/7d dry) and Checkpoint 3 (`1.43+` `WP5` live detected shot).
+
+> ### (superseded — NOT PASSED) 2026-12-01 — Image 1.41 (Checkpoint 2 Round 12: V141-F1–F5 & N1–N2; DRY ONLY) NOT PASSED; NOT flashed
+>
+> Branch `feature/fw-shot-path` off `HEAD` `6ab47c7` (Checkpoint 1 PASS `1.29`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. **Round 1 (`1.30`) through Round 11 (`1.40`,
+> [1.40 report](captures/review_2026-11-30_v1.40/INDEPENDENT_REVIEW_v1.40.md)) all returned
+> NOT PASSED (DRY ONLY). Do not flash `1.41` until independent offline review returns PASS.
+> Never load rejected `1.24`–`1.28` or `1.30`–`1.40`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B**. `1.41` is DRY ONLY
+> (`STROBE_LIVE_SPAN_MAX_US = 30000u` and `STROBE_REFUSE_GATED_LIVE` enforced; `src/detect.pio`,
+> `src/power_fsm.c`, and `src/beam.c` unchanged; live WP5 is Checkpoint 3 `1.42+`); zero hardware acceptance.
+>
+> **Candidate Release 1.41:** `Dec  1 2026 21:00:00` (`SOURCE_DATE_EPOCH=1796158800`);
+> BIN 298516 B SHA256 `8F045ADAF1A29080F323CA921B3CCE2B1F9CC41E8C86FD201612645B2B9FBC81`;
+> UF2 597504 B SHA256 `2F66EE6A8D902848B6813D41D278A959DA6FAB3E2777FC9FDA9EECFC564880EE`;
+> ELF 2352972 B SHA256 `9703FF080D038A492FFD2F2613B4FD3AA02615F61FC761F20520ACFDEBA55185` (all 3 byte-exact).
+> [Review brief](captures/review_2026-11-30_v1.41/REVIEW_BRIEF_v1.41.md),
+> [acceptance contract](captures/review_2026-11-30_v1.41/ACCEPTANCE.md).
+>
+> **Next:** run independent offline confirm review on `1.41` (`v1.29_to_v1.41.patch` +
+> `v1.23_to_v1.41.patch`, both `-p1`; `reproduce_image.ps1 -Epoch 1796158800 -VerifyOnly`;
+> `stack_bound_v141.py --self-test`). Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, fix and prepare `1.42`.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, `BURNDOWN.md`, then
+>   proceed to owner bench checks (WP0.1/WP0.3/7d dry) and Checkpoint 3 (`1.42+` `WP5` live detected shot).
+
+> ### (superseded — NOT PASSED) 2026-12-01 — Image 1.40 (Checkpoint 2 Round 11: V140-F1–F4 & N1–N2; DRY ONLY) NOT PASSED; NOT flashed
+>
+> Branch `feature/fw-shot-path` off `HEAD` `6ab47c7` (Checkpoint 1 PASS `1.29`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. **Round 1 (`1.30`) through Round 10 (`1.39`,
+> [1.39 report](captures/review_2026-11-30_v1.39/INDEPENDENT_REVIEW_v1.39.md)) all returned
+> NOT PASSED (DRY ONLY). Do not flash `1.40` until independent offline review returns PASS.
+> Never load rejected `1.24`–`1.28` or `1.30`–`1.39`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B**. `1.40` is DRY ONLY
+> (`STROBE_LIVE_SPAN_MAX_US = 30000u` and `STROBE_REFUSE_GATED_LIVE` enforced; `src/detect.pio`,
+> `src/power_fsm.c`, and `src/beam.c` unchanged; live WP5 is Checkpoint 3 `1.41+`); zero hardware acceptance.
+>
+> **Candidate Release 1.40:** `Dec  1 2026 20:00:00` (`SOURCE_DATE_EPOCH=1796155200`);
+> BIN 296396 B SHA256 `EE7D9C1A89B2214DA158F8704AE3E673F12530CD2EA1A59FC26566922EFF6745`;
+> UF2 592896 B SHA256 `7345F7DDC0F2ADF0FA1A54BA90C1447987AEF2B40AF3A73359D7A29BE99A5DC0`;
+> ELF 2335844 B SHA256 `409F3F67B951F7BBC490B98A7A5F1395DCB5FBC9E257706C2E821E671126A4AB` (all 3 byte-exact).
+> [Review brief](captures/review_2026-11-30_v1.40/REVIEW_BRIEF_v1.40.md),
+> [acceptance contract](captures/review_2026-11-30_v1.40/ACCEPTANCE.md).
+>
+> **Next:** run independent offline confirm review on `1.40` (`v1.29_to_v1.40.patch` +
+> `v1.23_to_v1.40.patch`, both `-p1`; `reproduce_image.ps1 -Epoch 1796155200 -VerifyOnly`;
+> `stack_bound_v140.py --self-test`). Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, fix and prepare `1.41`.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, `BURNDOWN.md`, then
+>   proceed to owner bench checks (WP0.1/WP0.3/7d dry) and Checkpoint 3 (`1.41+` `WP5` live detected shot).
+
+> ### (superseded — NOT PASSED) 2026-12-01 — Image 1.39 (Checkpoint 2 Round 10: V139-F1–F3, N1; DRY ONLY) NOT PASSED; NOT flashed
+>
+> Branch `feature/fw-shot-path` off `HEAD` `6ab47c7` (Checkpoint 1 PASS `1.29`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. **Round 1 (`1.30`), Round 2 (`1.31`,
+> [1.31 report](captures/review_2026-11-30_v1.31/INDEPENDENT_REVIEW_v1.31.md)), Round 3 (`1.32`,
+> [1.32 report](captures/review_2026-11-30_v1.32/INDEPENDENT_REVIEW_v1.32.md)), Round 4 (`1.33`,
+> [1.33 report](captures/review_2026-11-30_v1.33/INDEPENDENT_REVIEW_v1.33.md)), Round 5 (`1.34`,
+> [1.34 report](captures/review_2026-11-30_v1.34/INDEPENDENT_REVIEW_v1.34.md)), Round 6 (`1.35`,
+> [1.35 report](captures/review_2026-11-30_v1.35/INDEPENDENT_REVIEW_v1.35.md)), Round 7 (`1.36`,
+> [1.36 report](captures/review_2026-11-30_v1.36/INDEPENDENT_REVIEW_v1.36.md)), Round 8 (`1.37`,
+> [1.37 report](captures/review_2026-11-30_v1.37/INDEPENDENT_REVIEW_v1.37.md)), and Round 9 (`1.38`,
+> [1.38 report](captures/review_2026-11-30_v1.38/INDEPENDENT_REVIEW_v1.38.md)) all returned
+> NOT PASSED (DRY ONLY). Do not flash `1.39` until independent offline review returns PASS.
+> Never load rejected `1.24`–`1.28` or `1.30`–`1.38`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B**. `1.39` is DRY ONLY
+> (`STROBE_LIVE_SPAN_MAX_US = 30000u` and `STROBE_REFUSE_GATED_LIVE` enforced; `src/detect.pio`,
+> `src/power_fsm.c`, and `src/beam.c` unchanged; live WP5 is Checkpoint 3 `1.40+`); zero hardware acceptance.
+>
+> **Candidate Release 1.39:** `Dec  1 2026 19:00:00` (`SOURCE_DATE_EPOCH=1796151600`);
+> BIN 295892 B SHA256 `AFA568DC2D17DBA321A63AD4FBFDA95FDA140D326A7315C51ACFC234ED6FCC18`;
+> UF2 591872 B SHA256 `55EBF391DD1B8FD6F8A6DD7632F3B8DEB8947DE59670D8C7253A598D7BB941E4`;
+> ELF 2330856 B SHA256 `0F30F525181EB8498C6549F74B934BCBB0BF1F910F913147F6DFB50FCF59376B` (all 3 byte-exact).
+> [Review brief](captures/review_2026-11-30_v1.39/REVIEW_BRIEF_v1.39.md),
+> [acceptance contract](captures/review_2026-11-30_v1.39/ACCEPTANCE.md).
+>
+> **Next:** run independent offline confirm review on `1.39` (`v1.29_to_v1.39.patch` +
+> `v1.23_to_v1.39.patch`, both `-p1`; `reproduce_image.ps1 -Epoch 1796151600 -VerifyOnly`;
+> `stack_bound_v139.py --self-test`). Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, fix and prepare `1.40`.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, `BURNDOWN.md`, then
+>   proceed to owner bench checks (WP0.1/WP0.3/7d dry) and Checkpoint 3 (`1.40+` `WP5` live detected shot).
+
+> ### (superseded — NOT PASSED) 2026-12-01 — Image 1.38 (Checkpoint 2 Round 9: V138-F1–F3, 0 non-blocking; DRY ONLY) NOT PASSED; NOT flashed
+>
+> Branch `feature/fw-shot-path` off `HEAD` `6ab47c7` (Checkpoint 1 PASS `1.29`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. **Round 1 (`1.30`), Round 2 (`1.31`,
+> [1.31 report](captures/review_2026-11-30_v1.31/INDEPENDENT_REVIEW_v1.31.md)), Round 3 (`1.32`,
+> [1.32 report](captures/review_2026-11-30_v1.32/INDEPENDENT_REVIEW_v1.32.md)), Round 4 (`1.33`,
+> [1.33 report](captures/review_2026-11-30_v1.33/INDEPENDENT_REVIEW_v1.33.md)), Round 5 (`1.34`,
+> [1.34 report](captures/review_2026-11-30_v1.34/INDEPENDENT_REVIEW_v1.34.md)), Round 6 (`1.35`,
+> [1.35 report](captures/review_2026-11-30_v1.35/INDEPENDENT_REVIEW_v1.35.md)), Round 7 (`1.36`,
+> [1.36 report](captures/review_2026-11-30_v1.36/INDEPENDENT_REVIEW_v1.36.md)), and Round 8 (`1.37`,
+> [1.37 report](captures/review_2026-11-30_v1.37/INDEPENDENT_REVIEW_v1.37.md)) all returned
+> NOT PASSED (DRY ONLY). Do not flash `1.38` until independent offline review returns PASS.
+> Never load rejected `1.24`–`1.28` or `1.30`–`1.37`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B**. `1.38` is DRY ONLY
+> (`STROBE_LIVE_SPAN_MAX_US = 30000u` and `STROBE_REFUSE_GATED_LIVE` enforced; `src/detect.pio`,
+> `src/power_fsm.c`, and `src/beam.c` unchanged; live WP5 is Checkpoint 3 `1.39+`); zero hardware acceptance.
+>
+> **Candidate Release 1.38:** `Dec  1 2026 18:00:00` (`SOURCE_DATE_EPOCH=1796148000`);
+> BIN 294964 B SHA256 `2876CCF5395A48C67478BEAED29CCFFB0BFB553AC4F82BD0D41BDC065BAA0AA8`;
+> UF2 590336 B SHA256 `7B9036879946DBBA63F5041F39D9D52C4537535A92D8C7B029FFD6B8CF656177`;
+> ELF 2323664 B SHA256 `DE14ED8997B1A0789C37C827F2BCC42E0652752FD8BB8636970285FDF0E23A38` (all 3 byte-exact).
+> [Review brief](captures/review_2026-11-30_v1.38/REVIEW_BRIEF_v1.38.md),
+> [acceptance contract](captures/review_2026-11-30_v1.38/ACCEPTANCE.md).
+>
+> **Next:** run independent offline confirm review on `1.38` (`v1.29_to_v1.38.patch` +
+> `v1.23_to_v1.38.patch`, both `-p1`; `reproduce_image.ps1 -Epoch 1796148000 -VerifyOnly`;
+> `stack_bound_v138.py --self-test`). Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, fix and prepare `1.39`.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, `BURNDOWN.md`, then
+>   proceed to owner bench checks (WP0.1/WP0.3/7d dry) and Checkpoint 3 (`1.39+` `WP5` live detected shot).
+
+> ### (superseded — NOT PASSED) 2026-12-01 — Image 1.37 (Checkpoint 2 Round 8: V137-F1–F4, N1; DRY ONLY) NOT PASSED; NOT flashed
+>
+> Branch `feature/fw-shot-path` off `HEAD` `6ab47c7` (Checkpoint 1 PASS `1.29`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. **Round 1 (`1.30`), Round 2 (`1.31`,
+> [1.31 report](captures/review_2026-11-30_v1.31/INDEPENDENT_REVIEW_v1.31.md)), Round 3 (`1.32`,
+> [1.32 report](captures/review_2026-11-30_v1.32/INDEPENDENT_REVIEW_v1.32.md)), Round 4 (`1.33`,
+> [1.33 report](captures/review_2026-11-30_v1.33/INDEPENDENT_REVIEW_v1.33.md)), Round 5 (`1.34`,
+> [1.34 report](captures/review_2026-11-30_v1.34/INDEPENDENT_REVIEW_v1.34.md)), Round 6 (`1.35`,
+> [1.35 report](captures/review_2026-11-30_v1.35/INDEPENDENT_REVIEW_v1.35.md)), and Round 7 (`1.36`,
+> [1.36 report](captures/review_2026-11-30_v1.36/INDEPENDENT_REVIEW_v1.36.md)) all returned
+> NOT PASSED (DRY ONLY). Do not flash `1.37` until independent offline review returns PASS.
+> Never load rejected `1.24`–`1.28` or `1.30`–`1.36`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B**. `1.37` is DRY ONLY
+> (`STROBE_LIVE_SPAN_MAX_US = 30000u` and `STROBE_REFUSE_GATED_LIVE` enforced; `src/detect.pio`,
+> `src/power_fsm.c`, and `src/beam.c` unchanged; live WP5 is Checkpoint 3 `1.38+`); zero hardware acceptance.
+>
+> **Candidate Release 1.37:** `Dec  1 2026 17:00:00` (`SOURCE_DATE_EPOCH=1796144400`);
+> BIN 294980 B SHA256 `4BBFF60F854742232E27F75399E5F958094D763DFA9379FB7D9F5A6A1C3816DA`;
+> UF2 590336 B SHA256 `A51EBEEA3FE8EC6934BB53EDFEA5C76650FF9D5D7E034D1604B452FE419B44CC`;
+> ELF 2324264 B SHA256 `CC6F7B2A329F8750EF4C5EE8C46C65DC1ED320495F3714E5D55EB76057B50F05` (all 3 byte-exact).
+> [Review brief](captures/review_2026-11-30_v1.37/REVIEW_BRIEF_v1.37.md),
+> [acceptance contract](captures/review_2026-11-30_v1.37/ACCEPTANCE.md).
+>
+> **Next:** run independent offline confirm review on `1.37` (`v1.29_to_v1.37.patch` +
+> `v1.23_to_v1.37.patch`, both `-p1`; `reproduce_image.ps1 -Epoch 1796144400 -VerifyOnly`;
+> `stack_bound_v137.py --self-test`). Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, fix and prepare `1.38`.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, `BURNDOWN.md`, then
+>   proceed to owner bench checks (WP0.1/WP0.3/7d dry) and Checkpoint 3 (`1.38+` `WP5` live detected shot).
+
+> ### (superseded — NOT PASSED) 2026-12-01 — Image 1.36 (Checkpoint 2 Round 7: V136-F1–F4, N1–N2; DRY ONLY) NOT PASSED; NOT flashed
+>
+> Branch `feature/fw-shot-path` off `HEAD` `6ab47c7` (Checkpoint 1 PASS `1.29`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. **Round 1 (`1.30`), Round 2 (`1.31`,
+> [1.31 report](captures/review_2026-11-30_v1.31/INDEPENDENT_REVIEW_v1.31.md)), Round 3 (`1.32`,
+> [1.32 report](captures/review_2026-11-30_v1.32/INDEPENDENT_REVIEW_v1.32.md)), Round 4 (`1.33`,
+> [1.33 report](captures/review_2026-11-30_v1.33/INDEPENDENT_REVIEW_v1.33.md)), Round 5 (`1.34`,
+> [1.34 report](captures/review_2026-11-30_v1.34/INDEPENDENT_REVIEW_v1.34.md)), and Round 6 (`1.35`,
+> [1.35 report](captures/review_2026-11-30_v1.35/INDEPENDENT_REVIEW_v1.35.md)) all returned
+> NOT PASSED (DRY ONLY). Do not flash `1.36` until independent offline review returns PASS.
+> Never load rejected `1.24`–`1.28` or `1.30`–`1.35`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B**. `1.36` is DRY ONLY
+> (`STROBE_LIVE_SPAN_MAX_US = 30000u` and `STROBE_REFUSE_GATED_LIVE` enforced; `src/detect.pio`,
+> `src/power_fsm.c`, and `src/beam.c` unchanged; live WP5 is Checkpoint 3 `1.37+`); zero hardware acceptance.
+>
+> **Candidate Release 1.36:** `Dec  1 2026 08:00:00` (`SOURCE_DATE_EPOCH=1796112000`);
+> BIN 294804 B SHA256 `79ADFA0394B1E29938C4DAB7154C46ECAF3AFD00F015204CFC64B2A2750A1FED`;
+> UF2 589824 B SHA256 `EB29ABB01BAFB24B74A90946654DACA776A0F29956AD62EADCD4C71B66A82E7B`.
+> [Review brief](captures/review_2026-11-30_v1.36/REVIEW_BRIEF_v1.36.md),
+> [acceptance contract](captures/review_2026-11-30_v1.36/ACCEPTANCE.md).
+>
+> **Next:** run independent offline confirm review on `1.36` (`v1.29_to_v1.36.patch` +
+> `v1.23_to_v1.36.patch`, both `-p1`; `reproduce_image.ps1 -VerifyOnly`; `stack_bound_v136.py --self-test`).
+> Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, fix and prepare `1.37`.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, `BURNDOWN.md`, then
+>   proceed to owner bench checks (WP0.1/WP0.3/7d dry) and Checkpoint 3 (`1.36+` `WP5` live detected shot).
+
+> ### (superseded — NOT PASSED) 2026-12-01 — Image 1.34 (Checkpoint 2 Round 5: V134-F1–F5, N1–N3; DRY ONLY) NOT PASSED; NOT flashed
+>
+> Branch `feature/fw-shot-path` off `HEAD` `6ab47c7` (Checkpoint 1 PASS `1.29`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. **Round 1 (`1.30`), Round 2 (`1.31`,
+> [1.31 report](captures/review_2026-11-30_v1.31/INDEPENDENT_REVIEW_v1.31.md)), Round 3 (`1.32`,
+> [1.32 report](captures/review_2026-11-30_v1.32/INDEPENDENT_REVIEW_v1.32.md)), and Round 4 (`1.33`,
+> [1.33 report](captures/review_2026-11-30_v1.33/INDEPENDENT_REVIEW_v1.33.md)) all returned
+> NOT PASSED (DRY ONLY). Do not flash `1.34` until independent offline review returns PASS.
+> Never load rejected `1.24`–`1.28`, `1.30`, `1.31`, `1.32`, or `1.33`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B**. `1.34` is DRY ONLY
+> (`STROBE_LIVE_SPAN_MAX_US = 30000u` and `STROBE_REFUSE_GATED_LIVE` enforced; `src/detect.pio`,
+> `src/power_fsm.c`, and `src/beam.c` unchanged; live WP5 is Checkpoint 3 `1.35+`); zero hardware acceptance.
+>
+> **Candidate Release 1.34:** `Dec  1 2026 08:00:00` (`SOURCE_DATE_EPOCH=1796112000`);
+> BIN 293252 B SHA256 `C86853F4DB35510EF9E928DC38B919A698D583111035A5DA68E450308C54B5DF`;
+> UF2 586752 B SHA256 `1D347165F6EF6531C902E4A4B94C32154C244528CBE4A20FEBDCD3A64CC904B1`.
+> [Review brief](captures/review_2026-11-30_v1.34/REVIEW_BRIEF_v1.34.md),
+> [acceptance contract](captures/review_2026-11-30_v1.34/ACCEPTANCE.md).
+>
+> **Next:** run independent offline confirm review on `1.34` (`v1.29_to_v1.34.patch` +
+> `v1.23_to_v1.34.patch`, both `-p1`; `reproduce_image.ps1 -VerifyOnly`; `stack_bound_v134.py`).
+> Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, fix and prepare `1.35`.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, `BURNDOWN.md`, then
+>   proceed to owner bench checks (WP0.1/WP0.3/7d dry) and Checkpoint 3 (`1.35+` `WP5` live detected shot).
+
+> ### (superseded — NOT PASSED) 2026-11-30 — Image 1.33 (Checkpoint 2 Round 4: V133-F1–F6, N1–N4; DRY ONLY) NOT PASSED; NOT flashed
+>
+> Branch `feature/fw-shot-path` off `HEAD` `6ab47c7` (Checkpoint 1 PASS `1.29`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. **Round 1 (`1.30`), Round 2 (`1.31`,
+> [1.31 report](captures/review_2026-11-30_v1.31/INDEPENDENT_REVIEW_v1.31.md)), and Round 3 (`1.32`,
+> [1.32 report](captures/review_2026-11-30_v1.32/INDEPENDENT_REVIEW_v1.32.md)) all returned
+> NOT PASSED (DRY ONLY). Do not flash `1.33` until independent offline review returns PASS.
+> Never load rejected `1.24`–`1.28`, `1.30`, `1.31`, or `1.32`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B**. `1.33` is DRY ONLY
+> (`STROBE_LIVE_SPAN_MAX_US = 30000u` and `STROBE_REFUSE_GATED_LIVE` enforced; `src/detect.pio`,
+> `src/power_fsm.c`, and `src/beam.c` unchanged; live WP5 is Checkpoint 3 `1.34+`); zero hardware acceptance.
+>
+> **Candidate Release 1.33:** `Dec  1 2026 06:20:00` (`SOURCE_DATE_EPOCH=1796106000`);
+> BIN 291308 B SHA256 `80FC62CB7BBAFC90AEEF1329F214D7BB4D0A8F673FF9719714FEB02BD5BB8E47`;
+> UF2 582656 B SHA256 `E9DCB52462DBD441E19AD35662EEA343FB0BC388C21A4A768F53FAD6563F9216`.
+> [Review brief](captures/review_2026-11-30_v1.33/REVIEW_BRIEF_v1.33.md),
+> [acceptance contract](captures/review_2026-11-30_v1.33/ACCEPTANCE.md).
+>
+> **Next:** run independent offline confirm review on `1.33` (`v1.29_to_v1.33.patch` +
+> `v1.23_to_v1.33.patch`, both `-p1`; `reproduce_image.ps1 -VerifyOnly`). Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, fix and prepare `1.34`.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, `BURNDOWN.md`, then
+>   proceed to owner bench checks (WP0.1/WP0.3/7d dry) and Checkpoint 3 (`1.34+` `WP5` live detected shot).
+
+> ### (superseded — NOT PASSED) 2026-11-30 — Image 1.32 (Checkpoint 2 Round 3: V132-F1–F7, N1–N4; DRY ONLY) NOT PASSED; NOT flashed
+>
+> Branch `feature/fw-shot-path` off `HEAD` `6ab47c7` (Checkpoint 1 PASS `1.29`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. **Round 1 (`1.30`) and Round 2 (`1.31`,
+> [1.31 report](captures/review_2026-11-30_v1.31/INDEPENDENT_REVIEW_v1.31.md)) both returned
+> NOT PASSED (DRY ONLY). Do not flash `1.32` until independent offline review returns PASS.
+> Never load rejected `1.24`–`1.28`, `1.30`, or `1.31`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B**. `1.32` is DRY ONLY
+> (`STROBE_LIVE_SPAN_MAX_US = 30000u` and `STROBE_REFUSE_GATED_LIVE` enforced; `src/detect.pio`,
+> `src/power_fsm.c`, and `src/beam.c` unchanged; live WP5 is Checkpoint 3 `1.33+`); zero hardware acceptance.
+>
+> **Candidate Release 1.32:** `Dec  1 2026 05:20:00` (`SOURCE_DATE_EPOCH=1796102400`);
+> BIN 288260 B SHA256 `2A8CF3D6FF1C2E0B69A6E3AD7EE651C8F60B87A1F990507CB269A8685BE475CE`;
+> UF2 577024 B SHA256 `8CF7CAE724AE79A8633FB251A143399DE7C232DC783DC4C8B24026F2F519669F`.
+> [Review brief](captures/review_2026-11-30_v1.32/REVIEW_BRIEF_v1.32.md),
+> [acceptance contract](captures/review_2026-11-30_v1.32/ACCEPTANCE.md).
+>
+> **Next:** run independent offline confirm review on `1.32` (`v1.29_to_v1.32.patch` +
+> `v1.23_to_v1.32.patch`, both `-p1`; `reproduce_image.ps1 -VerifyOnly`). Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, fix and prepare `1.33`.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, `BURNDOWN.md`, then
+>   proceed to owner bench checks (WP0.1/WP0.3/7d dry) and Checkpoint 3 (`1.33+` `WP5` live detected shot).
+
+> ### (superseded — NOT PASSED) 2026-11-30 — Image 1.31 (Checkpoint 2 Round 2: V131-F1–F9, N1–N5; DRY ONLY) NOT PASSED; NOT flashed
+>
+> Branch `feature/fw-shot-path` off `HEAD` `6ab47c7` (Checkpoint 1 PASS `1.29`) / `main`
+> (`9f532ef`, reviewed `1.23`), uncommitted. **Round 1 candidate `1.30` returned NOT PASSED**
+> (`V130-F1`–`F6`, `N1`–`N3`). **Do not flash `1.31` until independent offline review returns
+> PASS. Never load rejected `1.24`–`1.28` or `1.30`.**
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B**. `1.31` is DRY ONLY
+> (`STROBE_LIVE_SPAN_MAX_US = 30000u` and `STROBE_REFUSE_GATED_LIVE` enforced; `src/detect.pio`,
+> `src/power_fsm.c`, and `src/beam.c` unchanged); zero hardware acceptance.
+>
+> **Candidate Release 1.31:** `Dec  1 2026 04:06:40` (`SOURCE_DATE_EPOCH=1796098000`);
+> BIN 286172 B SHA256 `AEF6BB1D62A93D641E0CAB50DE1098BCA46B427D03D044A974D9AF01F9C5B866`;
+> UF2 572416 B SHA256 `D5D8DBEC1088D8EFEF15980E31F47E819A6C2680A7191BF0BE8D606EBDD1C423`.
+> [Review brief](captures/review_2026-11-30_v1.31/REVIEW_BRIEF_v1.31.md),
+> [acceptance contract](captures/review_2026-11-30_v1.31/ACCEPTANCE.md).
+>
+> **Next:** run independent offline confirm review on `1.31` (`v1.29_to_v1.31.patch` +
+> `v1.23_to_v1.31.patch`, both `-p1`). Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, fix and prepare `1.32`.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, `BURNDOWN.md`, then
+>   proceed to owner bench checks (WP0.1/WP0.3/7d dry) and Checkpoint 3 (`WP5` live detected shot).
+
+> ### (superseded — NOT PASSED) 2026-11-30 — Image 1.30 (Checkpoint 2 Round 1: V130-F1–F6, N1–N3) NOT PASSED; NOT flashed
+>
+> Branch `feature/fw-shot-path` off `main` (`9f532ef`, reviewed 1.23), uncommitted. **Do not
+> flash 1.30 until independent offline review returns PASS. Never load rejected `1.24`–`1.28`.**
+> Checkpoint 1 (`1.29`, `WP0`–`WP2`) passed offline software review ([1.29 PASS report](captures/review_2026-11-30_v1.29/INDEPENDENT_REVIEW_v1.29.md)).
+> Board 5 (COM10) stays on bought **1.12 in A, r5 in B**. `1.30` is DRY ONLY (`STROBE_LIVE_SPAN_MAX_US
+> = 30000u` and `STROBE_REFUSE_GATED_LIVE` enforced); zero hardware acceptance.
+>
+> **Candidate Release 1.30:** `Dec  1 2026 02:28:29` (`SOURCE_DATE_EPOCH=1796092109`);
+> BIN 283852 B SHA256 `298BEF9160AA48F86CF9FD4186DE313C5C383D055E91262A8C14C8945EB3ACE2`;
+> UF2 567808 B SHA256 `ADDC157380B67C19365EFE4EA922190D1E791D6A0931653152B589EE641E6A61`.
+> [Review brief](captures/review_2026-11-30_v1.30/REVIEW_BRIEF_v1.30.md),
+> [acceptance contract](captures/review_2026-11-30_v1.30/ACCEPTANCE.md).
+>
+> **Next:** run independent offline review on `1.30` (`v1.29_to_v1.30.patch` (`-p2`) + `v1.23_to_v1.30.patch` (`-p1`)).
+> Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, snapshot `1.30`, fix and prepare `1.31`.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, `BURNDOWN.md`, then
+>   proceed to owner bench checks (WP0.1/WP0.3/7d dry) and Checkpoint 3 (`WP5` live detected shot).
+
+> ### (Checkpoint 1 PASS baseline) 2026-11-30 — Image 1.29 (Checkpoint 1: WP0–WP2) PASSED independent offline review (software/artifact gate only); NOT flashed
+>
+> Branch `feature/fw-shot-path` off `main` (`9f532ef`, reviewed 1.23), uncommitted and ready for
+> owner commit if desired. **Independent review of `1.29` returned PASS** with **0 blocking
+> `V129-F`** findings and 3 non-blocking notes (`V129-N1`–`N3` for Checkpoint 2):
+> [PASS report](captures/review_2026-11-30_v1.29/INDEPENDENT_REVIEW_v1.29.md),
+> [closure brief](captures/review_2026-11-30_v1.29/REVIEW_BRIEF_v1.29.md),
+> [acceptance contract](captures/review_2026-11-30_v1.29/ACCEPTANCE.md).
+> **Never load rejected images `1.24`–`1.28`.** Board 5 (COM10) stays on bought **1.12 in A,
+> r5 in B**. Software and artifact gate only — zero hardware or flash acceptance yet.
+>
+> **Reviewed Release 1.29:** `Dec  1 2026 01:20:08` (`SOURCE_DATE_EPOCH=1796088008`);
+> BIN 271468 B SHA256 `7A35EEFC88043F38D433A634FB91FBBCA1F5BC1B69666475FEF91C44A8F70E57`;
+> UF2 543232 B SHA256 `E523062E245D9429BA14E3E44968AC39C4ADC95FEC659114FAD91BAE6C025F4F`.
+>
+> **Next:** commit Checkpoint 1 (`1.29`) when owner approves, then proceed to **Checkpoint 2
+> (`1.30`)**: `WP3` dry detected shot (preserving `detect_shot.h`'s PC/FIFO/RXSTALL observation
+> contract!) + `WP4` calibration + `WP6` dry-only Protocol 5, folding in `V129-N1`–`N3`.
+> Separate owner-run hardware gates (§8.11 Step 0, Step 6.3b, 7c.2, WP0.3) remain open.
+
+> ### (superseded submission) 2026-11-30 — Image 1.27 NOT PASSED (V127-F1–F3, N1); 1.28 closure candidate submitted for independent confirm review
+>
+> Branch `feature/fw-shot-path` off `main` (`9f532ef`, reviewed 1.23). **Do not flash 1.28
+> until independent confirm review returns PASS. Never load rejected 1.24, 1.25, 1.26, or 1.27**
+> ([1.27 report](captures/review_2026-11-30_v1.27/INDEPENDENT_REVIEW_v1.27.md)). Board 5
+> (COM10) stays on bought **1.12 in A, r5 in B**; image **1.23** remains the latest
+> independently reviewed release (see below for §8.11 Step 0). Zero hardware acceptance on 1.28.
+>
+> **Candidate Release 1.28:** `Nov 30 2026 19:09:33` (`SOURCE_DATE_EPOCH=1796065773`);
+> BIN 271508 B SHA256 `BDECAC5CEE168CCF8DE55473920C64FC92703BDD310A9E404B2F545D1EA53BEF`;
+> UF2 543232 B SHA256 `25B20E59168D628437944D0D7AE402FB60A0F32C5347154A5246001726F0380F`.
+> [Closure brief](captures/review_2026-11-30_v1.28/REVIEW_BRIEF_v1.28.md),
+> [acceptance contract](captures/review_2026-11-30_v1.28/ACCEPTANCE.md).
+>
+> **Next:** run independent confirm review on `1.28` (`v1.27_to_v1.28.patch` (`-p2`) + `v1.23_to_v1.28.patch` (`-p1`)).
+> Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, snapshot `1.28`, fix and prepare `1.29` per `HANDOFF.md` §4.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, then proceed to
+>   Checkpoint 2 (`WP3` dry detected shot + `WP4` calibration + `WP6` dry-only Protocol 5).
+
+> ### (superseded submission) 2026-11-30 — Image 1.26 NOT PASSED (V126-F1–F4, N1–N2); 1.27 closure candidate submitted for independent confirm review
+>
+> Branch `feature/fw-shot-path` off `main` (`9f532ef`, reviewed 1.23). **Do not flash 1.27
+> until independent confirm review returns PASS. Never load rejected 1.24, 1.25, or 1.26**
+> ([1.26 report](captures/review_2026-11-30_v1.26/INDEPENDENT_REVIEW_v1.26.md)). Board 5
+> (COM10) stays on bought **1.12 in A, r5 in B**; image **1.23** remains the latest
+> independently reviewed release (see below for §8.11 Step 0). Zero hardware acceptance on 1.27.
+>
+> **Candidate Release 1.27:** `Nov 30 2026 18:21:44` (`SOURCE_DATE_EPOCH=1796062904`);
+> BIN 271220 B SHA256 `590A59228E964FBACAEDB927C2A69C6A8CB8E3DDA62C89FE5A18E5D6CDC2928F`;
+> UF2 542720 B SHA256 `B098A3AB19C170329E0B7CAA86FA11A85D86D5876FF58636CBE3AC4A61A7AF1B`.
+> [Closure brief](captures/review_2026-11-30_v1.27/REVIEW_BRIEF_v1.27.md),
+> [acceptance contract](captures/review_2026-11-30_v1.27/ACCEPTANCE.md).
+>
+> **Next:** run independent confirm review on `1.27` (`v1.26_to_v1.27.patch` + `v1.23_to_v1.27.patch`).
+> Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, snapshot `1.27`, fix and prepare `1.28` per `HANDOFF.md` §4.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, then proceed to
+>   Checkpoint 2 (`WP3` dry detected shot + `WP4` calibration + `WP6` dry-only Protocol 5).
+
+> ### (superseded submission) 2026-11-30 — Image 1.25 NOT PASSED (V125-F1–F3, N1–N2); 1.26 submitted for independent confirm review
+>
+> Branch `feature/fw-shot-path` off `main` (`9f532ef`, reviewed 1.23). **Do not flash 1.26
+> until independent confirm review returns PASS. Never load rejected 1.24 or 1.25**
+> ([1.25 report](captures/review_2026-11-30_v1.25/INDEPENDENT_REVIEW_v1.25.md)). Board 5
+> (COM10) stays on bought **1.12 in A, r5 in B**; image **1.23** remains the latest
+> independently reviewed release (see below for §8.11 Step 0). Zero hardware acceptance on 1.26.
+>
+> **Candidate Release 1.26:** `Nov 30 2026 16:41:37` (`SOURCE_DATE_EPOCH=1796056897`);
+> BIN 270852 B SHA256 `28EA19A77CDBDAAB8F58048B14EF5F5C4453949E176F17CAB9F411EDB6B15663`;
+> UF2 542208 B SHA256 `E0E25D2F364F0391E03DB0D535B14C65B4CCA946A0BDEC962E3C6F6482C5B4C7`.
+> [Confirm brief](captures/review_2026-11-30_v1.26/REVIEW_BRIEF_v1.26.md),
+> [acceptance contract](captures/review_2026-11-30_v1.26/ACCEPTANCE.md).
+>
+> **Next:** run independent confirm review on `1.26` (`v1.25_to_v1.26.patch` + `v1.23_to_v1.26.patch`).
+> Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, snapshot `1.26`, fix and prepare `1.27` per `HANDOFF.md` §4.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, then proceed to
+>   Checkpoint 2 (`WP3` dry detected shot + `WP4` calibration + `WP6` dry-only Protocol 5).
+
+> ### (superseded submission) 2026-11-30 — Image 1.24 NOT PASSED (V124-F1–F6, N1–N4); 1.25 submitted for independent confirm review
+>
+> Branch `feature/fw-shot-path` off `main` (`9f532ef`, reviewed 1.23). **Do not flash 1.25
+> until independent confirm review returns PASS. Never load rejected 1.24**
+> ([1.24 report](captures/review_2026-11-30_v1.24/INDEPENDENT_REVIEW_v1.24.md)). Board 5
+> (COM10) stays on bought **1.12 in A, r5 in B**; image **1.23** remains the latest
+> independently reviewed release (see below for §8.11 Step 0). Zero hardware acceptance on 1.25.
+>
+> **Candidate Release 1.25:** `Nov 30 2026 16:01:18` (`SOURCE_DATE_EPOCH=1796054478`);
+> BIN 270444 B SHA256 `CDF3868AC88FFECBDA5C81D6B310BFFFEC60A8068A5F89416B4D2DE32EACD970`;
+> UF2 541184 B SHA256 `DD30C54EE830DCFEF87433CF6EE358672A119F28BD116059A1BCCA7BD53E903E`.
+> [Confirm brief](captures/review_2026-11-30_v1.25/REVIEW_BRIEF_v1.25.md),
+> [acceptance contract](captures/review_2026-11-30_v1.25/ACCEPTANCE.md).
+>
+> **Next:** run independent confirm review on `1.25` (`v1.24_to_v1.25.patch` + `v1.23_to_v1.25.patch`).
+> Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve verdict/evidence, snapshot `1.25`, fix and prepare `1.26` per `HANDOFF.md` §4.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, then proceed to
+>   Checkpoint 2 (`WP3` dry detected shot + `WP4` calibration + `WP6` dry-only Protocol 5).
+
+> ### (superseded submission) 2026-11-30 — Image 1.24 (WP0–WP2) submitted for independent review; do not flash
+>
+> Branch `feature/fw-shot-path` off `main` (`9f532ef`, reviewed 1.23). **Do not flash 1.24
+> until independent review returns PASS.** Board 5 (COM10) stays on bought **1.12 in A,
+> r5 in B**; image **1.23** remains the latest independently reviewed release (see below
+> for §8.11 Step 0). No hardware acceptance on 1.24 yet (software/host/PIO-sim only).
+>
+> **Candidate Release 1.24:** `Nov 30 2026 15:14:03` (`SOURCE_DATE_EPOCH=1796051643`);
+> BIN 270380 B SHA256 `E9FE426F30823BA1B02F4BE2A0421751D312B941D835D4AB4F2D06393E93AA4C`;
+> UF2 541184 B SHA256 `BEFDB16880FFB24716D607E370358CCDF53013DAEEB5A6A4F5106E3AD318D542`.
+> [Review brief](captures/review_2026-11-30_v1.24/REVIEW_BRIEF_v1.24.md),
+> [acceptance contract](captures/review_2026-11-30_v1.24/ACCEPTANCE.md).
+>
+> **Next:** run the independent review on `1.24` (`feature/fw-shot-path` /
+> `v1.23_to_v1.24.patch`). Keep submitted code frozen during review.
+> - **NOT PASSED:** preserve the verdict and findings, fix cleanly, bump version per
+>   `HANDOFF.md` §4, and resubmit.
+> - **PASSED:** record verdict in §0/§6/here, `HANDOFF.md`, `CHANGELOG.md`, then optionally
+>   bench-verify WP0 (`stat` loop latency) and WP1 (`strobe prof`), and proceed to
+>   Checkpoint 2 (`WP3` dry detected shot + `WP4` calibration + `WP6` dry-only Protocol 5).
 
 > ### 2026-11-27 — Image 1.23 software review PASS; §8.11 Step 0 is next
 >

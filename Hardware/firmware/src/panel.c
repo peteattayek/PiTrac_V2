@@ -4,6 +4,7 @@
 #include "board.h"
 #include "safe_state.h"
 #include "power_fsm.h"
+#include "shot.h"
 
 #include "hardware/pwm.h"
 #include "hardware/gpio.h"
@@ -142,7 +143,21 @@ void panel_update(void) {
         pwr = pattern_pct(panel_pattern_for_state(), power_state_elapsed_ms());
     }
 
-    int rdy = (s_ovr_rdy >= 0) ? s_ovr_rdy : (s_ready ? 100 : 0);
+    int rdy;
+    if (s_ovr_rdy >= 0) {
+        rdy = s_ovr_rdy;
+    } else if (fault_current() != FAULT_NONE) {
+        rdy = 0;
+    } else {
+        const shot_state_t st = shot_state();
+        if (st == SHOT_ARMED) {
+            rdy = 100;
+        } else if (st == SHOT_SETTLING) {
+            rdy = ((t % 500u) < 250u) ? 100 : 0;   // 2 Hz blink while settling
+        } else {
+            rdy = s_ready ? 100 : 0;
+        }
+    }
 
     set_pct(s_slice_pwr, s_chan_pwr, pwr);
     gpio_put(PIN_READY_LED, rdy >= READY_ON_PCT);

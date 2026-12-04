@@ -47,7 +47,8 @@ def main():
             # At column 0: the first character a letter, so an indented call that
             # happens to end its line in ` {` is not taken for a definition (image
             # 1.14: `!parse_u32_in(argv[3], ...)) {` inside `beam sweep` was).
-            pat = r'^(?:static )?[A-Za-z_][^\n(]*\b' + re.escape(name) + r'\([^\n]*\) \{\n.*?^\}'
+            pat = (r'^(?:static )?[A-Za-z_][^\n(]*(?:__not_in_flash_func\(' + re.escape(name)
+                   + r'\)|\b' + re.escape(name) + r')\([^;{}]*\) \{\n.*?^\}')
             found = re.findall(pat, text, re.M | re.S)
             if len(found) != 1:
                 sys.exit(f'extract_functions.py: {name}() found {len(found)} times in {src}')

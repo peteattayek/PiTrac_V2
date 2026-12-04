@@ -3,14 +3,17 @@
 // adc_engine.h -- the RP2350 has ONE SAR at 500 ksps aggregate. Everything that
 // wants analog has to share it, so allocation is explicit rather than ad hoc.
 //
-// Modes (this resolves an ambiguity the .md leaves open -- its "Mode A"
-// round-robin over ch1/ch2/ch5/ch7 is wrong for the armed state, because the
-// detect signal and the mic both want to free-run):
+// Modes:
 //
 //   IDLE  : round-robin {5V_IN, TIA, DETECT, MIC} @ 125 ksps each. Health only.
-//   ARMED : round-robin {DETECT, MIC}             @ 250 ksps each.
-//           DETECT: LPF is 15.9 kHz -> 8x oversampled.
-//           MIC:    band-pass to 24 kHz -> 10x oversampled.
+//   ARMED : round-robin {5V_IN, TIA, DETECT, MIC} @ 125 ksps each (Option B,
+//           V130-F2). Identical channel set and S/H settling order (ch7 -> ch1)
+//           as IDLE so adc_5vin_read() stays ADC_5VIN_FRESH continuously while
+//           SHOT_ARMED, while giving 4096 samples/ch (32.768 ms) that fit 1:1
+//           into shot.c's 4096-sample snapshot buffers with decim = 1.
+//           DETECT: LPF is 15.9 kHz -> ~8x oversampled.
+//           MIC:    band-pass to 24 kHz -> ~5.2x oversampled.
+//           Enters with a 32 KB 0x8000 poison fill so unwritten slots fail closed.
 //   BURST : {CURRENT} only                        @ 500 ksps.
 //           Per-pulse strobe current plateaus across the burst window.
 
@@ -37,6 +40,15 @@ void       adc_engine_init(void);
 void       adc_engine_set_mode(adc_mode_t m);
 adc_mode_t adc_engine_mode(void);
 
+// Exclusive ADC ownership for the shot sequencer (V130-F3). While shot owns
+// the ADC, disruptive bench operations (adc_capture, adc_capture_triggered,
+// adc_read_avg, adc_ring_probe) refuse before touching DMA. While a bench
+// capture owns the ADC, adc_engine_set_mode() refuses so ring DMA and capture
+// DMA can never overlap on DREQ_ADC.
+void       adc_engine_set_shot_owned(bool owned);
+bool       adc_engine_shot_owned(void);
+bool       adc_engine_bench_capture_active(void);
+
 // ---------------------------------------------------------------------------
 // CONTINUOUS DMA RING  (ARCHITECTURE.md A1)
 //
@@ -56,7 +68,7 @@ adc_mode_t adc_engine_mode(void);
 // de-interleaved sample after that is mislabelled.
 //
 //   IDLE  4 ch @ 125 ksps -> 4096 samples/ch = 32.8 ms of history per channel
-//   ARMED 2 ch @ 250 ksps -> 8192 samples/ch = 32.8 ms per channel
+//   ARMED 4 ch @ 125 ksps -> 4096 samples/ch = 32.8 ms of history per channel
 //   BURST 1 ch @ 500 ksps -> 16384 samples   = 32.8 ms
 //
 // 32.8 ms covers a ball transit down to about 1.4 m/s, which spans the whole
@@ -69,7 +81,7 @@ adc_mode_t adc_engine_mode(void);
 // Costs no conversions and disturbs nothing.
 //
 // Returns false if the ring is not running, or if `chan` is not part of the
-// current mode's round-robin set -- e.g. ch1 while ARMED, which is {5,7}. The
+// current mode's round-robin set -- e.g. ch1 while BURST, which is {0}. The
 // caller decides what to do about that; adc_read_5vin_volts() holds its last
 // good value.
 bool adc_ring_avg(unsigned chan, unsigned n, uint16_t *out_code);
@@ -85,11 +97,92 @@ bool adc_ring_avg(unsigned chan, unsigned n, uint16_t *out_code);
 // reports only the prefix it can vouch for -- so a short return means "the ring
 // lapped me", not an error.
 //
-// ALWAYS ASK FOR THE DEPTH YOU NEED, NOT THE MAXIMUM. A full 8192-sample read in
-// ARMED takes ~0.3-0.5 ms and reliably loses its tail; a few hundred samples is
-// never at risk. For a transit, size the request from the measured transit time
-// plus margin.
+// ALWAYS ASK FOR THE DEPTH YOU NEED, NOT THE MAXIMUM. A full 4096-sample/ch read
+// in 4-ch ARMED takes ~0.2-0.3 ms and risks losing its tail; a few hundred
+// samples is never at risk. For a transit, size the request from the measured
+// transit time plus margin.
 size_t adc_ring_history(unsigned chan, uint16_t *dst, size_t n);
+
+// ---------------------------------------------------------------------------
+// ARMED RING SNAPSHOT (WP2.4; SHOT_PATH_PLAN.md / ARCHITECTURE.md A9; V130-F2)
+//
+// Copies the most recent `need_samples_per_ch` samples of ch5 (detect) and, if
+// ch7_dst != NULL, ch7 (mic) out of the ARMED {1,2,5,7} 4-channel ring
+// (125 ksps/ch, 4096 samples/ch = 32.768 ms) newest-first BEFORE switching the
+// ring to BURST or IDLE. Fits 1:1 into 4096-sample buffers with decim = 1; if a
+// caller supplies a smaller cap_per_ch < usable_groups, box-decimates by 2x
+// (62.5 ksps). Leaves the ring running untouched.
+//
+// Integrity & ownership guarantees (V124-F1/F2/F3, V125-F3/N1/N2, V126-F3/N1/N2):
+//   - Single-core Core 0 ownership: pico_multicore is not linked.
+//     adc_engine_set_mode() is single-owner and non-reentrant (nested calls are
+//     refused via s_mode_busy under IRQ mask; moving ADC work to Core 1 in a
+//     future phase requires upgrading these short IRQ-masked sections to RP2350
+//     hardware spinlocks).
+//   - Single-owner wrap tracker (V126-F3, V127-N1): s_ring_prev_w /
+//     s_ring_wrapped are written ONLY by ring_start() (reset to 0 / false) and
+//     adc_ring_poll_wrap() (DMA index read + wrap update indivisible inside
+//     save_and_disable_interrupts). adc_armed_snapshot() is strictly READ-ONLY
+//     on wrap-tracker state: it never publishes indices back into shared
+//     history. Structurally, it masks interrupts ONLY around its opening and
+//     closing register/generation/timestamp brackets, while the entire sample
+//     copy loop (and ring_start()'s ARMED 32 KB poison fill) runs outside both
+//     brackets. Entry precondition: called on Core 0 with interrupts enabled
+//     (brackets save and restore the caller's incoming PRIMASK; they do not
+//     force interrupts on).
+//   - Single-generation binding (V125-F3): opening and closing brackets verify
+//     that the same ARMED {1,2,5,7} generation owns the ring; rate_hz is derived
+//     from the generation's captured stride.
+//   - Conservative time bracket starts BEFORE w_before and ends AFTER w_after;
+//     any elapsed >= ADC_ARMED_LAP_GUARD_US (28 ms < 32.768 ms revolution at
+//     500 ksps) or clock rollback sets meta->lapped = true.
+//   - Bounded strictly to current-generation history (tracked via DMA WRITE_ADDR
+//     wrap + 0x8000 ring poison on entering ARMED; BURST and IDLE skip the 32 KB
+//     fill to keep 1.23 mode-switch latency, V125-N2).
+//
+// Return & metadata contract (4 mutually exclusive outcomes; V126-N1):
+//   1. Ineligible call -> returns false; valid_samples == 0, hw_err == false,
+//      conv_err == false, truncated == false (bad arguments, or ring not
+//      running in ADC_MODE_ARMED {1,2,5,7} at entry, e.g. BURST/IDLE/OFF).
+//   2. Pre-wrap zero settled groups -> returns false; valid_samples == 0,
+//      truncated == true, hw_err == false, conv_err == false (eligible ARMED
+//      ring before 8 raw slots = 2 groups have been written).
+//   3. Integrity failure -> returns false; valid_samples == 0, hw_err == true
+//      and/or conv_err == true, truncated == false (FCS.OVER/UNDER, DMA bus
+//      error, generation/mode/layout change during snapshot, or bit 15 ERR /
+//      unwritten poison on any copied/averaged sample of a requested channel).
+//      Destination buffers must be discarded.
+//   4. Successful copy -> returns true; valid_samples > 0, hw_err == false,
+//      conv_err == false, rate_hz == 125000/decim. lapped == true warns that
+//      DMA may have overwritten the tail or the guard bracket >= 28 ms (consumer
+//      must invalidate speed). truncated == true iff valid_samples * decim <
+//      original need_samples_per_ch (covers ring capacity clamp, pre-wrap
+//      history limit, cap_per_ch clamp, and odd 2x rounding; V125-N1).
+// ---------------------------------------------------------------------------
+#define ADC_ARMED_LAP_GUARD_US   28000u
+#define ADC_ARMED_MOTION_WAIT_US 32u
+
+typedef struct {
+    size_t   valid_samples;   // > 0 iff return true; 0 on all false paths
+    uint32_t rate_hz;         // effective per-channel sample rate (125000 or 62500)
+    uint8_t  decim;           // 1 or 2
+    bool     lapped;          // true if DMA overwrote tail or time bracket >= 28 ms
+    bool     hw_err;          // true on FCS.OVER/UNDER, DMA error, stalled ring, or mode/gen change
+    bool     conv_err;        // true if any copied/averaged sample had bit 15 (ERR) set
+    bool     truncated;       // true on shortened OK copy or pre-wrap 0-pair; false on errors/ineligible
+    uint64_t t_snap_us;       // conservative bracket start (read before w_before)
+    uint64_t t_newest_min_us; // conservative lower bound on newest copied ch5[0] sample time
+    uint64_t t_newest_max_us; // conservative upper bound on newest copied ch5[0] sample time
+} adc_armed_snap_meta_t;
+
+bool adc_armed_snapshot(size_t need_samples_per_ch,
+                        uint16_t *ch5_dst, uint16_t *ch7_dst,
+                        size_t cap_per_ch,
+                        adc_armed_snap_meta_t *meta);
+
+// Poll DMA WRITE_ADDR progress to detect the current generation's first wrap.
+// Safe and cheap; called from detect_service() on every pitrac_service() pass.
+void adc_ring_poll_wrap(void);
 
 bool adc_ring_running(void);
 
@@ -172,14 +265,88 @@ size_t adc_ring_written(void);
 // -- the strobe's PIO enable -- in the same section. false if the index did not
 // tick within a bounded spin (~tens of us): the ring is not acquiring.
 typedef struct {
-    size_t   w;        // write index just after the issue
-    uint32_t tick_lo;  // SysTick (24-bit, counts DOWN at clk_sys) read before the issue
-    uint32_t bracket;  // cycles from tick_lo to the reading after the issue
-    uint64_t t_us;     // time_us_64(), read after the bracket closed
-    uint32_t gen;      // ring generation: changes whenever the ring is restarted
+    size_t   w;             // write index just after the issue (mod ADC_RING_SAMPLES)
+    uint64_t total_samples; // monotonic samples written in this generation (survives CAM_WAIT wrap)
+    uint32_t tick_lo;       // SysTick (24-bit, counts DOWN at clk_sys) read before the issue
+    uint32_t bracket;       // cycles from tick_lo to the reading after the issue
+    uint64_t t_us;          // time_us_64(), read after the bracket closed
+    uint32_t gen;           // ring generation: changes whenever the ring is restarted
 } adc_ring_snap_t;
 
 bool adc_ring_snapshot(adc_ring_snap_t *s);
+
+// F2 + F3: Hardware timer-alarm bounded BURST stop with SRAM hardware handoff
+// to a dedicated 1,024-sample IDLE ring so +5V_IN (ch1) monitoring resumes in
+// hardware <= 32,000 us while preserving the 32 KiB BURST ring s_ring[] intact
+// for deferred foreground copy & analysis.
+#define ADC_IDLE_RING_SAMPLES 1024u
+
+typedef enum {
+    ADC_RETARGET_ARMED = 0,       // rescheduled cleanly; not yet fired
+    ADC_RETARGET_ALREADY_STOPPED, // original stop already completed; witness preserved!
+    ADC_RETARGET_KEPT_OLD,        // F2: replacement alarm alloc failed; existing stop alarm kept active!
+    ADC_RETARGET_FAILED,          // wrong gen, inactive, or no active stop alarm exists
+} adc_retarget_t;
+
+bool           adc_ring_arm_burst_stop(uint64_t stop_at_us);
+// V151-F2: Arm independent <= 32 ms supply-recovery alarm BEFORE adc_run(false)
+// stops the prior ARMED/IDLE ch1 stream, then bind it atomically to BURST gen.
+bool           adc_ring_arm_pre_burst_stop(uint64_t stop_at_us);
+// V153-F5: RP2350 DMA has an 8-entry shared transfer FIFO (datasheet §12.6.2 /
+// §12.6.4), and address-wrapping disables in-flight WRITE_ADDR adjustment.
+// Ordinary ring readers withhold ADC_RING_INFLIGHT_WORDS (8 raw words = 2 full
+// 4-ch groups) behind WRITE_ADDR so every advertised sample has retired to SRAM
+// even under a full queued burst of in-flight writes.
+#define ADC_RING_INFLIGHT_WORDS 8u
+
+bool           adc_ring_bind_burst_stop_gen(void);
+adc_retarget_t adc_ring_retarget_burst_stop(uint32_t gen, uint64_t new_stop_at_us);
+void           adc_ring_cancel_burst_stop(void);
+// V153-F1/F6: Release frozen BURST record ownership in s_ring[] on discard/abort
+// without cancelling an active <= 31,500 us ch1 supply-recovery alarm (V153-F3).
+void           adc_ring_release_frozen_burst(void);
+// V153-F2/F6 + V158-F3: Supply acquisition health and handoff status for Phase B
+// admission and TAIL_WAIT/TAIL_RUN supervision. Distinguishes a healthy hardware
+// stream that merely needs one confirming post-gap retired-ch1 observation
+// (ADC_SUPPLY_NEEDS_CONFIRM) from a terminal supply fault (ADC_SUPPLY_UNHEALTHY).
+typedef enum {
+    ADC_SUPPLY_UNHEALTHY = 0,
+    ADC_SUPPLY_NEEDS_CONFIRM,
+    ADC_SUPPLY_HEALTHY,
+} adc_supply_health_t;
+
+adc_supply_health_t adc_ring_supply_health(void);
+bool           adc_ring_supply_healthy(void);
+bool           adc_ring_dma_is_unsafe(void);
+bool           adc_ring_on_idle_handoff(void);
+bool           adc_ring_burst_stopped(adc_ring_snap_t *snap_out);
+bool           adc_ring_burst_stop_armed_for(uint32_t gen);
+// F4: Non-blocking SRAM-alarm start-snapshot request for RING_WAIT (zero spin in shot_step).
+bool           adc_ring_request_en_snap(void);
+bool           adc_ring_en_snap_ready(adc_ring_snap_t *snap_out);
+uint64_t       adc_ring_total_samples(void);
+
+// F4 + F5 + F6: Non-blocking ring stop, copy, and unified IDLE recovery for WP5
+// live detected shots (zero busy_wait_us(), zero unbounded SDK adc_fifo_drain()
+// READY loop, zero 100 us dma_stop_safely() spin).
+typedef enum {
+    ADC_NB_STOP_WAIT = 0,  // conversion or DMA stop still draining
+    ADC_NB_STOP_DONE,      // ring cleanly halted (or hardware handoff already froze s_ring[])
+    ADC_NB_STOP_FAIL,      // DMA stop timed out (s_ring_dma_unsafe set) or ring not running
+} adc_nb_stop_t;
+
+void          adc_ring_nb_stop_begin(void);
+adc_nb_stop_t adc_ring_nb_stop_poll(void);
+bool          adc_ring_nb_stop_pending(void);
+size_t        adc_ring_nb_copy(unsigned chan, uint64_t since_us, uint16_t *dst, size_t cap,
+                               bool *overran, uint64_t *stop_us, size_t *written);
+// F5: Non-blocking BURST start when the previous ring is already stopped (zero dma_stop_safely).
+bool          adc_engine_start_burst_nb(void);
+// F5: Unified cancel/finish path independent of old published s_mode -- ensures
+// any pending non-blocking stop or handoff finishes cleanly and restores an
+// actually running ADC_MODE_IDLE (START_MANY == 1) or surfaces ADC_5VIN_STALLED.
+void          adc_engine_ensure_idle_nb(void);
+void          adc_engine_service(void);
 
 // clk_sys cycles per ADC sample (300 at 150 MHz), or 0 if clk_sys is not an
 // exact multiple of the ADC's 500 ksps -- then no coverage check can pass.
@@ -246,11 +413,15 @@ bool adc_ring_probe(adc_ring_probe_t *p);
 
 typedef struct {
     const uint16_t *base;
-    size_t          mask;      // ADC_RING_SAMPLES - 1
-    size_t          newest;    // raw ring index of the newest sample of `chan`
-    unsigned        stride;    // round-robin channel count
-    uint32_t        rate_hz;   // PER-CHANNEL sample rate in the current mode
-    size_t          w_at_snap; // raw write index when the view was taken
+    size_t          mask;          // active ring samples - 1 (16383 main, 1023 handoff IDLE)
+    size_t          newest;        // raw ring index of the newest sample of `chan`
+    unsigned        stride;        // round-robin channel count
+    uint32_t        rate_hz;       // PER-CHANNEL sample rate in the current mode
+    size_t          w_at_snap;     // raw write index when the view was taken
+    uint32_t        gen;           // F8: active-ring generation bound to base/mask/layout
+    size_t          valid_samples; // V151-F4: committed samples of `chan` in this generation
+    uint64_t        taken_us;      // V151-F4: timestamp for full-wrap expiry detection
+    uint64_t        taken_total;   // V151-F4: monotonic raw write count at snapshot
 } adc_ring_view_t;
 
 // false if the ring is stopped or `chan` is not in the current round-robin set.
@@ -264,9 +435,8 @@ static inline uint16_t adc_ring_view_at(const adc_ring_view_t *v, size_t k) {
 // Has the DMA lapped far enough to have overwritten sample `oldest_k`?
 bool adc_ring_view_valid(const adc_ring_view_t *v, size_t oldest_k);
 
-// Per-channel sample rate for the current mode: 125k IDLE, 250k ARMED, 500k
-// BURST. Recorded per pass, because a pass captured in IDLE and one captured in
-// ARMED have different time bases and the host must not have to guess.
+// Per-channel sample rate for the current mode: 125k IDLE, 125k ARMED (4-ch
+// Option B {1,2,5,7}), 500k BURST. Recorded per pass so consumers never guess.
 uint32_t adc_ring_channel_rate_hz(void);
 
 // Samples of `chan` currently held. ADC_RING_SAMPLES / stride.
@@ -288,17 +458,57 @@ float    adc_read_volts(unsigned chan, unsigned n);
 // This is the discriminator that decides whether we are allowed to close the
 // +5V latch: ~2.30-2.35 V at the pin on USB-C power vs ~2.60 V on the Meanwell.
 //
-// FRESH OR NOTHING (independent review round 5, 2026-10-12). A reading is FRESH
-// only if every sample in it was written by the ring DURING the call: the call
-// waits (~1 ms, bounded at 3 ms) for V5IN_FRESH_SAMPLES new ch1 samples. That
-// proves the ring is alive and excludes anything from before a mode switch. The
-// earlier version averaged whatever was in the ring and stamped it "fresh" -- a
-// stopped ring would have fed the supply monitor stale samples indefinitely.
+// FRESH OR NOTHING (independent review round 5, 2026-10-12; refined V161-F2 /
+// V162-F1 / V162-N1 / v1.65 WP0.1 / v1.65 Final-Gate F1):
+//   - Whenever rails are not ready (`!power_rails_ready()`, covering ALL
+//     PS_STANDBY 5.05 V latch-admission reads, PS_POWERING_ON 4.60 V
+//     under-load checks, PS_PI_BOOTING, PS_SHUTTING_DOWN, PS_FORCE_OFF, and
+//     PS_FAULT regardless of `shot_state()` / `shot_busy()`, including a
+//     `PS_STANDBY + SHOT_LOGGING` overlap after emergency stop) OR
+//     `shot_state() == SHOT_IDLE` (idle monitoring, CLI `v5in`): a reading is
+//     FRESH only if all `V5IN_FRESH_SAMPLES` (128) averaged ch1 samples were
+//     written by the ring STRICTLY DURING the call (waiting `need = 524` raw
+//     words = ~1,048 us at 500 ksps, bounded at `V5IN_FRESH_TIMEOUT_US =
+//     3,000 us`, >= 9 raw words behind `w` to stay past the 8-entry RP2350 DMA
+//     write queue). This proves the ring is alive and excludes any pre-request
+//     voltage (preventing a high->USB-only drop from closing the latch); neither
+//     the 1-word rolling read nor the unprimed `ADC_5VIN_NOT_SAMPLED` early
+//     return may run when `!power_rails_ready()`.
+//   - While armed or settling for a shot with rails up (`power_rails_ready()`
+//     and `SHOT_ARMED` or `SHOT_SETTLING`, where the latch is already closed
+//     and a 1,048 us spin would blind high-speed ball detection):
+//     once the continuously polled 4-ch ARMED ring is primed (`total_w >= 524`,
+//     `!gap_unconfirmed`, `last_us` within 3,000 us), proves live DMA motion
+//     during the call (`>= 1` raw word advance within `<= 16 us`, else
+//     `ADC_5VIN_STALLED`), averages the retirement-safe trailing 128 ch1
+//     samples (nominal 1.024 ms window, >= 9 words behind `w`), and enforces
+//     full pre- and post-sum V155-F3 closing-bracket validation. If unprimed or
+//     until 524 new words have been witnessed after a >= 3 ms observation gap,
+//     falls through to the full 524-word post-request read.
+//   - During an active in-flight shot with rails up (`power_rails_ready() &&
+//     shot_busy()`, where the latch is already closed in PS_RUNNING /
+//     PS_BENCH_RUNNING and a 1,048 us spin would overrun the 30 us Phase B
+//     launch window):
+//       * Whenever the active 4-ch ring is not yet eligible for a primed fast
+//         read (`total_w < 524`, `gap_unconfirmed`, or stale `last_us`), never
+//         spins for 1,048 us: verifies DMA running, zero FCS/DMA errors, valid
+//         newest retired ch1 word, and >= 1 live DMA advance within <= 16 us,
+//         returning `ADC_5VIN_NOT_SAMPLED` (or failing closed as
+//         `ADC_5VIN_STALLED` / `ADC_5VIN_INVALID` on stall or error).
+//       * Once primed, uses the same 1-word motion-verified rolling read above.
 //   FRESH        *volts is new; adc_5vin_age_ms() resets.
-//   NOT_SAMPLED  the current mode does not convert ch1 (ARMED {5,7}, BURST {0}).
-//                *volts is the last good value, NOT a reading; the age grows.
+//   NOT_SAMPLED  the current mode does not convert ch1 (BURST {0}), a HEALTHY
+//                bench capture owns the ADC (s_ring_dma_unsafe is false), or a
+//                healthy advancing 4-ch ring while `power_rails_ready() &&
+//                shot_busy()` is not yet primed / confirmed for a fast rolling
+//                read. *volts is the last good value, NOT a reading; age grows.
 //   STALLED      the mode should convert ch1 but the ring is down or did not
-//                advance: an unexpected failure. *volts as NOT_SAMPLED.
+//                advance, OR the ring DMA channel previously failed to stop
+//                safely (s_ring_dma_unsafe -- never masked by s_bench_capture
+//                and never falls back to direct conversions even if
+//                ADC_MODE_OFF is later selected; V127-F1, V128-F2), OR a mode
+//                transition is in progress (s_mode_busy): an unexpected failure.
+//                *volts as NOT_SAMPLED.
 //   INVALID      samples arrived but cannot be trusted (review round 6): a FIFO
 //                overflow or underflow since the ring started -- an overflow
 //                LOSES conversions and so can rotate the round-robin, putting
@@ -359,14 +569,32 @@ float    adc_default_5vin_scale(void);
 #define ADC_RATE_MIN_HZ   733
 #define ADC_RATE_MAX_HZ   500000
 
+// Longest supply-blind diagnostic capture window permitted while the switched
+// +5V rail is latched (r2 F1, v1.65 r3): strictly below half of
+// V5_LOW_DEBOUNCE_MS (500 ms), preserving normal bench `capture` windows
+// (<= 200 ms) while refusing multi-second blocking or triggered waits that
+// would suspend sustained +5V_IN supervision.
+#define ADC_LATCHED_CAPTURE_MAX_MS  200u
+
+// True whenever the switched +5V rail latch is closed (or in a powered/powering
+// state: PS_POWERING_ON, PS_PI_BOOTING, PS_RUNNING, PS_BENCH_RUNNING,
+// PS_SHUTTING_DOWN, or PS_FAULT with PIN_LATCH_CONTROL still asserted).
+bool     adc_rail_latched(void);
+
 // The rate a capture asked for `rate_hz` really runs at -- the programmed
 // divider's, which adc_capture_rate() then reports -- or 0 if the ADC cannot
 // make it. For the CLI to validate and print before it starts anything.
 uint32_t adc_capture_rate_for(uint32_t rate_hz);
 
+// Conservative acquisition time (ms, rounded up, overflow-safe) for `n_samples`
+// clamped to ADC_CAPTURE_MAX_SAMPLES at `rate_hz`, or UINT32_MAX if invalid.
+uint32_t adc_capture_duration_ms(size_t n_samples, uint32_t rate_hz);
+
 // Returns the number of samples captured, or 0 on error (bad mask, a rate
-// outside ADC_RATE_MIN_HZ..ADC_RATE_MAX_HZ). Blocking. Restores ADC_MODE_IDLE
-// afterwards.
+// outside ADC_RATE_MIN_HZ..ADC_RATE_MAX_HZ, or refused while the switched +5V
+// rail is latched because acq_ms > ADC_LATCHED_CAPTURE_MAX_MS, PS_POWERING_ON,
+// or no fresh +5V_IN >= V5_MIN_SUSTAINED). Bounded wait: an overdue BUSY DMA
+// returns 0, not partial data. Restores IDLE unless DMA/ADC is quarantined.
 size_t adc_capture(unsigned chan_mask, size_t n_samples, uint32_t rate_hz);
 
 // ---------------------------------------------------------------------------
@@ -399,6 +627,9 @@ typedef enum {
 //   threshold  : |sample - baseline| in CODES that arms the stop
 //   pre_frac   : fraction of n_samples kept BEFORE the trigger (0.0 .. 0.9)
 //   baseline   : measured internally before arming, and returned via *out_base
+// While latched, refuses before capture (*out_base untouched) if
+// timeout_ms + capture_ms > ADC_LATCHED_CAPTURE_MAX_MS,
+// during PS_POWERING_ON, or if entry fresh +5V_IN is not >= V5_MIN_SUSTAINED.
 adc_trig_result_t adc_capture_triggered(unsigned chan, size_t n_samples,
                                         uint32_t rate_hz, uint16_t threshold,
                                         float pre_frac, uint32_t timeout_ms,

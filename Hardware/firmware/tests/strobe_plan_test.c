@@ -23,11 +23,13 @@ static bool near(float a, float b) { return fabsf(a - b) < 1e-4f; }
 
 // Compile-time relations between the board.h live constants.
 _Static_assert(STROBE_LIVE_GATE_CEILING <= DAC_TOP + 1u, "ceiling above full scale");
-// The record buffer holds the whole readback window, and the 16384-sample ADC
-// ring (ADC_RING_SAMPLES) holds the buffer.
+// The record buffer holds the whole watched readback window (30 ms + PRE + POST),
+// and the 16384-sample ADC ring (ADC_RING_SAMPLES) holds the buffer.
+_Static_assert(STROBE_LIVE_WATCH_MAX_US == 30000u, "watched live window must stay 30 ms");
+_Static_assert(STROBE_LIVE_SPAN_MAX_US == 150000u, "D3 live span ceiling is 150 ms");
 _Static_assert(STROBE_LIVE_WAVE_MAX_SAMPLES * STROBE_LIVE_SAMPLE_US
-               >= STROBE_LIVE_SPAN_MAX_US + STROBE_LIVE_PRE_US + STROBE_LIVE_POST_US,
-               "wave buffer shorter than the readback window");
+               >= STROBE_LIVE_WATCH_MAX_US + STROBE_LIVE_PRE_US + STROBE_LIVE_POST_US,
+               "wave buffer shorter than the watched readback window");
 _Static_assert(STROBE_LIVE_WAVE_MAX_SAMPLES < 16384u, "wave buffer exceeds the ADC ring");
 
 typedef struct {
@@ -332,6 +334,7 @@ static strobe_live_t live_ok(void) {
     strobe_live_t l;
     memset(&l, 0, sizeof(l));
     l.live = true;
+    l.current_detected = true;
     l.watchdog_armed = true;
     l.adc_idle = true;
     l.gate_hw_match = true;
@@ -438,10 +441,10 @@ static bool live_session_cap(void) {
     strobe_live_t l = live_ok();
     l.gate_proven = 450u;
     l.session_cap = 463u;
-    CHECK(strobe_live_raise_limit(450u, 463u) == 463u);
-    CHECK(strobe_live_raise_limit(450u, 0u) == 450u + STROBE_LIVE_GATE_STEP_MAX);
-    CHECK(strobe_live_raise_limit(400u, 463u) == 400u + STROBE_LIVE_GATE_STEP_MAX);
-    CHECK(strobe_live_raise_limit(STROBE_LIVE_GATE_CEILING, 0u) == STROBE_LIVE_GATE_CEILING);
+    CHECK(strobe_live_raise_limit(450u, 463u, true) == 463u);
+    CHECK(strobe_live_raise_limit(450u, 0u, true) == 450u + STROBE_LIVE_GATE_STEP_MAX);
+    CHECK(strobe_live_raise_limit(400u, 463u, true) == 400u + STROBE_LIVE_GATE_STEP_MAX);
+    CHECK(strobe_live_raise_limit(STROBE_LIVE_GATE_CEILING, 0u, true) == STROBE_LIVE_GATE_CEILING);
     CHECK(strobe_live_may_set_gate(&s, &l, 463u) == STROBE_OK);
     CHECK(strobe_live_may_set_gate(&s, &l, 464u) == STROBE_REFUSE_SESSION_CAP);
     CHECK(strobe_live_may_set_gate(&s, &l, 0u) == STROBE_OK);
@@ -496,6 +499,7 @@ static bool live_policy_exhaustive(void) {
         s.pulse_pin_high       = (m & 64u)  != 0;
         s.gate_nonzero         = (m & 128u) != 0;
         strobe_live_t l;
+        l.current_detected = true; // blind-step boundaries tested below
         l.live           = (m & 0x100u)  != 0;
         l.watchdog_armed = (m & 0x200u)  != 0;
         l.beam_on        = (m & 0x400u)  != 0;
@@ -531,7 +535,7 @@ static bool live_policy_exhaustive(void) {
                 l.session_cap = caps[k];
                 uint16_t lim  = strobe_live_gate_limit(proven[b]);
                 bool in_cap   = caps[k] == 0u || lv <= caps[k];
-                CHECK(strobe_live_raise_limit(proven[b], caps[k])
+                CHECK(strobe_live_raise_limit(proven[b], caps[k], true)
                       == (caps[k] != 0u && caps[k] < lim ? caps[k] : lim));
 
                 bool fire = strobe_live_may_fire(&s, &l) == STROBE_OK;
@@ -547,7 +551,7 @@ static bool live_policy_exhaustive(void) {
 
                 bool gate = strobe_live_may_set_gate(&s, &l, lv) == STROBE_OK;
                 CHECK(gate == (lv == 0u || (l.live && common && pi_ok && in_cap && lv <= lim)));
-                CHECK(!(gate && lv > strobe_live_raise_limit(proven[b], caps[k])));
+                CHECK(!(gate && lv > strobe_live_raise_limit(proven[b], caps[k], true)));
 
                 bool hold = strobe_live_may_continue(&s, &l) == STROBE_OK;
                 CHECK(hold == (l.live && held && pi_ok && wd_ok && env && l.gate_hw_match
@@ -639,9 +643,9 @@ static bool live_validate_span(void) {
     CHECK(strobe_validate_burst(&slow, sw) == STROBE_BURST_OK);
     CHECK(strobe_validate_live_burst(&slow, sw) == STROBE_BURST_SPAN);
 
-    // Exactly at the window, then one microsecond over.
+    // Exactly at the watched 30 ms window (blocking strobe_run()), then one microsecond over.
     strobe_burst_t edge = { 20u, 29949u, 2u };
-    CHECK(strobe_burst_duration_us(&edge) == (uint32_t)STROBE_LIVE_SPAN_MAX_US);
+    CHECK(strobe_burst_duration_us(&edge) == (uint32_t)STROBE_LIVE_WATCH_MAX_US);
     CHECK(strobe_validate_live_burst(&edge, sw) == STROBE_BURST_OK);
     edge.gap_us++;
     CHECK(strobe_validate_live_burst(&edge, sw) == STROBE_BURST_SPAN);
@@ -658,6 +662,122 @@ static bool live_validate_span(void) {
     return true;
 }
 
+// WP5 live detected-shot admission & hold policy: enforces every guard with
+// zero relaxation, requiring burst_ring_ready (instead of IDLE) and strictly
+// staircase-proven gate_level (0 < gate_level <= gate_proven).
+static bool live_detected_policy(void) {
+    strobe_snapshot_t s = safe_state();
+    strobe_live_t l = live_ok();
+    l.gate_proven = 439u;
+    l.gate_level  = 439u;
+    l.session_cap = 460u;
+    l.adc_idle    = false; // BURST mode, not IDLE!
+
+    CHECK(strobe_live_may_fire_detected(&s, &l, true) == STROBE_OK);
+    CHECK(strobe_live_may_hold_shot(&s, &l) == STROBE_OK);
+
+    // Must refuse if BURST ring is not ready.
+    CHECK(strobe_live_may_fire_detected(&s, &l, false) == STROBE_REFUSE_ADC);
+
+    // Must refuse beam ON or detect ARMED at firing time, while hold_shot allows them!
+    l.beam_on = true;
+    CHECK(strobe_live_may_fire_detected(&s, &l, true) == STROBE_REFUSE_BEAM);
+    CHECK(strobe_live_may_hold_shot(&s, &l) == STROBE_OK);
+    l.beam_on = false;
+    l.detect_armed = true;
+    CHECK(strobe_live_may_fire_detected(&s, &l, true) == STROBE_REFUSE_DETECT);
+    CHECK(strobe_live_may_hold_shot(&s, &l) == STROBE_OK);
+    l.detect_armed = false;
+
+    // Gate must be > 0 and strictly <= gate_proven (no unproven staircase step!).
+    l.gate_level = 0u;
+    CHECK(strobe_live_may_fire_detected(&s, &l, true) == STROBE_REFUSE_STEP);
+    CHECK(strobe_live_may_hold_shot(&s, &l) == STROBE_REFUSE_STEP);
+    l.gate_level = 440u; // proven + 1 (within bench step 31, but NOT proven!)
+    CHECK(strobe_live_may_fire_detected(&s, &l, true) == STROBE_REFUSE_STEP);
+    CHECK(strobe_live_may_hold_shot(&s, &l) == STROBE_REFUSE_STEP);
+    l.gate_level = 439u;
+
+    // Session cap, ceiling, pacing, Pi state, watchdog, GPIO27, A7, fault, rail.
+    l.gate_proven = 500u; l.gate_level = 461u;
+    CHECK(strobe_live_may_fire_detected(&s, &l, true) == STROBE_REFUSE_SESSION_CAP);
+    CHECK(strobe_live_may_hold_shot(&s, &l) == STROBE_REFUSE_SESSION_CAP);
+    l.session_cap = 0u; l.gate_proven = STROBE_LIVE_GATE_CEILING + 1u; l.gate_level = STROBE_LIVE_GATE_CEILING + 1u;
+    CHECK(strobe_live_may_fire_detected(&s, &l, true) == STROBE_REFUSE_CEILING);
+    CHECK(strobe_live_may_hold_shot(&s, &l) == STROBE_REFUSE_CEILING);
+
+    l = live_ok(); l.gate_proven = 439u; l.gate_level = 439u;
+    l.interval_ok = false;
+    CHECK(strobe_live_may_fire_detected(&s, &l, true) == STROBE_REFUSE_INTERVAL);
+    l.interval_ok = true; l.budget_ok = false;
+    CHECK(strobe_live_may_fire_detected(&s, &l, true) == STROBE_REFUSE_BUDGET);
+    l.budget_ok = true; l.watchdog_armed = false;
+    CHECK(strobe_live_may_fire_detected(&s, &l, true) == STROBE_REFUSE_WATCHDOG);
+    CHECK(strobe_live_may_hold_shot(&s, &l) == STROBE_REFUSE_WATCHDOG);
+    CHECK(strobe_live_may_continue_inflight(&s, &l) == STROBE_REFUSE_WATCHDOG);
+    s.pi = STROBE_PI_POWERED; l.pi_at_arm = true;
+    CHECK(strobe_live_may_fire_detected(&s, &l, true) == STROBE_OK);
+    CHECK(strobe_live_may_hold_shot(&s, &l) == STROBE_OK);
+    CHECK(strobe_live_may_continue_inflight(&s, &l) == STROBE_OK);
+    // F4: Manual watchdog while Pi is present MUST be refused for WP5 live shots!
+    l.watchdog_armed = true;
+    CHECK(strobe_live_may_fire_detected(&s, &l, true) == STROBE_REFUSE_WATCHDOG);
+    CHECK(strobe_live_may_hold_shot(&s, &l) == STROBE_REFUSE_WATCHDOG);
+    CHECK(strobe_live_may_continue_inflight(&s, &l) == STROBE_REFUSE_WATCHDOG);
+    l.watchdog_armed = false;
+    // F4: In-flight supervision refuses beam ON or detect ARMED (unlike hold_shot).
+    l.beam_on = true;
+    CHECK(strobe_live_may_continue_inflight(&s, &l) == STROBE_REFUSE_BEAM);
+    l.beam_on = false; l.detect_armed = true;
+    CHECK(strobe_live_may_continue_inflight(&s, &l) == STROBE_REFUSE_DETECT);
+    l.detect_armed = false;
+    s.pi = STROBE_PI_UNSETTLED;
+    CHECK(strobe_live_may_fire_detected(&s, &l, true) == STROBE_REFUSE_PI_UNSETTLED);
+    CHECK(strobe_live_may_hold_shot(&s, &l) == STROBE_REFUSE_PI_UNSETTLED);
+    CHECK(strobe_live_may_continue_inflight(&s, &l) == STROBE_REFUSE_PI_UNSETTLED);
+    s = safe_state(); l = live_ok(); l.gate_proven = 439u; l.gate_level = 439u;
+    s.pulse_limit_defeated = true;
+    CHECK(strobe_live_may_fire_detected(&s, &l, true) == STROBE_REFUSE_PULSE_LIMIT);
+    CHECK(strobe_live_may_hold_shot(&s, &l) == STROBE_REFUSE_PULSE_LIMIT);
+    s = safe_state(); s.ready_led_on_pwm = true;
+    CHECK(strobe_live_may_fire_detected(&s, &l, true) == STROBE_REFUSE_A7);
+    CHECK(strobe_live_may_hold_shot(&s, &l) == STROBE_REFUSE_A7);
+    return true;
+}
+
+static bool v165_open_load_guard_policy(void) {
+    _Static_assert(STROBE_LIVE_OPEN_LOAD_GATE_MAX == 307u, "30 % open-load threshold");
+    strobe_snapshot_t s = safe_state();
+    strobe_live_t l = live_ok();
+    l.gate_proven = 306u;
+    l.current_detected = false;
+    CHECK(strobe_live_raise_limit(306u, 0u, false) == 307u);
+    CHECK(strobe_live_raise_limit(306u, 304u, false) == 304u);
+    l.gate_level = 307u;
+    CHECK(strobe_live_may_set_gate(&s, &l, 307u) == STROBE_OK);
+    CHECK(strobe_live_may_fire(&s, &l) == STROBE_OK);
+    l.gate_level = 308u;
+    CHECK(strobe_live_may_set_gate(&s, &l, 308u) == STROBE_REFUSE_STEP);
+    CHECK(strobe_live_may_fire(&s, &l) == STROBE_REFUSE_STEP);
+    l.current_detected = true;
+    CHECK(strobe_live_may_set_gate(&s, &l, 308u) == STROBE_OK);
+    CHECK(strobe_live_may_fire(&s, &l) == STROBE_OK);
+    CHECK(!strobe_live_open_load_detected(0u, false));
+    CHECK(!strobe_live_open_load_detected(200u, false));
+    CHECK(!strobe_live_open_load_detected(306u, false));
+    CHECK(strobe_live_open_load_detected(307u, false));
+    CHECK(strobe_live_open_load_detected(308u, false));
+    CHECK(strobe_live_open_load_detected(439u, false));
+    CHECK(strobe_live_open_load_detected((uint16_t)STROBE_LIVE_GATE_CEILING, false));
+
+    CHECK(!strobe_live_open_load_detected(0u, true));
+    CHECK(!strobe_live_open_load_detected(306u, true));
+    CHECK(!strobe_live_open_load_detected(307u, true));
+    CHECK(!strobe_live_open_load_detected(439u, true));
+    CHECK(!strobe_live_open_load_detected((uint16_t)STROBE_LIVE_GATE_CEILING, true));
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(name) {#name, name}
@@ -668,7 +788,8 @@ int main(int argc, char **argv) {
         TEST(refusal_texts), TEST(gate_settling), TEST(live_gate_limit),
         TEST(live_typed_steps), TEST(live_policy_reasons), TEST(live_policy_exhaustive),
         TEST(live_pi_rule),
-        TEST(live_validate_span), TEST(live_session_cap)
+        TEST(live_validate_span), TEST(live_session_cap), TEST(live_detected_policy),
+        TEST(v165_open_load_guard_policy)
 #undef TEST
     };
     if (argc == 2) {

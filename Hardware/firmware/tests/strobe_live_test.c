@@ -1433,6 +1433,397 @@ static bool session_cap_bounds_current(void) {
     return true;
 }
 
+// WP5 D3 two-phase watched-window planner (F2+F3) + boundary measurement +
+// time-matched peak_ma assignment (F7) + budget timestamp extension (F5).
+static bool wp5_watch_plan_and_boundary(void) {
+    // 1. Short burst (<= 30 ms): full_burst = true, all pulses in Phase A.
+    const uint32_t sr[4] = { 0u, 1000u, 2000u, 3000u };
+    const uint32_t sw[4] = { 10u, 10u, 20u, 30u };
+    const uint32_t sg[4] = { 990u, 990u, 980u, 0u };
+    strobe_watch_plan_t wp;
+    CHECK(strobe_live_watch_plan(sr, sw, sg, 4u, 3041u, STROBE_LIVE_WATCH_MAX_US, &wp));
+    CHECK(wp.full_burst && wp.n_watched == 4u && wp.next_unwatched_rise_us == 0u);
+
+    // 2. Upstream putter (145 ms, 6 pulses at 0, 5, 35, 65, 95, 145 ms, width 9 us):
+    //    F2: watches the FULL 30,000 us (incl. 25 ms dark interval, NOT 5.2 ms!);
+    //    Phase A = 2 pulses; Phase B starts at 35,004 us (5,004 us slack >= 2,000 us).
+    const uint32_t pr[6] = { 0u, 5000u, 35000u, 65000u, 95000u, 145000u };
+    const uint32_t pw[6] = { 9u, 9u, 9u, 9u, 9u, 9u };
+    const uint32_t pg[6] = { 4991u, 29991u, 29991u, 29991u, 49991u, 0u };
+    CHECK(strobe_live_watch_plan(pr, pw, pg, 6u, 145020u, STROBE_LIVE_WATCH_MAX_US, &wp));
+    CHECK(!wp.full_burst && wp.n_watched == 2u);
+    CHECK(wp.freeze_rel_us == STROBE_LIVE_WATCH_MAX_US);
+    CHECK(wp.next_unwatched_rise_us == 35004u);
+
+    // 3. Straddling pulse at 29,950..30,050 us: F2+F3 INCLUDES pulse 2 in Phase A
+    //    (n_watched == 3, freeze_rel_us == 30,054 + 200 = 30,254 us) so pulse 2
+    //    completes inside Phase A and pulse 3 at 35,004 us has 4,750 us slack!
+    const uint32_t br[4] = { 0u, 29400u, 29950u, 35000u };
+    const uint32_t bw[4] = { 10u, 50u, 100u, 50u };
+    const uint32_t bg[4] = { 29390u, 500u, 4950u, 0u };
+    CHECK(strobe_live_watch_plan(br, bw, bg, 4u, 35061u, STROBE_LIVE_WATCH_MAX_US, &wp));
+    CHECK(!wp.full_burst && wp.n_watched == 3u);
+    CHECK(wp.freeze_rel_us == 30254u && wp.next_unwatched_rise_us == 35004u);
+
+    // 4. F3 slack check: unwatched tail pulse at 30,500 us (< 30,000 + 2,000 us)
+    //    MUST be refused!
+    const uint32_t tr[3] = { 0u, 5000u, 30500u };
+    const uint32_t tw[3] = { 10u, 10u, 10u };
+    const uint32_t tg[3] = { 4990u, 25490u, 0u };
+    CHECK(!strobe_live_watch_plan(tr, tw, tg, 3u, 30521u, STROBE_LIVE_WATCH_MAX_US, &wp));
+    CHECK(!strobe_live_watch_plan(pr, pw, pg, 6u, 145020u, 0u, &wp));
+
+    // 5. Boundary-straddling pulse in strobe_live_measure_window():
+    strobe_live_meas_t m;
+    fill(500, 3);
+    put_pulse(100, 10, 9.0f, 3);
+    put_pulse(480, 20, 9.0f, 3);
+    strobe_live_measure(buf, 500, 80, 1u, &m);
+    CHECK(m.verdict == STROBE_VERDICT_STUCK_ON && m.on_at_end);
+    strobe_live_measure_window(buf, 500, 80, 1u, true, 940u, 120u, &m);
+    CHECK(m.verdict == STROBE_VERDICT_OK && m.n_pulses == 2u);
+    put_pulse(480, 20, 12.0f, 3);
+    strobe_live_measure_window(buf, 500, 80, 1u, true, 940u, 120u, &m);
+    CHECK(m.verdict == STROBE_VERDICT_OVERCURRENT);
+    put_pulse(480, 20, 9.0f, 3);
+    buf[490] = code_for(13.5f, 3);
+    strobe_live_measure_window(buf, 500, 80, 1u, true, 940u, 120u, &m);
+    CHECK(m.verdict == STROBE_VERDICT_OVERCURRENT);
+    fill(500, 3);
+    put_pulse(100, 10, 9.0f, 3);
+    put_pulse(460, 40, 9.0f, 3);
+    strobe_live_measure_window(buf, 500, 80, 1u, true, 940u, 120u, &m);
+    CHECK(m.verdict == STROBE_VERDICT_STUCK_ON);
+    fill(500, 3);
+    put_pulse(100, 10, 9.0f, 3);
+    put_pulse(470, 30, 9.0f, 3);
+    strobe_live_measure_window(buf, 500, 80, 1u, true, 940u, 50u, &m);
+    CHECK(m.verdict == STROBE_VERDICT_STUCK_ON);
+    fill(500, 3);
+    put_pulse(100, 10, 9.0f, 3);
+    put_pulse(200, 10, 9.0f, 3);
+    put_pulse(480, 20, 9.0f, 3);
+    strobe_live_measure_window(buf, 500, 80, 1u, true, 940u, 120u, &m);
+    CHECK(m.verdict == STROBE_VERDICT_NOISY);
+
+    // 6. F7: Time-matched per-pulse peak_ma slot assignment!
+    //    Pulse 0 (at +204 us) has 0 mA; pulse 1 (at +604 us) has 8.9 A ->
+    //    MUST assign [0, ~8900, 65535, 65535] (NOT [~8900, 0, ...])!
+    fill(600, 3);
+    put_pulse(302, 10, 8.9f, 3); // 604..624 us -> matches pulse 1 (t_rise=400 + fire=200 + 4 = 604)
+    strobe_live_measure(buf, 600, 80, 2u, &m);
+    CHECK(m.verdict == STROBE_VERDICT_OK && m.n_pulses == 1u);
+    {
+        const uint32_t tr2[4] = { 0u, 400u, 35000u, 65000u };
+        const uint32_t tw2[4] = { 20u, 20u, 20u, 20u };
+        uint16_t ma[STROBE_BURST_MAX_PULSES];
+        strobe_live_assign_pulse_peaks(&m, tr2, tw2, 2u, 4u, 200, true, ma);
+        CHECK(ma[0] == 0u);
+        CHECK(ma[1] >= 8700u && ma[1] <= 9100u);
+        CHECK(ma[2] == STROBE_PEAK_MA_UNWATCHED && ma[3] == STROBE_PEAK_MA_UNWATCHED);
+        // When tail_fired == false, tail slots stay 0!
+        strobe_live_assign_pulse_peaks(&m, tr2, tw2, 2u, 4u, 200, false, ma);
+        CHECK(ma[0] == 0u && ma[1] >= 8700u && ma[2] == 0u && ma[3] == 0u);
+    }
+
+    // 7. F5: strobe_budget_extend_last moves timestamp forward only, never backwards.
+    {
+        strobe_budget_t b;
+        strobe_budget_reset(&b);
+        strobe_budget_book(&b, 1000u, 5.4f);
+        strobe_budget_extend_last(&b, 1015u);
+        // At 11010 ms (10010 ms after 1000, but 9995 ms after 1015): STILL in window!
+        CHECK(fabsf(strobe_budget_used_mc(&b, 11010u) - 5.4f) < 1e-4f);
+        // Backwards extension ignored!
+        strobe_budget_extend_last(&b, 1000u);
+        CHECK(fabsf(strobe_budget_used_mc(&b, 11010u) - 5.4f) < 1e-4f);
+        // At 11015 ms: expires!
+        CHECK(strobe_budget_used_mc(&b, 11015u) == 0.0f);
+    }
+
+    // 8. mA conversion clamps below STROBE_PEAK_MA_UNWATCHED (0xFFFF).
+    CHECK(strobe_amps_to_ma_clamped(0.0f) == 0u);
+    CHECK(strobe_amps_to_ma_clamped(-1.0f) == 0u);
+    CHECK(strobe_amps_to_ma_clamped(8.95f) == 8950u);
+    CHECK(strobe_amps_to_ma_clamped(100.0f) == 0xFFFEu);
+    CHECK(strobe_amps_to_ma_clamped(100.0f) != STROBE_PEAK_MA_UNWATCHED);
+    return true;
+}
+
+// N1: Rolling 10 s charge budget MUST NOT resurrect expired bookings at 25 days
+// (~2^31 ms) while still handling 1-ms conservative ceil rounding & 32-bit rollover.
+static bool v149_n1_budget_25_day_expiry(void) {
+    strobe_budget_t b;
+    strobe_budget_reset(&b);
+    const uint32_t t0 = 1000u;
+    strobe_budget_book(&b, t0, 6.0f);
+    // Exact 1-ms future conservative ceil (t0 - 1): active!
+    CHECK(fabsf(strobe_budget_used_mc(&b, t0 - 1u) - 6.0f) < 1e-4f);
+    // Inside window (t0 + 9999 ms): active!
+    CHECK(fabsf(strobe_budget_used_mc(&b, t0 + 9999u) - 6.0f) < 1e-4f);
+    // At 10 s and 11 s: expired (0.0 mC)!
+    CHECK(strobe_budget_used_mc(&b, t0 + 10000u) == 0.0f);
+    CHECK(strobe_budget_used_mc(&b, t0 + 11000u) == 0.0f);
+    // At 25 days (2,160,000,000 ms > 2^31 ms): STILL expired (0.0 mC, NEVER resurrects)!
+    const uint32_t t_25d = t0 + 2160000000u;
+    CHECK(strobe_budget_used_mc(&b, t_25d) == 0.0f);
+    CHECK(strobe_budget_admits(&b, t_25d, 6.0f));
+    // And across 32-bit rollover with a fresh booking near 0xFFFFFFFF:
+    strobe_budget_reset(&b);
+    strobe_budget_book(&b, 0xFFFFFF00u, 6.0f);
+    CHECK(fabsf(strobe_budget_used_mc(&b, 0x00000100u) - 6.0f) < 1e-4f);
+    CHECK(strobe_budget_used_mc(&b, 0xFFFFFF00u + 2160000000u) == 0.0f);
+    return true;
+}
+
+// V159-F1: Exhaustive 4,096-code bit-exact equivalence between the fused
+// single-pass integer strobe_live_measure_window() and the exact per-sample
+// floating-point predicates (floor + 2-of-3 overcurrent + peak + runs).
+static bool v159_f1_4096_code_equivalence_and_2of3_edges(void) {
+    // 1. Exhaustive 4,096-code sweep across representative & extreme baselines:
+    //    test EVERY 12-bit code c in [0..4095] for BOTH exact 2-of-3 I_STOP
+    //    classification AND exact detection-floor classification!
+    static const uint16_t bases[] = { 0u, 10u, 31u, 128u, 1800u, 2285u, 2286u, 3500u, 4083u, 4095u };
+    for (size_t bi = 0; bi < sizeof(bases) / sizeof(bases[0]); bi++) {
+        const uint16_t b = bases[bi];
+        const float base = (float)b;
+        const float thr  = base + (float)STROBE_LIVE_DETECT_MIN_CODES;
+
+        // Find exact float reference boundaries across all 4,096 codes:
+        uint16_t ref_floor = 4096u, ref_stop = 4096u;
+        for (uint16_t c = 0u; c < 4096u; c++) {
+            if (ref_floor == 4096u && (float)c > thr) ref_floor = c;
+            if (ref_stop == 4096u && strobe_code_to_amps((float)c - base) > STROBE_LIVE_I_STOP_A) {
+                ref_stop = c;
+            }
+            // Monotonicity check: once above, every higher code MUST stay above!
+            if (ref_floor != 4096u) CHECK((float)c > thr);
+            if (ref_stop  != 4096u) CHECK(strobe_code_to_amps((float)c - base) > STROBE_LIVE_I_STOP_A);
+        }
+
+        // Verify exact detection-floor transition (ref_floor - 1 vs ref_floor):
+        strobe_live_meas_t m;
+        if (ref_floor > 0u && ref_floor < 4096u) {
+            fill(200u, b);
+            for (size_t k = 0; k < 4u; k++) buf[100u + k] = (uint16_t)(ref_floor - 1u);
+            strobe_live_measure(buf, 200u, 80u, 1u, &m);
+            CHECK(!m.detected && m.n_pulses == 0u);
+            for (size_t k = 0; k < 4u; k++) buf[100u + k] = ref_floor;
+            strobe_live_measure(buf, 200u, 80u, 1u, &m);
+            CHECK(m.detected && m.n_pulses == 1u);
+        } else if (ref_floor == 4096u) {
+            fill(200u, b);
+            for (size_t k = 0; k < 4u; k++) buf[100u + k] = 4095u;
+            strobe_live_measure(buf, 200u, 80u, 1u, &m);
+            CHECK(!m.detected && m.n_pulses == 0u);
+        }
+
+        // Verify exact 2-of-3 I_STOP transition (ref_stop - 1 vs ref_stop) with
+        // non-adjacent (i, i+2) pair and bit-15 set!
+        if (ref_stop > 0u && ref_stop < 4096u) {
+            fill(200u, b);
+            buf[120u] = (uint16_t)((ref_stop - 1u) | 0x8000u);
+            buf[122u] = (uint16_t)((ref_stop - 1u) | 0x8000u);
+            strobe_live_measure(buf, 200u, 80u, 1u, &m);
+            CHECK(!m.over_2of3);
+            buf[120u] = (uint16_t)(ref_stop | 0x8000u);
+            buf[122u] = (uint16_t)(ref_stop | 0x8000u);
+            strobe_live_measure(buf, 200u, 80u, 1u, &m);
+            CHECK(m.over_2of3 && m.over_2of3_us == 120u * STROBE_LIVE_SAMPLE_US);
+            CHECK(m.peak_code == ref_stop && m.peak_us == 120u * STROBE_LIVE_SAMPLE_US);
+        } else if (ref_stop == 4096u) {
+            fill(200u, b);
+            buf[120u] = 4095u; buf[121u] = 4095u; buf[122u] = 4095u;
+            strobe_live_measure(buf, 200u, 80u, 1u, &m);
+            CHECK(!m.over_2of3);
+        }
+    }
+
+    // 2. Non-integer fractional baseline (pre_n=80 with 1 sample +1 -> base=10.0125):
+    //    test exact 2-of-3 edge indices: (0,1), (1,2), (0,2), (n-3,n-1), (n-2,n-1),
+    //    isolated spikes spaced by >= 2 dark samples (0,3,6), and single-spike drain!
+    const uint16_t hi = code_for(11.2f, 10);
+    {
+        static const struct { size_t a, b, exp_i; } pairs[] = {
+            { 0u,   1u,   0u   },
+            { 1u,   2u,   0u   },
+            { 0u,   2u,   0u   },
+            { 80u,  81u,  79u  }, // window [79, 80, 81] is FIRST window containing both 80 & 81!
+            { 80u,  82u,  80u  },
+            { 197u, 199u, 197u },
+            { 198u, 199u, 197u },
+        };
+        for (size_t k = 0; k < sizeof(pairs) / sizeof(pairs[0]); k++) {
+            strobe_live_meas_t m;
+            fill(200u, 10u);
+            buf[10u] = 11u; // fractional baseline 10.0125 (unless overwritten by pair)
+            buf[pairs[k].a] = hi;
+            buf[pairs[k].b] = hi;
+            strobe_live_measure(buf, 200u, 80u, 1u, &m);
+            CHECK(m.over_2of3);
+            CHECK(m.over_2of3_us == (uint32_t)pairs[k].exp_i * STROBE_LIVE_SAMPLE_US);
+        }
+        // Isolated spikes at 100, 103, 106 (2 dark samples between each) -> NO 2-of-3!
+        strobe_live_meas_t m;
+        fill(200u, 10u);
+        buf[100u] = hi; buf[103u] = hi; buf[106u] = hi;
+        strobe_live_measure(buf, 200u, 80u, 1u, &m);
+        CHECK(!m.over_2of3);
+        // After a single isolated spike at 100 drains back to dark, a later pair (150, 152)
+        // MUST still trip at exact index 150!
+        buf[150u] = hi; buf[152u] = hi;
+        strobe_live_measure(buf, 200u, 80u, 1u, &m);
+        CHECK(m.over_2of3 && m.over_2of3_us == 150u * STROBE_LIVE_SAMPLE_US);
+    }
+
+    // 3. Full 15,081-sample watched window (exact putter Phase A size):
+    //    verify peak, runs, baseline, and late 2-of-3 overcurrent at sample 15078/15080!
+    {
+        static uint16_t big[15081];
+        for (size_t i = 0; i < 15081u; i++) big[i] = 10u;
+        for (size_t k = 0; k < 5u; k++) big[90u + k]   = code_for(8.9f, 10);
+        for (size_t k = 0; k < 5u; k++) big[2590u + k] = code_for(9.0f, 10);
+        strobe_live_meas_t m;
+        strobe_live_measure_window(big, 15081u, 75u, 2u, true, 0u, 0u, &m);
+        CHECK(m.verdict == STROBE_VERDICT_OK && m.n_pulses == 2u && !m.over_2of3);
+        CHECK(m.peak_code == code_for(9.0f, 10) && m.peak_us == 2590u * STROBE_LIVE_SAMPLE_US);
+
+        // Add late 2-of-3 overcurrent at the very end [15078, 15079, 15080]:
+        big[15078u] = code_for(11.1f, 10);
+        big[15080u] = code_for(11.1f, 10);
+        strobe_live_measure_window(big, 15081u, 75u, 2u, true, 0u, 0u, &m);
+        CHECK(m.over_2of3 && m.over_2of3_us == 15078u * STROBE_LIVE_SAMPLE_US);
+        CHECK(m.verdict == STROBE_VERDICT_OVERCURRENT);
+
+        // 4. V160-F1 stress waveforms (n = 15,081, pre = 76, 2 real pulses):
+        //    (a) 3,700+ isolated floor+1 spikes (every 4th sample outside pulses) -> OK
+        //    (b) 3,700+ isolated 11.0 A spikes (above I_STOP 10.8 A, below peak 13.0 A,
+        //        every 4th sample outside pulses) -> OK, !over_2of3
+        //    (c) Adding one 11.0 A spike at distance 2 immediately trips OVERCURRENT!
+        const uint16_t floor_p1 = 23u; // base=10, floor=22 -> 23 is floor+1
+        const uint16_t spike_11a = code_for(11.0f, 10);
+        const uint16_t stress_codes[2] = { floor_p1, spike_11a };
+        for (size_t sc = 0; sc < 2u; sc++) {
+            for (size_t i = 0; i < 15081u; i++) big[i] = 10u;
+            for (size_t k = 0; k < 5u; k++) big[90u + k]   = code_for(8.9f, 10);
+            for (size_t k = 0; k < 5u; k++) big[2590u + k] = code_for(9.0f, 10);
+            size_t n_iso = 0u;
+            for (size_t i = 100u; i < 15081u; i += 4u) {
+                if (i >= 2584u && i <= 2600u) continue;
+                big[i] = stress_codes[sc];
+                n_iso++;
+            }
+            CHECK(n_iso >= 3700u);
+            strobe_live_measure_window(big, 15081u, 76u, 2u, true, 0u, 0u, &m);
+            CHECK(m.verdict == STROBE_VERDICT_OK && m.n_pulses == 2u && !m.over_2of3);
+        }
+        // Adding a distance-2 companion to the 11.0 A spike at index 10000 trips 2-of-3:
+        big[10002u] = spike_11a;
+        strobe_live_measure_window(big, 15081u, 76u, 2u, true, 0u, 0u, &m);
+        CHECK(m.over_2of3 && m.over_2of3_us == 10000u * STROBE_LIVE_SAMPLE_US);
+        CHECK(m.verdict == STROBE_VERDICT_OVERCURRENT);
+    }
+    return true;
+}
+
+// V161-F1: Exact bit-for-bit equivalence of 2-pass 6-bit radix median_code()
+// vs independent full-sort reference across ascending, strictly descending
+// (1500..1401), constant, 6-bit bucket-boundary (hi0 != hi1), even/odd lengths
+// (4..128), and 500 randomized 12-bit arrays, PLUS both exact V161-F1 stress
+// waveforms (3x/2x 100-sample descending plateaus + 3,655/3,688 isolated 11 A spikes)!
+static float ref_median_sort(const uint16_t *s, size_t a, size_t b) {
+    uint16_t tmp[128];
+    size_t n = b - a + 1u;
+    if (n > 128u) n = 128u;
+    for (size_t i = 0; i < n; i++) {
+        uint16_t x = (uint16_t)(s[a + i] & 0x0FFFu);
+        size_t j = i;
+        while (j > 0u && tmp[j - 1u] > x) { tmp[j] = tmp[j - 1u]; j--; }
+        tmp[j] = x;
+    }
+    if (n & 1u) return (float)tmp[n / 2u];
+    return 0.5f * ((float)tmp[n / 2u - 1u] + (float)tmp[n / 2u]);
+}
+
+static bool v161_f1_radix_median_and_descending_plateaus(void) {
+    static uint16_t w[15081];
+    strobe_live_meas_t m;
+
+    // 1. Ascending, strictly descending, constant, and bucket-boundary (hi0 != hi1:
+    //    e.g., half at 1023=0x3FF [hi=15,lo=63] and half at 1024=0x400 [hi=16,lo=0],
+    //    plus sparse gap hi0=15 -> hi1=22) across even & odd run lengths 4..100!
+    static const size_t lens[] = { 4u, 5u, 6u, 7u, 10u, 11u, 32u, 33u, 64u, 65u, 99u, 100u };
+    for (size_t li = 0; li < sizeof(lens) / sizeof(lens[0]); li++) {
+        const size_t len = lens[li];
+        for (int pat = 0; pat < 5; pat++) {
+            for (size_t i = 0; i < 400u; i++) w[i] = 10u;
+            for (size_t k = 0; k < len; k++) {
+                uint16_t v = 1400u;
+                if (pat == 0) v = (uint16_t)(1401u + k);                     // ascending
+                else if (pat == 1) v = (uint16_t)(1500u - k);                // strictly descending
+                else if (pat == 2) v = 1450u;                                // constant
+                else if (pat == 3) v = (k < len / 2u) ? 1023u : 1024u;       // adjacent 6-bit buckets (hi0=15, hi1=16)
+                else v = (k < len / 2u) ? 1023u : (uint16_t)(1408u + (k & 7u)); // sparse 6-bit gap (hi0=15, hi1=22)
+                w[100u + k] = (uint16_t)(v | ((k & 1u) ? 0x8000u : 0u));     // mix bit-15 flags
+            }
+            strobe_live_measure(w, 400u, 80u, 1u, &m);
+            CHECK(m.n_pulses == 1u);
+            const float exp_med = ref_median_sort(w, 101u, 100u + len - 2u);
+            const float exp_settled = strobe_code_to_amps(exp_med - m.baseline_code);
+            CHECK(fabsf(m.pulse[0].settled_a - exp_settled) <= 1e-5f); // exact code (1 code = 5.97e-3 A)
+        }
+    }
+
+    // 2. 500 deterministic pseudo-random 12-bit plateaus (lengths 4..100, codes 50..1800)
+    uint32_t rng = 0x12345678u;
+    for (unsigned t = 0; t < 500u; t++) {
+        rng = rng * 1664525u + 1013904223u;
+        const size_t len = 4u + (size_t)((rng >> 16u) % 97u);
+        for (size_t i = 0; i < 300u; i++) w[i] = 10u;
+        for (size_t k = 0; k < len; k++) {
+            rng = rng * 1664525u + 1013904223u;
+            w[100u + k] = (uint16_t)(100u + ((rng >> 16u) % 1600u));
+        }
+        strobe_live_measure(w, 300u, 80u, 1u, &m);
+        CHECK(m.n_pulses == 1u);
+        const float exp_med = ref_median_sort(w, 101u, 100u + len - 2u);
+        const float exp_settled = strobe_code_to_amps(exp_med - m.baseline_code);
+        CHECK(fabsf(m.pulse[0].settled_a - exp_settled) <= 1e-5f);
+    }
+
+    // 3. Exact V161-F1 adversarial stress waveforms (n = 15,081, pre = 76):
+    //    (a) Bin 4: 3 x 100-sample descending plateaus (1500..1401) + >=3,655 isolated 11.0 A spikes
+    //    (b) Putter: 2 x 100-sample descending plateaus (1500..1401) + >=3,688 isolated 11.0 A spikes
+    const uint16_t spike_11a = code_for(11.0f, 10);
+    for (int is_putter = 0; is_putter < 2; is_putter++) {
+        const size_t n_runs = is_putter ? 2u : 3u;
+        const size_t starts[3] = { 100u, 2600u, 12000u };
+        for (size_t i = 0; i < 15081u; i++) w[i] = 10u;
+        for (size_t r = 0; r < n_runs; r++) {
+            for (size_t k = 0; k < 100u; k++) w[starts[r] + k] = (uint16_t)(1500u - k);
+        }
+        size_t n_iso = 0u;
+        for (size_t i = 76u; i < 15081u; i += 4u) {
+            bool near_run = false;
+            for (size_t r = 0; r < n_runs; r++) {
+                if (i + 4u >= starts[r] && i <= starts[r] + 104u) { near_run = true; break; }
+            }
+            if (near_run) continue;
+            w[i] = spike_11a;
+            n_iso++;
+        }
+        CHECK(n_iso >= (is_putter ? 3680u : 3650u));
+        strobe_live_measure_window(w, 15081u, 76u, (uint32_t)n_runs, true, 0u, 0u, &m);
+        CHECK(m.verdict == STROBE_VERDICT_OK && m.n_pulses == n_runs && !m.over_2of3);
+        const float exp_med = 1450.5f; // exact median of 1499..1402 (98 interior samples)
+        const float exp_settled = strobe_code_to_amps(exp_med - m.baseline_code);
+        for (size_t r = 0; r < n_runs; r++) {
+            CHECK(fabsf(m.pulse[r].settled_a - exp_settled) <= 1e-5f);
+        }
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(name) {#name, name}
@@ -1456,7 +1847,11 @@ int main(int argc, char **argv) {
         TEST(budget_window), TEST(budget_wrap), TEST(budget_full_table),
         TEST(budget_rejects_bad), TEST(budget_bookings), TEST(interval), TEST(idle_timeout),
         TEST(cal_next_steps), TEST(cal_steps_cannot_overshoot), TEST(cal_solve_interp),
-        TEST(cal_converges), TEST(cal_ceiling)
+        TEST(cal_converges), TEST(cal_ceiling),
+        TEST(wp5_watch_plan_and_boundary),
+        TEST(v149_n1_budget_25_day_expiry),
+        TEST(v159_f1_4096_code_equivalence_and_2of3_edges),
+        TEST(v161_f1_radix_median_and_descending_plateaus)
 #undef TEST
     };
     if (argc == 2) {

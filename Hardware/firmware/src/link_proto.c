@@ -8,6 +8,7 @@
 #include "power_fsm.h"
 #include "safe_state.h"
 #include "adc_engine.h"
+#include "shot.h"
 #include "telemetry.h"
 #include "board.h"
 #include "cli.h"
@@ -15,7 +16,13 @@
 #include "hardware/gpio.h"
 #include "pico/stdlib.h"
 
+#include <math.h>
 #include <string.h>
+
+_Static_assert(LINK_SHOT_HEADER_BYTES + LINK_SHOT_MAX_PULSES * LINK_SHOT_PULSE_BYTES <= LINK_MAX_PAYLOAD,
+               "shot report must fit in one link frame");
+_Static_assert(LINK_SHOT_PEAK_UNWATCHED == STROBE_PEAK_MA_UNWATCHED,
+               "unwatched peak_ma wire sentinel must match strobe_live.h");
 
 static size_t put8(uint8_t *p, size_t at, uint8_t v)   { p[at] = v; return at + 1u; }
 static size_t put16(uint8_t *p, size_t at, uint16_t v) {
@@ -80,6 +87,89 @@ static size_t hist(uint8_t *r) {
     return n;
 }
 
+static size_t shot_report(uint8_t *r) {
+    const shot_result_t *s = shot_last_ref();
+    if (!s) {
+        memset(r, 0, LINK_SHOT_HEADER_BYTES);
+        r[0]  = FWU_OK;
+        r[36] = STROBE_LUT_NO_BIN;
+        return LINK_SHOT_HEADER_BYTES;
+    }
+
+    uint8_t flags = 0u;
+    if (s->test)                flags |= LINK_SHOT_F_TEST;
+    if (s->refined.speed_valid) flags |= LINK_SHOT_F_SPEED_VALID;
+    if (s->used_fallback)       flags |= LINK_SHOT_F_FALLBACK;
+    // F7: Set LINK_SHOT_F_LIVE only when live pulse emission was confirmed
+    // (not when aborted between PIO WAIT exit and the first rising edge SET).
+    if (s->strobe.live && s->strobe.live_fired) flags |= LINK_SHOT_F_LIVE;
+    if (s->late)                flags |= LINK_SHOT_F_LATE;
+    if (s->interval_rejected)   flags |= LINK_SHOT_F_UNCERTAIN;
+
+    uint32_t speed_mm_s = 0u;
+    if (s->refined.speed_valid && isfinite(s->refined.speed_mps) && s->refined.speed_mps > 0.0f) {
+        double mms = (double)s->refined.speed_mps * 1000.0;
+        speed_mm_s = (mms >= (double)UINT32_MAX) ? UINT32_MAX : (uint32_t)(mms + 0.5);
+    }
+
+    uint32_t t_cam_ns = 0u;
+    if ((s->cam.res.outcome == CAM_OUT_EARLY || s->cam.res.outcome == CAM_OUT_LATE) &&
+        s->cam.plan.sys_hz > 0u) {
+        uint64_t ns = ((uint64_t)s->cam.res.detect_cycles * 1000000000ull) / s->cam.plan.sys_hz;
+        t_cam_ns = (ns > UINT32_MAX) ? UINT32_MAX : (uint32_t)ns;
+    }
+
+    uint8_t n_pulses = 0u;
+    if (!s->test) {
+        n_pulses = (s->profile.count > LINK_SHOT_MAX_PULSES)
+                 ? (uint8_t)LINK_SHOT_MAX_PULSES : (uint8_t)s->profile.count;
+    } else if (s->req.strobe) {
+        n_pulses = (s->req.burst.count > LINK_SHOT_MAX_PULSES)
+                 ? (uint8_t)LINK_SHOT_MAX_PULSES : (uint8_t)s->req.burst.count;
+    }
+
+    size_t n = put8(r, 0u, FWU_OK);
+    n = put32(r, n, s->seq);
+    n = put32(r, n, s->t_ms);
+    n = put8(r,  n, flags);
+    n = put8(r,  n, (uint8_t)s->end);
+    n = put8(r,  n, (uint8_t)s->ended_in);
+    n = put8(r,  n, (uint8_t)s->hand);
+    n = put8(r,  n, (uint8_t)s->pattern_mode);
+    n = put16(r, n, s->refined.quality);
+    n = put32(r, n, s->det_ev.cmp_transit_us);
+    n = put32(r, n, s->refined.adc_transit_ns);
+    n = put16(r, n, s->refined.adc_peak);
+    n = put16(r, n, s->refined.adc_baseline);
+    n = put16(r, n, s->refined.adc_sat_samples);
+    n = put16(r, n, (uint16_t)s->refined.adc_asym_q8);
+    n = put32(r, n, speed_mm_s);
+    n = put8(r,  n, s->lut_bin);
+    n = put8(r,  n, s->lut_flags);
+    n = put32(r, n, t_cam_ns);
+    n = put32(r, n, s->test ? s->req.first_delay_us : s->first_delay_us);
+    n = put8(r,  n, n_pulses);
+
+    for (uint8_t i = 0u; i < n_pulses; i++) {
+        uint32_t tr = 0u;
+        uint16_t w  = 0u;
+        uint16_t ma = 0u;
+        if (!s->test) {
+            tr = s->profile.t_rise_us[i];
+            w  = (s->profile.width_us[i] > UINT16_MAX) ? UINT16_MAX : (uint16_t)s->profile.width_us[i];
+            ma = s->pulse_peak_ma[i];
+        } else {
+            tr = (uint32_t)i * (s->req.burst.width_us + s->req.burst.gap_us);
+            w  = (s->req.burst.width_us > UINT16_MAX) ? UINT16_MAX : (uint16_t)s->req.burst.width_us;
+            ma = 0u;
+        }
+        n = put32(r, n, tr);
+        n = put16(r, n, w);
+        n = put16(r, n, ma);
+    }
+    return n;
+}
+
 static size_t upd_status(uint8_t *r) {
     fwu_status_t st;
     fwu_status(&st);
@@ -102,11 +192,12 @@ size_t link_proto_handle(uint8_t type, const uint8_t *req, size_t req_len,
 
     // Each request has one payload shape; a `break` below is the wrong one.
     switch (type) {
-    case LINK_PING:       if (req_len) break; return ping(rsp);
-    case LINK_INFO:       if (req_len) break; return info(rsp);
-    case LINK_STATUS:     if (req_len) break; return status(rsp);
-    case LINK_HIST:       if (req_len) break; return hist(rsp);
-    case LINK_UPD_STATUS: if (req_len) break; return upd_status(rsp);
+    case LINK_PING:        if (req_len) break; return ping(rsp);
+    case LINK_INFO:        if (req_len) break; return info(rsp);
+    case LINK_STATUS:      if (req_len) break; return status(rsp);
+    case LINK_HIST:        if (req_len) break; return hist(rsp);
+    case LINK_SHOT_REPORT: if (req_len) break; return shot_report(rsp);
+    case LINK_UPD_STATUS:  if (req_len) break; return upd_status(rsp);
 
     case LINK_UPD_BEGIN: {
         if (req_len != 4u + 32u) break;
