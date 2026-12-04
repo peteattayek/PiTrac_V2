@@ -72,7 +72,10 @@ struct BoardV4SessionConfig {
     ReadyBallGateConfig ready_gate{};
     ShotJoinerConfig joiner_cfg{};
     V2ShotPipelineConfig pipeline_cfg{};
-    uint32_t shot_analogue_gain = 1;
+    // Shot digital gain (1 = native RAW8; 2..8 = native RAW12 Y12P black-subtracted linear gain).
+    // Board 5 empirical sweep (9 A x 9-15 us motion-frozen flashes): 4x maximizes SpinPredictor
+    // match score (0.96-0.97) and bright-limb precision with zero clipping across 9-20 us.
+    uint32_t shot_analogue_gain = 4;
     int max_consecutive_recovery_failures = 3;
 };
 

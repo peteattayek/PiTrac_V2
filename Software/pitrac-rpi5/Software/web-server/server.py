@@ -637,7 +637,7 @@ class PiTracServer:
                 "data": {
                     "mode": str(raw_sess.get("mode", "standby")).lower(),
                     "require_ready_ball": bool(raw_sess.get("require_ready_ball", True)),
-                    "shot_analogue_gain": int(raw_sess.get("shot_analogue_gain", 1)),
+                    "shot_analogue_gain": int(raw_sess.get("shot_analogue_gain", 4)),
                     "sheet_x_boundary_px": float(raw_sess.get("sheet_x_boundary_px", 0.0)),
                     "tee_side_is_left": bool(raw_sess.get("tee_side_is_left", True)),
                     "preview_exposure_us": int(raw_sess.get("preview_exposure_us", 25000)),
@@ -666,7 +666,7 @@ class PiTracServer:
                 )
             require_ready_ball = bool(body.get("require_ready_ball", True))
             try:
-                gain = max(1, min(16, int(body.get("shot_analogue_gain", 1))))
+                gain = max(1, min(8, int(body.get("shot_analogue_gain", 4))))
                 sheet_x = max(0.0, min(1600.0, float(body.get("sheet_x_boundary_px", 0.0))))
                 preview_exp = max(1000, min(150000, int(body.get("preview_exposure_us", 25000))))
             except (TypeError, ValueError) as exc:

@@ -930,7 +930,7 @@ static void RunBoardV4SessionLoop() {
     const char* gain_env = std::getenv("PITRAC_V4_SHOT_GAIN");
     if (gain_env && *gain_env) {
         const long g = std::strtol(gain_env, nullptr, 10);
-        if (g >= 0 && g <= 16) scfg.shot_analogue_gain = static_cast<uint32_t>(g);
+        if (g >= 0 && g <= 8) scfg.shot_analogue_gain = static_cast<uint32_t>(g);
     }
     backend.SetShotAnalogueGain(scfg.shot_analogue_gain);
     scfg.joiner_cfg.max_idle_wait_ms = 15000;

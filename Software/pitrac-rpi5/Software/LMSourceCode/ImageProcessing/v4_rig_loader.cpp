@@ -461,7 +461,7 @@ bool LoadBoardV4SessionConfigFromJson(
         }
         double gain_d = 0.0;
         if (AsDouble(sess->Find("shot_analogue_gain"), gain_d)) {
-            const int g = std::clamp(static_cast<int>(std::llround(gain_d)), 0, 16);
+            const int g = std::clamp(static_cast<int>(std::llround(gain_d)), 0, 8);
             scfg_out.shot_analogue_gain = static_cast<uint32_t>(g);
             any_found = true;
         }

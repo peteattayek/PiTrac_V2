@@ -119,9 +119,23 @@ public:
         return role == CameraRole::kCam0 ? cam0_ : cam1_;
     }
 
-    // Optional Mira220 analogue gain applied before STREAMON in EnterSlaveTriggeredMode (0 = keep default).
-    void SetShotAnalogueGain(uint32_t analogue_gain) { shot_analogue_gain_ = analogue_gain; }
+    // Shot digital gain applied in EnterSlaveTriggeredMode:
+    //   0 or 1 -> native RAW8 (Y8_1X8 / GREY) passthrough (Mira220 hardware analog gain is fixed 1x).
+    //   2..8   -> native RAW12 (Y12_1X12 / Y12P) slave capture unpacked with per-frame dark-pedestal
+    //             subtraction and linear digital gain into 8-bit kGrey8 (4x empirically optimal at 9 A x 9-15 us).
+    void SetShotAnalogueGain(uint32_t gain) { shot_analogue_gain_ = gain; }
     uint32_t ShotAnalogueGain() const { return shot_analogue_gain_; }
+    bool IsSlaveRaw12UnpackActive() const { return slave_raw12_unpack_; }
+
+    // Pure helper: unpack MIPI RAW12 (Y12P) frame with fast strided dark-pedestal estimation
+    // and integer linear gain into an 8-bit grayscale buffer (floor +12 DN, clamped [0, 255]).
+    static bool UnpackRaw12PToScaledGrey8(const uint8_t* src,
+                                          uint32_t width,
+                                          uint32_t height,
+                                          uint32_t bytes_per_line,
+                                          uint32_t digital_gain,
+                                          std::vector<uint8_t>& out_grey8,
+                                          int* pedestal12_out = nullptr);
 
 private:
     bool SwitchOneCameraToSlave(const PhysicalCameraWitness& cam, std::string& error_out);
@@ -136,6 +150,7 @@ private:
     CameraOperatingMode mode_ = CameraOperatingMode::kClosed;
     CapturePixelFormat active_format_ = CapturePixelFormat::kGrey8;
     uint32_t shot_analogue_gain_ = 0;
+    bool slave_raw12_unpack_ = false;
 
     PhysicalCameraWitness cam0_{};
     PhysicalCameraWitness cam1_{};

@@ -98,9 +98,9 @@
               <option value="right">Right</option>
             </select>
           </label>
-          <label class="flex items-center gap-1" title="Mira220 V4L2 analogue gain (pinned driver uses 1x)">
+          <label class="flex items-center gap-1" title="Mira220 shot gain: 1 = native RAW8; 2..8 = native RAW12 (Y12P) black-subtracted linear digital gain (4x recommended for 9 A x 9-15 us)">
             Gain:
-            <input type="number" id="v4-sess-gain" value="1" min="1" max="16" step="1"
+            <input type="number" id="v4-sess-gain" value="4" min="1" max="8" step="1"
                    class="input input-xs input-bordered w-14 font-mono" />
           </label>
         </div>

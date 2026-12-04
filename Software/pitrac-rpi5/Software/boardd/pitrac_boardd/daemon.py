@@ -51,6 +51,11 @@ DEFAULT_STALE_MS = 2500
 # Checkpoint 3 (WP5 live detected shot) landed in independently reviewed image 1.63.
 WP5_LIVE_MIN_FW_VERSION = (1 << 16) | 63
 
+# Operational faults that latch while the MCU stays in PS_RUNNING (state 3) without dropping
+# the rail, and can be cleared safely via non-confirm `fault clear` during explicit reconcile:
+# 7=ADC_OVERRUN, 8=BEAM_BLOCKED, 9=CAM_TIMEOUT. Hardware/power/strobe faults are NEVER auto-cleared.
+_CLEARABLE_RUNNING_SOFT_FAULTS = frozenset({7, 8, 9})
+
 _RE_LIVE_ARMED = re.compile(r"^\s*live\s*:\s*\*\*\*\s*ARMED\s*\*\*\*", re.MULTILINE)
 _RE_PROVEN_LEVEL = re.compile(r"staircase:\s*proven to level\s+(\d+)", re.IGNORECASE)
 _RE_SESSION_CAP = re.compile(r"^\s*cap\s*:\s*level\s+(\d+)", re.MULTILINE | re.IGNORECASE)
@@ -562,9 +567,27 @@ class BoardDaemonCore:
                     link = self._ensure_link_locked()
                     if self._capabilities.ticketed_cli and self.journal.unresolved_records():
                         self.journal.reconcile_pending(link.cli_cancel)
+                    cleared_soft_fault: Optional[str] = None
+                    if bool(params.get("clear_soft_fault", True)) and self._capabilities.ticketed_cli:
+                        pre = link.status()
+                        pre_fault = int(pre.get("fault", 0))
+                        if int(pre.get("state", 0)) == 3 and pre_fault in _CLEARABLE_RUNNING_SOFT_FAULTS:
+                            self._run_ticketed_cli_locked("fault clear", intent="reconcile_clear_soft_fault")
+                            cleared_soft_fault = (
+                                pitrac_link.FAULTS[pre_fault]
+                                if 0 <= pre_fault < len(pitrac_link.FAULTS)
+                                else str(pre_fault)
+                            )
                     idle_ok = self._disarm_and_verify_mcu_locked()
                     self.leases.clear_reconcile(mcu_verified_idle=idle_ok, detail="reconcile RPC")
-                    return {"ok": True, "data": {"reconciled": True, "status": self._poll_status_locked(force_fresh=True)}}
+                    return {
+                        "ok": True,
+                        "data": {
+                            "reconciled": True,
+                            "cleared_soft_fault": cleared_soft_fault,
+                            "status": self._poll_status_locked(force_fresh=True),
+                        },
+                    }
 
                 if op == "run_supervised_cli":
                     self.leases.authorize(peer, LeaseKind.SUPERVISED_CAL)

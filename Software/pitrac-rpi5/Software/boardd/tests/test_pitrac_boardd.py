@@ -208,6 +208,8 @@ class FakeBoardPort:
                 return
             if rec["state"] == "issued":
                 self.executed_commands.append(line)
+                if line == "fault clear" and self.power_state == 3 and self.fault in (7, 8, 9):
+                    self.fault = 0
                 out_str = self.cli_overrides.get(line, f"OK: {line}\n")
                 out = out_str.encode("ascii")
                 rec["state"] = "done"
@@ -737,6 +739,30 @@ class TestPitracBoarddM1(unittest.TestCase):
             )
             st_after = core63.handle_request(self.web, {"op": "get_status"})
             self.assertFalse(st_after["data"]["gates"]["can_arm_live"])
+
+    def test_reconcile_clears_running_soft_fault_but_refuses_hard_fault(self) -> None:
+        # Non-rail-dropping operational fault (CAM_TIMEOUT = 9) while PS_RUNNING (state 3)
+        self.board.power_state = 3
+        self.board.fault = 9  # CAM_TIMEOUT
+        self.core.leases.flag_reconcile_required("CAM_TIMEOUT during diagnostic")
+
+        rec = self.core.handle_request(self.web, {"op": "reconcile"})
+        self.assertTrue(rec["ok"], rec)
+        self.assertEqual(rec["data"]["cleared_soft_fault"], "CAM_TIMEOUT")
+        self.assertIn("fault clear", self.board.executed_commands)
+        self.assertFalse(self.core.leases.reconcile_required)
+        self.assertEqual(rec["data"]["status"]["fault_code"], 0)
+
+        # Hard/strobe fault (STROBE_OVERCURRENT = 10) must NEVER be auto-cleared by reconcile!
+        self.board.executed_commands.clear()
+        self.board.power_state = 3
+        self.board.fault = 10  # STROBE_OVERCURRENT
+        self.core.leases.flag_reconcile_required("hard fault")
+        rec_hard = self.core.handle_request(self.web, {"op": "reconcile"})
+        self.assertFalse(rec_hard["ok"])
+        self.assertEqual(rec_hard["error"], "RECONCILE_FAILED")
+        self.assertNotIn("fault clear", self.board.executed_commands)
+        self.assertTrue(self.core.leases.reconcile_required)
 
 
 if __name__ == "__main__":

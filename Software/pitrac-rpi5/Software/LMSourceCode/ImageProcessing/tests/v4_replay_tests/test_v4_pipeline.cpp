@@ -99,6 +99,7 @@ public:
 class FakeV4L2Ops final : public IV4L2DeviceOps {
 public:
     std::map<std::string, std::deque<V4L2BufferMeta>> queues;
+    std::map<std::string, CapturePixelFormat> open_formats;
     std::vector<std::string> call_log;
     int stream_on_count = 0;
     int stream_off_count = 0;
@@ -111,6 +112,7 @@ public:
     }
     bool OpenStream(const std::string& dev, CapturePixelFormat fmt, uint32_t w, uint32_t,
                     uint32_t& stride_out, std::string&) override {
+        open_formats[dev] = fmt;
         stride_out = (fmt == CapturePixelFormat::kRaw12P) ? (w * 3u / 2u) : w;
         call_log.push_back("open:" + dev);
         return true;
@@ -126,7 +128,8 @@ public:
         ++stream_on_count;
         call_log.push_back("streamon:" + dev);
         if (auto_warmup_on_streamon) {
-            queues[dev].push_back(MakeValidMeta(next_warmup_seq++, 1000000LL));
+            const auto fmt = open_formats.count(dev) ? open_formats[dev] : CapturePixelFormat::kGrey8;
+            queues[dev].push_back(MakeValidMeta(next_warmup_seq++, 1000000LL, fmt));
         }
         return true;
     }
@@ -905,8 +908,9 @@ void TestSessionControllerDryLiveAndRecoveryLoop() {
     board.on_arm = [&](bool live, uint32_t gen) {
         board.arm_ack_ns = fake_now_ms * 1000000LL;
         const int64_t frame_ts = board.arm_ack_ns + 5000000LL;
-        v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq, frame_ts));
-        v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(next_seq, frame_ts + 200000LL));
+        const auto shot_fmt = backend.IsSlaveRaw12UnpackActive() ? CapturePixelFormat::kRaw12P : CapturePixelFormat::kGrey8;
+        v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq, frame_ts, shot_fmt));
+        v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(next_seq, frame_ts + 200000LL, shot_fmt));
         ++next_seq;
         BoardShotReport rep = MakeCleanReport(77, gen, live ? StrobeMode::kLive : StrobeMode::kDry);
         for (size_t k = 0; k < t_us.size(); ++k) {
@@ -1291,6 +1295,101 @@ void TestBestSameCameraSpinSelection() {
           "Expected ~3000 RPM backspin from CAM1 fallback");
 }
 
+// ---------------------------------------------------------------------------
+// 13. Slave-Mode Native RAW12 (Y12P) Digital Gain Unpack + Lambertian Refiner
+// ---------------------------------------------------------------------------
+void TestSlaveRaw12DigitalGainUnpackAndLambertianRefiner() {
+    // 13a. Verify Y12P slave capture negotiates kRaw12P when gain >= 2 and unpacks
+    // cleanly into kGrey8 with dark-pedestal subtraction and linear 4x digital gain.
+    auto fake_v4l2 = std::make_unique<FakeV4L2Ops>();
+    auto* v4l2_raw = fake_v4l2.get();
+    auto fake_i2c = std::make_unique<FakeI2COps>();
+    auto fake_lock = std::make_unique<FakeLockOps>();
+
+    V4L2Mira220Backend backend(std::move(fake_v4l2), std::move(fake_i2c), std::move(fake_lock));
+    PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "mira220 10-0054", "", "", true};
+    PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "mira220 11-0054", "", "", true};
+
+    std::string err;
+    CHECK(backend.OpenAndCommission(c0, c1, err), "Commission failed: " + err);
+    backend.SetShotAnalogueGain(4);
+
+    // Push 1 warmup Y12P frame per camera before EnterSlaveTriggeredMode
+    auto make_y12_frame = [](uint32_t seq, uint16_t bg12, uint16_t ball12) {
+        V4L2BufferMeta m = MakeValidMeta(seq, 1000000000LL + static_cast<int64_t>(seq) * 10000000LL, CapturePixelFormat::kRaw12P);
+        m.payload.assign(m.bytes_per_line * m.height, 0u);
+        for (uint32_t y = 0; y < m.height; ++y) {
+            uint8_t* dst = m.payload.data() + static_cast<size_t>(y) * m.bytes_per_line;
+            for (uint32_t x = 0; x < m.width; x += 2) {
+                const bool in0 = (x >= 700 && x <= 780 && y >= 650 && y <= 730);
+                const bool in1 = (x + 1 >= 700 && x + 1 <= 780 && y >= 650 && y <= 730);
+                const uint16_t p0 = in0 ? ball12 : bg12;
+                const uint16_t p1 = in1 ? ball12 : bg12;
+                dst[0] = static_cast<uint8_t>((p0 >> 4) & 0xFFu);
+                dst[1] = static_cast<uint8_t>((p1 >> 4) & 0xFFu);
+                dst[2] = static_cast<uint8_t>((p0 & 0x0Fu) | ((p1 & 0x0Fu) << 4));
+                dst += 3;
+            }
+        }
+        return m;
+    };
+
+    CHECK(backend.EnterSlaveTriggeredMode(err), "EnterSlaveTriggeredMode Y12P failed: " + err);
+    CHECK(backend.IsSlaveRaw12UnpackActive(), "Slave Y12P unpack must be active for gain=4");
+
+    // Triggered shot frame: pedestal 232, bright ball patch at 232 + 220 = 452 (+220 12-bit codes)
+    // At 4x gain: expected ball DN = round(220 * 4 / 16) + 12 = 55 + 12 = 67; background = 12.
+    v4l2_raw->queues["/dev/video8"].push_back(make_y12_frame(10, 232, 452));
+    RawFrame shot0{};
+    CHECK(backend.PollAndDequeue(CameraRole::kCam0, 50, shot0) && shot0.valid, "Slave Y12P shot dequeue failed");
+    CHECK(shot0.format == CapturePixelFormat::kGrey8, "Unpacked slave frame must expose kGrey8");
+    CHECK(shot0.bytes_per_line == 1600 && shot0.data.size() == 1600u * 1400u, "Unpacked frame size mismatch");
+    const uint8_t bg_px = shot0.data[100u * 1600u + 100u];
+    const uint8_t ball_px = shot0.data[690u * 1600u + 740u];
+    CHECK(bg_px == 12u, "Expected black-subtracted floor 12 DN, got " + std::to_string(bg_px));
+    CHECK(ball_px == 67u, "Expected 4x scaled ball 67 DN, got " + std::to_string(ball_px));
+    backend.Close();
+
+    // 13b. Real-physics Lambertian dimpled golf ball with 35% bottom tee occlusion
+    RawFrame lf{};
+    lf.valid = true;
+    lf.width = 1600;
+    lf.height = 1400;
+    lf.bytes_per_line = 1600;
+    lf.bytes_used = 1600u * 1400u;
+    lf.format = CapturePixelFormat::kGrey8;
+    lf.data.assign(lf.bytes_used, 16u);
+
+    const double lcx = 640.65;
+    const double lcy = 1031.25;
+    const double lr = 59.15;
+    for (int y = 940; y <= 1120; ++y) {
+        uint8_t* row = lf.data.data() + static_cast<size_t>(y) * lf.bytes_per_line;
+        for (int x = 550; x <= 730; ++x) {
+            const double dx = static_cast<double>(x) - lcx;
+            const double dy = static_cast<double>(y) - lcy;
+            const double d = std::hypot(dx, dy);
+            // Soft 3.5-px limb rolloff + Lambertian cos(theta) shading + sharp interior dimples
+            const double alpha = std::clamp(0.5 + (lr - d) / 3.2, 0.0, 1.0);
+            const double rho = std::clamp(d / lr, 0.0, 1.0);
+            const double lambert = 0.35 + 0.65 * std::sqrt(std::max(0.0, 1.0 - 0.85 * rho * rho));
+            const double dimple = 12.0 * std::sin(0.50 * static_cast<double>(x)) * std::cos(0.50 * static_cast<double>(y));
+            double val = 16.0 + alpha * std::max(18.0, 92.0 * lambert + dimple);
+            // Simulate a lit rubber tee/mat disturbing the bottom 30% arc (+Y below center)
+            if (y > static_cast<int>(lcy + 0.72 * lr) && std::abs(dx) < 0.70 * lr) {
+                val = std::max(val, 44.0);
+            }
+            row[x] = static_cast<uint8_t>(std::clamp(std::llround(val), 0LL, 255LL));
+        }
+    }
+    BallDetection2D yolo_box{lcx + 0.2, lcy + 1.0, lr + 3.1, 0.96f, false, false, 0.0, 0.0};
+    RefinedBallCircle lref = RefineBallCircleSubpixel(lf, yolo_box);
+    CHECK(lref.refined, "Lambertian dimpled ball with bottom tee occlusion must refine");
+    CHECK_NEAR(lref.detection.cx_px, lcx, 0.35, "Lambertian refined cx error too large");
+    CHECK_NEAR(lref.detection.cy_px, lcy, 0.35, "Lambertian refined cy error too large");
+    CHECK_NEAR(lref.detection.radius_px, lr, 0.45, "Lambertian refined radius error too large");
+}
+
 }  // namespace
 
 int main() {
@@ -1319,7 +1418,9 @@ int main() {
         std::cout << "[PASS] TestBoardV4RigAndSessionConfigLoader\n";
         TestBestSameCameraSpinSelection();
         std::cout << "[PASS] TestBestSameCameraSpinSelection\n";
-        std::cout << "ALL 12 C++ M1/M2/M3/M4/M5 REPLAY SUITES PASSED.\n";
+        TestSlaveRaw12DigitalGainUnpackAndLambertianRefiner();
+        std::cout << "[PASS] TestSlaveRaw12DigitalGainUnpackAndLambertianRefiner\n";
+        std::cout << "ALL 13 C++ M1/M2/M3/M4/M5 REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

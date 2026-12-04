@@ -422,7 +422,7 @@ async function refreshV4SessionConfig() {
   if (readyEl) readyEl.checked = Boolean(s.require_ready_ball);
   if (sheetEl) sheetEl.value = String(Number(s.sheet_x_boundary_px || 0));
   if (teeEl) teeEl.value = s.tee_side_is_left ? "left" : "right";
-  if (gainEl) gainEl.value = String(Number(s.shot_analogue_gain || 1));
+  if (gainEl) gainEl.value = String(Number(s.shot_analogue_gain || 4));
 }
 
 async function saveV4SessionConfig(restartLm) {
@@ -440,7 +440,7 @@ async function saveV4SessionConfig(restartLm) {
       require_ready_ball: document.getElementById("v4-sess-ready").checked,
       sheet_x_boundary_px: Number(document.getElementById("v4-sess-sheet-x").value) || 0,
       tee_side_is_left: document.getElementById("v4-sess-tee-side").value === "left",
-      shot_analogue_gain: Number(document.getElementById("v4-sess-gain").value) || 1,
+      shot_analogue_gain: Number(document.getElementById("v4-sess-gain").value) || 4,
       restart_lm: Boolean(restartLm),
     };
     const { data } = await fetchJson("/api/v2/session/config", {

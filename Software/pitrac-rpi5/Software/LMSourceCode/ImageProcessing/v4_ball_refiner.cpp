@@ -255,9 +255,21 @@ RefinedBallCircle RefineBallCircleSubpixel(
     }
 
     std::vector<double> prof(static_cast<size_t>(n_steps));
+    std::vector<double> sm(static_cast<size_t>(n_steps));
+    std::vector<double> grad(static_cast<size_t>(n_steps), 0.0);
     std::vector<EdgePoint> edges;
     edges.reserve(static_cast<size_t>(n_rays));
-    const double min_grad = std::max(2.0, 0.10 * contrast);
+
+    // Real IR golf balls have Lambertian limb shading plus sharp interior dimples just inside
+    // the perimeter. Smooth lightly [1,2,1]/4, measure outward drop across +-1.0 px, and scan
+    // OUTSIDE-IN for the outermost gradient peak whose exterior (+3 px) enters dark background
+    // (<= bg + 0.26 * contrast). That locks onto the true physical silhouette instead of an
+    // interior dimple ring.
+    const int d_steps = std::max(1, static_cast<int>(std::llround(1.0 / dr)));
+    const int span_steps = std::max(2, static_cast<int>(std::llround(3.0 / dr)));
+    const double min_grad_dn_per_px = std::max(1.5, 0.042 * contrast);
+    const double min_step_dn = std::max(4.0, 0.14 * contrast);
+    const double max_outer_dn = bg + 0.26 * contrast;
 
     for (int i = 0; i < n_rays; ++i) {
         const double theta = (2.0 * kPi * static_cast<double>(i)) / static_cast<double>(n_rays);
@@ -278,33 +290,46 @@ RefinedBallCircle RefineBallCircleSubpixel(
                 SampleBilinearGray(frame, initial.cx_px + rr * ct, initial.cy_px + rr * st);
         }
 
-        // Find strongest outward drop (negative central difference) where intensity transitions across limb.
-        int best_s = -1;
-        double best_drop = 0.0;
+        // Zero-phase [1, 2, 1] / 4 radial smoothing suppresses single-pixel read noise.
+        sm[0] = prof[0];
+        sm[static_cast<size_t>(n_steps - 1)] = prof[static_cast<size_t>(n_steps - 1)];
         for (int s = 1; s + 1 < n_steps; ++s) {
-            const double drop = 0.5 * (prof[static_cast<size_t>(s - 1)] - prof[static_cast<size_t>(s + 1)]);
-            if (drop > best_drop) {
-                best_drop = drop;
-                best_s = s;
-            }
+            sm[static_cast<size_t>(s)] =
+                0.25 * prof[static_cast<size_t>(s - 1)] +
+                0.50 * prof[static_cast<size_t>(s)] +
+                0.25 * prof[static_cast<size_t>(s + 1)];
         }
-        if (best_s < 1 || best_s + 1 >= n_steps || best_drop < min_grad * dr) {
+
+        const double denom_px = 2.0 * static_cast<double>(d_steps) * dr;
+        std::fill(grad.begin(), grad.end(), 0.0);
+        for (int s = d_steps; s + d_steps < n_steps; ++s) {
+            grad[static_cast<size_t>(s)] =
+                (sm[static_cast<size_t>(s - d_steps)] - sm[static_cast<size_t>(s + d_steps)]) / denom_px;
+        }
+
+        // Scan OUTSIDE-IN for the outermost valid limb peak whose outside (+3 px) enters background.
+        int best_s = -1;
+        for (int s = n_steps - d_steps - 2; s >= d_steps + 1; --s) {
+            const double g = grad[static_cast<size_t>(s)];
+            if (g < min_grad_dn_per_px) continue;
+            if (g < grad[static_cast<size_t>(s - 1)] || g < grad[static_cast<size_t>(s + 1)]) continue;
+            const double hi = sm[static_cast<size_t>(std::max(0, s - span_steps))];
+            const double lo = sm[static_cast<size_t>(std::min(n_steps - 1, s + span_steps))];
+            if (hi - lo < min_step_dn) continue;
+            if (lo > max_outer_dn) continue;
+            best_s = s;
+            break;
+        }
+        if (best_s < d_steps + 1 || best_s + d_steps + 1 >= n_steps) {
             continue;
         }
 
-        // Require the bright side to be brighter than the dark side around the candidate limb.
-        const double hi = prof[static_cast<size_t>(std::max(0, best_s - 2))];
-        const double lo = prof[static_cast<size_t>(std::min(n_steps - 1, best_s + 2))];
-        if (hi - lo < 0.25 * contrast) {
-            continue;
-        }
-
-        // Parabolic sub-pixel peak refinement on the gradient magnitude.
+        // Parabolic sub-pixel peak refinement on the smoothed gradient magnitude.
         double delta = 0.0;
-        if (best_s >= 2 && best_s + 2 < n_steps) {
-            const double g_prev = 0.5 * (prof[static_cast<size_t>(best_s - 2)] - prof[static_cast<size_t>(best_s)]);
-            const double g_curr = best_drop;
-            const double g_next = 0.5 * (prof[static_cast<size_t>(best_s)] - prof[static_cast<size_t>(best_s + 2)]);
+        {
+            const double g_prev = grad[static_cast<size_t>(best_s - 1)];
+            const double g_curr = grad[static_cast<size_t>(best_s)];
+            const double g_next = grad[static_cast<size_t>(best_s + 1)];
             const double denom = g_prev - 2.0 * g_curr + g_next;
             if (std::abs(denom) > 1e-6) {
                 delta = std::clamp(0.5 * (g_prev - g_next) / denom, -0.5, 0.5);
@@ -313,12 +338,14 @@ RefinedBallCircle RefineBallCircleSubpixel(
         const double r_edge = r_start + (static_cast<double>(best_s) + delta) * dr;
 
         // Estimate 10%->90% limb transition width (blur_px) along this ray.
+        const double hi = sm[static_cast<size_t>(std::max(0, best_s - span_steps))];
+        const double lo = sm[static_cast<size_t>(std::min(n_steps - 1, best_s + span_steps))];
         const double lvl90 = lo + 0.90 * (hi - lo);
         const double lvl10 = lo + 0.10 * (hi - lo);
         int s_hi = best_s;
-        while (s_hi > 0 && prof[static_cast<size_t>(s_hi)] < lvl90) --s_hi;
+        while (s_hi > std::max(0, best_s - span_steps) && sm[static_cast<size_t>(s_hi)] < lvl90) --s_hi;
         int s_lo = best_s;
-        while (s_lo + 1 < n_steps && prof[static_cast<size_t>(s_lo)] > lvl10) ++s_lo;
+        while (s_lo < std::min(n_steps - 1, best_s + span_steps) && sm[static_cast<size_t>(s_lo)] > lvl10) ++s_lo;
         const double edge_blur = std::max(0.5, static_cast<double>(s_lo - s_hi) * dr);
 
         edges.push_back(EdgePoint{
@@ -332,12 +359,90 @@ RefinedBallCircle RefineBallCircleSubpixel(
         return result;
     }
 
-    // 3. Huber-trimmed IRLS algebraic circle fit (3 passes) to reject shadows/adjacent-ball overlaps.
-    std::vector<double> weights(edges.size(), 1.0);
+    // 3. Deterministic 3-point consensus seed + tight Huber-trimmed IRLS algebraic circle fit.
+    //    Consensus seeding isolates the clean bright-limb arc even when up to ~45% of the
+    //    circumference is disturbed by a tee, hitting mat, shadow terminator, or overlapping flash.
+    const double inlier_tol = std::clamp(0.035 * r0, 1.5, 2.5);
+    const double seed_tol = std::max(1.25, 0.85 * inlier_tol);
+
     double cx = initial.cx_px;
     double cy = initial.cy_px;
     double r = initial.radius_px;
-    const double inlier_tol = std::max(1.5, 0.08 * r0);
+
+    {
+        const size_t n = edges.size();
+        const size_t step = std::max<size_t>(1, n / 24);
+        int best_cnt = -1;
+        double best_score = std::numeric_limits<double>::infinity();
+        double best_cx = cx;
+        double best_cy = cy;
+        double best_r = r;
+
+        for (size_t i = 0; i < n; i += step) {
+            for (size_t j = i + std::max<size_t>(2, n / 8); j < n; j += std::max<size_t>(2, n / 10)) {
+                for (size_t k = j + std::max<size_t>(2, n / 8); k < n; k += std::max<size_t>(2, n / 10)) {
+                    const double x1 = edges[i].x, y1 = edges[i].y;
+                    const double x2 = edges[j].x, y2 = edges[j].y;
+                    const double x3 = edges[k].x, y3 = edges[k].y;
+                    const double d = 2.0 * (x1 * (y2 - y3) + x2 * (y3 - y1) + x3 * (y1 - y2));
+                    if (std::abs(d) < 1e-3) continue;
+                    const double n1 = x1 * x1 + y1 * y1;
+                    const double n2 = x2 * x2 + y2 * y2;
+                    const double n3 = x3 * x3 + y3 * y3;
+                    const double tcx = (n1 * (y2 - y3) + n2 * (y3 - y1) + n3 * (y1 - y2)) / d;
+                    const double tcy = (n1 * (x3 - x2) + n2 * (x1 - x3) + n3 * (x2 - x1)) / d;
+                    const double tr = std::hypot(x1 - tcx, y1 - tcy);
+                    if (!std::isfinite(tr)) continue;
+                    if (std::hypot(tcx - initial.cx_px, tcy - initial.cy_px) > cfg.max_center_shift_ratio * r0) {
+                        continue;
+                    }
+                    if (std::abs(tr - r0) > cfg.max_radius_change_ratio * r0) {
+                        continue;
+                    }
+                    int cnt = 0;
+                    double err_sum = 0.0;
+                    for (size_t m = 0; m < n; ++m) {
+                        const double res = std::abs(std::hypot(edges[m].x - tcx, edges[m].y - tcy) - tr);
+                        if (res <= seed_tol) {
+                            ++cnt;
+                            err_sum += res * res;
+                        }
+                    }
+                    if (cnt > best_cnt || (cnt == best_cnt && err_sum < best_score)) {
+                        best_cnt = cnt;
+                        best_score = err_sum;
+                        best_cx = tcx;
+                        best_cy = tcy;
+                        best_r = tr;
+                    }
+                }
+            }
+        }
+        if (best_cnt >= cfg.min_inliers) {
+            cx = best_cx;
+            cy = best_cy;
+            r = best_r;
+        }
+    }
+
+    std::vector<double> weights(edges.size(), 1.0);
+    // Initialize weights from the consensus seed before IRLS refinement.
+    {
+        int seed_active = 0;
+        for (size_t i = 0; i < edges.size(); ++i) {
+            const double res = std::abs(std::hypot(edges[i].x - cx, edges[i].y - cy) - r);
+            if (res > inlier_tol) {
+                weights[i] = 0.0;
+            } else {
+                const double huber_k = 0.60;
+                weights[i] = (res <= huber_k) ? 1.0 : (huber_k / res);
+                ++seed_active;
+            }
+        }
+        if (seed_active < cfg.min_inliers) {
+            std::fill(weights.begin(), weights.end(), 1.0);
+        }
+    }
 
     for (int iter = 0; iter < 4; ++iter) {
         if (!FitWeightedCircle(edges, weights, cx, cy, r)) {
@@ -349,7 +454,7 @@ RefinedBallCircle RefineBallCircleSubpixel(
             if (res > inlier_tol) {
                 weights[i] = 0.0;
             } else {
-                const double huber_k = 0.75;
+                const double huber_k = 0.60;
                 weights[i] = (res <= huber_k) ? 1.0 : (huber_k / res);
                 ++active;
             }

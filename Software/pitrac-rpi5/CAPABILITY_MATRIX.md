@@ -3,20 +3,25 @@
 
 # M0 Frozen Firmware Capability-and-Evidence Gate (Board v4 / PiTrac V2)
 
-**Audit date:** 2026-12-03 (Checkpoint 3 `1.63` Protocol 5 WP5 LIVE software gate PASSED; Board 5 live `1.23` evidence retained; Board 5 `1.63` dry-then-live bench acceptance pending)  
-**Audited `PiTrac_V2` commits:** `9f532efe985c2265aa5e5c576c6be64ff6f2b693` (live Board 5 `1.23`, Protocol 4), `0e39ec079b7d5c70f4816561ec00376007bd0d3b` (Checkpoint 2 `1.46` DRY ONLY, Protocol 5), and `466d115894ab4cad4b9d937ac46047ceb68d0597` (Checkpoint 3 `1.63` WP5 LIVE, Protocol 5)  
+**Audit date:** 2026-12-04 (Firmware **`1.65` r4** Protocol 5 WP5 LIVE **LIVE on Board 5** via zero-unplug Pi OTA `1.64 → 1.65`; Batch 6 live stationary-ball optical sweep, native `Y12P` slave digital gain `4×`, Lambertian bright-limb refiner, `SpinPredictor` `0 RPM` baseline, `pitrac-web` SQLite/WS firewall, and 180 s quiet-room soak **PASSED** on `pitrac2` + Board 5)  
+**Audited `PiTrac_V2` commits / firmware:** `9f532efe985c2265aa5e5c576c6be64ff6f2b693` (`1.23`, Protocol 4), `0e39ec079b7d5c70f4816561ec00376007bd0d3b` (`1.46` DRY, Protocol 5), `466d115894ab4cad4b9d937ac46047ceb68d0597` (`1.63` WP5 LIVE, Protocol 5), and **`1.65` r4** (`Dec  4 2026 09:03:20`, `286,612 B`, SHA-256 `CF94623E…7A8465C`, bought in Partition B on Board 5 with `1.64` intact in Partition A)  
 **Audited upstream `PiTracLM/PiTrac` base:** `feature/pico` @ `f198139`  
 **Independent software review verdicts:**
 - `1.23` (Protocol 4): `Hardware/firmware/captures/review_2026-11-27_v1.23/INDEPENDENT_REVIEW_v1.23.md` (`PASS`, live-verified on Board 5)
-- `1.46` (Protocol 5, Checkpoint 2 DRY ONLY): `Hardware/firmware/captures/review_2026-11-30_v1.46/INDEPENDENT_REVIEW_v1.46.md` (`PASS`, 0 blocking, 0 non-blocking; superseded for bench by `1.63`)
-- `1.63` (Protocol 5, Checkpoint 3 WP5 LIVE): `Hardware/firmware/captures/review_2026-12-02_v1.63/INDEPENDENT_REVIEW_v1.63.md` (`PASS`, 0 blocking, 1 reporting-label note `V163-N1`; software & artifact gate only — NOT flashed yet)  
-**Live Board 5 (`UID 6093584a7790419d`) + `pitrac2` bring-up evidence (2026-11-29):**
-- Reviewed A/B TBYB OTA `1.12 → 1.23` PASS (`256,484 B` in `3.7 s`, `0` retries, bought itself in Partition B `0x100000`, `1.12` fallback intact in Partition A `0x002000`; `LINK_HIST` deltas: `boots 13→14`, `shutdown_req 6→7`, `pi_down_in_time 6→7`, `power_cuts 0→0`, `faults 2→2`).
-- Protocol 4 ticketed CLI + 3-user `SO_PEERCRED` (`pitrac-boardd` / `pitrac-camd` / `pitrac-web`) + narrow polkit `pitrac-lm.service` lifecycle PASS; `BCM24/25` unclaimed (`no`), `GPIO27 = 0`.
-- Dry ADC0 pre-flight PASS: `adc 0 4096 = 9 codes (0.0073 V)`, `adc ringtest 100 = 200/200 covered` (widest bracket `14 cycles ≤ 40`).
-- Native V4L2/CFE dual-Mira220 (`GREY` `1600×1400` + `Y12P` RAW12) + native I²C slave switch + 20/20 Board 5 `cam trig` handshake soak PASS (`mean |dt| = 8.4 µs`, `max = 9.0 µs`, `0` drops, `0` spurious frames).
-- Guarded live 850 nm flash test (`33%` gate, `50 µs`, `4.293 A` plateau, `0.215 mC`, `within limits`, disarmed to `DRY`) + real NCNN `yolo26-ball-detector` (`736×544`, `~62 ms`, `95.9%`/`96.7%` ball conf on CAM0/CAM1) + `spin-predictor` (`PredictContinuous` + `V2SpinEstimator`, `0.17°` error on `+20°` rotation, `match_score = 0.996`) PASS.
-- Formal 7c.2 logic-analyzer dual-exposure-skew review and WP0–WP6 detected-pass firmware remain required before unblocking M4–M7 live detected shots.
+- `1.46` (Protocol 5, Checkpoint 2 DRY ONLY): `Hardware/firmware/captures/review_2026-11-30_v1.46/INDEPENDENT_REVIEW_v1.46.md` (`PASS`, 0 blocking, 0 non-blocking; superseded by `1.65`)
+- `1.63` (Protocol 5, Checkpoint 3 WP5 LIVE): `Hardware/firmware/captures/review_2026-12-02_v1.63/INDEPENDENT_REVIEW_v1.63.md` (`PASS`, 0 blocking, 1 note `V163-N1`; superseded by `1.65`)
+- `1.65` r4 (Protocol 5, WP5 LIVE + `WP0.1` superloop + open-load gate guard + Ready LED): `INDEPENDENT_REVIEW_v1.65_r4.md` (`PASS`, 0 blocking, 3 optional notes `N1–N3`; **LIVE on Board 5**)  
+**Live Board 5 (`UID 6093584a7790419d`) + `pitrac2` bring-up evidence (2026-11-29 → 2026-12-04):**
+- Reviewed zero-unplug A/B TBYB OTA `1.12 → 1.23` (2026-11-29) and **`1.64 → 1.65` r4** (2026-12-04, `TRIAL_BOUGHT_OK`, Partition B bought, `1.64` fallback intact in A, `power_cuts 0`, `WP0.1` `SHOT_ARMED` superloop max `145–151 µs`, `0` passes `>= 1 ms`).
+- Protocol 5 ticketed CLI + 3-user `SO_PEERCRED` (`pitrac-boardd` / `pitrac-camd` / `pitrac-web`, including soft-fault `CAM_TIMEOUT` / `BEAM_BLOCKED` / `ADC_OVERRUN` reconcile without auto-clearing hard/power/strobe faults) + narrow polkit `pitrac-lm.service` lifecycle PASS; `BCM24/25` unclaimed (`no`), `GPIO27 = 0`.
+- Dry ADC0 pre-flight PASS on `1.65`: `adc ringtest 100 = 200/200 covered` (widest bracket `17 cycles ≤ 40`).
+- **Batch 6 live stationary-ball optical & pipeline verification on Board 5 (`1.65`) + `pitrac2` (2026-12-04):**
+  - Confirmed AMS Mira220 driver (`mira220.c:39`) has **fixed `1×` hardware analog gain** (`MIRA220_ANALOG_GAIN_MIN = MAX = 1`); native **`Y12P` (`Y12_1X12`)** in slave mode (`0x1003 = 0x04` `STOP_AT_FRAME` → `0x08` slave) runs with `~3.85 DN / 4095` (`0.24` eq8) dark read noise, `0` bad rows, and `-7` to `-8 µs` CAM0–CAM1 kernel skew (`4.63–4.91 ms` dequeue + integer `4×` unpack on Pi 5).
+  - Live `9.00 A` (solved `strobe cal 9` level `437`, `42.68%`) sweep across `9–60 µs` (`Y8` / `Y10P` / `Y12P`, `1×–8×` digital gain) established **`Y12P` `4×` digital gain** as the optimal default at motion-frozen `12–15 µs` flashes (`118–131` unique ball gray levels vs `43–45` on `Y8 4×`, `YOLO26` `0.960–0.965`, `texture_score = 1.00`, `< 0.2%` saturation).
+  - Fixed `RefineBallCircleSubpixel` (`v4_ball_refiner.cpp`) for real Lambertian dimpled golf balls (outside-in background-gated limb scan + deterministic 3-pt consensus seed + tight Huber IRLS): `6/6` refinement on both cameras at `12 µs 4×` (`CAM0` repeatability `(0.163, 0.206, 0.146) px`, `CAM1` `(0.230, 0.272, 0.208) px` on unfocused lenses), and real `SpinPredictor::PredictContinuous` `0 RPM` baseline: `CAM0` `match_score = 0.958`, `0.62°` (`~103 RPM` @ `1 ms`); `CAM1` `match_score = 0.972`, `0.57°` (`~95 RPM` @ `1 ms`), `0` Z-fallbacks.
+  - Live `pitrac-web` `/api/internal/shot-result` → SQLite (`shots` + `shot_events` UNIQUE `event_key` dedup) → WebSocket (`20.7 ms` push) with `publish_eligible: false` verified `0` simulator deliveries.
+  - 180-second quiet-room soak (`beam on 2%` + DRY `shot arm`): `0` false optical triggers, `0` UART1 CRC/drop errors (`472` good frames @ `921,658` baud), Pi 5 steady `32.3°C` (`throttled=0x0`), `5V_IN = 5.173–5.176 V`, constant RSS/FD across `pitrac-boardd` / `pitrac-web` / `pitrac-camd`.
+- Formal 7c.2 logic-analyzer dual-exposure-skew review, physical ball-pass dry-then-live bench checks (`1.65`), P3 focus tuning, and P4 RAW12 ChArUco stereo calibration remain open bench tasks.
 
 > **Binding Rule (Rev 3.1 §4):** Milestones are gated on **reviewed, bench-proven firmware capabilities**, never on a version number, a ping, or an unimplemented paper spec. Any capability not yet reviewed and bench-qualified leaves its dependent hardware milestone **`BLOCKED`**.
 
