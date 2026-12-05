@@ -79,12 +79,38 @@ class ReportTests(unittest.TestCase):
             self.assertEqual(len(pairs), 3)
             self.assertTrue(any(line.startswith("pairs: 2") for line in lines))
 
+    def test_missing_or_short_triggered_frame_is_rejected_from_pairing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            a = root / "a.tsv"
+            a.write_text(
+                HEADER + "\n"
+                "0\t0\t100.000000\t\tfree-running\t\t\t\t\t\t\t\n"
+                "1\t1\t103.500000\t1000.000\ttriggered\t\t\t\t\t\t\t\n"
+                "2\t2\t107.250000\t3750.000\ttriggered\ttrigger-01.pgm\t50.00\t0\t1\t200\t255\t0.000010\n",
+                encoding="utf-8",
+            )
+            b = frames_tsv(root / "b.tsv", ["103.500050", "107.250080"])
+            report(root, [("bus11", a), ("bus10", b)])
+            s = summary(root)
+            self.assertEqual(s["pairs"], "1")
+            self.assertEqual(s["missing_or_short_bus11"], "1")
+            self.assertEqual(s["missing_or_short_bus10"], "0")
+            self.assertEqual(s["unpaired_bus11"], "1")
+            self.assertEqual(s["unpaired_bus10"], "1")
+            self.assertEqual(s["pairs_complete"], "no")
+            pairs = (root / "pairs.tsv").read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(pairs), 2)
+            self.assertIn("trigger-01.pgm", pairs[1])
+            self.assertIn("missing or short", (root / "summary.tsv").read_text(encoding="utf-8"))
+
     def test_no_triggered_frames(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             report(root, [("x", frames_tsv(root / "a.tsv", [])), ("y", frames_tsv(root / "b.tsv", []))])
             s = summary(root)
             self.assertEqual((s["pairs"], s["delta_us_min"]), ("0", ""))
+            self.assertEqual(s["pairs_complete"], "no")
 
     def test_refusals(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

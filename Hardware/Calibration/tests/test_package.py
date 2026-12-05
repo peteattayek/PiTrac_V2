@@ -290,6 +290,156 @@ class CaptureTests(unittest.TestCase):
         record = validate_record.load_json(self.path)
         self.assertTrue(all(c["split"] == "validation" for c in record["captures"]))
 
+    def test_concurrent_writers_merge_under_lock_without_lost_updates_and_reject_conflicts(self) -> None:
+        import threading
+
+        # Two concurrent writers start from the same session hash and commit distinct poses simultaneously.
+        baseline = validate_record.load_json(self.path)
+        initial_hash = hashlib.sha256(self.path.read_bytes()).hexdigest()
+        barrier = threading.Barrier(2)
+        errors: list[BaseException] = []
+
+        def make_entry(pose: str, repeat: int, fid: int) -> dict:
+            return {
+                "pose_id": pose,
+                "repeat": repeat,
+                "split": "fit",
+                "archive": f"images/{pose}-R{repeat}.zip",
+                "archive_sha256": f"{fid:064x}",
+                "frame_id": fid,
+                "capture_id": f"CAP-{pose}-R{repeat}",
+                "selected_utc": "2026-10-02T12:00:00Z",
+            }
+
+        def writer(pose: str, start_fid: int) -> None:
+            try:
+                local_session = deepcopy(baseline)
+                expected = initial_hash
+                barrier.wait(timeout=5)
+                for repeat in range(1, 4):
+                    entry = make_entry(pose, repeat, start_fid + repeat)
+                    snap_base = deepcopy(local_session)
+                    local_session["status"] = "capturing"
+                    local_session["preview_session_id"] = "epoch"
+                    local_session["captures"].append(entry)
+                    expected = capture_pose.save_session(
+                        self.path,
+                        local_session,
+                        expected,
+                        baseline=snap_base,
+                        new_capture=entry,
+                        epoch="epoch",
+                    )
+            except BaseException as exc:
+                errors.append(exc)
+
+        t1 = threading.Thread(target=writer, args=("T01", 100))
+        t2 = threading.Thread(target=writer, args=("T02", 200))
+        t1.start()
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        self.assertEqual(errors, [])
+
+        final = validate_record.load_json(self.path)
+        validate_record.validate(final)
+        recorded = {(c["pose_id"], c["repeat"], c["frame_id"]) for c in final["captures"]}
+        self.assertEqual(
+            recorded,
+            {("T01", 1, 101), ("T01", 2, 102), ("T01", 3, 103),
+             ("T02", 1, 201), ("T02", 2, 202), ("T02", 3, 203)},
+        )
+
+        # Duplicate pose/repeat or duplicate frame_id under a stale hash MUST be rejected without clobbering.
+        dup_entry = make_entry("T01", 1, 999)
+        stale_rec = deepcopy(baseline)
+        stale_rec["status"] = "capturing"
+        stale_rec["preview_session_id"] = "epoch"
+        stale_rec["captures"].append(dup_entry)
+        with self.assertRaisesRegex(RuntimeError, "same pose/repeat"):
+            capture_pose.save_session(
+                self.path, stale_rec, initial_hash,
+                baseline=baseline, new_capture=dup_entry, epoch="epoch",
+            )
+
+        # Direct save_session without merge metadata rejects stale hash cleanly under lock.
+        with self.assertRaisesRegex(RuntimeError, "Session changed during capture"):
+            capture_pose.save_session(self.path, stale_rec, initial_hash)
+
+        # Incompatible external edit (e.g. exposure changed) rejects merge and preserves on-disk file.
+        altered = deepcopy(final)
+        altered["acquisition"]["exposure_us"] = 8000
+        self.path.write_text(json.dumps(altered, indent=2) + "\n", encoding="utf-8")
+        new_entry = make_entry("T03", 1, 301)
+        stale_rec2 = deepcopy(baseline)
+        stale_rec2["status"] = "capturing"
+        stale_rec2["preview_session_id"] = "epoch"
+        stale_rec2["captures"].append(new_entry)
+        with self.assertRaisesRegex(RuntimeError, "acquisition changed"):
+            capture_pose.save_session(
+                self.path, stale_rec2, initial_hash,
+                baseline=baseline, new_capture=new_entry, epoch="epoch",
+            )
+        self.assertEqual(len(validate_record.load_json(self.path)["captures"]), 6)
+
+    def test_session_lock_propagates_noncontention_io_errors(self) -> None:
+        import errno
+        from unittest.mock import Mock
+        failed = OSError(errno.EIO, "drive not available")
+        with (patch.object(capture_pose, "fcntl", None),
+              patch.object(capture_pose, "msvcrt", Mock()) as crt):
+            # A second success makes this regression terminate even with the old retry loop.
+            crt.locking.side_effect = [failed, None, None]
+            with self.assertRaises(OSError) as caught, capture_pose.session_lock(self.path):
+                pass
+            self.assertIs(caught.exception, failed)
+            self.assertEqual(crt.locking.call_count, 1)
+
+    def test_concurrent_subprocess_writers_serialize_on_os_file_lock(self) -> None:
+        import subprocess
+
+        script = (
+            "import copy, hashlib, json, pathlib, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import capture_pose, validate_record\n"
+            "p = pathlib.Path(sys.argv[2])\n"
+            "pose = sys.argv[3]\n"
+            "base_fid = int(sys.argv[4])\n"
+            "with capture_pose.session_lock(p):\n"
+            "    raw = p.read_bytes()\n"
+            "    h = hashlib.sha256(raw).hexdigest()\n"
+            "    rec = json.loads(raw.decode('utf-8'))\n"
+            "for r in range(1, 4):\n"
+            "    entry = {'pose_id': pose, 'repeat': r, 'split': 'fit',\n"
+            "             'archive': f'images/{pose}-R{r}.zip', 'archive_sha256': f'{base_fid+r:064x}',\n"
+            "             'frame_id': base_fid + r, 'capture_id': f'PROC-{pose}-{r}',\n"
+            "             'selected_utc': '2026-10-02T12:00:00Z'}\n"
+            "    base = copy.deepcopy(rec)\n"
+            "    rec['status'] = 'capturing'\n"
+            "    rec['preview_session_id'] = 'epoch'\n"
+            "    rec['captures'].append(entry)\n"
+            "    h = capture_pose.save_session(p, rec, h, baseline=base, new_capture=entry, epoch='epoch')\n"
+        )
+        p1 = subprocess.Popen(
+            [sys.executable, "-B", "-c", script, str(ROOT / "tools"), str(self.path), "T03", "300"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        p2 = subprocess.Popen(
+            [sys.executable, "-B", "-c", script, str(ROOT / "tools"), str(self.path), "T04", "400"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        out1, err1 = p1.communicate(timeout=30)
+        out2, err2 = p2.communicate(timeout=30)
+        self.assertEqual(p1.returncode, 0, f"p1 failed: {out1}\n{err1}")
+        self.assertEqual(p2.returncode, 0, f"p2 failed: {out2}\n{err2}")
+        final = validate_record.load_json(self.path)
+        validate_record.validate(final)
+        self.assertEqual(len(final["captures"]), 6)
+        self.assertEqual(
+            {(c["pose_id"], c["repeat"]) for c in final["captures"]},
+            {("T03", 1), ("T03", 2), ("T03", 3), ("T04", 1), ("T04", 2), ("T04", 3)},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

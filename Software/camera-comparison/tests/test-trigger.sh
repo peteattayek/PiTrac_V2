@@ -48,12 +48,21 @@ FAKE
 # Process start-up on some hosts takes longer than the tool's 40 ms wait, so the wait is
 # checked by its place in the sequence and its length, not by a clock.
 printf '#!/usr/bin/env bash\nprintf "sleep %%s\\n" "$*" >> "$FAKE_I2C/calls"\n' > "$work/bin/sleep"
-chmod +x "$work/bin/i2ctransfer" "$work/bin/sleep"
-export PATH="$work/bin:$PATH" FAKE_I2C="$work/i2c"
+cat > "$work/bin/flock" <<'FAKE'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$FAKE_FLOCK_LOG"
+[[ ${FAKE_LOCK_BUSY:-0} == 0 ]] || exit 1
+exit 0
+FAKE
+chmod +x "$work/bin/i2ctransfer" "$work/bin/sleep" "$work/bin/flock"
+touch "$work/camera.lock"
+native_flock=$(type -P flock || true)
+export PATH="$work/bin:$PATH" FAKE_I2C="$work/i2c" FAKE_FLOCK_LOG="$work/flock.log"
+export PITRAC_CAMERA_LOCK_PATH="$work/camera.lock"
 printf 'schema\t1\nsensor\tmira220\nentity\tmira220 6-0054\n' > "$work/config/mira220.tsv"
 tool=$SCRIPTS/mira220-trigger.sh
 reset_sensor() {
-    rm -f "$work/i2c/"*
+    rm -f "$work/i2c/"* "$work/flock.log"
     touch "$work/i2c/powered"
     echo "$1" > "$work/i2c/reg_1001"
     echo 0x10 > "$work/i2c/reg_1003"
@@ -96,6 +105,70 @@ rm "$work/i2c/powered"
 fails bash "$tool" --config "$work/config" slave
 contains "$work/out" "Is its stream running?"
 equal "$(grep -c 'w3@' "$work/i2c/calls" || true)" 0
+
+# Standalone mode changes must consult the machine camera lock and do zero device writes if busy.
+for mode in slave master; do
+    reset_sensor 0x41
+    FAKE_LOCK_BUSY=1 fails bash "$tool" --config "$work/config" "$mode"
+    contains "$work/out" "using the cameras"
+    contains "$work/flock.log" "-n 9"
+    equal "$( [[ -f $work/i2c/calls ]] && wc -l < "$work/i2c/calls" | tr -d ' ' || echo 0 )" 0
+done
+
+# Spoofed PITRAC_ACTIVE_CAMERA_LOCK without an inherited locked fd 9 (or with wrong-inode fd 9) must fail.
+reset_sensor 0x41
+FAKE_LOCK_BUSY=1 PITRAC_ACTIVE_CAMERA_LOCK="$work/camera.lock" fails bash "$tool" --config "$work/config" slave
+equal "$( [[ -f $work/i2c/calls ]] && wc -l < "$work/i2c/calls" | tr -d ' ' || echo 0 )" 0
+reset_sensor 0x41
+(
+    exec 9</dev/null
+    FAKE_LOCK_BUSY=1 PITRAC_ACTIVE_CAMERA_LOCK="$work/camera.lock" fails bash "$tool" --config "$work/config" slave
+)
+equal "$( [[ -f $work/i2c/calls ]] && wc -l < "$work/i2c/calls" | tr -d ' ' || echo 0 )" 0
+
+# Failure to stat two different files must never amount to positive FD identity.
+(
+    exec 9<>"$work/other.lock"
+    export PITRAC_ACTIVE_CAMERA_LOCK="$PITRAC_CAMERA_LOCK_PATH"
+    stat() { return 1; }
+    if _fd9_holds_camera_lock "$PITRAC_CAMERA_LOCK_PATH"; then die "Wrong inode accepted as the camera lock"; fi
+)
+((checks+=1))
+
+# A child of a legitimate lock holder (inherited locked fd 9 on the same lock inode) succeeds
+# and verifies the inherited fd directly (single flock -n 9 call, no fall-through reopen).
+reset_sensor 0x47
+(
+    exec 9<>"$work/camera.lock"
+    export PITRAC_ACTIVE_CAMERA_LOCK="$work/camera.lock"
+    bash "$tool" --config "$work/config" slave > "$work/out"
+)
+equal "$(cat "$work/i2c/reg_1001")" 0x06
+contains "$work/flock.log" "-n 9"
+equal "$(wc -l < "$work/flock.log" | tr -d ' ')" 1
+
+# The mock above checks control flow. On Linux, additionally check actual
+# contention and that the parent's flock survives the legitimate child exiting.
+if [[ $(uname -s) == Linux && -n $native_flock ]]; then
+    (
+        mkdir "$work/native-bin"
+        ln -s "$native_flock" "$work/native-bin/flock"
+        export PATH="$work/native-bin:$PATH"
+        reset_sensor 0x41
+        exec 8<>"$PITRAC_CAMERA_LOCK_PATH"
+        flock -n 8 || die "Could not create independent fixture owner"
+        fails bash "$tool" --config "$work/config" slave
+        [[ ! -e $work/i2c/calls ]] || die "Busy standalone setter touched I2C"
+        exec 8>&-
+        lock_cameras
+        bash "$tool" --config "$work/config" slave > "$work/out"
+        equal "$(cat "$work/i2c/reg_1001")" 0x00
+        if flock -n "$PITRAC_CAMERA_LOCK_PATH" true; then die "Child lost the parent camera lock"; fi
+    )
+    ((checks+=1))
+else
+    echo "SKIP native Linux camera flock; fixture lock controls ran."
+fi
 
 # 0x1001 does not take the write: refused, and the stopped imager is named.
 reset_sensor 0x41

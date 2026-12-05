@@ -102,11 +102,46 @@ equal "$(value "$work/normal/summary.tsv" status)" complete
 free=$(value "$work/normal/summary.tsv" free_running_frames)
 ((free >= 1)) || die "Expected free-running frames before the switch, got $free."
 ((checks+=1))
-# trigger-01.pgm holds frame number $free (0-based), so every pixel is that byte.
+# trigger-01.pgm holds frame seq $free (0-based); fake_v4l2_ctl writes byte (seq % 256).
+first_seq=$(awk -F '\t' '$6 == "trigger-01.pgm" { print $2 }' "$work/normal/frames.tsv")
+second_seq=$(awk -F '\t' '$6 == "trigger-02.pgm" { print $2 }' "$work/normal/frames.tsv")
+equal "$first_seq" "$free"
+equal "$second_seq" "$((free + 1))"
+first_byte=$((first_seq % 256))
+second_byte=$((second_seq % 256))
 equal "$(tail -c "$((W * H))" "$work/normal/trigger-01.pgm" | od -An -tu1 -v | tr -s ' \n' ' ' | awk '{print $1, $NF}')" \
-    "$free $free"
+    "$first_byte $first_byte"
+equal "$(tail -c "$((W * H))" "$work/normal/trigger-02.pgm" | od -An -tu1 -v | tr -s ' \n' ' ' | awk '{print $1, $NF}')" \
+    "$second_byte $second_byte"
 equal "$(head -c 11 "$work/normal/trigger-02.pgm" | tr '\n' ' ')" "P5 $W $H 255 "
 equal "$(awk -F '\t' 'NR > 1 && $5 == "triggered"' "$work/normal/frames.tsv" | wc -l | tr -d ' ')" 2
+
+# Exactly one warmup at 255: cross the byte boundary regardless of host/switch timing.
+FAKE_MODE=one-warmup FAKE_START_SEQ=255 start wrapped --frames 2
+wait_for "$work/wrapped.log" "READY at"
+touch "$work/i2c/trigger-1"
+wait_for "$work/wrapped.log" "triggered frame 1 arrived"
+sleep 0.5
+touch "$work/i2c/trigger-2"
+finish
+equal "$rc" 0
+equal "$(value "$work/wrapped/summary.tsv" status)" complete
+w_free=$(value "$work/wrapped/summary.tsv" free_running_frames)
+w_seq1=$(awk -F '\t' '$6 == "trigger-01.pgm" { print $2 }' "$work/wrapped/frames.tsv")
+w_seq2=$(awk -F '\t' '$6 == "trigger-02.pgm" { print $2 }' "$work/wrapped/frames.tsv")
+((w_seq1 > 255)) || die "Expected wrapped sequence > 255, got $w_seq1."
+((checks+=1))
+equal "$w_free" 1
+equal "$w_seq1" 256
+equal "$w_seq2" "$((w_seq1 + 1))"
+w_byte1=$((w_seq1 % 256))
+w_byte2=$((w_seq2 % 256))
+equal "$(tail -c "$((W * H))" "$work/wrapped/trigger-01.pgm" | od -An -tu1 -v | tr -s ' \n' ' ' | awk '{print $1, $NF}')" \
+    "$w_byte1 $w_byte1"
+equal "$(tail -c "$((W * H))" "$work/wrapped/trigger-02.pgm" | od -An -tu1 -v | tr -s ' \n' ' ' | awk '{print $1, $NF}')" \
+    "$w_byte2 $w_byte2"
+[[ $w_byte1 != "$(((w_seq1 - 1) % 256))" ]] || die "Adjacent wrapped bytes must differ to detect shifted offsets."
+((checks+=1))
 
 # The switch does not take: frames keep coming after READY, and the script says so.
 FAKE_MODE=stuck start stuck --frames 2
@@ -115,6 +150,41 @@ equal "$rc" 0
 contains "$work/stuck.log" "STOPPED: frames keep coming at a free-running rate after READY"
 equal "$(value "$work/stuck/summary.tsv" status)" free-running
 equal "$(value "$work/stuck/summary.tsv" free_running_after_ready)" yes
+
+# Short triggered frame (with wrapped sequence > 510): must NOT shift offsets or report complete.
+FAKE_MODE=short-trigger FAKE_START_SEQ=510 start shorttrig --frames 2
+wait_for "$work/shorttrig.log" "READY at"
+touch "$work/i2c/trigger-1"
+wait_for "$work/shorttrig.log" "triggered frame 1 arrived"
+sleep 0.5
+touch "$work/i2c/trigger-2"
+finish
+[[ $rc != 0 ]] || die "Expected non-zero exit when a triggered frame is short."
+((checks+=1))
+contains "$work/shorttrig.log" "status: incomplete"
+equal "$(value "$work/shorttrig/summary.tsv" status)" incomplete
+equal "$(value "$work/shorttrig/summary.tsv" raw_complete)" no
+equal "$(value "$work/shorttrig/summary.tsv" short_frames)" 1
+equal "$(value "$work/shorttrig/summary.tsv" triggered_frames_converted)" 1
+# The second (valid) triggered frame retains its full unbounded seq in metadata and wrapped byte unshifted.
+short_free=$(value "$work/shorttrig/summary.tsv" free_running_frames)
+second_seq=$(awk -F '\t' '$6 == "trigger-01.pgm" { print $2 }' "$work/shorttrig/frames.tsv")
+((second_seq > 510)) || die "Expected wrapped short-trigger sequence > 510, got $second_seq."
+((checks+=1))
+equal "$second_seq" "$((510 + short_free + 1))"
+second_byte=$((second_seq % 256))
+equal "$(tail -c "$((W * H))" "$work/shorttrig/trigger-01.pgm" | od -An -tu1 -v | tr -s ' \n' ' ' | awk '{print $1, $NF}')" \
+    "$second_byte $second_byte"
+
+# All bytes present, but the process exited before the requested second trigger.
+FAKE_MODE=end-after-one start early --frames 2
+wait_for "$work/early.log" "READY at"
+touch "$work/i2c/trigger-1"
+finish
+[[ $rc != 0 ]] || die "A capture that ends before quota must fail."
+((checks+=1))
+equal "$(value "$work/early/summary.tsv" status)" capture-ended
+equal "$(value "$work/early/summary.tsv" triggered_frames_converted)" 1
 
 # The sensor does not answer: the switch fails, nothing is triggered, the capture is stopped.
 start nosensor --frames 1

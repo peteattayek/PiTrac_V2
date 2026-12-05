@@ -32,12 +32,67 @@ require_pi() {
     grep -aq 'Raspberry Pi 5' /proc/device-tree/model || die "This is not a Raspberry Pi 5."
     grep -qx 'VERSION_CODENAME=trixie' /etc/os-release || die "This setup targets Raspberry Pi OS Trixie."
 }
-lock_cameras() {
+camera_lock_path() {
+    if [[ -n ${PITRAC_CAMERA_LOCK_PATH:-} ]]; then
+        printf '%s\n' "$PITRAC_CAMERA_LOCK_PATH"
+        return 0
+    fi
+    local system_lock_dir=${PITRAC_CAMERA_LOCK_DIR:-/run/pitrac-camera}
+    if [[ -d $system_lock_dir || -e $system_lock_dir/camera.lock ]]; then
+        printf '%s/camera.lock\n' "$system_lock_dir"
+        return 0
+    fi
     local runtime=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
     [[ -d $runtime && $(stat -c %u "$runtime") == "$(id -u)" ]] ||
         die "A user-owned XDG_RUNTIME_DIR is required for the camera lock."
-    exec 9>"$runtime/pitrac-camera-comparison.lock"
-    flock -n 9 || die "Another comparison helper is using the cameras (configuration, preview or recording)."
+    printf '%s/pitrac-camera-comparison.lock\n' "$runtime"
+}
+lock_cameras() {
+    local lock_path
+    lock_path=$(camera_lock_path)
+    [[ ! -L $lock_path ]] || die "Refusing symlink camera lock: $lock_path"
+    if [[ -e $lock_path ]]; then
+        if [[ -w $lock_path ]]; then
+            exec 9<>"$lock_path"
+        elif [[ -r $lock_path ]]; then
+            exec 9<"$lock_path"
+        else
+            die "Cannot open camera lock $lock_path (join group pitrac-cam-lock, run with sudo, or stop Board v4 camera services)."
+        fi
+    else
+        exec 9>>"$lock_path"
+    fi
+    flock -n 9 || die "Another process (pitrac-lm, pitrac-camd, or a comparison helper) is using the cameras ($lock_path)."
+    export PITRAC_ACTIVE_CAMERA_LOCK="$lock_path"
+}
+_fd9_holds_camera_lock() {
+    local lock_path=$1
+    [[ -n ${PITRAC_ACTIVE_CAMERA_LOCK:-} && ${PITRAC_ACTIVE_CAMERA_LOCK} == "$lock_path" ]] || return 1
+    [[ -f $lock_path && ! -L $lock_path ]] || return 1
+    if [[ -e /proc/self/fd/9 ]]; then
+        # Bash compares device and inode; unavailable metadata cannot compare equal.
+        [[ /proc/self/fd/9 -ef "$lock_path" ]] || return 1
+    elif command -v python3 >/dev/null 2>&1; then
+        python3 - "$lock_path" <<'PY' >/dev/null 2>&1 || return 1
+import os, stat, sys
+exp = os.lstat(sys.argv[1])
+held = os.fstat(9)
+sys.exit(0 if stat.S_ISREG(exp.st_mode) and stat.S_ISREG(held.st_mode) and (held.st_dev, held.st_ino) == (exp.st_dev, exp.st_ino) else 1)
+PY
+    else
+        return 1
+    fi
+    flock -n 9
+}
+acquire_or_verify_camera_lock() {
+    if [[ -n ${PITRAC_ACTIVE_CAMERA_LOCK:-} ]]; then
+        local expected
+        expected=$(camera_lock_path)
+        if _fd9_holds_camera_lock "$expected"; then
+            return 0
+        fi
+    fi
+    lock_cameras
 }
 idle_graph() {
     local node rc message seen=0

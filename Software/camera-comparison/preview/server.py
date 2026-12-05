@@ -22,6 +22,7 @@ from pathlib import Path
 import re
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -376,6 +377,19 @@ class FrameStore:
                 return None
             return self._frame_id, self._frame, self._received_at
 
+    def live_snapshot_with_time(self) -> tuple[int, bytes, float]:
+        """Return the latest live native frame, bypassing display-only flash-hold."""
+        with self._lock:
+            if self._error is not None:
+                raise PreviewError(self._error)
+            if self._stopped:
+                raise PreviewError("Preview capture is stopped.")
+            if self._frame is None or self._received_at is None:
+                raise PreviewError("Waiting for the first raw frame.")
+            if time.monotonic() - self._received_at > MAX_FRAME_AGE:
+                raise PreviewError("No recent raw frame; this camera is not live.")
+            return self._frame_id, self._frame, self._received_at
+
     def _showing_flash(self) -> bool:
         # Called with the lock held. Frame ids only grow, so a newer lit frame always has an id
         # above anything already served, and the switch back to the latest frame does too.
@@ -562,6 +576,12 @@ class PreviewState:
             return result
 
     def capture_archive(self, requested_session: str, camera_name: str | None = None) -> tuple[str, bytes]:
+        filename, body, _ = self.capture_archive_with_frame_ids(requested_session, camera_name)
+        return filename, body
+
+    def capture_archive_with_frame_ids(
+        self, requested_session: str, camera_name: str | None = None
+    ) -> tuple[str, bytes, dict[str, int]]:
         frames: list[tuple[CameraConfig, int, bytes, float]] = []
         with self.exposure_control.lock if self.exposure_control is not None else nullcontext():
             if requested_session != self.session_id:
@@ -578,11 +598,11 @@ class PreviewState:
                     raise PreviewError(f"{name} is not configured.")
                 store = self.stores[name]
                 try:
-                    snapshot = store.snapshot_with_time()
+                    # Measurement archives always capture the latest live native frame,
+                    # never a display-only flash-held frame.
+                    snapshot = store.live_snapshot_with_time()
                 except PreviewError as error:
                     raise PreviewError(f"{name}: {error}") from error
-                if snapshot is None:
-                    raise PreviewError(f"{name}: no raw frame is available.")
                 frames.append((store.config, *snapshot))
             selected_at = time.monotonic()
             selected_utc = datetime.now(timezone.utc)
@@ -590,6 +610,7 @@ class PreviewState:
         capture_id = uuid4().hex
         filename = f"pitrac-capture-{selected_utc:%Y%m%dT%H%M%S%fZ}-{capture_id}.zip"
         cameras: list[dict[str, object]] = []
+        frame_ids: dict[str, int] = {}
         metadata = {
             "schema": 1,
             "capture_id": capture_id,
@@ -610,6 +631,7 @@ class PreviewState:
                     raw_name, png_name = f"{config.name}.raw", f"{config.name}.png"
                     archive.writestr(raw_name, raw)
                     archive.writestr(png_name, png, compress_type=ZIP_STORED)
+                    frame_ids[config.name] = frame_id
                     cameras.append({
                         **config.public(),
                         "frame_id": frame_id,
@@ -622,7 +644,7 @@ class PreviewState:
                         "png_file": png_name, "png_bytes": len(png),
                         "png_sha256": hashlib.sha256(png).hexdigest(),
                     })
-                archive.writestr("metadata.json", json.dumps(metadata, indent=2) + "\n")
+                archive.writestr("metadata.json", json.dumps(metadata, indent=2) + "\n", compress_type=ZIP_STORED)
                 archive.writestr("README.txt",
                     "Full-resolution native frames from the selected camera(s); NOT hardware synchronized.\n"
                     "Mira220 PNG: native 8-bit (0..255) or native 12-bit (0..4095), per metadata.\n"
@@ -634,7 +656,7 @@ class PreviewState:
                     "Use metadata.json for dimensions, stride, format, exposure and SHA-256.\n"
                     "Timestamps describe receipt on the Pi, not sensor exposure timing.\n"
                     "Preview transport and display zoom do not affect these files.\n")
-            return filename, output.getvalue()
+            return filename, output.getvalue(), frame_ids
 
 
 class ExposureConflict(PreviewError):
@@ -917,8 +939,9 @@ def make_handler(state: PreviewState, web_root: Path) -> type[BaseHTTPRequestHan
                 self._json(HTTPStatus.CONFLICT, {"error": "Another capture download is in progress; try again shortly."})
                 return
             try:
+                camera = payload.get("camera")
                 try:
-                    filename, body = state.capture_archive(payload["session_id"], payload.get("camera"))
+                    filename, body, frame_ids = state.capture_archive_with_frame_ids(payload["session_id"], camera)
                 except ExposureConflict as error:
                     self._json(HTTPStatus.CONFLICT, {"error": str(error)})
                     return
@@ -929,10 +952,13 @@ def make_handler(state: PreviewState, web_root: Path) -> type[BaseHTTPRequestHan
                     LOG.exception("Could not encode lossless capture")
                     self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "Lossless capture encoding failed; inspect the preview log."})
                     return
-                self._send(HTTPStatus.OK, body, "application/zip", {
+                extra = {
                     "Content-Disposition": f'attachment; filename="{filename}"',
                     "X-Preview-Session": payload["session_id"],
-                })
+                }
+                if camera is not None and camera in frame_ids:
+                    extra["X-Frame-Id"] = str(frame_ids[camera])
+                self._send(HTTPStatus.OK, body, "application/zip", extra)
             finally:
                 state.capture_lock.release()
 
@@ -1047,19 +1073,37 @@ def make_handler(state: PreviewState, web_root: Path) -> type[BaseHTTPRequestHan
     return Handler
 
 
+def resolve_camera_lock_path() -> tuple[Path, bool]:
+    """Return (lock_path, require_user_owner) matching scripts/common.sh camera_lock_path()."""
+    configured = os.environ.get("PITRAC_CAMERA_LOCK_PATH", "").strip()
+    if configured:
+        return Path(configured), False
+    system_dir = Path(os.environ.get("PITRAC_CAMERA_LOCK_DIR", "/run/pitrac-camera"))
+    system_lock = system_dir / "camera.lock"
+    if system_dir.is_dir() or system_lock.exists():
+        return system_lock, False
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{uid}"))
+    return runtime / "pitrac-camera-comparison.lock", True
+
+
 def verify_inherited_lock() -> None:
     if sys.platform != "linux":
         raise PreviewError("Live capture requires the Pi. Use focus-preview.sh, not this module directly.")
     import fcntl
 
-    runtime = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
-    expected = (runtime / "pitrac-camera-comparison.lock").stat()
+    lock_path, require_user_owner = resolve_camera_lock_path()
+    expected = lock_path.lstat()
+    if not stat.S_ISREG(expected.st_mode):
+        raise PreviewError(f"Camera lock {lock_path} is not a regular file.")
     try:
         held = os.fstat(9)
     except OSError as error:
         raise PreviewError("Camera lock is missing. Launch with scripts/focus-preview.sh.") from error
-    if (held.st_dev, held.st_ino, held.st_uid) != (expected.st_dev, expected.st_ino, os.getuid()):
+    if not stat.S_ISREG(held.st_mode) or (held.st_dev, held.st_ino) != (expected.st_dev, expected.st_ino):
         raise PreviewError("Camera lock identity is wrong. Launch with scripts/focus-preview.sh.")
+    if require_user_owner and held.st_uid != os.getuid():
+        raise PreviewError("Camera lock owner is wrong. Launch with scripts/focus-preview.sh.")
     fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 

@@ -87,3 +87,81 @@ path = [
 precedence = "closest"
 SPDX-FileCopyrightText = "2026 PiTrac contributors"
 SPDX-License-Identifier = "GPL-3.0-or-later"
+
+# ---------------------------------------------------------------------------
+# Upstream PiTracLM/PiTrac integration mirror — GPL-2.0-only
+# (precedence = "closest" preserves embedded per-file tags such as BSD-2-Clause
+# in the vendored rpicam-apps files; see Software/pitrac-rpi5/UPSTREAM_SYNC.md
+# and THIRD_PARTY_NOTICES.md for third-party provenance)
+# ---------------------------------------------------------------------------
+
+[[annotations]]
+path = [
+    "Software/pitrac-rpi5/**",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = [
+    "PiTracLM contributors",
+    "2026 PiTrac contributors",
+]
+SPDX-License-Identifier = "GPL-2.0-only"
+
+# Standalone PiTrac V2 Pi daemon & calibrator staged under Software/pitrac-rpi5/
+# (isolated across process/IPC boundary from GPL-2.0-only pitrac_lm; see
+# LICENSING.md and Software/pitrac-rpi5/UPSTREAM_SYNC.md)
+[[annotations]]
+path = [
+    "Software/pitrac-rpi5/Software/boardd/**",
+    "Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/CameraTools/raw12_charuco_calibrator.py",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 PiTrac contributors"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+# Vendor code without machine-readable SPDX headers needs a more
+# specific fallback than the integration mirror (LICENSE.RPICAM-APPS.md).
+[[annotations]]
+path = [
+    "Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/assets/**",
+    "Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/core/**",
+    "Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/encoder/**",
+    "Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/image/**",
+    "Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/output/**",
+    "Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/post_processing_stages/**",
+    "Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/preview/**",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2020-2021 Raspberry Pi (Trading) Limited"
+SPDX-License-Identifier = "BSD-2-Clause"
+
+# These files have explicit upstream notices; ordinary English license headers
+# do not override a REUSE fallback the way embedded SPDX tags do.
+[[annotations]]
+path = ["Software/pitrac-rpi5/Software/web-server/static/js/lucide.min.js"]
+precedence = "closest"
+SPDX-FileCopyrightText = "Lucide contributors"
+SPDX-License-Identifier = "ISC"
+
+# LICENSE.ED_LIB.md supplies the upstream MIT notice for the ED sources.
+# The older .h notices also name GPLv3-or-later. Preserve those notices; do
+# not infer a GPL-2.0-only grant for the ED sources from the enclosing binary.
+[[annotations]]
+path = ["Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/ED*.cpp"]
+precedence = "closest"
+SPDX-FileCopyrightText = ["2016-2017 Cuneyt Akinlar and Cihan Topal", "2019 Cihan Topal"]
+SPDX-License-Identifier = "MIT"
+
+# Preserve the grant printed in these headers, without resolving their
+# historical notices against the later upstream MIT distribution notice.
+[[annotations]]
+path = ["Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/ED*.h"]
+precedence = "closest"
+SPDX-FileCopyrightText = "2016-2017 Cuneyt Akinlar and Cihan Topal"
+SPDX-License-Identifier = "GPL-3.0-or-later"
+
+# The adapter itself documents PiTrac changes to the rpicam-apps stage.
+[[annotations]]
+path = ["Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/post_processing_stages/motion_detect_stage.cpp"]
+precedence = "closest"
+SPDX-FileCopyrightText = ["Raspberry Pi (Trading) Limited", "PiTracLM contributors"]
+SPDX-License-Identifier = "BSD-2-Clause AND GPL-2.0-only"

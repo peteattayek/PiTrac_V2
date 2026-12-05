@@ -19,7 +19,7 @@
 # the capture lost the last frame's tail: board 1, 2026-11-18, 3072 bytes each run.
 # '-' also turns on its --silent, which only stops ioctl tracing; --verbose still logs.
 #
-# Two cameras: one process streams both (the camera lock is per user, so two instances cannot
+# Two cameras: one process streams both (the shared camera lock means two instances cannot
 # run side by side). Each camera's files go into bus<N>/, from its entity 'mira220 <N>-0054',
 # and conversion/triggered_pairs.py matches each trigger's frame on one camera with the other's.
 set -euo pipefail
@@ -177,7 +177,7 @@ else
     echo "Waiting for $frames triggered frame(s), up to $wait_seconds s; Ctrl-C ends early."
 fi
 
-seen=() status=complete
+seen=() status=complete invalid_raw=0
 for i in "${!configs[@]}"; do seen[i]=0; done
 deadline=$((SECONDS + wait_seconds))
 while :; do
@@ -227,6 +227,13 @@ for i in "${!configs[@]}"; do
         status=free-running
         echo "STOPPED: ${prefix[i]}frames keep coming at a free-running rate after READY: slave mode did not take."
     fi
+    raw_complete=$(value "${dirs[i]}/summary.tsv" raw_complete)
+    converted=$(value "${dirs[i]}/summary.tsv" triggered_frames_converted)
+    [[ $raw_complete == yes ]] || invalid_raw=1
+    if [[ $status == complete ]] && { [[ $raw_complete != yes ]] || ((converted < frames)); }; then
+        status=incomplete
+        echo "INCOMPLETE: ${prefix[i]}raw capture has missing/short frames or fewer than $frames converted triggered frames (raw_complete=$raw_complete, converted=$converted)." >&2
+    fi
     ((cams == 1)) || echo
 done
 if ((cams == 2)); then
@@ -234,6 +241,12 @@ if ((cams == 2)); then
     python3 -m conversion.triggered_pairs --out "$output" \
         --camera "${names[0]}=${dirs[0]}/frames.tsv" --camera "${names[1]}=${dirs[1]}/frames.tsv" ||
         die "The pair report failed; each camera's report is in its own directory under $output."
+    pair_count=$(value "$output/summary.tsv" pairs)
+    pairs_complete=$(value "$output/summary.tsv" pairs_complete)
+    if [[ $status == complete ]] && { [[ $pairs_complete != yes ]] || ((pair_count < frames)); }; then
+        status=incomplete
+        echo "INCOMPLETE: pair report is incomplete (pairs=$pair_count/$frames, pairs_complete=$pairs_complete)." >&2
+    fi
     printf 'status\t%s\n' "$status" >> "$output/summary.tsv"
 fi
 for i in "${!configs[@]}"; do
@@ -245,3 +258,6 @@ if ((cams == 1)); then
 else
     echo "Output: $output. The streams have stopped; the next ones start free-running."
 fi
+# A timeout or a stream that died before its quota is not a successful capture.
+((invalid_raw == 0)) || exit 1
+case $status in incomplete|timed-out|capture-ended) exit 1 ;; esac

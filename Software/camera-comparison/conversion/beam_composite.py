@@ -16,7 +16,10 @@ import statistics
 import subprocess
 import sys
 
-import av
+try:
+    import av
+except ImportError:
+    av = None  # type: ignore[assignment]
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
@@ -324,6 +327,8 @@ def render(run: Path, cache: Path, output: Path, offset: float, seconds: float, 
            clock: str = "mira220", imx_resample: str = "blend", stop_at_trace_end: bool = False,
            overview: bool = False, mira_only: bool = False,
            hide_detail_cursor: bool = False, window_position: str = "center") -> dict[str, object]:
+    if av is None:
+        raise ConversionError("PyAV (av) is required to render MP4s")
     records = {record.name: record for record in load_run(run)}
     if set(records) != {"imx296", "mira220"}:
         raise ConversionError("Both raw cameras are required")
@@ -485,7 +490,8 @@ def render(run: Path, cache: Path, output: Path, offset: float, seconds: float, 
         (output / "status").write_text("VERIFIED_COMPOSITE\n")
         print(json.dumps(metadata, indent=2), flush=True)
         return metadata
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError, av.error.FFmpegError) as error:
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError,
+            *((av.error.FFmpegError,) if av is not None else ())) as error:
         (output / "status").write_text(f"INVALID: {error}\n")
         raise
     finally:
@@ -529,7 +535,8 @@ def main():
                    args.clock, args.imx_resample, args.stop_at_trace_end, args.overview, args.mira_only,
                    args.hide_detail_cursor, args.window_position)
         return 0
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError, av.error.FFmpegError) as error:
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError,
+            *((av.error.FFmpegError,) if av is not None else ())) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
 

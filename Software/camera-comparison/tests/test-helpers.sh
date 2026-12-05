@@ -320,6 +320,13 @@ sed 's/native_depth\t12/native_depth\t8/' "$work/mira12.tsv" > "$work/mira12-bad
 fails load_camera "$work/mira12-bad-depth.tsv"
 sed '/^native_depth\t/d' "$work/mira12.tsv" > "$work/mira12-missing-depth.tsv"
 fails load_camera "$work/mira12-missing-depth.tsv"
+# camera_lock_path prefers explicit PITRAC_CAMERA_LOCK_PATH, then machine-wide camera.lock, else XDG_RUNTIME_DIR.
+mkdir -p "$work/syslock" "$work/rt"
+touch "$work/syslock/camera.lock"
+equal "$(PITRAC_CAMERA_LOCK_PATH="$work/custom.lock" PITRAC_CAMERA_LOCK_DIR="$work/syslock" camera_lock_path)" "$work/custom.lock"
+equal "$(PITRAC_CAMERA_LOCK_PATH="" PITRAC_CAMERA_LOCK_DIR="$work/syslock" camera_lock_path)" "$work/syslock/camera.lock"
+equal "$(PITRAC_CAMERA_LOCK_PATH="" PITRAC_CAMERA_LOCK_DIR="$work/no-syslock" XDG_RUNTIME_DIR="$work/rt" camera_lock_path)" "$work/rt/pitrac-camera-comparison.lock"
+
 load_camera "$run/mira220.tsv"
 require_recording_profile
 ((checks+=1))

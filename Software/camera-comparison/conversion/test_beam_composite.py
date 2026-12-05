@@ -8,13 +8,16 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import av
+try:
+    import av
+except ImportError:
+    av = None  # type: ignore[assignment]
 import numpy as np
 from PIL import Image, ImageDraw
 
 from .beam_composite import Layout, Trace, interpolation_pair, master_timeline, native_gray, output_timeline, prepare_trace
 from .beam_mira60 import nearest_indices, render as render_mira60
-from .beam_slow_motion import render as render_slow_motion
+from .beam_slow_motion import render as render_slow_motion, video_track_timescale
 from .convert import ConversionError, Recording
 from .deflicker import IlluminationCorrection, timestamp_digest
 
@@ -148,7 +151,7 @@ class CompositeTests(unittest.TestCase):
             np.testing.assert_array_equal(trace.high, values)
             self.assertEqual(cache.read_bytes(), original_cache)
 
-    @unittest.skipUnless(shutil.which("ffprobe"), "ffprobe is needed for encoded-output validation")
+    @unittest.skipUnless(av is not None and shutil.which("ffprobe"), "PyAV and ffprobe are needed for encoded-output validation")
     def test_mira60_render_has_exact_cadence_native_brightness_and_trace_mapping(self):
         import csv
         with tempfile.TemporaryDirectory() as folder:
@@ -210,7 +213,7 @@ class CompositeTests(unittest.TestCase):
         with self.assertRaises(ConversionError):
             interpolation_pair((104, 120, 136), 103)
 
-    @unittest.skipUnless(shutil.which("ffprobe"), "ffprobe is needed for encoded-output validation")
+    @unittest.skipUnless(av is not None and shutil.which("ffprobe"), "PyAV and ffprobe are needed for encoded-output validation")
     def test_slow_motion_keeps_every_raw_frame_at_ten_fps_and_preserves_legacy_repeats(self):
         import csv
         with tempfile.TemporaryDirectory() as folder:
@@ -284,6 +287,30 @@ class CompositeTests(unittest.TestCase):
             with patch("conversion.beam_slow_motion.load_run", return_value=[camera]), self.assertRaises(ConversionError):
                 render_slow_motion(root, cache, reference, root / "unsupported", .01, .031)
 
+    @unittest.skipUnless(av is not None and shutil.which("ffprobe"), "PyAV and ffprobe are needed for encoded-output validation")
+    def test_slow_motion_renders_32_fps_with_valid_timescale_and_exact_cadence(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            raw, cache, reference = root / "mira220.raw", root / "trace.npz", root / "reference.json"
+            times = tuple(range(1000000, 1050001, 10000))
+            raw.write_bytes(b"".join(bytes([index * 20]) * 128 for index in range(len(times))))
+            camera = Recording("mira220", raw, 16, 8, 16, 128, "GREY", times,
+                               tuple(range(len(times))), tuple("ts-monotonic" for _ in times))
+            np.savez(cache, minimum=np.zeros(40000), maximum=np.zeros(40000),
+                     counts=np.full(40000, 50),
+                     metadata=json.dumps({"start_seconds": 0, "end_exclusive_seconds": 2,
+                                          "sample_rate_hz": 1000000, "samples_per_bin": 50,
+                                          "samples": 2000000, "channel": "Channel 3"}))
+            reference.write_text(json.dumps({
+                "reference_origin_us": 1000000, "offset_seconds": 1.1, "common_start_offset_us": 0,
+            }))
+            output = root / "fps-32"
+            with patch("conversion.beam_slow_motion.load_run", return_value=[camera]):
+                report = render_slow_motion(root, cache, reference, output, .01, .031, 16, 32, .1, False)
+            self.assertEqual(report["output_fps"], 32)
+            self.assertEqual(report["output_frames"], 6)
+            self.assertEqual((output / "status").read_text().strip(), "VERIFIED_SLOW_MOTION")
+
     def test_union_timeline_keeps_every_native_update(self):
         cameras = [record("mira220", (100, 110, 121, 132, 144)),
                    record("imx296", (104, 120, 136, 152))]
@@ -292,6 +319,27 @@ class CompositeTests(unittest.TestCase):
             output_timeline(cameras, 100, 30)
         with self.assertRaises(ConversionError):
             output_timeline(cameras, 104, 100)
+
+    def test_optional_pyav_refuses_render_before_creating_files(self):
+        from . import beam_composite, beam_mira60
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for module, extra in ((beam_composite, (640, 0.1)), (beam_mira60, ())):
+                with self.subTest(module=module.__name__), patch.object(module, "av", None):
+                    with self.assertRaisesRegex(ConversionError, "PyAV"):
+                        module.render(root, root / "cache", root / "output", 0.0, 0.1, *extra)
+                    self.assertFalse((root / "output").exists())
+
+    def test_slow_motion_timescale_divides_every_accepted_fps_including_32(self):
+        for fps in range(1, 121):
+            ts = video_track_timescale(fps)
+            self.assertEqual(ts % fps, 0, f"timescale {ts} not divisible by fps {fps}")
+            self.assertGreaterEqual(ts, 1000)
+        self.assertEqual(video_track_timescale(30), 30_000)
+        self.assertEqual(video_track_timescale(32), 32_000)
+        for bad in (0, -1, 121, True):
+            with self.assertRaises(ConversionError):
+                video_track_timescale(bad)  # type: ignore[arg-type]
 
     def test_raw10_padding_and_low_bits_do_not_change_linear_display(self):
         raw = bytes([0, 63, 127, 255, 228, 99, 99, 99, 255, 127, 63, 0, 27, 99, 99, 99])

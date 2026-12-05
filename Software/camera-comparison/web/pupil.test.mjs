@@ -51,12 +51,19 @@ async function fixture() {
         { name: "metadata.json", data: '{"session_id":"first"}' }
     ]);
     const headers = { "Content-Type": "application/zip", "X-Preview-Session": "first",
-        "Content-Disposition": 'attachment; filename="pitrac-capture-first.zip"' };
-    const state = { nodes, options, saved: [], requests: [], blob, headers };
+        "Content-Disposition": 'attachment; filename="pitrac-capture-first.zip"',
+        "X-Frame-Id": "1" };
+    const state = { nodes, options, saved: [], requests: [], blob, headers, nextFrameId: 1 };
     state.response = { ok: true, status: 200, headers: { get: name => headers[name] },
         blob: async () => blob, json: async () => ({ error: "Camera not live" }) };
     state.controls = createPupilControls({ querySelector: name => nodes[name] }, {
-        async request(url, options) { state.requests.push({ url, ...options }); return state.response; },
+        async request(url, options) {
+            if (state.autoIncrementFrameId !== false && "X-Frame-Id" in headers && headers["X-Frame-Id"] !== null) {
+                headers["X-Frame-Id"] = String(state.nextFrameId++);
+            }
+            state.requests.push({ url, ...options });
+            return state.response;
+        },
         save(blob, filename) { state.saved.push({ blob, filename }); }
     });
     state.status = { session_id: "first", snapshot_capture: { available: false,
@@ -241,8 +248,62 @@ test("incorrect capture type, session, filename or ZIP cannot advance the sequen
 test("triplet export rejects incomplete, duplicate and incorrect-angle sets", async () => {
     const settings = measurementSettings(values);
     await assert.rejects(tripletArchive(settings, [], "session", "id"), /complete/);
-    await assert.rejects(tripletArchive(settings, [{ angle: -5 }, { angle: 0 }, { angle: 0 }], "session", "id"), /complete/);
-    await assert.rejects(tripletArchive(settings, [{ angle: -5 }, { angle: 0 }, { angle: 10 }], "session", "id"), /complete/);
+    await assert.rejects(tripletArchive(settings, [{ angle: -5, frameId: 1 }, { angle: 0, frameId: 2 }, { angle: 0, frameId: 3 }], "session", "id"), /complete/);
+    await assert.rejects(tripletArchive(settings, [{ angle: -5, frameId: 1 }, { angle: 0, frameId: 2 }, { angle: 10, frameId: 3 }], "session", "id"), /complete/);
+    await assert.rejects(
+        tripletArchive(settings, [
+            { angle: -5, frameId: 7, blob: new Blob([]), png, filename: "a.zip", requestedUtc: "2026-01-01T00:00:00Z" },
+            { angle: 5, frameId: 7, blob: new Blob([]), png, filename: "b.zip", requestedUtc: "2026-01-01T00:00:01Z" },
+            { angle: 0, frameId: 8, blob: new Blob([]), png, filename: "c.zip", requestedUtc: "2026-01-01T00:00:02Z" }
+        ], "session", "id"),
+        /distinct camera frame IDs/
+    );
+});
+
+test("pupil capture requires valid, consistent, distinct frame IDs across angles", async () => {
+    // 1) Duplicate frame ID across two angles is rejected
+    const f = await fixture();
+    f.autoIncrementFrameId = false;
+    f.headers["X-Frame-Id"] = "42";
+    await f.click("capture");
+    assert.match(f.node("progress").textContent, /^1\/3/);
+    await f.click("capture");
+    assert.match(f.node("progress").textContent, /^1\/3/);
+    assert.match(f.node("message").textContent, /Duplicate frame ID 42/);
+
+    // 2) Missing frame ID in both header and metadata is rejected
+    const f2 = await fixture();
+    f2.autoIncrementFrameId = false;
+    delete f2.headers["X-Frame-Id"];
+    await f2.click("capture");
+    assert.match(f2.node("progress").textContent, /^0\/3/);
+    assert.match(f2.node("message").textContent, /no valid frame ID/);
+
+    // 3) Header/metadata frame ID mismatch is rejected
+    const f3 = await fixture();
+    f3.autoIncrementFrameId = false;
+    f3.headers["X-Frame-Id"] = "10";
+    f3.response.blob = () => buildArchive([
+        { name: "mira220.png", data: png },
+        { name: "metadata.json", data: JSON.stringify({ cameras: [{ name: "mira220", frame_id: 11 }] }) }
+    ]);
+    await f3.click("capture");
+    assert.match(f3.node("progress").textContent, /^0\/3/);
+    assert.match(f3.node("message").textContent, /disagrees/);
+
+    // 4) Metadata-only frame ID works when header is omitted and rejects duplicates
+    const f4 = await fixture();
+    f4.autoIncrementFrameId = false;
+    delete f4.headers["X-Frame-Id"];
+    f4.response.blob = () => buildArchive([
+        { name: "mira220.png", data: png },
+        { name: "metadata.json", data: JSON.stringify({ cameras: [{ name: "mira220", frame_id: 99 }] }) }
+    ]);
+    await f4.click("capture");
+    assert.match(f4.node("progress").textContent, /^1\/3/);
+    await f4.click("capture");
+    assert.match(f4.node("progress").textContent, /^1\/3/);
+    assert.match(f4.node("message").textContent, /Duplicate frame ID 99/);
 });
 
 test("selecting an unavailable camera disables capture and surfaces the reason", async () => {

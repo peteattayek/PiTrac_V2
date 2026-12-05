@@ -16,6 +16,7 @@ from zipfile import ZipFile
 from .server import (
     CameraConfig, ExposureConflict, ExposureController, FrameStore, Image,
     PreviewError, PreviewHTTPServer, PreviewState, encode_png,
+    resolve_camera_lock_path,
 )
 
 
@@ -250,6 +251,45 @@ class ArchiveTests(unittest.TestCase):
                 self.assertEqual(camera["requested_exposure_us"], 1000)
                 self.assertEqual(archive.read(camera["raw_file"]), original[camera["name"]])
 
+    def test_capture_archive_bypasses_display_flash_hold(self) -> None:
+        config = CameraConfig("mira220", "/dev/video0", 3, 2, "GREY", 4, 8, 89, 1000, 1000,
+                              subdevice="/dev/v4l-subdev2")
+        store = FrameStore(config, hold_flash=True)
+        dark = bytes([14, 14, 14, 0, 14, 14, 14, 0])
+        lit = bytes([90, 90, 90, 0, 90, 90, 90, 0])
+        live_after = bytes([15, 16, 17, 0, 18, 19, 20, 0])
+        with patch("preview.server.time.monotonic", return_value=10.0):
+            store.publish(dark)
+            store.publish(lit)
+            store.publish(live_after)
+            # Display snapshot holds the flash frame, while archive capture gets the latest live frame!
+            self.assertEqual(store.snapshot(), (2, lit))
+            self.assertEqual(store.status()["showing"], "flash")
+            state = PreviewState({"mira220": store})
+            _, data, frame_ids = state.capture_archive_with_frame_ids(state.session_id, "mira220")
+        self.assertEqual(frame_ids, {"mira220": 3})
+        with ZipFile(io.BytesIO(data)) as archive:
+            self.assertEqual(archive.read("mira220.raw"), live_after)
+            meta = json.loads(archive.read("metadata.json"))
+            self.assertEqual(meta["cameras"][0]["frame_id"], 3)
+            self.assertEqual(archive.getinfo("metadata.json").compress_type, 0)
+
+    def test_resolve_camera_lock_path_prefers_machine_wide_lock(self) -> None:
+        import os
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sys_dir = root / "pitrac-camera"
+            sys_dir.mkdir()
+            custom = root / "explicit.lock"
+            with patch.dict(os.environ, {"PITRAC_CAMERA_LOCK_PATH": str(custom), "PITRAC_CAMERA_LOCK_DIR": str(sys_dir)}):
+                self.assertEqual(resolve_camera_lock_path(), (custom, False))
+            with patch.dict(os.environ, {"PITRAC_CAMERA_LOCK_PATH": "", "PITRAC_CAMERA_LOCK_DIR": str(sys_dir)}):
+                self.assertEqual(resolve_camera_lock_path(), (sys_dir / "camera.lock", False))
+            rt = root / "runtime"
+            with patch.dict(os.environ, {"PITRAC_CAMERA_LOCK_PATH": "", "PITRAC_CAMERA_LOCK_DIR": str(root / "absent"), "XDG_RUNTIME_DIR": str(rt)}):
+                self.assertEqual(resolve_camera_lock_path(), (rt / "pitrac-camera-comparison.lock", True))
+
     def test_snapshot_selection_uses_exposure_lock(self) -> None:
         state = self.state
         state.exposure_control = ExposureController(state, [])
@@ -331,11 +371,14 @@ class CaptureHTTPTests(unittest.TestCase):
 
     def test_selected_camera_download_and_new_browser_assets(self) -> None:
         del self.state.stores["imx296"]
-        code, _, data = self.post({"session_id": self.state.session_id, "camera": "mira220"})
+        code, headers, data = self.post({"session_id": self.state.session_id, "camera": "mira220"})
         self.assertEqual(code, 200)
+        self.assertEqual(headers["X-Frame-Id"], "1")
         with ZipFile(io.BytesIO(data)) as archive:
             self.assertIn("mira220.png", archive.namelist())
             self.assertNotIn("imx296.png", archive.namelist())
+            meta = json.loads(archive.read("metadata.json"))
+            self.assertEqual(str(meta["cameras"][0]["frame_id"]), headers["X-Frame-Id"])
         self.assertEqual(self.post({"session_id": self.state.session_id})[0], 503)
         for asset in ("pupil.js", "archive.js"):
             connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=3)

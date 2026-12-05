@@ -32,16 +32,19 @@ if not state.is_dir():
     state = triggers
 size = int(os.environ["FAKE_SIZE"])
 stuck = os.environ.get("FAKE_MODE") == "stuck"
+short_trigger = os.environ.get("FAKE_MODE") == "short-trigger"
 direct = out == "-"
 raw = sys.stdout.buffer if direct else open(out, "wb", buffering=0)
 pending = b""
-seq = 0
+start_seq = int(os.environ.get("FAKE_START_SEQ", "0"))
+one_warmup = os.environ.get("FAKE_MODE") == "one-warmup"
+seq = start_seq
 handled = 0
 
 
-def emit() -> None:
+def emit(nbytes: int = size) -> None:
     global seq, pending
-    frame = bytes([seq % 256]) * size
+    frame = bytes([seq % 256]) * nbytes
     if direct:
         raw.write(frame)
         raw.flush()
@@ -50,7 +53,7 @@ def emit() -> None:
         cut = len(pending) // BLOCK * BLOCK
         raw.write(pending[:cut])
         pending = pending[cut:]
-    print(f"cap dqbuf: 0 seq: {seq:6d} bytesused: {size} ts: {time.monotonic():.6f} "
+    print(f"cap dqbuf: 0 seq: {seq:6d} bytesused: {nbytes} ts: {time.monotonic():.6f} "
           "delta: 11.200 ms (ts-monotonic, ts-src-eof)", file=sys.stderr, flush=True)
     seq += 1
 
@@ -59,10 +62,13 @@ while True:
     register = state / "reg_1003"
     slave = register.exists() and register.read_text().strip() == "0x08" and not stuck
     if not slave:
-        emit()
+        if not one_warmup or seq == start_seq:
+            emit()
         time.sleep(0.0112)
         continue
     if len(list(triggers.glob("trigger-*"))) > handled:
         handled += 1
-        emit()
+        emit(size // 2 if short_trigger and handled == 1 else size)
+        if os.environ.get("FAKE_MODE") == "end-after-one":
+            break
     time.sleep(0.01)

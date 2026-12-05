@@ -60,6 +60,10 @@ if [[ -n $config ]]; then
 fi
 [[ $bus =~ ^[0-9]{1,3}$ ]] || die "The bus must be a number, as in 'mira220 6-0054'."
 need i2ctransfer
+if [[ $action != status ]]; then
+    need flock
+    acquire_or_verify_camera_lock
+fi
 readonly ADDR=0x54
 
 hex8() { printf '0x%02x' "$1"; }

@@ -14,8 +14,7 @@ export function crc32(bytes) {
     return (crc ^ 0xffffffff) >>> 0;
 }
 
-// The preview's PNG entries are ZIP_STORED; compressed RAW/metadata entries are skipped.
-export async function capturePng(blob, filename) {
+async function readStoredEntry(blob, filename, { requireStored = true } = {}) {
     const bytes = new Uint8Array(await blob.arrayBuffer());
     const view = new DataView(bytes.buffer);
     let offset = 0;
@@ -23,7 +22,9 @@ export async function capturePng(blob, filename) {
         if (offset + 30 > bytes.length) throw new Error("Truncated capture ZIP header.");
         const flags = view.getUint16(offset + 6, true);
         if (flags & ~0x800) throw new Error("Unsupported capture ZIP flags.");
+        const method = view.getUint16(offset + 8, true);
         const size = view.getUint32(offset + 18, true);
+        const uncompressed = view.getUint32(offset + 22, true);
         const nameLength = view.getUint16(offset + 26, true);
         const extraLength = view.getUint16(offset + 28, true);
         const start = offset + 30 + nameLength + extraLength;
@@ -31,22 +32,47 @@ export async function capturePng(blob, filename) {
         if (end > bytes.length) throw new Error("Truncated capture ZIP entry.");
         const name = decoder.decode(bytes.subarray(offset + 30, offset + 30 + nameLength));
         if (name === filename) {
-            if (view.getUint16(offset + 8, true) !== 0 ||
-                view.getUint32(offset + 22, true) !== size) {
-                throw new Error("The capture PNG must be stored losslessly without ZIP compression.");
+            if (method !== 0 || uncompressed !== size) {
+                if (requireStored) {
+                    throw new Error(`The capture ${filename} entry must be stored without ZIP compression.`);
+                }
+                return null;
             }
-            const png = bytes.slice(start, end);
-            if (crc32(png) !== view.getUint32(offset + 14, true)) {
-                throw new Error("Capture PNG failed its ZIP checksum.");
+            const entry = bytes.slice(start, end);
+            if (crc32(entry) !== view.getUint32(offset + 14, true)) {
+                throw new Error(`Capture ${filename} failed its ZIP checksum.`);
             }
-            if (png.length < 8 || ![137, 80, 78, 71, 13, 10, 26, 10].every((byte, i) => png[i] === byte)) {
-                throw new Error("Capture entry is not a PNG.");
-            }
-            return png;
+            return entry;
         }
         offset = end;
     }
-    throw new Error(`Capture ZIP does not contain ${filename}.`);
+    return null;
+}
+
+// The preview's PNG and metadata entries are ZIP_STORED; compressed RAW entries are skipped.
+export async function capturePng(blob, filename) {
+    const png = await readStoredEntry(blob, filename, { requireStored: true });
+    if (png === null) {
+        throw new Error(`Capture ZIP does not contain ${filename}.`);
+    }
+    if (png.length < 8 || ![137, 80, 78, 71, 13, 10, 26, 10].every((byte, i) => png[i] === byte)) {
+        throw new Error("Capture entry is not a PNG.");
+    }
+    return png;
+}
+
+export async function captureMetadata(blob) {
+    const raw = await readStoredEntry(blob, "metadata.json", { requireStored: false });
+    if (raw === null) return null;
+    try {
+        const parsed = JSON.parse(decoder.decode(raw));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("Capture metadata.json is not a JSON object.");
+        }
+        return parsed;
+    } catch (error) {
+        throw new Error(`Invalid capture metadata.json: ${error.message}`);
+    }
 }
 
 export async function buildArchive(entries) {

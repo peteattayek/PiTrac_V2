@@ -132,16 +132,13 @@ build_pitrac() {
         -t pitrac-poc:arm64 \
         "$SCRIPT_DIR"
 
-    # Run build
+    # Run build (optional limits: --memory=16g --memory-swap=24g --cpus="8")
     log_info "Running PiTrac build..."
     docker run \
         --rm \
         --platform=linux/arm64 \
         -v "$REPO_ROOT:/build:rw" \
         -u "$(id -u):$(id -g)" \
-        # --memory=16g \
-        # --memory-swap=24g \
-        # --cpus="8" \
         pitrac-poc:arm64
 
     # Check result
@@ -298,7 +295,7 @@ build_dev() {
             elif apt-cache show libcamera-apps &> /dev/null; then
                 missing_deps+=("libcamera-apps")
             else
-                log_warning "Neither rpicam-apps nor libcamera-apps available in repositories"
+                log_warn "Neither rpicam-apps nor libcamera-apps available in repositories"
             fi
         fi
     else
@@ -339,7 +336,7 @@ build_dev() {
             if apt-cache show picotool &> /dev/null; then
                 missing_deps+=("picotool")
             else
-                log_warning "picotool not in apt - /pico flash buttons disabled"
+                log_warn "picotool not in apt - /pico flash buttons disabled"
             fi
         fi
     else
@@ -678,7 +675,7 @@ ENVEOF
     rm -f /var/run/pitrac/*.lock 2>/dev/null || true
     rm -f "${HOME}/.pitrac/run"/*.pid 2>/dev/null || true
     rm -f "${HOME}/.pitrac/run"/*.lock 2>/dev/null || true
-    if [[ -n "${SUDO_USER}" ]]; then
+    if [[ -n "${SUDO_USER:-}" ]]; then
         rm -f "/home/${SUDO_USER}/.pitrac/run"/*.pid 2>/dev/null || true
         rm -f "/home/${SUDO_USER}/.pitrac/run"/*.lock 2>/dev/null || true
     fi
@@ -717,6 +714,12 @@ ENVEOF
         log_info "Provisioning Board v4 least-privilege service identities (pitrac-board, pitrac-cam, pitrac-web)..."
         provision_board_v4_identities
 
+        # Stop any legacy pitrac-web / camera services before backing up & migrating user DB/images
+        local legacy_home
+        legacy_home=$(_legacy_user_home)
+        stop_installed_services pitrac-web.service pitrac-lm.service pitrac-camd.service
+        migrate_legacy_user_data_to_v4 "$legacy_home" "/var/lib/pitrac"
+
         # Remove legacy passwordless pitrac_lm sudoers if migrating from a legacy install
         rm -f /etc/sudoers.d/pitrac-update
 
@@ -752,27 +755,40 @@ ENVEOF
             rsync -a --checksum --delete --exclude .venv \
                 "$WEB_SERVER_DIR"/ /usr/lib/pitrac/web-server/
             install_python_dependencies "/usr/lib/pitrac/web-server"
-            # Seed Board v4 defaults into SQLite if absent
+            # Seed Board v4 defaults into SQLite and reconcile any migrated legacy board-version aliases
             PITRAC_DB_PATH=/var/lib/pitrac/pitrac.db PITRAC_IMAGES_DIR=/var/lib/pitrac/images \
-            /usr/lib/pitrac/web-server/.venv/bin/python - <<'PY' || true
-import sys
+            /usr/lib/pitrac/web-server/.venv/bin/python - <<'PY'
+import sqlite3, sys
 sys.path.insert(0, "/usr/lib/pitrac/web-server")
 from config_manager import ConfigurationManager
 cm = ConfigurationManager()
-cm.set_config("gs_config.strobing.kConnectionBoardVersion", "4")
-cm.set_config("gs_config.system.kEnclosureVersion", "4")
+for key in ("gs_config.strobing.kConnectionBoardVersion", "gs_config.system.kEnclosureVersion"):
+    ok, message, _ = cm.set_config(key, "4")
+    if not ok:
+        raise SystemExit(f"Failed to seed Board v4 setting {key}: {message}")
+conn = sqlite3.connect("/var/lib/pitrac/pitrac.db")
+try:
+    conn.execute(
+        "UPDATE settings SET value = '\"4\"' WHERE key IN ("
+        "'gs_config.modes.kConnectionBoardVersion', "
+        "'gs_config.board_v4.board_version', "
+        "'kConnectionBoardVersion')"
+    )
+    conn.commit()
+finally:
+    conn.close()
 PY
             chown -R pitrac-web:pitrac-web /var/lib/pitrac/pitrac.db* 2>/dev/null || true
-            chown pitrac-cam:pitrac-web /var/lib/pitrac/shots /var/lib/pitrac/images 2>/dev/null || true
-            chmod 0775 /var/lib/pitrac/shots /var/lib/pitrac/images 2>/dev/null || true
-            systemctl daemon-reload
-            systemctl enable pitrac-boardd.service pitrac-camd.service pitrac-web.service 2>/dev/null || true
-            if [[ -f "$PITRAC_REBOOT_FLAG_PATH" ]]; then
-                log_warn "Reboot required to activate Board v4 overlays/pinmux — inhibiting pitrac-boardd, pitrac-camd & pitrac-lm until verified boot"
-                systemctl stop pitrac-lm.service pitrac-camd.service pitrac-boardd.service 2>/dev/null || true
-            else
-                systemctl restart pitrac-boardd.service pitrac-camd.service pitrac-web.service 2>/dev/null || true
-            fi
+        fi
+        chown pitrac-cam:pitrac-web /var/lib/pitrac/shots /var/lib/pitrac/images 2>/dev/null || true
+        chmod 2775 /var/lib/pitrac/shots /var/lib/pitrac/images 2>/dev/null || true
+        systemctl daemon-reload
+        systemctl enable pitrac-boardd.service pitrac-camd.service pitrac-web.service 2>/dev/null || true
+        if [[ -f "$PITRAC_REBOOT_FLAG_PATH" ]]; then
+            log_warn "Reboot required to activate Board v4 overlays/pinmux — inhibiting pitrac-web, pitrac-boardd, pitrac-camd & pitrac-lm until verified boot"
+            stop_installed_services pitrac-web.service pitrac-lm.service pitrac-camd.service pitrac-boardd.service
+        else
+            systemctl restart pitrac-boardd.service pitrac-camd.service pitrac-web.service 2>/dev/null || true
         fi
     else
         # Legacy Boards 1/2/3/Pico path preserved unchanged
@@ -888,7 +904,7 @@ SUDOEOF
     echo "  sudo ./build.sh dev         # Fast incremental build (only changed files)"
     echo "  sudo ./build.sh dev force   # Full clean rebuild"
 
-    if [[ -f /run/reboot-required ]]; then
+    if [[ -f /run/reboot-required || -f "${PITRAC_REBOOT_FLAG_PATH:-/run/pitrac-reboot-required}" ]]; then
         echo ""
         log_warn "REBOOT REQUIRED: run 'sudo reboot' before using PiTrac"
     fi

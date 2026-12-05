@@ -88,22 +88,26 @@ verify_web_service() {
 
     if [[ ! -f "/etc/systemd/system/pitrac-web.service" ]]; then
         log_error "Service file not found"
-        ((errors++))
+        errors=$((errors + 1))
     fi
 
     if [[ ! -d "/usr/lib/pitrac/web-server" ]]; then
         log_error "Web server directory not found"
-        ((errors++))
+        errors=$((errors + 1))
     fi
 
     if [[ ! -f "/usr/lib/pitrac/web-server/main.py" ]]; then
         log_error "Web server main.py not found"
-        ((errors++))
+        errors=$((errors + 1))
     fi
 
-    if ! python3 -c "import flask" 2>/dev/null; then
-        log_warn "Flask not installed - run: pip3 install -r /usr/lib/pitrac/web-server/requirements.txt"
-        ((errors++))
+    local venv_python="/usr/lib/pitrac/web-server/.venv/bin/python"
+    if [[ ! -x "$venv_python" ]]; then
+        log_error "Web server virtualenv not found at $venv_python"
+        errors=$((errors + 1))
+    elif ! "$venv_python" -c "import fastapi, uvicorn" 2>/dev/null; then
+        log_warn "FastAPI/Uvicorn not installed in web-server venv - run: $venv_python -m pip install -r /usr/lib/pitrac/web-server/requirements.txt"
+        errors=$((errors + 1))
     fi
 
     if ! sudo systemd-analyze verify pitrac-web.service 2>/dev/null; then

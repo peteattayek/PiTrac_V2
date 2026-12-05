@@ -6,7 +6,7 @@ After=multi-user.target pitrac-rpi5-on.service
 Wants=pitrac-rpi5-on.service
 
 [Service]
-Type=simple
+Type=exec
 User=pitrac-board
 Group=pitrac-board
 SupplementaryGroups=dialout gpio pitrac-board-ipc pitrac-cam-lock
@@ -24,6 +24,8 @@ Environment="PITRAC_BOARDD_STATE_DIR=/var/lib/pitrac-boardd"
 Environment="PITRAC_CAMERA_LOCK_PATH=/run/pitrac-camera/camera.lock"
 ExecStartPre=/usr/lib/pitrac/verify-v4-boot.sh --boardd
 ExecStart=/usr/bin/python3 -m pitrac_boardd.daemon
+ExecStartPost=/usr/lib/pitrac/verify-v4-boot.sh --wait-boardd
+TimeoutStartSec=30
 Restart=on-failure
 RestartSec=2
 NoNewPrivileges=yes

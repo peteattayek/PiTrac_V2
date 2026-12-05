@@ -707,8 +707,8 @@ detect_debian_codename() {
 configure_pitrac_apt_repo() {
     local repo_url="https://pitraclm.github.io/packages"
     local key_url="$repo_url/pitrac-repo.asc"
-    local sources_file="/etc/apt/sources.list.d/pitrac.list"
-    local keyring_file="/usr/share/keyrings/pitrac.gpg"
+    local sources_file="${PITRAC_APT_SOURCES_FILE:-/etc/apt/sources.list.d/pitrac.list}"
+    local keyring_file="${PITRAC_APT_KEYRING_FILE:-/usr/share/keyrings/pitrac.gpg}"
 
     log_info "Configuring PiTrac APT repository..."
 
@@ -743,9 +743,15 @@ configure_pitrac_apt_repo() {
     log_info "Adding repository to APT sources..."
     echo "deb [arch=arm64 signed-by=$keyring_file] $repo_url $codename main" > "$sources_file"
 
-    # Update APT cache
+    # Update APT cache (capture apt-get exit code directly so pipefail never
+    # treats an all-filtered grep -v output as an apt failure).
     log_info "Updating APT package index..."
-    if ! apt-get update 2>&1 | grep -v "^Ign:" | grep -v "^Get:" | grep -v "^Hit:"; then
+    local apt_out="" apt_rc=0
+    apt_out=$(apt-get update 2>&1) || apt_rc=$?
+    if [[ -n "$apt_out" ]]; then
+        grep -vE '^(Ign|Get|Hit):' <<<"$apt_out" || true
+    fi
+    if [[ $apt_rc -ne 0 ]]; then
         log_error "Failed to update APT cache"
         rm -f "$sources_file" "$keyring_file"
         return 1

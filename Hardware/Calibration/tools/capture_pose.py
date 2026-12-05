@@ -2,26 +2,91 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import csv
+import errno
 import hashlib
 import io
 import json
 import os
 import re
 from pathlib import Path
+import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 from uuid import uuid4
 from zipfile import ZipFile
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:  # POSIX
+    msvcrt = None  # type: ignore[assignment]
+
 import cv2
 import numpy as np
 
-from validate_record import ROOT, load_json, validate
+from validate_record import ROOT, load_json, reject_constant, validate
 
 MAX_ARCHIVE_BYTES = 64 * 1024 * 1024
+_PROCESS_LOCKS_GUARD = threading.Lock()
+_PROCESS_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _thread_lock_for(lock_path: Path) -> threading.Lock:
+    with _PROCESS_LOCKS_GUARD:
+        lock = _PROCESS_LOCKS.get(lock_path)
+        if lock is None:
+            lock = threading.Lock()
+            _PROCESS_LOCKS[lock_path] = lock
+        return lock
+
+
+@contextmanager
+def session_lock(path: Path) -> Iterator[None]:
+    """Hold an exclusive thread + OS file lock across session read/hash/merge/replace."""
+    resolved = path.resolve()
+    lock_path = resolved.with_name(resolved.name + ".lock")
+    tlock = _thread_lock_for(lock_path)
+    with tlock:
+        if fcntl is not None:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+        elif msvcrt is not None:
+            with lock_path.open("a+b") as lock_file:
+                if lock_file.tell() == 0:
+                    lock_file.write(b"\0")
+                    lock_file.flush()
+                lock_file.seek(0)
+                while True:
+                    try:
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError as exc:
+                        # Only contention is retryable. A removed drive or unsupported
+                        # filesystem must surface the I/O error, not hang capture forever.
+                        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                            raise
+                        time.sleep(0.005)
+                try:
+                    yield
+                finally:
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            raise RuntimeError("No OS file lock available for this session")
 
 
 def local_url(value: str) -> str:
@@ -102,10 +167,7 @@ def check_archive(data: bytes, session: dict[str, Any], epoch: str) -> dict[str,
     }
 
 
-def save_session(path: Path, record: dict[str, Any], expected_hash: str) -> str:
-    validate(record)
-    if hashlib.sha256(path.read_bytes()).hexdigest() != expected_hash:
-        raise RuntimeError("Session changed during capture; saved archive is preserved for manual reconciliation")
+def _atomic_write_json(path: Path, record: dict[str, Any]) -> str:
     data = (json.dumps(record, indent=2, allow_nan=False) + "\n").encode("utf-8")
     temporary = path.with_name(path.name + "." + uuid4().hex + ".tmp")
     try:
@@ -120,12 +182,75 @@ def save_session(path: Path, record: dict[str, Any], expected_hash: str) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _merge_concurrent_capture(
+    current: dict[str, Any],
+    baseline: dict[str, Any],
+    new_capture: dict[str, Any],
+    epoch: str,
+) -> dict[str, Any]:
+    """Merge a newly captured repeat into a concurrently updated session if invariants hold."""
+    validate(current)
+    if current.get("status") not in ("ready", "capturing"):
+        raise RuntimeError("Session status changed incompatibly during capture; saved archive is preserved for manual reconciliation")
+    for key in set(current) | set(baseline):
+        if key not in ("status", "preview_session_id", "captures") and current.get(key) != baseline.get(key):
+            raise RuntimeError(f"Session {key} changed during capture; saved archive is preserved for manual reconciliation")
+    if current.get("preview_session_id") not in (None, epoch):
+        raise RuntimeError("Session preview_session_id changed during capture; saved archive is preserved for manual reconciliation")
+    existing = current["captures"]
+    for prior in baseline["captures"]:
+        if prior not in existing:
+            raise RuntimeError("Existing session captures were modified during capture; saved archive is preserved for manual reconciliation")
+    for item in existing:
+        if (item["pose_id"], item["repeat"]) == (new_capture["pose_id"], new_capture["repeat"]):
+            raise RuntimeError("Concurrent capture recorded the same pose/repeat; saved archive is preserved for manual reconciliation")
+        if item["frame_id"] == new_capture["frame_id"] or item["capture_id"] == new_capture["capture_id"]:
+            raise RuntimeError("Concurrent capture recorded a duplicate frame_id/capture_id; saved archive is preserved for manual reconciliation")
+        if item["archive"] == new_capture["archive"]:
+            raise RuntimeError("Concurrent capture recorded the same archive path; saved archive is preserved for manual reconciliation")
+    merged = json.loads(json.dumps(current))
+    merged["status"] = "capturing"
+    merged["preview_session_id"] = epoch
+    merged["captures"].append(new_capture)
+    validate(merged)
+    return merged
+
+
+def save_session(
+    path: Path,
+    record: dict[str, Any],
+    expected_hash: str,
+    *,
+    baseline: dict[str, Any] | None = None,
+    new_capture: dict[str, Any] | None = None,
+    epoch: str | None = None,
+) -> str:
+    """Atomically update session JSON while holding the session file lock across
+    read -> hash check -> (safe merge if concurrently updated) -> atomic replace.
+    """
+    validate(record)
+    with session_lock(path):
+        current_bytes = path.read_bytes()
+        current_hash = hashlib.sha256(current_bytes).hexdigest()
+        to_write = record
+        if current_hash != expected_hash:
+            if baseline is None or new_capture is None or epoch is None:
+                raise RuntimeError("Session changed during capture; saved archive is preserved for manual reconciliation")
+            current = json.loads(current_bytes.decode("utf-8"), parse_constant=reject_constant)
+            to_write = _merge_concurrent_capture(current, baseline, new_capture, epoch)
+            record.clear()
+            record.update(to_write)
+        return _atomic_write_json(path, to_write)
+
+
 def capture_pose(path: Path, pose_id: str, count: int = 3) -> list[Path]:
     if not 1 <= count <= 3:
         raise ValueError("Repeat count must be 1..3")
     path = path.resolve(strict=True)
-    expected_hash = hashlib.sha256(path.read_bytes()).hexdigest()
-    session = load_json(path)
+    with session_lock(path):
+        raw_bytes = path.read_bytes()
+        expected_hash = hashlib.sha256(raw_bytes).hexdigest()
+        session = json.loads(raw_bytes.decode("utf-8"), parse_constant=reject_constant)
     validate(session)
     if session["status"] not in ("ready", "capturing"):
         raise ValueError("Complete the operator checklist and set session status to ready before capture")
@@ -184,15 +309,20 @@ def capture_pose(path: Path, pose_id: str, count: int = 3) -> list[Path]:
             if created and output.exists() and output.stat().st_size != len(data):
                 output.unlink()
             raise
-        session["status"] = "capturing"
-        session["preview_session_id"] = epoch
-        session["captures"].append({
+        baseline = json.loads(json.dumps(session))
+        new_capture = {
             "pose_id": pose_id, "repeat": repeat, "split": split,
             "archive": output.relative_to(path.parent).as_posix(),
             "archive_sha256": hashlib.sha256(data).hexdigest(), **capture,
-        })
-        expected_hash = save_session(path, session, expected_hash)
-        seen.add(capture["frame_id"])
+        }
+        session["status"] = "capturing"
+        session["preview_session_id"] = epoch
+        session["captures"].append(new_capture)
+        expected_hash = save_session(
+            path, session, expected_hash,
+            baseline=baseline, new_capture=new_capture, epoch=epoch,
+        )
+        seen = {c["frame_id"] for c in session["captures"]}
         saved.append(output)
         print(f"Captured {pose_id}/R{repeat}: {output}")
         time.sleep(.1)

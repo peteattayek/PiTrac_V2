@@ -11,7 +11,10 @@ from pathlib import Path
 import subprocess
 import sys
 
-import av
+try:
+    import av
+except ImportError:
+    av = None  # type: ignore[assignment]
 from PIL import Image, ImageDraw
 
 from .beam_composite import Layout, Trace, native_gray
@@ -19,10 +22,21 @@ from .convert import ConversionError, load_run, sha256, write_json
 from .deflicker import IlluminationCorrection
 
 
+def video_track_timescale(output_fps: int) -> int:
+    """Return a valid MP4 track timescale that is an exact integer multiple of output_fps."""
+    if isinstance(output_fps, bool) or not isinstance(output_fps, int) or not 1 <= output_fps <= 120:
+        raise ConversionError('Invalid output_fps for MP4 timescale')
+    if 30_000 % output_fps == 0:
+        return 30_000
+    return output_fps * 1000
+
+
 def render(run: Path, cache: Path, reference: Path, output: Path,
            begin: float = 13, end: float = 14.5, real_fps: int = 10,
            output_fps: int = 30, window: float = 0.1, mira_first: bool = False,
            deflicker_model: Path | None = None) -> dict:
+    if av is None:
+        raise ConversionError('PyAV (av) is required to render slow-motion MP4s')
     if (not math.isfinite(begin) or not math.isfinite(end) or not 0 <= begin < end
             or not 1 <= real_fps <= output_fps <= 120 or output_fps % real_fps):
         raise ConversionError('Invalid clip interval or repetition rates')
@@ -67,7 +81,8 @@ def render(run: Path, cache: Path, reference: Path, output: Path,
         writer.writerow(['output_frame','output_time_s','mira220_frame','repeat_index',
                          'raw_original_video_time_s','plot_original_video_time_s',
                          'analyzer_time_s','window_start_analyzer_s','window_end_analyzer_s'])
-        with av.open(str(temporary), 'w', options={'video_track_timescale':'30000','movflags':'+faststart'}) as container:
+        timescale = str(video_track_timescale(output_fps))
+        with av.open(str(temporary), 'w', options={'video_track_timescale': timescale, 'movflags': '+faststart'}) as container:
             stream = container.add_stream('libx264', rate=output_fps)
             stream.width, stream.height, stream.pix_fmt = layout.width, layout.height, 'yuv420p'
             stream.time_base = stream.codec_context.time_base = Fraction(1,output_fps)
@@ -191,7 +206,8 @@ def main():
         render(args.run,args.cache,args.reference,args.output,args.begin,args.end,
                args.raw_playback_fps,args.output_fps,args.window_seconds,args.mira_first,args.deflicker_model)
         return 0
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError, av.error.FFmpegError) as error:
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError,
+            *((av.error.FFmpegError,) if av is not None else ())) as error:
         print(f'ERROR: {error}',file=sys.stderr)
         return 1
 

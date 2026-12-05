@@ -14,7 +14,10 @@ from pathlib import Path
 import subprocess
 import sys
 
-import av
+try:
+    import av
+except ImportError:
+    av = None  # type: ignore[assignment]
 from PIL import Image, ImageDraw
 
 from .beam_composite import Layout, Trace, native_gray, window_bounds
@@ -52,6 +55,8 @@ def render(run: Path, cache: Path, output: Path, offset: float, seconds: float =
            width: int = 1280, sampling_phase_ms: float = 0,
            deflicker_model: Path | None = None,
            voltage_max: float | None = None) -> dict[str, object]:
+    if av is None:
+        raise ConversionError("PyAV (av) is required to render MP4s")
     if not math.isfinite(offset) or not 640 <= width <= 1600 or width % 2:
         raise ConversionError("Invalid analyzer offset or output width")
     records = {record.name: record for record in load_run(run)}
@@ -184,7 +189,8 @@ def render(run: Path, cache: Path, output: Path, offset: float, seconds: float =
         (output / "status").write_text("VERIFIED_COMPOSITE\n")
         print(json.dumps(metadata, indent=2), flush=True)
         return metadata
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError, av.error.FFmpegError) as error:
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError,
+            *((av.error.FFmpegError,) if av is not None else ())) as error:
         (output / "status").write_text(f"INVALID: {error}\n")
         raise
 
@@ -208,7 +214,8 @@ def main() -> int:
         render(args.run, args.cache, args.output, args.offset_seconds, args.seconds,
                args.width, args.sampling_phase_ms, args.deflicker_model, args.voltage_max)
         return 0
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError, av.error.FFmpegError) as error:
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError,
+            *((av.error.FFmpegError,) if av is not None else ())) as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 1
 

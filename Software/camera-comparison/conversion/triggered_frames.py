@@ -28,28 +28,36 @@ FREE_RUNNING_RUN = 5
 
 @dataclass(frozen=True)
 class Frame:
-    index: int          # position in the raw file
+    index: int          # 0-based order in capture.log
     seq: int
     bytesused: int
     ts_us: int
     gap_us: int | None  # from the previous frame; None for the first
     triggered: bool
+    offset: int = 0     # cumulative byte offset in the raw file
 
 
 def parse_log(text: str, ready_us: int) -> list[Frame]:
     frames: list[Frame] = []
     previous = None
+    offset = 0
     for line in text.splitlines():
-        if PARTIAL_WRITE.search(line) and "dqbuf" not in line:
+        if PARTIAL_WRITE.search(line):
             raise ConversionError(f"v4l2-ctl reported a partial write: {line.strip()}")
         match = CAPTURE_LINE.match(line)
-        if not match:
+        if not line.lstrip().startswith("cap dqbuf:"):
             continue
+        if not match or "error" in line.lower() or "ts-monotonic" not in line:
+            # Cannot assign later raw bytes to frames when a dequeue is unaccounted for.
+            raise ConversionError(f"Invalid dequeued frame evidence: {line.strip()}")
         ts = timestamp_us(match.group(3))
         if previous is not None and ts <= previous:
             raise ConversionError("Device timestamps do not increase")
-        frames.append(Frame(len(frames), int(match.group(1)), int(match.group(2)), ts,
-                            None if previous is None else ts - previous, ts > ready_us))
+        bytesused = int(match.group(2))
+        frames.append(Frame(len(frames), int(match.group(1)), bytesused, ts,
+                            None if previous is None else ts - previous, ts > ready_us,
+                            offset))
+        offset += bytesused
         previous = ts
     return frames
 
@@ -102,31 +110,36 @@ def report(log: Path, raw: Path, out: Path, ready: str, width: int, height: int,
     ready_us = timestamp_us(ready)
     frames = parse_log(log.read_text(encoding="utf-8", errors="replace"), ready_us)
     size = raw.stat().st_size if raw.exists() else 0
-    complete = size // sizeimage
+    bad_size_frames = [f for f in frames if f.bytesused != sizeimage]
+    missing_frames = [f for f in frames if f.offset + f.bytesused > size]
+    whole_frames = [f for f in frames if f.bytesused == sizeimage and f.offset + sizeimage <= size]
+    complete = len(whole_frames)
+    covered_end = max((f.offset + f.bytesused for f in frames if f.offset + f.bytesused <= size), default=0)
+    trailing = size - covered_end
     notes = []
     if complete < len(frames):
         notes.append(f"the raw file holds {complete} whole frames of {len(frames)} logged; "
                      "the missing ones are reported but not converted")
-    if size % sizeimage:
-        notes.append(f"{size % sizeimage} trailing bytes of a partial frame are ignored")
-    for frame in frames:
-        if frame.bytesused != sizeimage:
-            notes.append(f"frame {frame.index} (seq {frame.seq}) has {frame.bytesused} bytes, not {sizeimage}")
+    if trailing:
+        notes.append(f"{trailing} trailing bytes of a partial frame are ignored")
+    for frame in bad_size_frames:
+        notes.append(f"frame {frame.index} (seq {frame.seq}) has {frame.bytesused} bytes, not {sizeimage}")
 
     rows = ["index\tseq\tdevice_ts_s\tgap_ms\tkind\tpgm\tmean\tmin\tp01\tp99\tmax\tsaturated_fraction"]
     triggered = [f for f in frames if f.triggered]
     source = raw.open("rb") if complete else None
+    converted = 0
     try:
-        number = 0
         for frame in frames:
             gap = "" if frame.gap_us is None else f"{frame.gap_us / 1000:.3f}"
             cells = [str(frame.index), str(frame.seq), f"{frame.ts_us / 1e6:.6f}", gap,
                      "triggered" if frame.triggered else "free-running"]
-            if frame.triggered and source is not None and frame.index < complete:
-                number += 1
-                source.seek(frame.index * sizeimage)
+            if (frame.triggered and source is not None
+                    and frame.bytesused == sizeimage and frame.offset + sizeimage <= size):
+                converted += 1
+                source.seek(frame.offset)
                 pixels = gray_rows(source.read(sizeimage), width, height, stride)
-                name = f"trigger-{number:02d}.pgm"
+                name = f"trigger-{converted:02d}.pgm"
                 (out / name).write_bytes(f"P5\n{width} {height}\n255\n".encode() + pixels)
                 s = stats(pixels)
                 cells += [name, f"{s['mean']:.2f}", str(s["min"]), str(s["p01"]), str(s["p99"]),
@@ -139,16 +152,31 @@ def report(log: Path, raw: Path, out: Path, ready: str, width: int, height: int,
             source.close()
     (out / "frames.tsv").write_text("\n".join(rows) + "\n", encoding="utf-8")
 
+    sequence_gaps = sum(b.seq != (a.seq + 1) % (1 << 32) for a, b in zip(frames, frames[1:]))
+    if sequence_gaps:
+        notes.append(f"{sequence_gaps} discontinuities in device frame sequence")
+    raw_complete = (
+        bool(frames) and raw.is_file() and not sequence_gaps
+        and len(bad_size_frames) == 0
+        and len(missing_frames) == 0
+        and trailing == 0
+        and converted == len(triggered)
+    )
     free = [f for f in frames if not f.triggered]
     intervals = [f.gap_us for f in free if f.gap_us is not None]
     summary = [
         ("frames_logged", str(len(frames))),
         ("frames_in_raw", str(complete)),
+        ("short_frames", str(len(bad_size_frames))),
+        ("missing_frames", str(len(missing_frames))),
+        ("trailing_bytes", str(trailing)),
         ("free_running_frames", str(len(free))),
         ("free_running_median_interval_ms",
          f"{sorted(intervals)[len(intervals) // 2] / 1000:.3f}" if intervals else ""),
         ("ready_ts_s", ready),
         ("triggered_frames", str(len(triggered))),
+        ("triggered_frames_converted", str(converted)),
+        ("raw_complete", "yes" if raw_complete else "no"),
         ("first_triggered_after_ready_s",
          f"{(triggered[0].ts_us - ready_us) / 1e6:.3f}" if triggered else ""),
         ("free_running_after_ready", "yes" if free_running_after_ready(frames) else "no"),

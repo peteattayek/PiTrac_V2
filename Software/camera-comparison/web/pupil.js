@@ -2,7 +2,7 @@
 // Copyright (C) 2026 PiTrac contributors
 
 import { downloadCapture } from "./capture.js";
-import { buildArchive, capturePng } from "./archive.js";
+import { buildArchive, captureMetadata, capturePng } from "./archive.js";
 
 export function measurementSettings(values) {
     const lens = values.lens.trim();
@@ -29,14 +29,30 @@ function angleChoices(magnitude) {
     return { negative: -magnitude, positive: magnitude, zero: 0 };
 }
 
+function parsePositiveFrameId(raw) {
+    if (typeof raw === "number") {
+        return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+    }
+    if (typeof raw === "string" && /^[1-9]\d{0,15}$/.test(raw.trim())) {
+        const value = Number(raw.trim());
+        return Number.isSafeInteger(value) && value > 0 ? value : null;
+    }
+    return null;
+}
+
 export async function tripletArchive(settings, captures, session, id) {
     const angles = Object.values(angleChoices(settings.angle_degrees));
     if (captures.length !== 3 || angles.some(angle => captures.filter(capture => capture.angle === angle).length !== 1)) {
         throw new Error("A complete triplet with one -angle, +angle and 0-degree image is required.");
     }
     const ordered = angles.map(angle => captures.find(capture => capture.angle === angle));
+    const frameIds = ordered.map(capture => parsePositiveFrameId(capture.frameId));
+    if (frameIds.some(fid => fid === null) || new Set(frameIds).size !== 3) {
+        throw new Error("Triplet requires three distinct camera frame IDs.");
+    }
     const images = ordered.map(capture => ({
         angle_degrees: capture.angle,
+        frame_id: capture.frameId,
         png_file: `${angleName(capture.angle)}.png`,
         original_capture_file: `captures/${angleName(capture.angle)}.zip`,
         original_download_filename: capture.filename,
@@ -186,8 +202,32 @@ export function createPupilControls(section, { request = fetch, save = downloadC
             if (!filename) throw new Error("Capture response has no valid download filename.");
             const blob = await response.blob();
             const png = await capturePng(blob, `${set.settings.camera}.png`);
+            const headerFrameRaw = response.headers.get("X-Frame-Id");
+            const headerFrameId = headerFrameRaw === null || headerFrameRaw === undefined
+                ? null : parsePositiveFrameId(headerFrameRaw);
+            if (headerFrameRaw !== null && headerFrameRaw !== undefined && headerFrameId === null) {
+                throw new Error("Capture response has an invalid X-Frame-Id header.");
+            }
+            const meta = await captureMetadata(blob);
+            const metaEntry = Array.isArray(meta?.cameras)
+                ? meta.cameras.find(cam => cam && cam.name === set.settings.camera) : null;
+            const metaFrameId = metaEntry && "frame_id" in metaEntry
+                ? parsePositiveFrameId(metaEntry.frame_id) : null;
+            if (metaEntry && "frame_id" in metaEntry && metaFrameId === null) {
+                throw new Error("Capture metadata has an invalid frame_id.");
+            }
+            if (headerFrameId !== null && metaFrameId !== null && headerFrameId !== metaFrameId) {
+                throw new Error("Capture frame ID header disagrees with archive metadata.");
+            }
+            const frameId = headerFrameId ?? metaFrameId;
+            if (frameId === null) {
+                throw new Error("Capture response has no valid frame ID.");
+            }
+            if (captures.some(existing => existing.frameId === frameId)) {
+                throw new Error(`Duplicate frame ID ${frameId}; wait for a fresh camera frame before capturing the next angle.`);
+            }
             if (disposed || token !== generation) return;
-            captures.push({ angle, blob, png, filename, requestedUtc });
+            captures.push({ angle, blob, png, filename, requestedUtc, frameId });
             message.textContent = captures.length === 3
                 ? "Triplet ready. Download it, then check your browser downloads."
                 : "Image retained in this tab. Choose any remaining capture angle; do not move the rail.";

@@ -93,6 +93,11 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(rows[4][5:8], ["trigger-01.pgm", "40.00", "40"])
         summary = dict(cap.tsv("summary.tsv"))
         self.assertEqual(summary["triggered_frames"], "2")
+        self.assertEqual(summary["triggered_frames_converted"], "2")
+        self.assertEqual(summary["short_frames"], "0")
+        self.assertEqual(summary["missing_frames"], "0")
+        self.assertEqual(summary["trailing_bytes"], "0")
+        self.assertEqual(summary["raw_complete"], "yes")
         self.assertEqual(summary["free_running_frames"], "3")
         self.assertEqual(summary["free_running_median_interval_ms"], "11.200")
         self.assertEqual(summary["first_triggered_after_ready_s"], "3.200")
@@ -105,10 +110,83 @@ class ReportTests(unittest.TestCase):
         cap.run()
         self.assertTrue((self.root / "trigger-01.pgm").exists())
         self.assertFalse((self.root / "trigger-02.pgm").exists())
-        notes = [v for k, v in cap.tsv("summary.tsv") if k == "note"]
+        rows = cap.tsv("summary.tsv")
+        summary = dict(r for r in rows if r[0] != "note")
+        self.assertEqual(summary["raw_complete"], "no")
+        self.assertEqual(summary["missing_frames"], "1")
+        self.assertEqual(summary["trailing_bytes"], "7")
+        self.assertEqual(summary["triggered_frames_converted"], "1")
+        notes = [v for k, v in rows if k == "note"]
         self.assertIn("the raw file holds 4 whole frames of 5 logged; "
                       "the missing ones are reported but not converted", notes)
         self.assertIn("7 trailing bytes of a partial frame are ignored", notes)
+
+    def test_short_frame_tracks_real_byte_offsets_and_marks_incomplete(self) -> None:
+        # Frame 1 (free-running) is short (16 bytes instead of SIZE=64), followed by full frames.
+        # Subsequent triggered frames MUST be read from their real cumulative byte offsets, not shifted.
+        log = self.root / "capture.log"
+        raw = self.root / "mira220.raw"
+        sizes = [SIZE, 16, SIZE, SIZE, SIZE]
+        log.write_text(
+            "\n".join(line(i, t, used=u) for i, (t, u) in enumerate(zip(Capture.times, sizes))) + "\n",
+            encoding="utf-8",
+        )
+        raw.write_bytes(
+            frame_bytes(10) + b"\xaa" * 16 + frame_bytes(30) + frame_bytes(40) + frame_bytes(50)
+        )
+        report(log, raw, self.root, Capture.ready, W, H, STRIDE, SIZE, "GREY")
+        self.assertEqual((self.root / "trigger-01.pgm").read_bytes(),
+                         f"P5\n{W} {H}\n255\n".encode() + bytes([40]) * (W * H))
+        self.assertEqual((self.root / "trigger-02.pgm").read_bytes(),
+                         f"P5\n{W} {H}\n255\n".encode() + bytes([50]) * (W * H))
+        summary = dict(r for r in [l.split("\t") for l in (self.root / "summary.tsv").read_text().splitlines()] if r[0] != "note")
+        self.assertEqual(summary["short_frames"], "1")
+        self.assertEqual(summary["frames_in_raw"], "4")
+        self.assertEqual(summary["raw_complete"], "no")
+
+    def test_short_triggered_frame_is_rejected_and_does_not_shift_next_trigger(self) -> None:
+        log = self.root / "capture.log"
+        raw = self.root / "mira220.raw"
+        sizes = [SIZE, SIZE, SIZE, 20, SIZE]
+        log.write_text(
+            "\n".join(line(i, t, used=u) for i, (t, u) in enumerate(zip(Capture.times, sizes))) + "\n",
+            encoding="utf-8",
+        )
+        raw.write_bytes(
+            frame_bytes(10) + frame_bytes(20) + frame_bytes(30) + b"\xbb" * 20 + frame_bytes(50)
+        )
+        report(log, raw, self.root, Capture.ready, W, H, STRIDE, SIZE, "GREY")
+        # Triggered frame index 3 (short) is rejected (no PGM); index 4 becomes trigger-01.pgm unshifted.
+        self.assertEqual((self.root / "trigger-01.pgm").read_bytes(),
+                         f"P5\n{W} {H}\n255\n".encode() + bytes([50]) * (W * H))
+        self.assertFalse((self.root / "trigger-02.pgm").exists())
+        frame_rows = [l.split("\t") for l in (self.root / "frames.tsv").read_text().splitlines()]
+        self.assertEqual(frame_rows[4][5], "")
+        self.assertEqual(frame_rows[5][5], "trigger-01.pgm")
+        summary = dict(r for r in [l.split("\t") for l in (self.root / "summary.tsv").read_text().splitlines()] if r[0] != "note")
+        self.assertEqual(summary["triggered_frames"], "2")
+        self.assertEqual(summary["triggered_frames_converted"], "1")
+        self.assertEqual(summary["short_frames"], "1")
+        self.assertEqual(summary["raw_complete"], "no")
+
+    def test_missing_sequence_or_empty_inputs_never_report_complete(self) -> None:
+        cap = Capture(self.root)
+        cap.log.write_text("\n".join(line(i if i < 3 else i + 1, t) for i, t in enumerate(cap.times)))
+        cap.run()
+        self.assertEqual(dict(cap.tsv("summary.tsv"))["raw_complete"], "no")
+        cap.log.write_text("")
+        cap.raw.unlink()
+        cap.run()
+        self.assertEqual(dict(cap.tsv("summary.tsv"))["raw_complete"], "no")
+
+    def test_rejects_corrupt_or_unparseable_dequeues_before_exporting_pixels(self) -> None:
+        cap = Capture(self.root)
+        for broken in (line(3, cap.times[3]) + " ERROR", "cap dqbuf: invalid metadata"):
+            with self.subTest(broken=broken):
+                cap.log.write_text("\n".join(broken if i == 3 else line(i, t) for i, t in enumerate(cap.times)))
+                with self.assertRaisesRegex(ConversionError, "Invalid dequeued frame"):
+                    cap.run()
+                self.assertFalse((self.root / "trigger-01.pgm").exists())
 
     def test_refuses_other_formats_and_layouts(self) -> None:
         cap = Capture(self.root)
