@@ -15,9 +15,18 @@
 #     when it gave up unmounting or remounting a filesystem read-only, and it
 #     syncs once more after them (systemd src/shutdown/shutdown.c; independent
 #     review 2026-10-19, F1).
-#   - So every filesystem on a block device -- a /dev/... source in
-#     /proc/self/mountinfo, apart from RAM-backed /dev/zram* -- must be
-#     read-only at the superblock, and the root must be listed.
+#   - So every writable filesystem is classified from /proc/self/mountinfo's
+#     major:minor device number and filesystem type (W1-9), NOT source-path
+#     spelling alone:
+#       * any superblock mounted read-only (`,ro,`) is safe;
+#       * zram identified by its kernel device number is safe;
+#       * any real block device (major != 0) still writable is UNSAFE regardless
+#         of whether its source is spelled /dev/*, UUID=..., etc.;
+#       * any anonymous device (major == 0) still writable is safe ONLY if its
+#         source is not /dev/* and its fstype is in the explicit volatile
+#         pseudo-fs allowlist (or an overlay whose upper and work directories
+#         can both be resolved to volatile storage). Any other writable
+#         mount (btrfs, fuseblk, nfs, cifs, unknown) fails closed.
 #   - Anything else leaves the line HIGH: a writable data mount, a failed
 #     remount, a mountinfo that cannot be read or does not parse. The board then
 #     waits for its 60 s timeout, and counts a PI_SHUTDOWN_TIMEOUT, not a clean
@@ -29,6 +38,27 @@
 MOUNTINFO=${PITRAC_TEST_MOUNTINFO:-/proc/self/mountinfo}
 PINCTRL=${PITRAC_TEST_PINCTRL:-/usr/bin/pinctrl}
 KMSG=${PITRAC_TEST_KMSG:-/dev/kmsg}
+
+SYS_DEV_BLOCK=${PITRAC_TEST_SYS_DEV_BLOCK:-/sys/dev/block}
+STAT=${PITRAC_TEST_STAT:-stat}
+
+# Overlayfs has an anonymous major even for a disk upper. The backing mount
+# may be hidden after pivot_root. No affirmative evidence => no power-cut ACK.
+overlay_in_ram() (
+    set -f; IFS=,; set -- $1; unset IFS
+    upper= work=
+    for opt do
+        case $opt in
+            upperdir=*) [ -z "$upper" ] || return 1; upper=${opt#upperdir=} ;;
+            workdir=*)  [ -z "$work" ] || return 1; work=${opt#workdir=} ;;
+        esac
+    done
+    for path in "$upper" "$work"; do
+        case $path in *\\*|*'/../'*|*/..|*'/./'*|*/.) return 1 ;; /*) ;; *) return 1 ;; esac
+        fs=$("$STAT" -f -c %T -- "$path" 2>/dev/null) || return 1
+        case $fs in tmpfs|ramfs) ;; *) return 1 ;; esac
+    done
+)
 
 # Succeeds when the storage is safe to lose power. Otherwise prints the first
 # reason it is not, and fails.
@@ -48,25 +78,72 @@ storage_safe() {
             echo "malformed mountinfo line: $line"
             return 1
         fi
+        majmin=$3
         mountpoint=$5
+        case $majmin in
+            *:*)
+                major=${majmin%%:*}
+                minor=${majmin#*:}
+                ;;
+            *)
+                echo "malformed major:minor '$majmin' in mountinfo line: $line"
+                return 1
+                ;;
+        esac
+        if [ -z "$major" ] || [ -z "$minor" ]; then
+            echo "malformed major:minor '$majmin' in mountinfo line: $line"
+            return 1
+        fi
+        case $major$minor in
+            *[!0-9]*)
+                echo "malformed major:minor '$majmin' in mountinfo line: $line"
+                return 1
+                ;;
+        esac
         shift 6
         while [ $# -gt 0 ] && [ "$1" != "-" ]; do shift; done
         if [ $# -ne 4 ]; then
             echo "malformed mountinfo line: $line"
             return 1
         fi
+        fstype=$2
         source=$3
         superopts=$4
         if [ "$mountpoint" = "/" ]; then root_seen=1; fi
-        case $source in
-            /dev/zram*) continue ;;      # RAM: nothing persists anyway
-            /dev/*) ;;                   # a disk: must be read-only
-            *) continue ;;               # proc, sysfs, tmpfs, overlay...: no disk of its own
-        esac
+        # Any superblock already read-only is safe to lose power.
         case ",$superopts," in
-            *,ro,*) ;;
+            *,ro,*) continue ;;
+        esac
+        # A device node may have aliases. Only the kernel identity for this
+        # major:minor can grant the zram exception, never the source spelling.
+        if [ "$major" -ne 0 ]; then
+            if grep -Eq '^DEVNAME=zram[0-9]+$' "$SYS_DEV_BLOCK/$majmin/uevent" 2>/dev/null; then
+                continue
+            fi
+            echo "$mountpoint ($fstype, $source, $majmin) is still writable"
+            return 1
+        fi
+        # major == 0: fail closed if source still names /dev/* (e.g. btrfs/fuseblk).
+        case $source in
+            /dev/*)
+                echo "$mountpoint ($fstype, $source, $majmin) is still writable"
+                return 1
+                ;;
+        esac
+        # Explicit volatile pseudo-fs allowlist; overlay itself is not volatile.
+        case $fstype in
+            proc|sysfs|devtmpfs|tmpfs|devpts|cgroup|cgroup2|securityfs|debugfs|\
+            tracefs|configfs|fusectl|mqueue|hugetlbfs|ramfs|autofs|binfmt_misc|\
+            bpf|nsfs|rpc_pipefs|selinuxfs)
+                continue
+                ;;
+            overlay)
+                overlay_in_ram "$superopts" && continue
+                echo "$mountpoint: writable overlay backing is not verified RAM"
+                return 1
+                ;;
             *)
-                echo "$mountpoint ($source) is still writable"
+                echo "$mountpoint ($fstype, $source, $majmin) is an unresolved writable mount"
                 return 1
                 ;;
         esac

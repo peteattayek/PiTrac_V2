@@ -72,14 +72,14 @@ def read_capture(port, baud, mask, samples, rate, timeout=60.0):
         return read_capture_on(ser, mask, samples, rate, timeout)
 
 
-def read_capture_on(ser, mask, samples, rate, timeout=60.0):
+def read_capture_on(ser, mask, samples, rate, timeout=60.0, on_header=None):
     """One capture on an ALREADY-OPEN port.
 
     Roll mode must not reopen the port per block: the open plus the 0.3 s
     settle above costs more dead time than the capture itself, and every
     reopen resets the board's CDC endpoint.
     """
-    return read_block_on(ser, Request.plain(mask, samples, rate), timeout)
+    return read_block_on(ser, Request.plain(mask, samples, rate), timeout, on_header=on_header)
 
 
 class CaptureRejected(Exception):
@@ -230,7 +230,7 @@ def _fmt_timeout(timeout):
     return ("%.0f s" % timeout) if (timeout >= 1.0 and abs(timeout - round(timeout)) < 1e-6) else ("%g s" % timeout)
 
 
-def read_block_on(ser, req, timeout=60.0):
+def read_block_on(ser, req, timeout=60.0, on_header=None):
     """Send one Request and return its `# capture` ... `# end` CSV block as
     (header, columns, rows): ONLY a whole record OF THIS REQUEST, or CaptureRejected.
 
@@ -280,9 +280,9 @@ def read_block_on(ser, req, timeout=60.0):
     ours = False          # this command's echo has gone by: what follows is its output
     others = 0            # records of other commands passed over
     piece = b""           # a line not yet ended
-    deadline = time.time() + timeout
+    deadline = time.monotonic() + timeout
 
-    while time.time() < deadline:
+    while time.monotonic() < deadline:
         raw = ser.readline()
         if not raw:
             continue
@@ -318,6 +318,8 @@ def read_block_on(ser, req, timeout=60.0):
                                           f"command: {line}")
                 header = _checked_header(line, req)
                 want = req.n
+                if on_header is not None:
+                    on_header(time.monotonic())
                 continue
             if line.startswith("ERR") or line.startswith("usage:"):
                 sys.exit(f"board said: {line}")
@@ -431,7 +433,7 @@ def roll(args, mask):
         sys.exit("--roll supports a single channel; use --channel N")
 
     blocks = collections.deque()      # (t0, dt, [codes])
-    t_start = time.time()
+    t_start = time.monotonic()
     n_block = 0
     busy = 0.0
     saved = 0
@@ -456,10 +458,10 @@ def roll(args, mask):
         if ev.key == " ":
             state["paused"] = not state["paused"]
             if state["paused"]:
-                state["since"] = time.time()
+                state["since"] = time.monotonic()
                 print("  -- PAUSED. Zoom/pan with the toolbar; space to resume.")
             else:
-                state["paused_total"] += time.time() - state["since"]
+                state["paused_total"] += time.monotonic() - state["since"]
                 ax.set_autoscaley_on(True)
                 print("  -- resumed.")
         elif ev.key in ("s", "S"):
@@ -492,14 +494,17 @@ def roll(args, mask):
                     plt.pause(0.05)     # keep the UI alive; send nothing
                     continue
 
-                t0 = time.time()
+                t0 = time.monotonic()
+                hdr_t = [None]
                 try:
                     hdr, cols, rows = read_capture_on(ser, mask, args.samples,
-                                                      args.rate, timeout=30.0)
+                                                      args.rate, timeout=30.0,
+                                                      on_header=lambda t: hdr_t.__setitem__(0, t))
                 except CaptureRejected as e:
                     print(f"  (block rejected: {e})")
                     continue
-                t1 = time.time()
+                t1 = time.monotonic()
+                t_hdr = hdr_t[0] if hdr_t[0] is not None else t1
 
                 n_block += 1
                 rate = int(hdr.get("rate", args.rate))
@@ -508,11 +513,12 @@ def roll(args, mask):
                 cap_s = len(vals) * dt
                 busy += cap_s
 
-                # The block was being SAMPLED for cap_s ending at t1, so place
-                # it on the timeline accordingly rather than at t0 -- the dump
-                # happened after the samples, not during them.
-                blocks.append((t1 - t_start - cap_s, dt, vals))
-                cutoff = (time.time() - t_start) - args.window
+                # W1-16: Anchor the sampled window at `# capture` header arrival
+                # (immediately after DMA sampling completed, before the slow CDC
+                # text dump), clamped >= t0, using monotonic time throughout.
+                block_start = max(t0, t_hdr - cap_s) - t_start
+                blocks.append((block_start, dt, vals))
+                cutoff = (time.monotonic() - t_start) - args.window
                 while blocks and blocks[0][0] + len(blocks[0][2]) * blocks[0][1] < cutoff:
                     blocks.popleft()
 
@@ -547,7 +553,7 @@ def roll(args, mask):
                 # spacebar it has already rolled off the window.
                 if args.pause_on_event and dev >= args.event and not state["paused"]:
                     state["paused"] = True
-                    state["since"] = time.time()
+                    state["since"] = time.monotonic()
                     print(f"  -- PAUSED on event (block {n_block}). "
                           "Zoom with the toolbar; space to resume.")
 
@@ -559,7 +565,7 @@ def roll(args, mask):
                     xs.append(float("nan"))       # break, not a join
                     ys.append(float("nan"))
                 line.set_data(xs, ys)
-                now = time.time() - t_start
+                now = time.monotonic() - t_start
                 ax.set_xlim(max(0.0, now - args.window), max(args.window, now))
                 ax.relim()
                 ax.autoscale_view(scalex=False)

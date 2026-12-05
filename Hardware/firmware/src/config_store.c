@@ -149,9 +149,16 @@ void cfg_init(void) {
     if (s_last_slot >= 0) set_source(s_last_slot, s_cfg.telemetry_only != 0u);
 
     // Push the values that other modules own back into them.
-    if (s_cfg.adc5v_scale > 0.5f && s_cfg.adc5v_scale < 2.0f)
-        adc_set_5vin_scale(s_cfg.adc5v_scale);
-    if (s_cfg.detect_coalesce_us) detect_set_coalesce_us(s_cfg.detect_coalesce_us);
+    // W1-2: Reject out-of-envelope adc5v_scale on flash restore so a corrupt or
+    // excessive saved trim can never bypass the USB-only +5V refusal.
+    if (adc_5vin_scale_valid(s_cfg.adc5v_scale)) {
+        (void)adc_set_5vin_scale(s_cfg.adc5v_scale);
+    } else {
+        s_cfg.adc5v_scale = adc_default_5vin_scale();
+        (void)adc_set_5vin_scale(s_cfg.adc5v_scale);
+    }
+    // W1-13: Restore detect_coalesce_us unconditionally (including explicit 0).
+    detect_set_coalesce_us(s_cfg.detect_coalesce_us);
     if (s_cfg.path_mm > 0.0f)     detect_set_path_mm(s_cfg.path_mm);
 }
 
@@ -310,9 +317,27 @@ void cfg_telemetry_service(void) {
     if (cfg_save_blocked_reason()) return;
 
     // The last SAVED record, not s_cfg: RAM changes stay unsaved until `cfg save`.
+    // W1-13: Validate the on-flash CRC before copying; if s_last_slot was
+    // corrupted since boot, fall back to the other valid slot and write into
+    // the corrupted slot so the sole valid slot is never overwritten.
     pitrac_cfg_t rec;
     if (s_last_slot >= 0) {
-        rec = *slot_ptr(s_last_slot);
+        const pitrac_cfg_t *cur = slot_ptr(s_last_slot);
+        if (slot_valid(cur)) {
+            rec = *cur;
+        } else {
+            const int other = s_last_slot ? 0 : 1;
+            const pitrac_cfg_t *alt = slot_ptr(other);
+            if (slot_valid(alt)) {
+                rec = *alt;
+                s_last_slot = other;   // write_record() targets (1 - other), keeping `other` intact
+            } else {
+                s_tele_failures++;
+                s_tele_retry = true;
+                s_tele_failed_ms = now;
+                return;
+            }
+        }
     } else {
         cfg_defaults(&rec);
         rec.telemetry_only = 1u;

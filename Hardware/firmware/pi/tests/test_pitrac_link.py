@@ -662,13 +662,55 @@ class Images(Base):
 
     def test_uf2(self):
         data = make_image(5000)
-        self.assertEqual(pl.uf2_to_bin(make_uf2(data))[:len(data)], data)
+        good = make_uf2(data)
+        self.assertEqual(pl.uf2_to_bin(good)[:len(data)], data)
         with self.assertRaises(ValueError):
             pl.uf2_to_bin(make_uf2(data, skip=3))            # a hole
         with self.assertRaises(ValueError):
             pl.uf2_to_bin(make_uf2(data, family=0x12345678))  # nothing for us
         with self.assertRaises(ValueError):
             pl.uf2_to_bin(bytes(1024))
+        # W1-8: Strict UF2 validation -- empty, partial trailing bytes, truncated final block,
+        # payload_size > 476, inconsistent num_blocks, duplicate block_no, duplicate address.
+        with self.assertRaises(ValueError):
+            pl.uf2_to_bin(b'')
+        with self.assertRaises(ValueError):
+            pl.uf2_to_bin(good + b'\x00' * 17)               # partial trailing bytes
+        with self.assertRaises(ValueError):
+            pl.uf2_to_bin(good[:-512])                       # truncated final block
+        # Oversized payload (> 476 bytes)
+        bad_sz = bytearray(good)
+        struct.pack_into('<I', bad_sz, 16, 477)
+        with self.assertRaises(ValueError):
+            pl.uf2_to_bin(bytes(bad_sz))
+        # Duplicate target address with distinct block_no and consistent num_blocks
+        n_blk = 2
+        b0 = (struct.pack('<8I', pl.UF2_MAGIC0, pl.UF2_MAGIC1, 0x2000, pl.XIP_BASE,
+                          256, 0, n_blk, pl.FAMILY_RP2350_ARM_S)
+              + b'\x11' * 256 + bytes(476 - 256) + struct.pack('<I', pl.UF2_MAGIC_END))
+        b1_dup_addr = (struct.pack('<8I', pl.UF2_MAGIC0, pl.UF2_MAGIC1, 0x2000, pl.XIP_BASE,
+                                   256, 1, n_blk, pl.FAMILY_RP2350_ARM_S)
+                       + b'\x22' * 256 + bytes(476 - 256) + struct.pack('<I', pl.UF2_MAGIC_END))
+        with self.assertRaises(ValueError):
+            pl.uf2_to_bin(b0 + b1_dup_addr)
+        # Verify truncated UF2 is rejected by main(['update', ...]) before touching the port!
+        with tempfile.TemporaryDirectory() as td:
+            bad_uf2 = os.path.join(td, 'trunc.uf2')
+            with open(bad_uf2, 'wb') as f:
+                f.write(good[:-512])
+            opened = []
+            real_port = pl.SerialPort
+            pl.SerialPort = lambda path: opened.append(path) or (_ for _ in ()).throw(AssertionError('touched port'))
+            try:
+                out, err = Stream(), Stream()
+                reset_tool()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = pl.main(['update', bad_uf2])
+                self.assertEqual(rc, 2)
+                self.assertEqual(opened, [])
+                self.assertIn('truncated', err.getvalue().lower())
+            finally:
+                pl.SerialPort = real_port
 
 
 class Requests(Base):
@@ -854,7 +896,7 @@ class Cli(Base):
         self.assertEqual(rc, pl.RC_UNKNOWN)
         self.assertIn('UNKNOWN for ticket 5eed0001:1', err)
         self.assertIn('restarted', err)
-        # V116-N2: the restart took the board's record; asking cannot tell, its USB log can.
+        # V116-N2: the restart took the board's record; asking cannot tell, a USB echo is only supporting evidence.
         self.assertIn('No query can recover it', err)
         self.assertIn('[pi] <command>', err)
         self.assertNotIn('pitrac-link cli-cancel', err)
@@ -958,6 +1000,7 @@ class Cli(Base):
         self.assertEqual(rc, pl.RC_INCOMPLETE)
         self.assertEqual(out, self.STAT[1])
         self.assertIn('INCOMPLETE OUTPUT', err)
+        self.assertIn('a USB log may also be incomplete', err)
         self.assertIn('%d of the %d bytes' % (len(self.STAT[1]), len(''.join(self.STAT))), err)
 
     def test_v113_f5_all_output_lost(self):
@@ -1508,13 +1551,91 @@ class Cli(Base):
         self.assertEqual(rc, pl.RC_OK)
 
     def test_older_boards(self):
-        for proto in (1, 2):
-            link, _ = self.setup(proto=proto)
+        # W1-16: Protocol 1, 2, AND 3 (unshipped pre-session CLI) must all be
+        # refused by Link.cli() before sending CLI_BEGIN/CLI.
+        for proto in (1, 2, 3):
+            link, board = self.setup(proto=proto)
             with self.assertRaises(pl.LinkError) as e:
                 link.cli('stat')
             self.assertIn('image 1.23 on', str(e.exception))
+            self.assertEqual(self.sent(board, pl.CLI_BEGIN), [])
+            self.assertEqual(self.sent(board, pl.CLI), [])
             with self.assertRaises(pl.LinkError):
                 pl.cmd_shell(link, None, read=lambda p, stop: 'exit')
+
+    def test_cli_rechecks_protocol_after_board_change(self):
+        link, board = self.setup(proto=4)
+        link.ping()
+        board.rollback()
+        with self.assertRaises(pl.LinkError):
+            link.cli('stat')
+        self.assertEqual(self.sent(board, pl.CLI_BEGIN), [])
+        self.assertEqual(self.sent(board, pl.CLI), [])
+        board.proto = 4
+        self.assertEqual(link.cli('stat').outcome, 'done')
+
+    def test_cli_refuses_failed_or_short_ping(self):
+        for reply in (b'\x00', struct.pack('<BBI', 1, 4, 0)):
+            link, board = self.setup()
+            request = link.request
+            link.request = lambda typ, *a, **kw: reply if typ == pl.PING else request(typ, *a, **kw)
+            with self.assertRaises(pl.LinkError):
+                link.cli('stat')
+            self.assertEqual(self.sent(board, pl.CLI_BEGIN), [])
+
+    def test_w1_7_busy_link_status(self):
+        # W1-7: Non-emergency CLI refused with E_LINK_BUSY (0xF8) must return
+        # non-zero exit code on first response, retry, and CLI_ABORT query.
+        link, board = self.setup()
+        real_run = board.run
+
+        def busy_run(seq, ticket, line):
+            slot = board.book[ticket % BOOK]
+            slot['result'] = board.result(pl.E_LINK_BUSY, 0, ticket)
+            return board.answer(type('F', (), {'type': pl.CLI, 'seq': seq})(), slot['result'])
+
+        board.run = busy_run
+        # First response
+        r1 = link.cli('stat')
+        self.assertEqual((r1.outcome, r1.status), ('not run', pl.E_LINK_BUSY))
+        rc1, text1 = pl.cli_verdict(r1)
+        self.assertEqual(rc1, pl.RC_NOT_RUN)
+        self.assertIn('BUSY', text1)
+        # Retry (F_REPEAT + E_LINK_BUSY) via cli_cancel / CLI_ABORT query
+        r_cancel = link.cli_cancel(r1.session, r1.ticket)
+        self.assertEqual((r_cancel.outcome, r_cancel.status), ('not run', pl.E_LINK_BUSY))
+        self.assertTrue(r_cancel.flags & pl.F_REPEAT)
+        rc_c, text_c, _ = pl.cancel_answer(r_cancel)
+        self.assertEqual(rc_c, pl.RC_NOT_RUN)
+        self.assertIn('BUSY', text_c)
+        # Retry of the exact same ticket (simulated drop of first answer)
+        board.drop.add((pl.CLI, 2))
+        r2 = link.cli('stat')
+        self.assertEqual((r2.outcome, r2.status), ('not run', pl.E_LINK_BUSY))
+        self.assertTrue(r2.flags & pl.F_REPEAT)
+        self.assertEqual(pl.cli_verdict(r2)[0], pl.RC_NOT_RUN)
+        board.run = real_run
+
+    def test_w1_16_shell_stop_baseline(self):
+        # W1-16: A Ctrl-C arriving between read() returning and cli_outcome()
+        # starting must NOT be swallowed by a fresh Stop() baseline.
+        link, board = self.setup()
+        pl.quiet_ctrl_c()
+        called = []
+
+        def fake_read(prompt, stop):
+            if not called:
+                called.append(True)
+                # Simulate Ctrl-C landing right after line was read, before cli_outcome
+                pl._CtrlC.count += 1
+                return 'stat'
+            return 'exit'
+
+        errs = []
+        rc = pl.cmd_shell(link, None, read=fake_read, write=lambda s: None, err=errs.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(board.cli_runs, [])
+        self.assertTrue(any('nothing ran' in e for e in errs), errs)
 
     def test_update_still_works_on_older_boards(self):
         for proto in (1, 2):
@@ -2322,6 +2443,7 @@ class Writer(Base):
         said = []
         output.report(said.append)
         self.assertIn('505 characters of the command\'s output went nowhere', said[0])
+        self.assertIn('a USB log may also be incomplete', said[0])
 
 
 class Sweep(Base):
@@ -2345,17 +2467,19 @@ class Sweep(Base):
       that holds an earlier update, verified or armed, too."""
 
     STAT = Cli.STAT
-    IMAGE = os.path.join(HERE, '_test_image_sweep.bin')
     STOPS = (pl.CLI_ABORT, pl.UPD_ABORT)
 
     @classmethod
     def setUpClass(cls):
+        cls._tmpdir = tempfile.mkdtemp(prefix='pitrac-link-sweep-')
+        cls.IMAGE = os.path.join(cls._tmpdir, '_test_image_sweep.bin')
         with open(cls.IMAGE, 'wb') as f:
             f.write(make_image(600, minor=20))
 
     @classmethod
     def tearDownClass(cls):
-        os.remove(cls.IMAGE)
+        if getattr(cls, '_tmpdir', None):
+            shutil.rmtree(cls._tmpdir, ignore_errors=True)
 
     def board(self, ran_stat=True, prep=None):
         clock = Clock()
@@ -2578,7 +2702,7 @@ class Sweep(Base):
             def same(rc, out, err, board, where, want=want):
                 self.assertEqual(rc, want, where)
                 self.assertEqual([f for (f, _, _) in board.frames_seen          # the setup's
-                                  if f not in (pl.CLI_BEGIN, pl.CLI)], [], where)    # stat only
+                                  if f not in (pl.PING, pl.CLI_BEGIN, pl.CLI)], [], where)    # stat only
             self.sweep(argv, same, {want}, ns=(1,), port=port)
 
 
@@ -2800,7 +2924,7 @@ class V120(Base):
         self.assertIn('stopped before the command was sent', err)
         clock.t += 1.0
         board.read(0.0)
-        self.assertEqual((self.types(board), board.cli_runs), ([pl.CLI_BEGIN], []))
+        self.assertEqual((self.types(board), board.cli_runs), ([pl.PING, pl.CLI_BEGIN], []))
         # No Ctrl-C: none of the line in WRITE_TIMEOUT_S is a link error, 1, nothing ran.
         board, clock = self.board()
         self.after(board, pl.CLI_BEGIN, lambda b: b.stall())
@@ -3299,16 +3423,15 @@ class V121Process(Base):
     ACCEPTED = ('accepted : the board accepted APPLY. When the Pi is back, check:\n'
                 '           pitrac-link upd-status\n')
     DROP = 'what the board had of this image was dropped'
-    CLI_BEGIN = pl.encode(pl.CLI_BEGIN, 1)
-    STAT = pl.encode(pl.CLI, 2, IDENT + b'stat')
-    STOP = pl.encode(pl.CLI_ABORT, 3, IDENT)
     PING = pl.encode(pl.PING, 1)
+    CLI_BEGIN = pl.encode(pl.CLI_BEGIN, 2)
+    STAT = pl.encode(pl.CLI, 3, IDENT + b'stat')
+    STOP = pl.encode(pl.CLI_ABORT, 4, IDENT)
 
     def setUp(self):
         super().setUp()
-        self.dir = Path(HERE) / ('_v121_' + uuid4().hex)
-        self.dir.mkdir()
-        self.addCleanup(shutil.rmtree, self.dir)
+        self.dir = Path(tempfile.mkdtemp(prefix='pitrac-link-v121-'))
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.data = make_image(300, minor=22)
         (self.dir / 'image.bin').write_bytes(self.data)
         self.query = [self.PING, pl.encode(pl.INFO, 2), pl.encode(pl.UPD_STATUS, 3)]
@@ -3393,14 +3516,14 @@ class V121Process(Base):
         return board['attempts']
 
     def test_v122_f1_signal_and_retry_failure_together(self):
-        cmd = pl.encode(pl.CLI, 2, self.IDENT + b'long')
+        cmd = pl.encode(pl.CLI, 3, self.IDENT + b'long')
         for n, ending, room in [(0, 'eio', 'open'), (1, 'partial-eio', 'open'),
                                 (1, 'wake', 'open'), (2, 'wake', 'open'),
                                 (1, 'eio', 'open'), (2, 'eio', 'open'),
                                 (1, 'eio', 'blocked'), (2, 'eio', 'blocked')]:
             with self.subTest(n=n, ending=ending, room=room):
                 taken = 2 if ending == 'partial-eio' else 0
-                wire = [self.CLI_BEGIN, cmd, (cmd, taken)]
+                wire = [self.PING, self.CLI_BEGIN, cmd, (cmd, taken)]
                 abort = n > 0 and taken == 0
                 stopped = abort and n == 1 and room == 'open'
                 if abort:
@@ -3434,7 +3557,7 @@ class V121Process(Base):
                     attempts = self.check_process(
                         'retry:%d:%s' % (n, room), ['cli', 'stat'], 6 if cancelled else 5,
                         '(cancelled before it ran: nothing ran)\n' if cancelled else self.unknown_cli(why),
-                        [self.CLI_BEGIN, self.STAT, (self.STAT, 0),
+                        [self.PING, self.CLI_BEGIN, self.STAT, (self.STAT, 0),
                          self.STOP if delivered else (self.STOP, 0)],
                         ticket='cancelled' if delivered else 'issued', signals=[[pl.CLI, '', []]] * n)
                     retry, abort = attempts[-2:]
@@ -3455,7 +3578,7 @@ class V121Process(Base):
                                     if n else ': none of the command line went out, so nothing ran')
                             self.check_process(case, ['cli', 'stat'], 5 if n else 1,
                                                self.unknown_cli(why) if n else 'pitrac-link: ' + why + '\n',
-                                               [self.CLI_BEGIN, (frame, n)], ticket='issued')
+                                               [self.PING, self.CLI_BEGIN, (frame, n)], ticket='issued')
                         else:
                             wire = (self.query if typ == pl.UPD_BEGIN else self.staged) + [(frame, n)]
                             err = 'pitrac-link: ' + why
@@ -3610,6 +3733,7 @@ class InStepWithTheFirmware(Base):
                             ('SHOT_F_FALLBACK', pl.SHOT_F_FALLBACK), ('SHOT_F_LIVE', pl.SHOT_F_LIVE),
                             ('SHOT_F_LATE', pl.SHOT_F_LATE),
                             ('SHOT_PEAK_UNWATCHED', pl.SHOT_PEAK_UNWATCHED),
+                            ('E_BUSY', pl.E_LINK_BUSY),
                             ('E_MISMATCH', pl.E_LINK_MISMATCH), ('E_STALE', pl.E_LINK_STALE),
                             ('E_SESSION', pl.E_LINK_SESSION), ('E_PI_RULE', pl.E_LINK_PI_RULE),
                             ('E_LENGTH', pl.E_LINK_LENGTH), ('E_UNKNOWN', pl.E_LINK_UNKNOWN)):

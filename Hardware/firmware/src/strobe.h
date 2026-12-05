@@ -69,6 +69,7 @@ typedef enum {
     STROBE_RUN_NO_GATE,        // the state machine was not holding at the gate after the
                                // enable -- NOT fired
     STROBE_RUN_OPEN_LOAD,      // complete live burst (IRQ0), rejected on its current measurement
+    STROBE_RUN_READBACK_LOST,  // live: fired (or possibly fired), but ADC0 readback was unusable
 } strobe_run_t;
 
 // What a camera-gated burst's engine showed when it was stopped (H7-F2,
@@ -252,7 +253,7 @@ typedef enum {
     STROBE_LIVE_EXIT_READBACK,     // no usable ADC0 record
     STROBE_LIVE_EXIT_RUN,          // timeout or abort mid-firing
     STROBE_LIVE_EXIT_SHAPE,        // NOISY or SHAPE: not one clean pulse per pulse fired
-    STROBE_LIVE_EXIT_OPEN_LOAD,    // zero current detected at >= 30 % gate (open load / J3 off)
+    STROBE_LIVE_EXIT_OPEN_LOAD,    // no matched current at >= 30 % gate or before an unwatched tail
 } strobe_live_exit_t;
 
 const char *strobe_live_exit_text(strobe_live_exit_t e);
@@ -310,13 +311,17 @@ typedef struct {
     uint32_t           cov_cps;        // cycles per sample (300 at 150 MHz)
     bool               cov_snapshots;  // both taken, same ring generation
     bool               covered;        // ...and strobe_live_coverage_ok()
+    bool               load_matched;   // W1-3: >= 1 detected current run overlapped a scheduled pulse
+    uint32_t           unmatched_runs; // W1-3: detected runs strictly inside dark intervals
     strobe_live_meas_t meas;
 } strobe_live_shot_t;
 
 const strobe_live_shot_t *strobe_live_last(void);
 
 // The ADC0 record of the most recent live firing, oldest first, 2 us apart.
-size_t strobe_live_wave(const uint16_t **samples);
+size_t   strobe_live_wave(const uint16_t **samples);
+// W1-12: Monotonic generation bumped whenever s_wave is cleared or rewritten.
+uint32_t strobe_live_wave_gen(void);
 
 // --- `strobe cal [A]` --------------------------------------------------------
 typedef struct {

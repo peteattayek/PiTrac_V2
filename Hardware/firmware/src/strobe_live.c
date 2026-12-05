@@ -471,7 +471,28 @@ bool strobe_live_watch_plan(const uint32_t *t_rise_us,
     return true;
 }
 
-void strobe_live_assign_pulse_peaks(const strobe_live_meas_t *m,
+// A measured run may bridge up to MEAS_MERGE_GAP below-floor samples.
+// A timestamp inside its span is not proof: inspect actual ADC codes in
+// the half-open intersection. No more than MEAS_MERGE_GAP+1 reads per hit.
+static bool run_has_sample_in_window(const strobe_pulse_meas_t *p, const uint16_t *wave,
+                                     const strobe_live_meas_t *m, int64_t start, int64_t end) {
+    if (!wave || !p->samples || end <= start) return false;
+    const int64_t step = STROBE_LIVE_SAMPLE_US;
+    const int64_t first = p->start_us;
+    const int64_t last = first + (p->samples - 1u) * step;
+    int64_t t = first;
+    if (t < start) {
+        if (start > last) return false;
+        t += ((start - first + step - 1) / step) * step;
+    }
+    for (unsigned n = 0u; n <= MEAS_MERGE_GAP && t <= last && t < end; ++n, t += step) {
+        const size_t i = (size_t)(t / step);
+        if (i < m->n_samples && code_at(wave, i) > m->threshold_code) return true;
+    }
+    return false;
+}
+
+void strobe_live_assign_pulse_peaks(const strobe_live_meas_t *m, const uint16_t *wave,
                                     const uint32_t *t_rise_us,
                                     const uint32_t *width_us,
                                     uint32_t n_watched,
@@ -485,10 +506,6 @@ void strobe_live_assign_pulse_peaks(const strobe_live_meas_t *m,
     if (total_count > STROBE_BURST_MAX_PULSES) total_count = STROBE_BURST_MAX_PULSES;
     if (n_watched > total_count) n_watched = total_count;
 
-    // Matching tolerance: 30 us (< STROBE_MIN_GAP_US / 2 = 75 us), so a run
-    // cannot falsely match an adjacent pulse slot.
-    const int64_t k_match_tol_us = 30;
-
     if (m) {
         const uint32_t stored = m->n_pulses < STROBE_BURST_MAX_PULSES
                               ? m->n_pulses : (uint32_t)STROBE_BURST_MAX_PULSES;
@@ -497,9 +514,7 @@ void strobe_live_assign_pulse_peaks(const strobe_live_meas_t *m,
             const int64_t sched_end   = sched_start + (int64_t)width_us[i];
             float best_peak = 0.0f;
             for (uint32_t r = 0u; r < stored; r++) {
-                const int64_t rs = (int64_t)m->pulse[r].start_us;
-                const int64_t re = rs + (int64_t)m->pulse[r].width_us;
-                if (re >= sched_start - k_match_tol_us && rs <= sched_end + k_match_tol_us) {
+                if (run_has_sample_in_window(&m->pulse[r], wave, m, sched_start, sched_end)) {
                     if (m->pulse[r].peak_a > best_peak) best_peak = m->pulse[r].peak_a;
                 }
             }
@@ -511,6 +526,78 @@ void strobe_live_assign_pulse_peaks(const strobe_live_meas_t *m,
         for (uint32_t i = n_watched; i < total_count; i++) {
             out_ma[i] = (uint16_t)STROBE_PEAK_MA_UNWATCHED;
         }
+    }
+}
+
+void strobe_live_match_schedule(const strobe_live_meas_t *m, const uint16_t *wave,
+                                const uint32_t *t_rise_us,
+                                const uint32_t *width_us,
+                                uint32_t n_watched,
+                                int64_t ref_offset_in_wave_us,
+                                int64_t edge_offset_us,
+                                strobe_schedule_match_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!m || !t_rise_us || !width_us) return;
+    if (n_watched > STROBE_BURST_MAX_PULSES) n_watched = STROBE_BURST_MAX_PULSES;
+
+    const uint32_t stored = m->n_pulses < STROBE_BURST_MAX_PULSES
+                          ? m->n_pulses : (uint32_t)STROBE_BURST_MAX_PULSES;
+    uint16_t slot_hit = 0u;
+    uint16_t run_hit  = 0u;
+
+    for (uint32_t i = 0u; i < n_watched; i++) {
+        const int64_t sched_start = ref_offset_in_wave_us + (int64_t)t_rise_us[i] + edge_offset_us;
+        const int64_t sched_end   = sched_start + (int64_t)width_us[i];
+        for (uint32_t r = 0u; r < stored; r++) {
+            if (run_has_sample_in_window(&m->pulse[r], wave, m, sched_start, sched_end)) {
+                slot_hit |= (uint16_t)(1u << i);
+                run_hit  |= (uint16_t)(1u << r);
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < n_watched; i++) {
+        if (slot_hit & (uint16_t)(1u << i)) out->matched_pulses++;
+    }
+    for (uint32_t r = 0u; r < stored; r++) {
+        if (!(run_hit & (uint16_t)(1u << r))) out->unmatched_runs++;
+    }
+}
+
+void strobe_live_match_uniform(const strobe_live_meas_t *m, const uint16_t *wave,
+                               uint32_t width_us,
+                               uint32_t gap_us,
+                               uint32_t count,
+                               int64_t en_offset_in_wave_us,
+                               strobe_schedule_match_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!m || count == 0u) return;
+    if (count > STROBE_BURST_MAX_PULSES) count = STROBE_BURST_MAX_PULSES;
+
+    const uint32_t w_eff = (width_us <= (uint32_t)STROBE_HW_LIMIT_US)
+                         ? width_us : (uint32_t)STROBE_HW_LIMIT_US;
+    const int64_t  period_us = (int64_t)width_us + (int64_t)gap_us;
+    const uint32_t stored = m->n_pulses < STROBE_BURST_MAX_PULSES
+                          ? m->n_pulses : (uint32_t)STROBE_BURST_MAX_PULSES;
+    uint16_t slot_hit = 0u;
+    uint16_t run_hit  = 0u;
+
+    for (uint32_t i = 0u; i < count; i++) {
+        const int64_t sched_start = en_offset_in_wave_us + (int64_t)i * period_us + 3;
+        const int64_t sched_end   = sched_start + (int64_t)w_eff;
+        for (uint32_t r = 0u; r < stored; r++) {
+            if (run_has_sample_in_window(&m->pulse[r], wave, m, sched_start, sched_end)) {
+                slot_hit |= (uint16_t)(1u << i);
+                run_hit  |= (uint16_t)(1u << r);
+            }
+        }
+    }
+    for (uint32_t i = 0u; i < count; i++) {
+        if (slot_hit & (uint16_t)(1u << i)) out->matched_pulses++;
+    }
+    for (uint32_t r = 0u; r < stored; r++) {
+        if (!(run_hit & (uint16_t)(1u << r))) out->unmatched_runs++;
     }
 }
 

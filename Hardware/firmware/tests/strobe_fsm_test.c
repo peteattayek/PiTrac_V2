@@ -280,6 +280,9 @@ void panel_onboard_update(void) { }
 void panel_update(void) { }
 void safe_state_pi_shutdown_line(pi_line_t mode) { (void)mode; }
 void safe_state_pi_uart_lines(bool on) { (void)on; }
+bool adc_5vin_latch_ok(float v) { return v >= V5_MIN_FOR_LATCH; } // voltage-only port mock
+bool adc_5vin_sustained_ok(float v) { return v >= V5_MIN_SUSTAINED; } // voltage-only port mock
+bool adc_5vin_sustained_recover_ok(float v) { return v >= V5_MIN_SUSTAINED; } // voltage-only port mock
 adc_5vin_status_t adc_5vin_read(float *v) { *v = 5.20f; return ADC_5VIN_FRESH; }
 static adc_mode_t g_adc_mode;
 adc_mode_t adc_engine_mode(void) { return g_adc_mode; }
@@ -1004,7 +1007,8 @@ static bool pi_off_orderly_only(void) {
     CHECK(!run_pi("off"));                                      // already under way
     CHECK(has(g_out, "A shutdown is already under way"));
     g_pin[PIN_RPI5_ON].in = false;                              // the Pi halts
-    step(PI_SHUTDOWN_MIN_HOLDOFF_MS);
+    step(1);
+    step(PI_SHUTDOWN_MIN_HOLDOFF_MS - 1);
     step(1);
     CHECK(power_fsm_state() == PS_STANDBY);
     CHECK(telemetry_get(TELE_PI_POWER_CUT) == cuts);            // orderly: no cut

@@ -169,6 +169,8 @@ enum {
                                        // ticket never will
 
 // Link-level statuses, clear of every fwu_err_t.
+#define LINK_E_BUSY          0xF8u     // CLI: refused without running because a shot is in flight
+                                       // (shot_busy()); retry once the shot finishes
 #define LINK_E_MISMATCH      0xF9u     // CLI: this ticket already carried a line of another
                                        // length or CRC-16 (a client's mistake, caught as far
                                        // as those two tell lines apart); nothing ran now

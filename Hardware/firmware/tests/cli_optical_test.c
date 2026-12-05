@@ -71,7 +71,16 @@ static size_t g_out_n;
 
 static void out_clear(void) { g_out_n = 0u; g_out[0] = '\0'; }
 
+static unsigned blocking_after_arm;
+static unsigned arm_ack_count;
+void pi_link_arm_ack(const char *msg, bool live) {
+    (void)live;
+    arm_ack_count++;
+    snprintf(g_out, sizeof g_out, "%s", msg);
+    g_out_n = strlen(g_out);
+}
 static int cli_cap_printf(const char *fmt, ...) {
+    if (shot_state() != SHOT_IDLE) blocking_after_arm++;
     va_list ap;
     va_start(ap, fmt);
     int n = 0;
@@ -99,7 +108,7 @@ uint32_t to_ms_since_boot(absolute_time_t t) { return (uint32_t)(t / 1000u); }
 void sleep_ms(uint32_t ms) { g_now_us += (uint64_t)ms * 1000u; }
 void sleep_us(uint64_t us) { g_now_us += us; }
 void busy_wait_us(uint64_t us) { g_now_us += us; }
-void tight_loop_contents(void) {}
+void tight_loop_contents(void) { g_now_us++; }
 int getchar_timeout_us(uint32_t us) { (void)us; return -1; }
 void watchdog_update(void) {}
 void watchdog_enable(uint32_t ms, bool pause) { (void)ms; (void)pause; }
@@ -380,6 +389,10 @@ bool detect_hpf_set(hpf_mode_t m) {
     gpio_put(PIN_HPF_TOGGLE, m == HPF_TRACK ? HPF_SEL_TRACK : HPF_SEL_HOLD);
     return true;
 }
+void detect_hpf_safe_off(void) {
+    g_hpf_mode = HPF_TRACK;
+    gpio_put(PIN_HPF_TOGGLE, 0);
+}
 hpf_mode_t detect_hpf_mode(void) { return g_hpf_mode; }
 bool detect_comparator_high(void) { return false; }
 void detect_threshold_set_duty(float d) { g_thresh_duty = d; g_thresh_writes++; }
@@ -399,10 +412,67 @@ static double cyc_us(uint32_t cyc, uint32_t sys_hz) {
     return sys_hz ? (double)cyc * 1e6 / (double)sys_hz : 0.0;
 }
 
-static uint32_t beam_sweep_steps(uint32_t f0, uint32_t f1, uint32_t n, uint32_t dw, yield_t *why) {
-    (void)f0; (void)f1; (void)n; (void)dw;
-    if (why) *why = YIELD_OK;
-    return 0u;
+#include "cal.h"
+#include "config_store.h"
+
+static const char k_help[] = "MOCK_HELP\n";
+static void help_check_undocumented(void) {}
+static cal_phase_model_t s_phase_model;
+
+static float g_5vin_scale = 1.063f;
+static float g_5vin_raw_v = 4.566f;
+static uint32_t g_coalesce_us = DETECT_COALESCE_US;
+static float g_path_mm_cfg = 42.0f;
+static pitrac_cfg_t g_cfg_ram;
+static pitrac_cfg_t g_cfg_flash;
+static const char *g_cfg_block_reason = NULL;
+static bool g_cfg_saved_flag = false;
+
+bool adc_set_5vin_scale(float s) {
+    if (!adc_5vin_scale_valid(s)) return false;
+    g_5vin_scale = s;
+    return true;
+}
+float adc_get_5vin_scale(void) { return g_5vin_scale; }
+float adc_default_5vin_scale(void) { return 1.063f; }
+adc_5vin_status_t adc_5vin_read(float *volts) {
+    if (volts) *volts = g_5vin_raw_v * g_5vin_scale;
+    return ADC_5VIN_FRESH;
+}
+uint32_t detect_coalesce_us(void) { return g_coalesce_us; }
+void detect_set_coalesce_us(uint32_t us) {
+    g_coalesce_us = (us > DETECT_COALESCE_MAX_US) ? DETECT_COALESCE_MAX_US : us;
+}
+void detect_set_path_mm(float mm) { g_path_mm_cfg = mm > 0.0f ? mm : 0.0f; }
+void cfg_defaults(pitrac_cfg_t *c) {
+    memset(c, 0, sizeof *c);
+    c->magic = CFG_MAGIC; c->version = CFG_VERSION; c->size = sizeof(pitrac_cfg_t);
+    c->carrier_hz = SYSCLK_HZ / (CARRIER_TOP_DEFAULT + 1u);
+    c->detect_coalesce_us = DETECT_COALESCE_US;
+    c->adc5v_scale = 1.063f;
+    c->u12b_gain = 14.5f;
+    c->hpf_sel_track = 0xffu;
+}
+const pitrac_cfg_t *cfg(void) { return &g_cfg_ram; }
+pitrac_cfg_t *cfg_mut(void) { return &g_cfg_ram; }
+const char *cfg_source(void) { return g_cfg_saved_flag ? "slot A" : "defaults"; }
+const char *cfg_save_blocked_reason(void) { return g_cfg_block_reason; }
+const char *cfg_save_unblock_hint(void) { return g_cfg_block_reason ? "off first" : NULL; }
+bool cfg_save(void) {
+    if (g_cfg_block_reason) return false;
+    g_cfg_ram.seq++;
+    g_cfg_flash = g_cfg_ram;
+    g_cfg_saved_flag = true;
+    return true;
+}
+void cfg_apply_beam(void) {
+    if (beam_freq_allowed(g_cfg_ram.carrier_hz))
+        beam_configure(g_cfg_ram.carrier_hz, beam_duty(), g_cfg_ram.demod_phase_ticks);
+}
+void cfg_apply_threshold(void) { g_thresh_duty = (float)g_cfg_ram.threshold_level / (float)(DAC_TOP + 1u); }
+void cfg_apply_shot(void) {
+    shot_cfg_t sc; shot_cfg_default(&sc);
+    shot_set_cfg(&sc);
 }
 
 // Redirect printf inside extracted CLI handlers into g_out[].
@@ -431,6 +501,9 @@ static void run_cli(const char *line) {
     else if (!strcmp(argv[0], "threshold")) cmd_threshold(argc, argv);
     else if (!strcmp(argv[0], "shot")) cmd_shot(argc, argv);
     else if (!strcmp(argv[0], "gpio")) cmd_gpio(argc, argv);
+    else if (!strcmp(argv[0], "help")) cmd_help(argc, argv);
+    else if (!strcmp(argv[0], "adc5vcal")) cmd_adc5vcal(argc, argv);
+    else if (!strcmp(argv[0], "cfg")) cmd_cfg(argc, argv);
     else if (!strcmp(argv[0], "strobe") && argc >= 2 && !strcmp(argv[1], "prof"))
         cmd_strobe_prof(argc, argv);
 }
@@ -720,9 +793,11 @@ static bool wp5_cli_shot_arm_dry_vs_live(void) {
     run_cli("shot arm bogus");
     CHECK(strstr(g_out, "NOTHING ARMED") != NULL && shot_state() == SHOT_IDLE);
 
+    blocking_after_arm = arm_ack_count = 0u;
     // `shot arm` (dry) succeeds and reports dry; `shot` shows dry.
     run_cli("shot arm");
     CHECK(shot_state() == SHOT_ARMED && !shot_armed_live());
+    CHECK(blocking_after_arm == 0u && arm_ack_count == 1u && strstr(g_out, "shot ARMED"));
     run_cli("shot");
     CHECK(strstr(g_out, "(dry)") != NULL);
     run_cli("shot disarm");
@@ -784,6 +859,242 @@ static bool wp5_cli_shot_arm_dry_vs_live(void) {
     return true;
 }
 
+// W1-4 & W1-7: Raw `gpio 33 1` refused when rails are down (never back-feeds U14);
+// `allowed_while_shot_busy()` enforces exact argc for all 4 stop forms so malformed
+// variants like `strobe live off extra` cannot bypass the busy-shot guard.
+static bool w1_4_gpio33_rail_safe_and_w1_7_busy_parser(void) {
+    boot_all();
+
+    // W1-4: With rails down, `gpio 33 1` MUST be refused and GPIO33 stays 0!
+    g_rails = false;
+    gpio_put(PIN_HPF_TOGGLE, false);
+    run_cli("gpio 33 1");
+    CHECK(strstr(g_out, "REFUSED") != NULL);
+    CHECK(!gpio_get_out_level(PIN_HPF_TOGGLE));
+
+    // `gpio 33 0` stays safe even when rails are down.
+    run_cli("gpio 33 0");
+    CHECK(strstr(g_out, "gpio33 <- 0") != NULL && !gpio_get_out_level(PIN_HPF_TOGGLE));
+
+    // With rails up and shot IDLE, `gpio 33 1` routes through detect_hpf_set() and works.
+    g_rails = true;
+    run_cli("gpio 33 1");
+    CHECK(strstr(g_out, "gpio33 <- 1") != NULL && gpio_get_out_level(PIN_HPF_TOGGLE));
+    CHECK(detect_hpf_mode() == HPF_HOLD);
+    run_cli("gpio 33 0");
+    CHECK(!gpio_get_out_level(PIN_HPF_TOGGLE) && detect_hpf_mode() == HPF_TRACK);
+
+    // W1-7: Exact argc enforcement in allowed_while_shot_busy()
+    {
+        char *ok_off[]      = { "off" };
+        char *ok_foff[]     = { "forceoff" };
+        char *ok_soff[]     = { "strobe", "off" };
+        char *ok_sloff[]    = { "strobe", "live", "off" };
+        char *bad_off[]     = { "off", "extra" };
+        char *bad_foff[]    = { "forceoff", "confirm" };
+        char *bad_soff[]    = { "strobe", "off", "extra" };
+        char *bad_sloff[]   = { "strobe", "live", "off", "extra" };
+        char *bad_slon[]    = { "strobe", "live", "on" };
+        CHECK(allowed_while_shot_busy(1, ok_off));
+        CHECK(allowed_while_shot_busy(1, ok_foff));
+        CHECK(allowed_while_shot_busy(2, ok_soff));
+        CHECK(allowed_while_shot_busy(3, ok_sloff));
+        CHECK(!allowed_while_shot_busy(2, bad_off));
+        CHECK(!allowed_while_shot_busy(2, bad_foff));
+        CHECK(!allowed_while_shot_busy(3, bad_soff));
+        CHECK(!allowed_while_shot_busy(4, bad_sloff));
+        CHECK(!allowed_while_shot_busy(3, bad_slon));
+    }
+    return true;
+}
+
+// W1-2, W1-6, W1-12, W1-13 CLI tests against verbatim extracted src/cli.c handlers.
+static bool w1_2_w1_6_w1_12_w1_13_cli_guards_and_cfg_default(void) {
+    boot_all();
+
+    // W1-2: CLI `adc5vcal` rejects out-of-envelope trim (USB-only raw 4.566 V
+    // told it is "5.20 V" -> implied scale 1.139 > 1.095 -> REFUSED!) while
+    // accepting Board 5's real trim (raw 4.865 V, DMM 5.200 V -> 1.0688).
+    g_adc_mode = ADC_MODE_IDLE;
+    g_5vin_scale = 1.063f;
+    g_5vin_raw_v = 2833.0f * (ADC_VREF_V / ADC_FULL_SCALE) * V5IN_DIVIDER; // 4.566 V
+    run_cli("adc5vcal 5.20");
+    CHECK(strstr(g_out, "REFUSED") != NULL);
+    CHECK(fabsf(g_5vin_scale - 1.063f) < 1e-5f);
+
+    g_5vin_raw_v = 5.200f / 1.0688f; // true 5.20 V supply on Board 5
+    run_cli("adc5vcal 5.200");
+    CHECK(strstr(g_out, "scale <- 1.0688") != NULL);
+    CHECK(fabsf(g_5vin_scale - 1.0688f) < 1e-4f);
+
+    // W1-6: print_strobe_result() NEVER prints "NOT FIRED" / "Nothing fired" on
+    // STROBE_RUN_READBACK_LOST or when live_fired == true!
+    {
+        strobe_result_t r;
+        memset(&r, 0, sizeof r);
+        r.valid = true; r.live = true; r.live_fired = true;
+        r.gate = STROBE_GATE_OPENED;
+        r.outcome = STROBE_RUN_READBACK_LOST;
+        r.burst.count = 2u; r.burst.width_us = 20u; r.burst.gap_us = 1000u;
+        r.booked = true; r.booked_mc = 0.36f; r.pin_low_after = true;
+        out_clear();
+        print_strobe_result(&r);
+        CHECK(strstr(g_out, "FIRED") != NULL && strstr(g_out, "readback unusable") != NULL);
+        CHECK(strstr(g_out, "NOT FIRED") == NULL && strstr(g_out, "Nothing fired") == NULL);
+
+        // Defense in depth: even if NO_ADC were passed with live_fired=true, never "Nothing fired"
+        r.outcome = STROBE_RUN_NO_ADC;
+        out_clear();
+        print_strobe_result(&r);
+        CHECK(strstr(g_out, "NOT FIRED") == NULL && strstr(g_out, "Nothing fired") == NULL);
+        CHECK(strstr(g_out, "readback unusable") != NULL);
+
+        // Truly unfired pre-enable NO_ADC still says "NOT FIRED" / "Nothing fired"
+        r.live_fired = false; r.gate = STROBE_GATE_CLOSED; r.booked = false;
+        out_clear();
+        print_strobe_result(&r);
+        CHECK(strstr(g_out, "NOT FIRED") != NULL && strstr(g_out, "Nothing fired") != NULL);
+    }
+
+    // W1-12: `help` works in SHOT_IDLE, REFUSED in SHOT_ARMED!
+    run_cli("help");
+    CHECK(strstr(g_out, "MOCK_HELP") != NULL);
+    run_cli("beam on");
+    run_cli("beam duty 10");
+    run_cli("shot arm");
+    CHECK(shot_state() == SHOT_ARMED);
+    run_cli("help");
+    CHECK(strstr(g_out, "REFUSED") != NULL && strstr(g_out, "MOCK_HELP") == NULL);
+    // `strobe` and `strobe live` both append the previous shot's full ADC report.
+    strobe_live_shot_t prior = {0};
+    prior.valid = true;
+    prior.meas.detected = true;
+    prior.meas.n_pulses = STROBE_BURST_MAX_PULSES;
+    prior.meas.verdict = STROBE_VERDICT_OK;
+    out_clear();
+    print_live_meas(&prior);
+    CHECK(g_out_n < 160u && strstr(g_out, "within limits") != NULL);
+    run_cli("shot disarm");
+    out_clear();
+    print_live_meas(&prior);
+    CHECK(strstr(g_out, "pulse 16:") != NULL);
+    CHECK(shot_state() == SHOT_IDLE);
+    run_cli("beam off");
+
+    // W1-13: `cfg default` + `cfg save`:
+    //   (a) While a Pi is powered (cfg_save blocked): `cfg default` MUST NOT
+    //       mutate live g_5vin_scale (Board 5's 1.0688 stays active!), and
+    //       `cfg save` is refused cleanly!
+    cfg_defaults(&g_cfg_ram);
+    g_cfg_saved_flag = false;
+    g_5vin_scale = 1.0688f;
+    g_coalesce_us = 1234u;
+    g_cfg_block_reason = "a Pi is present";
+    run_cli("cfg default");
+    CHECK(fabsf(g_5vin_scale - 1.0688f) < 1e-4f); // live scale NOT disturbed under Pi!
+    run_cli("cfg save");
+    CHECK(strstr(g_out, "REFUSED") != NULL && !g_cfg_saved_flag);
+    CHECK(fabsf(g_5vin_scale - 1.0688f) < 1e-4f);
+
+    //   (b) Once quiet (no Pi): `cfg save` after `cfg default` ACTUALLY persists
+    //       defaults (1.063f, coalesce 2000) AND applies them to live RAM!
+    g_cfg_block_reason = NULL;
+    run_cli("cfg save");
+    CHECK(strstr(g_out, "saved:") != NULL && g_cfg_saved_flag);
+    CHECK(fabsf(g_cfg_flash.adc5v_scale - 1.063f) < 1e-4f);
+    CHECK(g_cfg_flash.detect_coalesce_us == DETECT_COALESCE_US);
+    CHECK(fabsf(g_5vin_scale - 1.063f) < 1e-4f);
+    CHECK(g_coalesce_us == DETECT_COALESCE_US);
+    return true;
+}
+
+// F4: Accepted calibration/config edits AFTER `cfg default` (e.g. `adc5vcal`,
+// `threshold duty`, `shot cfg hand`) MUST survive `cfg save` and reload while
+// unedited fields still reset to defaults (preserving direct `cfg default` ->
+// `cfg save` and powered-Pi guard).
+static bool f4_post_default_calibration_survives_cfg_save(void) {
+    boot_all();
+    g_adc_mode = ADC_MODE_IDLE;
+    g_cfg_block_reason = NULL;
+    g_cfg_saved_flag = false;
+    cfg_defaults(&g_cfg_ram);
+
+    // Pre-existing non-default live state
+    g_5vin_scale = 1.0750f;
+    g_coalesce_us = 4321u;
+    g_thresh_duty = 0.50f;
+    {
+        shot_cfg_t sc; shot_cfg_default(&sc);
+        sc.hand = STROBE_HAND_LH;
+        sc.quiet_us = 900u;
+        shot_set_cfg(&sc);
+    }
+
+    // 1. `cfg default` -> accepted `adc5vcal 5.200` (scale <- 1.0688) -> `cfg save`
+    run_cli("cfg default");
+    CHECK(fabsf(g_5vin_scale - 1.0750f) < 1e-4f); // live scale not disturbed before save
+    g_5vin_raw_v = 5.200f / 1.0688f;
+    run_cli("adc5vcal 5.200");
+    CHECK(strstr(g_out, "scale <- 1.0688") != NULL);
+    CHECK(fabsf(g_5vin_scale - 1.0688f) < 1e-4f);
+
+    run_cli("cfg save");
+    CHECK(strstr(g_out, "saved:") != NULL && g_cfg_saved_flag);
+    // BOTH flash AND live RAM MUST keep 1.0688 (NOT silently discarded to 1.0630!),
+    // while unedited coalesce / threshold / shot cfg reset cleanly to defaults!
+    CHECK(fabsf(g_cfg_flash.adc5v_scale - 1.0688f) < 1e-4f);
+    CHECK(fabsf(g_5vin_scale - 1.0688f) < 1e-4f);
+    CHECK(g_cfg_flash.detect_coalesce_us == DETECT_COALESCE_US);
+    CHECK(g_coalesce_us == DETECT_COALESCE_US);
+    CHECK(g_cfg_flash.threshold_level == 0u);
+    CHECK(g_cfg_flash.shot_hand == STROBE_HAND_RH);
+    CHECK(shot_cfg()->hand == STROBE_HAND_RH && shot_cfg()->quiet_us == DETECT_SHOT_QUIET_US_DEFAULT);
+
+    // Simulated reload from flash keeps 1.0688
+    g_cfg_ram = g_cfg_flash;
+    CHECK(adc_set_5vin_scale(g_cfg_ram.adc5v_scale));
+    CHECK(fabsf(adc_get_5vin_scale() - 1.0688f) < 1e-4f);
+
+    // 2. `cfg default` -> `threshold duty 25` + `shot cfg hand lh` -> `cfg save`:
+    //    edited threshold and shot hand survive while unedited adc5v_scale resets
+    //    to 1.0630 and unedited shot quiet_us uses default!
+    g_cfg_saved_flag = false;
+    run_cli("cfg default");
+    run_cli("threshold duty 25");
+    run_cli("shot cfg hand lh");
+    run_cli("cfg save");
+    CHECK(strstr(g_out, "saved:") != NULL && g_cfg_saved_flag);
+    CHECK(fabsf(g_cfg_flash.adc5v_scale - 1.063f) < 1e-4f);
+    CHECK(fabsf(g_5vin_scale - 1.063f) < 1e-4f);
+    CHECK(g_cfg_flash.threshold_level > 0u);
+    CHECK(g_cfg_flash.shot_hand == STROBE_HAND_LH);
+    CHECK(g_cfg_flash.detect_shot_quiet_us == DETECT_SHOT_QUIET_US_DEFAULT);
+    // A completed frequency sweep leaves its last carrier set. Saving after
+    // beam off must preserve it just as an explicit beam freq edit does.
+    run_cli("cfg default");
+    run_cli("beam sweep 10000 20000 2 0");
+    CHECK(beam_actual_freq_hz() == 20000u);
+    run_cli("beam off");
+    run_cli("cfg save");
+    CHECK(g_cfg_flash.carrier_hz == 20000u && beam_actual_freq_hz() == 20000u);
+    // A phase is measured in ticks of the live carrier. It must not be
+    // acknowledged against the old period then wrapped on the staged carrier.
+    run_cli("beam freq 1000");
+    run_cli("cfg default");
+    run_cli("beam phase 5000");
+    CHECK(strstr(g_out, "REFUSED") != NULL);
+    run_cli("cfg save");
+    CHECK(beam_phase_ticks() == 0 && g_cfg_flash.demod_phase_ticks == 0);
+    run_cli("cfg default");
+    run_cli("beam freq 1000");
+    run_cli("beam phase 5000");
+    run_cli("cfg save");
+    CHECK(g_cfg_flash.carrier_hz == 1000u && beam_phase_ticks() == 5000 &&
+          g_cfg_flash.demod_phase_ticks == 5000);
+
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -792,6 +1103,9 @@ int main(int argc, char **argv) {
         TEST(v132_n2_n4_cam_profile_text_and_strobe_prof_lut),
         TEST(v133_f1_cli_gpio10_excluded_while_armed),
         TEST(wp5_cli_shot_arm_dry_vs_live),
+        TEST(w1_4_gpio33_rail_safe_and_w1_7_busy_parser),
+        TEST(w1_2_w1_6_w1_12_w1_13_cli_guards_and_cfg_default),
+        TEST(f4_post_default_calibration_survives_cfg_save),
 #undef TEST
     };
     if (argc == 2) {

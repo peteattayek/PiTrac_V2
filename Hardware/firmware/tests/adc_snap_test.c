@@ -250,6 +250,9 @@ typedef struct {
     size_t    ring_auto_w;
     uint      selected_chan;
     unsigned  finite_busy_ms;       // advance 1 ms per still-BUSY finite capture poll
+    uint32_t  finite_leave_rem;     // W1-15: leave transfer_count == this when BUSY drops
+    uint32_t  capture_err_on_stop;  // W1-15: inject DMA READ/WRITE_ERROR bits on capture stop
+    uint32_t  trig_extra_on_stop;   // W1-15: advance triggered capture DMA count during stop
     uint16_t  direct_adc_code;
     unsigned  direct_adc_reads;
     bool      inject_cs_err_sticky;
@@ -436,6 +439,12 @@ static dma_stop_t dma_stop_safely(uint ch) {
         sc.dma_en[ch]   = false;
         sc.dma_busy[ch] = false;
         mock_dma.ch[ch].ctrl_trig &= ~(DMA_CH0_CTRL_TRIG_EN_BITS | DMA_CH0_CTRL_TRIG_BUSY_BITS);
+        if (ch == (uint)s_dma_chan) {
+            if (sc.capture_err_on_stop) mock_dma.ch[ch].ctrl_trig |= sc.capture_err_on_stop;
+            if (sc.trig_extra_on_stop && mock_dma.ch[ch].transfer_count >= sc.trig_extra_on_stop) {
+                mock_dma.ch[ch].transfer_count -= sc.trig_extra_on_stop;
+            }
+        }
     }
     const uint32_t after = (ch < 12u) ? mock_dma.ch[ch].ctrl_trig : 0u;
     dma_stop_t st = {
@@ -525,6 +534,7 @@ static bool dma_channel_is_busy(int ch) {
     if (ch >= 0 && ch < 12) {
         sc.dma_busy[ch] = false;
         mock_dma.ch[ch].ctrl_trig &= ~DMA_CH0_CTRL_TRIG_BUSY_BITS;
+        mock_dma.ch[ch].transfer_count = (ch == s_dma_chan) ? sc.finite_leave_rem : 0u;
     }
     return false;
 }
@@ -1613,11 +1623,12 @@ static bool v131_f2_plain_capture_dma_en_nonoverlap_and_stop_fail(void) {
     CHECK(!sc.dma_en[s_dma_chan] && sc.dma_en[s_ring_dma]);
 
     // 3. Capture stop failure in plain adc_capture(): capture EN stays 1, so
-    //    s_capture_dma_unsafe latches and ring_start() refuses to enable ring!
+    //    s_capture_dma_unsafe latches, adc_capture() returns 0 (W1-15: never
+    //    publish/touch a live-DMA buffer), and ring_start() refuses to enable ring!
     CHECK(enter_healthy_bench_running());
     sc.dma_overlap_seen = false;
     sc.dma_stop_fails_capture_only = true;
-    CHECK(adc_capture(1u << ADC_CH_DETECT, 256u, 500000u) == 256u);
+    CHECK(adc_capture(1u << ADC_CH_DETECT, 256u, 500000u) == 0u);
     CHECK(s_capture_dma_unsafe);
     CHECK(!sc.dma_overlap_seen);
     CHECK(sc.dma_en[s_dma_chan] && !sc.dma_en[s_ring_dma] && !s_ring_on);
@@ -2633,6 +2644,271 @@ static bool v165_r3_capture_deadlines_and_off_mode(void) {
     return true;
 }
 
+// W1-2: USB-only raw code 2833 cannot clear V5_MIN_FOR_LATCH (5.05 V) under ANY
+// accepted adc_set_5vin_scale() trim; out-of-envelope trims (e.g. 1.14, 0.55, NaN)
+// are rejected, while Board 5's real trim (1.0688) works on a 5.20 V supply.
+static bool w1_2_usb_only_refusal_vs_adc5vcal_scale(void) {
+    reset_fixture(true, 100u);
+    adc_engine_set_mode(ADC_MODE_IDLE);
+    sc.ring_auto_advance = true;
+    sc.ring_auto_step    = 64u;
+    sc.ring_auto_w       = 100u;
+    telemetry_test_power_on();
+    telemetry_init(NULL, TELE_BOOT_POWER_ON);
+    power_fsm_init();
+    CHECK(power_fsm_state() == PS_STANDBY);
+
+    // Out-of-envelope trims MUST be rejected cleanly.
+    CHECK(adc_set_5vin_scale(1.0688f));
+    CHECK(fabsf(adc_get_5vin_scale() - 1.0688f) < 1e-6f);
+    CHECK(!adc_set_5vin_scale(1.14f));
+    CHECK(!adc_set_5vin_scale(1.10f));
+    CHECK(!adc_set_5vin_scale(0.55f));
+    CHECK(!adc_set_5vin_scale(0.94f));
+    CHECK(!adc_set_5vin_scale(NAN));
+    CHECK(fabsf(adc_get_5vin_scale() - 1.0688f) < 1e-6f);
+
+    // USB-only raw code 2833 MUST fail latch check under BOTH Board 5's 1.0688
+    // AND the maximum accepted trim V5IN_SCALE_MAX (1.095f)!
+    for (size_t i = 0; i < ADC_RING_SAMPLES; i++) {
+        s_ring[i] = ((i & 3u) == 0u) ? 2833u : 100u;
+    }
+    const float trims[2] = { 1.0688f, V5IN_SCALE_MAX };
+    for (int t = 0; t < 2; t++) {
+        CHECK(adc_set_5vin_scale(trims[t]));
+        float v = 0.0f;
+        CHECK(adc_5vin_read(&v) == ADC_5VIN_FRESH);
+        CHECK(v < V5_MIN_FOR_LATCH);
+        pf_fault = FAULT_NONE;
+        power_fsm_init();
+        CHECK(power_request_on());
+        power_fsm_step();
+        CHECK(power_fsm_state() == PS_FAULT && pf_fault == FAULT_USB_POWER_ONLY);
+        CHECK(!pf_pins[PIN_LATCH_CONTROL]);
+    }
+
+    // Real 5.20 V supply (raw code 3018) with Board 5's trim 1.0688 latches cleanly!
+    CHECK(adc_set_5vin_scale(1.0688f));
+    for (size_t i = 0; i < ADC_RING_SAMPLES; i++) {
+        s_ring[i] = ((i & 3u) == 0u) ? 3018u : 100u;
+    }
+    pf_fault = FAULT_NONE;
+    power_fsm_init();
+    CHECK(power_request_on());
+    power_fsm_step();
+    CHECK(power_fsm_state() == PS_POWERING_ON && pf_pins[PIN_LATCH_CONTROL]);
+    CHECK(pf_fault == FAULT_NONE);
+
+    // Pull J1 AFTER a good latch. At maximum legal trim raw 2833 is displayed
+    // as ~5.00 V: it must neither admit a blind capture nor sustain the latch.
+    pf_clock_ms += RAIL_SETTLE_MS;
+    power_fsm_step();
+    pf_clock_ms += PI_DETECT_WINDOW_MS;
+    power_fsm_step();
+    CHECK(power_fsm_state() == PS_BENCH_RUNNING);
+    CHECK(adc_set_5vin_scale(V5IN_SCALE_MAX));
+    CHECK(adc_capture_latched_admit(1u)); // real supply is still admitted
+    for (size_t i = 0u; i < ADC_RING_SAMPLES; i += 4u) s_ring[i] = 2833u;
+    float displayed = 0.0f;
+    CHECK(adc_5vin_read(&displayed) == ADC_5VIN_FRESH && displayed > V5_MIN_SUSTAINED);
+    for (uint32_t t = 0u; t < V5_LOW_DEBOUNCE_MS; t += V5_MONITOR_INTERVAL_MS) {
+        pf_clock_ms += V5_MONITOR_INTERVAL_MS;
+        power_fsm_step();
+        CHECK(pf_pins[PIN_LATCH_CONTROL]);
+    }
+    CHECK(!adc_capture_latched_admit(1u));
+    pf_clock_ms += V5_MONITOR_INTERVAL_MS;
+    power_fsm_step();
+    CHECK(!pf_pins[PIN_LATCH_CONTROL] && pf_fault == FAULT_SUPPLY_LOST);
+    return true;
+}
+
+static bool w1_15_trig_wrap_poll(void) {
+    // Advance written past trig + post cleanly so loop hits ADC_TRIG_OK,
+    // while sc.trig_extra_on_stop simulates DMA wrapping over [trig-pre, ...) before stop!
+    uint32_t written = 0x0FFFFFFFu - mock_dma.ch[s_dma_chan].transfer_count;
+    const uint32_t step = 4096u;
+    for (uint32_t k = 0; k < step; k++) {
+        uint32_t idx = written + k;
+        s_buf[idx % ADC_CAPTURE_MAX_SAMPLES] = (idx == 4096u) ? 1600u : 1234u;
+    }
+    mock_dma.ch[s_dma_chan].transfer_count -= step;
+    sc.sim_clock_us += 2000u;
+    pf_clock_ms += 2u;
+    return false;
+}
+
+// W1-15: adc_capture() requires clean DMA stop + no bus error + transfer_count == 0;
+// adc_capture_triggered() rejects timeouts exceeding COUNT0 and rejects wrap
+// overwrite of [trig-pre, trig+post) proven from final retired count.
+static bool w1_15_capture_integrity_and_count0_wrap(void) {
+    // 1. Plain adc_capture() with DMA bus error -> returns 0 (never full n_samples).
+    reset_fixture(true, 100u);
+    adc_engine_set_mode(ADC_MODE_IDLE);
+    sc.ring_auto_advance = true;
+    sc.ring_auto_step    = 64u;
+    sc.ring_auto_w       = 100u;
+    power_fsm_init();
+    sc.capture_err_on_stop = DMA_CH0_CTRL_TRIG_WRITE_ERROR_BITS;
+    CHECK(adc_capture(1u << ADC_CH_DETECT, 256u, 500000u) == 0u);
+    CHECK(s_overran && pf_fault == FAULT_ADC_OVERRUN);
+
+    // 2. Plain adc_capture() with nonzero remaining transfer_count -> returns 0.
+    sc.capture_err_on_stop = 0u;
+    sc.finite_leave_rem    = 17u;
+    pf_fault               = FAULT_NONE;
+    CHECK(adc_capture(1u << ADC_CH_DETECT, 256u, 500000u) == 0u);
+    CHECK(s_overran && pf_fault == FAULT_ADC_OVERRUN);
+    sc.finite_leave_rem    = 0u;
+
+    // 3. Triggered capture timeout exceeding COUNT0 (536.87 s at 500 ksps) ->
+    //    refused upfront with 0 DMA starts!
+    sc.capture_dma_starts = 0u;
+    uint16_t base = 0u;
+    size_t trig = 0u;
+    CHECK(adc_capture_triggered(ADC_CH_MIC, 256u, 500000u, 100u, 0.25f,
+                                600000u, w1_15_trig_wrap_poll, &base, &trig) == ADC_TRIG_ERROR);
+    CHECK(sc.capture_dma_starts == 0u);
+
+    // 4. Triggered capture wrap overwrite before DMA stop: n_samples == CAP
+    //    (16384), pre = 4096, post = 12288, trig = 4096. Extra 10 samples during
+    //    stop makes written_final - (trig - pre) == 16394 > CAP -> MUST fail
+    //    with ADC_TRIG_ERROR + FAULT_ADC_OVERRUN!
+    pf_fault = FAULT_NONE;
+    sc.direct_adc_code = 1234u;
+    sc.trig_extra_on_stop = 10u;
+    CHECK(adc_capture_triggered(ADC_CH_MIC, ADC_CAPTURE_MAX_SAMPLES, 500000u, 100u, 0.25f,
+                                2000u, w1_15_trig_wrap_poll, &base, &trig) == ADC_TRIG_ERROR);
+    CHECK(s_overran && pf_fault == FAULT_ADC_OVERRUN);
+
+    // Control: zero wrap overwrite (n_samples = 8192, headroom 8192 >= 10) succeeds!
+    pf_fault = FAULT_NONE;
+    sc.trig_extra_on_stop = 10u;
+    CHECK(adc_capture_triggered(ADC_CH_MIC, 8192u, 500000u, 100u, 0.25f,
+                                2000u, w1_15_trig_wrap_poll, &base, &trig) == ADC_TRIG_OK);
+    CHECK(!s_overran && pf_fault == FAULT_NONE);
+    return true;
+}
+
+// F2: Recorded Board 1 USB-only raw code 2851 (4.885 V @ 1.0630) at accepted
+// Board 4 trim (1.0781) and max legal trim (1.085), PLUS alternating boundary
+// codes (2833/2834, 2851/2852, 2875/2876, 2875/2891) across 2 s MUST neither
+// cold-latch, sustain the latch, nor admit blind capture; true external supplies
+// with Board 5 (1.0688) and Board 4 (1.0781) trims MUST continue to work.
+static bool f2_usb_2851_and_alternating_boundary_veto(void) {
+    reset_fixture(true, 100u);
+    adc_engine_set_mode(ADC_MODE_IDLE);
+    sc.ring_auto_advance = true;
+    sc.ring_auto_step    = 64u;
+    sc.ring_auto_w       = 100u;
+    telemetry_test_power_on();
+    telemetry_init(NULL, TELE_BOOT_POWER_ON);
+
+    // 1. Scale envelope rejects 1.086 (above tightened 1.085 max) and accepts 1.0781 & 1.0688.
+    CHECK(adc_set_5vin_scale(1.0781f));
+    CHECK(adc_set_5vin_scale(V5IN_SCALE_MAX));
+    CHECK(!adc_set_5vin_scale(1.090f));
+    CHECK(!adc_set_5vin_scale(1.095f));
+
+    // 2. Cold latch refuses recorded USB-only raw 2851 and V5IN_USB_RAW_MAX (2875)
+    //    under BOTH Board 4 trim (1.0781) and V5IN_SCALE_MAX (1.085)!
+    const uint16_t usb_codes[2] = { 2851u, V5IN_USB_RAW_MAX };
+    const float    trims[2]     = { 1.0781f, V5IN_SCALE_MAX };
+    for (int ci = 0; ci < 2; ci++) {
+        for (int ti = 0; ti < 2; ti++) {
+            CHECK(adc_set_5vin_scale(trims[ti]));
+            for (size_t i = 0u; i < ADC_RING_SAMPLES; i++) {
+                s_ring[i] = ((i & 3u) == 0u) ? usb_codes[ci] : 100u;
+            }
+            pf_fault = FAULT_NONE;
+            power_fsm_init();
+            CHECK(power_request_on());
+            power_fsm_step();
+            CHECK(power_fsm_state() == PS_FAULT && pf_fault == FAULT_USB_POWER_ONLY);
+            CHECK(!pf_pins[PIN_LATCH_CONTROL]);
+        }
+    }
+
+    // 3. Sustained supply drop to recorded USB-only raw 2851 at accepted Board 4
+    //    trim (1.0781 -> displays ~4.954 V > 4.90 V) MUST refuse blind capture
+    //    AND drop the latch cleanly within 500 ms (NOT hold BENCH_RUNNING for 2 s)!
+    CHECK(adc_set_5vin_scale(1.0781f));
+    for (size_t i = 0u; i < ADC_RING_SAMPLES; i++) s_ring[i] = ((i & 3u) == 0u) ? 2996u : 100u;
+    pf_fault = FAULT_NONE;
+    power_fsm_init();
+    CHECK(power_request_on());
+    power_fsm_step();
+    pf_clock_ms += RAIL_SETTLE_MS; power_fsm_step();
+    pf_clock_ms += PI_DETECT_WINDOW_MS; power_fsm_step();
+    CHECK(power_fsm_state() == PS_BENCH_RUNNING && pf_pins[PIN_LATCH_CONTROL]);
+    CHECK(adc_capture_latched_admit(1u)); // real Board 4 5.206 V external supply admitted!
+
+    for (size_t i = 0u; i < ADC_RING_SAMPLES; i += 4u) s_ring[i] = 2851u;
+    float displayed = 0.0f;
+    CHECK(adc_5vin_read(&displayed) == ADC_5VIN_FRESH && displayed > V5_MIN_SUSTAINED);
+    CHECK(!adc_capture_latched_admit(1u)); // blind capture REFUSED!
+    for (uint32_t elapsed = 0u; elapsed < 2000u && pf_pins[PIN_LATCH_CONTROL]; elapsed += V5_MONITOR_INTERVAL_MS) {
+        pf_clock_ms += V5_MONITOR_INTERVAL_MS;
+        power_fsm_step();
+    }
+    CHECK(!pf_pins[PIN_LATCH_CONTROL] && pf_fault == FAULT_SUPPLY_LOST);
+
+    // 4. Alternating boundary codes across 2 s at max legal trim (1.085):
+    //    (a) 2833/2834, (b) 2851/2852, (c) 2875/2876, (d) 2875/2891 -> ALL drop latch!
+    const uint16_t pairs[4][2] = {
+        { 2833u, 2834u },
+        { 2851u, 2852u },
+        { V5IN_USB_RAW_MAX, (uint16_t)(V5IN_USB_RAW_MAX + 1u) },
+        { V5IN_USB_RAW_MAX, (uint16_t)(V5IN_USB_RAW_MAX + V5IN_USB_RAW_RECOVER_HYST) },
+    };
+    for (int pi = 0; pi < 4; pi++) {
+        CHECK(adc_set_5vin_scale(1.0688f));
+        for (size_t i = 0u; i < ADC_RING_SAMPLES; i++) s_ring[i] = ((i & 3u) == 0u) ? 3018u : 100u;
+        pf_fault = FAULT_NONE;
+        power_fsm_init();
+        CHECK(power_request_on());
+        power_fsm_step();
+        pf_clock_ms += RAIL_SETTLE_MS; power_fsm_step();
+        pf_clock_ms += PI_DETECT_WINDOW_MS; power_fsm_step();
+        CHECK(power_fsm_state() == PS_BENCH_RUNNING && pf_pins[PIN_LATCH_CONTROL]);
+        CHECK(adc_set_5vin_scale(V5IN_SCALE_MAX));
+        for (uint32_t step = 0u; step < 20u && pf_pins[PIN_LATCH_CONTROL]; step++) {
+            const uint16_t code = pairs[pi][step & 1u];
+            for (size_t i = 0u; i < ADC_RING_SAMPLES; i += 4u) s_ring[i] = code;
+            CHECK(!adc_capture_latched_admit(1u));
+            pf_clock_ms += V5_MONITOR_INTERVAL_MS;
+            power_fsm_step();
+        }
+        CHECK(!pf_pins[PIN_LATCH_CONTROL] && pf_fault == FAULT_SUPPLY_LOST);
+    }
+
+    // 5. Positive control: true external supply (5.05 V and 5.20 V) with Board 5
+    //    trim (1.0688) latches, survives brief sag recovery, holds 2 s, and admits capture!
+    CHECK(adc_set_5vin_scale(1.0688f));
+    for (size_t i = 0u; i < ADC_RING_SAMPLES; i++) s_ring[i] = ((i & 3u) == 0u) ? 2932u : 100u; // 5.05 V on Board 5
+    pf_fault = FAULT_NONE;
+    power_fsm_init();
+    CHECK(power_request_on());
+    power_fsm_step();
+    CHECK(power_fsm_state() == PS_POWERING_ON && pf_pins[PIN_LATCH_CONTROL]);
+    pf_clock_ms += RAIL_SETTLE_MS; power_fsm_step();
+    pf_clock_ms += PI_DETECT_WINDOW_MS; power_fsm_step();
+    CHECK(power_fsm_state() == PS_BENCH_RUNNING);
+    // Brief 200 ms dip to 2851 then recover to 2932 (5.05 V) -> recovers cleanly!
+    for (size_t i = 0u; i < ADC_RING_SAMPLES; i += 4u) s_ring[i] = 2851u;
+    pf_clock_ms += V5_MONITOR_INTERVAL_MS; power_fsm_step();
+    pf_clock_ms += V5_MONITOR_INTERVAL_MS; power_fsm_step();
+    CHECK(pf_pins[PIN_LATCH_CONTROL]);
+    for (size_t i = 0u; i < ADC_RING_SAMPLES; i += 4u) s_ring[i] = 2932u;
+    for (int k = 0; k < 20; k++) {
+        pf_clock_ms += V5_MONITOR_INTERVAL_MS;
+        power_fsm_step();
+        CHECK(pf_pins[PIN_LATCH_CONTROL] && pf_fault == FAULT_NONE);
+    }
+    CHECK(adc_capture_latched_admit(1u));
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -2658,6 +2934,9 @@ int main(int argc, char **argv) {
         TEST(v165_cadence_o1_cache_parity_and_eviction),
         TEST(v165_r2_f1_latched_captures_bounded_and_anti_starve),
         TEST(v165_r3_capture_deadlines_and_off_mode),
+        TEST(w1_2_usb_only_refusal_vs_adc5vcal_scale),
+        TEST(w1_15_capture_integrity_and_count0_wrap),
+        TEST(f2_usb_2851_and_alternating_boundary_veto),
 #undef TEST
     };
     if (argc == 2) {

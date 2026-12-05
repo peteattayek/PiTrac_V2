@@ -185,6 +185,7 @@ static volatile uint64_t s_ring_last_poll_us;
 static volatile bool     s_ring_cadence_bad;
 
 // Last good +5V_IN reading and when we took it.
+static uint16_t   s_5vin_last_code;  // untrimmed code paired with s_5vin_last
 static float      s_5vin_last = 0.0f;
 static uint32_t   s_5vin_last_ms;
 static bool       s_5vin_valid;
@@ -3082,7 +3083,25 @@ float adc_read_volts(uint chan, uint n) {
     return adc_code_to_volts(adc_read_avg(chan, n));
 }
 
-static void v5in_record(float v) {
+bool adc_5vin_latch_ok(float fresh_volts) {
+    return fresh_volts >= V5_MIN_FOR_LATCH && s_5vin_last_code > V5IN_USB_RAW_MAX;
+}
+
+bool adc_5vin_sustained_ok(float fresh_volts) {
+    // Do not let display calibration turn documented USB-only samples into
+    // evidence of an external supply after J1 is removed from a latched board.
+    return fresh_volts >= V5_MIN_SUSTAINED && s_5vin_last_code > V5IN_USB_RAW_MAX;
+}
+
+bool adc_5vin_sustained_recover_ok(float fresh_volts) {
+    // Schmitt hysteresis above V5IN_USB_RAW_MAX so 1-LSB / ordinary ADC chatter
+    // around the boundary cannot reset the 500 ms debounce or admit blind capture.
+    return fresh_volts >= V5_MIN_SUSTAINED &&
+           s_5vin_last_code > (V5IN_USB_RAW_MAX + V5IN_USB_RAW_RECOVER_HYST);
+}
+
+static void v5in_record(float v, uint16_t code) {
+    s_5vin_last_code = code;
     s_5vin_last    = v;
     s_5vin_last_ms = to_ms_since_boot(get_absolute_time());
     s_5vin_valid   = true;
@@ -3226,7 +3245,7 @@ adc_5vin_status_t adc_5vin_read(float *volts) {
             return ADC_5VIN_INVALID;
         }
         s_supply_stalled_latched = false;
-        v5in_record(v);
+        v5in_record(v, code);
         if (volts) *volts = v;
         return ADC_5VIN_FRESH;
     }
@@ -3431,7 +3450,7 @@ adc_5vin_status_t adc_5vin_read(float *volts) {
     }
     s_supply_stalled_latched = false;
     const float v = adc_code_to_volts(code) * V5IN_DIVIDER * s_5vin_scale;
-    v5in_record(v);
+    v5in_record(v, code);
     if (volts) *volts = v;
     return ADC_5VIN_FRESH;
 }
@@ -3447,9 +3466,19 @@ uint32_t adc_5vin_age_ms(void) {
     return to_ms_since_boot(get_absolute_time()) - s_5vin_last_ms;
 }
 
-void  adc_set_5vin_scale(float s) { if (s > 0.5f && s < 2.0f) s_5vin_scale = s; }
-float adc_get_5vin_scale(void)    { return s_5vin_scale; }
-float adc_default_5vin_scale(void){ return V5IN_SCALE_DEFAULT; }
+bool adc_set_5vin_scale(float s) {
+    if (!adc_5vin_scale_valid(s)) return false;
+    s_5vin_scale = s;
+    return true;
+}
+
+float adc_get_5vin_scale(void) {
+    return s_5vin_scale;
+}
+
+float adc_default_5vin_scale(void) {
+    return V5IN_SCALE_DEFAULT;
+}
 
 // ---------------------------------------------------------------------------
 
@@ -3482,7 +3511,7 @@ static bool adc_capture_latched_admit(uint64_t worst_case_ms) {
     if (worst_case_ms > (uint64_t)ADC_LATCHED_CAPTURE_MAX_MS) return false;
     if (power_fsm_state() == PS_POWERING_ON) return false;
     float v5 = 0.0f;
-    return adc_5vin_read(&v5) == ADC_5VIN_FRESH && v5 >= V5_MIN_SUSTAINED;
+    return adc_5vin_read(&v5) == ADC_5VIN_FRESH && adc_5vin_sustained_recover_ok(v5);
 }
 
 size_t adc_capture(uint chan_mask, size_t n_samples, uint32_t rate_hz) {
@@ -3575,8 +3604,12 @@ size_t adc_capture(uint chan_mask, size_t n_samples, uint32_t rate_hz) {
     if (!st.completed) {
         s_capture_dma_unsafe = true;
         lost = true;
+        n_samples = 0u;  // W1-15: never publish or touch a buffer owned by live DMA
+    } else if (st.read_error || st.write_error ||
+               dma_channel_hw_addr(s_dma_chan)->transfer_count != 0u) {
+        lost = true;
+        n_samples = 0u;  // W1-15: bus error or incomplete transfer count -> never return full count
     }
-    if (st.read_error || st.write_error) lost = true;
 
     // "Overran" = the capture cannot be trusted: conversions lost to a FIFO
     // overflow (which also rotates a round-robin's phase), a read of an empty
@@ -3620,10 +3653,21 @@ adc_trig_result_t adc_capture_triggered(uint chan, size_t n_samples, uint32_t ra
     size_t post = n_samples - pre;
     if (post == 0) return ADC_TRIG_ERROR;
     // A rate the divider cannot make is refused here, before the ADC is touched.
+    const uint32_t COUNT0 = 0x0FFFFFFFu;
+    uint32_t div_chk = 0u;
+    if (!adc_div_for_rate(ADC_CLK_HZ, ADC_MAX_RATE_HZ, rate_hz, &div_chk)) return ADC_TRIG_ERROR;
     const uint32_t acq_ms = adc_capture_duration_ms(n_samples, rate_hz);
     const bool latched = adc_rail_latched();
     if (acq_ms == UINT32_MAX || (latched && !adc_capture_latched_admit((uint64_t)timeout_ms + acq_ms)))
         return ADC_TRIG_ERROR;
+    // W1-15: Reject timeouts that could exhaust the finite COUNT0 transfer count
+    // (0x0FFFFFFF samples = 536.87 s at 500 ksps) before touching the ADC ring.
+    {
+        const uint32_t eff_hz = rate_of_div(div_chk);
+        const uint64_t worst_ms = (uint64_t)timeout_ms + (uint64_t)acq_ms + 1000u;
+        if (eff_hz == 0u || worst_ms > ((uint64_t)(COUNT0 - ADC_CAPTURE_MAX_SAMPLES) * 1000u) / eff_hz)
+            return ADC_TRIG_ERROR;
+    }
     const uint64_t blind_start_us = time_us_64();
 
     // Baseline BEFORE arming. Taking it from the ring afterwards would race the
@@ -3668,9 +3712,8 @@ adc_trig_result_t adc_capture_triggered(uint chan, size_t n_samples, uint32_t ra
     // size for exactly this reason.
     channel_config_set_ring(&c, true, ADC_CAPTURE_RING_BITS);
 
-    // Run "forever" and stop it ourselves. 0x0FFFFFFF samples is 9 minutes at
-    // 500 ksps; the timeout below fires long before that.
-    const uint32_t COUNT0 = 0x0FFFFFFFu;
+    // Run up to COUNT0 (timeout_ms + acq_ms already verified strictly below
+    // COUNT0 - ADC_CAPTURE_MAX_SAMPLES above).
     dma_channel_configure(s_dma_chan, &c, s_buf, &adc_hw->fifo, COUNT0, true);
     adc_run(true);
 
@@ -3684,6 +3727,7 @@ adc_trig_result_t adc_capture_triggered(uint chan, size_t n_samples, uint32_t ra
         // Include baseline, pre-trigger wait, and post-trigger fill in ONE on-rail budget.
         if (latched && time_us_64() - blind_start_us >= (uint64_t)ADC_LATCHED_CAPTURE_MAX_MS * 1000u) break;
         uint64_t written = COUNT0 - dma_channel_hw_addr(s_dma_chan)->transfer_count;
+        if (written >= (uint64_t)COUNT0) { res = ADC_TRIG_ERROR; break; }
 
         if (trig == UINT64_MAX) {
             // Never scan a sample the DMA has already overwritten. If we fell a
@@ -3725,6 +3769,15 @@ adc_trig_result_t adc_capture_triggered(uint chan, size_t n_samples, uint32_t ra
         res = ADC_TRIG_ERROR;
     } else if (st.read_error || st.write_error) {
         res = ADC_TRIG_ERROR;
+    } else if (res == ADC_TRIG_OK) {
+        // W1-15: Prove from the final retired transfer count (after DMA stop)
+        // that [trig - pre, trig + post) was never overwritten by a ring wrap.
+        const uint64_t written_final = (uint64_t)COUNT0 - (uint64_t)dma_channel_hw_addr(s_dma_chan)->transfer_count;
+        if (written_final < trig + post || (written_final - (trig - pre)) > (uint64_t)CAP) {
+            s_overran = true;
+            fault_raise(FAULT_ADC_OVERRUN);
+            res = ADC_TRIG_ERROR;
+        }
     }
 
     if (res == ADC_TRIG_OK) {

@@ -83,6 +83,7 @@ static strobe_budget_t    s_budget;
 static strobe_live_shot_t s_shot;
 static uint16_t           s_wave[STROBE_LIVE_WAVE_MAX_SAMPLES];
 static size_t             s_wave_n;
+static uint32_t           s_wave_gen;         // W1-12: bumped on every s_wave clear/write
 
 // --- Camera-gated burst (Phase 7 dry + WP5 live detected shot) ---------------
 typedef enum {
@@ -363,7 +364,8 @@ static strobe_live_t live_inputs(bool pacing, float booking_mc) {
     l.adc_idle       = adc_engine_mode() == ADC_MODE_IDLE && adc_ring_running();
     l.gate_hw_match  = gate_hw_matches();
     l.gate_level     = s_gate_level;
-    l.current_detected = s_shot.valid && s_shot.meas.detected;
+    l.current_detected = s_shot.valid && s_shot.meas.verdict == STROBE_VERDICT_OK &&
+                         s_shot.load_matched;
     l.gate_proven    = s_live_proven;
     l.session_cap    = s_live_cap;
     l.interval_ok    = !pacing || strobe_live_interval_ok(time_us_64(), s_live_last_fire_us);
@@ -732,7 +734,7 @@ static strobe_result_t run_dry(const strobe_burst_t *b, uint32_t max_width_us) {
 // and only if that firing measured STROBE_6D_MIN_A..STROBE_6D_MAX_A.
 static bool clamptest_level_ok(void) {
     return s_shot.valid && s_shot.gate_level == s_gate_level
-        && s_shot.meas.verdict == STROBE_VERDICT_OK && s_shot.meas.detected
+        && s_shot.meas.verdict == STROBE_VERDICT_OK && s_shot.load_matched
         && s_shot.meas.max_amps >= STROBE_6D_MIN_A
         && s_shot.meas.max_amps <= STROBE_6D_MAX_A;
 }
@@ -807,7 +809,17 @@ static strobe_result_t run_live(const strobe_burst_t *b, uint32_t max_width_us) 
                                                   : STROBE_LIVE_EXIT_RUN, STROBE_OK);
         return r;
     }
-    s_live_last_fire_us = t_en ? t_en : 1u;
+    // W1-5 & W1-6: PIO was enabled and the burst possibly fired. Mark
+    // live_fired and conservatively extend the pacing and rolling 10 s charge
+    // booking to burst completion / engine stop (matching gated_finish()) so a
+    // multi-ms manual burst cannot straddle window expiry and exceed 30 mC / 10 s.
+    r.live_fired = true;
+    {
+        const uint64_t t_done = time_us_64();
+        if (t_en && t_en > s_live_last_fire_us) s_live_last_fire_us = t_en;
+        live_extend_pacing(t_done);
+        if (s_live_last_fire_us == 0u) s_live_last_fire_us = 1u;
+    }
 
     busy_wait_us(STROBE_LIVE_POST_US);
 
@@ -833,10 +845,12 @@ static strobe_result_t run_live(const strobe_burst_t *b, uint32_t max_width_us) 
     uint64_t t_stop = 0;
     size_t   w_stop = 0;
     bool err = false;
+    s_wave_gen++;
     size_t got = adc_ring_freeze_copy(ADC_CH_CURRENT, since, s_wave,
                                       STROBE_LIVE_WAVE_MAX_SAMPLES, &err, &t_stop, &w_stop);
     adc_engine_set_mode(ADC_MODE_IDLE);
     s_wave_n = got;
+    s_wave_gen++;
     r.readback_err = err;
 
     const uint32_t cps     = adc_cycles_per_sample();
@@ -865,6 +879,22 @@ static strobe_result_t run_live(const strobe_burst_t *b, uint32_t max_width_us) 
     s_shot.cov_snapshots = same;
     s_shot.covered       = covered;
     strobe_live_measure(s_wave, got, pre, r.burst.count, &s_shot.meas);
+
+    // W1-3: Require schedule-matched current pulses for load proof; any pulse
+    // strictly inside a known dark interval is abnormal (NOISY), never load proof.
+    {
+        const uint64_t wave_span_us = (uint64_t)got * (uint64_t)STROBE_LIVE_SAMPLE_US;
+        const uint64_t t_s0         = (t_stop >= wave_span_us) ? (t_stop - wave_span_us) : 0u;
+        const int64_t  en_in_wave   = (int64_t)t_en - (int64_t)t_s0;
+        strobe_schedule_match_t sm;
+        strobe_live_match_uniform(&s_shot.meas, s_wave, r.burst.width_us, r.burst.gap_us,
+                                  r.burst.count, en_in_wave, &sm);
+        s_shot.load_matched   = (sm.matched_pulses > 0u);
+        s_shot.unmatched_runs = sm.unmatched_runs;
+        if (s_shot.meas.verdict == STROBE_VERDICT_OK && sm.unmatched_runs > 0u) {
+            s_shot.meas.verdict = STROBE_VERDICT_NOISY;
+        }
+    }
     s_live_firing = false;
     s_last = r;
 
@@ -881,10 +911,12 @@ static strobe_result_t run_live(const strobe_burst_t *b, uint32_t max_width_us) 
     } else if (r.outcome != STROBE_RUN_OK) {
         live_exit(STROBE_LIVE_EXIT_RUN, STROBE_OK);
     } else if (err || v == STROBE_VERDICT_NO_DATA) {
+        r.outcome = STROBE_RUN_READBACK_LOST;   // W1-6: fired, readback unusable
+        s_last = r;
         live_exit(STROBE_LIVE_EXIT_READBACK, STROBE_OK);
     } else if (v != STROBE_VERDICT_OK) {            // NOISY or SHAPE
         live_exit(STROBE_LIVE_EXIT_SHAPE, STROBE_OK);
-    } else if (strobe_live_open_load_detected(r.gate_level, s_shot.meas.detected)) {
+    } else if (strobe_live_open_load_detected(r.gate_level, s_shot.load_matched)) {
         r.outcome = STROBE_RUN_OPEN_LOAD;   // IRQ0 is real; the measurement did not pass
         s_last = r;
         live_exit(STROBE_LIVE_EXIT_OPEN_LOAD, STROBE_OK);
@@ -928,6 +960,8 @@ const char *strobe_run_text(strobe_run_t r) {
         case STROBE_RUN_GATE_HELD:   return "NOT FIRED -- stopped with the camera gate still closed";
         case STROBE_RUN_GATE_CUT:    return "CUT SHORT -- stopped after the camera gate opened, before IRQ0";
         case STROBE_RUN_OPEN_LOAD:   return "completed, IRQ0 seen -- OPEN LOAD: no LED current detected";
+        case STROBE_RUN_READBACK_LOST:
+            return "FIRED (or possibly fired) -- ADC0 readback unusable";
         case STROBE_RUN_NO_GATE:     return "NOT FIRED -- the engine was not holding at the camera gate";
     }
     return "?";
@@ -1086,7 +1120,14 @@ static void gated_finish(strobe_run_t outcome) {
     bool emitted = false;
     s_gated_r.gate = gated_stop_witness_ex(&emitted);
     if (s_gated_r.live) {
-        s_gated_r.live_fired = s_gated_r.live_fired || emitted;
+        s_gated_r.live_fired = s_gated_r.live_fired || emitted || s_gated_emitted;
+        // W1-6: Never report STROBE_RUN_NO_ADC ("NOT FIRED") once emission was
+        // witnessed or the gate is not proved CLOSED.
+        if (outcome == STROBE_RUN_NO_ADC &&
+            (s_gated_r.gate != STROBE_GATE_CLOSED || s_gated_r.live_fired ||
+             s_gated_phase_a_irq)) {
+            outcome = STROBE_RUN_READBACK_LOST;
+        }
         // F4: Conservatively extend pacing & rolling 10 s charge booking on EVERY
         // live exit where the gate was not proved CLOSED.
         if (s_gated_r.gate != STROBE_GATE_CLOSED || s_gated_r.live_fired ||
@@ -1094,6 +1135,9 @@ static void gated_finish(strobe_run_t outcome) {
             live_extend_pacing(time_us_64());
         }
     }
+    // Resolve the provisional stop against the frozen witness BEFORE publishing s_last.
+    if (outcome == STROBE_RUN_GATE_HELD &&
+        (s_gated_r.gate != STROBE_GATE_CLOSED || s_gated_r.live_fired)) outcome = STROBE_RUN_GATE_CUT;
     s_gated_r.outcome     = outcome;
     s_gated_r.observed_us = (uint32_t)(time_us_64() - s_gated_t0);
     engine_stop_pio_nb();
@@ -1537,12 +1581,17 @@ static bool gated_live_launch_phase_b(void) {
     restore_interrupts(irq);
 
     s_gated_phase = GATED_LIVE_TAIL_RUN;
-    // Mark unwatched tail slots as STROBE_PEAK_MA_UNWATCHED ONLY now that Phase B launched!
+    // W1-15: Do NOT stamp unwatched tail slots STROBE_PEAK_MA_UNWATCHED at
+    // launch; stamp them ONLY when Phase B verifiably completes STROBE_IRQ so
+    // an END-cut / aborted tail never looks identical to a verified-complete tail.
+    return true;
+}
+
+static void gated_mark_tail_complete(void) {
     for (uint32_t i = s_gated_watch_plan.n_watched;
          i < s_gated_profile.count && i < STROBE_PROFILE_MAX_PULSES; i++) {
         s_gated_peak_ma[i] = (uint16_t)STROBE_PEAK_MA_UNWATCHED;
     }
-    return true;
 }
 
 // F6: Step 1 of non-blocking watch completion: capture SRAM alarm snapshot +
@@ -1565,7 +1614,9 @@ static bool gated_live_poll_drain(void) {
     if (nbs == ADC_NB_STOP_FAIL) {
         s_gated_copy_err    = true;
         s_gated_copy_flags  = adc_ring_freeze_flags();
+        s_wave_gen++;
         s_wave_n            = 0u;
+        s_wave_gen++;
         s_gated_copy_t_stop = time_us_64();
         s_gated_copy_total  = adc_ring_total_samples();
         adc_ring_release_frozen_burst();
@@ -1579,9 +1630,11 @@ static bool gated_live_poll_drain(void) {
     size_t w_stop = 0u;
     s_gated_copy_t_stop = 0u;
     s_gated_copy_err    = false;
+    s_wave_gen++;
     s_wave_n = adc_ring_nb_copy(ADC_CH_CURRENT, since, s_wave,
                                 STROBE_LIVE_WAVE_MAX_SAMPLES,
                                 &s_gated_copy_err, &s_gated_copy_t_stop, &w_stop);
+    s_wave_gen++;
     // V153-N1: Capture BURST freeze_flags IMMEDIATELY before any subsequent IDLE restore!
     s_gated_copy_flags = adc_ring_freeze_flags();
     s_gated_copy_total = adc_ring_total_samples();
@@ -1656,7 +1709,7 @@ static void gated_live_analyse(void) {
     const uint64_t wave_span_us = (uint64_t)got * (uint64_t)STROBE_LIVE_SAMPLE_US;
     const uint64_t t_s0         = (t_stop >= wave_span_us) ? (t_stop - wave_span_us) : 0u;
     const int64_t  fire_in_wave = (int64_t)s_gated_fire_us - (int64_t)t_s0;
-    strobe_live_assign_pulse_peaks(&s_shot.meas,
+    strobe_live_assign_pulse_peaks(&s_shot.meas, s_wave,
                                    s_gated_profile.t_rise_us,
                                    s_gated_profile.width_us,
                                    n_watched,
@@ -1664,6 +1717,24 @@ static void gated_live_analyse(void) {
                                    fire_in_wave,
                                    false,
                                    s_gated_peak_ma);
+    // W1-3: Require schedule-matched current pulses for load proof; any pulse
+    // strictly inside a known dark gap is an abnormal waveform (NOISY) and
+    // must never authorize Phase B or advance the staircase.
+    {
+        strobe_schedule_match_t sm;
+        strobe_live_match_schedule(&s_shot.meas, s_wave,
+                                   s_gated_profile.t_rise_us,
+                                   s_gated_profile.width_us,
+                                   n_watched,
+                                   fire_in_wave,
+                                   4,
+                                   &sm);
+        s_shot.load_matched   = (sm.matched_pulses > 0u);
+        s_shot.unmatched_runs = sm.unmatched_runs;
+        if (s_shot.meas.verdict == STROBE_VERDICT_OK && sm.unmatched_runs > 0u) {
+            s_shot.meas.verdict = STROBE_VERDICT_NOISY;
+        }
+    }
 
     // Most severe faults FIRST (F3: even if a 37 ms stall caused the pre-armed
     // hardware alarm to halt slightly before freeze_rel_us, any captured STUCK_ON
@@ -1702,12 +1773,13 @@ static void gated_live_analyse(void) {
         return;
     }
 
-    // F1: Require FULL mandatory watched coverage with ZERO unsampled POST credit!
-    // Compare witnessed stop time directly against t_fire + watch_end_us
-    // (e.g. 30,000 us for putter / bin 4, or last_end for straddling/full bursts).
+    // F1 + W1-6: Phase A emission & completion were witnessed above. Require
+    // FULL mandatory watched coverage with ZERO unsampled POST credit; if
+    // readback is unusable, report STROBE_RUN_READBACK_LOST (never "NOT FIRED").
     const bool span_short = (t_stop < s_gated_fire_us + (uint64_t)s_gated_watch_plan.watch_end_us);
     if (err || span_short || v == STROBE_VERDICT_NO_DATA) {
-        gated_finish(STROBE_RUN_NO_ADC);
+        s_gated_r.live_fired = true;
+        gated_finish(STROBE_RUN_READBACK_LOST);
         s_live_firing   = false;
         s_live_inflight = false;
         s_gated_live    = false;
@@ -1722,7 +1794,10 @@ static void gated_live_analyse(void) {
         live_exit(STROBE_LIVE_EXIT_SHAPE, STROBE_OK);
         return;
     }
-    if (strobe_live_open_load_detected(s_gated_r.gate_level, s_shot.meas.detected)) {
+    // The below-307 blind staircase applies to watched pulses, not to an
+    // unwatched tail. Never release Phase B without load proof from this shot.
+    if ((!s_gated_watch_plan.full_burst && !s_shot.load_matched) ||
+        strobe_live_open_load_detected(s_gated_r.gate_level, s_shot.load_matched)) {
         // Phase A completed. Only a profile with an unlaunched tail was cut short.
         s_gated_r.irq_seen = s_gated_watch_plan.full_burst;
         gated_finish(s_gated_r.irq_seen ? STROBE_RUN_OPEN_LOAD : STROBE_RUN_GATE_CUT);
@@ -2218,7 +2293,8 @@ strobe_gated_t strobe_gated_poll(strobe_result_t *out) {
                                 // Existing stop alarm preserved intact; wait for it to freeze!
                                 s_gated_retarget_failed = true;
                             } else {
-                                gated_finish(STROBE_RUN_NO_ADC);
+                                s_gated_r.live_fired = true;
+                                gated_finish(STROBE_RUN_READBACK_LOST);
                                 adc_engine_ensure_idle_nb();
                                 s_live_firing   = false;
                                 s_live_inflight = false;
@@ -2318,8 +2394,10 @@ strobe_gated_t strobe_gated_poll(strobe_result_t *out) {
                     gated_finish(STROBE_RUN_GATE_CUT);
                     live_exit(STROBE_LIVE_EXIT_RUN, STROBE_OK);
                 } else if (pio_interrupt_get(pio, STROBE_IRQ)) {
-                    // F5: Advance pacing & rolling charge booking to actual tail completion.
+                    // F5 + W1-15: Advance pacing & rolling charge booking to actual
+                    // tail completion, and mark unwatched tail slots complete NOW.
                     strobe_phase_b_irq_disarm();
+                    gated_mark_tail_complete();
                     live_extend_pacing(now);
                     s_gated_r.irq_seen = true;
                     s_live_firing      = false;
@@ -2369,12 +2447,13 @@ strobe_gate_seen_t strobe_gated_cancel(strobe_result_t *out) {
         // up means it completed and was simply not polled yet.
         if (pio_interrupt_get(STROBE_PIO, STROBE_IRQ) &&
             (!was_live || s_gated_phase == GATED_LIVE_TAIL_RUN)) {
+            if (was_live && s_gated_phase == GATED_LIVE_TAIL_RUN) {
+                gated_mark_tail_complete();
+            }
             s_gated_r.irq_seen = true;
             gated_finish(STROBE_RUN_OK);
         } else {
             gated_finish(STROBE_RUN_GATE_HELD);
-            if (s_gated_r.outcome == STROBE_RUN_GATE_HELD && s_gated_r.gate != STROBE_GATE_CLOSED)
-                s_gated_r.outcome = STROBE_RUN_GATE_CUT;
         }
         if (was_live) {
             s_live_firing        = false;
@@ -2423,7 +2502,9 @@ strobe_refusal_t strobe_live_arm(void) {
     s_live_proven   = 0;                 // the staircase starts again from zero
     s_live_cap      = 0;                 // and no cap until a cal solves
     memset(&s_shot, 0, sizeof(s_shot));
+    s_wave_gen++;
     s_wave_n        = 0;
+    s_wave_gen++;
     return STROBE_OK;
 }
 
@@ -2470,6 +2551,8 @@ size_t strobe_live_wave(const uint16_t **samples) {
     return s_wave_n;
 }
 
+uint32_t strobe_live_wave_gen(void) { return s_wave_gen; }
+
 const char *strobe_live_exit_text(strobe_live_exit_t e) {
     switch (e) {
         case STROBE_LIVE_EXIT_NONE:        return "not armed since boot";
@@ -2482,7 +2565,7 @@ const char *strobe_live_exit_text(strobe_live_exit_t e) {
         case STROBE_LIVE_EXIT_READBACK:    return "ADC0 readback unusable";
         case STROBE_LIVE_EXIT_RUN:         return "a firing timed out or was aborted";
         case STROBE_LIVE_EXIT_SHAPE:       return "the current was not one clean pulse per pulse fired";
-        case STROBE_LIVE_EXIT_OPEN_LOAD:   return "no LED current detected at >= 30 % gate (open load?)";
+        case STROBE_LIVE_EXIT_OPEN_LOAD:   return "no schedule-matched LED current at the 30 % guard or before an unwatched tail (open load?)";
     }
     return "?";
 }
@@ -2524,7 +2607,7 @@ static bool cal_fire(strobe_cal_t *c, strobe_cal_point_t *p) {
     if (!s_live) { c->res = STROBE_CAL_RES_LIVE_LOST; return false; }
     if (r.outcome != STROBE_RUN_OK) { c->res = STROBE_CAL_RES_ABORTED; return false; }
     p->level    = r.gate_level;
-    p->detected = s_shot.meas.detected;
+    p->detected = s_shot.load_matched;
     p->amps     = p->detected ? s_shot.meas.max_amps : 0.0f;
     return true;
 }

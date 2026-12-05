@@ -24,6 +24,8 @@ static bool     s_rail_checked;    // POWERING_ON: the one-shot under-load check
 static bool     s_pi_seen;         // BENCH_RUNNING: 3V3 high, debounce in progress
 static uint32_t s_t_pi_seen;
 static bool     s_clean_off;       // SHUTTING_DOWN saw the Pi down: FORCE_OFF is no power cut
+static bool     s_shut_down_seen;  // SHUTTING_DOWN: down indication seen, debounce running
+static uint32_t s_t_shut_down_seen;
 static bool     s_force_off_to_fault; // FORCE_OFF cut a latched PS_FAULT: stay in unlatched PS_FAULT
 
 static const char *const k_state_names[PS__COUNT] = {
@@ -158,7 +160,9 @@ static bool supply_lost(void) {
     float v = 0.0f;
     adc_5vin_status_t s = adc_5vin_read(&v);
     if (s == ADC_5VIN_NOT_SAMPLED) return false;
-    if (s != ADC_5VIN_FRESH || v < V5_MIN_SUSTAINED) {
+    const bool ok = s_v5_low ? adc_5vin_sustained_recover_ok(v)
+                             : adc_5vin_sustained_ok(v);
+    if (s != ADC_5VIN_FRESH || !ok) {
         s_v5_unreadable = (s != ADC_5VIN_FRESH);
         if (!s_v5_low) { s_v5_low = true; s_t_v5_low_since = t; return false; }
         return (t - s_t_v5_low_since) >= V5_LOW_DEBOUNCE_MS;
@@ -284,6 +288,8 @@ void power_fsm_init(void) {
     s_rail_checked = false;
     s_pi_seen = false;
     s_clean_off = false;
+    s_shut_down_seen = false;
+    s_t_shut_down_seen = 0u;
     s_force_off_to_fault = false;
     watch_reset();
     v5_monitor_reset();
@@ -369,6 +375,8 @@ static void begin_shutdown(void) {
     // pi_lines_service() starts at the end of this step.
     s_t_shutdown_req = now_ms();
     s_clean_off = false;
+    s_shut_down_seen = false;
+    s_t_shut_down_seen = 0u;
     telemetry_count(TELE_PI_SHUTDOWN_REQ);
     enter(PS_SHUTTING_DOWN);
 }
@@ -439,7 +447,7 @@ void power_fsm_step(void) {
             enter(PS_FAULT);
             break;
         }
-        if (v5 < V5_MIN_FOR_LATCH) {
+        if (!adc_5vin_latch_ok(v5)) {
             fault_raise(FAULT_USB_POWER_ONLY);
             enter(PS_FAULT);
             break;
@@ -540,6 +548,11 @@ void power_fsm_step(void) {
                 enter(PS_PI_BOOTING);
                 break;
             }
+            // W1-11: While late-Pi presence is debouncing (100 ms), defer ordinary
+            // shutdown / short-press until presence settles instead of falling
+            // through to PS_FORCE_OFF and hard-cutting a booting Pi. The 5 s
+            // long-press and `forceoff` escape hatch above remain active.
+            break;
         } else {
             s_pi_seen = false;
         }
@@ -552,7 +565,8 @@ void power_fsm_step(void) {
         break;
 
     case PS_SHUTTING_DOWN: {
-        uint32_t t = since(s_t_shutdown_req);
+        uint32_t now = now_ms();
+        uint32_t t = now - s_t_shutdown_req;
 
         // The request pulse on J8.37 is pi_lines_service()'s: asserted until
         // PI_SHUTDOWN_PULSE_MS, then deasserted (or released, once the Pi's 3V3
@@ -563,6 +577,16 @@ void power_fsm_step(void) {
         (void)take_short_press();
         s_req_shutdown = false;
 
+        // W1-1: Track continuous debounced down indication (PI_DOWN_DEBOUNCE_MS,
+        // matching watch_pi_down()) so a 1-step glitch on RPI5_ON after holdoff
+        // cannot open the latch prematurely.
+        if (!power_pi_is_down()) {
+            s_shut_down_seen = false;
+        } else if (!s_shut_down_seen) {
+            s_shut_down_seen = true;
+            s_t_shut_down_seen = now;
+        }
+
         // Two guard times, both load-bearing.
         //
         // MIN_HOLDOFF is an absolute floor: never drop the latch sooner than
@@ -571,7 +595,7 @@ void power_fsm_step(void) {
         // mid-filesystem-sync.
         if (t < PI_SHUTDOWN_MIN_HOLDOFF_MS) break;
 
-        if (power_pi_is_down()) {
+        if (s_shut_down_seen && (now - s_t_shut_down_seen) >= PI_DOWN_DEBOUNCE_MS) {
             // An orderly end: FORCE_OFF is no power cut, and neither is a reset
             // from here on. The count and that change are ONE mirror commit, so a
             // reset on either side of it is counted once: as a cut before it, as

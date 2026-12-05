@@ -20,9 +20,9 @@ void cli_service(void);   // non-blocking; call from the core 0 superloop
 // own power needs `confirm`, and `off` runs only as the orderly shutdown).
 // `line` is modified (split in place). Prints as a USB command does; the caller
 // routes the output. Called only from the superloop, never from inside a
-// command. Returns CLI_REMOTE_RAN, or CLI_REMOTE_PI_RULE if that rule refused it
-// (nothing ran).
-typedef enum { CLI_REMOTE_RAN = 0, CLI_REMOTE_PI_RULE } cli_remote_t;
+// command. Returns CLI_REMOTE_RAN, CLI_REMOTE_PI_RULE if that rule refused it
+// (nothing ran), or CLI_REMOTE_BUSY if shot_busy() refused it (nothing ran).
+typedef enum { CLI_REMOTE_RAN = 0, CLI_REMOTE_PI_RULE, CLI_REMOTE_BUSY } cli_remote_t;
 cli_remote_t cli_run_remote(char *line);
 
 // After a Pi command printed on the USB console: a fresh prompt, with whatever

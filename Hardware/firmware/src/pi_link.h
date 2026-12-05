@@ -42,12 +42,18 @@ void pi_link_init(void);
 // Superloop: read what arrived, answer one request at a time, send.
 void pi_link_service(void);
 
+// A successful arm starts ADC acquisition inside the command. Deliver the full
+// ticket reply to the Pi if present; USB gets a short best-effort line, never
+// a blocking write (shot status/config remain available via the Pi link).
+void pi_link_arm_ack(const char *ticket_text, bool live);
+
 typedef struct {
     bool     ready;          // UART and RX DMA set up
     bool     connected;      // GPIO36/37 on UART1: a Pi is up
     uint32_t baud;           // what the UART divider gives
     uint32_t connects;       // times the lines were connected
     uint32_t rx_bytes, tx_bytes;
+    uint32_t rx_overruns;    // W1-16: UART1 RX FIFO/DMA ring overrun or continuity breaks
     uint32_t frames, crc_errors, gap_drops, junk;
     uint32_t requests, unknown;   // answered; of those, unknown types
     uint8_t  last_type;      // the last request answered
@@ -57,12 +63,14 @@ typedef struct {
     uint32_t cli_tickets;    // tickets issued
     uint32_t cli_runs;       // command lines run (refusals by the CLI's own guards included)
     uint32_t cli_rule;       // refused by the Pi-only power rule (nothing ran)
+    uint32_t cli_busy;       // W1-7: refused with LINK_E_BUSY while shot_busy() (nothing ran)
     uint32_t cli_repeats;    // resends and CLI_ABORTs answered from the record, nothing run
     uint32_t cli_cancelled;  // tickets cancelled before they ran
     uint32_t cli_refused;    // CLI or CLI_ABORT refused: malformed, another session, stale
     uint32_t cli_stop_asked; // commands a stop was asked of (a CLI_ABORT, or a key on USB)
     uint32_t cli_stopped;    // ...of those, commands that acted on it and ended early
     uint32_t cli_dropped;    // frames that arrived while a command ran, other than its abort
+    uint32_t cli_echo_dropped; // W1-16: busy-shot deferred USB echoes dropped when queue full
 } pi_link_stat_t;
 
 void pi_link_status(pi_link_stat_t *out);

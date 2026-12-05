@@ -183,7 +183,12 @@ int main(void) {
     // `wdog on` arms it for a session. Phase 8 will want it re-evaluated as the
     // FSM enters and leaves PS_RUNNING; the hook is pitrac_watchdog_enable()
     // and the decision belongs in power_fsm.c next to those transitions.
-    pitrac_watchdog_enable(false);
+    //
+    // W1-16: Only disarm the boot watchdog once boot_info_valid proved whether
+    // this boot was a ROM trial (never disarm an unbought trial's rollback WDT).
+    if (fwu_port_layout()->boot_info_valid) {
+        pitrac_watchdog_enable(false);
+    }
 
     // The superloop. pitrac_service() IS the background work -- the FSM, the
     // detect FIFO, the indicators -- and every blocking command path reaches the

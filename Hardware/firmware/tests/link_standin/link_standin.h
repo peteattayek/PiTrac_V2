@@ -28,6 +28,10 @@ typedef struct stdio_driver {
     void (*out_chars)(const char *buf, int len);
     void (*out_flush)(void);
 } stdio_driver_t;
+extern stdio_driver_t stdio_usb;
+bool stdio_usb_connected(void);
+uint32_t save_and_disable_interrupts(void);
+void restore_interrupts(uint32_t state);
 void stdio_set_driver_enabled(stdio_driver_t *driver, bool enabled);
 void stdio_flush(void);
 
@@ -35,7 +39,8 @@ void stdio_flush(void);
 uint32_t get_rand_32(void);
 
 // --- UART ---------------------------------------------------------------------
-typedef struct { volatile uint32_t dr; } uart_hw_t;
+typedef struct { volatile uint32_t dr; volatile uint32_t rsr; } uart_hw_t;
+#define UART_UARTRSR_OE_BITS 0x00000008u
 typedef struct uart_inst uart_inst_t;
 extern uart_inst_t *const standin_uart1;
 #define uart1 standin_uart1
@@ -50,9 +55,9 @@ bool       uart_is_writable(uart_inst_t *uart);
 void       uart_putc_raw(uart_inst_t *uart, char c);
 
 // --- DMA ----------------------------------------------------------------------
-// write_addr holds a host pointer here; pi_link.c's ring_w() takes the low 32
-// bits of it and of the ring's address, as it does on the board.
-typedef struct { volatile uintptr_t write_addr; } dma_channel_hw_t;
+// write_addr holds a host pointer here; transfer_count decrements per received
+// byte (RP2350 normal mode) so pi_link.c tracks ring continuity & overruns.
+typedef struct { volatile uintptr_t write_addr; volatile uint32_t transfer_count; } dma_channel_hw_t;
 typedef struct { dma_channel_hw_t ch[16]; } dma_hw_t;
 extern dma_hw_t *const dma_hw;
 enum dma_channel_transfer_size { DMA_SIZE_8 = 0, DMA_SIZE_16 = 1, DMA_SIZE_32 = 2 };

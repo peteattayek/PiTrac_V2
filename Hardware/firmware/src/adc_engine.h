@@ -526,6 +526,21 @@ typedef enum {
 } adc_5vin_status_t;
 
 adc_5vin_status_t adc_5vin_read(float *volts);
+// W1-2 + F2: Trim-independent raw-code USB-only veto paired with the voltage
+// thresholds (not a USB presence detector). Recorded USB-only STANDBY peak is
+// ~2851 raw counts (Board 1: 4.885 V at scale 1.0630, PROGRESS.md:1188,
+// COM5_2026_10_06.10.27.35.350.txt). Adding 24 counts (~39 mV) for ADC/port
+// variance gives V5IN_USB_RAW_MAX = 2875 (4.634 V untrimmed; <= 5.028 V even
+// at V5IN_SCALE_MAX = 1.085), and V5IN_USB_RAW_RECOVER_HYST = 16 counts (~26 mV,
+// recovery floor 2891) prevents alternating boundary chatter from resetting the
+// 500 ms low-supply debounce or admitting blind captures, while true external
+// supplies >= 5.05 V (Board 4 raw 2906+, Board 5 raw 2932+/3018 nominal, CR-03
+// raw 3133+) clear every gate cleanly.
+#define V5IN_USB_RAW_MAX           2875u
+#define V5IN_USB_RAW_RECOVER_HYST  16u
+bool adc_5vin_latch_ok(float fresh_volts);
+bool adc_5vin_sustained_ok(float fresh_volts);
+bool adc_5vin_sustained_recover_ok(float fresh_volts);
 
 // DISPLAY ONLY: adc_5vin_read()'s value, fresh when it can be, else the last
 // good one. Pair it with adc_5vin_age_ms(); never base a decision on it.
@@ -540,7 +555,19 @@ uint32_t adc_5vin_age_ms(void);
 // back ~5.9% low (measured: true 5.200 V reads as 4.893 V). Without that default
 // the firmware mistakes a good bench supply for USB power and refuses to latch.
 // `adc5vcal` trims per-unit on top. See adc_engine.c for the full note.
-void     adc_set_5vin_scale(float s);
+//
+// W1-2 + F2: Tightened trim envelope [0.95, 1.085]. Covers Rev V1 (1.063 nominal;
+// measured trims include Board 5 1.0688, Board 1 1.0694, Board 4 1.0781) and
+// future CR-03 (1.000 nominal), while ensuring raw codes through V5IN_USB_RAW_MAX
+// (2875 * 6.6 / 4095 * 1.085 = 5.028 V) can NEVER clear V5_MIN_FOR_LATCH (5.05 V).
+#define V5IN_SCALE_MIN   0.95f
+#define V5IN_SCALE_MAX   1.085f
+
+static inline bool adc_5vin_scale_valid(float s) {
+    return s >= V5IN_SCALE_MIN && s <= V5IN_SCALE_MAX;
+}
+
+bool     adc_set_5vin_scale(float s);
 float    adc_get_5vin_scale(void);
 float    adc_default_5vin_scale(void);
 

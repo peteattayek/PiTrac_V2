@@ -1517,12 +1517,12 @@ static bool wp5_watch_plan_and_boundary(void) {
         const uint32_t tr2[4] = { 0u, 400u, 35000u, 65000u };
         const uint32_t tw2[4] = { 20u, 20u, 20u, 20u };
         uint16_t ma[STROBE_BURST_MAX_PULSES];
-        strobe_live_assign_pulse_peaks(&m, tr2, tw2, 2u, 4u, 200, true, ma);
+        strobe_live_assign_pulse_peaks(&m, buf, tr2, tw2, 2u, 4u, 200, true, ma);
         CHECK(ma[0] == 0u);
         CHECK(ma[1] >= 8700u && ma[1] <= 9100u);
         CHECK(ma[2] == STROBE_PEAK_MA_UNWATCHED && ma[3] == STROBE_PEAK_MA_UNWATCHED);
         // When tail_fired == false, tail slots stay 0!
-        strobe_live_assign_pulse_peaks(&m, tr2, tw2, 2u, 4u, 200, false, ma);
+        strobe_live_assign_pulse_peaks(&m, buf, tr2, tw2, 2u, 4u, 200, false, ma);
         CHECK(ma[0] == 0u && ma[1] >= 8700u && ma[2] == 0u && ma[3] == 0u);
     }
 
@@ -1824,6 +1824,127 @@ static bool v161_f1_radix_median_and_descending_plateaus(void) {
     return true;
 }
 
+// W1-3: Schedule-matched load proof vs unmatched dark-gap transient.
+static bool w1_3_schedule_matched_load_proof(void) {
+    // 2 pulses scheduled at t_rise = 0 us and 2000 us (width 20 us), fire_in_wave = 200 us.
+    // Inject ONE clean 5 A pulse strictly inside the dark gap at wave offset 1000 us
+    // (800 us after pulse 0, 1200 us before pulse 1) with 0 A in both scheduled windows.
+    static uint16_t w[2000];
+    for (size_t i = 0; i < 2000u; i++) w[i] = 10u;
+    const uint16_t c5a = code_for(5.0f, 10);
+    for (size_t i = 500u; i < 510u; i++) w[i] = c5a; // 1000..1020 us (dark gap!)
+    strobe_live_meas_t m;
+    strobe_live_measure(w, 2000u, 80u, 2u, &m);
+    CHECK(m.verdict == STROBE_VERDICT_OK && m.detected && m.n_pulses == 1u);
+
+    const uint32_t tr[2] = { 0u, 2000u };
+    const uint32_t tw[2] = { 20u, 20u };
+    strobe_schedule_match_t sm;
+    strobe_live_match_schedule(&m, w, tr, tw, 2u, 200, 4, &sm);
+    CHECK(sm.matched_pulses == 0u && sm.unmatched_runs == 1u);
+
+    // Same for uniform manual burst (2 x 20 us, gap 1980 us)
+    strobe_live_match_uniform(&m, w, 20u, 1980u, 2u, 200, &sm);
+    CHECK(sm.matched_pulses == 0u && sm.unmatched_runs == 1u);
+
+    // Now place a clean pulse inside scheduled pulse 0 (204..224 us = sample 102..112):
+    for (size_t i = 0; i < 2000u; i++) w[i] = 10u;
+    for (size_t i = 102u; i < 112u; i++) w[i] = c5a;
+    strobe_live_measure(w, 2000u, 80u, 2u, &m);
+    strobe_live_match_schedule(&m, w, tr, tw, 2u, 200, 4, &sm);
+    CHECK(sm.matched_pulses == 1u && sm.unmatched_runs == 0u);
+    strobe_live_match_uniform(&m, w, 20u, 1980u, 2u, 200, &sm);
+    CHECK(sm.matched_pulses == 1u && sm.unmatched_runs == 0u);
+    return true;
+}
+
+// F1: Near-edge dark-interval transient ([+40, +60) us vs [+4, +24) us window),
+// exact half-open sample-boundary controls (last sample 2 us before window start,
+// and run starting right at window end), plus valid 5 us short-pulse tolerance.
+static bool f1_near_edge_and_sample_boundary_match(void) {
+    static uint16_t w[2000];
+    const uint16_t c5a = code_for(5.0f, 10);
+    const uint32_t tr[2] = { 0u, 2000u };
+    const uint32_t tw[2] = { 20u, 20u };
+    strobe_live_meas_t m;
+    strobe_schedule_match_t sm;
+    uint16_t ma[STROBE_BURST_MAX_PULSES];
+
+    // 1. Near-edge dark-interval transient [+40, +60) us after fire_in_wave=200
+    //    -> samples at 240..258 us (indices 120..129), while pulse 0 is [204, 224) us!
+    for (size_t i = 0; i < 2000u; i++) w[i] = 10u;
+    for (size_t i = 120u; i < 130u; i++) w[i] = c5a;
+    strobe_live_measure(w, 2000u, 80u, 2u, &m);
+    CHECK(m.verdict == STROBE_VERDICT_OK && m.n_pulses == 1u);
+    strobe_live_match_schedule(&m, w, tr, tw, 2u, 200, 4, &sm);
+    CHECK(sm.matched_pulses == 0u && sm.unmatched_runs == 1u);
+    strobe_live_match_uniform(&m, w, 20u, 1980u, 2u, 200, &sm);
+    CHECK(sm.matched_pulses == 0u && sm.unmatched_runs == 1u);
+    strobe_live_assign_pulse_peaks(&m, w, tr, tw, 2u, 2u, 200, false, ma);
+    CHECK(ma[0] == 0u && ma[1] == 0u);
+
+    // 2. Sample-boundary control: last above-floor sample at 2172 us
+    //    (start_us = 2160, samples = 7 -> start + width = 2174) against window
+    //    starting at 2174 us (and odd 2173 us) MUST NOT match!
+    for (size_t i = 0; i < 2000u; i++) w[i] = 10u;
+    for (size_t i = 1080u; i <= 1086u; i++) w[i] = c5a; // 2160..2172 us, width=14 -> end=2174
+    strobe_live_measure(w, 2000u, 80u, 2u, &m);
+    CHECK(m.n_pulses == 1u && m.pulse[0].start_us == 2160u && m.pulse[0].width_us == 14u);
+    const uint32_t tr_b[1] = { 1970u };
+    const uint32_t tw_b[1] = { 20u };
+    strobe_live_match_schedule(&m, w, tr_b, tw_b, 1u, 200, 4, &sm); // [2174, 2194)
+    CHECK(sm.matched_pulses == 0u && sm.unmatched_runs == 1u);
+    strobe_live_match_schedule(&m, w, tr_b, tw_b, 1u, 200, 3, &sm); // odd [2173, 2193)
+    CHECK(sm.matched_pulses == 0u && sm.unmatched_runs == 1u);
+    // Upper half-open boundary: run starting right at sched_end = 224 us ([224, 244))
+    // against [204, 224) MUST NOT match!
+    for (size_t i = 0; i < 2000u; i++) w[i] = 10u;
+    for (size_t i = 112u; i < 122u; i++) w[i] = c5a; // 224..242 us
+    strobe_live_measure(w, 2000u, 80u, 2u, &m);
+    strobe_live_match_schedule(&m, w, tr, tw, 2u, 200, 4, &sm);
+    CHECK(sm.matched_pulses == 0u && sm.unmatched_runs == 1u);
+
+    // 3. Valid minimum-width 5 us pulse [204, 209) with +-3 us alignment jitter
+    //    STILL has >= 1 sample strictly inside [204, 209) and matches cleanly!
+    const uint32_t tr_s[1] = { 0u };
+    const uint32_t tw_s[1] = { STROBE_MIN_WIDTH_US }; // 5 us -> [204, 209)
+    // Exact: samples 204, 206, 208
+    for (size_t i = 0; i < 2000u; i++) w[i] = 10u;
+    w[102] = w[103] = w[104] = c5a;
+    strobe_live_measure(w, 2000u, 80u, 1u, &m);
+    strobe_live_match_schedule(&m, w, tr_s, tw_s, 1u, 200, 4, &sm);
+    CHECK(sm.matched_pulses == 1u && sm.unmatched_runs == 0u);
+    // +3 us late: [207, 212) -> samples 208, 210 (208 is inside [204, 209))
+    for (size_t i = 0; i < 2000u; i++) w[i] = 10u;
+    w[104] = w[105] = c5a;
+    strobe_live_measure(w, 2000u, 80u, 1u, &m);
+    strobe_live_match_schedule(&m, w, tr_s, tw_s, 1u, 200, 4, &sm);
+    CHECK(sm.matched_pulses == 1u && sm.unmatched_runs == 0u);
+    // -3 us early: [201, 206) -> samples 202, 204 (204 is inside [204, 209))
+    for (size_t i = 0; i < 2000u; i++) w[i] = 10u;
+    w[101] = w[102] = c5a;
+    strobe_live_measure(w, 2000u, 80u, 1u, &m);
+    strobe_live_match_schedule(&m, w, tr_s, tw_s, 1u, 200, 4, &sm);
+    CHECK(sm.matched_pulses == 1u && sm.unmatched_runs == 0u);
+    /* Two dark-interval blips straddle the two samples of [203,208). The
+       detector merges their 2-sample dip; neither on-window sample conducts. */
+    for (size_t i = 0u; i < 2000u; i++) w[i] = 10u;
+    w[101] = w[104] = 10u + STROBE_LIVE_DETECT_MIN_CODES + 1u;
+    strobe_live_measure(w, 2000u, 80u, 1u, &m);
+    CHECK(m.verdict == STROBE_VERDICT_OK && m.n_pulses == 1u && m.pulse[0].samples == 4u);
+    strobe_live_match_schedule(&m, w, tr_s, tw_s, 1u, 199, 4, &sm);
+    CHECK(sm.matched_pulses == 0u && sm.unmatched_runs == 1u);
+    strobe_live_match_uniform(&m, w, 5u, 1980u, 1u, 200, &sm);
+    CHECK(sm.matched_pulses == 0u && sm.unmatched_runs == 1u);
+    strobe_live_assign_pulse_peaks(&m, w, tr_s, tw_s, 1u, 1u, 199, false, ma);
+    CHECK(ma[0] == 0u);
+    w[103] = w[101]; // one above-floor sample now *inside* the same window
+    strobe_live_measure(w, 2000u, 80u, 1u, &m);
+    strobe_live_match_schedule(&m, w, tr_s, tw_s, 1u, 199, 4, &sm);
+    CHECK(m.verdict == STROBE_VERDICT_OK && sm.matched_pulses == 1u && sm.unmatched_runs == 0u);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(name) {#name, name}
@@ -1851,7 +1972,9 @@ int main(int argc, char **argv) {
         TEST(wp5_watch_plan_and_boundary),
         TEST(v149_n1_budget_25_day_expiry),
         TEST(v159_f1_4096_code_equivalence_and_2of3_edges),
-        TEST(v161_f1_radix_median_and_descending_plateaus)
+        TEST(v161_f1_radix_median_and_descending_plateaus),
+        TEST(w1_3_schedule_matched_load_proof),
+        TEST(f1_near_edge_and_sample_boundary_match)
 #undef TEST
     };
     if (argc == 2) {

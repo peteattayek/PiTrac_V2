@@ -286,6 +286,12 @@ bool    detect_hpf_set(hpf_mode_t m) {
     gpio_put(PIN_HPF_TOGGLE, (m == HPF_TRACK) ? HPF_SEL_TRACK : HPF_SEL_HOLD);
     return true;
 }
+void    detect_hpf_safe_off(void) {
+    g_hpf_mode = HPF_TRACK;
+    gpio_put(PIN_HPF_TOGGLE, 0);
+}
+pstate_t power_fsm_state(void) { return g_rails ? PS_BENCH_RUNNING : PS_STANDBY; }
+const char *power_state_name(pstate_t s) { return s == PS_STANDBY ? "STANDBY" : "BENCH_RUNNING"; }
 hpf_mode_t detect_hpf_mode(void) { return g_hpf_mode; }
 bool    detect_last_pass(detect_pass_t *out) { (void)out; return false; }
 adc_mode_t adc_engine_mode(void) { return g_adc_mode; }

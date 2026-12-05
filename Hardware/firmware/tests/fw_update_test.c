@@ -260,6 +260,7 @@ static void run_from(uint32_t start, bool trial) {
     s_lay.other_size  = PART_SIZE;
     s_lay.cfg_start   = CFG_START;
     s_lay.cfg_size    = CFG_SIZE;
+    s_lay.boot_info_valid = true;
     s_lay.buy_pending = trial;
     s_lay.boot_type   = trial ? 4u : 0u;
     s_lay.boot_partition = start == PART_A ? 0 : 1;
@@ -1981,6 +1982,39 @@ static bool proto5_shot_report(void) {
     return true;
 }
 
+// W1-16: When rom_get_boot_info() fails (boot_info_valid == false), fwu_boot_check()
+// must NEVER buy or settle a pending trial as FWU_RESULT_INSTALLED.
+static bool w1_16_rom_boot_info_error_never_buys_or_settles(void) {
+    CHECK(stage_and_apply(3u * FWU_SECTOR, 1));
+    go_quiet(FWU_INSTALL_QUIET_MS);
+    CHECK(service_until_reboot(30));
+
+    // Simulate boot into partition B where rom_get_boot_info() failed!
+    s_buys = 0u;
+    s_normal_reboots = 0u;
+    fwu_test_reboot();
+    run_from(PART_B, false);
+    s_lay.boot_info_valid = false;
+    if (setjmp(s_jmp) == 0) {
+        fwu_boot_check();
+        // If main were allowed to continue, its first idle service could power
+        // the Pi under an unknown, still-running ROM rollback watchdog.
+        s_state_ms = FWU_REPOWER_DELAY_MS;
+        fwu_service();
+        CHECK(s_on_reqs == 0u);
+        CHECK(false); // an unknown trial must not enter the interactive superloop
+    }
+
+    fwu_status_t st = status();
+    CHECK(s_buys == 0u && s_normal_reboots == 1u && s_on_reqs == 0u);
+    CHECK(!st.trial && !st.bought);
+    CHECK(st.result == FWU_RESULT_NONE && st.repower_pending);
+    CHECK(!st.result_this_boot);
+    CHECK(boot_as(PART_A, false) == 0);
+    CHECK(status().result == FWU_RESULT_ROLLED_BACK && status().repower_pending);
+    return true;
+}
+
 typedef bool (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } test_case;
 #define TEST(name) { #name, name }
@@ -2008,6 +2042,7 @@ int main(int argc, char **argv) {
         TEST(note_commit_resets),
         TEST(proto_shapes), TEST(proto_cli_requests), TEST(proto_info_fields), TEST(proto_update_flow),
         TEST(proto5_shot_report),
+        TEST(w1_16_rom_boot_info_error_never_buys_or_settles),
     };
     if (argc != 2) {
         fprintf(stderr, "usage: %s <test>\n", argv[0]);

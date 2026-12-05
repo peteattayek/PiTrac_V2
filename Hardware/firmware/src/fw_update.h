@@ -292,6 +292,7 @@ typedef struct {
     uint32_t run_start, run_size;       // its partition (unpartitioned: 0, flash size)
     uint32_t other_start, other_size;   // the partner; size 0 when there is none
     uint32_t cfg_start, cfg_size;       // the config sectors
+    bool     boot_info_valid;  // W1-16: true iff rom_get_boot_info() succeeded
     bool     buy_pending;      // launched TBYB on a FLASH_UPDATE boot: not bought yet
     uint8_t  boot_type;        // the boot ROM's BOOT_TYPE_*
     int8_t   boot_partition;   // the ROM's partition index, -1 for none

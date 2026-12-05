@@ -131,10 +131,12 @@ static double wrap_ticks_centered(double t, double period) {
 }
 
 // Strip the geometric (duty/2)*(TOP+1) term off a phase-tick count, leaving the
-// chain delay. See the long note in cal.h above cal_phase_model_t.
-static float delay_ns_from_ticks(double phase_ticks, double period, float duty) {
+// chain delay. One PWM counter tick is `div / SYSCLK_HZ` seconds (W1-14: exact
+// for DIV > 1 carriers such as 1 kHz where DIV = 3).
+static float delay_ns_from_ticks(double phase_ticks, double period, uint32_t div, float duty) {
     double t = phase_ticks + (double)duty * period * 0.5;
-    return (float)(wrap_ticks_centered(t, period) * (1.0e9 / (double)SYSCLK_HZ));
+    double tick_ns = (double)(div ? div : 1u) * (1.0e9 / (double)SYSCLK_HZ);
+    return (float)(wrap_ticks_centered(t, period) * tick_ns);
 }
 
 // ---------------------------------------------------------------------------
@@ -230,7 +232,7 @@ bool cal_demod_phase(uint32_t freq_hz, uint32_t n_points, uint32_t cycles,
     // like a plausible number, which is why the bench dump caught it and the
     // build did not.
     out->chain_delay_ns = delay_ns_from_ticks((double)out->best_ticks,
-                                              (double)(top + 1u), out->duty);
+                                              (double)(top + 1u), beam_clkdiv(), out->duty);
 
     // Quadrature null: the response 90 degrees away should be ~0.
     //
@@ -317,7 +319,11 @@ bool cal_demod_model(uint32_t f0, uint32_t f1, uint32_t npts, cal_phase_model_t 
 
     for (uint32_t i = 0; i < npts; i++) {
         uint32_t f = f0 + (uint32_t)(((uint64_t)(f1 - f0) * i) / (npts - 1));
-        beam_configure(f, beam_duty(), 0);
+        if (!beam_configure(f, beam_duty(), 0)) {
+            printf("REFUSED: beam_configure(%lu Hz) failed -- model aborted.\n", (unsigned long)f);
+            beam_restore(&carrier);
+            return false;
+        }
         cal_demod_t r;
         printf("-- model point %lu/%lu: %lu Hz\n",
                (unsigned long)(i + 1), (unsigned long)npts, (unsigned long)f);
@@ -442,25 +448,26 @@ bool cal_demod_model(uint32_t f0, uint32_t f1, uint32_t npts, cal_phase_model_t 
 
 float cal_model_delay_ns(const cal_phase_model_t *m, uint32_t f) {
     if (!m || !m->valid || f == 0) return 0.0f;
-    double period = (double)SYSCLK_HZ / (double)f;
+    uint32_t top = 0u, div = 1u;
+    beam_plan(f, &top, &div);
+    double period = (double)(top + 1u);
     double th     = (double)m->a0 + (double)m->a1 * f + (double)m->a2 * (double)f * f;
-    return delay_ns_from_ticks(th / (2.0 * M_PI) * period, period, m->duty);
+    return delay_ns_from_ticks(th / (2.0 * M_PI) * period, period, div, m->duty);
 }
 
 int32_t cal_model_phase_ticks(const cal_phase_model_t *m, uint32_t f) {
-    if (!m || !m->valid) return 0;
+    if (!m || !m->valid || f == 0) return 0;
     double th = m->a0 + (double)m->a1 * f + (double)m->a2 * (double)f * f;
-    // Required ticks = theta/(2*pi) of one period, and one period is TOP+1 ticks
-    // at that frequency.
-    //
-    // This recomputes TOP+1 rather than calling beam_plan(), which owns that
-    // knowledge -- acceptable only because it is exact for clkdiv 1, and clkdiv
-    // is 1 for everything above ~2289 Hz. The whole scan range is far above that.
-    // If this is ever asked about a sub-kHz carrier it will be wrong.
-    double top1 = (double)SYSCLK_HZ / (double)f;
+    // W1-14: Share beam.c's (top, div) carrier plan so DIV > 1 (e.g. 1 kHz,
+    // DIV=3, TOP=49999) computes exact PWM counter ticks rather than 3x too large.
+    uint32_t top = 0u, div = 1u;
+    beam_plan(f, &top, &div);
+    double top1 = (double)(top + 1u);
     double frac = th / (2.0 * M_PI);
     frac -= floor(frac);
-    return (int32_t)(frac * top1 + 0.5);
+    int32_t ticks = (int32_t)(frac * top1 + 0.5);
+    if (ticks >= (int32_t)(top + 1u)) ticks -= (int32_t)(top + 1u);
+    return ticks;
 }
 
 bool cal_model_covers(const cal_phase_model_t *m, uint32_t f) {
@@ -534,7 +541,10 @@ bool cal_scan_carrier(uint32_t f0, uint32_t f1, uint32_t npts, const cal_phase_m
     uint32_t sn_n = 0, sn_max_f = 0;
 
     for (uint32_t i = 0; i < npts; i++) {
-        uint32_t f = f0 + (uint32_t)(((uint64_t)(f1 - f0) * i) / (npts - 1));
+        // W1-14: Support descending ranges (f0 > f1) without unsigned underflow.
+        uint32_t f = (f1 >= f0)
+            ? (f0 + (uint32_t)(((uint64_t)(f1 - f0) * i) / (npts - 1u)))
+            : (f0 - (uint32_t)(((uint64_t)(f0 - f1) * i) / (npts - 1u)));
 
         int32_t ph = 0;
         if (cal_model_covers(model, f)) {
@@ -544,7 +554,12 @@ bool cal_scan_carrier(uint32_t f0, uint32_t f1, uint32_t npts, const cal_phase_m
                    "# GUESS and this row's SNR is not comparable. Extend the model.\n",
                    (unsigned long)f, (unsigned long)model->f_lo, (unsigned long)model->f_hi);
         }
-        beam_configure(f, beam_duty(), ph);
+        if (!beam_configure(f, beam_duty(), ph)) {
+            printf("REFUSED: beam_configure(%lu Hz) failed -- scan aborted.\n", (unsigned long)f);
+            beam_restore(&carrier);
+            beam_set_duty_ceiling(saved_ceiling);
+            return false;
+        }
         pitrac_yield_ms(50);
 
         cal_scan_point_t p = { .freq_hz = f, .phase_ticks = ph };

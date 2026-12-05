@@ -16,8 +16,11 @@
 
 #include "detect.h"
 #include "detect_shot.h"
+#include "adc_engine.h"
+#include "service.h"
 #include "board.h"
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -47,6 +50,14 @@ static uint64_t      s_frag_last_end_us;
 static detect_pass_t s_building;
 static bool          s_have_last;
 static uint16_t      s_thr_level;
+static hpf_mode_t    s_hpf = HPF_TRACK;
+static detect_wave_t s_wave[DETECT_WAVE_N];
+static size_t        s_wave_head, s_wave_n;
+static bool          m_gpio33_level;
+static bool          m_gpio33_written_high_unpowered;
+static unsigned      m_yield_calls;
+static unsigned      m_drop_rails_on_yield;
+static bool          m_abort_pending;
 
 // Controllable PIO2 SM0 + clock + observation-order recorder.
 static bool     m_rails = true;
@@ -107,11 +118,42 @@ static void reset_fixture(void) {
     m_obs_n = 0u;
     m_obs[0] = '\0';
     m_rec_obs = false;
+    s_hpf = HPF_TRACK;
+    s_wave_head = s_wave_n = 0u;
+    memset(s_wave, 0, sizeof s_wave);
+    m_gpio33_level = false;
+    m_gpio33_written_high_unpowered = false;
+    m_yield_calls = 0u;
+    m_drop_rails_on_yield = 0u;
+    m_abort_pending = false;
 }
 
 static bool power_rails_ready(void) { return m_rails; }
-static void adc_ring_poll_wrap(void) { m_wrap_polls++; }
+void adc_ring_poll_wrap(void) { m_wrap_polls++; }
 static void close_pass(void) { m_close_passes++; s_frag_open = false; }
+static void gpio_put(uint pin, bool val) {
+    if (pin == PIN_HPF_TOGGLE) {
+        if (val && !m_rails) m_gpio33_written_high_unpowered = true;
+        m_gpio33_level = val;
+    }
+}
+bool adc_ring_avg(unsigned ch, unsigned n, uint16_t *out) {
+    (void)ch; (void)n;
+    if (out) *out = m_gpio33_level ? 1000u : 100u;
+    return true;
+}
+bool pitrac_abort_pending(void) { return m_abort_pending; }
+yield_t pitrac_yield_ms(uint32_t ms) {
+    m_yield_calls++;
+    m_now_us += (uint64_t)ms * 1000u;
+    if (m_drop_rails_on_yield && m_yield_calls == m_drop_rails_on_yield) {
+        m_rails = false;
+        // Model power_fsm PS_FORCE_OFF calling detect_hpf_safe_off()
+        m_gpio33_level = false;
+        s_hpf = HPF_TRACK;
+    }
+    return m_abort_pending ? YIELD_ABORT_KEY : YIELD_OK;
+}
 static uint64_t time_us_64(void) { rec('T'); return m_now_us; }
 static uint64_t get_absolute_time(void) { return m_now_us; }
 static uint32_t to_ms_since_boot(uint64_t t) { return (uint32_t)(t / 1000u); }
@@ -417,6 +459,73 @@ static bool v134_n3_fifo_drain_budget_preserves_bounds(void) {
     return true;
 }
 
+// W1-4: Shutdown / rail drop during detect_hpf_test()'s pitrac_yield_ms()
+// (starting from TRACK AND starting from HOLD) aborts the test, never drives
+// GPIO33 high into unpowered U14, and leaves GPIO33 low!
+static bool w1_4_hpf_test_shutdown_leaves_gpio33_low(void) {
+    for (int start_hold = 0; start_hold < 2; start_hold++) {
+        for (unsigned drop_at = 1u; drop_at <= 4u; drop_at++) {
+            reset_fixture();
+            m_rails = true;
+            if (start_hold) {
+                CHECK(detect_hpf_set(HPF_HOLD));
+                CHECK(m_gpio33_level == (HPF_SEL_HOLD != 0));
+            } else {
+                CHECK(detect_hpf_set(HPF_TRACK));
+                CHECK(m_gpio33_level == (HPF_SEL_TRACK != 0));
+            }
+            m_drop_rails_on_yield = drop_at;
+            hpf_test_t res;
+            detect_hpf_test(&res, 100u);
+            CHECK(!res.conclusive);
+            CHECK(!m_gpio33_level);
+            CHECK(!m_gpio33_written_high_unpowered);
+        }
+    }
+    // Calling detect_hpf_test() while unpowered is refused with zero GPIO33 high writes.
+    reset_fixture();
+    m_rails = false;
+    hpf_test_t res;
+    detect_hpf_test(&res, 100u);
+    CHECK(!res.conclusive && !m_gpio33_level && !m_gpio33_written_high_unpowered);
+    return true;
+}
+
+// W1-16: Monotonic pass_seq across detect_arm(true) re-arms prevents
+// detect_wave_for() from returning a stale arm-1 waveform for arm-2 passes.
+static bool w1_16_detect_wave_for_monotonic_seq(void) {
+    reset_fixture();
+    s_pass_seq = 0u;
+    CHECK(detect_arm(true));
+    push_rx(500u);
+    detect_service();
+    const uint32_t seq1 = s_building.seq;
+    CHECK(seq1 == 1u);
+    s_wave[s_wave_head].pass_seq = seq1;
+    s_wave[s_wave_head].baseline = 111u;
+    s_wave_head = (s_wave_head + 1u) % DETECT_WAVE_N;
+    s_wave_n++;
+    CHECK(detect_arm(false));
+
+    // Re-arm: s_events resets to 0, but s_pass_seq continues monotonically to 2!
+    CHECK(detect_arm(true));
+    CHECK(s_events == 0u);
+    push_rx(600u);
+    detect_service();
+    const uint32_t seq2 = s_building.seq;
+    CHECK(seq2 == 2u && seq2 != seq1);
+    s_wave[s_wave_head].pass_seq = seq2;
+    s_wave[s_wave_head].baseline = 222u;
+    s_wave_head = (s_wave_head + 1u) % DETECT_WAVE_N;
+    s_wave_n++;
+
+    const detect_wave_t *w1 = detect_wave_for(seq1);
+    const detect_wave_t *w2 = detect_wave_for(seq2);
+    CHECK(w1 != NULL && w1->baseline == 111u);
+    CHECK(w2 != NULL && w2->baseline == 222u);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -427,6 +536,8 @@ int main(int argc, char **argv) {
         TEST(v130_f5_pre_enable_ts_bracket_split_and_drain_rxstall),
         TEST(v131_f4_closing_quiet_ts_bound),
         TEST(v134_n3_fifo_drain_budget_preserves_bounds),
+        TEST(w1_4_hpf_test_shutdown_leaves_gpio33_low),
+        TEST(w1_16_detect_wave_for_monotonic_seq),
 #undef TEST
     };
     if (argc == 2) {

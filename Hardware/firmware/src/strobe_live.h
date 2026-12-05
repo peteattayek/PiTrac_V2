@@ -183,12 +183,14 @@ bool        strobe_live_watch_plan(const uint32_t *t_rise_us,
                                    uint32_t max_watch_us,
                                    strobe_watch_plan_t *out);
 
-// F7: Assign per-pulse measured peak current (mA) by matching each detected run
-// in `m` against each scheduled pulse's time window [sched_start - tol,
-// sched_end + tol] in wave coordinates (never by sequential detection order).
-// Unwatched tail slots [n_watched..total_count-1] receive STROBE_PEAK_MA_UNWATCHED
-// iff `tail_fired`, else 0.
-void        strobe_live_assign_pulse_peaks(const strobe_live_meas_t *m,
+// F7 + F1: Assign per-pulse measured peak current (mA) by matching each detected
+// run in `m` against each scheduled pulse's unpadded half-open on-window
+// [fire_offset + t_rise[i] + 4, fire_offset + t_rise[i] + 4 + width[i]) on the
+// discrete 2 us ADC sample grid (never by sequential detection order or padded
+// dark-gap overlap). `wave` must be the same immutable ADC record used to
+// obtain `m`; bridged below-floor samples are never load evidence. Unwatched
+// tail slots receive STROBE_PEAK_MA_UNWATCHED iff `tail_fired`, else 0.
+void        strobe_live_assign_pulse_peaks(const strobe_live_meas_t *m, const uint16_t *wave,
                                            const uint32_t *t_rise_us,
                                            const uint32_t *width_us,
                                            uint32_t n_watched,
@@ -196,6 +198,40 @@ void        strobe_live_assign_pulse_peaks(const strobe_live_meas_t *m,
                                            int64_t fire_offset_in_wave_us,
                                            bool tail_fired,
                                            uint16_t out_ma[STROBE_BURST_MAX_PULSES]);
+
+// W1-3 + F1: Schedule-matched load proof & dark-gap anomaly detector (pure C, no HW).
+// Requires at least one measured above-floor ADC sample (2 us sample grid) to
+// fall strictly inside the unpadded half-open commanded on-window
+// [ref_offset + t_rise[i] + edge_offset, ref_offset + t_rise[i] + edge_offset + width[i]).
+// A real pulse >= STROBE_MIN_WIDTH_US (5 us) with up to +-3 us alignment jitter
+// still overlaps its commanded window by >= 2 us (>= 1 ADC sample), whereas a
+// dark-interval transient with zero samples in any commanded on-window yields
+// matched_pulses == 0 and unmatched_runs >= 1.
+//   - matched_pulses: count of scheduled slots with >= 1 measured on-window run
+//   - unmatched_runs: count of detected runs in m->pulse[] with zero samples in
+//                     any scheduled on-window
+// Open-load proof strictly requires matched_pulses > 0; unmatched_runs > 0 is
+// an abnormal waveform (current in a known dark interval) and never authorizes
+// Phase B or staircase advancement (while STUCK_ON / OVERCURRENT still take precedence).
+typedef struct {
+    uint32_t matched_pulses;
+    uint32_t unmatched_runs;
+} strobe_schedule_match_t;
+
+void        strobe_live_match_schedule(const strobe_live_meas_t *m, const uint16_t *wave,
+                                       const uint32_t *t_rise_us,
+                                       const uint32_t *width_us,
+                                       uint32_t n_watched,
+                                       int64_t ref_offset_in_wave_us,
+                                       int64_t edge_offset_us,
+                                       strobe_schedule_match_t *out);
+
+void        strobe_live_match_uniform(const strobe_live_meas_t *m, const uint16_t *wave,
+                                      uint32_t width_us,
+                                      uint32_t gap_us,
+                                      uint32_t count,
+                                      int64_t en_offset_in_wave_us,
+                                      strobe_schedule_match_t *out);
 
 // Convert measured current in amps to milliamps, clamped to [0, 0xFFFE] so
 // 0xFFFF remains exclusively reserved for LINK_SHOT_PEAK_UNWATCHED.

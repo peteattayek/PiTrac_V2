@@ -65,6 +65,9 @@ void beam_init(void);
 // the ceiling. Check with beam_duty_allowed() first if you want to warn.
 bool beam_configure(uint32_t freq_hz, float duty, int32_t phase_ticks);
 bool beam_freq_allowed(uint32_t freq_hz);
+// Compute the exact (top, div) carrier plan for `freq_hz` without applying it
+// (W1-14: shared with cal.c so 1 kHz DIV=3 computes exact phase and delay).
+void beam_plan(uint32_t freq_hz, uint32_t *out_top, uint32_t *out_div);
 
 // The carrier exactly as set -- TOP and divider, the duty admitted, the phase --
 // and putting it back register for register (image 1.16, review finding V115-F3).

@@ -577,6 +577,14 @@ void fwu_boot_check(void) {
     // owes it is live from the start (fwu_service()).
     s_seen_standby = true;
     const fwu_layout_t *L = fwu_port_layout();
+    if (!L->boot_info_valid) {
+        // W1-16: Boot ROM get_boot_info() failed so buy_pending is unknown.
+        // Keep the latch open and the note intact. Entering the superloop
+        // could repower the Pi (or accept `wdog off`) before ROM rollback.
+        fwu_port_log("boot info unavailable: leaving update unsettled; requesting normal boot");
+        fwu_port_reboot_normal();
+        return;
+    }
 
     s_trial = L->buy_pending;
     if (s_trial) {

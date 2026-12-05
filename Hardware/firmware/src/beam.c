@@ -122,7 +122,12 @@ float beam_led_duty_estimate(void) {
 // Compute what TOP/div beam_configure() would land on, WITHOUT applying them.
 // Every frequency in BEAM_FREQ_MIN_HZ..BEAM_FREQ_MAX_HZ lands on a period of
 // BEAM_PERIOD_MIN_TICKS..BEAM_PERIOD_MAX_TICKS (1 kHz: divider 3, TOP 49999).
-static void beam_plan(uint32_t freq_hz, uint32_t *out_top, uint32_t *out_div) {
+void beam_plan(uint32_t freq_hz, uint32_t *out_top, uint32_t *out_div) {
+    if (freq_hz == 0u) {
+        if (out_div) *out_div = 1u;
+        if (out_top) *out_top = CARRIER_TOP_DEFAULT;
+        return;
+    }
     uint64_t n = ((uint64_t)SYSCLK_HZ + freq_hz / 2u) / freq_hz;
     if (n < 2) n = 2;
     uint32_t div = 1;
@@ -135,8 +140,8 @@ static void beam_plan(uint32_t freq_hz, uint32_t *out_top, uint32_t *out_div) {
         n = ((uint64_t)SYSCLK_HZ / div + freq_hz / 2u) / freq_hz;
     }
     if (n > 65536) n = 65536;
-    *out_div = div;
-    *out_top = (uint32_t)(n - 1);
+    if (out_div) *out_div = div;
+    if (out_top) *out_top = (uint32_t)(n - 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -290,9 +295,13 @@ static bool     s_warm_running;
 
 #define BEAM_WARM_DUTY_MIN  0.20f   // below this the LED is not heating usefully
 
-// Called from every path that changes the compare level, so the warm-up clock
-// cannot be fooled by a route that bypasses beam_set_duty().
+// Called from every path that changes the compare level or enable state, so
+// warm-up accumulates ONLY while PWM is actively driving (W1-14).
 static void beam_note_duty(float d) {
+    if (!s_on) {
+        s_warm_running = false;
+        return;
+    }
     if (d >= BEAM_WARM_DUTY_MIN) {
         if (!s_warm_running) {
             s_warm_running  = true;
@@ -367,6 +376,7 @@ bool beam_enable(bool on) {
         beam_slices_enable(true);
         gpio_set_function(PIN_DEMOD_PWM, GPIO_FUNC_PWM);
         s_on = true;
+        beam_note_duty(s_duty);            // W1-14: warm-up clock starts only once actively driving
         car_resume();
     } else {
         // The carrier pin low at once (car_cut()), then the slices stopped. Both pins
@@ -378,6 +388,7 @@ bool beam_enable(bool on) {
         gpio_set_dir(PIN_DEMOD_PWM, GPIO_OUT);
         gpio_set_function(PIN_DEMOD_PWM, GPIO_FUNC_SIO);
         s_on = false;
+        beam_note_duty(s_duty);            // W1-14: stop/reset warm-up clock while OFF
     }
     return true;
 }

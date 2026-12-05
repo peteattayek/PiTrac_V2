@@ -48,8 +48,9 @@ In short:
      even when it could not unmount a filesystem or remount it read-only, and it syncs once
      more after them, so reaching the hook proves nothing (independent review 2026-10-19).
    - The hook therefore reads `/proc/self/mountinfo`, and drops the line only if every
-     filesystem on a block device (`/dev/...`, apart from RAM-backed zram) is read-only at the
-     superblock and the root is listed.
+     disk filesystem is read-only at the superblock and the root is listed. It checks kernel
+     device numbers (not `/dev/` spelling); writable exceptions require a known volatile
+     filesystem, kernel-identified zram, or verified RAM-backed overlay upper/work directories.
    - A writable mount, or a mount table it cannot read or parse, leaves the line **high**. The
      board then waits for its 60 s timeout and counts a `PI_SHUTDOWN_TIMEOUT`, not a clean
      shutdown. The reason goes to the kernel log, which a serial console shows:
@@ -123,8 +124,11 @@ pitrac-link cli-cancel 5eed0001:12        # how a command ended, or cancel it if
 
   Plain `off` runs only when the board is RUNNING this Pi: there it is the orderly shutdown,
   and anywhere else it would be a hard cut. A refusal is exit 3, and the board prints why.
-- **Seen at the bench.** Each command shows on the board's USB console as `[pi] <command>`,
-  with its output. A key typed there asks it to stop.
+- **Seen at the bench.** Outside acquisition the board normally echoes `[pi] <command>` and its output to USB.
+  During acquisition the Pi may receive output that USB does not. A busy echo can be
+  delayed, dropped, or refer to a refused request. A logged echo does not prove execution.
+  After a successful arm, the Pi gets the full ticket reply; the short USB arm notice is
+  best effort. A missing USB notice is not evidence that arming failed.
 - **At most once.** A command is not safe to repeat: `strobe pulse 20` twice is two pulses.
   - It first takes a ticket from the board. The board runs a ticket once, and only once.
   - The tool sends it again only if nothing comes back. The board answers a resend from its
@@ -168,8 +172,8 @@ pitrac-link cli-cancel 5eed0001:12        # how a command ended, or cancel it if
 - **A restart loses the board's record of its tickets, on any firmware** (image 1.17, review
   note V116-N2). Each boot starts a new session with an empty record, so going back to 1.17
   or later does not bring a ticket from before the restart back: `cli-cancel` then says no
-  query can recover it. A log of the board's USB console, which shows `[pi] <command>` for
-  every command the Pi ran, is then the only record. 1.16's tool said to ask again once the
+  query can recover it. A USB log can provide context, but neither a recorded echo nor
+  its absence resolves a lost ticket. 1.16's tool said to ask again once the
   board ran 1.16; that could not work.
 - **`cli-cancel` asks about a command that may already have run.** If it cannot hear the
   answer, the outcome stays UNKNOWN: exit 5, with the ticket, and whether the query was never
@@ -197,8 +201,8 @@ pitrac-link cli-cancel 5eed0001:12        # how a command ended, or cancel it if
   - a port that will not close, or a message about that which cannot be written either.
 
   `cli` output that stdout cannot take does not disturb the command: the tool listens to its
-  end, the exit is the board's, and stderr says how many characters went nowhere (the board's
-  USB console printed them all). 1.18 turned a heard `cli-cancel` answer into UNKNOWN when
+  end, the exit is the board's, and stderr says how many characters went nowhere. A USB
+  capture need not contain the missing output. 1.18 turned a heard `cli-cancel` answer into UNKNOWN when
   stdout was a closed pipe, lost an UNKNOWN's ticket to a Ctrl-C while it was printed, and
   took a `cli` stdout error for the serial port failing.
 - **Output holds nothing up** (image 1.20, V119-F2). Each stream is written by a thread of its

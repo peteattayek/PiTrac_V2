@@ -288,6 +288,9 @@ uint32_t detect_fragments(void);     // raw FIFO words READ since arm
 uint32_t detect_dropped(void);
 bool     detect_last_pass(detect_pass_t *out);
 
+// Maximum coalesce window supported by the uint16_t field in pitrac_cfg_t.
+#define DETECT_COALESCE_MAX_US 65535u
+
 void     detect_set_coalesce_us(uint32_t us);
 uint32_t detect_coalesce_us(void);
 

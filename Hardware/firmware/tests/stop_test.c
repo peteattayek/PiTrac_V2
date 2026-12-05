@@ -82,7 +82,9 @@ bool shot_busy(void) { return g_shot_busy; }
 static uint32_t s_busy_refused_pending = 0u;
 static bool     s_busy_prompt_pending = false;
 const char *shot_state_name(shot_state_t s) {
-    return (s == SHOT_ARMED) ? "ARMED" : (s == SHOT_IDLE ? "IDLE" : "BUSY");
+    if (s == SHOT_ARMED) return "ARMED";
+    if (s == SHOT_SETTLING) return "SETTLING";
+    return (s == SHOT_IDLE) ? "IDLE" : "BUSY";
 }
 
 uint64_t        time_us_64(void) { return g_now_us; }
@@ -132,9 +134,12 @@ static uint32_t g_fault_gen;
 uint32_t fault_generation(void) { return g_fault_gen; }
 static unsigned g_services;
 static unsigned g_fault_at_service;  // a fault latches in this pass (1-based; 0: never)
+static unsigned g_bump_wave_gen_at;  // W1-12: bump g_wave_gen on this service pass (0: never)
+static uint32_t g_wave_gen;
 void power_fsm_step(void) {
     g_services++;
     if (g_fault_at_service && g_services == g_fault_at_service) g_fault_gen++;
+    if (g_bump_wave_gen_at && g_services == g_bump_wave_gen_at) g_wave_gen++;
 }
 static unsigned g_services_seen(void) { return g_services; }
 void detect_service(void) { }
@@ -316,14 +321,20 @@ void gpio_set_dir(uint p, bool out) { g_gpio_dir[p] = out; pin_note(); }
 void gpio_put(uint p, bool v) { g_gpio_out[p] = v; pin_note(); }
 
 // What the copied commands print: all of it, up to a full 16384-line dump.
-static char   g_out[262144];
-static size_t g_out_len;
+static char     g_out[262144];
+static size_t   g_out_len;
+static bool     g_usb_backpressure;
+static unsigned g_usb_writes;
+static unsigned g_usb_emergency_stops;
+static unsigned g_usb_disarms;
 static int capture_printf(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     int r = vsnprintf(g_out + g_out_len, sizeof g_out - g_out_len, fmt, ap);
     va_end(ap);
     if (r > 0) g_out_len += ((size_t)r < sizeof g_out - g_out_len) ? (size_t)r : sizeof g_out - g_out_len - 1u;
+    g_usb_writes++;
+    if (g_usb_backpressure) g_now_us += 35000u; // modeled 35 ms USB CDC stall!
     return r;
 }
 static void out_clear(void) { g_out[0] = '\0'; g_out_len = 0u; }
@@ -378,6 +389,7 @@ static uint16_t           g_wave[512];
 static size_t             g_wave_n;
 const strobe_live_shot_t *strobe_live_last(void) { return &g_shot; }
 size_t strobe_live_wave(const uint16_t **samples) { *samples = g_wave; return g_wave_n; }
+uint32_t strobe_live_wave_gen(void) { return g_wave_gen; }
 
 // --- `cal model`'s point measurement, scripted (V114-F5) --------------------------
 static unsigned g_phase_calls;
@@ -428,6 +440,8 @@ static float adc5_sigma(uint32_t ms) {
 // table reduced to `capture`, and no live-mode or background notices.
 static int capture_putchar(int c) {
     if (g_out_len + 1u < sizeof g_out) { g_out[g_out_len++] = (char)c; g_out[g_out_len] = '\0'; }
+    g_usb_writes++;
+    if (g_usb_backpressure) g_now_us += 35000u; // modeled 35 ms USB CDC stall!
     return c;
 }
 static void cmd_capture(int argc, char **argv);
@@ -436,6 +450,15 @@ static void background_notices(void) { }
 static void dispatch_command(int argc, char **argv) {
     if (argc == 0) return;
     if (!strcmp(argv[0], "capture")) { cmd_capture(argc, argv); return; }
+    if (!strcmp(argv[0], "strobe") && argc == 3 && !strcmp(argv[1], "live") && !strcmp(argv[2], "off")) {
+        g_usb_emergency_stops++;
+        return;
+    }
+    if (!strcmp(argv[0], "shot") && argc == 2 && !strcmp(argv[1], "disarm")) {
+        g_usb_disarms++;
+        g_shot_state = SHOT_IDLE;
+        return;
+    }
     capture_printf("? '%s' -- try 'help'\n", argv[0]);
 }
 
@@ -451,7 +474,14 @@ static void reset_fixture(void) {
     g_now_us = 1000000u;
     g_key_at_us = 0u;
     g_key_polls = g_services = 0u;
-    g_key_on_poll = g_fault_at_service = 0u;
+    g_key_on_poll = g_fault_at_service = g_bump_wave_gen_at = 0u;
+    g_usb_backpressure = false;
+    g_usb_writes = g_usb_emergency_stops = g_usb_disarms = 0u;
+    g_shot_state = SHOT_IDLE;
+    g_shot_busy = false;
+    s_from_pi = false;
+    s_busy_refused_pending = 0u;
+    s_busy_prompt_pending = false;
     g_forced = g_pwr = g_rdy = -1;
     g_panel_writes = g_level_writes = 0u;
     g_phase_calls = g_stop_in_point = g_stop_after_point = g_reject_mask = 0u;
@@ -1477,6 +1507,144 @@ static bool r3_ringtest_abort_and_cli_fairness(void) {
     return true;
 }
 
+// W1-12: `strobe wave` refuses while SHOT_ARMED / SHOT_SETTLING and aborts
+// cleanly if s_wave generation changes mid-dump across a yield.
+static bool w1_12_armed_blocks_wave_and_gen_race(void) {
+    reset_fixture();
+    g_shot.valid = true;
+    g_wave_n = 128u;
+    g_wave_gen = 1u;
+
+    g_shot_state = SHOT_ARMED;
+    cmd_strobe_wave();
+    CHECK(has("REFUSED: 'strobe wave' is disabled while shot sequencer is ARMED"));
+    CHECK(!has("# capture"));
+
+    out_clear();
+    g_shot_state = SHOT_SETTLING;
+    cmd_strobe_wave();
+    CHECK(has("REFUSED: 'strobe wave' is disabled while shot sequencer is SETTLING"));
+    CHECK(!has("# capture"));
+
+    // Mid-dump generation change: bump g_wave_gen on 2nd service poll (after line 33) ->
+    // cmd_strobe_wave() MUST abort immediately instead of printing mixed waveforms!
+    g_shot_state = SHOT_IDLE;
+    g_services = 0u;
+    g_bump_wave_gen_at = 2u;
+    out_clear();
+    cmd_strobe_wave();
+    CHECK(has("# ABORTED: waveform overwritten mid-dump"));
+    CHECK(!has("\n# end\n") && sample_lines() == 33u);
+
+    // Clean dump control with unchanged generation:
+    g_bump_wave_gen_at = 0u;
+    out_clear();
+    cmd_strobe_wave();
+    CHECK(has("# capture") && has("\n# end\n") && sample_lines() == 128u);
+    return true;
+}
+
+// W1-14: beam_duty_stable_ms() does NOT count while beam is OFF (preserving
+// brief chop exemption); cal_model_phase_ticks() & cal_model_delay_ns() use
+// beam_plan() so 1 kHz (DIV=3, TOP=49999) is exact; cal_scan_carrier() handles
+// descending frequency ranges without unsigned underflow.
+static bool w1_14_beam_warmup_and_cal_1khz_descending(void) {
+    reset_fixture();
+    beam_init();
+    beam_enable(false);
+    g_now_us = 1000000ULL;                  // 1 s
+
+    // Set 25 % duty while OFF and wait 10 minutes: MUST NOT look warm!
+    beam_set_duty(0.25f);
+    g_now_us += 600000000ULL;               // +600 s while OFF
+    CHECK(beam_duty_stable_ms() == 0u);
+    CHECK(beam_enable(true));
+    CHECK(beam_duty_stable_ms() == 0u);     // just turned on: 0 ms warm!
+
+    // Actively driving for 310 s -> warm!
+    g_now_us += 310000000ULL;
+    CHECK(beam_duty_stable_ms() >= BEAM_WARMUP_MS);
+
+    // Chopping dark half preserves warm-up clock while beam stays enabled!
+    beam_chop_begin(0.25f);
+    beam_chop(false);
+    g_now_us += 25000ULL;
+    beam_chop(true);
+    beam_chop_end();
+    CHECK(beam_duty_stable_ms() >= BEAM_WARMUP_MS);
+
+    // Turning beam OFF resets warm-up clock!
+    beam_enable(false);
+    g_now_us += 600000000ULL;
+    CHECK(beam_enable(true));
+    CHECK(beam_duty_stable_ms() == 0u);
+
+    // 1 kHz carrier plan (DIV=3, TOP=49999 -> period = 50000 ticks, 20 ns/tick):
+    uint32_t top1k = 0u, div1k = 0u;
+    beam_plan(1000u, &top1k, &div1k);
+    CHECK(div1k == 3u && top1k == 49999u);
+    cal_phase_model_t m;
+    memset(&m, 0, sizeof(m));
+    m.valid = true;
+    m.f_lo  = 1000u;
+    m.f_hi  = 200000u;
+    m.duty  = 0.0f;
+    m.a0    = (float)(M_PI * 0.5);          // +0.25 cycle = 12,500 ticks = +250,000 ns at 1 kHz!
+    const int32_t ph1k = cal_model_phase_ticks(&m, 1000u);
+    CHECK(ph1k == 12500);                   // was 37,500 (3x wrong before W1-14!)
+    const float d1k = cal_model_delay_ns(&m, 1000u);
+    CHECK(fabsf(d1k - 250000.0f) < 50.0f);  // 12,500 * 20 ns = 250,000 ns!
+
+    // Descending scan range 120 kHz -> 90 kHz: zero unsigned underflow!
+    out_clear();
+    cal_scan_point_t best;
+    CHECK(cal_scan_carrier(120000u, 90000u, 4u, NULL, true, &best));
+    CHECK(has("120000,") && has("110000,") && has("100000,") && has("90000,"));
+    return true;
+}
+
+// F3: On the USB console in BOTH SHOT_ARMED and SHOT_SETTLING (shot_busy()==false),
+// bulk/refused commands (`help`, `detect log`, `strobe wave`, `capture`) under
+// 35 ms USB CDC back-pressure MUST emit ZERO USB writes (0 echo, 0 refusal,
+// 0 prompt) and complete in << 28,000 us, while emergency `strobe live off`
+// and `shot disarm` still dispatch immediately with zero prior USB stall!
+static bool f3_usb_console_armed_settling_backpressure_defer(void) {
+    const shot_state_t states[2] = { SHOT_ARMED, SHOT_SETTLING };
+    for (int si = 0; si < 2; si++) {
+        reset_fixture();
+        g_shot_state = states[si];
+        g_shot_busy  = false;
+        g_usb_backpressure = true;
+
+        const char *bulk = "help\r\ndetect log\r\nstrobe wave\r\ncapture 0x20 64 500000\r\n";
+        type_in(bulk, strlen(bulk), 0u);
+        const uint64_t t0 = g_now_us;
+        cli_service();
+        const uint64_t dt = g_now_us - t0;
+
+        CHECK(g_usb_writes == 0u && g_out_len == 0u);
+        CHECK(dt < 28000u);
+        CHECK(s_busy_refused_pending == 4u && s_busy_prompt_pending);
+
+        // Emergency stop `strobe live off` dispatches immediately with 0 USB writes!
+        const char *estop = "strobe live off\r\n";
+        type_in(estop, strlen(estop), 0u);
+        const uint64_t t1 = g_now_us;
+        cli_service();
+        CHECK(g_usb_emergency_stops == 1u);
+        CHECK(g_usb_writes == 0u && (g_now_us - t1) < 28000u);
+
+        // `shot disarm` dispatches immediately and transitions to SHOT_IDLE!
+        const char *disarm = "shot disarm\r\n";
+        type_in(disarm, strlen(disarm), 0u);
+        g_usb_backpressure = false; // disarm returns to SHOT_IDLE, prompt prints after disarm
+        cli_service();
+        CHECK(g_usb_disarms == 1u && g_shot_state == SHOT_IDLE);
+        CHECK(has("> "));
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "console")) return console_pipe(argc, argv);
     static const struct { const char *name; bool (*run)(void); } cases[] = {
@@ -1491,6 +1659,9 @@ int main(int argc, char **argv) {
         TEST(capture_says_its_id), TEST(cfg_carrier_comes_back),
         TEST(capture_refused_while_shot_armed),
         TEST(v150_f4_cli_busy_defers_split_and_prompt_redraw),
+        TEST(w1_12_armed_blocks_wave_and_gen_race),
+        TEST(w1_14_beam_warmup_and_cal_1khz_descending),
+        TEST(f3_usb_console_armed_settling_backpressure_defer),
 #undef TEST
     };
     if (argc == 2) {

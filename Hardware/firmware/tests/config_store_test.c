@@ -97,9 +97,18 @@ bool     beam_configure(uint32_t f, float d, int32_t p) { (void)f; (void)d; (voi
 // beam.c's range (board.h's BEAM_FREQ_*, 1-200 kHz), which cfg_apply_beam() uses from
 // image 1.18; stop_test runs the real one against the real beam.c (cfg_carrier_comes_back).
 bool     beam_freq_allowed(uint32_t f) { return f >= 1000u && f <= 200000u; }
-void     adc_set_5vin_scale(float s)  { (void)s; }
+static float    g_scale_applied;
+static unsigned g_scale_calls;
+static uint32_t g_coalesce_applied;
+static unsigned g_coalesce_calls;
+bool     adc_set_5vin_scale(float s) {
+    if (!adc_5vin_scale_valid(s)) return false;
+    g_scale_applied = s;
+    g_scale_calls++;
+    return true;
+}
 float    adc_default_5vin_scale(void) { return 1.063f; }
-void     detect_set_coalesce_us(uint32_t us) { (void)us; }
+void     detect_set_coalesce_us(uint32_t us) { g_coalesce_applied = us; g_coalesce_calls++; }
 void     detect_set_path_mm(float mm) { (void)mm; }
 // cfg_apply_threshold()'s target. -1 = never called since the fixture reset.
 static int32_t  thr_applied;
@@ -566,6 +575,74 @@ static bool wp4_shot_cfg_persistence_and_guard(void) {
     return true;
 }
 
+// W1-2 & W1-13: Out-of-envelope adc5v_scale rejected on flash restore (Board 5's
+// 1.0688 accepted); detect_coalesce_us == 0 restored on boot; cfg_telemetry_service()
+// validates CRC before copying and never overwrites the sole valid slot with corrupt data.
+static bool w1_2_and_w1_13_scale_coalesce_and_tele_crc(void) {
+    // (a) Out-of-envelope adc5v_scale (1.14 -> would let USB code 2833 pass 5.05 V)
+    //     is rejected on flash restore and reset to default 1.063f.
+    pitrac_cfg_t rec;
+    cfg_defaults(&rec);
+    rec.seq = 1u;
+    rec.adc5v_scale = 1.14f;
+    rec.detect_coalesce_us = 0u; // explicit 0 must also restore!
+    rec.crc32 = crc32_ref(&rec, sizeof(rec) - sizeof(uint32_t));
+    memcpy(s_flash, &rec, sizeof(rec));
+    g_scale_applied = 0.0f;
+    g_coalesce_applied = 9999u;
+    boot();
+    CHECK(fabsf(g_scale_applied - 1.063f) < 1e-4f);
+    CHECK(fabsf(cfg()->adc5v_scale - 1.063f) < 1e-4f);
+    CHECK(g_coalesce_applied == 0u);
+
+    // (b) Board 5's real trim 1.0688f restores cleanly.
+    reset_fixture();
+    cfg_defaults(&rec);
+    rec.seq = 2u;
+    rec.adc5v_scale = 1.0688f;
+    rec.crc32 = crc32_ref(&rec, sizeof(rec) - sizeof(uint32_t));
+    memcpy(s_flash, &rec, sizeof(rec));
+    g_scale_applied = 0.0f;
+    boot();
+    CHECK(fabsf(g_scale_applied - 1.0688f) < 1e-4f);
+    CHECK(fabsf(cfg()->adc5v_scale - 1.0688f) < 1e-4f);
+
+    // (c) cfg_telemetry_service() CRC check: write valid slot A (seq 1) and slot B (seq 2,
+    //     carrier 110000), then corrupt slot B in flash after boot. Slot B is s_last_slot.
+    //     cfg_telemetry_service() MUST detect corrupt slot B, fall back to valid slot A
+    //     (carrier 104166), and write into slot B (preserving slot A intact!).
+    reset_fixture();
+    boot();
+    cfg_mut()->carrier_hz = 104166u;
+    CHECK(cfg_save());  // slot A (seq 1)
+    cfg_mut()->carrier_hz = 110000u;
+    CHECK(cfg_save());  // slot B (seq 2, s_last_slot == 1)
+    CHECK(slot(0)->carrier_hz == 104166u && slot(1)->carrier_hz == 110000u);
+    // Corrupt slot B in flash (flip payload bytes without updating CRC)
+    s_flash[FLASH_SECTOR_SIZE + 24] ^= 0xFFu;
+    telemetry_count(TELE_PI_SHUTDOWN_CLEAN);
+    quiet_standby();
+    const unsigned saves0 = attempts;
+    cfg_telemetry_service();
+    CHECK(attempts == saves0 + 1u);
+    // Slot A (sole valid backup) was NOT overwritten; slot B now holds valid fallback copy!
+    CHECK(slot(0)->carrier_hz == 104166u && slot(0)->seq == 1u);
+    CHECK(slot(1)->carrier_hz == 104166u && slot(1)->seq == 3u);
+    CHECK(slot(1)->crc32 == crc32_ref(slot(1), sizeof(pitrac_cfg_t) - sizeof(uint32_t)));
+
+    // (d) Corrupt BOTH slots after boot: cfg_telemetry_service() refuses to write
+    //     corrupt bytes and increments failures.
+    s_flash[24] ^= 0xFFu;
+    s_flash[FLASH_SECTOR_SIZE + 24] ^= 0xFFu;
+    telemetry_count(TELE_PI_SHUTDOWN_CLEAN);
+    const unsigned writes_before = attempts;
+    cfg_telemetry_service();
+    cfg_telemetry_stat_t ts;
+    cfg_telemetry_status(&ts);
+    CHECK(attempts == writes_before && ts.failures == 1u);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(name) {#name, name}
@@ -576,7 +653,8 @@ int main(int argc, char **argv) {
         TEST(tele_retry_and_give_up), TEST(guard_blocks_writes), TEST(overlap_refuses),
         TEST(threshold_restored_at_boot), TEST(threshold_default_zero),
         TEST(threshold_out_of_range_ignored), TEST(unblock_hint_names_the_command),
-        TEST(sensed_pi_blocks_writes), TEST(wp4_shot_cfg_persistence_and_guard)
+        TEST(sensed_pi_blocks_writes), TEST(wp4_shot_cfg_persistence_and_guard),
+        TEST(w1_2_and_w1_13_scale_coalesce_and_tele_crc)
 #undef TEST
     };
     if (argc == 2) {

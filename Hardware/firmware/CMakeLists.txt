@@ -340,11 +340,37 @@ target_link_libraries(pitrac
 # SHOT_SETTLING 2 Hz blink, fault OFF); print_shot() LIVE/DRY label from
 # recorded shot + cmd_id text polish; V164-N2 ELF st_size clip in
 # tools/elf_audit.py.
+# 1.66 (2026-12-04): Wave 1 (W1-1..W1-16) firmware, Pi link/shutdown hook, and
+# bench-tool hardening (Prototype-Ready / Bench-Bring-Up):
+#   W1-1: debounced RPI5_ON down detection in PS_SHUTTING_DOWN after holdoff;
+#   W1-2: tightened adc5vcal scale envelope [0.95, 1.095] + raw-code > 2833 USB
+#         veto on latch admission, sustained supply supervision, and latched
+#         capture admission (thresholds 5.05/4.60/4.90 V & Board 5 1.0688 intact);
+#   W1-3: schedule-matched load proof for 30 % open-load guard & Phase B tail
+#         authorization (unmatched dark-gap transients vetoed as SHAPE/NOISY);
+#   W1-4: all GPIO33 (PIN_HPF_TOGGLE) high writes routed through rail-aware
+#         detect_hpf_set() (detect_hpf_test aborts safely if rails drop);
+#   W1-5: manual run_live charge booking extended conservatively to burst end;
+#   W1-6: distinct STROBE_RUN_READBACK_LOST outcome & consistent printouts
+#         (never "NOT FIRED" when emission was witnessed);
+#   W1-7: exact busy-shot emergency-stop parser + distinct LINK_E_BUSY (0xF8);
+#   W1-11: defer ordinary shutdown while late-Pi 100 ms presence settles;
+#   W1-12: refuse multi-KB synchronous CLI dumps while shot non-IDLE + wave gen
+#          check + 1-line print_live_meas() summary while non-IDLE;
+#   W1-13: cfg default + cfg save persistence, detect_coalesce_us u16 clamp,
+#          and cfg_telemetry_service() CRC validation before copy;
+#   W1-14: beam_duty_stable_ms counts only while PWM active; shared carrier plan
+#          (1 kHz DIV=3) & descending-range fix in cal.c;
+#   W1-15: strict adc_capture DMA completion & adc_capture_triggered wrap/COUNT0
+#          integrity; partial Phase B cut does not stamp 0xFFFF on unfired slots;
+#   W1-16: fw_layout boot_info_valid fail-closed normal reboot on unknown trial,
+#          UART1 RX DMA overrun/continuity discard + bounded ticketed deferred
+#          echo, monotonic detect_wave_for() seq, and Pi/bench tooling fixes.
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 65)
+set(PITRAC_FW_VERSION_MINOR 66)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # Try before you buy (fw_update.h): the boot ROM runs this image only on a

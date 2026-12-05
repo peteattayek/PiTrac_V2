@@ -155,19 +155,32 @@ function Get-StatProblem($s) {
     return ''
 }
 
-# The Pi's view over SSH, or $null when it does not answer.
+# The Pi's view over SSH, or $null when it does not answer or any check fails.
+# W1-16: Verify each command's exit status explicitly (especially journalctl,
+# which otherwise hides permission/service errors behind a pipe to grep) and
+# validate the boot_id and vcgencmd output formats.
 function Get-PiCheck {
-    $remote = "cat /proc/sys/kernel/random/boot_id; vcgencmd get_throttled; " +
-              "journalctl -b -k -p warning -q --no-pager | grep -iE 'ext4|mmc|corrupt|i/o error' | head -n 5; " +
-              "echo PITRAC_END"
+    # No embedded double quotes for Windows PowerShell to strip in native argv.
+    # First require one readable kernel entry; an empty warnings query alone
+    # cannot distinguish a clean journal from one this account cannot read.
+    $remote = "printf 'PITRAC_BOOT_ID=' && cat /proc/sys/kernel/random/boot_id && " +
+              "printf 'PITRAC_THROTTLED=' && vcgencmd get_throttled && " +
+              "journalctl -b -k -n 1 -q -o export --no-pager | grep -Eq '^_BOOT_ID=[0-9a-f]{32}$' && " +
+              "journalctl -b -k -p warning -q -o cat --no-pager && echo PITRAC_END"
     for ($try = 1; $try -le 3; $try++) {
-        $out = @(& ssh -o BatchMode=yes -o ConnectTimeout=10 $PiHost $remote 2>$null |
+        $raw = @(& ssh -o BatchMode=yes -o ConnectTimeout=10 $PiHost $remote 2>&1 |
                  ForEach-Object { "$_".Trim() })
-        if ($LASTEXITCODE -eq 0 -and $out.Count -ge 3 -and ($out -contains 'PITRAC_END')) {
-            $end = [Array]::IndexOf($out, 'PITRAC_END')
-            $errs = @()
-            if ($end -gt 2) { $errs = @($out[2..($end - 1)]) }
-            return @{ BootId = $out[0]; Throttled = $out[1]; Errors = $errs }
+        $rc = $LASTEXITCODE
+        if ($rc -eq 0 -and $raw.Count -ge 3 -and $raw[-1] -ceq 'PITRAC_END') {
+            $mBoot = [regex]::Match($raw[0], '^PITRAC_BOOT_ID=([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})$')
+            $mThrot = [regex]::Match($raw[1], '^PITRAC_THROTTLED=(throttled=0x[0-9a-fA-F]+)$')
+            if ($mBoot.Success -and $mThrot.Success) {
+                $errs = @($raw | Where-Object { $_ -match 'ext4|mmc|corrupt|i/o error' } | Select-Object -First 5)
+                return @{ BootId = $mBoot.Groups[1].Value; Throttled = $mThrot.Groups[1].Value; Errors = $errs }
+            }
+            Write-Log ("SSH Pi check unexpected output (try $try): " + ($raw -join ' | '))
+        } else {
+            Write-Log ("SSH Pi check failed (try $try, rc=$rc): " + ($raw -join ' | '))
         }
         Start-Sleep -Seconds 5
     }
@@ -240,8 +253,9 @@ function Invoke-Run {
         if ($script:PiCheck) {
             $pi = Get-PiCheck
             if ($null -eq $pi) {
-                Say "WARN: no SSH answer from $PiHost; Pi checks are off for the rest of the run." 'Yellow'
-                $script:PiCheck = $false
+                Say "STOP (cycle $c): requested SSH/journal checks on $PiHost could not be verified. Pi left running." 'Red'
+                $result = 1
+                break
             } else {
                 $bootId = $pi.BootId; $thr = $pi.Throttled; $nErr = $pi.Errors.Count
                 if ($bootId -eq $lastBootId) { $why = "the Pi's boot id did not change: it did not boot afresh" }

@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 PiTrac contributors
 #
-# Synced from Hardware/firmware/pi/pitrac_link.py @ commit 466d115894ab4cad4b9d937ac46047ceb68d0597 (image 1.63, Protocol 5 WP5 live)
-# Verbatim source SHA-256: 90BC49F10B5E263E12033C441B9988CE2D02BD644435AC5AC494C5B84E8A76B5
+# Synced from Hardware/firmware/pi/pitrac_link.py (Wave 1 / image 1.66 prep, Protocol 5 WP5 live)
+# Verbatim source SHA-256: 835662E01A9005C6F66BDD8F7B95ACFD8B16EF0258AE6AF3D9FBA10CFF4A0836
 # Adaptation: additive optional `on_ticket=None` callback on Link.cli() so
 # pitrac-boardd durably fsyncs (session, ticket) BEFORE the first CLI byte is sent.
 """pitrac-link -- the Pi's end of the PiTrac board's serial link.
@@ -29,7 +29,7 @@ the frames the firmware's src/link_frame.h defines. Standard library only.
                                           not run (the ticket an UNKNOWN outcome names)
 
 The CLI over the link (protocol 4) runs anything the USB CLI can, under the same
-guards. It shows on the board's USB console as '[pi] <command>'. Each command
+guards. The USB console may echo a request; it is not an execution log. Each command
 runs under a ticket the board issues, at most once, whatever is resent; an
 answer is taken only if it names this command's session and ticket. A Ctrl-C
 observed at the last check before writing on the first send, with zero accepted,
@@ -60,8 +60,11 @@ had finished.
 cannot hear the answer -- the port cannot be opened, another program holds it, it
 is no tty, it fails, or Ctrl-C at any point before the answer -- that command's
 outcome is UNKNOWN: exit 5, with its ticket. A board that restarted since has no
-record of the ticket on any firmware: then only a log of its USB console, which
-shows '[pi] <command>' for every command the Pi ran, can tell.
+record of the ticket on any firmware: a USB console log showing '[pi] <command>'
+(or deferred '[pi #<ticket>] <command>' during active shots) is supporting
+evidence only -- active-shot echoes use a bounded 4-slot queue that can drop
+older lines and may echo refused requests, so it is not proof of execution or
+non-execution.
 
 Ctrl-C does not interrupt this tool part-way (image 1.20). From main()'s first line
 (before it, while Python starts and loads the tool, nothing has been sent, and Python's
@@ -96,8 +99,8 @@ about that or about a defect in this tool, and not the interpreter's flush at ex
 to the other one, an UNKNOWN's ticket included; with both gone, only the exit
 status is left. A command's output that stdout cannot take does not hold up the
 command, or a Ctrl-C's stop: the tool listens to its end, the exit is still the
-board's, and stderr says how much output went nowhere (the board's USB console
-printed all of it). Nothing that must happen is put behind output: after an
+board's, and stderr says how much output went nowhere. A USB log may also
+be incomplete, especially during acquisition. Nothing that must happen is put behind output: after an
 accepted apply, this Pi's shutdown is requested before a line is written.
 
 The board only listens while it powers this Pi and the Pi drives RPI5_ON (GPIO22)
@@ -167,7 +170,7 @@ ABORT_TRIES = 10          # ...this many times; then the outcome is UNKNOWN
 # fwu_err_t (src/fw_update.h), in order, then the link's own.
 ERRORS = ['ok', 'STATE', 'NO_SLOT', 'SIZE', 'OFFSET', 'LENGTH', 'INCOMPLETE', 'DIGEST', 'IMAGE',
           'NOT_TBYB', 'POWER', 'ARM_TIMEOUT', 'INTERRUPTED', 'FLASH', 'REBOOT', 'CLEANUP']
-E_LINK_MISMATCH, E_LINK_STALE, E_LINK_SESSION = 0xF9, 0xFA, 0xFB
+E_LINK_BUSY, E_LINK_MISMATCH, E_LINK_STALE, E_LINK_SESSION = 0xF8, 0xF9, 0xFA, 0xFB
 E_LINK_PI_RULE, E_LINK_LENGTH, E_LINK_UNKNOWN = 0xFC, 0xFD, 0xFE
 
 # run_cli()'s exit codes (the module docstring says what each means).
@@ -229,9 +232,9 @@ NO_CLI_NOW = ('the board now answers as firmware without the CLI over the link (
 def err_name(code):
     if code < len(ERRORS):
         return ERRORS[code]
-    return {E_LINK_MISMATCH: 'MISMATCH', E_LINK_STALE: 'STALE', E_LINK_SESSION: 'SESSION',
-            E_LINK_PI_RULE: 'PI_RULE', E_LINK_LENGTH: 'LENGTH (link)',
-            E_LINK_UNKNOWN: 'UNKNOWN'}.get(code, '0x%02X' % code)
+    return {E_LINK_BUSY: 'BUSY', E_LINK_MISMATCH: 'MISMATCH', E_LINK_STALE: 'STALE',
+            E_LINK_SESSION: 'SESSION', E_LINK_PI_RULE: 'PI_RULE',
+            E_LINK_LENGTH: 'LENGTH (link)', E_LINK_UNKNOWN: 'UNKNOWN'}.get(code, '0x%02X' % code)
 
 
 def result_detail(result, detail):
@@ -348,23 +351,52 @@ XIP_BASE = 0x10000000
 
 
 def uf2_to_bin(data):
-    """The rp2350-arm-s blocks of a UF2, as one image from 0x10000000; ValueError if they are
-    not contiguous."""
+    """The rp2350-arm-s blocks of a UF2, as one image from 0x10000000; ValueError on
+    truncation, malformed header/size, inconsistent/missing/duplicate block numbering,
+    duplicate/conflicting target addresses, or non-contiguous layout."""
+    if not data or len(data) % 512 != 0:
+        raise ValueError('invalid UF2 length %d (must be a non-empty multiple of 512 bytes)'
+                         % len(data))
     parts = {}
-    for off in range(0, len(data) - 511, 512):
-        m0, m1, flags, addr, size, _blk, _n, fam = struct.unpack_from('<8I', data, off)
+    fam_num_blocks = None
+    fam_seen_blocks = set()
+    for idx in range(len(data) // 512):
+        off = idx * 512
+        m0, m1, flags, addr, size, blk, n, fam = struct.unpack_from('<8I', data, off)
         if m0 != UF2_MAGIC0 or m1 != UF2_MAGIC1 or \
                 struct.unpack_from('<I', data, off + 508)[0] != UF2_MAGIC_END:
-            raise ValueError('not a UF2 file (bad magic at block %d)' % (off // 512))
-        if flags & 0x1 or not flags & 0x2000 or fam != FAMILY_RP2350_ARM_S:
+            raise ValueError('not a UF2 file (bad magic at block %d)' % idx)
+        if size > 476:
+            raise ValueError('UF2 block %d has invalid payload size %d (> 476)' % (idx, size))
+        if flags & 0x1 or not (flags & 0x2000) or fam != FAMILY_RP2350_ARM_S:
             continue                       # not main flash, or not an rp2350-arm-s block
+        if n == 0:
+            raise ValueError('UF2 block %d declares num_blocks == 0' % idx)
+        if fam_num_blocks is None:
+            fam_num_blocks = n
+        elif n != fam_num_blocks:
+            raise ValueError('UF2 block %d has inconsistent num_blocks %d (expected %d)'
+                             % (idx, n, fam_num_blocks))
+        if blk >= fam_num_blocks:
+            raise ValueError('UF2 block %d has block_no %d >= num_blocks %d'
+                             % (idx, blk, fam_num_blocks))
+        if blk in fam_seen_blocks:
+            raise ValueError('UF2 duplicate block_no %d' % blk)
+        fam_seen_blocks.add(blk)
+        if size == 0:
+            raise ValueError('UF2 block %d has empty payload' % idx)
+        if addr in parts:
+            raise ValueError('UF2 duplicate target address 0x%08X (block %d)' % (addr, idx))
         parts[addr] = data[off + 32:off + 32 + size]
     if not parts:
         raise ValueError('no rp2350-arm-s blocks in this UF2')
+    if len(fam_seen_blocks) != fam_num_blocks:
+        raise ValueError('UF2 truncated or incomplete (%d of %d blocks present)'
+                         % (len(fam_seen_blocks), fam_num_blocks))
     out, at = bytearray(), XIP_BASE
     for addr in sorted(parts):
         if addr != at:
-            raise ValueError('UF2 blocks are not contiguous at 0x%08X' % at)
+            raise ValueError('UF2 blocks are not contiguous at 0x%08X (got 0x%08X)' % (at, addr))
         out += parts[addr]
         at += len(parts[addr])
     return bytes(out)
@@ -471,6 +503,7 @@ class SerialPort:
                 raise PortBusy(errno.EBUSY, '%s is held by another program (another '
                                'pitrac-link?)' % path)
             raise
+        excl = False
         try:
             try:
                 fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -478,6 +511,7 @@ class SerialPort:
                 raise PortBusy(errno.EBUSY, '%s is in use by another pitrac-link' % path)
             try:
                 fcntl.ioctl(self.fd, termios.TIOCEXCL)
+                excl = True
             except OSError:
                 pass                                              # not a tty that supports it
             # termios raises termios.error, which is not an OSError: as an OSError, a
@@ -498,6 +532,11 @@ class SerialPort:
                 raise OSError(errno.ENOTTY, '%s cannot be set up as a serial port (%s)'
                               % (path, e))
         except BaseException:
+            if excl and hasattr(termios, 'TIOCNXCL'):
+                try:
+                    fcntl.ioctl(self.fd, termios.TIOCNXCL)
+                except OSError:
+                    pass
             os.close(self.fd)
             raise
 
@@ -644,6 +683,8 @@ class Link:
     # is waited for. The write and reply budgets do not bound process scheduling.
     def ping(self, stop=None):
         r = self.request(PING, stop=stop)
+        if len(r) < 6 or r[0] != 0:
+            raise LinkError('PING: no successful protocol/version reply')
         st, proto, version = struct.unpack_from('<BBI', r)
         return {'status': st, 'proto': proto, 'version': version}
 
@@ -750,7 +791,7 @@ class Link:
         if len(r) == 1 and r[0] == E_LINK_UNKNOWN:
             raise LinkError('this board\'s firmware has no CLI over the link with tickets '
                             '(protocol 4, image 1.23 on): update it first')
-        if len(r) < 9 or r[0]:
+        if len(r) != 9 or r[0]:
             raise LinkError('CLI_BEGIN: %s' % err_name(r[0]))
         _, session, ticket = struct.unpack_from('<BII', r)
         return session, ticket
@@ -816,6 +857,12 @@ class Link:
             raise ValueError('a command line is 1-%d printable ASCII characters' % CLI_LINE_MAX)
         self.last_ticket, self.line_sent = None, False
         try:
+            # An open port can outlive a board reboot into the fallback image.
+            proto = self.ping(stop=stop)['proto']
+            if proto < CLI_PROTO:
+                raise LinkError('this board\'s firmware has no CLI over the link with tickets '
+                                '(protocol %d; protocol 4 is image 1.23 on): update it first'
+                                % proto)
             session, ticket = self.cli_begin(stop)
         except Stopped:
             res = CliResult(0, 0)
@@ -1349,7 +1396,7 @@ class CommandOutput:
             err('pitrac-link: stdout could not be written (closed, or taking nothing for '
                 '%g s): %d characters of the command\'s output went nowhere (from a stdout '
                 'that stalled, the piece it was taking may still appear). The exit status is '
-                'still the command\'s; the board\'s USB console printed all of it'
+                'still the command\'s; a USB log may also be incomplete'
                 % (WRITE_WAIT_S, self.lost))
 
 
@@ -1707,9 +1754,11 @@ def _unknown_hint(ident, lost=False):
     again once it ran 1.16)."""
     if lost:
         return ('No query can recover it: the board no longer holds a record of this ticket, '
-                'and the board starts each boot with a new, empty one, on any firmware. The board\'s '
-                'USB console printed `[pi] <command>` for every command the Pi ran: a log of '
-                'it, if one was kept, is the only record')
+                'and the board starts each boot with a new, empty one, on any firmware. A USB '
+                'console log showing `[pi] <command>` (or deferred `[pi #<ticket>] <command>`) '
+                'is supporting evidence only: active-shot echoes use a bounded 4-entry queue '
+                'that can drop older entries and may echo refused requests, so it is not proof '
+                'of execution or non-execution')
     return ('`pitrac-link cli-cancel %s` reports how it ended, or cancels it if it has not '
             'run' % ident)
 
@@ -1766,14 +1815,16 @@ def cli_verdict(r):
                                 '<volts> and a fault clear that drops the rail need a trailing '
                                 'confirm; off runs only while the board is RUNNING this Pi'
                                 % (r.got, r.out_bytes or 0))
+        if r.status == E_LINK_BUSY:
+            return RC_NOT_RUN, ('pitrac-link: not run: a shot is in flight on the board (BUSY); '
+                                'retry once it finishes')
         if r.status == E_LINK_LENGTH:
             return RC_NOT_RUN, ('pitrac-link: the board refused the line: empty, over %d '
                                 'characters, or not printable ASCII. Nothing ran' % CLI_LINE_MAX)
         return RC_NOT_RUN, 'pitrac-link: not run: the board answered %s' % err_name(r.status)
     if not r.complete:
         rc, text = RC_INCOMPLETE, ('pitrac-link: INCOMPLETE OUTPUT: %d of the %d bytes it printed '
-                                   'arrived. It ran; what it printed is not all here (the '
-                                   'board\'s USB console has it all)' % (r.got, r.out_bytes or 0))
+                                   'arrived. It ran; a USB log may also be incomplete.' % (r.got, r.out_bytes or 0))
     elif r.flags & F_STOPPED:
         rc, text = RC_STOPPED, '(stopped: it ended early)'
     elif r.flags & F_STOP_ASKED:
@@ -1920,8 +1971,9 @@ def cmd_shell(link, args, read=_ask, write=None, err=_err, stop=None):
     _out('board    : version %s, the CLI over the link. Ctrl-C stops a command; '
          '\'exit\' leaves.' % vstr(p['version']))
     while True:
+        cmd_stop = Stop()
         try:
-            line = read('pi> ', Stop()).strip()
+            line = read('pi> ', cmd_stop).strip()
         except EOFError:
             decide(0)
             _out()
@@ -1936,7 +1988,7 @@ def cmd_shell(link, args, read=_ask, write=None, err=_err, stop=None):
             return 0
         output = CommandOutput() if write is None else None
         try:
-            _, text = cli_outcome(link, line, write or output, Stop())
+            _, text = cli_outcome(link, line, write or output, cmd_stop)
         except LinkError as e:
             text = 'pitrac-link: %s' % e
         if output is not None:

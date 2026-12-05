@@ -498,7 +498,8 @@ static void step_cam_wait(void) {
         stop_engines();
         end_shot(s_cur.strobe.outcome == STROBE_RUN_ABORT_POWER ||
                  s_cur.strobe.outcome == STROBE_RUN_ABORT_FAULT ||
-                 (s_cur.strobe.live && s_cur.strobe.outcome == STROBE_RUN_NO_ADC) ||
+                 (s_cur.strobe.live && (s_cur.strobe.outcome == STROBE_RUN_NO_ADC ||
+                                        s_cur.strobe.outcome == STROBE_RUN_READBACK_LOST)) ||
                  fault_current() != FAULT_NONE ? SHOT_END_ABORTED : SHOT_END_ENGINE);
         if (s_cur.end == SHOT_END_ENGINE) fault_raise(FAULT_INTERNAL);
         return;
@@ -540,7 +541,8 @@ static void step_firing(void) {
             s_cur.pulses_fired = (uint8_t)s_cur.strobe.burst.count;
         }
         if (o == STROBE_RUN_OPEN_LOAD || o == STROBE_RUN_ABORT_POWER || o == STROBE_RUN_ABORT_FAULT ||
-            (s_cur.strobe.live && (o == STROBE_RUN_NO_ADC || o == STROBE_RUN_GATE_CUT))) {
+            (s_cur.strobe.live && (o == STROBE_RUN_NO_ADC || o == STROBE_RUN_READBACK_LOST ||
+                                   o == STROBE_RUN_GATE_CUT))) {
             stop_engines();
             end_shot(SHOT_END_ABORTED);
             return;

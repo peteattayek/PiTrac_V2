@@ -5,8 +5,8 @@
 
 .DESCRIPTION
     The board cannot light the LEDs continuously: U5 ends every pulse by ~137 us, and
-    the shot path has no live current yet. Live mode accepts only strobe commands, so
-    it cannot trigger a camera either. So the camera free-runs with a long exposure
+    this tool uses manual pulses rather than the detected-shot path. The camera
+    free-runs with a long exposure
     (focus-preview.sh --hold-flash shows the latest lit frame) and this script fires
     one short pulse every -PeriodMs. A pulse lands in whichever frame is exposing.
 
@@ -22,7 +22,7 @@
       a verdict other than 'within limits'; NOT CLEAN; LIVE MODE ENDED; REFUSED;
       a plateau over Amps x 1.06 + 0.1 A; an on-time off WidthUs by more than 4 us;
       more or fewer than one current pulse; no prompt.
-    Ctrl-C or 'q' ends it the same way. 'strobe live off' is always sent last.
+    Ctrl-C or 'q' ends it the same way. Disarm is verified by fresh status before success is reported.
 
     Limits here, on top of the firmware's: Amps 1-9 (the LED bank's pulsed rating,
     owner 2026-11-24); WidthUs 5-100; the charge per 10 s at most 24 mC (80 % of the
@@ -51,11 +51,72 @@ param(
     [string]$WidthUs = '100',     # one width, or several ("100,20,10"): -Count pulses at each
     [int]$PeriodMs = 500,
     [int]$Count = 0,              # pulses to fire (per width); 0 = until Ctrl-C or 'q' (one width only)
-    [string]$OutDir = ''
+    [string]$OutDir = '',
+    [switch]$DefineOnly           # tests: define helper functions and return without opening a port
 )
 
 $ErrorActionPreference = 'Stop'
+
+# W1-10: Whole-pulse charge ceiling in any 10,000 ms rolling window:
+# floor(10000 / PeriodMs) + 1 (fencepost-exact, never fractional).
+function Get-WholePulseCharge10s([double]$ampsVal, [int]$widthUsVal, [int]$periodMsVal) {
+    if ($periodMsVal -le 0) { return [double]::PositiveInfinity }
+    $maxPulses = [int][Math]::Floor(10000.0 / $periodMsVal) + 1
+    return ($ampsVal * $widthUsVal * 1e-3) * $maxPulses
+}
+
+function Get-MinPeriodMsFor24mC([double]$ampsVal, [int]$widthUsVal) {
+    $pulseMc = $ampsVal * $widthUsVal * 1e-3
+    if ($pulseMc -le 0.0) { return 200 }
+    $maxPulses = [int][Math]::Floor(24.0 / $pulseMc)
+    if ($maxPulses -le 1) { return 10001 }
+    # Need floor(10000 / p) + 1 <= maxPulses  <=>  floor(10000 / p) <= maxPulses - 1
+    # Smallest integer p satisfying 10000 / p < maxPulses is floor(10000 / maxPulses) + 1.
+    $p = [int][Math]::Floor(10000.0 / $maxPulses) + 1
+    return [Math]::Max(200, $p)
+}
+
+# W1-10: Match firmware's actual `"live     : *** ARMED ***"` / `"strobe   : *** LIVE ***"`
+# banners, and classify any output that does NOT affirmatively confirm `"live : OFF"` as
+# potentially armed ('unknown' -> treat as armed).
+function Get-StrobeLiveState([string]$text) {
+    if ([string]::IsNullOrWhiteSpace($text)) { return 'unknown' }
+    if ($text -match '(?m)^live\s*:\s*\*{0,3}\s*ARMED\b' -or
+        $text -match '(?m)^strobe\s*:\s*\*{0,3}\s*LIVE\b') {
+        return 'armed'
+    }
+    if ($text -match '(?m)^live\s*:\s*OFF\b') { return 'off' }
+    return 'unknown'
+}
+
+# Send-Cmd has consumed the preceding prompt. Bind evidence to exactly this
+# echoed request and a single complete reply, not to leftover status/log text.
+function Test-StrobeReplyFrame([string]$text, [string]$cmd) {
+    if (-not $text -or $text -cnotmatch ('\A(?:> )?' + [regex]::Escape($cmd) + '\r?\n')) { return $false }
+    return ($text.EndsWith("`n> ") -and ($text -csplit "`n> ").Count -eq 2)
+}
+
+function Test-StrobeDisarmReply([string]$text) {
+    if (-not (Test-StrobeReplyFrame $text 'strobe live off')) { return $false }
+    return ($text -cmatch '(?m)^(?:live OFF: gate 0, engine stopped, GPIO25 low\.|live mode was not armed\. Gate 0, engine stopped anyway\.)' -and
+            $text -notmatch '(?m)^(?:REFUSED|ERR:)')
+}
+
+function Test-StrobeOffAndGateZero([string]$strobeText, [string]$liveText) {
+    if (-not (Test-StrobeReplyFrame $liveText 'strobe live') -or
+        -not (Test-StrobeReplyFrame $strobeText 'strobe')) { return $false }
+    foreach ($r in @($liveText, $strobeText)) {
+        if ((Get-StrobeLiveState $r) -ne 'off' -or [regex]::Matches($r, '(?m)^live[ \t]*:').Count -ne 1) { return $false }
+    }
+    return ($strobeText -cmatch '(?m)^strobe[ \t]*: DRY\.' -and
+            [regex]::Matches($strobeText, '(?m)^gate DAC[ \t]*:').Count -eq 1 -and
+            $strobeText -cmatch '(?m)^gate DAC[ \t]*:[ \t]*level 0 of \d+ \([^\r\n]*\)[ \t]+hw compare 0[ \t]+GPIO28 PWM\r?$')
+}
+
+if ($DefineOnly) { return }
+
 if ($Amps -lt 1.0 -or $Amps -gt 9.0) { Write-Output 'Amps must be 1-9 (the LED bank: 9 A pulsed at most).'; exit 2 }
+if ($PeriodMs -le 0) { Write-Output 'PeriodMs must be a positive number of milliseconds.'; exit 2 }
 # A string, split on commas or spaces: "powershell -File" passes 100,20,10 as one string, and an
 # [int[]] parameter would read it as 1002010.
 $parts = @($WidthUs -split '[,\s]+' | Where-Object { $_ -ne '' })
@@ -65,11 +126,10 @@ if ($Widths.Count -lt 1) { Write-Output 'WidthUs is empty.'; exit 2 }
 foreach ($w in $Widths) { if ($w -lt 5 -or $w -gt 100) { Write-Output 'WidthUs must be 5-100.'; exit 2 } }
 if ($Widths.Count -gt 1 -and $Count -lt 1) { Write-Output 'Several widths need -Count (pulses per width).'; exit 2 }
 $wMax = ($Widths | Measure-Object -Maximum).Maximum
-$mcPer10s = $Amps * $wMax * 1e-3 * (10000.0 / [Math]::Max(1, $PeriodMs))
-$minPeriod = [Math]::Ceiling($Amps * $wMax * 1e-3 * 10000.0 / 24.0)
-$minPeriod = [Math]::Max(200, $minPeriod)
-if ($PeriodMs -lt $minPeriod) {
-    Write-Output ("PeriodMs {0} is too short: {1:N1} mC per 10 s. At {2} A x {3} us the shortest is {4} ms (24 mC per 10 s)." -f $PeriodMs, $mcPer10s, $Amps, $wMax, $minPeriod)
+$mcPer10s = Get-WholePulseCharge10s $Amps $wMax $PeriodMs
+$minPeriod = Get-MinPeriodMsFor24mC $Amps $wMax
+if ($PeriodMs -lt $minPeriod -or $mcPer10s -gt 24.0 + 1e-9) {
+    Write-Output ("PeriodMs {0} is too short: worst-case {1:N2} mC per 10 s (whole-pulse bound). At {2} A x {3} us the shortest is {4} ms (<= 24 mC per 10 s)." -f $PeriodMs, $mcPer10s, $Amps, $wMax, $minPeriod)
     exit 2
 }
 
@@ -120,7 +180,23 @@ function Invoke-Session {
     $r = Send-Cmd 'stat'
     if ($r -notmatch 'state\s*:\s*RUNNING' -or $r -notmatch 'fault\s*:\s*none') { Say 'STOP: the board is not RUNNING with no fault. Send on, then retry.'; return 2 }
     $r = Send-Cmd 'strobe'
-    if ($r -match 'live\s*:\s*ARMED') { Say 'Live mode was left armed: leaving it first.'; [void](Send-Cmd 'strobe live off'); $r = Send-Cmd 'strobe' }
+    $liveState = Get-StrobeLiveState $r
+    if ($liveState -ne 'off' -or -not (Test-StrobeReplyFrame $r 'strobe')) {
+        $script:armed = $true    # armed or unknown: ensure finally verifies safe disarm
+        Say ("Live mode state is '$liveState' (potentially armed): disarming and verifying first.")
+        $disarmReply = Send-Cmd 'strobe live off'
+        if (-not (Test-StrobeDisarmReply $disarmReply)) {
+            Say 'STOP: strobe live off reply did not confirm disarm; board state unknown.'
+            return 1
+        }
+        $rLive = Send-Cmd 'strobe live'
+        $r = Send-Cmd 'strobe'
+        if (-not (Test-StrobeOffAndGateZero $r $rLive)) {
+            Say 'STOP: fresh status after strobe live off did not confirm OFF & gate 0; board state unknown.'
+            return 1
+        }
+    }
+    $script:armed = $false    # a framed status now confirms live OFF
     if ($r -notmatch 'U5 pulse limiter armed') { Say 'STOP: strobe does not show GPIO27 0 / U5 pulse limiter armed.'; return 2 }
     if ($r -notmatch 'may arm\s*:\s*yes') { Say ('STOP: live mode may not arm: ' + (($r -split "`n" | Where-Object { $_ -match 'may arm' }) -join ' ').Trim()); return 2 }
     [void](Send-Cmd 'beam off'); [void](Send-Cmd 'detect disarm')
@@ -131,9 +207,29 @@ function Invoke-Session {
     if ($r -notmatch 'PASS: every pair covered') { Say 'STOP: adc ringtest 100 did not PASS.'; return 2 }
     Say 'adc ringtest 100: PASS'
 
+    # W1-10: Display physical preflight checklist and require explicit operator acknowledgement before arming.
+    $checklist = Send-Cmd 'strobe live on'
+    Say '--- PHYSICAL PREFLIGHT CHECKLIST (required before LIVE arm) ---'
+    Say '  1. J3 LED bank connected on purpose (connected/disconnected only with PSU & USB off)'
+    Say '  2. Pi-present board state (7c / approved 8.10): J1 5.20 V, supply limit >= 5 A; SW2 taped, Pi USB-C unplugged'
+    Say '     Nothing conductive near D12 (36 V); connect J4 cameras only via their own TXS0108E in 7c'
+    Say '  3. Eyes away from the IR LED bank; no hand-held probe tips in fine-pitch areas'
+    Say '  4. Scope on TP4 (135 mV/A) & TP3 (R66 GND wires attached with PSU and USB OFF); FLIR on Q9 / HS1'
+    if (-not (Test-StrobeReplyFrame $checklist 'strobe live on') -or $checklist -notmatch '(?m)^LIVE MODE IS NOT ARMED\.') {
+        $script:armed = $true
+        Say 'STOP: firmware did not confirm the unarmed checklist; verifying disarm.'
+        return 1
+    }
+    $ack = Read-Host "Type YES to confirm physical preflight checklist and arm LIVE strobe"
+    Write-Log ("checklist ack: '" + $ack + "'")
+    if ($ack -cne 'YES') {
+        Say 'ABORTED: physical preflight checklist was not acknowledged (expected YES). Board was NOT armed.'
+        return 2
+    }
+
     [void](Send-Cmd 'strobe gate 0')
     Start-Sleep -Milliseconds 100
-    $script:armed = $true    # from here on, the finally sends 'strobe live off'
+    $script:armed = $true    # from here on, the finally MUST verify 'strobe live off' + fresh OFF & gate 0
     $r = Send-Cmd 'strobe live on confirm'
     if ($r -notmatch 'LIVE: ARMED') { Say ('STOP: live mode did not arm: ' + $r.Trim()); return 2 }
     Say 'LIVE: ARMED'
@@ -212,7 +308,7 @@ function Invoke-Session {
     return 0
 }
 
-$script:armed = $false
+$script:armed = $true    # unknown until first affirmative live status, even on early disconnect
 $code = 1
 try {
     $code = Invoke-Session
@@ -220,11 +316,31 @@ try {
     Say ('STOP: ' + $_.Exception.Message)
     $code = 1
 } finally {
-    if ($sp.IsOpen) {
-        if ($script:armed) {
-            try { [void](Send-Cmd 'strobe live off'); Say 'strobe live off: gate 0, live mode off.' }
-            catch { Say ('strobe live off FAILED: ' + $_.Exception.Message + ' -- send it by hand, or off.') }
+    if ($script:armed) {
+        $disarmVerified = $false
+        if ($sp.IsOpen) {
+            try {
+                $offReply = Send-Cmd 'strobe live off'
+                $liveStatus = Send-Cmd 'strobe live'
+                $strobeStatus = Send-Cmd 'strobe'
+                if ((Test-StrobeDisarmReply $offReply) -and
+                    (Test-StrobeOffAndGateZero $strobeStatus $liveStatus)) {
+                    $disarmVerified = $true
+                    Say 'strobe live off VERIFIED: live OFF, gate DAC level 0 (hw compare 0).'
+                } else {
+                    Say 'CRITICAL: board state unknown -- disarm reply or fresh strobe status did NOT confirm OFF & gate 0. Send ''strobe live off'' (or ''off'') by hand and check ''strobe''.'
+                }
+            } catch {
+                Say ('CRITICAL: board state unknown -- strobe live off verification FAILED: ' + $_.Exception.Message + ' -- send ''strobe live off'' (or ''off'') by hand and check ''strobe''.')
+            }
+        } else {
+            Say 'CRITICAL: board state unknown -- serial port is closed/disconnected; disarm not verified. Reconnect and send ''strobe live off'' (or ''off'') immediately.'
         }
+        if (-not $disarmVerified) {
+            if ($code -eq 0) { $code = 1 }
+        }
+    }
+    if ($sp.IsOpen) {
         $sp.Close()
     }
 }

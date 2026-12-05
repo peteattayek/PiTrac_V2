@@ -28,6 +28,7 @@ static bool     s_armed;
 static bool     s_shot_mode;
 static uint64_t s_shot_last_empty_us;
 static uint32_t s_events, s_fragments, s_dropped;
+static uint32_t s_pass_seq;        // monotonic across re-arms so s_wave/s_log seq never collides
 static uint32_t s_coalesce_us = DETECT_COALESCE_US;
 
 // Partially-assembled pass, while fragments are still arriving.
@@ -299,7 +300,9 @@ uint32_t detect_dropped(void) {
     return s_dropped;
 }
 uint32_t detect_coalesce_us(void){ return s_coalesce_us; }
-void     detect_set_coalesce_us(uint32_t us) { s_coalesce_us = us; }
+void     detect_set_coalesce_us(uint32_t us) {
+    s_coalesce_us = (us > DETECT_COALESCE_MAX_US) ? DETECT_COALESCE_MAX_US : us;
+}
 
 bool detect_last_pass(detect_pass_t *out) {
     if (!s_have_last || !out) return false;
@@ -339,8 +342,11 @@ const detect_wave_t *detect_wave_recent(size_t i) {
 }
 
 const detect_wave_t *detect_wave_for(uint32_t seq) {
-    for (size_t i = 0; i < s_wave_n; i++)
-        if (s_wave[i].pass_seq == seq) return &s_wave[i];
+    // Walk newest-first as defense-in-depth alongside monotonic s_pass_seq.
+    for (size_t i = 0; i < s_wave_n; i++) {
+        const detect_wave_t *w = detect_wave_recent(i);
+        if (w && w->pass_seq == seq) return w;
+    }
     return NULL;
 }
 
@@ -633,7 +639,7 @@ void detect_service(void) {
             // adc_peak / adc_baseline / adc_sat_samples / adc_asym_q8, and those
             // would otherwise still hold the previous pass's values.
             s_building = (detect_pass_t){0};
-            s_building.seq             = s_events + 1;
+            s_building.seq             = ++s_pass_seq;
             s_building.t_ms            = to_ms_since_boot(get_absolute_time());
             s_building.transit_us      = width_us;
             s_building.raw_ticks       = ticks;
@@ -747,7 +753,9 @@ static void sample_baseline(uint32_t window_ms, float *out_mean, float *out_drif
 
     uint32_t t0 = to_ms_since_boot(get_absolute_time());
     while (to_ms_since_boot(get_absolute_time()) - t0 < window_ms) {
-        pitrac_yield_ms(50);
+        if (pitrac_yield_ms(50) != YIELD_OK || !power_rails_ready()) {
+            *out_mean = 0.0f; *out_drift = -1.0f; return;
+        }
         if (!adc_ring_avg(ADC_CH_DETECT, 256, &code)) {
             *out_mean = 0.0f; *out_drift = -1.0f; return;
         }
@@ -766,19 +774,38 @@ void detect_hpf_test(hpf_test_t *out, uint32_t window_ms) {
     out->track_level = -1;
     // V131-F5: Defense in depth — never toggle PIN_HPF_TOGGLE while shot mode owns detect.
     if (s_shot_mode) return;
+    // W1-4: Never drive GPIO33 high when +5VA rails are not ready.
+    if (!power_rails_ready()) return;
 
-    int restore = gpio_get_out_level(PIN_HPF_TOGGLE);
+    const hpf_mode_t restore = s_hpf;
+    bool aborted = false;
 
     // Alternate the levels so an ordering artifact shows up as a disagreement
     // between the two repeats of the same level rather than as a fake result.
-    for (int rep = 0; rep < 2; rep++) {
+    // Route every write through rail-aware detect_hpf_set() so a rail drop
+    // during pitrac_yield_ms() aborts immediately and never back-feeds U14.
+    for (int rep = 0; rep < 2 && !aborted; rep++) {
         for (int lvl = 0; lvl < 2; lvl++) {
-            gpio_put(PIN_HPF_TOGGLE, lvl);
-            pitrac_yield_ms(HPF_TEST_SETTLE_MS);      // >= 7 tau. See the header.
+            const hpf_mode_t want = (lvl == HPF_SEL_TRACK) ? HPF_TRACK : HPF_HOLD;
+            if (!detect_hpf_set(want)) {
+                aborted = true;
+                break;
+            }
+            if (pitrac_yield_ms(HPF_TEST_SETTLE_MS) != YIELD_OK || !power_rails_ready()) {
+                aborted = true;
+                break;
+            }
             sample_baseline(window_ms, &out->mean_v[lvl][rep], &out->drift_v[lvl][rep]);
+            if (!power_rails_ready() || pitrac_abort_pending()) {
+                aborted = true;
+                break;
+            }
         }
     }
-    gpio_put(PIN_HPF_TOGGLE, restore);
+    if (!detect_hpf_set(restore)) {
+        detect_hpf_safe_off();
+    }
+    if (aborted) return;
 
     for (int lvl = 0; lvl < 2; lvl++)
         for (int rep = 0; rep < 2; rep++)

@@ -66,8 +66,13 @@ static uint32_t g_w;                          // the next ring slot the DMA writ
 
 static void arrive(const uint8_t *b, size_t n) {
     for (size_t i = 0; i < n; i++) {
-        g_pend[g_npend++] = (pend_t){ g_w, b[i], g_us + LAND_US };
+        if (g_npend < sizeof(g_pend) / sizeof(g_pend[0])) {
+            g_pend[g_npend++] = (pend_t){ g_w, b[i], g_us + LAND_US };
+        } else {
+            s_rx[g_w] = b[i];
+        }
         g_w = (g_w + 1u) & (RX_RING - 1u);
+        if (g_dma.ch[0].transfer_count > 0u) g_dma.ch[0].transfer_count--;
     }
     g_dma.ch[0].write_addr = (uintptr_t)&s_rx[g_w];
 }
@@ -86,7 +91,10 @@ void dma_channel_set_write_addr(uint ch, volatile void *a, bool trigger) {
     g_dma.ch[ch].write_addr = (uintptr_t)a;
     g_w = 0u;
 }
-void dma_channel_set_trans_count(uint ch, uint32_t n, bool trigger) { (void)ch; (void)n; (void)trigger; }
+void dma_channel_set_trans_count(uint ch, uint32_t n, bool trigger) {
+    (void)trigger;
+    g_dma.ch[ch].transfer_count = n;
+}
 uint32_t dma_encode_endless_transfer_count(void) { return 0xF0000000u; }
 
 // --- the UART: what the board sends ---------------------------------------------------
@@ -106,30 +114,58 @@ bool uart_is_writable(uart_inst_t *u) { (void)u; return true; }
 void uart_putc_raw(uart_inst_t *u, char c) { (void)u; if (g_ntx < sizeof g_tx) g_tx[g_ntx++] = (uint8_t)c; }
 
 // --- the rest of the board ------------------------------------------------------------
-static bool     g_shot_busy = false;
-static bool     g_usb_backpressure = false;
-static unsigned g_usb_writes = 0u;
-static unsigned g_usb_flushes = 0u;
-static unsigned g_usb_writes_at_dispatch = 0u;
-static uint64_t g_dispatch_us = 0u;
-static char     g_usb_last[256];
+stdio_driver_t stdio_usb;
+static bool         g_stdio_usb_enabled = true;
+static bool         g_stdio_usb_enabled_at_dispatch = true;
+static shot_state_t g_shot_state = SHOT_IDLE;
+static bool         g_shot_busy = false;
+static bool         g_usb_backpressure = false;
+static unsigned     g_usb_writes = 0u;
+static unsigned     g_usb_flushes = 0u;
+static unsigned     g_usb_writes_at_dispatch = 0u;
+static uint64_t     g_dispatch_us = 0u;
+static char         g_usb_last[256];
+static uint32_t     g_cdc_room, g_cdc_queued;
+static bool         g_arm_ack_route;
+bool stdio_usb_connected(void) { return true; }
+uint32_t save_and_disable_interrupts(void) { return 0u; }
+void restore_interrupts(uint32_t state) { (void)state; }
+uint32_t tud_cdc_write_available(void) { return g_cdc_room; }
+uint32_t tud_cdc_write(const void *data, uint32_t len) {
+    if (len >= sizeof g_usb_last || len > g_cdc_room) return 0u;
+    memcpy(g_usb_last, data, len); g_usb_last[len] = '\0';
+    g_cdc_queued += len; return len;
+}
+uint32_t tud_cdc_write_flush(void) { return g_cdc_queued; }
 
+
+shot_state_t shot_state(void) { return g_shot_state; }
 bool shot_busy(void) { return g_shot_busy; }
+
+static void test_usb_stall_write(void) {
+    if (g_stdio_usb_enabled) {
+        g_usb_writes++;
+        if (g_usb_backpressure) g_us += 35000u; // modeled 35 ms USB CDC stall!
+    }
+}
 
 static int test_usb_printf(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
     int r = vsnprintf(g_usb_last, sizeof g_usb_last, fmt, ap);
     va_end(ap);
-    g_usb_writes++;
-    if (g_usb_backpressure) g_us += 35000u; // modeled 35 ms USB CDC stall!
+    test_usb_stall_write();
     return r;
 }
 
-void stdio_set_driver_enabled(stdio_driver_t *d, bool on) { (void)d; (void)on; }
+void stdio_set_driver_enabled(stdio_driver_t *d, bool on) {
+    if (d == &stdio_usb) g_stdio_usb_enabled = on;
+}
 void stdio_flush(void) {
-    g_usb_flushes++;
-    if (g_usb_backpressure) g_us += 35000u;
+    if (g_stdio_usb_enabled) {
+        g_usb_flushes++;
+        if (g_usb_backpressure) g_us += 35000u;
+    }
 }
 
 static const uint32_t *g_rand;
@@ -138,15 +174,32 @@ uint32_t get_rand_32(void) { return g_nrand ? (g_nrand--, *g_rand++) : 0x5EED000
 
 static unsigned g_dispatched;
 static char     g_ran[128];
+static cli_remote_t g_remote_result = CLI_REMOTE_RAN;
 cli_remote_t cli_run_remote(char *line) {
     g_dispatched++;
     g_usb_writes_at_dispatch = g_usb_writes;
+    g_stdio_usb_enabled_at_dispatch = g_stdio_usb_enabled;
     g_dispatch_us = g_us;
     snprintf(g_ran, sizeof g_ran, "%s", line);
-    link_out_chars("ran\n", 4);                // what printf would hand the link's driver
-    return CLI_REMOTE_RAN;
+    if (g_arm_ack_route) {
+        g_shot_state = SHOT_ARMED; // IDLE on entry, acquiring BEFORE the reply
+        g_usb_backpressure = true;
+        pi_link_arm_ack("shot ARMED (dry only, fixture).\n", false);
+        return CLI_REMOTE_RAN;
+    }
+    if (g_remote_result == CLI_REMOTE_RAN) {
+        // Model Pico SDK stdio fan-out: printf inside a handler writes to every
+        // enabled driver (both s_link_stdio AND stdio_usb if still enabled!).
+        test_usb_stall_write();
+        link_out_chars("ran\n", 4);
+    }
+    return g_remote_result;
 }
-void cli_prompt_redraw(void) { }
+void cli_prompt_redraw(void) {
+    // Mirror real cli_prompt_redraw(): deferred while acquiring/busy!
+    if (shot_busy() || shot_state() != SHOT_IDLE) return;
+    test_usb_stall_write();
+}
 bool safe_state_pi_uart_connected(void) { return true; }
 size_t link_proto_handle(uint8_t type, const uint8_t *req, size_t req_len, uint8_t *rsp, size_t cap) {
     (void)type; (void)req; (void)req_len; (void)rsp; (void)cap;
@@ -389,9 +442,8 @@ static bool v157_f1_busy_strobe_off_dispatches_before_usb_echo(void) {
     CHECK((g_dispatch_us - t_req) < 200u);          // strictly before +30,003 us next tail edge!
     CHECK(result_is(answer(LINK_CLI, cseq), 0u, 0u, g_session, t_stop));
 
-    // Once shot_busy() clears, next pi_link_service() flushes deferred `[pi] strobe off` echo:
-    // Also verify V158-N1: a second busy command (`stat` then `strobe off`) reports
-    // the suppressed count (+1 earlier while busy) when idle!
+    // Once shot_busy() clears, next pi_link_service() flushes bounded ticket-tagged
+    // echoes (`[pi #<ticket>] <cmd>`) in FIFO order without dropping 2 commands!
     const uint32_t t_stat0 = begin();
     g_shot_busy        = true;
     g_usb_backpressure = true;
@@ -401,7 +453,23 @@ static bool v157_f1_busy_strobe_off_dispatches_before_usb_echo(void) {
     g_shot_busy        = false;
     g_usb_backpressure = false;
     pi_link_service();
-    CHECK(g_usb_writes == 1u && strstr(g_usb_last, "[pi] (+1 earlier while busy) stat") != NULL);
+    CHECK(g_usb_writes == 2u && strstr(g_usb_last, "stat") != NULL);
+
+    // Overflow (> DEFERRED_ECHO_SLOTS = 4) explicitly counts and reports drops:
+    g_usb_writes = 0u;
+    g_shot_busy = true;
+    for (unsigned k = 0; k < DEFERRED_ECHO_SLOTS + 2u; k++) {
+        const uint32_t tk = begin();
+        (void)send_cli(g_session, tk, "stat");
+        for (int i = 0; i < 4; i++) pass();
+    }
+    CHECK(g_usb_writes == 0u);
+    pi_link_stat_t st_busy;
+    pi_link_status(&st_busy);
+    CHECK(st_busy.cli_echo_dropped == 2u);
+    g_shot_busy = false;
+    pi_link_service();
+    CHECK(g_usb_writes == DEFERRED_ECHO_SLOTS + 1u); // drop notice + 4 queued echoes
 
     // (b) Ready-USB idle control: echoes `[pi] stat` BEFORE dispatch & preserves replay!
     const uint32_t t_stat = begin();
@@ -420,6 +488,155 @@ static bool v157_f1_busy_strobe_off_dispatches_before_usb_echo(void) {
     return true;
 }
 
+// W1-7: Non-emergency Pi command refused during shot_busy() returns distinct
+// LINK_E_BUSY (0xF8) with zero USB writes, and preserves LINK_E_BUSY on retry
+// and CLI_ABORT query.
+static bool w1_7_busy_link_status_retry_and_abort(void) {
+    g_shot_busy        = false;
+    g_usb_backpressure = false;
+    g_remote_result    = CLI_REMOTE_RAN;
+    boot();
+    const uint32_t tk = begin();
+
+    g_shot_busy        = true;
+    g_usb_backpressure = true;
+    g_usb_writes       = 0u;
+    g_usb_flushes      = 0u;
+    g_remote_result    = CLI_REMOTE_BUSY;
+
+    const uint8_t seq1 = send_cli(g_session, tk, "stat");
+    for (int i = 0; i < 4; i++) pass();
+    CHECK(g_usb_writes == 0u && g_usb_flushes == 0u);
+    CHECK(result_is(answer(LINK_CLI, seq1), LINK_E_BUSY, 0u, g_session, tk));
+
+    // Retry of the same ticket returns LINK_E_BUSY | F_REPEAT
+    const uint8_t seq2 = send_cli(g_session, tk, "stat");
+    for (int i = 0; i < 4; i++) pass();
+    CHECK(result_is(answer(LINK_CLI, seq2), LINK_E_BUSY, LINK_CLI_F_REPEAT, g_session, tk));
+
+    // CLI_ABORT query returns LINK_E_BUSY | F_REPEAT
+    const uint8_t seq3 = send_abort(g_session, tk);
+    for (int i = 0; i < 4; i++) pass();
+    CHECK(result_is(answer(LINK_CLI_ABORT, seq3), LINK_E_BUSY, LINK_CLI_F_REPEAT, g_session, tk));
+
+    pi_link_stat_t st;
+    pi_link_status(&st);
+    CHECK(st.cli_busy == 1u);
+    g_remote_result = CLI_REMOTE_RAN;
+    g_shot_busy = false;
+    g_usb_backpressure = false;
+    return true;
+}
+
+// W1-16: UART1 RX DMA ring overrun (> RX_RING bytes arriving before service)
+// and PL011 OE flag are detected, counted in rx_overruns, and reset the decoder.
+static bool w1_16_rx_dma_overrun_detection(void) {
+    g_shot_busy = false;
+    g_remote_result = CLI_REMOTE_RAN;
+    boot();
+    // Flood > RX_RING bytes without servicing
+    static uint8_t flood[RX_RING + 64u];
+    memset(flood, 0x55, sizeof(flood));
+    arrive(flood, sizeof(flood));
+    for (int i = 0; i < 4; i++) pass();
+    pi_link_stat_t st;
+    pi_link_status(&st);
+    CHECK(st.rx_overruns >= 1u);
+
+    // PL011 OE bit also detected and cleared
+    const uint32_t ov0 = st.rx_overruns;
+    g_uart_hw.rsr = UART_UARTRSR_OE_BITS;
+    pi_link_service();
+    pi_link_status(&st);
+    CHECK(st.rx_overruns == ov0 + 1u && g_uart_hw.rsr == 0u);
+
+    // Subsequent clean frame still decodes and executes cleanly!
+    const uint32_t tk = begin();
+    CHECK(tk == 1u);
+    (void)send_cli(g_session, tk, "stat");
+    g_uart_hw.rsr = UART_UARTRSR_OE_BITS; // unread request, continuity of its cancel unknown
+    for (int i = 0; i < 4; i++) pass();
+    CHECK(g_dispatched == 0u);
+    const uint8_t fresh = send_cli(g_session, tk, "stat");
+    for (int i = 0; i < 4; i++) pass();
+    CHECK(result_is(answer(LINK_CLI, fresh), 0u, 0u, g_session, tk));
+    CHECK(g_dispatched == 1u);
+    return true;
+}
+
+// F3: In BOTH SHOT_ARMED and SHOT_SETTLING (where shot_busy() == false!),
+// Pi link commands (including refused bulk commands like `help` and emergency
+// `strobe live off`) under 35 ms USB CDC back-pressure MUST NOT echo, print,
+// flush, or redraw prompt on USB CDC (0 USB writes, 0 USB flushes, stdio_usb
+// disabled during cli_run_remote, total elapsed << 28,000 us ADC cadence guard),
+// while still streaming their output cleanly over UART1 and flushing deferred
+// ticketed echoes once SHOT_IDLE returns!
+static bool f3_armed_and_settling_usb_backpressure_zero_stall(void) {
+    const shot_state_t states[2] = { SHOT_ARMED, SHOT_SETTLING };
+    const char *cmds[2] = { "help", "strobe live off" };
+    for (int si = 0; si < 2; si++) {
+        g_shot_state        = SHOT_IDLE;
+        g_shot_busy         = false;
+        g_usb_backpressure  = false;
+        g_stdio_usb_enabled = true;
+        g_remote_result     = CLI_REMOTE_RAN;
+        boot();
+
+        for (int ci = 0; ci < 2; ci++) {
+            const uint32_t tk = begin();
+            g_shot_state        = states[si];
+            g_shot_busy         = false; // production armed/settling value!
+            g_usb_backpressure  = true;
+            g_usb_writes        = 0u;
+            g_usb_flushes       = 0u;
+            g_dispatched        = 0u;
+
+            const uint64_t t_req = g_us;
+            const uint8_t seq = send_cli(g_session, tk, cmds[ci]);
+            for (int i = 0; i < 4; i++) pass();
+            const uint64_t elapsed = g_us - t_req;
+
+            CHECK(g_dispatched == 1u);
+            CHECK(!g_stdio_usb_enabled_at_dispatch); // stdio_usb disabled during handler!
+            CHECK(g_stdio_usb_enabled);              // symmetrically re-enabled after!
+            CHECK(g_usb_writes == 0u && g_usb_flushes == 0u);
+            CHECK(elapsed < 28000u);                 // strictly below 28 ms ARMED cadence limit!
+            CHECK(result_is(answer(LINK_CLI, seq), 0u, 0u, g_session, tk));
+            CHECK(strcmp(g_ran, cmds[ci]) == 0);
+        }
+
+        // Still acquiring -> deferred echoes stay queued (0 USB writes)
+        pi_link_service();
+        CHECK(g_usb_writes == 0u);
+
+        // Once SHOT_IDLE returns -> deferred ticketed echoes flush cleanly!
+        g_shot_state       = SHOT_IDLE;
+        g_usb_backpressure = false;
+        pi_link_service();
+        CHECK(g_usb_writes == 2u && strstr(g_usb_last, "strobe live off") != NULL);
+    }
+    g_shot_state=SHOT_IDLE; g_shot_busy=false; g_usb_backpressure=false;
+    boot();
+    const uint32_t tk=begin();
+    g_usb_writes=g_usb_flushes=g_cdc_queued=g_cdc_room=0u;
+    g_arm_ack_route=true;
+    const uint8_t seq=send_cli(g_session,tk,"shot arm");
+    for (int i=0;i<4;i++) pass();
+    g_arm_ack_route=false;
+    CHECK(g_us - g_dispatch_us < 28000u && g_usb_writes == g_usb_writes_at_dispatch);
+    CHECK(g_usb_flushes == 0u && g_cdc_queued == 0u);
+    CHECK(result_is(answer(LINK_CLI,seq),0u,0u,g_session,tk));
+    CHECK(s_cli_out.sent == strlen("shot ARMED (dry only, fixture).\n"));
+    g_cdc_room=3u; // not enough for a whole line: no misleading prefix
+    pi_link_arm_ack("unused", true);
+    CHECK(g_cdc_queued == 0u);
+    g_cdc_room=64u;
+    pi_link_arm_ack("unused", true);
+    CHECK(!strcmp(g_usb_last,"shot SETTLING (LIVE).\r\n") && g_cdc_queued==strlen(g_usb_last));
+    g_shot_state=SHOT_IDLE; g_usb_backpressure=false;
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -427,6 +644,9 @@ int main(int argc, char **argv) {
         TEST(cancel_across_the_wrap), TEST(runs_without_abort),
         TEST(session_renewed_before_wrap),
         TEST(v157_f1_busy_strobe_off_dispatches_before_usb_echo),
+        TEST(w1_7_busy_link_status_retry_and_abort),
+        TEST(w1_16_rx_dma_overrun_detection),
+        TEST(f3_armed_and_settling_usb_backpressure_zero_stall),
 #undef TEST
     };
     if (argc == 2) {

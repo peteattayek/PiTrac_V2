@@ -13,21 +13,21 @@
 // power_fsm.c is power, cli.c is the operator interface. With nowhere to live,
 // it would have leaked into cli.c one command at a time.
 //
-// STATUS 2026-11-30 (Checkpoint 2, DRY ONLY):
+// STATUS (Checkpoint 3, DRY + WP5 LIVE):
 //   - TEST shots (`cam shot`, `cam trig`; BENCH_P5_P7_MIC_CAMERA.md 7a/7b) run
 //     the camera handshake in PIO1 (camera.h) and a DRY camera-gated burst in
 //     PIO0 (strobe_gated_arm()). A camera timeout latches FAULT_CAM_TIMEOUT
 //     and proves the strobe gate stayed closed.
-//   - DETECTED shots (`shot arm|disarm|last|cfg`, WP3 DRY ONLY) arm the HPF
-//     (HPF_HOLD), exclusive PIO2 SM0 shot mode (detect_arm_shot()), and 4-ch
-//     ADC_MODE_ARMED ({5V_IN, TIA, DETECT, MIC} @ 125 ksps/ch, keeping +5V_IN
-//     fresh). On trigger, shot.c quenches the beam, disarms PIO2 SM0, copies
-//     the immutable ch5/ch7 snapshot into static BSS buffers BEFORE returning
-//     ADC to IDLE (A9), refines speed bound to the feasible fall interval at
-//     snapshot time, plans a variable-width profile (or D4 upstream fallback),
-//     and arms a single-stage DRY camera-gated burst (strobe_gated_arm_profile();
-//     STROBE_REFUSE_GATED_LIVE remains unconditionally enforced; WP5 live
-//     firing is not wired).
+//   - DETECTED shots (`shot arm`, `shot arm live`, `shot disarm|last|cfg`) arm
+//     the HPF (HPF_HOLD), exclusive PIO2 SM0 shot mode (detect_arm_shot()), and
+//     4-ch ADC_MODE_ARMED ({5V_IN, TIA, DETECT, MIC} @ 125 ksps/ch, keeping
+//     +5V_IN fresh). Plain `shot arm` stays strictly DRY ONLY (refused while
+//     live strobe mode is armed); explicit `shot arm live` enters monitored
+//     HPF_TRACK baseline settling (`SHOT_SETTLING`), then fires a two-phase
+//     live burst (first 30 ms watched on ADC0 in `ADC_MODE_BURST` with
+//     hardware-bounded IDLE handoff, optional unwatched tail up to 150 ms
+//     authorized only after Phase A passes `STROBE_VERDICT_OK` and schedule-
+//     matched load proof).
 //   - Every state that waits has a deadline (audit SHOT-01).
 //
 // ---------------------------------------------------------------------------

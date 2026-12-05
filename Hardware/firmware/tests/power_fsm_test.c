@@ -96,6 +96,9 @@ void gpio_put(unsigned pin, bool value) {
 
 // The FSM decides on the STATUS (review round 5): a stale or unavailable value
 // is never a reading. supply_v is what *volts carries either way.
+bool adc_5vin_latch_ok(float v) { return v >= V5_MIN_FOR_LATCH; } // voltage-only port mock
+bool adc_5vin_sustained_ok(float v) { return v >= V5_MIN_SUSTAINED; } // voltage-only port mock
+bool adc_5vin_sustained_recover_ok(float v) { return v >= V5_MIN_SUSTAINED; } // voltage-only port mock
 adc_5vin_status_t adc_5vin_read(float *volts) {
     adc_5vin_reads++;
     if (volts) *volts = supply_v;
@@ -291,7 +294,8 @@ static bool on_during_shutdown(void) {
     step(PI_SHUTDOWN_PULSE_MS);
     CHECK(pins[PIN_RPI5_SHUTDOWN]);
     pins[PIN_RPI5_ON] = false;
-    step(PI_SHUTDOWN_MIN_HOLDOFF_MS - PI_SHUTDOWN_PULSE_MS - 1);
+    step(1);
+    step(PI_SHUTDOWN_MIN_HOLDOFF_MS - PI_SHUTDOWN_PULSE_MS - 2);
     CHECK(power_fsm_state() == PS_SHUTTING_DOWN);
     CHECK(pins[PIN_LATCH_CONTROL]);
     step(1);
@@ -384,7 +388,8 @@ static bool shutdown_during_pi_boot(void) {
     CHECK(power_fsm_state() == PS_SHUTTING_DOWN);
     CHECK(pins[PIN_LATCH_CONTROL]);
     pins[PIN_RPI5_ON] = false;
-    step(PI_SHUTDOWN_MIN_HOLDOFF_MS);
+    step(1);
+    step(PI_SHUTDOWN_MIN_HOLDOFF_MS - 1);
     step(1);
     CHECK(stays_off());
     return true;
@@ -449,7 +454,8 @@ static bool shutdown_orderly_only(void) {
     CHECK(telemetry_get(TELE_PI_SHUTDOWN_REQ) == reqs + 1u);
     CHECK(!power_request_shutdown_orderly());                 // SHUTTING_DOWN
     pins[PIN_RPI5_ON] = false;
-    step(PI_SHUTDOWN_MIN_HOLDOFF_MS);
+    step(1);
+    step(PI_SHUTDOWN_MIN_HOLDOFF_MS - 1);
     step(1);
     CHECK(power_fsm_state() == PS_STANDBY);
     return true;
@@ -954,7 +960,8 @@ static bool tele_clean_shutdown(void) {
     step(1);
     CHECK(telemetry_get(TELE_PI_SHUTDOWN_REQ) == 1u);
     pins[PIN_RPI5_ON] = false;          // the Pi halts; its 3V3 stays up (Pi 5 default)
-    step(PI_SHUTDOWN_MIN_HOLDOFF_MS);
+    step(1);
+    step(PI_SHUTDOWN_MIN_HOLDOFF_MS - 1);
     step(1);
     CHECK(stays_off());
     CHECK(telemetry_get(TELE_PI_SHUTDOWN_CLEAN) == 1u);
@@ -1074,7 +1081,8 @@ static bool tele_pi_down_unrequested(void) {
     power_request_shutdown();
     step(1);
     pins[PIN_RPI5_ON] = false;
-    step(PI_SHUTDOWN_MIN_HOLDOFF_MS);
+    step(1);
+    step(PI_SHUTDOWN_MIN_HOLDOFF_MS - 1);
     step(1);
     CHECK(stays_off());
     CHECK(telemetry_get(TELE_PI_SHUTDOWN_CLEAN) == 1u);
@@ -1116,7 +1124,8 @@ static bool tele_reset_cuts_pi(void) {
     power_request_shutdown();
     step(1);
     pins[PIN_RPI5_ON] = false;
-    step(PI_SHUTDOWN_MIN_HOLDOFF_MS);
+    step(1);
+    step(PI_SHUTDOWN_MIN_HOLDOFF_MS - 1);
     step(1);
     CHECK(stays_off());
     telemetry_init(NULL, TELE_BOOT_SOFTWARE);
@@ -1173,7 +1182,8 @@ static bool reset_during_clean_off(void) {
         power_request_shutdown();
         step(1);
         pins[PIN_RPI5_ON] = false;              // the Pi's hook confirmed read-only storage
-        step(PI_SHUTDOWN_MIN_HOLDOFF_MS - 10u);
+        step(1);
+        step(PI_SHUTDOWN_MIN_HOLDOFF_MS - 11u);
         CHECK(power_fsm_state() == PS_SHUTTING_DOWN);
         arm_reset(k);
         if (setjmp(s_reset_jmp) == 0) {
@@ -1718,6 +1728,120 @@ static bool r3_f1_latched_fault_and_powering_on_supply_supervision(void) {
     return true;
 }
 
+// W1-1: In PS_SHUTTING_DOWN after PI_SHUTDOWN_MIN_HOLDOFF_MS, a 1-step low
+// glitch (or < PI_DOWN_DEBOUNCE_MS dip) on RPI5_ON that recovers must NOT open
+// the latch; genuine sustained down still commits TELE_PI_SHUTDOWN_CLEAN and
+// cuts cleanly, while 5 s long-press and 60 s FAULT_PI_SHUTDOWN_TIMEOUT hold.
+static bool w1_1_shutdown_down_debounced(void) {
+    CHECK(start_pi());
+    power_request_shutdown();
+    step(1);
+    CHECK(power_fsm_state() == PS_SHUTTING_DOWN);
+    // Advance past PI_SHUTDOWN_MIN_HOLDOFF_MS with RPI5_ON high.
+    step(PI_SHUTDOWN_MIN_HOLDOFF_MS + 500u);
+    CHECK(power_fsm_state() == PS_SHUTTING_DOWN && pins[PIN_LATCH_CONTROL]);
+
+    // 1-step low glitch on RPI5_ON after holdoff -> recovers on next step: MUST stay latched!
+    pins[PIN_RPI5_ON] = false;
+    step(1);
+    CHECK(power_fsm_state() == PS_SHUTTING_DOWN && pins[PIN_LATCH_CONTROL]);
+    CHECK(telemetry_get(TELE_PI_SHUTDOWN_CLEAN) == 0u);
+    pins[PIN_RPI5_ON] = true;
+    step(1);
+    CHECK(power_fsm_state() == PS_SHUTTING_DOWN && pins[PIN_LATCH_CONTROL]);
+
+    // Sub-debounce dip (PI_DOWN_DEBOUNCE_MS - 1 ms) -> recovers: MUST stay latched!
+    pins[PIN_RPI5_ON] = false;
+    step(1);
+    step(PI_DOWN_DEBOUNCE_MS - 1u);
+    CHECK(power_fsm_state() == PS_SHUTTING_DOWN && pins[PIN_LATCH_CONTROL]);
+    pins[PIN_RPI5_ON] = true;
+    step(1);
+    CHECK(power_fsm_state() == PS_SHUTTING_DOWN && pins[PIN_LATCH_CONTROL]);
+
+    // Genuine sustained down (>= PI_DOWN_DEBOUNCE_MS) -> commits CLEAN and opens latch!
+    pins[PIN_RPI5_ON] = false;
+    step(1);
+    step(PI_DOWN_DEBOUNCE_MS - 1u);
+    CHECK(power_fsm_state() == PS_SHUTTING_DOWN && pins[PIN_LATCH_CONTROL]);
+    step(1);
+    CHECK(power_fsm_state() == PS_FORCE_OFF);
+    step(1);
+    CHECK(stays_off());
+    CHECK(telemetry_get(TELE_PI_SHUTDOWN_CLEAN) == 1u);
+    CHECK(telemetry_get(TELE_PI_POWER_CUT) == 0u);
+
+    // 5 s long-press escape still cuts immediately even with RPI5_ON high.
+    reset_fixture();
+    CHECK(start_pi());
+    power_request_shutdown();
+    step(1);
+    step(PI_SHUTDOWN_MIN_HOLDOFF_MS);
+    pins[PIN_PWR_TOGGLE] = false;
+    step(1);
+    step(BUTTON_DEBOUNCE_MS);
+    step(BUTTON_LONG_PRESS_MS);
+    CHECK(power_fsm_state() == PS_STANDBY && !pins[PIN_LATCH_CONTROL]);
+    CHECK(telemetry_get(TELE_PI_POWER_CUT) == 1u);
+    return true;
+}
+
+// W1-11: In PS_BENCH_RUNNING, while s_pi_seen is true (100 ms late-Pi presence
+// debounce active), ordinary shutdown / short-press is deferred until presence
+// settles instead of hard-cutting a booting Pi. 5 s long-press still cuts.
+static bool w1_11_late_pi_defers_shutdown(void) {
+    // (a) Late Pi appears -> software shutdown requested during 100 ms debounce ->
+    //     deferred until Pi promotes to PI_BOOTING -> RUNNING -> orderly SHUTTING_DOWN!
+    CHECK(start_bench());
+    pins[PIN_PI_3V3_SENSE] = true;
+    step(1);                                        // s_pi_seen = true
+    CHECK(power_fsm_state() == PS_BENCH_RUNNING);
+    power_request_shutdown();
+    step(PI_PRESENT_DEBOUNCE_MS - 2u);
+    CHECK(power_fsm_state() == PS_BENCH_RUNNING && pins[PIN_LATCH_CONTROL]);
+    CHECK(telemetry_get(TELE_PI_POWER_CUT) == 0u);
+    step(2u);
+    CHECK(power_fsm_state() == PS_PI_BOOTING && pins[PIN_LATCH_CONTROL]);
+    pins[PIN_RPI5_ON] = true;
+    step(1);
+    CHECK(power_fsm_state() == PS_RUNNING);
+    step(1);                                        // deferred shutdown now starts orderly!
+    CHECK(power_fsm_state() == PS_SHUTTING_DOWN && pins[PIN_LATCH_CONTROL]);
+    CHECK(telemetry_get(TELE_PI_POWER_CUT) == 0u);
+
+    // (b) Short button press during late-Pi debounce where 3V3 turns out to be a
+    //     glitch and drops: once s_pi_seen clears, short press cuts cleanly!
+    reset_fixture();
+    CHECK(start_bench());
+    pins[PIN_PI_3V3_SENSE] = true;
+    step(1);                                        // s_pi_seen = true
+    pins[PIN_PWR_TOGGLE] = false;
+    step(1);
+    step(BUTTON_DEBOUNCE_MS);
+    pins[PIN_PWR_TOGGLE] = true;
+    step(1);
+    step(BUTTON_DEBOUNCE_MS);                       // short press event generated!
+    CHECK(power_fsm_state() == PS_BENCH_RUNNING && pins[PIN_LATCH_CONTROL]);
+    pins[PIN_PI_3V3_SENSE] = false;                 // glitch gone!
+    step(1);
+    CHECK(power_fsm_state() == PS_FORCE_OFF);
+    step(1);
+    CHECK(stays_off());
+
+    // (c) 5 s long-press escape still works immediately while s_pi_seen is true!
+    reset_fixture();
+    CHECK(start_bench());
+    pins[PIN_PWR_TOGGLE] = false;
+    step(1);
+    step(BUTTON_DEBOUNCE_MS);
+    step(BUTTON_LONG_PRESS_MS - 10u);
+    pins[PIN_PI_3V3_SENSE] = true;
+    step(1);                                        // s_pi_seen = true
+    step(10u);                                      // long-press matures
+    CHECK(power_fsm_state() == PS_STANDBY && !pins[PIN_LATCH_CONTROL]);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(name) {#name, name}
@@ -1741,7 +1865,8 @@ int main(int argc, char **argv) {
         TEST(supply_not_sampled_running), TEST(supply_invalid_latch),
         TEST(supply_invalid_running), TEST(maybe_present_power_up),
         TEST(maybe_present_late_pi), TEST(forceoff_discards_pre_stop_button),
-        TEST(r3_f1_latched_fault_and_powering_on_supply_supervision)
+        TEST(r3_f1_latched_fault_and_powering_on_supply_supervision),
+        TEST(w1_1_shutdown_down_debounced), TEST(w1_11_late_pi_defers_shutdown)
 #undef TEST
     };
     if (argc == 2) {

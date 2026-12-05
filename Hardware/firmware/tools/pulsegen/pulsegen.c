@@ -29,6 +29,7 @@
 // the board can drive J4.4: an unpowered Pico's GP15 would take the trigger's current
 // through its protection diode.
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -86,7 +87,7 @@ static void command(char *line) {
     char *end = NULL;
     if (line[0] == 'd') {
         double v = strtod(arg, &end);
-        if (end == arg || *end != '\0' || v < 1.0 || v > 4000.0) {
+        if (end == arg || *end != '\0' || !isfinite(v) || v < 1.0 || v > 4000.0) {
             printf("ERR: d <us>, 1 to 4000 (e.g. 'd 150'). Delay unchanged.\n");
             return;
         }

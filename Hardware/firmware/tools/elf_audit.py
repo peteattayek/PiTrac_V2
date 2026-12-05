@@ -477,6 +477,157 @@ def parse_map_ram(map_path: str) -> Optional[Dict[str, int]]:
     }
 
 
+PIO0_BASE = 0x50200000
+PIO0_CTRL_CLR = 0x50203000  # RP2350 atomic bit-clear alias for PIO0->ctrl
+
+
+def _parse_imm(tok: str) -> Optional[int]:
+    m = re.match(r"^#(-?(?:0x[0-9a-fA-F]+|\d+))$", tok.strip())
+    return int(m.group(1), 0) if m else None
+
+
+def check_strobe_safe_off_pio_ctrl(
+    insns: Sequence[Tuple[int, str, str, str]],
+) -> Tuple[Optional[int], Optional[int], bool]:
+    """W1-16: Verify strobe_safe_off() actually clears SM0_ENABLE in PIO0->ctrl
+    (0x50200000) or writes bit 0 to its atomic CLR alias (0x50203000) strictly
+    BEFORE calling gpio_set_function() -- NOT merely any arbitrary `str`."""
+    pool: Dict[int, int] = {}
+    for a, m, o, _r in insns:
+        if m.lower() == ".word":
+            wm = re.match(r"^(?:0x)?([0-9a-fA-F]+)", o.strip())
+            if wm:
+                pool[a] = int(wm.group(1), 16)
+
+    reg_const: Dict[str, int] = {}
+    reg_pio_ctrl: Set[str] = set()
+    reg_ctrl_sm0_cleared: Set[str] = set()
+    ctrl_idx: Optional[int] = None
+    gpio_idx: Optional[int] = None
+
+    def kill(r: str) -> None:
+        reg_const.pop(r, None)
+        reg_pio_ctrl.discard(r)
+        reg_ctrl_sm0_cleared.discard(r)
+
+    for idx, (_a, m, o, _r) in enumerate(insns):
+        bm = _base_mnem(m)
+        if bm in DATA_MNEMS:
+            continue
+        if bm == "bl":
+            if gpio_idx is None and "gpio_set_function" in o:
+                gpio_idx = idx
+                break
+            for cr in ("r0", "r1", "r2", "r3", "r12", "ip"):
+                kill(cr)
+            continue
+
+        # Strip objdump trailing `@ ...` comment while preserving pool address hint
+        comment = ""
+        code_o = o
+        if "@" in o:
+            code_o, comment = o.split("@", 1)
+        elif ";" in o:
+            code_o, comment = o.split(";", 1)
+        code_o = code_o.strip()
+
+        if bm == "ldr":
+            lm = re.match(r"^(r\d+|sl|fp|ip),\s*\[([^\]]+)\]", code_o)
+            if lm:
+                dst, mem = lm.group(1), lm.group(2).strip()
+                kill(dst)
+                if mem.startswith("pc"):
+                    pm = re.search(r"([0-9a-fA-F]{4,8})", comment)
+                    if pm:
+                        pa = int(pm.group(1), 16)
+                        if pa in pool:
+                            reg_const[dst] = pool[pa]
+                else:
+                    mm = re.match(r"^(r\d+|sl|fp|ip)(?:\s*,\s*#0)?$", mem)
+                    if mm and reg_const.get(mm.group(1)) == PIO0_BASE:
+                        reg_pio_ctrl.add(dst)
+        elif bm in ("mov", "movs"):
+            parts = [p.strip() for p in code_o.split(",")]
+            if len(parts) == 2:
+                dst, src = parts
+                src_const = reg_const.get(src)
+                src_ctrl = src in reg_pio_ctrl
+                src_clr = src in reg_ctrl_sm0_cleared
+                kill(dst)
+                imm = _parse_imm(src)
+                if imm is not None:
+                    reg_const[dst] = imm & 0xFFFFFFFF
+                else:
+                    if src_const is not None:
+                        reg_const[dst] = src_const
+                    if src_ctrl:
+                        reg_pio_ctrl.add(dst)
+                    if src_clr:
+                        reg_ctrl_sm0_cleared.add(dst)
+        elif bm == "movw":
+            parts = [p.strip() for p in code_o.split(",")]
+            if len(parts) == 2:
+                dst, imm = parts[0], _parse_imm(parts[1])
+                kill(dst)
+                if imm is not None:
+                    reg_const[dst] = imm & 0xFFFF
+        elif bm == "movt":
+            parts = [p.strip() for p in code_o.split(",")]
+            if len(parts) == 2:
+                dst, imm = parts[0], _parse_imm(parts[1])
+                lo = reg_const.get(dst, 0) & 0xFFFF
+                kill(dst)
+                if imm is not None:
+                    reg_const[dst] = ((imm & 0xFFFF) << 16) | lo
+        elif bm in ("bic", "bics"):
+            parts = [p.strip() for p in code_o.split(",")]
+            if len(parts) in (2, 3):
+                dst = parts[0]
+                src = parts[0] if len(parts) == 2 else parts[1]
+                mask_tok = parts[-1]
+                imm = _parse_imm(mask_tok)
+                if imm is None:
+                    imm = reg_const.get(mask_tok)
+                from_ctrl = src in reg_pio_ctrl or src in reg_ctrl_sm0_cleared
+                kill(dst)
+                if from_ctrl and imm is not None and (imm & 1) != 0:
+                    reg_ctrl_sm0_cleared.add(dst)
+        elif bm in ("and", "ands"):
+            parts = [p.strip() for p in code_o.split(",")]
+            if len(parts) in (2, 3):
+                dst = parts[0]
+                src = parts[0] if len(parts) == 2 else parts[1]
+                mask_tok = parts[-1]
+                imm = _parse_imm(mask_tok)
+                if imm is None:
+                    imm = reg_const.get(mask_tok)
+                from_ctrl = src in reg_pio_ctrl or src in reg_ctrl_sm0_cleared
+                kill(dst)
+                if from_ctrl and imm is not None and (imm & 1) == 0:
+                    reg_ctrl_sm0_cleared.add(dst)
+        elif bm == "str":
+            sm = re.match(r"^(r\d+|sl|fp|ip),\s*\[([^\]]+)\]", code_o)
+            if sm and ctrl_idx is None:
+                val_reg, mem = sm.group(1), sm.group(2).strip()
+                mm = re.match(r"^(r\d+|sl|fp|ip)(?:\s*,\s*#0)?$", mem)
+                if mm:
+                    base_val = reg_const.get(mm.group(1))
+                    if base_val == PIO0_BASE and (
+                        val_reg in reg_ctrl_sm0_cleared or reg_const.get(val_reg) == 0
+                    ):
+                        ctrl_idx = idx
+                    elif base_val == PIO0_CTRL_CLR and (reg_const.get(val_reg, 0) & 1) == 1:
+                        ctrl_idx = idx
+        else:
+            # Conservatively invalidate destination register on other ALU/load ops
+            dm = re.match(r"^(r\d+|sl|fp|ip)\s*,", code_o)
+            if dm and not bm.startswith(("cmp", "tst", "cmn", "teq", "st")):
+                kill(dm.group(1))
+
+    ok = ctrl_idx is not None and gpio_idx is not None and ctrl_idx < gpio_idx
+    return ctrl_idx, gpio_idx, ok
+
+
 def map_matches_elf(ram, sections, syms) -> bool:
     heap = re.search(r"^\s*\d+\s+\.heap\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s", sections, re.M)
     return (heap is not None
@@ -629,7 +780,55 @@ def self_test() -> int:
     assert r10["total_insns"] == 2
     assert len(clip_insns_to_symbol_size(padded_insns, 0x8000, 0)) == 3
 
-    print("ELF_AUDIT_SELF_TEST_PASS (10/10 CFG, symbol-clip, and RAM-layout test groups)")
+    # 11. W1-16: strobe_safe_off PIO0->ctrl SM0_ENABLE clear+store verification
+    #     must verify an actual store to PIO0_BASE (0x50200000) with bit 0 cleared
+    #     or atomic CLR alias (0x50203000) before gpio_set_function -- NOT any str.
+    sso_rmw_ok = [
+        (0x1000, "ldr", "r2, [pc, #16] @ (1014 <sso+0x14>)", ""),
+        (0x1002, "ldr", "r3, [r2, #0]", ""),
+        (0x1004, "bic.w", "r3, r3, #1", ""),
+        (0x1008, "str", "r3, [r2, #0]", ""),
+        (0x100a, "bl", "2000 <gpio_set_function>", ""),
+        (0x1014, ".word", "0x50200000", ""),
+    ]
+    assert check_strobe_safe_off_pio_ctrl(sso_rmw_ok) == (3, 4, True)
+
+    sso_clr_ok = [
+        (0x1000, "ldr", "r2, [pc, #12] @ (1010 <sso+0x10>)", ""),
+        (0x1002, "movs", "r3, #1", ""),
+        (0x1004, "str", "r3, [r2, #0]", ""),
+        (0x1006, "bl", "2000 <gpio_set_function>", ""),
+        (0x1010, ".word", "0x50203000", ""),
+    ]
+    assert check_strobe_safe_off_pio_ctrl(sso_clr_ok) == (2, 3, True)
+
+    sso_stack_str_fail = [
+        (0x1000, "str", "r3, [sp, #4]", ""),
+        (0x1002, "bl", "2000 <gpio_set_function>", ""),
+    ]
+    assert check_strobe_safe_off_pio_ctrl(sso_stack_str_fail)[2] is False
+
+    sso_no_clear_fail = [
+        (0x1000, "ldr", "r2, [pc, #12] @ (1010 <sso+0x10>)", ""),
+        (0x1002, "ldr", "r3, [r2, #0]", ""),
+        (0x1004, "orr.w", "r3, r3, #1", ""),
+        (0x1008, "str", "r3, [r2, #0]", ""),
+        (0x100a, "bl", "2000 <gpio_set_function>", ""),
+        (0x1010, ".word", "0x50200000", ""),
+    ]
+    assert check_strobe_safe_off_pio_ctrl(sso_no_clear_fail)[2] is False
+
+    sso_after_gpio_fail = [
+        (0x1000, "bl", "2000 <gpio_set_function>", ""),
+        (0x1004, "ldr", "r2, [pc, #12] @ (1014 <sso+0x14>)", ""),
+        (0x1006, "ldr", "r3, [r2, #0]", ""),
+        (0x1008, "bic.w", "r3, r3, #1", ""),
+        (0x100c, "str", "r3, [r2, #0]", ""),
+        (0x1014, ".word", "0x50200000", ""),
+    ]
+    assert check_strobe_safe_off_pio_ctrl(sso_after_gpio_fail)[2] is False
+
+    print("ELF_AUDIT_SELF_TEST_PASS (11/11 CFG, symbol-clip, PIO0 CTRL, and RAM-layout test groups)")
     return 0
 
 
@@ -743,16 +942,16 @@ def audit_elf(elf_path: str, map_path: Optional[str], min_free_ram: int) -> int:
     print("\n=== strobe_safe_off & cmd_strobe ===")
     if "strobe_safe_off" in funcs:
         sso = funcs["strobe_safe_off"]
-        ctrl_idx = None
-        gpio_idx = None
-        for idx, (_a, m, o, _r) in enumerate(sso):
-            if ctrl_idx is None and _base_mnem(m) == "str":
-                ctrl_idx = idx
-            if gpio_idx is None and _base_mnem(m) == "bl" and "gpio_set_function" in o:
-                gpio_idx = idx
-        print(f"  strobe_safe_off: first_str_idx={ctrl_idx}, gpio_set_function_idx={gpio_idx}")
-        if ctrl_idx is None or gpio_idx is None or ctrl_idx >= gpio_idx:
-            errors.append("strobe_safe_off did not store PIO CTRL before gpio_set_function")
+        ctrl_idx, gpio_idx, ctrl_ok = check_strobe_safe_off_pio_ctrl(sso)
+        print(
+            f"  strobe_safe_off: pio0_ctrl_clear_str_idx={ctrl_idx}, "
+            f"gpio_set_function_idx={gpio_idx}, verified={ctrl_ok}"
+        )
+        if not ctrl_ok:
+            errors.append(
+                "strobe_safe_off did not clear+store PIO0->ctrl (0x50200000/0x50203000) "
+                "before gpio_set_function"
+            )
     else:
         errors.append("Missing strobe_safe_off")
 

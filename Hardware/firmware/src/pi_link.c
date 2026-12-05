@@ -15,6 +15,8 @@
 #include "pico/stdlib.h"
 #include "pico/stdio.h"
 #include "pico/stdio/driver.h"
+#include "pico/stdio_usb.h"
+#include "tusb.h"
 #include "pico/rand.h"
 #include "hardware/uart.h"
 #include "hardware/dma.h"
@@ -25,19 +27,27 @@
 #define LINK_UART      uart1
 #define RX_RING_BITS   11u
 #define RX_RING        (1u << RX_RING_BITS)      // 2048 bytes: ~22 ms at 921600 baud
+// Finite 28-bit normal-mode DMA transfer count (~268.4 MB = ~48 min at 921600
+// baud continuous RX). Unlike ENDLESS mode (which holds TRANS_COUNT constant),
+// normal mode decrements transfer_count on every byte so we can prove RX ring
+// continuity and detect >RX_RING DMA ring overruns without guessing.
+#define RX_DMA_COUNT0  0x0FFFFFFFu
+#define DEFERRED_ECHO_SLOTS 4u
 
 // The DMA wraps its write address on this boundary, so the ring must be aligned
 // to its own size.
 static uint8_t s_rx[RX_RING] __attribute__((aligned(RX_RING)));
 static int            s_dma = -1;
 static bool           s_ready, s_was_connected;
-static uint32_t       s_rd;                       // next ring index to read
+static uint32_t       s_rd;                       // next ring index to read (s_rd_total & (RX_RING-1))
+static uint32_t       s_rd_total;                 // monotonic bytes consumed since last DMA arm
 static link_rx_snap_t s_snap;
 static link_dec_t     s_dec;
 static uint8_t        s_tx[LINK_MAX_FRAME];
 static size_t         s_tx_len, s_tx_at;
 static uint8_t        s_rsp[LINK_MAX_PAYLOAD];
 static uint32_t       s_baud, s_connects, s_rx_bytes, s_tx_bytes, s_requests, s_unknown, s_last_ms;
+static uint32_t       s_rx_overruns;
 static uint8_t        s_last_type;
 
 // The Pi's CLI (protocol 4). Static, not on the stack: a command's own call
@@ -45,9 +55,14 @@ static uint8_t        s_last_type;
 static link_cli_book_t s_book;                        // the tickets (link_cli.h)
 static link_cli_out_t  s_cli_out;                     // output not yet sent
 static char            s_cli_line[LINK_CLI_LINE_MAX + 1u];   // the request, split by the CLI
-static char            s_deferred_pi_echo[LINK_CLI_LINE_MAX + 1u];
-static bool            s_deferred_pi_echo_pending;
-static uint32_t        s_deferred_pi_echo_suppressed;
+typedef struct {
+    uint32_t ticket;
+    char     line[LINK_CLI_LINE_MAX + 1u];
+} deferred_echo_t;
+static deferred_echo_t s_deferred_echo[DEFERRED_ECHO_SLOTS];
+static uint8_t         s_deferred_echo_head;
+static uint8_t         s_deferred_echo_count;
+static uint32_t        s_deferred_echo_dropped;
 static uint8_t         s_cli_frame[LINK_MAX_FRAME];
 static uint8_t         s_cli_chunk[LINK_CLI_OUT_HDR + LINK_CLI_OUT_CHUNK];
 static link_dec_t      s_ahead;                       // the look-ahead's own decoder
@@ -55,7 +70,7 @@ static bool            s_cli_running;
 static uint8_t         s_cli_seq;
 static uint32_t        s_cli_ticket;
 static uint32_t        s_cli_tx_ms;                   // when a CLI frame last went out
-static uint32_t        s_cli_runs, s_cli_rule, s_cli_repeats, s_cli_cancelled, s_cli_refused;
+static uint32_t        s_cli_runs, s_cli_rule, s_cli_busy, s_cli_repeats, s_cli_cancelled, s_cli_refused;
 static uint32_t        s_cli_stop_asked, s_cli_stopped, s_cli_dropped;
 
 static uint32_t get32(const uint8_t *p) {
@@ -69,10 +84,60 @@ static void put32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)(v >> 24);
 }
 
-// The next ring slot the DMA will write.
-static uint32_t ring_w(void) {
-    return ((uint32_t)(uintptr_t)dma_hw->ch[s_dma].write_addr - (uint32_t)(uintptr_t)s_rx)
-           & (RX_RING - 1u);
+// Monotonic byte count written by the RX DMA since the last arm.
+static uint32_t ring_written_total(void) {
+    const uint32_t rem = dma_hw->ch[s_dma].transfer_count & RX_DMA_COUNT0;
+    return RX_DMA_COUNT0 - rem;
+}
+
+static void ring_arm_dma(void) {
+    dma_channel_set_write_addr((uint)s_dma, s_rx, false);
+    dma_channel_set_trans_count((uint)s_dma, RX_DMA_COUNT0, true);
+    s_rd_total = 0u;
+    s_rd = 0u;
+    s_snap.valid = false;
+}
+
+// All unread bytes and the settle snapshot belong to the uncertain span. A
+// complete queued command isn't safe to dispatch if its trailing stop was lost.
+static void ring_discard_unread(void) {
+    link_dec_reset(&s_dec);
+    s_rd_total = ring_written_total();
+    s_rd = s_rd_total & (RX_RING - 1u);
+    s_snap.valid = false;
+}
+
+// Check UART1 PL011 overrun flag and DMA transfer_count exhaustion. Returns
+// true if an overrun/continuity break occurred (decoder reset).
+static bool ring_check_hw_overrun(void) {
+    bool bad = false;
+    if (uart_get_hw(LINK_UART)->rsr & UART_UARTRSR_OE_BITS) {
+        uart_get_hw(LINK_UART)->rsr = 0u;
+        s_rx_overruns++;
+        ring_discard_unread();
+        bad = true;
+    }
+    if ((dma_hw->ch[s_dma].transfer_count & RX_DMA_COUNT0) == 0u) {
+        s_rx_overruns++;
+        link_dec_reset(&s_dec);
+        ring_arm_dma();
+        bad = true;
+    }
+    return bad;
+}
+
+static void deferred_echo_push(uint32_t ticket, const char *line, size_t n) {
+    uint8_t slot;
+    if (s_deferred_echo_count < DEFERRED_ECHO_SLOTS) {
+        slot = (uint8_t)((s_deferred_echo_head + s_deferred_echo_count) % DEFERRED_ECHO_SLOTS);
+        s_deferred_echo_count++;
+    } else {
+        slot = s_deferred_echo_head;
+        s_deferred_echo_head = (uint8_t)((s_deferred_echo_head + 1u) % DEFERRED_ECHO_SLOTS);
+        s_deferred_echo_dropped++;
+    }
+    s_deferred_echo[slot].ticket = ticket;
+    memcpy(s_deferred_echo[slot].line, line, n + 1u);
 }
 
 // A new session id: random, never 0 ("none"), never the one it replaces.
@@ -92,6 +157,7 @@ void pi_link_init(void) {
     uart_set_format(LINK_UART, 8, 1, UART_PARITY_NONE);
     uart_set_hw_flow(LINK_UART, false, false);
     uart_set_fifo_enabled(LINK_UART, true);
+    uart_get_hw(LINK_UART)->rsr = 0u;
     link_dec_init(&s_dec);
 
     s_dma = dma_claim_unused_channel(false);
@@ -104,12 +170,12 @@ void pi_link_init(void) {
     channel_config_set_dreq(&c, uart_get_dreq_num(LINK_UART, false));
     dma_channel_set_config((uint)s_dma, &c, false);
     dma_channel_set_read_addr((uint)s_dma, &uart_get_hw(LINK_UART)->dr, false);
-    dma_channel_set_write_addr((uint)s_dma, s_rx, false);
-    // ENDLESS: the channel never completes, so it never needs re-arming.
-    dma_channel_set_trans_count((uint)s_dma, dma_encode_endless_transfer_count(), true);
-    s_rd = 0u;
-    s_deferred_pi_echo_pending    = false;
-    s_deferred_pi_echo_suppressed = 0u;
+    ring_arm_dma();
+    s_rx_overruns         = 0u;
+    s_deferred_echo_head  = 0u;
+    s_deferred_echo_count = 0u;
+    s_deferred_echo_dropped = 0u;
+    s_cli_busy            = 0u;
     s_ready = true;
 }
 
@@ -155,6 +221,23 @@ static void link_out_chars(const char *buf, int len) {
     if (memchr(buf, '\n', (size_t)len)) link_cli_out_flush(&s_cli_out, false, cli_emit, NULL);
 }
 
+// Arm transitions start in IDLE: run_cli's entry-time USB mute cannot protect
+// their success reply. UART has a bounded line; a full USB FIFO must not hold
+// up the first acquisition poll. One whole, short USB line or no line at all.
+void pi_link_arm_ack(const char *ticket_text, bool live) {
+    if (s_cli_running) link_out_chars(ticket_text, (int)strlen(ticket_text));
+    const char *usb = live ? "shot SETTLING (LIVE).\r\n" : "shot ARMED (dry only).\r\n";
+    const uint32_t n = (uint32_t)strlen(usb);
+    // Core 0 only. Exclude the SDK USB worker IRQ for the FIFO operation;
+    // do not run tud_task, enter blocking stdio, or wait for the host to drain.
+    const uint32_t irq = save_and_disable_interrupts();
+    if (stdio_usb_connected() && tud_cdc_write_available() >= n) {
+        (void)tud_cdc_write(usb, n);
+        (void)tud_cdc_write_flush(); // submit only; no completion wait
+    }
+    restore_interrupts(irq);
+}
+
 static void link_out_flush(void) {
     if (s_cli_running) link_cli_out_flush(&s_cli_out, false, cli_emit, NULL);
 }
@@ -174,14 +257,21 @@ static stdio_driver_t s_link_stdio = {
 static bool cli_poll(void) {
     bool stop = false;
     const uint32_t now = to_ms_since_boot(get_absolute_time());
-    uint32_t upto;
-    if (link_rx_settled(&s_snap, ring_w(), time_us_64(), &upto)) {
+    (void)ring_check_hw_overrun();
+    uint32_t upto_total;
+    if (link_rx_settled(&s_snap, ring_written_total(), time_us_64(), &upto_total)) {
+        const uint32_t w_now = ring_written_total();
         if (!safe_state_pi_uart_connected()) {
-            s_rd = upto;                              // released: not listening
+            s_rd_total = upto_total;
+            s_rd = s_rd_total & (RX_RING - 1u);       // released: not listening
+        } else if (upto_total < s_rd_total || (uint32_t)(w_now - s_rd_total) > RX_RING) {
+            s_rx_overruns++;
+            ring_discard_unread();
         } else {
-            while (s_rd != upto) {
+            while (s_rd_total != upto_total) {
                 const uint8_t b = s_rx[s_rd];
-                s_rd = (s_rd + 1u) & (RX_RING - 1u);
+                s_rd_total++;
+                s_rd = s_rd_total & (RX_RING - 1u);
                 s_rx_bytes++;
                 if (link_cli_scan(&s_dec, &b, 1u, now, s_book.session, s_cli_ticket, &s_cli_dropped))
                     stop = true;
@@ -193,31 +283,34 @@ static bool cli_poll(void) {
     return stop;
 }
 
-// Everything received up to NOW, settled: the DMA's write index read now, then
-// LINK_RX_SETTLE_US waited out, so every byte below it has landed in the ring
-// (link_frame.h). Image 1.15, review finding V114-F2: the look-ahead used to stop
-// at the `upto` this pass released, which is the write index of the PREVIOUS
-// pass. A USB command between the two passes leaves everything that arrived
-// meanwhile above it -- a CLI and its own CLI_ABORT both in RAM, and the
-// look-ahead saw only the CLI, which then ran. ~20 us per CLI request.
+// Everything received up to NOW, settled: the DMA's monotonic write count read
+// now, then LINK_RX_SETTLE_US waited out, so every byte below it has landed in
+// the ring (link_frame.h). Image 1.15, review finding V114-F2.
 static uint32_t ring_settled_now(void) {
-    const uint32_t w  = ring_w();
+    const uint32_t w  = ring_written_total();
     const uint64_t t0 = time_us_64();
     while (time_us_64() - t0 < LINK_RX_SETTLE_US) tight_loop_contents();
     return w;
 }
 
-// Is this request's own CLI_ABORT already in the ring, after it (s_rd..upto)?
+// Is this request's own CLI_ABORT already in the ring, after it (s_rd_total..upto_total)?
 // The ring wraps, so it is read in up to two pieces through one decoder.
-static bool cancel_waiting(uint32_t session, uint32_t ticket, uint32_t upto, uint32_t now) {
+static bool cancel_waiting(uint32_t session, uint32_t ticket, uint32_t upto_total, uint32_t now) {
     link_dec_init(&s_ahead);
-    uint32_t i = s_rd;
-    while (i != upto) {
-        const uint32_t end = (upto > i) ? upto : RX_RING;
-        if (link_cli_abort_ahead(&s_ahead, &s_rx[i], end - i, now, session, ticket)) return true;
-        i = end & (RX_RING - 1u);
+    uint32_t pos = s_rd_total;
+    while (pos != upto_total) {
+        const uint32_t idx = pos & (RX_RING - 1u);
+        uint32_t chunk = upto_total - pos;
+        const uint32_t to_end = RX_RING - idx;
+        if (chunk > to_end) chunk = to_end;
+        if (link_cli_abort_ahead(&s_ahead, &s_rx[idx], chunk, now, session, ticket)) return true;
+        pos += chunk;
     }
     return false;
+}
+
+static bool link_shot_acquiring(void) {
+    return shot_busy() || shot_state() != SHOT_IDLE;
 }
 
 // Run one CLI request that the book has released (link_cli_idle()): its output
@@ -227,20 +320,18 @@ static void run_cli(uint8_t seq, uint32_t ticket, const uint8_t *line, size_t n)
     memcpy(s_cli_line, line, n);
     s_cli_line[n] = '\0';
 
-    // V157-F1: While shot_busy(), NEVER write the `[pi]` echo to the USB CDC
-    // console (which can block up to 500 ms under USB back-pressure) BEFORE
-    // cli_run_remote() dispatches! Defer the USB echo until shot_busy() clears
-    // so an emergency Pi `strobe off` / `strobe live off` reaches
-    // strobe_safe_off() immediately with ZERO prior USB stdio calls.
-    if (!shot_busy()) {
+    // V157-F1 + W1-16 + F3: While shot acquisition is active (`SHOT_SETTLING`,
+    // `SHOT_ARMED`, or in-flight `shot_busy()`), NEVER write `[pi]` echo or
+    // command output to USB CDC (stdio_usb carries a 500 ms no-space timeout
+    // that blows the 28 ms ARMED ADC ring cadence window). Queue bounded
+    // ticket-tagged echoes and disable stdio_usb for the duration of
+    // cli_run_remote() so output streams exclusively over UART1 (s_link_stdio).
+    const bool acq = link_shot_acquiring();
+    if (!acq) {
         // On the USB console first, before the Pi's output is switched on: there only.
         printf("\n[pi] %s\n", s_cli_line);
     } else {
-        // V158-N1: Coalesce busy-shot echoes without blocking, counting any
-        // earlier suppressed commands so the idle flush reports them.
-        if (s_deferred_pi_echo_pending) s_deferred_pi_echo_suppressed++;
-        memcpy(s_deferred_pi_echo, s_cli_line, n + 1u);
-        s_deferred_pi_echo_pending = true;
+        deferred_echo_push(ticket, s_cli_line, n);
     }
 
     s_cli_seq = seq;
@@ -249,17 +340,19 @@ static void run_cli(uint8_t seq, uint32_t ticket, const uint8_t *line, size_t n)
     link_cli_out_reset(&s_cli_out);
     pitrac_abort_clear();          // a key typed before this command does not stop it
     s_cli_running = true;
+    if (acq) stdio_set_driver_enabled(&stdio_usb, false);
     stdio_set_driver_enabled(&s_link_stdio, true);
     pitrac_abort_source(cli_poll);
 
     const cli_remote_t r = cli_run_remote(s_cli_line);
 
     pitrac_abort_source(NULL);
-    if (!shot_busy()) {
+    if (!acq && !link_shot_acquiring()) {
         stdio_flush();
     }
     link_cli_out_flush(&s_cli_out, false, cli_emit, NULL);
     stdio_set_driver_enabled(&s_link_stdio, false);
+    if (acq) stdio_set_driver_enabled(&stdio_usb, true);
     s_cli_running = false;
 
     // A stop asked for, and a stop done, are different answers (V113-F3): only a
@@ -267,13 +360,16 @@ static void run_cli(uint8_t seq, uint32_t ticket, const uint8_t *line, size_t n)
     const bool asked   = pitrac_abort_pending();
     const bool stopped = asked && pitrac_abort_was_taken();
     link_cli_result_t res;
-    res.status    = (r == CLI_REMOTE_PI_RULE) ? LINK_E_PI_RULE : 0u;
+    res.status    = (r == CLI_REMOTE_PI_RULE) ? LINK_E_PI_RULE
+                  : (r == CLI_REMOTE_BUSY)    ? LINK_E_BUSY : 0u;
     res.flags     = (uint8_t)((asked ? LINK_CLI_F_STOP_ASKED : 0u) | (stopped ? LINK_CLI_F_STOPPED : 0u));
     res.session   = s_book.session;
     res.ticket    = ticket;
     res.out_bytes = s_cli_out.sent;
     res.out_crc   = s_cli_out.crc;
-    if (r == CLI_REMOTE_PI_RULE) s_cli_rule++; else s_cli_runs++;
+    if (r == CLI_REMOTE_PI_RULE)   s_cli_rule++;
+    else if (r == CLI_REMOTE_BUSY) s_cli_busy++;
+    else                           s_cli_runs++;
     if (asked) s_cli_stop_asked++;
     if (stopped) s_cli_stopped++;
     link_cli_finish(&s_book, &res);
@@ -293,8 +389,18 @@ static bool cli_request(uint8_t type, uint8_t seq, const uint8_t *p, size_t n, u
     // USB command held the board -- is cancelled first, and answered as such.
     // Searched up to what has arrived by now, not up to this pass's snapshot
     // (V114-F2, ring_settled_now()).
+    uint32_t upto = 0u;
+    if (type == LINK_CLI && n >= LINK_CLI_ID_BYTES) {
+        upto = ring_settled_now();
+        if (ring_check_hw_overrun()) return false;
+        if (upto < s_rd_total || ring_written_total() - s_rd_total > RX_RING) {
+            s_rx_overruns++;
+            ring_discard_unread();
+            return false; // no trustworthy look-ahead: let the ticket be retried or cancelled
+        }
+    }
     if (type == LINK_CLI && n >= LINK_CLI_ID_BYTES &&
-        cancel_waiting(get32(p), get32(&p[4]), ring_settled_now(), now)) {
+        cancel_waiting(get32(p), get32(&p[4]), upto, now)) {
         if (link_cli_idle(&s_book, LINK_CLI_ABORT, p, LINK_CLI_ID_BYTES, s_rsp, &run, &ticket) &&
             s_rsp[0] == 0u && s_rsp[1] == LINK_CLI_F_CANCELLED)
             s_cli_cancelled++;
@@ -314,7 +420,7 @@ static bool cli_request(uint8_t type, uint8_t seq, const uint8_t *p, size_t n, u
     }
     if (type != LINK_CLI_BEGIN) {
         const uint8_t st = s_rsp[0], fl = s_rsp[1];
-        if (st != 0u && st != LINK_E_PI_RULE) s_cli_refused++;
+        if (st != 0u && st != LINK_E_PI_RULE && st != LINK_E_BUSY) s_cli_refused++;
         else if (fl & LINK_CLI_F_REPEAT)      s_cli_repeats++;
         else if (fl & LINK_CLI_F_CANCELLED)   s_cli_cancelled++;
     }
@@ -327,17 +433,22 @@ static bool cli_request(uint8_t type, uint8_t seq, const uint8_t *p, size_t n, u
 void pi_link_service(void) {
     if (!s_ready) return;
 
-    if (s_deferred_pi_echo_pending && !shot_busy()) {
-        const uint32_t sup = s_deferred_pi_echo_suppressed;
-        s_deferred_pi_echo_pending    = false;
-        s_deferred_pi_echo_suppressed = 0u;
-        if (sup > 0u) {
-            printf("\n[pi] (+%lu earlier while busy) %s\n",
-                   (unsigned long)sup, s_deferred_pi_echo);
-        } else {
-            printf("\n[pi] %s\n", s_deferred_pi_echo);
+    if ((s_deferred_echo_count > 0u || s_deferred_echo_dropped > 0u) && !link_shot_acquiring()) {
+        if (s_deferred_echo_dropped > 0u) {
+            const uint32_t dropped = s_deferred_echo_dropped;
+            s_deferred_echo_dropped = 0u;
+            printf("\n[pi] (+%lu earlier active-shot command(s) dropped from echo queue)\n",
+                   (unsigned long)dropped);
+        }
+        while (s_deferred_echo_count > 0u) {
+            const deferred_echo_t *e = &s_deferred_echo[s_deferred_echo_head];
+            printf("\n[pi #%lu] %s\n", (unsigned long)e->ticket, e->line);
+            s_deferred_echo_head = (uint8_t)((s_deferred_echo_head + 1u) % DEFERRED_ECHO_SLOTS);
+            s_deferred_echo_count--;
         }
     }
+
+    (void)ring_check_hw_overrun();
 
     // A connect or a release starts clean: no half frame, no half answer, and
     // nothing that arrived while the lines were released (a break, at best).
@@ -347,21 +458,36 @@ void pi_link_service(void) {
         if (conn) s_connects++;
         link_dec_reset(&s_dec);
         s_tx_len = s_tx_at = 0u;
-        s_rd = ring_w();
+        s_rd_total = ring_written_total();
+        s_rd = s_rd_total & (RX_RING - 1u);
         s_snap.valid = false;
     }
 
     tx_drain();
     if (s_tx_len) return;                         // one exchange at a time
 
-    uint32_t upto;
-    if (!link_rx_settled(&s_snap, ring_w(), time_us_64(), &upto)) return;
-    if (!conn) { s_rd = upto; return; }           // released: not listening
+    uint32_t upto_total;
+    if (!link_rx_settled(&s_snap, ring_written_total(), time_us_64(), &upto_total)) return;
+    if (!conn) {
+        s_rd_total = upto_total;
+        s_rd = s_rd_total & (RX_RING - 1u);
+        return;                                   // released: not listening
+    }
+
+    const uint32_t w_now = ring_written_total();
+    if (upto_total < s_rd_total || (uint32_t)(w_now - s_rd_total) > RX_RING) {
+        // W1-16: DMA ring overran unread bytes; discard overwritten span and
+        // reset decoder so pre-/post-overrun bytes are never spliced.
+        s_rx_overruns++;
+        ring_discard_unread();
+        return;
+    }
 
     const uint32_t now = to_ms_since_boot(get_absolute_time());
-    while (s_rd != upto) {
+    while (s_rd_total != upto_total) {
         const uint8_t b = s_rx[s_rd];
-        s_rd = (s_rd + 1u) & (RX_RING - 1u);
+        s_rd_total++;
+        s_rd = s_rd_total & (RX_RING - 1u);
         s_rx_bytes++;
         if (link_dec_push(&s_dec, b, now) != LINK_DEC_FRAME) continue;
 
@@ -398,6 +524,7 @@ void pi_link_status(pi_link_stat_t *out) {
     out->connects   = s_connects;
     out->rx_bytes   = s_rx_bytes;
     out->tx_bytes   = s_tx_bytes;
+    out->rx_overruns = s_rx_overruns;
     out->frames     = s_dec.frames;
     out->crc_errors = s_dec.crc_errors;
     out->gap_drops  = s_dec.gap_drops;
@@ -410,10 +537,12 @@ void pi_link_status(pi_link_stat_t *out) {
     out->cli_tickets    = s_book.issued;
     out->cli_runs       = s_cli_runs;
     out->cli_rule       = s_cli_rule;
+    out->cli_busy       = s_cli_busy;
     out->cli_repeats    = s_cli_repeats;
     out->cli_cancelled  = s_cli_cancelled;
     out->cli_refused    = s_cli_refused;
     out->cli_stop_asked = s_cli_stop_asked;
     out->cli_stopped    = s_cli_stopped;
     out->cli_dropped    = s_cli_dropped;
+    out->cli_echo_dropped = s_deferred_echo_dropped;
 }

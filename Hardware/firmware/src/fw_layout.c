@@ -57,9 +57,12 @@ void fw_layout_init(void) {
 
     boot_info_t bi;
     if (rom_get_boot_info(&bi)) {
-        L->boot_type      = bi.boot_type;
-        L->boot_partition = bi.partition;
-        L->buy_pending    = (bi.tbyb_and_update_info & BOOT_TBYB_AND_UPDATE_FLAG_BUY_PENDING) != 0u;
+        L->boot_info_valid = true;
+        L->boot_type       = bi.boot_type;
+        L->boot_partition  = bi.partition;
+        L->buy_pending     = (bi.tbyb_and_update_info & BOOT_TBYB_AND_UPDATE_FLAG_BUY_PENDING) != 0u;
+    } else {
+        L->boot_info_valid = false;
     }
 
     // Where this image is stored: the translation of its own first address. The
@@ -70,6 +73,11 @@ void fw_layout_init(void) {
     s_image_start = a < PICO_FLASH_SIZE_BYTES ? a : 0u;
     L->run_start = s_image_start;
     L->run_size  = PICO_FLASH_SIZE_BYTES - s_image_start;
+
+    if (!L->boot_info_valid) {
+        L->why_not = "boot ROM get_boot_info failed";
+        return;
+    }
 
     // The partition table, loaded by every flash boot; a no-op then. The boot ROM
     // wants ~3.25 KB of work area, and nothing is staged yet.

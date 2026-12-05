@@ -58,6 +58,20 @@ static bool   s_overflow;
 // Read by the two commands whose effect differs from there: `off` (the orderly
 // shutdown only) and `fault clear` (no FAULT acknowledgement unless confirmed).
 static bool   s_from_pi;
+// W1-13 + F4: Bitmask of config groups staged for reset by `cfg default` so a
+// subsequent `cfg save` persists defaults without disturbing a powered Pi's
+// live adc5v_scale mid-run, while any explicitly accepted calibration/config
+// edit AFTER `cfg default` clears its bit and survives `cfg save` + reload.
+#define CFG_DEF_CARRIER   (1u << 0)
+#define CFG_DEF_PHASE     (1u << 1)
+#define CFG_DEF_THRESH    (1u << 2)
+#define CFG_DEF_COALESCE  (1u << 3)
+#define CFG_DEF_ADC5V     (1u << 4)
+#define CFG_DEF_PATH      (1u << 5)
+#define CFG_DEF_SHOT      (1u << 6)
+#define CFG_DEF_PHASE_MDL (1u << 7)
+#define CFG_DEF_ALL       0xFFu
+static uint32_t s_cfg_default_mask;
 
 // ---------------------------------------------------------------------------
 
@@ -876,7 +890,6 @@ static bool gpio_writable(uint p) {
         case PIN_LED_RED: case PIN_LED_YELLOW:
         case PIN_PWR_BTN_LED: case PIN_READY_LED:
         case PIN_USB_ENABLE:
-        case PIN_HPF_TOGGLE:
             return true;
         default:
             return false;
@@ -905,6 +918,34 @@ static void cmd_gpio(int argc, char **argv) {
         return;
     }
 
+    if (p == PIN_HPF_TOGGLE) {
+        if (strcmp(argv[2], "0") && strcmp(argv[2], "1")) { bad_arg("level", argv[2], "0 or 1"); return; }
+        // V131-F5: Exclude raw HPF pad writes while the shot sequencer owns the optical baseline.
+        if (shot_state() != SHOT_IDLE) {
+            printf("REFUSED: gpio%u (HPF) is owned by the shot sequencer (%s). Use 'shot disarm' first.\n",
+                   p, shot_state_name(shot_state()));
+            return;
+        }
+        bool high = argv[2][0] == '1';
+        if (!high) {
+            // Driving GPIO33 low is always safe (never back-feeds unpowered U14).
+            detect_hpf_safe_off();
+            printf("gpio%u <- %d\n", p, gpio_get_out_level(p));
+            return;
+        }
+        // W1-4: Route GPIO33 HIGH writes strictly through rail-aware detect_hpf_set()
+        // so unpowered U14 (+5VA down) is never back-fed.
+        const hpf_mode_t m = (HPF_SEL_HOLD == 1) ? HPF_HOLD : HPF_TRACK;
+        if (!detect_hpf_set(m)) {
+            printf("REFUSED: +5V rail is open (state %s). Driving gpio%u high into unpowered\n"
+                   "  U14 back-feeds +5VA. gpio%u unchanged at %d.\n",
+                   power_state_name(power_fsm_state()), p, p, gpio_get_out_level(p));
+            return;
+        }
+        printf("gpio%u <- %d\n", p, gpio_get_out_level(p));
+        return;
+    }
+
     if (!gpio_writable(p)) {
         printf("ERR: gpio%u is not CLI-writable.\n", p);
         if (p == PIN_PULSE_LIMIT_DIS)
@@ -927,12 +968,6 @@ static void cmd_gpio(int argc, char **argv) {
     }
     // Exactly 0 or 1. Anything else used to count as 1 -- `gpio 2 o` drove it high.
     if (strcmp(argv[2], "0") && strcmp(argv[2], "1")) { bad_arg("level", argv[2], "0 or 1"); return; }
-    // V131-F5: Exclude raw HPF pad writes while the shot sequencer owns the optical baseline.
-    if (p == PIN_HPF_TOGGLE && shot_state() != SHOT_IDLE) {
-        printf("REFUSED: gpio%u (HPF) is owned by the shot sequencer (%s). Use 'shot disarm' first.\n",
-               p, shot_state_name(shot_state()));
-        return;
-    }
     gpio_put(p, argv[2][0] == '1');
     printf("gpio%u <- %d\n", p, gpio_get_out_level(p));
 }
@@ -964,6 +999,13 @@ static void help_check_undocumented(void);
 static void cmd_help(int argc, char **argv) {
     (void)argc;
     (void)argv;
+    // W1-12: Multi-KB synchronous help output (~11 KB = ~124 ms at 921600 baud)
+    // would blow past the 28 ms ARMED ADC ring cadence window while armed/settling.
+    if (shot_state() != SHOT_IDLE) {
+        printf("REFUSED: 'help' is disabled while shot sequencer is %s. 'shot disarm' first.\n",
+               shot_state_name(shot_state()));
+        return;
+    }
     printf("%s", k_help);
     help_check_undocumented();
 }
@@ -1208,9 +1250,21 @@ static void cmd_adc5vcal(int argc, char **argv) {
                    (int)st);
             return;
         }
-        float raw  = now / adc_get_5vin_scale();      // the scale is always > 0.5
+        float raw  = now / adc_get_5vin_scale();      // the scale is always >= V5IN_SCALE_MIN
         if (raw > 0.1f && meas > 0.1f) {
-            adc_set_5vin_scale(meas / raw);
+            float candidate = meas / raw;
+            // W1-2: Enforce tightened safe scale envelope so USB-only raw codes
+            // can never clear V5_MIN_FOR_LATCH (5.05 V).
+            if (!adc_set_5vin_scale(candidate)) {
+                printf("REFUSED: implied scale %.4f is outside the safe %.2f-%.3f envelope\n"
+                       "  (raw %.3f V, measured %.3f V). Scale unchanged at %.4f.\n",
+                       (double)candidate, (double)V5IN_SCALE_MIN, (double)V5IN_SCALE_MAX,
+                       (double)raw, (double)meas, (double)adc_get_5vin_scale());
+                return;
+            }
+            // F4: Accepted post-default calibration overrides staged default.
+            s_cfg_default_mask &= ~CFG_DEF_ADC5V;
+            cfg_mut()->adc5v_scale = adc_get_5vin_scale();
             printf("scale <- %.4f  (raw %.3f V, measured %.3f V)\n",
                    (double)adc_get_5vin_scale(), (double)raw, (double)meas);
             printf("NOTE: RAM only until 'cfg save', which persists it with the rest of\n"
@@ -1284,7 +1338,7 @@ static void cmd_off(int argc, char **argv) {
     }
     power_request_shutdown();
     strobe_safe_off();
-    if (!shot_busy()) {
+    if (!shot_busy() && shot_state() == SHOT_IDLE) {
         printf("requested shutdown\n");
     }
 }
@@ -1297,7 +1351,7 @@ static void cmd_forceoff(int argc, char **argv) {
     // so USB CDC back-pressure can never let an extra strobe edge fire before
     // the next power_fsm_step()!
     strobe_safe_off();
-    if (!shot_busy()) {
+    if (s_from_pi ? !shot_busy() : (!shot_busy() && shot_state() == SHOT_IDLE)) {
         printf("FORCE OFF\n");
     }
 }
@@ -1467,12 +1521,16 @@ static void cmd_threshold(int argc, char **argv) {
             float pct;
             if (!parse_float_in(argv[2], 0.0f, 100.0f, &pct)) { bad_arg("duty", argv[2], "0-100 %"); return; }
             detect_threshold_set_duty(pct / 100.0f);
+            s_cfg_default_mask &= ~CFG_DEF_THRESH;
+            cfg_mut()->threshold_level = detect_threshold_level();
         } else if (argc >= 3 && !strcmp(argv[1], "volts")) {
             float v;
             if (!parse_float_in(argv[2], 0.0f, detect_threshold_vref(), &v)) {
                 bad_arg("threshold", argv[2], "0 V to the DAC vref"); return;
             }
             detect_threshold_set_volts(v);
+            s_cfg_default_mask &= ~CFG_DEF_THRESH;
+            cfg_mut()->threshold_level = detect_threshold_level();
         } else if (argc >= 3 && !strcmp(argv[1], "vref")) {
             // The DAC's effective reference, from the two-point sweep in
             // BENCH_P3_DETECT 3.5: solve ADC5 = vref*duty + Vos across a low and
@@ -1546,30 +1604,6 @@ static void cmd_threshold(int argc, char **argv) {
 static void cmd_cfg(int argc, char **argv) {
 
         if (argc >= 2 && !strcmp(argv[1], "save")) {
-            // Snapshot the live values that other modules own.
-            pitrac_cfg_t *m = cfg_mut();
-            m->demod_phase_ticks  = beam_phase_ticks();
-            m->carrier_hz         = beam_actual_freq_hz();
-            m->threshold_level    = detect_threshold_level();
-            m->detect_coalesce_us = (uint16_t)detect_coalesce_us();
-            m->adc5v_scale        = adc_get_5vin_scale();
-            m->path_mm            = detect_path_mm();
-            {
-                const shot_cfg_t *sc = shot_cfg();
-                m->x_ref_mm             = sc->x_ref_mm;
-                m->detect_shot_quiet_us = (uint16_t)sc->quiet_us;
-                m->detect_shot_min_us   = (uint16_t)sc->min_transit_us;
-                m->shot_hand            = (uint8_t)sc->hand;
-                m->shot_pattern_mode    = (uint8_t)sc->pattern_mode;
-            }
-            if (s_phase_model.valid) {
-                m->phase_a0 = s_phase_model.a0;
-                m->phase_a1 = s_phase_model.a1;
-                m->phase_a2 = s_phase_model.a2;
-                m->phase_f_lo = s_phase_model.f_lo;
-                m->phase_f_hi = s_phase_model.f_hi;
-                m->phase_pure_delay = s_phase_model.pure_delay ? 1 : 0;
-            }
             const char *why = cfg_save_blocked_reason();
             if (why) {
                 const char *hint = cfg_save_unblock_hint();
@@ -1581,15 +1615,59 @@ static void cmd_cfg(int argc, char **argv) {
                        "  through a 1 A diode.\n");
                 return;
             }
-            if (cfg_save())
+            // W1-13 + F4: Snapshot live values ONLY for groups not still staged
+            // for default reset by `cfg default`, so any edit accepted after
+            // `cfg default` (e.g. `adc5vcal`) survives `cfg save` + reload while
+            // unedited groups reset to defaults once flash save succeeds.
+            {
+                pitrac_cfg_t *m = cfg_mut();
+                if (!(s_cfg_default_mask & CFG_DEF_PHASE))     m->demod_phase_ticks  = beam_phase_ticks();
+                if (!(s_cfg_default_mask & CFG_DEF_CARRIER))   m->carrier_hz         = beam_actual_freq_hz();
+                if (!(s_cfg_default_mask & CFG_DEF_THRESH))    m->threshold_level    = detect_threshold_level();
+                if (!(s_cfg_default_mask & CFG_DEF_COALESCE))  m->detect_coalesce_us = (uint16_t)detect_coalesce_us();
+                if (!(s_cfg_default_mask & CFG_DEF_ADC5V))     m->adc5v_scale        = adc_get_5vin_scale();
+                if (!(s_cfg_default_mask & CFG_DEF_PATH))      m->path_mm            = detect_path_mm();
+                if (!(s_cfg_default_mask & CFG_DEF_SHOT)) {
+                    const shot_cfg_t *sc = shot_cfg();
+                    m->x_ref_mm             = sc->x_ref_mm;
+                    m->detect_shot_quiet_us = (uint16_t)sc->quiet_us;
+                    m->detect_shot_min_us   = (uint16_t)sc->min_transit_us;
+                    m->shot_hand            = (uint8_t)sc->hand;
+                    m->shot_pattern_mode    = (uint8_t)sc->pattern_mode;
+                }
+                if (!(s_cfg_default_mask & CFG_DEF_PHASE_MDL) && s_phase_model.valid) {
+                    m->phase_a0 = s_phase_model.a0;
+                    m->phase_a1 = s_phase_model.a1;
+                    m->phase_a2 = s_phase_model.a2;
+                    m->phase_f_lo = s_phase_model.f_lo;
+                    m->phase_f_hi = s_phase_model.f_hi;
+                    m->phase_pure_delay = s_phase_model.pure_delay ? 1 : 0;
+                }
+            }
+            if (cfg_save()) {
+                if (s_cfg_default_mask != 0u) {
+                    const uint32_t apply_mask = s_cfg_default_mask;
+                    s_cfg_default_mask = 0u;
+                    if (apply_mask & CFG_DEF_ADC5V)    (void)adc_set_5vin_scale(cfg()->adc5v_scale);
+                    if (apply_mask & CFG_DEF_COALESCE) detect_set_coalesce_us(cfg()->detect_coalesce_us);
+                    if (apply_mask & CFG_DEF_PATH)     detect_set_path_mm(cfg()->path_mm);
+                    if (apply_mask & (CFG_DEF_CARRIER | CFG_DEF_PHASE)) cfg_apply_beam();
+                    if (apply_mask & CFG_DEF_THRESH)   cfg_apply_threshold();
+                    if (apply_mask & CFG_DEF_SHOT)     cfg_apply_shot();
+                }
                 printf("saved: %s, seq %lu -- calibration and the halt telemetry\n",
                        cfg_source(), (unsigned long)cfg()->seq);
-            else
+            } else {
                 printf("SAVE FAILED (readback did not verify)\n");
+            }
             return;
         }
         if (argc >= 2 && !strcmp(argv[1], "default")) {
-            cfg_defaults(cfg_mut()); printf("in-RAM config reset to defaults ('cfg save' to commit)\n"); return;
+            cfg_defaults(cfg_mut());
+            s_phase_model = (cal_phase_model_t){0};
+            s_cfg_default_mask = CFG_DEF_ALL;
+            printf("in-RAM config reset to defaults ('cfg save' to commit and apply)\n");
+            return;
         }
         {
             const pitrac_cfg_t *k = cfg();
@@ -1724,6 +1802,16 @@ static void cmd_level(int argc, char **argv) {
 
 }
 
+// A phase in ticks belongs to a carrier period. Do not promise to save
+// ticks measured against a frequency that the pending reset would replace.
+static bool phase_carrier_ready(void) {
+    if ((s_cfg_default_mask & CFG_DEF_CARRIER) && beam_actual_freq_hz() != cfg()->carrier_hz) {
+        printf("REFUSED: a different default carrier is staged. Save defaults or set 'beam freq' before editing phase.\n");
+        return false;
+    }
+    return true;
+}
+
 static void cmd_cal(int argc, char **argv) {
 
         if (shot_state() != SHOT_IDLE && argc >= 2 &&
@@ -1733,6 +1821,7 @@ static void cmd_cal(int argc, char **argv) {
             return;
         }
         if (argc >= 2 && !strcmp(argv[1], "demod")) {
+            if (!phase_carrier_ready()) return;
             if (!beam_enabled()) { printf("REFUSED: beam is off.\n"); return; }
             if (detect_hpf_mode() != HPF_TRACK)
                 printf("WARNING: HPF is in HOLD. Method A needs TRACK -- 'hpf track'.\n");
@@ -1822,6 +1911,8 @@ static void cmd_cal(int argc, char **argv) {
                 // it was measured at cannot be used at any other duty.
                 cfg_mut()->cal_duty = r.duty;
                 beam_set_phase(r.best_ticks);
+                s_cfg_default_mask &= ~CFG_DEF_PHASE;
+                cfg_mut()->demod_phase_ticks = beam_phase_ticks();
                 printf("phase <- %ld ticks. Record it in PROGRESS.md section 6.\n",
                        (long)r.best_ticks);
             } else {
@@ -1873,6 +1964,7 @@ static void cmd_cal(int argc, char **argv) {
                                            : "no model is held");
                 return;
             }
+            s_cfg_default_mask &= ~CFG_DEF_PHASE_MDL;
             printf("\ntheta(f) = %.4f + %.4g*f + %.4g*f^2   rad, f in Hz\n",
                    (double)s_phase_model.a0, (double)s_phase_model.a1,
                    (double)s_phase_model.a2);
@@ -2029,13 +2121,20 @@ static void cmd_detect(int argc, char **argv) {
         }
         if (argc >= 3 && !strcmp(argv[1], "coalesce")) {
             uint32_t us;
-            if (!parse_u32(argv[2], &us)) { bad_arg("coalesce", argv[2], "microseconds"); return; }
+            if (!parse_u32_in(argv[2], 0u, DETECT_COALESCE_MAX_US, &us)) {
+                bad_arg("coalesce", argv[2], "0-65535 us");
+                return;
+            }
             detect_set_coalesce_us(us);
+            s_cfg_default_mask &= ~CFG_DEF_COALESCE;
+            cfg_mut()->detect_coalesce_us = (uint16_t)detect_coalesce_us();
         }
         if (argc >= 3 && !strcmp(argv[1], "path")) {
             float mm;
             if (!parse_float_in(argv[2], 0.0f, 1000.0f, &mm)) { bad_arg("path", argv[2], "0-1000 mm"); return; }
             detect_set_path_mm(mm);
+            s_cfg_default_mask &= ~CFG_DEF_PATH;
+            cfg_mut()->path_mm = detect_path_mm();
             printf("beam path <- %.2f mm\n", (double)detect_path_mm());
             return;
         }
@@ -2051,6 +2150,11 @@ static void cmd_detect(int argc, char **argv) {
             detect_log_clear(); printf("log cleared\n"); return;
         }
         if (argc >= 2 && !strcmp(argv[1], "log")) {
+            if (shot_state() != SHOT_IDLE) {
+                printf("REFUSED: 'detect log' is disabled while shot sequencer is %s. 'shot disarm' first.\n",
+                       shot_state_name(shot_state()));
+                return;
+            }
             printf("seq,t_ms,cond,cmp_us,adc_us,peak,baseline,asym_q8,frag,max_read_gap_us,thr,rate_khz,qual\n");
             for (size_t i = 0; i < detect_log_count(); i++) {
                 const detect_pass_t *p = detect_log_at(i);
@@ -2066,6 +2170,11 @@ static void cmd_detect(int argc, char **argv) {
             return;
         }
         if (argc >= 2 && !strcmp(argv[1], "wave")) {
+            if (shot_state() != SHOT_IDLE) {
+                printf("REFUSED: 'detect wave' is disabled while shot sequencer is %s. 'shot disarm' first.\n",
+                       shot_state_name(shot_state()));
+                return;
+            }
             uint32_t seq = 0;
             if (argc > 2 && !parse_u32(argv[2], &seq)) { bad_arg("pass", argv[2], "a pass number"); return; }
             const detect_wave_t *w = (argc > 2)
@@ -2331,7 +2440,9 @@ static void print_strobe_result(const strobe_result_t *r) {
     if (b->count > 1u)
         printf(", gap %lu us (period %lu us)", (unsigned long)b->gap_us,
                (unsigned long)(b->width_us + b->gap_us));
-    printf(" -- %s\n", strobe_run_text(r->outcome));
+    const strobe_run_t outcome = r->outcome == STROBE_RUN_NO_ADC &&
+        (r->live_fired || r->gate == STROBE_GATE_OPENED) ? STROBE_RUN_READBACK_LOST : r->outcome;
+    printf(" -- %s\n", strobe_run_text(outcome));
     // Booked only once the firing is admitted and the ring is ready -- r->booked
     // says whether it was (independent review 2026-10-12).
     if (r->live && r->outcome != STROBE_RUN_INVALID)
@@ -2355,7 +2466,7 @@ static void print_strobe_result(const strobe_result_t *r) {
         printf("           %s\n", strobe_refusal_text(r->refusal));
         return;
     }
-    if (r->outcome == STROBE_RUN_NO_ADC) {
+    if (outcome == STROBE_RUN_NO_ADC) {
         if (r->booked) {
             printf("           ADC0 ring ready at +%lu us, then NOT ticking at the enable.\n"
                    "           Nothing fired (the charge was booked first).\n",
@@ -2368,6 +2479,14 @@ static void print_strobe_result(const strobe_result_t *r) {
                    (unsigned)STROBE_LIVE_RING_READY_SAMPLES, (unsigned long)r->ring_ready_us);
         }
         printf("           Run 'adc ringtest' and send the output.\n");
+        return;
+    }
+    if (outcome == STROBE_RUN_READBACK_LOST) {
+        printf("           %lu PIO words; IRQ0 %s; enable->IRQ0 polled at %lu us,\n"
+               "           nominal %lu us; ADC0 readback unusable (live mode ended).\n",
+               (unsigned long)r->words, r->irq_seen ? "seen" : "NOT seen",
+               (unsigned long)r->observed_us, (unsigned long)r->expected_us);
+        printf("           GPIO25 after: %s\n", r->pin_low_after ? "low, SIO" : "*** HIGH ***");
         return;
     }
     if (r->outcome == STROBE_RUN_NO_FEED) {
@@ -2386,6 +2505,13 @@ static void print_strobe_result(const strobe_result_t *r) {
 // The measurement of one live firing, as the bench reads it against TP4.
 static void print_live_meas(const strobe_live_shot_t *s) {
     const strobe_live_meas_t *m = &s->meas;
+    // Both status commands include this record. Keep the verdict available
+    // without streaming the preceding shot's 16 pulse rows during acquisition.
+    if (shot_state() != SHOT_IDLE) {
+        printf("ADC0: %s%s; disarm the shot to read the full previous record.\n",
+               strobe_verdict_text(m->verdict), s->readback_err ? " (incomplete)" : "");
+        return;
+    }
     printf("ADC0     : %u samples at 500 ksps, %u before the edge; baseline %.1f codes\n"
            "           (%.3f A); floor %u codes. Verdict: %s%s\n",
            (unsigned)m->n_samples, (unsigned)m->pre_samples, (double)m->baseline_code,
@@ -2719,10 +2845,12 @@ static void cmd_strobe_live(int argc, char **argv) {
     if (argc == 3 && !strcmp(argv[2], "off")) {
         bool was = strobe_live_armed();
         strobe_live_disarm();
-        printf(was ? "live OFF: gate 0, engine stopped, GPIO25 low. Watchdog now %s.\n"
-                   : "live mode was not armed. Gate 0, engine stopped anyway. Watchdog %s.\n",
-               pitrac_watchdog_enabled() ? "ARMED" : "off");
-        if (was) live_exit_ack();
+        if (s_from_pi ? !shot_busy() : (!shot_busy() && shot_state() == SHOT_IDLE)) {
+            printf(was ? "live OFF: gate 0, engine stopped, GPIO25 low. Watchdog now %s.\n"
+                       : "live mode was not armed. Gate 0, engine stopped anyway. Watchdog %s.\n",
+                   pitrac_watchdog_enabled() ? "ARMED" : "off");
+            if (was) live_exit_ack();
+        }
         return;
     }
     if (!strcmp(argv[2], "on") && argc == 3) {
@@ -2804,6 +2932,14 @@ static void cmd_strobe_cal(int argc, char **argv) {
 }
 
 static void cmd_strobe_wave(void) {
+    // W1-12: Refuse multi-KB synchronous waveform dump while shot sequencer is
+    // active (protects 28 ms ARMED cadence and prevents concurrent s_wave writes).
+    if (shot_state() != SHOT_IDLE) {
+        printf("REFUSED: 'strobe wave' is disabled while shot sequencer is %s. 'shot disarm' first.\n",
+               shot_state_name(shot_state()));
+        return;
+    }
+    const uint32_t gen = strobe_live_wave_gen();
     const uint16_t *w = NULL;
     size_t n = strobe_live_wave(&w);
     const strobe_live_shot_t *s = strobe_live_last();
@@ -2820,10 +2956,22 @@ static void cmd_strobe_wave(void) {
            (unsigned long)s->burst.count, (unsigned)s->meas.pre_samples);
     printf("# columns: ch0\n");
     for (size_t k = 0; k < n; k++) {
+        if (strobe_live_wave_gen() != gen) {
+            printf("# ABORTED: waveform overwritten mid-dump (after %u of %u samples)\n",
+                   (unsigned)k, (unsigned)n);
+            return;
+        }
         printf("%u\n", w[k]);
         // Live mode has armed the watchdog: keep it fed while CDC drains, and
         // stop on a stop (image 1.15) -- unless it comes on the last line (1.16).
-        if (dump_poll_due(k + 1, n, 32u) && dump_stopped(k + 1, n)) return;
+        if (dump_poll_due(k + 1, n, 32u)) {
+            if (dump_stopped(k + 1, n)) return;
+            if (strobe_live_wave_gen() != gen) {
+                printf("# ABORTED: waveform overwritten mid-dump (after %u of %u samples)\n",
+                       (unsigned)(k + 1u), (unsigned)n);
+                return;
+            }
+        }
     }
     dump_end();
 }
@@ -2968,10 +3116,12 @@ static void cmd_strobe(int argc, char **argv) {
     if (!strcmp(sub, "off")) {
         bool was_live = strobe_live_armed();
         strobe_safe_off();
-        printf("strobe off: GPIO25 SIO low, engine stopped, gate DAC 0%s.\n"
-               "  Dry pulses stay refused for %u ms while Q9's gate decays.\n",
-               was_live ? ", live mode OFF" : "", (unsigned)DAC_SETTLE_MS);
-        if (was_live) live_exit_ack();
+        if (s_from_pi ? !shot_busy() : (!shot_busy() && shot_state() == SHOT_IDLE)) {
+            printf("strobe off: GPIO25 SIO low, engine stopped, gate DAC 0%s.\n"
+                   "  Dry pulses stay refused for %u ms while Q9's gate decays.\n",
+                   was_live ? ", live mode OFF" : "", (unsigned)DAC_SETTLE_MS);
+            if (was_live) live_exit_ack();
+        }
         return;
     }
 
@@ -3257,13 +3407,15 @@ __attribute__((noinline))
 #endif
 static void cmd_shot(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "arm")) {
+        static char ack[160]; // keep formatted ticket output off the Core-0 stack
         if (argc == 3 && !strcmp(argv[2], "live")) {
             if (shot_arm_live()) {
-                printf("shot SETTLING (LIVE, %lu ms HPF_TRACK settle before ARMED/READY, gate level %u, hand %s, mode %s).\n",
+                snprintf(ack, sizeof ack, "shot SETTLING (LIVE, %lu ms HPF_TRACK settle before ARMED/READY, gate level %u, hand %s, mode %s).\n",
                        (unsigned long)(SHOT_LIVE_SETTLE_US / 1000u),
                        (unsigned)strobe_gate_level(),
                        shot_cfg()->hand == STROBE_HAND_LH ? "LH" : "RH",
                        strobe_pattern_mode_name(shot_cfg()->pattern_mode));
+                pi_link_arm_ack(ack, true);
             } else {
                 strobe_refusal_t sr = strobe_live_shot_may_arm();
                 printf("REFUSED: cannot arm live shot (state=%s rails=%d fault=%s live=%d gate=%u strobe=%s cam_busy=%d).\n",
@@ -3282,12 +3434,13 @@ static void cmd_shot(int argc, char **argv) {
             return;
         }
         if (shot_arm(true)) {
-            printf("shot ARMED (dry only, hand %s, mode %s, quiet %lu us, min %lu us, xref %.2f mm).\n",
+            snprintf(ack, sizeof ack, "shot ARMED (dry only, hand %s, mode %s, quiet %lu us, min %lu us, xref %.2f mm).\n",
                    shot_cfg()->hand == STROBE_HAND_LH ? "LH" : "RH",
                    strobe_pattern_mode_name(shot_cfg()->pattern_mode),
                    (unsigned long)shot_cfg()->quiet_us,
                    (unsigned long)shot_cfg()->min_transit_us,
                    (double)shot_cfg()->x_ref_mm);
+            pi_link_arm_ack(ack, false);
         } else {
             printf("REFUSED: cannot arm dry shot (state=%s rails=%d fault=%s beam=%d live=%d cam_busy=%d).\n",
                    shot_state_name(shot_state()),
@@ -3323,6 +3476,9 @@ static void cmd_shot(int argc, char **argv) {
             printf("REFUSED: disarm shot first (shot is %s).\n", shot_state_name(shot_state()));
             return;
         }
+        if (s_cfg_default_mask & CFG_DEF_SHOT) {
+            shot_cfg_default(&c);
+        }
         if (argc >= 4 && !strcmp(argv[2], "hand")) {
             if (!strcmp(argv[3], "rh") || !strcmp(argv[3], "RH"))      c.hand = STROBE_HAND_RH;
             else if (!strcmp(argv[3], "lh") || !strcmp(argv[3], "LH")) c.hand = STROBE_HAND_LH;
@@ -3357,6 +3513,15 @@ static void cmd_shot(int argc, char **argv) {
             return;
         }
         shot_set_cfg(&c);
+        s_cfg_default_mask &= ~CFG_DEF_SHOT;
+        {
+            pitrac_cfg_t *m = cfg_mut();
+            m->x_ref_mm             = c.x_ref_mm;
+            m->detect_shot_quiet_us = (uint16_t)c.quiet_us;
+            m->detect_shot_min_us   = (uint16_t)c.min_transit_us;
+            m->shot_hand            = (uint8_t)c.hand;
+            m->shot_pattern_mode    = (uint8_t)c.pattern_mode;
+        }
         printf("shot cfg updated (use 'cfg save' when quiet to persist).\n");
         return;
     }
@@ -3684,6 +3849,8 @@ static void cmd_beam(int argc, char **argv) {
                        (unsigned long)f);
                 return;
             }
+            s_cfg_default_mask &= ~CFG_DEF_CARRIER;
+            cfg_mut()->carrier_hz = beam_actual_freq_hz();
             printf("freq <- %lu Hz requested, %lu Hz actual (TOP=%lu, period %lu counts)\n",
                    (unsigned long)f, (unsigned long)beam_actual_freq_hz(),
                    (unsigned long)beam_top(), (unsigned long)(beam_top() + 1));
@@ -3778,7 +3945,10 @@ static void cmd_beam(int argc, char **argv) {
             if (argc < 3) { printf("usage: beam phase <0..%lu>\n", (unsigned long)beam_top()); return; }
             int32_t p;
             if (!parse_i32(argv[2], &p)) { bad_arg("phase", argv[2], "whole ticks (wraps modulo TOP+1)"); return; }
+            if (!phase_carrier_ready()) return;
             beam_set_phase(p);     // preserves TOP; no round-trip through freq
+            s_cfg_default_mask &= ~CFG_DEF_PHASE;
+            cfg_mut()->demod_phase_ticks = beam_phase_ticks();
             printf("phase <- %ld ticks (%.2f deg of one carrier period)\n",
                    (long)beam_phase_ticks(),
                    (double)(360.0f * beam_phase_ticks() / (beam_top() + 1)));
@@ -3797,6 +3967,8 @@ static void cmd_beam(int argc, char **argv) {
                 return;
             }
             beam_configure(1000, BEAM_DUTY_OPERATING, beam_phase_ticks());
+            s_cfg_default_mask &= ~CFG_DEF_CARRIER;
+            cfg_mut()->carrier_hz = beam_actual_freq_hz();
             {
                 // Commanded high phase in microseconds, computed from what the
                 // hardware actually ended up at rather than from the request --
@@ -3865,6 +4037,10 @@ static void cmd_beam(int argc, char **argv) {
             beam_enable(true);
             yield_t why;
             const uint32_t ran = beam_sweep_steps(f0, f1, n, dw, &why);
+            if (ran != 0u) { // including a stopped sweep: the last applied step stays live
+                s_cfg_default_mask &= ~CFG_DEF_CARRIER;
+                cfg_mut()->carrier_hz = beam_actual_freq_hz();
+            }
             if (why == YIELD_ABORT_KEY) {
                 pitrac_abort_taken();
                 printf("\nSTOPPED after step %lu of %lu -- beam left running at %lu Hz.\n"
@@ -3902,8 +4078,9 @@ static void cmd_link(int argc, char **argv) {
     printf("uart     : %s, %lu baud 8N1 (asked %u)\n",
            s.ready ? "ready" : "NOT READY: no free DMA channel for the receive ring",
            (unsigned long)s.baud, (unsigned)LINK_BAUD);
-    printf("traffic  : rx %lu B, tx %lu B, connected %lu time(s) this boot\n",
-           (unsigned long)s.rx_bytes, (unsigned long)s.tx_bytes, (unsigned long)s.connects);
+    printf("traffic  : rx %lu B, tx %lu B, overruns %lu, connected %lu time(s) this boot\n",
+           (unsigned long)s.rx_bytes, (unsigned long)s.tx_bytes,
+           (unsigned long)s.rx_overruns, (unsigned long)s.connects);
     printf("frames   : %lu good, %lu CRC errors, %lu cut short, %lu junk bytes\n",
            (unsigned long)s.frames, (unsigned long)s.crc_errors, (unsigned long)s.gap_drops,
            (unsigned long)s.junk);
@@ -3914,15 +4091,16 @@ static void cmd_link(int argc, char **argv) {
     else
         printf("requests : none this boot\n");
     printf("pi cli   : session %08lx, %lu ticket(s) issued; %lu command(s) run, %lu refused\n"
-           "           by the Pi power rule; %lu answered from the record, %lu cancelled\n"
+           "           by the Pi power rule, %lu busy; %lu answered from the record, %lu cancelled\n"
            "           before they ran, %lu refused (malformed, old session or stale);\n"
            "           stop asked of %lu, of which %lu stopped early; %lu frame(s) dropped\n"
-           "           while one ran\n",
+           "           while one ran, %lu busy-echo(es) dropped\n",
            (unsigned long)s.cli_session, (unsigned long)s.cli_tickets,
            (unsigned long)s.cli_runs, (unsigned long)s.cli_rule,
-           (unsigned long)s.cli_repeats, (unsigned long)s.cli_cancelled,
-           (unsigned long)s.cli_refused, (unsigned long)s.cli_stop_asked,
-           (unsigned long)s.cli_stopped, (unsigned long)s.cli_dropped);
+           (unsigned long)s.cli_busy, (unsigned long)s.cli_repeats,
+           (unsigned long)s.cli_cancelled, (unsigned long)s.cli_refused,
+           (unsigned long)s.cli_stop_asked, (unsigned long)s.cli_stopped,
+           (unsigned long)s.cli_dropped, (unsigned long)s.cli_echo_dropped);
 }
 
 static void cmd_upd(int argc, char **argv) {
@@ -4081,7 +4259,7 @@ static bool     s_busy_prompt_pending;
 
 static void background_notices(void) {
     if (s_busy_refused_pending > 0u) {
-        printf("REFUSED: %lu command(s) blocked while shot was in flight.\n",
+        printf("REFUSED: %lu command(s) blocked while shot was active.\n",
                (unsigned long)s_busy_refused_pending);
         s_busy_refused_pending = 0u;
     }
@@ -4289,15 +4467,30 @@ static bool allowed_while_live(int argc, char **argv) {
     return false;
 }
 
-// F3: While a shot is actively in flight (`shot_busy()`), allow ONLY emergency
-// stop commands so a multi-kilobyte blocking print (e.g. 11 KB `help` over
-// 921600 baud UART = ~124 ms) cannot stall Core 0 during live readback.
+// F3 + W1-7: While a shot is actively in flight (`shot_busy()`), allow ONLY
+// exact emergency-stop forms so malformed variants (e.g. `strobe live off extra`)
+// cannot bypass the guard and enter blocking usage `printf` without parking outputs.
 static bool allowed_while_shot_busy(int argc, char **argv) {
-    if (argc < 1) return false;
-    const char *name = argv[0];
-    if (!strcmp(name, "off") || !strcmp(name, "forceoff")) return true;
-    if (!strcmp(name, "strobe") && argc >= 2 && !strcmp(argv[1], "off")) return true;
-    if (!strcmp(name, "strobe") && argc >= 3 && !strcmp(argv[1], "live") && !strcmp(argv[2], "off"))
+    if (argc == 1 && (!strcmp(argv[0], "off") || !strcmp(argv[0], "forceoff")))
+        return true;
+    if (argc == 2 && !strcmp(argv[0], "strobe") && !strcmp(argv[1], "off"))
+        return true;
+    if (argc == 3 && !strcmp(argv[0], "strobe") && !strcmp(argv[1], "live") &&
+        !strcmp(argv[2], "off"))
+        return true;
+    return false;
+}
+
+static bool shot_active_or_busy(void) {
+    return shot_busy() || shot_state() != SHOT_IDLE;
+}
+
+// F3: On the USB console while acquiring (`SHOT_ARMED`, `SHOT_SETTLING`, or
+// `shot_busy()`), allow only exact emergency stops (plus `shot disarm` before
+// trigger) and defer every other command without blocking on USB CDC.
+static bool allowed_on_usb_while_acquiring(int argc, char **argv) {
+    if (allowed_while_shot_busy(argc, argv)) return true;
+    if (!shot_busy() && argc == 2 && !strcmp(argv[0], "shot") && !strcmp(argv[1], "disarm"))
         return true;
     return false;
 }
@@ -4311,17 +4504,28 @@ static void dispatch(int argc, char **argv) {
     // fault is already latched is not aborted by that pre-existing fault.
     pitrac_abort_clear();
 
+    const bool acq = shot_active_or_busy();
     // Live mode can end with no command running to say so -- the idle timeout,
     // a hold condition, the power FSM taking the rail down -- or inside a
     // command that does not print it. Announce any unacknowledged exit before
     // this command runs and again after it: on 2026-10-12 an unannounced idle
     // exit turned the operator's next `strobe pulse` into a dry one.
-    if (!shot_busy()) {
+    if (!acq) {
         live_exit_notice();
         background_notices();
     }
+    // F3: On the USB console (`!s_from_pi`), while acquisition or a shot is
+    // active, NEVER call blocking USB CDC printf() for non-stop commands
+    // (stdio_usb carries a 500 ms no-space timeout that blows the 28 ms ARMED
+    // ADC ring cadence). Pi commands in ARMED/SETTLING run with stdio_usb
+    // disabled in pi_link.c so output streams over UART1 only.
+    if (!s_from_pi && acq && argc > 0 && !allowed_on_usb_while_acquiring(argc, argv)) {
+        s_busy_refused_pending++;
+        s_busy_prompt_pending = true;
+        return;
+    }
     dispatch_command(argc, argv);
-    if (!shot_busy()) {
+    if (!shot_active_or_busy()) {
         live_exit_notice();
         background_notices();
     }
@@ -4379,8 +4583,8 @@ static bool split_line(char *line, int *argc, char **argv) {
     }
     while (*p == ' ' || *p == '\t') p++;
     if (*p) {
-        // F4: Never call blocking USB printf() while shot_busy().
-        if (shot_busy()) {
+        // F4 + F3: Never call blocking USB printf() while acquiring or busy.
+        if (shot_busy() || (!s_from_pi && shot_active_or_busy())) {
             s_busy_refused_pending++;
             s_busy_prompt_pending = true;
         } else {
@@ -4395,8 +4599,8 @@ static void handle_line(void) {
     char *argv[CLI_MAX_ARGS];
     int argc = 0;
     if (split_line(s_line, &argc, argv)) dispatch(argc, argv);
-    // F3: Do not write USB CDC prompt while shot_busy() (500 ms USB no-space timeout).
-    if (!shot_busy()) {
+    // F3: Do not write USB CDC prompt while acquiring or busy (500 ms USB timeout).
+    if (!shot_active_or_busy()) {
         printf("> ");
         s_busy_prompt_pending = false;
     } else {
@@ -4462,18 +4666,30 @@ static bool pi_rule_admits(int *argc, char **argv) {
 cli_remote_t cli_run_remote(char *line) {
     char *argv[CLI_MAX_ARGS];
     int argc = 0;
-    if (!split_line(line, &argc, argv)) return CLI_REMOTE_RAN;   // its ERR was the output
-    if (argc > 0 && !pi_rule_admits(&argc, argv)) return CLI_REMOTE_PI_RULE;
     s_from_pi = true;
+    if (!split_line(line, &argc, argv)) {
+        s_from_pi = false;
+        return shot_busy() ? CLI_REMOTE_BUSY : CLI_REMOTE_RAN;
+    }
+    if (argc > 0 && !pi_rule_admits(&argc, argv)) {
+        s_from_pi = false;
+        return CLI_REMOTE_PI_RULE;
+    }
+    // W1-7: Non-emergency Pi commands refused during shot_busy() return a
+    // distinct non-zero link status (LINK_E_BUSY) with ZERO USB printf calls.
+    if (shot_busy() && argc > 0 && !allowed_while_shot_busy(argc, argv)) {
+        s_from_pi = false;
+        return CLI_REMOTE_BUSY;
+    }
     dispatch(argc, argv);
     s_from_pi = false;
     return CLI_REMOTE_RAN;
 }
 
 void cli_prompt_redraw(void) {
-    // F4: Defer prompt redraw while shot_busy() so remote commands never stall
-    // Core 0 on a blocking USB CDC write during live acquisition.
-    if (shot_busy()) {
+    // F4 + F3: Defer prompt redraw while acquiring or busy so remote commands
+    // never stall Core 0 on a blocking USB CDC write during acquisition.
+    if (shot_active_or_busy()) {
         s_busy_prompt_pending = true;
         return;
     }
@@ -4536,8 +4752,8 @@ void cli_init(void) {
 }
 
 void cli_service(void) {
-    // F3: Flush any deferred busy refusal/prompt once shot_busy() clears.
-    if (!shot_busy() && (s_busy_prompt_pending || s_busy_refused_pending > 0u)) {
+    // F3: Flush any deferred refusal/prompt once acquisition and shot finish.
+    if (!shot_active_or_busy() && (s_busy_prompt_pending || s_busy_refused_pending > 0u)) {
         live_exit_notice();
         background_notices();
         if (s_busy_prompt_pending) {
@@ -4549,18 +4765,18 @@ void cli_service(void) {
     int ch;
     // Through the console's reader, which takes CR LF as one Enter (service.h):
     // the command dispatched on the CR must not read the LF as a stop (V115-F1).
-    // F3: While shot_busy(), NEVER call putchar()/printf() for echo or errors
-    // (USB stdio carries a 500 ms no-space timeout); emergency commands still
-    // dispatch immediately on Enter.
+    // F3: While acquiring or busy, NEVER call putchar()/printf() for echo or
+    // errors (USB stdio carries a 500 ms no-space timeout); emergency commands
+    // and `shot disarm` still dispatch immediately on Enter.
     while ((ch = pitrac_console_getc()) != PICO_ERROR_TIMEOUT) {
-        const bool busy = shot_busy();
+        const bool acq = shot_active_or_busy();
         if (ch == '\r' || ch == '\n') {
-            if (!busy) putchar('\n');
+            if (!acq) putchar('\n');
             s_line[s_len] = '\0';
             s_len = 0;
             if (s_overflow) {
                 s_overflow = false;
-                if (!busy) {
+                if (!acq) {
                     printf("ERR: line longer than %d characters -- NOTHING was run.\n> ",
                            CLI_MAX_LINE - 1);
                 } else {
@@ -4572,15 +4788,15 @@ void cli_service(void) {
             handle_line();
             // Return to main between commands: queued low-supply capture refusals
             // do not yield, but the power FSM must still advance its debounce.
-            // Keep draining emergency input immediately while a shot is busy.
-            if (!busy) return;
+            // Keep draining emergency input immediately while acquiring/busy.
+            if (!acq) return;
         } else if (ch == 8 || ch == 127) {          // backspace / delete
             // Dropped characters were never echoed, so once the operator edits,
             // the screen and the buffer agree again.
             s_overflow = false;
-            if (s_len) { s_len--; if (!busy) printf("\b \b"); }
+            if (s_len) { s_len--; if (!acq) printf("\b \b"); }
         } else if (ch >= 32 && ch < 127) {
-            if (s_len < CLI_MAX_LINE - 1) { s_line[s_len++] = (char)ch; if (!busy) putchar(ch); }
+            if (s_len < CLI_MAX_LINE - 1) { s_line[s_len++] = (char)ch; if (!acq) putchar(ch); }
             else s_overflow = true;
         }
     }

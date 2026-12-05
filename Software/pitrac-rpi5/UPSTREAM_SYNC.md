@@ -22,12 +22,12 @@ Per owner licensing decision (`LICENSING.md` on `feature/fw-shot-path`, supersed
 
 | Field | Value |
 | :--- | :--- |
-| **Source File in `PiTrac_V2`** | `Hardware/firmware/pi/pitrac_link.py` *(read-only firmware tree; NOT modified by this branch)* |
-| **Source Commit SHA** | `7b2c991` (image `1.65` r4, Protocol 5 WP5 live, independently reviewed `PASS`; byte-identical to `466d115` `1.63`) |
-| **Verbatim Source SHA-256** | `90BC49F10B5E263E12033C441B9988CE2D02BD644435AC5AC494C5B84E8A76B5` |
+| **Source File in `PiTrac_V2`** | `Hardware/firmware/pi/pitrac_link.py` *(owner-authorized Wave 1 / `1.66` prep update on `feature/pitrac-rpi5-integration`)* |
+| **Source Commit SHA** | Working tree off `f939985` (Wave 1 / `1.66` prep: `LINK_E_BUSY=0xF8`, strict UF2 loader validation, `Link.cli()` protocol check, `TIOCEXCL` cleanup, shell `Stop()` baseline) |
+| **Verbatim Source SHA-256** | `835662E01A9005C6F66BDD8F7B95ACFD8B16EF0258AE6AF3D9FBA10CFF4A0836` |
 | **Synced Standalone Copy** | `Software/pitrac-rpi5/Software/boardd/pitrac_boardd/pitrac_link.py` |
 | **License Notice** | **`SPDX-License-Identifier: GPL-3.0-or-later`** — `pitrac-boardd` runs as its own isolated OS process (`pitrac-boardd.service`) communicating strictly over `/run/pitrac-boardd/board.sock` AF_UNIX IPC and never links into `GPL-2.0-only` `pitrac_lm`, so it keeps full GPLv3 anti-Tivoization and patent protections without downgrading to `GPL-2.0-only`. |
-| **Permitted Adaptation in Synced Copy** | Minimal additive `on_ticket=None` pre-write callback parameter in `Link.cli()` so `pitrac-boardd` durably `fsync`s `(session, ticket, intent, state="ISSUED")` before transmitting the first command byte; all Protocol 4 & Protocol 5 (`LINK_SHOT_REPORT` `0x05`, `SHOT_PEAK_UNWATCHED = 0xFFFF`) framing, CRC-16, ticketed retry/abort, and TBYB update logic remain byte-faithful to `7b2c991` (`1.65` r4). |
+| **Permitted Adaptation in Synced Copy** | Minimal additive `on_ticket=None` pre-write callback parameter in `Link.cli()` so `pitrac-boardd` durably `fsync`s `(session, ticket, intent, state="ISSUED")` before transmitting the first command byte; all Protocol 4 & Protocol 5 (`LINK_SHOT_REPORT` `0x05`, `SHOT_PEAK_UNWATCHED = 0xFFFF`, `E_LINK_BUSY = 0xF8`) framing, CRC-16, ticketed retry/abort, strict UF2 validation, and TBYB update logic remain byte-faithful to `Hardware/firmware/pi/pitrac_link.py`. |
 | **Ongoing Sync Owner** | PiTrac V2 / PiTrac integration maintainer — whenever `Hardware/firmware/pi/pitrac_link.py` advances on `feature/fw-shot-path` / `main`, re-sync `Software/boardd/pitrac_boardd/pitrac_link.py`, update the SHA-256 above, and re-run the `pitrac-boardd` + `test_pitrac_link` suites. |
 
 ### Process/IPC Copyleft Boundary Rules
