@@ -2,6 +2,7 @@
 Comprehensive tests for the PiTrac Process Manager
 """
 
+import os
 import signal
 import pytest
 from pathlib import Path
@@ -234,7 +235,8 @@ class TestPiTracProcessManager:
         manager.process = mock_process
 
         # Mock os.kill - process doesn't stop with SIGTERM, needs SIGKILL
-        with patch("os.kill") as mock_kill:
+        with patch("os.kill") as mock_kill, patch("os.getpgid", create=True, return_value=12345), \
+             patch("os.killpg", create=True, side_effect=ProcessLookupError):
             # Simulate process still running after SIGTERM, then killed with SIGKILL
             mock_kill.side_effect = [None, None] + [None] * 50 + [None, None, ProcessLookupError]
             with patch("pitrac_manager.Path.unlink"):
@@ -321,7 +323,10 @@ class TestPiTracProcessManager:
         mock_process_new.pid = 67890
         mock_process_new.poll.return_value = None
 
-        with patch("subprocess.Popen", return_value=mock_process_new):
+        # This is a delay/order test, not permission to signal its synthetic PID.
+        with patch.object(manager, "is_running", side_effect=[True, False]), \
+             patch.object(manager, "stop", new_callable=AsyncMock, return_value={"status":"stopped"}) as stop, \
+             patch("subprocess.Popen", return_value=mock_process_new):
             with patch("builtins.open", mock_open()):
                 with patch("pitrac_manager.Path.unlink"):
                     with patch("pitrac_manager.Path.exists", return_value=True):
@@ -329,7 +334,8 @@ class TestPiTracProcessManager:
                             with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
                                 result = await manager.restart()
 
-        mock_sleep.assert_called()
+        stop.assert_awaited_once()
+        mock_sleep.assert_any_await(manager.restart_delay)
         assert result.get("status") in ["started", "restarted", "failed"]
 
 
@@ -337,7 +343,7 @@ class TestPiTracProcessManagerIntegration:
     """Integration tests for PiTracProcessManager with real subprocess interaction"""
 
     @pytest.fixture
-    def manager(self):
+    def manager(self, tmp_path):
         """Create a PiTracProcessManager instance for integration testing"""
         config_manager = Mock()
         config_manager.get_config.return_value = {
@@ -362,18 +368,20 @@ class TestPiTracProcessManagerIntegration:
         config_manager.get_cli_parameters.return_value = []
         config_manager.get_environment_parameters.return_value = []
 
-        with patch("pitrac_manager.Path.mkdir"):
-            manager = PiTracProcessManager(config_manager=config_manager)
+        config_manager.load_configurations_metadata.return_value['systemPaths']['logDirectory']['default'] = str(tmp_path/'logs')
+        config_manager.load_configurations_metadata.return_value['systemPaths']['pidDirectory']['default'] = str(tmp_path/'run')
+        manager = PiTracProcessManager(config_manager=config_manager)
         manager.pitrac_binary = "echo"
+        if os.name == "nt":
+            # echo is a shell builtin on Windows; exercise the same real, harmless child.
+            manager._build_command = lambda: [os.environ['COMSPEC'], '/d', '/c', 'echo', 'test']
         return manager
 
     @pytest.mark.asyncio
     async def test_start_stop_cycle(self, manager):
         """Test complete start/stop cycle with subprocess"""
 
-        with patch("pitrac_manager.Path.exists", return_value=True):
-            with patch("pathlib.Path.mkdir"):
-                result = await manager.start()
+        result = await manager.start()
 
         assert result["status"] in ["started", "failed"]
 

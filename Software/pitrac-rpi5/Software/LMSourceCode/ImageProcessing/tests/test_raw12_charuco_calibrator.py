@@ -23,10 +23,16 @@ from raw12_charuco_calibrator import (
     CHARUCO_SQUARES_Y,
     MIRA220_HEIGHT,
     MIRA220_WIDTH,
+    _dehomogenize_triangulated_points,
+    _load_frame_gray_u8,
     calibrate_stereo_and_world,
+    calibrate_stereo_extrinsics,
     calibrate_with_pose_disjoint_holdout,
     create_v2_charuco_board,
+    export_distortion_result_v1,
+    solve_world_registration,
     unpack_y12p_to_u16,
+    write_y12p_with_sidecar,
 )
 from v2_calibration_importer import (
     validate_v2_intrinsics_payload,
@@ -135,6 +141,25 @@ class TestRaw12CharucoCalibratorM5a(unittest.TestCase):
         # Must pass strict v2_calibration_importer gate cleanly!
         validated = validate_v2_intrinsics_payload(result, expected_camera_role="CAM0")
         self.assertEqual(validated["status"], "validated")
+
+        # Repeat captures sharing physical pose_ids (15 poses x 2 repeats = 30 frames) MUST stay
+        # grouped strictly by pose ID (zero repeat leak across train/holdout)!
+        rep_frames = [f for f in frames for _ in range(2)]
+        rep_pose_ids = [f"POSE_{i:02d}" for i in range(len(frames)) for _ in range(2)]
+        rep_res = calibrate_with_pose_disjoint_holdout(
+            rep_frames,
+            camera_role="CAM0",
+            physical_witness={"i2c_bus": 10, "module_id": "mira220-0", "lens_id": "6mm-f14", "focus_mark": "F3"},
+            pose_ids=rep_pose_ids,
+        )
+        self.assertEqual(rep_res["status"], "validated")
+        self.assertEqual(rep_res["distinct_poses"], len(frames))
+        self.assertEqual(rep_res["train_fit"]["num_frames"], 2 * rep_res["train_fit"]["num_poses"])
+        self.assertEqual(rep_res["holdout_validation"]["num_frames"], 2 * rep_res["holdout_validation"]["num_poses"])
+        self.assertEqual(
+            rep_res["train_fit"]["num_poses"] + rep_res["holdout_validation"]["num_poses"],
+            len(frames),
+        )
 
     def test_synthetic_stereo_extrinsics_and_world_registration_roundtrip(self) -> None:
         board, _ = create_v2_charuco_board()
@@ -300,6 +325,328 @@ class TestRaw12CharucoCalibratorM5a(unittest.TestCase):
             # Must pass strict v2_calibration_importer stereo gate!
             validated_st = validate_v2_stereo_payload(solved)
             self.assertEqual(validated_st["status"], "validated")
+
+            # Verify stereo holdout 3D metric error is enforced in `passed` AND monocular
+            # world pose (world_cam1=None) stays explicitly provisional (`status=="fitted"`).
+            if placement == "vertical_facing_lm":
+                strict_st = calibrate_stereo_extrinsics(
+                    pairs, cam0_intr, cam1_intr, max_holdout_3d_rms_mm=1e-6
+                )
+                self.assertEqual(strict_st["status"], "fitted")
+                self.assertFalse(strict_st["holdout_validation"]["passed"])
+
+                prov_solved = calibrate_stereo_and_world(
+                    pairs, (world_pair[0], None), cam0_intr, cam1_intr, board_placement=placement
+                )
+                self.assertEqual(prov_solved["status"], "fitted")
+                self.assertTrue(prov_solved["world_provisional"])
+                self.assertFalse(prov_solved["world_registration"]["passed"])
+                self.assertIsNone(prov_solved["world_3d_rms_mm"])
+
+            # Verify standalone CLI --stereo subprocess path produces the same validated JSON
+            if placement == "vertical_facing_lm":
+                import json
+                from pathlib import Path
+                import subprocess
+                import tempfile
+
+                script_path = Path(__file__).resolve().parent.parent / "CameraTools" / "raw12_charuco_calibrator.py"
+                with tempfile.TemporaryDirectory() as td:
+                    td_p = Path(td)
+                    c0_dir = td_p / "cam0"
+                    c1_dir = td_p / "cam1"
+                    c0_dir.mkdir()
+                    c1_dir.mkdir()
+                    for idx, (im0, im1) in enumerate(pairs):
+                        cv2.imwrite(str(c0_dir / f"frame_{idx:04d}.png"), im0)
+                        cv2.imwrite(str(c1_dir / f"frame_{idx:04d}.png"), im1)
+                    w0_p = td_p / "world_cam0.png"
+                    w1_p = td_p / "world_cam1.png"
+                    cv2.imwrite(str(w0_p), world_pair[0])
+                    cv2.imwrite(str(w1_p), world_pair[1])
+                    c0_j = td_p / "cam0.json"
+                    c1_j = td_p / "cam1.json"
+                    c0_j.write_text(json.dumps(cam0_intr), encoding="utf-8")
+                    c1_j.write_text(json.dumps(cam1_intr), encoding="utf-8")
+                    out_j = td_p / "stereo_out.json"
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            "-B",
+                            str(script_path),
+                            "--stereo",
+                            "--cam0-dir",
+                            str(c0_dir),
+                            "--cam1-dir",
+                            str(c1_dir),
+                            "--world-cam0",
+                            str(w0_p),
+                            "--world-cam1",
+                            str(w1_p),
+                            "--cam0-intrinsics",
+                            str(c0_j),
+                            "--cam1-intrinsics",
+                            str(c1_j),
+                            "--board-placement",
+                            placement,
+                            "--output",
+                            str(out_j),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                        check=False,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+                    cli_solved = json.loads(out_j.read_text(encoding="utf-8"))
+                    self.assertEqual(cli_solved["status"], "validated")
+                    self.assertLessEqual(cli_solved["holdout_rms_px"], 0.50)
+                    self.assertLessEqual(cli_solved["world_3d_rms_mm"], 1.0)
+                    self.assertEqual(len(cli_solved.get("cam0_intrinsics_sha256", "")), 64)
+                    self.assertEqual(len(cli_solved.get("cam1_intrinsics_sha256", "")), 64)
+
+                    # Check the independent web consumer against actual worker bytes, not a fabricated digest.
+                    from v2_calibration_importer import CalibrationValidationError, _verify_stereo_mono_bindings
+                    c0 = validate_v2_intrinsics_payload(cam0_intr)
+                    c1 = validate_v2_intrinsics_payload(cam1_intr)
+                    _verify_stereo_mono_bindings(cli_solved, c0, c1)
+                    refocused = dict(c0, physical_witness=dict(c0["physical_witness"], focus_mark="F4"))
+                    with self.assertRaises(CalibrationValidationError):
+                        _verify_stereo_mono_bindings(cli_solved, refocused, c1)
+                    bad_intr = dict(cam0_intr, physical_witness=dict(cam0_intr["physical_witness"], i2c_bus=10.9))
+                    with self.assertRaisesRegex(ValueError, "physical witness"):
+                        calibrate_stereo_and_world(pairs, world_pair, bad_intr, cam1_intr)
+
+                    # The actual CLI, not just the solver API, must honor repeated physical IDs.
+                    pose_map = td_p / "pose-map.json"
+                    pose_map.write_text(json.dumps({p.name: "one-pose" for p in c0_dir.iterdir()}))
+                    same_pose = subprocess.run([*proc.args, "--pose-map", str(pose_map)],
+                                               capture_output=True, text=True, timeout=60, check=False)
+                    self.assertNotEqual(same_pose.returncode, 0)
+                    self.assertIn("Insufficient distinct physical poses", same_pose.stderr)
+
+                    # A named CAM1 reference must not silently become a successful
+                    # single-camera PnP solve when decoding that file failed.
+                    args = list(proc.args)
+                    args[args.index("--world-cam1") + 1] = str(td_p / "missing.png")
+                    bad_output = td_p / "bad-result.json"
+                    args[args.index("--output") + 1] = str(bad_output)
+                    bad = subprocess.run(args, capture_output=True, text=True, timeout=60, check=False)
+                    self.assertNotEqual(bad.returncode, 0)
+                    self.assertIn("--world-cam1", bad.stderr)
+                    self.assertFalse(bad_output.exists())
+
+    def test_wave3_duplicate_frames_pose_split_and_invalid_holdout_fraction(self) -> None:
+        board, _ = create_v2_charuco_board()
+        sq_px, margin_px = 90, 40
+        w_b = CHARUCO_SQUARES_X * sq_px + 2 * margin_px
+        h_b = CHARUCO_SQUARES_Y * sq_px + 2 * margin_px
+        board_img = board.generateImage((w_b, h_b), marginSize=margin_px, borderBits=1)
+        canvas = np.full((MIRA220_HEIGHT, MIRA220_WIDTH), 200, dtype=np.uint8)
+        y0 = (MIRA220_HEIGHT - h_b) // 2
+        x0 = (MIRA220_WIDTH - w_b) // 2
+        canvas[y0 : y0 + h_b, x0 : x0 + w_b] = board_img
+
+        witness = {"i2c_bus": 10, "module_id": "mira220-0", "lens_id": "6mm", "focus_mark": "F3"}
+
+        # 15 identical copies of the same pose MUST be rejected (even with fake distinct pose_ids)!
+        dup_frames = [canvas.copy() for _ in range(15)]
+        with self.assertRaisesRegex(ValueError, "Insufficient distinct physical poses"):
+            calibrate_with_pose_disjoint_holdout(dup_frames, camera_role="CAM0", physical_witness=witness)
+
+        fake_ids = [f"P{i:02d}" for i in range(15)]
+        with self.assertRaisesRegex(ValueError, "Insufficient distinct physical poses"):
+            calibrate_with_pose_disjoint_holdout(
+                dup_frames, camera_role="CAM0", physical_witness=witness, pose_ids=fake_ids
+            )
+
+        # Distinct subpixel translations of a frontoparallel target produced 0.15 px
+        # holdout RMS but ~70,000 px focal length: they constrain no metric intrinsics.
+        flat = [cv2.warpAffine(board_img, np.array([[0.78, 0, 235 + 16.71*(i % 5)],
+                                                     [0, 0.78, 330 + 16.23*(i // 5)]]),
+                               (MIRA220_WIDTH, MIRA220_HEIGHT), borderValue=200) for i in range(15)]
+        with self.assertRaisesRegex(ValueError, "Degenerate calibration poses"):
+            calibrate_with_pose_disjoint_holdout(flat, camera_role="CAM0", physical_witness=witness)
+
+        from raw12_charuco_calibrator import _split_pose_groups
+        self.assertEqual(_split_pose_groups([[0, 3], [1], [2]], ["V01", "T02", "T01", "V01"], 0.2, 2, 1), {0})
+        with self.assertRaisesRegex(ValueError, "both fit and holdout"):
+            _split_pose_groups([[0, 3], [1], [2]], ["V01", "T02", "T01", "T03"], 0.2, 2, 1)
+
+        # Invalid holdout_fraction values MUST raise ValueError immediately (never infinite loop!)
+        for bad_frac in (0.0, -0.2, 1.0, 1.5, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "holdout_fraction"):
+                calibrate_with_pose_disjoint_holdout(
+                    dup_frames,
+                    camera_role="CAM0",
+                    physical_witness=witness,
+                    holdout_fraction=bad_frac,
+                )
+
+    def test_wave3_signed_homogeneous_w_and_cheirality(self) -> None:
+        R_10 = np.eye(3, dtype=np.float64)
+        t_10 = np.array([-0.20, 0.0, 0.0], dtype=np.float64)
+
+        # Negative W representing valid point (+0.10, -0.05, +0.80) in front of both cameras!
+        pts4_neg_w = np.array([[-0.10], [0.05], [-0.80], [-1.0]], dtype=np.float64)
+        pts_c0 = _dehomogenize_triangulated_points(pts4_neg_w, R_10, t_10)
+        np.testing.assert_allclose(pts_c0, np.array([[0.10, -0.05, 0.80]]), atol=1e-12)
+
+        # Near-zero |W| < 1e-12 MUST be rejected!
+        pts4_zero_w = np.array([[0.10], [0.05], [0.80], [1e-15]], dtype=np.float64)
+        with self.assertRaisesRegex(ValueError, "W"):
+            _dehomogenize_triangulated_points(pts4_zero_w, R_10, t_10)
+
+        pts4_neg_tiny_w = np.array([[0.10], [0.05], [0.80], [-5e-13]], dtype=np.float64)
+        with self.assertRaisesRegex(ValueError, "W"):
+            _dehomogenize_triangulated_points(pts4_neg_tiny_w, R_10, t_10)
+
+        # Point behind CAM0 (Z < 0 after signed W division) MUST fail cheirality!
+        pts4_behind_cam0 = np.array([[0.10], [0.05], [-0.80], [1.0]], dtype=np.float64)
+        with self.assertRaisesRegex(ValueError, "non-positive depth"):
+            _dehomogenize_triangulated_points(pts4_behind_cam0, R_10, t_10)
+
+        # Point in front of CAM0 (Z=+0.10) but behind CAM1 (t_10.z = -0.50 -> Z_cam1 = -0.40) MUST fail!
+        pts4_behind_cam1 = np.array([[0.0], [0.0], [0.10], [1.0]], dtype=np.float64)
+        with self.assertRaisesRegex(ValueError, "non-positive depth"):
+            _dehomogenize_triangulated_points(pts4_behind_cam1, R_10, np.array([-0.20, 0.0, -0.50]))
+
+    def test_wave3_monocular_provisional_world_pose_and_stereo_metric_gate(self) -> None:
+        board, _ = create_v2_charuco_board()
+        sq_px, margin_px = 90, 40
+        w_b = CHARUCO_SQUARES_X * sq_px + 2 * margin_px
+        h_b = CHARUCO_SQUARES_Y * sq_px + 2 * margin_px
+        board_img = board.generateImage((w_b, h_b), marginSize=margin_px, borderBits=1)
+        px_per_m = sq_px / CHARUCO_SQUARE_LEN_M
+        m_margin = margin_px / px_per_m
+        obj_corners = np.array(
+            [
+                [-m_margin, -m_margin, 0.0],
+                [CHARUCO_SQUARES_X * CHARUCO_SQUARE_LEN_M + m_margin, -m_margin, 0.0],
+                [CHARUCO_SQUARES_X * CHARUCO_SQUARE_LEN_M + m_margin, CHARUCO_SQUARES_Y * CHARUCO_SQUARE_LEN_M + m_margin, 0.0],
+                [-m_margin, CHARUCO_SQUARES_Y * CHARUCO_SQUARE_LEN_M + m_margin, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        src_pts = np.array([[0, 0], [w_b - 1, 0], [w_b - 1, h_b - 1], [0, h_b - 1]], dtype=np.float32)
+        K0 = np.array([[2350.0, 0.0, 800.0], [0.0, 2350.0, 700.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        D0 = np.zeros(5, dtype=np.float64)
+
+        rvec = np.array([0.05, -0.04, 0.0], dtype=np.float64)
+        tvec = np.array([-0.11, -0.08, 0.72], dtype=np.float64)
+        proj, _ = cv2.projectPoints(obj_corners, rvec, tvec, K0, D0)
+        H = cv2.getPerspectiveTransform(src_pts, proj.reshape(4, 2).astype(np.float32))
+        world_cam0 = cv2.warpPerspective(board_img, H, (MIRA220_WIDTH, MIRA220_HEIGHT), borderValue=200)
+
+        cam0_intr = {
+            "status": "validated",
+            "camera_role": "CAM0",
+            "image_size": [MIRA220_WIDTH, MIRA220_HEIGHT],
+            "camera_matrix": K0.tolist(),
+            "dist_coeffs": D0.tolist(),
+            "holdout_validation": {"pose_disjoint": True, "rms_px": 0.12},
+            "physical_witness": {"i2c_bus": 10, "module_id": "m0", "lens_id": "6mm", "focus_mark": "F3"},
+        }
+        world_mono = solve_world_registration(
+            world_cam0,
+            None,
+            cam0_intr,
+            None,
+            np.eye(3, dtype=np.float64),
+            np.array([-0.22, 0.0, 0.0], dtype=np.float64),
+        )
+        self.assertEqual(world_mono["method"], "cam0_pnp")
+        self.assertTrue(world_mono["provisional"])
+        self.assertFalse(world_mono["passed"])
+        self.assertIsNone(world_mono["world_3d_rms_mm"])
+        self.assertIsNone(world_mono["world_3d_max_mm"])
+        self.assertIsInstance(world_mono["pnp_reproj_rms_px"], float)
+
+    def test_wave3_padded_y12p_stride_bytes_and_schema_v1_adapter(self) -> None:
+        import json
+        import tempfile
+
+        # 4x2 synthetic 12-bit image packed into stride_bytes=16 (6 payload bytes + 10 padding bytes/row)
+        p = np.array([[0xABC, 0x123, 0xFFF, 0x001], [0x456, 0x789, 0x0F0, 0xF0F]], dtype=np.uint16)
+        stride_bytes = 16
+        padded = bytearray()
+        for row in p:
+            row_buf = bytearray()
+            for c in range(0, 4, 2):
+                a, b = int(row[c]), int(row[c + 1])
+                row_buf.append((a >> 4) & 0xFF)
+                row_buf.append((b >> 4) & 0xFF)
+                row_buf.append((a & 0x0F) | ((b & 0x0F) << 4))
+            row_buf.extend(b"\xEE" * (stride_bytes - len(row_buf)))
+            padded.extend(row_buf)
+
+        # Unannotated padded buffer MUST raise ValueError instead of silently shearing rows!
+        with self.assertRaisesRegex(ValueError, "stride_bytes"):
+            unpack_y12p_to_u16(bytes(padded), width=4, height=2)
+
+        # Explicit stride_bytes MUST unpack exact pixels cleanly!
+        unpacked = unpack_y12p_to_u16(bytes(padded), width=4, height=2, stride_bytes=stride_bytes)
+        np.testing.assert_array_equal(unpacked, p)
+
+        # Persisted sidecar metadata MUST be honored by _load_frame_gray_u8!
+        with tempfile.TemporaryDirectory() as td:
+            raw_path = pathlib.Path(td) / "padded_frame.raw12"
+            sidecar = write_y12p_with_sidecar(raw_path, bytes(padded), width=4, height=2, stride_bytes=stride_bytes)
+            self.assertTrue(sidecar.is_file())
+            loaded_u8 = _load_frame_gray_u8(raw_path)
+            self.assertIsNotNone(loaded_u8)
+            np.testing.assert_array_equal(loaded_u8, (p >> 4).astype(np.uint8))
+
+        # Verify result.schema.json adapter structure against the real schema required keys!
+        schema_path = IMGPROC_DIR.parents[4] / "Hardware" / "Calibration" / "schemas" / "result.schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8"))
+        sample_mono = {
+            "camera_role": "CAM0",
+            "status": "validated",
+            "image_size": [MIRA220_WIDTH, MIRA220_HEIGHT],
+            "camera_matrix": [[2350.0, 0.0, 800.0], [0.0, 2350.0, 700.0], [0.0, 0.0, 1.0]],
+            "dist_coeffs": [-0.06, 0.02, 0.0, 0.0, 0.0],
+            "train_fit": {"num_frames": 12, "num_poses": 12, "rms_px": 0.14},
+            "holdout_validation": {"pose_disjoint": True, "num_frames": 3, "num_poses": 3, "rms_px": 0.19, "max_frame_rms_px": 0.22},
+            "physical_witness": {"i2c_bus": 10, "module_id": "m0", "lens_id": "6mm", "focus_mark": "F3"},
+            "generated_at": "2026-12-05T12:00:00+00:00",
+        }
+        from jsonschema import Draft202012Validator, FormatChecker, ValidationError
+
+        with self.assertRaisesRegex(ValueError, "evidence"):
+            export_distortion_result_v1(sample_mono)
+        # A synthetic *complete* 30-pose, 90-capture fit, not a production attestation.
+        evidence = json.loads((schema_path.parents[1] / "templates/calibration-result.json").read_text())
+        evidence.update(calibration_id="CAM0_fixture", session_id="CAM0_fixture")
+        evidence["camera"].update(module_id="m0", lens_id="6mm", holder_id="fixture", filter_stack_id="fixture")
+        evidence["target"].update(definition_sha256="a" * 64, measured_square_x_mm=20, measured_square_y_mm=20,
+                                  print_scale_x_100_mm=100, print_scale_y_100_mm=100,
+                                  flatness_verified=True, ir_contrast_verified=True)
+        poses = [f"T{i:02d}" for i in range(1, 31)]
+        evidence["fit"].update(pose_ids=poses, source_image_count=90, accepted_image_count=90,
+                               detected_corner_count=900, max_native_px=0.2,
+                               per_pose_residuals=[dict(pose_id=t, accepted_image_count=3, corner_count=30,
+                                                       rms_native_px=0.14, max_native_px=0.2) for t in poses])
+        evidence["validation"].update(pose_ids=["V01", "V02", "V03"], accepted_image_count=3)
+        evidence["method"].update(opencv_version=cv2.__version__, opencv_build_sha256="b" * 64, solver="fixture",
+                                  initial_camera_matrix=sample_mono["camera_matrix"], refinement_intensity_space="uint8-derivative",
+                                  detector_settings_description="fixture", object_geometry_description="fixture", acceptance_criteria="fixture")
+        evidence["evidence"]["fit_report_file"] = "fit.json"
+        evidence["provenance"].update(session_manifest_file="session.json", session_manifest_sha256="c" * 64,
+                                     source_images=[dict(pose_id=t, repeat=k, split="fit", archive=f"{t}_{k}.zip",
+                                                         archive_sha256="d" * 64, frame_id=k, capture_id=f"{t}_{k}",
+                                                         selected_utc=sample_mono["generated_at"])
+                                                    for t in poses for k in (1, 2, 3)])
+        sample_mono["train_fit"].update(num_frames=90, num_poses=30, pose_ids=poses)
+        sample_mono["holdout_validation"]["pose_ids"] = ["V01", "V02", "V03"]
+        sample_mono["holdout_validation"]["max_error_px"] = 0.35
+        adapted = export_distortion_result_v1(sample_mono, evidence=evidence)
+        Draft202012Validator(schema, format_checker=FormatChecker()).validate(adapted)
+        self.assertEqual(adapted["status"], "fitted")
+        self.assertEqual(adapted["validation"]["heldout_max_native_px"], 0.35)
+        evidence["provenance"]["source_images"].pop()
+        with self.assertRaises(ValidationError):
+            export_distortion_result_v1(sample_mono, evidence=evidence)
 
 
 if __name__ == "__main__":

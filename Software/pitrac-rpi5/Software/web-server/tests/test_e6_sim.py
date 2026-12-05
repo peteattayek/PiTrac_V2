@@ -315,8 +315,9 @@ async def test_write_failure_raises_and_sets_error():
     sim._writer = MagicMock()
     sim._writer.drain = broken_drain
     sim.armed = True
-    with pytest.raises(ConnectionResetError):
-        await sim.send_shot(ShotData(speed=100.0))
+    from sim_interface import SEND_UNCERTAIN
+    outcome = await sim.send_shot(ShotData(speed=100.0))
+    assert outcome.status == SEND_UNCERTAIN
 
     assert sim.status == "error"
     assert sim.armed is False

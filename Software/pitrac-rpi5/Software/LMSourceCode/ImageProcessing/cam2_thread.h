@@ -47,6 +47,7 @@ private:
 
     std::thread thread_;
     std::mutex mutex_;
+    std::mutex pipeline_lifetime_mutex_;  // serialize init/teardown with stop/cancel
     std::condition_variable cv_;
     bool armed_ = false;
     std::atomic<bool> running_{false};

@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import signal
 import subprocess
 from datetime import datetime
@@ -16,6 +17,18 @@ ENVIRONMENT_FILE = "/etc/pitrac/environment"
 STATUS_FILE = "/etc/pitrac/update-status.json"
 MAX_LOG_LINES = 500
 BUILD_TIMEOUT_SECONDS = 600  # 10 minutes
+_SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+
+
+def validate_branch_name(branch: str) -> Optional[str]:
+    """Validate a git branch name against option injection and ref-syntax abuse."""
+    if not isinstance(branch, str) or not branch:
+        return "Branch name must be a non-empty string"
+    if branch.startswith("-") or not _SAFE_BRANCH_RE.match(branch):
+        return f"Invalid branch name: {branch!r}"
+    if ".." in branch or "//" in branch or "@{" in branch or branch.endswith(("/", ".", ".lock")):
+        return f"Invalid branch name: {branch!r}"
+    return None
 
 
 class UpdateManager:
@@ -176,6 +189,11 @@ class UpdateManager:
         if not self.is_configured:
             return {"status": "error", "message": "Update system not configured. Run 'sudo ./build.sh dev' first."}
 
+        if branch is not None:
+            err = validate_branch_name(branch)
+            if err:
+                return {"status": "error", "message": err}
+
         if self._update_lock.locked():
             return {"status": "error", "message": "An update or check is already in progress."}
 
@@ -190,13 +208,20 @@ class UpdateManager:
                 current_branch = branch_result.stdout.strip() if branch_result.returncode == 0 else "unknown"
                 is_detached = current_branch == "HEAD"
 
-                fetch = await self._run_git("fetch", remote, timeout=60)
+                fetch = await self._run_git("fetch", "--", remote, timeout=60)
                 if fetch.returncode != 0:
                     self._update_status = "idle"
                     return {"status": "error", "message": f"git fetch failed: {fetch.stderr.strip()}"}
 
-                tracking = f"{remote}/{branch or current_branch}"
-                count_result = await self._run_git("rev-list", "--count", f"HEAD..{tracking}")
+                target_branch = branch or current_branch
+                if target_branch != "HEAD":
+                    err_t = validate_branch_name(target_branch)
+                    if err_t:
+                        self._update_status = "idle"
+                        return {"status": "error", "message": err_t}
+
+                tracking = f"{remote}/{target_branch}"
+                count_result = await self._run_git("rev-list", "--count", f"HEAD..{tracking}", "--")
                 if count_result.returncode != 0:
                     self._update_status = "idle"
                     return {"status": "error", "message": f"Failed to compare branches: {count_result.stderr.strip()}"}
@@ -207,7 +232,7 @@ class UpdateManager:
                 if commit_count > 0:
                     log_result = await self._run_git(
                         "log", "--oneline", f"--format=%H%x00%s%x00%an%x00%ar",
-                        f"HEAD..{tracking}"
+                        f"HEAD..{tracking}", "--"
                     )
                     if log_result.returncode == 0:
                         for line in log_result.stdout.strip().splitlines():
@@ -261,6 +286,11 @@ class UpdateManager:
         if not self.is_configured:
             return {"status": "error", "message": "Update system not configured. Run 'sudo ./build.sh dev' first."}
 
+        if branch is not None:
+            err = validate_branch_name(branch)
+            if err:
+                return {"status": "error", "message": err}
+
         if self._update_lock.locked():
             return {"status": "error", "message": "An update is already in progress."}
 
@@ -284,13 +314,41 @@ class UpdateManager:
         async with self._update_lock:
             self._update_status = "updating"
             try:
-                # Switch branch if requested
+                # Switch branch if requested (strictly allowlisted against remote/local refs)
                 if branch:
+                    err = validate_branch_name(branch)
+                    if err:
+                        await self._log_line(f"[ERROR] {err}")
+                        self._fail(err)
+                        return
+                    fetch = await self._run_git("fetch", "--prune", "--", "origin", timeout=60)
+                    if fetch.returncode != 0:
+                        error = f"git fetch failed: {fetch.stderr.strip()}"
+                        await self._log_line(f"[ERROR] {error}")
+                        self._fail(error)
+                        return
+                    refs = await self._run_git(
+                        "for-each-ref",
+                        "--format=%(refname:short)",
+                        "refs/remotes/origin/",
+                    )
+                    allowed_branches = set()
+                    if refs.returncode == 0:
+                        for line in refs.stdout.strip().splitlines():
+                            ref = line.strip()
+                            if ref.startswith("origin/") and ref != "origin/HEAD":
+                                allowed_branches.add(ref[len("origin/"):])
+                    if branch not in allowed_branches:
+                        error = f"Branch '{branch}' is not in the origin remote allowlist"
+                        await self._log_line(f"[ERROR] {error}")
+                        self._fail(error)
+                        return
+
                     current = await self._run_git("rev-parse", "--abbrev-ref", "HEAD")
                     current_branch = current.stdout.strip() if current.returncode == 0 else None
                     if current_branch != branch:
                         await self._log_line(f"[UPDATE] Switching to branch: {branch}")
-                        checkout = await self._run_git("checkout", branch, timeout=30)
+                        checkout = await self._run_git("checkout", branch, "--", timeout=30)
                         if checkout.returncode != 0:
                             error = f"git checkout failed: {checkout.stderr.strip()}"
                             await self._log_line(f"[ERROR] {error}")

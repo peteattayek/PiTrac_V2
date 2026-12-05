@@ -13,6 +13,7 @@
 #include "v2_spin_estimator.hpp"
 #include "v4_ball_refiner.hpp"
 #include "v4_board_client.hpp"
+#include "v4_bounds_checks.hpp"
 #include "v4_hardware_profile.hpp"
 #include "v4_rig_loader.hpp"
 #include "v4_shot_session.hpp"
@@ -155,6 +156,10 @@ class FakeBoardClient final : public IBoardControlClient {
 public:
     uint32_t next_gen = 1;
     int64_t arm_ack_ns = 1000000000LL;
+    uint32_t ticket_session = 0x5EED0001u;
+    std::function<void()> on_status;
+    bool lease_lost = false;
+    bool IsLeaseLost() const override { return lease_lost; }
     bool mcu_armed = false;
     bool cameras_ready = false;
     bool detected_dry_pass_arm = true;
@@ -203,6 +208,8 @@ public:
         return true;
     }
     bool PollFreshStatus(BoardStatusSnapshot& status_out) override {
+        if (on_status) on_status();
+        status_out.ticket_session = ticket_session;
         status_out.reachable = true;
         status_out.stale = false;
         status_out.fault_code = fault_code;
@@ -900,6 +907,7 @@ void TestSessionControllerDryLiveAndRecoveryLoop() {
 
     // 1) LIVE controller with P6 ready ball gate: fail-closed when not attested, then live shot + CAM_TIMEOUT recovery!
     FakeBoardClient board;
+    board.ticket_session = 77;
     board.live_attested = false;
     int64_t fake_now_ms = 1000;
     uint32_t next_seq = 50;
@@ -957,25 +965,33 @@ void TestSessionControllerDryLiveAndRecoveryLoop() {
     CHECK(ctrl.State() == SessionState::kWaitingForReadyBall, "Must begin in WAITING_FOR_BALL");
 
     // Preview step 1: wrong side on both cameras -> stays WAITING
-    v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq++, 2000000LL));
+    v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq++, fake_now_ms * 1000000LL));
     auto r1 = ctrl.StepOnce();
     CHECK(!r1.ready_ball_seen && ctrl.State() == SessionState::kWaitingForReadyBall, "Wrong-side ball must not ready");
 
     // Preview steps 2 & 3: 2 consecutive tee-side hits -> transitions to ARMED
     wrong_side_phase = false;
-    v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq++, 3000000LL));
+    v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq++, fake_now_ms * 1000000LL));
     auto r2 = ctrl.StepOnce();
     CHECK(r2.ready_ball_seen && ctrl.State() == SessionState::kWaitingForReadyBall, "Need 2 consecutive ready hits");
-    v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq++, 4000000LL));
+    v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq++, fake_now_ms * 1000000LL));
     auto r3 = ctrl.StepOnce();
     CHECK(r3.ready_ball_seen && ctrl.State() == SessionState::kArmed, "2nd hit must transition to ARMED");
 
-    // Live arm MUST be blocked while live_attested == false
+    // Live arm MUST be blocked while live_attested == false AND expire ready-ball observation!
     auto r_blk = ctrl.StepOnce();
     CHECK(!r_blk.armed_this_step && board.arm_calls == 0, "Unattested live mode must NOT arm MCU");
+    CHECK(ctrl.State() == SessionState::kWaitingForReadyBall,
+          "Blocked/failed arm MUST expire ready-ball observation back to WAITING_FOR_BALL");
 
-    // Attest live -> arm, join, compute stereo 50 m/s, publish_eligible=true, return to WAITING_FOR_BALL
+    // Re-confirm ready ball after blocked arm, attest live -> arm, join, compute stereo 50 m/s!
     board.live_attested = true;
+    v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq++, fake_now_ms * 1000000LL));
+    (void)ctrl.StepOnce();
+    v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq++, fake_now_ms * 1000000LL));
+    (void)ctrl.StepOnce();
+    CHECK(ctrl.State() == SessionState::kArmed, "Re-confirmed ready ball must transition to ARMED");
+
     auto r_live = ctrl.StepOnce();
     CHECK(r_live.armed_this_step && r_live.shot_processed && r_live.shot_published, "Attested live shot must succeed");
     CHECK(published.size() == 1 && published[0].publish_eligible, "Live stereo shot must be publish_eligible");
@@ -983,9 +999,9 @@ void TestSessionControllerDryLiveAndRecoveryLoop() {
     CHECK(ctrl.State() == SessionState::kWaitingForReadyBall, "Must return to WAITING_FOR_BALL for next shot");
 
     // Next cycle: trigger CAM_TIMEOUT -> ZERO hit published, automatic full recovery, next shot succeeds!
-    v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq++, 5000000LL));
+    v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq++, fake_now_ms * 1000000LL));
     (void)ctrl.StepOnce();
-    v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq++, 6000000LL));
+    v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(next_seq++, fake_now_ms * 1000000LL));
     (void)ctrl.StepOnce();
     CHECK(ctrl.State() == SessionState::kArmed, "Re-entered ARMED for shot 2");
 
@@ -1013,7 +1029,7 @@ void TestSessionControllerDryLiveAndRecoveryLoop() {
         }
         bool DisarmAndVerifyIdle(std::string&) override { armed = false; return true; }
         bool PollFreshStatus(BoardStatusSnapshot& st) override {
-            st.reachable = true; st.stale = false; st.fault_code = 0; st.mcu_armed = armed; st.transport_epoch = 1;
+            st.reachable = true; st.stale = false; st.fault_code = 0; st.mcu_armed = armed; st.transport_epoch = 1; st.ticket_session = 99;
             return true;
         }
         bool FetchRetainedReport(std::optional<BoardShotReport>& out, std::string&) override {
@@ -1033,9 +1049,9 @@ void TestSessionControllerDryLiveAndRecoveryLoop() {
     uint32_t rgen = 0;
     CHECK(reg_joiner.ArmNextGeneration(false, rgen, err), "Arm with pre-existing retained report must succeed");
     auto rb = reg_joiner.WaitAndJoinGeneration();
-    CHECK(rb.outcome == JoinOutcome::kTimeoutMissingInputs &&
-          rb.reason.find("no shot activity") != std::string::npos,
-          "Pre-existing retained report must be ignored until idle wait expires, got: " + rb.reason);
+    CHECK(rb.outcome == JoinOutcome::kIdleWaitSliceExpired &&
+          reg_joiner.IsArmed() && !reg_joiner.IsRecoveryRequired(),
+          "Pre-existing retained report must be ignored until idle wait slice expires (staying cleanly armed), got: " + rb.reason);
     CHECK(reg_board.polls >= 4, "Must have polled retained report repeatedly without false duplicate abort");
 
     backend.Close();
@@ -1144,6 +1160,7 @@ void TestBoardV4RigAndSessionConfigLoader() {
             "stereo": {
               "status": "validated",
               "holdout_rms_px": 0.31,
+              "world_3d_rms_mm": 0.85,
               "R_10": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
               "t_10": [-0.24, 0.0, 0.0],
               "R_world_from_cam0": [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
@@ -1390,6 +1407,1061 @@ void TestSlaveRaw12DigitalGainUnpackAndLambertianRefiner() {
     CHECK_NEAR(lref.detection.radius_px, lr, 0.45, "Lambertian refined radius error too large");
 }
 
+// ---------------------------------------------------------------------------
+// 14. Wave 3 (W3-2): Stereo Permutation Invariance, Ambiguity Rejection & Monocular Order
+// ---------------------------------------------------------------------------
+void TestWave3StereoPermutationInvarianceAndAmbiguityRejection() {
+    StereoRigCalibration rig{};
+    rig.cam0.fx = rig.cam0.fy = 2380.0;
+    rig.cam0.cx = 800.0; rig.cam0.cy = 700.0;
+    rig.cam0.dist = {-0.08, 0.02, 0.0, 0.0, 0.0};
+    rig.cam0.validated = true;
+    rig.cam1 = rig.cam0;
+    rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+    rig.t_world_cam0 = {0.0, -0.70, 0.20};
+    rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+    rig.t_10 = {-0.18, 0.0, 0.0};
+    rig.world_registered = true;
+    const Mat3d R_cam0_from_world = MatTranspose(rig.R_world_from_cam0);
+
+    // 14a. Non-degenerate stereo shot (VLA=14 deg): MUST produce identical speed/VLA/HLA
+    //      under arbitrary permutations of CAM0 and CAM1 detection lists!
+    const std::vector<double> t_us = {0.0, 1500.0, 4200.0, 6200.0};
+    const double spd = 55.0;
+    const double vla = 14.0 * kPi / 180.0;
+    const double hla = 3.0 * kPi / 180.0;
+    const Vec3d v0 = {spd * std::cos(vla) * std::cos(hla), spd * std::cos(vla) * std::sin(hla), spd * std::sin(vla)};
+    const Vec3d p0 = {-0.05, 0.0, 0.05};
+
+    BoardShotReport rep = MakeCleanReport(0xBEEF0001u, 11, StrobeMode::kLive, TriggerKind::kDetected);
+    for (size_t k = 0; k < t_us.size(); ++k) {
+        rep.scheduled_pulses.push_back(ScheduledPulse{static_cast<uint8_t>(k), t_us[k] - 10.0, 20.0, true});
+    }
+    JoinedShotBundle bundle{};
+    bundle.outcome = JoinOutcome::kJoinedClean;
+    bundle.generation = 1;
+    bundle.event_key = rep.BuildEventKey();
+    bundle.trigger_kind = TriggerKind::kDetected;
+    bundle.strobe_mode = StrobeMode::kLive;
+    bundle.publish_eligible = true;
+    bundle.report = rep;
+
+    std::vector<BallDetection2D> det0, det1;
+    for (double tu : t_us) {
+        const double t = tu * 1e-6;
+        const Vec3d pw = {p0[0] + v0[0] * t, p0[1] + v0[1] * t, p0[2] + v0[2] * t - 0.5 * 9.80665 * t * t};
+        const Vec3d pc0 = MatMulVec(R_cam0_from_world, {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+        const Vec3d pc1 = {pc0[0] + rig.t_10[0], pc0[1] + rig.t_10[1], pc0[2] + rig.t_10[2]};
+        const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+        const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+        det0.push_back(BallDetection2D{uv0[0], uv0[1], 55.0, 0.95f, false, false, 1.0, 0.5});
+        det1.push_back(BallDetection2D{uv1[0], uv1[1], 55.0, 0.95f, false, false, 1.0, 0.5});
+    }
+
+    auto ref_shot = ProcessJoinedShotBundle(bundle, rig, det0, det1);
+    CHECK(ref_shot.admissible && ref_shot.validity.speed, "Reference stereo shot must succeed");
+
+    // Reverse CAM1 and shuffle CAM0 -> exact same speed, VLA, HLA!
+    std::vector<BallDetection2D> det0_perm = {det0[2], det0[0], det0[3], det0[1]};
+    std::vector<BallDetection2D> det1_rev(det1.rbegin(), det1.rend());
+    auto perm_shot = ProcessJoinedShotBundle(bundle, rig, det0_perm, det1_rev);
+    CHECK(perm_shot.admissible && perm_shot.validity.speed, "Permuted stereo shot must succeed");
+    CHECK_NEAR(*perm_shot.speed_mps, *ref_shot.speed_mps, 1e-6, "Stereo speed must be permutation-invariant");
+    CHECK_NEAR(*perm_shot.vla_deg, *ref_shot.vla_deg, 1e-6, "Stereo VLA must be permutation-invariant");
+    CHECK_NEAR(*perm_shot.hla_deg, *ref_shot.hla_deg, 1e-6, "Stereo HLA must be permutation-invariant");
+
+    auto clutter = ProcessJoinedShotBundle(bundle, rig, std::vector<BallDetection2D>(33), std::vector<BallDetection2D>(33));
+    CHECK(!clutter.admissible && !clutter.publish_eligible && clutter.reason.find("Too many") != std::string::npos,
+          "Clutter must be withheld before quadratic stereo allocation");
+
+    // 14b. Ambiguous epipolar-aligned 8.00 m/s level putt (VLA = 0 deg, horizontal baseline):
+    //      Both original order AND reversed CAM1 MUST reject as ambiguous (NEVER flip 8.00 -> 66.12 m/s!).
+    const std::vector<double> putt_t_us = {0.0, 6000.0};
+    BoardShotReport putt_rep = MakeCleanReport(0xBEEF0001u, 12, StrobeMode::kLive, TriggerKind::kDetected);
+    for (size_t k = 0; k < putt_t_us.size(); ++k) {
+        putt_rep.scheduled_pulses.push_back(ScheduledPulse{static_cast<uint8_t>(k), putt_t_us[k] - 10.0, 20.0, true});
+    }
+    JoinedShotBundle putt_bundle = bundle;
+    putt_bundle.event_key = putt_rep.BuildEventKey();
+    putt_bundle.report = putt_rep;
+
+    std::vector<BallDetection2D> pdet0, pdet1;
+    for (double tu : putt_t_us) {
+        const double t = tu * 1e-6;
+        // Pure horizontal motion along +X (constant Z, zero vertical separation -> identical epipolar line!)
+        const Vec3d pw = {-0.02 + 8.00 * t, 0.0, 0.05};
+        const Vec3d pc0 = MatMulVec(R_cam0_from_world, {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+        const Vec3d pc1 = {pc0[0] + rig.t_10[0], pc0[1] + rig.t_10[1], pc0[2] + rig.t_10[2]};
+        const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+        const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+        pdet0.push_back(BallDetection2D{uv0[0], uv0[1], 55.0, 0.95f, false, false, 1.0, 0.5});
+        pdet1.push_back(BallDetection2D{uv1[0], uv1[1], 55.0, 0.95f, false, false, 1.0, 0.5});
+    }
+    std::vector<BallDetection2D> pdet1_rev(pdet1.rbegin(), pdet1.rend());
+    auto putt_fwd = ProcessJoinedShotBundle(putt_bundle, rig, pdet0, pdet1);
+    auto putt_rev = ProcessJoinedShotBundle(putt_bundle, rig, pdet0, pdet1_rev);
+    CHECK(!putt_fwd.admissible && !putt_fwd.publish_eligible,
+          "Ambiguous epipolar-aligned 8.00 m/s putt (fwd) must be rejected/withheld");
+    CHECK(!putt_rev.admissible && !putt_rev.publish_eligible,
+          "Ambiguous epipolar-aligned 8.00 m/s putt (reversed CAM1) must be rejected/withheld (never 66.12 m/s!)");
+
+    // 14c. Monocular fallback: confidence-sorted (shuffled) NMS detections MUST still recover
+    //      exact speed/VLA via spatial ordering + physical pulse matching, and zero CAM0 origin MUST reject!
+    StereoRigCalibration uncal = rig;
+    uncal.cam1.validated = false;
+    uncal.world_registered = false;
+    // Construct a 4-pulse straight shot (HLA = 0) and shuffle det0 as NMS confidence-sorted output!
+    std::vector<BallDetection2D> mono_det0;
+    const Vec3d v_mono = {45.0 * std::cos(12.0 * kPi / 180.0), 0.0, 45.0 * std::sin(12.0 * kPi / 180.0)};
+    for (double tu : t_us) {
+        const double t = tu * 1e-6;
+        const Vec3d pw = {-0.05 + v_mono[0] * t, 0.0, 0.05 + v_mono[2] * t - 0.5 * 9.80665 * t * t};
+        const Vec3d pc0 = MatMulVec(R_cam0_from_world, {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+        const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+        mono_det0.push_back(BallDetection2D{uv0[0], uv0[1], 55.0, 0.90f, false, false, 1.0, 0.5});
+    }
+    // Simulate confidence-sorted NMS returning [pulse 3, pulse 1, pulse 0, pulse 2]
+    std::vector<BallDetection2D> mono_shuffled = {mono_det0[3], mono_det0[1], mono_det0[0], mono_det0[2]};
+    auto mono_res = ProcessJoinedShotBundle(bundle, uncal, mono_shuffled, {});
+    CHECK(mono_res.admissible && mono_res.reconstruction_mode == ReconstructionMode::kMonoEstimate,
+          "Shuffled monocular detections must solve cleanly via spatial ordering + pulse matching");
+    CHECK(!mono_res.publish_eligible && !mono_res.validity.hla, "Monocular must withhold HLA and publish_eligible");
+    CHECK_NEAR(*mono_res.speed_mps, 45.0, 0.15, "Shuffled monocular speed mismatch");
+    CHECK_NEAR(*mono_res.vla_deg, 12.0, 0.15, "Shuffled monocular VLA mismatch");
+
+    // Zero CAM0 world origin MUST be rejected fail-closed!
+    StereoRigCalibration zero_origin = uncal;
+    zero_origin.t_world_cam0 = {0.0, 0.0, 0.0};
+    auto zero_res = ProcessJoinedShotBundle(bundle, zero_origin, mono_det0, {});
+    CHECK(!zero_res.admissible, "Monocular fallback with zero CAM0 origin MUST be rejected");
+    auto direct_zero = ReconstructMonocularStage1(
+        rig.cam0, rig.R_world_from_cam0, {0.0, 0.0, 0.0},
+        {{800.0, 700.0}, {850.0, 690.0}}, {0.0, 1500.0}, 0.65);
+    CHECK(!direct_zero.valid, "ReconstructMonocularStage1 MUST reject zero CAM0 origin");
+}
+
+// ---------------------------------------------------------------------------
+// 15. Wave 3 (W3-2): Left-Handed HLA & Full Spin View-Compensation Sign Path
+// ---------------------------------------------------------------------------
+void TestWave3LeftHandedHlaAndSpinViewCompensation() {
+    // 15a. Left-handed HLA: straight LH (-50, 0, 0) with flight_dir=(-1,0,0) -> 0.0 deg (NOT +/-180 deg!)
+    std::vector<ScheduledPulse> lut = {
+        {0, 0.0, 10.0, true},
+        {1, 1200.0, 10.0, true},
+        {3, 3700.0, 10.0, true},
+        {4, 5900.0, 10.0, true},
+    };
+    const double g = 9.80665;
+    PulseMatchConfig lh_cfg{};
+    lh_cfg.flight_dir_horiz_world = {-1.0, 0.0, 0.0};
+
+    std::vector<Vec3d> lh_straight_obs;
+    for (const auto& p : lut) {
+        const double t = p.NominalMidpointUs() * 1e-6;
+        lh_straight_obs.push_back({0.10 - 50.0 * t, 0.0, 0.05 + 10.0 * t - 0.5 * g * t * t});
+    }
+    auto pm_lh = MatchPulsesPhysical3D(lh_straight_obs, lut, lh_cfg);
+    CHECK(pm_lh.kinematics_valid, "LH straight pulse match must succeed");
+    CHECK_NEAR(pm_lh.hla_deg, 0.0, 1e-6, "Straight LH (-50, 0, 0) HLA must be 0 deg, NOT +/-180 deg");
+    CHECK_NEAR(pm_lh.speed_mps, std::hypot(50.0, 10.0), 1e-3, "LH speed mismatch");
+
+    // Angled LH shot: +3 deg in target frame (lat = up x (-1,0,0) = (0,-1,0))
+    const double lh_ang = 3.0 * kPi / 180.0;
+    std::vector<Vec3d> lh_angled_obs;
+    for (const auto& p : lut) {
+        const double t = p.NominalMidpointUs() * 1e-6;
+        lh_angled_obs.push_back({
+            0.10 - 50.0 * std::cos(lh_ang) * t,
+            -50.0 * std::sin(lh_ang) * t,
+            0.05 + 8.0 * t - 0.5 * g * t * t,
+        });
+    }
+    auto pm_lh_ang = MatchPulsesPhysical3D(lh_angled_obs, lut, lh_cfg);
+    CHECK(pm_lh_ang.kinematics_valid, "LH angled pulse match must succeed");
+    CHECK_NEAR(pm_lh_ang.hla_deg, 3.0, 1e-3, "LH angled HLA mismatch");
+
+    // 15b. Translating non-spinning textured sphere through FULL view-compensation composition path:
+    //      view1 = Euler(v1), view2 = Euler(v2), R_mid = view2 * R_refined * view1^T -> EstimateSameCameraSpin!
+    auto build_local_spin_basis = [](const Vec3d& pos_cam) -> Mat3d {
+        const Vec3d z = VecNormalize(pos_cam);
+        Vec3d ref_x = {1.0, 0.0, 0.0};
+        if (std::abs(VecDot(ref_x, z)) > 0.99) ref_x = {0.0, 1.0, 0.0};
+        const double d = VecDot(ref_x, z);
+        const Vec3d x = VecNormalize({ref_x[0] - d * z[0], ref_x[1] - d * z[1], ref_x[2] - d * z[2]});
+        const Vec3d y = VecCross(z, x);
+        const Mat3d B_opt = {{{x[0], y[0], z[0]}, {x[1], y[1], z[1]}, {x[2], y[2], z[2]}}};
+        return MatMul(B_opt, SpinSurfaceToOpticalBasis());
+    };
+
+    // Synthesize a rich dimple/logo texture function on the 3D sphere in world/camera space.
+    auto sphere_texture = [](const Vec3d& q) -> double {
+        return 0.5 * std::sin(7.0 * q[0] + 2.3 * q[1])
+             + 0.3 * std::cos(9.0 * q[1] - 5.1 * q[2])
+             + 0.2 * std::sin(11.0 * q[2] + 3.7 * q[0]);
+    };
+
+    const Mat3d R_wc = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+    // Large horizontal + off-axis diagonal translation (~34 deg viewing angle change!)
+    const Vec3d pos1 = {-0.20, -0.06, 0.65};
+    const Vec3d pos2 = {+0.25, -0.15, 0.72};
+    const double dt = 0.0020;
+
+    // Verify horizontal offset sign: ball2 is to the RIGHT (+x_opt) of midpoint -> x_deg < 0!
+    const auto [v1_deg, v2_deg] = ComputeContinuousMidpointViewOffsetsDeg(pos1, pos2);
+    CHECK(v1_deg[0] > 5.0 && v2_deg[0] < -5.0,
+          "Horizontal view-compensation sign must have v1.x > 0 (left) and v2.x < 0 (right)");
+
+    // Non-spinning sphere: R_phys_cam = I -> apparent crop-to-crop rotation R_refined = R_cam_from_S2^T * R_cam_from_S1
+    const Mat3d R_cam_from_S1 = build_local_spin_basis(pos1);
+    const Mat3d R_cam_from_S2 = build_local_spin_basis(pos2);
+    const Mat3d R_refined_zero = MatMul(MatTranspose(R_cam_from_S2), R_cam_from_S1);
+
+    // Verify actual textured-sphere surface correlation == 1.0 under R_refined_zero (matches spin_surface::MatchScore)
+    double sum_a = 0, sum_b = 0, sum_aa = 0, sum_bb = 0, sum_ab = 0;
+    int n_pts = 0;
+    for (int ir = -6; ir <= 6; ++ir) {
+        for (int ic = -6; ic <= 6; ++ic) {
+            const double sx = ir * 0.12;
+            const double sy = ic * 0.12;
+            const double rr = sx * sx + sy * sy;
+            if (rr > 0.72) continue;
+            const Vec3d p_s2 = {sx, sy, std::sqrt(1.0 - rr)};
+            const Vec3d p_s1 = MatMulVec(MatTranspose(R_refined_zero), p_s2);
+            if (p_s1[2] <= 0.4) continue;
+            const Vec3d q_cam_2 = MatMulVec(R_cam_from_S2, p_s2);
+            const Vec3d q_cam_1 = MatMulVec(R_cam_from_S1, p_s1);
+            const double va = sphere_texture(q_cam_1);
+            const double vb = sphere_texture(q_cam_2);
+            sum_a += va; sum_b += vb; sum_aa += va * va; sum_bb += vb * vb; sum_ab += va * vb;
+            ++n_pts;
+        }
+    }
+    const double ma = sum_a / n_pts, mb = sum_b / n_pts;
+    const double corr = (sum_ab - n_pts * ma * mb) /
+                        (std::sqrt((sum_aa - n_pts * ma * ma) * (sum_bb - n_pts * mb * mb)) + 1e-12);
+    CHECK(corr > 0.999999, "Textured sphere surface correlation under R_refined must be ~1.0");
+
+    // Full SpinPredictor::PredictContinuous composition: R_mid = view2 * R_refined * view1^T
+    const Mat3d R_mid_zero = ComposeSpinAtMidpoint(R_refined_zero, v1_deg, v2_deg);
+
+    SameCameraSpinInput sp_zero{};
+    sp_zero.role_1 = CameraRole::kCam0;
+    sp_zero.role_2 = CameraRole::kCam0;
+    sp_zero.R_world_from_camera = R_wc;
+    sp_zero.ball_pos_cam_1_m = pos1;
+    sp_zero.ball_pos_cam_2_m = pos2;
+    sp_zero.dt_sec = dt;
+    sp_zero.R_mid = R_mid_zero;
+    sp_zero.flight_dir_horiz_world = {1.0, 0.0, 0.0};
+    sp_zero.quality = {0.99f, 0.85, 0.0, false, 1.0};
+
+    auto est_zero = EstimateSameCameraSpin(sp_zero);
+    CHECK(est_zero.valid, "Translating non-spinning sphere must yield valid spin estimate");
+    CHECK_NEAR(est_zero.total_spin_rpm, 0.0, 1e-3, "Translating non-spinning sphere must report 0 RPM!");
+
+    // Also verify translating + spinning sphere (3500 RPM backspin, 800 RPM sidespin) through full composition!
+    const double rpm_to_rad = (2.0 * kPi) / 60.0;
+    // right = (1,0,0) x (0,0,1) = (0,-1,0); omega = back*right - side*up = (0, -3500, -800)*rpm_to_rad
+    const Vec3d theta_world = {0.0, -3500.0 * rpm_to_rad * dt, -800.0 * rpm_to_rad * dt};
+    const Mat3d R_phys_world = RodriguesExp(theta_world);
+    const Mat3d R_phys_cam = MatMul(MatMul(MatTranspose(R_wc), R_phys_world), R_wc);
+    const Mat3d R_refined_spin = MatMul(MatMul(MatTranspose(R_cam_from_S2), R_phys_cam), R_cam_from_S1);
+    const Mat3d R_mid_spin = ComposeSpinAtMidpoint(R_refined_spin, v1_deg, v2_deg);
+
+    SameCameraSpinInput sp_spin = sp_zero;
+    sp_spin.R_mid = R_mid_spin;
+    auto est_spin = EstimateSameCameraSpin(sp_spin);
+    CHECK(est_spin.valid, "Translating + spinning sphere must succeed");
+    CHECK_NEAR(est_spin.back_spin_rpm, 3500.0, 1e-2, "Composed backspin mismatch");
+    CHECK_NEAR(est_spin.side_spin_rpm, 800.0, 1e-2, "Composed sidespin mismatch");
+    CHECK_NEAR(est_spin.rifle_spin_rpm, 0.0, 1e-2, "Composed riflespin mismatch");
+}
+
+// ---------------------------------------------------------------------------
+// 16. Wave 3 (W3-2): > 6 px Blur Rejection (11.2 px) & Missing Crossing = Unknown Blur
+// ---------------------------------------------------------------------------
+void TestWave3BlurWindowRejectionAndUnknownBlur() {
+    auto make_blurred_ball_frame = [](double true_cx, double true_cy, double true_r, double width_10_90_px) {
+        RawFrame f{};
+        f.valid = true;
+        f.width = 1600;
+        f.height = 1400;
+        f.bytes_per_line = 1600;
+        f.bytes_used = 1600u * 1400u;
+        f.data.assign(f.bytes_used, 14u);
+        // Gaussian erf edge: 10%->90% width = 2.5631 * sigma
+        const double sigma = width_10_90_px / 2.563103;
+        const int pad = static_cast<int>(std::ceil(true_r + 3.5 * sigma + 10.0));
+        const int y0 = std::max(0, static_cast<int>(true_cy) - pad);
+        const int y1 = std::min(1399, static_cast<int>(true_cy) + pad);
+        const int x0 = std::max(0, static_cast<int>(true_cx) - pad);
+        const int x1 = std::min(1599, static_cast<int>(true_cx) + pad);
+        for (int y = y0; y <= y1; ++y) {
+            uint8_t* row = f.data.data() + static_cast<size_t>(y) * f.bytes_per_line;
+            for (int x = x0; x <= x1; ++x) {
+                const double d = std::hypot(static_cast<double>(x) - true_cx, static_cast<double>(y) - true_cy);
+                const double alpha = 0.5 * std::erfc((d - true_r) / (std::sqrt(2.0) * sigma));
+                const double val = 14.0 + alpha * (190.0 - 14.0);
+                row[x] = static_cast<uint8_t>(std::clamp(std::llround(val), 0LL, 255LL));
+            }
+        }
+        return f;
+    };
+
+    // 16a. 11.2 px blurred ball MUST measure blur_px > 6.0 and be REJECTED by EstimateSameCameraSpin!
+    RawFrame f_blur = make_blurred_ball_frame(800.0, 700.0, 52.0, 11.2);
+    BallDetection2D init_b{800.5, 699.5, 52.0, 0.95f, false, false, 0.5, 0.0};
+    RefinedBallCircle ref_blur = RefineBallCircleSubpixel(f_blur, init_b);
+    CHECK(ref_blur.refined, "11.2 px blurred ball should still locate circle");
+    CHECK(std::isfinite(ref_blur.detection.blur_px) && ref_blur.detection.blur_px > 8.5,
+          "11.2 px blurred ball must measure > 8.5 px blur (got " + std::to_string(ref_blur.detection.blur_px) + ")");
+
+    SameCameraSpinInput spin_in{};
+    spin_in.role_1 = CameraRole::kCam0;
+    spin_in.role_2 = CameraRole::kCam0;
+    spin_in.dt_sec = 0.002;
+    spin_in.quality = {0.95f, 0.85, 0.0, false, ref_blur.detection.blur_px};
+    auto est_blur = EstimateSameCameraSpin(spin_in);
+    CHECK(!est_blur.valid, "11.2 px blurred detection MUST be rejected by EstimateSameCameraSpin");
+
+    // 16b. Missing crossing (unrefined / flat low-contrast / extreme blur) MUST report NaN (unknown blur),
+    //      NOT sharp 0.0, and MUST be rejected fail-closed by EstimateSameCameraSpin!
+    RawFrame f_flat{};
+    f_flat.valid = true;
+    f_flat.width = 1600;
+    f_flat.height = 1400;
+    f_flat.bytes_per_line = 1600;
+    f_flat.bytes_used = 1600u * 1400u;
+    f_flat.data.assign(f_flat.bytes_used, 20u);
+    RefinedBallCircle ref_flat = RefineBallCircleSubpixel(f_flat, init_b);
+    CHECK(!ref_flat.refined && std::isnan(ref_flat.detection.blur_px),
+          "Unrefined/missing-crossing ball MUST report NaN (unknown) blur, never sharp 0.0");
+
+    // Extreme blur (~45 px ramp wider than search window) -> unknown blur (NaN) or > 6 px, never sharp!
+    RawFrame f_extreme = make_blurred_ball_frame(800.0, 700.0, 52.0, 45.0);
+    RefinedBallCircle ref_ext = RefineBallCircleSubpixel(f_extreme, init_b);
+    CHECK(std::isnan(ref_ext.detection.blur_px) || ref_ext.detection.blur_px > 6.0,
+          "Extreme blur beyond search window must report unknown (NaN) or > 6 px, never sharp");
+
+    spin_in.quality.blur_px = std::numeric_limits<double>::quiet_NaN();
+    auto est_nan = EstimateSameCameraSpin(spin_in);
+    CHECK(!est_nan.valid, "NaN (unknown) blur MUST fail closed in EstimateSameCameraSpin");
+}
+
+// ---------------------------------------------------------------------------
+// 17. Wave 3 (W3-1 & W3-4): ShotJoiner Baseline/Mode/Session/Deadline/Epoch/Dups,
+//     Idle Wait > 15s, HTTP Retry Same event_key, RPC Framing & V4L2/Profile Guards
+// ---------------------------------------------------------------------------
+void TestWave3ShotJoinerBaselineModeDeadlineDupsAndIdleRetry() {
+    // 17a. RPC line framing & structural JSON parsing (v4_board_client.cpp)
+    {
+        std::string rx = "{\"ok\":true,\"data\":{\"reachable\":true";
+        std::string line;
+        CHECK(ExtractBoundedRpcLine(rx, line, 1024) == RpcFrameExtractStatus::kIncomplete,
+              "Unterminated RPC frame must return kIncomplete (never accepted as complete!)");
+
+        std::string rx_over(2048, 'a');
+        CHECK(ExtractBoundedRpcLine(rx_over, line, 1024) == RpcFrameExtractStatus::kOversize,
+              "Oversize line without newline must return kOversize");
+
+        std::string rx_ok = "{\"ok\":false,\"message\":\"spoofed \\\"ok\\\":true\"}\r\nnext";
+        CHECK(ExtractBoundedRpcLine(rx_ok, line, 1024) == RpcFrameExtractStatus::kComplete,
+              "CRLF-terminated frame must return kComplete");
+        CHECK(rx_ok == "next", "Remaining bytes after newline must stay buffered");
+        BoardStatusSnapshot spoof_st{};
+        CHECK(!ParseBoardStatusResponseJson(line, spoof_st),
+              "Structural JSON parser must reject ok:false even if message contains '\"ok\":true'");
+
+        const std::string status_json =
+            R"({"ok":true,"data":{"reachable":true,"stale":false,"transport_epoch":7,"ticket_session":424242,"fault_code":0,"shot_armed":true,"gates":{"can_arm_dry":true,"can_arm_live":true,"reconcile_required":false},"capabilities":{"detected_dry_pass_arm":true,"live_strobe_attestation":true,"binary_shot_report":true,"fw_version_str":"1.65"}}})";
+        std::optional<BoardShotReport> parsed;
+        std::string perr;
+        CHECK(!ParseShotReportResponseJson(R"({"ok":true,"data":{}})", parsed, perr),
+              "Missing shot register cannot establish an empty pre-arm baseline");
+        CHECK(ParseShotReportResponseJson(R"({"ok":true,"data":{"seq":0,"end_name":"NONE"}})", parsed, perr) && !parsed,
+              "An explicit empty register is a valid baseline");
+        BoardStatusSnapshot good_st{};
+        CHECK(ParseBoardStatusResponseJson(status_json, good_st), "Valid status JSON must parse");
+        CHECK(good_st.ticket_session.has_value() && *good_st.ticket_session == 424242u,
+              "ticket_session must be extracted from status JSON");
+        CHECK(good_st.transport_epoch == 7u && good_st.fw_version_str == "1.65", "Status fields mismatch");
+    }
+
+    // 17b. ShotJoiner strict pre-arm baseline, session=0->ticket_session transition,
+    //      strobe_mode mismatch, session mismatch, deadline before commit,
+    //      epoch heartbeat before commit, extra queued frame before commit!
+    struct ControlledBoard final : public IBoardControlClient {
+        bool status_ok = true;
+        bool status_stale = false;
+        bool report_rpc_ok = true;
+        bool lease_lost = false;
+        uint32_t epoch = 1;
+        std::optional<uint32_t> ticket_session;
+        std::optional<uint32_t> post_arm_ticket_session;
+        bool mcu_armed = false;
+        int arm_calls = 0;
+        int disarm_calls = 0;
+        uint32_t next_gen = 1;
+        int64_t arm_ack_ns = 1000000000LL;
+        std::optional<BoardShotReport> retained;
+        std::function<void()> on_poll_status;
+        std::function<void()> on_arm;
+
+        bool AcquireShotSessionLease(std::string& id, std::string&) override { id = "l1"; return true; }
+        bool ReleaseShotSessionLease(const std::string&, std::string&) override { return true; }
+        bool IsLeaseLost() const override { return lease_lost; }
+        bool ArmOneShot(bool, uint32_t& g, int64_t& ts, std::string&) override {
+            ++arm_calls;
+            mcu_armed = true;
+            g = next_gen++;
+            ts = arm_ack_ns;
+            if (post_arm_ticket_session.has_value()) {
+                ticket_session = post_arm_ticket_session;
+                if (retained.has_value() && retained->mcu_session == 0) {
+                    retained->mcu_session = *ticket_session;
+                }
+            }
+            if (on_arm) on_arm();
+            return true;
+        }
+        bool DisarmAndVerifyIdle(std::string&) override { ++disarm_calls; mcu_armed = false; return true; }
+        bool PollFreshStatus(BoardStatusSnapshot& st) override {
+            if (on_poll_status) on_poll_status();
+            if (!status_ok) { st.reachable = false; st.stale = true; st.error = "rpc fail"; return false; }
+            st.reachable = true;
+            st.stale = status_stale;
+            st.fault_code = 0;
+            st.mcu_armed = mcu_armed;
+            st.transport_epoch = epoch;
+            st.ticket_session = ticket_session;
+            st.detected_dry_pass_arm = true;
+            st.live_strobe_attestation = true;
+            st.binary_shot_report = true;
+            st.can_arm_dry = true;
+            st.can_arm_live = true;
+            st.fw_version_str = "1.65";
+            return true;
+        }
+        bool FetchRetainedReport(std::optional<BoardShotReport>& out, std::string& err) override {
+            if (!report_rpc_ok) { err = "report rpc fail"; return false; }
+            out = retained;
+            return true;
+        }
+    };
+
+    auto v4l2_raw = std::make_unique<FakeV4L2Ops>();
+    auto* v4l2 = v4l2_raw.get();
+    V4L2Mira220Backend backend(std::move(v4l2_raw), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+    PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video0", "/dev/media0", "m0", "l0", "F1", true};
+    PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video8", "/dev/media1", "m1", "l1", "F1", true};
+    std::string err;
+    CHECK(backend.OpenAndCommission(c0, c1, err), err);
+    CHECK(backend.EnterSlaveTriggeredMode(err), err);
+
+    ControlledBoard board;
+    int64_t now_ms = 1000;
+    ShotJoinerConfig jcfg{};
+    jcfg.join_deadline_ms = 200;
+    jcfg.heartbeat_interval_ms = 500;
+    jcfg.max_idle_wait_ms = 100;
+    jcfg.poll_step_ms = 1;
+    ShotJoiner joiner(backend, board, jcfg, [&]() { now_ms += 25; return now_ms; });
+
+    uint32_t gen = 0;
+    // Fail pre-arm retained report RPC -> MUST fail closed!
+    board.report_rpc_ok = false;
+    CHECK(!joiner.ArmNextGeneration(false, gen, err), "ArmNextGeneration must fail closed if FetchRetainedReport fails");
+    board.report_rpc_ok = true;
+
+    // Stale status -> MUST fail closed!
+    board.status_stale = true;
+    CHECK(!joiner.ArmNextGeneration(false, gen, err), "ArmNextGeneration must fail closed on stale status");
+    board.status_stale = false;
+
+    // Stale pre-arm retained report with mcu_session=0 before first ticket, then stamped 0x5EED after arm!
+    board.retained = MakeCleanReport(0, 7, StrobeMode::kDry, TriggerKind::kDetected);
+    board.ticket_session = std::nullopt;
+    board.post_arm_ticket_session = 0x5EEDu;
+    CHECK(joiner.ArmNextGeneration(false, gen, err), "Arm with session=0 pre-arm baseline must succeed: " + err);
+    // Idle slice expires: stale (0x5EED, 7) MUST be recognized as unchanged pre-arm baseline, NOT joined!
+    auto r_idle = joiner.WaitAndJoinGeneration();
+    CHECK(r_idle.outcome == JoinOutcome::kIdleWaitSliceExpired && joiner.IsArmed() && !joiner.IsRecoveryRequired(),
+          "Stale 0->0x5EED baseline report must stay ignored and leave healthy armed shot armed");
+
+    // Now on slice 2 (WITHOUT re-arming or disarming!), a real shot (0x5EED, 8) arrives and joins cleanly!
+    CHECK(board.disarm_calls == 0 && board.arm_calls == 1, "Idle wait > slice must NOT disarm or re-arm");
+    v4l2->queues["/dev/video0"].push_back(MakeValidMeta(50, 1005000000LL));
+    v4l2->queues["/dev/video8"].push_back(MakeValidMeta(50, 1005100000LL));
+    board.retained = MakeCleanReport(0x5EEDu, 8, StrobeMode::kDry, TriggerKind::kDetected);
+    auto r_after_idle = joiner.WaitAndJoinGeneration();
+    CHECK(r_after_idle.outcome == JoinOutcome::kJoinedClean, "Shot arriving after idle wait slice must join cleanly");
+
+    // Mismatched strobe_mode (armed DRY, report says LIVE) -> MUST reject!
+    CHECK(joiner.ArmNextGeneration(false, gen, err), err);
+    v4l2->queues["/dev/video0"].push_back(MakeValidMeta(60, 1006000000LL));
+    v4l2->queues["/dev/video8"].push_back(MakeValidMeta(60, 1006100000LL));
+    board.retained = MakeCleanReport(0x5EEDu, 9, StrobeMode::kLive, TriggerKind::kDetected);
+    auto r_mode = joiner.WaitAndJoinGeneration();
+    CHECK(r_mode.outcome == JoinOutcome::kBoardFaultOrSessionReset && !r_mode.publish_eligible,
+          "Mismatched strobe_mode (armed DRY, report LIVE) MUST be rejected");
+    CHECK(joiner.RecoverAfterAmbiguity(true, err), err);
+
+    // Mismatched session (ticket_session=0x5EED, report says 0x9999) -> MUST reject!
+    CHECK(joiner.ArmNextGeneration(true, gen, err), err);
+    v4l2->queues["/dev/video0"].push_back(MakeValidMeta(70, 1007000000LL));
+    v4l2->queues["/dev/video8"].push_back(MakeValidMeta(70, 1007100000LL));
+    board.retained = MakeCleanReport(0x9999u, 10, StrobeMode::kLive, TriggerKind::kDetected);
+    auto r_sess = joiner.WaitAndJoinGeneration();
+    CHECK(r_sess.outcome == JoinOutcome::kBoardFaultOrSessionReset && !r_sess.publish_eligible,
+          "Mismatched mcu_session MUST be rejected");
+    CHECK(joiner.RecoverAfterAmbiguity(true, err), err);
+
+    // The board's ticket session is authoritative; repair the injected bad report for later scenarios.
+    board.retained->mcu_session = *board.ticket_session;
+
+    // Extra queued frame sitting in CAM0 BEFORE kJoinedClean -> MUST reject as kExtraFrameAnomaly!
+    CHECK(joiner.ArmNextGeneration(true, gen, err), err);
+    v4l2->queues["/dev/video0"].push_back(MakeValidMeta(80, 1008000000LL));
+    v4l2->queues["/dev/video0"].push_back(MakeValidMeta(81, 1008050000LL));  // extra queued frame!
+    v4l2->queues["/dev/video8"].push_back(MakeValidMeta(80, 1008100000LL));
+    board.retained = MakeCleanReport(0x5EEDu, 11, StrobeMode::kLive, TriggerKind::kDetected);
+    auto r_dup_frame = joiner.WaitAndJoinGeneration();
+    CHECK(r_dup_frame.outcome == JoinOutcome::kExtraFrameAnomaly && !r_dup_frame.publish_eligible,
+          "Extra queued frame before commit MUST reject as kExtraFrameAnomaly");
+    CHECK(joiner.RecoverAfterAmbiguity(true, err), err);
+
+    // Epoch change BEFORE kJoinedClean (faster than heartbeat_interval_ms = 500 ms) -> MUST reject!
+    CHECK(joiner.ArmNextGeneration(true, gen, err), err);
+    v4l2->queues["/dev/video0"].push_back(MakeValidMeta(90, 1009000000LL));
+    v4l2->queues["/dev/video8"].push_back(MakeValidMeta(90, 1009100000LL));
+    board.retained = MakeCleanReport(0x5EEDu, 12, StrobeMode::kLive, TriggerKind::kDetected);
+    board.epoch = 2;  // boardd restarted during the 5 ms window!
+    auto r_epoch = joiner.WaitAndJoinGeneration();
+    CHECK(r_epoch.outcome == JoinOutcome::kBoardFaultOrSessionReset && !r_epoch.publish_eligible,
+          "Pre-commit epoch change MUST be caught before kJoinedClean");
+    CHECK(joiner.RecoverAfterAmbiguity(true, err), err);
+
+    // Absolute deadline exceeded BEFORE kJoinedClean -> MUST reject even when 3rd input arrives!
+    {
+        int64_t jump_ms = 1000;
+        int tick = 0;
+        ShotJoinerConfig dcfg = jcfg;
+        dcfg.join_deadline_ms = 100;
+        ShotJoiner djoiner(backend, board, dcfg, [&]() {
+            ++tick;
+            // tick 1: start_ms=1000; tick 2: first arrival sets deadline=1100;
+            // tick 3: commit_now_ms jumps to 1500 >= 1100!
+            if (tick >= 3) jump_ms = 1500;
+            return jump_ms;
+        });
+        CHECK(djoiner.ArmNextGeneration(true, gen, err), err);
+        v4l2->queues["/dev/video0"].push_back(MakeValidMeta(100, 1010000000LL));
+        v4l2->queues["/dev/video8"].push_back(MakeValidMeta(100, 1010100000LL));
+        board.retained = MakeCleanReport(0x5EEDu, 13, StrobeMode::kLive, TriggerKind::kDetected);
+        auto r_dl = djoiner.WaitAndJoinGeneration();
+        CHECK(r_dl.outcome == JoinOutcome::kTimeoutMissingInputs && !r_dl.publish_eligible,
+              "Expired absolute deadline before commit MUST reject kJoinedClean");
+        CHECK(djoiner.RecoverAfterAmbiguity(false, err), err);
+    }
+
+    // Slow commit heartbeat: all inputs arrived on time, but the final RPC did not.
+    {
+        int64_t commit_ms = 1000;
+        ShotJoiner delayed(backend, board, jcfg, [&]() { return commit_ms; });
+        CHECK(delayed.ArmNextGeneration(true, gen, err), err);
+        v4l2->queues["/dev/video0"].push_back(MakeValidMeta(101, 1011000000LL));
+        v4l2->queues["/dev/video8"].push_back(MakeValidMeta(101, 1011100000LL));
+        board.retained = MakeCleanReport(0x5EEDu, 14, StrobeMode::kLive);
+        board.on_poll_status = [&]() { commit_ms += jcfg.join_deadline_ms; };
+        auto late = delayed.WaitAndJoinGeneration();
+        CHECK(late.outcome == JoinOutcome::kTimeoutMissingInputs && !late.publish_eligible,
+              "Slow final status RPC must not commit beyond the absolute deadline");
+        board.on_poll_status = nullptr;
+        CHECK(delayed.RecoverAfterAmbiguity(false, err), err);
+    }
+    // An arm ACK without a verifiable ticket identity must latch recovery, even on the first arm.
+    {
+        ControlledBoard anonymous;
+        ShotJoiner fresh(backend, anonymous);
+        CHECK(!fresh.ArmNextGeneration(false, gen, err) && fresh.IsRecoveryRequired(),
+              "An unidentified post-arm session must require verified disarm");
+        CHECK(fresh.RecoverAfterAmbiguity(true, err), err);
+    }
+
+    // 17c. Transient HTTP publish failure retries with IDENTICAL event_key + lease loss degrades cleanly!
+    {
+        StereoRigCalibration rig{};
+        rig.cam0.fx = rig.cam0.fy = 2380.0; rig.cam0.cx = 800.0; rig.cam0.cy = 700.0; rig.cam0.validated = true;
+        rig.cam1 = rig.cam0;
+        rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+        rig.t_world_cam0 = {0.0, -0.70, 0.20};
+        rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+        rig.t_10 = {-0.18, 0.0, 0.0};
+        rig.world_registered = true;
+
+        BoardV4SessionConfig scfg{};
+        scfg.mode = SessionMode::kDry;
+        scfg.ready_gate.require_ready_ball = false;
+        scfg.joiner_cfg.max_idle_wait_ms = 50;
+        scfg.joiner_cfg.join_deadline_ms = 100;
+
+        std::vector<std::string> attempted_keys;
+        int fail_attempts_left = 2;
+        BoardV4SessionHooks hooks{};
+        hooks.publish_result = [&](const V2ProcessedShot& s, const std::string&) {
+            attempted_keys.push_back(s.event_key);
+            if (fail_attempts_left > 0) {
+                --fail_attempts_left;
+                return false;  // transient HTTP 503/connection-refused!
+            }
+            return true;
+        };
+
+        int64_t sclock = 2000;
+        uint32_t sseq = 200;
+        board.on_arm = [&]() {
+            board.arm_ack_ns = 2000000000LL;
+            v4l2->queues["/dev/video0"].push_back(MakeValidMeta(sseq, 2005000000LL));
+            v4l2->queues["/dev/video8"].push_back(MakeValidMeta(sseq, 2005100000LL));
+            ++sseq;
+            auto r = MakeCleanReport(0x5EEDu, sseq, StrobeMode::kDry, TriggerKind::kDetected);
+            r.scheduled_pulses = {{0, 0.0, 10.0, false}, {1, 1500.0, 10.0, false}};
+            board.retained = r;
+        };
+
+        BoardV4SessionController ctrl(backend, board, rig, scfg, hooks, [&]() { sclock += 5; return sclock; });
+        CHECK(ctrl.Start(err), "Controller Start failed: " + err);
+        auto st1 = ctrl.StepOnce();
+        CHECK(st1.shot_processed && !st1.shot_published && ctrl.PendingPublishCount() == 1,
+              "Transient HTTP failure must retain shot in pending publish queue");
+
+        // Next idle step retries publish (2nd attempt fails), then 3rd attempt succeeds with IDENTICAL event_key!
+        board.on_arm = nullptr;
+        (void)ctrl.StepOnce();
+        CHECK(ctrl.PendingPublishCount() == 1, "Still pending after 2nd transient failure");
+        (void)ctrl.StepOnce();
+        CHECK(ctrl.PendingPublishCount() == 0 && ctrl.ShotsPublished() == 1,
+              "Pending shot must publish on transient recovery");
+        CHECK(attempted_keys.size() == 3 &&
+              attempted_keys[0] == attempted_keys[1] && attempted_keys[1] == attempted_keys[2],
+              "All HTTP retry attempts MUST carry the identical event_key");
+
+        // Lease loss transitions immediately to DEGRADED with lease_lost=true!
+        board.lease_lost = true;
+        auto st_lost = ctrl.StepOnce();
+        CHECK(st_lost.lease_lost && ctrl.State() == SessionState::kDegraded,
+              "Lease loss must immediately report lease_lost=true and DEGRADED");
+        ctrl.Stop();
+    }
+
+    // 17d. V4L2 Close() clears commissioned_, bytes_used > payload.size() rejected,
+    //      stream restart resets last_seq_ & increments StreamEpoch(), DequeueStatus::kError
+    //      surfaces as invalid frame (not timeout), Start() refuses cameras_ready on dead CAM1,
+    //      delayed arm expires ready-ball TTL, and hardware_profile rejects legacy+v4-marker conflict!
+    {
+        struct ErroringV4L2Ops final : public IV4L2DeviceOps {
+            bool fail_cam1_warmup = false;
+            bool corrupt_warmup = false;
+            bool inject_err_cam0 = false;
+            std::map<std::string, std::deque<V4L2BufferMeta>> q;
+            bool ConfigureMediaGraph(const std::string&, CapturePixelFormat, std::string&) override { return true; }
+            bool OpenStream(const std::string&, CapturePixelFormat, uint32_t w, uint32_t, uint32_t& s, std::string&) override { s = w; return true; }
+            bool SetFreeRunningExposure(const std::string&, uint32_t, uint32_t, uint32_t, std::string&) override { return true; }
+            bool StreamOn(const std::string& dev, std::string&) override {
+                if (fail_cam1_warmup && dev == "/dev/video8") return true;  // CAM1 produces 0 frames!
+                q[dev].push_back(MakeValidMeta(1, 1000000LL));
+                q[dev].back().has_error_flag = corrupt_warmup;
+                return true;
+            }
+            bool StreamOff(const std::string& dev) override { q[dev].clear(); return true; }
+            bool DequeueFrame(const std::string&, int, V4L2BufferMeta&) override { return false; }
+            DequeueStatus DequeueFrameEx(const std::string& dev, int, V4L2BufferMeta& out, std::string& err_out) override {
+                if (inject_err_cam0 && dev == "/dev/video0") {
+                    err_out = "VIDIOC_QBUF requeue failed: EIO";
+                    return DequeueStatus::kError;
+                }
+                auto& dq = q[dev];
+                if (dq.empty()) return DequeueStatus::kTimeout;
+                out = std::move(dq.front());
+                dq.pop_front();
+                return DequeueStatus::kFrame;
+            }
+            void CloseStream(const std::string& dev) override { StreamOff(dev); }
+        };
+
+        auto ev_raw = std::make_unique<ErroringV4L2Ops>();
+        auto* ev = ev_raw.get();
+        V4L2Mira220Backend eb(std::move(ev_raw), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+        CHECK(eb.OpenAndCommission(c0, c1, err), err);
+
+        // Start() MUST NOT assert cameras_ready=true when CAM1 delivers no valid frame!
+        ev->fail_cam1_warmup = true;
+        FakeBoardClient fb;
+        BoardV4SessionController dead_cam_ctrl(eb, fb, StereoRigCalibration{}, BoardV4SessionConfig{});
+        CHECK(!dead_cam_ctrl.Start(err), "Start() MUST fail if CAM1 produces no valid probe frame");
+        CHECK(fb.set_cameras_ready_calls == 0 && !fb.cameras_ready,
+              "cameras_ready MUST NOT be asserted when CAM1 probe fails");
+        ev->fail_cam1_warmup = false;
+
+        ev->corrupt_warmup = true;
+        CHECK(!eb.EnterSlaveTriggeredMode(err), "Invalid slave-stream warmup must block arm");
+        ev->corrupt_warmup = false;
+
+        // Stream restart MUST reset last_seq_ & increment StreamEpoch() so low seq=2 after seq=500 succeeds!
+        CHECK(eb.EnterSlaveTriggeredMode(err), err);
+        const uint64_t ep1 = eb.StreamEpoch();
+        ev->q["/dev/video0"].push_back(MakeValidMeta(500, 5000000LL));
+        RawFrame fhi{};
+        CHECK(eb.PollAndDequeue(CameraRole::kCam0, 10, fhi) && fhi.valid && fhi.sequence == 500u,
+              "High seq 500 must dequeue");
+        CHECK(eb.EnterSlaveTriggeredMode(err), err);
+        CHECK(eb.StreamEpoch() == ep1 + 1u, "Stream restart must increment StreamEpoch()");
+        ev->q["/dev/video0"].push_back(MakeValidMeta(2, 6000000LL));
+        RawFrame flo{};
+        CHECK(eb.PollAndDequeue(CameraRole::kCam0, 10, flo) && flo.valid && flo.sequence == 2u,
+              "Low seq 2 after stream restart must succeed (last_seq_ reset)");
+
+        // DequeueStatus::kError MUST surface as valid==false (NOT silent timeout)!
+        ev->inject_err_cam0 = true;
+        RawFrame ferr{};
+        CHECK(eb.PollAndDequeue(CameraRole::kCam0, 10, ferr) && !ferr.valid &&
+              ferr.error.find("VIDIOC_QBUF") != std::string::npos,
+              "V4L2 DequeueStatus::kError must surface as invalid frame with error text");
+        ev->inject_err_cam0 = false;
+
+        // Delayed arm past ready_observation_ttl_ms MUST expire ready-ball observation!
+        int64_t ttl_clock = 1000;
+        BoardV4SessionConfig ttl_cfg{};
+        ttl_cfg.mode = SessionMode::kDry;
+        ttl_cfg.ready_gate.require_ready_ball = true;
+        ttl_cfg.ready_gate.consecutive_hits_required = 1;
+        ttl_cfg.ready_gate.ready_observation_ttl_ms = 500;
+        BoardV4SessionHooks ttl_hooks{};
+        ttl_hooks.detect_balls = [](CameraRole, const RawFrame&) {
+            return std::vector<BallDetection2D>{{638.0, 900.0, 60.0, 0.96f, false, false, 1.0, 0.5}};
+        };
+        BoardV4SessionController ttl_ctrl(eb, fb, StereoRigCalibration{}, ttl_cfg, ttl_hooks, [&]() { return ttl_clock; });
+        CHECK(ttl_ctrl.Start(err), err);
+        ev->q["/dev/video0"].push_back(MakeValidMeta(10, ttl_clock * 1000000LL));
+        auto tr1 = ttl_ctrl.StepOnce();
+        CHECK(tr1.ready_ball_seen && ttl_ctrl.State() == SessionState::kArmed, "Ready ball transitions to ARMED");
+        ttl_clock += 1000;  // Delayed arm > 500 ms TTL!
+        auto tr2 = ttl_ctrl.StepOnce();
+        CHECK(!tr2.armed_this_step && ttl_ctrl.State() == SessionState::kWaitingForReadyBall &&
+              tr2.detail == "ready_ball_expired",
+              "Delayed arm past ready_observation_ttl_ms MUST expire ready-ball observation");
+        // Expire during the pre-arm baseline RPC, not just between two StepOnce calls.
+        ev->q["/dev/video0"].push_back(MakeValidMeta(11, ttl_clock * 1000000LL));
+        CHECK(ttl_ctrl.StepOnce().ready_ball_seen, "Second ready observation required");
+        fb.on_status = [&]() { ttl_clock += 1000; };
+        const int prior_arms = fb.arm_calls;
+        CHECK(!ttl_ctrl.StepOnce().armed_this_step && fb.arm_calls == prior_arms,
+              "An observation expiring during baseline collection must never reach arm_shot");
+        // A daemon disconnect with an empty tee must not keep camera.lock indefinitely.
+        fb.on_status = [&]() { fb.lease_lost = true; };
+        ttl_clock += 5000;
+        CHECK(ttl_ctrl.StepOnce().lease_lost, "Waiting-for-ball must notice lease loss without a detection");
+        ttl_ctrl.Stop();
+        eb.Close();
+    }
+
+    backend.Close();
+    CHECK(!backend.IsCommissioned(), "Close() MUST clear commissioned_");
+    CHECK(!backend.EnterSlaveTriggeredMode(err), "EnterSlaveTriggeredMode after Close() MUST fail closed");
+
+    V4L2BufferMeta bad_used = MakeValidMeta(500, 3000000LL);
+    bad_used.bytes_used = static_cast<uint32_t>(bad_used.payload.size()) + 16u;
+    CHECK(!V4L2Mira220Backend::ValidateBufferMeta(bad_used, CapturePixelFormat::kGrey8, false, 0, err),
+          "bytes_used > payload.size() MUST be rejected");
+
+    namespace fs = std::filesystem;
+    const auto pdir = fs::temp_directory_path() / "pitrac_w3_prof_conflict";
+    fs::create_directories(pdir);
+    const auto pconf = pdir / "hardware-profile.conf";
+    const auto pmark = pdir / "v4-provisioned";
+    { std::ofstream f(pconf); f << "HARDWARE_PROFILE=legacy\nBOARD_VERSION=3\n"; }
+    { std::ofstream f(pmark); f << "1\n"; }
+    auto conflict = ResolveRuntimeHardwareProfile(3, pconf.string(), pmark.string());
+    CHECK(!conflict.ok, "HARDWARE_PROFILE=legacy with v4-provisioned marker MUST fail closed");
+    fs::remove(pmark);
+    CHECK(!ResolveRuntimeHardwareProfile(1, pconf.string(), pmark.string()).ok,
+          "Conflicting legacy polarity versions must not choose the HTTP value silently");
+    { std::ofstream f(pconf); f << "HARDWARE_PROFILE=board_v4\nHARDWARE_PROFILE=legacy\n"; }
+    CHECK(!ResolveRuntimeHardwareProfile(3, pconf.string(), pmark.string()).ok,
+          "Duplicate profile declarations must not select legacy GPIO");
+    fs::remove_all(pdir);
+}
+
+// ---------------------------------------------------------------------------
+// 18. Wave 3 (W3-3 & W3-4): Rig-Loader RMS Bounds, Physical Witnesses & Tensor/Config Bounds
+// ---------------------------------------------------------------------------
+void TestWave3RigLoaderRmsWitnessesAndBoundsChecks() {
+    auto make_rig_json = [](const std::string& stereo_fields) {
+        return std::string(R"({
+          "gs_config": {
+            "board_v4": {
+              "calibration": {
+                "cam0": {
+                  "intrinsics": {
+                    "status": "validated",
+                    "image_size": [1600, 1400],
+                    "camera_matrix": [[2385.0, 0.0, 800.0], [0.0, 2385.0, 700.0], [0.0, 0.0, 1.0]],
+                    "dist_coeffs": [-0.07, 0.02, 0.0, 0.0, 0.0],
+                    "holdout_rms_px": 0.28,
+                    "physical_witness": {"i2c_bus": 10, "module_id": "mira220 10-0054", "lens_id": "6mm", "focus_mark": "F3"}
+                  }
+                },
+                "cam1": {
+                  "intrinsics": {
+                    "status": "validated",
+                    "image_size": [1600, 1400],
+                    "camera_matrix": [[2380.0, 0.0, 798.0], [0.0, 2380.0, 702.0], [0.0, 0.0, 1.0]],
+                    "dist_coeffs": [-0.08, 0.02, 0.0, 0.0, 0.0],
+                    "holdout_rms_px": 0.31,
+                    "physical_witness": {"i2c_bus": 11, "module_id": "mira220 11-0054", "lens_id": "6mm", "focus_mark": "F3"}
+                  }
+                },
+                "stereo": {
+                  "status": "validated",
+                  "R_10": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                  "t_10": [-0.22, 0.0, 0.0],
+                  "R_world_from_cam0": [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
+                  "t_world_cam0": [0.0, -0.70, 0.20],
+                  "cam0_physical_witness": {"i2c_bus": 10, "module_id": "mira220 10-0054", "lens_id": "6mm", "focus_mark": "F3"},
+                  "cam1_physical_witness": {"i2c_bus": 11, "module_id": "mira220 11-0054", "lens_id": "6mm", "focus_mark": "F3"},
+                  )") + stereo_fields + R"(
+                }
+              }
+            }
+          }
+        })";
+    };
+
+    // Missing stereo holdout_rms_px -> MUST fail closed (rms_ok starts false)!
+    {
+        StereoRigCalibration rig{};
+        auto st = LoadBoardV4CalibrationFromJson(make_rig_json(R"("world_3d_rms_mm": 0.85)"), rig);
+        CHECK(st.cam0_loaded && st.cam1_loaded && !st.stereo_world_loaded && !rig.world_registered,
+              "Missing stereo holdout_rms_px MUST fail closed");
+    }
+    // Missing world_3d_rms_mm -> MUST fail closed!
+    {
+        StereoRigCalibration rig{};
+        auto st = LoadBoardV4CalibrationFromJson(make_rig_json(R"("holdout_rms_px": 0.30)"), rig);
+        CHECK(!st.stereo_world_loaded && !rig.world_registered,
+              "Missing world_3d_rms_mm MUST fail closed");
+    }
+    // Out-of-bound world_3d_rms_mm (> 3.0 mm) -> MUST fail closed!
+    {
+        StereoRigCalibration rig{};
+        auto st = LoadBoardV4CalibrationFromJson(
+            make_rig_json(R"("holdout_rms_px": 0.30, "world_3d_rms_mm": 4.20)"), rig);
+        CHECK(!st.stereo_world_loaded && !rig.world_registered,
+              "Out-of-bound world_3d_rms_mm > 3.0 mm MUST fail closed");
+    }
+    // Provisional monocular PnP world pose -> MUST fail closed!
+    {
+        StereoRigCalibration rig{};
+        auto st = LoadBoardV4CalibrationFromJson(
+            make_rig_json(R"("holdout_rms_px": 0.30, "world_3d_rms_mm": 0.50, "world_method": "cam0_pnp")"), rig);
+        CHECK(!st.stereo_world_loaded && !rig.world_registered,
+              "Provisional cam0_pnp world registration MUST fail closed");
+    }
+    // Valid stereo + world RMS + physical witness cross-check!
+    {
+        StereoRigCalibration rig{};
+        auto st = LoadBoardV4CalibrationFromJson(
+            make_rig_json(R"("holdout_rms_px": 0.30, "world_3d_rms_mm": 0.85, "world_method": "stereo_kabsch")"), rig);
+        CHECK(st.cam0_loaded && st.cam1_loaded && st.stereo_world_loaded && rig.world_registered,
+              "Valid finite stereo & world RMS must load cleanly");
+
+        PhysicalCameraWitness disc0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "mira220 10-0054", "", "", true};
+        PhysicalCameraWitness disc1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "mira220 11-0054", "", "", true};
+        std::string werr;
+        CHECK(VerifyAndApplyPhysicalWitnesses(st, disc0, disc1, rig, werr),
+              "Matching discovered witnesses must pass: " + werr);
+        CHECK(rig.cam0.validated && rig.cam1.validated && rig.world_registered,
+              "Matching witnesses must keep rig registered");
+
+        // Swapped CAM0/CAM1 buses -> MUST disable registered metrics fail-closed!
+        PhysicalCameraWitness swapped0 = disc0; swapped0.i2c_bus = 11;
+        PhysicalCameraWitness swapped1 = disc1; swapped1.i2c_bus = 10;
+        auto stored_st = st;
+        stored_st.stereo_cam0_witness.lens_id = "old-lens";
+        auto stale_rig = rig;
+        CHECK(!VerifyAndApplyPhysicalWitnesses(stored_st, disc0, disc1, stale_rig, werr) && !stale_rig.world_registered,
+              "Stored stereo lens witness must match the active mono lens witness");
+        stored_st.stereo_cam0_witness.present = false;
+        stale_rig = rig;
+        CHECK(!VerifyAndApplyPhysicalWitnesses(stored_st, disc0, disc1, stale_rig, werr),
+              "Missing stereo witness must not be skipped");
+        CHECK(!VerifyAndApplyPhysicalWitnesses(st, swapped0, swapped1, rig, werr),
+              "Swapped physical camera buses MUST fail witness verification");
+        CHECK(!rig.cam0.validated && !rig.cam1.validated && !rig.world_registered,
+              "Witness mismatch MUST disable validated & world_registered flags fail-closed");
+    }
+
+    // 18b. Config & NCNN inference tensor bounds validators (v4_bounds_checks.hpp)
+    {
+        std::vector<float> buf(5u * 100u, 0.0f);
+        auto ok_lay = golf_sim::bounds::ValidateYoloOutputTensor(buf.data(), 2, 100, 5, 1, sizeof(float), buf.size(), 1, true);
+        CHECK(ok_lay.valid && ok_lay.num_preds == 100 && ok_lay.num_feats == 5 && !ok_lay.transposed,
+              "Valid channel-first YOLO tensor must pass");
+
+        auto ok_tr = golf_sim::bounds::ValidateYoloOutputTensor(buf.data(), 2, 5, 100, 1, sizeof(float), buf.size(), 1, true);
+        CHECK(ok_tr.valid && ok_tr.num_preds == 100 && ok_tr.num_feats == 5 && ok_tr.transposed,
+              "Valid row-major YOLO tensor must pass");
+
+        CHECK(!golf_sim::bounds::ValidateYoloOutputTensor(nullptr, 2, 100, 5, 1, sizeof(float), 500, 1, true).valid,
+              "Null YOLO tensor must fail");
+        CHECK(!golf_sim::bounds::ValidateYoloOutputTensor(buf.data(), 2, 100, 4, 1, sizeof(float), 400, 1, true).valid,
+              "YOLO tensor missing confidence channel (n_feats=4 < 5) must fail");
+        CHECK(!golf_sim::bounds::ValidateYoloOutputTensor(buf.data(), 2, 100, 5, 1, sizeof(float), 499, 1, true).valid,
+              "Truncated YOLO tensor (total < n_preds*n_feats) must fail");
+        CHECK(!golf_sim::bounds::ValidateYoloOutputTensor(buf.data(), 2, 100, 5, 2, sizeof(float), 1000, 1, true).valid,
+              "Multi-channel YOLO tensor (c=2 != 1) must fail");
+
+        CHECK(!golf_sim::bounds::ValidateYoloOutputTensor(buf.data(), 4, 100, 5, 1, sizeof(float), 1000, 1, true).valid,
+              "Depth-stacked YOLO tensor must fail");
+        CHECK(!golf_sim::bounds::ValidateSpin6DOutputTensor(buf.data(), sizeof(float), 8, 1, 5, 1, 1, 1),
+              "A five-value spin vector with alignment padding is not a 6D prediction");
+        float r6_ok[6] = {1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f};
+        float r6_nan[6] = {1.0f, 0.0f, std::numeric_limits<float>::quiet_NaN(), 0.0f, 1.0f, 0.0f};
+        CHECK(golf_sim::bounds::ValidateSpin6DOutputTensor(r6_ok, sizeof(float), 6, 1, 6, 1, 1, 1), "Valid 6D spin tensor must pass");
+        CHECK(!golf_sim::bounds::ValidateSpin6DOutputTensor(r6_ok, sizeof(float), 5, 1, 6, 1, 1, 1), "Short 5-float spin tensor must fail");
+        CHECK(!golf_sim::bounds::ValidateSpin6DOutputTensor(r6_nan, sizeof(float), 6, 1, 6, 1, 1, 1), "NaN spin tensor must fail");
+        CHECK(!golf_sim::bounds::ValidateSpin6DOutputTensor(nullptr, sizeof(float), 6, 1, 6, 1, 1, 1), "Null spin tensor must fail");
+
+        CHECK(golf_sim::bounds::ValidateFixedConfigArrayCount(3, 3), "Exact Vec3 count must pass");
+        CHECK(!golf_sim::bounds::ValidateFixedConfigArrayCount(4, 3), "Overflow Vec3 count must fail");
+        CHECK(!golf_sim::bounds::ValidateDynamicConfigVectorCount(300, 256), "Excess dynamic vector count must fail");
+        CHECK(golf_sim::bounds::ValidateMatrixIndex(2, 2, 3, 3), "In-bound matrix index must pass");
+        CHECK(!golf_sim::bounds::ValidateMatrixIndex(3, 0, 3, 3), "Out-of-bound matrix index must fail");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 19. Wave 3 (F1): Capture-Timestamp Ready-Ball Freshness vs Queued Stale Frames
+// ---------------------------------------------------------------------------
+void TestWave3ReadyBallFrameTimestampFreshness() {
+    auto run_probe = [](int64_t pre_dequeue_heartbeat_delay_ms,
+                        bool test_fresh_recovery_and_idle_after_arm) -> int {
+        auto v4l2_raw = std::make_unique<FakeV4L2Ops>();
+        auto* v4l2 = v4l2_raw.get();
+        V4L2Mira220Backend backend(std::move(v4l2_raw), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+
+        PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "F1", true};
+        PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "F1", true};
+        std::string err;
+        CHECK(backend.OpenAndCommission(c0, c1, err), err);
+
+        FakeBoardClient board;
+        board.live_attested = true;
+        int64_t now_ms = 10000;
+        bool inject_hb_delay_once = false;
+        board.on_status = [&]() {
+            if (inject_hb_delay_once) {
+                inject_hb_delay_once = false;
+                now_ms += pre_dequeue_heartbeat_delay_ms;
+            }
+        };
+
+        BoardV4SessionConfig cfg{};
+        cfg.mode = SessionMode::kLive;
+        cfg.ready_gate.require_ready_ball = true;
+        cfg.ready_gate.consecutive_hits_required = 2;
+        cfg.ready_gate.ready_observation_ttl_ms = 5000;
+        cfg.joiner_cfg.heartbeat_interval_ms = 250;
+        cfg.joiner_cfg.max_idle_wait_ms = 5000;
+        cfg.joiner_cfg.join_deadline_ms = 500;
+
+        BoardV4SessionHooks hooks{};
+        hooks.detect_balls = [](CameraRole, const RawFrame&) {
+            return std::vector<BallDetection2D>{{638.0, 900.0, 60.0, 0.96f, false, false, 1.0, 0.5}};
+        };
+
+        // Clock ticks +1000 ms per call during armed wait so idle slices advance deterministically.
+        bool auto_tick_idle = false;
+        BoardV4SessionController ctrl(backend, board, StereoRigCalibration{}, cfg, hooks, [&]() {
+            if (auto_tick_idle) now_ms += 1000;
+            return now_ms;
+        });
+        CHECK(ctrl.Start(err), err);
+
+        // Two successive CAM0 preview frames captured 25 ms apart (t = 10000 ms, t = 10025 ms)
+        // queued in V4L2 BEFORE the pre-dequeue heartbeat runs!
+        uint32_t seq = 50;
+        v4l2->queues["/dev/video8"].push_back(MakeValidMeta(seq++, 10000LL * 1000000LL));
+        v4l2->queues["/dev/video8"].push_back(MakeValidMeta(seq++, 10025LL * 1000000LL));
+        now_ms = 10031;  // 6 ms after latest queued frame (6006 ms after if pre-dequeue heartbeat delays 6000 ms)
+        inject_hb_delay_once = (pre_dequeue_heartbeat_delay_ms > 0);
+
+        auto s1 = ctrl.StepOnce();
+        auto s2 = ctrl.StepOnce();
+        if (pre_dequeue_heartbeat_delay_ms == 0) {
+            CHECK(s1.ready_ball_seen && s2.ready_ball_seen && ctrl.State() == SessionState::kArmed,
+                  "Fresh control (6 ms old frames) must transition to ARMED");
+            auto_tick_idle = true;
+            auto s3 = ctrl.StepOnce();
+            CHECK(s3.armed_this_step && board.arm_calls == 1,
+                  "Fresh control must arm live once");
+            CHECK(s3.join_outcome == JoinOutcome::kIdleWaitSliceExpired && ctrl.IsJoinerArmed(),
+                  "Armed idle wait must stay armed");
+            // Healthy golfer address > 15 s (3 additional 5 s slices = 20 s total) must NOT disarm!
+            for (int k = 0; k < 3; ++k) {
+                auto si = ctrl.StepOnce();
+                CHECK(si.join_outcome == JoinOutcome::kIdleWaitSliceExpired &&
+                      ctrl.IsJoinerArmed() && board.disarm_calls == 0 && board.arm_calls == 1,
+                      "Healthy >15 s golfer address after arm must NOT disarm or re-arm");
+            }
+        } else {
+            CHECK(!s1.ready_ball_seen && !s2.ready_ball_seen &&
+                  ctrl.State() == SessionState::kWaitingForReadyBall,
+                  "Expired queued frames (6006 ms old > 5000 ms TTL) MUST be rejected");
+            auto s3 = ctrl.StepOnce();
+            CHECK(!s3.armed_this_step && board.arm_calls == 0,
+                  "Expired queued frames MUST produce zero live arm calls");
+
+            if (test_fresh_recovery_and_idle_after_arm) {
+                // Invalid (0 ns) and far-future timestamps MUST also be rejected!
+                v4l2->queues["/dev/video8"].push_back(MakeValidMeta(seq++, 0LL));
+                CHECK(!ctrl.StepOnce().ready_ball_seen && board.arm_calls == 0,
+                      "Zero capture timestamp must be rejected");
+                v4l2->queues["/dev/video8"].push_back(MakeValidMeta(seq++, (now_ms + 10000LL) * 1000000LL));
+                CHECK(!ctrl.StepOnce().ready_ball_seen && board.arm_calls == 0,
+                      "Far-future capture timestamp must be rejected");
+
+                // Single fresh hit followed by > TTL gap MUST expire streak before hit 2!
+                v4l2->queues["/dev/video8"].push_back(MakeValidMeta(seq++, now_ms * 1000000LL));
+                CHECK(ctrl.StepOnce().ready_ball_seen && ctrl.State() == SessionState::kWaitingForReadyBall,
+                      "Fresh hit 1 must count");
+                now_ms += 6000;
+                v4l2->queues["/dev/video8"].push_back(MakeValidMeta(seq++, now_ms * 1000000LL));
+                CHECK(ctrl.StepOnce().ready_ball_seen && ctrl.State() == SessionState::kWaitingForReadyBall,
+                      "Hit 2 after >TTL gap must reset expired streak to 1/2 (not arm)");
+
+                // Second consecutive fresh hit 25 ms later -> transitions to ARMED and arms once!
+                now_ms += 25;
+                v4l2->queues["/dev/video8"].push_back(MakeValidMeta(seq++, now_ms * 1000000LL));
+                CHECK(ctrl.StepOnce().ready_ball_seen && ctrl.State() == SessionState::kArmed,
+                      "Two consecutive fresh hits must transition to ARMED");
+                auto_tick_idle = true;
+                auto s_arm = ctrl.StepOnce();
+                CHECK(s_arm.armed_this_step && board.arm_calls == 1,
+                      "Fresh post-expiry evidence must authorize live arm once");
+            }
+        }
+
+        ctrl.Stop();
+        backend.Close();
+        return board.arm_calls;
+    };
+
+    CHECK(run_probe(0, false) == 1, "Fresh control must arm once");
+    CHECK(run_probe(6000, false) == 0, "Stale 6006 ms queued frames MUST produce 0 arm calls");
+    CHECK(run_probe(6000, true) == 1, "Fresh evidence after stale rejection must recover and arm once");
+}
+
 }  // namespace
 
 int main() {
@@ -1420,7 +2492,19 @@ int main() {
         std::cout << "[PASS] TestBestSameCameraSpinSelection\n";
         TestSlaveRaw12DigitalGainUnpackAndLambertianRefiner();
         std::cout << "[PASS] TestSlaveRaw12DigitalGainUnpackAndLambertianRefiner\n";
-        std::cout << "ALL 13 C++ M1/M2/M3/M4/M5 REPLAY SUITES PASSED.\n";
+        TestWave3StereoPermutationInvarianceAndAmbiguityRejection();
+        std::cout << "[PASS] TestWave3StereoPermutationInvarianceAndAmbiguityRejection\n";
+        TestWave3LeftHandedHlaAndSpinViewCompensation();
+        std::cout << "[PASS] TestWave3LeftHandedHlaAndSpinViewCompensation\n";
+        TestWave3BlurWindowRejectionAndUnknownBlur();
+        std::cout << "[PASS] TestWave3BlurWindowRejectionAndUnknownBlur\n";
+        TestWave3ShotJoinerBaselineModeDeadlineDupsAndIdleRetry();
+        std::cout << "[PASS] TestWave3ShotJoinerBaselineModeDeadlineDupsAndIdleRetry\n";
+        TestWave3RigLoaderRmsWitnessesAndBoundsChecks();
+        std::cout << "[PASS] TestWave3RigLoaderRmsWitnessesAndBoundsChecks\n";
+        TestWave3ReadyBallFrameTimestampFreshness();
+        std::cout << "[PASS] TestWave3ReadyBallFrameTimestampFreshness\n";
+        std::cout << "ALL 19 C++ M1/M2/M3/M4/M5 + WAVE 3 REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

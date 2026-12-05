@@ -45,6 +45,12 @@ struct V4L2BufferMeta {
     std::vector<uint8_t> payload;
 };
 
+enum class DequeueStatus {
+    kFrame = 0,
+    kTimeout = 1,
+    kError = 2,
+};
+
 class IV4L2DeviceOps {
 public:
     virtual ~IV4L2DeviceOps() = default;
@@ -56,6 +62,11 @@ public:
     virtual bool StreamOn(const std::string& video_dev, std::string& err) = 0;
     virtual bool StreamOff(const std::string& video_dev) = 0;
     virtual bool DequeueFrame(const std::string& video_dev, int timeout_ms, V4L2BufferMeta& out) = 0;
+    virtual DequeueStatus DequeueFrameEx(const std::string& video_dev, int timeout_ms,
+                                         V4L2BufferMeta& out, std::string& err_out) {
+        err_out.clear();
+        return DequeueFrame(video_dev, timeout_ms, out) ? DequeueStatus::kFrame : DequeueStatus::kTimeout;
+    }
     virtual void CloseStream(const std::string& video_dev) = 0;
 };
 
@@ -126,6 +137,8 @@ public:
     void SetShotAnalogueGain(uint32_t gain) { shot_analogue_gain_ = gain; }
     uint32_t ShotAnalogueGain() const { return shot_analogue_gain_; }
     bool IsSlaveRaw12UnpackActive() const { return slave_raw12_unpack_; }
+    bool IsCommissioned() const { return commissioned_; }
+    uint64_t StreamEpoch() const { return stream_epoch_; }
 
     // Pure helper: unpack MIPI RAW12 (Y12P) frame with fast strided dark-pedestal estimation
     // and integer linear gain into an 8-bit grayscale buffer (floor +12 DN, clamped [0, 255]).
@@ -156,6 +169,7 @@ private:
     PhysicalCameraWitness cam1_{};
     bool has_seq_[2] = {false, false};
     uint32_t last_seq_[2] = {0, 0};
+    uint64_t stream_epoch_ = 0;
 };
 
 }  // namespace golf_sim::v4

@@ -300,13 +300,36 @@ bool IsValidRotationMatrix(const Mat3d& R) {
     return std::isfinite(det) && std::abs(det - 1.0) <= 0.05;
 }
 
+bool ParseWitnessObj(const JsonVal* w, CalibratedCameraWitness& out) {
+    out = CalibratedCameraWitness{};
+    if (!w || w->type != JsonVal::Type::kObject) return false;
+    double bus_d = -1.0;
+    if (!AsDouble(w->Find("i2c_bus"), bus_d)) return false;
+    const double bus_r = std::round(bus_d);
+    if (!std::isfinite(bus_d) || std::abs(bus_d - bus_r) > 1e-6 || bus_r < 0.0 || bus_r > 1024.0) {
+        return false;
+    }
+    std::string mod, lens, focus;
+    if (!AsString(w->Find("module_id"), mod) || mod.empty()) return false;
+    if (!AsString(w->Find("lens_id"), lens) || lens.empty()) return false;
+    (void)AsString(w->Find("focus_mark"), focus);
+    out.present = true;
+    out.i2c_bus = static_cast<int>(bus_r);
+    out.module_id = std::move(mod);
+    out.lens_id = std::move(lens);
+    out.focus_mark = std::move(focus);
+    return true;
+}
+
 bool ParseCameraIntrinsicsObj(
     const JsonVal* obj,
     double max_holdout_rms_px,
     CameraIntrinsics& cam_out,
-    double& rms_out) {
+    double& rms_out,
+    CalibratedCameraWitness& witness_out) {
     cam_out.validated = false;
     rms_out = -1.0;
+    witness_out = CalibratedCameraWitness{};
     if (!obj || obj->type != JsonVal::Type::kObject) return false;
 
     std::string status;
@@ -339,14 +362,26 @@ bool ParseCameraIntrinsicsObj(
 
     Mat3d K{};
     if (!ReadMat3(obj->Find("camera_matrix"), K)) return false;
-    if (K[0][0] <= 0.0 || K[1][1] <= 0.0) return false;
+    if (!std::isfinite(K[0][0]) || !std::isfinite(K[1][1]) || K[0][0] <= 0.0 || K[1][1] <= 0.0) {
+        return false;
+    }
+    if (!std::isfinite(K[0][2]) || !std::isfinite(K[1][2]) ||
+        K[0][2] <= 0.0 || K[0][2] >= 1600.0 || K[1][2] <= 0.0 || K[1][2] >= 1400.0) {
+        return false;
+    }
+    if (std::abs(K[0][1]) > 1e-9 || std::abs(K[1][0]) > 1e-9 ||
+        std::abs(K[2][0]) > 1e-9 || std::abs(K[2][1]) > 1e-9 || std::abs(K[2][2] - 1.0) > 1e-9) {
+        return false;
+    }
 
     const JsonVal* dc = obj->Find("dist_coeffs");
-    if (!dc || dc->type != JsonVal::Type::kArray || dc->arr.size() < 4) return false;
+    if (!dc || dc->type != JsonVal::Type::kArray || dc->arr.size() < 4 || dc->arr.size() > 5) return false;
     std::array<double, 5> dist = {0.0, 0.0, 0.0, 0.0, 0.0};
-    for (size_t i = 0; i < std::min<size_t>(5, dc->arr.size()); ++i) {
-        if (!AsDouble(&dc->arr[i], dist[i])) return false;
+    for (size_t i = 0; i < dc->arr.size(); ++i) {
+        if (!AsDouble(&dc->arr[i], dist[i]) || !std::isfinite(dist[i])) return false;
     }
+
+    (void)ParseWitnessObj(obj->Find("physical_witness"), witness_out);
 
     cam_out.width = 1600;
     cam_out.height = 1400;
@@ -365,7 +400,8 @@ bool ParseCameraIntrinsicsObj(
 BoardV4CalibrationLoadStatus LoadBoardV4CalibrationFromJson(
     const std::string& config_json,
     StereoRigCalibration& rig_out,
-    double max_holdout_rms_px) {
+    double max_holdout_rms_px,
+    double max_world_3d_rms_mm) {
 
     BoardV4CalibrationLoadStatus st{};
     rig_out = StereoRigCalibration{};
@@ -392,23 +428,76 @@ BoardV4CalibrationLoadStatus LoadBoardV4CalibrationFromJson(
     }
 
     st.cam0_loaded = ParseCameraIntrinsicsObj(
-        cal->FindPath({"cam0", "intrinsics"}), max_holdout_rms_px, rig_out.cam0, st.cam0_holdout_rms_px);
+        cal->FindPath({"cam0", "intrinsics"}), max_holdout_rms_px,
+        rig_out.cam0, st.cam0_holdout_rms_px, st.cam0_witness);
     st.cam1_loaded = ParseCameraIntrinsicsObj(
-        cal->FindPath({"cam1", "intrinsics"}), max_holdout_rms_px, rig_out.cam1, st.cam1_holdout_rms_px);
+        cal->FindPath({"cam1", "intrinsics"}), max_holdout_rms_px,
+        rig_out.cam1, st.cam1_holdout_rms_px, st.cam1_witness);
 
-    // Stereo extrinsics + world registration (requires BOTH validated intrinsics!)
+    // Stereo extrinsics + world registration (requires BOTH validated intrinsics AND
+    // finite in-bound stereo holdout_rms_px AND finite in-bound non-provisional world_3d_rms_mm!).
     const JsonVal* stereo = cal->Find("stereo");
     if (st.cam0_loaded && st.cam1_loaded && stereo && stereo->type == JsonVal::Type::kObject) {
+        // The importer persists *_physical_witness; standalone solves use *_witness.
+        auto read_stereo_witness = [&](const char* stored, const char* raw, CalibratedCameraWitness& w) {
+            const auto* canonical = stereo->Find(stored);
+            (void)ParseWitnessObj(canonical ? canonical : stereo->Find(raw), w);
+        };
+        read_stereo_witness("cam0_physical_witness", "cam0_witness", st.stereo_cam0_witness);
+        read_stereo_witness("cam1_physical_witness", "cam1_witness", st.stereo_cam1_witness);
+
         std::string s_status;
         if (AsString(stereo->Find("status"), s_status)) {
             std::string lo;
             for (unsigned char c : s_status) lo.push_back(static_cast<char>(std::tolower(c)));
-            double s_rms = 0.0;
-            bool rms_ok = true;
+
+            // Fail-closed: both stereo holdout RMS and 3D world RMS start false!
+            double s_rms = -1.0;
+            bool rms_ok = false;
             if (AsDouble(stereo->Find("holdout_rms_px"), s_rms)) {
-                rms_ok = (s_rms >= 0.0 && s_rms <= max_holdout_rms_px);
+                rms_ok = std::isfinite(s_rms) && s_rms >= 0.0 && s_rms <= max_holdout_rms_px;
                 st.stereo_holdout_rms_px = s_rms;
+            } else if (const JsonVal* shv = stereo->Find("stereo_holdout_validation")) {
+                bool pd = false;
+                bool passed = false;
+                (void)AsBool(shv->Find("passed"), passed);
+                if (AsBool(shv->Find("pose_disjoint"), pd) && pd && passed &&
+                    AsDouble(shv->Find("rms_px"), s_rms)) {
+                    rms_ok = std::isfinite(s_rms) && s_rms >= 0.0 && s_rms <= max_holdout_rms_px;
+                    st.stereo_holdout_rms_px = s_rms;
+                }
             }
+
+            double w_rms = -1.0;
+            bool world_rms_ok = false;
+            bool provisional = false;
+            (void)AsBool(stereo->Find("world_provisional"), provisional);
+            std::string w_method;
+            (void)AsString(stereo->Find("world_method"), w_method);
+            if (const JsonVal* wreg = stereo->Find("world_registration")) {
+                bool w_passed = true;
+                bool nested_provisional = false;
+                (void)AsBool(wreg->Find("provisional"), nested_provisional);
+                provisional = provisional || nested_provisional;
+                (void)AsBool(wreg->Find("passed"), w_passed);
+                if (!w_passed) provisional = true;
+                if (w_method.empty()) (void)AsString(wreg->Find("method"), w_method);
+            }
+            if (w_method == "cam0_pnp" || w_method == "cam0_pnp_provisional") {
+                provisional = true;
+            }
+            if (!provisional) {
+                if (AsDouble(stereo->Find("world_3d_rms_mm"), w_rms)) {
+                    world_rms_ok = std::isfinite(w_rms) && w_rms >= 0.0 && w_rms <= max_world_3d_rms_mm;
+                    st.stereo_world_3d_rms_mm = w_rms;
+                } else if (const JsonVal* wreg = stereo->Find("world_registration")) {
+                    if (AsDouble(wreg->Find("world_3d_rms_mm"), w_rms)) {
+                        world_rms_ok = std::isfinite(w_rms) && w_rms >= 0.0 && w_rms <= max_world_3d_rms_mm;
+                        st.stereo_world_3d_rms_mm = w_rms;
+                    }
+                }
+            }
+
             Mat3d R10{};
             Vec3d t10{};
             Mat3d Rw0{};
@@ -417,7 +506,7 @@ BoardV4CalibrationLoadStatus LoadBoardV4CalibrationFromJson(
             const bool have_world =
                 ReadMat3(stereo->Find("R_world_from_cam0"), Rw0) &&
                 ReadVec3(stereo->Find("t_world_cam0"), tw0);
-            if (lo == "validated" && rms_ok && have_rel && have_world &&
+            if (lo == "validated" && rms_ok && world_rms_ok && have_rel && have_world &&
                 IsValidRotationMatrix(R10) && IsValidRotationMatrix(Rw0) &&
                 VecNorm(t10) >= 0.02) {
                 rig_out.R_10 = R10;
@@ -436,6 +525,85 @@ BoardV4CalibrationLoadStatus LoadBoardV4CalibrationFromJson(
         << ", STEREO_WORLD=" << (st.stereo_world_loaded ? "REGISTERED" : "unregistered");
     st.summary = oss.str();
     return st;
+}
+
+bool VerifyAndApplyPhysicalWitnesses(
+    const BoardV4CalibrationLoadStatus& cal_status,
+    const PhysicalCameraWitness& discovered_cam0,
+    const PhysicalCameraWitness& discovered_cam1,
+    StereoRigCalibration& rig_inout,
+    std::string& reason_out) {
+
+    reason_out.clear();
+    auto matches_one = [](const CalibratedCameraWitness& cal_w,
+                          const PhysicalCameraWitness& disc,
+                          const char* label,
+                          std::string& err) -> bool {
+        if (!disc.witness_verified || disc.i2c_bus < 0) {
+            err = std::string(label) + ": discovered physical camera witness is not verified";
+            return false;
+        }
+        if (!cal_w.present) {
+            err = std::string(label) + ": loaded calibration lacks physical_witness metadata";
+            return false;
+        }
+        if (cal_w.i2c_bus != disc.i2c_bus) {
+            err = std::string(label) + ": calibrated i2c_bus=" + std::to_string(cal_w.i2c_bus) +
+                  " does not match discovered i2c_bus=" + std::to_string(disc.i2c_bus);
+            return false;
+        }
+        if (cal_w.module_id != disc.module_id ||
+            (!disc.lens_id.empty() && cal_w.lens_id != disc.lens_id) ||
+            (!disc.focus_mark.empty() && cal_w.focus_mark != disc.focus_mark)) {
+            err = std::string(label) + ": calibrated module_id='" + cal_w.module_id +
+                  "' does not match discovered module_id='" + disc.module_id + "'";
+            return false;
+        }
+        return true;
+    };
+
+    bool all_ok = true;
+    std::string err;
+    if (cal_status.cam0_loaded && rig_inout.cam0.validated) {
+        if (!matches_one(cal_status.cam0_witness, discovered_cam0, "CAM0", err)) {
+            rig_inout.cam0.validated = false;
+            rig_inout.world_registered = false;
+            reason_out = err;
+            all_ok = false;
+        }
+    }
+    if (cal_status.cam1_loaded && rig_inout.cam1.validated) {
+        if (!matches_one(cal_status.cam1_witness, discovered_cam1, "CAM1", err)) {
+            rig_inout.cam1.validated = false;
+            rig_inout.world_registered = false;
+            if (!reason_out.empty()) reason_out += "; ";
+            reason_out += err;
+            all_ok = false;
+        }
+    }
+    if (cal_status.stereo_world_loaded && rig_inout.world_registered) {
+        if (!rig_inout.cam0.validated || !rig_inout.cam1.validated) {
+            rig_inout.world_registered = false;
+            all_ok = false;
+        } else {
+            auto check_binding = [&](const CalibratedCameraWitness& stereo, const CalibratedCameraWitness& mono,
+                                     const PhysicalCameraWitness& disc, const char* label) {
+                if (matches_one(stereo, disc, label, err) && stereo.lens_id == mono.lens_id &&
+                    stereo.focus_mark == mono.focus_mark) return;
+                rig_inout.world_registered = false;
+                if (!reason_out.empty()) reason_out += "; ";
+                reason_out += std::string(label) + ": missing or mismatched stereo/mono physical witness";
+                all_ok = false;
+            };
+            check_binding(cal_status.stereo_cam0_witness, cal_status.cam0_witness, discovered_cam0, "STEREO.CAM0");
+            check_binding(cal_status.stereo_cam1_witness, cal_status.cam1_witness, discovered_cam1, "STEREO.CAM1");
+        }
+    }
+    if (cal_status.stereo_world_loaded && !rig_inout.world_registered) {
+        // Do not reuse the rejected stereo world pose for a mono-plane fallback.
+        rig_inout.t_world_cam0 = {};
+    }
+    return all_ok;
 }
 
 bool LoadBoardV4SessionConfigFromJson(
@@ -492,6 +660,7 @@ bool LoadBoardV4SessionConfigFromJson(
         } else {
             scfg_out.pipeline_cfg.flight_dir_horiz_world = {1.0, 0.0, 0.0};
         }
+        scfg_out.pipeline_cfg.pulse_cfg.flight_dir_horiz_world = scfg_out.pipeline_cfg.flight_dir_horiz_world;
         any_found = true;
     }
 

@@ -46,13 +46,10 @@ namespace golf_sim {
         }
     }
 
-    static int signal_received;
-    static void default_signal_handler(int signal_number)
+    static_assert(std::atomic<bool>::is_always_lock_free);
+    static void default_signal_handler(int)
     {
-        GS_LOG_TRACE_MSG(trace, "GolfSim Received Signal:" + std::to_string(signal_number) + ".");
-
-        signal_received = signal_number;
-        GolfSimGlobals::golf_sim_running_ = false;
+        GolfSimGlobals::golf_sim_running_.store(false, std::memory_order_relaxed);
     }
 
     static long kMaxCam2ImageReceivedTimeMs = 40000;

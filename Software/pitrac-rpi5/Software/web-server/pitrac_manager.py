@@ -154,7 +154,7 @@ class PiTracProcessManager:
                     stderr=subprocess.STDOUT,
                     env=env,
                     cwd=str(Path.home()),
-                    preexec_fn=os.setsid,
+                    start_new_session=(os.name == "posix"),
                 )
                 self.process = process
 

@@ -9,7 +9,7 @@ Wants=pitrac-rpi5-on.service
 Type=simple
 User=pitrac-board
 Group=pitrac-board
-SupplementaryGroups=dialout gpio pitrac-board-ipc
+SupplementaryGroups=dialout gpio pitrac-board-ipc pitrac-cam-lock
 DynamicUser=no
 RuntimeDirectory=pitrac-boardd
 RuntimeDirectoryMode=0750
@@ -21,6 +21,7 @@ Environment="PITRAC_HARDWARE_PROFILE_FILE=/etc/pitrac/hardware-profile.conf"
 Environment="PITRAC_LINK_PORT=/dev/ttyAMA0"
 Environment="PITRAC_BOARDD_SOCKET=/run/pitrac-boardd/board.sock"
 Environment="PITRAC_BOARDD_STATE_DIR=/var/lib/pitrac-boardd"
+Environment="PITRAC_CAMERA_LOCK_PATH=/run/pitrac-camera/camera.lock"
 ExecStartPre=/usr/lib/pitrac/verify-v4-boot.sh --boardd
 ExecStart=/usr/bin/python3 -m pitrac_boardd.daemon
 Restart=on-failure

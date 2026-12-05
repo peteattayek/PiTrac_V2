@@ -8,6 +8,7 @@ import asyncio
 import ctypes
 import gc
 import logging
+import math
 import mmap
 import os
 import time
@@ -574,7 +575,14 @@ class StrobeCalibrationManager:
 
             ldo = self.get_ldo_voltage()
 
+            if not math.isfinite(ldo):
+                self.status["message"] = "Invalid LDO telemetry"
+                return False, -1, -1
             if ldo < self.LDO_MIN_V:
+                reading = self.get_led_current()
+                if reading is None or not math.isfinite(reading) or reading > self.HARD_CAP_CURRENT:
+                    self.status["message"] = "Unsafe current at low LDO; refusing to lower DAC"
+                    return False, -1, -1
                 logger.debug(f"LDO {ldo:.2f}V below min at DAC={dac:#04x}, skipping")
                 final_dac = dac
                 continue
@@ -584,7 +592,7 @@ class StrobeCalibrationManager:
                 return False, -1, -1
 
             led_current = self.get_led_current()
-            if led_current is None:
+            if led_current is None or not math.isfinite(led_current):
                 self.status["message"] = "Lost current telemetry from the Pico mid-sweep. Aborting so the DAC isn't driven blind."
                 return False, -1, -1
             logger.info(f"DAC={dac:#04x}, current={led_current:.2f}A")
@@ -612,10 +620,20 @@ class StrobeCalibrationManager:
         # Phase 3: median of readings at the final setting to refine
         led_current = 0.0
         n_avg = 10
+        visited_dacs = set()
 
         while True:
             if self._cancel_requested:
                 return False, -1, -1
+            if final_dac < self.DAC_MIN or final_dac > self.DAC_MAX:
+                self.status["message"] = f"Refinement DAC {final_dac:#04x} out of valid bounds."
+                return False, -1, -1
+            if final_dac in visited_dacs:
+                self.status["message"] = (
+                    f"Refinement oscillated at DAC {final_dac:#04x} between LDO floor and target current; aborting safely."
+                )
+                return False, -1, -1
+            visited_dacs.add(final_dac)
 
             self._set_dac(final_dac)
             time.sleep(0.1)
@@ -623,15 +641,33 @@ class StrobeCalibrationManager:
             self.status["message"] = f"Refining at DAC {final_dac:#04x}..."
 
             ldo = self.get_ldo_voltage()
+            if ldo > self.LDO_MAX_V:
+                self.status["message"] = (
+                    f"LDO voltage ({ldo:.2f}V) above maximum ({self.LDO_MAX_V}V) during refinement. Aborting."
+                )
+                return False, -1, -1
+            if not math.isfinite(ldo):
+                return False, -1, -1
             if ldo < self.LDO_MIN_V:
+                reading = self.get_led_current()
+                if reading is None or not math.isfinite(reading) or reading > self.HARD_CAP_CURRENT:
+                    self.status["message"] = "Unsafe current at low LDO; refusing to lower DAC"
+                    return False, -1, -1
+                # Decrementing DAC raises LED current on V3 hardware — NEVER save without
+                # applying and verifying LDO + HARD_CAP_CURRENT + target_current at the new DAC!
                 final_dac -= 1
-                break
+                continue
 
             readings = []
             for _ in range(n_avg):
                 reading = self.get_led_current()
-                if reading is None:
+                if reading is None or not math.isfinite(reading):
                     self.status["message"] = "Lost current telemetry from the Pico during averaging. Aborting."
+                    return False, -1, -1
+                if reading > self.HARD_CAP_CURRENT:
+                    self.status["message"] = (
+                        f"LED current ({reading:.2f}A) exceeds hard cap ({self.HARD_CAP_CURRENT}A) during refinement. Aborting."
+                    )
                     return False, -1, -1
                 readings.append(reading)
                 time.sleep(0.1)

@@ -1,4 +1,4 @@
-/* global requireStrobeSafe, escapeHtml, toast, api, onPiTracStatus */
+/* global operatorAuthHeaders, requireStrobeSafe, escapeHtml, toast, api, onPiTracStatus */
 
 const STATES = {
     idle: ['bg-base-content/20', 'Not run'],
@@ -263,7 +263,7 @@ async function handleFile(file) {
     const formData = new FormData();
     formData.append('file', file);
     try {
-        const response = await fetch('/api/testing/upload-image', { method: 'POST', body: formData });
+        const response = await fetch('/api/testing/upload-image', { method: 'POST', headers: operatorAuthHeaders(), body: formData });
         const result = await response.json();
         if (result.status !== 'success') throw new Error(result.message);
         toast(`Uploaded ${result.filename}`, 'success');

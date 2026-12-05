@@ -223,8 +223,23 @@ PulseMatchResult MatchPulsesPhysical3D(
     const double horiz = std::hypot(vx, vy);
     out.speed_mps = std::sqrt(vx * vx + vy * vy + vz * vz);
     out.vla_deg = std::atan2(vz, horiz) * (180.0 / kPi);
-    // +X target, +Y right/away -> HLA sign convention (deg)
-    out.hla_deg = std::atan2(vy, vx) * (180.0 / kPi);
+
+    // Compute HLA in the configured horizontal target frame {fwd, lat = up x fwd} so
+    // straight RH (+50, 0, 0) with fwd=(+1,0,0) AND straight LH (-50, 0, 0) with
+    // fwd=(-1,0,0) both report 0.0 deg (never +/-180 deg).
+    double fx = cfg.flight_dir_horiz_world[0];
+    double fy = cfg.flight_dir_horiz_world[1];
+    const double fnorm = std::hypot(fx, fy);
+    if (!std::isfinite(fnorm) || fnorm < 1e-9) {
+        fx = 1.0;
+        fy = 0.0;
+    } else {
+        fx /= fnorm;
+        fy /= fnorm;
+    }
+    const double v_fwd = vx * fx + vy * fy;
+    const double v_lat = -vx * fy + vy * fx;
+    out.hla_deg = std::atan2(v_lat, v_fwd) * (180.0 / kPi);
 
     const double span_us = best.rel_dt_us.back() - best.rel_dt_us.front();
     if (span_us > 1.0) {

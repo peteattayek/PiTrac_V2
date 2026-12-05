@@ -47,6 +47,8 @@ struct PulseMatchConfig {
     double dt_equality_tol_us = 1.0;        // Relative dt_ij considered identical within 1 us
     int max_interior_skips = 2;             // Max missed interior strobe detections between obs
     double timing_uncertainty_us = 10.0;    // Nominal scheduled midpoint timing uncertainty
+    // Target forward unit vector in horizontal world plane (+X for RH, -X for LH)
+    Vec3d flight_dir_horiz_world = {1.0, 0.0, 0.0};
 };
 
 struct PulseMatchResult {

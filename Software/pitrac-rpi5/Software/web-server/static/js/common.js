@@ -1,9 +1,33 @@
 // Common functionality for all PiTrac pages
 /* exported setTheme, controlPiTrac, requireStrobeSafe, escapeHtml, toast, confirmDialog, api, openSocket, onPiTracStatus, formatNumber, formatSided,
-   setupStatusRequest, setSetupStatus, setupHidden, setSetupHidden, showSetupChecklist */
+   setupStatusRequest, setSetupStatus, setupHidden, setSetupHidden, showSetupChecklist,
+   getOperatorToken, setOperatorToken, operatorAuthHeaders */
 
 if (typeof lucide !== 'undefined') {
     lucide.createIcons();
+}
+
+// -- Operator Token / PIN (Option A: Tailscale/LAN bind + operator auth) --
+
+const OPERATOR_TOKEN_KEY = 'pitrac-operator-token';
+
+function getOperatorToken() {
+    try { return sessionStorage.getItem(OPERATOR_TOKEN_KEY) || ''; } catch { return ''; }
+}
+
+function setOperatorToken(token) {
+    try {
+        const clean = String(token || '').trim();
+        if (clean) sessionStorage.setItem(OPERATOR_TOKEN_KEY, clean);
+        else sessionStorage.removeItem(OPERATOR_TOKEN_KEY);
+    } catch { /* storage blocked */ }
+}
+
+function operatorAuthHeaders(extra = {}) {
+    const headers = Object.assign({}, extra);
+    const tok = getOperatorToken();
+    if (tok) headers['X-PiTrac-Token'] = tok;
+    return headers;
 }
 
 // -- Helpers --
@@ -28,9 +52,11 @@ function formatSided(value, decimals) {
 }
 
 async function api(path, { method = 'GET', body } = {}) {
+    const mutates = !['GET', 'HEAD'].includes(method.toUpperCase());
+    const headers = operatorAuthHeaders(mutates ? { 'Content-Type': 'application/json' } : {});
     const res = await fetch(path, {
         method,
-        headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
+        headers: Object.keys(headers).length ? headers : undefined,
         body: body === undefined ? undefined : JSON.stringify(body),
     });
     const text = await res.text();

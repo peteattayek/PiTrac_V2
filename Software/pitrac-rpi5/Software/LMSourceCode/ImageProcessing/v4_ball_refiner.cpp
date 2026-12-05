@@ -155,6 +155,8 @@ RefinedBallCircle RefineBallCircleSubpixel(
 
     RefinedBallCircle result{};
     result.detection = initial;
+    // Fail-closed default: unknown blur until crossing widths are measured on valid inlier rays.
+    result.detection.blur_px = std::numeric_limits<double>::quiet_NaN();
 
     if (!frame.valid || frame.data.empty() || frame.width < 16 || frame.height < 16) {
         return result;
@@ -245,10 +247,14 @@ RefinedBallCircle RefineBallCircleSubpixel(
     }
 
     // 2. Cast N radial rays and localize steepest outward negative gradient (bright -> dark).
+    // Widen radial search window well past SpinGateConfig::max_blur_px (6.0 px) so wide
+    // motion-blurred limbs (e.g. 11.2 px 10%->90% transitions) are accurately measured
+    // rather than clamped below 6.0 px.
     const int n_rays = std::max(16, cfg.num_rays);
-    const double r_start = std::max(2.0, cfg.r_min_scale * r0);
-    const double r_end = cfg.r_max_scale * r0;
     const double dr = std::max(0.25, cfg.radial_step_px);
+    const double blur_half_px = std::max(14.0, 0.35 * r0);
+    const double r_start = std::max(2.0, std::min(cfg.r_min_scale * r0, r0 - blur_half_px - 2.0));
+    const double r_end = std::max(cfg.r_max_scale * r0, r0 + blur_half_px + 2.0);
     const int n_steps = static_cast<int>(std::floor((r_end - r_start) / dr)) + 1;
     if (n_steps < 5) {
         return result;
@@ -262,11 +268,12 @@ RefinedBallCircle RefineBallCircleSubpixel(
 
     // Real IR golf balls have Lambertian limb shading plus sharp interior dimples just inside
     // the perimeter. Smooth lightly [1,2,1]/4, measure outward drop across +-1.0 px, and scan
-    // OUTSIDE-IN for the outermost gradient peak whose exterior (+3 px) enters dark background
+    // OUTSIDE-IN for the outermost gradient peak whose exterior enters dark background
     // (<= bg + 0.26 * contrast). That locks onto the true physical silhouette instead of an
-    // interior dimple ring.
+    // interior dimple ring while still detecting heavily blurred limbs.
     const int d_steps = std::max(1, static_cast<int>(std::llround(1.0 / dr)));
     const int span_steps = std::max(2, static_cast<int>(std::llround(3.0 / dr)));
+    const int blur_half_steps = std::max(span_steps, static_cast<int>(std::llround(blur_half_px / dr)));
     const double min_grad_dn_per_px = std::max(1.5, 0.042 * contrast);
     const double min_step_dn = std::max(4.0, 0.14 * contrast);
     const double max_outer_dn = bg + 0.26 * contrast;
@@ -307,16 +314,20 @@ RefinedBallCircle RefineBallCircleSubpixel(
                 (sm[static_cast<size_t>(s - d_steps)] - sm[static_cast<size_t>(s + d_steps)]) / denom_px;
         }
 
-        // Scan OUTSIDE-IN for the outermost valid limb peak whose outside (+3 px) enters background.
+        // Scan OUTSIDE-IN for the outermost valid limb peak whose outside enters background.
         int best_s = -1;
         for (int s = n_steps - d_steps - 2; s >= d_steps + 1; --s) {
             const double g = grad[static_cast<size_t>(s)];
             if (g < min_grad_dn_per_px) continue;
             if (g < grad[static_cast<size_t>(s - 1)] || g < grad[static_cast<size_t>(s + 1)]) continue;
-            const double hi = sm[static_cast<size_t>(std::max(0, s - span_steps))];
-            const double lo = sm[static_cast<size_t>(std::min(n_steps - 1, s + span_steps))];
-            if (hi - lo < min_step_dn) continue;
-            if (lo > max_outer_dn) continue;
+            const double hi_scan = std::max(
+                sm[static_cast<size_t>(std::max(0, s - span_steps))],
+                sm[static_cast<size_t>(std::max(0, s - blur_half_steps))]);
+            const double lo_scan = std::min(
+                sm[static_cast<size_t>(std::min(n_steps - 1, s + span_steps))],
+                sm[static_cast<size_t>(std::min(n_steps - 1, s + blur_half_steps))]);
+            if (hi_scan - lo_scan < min_step_dn) continue;
+            if (lo_scan > max_outer_dn) continue;
             best_s = s;
             break;
         }
@@ -337,16 +348,77 @@ RefinedBallCircle RefineBallCircleSubpixel(
         }
         const double r_edge = r_start + (static_cast<double>(best_s) + delta) * dr;
 
-        // Estimate 10%->90% limb transition width (blur_px) along this ray.
-        const double hi = sm[static_cast<size_t>(std::max(0, best_s - span_steps))];
-        const double lo = sm[static_cast<size_t>(std::min(n_steps - 1, best_s + span_steps))];
-        const double lvl90 = lo + 0.90 * (hi - lo);
-        const double lvl10 = lo + 0.10 * (hi - lo);
-        int s_hi = best_s;
-        while (s_hi > std::max(0, best_s - span_steps) && sm[static_cast<size_t>(s_hi)] < lvl90) --s_hi;
-        int s_lo = best_s;
-        while (s_lo < std::min(n_steps - 1, best_s + span_steps) && sm[static_cast<size_t>(s_lo)] > lvl10) ++s_lo;
-        const double edge_blur = std::max(0.5, static_cast<double>(s_lo - s_hi) * dr);
+        // Estimate 10%->90% limb transition width (blur_px) across the widened window.
+        // If either plateau or crossing is missing/clipped, report NaN (unknown blur), NEVER sharp!
+        const int s_in_lim = std::max(0, best_s - blur_half_steps);
+        const int s_out_lim = std::min(n_steps - 1, best_s + blur_half_steps);
+        const double g_peak = grad[static_cast<size_t>(best_s)];
+
+        int s_sh_in = best_s;
+        while (s_sh_in > s_in_lim && grad[static_cast<size_t>(s_sh_in)] > 0.05 * g_peak) {
+            if (s_sh_in < best_s && sm[static_cast<size_t>(s_sh_in - 1)] < sm[static_cast<size_t>(s_sh_in)] - 0.5) {
+                break;
+            }
+            --s_sh_in;
+        }
+        const bool inner_plateau_ok =
+            !(s_sh_in == s_in_lim && grad[static_cast<size_t>(s_sh_in)] > 0.15 * g_peak);
+
+        int s_sh_out = best_s;
+        while (s_sh_out < s_out_lim && grad[static_cast<size_t>(s_sh_out)] > 0.05 * g_peak) {
+            if (s_sh_out > best_s && sm[static_cast<size_t>(s_sh_out + 1)] > sm[static_cast<size_t>(s_sh_out)] + 0.5) {
+                break;
+            }
+            ++s_sh_out;
+        }
+        const bool outer_plateau_ok =
+            !(s_sh_out == s_out_lim && grad[static_cast<size_t>(s_sh_out)] > 0.15 * g_peak);
+
+        double edge_blur = std::numeric_limits<double>::quiet_NaN();
+        const double hi = sm[static_cast<size_t>(s_sh_in)];
+        const double lo = sm[static_cast<size_t>(s_sh_out)];
+        if (inner_plateau_ok && outer_plateau_ok && (hi - lo) >= min_step_dn) {
+            const double lvl90 = lo + 0.90 * (hi - lo);
+            const double lvl10 = lo + 0.10 * (hi - lo);
+
+            bool found_hi = false;
+            double pos_hi = static_cast<double>(best_s);
+            for (int s = best_s; s >= s_sh_in; --s) {
+                if (sm[static_cast<size_t>(s)] >= lvl90) {
+                    found_hi = true;
+                    if (s < best_s) {
+                        const double v0 = sm[static_cast<size_t>(s)];
+                        const double v1 = sm[static_cast<size_t>(s + 1)];
+                        const double frac = (v0 > v1 + 1e-9) ? std::clamp((v0 - lvl90) / (v0 - v1), 0.0, 1.0) : 0.0;
+                        pos_hi = static_cast<double>(s) + frac;
+                    } else {
+                        pos_hi = static_cast<double>(s);
+                    }
+                    break;
+                }
+            }
+
+            bool found_lo = false;
+            double pos_lo = static_cast<double>(best_s);
+            for (int s = best_s; s <= s_sh_out; ++s) {
+                if (sm[static_cast<size_t>(s)] <= lvl10) {
+                    found_lo = true;
+                    if (s > best_s) {
+                        const double v0 = sm[static_cast<size_t>(s - 1)];
+                        const double v1 = sm[static_cast<size_t>(s)];
+                        const double frac = (v0 > v1 + 1e-9) ? std::clamp((v0 - lvl10) / (v0 - v1), 0.0, 1.0) : 1.0;
+                        pos_lo = static_cast<double>(s - 1) + frac;
+                    } else {
+                        pos_lo = static_cast<double>(s);
+                    }
+                    break;
+                }
+            }
+
+            if (found_hi && found_lo && pos_lo >= pos_hi) {
+                edge_blur = std::max(0.5, (pos_lo - pos_hi) * dr);
+            }
+        }
 
         edges.push_back(EdgePoint{
             initial.cx_px + r_edge * ct,
@@ -474,12 +546,16 @@ RefinedBallCircle RefineBallCircleSubpixel(
 
     double sq_err = 0.0;
     double blur_sum = 0.0;
+    int blur_valid = 0;
     int inliers = 0;
     for (size_t i = 0; i < edges.size(); ++i) {
         if (weights[i] <= 0.0) continue;
         const double res = std::hypot(edges[i].x - cx, edges[i].y - cy) - r;
         sq_err += res * res;
-        blur_sum += edges[i].blur_px;
+        if (std::isfinite(edges[i].blur_px)) {
+            blur_sum += edges[i].blur_px;
+            ++blur_valid;
+        }
         ++inliers;
     }
     if (inliers < cfg.min_inliers) {
@@ -493,7 +569,12 @@ RefinedBallCircle RefineBallCircleSubpixel(
     result.detection.cy_px = cy;
     result.detection.radius_px = r;
     result.detection.clipped = compute_clipped(cx, cy, r);
-    result.detection.blur_px = blur_sum / static_cast<double>(inliers);
+    // Report unknown blur (NaN) if crossings were missing on >= half of inlier rays.
+    if (blur_valid >= std::max(1, (inliers + 1) / 2)) {
+        result.detection.blur_px = blur_sum / static_cast<double>(blur_valid);
+    } else {
+        result.detection.blur_px = std::numeric_limits<double>::quiet_NaN();
+    }
     return result;
 }
 

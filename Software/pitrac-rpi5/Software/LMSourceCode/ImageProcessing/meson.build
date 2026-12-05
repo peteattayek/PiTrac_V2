@@ -40,6 +40,7 @@ cpp_arguments += '-D_FILE_OFFSET_BITS=64'
 
 cxx = meson.get_compiler('cpp')
 cpu = host_machine.cpu()
+neon = get_option('neon_flags')
 
 if cxx.get_id() == 'gcc'
     cpp_arguments += '-Wno-psabi'
@@ -52,12 +53,12 @@ if cpu == 'aarch64' or neon == 'arm64'
         '-falign-functions=16',
         '-falign-loops=16',
         '-fomit-frame-pointer',
-        '-ffast-math',  # Includes funsafe-math-optimizations, fno-signed-zeros, fno-trapping-math
-        # XNNPACK-specific optimizations
-        '-funroll-loops',           # Better for XNNPACK's compute kernels
-        '-fprefetch-loop-arrays',   # Improve cache utilization
-        '-falign-jumps=16',         # Better branch prediction
-        '-moutline-atomics'         # Better for Pi4/5 atomic operations
+        # Keep strict IEEE-754 finite/NaN/signed-zero semantics (NO -ffast-math)
+        # so fail-closed std::isfinite() metrology & rig validation gates stay intact.
+        '-funroll-loops',
+        '-fprefetch-loop-arrays',
+        '-falign-jumps=16',
+        '-moutline-atomics'
     ]
 elif neon == 'armv8-neon'
     cpp_arguments += ['-mfpu=neon-fp-armv8', '-ftree-vectorize']
@@ -250,6 +251,7 @@ exec = executable('pitrac_lm',
 camd_exec = executable('pitrac_v4_camd',
 	[
 		'v4_camd_main.cpp',
+		'v4_hardware_profile.cpp',
 		'v4l2_mira220_backend.cpp',
 		'ncnn_detector.cpp',
 	],

@@ -84,34 +84,91 @@ class TicketJournal:
 
     def __init__(self, journal_path: pathlib.Path, max_entries: int = 64) -> None:
         self.path = pathlib.Path(journal_path)
+        self.recovery_marker_path = self.path.with_name(f"{self.path.name}.recovery_required")
         self.max_entries = max_entries
         self._records: Dict[str, TicketRecord] = {}
+        self.corrupt_on_load: bool = False
+        self.corrupt_reason: str = ""
         self._load()
 
+    def _write_recovery_marker(self, reason: str, quarantine_name: Optional[str] = None) -> None:
+        atomic_write_json(
+            self.recovery_marker_path,
+            {
+                "version": 1,
+                "reason": reason,
+                "quarantined_file": quarantine_name,
+                "recorded_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+
+    def clear_recovery_marker(self) -> None:
+        """Clear persistent corrupt-journal recovery latch ONLY after verified reconcile."""
+        if self.recovery_marker_path.exists():
+            self.recovery_marker_path.unlink()
+            _fsync_dir(self.recovery_marker_path.parent)
+        self.corrupt_on_load = False
+        self.corrupt_reason = ""
+
+    def _quarantine_corrupt_file(self, exc: Exception) -> None:
+        self.corrupt_on_load = True
+        self.corrupt_reason = f"Corrupt ticket journal {self.path.name}: {exc}"
+        quarantine = self.path.with_name(f"{self.path.name}.corrupt.{time.time_ns()}")
+        # Write the barrier FIRST. ENOSPC or a restart before it commits must
+        # leave the original bad journal at its authoritative pathname.
+        self._write_recovery_marker(self.corrupt_reason, quarantine_name=quarantine.name)
+        try:
+            os.replace(self.path, quarantine)
+        except OSError:
+            pass  # The marker is already durable; keep the original for diagnosis.
+
     def _load(self) -> None:
+        if self.recovery_marker_path.exists():
+            self.corrupt_on_load = True
+            self.corrupt_reason = f"Unreconciled corrupt ticket journal recovery marker ({self.recovery_marker_path.name})"
+            try:
+                marker = json.loads(self.recovery_marker_path.read_text(encoding="utf-8"))
+                if isinstance(marker, dict) and isinstance(marker.get("reason"), str) and marker["reason"].strip():
+                    self.corrupt_reason = marker["reason"].strip()
+            except (json.JSONDecodeError, OSError, TypeError, ValueError):
+                pass
         if not self.path.exists():
             self._records = {}
             return
-        data = json.loads(self.path.read_text(encoding="utf-8"))
-        entries = data.get("tickets", []) if isinstance(data, dict) else []
-        loaded: Dict[str, TicketRecord] = {}
-        for item in entries:
-            rec = TicketRecord(
-                session=int(item["session"]),
-                ticket=int(item["ticket"]),
-                intent=str(item.get("intent", "")),
-                command=str(item.get("command", "")),
-                state=str(item.get("state", "UNKNOWN")),
-                created_at=str(item.get("created_at", "")),
-                updated_at=str(item.get("updated_at", "")),
-                created_monotonic_ns=int(item.get("created_monotonic_ns", 0)),
-                detail=str(item.get("detail", "")),
-                outcome=item.get("outcome"),
-                flags=int(item.get("flags", 0)),
-                status=item.get("status"),
-            )
-            loaded[rec.ident] = rec
-        self._records = loaded
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("ticket journal root must be a JSON object")
+            if data.get("version") != 1:
+                raise ValueError("Unrecognized ticket journal version")
+            entries = data.get("tickets")
+            if not isinstance(entries, list):
+                raise ValueError("ticket journal 'tickets' must be a list")
+            loaded: Dict[str, TicketRecord] = {}
+            for item in entries:
+                if not isinstance(item, dict):
+                    raise ValueError("ticket journal entry must be an object")
+                rec = TicketRecord(
+                    session=int(item["session"]),
+                    ticket=int(item["ticket"]),
+                    intent=str(item.get("intent", "")),
+                    command=str(item.get("command", "")),
+                    state=str(item.get("state", "UNKNOWN")),
+                    created_at=str(item.get("created_at", "")),
+                    updated_at=str(item.get("updated_at", "")),
+                    created_monotonic_ns=int(item.get("created_monotonic_ns", 0)),
+                    detail=str(item.get("detail", "")),
+                    outcome=item.get("outcome"),
+                    flags=int(item.get("flags", 0)),
+                    status=item.get("status"),
+                )
+                if rec.state not in VALID_STATES or rec.ident in loaded:
+                    raise ValueError(f"Invalid or duplicate ticket record {rec.ident}")
+                loaded[rec.ident] = rec
+            self._records = loaded
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError) as exc:
+            self._quarantine_corrupt_file(exc)
+            self._records = {}
 
     def _persist(self) -> None:
         ordered = sorted(
@@ -124,6 +181,8 @@ class TicketJournal:
         keep_resolved = max(0, self.max_entries - len(unresolved))
         kept = resolved[-keep_resolved:] + unresolved if keep_resolved > 0 else unresolved
         atomic_write_json(self.path, {"version": 1, "tickets": [asdict(r) for r in kept]})
+        # Prune RAM map alongside disk so _records stays bounded.
+        self._records = {r.ident: r for r in kept}
 
     def record_issued_before_send(self, session: int, ticket: int, intent: str, command: str) -> TicketRecord:
         """Persist ticket with state='ISSUED' and fsync BEFORE first CLI byte is sent."""

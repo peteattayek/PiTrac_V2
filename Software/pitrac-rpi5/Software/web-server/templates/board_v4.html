@@ -29,6 +29,21 @@
         </div>
       </div>
 
+      <!-- Operator Token / PIN Bar (Tailscale/LAN access protection) -->
+      <div id="v4-auth-bar" class="flex flex-wrap items-center justify-between gap-2 bg-base-100 rounded-box px-3 py-2 border border-base-300 mt-2 text-xs">
+        <div class="flex items-center gap-2">
+          <span class="font-semibold">Operator Auth:</span>
+          <span id="v4-auth-badge" class="badge badge-outline badge-xs">Checking…</span>
+          <span class="opacity-70">Required for mutating controls over Tailscale/LAN (`PITRAC_OPERATOR_TOKEN` or `/etc/pitrac/operator.token`)</span>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <input type="password" id="v4-auth-token-input" placeholder="Enter Operator PIN / Token"
+                 class="input input-xs input-bordered font-mono w-48" autocomplete="off" />
+          <button type="button" class="btn btn-xs btn-primary" onclick="applyOperatorToken()">Unlock</button>
+          <button type="button" class="btn btn-xs btn-ghost" onclick="clearOperatorToken()">Lock</button>
+        </div>
+      </div>
+
       <!-- Operational Gates & Halt Telemetry -->
       <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-3" id="v4-gates-grid">
         <div class="stat bg-base-100 rounded-box p-3 border border-base-300">
@@ -275,14 +290,14 @@
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('pins')">pins</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('shot')">shot</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('strobe')">strobe</button>
-          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('strobe live')">strobe live</button>
+          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('strobe_live')">strobe live</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('beam')">beam</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('detect')">detect</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('cam')">cam</button>
-          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('adc 0 4096')">adc 0</button>
-          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('adc ringtest 100')">adc ringtest 100</button>
+          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('adc0')">adc 0</button>
+          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('adc_ringtest')">adc ringtest 100</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('upd')">upd</button>
-          <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('cam trig 2000 5000')">cam trig (dry)</button>
+          <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('cam_trig_dry')">cam trig (dry)</button>
         </div>
 
         <pre id="v4-diag-output" class="bg-base-100 rounded-box p-2 text-xs font-mono border border-base-300 h-48 overflow-auto">Click any diagnostic command above to query Board 5…</pre>
@@ -316,7 +331,7 @@
           <div class="flex flex-wrap items-center gap-2">
             <label class="flex items-center gap-1 text-xs">
               Target A:
-              <input type="number" id="v4-cal-amps" value="9.0" min="1.0" max="9.0" step="0.5"
+              <input type="number" id="v4-cal-amps" value="9.0" min="2.0" max="9.0" step="0.5"
                      class="input input-xs input-bordered w-16 font-mono" />
             </label>
             <button type="button" class="btn btn-sm btn-warning gap-1" id="v4-cal-btn" onclick="runGuidedStrobeCal()">
@@ -407,17 +422,19 @@
             <label class="form-control">
               <span class="label-text text-xs">Image Path</span>
               <input type="text" id="v4-ota-path" placeholder="/var/lib/pitrac/ota_images/pitrac.bin"
+                     oninput="invalidateOtaApproval()"
                      class="input input-xs input-bordered font-mono" />
             </label>
             <label class="form-control">
               <span class="label-text text-xs">Expected SHA-256</span>
               <input type="text" id="v4-ota-sha" placeholder="64-hex SHA-256"
+                     oninput="invalidateOtaApproval()"
                      class="input input-xs input-bordered font-mono" />
             </label>
           </div>
 
           <label class="label cursor-pointer justify-start gap-2 py-0">
-            <input type="checkbox" id="v4-ota-allow-non-newer" class="checkbox checkbox-xs" />
+            <input type="checkbox" id="v4-ota-allow-non-newer" class="checkbox checkbox-xs" onchange="invalidateOtaApproval()" />
             <span class="label-text text-xs">Allow non-newer version (re-flash same or rollback image)</span>
           </label>
           <label class="label cursor-pointer justify-start gap-2 py-0">
@@ -437,6 +454,9 @@
             <button type="button" class="btn btn-sm btn-outline" id="v4-ota-reconcile-btn" onclick="runOtaReconcile()">
               3. Reconcile
             </button>
+            <button type="button" class="btn btn-sm btn-outline btn-error" id="v4-ota-abort-btn" onclick="runOtaAbort()">
+              Abort Staged
+            </button>
           </div>
         </div>
 
@@ -447,6 +467,6 @@
 </div>
 {% endblock %}
 
-{% block extra_js %}
+{% block extra_scripts %}
 <script src="/static/js/board_v4.js?v={{ asset_version }}"></script>
 {% endblock %}

@@ -9,7 +9,16 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Type
 from config_manager import HOST_ERROR, _is_valid_host, coerce
 from db.repositories import KeyValueRepository, SimulatorRepository
 from models import ShotData
-from sim_interface import STATUS_CONNECTED, STATUS_ERROR, STATUS_OFF, SimInterface
+from sim_interface import (
+    SEND_NOT_SENT,
+    SEND_SENT,
+    SEND_UNCERTAIN,
+    STATUS_CONNECTED,
+    STATUS_ERROR,
+    STATUS_OFF,
+    SendOutcome,
+    SimInterface,
+)
 from sims.e6_sim import E6Sim
 from sims.gspro_sim import GSProSim
 from sims.ogs_sim import OGSSim
@@ -294,9 +303,11 @@ class SimManager:
             logger.warning(f"sim {sim_id} disconnect failed: {e}")
 
     async def on_shot(self, shot: ShotData) -> None:
-        # A reload can drop or add a sim while a send is awaited
-        for sim_id, sim in list(self._sims.items()):
-            if sim.status != STATUS_CONNECTED:
+        # The compatibility entry point uses the same eligibility rules as persisted shots.
+        sims = self._sims.copy()
+        for sim_id, eligible, _reason in self.connected_targets_for_shot(shot):
+            sim = sims[sim_id]
+            if not eligible or self._sims.get(sim_id) is not sim or sim.status != STATUS_CONNECTED:
                 continue
             try:
                 await sim.send_shot(shot)
@@ -308,11 +319,14 @@ class SimManager:
         shot: ShotData,
         *,
         allow_partial_metrics: bool = False,
+        required_metrics: Tuple[str, ...] = ("speed", "vla", "hla", "spin"),
     ) -> Tuple[bool, str]:
         """Strict simulator delivery eligibility firewall (Rev 3.1 §7 D1).
 
         DRY, TEST, DARK, REPLAY, FAULT, and DUPLICATE events are NEVER eligible
-        for simulator delivery or partial-shot opt-in.
+        for simulator delivery or partial-shot opt-in. Per-connector required
+        metrics (including spin) are enforced BEFORE dispatch so null-metric shots
+        are withheld cleanly instead of crashing with TypeError -> UNKNOWN.
         """
         trigger_kind = str(getattr(shot, "trigger_kind", "DETECTED") or "").upper()
         strobe_mode = str(getattr(shot, "strobe_mode", "LIVE") or "").upper()
@@ -320,17 +334,30 @@ class SimManager:
             return False, f"trigger_kind={trigger_kind} excluded from simulators"
         if strobe_mode != "LIVE":
             return False, f"strobe_mode={strobe_mode} excluded from simulators"
-        if not bool(getattr(shot, "publish_eligible", True)):
+        if getattr(shot, "publish_eligible", True) is not True:
             return False, "publish_eligible=False"
 
-        mv = getattr(shot, "metric_validity", None) or {}
-        speed_ok = bool(mv.get("speed", shot.speed is not None)) and shot.speed is not None
-        vla_ok = bool(mv.get("vla", shot.launch_angle is not None)) and shot.launch_angle is not None
-        hla_ok = bool(mv.get("hla", shot.side_angle is not None)) and shot.side_angle is not None
-        if not speed_ok or not vla_ok:
+        raw_mv = getattr(shot, "metric_validity", {})
+        if not isinstance(raw_mv, dict):
+            return False, "malformed metric_validity (withheld fail-closed)"
+        mv = raw_mv or {}
+        metric_ok = {
+            "speed": (mv.get("speed", True) is True) and shot.speed is not None,
+            "vla": (mv.get("vla", True) is True) and shot.launch_angle is not None,
+            "hla": (mv.get("hla", True) is True) and shot.side_angle is not None,
+            "spin": (
+                (mv.get("spin", True) is True)
+                and shot.back_spin is not None
+                and shot.side_spin is not None
+            ),
+        }
+        if not metric_ok["speed"] or not metric_ok["vla"]:
             return False, "required speed/VLA metric UNAVAILABLE"
-        if not hla_ok and not allow_partial_metrics:
-            return False, "HLA metric UNAVAILABLE (withheld; never send fabricated 0.0)"
+        for m in required_metrics:
+            if m == "hla" and allow_partial_metrics:
+                continue
+            if not metric_ok.get(m, False):
+                return False, f"required metric '{m}' UNAVAILABLE (withheld; never send fabricated 0.0)"
         return True, ""
 
     def connected_targets_for_shot(self, shot: ShotData) -> List[Tuple[str, bool, str]]:
@@ -340,7 +367,15 @@ class SimManager:
             if sim.status != STATUS_CONNECTED:
                 continue
             allow_partial = bool(getattr(sim, "supports_partial_shots", False))
-            eligible, reason = self.evaluate_shot_eligibility(shot, allow_partial_metrics=allow_partial)
+            req_metrics = tuple(getattr(sim, "REQUIRED_METRICS", ("speed", "vla", "hla", "spin")))
+            eligible, reason = self.evaluate_shot_eligibility(
+                shot,
+                allow_partial_metrics=allow_partial,
+                required_metrics=req_metrics,
+            )
+            if eligible and hasattr(sim, "armed") and not bool(getattr(sim, "armed")):
+                eligible = False
+                reason = f"simulator '{sim_id}' is not armed"
             targets.append((sim_id, eligible, reason))
         return targets
 
@@ -353,26 +388,34 @@ class SimManager:
     ) -> None:
         """At-most-once per-connector dispatch AFTER atomic SQLite persist (Rev 3.1 §7 D1).
 
-        Transitions PENDING -> DISPATCHING before awaiting send_shot; marks SENT on ACK
-        or UNKNOWN on any error/cancellation (never auto-resending UNKNOWN).
+        Transitions PENDING -> DISPATCHING before awaiting send_shot; marks SENT only on
+        explicit SEND_SENT (or legacy None), WITHHELD on explicit SEND_NOT_SENT (e.g.
+        unarmed E6), or UNKNOWN on SEND_UNCERTAIN / error / cancellation.
         """
         for sim_id in target_sim_ids:
             sim = self._sims.get(sim_id)
             if sim is None or sim.status != STATUS_CONNECTED:
-                ledger_repo.mark_unknown(event_key, sim_id, "simulator disconnected before dispatch")
+                ledger_repo.mark_withheld(event_key, sim_id, "simulator disconnected before dispatch")
                 continue
             if not ledger_repo.claim_for_dispatch(event_key, sim_id):
                 # Already DISPATCHING, SENT, UNKNOWN, or WITHHELD -> enforce at-most-once!
                 continue
             try:
-                await sim.send_shot(shot)
+                outcome = await sim.send_shot(shot)
             except BaseException as exc:
                 ledger_repo.mark_unknown(event_key, sim_id, f"{type(exc).__name__}: {exc}")
                 logger.warning(f"sim {sim_id} send_shot uncertain for {event_key}; marked UNKNOWN: {exc}")
                 if isinstance(exc, asyncio.CancelledError):
                     raise
             else:
-                ledger_repo.mark_sent(event_key, sim_id)
+                if outcome is None or (isinstance(outcome, SendOutcome) and outcome.status == SEND_SENT):
+                    ledger_repo.mark_sent(event_key, sim_id)
+                elif isinstance(outcome, SendOutcome) and outcome.status == SEND_NOT_SENT:
+                    ledger_repo.mark_withheld(event_key, sim_id, outcome.detail or "connector did not send shot")
+                elif isinstance(outcome, SendOutcome) and outcome.status == SEND_UNCERTAIN:
+                    ledger_repo.mark_unknown(event_key, sim_id, outcome.detail or "connector reported uncertain send")
+                else:
+                    ledger_repo.mark_unknown(event_key, sim_id, f"unexpected send_shot outcome: {outcome!r}")
 
     async def on_status(self, result_type: str) -> None:
         ball_detected = _BALL_DETECTED_BY_STATUS.get(result_type)
@@ -398,8 +441,25 @@ class SimManager:
     def club(self) -> Optional[str]:
         return self._club
 
-    async def _record_result(self, sim_id: str, shot_id: int, data: Dict[str, Any]) -> None:
-        if self._on_result is not None:
+    async def _record_result(
+        self,
+        sim_id: str,
+        shot_id: int,
+        data: Dict[str, Any],
+        event_key: Optional[str] = None,
+    ) -> None:
+        if self._on_result is None:
+            return
+        try:
+            sig = inspect.signature(self._on_result)
+            accepts_kw = "event_key" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            accepts_kw = False
+        if accepts_kw:
+            await self._on_result(sim_id, shot_id, data, event_key=event_key)
+        else:
             await self._on_result(sim_id, shot_id, data)
 
     def set_club(self, sim_id: str, club: str) -> None:

@@ -53,10 +53,13 @@ using SameCameraSpinPredictFn = std::function<SpinPredictionOutput(
 struct V2ShotPipelineConfig {
     double max_sampson_px = 2.5;
     double max_reproj_px = 2.5;
+    // Competing cardinality-K 1-to-1 stereo matchings within this cost margin are rejected as ambiguous.
+    double stereo_ambiguity_margin_px = 0.75;
+    double nominal_flight_plane_y_m = 0.0;
     TriangulationMode triangulation_mode = TriangulationMode::kIdealPixel;
     PulseMatchConfig pulse_cfg{};
     SpinGateConfig spin_cfg{};
-    // Flight direction unit vector in horizontal world plane (+X = target for RH)
+    // Flight direction unit vector in horizontal world plane (+X = target for RH, -X for LH)
     Vec3d flight_dir_horiz_world = {1.0, 0.0, 0.0};
 };
 

@@ -23,6 +23,7 @@ def db(tmp_path):
 @pytest.fixture
 def legacy_dir(monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
     d = tmp_path / ".pitrac" / "config"
     d.mkdir(parents=True)
     return d
@@ -327,12 +328,13 @@ class TestConfigManager:
         assert KeyValueRepository(db, "settings").load() == {"gs_config.cameras.kCamera1Gain": 3.5}
         assert config_manager.get_config("gs_config.cameras.kCamera1Gain") == 3.5
 
-    @patch.dict(os.environ, {"HOME": "/test/home"})
-    def test_default_paths(self):
+    def test_default_paths(self, monkeypatch, tmp_path):
         """Test default configuration file paths"""
+        monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
         manager = ConfigManager()
 
-        assert "/test/home/.pitrac" in str(manager.user_settings_path)
+        assert manager.user_settings_path == tmp_path / ".pitrac/config/user_settings.json"
 
     def test_get_metadata(self, config_manager):
         """Test getting configuration metadata"""

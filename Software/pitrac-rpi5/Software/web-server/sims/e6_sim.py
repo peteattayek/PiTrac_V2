@@ -5,7 +5,15 @@ import logging
 from typing import Callable, Dict, Optional
 
 from models import ShotData
-from sim_interface import STATUS_CONNECTED, STATUS_CONNECTING, STATUS_ERROR
+from sim_interface import (
+    SEND_NOT_SENT,
+    SEND_SENT,
+    SEND_UNCERTAIN,
+    STATUS_CONNECTED,
+    STATUS_CONNECTING,
+    STATUS_ERROR,
+    SendOutcome,
+)
 from sims import e6_auth
 from sims.tcp_sim import HOST_FIELD, TcpSim, clamp, port_field, round1
 
@@ -30,6 +38,7 @@ def build_ball_data(shot: ShotData) -> Dict[str, object]:
 class E6Sim(TcpSim):
     type = "e6"
     display_name = "E6 Connect"
+    REQUIRED_METRICS = ("speed", "vla", "hla", "spin")
     FIELDS = [
         HOST_FIELD,
         port_field(2483),
@@ -51,6 +60,7 @@ class E6Sim(TcpSim):
         super().__init__(host, port)
         self.inter_message_delay_ms = max(0, int(inter_message_delay_ms))
         self.armed = False
+        self._sending = False
         self._on_club = on_club
         self._auth = auth
 
@@ -87,17 +97,30 @@ class E6Sim(TcpSim):
         await self._set_status(STATUS_ERROR, detail)
         self._teardown_socket()
 
-    async def send_shot(self, shot: ShotData) -> None:
+    async def send_shot(self, shot: ShotData) -> SendOutcome:
         if not self.armed:
             logger.warning("E6 shot not sent: E6 is not armed")
-            return
+            return SendOutcome(SEND_NOT_SENT, "E6 is not armed")
+        if self._writer is None:
+            return SendOutcome(SEND_NOT_SENT, "E6 not connected")
+        if self._sending:
+            return SendOutcome(SEND_NOT_SENT, "Another E6 shot is in progress")
+        self._sending = True
+        writer = self._writer
         delay = self.inter_message_delay_ms / 1000
-        await self._send_or_reconnect(build_ball_data(shot))
-        await asyncio.sleep(delay)
-        await self._send_or_reconnect({"Type": "SetClubData", "ClubData": _ZERO_CLUB_DATA})
-        await asyncio.sleep(delay)
-        await self._send_or_reconnect({"Type": "SendShot"})
-        await self._set_armed(False)
+        try:
+            await self._send_or_reconnect(build_ball_data(shot))
+            for message in ({"Type": "SetClubData", "ClubData": _ZERO_CLUB_DATA}, {"Type": "SendShot"}):
+                await asyncio.sleep(delay)
+                if self._writer is not writer or not self.armed:
+                    return SendOutcome(SEND_NOT_SENT, "E6 lost connection/arm before SendShot")
+                await self._send_or_reconnect(message)
+            await self._set_armed(False)
+            return SendOutcome(SEND_SENT)
+        except Exception as exc:
+            return SendOutcome(SEND_UNCERTAIN, f"E6 send interrupted: {exc}")
+        finally:
+            self._sending = False
 
     async def _on_message(self, obj: object, raw: str = "") -> None:
         if not isinstance(obj, dict):

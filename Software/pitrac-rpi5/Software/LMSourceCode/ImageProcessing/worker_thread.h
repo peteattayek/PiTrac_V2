@@ -46,6 +46,7 @@ public:
                         bool repeat_timer = false);
     ~TimedCallbackThread() override;
 
+    bool CreateThread() override;
     void ExitThread() override;
     void Process() override;
 

@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <set>
 
 namespace golf_sim::v4 {
 
@@ -67,6 +68,7 @@ HardwareProfileResult ResolveRuntimeHardwareProfile(
         std::string power_contract_str;
         std::string line;
         int lineno = 0;
+        std::set<std::string> keys;
 
         while (std::getline(in, line)) {
             ++lineno;
@@ -80,6 +82,10 @@ HardwareProfileResult ResolveRuntimeHardwareProfile(
             }
             std::string key = Trim(trimmed.substr(0, eq));
             std::string val = Unquote(Trim(trimmed.substr(eq + 1)));
+            if (val.empty() || !keys.insert(key).second) {
+                out.error = "FAIL-CLOSED: duplicate or empty profile field " + key;
+                return out;
+            }
             if (key == "HARDWARE_PROFILE") {
                 hp_name = val;
             } else if (key == "BOARD_VERSION") {
@@ -99,12 +105,22 @@ HardwareProfileResult ResolveRuntimeHardwareProfile(
             int bv = 4;
             if (!board_ver_str.empty()) {
                 try {
-                    bv = std::stoi(board_ver_str);
+                    size_t idx = 0;
+                    bv = std::stoi(board_ver_str, &idx);
+                    if (idx != board_ver_str.size()) {
+                        out.ok = false;
+                        out.error = "FAIL-CLOSED: trailing characters in BOARD_VERSION in " + profile_path;
+                        return out;
+                    }
                 } catch (...) {
                     out.ok = false;
                     out.error = "FAIL-CLOSED: invalid BOARD_VERSION in " + profile_path;
                     return out;
                 }
+            }
+            if (!power_contract_str.empty() && power_contract_str != "1") {
+                out.error = "FAIL-CLOSED: conflicting board_v4 power contract";
+                return out;
             }
             if (bv != 4) {
                 out.ok = false;
@@ -125,10 +141,21 @@ HardwareProfileResult ResolveRuntimeHardwareProfile(
         }
 
         if (hp_name == "legacy") {
+            if (marker_exists) {
+                out.ok = false;
+                out.error = "FAIL-CLOSED: HARDWARE_PROFILE=legacy conflicts with Board v4 marker " + marker_path;
+                return out;
+            }
             int bv = 3;
             if (!board_ver_str.empty()) {
                 try {
-                    bv = std::stoi(board_ver_str);
+                    size_t idx = 0;
+                    bv = std::stoi(board_ver_str, &idx);
+                    if (idx != board_ver_str.size()) {
+                        out.ok = false;
+                        out.error = "FAIL-CLOSED: trailing characters in BOARD_VERSION in " + profile_path;
+                        return out;
+                    }
                 } catch (...) {
                     out.ok = false;
                     out.error = "FAIL-CLOSED: invalid BOARD_VERSION in " + profile_path;
@@ -140,9 +167,11 @@ HardwareProfileResult ResolveRuntimeHardwareProfile(
                 out.error = "FAIL-CLOSED: HARDWARE_PROFILE=legacy conflicts with BOARD_VERSION=" + std::to_string(bv);
                 return out;
             }
-            if (configured_board_version.has_value() && *configured_board_version == 4) {
+            if ((!power_contract_str.empty() && power_contract_str != "0") ||
+                (configured_board_version && (*configured_board_version < 1 || *configured_board_version > 3 ||
+                 (!board_ver_str.empty() && *configured_board_version != bv)))) {
                 out.ok = false;
-                out.error = "FAIL-CLOSED: profile is legacy but runtime config sets kConnectionBoardVersion=4";
+                out.error = "FAIL-CLOSED: conflicting legacy board version or power contract";
                 return out;
             }
             out.ok = true;
@@ -158,7 +187,7 @@ HardwareProfileResult ResolveRuntimeHardwareProfile(
     }
 
     // Profile file missing: fail closed if ANY Board v4 evidence exists!
-    if (marker_exists || (configured_board_version.has_value() && *configured_board_version == 4)) {
+    if (marker_exists || (configured_board_version && (*configured_board_version < 1 || *configured_board_version > 3))) {
         out.ok = false;
         out.error = "FAIL-CLOSED: " + profile_path +
                     " is missing on a Board v4 host (refusing silent fallback to legacy GPIO/SPI)";

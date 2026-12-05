@@ -113,19 +113,28 @@ def _client(server_instance):
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=server_instance.app), base_url="http://test")
 
 
-def _install_on_shot_spy(server_instance):
-    """Replace sim_manager.on_shot with an async spy that records its calls."""
+def _install_connected_sim_spy(server_instance, sim_id="sim-spy", *, on_send=None):
+    """Register a connected spy simulator in sim_manager to observe persist-first post-commit dispatch."""
     calls = []
 
-    async def spy(shot):
-        calls.append(shot)
+    class _SpySim:
+        status = "connected"
+        REQUIRED_METRICS = ("speed", "vla", "hla", "spin")
 
-    server_instance.sim_manager.on_shot = spy
+        def info(self):
+            return {"status": self.status, "detail": ""}
+
+        async def send_shot(self, shot):
+            if on_send is not None:
+                on_send(shot)
+            calls.append(shot)
+
+    server_instance.sim_manager._sims[sim_id] = _SpySim()
     return calls
 
 
 def _wait_for(predicate, timeout=1.0):
-    """Poll until predicate() is true or timeout, so the fire-and-forget task can run."""
+    """Poll until predicate() is true or timeout, so the post-commit dispatch task can run."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if predicate():
@@ -135,8 +144,8 @@ def _wait_for(predicate, timeout=1.0):
 
 
 def test_real_shot_is_forwarded_to_sims(client, server_instance):
-    # result_type 7 = "Hit" with no fake-hit message -> a real shot
-    calls = _install_on_shot_spy(server_instance)
+    # result_type 7 = "Hit" with valid metrics -> persisted first, then dispatched to connected sims
+    calls = _install_connected_sim_spy(server_instance)
 
     r = client.post("/api/internal/shot-result", json={
         "result_type": 7,
@@ -154,7 +163,7 @@ def test_real_shot_is_forwarded_to_sims(client, server_instance):
 
 
 def test_club_change_is_not_forwarded_to_sims(client, server_instance):
-    calls = _install_on_shot_spy(server_instance)
+    calls = _install_connected_sim_spy(server_instance)
 
     r = client.post("/api/internal/shot-result", json={
         "result_type": 10,
@@ -163,14 +172,19 @@ def test_club_change_is_not_forwarded_to_sims(client, server_instance):
     assert r.status_code == 200
 
     # Give any erroneously-scheduled task a chance to run, then confirm none did.
-    _wait_for(lambda: len(calls) > 0)
+    _wait_for(lambda: len(calls) > 0, timeout=0.05)
     assert calls == []
 
 
 def test_sims_get_unrounded_values(client, server_instance):
-    calls = _install_on_shot_spy(server_instance)
+    calls = _install_connected_sim_spy(server_instance)
     client.post("/api/internal/shot-result", json={
-        "result_type": 7, "speed_mps": 65.0, "launch_angle": 12.25, "side_angle": -2.15,
+        "result_type": 7,
+        "speed_mps": 65.0,
+        "launch_angle": 12.25,
+        "side_angle": -2.15,
+        "back_spin": 2800,
+        "side_spin": -150,
     })
     assert _wait_for(lambda: len(calls) == 1)
     assert calls[0].speed == pytest.approx(65.0 * 2.23694)
@@ -188,16 +202,31 @@ def test_status_reply_carries_armed_and_club(client, server_instance):
     assert r.json() == {"status": "ok", "armed": True, "club": "putter"}
 
 
-def test_sims_are_not_held_up_by_the_shot_insert(client, server_instance):
-    calls = _install_on_shot_spy(server_instance)
-    sims_called_during_insert = []
+def test_sims_dispatch_runs_post_commit_after_shot_persists(client, server_instance):
+    """Persist-first invariant: shot + event + ledger rows are committed in SQLite BEFORE send_shot runs."""
+    db_state_at_dispatch = []
 
-    def slow_persist(*args):
-        sims_called_during_insert.append(_wait_for(lambda: len(calls) == 1))
+    def observe_committed_row(shot):
+        ev = server_instance.shot_repo.get_event(shot.event_key)
+        persisted = server_instance.shot_repo.get(shot.shot_id)
+        ledger = server_instance.sim_delivery_ledger.list_for_event(shot.event_key)
+        db_state_at_dispatch.append((ev is not None, persisted is not None, ledger[0]["state"] if ledger else None))
 
-    server_instance._persist_shot = slow_persist
-    client.post("/api/internal/shot-result", json={"result_type": 7, "speed_mps": 45.0})
-    assert sims_called_during_insert == [True]
+    calls = _install_connected_sim_spy(server_instance, on_send=observe_committed_row)
+    r = client.post("/api/internal/shot-result", json={
+        "result_type": 7,
+        "event_key": "persist-first-check-1",
+        "speed_mps": 45.0,
+        "launch_angle": 12.0,
+        "side_angle": 0.5,
+        "back_spin": 2400,
+        "side_spin": 50,
+    })
+    assert r.status_code == 200
+    assert _wait_for(lambda: len(calls) == 1)
+    assert db_state_at_dispatch == [(True, True, "DISPATCHING")]
+    ledger_after = server_instance.sim_delivery_ledger.list_for_event("persist-first-check-1")
+    assert ledger_after[0]["state"] == "SENT"
 
 
 def test_club_change_is_not_shown_on_the_dashboard(client, server_instance):

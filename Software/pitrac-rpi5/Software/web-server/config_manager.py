@@ -18,6 +18,7 @@ import os
 import re
 from datetime import datetime
 from pathlib import Path
+from hardware_profile import BOARD_VERSION_CONFIG_ALIASES
 from threading import RLock
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -51,6 +52,17 @@ def _deep_merge(base: Dict, override: Dict) -> Dict:
         else:
             result[key] = value
     return result
+
+
+def _get_from_dict(d: Dict[str, Any], key: str) -> Any:
+    """Get value from nested dictionary using dot notation, or None if missing."""
+    current: Any = d
+    for part in key.split("."):
+        if isinstance(current, dict) and part in current:
+            current = current[part]
+        else:
+            return None
+    return current
 
 
 def _set_in_dict(d: Dict[str, Any], key: str, value: Any) -> bool:
@@ -163,6 +175,70 @@ def _unflatten(flat: Dict[str, Any]) -> Dict[str, Any]:
     return nested
 
 
+_V4_CAL_ROOT = "gs_config.board_v4.calibration"
+_V4_ACTIVE_RECORDS = ("cam0.intrinsics", "cam1.intrinsics", "stereo")
+
+
+def _canonicalize_import_tree(raw: Dict[str, Any], skipped: Dict[str, str]) -> Dict[str, Any]:
+    """Canonicalize nested, flat dotted, or mixed import dicts into one nested tree.
+
+    Rejects duplicate conflicting flat/nested keys and leaf-vs-subtree collisions
+    before reserved calibration/identity sections are extracted and validated.
+    """
+    canonical_flat: Dict[str, Any] = {}
+    conflicted: set[str] = set()
+    malformed: set[str] = set()
+
+    def _walk(node: Dict[str, Any], prefix: str) -> None:
+        for key, value in node.items():
+            if not isinstance(key, str) or not key:
+                bad_key = f"{prefix}.{key}" if prefix else str(key)
+                malformed.add(bad_key)
+                skipped[bad_key] = "Invalid empty or non-string config key"
+                continue
+            full_key = f"{prefix}.{key}" if prefix else key
+            if any(seg == "" for seg in full_key.split(".")):
+                malformed.add(full_key)
+                skipped[full_key] = "Malformed config key path"
+                continue
+            if isinstance(value, dict) and value:
+                _walk(value, full_key)
+                continue
+            # Empty objects in calibration evidence are explicit values, not omissions.
+            if isinstance(value, dict) and not full_key.startswith(_V4_CAL_ROOT + "."):
+                continue
+            if full_key in canonical_flat:
+                conflicted.add(full_key)
+            canonical_flat[full_key] = value
+
+    _walk(raw, "")
+    # Test actual ancestors; an unrelated sibling (e.g. x-legacy) can sort
+    # between a scalar x and x.child. Never let insertion order pick a winner.
+    prefix_conflicts: set[str] = set()
+    for path in canonical_flat:
+        ancestor = path
+        while "." in ancestor:
+            ancestor = ancestor.rsplit(".", 1)[0]
+            if ancestor in canonical_flat:
+                prefix_conflicts.update((ancestor, path))
+    for key in sorted(conflicted | prefix_conflicts):
+        del canonical_flat[key]
+        skipped[key] = ("Conflicting leaf and nested import key" if key in prefix_conflicts
+                        else "Conflicting duplicate flat/nested import key")
+
+    # Dropping only an ambiguous optional field (e.g. passed=False) could promote
+    # a failed calibration. Reject its enclosing record; keep unrelated records.
+    bad_paths = malformed | conflicted | prefix_conflicts
+    if bad_paths:
+        for active in _V4_ACTIVE_RECORDS:
+            for name in (active, active + "_previous"):
+                root = f"{_V4_CAL_ROOT}.{name}"
+                if any(key == root or key.startswith(root + ".") for key in bad_paths):
+                    skipped[root] = "Malformed or conflicting keys in calibration record"
+                    canonical_flat = {k: v for k, v in canonical_flat.items() if k != root and not k.startswith(root + ".")}
+    return _unflatten(canonical_flat)
+
+
 class ConfigurationManager:
     """Manages PiTrac configuration stored in SQLite"""
 
@@ -186,6 +262,7 @@ class ConfigurationManager:
         self.calibration_data: Dict[str, Any] = {}
         self.merged_config: Dict[str, Any] = {}
         self.transient_overrides: Dict[str, Any] = {}
+        self._provisioned_board_v4: bool = False
 
         self.restart_required_params = self._load_restart_required_params()
 
@@ -337,8 +414,28 @@ class ConfigurationManager:
         # Apply calibration data (persistent layer)
         config = _deep_merge(config, self.calibration_data)
 
-        # Then apply user overrides (highest priority)
-        return _deep_merge(config, self.user_settings)
+        # Then apply user overrides (highest priority).
+        merged = _deep_merge(config, self.user_settings)
+        tree = _get_from_dict(merged, _V4_CAL_ROOT)
+        if isinstance(tree, dict):
+            # Older databases and first-start legacy JSON predate the current import
+            # rules. Guard the effective view (including /api/internal/config), without
+            # rewriting the stored evidence/backups or minting replacement bindings.
+            from v2_calibration_importer import validate_v2_calibration_tree_for_bulk_import
+
+            active: Dict[str, Any] = {}
+            for key in _V4_ACTIVE_RECORDS:
+                record = _get_from_dict(tree, key)
+                if isinstance(record, dict) and str(record.get("status", "")).strip().lower() == "validated":
+                    _set_in_dict(active, key, record)
+            rejected: Dict[str, str] = {}
+            validate_v2_calibration_tree_for_bulk_import(active, rejected)
+            overlay: Dict[str, Any] = {}
+            for path, reason in rejected.items():
+                _set_in_dict(overlay, path, {"status": "invalidated", "invalidation_reason": reason})
+            if overlay:
+                merged = _deep_merge(merged, overlay)
+        return merged
 
     def register_callback(self, key_pattern: str, callback: Callable[[str, Any], None]) -> None:
         """Register callback for configuration updates matching pattern
@@ -496,6 +593,17 @@ class ConfigurationManager:
         result = None
 
         with self._lock:
+            reserved = "gs_config.board_v4.calibration"
+            if key == reserved or key.startswith(reserved + ".") or reserved.startswith(key + "."):
+                return False, "Board v4 calibration must be imported through validated calibration endpoints", False
+
+            if (
+                self._is_board_v4_provisioned()
+                and key in BOARD_VERSION_CONFIG_ALIASES
+                and str(value).strip() != "4"
+            ):
+                return False, "Cannot change kConnectionBoardVersion away from 4 on a Board v4 provisioned host", False
+
             default_value = self.get_default(key)
             is_calibration = self._is_calibration_field(key)
 
@@ -629,12 +737,44 @@ class ConfigurationManager:
         for key in keys_to_delete:
             del d[key]
 
+    def set_provisioned_hardware_profile(self, profile: Any) -> None:
+        """Bind runtime provisioned hardware profile so reset_all()/import_config() preserve board identity."""
+        with self._lock:
+            self._provisioned_board_v4 = bool(getattr(profile, "is_board_v4", False))
+
+    def _is_board_v4_provisioned(self) -> bool:
+        if self._provisioned_board_v4:
+            return True
+        for key in BOARD_VERSION_CONFIG_ALIASES:
+            cur = _get_from_dict(self.user_settings, key)
+            if cur is not None and str(cur).strip() == "4":
+                return True
+        prof_path = Path(os.environ.get("PITRAC_HARDWARE_PROFILE_FILE") or "/etc/pitrac/hardware-profile.conf")
+        marker_path = Path(os.environ.get("PITRAC_V4_MARKER_FILE") or "/etc/pitrac/v4-provisioned")
+        if marker_path.exists():
+            return True
+        try:
+            if prof_path.exists() and "HARDWARE_PROFILE=board_v4" in prof_path.read_text(encoding="utf-8"):
+                return True
+        except OSError:
+            pass
+        return False
+
+    def _preserved_board_identity_flat(self) -> Dict[str, Any]:
+        if not self._is_board_v4_provisioned():
+            return {}
+        preserved: Dict[str, Any] = {"gs_config.strobing.kConnectionBoardVersion": "4"}
+        if _get_from_dict(self.user_settings, "gs_config.modes.kConnectionBoardVersion") is not None:
+            preserved["gs_config.modes.kConnectionBoardVersion"] = "4"
+        return preserved
+
     def reset_all(self) -> Tuple[bool, str]:
-        """Reset all user settings to defaults"""
+        """Reset all user settings to defaults while preserving provisioned Board v4 identity."""
         with self._lock:
             before = self.merged_config
-            self._settings.replace_all({})
-            self.user_settings = {}
+            preserved = self._preserved_board_identity_flat()
+            self._settings.replace_all(preserved)
+            self.user_settings = _unflatten(preserved) if preserved else {}
             self._rebuild_merged_config()
             after = self.merged_config
         self._notify_changed(before, after)
@@ -980,6 +1120,8 @@ class ConfigurationManager:
         Returns:
             Tuple of (success, message, skipped keys with the reason each was not imported)
         """
+        from v2_calibration_importer import validate_v2_calibration_tree_for_bulk_import
+
         skipped: Dict[str, str] = {}
         with self._lock:
             try:
@@ -988,12 +1130,37 @@ class ConfigurationManager:
 
                 new_user = None
                 new_cal = None
+                is_v4 = self._is_board_v4_provisioned()
 
                 if isinstance(import_data.get("user_settings"), dict):
-                    new_user = self._coerce_imported(import_data["user_settings"], skipped)
+                    user_copy = _canonicalize_import_tree(copy.deepcopy(import_data["user_settings"]), skipped)
+                    # Board v4 calibration records MUST live under calibration_data and pass strict validation.
+                    if self._delete_from_dict(user_copy, "gs_config.board_v4.calibration"):
+                        skipped["gs_config.board_v4.calibration"] = (
+                            "Board v4 calibration records are not allowed in user_settings; use validated calibration_data"
+                        )
+                    new_user = self._coerce_imported(user_copy, skipped)
+                    if is_v4:
+                        for alias in BOARD_VERSION_CONFIG_ALIASES:
+                            imported_ver = _get_from_dict(new_user, alias)
+                            if imported_ver is not None and str(imported_ver).strip() != "4":
+                                skipped[alias] = "Preserved Board v4 identity (cannot import non-4 board version)"
+                                self._delete_from_dict(new_user, alias)
+                        _set_in_dict(new_user, "gs_config.strobing.kConnectionBoardVersion", "4")
 
                 if isinstance(import_data.get("calibration_data"), dict):
-                    new_cal = self._coerce_imported(import_data["calibration_data"], skipped)
+                    cal_copy = _canonicalize_import_tree(copy.deepcopy(import_data["calibration_data"]), skipped)
+                    v4_cal_tree = _get_from_dict(cal_copy, "gs_config.board_v4.calibration")
+                    self._delete_from_dict(cal_copy, "gs_config.board_v4.calibration")
+                    new_cal = self._coerce_imported(cal_copy, skipped)
+                    if is_v4:
+                        for alias in BOARD_VERSION_CONFIG_ALIASES:
+                            if self._delete_from_dict(new_cal, alias):
+                                skipped[alias] = "Hardware identity is not calibration data"
+                    if v4_cal_tree is not None:
+                        validated_v4_cal = validate_v2_calibration_tree_for_bulk_import(v4_cal_tree, skipped)
+                        if validated_v4_cal is not None:
+                            _set_in_dict(new_cal, "gs_config.board_v4.calibration", validated_v4_cal)
 
                 with self._db.transaction() as conn:
                     if new_user is not None:

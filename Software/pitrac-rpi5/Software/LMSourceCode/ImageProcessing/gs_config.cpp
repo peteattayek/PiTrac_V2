@@ -6,6 +6,7 @@
 #ifdef __unix__  // Ignore in Windows environment
 #endif
 #include <boost/foreach.hpp>
+#include <cmath>
 #include <cstdlib>
 #include <memory>
 #include <fstream>
@@ -17,6 +18,7 @@
 #include "gs_ui_system.h"
 #include "gs_config.h"
 #include "gs_options.h"
+#include "v4_bounds_checks.hpp"
 
 // Having to set the constants in this way creates more entanglement than we'd like.  TBD - Re-architect
 #include "libcamera_interface.h"
@@ -291,12 +293,26 @@ bool GolfSimConfiguration::ReadValues() {
 
 	 void GolfSimConfiguration::SetConstant(const std::string& tag_name, cv::Vec3d& vec) {
 		 try {
-			 int i = 0;
+			 cv::Vec3d tmp{};
+			 size_t i = 0;
 			 for (boost::property_tree::ptree::value_type& element : configuration_root_.get_child(tag_name)) {
-				 // vec[i] = std::stod(element.second.data());
-				 vec[i] = element.second.get_value<double>();
+				 if (i >= 3) {
+					 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): array exceeds Vec3d length 3");
+					 return;
+				 }
+				 const double v = element.second.get_value<double>();
+				 if (!std::isfinite(v)) {
+					 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): non-finite Vec3d element");
+					 return;
+				 }
+				 tmp[static_cast<int>(i)] = v;
 				 i++;
 			 }
+			 if (!golf_sim::bounds::ValidateFixedConfigArrayCount(i, 3)) {
+				 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): expected 3 elements for Vec3d, got " + std::to_string(i));
+				 return;
+			 }
+			 vec = tmp;
 		 }
 		 catch (std::exception const& e)
 		 {
@@ -306,12 +322,26 @@ bool GolfSimConfiguration::ReadValues() {
 
 	 void GolfSimConfiguration::SetConstant(const std::string& tag_name, cv::Vec3f& vec) {
 		 try {
-			 int i = 0;
+			 cv::Vec3f tmp{};
+			 size_t i = 0;
 			 for (boost::property_tree::ptree::value_type& element : configuration_root_.get_child(tag_name)) {
-				 // vec[i] = std::stod(element.second.data());
-				 vec[i] = element.second.get_value<float>();
+				 if (i >= 3) {
+					 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): array exceeds Vec3f length 3");
+					 return;
+				 }
+				 const float v = element.second.get_value<float>();
+				 if (!std::isfinite(v)) {
+					 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): non-finite Vec3f element");
+					 return;
+				 }
+				 tmp[static_cast<int>(i)] = v;
 				 i++;
 			 }
+			 if (!golf_sim::bounds::ValidateFixedConfigArrayCount(i, 3)) {
+				 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): expected 3 elements for Vec3f, got " + std::to_string(i));
+				 return;
+			 }
+			 vec = tmp;
 		 }
 		 catch (std::exception const& e)
 		 {
@@ -321,12 +351,26 @@ bool GolfSimConfiguration::ReadValues() {
 
 	 void GolfSimConfiguration::SetConstant(const std::string& tag_name, cv::Vec2d& vec) {
 		 try {
-			 int i = 0;
+			 cv::Vec2d tmp{};
+			 size_t i = 0;
 			 for (boost::property_tree::ptree::value_type& element : configuration_root_.get_child(tag_name)) {
-				 // vec[i] = std::stod(element.second.data());
-				 vec[i] = element.second.get_value<double>();
+				 if (i >= 2) {
+					 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): array exceeds Vec2d length 2");
+					 return;
+				 }
+				 const double v = element.second.get_value<double>();
+				 if (!std::isfinite(v)) {
+					 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): non-finite Vec2d element");
+					 return;
+				 }
+				 tmp[static_cast<int>(i)] = v;
 				 i++;
 			 }
+			 if (!golf_sim::bounds::ValidateFixedConfigArrayCount(i, 2)) {
+				 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): expected 2 elements for Vec2d, got " + std::to_string(i));
+				 return;
+			 }
+			 vec = tmp;
 		 }
 		 catch (std::exception const& e)
 		 {
@@ -336,11 +380,21 @@ bool GolfSimConfiguration::ReadValues() {
 
 	 void GolfSimConfiguration::SetConstant(const std::string& tag_name, std::vector<float>& vec) {
 		 try {
-			 int i = 0;
+			 constexpr size_t kMaxConfigFloatVec = 256u;
+			 std::vector<float> tmp;
 			 for (boost::property_tree::ptree::value_type& element : configuration_root_.get_child(tag_name)) {
-				 vec.push_back( element.second.get_value<float>() );
-				 i++;
+				 if (!golf_sim::bounds::ValidateDynamicConfigVectorCount(tmp.size() + 1u, kMaxConfigFloatVec)) {
+					 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): vector exceeds maximum bound");
+					 return;
+				 }
+				 const float v = element.second.get_value<float>();
+				 if (!std::isfinite(v)) {
+					 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): non-finite float element");
+					 return;
+				 }
+				 tmp.push_back(v);
 			 }
+			 vec = std::move(tmp);
 		 }
 		 catch (std::exception const& e)
 		 {
@@ -350,17 +404,36 @@ bool GolfSimConfiguration::ReadValues() {
 
 	 void GolfSimConfiguration::SetConstant(const std::string& tag_name, std::vector<cv::Vec3d>& matrix) {
 		 try {
-			 int x = 0;
+			 std::vector<cv::Vec3d> tmp = matrix;
+			 size_t x = 0;
 			 for (boost::property_tree::ptree::value_type& row : configuration_root_.get_child(tag_name))
 			 {
-				 int y = 0;
+				 if (x >= tmp.size()) {
+					 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): row count exceeds preallocated vector<Vec3d> size");
+					 return;
+				 }
+				 size_t y = 0;
 				 for (boost::property_tree::ptree::value_type& cell : row.second)
 				 {
-					 matrix[x][y] = cell.second.get_value<double>();
+					 if (y >= 3) {
+						 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): column count exceeds Vec3d length 3");
+						 return;
+					 }
+					 const double v = cell.second.get_value<double>();
+					 if (!std::isfinite(v)) {
+						 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): non-finite matrix element");
+						 return;
+					 }
+					 tmp[x][static_cast<int>(y)] = v;
 					 y++;
+				 }
+				 if (!golf_sim::bounds::ValidateFixedConfigArrayCount(y, 3)) {
+					 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): expected 3 columns per Vec3d row");
+					 return;
 				 }
 				 x++;
 			 }
+			 matrix = std::move(tmp);
 		 }
 		 catch (std::exception const& e)
 		 {
@@ -369,13 +442,27 @@ bool GolfSimConfiguration::ReadValues() {
 	 }
 
 	 void GolfSimConfiguration::SetConstant(const std::string& tag_name, cv::Mat& matrix) {
+		 if (matrix.empty() || matrix.type() != CV_64FC1) {
+			 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): target cv::Mat must be non-empty CV_64FC1");
+			 return;
+		 }
 		 bool is_1D = (matrix.rows == 1);
 
 		 try {
+			 cv::Mat tmp = matrix.clone();
 			 if (is_1D) {
 				 int i = 0;
 				 for (boost::property_tree::ptree::value_type& element : configuration_root_.get_child(tag_name)) {
-					 matrix.at<double>(0, i) = element.second.get_value<double>();
+					 if (!golf_sim::bounds::ValidateMatrixIndex(0, i, tmp.rows, tmp.cols)) {
+						 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): 1D cv::Mat index out of bounds");
+						 return;
+					 }
+					 const double v = element.second.get_value<double>();
+					 if (!std::isfinite(v)) {
+						 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): non-finite 1D cv::Mat element");
+						 return;
+					 }
+					 tmp.at<double>(0, i) = v;
 					 i++;
 				 }
 			 }
@@ -386,12 +473,22 @@ bool GolfSimConfiguration::ReadValues() {
 					 int y = 0;
 					 for (boost::property_tree::ptree::value_type& cell : row.second)
 					 {
-						 matrix.at<double>(x, y) = cell.second.get_value<double>();
+						 if (!golf_sim::bounds::ValidateMatrixIndex(x, y, tmp.rows, tmp.cols)) {
+							 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): 2D cv::Mat index out of bounds");
+							 return;
+						 }
+						 const double v = cell.second.get_value<double>();
+						 if (!std::isfinite(v)) {
+							 GS_LOG_MSG(error, "GolfSimConfiguration::SetConstant(" + tag_name + "): non-finite 2D cv::Mat element");
+							 return;
+						 }
+						 tmp.at<double>(x, y) = v;
 						 y++;
 					 }
 					 x++;
 				 }
 			 }
+			 tmp.copyTo(matrix);
 		 }
 		 catch (std::exception const& e)
 		 {

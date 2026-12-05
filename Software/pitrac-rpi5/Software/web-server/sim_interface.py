@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import logging
 from abc import ABC, abstractmethod
-from typing import Awaitable, Callable, Dict, List, Optional
+from dataclasses import dataclass
+from typing import Awaitable, Callable, Dict, List, Optional, Tuple
 
 from models import ShotData
 
@@ -15,6 +16,18 @@ STATUS_CONNECTING = "connecting"
 STATUS_CONNECTED = "connected"
 STATUS_ERROR = "error"
 
+SEND_SENT = "sent"
+SEND_NOT_SENT = "not_sent"
+SEND_UNCERTAIN = "uncertain"
+
+
+@dataclass(frozen=True)
+class SendOutcome:
+    """Explicit simulator send_shot outcome so unsent shots are never misclassified as SENT."""
+
+    status: str  # SEND_SENT | SEND_NOT_SENT | SEND_UNCERTAIN
+    detail: str = ""
+
 
 class SimInterface(ABC):
     """Base for a single simulator output target.
@@ -25,6 +38,8 @@ class SimInterface(ABC):
 
     type = "sim"
     display_name = "Simulator"
+    # Metrics that must be valid/non-null before send_shot() is invoked.
+    REQUIRED_METRICS: Tuple[str, ...] = ("speed", "vla", "hla", "spin")
     # The settings form: [{key, label, type ("host" or "integer"), default, required, min, max, advanced}]
     FIELDS: List[Dict[str, object]] = []
 

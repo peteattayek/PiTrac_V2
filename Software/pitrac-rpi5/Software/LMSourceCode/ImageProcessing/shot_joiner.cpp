@@ -46,12 +46,18 @@ bool ShotJoiner::RecoverAfterAmbiguity(bool full_stream_reset, std::string& erro
         return false;
     }
 
-    // Step 2: Drain/discard any retained MCU shot report from the ambiguous generation
-    // so it can never be mistaken for generation B's report!
+    // Step 2: Verify and record any retained MCU shot report from the ambiguous generation
+    // so it can never be mistaken for generation B's report! Fail closed if query fails.
     std::optional<BoardShotReport> stale_report;
     std::string fetch_err;
-    if (board_.FetchRetainedReport(stale_report, fetch_err) && stale_report.has_value()) {
+    if (!board_.FetchRetainedReport(stale_report, fetch_err)) {
+        error_out = "Failed to verify retained shot report during recovery: " + fetch_err;
+        recovery_required_ = true;
+        return false;
+    }
+    if (stale_report.has_value()) {
         seen_reports_.insert({stale_report->mcu_session, stale_report->shot_seq});
+        pre_arm_report_ = stale_report;
     }
 
     // Step 3: Resynchronize both cameras to known-idle (full STREAMOFF->STREAMON->I2C slave
@@ -74,7 +80,36 @@ bool ShotJoiner::RecoverAfterAmbiguity(bool full_stream_reset, std::string& erro
     return true;
 }
 
-bool ShotJoiner::ArmNextGeneration(bool strobe_live, uint32_t& generation_out, std::string& error_out) {
+bool ShotJoiner::MatchesPreArmBaseline(const BoardShotReport& rep) const {
+    if (!pre_arm_report_.has_value()) return false;
+    const auto& base = *pre_arm_report_;
+    if (rep.shot_seq != base.shot_seq) return false;
+    if (base.board_uid.has_value() && rep.board_uid.has_value() && *base.board_uid != *rep.board_uid) {
+        return false;
+    }
+    if (base.mcu_timestamp_ms.has_value() && rep.mcu_timestamp_ms.has_value() &&
+        *base.mcu_timestamp_ms != *rep.mcu_timestamp_ms) {
+        return false;
+    }
+    if (rep.mcu_session == base.mcu_session) {
+        return true;
+    }
+    // Before boardd's first ticketed CLI command, last_ticket_session is 0. Once `arm_shot`
+    // issues `shot arm`, boardd populates ticket_session while the MCU's non-destructive
+    // LINK_SHOT_REPORT register still holds the pre-arm shot_seq & payload.
+    if (base.mcu_session == 0 &&
+        (!expected_ticket_session_.has_value() || rep.mcu_session == *expected_ticket_session_)) {
+        return rep.trigger_kind == base.trigger_kind &&
+               rep.strobe_mode == base.strobe_mode &&
+               rep.cam_outcome == base.cam_outcome &&
+               rep.completion_state == base.completion_state &&
+               std::abs(rep.t_cam_combined_us - base.t_cam_combined_us) <= 1e-6;
+    }
+    return false;
+}
+
+bool ShotJoiner::ArmNextGeneration(bool strobe_live, uint32_t& generation_out, std::string& error_out,
+                                   std::optional<int64_t> ready_until_ms) {
     if (recovery_required_) {
         error_out = "BLOCKED: RecoverAfterAmbiguity() (MCU disarm verify + camera resync) required before rearming";
         return false;
@@ -83,39 +118,95 @@ bool ShotJoiner::ArmNextGeneration(bool strobe_live, uint32_t& generation_out, s
         error_out = "A shot generation is already armed";
         return false;
     }
+    if (board_.IsLeaseLost()) {
+        error_out = "SHOT_SESSION lease lost; cannot arm generation";
+        return false;
+    }
 
-    // Verify known-idle camera baseline BEFORE arming MCU.
+    // Step 1: Verify known-idle camera baseline BEFORE arming MCU.
     if (!backend_.DrainToIdle(50, seq0_base_, seq1_base_, error_out)) {
         return false;
     }
 
-    // Snapshot any pre-existing retained MCU shot report BEFORE arming so a
-    // non-destructive-read LINK_SHOT_REPORT register from an earlier shot can
-    // never be mistaken for this newly armed generation.
-    {
-        std::optional<BoardShotReport> pre_rep;
-        std::string pre_err;
-        if (board_.FetchRetainedReport(pre_rep, pre_err) && pre_rep.has_value()) {
-            seen_reports_.insert({pre_rep->mcu_session, pre_rep->shot_seq});
-        }
-    }
-
+    // Step 2: Require verified, fresh, fault-free board status BEFORE arming MCU.
     BoardStatusSnapshot st{};
-    if (board_.PollFreshStatus(st)) {
-        if (st.reconcile_required || st.fault_code != 0) {
-            error_out = "Board faulted or requires reconciliation before arming";
-            return false;
-        }
-        has_transport_epoch_ = true;
-        last_transport_epoch_ = st.transport_epoch;
+    if (!board_.PollFreshStatus(st) || !st.reachable || st.stale) {
+        error_out = "Pre-arm board status verification failed or stale: " + st.error;
+        return false;
+    }
+    if (st.reconcile_required || st.fault_code != 0) {
+        error_out = "Board faulted or requires reconciliation before arming";
+        return false;
+    }
+    if (has_transport_epoch_ && st.transport_epoch != last_transport_epoch_) {
+        // Transport epoch advanced cleanly between recovered generations: reset session tracking.
+        last_known_report_session_.reset();
+        seen_reports_.clear();
+    }
+    has_transport_epoch_ = true;
+    last_transport_epoch_ = st.transport_epoch;
+    expected_ticket_session_ = st.ticket_session;
+
+    // Step 3: Snapshot any pre-existing retained MCU shot report BEFORE arming.
+    // MUST succeed (fail closed if RPC fails) so an unverified pre-arm register
+    // can never leak into the new generation.
+    std::optional<BoardShotReport> pre_rep;
+    std::string pre_err;
+    if (!board_.FetchRetainedReport(pre_rep, pre_err)) {
+        error_out = "Pre-arm retained shot report baseline query failed: " + pre_err;
+        return false;
+    }
+    if (pre_rep && pre_rep->mcu_session && expected_ticket_session_.value_or(0) &&
+        pre_rep->mcu_session != *expected_ticket_session_) {
+        error_out = "Pre-arm report does not belong to current ticket session";
+        return false;
+    }
+    pre_arm_report_ = pre_rep;
+    if (pre_rep.has_value()) {
+        seen_reports_.insert({pre_rep->mcu_session, pre_rep->shot_seq});
     }
 
+    // Step 4: Arm one-shot generation on MCU.
     uint32_t gen = 0;
     int64_t arm_ack_ns = 0;
+    if ((ready_until_ms && clock_ms_() >= *ready_until_ms) || (should_stop_ && should_stop_())) {
+        error_out = "Ready observation expired or shutdown requested before arm";
+        return false;
+    }
     if (!board_.ArmOneShot(strobe_live, gen, arm_ack_ns, error_out)) {
+        // A failed or malformed reply is not proof the MCU failed to arm.
+        LatchAmbiguity(true);
         return false;
     }
 
+    // Step 5: Verify post-arm status on the same transport epoch and capture stable
+    // ticket_session identity (populated by boardd on first `shot arm` ticket).
+    BoardStatusSnapshot post_st{};
+    if (!board_.PollFreshStatus(post_st) || !post_st.reachable || post_st.stale ||
+        post_st.reconcile_required || post_st.fault_code != 0) {
+        LatchAmbiguity(true);
+        error_out = "Post-arm board status verification failed: " + post_st.error;
+        return false;
+    }
+    if (post_st.transport_epoch != last_transport_epoch_) {
+        LatchAmbiguity(true);
+        error_out = "Board transport epoch changed during arm";
+        return false;
+    }
+    if (!post_st.ticket_session.value_or(0) ||
+        (expected_ticket_session_.value_or(0) && post_st.ticket_session != expected_ticket_session_)) {
+        LatchAmbiguity(true);
+        error_out = "Board ticket session changed during arm";
+        return false;
+    }
+    if (post_st.ticket_session.has_value() && *post_st.ticket_session != 0) {
+        expected_ticket_session_ = post_st.ticket_session;
+        if (pre_arm_report_.has_value() && pre_arm_report_->mcu_session == 0) {
+            seen_reports_.insert({*expected_ticket_session_, pre_arm_report_->shot_seq});
+        }
+    }
+
+    expected_strobe_mode_ = strobe_live ? StrobeMode::kLive : StrobeMode::kDry;
     active_generation_ = gen;
     arm_ack_monotonic_ns_ = arm_ack_ns;
     armed_ = true;
@@ -152,15 +243,54 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
         bundle.reason = "ShotJoiner not cleanly armed or recovery required";
         return bundle;
     }
+    if (board_.IsLeaseLost()) {
+        bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+        bundle.reason = "SHOT_SESSION lease lost before armed join";
+        bundle.requires_full_stream_reset = true;
+        LatchAmbiguity(true);
+        return bundle;
+    }
 
     const int64_t start_ms = clock_ms_();
     int64_t last_heartbeat_ms = start_ms;
     std::optional<int64_t> join_deadline_ms;
 
-    auto start_deadline_if_unset = [&](int64_t now_ms) {
+    auto start_deadline_if_unset = [&]() {
         if (!join_deadline_ms.has_value()) {
-            join_deadline_ms = now_ms + cfg_.join_deadline_ms;
+            join_deadline_ms = clock_ms_() + cfg_.join_deadline_ms;
         }
+    };
+
+    auto accept_polled_report = [&](BoardShotReport&& rep, JoinedShotBundle& err_bundle) -> bool {
+        // Unchanged non-destructive pre-arm retained report: keep waiting!
+        if (MatchesPreArmBaseline(rep)) {
+            return false;
+        }
+        // Require stable non-zero (mcu_session, shot_seq) identity for any new shot report.
+        if (rep.shot_seq == 0 || rep.mcu_session == 0) {
+            err_bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+            err_bundle.reason = "MCU shot report lacks stable non-zero (mcu_session, shot_seq) identity";
+            err_bundle.requires_full_stream_reset = true;
+            err_bundle.cam0_frame.reset();
+            err_bundle.cam1_frame.reset();
+            LatchAmbiguity(true);
+            return true;
+        }
+        const auto rep_key = std::make_pair(rep.mcu_session, rep.shot_seq);
+        if (seen_reports_.count(rep_key) != 0) {
+            err_bundle.outcome = JoinOutcome::kDuplicateReport;
+            err_bundle.reason = "Duplicate/replayed MCU shot report (already seen in prior generation)";
+            err_bundle.requires_full_stream_reset = true;
+            err_bundle.cam0_frame.reset();
+            err_bundle.cam1_frame.reset();
+            LatchAmbiguity(true);
+            return true;
+        }
+        start_deadline_if_unset();
+        seen_reports_.insert(rep_key);
+        rep.host_generation = active_generation_;
+        bundle.report = std::move(rep);
+        return false;
     };
 
     while (true) {
@@ -173,12 +303,14 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
         // 1. Poll CAM0
         RawFrame f0{};
         if (backend_.PollAndDequeue(CameraRole::kCam0, cfg_.poll_step_ms, f0)) {
-            start_deadline_if_unset(clock_ms_());
+            start_deadline_if_unset();
             std::string err;
             if (!ValidateFrameForActiveGeneration(f0, seq0_base_, err)) {
                 bundle.outcome = f0.valid ? JoinOutcome::kStaleOrOutOfEpochFrame : JoinOutcome::kFrameIntegrityError;
                 bundle.reason = "CAM0 rejected: " + err;
                 bundle.requires_full_stream_reset = true;
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
                 LatchAmbiguity(true);
                 return bundle;
             }
@@ -186,6 +318,8 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                 bundle.outcome = JoinOutcome::kExtraFrameAnomaly;
                 bundle.reason = "Extra CAM0 frame received in single armed generation";
                 bundle.requires_full_stream_reset = true;
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
                 LatchAmbiguity(true);
                 return bundle;
             }
@@ -195,12 +329,14 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
         // 2. Poll CAM1
         RawFrame f1{};
         if (backend_.PollAndDequeue(CameraRole::kCam1, cfg_.poll_step_ms, f1)) {
-            start_deadline_if_unset(clock_ms_());
+            start_deadline_if_unset();
             std::string err;
             if (!ValidateFrameForActiveGeneration(f1, seq1_base_, err)) {
                 bundle.outcome = f1.valid ? JoinOutcome::kStaleOrOutOfEpochFrame : JoinOutcome::kFrameIntegrityError;
                 bundle.reason = "CAM1 rejected: " + err;
                 bundle.requires_full_stream_reset = true;
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
                 LatchAmbiguity(true);
                 return bundle;
             }
@@ -208,36 +344,57 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                 bundle.outcome = JoinOutcome::kExtraFrameAnomaly;
                 bundle.reason = "Extra CAM1 frame received in single armed generation";
                 bundle.requires_full_stream_reset = true;
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
                 LatchAmbiguity(true);
                 return bundle;
             }
             bundle.cam1_frame = std::move(f1);
         }
 
-        // 3. Poll retained board shot report (non-destructive register: already-seen
-        //    (mcu_session, shot_seq) means no NEW shot has completed yet — keep waiting).
+        // 3. Poll retained board shot report (non-destructive register: pre-arm baseline
+        //    report means no NEW shot has completed yet — keep waiting).
         if (!bundle.report.has_value()) {
             std::optional<BoardShotReport> rep;
             std::string fetch_err;
-            if (board_.FetchRetainedReport(rep, fetch_err) && rep.has_value()) {
-                const auto rep_key = std::make_pair(rep->mcu_session, rep->shot_seq);
-                if (seen_reports_.count(rep_key) == 0) {
-                    start_deadline_if_unset(clock_ms_());
-                    seen_reports_.insert(rep_key);
-                    rep->host_generation = active_generation_;
-                    bundle.report = std::move(rep);
+            if (!board_.FetchRetainedReport(rep, fetch_err)) {
+                if (board_.IsLeaseLost()) {
+                    bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+                    bundle.reason = "Board SHOT_SESSION lease lost during report poll: " + fetch_err;
+                    bundle.requires_full_stream_reset = true;
+                    bundle.cam0_frame.reset();
+                    bundle.cam1_frame.reset();
+                    LatchAmbiguity(true);
+                    return bundle;
+                }
+            } else if (rep.has_value()) {
+                if (accept_polled_report(std::move(*rep), bundle)) {
+                    return bundle;
                 }
             }
         }
 
         // 4. Check if all 3 inputs have arrived!
+        //    Enforce absolute deadline, mode/session identity, epoch heartbeat, and
+        //    no-extra-queued-frames BEFORE returning kJoinedClean!
         if (bundle.cam0_frame.has_value() && bundle.cam1_frame.has_value() && bundle.report.has_value()) {
             const auto& r = *bundle.report;
             bundle.trigger_kind = r.trigger_kind;
             bundle.strobe_mode = r.strobe_mode;
             bundle.event_key = r.BuildEventKey();
 
-            // Never publish if report recorded CAM_TIMEOUT, even if frames arrived!
+            // 4a. Enforce absolute join deadline BEFORE committing kJoinedClean.
+            const int64_t commit_now_ms = clock_ms_();
+            if (join_deadline_ms.has_value() && commit_now_ms >= *join_deadline_ms) {
+                bundle.outcome = JoinOutcome::kTimeoutMissingInputs;
+                bundle.reason = "Bounded join deadline expired before 3-input tuple completed";
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
+                LatchAmbiguity(false);
+                return bundle;
+            }
+
+            // 4b. Never publish if report recorded CAM_TIMEOUT, even if frames arrived!
             if (r.cam_outcome != CamHandshakeOutcome::kDone) {
                 bundle.outcome = JoinOutcome::kCameraTimeoutReported;
                 bundle.reason = "MCU report recorded non-DONE cam_outcome (CAM_TIMEOUT/ABORT/ENGINE)";
@@ -256,6 +413,68 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                 return bundle;
             }
 
+            // 4c. Reject mismatched strobe_mode or session/board identity!
+            if (r.strobe_mode != expected_strobe_mode_) {
+                bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+                bundle.reason = "MCU shot report strobe_mode does not match armed mode";
+                bundle.requires_full_stream_reset = true;
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
+                LatchAmbiguity(true);
+                return bundle;
+            }
+            if (r.echoed_host_generation.has_value() && *r.echoed_host_generation != active_generation_) {
+                bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+                bundle.reason = "MCU shot report echoed_host_generation mismatch";
+                bundle.requires_full_stream_reset = true;
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
+                LatchAmbiguity(true);
+                return bundle;
+            }
+            if (expected_ticket_session_.has_value()) {
+                if (r.mcu_session != *expected_ticket_session_) {
+                    bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+                    bundle.reason = "MCU shot report session does not match armed ticket_session";
+                    bundle.requires_full_stream_reset = true;
+                    bundle.cam0_frame.reset();
+                    bundle.cam1_frame.reset();
+                    LatchAmbiguity(true);
+                    return bundle;
+                }
+            } else {
+                if (pre_arm_report_.has_value() && pre_arm_report_->mcu_session != 0 &&
+                    r.mcu_session != pre_arm_report_->mcu_session) {
+                    bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+                    bundle.reason = "MCU shot report session changed relative to pre-arm baseline";
+                    bundle.requires_full_stream_reset = true;
+                    bundle.cam0_frame.reset();
+                    bundle.cam1_frame.reset();
+                    LatchAmbiguity(true);
+                    return bundle;
+                }
+                if (last_known_report_session_.has_value() && r.mcu_session != *last_known_report_session_) {
+                    bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+                    bundle.reason = "MCU shot report session changed within same transport epoch";
+                    bundle.requires_full_stream_reset = true;
+                    bundle.cam0_frame.reset();
+                    bundle.cam1_frame.reset();
+                    LatchAmbiguity(true);
+                    return bundle;
+                }
+            }
+            if (pre_arm_report_.has_value() && pre_arm_report_->board_uid.has_value() &&
+                r.board_uid.has_value() && *r.board_uid != *pre_arm_report_->board_uid) {
+                bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+                bundle.reason = "MCU shot report board_uid changed relative to pre-arm baseline";
+                bundle.requires_full_stream_reset = true;
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
+                LatchAmbiguity(true);
+                return bundle;
+            }
+
+            // 4d. Pairing timestamp sanity window
             const int64_t skew_ns = std::llabs(
                 bundle.cam0_frame->timestamp_monotonic_ns - bundle.cam1_frame->timestamp_monotonic_ns);
             if (skew_ns > cfg_.max_pair_skew_ns) {
@@ -268,9 +487,67 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                 return bundle;
             }
 
-            // Clean 3-input join! Update sequence baselines and disarm state (MCU is one-shot).
+            // 4e. Verify transport epoch, fault-free status, and session heartbeat BEFORE kJoinedClean!
+            BoardStatusSnapshot commit_st{};
+            if (board_.IsLeaseLost() || !board_.PollFreshStatus(commit_st) ||
+                !commit_st.reachable || commit_st.stale ||
+                commit_st.fault_code != 0 || commit_st.reconcile_required) {
+                bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+                bundle.reason = "Pre-commit board heartbeat failed, stale, faulted, or lease lost";
+                bundle.requires_full_stream_reset = true;
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
+                LatchAmbiguity(true);
+                return bundle;
+            }
+            if (has_transport_epoch_ && commit_st.transport_epoch != last_transport_epoch_) {
+                bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+                bundle.reason = "Board transport epoch changed before join commit";
+                bundle.requires_full_stream_reset = true;
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
+                LatchAmbiguity(true);
+                return bundle;
+            }
+            if (!commit_st.ticket_session || r.mcu_session != *commit_st.ticket_session) {
+                bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+                bundle.reason = "Board ticket_session does not match shot report mcu_session";
+                bundle.requires_full_stream_reset = true;
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
+                LatchAmbiguity(true);
+                return bundle;
+            }
+
+            // 4f. Probe non-blocking (0 ms) for any extra already-queued frames on CAM0 or CAM1
+            //     BEFORE committing kJoinedClean (catches double-trigger / queued-frame ambiguity).
+            RawFrame extra0{}, extra1{};
+            if (backend_.PollAndDequeue(CameraRole::kCam0, 0, extra0) ||
+                backend_.PollAndDequeue(CameraRole::kCam1, 0, extra1)) {
+                bundle.outcome = JoinOutcome::kExtraFrameAnomaly;
+                bundle.reason = "Extra frame already queued in CAM0/CAM1 during single armed generation";
+                bundle.requires_full_stream_reset = true;
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
+                LatchAmbiguity(true);
+                return bundle;
+            }
+
+            // The status RPC and both queue probes can themselves consume the join budget.
+            if (clock_ms_() >= *join_deadline_ms) {
+                bundle.outcome = JoinOutcome::kTimeoutMissingInputs;
+                bundle.reason = "Join deadline expired during final verification";
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
+                LatchAmbiguity(false);
+                return bundle;
+            }
+
+            // Clean 3-input join! Update baselines and disarm state (MCU is one-shot).
             seq0_base_ = bundle.cam0_frame->sequence;
             seq1_base_ = bundle.cam1_frame->sequence;
+            last_known_report_session_ = r.mcu_session;
+            pre_arm_report_ = r;
             armed_ = false;
             bundle.outcome = JoinOutcome::kJoinedClean;
             bundle.publish_eligible = r.IsLiveEligibleByReport();
@@ -282,9 +559,10 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
         if (now2_ms - last_heartbeat_ms >= cfg_.heartbeat_interval_ms) {
             last_heartbeat_ms = now2_ms;
             BoardStatusSnapshot st{};
-            if (!board_.PollFreshStatus(st) || !st.reachable || st.fault_code != 0 || st.reconcile_required) {
+            if (board_.IsLeaseLost() || !board_.PollFreshStatus(st) ||
+                !st.reachable || st.stale || st.fault_code != 0 || st.reconcile_required) {
                 bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
-                bundle.reason = "Board unreachable, faulted, or requires reconcile during armed wait";
+                bundle.reason = "Board unreachable, stale, faulted, or requires reconcile during armed wait";
                 bundle.cam0_frame.reset();
                 bundle.cam1_frame.reset();
                 LatchAmbiguity(true);
@@ -298,20 +576,27 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                 LatchAmbiguity(true);
                 return bundle;
             }
+            if (st.ticket_session != expected_ticket_session_) {
+                bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+                bundle.reason = "Board ticket_session changed while armed";
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
+                LatchAmbiguity(true);
+                return bundle;
+            }
             // If MCU is no longer armed and no report/frames arrived, start join deadline
             // (catching a missed IRQ_OUT where both cameras also missed the trigger!).
             if (!st.mcu_armed && !bundle.report.has_value()) {
                 std::optional<BoardShotReport> late_rep;
                 std::string ferr;
                 if (board_.FetchRetainedReport(late_rep, ferr) && late_rep.has_value()) {
-                    const auto rep_key = std::make_pair(late_rep->mcu_session, late_rep->shot_seq);
-                    if (seen_reports_.count(rep_key) == 0) {
-                        seen_reports_.insert(rep_key);
-                        late_rep->host_generation = active_generation_;
-                        bundle.report = std::move(late_rep);
+                    if (accept_polled_report(std::move(*late_rep), bundle)) {
+                        return bundle;
                     }
                 }
-                start_deadline_if_unset(now2_ms);
+                if (!join_deadline_ms.has_value()) {
+                    join_deadline_ms = now2_ms + cfg_.join_deadline_ms;
+                }
             }
         }
 
@@ -336,11 +621,11 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
             return bundle;
         }
 
-        // 7. Overall idle slice expiry (allows caller loop to service shutdown / mode switch)
+        // 7. Overall idle slice expiry (allows caller loop to service shutdown / lease health /
+        //    HTTP retries WITHOUT disarming a healthy armed golfer address > 15 s!).
         if (!join_deadline_ms.has_value() && now2_ms - start_ms >= cfg_.max_idle_wait_ms) {
-            bundle.outcome = JoinOutcome::kTimeoutMissingInputs;
-            bundle.reason = "Armed wait slice timed out with no shot activity";
-            LatchAmbiguity(false);
+            bundle.outcome = JoinOutcome::kIdleWaitSliceExpired;
+            bundle.reason = "Armed wait slice expired with no shot activity (still armed)";
             return bundle;
         }
     }

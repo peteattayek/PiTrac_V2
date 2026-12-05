@@ -1,3 +1,5 @@
+/* global operatorAuthHeaders, AbortController, TextDecoderStream */
+/* global operatorAuthHeaders, AbortController, TextDecoderStream */
 const STREAM_STALE_MS = 3000;
 const RMS_STREAM_MIN_FW = [0, 5, 0];
 const NOISE_FLOOR_EASE = 0.25;
@@ -294,7 +296,7 @@ class PicoController {
         const out = document.getElementById('pico-selftest-output');
         out.textContent = 'Running SELFTEST...';
         try {
-            const resp = await fetch('/api/pico/selftest', { method: 'POST' });
+            const resp = await fetch('/api/pico/selftest', { method: 'POST', headers: operatorAuthHeaders({ 'Content-Type': 'application/json' }) });
             const data = await resp.json();
             if (!resp.ok) {
                 out.textContent = `Error: ${data.error || 'selftest failed'}`;
@@ -434,7 +436,7 @@ class PicoController {
         try {
             const resp = await fetch('/api/pico/config', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: operatorAuthHeaders({ 'Content-Type': 'application/json' }),
                 body: JSON.stringify(payload)
             });
             const data = await resp.json();
@@ -482,18 +484,28 @@ class PicoController {
         this.rmsLastEventAt = Date.now();
         this.setRmsHint('Connecting to stream...');
 
-        this.rmsSource = new EventSource(`/api/pico/rms-stream?hz=${hz}`);
-        this.rmsSource.onmessage = (event) => {
-            try {
-                const payload = JSON.parse(event.data);
-                this.pushRmsSample(payload);
-            } catch {
-                // ignore malformed frames
+        const ctl = new AbortController();
+        this.rmsSource = { close: () => ctl.abort() };
+        const follow = async () => {
+            while (!ctl.signal.aborted) {
+                try {
+                    const resp = await fetch(`/api/pico/rms-stream?hz=${hz}`, {headers: operatorAuthHeaders(), signal: ctl.signal});
+                    if (!resp.ok) { this.stopRmsStream(); this.setRmsHint(`Stream refused: HTTP ${resp.status}`); return; }
+                    const reader = resp.body.pipeThrough(new TextDecoderStream()).getReader();
+                    let buf = '';
+                    while (!ctl.signal.aborted) {
+                        const {done, value} = await reader.read();
+                        if (done) break;
+                        buf += value;
+                        const lines = buf.split('\n');
+                        buf = lines.pop();
+                        for (const line of lines) if (line.startsWith('data: ')) this.pushRmsSample(JSON.parse(line.slice(6)));
+                    }
+                } catch { /* stopped or disconnected */ }
+                if (!ctl.signal.aborted) await new Promise(resolve => setTimeout(resolve, 1500));
             }
         };
-        this.rmsSource.onerror = () => {
-            this.setRmsHint('Stream interrupted, browser will retry...');
-        };
+        follow();
 
         if (this.rmsStaleTimer) clearInterval(this.rmsStaleTimer);
         this.rmsStaleTimer = setInterval(() => this.checkRmsStale(), 1000);
@@ -794,7 +806,9 @@ class PicoController {
         bundledBtn.disabled = true;
 
         try {
-            const resp = await fetch(url, fetchInit);
+            const headers = operatorAuthHeaders(fetchInit.headers || {});
+            if (!(fetchInit.body instanceof FormData)) headers['Content-Type'] = 'application/json';
+            const resp = await fetch(url, { ...fetchInit, headers });
             if (!resp.body) {
                 log.textContent += '\nError: server did not stream a response';
                 return;

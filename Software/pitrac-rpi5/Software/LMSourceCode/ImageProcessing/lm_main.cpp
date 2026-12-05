@@ -784,35 +784,9 @@ bool TestBallDeltaCalculations() {
 }
 
 
-static std::atomic<bool> g_shutdown_requested(false);
-
-void signal_handler(int sig) {
-    g_shutdown_requested = true;
-    GolfSimGlobals::golf_sim_running_ = false;
-    if (golf_sim::v4::IsBoardV4Active()) {
-        // Async-signal-safe cooperative stop: lets RunBoardV4SessionLoop() cleanly
-        // disarm Board v4, close Mira220 V4L2 streams, and release SHOT_SESSION lease
-        // without touching legacy GPIO or calling exit() from a signal handler.
-        (void)sig;
-        return;
-    }
-
-    GS_LOG_MSG(info, "Received signal " + std::to_string(sig) + ", initiating clean shutdown...");
-    
-    try {
-        GS_LOG_MSG(info, "Cleaning up GPIO system...");
-        PulseStrobe::DeinitGPIOSystem();
-        GS_LOG_MSG(info, "GPIO system deinitialized successfully");
-    } catch (const std::exception& e) {
-        GS_LOG_MSG(error, "Error during GPIO cleanup: " + std::string(e.what()));
-    } catch (...) {
-        GS_LOG_MSG(error, "Unknown error during GPIO cleanup");
-    }
-    
-    // IPC system removed — results sent via HTTP POST
-    
-    GS_LOG_MSG(info, "PiTrac shutdown complete");
-    exit(0);
+static_assert(std::atomic<bool>::is_always_lock_free);
+void signal_handler(int) {
+    GolfSimGlobals::golf_sim_running_.store(false, std::memory_order_relaxed);
 }
 
 void setup_signal_handlers() {
@@ -853,7 +827,8 @@ static void RunBoardV4StillCapture() {
     RawFrame frame{};
     const bool ok = backend.PollAndDequeue(CameraRole::kCam0, 2000, frame);
     backend.Close();
-    if (!ok || !frame.valid) {
+    if (!ok || !frame.valid || frame.bytes_per_line < frame.width ||
+        frame.data.size() < static_cast<size_t>(frame.bytes_per_line) * static_cast<size_t>(frame.height)) {
         GS_LOG_MSG(error, "Board v4 Mira220 still capture dequeue failed: " + frame.error);
         run_exit_code = 1;
         return;
@@ -862,7 +837,11 @@ static void RunBoardV4StillCapture() {
                 frame.data.data(), static_cast<size_t>(frame.bytes_per_line));
     std::string save_file = GolfSimOptions::GetCommandLineOptions().output_filename_;
     if (save_file.empty()) save_file = LoggingTools::kDefaultSaveFileName;
-    cv::imwrite(save_file, img);
+    if (!cv::imwrite(save_file, img)) {
+        GS_LOG_MSG(error, "Board v4 Mira220 still capture failed writing " + save_file);
+        run_exit_code = 1;
+        return;
+    }
     GS_LOG_MSG(info, "Board v4 native V4L2 Mira220 still saved to " + save_file);
 }
 
@@ -935,11 +914,20 @@ static void RunBoardV4SessionLoop() {
     backend.SetShotAnalogueGain(scfg.shot_analogue_gain);
     scfg.joiner_cfg.max_idle_wait_ms = 15000;
 
-    // Load validated Board v4 intrinsics & stereo/world calibration fail-closed.
+    // Load validated Board v4 intrinsics & stereo/world calibration fail-closed, then
+    // cross-check discovered physical CAM0/CAM1 witnesses before enabling registered metrics.
     StereoRigCalibration rig{};
     const BoardV4CalibrationLoadStatus cal_status = LoadBoardV4CalibrationFromJson(raw_cfg_json, rig);
+    std::string witness_err;
+    if (!VerifyAndApplyPhysicalWitnesses(cal_status, cam0, cam1, rig, witness_err)) {
+        GS_LOG_MSG(error, "Board v4 calibration physical witness mismatch — disabling registered metrics fail-closed: " +
+            witness_err);
+    }
     GS_LOG_MSG(info, "Board v4 calibration load: " + cal_status.summary +
-        " (session_mode=" + std::string(SessionModeName(scfg.mode)) +
+        " (cam0_valid=" + std::to_string(rig.cam0.validated) +
+        " cam1_valid=" + std::to_string(rig.cam1.validated) +
+        " world_reg=" + std::to_string(rig.world_registered) +
+        " session_mode=" + std::string(SessionModeName(scfg.mode)) +
         " require_ready_ball=" + std::to_string(scfg.ready_gate.require_ready_ball) +
         " shot_gain=" + std::to_string(scfg.shot_analogue_gain) +
         " sheet_x_px=" + std::to_string(scfg.ready_gate.sheet_x_boundary_px) + ")");
@@ -991,7 +979,10 @@ static void RunBoardV4SessionLoop() {
     };
     hooks.detect_balls = [&detector](CameraRole, const RawFrame& frame) {
         std::vector<BallDetection2D> out;
-        if (!detector || !frame.valid || frame.data.empty()) return out;
+        if (!detector || !frame.valid || frame.data.empty() || frame.bytes_per_line < frame.width ||
+            frame.data.size() < static_cast<size_t>(frame.bytes_per_line) * static_cast<size_t>(frame.height)) {
+            return out;
+        }
         cv::Mat gray(static_cast<int>(frame.height), static_cast<int>(frame.width), CV_8UC1,
                      const_cast<uint8_t*>(frame.data.data()), static_cast<size_t>(frame.bytes_per_line));
         cv::Mat bgr;
@@ -1068,7 +1059,10 @@ static void RunBoardV4SessionLoop() {
             if (ch == ':' || ch == '/' || ch == ' ') ch = '_';
         }
         auto write_one = [&](const std::optional<RawFrame>& f, const char* role) {
-            if (!f.has_value() || !f->valid || f->data.empty()) return;
+            if (!f.has_value() || !f->valid || f->data.empty() || f->bytes_per_line < f->width ||
+                f->data.size() < static_cast<size_t>(f->bytes_per_line) * static_cast<size_t>(f->height)) {
+                return;
+            }
             cv::Mat gray(static_cast<int>(f->height), static_cast<int>(f->width), CV_8UC1,
                          const_cast<uint8_t*>(f->data.data()), static_cast<size_t>(f->bytes_per_line));
             const std::string fname = "v4_shot_" + safe_key + "_" + role + ".jpg";
@@ -1098,15 +1092,33 @@ static void RunBoardV4SessionLoop() {
 
     int standby_tick = 0;
     while (GolfSimGlobals::golf_sim_running_) {
+        if (board.IsLeaseLost()) {
+            GS_LOG_MSG(error, "Board v4 SHOT_SESSION lease lost on pitrac-boardd disconnect; releasing cameras and exiting for supervised restart");
+            run_exit_code = 2;
+            break;
+        }
         if (controller.State() == SessionState::kStandby || controller.State() == SessionState::kDegraded) {
             std::this_thread::sleep_for(std::chrono::milliseconds(250));
             if (++standby_tick >= 20) {
                 standby_tick = 0;
-                (void)controller.StepOnce();
+                const SessionStepReport sr = controller.StepOnce();
+                if (sr.lease_lost || board.IsLeaseLost()) {
+                    GS_LOG_MSG(error, "Board v4 SHOT_SESSION lease lost during standby heartbeat; exiting for supervised restart");
+                    run_exit_code = 2;
+                    break;
+                }
             }
         } else {
             const SessionStepReport sr = controller.StepOnce();
-            if (!sr.armed_this_step && !sr.shot_processed) {
+            if (sr.lease_lost || board.IsLeaseLost()) {
+                GS_LOG_MSG(error, "Board v4 SHOT_SESSION lease lost during active session; releasing camera.lock and exiting for supervised restart");
+                run_exit_code = 2;
+                break;
+            }
+            // Do not sleep when still cleanly armed after an idle wait slice expiry!
+            if (!sr.armed_this_step && !sr.shot_processed &&
+                sr.join_outcome != JoinOutcome::kIdleWaitSliceExpired &&
+                !controller.IsJoinerArmed()) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));
             }
         }
@@ -1114,10 +1126,12 @@ static void RunBoardV4SessionLoop() {
 
     controller.Stop();
     backend.Close();
-    if (!board.ReleaseShotSessionLease(lease_id, err)) {
-        GS_LOG_MSG(warning, "Board v4 lease release warning: " + err);
-    } else {
-        GS_LOG_MSG(info, "Board v4 released SHOT_SESSION lease cleanly");
+    if (!board.IsLeaseLost()) {
+        if (!board.ReleaseShotSessionLease(lease_id, err)) {
+            GS_LOG_MSG(warning, "Board v4 lease release warning: " + err);
+        } else {
+            GS_LOG_MSG(info, "Board v4 released SHOT_SESSION lease cleanly");
+        }
     }
 }
 #endif
@@ -1215,7 +1229,7 @@ void run_main(int argc, char* argv[])
 
         PulseStrobe::SendCameraPrimingPulses(true /* use_high_speed */);
 
-        while (true) {
+        while (GolfSimGlobals::golf_sim_running_) {
             PulseStrobe::SendExternalTrigger();
             sleep(2);
         }
@@ -1248,6 +1262,11 @@ void run_main(int argc, char* argv[])
 
         case SystemMode::kTest:
         {
+            if (golf_sim::v4::IsBoardV4Active()) {
+                GS_LOG_MSG(error, "Legacy SystemMode::kTest disabled on Board v4 (uses legacy GPIO/libcamera).");
+                run_exit_code = 2;
+                return;
+            }
             GS_LOG_MSG(info, "Running in mode:  SystemMode::kTest.");
 
             if (!PerformSystemStartupTasks()) {
@@ -1271,6 +1290,11 @@ void run_main(int argc, char* argv[])
         case SystemMode::kCamera1AutoCalibrate:
         case SystemMode::kCamera2AutoCalibrate:
         {
+            if (golf_sim::v4::IsBoardV4Active()) {
+                GS_LOG_MSG(error, "Legacy auto-calibration disabled on Board v4 (use /board-v4 RAW12 ChArUco calibration).");
+                run_exit_code = 2;
+                return;
+            }
             GS_LOG_MSG(info, "Running in kCamera1AutoCalibrate or kCamera2AutoCalibrate mode.");
 
             // Initialize cameras and system components
@@ -1298,6 +1322,11 @@ void run_main(int argc, char* argv[])
         case SystemMode::kCamera1Calibrate:
         case SystemMode::kCamera2Calibrate:
         {
+            if (golf_sim::v4::IsBoardV4Active()) {
+                GS_LOG_MSG(error, "Legacy focal-length calibration disabled on Board v4 (use /board-v4 RAW12 ChArUco calibration).");
+                run_exit_code = 2;
+                return;
+            }
             GS_LOG_MSG(info, "Running in kCamera1Calibrate or kCamera2Calibrate mode.");
 
             // We will want to send a calibration message to any monitor UIs
@@ -1347,6 +1376,11 @@ void run_main(int argc, char* argv[])
         case SystemMode::kCamera1BallLocation:
         case SystemMode::kCamera2BallLocation:
         {
+            if (golf_sim::v4::IsBoardV4Active()) {
+                GS_LOG_MSG(error, "Legacy ball-location mode disabled on Board v4 (use /board-v4 Cockpit preview & YOLO overlay).");
+                run_exit_code = 2;
+                return;
+            }
             GS_LOG_MSG(info, "Running in kCamera1BallLocation or kCamera2BallLocation mode.");
 
 
@@ -1575,7 +1609,7 @@ int main(int argc, char *argv[])
         if (!GolfSimOptions::GetCommandLineOptions().Parse(argc, argv))
         {
             GS_LOG_MSG(error, "Could not GetCommandLineOptions.  Exiting.");
-            return 0;
+            return 1;
         }
 
 	// If we're just showing the help information, that's already been
@@ -1598,7 +1632,7 @@ int main(int argc, char *argv[])
 
         if (!GolfSimConfiguration::Initialize()) {
             GS_LOG_MSG(error, "Could not initialize configuration module.  Exiting.");
-            return 0;
+            return 1;
         }
 
         LoggingTools::ApplyLogLevel();
@@ -1637,8 +1671,7 @@ int main(int argc, char *argv[])
         LoggingTools::kBaseImageLoggingDir = kBaseTestDir;
 
 
-        // TBD - consider if there is a better place for this?
-        GolfSimGlobals::golf_sim_running_ = true;
+        if (!GolfSimGlobals::golf_sim_running_) return 0;  // Stop requested during startup.
 
         // Load class configuration values after JSON config is loaded
         BallImageProc::LoadConfigurationValues();
@@ -1674,7 +1707,7 @@ int main(int argc, char *argv[])
 
             if (connector_board_dac_setting < 0) {
                 GS_LOG_MSG(error, "PiTrac is using a Version 3 Control Board, but the board does not appear to have been calibrated.  Shutting down.");
-                return 0;
+                return 1;
             }
         }
 

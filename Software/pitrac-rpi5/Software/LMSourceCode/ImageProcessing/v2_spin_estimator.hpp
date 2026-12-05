@@ -79,8 +79,14 @@ struct SpinEstimateResult {
 // to optical camera basis (+x right, +y down, +z away from cam). det == +1.
 Mat3d SpinSurfaceToOpticalBasis();
 
+// Exact spin_surface Euler convention helpers matching spin_surface::EulerToMatrix / MatrixToEuler:
+//   R = Rz(z_deg) * Ry(y_deg) * Rx(-x_deg)
+Mat3d SpinEulerDegToMatrix(const Vec3d& euler_deg);
+Mat3d ComposeSpinAtMidpoint(const Mat3d& refined, const Vec3d& view1_deg, const Vec3d& view2_deg);
+Vec3d SpinMatrixToEulerDeg(const Mat3d& R);
+
 // Exact continuous viewing-ray perspective rotation angles (deg) relative to midpoint ray
-// (replaces upstream integer-rounded cv::Vec3i view offsets!).
+// constructed directly from local-to-midpoint spin_surface bases R_M_from_Si = R_cam_from_M^T * R_cam_from_Si.
 std::pair<Vec3d, Vec3d> ComputeContinuousMidpointViewOffsetsDeg(
     const Vec3d& ball_pos_cam_1_m,
     const Vec3d& ball_pos_cam_2_m);

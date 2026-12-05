@@ -9,9 +9,21 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 
 namespace golf_sim::v4 {
+
+namespace {
+
+constexpr size_t kMaxPendingPublishes = 32;
+
+int64_t DefaultSessionClockMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+}  // namespace
 
 const char* SessionModeName(SessionMode mode) {
     switch (mode) {
@@ -50,7 +62,7 @@ bool IsBallInReadyZone(const BallDetection2D& det, const ReadyBallGateConfig& cf
     if (!std::isfinite(det.cx_px) || !std::isfinite(det.cy_px) || !std::isfinite(det.radius_px)) {
         return false;
     }
-    if (det.confidence < cfg.min_confidence) {
+    if (!std::isfinite(det.confidence) || det.confidence < cfg.min_confidence) {
         return false;
     }
     if (det.radius_px < cfg.min_radius_px || det.radius_px > cfg.max_radius_px) {
@@ -86,7 +98,8 @@ BoardV4SessionController::BoardV4SessionController(
       rig_(std::move(rig)),
       cfg_(std::move(cfg)),
       hooks_(std::move(hooks)),
-      joiner_(backend_, board_, cfg_.joiner_cfg, std::move(clock_ms), hooks_.should_stop) {}
+      clock_ms_(clock_ms ? std::move(clock_ms) : DefaultSessionClockMs),
+      joiner_(backend_, board_, cfg_.joiner_cfg, clock_ms_, hooks_.should_stop) {}
 
 void BoardV4SessionController::Log(const std::string& level, const std::string& msg) const {
     if (hooks_.log) {
@@ -94,8 +107,56 @@ void BoardV4SessionController::Log(const std::string& level, const std::string& 
     }
 }
 
+void BoardV4SessionController::ExpireReadyBallObservation() {
+    ready_streak_ = 0;
+    last_ready_frame_ms_.reset();
+    ready_confirmed_ms_.reset();
+    if (cfg_.ready_gate.require_ready_ball && effective_mode_ != SessionMode::kStandby) {
+        state_ = SessionState::kWaitingForReadyBall;
+    }
+}
+
+bool BoardV4SessionController::FlushPendingPublishes() {
+    if (!hooks_.publish_result) return true;
+    while (!pending_publishes_.empty()) {
+        const auto& front = pending_publishes_.front();
+        if (!hooks_.publish_result(front.shot, front.json_payload)) {
+            return false;
+        }
+        ++shots_published_;
+        pending_publishes_.pop_front();
+    }
+    return true;
+}
+
 bool BoardV4SessionController::Start(std::string& err_out) {
     err_out.clear();
+
+    // Verify valid frames from BOTH CAM0 and CAM1 BEFORE asserting cameras_ready=true
+    // to pitrac-boardd so boardd never opens arm gates for a dead/misconfigured camera.
+    if (backend_.GetMode() != CameraOperatingMode::kFreeRunningPreview) {
+        if (!backend_.EnterFreeRunningMode(
+                CapturePixelFormat::kGrey8,
+                cfg_.ready_gate.preview_exposure_us,
+                cfg_.ready_gate.preview_analogue_gain,
+                err_out)) {
+            Log("error", "Board v4 camera readiness probe stream entry failed: " + err_out);
+            return false;
+        }
+    }
+    RawFrame probe0{}, probe1{};
+    const int probe_timeout_ms = std::max(500, cfg_.ready_gate.preview_poll_timeout_ms);
+    if (!backend_.PollAndDequeue(CameraRole::kCam0, probe_timeout_ms, probe0) || !probe0.valid) {
+        err_out = "CAM0 failed camera readiness probe (no valid frame): " + probe0.error;
+        Log("error", "Board v4 " + err_out);
+        return false;
+    }
+    if (!backend_.PollAndDequeue(CameraRole::kCam1, probe_timeout_ms, probe1) || !probe1.valid) {
+        err_out = "CAM1 failed camera readiness probe (no valid frame): " + probe1.error;
+        Log("error", "Board v4 " + err_out);
+        return false;
+    }
+
     if (!board_.SetCamerasReady(true, err_out)) {
         Log("error", "Board v4 failed to set cameras_ready=true on pitrac-boardd: " + err_out);
         return false;
@@ -152,19 +213,49 @@ SessionStepReport BoardV4SessionController::StepOnce() {
         rep.detail = "Session controller not started";
         return rep;
     }
+
+    if (board_.IsLeaseLost()) {
+        state_ = SessionState::kDegraded;
+        rep.state = state_;
+        rep.lease_lost = true;
+        rep.detail = "SHOT_SESSION lease lost on pitrac-boardd disconnect";
+        return rep;
+    }
+
+    if (!joiner_.IsRecoveryRequired()) (void)FlushPendingPublishes();
+
     if (state_ == SessionState::kDegraded) {
         BoardStatusSnapshot hb{};
         if (board_.PollFreshStatus(hb)) {
             last_status_ = hb;
         }
         rep.state = state_;
+        rep.lease_lost = board_.IsLeaseLost();
         rep.detail = "DEGRADED: manual intervention or restart required after repeated recovery failures";
         return rep;
     }
     if (effective_mode_ == SessionMode::kStandby || state_ == SessionState::kStandby) {
         return StepStandby();
     }
+    // A failed post-arm RPC may leave the MCU armed. Recover before switching
+    // back to free-running preview, even when the ready observation expired.
+    if (joiner_.IsRecoveryRequired()) return StepArmedCycle();
     if (state_ == SessionState::kWaitingForReadyBall) {
+        const int64_t now_ms = clock_ms_();
+        if (!last_preview_heartbeat_ms_ || now_ms - *last_preview_heartbeat_ms_ >= cfg_.joiner_cfg.heartbeat_interval_ms) {
+            last_preview_heartbeat_ms_ = now_ms;
+            BoardStatusSnapshot hb{};
+            if (!board_.PollFreshStatus(hb) || !hb.reachable || hb.stale || hb.reconcile_required ||
+                hb.fault_code != 0 || board_.IsLeaseLost()) {
+                ExpireReadyBallObservation();
+                rep.lease_lost = board_.IsLeaseLost();
+                if (rep.lease_lost) state_ = SessionState::kDegraded;
+                rep.state = state_;
+                rep.detail = "Preview heartbeat failed";
+                return rep;
+            }
+            last_status_ = hb;
+        }
         return StepWaitingForReadyBall();
     }
     return StepArmedCycle();
@@ -183,6 +274,11 @@ SessionStepReport BoardV4SessionController::StepStandby() {
         last_status_ = hb;
         rep.detail = "standby healthy";
     }
+    rep.lease_lost = board_.IsLeaseLost();
+    if (rep.lease_lost) {
+        state_ = SessionState::kDegraded;
+        rep.state = state_;
+    }
     return rep;
 }
 
@@ -199,15 +295,34 @@ SessionStepReport BoardV4SessionController::StepWaitingForReadyBall() {
                 err)) {
             Log("warning", "Board v4 Ready-for-Hit free-running preview entry failed: " + err);
             ready_streak_ = 0;
+            last_ready_frame_ms_.reset();
+            ready_confirmed_ms_.reset();
             rep.detail = "preview_entry_failed: " + err;
             return rep;
         }
     }
 
+    constexpr int64_t kMaxFutureCaptureSkewMs = 50;
+    const int64_t ttl_ms = std::max<int64_t>(1, cfg_.ready_gate.ready_observation_ttl_ms);
+
     bool found_ready = false;
+    bool saw_invalid_or_stale_frame = false;
+    int64_t ready_frame_ms = 0;
     for (CameraRole role : {CameraRole::kCam0, CameraRole::kCam1}) {
         RawFrame frame{};
         if (!backend_.PollAndDequeue(role, cfg_.ready_gate.preview_poll_timeout_ms, frame) || !frame.valid) {
+            continue;
+        }
+        // Require a valid monotonic capture timestamp in the shared clock domain and
+        // reject already-expired queued V4L2 buffers before counting ready-ball evidence.
+        if (frame.timestamp_monotonic_ns <= 0) {
+            saw_invalid_or_stale_frame = true;
+            continue;
+        }
+        const int64_t frame_ms = frame.timestamp_monotonic_ns / 1000000LL;
+        const int64_t now_ms = clock_ms_();
+        if (frame_ms > now_ms + kMaxFutureCaptureSkewMs || (now_ms - frame_ms) >= ttl_ms) {
+            saw_invalid_or_stale_frame = true;
             continue;
         }
         if (!hooks_.detect_balls) continue;
@@ -215,16 +330,36 @@ SessionStepReport BoardV4SessionController::StepWaitingForReadyBall() {
         for (const auto& d : dets) {
             if (IsBallInReadyZone(d, cfg_.ready_gate)) {
                 found_ready = true;
+                ready_frame_ms = frame_ms;
                 break;
             }
         }
         if (found_ready) break;
     }
 
-    rep.ready_ball_seen = found_ready;
     if (found_ready) {
+        // Re-check capture freshness after detection latency in case inference exceeded TTL.
+        const int64_t post_detect_now_ms = clock_ms_();
+        if (ready_frame_ms > post_detect_now_ms + kMaxFutureCaptureSkewMs ||
+            (post_detect_now_ms - ready_frame_ms) >= ttl_ms) {
+            ready_streak_ = 0;
+            last_ready_frame_ms_.reset();
+            ready_confirmed_ms_.reset();
+            rep.ready_ball_seen = false;
+            rep.detail = "Ready-ball preview frame expired during detection";
+            return rep;
+        }
+        // Reset an expired or non-monotonic prior streak before counting this fresh frame.
+        if (ready_streak_ > 0 && last_ready_frame_ms_.has_value() &&
+            (ready_frame_ms < *last_ready_frame_ms_ || (ready_frame_ms - *last_ready_frame_ms_) >= ttl_ms)) {
+            ready_streak_ = 0;
+        }
+        rep.ready_ball_seen = true;
         ++ready_streak_;
+        last_ready_frame_ms_ = ready_frame_ms;
         if (ready_streak_ >= std::max(1, cfg_.ready_gate.consecutive_hits_required)) {
+            // Anchor readiness TTL to the contributing frame's capture timestamp, NOT detection completion time.
+            ready_confirmed_ms_ = ready_frame_ms;
             state_ = SessionState::kArmed;
             rep.state = state_;
             rep.detail = "Ready ball confirmed (" + std::to_string(ready_streak_) + " frames); transitioning to ARMED";
@@ -235,7 +370,12 @@ SessionStepReport BoardV4SessionController::StepWaitingForReadyBall() {
         }
     } else {
         ready_streak_ = 0;
-        rep.detail = "Waiting for tee ball in ready zone";
+        last_ready_frame_ms_.reset();
+        ready_confirmed_ms_.reset();
+        rep.ready_ball_seen = false;
+        rep.detail = saw_invalid_or_stale_frame
+            ? "Discarded stale/invalid preview frame; waiting for fresh tee ball"
+            : "Waiting for tee ball in ready zone";
     }
     return rep;
 }
@@ -252,55 +392,120 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
             Log("error", "Board v4 ambiguity recovery failed (" +
                 std::to_string(consecutive_recovery_failures_) + "/" +
                 std::to_string(cfg_.max_consecutive_recovery_failures) + "): " + rec_err);
-            if (consecutive_recovery_failures_ >= std::max(1, cfg_.max_consecutive_recovery_failures)) {
+            if (consecutive_recovery_failures_ >= std::max(1, cfg_.max_consecutive_recovery_failures) ||
+                board_.IsLeaseLost()) {
                 state_ = SessionState::kDegraded;
                 rep.state = state_;
+                rep.lease_lost = board_.IsLeaseLost();
             }
             rep.detail = "recovery_failed: " + rec_err;
             return rep;
         }
         consecutive_recovery_failures_ = 0;
         rep.recovered_this_step = true;
+        // Expire any pre-recovery ready-ball observation so we re-verify a ball is on the tee.
+        if (cfg_.ready_gate.require_ready_ball) {
+            ExpireReadyBallObservation();
+            rep.state = state_;
+            rep.detail = "recovered_reverify_ready_ball";
+            return rep;
+        }
     }
 
     const bool live_mode = (effective_mode_ == SessionMode::kLive);
+    uint32_t gen = joiner_.ActiveGeneration();
 
-    // 2. Live mode requires fresh board attestation on the current transport epoch (fail-closed).
-    if (live_mode) {
-        bool attested = false;
-        std::string att_detail;
-        if (!board_.VerifyLiveReadiness(attested, att_detail) || !attested) {
-            Log("warning", "Board v4 LIVE arm blocked (verify_live_readiness): " + att_detail);
-            rep.detail = "live_not_attested: " + att_detail;
+    // Only check ready-ball expiry, attest live, switch to slave, and arm when NOT already
+    // cleanly armed (an idle wait slice expiry keeps the MCU armed for >15 s golfer addresses!).
+    if (!joiner_.IsArmed()) {
+        // 1b. Expire stale ready-ball observation if arming was delayed past TTL.
+        if (cfg_.ready_gate.require_ready_ball && ready_confirmed_ms_.has_value()) {
+            const int64_t age_ms = clock_ms_() - *ready_confirmed_ms_;
+            if (age_ms >= cfg_.ready_gate.ready_observation_ttl_ms) {
+                Log("info", "Board v4 ready-ball observation expired before arm (" +
+                    std::to_string(age_ms) + " ms >= " +
+                    std::to_string(cfg_.ready_gate.ready_observation_ttl_ms) + " ms); re-verifying tee ball");
+                ExpireReadyBallObservation();
+                rep.state = state_;
+                rep.detail = "ready_ball_expired";
+                return rep;
+            }
+        }
+
+        // 2. Live mode requires fresh board attestation on the current transport epoch (fail-closed).
+        if (live_mode) {
+            bool attested = false;
+            std::string att_detail;
+            if (!board_.VerifyLiveReadiness(attested, att_detail) || !attested) {
+                Log("warning", "Board v4 LIVE arm blocked (verify_live_readiness): " + att_detail);
+                ExpireReadyBallObservation();
+                rep.state = state_;
+                rep.lease_lost = board_.IsLeaseLost();
+                if (rep.lease_lost) {
+                    state_ = SessionState::kDegraded;
+                    rep.state = state_;
+                }
+                rep.detail = "live_not_attested: " + att_detail;
+                return rep;
+            }
+        }
+
+        // 3. Ensure both Mira220 cameras are in hardware slave-triggered mode before arming MCU.
+        if (backend_.GetMode() != CameraOperatingMode::kSlaveTriggeredRaw8) {
+            std::string cam_err;
+            if (!backend_.EnterSlaveTriggeredMode(cam_err)) {
+                Log("error", "Board v4 EnterSlaveTriggeredMode failed: " + cam_err);
+                ExpireReadyBallObservation();
+                rep.state = state_;
+                rep.detail = "slave_mode_failed: " + cam_err;
+                return rep;
+            }
+        }
+
+        // 4. Arm next generation cleanly via ShotJoiner (verifies cameras idle + fresh MCU status + baseline).
+        std::string arm_err;
+        std::optional<int64_t> ready_until;
+        if (cfg_.ready_gate.require_ready_ball) {
+            if (!ready_confirmed_ms_) {
+                ExpireReadyBallObservation();
+                rep.state = state_;
+                return rep;
+            }
+            ready_until = *ready_confirmed_ms_ + cfg_.ready_gate.ready_observation_ttl_ms;
+        }
+        if (!joiner_.ArmNextGeneration(live_mode, gen, arm_err, ready_until)) {
+            Log("warning", "Board v4 ArmNextGeneration refused: " + arm_err);
+            if (joiner_.IsRecoveryRequired() && !board_.IsLeaseLost()) {
+                std::string recovery_err;
+                rep.recovered_this_step = joiner_.RecoverAfterAmbiguity(true, recovery_err);
+                if (!rep.recovered_this_step) Log("error", "Unverified arm; recovery pending: " + recovery_err);
+            }
+            ExpireReadyBallObservation();
+            rep.state = state_;
+            rep.lease_lost = board_.IsLeaseLost();
+            if (rep.lease_lost) {
+                state_ = SessionState::kDegraded;
+                rep.state = state_;
+            }
+            rep.detail = "arm_refused: " + arm_err;
             return rep;
         }
+        ready_confirmed_ms_.reset();
+        rep.armed_this_step = true;
+        Log("info", "Board v4 armed generation " + std::to_string(gen) + " (" +
+            (live_mode ? "LIVE" : "DRY") + ")");
     }
-
-    // 3. Ensure both Mira220 cameras are in hardware slave-triggered mode before arming MCU.
-    if (backend_.GetMode() != CameraOperatingMode::kSlaveTriggeredRaw8) {
-        std::string cam_err;
-        if (!backend_.EnterSlaveTriggeredMode(cam_err)) {
-            Log("error", "Board v4 EnterSlaveTriggeredMode failed: " + cam_err);
-            rep.detail = "slave_mode_failed: " + cam_err;
-            return rep;
-        }
-    }
-
-    // 4. Arm next generation cleanly via ShotJoiner (verifies cameras idle + fresh MCU status).
-    uint32_t gen = 0;
-    std::string arm_err;
-    if (!joiner_.ArmNextGeneration(live_mode, gen, arm_err)) {
-        Log("warning", "Board v4 ArmNextGeneration refused: " + arm_err);
-        rep.detail = "arm_refused: " + arm_err;
-        return rep;
-    }
-    rep.armed_this_step = true;
-    Log("info", "Board v4 armed generation " + std::to_string(gen) + " (" +
-        (live_mode ? "LIVE" : "DRY") + ")");
 
     // 5. Wait for 3-input join {CAM0, CAM1, BoardShotReport}.
     JoinedShotBundle bundle = joiner_.WaitAndJoinGeneration();
     rep.join_outcome = bundle.outcome;
+
+    // 5a. Healthy idle wait slice expired with zero shot activity: keep MCU & cameras armed!
+    if (bundle.outcome == JoinOutcome::kIdleWaitSliceExpired) {
+        rep.state = SessionState::kArmed;
+        rep.detail = "idle_wait_still_armed";
+        return rep;
+    }
 
     if (bundle.outcome == JoinOutcome::kJoinedClean) {
         consecutive_recovery_failures_ = 0;
@@ -336,9 +541,17 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         ++shots_processed_;
         rep.shot_processed = true;
         if (hooks_.publish_result) {
-            rep.shot_published = hooks_.publish_result(shot, json_payload);
-            if (rep.shot_published) {
-                ++shots_published_;
+            if (pending_publishes_.size() >= kMaxPendingPublishes) {
+                Log("warning", "Board v4 pending publish queue full; dropping oldest undelivered event_key=" +
+                    pending_publishes_.front().shot.event_key);
+                pending_publishes_.pop_front();
+            }
+            pending_publishes_.push_back(PendingPublish{shot, json_payload});
+            rep.shot_published = FlushPendingPublishes();
+            if (!rep.shot_published) {
+                Log("warning", "Board v4 transient HTTP publish failure for event_key=" + shot.event_key +
+                    " (queued for retry with identical event_key, pending=" +
+                    std::to_string(pending_publishes_.size()) + ")");
             }
         }
 
@@ -351,19 +564,23 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         rep.detail = "shot_joined_clean";
 
         // Auto-rearm cycle: reset ready streak if P6 ready gate is active.
-        ready_streak_ = 0;
-        if (cfg_.ready_gate.require_ready_ball) {
-            state_ = SessionState::kWaitingForReadyBall;
-        }
+        ExpireReadyBallObservation();
         rep.state = state_;
         return rep;
     }
 
-    // Non-clean join: NEVER publish a hit! Recover immediately unless shutting down.
+    // Non-clean join: NEVER publish a hit! Recover immediately unless shutting down or lease lost.
     Log("warning", "Board v4 non-clean join (gen=" + std::to_string(gen) +
         " outcome=" + std::to_string(static_cast<int>(bundle.outcome)) +
         " full_reset=" + std::to_string(bundle.requires_full_stream_reset) + "): " + bundle.reason);
     rep.detail = bundle.reason;
+
+    if (board_.IsLeaseLost()) {
+        state_ = SessionState::kDegraded;
+        rep.state = state_;
+        rep.lease_lost = true;
+        return rep;
+    }
 
     if (hooks_.should_stop && hooks_.should_stop()) {
         return rep;
@@ -375,37 +592,41 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         Log("error", "Board v4 post-join recovery failed (" +
             std::to_string(consecutive_recovery_failures_) + "/" +
             std::to_string(cfg_.max_consecutive_recovery_failures) + "): " + rec_err);
-        if (consecutive_recovery_failures_ >= std::max(1, cfg_.max_consecutive_recovery_failures)) {
+        if (consecutive_recovery_failures_ >= std::max(1, cfg_.max_consecutive_recovery_failures) ||
+            board_.IsLeaseLost()) {
             state_ = SessionState::kDegraded;
             rep.state = state_;
+            rep.lease_lost = board_.IsLeaseLost();
         }
     } else {
         consecutive_recovery_failures_ = 0;
         rep.recovered_this_step = true;
-        ready_streak_ = 0;
-        if (cfg_.ready_gate.require_ready_ball) {
-            state_ = SessionState::kWaitingForReadyBall;
-            rep.state = state_;
-        }
+        ExpireReadyBallObservation();
+        rep.state = state_;
     }
     return rep;
 }
 
 void BoardV4SessionController::Stop() {
     std::string err;
-    if (effective_mode_ != SessionMode::kStandby || joiner_.IsRecoveryRequired()) {
-        if (!board_.DisarmAndVerifyIdle(err)) {
-            Log("warning", "Board v4 stop disarm warning: " + err);
+    if (!board_.IsLeaseLost()) {
+        if (effective_mode_ != SessionMode::kStandby || joiner_.IsRecoveryRequired() || joiner_.IsArmed()) {
+            if (!board_.DisarmAndVerifyIdle(err)) {
+                Log("warning", "Board v4 stop disarm warning: " + err);
+            }
         }
-    }
-    if (cameras_ready_sent_) {
-        std::string cr_err;
-        if (!board_.SetCamerasReady(false, cr_err)) {
-            Log("warning", "Board v4 set_cameras_ready(false) warning: " + cr_err);
+        if (cameras_ready_sent_) {
+            std::string cr_err;
+            if (!board_.SetCamerasReady(false, cr_err)) {
+                Log("warning", "Board v4 set_cameras_ready(false) warning: " + cr_err);
+            }
+            cameras_ready_sent_ = false;
         }
+    } else {
         cameras_ready_sent_ = false;
     }
     started_ = false;
+    (void)FlushPendingPublishes();  // Only after disarming and clearing cameras_ready.
 }
 
 }  // namespace golf_sim::v4

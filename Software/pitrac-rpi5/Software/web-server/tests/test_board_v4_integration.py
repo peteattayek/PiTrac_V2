@@ -490,6 +490,10 @@ class TestBoardV4WebIntegration(unittest.TestCase):
             if op == "run_supervised_cli":
                 cmd = req["params"]["command"]
                 open_cmds.append(cmd)
+                if cmd == "beam off":
+                    return {"ok": True, "data": {"flags": 0, "complete": True, "outcome": "done", "status": 0, "output": "beam off\n"}}
+                if cmd == "adc 0 4096":
+                    return {"ok": True, "data": {"flags": 0, "complete": True, "outcome": "done", "status": 0, "output": "ch0 = 12  (0.0097 V at pin, n=4096)\n"}}
                 if cmd == "strobe pulse 20":
                     return {"ok": True, "data": {"status": 0, "output": "strobe: no current pulse detected\n"}}
                 return {"ok": True, "data": {"status": 0, "output": "ok\n"}}
@@ -522,19 +526,23 @@ class TestBoardV4WebIntegration(unittest.TestCase):
             if op == "run_supervised_cli":
                 cmd = req["params"]["command"]
                 happy_cmds.append(cmd)
+                if cmd == "strobe live off":
+                    return {"ok": True, "data": {"disarmed": True}}
+                if cmd == "beam off":
+                    return {"ok": True, "data": {"flags": 0, "complete": True, "outcome": "done", "status": 0, "output": "beam off\n"}}
                 if cmd == "adc 0 4096":
-                    return {"ok": True, "data": {"status": 0, "output": "ch0 mean=0.0112 V\n"}}
+                    return {"ok": True, "data": {"flags": 0, "complete": True, "outcome": "done", "status": 0, "output": "ch0 = 14  (0.0113 V at pin, n=4096)\n"}}
                 if cmd.startswith("strobe gate "):
                     gate_state["pct"] = int(cmd.split()[2])
-                    return {"ok": True, "data": {"status": 0, "output": f"gate set {gate_state['pct']}%\n"}}
+                    return {"ok": True, "data": {"complete": True, "outcome": "done", "status": 0, "output": f"gate set {gate_state['pct']}%\n"}}
                 if cmd == "strobe pulse 20":
                     amps = iv_map.get(gate_state["pct"], 0.0)
                     if amps == 0.0:
-                        return {"ok": True, "data": {"status": 0, "output": "no current pulse\n"}}
+                        return {"ok": True, "data": {"complete": True, "outcome": "done", "status": 0, "output": "no current pulse\n"}}
                     return {
                         "ok": True,
                         "data": {
-                            "status": 0,
+                            "complete": True, "outcome": "done", "status": 0,
                             "output": f"  {amps:.3f} A plateau, peak {amps + 0.05:.3f} A, measured charge 0.120 mC, within limits\n",
                         },
                     }
@@ -542,7 +550,7 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                     return {
                         "ok": True,
                         "data": {
-                            "status": 0,
+                            "complete": True, "outcome": "done", "status": 0,
                             "output": (
                                 "SOLVED: level 437 (42.68 %, TP3 nominal 5.29 V) for 9.00 A.\n"
                                 "  confirmation mean 8.999 A (-0.0 %) over 3 pulses: every pulse within 5 % -- PASS\n"
@@ -551,7 +559,7 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                             ),
                         },
                     }
-                return {"ok": True, "data": {"status": 0, "output": "ok\n"}}
+                return {"ok": True, "data": {"complete": True, "outcome": "done", "status": 0, "output": "ok\n"}}
             return {"ok": False, "error": "UNEXPECTED"}
 
         mgr_happy = V2BoardManager(rpc_fn=fake_happy_rpc)
@@ -726,6 +734,7 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         valid_cam1 = dict(valid_cam0, camera_role="CAM1", physical_witness={"i2c_bus": 11, "module_id": "m1", "lens_id": "6mm", "focus_mark": "F2"})
         valid_stereo = {
             "status": "validated",
+            "pose_disjoint": True,
             "holdout_rms_px": 0.27,
             "world_3d_rms_mm": 0.45,
             "R_10": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
@@ -736,10 +745,15 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         }
 
         # 1) Refuses stereo import before BOTH CAM0 and CAM1 intrinsics are validated
-        import_v2_intrinsics_through_config(cfg, "CAM0", valid_cam0)
+        c0_imp = import_v2_intrinsics_through_config(cfg, "CAM0", valid_cam0)
         with self.assertRaises(CalibrationValidationError):
             import_v2_stereo_through_config(cfg, valid_stereo)
-        import_v2_intrinsics_through_config(cfg, "CAM1", valid_cam1)
+        c1_imp = import_v2_intrinsics_through_config(cfg, "CAM1", valid_cam1)
+
+        valid_stereo["cam0_calibration_revision"] = c0_imp["calibration_revision"]
+        valid_stereo["cam1_calibration_revision"] = c1_imp["calibration_revision"]
+        valid_stereo["cam0_witness"] = dict(c0_imp["physical_witness"])
+        valid_stereo["cam1_witness"] = dict(c1_imp["physical_witness"])
 
         # 2) Refuses invalid status, high holdout RMS, high world 3D RMS, tiny baseline, improper rotation (det=-1)
         for bad_patch in (

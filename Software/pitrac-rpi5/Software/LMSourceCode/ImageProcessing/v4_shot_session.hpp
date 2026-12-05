@@ -24,6 +24,7 @@
 #include "v4_board_client.hpp"
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <optional>
 #include <string>
@@ -58,6 +59,7 @@ struct ReadyBallGateConfig {
     double sheet_x_boundary_px = 0.0;
     bool tee_side_is_left = true;
     int consecutive_hits_required = 2;
+    int64_t ready_observation_ttl_ms = 5000;
     uint32_t preview_exposure_us = 25000;
     uint32_t preview_analogue_gain = 0;
     int preview_poll_timeout_ms = 200;
@@ -108,6 +110,7 @@ struct SessionStepReport {
     bool shot_processed = false;
     bool shot_published = false;
     bool recovered_this_step = false;
+    bool lease_lost = false;
     std::optional<JoinOutcome> join_outcome;
     std::optional<V2ProcessedShot> processed_shot;
     std::string detail;
@@ -135,13 +138,22 @@ public:
     SessionMode RequestedMode() const { return cfg_.mode; }
     SessionMode EffectiveMode() const { return effective_mode_; }
     SessionState State() const { return state_; }
+    bool IsJoinerArmed() const { return joiner_.IsArmed(); }
     uint64_t ShotsProcessed() const { return shots_processed_; }
     uint64_t ShotsPublished() const { return shots_published_; }
+    size_t PendingPublishCount() const { return pending_publishes_.size(); }
     int ConsecutiveRecoveryFailures() const { return consecutive_recovery_failures_; }
     const BoardStatusSnapshot& LastStatus() const { return last_status_; }
 
 private:
+    struct PendingPublish {
+        V2ProcessedShot shot;
+        std::string json_payload;
+    };
+
     void Log(const std::string& level, const std::string& msg) const;
+    void ExpireReadyBallObservation();
+    bool FlushPendingPublishes();
     SessionStepReport StepStandby();
     SessionStepReport StepWaitingForReadyBall();
     SessionStepReport StepArmedCycle();
@@ -151,6 +163,7 @@ private:
     StereoRigCalibration rig_;
     BoardV4SessionConfig cfg_;
     BoardV4SessionHooks hooks_;
+    ShotJoiner::ClockMsFn clock_ms_;
     ShotJoiner joiner_;
 
     bool started_ = false;
@@ -159,10 +172,14 @@ private:
     SessionState state_ = SessionState::kInit;
     BoardStatusSnapshot last_status_{};
 
+    std::optional<int64_t> last_preview_heartbeat_ms_;
     int ready_streak_ = 0;
+    std::optional<int64_t> last_ready_frame_ms_;
+    std::optional<int64_t> ready_confirmed_ms_;
     int consecutive_recovery_failures_ = 0;
     uint64_t shots_processed_ = 0;
     uint64_t shots_published_ = 0;
+    std::deque<PendingPublish> pending_publishes_;
 };
 
 }  // namespace golf_sim::v4

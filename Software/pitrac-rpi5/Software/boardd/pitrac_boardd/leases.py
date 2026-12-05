@@ -48,17 +48,10 @@ ALLOWED_LEASES_BY_ROLE: Dict[PeerRole, Set[LeaseKind]] = {
 }
 
 # Commands strictly forbidden over seated-Pi IPC (Rev 3.1 §2.3 & §5 B1; HANDOFF §3).
-_FORBIDDEN_CLI_PATTERNS = (
-    re.compile(r"^\s*forceoff(\s|$)", re.IGNORECASE),
-    re.compile(r"^\s*reset\s+force(\s|$)", re.IGNORECASE),
-    re.compile(r"^\s*bootsel(\s|$)", re.IGNORECASE),
-    re.compile(r"^\s*adc5vcal(\s|$)", re.IGNORECASE),
-    re.compile(r"^\s*fault\s+clear\s+confirm(\s|$)", re.IGNORECASE),
-    # GPIO27 is PIN_PULSE_LIMIT_DIS (strobe hardware watchdog defeat) — NEVER writable.
-    re.compile(r"^\s*gpio\s+27(\s|$)", re.IGNORECASE),
-    # Direct manual GPIO10 drive outside calibrated handshake is disallowed from web/LM.
-    re.compile(r"^\s*gpio\s+10(\s|$)", re.IGNORECASE),
-)
+_FORBIDDEN_CLI_SINGLE_TOKENS = frozenset({"forceoff", "bootsel", "adc5vcal"})
+_FORBIDDEN_GPIO_PINS = frozenset({10, 27})
+_CANONICAL_UINT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+_FORBIDDEN_SHELL_META = frozenset(";|&`$\r\n")
 
 # Procedural 30% open-load stop threshold (BENCH_P6_STROBE.md 6c Step 3; HANDOFF §3 rule 9).
 STROBE_OPEN_LOAD_STOP_PERCENT = 30.0
@@ -67,6 +60,8 @@ STROBE_OPEN_LOAD_MIN_CURRENT_A = 0.05
 
 def validate_ipc_cli_command(line: str) -> Optional[str]:
     """Return an error reason if a CLI command is forbidden over seated-Pi IPC, else None."""
+    if any(ch in _FORBIDDEN_SHELL_META for ch in line):
+        return "CLI command contains forbidden control or shell metacharacters"
     stripped = line.strip()
     if not stripped:
         return "Empty CLI command"
@@ -74,8 +69,26 @@ def validate_ipc_cli_command(line: str) -> Optional[str]:
         return "CLI command exceeds 95-byte protocol limit"
     if any(ord(ch) < 32 or ord(ch) > 126 for ch in stripped):
         return "CLI command must be printable ASCII"
-    for pat in _FORBIDDEN_CLI_PATTERNS:
-        if pat.search(stripped):
+    tokens = stripped.split()
+    lower_tokens = [tok.lower() for tok in tokens]
+    cmd = lower_tokens[0]
+    if cmd in _FORBIDDEN_CLI_SINGLE_TOKENS:
+        return f"Command forbidden over seated-Pi IPC by safety policy: '{stripped}'"
+    if lower_tokens[:2] == ["reset", "force"]:
+        return f"Command forbidden over seated-Pi IPC by safety policy: '{stripped}'"
+    if lower_tokens[:3] == ["fault", "clear", "confirm"]:
+        return f"Command forbidden over seated-Pi IPC by safety policy: '{stripped}'"
+    if cmd == "gpio":
+        if len(lower_tokens) < 2:
+            return "Malformed gpio command: missing pin number"
+        pin_tok = tokens[1]
+        if not _CANONICAL_UINT_RE.match(pin_tok):
+            return (
+                f"Invalid gpio pin token '{pin_tok}': must be canonical unsigned decimal "
+                "(no leading zeros, signs, or hex)"
+            )
+        pin_num = int(pin_tok)
+        if pin_num in _FORBIDDEN_GPIO_PINS:
             return f"Command forbidden over seated-Pi IPC by safety policy: '{stripped}'"
     return None
 
@@ -97,6 +110,14 @@ class PeerIdentity:
     gid: int
     pid: int
     role: PeerRole
+    conn_id: int = 0
+
+    @property
+    def owner_key(self) -> tuple[int, int, int]:
+        return (self.conn_id, self.uid, self.pid)
+
+    def same_connection(self, other: "PeerIdentity") -> bool:
+        return self.owner_key == other.owner_key
 
 
 @dataclass
@@ -145,8 +166,13 @@ class LeaseError(Exception):
 class LeaseCoordinator:
     """Enforces exclusive leases, unified handover order, and safety interlocks."""
 
-    def __init__(self, clock_ms: Callable[[], int] = lambda: int(time.monotonic() * 1000)) -> None:
+    def __init__(
+        self,
+        clock_ms: Callable[[], int] = lambda: int(time.monotonic() * 1000),
+        on_flag_reconcile: Optional[Callable[[str], None]] = None,
+    ) -> None:
         self._clock_ms = clock_ms
+        self._on_flag_reconcile = on_flag_reconcile
         self._exclusive_lease: Optional[ActiveLease] = None
         self._monitor_clients: Dict[str, PeerIdentity] = {}
         self._seq = 0
@@ -184,6 +210,8 @@ class LeaseCoordinator:
         self.reconcile_required = True
         self.reconcile_reason = reason
         self.arm_blocked = True
+        if self._on_flag_reconcile is not None:
+            self._on_flag_reconcile(reason)
 
     def clear_reconcile(self, mcu_verified_idle: bool, detail: str = "") -> None:
         if not mcu_verified_idle:
@@ -223,8 +251,9 @@ class LeaseCoordinator:
         # If an exclusive lease already exists:
         if self._exclusive_lease is not None:
             current = self._exclusive_lease
-            # Same-role re-acquire or conflicting exclusive lease:
-            if current.kind == kind and current.owner.uid == peer.uid and current.owner.pid == peer.pid:
+            # Same-connection idempotent re-acquire ONLY; two sockets from the same
+            # worker PID MUST NOT share an exclusive lease.
+            if current.kind == kind and current.owner.same_connection(peer):
                 return current
             if kind in (LeaseKind.SUPERVISED_CAL, LeaseKind.OTA_UPDATE) and current.kind == LeaseKind.SHOT_SESSION:
                 # Unified handover protocol (Rev 3.1 §5 B1):
@@ -254,7 +283,8 @@ class LeaseCoordinator:
             else:
                 raise LeaseError(
                     "LEASE_BUSY",
-                    f"Cannot acquire '{kind.value}' while '{current.kind.value}' is held by pid={current.owner.pid}",
+                    f"Cannot acquire '{kind.value}' while '{current.kind.value}' is held by "
+                    f"conn={current.owner.conn_id} pid={current.owner.pid}",
                 )
         else:
             # Even when no SHOT_SESSION lease is active, OTA_UPDATE/SUPERVISED_CAL still
@@ -269,8 +299,8 @@ class LeaseCoordinator:
                         "DISARM_VERIFY_FAILED",
                         "MCU could not be verified disarmed/idle; RECONCILE_REQUIRED latched",
                     )
-                if (kind == LeaseKind.OTA_UPDATE or require_camera_release) and stop_lm_and_release_cameras_fn is not None:
-                    if not stop_lm_and_release_cameras_fn():
+                if kind == LeaseKind.OTA_UPDATE or require_camera_release:
+                    if stop_lm_and_release_cameras_fn is None or not stop_lm_and_release_cameras_fn():
                         self.arm_blocked = False
                         raise LeaseError(
                             "CAMERA_RELEASE_FAILED",
@@ -279,8 +309,9 @@ class LeaseCoordinator:
 
         lease = ActiveLease(self._next_id(kind.value.lower()), kind, peer, self._clock_ms())
         self._exclusive_lease = lease
-        if kind == LeaseKind.SHOT_SESSION:
-            self.arm_blocked = False
+        # A cooperative SHOT_SESSION release can clear its own arm block
+        # during the stop callback. The newly granted lease is authoritative.
+        self.arm_blocked = kind != LeaseKind.SHOT_SESSION
         return lease
 
     def release(
@@ -289,17 +320,23 @@ class LeaseCoordinator:
         peer: PeerIdentity,
         *,
         disarm_and_verify_fn: Optional[Callable[[], bool]] = None,
+        supervised_disarm_and_verify_fn: Optional[Callable[[], bool]] = None,
+        supervised_live_dirty: bool = False,
     ) -> None:
         if lease_id in self._monitor_clients:
+            owner = self._monitor_clients[lease_id]
+            if not owner.same_connection(peer):
+                raise LeaseError("PERMISSION_DENIED", "Only lease owner connection may release its lease")
             self._monitor_clients.pop(lease_id, None)
             return
 
         if self._exclusive_lease is None or self._exclusive_lease.lease_id != lease_id:
             raise LeaseError("LEASE_NOT_FOUND", f"No active lease '{lease_id}'")
-        if self._exclusive_lease.owner.uid != peer.uid:
-            raise LeaseError("PERMISSION_DENIED", "Only lease owner may release its lease")
+        if not self._exclusive_lease.owner.same_connection(peer):
+            raise LeaseError("PERMISSION_DENIED", "Only lease owner connection may release its lease")
 
-        was_shot_armed = self._exclusive_lease.kind == LeaseKind.SHOT_SESSION and self.shot_armed
+        kind = self._exclusive_lease.kind
+        was_shot_armed = kind == LeaseKind.SHOT_SESSION
         self._exclusive_lease = None
         self.arm_blocked = False
 
@@ -310,29 +347,46 @@ class LeaseCoordinator:
             else:
                 self.shot_armed = False
                 self.armed_live = False
+        elif kind == LeaseKind.SUPERVISED_CAL and supervised_live_dirty:
+            if supervised_disarm_and_verify_fn is None or not supervised_disarm_and_verify_fn():
+                self.flag_reconcile_required(
+                    "SUPERVISED_CAL released with unverified live strobe disarm; RECONCILE_REQUIRED latched"
+                )
 
     def on_client_disconnect(
         self,
         peer: PeerIdentity,
         *,
         disarm_and_verify_fn: Optional[Callable[[], bool]] = None,
-    ) -> None:
-        """Handle unexpected client death / socket drop."""
-        stale_mon = [lid for lid, owner in self._monitor_clients.items() if owner.pid == peer.pid and owner.uid == peer.uid]
+        supervised_disarm_and_verify_fn: Optional[Callable[[], bool]] = None,
+    ) -> Optional[LeaseKind]:
+        """Handle unexpected client death / socket drop scoped strictly to (conn_id, uid, pid)."""
+        stale_mon = [lid for lid, owner in self._monitor_clients.items() if owner.same_connection(peer)]
         for lid in stale_mon:
             self._monitor_clients.pop(lid, None)
 
         if (
             self._exclusive_lease is not None
-            and self._exclusive_lease.owner.pid == peer.pid
-            and self._exclusive_lease.owner.uid == peer.uid
+            and self._exclusive_lease.owner.same_connection(peer)
         ):
-            was_armed = self._exclusive_lease.kind == LeaseKind.SHOT_SESSION and self.shot_armed
+            kind = self._exclusive_lease.kind
+            was_armed = kind == LeaseKind.SHOT_SESSION
             self._exclusive_lease = None
             if was_armed:
                 if disarm_and_verify_fn is None or not disarm_and_verify_fn():
                     self.flag_reconcile_required(
-                        f"SHOT_SESSION client pid={peer.pid} died while armed; MCU disarm unverified"
+                        f"SHOT_SESSION client conn={peer.conn_id} pid={peer.pid} died while armed; MCU disarm unverified"
+                    )
+                else:
+                    self.shot_armed = False
+                    self.armed_live = False
+                    self.arm_blocked = False
+            elif kind == LeaseKind.SUPERVISED_CAL:
+                # Always run verified safe disarm (strobe live off + shot disarm) when a
+                # SUPERVISED_CAL owner disconnects unexpectedly; latch reconcile on failure.
+                if supervised_disarm_and_verify_fn is None or not supervised_disarm_and_verify_fn():
+                    self.flag_reconcile_required(
+                        f"SUPERVISED_CAL client conn={peer.conn_id} pid={peer.pid} disconnected; safe disarm unverified"
                     )
                 else:
                     self.shot_armed = False
@@ -340,6 +394,8 @@ class LeaseCoordinator:
                     self.arm_blocked = False
             else:
                 self.arm_blocked = False
+            return kind
+        return None
 
     def compute_operational_gates(
         self,

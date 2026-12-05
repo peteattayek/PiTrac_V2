@@ -367,6 +367,19 @@ MonocularStage1Estimate ReconstructMonocularStage1(
         out.reason = "Need >= 2 monocular observations with matching timestamps";
         return out;
     }
+    if (!std::isfinite(cam0.fx) || !std::isfinite(cam0.fy) || cam0.fx <= 0.0 || cam0.fy <= 0.0) {
+        out.reason = "Invalid CAM0 intrinsics for monocular estimate";
+        return out;
+    }
+    if (!std::isfinite(t_world_cam0[0]) || !std::isfinite(t_world_cam0[1]) || !std::isfinite(t_world_cam0[2]) ||
+        VecNorm(t_world_cam0) < 1e-4) {
+        out.reason = "Zero or invalid CAM0 world origin (camera pose unconfigured)";
+        return out;
+    }
+    if (!std::isfinite(nominal_flight_plane_y_m) || std::abs(nominal_flight_plane_y_m - t_world_cam0[1]) < 1e-3) {
+        out.reason = "CAM0 lies on nominal flight plane (degenerate monocular intersection)";
+        return out;
+    }
 
     std::vector<Vec3d> pts_world;
     pts_world.reserve(uv0_native_obs.size());

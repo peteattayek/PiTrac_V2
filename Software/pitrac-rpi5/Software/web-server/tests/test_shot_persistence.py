@@ -28,6 +28,16 @@ class TestShotPersistence:
         client.post("/api/internal/shot-result", json=make_hit_payload())
         data = {"result": {"carry": 196.07, "total": 202.55}, "club": {"id": "DR", "name": "Driver"}}
         await server_instance._store_sim_result("sim-1", 1717236000123, data)
+        # No delivery and no event identity: never attach to the numeric ID alone.
+        assert not client.get("/api/shots/1717236000123").json()["sim_results"]
+        key = "shot:1717236000123"
+        server_instance.shot_repo.db.execute(
+            "INSERT INTO sim_delivery_ledger(event_key, simulator_id, shot_id, state, updated_at) VALUES (?, ?, ?, 'SENT', ?)",
+            (key, "sim-1", 1717236000123, "now"),
+        )
+        await server_instance._store_sim_result("sim-1", 1717236000123, data)
+        assert not client.get("/api/shots/1717236000123").json()["sim_results"]
+        await server_instance._store_sim_result("sim-1", 1717236000123, data, event_key=key)
         await server_instance._store_sim_result("sim-1", 999, data)
         results = client.get("/api/shots/1717236000123").json()["sim_results"]
         assert len(results) == 1 and results[0]["total"] == 202.55

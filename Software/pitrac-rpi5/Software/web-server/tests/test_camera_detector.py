@@ -31,9 +31,8 @@ class TestCameraDetector:
                     assert detector.camera_cmd == "libcamera-hello"
                     assert detector.dt_root == Path("/sys/firmware/devicetree/base")
 
-    def test_detect_pi_model_pi5(self):
+    def test_detect_pi_model_pi5(self, detector):
         """Test Pi 5 model detection"""
-        detector = CameraDetector()
         with patch(
             "builtins.open",
             mock_open(read_data=b"Raspberry Pi 5 Model B Rev 1.0\x00"),
@@ -42,9 +41,8 @@ class TestCameraDetector:
                 model = detector._detect_pi_model()
                 assert model == "pi5"
 
-    def test_detect_pi_model_pi4(self):
+    def test_detect_pi_model_pi4(self, detector):
         """Test Pi 4 model detection"""
-        detector = CameraDetector()
         with patch(
             "builtins.open",
             mock_open(read_data=b"Raspberry Pi 4 Model B Rev 1.4\x00"),
@@ -53,26 +51,23 @@ class TestCameraDetector:
                 model = detector._detect_pi_model()
                 assert model == "pi4"
 
-    def test_detect_pi_model_from_cpuinfo(self):
+    def test_detect_pi_model_from_cpuinfo(self, detector):
         """Test Pi model detection from /proc/cpuinfo"""
-        detector = CameraDetector()
         cpuinfo = "Model           : Raspberry Pi 3 Model B Plus Rev 1.3\n"
         with patch("pathlib.Path.exists", return_value=False):
             with patch("builtins.open", mock_open(read_data=cpuinfo)):
                 model = detector._detect_pi_model()
                 assert model == "pi3"
 
-    def test_get_camera_command_rpicam(self):
+    def test_get_camera_command_rpicam(self, detector):
         """Test finding rpicam-hello command"""
-        detector = CameraDetector()
         with patch("subprocess.run") as mock_run:
             mock_run.return_value = Mock(returncode=0)
             cmd = detector._get_camera_command()
             assert cmd == "rpicam-hello"
 
-    def test_get_camera_command_libcamera(self):
+    def test_get_camera_command_libcamera(self, detector):
         """Test finding libcamera-hello command"""
-        detector = CameraDetector()
         with patch("subprocess.run") as mock_run:
             mock_run.side_effect = [
                 Mock(returncode=1),  # rpicam-hello not found
@@ -81,18 +76,16 @@ class TestCameraDetector:
             cmd = detector._get_camera_command()
             assert cmd == "libcamera-hello"
 
-    def test_get_camera_command_none(self):
+    def test_get_camera_command_none(self, detector):
         """Test when no camera command is found"""
-        detector = CameraDetector()
         with patch("subprocess.run") as mock_run:
             mock_run.return_value = Mock(returncode=1)
             with patch("pathlib.Path.exists", return_value=False):
                 cmd = detector._get_camera_command()
                 assert cmd is None
 
-    def test_parse_camera_info_imx296(self):
+    def test_parse_camera_info_imx296(self, detector):
         """Test parsing IMX296 camera info"""
-        detector = CameraDetector()
         output = """Available cameras
 -----------------
 0 : imx296 [1456x1088] (/base/soc/i2c0mux/i2c@1/imx296@1a)
@@ -112,9 +105,8 @@ class TestCameraDetector:
             ("1600x1400 12-bit MONO", "R12_CSI2P", 7),
         ],
     )
-    def test_parse_camera_info_mira220(self, resolution, mode, pitrac_type):
+    def test_parse_camera_info_mira220(self, detector, resolution, mode, pitrac_type):
         """The stock driver reports a Bayer Mira220 (type 6), the ams driver a mono one (type 7)"""
-        detector = CameraDetector()
         output = f"""Available cameras
 -----------------
 0 : imx296 [1456x1088 10-bit MONO] (/base/axi/pcie@1000120000/rp1/i2c@88000/imx296@1a)
@@ -127,9 +119,8 @@ class TestCameraDetector:
         assert cameras[1]["pitrac_type"] == pitrac_type
         assert cameras[1]["status"] == "EXPERIMENTAL"
 
-    def test_parse_camera_info_arducam_mira220(self):
+    def test_parse_camera_info_arducam_mira220(self, detector):
         """The Pivariety driver lists the mono Mira220 as Bayer under a hyphenated name (type 8)"""
-        detector = CameraDetector()
         output = """Available cameras
 -----------------
 0 : imx296 [1456x1088 10-bit MONO] (/base/axi/pcie@1000120000/rp1/i2c@88000/imx296@1a)
@@ -145,9 +136,8 @@ class TestCameraDetector:
         assert cameras[1]["status"] == "EXPERIMENTAL"
         assert cameras[1]["cfa"] == "MONO"
 
-    def test_parse_camera_info_multiple(self):
+    def test_parse_camera_info_multiple(self, detector):
         """Test parsing multiple cameras"""
-        detector = CameraDetector()
         output = """Available cameras
 -----------------
 0 : imx219 [3280x2464] (/base/soc/i2c0mux/i2c@1/imx219@10)
@@ -162,7 +152,7 @@ class TestCameraDetector:
 
     def test_detect_no_cameras(self, detector):
         """Test detection when no cameras are found"""
-        with patch.object(detector, "_run_camera_detection", return_value=None):
+        with patch.object(detector, "_check_camera_tools", return_value=False), patch.object(detector, "_run_camera_detection", return_value=None):
             result = detector.detect()
             assert result["success"] is False
             assert len(result["cameras"]) == 0

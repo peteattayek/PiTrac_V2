@@ -6,8 +6,14 @@ The PiTrac Web Server provides a comprehensive API for interacting with golf sho
 ## Base URL
 `http://<pitrac-server-ip>:<port>`
 
-## Authentication
-Currently, the API does not implement authentication. Future versions may add security measures.
+## Authentication & CSRF Protection
+The server preserves LAN/Tailscale access (`0.0.0.0:8080`) while protecting state-changing operator routes (`POST`, `PUT`, `DELETE`, `PATCH` under `/api/*`):
+- **Operator Token / PIN (`X-PiTrac-Token` or `Authorization: Bearer <token>`):** Configured via `PITRAC_OPERATOR_TOKEN` or file `PITRAC_OPERATOR_TOKEN_FILE` (default `/etc/pitrac/operator.token`). Required in production (`TESTING != true`); fails closed (`503` if unconfigured, `401` if invalid/missing). Use `GET /api/auth/status` and `POST /api/auth/verify` (or the Cockpit Operator Auth bar in `/board-v4`).
+- **CSRF Guard:** Enforces same-origin `Origin`/`Referer` + `Sec-Fetch-Site != cross-site` + strict `Content-Type` (`application/json` on JSON routes, `application/octet-stream` on `/api/v2/board/ota/upload`, `multipart/form-data` on multipart uploads).
+- Authenticated mutations must include a same-origin `Origin` (or `Referer`) and the endpoint's media type even on empty POSTs. The legacy DAC diagnostic/start and Pico RMS stream, and update branch/check reads, also require operator authentication. Legacy camera-control WebSockets require the browser Origin and the operator token in their first JSON message. Internal shot posts are loopback JSON; Board v4 hits require a nonempty producer `event_key`.
+- Schema 6 upgrades populated schema-5 ledgers without losing existing event keys or delivery outcomes. Session deletion detaches the event receipt; a retried keyed hit is not replayed. An anonymous legacy-format hit has no retry identity. Schema 7 records carry availability separately from speed. Missing carry is null; a supplied, valid zero is zero. For pre-7 event rows a stored zero is ambiguous and reported as null; nonzero carry is retained.
+- **OTA camera-release verification:** `boardd` independently verifies that `pitrac-lm.service` is inactive (using narrow polkit rule `50-pitrac-board-lm-stop.rules` authorizing `pitrac-board` only to stop `pitrac-lm.service`) and that `/run/pitrac-camera/camera.lock` is accessible and unheld (`2750 pitrac-cam:pitrac-cam-lock` via `/etc/tmpfiles.d/pitrac-v4.conf`, `pitrac-board` in `pitrac-cam-lock` for read-only traversal/flock). During the stop, the departing LM may disarm, clear readiness and release its lease; other requests receive `HANDOVER_IN_PROGRESS`. At apply or abort, boardd acquires an exclusive flock on the pre-created `0640` regular file and holds it through the operation. A missing, inaccessible or newly busy lock refuses the update before staging or abort.
+- **Internal Routes (`/api/internal/*`):** Restricted to loopback (`127.0.0.1`, `::1`, `localhost`) with forwarded proxy headers rejected, plus optional `X-PiTrac-Internal-Token` when `PITRAC_INTERNAL_TOKEN` or `/etc/pitrac/internal.token` is configured.
 
 ## Endpoints
 
@@ -134,23 +140,23 @@ Available when `/etc/pitrac/hardware-profile.conf` selects `HARDWARE_PROFILE=boa
   ```
 
 ### Board Telemetry, Reconciliation, Supervised Cal, Strobe Tools & OTA
-- **GET** `/api/v2/board/status` — Fresh RP2354B status from `pitrac-boardd` (`reachable`, `observed_monotonic_ms`, `age_ms`, `stale`, `busy_lease`, `transport_epoch`, `ticket_session`, `power_state`, `fault`, `capabilities`, `gates`).
+- **GET** `/api/v2/board/status` — Fresh RP2354B status from `pitrac-boardd` (`reachable`, `observed_monotonic_ms`, `age_ms`, `stale`, `busy_lease`, `transport_epoch`, `ticket_session`, `power_state`, `fault`, `capabilities`, `gates`). The Cockpit orders completed observations and clears readiness, voltage and OTA approval on failed or timed-out status (6 s client deadline); an older status or preflight reply cannot restore them.
 - **GET** `/api/v2/board/info` — `LINK_INFO` (`version`, `proto`, `partitioned`, `build_stamp`, active slot).
 - **GET** `/api/v2/board/hist` — `LINK_HIST` 16-word persistent boot/shutdown/power-cut/fault counters.
 - **GET** `/api/v2/board/shutdown-check` — Runs and parses `pitrac-rpi5-on-shutdown.sh check` verdict.
 - **POST** `/api/v2/board/reconcile` — Cancels unresolved pre-write CLI tickets, clears non-rail-dropping soft faults (`CAM_TIMEOUT=9`, `BEAM_BLOCKED=8`, `ADC_OVERRUN=7`) only while MCU is in `PS_RUNNING` (`state == 3`, never auto-clearing hardware/power/strobe faults), verifies MCU disarmed/idle, and clears `RECONCILE_REQUIRED`.
-- **POST** `/api/v2/board/supervised-cal` — Runs one safety-filtered Protocol 4 ticketed CLI command under an exclusive `SUPERVISED_CAL` lease.
-  - Body: `{"command": "...", "intent": "supervised_cal", "gate_percent": 30.0, "measured_peak_amps": 1.2}` (optional readback triggers the procedural `>= 30%` open-load stop).
-- **POST** `/api/v2/board/strobe-cal` — Guided `3%` gate staircase + `strobe cal <target_amps>` bisection solve on one `SUPERVISED_CAL` lease with mandatory `strobe live off` in `finally:`.
-  - Body: `{"confirm_live_cal": true, "target_amps": 9.0, "max_staircase_pct": 36}` (`CONFIRMATION_REQUIRED` unless `confirm_live_cal=true`; caps `target_amps` in `[1.0, 9.0]` and `max_staircase_pct` in `[24, 42]`, enforces `>= 30%` open-load abort `< 0.1 A`).
+- **POST** `/api/v2/board/diagnostic` — Runs one strictly allowlisted read-only/dry diagnostic under an exclusive `SUPERVISED_CAL` lease (`{"diagnostic": "id" | "stat" | "pins" | "shot" | "strobe" | "strobe_live" | "beam" | "detect" | "cam" | "adc0" | "adc_ringtest" | "upd" | "cam_trig_dry"}`). Free-form CLI pass-through on `/api/v2/board/supervised-cal` is removed (`403 FREEFORM_CLI_REMOVED`).
+- **POST** `/api/v2/board/strobe-cal` — Guided `3%` gate staircase + `strobe cal <target_amps>` bisection solve on one `SUPERVISED_CAL` lease with mandatory verified `strobe live off` in `finally:`.
+  - Body: `{"confirm_live_cal": true, "target_amps": 9.0, "max_staircase_pct": 36}` (requires literal JSON boolean `confirm_live_cal === true`; requires `target_amps` in `[2.0, 9.0]`, checks `>= 30%` open-load `< 0.1 A` after pulsing `30%`, requires positive load proof before `strobe cal`, requires `solved === true` and verified `disarmed === true` for `ok=true`).
 - **POST** `/api/v2/board/strobe-prof` — Read-only MCU `strobe prof` burst-timing preview via `SUPERVISED_CAL` (never fires the strobe).
   - Body: `{"mode": "lut" | "driver" | "putter" | "short" | "mixed", "speed_mps": 40.0, "hand": "rh" | "lh"}`
-- **POST** `/api/v2/board/verify-live-readiness` — Queries fresh `LINK_STATUS` + ticketed `strobe live` on `pitrac-boardd` (`1.63+`) to update live strobe attestation for the current `transport_epoch`.
+- **POST** `/api/v2/board/verify-live-readiness` — Queries fresh `LINK_STATUS` + ticketed `strobe live` on `pitrac-boardd` (`1.63+`) to update TTL-bounded live strobe attestation for the current `transport_epoch`.
 - **GET** `/api/v2/board/ota/images` — Lists staged `.bin` firmware images in the OTA image directories with file sizes and SHA-256 digests.
-- **POST** `/api/v2/board/ota/upload` — Saves a raw firmware `.bin` request body (filename in `X-Firmware-Filename` header) into the staged OTA directory and returns its `image_path` and computed SHA-256.
-- **POST** `/api/v2/board/ota/preflight` — Validates image path, expected SHA-256, and RP2350 TBYB metadata without touching flash (`{"image_path": "...", "expected_sha256": "...", "allow_non_newer": false}`).
-- **POST** `/api/v2/board/ota/apply` — Acquires `OTA_UPDATE` lease, stops `pitrac-lm.service`, stages image to RP2354B RAM, issues `UPD_APPLY`, and triggers orderly Pi shutdown.
-- **POST** `/api/v2/board/ota/reconcile` — Reconciles post-reboot firmware version and `LINK_HIST` deltas against `ota_intent.json`.
+- **POST** `/api/v2/board/ota/upload` — Streams a raw `application/octet-stream` firmware `.bin` body (hard cap `<= 512 KiB`, filename in `X-Firmware-Filename`) atomically into the staged OTA directory and returns its `path` and computed SHA-256.
+- **POST** `/api/v2/board/ota/preflight` — Validates confined regular-file image path (`O_NOFOLLOW`, `<= 512 KiB`), expected SHA-256, and RP2350 TBYB metadata without touching flash (`{"image_path": "...", "expected_sha256": "...", "allow_non_newer": false}`) and records single-use SHA-256 approval for `apply`.
+- **POST** `/api/v2/board/ota/apply` — Requires literal `confirm_ota_apply: true`, `confirm_sha256` matching the preflight-approved staged image SHA-256, acquires `OTA_UPDATE` lease, stops `pitrac-lm.service` + verifies `/run/pitrac-camera/camera.lock` release, stages image, issues `UPD_APPLY`, and triggers orderly Pi shutdown.
+- **POST** `/api/v2/board/ota/abort` — Guarded recovery abort (`{"confirm_abort": true}`) clearing a confirmed `STAGED` image on the board back to `idle`. `prior_staged_version` identifies the version observed on the MCU before cancellation. With no matching transfer, no host digest or boot history is inferred; cancelling another stage does not settle an outstanding APPLY.
+- **POST** `/api/v2/board/ota/reconcile` — Reconciles post-reboot firmware version, partition flip, `UPD_STATUS`, and `LINK_HIST` deltas (`boots >= 1`) against `ota_intent.json`. For a known aborted attempt, the outcome is `UPDATE_ABORTED` when idle, with the previous MCU installation result labeled separately. A pending update or a cleanup-failure warning is not an abort success. `last_aborted_staged_version` identifies a confirmed cancellation separately from the intent being verified. Repeated reconciliation checks the current version, partition and history again; a later mismatch does not rewrite a previously settled receipt.
 
 ### Board v4 Session Configuration
 - **GET** `/api/v2/session/config` — Returns persisted `gs_config.board_v4.session` (`mode`, `require_ready_ball`, `shot_analogue_gain`, `sheet_x_boundary_px`, `tee_side_is_left`, `preview_exposure_us`), `pitrac-lm` running state, and calibration readiness flags (`cam0_validated`, `cam1_validated`, `stereo_registered`).
@@ -172,7 +178,7 @@ Available when `/etc/pitrac/hardware-profile.conf` selects `HARDWARE_PROFILE=boa
 - **POST** `/api/v2/calibration/raw12/capture` — Captures a synchronized `Y12P` RAW12 (`1600×1400`, `3,360,000 B`) pose pair and returns quick ChArUco corner counts (`{"exposure_us": 25000}`).
 - **POST** `/api/v2/calibration/raw12/capture-world` — Captures a dedicated synchronized RAW12 world-registration pose pair (`{"exposure_us": 25000}`) with the ChArUco target aligned to the hitting mat / target line.
 - **POST** `/api/v2/calibration/raw12/solve` — Runs `raw12_charuco_calibrator.py` (`DICT_5X5_250`, `11×8`, `20/15 mm`, pose-disjoint holdout `<= 0.50` native px) and imports validated mono intrinsics with rollback snapshots (`{"lens_id": "mira220-stock", "focus_mark": ""}`).
-- **POST** `/api/v2/calibration/raw12/solve-stereo` — Runs joint stereo extrinsics (`R_10`, `t_10`) + world-frame registration (`R_world_from_cam0`, `t_world_cam0`) via `raw12_charuco_calibrator.py` (`{"board_placement": "vertical_facing_lm" | "flat_on_mat"}`) and imports validated `gs_config.board_v4.calibration.stereo`.
+- **POST** `/api/v2/calibration/raw12/solve-stereo` — Runs joint stereo extrinsics (`R_10`, `t_10`) + world-frame registration (`R_world_from_cam0`, `t_world_cam0`) via `raw12_charuco_calibrator.py` (`{"board_placement": "vertical_facing_lm" | "mat_flat"}`) and imports validated `gs_config.board_v4.calibration.stereo`.
 - **POST** `/api/v2/calibration/raw12/reset` — Clears captured poses in `/var/lib/pitrac/shots/charuco_v4/`.
 - **POST** `/api/v2/calibration/import/{camera_role}` — Directly validates and imports a `pitrac-camera-distortion-result-v1` JSON payload for `cam0` or `cam1` (`status == "validated"`, `pose_disjoint == true`, `rms_px <= 0.50`, `physical_witness`, `image_size == [1600, 1400]`), saving any previous active record to `intrinsics_previous`.
 - **POST** `/api/v2/calibration/import-stereo` — Directly validates and imports a stereo extrinsics + world registration JSON payload (`status == "validated"`, `holdout_rms_px <= 0.50`, `world_3d_rms_mm <= 3.0`, baseline `>= 0.02 m`, proper right-handed `R_10` and `R_world_from_cam0`, with both `cam0`/`cam1` intrinsics already validated), saving any previous active record to `stereo_previous`.
@@ -186,13 +192,16 @@ Available when `/etc/pitrac/hardware-profile.conf` selects `HARDWARE_PROFILE=boa
 - WebSocket support required
 - Supports both real-time and polling access patterns
 
+### OpenGolfSim result attribution
+A successful send records delivery, not a carry result. On a connection with multiple shots, a result must echo the five transmitted `data.shot` metrics and match exactly one send. Partial echoes, repeated rounded shot signatures and duplicate results are not written to history. A result without an echo is accepted only for the sole shot sent on that connection. Matching retains at most 4,096 distinct signatures per connection: additional shots still transmit, without result attribution for untracked signatures. Reconnect discards outstanding replies.
+
 ## Limitations
-- No authentication currently implemented
+- Operator authentication uses a single shared operator token/PIN (no multi-user RBAC)
 - Maximum of 100 historical shots retrievable
 - Image retrieval limited to stored shot images
 
 ## Future Roadmap
-- Add authentication
+- Add multi-user authentication / RBAC if needed beyond single-operator deployments
 - Implement more granular filtering for shot history
 - Expand image metadata retrieval
 - Add configuration management via API

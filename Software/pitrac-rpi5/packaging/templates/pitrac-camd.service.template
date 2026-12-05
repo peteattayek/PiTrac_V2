@@ -12,9 +12,11 @@ Wants=pitrac-boardd.service
 Type=simple
 User=pitrac-cam
 Group=pitrac-cam
-SupplementaryGroups=video i2c pitrac-board-ipc pitrac-web
+SupplementaryGroups=video i2c pitrac-board-ipc pitrac-web pitrac-cam-lock
 DynamicUser=no
-RuntimeDirectory=pitrac-camd pitrac-camera
+# /run/pitrac-camera is managed via /etc/tmpfiles.d/pitrac-v4.conf (2750 pitrac-cam:pitrac-cam-lock)
+# so systemd RuntimeDirectory does not reset its group/setgid bit on restart.
+RuntimeDirectory=pitrac-camd
 RuntimeDirectoryMode=0750
 RuntimeDirectoryPreserve=yes
 WorkingDirectory=/var/lib/pitrac

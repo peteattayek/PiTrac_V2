@@ -84,7 +84,7 @@ class TestTailLines:
     @pytest.mark.unit
     def test_small_file_fewer_lines_than_n(self, tmp_path):
         path = tmp_path / "small.log"
-        path.write_text("alpha\nbeta\ngamma\n")
+        path.write_text("alpha\nbeta\ngamma\n", newline="\n")
         lines, offset = tail_lines(path, 100)
         assert lines == ["alpha", "beta", "gamma"]
         assert offset == 0
@@ -93,7 +93,7 @@ class TestTailLines:
     def test_trailing_newline_offset(self, tmp_path):
         path = tmp_path / "trail.log"
         content = "line1\nline2\nline3\nline4\nline5\n"
-        path.write_text(content)
+        path.write_text(content, newline="\n")
         lines, offset = tail_lines(path, 3)
         assert lines == ["line3", "line4", "line5"]
         # offset should be at the start of "line3\n"
@@ -134,7 +134,7 @@ class TestTailLines:
     @pytest.mark.unit
     def test_exact_n_lines(self, tmp_path):
         path = tmp_path / "exact.log"
-        path.write_text("\n".join(f"L{i}" for i in range(10)) + "\n")
+        path.write_text("\n".join(f"L{i}" for i in range(10)) + "\n", newline="\n")
         lines, offset = tail_lines(path, 10)
         assert lines == [f"L{i}" for i in range(10)]
         assert offset == 0
@@ -145,7 +145,7 @@ class TestReadChunkBefore:
     def test_reads_lines_before_tail_offset(self, tmp_path):
         path = tmp_path / "chunk.log"
         content = "\n".join(f"line{i}" for i in range(20)) + "\n"
-        path.write_text(content)
+        path.write_text(content, newline="\n")
 
         tail, tail_offset = tail_lines(path, 5)
         assert len(tail) == 5
@@ -158,7 +158,7 @@ class TestReadChunkBefore:
     @pytest.mark.unit
     def test_offset_zero_returns_empty(self, tmp_path):
         path = tmp_path / "zero.log"
-        path.write_text("some content\n")
+        path.write_text("some content\n", newline="\n")
         lines, offset = read_chunk_before(path, 0, 10)
         assert lines == []
         assert offset == 0

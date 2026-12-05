@@ -5,7 +5,9 @@
 
 #include "ncnn_detector.hpp"
 #include "logging_tools.h"
+#include "v4_bounds_checks.hpp"
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <numeric>
 
@@ -69,10 +71,16 @@ std::vector<NCNNDetector::Detection> NCNNDetector::Detect(
 
     // Run inference
     ncnn::Extractor ex = net_.create_extractor();
-    ex.input("in0", in);
+    if (ex.input("in0", in) != 0) {
+        GS_LOG_MSG(error, "NCNNDetector: failed to bind input blob in0");
+        return {};
+    }
 
     ncnn::Mat out;
-    ex.extract("out0", out);
+    if (ex.extract("out0", out) != 0) {
+        GS_LOG_MSG(error, "NCNNDetector: failed to extract output blob out0");
+        return {};
+    }
 
     auto t2 = std::chrono::high_resolution_clock::now();
 
@@ -95,13 +103,21 @@ std::vector<NCNNDetector::Detection> NCNNDetector::Detect(
 }
 
 void NCNNDetector::Letterbox(const cv::Mat& image, ncnn::Mat& out) {
+    if (image.cols <= 0 || image.rows <= 0 || config_.input_width <= 0 || config_.input_height <= 0) {
+        out = ncnn::Mat();
+        return;
+    }
     float scale = std::min(
         (float)config_.input_width / image.cols,
         (float)config_.input_height / image.rows
     );
+    if (!std::isfinite(scale) || scale <= 0.0f) {
+        out = ncnn::Mat();
+        return;
+    }
 
-    int new_w = (int)(image.cols * scale);
-    int new_h = (int)(image.rows * scale);
+    int new_w = std::clamp((int)(image.cols * scale), 1, config_.input_width);
+    int new_h = std::clamp((int)(image.rows * scale), 1, config_.input_height);
 
     cv::resize(image, resized_buf_, cv::Size(new_w, new_h), 0, 0, cv::INTER_LINEAR);
 
@@ -128,33 +144,35 @@ std::vector<NCNNDetector::Detection> NCNNDetector::PostprocessYOLO(
 
     // NCNN exports YOLO26 in traditional format: [data_width, num_predictions]
     // where data_width = 4 + num_classes, transposed (channel-first).
+    const auto layout = golf_sim::bounds::ValidateYoloOutputTensor(
+        output.data,
+        output.dims,
+        output.w,
+        output.h,
+        output.c,
+        output.elemsize,
+        output.total(),
+        config_.num_classes,
+        config_.is_single_class_model, output.elempack);
 
-    const int num_preds = PredictionCount(config_.input_width, config_.input_height);
-    const int data_w = 4 + config_.num_classes;
-
-    // output shape from ncnn: [data_w, num_preds] (w, h in ncnn terms)
-    // output.w = num_preds, output.h = data_w  (or vice versa depending on export)
-    // We need to handle both layouts.
-
-    int cols = output.w;
-    int rows = output.h;
-
-    // Figure out which dimension is predictions vs features
-    int n_preds, n_feats;
-    bool transposed;
-    if (cols > rows) {
-        n_preds = cols;
-        n_feats = rows;
-        transposed = false;
-    } else {
-        n_preds = rows;
-        n_feats = cols;
-        transposed = true;
+    if (!layout.valid) {
+        GS_LOG_MSG(error, "NCNNDetector: invalid or truncated output tensor (dims=" +
+                   std::to_string(output.dims) + " w=" + std::to_string(output.w) +
+                   " h=" + std::to_string(output.h) + " c=" + std::to_string(output.c) +
+                   " total=" + std::to_string(output.total()) + ")");
+        return {};
     }
 
+    const int n_preds = layout.num_preds;
+    const int n_feats = layout.num_feats;
+    const bool transposed = layout.transposed;
+    const int data_w = 4 + config_.num_classes;
     if (n_feats != data_w) {
         GS_LOG_MSG(warning, "NCNN output shape mismatch: expected feature dim " +
                    std::to_string(data_w) + ", got " + std::to_string(n_feats));
+    }
+    if (!std::isfinite(letterbox_params_.scale) || letterbox_params_.scale <= 0.0f) {
+        return {};
     }
 
     std::vector<Detection> detections;
@@ -168,24 +186,24 @@ std::vector<NCNNDetector::Detection> NCNNDetector::PostprocessYOLO(
 
         if (!transposed) {
             // Channel-first: output[channel * n_preds + i]
-            cx = data[0 * n_preds + i];
-            cy = data[1 * n_preds + i];
-            w  = data[2 * n_preds + i];
-            h  = data[3 * n_preds + i];
+            cx = data[static_cast<size_t>(0) * n_preds + i];
+            cy = data[static_cast<size_t>(1) * n_preds + i];
+            w  = data[static_cast<size_t>(2) * n_preds + i];
+            h  = data[static_cast<size_t>(3) * n_preds + i];
 
             if (config_.is_single_class_model) {
-                conf = data[4 * n_preds + i];
+                conf = data[static_cast<size_t>(4) * n_preds + i];
             } else {
                 float best = 0;
                 for (int c = 0; c < config_.num_classes; c++) {
-                    float s = data[(4 + c) * n_preds + i];
+                    float s = data[static_cast<size_t>(4 + c) * n_preds + i];
                     if (s > best) { best = s; class_id = c; }
                 }
                 conf = best;
             }
         } else {
             // Row-major: output[i * n_feats + channel]
-            const float* row = data + i * n_feats;
+            const float* row = data + static_cast<size_t>(i) * static_cast<size_t>(n_feats);
             cx = row[0]; cy = row[1]; w = row[2]; h = row[3];
 
             if (config_.is_single_class_model) {
@@ -200,6 +218,10 @@ std::vector<NCNNDetector::Detection> NCNNDetector::PostprocessYOLO(
             }
         }
 
+        if (!std::isfinite(cx) || !std::isfinite(cy) || !std::isfinite(w) ||
+            !std::isfinite(h) || !std::isfinite(conf) || w <= 0.0f || h <= 0.0f) {
+            continue;
+        }
         if (conf < config_.confidence_threshold) continue;
 
         // Convert from letterbox coords to original image coords

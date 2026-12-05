@@ -1,18 +1,32 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import math
-from typing import Any, Awaitable, Callable, Dict, Optional, Union
+from typing import Any, Awaitable, Callable, Dict, Optional, Tuple, Union
 
 from models import ShotData
+from sim_interface import SEND_SENT, SendOutcome
 from sims.tcp_sim import HOST_FIELD, TcpSim, clamp, port_field
 
 logger = logging.getLogger(__name__)
 
 # OGS parses each socket read as one JSON message, so two messages landing in one read are both dropped
 _MIN_SEND_GAP_SEC = 0.1
+# Retain consumed or colliding signatures until disconnect so duplicates cannot be reassigned.
+_MAX_RESULT_SIGNATURES = 4096
+_SHOT_FIELDS = ("ballSpeed", "verticalLaunchAngle", "horizontalLaunchAngle", "spinSpeed", "spinAxis")
+
+
+def _shot_signature(fields: object) -> Optional[Tuple[float, ...]]:
+    if not isinstance(fields, dict):
+        return None
+    values = tuple(fields.get(k) for k in _SHOT_FIELDS)
+    if not all(type(v) is int or (type(v) is float and math.isfinite(v)) for v in values):
+        return None
+    return values
 
 
 def build_device_status(ready: bool) -> Dict[str, object]:
@@ -40,6 +54,7 @@ def build_shot_payload(shot: ShotData) -> Dict[str, object]:
 class OGSSim(TcpSim):
     type = "ogs"
     display_name = "OpenGolfSim"
+    REQUIRED_METRICS = ("speed", "vla", "hla", "spin")
     READS = True
     FIELDS = [
         HOST_FIELD,
@@ -60,7 +75,8 @@ class OGSSim(TcpSim):
         self.keepalive_sec = max(1, int(keepalive_sec))
         self._ball_state = ball_state
         self._on_result = on_result
-        self._awaiting_result: Optional[int] = None
+        self._result_slots: Dict[Tuple[float, ...], Optional[Tuple[int, Optional[str]]]] = {}
+        self._untagged_possible = True
         self._keepalive_task: Optional[asyncio.Task] = None
         self._send_lock = asyncio.Lock()
         self._last_send = 0.0
@@ -68,16 +84,21 @@ class OGSSim(TcpSim):
     def _teardown_socket(self) -> None:
         super()._teardown_socket()
         self._keepalive_task = None
+        self._result_slots.clear()
+        self._untagged_possible = True
 
     def _encode(self, obj: Dict[str, object]) -> bytes:
         return (json.dumps(obj) + "\n").encode("utf-8")
 
     async def _send_obj(self, obj: Union[Dict[str, object], bytes]) -> None:
+        writer = self._writer
         async with self._send_lock:
             loop = asyncio.get_running_loop()
             wait = self._last_send + _MIN_SEND_GAP_SEC - loop.time()
             if wait > 0:
                 await asyncio.sleep(wait)
+            if self._writer is not writer:
+                raise ConnectionError("OGS connection changed before write")
             await super()._send_obj(obj)
             self._last_send = loop.time()
 
@@ -93,11 +114,39 @@ class OGSSim(TcpSim):
         except Exception:
             pass
 
-    async def send_shot(self, shot: ShotData) -> None:
+    async def send_shot(self, shot: ShotData) -> SendOutcome:
         if self._writer is None:
             raise ConnectionError("OGS not connected")
-        await self._send_or_reconnect(build_shot_payload(shot))
-        self._awaiting_result = shot.shot_id
+        payload = build_shot_payload(shot)
+        sig = _shot_signature(payload["shot"])
+        if sig is None:
+            raise ValueError("Invalid OGS shot metrics")
+        if self._result_slots:
+            self._untagged_possible = False
+        # Reserve before yielding: a reply can arrive while the writer drains.
+        # Same rounded metrics are indistinguishable, even after one reply was seen.
+        if sig in self._result_slots:
+            self._result_slots[sig] = None
+        elif len(self._result_slots) < _MAX_RESULT_SIGNATURES:
+            self._result_slots[sig] = (shot.shot_id, shot.event_key) if shot.shot_id is not None else None
+        writer = self._writer
+        try:
+            await self._send_or_reconnect(payload)
+        except (Exception, asyncio.CancelledError):
+            if self._writer is writer and sig in self._result_slots:
+                self._result_slots[sig] = None
+            raise
+        return SendOutcome(SEND_SENT)
+
+    @staticmethod
+    def _callback_accepts_event_key(cb: Callable[..., Any]) -> bool:
+        try:
+            sig = inspect.signature(cb)
+        except (TypeError, ValueError):
+            return False
+        if "event_key" in sig.parameters:
+            return True
+        return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
     async def _on_message(self, obj: object, raw: str = "") -> None:
         if not isinstance(obj, dict):
@@ -107,13 +156,27 @@ class OGSSim(TcpSim):
             data = obj.get("data") or {}
             logger.info(f"OGS player update: club {data.get('club')!r}")
         elif obj.get("type") == "result":
-            # ponytail: pairs a result with the last shot sent and takes only the first one;
-            # match on the echoed data.shot if results ever start arriving after the next shot
-            shot_id, self._awaiting_result = self._awaiting_result, None
-            data = obj.get("data") or {}
-            logger.info(f"OGS result for shot {shot_id}: {data.get('result')!r}")
+            data = obj.get("data")
+            if not isinstance(data, dict) or not isinstance(data.get("result"), dict):
+                return
+            if "shot" in data:
+                sig = _shot_signature(data["shot"])
+            elif self._untagged_possible and len(self._result_slots) == 1:
+                sig = next(iter(self._result_slots))
+            else:
+                sig = None
+            pending = self._result_slots.get(sig) if sig is not None else None
+            if pending is None or sig is None:
+                logger.debug("OGS result dropped: no unambiguous shot on this connection")
+                return
+            self._result_slots[sig] = None  # Consume before awaiting the callback.
+            shot_id, event_key = pending
+            logger.info(f"OGS result for shot {shot_id} (event={event_key}): {data.get('result')!r}")
             if shot_id is not None and self._on_result is not None:
-                await self._on_result(shot_id, data)
+                if self._callback_accepts_event_key(self._on_result):
+                    await self._on_result(shot_id, data, event_key=event_key)
+                else:
+                    await self._on_result(shot_id, data)
         elif obj.get("status") == 400:
             logger.warning(f"OGS rejected a message: {obj.get('error')!r}")
 

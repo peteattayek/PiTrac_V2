@@ -50,6 +50,7 @@ class Database:
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
             yield self._conn
 
     def close(self) -> None:

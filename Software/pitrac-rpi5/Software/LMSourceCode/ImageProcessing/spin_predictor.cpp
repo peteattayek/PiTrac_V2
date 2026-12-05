@@ -6,6 +6,8 @@
 #include "spin_predictor.hpp"
 #include "spin_surface.hpp"
 #include "logging_tools.h"
+#include "v4_bounds_checks.hpp"
+#include "v2_spin_estimator.hpp"
 
 #include <cmath>
 #include <chrono>
@@ -98,21 +100,50 @@ SpinPredictor::Result SpinPredictor::PredictContinuous(
 #else
     if (!initialized_) {
         if (out_R_mid != nullptr) *out_R_mid = cv::Matx33d::eye();
+        result.match_score = -1.0f;
+        result.z_used_fallback = true;
         GS_LOG_MSG(error, "SpinPredictor::PredictContinuous called before Initialize()");
+        return result;
+    }
+
+    const int s = config_.input_size;
+    if (s <= 0 || raw_ball_1.empty() || raw_ball_2.empty() ||
+        raw_ball_1.type() != CV_8UC1 || raw_ball_2.type() != CV_8UC1 ||
+        !std::isfinite(radius_1) || !std::isfinite(radius_2) ||
+        radius_1 <= 0.0f || radius_2 <= 0.0f) {
+        if (out_R_mid != nullptr) *out_R_mid = cv::Matx33d::eye();
+        result.match_score = -1.0f;
+        result.z_used_fallback = true;
+        GS_LOG_MSG(error, "SpinPredictor::PredictContinuous: invalid input crops or radii");
         return result;
     }
 
     auto t_start = std::chrono::high_resolution_clock::now();
 
-    const int s = config_.input_size;
-
     const spin_surface::SurfaceInput input1 = spin_surface::MakeSurfaceInput(raw_ball_1, radius_1, s);
     const spin_surface::SurfaceInput input2 = spin_surface::MakeSurfaceInput(raw_ball_2, radius_2, s);
+    if (input1.value.rows != s || input1.value.cols != s || input1.value.type() != CV_32FC1 || !input1.value.isContinuous() ||
+        input1.valid.rows != s || input1.valid.cols != s || input1.valid.type() != CV_32FC1 || !input1.valid.isContinuous() ||
+        input2.value.rows != s || input2.value.cols != s || input2.value.type() != CV_32FC1 || !input2.value.isContinuous() ||
+        input2.valid.rows != s || input2.valid.cols != s || input2.valid.type() != CV_32FC1 || !input2.valid.isContinuous()) {
+        if (out_R_mid != nullptr) *out_R_mid = cv::Matx33d::eye();
+        result.match_score = -1.0f;
+        result.z_used_fallback = true;
+        GS_LOG_MSG(error, "SpinPredictor::PredictContinuous: surface input tensor shape/continuity mismatch");
+        return result;
+    }
 
     ncnn::Mat in0(s, s, 2);
     ncnn::Mat in1(s, s, 2);
+    if (in0.empty() || in1.empty() || in0.c < 2 || in1.c < 2 || in0.elemsize != sizeof(float) || in1.elemsize != sizeof(float)) {
+        if (out_R_mid != nullptr) *out_R_mid = cv::Matx33d::eye();
+        result.match_score = -1.0f;
+        result.z_used_fallback = true;
+        GS_LOG_MSG(error, "SpinPredictor::PredictContinuous: failed allocating NCNN input tensors");
+        return result;
+    }
 
-    const size_t plane_bytes = (size_t)s * s * sizeof(float);
+    const size_t plane_bytes = static_cast<size_t>(s) * static_cast<size_t>(s) * sizeof(float);
     std::memcpy((float*)in0.channel(0), input1.value.data, plane_bytes);
     std::memcpy((float*)in0.channel(1), input1.valid.data, plane_bytes);
     std::memcpy((float*)in1.channel(0), input2.value.data, plane_bytes);
@@ -120,13 +151,22 @@ SpinPredictor::Result SpinPredictor::PredictContinuous(
 
     ncnn::Extractor ex = net_.create_extractor();
     if (ex.input("in0", in0) != 0 || ex.input("in1", in1) != 0) {
+        if (out_R_mid != nullptr) *out_R_mid = cv::Matx33d::eye();
+        result.match_score = -1.0f;
+        result.z_used_fallback = true;
         GS_LOG_MSG(error, "SpinPredictor: failed to set input blobs");
         return result;
     }
 
     ncnn::Mat out;
-    if (ex.extract("out0", out) != 0 || out.data == nullptr) {
-        GS_LOG_MSG(error, "SpinPredictor: failed to extract output");
+    if (ex.extract("out0", out) != 0 ||
+        !golf_sim::bounds::ValidateSpin6DOutputTensor(out.data, out.elemsize, out.total(),
+            out.dims, out.w, out.h, out.c, out.elempack)) {
+        if (out_R_mid != nullptr) *out_R_mid = cv::Matx33d::eye();
+        result.match_score = -1.0f;
+        result.z_used_fallback = true;
+        GS_LOG_MSG(error, "SpinPredictor: failed to extract valid 6-float output tensor (total=" +
+                   std::to_string(out.total()) + ")");
         return result;
     }
 
@@ -135,11 +175,13 @@ SpinPredictor::Result SpinPredictor::PredictContinuous(
     const cv::Matx33d refined = spin_surface::RefineRotation(input1, input2, predicted, &result.match_score);
 
     // Continuous double-precision perspective compensation (no integer truncation!)
-    const cv::Matx33d view1 = spin_surface::EulerToMatrix(
-        view_rotation_1_deg[0], view_rotation_1_deg[1], view_rotation_1_deg[2]);
-    const cv::Matx33d view2 = spin_surface::EulerToMatrix(
-        view_rotation_2_deg[0], view_rotation_2_deg[1], view_rotation_2_deg[2]);
-    const cv::Matx33d R_mid = view2 * refined * view1.t();
+    v4::Mat3d local{};
+    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) local[r][c] = refined(r, c);
+    const auto mid = v4::ComposeSpinAtMidpoint(local,
+        {view_rotation_1_deg[0], view_rotation_1_deg[1], view_rotation_1_deg[2]},
+        {view_rotation_2_deg[0], view_rotation_2_deg[1], view_rotation_2_deg[2]});
+    cv::Matx33d R_mid;
+    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) R_mid(r, c) = mid[r][c];
     if (out_R_mid != nullptr) {
         *out_R_mid = R_mid;
     }

@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import socket
 import subprocess
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -24,6 +27,42 @@ DEFAULT_OTA_IMAGE_DIRS = (
     "/var/lib/pitrac/ota_images",
     "/usr/lib/pitrac/boardd/ota_images",
 )
+MAX_OTA_IMAGE_BYTES = 512 * 1024
+
+ALLOWED_DIAGNOSTICS: Dict[str, str] = {
+    "id": "id",
+    "stat": "stat",
+    "pins": "pins",
+    "shot": "shot",
+    "strobe": "strobe",
+    "strobe_live": "strobe live",
+    "beam": "beam",
+    "detect": "detect",
+    "cam": "cam",
+    "adc0": "adc 0 4096",
+    "adc_ringtest": "adc ringtest 100",
+    "upd": "upd",
+    "cam_trig_dry": "cam trig 2000 5000",
+}
+
+_PULSE_GUARD_MARKERS = (
+    "FAULT",
+    "OVERCURRENT",
+    "CLAMP",
+    "NOT CLEAN",
+    "live mode ended",
+    "NOT FIRED",
+    "REFUSED",
+    "ERR:",
+    "unusable",
+)
+
+
+def is_verified_disarm_response(resp: Any) -> bool:
+    """Return True ONLY on an affirmative, clean, completed `strobe live off` response."""
+    # This flag is minted only by boardd after both stops and OFF readback.
+    return (isinstance(resp, dict) and resp.get("ok") is True and
+            isinstance(resp.get("data"), dict) and resp["data"].get("disarmed") is True)
 
 
 def _parse_strobe_amps(text: str) -> Dict[str, Optional[float]]:
@@ -84,7 +123,7 @@ def _parse_strobe_cal_result(text: str) -> Dict[str, Any]:
     if (
         out["level"] is not None
         and out["confirm_mean_amps"] is not None
-        and ("within 5 % -- pass" in text.lower() or "within limits" in text.lower() or m_solved is not None)
+        and m_solved is not None and "within 5 % -- pass" in text.lower()
         and "do not trust this level" not in text.lower()
         and "cal failed" not in text.lower()
     ):
@@ -133,6 +172,8 @@ class V2BoardManager:
         self.socket_path = socket_path or os.environ.get("PITRAC_BOARDD_SOCKET") or DEFAULT_BOARDD_SOCKET
         self._rpc_fn = rpc_fn
         self.timeout_sec = timeout_sec
+        self._ota_approval_lock = threading.Lock()
+        self._approved_ota_preflight: Optional[Dict[str, Any]] = None
 
     def _open_session_socket(self, *, timeout_sec: Optional[float] = None) -> Optional[socket.socket]:
         if self._rpc_fn is not None:
@@ -168,10 +209,11 @@ class V2BoardManager:
                 if not chunk:
                     break
                 buf.extend(chunk)
-            if not buf:
-                raise BoardDaemonUnavailableError("Empty response from pitrac-boardd")
+            if b"\n" not in buf:
+                raise BoardDaemonUnavailableError("Incomplete response from pitrac-boardd")
             return json.loads(buf.split(b"\n", 1)[0].decode("utf-8"))
-        except OSError as exc:
+        except (OSError, ValueError, BoardDaemonUnavailableError) as exc:
+            sock.close()  # Never interpret a late reply as the next command acknowledgment.
             raise BoardDaemonUnavailableError(f"Failed talking to pitrac-boardd ({self.socket_path}): {exc}") from exc
 
     def _call(self, op: str, params: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -262,6 +304,32 @@ class V2BoardManager:
     def reconcile(self) -> Dict[str, Any]:
         return self._call("reconcile")
 
+    def run_typed_diagnostic(self, diagnostic: str, *, timeout_sec: float = 20.0) -> Dict[str, Any]:
+        """Run one strictly allowlisted read-only/dry diagnostic via pitrac-boardd."""
+        diag_key = str(diagnostic or "").strip()
+        if diag_key not in ALLOWED_DIAGNOSTICS:
+            return {
+                "ok": False,
+                "error": "INVALID_DIAGNOSTIC",
+                "message": f"Unsupported diagnostic '{diag_key}'. Allowed: {', '.join(sorted(ALLOWED_DIAGNOSTICS))}",
+            }
+        sock = self._open_session_socket(timeout_sec=timeout_sec)
+        try:
+            lease_resp = self._call_on_socket(sock, "acquire_lease", {"kind": "SUPERVISED_CAL"})
+            if not lease_resp.get("ok"):
+                return lease_resp
+            lease_id = lease_resp["data"]["lease_id"]
+            try:
+                return self._call_on_socket(sock, "run_diagnostic", {"diagnostic": diag_key})
+            finally:
+                try:
+                    self._call_on_socket(sock, "release_lease", {"lease_id": lease_id})
+                except Exception:
+                    pass
+        finally:
+            if sock is not None:
+                sock.close()
+
     def run_supervised_cal_command(
         self,
         command: str,
@@ -335,30 +403,56 @@ class V2BoardManager:
         max_staircase_pct: int = 36,
         step_pause_sec: float = 0.15,
     ) -> Dict[str, Any]:
-        """Guided 6c 3%-staircase + `strobe cal <A>` on ONE SUPERVISED_CAL lease with guaranteed DRY disarm.
+        """Guided 6c 3%-staircase + `strobe cal <A>` on ONE SUPERVISED_CAL lease with verified DRY disarm.
 
         Enforces:
-        - Explicit confirm_live_cal=True.
-        - Safe current cap target_amps in [1.0, 9.0] (matching firmware STROBE_TARGET_CURRENT_A).
+        - Strict literal confirm_live_cal is True.
+        - Safe current target_amps in [2.0, 9.0] (matching firmware STROBE_CAL bounds).
         - Pre-arm `beam off` + `adc 0 4096` quiescent baseline read.
-        - 3% staircase up to min(max_staircase_pct, 42)% with hard 30% open-load stop (< 0.1 A -> ABORT).
-        - `strobe cal <target_amps>` bisection solve with 45 s socket timeout.
-        - Mandatory `strobe live off` in `finally:` so Board 5 ALWAYS returns to DRY.
+        - 3% staircase up to min(max_staircase_pct, 42)% checking 30% open-load AFTER pulsing 30%.
+        - Positive load proof (>= 0.1 A) required before invoking `strobe cal <target_amps>`.
+        - `cal_parsed["solved"] is True` required for `ok=True`.
+        - Mandatory `strobe live off` attempted even if `strobe live on confirm` timed out;
+          never returns `disarmed=True` without an affirmative verified OFF response.
         """
-        if not confirm_live_cal:
+        if confirm_live_cal is not True:
             return {
                 "ok": False,
                 "error": "CONFIRMATION_REQUIRED",
-                "message": "Explicit confirm_live_cal=true required before firing live strobe calibration.",
+                "message": "Explicit literal confirm_live_cal=true required before firing live strobe calibration.",
+                "disarmed": False,
             }
-        target_a = max(1.0, min(9.0, float(target_amps)))
+        if isinstance(target_amps, bool):
+            return {
+                "ok": False,
+                "error": "INVALID_TARGET_AMPS",
+                "message": "target_amps must be a number in [2.0, 9.0] A",
+                "disarmed": False,
+            }
+        try:
+            target_a = float(target_amps)
+        except (TypeError, ValueError):
+            return {
+                "ok": False,
+                "error": "INVALID_TARGET_AMPS",
+                "message": "target_amps must be a number in [2.0, 9.0] A",
+                "disarmed": False,
+            }
+        if not math.isfinite(target_a) or target_a < 2.0 or target_a > 9.0:
+            return {
+                "ok": False,
+                "error": "INVALID_TARGET_AMPS",
+                "message": f"target_amps={target_a} out of valid range [2.0, 9.0] A",
+                "disarmed": False,
+            }
         ceil_pct = max(24, min(42, int(max_staircase_pct)))
 
         sock = self._open_session_socket(timeout_sec=45.0)
         lease_id: Optional[str] = None
-        armed_live = False
+        attempted_live_arm = False
         staircase: List[Dict[str, Any]] = []
         baseline_adc0 = ""
+        result: Optional[Dict[str, Any]] = None
         try:
             lease_resp = self._call_on_socket(sock, "acquire_lease", {"kind": "SUPERVISED_CAL"})
             if not lease_resp.get("ok"):
@@ -371,101 +465,224 @@ class V2BoardManager:
                     p.update(extra)
                 return self._call_on_socket(sock, "run_supervised_cli", p)
 
-            # Ensure beam is off and sample quiescent ADC0
-            run_cli("beam off", "web_strobe_cal_beam_off")
-            r_b0 = run_cli("adc 0 4096", "web_strobe_cal_adc0")
-            baseline_adc0 = r_b0.get("data", {}).get("output", "").strip()
+            def _check_clean_precheck(resp: Any, label: str) -> Tuple[bool, str, str]:
+                if not isinstance(resp, dict) or resp.get("ok") is not True:
+                    msg = str((resp or {}).get("message") or (resp or {}).get("error") or resp) if isinstance(resp, dict) else str(resp)
+                    return False, "", f"{label} RPC failed: {msg}"
+                data = resp.get("data")
+                if not isinstance(data, dict):
+                    return False, "", f"{label} returned no ticket data"
+                out = str(data.get("output", "")).strip()
+                if type(data.get("status")) is not int or data["status"] != 0:
+                    return False, out, f"{label} returned non-zero status ({data.get('status')}): {out}"
+                # Only normal completion (or a repeated receipt) certifies a precheck.
+                flags = data.get("flags")
+                if (data.get("outcome") != "done" or data.get("complete") is not True
+                        or type(flags) is not int or flags not in (0, 1)):
+                    return False, out, (
+                        f"{label} ticket incomplete (outcome={data.get('outcome')!r}, "
+                        f"complete={data.get('complete')!r}, flags={flags!r}): {out}"
+                    )
+                upper = out.upper()
+                if not out or any(bad in upper for bad in ("REFUSED", "ERR:", "FAULT", "USAGE:", "NO MEASUREMENT", "NOT RUN", "NOT SENT", "CANCELLED")):
+                    return False, out, f"{label} reported error or empty output: {out or '<empty>'}"
+                return True, out, ""
 
-            r_arm = run_cli("strobe live on confirm", "web_strobe_cal_arm")
-            arm_out = r_arm.get("data", {}).get("output", "")
-            if not r_arm.get("ok") or r_arm.get("data", {}).get("status", 1) != 0 or "REFUSED" in arm_out:
-                return {"ok": False, "error": "ARM_FAILED", "message": arm_out.strip() or str(r_arm)}
-            armed_live = True
-
-            last_amps = 0.0
-            for pct in range(0, ceil_pct + 1, 3):
-                extra: Dict[str, Any] = {}
-                if pct >= 30:
-                    extra["gate_percent"] = float(pct)
-                    extra["measured_peak_amps"] = last_amps
-                r_g = run_cli(f"strobe gate {pct}", "web_strobe_cal_gate", extra)
-                out_g = r_g.get("data", {}).get("output", str(r_g))
-                if not r_g.get("ok") or "REFUSED" in out_g or "ERR:" in out_g:
-                    return {
-                        "ok": False,
-                        "error": "STAIRCASE_STOPPED",
-                        "message": out_g.strip(),
-                        "baseline_adc0": baseline_adc0,
-                        "staircase": staircase,
-                    }
-                if step_pause_sec > 0:
-                    time.sleep(min(step_pause_sec, 0.25))
-                r_p = run_cli("strobe pulse 20", "web_strobe_cal_pulse")
-                out_p = r_p.get("data", {}).get("output", str(r_p))
-                if any(b in out_p for b in ("FAULT", "OVERCURRENT", "CLAMP", "NOT CLEAN", "live mode ended", "NOT FIRED")):
-                    return {
-                        "ok": False,
-                        "error": "FIRMWARE_GUARD",
-                        "message": out_p.strip(),
-                        "baseline_adc0": baseline_adc0,
-                        "staircase": staircase,
-                    }
-                parsed = _parse_strobe_amps(out_p)
-                pl_a = parsed["plateau_amps"]
-                staircase.append(
-                    {
-                        "gate_percent": pct,
-                        "plateau_amps": pl_a,
-                        "peak_amps": parsed["peak_amps"],
-                        "charge_mc": parsed["charge_mc"],
-                    }
-                )
-                if pl_a is not None:
-                    last_amps = pl_a
-                if pct >= 30 and (pl_a is None or pl_a < 0.1):
-                    return {
-                        "ok": False,
-                        "error": "OPEN_LOAD_STOP",
-                        "message": f"Hard 30% open-load stop at {pct}% ({pl_a} A < 0.1 A).",
-                        "baseline_adc0": baseline_adc0,
-                        "staircase": staircase,
-                    }
-                if pl_a is not None and pl_a >= target_a:
-                    break
-
-            r_cal = run_cli(f"strobe cal {target_a:.1f}", "web_strobe_cal_solve")
-            cal_out = r_cal.get("data", {}).get("output", str(r_cal))
-            if not r_cal.get("ok") or any(b in cal_out for b in ("FAULT", "OVERCURRENT", "CLAMP", "REFUSED", "ERR:")):
+            # Ensure beam is off and sample quiescent ADC0 BEFORE any live arm request.
+            r_beam = run_cli("beam off", "web_strobe_cal_beam_off")
+            beam_ok, beam_out, beam_err = _check_clean_precheck(r_beam, "beam off")
+            if not beam_ok or beam_out.lower() != "beam off":
                 return {
                     "ok": False,
-                    "error": "CAL_FAILED",
-                    "message": cal_out.strip(),
-                    "baseline_adc0": baseline_adc0,
-                    "staircase": staircase,
+                    "error": "PRECHECK_FAILED",
+                    "step": "beam_off",
+                    "message": beam_err or f"beam off precheck lacked affirmative confirmation: {beam_out!r}",
+                    "disarmed": False,
                 }
-            cal_parsed = _parse_strobe_cal_result(cal_out)
-            cal_parsed["target_amps"] = target_a
-            cal_parsed["raw_output"] = cal_out.strip()
-            return {
-                "ok": True,
-                "data": {
+
+            r_b0 = run_cli("adc 0 4096", "web_strobe_cal_adc0")
+            b0_ok, baseline_adc0, b0_err = _check_clean_precheck(r_b0, "adc 0 4096")
+            measurement = re.fullmatch(r"ch0 = ([0-9]{1,4})\s+\([0-9]+\.[0-9]+ V at pin, n=4096\)", baseline_adc0)
+            if not b0_ok or not measurement or int(measurement[1]) > 4095:
+                return {
+                    "ok": False,
+                    "error": "PRECHECK_FAILED",
+                    "step": "adc0_baseline",
+                    "message": b0_err or f"ADC0 baseline precheck lacked ch0 measurement evidence: {baseline_adc0!r}",
                     "baseline_adc0": baseline_adc0,
-                    "staircase": staircase,
-                    "cal": cal_parsed,
-                    "disarmed": True,
-                },
+                    "disarmed": False,
+                }
+
+            # Mark BEFORE sending so even a timeout/ambiguous reply triggers mandatory disarm!
+            attempted_live_arm = True
+            r_arm = run_cli("strobe live on confirm", "web_strobe_cal_arm")
+            arm_data = r_arm.get("data") if isinstance(r_arm, dict) else {}
+            arm_out = str((arm_data or {}).get("output", ""))
+            if (
+                not r_arm.get("ok")
+                or (arm_data or {}).get("status", 1) != 0
+                or (arm_data or {}).get("outcome", "done") != "done"
+                or "REFUSED" in arm_out
+                or "ERR:" in arm_out
+            ):
+                result = {"ok": False, "error": "ARM_FAILED", "message": arm_out.strip() or str(r_arm)}
+            else:
+                last_amps = 0.0
+                max_measured_amps = 0.0
+                prev_pct = -1
+                aborted = False
+                for pct in range(0, ceil_pct + 1, 3):
+                    extra: Dict[str, Any] = {}
+                    # Enforce daemon open-load check when stepping PAST an already-pulsed >= 30% step
+                    if prev_pct >= 30:
+                        extra["gate_percent"] = float(prev_pct)
+                        extra["measured_peak_amps"] = last_amps
+                    r_g = run_cli(f"strobe gate {pct}", "web_strobe_cal_gate", extra)
+                    g_data = r_g.get("data") if isinstance(r_g, dict) else {}
+                    out_g = str((g_data or {}).get("output", str(r_g)))
+                    if (
+                        not r_g.get("ok")
+                        or (g_data or {}).get("status", 1) != 0
+                        or (g_data or {}).get("outcome", "done") != "done"
+                        or "REFUSED" in out_g
+                        or "ERR:" in out_g
+                    ):
+                        result = {
+                            "ok": False,
+                            "error": "STAIRCASE_STOPPED",
+                            "message": out_g.strip(),
+                            "baseline_adc0": baseline_adc0,
+                            "staircase": staircase,
+                        }
+                        aborted = True
+                        break
+                    if step_pause_sec > 0:
+                        time.sleep(min(step_pause_sec, 0.25))
+                    r_p = run_cli("strobe pulse 20", "web_strobe_cal_pulse")
+                    p_data = r_p.get("data") if isinstance(r_p, dict) else {}
+                    out_p = str((p_data or {}).get("output", str(r_p)))
+                    if (
+                        not r_p.get("ok")
+                        or (p_data or {}).get("status", 1) != 0
+                        or (p_data or {}).get("outcome", "done") != "done"
+                        or any(b in out_p for b in _PULSE_GUARD_MARKERS)
+                    ):
+                        result = {
+                            "ok": False,
+                            "error": "FIRMWARE_GUARD",
+                            "message": out_p.strip(),
+                            "baseline_adc0": baseline_adc0,
+                            "staircase": staircase,
+                        }
+                        aborted = True
+                        break
+                    parsed = _parse_strobe_amps(out_p)
+                    pl_a = parsed["plateau_amps"]
+                    staircase.append(
+                        {
+                            "gate_percent": pct,
+                            "plateau_amps": pl_a,
+                            "peak_amps": parsed["peak_amps"],
+                            "charge_mc": parsed["charge_mc"],
+                        }
+                    )
+                    prev_pct = pct
+                    if pl_a is not None:
+                        last_amps = pl_a
+                        if pl_a > max_measured_amps:
+                            max_measured_amps = pl_a
+                    # Hard 30% open-load stop evaluated AFTER pulsing 30%!
+                    if pct >= 30 and (pl_a is None or pl_a < 0.1):
+                        result = {
+                            "ok": False,
+                            "error": "OPEN_LOAD_STOP",
+                            "message": f"Hard 30% open-load stop at {pct}% ({pl_a} A < 0.1 A).",
+                            "baseline_adc0": baseline_adc0,
+                            "staircase": staircase,
+                        }
+                        aborted = True
+                        break
+                    if pl_a is not None and pl_a >= target_a:
+                        break
+
+                if not aborted and max_measured_amps < 0.1:
+                    result = {
+                        "ok": False,
+                        "error": "NO_LOAD_PROOF",
+                        "message": (
+                            f"Staircase ended at {prev_pct}% without positive LED load proof "
+                            f"(max measured {max_measured_amps:.3f} A < 0.10 A); refusing to run strobe cal."
+                        ),
+                        "baseline_adc0": baseline_adc0,
+                        "staircase": staircase,
+                    }
+                    aborted = True
+
+                if not aborted:
+                    r_cal = run_cli(f"strobe cal {target_a:.1f}", "web_strobe_cal_solve")
+                    cal_data = r_cal.get("data") if isinstance(r_cal, dict) else {}
+                    cal_out = str((cal_data or {}).get("output", str(r_cal)))
+                    if (
+                        not r_cal.get("ok")
+                        or (cal_data or {}).get("status", 1) != 0
+                        or (cal_data or {}).get("complete") is not True
+                        or (cal_data or {}).get("outcome") != "done"
+                        or any(b in cal_out for b in ("FAULT", "OVERCURRENT", "CLAMP", "REFUSED", "ERR:"))
+                    ):
+                        result = {
+                            "ok": False,
+                            "error": "CAL_FAILED",
+                            "message": cal_out.strip(),
+                            "baseline_adc0": baseline_adc0,
+                            "staircase": staircase,
+                        }
+                    else:
+                        cal_parsed = _parse_strobe_cal_result(cal_out)
+                        cal_parsed["target_amps"] = target_a
+                        cal_parsed["raw_output"] = cal_out.strip()
+                        if cal_parsed.get("solved") is not True:
+                            result = {
+                                "ok": False,
+                                "error": "CAL_NOT_SOLVED",
+                                "message": cal_out.strip() or "strobe cal did not produce a verified solved level",
+                                "baseline_adc0": baseline_adc0,
+                                "staircase": staircase,
+                                "cal": cal_parsed,
+                            }
+                        else:
+                            result = {
+                                "ok": True,
+                                "data": {
+                                    "baseline_adc0": baseline_adc0,
+                                    "staircase": staircase,
+                                    "cal": cal_parsed,
+                                },
+                            }
+        except Exception as exc:
+            result = {
+                "ok": False,
+                "error": type(exc).__name__,
+                "message": str(exc),
+                "baseline_adc0": baseline_adc0,
+                "staircase": staircase,
             }
         finally:
             can_call = sock is not None or self._rpc_fn is not None
-            if armed_live and can_call:
+            disarmed_verified = False
+            disarm_detail = ""
+            if attempted_live_arm and can_call:
                 try:
-                    self._call_on_socket(
+                    r_off = self._call_on_socket(
                         sock,
                         "run_supervised_cli",
                         {"command": "strobe live off", "intent": "web_strobe_cal_mandatory_disarm"},
                     )
-                except Exception:
-                    pass
+                    disarmed_verified = is_verified_disarm_response(r_off)
+                    if not disarmed_verified:
+                        disarm_detail = str((r_off.get("data") or {}).get("output") or r_off.get("message") or r_off)
+                except Exception as exc:
+                    disarmed_verified = False
+                    disarm_detail = str(exc)
             if lease_id is not None and can_call:
                 try:
                     self._call_on_socket(sock, "release_lease", {"lease_id": lease_id})
@@ -473,6 +690,32 @@ class V2BoardManager:
                     pass
             if sock is not None:
                 sock.close()
+
+            if result is not None:
+                if attempted_live_arm and not disarmed_verified:
+                    if result.get("ok"):
+                        prev_data = dict(result.get("data") or {})
+                        prev_data["disarmed"] = False
+                        result = {
+                            "ok": False,
+                            "error": "DISARM_UNVERIFIED",
+                            "message": (
+                                "Calibration finished but strobe disarm to DRY could NOT be verified "
+                                f"({disarm_detail.strip() or 'no affirmative OFF'}). Board state UNKNOWN — run Reconcile!"
+                            ),
+                            "disarmed": False,
+                            "data": prev_data,
+                        }
+                    else:
+                        result["disarmed"] = False
+                        if disarm_detail:
+                            result["disarm_error"] = disarm_detail.strip()
+                else:
+                    result["disarmed"] = bool(disarmed_verified)
+                    if result.get("ok") and isinstance(result.get("data"), dict):
+                        result["data"]["disarmed"] = bool(disarmed_verified)
+        assert result is not None
+        return result
 
     def list_ota_images(self, search_dirs: Optional[List[str]] = None) -> Dict[str, Any]:
         """List staged `.bin` firmware images with exact sizes and SHA-256 digests."""
@@ -518,12 +761,13 @@ class V2BoardManager:
         *,
         dest_dir: str = DEFAULT_OTA_IMAGE_DIRS[0],
     ) -> Dict[str, Any]:
-        """Validate and save an uploaded `.bin` firmware image for OTA preflight/apply."""
-        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", Path(filename or "pitrac_upload.bin").name)
-        if not safe_name.lower().endswith(".bin"):
+        """Validate and atomically save an uploaded `.bin` firmware image for OTA preflight/apply."""
+        raw_base = Path(filename or "pitrac_upload.bin").name
+        safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_base).lstrip(".")
+        if not safe_name or not safe_name.lower().endswith(".bin"):
             return {"ok": False, "error": "INVALID_FILENAME", "message": "Firmware upload must be a .bin file"}
-        if not payload or len(payload) > 512 * 1024:
-            return {"ok": False, "error": "INVALID_SIZE", "message": "Firmware .bin must be 1..524288 bytes"}
+        if not payload or len(payload) > MAX_OTA_IMAGE_BYTES:
+            return {"ok": False, "error": "INVALID_SIZE", "message": f"Firmware .bin must be 1..{MAX_OTA_IMAGE_BYTES} bytes"}
         dp = Path(dest_dir)
         dp.mkdir(parents=True, exist_ok=True)
         try:
@@ -531,11 +775,23 @@ class V2BoardManager:
         except OSError:
             pass
         out_path = dp / safe_name
-        out_path.write_bytes(payload)
+        if out_path.is_symlink():
+            return {"ok": False, "error": "SYMLINK_REJECTED", "message": "Refusing to overwrite symlinked OTA image path"}
+        fd, tmp_name = tempfile.mkstemp(prefix=".ota_upload_", suffix=".tmp", dir=str(dp))
+        tmp_path = Path(tmp_name)
         try:
-            os.chmod(out_path, 0o644)
-        except OSError:
-            pass
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            try:
+                os.chmod(tmp_path, 0o644)
+            except OSError:
+                pass
+            os.replace(tmp_path, out_path)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
         sha = hashlib.sha256(payload).hexdigest().upper()
         return {
             "ok": True,
@@ -547,17 +803,83 @@ class V2BoardManager:
             },
         }
 
+    @staticmethod
+    def _normalize_ota_path(image_path: str) -> str:
+        raw = str(image_path or "").strip()
+        if not raw:
+            return ""
+        try:
+            return str(Path(raw).resolve())
+        except OSError:
+            return raw
+
     def ota_preflight(self, image_path: str, expected_sha256: str, *, allow_non_newer: bool = False) -> Dict[str, Any]:
-        return self._call(
+        strict_non_newer = allow_non_newer is True
+        resp = self._call(
             "ota_preflight",
             {
                 "image_path": image_path,
                 "expected_sha256": expected_sha256,
-                "allow_non_newer": allow_non_newer,
+                "allow_non_newer": strict_non_newer,
             },
         )
+        if resp.get("ok") and isinstance(resp.get("data"), dict):
+            actual_sha = str(resp["data"].get("sha256") or expected_sha256).strip().upper()
+            resolved = str(resp["data"].get("resolved_path") or self._normalize_ota_path(image_path))
+            with self._ota_approval_lock:
+                self._approved_ota_preflight = {
+                    "image_path": resolved,
+                    "raw_path": str(image_path),
+                    "sha256": actual_sha,
+                    "allow_non_newer": strict_non_newer,
+                    "preflight_at": time.monotonic(),
+                }
+            resp["data"]["approval_sha256"] = actual_sha
+        return resp
 
-    def ota_apply(self, image_path: str, expected_sha256: str, *, allow_non_newer: bool = False) -> Dict[str, Any]:
+    def ota_apply(
+        self,
+        image_path: str,
+        expected_sha256: str,
+        *,
+        allow_non_newer: bool = False,
+        require_preflight_approval: bool = False,
+        confirm_ota_apply: bool = False,
+        confirm_sha256: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        strict_non_newer = allow_non_newer is True
+        want_sha = str(expected_sha256 or "").strip().upper()
+        if require_preflight_approval:
+            if confirm_ota_apply is not True:
+                return {
+                    "ok": False,
+                    "error": "CONFIRMATION_REQUIRED",
+                    "message": "Explicit literal confirm_ota_apply=true required before applying OTA.",
+                }
+            bound_sha = str(confirm_sha256 or "").strip().upper()
+            if not want_sha or len(want_sha) != 64 or bound_sha != want_sha:
+                return {
+                    "ok": False,
+                    "error": "APPROVAL_SHA_MISMATCH",
+                    "message": "OTA approval confirm_sha256 must exactly match staged image expected_sha256.",
+                }
+            norm_path = self._normalize_ota_path(image_path)
+            with self._ota_approval_lock:
+                approved = self._approved_ota_preflight
+                if (
+                    approved is None
+                    or approved["sha256"] != want_sha
+                    or approved["allow_non_newer"] != strict_non_newer
+                    or (approved["image_path"] != norm_path and approved["raw_path"] != str(image_path))
+                ):
+                    return {
+                        "ok": False,
+                        "error": "PREFLIGHT_APPROVAL_REQUIRED",
+                        "message": "Run OTA Preflight for this exact staged image SHA-256 and options before Apply.",
+                    }
+                # Single-use preflight approval
+                self._approved_ota_preflight = None
+
         sock = self._open_session_socket(timeout_sec=90.0)
         try:
             lease_resp = self._call_on_socket(sock, "acquire_lease", {"kind": "OTA_UPDATE", "require_camera_release": True})
@@ -571,9 +893,34 @@ class V2BoardManager:
                     {
                         "image_path": image_path,
                         "expected_sha256": expected_sha256,
-                        "allow_non_newer": allow_non_newer,
+                        "allow_non_newer": strict_non_newer,
                     },
                 )
+            finally:
+                try:
+                    self._call_on_socket(sock, "release_lease", {"lease_id": lease_id})
+                except Exception:
+                    pass
+        finally:
+            if sock is not None:
+                sock.close()
+
+    def ota_abort(self, *, confirm_abort: bool = False) -> Dict[str, Any]:
+        """Guarded recovery abort for a confirmed STAGED OTA image on the board."""
+        if confirm_abort is not True:
+            return {
+                "ok": False,
+                "error": "CONFIRMATION_REQUIRED",
+                "message": "Explicit literal confirm_abort=true required before aborting a staged OTA image.",
+            }
+        sock = self._open_session_socket(timeout_sec=20.0)
+        try:
+            lease_resp = self._call_on_socket(sock, "acquire_lease", {"kind": "OTA_UPDATE", "require_camera_release": True})
+            if not lease_resp.get("ok"):
+                return lease_resp
+            lease_id = lease_resp["data"]["lease_id"]
+            try:
+                return self._call_on_socket(sock, "ota_abort", {"confirm_abort": True})
             finally:
                 try:
                     self._call_on_socket(sock, "release_lease", {"lease_id": lease_id})

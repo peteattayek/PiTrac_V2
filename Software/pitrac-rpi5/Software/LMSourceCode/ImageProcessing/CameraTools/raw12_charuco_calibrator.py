@@ -55,12 +55,34 @@ BOARD_TO_WORLD_ROTATIONS: Dict[str, np.ndarray] = {
 
 def unpack_y12p_to_u16(raw_bytes: bytes, width: int = MIRA220_WIDTH, height: int = MIRA220_HEIGHT,
                        stride_bytes: Optional[int] = None) -> np.ndarray:
-    """Unpack V4L2_PIX_FMT_Y12P (packed 12-bit MIPI/CFE: 2 pixels per 3 bytes) to uint16."""
+    """Unpack V4L2_PIX_FMT_Y12P (packed 12-bit MIPI/CFE: 2 pixels per 3 bytes) to uint16.
+
+    Honors explicit padded `stride_bytes` (>= width*3//2) and rejects unannotated
+    oversize/padded buffers when `stride_bytes` is omitted so row padding can never
+    silently shear the image.
+    """
+    if type(width) is not int or type(height) is not int or width <= 0 or height <= 0 or (width % 2) != 0:
+        raise ValueError(f"Invalid Y12P geometry: width={width}, height={height}")
     row_bytes = (width * 3) // 2
-    stride = stride_bytes if stride_bytes is not None else row_bytes
-    expected_size = stride * height
-    if len(raw_bytes) < expected_size:
-        raise ValueError(f"RAW12 buffer too small: {len(raw_bytes)} < {expected_size}")
+    if stride_bytes is None:
+        stride = row_bytes
+        expected_size = stride * height
+        if len(raw_bytes) != expected_size:
+            raise ValueError(
+                f"RAW12 buffer size {len(raw_bytes)} does not match tightly packed {width}x{height} "
+                f"size {expected_size}; supply stride_bytes explicitly for padded Y12P frames"
+            )
+    else:
+        if type(stride_bytes) is not int or stride_bytes < row_bytes:
+            raise ValueError(f"Invalid Y12P stride_bytes={stride_bytes} (must be int >= {row_bytes})")
+        stride = stride_bytes
+        expected_size = stride * height
+        if len(raw_bytes) < expected_size:
+            raise ValueError(f"RAW12 buffer too small: {len(raw_bytes)} < {expected_size}")
+        if len(raw_bytes) != expected_size:
+            raise ValueError(
+                f"RAW12 buffer size {len(raw_bytes)} != stride_bytes({stride}) * height({height}) = {expected_size}"
+            )
     buf = np.frombuffer(raw_bytes[:expected_size], dtype=np.uint8).reshape((height, stride))
     packed = buf[:, :row_bytes].reshape((height, width // 2, 3)).astype(np.uint16)
     p0 = (packed[:, :, 0] << 4) | (packed[:, :, 2] & 0x0F)
@@ -69,6 +91,58 @@ def unpack_y12p_to_u16(raw_bytes: bytes, width: int = MIRA220_WIDTH, height: int
     out[:, 0::2] = p0
     out[:, 1::2] = p1
     return out
+
+
+def write_y12p_with_sidecar(
+    path: Path,
+    raw_bytes: bytes,
+    *,
+    width: int = MIRA220_WIDTH,
+    height: int = MIRA220_HEIGHT,
+    stride_bytes: int,
+) -> Path:
+    """Write a Y12P raw frame alongside a JSON sidecar persisting geometry and stride_bytes."""
+    row_bytes = (width * 3) // 2
+    if type(stride_bytes) is not int or stride_bytes < row_bytes:
+        raise ValueError(f"Invalid stride_bytes={stride_bytes} < {row_bytes}")
+    if len(raw_bytes) != stride_bytes * height:
+        raise ValueError(f"raw_bytes length {len(raw_bytes)} != stride_bytes*height ({stride_bytes * height})")
+    path.write_bytes(raw_bytes)
+    sidecar = path.with_name(path.name + ".json")
+    sidecar.write_text(
+        json.dumps(
+            {
+                "pixel_format": "Y12P",
+                "width": int(width),
+                "height": int(height),
+                "stride_bytes": int(stride_bytes),
+                "bytes_per_line": int(stride_bytes),
+            },
+            indent=2,
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    return sidecar
+
+
+def _read_y12p_sidecar_meta(path: Path) -> Tuple[int, int, Optional[int]]:
+    """Read optional Y12P sidecar metadata (<file>.json or <stem>.json) for width/height/stride_bytes."""
+    for cand in (path.with_name(path.name + ".json"), path.with_suffix(".json")):
+        if not cand.is_file():
+            continue
+        meta = json.loads(cand.read_text(encoding="utf-8"))
+        if not isinstance(meta, dict):
+            raise ValueError(f"Malformed Y12P sidecar metadata in {cand}")
+        w = meta.get("width", MIRA220_WIDTH)
+        h = meta.get("height", MIRA220_HEIGHT)
+        stride = meta.get("stride_bytes", meta.get("bytes_per_line"))
+        if type(w) is not int or type(h) is not int or w <= 0 or h <= 0 or (w % 2) != 0:
+            raise ValueError(f"Invalid width/height in Y12P sidecar {cand}")
+        if stride is not None and (type(stride) is not int or stride < (w * 3) // 2):
+            raise ValueError(f"Invalid stride_bytes in Y12P sidecar {cand}: {stride!r}")
+        return w, h, stride
+    return MIRA220_WIDTH, MIRA220_HEIGHT, None
 
 
 def u16_to_linear_u8(img16: np.ndarray) -> np.ndarray:
@@ -127,6 +201,181 @@ def detect_charuco_corners(
     return obj_pts.reshape(-1, 1, 3), img_pts.reshape(-1, 1, 2)
 
 
+def _validate_holdout_params(holdout_fraction: float, min_train: int, min_holdout: int) -> float:
+    if (
+        isinstance(holdout_fraction, bool)
+        or not isinstance(holdout_fraction, (int, float))
+        or not math.isfinite(float(holdout_fraction))
+        or not (0.0 < float(holdout_fraction) < 1.0)
+    ):
+        raise ValueError(
+            f"holdout_fraction must be a finite float strictly in (0, 1); got {holdout_fraction!r}"
+        )
+    if type(min_train) is not int or min_train < 3:
+        raise ValueError(f"min_train must be an int >= 3; got {min_train!r}")
+    if type(min_holdout) is not int or min_holdout < 1:
+        raise ValueError(f"min_holdout must be an int >= 1; got {min_holdout!r}")
+    return float(holdout_fraction)
+
+
+def _corner_map_rms_diff_px(
+    map_a: Dict[int, np.ndarray],
+    map_b: Dict[int, np.ndarray],
+    min_shared: int = 6,
+) -> Optional[float]:
+    shared = sorted(set(map_a.keys()) & set(map_b.keys()))
+    if len(shared) < min_shared:
+        return None
+    pts_a = np.array([map_a[cid] for cid in shared], dtype=np.float64)
+    pts_b = np.array([map_b[cid] for cid in shared], dtype=np.float64)
+    diff = pts_a - pts_b
+    return math.sqrt(float(np.mean(np.sum(diff * diff, axis=1))))
+
+
+def _group_distinct_physical_poses(
+    item_signatures: Sequence[Sequence[Dict[int, np.ndarray]]],
+    pose_ids: Optional[Sequence[str]] = None,
+    duplicate_rms_px: float = 3.0,
+) -> List[List[int]]:
+    """Group frame indices by physical pose ID and geometric duplicate equivalence.
+
+    Guarantees:
+    - Frames sharing the same explicit pose_id stay in the same physical pose group.
+    - Geometrically duplicate/static-repeat frames (common ChArUco corner RMS shift <= 3.0 px
+      in every view) are merged into the same physical pose group so identical captures can
+      never leak across train and holdout sets or pass as distinct poses.
+    """
+    n = len(item_signatures)
+    if n == 0:
+        return []
+    if pose_ids is not None:
+        if len(pose_ids) != n:
+            raise ValueError(f"pose_ids length {len(pose_ids)} does not match frame count {n}")
+        for pid in pose_ids:
+            if not isinstance(pid, str) or not pid.strip():
+                raise ValueError(f"Invalid empty/non-string pose_id: {pid!r}")
+
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            if ra < rb:
+                parent[rb] = ra
+            else:
+                parent[ra] = rb
+
+    # 1. Union frames sharing an explicit physical pose ID.
+    if pose_ids is not None:
+        first_by_pid: Dict[str, int] = {}
+        for i, raw_pid in enumerate(pose_ids):
+            pid = raw_pid.strip()
+            if pid in first_by_pid:
+                union(first_by_pid[pid], i)
+            else:
+                first_by_pid[pid] = i
+
+    # 2. Union geometrically duplicate frames across views so duplicate captures never
+    #    cheat pose-disjoint holdout validation (e.g., 15 copies of the same static pose).
+    for i in range(n):
+        for j in range(i + 1, n):
+            if find(i) == find(j):
+                continue
+            views_i = item_signatures[i]
+            views_j = item_signatures[j]
+            if len(views_i) != len(views_j):
+                continue
+            all_dup = True
+            for ma, mb in zip(views_i, views_j):
+                rms = _corner_map_rms_diff_px(ma, mb)
+                if rms is None or rms > duplicate_rms_px:
+                    all_dup = False
+                    break
+            if all_dup:
+                union(i, j)
+
+    groups_by_root: Dict[int, List[int]] = {}
+    for i in range(n):
+        groups_by_root.setdefault(find(i), []).append(i)
+    return [groups_by_root[k] for k in sorted(groups_by_root.keys())]
+
+
+def _partition_pose_groups(
+    n_groups: int,
+    holdout_fraction: float,
+    min_train_groups: int,
+    min_holdout_groups: int,
+) -> set[int]:
+    """Deterministically select pose-disjoint holdout group indices (bounded, never loops infinitely)."""
+    frac = _validate_holdout_params(holdout_fraction, min_train_groups, min_holdout_groups)
+    if n_groups < (min_train_groups + min_holdout_groups):
+        raise ValueError(
+            f"Insufficient distinct physical poses: found {n_groups}, "
+            f"need >= {min_train_groups + min_holdout_groups} "
+            f"({min_train_groups} train + {min_holdout_groups} holdout)"
+        )
+    n_holdout = max(min_holdout_groups, int(round(n_groups * frac)))
+    n_holdout = min(n_holdout, n_groups - min_train_groups)
+    step = max(2, n_groups // n_holdout)
+    hold_groups = set(range(step - 1, n_groups, step))
+    while len(hold_groups) > n_holdout:
+        hold_groups.remove(max(hold_groups))
+    for g in range(n_groups):
+        if len(hold_groups) >= n_holdout:
+            break
+        if g not in hold_groups:
+            hold_groups.add(g)
+    return hold_groups
+
+
+def _split_pose_groups(groups, ids, fraction, min_train, min_holdout):
+    # The calibration package reserves Tnn for fit and Vnn for fresh holdout.
+    if ids and all(p.strip()[:1] in ("T", "V") and p.strip()[1:].isdigit() for p in ids):
+        held = set()
+        for i, group in enumerate(groups):
+            labels = {ids[k].strip()[0] for k in group}
+            if len(labels) != 1:
+                raise ValueError("One physical pose appears in both fit and holdout evidence")
+            if labels == {"V"}:
+                held.add(i)
+        if len(held) < min_holdout or len(groups) - len(held) < min_train:
+            raise ValueError("Insufficient distinct physical poses in declared fit/holdout splits")
+        return held
+    return _partition_pose_groups(len(groups), fraction, min_train, min_holdout)
+
+
+def _require_observable_intrinsics(objects, images, size) -> None:
+    """Zhang's planar constraints need five independent directions (scale is free).
+
+    Translate/scale pixel coordinates and normalize each constraint before the SVD:
+    raw pixel units or the arbitrary scale of a homography must not set the cutoff.
+    Pure translations/repeats can reproject well while leaving focal length unobservable.
+    """
+    def product(x, y):
+        a, b, c = x
+        d, e, f = y
+        return np.array([a*d, a*e+b*d, b*e, a*f+c*d, b*f+c*e, c*f])
+
+    rows = []
+    for obj, pixels in zip(objects, images):
+        xy = (pixels.reshape(-1, 2) - np.asarray(size) / 2) / max(size)
+        h, _ = cv2.findHomography(obj.reshape(-1, 3)[:, :2], xy)
+        if h is None or not np.isfinite(h).all():
+            raise ValueError("Degenerate calibration plane")
+        x, y = h[:, 0], h[:, 1]
+        for row in (product(x, y), product(x, x) - product(y, y)):
+            rows.append(row / max(float(np.linalg.norm(row)), 1e-15))
+    singular = np.linalg.svd(rows, compute_uv=False)
+    if len(singular) < 5 or singular[4] <= 1e-3 * singular[0]:
+        raise ValueError("Degenerate calibration poses: capture tilted boards about different axes")
+
+
 def calibrate_with_pose_disjoint_holdout(
     frames_gray_u8: Sequence[np.ndarray],
     *,
@@ -136,11 +385,18 @@ def calibrate_with_pose_disjoint_holdout(
     min_train_frames: int = 8,
     min_holdout_frames: int = 3,
     holdout_rms_limit_px: float = HOLDOUT_RMS_RELEASE_LIMIT_PX,
+    pose_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
-    """Fit intrinsics on train poses and evaluate strictly on pose-disjoint holdout frames."""
+    """Fit intrinsics on train poses and evaluate strictly on pose-disjoint holdout poses."""
+    _validate_holdout_params(holdout_fraction, min_train_frames, min_holdout_frames)
+    if pose_ids is not None and len(pose_ids) != len(frames_gray_u8):
+        raise ValueError(f"pose_ids length {len(pose_ids)} != frames count {len(frames_gray_u8)}")
+
     board, detector = create_v2_charuco_board()
 
     detections: List[Tuple[int, np.ndarray, np.ndarray]] = []
+    signatures: List[List[Dict[int, np.ndarray]]] = []
+    det_pose_ids: Optional[List[str]] = [] if pose_ids is not None else None
     image_size: Optional[Tuple[int, int]] = None
     for idx, img in enumerate(frames_gray_u8):
         if img.ndim != 2:
@@ -150,9 +406,13 @@ def calibrate_with_pose_disjoint_holdout(
             image_size = (w, h)
         elif (w, h) != image_size:
             raise ValueError(f"Inconsistent frame geometry {(w, h)} vs {image_size}")
-        found = detect_charuco_corners(img, board, detector)
+        found = detect_charuco_corners_with_ids(img, board, detector, min_corners=12)
         if found is not None:
-            detections.append((idx, found[0], found[1]))
+            cids, obj_pts, img_pts = found
+            detections.append((idx, obj_pts.reshape(-1, 1, 3), img_pts.reshape(-1, 1, 2)))
+            signatures.append([{int(c): img_pts[k].astype(np.float64) for k, c in enumerate(cids)}])
+            if det_pose_ids is not None and pose_ids is not None:
+                det_pose_ids.append(pose_ids[idx])
 
     if image_size is None or len(detections) < (min_train_frames + min_holdout_frames):
         raise ValueError(
@@ -160,17 +420,16 @@ def calibrate_with_pose_disjoint_holdout(
             f"need >= {min_train_frames + min_holdout_frames}"
         )
 
-    # Deterministic pose-disjoint split (every Nth frame held out, never seen by calibrateCamera)
-    n_holdout = max(min_holdout_frames, int(round(len(detections) * holdout_fraction)))
-    step = max(2, len(detections) // n_holdout)
-    holdout_indices = set(range(step - 1, len(detections), step))
-    while len(holdout_indices) > n_holdout:
-        holdout_indices.pop()
-    while len(holdout_indices) < n_holdout:
-        for k in range(len(detections)):
-            if k not in holdout_indices:
-                holdout_indices.add(k)
-                break
+    # Strictly partition by distinct physical pose ID / geometric pose cluster
+    # (rejects duplicate/degenerate datasets such as 15 identical frames).
+    pose_groups = _group_distinct_physical_poses(signatures, pose_ids=det_pose_ids)
+    holdout_group_indices = _split_pose_groups(
+        pose_groups, det_pose_ids, holdout_fraction, min_train_frames, min_holdout_frames
+    )
+
+    holdout_indices: set[int] = set()
+    for g_idx in holdout_group_indices:
+        holdout_indices.update(pose_groups[g_idx])
 
     train_obj, train_img = [], []
     hold_obj, hold_img = [], []
@@ -182,6 +441,7 @@ def calibrate_with_pose_disjoint_holdout(
             train_obj.append(obj)
             train_img.append(img_p)
 
+    _require_observable_intrinsics(train_obj, train_img, image_size)
     train_rms, k_mat, dist_coeffs, _, _ = cv2.calibrateCamera(
         train_obj, train_img, image_size, None, None
     )
@@ -190,6 +450,7 @@ def calibrate_with_pose_disjoint_holdout(
     sq_err_total = 0.0
     point_count = 0
     per_frame_rms: List[float] = []
+    max_error_px = 0.0
     for obj, img_p in zip(hold_obj, hold_img):
         ok, rvec, tvec = cv2.solvePnP(obj, img_p, k_mat, dist_coeffs, flags=cv2.SOLVEPNP_ITERATIVE)
         if not ok:
@@ -199,10 +460,11 @@ def calibrate_with_pose_disjoint_holdout(
         sq = float(np.sum(diff * diff))
         sq_err_total += sq
         point_count += len(diff)
+        max_error_px = max(max_error_px, float(np.max(np.linalg.norm(diff, axis=1))))
         per_frame_rms.append(math.sqrt(sq / len(diff)))
 
     holdout_rms_px = math.sqrt(sq_err_total / max(1, point_count))
-    validated = holdout_rms_px <= holdout_rms_limit_px
+    validated = math.isfinite(holdout_rms_px) and (holdout_rms_px <= holdout_rms_limit_px)
 
     result = {
         "schema_version": "1.0",
@@ -221,22 +483,78 @@ def calibrate_with_pose_disjoint_holdout(
         "dist_coeffs": [float(v) for v in dist_coeffs.reshape(-1).tolist()],
         "train_fit": {
             "num_frames": len(train_obj),
+            **({"pose_ids": sorted({pid.strip() for k, pid in enumerate(det_pose_ids) if k not in holdout_indices})}
+               if det_pose_ids else {}),
+            "num_poses": len(pose_groups) - len(holdout_group_indices),
             "rms_px": float(train_rms),
         },
         "holdout_validation": {
             "pose_disjoint": True,
             "num_frames": len(hold_obj),
+            **({"pose_ids": sorted({det_pose_ids[k].strip() for k in holdout_indices})} if det_pose_ids else {}),
+            "num_poses": len(holdout_group_indices),
             "rms_px": float(holdout_rms_px),
             "max_frame_rms_px": float(max(per_frame_rms)),
+            "max_error_px": max_error_px,
             "limit_px": float(holdout_rms_limit_px),
             "passed": bool(validated),
         },
+        "distinct_poses": len(pose_groups),
         "physical_witness": dict(physical_witness),
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
     canonical = json.dumps(result, sort_keys=True).encode("utf-8")
     result["source_sha256"] = hashlib.sha256(canonical).hexdigest()
     return result
+
+
+def export_distortion_result_v1(
+    mono_result: Dict[str, Any],
+    *,
+    evidence: Optional[Dict[str, Any]] = None,
+    schema_file: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Export a fitted distortion record only with the independent physical/fit evidence.
+
+    ``evidence`` supplies the result-v1 sections (including the actual fit/holdout pose
+    IDs, per-pose residuals, provenance and report paths). The quick solve alone is not
+    a schema-v1 fit. Never invent IDs, report files, or target measurements to fill gaps.
+    The default importer artifact remains independent of this optional archive format.
+    """
+    if not evidence:
+        raise ValueError("A fitted result-v1 export requires measured session and fit evidence")
+    import copy
+    from jsonschema import Draft202012Validator, FormatChecker
+
+    record = copy.deepcopy(evidence)
+    witness = mono_result["physical_witness"]
+    camera = record["camera"]
+    if (camera["role"] != mono_result["camera_role"] or camera["image_size"] != mono_result["image_size"]
+            or any(camera[k] != witness[k] for k in ("module_id", "lens_id"))):
+        raise ValueError("Schema-v1 evidence refers to a different camera")
+    train, hold = mono_result["train_fit"], mono_result["holdout_validation"]
+    for section, result in (("fit", train), ("validation", hold)):
+        if (record[section]["accepted_image_count"] != result["num_frames"]
+                or len(record[section]["pose_ids"]) != result["num_poses"]
+                or sorted(record[section]["pose_ids"]) != result.get("pose_ids")):
+            raise ValueError(f"Schema-v1 {section} evidence does not match the solve")
+    record["schema"] = "pitrac-camera-distortion-result-v1"
+    record["status"] = "fitted"  # Never promote the archive to 'validated' from a quick solve.
+    record["created_utc"] = mono_result["generated_at"]
+    record["model"]["camera_matrix"] = mono_result["camera_matrix"]
+    record["model"]["distortion_coefficients"] = mono_result["dist_coeffs"]
+    record["fit"]["rms_native_px"] = train["rms_px"]
+    record["validation"]["heldout_rms_native_px"] = hold["rms_px"]
+    record["validation"]["heldout_max_native_px"] = hold["max_error_px"]
+    if schema_file is None:
+        schema_file = next((candidate for parent in Path(__file__).resolve().parents
+                            if (candidate := parent / "Hardware/Calibration/schemas/result.schema.json").is_file()), None)
+    if schema_file is None:
+        raise ValueError("Cannot locate Hardware/Calibration/schemas/result.schema.json; specify --result-schema")
+    schema = json.loads(schema_file.read_text(encoding="utf-8"))
+    json.dumps(record, allow_nan=False)
+    Draft202012Validator(schema, format_checker=FormatChecker()).validate(record)
+    return record
 
 
 def _skew(v: np.ndarray) -> np.ndarray:
@@ -256,6 +574,27 @@ def _sampson_distance_px(F: np.ndarray, uv0_ideal: np.ndarray, uv1_ideal: np.nda
     return np.abs(num) / np.sqrt(np.maximum(denom, 1e-18))
 
 
+def _dehomogenize_triangulated_points(
+    pts4: np.ndarray,
+    R_10: np.ndarray,
+    t_10: np.ndarray,
+) -> np.ndarray:
+    """Divide 4xN homogeneous points by signed W (rejecting |W| < 1e-12) and enforce cheirality."""
+    pts4_arr = np.asarray(pts4, dtype=np.float64)
+    if pts4_arr.ndim != 2 or pts4_arr.shape[0] != 4 or pts4_arr.shape[1] == 0:
+        raise ValueError(f"Expected 4xN homogeneous triangulation array, got shape {pts4_arr.shape}")
+    if not np.all(np.isfinite(pts4_arr)):
+        raise ValueError("Triangulated homogeneous coordinates contain NaN/Inf")
+    w = pts4_arr[3, :]
+    if np.any(np.abs(w) < 1e-12):
+        raise ValueError("Degenerate triangulated homogeneous coordinate (|W| < 1e-12)")
+    pts_c0 = (pts4_arr[:3, :] / w[np.newaxis, :]).T
+    pts_c1 = (np.asarray(R_10, dtype=np.float64) @ pts_c0.T).T + np.asarray(t_10, dtype=np.float64).reshape(1, 3)
+    if np.any(pts_c0[:, 2] <= 0.0) or np.any(pts_c1[:, 2] <= 0.0):
+        raise ValueError("Triangulated 3D point has non-positive depth in CAM0 or CAM1")
+    return pts_c0
+
+
 def _triangulate_cam0_points(
     uv0_dist: np.ndarray,
     uv1_dist: np.ndarray,
@@ -272,7 +611,7 @@ def _triangulate_cam0_points(
     P0 = K0 @ np.hstack([np.eye(3, dtype=np.float64), np.zeros((3, 1), dtype=np.float64)])
     P1 = K1 @ np.hstack([R_10, t_10.reshape(3, 1)])
     pts4 = cv2.triangulatePoints(P0, P1, u0.T, u1.T)
-    return (pts4[:3, :] / np.maximum(pts4[3:4, :], 1e-12)).T
+    return _dehomogenize_triangulated_points(pts4, R_10, t_10)
 
 
 def _kabsch_rigid_transform(src_pts: np.ndarray, dst_pts: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -297,7 +636,7 @@ def _extract_common_stereo_corners(
     board: Any,
     detector: Any,
     min_common_corners: int = 10,
-) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
     """Find ChArUco corners visible in BOTH CAM0 and CAM1, matched strictly by corner ID."""
     if img0.ndim != 2:
         img0 = cv2.cvtColor(img0, cv2.COLOR_BGR2GRAY)
@@ -317,6 +656,7 @@ def _extract_common_stereo_corners(
     idx0 = [map0[c] for c in common]
     idx1 = [map1[c] for c in common]
     return (
+        np.asarray(common, dtype=np.int32),
         obj0[idx0].reshape(-1, 1, 3).astype(np.float32),
         pts0[idx0].reshape(-1, 1, 2).astype(np.float32),
         pts1[idx1].reshape(-1, 1, 2).astype(np.float32),
@@ -333,8 +673,13 @@ def calibrate_stereo_extrinsics(
     min_holdout_pairs: int = 3,
     min_common_corners: int = 10,
     holdout_rms_limit_px: float = HOLDOUT_RMS_RELEASE_LIMIT_PX,
+    max_holdout_3d_rms_mm: float = WORLD_3D_RMS_RELEASE_LIMIT_MM,
+    pose_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Fit fixed-intrinsic stereo extrinsics (R_10, t_10) with pose-disjoint holdout validation."""
+    _validate_holdout_params(holdout_fraction, min_train_pairs, min_holdout_pairs)
+    if pose_ids is not None and len(pose_ids) != len(pairs_gray_u8):
+        raise ValueError(f"pose_ids length {len(pose_ids)} != stereo pair count {len(pairs_gray_u8)}")
     if cam0_intrinsics.get("status") != "validated" or cam1_intrinsics.get("status") != "validated":
         raise ValueError("Both CAM0 and CAM1 intrinsics must have status=='validated' before stereo solve")
 
@@ -345,6 +690,8 @@ def calibrate_stereo_extrinsics(
 
     board, detector = create_v2_charuco_board()
     matched_pairs: List[Tuple[int, np.ndarray, np.ndarray, np.ndarray]] = []
+    signatures: List[List[Dict[int, np.ndarray]]] = []
+    matched_pose_ids: Optional[List[str]] = [] if pose_ids is not None else None
     image_size: Optional[Tuple[int, int]] = None
 
     for idx, (im0, im1) in enumerate(pairs_gray_u8):
@@ -358,7 +705,16 @@ def calibrate_stereo_extrinsics(
             raise ValueError(f"Inconsistent stereo pair size {(w0, h0)} vs {image_size}")
         common = _extract_common_stereo_corners(im0, im1, board, detector, min_common_corners=min_common_corners)
         if common is not None:
-            matched_pairs.append((idx, common[0], common[1], common[2]))
+            cids, obj, p0, p1 = common
+            matched_pairs.append((idx, obj, p0, p1))
+            p0_2d = p0.reshape(-1, 2).astype(np.float64)
+            p1_2d = p1.reshape(-1, 2).astype(np.float64)
+            signatures.append([
+                {int(c): p0_2d[k] for k, c in enumerate(cids)},
+                {int(c): p1_2d[k] for k, c in enumerate(cids)},
+            ])
+            if matched_pose_ids is not None and pose_ids is not None:
+                matched_pose_ids.append(pose_ids[idx])
 
     if image_size is None or len(matched_pairs) < (min_train_pairs + min_holdout_pairs):
         raise ValueError(
@@ -366,18 +722,14 @@ def calibrate_stereo_extrinsics(
             f"need >= {min_train_pairs + min_holdout_pairs}"
         )
 
-    # Deterministic pose-disjoint split
-    n_hold = max(min_holdout_pairs, int(round(len(matched_pairs) * holdout_fraction)))
-    n_hold = min(n_hold, len(matched_pairs) - min_train_pairs)
-    step = max(2, len(matched_pairs) // n_hold)
-    hold_set = set(range(step - 1, len(matched_pairs), step))
-    while len(hold_set) > n_hold:
-        hold_set.pop()
-    while len(hold_set) < n_hold:
-        for k in range(len(matched_pairs)):
-            if k not in hold_set:
-                hold_set.add(k)
-                break
+    # Strictly partition by physical pose ID / geometric pose cluster
+    pose_groups = _group_distinct_physical_poses(signatures, pose_ids=matched_pose_ids)
+    hold_groups = _split_pose_groups(
+        pose_groups, matched_pose_ids, holdout_fraction, min_train_pairs, min_holdout_pairs
+    )
+    hold_set: set[int] = set()
+    for g_idx in hold_groups:
+        hold_set.update(pose_groups[g_idx])
 
     tr_obj, tr_0, tr_1 = [], [], []
     ho_obj, ho_0, ho_1 = [], [], []
@@ -446,24 +798,35 @@ def calibrate_stereo_extrinsics(
     holdout_rms_px = math.sqrt(sq_reproj / max(1, n_reproj))
     holdout_sampson_rms_px = math.sqrt(float(np.mean(np.square(sampson_all)))) if sampson_all else float("inf")
     holdout_3d_rms_mm = math.sqrt(float(np.mean(np.square(metric_err_mm_all)))) if metric_err_mm_all else float("inf")
-    passed = (holdout_rms_px <= holdout_rms_limit_px) and (baseline_m >= MIN_STEREO_BASELINE_M)
+    passed = (
+        math.isfinite(holdout_rms_px)
+        and (holdout_rms_px <= holdout_rms_limit_px)
+        and math.isfinite(holdout_3d_rms_mm)
+        and (holdout_3d_rms_mm <= max_holdout_3d_rms_mm)
+        and math.isfinite(baseline_m)
+        and (baseline_m >= MIN_STEREO_BASELINE_M)
+    )
 
     return {
         "status": "validated" if passed else "fitted",
         "baseline_m": baseline_m,
         "R_10": [[float(v) for v in row] for row in R_10.tolist()],
         "t_10": [float(v) for v in t_10_vec.tolist()],
+        "distinct_poses": len(pose_groups),
         "train_fit": {
             "num_pairs": len(tr_obj),
+            "num_poses": len(pose_groups) - len(hold_groups),
             "rms_px": float(train_rms),
         },
         "holdout_validation": {
             "pose_disjoint": True,
             "num_pairs": len(ho_obj),
+            "num_poses": len(hold_groups),
             "rms_px": float(holdout_rms_px),
             "sampson_rms_px": float(holdout_sampson_rms_px),
             "metric_3d_rms_mm": float(holdout_3d_rms_mm),
             "limit_px": float(holdout_rms_limit_px),
+            "limit_3d_rms_mm": float(max_holdout_3d_rms_mm),
             "passed": bool(passed),
         },
     }
@@ -488,6 +851,10 @@ def solve_world_registration(
     triangulates 3D corners in CAM0 frame using (R_10, t_10) and fits an exact proper
     rigid Kabsch transform to the known board geometry, directly measuring 3D world
     registration accuracy against the <= 3.0 mm release criterion.
+
+    When only CAM0 observes the board, monocular PnP produces an explicitly PROVISIONAL
+    pose (`provisional=True`, `passed=False`, `world_3d_rms_mm=None`) — never labeling
+    scaled 2D pixel error as 3D world RMS or certifying `passed=True`.
     """
     placement = board_placement.strip().lower()
     if placement not in BOARD_TO_WORLD_ROTATIONS:
@@ -506,7 +873,6 @@ def solve_world_registration(
     D0 = np.asarray(cam0_intrinsics["dist_coeffs"], dtype=np.float64).reshape(-1)
     board, detector = create_v2_charuco_board()
 
-    method = "stereo_kabsch"
     common = None
     if world_cam1_gray_u8 is not None and cam1_intrinsics is not None:
         common = _extract_common_stereo_corners(
@@ -514,7 +880,7 @@ def solve_world_registration(
         )
 
     if common is not None and cam1_intrinsics is not None:
-        obj_b, p0, p1 = common
+        _, obj_b, p0, p1 = common
         obj_b3 = obj_b.reshape(-1, 3).astype(np.float64)
         uv0 = p0.reshape(-1, 2).astype(np.float64)
         uv1 = p1.reshape(-1, 2).astype(np.float64)
@@ -529,47 +895,80 @@ def solve_world_registration(
         rms_mm = math.sqrt(float(np.mean(np.square(errs_mm))))
         max_mm = float(np.max(errs_mm))
         n_corners = int(len(obj_b3))
-    else:
-        method = "cam0_pnp"
-        if world_cam0_gray_u8.ndim != 2:
-            world_cam0_gray_u8 = cv2.cvtColor(world_cam0_gray_u8, cv2.COLOR_BGR2GRAY)
-        d0 = detect_charuco_corners_with_ids(world_cam0_gray_u8, board, detector, min_corners=min_corners)
-        if d0 is None:
-            raise ValueError(f"World-reference CAM0 image has fewer than {min_corners} ChArUco corners")
-        _, obj_b3, uv0 = d0
-        ok, rvec, tvec = cv2.solvePnP(
-            obj_b3.reshape(-1, 1, 3), uv0.reshape(-1, 1, 2), K0, D0, flags=cv2.SOLVEPNP_ITERATIVE
-        )
-        if not ok:
-            raise RuntimeError("solvePnP failed on world-reference CAM0 pose")
-        R_c0_b, _ = cv2.Rodrigues(rvec)
-        t_c0_b = tvec.reshape(3).astype(np.float64)
-        # X_board = R_c0_b^T * (X_cam0 - t_c0_b)
-        # X_world = R_w_b * (X_board - board_center_m) + origin_shift
-        R_w_c0 = R_w_b @ R_c0_b.T
-        t_w_c0 = -(R_w_c0 @ t_c0_b) - (R_w_b @ board_center_m) + origin_shift
-        # Verify reprojection consistency in mm at board depth
-        proj, _ = cv2.projectPoints(obj_b3, rvec, tvec, K0, D0)
-        px_err = np.linalg.norm(proj.reshape(-1, 2) - uv0.reshape(-1, 2), axis=1)
-        depth_m = float(np.mean(t_c0_b[2]))
-        f_px = 0.5 * (float(K0[0, 0]) + float(K0[1, 1]))
-        errs_mm = px_err * (abs(depth_m) / max(f_px, 1.0)) * 1000.0
-        rms_mm = math.sqrt(float(np.mean(np.square(errs_mm))))
-        max_mm = float(np.max(errs_mm))
-        n_corners = int(len(obj_b3))
+        passed = math.isfinite(rms_mm) and (rms_mm <= max_world_3d_rms_mm)
+        return {
+            "method": "stereo_kabsch",
+            "provisional": False,
+            "board_placement": placement,
+            "num_corners": n_corners,
+            "R_world_from_cam0": [[float(v) for v in row] for row in R_w_c0.tolist()],
+            "t_world_cam0": [float(v) for v in t_w_c0.tolist()],
+            "world_3d_rms_mm": float(rms_mm),
+            "world_3d_max_mm": float(max_mm),
+            "limit_mm": float(max_world_3d_rms_mm),
+            "passed": bool(passed),
+        }
 
-    passed = rms_mm <= max_world_3d_rms_mm
+    if world_cam0_gray_u8.ndim != 2:
+        world_cam0_gray_u8 = cv2.cvtColor(world_cam0_gray_u8, cv2.COLOR_BGR2GRAY)
+    d0 = detect_charuco_corners_with_ids(world_cam0_gray_u8, board, detector, min_corners=min_corners)
+    if d0 is None:
+        raise ValueError(f"World-reference CAM0 image has fewer than {min_corners} ChArUco corners")
+    _, obj_b3, uv0 = d0
+    ok, rvec, tvec = cv2.solvePnP(
+        obj_b3.reshape(-1, 1, 3), uv0.reshape(-1, 1, 2), K0, D0, flags=cv2.SOLVEPNP_ITERATIVE
+    )
+    if not ok:
+        raise RuntimeError("solvePnP failed on world-reference CAM0 pose")
+    R_c0_b, _ = cv2.Rodrigues(rvec)
+    t_c0_b = tvec.reshape(3).astype(np.float64)
+    R_w_c0 = R_w_b @ R_c0_b.T
+    t_w_c0 = -(R_w_c0 @ t_c0_b) - (R_w_b @ board_center_m) + origin_shift
+
+    proj, _ = cv2.projectPoints(obj_b3, rvec, tvec, K0, D0)
+    px_err = np.linalg.norm(proj.reshape(-1, 2) - uv0.reshape(-1, 2), axis=1)
+    reproj_rms_px = math.sqrt(float(np.mean(np.square(px_err))))
+    reproj_max_px = float(np.max(px_err))
     return {
-        "method": method,
+        "method": "cam0_pnp",
+        "provisional": True,
         "board_placement": placement,
-        "num_corners": n_corners,
+        "num_corners": int(len(obj_b3)),
         "R_world_from_cam0": [[float(v) for v in row] for row in R_w_c0.tolist()],
         "t_world_cam0": [float(v) for v in t_w_c0.tolist()],
-        "world_3d_rms_mm": float(rms_mm),
-        "world_3d_max_mm": float(max_mm),
+        "world_3d_rms_mm": None,
+        "world_3d_max_mm": None,
+        "pnp_reproj_rms_px": float(reproj_rms_px),
+        "pnp_reproj_max_px": float(reproj_max_px),
         "limit_mm": float(max_world_3d_rms_mm),
-        "passed": bool(passed),
+        "passed": False,
     }
+
+
+def _mono_intrinsics_input_digest(role: str, intrinsics: Dict[str, Any]) -> str:
+    """Compute a deterministic SHA-256 digest of a mono calibration's matrix, distortion, and physical witness."""
+    witness = intrinsics.get("physical_witness")
+    if not isinstance(witness, dict):
+        raise ValueError(f"{role}: missing physical witness")
+    bus = witness.get("i2c_bus")
+    if isinstance(bus, str) and bus.isascii() and bus.isdecimal():
+        bus = int(bus)
+    module, lens, focus = witness.get("module_id"), witness.get("lens_id"), witness.get("focus_mark", "")
+    if (type(bus) is not int or bus < 0 or not isinstance(focus, str)
+            or not all(isinstance(v, str) and v.strip() for v in (module, lens))):
+        raise ValueError(f"{role}: invalid physical witness")
+    payload = {
+        "camera_role": role.upper(),
+        "camera_matrix": [[float(x) for x in row] for row in intrinsics["camera_matrix"]],
+        "dist_coeffs": [float(x) for x in intrinsics["dist_coeffs"]],
+        "physical_witness": {
+            "i2c_bus": bus,
+            "module_id": module,
+            "lens_id": lens,
+            "focus_mark": focus,
+        },
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
 def calibrate_stereo_and_world(
@@ -582,13 +981,18 @@ def calibrate_stereo_and_world(
     origin_offset_world_m: Sequence[float] = (0.0, 0.0, 0.0),
     holdout_rms_limit_px: float = HOLDOUT_RMS_RELEASE_LIMIT_PX,
     max_world_3d_rms_mm: float = WORLD_3D_RMS_RELEASE_LIMIT_MM,
+    pose_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Combined M6 stereo extrinsics + world-frame registration solver producing v4_rig_loader JSON."""
+    c0_digest = _mono_intrinsics_input_digest("CAM0", cam0_intrinsics)
+    c1_digest = _mono_intrinsics_input_digest("CAM1", cam1_intrinsics)
     stereo = calibrate_stereo_extrinsics(
         pairs_gray_u8,
         cam0_intrinsics,
         cam1_intrinsics,
         holdout_rms_limit_px=holdout_rms_limit_px,
+        max_holdout_3d_rms_mm=max_world_3d_rms_mm,
+        pose_ids=pose_ids,
     )
     R_10 = np.asarray(stereo["R_10"], dtype=np.float64)
     t_10 = np.asarray(stereo["t_10"], dtype=np.float64)
@@ -603,7 +1007,13 @@ def calibrate_stereo_and_world(
         origin_offset_world_m=origin_offset_world_m,
         max_world_3d_rms_mm=max_world_3d_rms_mm,
     )
-    both_ok = (stereo["status"] == "validated") and bool(world["passed"])
+    both_ok = (
+        (stereo["status"] == "validated")
+        and bool(world["passed"])
+        and not bool(world.get("provisional", False))
+    )
+    c0_rev = str(cam0_intrinsics.get("calibration_revision") or "").strip()
+    c1_rev = str(cam1_intrinsics.get("calibration_revision") or "").strip()
     result = {
         "schema_version": "1.0",
         "status": "validated" if both_ok else "fitted",
@@ -612,6 +1022,7 @@ def calibrate_stereo_and_world(
         "sampson_rms_px": stereo["holdout_validation"]["sampson_rms_px"],
         "world_3d_rms_mm": world["world_3d_rms_mm"],
         "world_3d_max_mm": world["world_3d_max_mm"],
+        "world_provisional": bool(world.get("provisional", False)),
         "board_placement": world["board_placement"],
         "world_method": world["method"],
         "R_10": stereo["R_10"],
@@ -623,6 +1034,10 @@ def calibrate_stereo_and_world(
         "world_registration": world,
         "cam0_witness": dict(cam0_intrinsics.get("physical_witness", {})),
         "cam1_witness": dict(cam1_intrinsics.get("physical_witness", {})),
+        "cam0_intrinsics_sha256": c0_digest,
+        "cam1_intrinsics_sha256": c1_digest,
+        **({"cam0_calibration_revision": c0_rev} if c0_rev else {}),
+        **({"cam1_calibration_revision": c1_rev} if c1_rev else {}),
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
     canonical = json.dumps(result, sort_keys=True).encode("utf-8")
@@ -630,30 +1045,148 @@ def calibrate_stereo_and_world(
     return result
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="Board v4 M5a offline RAW12 ChArUco calibrator")
-    ap.add_argument("--input-dir", required=True, help="Directory of .raw (Y12P) or .png frames")
-    ap.add_argument("--camera-role", required=True, choices=["CAM0", "CAM1"])
-    ap.add_argument("--i2c-bus", required=True, type=int)
-    ap.add_argument("--module-id", required=True)
-    ap.add_argument("--lens-id", required=True)
-    ap.add_argument("--focus-mark", default="")
+def _load_frame_gray_u8(path: Path, *, stride_bytes: Optional[int] = None) -> Optional[np.ndarray]:
+    ext = path.suffix.lower()
+    if ext in (".raw", ".raw12", ".y12p"):
+        w, h, sidecar_stride = _read_y12p_sidecar_meta(path)
+        eff_stride = stride_bytes if stride_bytes is not None else sidecar_stride
+        return u16_to_linear_u8(unpack_y12p_to_u16(path.read_bytes(), width=w, height=h, stride_bytes=eff_stride))
+    if ext in (".png", ".tif", ".tiff"):
+        img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
+        if img is not None:
+            return u16_to_linear_u8(img)
+    return None
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Board v4 M5a/M6 offline RAW12 ChArUco calibrator")
+    ap.add_argument("--stereo", action="store_true", help="Run joint stereo extrinsics + world registration")
+    ap.add_argument("--stride-bytes", type=int, default=None, help="Explicit Y12P row stride in bytes for padded .raw12 files")
+    ap.add_argument("--pose-map", help="JSON object mapping each input filename to its physical pose ID (repeats share one ID)")
+    # Mono mode arguments
+    ap.add_argument("--input-dir", help="Directory of .raw/.raw12 (Y12P) or .png frames (mono mode)")
+    ap.add_argument("--camera-role", choices=["CAM0", "CAM1"], help="Camera role (mono mode)")
+    ap.add_argument("--i2c-bus", type=int, help="I2C bus number (mono mode)")
+    ap.add_argument("--module-id", help="Physical camera module ID (mono mode)")
+    ap.add_argument("--lens-id", help="Lens ID (mono mode)")
+    ap.add_argument("--focus-mark", default="", help="Focus mark annotation (mono mode)")
+    ap.add_argument("--schema-v1-output", help="Optional path to also write result.schema.json v1 adapter output (mono mode)")
+    ap.add_argument("--result-schema", type=Path, help="Path to the canonical result.schema.json when installed outside the repository")
+    ap.add_argument("--schema-v1-evidence", help="Measured result-v1 evidence sections for this fit (required with --schema-v1-output)")
+    # Stereo + world mode arguments
+    ap.add_argument("--cam0-dir", help="Directory of synchronized CAM0 frames (--stereo mode)")
+    ap.add_argument("--cam1-dir", help="Directory of synchronized CAM1 frames (--stereo mode)")
+    ap.add_argument("--world-cam0", help="Path to world-reference CAM0 frame (--stereo mode)")
+    ap.add_argument("--world-cam1", help="Optional path to world-reference CAM1 frame (--stereo mode)")
+    ap.add_argument("--cam0-intrinsics", help="Path to validated CAM0 intrinsics JSON (--stereo mode)")
+    ap.add_argument("--cam1-intrinsics", help="Path to validated CAM1 intrinsics JSON (--stereo mode)")
+    ap.add_argument("--board-placement", default="vertical_facing_lm", help="World board placement (--stereo mode)")
     ap.add_argument("--output", required=True, help="Output result.json path")
-    args = ap.parse_args()
+    args = ap.parse_args(list(argv) if argv is not None else None)
+
+    if bool(args.schema_v1_output) != bool(args.schema_v1_evidence) or (args.stereo and args.schema_v1_output):
+        ap.error("--schema-v1-output and --schema-v1-evidence must be supplied together in mono mode")
+
+    pose_map = json.loads(Path(args.pose_map).read_text(encoding="utf-8")) if args.pose_map else None
+    if args.schema_v1_output and not args.pose_map:
+        ap.error("Formal schema export requires --pose-map with the actual T/V physical pose IDs")
+    if args.pose_map and not isinstance(pose_map, dict):
+        ap.error("--pose-map must be a filename-to-pose-ID JSON object")
+    pose_ids = [] if pose_map is not None else None
+
+    def record_pose(name: str) -> None:
+        if pose_ids is not None:
+            pid = pose_map.get(name)
+            if not isinstance(pid, str) or not pid.strip():
+                ap.error(f"--pose-map missing physical pose ID for {name}")
+            pose_ids.append(pid)
+
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if args.stereo:
+        missing = [
+            flag
+            for flag, val in (
+                ("--cam0-dir", args.cam0_dir),
+                ("--cam1-dir", args.cam1_dir),
+                ("--world-cam0", args.world_cam0),
+                ("--cam0-intrinsics", args.cam0_intrinsics),
+                ("--cam1-intrinsics", args.cam1_intrinsics),
+            )
+            if not val
+        ]
+        if missing:
+            ap.error(f"--stereo requires: {', '.join(missing)}")
+
+        cam0_dir = Path(args.cam0_dir)
+        cam1_dir = Path(args.cam1_dir)
+        cam0_map = {p.name: p for p in sorted(cam0_dir.iterdir()) if p.is_file()}
+        cam1_map = {p.name: p for p in sorted(cam1_dir.iterdir()) if p.is_file()}
+        common = sorted(set(cam0_map.keys()) & set(cam1_map.keys()))
+        pairs: List[Tuple[np.ndarray, np.ndarray]] = []
+        for name in common:
+            im0 = _load_frame_gray_u8(cam0_map[name], stride_bytes=args.stride_bytes)
+            im1 = _load_frame_gray_u8(cam1_map[name], stride_bytes=args.stride_bytes)
+            if im0 is not None and im1 is not None:
+                record_pose(name)
+                pairs.append((im0, im1))
+        w0_img = _load_frame_gray_u8(Path(args.world_cam0), stride_bytes=args.stride_bytes)
+        if w0_img is None:
+            raise ValueError(f"Unable to load --world-cam0 image: {args.world_cam0}")
+        w1_img = _load_frame_gray_u8(Path(args.world_cam1), stride_bytes=args.stride_bytes) if args.world_cam1 else None
+        if args.world_cam1 and w1_img is None:
+            ap.error(f"Unable to load --world-cam1 image: {args.world_cam1}")
+        c0_intr = json.loads(Path(args.cam0_intrinsics).read_text(encoding="utf-8"))
+        c1_intr = json.loads(Path(args.cam1_intrinsics).read_text(encoding="utf-8"))
+        res = calibrate_stereo_and_world(
+            pairs,
+            (w0_img, w1_img),
+            c0_intr,
+            c1_intr,
+            board_placement=args.board_placement,
+            pose_ids=pose_ids,
+        )
+        out_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        w_rms_str = (
+            f"{res['world_3d_rms_mm']:.3f}"
+            if res["world_3d_rms_mm"] is not None
+            else "N/A(provisional)"
+        )
+        print(
+            f"Wrote {out_path} (status={res['status']}, holdout_rms_px={res['holdout_rms_px']:.4f}, "
+            f"world_3d_rms_mm={w_rms_str})"
+        )
+        return 0 if res["status"] == "validated" else 2
+
+    missing = [
+        flag
+        for flag, val in (
+            ("--input-dir", args.input_dir),
+            ("--camera-role", args.camera_role),
+            ("--i2c-bus", args.i2c_bus),
+            ("--module-id", args.module_id),
+            ("--lens-id", args.lens_id),
+        )
+        if val is None or val == ""
+    ]
+    if missing:
+        ap.error(f"Mono calibration requires: {', '.join(missing)}")
 
     in_dir = Path(args.input_dir)
     frames: List[np.ndarray] = []
     for p in sorted(in_dir.iterdir()):
-        if p.suffix.lower() in (".raw", ".raw12", ".y12p"):
-            frames.append(u16_to_linear_u8(unpack_y12p_to_u16(p.read_bytes())))
-        elif p.suffix.lower() in (".png", ".tif", ".tiff"):
-            img = cv2.imread(str(p), cv2.IMREAD_UNCHANGED)
-            if img is not None:
-                frames.append(u16_to_linear_u8(img))
+        if not p.is_file():
+            continue
+        frame = _load_frame_gray_u8(p, stride_bytes=args.stride_bytes)
+        if frame is not None:
+            record_pose(p.name)
+            frames.append(frame)
 
     res = calibrate_with_pose_disjoint_holdout(
         frames,
         camera_role=args.camera_role,
+        pose_ids=pose_ids,
         physical_witness={
             "i2c_bus": args.i2c_bus,
             "module_id": args.module_id,
@@ -661,9 +1194,13 @@ def main() -> int:
             "focus_mark": args.focus_mark,
         },
     )
-    out_path = Path(args.output)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
+    if args.schema_v1_output:
+        v1_path = Path(args.schema_v1_output)
+        v1_path.parent.mkdir(parents=True, exist_ok=True)
+        v1_path.write_text(json.dumps(export_distortion_result_v1(res, evidence=json.loads(
+            Path(args.schema_v1_evidence).read_text(encoding="utf-8")
+        ), schema_file=args.result_schema), indent=2, allow_nan=False), encoding="utf-8")
     print(f"Wrote {out_path} (status={res['status']}, holdout_rms_px={res['holdout_validation']['rms_px']:.4f})")
     return 0 if res["status"] == "validated" else 2
 

@@ -68,10 +68,17 @@ TimedCallbackThread::~TimedCallbackThread() {
     ExitThread();
 }
 
+bool TimedCallbackThread::CreateThread() {
+    if (!m_thread_) {
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        stop_requested_ = false;
+    }
+    return GsThread::CreateThread();
+}
+
 void TimedCallbackThread::ExitThread() {
     {
         std::lock_guard<std::mutex> lock(state_mutex_);
-        repeat_timer_ = false;
         stop_requested_ = true;
     }
     wake_cv_.notify_all();

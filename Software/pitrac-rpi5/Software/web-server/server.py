@@ -1,16 +1,23 @@
 import asyncio
+import hmac
+import io
 import json
 import logging
 import os
+import secrets
 import shutil
 import sqlite3
 import subprocess
+import tempfile
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
+from urllib.parse import urlsplit
+
+from starlette.formparsers import MultiPartException, MultiPartParser
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import (
@@ -66,15 +73,80 @@ from sim_manager import SimManager, SimSettingsError, import_legacy_settings
 from strobe_calibration_manager import StrobeCalibrationManager
 from testing_tools_manager import TestingToolsManager
 from update_manager import UpdateManager
-from v2_board_manager import V2BoardManager
+from v2_board_manager import MAX_OTA_IMAGE_BYTES, V2BoardManager
 from v2_calibration_importer import (
     CalibrationValidationError,
     import_v2_intrinsics_through_config,
     import_v2_stereo_through_config,
+    is_v2_stereo_bound_to_active_mono,
 )
 from v2_camera_manager import V2CameraManager
 
 logger = logging.getLogger(__name__)
+
+MAX_TEST_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MiB hard upload cap
+MAX_TEST_IMAGE_DIM = 8192
+_IMAGE_FORMAT_EXT = {"PNG": ".png", "JPEG": ".jpg", "BMP": ".bmp", "WEBP": ".webp"}
+_STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
+_MULTIPART_UPLOAD_PATHS = frozenset({"/api/testing/upload-image", "/api/pico/flash"})
+_BINARY_UPLOAD_PATHS = frozenset({"/api/v2/board/ota/upload"})
+_DEFAULT_OPERATOR_TOKEN_FILE = "/etc/pitrac/operator.token"
+_DEFAULT_INTERNAL_TOKEN_FILE = "/etc/pitrac/internal.token"
+
+
+def _load_secret_value(env_var: str, file_env_var: str, default_path: str) -> str:
+    direct = os.environ.get(env_var, "").strip()
+    if direct:
+        return direct
+    token_file = Path(os.environ.get(file_env_var) or default_path)
+    try:
+        if token_file.is_file() and not token_file.is_symlink():
+            return token_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _is_loopback_client(host: Optional[str], *, allow_testclient: bool) -> bool:
+    if not host:
+        return bool(allow_testclient)
+    h = host.strip().lower()
+    if h in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"):
+        return True
+    if allow_testclient and h == "testclient":
+        return True
+    return False
+
+
+def _extract_bearer_or_header_token(request: Request) -> str:
+    hdr = request.headers.get("x-pitrac-token", "").strip()
+    if hdr:
+        return hdr
+    auth = request.headers.get("authorization", "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    return ""
+
+
+def _validate_and_identify_image(payload: bytes) -> str:
+    """Validate actual image bytes (never trusting Content-Type) and return canonical extension."""
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(payload)) as img:
+            fmt = (img.format or "").upper()
+            width, height = img.size
+            if fmt not in _IMAGE_FORMAT_EXT:
+                raise ValueError(f"Unsupported image format '{fmt or 'unknown'}'")
+            if width <= 0 or height <= 0 or width > MAX_TEST_IMAGE_DIM or height > MAX_TEST_IMAGE_DIM:
+                raise ValueError(f"Image dimensions {width}x{height} outside allowed bounds")
+            img.verify()
+        with Image.open(io.BytesIO(payload)) as img:
+            img.load()
+        return _IMAGE_FORMAT_EXT[fmt]
+    except ImportError as exc:
+        raise ValueError("Image decoder unavailable") from exc
+
 
 CHARUCO_SQUARES_X = 8
 CHARUCO_SQUARES_Y = 11
@@ -234,6 +306,29 @@ class PiTracServer:
         # M0/M1 INVARIANT (Rev 3.1 §2.1): Resolve and cross-check hardware profile BEFORE
         # initializing any hardware manager, process spawner, or SPI/GPIO routine.
         self.hardware_profile = resolve_runtime_hardware_profile(self.config_manager)
+        self.config_manager.set_provisioned_hardware_profile(self.hardware_profile)
+
+        # W2-2 Option A: Preserve Tailscale/LAN bind while enforcing Origin/Content-Type CSRF,
+        # configured operator token/PIN for mutating operator routes, and loopback/token isolation
+        # for /api/internal/*.
+        self._testing_mode = os.environ.get("TESTING", "").strip().lower() == "true"
+        self.operator_token = _load_secret_value(
+            "PITRAC_OPERATOR_TOKEN", "PITRAC_OPERATOR_TOKEN_FILE", _DEFAULT_OPERATOR_TOKEN_FILE
+        )
+        self.internal_token = _load_secret_value(
+            "PITRAC_INTERNAL_TOKEN", "PITRAC_INTERNAL_TOKEN_FILE", _DEFAULT_INTERNAL_TOKEN_FILE
+        )
+        self.require_operator_auth = bool(
+            self.operator_token
+            or os.environ.get("PITRAC_REQUIRE_OPERATOR_AUTH", "").strip() == "1"
+            or not self._testing_mode
+        )
+        self.allowed_origins = {
+            o.strip().lower()
+            for o in os.environ.get("PITRAC_ALLOWED_ORIGINS", "").split(",")
+            if o.strip()
+        }
+
         self.v2_board_manager = V2BoardManager() if self.hardware_profile.is_board_v4 else None
         self.v2_camera_manager = (
             V2CameraManager(images_dir=str(IMAGES_DIR)) if self.hardware_profile.is_board_v4 else None
@@ -281,7 +376,139 @@ class PiTracServer:
         self.app.mount("/static", StaticFiles(directory=str(self._BASE_DIR / "static")), name="static")
         self.app.mount("/images", StaticFiles(directory=str(IMAGES_DIR)), name="images")
 
+        self._setup_security_middleware()
         self._setup_routes()
+
+    def _is_origin_allowed(self, url_value: str, host_header: str, scheme: str) -> bool:
+        try:
+            parsed = urlsplit(url_value)
+        except ValueError:
+            return False
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return False
+        origin_norm = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+        if origin_norm in self.allowed_origins:
+            return True
+        if host_header and parsed.scheme == scheme and parsed.netloc.lower() == host_header.strip().lower():
+            return True
+        return False
+
+    def _setup_security_middleware(self) -> None:
+        @self.app.middleware("http")
+        async def security_guard(request: Request, call_next):
+            path = request.url.path
+            method = request.method.upper()
+
+            # 1) /api/internal/* -> loopback-only + optional internal token (no forwarded proxies)
+            if path.startswith("/api/internal/"):
+                client_host = request.client.host if request.client else None
+                if request.headers.get("x-forwarded-for") or request.headers.get("forwarded"):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"ok": False, "error": "INTERNAL_LOOPBACK_ONLY", "message": "Forwarded requests forbidden on internal endpoints"},
+                    )
+                if not _is_loopback_client(client_host, allow_testclient=self._testing_mode):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"ok": False, "error": "INTERNAL_LOOPBACK_ONLY", "message": "Internal endpoints require loopback access"},
+                    )
+                if self.internal_token:
+                    provided_int = request.headers.get("x-pitrac-internal-token", "").strip()
+                    if not provided_int or not hmac.compare_digest(provided_int.encode(), self.internal_token.encode()):
+                        return JSONResponse(
+                            status_code=403,
+                            content={"ok": False, "error": "INTERNAL_TOKEN_REQUIRED", "message": "Invalid or missing X-PiTrac-Internal-Token"},
+                        )
+                if method in _STATE_CHANGING_METHODS:
+                    origin = request.headers.get("origin")
+                    if (request.headers.get("sec-fetch-site") == "cross-site" or
+                        (origin and not self._is_origin_allowed(origin, request.headers.get("host", ""), request.url.scheme))):
+                        return JSONResponse(status_code=403, content={"error": "CSRF_BLOCKED"})
+                    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+                        return JSONResponse(status_code=415, content={"error": "UNSUPPORTED_MEDIA_TYPE"})
+                return await call_next(request)
+
+            # 2) State-changing operator API routes -> strict Origin/Referer + Content-Type CSRF + operator token
+            privileged_read = path in {"/api/strobe-calibration/diagnostics", "/api/strobe-calibration/dac-start",
+                                       "/api/pico/rms-stream", "/api/update/check", "/api/update/branches"}
+            if path.startswith("/api/") and (method in _STATE_CHANGING_METHODS or privileged_read):
+                sec_fetch = request.headers.get("sec-fetch-site", "").strip().lower()
+                if sec_fetch == "cross-site":
+                    return JSONResponse(
+                        status_code=403,
+                        content={"ok": False, "error": "CSRF_BLOCKED", "message": "Cross-site state-changing request rejected"},
+                    )
+
+                host_header = request.headers.get("host", "")
+                origin = request.headers.get("origin", "").strip()
+                referer = request.headers.get("referer", "").strip()
+                if origin:
+                    if not self._is_origin_allowed(origin, host_header, request.url.scheme):
+                        return JSONResponse(
+                            status_code=403,
+                            content={"ok": False, "error": "CSRF_ORIGIN_MISMATCH", "message": "Origin header does not match server host"},
+                        )
+                elif referer:
+                    if not self._is_origin_allowed(referer, host_header, request.url.scheme):
+                        return JSONResponse(
+                            status_code=403,
+                            content={"ok": False, "error": "CSRF_REFERER_MISMATCH", "message": "Referer header does not match server host"},
+                        )
+
+                raw_ct = request.headers.get("content-type", "")
+                media_type = raw_ct.split(";", 1)[0].strip().lower()
+                if path in _BINARY_UPLOAD_PATHS:
+                    if media_type != "application/octet-stream":
+                        return JSONResponse(
+                            status_code=415,
+                            content={"ok": False, "error": "UNSUPPORTED_MEDIA_TYPE", "message": "Expected Content-Type: application/octet-stream"},
+                        )
+                elif path in _MULTIPART_UPLOAD_PATHS:
+                    if media_type and media_type != "multipart/form-data":
+                        return JSONResponse(
+                            status_code=415,
+                            content={"ok": False, "error": "UNSUPPORTED_MEDIA_TYPE", "message": "Expected Content-Type: multipart/form-data"},
+                        )
+                else:
+                    # Reject simple form/text CSRF media types on JSON API routes
+                    if media_type and media_type != "application/json":
+                        return JSONResponse(
+                            status_code=415,
+                            content={"ok": False, "error": "UNSUPPORTED_MEDIA_TYPE", "message": "Expected Content-Type: application/json"},
+                        )
+
+                test_peer = self._testing_mode and _is_loopback_client(request.client.host if request.client else None, allow_testclient=True)
+                if self.require_operator_auth or not test_peer:
+                    if not self.operator_token:
+                        return JSONResponse(
+                            status_code=503,
+                            content={
+                                "ok": False,
+                                "error": "OPERATOR_AUTH_NOT_CONFIGURED",
+                                "message": (
+                                    "Operator token/PIN is not configured on this host. "
+                                    "Set PITRAC_OPERATOR_TOKEN or /etc/pitrac/operator.token."
+                                ),
+                            },
+                        )
+                    provided = _extract_bearer_or_header_token(request)
+                    if not provided or not hmac.compare_digest(provided.encode(), self.operator_token.encode()):
+                        return JSONResponse(
+                            status_code=401,
+                            content={
+                                "ok": False,
+                                "error": "OPERATOR_AUTH_REQUIRED",
+                                "message": "Valid operator token/PIN required in X-PiTrac-Token header.",
+                            },
+                        )
+
+                    if method in _STATE_CHANGING_METHODS:
+                        if not origin and not referer:
+                            return JSONResponse(status_code=403, content={"error": "CSRF_ORIGIN_REQUIRED"})
+                        if not media_type:
+                            return JSONResponse(status_code=415, content={"error": "UNSUPPORTED_MEDIA_TYPE"})
+
+            return await call_next(request)
 
     @asynccontextmanager
     async def _lifespan(self, app: FastAPI):
@@ -437,6 +664,8 @@ class PiTracServer:
             elif result_type_str == "Hit":
                 # Rev 3.1 §7 D1: Persist-first atomic admission keyed by UNIQUE(event_key)
                 # BEFORE scheduling any simulator dispatch, preserving MetricValidity!
+                if self.hardware_profile.is_board_v4 and not (isinstance(body.get("event_key"), str) and body["event_key"].strip()):
+                    raise HTTPException(status_code=422, detail="Board v4 hit requires a stable producer event_key")
                 admitted = await admit_and_dispatch_hit(
                     body=body,
                     result_type_str=result_type_str,
@@ -490,7 +719,20 @@ class PiTracServer:
             """Merged config consumed by pitrac_lm at startup (replaces the generated JSON file)."""
             return await asyncio.to_thread(self.config_manager.build_generated_config)
 
-        # Board v4 (PiTrac V2) RP2354B daemon, supervised cal, OTA, and validated calibration routes
+        # Operator auth status / verification helpers (never leak token value)
+        @self.app.get("/api/auth/status")
+        async def auth_status() -> Dict[str, Any]:
+            return {
+                "auth_required": self.require_operator_auth,
+                "configured": bool(self.operator_token),
+            }
+
+        @self.app.post("/api/auth/verify")
+        async def auth_verify() -> Dict[str, Any]:
+            # Middleware already validated X-PiTrac-Token when require_operator_auth is True
+            return {"ok": True, "auth_required": self.require_operator_auth}
+
+        # Board v4 (PiTrac V2) RP2354B daemon, typed diagnostics, OTA, and validated calibration routes
         @self.app.get("/api/v2/board/status")
         async def v2_board_status() -> Dict[str, Any]:
             if self.v2_board_manager is None:
@@ -507,17 +749,43 @@ class PiTracServer:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
             return await asyncio.to_thread(self.v2_board_manager.reconcile)
 
-        @self.app.post("/api/v2/board/supervised-cal")
-        async def v2_board_supervised_cal(request: Request) -> Dict[str, Any]:
+        @self.app.post("/api/v2/board/diagnostic")
+        async def v2_board_diagnostic(request: Request):
             if self.v2_board_manager is None:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
-            body = await request.json()
-            return await asyncio.to_thread(
-                self.v2_board_manager.run_supervised_cal_command,
-                str(body.get("command", "")),
-                intent=str(body.get("intent", "supervised_cal")),
-                gate_percent=body.get("gate_percent"),
-                measured_peak_amps=body.get("measured_peak_amps"),
+            body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            diagnostic = str(body.get("diagnostic", "")).strip()
+            res = await asyncio.to_thread(self.v2_board_manager.run_typed_diagnostic, diagnostic)
+            if not res.get("ok") and res.get("error") == "INVALID_DIAGNOSTIC":
+                return JSONResponse(status_code=400, content=res)
+            return res
+
+        @self.app.post("/api/v2/board/supervised-cal")
+        async def v2_board_supervised_cal(request: Request):
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            body = await request.json() if await request.body() else {}
+            if isinstance(body, dict) and "diagnostic" in body and "command" not in body:
+                res = await asyncio.to_thread(
+                    self.v2_board_manager.run_typed_diagnostic,
+                    str(body.get("diagnostic", "")).strip(),
+                )
+                if not res.get("ok") and res.get("error") == "INVALID_DIAGNOSTIC":
+                    return JSONResponse(status_code=400, content=res)
+                return res
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "ok": False,
+                    "error": "FREEFORM_CLI_REMOVED",
+                    "message": (
+                        "Free-form CLI pass-through has been removed for safety. "
+                        "Use /api/v2/board/diagnostic with an allowlisted diagnostic name, "
+                        "or a guarded workflow endpoint (/api/v2/board/strobe-cal, /api/v2/board/strobe-prof)."
+                    ),
+                },
             )
 
         @self.app.post("/api/v2/board/strobe-cal")
@@ -525,10 +793,12 @@ class PiTracServer:
             if self.v2_board_manager is None:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
             body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
             return await asyncio.to_thread(
                 self.v2_board_manager.run_guided_strobe_calibration,
-                confirm_live_cal=bool(body.get("confirm_live_cal", False)),
-                target_amps=float(body.get("target_amps", 9.0)),
+                confirm_live_cal=(body.get("confirm_live_cal") is True),
+                target_amps=body.get("target_amps", 9.0),
                 max_staircase_pct=int(body.get("max_staircase_pct", 36)),
             )
 
@@ -561,23 +831,60 @@ class PiTracServer:
             if self.v2_board_manager is None:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
             filename = request.headers.get("X-Firmware-Filename", "pitrac_upload.bin")
-            payload = await request.body()
-            return await asyncio.to_thread(
+            cl_hdr = request.headers.get("content-length")
+            if cl_hdr:
+                try:
+                    if int(cl_hdr) > MAX_OTA_IMAGE_BYTES:
+                        return JSONResponse(
+                            status_code=413,
+                            content={
+                                "ok": False,
+                                "error": "PAYLOAD_TOO_LARGE",
+                                "message": f"Firmware upload exceeds {MAX_OTA_IMAGE_BYTES} byte limit",
+                            },
+                        )
+                except ValueError:
+                    return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_CONTENT_LENGTH"})
+            buf = bytearray()
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                if len(buf) + len(chunk) > MAX_OTA_IMAGE_BYTES:
+                    return JSONResponse(
+                        status_code=413,
+                        content={
+                            "ok": False,
+                            "error": "PAYLOAD_TOO_LARGE",
+                            "message": f"Firmware upload exceeds {MAX_OTA_IMAGE_BYTES} byte limit",
+                        },
+                    )
+                buf.extend(chunk)
+            if not buf:
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "INVALID_SIZE", "message": "Empty firmware upload"},
+                )
+            res = await asyncio.to_thread(
                 self.v2_board_manager.save_uploaded_ota_image,
                 filename,
-                payload,
+                bytes(buf),
             )
+            if not res.get("ok"):
+                return JSONResponse(status_code=400, content=res)
+            return res
 
         @self.app.post("/api/v2/board/ota/preflight")
         async def v2_board_ota_preflight(request: Request) -> Dict[str, Any]:
             if self.v2_board_manager is None:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
             body = await request.json()
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
             return await asyncio.to_thread(
                 self.v2_board_manager.ota_preflight,
                 str(body.get("image_path", "")),
                 str(body.get("expected_sha256", "")),
-                allow_non_newer=bool(body.get("allow_non_newer", False)),
+                allow_non_newer=(body.get("allow_non_newer") is True),
             )
 
         @self.app.post("/api/v2/board/ota/apply")
@@ -585,11 +892,28 @@ class PiTracServer:
             if self.v2_board_manager is None:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
             body = await request.json()
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
             return await asyncio.to_thread(
                 self.v2_board_manager.ota_apply,
                 str(body.get("image_path", "")),
                 str(body.get("expected_sha256", "")),
-                allow_non_newer=bool(body.get("allow_non_newer", False)),
+                allow_non_newer=(body.get("allow_non_newer") is True),
+                require_preflight_approval=True,
+                confirm_ota_apply=(body.get("confirm_ota_apply") is True),
+                confirm_sha256=str(body.get("confirm_sha256", "")),
+            )
+
+        @self.app.post("/api/v2/board/ota/abort")
+        async def v2_board_ota_abort(request: Request) -> Dict[str, Any]:
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            return await asyncio.to_thread(
+                self.v2_board_manager.ota_abort,
+                confirm_abort=(body.get("confirm_abort") is True),
             )
 
         @self.app.post("/api/v2/board/ota/reconcile")
@@ -645,7 +969,7 @@ class PiTracServer:
                     "calibration": {
                         "cam0_validated": isinstance(c0, dict) and c0.get("status") == "validated",
                         "cam1_validated": isinstance(c1, dict) and c1.get("status") == "validated",
-                        "stereo_registered": isinstance(st, dict) and st.get("status") == "validated",
+                        "stereo_registered": is_v2_stereo_bound_to_active_mono(c0, c1, st),
                     },
                 },
             }
@@ -740,10 +1064,12 @@ class PiTracServer:
             if self.v2_camera_manager is None or self.v2_board_manager is None:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
             body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
             return await asyncio.to_thread(
                 self.v2_camera_manager.capture_guarded_flash_snapshot,
                 self.v2_board_manager,
-                confirm_live_flash=bool(body.get("confirm_live_flash", False)),
+                confirm_live_flash=(body.get("confirm_live_flash") is True),
                 target_amps=float(body.get("target_amps", 3.5)),
                 pulse_us=int(body.get("pulse_us", 50)),
                 exposure_us=int(body.get("exposure_us", 120000)),
@@ -787,11 +1113,15 @@ class PiTracServer:
             if self.v2_camera_manager is None:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
             body = await request.json() if await request.body() else {}
+            if (not isinstance(body, dict) or not isinstance(body.get("focus_mark", ""), str)
+                    or not isinstance(body.get("lens_id", "mira220-stock"), str)
+                    or not body.get("lens_id", "mira220-stock").strip()):
+                return JSONResponse(status_code=400, content={"error": "Invalid lens_id or focus_mark"})
             return await asyncio.to_thread(
                 self.v2_camera_manager.solve_and_import_raw12,
                 self.config_manager,
-                lens_id=str(body.get("lens_id", "mira220-stock")),
-                focus_mark=str(body.get("focus_mark", "")),
+                lens_id=body.get("lens_id", "mira220-stock"),
+                focus_mark=body.get("focus_mark", ""),
             )
 
         @self.app.post("/api/v2/calibration/raw12/solve-stereo")
@@ -1009,7 +1339,7 @@ class PiTracServer:
         @self.app.post("/api/pitrac/start")
         async def start_pitrac() -> Dict[str, Any]:
             """Start the PiTrac launch monitor process"""
-            safety = self.strobe_calibration_manager.is_strobe_safe()
+            safety = await asyncio.to_thread(self.strobe_calibration_manager.is_strobe_safe)
             if not safety["safe"]:
                 return {"status": "error", "message": safety["reason"]}
             if refusal := self._testing_tool_refusal():
@@ -1017,7 +1347,8 @@ class PiTracServer:
             # The LM drives the Pico over the same CDC port. Tear down the /pico mic
             # stream first (and wait for it) so a trailing EVENT RMS line can't poison
             # the LM's STATUS handshake into the silent legacy-strobe fallback.
-            await self.pico_manager.stop_rms_stream()
+            if not self.hardware_profile.is_board_v4:
+                await self.pico_manager.stop_rms_stream()
             result = await self.pitrac_manager.start()
             logger.info(f"PiTrac start request: {result}")
             return result
@@ -1034,13 +1365,14 @@ class PiTracServer:
         @self.app.post("/api/pitrac/restart")
         async def restart_pitrac() -> Dict[str, Any]:
             """Restart the PiTrac launch monitor process"""
-            safety = self.strobe_calibration_manager.is_strobe_safe()
+            safety = await asyncio.to_thread(self.strobe_calibration_manager.is_strobe_safe)
             if not safety["safe"]:
                 return {"status": "error", "message": safety["reason"]}
             if refusal := self._testing_tool_refusal():
                 return refusal
             # Same port handoff as start: release the mic stream before the LM reclaims it.
-            await self.pico_manager.stop_rms_stream()
+            if not self.hardware_profile.is_board_v4:
+                await self.pico_manager.stop_rms_stream()
             result = await self.pitrac_manager.restart()
             logger.info(f"PiTrac restart request: {result}")
             return result
@@ -1048,7 +1380,7 @@ class PiTracServer:
         @self.app.get("/api/pitrac/status")
         async def pitrac_status() -> Dict[str, Any]:
             """Get the status of the PiTrac launch monitor process"""
-            return self.pitrac_manager.get_status()
+            return await asyncio.to_thread(self.pitrac_manager.get_status)
 
         @self.app.get("/calibration", response_class=HTMLResponse)
         async def calibration_page(request: Request) -> Response:
@@ -1066,8 +1398,17 @@ class PiTracServer:
             return self.calibration_manager.get_calibration_data()
 
         @self.app.post("/api/calibration/ball-location/{camera}")
-        async def check_ball_location(camera: str) -> Dict[str, Any]:
+        async def check_ball_location(camera: str):
             """Check ball location for calibration setup"""
+            if self.hardware_profile.is_board_v4:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "error",
+                        "error": "BOARD_V4_UNSUPPORTED",
+                        "message": "Legacy ball-location tool is disabled on Board v4; use /board-v4 Mira220 preview instead.",
+                    },
+                )
             if camera not in ["camera1", "camera2"]:
                 return {"status": "error", "message": "Invalid camera"}
             if self.calibration_manager.loop is None:
@@ -1076,16 +1417,25 @@ class PiTracServer:
             return await self.calibration_manager.check_ball_location(camera)
 
         @self.app.post("/api/calibration/auto/{camera}")
-        async def run_auto_calibration(camera: str) -> Dict[str, Any]:
+        async def run_auto_calibration(camera: str):
             """Run automatic calibration for specified camera"""
+            if self.hardware_profile.is_board_v4:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "error",
+                        "error": "BOARD_V4_UNSUPPORTED",
+                        "message": "Legacy auto-calibration is disabled on Board v4; use /board-v4 RAW12 ChArUco workflow.",
+                    },
+                )
             if camera not in ["camera1", "camera2"]:
                 return {"status": "error", "message": "Invalid camera"}
-            safety = self.strobe_calibration_manager.is_strobe_safe()
+            safety = await asyncio.to_thread(self.strobe_calibration_manager.is_strobe_safe)
             if not safety["safe"]:
                 return {"status": "error", "message": safety["reason"]}
             if self.calibration_manager.loop is None:
                 return {"status": "error", "message": "Server still starting up, please retry in a moment"}
-            if self.pitrac_manager.is_running():
+            if await asyncio.to_thread(self.pitrac_manager.is_running):
                 return {"status": "error", "message": "Stop PiTrac before calibrating"}
             if reason := self._camera_busy(camera):
                 return {"status": "error", "message": reason}
@@ -1096,11 +1446,20 @@ class PiTracServer:
             return await self.calibration_manager.run_auto_calibration(camera)
 
         @self.app.post("/api/calibration/manual/{camera}")
-        async def run_manual_calibration(camera: str) -> Dict[str, Any]:
+        async def run_manual_calibration(camera: str):
             """Run manual calibration for specified camera"""
+            if self.hardware_profile.is_board_v4:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "error",
+                        "error": "BOARD_V4_UNSUPPORTED",
+                        "message": "Legacy manual calibration is disabled on Board v4; use /board-v4 RAW12 ChArUco workflow.",
+                    },
+                )
             if camera not in ["camera1", "camera2"]:
                 return {"status": "error", "message": "Invalid camera"}
-            safety = self.strobe_calibration_manager.is_strobe_safe()
+            safety = await asyncio.to_thread(self.strobe_calibration_manager.is_strobe_safe)
             if not safety["safe"]:
                 return {"status": "error", "message": safety["reason"]}
             if self.calibration_manager.loop is None:
@@ -1109,12 +1468,21 @@ class PiTracServer:
             return await self.calibration_manager.run_manual_calibration(camera)
 
         @self.app.post("/api/calibration/capture/{camera}")
-        async def capture_still(camera: str) -> Dict[str, Any]:
+        async def capture_still(camera: str):
             """Capture a still image for camera setup"""
+            if self.hardware_profile.is_board_v4:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "error",
+                        "error": "BOARD_V4_UNSUPPORTED",
+                        "message": "Legacy still capture is disabled on Board v4; use /api/v2/cameras/snapshot.",
+                    },
+                )
             if camera not in ["camera1", "camera2"]:
                 return {"status": "error", "message": "Invalid camera"}
             if camera == "camera2":
-                safety = self.strobe_calibration_manager.is_strobe_safe()
+                safety = await asyncio.to_thread(self.strobe_calibration_manager.is_strobe_safe)
                 if not safety["safe"]:
                     return {"status": "error", "message": safety["reason"]}
             if self.calibration_manager.loop is None:
@@ -1171,6 +1539,12 @@ class PiTracServer:
         @self.app.websocket("/ws/distortion-feed")
         async def distortion_camera_feed(websocket: WebSocket) -> None:
             await websocket.accept()
+            if self.hardware_profile.is_board_v4:
+                await websocket.send_json({
+                    "error": "Legacy distortion camera feed is disabled on Board v4; use /board-v4 RAW12 ChArUco workflow."
+                })
+                await websocket.close(code=1008)
+                return
             cap = None
             camera_index = None
             try:
@@ -1178,7 +1552,16 @@ class PiTracServer:
                 import numpy as np
                 from charuco_detector import CompatibleCharucoDetector
 
-                data = await websocket.receive_json()
+                data = await asyncio.wait_for(websocket.receive_json(), timeout=10)
+                test_peer = self._testing_mode and _is_loopback_client(websocket.client.host if websocket.client else None, allow_testclient=True)
+                if self.require_operator_auth or not test_peer:
+                    origin = websocket.headers.get("origin", "")
+                    scheme = "https" if websocket.url.scheme == "wss" else "http"
+                    provided = data.get("operator_token") if isinstance(data, dict) else None
+                    if (not self.operator_token or not isinstance(provided, str) or not hmac.compare_digest(provided.encode(), self.operator_token.encode())
+                        or not self._is_origin_allowed(origin, websocket.headers.get("host", ""), scheme)):
+                        await websocket.close(code=1008)
+                        return
                 camera = data.get("camera", "camera1")
                 camera_index = 0 if camera == "camera1" else 1
 
@@ -1296,6 +1679,12 @@ class PiTracServer:
         @self.app.websocket("/ws/undistort-preview")
         async def undistort_preview_feed(websocket: WebSocket) -> None:
             await websocket.accept()
+            if self.hardware_profile.is_board_v4:
+                await websocket.send_json({
+                    "error": "Legacy undistort preview feed is disabled on Board v4; use /board-v4 RAW12 ChArUco workflow."
+                })
+                await websocket.close(code=1008)
+                return
             cap = None
             camera_index = None
             listener = None
@@ -1303,7 +1692,16 @@ class PiTracServer:
                 import cv2
                 import numpy as np
 
-                data = await websocket.receive_json()
+                data = await asyncio.wait_for(websocket.receive_json(), timeout=10)
+                test_peer = self._testing_mode and _is_loopback_client(websocket.client.host if websocket.client else None, allow_testclient=True)
+                if self.require_operator_auth or not test_peer:
+                    origin = websocket.headers.get("origin", "")
+                    scheme = "https" if websocket.url.scheme == "wss" else "http"
+                    provided = data.get("operator_token") if isinstance(data, dict) else None
+                    if (not self.operator_token or not isinstance(provided, str) or not hmac.compare_digest(provided.encode(), self.operator_token.encode())
+                        or not self._is_origin_allowed(origin, websocket.headers.get("host", ""), scheme)):
+                        await websocket.close(code=1008)
+                        return
                 camera = data.get("camera", "camera1")
                 camera_index = 0 if camera == "camera1" else 1
 
@@ -1423,8 +1821,17 @@ class PiTracServer:
                     await self.calibration_manager.release_free_running(camera_index)
 
         @self.app.post("/api/calibration/distortion/{camera}")
-        async def run_distortion_calibration(camera: str, request: Request) -> Dict[str, Any]:
+        async def run_distortion_calibration(camera: str, request: Request):
             """Start automated lens distortion calibration using ChArUco board"""
+            if self.hardware_profile.is_board_v4:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "error",
+                        "error": "BOARD_V4_UNSUPPORTED",
+                        "message": "Legacy distortion calibration is disabled on Board v4; use /board-v4 RAW12 ChArUco workflow.",
+                    },
+                )
             if camera not in ["camera1", "camera2"]:
                 return {"status": "error", "message": "Invalid camera"}
             if self.calibration_manager.loop is None:
@@ -1517,10 +1924,10 @@ class PiTracServer:
             """Run a specific testing tool"""
             if tool_id not in self.testing_manager.tools:
                 return {"status": "error", "message": f"Unknown tool: {tool_id}"}
-            safety = self.strobe_calibration_manager.is_strobe_safe()
+            safety = await asyncio.to_thread(self.strobe_calibration_manager.is_strobe_safe)
             if not safety["safe"]:
                 return {"status": "error", "message": safety["reason"]}
-            if self.pitrac_manager.is_running():
+            if await asyncio.to_thread(self.pitrac_manager.is_running):
                 return {
                     "status": "error",
                     "message": "Cannot run testing tools while PiTrac is running. Stop PiTrac first.",
@@ -1548,26 +1955,68 @@ class PiTracServer:
             }
 
         @self.app.post("/api/testing/upload-image")
-        async def upload_test_image(file: UploadFile = File(...)) -> Dict[str, Any]:
-            """Upload a test image for pipeline testing"""
+        async def upload_test_image(request: Request):
+            """Upload a test image for pipeline testing (stream-capped, validated, server-side filename)."""
             try:
-                # Validate file type
-                if not file.content_type or not file.content_type.startswith("image/"):
-                    return {"status": "error", "message": "File must be an image"}
+                # Limit the entire multipart stream BEFORE Starlette spools any parts.
+                # MultiPartException also makes the parser close partially written files.
+                limit = MAX_TEST_IMAGE_BYTES + 65536
+                async def bounded_body():
+                    total = 0
+                    async for chunk in request.stream():
+                        total += len(chunk)
+                        if total > limit:
+                            raise MultiPartException("request too large")
+                        yield chunk
+                parser = MultiPartParser(request.headers, bounded_body(), max_files=1, max_fields=0)
+                try:
+                    form = await parser.parse()
+                except MultiPartException as exc:
+                    return JSONResponse(status_code=413 if exc.message == "request too large" else 400,
+                                        content={"status": "error", "message": exc.message})
+                try:
+                    file = form.get("file")
+                    if not getattr(file, "content_type", "") or not file.content_type.startswith("image/"):
+                        return JSONResponse(status_code=400, content={"status": "error", "message": "File must be an image"})
+                    buf = await file.read(MAX_TEST_IMAGE_BYTES + 1)
+                finally:
+                    await form.close()
+                if len(buf) > MAX_TEST_IMAGE_BYTES:
+                    return JSONResponse(status_code=413, content={"status": "error", "message": "Image exceeds upload limit"})
+                if not buf:
+                    return JSONResponse(status_code=400, content={"status": "error", "message": "Empty image upload"})
 
-                # Save to TestImages directory
+                payload = bytes(buf)
+                try:
+                    ext = await asyncio.to_thread(_validate_and_identify_image, payload)
+                except Exception as exc:
+                    return JSONResponse(
+                        status_code=400,
+                        content={"status": "error", "message": f"Invalid image content: {exc}"},
+                    )
+
+                # Always generate a server-side filename (eliminates path traversal via file.filename)
                 test_images_dir = Path.home() / "LM_Shares/TestImages"
                 test_images_dir.mkdir(parents=True, exist_ok=True)
+                filename = f"test_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{secrets.token_hex(6)}{ext}"
+                file_path = (test_images_dir / filename).resolve()
+                if not file_path.is_relative_to(test_images_dir.resolve()):
+                    return JSONResponse(status_code=400, content={"status": "error", "message": "Invalid destination path"})
 
-                # Use original filename or generate one
-                filename = file.filename or f"test_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png"
-                file_path = test_images_dir / filename
+                def _write_atomic() -> None:
+                    fd, tmp_name = tempfile.mkstemp(prefix=".upload_", suffix=ext, dir=str(test_images_dir))
+                    tmp_p = Path(tmp_name)
+                    try:
+                        with os.fdopen(fd, "wb") as f:
+                            f.write(payload)
+                            f.flush()
+                            os.fsync(f.fileno())
+                        os.replace(tmp_p, file_path)
+                    except BaseException:
+                        tmp_p.unlink(missing_ok=True)
+                        raise
 
-                # Save uploaded file
-                content = await file.read()
-                with open(file_path, "wb") as f:
-                    f.write(content)
-
+                await asyncio.to_thread(_write_atomic)
                 logger.info(f"Test image uploaded: {file_path}")
 
                 return {
@@ -1579,13 +2028,13 @@ class PiTracServer:
 
             except Exception as e:
                 logger.error(f"Error uploading test image: {e}")
-                return {"status": "error", "message": str(e)}
+                return JSONResponse(status_code=500, content={"status": "error", "message": str(e)})
 
         # Strobe safety check — used by frontend to gate strobe-triggering actions
         @self.app.get("/api/strobe-safety")
         async def strobe_safety() -> Dict[str, Any]:
             """Check if strobing is safe (V3 boards need DAC calibration first)"""
-            return self.strobe_calibration_manager.is_strobe_safe()
+            return await asyncio.to_thread(self.strobe_calibration_manager.is_strobe_safe)
 
         # Strobe calibration endpoints
         @self.app.get("/api/strobe-calibration/status")
@@ -1599,13 +2048,17 @@ class PiTracServer:
             return await self.strobe_calibration_manager.get_saved_settings()
 
         @self.app.post("/api/strobe-calibration/start")
-        async def start_strobe_calibration(request: Request) -> Dict[str, Any]:
+        async def start_strobe_calibration(request: Request):
             """Start strobe calibration as a background task"""
             if self.v2_board_manager is not None:
-                return {
-                    "status": "error",
-                    "message": "Board v4 (PiTrac V2) forbids legacy SPI1 strobe calibration; use /api/v2/board/supervised-cal instead",
-                }
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "status": "error",
+                        "error": "BOARD_V4_UNSUPPORTED",
+                        "message": "Board v4 (PiTrac V2) forbids legacy SPI1 strobe calibration; use /api/v2/board/strobe-cal instead",
+                    },
+                )
             body = await request.json()
             led_type = body.get("led_type", "v3")
             target_current = body.get("target_current")
@@ -1630,22 +2083,37 @@ class PiTracServer:
             return {"status": "ok"}
 
         @self.app.get("/api/strobe-calibration/diagnostics")
-        async def strobe_calibration_diagnostics() -> Dict[str, Any]:
+        async def strobe_calibration_diagnostics():
             """Read strobe hardware diagnostics"""
+            if self.hardware_profile.is_board_v4:
+                return JSONResponse(
+                    status_code=400,
+                    content={"status": "error", "error": "BOARD_V4_UNSUPPORTED", "message": "Legacy V3 strobe diagnostics disabled on Board v4"},
+                )
             return await self.strobe_calibration_manager.read_diagnostics()
 
         @self.app.post("/api/strobe-calibration/set-dac")
-        async def strobe_set_dac(request: Request) -> Dict[str, Any]:
+        async def strobe_set_dac(request: Request):
             """Manually set the DAC value"""
+            if self.hardware_profile.is_board_v4:
+                return JSONResponse(
+                    status_code=400,
+                    content={"status": "error", "error": "BOARD_V4_UNSUPPORTED", "message": "Legacy V3 DAC control disabled on Board v4"},
+                )
             body = await request.json()
             value = body.get("value")
-            if value is None or not isinstance(value, int):
+            if value is None or not isinstance(value, int) or isinstance(value, bool):
                 return {"status": "error", "message": "Integer 'value' is required"}
             return await self.strobe_calibration_manager.set_dac_manual(value)
 
         @self.app.get("/api/strobe-calibration/dac-start")
-        async def strobe_dac_start() -> Dict[str, Any]:
+        async def strobe_dac_start():
             """Get the safe DAC starting value"""
+            if self.hardware_profile.is_board_v4:
+                return JSONResponse(
+                    status_code=400,
+                    content={"status": "error", "error": "BOARD_V4_UNSUPPORTED", "message": "Legacy V3 DAC start disabled on Board v4"},
+                )
             return await self.strobe_calibration_manager.get_dac_start()
 
         @self.app.get("/api/cameras/detect")
@@ -1810,7 +2278,7 @@ class PiTracServer:
             """Get list of available services and their status"""
             services = []
 
-            pitrac_status = self.pitrac_manager.get_status()
+            pitrac_status = await asyncio.to_thread(self.pitrac_manager.get_status)
             services.append(
                 {
                     "id": "pitrac",
@@ -1882,12 +2350,26 @@ class PiTracServer:
 
         # ---------------------------------------------------------------- Pico
 
+        def _reject_pico_on_v4() -> Optional[JSONResponse]:
+            if self.hardware_profile.is_board_v4:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "ok": False,
+                        "error": "BOARD_V4_UNSUPPORTED",
+                        "message": "Legacy Pico endpoints are disabled on Board v4 (RP2354B); use /board-v4.",
+                    },
+                )
+            return None
+
         @self.app.get("/pico", response_class=HTMLResponse)
         async def pico_page(request: Request) -> Response:
             return self.templates.TemplateResponse(request, "pico.html")
 
         @self.app.get("/api/pico/status")
         async def get_pico_status() -> Response:
+            if rej := _reject_pico_on_v4():
+                return rej
             data = await self.pico_manager.status()
             if not data.get("present", False):
                 return JSONResponse(status_code=503, content=data)
@@ -1895,6 +2377,8 @@ class PiTracServer:
 
         @self.app.post("/api/pico/selftest")
         async def run_pico_selftest() -> Response:
+            if rej := _reject_pico_on_v4():
+                return rej
             data = await self.pico_manager.selftest()
             if not data.get("ok", False):
                 return JSONResponse(status_code=503, content=data)
@@ -1902,6 +2386,8 @@ class PiTracServer:
 
         @self.app.post("/api/pico/config")
         async def set_pico_config(request: Request) -> Response:
+            if rej := _reject_pico_on_v4():
+                return rej
             body = await request.json()
             applied: Dict[str, Any] = {}
             errors: Dict[str, str] = {}
@@ -1958,7 +2444,9 @@ class PiTracServer:
             return JSONResponse({"ok": True, "applied": applied})
 
         @self.app.get("/api/pico/rms-stream")
-        async def pico_rms_stream(hz: int = 20) -> StreamingResponse:
+        async def pico_rms_stream(hz: int = 20) -> Response:
+            if rej := _reject_pico_on_v4():
+                return rej
             stream = await self.pico_manager.start_rms_stream(hz)
 
             async def event_source():
@@ -1982,6 +2470,8 @@ class PiTracServer:
 
         @self.app.post("/api/pico/flash")
         async def pico_flash(uf2: UploadFile = File(...)) -> Response:
+            if rej := _reject_pico_on_v4():
+                return rej
             if not (uf2.filename or "").lower().endswith(".uf2"):
                 return JSONResponse(
                     status_code=400,
@@ -2051,7 +2541,9 @@ class PiTracServer:
             return StreamingResponse(progress_stream(), media_type="text/plain")
 
         @self.app.post("/api/pico/flash-bundled")
-        async def pico_flash_bundled(target: Optional[str] = None) -> StreamingResponse:
+        async def pico_flash_bundled(target: Optional[str] = None) -> Response:
+            if rej := _reject_pico_on_v4():
+                return rej
             fw_dir = (
                 self.config_manager.get_config("gs_config.pico.bundled_fw_dir")
                 or "/usr/share/pitrac/pico-firmware"
@@ -2244,10 +2736,15 @@ class PiTracServer:
         self.calibration_manager.loop = loop
         await self.calibration_manager._replay_pending_updates()
 
-        # Convert any crashed in-flight simulator deliveries to UNKNOWN (never auto-resend)
-        inflight = self.sim_delivery_ledger.mark_inflight_unknown_on_startup()
-        if inflight:
-            logger.warning(f"Marked {inflight} interrupted DISPATCHING simulator delivery row(s) as UNKNOWN")
+        # Convert any crashed in-flight DISPATCHING rows to UNKNOWN and stranded pre-crash
+        # PENDING rows to WITHHELD so stale shots never sit stuck or auto-fire after restart.
+        recovered = self.sim_delivery_ledger.recover_stranded_on_startup()
+        if recovered["dispatching_to_unknown"] or recovered["pending_to_withheld"]:
+            logger.warning(
+                "Recovered stranded simulator delivery rows on startup: "
+                f"DISPATCHING->UNKNOWN={recovered['dispatching_to_unknown']}, "
+                f"PENDING->WITHHELD={recovered['pending_to_withheld']}"
+            )
 
         # V3 boards: write calibrated DAC value to hardware before any strobe fires.
         # Board v4 skips legacy SPI1/GPIO10 completely.
@@ -2321,11 +2818,26 @@ class PiTracServer:
         session_id = self.session_repo.ensure_open(shot_data.timestamp, self.session_timeout_minutes)
         self.shot_repo.add(shot_id, session_id, shot_data, images)
 
-    async def _store_sim_result(self, sim_id: str, shot_id: int, data: Dict[str, Any]) -> None:
+    async def _store_sim_result(
+        self,
+        sim_id: str,
+        shot_id: int,
+        data: Dict[str, Any],
+        event_key: Optional[str] = None,
+    ) -> None:
         try:
-            await asyncio.to_thread(
-                self.shot_repo.add_sim_result, shot_id, sim_id, data, datetime.now().isoformat()
+            stored = await asyncio.to_thread(
+                self.shot_repo.add_sim_result,
+                shot_id,
+                sim_id,
+                data,
+                datetime.now().isoformat(),
+                event_key=event_key,
             )
+            if not stored:
+                logger.warning(
+                    f"Simulator {sim_id} result for shot {shot_id} (event={event_key}) did not match a surviving eligible shot, dropped"
+                )
         except sqlite3.IntegrityError:
             logger.warning(f"Simulator result for shot {shot_id} has no saved shot to attach to, dropped")
 

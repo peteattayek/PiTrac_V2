@@ -103,6 +103,12 @@
         {% block content %}{% endblock %}
     </div>
 
+    {% if not is_board_v4 %}
+    <form class="flex justify-end gap-2 p-2" onsubmit="event.preventDefault();setOperatorToken(this.elements.token.value);this.reset()">
+        <label>Operator token <input type="password" name="token" autocomplete="off" class="input input-sm"></label>
+        <button class="btn btn-sm">Set / clear for this tab</button>
+    </form>
+    {% endif %}
     <div id="toast-region" class="toast toast-bottom toast-end z-50" role="status" aria-live="polite"></div>
 
     <dialog id="confirm-dialog" class="modal" aria-labelledby="confirm-dialog-title">

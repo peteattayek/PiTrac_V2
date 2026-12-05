@@ -310,7 +310,38 @@ class TestBranchAndResult:
         configured._run_git = fake_git
         result = await configured.check_for_updates(branch="dev")
         assert result["status"] == "ok"
-        assert ("rev-list", "--count", "HEAD..origin/dev") in calls
+        assert ("rev-list", "--count", "HEAD..origin/dev", "--") in calls
+
+    @pytest.mark.asyncio
+    async def test_rejects_option_injection_and_unlisted_branches(self, configured, tmp_path):
+        # Option-like and malformed branch names rejected before touching git
+        for bad in ("--force", "-b", "foo..bar", "branch@{0}", "bad branch", "a//b"):
+            r1 = await configured.check_for_updates(branch=bad)
+            assert r1["status"] == "error"
+            r2 = await configured.start_update(branch=bad)
+            assert r2["status"] == "error"
+
+        # Non-allowlisted branch rejected during _run_update without invoking git checkout
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        script = repo / "build.sh"
+        script.write_text("#!/bin/sh\n")
+        configured._env["PITRAC_REPO_ROOT"] = str(repo)
+        configured._env["PITRAC_BUILD_SCRIPT"] = str(script)
+
+        git_calls = []
+
+        async def fake_git(*args, timeout=30):
+            git_calls.append(args)
+            if args[0] == "for-each-ref":
+                return type("R", (), {"returncode": 0, "stdout": "origin/main\norigin/dev\n", "stderr": ""})()
+            return type("R", (), {"returncode": 0, "stdout": "", "stderr": ""})()
+
+        configured._run_git = fake_git
+        await configured._run_update(force=False, branch="unlisted-branch")
+        assert configured._update_status == "failed"
+        assert "allowlist" in (configured._update_error or "")
+        assert not any(c[0] == "checkout" for c in git_calls)
 
     def test_status_reports_failed_last_update(self, isolated_paths):
         _, status_file = isolated_paths

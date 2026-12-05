@@ -39,6 +39,7 @@ enum class JoinOutcome {
     kBoardDisarmedWithoutFrames,
     kBoardFaultOrSessionReset,
     kRecoveryRequiredBlocked,
+    kIdleWaitSliceExpired,
 };
 
 struct JoinedShotBundle {
@@ -79,13 +80,15 @@ public:
     bool RecoverAfterAmbiguity(bool full_stream_reset, std::string& error_out);
 
     // Arm generation G (fails closed if recovery_required is latched or cameras not idle).
-    bool ArmNextGeneration(bool strobe_live, uint32_t& generation_out, std::string& error_out);
+    bool ArmNextGeneration(bool strobe_live, uint32_t& generation_out, std::string& error_out,
+                           std::optional<int64_t> ready_until_ms = std::nullopt);
 
     // Wait for and join one armed generation. Never publishes a hit on ambiguity.
     // On ANY non-clean outcome, latches recovery_required_ = true so the next
     // generation CANNOT arm until RecoverAfterAmbiguity() succeeds!
     JoinedShotBundle WaitAndJoinGeneration();
 
+    bool IsArmed() const { return armed_; }
     bool IsRecoveryRequired() const { return recovery_required_; }
     bool IsFullStreamResetRequired() const { return full_reset_required_; }
     uint32_t ActiveGeneration() const { return active_generation_; }
@@ -93,6 +96,7 @@ public:
 
 private:
     bool ValidateFrameForActiveGeneration(const RawFrame& f, uint32_t seq_base, std::string& reason_out) const;
+    bool MatchesPreArmBaseline(const BoardShotReport& rep) const;
     void LatchAmbiguity(bool full_reset);
 
     ICameraCaptureBackend& backend_;
@@ -106,11 +110,15 @@ private:
     bool full_reset_required_ = false;
 
     uint32_t active_generation_ = 0;
+    StrobeMode expected_strobe_mode_ = StrobeMode::kDry;
     uint32_t seq0_base_ = 0;
     uint32_t seq1_base_ = 0;
     int64_t arm_ack_monotonic_ns_ = 0;
     uint32_t last_transport_epoch_ = 0;
     bool has_transport_epoch_ = false;
+    std::optional<uint32_t> expected_ticket_session_;
+    std::optional<uint32_t> last_known_report_session_;
+    std::optional<BoardShotReport> pre_arm_report_;
 
     // Deduplication memory of already-seen (mcu_session, shot_seq) reports
     std::set<std::pair<uint32_t, uint32_t>> seen_reports_;

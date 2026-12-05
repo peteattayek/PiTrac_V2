@@ -563,9 +563,15 @@ namespace golf_sim {
 				}
 			}
 
-			// Active-high setting depends on the configured board version
+			// Active-high setting depends on the resolved legacy hardware profile board version
+			// (falling back to config only if active profile was not initialized).
 			int kConnectionBoardVersionIntValue = 3;
-			GolfSimConfiguration::SetConstant("gs_config.strobing.kConnectionBoardVersion", kConnectionBoardVersionIntValue);
+			const auto& active_hw = golf_sim::v4::GetActiveHardwareProfile();
+			if (active_hw.ok && active_hw.board_version >= 1 && active_hw.board_version <= 3) {
+				kConnectionBoardVersionIntValue = active_hw.board_version;
+			} else {
+				GolfSimConfiguration::SetConstant("gs_config.strobing.kConnectionBoardVersion", kConnectionBoardVersionIntValue);
+			}
 			GolfSimConfiguration::ConnectionBoardType kConnectionBoardVersion = (GolfSimConfiguration::ConnectionBoardType)kConnectionBoardVersionIntValue;
 
 			// Drives whether this class inverts the shutter signal; V1 board inverts.

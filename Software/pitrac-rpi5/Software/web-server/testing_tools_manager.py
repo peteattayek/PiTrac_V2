@@ -228,9 +228,15 @@ class TestingToolsManager:
 
             logger.info(f"Running tool {tool_id}: {' '.join(cmd)}")
 
-            process = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, env=env
-            )
+            spawn_kwargs: Dict[str, Any] = {
+                "stdout": asyncio.subprocess.PIPE,
+                "stderr": asyncio.subprocess.PIPE,
+                "env": env,
+            }
+            if os.name == "posix":
+                spawn_kwargs["start_new_session"] = True
+
+            process = await asyncio.create_subprocess_exec(*cmd, **spawn_kwargs)
 
             self.running_processes[tool_id] = process
 
@@ -243,8 +249,20 @@ class TestingToolsManager:
                 stdout, stderr = await asyncio.wait_for(asyncio.shield(communicate), timeout=tool_info["timeout"])
             except asyncio.TimeoutError:
                 timed_out = True
-                process.terminate()
-                stdout, stderr = await communicate
+                self._signal_process_group(process, kill=False)
+                try:
+                    stdout, stderr = await asyncio.wait_for(asyncio.shield(communicate), timeout=5.0)
+                except asyncio.TimeoutError:
+                    self._signal_process_group(process, kill=True)
+                    try:
+                        stdout, stderr = await asyncio.wait_for(communicate, timeout=5.0)
+                    except asyncio.TimeoutError:
+                        communicate.cancel()
+                        try:
+                            await communicate
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                        stdout, stderr = b"", b""
 
             output = stdout.decode() if stdout else ""
             error = stderr.decode() if stderr else ""
@@ -297,6 +315,28 @@ class TestingToolsManager:
             self.stopping.discard(tool_id)
             self.config_manager.transient_overrides = {}
 
+    @staticmethod
+    def _signal_process_group(process: Any, *, kill: bool) -> None:
+        """Signal the entire process group on POSIX when possible, falling back to process.terminate/kill."""
+        pid = getattr(process, "pid", None)
+        if os.name == "posix" and isinstance(pid, int) and pid > 0:
+            import signal as _sig
+
+            sig = _sig.SIGKILL if kill else _sig.SIGTERM
+            try:
+                # start_new_session=True makes pid the PGID, including after
+                # the leader exits while a descendant still holds the pipes.
+                os.killpg(pid, sig)
+                return
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        try:
+            res = process.kill() if kill else process.terminate()
+            if asyncio.iscoroutine(res):
+                res.close()
+        except ProcessLookupError:
+            pass
+
     async def stop_tool(self, tool_id: str) -> Dict[str, Any]:
         """Stop a running tool
 
@@ -315,13 +355,13 @@ class TestingToolsManager:
 
         try:
             self.stopping.add(tool_id)
-            process.terminate()
+            self._signal_process_group(process, kill=False)
 
             try:
                 await asyncio.wait_for(process.wait(), timeout=5.0)
             except asyncio.TimeoutError:
-                process.kill()
-                await process.wait()
+                self._signal_process_group(process, kill=True)
+                await asyncio.wait_for(process.wait(), timeout=5.0)
 
             # run_tool's finally releases the slot and the overrides once its cleanup is done
             return {"status": "success", "message": f"Tool {tool_id} stopped"}

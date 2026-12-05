@@ -286,7 +286,7 @@ class TestLogsAPI:
 
 
 def _write_run_log(path: Path, prefix: str, count: int) -> None:
-    path.write_text("".join(f"{prefix}-{i}\n" for i in range(count)))
+    path.write_text("".join(f"{prefix}-{i}\n" for i in range(count)), newline="\n")
 
 
 @pytest.fixture
@@ -413,7 +413,7 @@ class TestFollow:
 
     async def test_follow_yields_appended_lines(self, tmp_path):
         path = tmp_path / "follow.log"
-        path.write_text("first\n")
+        path.write_text("first\n", newline="\n")
 
         gen = log_files.follow(path, poll_interval=0.05)
         # Prime the generator so it records the starting size before we append.
@@ -421,7 +421,7 @@ class TestFollow:
         await asyncio.sleep(0.1)
         assert not first.done()
 
-        with open(path, "a") as f:
+        with open(path, "a", newline="\n") as f:
             f.write("second\n")
         line = await asyncio.wait_for(first, timeout=2.0)
         assert line == "second"
@@ -430,19 +430,19 @@ class TestFollow:
 
     async def test_follow_holds_back_partial_line(self, tmp_path):
         path = tmp_path / "follow.log"
-        path.write_text("first\n")
+        path.write_text("first\n", newline="\n")
 
         gen = log_files.follow(path, poll_interval=0.05)
         pending = asyncio.ensure_future(gen.__anext__())
         await asyncio.sleep(0.1)
 
         # write a line in two chunks; the fragment must not be yielded on its own
-        with open(path, "a") as f:
+        with open(path, "a", newline="\n") as f:
             f.write("half ")
         await asyncio.sleep(0.1)
         assert not pending.done()
 
-        with open(path, "a") as f:
+        with open(path, "a", newline="\n") as f:
             f.write("line\n")
         line = await asyncio.wait_for(pending, timeout=2.0)
         assert line == "half line"
@@ -451,7 +451,7 @@ class TestFollow:
 
     async def test_follow_resets_on_truncate(self, tmp_path):
         path = tmp_path / "follow.log"
-        path.write_text("line-a\nline-b\n")
+        path.write_text("line-a\nline-b\n", newline="\n")
 
         gen = log_files.follow(path, poll_interval=0.05)
         pending = asyncio.ensure_future(gen.__anext__())
@@ -460,7 +460,7 @@ class TestFollow:
 
         # Truncate to zero (the marathon-run cap backstop), then write fresh content.
         os.truncate(path, 0)
-        with open(path, "a") as f:
+        with open(path, "a", newline="\n") as f:
             f.write("after-reset\n")
 
         line = await asyncio.wait_for(pending, timeout=2.0)

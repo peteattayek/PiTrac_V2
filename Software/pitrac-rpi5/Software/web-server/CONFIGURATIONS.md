@@ -117,6 +117,11 @@ Written by `packaging/build.sh dev --profile=board_v4` (override path with
   `pitrac-boardd` **fail closed** if the file is missing or malformed on a v4
   install rather than falling back to legacy GPIO25/SPI1.
 
+### Web Server Auth & Security Environment Variables (Tailscale / LAN Bind)
+- `PITRAC_OPERATOR_TOKEN` / `PITRAC_OPERATOR_TOKEN_FILE` (default `/etc/pitrac/operator.token`) — Shared operator token/PIN required in `X-PiTrac-Token` (or `Authorization: Bearer`) for all state-changing operator API routes (`POST`/`PUT`/`DELETE`/`PATCH` under `/api/*`). Fails closed (`503` unconfigured / `401` unauthorized) when `TESTING != true`.
+- `PITRAC_INTERNAL_TOKEN` / `PITRAC_INTERNAL_TOKEN_FILE` (default `/etc/pitrac/internal.token`) — Optional additional token required in `X-PiTrac-Internal-Token` on loopback-only `/api/internal/*` routes.
+- `PITRAC_ALLOWED_ORIGINS` — Optional comma-separated list of extra allowed browser `Origin` values (in addition to same-host `Origin` matching `Host`).
+
 ### Board v4 Keys in `configurations.json` & `ConfigurationManager`
 
 | Key | Value / Structure | Notes |
@@ -126,6 +131,8 @@ Written by `packaging/build.sh dev --profile=board_v4` (override path with
 | `gs_config.board_v4.calibration.cam0.intrinsics` | Validated `1600×1400` intrinsics object (`camera_matrix`, `dist_coeffs`, `holdout_rms_px <= 0.50`, `physical_witness`, `source_sha256`, `imported_at`) | Written only through `v2_calibration_importer.py` (`POST /api/v2/calibration/raw12/solve` or `/api/v2/calibration/import/cam0`); unmeasured or fitted-only records are rejected |
 | `gs_config.board_v4.calibration.cam1.intrinsics` | Same validated structure for `CAM1` | Independent per-physical-camera calibration record |
 | `gs_config.board_v4.calibration.{cam0,cam1}.intrinsics_previous` | Prior active intrinsics snapshot | Automatically preserved before replacing active intrinsics to support instant rollback |
+
+Board v4 uses zero-skew intrinsics (`fx`, `fy`, `cx`, `cy`) and four or five Brown-Conrady coefficients. Direct and bulk imports reject conflicting or failed holdout evidence. After an upgrade, the effective configuration marks unsupported stored intrinsics and their dependent stereo calibration `invalidated`; the original records remain available in a configuration export. Re-import valid mono intrinsics and solve or import stereo bound to the active revisions.
 
 ## Notes
 

@@ -49,6 +49,49 @@ Mat3d SpinSurfaceToOpticalBasis() {
     }};
 }
 
+Mat3d SpinEulerDegToMatrix(const Vec3d& euler_deg) {
+    constexpr double kDegToRad = kPi / 180.0;
+    const double x = -euler_deg[0] * kDegToRad;
+    const double y = euler_deg[1] * kDegToRad;
+    const double z = euler_deg[2] * kDegToRad;
+    const Mat3d rx = {{
+        {1.0, 0.0, 0.0},
+        {0.0, std::cos(x), -std::sin(x)},
+        {0.0, std::sin(x), std::cos(x)},
+    }};
+    const Mat3d ry = {{
+        {std::cos(y), 0.0, std::sin(y)},
+        {0.0, 1.0, 0.0},
+        {-std::sin(y), 0.0, std::cos(y)},
+    }};
+    const Mat3d rz = {{
+        {std::cos(z), -std::sin(z), 0.0},
+        {std::sin(z), std::cos(z), 0.0},
+        {0.0, 0.0, 1.0},
+    }};
+    return MatMul(MatMul(rz, ry), rx);
+}
+
+Mat3d ComposeSpinAtMidpoint(const Mat3d& refined, const Vec3d& view1_deg, const Vec3d& view2_deg) {
+    return MatMul(MatMul(SpinEulerDegToMatrix(view2_deg), refined), MatTranspose(SpinEulerDegToMatrix(view1_deg)));
+}
+
+Vec3d SpinMatrixToEulerDeg(const Mat3d& R) {
+    const double sy = std::clamp(-R[2][0], -1.0, 1.0);
+    const double y_rad = std::asin(sy);
+    double x_neg_rad = 0.0;
+    double z_rad = 0.0;
+    if (std::abs(std::cos(y_rad)) > 1e-6) {
+        x_neg_rad = std::atan2(R[2][1], R[2][2]);
+        z_rad = std::atan2(R[1][0], R[0][0]);
+    } else {
+        x_neg_rad = 0.0;
+        z_rad = std::atan2(-R[0][1], R[1][1]);
+    }
+    constexpr double kRadToDeg = 180.0 / kPi;
+    return {-x_neg_rad * kRadToDeg, y_rad * kRadToDeg, z_rad * kRadToDeg};
+}
+
 std::pair<Vec3d, Vec3d> ComputeContinuousMidpointViewOffsetsDeg(
     const Vec3d& ball_pos_cam_1_m,
     const Vec3d& ball_pos_cam_2_m) {
@@ -56,20 +99,26 @@ std::pair<Vec3d, Vec3d> ComputeContinuousMidpointViewOffsetsDeg(
     const Vec3d u1 = VecNormalize(ball_pos_cam_1_m);
     const Vec3d u2 = VecNormalize(ball_pos_cam_2_m);
     const Vec3d u_mid = VecNormalize({u1[0] + u2[0], u1[1] + u2[1], u1[2] + u2[2]});
-    const Mat3d R_mid_opt = BuildOpticalMidpointBasis(u_mid);
-    const Mat3d R_mid_opt_T = MatTranspose(R_mid_opt);
+    const Mat3d R_opt_from_spin = SpinSurfaceToOpticalBasis();
 
-    auto offsets_for = [&](const Vec3d& u_cam) -> Vec3d {
-        // Express ray u_cam in midpoint optical frame:
-        // horizontal angle about optical Y -> spin_surface x-axis (rows),
-        // vertical angle about optical X -> spin_surface y-axis (cols).
-        const Vec3d v = MatMulVec(R_mid_opt_T, u_cam);
-        const double az_deg = std::atan2(v[0], v[2]) * (180.0 / kPi);
-        const double el_deg = std::atan2(v[1], std::hypot(v[0], v[2])) * (180.0 / kPi);
-        return {az_deg, -el_deg, 0.0};
-    };
+    // Local-to-midpoint spin_surface basis transforms:
+    //   R_cam_from_M  = B_opt(u_mid) * R_opt_from_spin
+    //   R_cam_from_Si = B_opt(u_i)   * R_opt_from_spin
+    //   view_i = R_M_from_Si = R_cam_from_M^T * R_cam_from_Si
+    // so that SpinPredictor::PredictContinuous's composition:
+    //   R_mid = view2 * R_refined * view1^T
+    //         = (R_cam_from_M^T * R_cam_from_S2) * (R_cam_from_S2^T * R_phys_cam * R_cam_from_S1)
+    //           * (R_cam_from_S1^T * R_cam_from_M)
+    //         = R_cam_from_M^T * R_phys_cam * R_cam_from_M
+    // holds identically (0 RPM for any translating non-spinning sphere).
+    const Mat3d R_cam_from_M = MatMul(BuildOpticalMidpointBasis(u_mid), R_opt_from_spin);
+    const Mat3d R_M_from_cam = MatTranspose(R_cam_from_M);
+    const Mat3d R_cam_from_S1 = MatMul(BuildOpticalMidpointBasis(u1), R_opt_from_spin);
+    const Mat3d R_cam_from_S2 = MatMul(BuildOpticalMidpointBasis(u2), R_opt_from_spin);
 
-    return {offsets_for(u1), offsets_for(u2)};
+    const Mat3d R_M_from_S1 = MatMul(R_M_from_cam, R_cam_from_S1);
+    const Mat3d R_M_from_S2 = MatMul(R_M_from_cam, R_cam_from_S2);
+    return {SpinMatrixToEulerDeg(R_M_from_S1), SpinMatrixToEulerDeg(R_M_from_S2)};
 }
 
 Mat3d BuildCameraFromMidSpinBasis(const Vec3d& ball_pos_cam_1_m, const Vec3d& ball_pos_cam_2_m) {
@@ -158,21 +207,25 @@ SpinEstimateResult EstimateSameCameraSpin(
         return out;
     }
 
-    // 2. Quality gates
+    // 2. Quality gates (strictly fail-closed on NaN/Inf or unknown measurements)
     if (input.quality.clipped) {
         out.reason = "Ball crop clipped at image boundary";
         return out;
     }
-    if (input.quality.match_score < gates.min_match_score) {
+    if (!std::isfinite(input.quality.match_score) || input.quality.match_score < gates.min_match_score) {
         out.reason = "Spin match_score below quality threshold";
         return out;
     }
-    if (input.quality.texture_score < gates.min_texture_score) {
+    if (!std::isfinite(input.quality.texture_score) || input.quality.texture_score < gates.min_texture_score) {
         out.reason = "Ball texture score below quality threshold";
         return out;
     }
-    if (input.quality.overlap_fraction > gates.max_overlap_fraction) {
+    if (!std::isfinite(input.quality.overlap_fraction) || input.quality.overlap_fraction > gates.max_overlap_fraction) {
         out.reason = "Overlapping multi-exposure ball images exceed overlap gate";
+        return out;
+    }
+    if (!std::isfinite(input.quality.blur_px) || input.quality.blur_px < 0.0) {
+        out.reason = "Motion blur unknown/unmeasurable (fail-closed spin gate)";
         return out;
     }
     if (input.quality.blur_px > gates.max_blur_px) {

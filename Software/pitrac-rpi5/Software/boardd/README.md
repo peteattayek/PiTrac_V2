@@ -43,10 +43,10 @@ never from self-reported client payloads ([`pitrac_boardd/leases.py`](pitrac_boa
 When `SUPERVISED_CAL` or `OTA_UPDATE` preempts an active `SHOT_SESSION`:
 1. Block new arm requests on `SHOT_SESSION`.
 2. Explicitly disarm the RP2354B and **verify** fault-free disarmed/idle state.
-3. For `OTA_UPDATE` (or when `require_camera_release=true`), stop `pitrac-lm` / confirm camera release.
+3. For `OTA_UPDATE` (or when `require_camera_release=true`), stop `pitrac-lm` / confirm camera release. The handover stays reserved while the retiring LM completes its cleanup RPCs; failure to verify disarm still latches reconciliation.
 4. Grant the exclusive lease.
 
-If MCU disarm verification fails, the lease owner disconnects while armed, UART drops while armed, or a board fault latches while armed, `pitrac-boardd` latches **`RECONCILE_REQUIRED`** — blocking all arming and exclusive lease handovers until an explicit `reconcile` RPC cancels pending tickets and verifies MCU idle.
+If MCU disarm verification fails, the lease owner disconnects while armed, UART drops while armed, or a board fault latches while armed, `pitrac-boardd` latches **`RECONCILE_REQUIRED`** — blocking all arming and exclusive lease handovers until an explicit `reconcile` RPC cancels pending tickets and verifies MCU idle. A durable obligation survives a daemon restart. A per-shot disarm parks the sequencer; it is not proof that manual live mode is OFF. After a live shot, lease teardown or recovery must also verify manual OFF. Recovery parks a dry beam that boardd may have enabled before the restart (including older markers with unknown ownership).
 
 ---
 
@@ -89,8 +89,8 @@ Requests are newline-delimited JSON `{"op": "<name>", "params": {...}}`; replies
 
 ## 5. Tests
 
-Run the standalone fake-board, lease, soft-fault reconcile, crash-journal, and OTA suite (`9` unit tests, Linux or Windows):
+Run the standalone fake-board, lease, soft-fault reconcile, crash-journal, and OTA suite (Linux or Windows):
 
 ```bash
-python3 -m unittest Software/pitrac-rpi5/Software/boardd/tests/test_pitrac_boardd.py
+python3 -m pytest Software/pitrac-rpi5/Software/boardd/tests/test_pitrac_boardd.py
 ```

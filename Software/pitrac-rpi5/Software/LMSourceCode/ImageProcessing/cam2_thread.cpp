@@ -81,9 +81,19 @@ bool Camera2Thread::init_pipeline() {
     }
 
     // Open and configure once — this is the expensive part (~500-1200ms)
-    app_->OpenCamera();
-    uint flags = RPiCamApp::FLAG_STILL_RGB;
-    app_->ConfigureViewfinder(flags);
+    try {
+        app_->OpenCamera();
+        uint flags = RPiCamApp::FLAG_STILL_RGB;
+        app_->ConfigureViewfinder(flags);
+    } catch (const std::exception& e) {
+        GS_LOG_MSG(error, "Camera2 pipeline init exception: " + std::string(e.what()));
+        teardown_pipeline();
+        return false;
+    } catch (...) {
+        GS_LOG_MSG(error, "Camera2 pipeline init unknown exception");
+        teardown_pipeline();
+        return false;
+    }
 
     pipeline_ready_ = true;
     GS_LOG_MSG(info, "Camera2 pipeline ready (OpenCamera + Configure done)");
@@ -101,6 +111,10 @@ void Camera2Thread::teardown_pipeline() {
 }
 
 void Camera2Thread::start() {
+    if (thread_.joinable()) return;
+    armed_ = false;
+    pipeline_failed_ = false;
+    pipeline_ready_ = false;
     running_ = true;
     thread_ = std::thread(&Camera2Thread::run, this);
 }
@@ -138,10 +152,7 @@ void Camera2Thread::stop() {
     // StopCamera cancels in-flight requests but also clears the message
     // queue, so any Timeout it produces may be wiped before Wait() sees it.
     // PostQuit guarantees Wait() unblocks with a Quit message.
-    if (app_) {
-        app_->StopCamera();
-        app_->PostQuit();
-    }
+    cancel_capture();
 
     if (thread_.joinable()) {
         thread_.join();
@@ -153,8 +164,13 @@ void Camera2Thread::cancel_capture() {
     // tearing down the thread or the sim -- StopCamera + PostQuit makes
     // cam2_run_event_loop return false, and the run loop then waits to be
     // armed again for the next shot.
+    std::lock_guard<std::mutex> life(pipeline_lifetime_mutex_);
     if (app_) {
-        app_->StopCamera();
+        try {
+            app_->StopCamera();
+        } catch (const std::exception& e) {
+            GS_LOG_MSG(error, "Camera2 stop failed: " + std::string(e.what()));
+        }
         app_->PostQuit();
     }
 }
@@ -171,50 +187,75 @@ void Camera2Thread::arm() {
 void Camera2Thread::run() {
     GS_LOG_MSG(info, "Camera2 thread started");
 
-    if (!init_pipeline()) {
-        GS_LOG_MSG(error, "Camera2 pipeline init failed, thread exiting");
-        pipeline_failed_ = true;
-        return;
-    }
-
-    while (running_ && GolfSimGlobals::golf_sim_running_) {
+    try {
         {
-            std::unique_lock<std::mutex> lock(mutex_);
-            cv_.wait(lock, [this] { return armed_; });
-            armed_ = false;
+            std::lock_guard<std::mutex> life(pipeline_lifetime_mutex_);
+            if (!running_ || !GolfSimGlobals::golf_sim_running_) return;
+            if (!init_pipeline()) {
+                GS_LOG_MSG(error, "Camera2 pipeline init failed, thread exiting");
+                pipeline_failed_ = true;
+                return;
+            }
         }
 
-        if (!running_ || !GolfSimGlobals::golf_sim_running_) break;
+        while (running_ && GolfSimGlobals::golf_sim_running_) {
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                cv_.wait(lock, [this] { return armed_; });
+                armed_ = false;
+            }
 
-        if (!pipeline_ready_) {
-            GS_LOG_MSG(error, "Camera2 pipeline not ready");
-            continue;
+            if (!running_ || !GolfSimGlobals::golf_sim_running_) break;
+
+            if (!pipeline_ready_) {
+                GS_LOG_MSG(error, "Camera2 pipeline not ready");
+                continue;
+            }
+
+            // Update gain/contrast if club type changed (takes effect on next StartCamera)
+            StillOptions* options = app_->GetOptions();
+            if (GolfSimClubs::GetCurrentClubType() == GolfSimClubs::kPutter) {
+                options->Set().gain = LibCameraInterface::kCamera2PuttingGain;
+                options->Set().contrast = LibCameraInterface::kCamera2PuttingContrast;
+            } else {
+                options->Set().gain = LibCameraInterface::kCamera2Gain;
+                options->Set().contrast = LibCameraInterface::kCamera2Contrast;
+            }
+
+            GS_LOG_MSG(info, "Camera2 starting capture (StartCamera only — pipeline pre-opened)");
+
+            try {
+                cv::Mat raw_image;
+                if (cam2_run_event_loop(*app_, raw_image)) {
+                    cv::Mat undistorted = LibCameraInterface::undistort_camera_image(raw_image, *camera_);
+                    GS_LOG_MSG(info, "Camera2 captured, queuing image for FSM");
+                    GolfSimEventElement event{new GolfSimEvent::Camera2ImageReceived{undistorted}};
+                    GolfSimEventQueue::QueueEvent(event);
+                } else {
+                    GS_LOG_MSG(error, "Camera2 capture failed");
+                }
+            } catch (const std::exception& e) {
+                GS_LOG_MSG(error, "Camera2 capture iteration exception: " + std::string(e.what()));
+            } catch (...) {
+                GS_LOG_MSG(error, "Camera2 capture iteration unknown exception");
+            }
         }
-
-        // Update gain/contrast if club type changed (takes effect on next StartCamera)
-        StillOptions* options = app_->GetOptions();
-        if (GolfSimClubs::GetCurrentClubType() == GolfSimClubs::kPutter) {
-            options->Set().gain = LibCameraInterface::kCamera2PuttingGain;
-            options->Set().contrast = LibCameraInterface::kCamera2PuttingContrast;
-        } else {
-            options->Set().gain = LibCameraInterface::kCamera2Gain;
-            options->Set().contrast = LibCameraInterface::kCamera2Contrast;
-        }
-
-        GS_LOG_MSG(info, "Camera2 starting capture (StartCamera only — pipeline pre-opened)");
-
-        cv::Mat raw_image;
-        if (cam2_run_event_loop(*app_, raw_image)) {
-            cv::Mat undistorted = LibCameraInterface::undistort_camera_image(raw_image, *camera_);
-            GS_LOG_MSG(info, "Camera2 captured, queuing image for FSM");
-            GolfSimEventElement event{new GolfSimEvent::Camera2ImageReceived{undistorted}};
-            GolfSimEventQueue::QueueEvent(event);
-        } else {
-            GS_LOG_MSG(error, "Camera2 capture failed");
-        }
+    } catch (const std::exception& e) {
+        GS_LOG_MSG(error, "Camera2 thread fatal exception: " + std::string(e.what()));
+        pipeline_failed_ = true;
+    } catch (...) {
+        GS_LOG_MSG(error, "Camera2 thread unknown fatal exception");
+        pipeline_failed_ = true;
     }
 
-    teardown_pipeline();
+    try {
+        std::lock_guard<std::mutex> life(pipeline_lifetime_mutex_);
+        teardown_pipeline();
+    } catch (const std::exception& e) {
+        GS_LOG_MSG(error, "Camera2 teardown exception: " + std::string(e.what()));
+    } catch (...) {
+        GS_LOG_MSG(error, "Camera2 teardown unknown exception");
+    }
     GS_LOG_MSG(info, "Camera2 thread exiting");
 }
 

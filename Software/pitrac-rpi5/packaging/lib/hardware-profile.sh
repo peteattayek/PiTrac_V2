@@ -317,6 +317,7 @@ ${block_end}"
 # Create least-privilege Board v4 Linux service identities (Rev 3.1 §3).
 provision_board_v4_identities() {
     getent group pitrac-board-ipc >/dev/null 2>&1 || groupadd --system pitrac-board-ipc
+    getent group pitrac-cam-lock >/dev/null 2>&1  || groupadd --system pitrac-cam-lock
     getent group pitrac-board >/dev/null 2>&1     || groupadd --system pitrac-board
     getent group pitrac-cam >/dev/null 2>&1       || groupadd --system pitrac-cam
     getent group pitrac-web >/dev/null 2>&1       || groupadd --system pitrac-web
@@ -326,12 +327,17 @@ provision_board_v4_identities() {
     id -u pitrac-web >/dev/null 2>&1   || useradd --system --no-create-home --shell /usr/sbin/nologin --gid pitrac-web pitrac-web
 
     # Exact group assignments (NO cross-privilege bleed, NO spi, NO sudo):
-    usermod -G dialout,gpio,pitrac-board-ipc pitrac-board 2>/dev/null || true
-    usermod -G video,i2c,pitrac-board-ipc,pitrac-web pitrac-cam 2>/dev/null || true
-    usermod -G pitrac-board-ipc pitrac-web 2>/dev/null || true
+    # pitrac-cam-lock grants pitrac-board ONLY read/traverse access to /run/pitrac-camera
+    # for read-only flock camera-release verification during OTA handoff.
+    usermod -G dialout,gpio,pitrac-board-ipc,pitrac-cam-lock pitrac-board
+    usermod -G video,i2c,pitrac-board-ipc,pitrac-web,pitrac-cam-lock pitrac-cam
+    usermod -G pitrac-board-ipc pitrac-web
 
     install -d -m 0750 -o pitrac-board -g pitrac-board-ipc /run/pitrac-boardd /var/lib/pitrac-boardd
-    install -d -m 0750 -o pitrac-cam   -g pitrac-cam       /run/pitrac-camera
+    install -d -m 2750 -o pitrac-cam   -g pitrac-cam-lock  /run/pitrac-camera
+    chown pitrac-cam:pitrac-cam-lock /run/pitrac-camera
+    chmod 2750 /run/pitrac-camera
+    # tmpfiles creates/normalizes the lock inode; never replace an active flock.
     install -d -m 0750 -o pitrac-cam   -g pitrac-web       /run/pitrac-camd
     install -d -m 0755 -o pitrac-web   -g pitrac-web       /var/lib/pitrac /var/log/pitrac
     install -d -m 0750 -o pitrac-cam   -g pitrac-cam       /var/log/pitrac/lm

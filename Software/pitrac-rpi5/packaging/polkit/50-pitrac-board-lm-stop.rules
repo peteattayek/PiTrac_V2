@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 PiTrac contributors
+// Narrow polkit authorization for Board v4 OTA camera handoff: allows
+// pitrac-board ONLY to stop pitrac-lm.service (never start or restart,
+// no other units, no reboot, no sudo).
+polkit.addRule(function(action, subject) {
+    if (action.id === "org.freedesktop.systemd1.manage-units" &&
+        subject.user === "pitrac-board" &&
+        action.lookup("unit") === "pitrac-lm.service" &&
+        action.lookup("verb") === "stop") {
+        return polkit.Result.YES;
+    }
+});

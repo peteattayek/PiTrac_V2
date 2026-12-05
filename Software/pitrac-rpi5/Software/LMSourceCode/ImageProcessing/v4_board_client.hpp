@@ -88,6 +88,8 @@ struct BoardShotReport {
 
     // Monotonic arrival timestamp when daemon/LM observed report
     int64_t observed_monotonic_ns = 0;
+    // Optional MCU millisecond timestamp from LINK_SHOT_REPORT (helps identify unchanged retained reports)
+    std::optional<uint32_t> mcu_timestamp_ms;
     std::vector<ScheduledPulse> scheduled_pulses;
 
     bool IsLiveEligibleByReport() const {
@@ -145,11 +147,37 @@ public:
     virtual bool PollFreshStatus(BoardStatusSnapshot& status_out) = 0;
     // Fetch any retained shot report (used both on IRQ_OUT wake AND missed-IRQ reconciliation heartbeat).
     virtual bool FetchRetainedReport(std::optional<BoardShotReport>& report_out, std::string& err_out) = 0;
+    // True when an acquired SHOT_SESSION lease was lost (e.g. AF_UNIX socket disconnect to pitrac-boardd).
+    // Callers holding camera.lock must NOT continue operating without a lease.
+    virtual bool IsLeaseLost() const { return false; }
 };
+
+constexpr size_t kMaxBoardRpcFrameBytes = 256u * 1024u;
+
+enum class RpcFrameExtractStatus {
+    kComplete = 0,
+    kIncomplete = 1,
+    kOversize = 2,
+};
+
+// Extract one '\n'-terminated bounded JSON-RPC line from rx_buffer.
+// Returns kOversize if rx_buffer exceeds max_bytes without a newline.
+RpcFrameExtractStatus ExtractBoundedRpcLine(
+    std::string& rx_buffer,
+    std::string& line_out,
+    size_t max_bytes = kMaxBoardRpcFrameBytes);
+
+// Parse pitrac-boardd JSON replies structurally (rejects malformed JSON and substring spoofing).
+bool ParseBoardStatusResponseJson(const std::string& resp_json, BoardStatusSnapshot& status_out);
+bool ParseShotReportResponseJson(const std::string& resp_json,
+                                 std::optional<BoardShotReport>& report_out,
+                                 std::string& err_out);
 
 // Production Unix-socket client communicating with /run/pitrac-boardd/board.sock.
 // Keeps ONE persistent AF_UNIX connection open while a lease is held so client
 // crash (EOF) immediately triggers pitrac-boardd's on_client_disconnect disarm.
+// Unexpected socket drop while a lease is held latches lease_lost_ and refuses
+// silent reconnect so pitrac-lm cannot hold camera.lock without a lease.
 class UnixSocketBoardClient final : public IBoardControlClient {
 public:
     explicit UnixSocketBoardClient(std::string socket_path = "/run/pitrac-boardd/board.sock");
@@ -164,13 +192,18 @@ public:
     bool DisarmAndVerifyIdle(std::string& err_out) override;
     bool PollFreshStatus(BoardStatusSnapshot& status_out) override;
     bool FetchRetainedReport(std::optional<BoardShotReport>& report_out, std::string& err_out) override;
+    bool IsLeaseLost() const override { return lease_lost_; }
     void Disconnect();
 
 private:
     bool EnsureConnected(std::string& err_out);
+    void HandleTransportDrop();
     bool SendRpc(const std::string& request_json, std::string& response_json, std::string& err_out);
     std::string socket_path_;
     int fd_ = -1;
+    bool lease_held_ = false;
+    bool lease_lost_ = false;
+    std::string rx_buffer_;
 };
 
 }  // namespace golf_sim::v4

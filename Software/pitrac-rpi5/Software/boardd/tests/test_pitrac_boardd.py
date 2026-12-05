@@ -4,21 +4,28 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import hashlib
 import pathlib
 import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 BOARDD_ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(BOARDD_ROOT) not in sys.path:
     sys.path.insert(0, str(BOARDD_ROOT))
 
 from pitrac_boardd import pitrac_link as pl
-from pitrac_boardd.daemon import BoardDaemonCore
-from pitrac_boardd.leases import PeerIdentity, PeerRole
+from pitrac_boardd.daemon import (
+    BoardDaemonCore,
+    _read_bounded_json_line,
+    _stop_lm_and_verify_camera_release,
+)
+from pitrac_boardd.leases import PeerIdentity, PeerRole, validate_ipc_cli_command
 from pitrac_boardd.ota import classify_upd_status, compute_hist_deltas, parse_shutdown_check_output
+from pitrac_boardd.ticket_journal import TicketJournal
 
 
 def build_fake_tbyb_image(major: int = 1, minor: int = 24, size: int = 4096) -> bytes:
@@ -40,6 +47,7 @@ class FakeBoardPort:
         self.proto = proto
         self.version = version
         self.partitioned = partitioned
+        self.boot_partition = 0  # 0=A (0x002000), 1=B (0x0FC000)
         self.power_state = 3  # RUNNING
         self.fault = 0
         self.mv = 5200
@@ -54,12 +62,14 @@ class FakeBoardPort:
         self.upd_from = version
         self.upd_to = version
         self.upd_detail = 0
+        self.upd_abort_calls = 0
+        self.force_upd_begin_error: int | None = None
 
         self.session = 0x5EED0001
         self.next_ticket = 0
         self.tickets: dict[tuple[int, int], dict] = {}
         self.executed_commands: list[str] = []
-        self.cli_overrides: dict[str, str] = {}
+        self.cli_overrides: dict[str, str] = {"strobe live on confirm": "LIVE: ARMED. Gate 0; the staircase starts from level 0.\n", "strobe live off": "live OFF: gate 0, engine stopped, GPIO25 low. Watchdog now off.\n", "strobe live": "live     : OFF -- last ended: cli\n"}
         self.shot_report_payload: bytes | None = None
 
         self.dec = pl.Decoder()
@@ -96,6 +106,8 @@ class FakeBoardPort:
         elif f.type == pl.INFO:
             stamp = b"Nov 27 2026 22:52:29"
             flags = (1 if self.partitioned else 0) | 4
+            run_start = 0x002000 if self.boot_partition == 0 else 0x0FC000
+            other_start = 0x0FC000 if self.boot_partition == 0 else 0x002000
             self._reply(
                 f.type,
                 f.seq,
@@ -104,12 +116,12 @@ class FakeBoardPort:
                     0,
                     self.version,
                     stamp,
-                    0,
+                    self.boot_partition,
                     0,
                     flags,
-                    0x002000,
+                    run_start,
                     0x0FA000,
-                    0x0FC000,
+                    other_start,
                     0x0FA000,
                     288 * 1024,
                 ),
@@ -154,6 +166,11 @@ class FakeBoardPort:
                 ),
             )
         elif f.type == pl.UPD_BEGIN:
+            if self.force_upd_begin_error is not None:
+                err_code = self.force_upd_begin_error
+                self.force_upd_begin_error = None
+                self._reply(f.type, f.seq, struct.pack("<BI", err_code, 0))
+                return
             if not self.partitioned:
                 self._reply(f.type, f.seq, struct.pack("<BI", pl.ERRORS.index("NO_SLOT"), 0))
                 return
@@ -188,6 +205,7 @@ class FakeBoardPort:
                 return  # Simulate lost ACK after board accepted APPLY (retry will see STATE error)
             self._reply(f.type, f.seq, struct.pack("<B", 0))
         elif f.type == pl.UPD_ABORT:
+            self.upd_abort_calls += 1
             self.upd_state = 0
             self.upd_buf.clear()
             self._reply(f.type, f.seq, struct.pack("<B", 0))
@@ -210,7 +228,8 @@ class FakeBoardPort:
                 self.executed_commands.append(line)
                 if line == "fault clear" and self.power_state == 3 and self.fault in (7, 8, 9):
                     self.fault = 0
-                out_str = self.cli_overrides.get(line, f"OK: {line}\n")
+                default = {"shot disarm": "shot IDLE.\n", "beam off": "beam off\n"}.get(line, f"OK: {line}\n")
+                out_str = self.cli_overrides.get(line, default)
                 out = out_str.encode("ascii")
                 rec["state"] = "done"
                 rec["out"] = out
@@ -367,6 +386,7 @@ class TestPitracBoarddM1(unittest.TestCase):
     def test_unified_handover_and_client_death_while_armed(self) -> None:
         # Enable WP6 capability flag on fake board to exercise armed handover & disconnect recovery
         self.core._capabilities.detected_dry_pass_arm = True
+        self.assertTrue(self.core.handle_request(self.cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
         l_cam = self.core.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
         self.assertTrue(l_cam["ok"])
         arm = self.core.handle_request(self.cam, {"op": "arm_shot", "params": {"strobe_live": False}})
@@ -381,8 +401,9 @@ class TestPitracBoarddM1(unittest.TestCase):
 
         # Release OTA, re-arm, then drop UART and kill cam client -> RECONCILE_REQUIRED latched!
         self.core.handle_request(self.web, {"op": "release_lease", "params": {"lease_id": l_ota["data"]["lease_id"]}})
+        self.assertTrue(self.core.handle_request(self.cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
         self.core.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
-        self.core.handle_request(self.cam, {"op": "arm_shot", "params": {"strobe_live": False}})
+        self.assertTrue(self.core.handle_request(self.cam, {"op": "arm_shot", "params": {"strobe_live": False}})["ok"])
         self.board.fail_io = True
         self.core.on_client_disconnect(self.cam)
         self.assertTrue(self.core.leases.reconcile_required)
@@ -398,6 +419,7 @@ class TestPitracBoarddM1(unittest.TestCase):
         self.assertTrue(rec["ok"])
         self.assertFalse(self.core.leases.reconcile_required)
 
+    @patch("pitrac_boardd.daemon._camera_lock_held", new=nullcontext)  # protocol-only fake
     def test_reviewed_ota_paths_and_shutdown_deltas(self) -> None:
         img_new = build_fake_tbyb_image(1, 24)
         img_same = build_fake_tbyb_image(1, 23)
@@ -438,8 +460,9 @@ class TestPitracBoarddM1(unittest.TestCase):
         self.assertFalse(again["ok"])
         self.assertEqual(again["error"], "APPLY_UNCERTAIN")
 
-        # Simulate clean reboot into 1.24 + TRIAL_BOUGHT_OK + clean LINK_HIST deltas
+        # Simulate clean reboot into 1.24 on partner partition B + TRIAL_BOUGHT_OK + clean LINK_HIST deltas
         self.board.version = (1 << 16) | 24
+        self.board.boot_partition = 1
         self.board.upd_state = 0
         self.board.upd_result = 1  # installed
         self.board.upd_detail = 0  # trial bought ok
@@ -448,10 +471,34 @@ class TestPitracBoarddM1(unittest.TestCase):
         self.board.hist[0] += 1  # boots +1
         self.board.hist[2] += 1  # shutdown request +1
         self.board.hist[3] += 1  # shutdown clean +1
+        # Even the right running target/slot must not certify another transfer's note.
+        self.board.upd_from = (1 << 16) | 22
+        wrong_source = self.core.handle_request(self.web, {"op": "ota_reconcile"})["data"]
+        self.assertEqual(wrong_source["classification"]["outcome"], "INTENT_MISMATCH")
+        self.assertFalse(wrong_source["intent_verification"]["matched"])
+        self.board.upd_from = (1 << 16) | 23
         rec = self.core.handle_request(self.web, {"op": "ota_reconcile"})
         self.assertTrue(rec["ok"])
         self.assertEqual(rec["data"]["classification"]["outcome"], "TRIAL_BOUGHT_OK")
         self.assertTrue(rec["data"]["hist_deltas"]["clean_board_shutdown_verified"])
+        self.assertTrue(rec["data"]["intent_verification"]["matched"])
+        self.assertEqual(rec["data"]["intent_state"], "RECONCILED")
+
+        # A settled receipt is historical: subsequent reads must still check the running image.
+        state_path = self.state_dir / "ota_intent.json"
+        settled_bytes = state_path.read_bytes()
+        with patch.object(self.core.ota, "_save_intent", side_effect=AssertionError("rewrote settled receipt")):
+            repeat = self.core.handle_request(self.web, {"op": "ota_reconcile"})["data"]
+            self.assertTrue(repeat["intent_verification"]["matched"])
+            self.board.boot_partition = 0
+            self.board.version = (1 << 16) | 23
+            self.board.hist[0] += 1
+            after_slot_change = self.core.handle_request(self.web, {"op": "ota_reconcile"})["data"]
+            self.assertEqual(after_slot_change["classification"]["outcome"], "INTENT_MISMATCH")
+            self.assertEqual(after_slot_change["classification"]["raw_upd_outcome"], "TRIAL_BOUGHT_OK")
+            self.assertFalse(after_slot_change["intent_verification"]["matched"])
+            self.assertEqual(after_slot_change["intent_state"], "RECONCILED")
+        self.assertEqual(state_path.read_bytes(), settled_bytes)
 
     def test_fw_update_outcomes_and_shutdown_check_stdout_parser(self) -> None:
         self.assertEqual(classify_upd_status({"result": 1, "detail": 0})["outcome"], "TRIAL_BOUGHT_OK")
@@ -731,6 +778,7 @@ class TestPitracBoarddM1(unittest.TestCase):
 
             # Disarm, take SUPERVISED_CAL, run `strobe live off` -> invalidates live attestation!
             self.assertTrue(core63.handle_request(self.cam, {"op": "disarm_shot"})["ok"])
+            board63.cli_overrides["strobe live"] = "live     : OFF -- last ended: cli\n"
             self.assertTrue(
                 core63.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})["ok"]
             )
@@ -763,6 +811,1792 @@ class TestPitracBoarddM1(unittest.TestCase):
         self.assertEqual(rec_hard["error"], "RECONCILE_FAILED")
         self.assertNotIn("fault clear", self.board.executed_commands)
         self.assertTrue(self.core.leases.reconcile_required)
+
+    def test_w2_1_connection_scoped_leases_and_supervised_cal_disconnect_disarm(self) -> None:
+        board63 = FakeBoardPort(proto=5, version=(1 << 16) | 63, partitioned=True)
+        with tempfile.TemporaryDirectory() as td:
+            core = BoardDaemonCore(
+                link_factory=lambda: pl.Link(board63, timeout=0.02, tries=2),
+                state_dir=pathlib.Path(td),
+                clock_ms=lambda: self.now_ms,
+                stop_lm_fn=self._stop_lm,
+            )
+            core.connect_and_reconcile()
+
+            # Two distinct sockets from the EXACT SAME worker PID/UID!
+            conn_a = PeerIdentity(uid=1002, gid=1002, pid=2002, role=PeerRole.WEB, conn_id=1)
+            conn_b = PeerIdentity(uid=1002, gid=1002, pid=2002, role=PeerRole.WEB, conn_id=2)
+
+            # Conn A acquires SUPERVISED_CAL
+            la = core.handle_request(conn_a, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})
+            self.assertTrue(la["ok"], la)
+            lease_id = la["data"]["lease_id"]
+
+            # Conn B (same PID!) CANNOT share the exclusive lease or run CLI or release Conn A's lease
+            lb = core.handle_request(conn_b, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})
+            self.assertFalse(lb["ok"])
+            self.assertEqual(lb["error"], "LEASE_BUSY")
+            cli_b = core.handle_request(conn_b, {"op": "run_supervised_cli", "params": {"command": "stat"}})
+            self.assertFalse(cli_b["ok"])
+            self.assertEqual(cli_b["error"], "LEASE_REQUIRED")
+            rel_b = core.handle_request(conn_b, {"op": "release_lease", "params": {"lease_id": lease_id}})
+            self.assertFalse(rel_b["ok"])
+            self.assertEqual(rel_b["error"], "PERMISSION_DENIED")
+
+            # Conn B polls get_status and disconnects -> Conn A's lease MUST survive!
+            st_b = core.handle_request(conn_b, {"op": "get_status"})
+            self.assertTrue(st_b["ok"])
+            core.on_client_disconnect(conn_b)
+            self.assertIsNotNone(core.leases.exclusive_lease)
+            self.assertEqual(core.leases.exclusive_lease.lease_id, lease_id)
+
+            # Conn A arms live strobe, then unexpectedly drops -> boardd runs verified safe disarm!
+            board63.executed_commands.clear()
+            board63.cli_overrides["strobe live"] = "live     : OFF -- last ended: cli\n"
+            r_on = core.handle_request(conn_a, {"op": "run_supervised_cli", "params": {"command": "strobe live on confirm"}})
+            self.assertTrue(r_on["ok"], r_on)
+            def step(cmd):
+                return core.handle_request(conn_a, {"op": "run_supervised_cli", "params": {"command":cmd}})
+            self.assertFalse(step("strobe gate 30")["ok"])
+            self.assertFalse(step("strobe cal 9.0")["ok"])
+            self.assertTrue(step("strobe gate 0")["ok"])
+            self.assertFalse(step("strobe gate 3")["ok"])
+            board63.cli_overrides["strobe pulse 20"] = "no current pulse above floor"
+            self.assertTrue(step("strobe pulse 20")["ok"])
+            self.assertTrue(step("strobe gate 3")["ok"])
+            for pct in range(6, 31, 3):
+                self.assertTrue(step("strobe pulse 20")["ok"])
+                self.assertTrue(step(f"strobe gate {pct}")["ok"])
+            self.assertEqual(step("strobe pulse 20")["error"], "OPEN_LOAD_STOP")
+            self.assertFalse(step("strobe pulse 20")["ok"])
+            core.on_client_disconnect(conn_a)
+            self.assertIsNone(core.leases.exclusive_lease)
+            self.assertFalse(core.leases.reconcile_required)
+            self.assertIn("strobe live off", board63.executed_commands)
+            self.assertIn("shot disarm", board63.executed_commands)
+
+            # Refused disarm on disconnect -> MUST latch reconcile_required!
+            conn_c = PeerIdentity(uid=1002, gid=1002, pid=2002, role=PeerRole.WEB, conn_id=3)
+            self.assertTrue(core.handle_request(conn_c, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})["ok"])
+            board63.cli_overrides["strobe live off"] = "REFUSED: hardware stuck\n"
+            core.on_client_disconnect(conn_c)
+            self.assertTrue(core.leases.reconcile_required)
+            self.assertEqual(board63.executed_commands[-1], "shot disarm")
+            for cmd, status in (("", "live     : OFF"), ("live OFF: gate 0, engine stopped", "")):
+                board63.cli_overrides.update({"strobe live off": cmd, "strobe live": status})
+                self.assertFalse(core.handle_request(conn_c, {"op": "reconcile"})["ok"])
+                self.assertTrue(core.leases.reconcile_required)
+            board63.cli_overrides["strobe live"] = "live     : OFF -- last ended: cli"
+            self.assertTrue(core.handle_request(conn_c, {"op": "reconcile"})["ok"])
+
+    def test_w2_2_cli_pin_validation_diagnostics_and_ota_path_confinement(self) -> None:
+        # Reject leading-zero, hex, signed, and shell-metacharacter CLI tokens
+        for bad_cmd in (
+            "gpio 027 1",
+            "gpio 010 1",
+            "gpio 0x1b 1",
+            "gpio +27 1",
+            "gpio -1 1",
+            "gpio 00 1",
+            "stat; forceoff",
+            "reset   force confirm",
+            "fault   clear   confirm",
+        ):
+            self.assertIsNotNone(validate_ipc_cli_command(bad_cmd), f"{bad_cmd!r} must be rejected")
+        self.assertIsNone(validate_ipc_cli_command("gpio 0"))
+        self.assertIsNone(validate_ipc_cli_command("gpio 12"))
+
+        # Typed allowlisted diagnostics work; unknown diagnostic fails
+        l_cal = self.core.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})
+        self.assertTrue(l_cal["ok"])
+        ok_diag = self.core.handle_request(self.web, {"op": "run_diagnostic", "params": {"diagnostic": "adc0"}})
+        self.assertTrue(ok_diag["ok"])
+        self.assertIn("adc 0 4096", self.board.executed_commands)
+        bad_diag = self.core.handle_request(self.web, {"op": "run_diagnostic", "params": {"diagnostic": "forceoff"}})
+        self.assertFalse(bad_diag["ok"])
+        self.assertEqual(bad_diag["error"], "INVALID_DIAGNOSTIC")
+        self.core.handle_request(self.web, {"op": "release_lease", "params": {"lease_id": l_cal["data"]["lease_id"]}})
+
+        # OTA path confinement: outside directory, .. traversal, directory, and >512 KiB rejected
+        with tempfile.TemporaryDirectory() as outside_td:
+            outside_file = pathlib.Path(outside_td) / "evil.bin"
+            img = build_fake_tbyb_image(1, 24)
+            outside_file.write_bytes(img)
+            sha = hashlib.sha256(img).hexdigest()
+
+            r_out = self.core.handle_request(
+                self.web,
+                {"op": "ota_preflight", "params": {"image_path": str(outside_file), "expected_sha256": sha}},
+            )
+            self.assertFalse(r_out["ok"])
+            self.assertEqual(r_out["error"], "PATH_OUTSIDE_STAGING")
+
+            traversal = str(self.state_dir / ".." / outside_file.name)
+            r_trav = self.core.handle_request(
+                self.web,
+                {"op": "ota_preflight", "params": {"image_path": traversal, "expected_sha256": sha}},
+            )
+            self.assertFalse(r_trav["ok"])
+            self.assertEqual(r_trav["error"], "PATH_OUTSIDE_STAGING")
+
+            # Directory rejected
+            sub_dir = self.state_dir / "not_a_file"
+            sub_dir.mkdir()
+            r_dir = self.core.handle_request(
+                self.web,
+                {"op": "ota_preflight", "params": {"image_path": str(sub_dir), "expected_sha256": sha}},
+            )
+            self.assertFalse(r_dir["ok"])
+
+            # >512 KiB file rejected before reading into RAM
+            big = self.state_dir / "too_large.bin"
+            big.write_bytes(b"\x00" * (512 * 1024 + 1))
+            r_big = self.core.handle_request(
+                self.web,
+                {"op": "ota_preflight", "params": {"image_path": str(big), "expected_sha256": sha}},
+            )
+            self.assertFalse(r_big["ok"])
+            self.assertEqual(r_big["error"], "INVALID_SIZE")
+
+    def test_w2_3_gates_reconnect_probe_authoritative_disarm_corrupt_state_and_journal_prune(self) -> None:
+        # 1) Reconnect probe: starts unreachable (proto=0), recovers on next request without permanent proto=0!
+        board63 = FakeBoardPort(proto=5, version=(1 << 16) | 63, partitioned=True)
+        board63.fail_io = True
+        clock = {"ms": 1000}
+        with tempfile.TemporaryDirectory() as td:
+            core = BoardDaemonCore(
+                link_factory=lambda: pl.Link(board63, timeout=0.02, tries=2),
+                state_dir=pathlib.Path(td),
+                clock_ms=lambda: clock["ms"],
+                live_attestation_ttl_ms=5000,
+                stop_lm_fn=self._stop_lm,
+            )
+            with self.assertRaises(Exception):
+                core.connect_and_reconcile()
+            self.assertEqual(core._capabilities.protocol, 0)
+
+            board63.fail_io = False
+            st = core.handle_request(self.web, {"op": "get_status"})
+            self.assertTrue(st["ok"])
+            self.assertTrue(st["data"]["reachable"])
+            self.assertEqual(st["data"]["capabilities"]["protocol"], 5)
+            self.assertEqual(st["data"]["capabilities"]["fw_version_str"], "1.63")
+
+            # 2) Authoritative disarm: reconcile ALWAYS sends `shot disarm` even when shot_armed==False
+            board63.executed_commands.clear()
+            self.assertFalse(core.leases.shot_armed)
+            rec = core.handle_request(self.web, {"op": "reconcile"})
+            self.assertTrue(rec["ok"])
+            self.assertIn("shot disarm", board63.executed_commands)
+
+            # And refuses reconcile when `shot disarm` prints REFUSED
+            board63.cli_overrides["shot disarm"] = "REFUSED: busy\n"
+            rec_ref = core.handle_request(self.web, {"op": "reconcile"})
+            self.assertFalse(rec_ref["ok"])
+            self.assertEqual(rec_ref["error"], "RECONCILE_FAILED")
+            board63.cli_overrides.pop("shot disarm", None)
+            self.assertTrue(core.handle_request(self.web, {"op": "reconcile"})["ok"])
+
+            # 3) arm_shot enforces cameras_ready, clears cameras_ready on owner disconnect,
+            #    enforces TTL-bounded live attestation, and invalidates on any live-mutating CLI!
+            cam1 = PeerIdentity(uid=1001, gid=1001, pid=2001, role=PeerRole.CAM, conn_id=10)
+            self.assertTrue(core.handle_request(cam1, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["ok"])
+            r_nocam = core.handle_request(cam1, {"op": "arm_shot", "params": {"strobe_live": False}})
+            self.assertFalse(r_nocam["ok"])
+            self.assertEqual(r_nocam["error"], "CAMERAS_NOT_READY")
+
+            self.assertTrue(core.handle_request(cam1, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
+            other = PeerIdentity(uid=cam1.uid, gid=cam1.gid, pid=cam1.pid, role=cam1.role, conn_id=111)
+            self.assertFalse(core.handle_request(other, {"op":"set_cameras_ready", "params":{"ready":False}})["ok"])
+            self.assertFalse(core.handle_request(cam1, {"op":"arm_shot", "params":{"strobe_live":"false"}})["ok"])
+            core.on_client_disconnect(cam1)
+            self.assertFalse(core._cameras_ready)
+
+            # Live attestation TTL expiry and invalidation on mutating CLI (e.g. strobe gate)
+            board63.cli_overrides["strobe live"] = (
+                "live     : *** ARMED *** for 5 s\n"
+                "staircase: proven to level 436 (42.58 %)\n"
+                "cap      : level 467 (45.61 %)\n"
+                "may fire : yes\n"
+            )
+            cam2 = PeerIdentity(uid=1001, gid=1001, pid=2001, role=PeerRole.CAM, conn_id=11)
+            self.assertTrue(core.handle_request(cam2, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
+            self.assertTrue(core.handle_request(cam2, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["ok"])
+            self.assertTrue(core.handle_request(self.web, {"op": "verify_live_readiness"})["data"]["attested"])
+
+            # Advance clock beyond 5000 ms TTL -> live arm MUST fail closed!
+            clock["ms"] += 6000
+            r_exp = core.handle_request(cam2, {"op": "arm_shot", "params": {"strobe_live": True}})
+            self.assertFalse(r_exp["ok"])
+            self.assertEqual(r_exp["error"], "LIVE_NOT_ATTESTED")
+
+            # Re-attest, then run a live-mutating CLI command (`strobe gate 12`) -> invalidates attestation!
+            self.assertTrue(core.handle_request(self.web, {"op": "verify_live_readiness"})["data"]["attested"])
+            l_cal = core.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})
+            self.assertTrue(l_cal["ok"])
+            self.assertFalse(core.handle_request(self.web, {"op": "run_supervised_cli", "params": {"command": "strobe gate 12"}})["ok"])
+            self.assertTrue(core.handle_request(self.web, {"op": "run_supervised_cli", "params": {"command": "beam off"}})["ok"])
+            self.assertFalse(core._fresh_live_attestation_valid)
+            core.handle_request(self.web, {"op": "release_lease", "params": {"lease_id": l_cal["data"]["lease_id"]}})
+
+            # 4) OTA_UPDATE fails closed when stop_lm_fn is missing even with NO SHOT_SESSION lease!
+            core_nostop = BoardDaemonCore(
+                link_factory=lambda: pl.Link(board63, timeout=0.02, tries=2),
+                state_dir=pathlib.Path(td) / "nostop",
+                stop_lm_fn=None,
+            )
+            core_nostop.connect_and_reconcile()
+            r_ota_fail = core_nostop.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "OTA_UPDATE"}})
+            self.assertFalse(r_ota_fail["ok"])
+            self.assertEqual(r_ota_fail["error"], "CAMERA_RELEASE_FAILED")
+
+            # Verify production camera-release helper with mocked systemctl runner
+            import subprocess
+            self.assertTrue(
+                _stop_lm_and_verify_camera_release(
+                    lock_path=str(pathlib.Path(td) / "nonexistent.lock"),
+                    runner=lambda cmd, **kw: subprocess.CompletedProcess(
+                        cmd, 0 if cmd[1] == "stop" else 3, stdout="" if cmd[1] == "stop" else "inactive\n", stderr=""
+                    ),
+                )
+            )
+            self.assertFalse(
+                _stop_lm_and_verify_camera_release(
+                    lock_path=str(pathlib.Path(td) / "nonexistent.lock"),
+                    runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr=""),
+                )
+            )
+
+        # 5) Corrupt state JSON files boot fail-closed (quarantined, reconcile latched) instead of crashing
+        with tempfile.TemporaryDirectory() as corrupt_td:
+            cdir = pathlib.Path(corrupt_td)
+            (cdir / "ticket_journal.json").write_text("{corrupt json", encoding="utf-8")
+            (cdir / "ota_intent.json").write_text("not-json!!!", encoding="utf-8")
+            core_c = BoardDaemonCore(
+                link_factory=lambda: pl.Link(FakeBoardPort(), timeout=0.02, tries=2),
+                state_dir=cdir,
+            )
+            self.assertTrue(core_c.journal.corrupt_on_load)
+            self.assertTrue(core_c.ota.corrupt_on_load)
+            self.assertTrue(core_c.leases.reconcile_required)
+            restarted = BoardDaemonCore(link_factory=lambda: pl.Link(FakeBoardPort()), state_dir=cdir)
+            self.assertEqual(restarted.ota.intent.state, "APPLY_UNCERTAIN")
+
+        # 6) TicketJournal._records is pruned in RAM alongside disk
+        with tempfile.TemporaryDirectory() as jtd:
+            j = TicketJournal(pathlib.Path(jtd) / "journal.json", max_entries=5)
+            for i in range(1, 20):
+                j.record_issued_before_send(1, i, "test", "stat")
+                j.mark_state(1, i, "COMPLETED")
+            self.assertLessEqual(len(j._records), 5)
+
+        # 7) Bounded IPC line reader rejects oversized frame and enforces timeout
+        class _FakeSock:
+            def __init__(self, chunks):
+                self._chunks = list(chunks)
+                self.timeouts = []
+
+            def settimeout(self, t):
+                self.timeouts.append(t)
+
+            def recv(self, n):
+                if not self._chunks:
+                    return b""
+                item = self._chunks.pop(0)
+                if isinstance(item, Exception):
+                    raise item
+                return item[:n]
+
+        line, err = _read_bounded_json_line(_FakeSock([b"x" * 200]), bytearray(), max_line_bytes=64)
+        self.assertIsNone(line)
+        self.assertEqual(err, "LINE_TOO_LARGE")
+
+        import socket as _sock
+        line2, err2 = _read_bounded_json_line(_FakeSock([b'{"op":', _sock.timeout("timed out")]), bytearray(), max_line_bytes=64)
+        self.assertIsNone(line2)
+        self.assertEqual(err2, "READ_TIMEOUT")
+
+    @patch("pitrac_boardd.daemon._camera_lock_held", new=nullcontext)  # protocol-only fake
+    def test_w2_4_ota_nothing_staged_no_abort_intent_mismatch_and_guarded_abort(self) -> None:
+        img_new = build_fake_tbyb_image(1, 24)
+        p_new = self.state_dir / "pitrac_1_24.bin"
+        p_new.write_bytes(img_new)
+        sha_new = hashlib.sha256(img_new).hexdigest()
+
+        l_ota = self.core.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "OTA_UPDATE"}})
+        self.assertTrue(l_ota["ok"])
+
+        # 1) Refused UPD_BEGIN (nothing_staged=True) MUST NOT call link.abort()!
+        self.board.upd_abort_calls = 0
+        self.board.force_upd_begin_error = pl.ERRORS.index("STATE")
+        r_ref = self.core.handle_request(
+            self.web, {"op": "ota_apply", "params": {"image_path": str(p_new), "expected_sha256": sha_new}}
+        )
+        self.assertFalse(r_ref["ok"])
+        self.assertEqual(r_ref["error"], "STAGE_FAILED")
+        self.assertEqual(self.board.upd_abort_calls, 0)
+
+        # 2) Intent-matched reconciliation: stale TRIAL_BOUGHT_OK on old version / unchanged partition / 0 boots
+        #    MUST NOT certify TRIAL_BOUGHT_OK or mark RECONCILED!
+        self.board.drop_next_apply_reply = True
+        unc = self.core.handle_request(
+            self.web, {"op": "ota_apply", "params": {"image_path": str(p_new), "expected_sha256": sha_new}}
+        )
+        self.assertFalse(unc["ok"])
+        self.assertEqual(unc["error"], "APPLY_UNCERTAIN")
+
+        # Stale UPD_STATUS from a previous update (still running 1.23 on partition A, boots delta = 0)
+        self.board.upd_state = 0
+        self.board.upd_result = 1
+        self.board.upd_detail = 0
+        self.board.upd_to = (1 << 16) | 23
+        rec_mismatch = self.core.handle_request(self.web, {"op": "ota_reconcile"})
+        self.assertTrue(rec_mismatch["ok"])
+        self.assertEqual(rec_mismatch["data"]["classification"]["outcome"], "INTENT_MISMATCH")
+        self.assertFalse(rec_mismatch["data"]["intent_verification"]["matched"])
+        self.assertEqual(rec_mismatch["data"]["intent_state"], "RECONCILE_MISMATCH")
+
+        for state in ("APPLYING", "ACCEPTED"):
+            self.core.ota.intent.state = state
+            blocked = self.core.handle_request(self.web, {"op": "ota_preflight", "params": {
+                "image_path": str(p_new), "expected_sha256": sha_new}})
+            self.assertEqual(blocked["error"], "APPLY_UNCERTAIN")
+        self.board.upd_state = 2
+        pending = self.core.handle_request(self.web, {"op": "ota_reconcile"})
+        self.assertEqual(pending["data"]["classification"]["outcome"], "UPDATE_PENDING")
+
+        # 3) Guarded ota_abort: requires literal confirm_abort=True AND confirmed STAGED (state=2)
+        self.core.ota.intent.state = "STAGING"
+        self.board.upd_state = 2
+        self.board.upd_staged_ver = (1 << 16) | 24
+        r_no_confirm = self.core.handle_request(self.web, {"op": "ota_abort", "params": {"confirm_abort": "true"}})
+        self.assertFalse(r_no_confirm["ok"])
+        self.assertEqual(r_no_confirm["error"], "CONFIRMATION_REQUIRED")
+
+        self.board.upd_state = 3  # APPLYING must be refused
+        r_applying = self.core.handle_request(self.web, {"op": "ota_abort", "params": {"confirm_abort": True}})
+        self.assertFalse(r_applying["ok"])
+        self.assertEqual(r_applying["error"], "NOT_STAGED")
+
+        self.board.upd_state = 2  # STAGED -> succeeds and returns idle
+        r_abort_ok = self.core.handle_request(self.web, {"op": "ota_abort", "params": {"confirm_abort": True}})
+        self.assertTrue(r_abort_ok["ok"], r_abort_ok)
+        self.assertTrue(r_abort_ok["data"]["aborted"])
+        self.assertEqual(r_abort_ok["data"]["upd_state"], "idle")
+        self.assertEqual(r_abort_ok["data"]["intent_state"], "ABORTED")
+
+    def test_camera_handoff_allows_cooperative_lm_teardown_but_not_a_new_lease(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        for refuse_disarm in (False, True):
+            with self.subTest(refuse_disarm=refuse_disarm):
+                stopping, exited = Event(), Event()
+                board = FakeBoardPort(proto=5, version=(1 << 16) | 63)
+
+                def stop_lm():
+                    # systemctl stop does not return until the LM exits. The LM
+                    # calls back over its original IPC connection as it exits.
+                    stopping.set()
+                    return exited.wait(3)
+
+                core = BoardDaemonCore(lambda: pl.Link(board, timeout=0.02, tries=2),
+                                       self.state_dir / str(refuse_disarm), stop_lm_fn=stop_lm)
+                core.connect_and_reconcile()
+                owner = self.cam
+                other = PeerIdentity(uid=owner.uid, gid=owner.gid, pid=owner.pid,
+                                     role=owner.role, conn_id=owner.conn_id + 1)
+                def rpc(peer, op, **params):
+                    return core.handle_request(peer, {"op": op, "params": params})
+
+                shot = rpc(owner, "acquire_lease", kind="SHOT_SESSION")["data"]["lease_id"]
+                self.assertTrue(rpc(owner, "set_cameras_ready", ready=True)["ok"])
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    grant = pool.submit(rpc, self.web, "acquire_lease", kind="OTA_UPDATE")
+                    try:
+                        self.assertTrue(stopping.wait(3))
+                        self.assertIn("shot disarm", board.executed_commands)
+                        for peer, op, args in ((owner, "arm_shot", {}),
+                                               (owner, "trigger_dry_test", {}),
+                                               (other, "disarm_shot", {}),
+                                               (self.web, "acquire_lease", {"kind": "SUPERVISED_CAL"})):
+                            self.assertEqual(rpc(peer, op, **args).get("error"), "HANDOVER_IN_PROGRESS")
+                        if refuse_disarm:
+                            board.cli_overrides["shot disarm"] = "REFUSED: stop state unknown"
+                        self.assertEqual(rpc(owner, "disarm_shot")["ok"], not refuse_disarm)
+                        self.assertTrue(rpc(owner, "set_cameras_ready", ready=False)["ok"])
+                        self.assertEqual(rpc(owner, "release_lease", lease_id=shot)["ok"], not refuse_disarm)
+                        core.on_client_disconnect(owner)
+                        # The old lease is now gone; the reservation must STILL exclude new owners.
+                        self.assertEqual(rpc(other, "acquire_lease", kind="SHOT_SESSION").get("error"),
+                                         "HANDOVER_IN_PROGRESS")
+                    finally:
+                        exited.set()
+                    result = grant.result(timeout=3)
+                self.assertEqual(result["ok"], not refuse_disarm, result)
+                if refuse_disarm:
+                    self.assertEqual(result["error"], "RECONCILE_REQUIRED")
+                    self.assertTrue(core.leases.reconcile_required)
+                    self.assertIsNone(core.leases.exclusive_lease)
+                else:
+                    self.assertEqual(result["data"]["kind"], "OTA_UPDATE")
+                    self.assertTrue(core.leases.arm_blocked)
+
+    def test_update_requires_camera_exclusion_at_operation_not_just_at_lease_grant(self) -> None:
+        import os
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from pitrac_boardd import daemon
+
+        core = self.core
+        self.assertTrue(core.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "OTA_UPDATE"}})["ok"])
+        owner = None
+        missing = False
+        def open_lock(name, flags, *, dir_fd=None):
+            if dir_fd is None:
+                return 8  # opened parent
+            self.assertEqual((name, dir_fd), ("camera.lock", 8))
+            self.assertFalse(flags & (os.O_RDWR | os.O_WRONLY | os.O_CREAT))
+            if missing:
+                raise FileNotFoundError("sentinel missing after lease acquisition")
+            return 9
+
+        def flock(fd, flags):
+            nonlocal owner
+            self.assertEqual((fd, flags), (9, 6))
+            if owner:
+                raise BlockingIOError("camera now in use")
+            owner = "boardd"
+
+        def close(fd):
+            nonlocal owner
+            if fd == 9 and owner == "boardd":
+                owner = None
+
+        fake_os = Mock(wraps=os)
+        fake_os.name = "posix"
+        fake_os.path = os.path
+        fake_os.environ = {"PITRAC_CAMERA_LOCK_PATH": "/run/pitrac-camera/camera.lock"}
+        fake_os.O_RDONLY, fake_os.O_DIRECTORY, fake_os.O_NOFOLLOW, fake_os.O_NONBLOCK = 0, 65536, 131072, 2048
+        fake_os.open.side_effect = open_lock
+        fake_os.fstat.return_value = SimpleNamespace(st_mode=0o100640)
+        fake_os.close.side_effect = close
+        kernel = SimpleNamespace(LOCK_EX=2, LOCK_NB=4, flock=flock)
+        def work(*args, **kwargs):
+            self.assertEqual(owner, "boardd", "lock released before update operation")
+            return {"mock": True}
+
+        with patch.object(daemon, "os", fake_os), patch.dict(sys.modules, {"fcntl": kernel}):
+            for op, method in (("ota_apply", "stage_and_apply"), ("ota_abort", "abort_staged")):
+                with self.subTest(op=op), patch.object(core.ota, method, side_effect=work) as action:
+                    req = {"op": op, "params": {"image_path": "mock.bin", "expected_sha256": "mock", "confirm_abort": True}}
+                    owner = "camd"  # a preview began AFTER the free-lock probe
+                    self.assertEqual(core.handle_request(self.web, req).get("error"), "CAMERA_RELEASE_FAILED")
+                    self.assertEqual(owner, "camd")
+                    owner, missing = None, True
+                    self.assertEqual(core.handle_request(self.web, req).get("error"), "CAMERA_RELEASE_FAILED")
+                    action.assert_not_called()
+                    missing = False
+                    self.assertTrue(core.handle_request(self.web, req)["ok"])
+                    self.assertIsNone(owner)
+                    action.side_effect = RuntimeError("mock updater failed")
+                    self.assertEqual(core.handle_request(self.web, req).get("error"), "RuntimeError")
+                    self.assertIsNone(owner, "update exception leaked the exclusion lock")
+
+    def test_f1_camera_release_lock_inaccessible_held_released_and_ota_handoff(self) -> None:
+        """F1: Inaccessible/held lock refuses OTA; released accessible lock & stopped LM permits handoff."""
+        import errno
+        import os
+        import stat
+        import subprocess
+        import types
+        from unittest import mock
+
+        from pitrac_boardd import daemon as daemon_mod
+
+        fake_fcntl = types.SimpleNamespace(LOCK_EX=2, LOCK_NB=4, LOCK_UN=8, flock=lambda _fd, _op: None)
+        reg_stat = types.SimpleNamespace(st_mode=stat.S_IFREG | 0o640)
+        fifo_stat = types.SimpleNamespace(st_mode=stat.S_IFIFO | 0o640)
+
+        def _inactive_runner(cmd, **_kw):
+            return subprocess.CompletedProcess(cmd, 3, stdout="inactive\n", stderr="")
+
+        def _active_then_stopped_runner():
+            stopped = {"done": False}
+            calls: list[list[str]] = []
+
+            def run(cmd, **_kw):
+                calls.append(list(cmd))
+                if cmd[1] == "is-active":
+                    if stopped["done"]:
+                        return subprocess.CompletedProcess(cmd, 3, stdout="inactive\n", stderr="")
+                    return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+                if cmd[1] == "stop":
+                    stopped["done"] = True
+                    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+            return run, calls
+
+        # Construct BoardDaemonCore instances before patching os.name so Windows pathlib works cleanly
+        stop_runner, calls = _active_then_stopped_runner()
+        core_handoff = BoardDaemonCore(
+            link_factory=lambda: pl.Link(FakeBoardPort(), timeout=0.02, tries=2),
+            state_dir=self.state_dir / "f1_ok",
+            stop_lm_fn=lambda: _stop_lm_and_verify_camera_release(
+                lock_path="/run/pitrac-camera/camera.lock",
+                runner=stop_runner,
+                lock_wait_sec=0.0,
+            ),
+        )
+        core_handoff.connect_and_reconcile()
+        core_denied = BoardDaemonCore(
+            link_factory=lambda: pl.Link(FakeBoardPort(), timeout=0.02, tries=2),
+            state_dir=self.state_dir / "f1_eacces",
+            stop_lm_fn=lambda: _stop_lm_and_verify_camera_release(
+                lock_path="/run/pitrac-camera/camera.lock",
+                runner=_inactive_runner,
+                lock_wait_sec=0.0,
+            ),
+        )
+        core_denied.connect_and_reconcile()
+
+        with mock.patch.dict(sys.modules, {"fcntl": fake_fcntl}), mock.patch.object(daemon_mod.os, "name", "posix"):
+            # 1) PermissionError (EACCES, e.g. 0750 pitrac-cam:pitrac-cam) MUST refuse OTA!
+            with mock.patch.object(
+                daemon_mod.os, "open", side_effect=PermissionError(errno.EACCES, "Permission denied")
+            ):
+                self.assertFalse(
+                    _stop_lm_and_verify_camera_release(
+                        lock_path="/run/pitrac-camera/camera.lock",
+                        runner=_inactive_runner,
+                        lock_wait_sec=0.0,
+                    )
+                )
+
+            # 2) Held flock (BlockingIOError) MUST refuse OTA!
+            closed_fds: list[int] = []
+            fake_fcntl.flock = mock.Mock(side_effect=BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable"))
+            with (
+                mock.patch.object(daemon_mod.os, "open", side_effect=[90, 42]),
+                mock.patch.object(daemon_mod.os, "fstat", return_value=reg_stat),
+                mock.patch.object(daemon_mod.os, "close", side_effect=closed_fds.append),
+            ):
+                self.assertFalse(
+                    _stop_lm_and_verify_camera_release(
+                        lock_path="/run/pitrac-camera/camera.lock",
+                        runner=_inactive_runner,
+                        lock_wait_sec=0.0,
+                    )
+                )
+            self.assertEqual(closed_fds, [90, 42])
+
+            # 3) Non-regular lock file (e.g. FIFO) MUST refuse OTA!
+            closed_fds.clear()
+            fake_fcntl.flock = mock.Mock()
+            with (
+                mock.patch.object(daemon_mod.os, "open", side_effect=[90, 43]),
+                mock.patch.object(daemon_mod.os, "fstat", return_value=fifo_stat),
+                mock.patch.object(daemon_mod.os, "close", side_effect=closed_fds.append),
+            ):
+                self.assertFalse(
+                    _stop_lm_and_verify_camera_release(
+                        lock_path="/run/pitrac-camera/camera.lock",
+                        runner=_inactive_runner,
+                        lock_wait_sec=0.0,
+                    )
+                )
+            self.assertEqual(closed_fds, [90, 43])
+            fake_fcntl.flock.assert_not_called()
+
+            # 4) Missing parent directory MUST fail closed (FileNotFoundError on both file and parent)!
+            with mock.patch.object(
+                daemon_mod.os, "open", side_effect=FileNotFoundError(errno.ENOENT, "No such file or directory")
+            ):
+                self.assertFalse(
+                    _stop_lm_and_verify_camera_release(
+                        lock_path="/run/pitrac-camera/camera.lock",
+                        runner=_inactive_runner,
+                        lock_wait_sec=0.0,
+                    )
+                )
+
+            # 4b) Absent lock file inside an existing traversable parent directory permits handoff!
+            closed_fds.clear()
+
+            def _open_absent_lock_ok_parent(path, _flags, *, dir_fd=None):
+                if path.endswith("camera.lock"):
+                    self.assertEqual(dir_fd, 55)
+                    raise FileNotFoundError(errno.ENOENT, "No such file or directory")
+                return 55
+
+            with (
+                mock.patch.object(daemon_mod.os, "open", side_effect=_open_absent_lock_ok_parent),
+                mock.patch.object(daemon_mod.os, "close", side_effect=closed_fds.append),
+            ):
+                self.assertTrue(
+                    _stop_lm_and_verify_camera_release(
+                        lock_path="/run/pitrac-camera/camera.lock",
+                        runner=_inactive_runner,
+                        lock_wait_sec=0.0,
+                    )
+                )
+            self.assertEqual(closed_fds, [55])
+
+            # 5) Polkit denial on `systemctl stop pitrac-lm.service` MUST refuse OTA!
+            def _polkit_denied(cmd, **_kw):
+                if cmd[1] == "is-active":
+                    return subprocess.CompletedProcess(cmd, 0, stdout="active\n", stderr="")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Interactive authentication required.")
+
+            self.assertFalse(
+                _stop_lm_and_verify_camera_release(
+                    lock_path="/run/pitrac-camera/camera.lock",
+                    runner=_polkit_denied,
+                    lock_wait_sec=0.0,
+                )
+            )
+
+            # 6) Active pitrac-lm stopped cleanly + released accessible regular lock permits OTA handoff!
+            flock_ops: list[tuple[int, int]] = []
+            fake_fcntl.flock = lambda fd, op: flock_ops.append((fd, op))
+            closed_fds.clear()
+            with (
+                mock.patch.object(daemon_mod.os, "open", side_effect=[90, 77]),
+                mock.patch.object(daemon_mod.os, "fstat", return_value=reg_stat),
+                mock.patch.object(daemon_mod.os, "close", side_effect=closed_fds.append),
+            ):
+                l_ok = core_handoff.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "OTA_UPDATE"}})
+                self.assertTrue(l_ok["ok"], l_ok)
+            self.assertEqual(
+                calls,
+                [
+                    ["systemctl", "is-active", "pitrac-lm.service"],
+                    ["systemctl", "stop", "pitrac-lm.service"],
+                    ["systemctl", "is-active", "pitrac-lm.service"],
+                ],
+            )
+            self.assertEqual(flock_ops, [(77, fake_fcntl.LOCK_EX | fake_fcntl.LOCK_NB)])
+            self.assertEqual(closed_fds, [90, 77])
+
+            # 7) Same core refuses OTA_UPDATE with CAMERA_RELEASE_FAILED when lock is inaccessible!
+            with mock.patch.object(
+                daemon_mod.os, "open", side_effect=PermissionError(errno.EACCES, "Permission denied")
+            ):
+                l_denied = core_denied.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "OTA_UPDATE"}})
+                self.assertFalse(l_denied["ok"])
+                self.assertEqual(l_denied["error"], "CAMERA_RELEASE_FAILED")
+
+    def test_corrupt_recovery_write_failures_do_not_erase_the_original(self):
+        from pitrac_boardd.ota import OtaOrchestrator
+
+        for name, factory, writer in (
+            ("ticket_journal.json", TicketJournal, "pitrac_boardd.ticket_journal.atomic_write_json"),
+            ("ota_intent.json", OtaOrchestrator, "pitrac_boardd.ota.atomic_write_json"),
+        ):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as td:
+                path = pathlib.Path(td) / name
+                path.write_bytes(b"{truncated")
+                with patch(writer, side_effect=OSError("simulated full filesystem")):
+                    with self.assertRaises(OSError):
+                        factory(path)
+                self.assertEqual(path.read_bytes(), b"{truncated")
+                self.assertTrue(factory(path).corrupt_on_load)
+
+    def test_invalid_ticket_state_is_not_treated_as_resolved(self):
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            path = pathlib.Path(td) / "ticket_journal.json"
+            path.write_text(json.dumps({"version": 1, "tickets": [{"session": 1, "ticket": 2,
+                                                                     "state": "UNRECOGNIZED"}]}))
+            self.assertTrue(TicketJournal(path).corrupt_on_load)
+            self.assertTrue(TicketJournal(path).corrupt_on_load)
+
+    def test_f2_corrupt_ticket_journal_persists_reconcile_latch_across_restarts(self) -> None:
+        """F2: Unresolved corrupt ticket journal must block every restart until verified reconcile."""
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = pathlib.Path(td)
+            journal_path = state_dir / "ticket_journal.json"
+            journal_path.write_text('{"version": 1, "tickets": [{"session": 1', encoding="utf-8")
+
+            board = FakeBoardPort(proto=5, version=(1 << 16) | 63, partitioned=True)
+            make_core = lambda: BoardDaemonCore(
+                link_factory=lambda: pl.Link(board, timeout=0.02, tries=2),
+                state_dir=state_dir,
+                stop_lm_fn=self._stop_lm,
+            )
+
+            # Boot #1: quarantines corrupt file and persists recovery marker
+            core1 = make_core()
+            self.assertTrue(core1.journal.corrupt_on_load)
+            self.assertTrue(core1.leases.reconcile_required)
+            self.assertTrue(core1.journal.recovery_marker_path.exists())
+            r1 = core1.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
+            self.assertFalse(r1["ok"])
+            self.assertEqual(r1["error"], "RECONCILE_REQUIRED")
+
+            # Boot #2 (without reconcile or UART call): MUST still latch reconcile_required and refuse SHOT_SESSION!
+            core2 = make_core()
+            self.assertTrue(core2.journal.corrupt_on_load)
+            self.assertTrue(core2.leases.reconcile_required)
+            r2 = core2.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
+            self.assertFalse(r2["ok"])
+            self.assertEqual(r2["error"], "RECONCILE_REQUIRED")
+
+            # Failed reconcile (MCU refuses shot disarm) MUST keep recovery marker and keep blocking Boot #3!
+            board.cli_overrides["shot disarm"] = "REFUSED: busy\n"
+            rec_fail = core2.handle_request(self.web, {"op": "reconcile"})
+            self.assertFalse(rec_fail["ok"])
+            self.assertEqual(rec_fail["error"], "RECONCILE_FAILED")
+            self.assertTrue(core2.journal.recovery_marker_path.exists())
+            board.cli_overrides.pop("shot disarm", None)
+
+            core3 = make_core()
+            self.assertTrue(core3.journal.corrupt_on_load)
+            self.assertTrue(core3.leases.reconcile_required)
+            r3 = core3.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
+            self.assertFalse(r3["ok"])
+            self.assertEqual(r3["error"], "RECONCILE_REQUIRED")
+
+            # A corrupt journal cannot establish that the last operation was dry.
+            board.cli_overrides["strobe live"] = "live     : *** ARMED ***"
+            self.assertFalse(core3.handle_request(self.web, {"op": "reconcile"})["ok"])
+            self.assertTrue(core3.journal.recovery_marker_path.exists())
+            board.cli_overrides["strobe live"] = "live     : OFF -- last ended: cli"
+            with patch.object(core3.journal, "clear_recovery_marker", side_effect=OSError("read-only marker")):
+                self.assertFalse(core3.handle_request(self.web, {"op": "reconcile"})["ok"])
+            self.assertTrue(core3.leases.reconcile_required)
+            self.assertFalse(core3.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["ok"])
+
+            core3.journal.record_issued_before_send(99, 123, "fixture", "stat")
+            with patch.object(core3.journal, "reconcile_pending", return_value=[]):
+                still_unknown = core3.handle_request(self.web, {"op": "reconcile"})
+                self.assertEqual(still_unknown.get("error"), "RECONCILE_FAILED")
+                self.assertTrue(core3.journal.recovery_marker_path.exists())
+            core3.journal.mark_state(99, 123, "NOT_RUN", "mock confirmed terminal result")
+
+            # Verified reconcile clears marker and latch; Boot #4 starts clean and grants SHOT_SESSION
+            rec_ok = core3.handle_request(self.web, {"op": "reconcile"})
+            self.assertTrue(rec_ok["ok"], rec_ok)
+            self.assertFalse(core3.leases.reconcile_required)
+            self.assertFalse(core3.journal.corrupt_on_load)
+            self.assertFalse(core3.journal.recovery_marker_path.exists())
+            r3_ok = core3.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
+            self.assertTrue(r3_ok["ok"], r3_ok)
+
+            core4 = make_core()
+            self.assertFalse(core4.journal.corrupt_on_load)
+            self.assertFalse(core4.leases.reconcile_required)
+            r4_ok = core4.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
+            self.assertTrue(r4_ok["ok"], r4_ok)
+
+    def test_f3_corrupt_ota_intent_never_certifies_historical_idle_success(self) -> None:
+        """F3: Corrupt ota_intent.json with old historical IDLE success must never certify TRIAL_BOUGHT_OK / RECONCILED."""
+        import json
+
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = pathlib.Path(td)
+            ota_dir = state_dir / "ota_images"
+            ota_dir.mkdir()
+            img_new = build_fake_tbyb_image(1, 24)
+            p_new = ota_dir / "v1.24.bin"
+            p_new.write_bytes(img_new)
+            sha_new = hashlib.sha256(img_new).hexdigest()
+
+            (state_dir / "ota_intent.json").write_text("{corrupt json", encoding="utf-8")
+
+            # Board is IDLE running 1.23, with an old historical UPD_STATUS result=1 detail=0 (TRIAL_BOUGHT_OK) to=1.22
+            board = FakeBoardPort(proto=5, version=(1 << 16) | 23, partitioned=True)
+            board.upd_state = 0
+            board.upd_result = 1
+            board.upd_detail = 0
+            board.upd_to = (1 << 16) | 22
+            board.upd_from = (1 << 16) | 21
+
+            core = BoardDaemonCore(
+                link_factory=lambda: pl.Link(board, timeout=0.02, tries=2),
+                state_dir=state_dir,
+                allowed_ota_dirs=(ota_dir,),
+                stop_lm_fn=self._stop_lm,
+            )
+            self.assertTrue(core.ota.corrupt_on_load)
+            self.assertIsNotNone(core.ota.intent)
+            self.assertEqual(core.ota.intent.state, "APPLY_UNCERTAIN")
+
+            # Before reconcile, preflight is blocked by APPLY_UNCERTAIN
+            pf_blocked = core.handle_request(
+                self.web, {"op": "ota_preflight", "params": {"image_path": str(p_new), "expected_sha256": sha_new}}
+            )
+            self.assertFalse(pf_blocked["ok"])
+            self.assertEqual(pf_blocked["error"], "APPLY_UNCERTAIN")
+
+            # Reconcile inspects live board state WITHOUT certifying TRIAL_BOUGHT_OK or saving RECONCILED
+            rec = core.handle_request(self.web, {"op": "ota_reconcile"})
+            self.assertTrue(rec["ok"], rec)
+            data = rec["data"]
+            self.assertEqual(data["classification"]["outcome"], "CORRUPT_INTENT_UNVERIFIED")
+            self.assertEqual(data["classification"]["raw_upd_outcome"], "TRIAL_BOUGHT_OK")
+            self.assertEqual(data["intent_state"], "INSPECTED_UNVERIFIED")
+            self.assertFalse(data["intent_verification"]["matched"])
+            self.assertIsNone(data["hist_deltas"])
+            saved = json.loads((state_dir / "ota_intent.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["state"], "INSPECTED_UNVERIFIED")
+
+            # Repeated reconcile & restart preserve INSPECTED_UNVERIFIED and never promote to TRIAL_BOUGHT_OK/RECONCILED
+            restarted = BoardDaemonCore(
+                link_factory=lambda: pl.Link(board, timeout=0.02, tries=2),
+                state_dir=state_dir,
+                allowed_ota_dirs=(ota_dir,),
+                stop_lm_fn=self._stop_lm,
+            )
+            self.assertFalse(restarted.ota.corrupt_on_load)
+            self.assertEqual(restarted.ota.intent.state, "INSPECTED_UNVERIFIED")
+            rec2 = restarted.handle_request(self.web, {"op": "ota_reconcile"})
+            self.assertTrue(rec2["ok"], rec2)
+            self.assertEqual(rec2["data"]["classification"]["outcome"], "CORRUPT_INTENT_UNVERIFIED")
+            self.assertEqual(rec2["data"]["intent_state"], "INSPECTED_UNVERIFIED")
+            self.assertFalse(rec2["data"]["intent_verification"]["matched"])
+
+            # Inspecting IDLE is not a permanent clearance if cleanup later fails.
+            board.upd_result, board.upd_detail = 3, pl.ERRORS.index("CLEANUP")
+            direct_pf = restarted.handle_request(self.web, {"op": "ota_preflight", "params": {
+                "image_path": str(p_new), "expected_sha256": sha_new}})
+            self.assertEqual(direct_pf["error"], "CLEANUP_FAILED")
+            self.assertEqual(restarted.handle_request(self.web, {"op": "ota_reconcile"})["data"]["intent_state"], "APPLY_UNCERTAIN")
+            self.assertEqual(restarted.handle_request(self.web, {"op": "ota_preflight", "params": {
+                "image_path": str(p_new), "expected_sha256": sha_new}})["error"], "APPLY_UNCERTAIN")
+
+            # Old sentinels may have been recorded as RECONCILED or ABORTED.
+            board.upd_result, board.upd_detail = 1, 0
+            for label in ("RECONCILED", "ABORTED"):
+                saved["state"] = label
+                (state_dir / "ota_intent.json").write_text(json.dumps(saved))
+                old = BoardDaemonCore(lambda: pl.Link(board, timeout=0.02, tries=2), state_dir=state_dir)
+                blocked = old.handle_request(self.web, {"op": "ota_preflight", "params": {
+                    "image_path": str(p_new), "expected_sha256": sha_new}})
+                self.assertEqual(blocked["error"], "APPLY_UNCERTAIN")
+                rec_old = old.handle_request(self.web, {"op": "ota_reconcile"})["data"]
+                self.assertEqual(rec_old["classification"]["outcome"], "CORRUPT_INTENT_UNVERIFIED")
+                self.assertFalse(rec_old["intent_verification"]["matched"])
+                self.assertEqual(rec_old["intent_state"], "INSPECTED_UNVERIFIED")
+
+            # Valid JSON with no real partition identity is not evidence of a slot change.
+            saved.update(target_version=board.version, prior_partition="unknown", expected_sha256=sha_new,
+                         state="ACCEPTED", prior_hist_words=[0] * 16)
+            (state_dir / "ota_intent.json").write_text(json.dumps(saved))
+            broken = BoardDaemonCore(lambda: pl.Link(board, timeout=0.02, tries=2), state_dir=state_dir)
+            self.assertTrue(broken.ota.corrupt_on_load)
+            self.assertEqual(broken.handle_request(self.web, {"op":"ota_reconcile"})["data"]["classification"]["outcome"],
+                             "CORRUPT_INTENT_UNVERIFIED")
+
+            # Corrupt intent + CLEANUP_FAILED (result=3, detail=CLEANUP) MUST keep APPLY_UNCERTAIN and auto_reset_forbidden=True
+            (state_dir / "ota_intent.json").write_text("{corrupt again", encoding="utf-8")
+            board.upd_result = 3
+            board.upd_detail = pl.ERRORS.index("CLEANUP")
+            core_cf = BoardDaemonCore(
+                link_factory=lambda: pl.Link(board, timeout=0.02, tries=2),
+                state_dir=state_dir,
+                allowed_ota_dirs=(ota_dir,),
+                stop_lm_fn=self._stop_lm,
+            )
+            rec_cf = core_cf.handle_request(self.web, {"op": "ota_reconcile"})
+            self.assertTrue(rec_cf["ok"], rec_cf)
+            self.assertEqual(rec_cf["data"]["classification"]["outcome"], "CORRUPT_INTENT_CLEANUP_FAILED")
+            self.assertTrue(rec_cf["data"]["classification"]["auto_reset_forbidden"])
+            self.assertEqual(rec_cf["data"]["intent_state"], "APPLY_UNCERTAIN")
+            pf_cf = core_cf.handle_request(
+                self.web, {"op": "ota_preflight", "params": {"image_path": str(p_new), "expected_sha256": sha_new}}
+            )
+            self.assertFalse(pf_cf["ok"])
+            self.assertEqual(pf_cf["error"], "APPLY_UNCERTAIN")
+
+    def test_shot_idle_is_not_manual_off_and_restart_parks_owned_beam(self):
+        for live in (False, True):
+            with self.subTest(live=live), tempfile.TemporaryDirectory() as td:
+                state_dir = pathlib.Path(td)
+                board = FakeBoardPort(proto=5, version=(1 << 16) | 63)
+                def make():
+                    return BoardDaemonCore(lambda: pl.Link(board, timeout=0.02, tries=2), state_dir)
+                def rpc(core, peer, op, **params):
+                    return core.handle_request(peer, {"op": op, "params": params})
+                core = make()
+                core.connect_and_reconcile()
+                self.assertTrue(rpc(core, self.cam, "acquire_lease", kind="SHOT_SESSION")["ok"])
+                self.assertTrue(rpc(core, self.cam, "set_cameras_ready", ready=True)["ok"])
+                if live:
+                    board.cli_overrides["strobe live"] = ("live : *** ARMED *** for 2 s\n"
+                        "staircase: proven to level 437\ncap : level 462\nmay fire : yes\n")
+                    self.assertTrue(rpc(core, self.cam, "verify_live_readiness")["data"]["attested"])
+                self.assertTrue(rpc(core, self.cam, "arm_shot", strobe_live=live, enable_beam_for_dry=not live)["ok"])
+                marker = state_dir / "reconcile_required.json"
+                if live:
+                    # Multiple shots in one supervised live session need not turn off manual live.
+                    self.assertTrue(rpc(core, self.cam, "disarm_shot")["ok"])
+                self.assertTrue(marker.is_file())
+                restarted = make()
+                self.assertEqual(rpc(restarted, self.cam, "acquire_lease", kind="SHOT_SESSION")["error"], "RECONCILE_REQUIRED")
+                if not live:
+                    board.cli_overrides["beam off"] = "unverified"
+                self.assertFalse(rpc(restarted, self.web, "reconcile")["ok"])
+                self.assertTrue(marker.is_file())
+                board.cli_overrides.update({"strobe live": "live : OFF", "beam off": "beam off"})
+                board.cli_overrides["shot disarm"] = ""
+                self.assertFalse(rpc(restarted, self.web, "reconcile")["ok"])
+                self.assertTrue(marker.is_file())
+                board.cli_overrides["shot disarm"] = "shot IDLE."
+                board.executed_commands.clear()
+                self.assertTrue(rpc(restarted, self.web, "reconcile")["ok"])
+                for command in ("strobe live off", "strobe live", "shot disarm"):
+                    self.assertIn(command, board.executed_commands)
+                if not live:
+                    self.assertIn("beam off", board.executed_commands)
+                self.assertFalse(marker.exists())
+                self.assertFalse(make().leases.reconcile_required)
+
+    def test_recovery_requires_positive_manual_off_even_without_live_shot_capability(self):
+        for proto, minor in ((4, 23), (5, 46)):
+            with self.subTest(proto=proto), tempfile.TemporaryDirectory() as td:
+                state = pathlib.Path(td)
+                marker = state / "reconcile_required.json"
+                marker.write_text('{"live_uncertain":true}', encoding="utf-8")  # older marker
+                board = FakeBoardPort(proto=proto, version=(1 << 16) | minor)
+                board.cli_overrides["strobe live"] = "live : *** ARMED ***"
+                core = BoardDaemonCore(lambda: pl.Link(board, timeout=0.02, tries=2), state)
+                self.assertFalse(core.handle_request(self.web, {"op": "reconcile"})["ok"])
+                self.assertTrue(marker.exists())
+                self.assertIn("strobe live", board.executed_commands)
+                self.assertIn("beam off", board.executed_commands)
+                self.assertEqual("shot disarm" in board.executed_commands, proto >= 5)
+                board.cli_overrides["strobe live"] = "live : OFF"
+                self.assertTrue(core.handle_request(self.web, {"op": "reconcile"})["ok"])
+                self.assertFalse(marker.exists())
+
+    def test_f8_valid_journal_supervised_disarm_failure_and_outage_survive_restarts(self) -> None:
+        """F8: Failed supervised OFF or live-arm transport outage must persist across restarts with intact journal."""
+        import json
+
+        # Case A: Supervised owner disconnects and `strobe live off` is refused (valid ticket_journal.json)
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = pathlib.Path(td)
+            board = FakeBoardPort(proto=5, version=(1 << 16) | 63, partitioned=True)
+            make_core = lambda: BoardDaemonCore(
+                link_factory=lambda: pl.Link(board, timeout=0.02, tries=2),
+                state_dir=state_dir,
+                stop_lm_fn=self._stop_lm,
+            )
+
+            core1 = make_core()
+            core1.connect_and_reconcile()
+            web1 = PeerIdentity(uid=1002, gid=1002, pid=3001, role=PeerRole.WEB, conn_id=50)
+            self.assertTrue(core1.handle_request(web1, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})["ok"])
+            board.cli_overrides["strobe live off"] = "REFUSED: busy\n"
+            core1.on_client_disconnect(web1)
+            self.assertTrue(core1.leases.reconcile_required)
+            self.assertEqual(core1.journal.unresolved_records(), [])
+            self.assertTrue((state_dir / "reconcile_required.json").exists())
+            r_pre = core1.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
+            self.assertFalse(r_pre["ok"])
+            self.assertEqual(r_pre["error"], "RECONCILE_REQUIRED")
+
+            # Restart against same state dir with intact journal -> MUST still refuse SHOT_SESSION!
+            board.cli_overrides["strobe live off"] = "live OFF: gate 0, engine stopped, GPIO25 low. Watchdog now off.\n"
+            core2 = make_core()
+            core2.connect_and_reconcile()
+            self.assertTrue(core2.leases.reconcile_required)
+            self.assertFalse(core2.journal.corrupt_on_load)
+            r_boot2 = core2.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
+            self.assertFalse(r_boot2["ok"])
+            self.assertEqual(r_boot2["error"], "RECONCILE_REQUIRED")
+
+            # Explicit reconcile with failed `strobe live` OFF readback (still ARMED) MUST fail & keep latch!
+            board.cli_overrides["strobe live"] = "live     : *** ARMED *** for 5 s\n"
+            board.executed_commands.clear()
+            rec_bad_rb = core2.handle_request(self.web, {"op": "reconcile"})
+            self.assertFalse(rec_bad_rb["ok"])
+            self.assertEqual(rec_bad_rb["error"], "RECONCILE_FAILED")
+            self.assertIn("strobe live off", board.executed_commands)
+            self.assertIn("strobe live", board.executed_commands)
+            self.assertTrue((state_dir / "reconcile_required.json").exists())
+
+            # Another restart MUST STILL refuse SHOT_SESSION!
+            core3 = make_core()
+            core3.connect_and_reconcile()
+            self.assertTrue(core3.leases.reconcile_required)
+            r_boot3 = core3.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
+            self.assertFalse(r_boot3["ok"])
+            self.assertEqual(r_boot3["error"], "RECONCILE_REQUIRED")
+
+            # Verified two-stop reconcile (`strobe live off` + `strobe live` OFF + `shot disarm`) clears latch!
+            board.cli_overrides["strobe live"] = "live     : OFF\n"
+            board.executed_commands.clear()
+            rec_ok = core3.handle_request(self.web, {"op": "reconcile"})
+            self.assertTrue(rec_ok["ok"], rec_ok)
+            self.assertIn("strobe live off", board.executed_commands)
+            self.assertIn("strobe live", board.executed_commands)
+            self.assertIn("shot disarm", board.executed_commands)
+            self.assertFalse(core3.leases.reconcile_required)
+            self.assertFalse((state_dir / "reconcile_required.json").exists())
+            self.assertTrue(core3.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["ok"])
+
+            # Next restart after clean reconcile starts clean and grants SHOT_SESSION
+            core4 = make_core()
+            core4.connect_and_reconcile()
+            self.assertFalse(core4.leases.reconcile_required)
+            self.assertTrue(core4.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["ok"])
+
+        # Case B: Acknowledged `strobe live on confirm` + transport outage on disconnect -> survives restart
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = pathlib.Path(td)
+            board = FakeBoardPort(proto=5, version=(1 << 16) | 63, partitioned=True)
+            board.cli_overrides["strobe live on confirm"] = "LIVE: ARMED. Gate 0;\n"
+            board.cli_overrides["strobe live"] = "live     : OFF\n"
+            make_core = lambda: BoardDaemonCore(
+                link_factory=lambda: pl.Link(board, timeout=0.02, tries=2),
+                state_dir=state_dir,
+                stop_lm_fn=self._stop_lm,
+            )
+
+            core1 = make_core()
+            core1.connect_and_reconcile()
+            web1 = PeerIdentity(uid=1002, gid=1002, pid=3002, role=PeerRole.WEB, conn_id=51)
+            self.assertTrue(core1.handle_request(web1, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})["ok"])
+            r_arm = core1.handle_request(
+                web1, {"op": "run_supervised_cli", "params": {"command": "strobe live on confirm"}}
+            )
+            self.assertTrue(r_arm["ok"], r_arm)
+            self.assertTrue((state_dir / "reconcile_required.json").exists())
+            latch_data = json.loads((state_dir / "reconcile_required.json").read_text(encoding="utf-8"))
+            self.assertTrue(latch_data["live_uncertain"])
+
+            # Transport outage during disconnect leaves zero unresolved tickets & intact journal
+            board.fail_io = True
+            core1.on_client_disconnect(web1)
+            self.assertTrue(core1.leases.reconcile_required)
+            self.assertEqual(core1.journal.unresolved_records(), [])
+
+            # Transport recovers and daemon restarts -> MUST still latch and run full two-stop reconcile!
+            board.fail_io = False
+            core2 = make_core()
+            core2.connect_and_reconcile()
+            self.assertTrue(core2.leases.reconcile_required)
+            self.assertFalse(core2.journal.corrupt_on_load)
+            r_ref = core2.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
+            self.assertFalse(r_ref["ok"])
+            self.assertEqual(r_ref["error"], "RECONCILE_REQUIRED")
+
+            board.executed_commands.clear()
+            self.assertTrue(core2.handle_request(self.web, {"op": "reconcile"})["ok"])
+            self.assertIn("strobe live off", board.executed_commands)
+            self.assertIn("strobe live", board.executed_commands)
+            self.assertIn("shot disarm", board.executed_commands)
+            self.assertFalse((state_dir / "reconcile_required.json").exists())
+
+            # Case C: Failed latch write BEFORE `strobe live on confirm` refuses arm before touching UART!
+            board.executed_commands.clear()
+            web2 = PeerIdentity(uid=1002, gid=1002, pid=3003, role=PeerRole.WEB, conn_id=52)
+            self.assertTrue(core2.handle_request(web2, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})["ok"])
+            with patch("pitrac_boardd.daemon.atomic_write_json", side_effect=OSError("ENOSPC")):
+                r_enospc = core2.handle_request(
+                    web2, {"op": "run_supervised_cli", "params": {"command": "strobe live on confirm"}}
+                )
+            self.assertFalse(r_enospc["ok"])
+            self.assertNotIn("strobe live on confirm", board.executed_commands)
+
+    @patch("pitrac_boardd.daemon._camera_lock_held", new=nullcontext)  # protocol-only fake
+    def test_f16_ota_abort_reports_staged_version_and_aborted_reconcile_outcome(self) -> None:
+        """F16: abort_staged decodes upd['version'] and ABORTED reconcile never reports historical TRIAL_BOUGHT_OK."""
+        with tempfile.TemporaryDirectory() as td:
+            state_dir = pathlib.Path(td)
+            ota_dir = state_dir / "ota_images"
+            ota_dir.mkdir()
+            img_124 = build_fake_tbyb_image(1, 24)
+            p_124 = ota_dir / "v1.24.bin"
+            p_124.write_bytes(img_124)
+            sha_124 = hashlib.sha256(img_124).hexdigest()
+
+            # Running 1.23 with a prior historical MCU install note (1.22 -> 1.23 TRIAL_BOUGHT_OK)
+            board = FakeBoardPort(proto=5, version=(1 << 16) | 23, partitioned=True)
+            board.upd_state = 0
+            board.upd_result = 1
+            board.upd_detail = 0
+            board.upd_from = (1 << 16) | 22
+            board.upd_to = (1 << 16) | 23
+
+            make_core = lambda: BoardDaemonCore(
+                link_factory=lambda: pl.Link(board, timeout=0.02, tries=2),
+                state_dir=state_dir,
+                allowed_ota_dirs=(ota_dir,),
+                stop_lm_fn=self._stop_lm,
+            )
+
+            # Sequence A: Refused UPD_BEGIN -> zero aborts sent, ABORTED intent, reconcile reports UPDATE_ABORTED
+            core_a = make_core()
+            core_a.connect_and_reconcile()
+            self.assertTrue(core_a.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "OTA_UPDATE"}})["ok"])
+            board.upd_abort_calls = 0
+            board.force_upd_begin_error = pl.ERRORS.index("STATE")
+            r_ref = core_a.handle_request(
+                self.web, {"op": "ota_apply", "params": {"image_path": str(p_124), "expected_sha256": sha_124}}
+            )
+            self.assertFalse(r_ref["ok"])
+            self.assertEqual(r_ref["error"], "STAGE_FAILED")
+            self.assertEqual(board.upd_abort_calls, 0)
+
+            for label, daemon_inst in (("immediate", core_a), ("restarted", make_core())):
+                rec = daemon_inst.handle_request(self.web, {"op": "ota_reconcile"})
+                self.assertTrue(rec["ok"], (label, rec))
+                data = rec["data"]
+                self.assertEqual(data["intent_state"], "ABORTED", label)
+                self.assertEqual(data["classification"]["outcome"], "UPDATE_ABORTED", label)
+                self.assertEqual(data["classification"]["raw_upd_outcome"], "TRIAL_BOUGHT_OK", label)
+                self.assertEqual(data["classification"]["historical_upd_result"]["outcome"], "TRIAL_BOUGHT_OK", label)
+                self.assertEqual(data["classification"]["historical_upd_result"]["to_version"], "1.23", label)
+                self.assertIsNotNone(data["intent_verification"], label)
+                self.assertFalse(data["intent_verification"]["matched"], label)
+                self.assertTrue(data["intent_verification"]["aborted"], label)
+                self.assertEqual(data["intent_verification"]["attempted_target_version"], "1.24", label)
+
+            # Sequence B: Real framed transfer reaches STAGED (state=2, version=1.24), then exits before APPLY;
+            # confirmed operator ota_abort must report prior_staged_version="1.24" and post-restart reconcile
+            # must report UPDATE_ABORTED (never TRIAL_BOUGHT_OK).
+            board.force_upd_begin_error = None
+            link = pl.Link(board, timeout=0.02, tries=2)
+            staged_ver = pl.send_image(link, img_124, out=lambda _msg: None)
+            self.assertEqual(staged_ver, (1 << 16) | 24)
+            st_staged = link.upd_status()
+            self.assertEqual(st_staged["state"], 2)
+            self.assertEqual(st_staged["version"], (1 << 16) | 24)
+
+            core_b = make_core()
+            core_b.connect_and_reconcile()
+            self.assertTrue(core_b.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "OTA_UPDATE"}})["ok"])
+            # While still STAGED, reconcile reports UPDATE_PENDING (not TRIAL_BOUGHT_OK or UPDATE_ABORTED)
+            rec_pend = core_b.handle_request(self.web, {"op": "ota_reconcile"})
+            self.assertEqual(rec_pend["data"]["classification"]["outcome"], "UPDATE_PENDING")
+
+            r_ab = core_b.handle_request(self.web, {"op": "ota_abort", "params": {"confirm_abort": True}})
+            self.assertTrue(r_ab["ok"], r_ab)
+            self.assertTrue(r_ab["data"]["aborted"])
+            self.assertEqual(r_ab["data"]["prior_staged_version"], "1.24")
+            self.assertEqual(r_ab["data"]["upd_state"], "idle")
+            self.assertEqual(r_ab["data"]["intent_state"], "ABORTED")
+
+            # Restart after confirmed abort -> reconcile reports UPDATE_ABORTED + labeled historical note
+            core_b2 = make_core()
+            rec_b2 = core_b2.handle_request(self.web, {"op": "ota_reconcile"})
+            self.assertTrue(rec_b2["ok"], rec_b2)
+            self.assertEqual(rec_b2["data"]["classification"]["outcome"], "UPDATE_ABORTED")
+            self.assertEqual(rec_b2["data"]["classification"]["raw_upd_outcome"], "TRIAL_BOUGHT_OK")
+            self.assertEqual(rec_b2["data"]["intent_state"], "ABORTED")
+            self.assertFalse(rec_b2["data"]["intent_verification"]["matched"])
+
+            # CLEANUP_FAILED warning is still preserved even when host intent is ABORTED!
+            board.upd_result = 3
+            board.upd_detail = pl.ERRORS.index("CLEANUP")
+            rec_cf = core_b2.handle_request(self.web, {"op": "ota_reconcile"})
+            self.assertEqual(rec_cf["data"]["classification"]["outcome"], "CLEANUP_FAILED")
+            self.assertTrue(rec_cf["data"]["classification"]["auto_reset_forbidden"])
+
+
+    def test_observed_abort_survives_without_matching_upload_intent(self) -> None:
+        from pitrac_boardd.ota import OtaError, OtaOrchestrator
+
+        for prior_target in (None, 24):
+            with self.subTest(prior_target=prior_target), tempfile.TemporaryDirectory() as td:
+                root = pathlib.Path(td)
+                def reopen():
+                    return OtaOrchestrator(root / "ota_intent.json", allowed_image_dirs=(root,))
+
+                board = FakeBoardPort()
+                board.upd_result, board.upd_from, board.upd_to = 1, (1 << 16) | 22, board.version
+                link = pl.Link(board, timeout=0.02, tries=2)
+                ota = reopen()
+                if prior_target is not None:
+                    img = build_fake_tbyb_image(1, prior_target)
+                    path = root / "first.bin"
+                    path.write_bytes(img)
+                    board.force_upd_begin_error = pl.ERRORS.index("STATE")
+                    with self.assertRaises(OtaError) as refused:
+                        ota.stage_and_apply(link, path, hashlib.sha256(img).hexdigest())
+                    self.assertEqual(refused.exception.code, "STAGE_FAILED")
+                    self.assertEqual(board.upd_abort_calls, 0)
+                    board.force_upd_begin_error = None
+
+                # Another transport staged 1.25; a prior 1.24 receipt (if any) is not its manifest.
+                pl.send_image(link, build_fake_tbyb_image(1, 25), out=lambda _: None)
+                self.assertEqual(ota.reconcile(link)["classification"]["outcome"], "UPDATE_PENDING")
+                reply = ota.abort_staged(link, confirm_abort=True)
+                self.assertEqual((reply["prior_staged_version"], reply["intent_state"]), ("1.25", "ABORTED"))
+                self.assertEqual(board.upd_abort_calls, 1)
+                for current in (ota, reopen()):
+                    result = current.reconcile(link)
+                    self.assertIsNone(result["hist_deltas"])  # Cannot borrow the other transfer's baseline.
+                    self.assertFalse(result["intent_verification"]["matched"])
+                    self.assertEqual(result["intent_verification"]["attempted_target_version"], "1.25")
+                    self.assertEqual(result["classification"]["outcome"], "UPDATE_ABORTED")
+                    history = result["classification"]["historical_upd_result"]
+                    self.assertEqual((history["result_code"], history["outcome"], history["to_version"]),
+                                     (1, "TRIAL_BOUGHT_OK", "1.23"))
+                    self.assertEqual(history["human_detail"], pl.result_detail(1, 0))
+
+
+    def test_aborting_other_stage_does_not_resolve_an_uncertain_apply(self) -> None:
+        from pitrac_boardd.ota import OtaError, OtaOrchestrator
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            def reopen():
+                return OtaOrchestrator(root / "ota_intent.json", allowed_image_dirs=(root,))
+
+            board = FakeBoardPort()
+            link = pl.Link(board, timeout=0.02, tries=2)
+            image = build_fake_tbyb_image(1, 24)
+            path = root / "a.bin"
+            path.write_bytes(image)
+            digest = hashlib.sha256(image).hexdigest()
+            ota = reopen()
+            board.drop_next_apply_reply = True
+            with self.assertRaises(OtaError) as uncertain:
+                ota.stage_and_apply(link, path, digest)
+            self.assertEqual(uncertain.exception.code, "APPLY_UNCERTAIN")
+            board.upd_state = 0  # Board returns without matching completion evidence for A.
+            pl.send_image(link, build_fake_tbyb_image(1, 25), out=lambda _: None)
+            cancelled = ota.abort_staged(link, confirm_abort=True)
+            self.assertEqual((cancelled["prior_staged_version"], cancelled["intent_state"]), ("1.25", "APPLY_UNCERTAIN"))
+            restarted = reopen()
+            with self.assertRaises(OtaError) as blocked:
+                restarted.preflight(link, path, digest)
+            self.assertEqual(blocked.exception.code, "APPLY_UNCERTAIN")
+            status = restarted.reconcile(link)
+            self.assertEqual(status["classification"]["outcome"], "INTENT_MISMATCH")
+            self.assertEqual(status["intent_verification"]["target_version"], "1.24")
+            self.assertEqual(status["last_aborted_staged_version"], "1.25")
+            self.assertFalse(status["intent_verification"]["matched"])
+
+    def test_f16_same_version_different_sha_abort_never_settles_uncertain_apply(self) -> None:
+        """F16 residual: Aborting same-version/same-size binary B must never settle APPLY_UNCERTAIN intent A."""
+        from pitrac_boardd.ota import OtaError, OtaOrchestrator
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            def reopen():
+                return OtaOrchestrator(root / "ota_intent.json", allowed_image_dirs=(root,))
+
+            # Build two valid 1.66 / 4096-byte TBYB binaries with DIFFERENT SHA-256 digests
+            img_a = bytearray(build_fake_tbyb_image(1, 66, size=4096))
+            img_b = bytearray(build_fake_tbyb_image(1, 66, size=4096))
+            img_a[-4:] = b"AAAA"
+            img_b[-4:] = b"BBBB"
+            bytes_a, bytes_b = bytes(img_a), bytes(img_b)
+            sha_a = hashlib.sha256(bytes_a).hexdigest().upper()
+            sha_b = hashlib.sha256(bytes_b).hexdigest().upper()
+            self.assertNotEqual(sha_a, sha_b)
+            path_a = root / "v1.66_a.bin"
+            path_b = root / "v1.66_b.bin"
+            path_a.write_bytes(bytes_a)
+            path_b.write_bytes(bytes_b)
+
+            board = FakeBoardPort(proto=5, version=(1 << 16) | 63, partitioned=True)
+            link = pl.Link(board, timeout=0.02, tries=2)
+            ota = reopen()
+
+            # 1) Apply A with lost reply -> APPLY_UNCERTAIN persisted with SHA-A
+            board.drop_next_apply_reply = True
+            with self.assertRaises(OtaError) as unc:
+                ota.stage_and_apply(link, path_a, sha_a)
+            self.assertEqual(unc.exception.code, "APPLY_UNCERTAIN")
+            self.assertEqual(ota.intent.expected_sha256, sha_a)
+
+            # 2) MCU boots A on partition B (running 1.66, 1.63 -> 1.66 TRIAL_BOUGHT_OK, boots +1)
+            board.version = (1 << 16) | 66
+            board.boot_partition = 1
+            board.hist[0] += 1
+            board.upd_state = 0
+            board.upd_result = 1
+            board.upd_detail = 0
+            board.upd_from = (1 << 16) | 63
+            board.upd_to = (1 << 16) | 66
+
+            # 3) Independently stage same-version/same-size B and confirm operator abort
+            pl.send_image(link, bytes_b, out=lambda _: None)
+            self.assertEqual(hashlib.sha256(board.upd_buf).hexdigest().upper(), sha_b)
+            board.upd_abort_calls = 0
+            cancelled = ota.abort_staged(link, confirm_abort=True)
+            self.assertEqual(board.upd_abort_calls, 1)
+            self.assertTrue(cancelled["aborted"])
+            self.assertTrue(cancelled["observed_abort_only"])
+            self.assertEqual(cancelled["prior_staged_version"], "1.66")
+            self.assertEqual(cancelled["intent_state"], "APPLY_UNCERTAIN")
+
+            # 4) Reopen: A is STILL APPLY_UNCERTAIN with SHA-A and STILL blocks preflight!
+            restarted = reopen()
+            self.assertEqual(restarted.intent.expected_sha256, sha_a)
+            self.assertEqual(restarted.intent.state, "APPLY_UNCERTAIN")
+            with self.assertRaises(OtaError) as blocked:
+                restarted.preflight(link, path_b, sha_b, allow_non_newer=True)
+            self.assertEqual(blocked.exception.code, "APPLY_UNCERTAIN")
+
+            # 5) Reconciling A against booted A still matches TRIAL_BOUGHT_OK (not lost as ABORTED)!
+            rec = restarted.reconcile(link)
+            self.assertEqual(rec["classification"]["outcome"], "TRIAL_BOUGHT_OK")
+            self.assertTrue(rec["intent_verification"]["matched"])
+            self.assertEqual(rec["intent_state"], "RECONCILED")
+            self.assertEqual(rec["last_aborted_staged_version"], "1.66")
+
+    def test_f18_interrupted_pre_apply_staging_neither_locks_out_nor_falsely_certifies(self) -> None:
+        """F18: Pre-APPLY STAGING interruption must never write RECONCILE_MISMATCH lockout or false RECONCILED."""
+        from pitrac_boardd.ota import OtaError, OtaIntent, OtaOrchestrator
+
+        # Counterexample A: 240 B interrupted transfer -> power-cycled IDLE on 1.63 / A with 1.62->1.63 history
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            img_166 = build_fake_tbyb_image(1, 66, size=4096)
+            path_166 = root / "v1.66.bin"
+            path_166.write_bytes(img_166)
+            sha_166 = hashlib.sha256(img_166).hexdigest().upper()
+
+            board = FakeBoardPort(proto=5, version=(1 << 16) | 63, partitioned=True)
+            board.upd_state = 0
+            board.upd_result = 1
+            board.upd_detail = 0
+            board.upd_from = (1 << 16) | 62
+            board.upd_to = (1 << 16) | 63
+            link = pl.Link(board, timeout=0.02, tries=2)
+            ota = OtaOrchestrator(root / "ota_intent.json", allowed_image_dirs=(root,))
+
+            # Simulate durable STAGING saved before a 240-byte partial transfer crash (0 APPLY calls)
+            prior_hist = list(board.hist)
+            ota._save_intent(
+                OtaIntent(
+                    target_version=(1 << 16) | 66,
+                    target_version_str="1.66",
+                    expected_sha256=sha_166,
+                    prior_version=(1 << 16) | 63,
+                    prior_version_str="1.63",
+                    prior_partition="A",
+                    prior_hist_words=prior_hist,
+                    state="STAGING",
+                    created_at="2026-12-05T00:00:00+00:00",
+                    updated_at="2026-12-05T00:00:00+00:00",
+                )
+            )
+            # While MCU is still RECEIVING (state=1, 240 B), reconcile reports UPDATE_PENDING & keeps STAGING
+            board.upd_state = 1
+            board.upd_buf = bytearray(img_166[:240])
+            rec_recv = ota.reconcile(link)
+            self.assertEqual(rec_recv["classification"]["outcome"], "UPDATE_PENDING")
+            self.assertEqual(rec_recv["intent_state"], "STAGING")
+
+            # Power restored on original 1.63 / A: MCU IDLE, empty volatile stage, 1 extra boot, old 1.62->1.63 note
+            board.upd_state = 0
+            board.upd_buf.clear()
+            board.hist[0] += 1
+
+            reopened = OtaOrchestrator(root / "ota_intent.json", allowed_image_dirs=(root,))
+            rec_idle = reopened.reconcile(link)
+            self.assertEqual(rec_idle["classification"]["outcome"], "STAGING_INTERRUPTED")
+            self.assertEqual(rec_idle["classification"]["raw_upd_outcome"], "TRIAL_BOUGHT_OK")
+            self.assertEqual(rec_idle["classification"]["historical_upd_result"]["to_version"], "1.63")
+            self.assertFalse(rec_idle["intent_verification"]["matched"])
+            self.assertTrue(rec_idle["intent_verification"]["pre_apply_interrupted"])
+            self.assertTrue(rec_idle["intent_verification"]["apply_never_sent"])
+            self.assertEqual(rec_idle["intent_state"], "ABORTED")
+
+            # Restarted reconcile stays non-success ABORTED, and a fresh preflight succeeds (no lockout!)
+            reopened2 = OtaOrchestrator(root / "ota_intent.json", allowed_image_dirs=(root,))
+            rec_idle2 = reopened2.reconcile(link)
+            self.assertEqual(rec_idle2["classification"]["outcome"], "UPDATE_ABORTED")
+            self.assertEqual(rec_idle2["intent_state"], "ABORTED")
+            pf = reopened2.preflight(link, path_166, sha_166)
+            self.assertTrue(pf["ok"])
+
+        # Counterexample B: Pre-existing 1.63->1.66 history + partner 1.66 boot MUST NEVER certify STAGING as RECONCILED!
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            img_166 = build_fake_tbyb_image(1, 66, size=4096)
+            sha_166 = hashlib.sha256(img_166).hexdigest().upper()
+
+            board = FakeBoardPort(proto=5, version=(1 << 16) | 63, partitioned=True)
+            prior_hist = list(board.hist)
+            ota = OtaOrchestrator(root / "ota_intent.json", allowed_image_dirs=(root,))
+            ota._save_intent(
+                OtaIntent(
+                    target_version=(1 << 16) | 66,
+                    target_version_str="1.66",
+                    expected_sha256=sha_166,
+                    prior_version=(1 << 16) | 63,
+                    prior_version_str="1.63",
+                    prior_partition="A",
+                    prior_hist_words=prior_hist,
+                    state="STAGING",
+                    created_at="2026-12-05T00:00:00+00:00",
+                    updated_at="2026-12-05T00:00:00+00:00",
+                )
+            )
+            # Board boots pre-existing 1.66 / B with pre-existing 1.63->1.66 TRIAL_BOUGHT_OK (0 APPLY calls!)
+            board.version = (1 << 16) | 66
+            board.boot_partition = 1
+            board.hist[0] += 1
+            board.upd_state = 0
+            board.upd_result = 1
+            board.upd_detail = 0
+            board.upd_from = (1 << 16) | 63
+            board.upd_to = (1 << 16) | 66
+            link = pl.Link(board, timeout=0.02, tries=2)
+
+            reopened = OtaOrchestrator(root / "ota_intent.json", allowed_image_dirs=(root,))
+            rec = reopened.reconcile(link)
+            self.assertEqual(rec["classification"]["outcome"], "STAGING_INTERRUPTED")
+            self.assertEqual(rec["classification"]["raw_upd_outcome"], "TRIAL_BOUGHT_OK")
+            self.assertFalse(rec["intent_verification"]["matched"])
+            self.assertTrue(rec["intent_verification"]["apply_never_sent"])
+            self.assertEqual(rec["intent_state"], "ABORTED")
+            self.assertNotEqual(rec["intent_state"], "RECONCILED")
+
+            # CLEANUP_FAILED warning still preserved when STAGING is interrupted
+            ota2 = OtaOrchestrator(root / "ota_intent_cf.json", allowed_image_dirs=(root,))
+            ota2._save_intent(
+                OtaIntent(
+                    target_version=(1 << 16) | 66,
+                    target_version_str="1.66",
+                    expected_sha256=sha_166,
+                    prior_version=(1 << 16) | 63,
+                    prior_version_str="1.63",
+                    prior_partition="A",
+                    prior_hist_words=prior_hist,
+                    state="STAGING",
+                    created_at="2026-12-05T00:00:00+00:00",
+                    updated_at="2026-12-05T00:00:00+00:00",
+                )
+            )
+            board.upd_result = 3
+            board.upd_detail = pl.ERRORS.index("CLEANUP")
+            rec_cf = ota2.reconcile(link)
+            self.assertEqual(rec_cf["classification"]["outcome"], "CLEANUP_FAILED")
+            self.assertTrue(rec_cf["classification"]["auto_reset_forbidden"])
+            self.assertEqual(rec_cf["intent_state"], "STAGING")
+
+
+    def test_failed_applying_write_keeps_live_and_reopened_staging_in_agreement(self):
+        from pitrac_boardd.ota import OtaOrchestrator, atomic_write_json
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            state_path = root / "ota_intent.json"
+            ota = OtaOrchestrator(state_path, allowed_image_dirs=(root,))
+            image = build_fake_tbyb_image(1, 68)
+            path = root / "candidate.bin"
+            path.write_bytes(image)
+            sha = hashlib.sha256(image).hexdigest()
+            board = FakeBoardPort()
+            link = pl.Link(board, timeout=0.02, tries=2)
+
+            def write_intent(dest, payload):
+                if payload["state"] == "APPLYING":
+                    raise OSError("no space for APPLYING marker")
+                atomic_write_json(dest, payload)
+
+            with patch("pitrac_boardd.ota.atomic_write_json", side_effect=write_intent), \
+                    patch.object(link, "apply", side_effect=AssertionError("APPLY must not be sent")) as apply:
+                with self.assertRaisesRegex(OSError, "no space"):
+                    ota.stage_and_apply(link, path, sha)
+                apply.assert_not_called()
+            self.assertEqual(link.upd_status()["state"], 2)
+            reopened = OtaOrchestrator(state_path, allowed_image_dirs=(root,))
+            self.assertEqual(ota.intent, reopened.intent)
+            self.assertEqual(ota.intent.state, "STAGING")
+            self.assertEqual(ota.reconcile(link)["classification"]["outcome"], "UPDATE_PENDING")
+            self.assertEqual(ota.abort_staged(link, confirm_abort=True)["intent_state"], "ABORTED")
+            self.assertFalse(ota.reconcile(link)["intent_verification"]["matched"])
+            self.assertTrue(ota.preflight(link, path, sha)["ok"])
+
+    def test_pre_apply_abort_retires_host_staging_without_claiming_payload_identity(self):
+        from pitrac_boardd.ota import OtaOrchestrator
+
+        class TransferInterrupted(BaseException):
+            pass  # Model process exit without the ordinary exception cleanup.
+
+        for external_minor in (68, 69):
+            with self.subTest(external_minor=external_minor), tempfile.TemporaryDirectory() as td:
+                root = pathlib.Path(td)
+                def reopen():
+                    return OtaOrchestrator(root / "ota_intent.json", allowed_image_dirs=(root,))
+
+                image_a = build_fake_tbyb_image(1, 68)
+                path = root / "a.bin"
+                path.write_bytes(image_a)
+                sha_a = hashlib.sha256(image_a).hexdigest()
+                board = FakeBoardPort()
+                link = pl.Link(board, timeout=0.02, tries=2)
+                write_chunk = link.data
+                def interrupt(*args, **kwargs):
+                    write_chunk(*args, **kwargs)
+                    raise TransferInterrupted
+
+                with patch.object(link, "data", side_effect=interrupt):
+                    with self.assertRaises(TransferInterrupted):
+                        reopen().stage_and_apply(link, path, sha_a)
+                self.assertEqual(reopen().intent.state, "STAGING")
+                self.assertGreater(len(board.upd_buf), 0)
+                image_b = bytearray(build_fake_tbyb_image(1, external_minor))
+                image_b[-1] ^= 1
+                pl.send_image(link, bytes(image_b), out=lambda _: None)
+                self.assertEqual(board.upd_buf, image_b)
+                self.assertNotEqual(hashlib.sha256(image_b).hexdigest(), sha_a)
+                receipt = reopen().abort_staged(link, confirm_abort=True)
+                self.assertTrue(receipt["observed_abort_only"])
+                self.assertEqual(receipt["prior_staged_version"], f"1.{external_minor}")
+                current = reopen()
+                self.assertEqual(current.intent.expected_sha256.lower(), sha_a)
+                reconciled = current.reconcile(link)
+                self.assertTrue(reconciled["intent_verification"]["observed_abort_only"])
+                self.assertFalse(reconciled["intent_verification"]["matched"])
+                self.assertEqual(reconciled["intent_verification"]["target_version"], "1.68")
+                self.assertEqual(reconciled["last_aborted_staged_version"], f"1.{external_minor}")
+                self.assertEqual(reconciled["intent_state"], "ABORTED")
+                self.assertTrue(current.preflight(link, path, sha_a)["ok"])
+
+    def test_f19_same_boot_install_failed_recovery_and_negative_controls(self) -> None:
+        """F19: Attributable same-boot ARM_TIMEOUT/FLASH after ACCEPTED allows recovery; stale/CLEANUP/APPLY_UNCERTAIN stay blocked."""
+        from pitrac_boardd.ota import OtaError, OtaOrchestrator
+
+        # (a) ARM_TIMEOUT (11) and (b) FLASH (13) after acknowledged ACCEPTED APPLY -> VERIFIED -> abort -> IDLE -> reconcile -> retry
+        for err_name in ("ARM_TIMEOUT", "FLASH"):
+            with self.subTest(err_name=err_name), tempfile.TemporaryDirectory() as td:
+                root = pathlib.Path(td)
+                state_path = root / "ota_intent.json"
+                def reopen():
+                    return OtaOrchestrator(state_path, allowed_image_dirs=(root,))
+
+                img = build_fake_tbyb_image(1, 69, size=4096)
+                path = root / "v1.69.bin"
+                path.write_bytes(img)
+                sha = hashlib.sha256(img).hexdigest().upper()
+
+                board = FakeBoardPort(proto=5, version=(1 << 16) | 63, partitioned=True)
+                board.upd_state = 0
+                board.upd_result = 0
+                board.upd_detail = 0
+                board.upd_from = (1 << 16) | 63
+                board.upd_to = (1 << 16) | 63
+                link = pl.Link(board, timeout=0.02, tries=2)
+
+                ota = reopen()
+                applied = ota.stage_and_apply(link, path, sha, poweroff_fn=lambda: "recorded")
+                self.assertEqual(applied["status"], "ACCEPTED")
+                self.assertEqual(ota.intent.state, "ACCEPTED")
+
+                # Firmware fails on the same boot (boots_delta == 0), writes terminal INSTALL_FAILED note,
+                # and returns the volatile image to VERIFIED (state=2) on 1.63 / A.
+                board.upd_state = 2
+                board.upd_result = 3
+                board.upd_detail = pl.ERRORS.index(err_name)
+                board.upd_from = (1 << 16) | 63
+                board.upd_to = (1 << 16) | 69
+
+                # While still VERIFIED: UPDATE_PENDING and preflight blocked
+                rec_pending = ota.reconcile(link)
+                self.assertEqual(rec_pending["classification"]["outcome"], "UPDATE_PENDING")
+                self.assertEqual(rec_pending["classification"]["raw_upd_outcome"], "INSTALL_FAILED")
+                self.assertEqual(rec_pending["intent_state"], "ACCEPTED")
+
+                # Guarded operator abort clears VERIFIED -> IDLE while keeping ACCEPTED intact
+                board.upd_abort_calls = 0
+                ab = ota.abort_staged(link, confirm_abort=True)
+                self.assertEqual(board.upd_abort_calls, 1)
+                self.assertEqual(ab["upd_state"], "idle")
+                self.assertEqual(ab["intent_state"], "ACCEPTED")
+
+                # Reconcile settles truthful INSTALL_FAILED (not installed, same_boot_failure=True)
+                rec1 = ota.reconcile(link)
+                self.assertEqual(rec1["classification"]["outcome"], "INSTALL_FAILED")
+                self.assertFalse(rec1["classification"]["installed"])
+                self.assertTrue(rec1["classification"]["same_boot_failure"])
+                self.assertFalse(rec1["classification"]["auto_reset_forbidden"])
+                self.assertTrue(rec1["intent_verification"]["matched"])
+                self.assertFalse(rec1["intent_verification"]["installed"])
+                self.assertTrue(rec1["intent_verification"]["same_boot_failure"])
+                self.assertTrue(rec1["intent_verification"]["upd_note_changed"])
+                self.assertEqual(rec1["intent_state"], "RECONCILED_FAILED")
+                saved_bytes = state_path.read_bytes()
+
+                # Persists cleanly across two consecutive daemon restarts without rewriting settled receipt
+                for _ in range(2):
+                    reopened = reopen()
+                    self.assertEqual(reopened.intent.state, "RECONCILED_FAILED")
+                    rec_r = reopened.reconcile(link)
+                    self.assertEqual(rec_r["classification"]["outcome"], "INSTALL_FAILED")
+                    self.assertFalse(rec_r["classification"]["installed"])
+                    self.assertTrue(rec_r["intent_verification"]["matched"])
+                    self.assertEqual(rec_r["intent_state"], "RECONCILED_FAILED")
+                    self.assertEqual(state_path.read_bytes(), saved_bytes)
+
+                # Explicit fresh preflight succeeds (not stranded in APPLY_UNCERTAIN!)
+                pf_next = reopen().preflight(link, path, sha)
+                self.assertTrue(pf_next["ok"])
+
+        # (c) Negative control: CLEANUP_FAILED (15) MUST keep auto_reset_forbidden=True and block preflight
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            state_path = root / "ota_intent.json"
+            img = build_fake_tbyb_image(1, 69, size=4096)
+            path = root / "v1.69.bin"
+            path.write_bytes(img)
+            sha = hashlib.sha256(img).hexdigest().upper()
+
+            board = FakeBoardPort(proto=5, version=(1 << 16) | 63, partitioned=True)
+            link = pl.Link(board, timeout=0.02, tries=2)
+            ota = OtaOrchestrator(state_path, allowed_image_dirs=(root,))
+            ota.stage_and_apply(link, path, sha, poweroff_fn=lambda: "recorded")
+            board.upd_state = 2
+            board.upd_result = 3
+            board.upd_detail = pl.ERRORS.index("CLEANUP")
+            board.upd_from = (1 << 16) | 63
+            board.upd_to = (1 << 16) | 69
+            ota.abort_staged(link, confirm_abort=True)
+            rec_cf = ota.reconcile(link)
+            self.assertEqual(rec_cf["classification"]["outcome"], "INTENT_MISMATCH")
+            self.assertTrue(rec_cf["classification"]["auto_reset_forbidden"])
+            self.assertEqual(rec_cf["intent_state"], "RECONCILE_MISMATCH")
+            reopened_cf = OtaOrchestrator(state_path, allowed_image_dirs=(root,))
+            with self.assertRaises(OtaError) as blocked_cf:
+                reopened_cf.preflight(link, path, sha)
+            self.assertIn(blocked_cf.exception.code, ("APPLY_UNCERTAIN", "CLEANUP_FAILED"))
+
+        # (d) Negative control: Pre-existing stale look-alike INSTALL_FAILED (11) before stage_and_apply -> NOT attributable!
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            state_path = root / "ota_intent.json"
+            img = build_fake_tbyb_image(1, 69, size=4096)
+            path = root / "v1.69.bin"
+            path.write_bytes(img)
+            sha = hashlib.sha256(img).hexdigest().upper()
+
+            board = FakeBoardPort(proto=5, version=(1 << 16) | 63, partitioned=True)
+            # Pre-existing stale look-alike already in MCU UPD_STATUS BEFORE this attempt starts!
+            board.upd_state = 0
+            board.upd_result = 3
+            board.upd_detail = pl.ERRORS.index("ARM_TIMEOUT")
+            board.upd_from = (1 << 16) | 63
+            board.upd_to = (1 << 16) | 69
+            link = pl.Link(board, timeout=0.02, tries=2)
+
+            ota = OtaOrchestrator(state_path, allowed_image_dirs=(root,))
+            ota.stage_and_apply(link, path, sha, poweroff_fn=lambda: "recorded")
+            board.upd_state = 0  # Returned IDLE with unchanged stale note and boots_delta == 0
+            rec_stale = ota.reconcile(link)
+            self.assertEqual(rec_stale["classification"]["outcome"], "INTENT_MISMATCH")
+            self.assertFalse(rec_stale["intent_verification"]["matched"])
+            self.assertFalse(rec_stale["intent_verification"]["upd_note_changed"])
+            self.assertEqual(rec_stale["intent_state"], "RECONCILE_MISMATCH")
+            with self.assertRaises(OtaError) as blocked_stale:
+                ota.preflight(link, path, sha)
+            self.assertEqual(blocked_stale.exception.code, "APPLY_UNCERTAIN")
+
+        # (e) Negative control: APPLY_UNCERTAIN with boots_delta == 0 and new INSTALL_FAILED MUST stay blocked!
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            state_path = root / "ota_intent.json"
+            img = build_fake_tbyb_image(1, 69, size=4096)
+            path = root / "v1.69.bin"
+            path.write_bytes(img)
+            sha = hashlib.sha256(img).hexdigest().upper()
+
+            board = FakeBoardPort(proto=5, version=(1 << 16) | 63, partitioned=True)
+            link = pl.Link(board, timeout=0.02, tries=2)
+            ota = OtaOrchestrator(state_path, allowed_image_dirs=(root,))
+            board.drop_next_apply_reply = True
+            with self.assertRaises(OtaError) as unc:
+                ota.stage_and_apply(link, path, sha)
+            self.assertEqual(unc.exception.code, "APPLY_UNCERTAIN")
+            board.upd_state = 0
+            board.upd_result = 3
+            board.upd_detail = pl.ERRORS.index("ARM_TIMEOUT")
+            board.upd_from = (1 << 16) | 63
+            board.upd_to = (1 << 16) | 69
+            rec_unc = ota.reconcile(link)
+            self.assertEqual(rec_unc["classification"]["outcome"], "INTENT_MISMATCH")
+            self.assertEqual(rec_unc["intent_state"], "RECONCILE_MISMATCH")
+            with self.assertRaises(OtaError) as blocked_unc:
+                ota.preflight(link, path, sha)
+            self.assertEqual(blocked_unc.exception.code, "APPLY_UNCERTAIN")
+
+
+    def test_f19_identical_failure_requires_a_witnessed_post_ack_note_boundary(self):
+        from pitrac_boardd.ota import OtaError, OtaOrchestrator, atomic_write_json
+
+        for error, witness in (("ARM_TIMEOUT", "ack"), ("FLASH", "ack"), ("FLASH", "monitor"),
+                               ("ARM_TIMEOUT", "unavailable"), ("FLASH", "other_target"), ("FLASH", "write_failure")):
+            with self.subTest(error=error, witness=witness), tempfile.TemporaryDirectory() as td:
+                root = pathlib.Path(td)
+                receipt = root / "intent.json"
+                def reopen():
+                    return OtaOrchestrator(receipt, allowed_image_dirs=(root,))
+
+                path = root / "retry.bin"
+                path.write_bytes(build_fake_tbyb_image(1, 71))
+                sha = hashlib.sha256(path.read_bytes()).hexdigest()
+                board = FakeBoardPort(proto=5)
+                target, detail = (1 << 16) | 71, pl.ERRORS.index(error)
+                # A preceding attempt already left this exact terminal tuple on the original boot.
+                board.upd_result, board.upd_detail = 3, detail
+                board.upd_from, board.upd_to = board.version, target
+                link = pl.Link(board, timeout=0.02, tries=2)
+                apply, read = link.apply, link.upd_status
+
+                def ack():
+                    result = apply()
+                    self.assertEqual(result, 0)
+                    # Real fwu_apply replaces NOTE_DONE with NOTE_ARMED. fwu_status now returns no result.
+                    board.upd_result = board.upd_detail = board.upd_from = board.upd_to = 0
+                    return result
+
+                def status():
+                    if board.upd_state == 3:
+                        if witness in ("monitor", "unavailable"):
+                            raise pl.LinkError("active status unavailable")
+                        if witness == "other_target":
+                            return dict(read(), version=target + 1)
+                    return read()
+
+                def write(file, data):
+                    if witness == "write_failure" and data.get("post_ack_note_cleared"):
+                        raise OSError("optional witness not written")
+                    atomic_write_json(file, data)
+
+                with (patch.object(link, "apply", side_effect=ack) as sent,
+                      patch.object(link, "upd_status", side_effect=status),
+                      patch("pitrac_boardd.ota.atomic_write_json", side_effect=write)):
+                    handoff = reopen().stage_and_apply(link, path, sha, poweroff_fn=lambda: "mock only")
+                    self.assertEqual((handoff["status"], handoff["poweroff"]), ("ACCEPTED", "mock only"))
+                    self.assertEqual(sent.call_count, 1)
+                if witness == "monitor":
+                    mid = reopen().reconcile(link)
+                    self.assertEqual(mid["classification"]["outcome"], "UPDATE_PENDING")
+                # Same failure as before. No reset, version change or slot change explains a new result.
+                board.upd_state, board.upd_err = 2, detail
+                board.upd_result, board.upd_detail, board.upd_from, board.upd_to = 3, detail, board.version, target
+                reopen().abort_staged(link, confirm_abort=True)
+                self.assertEqual(board.upd_abort_calls, 1)
+                current = reopen()
+                result = current.reconcile(link)
+                verified = result["intent_verification"]
+                self.assertFalse(verified["upd_note_changed"])  # Pre-attempt and final tuples are identical.
+                if witness in ("ack", "monitor"):
+                    self.assertEqual(result["intent_state"], "RECONCILED_FAILED")
+                    self.assertEqual(result["classification"]["outcome"], "INSTALL_FAILED")
+                    self.assertTrue(verified["matched"])
+                    self.assertFalse(verified["installed"])
+                    saved = receipt.read_bytes()
+                    self.assertTrue(reopen().reconcile(link)["intent_verification"]["same_boot_failure"])
+                    self.assertEqual(receipt.read_bytes(), saved)
+                    self.assertTrue(reopen().preflight(link, path, sha)["ok"])
+                else:
+                    self.assertFalse(verified["matched"])
+                    self.assertEqual(result["intent_state"], "RECONCILE_MISMATCH")
+                    with self.assertRaises(OtaError) as blocked:
+                        reopen().preflight(link, path, sha)
+                    self.assertEqual(blocked.exception.code, "APPLY_UNCERTAIN")
 
 
 if __name__ == "__main__":

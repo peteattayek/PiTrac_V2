@@ -1,4 +1,4 @@
-/* global calibration, escapeHtml, toast, confirmDialog, api, openSocket */
+/* global getOperatorToken, calibration, escapeHtml, toast, confirmDialog, api, openSocket */
 /* exported distortionCalibration */
 
 const distortionCalibration = {
@@ -318,7 +318,7 @@ const distortionCalibration = {
                     this._updateFeedOverlay(msg);
                 }
             }, {
-                onOpen: () => feed.send({ camera }),
+                onOpen: () => feed.send({ camera, operator_token: getOperatorToken() }),
                 onClose: () => { document.getElementById('distortion-feed-overlay').hidden = true; },
             });
             this.feed = feed;
@@ -409,7 +409,7 @@ const distortionCalibration = {
             this._stopPreview();
         }, {
             onOpen: () => {
-                preview.send({ camera });
+                preview.send({ camera, operator_token: getOperatorToken() });
                 if (this.previewMode !== 'side_by_side') preview.send({ mode: this.previewMode });
             },
         });

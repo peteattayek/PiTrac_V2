@@ -1,9 +1,88 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /* Copyright (C) 2026 PiTrac contributors */
+/* global AbortController */
 
 let v4LiveTimer = null;
 let v4CaptureInFlight = false;
 let v4OtaImagesCache = [];
+let v4OtaPreflightApproved = null;
+
+function _v4GetToken() {
+  if (typeof getOperatorToken === "function") return getOperatorToken();
+  try {
+    return sessionStorage.getItem("pitrac-operator-token") || "";
+  } catch {
+    return "";
+  }
+}
+
+function _v4SetToken(tok) {
+  if (typeof setOperatorToken === "function") {
+    setOperatorToken(tok);
+    return;
+  }
+  try {
+    const clean = String(tok || "").trim();
+    if (clean) sessionStorage.setItem("pitrac-operator-token", clean);
+    else sessionStorage.removeItem("pitrac-operator-token");
+  } catch {
+    /* ignore */
+  }
+}
+
+function updateOperatorAuthBadge(stateText, badgeClass) {
+  const b = document.getElementById("v4-auth-badge");
+  if (!b) return;
+  b.className = `badge ${badgeClass} badge-xs`;
+  b.textContent = stateText;
+}
+
+async function refreshOperatorAuthStatus() {
+  const { ok, data } = await fetchJson("/api/auth/status");
+  const bar = document.getElementById("v4-auth-bar");
+  if (!ok || !data) {
+    updateOperatorAuthBadge("Auth: unknown", "badge-ghost");
+    return;
+  }
+  if (!data.auth_required) {
+    if (bar) bar.classList.add("hidden");
+    return;
+  }
+  if (bar) bar.classList.remove("hidden");
+  if (!data.configured) {
+    updateOperatorAuthBadge("Auth: NOT CONFIGURED", "badge-error");
+    return;
+  }
+  if (_v4GetToken()) {
+    const v = await fetchJson("/api/auth/verify", { method: "POST" });
+    if (v.status === 200 && v.data && v.data.ok) {
+      updateOperatorAuthBadge("Operator: UNLOCKED", "badge-success");
+      return;
+    }
+  }
+  updateOperatorAuthBadge("Operator PIN required", "badge-warning");
+}
+
+async function applyOperatorToken() {
+  const inp = document.getElementById("v4-auth-token-input");
+  if (!inp) return;
+  const tok = inp.value.trim();
+  _v4SetToken(tok);
+  const v = await fetchJson("/api/auth/verify", { method: "POST" });
+  if (v.status === 200 && v.data && v.data.ok) {
+    inp.value = "";
+    updateOperatorAuthBadge("Operator: UNLOCKED", "badge-success");
+  } else if (v.status === 503) {
+    updateOperatorAuthBadge("Server token unset", "badge-error");
+  } else {
+    updateOperatorAuthBadge("Invalid PIN/token", "badge-error");
+  }
+}
+
+function clearOperatorToken() {
+  _v4SetToken("");
+  updateOperatorAuthBadge("Operator PIN required", "badge-warning");
+}
 
 function updateExpLabel() {
   const slider = document.getElementById("v4-exp-slider");
@@ -14,17 +93,46 @@ function updateExpLabel() {
 }
 
 async function fetchJson(url, opts) {
-  const r = await fetch(url, opts);
-  const text = await r.text();
+  const reqOpts = Object.assign({}, opts || {});
+  const method = String(reqOpts.method || "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD") {
+    const hdrs = Object.assign({}, reqOpts.headers || {});
+    const tok = _v4GetToken();
+    if (tok && !hdrs["X-PiTrac-Token"] && !hdrs["Authorization"]) {
+      hdrs["X-PiTrac-Token"] = tok;
+    }
+    if (!hdrs["Content-Type"]) hdrs["Content-Type"] = "application/json";
+    reqOpts.headers = hdrs;
+  }
   try {
-    return { status: r.status, data: JSON.parse(text) };
-  } catch {
-    return { status: r.status, data: { error: text } };
+    const r = await fetch(url, reqOpts);
+    const text = await r.text();
+    let parsed;
+    try {
+      parsed = text ? JSON.parse(text) : {};
+    } catch {
+      parsed = { ok: false, error: text || `HTTP ${r.status}` };
+    }
+    if (r.status === 401) {
+      updateOperatorAuthBadge("Operator PIN required", "badge-error");
+    } else if (r.status === 503 && parsed && parsed.error === "OPERATOR_AUTH_NOT_CONFIGURED") {
+      updateOperatorAuthBadge("Server token unset", "badge-error");
+    }
+    return { status: r.status, ok: r.ok, networkError: false, data: parsed };
+  } catch (err) {
+    const msg = (err && err.message) ? String(err.message) : String(err);
+    return {
+      status: 0,
+      ok: false,
+      networkError: true,
+      data: { ok: false, error: "NETWORK_ERROR", message: msg },
+    };
   }
 }
 
 async function refreshBoardAll() {
   await Promise.all([
+    refreshOperatorAuthStatus(),
     refreshBoardStatus(),
     refreshBoardHist(),
     refreshShutdownCheck(),
@@ -35,8 +143,36 @@ async function refreshBoardAll() {
   ]);
 }
 
-async function refreshBoardStatus() {
-  const { data } = await fetchJson("/api/v2/board/status");
+const _refreshSeq = {
+  boardStatus: 0,
+  boardHist: 0,
+  shutdownCheck: 0,
+  camStatus: 0,
+  raw12Status: 0,
+  v4Session: 0,
+  otaImages: 0,
+  otaApproval: 0,
+};
+
+// The status RPC can take 5 s, longer than the 4 s poll period. Order *completed*
+// observations, and fail closed if the browser never receives an observation.
+const STATUS_DEADLINE_MS = 6000;
+let lastBoardStatusCompletion = 0;
+
+function clearOtaSlot() {
+  invalidateOtaApproval();
+  const slot = document.getElementById("v4-ota-slot-badge");
+  if (slot) {
+    slot.className = "badge badge-neutral font-mono text-xs";
+    slot.textContent = "Slot unknown";
+  }
+}
+
+function _clearBoardStatusIndicators(reasonText) {
+  _refreshSeq.otaImages += 1;
+  clearOtaSlot();
+  const info = document.getElementById("v4-ota-info");
+  if (info) info.textContent = "Current board/slot unavailable";
   const conn = document.getElementById("v4-conn-badge");
   const fw = document.getElementById("v4-fw-badge");
   const rail = document.getElementById("v4-rail-badge");
@@ -45,10 +181,54 @@ async function refreshBoardStatus() {
   const gArm = document.getElementById("gate-arm");
   const gCaps = document.getElementById("gate-caps");
 
-  if (!data || !data.reachable) {
+  if (conn) {
     conn.className = "badge badge-error";
     conn.textContent = "Board Unreachable";
+  }
+  if (fw) fw.textContent = "FW —";
+  if (rail) rail.textContent = "+5V: —";
+  if (gDiag) {
+    gDiag.className = "stat-value text-base text-error";
     gDiag.textContent = "OFFLINE";
+  }
+  if (gLease) gLease.textContent = "Lease: unknown";
+  if (gArm) {
+    gArm.className = "stat-value text-base text-error";
+    gArm.textContent = "GATED / UNKNOWN";
+  }
+  if (gCaps) gCaps.textContent = reasonText || "Status unavailable";
+}
+
+async function refreshBoardStatus() {
+  const seq = ++_refreshSeq.boardStatus;
+  const controller = new AbortController();
+  const expire = () => {
+    controller.abort();
+    if (seq <= lastBoardStatusCompletion) return;
+    lastBoardStatusCompletion = seq;
+    _clearBoardStatusIndicators("Board status timed out");
+  };
+  const deadline = setTimeout(expire, STATUS_DEADLINE_MS);
+  let response;
+  try {
+    response = await fetchJson("/api/v2/board/status", { signal: controller.signal });
+  } finally {
+    clearTimeout(deadline);
+  }
+  if (seq <= lastBoardStatusCompletion) return;
+  lastBoardStatusCompletion = seq;
+  const { ok, status, networkError, data } = response;
+  const conn = document.getElementById("v4-conn-badge");
+  const fw = document.getElementById("v4-fw-badge");
+  const rail = document.getElementById("v4-rail-badge");
+  const gDiag = document.getElementById("gate-diag");
+  const gLease = document.getElementById("gate-lease");
+  const gArm = document.getElementById("gate-arm");
+  const gCaps = document.getElementById("gate-caps");
+
+  if (networkError || !ok || status >= 400 || !data || !data.reachable || data.stale) {
+    const errMsg = (data && (data.error || data.message)) || (networkError ? "Network error" : "Board offline");
+    _clearBoardStatusIndicators(errMsg);
     return;
   }
   conn.className = data.fault === "none" ? "badge badge-success" : "badge badge-error";
@@ -64,6 +244,7 @@ async function refreshBoardStatus() {
   gDiag.className = "stat-value text-base " + (gates.can_start_diagnostics ? "text-success" : "text-warning");
   gLease.textContent = "Lease: " + (gates.busy_lease || "none");
 
+  gArm.className = "stat-value text-base";
   gArm.textContent = `${gates.can_arm_dry ? "DRY OK" : "DRY GATED"} / ${gates.can_arm_live ? "LIVE OK" : "LIVE GATED"}`;
   if (data.shot_armed) {
     gCaps.textContent = data.armed_live ? "ARMED (LIVE shot mode)" : "ARMED (DRY shot mode)";
@@ -77,11 +258,14 @@ async function refreshBoardStatus() {
 }
 
 async function refreshBoardHist() {
-  const { data } = await fetchJson("/api/v2/board/hist");
+  const seq = ++_refreshSeq.boardHist;
+  const { ok, data } = await fetchJson("/api/v2/board/hist");
+  if (seq !== _refreshSeq.boardHist) return;
   const sum = document.getElementById("v4-hist-summary");
   const det = document.getElementById("v4-hist-detail");
-  if (!data || !data.ok || !data.data) {
-    sum.textContent = "—";
+  if (!ok || !data || !data.ok || !data.data) {
+    if (sum) sum.textContent = "—";
+    if (det) det.textContent = "Unavailable";
     return;
   }
   const h = data.data;
@@ -95,11 +279,20 @@ async function refreshBoardHist() {
 }
 
 async function refreshShutdownCheck() {
-  const { data } = await fetchJson("/api/v2/board/shutdown-check");
+  const seq = ++_refreshSeq.shutdownCheck;
+  const { ok, data } = await fetchJson("/api/v2/board/shutdown-check");
+  if (seq !== _refreshSeq.shutdownCheck) return;
   const v = document.getElementById("v4-shutdown-verdict");
   const raw = document.getElementById("v4-shutdown-raw");
-  if (!data || !data.ok || !data.data) {
-    v.textContent = "ERROR";
+  if (!ok || !data || !data.ok || !data.data) {
+    if (v) {
+      v.className = "stat-value text-base text-error";
+      v.textContent = "ERROR";
+    }
+    if (raw) {
+      raw.textContent = (data && (data.message || data.error)) || "Unavailable";
+      raw.title = raw.textContent;
+    }
     return;
   }
   const d = data.data;
@@ -110,22 +303,30 @@ async function refreshShutdownCheck() {
 }
 
 async function refreshCamStatus() {
-  const { data } = await fetchJson("/api/v2/cameras/status");
+  const seq = ++_refreshSeq.camStatus;
+  const { ok, data } = await fetchJson("/api/v2/cameras/status");
+  if (seq !== _refreshSeq.camStatus) return;
   const line = document.getElementById("v4-cam-status-line");
-  if (!data || !data.reachable) {
-    line.textContent = "pitrac-camd offline: " + ((data && data.error) || "unavailable");
+  const c0Dev = document.getElementById("cam0-dev");
+  const c1Dev = document.getElementById("cam1-dev");
+  if (!ok || !data || !data.reachable || data.stale) {
+    if (line) line.textContent = "pitrac-camd offline: " + ((data && (data.error || data.message)) || "unavailable");
+    if (c0Dev) c0Dev.textContent = "";
+    if (c1Dev) c1Dev.textContent = "";
     return;
   }
   if (!data.discovered) {
-    line.textContent = "Mira220 discovery issue: " + (data.error || "not found");
+    if (line) line.textContent = "Mira220 discovery issue: " + (data.error || "not found");
+    if (c0Dev) c0Dev.textContent = "";
+    if (c1Dev) c1Dev.textContent = "";
     return;
   }
   line.textContent = `pitrac-camd online · lock: ${data.lock_busy ? "BUSY (pitrac-lm active)" : "FREE"} · YOLO26: ${data.yolo_ready ? "WARM (736×544)" : "unavailable"}`;
-  if (data.cam0) {
-    document.getElementById("cam0-dev").textContent = `(${data.cam0.module} · ${data.cam0.video})`;
+  if (data.cam0 && c0Dev) {
+    c0Dev.textContent = `(${data.cam0.module} · ${data.cam0.video})`;
   }
-  if (data.cam1) {
-    document.getElementById("cam1-dev").textContent = `(${data.cam1.module} · ${data.cam1.video})`;
+  if (data.cam1 && c1Dev) {
+    c1Dev.textContent = `(${data.cam1.module} · ${data.cam1.video})`;
   }
 }
 
@@ -219,16 +420,26 @@ async function captureGuardedFlash() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ confirm_live_flash: true, target_amps, pulse_us, yolo }),
     });
+    const disarmedOk = Boolean(data && (data.disarmed === true || (data.data && data.data.disarmed === true)));
     if (!data || !data.ok) {
-      out.textContent = `Flash aborted safely (Board 5 returned to DRY): ${(data && data.message) || JSON.stringify(data)}`;
+      const disarmNote = disarmedOk
+        ? "Board returned to DRY"
+        : "DISARM UNVERIFIED — BOARD STATE UNKNOWN (run Reconcile immediately!)";
+      out.textContent = `Flash aborted (${disarmNote}): ${(data && data.message) || JSON.stringify(data)}`;
       out.className = "text-xs font-mono text-error";
+      refreshBoardStatus();
       return;
     }
     renderCamResult("cam0", data.data.cam0);
     renderCamResult("cam1", data.data.cam1);
     const f = data.data.flash || {};
-    out.textContent = `Flash OK (disarmed to DRY): gate ${f.gate_percent}% · ${f.pulse_us} µs · measured ${f.measured_amps ?? "?"} A`;
-    out.className = "text-xs font-mono text-success";
+    if (!disarmedOk) {
+      out.textContent = `Flash captured but DISARM UNVERIFIED — BOARD STATE UNKNOWN (run Reconcile!): gate ${f.gate_percent}% · ${f.pulse_us} µs`;
+      out.className = "text-xs font-mono text-error";
+    } else {
+      out.textContent = `Flash OK (verified DRY): gate ${f.gate_percent}% · ${f.pulse_us} µs · plateau ${f.measured_amps ?? "?"} A`;
+      out.className = "text-xs font-mono text-success";
+    }
     refreshBoardStatus();
   } finally {
     btn.disabled = false;
@@ -236,10 +447,13 @@ async function captureGuardedFlash() {
 }
 
 async function refreshRaw12Status() {
-  const { data } = await fetchJson("/api/v2/calibration/raw12/status");
+  const seq = ++_refreshSeq.raw12Status;
+  const { ok, data } = await fetchJson("/api/v2/calibration/raw12/status");
+  if (seq !== _refreshSeq.raw12Status) return;
   const badge = document.getElementById("raw12-count-badge");
   const out = document.getElementById("raw12-output");
-  if (!data || data.error) {
+  if (!ok || !data || data.error) {
+    badge.textContent = "Pairs: unknown";
     out.textContent = "RAW12 calibration unavailable: " + ((data && data.error) || "error");
     return;
   }
@@ -363,19 +577,19 @@ async function resetRaw12Session() {
   await refreshRaw12Status();
 }
 
-async function runSafeDiag(command) {
+async function runSafeDiag(diagnostic) {
   const out = document.getElementById("v4-diag-output");
-  out.textContent = `$ ${command}\nRunning via pitrac-boardd…`;
-  const { data } = await fetchJson("/api/v2/board/supervised-cal", {
+  out.textContent = `$ diag ${diagnostic}\nRunning via pitrac-boardd…`;
+  const { data } = await fetchJson("/api/v2/board/diagnostic", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ command, intent: "web_cockpit_diag" }),
+    body: JSON.stringify({ diagnostic }),
   });
   if (!data || !data.ok) {
-    out.textContent = `$ ${command}\nERROR: ${(data && data.message) || JSON.stringify(data)}`;
+    out.textContent = `$ diag ${diagnostic}\nERROR: ${(data && data.message) || JSON.stringify(data)}`;
     return;
   }
-  out.textContent = `$ ${command}  [ticket ${data.data.ident || "?"} rc=${data.data.status}]\n\n${data.data.output || ""}`;
+  out.textContent = `$ diag ${diagnostic}  [ticket ${data.data.ident || "?"} rc=${data.data.status}]\n\n${data.data.output || ""}`;
   refreshBoardStatus();
 }
 
@@ -385,10 +599,16 @@ async function reconcileBoard() {
 }
 
 async function refreshV4SessionConfig() {
+  const seq = ++_refreshSeq.v4Session;
   const { data } = await fetchJson("/api/v2/session/config");
+  if (seq !== _refreshSeq.v4Session) return;
   const lmBadge = document.getElementById("v4-lm-badge");
   const rigBadge = document.getElementById("v4-rig-badge");
   if (!data || !data.ok || !data.data) {
+    if (rigBadge) {
+      rigBadge.className = "badge badge-neutral badge-sm";
+      rigBadge.textContent = "Rig: unknown";
+    }
     if (lmBadge) {
       lmBadge.className = "badge badge-neutral badge-sm";
       lmBadge.textContent = "unavailable";
@@ -652,15 +872,20 @@ async function runGuidedStrobeCal() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ confirm_live_cal: true, target_amps, max_staircase_pct: 36 }),
     });
+    const disarmedOk = Boolean(data && (data.disarmed === true || (data.data && data.data.disarmed === true)));
     if (!data || !data.ok) {
       if (data && Array.isArray(data.staircase)) {
         renderStrobeCalSvg(data.staircase, target_amps, null);
+      } else if (data && data.data && Array.isArray(data.data.staircase)) {
+        renderStrobeCalSvg(data.data.staircase, target_amps, data.data.cal || null);
       }
       if (badge) {
         badge.className = "badge badge-error font-mono text-xs";
-        badge.textContent = "ABORTED (DRY)";
+        badge.textContent = disarmedOk ? "ABORTED (DRY)" : "DISARM UNKNOWN!";
       }
-      summary.textContent = `Calibration stopped safely (board returned to DRY): ${(data && data.error) || "ERROR"}`;
+      summary.textContent = disarmedOk
+        ? `Calibration stopped safely (verified DRY): ${(data && data.error) || "ERROR"}`
+        : `DISARM UNVERIFIED — BOARD STATE UNKNOWN (run Reconcile!): ${(data && data.error) || "ERROR"}`;
       summary.className = "text-xs font-mono text-error";
       out.textContent = (data && data.message) || JSON.stringify(data, null, 2);
       refreshBoardStatus();
@@ -670,14 +895,15 @@ async function runGuidedStrobeCal() {
     const cal = d.cal || {};
     renderStrobeCalSvg(d.staircase || [], target_amps, cal);
     if (badge) {
-      badge.className = cal.solved ? "badge badge-success font-mono text-xs" : "badge badge-warning font-mono text-xs";
-      badge.textContent = cal.solved ? `SOLVED (${cal.gate_percent}%) · DRY` : "DONE · DRY";
+      badge.className = (cal.solved && disarmedOk) ? "badge badge-success font-mono text-xs" : "badge badge-error font-mono text-xs";
+      badge.textContent = !disarmedOk ? "DISARM UNKNOWN!" : (cal.solved ? `SOLVED (${cal.gate_percent}%) · DRY` : "NOT SOLVED · DRY");
     }
     const capNote = cal.session_cap_level != null ? ` · cap lvl ${cal.session_cap_level} (${cal.session_cap_percent}%)` : "";
+    const disarmTxt = disarmedOk ? "Verified DRY" : "DISARM UNVERIFIED — run Reconcile!";
     summary.textContent =
       `Solved level ${cal.level ?? "?"} (${cal.gate_percent ?? "?"}%) → ` +
-      `${cal.confirm_mean_amps ?? cal.plateau_amps ?? "?"} A confirm mean${capNote} · Disarmed to DRY`;
-    summary.className = "text-xs font-mono text-success";
+      `${cal.confirm_mean_amps ?? cal.plateau_amps ?? "?"} A confirm mean${capNote} · ${disarmTxt}`;
+    summary.className = "text-xs font-mono " + (disarmedOk ? "text-success" : "text-error");
     out.textContent =
       `Quiescent ADC0:\n${d.baseline_adc0 || "(n/a)"}\n\n` +
       `strobe cal ${target_amps.toFixed(1)}:\n${cal.raw_output || ""}`;
@@ -739,11 +965,14 @@ async function previewStrobeProfile() {
 }
 
 async function refreshOtaImages() {
+  const seq = ++_refreshSeq.otaImages;
   const sel = document.getElementById("v4-ota-select");
   const infoEl = document.getElementById("v4-ota-info");
   const badge = document.getElementById("v4-ota-slot-badge");
   const { data } = await fetchJson("/api/v2/board/ota/images");
+  if (seq !== _refreshSeq.otaImages) return;
   if (!data || !data.ok || !data.data) {
+    clearOtaSlot();
     if (infoEl) infoEl.textContent = "OTA image listing unavailable: " + ((data && data.message) || "error");
     return;
   }
@@ -764,6 +993,7 @@ async function refreshOtaImages() {
         `Staging capacity: ${Number(d.capacity || 0).toLocaleString()} B`;
     }
   } else if (infoEl) {
+    clearOtaSlot();
     infoEl.textContent = `Staging capacity: ${d.capacity ? Number(d.capacity).toLocaleString() + " B" : "unknown"}`;
   }
 
@@ -798,6 +1028,12 @@ function onOtaSelectChange() {
   if (!img) return;
   document.getElementById("v4-ota-path").value = img.path;
   document.getElementById("v4-ota-sha").value = img.sha256;
+  invalidateOtaApproval();
+}
+
+function invalidateOtaApproval() {
+  v4OtaPreflightApproved = null;
+  return ++_refreshSeq.otaApproval;
 }
 
 async function uploadOtaImage() {
@@ -810,6 +1046,7 @@ async function uploadOtaImage() {
   }
   const file = fileInput.files[0];
   btn.disabled = true;
+  invalidateOtaApproval();
   out.textContent = `Uploading ${file.name} (${file.size.toLocaleString()} B)…`;
   try {
     const buf = await file.arrayBuffer();
@@ -846,13 +1083,26 @@ async function runOtaPreflight() {
     return;
   }
   btn.disabled = true;
-  out.textContent = "Running pitrac-boardd OTA preflight (SHA-256, header, slot & capacity checks)…";
+  const generation = invalidateOtaApproval();
+  const pendingText = "Running pitrac-boardd OTA preflight (SHA-256, header, slot & capacity checks)…";
+  out.textContent = pendingText;
   try {
     const { data } = await fetchJson("/api/v2/board/ota/preflight", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ image_path, expected_sha256, allow_non_newer }),
     });
+    if (generation !== _refreshSeq.otaApproval) {
+      if (out.textContent === pendingText) out.textContent = "Preflight invalidated; run it again.";
+      return;
+    }
+    if (data && data.ok && data.data && data.data.approval_sha256) {
+      v4OtaPreflightApproved = {
+        image_path,
+        sha256: String(data.data.approval_sha256).toUpperCase(),
+        allow_non_newer,
+      };
+    }
     out.textContent = JSON.stringify(data, null, 2);
   } finally {
     btn.disabled = false;
@@ -867,10 +1117,19 @@ async function runOtaApply() {
     return;
   }
   const image_path = document.getElementById("v4-ota-path").value.trim();
-  const expected_sha256 = document.getElementById("v4-ota-sha").value.trim();
+  const expected_sha256 = document.getElementById("v4-ota-sha").value.trim().toUpperCase();
   const allow_non_newer = document.getElementById("v4-ota-allow-non-newer").checked;
   if (!image_path || !expected_sha256) {
     out.textContent = "Image Path and Expected SHA-256 are required.";
+    return;
+  }
+  if (
+    !v4OtaPreflightApproved ||
+    v4OtaPreflightApproved.sha256 !== expected_sha256 ||
+    v4OtaPreflightApproved.image_path !== image_path ||
+    v4OtaPreflightApproved.allow_non_newer !== allow_non_newer
+  ) {
+    out.textContent = "Run \"1. Preflight\" for this exact image path, SHA-256, and options before clicking Apply.";
     return;
   }
   const btn = document.getElementById("v4-ota-apply-btn");
@@ -880,11 +1139,36 @@ async function runOtaApply() {
     const { data } = await fetchJson("/api/v2/board/ota/apply", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ image_path, expected_sha256, allow_non_newer }),
+      body: JSON.stringify({
+        image_path,
+        expected_sha256,
+        confirm_sha256: expected_sha256,
+        confirm_ota_apply: true,
+        allow_non_newer,
+      }),
     });
+    invalidateOtaApproval();
     out.textContent = JSON.stringify(data, null, 2);
   } finally {
     btn.disabled = false;
+  }
+}
+
+async function runOtaAbort() {
+  const out = document.getElementById("v4-ota-output");
+  const btn = document.getElementById("v4-ota-abort-btn");
+  if (btn) btn.disabled = true;
+  out.textContent = "Requesting guarded OTA abort for confirmed STAGED slot…";
+  try {
+    const { data } = await fetchJson("/api/v2/board/ota/abort", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ confirm_abort: true }),
+    });
+    out.textContent = JSON.stringify(data, null, 2);
+    refreshBoardAll();
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 

@@ -48,6 +48,8 @@ def _parse_profile_file(path: Path) -> HardwareProfile:
         val = val.strip().strip('"')
         if key not in ("HARDWARE_PROFILE", "BOARD_VERSION", "PROVISIONED_AT", "PROVISIONED_BY", "V2_POWER_CONTRACT"):
             raise HardwareProfileError(f"Unknown key {key!r} at line {lineno} in {path}")
+        if key in parsed and parsed[key] != val:
+            raise HardwareProfileError(f"Conflicting values for {key} in {path}")
         parsed[key] = val
 
     name = parsed.get("HARDWARE_PROFILE", "")
@@ -75,20 +77,37 @@ def _parse_profile_file(path: Path) -> HardwareProfile:
     raise HardwareProfileError(f"Invalid HARDWARE_PROFILE={name!r} in {path}")
 
 
+BOARD_VERSION_CONFIG_ALIASES = (
+    "gs_config.strobing.kConnectionBoardVersion",
+    "gs_config.modes.kConnectionBoardVersion",
+    "gs_config.board_v4.board_version",
+)
+
+
 def _extract_config_board_version(config_manager: Any) -> Optional[int]:
     if config_manager is None:
         return None
-    for key in (
-        "gs_config.strobing.kConnectionBoardVersion",
-        "gs_config.modes.kConnectionBoardVersion",
-    ):
+    observed: dict[str, int] = {}
+    for key in BOARD_VERSION_CONFIG_ALIASES:
         val = config_manager.get_config(key)
         if val is not None and str(val).strip() != "":
+            if isinstance(val, bool):
+                raise HardwareProfileError(f"Invalid boolean {key}={val!r} in config")
             try:
-                return int(val)
+                parsed = int(str(val).strip())
             except (TypeError, ValueError) as exc:
                 raise HardwareProfileError(f"Invalid {key}={val!r} in config") from exc
-    return None
+            if parsed not in (1, 2, 3, 4):
+                raise HardwareProfileError(f"Unsupported board version {key}={parsed} in config")
+            observed[key] = parsed
+    if not observed:
+        return None
+    unique_versions = set(observed.values())
+    if len(unique_versions) > 1:
+        raise HardwareProfileError(
+            f"FAIL-CLOSED: contradictory board version across config aliases: {observed}"
+        )
+    return next(iter(unique_versions))
 
 
 def resolve_runtime_hardware_profile(
@@ -109,25 +128,31 @@ def resolve_runtime_hardware_profile(
         or DEFAULT_V4_MARKER_PATH
     )
     cfg_ver = _extract_config_board_version(config_manager)
+    marker_exists = m_path.exists()
 
     if p_path.exists():
         profile = _parse_profile_file(p_path)
+        if marker_exists and not profile.is_board_v4:
+            raise HardwareProfileError(
+                f"FAIL-CLOSED: {m_path} marks a Board v4 host, contradicting {p_path} ({profile.name}, "
+                f"BOARD_VERSION={profile.board_version}). Refusing startup to prevent legacy GPIO/SPI access."
+            )
         if profile.is_board_v4 and cfg_ver is not None and cfg_ver != 4:
             raise HardwareProfileError(
                 f"FAIL-CLOSED: {p_path} specifies board_v4 but runtime config sets kConnectionBoardVersion={cfg_ver}. "
                 "Refusing startup to prevent legacy GPIO/SPI access on a Board v4 host."
             )
-        if not profile.is_board_v4 and cfg_ver == 4:
+        if not profile.is_board_v4 and cfg_ver is not None and cfg_ver != profile.board_version:
             raise HardwareProfileError(
-                f"FAIL-CLOSED: {p_path} specifies legacy but runtime config sets kConnectionBoardVersion=4."
+                f"FAIL-CLOSED: {p_path} specifies legacy version {profile.board_version} but runtime config sets kConnectionBoardVersion={cfg_ver}."
             )
         return profile
 
     # Profile file missing: fail closed if ANY Board v4 evidence exists!
-    if m_path.exists() or cfg_ver == 4:
+    if marker_exists or cfg_ver == 4:
         raise HardwareProfileError(
             f"FAIL-CLOSED: {p_path} is missing on a Board v4 host "
-            f"(marker_exists={m_path.exists()}, config_board_version={cfg_ver}). "
+            f"(marker_exists={marker_exists}, config_board_version={cfg_ver}). "
             "Refusing silent fallback to legacy GPIO/SPI."
         )
 

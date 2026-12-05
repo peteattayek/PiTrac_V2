@@ -7,6 +7,7 @@ import math
 from typing import Callable, Dict, Optional
 
 from models import ShotData
+from sim_interface import SEND_SENT, SendOutcome
 from sims.tcp_sim import HOST_FIELD, TcpSim, port_field, round1
 
 logger = logging.getLogger(__name__)
@@ -81,6 +82,7 @@ def build_heartbeat(ball_detected: bool) -> Dict[str, object]:
 class GSProSim(TcpSim):
     type = "gspro"
     display_name = "GSPro"
+    REQUIRED_METRICS = ("speed", "vla", "hla", "spin")
     FIELDS = [HOST_FIELD, port_field(921)]
     READS = True
 
@@ -110,10 +112,11 @@ class GSProSim(TcpSim):
         except Exception:
             pass
 
-    async def send_shot(self, shot: ShotData) -> None:
+    async def send_shot(self, shot: ShotData) -> SendOutcome:
         if self._writer is None:
             raise ConnectionError("GSPro not connected")
         await self._send_or_reconnect(build_shot_payload(shot, next(_shot_numbers)))
+        return SendOutcome(SEND_SENT)
 
     async def _on_message(self, obj: object, raw: str = "") -> None:
         if not isinstance(obj, dict):

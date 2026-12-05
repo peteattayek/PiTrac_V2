@@ -11,12 +11,21 @@
 
 #pragma once
 
+#include "camera_backend.hpp"
 #include "stereo_reconstructor.hpp"
 #include "v4_shot_session.hpp"
 
 #include <string>
 
 namespace golf_sim::v4 {
+
+struct CalibratedCameraWitness {
+    bool present = false;
+    int i2c_bus = -1;
+    std::string module_id;
+    std::string lens_id;
+    std::string focus_mark;
+};
 
 struct BoardV4CalibrationLoadStatus {
     bool cam0_loaded = false;
@@ -25,18 +34,35 @@ struct BoardV4CalibrationLoadStatus {
     double cam0_holdout_rms_px = -1.0;
     double cam1_holdout_rms_px = -1.0;
     double stereo_holdout_rms_px = -1.0;
+    double stereo_world_3d_rms_mm = -1.0;
+    CalibratedCameraWitness cam0_witness{};
+    CalibratedCameraWitness cam1_witness{};
+    CalibratedCameraWitness stereo_cam0_witness{};
+    CalibratedCameraWitness stereo_cam1_witness{};
     std::string summary;
 };
 
 // Parse `gs_config.board_v4.calibration.{cam0.intrinsics, cam1.intrinsics, stereo}`
 // from the `/api/internal/config` JSON payload.
-// Strictly fail-closed: only records with status=="validated", holdout_rms_px<=0.50,
+// Strictly fail-closed: only records with status=="validated", finite in-bound
+// holdout_rms_px <= max_holdout_rms_px AND finite in-bound world_3d_rms_mm <= max_world_3d_rms_mm,
 // native 1600x1400 sensor size, positive finite focal lengths, and orthonormal R /
 // non-zero stereo baseline enable validated / world_registered flags.
 BoardV4CalibrationLoadStatus LoadBoardV4CalibrationFromJson(
     const std::string& config_json,
     StereoRigCalibration& rig_out,
-    double max_holdout_rms_px = 0.50);
+    double max_holdout_rms_px = 0.50,
+    double max_world_3d_rms_mm = 3.0);
+
+// Cross-check discovered physical CAM0/CAM1 witnesses against loaded calibration witnesses.
+// On any missing or mismatched witness, disables validated / world_registered flags fail-closed
+// so swapped or altered cameras never emit registered stereo/world metrics.
+bool VerifyAndApplyPhysicalWitnesses(
+    const BoardV4CalibrationLoadStatus& cal_status,
+    const PhysicalCameraWitness& discovered_cam0,
+    const PhysicalCameraWitness& discovered_cam1,
+    StereoRigCalibration& rig_inout,
+    std::string& reason_out);
 
 // Parse `gs_config.board_v4.session.*` and `gs_config.player.kGolferOrientation`
 // from the `/api/internal/config` JSON payload into BoardV4SessionConfig.

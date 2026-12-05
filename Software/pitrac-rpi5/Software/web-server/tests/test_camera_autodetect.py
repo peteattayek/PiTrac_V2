@@ -35,6 +35,7 @@ class TestCameraAutodetect:
         import server as server_module
 
         monkeypatch.setenv("HOME", str(tmp_path))
+        monkeypatch.setenv("USERPROFILE", str(tmp_path))
         monkeypatch.setattr(server_module, "DB_PATH", tmp_path / "test.db")
         legacy = tmp_path / ".pitrac" / "config" / "user_settings.json"
         legacy.parent.mkdir(parents=True)

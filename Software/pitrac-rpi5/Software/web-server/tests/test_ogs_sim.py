@@ -304,3 +304,40 @@ async def test_result_is_reported_once_for_the_last_shot():
     await server.wait_closed()
 
     assert results == [(1717236000123, 196.07)]
+
+
+@pytest.mark.asyncio
+async def test_overlapping_shots_and_untagged_duplicates_never_steal_a_result():
+    from unittest.mock import AsyncMock
+
+    record = AsyncMock()
+    sim = OGSSim("localhost", on_result=record)
+    sim._writer = MagicMock()
+    sim._send_or_reconnect = AsyncMock()
+    a = ShotData(speed=99, shot_id=1, event_key="A")
+    b = ShotData(speed=101, shot_id=2, event_key="B")
+    async def reply(**extra):
+        await sim._on_message({"type": "result", "data": {"result": {"carry": 123.4}, **extra}})
+    assert (await sim.send_shot(a)).status == "sent"
+    assert (await sim.send_shot(b)).status == "sent"
+    await reply()
+    await reply(shot={"ballSpeed": 99})  # Partial echo cannot identify A.
+    record.assert_not_awaited()
+    for shot in (b, a, a):
+        await reply(shot=build_shot_payload(shot)["shot"])
+    assert [(c.args[0], c.kwargs["event_key"]) for c in record.await_args_list] == [(2, "B"), (1, "A")]
+    # Repeating A's on-wire metrics cannot reopen the consumed slot for a duplicate.
+    assert (await sim.send_shot(ShotData(speed=99, shot_id=3, event_key="C"))).status == "sent"
+    await reply(shot=build_shot_payload(a)["shot"])
+    await reply()
+    assert record.await_count == 2
+
+    sim._teardown_socket()
+    sim._writer = MagicMock()
+    await reply(shot=build_shot_payload(b)["shot"])
+    assert record.await_count == 2
+    async def early_reply(payload):
+        await reply(shot=payload["shot"])
+    sim._send_or_reconnect = early_reply
+    assert (await sim.send_shot(b)).status == "sent"
+    assert record.await_count == 3 and record.await_args.kwargs["event_key"] == "B"

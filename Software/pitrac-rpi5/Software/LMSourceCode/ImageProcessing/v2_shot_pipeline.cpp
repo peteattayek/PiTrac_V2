@@ -70,6 +70,118 @@ struct MatchedStereoObs {
     TriangulatedPoint pt{};
 };
 
+struct BipartiteMatchResult {
+    size_t cardinality = 0;
+    double total_cost = 0.0;
+    std::vector<std::pair<size_t, size_t>> pairs;
+};
+
+// Exact permutation-invariant maximum-cardinality minimum-cost bipartite matching
+// via Successive Shortest Path (Bellman-Ford over residual graph).
+// Optionally forbids one specific edge (forbid_i, forbid_j) for Murty 2nd-best ambiguity check.
+BipartiteMatchResult SolveMinCostMaxMatching(
+    size_t n0,
+    size_t n1,
+    const std::vector<std::vector<bool>>& valid_edge,
+    const std::vector<std::vector<double>>& edge_cost,
+    size_t forbid_i = std::numeric_limits<size_t>::max(),
+    size_t forbid_j = std::numeric_limits<size_t>::max()) {
+
+    struct Edge {
+        int to = 0;
+        int rev = 0;
+        int cap = 0;
+        double cost = 0.0;
+    };
+
+    const int src = 0;
+    const int left_off = 1;
+    const int right_off = 1 + static_cast<int>(n0);
+    const int snk = 1 + static_cast<int>(n0 + n1);
+    const int num_nodes = snk + 1;
+
+    std::vector<std::vector<Edge>> adj(static_cast<size_t>(num_nodes));
+    auto add_edge = [&](int u, int v, int cap, double cost) {
+        Edge fwd{v, static_cast<int>(adj[static_cast<size_t>(v)].size()), cap, cost};
+        Edge bwd{u, static_cast<int>(adj[static_cast<size_t>(u)].size()), 0, -cost};
+        adj[static_cast<size_t>(u)].push_back(fwd);
+        adj[static_cast<size_t>(v)].push_back(bwd);
+    };
+
+    for (size_t i = 0; i < n0; ++i) {
+        add_edge(src, left_off + static_cast<int>(i), 1, 0.0);
+    }
+    for (size_t i = 0; i < n0; ++i) {
+        for (size_t j = 0; j < n1; ++j) {
+            if (!valid_edge[i][j]) continue;
+            if (i == forbid_i && j == forbid_j) continue;
+            add_edge(left_off + static_cast<int>(i), right_off + static_cast<int>(j), 1, edge_cost[i][j]);
+        }
+    }
+    for (size_t j = 0; j < n1; ++j) {
+        add_edge(right_off + static_cast<int>(j), snk, 1, 0.0);
+    }
+
+    BipartiteMatchResult res{};
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    constexpr double kEps = 1e-12;
+    std::vector<double> dist(static_cast<size_t>(num_nodes), kInf);
+    std::vector<int> prev_node(static_cast<size_t>(num_nodes), -1);
+    std::vector<int> prev_edge(static_cast<size_t>(num_nodes), -1);
+
+    while (true) {
+        std::fill(dist.begin(), dist.end(), kInf);
+        std::fill(prev_node.begin(), prev_node.end(), -1);
+        std::fill(prev_edge.begin(), prev_edge.end(), -1);
+        dist[static_cast<size_t>(src)] = 0.0;
+
+        for (int iter = 0; iter < num_nodes - 1; ++iter) {
+            bool updated = false;
+            for (int u = 0; u < num_nodes; ++u) {
+                if (!std::isfinite(dist[static_cast<size_t>(u)])) continue;
+                const auto& edges = adj[static_cast<size_t>(u)];
+                for (size_t ei = 0; ei < edges.size(); ++ei) {
+                    const Edge& e = edges[ei];
+                    if (e.cap <= 0) continue;
+                    const double nd = dist[static_cast<size_t>(u)] + e.cost;
+                    if (nd + kEps < dist[static_cast<size_t>(e.to)]) {
+                        dist[static_cast<size_t>(e.to)] = nd;
+                        prev_node[static_cast<size_t>(e.to)] = u;
+                        prev_edge[static_cast<size_t>(e.to)] = static_cast<int>(ei);
+                        updated = true;
+                    }
+                }
+            }
+            if (!updated) break;
+        }
+
+        if (!std::isfinite(dist[static_cast<size_t>(snk)])) {
+            break;
+        }
+        // Augment 1 unit along shortest path
+        for (int v = snk; v != src; v = prev_node[static_cast<size_t>(v)]) {
+            const int u = prev_node[static_cast<size_t>(v)];
+            const int ei = prev_edge[static_cast<size_t>(v)];
+            Edge& e = adj[static_cast<size_t>(u)][static_cast<size_t>(ei)];
+            e.cap -= 1;
+            adj[static_cast<size_t>(v)][static_cast<size_t>(e.rev)].cap += 1;
+        }
+        res.cardinality += 1;
+        res.total_cost += dist[static_cast<size_t>(snk)];
+    }
+
+    for (size_t i = 0; i < n0; ++i) {
+        const int u = left_off + static_cast<int>(i);
+        for (const Edge& e : adj[static_cast<size_t>(u)]) {
+            if (e.to >= right_off && e.to < snk && e.cap == 0) {
+                res.pairs.emplace_back(i, static_cast<size_t>(e.to - right_off));
+                break;
+            }
+        }
+    }
+    return res;
+}
+
 }  // namespace
 
 V2ProcessedShot ProcessJoinedShotBundle(
@@ -100,56 +212,87 @@ V2ProcessedShot ProcessJoinedShotBundle(
         return out;
     }
 
+    PulseMatchConfig pcfg = cfg.pulse_cfg;
+    pcfg.flight_dir_horiz_world = cfg.flight_dir_horiz_world;
+
     const bool stereo_calibrated = rig.cam0.validated && rig.cam1.validated && rig.world_registered;
 
     if (stereo_calibrated && cam0_detections.size() >= 2 && cam1_detections.size() >= 2) {
-        // Greedy minimum-Sampson epipolar 1-to-1 stereo pairing + triangulation
-        std::vector<bool> used1(cam1_detections.size(), false);
-        std::vector<MatchedStereoObs> matched;
-        matched.reserve(std::min(cam0_detections.size(), cam1_detections.size()));
+        const size_t n0 = cam0_detections.size();
+        const size_t n1 = cam1_detections.size();
 
-        for (size_t i = 0; i < cam0_detections.size(); ++i) {
+        // Protocol 5 permits 16 flashes. Allow another full burst of distractors,
+        // but never allocate a quadratic table for an unbounded cluttered frame.
+        if (n0 > 32 || n1 > 32) {
+            out.reason = "Too many stereo candidates for bounded assignment";
+            return out;
+        }
+
+        // Build complete pairwise triangulation & cost table (100% permutation-invariant)
+        std::vector<std::vector<bool>> valid_edge(n0, std::vector<bool>(n1, false));
+        std::vector<std::vector<double>> edge_cost(n0, std::vector<double>(n1, 0.0));
+        std::vector<std::vector<TriangulatedPoint>> tri_table(n0, std::vector<TriangulatedPoint>(n1));
+
+        for (size_t i = 0; i < n0; ++i) {
             const Vec2d uv0 = ToNativeUv(cam0_detections[i], rig.cam0);
-            size_t best_j = std::numeric_limits<size_t>::max();
-            TriangulatedPoint best_pt{};
-            double best_cost = std::numeric_limits<double>::infinity();
-
-            for (size_t j = 0; j < cam1_detections.size(); ++j) {
-                if (used1[j]) continue;
+            for (size_t j = 0; j < n1; ++j) {
                 const Vec2d uv1 = ToNativeUv(cam1_detections[j], rig.cam1);
                 TriangulatedPoint tp = TriangulateStereoPoint(
                     rig, uv0, uv1, cfg.triangulation_mode, cfg.max_sampson_px, cfg.max_reproj_px);
-                if (!tp.valid) continue;
-                const double cost = tp.sampson_px + 0.5 * (tp.reproj_cam0_px + tp.reproj_cam1_px);
-                if (cost < best_cost) {
-                    best_cost = cost;
-                    best_j = j;
-                    best_pt = tp;
+                if (tp.valid) {
+                    valid_edge[i][j] = true;
+                    edge_cost[i][j] = tp.sampson_px + 0.5 * (tp.reproj_cam0_px + tp.reproj_cam1_px);
+                    tri_table[i][j] = std::move(tp);
                 }
-            }
-            if (best_j != std::numeric_limits<size_t>::max()) {
-                used1[best_j] = true;
-                matched.push_back(MatchedStereoObs{i, best_j, best_pt});
             }
         }
 
-        // Order matched 3D observations monotonically along horizontal flight direction (+X for RH)
-        std::sort(matched.begin(), matched.end(), [&](const MatchedStereoObs& a, const MatchedStereoObs& b) {
-            const double pa = a.pt.point_world_m[0] * cfg.flight_dir_horiz_world[0] +
-                              a.pt.point_world_m[1] * cfg.flight_dir_horiz_world[1];
-            const double pb = b.pt.point_world_m[0] * cfg.flight_dir_horiz_world[0] +
-                              b.pt.point_world_m[1] * cfg.flight_dir_horiz_world[1];
-            return pa < pb;
-        });
+        // Exact maximum-cardinality minimum-cost bipartite matching
+        const BipartiteMatchResult best_match = SolveMinCostMaxMatching(n0, n1, valid_edge, edge_cost);
 
-        out.matched_stereo_points = matched.size();
-        if (matched.size() >= 2) {
+        if (best_match.cardinality >= 2) {
+            // Murty 1-step second-best check: if ANY distinct cardinality-K matching achieves
+            // cost within stereo_ambiguity_margin_px, fail closed (never flip speed on reordering!).
+            for (const auto& [mi, mj] : best_match.pairs) {
+                const BipartiteMatchResult alt =
+                    SolveMinCostMaxMatching(n0, n1, valid_edge, edge_cost, mi, mj);
+                if (alt.cardinality == best_match.cardinality &&
+                    (alt.total_cost - best_match.total_cost) <= cfg.stereo_ambiguity_margin_px) {
+                    out.admissible = false;
+                    out.publish_eligible = false;
+                    out.matched_stereo_points = 0;
+                    out.reason = "Ambiguous stereo correspondence (competing 1-to-1 epipolar assignments)";
+                    return out;
+                }
+            }
+
+            std::vector<MatchedStereoObs> matched;
+            matched.reserve(best_match.pairs.size());
+            for (const auto& [mi, mj] : best_match.pairs) {
+                matched.push_back(MatchedStereoObs{mi, mj, tri_table[mi][mj]});
+            }
+
+            // Order matched 3D observations monotonically along horizontal flight direction
+            // (+X for RH, -X for LH), with deterministic geometric tie-breaking.
+            std::sort(matched.begin(), matched.end(), [&](const MatchedStereoObs& a, const MatchedStereoObs& b) {
+                const double pa = a.pt.point_world_m[0] * cfg.flight_dir_horiz_world[0] +
+                                  a.pt.point_world_m[1] * cfg.flight_dir_horiz_world[1];
+                const double pb = b.pt.point_world_m[0] * cfg.flight_dir_horiz_world[0] +
+                                  b.pt.point_world_m[1] * cfg.flight_dir_horiz_world[1];
+                if (pa != pb) return pa < pb;
+                if (a.pt.point_world_m[2] != b.pt.point_world_m[2]) {
+                    return a.pt.point_world_m[2] < b.pt.point_world_m[2];
+                }
+                return a.pt.point_world_m[1] < b.pt.point_world_m[1];
+            });
+
+            out.matched_stereo_points = matched.size();
             std::vector<Vec3d> world_pts;
             world_pts.reserve(matched.size());
             for (const auto& m : matched) world_pts.push_back(m.pt.point_world_m);
 
             PulseMatchResult pm = MatchPulsesPhysical3D(
-                world_pts, report.scheduled_pulses, cfg.pulse_cfg, report.v_beam_mps);
+                world_pts, report.scheduled_pulses, pcfg, report.v_beam_mps);
             out.pulse_status = pm.status;
             out.absolute_slot_resolved = pm.absolute_slot_resolved;
 
@@ -211,10 +354,17 @@ V2ProcessedShot ProcessJoinedShotBundle(
                         spin_in.R_mid = sp.R_mid;
                         spin_in.flight_dir_horiz_world = cfg.flight_dir_horiz_world;
                         spin_in.quality.match_score = sp.match_score;
-                        spin_in.quality.texture_score = std::min(c.det1.texture_score, c.det2.texture_score);
+                        spin_in.quality.texture_score =
+                            (!std::isfinite(c.det1.texture_score) || !std::isfinite(c.det2.texture_score))
+                                ? std::numeric_limits<double>::quiet_NaN()
+                                : std::min(c.det1.texture_score, c.det2.texture_score);
                         spin_in.quality.overlap_fraction = CircleOverlapFraction(c.det1, c.det2);
                         spin_in.quality.clipped = c.det1.clipped || c.det2.clipped;
-                        spin_in.quality.blur_px = std::max(c.det1.blur_px, c.det2.blur_px);
+                        // Propagate NaN (unknown blur) fail-closed instead of letting std::max swallow it.
+                        spin_in.quality.blur_px =
+                            (!std::isfinite(c.det1.blur_px) || !std::isfinite(c.det2.blur_px))
+                                ? std::numeric_limits<double>::quiet_NaN()
+                                : std::max(c.det1.blur_px, c.det2.blur_px);
 
                         SpinEstimateResult est = EstimateSameCameraSpin(spin_in, cfg.spin_cfg);
                         if (est.valid && (!have_best || sp.match_score > best_score)) {
@@ -241,35 +391,83 @@ V2ProcessedShot ProcessJoinedShotBundle(
         }
     }
 
-    // Honest Stage-1 Monocular fallback (when stereo rig uncalibrated or only one camera saw >= 2 balls):
-    // NEVER fabricate HLA = 0.0 deg and NEVER mark publish_eligible = true for simulators!
-    if (cam0_detections.size() >= 2 && rig.cam0.fx > 0.0) {
-        const size_t n = std::min(cam0_detections.size(), report.scheduled_pulses.size());
-        std::vector<Vec2d> uv_obs;
-        std::vector<double> rel_dt_us;
-        uv_obs.reserve(n);
-        rel_dt_us.reserve(n);
-        const double t0 = report.scheduled_pulses[0].NominalMidpointUs();
-        for (size_t k = 0; k < n; ++k) {
-            uv_obs.push_back(ToNativeUv(cam0_detections[k], rig.cam0));
-            rel_dt_us.push_back(report.scheduled_pulses[k].NominalMidpointUs() - t0);
+    // Honest Stage-1 Monocular fallback (when stereo rig uncalibrated or only CAM0 saw >= 2 balls):
+    // Order detections spatially on the nominal flight plane and match pulses physically (NEVER pair
+    // confidence-sorted NMS directly to pulse k!), reject zero CAM0 origin, NEVER fabricate HLA = 0.0,
+    // and NEVER mark publish_eligible = true for simulators!
+    if (cam0_detections.size() >= 2 && rig.cam0.validated &&
+        rig.cam0.fx > 0.0 && rig.cam0.fy > 0.0 &&
+        VecNorm(rig.t_world_cam0) >= 1e-4 &&
+        std::abs(cfg.nominal_flight_plane_y_m - rig.t_world_cam0[1]) >= 1e-3) {
+
+        struct MonoPlaneObs {
+            Vec2d uv_native{};
+            Vec3d pt_world{};
+        };
+        std::vector<MonoPlaneObs> projected;
+        projected.reserve(cam0_detections.size());
+        for (const auto& det : cam0_detections) {
+            const Vec2d uv = ToNativeUv(det, rig.cam0);
+            const Vec2d n_ray = UndistortToNormalized(rig.cam0, uv);
+            const Vec3d ray_world = MatMulVec(rig.R_world_from_cam0, {n_ray[0], n_ray[1], 1.0});
+            if (std::abs(ray_world[1]) < 1e-6) continue;
+            const double lam = (cfg.nominal_flight_plane_y_m - rig.t_world_cam0[1]) / ray_world[1];
+            if (lam <= 1e-4 || !std::isfinite(lam)) continue;
+            const Vec3d pw = {
+                rig.t_world_cam0[0] + lam * ray_world[0],
+                cfg.nominal_flight_plane_y_m,
+                rig.t_world_cam0[2] + lam * ray_world[2],
+            };
+            projected.push_back(MonoPlaneObs{uv, pw});
         }
-        MonocularStage1Estimate mono = ReconstructMonocularStage1(
-            rig.cam0, rig.R_world_from_cam0, rig.t_world_cam0,
-            uv_obs, rel_dt_us, 0.0, cfg.pulse_cfg.gravity_mps2);
-        if (mono.valid) {
-            out.admissible = true;
-            out.reconstruction_mode = ReconstructionMode::kMonoEstimate;
-            out.speed_mps = mono.speed_mps;
-            out.vla_deg = mono.vla_deg;
-            out.hla_deg = std::nullopt;  // Strictly withheld on constant-Y plane!
-            out.validity.speed = mono.speed_valid;
-            out.validity.vla = mono.vla_valid;
-            out.validity.hla = false;
-            out.validity.spin = false;
-            out.publish_eligible = false;  // Simulator firewall blocks uncalibrated MONO_ESTIMATE!
-            out.reason = "MONO_STAGE1_FALLBACK (HLA withheld; stereo calibration required for simulator publish)";
-            return out;
+
+        if (projected.size() >= 2 && projected.size() <= report.scheduled_pulses.size()) {
+            // Order spatially along horizontal flight direction (invariant to NMS confidence order).
+            std::sort(projected.begin(), projected.end(), [&](const MonoPlaneObs& a, const MonoPlaneObs& b) {
+                const double pa = a.pt_world[0] * cfg.flight_dir_horiz_world[0] +
+                                  a.pt_world[1] * cfg.flight_dir_horiz_world[1];
+                const double pb = b.pt_world[0] * cfg.flight_dir_horiz_world[0] +
+                                  b.pt_world[1] * cfg.flight_dir_horiz_world[1];
+                if (pa != pb) return pa < pb;
+                return a.pt_world[2] < b.pt_world[2];
+            });
+
+            std::vector<Vec3d> plane_pts;
+            std::vector<Vec2d> uv_obs;
+            plane_pts.reserve(projected.size());
+            uv_obs.reserve(projected.size());
+            for (const auto& p : projected) {
+                plane_pts.push_back(p.pt_world);
+                uv_obs.push_back(p.uv_native);
+            }
+
+            PulseMatchResult pm = MatchPulsesPhysical3D(
+                plane_pts, report.scheduled_pulses, pcfg, report.v_beam_mps);
+            out.pulse_status = pm.status;
+            out.absolute_slot_resolved = pm.absolute_slot_resolved;
+            if (!pm.kinematics_valid) {
+                out.admissible = false;
+                out.reason = "Monocular physical pulse matching rejected shot: " + pm.reason;
+                return out;
+            }
+
+            MonocularStage1Estimate mono = ReconstructMonocularStage1(
+                rig.cam0, rig.R_world_from_cam0, rig.t_world_cam0,
+                uv_obs, pm.relative_dt_us, cfg.nominal_flight_plane_y_m, cfg.pulse_cfg.gravity_mps2);
+            if (mono.valid) {
+                out.admissible = true;
+                out.reconstruction_mode = ReconstructionMode::kMonoEstimate;
+                out.speed_mps = mono.speed_mps;
+                out.vla_deg = mono.vla_deg;
+                out.hla_deg = std::nullopt;  // Strictly withheld on constant-Y plane!
+                out.validity.speed = mono.speed_valid;
+                out.validity.vla = mono.vla_valid;
+                out.validity.hla = false;
+                out.validity.spin = false;
+                out.publish_eligible = false;  // Simulator firewall blocks uncalibrated MONO_ESTIMATE!
+                out.reason = "MONO_STAGE1_FALLBACK (HLA withheld; stereo calibration required for simulator publish)";
+                return out;
+            }
         }
     }
 
