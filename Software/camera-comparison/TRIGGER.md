@@ -36,8 +36,10 @@ unbuffered (`stdbuf -o0 … --stream-to=-`).
 - `ls /dev/i2c-*` must list the camera's bus, the number in the media entity name
   `mira220 <bus>-0054`. If it does not: `sudo modprobe i2c-dev`.
 - `id` must list `i2c`. If it does not: `sudo usermod -aG i2c "$USER"`, then log out
-  and in again. (`sudo` will not do for `trigger-capture.sh`: its camera lock needs your
-  own runtime directory.)
+  and in again. (On a provisioned Board v4 host, the helpers share the machine-wide
+  `/run/pitrac-camera/camera.lock` with `pitrac-lm` and `pitrac-camd`, so the invoking user
+  must be able to open that lock; on an unprovisioned host they fall back to a per-user lock
+  under `$XDG_RUNTIME_DIR`, where `sudo` will not match your own runtime directory.)
 - Pause the desktop camera clients ([`QUICKSTART.md`](QUICKSTART.md)), and use the 8-bit
   profile: `configure-cameras.sh` without `--mira-bit-depth 12`.
 
@@ -104,8 +106,9 @@ Added 2026-11-20 and tested against fakes; not yet run on a Pi.
   ```
 
   Without `--bus`, two Mira220s are refused, with both names listed.
-- **Capture both** with one `trigger-capture.sh`: the camera lock is per user, so two cannot
-  run side by side.
+- **Capture both** with one `trigger-capture.sh`: the camera lock (machine-wide
+  `/run/pitrac-camera/camera.lock` on a provisioned Board v4 host, or per-user under
+  `$XDG_RUNTIME_DIR` on an unprovisioned host) prevents two camera tools from running side by side.
 
   ```bash
   bash scripts/trigger-capture.sh --config "$CONF0" --config "$CONF1" --output "$CONF0/trig2" --frames 3

@@ -1056,3 +1056,45 @@ provision_board_v4_identities() {
     chown pitrac-cam:pitrac-web /var/lib/pitrac/shots /var/lib/pitrac/images
     chmod 2775 /var/lib/pitrac/shots /var/lib/pitrac/images
 }
+
+# Ensure /etc/pitrac/operator.token exists (mode 0640, root:<web_group>) without
+# overwriting an existing operator-configured token.
+ensure_operator_token() {
+    local web_group="${1:-pitrac-web}"
+    local token_path="${2:-${PITRAC_OPERATOR_TOKEN_FILE:-/etc/pitrac/operator.token}}"
+    local dir
+    dir="$(dirname "$token_path")"
+    mkdir -p "$dir"
+    if [[ -L "$token_path" ]]; then
+        _hp_log_error "FAIL-CLOSED: ${token_path} is a symlink; refusing to write operator token."
+        return 1
+    fi
+    if [[ -s "$token_path" ]]; then
+        chown "root:${web_group}" "$token_path" 2>/dev/null || true
+        chmod 0640 "$token_path" 2>/dev/null || true
+        _hp_log_info "Preserving existing operator token at ${token_path}"
+        return 0
+    fi
+    local tok=""
+    if command -v python3 >/dev/null 2>&1; then
+        tok=$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')
+    elif command -v openssl >/dev/null 2>&1; then
+        tok=$(openssl rand -hex 24)
+    else
+        _hp_log_error "Cannot generate operator token: neither python3 nor openssl available"
+        return 1
+    fi
+    tok="${tok%$'\r'}"
+    if [[ -z "$tok" ]]; then
+        _hp_log_error "Failed to generate non-empty operator token"
+        return 1
+    fi
+    local tmp
+    tmp=$(mktemp "${dir}/.operator.token.XXXXXX")
+    chmod 0640 "$tmp" 2>/dev/null || true
+    printf '%s\n' "$tok" > "$tmp"
+    chown "root:${web_group}" "$tmp" 2>/dev/null || true
+    chmod 0640 "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$token_path"
+    _hp_log_info "Generated initial operator token at ${token_path} (group=${web_group}, mode=0640). Read via: sudo cat ${token_path}"
+}

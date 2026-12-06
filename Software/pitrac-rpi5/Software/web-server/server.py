@@ -1246,10 +1246,21 @@ class PiTracServer:
             """Get differences between user settings and defaults"""
             return {"data": self.config_manager.get_diff()}
 
-        @self.app.put("/api/config/{key:path}")
-        async def update_config(key: str, request: Request):
-            """Update a configuration value"""
+        async def _apply_config_update(key: str, request: Request, *, internal: bool = False):
             try:
+                if internal and (
+                    key == "gs_config.board_v4"
+                    or key.startswith("gs_config.board_v4.")
+                    or key in {
+                        "gs_config.strobing.kConnectionBoardVersion",
+                        "gs_config.modes.kConnectionBoardVersion",
+                        "kConnectionBoardVersion",
+                    }
+                ):
+                    return JSONResponse(
+                        status_code=403,
+                        content={"error": "Board v4 calibration and hardware identity keys cannot be modified via internal config writes"},
+                    )
                 body = await request.json()
                 value = body.get("value")
 
@@ -1292,6 +1303,16 @@ class PiTracServer:
             except Exception as e:
                 logger.error(f"Failed to update config: {e}")
                 return JSONResponse(status_code=500, content={"error": str(e)})
+
+        @self.app.put("/api/internal/config/{key:path}")
+        async def internal_update_config(key: str, request: Request):
+            """Loopback-only config write used by legacy pitrac_lm auto-calibration."""
+            return await _apply_config_update(key, request, internal=True)
+
+        @self.app.put("/api/config/{key:path}")
+        async def update_config(key: str, request: Request):
+            """Update a configuration value"""
+            return await _apply_config_update(key, request, internal=False)
 
         @self.app.post("/api/config/reset")
         async def reset_config():

@@ -2335,3 +2335,75 @@ async def test_f14_direct_model_and_legacy_fanout_cannot_promote_null_or_false(t
             assert sink._send_or_reconnect.await_count == int(expected)
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_internal_config_put_supports_legacy_lm_calibration_and_blocks_v4_keys(monkeypatch, tmp_path):
+    """PUT /api/internal/config/{key} works on loopback in production for legacy calibration
+    without operator token/Origin, enforces optional internal token, and refuses Board v4 keys."""
+    import httpx
+
+    srv = _make_v4_server(monkeypatch, tmp_path, testing="false", operator_token="op-secret-pin", internal_token="")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=srv.app, client=("127.0.0.1", 50000)),
+        base_url="http://127.0.0.1:8080",
+    ) as client:
+        # Loopback JSON calibration update succeeds without X-PiTrac-Token or Origin
+        r_ok = await client.put(
+            "/api/internal/config/gs_config.cameras.kCamera1FocalLength",
+            json={"value": 6.25},
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        assert r_ok.json()["success"] is True
+
+        # Board v4 calibration and hardware-version keys are refused via internal config write
+        for forbidden_key in (
+            "gs_config.board_v4.calibration.cam0.intrinsics",
+            "gs_config.strobing.kConnectionBoardVersion",
+        ):
+            r_v4 = await client.put(f"/api/internal/config/{forbidden_key}", json={"value": "3"})
+            assert r_v4.status_code == 403
+
+        # Forwarded headers and non-JSON media types are still blocked
+        r_fwd = await client.put(
+            "/api/internal/config/gs_config.cameras.kCamera1FocalLength",
+            json={"value": 6.5},
+            headers={"X-Forwarded-For": "10.0.0.5"},
+        )
+        assert r_fwd.status_code == 403
+
+        r_ct = await client.put(
+            "/api/internal/config/gs_config.cameras.kCamera1FocalLength",
+            content='{"value": 6.5}',
+            headers={"Content-Type": "text/plain"},
+        )
+        assert r_ct.status_code == 415
+
+    # Non-loopback peer is rejected
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=srv.app, client=("192.168.1.50", 50000)),
+        base_url="http://127.0.0.1:8080",
+    ) as remote_client:
+        r_rem = await remote_client.put(
+            "/api/internal/config/gs_config.cameras.kCamera1FocalLength",
+            json={"value": 6.5},
+        )
+        assert r_rem.status_code == 403
+
+    # Optional internal token is enforced when configured
+    srv_tok = _make_v4_server(monkeypatch, tmp_path / "tok", testing="false", operator_token="op-secret-pin", internal_token="int-secret")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=srv_tok.app, client=("127.0.0.1", 50000)),
+        base_url="http://127.0.0.1:8080",
+    ) as client:
+        r_missing = await client.put(
+            "/api/internal/config/gs_config.cameras.kCamera1FocalLength",
+            json={"value": 6.5},
+        )
+        assert r_missing.status_code == 403
+        r_good = await client.put(
+            "/api/internal/config/gs_config.cameras.kCamera1FocalLength",
+            json={"value": 6.5},
+            headers={"X-PiTrac-Internal-Token": "int-secret"},
+        )
+        assert r_good.status_code == 200

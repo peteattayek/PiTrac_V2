@@ -78,10 +78,11 @@ sudo ./build.sh dev --profile=board_v4
 ```
 
 What this performs:
-- Writes `/etc/pitrac/hardware-profile.conf` (`HARDWARE_PROFILE=board_v4`) and skips modifying `/boot/firmware/config.txt`.
-- Creates the `pitrac-board`, `pitrac-cam`, `pitrac-web`, and `pitrac-board-ipc` accounts/groups.
+- Writes `/etc/pitrac/hardware-profile.conf` (`HARDWARE_PROFILE=board_v4`) and preserves clean Board v4 overlays in `/boot/firmware/config.txt`.
+- Creates the `pitrac-board`, `pitrac-cam`, `pitrac-web`, `pitrac-board-ipc`, and `pitrac-cam-lock` accounts/groups plus `/etc/tmpfiles.d/pitrac-v4.conf`.
+- Provisions `/etc/pitrac/operator.token` (`root:pitrac-web`, mode `0640`) if absent (preserving any existing token) for mutating Web/Cockpit controls over LAN/Tailscale. Read it on the Pi with `sudo cat /etc/pitrac/operator.token`.
 - Builds `pitrac_lm` and `pitrac_v4_camd` via Meson (with Debian 13 Trixie `libcamera 0.8.0` compatibility guards).
-- Installs `pitrac-boardd.service`, `pitrac-camd.service`, `pitrac-lm.service`, `pitrac-web.service`, and `/etc/polkit-1/rules.d/50-pitrac-web.rules`.
+- Installs `pitrac-boardd.service`, `pitrac-camd.service`, `pitrac-lm.service`, `pitrac-web.service`, and narrow polkit rules (`50-pitrac-web.rules`, `50-pitrac-board-poweroff.rules`, `50-pitrac-board-lm-stop.rules`).
 - Runs `packaging/scripts/verify-v4-boot.sh` to verify UART ownership, `BCM24/25` unclaimed, and V2 power-contract readiness.
 
 ### Post-Install Health Verification

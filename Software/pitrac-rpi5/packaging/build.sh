@@ -747,6 +747,7 @@ ENVEOF
         strip_serial_console_cmdline
         configure_board_v4_boot_config
         write_hardware_profile "board_v4" "4"
+        ensure_operator_token "pitrac-web"
 
         # Install Board v4 web server without restarting hardware services if reboot is required
         WEB_SERVER_DIR="$REPO_ROOT/Software/web-server"
@@ -793,6 +794,7 @@ PY
     else
         # Legacy Boards 1/2/3/Pico path preserved unchanged
         write_hardware_profile "legacy" "${PITRAC_BOARD_VERSION:-3}"
+        ensure_operator_token "$(id -gn "$INSTALL_USER")"
 
         # Add back from PostINT for hardening
         usermod -a -G video,gpio,i2c,spi,dialout "$INSTALL_USER" 2>/dev/null || true

@@ -1189,6 +1189,29 @@ if PITRAC_BOARDD_READY_TIMEOUT_SEC=0 bash VERIFY --wait-boardd; then exit 1; fi
             self.assertFalse(sources.exists(), "sources file must be cleaned up on apt-get failure")
             self.assertFalse(keyring.exists(), "keyring file must be cleaned up on apt-get failure")
 
+    def test_ensure_operator_token_generates_preserves_and_rejects_symlink(self) -> None:
+        hp = _to_shell_path(HARDWARE_PROFILE_SH)
+        self.assertIn("ensure_operator_token", BUILD_SH.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            tok_path = root / "etc" / "operator.token"
+            cmd = (
+                f"source {_sh_quote(hp)}\n"
+                f"ensure_operator_token pitrac-web {_sh_quote(_to_shell_path(tok_path))}\n"
+            )
+            r1 = _run_bash(cmd)
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertTrue(tok_path.is_file())
+            first_tok = tok_path.read_text(encoding="utf-8").strip()
+            self.assertGreaterEqual(len(first_tok), 24)
+            # Token value must NOT be echoed into installer logs
+            self.assertNotIn(first_tok, r1.stdout + r1.stderr)
+
+            # Re-running preserves existing token byte-for-byte
+            r2 = _run_bash(cmd)
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertEqual(tok_path.read_text(encoding="utf-8").strip(), first_tok)
+
 
 if __name__ == "__main__":
     unittest.main()
