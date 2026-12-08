@@ -366,11 +366,34 @@ target_link_libraries(pitrac
 #   W1-16: fw_layout boot_info_valid fail-closed normal reboot on unknown trial,
 #          UART1 RX DMA overrun/continuity discard + bounded ticketed deferred
 #          echo, monotonic detect_wave_for() seq, and Pi/bench tooling fixes.
+# 1.67 (2026-12-08): Option B ADC-only software Schmitt trigger & clipped-flank
+# FWHM speed recovery (Prototype-Ready / Bench-Bring-Up):
+#   - Retires U15 (LM393) / PIO2 SM0 from `shot arm` / `shot arm live`,
+#     triggering directly from the running 4-ch ADC_MODE_ARMED DMA ring
+#     ({5V_IN, TIA, DETECT, MIC} @ 125 ksps/ch) via a lightweight non-blocking
+#     read-only ch5 cursor (`adc_armed_cursor_sync`, `adc_armed_read_ch5_since`,
+#     `adc_idle_ch5_baseline`, reusing s_settle_ch5[256], +108 B net .bss) and
+#     pure-C11 software Schmitt-trigger FSM (`detect_adc_fsm_t`: pre-arm quiet
+#     sync, post-sync monotonicity latch, ns-grid pulse duration, sub-sample
+#     interpolated fall estimate + closed physical fall bracket, >28 ms blocked-
+#     beam discard staying armed, sustained HPF_HOLD baseline-drift disarm to
+#     SHOT_IDLE, runtime-only `shot cfg thr_high|thr_low` with zero flash schema
+#     change).
+#   - Adds diagnostic-only 4:1 clipped-flank Gaussian FWHM recovery
+#     (`FWHM = sqrt((w1^2 - w2^2) / 2)`) in `detect_shot_refine()` when
+#     `DQ_SATURATED` triggers (leaving all planning interval endpoints zero),
+#     with empirical baseline-scaled limb monotonicity + shelf checks, 2:1
+#     midpoint check, slow-shot snapshot copy cap (`3840` groups), and
+#     unconditional safe fixed fallback (`STROBE_UPSTREAM_DRIVER`,
+#     `interval_rejected=true`, no speed-based deadline) in `shot.c` whenever
+#     `DQ_SATURATED` is set (owner-approved Option B closing 1.67 r1 F1).
+#   - Preserves Protocol 5 LINK_SHOT_REPORT, pitrac_link.py, config_store, all
+#     PIO programs, safe_state.c, power_fsm.c, strobe_live.c, and retained RAM.
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 66)
+set(PITRAC_FW_VERSION_MINOR 67)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # Try before you buy (fw_update.h): the boot ROM runs this image only on a

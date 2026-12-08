@@ -121,10 +121,20 @@ public:
                                    uint32_t prev_seq,
                                    std::string& error_out);
 
-    // Auto-discover two live Mira220 cameras from /dev/media* (lowest I2C bus = CAM0, higher = CAM1).
+    // Assign two bus-sorted Mira220 witnesses to logical CAM0 (Lower/Level) and CAM1 (Upper/-22 deg).
+    // When swap_cameras is false: lower I2C bus -> CAM0, higher -> CAM1.
+    // When swap_cameras is true:  higher I2C bus -> CAM0, lower -> CAM1.
+    static void AssignDualMira220Roles(const PhysicalCameraWitness& low_bus,
+                                       const PhysicalCameraWitness& high_bus,
+                                       bool swap_cameras,
+                                       PhysicalCameraWitness& cam0_out,
+                                       PhysicalCameraWitness& cam1_out);
+
+    // Auto-discover two live Mira220 cameras from /dev/media*.
     static bool DiscoverDualMira220Witnesses(PhysicalCameraWitness& cam0_out,
                                              PhysicalCameraWitness& cam1_out,
-                                             std::string& error_out);
+                                             std::string& error_out,
+                                             bool swap_cameras = false);
 
     const PhysicalCameraWitness& GetWitness(CameraRole role) const {
         return role == CameraRole::kCam0 ? cam0_ : cam1_;

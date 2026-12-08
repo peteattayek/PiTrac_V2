@@ -810,10 +810,15 @@ static void RunBoardV4StillCapture() {
     using namespace golf_sim::v4;
     const char* lock_env = std::getenv("PITRAC_CAMERA_LOCK_PATH");
     const std::string lock_path = (lock_env && *lock_env) ? lock_env : "/run/pitrac-camera/camera.lock";
+    BoardV4SessionConfig scfg{};
+    (void)LoadBoardV4SessionConfigFromJson(GolfSimConfiguration::GetRawConfigJson(), scfg);
+    if (const char* swap_env = std::getenv("PITRAC_V4_SWAP_CAMERAS"); swap_env && *swap_env) {
+        scfg.swap_cameras = !(*swap_env == '0' || *swap_env == 'f' || *swap_env == 'F');
+    }
     V4L2Mira220Backend backend(nullptr, nullptr, nullptr, lock_path);
     PhysicalCameraWitness cam0{}, cam1{};
     std::string err;
-    if (!V4L2Mira220Backend::DiscoverDualMira220Witnesses(cam0, cam1, err)) {
+    if (!V4L2Mira220Backend::DiscoverDualMira220Witnesses(cam0, cam1, err, scfg.swap_cameras)) {
         GS_LOG_MSG(error, "Board v4 Mira220 discovery failed: " + err);
         run_exit_code = 1;
         return;
@@ -874,26 +879,10 @@ static void RunBoardV4SessionLoop() {
         " can_arm_dry=" + std::to_string(status.can_arm_dry) +
         " can_arm_live=" + std::to_string(status.can_arm_live));
 
-    V4L2Mira220Backend backend(nullptr, nullptr, nullptr, lock_path);
-    PhysicalCameraWitness cam0{}, cam1{};
-    if (!V4L2Mira220Backend::DiscoverDualMira220Witnesses(cam0, cam1, err)) {
-        GS_LOG_MSG(error, "Board v4 dual-Mira220 discovery failed: " + err);
-        (void)board.ReleaseShotSessionLease(lease_id, err);
-        run_exit_code = 2;
-        return;
-    }
-    GS_LOG_MSG(info, "Board v4 discovered CAM0=" + cam0.video_device + " (bus " + std::to_string(cam0.i2c_bus) +
-        "), CAM1=" + cam1.video_device + " (bus " + std::to_string(cam1.i2c_bus) + ")");
-
-    if (!backend.OpenAndCommission(cam0, cam1, err)) {
-        GS_LOG_MSG(error, "Board v4 camera commissioning failed: " + err);
-        (void)board.ReleaseShotSessionLease(lease_id, err);
-        run_exit_code = 2;
-        return;
-    }
-
     // Configure Board v4 M4/M5 session controller from /api/internal/config first,
     // allowing explicit environment variables to override for CLI/bench debugging.
+    // Must load before DiscoverDualMira220Witnesses() so swap_cameras applies to both
+    // hardware commissioning and physical_witness calibration verification.
     BoardV4SessionConfig scfg{};
     const std::string& raw_cfg_json = GolfSimConfiguration::GetRawConfigJson();
     (void)LoadBoardV4SessionConfigFromJson(raw_cfg_json, scfg);
@@ -911,6 +900,30 @@ static void RunBoardV4SessionLoop() {
         const long g = std::strtol(gain_env, nullptr, 10);
         if (g >= 0 && g <= 8) scfg.shot_analogue_gain = static_cast<uint32_t>(g);
     }
+    const char* swap_env = std::getenv("PITRAC_V4_SWAP_CAMERAS");
+    if (swap_env && *swap_env) {
+        scfg.swap_cameras = !(*swap_env == '0' || *swap_env == 'f' || *swap_env == 'F');
+    }
+
+    V4L2Mira220Backend backend(nullptr, nullptr, nullptr, lock_path);
+    PhysicalCameraWitness cam0{}, cam1{};
+    if (!V4L2Mira220Backend::DiscoverDualMira220Witnesses(cam0, cam1, err, scfg.swap_cameras)) {
+        GS_LOG_MSG(error, "Board v4 dual-Mira220 discovery failed: " + err);
+        (void)board.ReleaseShotSessionLease(lease_id, err);
+        run_exit_code = 2;
+        return;
+    }
+    GS_LOG_MSG(info, "Board v4 discovered CAM0=" + cam0.video_device + " (bus " + std::to_string(cam0.i2c_bus) +
+        "), CAM1=" + cam1.video_device + " (bus " + std::to_string(cam1.i2c_bus) +
+        "), swap_cameras=" + std::to_string(scfg.swap_cameras ? 1 : 0));
+
+    if (!backend.OpenAndCommission(cam0, cam1, err)) {
+        GS_LOG_MSG(error, "Board v4 camera commissioning failed: " + err);
+        (void)board.ReleaseShotSessionLease(lease_id, err);
+        run_exit_code = 2;
+        return;
+    }
+
     backend.SetShotAnalogueGain(scfg.shot_analogue_gain);
     scfg.joiner_cfg.max_idle_wait_ms = 15000;
 

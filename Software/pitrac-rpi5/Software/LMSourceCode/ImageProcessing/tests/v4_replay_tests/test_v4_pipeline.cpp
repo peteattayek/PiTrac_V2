@@ -2462,6 +2462,43 @@ void TestWave3ReadyBallFrameTimestampFreshness() {
     CHECK(run_probe(6000, true) == 1, "Fresh evidence after stale rejection must recover and arm once");
 }
 
+void TestSwapCamerasRoleAssignmentAndConfig() {
+    PhysicalCameraWitness low_w{};
+    low_w.i2c_bus = 10;
+    low_w.i2c_addr = 0x54;
+    low_w.video_device = "/dev/video8";
+    low_w.media_device = "/dev/media0";
+    low_w.module_id = "mira220 10-0054";
+    low_w.witness_verified = true;
+
+    PhysicalCameraWitness high_w{};
+    high_w.i2c_bus = 11;
+    high_w.i2c_addr = 0x54;
+    high_w.video_device = "/dev/video0";
+    high_w.media_device = "/dev/media1";
+    high_w.module_id = "mira220 11-0054";
+    high_w.witness_verified = true;
+
+    PhysicalCameraWitness c0{}, c1{};
+    V4L2Mira220Backend::AssignDualMira220Roles(low_w, high_w, false, c0, c1);
+    CHECK(c0.role == CameraRole::kCam0 && c0.i2c_bus == 10 && c0.video_device == "/dev/video8",
+          "Default (unswapped) must map lower I2C bus to CAM0");
+    CHECK(c1.role == CameraRole::kCam1 && c1.i2c_bus == 11 && c1.video_device == "/dev/video0",
+          "Default (unswapped) must map higher I2C bus to CAM1");
+
+    V4L2Mira220Backend::AssignDualMira220Roles(low_w, high_w, true, c0, c1);
+    CHECK(c0.role == CameraRole::kCam0 && c0.i2c_bus == 11 && c0.video_device == "/dev/video0",
+          "Swapped must map higher I2C bus to CAM0 with CameraRole::kCam0");
+    CHECK(c1.role == CameraRole::kCam1 && c1.i2c_bus == 10 && c1.video_device == "/dev/video8",
+          "Swapped must map lower I2C bus to CAM1 with CameraRole::kCam1");
+
+    BoardV4SessionConfig scfg{};
+    CHECK(!scfg.swap_cameras, "swap_cameras must default false");
+    const std::string cfg_json = R"({"gs_config":{"board_v4":{"session":{"mode":"dry","swap_cameras":true}}}})";
+    CHECK(LoadBoardV4SessionConfigFromJson(cfg_json, scfg), "Session config JSON with swap_cameras must parse");
+    CHECK(scfg.swap_cameras, "swap_cameras=true must be loaded from session config JSON");
+}
+
 }  // namespace
 
 int main() {
@@ -2504,7 +2541,9 @@ int main() {
         std::cout << "[PASS] TestWave3RigLoaderRmsWitnessesAndBoundsChecks\n";
         TestWave3ReadyBallFrameTimestampFreshness();
         std::cout << "[PASS] TestWave3ReadyBallFrameTimestampFreshness\n";
-        std::cout << "ALL 19 C++ M1/M2/M3/M4/M5 + WAVE 3 REPLAY SUITES PASSED.\n";
+        TestSwapCamerasRoleAssignmentAndConfig();
+        std::cout << "[PASS] TestSwapCamerasRoleAssignmentAndConfig\n";
+        std::cout << "ALL 20 C++ M1/M2/M3/M4/M5 + WAVE 3 REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

@@ -381,11 +381,12 @@ public:
         InitYoloIfAvailable();
     }
 
-    std::string HandleStatus() {
+    std::string HandleStatus(const std::string& req) {
         std::lock_guard<std::mutex> lk(op_mutex_);
+        const bool swap_cameras = JsonExtractBool(req, "swap_cameras", false);
         PhysicalCameraWitness cam0{}, cam1{};
         std::string err;
-        bool discovered = V4L2Mira220Backend::DiscoverDualMira220Witnesses(cam0, cam1, err);
+        bool discovered = V4L2Mira220Backend::DiscoverDualMira220Witnesses(cam0, cam1, err, swap_cameras);
         bool busy = ProbeCameraLockBusy(lock_path_);
 
         std::ostringstream os;
@@ -394,6 +395,7 @@ public:
            << "\"discovered\":" << (discovered ? "true" : "false")
            << ",\"lock_busy\":" << (busy ? "true" : "false")
            << ",\"yolo_ready\":" << (yolo_ready_ ? "true" : "false")
+           << ",\"swap_cameras\":" << (swap_cameras ? "true" : "false")
            << ",\"error\":\"" << JsonEscape(discovered ? "" : err) << "\"";
         if (discovered) {
             os << ",\"cam0\":{\"module\":\"" << JsonEscape(cam0.module_id)
@@ -422,9 +424,10 @@ public:
             return "{\"ok\":false,\"error\":\"INVALID_PATH\",\"message\":\"out_prefix must be under /var/lib/pitrac/images or shots\"}";
         }
 
+        const bool swap_cameras = JsonExtractBool(req, "swap_cameras", false);
         PhysicalCameraWitness cam0{}, cam1{};
         std::string err;
-        if (!V4L2Mira220Backend::DiscoverDualMira220Witnesses(cam0, cam1, err)) {
+        if (!V4L2Mira220Backend::DiscoverDualMira220Witnesses(cam0, cam1, err, swap_cameras)) {
             return "{\"ok\":false,\"error\":\"CAMERAS_NOT_FOUND\",\"message\":\"" + JsonEscape(err) + "\"}";
         }
 
@@ -461,16 +464,17 @@ public:
         backend.Close();
 
         std::string cam0_json, cam1_json;
-        if (want0 && !ProcessAndWriteGreyFrame(f0, out_prefix + "_cam0.jpg", run_yolo, quality, cam0_json)) {
+        if (want0 && !ProcessAndWriteGreyFrame(f0, cam0, out_prefix + "_cam0.jpg", run_yolo, quality, cam0_json)) {
             return "{\"ok\":false,\"error\":\"IO_ERROR\",\"message\":\"Failed writing CAM0 preview JPEG\"}";
         }
-        if (want1 && !ProcessAndWriteGreyFrame(f1, out_prefix + "_cam1.jpg", run_yolo, quality, cam1_json)) {
+        if (want1 && !ProcessAndWriteGreyFrame(f1, cam1, out_prefix + "_cam1.jpg", run_yolo, quality, cam1_json)) {
             return "{\"ok\":false,\"error\":\"IO_ERROR\",\"message\":\"Failed writing CAM1 preview JPEG\"}";
         }
 
         std::ostringstream os;
         os << std::fixed << std::setprecision(2);
-        os << "{\"ok\":true,\"data\":{\"exposure_us\":" << exp_us;
+        os << "{\"ok\":true,\"data\":{\"exposure_us\":" << exp_us
+           << ",\"swap_cameras\":" << (swap_cameras ? "true" : "false");
         if (want0) os << ",\"cam0\":" << cam0_json;
         if (want1) os << ",\"cam1\":" << cam1_json;
         os << "}}";
@@ -490,9 +494,10 @@ public:
             return "{\"ok\":false,\"error\":\"INVALID_PATH\",\"message\":\"out_prefix must be under /var/lib/pitrac/images or shots\"}";
         }
 
+        const bool swap_cameras = JsonExtractBool(req, "swap_cameras", false);
         PhysicalCameraWitness cam0{}, cam1{};
         std::string err;
-        if (!V4L2Mira220Backend::DiscoverDualMira220Witnesses(cam0, cam1, err)) {
+        if (!V4L2Mira220Backend::DiscoverDualMira220Witnesses(cam0, cam1, err, swap_cameras)) {
             return "{\"ok\":false,\"error\":\"CAMERAS_NOT_FOUND\",\"message\":\"" + JsonEscape(err) + "\"}";
         }
         V4L2Mira220Backend backend(nullptr, nullptr, nullptr, lock_path_);
@@ -549,14 +554,15 @@ public:
         }
 
         std::string cam0_json, cam1_json;
-        if (!ProcessAndWriteGreyFrame(best0, out_prefix + "_cam0.jpg", run_yolo, 90, cam0_json) ||
-            !ProcessAndWriteGreyFrame(best1, out_prefix + "_cam1.jpg", run_yolo, 90, cam1_json)) {
+        if (!ProcessAndWriteGreyFrame(best0, cam0, out_prefix + "_cam0.jpg", run_yolo, 90, cam0_json) ||
+            !ProcessAndWriteGreyFrame(best1, cam1, out_prefix + "_cam1.jpg", run_yolo, 90, cam1_json)) {
             return "{\"ok\":false,\"error\":\"IO_ERROR\",\"message\":\"Failed writing flash capture preview JPEGs\"}";
         }
 
         std::ostringstream os;
         os << std::fixed << std::setprecision(2);
         os << "{\"ok\":true,\"data\":{\"exposure_us\":" << exp_us
+           << ",\"swap_cameras\":" << (swap_cameras ? "true" : "false")
            << ",\"cam0\":" << cam0_json
            << ",\"cam1\":" << cam1_json
            << "}}";
@@ -586,9 +592,10 @@ public:
             return "{\"ok\":false,\"error\":\"IO_ERROR\",\"message\":\"Failed preparing RAW12 session directories without symlinks\"}";
         }
 
+        const bool swap_cameras = JsonExtractBool(req, "swap_cameras", false);
         PhysicalCameraWitness cam0{}, cam1{};
         std::string err;
-        if (!V4L2Mira220Backend::DiscoverDualMira220Witnesses(cam0, cam1, err)) {
+        if (!V4L2Mira220Backend::DiscoverDualMira220Witnesses(cam0, cam1, err, swap_cameras)) {
             return "{\"ok\":false,\"error\":\"CAMERAS_NOT_FOUND\",\"message\":\"" + JsonEscape(err) + "\"}";
         }
         V4L2Mira220Backend backend(nullptr, nullptr, nullptr, lock_path_);
@@ -686,6 +693,7 @@ private:
 
     bool ProcessAndWriteGreyFrame(
         const RawFrame& f,
+        const PhysicalCameraWitness& cam,
         const std::string& out_jpg,
         bool run_yolo,
         int quality,
@@ -703,6 +711,9 @@ private:
         std::ostringstream os;
         os << std::fixed << std::setprecision(2);
         os << "{\"path\":\"" << JsonEscape(out_jpg)
+           << "\",\"i2c_bus\":" << cam.i2c_bus
+           << ",\"module\":\"" << JsonEscape(cam.module_id)
+           << "\",\"video\":\"" << JsonEscape(cam.video_device)
            << "\",\"width\":" << f.width
            << ",\"height\":" << f.height
            << ",\"sequence\":" << f.sequence
@@ -907,7 +918,7 @@ int main() {
         } else {
             const std::string op = JsonExtractString(req, "op", "");
             if (op == "status") {
-                resp = svc.HandleStatus();
+                resp = svc.HandleStatus(req);
             } else if (op == "snapshot") {
                 resp = svc.HandleSnapshot(req);
             } else if (op == "flash_capture") {

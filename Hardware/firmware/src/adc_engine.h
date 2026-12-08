@@ -180,6 +180,65 @@ bool adc_armed_snapshot(size_t need_samples_per_ch,
                         size_t cap_per_ch,
                         adc_armed_snap_meta_t *meta);
 
+// ---------------------------------------------------------------------------
+// INCREMENTAL ARMED CH5 CURSOR & IDLE BASELINE CHECK (Option B, 1.67)
+//
+// Single-owner, strictly read-only incremental reader for ch5 (DETECT) out of
+// the 4-channel ADC_MODE_ARMED {5V_IN, TIA, DETECT, MIC} ring (125 ksps/ch =
+// 8 us/sample, 4096 groups = 32.768 ms). Enforces the same integrity contract
+// as adc_armed_snapshot() (single-generation binding, FCS.OVER/UNDER, DMA bus
+// error, 8-word RP2350 DMA in-flight guard, bit-15 ERR/poison check, cadence
+// verification, and ring-lap / cursor-overrun fail-closed detection) while
+// remaining strictly non-blocking (zero spins, zero DMA stops, zero mode
+// changes) and introducing ZERO new global BSS buffers.
+// ---------------------------------------------------------------------------
+#define ADC_ARMED_CURSOR_GUARD_GROUPS  2048u  // >= 2048 unread groups (16.384 ms) -> fail-closed overrun
+#define ADC_ARMED_CURSOR_MAX_BATCH      256u  // bounded batch size per poll (2.048 ms)
+
+typedef struct {
+    uint32_t gen;            // bound ARMED ring generation
+    uint64_t next_group;     // next monotonic 4-ch group index to read (0-based in this gen)
+    uint64_t sync_us;        // never publish pre-sync/in-flight quiet samples
+    uint64_t last_read_us;   // conservative timestamp of previous healthy sync/read
+    bool     synced;         // true once synchronized to an active ARMED generation
+    bool     post_sync;      // true once first strictly post-sync sample has been published
+} adc_armed_cursor_t;
+
+typedef struct {
+    size_t   count;          // chronological (oldest-first) ch5 samples copied into dst[]
+    uint64_t first_group;    // monotonic 4-ch group index of dst[0]
+    uint64_t t_first_min_us; // conservative lower bound on dst[0] conversion time
+    uint64_t t_first_max_us; // conservative upper bound on dst[0] conversion time
+    uint64_t t_before_us;    // conservative opening bracket timestamp (before w_before)
+    uint64_t t_after_us;     // conservative closing bracket timestamp (after w_after)
+    uint32_t rate_hz;        // effective per-channel sample rate (125000 Hz)
+    bool     overrun;        // true if unread >= guard, time gap >= 28 ms, lapped, or gen changed
+    bool     hw_err;         // true if FCS.OVER/UNDER, DMA error, cadence bad, or mode/gen error
+    bool     conv_err;       // true if any copied ch5 sample carried bit-15 ERR/poison
+    bool     more_pending;   // true if additional unread retired groups remain beyond max_samples
+} adc_armed_ch5_batch_t;
+
+// Read newest `n` retired ch5 samples from the primary ADC_MODE_IDLE {1,2,5,7}
+// ring (verifying generation stability, zero HW/bit-15 errors, and no ring lap)
+// and return their exact mean and peak-to-peak spread. Optional `scratch` may
+// be NULL when callers only need mean/p2p. Used by dry `shot_arm(true)` so it
+// never latches baseline mid-ball.
+bool adc_idle_ch5_baseline(uint16_t *scratch, size_t n,
+                           uint16_t *mean_out, uint16_t *p2p_out);
+
+// Bind `cur` to the current active ADC_MODE_ARMED {1,2,5,7} generation at its
+// newest retired group position (strictly read-only on wrap/cadence state).
+bool adc_armed_cursor_sync(adc_armed_cursor_t *cur);
+
+// Read newly arrived retired ch5 samples since `cur->next_group` into `dst[]`
+// (up to `max_samples`, chronological oldest-first). Strictly non-blocking and
+// read-only on wrap/cadence state. Returns true on healthy read (including
+// count == 0 when no new retired group has landed yet), false on overrun,
+// hw_err, conv_err, or bad arguments (with batch->count == 0).
+bool adc_armed_read_ch5_since(adc_armed_cursor_t *cur,
+                              uint16_t *dst, size_t max_samples,
+                              adc_armed_ch5_batch_t *batch);
+
 // Poll DMA WRITE_ADDR progress to detect the current generation's first wrap.
 // Safe and cheap; called from detect_service() on every pitrac_service() pass.
 void adc_ring_poll_wrap(void);

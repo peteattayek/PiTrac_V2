@@ -40,10 +40,10 @@ static uint64_t          s_settle_deadline_us; // F7: hard max settle timeout (S
 static bool              s_settle_have_prev;   // F7: have previous stable window mean
 static uint32_t          s_settle_prev_mean;   // F7: previous 256-sample ch5 mean (codes)
 static uint32_t          s_settle_consec;      // F7: consecutive stable 20 ms intervals
-static uint16_t          s_settle_ch5[SHOT_LIVE_SETTLE_WIN_SAMPLES]; // static BSS (0 B Core-0 stack)
+static uint16_t          s_settle_ch5[SHOT_LIVE_SETTLE_WIN_SAMPLES]; // static BSS (reused for ARMED ch5 batch reads)
 static shot_cfg_t        s_cfg;
-static detect_shot_fsm_t s_det_fsm;
-static uint64_t          s_trig_us;
+static detect_adc_fsm_t  s_adc_fsm;
+static adc_armed_cursor_t s_ch5_cursor;
 static bool              s_snap_ok;
 static bool              s_irq_high;
 static uint64_t          s_irq_end_us;
@@ -111,13 +111,24 @@ void shot_cfg_default(shot_cfg_t *out) {
     out->hand           = STROBE_HAND_RH;
     out->pattern_mode   = STROBE_PAT_LUT;
     out->cam_timeout_us = SHOT_CAM_TIMEOUT_DEFAULT;
+    out->thr_high_delta = DETECT_ADC_THR_HIGH_DEFAULT;
+    out->thr_low_delta  = DETECT_ADC_THR_LOW_DEFAULT;
 }
 
 const shot_cfg_t *shot_cfg(void) { return &s_cfg; }
 
+// Apply the non-persisted controls without altering any live profile fields.
+void shot_set_runtime_options(uint16_t high, uint16_t low, uint32_t timeout_us) {
+    if (s_state != SHOT_IDLE || !detect_adc_thresholds_valid(0u, high, low) ||
+        timeout_us < CAM_TIMEOUT_MIN_US || timeout_us > CAM_TIMEOUT_MAX_US) return;
+    s_cfg.thr_high_delta = high;
+    s_cfg.thr_low_delta = low;
+    s_cfg.cam_timeout_us = timeout_us;
+}
+
 void shot_set_cfg(const shot_cfg_t *c) {
     // V132-N1: Refuse config mutations while a shot is armed or in flight so
-    // s_det_fsm.cfg and s_cfg never diverge mid-arm.
+    // s_adc_fsm.cfg and s_cfg never diverge mid-arm.
     if (s_state != SHOT_IDLE) return;
     shot_cfg_t v;
     shot_cfg_default(&v);
@@ -134,6 +145,10 @@ void shot_set_cfg(const shot_cfg_t *c) {
             v.pattern_mode = c->pattern_mode;
         if (c->cam_timeout_us >= CAM_TIMEOUT_MIN_US && c->cam_timeout_us <= CAM_TIMEOUT_MAX_US)
             v.cam_timeout_us = c->cam_timeout_us;
+        if (detect_adc_thresholds_valid(0u, c->thr_high_delta, c->thr_low_delta)) {
+            v.thr_high_delta = c->thr_high_delta;
+            v.thr_low_delta  = c->thr_low_delta;
+        }
         v.custom = c->custom;
     }
     s_cfg = v;
@@ -187,9 +202,9 @@ void shot_init(void) {
     s_settle_have_prev = false;
     s_settle_prev_mean = 0u;
     s_settle_consec = 0u;
-    s_trig_us = 0u;
     shot_cfg_default(&s_cfg);
-    detect_shot_init(&s_det_fsm, NULL);
+    memset(&s_adc_fsm, 0, sizeof s_adc_fsm);
+    memset(&s_ch5_cursor, 0, sizeof s_ch5_cursor);
     memset(&s_cur, 0, sizeof s_cur);
     adc_engine_set_shot_owned(false);
     strobe_live_set_shot_armed(false);
@@ -201,6 +216,18 @@ void shot_init(void) {
 // zero duty) as not optically ready without modifying locked src/beam.c.
 static bool beam_optically_active(void) {
     return beam_enabled() && beam_level() > 0u && beam_duty() > 0.0f;
+}
+
+static void disarm_armed_to_idle(void) {
+    if (s_shot_live) beam_enable(false);
+    adc_engine_set_shot_owned(false);
+    adc_engine_ensure_idle_nb();
+    if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
+    if (s_shot_live) strobe_live_set_shot_armed(false);
+    s_shot_live         = false;
+    s_ch5_cursor.synced = false;
+    gpio_put(PIN_SYSTEM_READY, 0);
+    enter(SHOT_IDLE, 0u);
 }
 
 bool shot_armed_live(void) {
@@ -220,31 +247,43 @@ bool shot_arm(bool on) {
         // V131-F5: Refuse before touching HPF if a bench SM already owns detect.
         if (detect_armed()) return false;
 
+        // Option B (1.67): Capture a settled, flat pre-ball ch5 baseline from
+        // the running ADC_MODE_IDLE ring BEFORE asserting HPF_HOLD or entering
+        // ADC_MODE_ARMED (never latching mid-ball or blinded).
+        uint16_t base_code = 0u;
+        uint16_t base_p2p  = 0u;
+        if (!adc_idle_ch5_baseline(NULL, SHOT_LIVE_SETTLE_WIN_SAMPLES,
+                                   &base_code, &base_p2p) ||
+            base_p2p > SHOT_LIVE_SETTLE_MAX_P2P_CODES) {
+            return false;
+        }
+
+        const detect_adc_cfg_t acfg = {
+            .min_transit_us = s_cfg.min_transit_us,
+            .quiet_us       = s_cfg.quiet_us,
+            .thr_high_delta = s_cfg.thr_high_delta,
+            .thr_low_delta  = s_cfg.thr_low_delta,
+        };
+        if (!detect_adc_init(&s_adc_fsm, &acfg, base_code)) {
+            return false;
+        }
+
         const hpf_mode_t prev_hpf = detect_hpf_mode();
 
         // ARMED means the baseline is FROZEN (HPF_HOLD).
         if (!detect_hpf_set(HPF_HOLD)) return false;
 
-        detect_shot_cfg_t dcfg = {
-            .min_transit_us = s_cfg.min_transit_us,
-            .quiet_us       = s_cfg.quiet_us,
-        };
-        detect_shot_init(&s_det_fsm, &dcfg);
-        if (!detect_arm_shot(true, &s_det_fsm)) {
-            if (power_rails_ready()) detect_hpf_set(prev_hpf);
-            return false;
-        }
-
-        // V130-F3: Claim exclusive ADC ownership and verify ADC_MODE_ARMED ring
-        // actually started (ring_start() refuses an unsafe DMA channel). Roll
-        // back HPF, detector, ADC mode, and PIN_SYSTEM_READY on failure.
+        // V130-F3 + Option B: Claim exclusive ADC ownership, start 4-ch
+        // ADC_MODE_ARMED, and synchronize the incremental ch5 DMA cursor.
+        // PIO2 SM0 / U15 is NOT armed or owned by the detected-shot path.
         adc_engine_set_shot_owned(true);
         adc_engine_set_mode(ADC_MODE_ARMED);
-        if (adc_engine_mode() != ADC_MODE_ARMED || !adc_ring_running()) {
+        if (adc_engine_mode() != ADC_MODE_ARMED || !adc_ring_running() ||
+            !adc_armed_cursor_sync(&s_ch5_cursor)) {
             adc_engine_set_shot_owned(false);
-            detect_arm_shot(false, &s_det_fsm);
             adc_engine_set_mode(ADC_MODE_IDLE);
             if (power_rails_ready()) detect_hpf_set(prev_hpf);
+            s_ch5_cursor.synced = false;
             gpio_put(PIN_SYSTEM_READY, 0);
             return false;
         }
@@ -264,12 +303,12 @@ bool shot_arm(bool on) {
     if (shot_busy()) return false;     // a shot in flight finishes first
     const bool was_live = s_shot_live;
     if (was_live) beam_enable(false);  // beam off BEFORE releasing live shot-arm hold
-    detect_arm_shot(false, &s_det_fsm);
     adc_engine_set_shot_owned(false);
     adc_engine_set_mode(ADC_MODE_IDLE);
     if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
     if (was_live) strobe_live_set_shot_armed(false);
-    s_shot_live = false;
+    s_shot_live         = false;
+    s_ch5_cursor.synced = false;
     gpio_put(PIN_SYSTEM_READY, 0);
     enter(SHOT_IDLE, 0u);
     return true;
@@ -755,7 +794,12 @@ static void step_analysing(void) {
         uint32_t first_slot_offset_us = 0u;
         bool plan_ok = false;
 
-        if (s_cur.refined.speed_valid) {
+        // A clipped speed is diagnostic only, even when the 4:1 fit is good.
+        // Leave plan_ok false: use the same fixed D4/D8 fallback and no
+        // speed-based first delay, for every configured pattern mode.
+        if (s_cur.refined.quality & DQ_SATURATED) {
+            s_cur.interval_rejected = true;
+        } else if (s_cur.refined.speed_valid) {
             // Single-stage planning (N1: ordering overlaps refine + pattern
             // planning with ADC_MODE_BURST's measured 200 us baseline startup,
             // while profile encoding runs at arm time; worst-case ARM CPU time
@@ -799,11 +843,7 @@ static void step_analysing(void) {
             s_cur.lut_bin       = STROBE_LUT_NO_BIN;
         }
 
-        s_plan_t_fall_ref_us = (s_cur.det_ev.t_last_fall_max_us >= s_cur.det_ev.t_last_fall_min_us &&
-                                s_cur.det_ev.t_last_fall_max_us > 0u)
-            ? (s_cur.det_ev.t_last_fall_min_us +
-               (s_cur.det_ev.t_last_fall_max_us - s_cur.det_ev.t_last_fall_min_us) / 2u)
-            : s_trig_us;
+        s_plan_t_fall_ref_us = s_cur.det_ev.t_last_fall_est_us;
         s_plan_has_deadline   = false;
         s_plan_target_fire_us = 0u;
         if (s_cur.refined.speed_valid && !s_cur.used_fallback) {
@@ -863,7 +903,6 @@ static void step_analysing(void) {
                 return;
             }
             s_live_burst_started = true;
-            return;
         }
 
         strobe_ring_wait_t rw = strobe_live_ring_poll(&s_cur.strobe);
@@ -973,10 +1012,10 @@ static void step_analysing(void) {
 }
 
 static void step_triggered(void) {
-    // Quench beam and disarm comparator immediately (< 1 us SIO), then take
-    // the immutable ARMED snapshot BEFORE changing the ADC mode (A9).
+    // Quench beam immediately (< 1 us SIO), then take the immutable ARMED
+    // snapshot BEFORE changing the ADC mode (ARCHITECTURE.md A9).
     beam_enable(false);
-    detect_arm_shot(false, &s_det_fsm);
+    s_ch5_cursor.synced = false;
 
     // V130-F2 (Option B): ARMED is 4-ch @ 125 ksps/ch (ADC_RATE_MAX_HZ / 4).
     // V130-F6: Size the snapshot from the full feasible fall-age upper bound at
@@ -988,9 +1027,11 @@ static void step_triggered(void) {
     const size_t need = detect_shot_needed_samples(
         s_cur.det_ev.cmp_transit_us, s_cur.det_ev.fragments,
         age_max_us, ADC_RATE_MAX_HZ / 4u);
-    s_snap_ok = adc_armed_snapshot(need, s_snap_ch5, s_snap_ch7,
+    const size_t copy_groups = need < DETECT_SHOT_COPY_MAX_GROUPS ? need : DETECT_SHOT_COPY_MAX_GROUPS;
+    s_snap_ok = adc_armed_snapshot(copy_groups, s_snap_ch5, s_snap_ch7,
                                    DETECT_SHOT_SNAP_MAX_SAMPLES,
                                    &s_cur.snap_meta);
+    if (copy_groups < need && s_snap_ok) s_cur.snap_meta.truncated = true;
     s_plan_ready = false;
 
     if (s_shot_live) {
@@ -1108,20 +1149,16 @@ void shot_step(void) {
                 s_settle_consec = 0u;
             }
             if (s_settle_consec >= SHOT_LIVE_SETTLE_REQ_CONSEC) {
-                detect_shot_cfg_t dcfg = {
+                const detect_adc_cfg_t acfg = {
                     .min_transit_us = s_cfg.min_transit_us,
                     .quiet_us       = s_cfg.quiet_us,
+                    .thr_high_delta = s_cfg.thr_high_delta,
+                    .thr_low_delta  = s_cfg.thr_low_delta,
                 };
-                detect_shot_init(&s_det_fsm, &dcfg);
-                if (!detect_hpf_set(HPF_HOLD) || !detect_arm_shot(true, &s_det_fsm)) {
-                    beam_enable(false);
-                    detect_arm_shot(false, &s_det_fsm);
-                    adc_engine_set_shot_owned(false);
-                    adc_engine_ensure_idle_nb();
-                    if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
-                    strobe_live_set_shot_armed(false);
-                    s_shot_live = false;
-                    enter(SHOT_IDLE, 0u);
+                if (!detect_adc_init(&s_adc_fsm, &acfg, (uint16_t)mean_v) ||
+                    !detect_hpf_set(HPF_HOLD) ||
+                    !adc_armed_cursor_sync(&s_ch5_cursor)) {
+                    disarm_armed_to_idle();
                     break;
                 }
                 gpio_put(PIN_SYSTEM_READY, pi_lines_allowed() ? 1 : 0);
@@ -1132,40 +1169,74 @@ void shot_step(void) {
     }
 
     case SHOT_ARMED: {
-        // V131-F5 + V132-F1 + V133-F1 + WP5: Beam off, zero carrier duty/compare,
-        // HPF leaving HOLD, manually asserted camera trigger, or strobe dry/live
-        // hold condition loss immediately disarms and drops READY.
+        // V131-F5 + V132-F1 + V133-F1 + WP5 + Option B: Beam off, zero carrier
+        // duty/compare, HPF leaving HOLD, manually asserted camera trigger,
+        // strobe dry/live hold condition loss, or ARMED ADC ring exit
+        // immediately disarms and drops READY.
         const bool strobe_ok = s_shot_live
                              ? (strobe_live_armed() && strobe_live_shot_hold_ok())
                              : (!strobe_live_armed() && strobe_dry_gate_ready());
         if (!power_rails_ready() || fault_current() != FAULT_NONE || !strobe_ok ||
             camera_busy() || camera_trigger_is_high() ||
             !beam_optically_active() || detect_hpf_mode() != HPF_HOLD ||
-            gpio_get_out_level(PIN_HPF_TOGGLE) != HPF_SEL_HOLD) {
-            if (s_shot_live) beam_enable(false);
-            detect_arm_shot(false, &s_det_fsm);
-            adc_engine_set_shot_owned(false);
-            adc_engine_ensure_idle_nb();
-            if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
-            if (s_shot_live) strobe_live_set_shot_armed(false);
-            s_shot_live = false;
-            gpio_put(PIN_SYSTEM_READY, 0);
-            enter(SHOT_IDLE, 0u);
+            gpio_get_out_level(PIN_HPF_TOGGLE) != HPF_SEL_HOLD ||
+            adc_engine_mode() != ADC_MODE_ARMED || !adc_ring_running()) {
+            disarm_armed_to_idle();
             break;
         }
         gpio_put(PIN_SYSTEM_READY, pi_lines_allowed() ? 1 : 0);
 
-        detect_shot_event_t ev;
-        if (detect_shot_step(&s_det_fsm, &ev)) {
-            memset(&s_cur, 0, sizeof s_cur);
-            s_cur.lut_bin = STROBE_LUT_NO_BIN;
-            s_cur.t_ms    = now_ms();
-            s_cur.det_ev  = ev;
-            s_trig_us     = time_us_64();
-            gpio_put(PIN_SYSTEM_READY, 0);
-            enter(SHOT_TRIGGERED, 0u);
-            step_triggered();
-            if (s_state == SHOT_ANALYSING) step_analysing();
+        // Option B (1.67): Drain newly arrived ch5 samples incrementally in
+        // bounded 256-sample batches (reusing static s_settle_ch5[], max 4
+        // batches = 1024 samples per shot_step(), strictly non-blocking).
+        for (unsigned iter = 0u; iter < 4u; iter++) {
+            // The baseline and HPF hold belong to the generation bound at arm.
+            // A lap within it may re-sync; never carry that baseline to a new one.
+            if (!s_ch5_cursor.synced) {
+                const uint32_t arm_gen = s_ch5_cursor.gen;
+                if (!adc_armed_cursor_sync(&s_ch5_cursor) || s_ch5_cursor.gen != arm_gen) {
+                    disarm_armed_to_idle();
+                    break;
+                }
+            }
+            adc_armed_ch5_batch_t batch;
+            const bool read_ok = adc_armed_read_ch5_since(
+                &s_ch5_cursor, s_settle_ch5, SHOT_LIVE_SETTLE_WIN_SAMPLES, &batch);
+            if (!read_ok) {
+                if (batch.hw_err) {
+                    disarm_armed_to_idle();
+                } else if (batch.overrun || batch.conv_err) {
+                    detect_adc_note_overrun(&s_adc_fsm);
+                }
+                break;
+            }
+            if (batch.count == 0u) {
+                if (batch.more_pending) continue;
+                break;
+            }
+
+            detect_shot_event_t ev;
+            const detect_adc_step_t step = detect_adc_feed_batch(
+                &s_adc_fsm, s_settle_ch5, batch.count,
+                batch.first_group, batch.t_first_min_us, batch.t_first_max_us,
+                batch.rate_hz, &ev, NULL);
+            if (step == DSHOT_ADC_DRIFT_FAULT) {
+                // Owner-confirmed HPF_HOLD drift policy: cleanly disarm to SHOT_IDLE.
+                disarm_armed_to_idle();
+                break;
+            }
+            if (step == DSHOT_ADC_EMITTED) {
+                memset(&s_cur, 0, sizeof s_cur);
+                s_cur.lut_bin = STROBE_LUT_NO_BIN;
+                s_cur.t_ms    = now_ms();
+                s_cur.det_ev  = ev;
+                gpio_put(PIN_SYSTEM_READY, 0);
+                enter(SHOT_TRIGGERED, 0u);
+                step_triggered();
+                if (s_state == SHOT_ANALYSING) step_analysing();
+                break;
+            }
+            if (!batch.more_pending) break;
         }
         break;
     }

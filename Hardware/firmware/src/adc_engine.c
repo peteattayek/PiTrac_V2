@@ -1760,51 +1760,17 @@ void adc_ring_poll_wrap(void) {
     restore_interrupts(irq);
 }
 
-bool adc_armed_snapshot(size_t need_samples_per_ch, uint16_t *ch5_dst, uint16_t *ch7_dst, size_t cap_per_ch, adc_armed_snap_meta_t *meta) {
-    if (!meta) return false;
-    memset(meta, 0, sizeof(*meta));
-    if (!ch5_dst || cap_per_ch == 0u || need_samples_per_ch == 0u) return false;
-
-    // V130-F2 (Option B): ARMED uses 4-channel {5V_IN, TIA, DETECT, MIC} @ 125 ksps/ch
-    // so +5V_IN remains continuously fresh during SHOT_ARMED.
-    const uint armed_mask = (1u << ADC_CH_5VIN) | (1u << ADC_CH_TIA) |
-                            (1u << ADC_CH_DETECT) | (1u << ADC_CH_MIC);
-
-    // V124-F1 + V125-F3 + V126-F3 + V127-N1: Opening IRQ-masked bracket binds
-    // generation, ARMED {1,2,5,7} layout, READ-ONLY wrap state, t_guard_start,
-    // w_before, and hw_bad_before atomically. Restores incoming PRIMASK BEFORE
-    // the sample copy loop so the copy executes outside both brackets (when
-    // called on Core 0 with interrupts enabled). Never writes wrap state.
-    const uint32_t   irq_open    = save_and_disable_interrupts();
-    const uint32_t   gen_before  = s_ring_gen;
-    __dmb();
-    const bool       on_before   = s_ring_on;
-    const adc_mode_t mode_before = s_mode;
-    const int        dma_before  = s_ring_dma;
-    const uint       mask_before = s_ring_mask;
-    const uint       nch_before  = s_ring_nch;
-
-    if (!on_before || mode_before != ADC_MODE_ARMED || dma_before < 0 ||
-        nch_before != 4u || mask_before != armed_mask) {
-        restore_interrupts(irq_open);
-        return false;
-    }
-
-    const size_t   prev_w_before      = s_ring_prev_w;
-    const bool     wrapped_before     = s_ring_wrapped;
-    const uint64_t total_before       = s_ring_total_samples;
-    const uint64_t last_poll_before   = s_ring_last_poll_us;
-    const bool     cadence_bad_before = s_ring_cadence_bad;
-    const uint64_t t_open_before      = time_us_64();
-    const size_t   w_before           = ring_write_index();
-    const uint32_t fifo_lvl_before    = (adc_hw->fcs & ADC_FCS_LEVEL_BITS) >> ADC_FCS_LEVEL_LSB;
-    const size_t   w_open_after       = ring_write_index();
-    const bool     hw_bad_before      = ring_hw_bad();
-    const uint64_t t_open_after       = time_us_64();
-    // Summarize active 35 ms phase-envelope history READ-ONLY inside the short
-    // IRQ-masked bracket (0 bytes of stack array; <= 48 scalar iterations).
-    // V135-F2: Skip a bucket ONLY when its successor has ALSO completed strictly
-    // before t_open_before - 35 ms, preserving the straddling boundary anchor.
+// Summarize active 35 ms phase-envelope history READ-ONLY inside a short
+// IRQ-masked bracket (0 bytes of stack array; <= 48 scalar iterations).
+// V135-F2: Skip a bucket ONLY when its successor has ALSO completed strictly
+// before t_open_before - 35 ms, preserving the straddling boundary anchor.
+static void ring_cad_read_window_locked(uint64_t t_open_before,
+                                        size_t *hist_active_out,
+                                        bool *hist_rollback_out,
+                                        int64_t *p_lo_max_out,
+                                        int64_t *p_hi_min_out,
+                                        int64_t *p_hi_max_out,
+                                        int64_t *p_lo_min_out) {
     size_t  hist_active   = 0u;
     bool    hist_rollback = false;
     int64_t hist_p_lo_max = 0;
@@ -1846,6 +1812,64 @@ bool adc_armed_snapshot(size_t need_samples_per_ch, uint16_t *ch5_dst, uint16_t 
             hist_active++;
         }
     }
+    *hist_active_out   = hist_active;
+    *hist_rollback_out = hist_rollback;
+    *p_lo_max_out      = hist_p_lo_max;
+    *p_hi_min_out      = hist_p_hi_min;
+    *p_hi_max_out      = hist_p_hi_max;
+    *p_lo_min_out      = hist_p_lo_min;
+}
+
+bool adc_armed_snapshot(size_t need_samples_per_ch, uint16_t *ch5_dst, uint16_t *ch7_dst, size_t cap_per_ch, adc_armed_snap_meta_t *meta) {
+    if (!meta) return false;
+    memset(meta, 0, sizeof(*meta));
+    if (!ch5_dst || cap_per_ch == 0u || need_samples_per_ch == 0u) return false;
+
+    // V130-F2 (Option B): ARMED uses 4-channel {5V_IN, TIA, DETECT, MIC} @ 125 ksps/ch
+    // so +5V_IN remains continuously fresh during SHOT_ARMED.
+    const uint armed_mask = (1u << ADC_CH_5VIN) | (1u << ADC_CH_TIA) |
+                            (1u << ADC_CH_DETECT) | (1u << ADC_CH_MIC);
+
+    // V124-F1 + V125-F3 + V126-F3 + V127-N1: Opening IRQ-masked bracket binds
+    // generation, ARMED {1,2,5,7} layout, READ-ONLY wrap state, t_guard_start,
+    // w_before, and hw_bad_before atomically. Restores incoming PRIMASK BEFORE
+    // the sample copy loop so the copy executes outside both brackets (when
+    // called on Core 0 with interrupts enabled). Never writes wrap state.
+    const uint32_t   irq_open    = save_and_disable_interrupts();
+    const uint32_t   gen_before  = s_ring_gen;
+    __dmb();
+    const bool       on_before   = s_ring_on;
+    const adc_mode_t mode_before = s_mode;
+    const int        dma_before  = s_ring_dma;
+    const uint       mask_before = s_ring_mask;
+    const uint       nch_before  = s_ring_nch;
+
+    if (!on_before || mode_before != ADC_MODE_ARMED || dma_before < 0 ||
+        nch_before != 4u || mask_before != armed_mask) {
+        restore_interrupts(irq_open);
+        return false;
+    }
+
+    const size_t   prev_w_before      = s_ring_prev_w;
+    const bool     wrapped_before     = s_ring_wrapped;
+    const uint64_t total_before       = s_ring_total_samples;
+    const uint64_t last_poll_before   = s_ring_last_poll_us;
+    const bool     cadence_bad_before = s_ring_cadence_bad;
+    const uint64_t t_open_before      = time_us_64();
+    const size_t   w_before           = ring_write_index();
+    const uint32_t fifo_lvl_before    = (adc_hw->fcs & ADC_FCS_LEVEL_BITS) >> ADC_FCS_LEVEL_LSB;
+    const size_t   w_open_after       = ring_write_index();
+    const bool     hw_bad_before      = ring_hw_bad();
+    const uint64_t t_open_after       = time_us_64();
+    size_t  hist_active   = 0u;
+    bool    hist_rollback = false;
+    int64_t hist_p_lo_max = 0;
+    int64_t hist_p_hi_min = 0;
+    int64_t hist_p_hi_max = 0;
+    int64_t hist_p_lo_min = 0;
+    ring_cad_read_window_locked(t_open_before, &hist_active, &hist_rollback,
+                                &hist_p_lo_max, &hist_p_hi_min,
+                                &hist_p_hi_max, &hist_p_lo_min);
     __dmb();
     const bool     gen_bad_before = (s_ring_gen != gen_before) || !s_ring_on ||
                                     (s_mode != ADC_MODE_ARMED) ||
@@ -2045,6 +2069,354 @@ bool adc_armed_snapshot(size_t need_samples_per_ch, uint16_t *ch5_dst, uint16_t 
     }
     meta->valid_samples = out_n;
     meta->truncated     = truncated;
+    return true;
+}
+
+// A published descriptor is not itself proof the converter and endless DMA
+// are still enabled. Check both ends of a shot read; never wait for either.
+static bool shot_stream_running(void) {
+    const uint32_t live = DMA_CH0_CTRL_TRIG_EN_BITS | DMA_CH0_CTRL_TRIG_BUSY_BITS;
+    return !s_mode_busy && !s_nb_stop_active && !s_ring_dma_unsafe && !s_capture_dma_unsafe &&
+           !ring_hw_bad() && (adc_hw->cs & ADC_CS_START_MANY_BITS) != 0u &&
+           (dma_hw->ch[s_ring_dma].ctrl_trig & live) == live;
+}
+
+bool adc_idle_ch5_baseline(uint16_t *scratch, size_t n,
+                           uint16_t *mean_out, uint16_t *p2p_out) {
+    if (n == 0u || !mean_out || !p2p_out) return false;
+    const uint idle_mask = (1u << ADC_CH_5VIN) | (1u << ADC_CH_TIA) |
+                           (1u << ADC_CH_DETECT) | (1u << ADC_CH_MIC);
+    adc_active_ring_t r;
+    if (!active_ring_snapshot(&r)) return false;
+    if (s_mode != ADC_MODE_IDLE || s_idle_handoff_active ||
+        r.base != s_ring || r.nch != 4u || r.mask_ch != idle_mask || !shot_stream_running()) {
+        return false;
+    }
+    if (active_ring_valid_ch(&r, ADC_CH_DETECT) < n) return false;
+    size_t i_start = 0u;
+    if (!active_ring_newest_of(&r, ADC_CH_DETECT, &i_start)) return false;
+
+    __dmb();
+    size_t i = i_start;
+    uint32_t sum = 0u;
+    uint16_t vmin = 4095u, vmax = 0u;
+    bool conv_err = false;
+    for (size_t k = 0u; k < n; k++) {
+        const uint16_t raw = r.base[i];
+        if (raw & 0x8000u) conv_err = true;
+        const uint16_t v = raw & 0x0FFFu;
+        if (scratch) scratch[k] = v;
+        sum += v;
+        if (v < vmin) vmin = v;
+        if (v > vmax) vmax = v;
+        i = (i + r.samples - r.nch) & r.mask;
+    }
+    __dmb();
+
+    adc_active_ring_t r_after;
+    if (!active_ring_snapshot(&r_after) || r_after.gen != r.gen ||
+        s_mode != ADC_MODE_IDLE || s_idle_handoff_active ||
+        r_after.now_us < r.now_us || !shot_stream_running() || conv_err) {
+        return false;
+    }
+    const uint64_t skip_raw = (uint64_t)((r.w_now - i_start) & r.mask);
+    const uint64_t reached  = skip_raw + (uint64_t)(n - 1u) * (uint64_t)r.nch;
+    const uint64_t dt_us    = r_after.now_us - r.now_us;
+    const uint64_t adv_time = (dt_us * (uint64_t)ADC_MAX_RATE_HZ) / 1000000ULL;
+    const uint64_t adv_mod  = (uint64_t)((r_after.w_now - r.w_now) & r.mask);
+    const uint64_t adv_mono = (r_after.total_w >= r.total_w)
+                            ? (r_after.total_w - r.total_w) : (uint64_t)r.samples;
+    uint64_t adv = adv_mono;
+    if (adv_mod  > adv) adv = adv_mod;
+    if (adv_time > adv) adv = adv_time;
+    if (adv_mod == 0u || reached + adv > (uint64_t)r.samples) return false;
+
+    *mean_out = (uint16_t)(sum / (uint32_t)n);
+    *p2p_out  = (uint16_t)(vmax - vmin);
+    return true;
+}
+
+bool adc_armed_cursor_sync(adc_armed_cursor_t *cur) {
+    if (!cur) return false;
+    memset(cur, 0, sizeof(*cur));
+
+    const uint armed_mask = (1u << ADC_CH_5VIN) | (1u << ADC_CH_TIA) |
+                            (1u << ADC_CH_DETECT) | (1u << ADC_CH_MIC);
+
+    const uint32_t   irq_open    = save_and_disable_interrupts();
+    const uint32_t   gen_before  = s_ring_gen;
+    __dmb();
+    const bool       on_before   = s_ring_on;
+    const adc_mode_t mode_before = s_mode;
+    const int        dma_before  = s_ring_dma;
+    const uint       mask_before = s_ring_mask;
+    const uint       nch_before  = s_ring_nch;
+
+    if (!on_before || mode_before != ADC_MODE_ARMED || dma_before < 0 ||
+        nch_before != 4u || mask_before != armed_mask) {
+        restore_interrupts(irq_open);
+        return false;
+    }
+
+    const size_t   prev_w_before      = s_ring_prev_w;
+    const uint64_t total_before       = s_ring_total_samples;
+    const bool     cadence_bad_before = s_ring_cadence_bad;
+    const uint64_t t_open_before      = time_us_64();
+    const size_t   w_before           = ring_write_index();
+    const bool     hw_bad_before      = !shot_stream_running();
+    const uint64_t t_open_after       = time_us_64();
+    __dmb();
+    const bool     gen_bad_before = (s_ring_gen != gen_before) || !s_ring_on ||
+                                    (s_mode != ADC_MODE_ARMED) ||
+                                    (s_ring_nch != nch_before) ||
+                                    (s_ring_mask != mask_before);
+    restore_interrupts(irq_open);
+
+    if (hw_bad_before || gen_bad_before || cadence_bad_before ||
+        t_open_after < t_open_before) {
+        return false;
+    }
+
+    const size_t   mask           = ADC_RING_SAMPLES - 1u;
+    const size_t   d1_open        = (w_before - prev_w_before) & mask;
+    const uint64_t w1_tot         = total_before + (uint64_t)d1_open;
+    const uint64_t retired_groups = (w1_tot >= 12u) ? ((w1_tot - 8u) / 4u) : 0u;
+
+    cur->sync_us      = t_open_after;
+    cur->gen          = gen_before;
+    cur->next_group   = retired_groups;
+    cur->last_read_us = t_open_after;
+    cur->synced       = true;
+    cur->post_sync    = false;
+    return true;
+}
+
+bool adc_armed_read_ch5_since(adc_armed_cursor_t *cur,
+                              uint16_t *dst, size_t max_samples,
+                              adc_armed_ch5_batch_t *batch) {
+    if (!batch) return false;
+    memset(batch, 0, sizeof(*batch));
+    if (!cur || !dst || max_samples == 0u) return false;
+
+    const uint armed_mask = (1u << ADC_CH_5VIN) | (1u << ADC_CH_TIA) |
+                            (1u << ADC_CH_DETECT) | (1u << ADC_CH_MIC);
+
+    // Strictly READ-ONLY on wrap/cadence tracker state (identical ownership
+    // contract to adc_armed_snapshot()). Opening IRQ-masked bracket binds
+    // generation, layout, write index, FIFO level, HW flags, and 35 ms phase
+    // envelope; sample copy runs outside both brackets with interrupts enabled.
+    const uint32_t   irq_open    = save_and_disable_interrupts();
+    const uint32_t   gen_before  = s_ring_gen;
+    __dmb();
+    const bool       on_before   = s_ring_on;
+    const adc_mode_t mode_before = s_mode;
+    const int        dma_before  = s_ring_dma;
+    const uint       mask_before = s_ring_mask;
+    const uint       nch_before  = s_ring_nch;
+
+    if (!on_before || mode_before != ADC_MODE_ARMED || dma_before < 0 ||
+        nch_before != 4u || mask_before != armed_mask) {
+        restore_interrupts(irq_open);
+        batch->hw_err = true;
+        return false;
+    }
+
+    const size_t   prev_w_before      = s_ring_prev_w;
+    const uint64_t total_before       = s_ring_total_samples;
+    const uint64_t last_poll_before   = s_ring_last_poll_us;
+    const bool     cadence_bad_before = s_ring_cadence_bad;
+    const uint64_t t_open_before      = time_us_64();
+    const size_t   w_before           = ring_write_index();
+    const uint32_t fifo_lvl_before    = (adc_hw->fcs & ADC_FCS_LEVEL_BITS) >> ADC_FCS_LEVEL_LSB;
+    const size_t   w_open_after       = ring_write_index();
+    const bool     hw_bad_before      = !shot_stream_running();
+    const uint64_t t_open_after       = time_us_64();
+    size_t  hist_active   = 0u;
+    bool    hist_rollback = false;
+    int64_t hist_p_lo_max = 0;
+    int64_t hist_p_hi_min = 0;
+    int64_t hist_p_hi_max = 0;
+    int64_t hist_p_lo_min = 0;
+    ring_cad_read_window_locked(t_open_before, &hist_active, &hist_rollback,
+                                &hist_p_lo_max, &hist_p_hi_min,
+                                &hist_p_hi_max, &hist_p_lo_min);
+    __dmb();
+    const bool     gen_bad_before = (s_ring_gen != gen_before) || !s_ring_on ||
+                                    (s_mode != ADC_MODE_ARMED) ||
+                                    (s_ring_nch != nch_before) ||
+                                    (s_ring_mask != mask_before);
+    restore_interrupts(irq_open);
+
+    batch->t_before_us = t_open_before;
+    batch->t_after_us  = t_open_after;
+    batch->rate_hz     = ADC_MAX_RATE_HZ / 4u;
+
+    if (hw_bad_before || gen_bad_before || t_open_after < t_open_before || hist_rollback) {
+        batch->hw_err = true;
+        return false;
+    }
+
+    if (!cur->synced || cur->gen != gen_before) {
+        batch->overrun = true;
+        batch->hw_err = cur->gen != gen_before;
+        cur->synced    = false;
+        return false;
+    }
+
+    const size_t   mask           = ADC_RING_SAMPLES - 1u;
+    const size_t   d1_open        = (w_before     - prev_w_before) & mask;
+    const size_t   d2_open        = (w_open_after - w_before)      & mask;
+    const uint64_t w1_tot         = total_before + (uint64_t)d1_open;
+    const uint64_t w2_tot         = w1_tot       + (uint64_t)d2_open;
+    // Group g occupies raw slots {4g+0: ch1, 4g+1: ch2, 4g+2: ch5, 4g+3: ch7}.
+    // Withholding ADC_RING_INFLIGHT_WORDS (8) raw slots behind w1_tot guarantees
+    // every group g < retired_groups has ch5 at 4g+2 <= w1_tot - 10 (> 8 words
+    // past the RP2350 DMA 8-entry write FIFO across all w1_tot % 4 alignments).
+    const uint64_t retired_groups = (w1_tot >= 12u) ? ((w1_tot - 8u) / 4u) : 0u;
+
+    // Clock rollback against previous read/poll is a hardware clock fault.
+    if (t_open_before < cur->last_read_us ||
+        (last_poll_before != 0u && t_open_after < last_poll_before)) {
+        batch->hw_err = true;
+        return false;
+    }
+
+    // Detect wall-clock poll gap >= ADC_ARMED_LAP_GUARD_US (28 ms < 32.768 ms
+    // ring revolution) as a fail-closed cursor overrun before trusting modular
+    // write-index deltas.
+    const bool cursor_gap = (t_open_after - cur->last_read_us) >= ADC_ARMED_LAP_GUARD_US;
+    const bool poll_gap   = (last_poll_before != 0u) &&
+                            ((t_open_after - last_poll_before) >= ADC_ARMED_LAP_GUARD_US);
+    if (cursor_gap || poll_gap) {
+        batch->overrun    = true;
+        cur->next_group   = retired_groups;
+        cur->last_read_us = t_open_after;
+        return false;
+    }
+
+    // Continuous-time phase-envelope check (matches adc_armed_snapshot()).
+    const uint64_t c_lo_open = ((w1_tot + (uint64_t)fifo_lvl_before) >= w2_tot)
+                             ? (w1_tot + (uint64_t)fifo_lvl_before) : w2_tot;
+    const uint64_t c_hi_open = ((w2_tot + (uint64_t)fifo_lvl_before) <= (w1_tot + 8u))
+                             ? (w2_tot + (uint64_t)fifo_lvl_before) : (w1_tot + 8u);
+    const int64_t  snap_p_lo = 2 * (int64_t)c_lo_open - (int64_t)t_open_after  - 1;
+    const int64_t  snap_p_hi = 2 * (int64_t)c_hi_open - (int64_t)t_open_before;
+
+    if (cadence_bad_before || hist_active == 0u ||
+        (hist_p_lo_max - snap_p_hi) > (int64_t)ADC_ARMED_CADENCE_MAX_PHASE_US ||
+        (snap_p_lo - hist_p_hi_min) > (int64_t)ADC_ARMED_CADENCE_MAX_PHASE_US) {
+        batch->hw_err = true;
+        return false;
+    }
+
+    if (retired_groups < cur->next_group) {
+        batch->overrun = true;
+        batch->hw_err  = true;
+        return false;
+    }
+
+    const uint64_t unread = retired_groups - cur->next_group;
+    if (unread >= (uint64_t)ADC_ARMED_CURSOR_GUARD_GROUPS) {
+        batch->overrun    = true;
+        cur->next_group   = retired_groups;
+        cur->last_read_us = t_open_after;
+        return false;
+    }
+    if (unread == 0u) {
+        // Healthy, no newly retired ch5 group yet. Do not advance last_read_us
+        // so a permanently stalled ring trips the 28 ms / cadence guards.
+        return true;
+    }
+
+    const size_t   to_copy     = (unread > (uint64_t)max_samples) ? max_samples : (size_t)unread;
+    const uint64_t first_group = cur->next_group;
+    const size_t   step        = 4u;
+    const size_t   slot5       = 2u;
+
+    __dmb();
+    bool   conv_err = false;
+    size_t idx      = (size_t)(((first_group * (uint64_t)step) + (uint64_t)slot5) & (uint64_t)mask);
+    for (size_t k = 0u; k < to_copy; k++) {
+        const uint16_t raw = s_ring[idx];
+        if (raw & 0x8000u) conv_err = true;
+        dst[k] = raw & 0x0FFFu;
+        idx = (idx + step) & mask;
+    }
+    __dmb();
+
+    // Short IRQ-masked closing bracket verifies zero HW errors, same ARMED
+    // generation, and that DMA did not overtake our oldest copied slot.
+    const uint32_t irq_close    = save_and_disable_interrupts();
+    const size_t   w_after      = ring_write_index();
+    const uint64_t t_close      = time_us_64();
+    __dmb();
+    const bool     hw_bad_after = !shot_stream_running() || (s_ring_gen != gen_before) ||
+                                  !s_ring_on || (s_mode != ADC_MODE_ARMED) ||
+                                  (s_ring_nch != 4u) || (s_ring_mask != armed_mask);
+    restore_interrupts(irq_close);
+
+    batch->t_after_us = t_close;
+
+    const size_t   advanced        = (w_after - w_before) & mask;
+    const uint64_t first_raw_slot  = first_group * (uint64_t)step + (uint64_t)slot5;
+    const uint64_t age_at_open_raw = (w1_tot >= first_raw_slot)
+                                   ? (w1_tot - first_raw_slot) : (uint64_t)ADC_RING_SAMPLES;
+    const bool     clock_bad       = (t_close < t_open_before);
+    const uint64_t elapsed_us      = clock_bad ? UINT64_MAX : (t_close - t_open_before);
+    const bool     lapped          = clock_bad || (elapsed_us >= ADC_ARMED_LAP_GUARD_US) ||
+                                     ((age_at_open_raw + (uint64_t)advanced) >= (uint64_t)ADC_RING_SAMPLES);
+
+    if (hw_bad_after || clock_bad) {
+        batch->hw_err = true;
+        return false;
+    }
+    if (lapped) {
+        batch->overrun = true;
+        cur->synced    = false;
+        return false;
+    }
+    if (conv_err) {
+        batch->conv_err   = true;
+        cur->next_group   = first_group + (uint64_t)to_copy;
+        cur->last_read_us = t_close;
+        return false;
+    }
+
+    // Exact conversion-time interval for dst[0] (1-based conversion index
+    // c_slot = 4 * first_group + 3), matching adc_armed_snapshot()'s phase
+    // envelope [p_lo_env, p_hi_env] and 2-slot pipeline margin.
+    const int64_t p_hi_env = (snap_p_hi > hist_p_hi_max) ? snap_p_hi : hist_p_hi_max;
+    const int64_t p_lo_env = (snap_p_lo < hist_p_lo_min) ? snap_p_lo : hist_p_lo_min;
+    const int64_t c_slot0  = (int64_t)(first_group * (uint64_t)step + (uint64_t)slot5 + 1u);
+    const int64_t t_min_i  = 2 * c_slot0 - p_hi_env - 4;
+    const int64_t t_max_i  = 2 * c_slot0 - p_lo_env;
+    batch->t_first_min_us  = (t_min_i > 0) ? (uint64_t)t_min_i : 0u;
+    batch->t_first_max_us  = (t_max_i > 0) ? (uint64_t)t_max_i : 0u;
+    if (batch->t_first_max_us < batch->t_first_min_us) {
+        batch->t_first_max_us = batch->t_first_min_us;
+    }
+
+    // The DMA retirement guard leaves pre-arm conversions in flight at sync.
+    // Never use one of those old quiet samples to authorize a pulse already
+    // high at arm. Skip until the *earliest* conversion time is after sync;
+    // once any post-sync group has been published, latch post_sync so a wider
+    // later phase envelope can never re-skip a strictly newer group and create
+    // a spurious group-continuity overrun in detect_adc_feed_batch().
+    size_t skip = 0u;
+    if (!cur->post_sync && batch->t_first_min_us <= cur->sync_us) {
+        const uint64_t step_us = 1000000u / (ADC_MAX_RATE_HZ / 4u);
+        const uint64_t old = (cur->sync_us - batch->t_first_min_us) / step_us + 1u;
+        skip = old < to_copy ? (size_t)old : to_copy;
+        if (skip < to_copy) memmove(dst, dst + skip, (to_copy - skip) * sizeof(*dst));
+        batch->t_first_min_us += skip * step_us;
+        batch->t_first_max_us += skip * step_us;
+    }
+    if (skip < to_copy) cur->post_sync = true;
+    batch->count        = to_copy - skip;
+    batch->first_group  = first_group + skip;
+    batch->more_pending = (unread > (uint64_t)to_copy);
+    cur->next_group     = first_group + (uint64_t)to_copy;
+    cur->last_read_us   = t_close;
     return true;
 }
 

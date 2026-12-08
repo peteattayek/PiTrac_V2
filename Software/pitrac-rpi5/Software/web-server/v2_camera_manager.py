@@ -97,6 +97,7 @@ class V2CameraManager:
         timeout_sec: float = 20.0,
         calibrator_script: Optional[Path | str] = None,
         calibrator_timeout_sec: float = 120.0,
+        swap_cameras_fn: Optional[Callable[[], bool]] = None,
     ) -> None:
         self.socket_path = socket_path or os.environ.get("PITRAC_CAMD_SOCKET") or DEFAULT_CAMD_SOCKET
         self.charuco_dir = Path(charuco_dir or os.environ.get("PITRAC_CHARUCO_DIR") or DEFAULT_CHARUCO_DIR)
@@ -106,11 +107,17 @@ class V2CameraManager:
         self.timeout_sec = timeout_sec
         self._calibrator_script = Path(calibrator_script) if calibrator_script is not None else None
         self.calibrator_timeout_sec = float(calibrator_timeout_sec)
+        self._swap_cameras_fn = swap_cameras_fn
         self._capture_lock = threading.RLock()
 
+    def _swap_cameras(self) -> bool:
+        return bool(self._swap_cameras_fn()) if self._swap_cameras_fn is not None else False
+
     def _call(self, req: Dict[str, Any]) -> Dict[str, Any]:
+        payload = dict(req)
+        payload.setdefault("swap_cameras", self._swap_cameras())
         if self._rpc_fn is not None:
-            return self._rpc_fn(req)
+            return self._rpc_fn(payload)
         if not hasattr(socket, "AF_UNIX"):
             raise CamDaemonUnavailableError("AF_UNIX socket unsupported on this host")
         if not Path(self.socket_path).exists():
@@ -119,7 +126,7 @@ class V2CameraManager:
         sock.settimeout(self.timeout_sec)
         try:
             sock.connect(self.socket_path)
-            sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
+            sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
             buf = bytearray()
             while b"\n" not in buf:
                 chunk = sock.recv(65536)
@@ -155,6 +162,7 @@ class V2CameraManager:
             }
         data = dict(resp.get("data", {}))
         data["reachable"] = True
+        data.setdefault("swap_cameras", self._swap_cameras())
         return data
 
     def capture_snapshot(
@@ -409,6 +417,7 @@ class V2CameraManager:
                         "nframes": 8,
                         "yolo": bool(yolo),
                         "out_prefix": str(self.images_dir / "v4_flash"),
+                        "swap_cameras": self._swap_cameras(),
                     }
                     r_flash_holder: Dict[str, Any] = {}
 

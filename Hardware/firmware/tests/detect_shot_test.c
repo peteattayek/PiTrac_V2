@@ -1944,6 +1944,601 @@ static bool v142_f1_translation_invariance_and_rational_enclosure(void) {
     return true;
 }
 
+// Option B (1.67): Software Schmitt-trigger FSM unit & adversarial tests:
+//   1. Threshold invariants (thr_low >= 32, thr_high >= thr_low + 32, base+thr_high < SAT).
+//   2. Pre-arm quiet sync rejects already-in-curtain object until ch5 <= thr_low.
+//   3. Sub-sample linear interpolation achieves < 2 us precision on 8 us samples.
+//   4. Glitch rejection (< min_transit_us), chatter merge in QUIET_WAIT, and
+//      hysteresis deadband (thr_low, thr_high) resetting quiet run.
+//   5. Blocked beam (> 28 ms) discards and stays armed, recovering after quiet clear.
+//   6. Sustained HPF_HOLD idle drift (both upward & downward) signals DSHOT_ADC_DRIFT_FAULT,
+//      while brief sub-threshold dim pass (< 25 ms) does NOT false-trip drift fault.
+//   7. Group gap, bit-15 poison, and detect_adc_note_overrun() fail closed cleanly.
+static bool option_b_schmitt_fsm_core_and_adversarial(void) {
+    detect_adc_fsm_t fsm;
+    detect_adc_cfg_t cfg;
+    detect_adc_cfg_default(&cfg);
+    CHECK(cfg.thr_high_delta == 180u && cfg.thr_low_delta == 90u);
+    CHECK(cfg.quiet_us == 50u && cfg.min_transit_us == 100u);
+
+    // 1. Threshold invariants
+    CHECK(detect_adc_thresholds_valid(10u, 180u, 90u));
+    CHECK(detect_adc_thresholds_valid(10u, 64u, 32u));
+    CHECK(!detect_adc_thresholds_valid(10u, 180u, 31u));        // thr_low < 32
+    CHECK(!detect_adc_thresholds_valid(10u, 121u, 90u));        // hyst < 32
+    CHECK(!detect_adc_thresholds_valid(3900u, 180u, 90u));      // base + thr_high == 4080 >= SAT
+    CHECK(!detect_adc_init(&fsm, &cfg, 3900u));
+    CHECK(!detect_adc_thresholds_valid(10u, 180u, UINT16_MAX));
+
+    // 2. Pre-arm quiet sync: ball already in curtain at arm time (2000 codes) must NOT trigger!
+    CHECK(detect_adc_init(&fsm, &cfg, 10u)); // thr_low=100, thr_high=190
+    CHECK(fsm.state == DSHOT_ADC_SYNC_QUIET);
+    static uint16_t buf[512];
+    for (size_t i = 0u; i < 40u; i++) buf[i] = 2000u; // already high
+    for (size_t i = 40u; i < 60u; i++) buf[i] = 10u;  // leaves curtain -> syncs to IDLE
+    detect_shot_event_t ev;
+    size_t consumed = 0u;
+    CHECK(detect_adc_feed_batch(&fsm, buf, 60u, 0u, 10000u, 10000u, 125000u, &ev, &consumed)
+          == DSHOT_ADC_NONE);
+    CHECK(consumed == 60u && fsm.state == DSHOT_ADC_IDLE && fsm.seq == 0u);
+
+    // 3. Sub-sample linear interpolation accuracy (< 2 us from 8 us samples):
+    //    Test fractional falling crossings alpha = {0.125, 0.25, 0.5, 0.75, 0.875}.
+    const double alphas[] = { 0.125, 0.25, 0.5, 0.75, 0.875 };
+    for (size_t ai = 0u; ai < sizeof(alphas) / sizeof(alphas[0]); ai++) {
+        CHECK(detect_adc_init(&fsm, &cfg, 10u)); // thr_low = 100, thr_high = 190
+        // Set up exact linear slope of 80 codes across 8 us straddling thr_low = 100:
+        //   v_prev = 100 + alpha * 80, v_cur = 100 - (1 - alpha) * 80
+        const uint16_t vp = (uint16_t)llround(100.0 + alphas[ai] * 80.0);
+        const uint16_t vc = (uint16_t)llround(100.0 - (1.0 - alphas[ai]) * 80.0);
+        buf[0] = 10u; // sync quiet
+        for (size_t i = 1u; i <= 30u; i++) buf[i] = 500u; // 240 us pulse
+        buf[30] = vp;
+        buf[31] = vc;
+        for (size_t i = 32u; i < 48u; i++) buf[i] = 10u; // quiet confirmation
+        const uint64_t t0 = 50000u;
+        CHECK(detect_adc_feed_batch(&fsm, buf, 48u, 0u, t0, t0, 125000u, &ev, &consumed)
+              == DSHOT_ADC_EMITTED);
+        const double true_fall = (double)(t0 + 30u * 8u) + alphas[ai] * 8.0;
+        CHECK(fabs((double)ev.t_last_fall_est_us - true_fall) <= 1.0);
+        CHECK((double)ev.t_last_fall_min_us <= true_fall && true_fall <= (double)ev.t_last_fall_max_us);
+        // A monotone but curved analog edge can cross anywhere between these
+        // same two measured codes; do not mistake the fitted point for proof.
+        CHECK(ev.t_last_fall_min_us == t0 + 30u * 8u && ev.t_last_fall_max_us == t0 + 31u * 8u);
+        CHECK(ev.fall_uncertainty_us == 8u);
+        CHECK(ev.fragments == 1u && ev.cmp_transit_us >= 230u && ev.cmp_transit_us <= 250u);
+        // Stops early at confirming sample (31 + 7 = 38 -> consumed == 39)!
+        CHECK(consumed == 39u);
+    }
+
+    // 4a. Short glitch (< min_transit_us = 100 us) is rejected cleanly.
+    CHECK(detect_adc_init(&fsm, &cfg, 10u));
+    buf[0] = 10u;
+    for (size_t i = 1u; i <= 8u; i++) buf[i] = 300u; // ~64 us < 100 us
+    for (size_t i = 9u; i < 24u; i++) buf[i] = 10u;
+    CHECK(detect_adc_feed_batch(&fsm, buf, 24u, 0u, 10000u, 10000u, 125000u, &ev, NULL)
+          == DSHOT_ADC_NONE);
+    CHECK(fsm.glitches_rejected == 1u && fsm.seq == 0u && fsm.state == DSHOT_ADC_IDLE);
+
+    // The identical 64 us glitch split across batches remains sub-minimum
+    // when the second physical clock bracket is wider than the first.
+    CHECK(detect_adc_init(&fsm, &cfg, 10u));
+    CHECK(detect_adc_feed_batch(&fsm, buf, 6u, 0u, 10000u, 10000u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
+    CHECK(detect_adc_feed_batch(&fsm, buf + 6u, 18u, 6u, 10048u, 10148u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
+    CHECK(fsm.glitches_rejected == 1u && fsm.seq == 0u);
+
+    // Seventeen identical chatter fragments measure 17*8*(11+101)/161
+    // = 94.609 us in total, not 17 individually rounded 6 us fragments.
+    CHECK(detect_adc_init(&fsm, &cfg, 10u));
+    buf[0] = 40u;
+    for (size_t j = 0u; j < 17u; j++) { buf[1u+2u*j] = 201u; buf[2u+2u*j] = 40u; }
+    for (size_t j = 35u; j < 45u; j++) buf[j] = 40u;
+    CHECK(detect_adc_feed_batch(&fsm, buf, 45u, 0u, 10000u, 10000u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
+    CHECK(fsm.glitches_rejected == 1u && fsm.seq == 0u);
+
+    // 4b. Chatter merge inside QUIET_WAIT + deadband sample resetting quiet run!
+    CHECK(detect_adc_init(&fsm, &cfg, 10u));
+    size_t idx = 0u;
+    buf[idx++] = 10u;                                        // sync quiet
+    for (size_t i = 0u; i < 10u; i++) buf[idx++] = 400u;     // frag 1 (~80 us)
+    for (size_t i = 0u; i < 4u;  i++) buf[idx++] = 10u;      // 32 us quiet (< 50 us)
+    for (size_t i = 0u; i < 10u; i++) buf[idx++] = 400u;     // frag 2 (~80 us -> total ~160 us >= 100)
+    for (size_t i = 0u; i < 5u;  i++) buf[idx++] = 10u;      // 40 us quiet (< 50 us)
+    buf[idx++] = 140u;                                       // hysteresis deadband (100 < 140 < 190)!
+    for (size_t i = 0u; i < 5u;  i++) buf[idx++] = 10u;      // only 32 us after deadband -> MUST NOT emit yet!
+    CHECK(detect_adc_feed_batch(&fsm, buf, idx, 0u, 20000u, 20000u, 125000u, &ev, NULL)
+          == DSHOT_ADC_NONE);
+    CHECK(fsm.state == DSHOT_ADC_QUIET_WAIT && fsm.fragments == 2u && fsm.seq == 0u);
+    // 4 more quiet samples finish the uninterrupted 56 us quiet run -> emits merged pass!
+    uint16_t tail[4] = { 10u, 10u, 10u, 10u };
+    CHECK(detect_adc_feed_batch(&fsm, tail, 4u, idx, 20000u + idx * 8u, 20000u + idx * 8u,
+                                125000u, &ev, NULL) == DSHOT_ADC_EMITTED);
+    CHECK(ev.fragments == 2u && ev.cmp_transit_us >= 140u && ev.seq == 1u);
+
+    // 5. Blocked beam (> 28 ms = 3500 samples) discards, enters BLOCKED_WAIT, stays armed,
+    //    clears on quiet, then emits a clean pass afterwards!
+    CHECK(detect_adc_init(&fsm, &cfg, 10u));
+    uint64_t g = 0u;
+    uint16_t q0[2] = { 10u, 10u };
+    CHECK(detect_adc_feed_batch(&fsm, q0, 2u, g, 10000u, 10000u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
+    g += 2u;
+    for (size_t i = 0u; i < 256u; i++) buf[i] = 1500u;
+    for (int b = 0; b < 15; b++) { // 15 * 256 = 3840 samples = 30.72 ms > 28 ms
+        CHECK(detect_adc_feed_batch(&fsm, buf, 256u, g, 10000u + g * 8u, 10000u + g * 8u,
+                                    125000u, &ev, NULL) == DSHOT_ADC_NONE);
+        g += 256u;
+    }
+    CHECK(fsm.state == DSHOT_ADC_BLOCKED_WAIT && fsm.blocked_discarded == 1u && fsm.seq == 0u);
+    // Clear with 12 quiet samples (96 us > 50 us): returns cleanly to IDLE!
+    for (size_t i = 0u; i < 12u; i++) buf[i] = 10u;
+    CHECK(detect_adc_feed_batch(&fsm, buf, 12u, g, 10000u + g * 8u, 10000u + g * 8u,
+                                125000u, &ev, NULL) == DSHOT_ADC_NONE);
+    g += 12u;
+    CHECK(fsm.state == DSHOT_ADC_IDLE);
+    // Real pass right after clear triggers cleanly!
+    for (size_t i = 0u; i < 20u; i++) buf[i] = 600u;
+    for (size_t i = 20u; i < 32u; i++) buf[i] = 10u;
+    CHECK(detect_adc_feed_batch(&fsm, buf, 32u, g, 10000u + g * 8u, 10000u + g * 8u,
+                                125000u, &ev, NULL) == DSHOT_ADC_EMITTED);
+    CHECK(ev.seq == 1u);
+
+    // A 27.5 ms pass ended before the ceiling; a 2 ms quiet window
+    // must not turn it into a >28 ms blocked beam while it is already low.
+    cfg.quiet_us = 2000u;
+    CHECK(detect_adc_init(&fsm, &cfg, 10u));
+    g = 0u; buf[0] = 10u;
+    CHECK(detect_adc_feed_batch(&fsm, buf, 1u, g++, 10000u, 10000u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
+    for (size_t j = 0u; j < 256u; j++) buf[j] = 500u;
+    while (g < 3440u) {
+        size_t n = (3440u - g < 256u) ? (size_t)(3440u - g) : 256u;
+        CHECK(detect_adc_feed_batch(&fsm, buf, n, g, 10000u + g*8u, 10000u + g*8u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
+        g += n;
+    }
+    for (size_t j = 0u; j < 256u; j++) buf[j] = 10u;
+    CHECK(detect_adc_feed_batch(&fsm, buf, 256u, g, 10000u + g*8u, 10000u + g*8u, 125000u, &ev, NULL) == DSHOT_ADC_EMITTED);
+    CHECK(fsm.blocked_discarded == 0u && ev.cmp_transit_us > 27000u);
+    detect_adc_cfg_default(&cfg);
+
+    // 6a. Brief sub-threshold dim pass (75 codes above base for 20 ms = 10 blocks < 25)
+    //     MUST NOT false-trip HPF_HOLD drift fault!
+    CHECK(detect_adc_init(&fsm, &cfg, 100u)); // drift_limit = 3/4 * 90 = 67 codes
+    g = 0u;
+    buf[0] = 100u; // transitions SYNC_QUIET -> IDLE
+    CHECK(detect_adc_feed_batch(&fsm, buf, 1u, g, 10000u, 10000u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
+    g += 1u;
+    for (size_t i = 0u; i < 256u; i++) buf[i] = 100u;
+    CHECK(detect_adc_feed_batch(&fsm, buf, 256u, g, 10000u + g * 8u, 10000u + g * 8u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
+    g += 256u;
+    for (size_t i = 0u; i < 256u; i++) buf[i] = 175u; // +75 >= 67, < thr_high 280
+    for (int b = 0; b < 10; b++) {
+        CHECK(detect_adc_feed_batch(&fsm, buf, 256u, g, 10000u + g * 8u, 10000u + g * 8u,
+                                    125000u, &ev, NULL) == DSHOT_ADC_NONE);
+        g += 256u;
+    }
+    for (size_t i = 0u; i < 256u; i++) buf[i] = 100u; // returns to baseline -> resets counter!
+    CHECK(detect_adc_feed_batch(&fsm, buf, 256u, g, 10000u + g * 8u, 10000u + g * 8u,
+                                125000u, &ev, NULL) == DSHOT_ADC_NONE);
+    g += 256u;
+    CHECK(fsm.drift_faults == 0u && fsm.idle_drift_blks == 0u);
+
+    // 6b. Sustained upward drift (+75 codes for 25 blocks = 51.2 ms) -> DSHOT_ADC_DRIFT_FAULT!
+    for (size_t i = 0u; i < 256u; i++) buf[i] = 175u;
+    detect_adc_step_t st = DSHOT_ADC_NONE;
+    for (int b = 0; b < 30 && st == DSHOT_ADC_NONE; b++) {
+        st = detect_adc_feed_batch(&fsm, buf, 256u, g, 10000u + g * 8u, 10000u + g * 8u,
+                                   125000u, &ev, NULL);
+        g += 256u;
+    }
+    CHECK(st == DSHOT_ADC_DRIFT_FAULT && fsm.drift_faults == 1u);
+
+    // 6c. Sustained downward drift (base=200 -> 125, -75 codes for 25 blocks) -> DSHOT_ADC_DRIFT_FAULT!
+    CHECK(detect_adc_init(&fsm, &cfg, 200u));
+    g = 0u;
+    for (size_t i = 0u; i < 256u; i++) buf[i] = 200u;
+    CHECK(detect_adc_feed_batch(&fsm, buf, 256u, g, 10000u, 10000u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
+    g += 256u;
+    for (size_t i = 0u; i < 256u; i++) buf[i] = 125u;
+    st = DSHOT_ADC_NONE;
+    for (int b = 0; b < 30 && st == DSHOT_ADC_NONE; b++) {
+        st = detect_adc_feed_batch(&fsm, buf, 256u, g, 10000u + g * 8u, 10000u + g * 8u,
+                                   125000u, &ev, NULL);
+        g += 256u;
+    }
+    CHECK(st == DSHOT_ADC_DRIFT_FAULT && fsm.drift_faults == 1u);
+
+    // 7. Group gap and bit-15 poison fail closed mid-pulse -> SYNC_QUIET, 0 shots!
+    CHECK(detect_adc_init(&fsm, &cfg, 10u));
+    buf[0] = 10u;
+    for (size_t i = 1u; i < 20u; i++) buf[i] = 500u;
+    CHECK(detect_adc_feed_batch(&fsm, buf, 20u, 0u, 10000u, 10000u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
+    CHECK(fsm.state == DSHOT_ADC_IN_PULSE);
+    // Group jump (expected 20, pass 50) followed by quiet samples: must NOT emit!
+    for (size_t i = 0u; i < 16u; i++) buf[i] = 10u;
+    CHECK(detect_adc_feed_batch(&fsm, buf, 16u, 50u, 10400u, 10400u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
+    CHECK(fsm.overruns == 1u && fsm.seq == 0u && fsm.state == DSHOT_ADC_IDLE);
+    // Bit-15 poison mid-pulse -> fails closed to SYNC_QUIET!
+    buf[0] = 500u; buf[1] = 500u; buf[2] = 0x8000u;
+    CHECK(detect_adc_feed_batch(&fsm, buf, 3u, 66u, 10528u, 10528u, 125000u, &ev, &consumed) == DSHOT_ADC_NONE);
+    CHECK(consumed == 3u && fsm.overruns == 2u && fsm.state == DSHOT_ADC_SYNC_QUIET);
+    return true;
+}
+
+// A clipped estimate can be reported but does not bound the hidden peak.
+static bool no_planning_interval(const detect_shot_refined_t *r) {
+    return r->adc_transit_lo_ns == 0u && r->adc_transit_hi_ns == 0u &&
+           r->speed_lo_mps == 0.0f && r->speed_hi_mps == 0.0f;
+}
+
+// Option B (1.67): Clipped-flank 4:1 Gaussian FWHM speed recovery across
+// 5..100 m/s & 4500..50000 amplitudes, headroom fallback, and adversarial rejections.
+static bool option_b_clipped_fwhm_recovery_and_adversarial(void) {
+    static uint16_t ch5[4096];
+    const uint32_t rate = 125000u; // 8 us/sample
+    const float path_mm = 41.0f;
+
+    // 1. Speed & amplitude sweep (5..100 m/s, amp 4500..50000 -> up to 12x saturated!):
+    const float speeds[] = { 5.0f, 20.0f, 42.0f, 80.0f, 100.0f };
+    const double amps[]  = { 4500.0, 8000.0, 20000.0, 50000.0 };
+    for (size_t si = 0u; si < sizeof(speeds) / sizeof(speeds[0]); si++) {
+        const double true_fwhm_us = ((double)path_mm / (double)speeds[si]) * 1000.0;
+        const double true_fwhm_s  = true_fwhm_us / 8.0;
+        const double sigma_s      = true_fwhm_s / (2.0 * sqrt(2.0 * log(2.0)));
+        for (size_t ai = 0u; ai < sizeof(amps) / sizeof(amps[0]); ai++) {
+            const double half_tail = sigma_s * sqrt(2.0 * log(amps[ai] / 90.0));
+            const double fall_k    = 12.0; // ~96 us after falling thr_low
+            const double center_k  = fall_k + half_tail;
+            for (size_t k = 0u; k < 4096u; k++) {
+                double d = ((double)k - center_k) / sigma_s;
+                double v = 10.0 + amps[ai] * exp(-0.5 * d * d);
+                if (v > 4095.0) v = 4095.0;
+                ch5[k] = (uint16_t)llround(v);
+            }
+            const double rise_tail = sigma_s * sqrt(2.0 * log(amps[ai] / 180.0));
+            const uint32_t cmp_us  = (uint32_t)llround((half_tail + rise_tail) * 8.0);
+            detect_shot_snap_t snap;
+            memset(&snap, 0, sizeof snap);
+            snap.ch5 = ch5; snap.len = 4093u; snap.rate_hz = rate; snap.decim = 1u;
+            snap.t_snap_us = 100000u; snap.t_newest_min_us = 99992u; snap.t_newest_max_us = 100000u;
+            detect_shot_event_t ev;
+            memset(&ev, 0, sizeof ev);
+            ev.t_last_fall_min_us  = 99996u - (uint64_t)llround(fall_k * 8.0) - 4u;
+            ev.t_last_fall_max_us  = 99996u - (uint64_t)llround(fall_k * 8.0) + 4u;
+            ev.fall_uncertainty_us = 8u;
+            ev.t_ref_us            = 100000u;
+            ev.age_us              = (uint64_t)llround(fall_k * 8.0);
+            ev.cmp_transit_us      = cmp_us;
+            ev.fragments           = 1u;
+
+            detect_shot_refined_t r;
+            const uint16_t q = detect_shot_refine_event(&snap, &ev, path_mm, &r);
+            CHECK((q & DQ_SATURATED) != 0u && (q & DQ_NO_CROSSING) == 0u && r.speed_valid);
+            CHECK(r.adc_sat_samples >= 2u);
+            CHECK(fabsf(r.speed_mps - speeds[si]) / speeds[si] < 0.015f);
+            CHECK(fabs((double)r.adc_transit_ns / 1000.0 - true_fwhm_us) < 0.015 * true_fwhm_us);
+            CHECK(no_planning_interval(&r));
+            CHECK(abs(r.adc_asym_q8) <= 3);
+            CHECK(detect_shot_last_scan_ops() <= 6u * snap.len);
+        }
+    }
+
+    // 2. Headroom fallback across baselines: 10 (800/3200), 900 (600/2400), 1700 (400/1600),
+    //    and 2400 (insufficient headroom -> fails closed with DQ_SATURATED | DQ_NO_CROSSING!).
+    const uint16_t bases[] = { 10u, 900u, 1700u, 2400u };
+    for (size_t bi = 0u; bi < sizeof(bases) / sizeof(bases[0]); bi++) {
+        make_gaussian(ch5, 2048u, bases[bi], 10000u, 300.0, 125.0); // 41 mm / 1000 us = 41 m/s
+        detect_shot_snap_t snap;
+        memset(&snap, 0, sizeof snap);
+        snap.ch5 = ch5; snap.len = 2048u; snap.rate_hz = rate; snap.decim = 1u;
+        snap.t_snap_us = 100000u;
+        detect_shot_refined_t r;
+        const uint16_t q = detect_shot_refine(&snap, 2000u, 1u, 1200u, path_mm, &r);
+        CHECK((q & DQ_SATURATED) != 0u);
+        if (bases[bi] <= 1700u) {
+            CHECK((q & DQ_NO_CROSSING) == 0u && r.speed_valid);
+            CHECK(fabsf(r.speed_mps - 41.0f) < 0.5f && no_planning_interval(&r));
+            // A diagnostic-only speed still needs a calibrated path and a
+            // healthy snapshot. Clipping is not permission to bypass either.
+            CHECK(detect_shot_refine(&snap, 2000u, 1u, 1200u, 0.0f, &r) & DQ_SATURATED);
+            CHECK(r.adc_transit_ns > 0u && !r.speed_valid && r.speed_mps == 0.0f && no_planning_interval(&r));
+            snap.lapped = true;
+            CHECK(detect_shot_refine(&snap, 2000u, 1u, 1200u, path_mm, &r) & DQ_RING_LAPPED);
+            CHECK(!r.speed_valid && r.speed_mps == 0.0f && no_planning_interval(&r));
+        } else {
+            CHECK((q & DQ_NO_CROSSING) != 0u && !r.speed_valid);
+        }
+    }
+
+    // 3. Adversarial rejections (ALL MUST fail closed with DQ_SATURATED | DQ_NO_CROSSING, !speed_valid):
+    detect_shot_snap_t snap;
+    memset(&snap, 0, sizeof snap);
+    snap.ch5 = ch5; snap.len = 2048u; snap.rate_hz = rate; snap.decim = 1u; snap.t_snap_us = 100000u;
+    detect_shot_refined_t r;
+
+    // 3a. Clipped square wave (vertical flanks -> w1 == w2, < 2 flank samples):
+    for (size_t k = 0u; k < 2048u; k++) ch5[k] = (k >= 150u && k <= 350u) ? 4095u : 10u;
+    uint16_t q = detect_shot_refine(&snap, 1600u, 1u, 1200u, path_mm, &r);
+    CHECK((q & DQ_SATURATED) != 0u && (q & DQ_NO_CROSSING) != 0u && !r.speed_valid);
+
+    // 3b. Double-peak saturated waveform (valley dip to 2000 between two 4095 plateaus -> sat_broken):
+    make_gaussian(ch5, 2048u, 10u, 10000u, 300.0, 125.0);
+    for (size_t k = 290u; k <= 310u; k++) ch5[k] = 2000u;
+    q = detect_shot_refine(&snap, 2000u, 1u, 1200u, path_mm, &r);
+    CHECK((q & DQ_SATURATED) != 0u && (q & DQ_NO_CROSSING) != 0u && !r.speed_valid);
+
+    // 3c. Asymmetric one-flank-stretched clipped waveform:
+    for (size_t k = 0u; k < 2048u; k++) {
+        double sigma_use = (k < 300u) ? 53.0 : 180.0;
+        double d = ((double)k - 300.0) / sigma_use;
+        double v = 10.0 + 10000.0 * exp(-0.5 * d * d);
+        if (v > 4095.0) v = 4095.0;
+        ch5[k] = (uint16_t)llround(v);
+    }
+    q = detect_shot_refine(&snap, 3200u, 1u, 1200u, path_mm, &r);
+    CHECK((q & DQ_SATURATED) != 0u && (q & DQ_NO_CROSSING) != 0u && !r.speed_valid);
+
+    // 3d. Stepped shelf inside [L1, L2] (distorts mid-flank wmid^2 vs (w1^2+w2^2)/2):
+    for (size_t k = 0u; k < 2048u; k++) ch5[k] = 10u;
+    for (size_t k = 150u; k <= 450u; k++) {
+        if (k >= 220u && k <= 380u) ch5[k] = 4095u;
+        else if ((k >= 210u && k < 220u) || (k > 380u && k <= 390u)) ch5[k] = 3210u;
+        else ch5[k] = 1000u; // long flat shelf below Lmid = 1610 -> wmid collapses to w2!
+    }
+    q = detect_shot_refine(&snap, 2400u, 1u, 1200u, path_mm, &r);
+    CHECK((q & DQ_SATURATED) != 0u && (q & DQ_NO_CROSSING) != 0u && !r.speed_valid);
+
+    // A reversal between the two flank levels cannot certify a monotone limb,
+    // even if it is smaller than the baseline excursion dip tolerance.
+    make_gaussian(ch5, 2048u, 10u, 10000u, 300.0, 125.0);
+    size_t limb = 0u;
+    while (limb < 300u && ch5[limb] < 2100u) limb++;
+    CHECK(limb > 0u && limb < 300u);
+    ch5[limb] = (uint16_t)(ch5[limb - 1u] - 12u);
+    q = detect_shot_refine(&snap, 2000u, 1u, 1200u, path_mm, &r);
+    CHECK((q & (DQ_SATURATED | DQ_NO_CROSSING)) == (DQ_SATURATED | DQ_NO_CROSSING) && !r.speed_valid);
+
+    // Smooth, symmetric but linear flanks. Their 2:1 midpoint contradicts
+    // the Gaussian width law even though the 4:1 radicand alone is positive.
+    for (size_t j = 0u; j < 2048u; j++) {
+        double h = 20000.0 - 100.0 * fabs((double)j - 300.0);
+        ch5[j] = (uint16_t)(h > 4085.0 ? 4095.0 : h > 0.0 ? 10.0 + h : 10.0);
+    }
+    q = detect_shot_refine(&snap, 3200u, 1u, 840u, path_mm, &r);
+    CHECK((q & (DQ_SATURATED | DQ_NO_CROSSING)) == (DQ_SATURATED | DQ_NO_CROSSING) && !r.speed_valid);
+
+    // A clipped excursion at the search edge cannot be certified by the
+    // 50% width of a clean but unrelated, otherwise eligible bump.
+    make_gaussian(ch5, 2048u, 10u, 2000u, 300.0, 100.0);
+    ch5[130] = 4095u; ch5[131] = 4095u;
+    q = detect_shot_refine(&snap, 2000u, 1u, 1600u, path_mm, &r);
+    CHECK((q & (DQ_SATURATED | DQ_NO_CROSSING)) == (DQ_SATURATED | DQ_NO_CROSSING) && !r.speed_valid);
+
+    // A flat shelf *between* measurement levels need not spoil the midpoint
+    // check. Below half-height it does not change the actual Gaussian FWHM,
+    // but extending it through L1 moves just the outer crossing(s). Require
+    // fallback rather than a confident wrong speed, with and without noise.
+    const double fast_sigma = (41000.0 / 90.0 / 8.0) / sqrt(8.0 * log(2.0));
+    const double fast_center = 12.0 + fast_sigma * sqrt(2.0 * log(10000.0 / 90.0));
+    const double outer_k = fast_sigma * sqrt(2.0 * log(10000.0 / 800.0));
+    const uint32_t fast_us = (uint32_t)llround(fast_sigma * 8.0 *
+        (sqrt(2.0 * log(10000.0 / 180.0)) + sqrt(2.0 * log(10000.0 / 90.0))));
+    for (unsigned noise = 0u; noise <= 3u; noise += 3u) {
+        for (unsigned side = 0u; side < 4u; side++) { // neither, newer, older, both
+            for (size_t j = 0u; j < snap.len; j++) {
+                const double d = (double)j - fast_center;
+                double h = 10000.0 * exp(-0.5 * d * d / (fast_sigma * fast_sigma));
+                if ((side & (d < 0.0 ? 1u : 2u)) && fabs(d) <= outer_k + 2.0 && h <= 1050.0)
+                    h = 1050.0;
+                const double jitter = (j & 1u) ? (double)noise : -(double)noise;
+                ch5[j] = (uint16_t)llround(fmin(4095.0, 75.0 + h + jitter));
+            }
+            q = detect_shot_refine(&snap, fast_us, 1u, 96u, path_mm, &r);
+            CHECK(q & DQ_SATURATED);
+            if (side == 0u) {
+                CHECK(r.speed_valid && fabsf(r.speed_mps - 90.0f) < 1.0f && no_planning_interval(&r));
+            } else {
+                CHECK((q & DQ_NO_CROSSING) && !r.speed_valid);
+            }
+        }
+    }
+
+    // 3e. Window-edge clipped (bump still above L1 at ch5[0]):
+    make_gaussian(ch5, 2048u, 10u, 10000u, 50.0, 125.0);
+    q = detect_shot_refine(&snap, 2000u, 1u, 50u, path_mm, &r);
+    CHECK((q & DQ_SATURATED) != 0u && (q & DQ_NO_CROSSING) != 0u && !r.speed_valid);
+
+    // 4. Realistic 125 ksps SAR noise (+/-4 codes, base_span = 8 codes) on slow
+    //    (4.2 m/s) and medium (10.0 m/s) clipped balls: noise-adaptive limb
+    //    tolerance MUST recover accurate speed without 100% false rejection,
+    //    while a genuine +16-code (> base_span) limb reversal STILL fails closed!
+    const float noisy_speeds[2] = { 4.2f, 10.0f };
+    for (size_t ni = 0u; ni < 2u; ni++) {
+        const double fwhm_s = (((double)path_mm / (double)noisy_speeds[ni]) * 1000.0) / 8.0;
+        const double sig_s  = fwhm_s / (2.0 * sqrt(2.0 * log(2.0)));
+        const double h_tail = sig_s * sqrt(2.0 * log(10000.0 / 90.0));
+        const double c_k    = 12.0 + h_tail;
+        const uint32_t cmp_u = (uint32_t)llround(2.0 * h_tail * 8.0);
+        uint32_t lcg = 0x13579BDFu + (uint32_t)ni * 97u;
+        for (size_t k = 0u; k < 4096u; k++) {
+            lcg = lcg * 1664525u + 1013904223u;
+            const int jitter = (int)((lcg >> 24) % 9u) - 4; // [-4, +4] -> base_span = 8
+            double d = ((double)k - c_k) / sig_s;
+            double v = 12.0 + 10000.0 * exp(-0.5 * d * d) + (double)jitter;
+            if (v < 0.0) v = 0.0;
+            if (v > 4095.0) v = 4095.0;
+            ch5[k] = (uint16_t)llround(v);
+        }
+        detect_shot_snap_t nsnap;
+        memset(&nsnap, 0, sizeof nsnap);
+        nsnap.ch5 = ch5; nsnap.len = 3840u; nsnap.rate_hz = rate; nsnap.decim = 1u;
+        nsnap.t_snap_us = 200000u; nsnap.t_newest_min_us = 199992u; nsnap.t_newest_max_us = 200000u;
+        detect_shot_event_t nev;
+        memset(&nev, 0, sizeof nev);
+        nev.t_last_fall_min_us  = 199996u - 96u - 4u;
+        nev.t_last_fall_max_us  = 199996u - 96u + 4u;
+        nev.fall_uncertainty_us = 8u;
+        nev.t_ref_us            = 200000u;
+        nev.age_us              = 100u;
+        nev.cmp_transit_us      = cmp_u;
+        nev.fragments           = 1u;
+        q = detect_shot_refine_event(&nsnap, &nev, path_mm, &r);
+        CHECK((q & DQ_SATURATED) != 0u && (q & DQ_NO_CROSSING) == 0u && r.speed_valid);
+        CHECK(fabsf(r.speed_mps - noisy_speeds[ni]) / noisy_speeds[ni] < 0.05f);
+        CHECK(no_planning_interval(&r));
+
+        // Inject a genuine +16-code reversal (> base_span = 8) inside [L1, L2]:
+        // MUST fail closed!
+        size_t ridx = 12u;
+        while (ridx < 3800u && ch5[ridx] < 2100u) ridx++;
+        CHECK(ridx > 14u && ridx < 3800u);
+        ch5[ridx] = (uint16_t)(ch5[ridx - 1u] - 16u);
+        q = detect_shot_refine_event(&nsnap, &nev, path_mm, &r);
+        CHECK((q & (DQ_SATURATED | DQ_NO_CROSSING)) == (DQ_SATURATED | DQ_NO_CROSSING) && !r.speed_valid);
+    }
+    return true;
+}
+
+// Embedded real Board 5 optical waveforms from wp03_3c_waves.txt (15625 Hz = 64 us/sample):
+//   - seq 24: unclipped pass (len 254, baseline 9, peak 2969, Board 5 adc_us = 4301 us)
+//   - seq 28: heavily clipped pass (len 208, baseline 9, 71 saturated samples @ 4095,
+//             naive clipped 50% was 5803 us; diagnostic 4:1 flank estimate ~3318 us)
+static const uint16_t k_board5_seq24[254] = {
+    9u, 9u, 9u, 9u, 9u, 9u, 10u, 10u, 9u, 9u, 9u, 9u, 9u, 9u, 10u, 9u,
+    9u, 9u, 9u, 10u, 9u, 9u, 10u, 9u, 10u, 9u, 9u, 9u, 9u, 9u, 10u, 9u,
+    9u, 9u, 9u, 9u, 9u, 9u, 10u, 9u, 10u, 9u, 9u, 10u, 9u, 9u, 10u, 9u,
+    9u, 9u, 9u, 9u, 9u, 9u, 10u, 9u, 9u, 9u, 9u, 9u, 9u, 9u, 10u, 9u,
+    9u, 9u, 10u, 10u, 10u, 10u, 10u, 10u, 12u, 11u, 12u, 14u, 14u, 14u, 17u, 16u,
+    18u, 19u, 20u, 22u, 25u, 26u, 29u, 32u, 33u, 35u, 40u, 44u, 46u, 54u, 59u, 67u,
+    77u, 85u, 96u, 113u, 127u, 140u, 162u, 179u, 200u, 227u, 251u, 276u, 306u, 335u, 368u, 406u,
+    439u, 475u, 516u, 553u, 598u, 645u, 690u, 738u, 790u, 840u, 895u, 950u, 1006u, 1064u, 1127u, 1184u,
+    1244u, 1309u, 1372u, 1433u, 1500u, 1562u, 1627u, 1694u, 1754u, 1815u, 1881u, 1944u, 2005u, 2069u, 2128u, 2189u,
+    2248u, 2304u, 2358u, 2418u, 2468u, 2515u, 2568u, 2615u, 2656u, 2701u, 2740u, 2776u, 2812u, 2843u, 2872u, 2896u,
+    2913u, 2932u, 2948u, 2958u, 2962u, 2969u, 2969u, 2963u, 2956u, 2945u, 2927u, 2910u, 2888u, 2862u, 2834u, 2800u,
+    2766u, 2731u, 2690u, 2648u, 2606u, 2559u, 2510u, 2460u, 2404u, 2350u, 2295u, 2239u, 2179u, 2122u, 2058u, 1997u,
+    1938u, 1875u, 1811u, 1751u, 1686u, 1621u, 1561u, 1495u, 1431u, 1374u, 1311u, 1251u, 1195u, 1135u, 1079u, 1025u,
+    970u, 914u, 868u, 817u, 767u, 722u, 676u, 631u, 589u, 547u, 508u, 470u, 435u, 400u, 369u, 339u,
+    309u, 281u, 255u, 230u, 211u, 189u, 167u, 152u, 132u, 115u, 103u, 91u, 78u, 68u, 61u, 50u,
+    45u, 36u, 31u, 28u, 22u, 18u, 16u, 13u, 10u, 9u, 10u, 9u, 9u, 9u,
+};
+static const uint16_t k_board5_seq28[208] = {
+    9u, 10u, 9u, 9u, 9u, 9u, 9u, 9u, 9u, 10u, 9u, 9u, 9u, 10u, 9u, 9u,
+    9u, 10u, 9u, 9u, 9u, 9u, 9u, 9u, 9u, 10u, 9u, 9u, 9u, 9u, 9u, 9u,
+    9u, 10u, 10u, 9u, 9u, 9u, 10u, 12u, 14u, 16u, 20u, 24u, 29u, 35u, 44u, 51u,
+    65u, 79u, 96u, 120u, 150u, 182u, 224u, 274u, 328u, 394u, 464u, 547u, 640u, 740u, 849u, 968u,
+    1095u, 1229u, 1374u, 1526u, 1683u, 1851u, 2025u, 2206u, 2395u, 2591u, 2794u, 2998u, 3216u, 3436u, 3666u, 3896u,
+    4081u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u,
+    4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u,
+    4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u,
+    4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u,
+    4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4064u, 3856u, 3631u, 3405u, 3186u, 2978u, 2773u, 2574u, 2383u,
+    2198u, 2019u, 1849u, 1683u, 1524u, 1375u, 1232u, 1095u, 971u, 851u, 734u, 632u, 537u, 448u, 372u, 301u,
+    237u, 185u, 139u, 97u, 66u, 39u, 17u, 9u, 9u, 10u, 9u, 9u, 9u, 9u, 9u, 9u,
+    9u, 10u, 9u, 9u, 9u, 9u, 9u, 9u, 9u, 10u, 9u, 9u, 9u, 9u, 9u, 9u,
+};
+
+// Reconstruct 125 ksps (8x upsampled via linear interpolation + pre-ball baseline
+// prefix) from a 15625 Hz Board 5 waveform, stream chronologically through the
+// real software Schmitt FSM, then refine the newest-first snapshot via
+// detect_shot_refine_event().
+static bool run_board5_wave(const uint16_t *wave_15k, size_t n_15k,
+                            bool expect_sat, double min_fwhm_us, double max_fwhm_us) {
+    static uint16_t chrono[4096];
+    static uint16_t snap_nf[4096];
+    const size_t pre_pad = 1600u; // 12.8 ms of flat pre-ball baseline = 9
+    size_t total = 0u;
+    for (size_t i = 0u; i < pre_pad; i++) chrono[total++] = 9u;
+    for (size_t i = 0u; i + 1u < n_15k && total + 8u <= 4096u; i++) {
+        const int32_t a = (int32_t)wave_15k[i];
+        const int32_t b = (int32_t)wave_15k[i + 1u];
+        for (size_t sub = 0u; sub < 8u; sub++) {
+            chrono[total++] = (uint16_t)(a + ((b - a) * (int32_t)sub) / 8);
+        }
+    }
+
+    detect_adc_fsm_t fsm;
+    detect_adc_cfg_t cfg;
+    detect_adc_cfg_default(&cfg);
+    CHECK(detect_adc_init(&fsm, &cfg, 9u));
+
+    const uint64_t t0 = 100000u;
+    detect_shot_event_t ev;
+    memset(&ev, 0, sizeof ev);
+    size_t consumed_total = 0u;
+    bool emitted = false;
+    for (size_t off = 0u; off < total; ) {
+        const size_t chunk = ((total - off) > 256u) ? 256u : (total - off);
+        size_t cons = 0u;
+        const detect_adc_step_t st = detect_adc_feed_batch(
+            &fsm, &chrono[off], chunk, (uint64_t)off,
+            t0 + (uint64_t)off * 8u, t0 + (uint64_t)off * 8u + 4u,
+            125000u, &ev, &cons);
+        CHECK(st != DSHOT_ADC_DRIFT_FAULT);
+        off += cons;
+        if (st == DSHOT_ADC_EMITTED) {
+            consumed_total = off;
+            emitted = true;
+            break;
+        }
+    }
+    CHECK(emitted && ev.fragments == 1u && ev.seq == 1u); // zero chatter!
+
+    // Build newest-first snapshot ending right at consumed_total (matching real shot.c).
+    const size_t snap_len = (consumed_total <= 4093u) ? consumed_total : 4093u;
+    for (size_t k = 0u; k < snap_len; k++) {
+        snap_nf[k] = chrono[consumed_total - 1u - k];
+    }
+    const uint64_t t_newest = t0 + (uint64_t)(consumed_total - 1u) * 8u;
+    detect_shot_snap_t snap;
+    memset(&snap, 0, sizeof snap);
+    snap.ch5             = snap_nf;
+    snap.len             = snap_len;
+    snap.rate_hz         = 125000u;
+    snap.decim           = 1u;
+    snap.t_snap_us       = t_newest + 12u;
+    snap.t_newest_min_us = t_newest;
+    snap.t_newest_max_us = t_newest + 4u;
+
+    detect_shot_refined_t r;
+    const uint16_t q = detect_shot_refine_event(&snap, &ev, 41.0f, &r);
+    CHECK((q & (DQ_NO_CROSSING | DQ_WINDOW_CLIP | DQ_RING_LAPPED | DQ_NO_ADC)) == 0u);
+    CHECK(((q & DQ_SATURATED) != 0u) == expect_sat);
+    CHECK(r.speed_valid && r.adc_baseline == 9u);
+    const double fwhm_us = (double)r.adc_transit_ns / 1000.0;
+    CHECK(fwhm_us >= min_fwhm_us && fwhm_us <= max_fwhm_us);
+    CHECK(fabs((double)r.speed_mps - 41000.0 / fwhm_us) < 0.001);
+    if (expect_sat) {
+        CHECK(no_planning_interval(&r));
+    } else {
+        CHECK(r.adc_transit_lo_ns <= r.adc_transit_ns && r.adc_transit_ns <= r.adc_transit_hi_ns);
+        CHECK(r.speed_lo_mps > 0.0f && r.speed_lo_mps <= r.speed_mps && r.speed_mps <= r.speed_hi_mps);
+    }
+    CHECK(abs(r.adc_asym_q8) <= 6); // symmetric even on clipped seq 28 (was 100!)
+    return true;
+}
+
+static bool option_b_board5_real_seq24_and_seq28_regression(void) {
+    // seq 24: unclipped real Board 5 pass (~4304 us FWHM, matches Board 5 log 4301 us)
+    CHECK(run_board5_wave(k_board5_seq24, 254u, false, 4250.0, 4360.0));
+    // Seq 28: nominal 4:1 flank width, not a measured hidden half-peak.
+    CHECK(run_board5_wave(k_board5_seq28, 208u, true, 3250.0, 3400.0));
+
+    // Known *model* widths from the two linearly interpolated level widths of
+    // the original seq 24 samples. Gain does not change the true 4304.5 us
+    // width: it changes which flanks remain observable and hence this nominal.
+    static const struct { double gain, nominal_us; } cases[] = {
+        {1.5, 4131.3}, {2.0, 4046.3}, {3.0, 3902.1},
+        {4.0, 3806.5}, {8.0, 3543.2}, {12.0, 3424.8}
+    };
+    uint16_t scaled[254];
+    for (size_t g = 0u; g < sizeof(cases)/sizeof(cases[0]); g++) {
+        for (size_t i = 0u; i < 254u; i++) {
+            double v = 9.0 + cases[g].gain * ((double)k_board5_seq24[i] - 9.0);
+            scaled[i] = (uint16_t)llround(fmin(4095.0, v));
+        }
+        CHECK(run_board5_wave(scaled, 254u, true, cases[g].nominal_us - 16.0, cases[g].nominal_us + 16.0));
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -1971,6 +2566,9 @@ int main(int argc, char **argv) {
         TEST(v140_n1_scan_ops_exact_on_every_exit),
         TEST(v141_f2_outward_rounding_and_f3_terminal_reentry),
         TEST(v142_f1_translation_invariance_and_rational_enclosure),
+        TEST(option_b_schmitt_fsm_core_and_adversarial),
+        TEST(option_b_clipped_fwhm_recovery_and_adversarial),
+        TEST(option_b_board5_real_seq24_and_seq28_regression),
 #undef TEST
     };
     if (argc == 2) {

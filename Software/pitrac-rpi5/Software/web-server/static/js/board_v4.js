@@ -6,6 +6,7 @@ let v4LiveTimer = null;
 let v4CaptureInFlight = false;
 let v4OtaImagesCache = [];
 let v4OtaPreflightApproved = null;
+let v4SwapCameras = false;
 
 function _v4GetToken() {
   if (typeof getOperatorToken === "function") return getOperatorToken();
@@ -322,24 +323,78 @@ async function refreshCamStatus() {
     return;
   }
   line.textContent = `pitrac-camd online · lock: ${data.lock_busy ? "BUSY (pitrac-lm active)" : "FREE"} · YOLO26: ${data.yolo_ready ? "WARM (736×544)" : "unavailable"}`;
+  if (typeof data.swap_cameras === "boolean") {
+    v4SwapCameras = data.swap_cameras;
+    const swapBadge = document.getElementById("v4-swap-badge");
+    if (swapBadge) {
+      swapBadge.textContent = v4SwapCameras ? "Roles: Swapped" : "Roles: Normal";
+      swapBadge.className = v4SwapCameras ? "badge badge-info text-xs" : "badge badge-outline text-xs";
+    }
+  }
   if (data.cam0 && c0Dev) {
-    c0Dev.textContent = `(${data.cam0.module} · ${data.cam0.video})`;
+    c0Dev.textContent = `(${data.cam0.module} · ${data.cam0.video}${v4SwapCameras ? " · SWAPPED" : ""})`;
+    c0Dev.className = v4SwapCameras ? "text-info font-semibold font-mono" : "opacity-60 font-mono";
   }
   if (data.cam1 && c1Dev) {
-    c1Dev.textContent = `(${data.cam1.module} · ${data.cam1.video})`;
+    c1Dev.textContent = `(${data.cam1.module} · ${data.cam1.video}${v4SwapCameras ? " · SWAPPED" : ""})`;
+    c1Dev.className = v4SwapCameras ? "text-info font-semibold font-mono" : "opacity-60 font-mono";
+  }
+}
+
+async function toggleSwapCameras() {
+  const btn = document.getElementById("v4-swap-cams-btn");
+  const line = document.getElementById("v4-cam-status-line");
+  const nextSwap = !v4SwapCameras;
+  if (btn) btn.disabled = true;
+  try {
+    const { data } = await fetchJson("/api/v2/cameras/swap", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ swap_cameras: nextSwap }),
+    });
+    if (!data || !data.ok) {
+      if (line) line.textContent = "Camera swap error: " + ((data && data.message) || "failed (unlock Operator Auth?)");
+      return;
+    }
+    v4SwapCameras = Boolean(data.data.swap_cameras);
+    await Promise.all([refreshCamStatus(), refreshV4SessionConfig(), refreshRaw12Status()]);
+    const cams = data.data.cameras || {};
+    for (const role of ["cam0", "cam1"]) {
+      const img = document.getElementById(`${role}-img`);
+      const metrics = document.getElementById(`${role}-metrics`);
+      const info = cams[role];
+      if (img) img.style.opacity = "0.35";
+      if (metrics && info) {
+        metrics.textContent = `${v4SwapCameras ? "SWAPPED" : "NORMAL"} → now ${info.module} (${info.video}) · capture Snapshot or Flash to refresh`;
+        metrics.className = "font-mono text-info font-semibold";
+      }
+    }
+    if (data.data.lm_running && line) {
+      line.textContent += " · Restart pitrac-lm to apply swapped cameras";
+    }
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
 function renderCamResult(role, info) {
   if (!info) return;
   const img = document.getElementById(`${role}-img`);
+  const devEl = document.getElementById(`${role}-dev`);
   const metrics = document.getElementById(`${role}-metrics`);
   const yoloEl = document.getElementById(`${role}-yolo`);
   if (info.image_url && img) {
+    img.style.opacity = "1";
     img.src = info.image_url;
   }
+  if (devEl && info.module && info.video) {
+    devEl.textContent = `(${info.module} · ${info.video}${v4SwapCameras ? " · SWAPPED" : ""})`;
+    devEl.className = v4SwapCameras ? "text-info font-semibold font-mono" : "opacity-60 font-mono";
+  }
   if (metrics) {
-    metrics.textContent = `mean ${Number(info.mean || 0).toFixed(1)} · max ${Number(info.max || 0).toFixed(0)} · sharp ${Number(info.sharpness || 0).toFixed(1)}`;
+    const busTag = typeof info.i2c_bus === "number" ? `bus ${info.i2c_bus} · ` : "";
+    metrics.textContent = `${busTag}mean ${Number(info.mean || 0).toFixed(1)} · max ${Number(info.max || 0).toFixed(0)} · sharp ${Number(info.sharpness || 0).toFixed(1)}`;
+    metrics.className = "font-mono opacity-80";
   }
   if (yoloEl) {
     const dets = info.detections || [];
@@ -371,31 +426,52 @@ async function capturePreviewSnapshot() {
     });
     if (!data || !data.ok) {
       document.getElementById("v4-cam-status-line").textContent = "Snapshot error: " + ((data && data.message) || "failed");
-      return;
+      return false;
     }
     renderCamResult("cam0", data.data.cam0);
     renderCamResult("cam1", data.data.cam1);
+    return true;
   } finally {
     v4CaptureInFlight = false;
     if (btn) btn.disabled = false;
   }
 }
 
-function toggleAutoRefresh() {
-  const btn = document.getElementById("v4-live-btn");
-  if (v4LiveTimer) {
-    clearInterval(v4LiveTimer);
-    v4LiveTimer = null;
-    btn.className = "btn btn-sm btn-outline gap-1";
-    btn.textContent = "Live Preview";
+let v4LiveActive = false;
+
+async function _runLivePreviewLoop() {
+  if (!v4LiveActive) return;
+  const ok = await capturePreviewSnapshot();
+  if (!v4LiveActive) return;
+  if (!ok) {
+    // Stop auto-polling on camera error instead of hammering a faulted driver.
+    toggleAutoRefresh();
     return;
   }
-  btn.className = "btn btn-sm btn-error gap-1";
-  btn.textContent = "Stop Preview";
-  capturePreviewSnapshot();
-  v4LiveTimer = setInterval(() => {
-    if (!v4CaptureInFlight) capturePreviewSnapshot();
-  }, 900);
+  // Wait 1800 ms AFTER capture finishes so mira220's 1000 ms runtime-PM
+  // autosuspend settles completely before reopening the stream (avoids -EREMOTEIO
+  // race inside rp1_cfe_downstream cfe_start_streaming).
+  v4LiveTimer = setTimeout(_runLivePreviewLoop, 1800);
+}
+
+function toggleAutoRefresh() {
+  const btn = document.getElementById("v4-live-btn");
+  if (v4LiveActive || v4LiveTimer) {
+    v4LiveActive = false;
+    if (v4LiveTimer) clearTimeout(v4LiveTimer);
+    v4LiveTimer = null;
+    if (btn) {
+      btn.className = "btn btn-sm btn-outline gap-1";
+      btn.textContent = "Live Preview";
+    }
+    return;
+  }
+  v4LiveActive = true;
+  if (btn) {
+    btn.className = "btn btn-sm btn-error gap-1";
+    btn.textContent = "Stop Preview";
+  }
+  _runLivePreviewLoop();
 }
 
 async function captureGuardedFlash() {
@@ -1186,8 +1262,370 @@ async function runOtaReconcile() {
   }
 }
 
+/* ===== Real-Time Focus Edge Meter Overlay (10–90% Slanted-Edge Width in px) ===== */
+
+const V4_FOCUS_STORAGE_KEY = "pitrac-v4-focus-rois-v1";
+const V4_FOCUS_DEFAULT_ROIS = {
+  cam0: {
+    near: { x: 1015, y: 695, w: 90, h: 120 },
+    far: { x: 725, y: 405, w: 55, h: 80 },
+  },
+  cam1: {
+    near: { x: 940, y: 1020, w: 80, h: 115 },
+    far: { x: 705, y: 490, w: 55, h: 75 },
+  },
+};
+
+let v4FocusRois = _loadFocusRois();
+let v4FocusBest = {
+  cam0: { near: Infinity, far: Infinity },
+  cam1: { near: Infinity, far: Infinity },
+};
+let v4FocusDrawMode = null; // null | "near" | "far"
+let v4FocusDrag = null; // { role, x0, y0, x1, y1 }
+let v4FocusScratchCanvas = null;
+
+function _cloneDefaultFocusRois() {
+  return JSON.parse(JSON.stringify(V4_FOCUS_DEFAULT_ROIS));
+}
+
+function _loadFocusRois() {
+  try {
+    if (typeof localStorage !== "undefined") {
+      const raw = localStorage.getItem(V4_FOCUS_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.cam0 && parsed.cam1 && parsed.cam0.near && parsed.cam0.far) {
+          return parsed;
+        }
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  return _cloneDefaultFocusRois();
+}
+
+function _saveFocusRois() {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(V4_FOCUS_STORAGE_KEY, JSON.stringify(v4FocusRois));
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function _isFocusOverlayEnabled() {
+  const el = typeof document !== "undefined" ? document.getElementById("v4-focus-toggle") : null;
+  return !el || el.checked;
+}
+
+function _medianNumeric(arr) {
+  if (!arr.length) return null;
+  const s = arr.slice().sort((a, b) => a - b);
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : 0.5 * (s[m - 1] + s[m]);
+}
+
+function _measureSlantedEdge1090(rgba, w, h) {
+  if (w < 12 || h < 12) return null;
+  const gray = new Float32Array(w * h);
+  for (let i = 0, j = 0; i < gray.length; i++, j += 4) {
+    gray[i] = rgba[j]; // Mira220 frames are grayscale (R=G=B)
+  }
+  // Auto-select vertical edge (horizontal gradient) vs horizontal edge (vertical gradient)
+  let gxSum = 0;
+  let gySum = 0;
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      gxSum += Math.abs(gray[row + x + 1] - gray[row + x - 1]);
+      gySum += Math.abs(gray[row + w + x] - gray[row - w + x]);
+    }
+  }
+  const isVerticalEdge = gxSum >= gySum;
+  const outerLen = isVerticalEdge ? h : w;
+  const innerLen = isVerticalEdge ? w : h;
+  const line = new Float32Array(innerLen);
+  const sorted = new Float32Array(innerLen);
+  const widths = [];
+  const contrasts = [];
+
+  for (let o = 0; o < outerLen; o++) {
+    for (let k = 0; k < innerLen; k++) {
+      const val = isVerticalEdge ? gray[o * w + k] : gray[k * w + o];
+      line[k] = val;
+      sorted[k] = val;
+    }
+    sorted.sort();
+    const lo = sorted[Math.floor(innerLen * 0.1)];
+    const hi = sorted[Math.min(innerLen - 1, Math.floor(innerLen * 0.9))];
+    const span = hi - lo;
+    if (span < 22) continue;
+
+    let bestIdx = 0;
+    let bestDiff = -1;
+    for (let k = 0; k < innerLen - 1; k++) {
+      const d = Math.abs(line[k + 1] - line[k]);
+      if (d > bestDiff) {
+        bestDiff = d;
+        bestIdx = k;
+      }
+    }
+    const s0 = Math.max(0, bestIdx - 12);
+    const s1 = Math.min(innerLen, bestIdx + 13);
+    const segLen = s1 - s0;
+    if (segLen < 5) continue;
+
+    const inv = 1.0 / span;
+    const flip = (line[s0] - lo) * inv > (line[s1 - 1] - lo) * inv;
+    const seg = new Float32Array(segLen);
+    let mid = 0;
+    let midDist = Infinity;
+    for (let k = 0; k < segLen; k++) {
+      let nv = (line[s0 + k] - lo) * inv;
+      if (flip) nv = 1.0 - nv;
+      seg[k] = nv;
+      const dist = Math.abs(nv - 0.5);
+      if (dist < midDist) {
+        midDist = dist;
+        mid = k;
+      }
+    }
+    let x10 = null;
+    for (let k = mid; k > 0; k--) {
+      if (seg[k - 1] <= 0.1 && seg[k] >= 0.1 && seg[k] > seg[k - 1]) {
+        x10 = (k - 1) + (0.1 - seg[k - 1]) / (seg[k] - seg[k - 1]);
+        break;
+      }
+    }
+    let x90 = null;
+    for (let k = mid; k < segLen - 1; k++) {
+      if (seg[k] <= 0.9 && seg[k + 1] >= 0.9 && seg[k + 1] > seg[k]) {
+        x90 = k + (0.9 - seg[k]) / (seg[k + 1] - seg[k]);
+        break;
+      }
+    }
+    if (x10 !== null && x90 !== null && x90 > x10 && x90 - x10 < 20) {
+      widths.push(x90 - x10);
+      contrasts.push(span);
+    }
+  }
+  if (widths.length < 5) return null;
+  return {
+    px: _medianNumeric(widths),
+    contrast: _medianNumeric(contrasts),
+    lines: widths.length,
+    axis: isVerticalEdge ? "V" : "H",
+  };
+}
+
+function setFocusDrawMode(mode) {
+  v4FocusDrawMode = v4FocusDrawMode === mode ? null : mode;
+  const btnNear = document.getElementById("v4-focus-draw-near");
+  const btnFar = document.getElementById("v4-focus-draw-far");
+  if (btnNear) btnNear.className = v4FocusDrawMode === "near" ? "btn btn-xs btn-warning" : "btn btn-xs btn-outline btn-warning";
+  if (btnFar) btnFar.className = v4FocusDrawMode === "far" ? "btn btn-xs btn-info" : "btn btn-xs btn-outline btn-info";
+  for (const role of ["cam0", "cam1"]) {
+    const cv = document.getElementById(`${role}-focus-canvas`);
+    if (!cv) continue;
+    cv.className = v4FocusDrawMode
+      ? "absolute inset-0 w-full h-full pointer-events-auto cursor-crosshair"
+      : "absolute inset-0 w-full h-full pointer-events-none";
+  }
+}
+
+function onFocusOverlayToggle() {
+  updateFocusOverlay("cam0");
+  updateFocusOverlay("cam1");
+}
+
+function resetFocusBest() {
+  v4FocusBest = {
+    cam0: { near: Infinity, far: Infinity },
+    cam1: { near: Infinity, far: Infinity },
+  };
+  updateFocusOverlay("cam0");
+  updateFocusOverlay("cam1");
+}
+
+function resetFocusBoxes() {
+  v4FocusRois = _cloneDefaultFocusRois();
+  _saveFocusRois();
+  resetFocusBest();
+}
+
+function updateFocusOverlay(role) {
+  if (typeof document === "undefined") return;
+  const cv = document.getElementById(`${role}-focus-canvas`);
+  const img = document.getElementById(`${role}-img`);
+  if (!cv || !img) return;
+  const ctx = cv.getContext("2d");
+  if (!ctx) return;
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  if (!_isFocusOverlayEnabled()) return;
+  if (!img.complete || img.naturalWidth < 100 || img.naturalHeight < 100) return;
+
+  const iw = img.naturalWidth;
+  const ih = img.naturalHeight;
+  if (cv.width !== iw || cv.height !== ih) {
+    cv.width = iw;
+    cv.height = ih;
+  }
+  if (!v4FocusScratchCanvas) {
+    v4FocusScratchCanvas = document.createElement("canvas");
+  }
+  if (v4FocusScratchCanvas.width !== iw || v4FocusScratchCanvas.height !== ih) {
+    v4FocusScratchCanvas.width = iw;
+    v4FocusScratchCanvas.height = ih;
+  }
+  const sctx = v4FocusScratchCanvas.getContext("2d", { willReadFrequently: true });
+  if (!sctx) return;
+  try {
+    sctx.drawImage(img, 0, 0, iw, ih);
+  } catch {
+    return;
+  }
+
+  const rois = v4FocusRois[role];
+  const res = {};
+  for (const key of ["near", "far"]) {
+    const r = rois[key];
+    const x = Math.max(0, Math.min(iw - 16, Math.round(r.x)));
+    const y = Math.max(0, Math.min(ih - 16, Math.round(r.y)));
+    const w = Math.max(16, Math.min(iw - x, Math.round(r.w)));
+    const h = Math.max(16, Math.min(ih - y, Math.round(r.h)));
+    try {
+      const idata = sctx.getImageData(x, y, w, h);
+      res[key] = _measureSlantedEdge1090(idata.data, w, h);
+    } catch {
+      res[key] = null;
+    }
+    if (res[key] && res[key].px < v4FocusBest[role][key]) {
+      v4FocusBest[role][key] = res[key].px;
+    }
+
+    const baseColor = key === "near" ? "#facc15" : "#22d3ee";
+    const sharp = res[key] && res[key].px <= 2.6;
+    const stroke = sharp ? "#4ade80" : baseColor;
+    ctx.strokeStyle = stroke;
+    ctx.lineWidth = 5;
+    ctx.strokeRect(x, y, w, h);
+
+    const tag = res[key]
+      ? `${key.toUpperCase()} ${res[key].px.toFixed(2)}px [${res[key].axis}]`
+      : `${key.toUpperCase()} (no edge)`;
+    ctx.font = "bold 28px monospace";
+    const tw = ctx.measureText(tag).width + 18;
+    const ty = y > 44 ? y - 40 : y + h + 6;
+    ctx.fillStyle = "rgba(0, 0, 0, 0.78)";
+    ctx.fillRect(x, ty, tw, 36);
+    ctx.fillStyle = stroke;
+    ctx.fillText(tag, x + 9, ty + 27);
+  }
+
+  // Draw live drag preview box if user is dragging on this canvas
+  if (v4FocusDrag && v4FocusDrag.role === role) {
+    const dx = Math.min(v4FocusDrag.x0, v4FocusDrag.x1);
+    const dy = Math.min(v4FocusDrag.y0, v4FocusDrag.y1);
+    const dw = Math.abs(v4FocusDrag.x1 - v4FocusDrag.x0);
+    const dh = Math.abs(v4FocusDrag.y1 - v4FocusDrag.y0);
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = 4;
+    ctx.setLineDash([12, 8]);
+    ctx.strokeRect(dx, dy, dw, dh);
+    ctx.setLineDash([]);
+  }
+
+  // Top HUD bar with big readable numbers & balance direction
+  const nPx = res.near ? res.near.px : null;
+  const fPx = res.far ? res.far.px : null;
+  const nBest = Number.isFinite(v4FocusBest[role].near) ? v4FocusBest[role].near.toFixed(2) : "—";
+  const fBest = Number.isFinite(v4FocusBest[role].far) ? v4FocusBest[role].far.toFixed(2) : "—";
+  const nStr = nPx !== null ? `${nPx.toFixed(2)}px (best ${nBest})` : "no edge";
+  const fStr = fPx !== null ? `${fPx.toFixed(2)}px (best ${fBest})` : "no edge";
+
+  let verdict = "Place NEAR & FAR boxes on edges";
+  let vColor = "#e5e7eb";
+  if (nPx !== null && fPx !== null) {
+    const diff = fPx - nPx;
+    if (Math.abs(diff) <= 0.35) {
+      if (nPx <= 2.6 && fPx <= 2.6) {
+        verdict = "SHARP & BALANCED";
+        vColor = "#4ade80";
+      } else {
+        verdict = "BALANCED";
+        vColor = "#86efac";
+      }
+    } else if (diff > 0.35) {
+      verdict = "-> FOCUS FARTHER";
+      vColor = "#fbbf24";
+    } else {
+      verdict = "<- FOCUS CLOSER";
+      vColor = "#fbbf24";
+    }
+  }
+
+  ctx.fillStyle = "rgba(0, 0, 0, 0.80)";
+  ctx.fillRect(0, 0, iw, 82);
+  ctx.font = "bold 32px monospace";
+  ctx.fillStyle = "#facc15";
+  ctx.fillText(`NEAR ${nStr}`, 18, 52);
+  ctx.fillStyle = "#22d3ee";
+  ctx.fillText(`FAR ${fStr}`, 590, 52);
+  ctx.fillStyle = vColor;
+  ctx.fillText(verdict, 1140, 52);
+}
+
+function _initFocusCanvasInteraction() {
+  if (typeof document === "undefined") return;
+  for (const role of ["cam0", "cam1"]) {
+    const cv = document.getElementById(`${role}-focus-canvas`);
+    if (!cv) continue;
+    const toImgCoords = (ev) => {
+      const rect = cv.getBoundingClientRect();
+      const x = Math.max(0, Math.min(cv.width, ((ev.clientX - rect.left) / rect.width) * cv.width));
+      const y = Math.max(0, Math.min(cv.height, ((ev.clientY - rect.top) / rect.height) * cv.height));
+      return { x, y };
+    };
+    cv.addEventListener("pointerdown", (ev) => {
+      if (!v4FocusDrawMode) return;
+      ev.preventDefault();
+      cv.setPointerCapture(ev.pointerId);
+      const pt = toImgCoords(ev);
+      v4FocusDrag = { role, x0: pt.x, y0: pt.y, x1: pt.x, y1: pt.y };
+      updateFocusOverlay(role);
+    });
+    cv.addEventListener("pointermove", (ev) => {
+      if (!v4FocusDrag || v4FocusDrag.role !== role) return;
+      const pt = toImgCoords(ev);
+      v4FocusDrag.x1 = pt.x;
+      v4FocusDrag.y1 = pt.y;
+      updateFocusOverlay(role);
+    });
+    cv.addEventListener("pointerup", () => {
+      if (!v4FocusDrag || v4FocusDrag.role !== role) return;
+      const x = Math.min(v4FocusDrag.x0, v4FocusDrag.x1);
+      const y = Math.min(v4FocusDrag.y0, v4FocusDrag.y1);
+      const w = Math.abs(v4FocusDrag.x1 - v4FocusDrag.x0);
+      const h = Math.abs(v4FocusDrag.y1 - v4FocusDrag.y0);
+      const mode = v4FocusDrawMode;
+      v4FocusDrag = null;
+      if (mode && w >= 20 && h >= 20) {
+        v4FocusRois[role][mode] = { x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) };
+        v4FocusBest[role][mode] = Infinity;
+        _saveFocusRois();
+      }
+      setFocusDrawMode(null);
+      updateFocusOverlay(role);
+    });
+  }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   updateExpLabel();
+  _initFocusCanvasInteraction();
   refreshBoardAll();
   setInterval(refreshBoardStatus, 4000);
 });

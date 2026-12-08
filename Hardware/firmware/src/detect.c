@@ -140,9 +140,11 @@ static inline void detect_rxstall_clear(void) {
 }
 
 bool detect_arm(bool on) {
-    // V130-F4: Owner-aware -- bench detect_arm() must NEVER steal or disarm
-    // PIO2 SM0 while the shot sequencer owns it.
+    // V130-F4 + Option B: Owner-aware -- bench detect_arm() must NEVER steal or
+    // disarm a shot-owned PIO2 SM0, nor arm concurrently while the shot
+    // sequencer owns the ADC/optical path.
     if (s_shot_mode) return false;
+    if (on && adc_engine_shot_owned()) return false;
     if (on && !power_rails_ready()) return false;
 
     if (on) {

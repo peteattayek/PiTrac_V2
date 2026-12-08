@@ -1011,7 +1011,11 @@ static void adc_fifo_setup(bool en, bool dreq, uint thresh, bool err, bool shift
 static uint adc_fifo_get_level(void) { return (mock_adc.fcs & ADC_FCS_LEVEL_BITS) >> ADC_FCS_LEVEL_LSB; }
 static bool set_rate(uint32_t hz, uint32_t *actual) { if (actual) *actual = hz; return true; }
 static void fifo_clear_sticky(void) { mock_adc.fcs &= ~(ADC_FCS_OVER_BITS | ADC_FCS_UNDER_BITS); }
+// Account for DMA progress during the Bin 4 immutable two-channel copy.
+static unsigned g_slow_copy_reads;
 static size_t ring_write_index(void) {
+    if (g_slow_copy_reads && shot_state() == SHOT_TRIGGERED && --g_slow_copy_reads == 0u)
+        sim_advance_us(512u); // third index read: closing bracket, 256 more raw words
     if (g_v161_hw_2us_ring && s_ring_on && (s_mode == ADC_MODE_IDLE || s_mode == ADC_MODE_ARMED) &&
         !s_idle_handoff_active && !s_ring_dma_unsafe) {
         if (g_now_us == g_v161_last_snap_us) {
@@ -1534,58 +1538,61 @@ static bool arm_and_prove_live_gate(uint16_t target_level) {
     return true;
 }
 
-// Fill the 4-ch ARMED ring with a clean Gaussian golf-ball optical bump on ch5
-// (matching shot_supply_test.c's exact cadence/window contract) and queue the
-// matching comparator event for `speed_mps`.
-static void inject_ball_pass(float speed_mps) {
-    // Fill entire 4-ch ring cleanly with baseline so no 0x8000 poison remains.
-    for (size_t i = 0u; i < ADC_RING_SAMPLES; i += 4u) {
-        s_ring[i + 0u] = g_v5_code; // ch1 (+5V_IN)
-        s_ring[i + 1u] = 100u;      // ch2 (TIA)
-        s_ring[i + 2u] = 100u;      // ch5 (DETECT)
-        s_ring[i + 3u] = 2048u;     // ch7 (MIC)
-    }
+// Stream a real-time Gaussian golf-ball optical bump on ch5 into the running
+// 4-ch ADC_MODE_ARMED ring through the REAL verbatim adc_armed_read_ch5_since()
+// cursor and REAL detect_adc_feed_batch() software Schmitt-trigger FSM!
+static uint64_t g_ball_center_us = 0u;
+static double   g_ball_sigma_us  = 100.0;
+static double   g_ball_amp       = 2000.0;
 
-    s_ring_wrapped      = true;
-    s_ring_cadence_bad  = false;
-    s_ring_total_samples = 0u;
-    g_ring_w            = 8192u;
-    s_ring_prev_w       = 8180u;
-    sync_dma_write_addr();
-    ring_cad_seed(g_now_us - 24u, g_now_us - 24u, 0u, 0u);
-    s_ring_last_poll_us = g_now_us - 24u;
-    g_ring_sim_us       = g_now_us;
+static uint16_t synth_ball_ch5(uint64_t t_us) {
+    const double dt = (double)((int64_t)t_us - (int64_t)g_ball_center_us);
+    const double d  = dt / g_ball_sigma_us;
+    double v = (double)g_idle_ch5_code + g_ball_amp * exp(-0.5 * d * d);
+    if (v > 4095.0) v = 4095.0;
+    if (v < 0.0)    v = 0.0;
+    return (uint16_t)llround(v);
+}
 
-    // 4-ch ARMED rate is 125 ksps/ch (8 us per sample).
-    // ch5[k] is k samples backwards from newest (at raw slot 8184 + 2).
+static void inject_ball_pass_ex(float speed_mps, double amp) {
     const double fwhm_us = ((double)g_path_mm / (double)speed_mps) * 1000.0;
-    const double fwhm_k  = fwhm_us / 8.0;
-    const double sigma   = fwhm_k / (2.0 * sqrt(2.0 * log(2.0)));
-    const double fall_k  = 300.0; // 2400 us before ch5[0]
-    const double center  = fall_k + 0.5 * fwhm_k;
+    const double sigma_us = fwhm_us / (2.0 * sqrt(2.0 * log(2.0)));
+    const double thr_lo   = (double)shot_cfg()->thr_low_delta;
+    const double ratio    = (amp > thr_lo) ? (amp / thr_lo) : 2.0;
+    const double half_tail_us = sigma_us * sqrt(2.0 * log(ratio));
+    const double pre_lead_us  = 240.0;
 
-    for (size_t k = 0u; k < 3200u; k++) {
-        double d = ((double)k - center) / sigma;
-        double v = 100.0 + 2000.0 * exp(-0.5 * d * d);
-        if (v > 4095.0) v = 4095.0;
-        size_t idx = (8184u + 2u + ADC_RING_SAMPLES - k * 4u) & (ADC_RING_SAMPLES - 1u);
-        s_ring[idx] = (uint16_t)llround(v);
+    uint16_t (*saved_fn)(uint64_t) = g_armed_ch5_fn;
+    g_ball_sigma_us  = sigma_us;
+    g_ball_amp       = amp;
+    g_ball_center_us = g_now_us + (uint64_t)ceil(half_tail_us + pre_lead_us);
+    g_armed_ch5_fn   = synth_ball_ch5;
+
+    // Stream samples in 200 us steps (25 ch5 samples/step) up to just past
+    // falling thr_low crossing (+16 us < quiet_us = 50 us), leaving the final
+    // confirming quiet samples in s_ring[] so the caller's next pitrac_service()
+    // call completes quiet_us and triggers SHOT_TRIGGERED cleanly.
+    const uint64_t t_fall_est = g_ball_center_us + (uint64_t)llround(half_tail_us);
+    const uint64_t t_stop     = t_fall_est + 16u;
+    while (g_now_us + 200u <= t_stop && shot_state() == SHOT_ARMED) {
+        sim_advance_us(200u);
+        pitrac_service();
     }
+    if (g_now_us < t_stop && shot_state() == SHOT_ARMED) {
+        sim_advance_us(t_stop - g_now_us);
+        pitrac_service();
+    }
+    g_armed_ch5_fn = saved_fn;
+    // Advance 96 us (12 quiet groups > quiet_us = 50 us + 2-group in-flight guard)
+    // WITHOUT calling pitrac_service() yet, so the caller's next pitrac_service()
+    // / shot_step() immediately drains the confirming quiet samples and fires!
+    if (shot_state() == SHOT_ARMED) {
+        sim_advance_us(96u);
+    }
+}
 
-    // At w=8192, ch5[0] is ~12 us behind g_now_us; fall_k is fall_k * 8 us before ch5[0].
-    const uint64_t fall_age_us = (uint64_t)llround(fall_k * 8.0) + 12u;
-    memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
-    g_det_ev_next.seq                 = 1u;
-    g_det_ev_next.cmp_transit_us      = (uint32_t)llround(fwhm_us);
-    g_det_ev_next.fragments           = 1u;
-    g_det_ev_next.t_first_fall_min_us = g_now_us - fall_age_us - 4u;
-    g_det_ev_next.t_first_fall_max_us = g_now_us - fall_age_us + 4u;
-    g_det_ev_next.t_last_fall_min_us  = g_now_us - fall_age_us - 4u;
-    g_det_ev_next.t_last_fall_max_us  = g_now_us - fall_age_us + 4u;
-    g_det_ev_next.fall_uncertainty_us = 8u;
-    g_det_ev_next.t_ref_us            = g_now_us;
-    g_det_ev_next.age_us              = (uint32_t)(fall_age_us - 4u);
-    g_det_ev_pending = true;
+static void inject_ball_pass(float speed_mps) {
+    inject_ball_pass_ex(speed_mps, 2000.0);
 }
 
 // Arm live shot through the F7/F8 non-blocking monitored SHOT_SETTLING phase
@@ -1695,7 +1702,7 @@ static bool wp5_live_short_burst_e2e(void) {
 
     CHECK(arm_live_and_settle());
     CHECK(shot_state() == SHOT_ARMED && shot_armed_live());
-    CHECK(beam_enabled() && detect_armed() && adc_engine_mode() == ADC_MODE_ARMED);
+    CHECK(beam_enabled() && !detect_armed() && adc_engine_mode() == ADC_MODE_ARMED);
     CHECK(gpio_get_out_level(PIN_SYSTEM_READY));
 
     // Real unchanged power_fsm.c sees ADC_5VIN_FRESH continuously while armed!
@@ -1804,7 +1811,9 @@ static bool run_long_burst_case(bool putter) {
     const float budget_before = si0.budget_used_mc;
 
     inject_ball_pass(putter ? 20.0f : 4.2f);
+    if (!putter) g_slow_copy_reads = 3u;
     pitrac_service();
+    CHECK(g_slow_copy_reads == 0u);
     CHECK(pump_ring_wait_to_cam_wait());
 
     strobe_info_t si1;
@@ -2334,7 +2343,7 @@ static bool wp5_f8_settling_phase_and_unwind(void) {
         pitrac_service();
     }
     CHECK(shot_state() == SHOT_ARMED && shot_armed_live());
-    CHECK(g_hpf_mode == HPF_HOLD && detect_armed() && gpio_get_out_level(PIN_SYSTEM_READY));
+    CHECK(g_hpf_mode == HPF_HOLD && !detect_armed() && gpio_get_out_level(PIN_SYSTEM_READY));
 
     // (b) Clean unwind on Pi drop mid-settle!
     CHECK(shot_arm(false) && shot_state() == SHOT_IDLE);
@@ -3303,7 +3312,7 @@ static bool wp5_v148_f7_monitored_baseline_settling(void) {
             pitrac_service();
         }
         CHECK(shot_state() == SHOT_ARMED && shot_armed_live());
-        CHECK(g_hpf_mode == HPF_HOLD && detect_armed() && gpio_get_out_level(PIN_SYSTEM_READY));
+        CHECK(g_hpf_mode == HPF_HOLD && !detect_armed() && gpio_get_out_level(PIN_SYSTEM_READY));
     }
 
     // (b) Never-settling oscillating ch5 baseline: NEVER enters SHOT_ARMED and
@@ -6918,19 +6927,76 @@ static bool wp5_v160_f2_supply_check_across_tail_launch_window(void) {
     CHECK(strobe_build_upstream(STROBE_UPSTREAM_PUTTER, STROBE_D8_PULSE0_US, &putter) == STROBE_BURST_OK);
     CHECK(putter.width_us[0] == 9u);
 
-    static const uint32_t bin4_dwells[]   = { 57000u, 59200u, 59250u, 59258u, 59262u, 59500u, 59700u, 60000u, 60200u };
-    static const uint32_t putter_dwells[] = { 57000u, 58000u, 58060u, 58064u, 58068u, 58300u, 58500u, 58800u, 59000u };
-
     for (int is_putter = 0; is_putter < 2; is_putter++) {
         const strobe_profile_t *prof = is_putter ? &putter : &bin4;
-        const uint32_t *dwells = is_putter ? putter_dwells : bin4_dwells;
-        const size_t n_dwells  = is_putter ? (sizeof(putter_dwells) / sizeof(putter_dwells[0]))
-                                           : (sizeof(bin4_dwells)   / sizeof(bin4_dwells[0]));
         strobe_watch_plan_t wp;
         CHECK(strobe_live_watch_plan(prof->t_rise_us, prof->width_us, prof->gap_us,
                                      prof->count, strobe_profile_duration_us(prof),
                                      STROBE_LIVE_WATCH_MAX_US, &wp));
         const uint32_t rise_us = wp.next_unwatched_rise_us;
+
+        // Measure exact elapsed delta from end-of-dwell to Phase B aperture midpoint
+        // and the exact millisecond-quantized power_fsm 100 ms poll schedule so
+        // dwell_center lands the real power_fsm supply poll DEAD CENTER inside the
+        // 30 us [rise - 3, rise + 27] Phase B launch aperture (zero magic numbers).
+        uint32_t dwell_center = 35000u;
+        {
+            reset_all(true);
+            CHECK(arm_and_prove_live_gate(93u));
+            shot_cfg_t cfg; shot_cfg_default(&cfg);
+            if (is_putter) {
+                cfg.pattern_mode = STROBE_PAT_CUSTOM;
+                cfg.custom       = putter;
+            } else {
+                cfg.pattern_mode = STROBE_PAT_LUT;
+            }
+            shot_set_cfg(&cfg);
+            CHECK(arm_live_and_settle());
+            const uint64_t t_armed = g_now_us;
+            // Advance 10 ms to observe a known power_fsm poll anchor, then measure
+            // exact (ap_mid0 - t_dwell_end) for this profile's Option B ball pass.
+            sim_advance_serviced_us(10000u);
+            const uint64_t t_dwell_end0 = g_now_us;
+            inject_ball_pass(is_putter ? 20.0f : 4.2f);
+            pitrac_service();
+            CHECK(pump_ring_wait_to_cam_wait());
+            uint64_t t_fire0 = 0u;
+            CHECK(trigger_cam_ready_and_open_gate(prof, WAVE_HEALTHY, &t_fire0));
+            const uint64_t ap_mid0 = t_fire0 + (uint64_t)(rise_us - 3u) +
+                                     (uint64_t)(STROBE_LIVE_TAIL_MAX_LATE_US / 2u);
+            const uint64_t delta_to_ap = ap_mid0 - t_dwell_end0;
+
+            // Now start fresh after arm_live_and_settle() and advance in 1 ms steps
+            // until the first power_fsm 100 ms supply poll fires, pinning `poll_ms`
+            // so the NEXT poll is guaranteed at `(poll_ms + 100) * 1000 us`.
+            reset_all(true);
+            CHECK(arm_and_prove_live_gate(93u));
+            shot_set_cfg(&cfg);
+            CHECK(arm_live_and_settle());
+            const uint64_t t_armed2 = g_now_us;
+            const uint32_t c0 = g_v162_v5in_calls;
+            while (g_v162_v5in_calls == c0 && (g_now_us - t_armed2) < 120000u) {
+                sim_advance_us(1000u);
+                pitrac_service();
+            }
+            CHECK(g_v162_v5in_calls > c0);
+            const uint64_t next_poll_us = ((g_v162_v5in_start_us / 1000u) + 100u) * 1000u;
+            // Land ap_mid == next_poll_us (or +100 ms if delta_to_ap > remaining).
+            uint64_t target_end = (next_poll_us > delta_to_ap) ? (next_poll_us - delta_to_ap) : next_poll_us;
+            if (target_end <= g_now_us) target_end += 100000u;
+            dwell_center = (uint32_t)(target_end - t_armed2);
+            (void)t_armed;
+        }
+        const uint32_t dwells[7] = {
+            (dwell_center > 2000u) ? (dwell_center - 2000u) : (dwell_center + 98000u),
+            (dwell_center > 20u)   ? (dwell_center - 20u)   : (dwell_center + 99980u),
+            (dwell_center > 8u)    ? (dwell_center - 8u)    : (dwell_center + 99992u),
+            dwell_center,
+            dwell_center + 8u,
+            dwell_center + 20u,
+            dwell_center + 2000u,
+        };
+        const size_t n_dwells = sizeof(dwells) / sizeof(dwells[0]);
         uint32_t aperture_overlap_count = 0u;
         uint32_t non_overlap_control_count = 0u;
 
@@ -8314,6 +8380,275 @@ static bool f1_near_edge_40us_transient_vetoes_staircase_and_phase_b(void) {
     return true;
 }
 
+// ===========================================================================
+// Option B (1.67): End-to-end LIVE detected shot via pure-C11 software Schmitt
+// trigger + incremental ch5 DMA cursor + clipped-flank 4:1 FWHM recovery +
+// blocked-beam stay-armed recovery + HPF_HOLD idle drift clean disarm!
+// ===========================================================================
+// Check the actual profile, not just its fallback flag. Protocol 5 still
+// carries the nominal measurement, plus SATURATED, FALLBACK and UNCERTAIN.
+static bool check_clipped_fallback(const shot_result_t *r) {
+    CHECK(r && (r->refined.quality & DQ_SATURATED) && r->refined.adc_sat_samples >= 2u);
+    CHECK(r->refined.speed_valid && r->refined.speed_mps > 0.0f && r->refined.adc_transit_ns > 0u);
+    CHECK(r->refined.adc_transit_lo_ns == 0u && r->refined.adc_transit_hi_ns == 0u);
+    CHECK(r->refined.speed_lo_mps == 0.0f && r->refined.speed_hi_mps == 0.0f);
+    CHECK(r->used_fallback && r->interval_rejected && r->lut_bin == STROBE_LUT_NO_BIN);
+    CHECK(r->first_delay_us == 0u && !r->late);
+    strobe_profile_t driver;
+    CHECK(strobe_build_upstream(STROBE_UPSTREAM_DRIVER, STROBE_D8_PULSE0_US, &driver) == STROBE_BURST_OK);
+    CHECK(r->profile.count == driver.count);
+    for (unsigned i = 0u; i < driver.count; i++) {
+        CHECK(r->profile.width_us[i] == driver.width_us[i] && r->profile.t_rise_us[i] == driver.t_rise_us[i]);
+    }
+    uint8_t rsp[LINK_MAX_PAYLOAD];
+    const size_t n = link_proto_handle(LINK_SHOT_REPORT, NULL, 0u, rsp, sizeof rsp);
+    CHECK(n == LINK_SHOT_HEADER_BYTES + driver.count * LINK_SHOT_PULSE_BYTES);
+    const uint8_t flags = LINK_SHOT_F_SPEED_VALID | LINK_SHOT_F_FALLBACK | LINK_SHOT_F_UNCERTAIN;
+    CHECK((rsp[9] & flags) == flags && le16(&rsp[14]) == r->refined.quality);
+    CHECK(rsp[36] == STROBE_LUT_NO_BIN && rsp[46] == driver.count);
+    const uint32_t speed_mm_s = le16(&rsp[32]) | ((uint32_t)le16(&rsp[34]) << 16);
+    CHECK(speed_mm_s == (uint32_t)((double)r->refined.speed_mps * 1000.0 + 0.5));
+    return true;
+}
+
+static bool option_b_live_clipped_ball_and_drift_and_blocked(void) {
+    // A clipped Gaussian still reports the 20.5 m/s nominal, but only the
+    // fixed D4/D8 driver profile may fire through the existing live gates.
+    reset_all(true);
+    CHECK(arm_and_prove_live_gate(93u));
+    CHECK(arm_live_and_settle());
+    CHECK(!detect_armed() && !g_detect_shot_mode); // PIO2 SM0 / U15 never armed!
+
+    inject_ball_pass_ex(20.5f, 20000.0);
+    pitrac_service();
+    CHECK(pump_ring_wait_to_cam_wait());
+    strobe_profile_t driver;
+    CHECK(strobe_build_upstream(STROBE_UPSTREAM_DRIVER, STROBE_D8_PULSE0_US, &driver) == STROBE_BURST_OK);
+    uint64_t t_fire = 0u;
+    CHECK(trigger_cam_ready_and_open_gate(&driver, WAVE_HEALTHY, &t_fire));
+    const uint32_t dur = strobe_profile_duration_us(&driver);
+    sim_advance_us(dur + 20u);
+    g_irq[0][0] = true;
+    pitrac_service();
+    sim_advance_us(STROBE_LIVE_POST_US + 50u);
+    pitrac_service();
+    cam_rx_push(CAM_WORD_END);
+    for (int i = 0; i < 8 && shot_state() != SHOT_IDLE; i++) {
+        sim_advance_us(20u);
+        pitrac_service();
+    }
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_FIRED);
+    CHECK(check_clipped_fallback(r));
+    CHECK(fabsf(r->refined.speed_mps - 20.5f) < 0.25f && r->pulses_fired == driver.count);
+    CHECK(r->strobe.live && r->strobe.live_fired && strobe_live_last()->meas.verdict == STROBE_VERDICT_OK);
+
+    // 2. Blocked beam (> 28 ms) while live SHOT_ARMED: discards pass, STAYS ARMED
+    //    (beam stays ON, live stays armed!), clears on quiet, then fires cleanly on
+    //    a subsequent real ball!
+    reset_all(true);
+    CHECK(arm_and_prove_live_gate(93u));
+    CHECK(arm_live_and_settle());
+    g_idle_ch5_code = 2500u; // hand/object blocks curtain for 30 ms (> 28 ms ceiling)
+    for (int i = 0; i < 150; i++) {
+        sim_advance_us(200u);
+        pitrac_service();
+    }
+    CHECK(shot_state() == SHOT_ARMED && shot_armed_live() && beam_enabled() && strobe_live_armed());
+    // Clear blocked object back to baseline 100 for 200 us -> recovers to IDLE ready for real ball!
+    g_idle_ch5_code = 100u;
+    sim_advance_us(200u);
+    pitrac_service();
+    CHECK(shot_state() == SHOT_ARMED && shot_last_ref() == NULL);
+    // Real 42 m/s ball right after recovery triggers cleanly!
+    inject_ball_pass_ex(42.0f, 2000.0);
+    pitrac_service();
+    CHECK(pump_ring_wait_to_cam_wait());
+    CHECK(shot_state() == SHOT_CAM_WAIT);
+
+    // 3. Excessive HPF_HOLD baseline drift while live SHOT_ARMED:
+    //    idle floor drifts from 100 to 175 (+75 >= 3/4 * 90 = +67, still < thr_high 280)
+    //    for > 52 ms -> cleanly disarms to SHOT_IDLE (beam OFF, ADC IDLE, HPF TRACK, READY 0)!
+    reset_all(true);
+    CHECK(arm_and_prove_live_gate(93u));
+    CHECK(arm_live_and_settle());
+    CHECK(shot_state() == SHOT_ARMED && beam_enabled());
+    g_idle_ch5_code = 175u;
+    for (int i = 0; i < 400 && shot_state() == SHOT_ARMED; i++) {
+        sim_advance_us(200u);
+        pitrac_service();
+    }
+    CHECK(shot_state() == SHOT_IDLE && !shot_armed_live());
+    CHECK(!beam_enabled() && detect_hpf_mode() == HPF_TRACK && adc_engine_mode() == ADC_MODE_IDLE);
+    CHECK(!gpio_get_out_level(PIN_SYSTEM_READY));
+    return true;
+}
+
+// ===========================================================================
+// Board 5 seq 24: identical time coordinates, varying gain and pedestal. Only
+// an unclipped pass is eligible for the speed-dependent LUT and deadline.
+// ===========================================================================
+static const uint16_t k_v167_f1_seq24[254] = {
+    9u, 9u, 9u, 9u, 9u, 9u, 10u, 10u, 9u, 9u, 9u, 9u, 9u, 9u, 10u, 9u,
+    9u, 9u, 9u, 10u, 9u, 9u, 10u, 9u, 10u, 9u, 9u, 9u, 9u, 9u, 10u, 9u,
+    9u, 9u, 9u, 9u, 9u, 9u, 10u, 9u, 10u, 9u, 9u, 10u, 9u, 9u, 10u, 9u,
+    9u, 9u, 9u, 9u, 9u, 9u, 10u, 9u, 9u, 9u, 9u, 9u, 9u, 9u, 10u, 9u,
+    9u, 9u, 10u, 10u, 10u, 10u, 10u, 10u, 12u, 11u, 12u, 14u, 14u, 14u, 17u, 16u,
+    18u, 19u, 20u, 22u, 25u, 26u, 29u, 32u, 33u, 35u, 40u, 44u, 46u, 54u, 59u, 67u,
+    77u, 85u, 96u, 113u, 127u, 140u, 162u, 179u, 200u, 227u, 251u, 276u, 306u, 335u, 368u, 406u,
+    439u, 475u, 516u, 553u, 598u, 645u, 690u, 738u, 790u, 840u, 895u, 950u, 1006u, 1064u, 1127u, 1184u,
+    1244u, 1309u, 1372u, 1433u, 1500u, 1562u, 1627u, 1694u, 1754u, 1815u, 1881u, 1944u, 2005u, 2069u, 2128u, 2189u,
+    2248u, 2304u, 2358u, 2418u, 2468u, 2515u, 2568u, 2615u, 2656u, 2701u, 2740u, 2776u, 2812u, 2843u, 2872u, 2896u,
+    2913u, 2932u, 2948u, 2958u, 2962u, 2969u, 2969u, 2963u, 2956u, 2945u, 2927u, 2910u, 2888u, 2862u, 2834u, 2800u,
+    2766u, 2731u, 2690u, 2648u, 2606u, 2559u, 2510u, 2460u, 2404u, 2350u, 2295u, 2239u, 2179u, 2122u, 2058u, 1997u,
+    1938u, 1875u, 1811u, 1751u, 1686u, 1621u, 1561u, 1495u, 1431u, 1374u, 1311u, 1251u, 1195u, 1135u, 1079u, 1025u,
+    970u, 914u, 868u, 817u, 767u, 722u, 676u, 631u, 589u, 547u, 508u, 470u, 435u, 400u, 369u, 339u,
+    309u, 281u, 255u, 230u, 211u, 189u, 167u, 152u, 132u, 115u, 103u, 91u, 78u, 68u, 61u, 50u,
+    45u, 36u, 31u, 28u, 22u, 18u, 16u, 13u, 10u, 9u, 10u, 9u, 9u, 9u,
+};
+static uint64_t g_v167_f1_t0_us;
+static double   g_v167_f1_gain;
+
+static uint16_t synth_v167_f1_seq24_ch5(uint64_t t_us) {
+    if (t_us < g_v167_f1_t0_us) return g_idle_ch5_code;
+    const uint64_t dt_us = t_us - g_v167_f1_t0_us;
+    const size_t   idx   = (size_t)(dt_us / 64u);
+    if (idx + 1u >= 254u) return g_idle_ch5_code;
+    const double frac = (double)(dt_us % 64u) / 64.0;
+    const double raw  = (double)k_v167_f1_seq24[idx] * (1.0 - frac)
+                      + (double)k_v167_f1_seq24[idx + 1u] * frac;
+    double scaled = (double)g_idle_ch5_code + g_v167_f1_gain * (raw - 9.0);
+    if (scaled < 0.0) scaled = 0.0;
+    if (scaled > 4095.0) scaled = 4095.0;
+    return (uint16_t)llround(scaled);
+}
+
+// Exercise the real cursor, trigger, immutable snapshot and planner. A mock
+// camera timeout completes the record without opening the strobe gate.
+static bool record_replay(uint16_t (*source)(uint64_t)) {
+    uint16_t (*saved)(uint64_t) = g_armed_ch5_fn;
+    g_armed_ch5_fn = source;
+    for (int step = 0; step < 200 && shot_state() == SHOT_ARMED; step++) {
+        sim_advance_us(200u);
+        pitrac_service();
+    }
+    g_armed_ch5_fn = saved;
+    CHECK(pump_ring_wait_to_cam_wait());
+    cam_rx_push(CAM_WORD_TIMEOUT);
+    for (int step = 0; step < 8 && shot_state() != SHOT_IDLE; step++) {
+        sim_advance_us(20u);
+        pitrac_service();
+    }
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r && r->end == SHOT_END_CAM_TIMEOUT && r->gate == STROBE_GATE_CLOSED && r->pulses_fired == 0u);
+    return true;
+}
+
+// Independent, native 64-us trace crossings for the nominal 4:1 oracle.
+static double seq24_width_us(double level) {
+    double rise = -1.0, fall = -1.0;
+    for (size_t i = 0u; i + 1u < 254u; i++) {
+        const double a = k_v167_f1_seq24[i], b = k_v167_f1_seq24[i + 1u];
+        if (a < level && level <= b && rise < 0.0) rise = (double)i + (level - a)/(b - a);
+        if (a >= level && level > b) fall = (double)i + (level - a)/(b - a);
+    }
+    return (rise >= 0.0 && fall > rise) ? 64.0 * (fall - rise) : 0.0;
+}
+
+static bool option_b_f1_seq24_gain_invariance_sequencer(void) {
+    const double gains[] = {0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 8.0, 11.0, 12.0};
+    const uint16_t bases[] = {9u, 1700u};
+    const double true_width_us = seq24_width_us(9.0 + (2969.0 - 9.0)/2.0);
+    CHECK(fabs(true_width_us - 4304.507) < 0.001);
+    for (size_t bi = 0; bi < 2u; bi++) {
+        for (size_t gi = 0; gi < sizeof(gains)/sizeof(gains[0]); gi++) {
+            reset_all(true);
+            g_idle_ch5_code = bases[bi];
+            g_path_mm = bi == 0u ? 41.0f : 38.3f;
+            CHECK(arm_and_prove_live_gate(93u));
+            CHECK(arm_live_and_settle());
+            sim_advance_serviced_us(12000u);
+            g_v167_f1_t0_us = g_now_us;
+            g_v167_f1_gain = gains[gi];
+            CHECK(record_replay(synth_v167_f1_seq24_ch5));
+            const shot_result_t *r = shot_last_ref();
+            const double true_speed = (double)g_path_mm * 1000.0 / true_width_us;
+            if ((double)bases[bi] + gains[gi] * (2969.0 - 9.0) < DETECT_SAT_CODE) {
+                CHECK(!(r->refined.quality & DQ_SATURATED) && r->refined.speed_valid);
+                CHECK(r->refined.speed_lo_mps <= true_speed && true_speed <= r->refined.speed_hi_mps);
+                CHECK(r->refined.adc_transit_lo_ns <= true_width_us*1000.0 &&
+                      r->refined.adc_transit_hi_ns >= true_width_us*1000.0);
+                CHECK(!r->used_fallback && !r->interval_rejected && r->lut_bin == (bi == 0u ? 9u : 8u));
+                CHECK(r->profile.count == (bi == 0u ? 4u : 5u));
+            } else {
+                CHECK(check_clipped_fallback(r));
+                // The diagnostic follows visible flank levels, not the hidden
+                // FWHM. It must remain available, including the former bin-11 case.
+                const double l1 = bi == 0u ? 800.0 : 400.0;
+                const double w1 = seq24_width_us(9.0 + l1 / gains[gi]);
+                const double w2 = seq24_width_us(9.0 + 4.0*l1 / gains[gi]);
+                CHECK(w1 > w2 && w2 > 0.0);
+                const double nominal_us = sqrt((w1*w1 - w2*w2)/2.0);
+                CHECK(fabs(r->refined.adc_transit_ns/1000.0 - nominal_us) < 16.0);
+                CHECK(fabs(r->refined.speed_mps - g_path_mm*1000.0/nominal_us) < 0.07);
+            }
+        }
+    }
+    return true;
+}
+
+// Both optical profiles quantize identically at every ADC conversion. Only
+// the unobservable core differs; its half-height width is not the Gaussian's.
+static bool g_twin_extra_core;
+static uint64_t g_twin_center_us;
+static uint16_t twin_code(uint64_t t_us, bool extra_core) {
+    const double sigma = (40000.0 / 20.5) / sqrt(8.0 * log(2.0));
+    const double x = ((double)t_us - (double)g_twin_center_us) / sigma;
+    double h = 20000.0 * exp(-0.5*x*x);
+    if (extra_core && fabs(x) < 1.0) {
+        const double u = 1.0 - x*x;
+        h += 4000.0*u*u*u;  // added only where the broad component already exceeds the rail
+    }
+    return (uint16_t)llround(fmin(4095.0, 100.0 + h));
+}
+static uint16_t synth_twin_ch5(uint64_t t_us) { return twin_code(t_us, g_twin_extra_core); }
+
+static bool option_b_identical_clipped_peaks_fallback(void) {
+    const double hidden_speed = 20.5 * sqrt(log(2.0)/log(20000.0/12000.0));
+    CHECK(hidden_speed > 23.8 && hidden_speed < 24.0);
+    // First replay the two indistinguishable profiles in LUT mode. Then check
+    // that no other requested pattern (even an explicit custom one) can
+    // consume the estimate or override the fixed fallback.
+    const strobe_pattern_mode_t modes[] = {STROBE_PAT_LUT, STROBE_PAT_LUT, STROBE_PAT_SHORT,
+                                           STROBE_PAT_MIXED, STROBE_PAT_UPSTREAM, STROBE_PAT_CUSTOM};
+    uint32_t first_width = 0u;
+    for (size_t i = 0u; i < sizeof(modes)/sizeof(modes[0]); i++) {
+        reset_all(true);
+        g_path_mm = 40.0f;
+        g_idle_ch5_code = 100u;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg;
+        shot_cfg_default(&cfg);
+        cfg.pattern_mode = modes[i];
+        if (modes[i] == STROBE_PAT_CUSTOM)
+            CHECK(strobe_build_upstream(STROBE_UPSTREAM_PUTTER, STROBE_D8_PULSE0_US, &cfg.custom) == STROBE_BURST_OK);
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+        g_twin_extra_core = i != 0u;
+        g_twin_center_us = g_now_us + 5000u;
+        for (unsigned dt = 0u; dt <= 10000u; dt += 8u)
+            CHECK(twin_code(g_now_us + dt, false) == twin_code(g_now_us + dt, true));
+        CHECK(record_replay(synth_twin_ch5));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(check_clipped_fallback(r));
+        CHECK(fabsf(r->refined.speed_mps - 20.5f) < 0.25f);
+        CHECK(r->pattern_mode == modes[i]);
+        if (i == 0u) first_width = r->refined.adc_transit_ns;
+        else CHECK(first_width == r->refined.adc_transit_ns);
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -8394,6 +8729,9 @@ int main(int argc, char **argv) {
         TEST(w1_5_manual_run_live_budget_extended_to_burst_end),
         TEST(w1_6_and_w1_15_honest_readback_lost_and_partial_tail_marks),
         TEST(f1_near_edge_40us_transient_vetoes_staircase_and_phase_b),
+        TEST(option_b_live_clipped_ball_and_drift_and_blocked),
+        TEST(option_b_f1_seq24_gain_invariance_sequencer),
+        TEST(option_b_identical_clipped_peaks_fallback),
 #undef TEST
     };
     if (argc == 2) {

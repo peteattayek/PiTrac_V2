@@ -61,6 +61,7 @@ static bool          m_abort_pending;
 
 // Controllable PIO2 SM0 + clock + observation-order recorder.
 static bool     m_rails = true;
+static bool     m_shot_adc_owned = false;
 static bool     m_sm_enabled;
 static bool     m_rxstall;
 static uint32_t m_sm_pc = 25u;
@@ -102,6 +103,7 @@ static void reset_fixture(void) {
     s_frag_last_end_us = 0u;
     memset(&s_building, 0, sizeof s_building);
     m_rails = true;
+    m_shot_adc_owned = false;
     m_sm_enabled = false;
     m_rxstall = false;
     m_sm_pc = 25u; // offset 24 + 1 (`wait 1 pin 0`)
@@ -129,6 +131,7 @@ static void reset_fixture(void) {
 }
 
 static bool power_rails_ready(void) { return m_rails; }
+bool adc_engine_shot_owned(void) { return m_shot_adc_owned; }
 void adc_ring_poll_wrap(void) { m_wrap_polls++; }
 static void close_pass(void) { m_close_passes++; s_frag_open = false; }
 static void gpio_put(uint pin, bool val) {
@@ -329,6 +332,14 @@ static bool v130_f4_owner_aware_disarm_and_observational_status(void) {
     CHECK(detect_arm(true) && s_armed && m_sm_enabled && !detect_shot_mode_active());
     CHECK(detect_arm_shot(false, &fsm));
     CHECK(s_armed && m_sm_enabled && !detect_shot_mode_active());
+    CHECK(detect_arm(false) && !s_armed && !m_sm_enabled);
+
+    // (d) Option B: while shot sequencer owns ADC (without owning PIO2 SM0),
+    //     bench detect_arm(true) MUST refuse; once released, it succeeds again!
+    m_shot_adc_owned = true;
+    CHECK(!detect_arm(true) && !s_armed && !m_sm_enabled);
+    m_shot_adc_owned = false;
+    CHECK(detect_arm(true) && s_armed && m_sm_enabled);
     CHECK(detect_arm(false) && !s_armed && !m_sm_enabled);
     return true;
 }

@@ -78,6 +78,7 @@ from v2_calibration_importer import (
     CalibrationValidationError,
     import_v2_intrinsics_through_config,
     import_v2_stereo_through_config,
+    invalidate_all_v2_calibrations,
     is_v2_stereo_bound_to_active_mono,
 )
 from v2_camera_manager import V2CameraManager
@@ -331,7 +332,12 @@ class PiTracServer:
 
         self.v2_board_manager = V2BoardManager() if self.hardware_profile.is_board_v4 else None
         self.v2_camera_manager = (
-            V2CameraManager(images_dir=str(IMAGES_DIR)) if self.hardware_profile.is_board_v4 else None
+            V2CameraManager(
+                images_dir=str(IMAGES_DIR),
+                swap_cameras_fn=lambda: bool(self.config_manager.get_config("gs_config.board_v4.session.swap_cameras")),
+            )
+            if self.hardware_profile.is_board_v4
+            else None
         )
         self.templates.env.globals["is_board_v4"] = self.hardware_profile.is_board_v4
         self.pitrac_manager = PiTracProcessManager(
@@ -965,6 +971,7 @@ class PiTracServer:
                     "sheet_x_boundary_px": float(raw_sess.get("sheet_x_boundary_px", 0.0)),
                     "tee_side_is_left": bool(raw_sess.get("tee_side_is_left", True)),
                     "preview_exposure_us": int(raw_sess.get("preview_exposure_us", 25000)),
+                    "swap_cameras": bool(raw_sess.get("swap_cameras", False)),
                     "lm_running": bool(lm_status.get("is_running", False)),
                     "calibration": {
                         "cam0_validated": isinstance(c0, dict) and c0.get("status") == "validated",
@@ -996,6 +1003,16 @@ class PiTracServer:
             except (TypeError, ValueError) as exc:
                 return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_VALUE", "message": str(exc)})
             tee_left = bool(body.get("tee_side_is_left", True))
+            old_swap = bool(self.config_manager.get_config("gs_config.board_v4.session.swap_cameras") or False)
+            if "swap_cameras" in body:
+                if not isinstance(body["swap_cameras"], bool):
+                    return JSONResponse(
+                        status_code=400,
+                        content={"ok": False, "error": "INVALID_VALUE", "message": "swap_cameras must be a boolean"},
+                    )
+                swap_cameras = body["swap_cameras"]
+            else:
+                swap_cameras = old_swap
 
             updates = {
                 "gs_config.board_v4.session.mode": mode,
@@ -1004,11 +1021,23 @@ class PiTracServer:
                 "gs_config.board_v4.session.sheet_x_boundary_px": sheet_x,
                 "gs_config.board_v4.session.tee_side_is_left": tee_left,
                 "gs_config.board_v4.session.preview_exposure_us": preview_exp,
+                "gs_config.board_v4.session.swap_cameras": swap_cameras,
             }
             for k, v in updates.items():
                 ok_set, msg_set, _ = self.config_manager.set_config(k, v)
                 if not ok_set:
                     return JSONResponse(status_code=400, content={"ok": False, "error": "CONFIG_ERROR", "message": msg_set})
+
+            calibration_invalidated = False
+            raw12_reset = False
+            if swap_cameras != old_swap:
+                calibration_invalidated = invalidate_all_v2_calibrations(
+                    self.config_manager,
+                    f"CAM0/CAM1 role swap changed ({old_swap} -> {swap_cameras})",
+                )
+                if self.v2_camera_manager is not None:
+                    await asyncio.to_thread(self.v2_camera_manager.reset_charuco_session)
+                    raw12_reset = True
 
             restart_result = None
             if bool(body.get("restart_lm", False)):
@@ -1026,6 +1055,9 @@ class PiTracServer:
                     "sheet_x_boundary_px": sheet_x,
                     "tee_side_is_left": tee_left,
                     "preview_exposure_us": preview_exp,
+                    "swap_cameras": swap_cameras,
+                    "calibration_invalidated": calibration_invalidated,
+                    "raw12_reset": raw12_reset,
                     "restart_result": restart_result,
                 },
             }
@@ -1035,6 +1067,44 @@ class PiTracServer:
             if self.v2_camera_manager is None:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
             return await asyncio.to_thread(self.v2_camera_manager.get_status)
+
+        @self.app.post("/api/v2/cameras/swap")
+        async def v2_cameras_swap(request: Request):
+            if self.v2_camera_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict) or not isinstance(body.get("swap_cameras"), bool):
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "INVALID_VALUE", "message": "swap_cameras must be a literal boolean"},
+                )
+            new_swap = body["swap_cameras"]
+            old_swap = bool(self.config_manager.get_config("gs_config.board_v4.session.swap_cameras") or False)
+            ok_set, msg_set, _ = self.config_manager.set_config("gs_config.board_v4.session.swap_cameras", new_swap)
+            if not ok_set:
+                return JSONResponse(status_code=400, content={"ok": False, "error": "CONFIG_ERROR", "message": msg_set})
+            calibration_invalidated = False
+            raw12_reset = False
+            if new_swap != old_swap:
+                calibration_invalidated = invalidate_all_v2_calibrations(
+                    self.config_manager,
+                    f"CAM0/CAM1 role swap changed ({old_swap} -> {new_swap})",
+                )
+                await asyncio.to_thread(self.v2_camera_manager.reset_charuco_session)
+                raw12_reset = True
+            cam_status = await asyncio.to_thread(self.v2_camera_manager.get_status)
+            lm_status = await asyncio.to_thread(self.pitrac_manager.get_status)
+            return {
+                "ok": True,
+                "data": {
+                    "swap_cameras": new_swap,
+                    "changed": new_swap != old_swap,
+                    "calibration_invalidated": calibration_invalidated,
+                    "raw12_reset": raw12_reset,
+                    "lm_running": bool(lm_status.get("is_running", False)),
+                    "cameras": cam_status,
+                },
+            }
 
         @self.app.post("/api/v2/cameras/snapshot")
         async def v2_cameras_snapshot(request: Request):

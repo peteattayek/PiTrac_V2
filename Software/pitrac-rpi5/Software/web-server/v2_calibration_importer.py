@@ -328,6 +328,29 @@ def invalidate_v2_intrinsics_on_change(
     return False
 
 
+@_locked_calibration_update
+def invalidate_all_v2_calibrations(config_manager: Any, reason: str) -> bool:
+    """Atomically invalidate any active validated CAM0, CAM1, and stereo calibrations."""
+    now_iso = datetime.now(timezone.utc).isoformat()
+    updates: Dict[str, Any] = {}
+    for key in (
+        "gs_config.board_v4.calibration.cam0.intrinsics",
+        "gs_config.board_v4.calibration.cam1.intrinsics",
+        "gs_config.board_v4.calibration.stereo",
+    ):
+        cur = config_manager.get_config(key)
+        if isinstance(cur, dict) and cur.get("status") == "validated":
+            inv = dict(cur)
+            inv["status"] = "invalidated"
+            inv["invalidated_at"] = now_iso
+            inv["invalidation_reason"] = reason
+            updates[key] = inv
+    if not updates:
+        return False
+    _save_calibration_updates_atomic(config_manager, updates)
+    return True
+
+
 def _validate_mat3_rotation(mat: Any, name: str) -> list:
     if not (isinstance(mat, list) and len(mat) == 3 and all(isinstance(r, list) and len(r) == 3 for r in mat)):
         raise CalibrationValidationError(f"{name} must be a 3x3 list")

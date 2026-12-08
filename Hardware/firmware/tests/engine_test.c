@@ -238,6 +238,18 @@ static bool       g_shot_adc_owned;
 static bool       g_bench_capture;
 static bool       g_det_ev_pending;
 static detect_shot_event_t g_det_ev_next;
+static uint16_t   g_idle_base_mean = 100u;
+static uint16_t   g_idle_base_p2p  = 0u;
+static bool       g_idle_base_fail = false;
+static bool       g_custom_ch5_stream = false;
+static uint16_t   g_custom_ch5_val = 100u;
+static size_t     g_custom_ch5_rem = 0u;
+static uint64_t   g_custom_ch5_group = 0u;
+static size_t     g_synth_off = 0u;
+static size_t     g_synth_len = 0u;
+static uint64_t   g_synth_t0_min = 0u;
+static uint64_t   g_synth_t0_max = 0u;
+static uint16_t   g_synth_buf[1024];
 static bool       g_snap_provide_bump;
 static bool       g_snap_provide_decoy;
 static bool       g_snap_fail;
@@ -253,7 +265,7 @@ float    beam_duty(void)    { return g_beam_on ? 0.05f : 0.0f; }
 bool     beam_enable(bool on) { g_beam_on = on; if (!on) a9_rec('B'); return true; }
 bool    detect_armed(void) { return g_detect_armed; }
 bool    detect_arm(bool on) {
-    if (g_detect_shot_mode) return false;
+    if (g_detect_shot_mode || (on && g_shot_adc_owned)) return false;
     g_detect_armed = on;
     return true;
 }
@@ -335,6 +347,107 @@ bool    adc_armed_snapshot(size_t need, uint16_t *ch5, uint16_t *ch7,
     }
     return true;
 }
+bool    adc_idle_ch5_baseline(uint16_t *scratch, size_t n,
+                              uint16_t *mean_out, uint16_t *p2p_out) {
+    (void)scratch; (void)n;
+    if (g_idle_base_fail || g_adc_mode != ADC_MODE_IDLE) return false;
+    if (mean_out) *mean_out = g_idle_base_mean;
+    if (p2p_out)  *p2p_out  = g_idle_base_p2p;
+    return true;
+}
+bool    adc_armed_cursor_sync(adc_armed_cursor_t *cur) {
+    if (!cur || g_adc_mode != ADC_MODE_ARMED || !g_adc_ring_running) return false;
+    memset(cur, 0, sizeof *cur);
+    cur->gen          = 1u;
+    cur->next_group   = 0u;
+    cur->last_read_us = g_now_us;
+    cur->synced       = true;
+    g_synth_off       = 0u;
+    g_synth_len       = 0u;
+    g_custom_ch5_group = 0u;
+    return true;
+}
+bool    adc_armed_read_ch5_since(adc_armed_cursor_t *cur, uint16_t *dst,
+                                 size_t max_samples, adc_armed_ch5_batch_t *batch) {
+    if (!batch) return false;
+    memset(batch, 0, sizeof *batch);
+    if (!cur || !dst || max_samples == 0u || !cur->synced) {
+        batch->hw_err = true;
+        return false;
+    }
+    batch->rate_hz     = 125000u;
+    batch->t_before_us = g_now_us;
+    batch->t_after_us  = g_now_us;
+
+    if (g_custom_ch5_stream) {
+        if (g_custom_ch5_rem == 0u) return true;
+        size_t n = (g_custom_ch5_rem > max_samples) ? max_samples : g_custom_ch5_rem;
+        for (size_t i = 0u; i < n; i++) dst[i] = g_custom_ch5_val;
+        batch->count          = n;
+        batch->first_group    = cur->next_group;
+        batch->t_first_min_us = g_now_us;
+        batch->t_first_max_us = g_now_us;
+        batch->more_pending   = (g_custom_ch5_rem > n);
+        cur->next_group      += (uint64_t)n;
+        g_custom_ch5_rem     -= n;
+        g_now_us             += (uint64_t)n * 8u;
+        return true;
+    }
+
+    if (g_det_ev_pending && g_synth_len == 0u) {
+        // Synthesize an exact chronological 125 ksps ch5 pulse matching g_det_ev_next
+        // so real detect_adc_feed_batch() inside shot.c emits the requested event!
+        const shot_cfg_t *sc = shot_cfg();
+        const uint16_t base = g_idle_base_mean;
+        const uint16_t thr_lo = (uint16_t)(base + sc->thr_low_delta);
+        const uint16_t thr_hi = (uint16_t)(base + sc->thr_high_delta);
+        const uint16_t delta  = (thr_lo >= 100u) ? 100u : (uint16_t)(thr_lo > 0u ? thr_lo : 1u);
+        size_t n_high = (size_t)((g_det_ev_next.cmp_transit_us + 4u) / 8u);
+        if (n_high < 1u) n_high = 1u;
+        const size_t q_n = (size_t)((sc->quiet_us + 7u) / 8u) + 1u;
+        if (n_high + q_n + 4u > sizeof(g_synth_buf) / sizeof(g_synth_buf[0])) {
+            n_high = (sizeof(g_synth_buf) / sizeof(g_synth_buf[0])) - q_n - 4u;
+        }
+        g_synth_buf[0] = base;
+        g_synth_buf[1] = (uint16_t)(base + 2u * sc->thr_high_delta);
+        for (size_t i = 2u; i < n_high; i++) g_synth_buf[i] = 2100u;
+        if (g_det_ev_next.fragments > 1u && n_high >= 6u) {
+            g_synth_buf[n_high / 2u]      = (uint16_t)(thr_lo - delta);
+            g_synth_buf[n_high / 2u + 1u] = (uint16_t)(thr_hi + 100u);
+        }
+        if (n_high >= 2u) g_synth_buf[n_high] = (uint16_t)(thr_lo + delta);
+        g_synth_buf[n_high + 1u] = (uint16_t)(thr_lo - delta);
+        for (size_t i = 0u; i < q_n; i++) g_synth_buf[n_high + 2u + i] = base;
+        g_synth_len = n_high + 2u + q_n;
+        g_synth_off = 0u;
+        const uint64_t want_min = g_det_ev_next.t_last_fall_min_us;
+        const uint64_t want_max = g_det_ev_next.t_last_fall_max_us;
+        const uint64_t span_us  = (uint64_t)n_high * 8u;
+        g_synth_t0_min = (want_min >= span_us + 3u) ? (want_min - span_us - 3u) : 0u;
+        g_synth_t0_max = (want_max >= want_min + 2u && want_max >= span_us + 5u)
+                       ? (want_max - span_us - 5u) : g_synth_t0_min;
+    }
+
+    if (g_det_ev_pending && g_synth_off < g_synth_len) {
+        const size_t rem = g_synth_len - g_synth_off;
+        const size_t n   = (rem > max_samples) ? max_samples : rem;
+        memcpy(dst, &g_synth_buf[g_synth_off], n * sizeof(uint16_t));
+        batch->count          = n;
+        batch->first_group    = cur->next_group;
+        batch->t_first_min_us = g_synth_t0_min + (uint64_t)g_synth_off * 8u;
+        batch->t_first_max_us = g_synth_t0_max + (uint64_t)g_synth_off * 8u;
+        batch->more_pending   = (rem > n);
+        cur->next_group      += (uint64_t)n;
+        g_synth_off          += n;
+        if (g_synth_off >= g_synth_len) {
+            g_det_ev_pending = false;
+            g_synth_off      = 0u;
+            g_synth_len      = 0u;
+        }
+        return true;
+    }
+    return true;
+}
 bool    adc_ring_running(void) { return g_adc_ring_running; }
 size_t  adc_ring_written(void) { return 0u; }
 bool    adc_ring_snapshot(adc_ring_snap_t *s) { (void)s; return false; }
@@ -408,6 +521,14 @@ static void boot(void) {
     g_shot_adc_owned = false;
     g_bench_capture = false;
     g_det_ev_pending = false;
+    g_idle_base_mean = 100u;
+    g_idle_base_p2p  = 0u;
+    g_idle_base_fail = false;
+    g_custom_ch5_stream = false;
+    g_custom_ch5_val = 100u;
+    g_custom_ch5_rem = 0u;
+    g_synth_off = 0u;
+    g_synth_len = 0u;
     g_snap_provide_bump = false;
     g_snap_provide_decoy = false;
     g_snap_fail = false;
@@ -932,16 +1053,17 @@ static bool wp3_detected_shot_dry_e2e(void) {
     // Precondition: refuses while beam is off.
     CHECK(!shot_arm(true) && shot_state() == SHOT_IDLE);
 
-    // Arm with beam on, rails up, live Pi present.
+    // Arm with beam on, rails up, live Pi present (Option B: NO PIO2 SM0 / U15 armed!).
     g_beam_on = true;
     CHECK(shot_arm(true) && shot_state() == SHOT_ARMED);
-    CHECK(g_hpf_mode == HPF_HOLD && g_detect_shot_mode && g_adc_mode == ADC_MODE_ARMED);
+    CHECK(g_hpf_mode == HPF_HOLD && !g_detect_shot_mode && !g_detect_armed && g_adc_mode == ADC_MODE_ARMED);
+    CHECK(!detect_arm(true)); // concurrent bench detect arm refused while shot owns ADC
     CHECK(g_shot_adc_owned);
     CHECK(gpio_get_out_level(PIN_SYSTEM_READY));
     CHECK(!gpio_get_out_level(PIN_IRQ_OUT));
 
-    // Feed a triggering comparator event with tight feasible fall interval;
-    // verify A9 order "ABDSI" (Armed -> Beam off -> Detect disarm -> Snapshot -> ADC Idle).
+    // Feed a triggering ch5 pulse through real detect_adc_feed_batch();
+    // verify A9 order "ABSI" (Armed -> Beam off -> Snapshot -> ADC Idle; no PIO2 disarm).
     memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
     g_det_ev_next.seq                 = 1u;
     g_det_ev_next.t_last_fall_min_us  = g_now_us - 90u;
@@ -957,7 +1079,7 @@ static bool wp3_detected_shot_dry_e2e(void) {
     CHECK(shot_state() == SHOT_CAM_WAIT);
     CHECK(!g_beam_on && !g_detect_shot_mode && !g_detect_armed && g_adc_mode == ADC_MODE_IDLE);
     CHECK(!gpio_get_out_level(PIN_SYSTEM_READY));
-    CHECK(strcmp(g_a9_log, "ABDSI") == 0);
+    CHECK(strcmp(g_a9_log, "ABSI") == 0);
     CHECK(g_sm[1][0].enabled && g_sm[0][0].pc == GATE); // camera armed, strobe held at gate
 
     // Camera strobes arrive, FIRE opens gate, burst completes (IRQ0).
@@ -1604,6 +1726,59 @@ static bool v133_f4_subtick_pipeline_tolerance_and_timeout_clip(void) {
     return true;
 }
 
+// Option B (1.67): Software Schmitt integration in shot.c:
+//   1. Dry shot_arm(true) refuses mid-ball (p2p > 64) or blinded baseline (base+thr_high >= SAT)
+//      without touching HPF_HOLD or ADC_MODE_ARMED.
+//   2. Blocked beam (> 28 ms) discards and stays SHOT_ARMED, recovering cleanly after quiet clear.
+//   3. Sustained HPF_HOLD idle drift cleanly disarms to SHOT_IDLE (HPF -> TRACK, ADC -> IDLE, READY -> 0).
+static bool option_b_schmitt_dry_arm_drift_blocked_and_no_pio2(void) {
+    // 1a. Mid-ball refusal (p2p = 200 > 64) leaves HPF_TRACK and ADC_MODE_IDLE untouched!
+    boot();
+    set_pi(true, true);
+    g_beam_on = true;
+    g_idle_base_mean = 100u;
+    g_idle_base_p2p  = 200u;
+    CHECK(!shot_arm(true) && shot_state() == SHOT_IDLE);
+    CHECK(g_hpf_mode == HPF_TRACK && g_adc_mode == ADC_MODE_IDLE && !g_shot_adc_owned);
+
+    // 1b. Blinded baseline refusal (base 3950 + thr_high 180 >= 4080) leaves state untouched!
+    g_idle_base_mean = 3950u;
+    g_idle_base_p2p  = 4u;
+    CHECK(!shot_arm(true) && shot_state() == SHOT_IDLE);
+    CHECK(g_hpf_mode == HPF_TRACK && g_adc_mode == ADC_MODE_IDLE);
+
+    // 2. Blocked beam (> 28 ms = 3500 samples @ 125 ksps) discards and STAYS ARMED!
+    boot();
+    set_pi(true, true);
+    g_beam_on = true;
+    g_path_mm = 42.0f;
+    g_snap_provide_bump = true;
+    CHECK(shot_arm(true) && shot_state() == SHOT_ARMED);
+    CHECK(!g_detect_shot_mode && !g_detect_armed);
+
+    // First sync quiet (16 samples @ 100), then hold blocked (2000) for 3600 samples (28.8 ms):
+    g_custom_ch5_stream = true;
+    g_custom_ch5_val = 100u; g_custom_ch5_rem = 16u;
+    shot_step();
+    CHECK(shot_state() == SHOT_ARMED);
+    g_custom_ch5_val = 2000u; g_custom_ch5_rem = 3600u;
+    for (int i = 0; i < 6 && g_custom_ch5_rem > 0u; i++) shot_step();
+    CHECK(shot_state() == SHOT_ARMED && gpio_get_out_level(PIN_SYSTEM_READY));
+    // Clear blocked object with quiet (16 samples @ 100 -> 128 us >= 50 us): still ARMED!
+    g_custom_ch5_val = 100u; g_custom_ch5_rem = 16u;
+    shot_step();
+    CHECK(shot_state() == SHOT_ARMED && shot_last_ref() == NULL);
+
+    // 3. Sustained HPF_HOLD idle baseline drift (base=100, thr_low=190 -> drift limit = +67 -> 175)
+    //    for 25 * 256 = 6400 samples (~51.2 ms) cleanly disarms to SHOT_IDLE!
+    g_custom_ch5_val = 175u; g_custom_ch5_rem = 6656u;
+    for (int i = 0; i < 12 && shot_state() == SHOT_ARMED; i++) shot_step();
+    CHECK(shot_state() == SHOT_IDLE);
+    CHECK(g_hpf_mode == HPF_TRACK && g_adc_mode == ADC_MODE_IDLE && !g_shot_adc_owned);
+    CHECK(!gpio_get_out_level(PIN_SYSTEM_READY));
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -1632,6 +1807,7 @@ int main(int argc, char **argv) {
         TEST(v132_f4_camera_deadline_preemption_and_bracket_stall),
         TEST(v133_f1_camera_trigger_and_dry_gate_ownership),
         TEST(v133_f4_subtick_pipeline_tolerance_and_timeout_clip),
+        TEST(option_b_schmitt_dry_arm_drift_blocked_and_no_pio2),
 #undef TEST
     };
     if (argc == 2) {

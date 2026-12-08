@@ -658,10 +658,23 @@ V4L2Mira220Backend::~V4L2Mira220Backend() {
     Close();
 }
 
+void V4L2Mira220Backend::AssignDualMira220Roles(
+    const PhysicalCameraWitness& low_bus,
+    const PhysicalCameraWitness& high_bus,
+    bool swap_cameras,
+    PhysicalCameraWitness& cam0_out,
+    PhysicalCameraWitness& cam1_out) {
+    cam0_out = swap_cameras ? high_bus : low_bus;
+    cam1_out = swap_cameras ? low_bus : high_bus;
+    cam0_out.role = CameraRole::kCam0;
+    cam1_out.role = CameraRole::kCam1;
+}
+
 bool V4L2Mira220Backend::DiscoverDualMira220Witnesses(
     PhysicalCameraWitness& cam0_out,
     PhysicalCameraWitness& cam1_out,
-    std::string& error_out) {
+    std::string& error_out,
+    bool swap_cameras) {
 #ifdef __linux__
     std::vector<MediaMiraInfo> found;
     for (int i = 0; i < 8; ++i) {
@@ -680,27 +693,28 @@ bool V4L2Mira220Backend::DiscoverDualMira220Witnesses(
         return a.i2c_bus < b.i2c_bus;
     });
 
-    cam0_out = PhysicalCameraWitness{};
-    cam0_out.role = CameraRole::kCam0;
-    cam0_out.i2c_bus = found[0].i2c_bus;
-    cam0_out.i2c_addr = 0x54;
-    cam0_out.video_device = found[0].video_dev;
-    cam0_out.media_device = found[0].media_dev;
-    cam0_out.module_id = found[0].entity_name;
-    cam0_out.witness_verified = true;
+    PhysicalCameraWitness low_w{};
+    low_w.i2c_bus = found[0].i2c_bus;
+    low_w.i2c_addr = 0x54;
+    low_w.video_device = found[0].video_dev;
+    low_w.media_device = found[0].media_dev;
+    low_w.module_id = found[0].entity_name;
+    low_w.witness_verified = true;
 
-    cam1_out = PhysicalCameraWitness{};
-    cam1_out.role = CameraRole::kCam1;
-    cam1_out.i2c_bus = found[1].i2c_bus;
-    cam1_out.i2c_addr = 0x54;
-    cam1_out.video_device = found[1].video_dev;
-    cam1_out.media_device = found[1].media_dev;
-    cam1_out.module_id = found[1].entity_name;
-    cam1_out.witness_verified = true;
+    PhysicalCameraWitness high_w{};
+    high_w.i2c_bus = found[1].i2c_bus;
+    high_w.i2c_addr = 0x54;
+    high_w.video_device = found[1].video_dev;
+    high_w.media_device = found[1].media_dev;
+    high_w.module_id = found[1].entity_name;
+    high_w.witness_verified = true;
+
+    AssignDualMira220Roles(low_w, high_w, swap_cameras, cam0_out, cam1_out);
     return true;
 #else
     (void)cam0_out;
     (void)cam1_out;
+    (void)swap_cameras;
     error_out = "Mira220 media discovery requires Linux";
     return false;
 #endif

@@ -786,6 +786,100 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         self.assertEqual(cfg.get_config("gs_config.board_v4.calibration.cam0.intrinsics")["status"], "invalidated")
         self.assertEqual(cfg.get_config("gs_config.board_v4.calibration.stereo")["status"], "invalidated")
 
+    def test_swap_cameras_forwarding_and_calibration_invalidation(self) -> None:
+        from config_manager import ConfigurationManager
+        from v2_calibration_importer import invalidate_all_v2_calibrations
+        from v2_camera_manager import V2CameraManager
+
+        cfg = ConfigurationManager(self.db)
+        seen_reqs = []
+
+        def fake_camd(req):
+            seen_reqs.append(dict(req))
+            swapped = bool(req.get("swap_cameras", False))
+            c0_bus, c1_bus = (11, 10) if swapped else (10, 11)
+            if req.get("op") == "status":
+                return {
+                    "ok": True,
+                    "data": {
+                        "discovered": True,
+                        "lock_busy": False,
+                        "yolo_ready": True,
+                        "swap_cameras": swapped,
+                        "cam0": {"module": f"mira220 {c0_bus}-0054", "video": "/dev/video0" if swapped else "/dev/video8", "i2c_bus": c0_bus},
+                        "cam1": {"module": f"mira220 {c1_bus}-0054", "video": "/dev/video8" if swapped else "/dev/video0", "i2c_bus": c1_bus},
+                    },
+                }
+            return {"ok": True, "data": {"cam0": {"mean": 10.0}, "cam1": {"mean": 12.0}}}
+
+        tmp_root = pathlib.Path(self.tmp.name)
+        cam_mgr = V2CameraManager(
+            charuco_dir=str(tmp_root / "charuco_swap"),
+            images_dir=str(tmp_root / "imgs_swap"),
+            rpc_fn=fake_camd,
+            swap_cameras_fn=lambda: bool(cfg.get_config("gs_config.board_v4.session.swap_cameras") or False),
+        )
+
+        # Default unswapped: bus 10 -> CAM0, bus 11 -> CAM1
+        st0 = cam_mgr.get_status()
+        self.assertFalse(st0["swap_cameras"])
+        self.assertEqual(st0["cam0"]["i2c_bus"], 10)
+        self.assertEqual(st0["cam1"]["i2c_bus"], 11)
+        self.assertFalse(seen_reqs[-1]["swap_cameras"])
+
+        # Seed valid mono + stereo calibrations under unswapped buses
+        valid_cam0 = {
+            "status": "validated",
+            "camera_role": "CAM0",
+            "image_size": [1600, 1400],
+            "camera_matrix": [[2380.0, 0.0, 800.0], [0.0, 2380.0, 700.0], [0.0, 0.0, 1.0]],
+            "dist_coeffs": [-0.08, 0.02, 0.0, 0.0, 0.0],
+            "holdout_validation": {"pose_disjoint": True, "rms_px": 0.29},
+            "physical_witness": {"i2c_bus": 10, "module_id": "mira220 10-0054", "lens_id": "6mm", "focus_mark": "F2"},
+        }
+        valid_cam1 = dict(
+            valid_cam0,
+            camera_role="CAM1",
+            physical_witness={"i2c_bus": 11, "module_id": "mira220 11-0054", "lens_id": "6mm", "focus_mark": "F2"},
+        )
+        c0_imp = import_v2_intrinsics_through_config(cfg, "CAM0", valid_cam0)
+        c1_imp = import_v2_intrinsics_through_config(cfg, "CAM1", valid_cam1)
+        import_v2_stereo_through_config(
+            cfg,
+            {
+                "status": "validated",
+                "pose_disjoint": True,
+                "holdout_rms_px": 0.25,
+                "world_3d_rms_mm": 0.40,
+                "R_10": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+                "t_10": [-0.24, 0.0, 0.0],
+                "R_world_from_cam0": [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
+                "t_world_cam0": [0.0, -0.70, 0.20],
+                "board_placement": "vertical_facing_lm",
+                "cam0_calibration_revision": c0_imp["calibration_revision"],
+                "cam1_calibration_revision": c1_imp["calibration_revision"],
+                "cam0_witness": dict(c0_imp["physical_witness"]),
+                "cam1_witness": dict(c1_imp["physical_witness"]),
+            },
+        )
+
+        # Enable swap_cameras -> forwarded to camd and invalidates all active calibrations atomically
+        ok_s, msg_s, _ = cfg.set_config("gs_config.board_v4.session.swap_cameras", True)
+        self.assertTrue(ok_s, msg_s)
+        self.assertTrue(invalidate_all_v2_calibrations(cfg, "CAM0/CAM1 role swap changed"))
+        self.assertEqual(cfg.get_config("gs_config.board_v4.calibration.cam0.intrinsics")["status"], "invalidated")
+        self.assertEqual(cfg.get_config("gs_config.board_v4.calibration.cam1.intrinsics")["status"], "invalidated")
+        self.assertEqual(cfg.get_config("gs_config.board_v4.calibration.stereo")["status"], "invalidated")
+
+        st1 = cam_mgr.get_status()
+        self.assertTrue(st1["swap_cameras"])
+        self.assertEqual(st1["cam0"]["i2c_bus"], 11)
+        self.assertEqual(st1["cam1"]["i2c_bus"], 10)
+        self.assertTrue(seen_reqs[-1]["swap_cameras"])
+
+        cam_mgr.capture_snapshot(camera="both", exposure_us=25000, yolo=False)
+        self.assertTrue(seen_reqs[-1]["swap_cameras"])
+
 
 if __name__ == "__main__":
     unittest.main()

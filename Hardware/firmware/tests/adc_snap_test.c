@@ -2909,6 +2909,218 @@ static bool f2_usb_2851_and_alternating_boundary_veto(void) {
     return true;
 }
 
+// Option B (1.67): Incremental ch5 DMA ring cursor (`adc_armed_cursor_sync`,
+// `adc_armed_read_ch5_since`) and `adc_idle_ch5_baseline` integrity, wrap,
+// 8-word RP2350 in-flight guard, bit-15 poison, HW errors, overrun, and lap.
+static bool option_b_ch5_cursor_read_integrity_and_overrun(void) {
+    static uint16_t buf[512];
+    adc_armed_cursor_t cur;
+    adc_armed_ch5_batch_t batch;
+
+    // 1. adc_idle_ch5_baseline(): flat quiet baseline succeeds; mid-ball high p2p
+    //    reported accurately; bit-15 ERR fails closed; wrong mode fails closed.
+    reset_fixture(false, 0u);
+    adc_engine_set_mode(ADC_MODE_IDLE);
+    for (size_t i = 0u; i < ADC_RING_SAMPLES; i += 4u) {
+        s_ring[i + 0u] = 3250u;
+        s_ring[i + 1u] = 500u;
+        s_ring[i + 2u] = 100u;
+        s_ring[i + 3u] = 2048u;
+    }
+    s_active_total_w = 2048u;
+    sc.w_idx = 0u; sc.t_idx = 0u;
+    sc.w_seq[0] = 2048u; sc.w_seq[1] = 2052u; sc.w_len = 2u;
+    sc.t_seq[0] = 5000u; sc.t_seq[1] = 5008u; sc.t_len = 2u;
+    uint16_t mean_v = 0u, p2p_v = 0u;
+    CHECK(adc_idle_ch5_baseline(buf, 256u, &mean_v, &p2p_v));
+    CHECK(mean_v == 100u && p2p_v == 0u);
+
+    // A flat window from a writer which has not moved is not a settled baseline.
+    sc.w_idx = sc.t_idx = 0u; sc.w_seq[1] = sc.w_seq[0];
+    CHECK(!adc_idle_ch5_baseline(NULL, 256u, &mean_v, &p2p_v));
+    sc.w_seq[1] = 2052u;
+
+    // Mid-ball disturbance inside newest 256 samples reports p2p > 64:
+    s_ring[(2048u - 12u - 40u + 2u) & (ADC_RING_SAMPLES - 1u)] = 500u;
+    sc.w_idx = 0u; sc.t_idx = 0u;
+    CHECK(adc_idle_ch5_baseline(NULL, 256u, &mean_v, &p2p_v));
+    CHECK(p2p_v == 400u);
+
+    // Bit-15 ERR on any ch5 sample in window fails closed!
+    s_ring[(2048u - 12u - 40u + 2u) & (ADC_RING_SAMPLES - 1u)] = 0x8100u;
+    sc.w_idx = 0u; sc.t_idx = 0u;
+    CHECK(!adc_idle_ch5_baseline(NULL, 256u, &mean_v, &p2p_v));
+
+    // Insufficient retired groups (< 256) fails closed!
+    s_ring[(2048u - 12u - 40u + 2u) & (ADC_RING_SAMPLES - 1u)] = 100u;
+    s_active_prev_w  = 500u;
+    s_active_total_w = 500u;
+    sc.w_idx = 0u; sc.t_idx = 0u;
+    sc.w_seq[0] = 500u; sc.w_seq[1] = 504u; sc.w_len = 2u;
+    CHECK(!adc_idle_ch5_baseline(NULL, 256u, &mean_v, &p2p_v));
+
+    // 2. adc_armed_cursor_sync() & chronological incremental reads across ring wrap!
+    reset_fixture(false, 0u);
+    CHECK(adc_engine_mode() == ADC_MODE_ARMED);
+    mock_adc.cs |= ADC_CS_START_MANY_BITS;
+    mock_dma.ch[s_ring_dma].ctrl_trig |= DMA_CH0_CTRL_TRIG_EN_BITS | DMA_CH0_CTRL_TRIG_BUSY_BITS;
+    // Sync at w = 0 (fresh ARMED start): next_group == 0.
+    sc.w_idx = 0u; sc.t_idx = 0u;
+    sc.w_seq[0] = 0u; sc.w_len = 1u;
+    sc.t_seq[0] = 1000u; sc.t_seq[1] = 1000u; sc.t_len = 2u;
+    ring_cad_seed(1000u, 1000u, 0u, 0u);
+    s_ring_last_poll_us = 1000u;
+    CHECK(adc_armed_cursor_sync(&cur));
+    CHECK(cur.synced && cur.gen == s_ring_gen && cur.next_group == 0u);
+
+    // 8-word RP2350 DMA in-flight guard: at w = 11 (only 11 raw slots issued),
+    // retired_groups = 0 -> returns true with count == 0!
+    for (size_t g = 0u; g < 10u; g++) s_ring[g * 4u + 2u] = (uint16_t)(100u + g);
+    set_snap_seq(11u, 11u, 1022u, 1022u);
+    CHECK(adc_armed_read_ch5_since(&cur, buf, 256u, &batch));
+    CHECK(batch.count == 0u && !batch.overrun && !batch.hw_err && !batch.conv_err);
+    CHECK(cur.next_group == 0u);
+
+    // Advance to w = 32 (8 groups issued -> retired_groups = (32 - 8)/4 = 6: groups 0..5,
+    // newest ch5 at raw slot 22 = 10 raw slots > 8 behind w=32!).
+    // Request max_samples = 4 -> reads groups 0..3 with more_pending == true!
+    set_snap_seq(32u, 32u, 1064u, 1064u);
+    CHECK(adc_armed_read_ch5_since(&cur, buf, 4u, &batch));
+    CHECK(batch.count == 4u && batch.first_group == 0u && batch.more_pending);
+    CHECK(batch.rate_hz == 125000u && !batch.overrun && !batch.hw_err && !batch.conv_err);
+    CHECK(buf[0] == 100u && buf[1] == 101u && buf[2] == 102u && buf[3] == 103u);
+    CHECK(batch.t_first_min_us <= batch.t_first_max_us);
+    CHECK(cur.next_group == 4u);
+
+    // Next read drains groups 4..5 with more_pending == false!
+    set_snap_seq(32u, 32u, 1064u, 1064u);
+    CHECK(adc_armed_read_ch5_since(&cur, buf, 4u, &batch));
+    CHECK(batch.count == 2u && batch.first_group == 4u && !batch.more_pending);
+    CHECK(buf[0] == 104u && buf[1] == 105u && cur.next_group == 6u);
+
+    // 3. Wrap across 16384 -> 0 boundary: advance total_samples near wrap.
+    reset_fixture(true, 16368u); // group 4092 (4 raw groups left before wrap)
+    mock_adc.cs |= ADC_CS_START_MANY_BITS;
+    mock_dma.ch[s_ring_dma].ctrl_trig |= DMA_CH0_CTRL_TRIG_EN_BITS | DMA_CH0_CTRL_TRIG_BUSY_BITS;
+    s_ring_total_samples = 16368u;
+    s_ring_prev_w        = 16368u;
+    for (size_t g = 4088u; g < 4106u; g++) {
+        size_t idx = (g * 4u + 2u) & (ADC_RING_SAMPLES - 1u);
+        s_ring[idx] = (uint16_t)(500u + (g - 4088u));
+    }
+    ring_cad_seed(50000u, 50000u, 16368u, 16368u);
+    s_ring_last_poll_us = 50000u;
+    sc.w_idx = 0u; sc.t_idx = 0u;
+    sc.w_seq[0] = 16368u; sc.w_len = 1u;
+    sc.t_seq[0] = 50000u; sc.t_seq[1] = 50000u; sc.t_len = 2u;
+    CHECK(adc_armed_cursor_sync(&cur));
+    CHECK(cur.next_group == 4090u); // (16368 - 8) / 4 = 4090
+
+    // DMA wraps from 16368 -> 40 (56 raw slots = 14 groups; retired_groups = 4104).
+    // Read max_samples = 3 first (groups 4090..4092): skips pre-sync 4090, 4091
+    // and publishes group 4092 (latching cur.post_sync == true).
+    set_snap_seq(40u, 40u, 50112u, 50112u);
+    CHECK(adc_armed_read_ch5_since(&cur, buf, 3u, &batch));
+    // Groups 4090 and 4091 were sampled before sync even though they had not
+    // yet retired. They must not be used as post-arm quiet evidence.
+    CHECK(batch.count == 1u && batch.first_group == 4092u && batch.more_pending && cur.post_sync);
+    CHECK(batch.t_first_min_us > 50000u && batch.t_first_min_us <= 50006u && batch.t_first_max_us >= 50006u);
+    CHECK(buf[0] == 504u && cur.next_group == 4093u);
+
+    // Next batch experiences a 20 us ISR between t_open_before (50112) and
+    // DMA WRITE_ADDR (w advances 40 -> 50 by t_open_after = 50132), legally
+    // widening snap_p_hi by 20 us (within the 32 us cadence band) so raw
+    // t_first_min_us for group 4093 dips to 49990 <= sync_us (50000).
+    // Because post_sync is already latched, group 4093 MUST NOT be skipped
+    // (no artificial group gap -> no spurious FSM overrun)!
+    sc.w_idx = 0u; sc.t_idx = 0u;
+    sc.w_seq[0] = 50u; sc.w_seq[1] = 50u; sc.w_seq[2] = 50u; sc.w_len = 3u;
+    sc.t_seq[0] = 50112u; sc.t_seq[1] = 50132u; sc.t_seq[2] = 50132u; sc.t_len = 3u;
+    CHECK(adc_armed_read_ch5_since(&cur, buf, 256u, &batch));
+    CHECK(batch.t_first_min_us <= cur.sync_us && batch.t_first_max_us >= 50014u);
+    CHECK(batch.count == 13u && batch.first_group == 4093u && !batch.more_pending);
+    for (size_t k = 0u; k < 13u; k++) {
+        CHECK(buf[k] == (uint16_t)(505u + k));
+    }
+    CHECK(cur.next_group == 4106u);
+
+    // Fault injected only at the closing WRITE_ADDR observation must not
+    // publish any of the copied samples or advance the committed cursor.
+    for (unsigned fault = 0u; fault < 4u; fault++) {
+        set_snap_seq(64u, 68u, 50160u, 50168u);
+        sc.inject_at_w = 2;
+        sc.inject_fcs = fault == 0u ? ADC_FCS_UNDER_BITS : 0u;
+        sc.inject_dma_ctrl = fault == 1u ? DMA_CH0_CTRL_TRIG_READ_ERROR_BITS :
+                             fault == 2u ? DMA_CH0_CTRL_TRIG_WRITE_ERROR_BITS : 0u;
+        sc.inject_bump_gen = fault == 3u;
+        CHECK(!adc_armed_read_ch5_since(&cur, buf, 256u, &batch));
+        CHECK(batch.hw_err && !batch.count && cur.next_group == 4106u);
+        mock_adc.fcs &= ~sc.inject_fcs;
+        mock_dma.ch[s_ring_dma].ctrl_trig &= ~sc.inject_dma_ctrl;
+        s_ring_gen = cur.gen; // restore independent probe fixture only
+    }
+    sc.inject_at_w = -1; sc.inject_fcs = sc.inject_dma_ctrl = 0u; sc.inject_bump_gen = false;
+
+    // 4. Bit-15 poison on a copied sample fails closed with conv_err == true!
+    s_ring[(4107u * 4u + 2u) & (ADC_RING_SAMPLES - 1u)] = 0x8000u;
+    set_snap_seq(64u, 64u, 50160u, 50160u);
+    CHECK(!adc_armed_read_ch5_since(&cur, buf, 256u, &batch));
+    CHECK(batch.conv_err && batch.count == 0u && !batch.hw_err);
+
+    // 5. Cursor overrun (unread >= ADC_ARMED_CURSOR_GUARD_GROUPS = 2048 groups) fails closed!
+    cur.next_group = 0u;
+    s_ring_total_samples = 12000u;
+    s_ring_prev_w        = 12000u;
+    cur.last_read_us     = 60000u;
+    set_snap_seq(12000u, 12000u, 60100u, 60100u);
+    CHECK(!adc_armed_read_ch5_since(&cur, buf, 256u, &batch));
+    CHECK(batch.overrun && !batch.hw_err && batch.count == 0u);
+    CHECK(cur.next_group == (12000u - 8u) / 4u);
+
+    // 6. Wall-clock gap >= 28 ms fails closed as overrun!
+    cur.last_read_us = 60100u;
+    set_snap_seq(12064u, 12064u, 90000u, 90000u);
+    CHECK(!adc_armed_read_ch5_since(&cur, buf, 256u, &batch));
+    CHECK(batch.overrun && !batch.hw_err && batch.count == 0u);
+
+    // 7. FCS.OVER fails closed with hw_err == true!
+    mock_adc.fcs |= ADC_FCS_OVER_BITS;
+    cur.last_read_us = 90000u;
+    set_snap_seq(12080u, 12080u, 90032u, 90032u);
+    CHECK(!adc_armed_read_ch5_since(&cur, buf, 256u, &batch));
+    CHECK(batch.hw_err && batch.count == 0u);
+    mock_adc.fcs &= ~ADC_FCS_OVER_BITS;
+
+    // A lost hardware START_MANY or halted DMA channel fails immediately,
+    // even with a clean sticky status and an apparently valid backlog.
+    mock_adc.cs &= ~ADC_CS_START_MANY_BITS;
+    set_snap_seq(12080u, 12080u, 90032u, 90032u);
+    CHECK(!adc_armed_read_ch5_since(&cur, buf, 256u, &batch) && batch.hw_err && !batch.count);
+    mock_adc.cs |= ADC_CS_START_MANY_BITS;
+    mock_dma.ch[s_ring_dma].ctrl_trig &= ~DMA_CH0_CTRL_TRIG_BUSY_BITS;
+    set_snap_seq(12080u, 12080u, 90032u, 90032u);
+    CHECK(!adc_armed_read_ch5_since(&cur, buf, 256u, &batch) && batch.hw_err && !batch.count);
+    mock_dma.ch[s_ring_dma].ctrl_trig |= DMA_CH0_CTRL_TRIG_BUSY_BITS;
+
+    // 8. Closing-bracket ring lap during copy (w jumps 16360 raw slots) -> overrun + !synced!
+    s_ring_total_samples = 12080u;
+    s_ring_prev_w        = 12080u;
+    cur.next_group       = (12080u - 8u) / 4u - 10u;
+    cur.last_read_us     = 90032u;
+    for (size_t i = 0u; i < ADC_RING_SAMPLES; i++) s_ring[i] = 100u;
+    set_snap_seq(12080u, (12080u + 16360u) & (ADC_RING_SAMPLES - 1u), 90032u, 90100u);
+    CHECK(!adc_armed_read_ch5_since(&cur, buf, 256u, &batch));
+    CHECK(batch.overrun && !cur.synced && batch.count == 0u);
+
+    // 9. Generation mismatch fails closed with overrun + !synced!
+    CHECK(adc_armed_cursor_sync(&cur));
+    s_ring_gen++;
+    set_snap_seq(12096u, 12096u, 90132u, 90132u);
+    CHECK(!adc_armed_read_ch5_since(&cur, buf, 256u, &batch));
+    CHECK(batch.overrun && batch.hw_err && !cur.synced && batch.count == 0u);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -2937,6 +3149,7 @@ int main(int argc, char **argv) {
         TEST(w1_2_usb_only_refusal_vs_adc5vcal_scale),
         TEST(w1_15_capture_integrity_and_count0_wrap),
         TEST(f2_usb_2851_and_alternating_boundary_veto),
+        TEST(option_b_ch5_cursor_read_integrity_and_overrun),
 #undef TEST
     };
     if (argc == 2) {

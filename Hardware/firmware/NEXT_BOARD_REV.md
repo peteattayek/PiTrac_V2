@@ -45,6 +45,8 @@ Cross-references to `Q<n>` are open questions in `PROGRESS.md` §3. `A<n>` are f
 | **CR-26** | A seated, board-powered Pi cannot recover an RP2354 whose firmware no longer talks on the link | 🟢 Low — **firmware covers the normal case** (updates from the Pi with rollback, 2026-10-20) | Hold the latch through a reset, plus RUN and BOOTSEL to Pi GPIOs | An image that passes its trial but breaks the link needs a USB cable |
 | **CR-28** | A temperature sensor at the beam LED (D11) | 🟡 Med — requested 2026-11-11 (owner) | 1 I2C sensor + 2 pull-ups on spare GPIOs | The beam's thermal margin is visible only to a FLIR at bring-up; in the field a blocked vent or a hot enclosure goes unseen, and so does the LED-temperature part of detection drift |
 | **CR-29** | The board measures itself: a guided calibration without a scope, LA, DMM or FLIR | 🟡 Med — requested 2026-11-12 (owner) | An I2C ADC (two for every signal), a reference, 2 timing pins and CR-28's sensor, all on spare GPIOs | Every board needs a scope, LA, DMM and FLIR, and an operator who knows the board. This revision's five boards are brought up by hand |
+| **CR-30** | Fixed `30 %` beam modulation with `0.5–3.0 A` programmable constant-current LED drive (deletes `R73/R74` ballast) | 🟡 Med — requested 2026-12-08 (owner) | `Vin ≤ 4.5 V` CC buck driver (or `3.85 V` buck + linear CC sink); retune `U9` clamp | Beam stays on fixed `~3 A` `R73/R74` ballast (`~1.45 W` heat next to `D11` at `30 %`, `3 A` `+5 V` rail steps, supply/Vf current drift, no programmable indoor/outdoor current) |
+| **CR-31** | Optional gated boxcar (`SW_GATE` + `C_hold`) synchronous demodulator + Rev 2 detect-chain architecture notes | 🟢 Low (optional — shines if duty drops to `10–15 %` × `5 A` outdoors) — logged 2026-12-08 (owner) | 1 analog switch + `R_int`/`C_hold` + buffer + 1 PIO GPIO | Existing 50/50 `U13` chopper integrates noise during LED-off dead time (`+2.2 dB` left on table at `30 %`; `+5.2–7.0 dB` if running narrow `10–15 %` high-peak pulses) |
 
 *CR-10 was never assigned.*
 
@@ -2463,3 +2465,149 @@ On the first board of the revision, a lab board with leads soldered:
 3. **The 5.4 self-test catches a missing R12.** With no Pi on J8 and R12 lifted, the test
    fails. With R12 refitted, it passes.
 4. **The sensor's offset** against the FLIR (CR-28's Verify).
+
+---
+
+## CR-30 — 🟡 Fixed `30 %` beam modulation with `0.5–3.0 A` programmable constant-current LED drive
+
+*Requested 2026-12-08 (owner).*
+
+### Why
+
+Today's `/LED Trigger/` circuit (`+5V` → `D11` `VSMA1085250x02` `Vf ≈ 3.4 V` → `R73` `0R27` + `R74` `0R27` 2512 ballast → `Q11` `AO3400A` low-side switch, driven by `GPIO31` → `U9` `74LVC1G123` → `U10` `MCP1416` → `R72` `4R7`) runs `D11` at a fixed `~3.05 A` peak set solely by `(V_5V − Vf) / 0.54 Ω` and varies optical power only by PWM duty (`≤ 25 %` sustained due to `CR-12`).
+
+Replacing the `R73/R74` resistive ballast with a **programmable `0.5–3.0 A` constant-current driver** at a **fixed `30 %` duty** (`104.17 kHz`, `2.88 µs` ON pulse) gives:
+- **Deletes `R73` and `R74` (`2× 2512`):** removes `~1.45 W` of ballast heat sitting millimetres from `D11` on shared copper at `30 % × 3.0 A` (directly relieving `CR-12`).
+- **Regulated, programmable `0.5–3.0 A` current:** eliminates `+5 V` supply-voltage and `D11` `Vf`-temperature current drift, and provides clean phase-invariant indoor/outdoor power scaling without changing duty.
+- **Generous `±36°` flat demod-phase plateau (`30 %` inside `U13`'s `50 %` window):** insensitive to a few degrees of phase drift, while keeping average current at `I_avg = 0.30 × 3.0 A = 0.90 A` (`60 %` of `D11`'s `1.5 A` max DC rating; thermal sustainability at `0.90 A` average still depends on `CR-12` vias/heatsink and `CR-28` temp monitoring).
+- **Smooth DC draw on `+5 V`:** a buck-stage front end draws `~0.7 A` smooth DC at `30 % × 3.0 A` instead of `3 A` `104 kHz` square waves slamming `+5 V` (`CR-02`).
+
+**Note on `U13` demodulation math (verified from netlist 2026-12-08):** `U13` (`TMUX1219`) switches `U12A` (`+1`/`−1`) at `50 %` duty into the continuous-time 4th-order `15.39 kHz` LPF, so `V_LPF ∝ I_peak × D = I_avg`. Thus `30 % × 3.0 A` and `50 % × 1.8 A` produce the same `V_LPF` and SNR on the current 50/50 demodulator; staying at `30 %` buys the `±36°` phase plateau and `≤ 0.90 A` average-current ceiling rather than an SNR boost per average watt. (To gain an SNR advantage from short high-peak pulses at equal `I_avg`, `U13` would need to become a gated boxcar demodulator that opens during the LED-off dead time.) Also, 2026-12-08 Board 5 tests confirmed varying duty dynamically on the current rev is not worthwhile (`ADC2 = 2.576 V` and `ADC5 σ = 4.51–4.66 mV` stayed flat from dim garage to worst-case open-garage daylight, while far balls dropped to `277` codes at `25 %`).
+
+### The change — topology & verified `Vin ≤ 4.5 V` candidates
+
+**Critical `Vin` constraint:** Board power is **`+5.0–5.2 V`**, which rules out common `6–7 V`-min automotive LED drivers (`LM3409` `6.0 V` min, `TPS92515` `5.5 V` startup / `2 A`, `TPS92641` `7.0 V` min, `TPS92518` `6.5 V` min, `MPQ7200` `6.0 V` min). Also, **do not** PWM-dim an ordinary buck LED driver's slow `EN`/`DIM` pin at `104.17 kHz` — inductor ramp time smears `2.88 µs` pulses into triangles.
+
+Three viable `5 V`-rail architectures (`0.5–3.0 A` at `104.17 kHz`, `30 %` duty, deleting `R73/R74`):
+
+| Option | Part(s) | `Vin` / `Iout` | Approx. qty-1 cost | Notes & caveats |
+|---|---|---|---|---|
+| **A. Monolithic IFD buck LED driver** | TI **`TPS922054`** *(spread-spectrum OFF; `TPS922055` has SS ON)* | `4.5–65 V` / `4 A` int. FET | **~$2.10–$2.70** *(~$1.10–$1.60 @ 1k)* | `256:1` `ADIM` analog dimming, `f_sw` to `2.2 MHz` (park at `1.667 MHz` = `16× f_c` even harmonic), Inductive Fast Dimming (`150 ns` min pulse). **Verify on datasheet/EVM:** confirm `104.17 kHz` / `2.88 µs` direct `PWM`-pin fidelity and check built-in LED-short protection before attaching an external shunt FET. |
+| **B1. Shunt-FET buck controller (mid-cost)** | ADI/Maxim **`MAX20078`** + external FET + `Q11` shunt | `4.5–65 V` / ext. FET `3 A+` | **~$7.40–$7.60** *(IC only)* | Explicitly built for high-frequency shunt-FET dimming (`Vout → 0 V` safe) with `REFI` analog dimming. `Q11` (`AO3400A` or `~5–10 mΩ` DFN FET) shunts `D11` for `< 30 ns` edges. |
+| **B2. High-current pulsed buck controller** | ADI **`LT3744`** + external FETs | `3.3–36 V` / `20 A` cont. | **~$13.50–$16.60** *(IC only)* | Purpose-built for fast-pulsed high-current IR/projector LEDs down to `3.3 V`; bulletproof but high BOM cost. |
+| **B3. Shunt-FET dual buck (`2 A`/ch note)** | TI **`TPS92519-Q1`** | `4.5–65 V` / `2 A` per ch (dual) | **~$3.10–$4.50** | Explicitly built for high-frequency shunt-FET dimming (`±4 %`). Tops out at `2 A` single-channel (needs `2 A` cap or paralleled dual channels for `3 A`). |
+| **C. Low-cost `3.85 V` buck + linear CC sink** ⭐ | TI **`TPS62827`** (`4 A` buck @ `~3.85 V`) + fast op-amp (`TLV9061`/`MCP6021`) + N-FET + `0.10 Ω` sense + existing **`U9 → U10 → Q11`** | `2.5–5.5 V` / `4 A` | **~$1.35–$1.45** *(buck IC; ~$2–$3 total)* | Cuts `(V_rail − Vf)` from `1.8 V` to `~0.45 V`, so linear pass-FET heat at `3.0 A / 30 %` is only **`~0.40 W`** (zero heatsink). Guaranteed `< 30 ns` `104.17 kHz` edges, deletes `R73/R74`, keeps series `U9` fail-safe polarity, and draws smooth DC from `+5 V`. **Caveat:** clamp/pre-bias the CC op-amp during OFF intervals to prevent `CR-23`-style turn-on overshoot. |
+
+**Mandatory safety checks for every option:**
+1. **Shunt-FET fail-safe polarity (Options B1–B3):** Unlike series switching (where `Q11` OFF = `D11` OFF), in shunt-FET mode `Q11` OFF leaves `D11` **ON at `100 %` DC (`3 A`)**. A stuck or idle `GPIO31` (`U9` / retriggerable watchdog) **must disable the buck driver's `EN` pin** so every firmware fault fails to **`0 A`**, never DC current.
+2. **Retune `U9` clamp (`74LVC1G123`):** Match the hardware single-pulse limit to `30 %` at `104.17 kHz` (`2.88 µs` nominal) so DC-stuck `GPIO31` cannot cook `D11`.
+3. **Thermal pairing:** Keep `CR-12`'s improved `D11` thermal vias/heatsink and `CR-28`'s temperature sensor; `30 % × 3.0 A` (`0.90 A` avg, `~3.06 W` in `D11`) needs lower `R_th` than Board 1/5's `24.5 K/W` (`104 °C` base) for sustained running.
+
+### Firmware impact
+
+- Add LED current-setpoint control (PWM-DAC or I2C DAC sharing `CR-28`/`CR-29`'s bus) with a hard firmware current ceiling (`≤ 3.0 A`), safe low power-on default (beam off at boot), and `cfg` persistence.
+- Fix nominal operating carrier duty to `30 %` (updating `BEAM_DUTY_MAX`, `beam_duty_allowed()`, and `beam clamp` test for the retuned `U9` pulse limit; invert GPIO/shunt polarity in `beam.c` if a shunt-FET topology is chosen).
+- Keep current/duty changes refused while `shot` is active (`SHOT_ARMED` / `SHOT_SETTLING`), except immediate quench (`beam off` / `0 A`).
+
+### Verify
+
+1. **Pulse fidelity & `+5 V` ripple:** Scope `D11` current (across the `~0.10 Ω` sense resistor) and `+5 V` rail at `104.17 kHz`, `30 %` duty, `0.5 A`, `1.5 A`, and `3.0 A`: confirm flat plateau (`< 5 %` turn-on overshoot — no `CR-23` spike), `< 50 ns` rise/fall edges, and smooth `+5 V` DC draw.
+2. **Thermal soak (`CR-12` / `CR-28`):** 20–30 min FLIR soak at `3.0 A / 30 %`; confirm `D11` base stays comfortably below Board 1/5's `104 °C` with no ballast hot spots.
+3. **Phase invariance & linearity:** Run `cal demod` at `0.5 A`, `1.5 A`, and `3.0 A` at fixed `30 %` duty; confirm optimal `beam phase` shifts `< 2°` and `ADC5` ball return scales linearly with commanded current.
+4. **Fault / watchdog clamp:** Hold `GPIO31` DC high (`beam clamp`) and DC low; verify `U9` / buck `EN` forces `D11` current to **`0 A`** cleanly with zero sustained DC conduction.
+
+---
+
+## CR-31 — 🟢 Optional gated boxcar (`SW_GATE` + `C_hold`) demodulator & Rev 2 detect-chain notes
+
+*Logged 2026-12-08 (owner).* Companion note to `CR-30`, `CR-13`, `CR-14`, `CR-16`, and `CR-19`.
+
+### Why
+
+In the current `/Photodiode Amplification/` sheet (`The_One_Board_To_Rule_Them_All.net`),
+`U13` (`TMUX1219`) drives `U12A` as a **50/50 synchronous `±1` chopper** (`+1` for `50 %` of
+the `9.6 µs` carrier period, `−1` for `50 %`) straight into the continuous-time 4th-order
+`15.39 kHz` Sallen-Key LPF (`R87/R88/C75/C77`, `R90/R92/C78/C79`).
+
+Because the LPF integrates continuously over `100 %` of the period:
+- Demodulated output is `V_LPF = (1/T) ∫ (±1)·V_TIA(t) dt = V_peak · D ∝ I_peak · D = I_avg`.
+- Whenever LED duty `D < 50 %`, `U13` keeps passing TIA and photodiode shot noise during the
+  `(1 − 2·D)` fraction of the period when the LED is dark (and no dark-reference subtraction is
+  needed beyond a matching `D`-wide OFF sample).
+- Gating off that dead time with a **boxcar / track-and-hold switch (`SW_GATE` + `C_hold`)**
+  improves SNR by **`1 / √(2·D)`** at equal average LED current (`I_avg`):
+
+| Operating point (all `≤ 0.90 A` avg LED heat) | Active noise window (`2·D`) | SNR gain vs. 50/50 `U13` | Assessment |
+|---|---:|---:|---|
+| **`30 %` duty × `3.0 A`** (`0.90 A` avg) | `60 %` | **`1.29×` (`+2.2 dB`)** | Modest — Board 5 already measured `49 σ` on `277`-code far balls in worst-case bright daylight (`2026-12-08`) |
+| **`15 %` duty × `5.0 A`** (`0.75 A` avg, `D11` max pulsed `5 A`) | `30 %` | **`1.83×` (`+5.2 dB`)** | **Strong win** — nearly `2×` SNR at the exact same LED heat as today's `25 % × 3 A` |
+| **`10 %` duty × `5.0 A`** (`0.50 A` avg, `33 %` cooler) | `20 %` | **`2.24×` (`+7.0 dB`)** *(net `+3.5 dB` vs today at 2/3 power)* | Best for extreme outdoor sunlight *(lower carrier to `~50–70 kHz` so TIA settling fits cleanly inside the `10 %` pulse)* |
+
+### The change (if adopting a boxcar demodulator)
+
+```text
+TIA_Out ──▶ U13 / U12A (±1 amp: +1 during D ON, −1 during D dark ref)
+              ──▶ [SW_GATE: CLOSED during D ON and D dark ref; OPEN during (1 − 2D) dead time]
+              ──▶ R_int ──▶ C_hold (to +2V5) ──▶ unity buffer ──▶ 4th-order Sallen-Key LPF
+```
+
+**Design rules — do not shortcut these:**
+1. **Never float `U12A.IN1+` (`U13.D`):** Do not try to make `U13` itself go open-circuit at the
+   op-amp non-inverting input; `U12A.IN1+` has no DC bias path and will rail. Put `SW_GATE`
+   (e.g., `TMUX1208` / `TS5A3159` low-charge-injection SPST) **after `U12A`'s output** driving
+   `R_int` into `C_hold`.
+2. **Hold on `C_hold`, do not short to `+2V5`:** Opening `SW_GATE` into `C_hold` holds the
+   demodulated voltage across the dead time (`V_out = 0.50 · V_peak` instead of diluting to
+   `D · V_peak`, giving `1/(2D) = 1.67×` extra pre-`U12B` signal gain at `30 %` alongside the
+   `1/√(2D)` SNR gain).
+3. **Buffer `C_hold` before the Sallen-Key LPF:** Do not place `SW_GATE` inside `R87/C75`'s
+   active Sallen-Key feedback loop; opening the switch would shift or destabilize the filter
+   poles.
+4. **Strict equal `+1` and `−1` gate widths:** The LED-ON (`+1`) and dark-reference (`−1`)
+   closed windows must have **identical duration (`D · T`)** to `< 0.1 %` so steady DC ambient
+   and `100/120 Hz` room flicker cancel completely. Drive both `Demod_Sign` (`U13`) and
+   `Demod_Gate` (`SW_GATE`) from the same RP2354 PIO/PWM timebase (one spare GPIO, `6.67 ns`
+   cycle-exact matching).
+5. **Check TIA settling time:** On Board 5 (`R80 = 120 kΩ`, `CR-19`), TIA settling is `< 0.3 µs`
+   — ample for `30 %` at `104.17 kHz` (`2.88 µs`). If narrowing to `10 %` (`0.96 µs`), either
+   drop the carrier to `~50–70 kHz` or add a short blanking margin inside the gate window.
+
+### Related Rev 2 detect-chain architecture notes (2026-12-08 bench findings)
+
+Recorded here so future spins do not re-derive them:
+- **Retiring `U15` (LM393) from shot triggering (`CR-13` / `CR-14`):** Firmware `1.67` (Option B)
+  moves detected-shot triggering to a software Schmitt trigger directly on the `125 ksps` `ADC5`
+  DMA ring with 2-level clipped-flank FWHM recovery. Once proven on hardware, `U15`, `R103`, and
+  the `GPIO44` threshold DAC (`R86/C74/R89/C76/TP8`) become candidates for deletion on Rev 2,
+  freeing **`GPIO44` (`ADC4`) and `GPIO46` (`ADC6`)** (which also solves `CR-08`'s free-ADC
+  shortage for VIR sense!).
+- **Do NOT reduce `R80` below `120 kΩ` or `U12B` (`R101 = 27 kΩ`, `14.5×`) lightly:** On Board 5
+  (2026-12-08), `R80 = 120 kΩ` kept `ADC2` completely flat at `2.576 V` (`p-p 112–235` codes,
+  `0` saturation) in worst-case open-garage daylight, and `14.5×` `U12B` gain kept far/dim balls
+  at `277` codes (`49 σ` above `σ = 5.59` bright-room noise). If unclipped dual-range sensing is
+  ever wanted in hardware alongside `ADC5`, tap **`TP9`** (post-demod, post-LPF, `228 mV` =
+  `ADC5` full scale, ~`10×` extra headroom) onto a freed ADC pin — **not** raw `ADC2`.
+- **Software `I/Q` demod directly on raw `ADC2` (TIA):** Not recommended on the RP2354's internal
+  12-bit SAR (`125 ksps/ch` in 4-ch `ARMED` forces `f_c ≤ 31.25 kHz`, loses ~`2` bits of
+  dim-ball SNR vs. `~29×` post-demod analog gain, and aliases wideband TIA/`800 kHz` boost noise
+  without an analog anti-aliasing bandpass filter). Only worth considering on a future rev if
+  paired with an external **16-bit, `1–2 MSPS` SPI/PIO ADC + 2-pole anti-aliasing filter** (or an
+  AC-coupled bandpass pre-amp), which would then delete `U13`, LPF, `U14`/`C81`, `U12B`, and
+  phase calibration altogether.
+
+### Firmware impact (if CR-31 boxcar is fitted)
+
+- Drive `Demod_Gate` alongside `Demod_Sign` from synchronized PIO/PWM outputs (`beam.c`) with
+  identical `+1` and `−1` closed durations matching `D`, aligned to `beam phase`.
+- Update `cal demod` / `cal model` for the narrower phase plateau (`±(50% − D)` becomes
+  `0°` flat width when `SW_GATE` matches `D` exactly, requiring accurate phase lock or a slightly
+  wider gate).
+
+### Verify (if CR-31 boxcar is fitted)
+
+1. **DC / flicker rejection:** With `beam off` under bright `120 Hz` garage lighting, verify
+   `ADC5` quiet baseline and `σ` match or beat the 50/50 `U13` baseline (any DC offset shift
+   indicates `+1` vs. `−1` gate width mismatch or switch charge injection).
+2. **SNR gain check:** Run identical far/dim ball passes at the same `I_avg` comparing 50/50 gate
+   (always closed) vs. `2·D` boxcar gate; verify measured `SNR` improves by `~1/√(2·D)` (`~+2.2 dB`
+   at `30 %`, `~+5.2 dB` at `15 %`) with zero Sallen-Key ringing on the ball envelope.

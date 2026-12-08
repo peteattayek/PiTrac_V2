@@ -136,6 +136,11 @@
           <p class="text-xs opacity-70" id="v4-cam-status-line">Checking pitrac-camd…</p>
         </div>
         <div class="flex flex-wrap items-center gap-3">
+          <span id="v4-swap-badge" class="badge badge-outline text-xs" title="CAM0 should be Lower (level) and CAM1 Upper (-22°)">Roles: Normal</span>
+          <button type="button" class="btn btn-sm btn-outline gap-1" id="v4-swap-cams-btn" onclick="toggleSwapCameras()"
+                  title="Swap CAM0 (Lower) and CAM1 (Upper) physical port mapping without rewiring CSI cables">
+            <i data-lucide="arrow-left-right" class="w-4 h-4"></i> Swap CAM0 ↔ CAM1
+          </button>
           <span id="v4-nir-badge" class="badge badge-outline text-xs">Ambient NIR: —</span>
           <button type="button" class="btn btn-sm btn-outline gap-1" id="v4-nir-btn" onclick="checkAmbientNir()">
             <i data-lucide="sun" class="w-4 h-4"></i> Check Ambient NIR
@@ -186,30 +191,51 @@
       </div>
       <div id="v4-flash-result" class="text-xs font-mono opacity-80 hidden"></div>
 
+      <!-- Real-Time Focus Edge Meter Bar (10-90% Slanted-Edge px Overlay) -->
+      <div class="flex flex-wrap items-center justify-between gap-2 bg-base-100 rounded-box px-3 py-2 border border-base-300 mt-2 text-xs">
+        <div class="flex flex-wrap items-center gap-2">
+          <label class="label cursor-pointer gap-1.5 py-0">
+            <input type="checkbox" id="v4-focus-toggle" class="checkbox checkbox-xs checkbox-info" checked onchange="onFocusOverlayToggle()" />
+            <span class="label-text text-xs font-semibold">Live Focus Edge Meter (10–90% px)</span>
+          </label>
+          <span class="opacity-70">Smaller px = sharper · drag across any black/white slanted edge</span>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5">
+          <button type="button" class="btn btn-xs btn-outline btn-warning" id="v4-focus-draw-near" onclick="setFocusDrawMode('near')">Draw NEAR</button>
+          <button type="button" class="btn btn-xs btn-outline btn-info" id="v4-focus-draw-far" onclick="setFocusDrawMode('far')">Draw FAR</button>
+          <button type="button" class="btn btn-xs btn-ghost" onclick="resetFocusBest()">Reset Best</button>
+          <button type="button" class="btn btn-xs btn-ghost" onclick="resetFocusBoxes()">Default Boxes</button>
+        </div>
+      </div>
+
       <!-- Side-by-side CAM0 & CAM1 Viewport -->
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-2">
         <div class="bg-base-100 rounded-box p-3 border border-base-300">
           <div class="flex items-center justify-between text-xs mb-1">
-            <span class="font-semibold">CAM0 <span id="cam0-dev" class="opacity-60 font-mono"></span></span>
+            <span class="font-semibold">CAM0 <span class="opacity-70 font-normal">(Lower / Level)</span> <span id="cam0-dev" class="opacity-60 font-mono"></span></span>
             <span id="cam0-metrics" class="font-mono opacity-80">Waiting for capture…</span>
           </div>
-          <div class="aspect-[8/7] bg-black rounded overflow-hidden flex items-center justify-center">
+          <div class="relative aspect-[8/7] bg-black rounded overflow-hidden flex items-center justify-center">
             <img id="cam0-img" src="/images/v4_live_cam0_ball.png" alt="CAM0 preview"
-                 class="w-full h-full object-contain"
-                 onerror="this.style.opacity='0.2'" onload="this.style.opacity='1'" />
+                 class="w-full h-full object-contain select-none"
+                 onerror="this.style.opacity='0.2'" onload="this.style.opacity='1'; updateFocusOverlay('cam0')" />
+            <canvas id="cam0-focus-canvas" width="1600" height="1400"
+                    class="absolute inset-0 w-full h-full pointer-events-none"></canvas>
           </div>
           <div id="cam0-yolo" class="text-xs font-mono mt-1 opacity-80"></div>
         </div>
 
         <div class="bg-base-100 rounded-box p-3 border border-base-300">
           <div class="flex items-center justify-between text-xs mb-1">
-            <span class="font-semibold">CAM1 <span id="cam1-dev" class="opacity-60 font-mono"></span></span>
+            <span class="font-semibold">CAM1 <span class="opacity-70 font-normal">(Upper / -22°)</span> <span id="cam1-dev" class="opacity-60 font-mono"></span></span>
             <span id="cam1-metrics" class="font-mono opacity-80">Waiting for capture…</span>
           </div>
-          <div class="aspect-[8/7] bg-black rounded overflow-hidden flex items-center justify-center">
+          <div class="relative aspect-[8/7] bg-black rounded overflow-hidden flex items-center justify-center">
             <img id="cam1-img" src="/images/v4_live_cam1_ball.png" alt="CAM1 preview"
-                 class="w-full h-full object-contain"
-                 onerror="this.style.opacity='0.2'" onload="this.style.opacity='1'" />
+                 class="w-full h-full object-contain select-none"
+                 onerror="this.style.opacity='0.2'" onload="this.style.opacity='1'; updateFocusOverlay('cam1')" />
+            <canvas id="cam1-focus-canvas" width="1600" height="1400"
+                    class="absolute inset-0 w-full h-full pointer-events-none"></canvas>
           </div>
           <div id="cam1-yolo" class="text-xs font-mono mt-1 opacity-80"></div>
         </div>

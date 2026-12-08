@@ -1653,7 +1653,14 @@ static void cmd_cfg(int argc, char **argv) {
                     if (apply_mask & CFG_DEF_PATH)     detect_set_path_mm(cfg()->path_mm);
                     if (apply_mask & (CFG_DEF_CARRIER | CFG_DEF_PHASE)) cfg_apply_beam();
                     if (apply_mask & CFG_DEF_THRESH)   cfg_apply_threshold();
-                    if (apply_mask & CFG_DEF_SHOT)     cfg_apply_shot();
+                    if (apply_mask & CFG_DEF_SHOT) {
+                        // cfg_apply_shot() reconstructs a config from flash defaults;
+                        // runtime-only controls are not part of that transaction.
+                        const uint16_t high = shot_cfg()->thr_high_delta, low = shot_cfg()->thr_low_delta;
+                        const uint32_t tmo = shot_cfg()->cam_timeout_us;
+                        cfg_apply_shot();
+                        shot_set_runtime_options(high, low, tmo);
+                    }
                 }
                 printf("saved: %s, seq %lu -- calibration and the halt telemetry\n",
                        cfg_source(), (unsigned long)cfg()->seq);
@@ -2109,8 +2116,9 @@ static void cmd_detect(int argc, char **argv) {
         if (argc >= 2 && (!strcmp(argv[1], "arm") || !strcmp(argv[1], "disarm"))) {
             bool on = (argv[1][0] == 'a');
             if (!detect_arm(on)) {
-                if (detect_shot_mode_active())
-                    printf("REFUSED: detector is owned by the shot sequencer. 'shot disarm' first.\n");
+                if (detect_shot_mode_active() || shot_state() != SHOT_IDLE)
+                    printf("REFUSED: detector is blocked while shot sequencer is %s. 'shot disarm' first.\n",
+                           shot_state_name(shot_state()));
                 else
                     printf("REFUSED: +5V rail is open (state %s). Use 'on' first.\n",
                            power_state_name(power_fsm_state()));
@@ -3460,69 +3468,104 @@ static void cmd_shot(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "cfg")) {
         shot_cfg_t c = *shot_cfg();
         if (argc == 2) {
-            printf("shot cfg : hand=%s mode=%s xref=%.2f mm quiet=%lu us min=%lu us tmo=%lu us path=%.2f mm\n",
+            printf("shot cfg : hand=%s mode=%s xref=%.2f mm quiet=%lu us min=%lu us tmo=%lu us thr_high=%u thr_low=%u path=%.2f mm\n",
                    c.hand == STROBE_HAND_LH ? "LH" : "RH",
                    strobe_pattern_mode_name(c.pattern_mode),
                    (double)c.x_ref_mm,
                    (unsigned long)c.quiet_us,
                    (unsigned long)c.min_transit_us,
                    (unsigned long)c.cam_timeout_us,
+                   (unsigned)c.thr_high_delta,
+                   (unsigned)c.thr_low_delta,
                    (double)detect_path_mm());
             return;
         }
         // V132-N1: Refuse shot cfg mutations while armed or in flight so
-        // s_det_fsm.cfg and s_cfg never split-brain.
+        // s_adc_fsm.cfg and s_cfg never split-brain.
         if (shot_state() != SHOT_IDLE) {
             printf("REFUSED: disarm shot first (shot is %s).\n", shot_state_name(shot_state()));
             return;
         }
-        if (s_cfg_default_mask & CFG_DEF_SHOT) {
+        const uint16_t saved_thr_high = c.thr_high_delta;
+        const uint16_t saved_thr_low  = c.thr_low_delta;
+        const uint32_t saved_tmo      = c.cam_timeout_us;
+        const bool runtime_field = !strcmp(argv[2], "thr_high") || !strcmp(argv[2], "thr_low") ||
+                                   !strcmp(argv[2], "tmo");
+        if (!runtime_field && (s_cfg_default_mask & CFG_DEF_SHOT)) {
             shot_cfg_default(&c);
+            c.thr_high_delta = saved_thr_high;
+            c.thr_low_delta  = saved_thr_low;
+            c.cam_timeout_us = saved_tmo;
         }
-        if (argc >= 4 && !strcmp(argv[2], "hand")) {
+        if (argc == 4 && !strcmp(argv[2], "hand")) {
             if (!strcmp(argv[3], "rh") || !strcmp(argv[3], "RH"))      c.hand = STROBE_HAND_RH;
             else if (!strcmp(argv[3], "lh") || !strcmp(argv[3], "LH")) c.hand = STROBE_HAND_LH;
             else { bad_arg("hand", argv[3], "rh or lh"); return; }
-        } else if (argc >= 4 && !strcmp(argv[2], "mode")) {
+        } else if (argc == 4 && !strcmp(argv[2], "mode")) {
             if      (!strcmp(argv[3], "lut"))      c.pattern_mode = STROBE_PAT_LUT;
             else if (!strcmp(argv[3], "short"))    c.pattern_mode = STROBE_PAT_SHORT;
             else if (!strcmp(argv[3], "mixed"))    c.pattern_mode = STROBE_PAT_MIXED;
             else if (!strcmp(argv[3], "upstream")) c.pattern_mode = STROBE_PAT_UPSTREAM;
             else if (!strcmp(argv[3], "custom"))   c.pattern_mode = STROBE_PAT_CUSTOM;
             else { bad_arg("mode", argv[3], "lut|short|mixed|upstream|custom"); return; }
-        } else if (argc >= 4 && !strcmp(argv[2], "xref")) {
+        } else if (argc == 4 && !strcmp(argv[2], "xref")) {
             float mm = 0.0f;
             if (!parse_float(argv[3], &mm) || mm < 1.0f || mm > 100.0f) {
                 bad_arg("xref", argv[3], "1.0..100.0 mm"); return;
             }
             c.x_ref_mm = mm;
-        } else if (argc >= 4 && !strcmp(argv[2], "quiet")) {
+        } else if (argc == 4 && !strcmp(argv[2], "quiet")) {
             uint32_t us = 0u;
             if (!parse_u32_in(argv[3], 10u, DETECT_SHOT_QUIET_US_MAX, &us)) {
                 bad_arg("quiet", argv[3], "10..2000 us"); return;
             }
             c.quiet_us = us;
-        } else if (argc >= 4 && !strcmp(argv[2], "min")) {
+        } else if (argc == 4 && !strcmp(argv[2], "min")) {
             uint32_t us = 0u;
             if (!parse_u32_in(argv[3], 10u, 5000u, &us)) {
                 bad_arg("min", argv[3], "10..5000 us"); return;
             }
             c.min_transit_us = us;
+        } else if (argc == 4 && !strcmp(argv[2], "tmo")) {
+            uint32_t us = 0u;
+            if (!parse_u32_in(argv[3], CAM_TIMEOUT_MIN_US, CAM_TIMEOUT_MAX_US, &us)) {
+                bad_arg("tmo", argv[3], "100..500000 us"); return;
+            }
+            c.cam_timeout_us = us;
+        } else if (argc == 4 && !strcmp(argv[2], "thr_high")) {
+            uint32_t codes = 0u;
+            const uint32_t lo_min = (uint32_t)c.thr_low_delta + DETECT_ADC_HYST_MIN;
+            if (!parse_u32_in(argv[3], lo_min, DETECT_ADC_THR_HIGH_MAX, &codes)) {
+                bad_arg("thr_high", argv[3], "thr_low+32..3900 codes"); return;
+            }
+            c.thr_high_delta = (uint16_t)codes;
+        } else if (argc == 4 && !strcmp(argv[2], "thr_low")) {
+            uint32_t codes = 0u;
+            const uint32_t hi_max = (c.thr_high_delta > DETECT_ADC_HYST_MIN)
+                                  ? (uint32_t)(c.thr_high_delta - DETECT_ADC_HYST_MIN) : 0u;
+            if (hi_max < DETECT_ADC_THR_LOW_MIN ||
+                !parse_u32_in(argv[3], DETECT_ADC_THR_LOW_MIN, hi_max, &codes)) {
+                bad_arg("thr_low", argv[3], "32..thr_high-32 codes"); return;
+            }
+            c.thr_low_delta = (uint16_t)codes;
         } else {
-            printf("usage: shot cfg [hand rh|lh | mode lut|short|mixed|upstream|custom | xref <mm> | quiet <us> | min <us>]\n");
+            printf("usage: shot cfg [hand rh|lh | mode lut|short|mixed|upstream|custom | xref <mm> | quiet <us> | min <us> | tmo <us> | thr_high <codes> | thr_low <codes>]\n");
             return;
         }
-        shot_set_cfg(&c);
-        s_cfg_default_mask &= ~CFG_DEF_SHOT;
-        {
+        if (!runtime_field) {
+            shot_set_cfg(&c);
+            s_cfg_default_mask &= ~CFG_DEF_SHOT;
             pitrac_cfg_t *m = cfg_mut();
             m->x_ref_mm             = c.x_ref_mm;
             m->detect_shot_quiet_us = (uint16_t)c.quiet_us;
             m->detect_shot_min_us   = (uint16_t)c.min_transit_us;
             m->shot_hand            = (uint8_t)c.hand;
             m->shot_pattern_mode    = (uint8_t)c.pattern_mode;
+            printf("shot cfg updated (use 'cfg save' when quiet to persist).\n");
+        } else {
+            shot_set_runtime_options(c.thr_high_delta, c.thr_low_delta, c.cam_timeout_us);
+            printf("shot cfg updated (runtime-only; not persisted in flash).\n");
         }
-        printf("shot cfg updated (use 'cfg save' when quiet to persist).\n");
         return;
     }
     if (argc >= 2 && !strcmp(argv[1], "last")) {
@@ -3538,7 +3581,8 @@ static void cmd_shot(int argc, char **argv) {
                    (unsigned)s->refined.adc_peak, (unsigned)s->refined.adc_baseline,
                    (unsigned)s->refined.adc_sat_samples, (unsigned)s->refined.quality);
             printf("  plan   : v=%.2f m/s (%s)  hand=%s mode=%s bin=",
-                   (double)s->refined.speed_mps, s->refined.speed_valid ? "valid" : "INVALID",
+                   (double)s->refined.speed_mps, !s->refined.speed_valid ? "INVALID" :
+                   (s->refined.quality & DQ_SATURATED) ? "clipped estimate only" : "valid",
                    s->hand == STROBE_HAND_LH ? "LH" : "RH",
                    strobe_pattern_mode_name(s->pattern_mode));
             if (s->lut_bin == STROBE_LUT_NO_BIN) printf("none");
@@ -3564,12 +3608,15 @@ static void cmd_shot(int argc, char **argv) {
     }
     printf("shot state : %s (%s)\n", shot_state_name(shot_state()),
            shot_armed_live() ? "LIVE" : "dry");
-    printf("shot cfg   : hand=%s mode=%s xref=%.2f mm quiet=%lu us min=%lu us\n",
+    printf("shot cfg   : hand=%s mode=%s xref=%.2f mm quiet=%lu us min=%lu us tmo=%lu us thr_high=%u thr_low=%u\n",
            shot_cfg()->hand == STROBE_HAND_LH ? "LH" : "RH",
            strobe_pattern_mode_name(shot_cfg()->pattern_mode),
            (double)shot_cfg()->x_ref_mm,
            (unsigned long)shot_cfg()->quiet_us,
-           (unsigned long)shot_cfg()->min_transit_us);
+           (unsigned long)shot_cfg()->min_transit_us,
+           (unsigned long)shot_cfg()->cam_timeout_us,
+           (unsigned)shot_cfg()->thr_high_delta,
+           (unsigned)shot_cfg()->thr_low_delta);
     printf("usage      : shot [arm [live] | disarm | last | cfg ...]\n");
 }
 

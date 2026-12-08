@@ -648,6 +648,11 @@ bool LoadBoardV4SessionConfigFromJson(
             scfg_out.ready_gate.preview_exposure_us = static_cast<uint32_t>(std::llround(prev_exp));
             any_found = true;
         }
+        bool swap_cams = scfg_out.swap_cameras;
+        if (AsBool(sess->Find("swap_cameras"), swap_cams)) {
+            scfg_out.swap_cameras = swap_cams;
+            any_found = true;
+        }
     }
 
     // Mirror golfer handedness into horizontal flight direction (+X for RH, -X for LH).

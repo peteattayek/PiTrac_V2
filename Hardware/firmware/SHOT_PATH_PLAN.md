@@ -1,6 +1,36 @@
 # The detected-shot path: plan
 
-Written 2026-11-20. **Checkpoint 3 (`1.63`, Round 17, 2026-12-03, branch
+Written 2026-11-20. **Option B (`1.67` r2, 2026-12-08, branch `feature/pitrac-rpi5-integration`,
+uncommitted under `Hardware/firmware/` off `02cca05` — PASSED INDEPENDENT FINAL
+REVIEW `VERDICT: PASS`, 0 blocking, 2 non-blocking doc/comment notes `R2-N1`–`R2-N2`,
+[r2 PASS report](captures/review_2026-12-08_v1.67/INDEPENDENT_REVIEW_v1.67_r2.md); r1
+[FAIL report](captures/review_2026-12-08_v1.67/INDEPENDENT_REVIEW_v1.67.md)
+preserved untouched; offline Prototype-Ready / Bench-Bring-Up gate cleared, NOT
+yet flashed, zero hardware acceptance yet;
+[review brief](captures/review_2026-12-08_v1.67/REVIEW_BRIEF_v1.67.md),
+[acceptance contract](captures/review_2026-12-08_v1.67/ACCEPTANCE.md)):**
+retires `U15` (LM393) / `PIO2 SM0` from the detected-shot path (`shot arm` /
+`shot arm live`) and triggers directly from the running 4-channel
+`ADC_MODE_ARMED` DMA ring (`{5V_IN, TIA, DETECT, MIC}` @ `125 ksps/ch` = `8 us/sample`,
+`4096` samples/ch) via an incremental non-blocking read-only `ch5` cursor
+(`src/adc_engine.[ch]`: `adc_idle_ch5_baseline`, `adc_armed_cursor_sync`,
+`adc_armed_read_ch5_since`, reusing `s_settle_ch5[256]`) and a pure-C11 software
+Schmitt-trigger FSM (`src/detect_shot.[ch]`: runtime-only `shot cfg thr_high|thr_low`,
+pre-arm quiet sync, post-sync monotonicity latch, ns-grid pulse duration,
+sub-sample linear-interpolated fall estimate rounded to whole microseconds +
+closed physical fall bracket, `> 28 ms` blocked-beam discard staying armed, and
+sustained `HPF_HOLD` baseline-drift disarm to `SHOT_IDLE`); adds diagnostic-only
+4:1 clipped-flank Gaussian FWHM recovery (`FWHM = sqrt((w1^2 - w2^2) / 2)`,
+zero planning interval endpoints) in `detect_shot_refine()` when `DQ_SATURATED`
+triggers, with noise-adaptive limb monotonicity, flank flat-shelf rejection
+(`clip_shelf_ok`), 2:1 midpoint check, slow-shot snapshot copy cap
+(`DETECT_SHOT_COPY_MAX_GROUPS = 3840`), and unconditional safe fixed fallback
+(`STROBE_UPSTREAM_DRIVER`, `interval_rejected = true`, no speed-based deadline)
+in `shot.c` whenever `DQ_SATURATED` is set (owner-approved Option B closing r1
+F1), preserving Protocol 5 `LINK_SHOT_REPORT`, `pitrac_link.py`, `config_store`,
+all `.pio` programs, `safe_state.c`, `power_fsm.c`, `strobe_live.c`, and
+retained RAM.
+**Checkpoint 3 (`1.63`, Round 17, 2026-12-03, branch
 `feature/fw-shot-path`, `WP5` live detected shot) PASSED the full independent
 offline confirm review (`0` blocking, 1 minor reporting-label note `V163-N1`;
 [PASS report](captures/review_2026-12-02_v1.63/INDEPENDENT_REVIEW_v1.63.md);

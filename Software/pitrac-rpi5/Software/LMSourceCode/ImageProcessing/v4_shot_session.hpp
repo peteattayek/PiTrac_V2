@@ -78,6 +78,8 @@ struct BoardV4SessionConfig {
     // Board 5 empirical sweep (9 A x 9-15 us motion-frozen flashes): 4x maximizes SpinPredictor
     // match score (0.96-0.97) and bright-limb precision with zero clipping across 9-20 us.
     uint32_t shot_analogue_gain = 4;
+    // Swap physical CSI port / I2C bus assignment between logical CAM0 (Lower/Level) and CAM1 (Upper/-22 deg).
+    bool swap_cameras = false;
     int max_consecutive_recovery_failures = 3;
 };
 

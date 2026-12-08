@@ -360,6 +360,79 @@ bool adc_armed_snapshot(size_t need, uint16_t *ch5, uint16_t *ch7,
     }
     return true;
 }
+static size_t   g_synth_off = 0u;
+static size_t   g_synth_len = 0u;
+static uint64_t g_synth_t0_min = 0u;
+static uint64_t g_synth_t0_max = 0u;
+static uint16_t g_synth_buf[512];
+bool adc_idle_ch5_baseline(uint16_t *scratch, size_t n,
+                           uint16_t *mean_out, uint16_t *p2p_out) {
+    (void)scratch; (void)n;
+    if (g_adc_mode != ADC_MODE_IDLE) return false;
+    if (mean_out) *mean_out = 100u;
+    if (p2p_out)  *p2p_out  = 0u;
+    return true;
+}
+bool adc_armed_cursor_sync(adc_armed_cursor_t *cur) {
+    if (!cur || g_adc_mode != ADC_MODE_ARMED) return false;
+    memset(cur, 0, sizeof *cur);
+    cur->gen = 1u; cur->synced = true; cur->last_read_us = g_now_us;
+    g_synth_off = g_synth_len = 0u;
+    return true;
+}
+bool adc_armed_read_ch5_since(adc_armed_cursor_t *cur, uint16_t *dst,
+                              size_t max_samples, adc_armed_ch5_batch_t *batch) {
+    if (!batch) return false;
+    memset(batch, 0, sizeof *batch);
+    if (!cur || !dst || max_samples == 0u || !cur->synced) {
+        batch->hw_err = true;
+        return false;
+    }
+    batch->rate_hz     = 125000u;
+    batch->t_before_us = g_now_us;
+    batch->t_after_us  = g_now_us;
+    if (g_det_ev_pending && g_synth_len == 0u) {
+        const shot_cfg_t *sc = shot_cfg();
+        const uint16_t base = 100u;
+        const uint16_t thr_lo = (uint16_t)(base + sc->thr_low_delta);
+        const uint16_t delta  = (thr_lo >= 100u) ? 100u : thr_lo;
+        size_t n_high = (size_t)((g_det_ev_next.cmp_transit_us + 4u) / 8u);
+        if (n_high < 1u) n_high = 1u;
+        const size_t q_n = (size_t)((sc->quiet_us + 7u) / 8u) + 1u;
+        g_synth_buf[0] = base;
+        g_synth_buf[1] = (uint16_t)(base + 2u * sc->thr_high_delta);
+        for (size_t i = 2u; i < n_high; i++) g_synth_buf[i] = 2000u;
+        if (n_high >= 2u) g_synth_buf[n_high] = (uint16_t)(thr_lo + delta);
+        g_synth_buf[n_high + 1u] = (uint16_t)(thr_lo - delta);
+        for (size_t i = 0u; i < q_n; i++) g_synth_buf[n_high + 2u + i] = base;
+        g_synth_len = n_high + 2u + q_n;
+        g_synth_off = 0u;
+        const uint64_t want_min = g_det_ev_next.t_last_fall_min_us;
+        const uint64_t want_max = g_det_ev_next.t_last_fall_max_us;
+        const uint64_t span_us  = (uint64_t)n_high * 8u;
+        g_synth_t0_min = (want_min >= span_us + 3u) ? (want_min - span_us - 3u) : 0u;
+        g_synth_t0_max = (want_max >= want_min + 2u && want_max >= span_us + 5u)
+                       ? (want_max - span_us - 5u) : g_synth_t0_min;
+    }
+    if (g_det_ev_pending && g_synth_off < g_synth_len) {
+        const size_t rem = g_synth_len - g_synth_off;
+        const size_t n   = (rem > max_samples) ? max_samples : rem;
+        memcpy(dst, &g_synth_buf[g_synth_off], n * sizeof(uint16_t));
+        batch->count          = n;
+        batch->first_group    = cur->next_group;
+        batch->t_first_min_us = g_synth_t0_min + (uint64_t)g_synth_off * 8u;
+        batch->t_first_max_us = g_synth_t0_max + (uint64_t)g_synth_off * 8u;
+        batch->more_pending   = (rem > n);
+        cur->next_group      += (uint64_t)n;
+        g_synth_off          += n;
+        if (g_synth_off >= g_synth_len) {
+            g_det_ev_pending = false;
+            g_synth_off      = 0u;
+            g_synth_len      = 0u;
+        }
+    }
+    return true;
+}
 
 bool detect_armed(void) { return g_det_armed; }
 bool detect_arm_shot(bool on, struct detect_shot_fsm *fsm) {
@@ -1095,6 +1168,70 @@ static bool f4_post_default_calibration_survives_cfg_save(void) {
     return true;
 }
 
+// Option B (1.67): `shot cfg thr_high` / `thr_low` / `tmo` strict parsing,
+// hysteresis invariants, runtime-only (no flash schema change), and armed refusal.
+static bool option_b_shot_cfg_thresholds_and_guards(void) {
+    boot_all();
+
+    // Defaults: thr_high=180, thr_low=90, printed by `shot cfg` and `shot`.
+    CHECK(shot_cfg()->thr_high_delta == 180u && shot_cfg()->thr_low_delta == 90u);
+    run_cli("shot cfg");
+    CHECK(strstr(g_out, "thr_high=180") != NULL && strstr(g_out, "thr_low=90") != NULL);
+    run_cli("shot");
+    CHECK(strstr(g_out, "thr_high=180") != NULL && strstr(g_out, "thr_low=90") != NULL);
+
+    // Valid runtime updates via strict parse_u32_in:
+    run_cli("shot cfg thr_high 240");
+    CHECK(strstr(g_out, "updated") != NULL && strstr(g_out, "runtime-only") != NULL);
+    CHECK(shot_cfg()->thr_high_delta == 240u && shot_cfg()->thr_low_delta == 90u);
+    run_cli("shot cfg thr_low 120");
+    CHECK(strstr(g_out, "updated") != NULL && shot_cfg()->thr_low_delta == 120u);
+    run_cli("shot cfg tmo 25000");
+    CHECK(strstr(g_out, "updated") != NULL && shot_cfg()->cam_timeout_us == 25000u);
+
+    // Invariant enforcement: thr_low >= 32, thr_high >= thr_low + 32, thr_high <= 3900.
+    run_cli("shot cfg thr_low 31");
+    CHECK(strstr(g_out, "updated") == NULL && shot_cfg()->thr_low_delta == 120u);
+    run_cli("shot cfg thr_high 151"); // 120 + 32 = 152 required
+    CHECK(strstr(g_out, "updated") == NULL && shot_cfg()->thr_high_delta == 240u);
+    run_cli("shot cfg thr_high 152"); // exact boundary succeeds!
+    CHECK(strstr(g_out, "updated") != NULL && shot_cfg()->thr_high_delta == 152u);
+    run_cli("shot cfg thr_low 121");  // 152 - 32 = 120 max -> refused!
+    CHECK(strstr(g_out, "updated") == NULL && shot_cfg()->thr_low_delta == 120u);
+    run_cli("shot cfg thr_high 3901"); // > DETECT_ADC_THR_HIGH_MAX -> refused!
+    CHECK(strstr(g_out, "updated") == NULL && shot_cfg()->thr_high_delta == 152u);
+    // Reject non-numeric & trailing garbage tokens:
+    run_cli("shot cfg thr_high 200abc");
+    CHECK(strstr(g_out, "updated") == NULL && shot_cfg()->thr_high_delta == 152u);
+    run_cli("shot cfg thr_high 200 extra");
+    CHECK(strstr(g_out, "updated") == NULL && shot_cfg()->thr_high_delta == 152u);
+
+    // Runtime-only edits must neither apply pending flash defaults early nor
+    // disappear when an unrelated staged-default save eventually succeeds.
+    run_cli("shot cfg hand lh");
+    run_cli("cfg default");
+    run_cli("shot cfg thr_low 111");
+    CHECK(shot_cfg()->hand == STROBE_HAND_LH && shot_cfg()->thr_low_delta == 111u);
+    run_cli("cfg save");
+    CHECK(strstr(g_out, "saved:") != NULL && shot_cfg()->hand == STROBE_HAND_RH);
+    CHECK(shot_cfg()->thr_high_delta == 152u && shot_cfg()->thr_low_delta == 111u &&
+          shot_cfg()->cam_timeout_us == 25000u);
+    run_cli("shot cfg thr_low 120");
+
+    // Refused while SHOT_ARMED:
+    run_cli("beam on");
+    run_cli("beam duty 5");
+    run_cli("shot arm");
+    CHECK(shot_state() == SHOT_ARMED);
+    run_cli("shot cfg thr_high 300");
+    CHECK(strstr(g_out, "REFUSED") != NULL && shot_cfg()->thr_high_delta == 152u);
+    run_cli("shot cfg thr_low 60");
+    CHECK(strstr(g_out, "REFUSED") != NULL && shot_cfg()->thr_low_delta == 120u);
+    run_cli("shot disarm");
+    CHECK(shot_state() == SHOT_IDLE);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -1106,6 +1243,7 @@ int main(int argc, char **argv) {
         TEST(w1_4_gpio33_rail_safe_and_w1_7_busy_parser),
         TEST(w1_2_w1_6_w1_12_w1_13_cli_guards_and_cfg_default),
         TEST(f4_post_default_calibration_survives_cfg_save),
+        TEST(option_b_shot_cfg_thresholds_and_guards),
 #undef TEST
     };
     if (argc == 2) {

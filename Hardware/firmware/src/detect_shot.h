@@ -30,11 +30,11 @@
 //        duration for contiguous (notch-free) pulses, and is an explicit
 //        sampled-envelope criterion when sub-1 us LOW notches fall between
 //        1 MHz PIO samples (see hardware resolution bounds below).
-//     2. detect_shot_refine() -- 50 %-of-own-peak ADC5 refinement on an
+//     2. detect_shot_refine() -- ADC5 FWHM (or a clipped-flank estimate) on an
 //        IMMUTABLE snapshot copied out of the ARMED ring before switching to
 //        BURST (ARCHITECTURE.md A9 & D2(A)), so speed refinement overlaps the
-//        200 us ADC0 baseline fill and pulse 0. Authoritative ball speed comes
-//        from ADC5 refinement, not from cmp_transit_us.
+//        200 us ADC0 baseline fill. A clipped estimate is never a planning
+//        speed; the shot uses the fixed fallback regardless of the fit.
 
 #ifndef PITRAC_DETECT_SHOT_H
 #define PITRAC_DETECT_SHOT_H
@@ -48,6 +48,10 @@
 #define DETECT_SHOT_MIN_TRANSIT_US_DEFAULT  100u    // rejects sub-100 us glitches
 #define DETECT_SHOT_QUIET_US_DEFAULT         50u    // de-chatter window (retune from WP0.3)
 #define DETECT_SHOT_QUIET_US_MAX           2000u    // never slower than bench coalescer
+// Limit the moving-ring shot copy to 30.72 ms, leaving 256 groups (about
+// 2 ms before alignment/retirement) for DMA to advance. The actual lap check
+// still vetoes any overtake; this reserve is not a measured copy WCET.
+#define DETECT_SHOT_COPY_MAX_GROUPS        3840u
 #define DETECT_SHOT_SNAP_MAX_SAMPLES       4096u    // per channel (ch5 + ch7 = 16 KB)
 
 // Cycle-accurate bounds and hardware resolution contract of detect_transit
@@ -121,11 +125,12 @@ typedef struct detect_shot_event {
     uint64_t t_first_fall_max_us; // upper bound on first fragment's physical falling edge
     uint64_t t_last_fall_min_us;  // lower bound on final fragment's physical falling edge
     uint64_t t_last_fall_max_us;  // upper bound on final fragment's physical falling edge
+    uint64_t t_last_fall_est_us;  // nominal ADC interpolation, not a physical bound (PIO: interval midpoint)
     uint64_t fall_uncertainty_us; // t_last_fall_max_us - t_last_fall_min_us
     uint64_t t_ref_us;            // timestamp when quiet confirmation closed (event fired)
     uint64_t age_us;              // t_ref_us - t_last_fall_max_us (min age; max = age_us + uncertainty)
-    uint32_t cmp_transit_us;      // cumulative 1 MHz-sampled HIGH envelope (sum of W_min(ticks))
-    uint32_t raw_ticks;           // cumulative raw PIO ticks
+    uint32_t cmp_transit_us;      // Protocol 5 width: sampled HIGH (legacy PIO) or summed ADC Schmitt width
+    uint32_t raw_ticks;           // cumulative raw PIO ticks (zero on ADC path)
     uint32_t max_low_upper_us;    // largest proven upper bound L_max on merged LOW gaps (< quiet_us)
     uint16_t fragments;           // number of fragments merged in this pass
 } detect_shot_event_t;
@@ -242,6 +247,120 @@ bool detect_shot_poll_bounded(detect_shot_fsm_t *fsm,
                               detect_shot_event_t *out);
 
 // ---------------------------------------------------------------------------
+// Option B (1.67): Pure-C11 Software Schmitt-Trigger FSM on ADC5 (ch5)
+//
+// Retires U15 (LM393) / PIO2 SM0 from the detected-shot trigger path and
+// triggers directly from chronological 125 ksps ch5 samples read out of the
+// running ADC_MODE_ARMED {5V_IN, TIA, DETECT, MIC} ring.
+//
+// Thresholds are relative to the settled pre-ball baseline `base_code`:
+//   - thr_high = base_code + thr_high_delta  (default +180 codes ~ +145 mV)
+//   - thr_low  = base_code + thr_low_delta   (default  +90 codes ~  +73 mV)
+//   - Invariants: thr_low_delta >= 32, thr_high_delta >= thr_low_delta + 32,
+//                 base_code + thr_high_delta < DETECT_SAT_CODE.
+//
+// Policies:
+//   - Pre-arm quiet sync: starts in DSHOT_ADC_SYNC_QUIET and requires
+//     observing ch5 <= base_code + thr_low_delta before allowing IN_PULSE.
+//   - Blocked beam (> DETECT_ADC_BLOCKED_MAX_US = 28 ms): discards the
+//     blocked pass and enters DSHOT_ADC_BLOCKED_WAIT, staying armed until
+//     quiet_us of ch5 <= thr_low clears back to DSHOT_ADC_IDLE.
+//   - Excessive HPF_HOLD baseline drift while IDLE: if the 256-sample block
+//     mean deviates from base_code by >= 3/4 * thr_low_delta for >= 25
+//     consecutive blocks (~51.2 ms @ 125 ksps), returns DSHOT_ADC_DRIFT_FAULT
+//     so shot.c cleanly disarms to SHOT_IDLE.
+// ---------------------------------------------------------------------------
+
+#define DETECT_ADC_THR_HIGH_DEFAULT     180u   // +145 mV above baseline
+#define DETECT_ADC_THR_LOW_DEFAULT       90u   // +73 mV above baseline
+#define DETECT_ADC_THR_LOW_MIN           32u   // minimum low threshold delta
+#define DETECT_ADC_HYST_MIN              32u   // minimum thr_high - thr_low hysteresis
+#define DETECT_ADC_THR_HIGH_MAX        3900u   // bounded below DETECT_SAT_CODE (4080)
+#define DETECT_ADC_BLOCKED_MAX_US     28000u   // ring ceiling for blocked-beam discard
+#define DETECT_ADC_DRIFT_BLOCK_SAMPLES  256u   // 2.048 ms @ 125 ksps per idle drift block
+#define DETECT_ADC_DRIFT_BLOCKS          25u   // 51.2 ms sustained idle baseline drift -> fault
+
+typedef enum {
+    DSHOT_ADC_SYNC_QUIET = 0, // pre-arm / post-overrun quiet sync: wait for ch5 <= thr_low
+    DSHOT_ADC_IDLE,           // armed & quiet: watching for ch5 >= thr_high and HPF drift
+    DSHOT_ADC_IN_PULSE,       // active pulse: crossed >= thr_high, waiting for <= thr_low
+    DSHOT_ADC_QUIET_WAIT,     // fell <= thr_low: confirming quiet_us without re-crossing
+    DSHOT_ADC_BLOCKED_WAIT,   // pulse exceeded 28 ms ceiling: discarded, waiting for quiet clear
+} detect_adc_state_t;
+
+typedef enum {
+    DSHOT_ADC_NONE = 0,       // batch processed cleanly, no event emitted
+    DSHOT_ADC_EMITTED,        // qualifying pass closed and populated in *ev_out
+    DSHOT_ADC_DRIFT_FAULT,    // sustained HPF_HOLD baseline drift in IDLE -> disarm to SHOT_IDLE
+} detect_adc_step_t;
+
+typedef struct {
+    uint32_t min_transit_us;  // minimum active pulse duration to accept (default 100 us)
+    uint32_t quiet_us;        // required uninterrupted <= thr_low window (default 50 us)
+    uint16_t thr_high_delta;  // rising threshold delta above base_code (codes)
+    uint16_t thr_low_delta;   // falling threshold delta above base_code (codes)
+} detect_adc_cfg_t;
+
+typedef struct {
+    detect_adc_cfg_t   cfg;
+    detect_adc_state_t state;
+    uint16_t           base_code;
+    uint16_t           thr_high;
+    uint16_t           thr_low;
+    uint16_t           pulse_peak;
+    uint16_t           fragments;
+    uint16_t           v_prev;
+    uint16_t           idle_blk_n;
+    uint16_t           idle_drift_blks;
+    uint32_t           idle_blk_sum;
+    uint32_t           seq;
+    uint32_t           glitches_rejected;
+    uint32_t           blocked_discarded;
+    uint32_t           overruns;
+    uint32_t           drift_faults;
+    uint32_t           active_high_ns;  // summed on the sample grid; round only after merging
+    uint32_t           max_low_upper_us;
+    uint64_t           expected_group;
+    uint64_t           pulse_start_group;
+    uint64_t           quiet_start_group;
+    uint64_t           seg_start_group;
+    uint32_t           rise_lead_ns;    // interpolated rise to first high sample
+    uint64_t           fall_est_us;
+    uint64_t           t_prev_min_us;
+    uint64_t           t_prev_max_us;
+    uint64_t           t_first_fall_min_us;
+    uint64_t           t_first_fall_max_us;
+    uint64_t           t_last_fall_min_us;
+    uint64_t           t_last_fall_max_us;
+    bool               initialized;
+    bool               have_prev;
+    bool               quiet_run_active;
+} detect_adc_fsm_t;
+
+bool detect_adc_thresholds_valid(uint16_t base_code,
+                                 uint16_t thr_high_delta,
+                                 uint16_t thr_low_delta);
+void detect_adc_cfg_default(detect_adc_cfg_t *cfg);
+bool detect_adc_init(detect_adc_fsm_t *fsm, const detect_adc_cfg_t *cfg, uint16_t base_code);
+void detect_adc_note_overrun(detect_adc_fsm_t *fsm);
+
+// Feed a chronological (oldest-first) batch of ch5 samples from
+// adc_armed_read_ch5_since(). Returns DSHOT_ADC_EMITTED on the exact sample
+// where quiet_us confirms a qualifying pulse (stopping early and storing the
+// number of samples consumed in *consumed_out when non-NULL),
+// DSHOT_ADC_DRIFT_FAULT if sustained HPF_HOLD idle baseline drift is detected,
+// or DSHOT_ADC_NONE otherwise.
+detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
+                                        const uint16_t *samples,
+                                        size_t count,
+                                        uint64_t first_group,
+                                        uint64_t t_first_min_us,
+                                        uint64_t t_first_max_us,
+                                        uint32_t rate_hz,
+                                        detect_shot_event_t *ev_out,
+                                        size_t *consumed_out);
+
+// ---------------------------------------------------------------------------
 // Snapshot-based ADC5 refinement (decoupled from live DMA ring; A9 / D2(A))
 // ---------------------------------------------------------------------------
 
@@ -262,17 +381,17 @@ typedef struct {
 
 typedef struct {
     uint16_t quality;          // detect_quality_t bitmask (DQ_*)
-    uint32_t adc_transit_ns;   // 50 %-of-own-peak interpolated width (ns); 0 if invalid
-    uint32_t adc_transit_lo_ns;// inner crossing-bracket width at thr_hi (ns); <= adc_transit_ns
-    uint32_t adc_transit_hi_ns;// outer crossing-bracket width at thr_lo (ns); >= adc_transit_ns
+    uint32_t adc_transit_ns;   // measured FWHM or diagnostic 4:1 estimate when clipped; 0 if unavailable
+    uint32_t adc_transit_lo_ns;// inner crossing bound (ns); both width bounds zero if clipped
+    uint32_t adc_transit_hi_ns;// outer crossing bound (ns); not a bound on a hidden peak
     uint16_t adc_peak;         // peak above baseline (codes)
     uint16_t adc_baseline;     // pre-bump baseline (codes)
     uint16_t adc_sat_samples;  // samples >= DETECT_SAT_CODE
     int16_t  adc_asym_q8;      // (midpoint - peak) / span, Q8
-    float    speed_mps;        // path_mm / adc_transit_ns when speed_valid, else 0
-    float    speed_lo_mps;     // lower speed bound from adc_transit_hi_ns when speed_valid, else 0
-    float    speed_hi_mps;     // upper speed bound from adc_transit_lo_ns when speed_valid, else 0
-    bool     speed_valid;      // true only when path_mm > 0 and no disqualifying DQ_* flag
+    float    speed_mps;        // nominal speed when speed_valid, else 0; diagnostic only if saturated
+    float    speed_lo_mps;     // lower planning bound; both speed bounds zero if unavailable/clipped
+    float    speed_hi_mps;     // upper planning bound from the observed unclipped crossings
+    bool     speed_valid;      // finite nominal speed available; does NOT authorize a clipped plan
 } detect_shot_refined_t;
 
 // Compute how many raw ARMED-rate (125 ksps in 4-ch Option B) samples per
@@ -281,7 +400,7 @@ typedef struct {
 size_t detect_shot_needed_samples(uint32_t cmp_transit_us, uint16_t fragments,
                                   uint64_t age_us, uint32_t raw_rate_hz);
 
-// Run 50 %-of-own-peak refinement on an immutable snapshot for a point age_us.
+// Refine the measured FWHM (or diagnostic-only 4:1 clipped estimate) at a point age_us.
 // Always preserves DQ_CHATTER when fragments > 1, even on DQ_NO_ADC (V130-N2).
 uint16_t detect_shot_refine(const detect_shot_snap_t *snap,
                             uint32_t cmp_transit_us,
@@ -290,7 +409,7 @@ uint16_t detect_shot_refine(const detect_shot_snap_t *snap,
                             float path_mm,
                             detect_shot_refined_t *out);
 
-// Run 50 %-of-own-peak refinement bound to the event's feasible fall interval
+// Refine the same measurement bound to the event's feasible fall interval
 // [ev->t_last_fall_min_us, ev->t_last_fall_max_us] at snapshot time
 // snap->t_snap_us (V130-F6). Accounts for both ev->fall_uncertainty_us and
 // elapsed offset (snap->t_snap_us - ev->t_ref_us). Rejects inconsistent clocks,

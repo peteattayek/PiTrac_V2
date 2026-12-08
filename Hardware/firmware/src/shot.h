@@ -19,15 +19,19 @@
 //     PIO0 (strobe_gated_arm()). A camera timeout latches FAULT_CAM_TIMEOUT
 //     and proves the strobe gate stayed closed.
 //   - DETECTED shots (`shot arm`, `shot arm live`, `shot disarm|last|cfg`) arm
-//     the HPF (HPF_HOLD), exclusive PIO2 SM0 shot mode (detect_arm_shot()), and
-//     4-ch ADC_MODE_ARMED ({5V_IN, TIA, DETECT, MIC} @ 125 ksps/ch, keeping
-//     +5V_IN fresh). Plain `shot arm` stays strictly DRY ONLY (refused while
-//     live strobe mode is armed); explicit `shot arm live` enters monitored
-//     HPF_TRACK baseline settling (`SHOT_SETTLING`), then fires a two-phase
-//     live burst (first 30 ms watched on ADC0 in `ADC_MODE_BURST` with
-//     hardware-bounded IDLE handoff, optional unwatched tail up to 150 ms
-//     authorized only after Phase A passes `STROBE_VERDICT_OK` and schedule-
-//     matched load proof).
+//     the HPF (HPF_HOLD) and 4-ch ADC_MODE_ARMED ({5V_IN, TIA, DETECT, MIC} @
+//     125 ksps/ch, keeping +5V_IN fresh) and trigger directly from a pure-C11
+//     software Schmitt-trigger FSM on incremental ch5 DMA samples (Option B,
+//     retiring U15 / PIO2 SM0 from the detected-shot path while remaining
+//     mutually exclusive with bench `detect arm`). Plain `shot arm` stays
+//     strictly DRY ONLY (refused while live strobe mode is armed); explicit
+//     `shot arm live` enters monitored HPF_TRACK baseline settling
+//     (`SHOT_SETTLING`), then fires a two-phase live burst (first 30 ms
+//     watched on ADC0 in `ADC_MODE_BURST` with hardware-bounded IDLE handoff,
+//     optional unwatched tail up to 150 ms authorized only after Phase A
+//     passes `STROBE_VERDICT_OK` and schedule-matched load proof).
+//   - A saturated detected shot can report a nominal flank speed but always
+//     uses the fixed upstream driver fallback, never a speed-based deadline.
 //   - Every state that waits has a deadline (audit SHOT-01).
 //
 // ---------------------------------------------------------------------------
@@ -65,15 +69,18 @@
 typedef struct {
     float                 x_ref_mm;       // calibrated reference x (mm past sheet center)
     uint32_t              quiet_us;       // detect_shot quiet window (us)
-    uint32_t              min_transit_us; // detect_shot min 1 MHz-sampled HIGH envelope (us)
+    uint32_t              min_transit_us; // detect_shot min active pulse duration (us)
     strobe_hand_t         hand;           // STROBE_HAND_RH or STROBE_HAND_LH
     strobe_pattern_mode_t pattern_mode;   // STROBE_PAT_LUT .. STROBE_PAT_CUSTOM
     uint32_t              cam_timeout_us; // camera handshake wait timeout (us)
+    uint16_t              thr_high_delta; // runtime-only Schmitt rising delta above base (codes)
+    uint16_t              thr_low_delta;  // runtime-only Schmitt falling delta above base (codes)
     strobe_profile_t      custom;         // explicit profile when pattern_mode == CUSTOM
 } shot_cfg_t;
 
 void shot_cfg_default(shot_cfg_t *out);
 const shot_cfg_t *shot_cfg(void);
+void shot_set_runtime_options(uint16_t high, uint16_t low, uint32_t timeout_us);
 void shot_set_cfg(const shot_cfg_t *cfg);
 
 // F7/F8: Monitored post-beam-on optical baseline settling criteria in HPF_TRACK
@@ -186,7 +193,7 @@ typedef struct {
     uint8_t               lut_bin;        // 0..100, or 0xFF if none/fallback
     uint8_t               lut_flags;      // STROBE_LUT_F_* (actual table/custom flags; never overloaded for interval uncertainty)
     bool                  used_fallback;  // D4 upstream driver fallback used
-    bool                  interval_rejected; // V141-N1: fallback triggered by [speed_lo, speed_hi] plan/timing uncertainty
+    bool                  interval_rejected; // V141-N1: fallback: clipped peak or non-equivalent plans across the speed interval
     bool                  late;           // true if target fire deadline was missed at PIO trigger-rise boundary
     uint32_t              first_delay_us; // actual delay programmed at PIO trigger-rise boundary (ref: physical fall midpoint)
     uint32_t              analysis_us;    // physical fall ref -> PIO trigger-rise launch elapsed (incl. delivery, refine, plan, strobe arm, cam setup)

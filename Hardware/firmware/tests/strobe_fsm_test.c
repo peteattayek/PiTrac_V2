@@ -276,6 +276,25 @@ bool adc_armed_snapshot(size_t need, uint16_t *ch5, uint16_t *ch7,
     if (meta) memset(meta, 0, sizeof *meta);
     return false;
 }
+bool adc_idle_ch5_baseline(uint16_t *scratch, size_t n,
+                           uint16_t *mean_out, uint16_t *p2p_out) {
+    (void)scratch; (void)n;
+    if (mean_out) *mean_out = 100u;
+    if (p2p_out)  *p2p_out  = 0u;
+    return true;
+}
+bool adc_armed_cursor_sync(adc_armed_cursor_t *cur) {
+    if (!cur) return false;
+    memset(cur, 0, sizeof *cur);
+    cur->gen = 1u; cur->synced = true;
+    return true;
+}
+bool adc_armed_read_ch5_since(adc_armed_cursor_t *cur, uint16_t *dst,
+                              size_t max_samples, adc_armed_ch5_batch_t *batch) {
+    (void)cur; (void)dst; (void)max_samples;
+    if (batch) memset(batch, 0, sizeof *batch);
+    return true;
+}
 void panel_onboard_update(void) { }
 void panel_update(void) { }
 void safe_state_pi_shutdown_line(pi_line_t mode) { (void)mode; }

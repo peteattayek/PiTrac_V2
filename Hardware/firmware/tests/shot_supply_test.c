@@ -357,7 +357,10 @@ static void dma_channel_set_config(int ch, const dma_channel_config *c, bool tri
 static void dma_channel_set_read_addr(int ch, const volatile void *a, bool trig) { (void)ch; (void)a; (void)trig; }
 static void dma_channel_set_write_addr(int ch, volatile void *a, bool trig) { (void)ch; (void)a; (void)trig; }
 static uint32_t dma_encode_endless_transfer_count(void) { return 0xF0000000u; }
-static void dma_channel_set_trans_count(int ch, uint32_t cnt, bool trig) { (void)ch; (void)cnt; (void)trig; }
+static void dma_channel_set_trans_count(int ch, uint32_t cnt, bool trig) {
+    (void)cnt;
+    if (trig) mock_dma.ch[ch].ctrl_trig |= DMA_CH0_CTRL_TRIG_EN_BITS | DMA_CH0_CTRL_TRIG_BUSY_BITS;
+}
 static mock_dma_ch_t *dma_channel_hw_addr(int ch) { return &mock_dma.ch[ch]; }
 void dma_channel_configure(uint ch, const dma_channel_config *c, volatile void *dst,
                            const volatile void *src, uint count, bool trig) {
@@ -378,9 +381,76 @@ static void adc_run(bool on) {
 // V132-F6: ALL production ADC ownership/observer/mode/ring/capture functions
 // (adc_engine_set_shot_owned, adc_engine_shot_owned,
 //  adc_engine_bench_capture_active, adc_engine_mode, adc_ring_running,
-//  adc_capture, adc_read_avg, adc_5vin_read, adc_armed_snapshot, ...)
+//  adc_capture, adc_read_avg, adc_5vin_read, adc_armed_snapshot,
+//  adc_idle_ch5_baseline, adc_armed_cursor_sync, adc_armed_read_ch5_since)
 // are extracted VERBATIM from src/adc_engine.c below!
+#define adc_armed_read_ch5_since prod_adc_armed_read_ch5_since
 #include "adc_snap_extract.c"
+#undef adc_armed_read_ch5_since
+
+static size_t   g_synth_off = 0u;
+static size_t   g_synth_len = 0u;
+static uint64_t g_synth_t0_min = 0u;
+static uint64_t g_synth_t0_max = 0u;
+static uint16_t g_synth_buf[1024];
+
+bool adc_armed_read_ch5_since(adc_armed_cursor_t *cur, uint16_t *dst,
+                              size_t max_samples, adc_armed_ch5_batch_t *batch) {
+    if (!g_det_ev_pending) {
+        return prod_adc_armed_read_ch5_since(cur, dst, max_samples, batch);
+    }
+    if (!batch) return false;
+    memset(batch, 0, sizeof *batch);
+    if (!cur || !dst || max_samples == 0u || !cur->synced) {
+        batch->hw_err = true;
+        return false;
+    }
+    batch->rate_hz     = 125000u;
+    batch->t_before_us = g_now_us;
+    batch->t_after_us  = g_now_us;
+    if (g_synth_len == 0u) {
+        const shot_cfg_t *sc = shot_cfg();
+        const uint16_t base   = 100u;
+        const uint16_t thr_lo = (uint16_t)(base + sc->thr_low_delta);
+        const uint16_t delta  = (thr_lo >= 100u) ? 100u : thr_lo;
+        size_t n_high = (size_t)((g_det_ev_next.cmp_transit_us + 4u) / 8u);
+        if (n_high < 1u) n_high = 1u;
+        const size_t q_n = (size_t)((sc->quiet_us + 7u) / 8u) + 1u;
+        if (n_high + q_n + 4u > sizeof(g_synth_buf) / sizeof(g_synth_buf[0])) {
+            n_high = (sizeof(g_synth_buf) / sizeof(g_synth_buf[0])) - q_n - 4u;
+        }
+        g_synth_buf[0] = base;
+        g_synth_buf[1] = (uint16_t)(base + 2u * sc->thr_high_delta);
+        for (size_t i = 2u; i < n_high; i++) g_synth_buf[i] = 2000u;
+        if (n_high >= 2u) g_synth_buf[n_high] = (uint16_t)(thr_lo + delta);
+        g_synth_buf[n_high + 1u] = (uint16_t)(thr_lo - delta);
+        for (size_t i = 0u; i < q_n; i++) g_synth_buf[n_high + 2u + i] = base;
+        g_synth_len = n_high + 2u + q_n;
+        g_synth_off = 0u;
+        const uint64_t want_min = g_det_ev_next.t_last_fall_min_us;
+        const uint64_t want_max = g_det_ev_next.t_last_fall_max_us;
+        const uint64_t span_us  = (uint64_t)n_high * 8u;
+        g_synth_t0_min = (want_min >= span_us + 3u) ? (want_min - span_us - 3u) : 0u;
+        g_synth_t0_max = (want_max >= want_min + 2u && want_max >= span_us + 5u)
+                       ? (want_max - span_us - 5u) : g_synth_t0_min;
+    }
+    const size_t rem = g_synth_len - g_synth_off;
+    const size_t n   = (rem > max_samples) ? max_samples : rem;
+    memcpy(dst, &g_synth_buf[g_synth_off], n * sizeof(uint16_t));
+    batch->count          = n;
+    batch->first_group    = cur->next_group;
+    batch->t_first_min_us = g_synth_t0_min + (uint64_t)g_synth_off * 8u;
+    batch->t_first_max_us = g_synth_t0_max + (uint64_t)g_synth_off * 8u;
+    batch->more_pending   = (rem > n);
+    cur->next_group      += (uint64_t)n;
+    g_synth_off          += n;
+    if (g_synth_off >= g_synth_len) {
+        g_det_ev_pending = false;
+        g_synth_off      = 0u;
+        g_synth_len      = 0u;
+    }
+    return true;
+}
 
 static void fill_ring_5vin(uint16_t code_ch1) {
     for (size_t i = 0; i < ADC_RING_SAMPLES; i += 4u) {
@@ -412,6 +482,8 @@ static void reset_all(void) {
     g_hpf_mode = HPF_TRACK;
     g_path_mm = 40.0f;
     g_det_ev_pending = false;
+    g_synth_off = 0u;
+    g_synth_len = 0u;
     g_ring_moving = true;
     g_ring_w = 8192u;
     g_ring_step = 4u;
@@ -927,8 +999,8 @@ static bool v135_f1_high_shoulder_through_planner(void) {
     const struct { int kind; uint8_t expect_bin; } pos[] = {
         { 0, 73u }, // S=100 single rectangle 450..517=2100 -> 73.5 m/s -> bin 73
         { 1, 35u }, // S=2100 single rectangle 376..517=2100 -> 35.2 m/s -> bin 35
-        { 2, 20u }, // clean triangular FWHM=250 -> 20.0 m/s -> bin 20
-        { 3, 20u }, // saturated Gaussian 3x -> bin 20 (with DQ_SATURATED)
+        { 2, 20u }, // clean triangular FWHM=244 -> 20.49 m/s -> bin 20
+        { 3, STROBE_LUT_NO_BIN }, // clipped Gaussian: 25.51 m/s nominal only; fixed fallback
     };
     for (size_t pi = 0; pi < sizeof(pos) / sizeof(pos[0]); pi++) {
         reset_all();
@@ -943,7 +1015,7 @@ static bool v135_f1_high_shoulder_through_planner(void) {
         ring_cad_seed(g_now_us - 24u, g_now_us - 24u, 0u, 0u);
         s_ring_last_poll_us = g_now_us - 24u;
         g_ring_moving = true;
-        const double sigma = 200.0 / (2.0 * sqrt(2.0 * log(2.0)));
+        const double sigma = 196.0 / (2.0 * sqrt(2.0 * log(2.0)));
         for (size_t k = 0u; k < 2048u; k++) {
             uint16_t val = 100u;
             if (pos[pi].kind == 0) {
@@ -977,13 +1049,13 @@ static bool v135_f1_high_shoulder_through_planner(void) {
         shot_step(); shot_step(); shot_step(); shot_step();
         const shot_result_t *r = shot_last_ref();
         CHECK(r != NULL && r->end == SHOT_END_FIRED);
-        CHECK(r->refined.speed_valid && !r->used_fallback);
+        CHECK(r->refined.speed_valid && r->lut_bin == pos[pi].expect_bin);
         if (pos[pi].kind == 3) {
-            CHECK((r->refined.quality & DQ_SATURATED) != 0u && r->lut_bin != STROBE_LUT_NO_BIN);
-        } else if (pos[pi].kind == 2) {
-            CHECK(fabsf(r->refined.speed_mps - 20.49f) < 0.3f && r->lut_bin == 20u);
+            CHECK((r->refined.quality & DQ_SATURATED) && r->used_fallback && r->interval_rejected);
+            CHECK(fabsf(r->refined.speed_mps - 25.51f) < 0.3f && r->first_delay_us == 0u);
         } else {
-            CHECK(r->lut_bin == pos[pi].expect_bin);
+            CHECK(!(r->refined.quality & DQ_SATURATED) && !r->used_fallback && !r->interval_rejected);
+            if (pos[pi].kind == 2) CHECK(fabsf(r->refined.speed_mps - 20.49f) < 0.3f);
         }
     }
     return true;
