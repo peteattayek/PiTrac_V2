@@ -335,6 +335,7 @@ if(PITRAC_PIOASM)
             f4_post_default_calibration_survives_cfg_save
             option_b_shot_cfg_thresholds_and_guards
             v168_cli_hpf_clip_mic_cfg_and_last
+            v169_cli_disarm_reason_tmo_default_and_aperiodic_prof
         )
             add_test(NAME cliopt.${test} COMMAND cli_optical_test ${test})
         endforeach()
@@ -416,6 +417,7 @@ if(PITRAC_PIOASM)
             v141_f3_terminal_reentry_through_planner
             v142_f1_translation_invariance_through_planner
             v142_f2_interior_nonmonotonic_launch_timing
+            v169_item4_nonuniform_lut_slot_coeff_plan_interval
         )
             add_test(NAME shotsupply.${test} COMMAND shot_supply_test ${test})
         endforeach()
@@ -431,6 +433,7 @@ if(PITRAC_PIOASM)
                     ${pio_gen}/adc_live_extract.c
                     ${CMAKE_CURRENT_LIST_DIR}/../src/adc_engine.c
                     "#ADC_CLK_HZ,#V5IN_FRESH_SAMPLES,#V5IN_FRESH_TIMEOUT_US,#ADC_PRE_STOP_RECOVERY_US,#ADC_ARMED_CADENCE_MAX_DEFICIT_SAMPLES,#ADC_ARMED_CADENCE_MAX_PHASE_US,#ADC_ARMED_HISTORY_FLUSH_US,#ADC_CAD_HIST_LEN,#ADC_CAD_HIST_STEP_US,$s_armed_reprime_words,$s_ring_cad_cache_gen,$s_ring_cad_cache_head,$s_ring_cad_cache_count,$s_ring_cad_p_lo_max,$s_ring_cad_p_hi_min,mask_lowest_channel,mask_popcount,rate_of_div,adc_capture_rate_for,adc_fifo_drain_bounded,adc_quiesce,adc_quiesce_sync,adc_read_single_bounded,adc_engine_set_shot_owned,adc_engine_shot_owned,adc_engine_bench_capture_active,ring_stop,ring_start,adc_ring_running,ring_slot_in_mask,active_ring_write_index,active_ring_track_locked,active_ring_snapshot,adc_ring_written,adc_retire_stop_alarm_locked,adc_burst_stop_cb,adc_ring_cancel_burst_stop,adc_ring_release_frozen_burst,adc_ring_supply_health,adc_ring_supply_healthy,adc_ring_dma_is_unsafe,adc_ring_on_idle_handoff,adc_ring_request_en_snap,adc_ring_en_snap_ready,adc_ring_arm_burst_stop,adc_ring_arm_pre_burst_stop,adc_ring_convert_stop_to_recovery,adc_ring_bind_burst_stop_gen,adc_ring_retarget_burst_stop,adc_ring_burst_stopped,adc_ring_burst_stop_armed_for,adc_ring_total_samples,active_ring_newest_of,ring_newest_of,active_ring_valid_ch,adc_ring_channel_rate_hz,adc_ring_depth,adc_ring_view,adc_ring_view_valid,adc_ring_avg,adc_ring_history,ring_hw_bad,ring_cad_seed,ring_cad_recompute_extrema,ring_cad_read_window_locked,adc_ring_poll_wrap,adc_armed_snapshot,shot_stream_running,adc_idle_ch5_baseline,adc_armed_cursor_sync,adc_armed_read_ch5_since,adc_engine_start_mode_stopped,adc_engine_set_mode,adc_engine_start_burst_nb,adc_engine_mode,adc_ring_freeze_copy,adc_ring_nb_stop_begin,adc_ring_nb_stop_pending,adc_engine_start_idle_if_stopped,adc_ring_convert_and_begin_nb_stop,adc_engine_ensure_idle_nb,adc_engine_service,adc_ring_nb_stop_poll,adc_ring_nb_copy,adc_read_avg_safe,adc_read_avg,adc_read_volts,$s_5vin_last_code,adc_5vin_latch_ok,adc_5vin_sustained_ok,adc_5vin_sustained_recover_ok,v5in_record,adc_restart_idle_handoff_ring,adc_5vin_read,adc_rail_latched"
+                    ${CMAKE_CURRENT_LIST_DIR}/../src/adc_engine.c adc_5vin_reentry_poll
             DEPENDS ${CMAKE_CURRENT_LIST_DIR}/../src/adc_engine.c
                     ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
             VERBATIM
@@ -551,6 +554,14 @@ if(PITRAC_PIOASM)
             v168_upgrade_a_live_hpf_track_hold_and_drift_fault
             v168_upgrade_b_clip_fallback_hybrid_estimate_live_and_proto5
             v168_upgrade_c_live_mic_scoring_and_proto5_invariance
+            v169_item1_board5_decay_bounce_and_disarm_reasons
+            v169_item2_cam_timeout_default_max_cam_and_post_launch_budget
+            v169_item3_fast_shot_burst_overlap_before_analysis_and_slow_dwell
+            v169_item4_watch_plan_sweep_2_to_100_mps
+            v169_f1_skipped_slot_lut_default_4ms_dry_and_live
+            v169_f1_prefire_supply_reentry_and_slow_short_timeout
+            v169_r2_f1_short_mode_tight_restart_window_and_refusals
+            v169_staged_burst_short_camera_windows
         )
             add_test(NAME shotlive.${test} COMMAND shot_live_test ${test})
         endforeach()
@@ -948,6 +959,7 @@ foreach(test IN ITEMS
     v126_f4_one_pulse_span_limit
     first_delay_geometry
     v130_n2_non_lut_sentinel_and_custom_err
+    v169_item4_aperiodic_positions_and_10us_defaults
 )
     add_test(NAME profile.${test} COMMAND strobe_profile_test ${test})
 endforeach()

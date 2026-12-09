@@ -312,32 +312,36 @@ V2ProcessedShot ProcessJoinedShotBundle(
             out.validity.hla = true;
 
             // Same-camera spin estimation (strictly CAM0-CAM0 or CAM1-CAM1 — NEVER cross-camera!).
-            // Evaluates CAM0 and CAM1 independently and picks the valid same-camera estimate with
-            // the higher match_score so a glare/clipped view on one camera does not drop spin.
-            if (spin_predict_fn && matched.size() >= 2 && pm.relative_dt_us.size() >= 2) {
-                const auto& mA = matched[0];
-                const auto& mB = matched[1];
-                const double dt_sec = (pm.relative_dt_us[1] - pm.relative_dt_us[0]) * 1e-6;
-                if (dt_sec > 1e-6) {
-                    const Mat3d R_world_from_cam1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
-                    struct CamSpinCand {
-                        CameraRole role;
-                        const BallDetection2D& det1;
-                        const BallDetection2D& det2;
-                        Vec3d pos1_m;
-                        Vec3d pos2_m;
-                        Mat3d R_world_from_cam;
-                    };
+            // Evaluates consecutive matched pairs on CAM0 and CAM1 independently and picks the
+            // valid same-camera estimate with the highest match_score so a dim/clipped/blurred
+            // leading flash or glare on one camera does not drop spin.
+            if (spin_predict_fn && matched.size() >= 2 && pm.relative_dt_us.size() == matched.size()) {
+                const Mat3d R_world_from_cam1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+                struct CamSpinCand {
+                    CameraRole role;
+                    const BallDetection2D& det1;
+                    const BallDetection2D& det2;
+                    Vec3d pos1_m;
+                    Vec3d pos2_m;
+                    Mat3d R_world_from_cam;
+                };
+
+                bool have_best = false;
+                float best_score = -2.0f;
+                SpinEstimateResult best_est{};
+
+                for (size_t pair_idx = 0; pair_idx + 1 < matched.size(); ++pair_idx) {
+                    const auto& mA = matched[pair_idx];
+                    const auto& mB = matched[pair_idx + 1];
+                    const double dt_sec = (pm.relative_dt_us[pair_idx + 1] - pm.relative_dt_us[pair_idx]) * 1e-6;
+                    if (dt_sec <= 1e-6) continue;
+
                     const CamSpinCand cands[2] = {
                         {CameraRole::kCam0, cam0_detections[mA.idx0], cam0_detections[mB.idx0],
                          mA.pt.point_cam0_m, mB.pt.point_cam0_m, rig.R_world_from_cam0},
                         {CameraRole::kCam1, cam1_detections[mA.idx1], cam1_detections[mB.idx1],
                          mA.pt.point_cam1_m, mB.pt.point_cam1_m, R_world_from_cam1},
                     };
-
-                    bool have_best = false;
-                    float best_score = -2.0f;
-                    SpinEstimateResult best_est{};
 
                     for (const auto& c : cands) {
                         const auto [v1_deg, v2_deg] = ComputeContinuousMidpointViewOffsetsDeg(c.pos1_m, c.pos2_m);
@@ -373,13 +377,16 @@ V2ProcessedShot ProcessJoinedShotBundle(
                             best_est = est;
                         }
                     }
+                    // Prefer the earliest valid motion-frozen consecutive pair (and avoid
+                    // redundant NCNN SpinPredictor calls once a clean pair passes all gates).
+                    if (have_best) break;
+                }
 
-                    if (have_best) {
-                        out.validity.spin = true;
-                        out.back_spin_rpm = static_cast<int>(std::llround(best_est.back_spin_rpm));
-                        out.side_spin_rpm = static_cast<int>(std::llround(best_est.side_spin_rpm));
-                        out.total_spin_rpm = best_est.total_spin_rpm;
-                    }
+                if (have_best) {
+                    out.validity.spin = true;
+                    out.back_spin_rpm = static_cast<int>(std::llround(best_est.back_spin_rpm));
+                    out.side_spin_rpm = static_cast<int>(std::llround(best_est.side_spin_rpm));
+                    out.total_spin_rpm = best_est.total_spin_rpm;
                 }
             }
 

@@ -2524,6 +2524,299 @@ void TestSwapCamerasRoleAssignmentAndConfig() {
     CHECK(scfg.swap_cameras, "swap_cameras=true must be loaded from session config JSON");
 }
 
+// ---------------------------------------------------------------------------
+// 21. Refiner Neighbor Exclusion, Foreground Turf Guard & Short-Arc Rejection
+// ---------------------------------------------------------------------------
+void TestBallRefinerNeighborExclusionAndTurfGuard() {
+    RawFrame f{};
+    f.valid = true;
+    f.width = 1600;
+    f.height = 1400;
+    f.bytes_per_line = 1600;
+    f.bytes_used = static_cast<size_t>(f.width) * static_cast<size_t>(f.height);
+    f.format = CapturePixelFormat::kGrey8;
+    f.data.assign(f.bytes_used, 16u);
+
+    // Paint two overlapping golf balls (center distance 1.88 * r < 2 * r, reproducing
+    // overlapping multi-flash strobes) PLUS a bright reflective turf shelf starting
+    // 14 px below the balls (reproducing CAM0's +11..+18 px downward pull bug).
+    const double r_true = 76.0;
+    const double cx0 = 960.4, cy0 = 860.3;
+    const double cx1 = 960.4 + 1.88 * r_true, cy1 = 852.8;
+
+    auto paint_ball = [&](double bx, double by, double br) {
+        const int y0 = std::max(0, static_cast<int>(std::floor(by - br - 6.0)));
+        const int y1 = std::min(1399, static_cast<int>(std::ceil(by + br + 6.0)));
+        const int x0 = std::max(0, static_cast<int>(std::floor(bx - br - 6.0)));
+        const int x1 = std::min(1599, static_cast<int>(std::ceil(bx + br + 6.0)));
+        for (int y = y0; y <= y1; ++y) {
+            uint8_t* row = f.data.data() + static_cast<size_t>(y) * f.bytes_per_line;
+            for (int x = x0; x <= x1; ++x) {
+                const double d = std::hypot(static_cast<double>(x) - bx, static_cast<double>(y) - by);
+                const double alpha = std::clamp(0.5 + (br - d) / 1.8, 0.0, 1.0);
+                if (alpha <= 0.0) continue;
+                const double val = 16.0 + alpha * 175.0;
+                row[x] = std::max(row[x], static_cast<uint8_t>(std::clamp(std::llround(val), 0LL, 255LL)));
+            }
+        }
+    };
+    paint_ball(cx0, cy0, r_true);
+    paint_ball(cx1, cy1, r_true);
+
+    // Bright reflective foreground turf band 10..26 px below the bottom of ball 0
+    for (int y = static_cast<int>(cy0 + r_true + 6); y <= static_cast<int>(cy0 + r_true + 24); ++y) {
+        uint8_t* row = f.data.data() + static_cast<size_t>(y) * f.bytes_per_line;
+        for (int x = static_cast<int>(cx0 - 95); x <= static_cast<int>(cx1 + 95); ++x) {
+            row[x] = std::max<uint8_t>(row[x], 110u);
+        }
+    }
+
+    const std::vector<BallDetection2D> raw_dets = {
+        BallDetection2D{cx0 + 1.8, cy0 - 1.4, r_true + 2.2, 0.92f, false, false, 0.0, 0.0},
+        BallDetection2D{cx1 - 1.5, cy1 + 1.6, r_true - 1.8, 0.91f, false, false, 0.0, 0.0},
+    };
+
+    const RefinedBallCircle r0 = RefineBallCircleSubpixel(f, raw_dets[0], {}, &raw_dets);
+    const RefinedBallCircle r1 = RefineBallCircleSubpixel(f, raw_dets[1], {}, &raw_dets);
+    CHECK(r0.refined && r1.refined, "Overlapping twin balls with neighbor exclusion + turf shelf must refine");
+    CHECK_NEAR(r0.detection.cx_px, cx0, 0.60, "Ball 0 cx pulled by overlapping neighbor/turf");
+    CHECK_NEAR(r0.detection.cy_px, cy0, 0.60, "Ball 0 cy pulled downward by foreground turf");
+    CHECK_NEAR(r0.detection.radius_px, r_true, 0.80, "Ball 0 radius inflated by neighbor/turf");
+    CHECK_NEAR(r1.detection.cx_px, cx1, 0.60, "Ball 1 cx pulled by overlapping neighbor/turf");
+    CHECK_NEAR(r1.detection.cy_px, cy1, 0.60, "Ball 1 cy pulled downward by foreground turf");
+
+    // Heavily occluded short-arc ball (> 195 deg missing due to bright background block)
+    // MUST reject refinement and preserve the YOLO center rather than hallucinating an arc fit.
+    RawFrame occ{};
+    occ.valid = true;
+    occ.width = 1600;
+    occ.height = 1400;
+    occ.bytes_per_line = 1600;
+    occ.bytes_used = static_cast<size_t>(occ.width) * static_cast<size_t>(occ.height);
+    occ.format = CapturePixelFormat::kGrey8;
+    occ.data.assign(occ.bytes_used, 16u);
+    const double ocx = 600.0, ocy = 600.0, orad = 60.0;
+    for (int y = 500; y <= 700; ++y) {
+        uint8_t* row = occ.data.data() + static_cast<size_t>(y) * occ.bytes_per_line;
+        for (int x = 500; x <= 700; ++x) {
+            const double dx = static_cast<double>(x) - ocx;
+            const double dy = static_cast<double>(y) - ocy;
+            const double d = std::hypot(dx, dy);
+            const double alpha = std::clamp(0.5 + (orad - d) / 1.5, 0.0, 1.0);
+            uint8_t px = static_cast<uint8_t>(std::clamp(std::llround(16.0 + alpha * 180.0), 0LL, 255LL));
+            // Flood ~210 degrees of surrounding exterior (bottom + left, leaving ~150 deg
+            // clean upper-right dark background so contrast stays high and >= 16 rays hit,
+            // specifically exercising the max_angular_gap_deg short-arc rejection gate!).
+            if (dy > 5.0 || dx < -15.0) {
+                px = std::max<uint8_t>(px, 196u);
+            }
+            row[x] = px;
+        }
+    }
+    BallDetection2D occ_init{ocx + 1.0, ocy - 1.0, orad + 1.0, 0.85f, false, false, 0.0, 0.0};
+    const RefinedBallCircle occ_res = RefineBallCircleSubpixel(occ, occ_init);
+    CHECK(!occ_res.refined, "Short-arc (< 180 deg) occluded ball must fail closed and preserve YOLO center");
+    CHECK_NEAR(occ_res.detection.cx_px, occ_init.cx_px, 1e-9, "Rejected fit must preserve YOLO cx");
+    CHECK_NEAR(occ_res.detection.cy_px, occ_init.cy_px, 1e-9, "Rejected fit must preserve YOLO cy");
+    CHECK_NEAR(occ_res.detection.radius_px, occ_init.radius_px, 1e-9, "Rejected fit must preserve YOLO r");
+}
+
+// ---------------------------------------------------------------------------
+// 22. Firmware 1.69 Aperiodic Non-Uniform Schedule + Multi-Pair Spin + Log Throttle
+// ---------------------------------------------------------------------------
+void TestNonUniform169PulseScheduleAndMultiPairSpin() {
+    // 22a. Verify 1.69 aperiodic non-overlapping 5-pulse schedule
+    // [54, 60, 96, 58] mm (positions 0, 54, 114, 210, 268 mm) resolves STRICTLY
+    // as kMatchedExact (absolute_slot_resolved=true) under default V2PulseMatcher
+    // (max_interior_skips=2, tie=0.5 mm) across slow/mid/fast speeds AND both
+    // mixed (10/10/35/35/35 us) and uniform-short (10 us) widths with 3D jitter,
+    // while keeping gaps 0, 1, 3 tight (54-60 mm) for < 65 deg spin rotation steps.
+    static constexpr double kGapsUm169[4] = {54000.0, 60000.0, 96000.0, 58000.0};
+    auto build_169_pulses = [](double v_plan_mps, bool mixed_widths) {
+        std::vector<ScheduledPulse> ps;
+        ps.reserve(5);
+        double pos_um = 0.0;
+        for (size_t k = 0; k < 5; ++k) {
+            if (k > 0) pos_um += kGapsUm169[k - 1];
+            ps.push_back(ScheduledPulse{
+                static_cast<uint8_t>(k),
+                std::round(pos_um / v_plan_mps),
+                (mixed_widths && k >= 2) ? 35.0 : 10.0,
+                true});
+        }
+        return ps;
+    };
+
+    const std::vector<std::vector<size_t>> subsets = {
+        {0, 1, 2}, {1, 2, 3}, {2, 3, 4},
+        {0, 1, 3}, {0, 2, 3}, {1, 2, 4}, {1, 3, 4},
+        {0, 1, 2, 3}, {1, 2, 3, 4}, {0, 1, 2, 4}, {0, 1, 3, 4}, {0, 2, 3, 4},
+    };
+    const double noise_pattern[4] = {0.00020, -0.00018, 0.00015, -0.00022};  // ~0.2 mm stereo jitter
+
+    for (bool mixed_widths : {true, false}) {
+        for (double v_true : {12.0, 25.0, 58.0}) {
+            const double v_plan = v_true * 1.07;  // Realistic +7% v_beam overestimate
+            const auto pulses = build_169_pulses(v_plan, mixed_widths);
+            const double vla_rad = 13.5 * 3.14159265358979323846 / 180.0;
+            const double hla_rad = 2.0 * 3.14159265358979323846 / 180.0;
+            const Vec3d v_vec = {
+                v_true * std::cos(vla_rad) * std::cos(hla_rad),
+                v_true * std::cos(vla_rad) * std::sin(hla_rad),
+                v_true * std::sin(vla_rad),
+            };
+
+            for (const auto& sub : subsets) {
+                std::vector<Vec3d> obs;
+                obs.reserve(sub.size());
+                for (size_t i = 0; i < sub.size(); ++i) {
+                    const double t_s = pulses[sub[i]].NominalMidpointUs() * 1e-6;
+                    obs.push_back({
+                        0.08 + v_vec[0] * t_s + noise_pattern[i % 4],
+                        0.02 + v_vec[1] * t_s - 0.5 * noise_pattern[i % 4],
+                        0.05 + v_vec[2] * t_s - 0.5 * 9.80665 * t_s * t_s,
+                    });
+                }
+                const PulseMatchResult pm = MatchPulsesPhysical3D(obs, pulses, PulseMatchConfig{}, v_plan);
+                CHECK(pm.kinematics_valid && pm.status == PulseMatchStatus::kMatchedExact && pm.absolute_slot_resolved,
+                      "1.69 aperiodic schedule (mixed=" + std::to_string(mixed_widths) + ", v=" +
+                      std::to_string(static_cast<int>(v_true)) + ") must resolve kMatchedExact, got: " + pm.reason);
+                CHECK(pm.matched_pulse_indices.has_value() && *pm.matched_pulse_indices == sub,
+                      "1.69 aperiodic schedule must recover exact absolute pulse indices");
+                const double t_first_s = pulses[sub[0]].NominalMidpointUs() * 1e-6;
+                const double vz_at_first = v_vec[2] - 9.80665 * t_first_s;
+                const double expected_vla_deg =
+                    std::atan2(vz_at_first, std::hypot(v_vec[0], v_vec[1])) * (180.0 / 3.14159265358979323846);
+                const double expected_spd = std::sqrt(v_vec[0] * v_vec[0] + v_vec[1] * v_vec[1] + vz_at_first * vz_at_first);
+                CHECK_NEAR(pm.speed_mps, expected_spd, expected_spd * 0.015, "Recovered speed drift too large");
+                CHECK_NEAR(pm.vla_deg, expected_vla_deg, 0.25, "Recovered VLA drift too large");
+                CHECK_NEAR(pm.hla_deg, 2.0, 0.25, "Recovered HLA drift too large");
+            }
+        }
+    }
+
+    // 22b. Multi-pair same-camera spin fallback: when matched[0] is clipped on BOTH cameras
+    //      but (matched[1], matched[2]) is clean, pipeline must recover valid spin from pair (1, 2)!
+    StereoRigCalibration rig{};
+    rig.cam0.fx = rig.cam0.fy = 2380.0;
+    rig.cam0.cx = 800.0;
+    rig.cam0.cy = 700.0;
+    rig.cam0.dist = {-0.08, 0.02, 0.0, 0.0, 0.0};
+    rig.cam0.validated = true;
+    rig.cam1 = rig.cam0;
+    rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+    rig.t_world_cam0 = {0.0, -0.50, 0.15};
+    rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+    rig.t_10 = {0.0, -0.23, 0.0};  // Vertical stereo baseline like Board 5
+    rig.world_registered = true;
+    const Mat3d R_cam0_from_world = MatTranspose(rig.R_world_from_cam0);
+
+    const auto pulses6 = build_169_pulses(28.0, true);
+    const Vec3d p_start = {0.0, 0.0, 0.06};
+    const Vec3d v_shot = {27.5, 0.4, 6.2};
+    std::vector<BallDetection2D> det0, det1;
+    std::vector<Vec3d> cam0_pts;
+    for (size_t k = 0; k < 3; ++k) {
+        const double t_s = pulses6[k].NominalMidpointUs() * 1e-6;
+        const Vec3d pw = {
+            p_start[0] + v_shot[0] * t_s,
+            p_start[1] + v_shot[1] * t_s,
+            p_start[2] + v_shot[2] * t_s - 0.5 * 9.80665 * t_s * t_s,
+        };
+        const Vec3d pc0 = MatMulVec(R_cam0_from_world, {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+        const Vec3d pc1 = {
+            rig.R_10[0][0] * pc0[0] + rig.R_10[0][1] * pc0[1] + rig.R_10[0][2] * pc0[2] + rig.t_10[0],
+            rig.R_10[1][0] * pc0[0] + rig.R_10[1][1] * pc0[1] + rig.R_10[1][2] * pc0[2] + rig.t_10[1],
+            rig.R_10[2][0] * pc0[0] + rig.R_10[2][1] * pc0[1] + rig.R_10[2][2] * pc0[2] + rig.t_10[2],
+        };
+        cam0_pts.push_back(pc0);
+        const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+        const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+        const bool is_clipped = (k == 0);  // Ball #0 is clipped on BOTH cameras!
+        det0.push_back(BallDetection2D{uv0[0], uv0[1], 72.0, 0.95f, false, is_clipped, 0.55, 1.4});
+        det1.push_back(BallDetection2D{uv1[0], uv1[1], 72.0, 0.95f, false, is_clipped, 0.55, 1.4});
+    }
+
+    JoinedShotBundle bundle{};
+    bundle.outcome = JoinOutcome::kJoinedClean;
+    bundle.generation = 7;
+    bundle.event_key = "s999:q7:g7";
+    bundle.trigger_kind = TriggerKind::kDetected;
+    bundle.strobe_mode = StrobeMode::kLive;
+    bundle.publish_eligible = true;
+    BoardShotReport rep{};
+    rep.mcu_session = 999;
+    rep.shot_seq = 7;
+    rep.trigger_kind = TriggerKind::kDetected;
+    rep.strobe_mode = StrobeMode::kLive;
+    rep.cam_outcome = CamHandshakeOutcome::kDone;
+    rep.completion_state = BurstCompletionState::kComplete;
+    rep.scheduled_pulses = pulses6;
+    bundle.report = rep;
+
+    // Synthesize exact 3600 RPM pure backspin around world -Y axis for pair (1, 2) on CAM0
+    // (dt12 = 60 mm / 28 m/s = 2.14 ms -> 46.3 deg rotation, cleanly inside 65 deg wrap cap).
+    const double dt12_s = (pulses6[2].NominalMidpointUs() - pulses6[1].NominalMidpointUs()) * 1e-6;
+    const double omega_rad_s = 3600.0 * (2.0 * 3.14159265358979323846 / 60.0);
+    const Vec3d theta_world = {0.0, -omega_rad_s * dt12_s, 0.0};
+    const Mat3d R_world_true = RodriguesExp(theta_world);
+    const Mat3d R_wm0 = MatMul(rig.R_world_from_cam0, BuildCameraFromMidSpinBasis(cam0_pts[1], cam0_pts[2]));
+    const Mat3d R_mid0 = MatMul(MatMul(MatTranspose(R_wm0), R_world_true), R_wm0);
+
+    SameCameraSpinPredictFn spin_cb = [&](CameraRole role, const BallDetection2D& d1, const BallDetection2D&,
+                                          const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+        SpinPredictionOutput sp{};
+        sp.ok = true;
+        sp.match_score = (role == CameraRole::kCam0 && !d1.clipped) ? 0.96f : 0.88f;
+        sp.R_mid = R_mid0;
+        return sp;
+    };
+
+    const V2ProcessedShot shot = ProcessJoinedShotBundle(bundle, rig, det0, det1, {}, spin_cb);
+    CHECK(shot.admissible && shot.publish_eligible, "1.69 non-uniform stereo shot must be admissible & publishable");
+    CHECK(shot.validity.spin && shot.back_spin_rpm.has_value(), "Multi-pair fallback must recover spin from pair (1, 2)");
+    CHECK(std::abs(*shot.back_spin_rpm - 3600) <= 15, "Expected ~3600 RPM backspin from pair (1, 2)");
+
+    // 22c. Verify LIVE arm blocked warning throttling in BoardV4SessionController
+    auto v4l2_t = std::make_unique<FakeV4L2Ops>();
+    auto* v4l2_tr = v4l2_t.get();
+    auto i2c_t = std::make_unique<FakeI2COps>();
+    auto lock_t = std::make_unique<FakeLockOps>();
+    V4L2Mira220Backend cam_be(std::move(v4l2_t), std::move(i2c_t), std::move(lock_t));
+    PhysicalCameraWitness wc0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "F1", true};
+    PhysicalCameraWitness wc1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "F1", true};
+    std::string serr;
+    CHECK(cam_be.OpenAndCommission(wc0, wc1, serr), "Throttle test commission failed: " + serr);
+    v4l2_tr->queues["/dev/video8"].push_back(MakeValidMeta(1, 1000000000LL, CapturePixelFormat::kGrey8));
+    v4l2_tr->queues["/dev/video0"].push_back(MakeValidMeta(1, 1000000000LL, CapturePixelFormat::kGrey8));
+
+    FakeBoardClient board_cl;
+    board_cl.live_strobe_attestation = true;
+    board_cl.detected_dry_pass_arm = true;
+    board_cl.live_attested = false;
+
+    int64_t fake_now_ms = 1000;
+    int blocked_logs = 0;
+    BoardV4SessionConfig lcfg{};
+    lcfg.mode = SessionMode::kLive;
+    lcfg.ready_gate.require_ready_ball = false;
+    BoardV4SessionHooks lhooks{};
+    lhooks.log = [&](const std::string&, const std::string& msg) {
+        if (msg.find("LIVE arm blocked") != std::string::npos) ++blocked_logs;
+    };
+    BoardV4SessionController ctrl(cam_be, board_cl, rig, lcfg, lhooks, [&]() { return fake_now_ms; });
+    CHECK(ctrl.Start(serr), "Live session controller Start must succeed: " + serr);
+    for (int i = 0; i < 5; ++i) {
+        fake_now_ms += 250;
+        (void)ctrl.StepOnce();
+    }
+    CHECK(blocked_logs == 1, "Repeated identical LIVE arm blocked logs within 10 s must throttle to 1");
+    fake_now_ms += 10500;
+    (void)ctrl.StepOnce();
+    CHECK(blocked_logs == 2, "LIVE arm blocked warning must re-emit after 10 s throttle window");
+    ctrl.Stop();
+}
+
 }  // namespace
 
 int main() {
@@ -2568,7 +2861,11 @@ int main() {
         std::cout << "[PASS] TestWave3ReadyBallFrameTimestampFreshness\n";
         TestSwapCamerasRoleAssignmentAndConfig();
         std::cout << "[PASS] TestSwapCamerasRoleAssignmentAndConfig\n";
-        std::cout << "ALL 20 C++ M1/M2/M3/M4/M5 + WAVE 3 REPLAY SUITES PASSED.\n";
+        TestBallRefinerNeighborExclusionAndTurfGuard();
+        std::cout << "[PASS] TestBallRefinerNeighborExclusionAndTurfGuard\n";
+        TestNonUniform169PulseScheduleAndMultiPairSpin();
+        std::cout << "[PASS] TestNonUniform169PulseScheduleAndMultiPairSpin\n";
+        std::cout << "ALL 22 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

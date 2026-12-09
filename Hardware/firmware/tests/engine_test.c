@@ -485,6 +485,7 @@ uint32_t adc_ring_generation(void) { return 1u; }
 void    adc_ring_nb_stop_begin(void) {}
 adc_nb_stop_t adc_ring_nb_stop_poll(void) { return ADC_NB_STOP_DONE; }
 bool    adc_ring_nb_stop_pending(void) { return false; }
+adc_supply_health_t adc_5vin_reentry_poll(adc_ring_snap_t *w) { (void)w; return ADC_SUPPLY_UNHEALTHY; }
 void    adc_engine_ensure_idle_nb(void) { adc_engine_set_mode(ADC_MODE_IDLE); }
 void    adc_engine_service(void) {}
 void    dma_stop_nb_begin(unsigned ch) { (void)ch; }
@@ -1596,7 +1597,7 @@ static bool v132_f4_camera_deadline_preemption_and_bracket_stall(void) {
 static bool v131_n1_n4_early_abort_sentinel_and_timeout_cap(void) {
     boot();
     shot_cfg_t c = *shot_cfg();
-    c.cam_timeout_us = CAM_TIMEOUT_MAX_US + 1u; // 50001 > 50000 -> rejected (default 20000)
+    c.cam_timeout_us = CAM_TIMEOUT_MAX_US + 1u; // 50001 > 50000 -> rejected (default 4000)
     shot_set_cfg(&c);
     CHECK(shot_cfg()->cam_timeout_us == SHOT_CAM_TIMEOUT_DEFAULT);
 

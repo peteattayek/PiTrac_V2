@@ -515,11 +515,12 @@
 #define BURST_PULSES_MIN            3u    // .md 13.4: shed no further than this
 
 // Schedule inputs from the design (.md 13.1 config, 13.4 compute_schedule()).
-// Integer micrometres, so the section-15 table rounds exactly: as a float,
-// 42.67 is 42.66999817..., which would round the 20 m/s period (exactly
-// 2133.5 us) down to 2133 instead of 2134.
+// Integer micrometres so period rounding is exact. Raised from 42670 um (1.00x
+// ball diameter) to 54000 um (1.265x ball diameter) so +5-10% v_beam bias never
+// causes physical ball overlap between adjacent flashes, matching the minimum
+// gap in the aperiodic non-overlapping pulse schedule.
 #define STROBE_BLUR_BUDGET_UM      1000u   // max ball travel during one pulse
-#define STROBE_FREEZE_SPACING_UM  42670u   // one ball diameter between freezes
+#define STROBE_FREEZE_SPACING_UM  54000u   // 1.265x ball diameter min non-overlapping spacing
 #define STROBE_V_MIN_MPS            2.0f   // .md 13.1 plausibility window
 #define STROBE_V_MAX_MPS          100.0f
 

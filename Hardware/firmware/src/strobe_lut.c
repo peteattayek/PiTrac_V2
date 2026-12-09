@@ -6,6 +6,10 @@
 #include "strobe_lut.h"
 #include <stddef.h>
 
+static const uint32_t k_slot_pos_um[STROBE_LUT_SLOTS] = {
+    0u, 54000u, 114000u, 210000u, 268000u, 350000u, 414000u, 504000u, 560000u, 636000u
+};
+
 static const strobe_lut_bin_t k_lut[STROBE_HAND__COUNT][STROBE_LUT_BIN_MAX + 1u] = {
     [0] = { // RH
         [  0] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
@@ -15,7 +19,7 @@ static const strobe_lut_bin_t k_lut[STROBE_HAND__COUNT][STROBE_LUT_BIN_MAX + 1u]
         [  4] = { {  11u,  12u,  53u,  63u,  78u, 100u, 100u,   0u,   0u,   0u }, 0x00u }, // OK
         [  5] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
         [  6] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
-        [  7] = { {   8u,   9u,  68u, 100u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [  7] = { {  10u,  10u,  68u, 100u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [  8] = { {  13u,  14u,  53u,  70u, 100u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [  9] = { {   0u,   0u,  31u,  38u,  51u, 100u,   0u,   0u,   0u,   0u }, 0x40u }, // NO_SLOT0
         [ 10] = { {  13u,  14u,  48u,  57u,  74u, 100u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
@@ -24,42 +28,42 @@ static const strobe_lut_bin_t k_lut[STROBE_HAND__COUNT][STROBE_LUT_BIN_MAX + 1u]
         [ 13] = { {  11u,  12u,  39u,  52u,  74u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 14] = { {   0u,   0u,  36u,  45u,  56u,  68u,   0u,   0u,   0u,   0u }, 0x40u }, // NO_SLOT0
         [ 15] = { {   0u,   0u,  32u,  41u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x40u }, // NO_SLOT0
-        [ 16] = { {   8u,   9u,  34u,  51u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 16] = { {  10u,  10u,  34u,  51u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 17] = { {  10u,  11u,  38u,  46u,  58u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 18] = { {   0u,   0u,  33u,  42u,  53u,  70u,   0u,   0u,   0u,   0u }, 0x40u }, // NO_SLOT0
-        [ 19] = { {   7u,   8u,  44u,  52u,  64u,  82u,  82u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 20] = { {   8u,   7u,  32u,  40u,  53u,  55u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 21] = { {   8u,   9u,  28u,  34u,  44u,  60u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 22] = { {   8u,   9u,  32u,  38u,  49u,  64u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 19] = { {  10u,  10u,  44u,  52u,  64u,  82u,  82u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 20] = { {  10u,  10u,  32u,  40u,  53u,  55u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 21] = { {  10u,  10u,  28u,  34u,  44u,  60u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 22] = { {  10u,  10u,  32u,  38u,  49u,  64u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 23] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x02u }, // EMPTY
         [ 24] = { {   0u,   0u,  22u,  29u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x40u }, // NO_SLOT0
-        [ 25] = { {   9u,   9u,  20u,  26u,  36u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 26] = { {   6u,   6u,  24u,  30u,  41u,  43u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 27] = { {   7u,   7u,  21u,  26u,  34u,  46u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 28] = { {   8u,   8u,  24u,  29u,  37u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 29] = { {   7u,   7u,  25u,  30u,  38u,  50u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 25] = { {  10u,  10u,  20u,  26u,  36u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 26] = { {  10u,  10u,  24u,  30u,  41u,  43u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 27] = { {  10u,  10u,  21u,  26u,  34u,  46u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 28] = { {  10u,  10u,  24u,  29u,  37u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 29] = { {  10u,  10u,  25u,  30u,  38u,  50u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 30] = { {   0u,   0u,  18u,  23u,  31u,   0u,   0u,   0u,   0u,   0u }, 0x40u }, // NO_SLOT0
-        [ 31] = { {   7u,   7u,  23u,  29u,  39u,  36u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 32] = { {   6u,   6u,  18u,  22u,  29u,  39u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 31] = { {  10u,  10u,  23u,  29u,  39u,  36u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 32] = { {  10u,  10u,  18u,  22u,  29u,  39u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 33] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
-        [ 34] = { {   6u,   6u,  21u,  25u,  32u,  39u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 35] = { {   0u,   0u,   9u,  11u,  21u,   0u,   0u,   0u,   0u,   0u }, 0x40u }, // NO_SLOT0
-        [ 36] = { {   6u,   6u,  18u,  21u,  26u,  34u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 37] = { {   6u,   6u,  19u,  23u,  28u,  35u,  35u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 38] = { {   5u,   6u,  21u,  25u,  32u,  41u,  41u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 34] = { {  10u,  10u,  21u,  25u,  32u,  39u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 35] = { {   0u,   0u,  10u,  11u,  21u,   0u,   0u,   0u,   0u,   0u }, 0x40u }, // NO_SLOT0
+        [ 36] = { {  10u,  10u,  18u,  21u,  26u,  34u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 37] = { {  10u,  10u,  19u,  23u,  28u,  35u,  35u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 38] = { {  10u,  10u,  21u,  25u,  32u,  41u,  41u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 39] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
         [ 40] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
-        [ 41] = { {   5u,   6u,  15u,  18u,  17u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 42] = { {   5u,   6u,  16u,  20u,  17u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 43] = { {   5u,   6u,  17u,  20u,  25u,  24u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 44] = { {   5u,   5u,  17u,  20u,  26u,  24u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 45] = { {   5u,   5u,  18u,  21u,  26u,  34u,  34u,   0u,   0u,   0u }, 0x04u }, // WIDTH
+        [ 41] = { {  10u,  10u,  15u,  18u,  17u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 42] = { {  10u,  10u,  16u,  20u,  17u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 43] = { {  10u,  10u,  17u,  20u,  25u,  24u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 44] = { {  10u,  10u,  17u,  20u,  26u,  24u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 45] = { {   5u,  10u,  18u,  21u,  26u,  34u,  34u,   0u,   0u,   0u }, 0x04u }, // WIDTH
         [ 46] = { {   5u,   5u,  18u,  21u,  27u,  34u,  34u,   0u,   0u,   0u }, 0x04u }, // WIDTH
-        [ 47] = { {   5u,   5u,  13u,  16u,  15u,   0u,   0u,   0u,   0u,   0u }, 0x04u }, // WIDTH
+        [ 47] = { {   5u,  10u,  13u,  16u,  15u,   0u,   0u,   0u,   0u,   0u }, 0x04u }, // WIDTH
         [ 48] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
-        [ 49] = { {   5u,   5u,  14u,  17u,  15u,   0u,   0u,   0u,   0u,   0u }, 0x04u }, // WIDTH
+        [ 49] = { {   5u,  10u,  14u,  17u,  15u,   0u,   0u,   0u,   0u,   0u }, 0x04u }, // WIDTH
         [ 50] = { {   5u,   5u,  15u,  18u,  23u,  30u,   0u,   0u,   0u,   0u }, 0x04u }, // WIDTH
-        [ 51] = { {   5u,   5u,  11u,  13u,  16u,  20u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 51] = { {  10u,  10u,  11u,  13u,  16u,  20u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 52] = { {   4u,   5u,  16u,  18u,  23u,  30u,  30u,   0u,   0u,   0u }, 0x04u }, // WIDTH
         [ 53] = { {   4u,   4u,  16u,  19u,  23u,  30u,  30u,   0u,   0u,   0u }, 0x04u }, // WIDTH
         [ 54] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
@@ -69,7 +73,7 @@ static const strobe_lut_bin_t k_lut[STROBE_HAND__COUNT][STROBE_LUT_BIN_MAX + 1u]
         [ 58] = { {  14u,  13u,  12u,  15u,  13u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 59] = { {  14u,  14u,  12u,  15u,  13u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 60] = { {  14u,  14u,  12u,  15u,  13u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 61] = { {  14u,  14u,   9u,  11u,  13u,  17u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 61] = { {  14u,  14u,  10u,  11u,  13u,  17u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 62] = { {  13u,  14u,  12u,  15u,  19u,  21u,  25u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 63] = { {  13u,  14u,  12u,  15u,  19u,  23u,  25u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 64] = { {  13u,  14u,  13u,  16u,  20u,  25u,  25u,   0u,   0u,   0u }, 0x00u }, // OK
@@ -83,20 +87,20 @@ static const strobe_lut_bin_t k_lut[STROBE_HAND__COUNT][STROBE_LUT_BIN_MAX + 1u]
         [ 72] = { {  11u,  11u,  10u,  12u,  10u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 73] = { {  11u,  11u,  10u,  12u,  10u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 74] = { {  11u,  11u,  10u,  12u,  10u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 75] = { {  11u,  12u,   7u,   9u,  11u,  14u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 75] = { {  11u,  12u,  10u,  10u,  11u,  14u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 76] = { {  11u,  12u,  10u,  13u,  16u,  20u,  20u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 77] = { {  11u,  12u,   9u,  11u,  14u,  17u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 77] = { {  11u,  12u,  10u,  11u,  14u,  17u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 78] = { {  11u,  12u,  11u,  13u,  16u,  20u,  20u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 79] = { {  11u,  12u,  11u,  13u,  16u,  20u,  20u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 80] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
-        [ 81] = { {  10u,  10u,   9u,  11u,   9u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 82] = { {  10u,  10u,   9u,  11u,   9u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 83] = { {  10u,  10u,   9u,  11u,   9u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 81] = { {  10u,  10u,  10u,  11u,  10u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 82] = { {  10u,  10u,  10u,  11u,  10u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 83] = { {  10u,  10u,  10u,  11u,  10u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 84] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
-        [ 85] = { {  10u,  10u,   9u,  10u,  14u,  13u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 86] = { {  10u,  10u,   9u,  11u,  14u,  18u,  18u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 87] = { {  10u,  10u,   9u,  10u,  13u,  15u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 88] = { {  10u,  10u,   9u,  11u,  14u,  18u,  18u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 85] = { {  10u,  10u,  10u,  10u,  14u,  13u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 86] = { {  10u,  10u,  10u,  11u,  14u,  18u,  18u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 87] = { {  10u,  10u,  10u,  10u,  13u,  15u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 88] = { {  10u,  10u,  10u,  11u,  14u,  18u,  18u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 89] = { {  10u,  11u,  10u,  11u,  14u,  18u,  18u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 90] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
         [ 91] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
@@ -118,7 +122,7 @@ static const strobe_lut_bin_t k_lut[STROBE_HAND__COUNT][STROBE_LUT_BIN_MAX + 1u]
         [  4] = { {  11u,  12u,  53u,  63u,  78u, 100u, 100u,   0u,   0u,   0u }, 0x00u }, // OK
         [  5] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
         [  6] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
-        [  7] = { {   8u,   9u,  68u, 100u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [  7] = { {  10u,  10u,  68u, 100u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [  8] = { {  13u,  14u,  53u,  70u, 100u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [  9] = { {   0u,   0u,  31u,  38u,  51u, 100u,   0u,   0u,   0u,   0u }, 0x40u }, // NO_SLOT0
         [ 10] = { {  13u,  14u,  48u,  57u,  74u, 100u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
@@ -127,42 +131,42 @@ static const strobe_lut_bin_t k_lut[STROBE_HAND__COUNT][STROBE_LUT_BIN_MAX + 1u]
         [ 13] = { {  11u,  12u,  39u,  52u,  74u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 14] = { {   0u,   0u,  36u,  45u,  56u,  68u,   0u,   0u,   0u,   0u }, 0x40u }, // NO_SLOT0
         [ 15] = { {   0u,   0u,  32u,  41u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x40u }, // NO_SLOT0
-        [ 16] = { {   8u,   9u,  34u,  51u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 16] = { {  10u,  10u,  34u,  51u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 17] = { {  10u,  11u,  38u,  46u,  58u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 18] = { {   0u,   0u,  33u,  42u,  53u,  70u,   0u,   0u,   0u,   0u }, 0x40u }, // NO_SLOT0
-        [ 19] = { {   7u,   8u,  44u,  52u,  64u,  82u,  82u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 20] = { {   8u,   7u,  32u,  40u,  53u,  55u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 21] = { {   8u,   9u,  28u,  34u,  44u,  60u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 22] = { {   8u,   9u,  32u,  38u,  49u,  64u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 19] = { {  10u,  10u,  44u,  52u,  64u,  82u,  82u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 20] = { {  10u,  10u,  32u,  40u,  53u,  55u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 21] = { {  10u,  10u,  28u,  34u,  44u,  60u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 22] = { {  10u,  10u,  32u,  38u,  49u,  64u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 23] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x02u }, // EMPTY
         [ 24] = { {   0u,   0u,  22u,  29u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x40u }, // NO_SLOT0
-        [ 25] = { {   9u,   9u,  20u,  26u,  36u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 26] = { {   6u,   6u,  24u,  30u,  41u,  43u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 27] = { {   7u,   7u,  21u,  26u,  34u,  46u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 28] = { {   8u,   8u,  24u,  29u,  37u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 29] = { {   7u,   7u,  25u,  30u,  38u,  50u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 25] = { {  10u,  10u,  20u,  26u,  36u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 26] = { {  10u,  10u,  24u,  30u,  41u,  43u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 27] = { {  10u,  10u,  21u,  26u,  34u,  46u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 28] = { {  10u,  10u,  24u,  29u,  37u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 29] = { {  10u,  10u,  25u,  30u,  38u,  50u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 30] = { {   0u,   0u,  18u,  23u,  31u,   0u,   0u,   0u,   0u,   0u }, 0x40u }, // NO_SLOT0
-        [ 31] = { {   7u,   7u,  23u,  29u,  39u,  36u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 32] = { {   6u,   6u,  18u,  22u,  29u,  39u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 31] = { {  10u,  10u,  23u,  29u,  39u,  36u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 32] = { {  10u,  10u,  18u,  22u,  29u,  39u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 33] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
-        [ 34] = { {   6u,   6u,  21u,  25u,  32u,  39u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 35] = { {   0u,   0u,   9u,  11u,  21u,   0u,   0u,   0u,   0u,   0u }, 0x40u }, // NO_SLOT0
-        [ 36] = { {   6u,   6u,  18u,  21u,  26u,  34u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 37] = { {   6u,   6u,  19u,  23u,  28u,  35u,  35u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 38] = { {   5u,   6u,  21u,  25u,  32u,  41u,  41u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 34] = { {  10u,  10u,  21u,  25u,  32u,  39u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 35] = { {   0u,   0u,  10u,  11u,  21u,   0u,   0u,   0u,   0u,   0u }, 0x40u }, // NO_SLOT0
+        [ 36] = { {  10u,  10u,  18u,  21u,  26u,  34u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 37] = { {  10u,  10u,  19u,  23u,  28u,  35u,  35u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 38] = { {  10u,  10u,  21u,  25u,  32u,  41u,  41u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 39] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
         [ 40] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
-        [ 41] = { {   5u,   6u,  15u,  18u,  17u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 42] = { {   5u,   6u,  16u,  20u,  17u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 43] = { {   5u,   6u,  17u,  20u,  25u,  24u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 44] = { {   5u,   5u,  17u,  20u,  26u,  24u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 45] = { {   5u,   5u,  18u,  21u,  26u,  34u,  34u,   0u,   0u,   0u }, 0x04u }, // WIDTH
+        [ 41] = { {  10u,  10u,  15u,  18u,  17u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 42] = { {  10u,  10u,  16u,  20u,  17u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 43] = { {  10u,  10u,  17u,  20u,  25u,  24u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 44] = { {  10u,  10u,  17u,  20u,  26u,  24u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 45] = { {   5u,  10u,  18u,  21u,  26u,  34u,  34u,   0u,   0u,   0u }, 0x04u }, // WIDTH
         [ 46] = { {   5u,   5u,  18u,  21u,  27u,  34u,  34u,   0u,   0u,   0u }, 0x04u }, // WIDTH
-        [ 47] = { {   5u,   5u,  13u,  16u,  15u,   0u,   0u,   0u,   0u,   0u }, 0x04u }, // WIDTH
+        [ 47] = { {   5u,  10u,  13u,  16u,  15u,   0u,   0u,   0u,   0u,   0u }, 0x04u }, // WIDTH
         [ 48] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
-        [ 49] = { {   5u,   5u,  14u,  17u,  15u,   0u,   0u,   0u,   0u,   0u }, 0x04u }, // WIDTH
+        [ 49] = { {   5u,  10u,  14u,  17u,  15u,   0u,   0u,   0u,   0u,   0u }, 0x04u }, // WIDTH
         [ 50] = { {   5u,   5u,  15u,  18u,  23u,  30u,   0u,   0u,   0u,   0u }, 0x04u }, // WIDTH
-        [ 51] = { {   5u,   5u,  11u,  13u,  16u,  20u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 51] = { {  10u,  10u,  11u,  13u,  16u,  20u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 52] = { {   4u,   5u,  16u,  18u,  23u,  30u,  30u,   0u,   0u,   0u }, 0x04u }, // WIDTH
         [ 53] = { {   4u,   4u,  16u,  19u,  23u,  30u,  30u,   0u,   0u,   0u }, 0x04u }, // WIDTH
         [ 54] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
@@ -172,7 +176,7 @@ static const strobe_lut_bin_t k_lut[STROBE_HAND__COUNT][STROBE_LUT_BIN_MAX + 1u]
         [ 58] = { {  14u,  13u,  12u,  15u,  13u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 59] = { {  14u,  14u,  12u,  15u,  13u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 60] = { {  14u,  14u,  12u,  15u,  13u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 61] = { {  14u,  14u,   9u,  11u,  13u,  17u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 61] = { {  14u,  14u,  10u,  11u,  13u,  17u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 62] = { {  13u,  14u,  12u,  15u,  19u,  21u,  25u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 63] = { {  13u,  14u,  12u,  15u,  19u,  23u,  25u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 64] = { {  13u,  14u,  13u,  16u,  20u,  25u,  25u,   0u,   0u,   0u }, 0x00u }, // OK
@@ -186,20 +190,20 @@ static const strobe_lut_bin_t k_lut[STROBE_HAND__COUNT][STROBE_LUT_BIN_MAX + 1u]
         [ 72] = { {  11u,  11u,  10u,  12u,  10u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 73] = { {  11u,  11u,  10u,  12u,  10u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 74] = { {  11u,  11u,  10u,  12u,  10u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 75] = { {  11u,  12u,   7u,   9u,  11u,  14u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 75] = { {  11u,  12u,  10u,  10u,  11u,  14u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 76] = { {  11u,  12u,  10u,  13u,  16u,  20u,  20u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 77] = { {  11u,  12u,   9u,  11u,  14u,  17u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 77] = { {  11u,  12u,  10u,  11u,  14u,  17u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 78] = { {  11u,  12u,  11u,  13u,  16u,  20u,  20u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 79] = { {  11u,  12u,  11u,  13u,  16u,  20u,  20u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 80] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
-        [ 81] = { {  10u,  10u,   9u,  11u,   9u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 82] = { {  10u,  10u,   9u,  11u,   9u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 83] = { {  10u,  10u,   9u,  11u,   9u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 81] = { {  10u,  10u,  10u,  11u,  10u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 82] = { {  10u,  10u,  10u,  11u,  10u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 83] = { {  10u,  10u,  10u,  11u,  10u,   0u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 84] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
-        [ 85] = { {  10u,  10u,   9u,  10u,  14u,  13u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 86] = { {  10u,  10u,   9u,  11u,  14u,  18u,  18u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 87] = { {  10u,  10u,   9u,  10u,  13u,  15u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
-        [ 88] = { {  10u,  10u,   9u,  11u,  14u,  18u,  18u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 85] = { {  10u,  10u,  10u,  10u,  14u,  13u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 86] = { {  10u,  10u,  10u,  11u,  14u,  18u,  18u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 87] = { {  10u,  10u,  10u,  10u,  13u,  15u,   0u,   0u,   0u,   0u }, 0x00u }, // OK
+        [ 88] = { {  10u,  10u,  10u,  11u,  14u,  18u,  18u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 89] = { {  10u,  11u,  10u,  11u,  14u,  18u,  18u,   0u,   0u,   0u }, 0x00u }, // OK
         [ 90] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
         [ 91] = { {   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u,   0u }, 0x01u }, // MISSING
@@ -218,6 +222,10 @@ static const strobe_lut_bin_t k_lut[STROBE_HAND__COUNT][STROBE_LUT_BIN_MAX + 1u]
 const strobe_lut_bin_t *strobe_lut_get(strobe_hand_t hand, uint32_t bin_mps) {
     if ((unsigned)hand >= STROBE_HAND__COUNT || bin_mps > STROBE_LUT_BIN_MAX) return NULL;
     return &k_lut[hand][bin_mps];
+}
+
+uint32_t strobe_lut_slot_pos_um(size_t slot_idx) {
+    return (slot_idx < STROBE_LUT_SLOTS) ? k_slot_pos_um[slot_idx] : 0u;
 }
 
 const char *strobe_lut_source_sha256(void) {

@@ -402,11 +402,29 @@ target_link_libraries(pitrac
 #   - Upgrade C: runtime-only `shot cfg mic off|log` (default log) diagnostic-only
 #     O(N)/O(1)-stack mic onset scoring on existing s_snap_ch7[4096] printed in
 #     `shot last` with zero Protocol 5 wire changes and zero optical veto.
+# 1.69 (2026-12-09): Four Board 5 live-session defect fixes + aperiodic schedule:
+#   - Item 1: tighten SHOT_SETTLING stability criteria (250 ms min dwell, 100 ms
+#     probe spacing, <= 6 codes/100 ms, 3 consecutive flat intervals, 300 ms span
+#     <= 12 codes, 5.0 s max timeout) to eliminate premature exit on tau=0.653 s
+#     decay & post-strobe bounces; add shot_disarm_reason_t + shot_last_disarm()
+#     diagnostic snapshot (printed in `shot`).
+#   - Item 2: lower SHOT_CAM_TIMEOUT_DEFAULT 20000 -> 4000 us, widen max_cam
+#     margin 200 -> 1000 us (matching dwell pre_fire_us on long bursts), preserve
+#     IRQ-masked pre-enable gate, and anchor post-launch check at t_trig_launch
+#     via strobe_gated_budget_ok_after_launch().
+#   - Item 3: finish non-blocking ARMED->BURST stop + first ADC0 sample before
+#     synchronous refine+mic+plan on fast shots (cmp <= 1500 us) while preserving
+#     F6 slow-ball dwell (cmp > 1500 us).
+#   - Item 4: non-overlapping aperiodic spacing {54,60,96,58,82,64,90,56,76} mm
+#     (STROBE_FREEZE_SPACING_UM = 54000), >= 10 us initial/LUT pulse floor,
+#     default mixed 2x10 + 3x35 us (5 pulses, 1.125 mC, 268 mm nominal with Phase B
+#     tail-slack safety retiming across 2..100 m/s), and exact non-uniform LUT
+#     slot_coeff in plan_interval_consistent().
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 68)
+set(PITRAC_FW_VERSION_MINOR 69)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # Try before you buy (fw_update.h): the boot ROM runs this image only on a

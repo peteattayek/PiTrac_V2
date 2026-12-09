@@ -6,11 +6,13 @@
 #ifndef PITRAC_STROBE_LUT_H
 #define PITRAC_STROBE_LUT_H
 
+#include <stddef.h>
 #include <stdint.h>
 
 #define STROBE_LUT_BIN_MAX      100u
 #define STROBE_LUT_SLOTS        10u
-#define STROBE_LUT_SPACING_UM   47331u
+#define STROBE_LUT_SPACING_UM   54000u   // aperiodic base min gap (source CONTROLLER.json: 47331 um)
+#define STROBE_LUT_MIN_WIDTH_US 10u      // minimum active LUT pulse width floor (us)
 #define STROBE_LUT_READINESS_US 25u
 #define STROBE_LUT_DELAY_US     0u
 #define STROBE_LUT_SOURCE_SHA256 "58a0087cb20094fdd5284b5cadeb44ac13837151f7bd94bcb685ac0e35f1c1bb"
@@ -42,6 +44,7 @@ typedef struct {
 } strobe_lut_bin_t;
 
 const strobe_lut_bin_t *strobe_lut_get(strobe_hand_t hand, uint32_t bin_mps);
+uint32_t strobe_lut_slot_pos_um(size_t slot_idx);
 const char *strobe_lut_source_sha256(void);
 
 #endif // PITRAC_STROBE_LUT_H

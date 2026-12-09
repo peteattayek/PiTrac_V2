@@ -375,6 +375,10 @@ typedef enum {
 } adc_supply_health_t;
 
 adc_supply_health_t adc_ring_supply_health(void);
+// Before a second BURST in the same shot: certify a fresh, externally powered
+// IDLE window without waiting for DMA, restarting the ADC or changing its mode.
+// Initialize witness->t_us to 0 at the start of each re-entry attempt.
+adc_supply_health_t adc_5vin_reentry_poll(adc_ring_snap_t *witness);
 bool           adc_ring_supply_healthy(void);
 bool           adc_ring_dma_is_unsafe(void);
 bool           adc_ring_on_idle_handoff(void);

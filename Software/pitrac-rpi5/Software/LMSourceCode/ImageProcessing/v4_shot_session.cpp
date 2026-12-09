@@ -481,7 +481,15 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
             bool attested = false;
             std::string att_detail;
             if (!board_.VerifyLiveReadiness(attested, att_detail) || !attested) {
-                Log("warning", "Board v4 LIVE arm blocked (verify_live_readiness): " + att_detail);
+                const int64_t now_ms = clock_ms_();
+                constexpr int64_t kLiveBlockedLogThrottleMs = 10000;
+                if (!last_live_blocked_log_ms_.has_value() ||
+                    att_detail != last_live_blocked_detail_ ||
+                    (now_ms - *last_live_blocked_log_ms_) >= kLiveBlockedLogThrottleMs) {
+                    Log("warning", "Board v4 LIVE arm blocked (verify_live_readiness): " + att_detail);
+                    last_live_blocked_log_ms_ = now_ms;
+                    last_live_blocked_detail_ = att_detail;
+                }
                 ExpireReadyBallObservation();
                 rep.state = state_;
                 rep.lease_lost = board_.IsLeaseLost();
@@ -492,6 +500,8 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                 rep.detail = "live_not_attested: " + att_detail;
                 return rep;
             }
+            last_live_blocked_log_ms_.reset();
+            last_live_blocked_detail_.clear();
         }
 
         // 3. Ensure both Mira220 cameras are in hardware slave-triggered mode before arming MCU.
@@ -606,6 +616,8 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         Log("info", "Board v4 joined shot " + shot.event_key +
             " admissible=" + std::to_string(shot.admissible) +
             " publish_eligible=" + std::to_string(shot.publish_eligible) +
+            " det0=" + std::to_string(det0.size()) +
+            " det1=" + std::to_string(det1.size()) +
             " matched_3d=" + std::to_string(shot.matched_stereo_points) +
             " reason=" + shot.reason + report_diag);
         rep.processed_shot = std::move(shot);

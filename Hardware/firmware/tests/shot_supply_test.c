@@ -247,6 +247,9 @@ hpf_mode_t detect_hpf_mode(void) { return g_hpf_mode; }
 
 void pi_link_uart_enable(bool on) { (void)on; }
 void strobe_safe_off(void) {}
+size_t adc_ring_written(void) { return 0u; }
+bool adc_ring_nb_stop_pending(void) { return false; }
+adc_supply_health_t adc_5vin_reentry_poll(adc_ring_snap_t *w) { (void)w; return ADC_SUPPLY_UNHEALTHY; }
 bool strobe_live_armed(void) { return false; }
 bool strobe_dry_gate_ready(void) { return true; }
 strobe_refusal_t strobe_live_shot_may_arm(void) { return STROBE_REFUSE_NOT_LIVE; }
@@ -262,6 +265,7 @@ bool strobe_gated_note_fire(uint64_t t_fire_us) { (void)t_fire_us; return true; 
 void strobe_gated_note_cam_done(void) {}
 uint32_t strobe_live_burst_remaining_us(void) { return 30000u; }
 bool strobe_gated_budget_ok_at_launch(uint32_t t) { (void)t; return true; }
+bool strobe_gated_budget_ok_after_launch(uint32_t t, uint64_t u) { (void)t; (void)u; return true; }
 void strobe_gated_copy_peak_ma(uint16_t out_ma[STROBE_PROFILE_MAX_PULSES]) {
     if (out_ma) memset(out_ma, 0, sizeof(uint16_t) * STROBE_PROFILE_MAX_PULSES);
 }
@@ -2219,17 +2223,36 @@ static bool v142_f1_translation_invariance_through_planner(void) {
     return true;
 }
 
+static int64_t shot_supply_target_us(float speed_mps, float x_ref_mm, uint32_t first_slot_offset_us) {
+    strobe_first_delay_t fd = strobe_compute_first_delay(
+        speed_mps, STROBE_EXIT_CENTER_MM, x_ref_mm,
+        STROBE_LUT_READINESS_US, STROBE_LUT_DELAY_US,
+        first_slot_offset_us, 0u);
+    return fd.late ? -(int64_t)fd.late_us : (int64_t)fd.first_delay_us;
+}
+
+static void shot_supply_step_to_idle(void) {
+    for (int i = 0; i < 200 && shot_state() != SHOT_IDLE; i++) {
+        if (shot_state() == SHOT_ANALYSING) g_now_us += 200u;
+        shot_step();
+    }
+}
+
 // V142-F2: Non-monotonic separately-rounded launch targets for nonzero first slot
-// (RH bin 9, s0 = 2, positive slot offset + negative travel time):
-//   1. Exact reviewer controls (10.20 mm / x_ref=80.15: endpoints 199 us, interior 201 us;
-//      10.22 mm / x_ref=80.04: endpoints 200 us, interior 201 us) in BOTH orders -> MUST
-//      fall back to D4 (used_fallback=true, interval_rejected=true, lut_flags=0x00)!
-//   2. Clean tight RH bin 9 positive control (same x_ref=80.15, no shelf -> spread ~2 us)
+// (RH bin 9, s0 = 2, positive aperiodic slot offset 114,000 um + negative travel time):
+//   1. Below-200 endpoint control (10.20 mm / x_ref=99.555: endpoints 5,657 / 5,458 us = 199 us
+//      apart < 200 us, while representable interior speeds 9.010075569 / 9.340818405 m/s hit
+//      5,658 / 5,457 us = 201 us apart!) AND 200-endpoint control (10.22 mm / x_ref=99.210:
+//      endpoints 200 us apart, interior bound 202 us) in BOTH orders -> MUST fall back to D4
+//      (used_fallback=true, interval_rejected=true, lut_flags=0x00)!
+//      Numerical endpoint-diff premise is explicitly asserted so coordinate drift cannot turn
+//      the below-200 control into an endpoint-only refusal.
+//   2. Clean tight RH bin 9 positive control (x_ref=80.15, no shelf -> spread ~2 us)
 //      AND same-signed RH bin 9 positive control (x_ref=36.3, 1-sample shelf) -> clean bin 9!
 static bool v142_f2_interior_nonmonotonic_launch_timing(void) {
-    const struct { float path_mm; float x_ref; } neg[2] = {
-        { 10.20f, 80.15f },
-        { 10.22f, 80.04f },
+    const struct { float path_mm; float x_ref; int64_t expect_ep_diff; } neg[2] = {
+        { 10.20f, 99.555f, 199 },
+        { 10.22f, 99.210f, 200 },
     };
     for (size_t ni = 0; ni < 2u; ni++) {
         for (int order = 0; order < 2; order++) {
@@ -2271,18 +2294,43 @@ static bool v142_f2_interior_nonmonotonic_launch_timing(void) {
             g_det_ev_next.fragments           = 1u;
             g_det_ev_pending = true;
 
-            shot_step(); shot_step(); shot_step(); shot_step();
+            shot_supply_step_to_idle();
             const shot_result_t *r = shot_last_ref();
             CHECK(r != NULL && r->end == SHOT_END_FIRED);
             CHECK(r->refined.speed_valid && r->used_fallback && r->interval_rejected);
             CHECK(r->lut_bin == STROBE_LUT_NO_BIN && r->profile.count == 8u);
             CHECK((r->lut_flags & STROBE_LUT_F_MISSING) == 0u);
+
+            // Assert the exact endpoint-diff premise so the interior guard is proved necessary.
+            strobe_pattern_cfg_t pcfg;
+            strobe_pattern_result_t plo, phi;
+            strobe_pattern_cfg_default(&pcfg, STROBE_PAT_LUT);
+            CHECK(strobe_build_pattern(&pcfg, r->refined.speed_lo_mps, &plo) == STROBE_PLAN_OK && !plo.used_fallback);
+            CHECK(strobe_build_pattern(&pcfg, r->refined.speed_hi_mps, &phi) == STROBE_PLAN_OK && !phi.used_fallback);
+            const int64_t t_lo = shot_supply_target_us(r->refined.speed_lo_mps, neg[ni].x_ref, plo.first_slot_offset_us);
+            const int64_t t_hi = shot_supply_target_us(r->refined.speed_hi_mps, neg[ni].x_ref, phi.first_slot_offset_us);
+            const int64_t ep_diff = (t_lo >= t_hi) ? (t_lo - t_hi) : (t_hi - t_lo);
+            CHECK(ep_diff == neg[ni].expect_ep_diff);
+            if (ni == 0u) {
+                CHECK(ep_diff < 200);
+                // Verify two concrete representable interior float speeds inside [v_lo, v_hi]
+                // exceed 200 us spread (5,658 - 5,457 = 201 us > 200 us).
+                const float v_in_lo = 9.010075569f;
+                const float v_in_hi = 9.340818405f;
+                CHECK(v_in_lo >= r->refined.speed_lo_mps && v_in_hi <= r->refined.speed_hi_mps);
+                strobe_pattern_result_t pin_lo, pin_hi;
+                CHECK(strobe_build_pattern(&pcfg, v_in_lo, &pin_lo) == STROBE_PLAN_OK);
+                CHECK(strobe_build_pattern(&pcfg, v_in_hi, &pin_hi) == STROBE_PLAN_OK);
+                const int64_t ti_lo = shot_supply_target_us(v_in_lo, neg[ni].x_ref, pin_lo.first_slot_offset_us);
+                const int64_t ti_hi = shot_supply_target_us(v_in_hi, neg[ni].x_ref, pin_hi.first_slot_offset_us);
+                CHECK((ti_lo - ti_hi) > 200);
+            }
         }
     }
 
     // Positive controls in RH bin 9 (s0 = 2, 4 pulses):
     //   (a) clean tight rectangle with opposite-signed x_ref=80.15 (spread ~2 us <= 200 us)
-    //   (b) same-signed x_ref=36.3 with 2-sample shelf (spread ~150 us <= 200 us)
+    //   (b) same-signed x_ref=36.3 with 1-sample shelf (spread ~86 us <= 200 us)
     const struct { float x_ref; size_t shelf; } pos[2] = {
         { 80.15f, 0u },
         { 36.30f, 1u },
@@ -2322,10 +2370,85 @@ static bool v142_f2_interior_nonmonotonic_launch_timing(void) {
         g_det_ev_next.fragments           = 1u;
         g_det_ev_pending = true;
 
-        shot_step(); shot_step(); shot_step(); shot_step();
+        shot_supply_step_to_idle();
         const shot_result_t *r = shot_last_ref();
         CHECK(r != NULL && r->end == SHOT_END_FIRED && r->refined.speed_valid);
         CHECK(!r->used_fallback && !r->interval_rejected && r->lut_bin == 9u && r->profile.count == 4u);
+    }
+    return true;
+}
+
+// v1.69 Item 4: Exact non-monotonic interior launch-timing boundary for
+// aperiodic RH bin 9 (s0 = 2 -> strobe_lut_slot_pos_um(2) = 114,000 um):
+//   - shelf=6, path=10.20 mm, x_ref=99.555 mm -> endpoints 199 us < 200 us,
+//     interior spread 201 us > 200 us (old uniform 2*47331=94,662 um gives ~122 us <= 200 us!).
+//   - MUST fall back to D4 (used_fallback=true, interval_rejected=true, lut_flags=0x00).
+//   - Tight positive control (path=10.50 mm, x_ref=99.555 mm, shelf=0) certifies clean RH bin 9!
+static bool v169_item4_nonuniform_lut_slot_coeff_plan_interval(void) {
+    CHECK(strobe_lut_slot_pos_um(2u) == 114000u);
+    for (int is_neg = 0; is_neg < 2; is_neg++) {
+        for (int order = 0; order < 2; order++) {
+            reset_all();
+            CHECK(bring_up_running_with_pi());
+            g_beam_on = true;
+            g_path_mm = is_neg ? 10.20f : 10.50f;
+            shot_cfg_t scfg;
+            shot_cfg_default(&scfg);
+            scfg.x_ref_mm     = 99.555f;
+            scfg.pattern_mode = STROBE_PAT_LUT;
+            shot_set_cfg(&scfg);
+            CHECK(shot_arm(true));
+            fill_ring_5vin(3250u);
+            s_ring_wrapped = true;
+            g_ring_w = 8192u;
+            s_ring_prev_w = 8180u;
+            ring_cad_seed(g_now_us - 24u, g_now_us - 24u, 0u, 0u);
+            s_ring_last_poll_us = g_now_us - 24u;
+            g_ring_moving = true;
+            for (size_t k = 0u; k < 2048u; k++) {
+                size_t idx = (8184u + 2u + ADC_RING_SAMPLES - k * 4u) & (ADC_RING_SAMPLES - 1u);
+                s_ring[idx] = 100u;
+            }
+            const size_t shelf = is_neg ? 6u : 0u;
+            for (size_t k = 376u; k <= 517u; k++) {
+                uint16_t val = (k < 376u + shelf) ? 1100u : 2100u;
+                size_t kk = (order == 0) ? k : (893u - k);
+                size_t idx = (8184u + 2u + ADC_RING_SAMPLES - kk * 4u) & (ADC_RING_SAMPLES - 1u);
+                s_ring[idx] = val;
+            }
+            memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
+            g_det_ev_next.seq = 1u;
+            g_det_ev_next.t_last_fall_min_us  = g_now_us - ((order == 0) ? 3612u : 3412u);
+            g_det_ev_next.t_last_fall_max_us  = g_now_us - ((order == 0) ? 3012u : 2812u);
+            g_det_ev_next.fall_uncertainty_us = 600u;
+            g_det_ev_next.t_ref_us            = g_now_us;
+            g_det_ev_next.age_us              = (order == 0) ? 3012u : 2812u;
+            g_det_ev_next.cmp_transit_us      = 2000u;
+            g_det_ev_next.fragments           = 1u;
+            g_det_ev_pending = true;
+
+            shot_supply_step_to_idle();
+            const shot_result_t *r = shot_last_ref();
+            CHECK(r != NULL && r->end == SHOT_END_FIRED && r->refined.speed_valid);
+            if (is_neg) {
+                CHECK(r->used_fallback && r->interval_rejected);
+                CHECK(r->lut_bin == STROBE_LUT_NO_BIN && r->profile.count == 8u);
+                CHECK((r->lut_flags & STROBE_LUT_F_MISSING) == 0u);
+                strobe_pattern_cfg_t pcfg;
+                strobe_pattern_result_t plo, phi;
+                strobe_pattern_cfg_default(&pcfg, STROBE_PAT_LUT);
+                CHECK(strobe_build_pattern(&pcfg, r->refined.speed_lo_mps, &plo) == STROBE_PLAN_OK);
+                CHECK(strobe_build_pattern(&pcfg, r->refined.speed_hi_mps, &phi) == STROBE_PLAN_OK);
+                const int64_t t_lo = shot_supply_target_us(r->refined.speed_lo_mps, 99.555f, plo.first_slot_offset_us);
+                const int64_t t_hi = shot_supply_target_us(r->refined.speed_hi_mps, 99.555f, phi.first_slot_offset_us);
+                const int64_t ep_diff = (t_lo >= t_hi) ? (t_lo - t_hi) : (t_hi - t_lo);
+                CHECK(ep_diff == 199);
+            } else {
+                CHECK(!r->used_fallback && !r->interval_rejected);
+                CHECK(r->lut_bin == 9u && r->profile.count == 4u);
+                CHECK(r->profile.width_us[0] >= 10u);
+            }
+        }
     }
     return true;
 }
@@ -2350,6 +2473,7 @@ int main(int argc, char **argv) {
         TEST(v141_f3_terminal_reentry_through_planner),
         TEST(v142_f1_translation_invariance_through_planner),
         TEST(v142_f2_interior_nonmonotonic_launch_timing),
+        TEST(v169_item4_nonuniform_lut_slot_coeff_plan_interval),
 #undef TEST
     };
     if (argc == 2) {

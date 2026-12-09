@@ -1000,13 +1000,20 @@ static void RunBoardV4SessionLoop() {
                      const_cast<uint8_t*>(frame.data.data()), static_cast<size_t>(frame.bytes_per_line));
         cv::Mat bgr;
         cv::cvtColor(gray, bgr, cv::COLOR_GRAY2BGR);
-        for (const auto& d : detector->Detect(bgr)) {
+        const auto raw_boxes = detector->Detect(bgr);
+        std::vector<BallDetection2D> raw_dets;
+        raw_dets.reserve(raw_boxes.size());
+        for (const auto& d : raw_boxes) {
             BallDetection2D b{};
             b.cx_px = static_cast<double>(d.bbox.x) + 0.5 * static_cast<double>(d.bbox.width);
             b.cy_px = static_cast<double>(d.bbox.y) + 0.5 * static_cast<double>(d.bbox.height);
             b.radius_px = 0.25 * (static_cast<double>(d.bbox.width) + static_cast<double>(d.bbox.height));
             b.confidence = d.confidence;
-            const RefinedBallCircle refined = RefineBallCircleSubpixel(frame, b);
+            raw_dets.push_back(b);
+        }
+        out.reserve(raw_dets.size());
+        for (const auto& b : raw_dets) {
+            const RefinedBallCircle refined = RefineBallCircleSubpixel(frame, b, {}, &raw_dets);
             out.push_back(refined.detection);
         }
         return out;

@@ -31,15 +31,28 @@ static uint32_t          s_seq;
 static bool              s_test;             // the shot in progress is a test shot
 static bool              s_shot_live;        // current armed/in-flight detected shot is LIVE (WP5)
 static bool              s_live_burst_started; // F6: ADC_MODE_BURST started for current live shot
+static bool              s_live_burst_need_5vin_refresh; // F1: require fresh IDLE +5V_IN after aborting premature fast BURST
+static adc_ring_snap_t   s_reentry_probe; // previous IDLE generation / write count for the nonblocking refresh
 static bool              s_plan_ready;       // SHOT_ANALYSING finished refine + plan while overlapping RING_WAIT
 static bool              s_plan_has_deadline;
+// Only an actual F6 dwell makes an already-staged capture eligible to wait
+// for a short camera window. An immediate fast shot keeps its explicit timeout veto.
+static enum { DWELL_NONE, DWELL_FOR_BUDGET, DWELL_FOR_CAMERA } s_plan_dwell;
 static uint64_t          s_plan_target_fire_us;
 static uint64_t          s_plan_t_fall_ref_us;
+static uint64_t          s_phase_start_us;     // entry timestamp of current SETTLING or ARMED phase
 static uint64_t          s_settle_next_us;     // F7: next ch5 stability probe time in SHOT_SETTLING
 static uint64_t          s_settle_deadline_us; // F7: hard max settle timeout (SHOT_LIVE_SETTLE_MAX_US)
 static bool              s_settle_have_prev;   // F7: have previous stable window mean
-static uint32_t          s_settle_prev_mean;   // F7: previous 256-sample ch5 mean (codes)
-static uint32_t          s_settle_consec;      // F7: consecutive stable 20 ms intervals
+static uint16_t          s_settle_means[SHOT_LIVE_SETTLE_REQ_CONSEC + 1u]; // sliding 300 ms flat-run means
+static uint32_t          s_settle_consec;      // F7: consecutive stable 100 ms intervals (0..REQ_CONSEC)
+static uint16_t          s_diag_last_mean;     // latest ch5 window mean for disarm diagnostics
+static uint16_t          s_diag_last_p2p;      // latest ch5 window p2p for disarm diagnostics
+static uint16_t          s_diag_last_drift;    // latest drift metric for disarm diagnostics
+static bool              s_diag_have_settle_mean;
+static uint16_t         *s_diag_armed_batch;   // last nonempty successful ARMED read
+static size_t            s_diag_armed_count;
+static shot_disarm_info_t s_last_disarm;       // most recent disarm diagnostic snapshot
 static uint16_t          s_settle_ch5[SHOT_LIVE_SETTLE_WIN_SAMPLES]; // static BSS (reused for ARMED ch5 batch reads)
 static shot_cfg_t        s_cfg;
 static hpf_mode_t        s_armed_hpf = HPF_TRACK; // bound at arm, immutable while armed
@@ -75,6 +88,10 @@ static uint32_t now_ms(void) { return to_ms_since_boot(get_absolute_time()); }
 // sequencer sitting in CAM_WAIT forever with the trigger high.
 static void enter(shot_state_t s, uint32_t deadline_us) {
     s_state = s;
+    if (s == SHOT_ARMED) {
+        s_diag_armed_count = 0u;
+        s_diag_last_drift = 0u;  // the arm baseline is the reference from here
+    }
     s_deadline_us = deadline_us ? time_us_64() + deadline_us : 0u;
 }
 
@@ -111,6 +128,22 @@ const char *shot_clip_mode_name(shot_clip_mode_t m) {
         default:                 return "?";
     }
 }
+
+const char *shot_disarm_reason_name(shot_disarm_reason_t r) {
+    switch (r) {
+        case SHOT_DISARM_NONE:              return "none";
+        case SHOT_DISARM_USER:              return "USER";
+        case SHOT_DISARM_SETTLE_TIMEOUT:    return "SETTLE_TIMEOUT";
+        case SHOT_DISARM_SETTLE_HOLD_LOST:  return "SETTLE_HOLD_LOST";
+        case SHOT_DISARM_SETTLE_ADC_INIT:   return "SETTLE_ADC_INIT";
+        case SHOT_DISARM_ARMED_DRIFT_FAULT: return "ARMED_DRIFT_FAULT";
+        case SHOT_DISARM_ARMED_HOLD_LOST:   return "ARMED_HOLD_LOST";
+        case SHOT_DISARM_ARMED_HW_ERR:      return "ARMED_HW_ERR";
+        default:                            return "?";
+    }
+}
+
+const shot_disarm_info_t *shot_last_disarm(void) { return &s_last_disarm; }
 
 void shot_cfg_default(shot_cfg_t *out) {
     if (!out) return;
@@ -257,15 +290,21 @@ void shot_init(void) {
     s_snap_ok = false;
     s_shot_live = false;
     s_live_burst_started = false;
+    s_live_burst_need_5vin_refresh = false;
     s_plan_ready = false;
     s_plan_has_deadline = false;
     s_plan_target_fire_us = 0u;
     s_plan_t_fall_ref_us = 0u;
+    s_phase_start_us = 0u;
     s_settle_next_us = 0u;
     s_settle_deadline_us = 0u;
     s_settle_have_prev = false;
-    s_settle_prev_mean = 0u;
+    memset(s_settle_means, 0, sizeof s_settle_means);
     s_settle_consec = 0u;
+    s_diag_last_mean = 0u;
+    s_diag_last_p2p = 0u;
+    s_diag_last_drift = 0u;
+    memset(&s_last_disarm, 0, sizeof s_last_disarm);
     shot_cfg_default(&s_cfg);
     s_armed_hpf = HPF_TRACK;
     memset(&s_adc_fsm, 0, sizeof s_adc_fsm);
@@ -283,8 +322,38 @@ static bool beam_optically_active(void) {
     return beam_enabled() && beam_level() > 0u && beam_duty() > 0.0f;
 }
 
-static void disarm_armed_to_idle(void) {
+static void record_disarm(shot_disarm_reason_t reason, uint16_t base_code) {
+    const uint64_t now   = time_us_64();
+    const uint64_t el_us = (now >= s_phase_start_us)
+                         ? (now - s_phase_start_us) : 0u;
+    const uint64_t el_ms = el_us / 1000u;
+    if (s_state == SHOT_ARMED && s_diag_armed_count != 0u) {
+        // Reduce only on disarm, not on the 125 ksps detection path.
+        uint32_t sum = 0u;
+        uint16_t lo = 4095u, hi = 0u;
+        for (size_t i = 0; i < s_diag_armed_count; ++i) {
+            const uint16_t v = s_diag_armed_batch[i] & 0x0FFFu;
+            sum += v;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        s_diag_last_mean = (uint16_t)(sum / s_diag_armed_count);
+        s_diag_last_p2p = (uint16_t)(hi - lo);
+        s_diag_last_drift = (uint16_t)(s_diag_last_mean >= base_code
+                            ? s_diag_last_mean - base_code : base_code - s_diag_last_mean);
+    }
+    s_last_disarm.reason     = reason;
+    s_last_disarm.elapsed_ms = (el_ms <= UINT32_MAX) ? (uint32_t)el_ms : UINT32_MAX;
+    s_last_disarm.last_mean  = s_diag_last_mean;
+    s_last_disarm.last_p2p   = s_diag_last_p2p;
+    s_last_disarm.last_drift = s_diag_last_drift;
+    s_last_disarm.base_code  = base_code;
+}
+
+static void disarm_armed_to_idle(shot_disarm_reason_t reason, uint16_t base_code) {
     if (s_shot_live) beam_enable(false);
+    gpio_put(PIN_SYSTEM_READY, 0);
+    record_disarm(reason, base_code);
     adc_engine_set_shot_owned(false);
     adc_engine_ensure_idle_nb();
     if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
@@ -292,7 +361,6 @@ static void disarm_armed_to_idle(void) {
     s_shot_live         = false;
     s_armed_hpf         = HPF_TRACK;
     s_ch5_cursor.synced = false;
-    gpio_put(PIN_SYSTEM_READY, 0);
     enter(SHOT_IDLE, 0u);
 }
 
@@ -355,22 +423,30 @@ bool shot_arm(bool on) {
             return false;
         }
 
-        s_test      = false;
-        s_shot_live = false;
-        s_armed_hpf = want_hpf;
+        s_test            = false;
+        s_shot_live       = false;
+        s_armed_hpf       = want_hpf;
+        s_phase_start_us  = time_us_64();
+        s_diag_last_mean  = base_code;
+        s_diag_last_p2p   = base_p2p;
+        s_diag_last_drift = 0u;
         gpio_put(PIN_SYSTEM_READY, pi_lines_allowed() ? 1 : 0);
         enter(SHOT_ARMED, 0u);
         return true;
     }
 
-    // V130-F4: Disarming from SHOT_IDLE must NOT tear down a bench-owned detect SM.
+    // V130-F4: Disarming from SHOT_IDLE must NOT tear down a bench-owned detect SM
+    // or overwrite a prior auto-disarm diagnostic snapshot.
     if (s_state == SHOT_IDLE) {
         gpio_put(PIN_SYSTEM_READY, 0);
         return true;
     }
     if (shot_busy()) return false;     // a shot in flight finishes first
+    const uint16_t disarm_base = (s_state == SHOT_ARMED) ? s_adc_fsm.base_code : 0u;
     const bool was_live = s_shot_live;
     if (was_live) beam_enable(false);  // beam off BEFORE releasing live shot-arm hold
+    gpio_put(PIN_SYSTEM_READY, 0);
+    record_disarm(SHOT_DISARM_USER, disarm_base);
     adc_engine_set_shot_owned(false);
     adc_engine_set_mode(ADC_MODE_IDLE);
     if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
@@ -378,7 +454,6 @@ bool shot_arm(bool on) {
     s_shot_live         = false;
     s_armed_hpf         = HPF_TRACK;
     s_ch5_cursor.synced = false;
-    gpio_put(PIN_SYSTEM_READY, 0);
     enter(SHOT_IDLE, 0u);
     return true;
 }
@@ -402,7 +477,7 @@ bool shot_arm_live(void) {
     }
     // F8: Hold HPF in TRACK (NOT armed mode yet!), leave detector DISARMED,
     // and keep PIN_SYSTEM_READY LOW while the newly lit beam & demodulator
-    // settle for SHOT_LIVE_SETTLE_US (50 ms) in non-blocking SHOT_SETTLING.
+    // settle until the monitored flat-run criteria pass in SHOT_SETTLING.
     if (!detect_hpf_set(HPF_TRACK)) {
         beam_enable(false);
         strobe_live_set_shot_armed(false);
@@ -426,11 +501,17 @@ bool shot_arm_live(void) {
     s_shot_live          = true;
     s_armed_hpf          = (s_cfg.armed_hpf_mode == HPF_HOLD) ? HPF_HOLD : HPF_TRACK;
     s_live_burst_started = false;
+    s_live_burst_need_5vin_refresh = false;
+    s_phase_start_us     = now_us;
     s_settle_next_us     = now_us + SHOT_LIVE_SETTLE_MIN_US;
     s_settle_deadline_us = now_us + SHOT_LIVE_SETTLE_MAX_US;
     s_settle_have_prev   = false;
-    s_settle_prev_mean   = 0u;
+    memset(s_settle_means, 0, sizeof s_settle_means);
     s_settle_consec      = 0u;
+    s_diag_have_settle_mean = false;
+    s_diag_last_mean     = 0u;
+    s_diag_last_p2p      = 0u;
+    s_diag_last_drift    = 0u;
     gpio_put(PIN_SYSTEM_READY, 0);
     enter(SHOT_SETTLING, 0u);
     return true;
@@ -449,6 +530,7 @@ static void stop_engines(void) {
 static void end_shot(shot_end_t e) {
     // The gate as the strobe engine recorded it when it stopped, on every path --
     // FIRED included -- so the shot and the strobe record never disagree.
+    s_live_burst_need_5vin_refresh = false;
     if (s_cur.req.strobe) s_cur.gate = s_cur.strobe.gate;
     s_cur.end = e;
     s_cur.ended_in = s_state;
@@ -803,7 +885,7 @@ static bool plan_interval_consistent(const strobe_pattern_cfg_t *pcfg,
 
     const double travel_coeff = ((double)STROBE_EXIT_CENTER_MM - (double)s_cfg.x_ref_mm) * 1000.0;
     const double slot_coeff   = (pcfg->mode == STROBE_PAT_LUT)
-                              ? ((double)first_slot_idx * (double)STROBE_LUT_SPACING_UM) : 0.0;
+                              ? (double)strobe_lut_slot_pos_um(first_slot_idx) : 0.0;
     if (slot_coeff > 0.0 && travel_coeff < 0.0) {
         const double comb = travel_coeff + slot_coeff;
         const double base = (double)STROBE_LUT_READINESS_US + (double)STROBE_LUT_DELAY_US;
@@ -832,6 +914,30 @@ static void step_analysing(void) {
         if (s_shot_live) strobe_live_burst_abort();
         end_shot(SHOT_END_ABORTED);
         return;
+    }
+
+    // Fast-shot overlap fix (1.69): when step_triggered() initiated
+    // strobe_live_burst_begin() (cmp_transit_us <= 1500 us), finish the ~2-20 us
+    // non-blocking ARMED->BURST DMA stop and confirm ADC0 BURST has started
+    // writing samples via strobe_live_ring_poll() BEFORE running synchronous
+    // refine + mic + plan so the 200 us baseline fill genuinely overlaps Core 0
+    // analysis (restoring D2(A) instead of stalling BURST entry behind analysis).
+    if (s_shot_live && s_live_burst_started && !s_plan_ready) {
+        strobe_ring_wait_t rw = strobe_live_ring_poll(&s_cur.strobe);
+        if (rw == STROBE_RING_FAIL) {
+            s_live_burst_started = false;
+            end_shot(SHOT_END_ABORTED);
+            return;
+        }
+        if (adc_engine_mode() != ADC_MODE_BURST || !adc_ring_running() ||
+            adc_ring_written() == 0u) {
+            if (past_deadline()) {
+                strobe_live_burst_abort();
+                s_live_burst_started = false;
+                end_shot(SHOT_END_ABORTED);
+            }
+            return;
+        }
     }
 
     // D2(A) overlap: in live mode, ADC_MODE_BURST is already filling its 100-sample
@@ -1015,24 +1121,127 @@ static void step_analysing(void) {
             return;
         }
 
+        // Keep pre-fire dwell inside the exact post-reserve budget
+        // (31,500 - freeze_rel_us - 1,000 us) so any restart with remaining
+        // time R in (STROBE_LIVE_PRE_US, pre_fire_us] satisfies rem_pre <= max_cam
+        // (d_ring cancels on both sides) without excluding (200, 300] us windows.
+        uint32_t pre_fire_us = (uint32_t)STROBE_LIVE_IDLE_PRE_FIRE_US;
+        const uint32_t burst_budget_after_margin =
+            ((uint32_t)STROBE_LIVE_BURST_HARD_STOP_US >
+             wp.freeze_rel_us + SHOT_LIVE_CAM_BUDGET_MARGIN_US)
+            ? ((uint32_t)STROBE_LIVE_BURST_HARD_STOP_US - wp.freeze_rel_us -
+               SHOT_LIVE_CAM_BUDGET_MARGIN_US)
+            : 0u;
+        if (pre_fire_us > burst_budget_after_margin) {
+            pre_fire_us = burst_budget_after_margin;
+        }
+
         const uint64_t now_a = time_us_64();
-        if (s_plan_has_deadline && s_plan_target_fire_us > now_a + STROBE_LIVE_IDLE_PRE_FIRE_US) {
+        if (s_plan_has_deadline && s_plan_target_fire_us > now_a &&
+            (s_plan_target_fire_us - now_a) > (uint64_t)CAM_FIRST_DELAY_MAX_US) {
+            if (s_live_burst_started) {
+                strobe_live_burst_abort();
+                s_live_burst_started = false;
+            }
+            s_cur.plan_err  = CAM_PLAN_FIRST_DELAY;
+            s_cur.cam_start = CAM_START_DELAY_EXCEEDS_TIMEOUT;
+            end_shot(SHOT_END_REFUSED);
+            return;
+        }
+
+        const uint32_t eff_cam_cap = (s_cur.cam_req.timeout_us > 200u)
+                                   ? (s_cur.cam_req.timeout_us - 200u) : 0u;
+        if (s_plan_has_deadline && s_plan_target_fire_us > now_a + pre_fire_us) {
             const uint64_t rem_to_fire = s_plan_target_fire_us - now_a;
             const uint32_t burst_rem   = s_live_burst_started ? strobe_live_burst_remaining_us() : 0u;
-            if (!s_live_burst_started ||
-                rem_to_fire + (uint64_t)wp.freeze_rel_us + (uint64_t)CAM_TIMEOUT_MIN_US > (uint64_t)burst_rem) {
-                if (s_live_burst_started) {
-                    strobe_live_burst_abort();
-                    s_live_burst_started = false;
+            const bool need_dwell_for_budget = !s_live_burst_started ||
+                (rem_to_fire + (uint64_t)wp.freeze_rel_us + (uint64_t)SHOT_LIVE_CAM_BUDGET_MARGIN_US >
+                 (uint64_t)burst_rem);
+            if (need_dwell_for_budget) s_plan_dwell = DWELL_FOR_BUDGET;
+            // A short explicit timeout alone must not recycle a speculative
+            // BURST. It also must not disable independent F6 budget staging.
+            const bool need_dwell_for_cam =
+                s_cur.cam_req.timeout_us >= (uint32_t)STROBE_LIVE_IDLE_PRE_FIRE_US &&
+                rem_to_fire > (uint64_t)eff_cam_cap;
+
+            if (!s_live_burst_started) {
+                // Begin gathering the non-blocking IDLE supply-motion witness while
+                // still dwelling so revalidation at the actual transition succeeds
+                // on the first eligible tick inside (STROBE_LIVE_PRE_US, pre_fire_us].
+                if (s_live_burst_need_5vin_refresh && !adc_ring_nb_stop_pending()) {
+                    const adc_supply_health_t st = adc_5vin_reentry_poll(&s_reentry_probe);
+                    if (st == ADC_SUPPLY_UNHEALTHY) {
+                        s_live_burst_need_5vin_refresh = false;
+                        end_shot(SHOT_END_ABORTED);
+                        return;
+                    }
                 }
                 if (past_deadline()) {
+                    s_live_burst_need_5vin_refresh = false;
                     end_shot(SHOT_END_ABORTED);
                 }
-                return; // dwell non-blockingly in ADC_MODE_IDLE (+5V_IN fresh!)
+                return; // dwell non-blockingly in ADC_MODE_ARMED / IDLE (+5V_IN fresh!)
+            }
+            if (need_dwell_for_budget ||
+                (need_dwell_for_cam && rem_to_fire >= (uint64_t)pre_fire_us + 1500u)) {
+                // Waiting can shorten the camera delay, but cannot repair an ADC
+                // budget deficit: the hard-stop runway shrinks by the same amount.
+                // Release that capture now. Re-entry requires *observed* fresh
+                // supply and room for a new baseline, not an assumed 1.5 ms gap.
+                strobe_live_burst_abort();
+                strobe_live_set_shot_armed(true);
+                s_live_burst_started = false;
+                s_live_burst_need_5vin_refresh = true;
+                s_reentry_probe.t_us = 0u;
+                if (past_deadline()) {
+                    strobe_live_set_shot_armed(false);
+                    s_live_burst_need_5vin_refresh = false;
+                    end_shot(SHOT_END_ABORTED);
+                }
+                return;
+            }
+            if (need_dwell_for_cam) {
+                // Short dwell (< 1.5 ms) inside the EXISTING BURST without extending
+                // its <= 31.5 ms hard stop or booking charge before camera admission.
+                strobe_ring_wait_t rw_d = strobe_live_ring_poll(&s_cur.strobe);
+                if (rw_d == STROBE_RING_FAIL) {
+                    s_live_burst_started = false;
+                    end_shot(SHOT_END_ABORTED);
+                    return;
+                }
+                if (past_deadline()) {
+                    strobe_live_burst_abort();
+                    s_live_burst_started = false;
+                    end_shot(SHOT_END_ABORTED);
+                }
+                return;
             }
         }
 
         if (!s_live_burst_started) {
+            if (adc_ring_nb_stop_pending()) {
+                if (past_deadline()) {
+                    s_live_burst_need_5vin_refresh = false;
+                    end_shot(SHOT_END_ABORTED);
+                }
+                return;
+            }
+            if (s_live_burst_need_5vin_refresh) {
+                // Do not turn a missed re-prime window into a knowingly late flash.
+                if (s_plan_target_fire_us <= time_us_64() + (uint64_t)STROBE_LIVE_PRE_US) {
+                    end_shot(SHOT_END_REFUSED);
+                    return;
+                }
+                const adc_supply_health_t st = adc_5vin_reentry_poll(&s_reentry_probe);
+                if (st != ADC_SUPPLY_HEALTHY) {
+                    if (st == ADC_SUPPLY_UNHEALTHY || past_deadline()) {
+                        s_live_burst_need_5vin_refresh = false;
+                        end_shot(SHOT_END_ABORTED);
+                    }
+                    return;
+                }
+                s_live_burst_need_5vin_refresh = false;
+            }
             if (!strobe_live_burst_begin(&s_cur.strobe)) {
                 end_shot(SHOT_END_ABORTED);
                 return;
@@ -1055,10 +1264,12 @@ static void step_analysing(void) {
             return;
         }
 
-        // Clamp live camera timeout strictly within remaining <= 32 ms BURST budget.
+        // Clamp live camera timeout strictly within remaining <= 32 ms BURST budget,
+        // reserving SHOT_LIVE_CAM_BUDGET_MARGIN_US (1000 us) of launch headroom so
+        // setup overhead between arm and trigger launch never trips the launch check.
         const uint32_t rem_burst = strobe_live_burst_remaining_us();
-        const uint32_t max_cam   = (rem_burst > wp.freeze_rel_us + 200u)
-                                 ? (rem_burst - wp.freeze_rel_us - 200u) : 0u;
+        const uint32_t max_cam   = (rem_burst > wp.freeze_rel_us + SHOT_LIVE_CAM_BUDGET_MARGIN_US)
+                                 ? (rem_burst - wp.freeze_rel_us - SHOT_LIVE_CAM_BUDGET_MARGIN_US) : 0u;
         if (max_cam < CAM_TIMEOUT_MIN_US) {
             strobe_live_burst_abort();
             s_live_burst_started = false;
@@ -1071,6 +1282,59 @@ static void step_analysing(void) {
         }
         if (s_cur.cam_req.timeout_us > max_cam) {
             s_cur.cam_req.timeout_us = max_cam;
+        }
+
+        // Fail closed BEFORE strobe_gated_arm_profile_live() books live charge if
+        // the remaining deadline exceeds the effective camera timeout or max delay.
+        if (s_plan_has_deadline) {
+            const uint64_t now_pre = time_us_64();
+            if (s_plan_dwell == DWELL_FOR_CAMERA && now_pre >= s_plan_target_fire_us) {
+                strobe_live_burst_abort();
+                s_live_burst_started = false;
+                end_shot(SHOT_END_REFUSED); // missed the camera window; still unbooked
+                return;
+            }
+            if (s_plan_target_fire_us > now_pre) {
+                const uint64_t rem_pre = s_plan_target_fire_us - now_pre;
+                uint64_t max_d = (uint64_t)s_cur.cam_req.timeout_us;
+                if (max_d > (uint64_t)CAM_FIRST_DELAY_MAX_US) max_d = (uint64_t)CAM_FIRST_DELAY_MAX_US;
+                if (rem_pre > max_d) {
+                    // The baseline is ready; this does not mean the camera
+                    // must start now. If the F6-staged capture can cover the
+                    // absolute target, keep the same BURST/stop alarm, without
+                    // booking. Recheck live supervision and max_cam next tick.
+                    if (s_plan_dwell != DWELL_NONE && rem_pre <= max_cam &&
+                        rem_pre <= CAM_FIRST_DELAY_MAX_US && !past_deadline()) {
+                        s_plan_dwell = DWELL_FOR_CAMERA;
+                        return;
+                    }
+                    strobe_live_burst_abort();
+                    s_live_burst_started = false;
+                    s_cur.plan_err  = (rem_pre > (uint64_t)CAM_FIRST_DELAY_MAX_US)
+                                    ? CAM_PLAN_FIRST_DELAY : CAM_PLAN_TIMEOUT;
+                    s_cur.cam_start = CAM_START_DELAY_EXCEEDS_TIMEOUT;
+                    end_shot(SHOT_END_REFUSED);
+                    return;
+                }
+            }
+        }
+    } else {
+        // Dry mode: dwell non-blockingly in SHOT_ANALYSING when a representable
+        // skipped-slot / travel deadline exceeds the configured camera timeout
+        // window (keeping explicit short-timeout controls < 800 us such as V133-F4
+        // and unrepresentable > CAM_FIRST_DELAY_MAX_US schedules reaching refusal).
+        const uint64_t now_d = time_us_64();
+        const uint32_t dry_cam_cap = (s_cur.cam_req.timeout_us > 200u)
+                                   ? (s_cur.cam_req.timeout_us - 200u) : 0u;
+        if (s_plan_has_deadline && s_plan_target_fire_us > now_d &&
+            s_cur.cam_req.timeout_us >= (uint32_t)STROBE_LIVE_IDLE_PRE_FIRE_US) {
+            const uint64_t rem_d = s_plan_target_fire_us - now_d;
+            if (rem_d <= (uint64_t)CAM_FIRST_DELAY_MAX_US && rem_d > (uint64_t)dry_cam_cap) {
+                if (past_deadline()) {
+                    end_shot(SHOT_END_ABORTED);
+                }
+                return;
+            }
         }
     }
 
@@ -1128,8 +1392,11 @@ static void step_analysing(void) {
         return;
     }
 
-    // F1: Re-check budget right after launch in case preemption delayed launch.
-    if (s_shot_live && !strobe_gated_budget_ok_at_launch(s_cur.cam_req.timeout_us)) {
+    // Revalidate the live capture now, but measure the whole handshake + watch
+    // from the trigger, not from this check. Once the handshake times out no
+    // new FIRE is possible, even if this foreground read was delayed.
+    if (s_shot_live &&
+        !strobe_gated_budget_ok_after_launch(s_cur.cam_req.timeout_us, t_trig_launch)) {
         stop_engines();
         end_shot(SHOT_END_ABORTED);
         return;
@@ -1168,6 +1435,8 @@ static void step_triggered(void) {
                                    &s_cur.snap_meta);
     if (copy_groups < need && s_snap_ok) s_cur.snap_meta.truncated = true;
     s_plan_ready = false;
+    s_plan_dwell = DWELL_NONE;
+    s_live_burst_need_5vin_refresh = false;
 
     if (s_shot_live) {
         if (!power_rails_ready() || fault_current() != FAULT_NONE || !strobe_live_armed()) {
@@ -1200,8 +1469,9 @@ static void step_triggered(void) {
     }
 
     // Dry WP3: return ADC to IDLE non-blockingly; shot keeps exclusive ADC ownership until SHOT_IDLE.
+    // Bounded SHOT_ANALYSING deadline (Audit SHOT-01) covers pre-launch dwell for skipped-slot LUTs.
     adc_engine_ensure_idle_nb();
-    enter(SHOT_ANALYSING, 0u);
+    enter(SHOT_ANALYSING, CAM_FIRST_DELAY_MAX_US + 5000u);
 }
 
 void shot_step(void) {
@@ -1216,11 +1486,13 @@ void shot_step(void) {
         break;
 
     case SHOT_SETTLING: {
-        // F7 + F8: Non-blocking monitored optical baseline settling in HPF_TRACK.
+        // F7 + F8 (tightened in 1.69 for tau = 0.653 s HPF + post-strobe bounce):
+        // Non-blocking monitored optical baseline settling in HPF_TRACK.
         // Detector stays disarmed and PIN_SYSTEM_READY stays 0 until BOTH the
-        // minimum dwell (50 ms) AND SHOT_LIVE_SETTLE_REQ_CONSEC (3) consecutive
-        // 20 ms-spaced ch5 windows prove flat baseline stability (mean drift <= 16
-        // codes, peak-to-peak <= 64 codes), or cleanly disarms at 5.0 s max timeout.
+        // minimum dwell (250 ms) AND SHOT_LIVE_SETTLE_REQ_CONSEC (3) consecutive
+        // 100 ms-spaced ch5 windows prove flat baseline stability (step drift <= 6
+        // codes / 100 ms, 300 ms total span <= 12 codes, p2p <= 64 codes), or
+        // cleanly disarms at 5.0 s max timeout with a self-explaining disarm record.
         gpio_put(PIN_SYSTEM_READY, 0);
         const bool ok = s_shot_live &&
                         power_rails_ready() && fault_current() == FAULT_NONE &&
@@ -1232,6 +1504,7 @@ void shot_step(void) {
                         adc_engine_mode() == ADC_MODE_ARMED && adc_ring_running();
         const uint64_t now_s = time_us_64();
         if (!ok || now_s >= s_settle_deadline_us) {
+            record_disarm(!ok ? SHOT_DISARM_SETTLE_HOLD_LOST : SHOT_DISARM_SETTLE_TIMEOUT, 0u);
             beam_enable(false);
             adc_engine_set_shot_owned(false);
             adc_engine_ensure_idle_nb();
@@ -1264,41 +1537,65 @@ void shot_step(void) {
                 if (v > vmax) vmax = v;
             }
             const uint32_t mean_v = sum / SHOT_LIVE_SETTLE_WIN_SAMPLES;
-            if ((uint32_t)(vmax - vmin) > SHOT_LIVE_SETTLE_MAX_P2P_CODES) {
+            const uint16_t p2p    = (uint16_t)(vmax - vmin);
+            s_diag_last_drift = !s_diag_have_settle_mean ? 0u :
+                (uint16_t)(mean_v >= s_diag_last_mean
+                        ? mean_v - s_diag_last_mean : s_diag_last_mean - mean_v);
+            s_diag_have_settle_mean = true;
+            s_diag_last_mean = (uint16_t)mean_v;
+            s_diag_last_p2p  = p2p;
+            if ((uint32_t)p2p > SHOT_LIVE_SETTLE_MAX_P2P_CODES) {
                 s_settle_have_prev = false;
                 s_settle_consec    = 0u;
                 break;
             }
             if (!s_settle_have_prev) {
-                s_settle_prev_mean = mean_v;
+                s_settle_means[0]  = (uint16_t)mean_v;
                 s_settle_have_prev = true;
                 s_settle_consec    = 0u;
                 break;
             }
-            const uint32_t drift = (mean_v >= s_settle_prev_mean)
-                                 ? (mean_v - s_settle_prev_mean)
-                                 : (s_settle_prev_mean - mean_v);
-            s_settle_prev_mean = mean_v;
+            const uint32_t prev_mean = s_settle_means[s_settle_consec];
+            const uint32_t drift = (mean_v >= prev_mean)
+                                 ? (mean_v - prev_mean)
+                                 : (prev_mean - mean_v);
             if (drift <= SHOT_LIVE_SETTLE_MAX_DRIFT_CODES) {
-                s_settle_consec++;
+                if (s_settle_consec < SHOT_LIVE_SETTLE_REQ_CONSEC) {
+                    s_settle_consec++;
+                    s_settle_means[s_settle_consec] = (uint16_t)mean_v;
+                } else {
+                    for (uint32_t i = 0u; i < SHOT_LIVE_SETTLE_REQ_CONSEC; i++) {
+                        s_settle_means[i] = s_settle_means[i + 1u];
+                    }
+                    s_settle_means[SHOT_LIVE_SETTLE_REQ_CONSEC] = (uint16_t)mean_v;
+                }
             } else {
-                s_settle_consec = 0u;
+                s_settle_means[0] = (uint16_t)mean_v;
+                s_settle_consec   = 0u;
             }
             if (s_settle_consec >= SHOT_LIVE_SETTLE_REQ_CONSEC) {
-                const detect_adc_cfg_t acfg = {
-                    .min_transit_us = s_cfg.min_transit_us,
-                    .quiet_us       = s_cfg.quiet_us,
-                    .thr_high_delta = s_cfg.thr_high_delta,
-                    .thr_low_delta  = s_cfg.thr_low_delta,
-                };
-                if (!detect_adc_init(&s_adc_fsm, &acfg, (uint16_t)mean_v) ||
-                    !detect_hpf_set(s_armed_hpf) ||
-                    !adc_armed_cursor_sync(&s_ch5_cursor)) {
-                    disarm_armed_to_idle();
-                    break;
+                uint16_t mmin = s_settle_means[0], mmax = s_settle_means[0];
+                for (uint32_t i = 1u; i <= SHOT_LIVE_SETTLE_REQ_CONSEC; i++) {
+                    if (s_settle_means[i] < mmin) mmin = s_settle_means[i];
+                    if (s_settle_means[i] > mmax) mmax = s_settle_means[i];
                 }
-                gpio_put(PIN_SYSTEM_READY, pi_lines_allowed() ? 1 : 0);
-                enter(SHOT_ARMED, 0u);
+                if ((uint32_t)(mmax - mmin) <= SHOT_LIVE_SETTLE_MAX_SPAN_CODES) {
+                    const detect_adc_cfg_t acfg = {
+                        .min_transit_us = s_cfg.min_transit_us,
+                        .quiet_us       = s_cfg.quiet_us,
+                        .thr_high_delta = s_cfg.thr_high_delta,
+                        .thr_low_delta  = s_cfg.thr_low_delta,
+                    };
+                    if (!detect_adc_init(&s_adc_fsm, &acfg, (uint16_t)mean_v) ||
+                        !detect_hpf_set(s_armed_hpf) ||
+                        !adc_armed_cursor_sync(&s_ch5_cursor)) {
+                        disarm_armed_to_idle(SHOT_DISARM_SETTLE_ADC_INIT, (uint16_t)mean_v);
+                        break;
+                    }
+                    s_phase_start_us = now_s;
+                    gpio_put(PIN_SYSTEM_READY, pi_lines_allowed() ? 1 : 0);
+                    enter(SHOT_ARMED, 0u);
+                }
             }
         }
         break;
@@ -1319,7 +1616,7 @@ void shot_step(void) {
             !beam_optically_active() || detect_hpf_mode() != expected_hpf ||
             gpio_get_out_level(PIN_HPF_TOGGLE) != expected_sel ||
             adc_engine_mode() != ADC_MODE_ARMED || !adc_ring_running()) {
-            disarm_armed_to_idle();
+            disarm_armed_to_idle(SHOT_DISARM_ARMED_HOLD_LOST, s_adc_fsm.base_code);
             break;
         }
         gpio_put(PIN_SYSTEM_READY, pi_lines_allowed() ? 1 : 0);
@@ -1333,16 +1630,22 @@ void shot_step(void) {
             if (!s_ch5_cursor.synced) {
                 const uint32_t arm_gen = s_ch5_cursor.gen;
                 if (!adc_armed_cursor_sync(&s_ch5_cursor) || s_ch5_cursor.gen != arm_gen) {
-                    disarm_armed_to_idle();
+                    disarm_armed_to_idle(SHOT_DISARM_ARMED_HW_ERR, s_adc_fsm.base_code);
                     break;
                 }
             }
             adc_armed_ch5_batch_t batch;
+            // A failed/lapped read can write dst before rejecting it. Alternate
+            // between existing buffers so even that failure preserves the last
+            // good diagnostic window. s_snap_ch5 isn't a snapshot until TRIGGERED.
+            uint16_t *dst = (s_diag_armed_batch == s_settle_ch5) ? s_snap_ch5 : s_settle_ch5;
+            _Static_assert(DETECT_SHOT_SNAP_MAX_SAMPLES >= SHOT_LIVE_SETTLE_WIN_SAMPLES,
+                           "armed batch must fit in both buffers");
             const bool read_ok = adc_armed_read_ch5_since(
-                &s_ch5_cursor, s_settle_ch5, SHOT_LIVE_SETTLE_WIN_SAMPLES, &batch);
+                &s_ch5_cursor, dst, SHOT_LIVE_SETTLE_WIN_SAMPLES, &batch);
             if (!read_ok) {
                 if (batch.hw_err) {
-                    disarm_armed_to_idle();
+                    disarm_armed_to_idle(SHOT_DISARM_ARMED_HW_ERR, s_adc_fsm.base_code);
                 } else if (batch.overrun || batch.conv_err) {
                     detect_adc_note_overrun(&s_adc_fsm);
                 }
@@ -1353,14 +1656,16 @@ void shot_step(void) {
                 break;
             }
 
+            s_diag_armed_batch = dst;
+            s_diag_armed_count = batch.count;
             detect_shot_event_t ev;
             const detect_adc_step_t step = detect_adc_feed_batch(
-                &s_adc_fsm, s_settle_ch5, batch.count,
+                &s_adc_fsm, dst, batch.count,
                 batch.first_group, batch.t_first_min_us, batch.t_first_max_us,
                 batch.rate_hz, &ev, NULL);
             if (step == DSHOT_ADC_DRIFT_FAULT) {
-                // Owner-confirmed HPF_HOLD drift policy: cleanly disarm to SHOT_IDLE.
-                disarm_armed_to_idle();
+                // Owner-confirmed drift policy: cleanly disarm to SHOT_IDLE.
+                disarm_armed_to_idle(SHOT_DISARM_ARMED_DRIFT_FAULT, s_adc_fsm.base_code);
                 break;
             }
             if (step == DSHOT_ADC_EMITTED) {

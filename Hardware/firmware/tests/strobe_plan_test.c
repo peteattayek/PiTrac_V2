@@ -39,15 +39,16 @@ typedef struct {
     bool     shed, clamped;
 } row_t;
 
-// Design section 15, rows recomputed from 1.0 mm blur, 42.67 mm spacing, 10
-// pulses, 9 A and the 6.0 mC limit. Width rounds down, period to nearest.
+// Design section 15, rows recomputed from 1.0 mm blur, 54.0 mm min non-overlapping
+// spacing (STROBE_FREEZE_SPACING_UM), 10 pulses, 9 A and the 6.0 mC limit.
+// Width rounds down, period to nearest.
 static const row_t k_rows[] = {
-    { 90.0f, 11,   474,   463, 10,  4277, 0.99f, false, false },
-    { 50.0f, 20,   853,   833, 10,  7697, 1.80f, false, false },
-    { 20.0f, 50,  2134,  2084, 10, 19256, 4.50f, false, false },
-    { 10.0f, 100, 4267,  4167,  6, 21435, 5.40f, true,  false },
-    {  2.0f, 100, 21335, 21235, 6, 106775, 5.40f, true, true  },
-    {100.0f, 10,   427,   417, 10,  3853, 0.90f, false, false },
+    { 90.0f, 11,   600,   589, 10,  5411, 0.99f, false, false },
+    { 50.0f, 20,  1080,  1060, 10,  9740, 1.80f, false, false },
+    { 20.0f, 50,  2700,  2650, 10, 24350, 4.50f, false, false },
+    { 10.0f, 100, 5400,  5300,  6, 27100, 5.40f, true,  false },
+    {  2.0f, 100, 27000, 26900, 6, 135100, 5.40f, true, true  },
+    {100.0f, 10,   540,   530, 10,  4870, 0.90f, false, false },
 };
 
 static bool schedule_table(void) {
@@ -82,7 +83,7 @@ static bool shed_keeps_spacing(void) {
     CHECK(strobe_compute_schedule(10.0f, &s) == STROBE_PLAN_OK);
     CHECK(s.shed && s.count == 6u);
     CHECK(strobe_burst_charge_mc(s.width_us, s.count + 1u) > BURST_CHARGE_MAX_MC);
-    CHECK(s.period_us == 4267u);
+    CHECK(s.period_us == 5400u);
     CHECK(s.count >= BURST_PULSES_MIN);
     return true;
 }

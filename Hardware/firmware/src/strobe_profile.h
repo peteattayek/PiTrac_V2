@@ -27,7 +27,8 @@
 
 #define STROBE_PROFILE_MAX_PULSES    16u      // matches STROBE_BURST_MAX_PULSES
 #define STROBE_PROFILE_MAX_SPAN_US   150000u  // D3 dry/planned span (150 ms)
-#define STROBE_D8_PULSE0_US          9u       // D8 default sharp width at 100 m/s
+#define STROBE_D8_PULSE0_US          10u      // D8 default sharp initial width (>= 10 us)
+#define STROBE_NONUNIFORM_GAPS_COUNT 9u       // aperiodic non-overlapping gap table length (10 slots)
 #define STROBE_EXIT_CENTER_MM        36.3f    // workbench trailing edge past sheet center
 #define STROBE_LUT_NO_BIN            0xFFu    // sentinel when no LUT bin applies (non-LUT / fallback)
 #define STROBE_LUT_F_CUSTOM_INVALID  0x80u    // custom profile empty/invalid (distinct from STROBE_LUT_F_MISSING)
@@ -64,6 +65,13 @@ strobe_burst_err_t strobe_validate_live_profile(const strobe_profile_t *p,
 // Uniform burst as a special case of strobe_profile_t.
 bool strobe_profile_from_burst(const strobe_burst_t *b, strobe_profile_t *out);
 
+// Aperiodic non-overlapping physical gap table (micrometers) verified in
+// V2PulseMatcher (72/72 subsets exact, 0 shift ties):
+//   gaps:      54, 60, 96, 58, 82, 64, 90, 56, 76 mm
+//   positions:  0, 54, 114, 210, 268, 350, 414, 504, 560, 636 mm
+uint32_t strobe_nonuniform_gap_um(size_t gap_idx);
+uint32_t strobe_nonuniform_slot_pos_um(size_t slot_idx);
+
 // Build a profile from fixed-spacing slot widths (0 = skipped slot; skipped
 // slots keep their absolute time positions). Rising edges are rounded to the
 // nearest microsecond in absolute time so rounding error never accumulates.
@@ -75,6 +83,15 @@ strobe_burst_err_t strobe_profile_from_slots(float speed_mps,
                                              size_t n_slots,
                                              strobe_profile_t *out,
                                              uint32_t *first_slot_offset_us);
+
+// Build a profile from the canonical aperiodic non-overlapping slot positions
+// (`strobe_nonuniform_slot_pos_um(k)`). Skipped slots (width 0) preserve their
+// exact cumulative physical position.
+strobe_burst_err_t strobe_profile_from_nonuniform_slots(float speed_mps,
+                                                        const uint32_t *slot_widths_us,
+                                                        size_t n_slots,
+                                                        strobe_profile_t *out,
+                                                        uint32_t *first_slot_offset_us);
 
 // Full single-stage encoding for strobe_burst.pio:
 //   (w0-2, g0-8, w1-2, g1-8, ..., w_{N-1}-2, 0, 0).
@@ -96,7 +113,7 @@ size_t strobe_encode_profile_tail(const strobe_profile_t *p,
 // ---------------------------------------------------------------------------
 // Two-stage fast-start encoding (SHOT_PATH_PLAN.md 2a & WP1.4)
 //
-// Stage 0 pushes ONLY pulse 0's width word at arm time (e.g. D8's fixed 9 us
+// Stage 0 pushes ONLY pulse 0's width word at arm time (e.g. D8's fixed 10 us
 // pulse, before speed is known). After pulse 0 falls, strobe_burst.pio parks
 // safely LOW on `pull block` (line 66). Once speed is refined, Stage 1
 // reconciles the planned profile with `actual_pulse0_width_us` so pulse 1..N-1
@@ -196,13 +213,13 @@ typedef struct {
     strobe_hand_t          hand;             // LUT mode
     bool                   require_slot0;    // LUT mode: false in dry single-stage WP3 rehearsal (uses raw
                                              // CONTROLLER.json slot widths & skipped slot 0 directly);
-                                             // true for WP5 two-stage live fast-start (D5/D8 fixed 9 us pulse 0)
-    uint32_t               spacing_um;       // SHORT / MIXED (default 42670; <42670 = overlap)
+                                             // true for WP5 two-stage live fast-start (D5/D8 fixed 10 us pulse 0)
+    uint32_t               spacing_um;       // SHORT / MIXED (0 or STROBE_FREEZE_SPACING_UM=54000 => aperiodic; other => uniform)
     uint32_t               count;            // SHORT total pulse count (default 10)
-    uint32_t               short_width_us;   // SHORT (0 = floor(1000/v)) / MIXED / UPSTREAM
-    uint32_t               long_width_us;    // MIXED trailing pulse width
-    uint32_t               n_short;          // MIXED number of leading sharp pulses
-    uint32_t               n_long;           // MIXED number of trailing bright pulses
+    uint32_t               short_width_us;   // SHORT (0 = floor(1000/v)) / MIXED (default 10) / UPSTREAM
+    uint32_t               long_width_us;    // MIXED trailing pulse width (default 35)
+    uint32_t               n_short;          // MIXED number of leading sharp pulses (default 2)
+    uint32_t               n_long;           // MIXED number of trailing bright pulses (default 3)
     strobe_upstream_kind_t upstream_kind;    // UPSTREAM driver vs putter
     strobe_profile_t       custom;           // CUSTOM explicit profile
 } strobe_pattern_cfg_t;

@@ -3105,13 +3105,16 @@ static void cmd_strobe_prof(int argc, char **argv) {
                    (unsigned long)r.first_slot_offset_us, strobe_lut_source_sha256());
         }
     }
-    printf("           pio words=%u  live(<=30ms)=%s%s\n", (unsigned)nw,
+    printf("           pio words=%u  live(<=150ms)=%s%s\n", (unsigned)nw,
            live_err == STROBE_BURST_OK ? "OK" : strobe_burst_err_text(live_err),
            r.shed ? "  [shed for 6 mC/span]" : "");
     for (uint32_t i = 0; i < r.profile.count; i++) {
-        printf("  #%02lu  t=%6lu us  w=%3lu us  gap=%6lu us\n",
+        const uint32_t dt = (i + 1u < r.profile.count)
+                          ? (r.profile.t_rise_us[i + 1u] - r.profile.t_rise_us[i]) : 0u;
+        printf("  #%02lu  t=%6lu us  w=%3lu us  gap=%6lu us  dt=%6lu us\n",
                (unsigned long)i, (unsigned long)r.profile.t_rise_us[i],
-               (unsigned long)r.profile.width_us[i], (unsigned long)r.profile.gap_us[i]);
+               (unsigned long)r.profile.width_us[i], (unsigned long)r.profile.gap_us[i],
+               (unsigned long)dt);
     }
 }
 
@@ -3665,6 +3668,16 @@ static void cmd_shot(int argc, char **argv) {
             } else {
                 printf("  mic    : n/a%s\n", s->mic.conv_err ? " (ADC conv_err)" : "");
             }
+            if (s->profile.count > 0u) {
+                const uint32_t np = s->profile.count <= STROBE_PROFILE_MAX_PULSES
+                                  ? s->profile.count : STROBE_PROFILE_MAX_PULSES;
+                printf("  sched  :");
+                for (uint32_t i = 0u; i < np; i++) {
+                    printf(" %lu(%lu)", (unsigned long)s->profile.t_rise_us[i],
+                           (unsigned long)s->profile.width_us[i]);
+                }
+                printf(" us\n");
+            }
             if (s->strobe.live && s->strobe.live_fired) {
                 const uint32_t np = s->profile.count <= STROBE_PROFILE_MAX_PULSES
                                   ? s->profile.count : STROBE_PROFILE_MAX_PULSES;
@@ -3680,6 +3693,20 @@ static void cmd_shot(int argc, char **argv) {
     }
     printf("shot state : %s (%s)\n", shot_state_name(shot_state()),
            shot_armed_live() ? "LIVE" : "dry");
+    {
+        const shot_disarm_info_t *d = shot_last_disarm();
+        if (d && d->reason != SHOT_DISARM_NONE) {
+            printf("shot disarm: %s  elapsed=%lu ms  mean=%u p2p=%u drift=%u base=%u\n",
+                   shot_disarm_reason_name(d->reason),
+                   (unsigned long)d->elapsed_ms,
+                   (unsigned)d->last_mean,
+                   (unsigned)d->last_p2p,
+                   (unsigned)d->last_drift,
+                   (unsigned)d->base_code);
+        } else {
+            printf("shot disarm: none\n");
+        }
+    }
     printf("shot cfg   : hand=%s mode=%s xref=%.2f mm quiet=%lu us min=%lu us tmo=%lu us thr_high=%u thr_low=%u hpf=%s clip=%s clip_max=%u%% clip_derate=%u%% mic=%s\n",
            shot_cfg()->hand == STROBE_HAND_LH ? "LH" : "RH",
            strobe_pattern_mode_name(shot_cfg()->pattern_mode),

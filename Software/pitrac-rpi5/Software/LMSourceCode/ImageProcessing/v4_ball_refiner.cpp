@@ -83,6 +83,7 @@ struct EdgePoint {
     double x = 0.0;
     double y = 0.0;
     double blur_px = 0.0;
+    double theta = 0.0;
 };
 
 bool FitWeightedCircle(
@@ -151,7 +152,8 @@ double Percentile(std::vector<double>& vals, double q) {
 RefinedBallCircle RefineBallCircleSubpixel(
     const RawFrame& frame,
     const BallDetection2D& initial,
-    const BallRefinerConfig& cfg) {
+    const BallRefinerConfig& cfg,
+    const std::vector<BallDetection2D>* neighbors) {
 
     RefinedBallCircle result{};
     result.detection = initial;
@@ -191,6 +193,40 @@ RefinedBallCircle RefineBallCircleSubpixel(
     const double r_bg_lo_sq = (1.18 * r0) * (1.18 * r0);
     const double r_bg_hi_sq = (1.45 * r0) * (1.45 * r0);
 
+    // Collect sibling ball circles (excluding self) so overlapping/adjacent strobe
+    // flashes cannot corrupt the background annulus or steal radial limb edges.
+    struct NeighborCircle {
+        double cx = 0.0;
+        double cy = 0.0;
+        double r_excl_sq = 0.0;
+    };
+    std::vector<NeighborCircle> sibling_circles;
+    if (neighbors != nullptr && cfg.neighbor_exclude_scale > 0.0) {
+        sibling_circles.reserve(neighbors->size());
+        for (const auto& nb : *neighbors) {
+            if (!std::isfinite(nb.cx_px) || !std::isfinite(nb.cy_px) ||
+                !std::isfinite(nb.radius_px) || nb.radius_px < 4.0) {
+                continue;
+            }
+            const double d_self = std::hypot(nb.cx_px - initial.cx_px, nb.cy_px - initial.cy_px);
+            if (d_self < 1e-3 && std::abs(nb.radius_px - initial.radius_px) < 1e-3) {
+                continue;
+            }
+            const double r_excl = cfg.neighbor_exclude_scale * nb.radius_px;
+            sibling_circles.push_back(NeighborCircle{nb.cx_px, nb.cy_px, r_excl * r_excl});
+        }
+    }
+    auto inside_neighbor = [&](double px, double py) -> bool {
+        for (const auto& nb : sibling_circles) {
+            const double dx = px - nb.cx;
+            const double dy = py - nb.cy;
+            if (dx * dx + dy * dy <= nb.r_excl_sq) {
+                return true;
+            }
+        }
+        return false;
+    };
+
     for (int y = ymin; y <= ymax; ++y) {
         const double dy = static_cast<double>(y) - initial.cy_px;
         const uint8_t* row = frame.data.data() + static_cast<size_t>(y) * stride;
@@ -203,7 +239,9 @@ RefinedBallCircle RefineBallCircleSubpixel(
                 if (px >= cfg.saturation_dn) ++inner_sat;
                 inner_vals.push_back(static_cast<double>(px));
             } else if (d2 >= r_bg_lo_sq && d2 <= r_bg_hi_sq) {
-                outer_vals.push_back(static_cast<double>(px));
+                if (!inside_neighbor(static_cast<double>(x), static_cast<double>(y))) {
+                    outer_vals.push_back(static_cast<double>(px));
+                }
             }
         }
     }
@@ -278,10 +316,27 @@ RefinedBallCircle RefineBallCircleSubpixel(
     const double min_step_dn = std::max(4.0, 0.14 * contrast);
     const double max_outer_dn = bg + 0.26 * contrast;
 
+    // Scan OUTSIDE-IN for the outermost gradient peak within a bounded band around the
+    // YOLO radius [0.72*r0, 1.15*r0] (keeping the wider [r_start, r_end] buffer for
+    // accurate 10%->90% blur plateau tracing). Restricting the peak band prevents
+    // bright foreground turf or distant reflections > 15% outside the YOLO box from
+    // hijacking the outside-in search.
+    const double r_peak_min = std::max(r_start, 0.72 * r0);
+    const double r_peak_max = std::min(r_end, 1.15 * r0);
+    const int s_peak_min = std::max(d_steps + 1,
+        static_cast<int>(std::floor((r_peak_min - r_start) / dr)));
+    const int s_peak_max = std::min(n_steps - d_steps - 2,
+        static_cast<int>(std::ceil((r_peak_max - r_start) / dr)));
+
     for (int i = 0; i < n_rays; ++i) {
         const double theta = (2.0 * kPi * static_cast<double>(i)) / static_cast<double>(n_rays);
         const double ct = std::cos(theta);
         const double st = std::sin(theta);
+
+        // Skip rays whose nominal limb lies inside an overlapping sibling ball.
+        if (inside_neighbor(initial.cx_px + r0 * ct, initial.cy_px + r0 * st)) {
+            continue;
+        }
 
         // Skip rays whose limb crosses outside the image boundary.
         const double end_x = initial.cx_px + r_end * ct;
@@ -314,9 +369,10 @@ RefinedBallCircle RefineBallCircleSubpixel(
                 (sm[static_cast<size_t>(s - d_steps)] - sm[static_cast<size_t>(s + d_steps)]) / denom_px;
         }
 
-        // Scan OUTSIDE-IN for the outermost valid limb peak whose outside enters background.
+        // Scan OUTSIDE-IN within [s_peak_min, s_peak_max] for the outermost valid limb peak
+        // whose outside enters background.
         int best_s = -1;
-        for (int s = n_steps - d_steps - 2; s >= d_steps + 1; --s) {
+        for (int s = s_peak_max; s >= s_peak_min; --s) {
             const double g = grad[static_cast<size_t>(s)];
             if (g < min_grad_dn_per_px) continue;
             if (g < grad[static_cast<size_t>(s - 1)] || g < grad[static_cast<size_t>(s + 1)]) continue;
@@ -347,6 +403,11 @@ RefinedBallCircle RefineBallCircleSubpixel(
             }
         }
         const double r_edge = r_start + (static_cast<double>(best_s) + delta) * dr;
+        const double edge_x = initial.cx_px + r_edge * ct;
+        const double edge_y = initial.cy_px + r_edge * st;
+        if (inside_neighbor(edge_x, edge_y)) {
+            continue;
+        }
 
         // Estimate 10%->90% limb transition width (blur_px) across the widened window.
         // If either plateau or crossing is missing/clipped, report NaN (unknown blur), NEVER sharp!
@@ -421,9 +482,10 @@ RefinedBallCircle RefineBallCircleSubpixel(
         }
 
         edges.push_back(EdgePoint{
-            initial.cx_px + r_edge * ct,
-            initial.cy_px + r_edge * st,
+            edge_x,
+            edge_y,
             edge_blur,
+            theta,
         });
     }
 
@@ -548,6 +610,8 @@ RefinedBallCircle RefineBallCircleSubpixel(
     double blur_sum = 0.0;
     int blur_valid = 0;
     int inliers = 0;
+    std::vector<double> inlier_angles;
+    inlier_angles.reserve(edges.size());
     for (size_t i = 0; i < edges.size(); ++i) {
         if (weights[i] <= 0.0) continue;
         const double res = std::hypot(edges[i].x - cx, edges[i].y - cy) - r;
@@ -556,15 +620,41 @@ RefinedBallCircle RefineBallCircleSubpixel(
             blur_sum += edges[i].blur_px;
             ++blur_valid;
         }
+        inlier_angles.push_back(std::atan2(edges[i].y - cy, edges[i].x - cx));
         ++inliers;
     }
     if (inliers < cfg.min_inliers) {
         return result;
     }
 
+    const double rms_res = std::sqrt(sq_err / static_cast<double>(inliers));
+    const double inl_frac = static_cast<double>(inliers) / static_cast<double>(n_rays);
+    // Reject partial shadow-terminator, heavily motion-blurred, or overlapping-arc fits
+    // whose inlier coverage is too sparse or whose radial residual is non-subpixel,
+    // preserving YOLO26's geometric center fail-closed.
+    if (inl_frac < cfg.min_inlier_fraction ||
+        (cfg.max_rms_radial_residual_px > 0.0 && rms_res > cfg.max_rms_radial_residual_px)) {
+        return result;
+    }
+
+    // Reject ill-conditioned short-arc fits where > max_angular_gap_deg of the perimeter
+    // is missing (e.g. heavy turf + overlapping neighbor occlusion), preserving YOLO center.
+    if (cfg.max_angular_gap_deg > 0.0 && cfg.max_angular_gap_deg < 360.0 && inlier_angles.size() >= 2) {
+        std::sort(inlier_angles.begin(), inlier_angles.end());
+        double max_gap_rad = 0.0;
+        for (size_t i = 1; i < inlier_angles.size(); ++i) {
+            max_gap_rad = std::max(max_gap_rad, inlier_angles[i] - inlier_angles[i - 1]);
+        }
+        max_gap_rad = std::max(max_gap_rad, (2.0 * kPi) - (inlier_angles.back() - inlier_angles.front()));
+        const double max_gap_deg = max_gap_rad * (180.0 / kPi);
+        if (max_gap_deg > cfg.max_angular_gap_deg) {
+            return result;
+        }
+    }
+
     result.refined = true;
-    result.rms_radial_residual_px = std::sqrt(sq_err / static_cast<double>(inliers));
-    result.inlier_fraction = static_cast<double>(inliers) / static_cast<double>(n_rays);
+    result.rms_radial_residual_px = rms_res;
+    result.inlier_fraction = inl_frac;
     result.detection.cx_px = cx;
     result.detection.cy_px = cy;
     result.detection.radius_px = r;

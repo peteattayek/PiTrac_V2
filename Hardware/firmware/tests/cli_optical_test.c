@@ -290,6 +290,7 @@ bool adc_ring_bind_burst_stop_gen(void) { return true; }
 void adc_ring_cancel_burst_stop(void) {}
 void adc_ring_release_frozen_burst(void) {}
 adc_supply_health_t adc_ring_supply_health(void) { return ADC_SUPPLY_HEALTHY; }
+adc_supply_health_t adc_5vin_reentry_poll(adc_ring_snap_t *w) { (void)w; return ADC_SUPPLY_UNHEALTHY; }
 bool adc_ring_supply_healthy(void) { return true; }
 bool adc_ring_dma_is_unsafe(void) { return false; }
 bool adc_ring_on_idle_handoff(void) { return false; }
@@ -1384,6 +1385,78 @@ static bool v168_cli_hpf_clip_mic_cfg_and_last(void) {
     return true;
 }
 
+// v1.69 CLI coverage: `shot` prints `shot disarm:` diagnostic snapshot across
+// none -> USER -> ARMED_HOLD_LOST, `shot cfg` prints `tmo=4000 us` default,
+// `strobe prof mixed 30` prints 5 aperiodic pulses (10/10/35/35/35 us, 1.125 mC),
+// and `shot last` prints `sched  :` rise times and widths.
+static bool v169_cli_disarm_reason_tmo_default_and_aperiodic_prof(void) {
+    boot_all();
+    run_cli("shot");
+    CHECK(strstr(g_out, "shot disarm: none") != NULL);
+    CHECK(strstr(g_out, "tmo=4000 us") != NULL);
+
+    run_cli("beam on");
+    run_cli("beam duty 5");
+    run_cli("shot arm");
+    CHECK(shot_state() == SHOT_ARMED);
+    g_now_us += 250000u;
+    run_cli("shot disarm");
+    CHECK(shot_state() == SHOT_IDLE);
+    run_cli("shot");
+    CHECK(strstr(g_out, "shot disarm: USER") != NULL);
+    CHECK(strstr(g_out, "elapsed=250 ms") != NULL);
+
+    // Auto-disarm on beam off while armed -> ARMED_HOLD_LOST preserved across `shot disarm` in IDLE!
+    run_cli("shot arm");
+    CHECK(shot_state() == SHOT_ARMED);
+    g_now_us += 120000u;
+    beam_enable(false);
+    shot_step();
+    CHECK(shot_state() == SHOT_IDLE);
+    run_cli("shot disarm");
+    run_cli("shot");
+    CHECK(strstr(g_out, "shot disarm: ARMED_HOLD_LOST") != NULL);
+    CHECK(strstr(g_out, "elapsed=120 ms") != NULL);
+
+    // `strobe prof mixed 30`: 5 aperiodic pulses, 1.125 mC, 10/10/35/35/35 us, rise 0/1800/3800/7000/8933.
+    run_cli("strobe prof mixed 30");
+    CHECK(strstr(g_out, "pulses=5") != NULL);
+    CHECK(strstr(g_out, "charge=1.125 mC") != NULL);
+    CHECK(strstr(g_out, "live(<=150ms)=OK") != NULL);
+    CHECK(strstr(g_out, "t=  1800 us  w= 10 us") != NULL);
+    CHECK(strstr(g_out, "t=  8933 us  w= 35 us") != NULL);
+
+    // `shot last` prints `sched  :` with rise(width) pairs.
+    run_cli("beam on");
+    run_cli("beam duty 5");
+    run_cli("shot cfg mode mixed");
+    run_cli("shot arm");
+    memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
+    g_det_ev_next.seq = 1u;
+    g_det_ev_next.t_last_fall_min_us  = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us  = g_now_us - 80u;
+    g_det_ev_next.t_last_fall_est_us  = g_now_us - 85u;
+    g_det_ev_next.fall_uncertainty_us = 10u;
+    g_det_ev_next.t_ref_us            = g_now_us;
+    g_det_ev_next.age_us              = 80u;
+    g_det_ev_next.cmp_transit_us      = 980u;
+    g_det_ev_next.fragments           = 1u;
+    g_det_ev_pending = true;
+    shot_step();
+    CHECK(shot_state() == SHOT_CAM_WAIT);
+    g_pio_rx[1][0][0] = 0u; g_pio_rx_n[1][0] = 1u;
+    shot_step();
+    g_pio_pc[0][0] = 32u - strobe_burst_program.length;
+    g_pio_irq[0] |= 1u;
+    shot_step();
+    g_pio_rx[1][0][0] = CAM_WORD_END; g_pio_rx_n[1][0] = 1u;
+    for (int i = 0; i < 8 && shot_state() != SHOT_IDLE; i++) shot_step();
+    CHECK(shot_state() == SHOT_IDLE);
+    run_cli("shot last");
+    CHECK(strstr(g_out, "sched  : 0(10)") != NULL);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -1397,6 +1470,7 @@ int main(int argc, char **argv) {
         TEST(f4_post_default_calibration_survives_cfg_save),
         TEST(option_b_shot_cfg_thresholds_and_guards),
         TEST(v168_cli_hpf_clip_mic_cfg_and_last),
+        TEST(v169_cli_disarm_reason_tmo_default_and_aperiodic_prof),
 #undef TEST
     };
     if (argc == 2) {

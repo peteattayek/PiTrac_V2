@@ -3479,6 +3479,50 @@ static void v5in_record(float v, uint16_t code) {
     s_5vin_valid   = true;
 }
 
+adc_supply_health_t adc_5vin_reentry_poll(adc_ring_snap_t *witness) {
+    // adc_5vin_read() may synchronously restart a faulty ring. A shot may
+    // refuse on that fault, but must never perform that recovery in shot_step.
+    adc_active_ring_t r;
+    if (!witness || !s_shot_adc_owned || s_mode != ADC_MODE_IDLE || s_supply_stalled_latched)
+        return ADC_SUPPLY_UNHEALTHY;
+    if (!active_ring_snapshot(&r) || r.nch != 4u || !shot_stream_running()) goto invalid;
+
+    // Prove forward motion between calls, rather than spinning for an index
+    // change. An empty/old generation or a long observation gap starts over.
+    const bool same = witness->t_us != 0u && witness->gen == r.gen;
+    if (same && (r.now_us < witness->t_us || r.total_w < witness->total_samples))
+        goto invalid;
+    if (same && r.total_w == witness->total_samples) {
+        if (r.now_us - witness->t_us > 16u) goto invalid;
+        return ADC_SUPPLY_NEEDS_CONFIRM;
+    }
+    const bool moving = same && r.now_us - witness->t_us < V5IN_FRESH_TIMEOUT_US;
+    witness->gen = r.gen;
+    witness->t_us = r.now_us;
+    witness->total_samples = r.total_w;
+    if (!moving || r.gap_unconfirmed || r.total_w < (V5IN_FRESH_SAMPLES + 1u) * r.nch + ADC_RING_INFLIGHT_WORDS)
+        return ADC_SUPPLY_NEEDS_CONFIRM;
+
+    adc_ring_view_t v;
+    uint16_t code;
+    if (!adc_ring_view(ADC_CH_5VIN, &v) || v.gen != r.gen || v.valid_samples < V5IN_FRESH_SAMPLES ||
+        adc_5vin_from_ring(v.base, v.mask, v.w_at_snap, v.stride,
+                           (unsigned)(v.newest % v.stride), V5IN_FRESH_SAMPLES,
+                           false, &code) != ADC_5VIN_FRESH ||
+        !adc_ring_view_valid(&v, V5IN_FRESH_SAMPLES - 1u) ||
+        adc_ring_supply_health() != ADC_SUPPLY_HEALTHY)
+        goto invalid;
+    const float volts = adc_code_to_volts(code) * V5IN_DIVIDER * s_5vin_scale;
+    v5in_record(volts, code);
+    return adc_5vin_sustained_recover_ok(volts) ? ADC_SUPPLY_HEALTHY : ADC_SUPPLY_UNHEALTHY;
+
+invalid:
+    // Keep an unreadable observation latched just as adc_5vin_read() does;
+    // leave recovery to the normal supply monitor. Low voltage is readable.
+    s_supply_stalled_latched = true;
+    return ADC_SUPPLY_UNHEALTHY;
+}
+
 // V153-F1 + V154-F2: Restart a faulty resumed s_idle_ring[] supply stream
 // strictly ON s_idle_ring[] without touching s_ring[], s_ring_gen, or
 // s_frozen_burst_held! Proves READY == 1, FIFO empty, and clean RP2350-E5 DMA

@@ -181,6 +181,8 @@ private:
     int consecutive_recovery_failures_ = 0;
     uint64_t shots_processed_ = 0;
     uint64_t shots_published_ = 0;
+    std::optional<int64_t> last_live_blocked_log_ms_;
+    std::string last_live_blocked_detail_;
     std::deque<PendingPublish> pending_publishes_;
 };
 

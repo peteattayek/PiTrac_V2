@@ -1467,7 +1467,9 @@ strobe_ring_wait_t strobe_live_ring_poll(strobe_result_t *fail_out) {
         if (!adc_ring_en_snap_ready(&s_gated_s_en)) {
             return STROBE_RING_WAIT;
         }
-        s_live_ring_ready_us = dt;
+        // A staged shot may poll READY several times before its camera window.
+        // Report when the baseline first became usable, not when the wait ended.
+        if (s_live_ring_ready_us == 0u) s_live_ring_ready_us = dt;
         return STROBE_RING_READY;
     }
     return STROBE_RING_WAIT;
@@ -2134,18 +2136,28 @@ fail_restore_adc:
 
 // F1: Validate remaining capture budget inside camera_start_for_deadline()'s
 // IRQ-masked bracket right before pio_sm_set_enabled(CAM_PIO, ..., true).
-bool strobe_gated_budget_ok_at_launch(uint32_t cam_timeout_us) {
-    if (!s_gated || !s_gated_live) return true;
+static bool gated_budget_ok(uint32_t cam_timeout_us, const uint64_t *launched_at) {
+    if (!s_gated || !s_gated_live) return launched_at == NULL;
     if (adc_ring_burst_stopped(NULL)) return false;
     if (adc_engine_mode() != ADC_MODE_BURST || !adc_ring_running()) return false;
     if (!adc_ring_burst_stop_armed_for(s_gated_s_en.gen)) return false;
     const uint64_t now       = time_us_64();
     const uint64_t hard_stop = s_live_burst_hard_stop_us;
     if (hard_stop == 0u || now >= hard_stop) return false;
+    const uint64_t anchor = launched_at ? *launched_at : now;
+    if (anchor > now) return false;
     const uint64_t need_us   = (uint64_t)cam_timeout_us +
                                (uint64_t)s_gated_watch_plan.watch_end_us +
                                (uint64_t)STROBE_LIVE_LAUNCH_MARGIN_US;
-    return need_us <= (hard_stop - now);
+    return need_us <= (hard_stop - anchor);
+}
+
+bool strobe_gated_budget_ok_at_launch(uint32_t cam_timeout_us) {
+    return gated_budget_ok(cam_timeout_us, NULL);
+}
+
+bool strobe_gated_budget_ok_after_launch(uint32_t cam_timeout_us, uint64_t launch_us) {
+    return gated_budget_ok(cam_timeout_us, &launch_us);
 }
 
 bool strobe_gated_note_fire(uint64_t t_fire_us) {

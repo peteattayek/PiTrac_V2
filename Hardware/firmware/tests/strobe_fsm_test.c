@@ -317,6 +317,7 @@ bool     adc_ring_bind_burst_stop_gen(void) { return true; }
 void     adc_ring_cancel_burst_stop(void) {}
 void     adc_ring_release_frozen_burst(void) {}
 adc_supply_health_t adc_ring_supply_health(void) { return ADC_SUPPLY_HEALTHY; }
+adc_supply_health_t adc_5vin_reentry_poll(adc_ring_snap_t *w) { (void)w; return ADC_SUPPLY_UNHEALTHY; }
 bool     adc_ring_supply_healthy(void) { return true; }
 bool     adc_ring_dma_is_unsafe(void) { return false; }
 bool     adc_ring_on_idle_handoff(void) { return false; }

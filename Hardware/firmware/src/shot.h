@@ -69,7 +69,8 @@
 // shot_step() polling (not a hardware-timed exact 1000 us pulse); dropped
 // immediately if live Pi 3V3 sense or rails are lost.
 #define SHOT_IRQ_PULSE_US         1000u
-#define SHOT_CAM_TIMEOUT_DEFAULT 20000u   // default camera strobe wait timeout (us)
+#define SHOT_CAM_TIMEOUT_DEFAULT  4000u   // default camera strobe wait timeout (us; Mira220 handshake ~0.23 us)
+#define SHOT_LIVE_CAM_BUDGET_MARGIN_US 1000u // live BURST launch headroom margin for max_cam clamp (us)
 
 // Clipped-flank strobe planning policy (runtime-only; mutable only in SHOT_IDLE).
 typedef enum {
@@ -123,31 +124,58 @@ void shot_set_runtime_options(uint16_t high, uint16_t low, uint32_t timeout_us);
 void shot_set_cfg(const shot_cfg_t *cfg);
 
 // F7/F8: Monitored post-beam-on optical baseline settling criteria in HPF_TRACK
-// before live `shot arm live` freezes HPF_HOLD, arms detection, and asserts
-// READY. Because the board HPF has tau = 0.653 s (cli.c:69-79), a fixed 50 ms
-// timer leaves ~93% of a step transient; SHOT_SETTLING therefore requires BOTH
-// a minimum dwell AND consecutive non-overlapping ch5 windows with bounded
-// inter-window mean drift and intra-window peak-to-peak noise (up to a hard
-// maximum timeout that cleanly disarms if the baseline never stabilizes).
-#define SHOT_LIVE_SETTLE_MIN_US           50000u   // 50 ms minimum dwell in HPF_TRACK
-#define SHOT_LIVE_SETTLE_US               SHOT_LIVE_SETTLE_MIN_US
-#define SHOT_LIVE_SETTLE_STEP_US          20000u   // 20 ms spacing between baseline probes
+// before live `shot arm live` enters SHOT_ARMED and asserts READY. Because the
+// board HPF has tau = 0.653 s (cli.c:69-79), exiting on 16 codes/20 ms (800
+// codes/s) exited prematurely at ~470 codes and tripped DSHOT_ADC_DRIFT_FAULT.
+// Requiring 250 ms minimum dwell, 100 ms probe spacing, <= 6 codes/100 ms
+// (<= 60 codes/s -> residual ~39 codes on tau=0.653 s), 3 consecutive flat
+// intervals (300 ms), and total 300 ms span <= 12 codes converges cleanly to
+// residual < 25 codes (< default drift_limit = 67) in ~2.4-3.1 s (< 5.0 s cap)
+// while rejecting non-monotonic post-strobe bounces.
+#define SHOT_LIVE_SETTLE_MIN_US          250000u   // 250 ms minimum dwell in HPF_TRACK
+#define SHOT_LIVE_SETTLE_US              SHOT_LIVE_SETTLE_MIN_US
+#define SHOT_LIVE_SETTLE_STEP_US         100000u   // 100 ms spacing between baseline probes
 #define SHOT_LIVE_SETTLE_WIN_SAMPLES        256u   // 2.048 ms @ 125 ksps ch5 window (static BSS)
-#define SHOT_LIVE_SETTLE_MAX_DRIFT_CODES     16u   // max |mean_k - mean_{k-1}| across 20 ms
+#define SHOT_LIVE_SETTLE_MAX_DRIFT_CODES      6u   // max |mean_k - mean_{k-1}| across 100 ms (<= 60 codes/s)
+#define SHOT_LIVE_SETTLE_MAX_SPAN_CODES      12u   // max excursion across the 300 ms flat run
 #define SHOT_LIVE_SETTLE_MAX_P2P_CODES       64u   // max peak-to-peak excursion within 2.048 ms
-#define SHOT_LIVE_SETTLE_REQ_CONSEC           3u   // 3 consecutive stable intervals (>= 60 ms flat)
+#define SHOT_LIVE_SETTLE_REQ_CONSEC           3u   // 3 consecutive stable 100 ms intervals (300 ms flat)
 #define SHOT_LIVE_SETTLE_MAX_US         5000000u   // 5.0 s (> 7.6 * tau) hard settle timeout
 
 typedef enum {
-    SHOT_IDLE = 0,     // nothing running. Nothing is watching the comparator.
-    SHOT_ARMED,        // HPF in HOLD, detect armed, waiting for an edge
-    SHOT_TRIGGERED,    // an edge closed a pass; copy ch5/ch7 snapshot before leaving ARMED
+    SHOT_DISARM_NONE = 0,
+    SHOT_DISARM_USER,
+    SHOT_DISARM_SETTLE_TIMEOUT,
+    SHOT_DISARM_SETTLE_HOLD_LOST,
+    SHOT_DISARM_SETTLE_ADC_INIT,
+    SHOT_DISARM_ARMED_DRIFT_FAULT,
+    SHOT_DISARM_ARMED_HOLD_LOST,
+    SHOT_DISARM_ARMED_HW_ERR,
+    SHOT_DISARM__COUNT
+} shot_disarm_reason_t;
+
+typedef struct {
+    shot_disarm_reason_t reason;
+    uint32_t             elapsed_ms; // time spent in SETTLING or ARMED prior to disarm (ms)
+    uint16_t             last_mean;  // last observed ch5 window mean (codes)
+    uint16_t             last_p2p;   // last observed ch5 window peak-to-peak (codes)
+    uint16_t             last_drift; // last inter-probe drift (SETTLING) or |mean-base| (ARMED)
+    uint16_t             base_code;  // Schmitt baseline (candidate for SETTLE_ADC_INIT; 0 if not selected)
+} shot_disarm_info_t;
+
+const char *shot_disarm_reason_name(shot_disarm_reason_t r);
+const shot_disarm_info_t *shot_last_disarm(void);
+
+typedef enum {
+    SHOT_IDLE = 0,     // nothing running. Nothing is watching ch5.
+    SHOT_ARMED,        // HPF in configured mode (default TRACK), ch5 Schmitt armed, waiting for pass
+    SHOT_TRIGGERED,    // a pass closed; copy ch5/ch7 snapshot before leaving ARMED
     SHOT_ANALYSING,    // ch5 refinement + profile planning + strobe gate arm before trigger
     SHOT_CAM_WAIT,     // trigger high, waiting on both strobe returns (camera.h)
     SHOT_FIRING,       // FIRE given or due; the burst and the hold running
     SHOT_LOGGING,      // record the shot, then ALWAYS return to SHOT_IDLE (never auto-rearms)
     SHOT_ABORT,        // something unexpected; unwind safely
-    SHOT_SETTLING,     // F8: live beam ON in HPF_TRACK settling before HOLD/detect/READY
+    SHOT_SETTLING,     // F8: live beam ON in HPF_TRACK settling before ARMED/READY
     SHOT__COUNT
 } shot_state_t;
 

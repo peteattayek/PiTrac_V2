@@ -821,10 +821,10 @@ static bool two_stage_late_span_limit_and_abort_pio(void) {
     cfg.short_width_us = STROBE_D8_PULSE0_US;
     CHECK(strobe_build_pattern(&cfg, 0.0f, &res) == STROBE_PLAN_OK);
 
-    const uint32_t waits[] = { 9963u, 9964u, 10000u };
+    const uint32_t waits[] = { 9961u, 9962u, 10000u };
     for (size_t wi = 0u; wi < sizeof(waits) / sizeof(waits[0]); wi++) {
         const uint32_t wait_us = waits[wi];
-        const bool expect_ok = (wait_us == 9963u);
+        const bool expect_ok = (wait_us == 9961u);
 
         pio_sim_t s;
         bool irq[8] = { false };
@@ -901,12 +901,12 @@ static bool two_stage_one_pulse_span_pio(void) {
     strobe_profile_t prof;
     memset(&prof, 0, sizeof prof);
     prof.count = 1u;
-    prof.width_us[0] = STROBE_D8_PULSE0_US; // 9 us
+    prof.width_us[0] = STROBE_D8_PULSE0_US; // 10 us
 
-    const uint32_t waits[] = { 149980u, 149981u };
+    const uint32_t waits[] = { 149979u, 149980u };
     for (size_t wi = 0u; wi < sizeof(waits) / sizeof(waits[0]); wi++) {
         const uint32_t wait_us = waits[wi];
-        const bool expect_ok = (wait_us == 149980u);
+        const bool expect_ok = (wait_us == 149979u);
 
         pio_sim_t s;
         bool irq[8] = { false };

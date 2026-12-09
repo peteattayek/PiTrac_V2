@@ -212,11 +212,14 @@ void strobe_gated_note_cam_done(void);
 // (32,000 us) from strobe_live_burst_begin() entry (0 if not in BURST).
 uint32_t strobe_live_burst_remaining_us(void);
 
-// F1: Validate capture budget at actual camera trigger launch (immediately
-// before/after camera_start_for_deadline): true iff hard-stop alarm has NOT
+// F1: Validate capture budget immediately BEFORE camera trigger launch:
+// for a gated live capture, true iff its hard-stop alarm has NOT
 // already fired AND sufficient time remains before burst_hard_stop_us to cover
 // cam_timeout_us + required watched span.
 bool strobe_gated_budget_ok_at_launch(uint32_t cam_timeout_us);
+// Same live hardware/generation checks NOW; latest possible FIRE is still
+// bounded by the handshake at launch_us, even if its timeout has elapsed.
+bool strobe_gated_budget_ok_after_launch(uint32_t cam_timeout_us, uint64_t launch_us);
 
 // Copy per-pulse measured peak current (mA) for watched pulses and
 // STROBE_PEAK_MA_UNWATCHED (0xFFFF) for unwatched tail pulses (0 for dry/unfired).
