@@ -1,14 +1,14 @@
 # The detected-shot path: plan
 
-Written 2026-11-20. **Bench-validated Upgrades A/B/C (`1.68` r2, 2026-12-08, branch
-`feature/pitrac-rpi5-integration`, uncommitted under `Hardware/firmware/` off
-committed `1.67` r2 `d1cf98f` — doc & review-bundle-only closure of r1 `F1` + `N2`,
+Written 2026-11-20. **Bench-validated Upgrades A/B/C (`1.68` r2, 2026-12-08/09, branch
+`feature/pitrac-rpi5-integration` — doc & review-bundle-only closure of r1 `F1` + `N2`,
 binaries byte-identical to r1 — PASSED INDEPENDENT FINAL REVIEW `VERDICT: PASS`,
 0 blocking, 1 carried non-blocking comment note `N1` in `src/shot.h:126`,
 [r2 PASS report](captures/review_2026-12-08_v1.68/INDEPENDENT_REVIEW_v1.68_r2.md);
 r1 [FAIL report](captures/review_2026-12-08_v1.68/INDEPENDENT_REVIEW_v1.68.md)
-preserved untouched; offline Prototype-Ready / Bench-Bring-Up gate cleared,
-ready for Board 5 OTA, NOT YET FLASHED, zero hardware acceptance on `1.68`;
+preserved untouched; LIVE ON BOARD 5 in Partition A `0x002000` bought via Pi OTA
+`1.67 -> 1.68`, `1.67` r2 intact in Partition B fallback, `power_cuts +0`,
+Upgrade A `HPF_TRACK` 40.1 s continuous dry hold PASS;
 [review brief](captures/review_2026-12-08_v1.68/REVIEW_BRIEF_v1.68.md),
 [acceptance contract](captures/review_2026-12-08_v1.68/ACCEPTANCE.md)):**
 builds on reviewed `1.67` r2 with three runtime-only upgrades (zero flash schema
