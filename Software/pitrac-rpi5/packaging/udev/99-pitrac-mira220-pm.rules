@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# Copyright (C) 2026 PiTrac contributors
+#
+# Keep AMS Mira220 sensors awake for 10 s across rapid V4L2 close/reopen
+# transitions (preview <-> slave mode switches and pitrac-lm restarts).
+#
+# Stock mira220.c sets pm_runtime autosuspend delay to 1000 ms and
+# mira220_power_on() releases reset_gpio with zero post-reset settle delay
+# before writing IMAGER_STATE (0x1003). Back-to-back stream restarts landing
+# right after the 1 s power-down window can trigger -EREMOTEIO (-121) on
+# 0x1003, which triggers a stock Pi 6.18 rp1_cfe_downstream Oops on the
+# VIDIOC_STREAMON error-unwind path. Extending autosuspend to 10 s eliminates
+# mid-transition power cycles without modifying mira220.ko (preserving the
+# driver SHA-256 manifest) while still powering down cleanly when idle > 10 s.
+ACTION=="add|bind|change", SUBSYSTEM=="i2c", DRIVER=="mira220", ATTR{power/autosuspend_delay_ms}="10000"

@@ -732,6 +732,12 @@ ENVEOF
         install -m 644 "$SCRIPT_DIR/polkit/50-pitrac-web.rules" /etc/polkit-1/rules.d/50-pitrac-web.rules
         install -m 644 "$SCRIPT_DIR/polkit/50-pitrac-board-poweroff.rules" /etc/polkit-1/rules.d/50-pitrac-board-poweroff.rules
         install -m 644 "$SCRIPT_DIR/polkit/50-pitrac-board-lm-stop.rules" /etc/polkit-1/rules.d/50-pitrac-board-lm-stop.rules
+        mkdir -p /etc/udev/rules.d
+        install -m 644 "$SCRIPT_DIR/udev/99-pitrac-mira220-pm.rules" /etc/udev/rules.d/99-pitrac-mira220-pm.rules
+        if command -v udevadm >/dev/null 2>&1; then
+            udevadm control --reload-rules 2>/dev/null || true
+            udevadm trigger --subsystem-match=i2c --action=change 2>/dev/null || true
+        fi
 
         # Install pitrac-boardd
         mkdir -p /usr/lib/pitrac/boardd

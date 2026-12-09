@@ -14,11 +14,11 @@ the docs true.
 2. **`Hardware/firmware/PROGRESS.md` §0** (status table) and **the top block of §10** (the live
    resume point). §10 wins over any other doc about board state.
 3. The `Hardware/firmware/BENCH_*.md` procedure for the phase in hand (today:
-   `BENCH_P5_P7_MIC_CAMERA.md` 7c on board 1: 7c.0 and 7c.1 passed 2026-11-18, with the Mira220
-   triggered by the board through a TXS0108E module; 7c.2, the second camera (a module each), is
-   next, now on Board 5 with board 1's Pi (Step 0 passed 2026-11-23);
+   `BENCH_P5_P7_MIC_CAMERA.md` 7c: 7c.0 and 7c.1 passed 2026-11-18 on board 1;
+   **7c.2 (two Mira220 cameras, a TXS0108E module each) PASSED 2026-12-09 on Board 5** (`1.68`,
+   `4–16 ns` inter-camera skew, `12/12` pairs, `CAM_TIMEOUT` PASS);
    7c.3, the geometry check, passed 2026-11-20 (desk work).
-   `BENCH_P8_PI.md` §8.10 passed 2026-11-12).
+   `BENCH_P8_PI.md` §8.10 passed 2026-11-12; next is live strobe `6c` + real lit stereo balls).
 4. For Pi 5 Board v4 integration work: **`Software/pitrac-rpi5/README.md`**,
    **`Software/pitrac-rpi5/CAPABILITY_MATRIX.md`** (binding firmware/evidence gate), and
    **`Software/pitrac-rpi5/UPSTREAM_SYNC.md`** (upstream mirror, Option A licensing, zero-weights

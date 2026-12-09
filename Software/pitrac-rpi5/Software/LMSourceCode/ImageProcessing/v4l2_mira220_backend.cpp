@@ -316,29 +316,35 @@ public:
 
     bool ConfigureMediaGraph(const std::string& media_dev, CapturePixelFormat fmt, std::string& err) override {
         // Bench-validated RP1-CFE Mira220 media graph (Software/camera-comparison/scripts/configure-cameras.sh).
+        // Cache static per-media-device entity topology and collapse reset + links + 3 pad formats
+        // into one media-ctl invocation to minimize preview <-> slave transition dead time.
         if (media_dev.empty()) return true;
-        MediaMiraInfo info{};
-        if (!ProbeMediaMira220(media_dev, info)) {
-            err = "No mira220 entity found on " + media_dev;
-            return false;
+        auto cache_it = media_info_cache_.find(media_dev);
+        if (cache_it == media_info_cache_.end()) {
+            MediaMiraInfo probed{};
+            if (!ProbeMediaMira220(media_dev, probed)) {
+                err = "No mira220 entity found on " + media_dev;
+                return false;
+            }
+            cache_it = media_info_cache_.emplace(media_dev, std::move(probed)).first;
         }
+        const MediaMiraInfo& info = cache_it->second;
         video_to_subdev_[info.video_dev] = info.subdev;
 
         const std::string mbus = (fmt == CapturePixelFormat::kRaw12P) ? "Y12_1X12" : "Y8_1X8";
         const std::string fmt_spec = "fmt:" + mbus + "/1600x1400 field:none";
-        const std::vector<std::string> cmds = {
-            "media-ctl -d " + media_dev + " --reset >/dev/null 2>&1",
-            "media-ctl -d " + media_dev + " --links '\"" + info.entity_name +
-                "\":0 -> \"csi2\":0 [1], \"csi2\":4 -> \"rp1-cfe-csi2_ch0\":0 [1]' >/dev/null 2>&1",
-            "media-ctl -d " + media_dev + " --set-v4l2 '\"" + info.entity_name + "\":0 [" + fmt_spec + "]' >/dev/null 2>&1",
-            "media-ctl -d " + media_dev + " --set-v4l2 '\"csi2\":0 [" + fmt_spec + "]' >/dev/null 2>&1",
-            "media-ctl -d " + media_dev + " --set-v4l2 '\"csi2\":4 [" + fmt_spec + "]' >/dev/null 2>&1",
-        };
-        for (const auto& cmd : cmds) {
-            if (std::system(cmd.c_str()) != 0) {
-                err = "media-ctl step failed on " + media_dev + ": " + cmd;
-                return false;
-            }
+        const std::string cmd =
+            "media-ctl -d " + media_dev +
+            " -r"
+            " -l '\"" + info.entity_name + "\":0 -> \"csi2\":0 [1], \"csi2\":4 -> \"rp1-cfe-csi2_ch0\":0 [1]'"
+            " -V '\"" + info.entity_name + "\":0 [" + fmt_spec + "], "
+                 "\"csi2\":0 [" + fmt_spec + "], "
+                 "\"csi2\":4 [" + fmt_spec + "]' >/dev/null 2>&1";
+        if (std::system(cmd.c_str()) != 0) {
+            // Re-probe once on failure in case /dev/mediaN topology changed, then fail closed.
+            media_info_cache_.erase(cache_it);
+            err = "media-ctl step failed on " + media_dev + ": " + cmd;
+            return false;
         }
         return true;
     }
@@ -571,6 +577,7 @@ public:
 private:
     std::unordered_map<std::string, StreamState> streams_;
     std::unordered_map<std::string, std::string> video_to_subdev_;
+    std::unordered_map<std::string, MediaMiraInfo> media_info_cache_;
 };
 #endif
 

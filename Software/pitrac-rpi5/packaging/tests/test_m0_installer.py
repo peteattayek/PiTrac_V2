@@ -29,6 +29,7 @@ POLKIT_RULES = PACKAGING_DIR / "polkit" / "50-pitrac-web.rules"
 POLKIT_BOARD_POWEROFF_RULES = PACKAGING_DIR / "polkit" / "50-pitrac-board-poweroff.rules"
 POLKIT_BOARD_LM_STOP_RULES = PACKAGING_DIR / "polkit" / "50-pitrac-board-lm-stop.rules"
 TMPFILES_V4 = PACKAGING_DIR / "tmpfiles" / "pitrac-v4.conf"
+UDEV_MIRA220_PM_RULES = PACKAGING_DIR / "udev" / "99-pitrac-mira220-pm.rules"
 BOARDD_DAEMON_PY = PACKAGING_DIR.parent / "Software" / "boardd" / "pitrac_boardd" / "daemon.py"
 
 
@@ -363,10 +364,18 @@ class TestM0InstallerInvariants(unittest.TestCase):
         ):
             self.assertLess(idx_all, block.index(directive), f"[all] must precede {directive}")
 
-        # Pure LF line endings on all packaging shell scripts
-        for sh_path in (BUILD_SH, HARDWARE_PROFILE_SH, COMMON_FUNCS_SH, WEB_SERVICE_INSTALL_SH, CONFIGURE_CAMERAS_SH, VERIFY_BOOT_SH):
+        # Pure LF line endings on all packaging shell scripts and udev rules
+        for sh_path in (BUILD_SH, HARDWARE_PROFILE_SH, COMMON_FUNCS_SH, WEB_SERVICE_INSTALL_SH, CONFIGURE_CAMERAS_SH, VERIFY_BOOT_SH, UDEV_MIRA220_PM_RULES):
             raw = sh_path.read_bytes()
             self.assertNotIn(b"\r\n", raw, f"CRLF found in {sh_path}")
+
+        # Mira220 runtime-PM autosuspend udev rule installed for Board v4 (prevents 1 s power-cycle I2C NACK / rp1_cfe Oops)
+        udev_rule = _strip_comments(UDEV_MIRA220_PM_RULES.read_text(encoding="utf-8"), "#")
+        self.assertIn('SUBSYSTEM=="i2c"', udev_rule)
+        self.assertIn('DRIVER=="mira220"', udev_rule)
+        self.assertIn('ATTR{power/autosuspend_delay_ms}="10000"', udev_rule)
+        self.assertIn("udev/99-pitrac-mira220-pm.rules", build_sh)
+        self.assertIn("/etc/udev/rules.d/99-pitrac-mira220-pm.rules", build_sh)
 
 
 @unittest.skipIf(_BASH_KIND == "none", "requires Bash (native, WSL, or Git Bash)")
