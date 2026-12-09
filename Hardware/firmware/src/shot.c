@@ -42,6 +42,7 @@ static uint32_t          s_settle_prev_mean;   // F7: previous 256-sample ch5 me
 static uint32_t          s_settle_consec;      // F7: consecutive stable 20 ms intervals
 static uint16_t          s_settle_ch5[SHOT_LIVE_SETTLE_WIN_SAMPLES]; // static BSS (reused for ARMED ch5 batch reads)
 static shot_cfg_t        s_cfg;
+static hpf_mode_t        s_armed_hpf = HPF_TRACK; // bound at arm, immutable while armed
 static detect_adc_fsm_t  s_adc_fsm;
 static adc_armed_cursor_t s_ch5_cursor;
 static bool              s_snap_ok;
@@ -102,22 +103,76 @@ const char *shot_end_text(shot_end_t e) {
     return "?";
 }
 
+const char *shot_clip_mode_name(shot_clip_mode_t m) {
+    switch (m) {
+        case SHOT_CLIP_FALLBACK: return "fallback";
+        case SHOT_CLIP_HYBRID:   return "hybrid";
+        case SHOT_CLIP_ESTIMATE: return "estimate";
+        default:                 return "?";
+    }
+}
+
 void shot_cfg_default(shot_cfg_t *out) {
     if (!out) return;
     memset(out, 0, sizeof *out);
-    out->x_ref_mm       = STROBE_EXIT_CENTER_MM;
-    out->quiet_us       = DETECT_SHOT_QUIET_US_DEFAULT;
-    out->min_transit_us = DETECT_SHOT_MIN_TRANSIT_US_DEFAULT;
-    out->hand           = STROBE_HAND_RH;
-    out->pattern_mode   = STROBE_PAT_LUT;
-    out->cam_timeout_us = SHOT_CAM_TIMEOUT_DEFAULT;
-    out->thr_high_delta = DETECT_ADC_THR_HIGH_DEFAULT;
-    out->thr_low_delta  = DETECT_ADC_THR_LOW_DEFAULT;
+    out->x_ref_mm        = STROBE_EXIT_CENTER_MM;
+    out->quiet_us        = DETECT_SHOT_QUIET_US_DEFAULT;
+    out->min_transit_us  = DETECT_SHOT_MIN_TRANSIT_US_DEFAULT;
+    out->hand            = STROBE_HAND_RH;
+    out->pattern_mode    = STROBE_PAT_LUT;
+    out->cam_timeout_us  = SHOT_CAM_TIMEOUT_DEFAULT;
+    out->thr_high_delta  = DETECT_ADC_THR_HIGH_DEFAULT;
+    out->thr_low_delta   = DETECT_ADC_THR_LOW_DEFAULT;
+    out->armed_hpf_mode  = HPF_TRACK;
+    out->clip_mode       = SHOT_CLIP_FALLBACK;
+    out->clip_max_pct    = SHOT_CLIP_MAX_PCT_DEFAULT;
+    out->clip_derate_pct = SHOT_CLIP_DERATE_PCT_DEFAULT;
+    out->mic_diag        = true;
 }
 
 const shot_cfg_t *shot_cfg(void) { return &s_cfg; }
 
-// Apply the non-persisted controls without altering any live profile fields.
+void shot_get_runtime_cfg(shot_runtime_cfg_t *out) {
+    if (!out) return;
+    out->cam_timeout_us  = s_cfg.cam_timeout_us;
+    out->thr_high_delta  = s_cfg.thr_high_delta;
+    out->thr_low_delta   = s_cfg.thr_low_delta;
+    out->armed_hpf_mode  = s_cfg.armed_hpf_mode;
+    out->clip_mode       = s_cfg.clip_mode;
+    out->clip_max_pct    = s_cfg.clip_max_pct;
+    out->clip_derate_pct = s_cfg.clip_derate_pct;
+    out->mic_diag        = s_cfg.mic_diag;
+}
+
+static bool runtime_cfg_valid(const shot_runtime_cfg_t *rt) {
+    if (!rt) return false;
+    if (!detect_adc_thresholds_valid(0u, rt->thr_high_delta, rt->thr_low_delta)) return false;
+    if (rt->cam_timeout_us < CAM_TIMEOUT_MIN_US || rt->cam_timeout_us > CAM_TIMEOUT_MAX_US) return false;
+    if (rt->armed_hpf_mode != HPF_TRACK && rt->armed_hpf_mode != HPF_HOLD) return false;
+    if (rt->clip_mode >= SHOT_CLIP__COUNT) return false;
+    if (rt->clip_max_pct > SHOT_CLIP_MAX_PCT_LIMIT) return false;
+    if (rt->clip_derate_pct > SHOT_CLIP_DERATE_PCT_LIMIT) return false;
+    return true;
+}
+
+void shot_apply_runtime_cfg(shot_cfg_t *dst, const shot_runtime_cfg_t *rt) {
+    if (!dst || !runtime_cfg_valid(rt)) return;
+    dst->cam_timeout_us  = rt->cam_timeout_us;
+    dst->thr_high_delta  = rt->thr_high_delta;
+    dst->thr_low_delta   = rt->thr_low_delta;
+    dst->armed_hpf_mode  = rt->armed_hpf_mode;
+    dst->clip_mode       = rt->clip_mode;
+    dst->clip_max_pct    = rt->clip_max_pct;
+    dst->clip_derate_pct = rt->clip_derate_pct;
+    dst->mic_diag        = rt->mic_diag;
+}
+
+void shot_set_runtime_cfg(const shot_runtime_cfg_t *rt) {
+    if (s_state != SHOT_IDLE || !runtime_cfg_valid(rt)) return;
+    shot_apply_runtime_cfg(&s_cfg, rt);
+}
+
+// Apply the non-persisted threshold/timeout controls without altering other fields.
 void shot_set_runtime_options(uint16_t high, uint16_t low, uint32_t timeout_us) {
     if (s_state != SHOT_IDLE || !detect_adc_thresholds_valid(0u, high, low) ||
         timeout_us < CAM_TIMEOUT_MIN_US || timeout_us > CAM_TIMEOUT_MAX_US) return;
@@ -149,6 +204,15 @@ void shot_set_cfg(const shot_cfg_t *c) {
             v.thr_high_delta = c->thr_high_delta;
             v.thr_low_delta  = c->thr_low_delta;
         }
+        if (c->armed_hpf_mode == HPF_TRACK || c->armed_hpf_mode == HPF_HOLD)
+            v.armed_hpf_mode = c->armed_hpf_mode;
+        if (c->clip_mode < SHOT_CLIP__COUNT)
+            v.clip_mode = c->clip_mode;
+        if (c->clip_max_pct <= SHOT_CLIP_MAX_PCT_LIMIT)
+            v.clip_max_pct = c->clip_max_pct;
+        if (c->clip_derate_pct <= SHOT_CLIP_DERATE_PCT_LIMIT)
+            v.clip_derate_pct = c->clip_derate_pct;
+        v.mic_diag = c->mic_diag;
         v.custom = c->custom;
     }
     s_cfg = v;
@@ -203,6 +267,7 @@ void shot_init(void) {
     s_settle_prev_mean = 0u;
     s_settle_consec = 0u;
     shot_cfg_default(&s_cfg);
+    s_armed_hpf = HPF_TRACK;
     memset(&s_adc_fsm, 0, sizeof s_adc_fsm);
     memset(&s_ch5_cursor, 0, sizeof s_ch5_cursor);
     memset(&s_cur, 0, sizeof s_cur);
@@ -225,6 +290,7 @@ static void disarm_armed_to_idle(void) {
     if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
     if (s_shot_live) strobe_live_set_shot_armed(false);
     s_shot_live         = false;
+    s_armed_hpf         = HPF_TRACK;
     s_ch5_cursor.synced = false;
     gpio_put(PIN_SYSTEM_READY, 0);
     enter(SHOT_IDLE, 0u);
@@ -269,9 +335,10 @@ bool shot_arm(bool on) {
         }
 
         const hpf_mode_t prev_hpf = detect_hpf_mode();
+        const hpf_mode_t want_hpf = (s_cfg.armed_hpf_mode == HPF_HOLD) ? HPF_HOLD : HPF_TRACK;
 
-        // ARMED means the baseline is FROZEN (HPF_HOLD).
-        if (!detect_hpf_set(HPF_HOLD)) return false;
+        // Apply configured armed HPF mode (default HPF_TRACK; optional HPF_HOLD).
+        if (!detect_hpf_set(want_hpf)) return false;
 
         // V130-F3 + Option B: Claim exclusive ADC ownership, start 4-ch
         // ADC_MODE_ARMED, and synchronize the incremental ch5 DMA cursor.
@@ -290,6 +357,7 @@ bool shot_arm(bool on) {
 
         s_test      = false;
         s_shot_live = false;
+        s_armed_hpf = want_hpf;
         gpio_put(PIN_SYSTEM_READY, pi_lines_allowed() ? 1 : 0);
         enter(SHOT_ARMED, 0u);
         return true;
@@ -308,6 +376,7 @@ bool shot_arm(bool on) {
     if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
     if (was_live) strobe_live_set_shot_armed(false);
     s_shot_live         = false;
+    s_armed_hpf         = HPF_TRACK;
     s_ch5_cursor.synced = false;
     gpio_put(PIN_SYSTEM_READY, 0);
     enter(SHOT_IDLE, 0u);
@@ -331,9 +400,9 @@ bool shot_arm_live(void) {
         strobe_live_set_shot_armed(false);
         return false;
     }
-    // F8: Hold HPF in TRACK (NOT HOLD yet!), leave detector DISARMED, and keep
-    // PIN_SYSTEM_READY LOW while the newly lit beam & demodulator settle for
-    // SHOT_LIVE_SETTLE_US (50 ms) in non-blocking SHOT_SETTLING.
+    // F8: Hold HPF in TRACK (NOT armed mode yet!), leave detector DISARMED,
+    // and keep PIN_SYSTEM_READY LOW while the newly lit beam & demodulator
+    // settle for SHOT_LIVE_SETTLE_US (50 ms) in non-blocking SHOT_SETTLING.
     if (!detect_hpf_set(HPF_TRACK)) {
         beam_enable(false);
         strobe_live_set_shot_armed(false);
@@ -355,6 +424,7 @@ bool shot_arm_live(void) {
     const uint64_t now_us = time_us_64();
     s_test               = false;
     s_shot_live          = true;
+    s_armed_hpf          = (s_cfg.armed_hpf_mode == HPF_HOLD) ? HPF_HOLD : HPF_TRACK;
     s_live_burst_started = false;
     s_settle_next_us     = now_us + SHOT_LIVE_SETTLE_MIN_US;
     s_settle_deadline_us = now_us + SHOT_LIVE_SETTLE_MAX_US;
@@ -786,31 +856,96 @@ static void step_analysing(void) {
         // the conservative [t_newest_min_us, t_newest_max_us] ch5 sample time range.
         (void)detect_shot_refine_event(&snap, &s_cur.det_ev, detect_path_mm(), &s_cur.refined);
 
-        s_cur.hand         = s_cfg.hand;
-        s_cur.pattern_mode = s_cfg.pattern_mode;
-        s_cur.lut_bin      = STROBE_LUT_NO_BIN;
-        s_cur.lut_flags    = STROBE_LUT_F_OK;
+        // Diagnostic-only mic onset scoring on immutable s_snap_ch7[] (O(N), O(1)
+        // stack; never vetoes optical triggers; skipped completely when mic_diag==off).
+        if (s_cfg.mic_diag) {
+            const uint64_t t_new = (snap.t_newest_max_us > 0u &&
+                                    snap.t_newest_max_us >= snap.t_newest_min_us)
+                ? (snap.t_newest_min_us + (snap.t_newest_max_us - snap.t_newest_min_us) / 2u)
+                : snap.t_snap_us;
+            const uint64_t t_fall = s_cur.det_ev.t_last_fall_est_us
+                ? s_cur.det_ev.t_last_fall_est_us
+                : ((s_cur.det_ev.t_last_fall_max_us >= s_cur.det_ev.t_last_fall_min_us)
+                   ? (s_cur.det_ev.t_last_fall_min_us +
+                      (s_cur.det_ev.t_last_fall_max_us - s_cur.det_ev.t_last_fall_min_us) / 2u)
+                   : s_cur.det_ev.t_last_fall_min_us);
+            // The snapshot brackets ch5[0]. In {1,2,5,7}, ch7[0] is one raw
+            // 2-us slot later, including after pair averaging. Preserve the sign
+            // if the guarded snapshot head is older than the optical fall.
+            const int64_t slot_us = 1000000 / ADC_RATE_MAX_HZ;
+            const uint64_t mag = t_new >= t_fall ? t_new - t_fall : t_fall - t_new;
+            const int64_t d = mag > (uint64_t)(INT64_MAX - slot_us) ? INT64_MAX - slot_us : (int64_t)mag;
+            const int64_t ref_age_us = (t_new >= t_fall ? d : -d) + slot_us;
+            (void)detect_shot_refine_mic(&snap, ref_age_us, &s_cur.mic);
+        }
 
+        s_cur.hand            = s_cfg.hand;
+        s_cur.pattern_mode    = s_cfg.pattern_mode;
+        s_cur.clip_mode       = s_cfg.clip_mode;
+        s_cur.clip_max_pct    = s_cfg.clip_max_pct;
+        s_cur.clip_derate_pct = s_cfg.clip_derate_pct;
+        s_cur.lut_bin         = STROBE_LUT_NO_BIN;
+        s_cur.lut_flags       = STROBE_LUT_F_OK;
+
+        static strobe_pattern_cfg_t    pcfg;
+        static strobe_pattern_result_t pres;
         uint32_t first_slot_offset_us = 0u;
         bool plan_ok = false;
+        const bool is_saturated = (s_cur.refined.quality & DQ_SATURATED) != 0u;
 
-        // A clipped speed is diagnostic only, even when the 4:1 fit is good.
-        // Leave plan_ok false: use the same fixed D4/D8 fallback and no
-        // speed-based first delay, for every configured pattern mode.
-        if (s_cur.refined.quality & DQ_SATURATED) {
+        // Saturated-shot planning policy:
+        //   - Always mark interval_rejected = true so Protocol 5 LINK_SHOT_F_UNCERTAIN
+        //     remains 1 (a clipped 4:1 flank estimate is never a certified interval).
+        //   - Default SHOT_CLIP_FALLBACK uses the fixed D4/D8 driver fallback.
+        //   - SHOT_CLIP_HYBRID uses a derated 4:1 plan only when speed_valid &&
+        //     clip_frac <= clip_max_pct; SHOT_CLIP_ESTIMATE whenever speed_valid.
+        //   - First-pulse speed-based delay stays conservative (delay_us = 0) on
+        //     all saturated shots regardless of clip_mode.
+        if (is_saturated) {
             s_cur.interval_rejected = true;
+            bool allow_clip_plan = false;
+            if (s_cur.refined.speed_valid && s_cfg.clip_mode == SHOT_CLIP_ESTIMATE) {
+                allow_clip_plan = true;
+            } else if (s_cur.refined.speed_valid && s_cfg.clip_mode == SHOT_CLIP_HYBRID &&
+                       s_cur.refined.adc_clip_frac_q8 > 0u) {
+                allow_clip_plan = ((uint32_t)s_cur.refined.adc_clip_frac_q8 * 100u <=
+                                   (uint32_t)s_cfg.clip_max_pct * 256u);
+            }
+            if (allow_clip_plan) {
+                const float v_plan = (float)((double)s_cur.refined.speed_mps *
+                                     (double)(100u - (uint32_t)s_cfg.clip_derate_pct) / 100.0);
+                if (isfinite(v_plan) && v_plan > 0.0f) {
+                    strobe_pattern_cfg_default(&pcfg, s_cfg.pattern_mode);
+                    pcfg.hand = s_cfg.hand;
+                    if (s_cfg.pattern_mode == STROBE_PAT_CUSTOM) {
+                        pcfg.custom = s_cfg.custom;
+                    }
+                    if (strobe_build_pattern(&pcfg, v_plan, &pres) == STROBE_PLAN_OK) {
+                        s_cur.profile        = pres.profile;
+                        s_cur.lut_bin        = (!pres.used_fallback && pres.lut_bin <= STROBE_LUT_BIN_MAX)
+                                             ? (uint8_t)pres.lut_bin : (uint8_t)STROBE_LUT_NO_BIN;
+                        s_cur.lut_flags      = pres.lut_flags;
+                        s_cur.used_fallback  = pres.used_fallback;
+                        // CUSTOM and UPSTREAM are explicit, speed-independent vectors.
+                        s_cur.clip_plan_used = !pres.used_fallback && pcfg.mode != STROBE_PAT_CUSTOM &&
+                                               pcfg.mode != STROBE_PAT_UPSTREAM;
+                        if (s_cur.clip_plan_used) s_cur.clip_plan_speed_mps = v_plan;
+                        plan_ok              = true;
+                    } else {
+                        s_cur.lut_flags = pres.lut_flags;
+                    }
+                }
+            }
         } else if (s_cur.refined.speed_valid) {
             // Single-stage planning (N1: ordering overlaps refine + pattern
             // planning with ADC_MODE_BURST's measured 200 us baseline startup,
             // while profile encoding runs at arm time; worst-case ARM CPU time
             // of refine/plan/encode is unmeasured pending Board 5 bench checks).
-            static strobe_pattern_cfg_t pcfg;
             strobe_pattern_cfg_default(&pcfg, s_cfg.pattern_mode);
             pcfg.hand = s_cfg.hand;
             if (s_cfg.pattern_mode == STROBE_PAT_CUSTOM) {
                 pcfg.custom = s_cfg.custom;
             }
-            static strobe_pattern_result_t pres;
             if (strobe_build_pattern(&pcfg, s_cur.refined.speed_mps, &pres) == STROBE_PLAN_OK) {
                 uint8_t interval_bad_flags = STROBE_LUT_F_OK;
                 if (!pres.used_fallback &&
@@ -846,7 +981,7 @@ static void step_analysing(void) {
         s_plan_t_fall_ref_us = s_cur.det_ev.t_last_fall_est_us;
         s_plan_has_deadline   = false;
         s_plan_target_fire_us = 0u;
-        if (s_cur.refined.speed_valid && !s_cur.used_fallback) {
+        if (!is_saturated && s_cur.refined.speed_valid && !s_cur.used_fallback) {
             strobe_first_delay_t fd0 = strobe_compute_first_delay(
                 s_cur.refined.speed_mps, STROBE_EXIT_CENTER_MM, s_cfg.x_ref_mm,
                 STROBE_LUT_READINESS_US, STROBE_LUT_DELAY_US,
@@ -1103,6 +1238,7 @@ void shot_step(void) {
             if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
             strobe_live_set_shot_armed(false);
             s_shot_live = false;
+            s_armed_hpf = HPF_TRACK;
             enter(SHOT_IDLE, 0u);
             break;
         }
@@ -1156,7 +1292,7 @@ void shot_step(void) {
                     .thr_low_delta  = s_cfg.thr_low_delta,
                 };
                 if (!detect_adc_init(&s_adc_fsm, &acfg, (uint16_t)mean_v) ||
-                    !detect_hpf_set(HPF_HOLD) ||
+                    !detect_hpf_set(s_armed_hpf) ||
                     !adc_armed_cursor_sync(&s_ch5_cursor)) {
                     disarm_armed_to_idle();
                     break;
@@ -1169,17 +1305,19 @@ void shot_step(void) {
     }
 
     case SHOT_ARMED: {
-        // V131-F5 + V132-F1 + V133-F1 + WP5 + Option B: Beam off, zero carrier
-        // duty/compare, HPF leaving HOLD, manually asserted camera trigger,
-        // strobe dry/live hold condition loss, or ARMED ADC ring exit
-        // immediately disarms and drops READY.
+        // V131-F5 + V132-F1 + V133-F1 + WP5 + Option B + Upgrade A: Beam off,
+        // zero carrier duty/compare, HPF leaving configured s_armed_hpf,
+        // manually asserted camera trigger, strobe dry/live hold condition loss,
+        // or ARMED ADC ring exit immediately disarms and drops READY.
         const bool strobe_ok = s_shot_live
                              ? (strobe_live_armed() && strobe_live_shot_hold_ok())
                              : (!strobe_live_armed() && strobe_dry_gate_ready());
+        const hpf_mode_t expected_hpf = (s_armed_hpf == HPF_HOLD) ? HPF_HOLD : HPF_TRACK;
+        const bool expected_sel = ((expected_hpf == HPF_HOLD) ? HPF_SEL_HOLD : HPF_SEL_TRACK) != 0;
         if (!power_rails_ready() || fault_current() != FAULT_NONE || !strobe_ok ||
             camera_busy() || camera_trigger_is_high() ||
-            !beam_optically_active() || detect_hpf_mode() != HPF_HOLD ||
-            gpio_get_out_level(PIN_HPF_TOGGLE) != HPF_SEL_HOLD ||
+            !beam_optically_active() || detect_hpf_mode() != expected_hpf ||
+            gpio_get_out_level(PIN_HPF_TOGGLE) != expected_sel ||
             adc_engine_mode() != ADC_MODE_ARMED || !adc_ring_running()) {
             disarm_armed_to_idle();
             break;
@@ -1269,6 +1407,7 @@ void shot_step(void) {
                 s_shot_live = false;
             }
             s_live_burst_started = false;
+            s_armed_hpf = HPF_TRACK;
             adc_engine_set_shot_owned(false);
             adc_engine_ensure_idle_nb();
             if (power_rails_ready()) detect_hpf_set(HPF_TRACK);

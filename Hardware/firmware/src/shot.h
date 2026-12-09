@@ -19,19 +19,24 @@
 //     PIO0 (strobe_gated_arm()). A camera timeout latches FAULT_CAM_TIMEOUT
 //     and proves the strobe gate stayed closed.
 //   - DETECTED shots (`shot arm`, `shot arm live`, `shot disarm|last|cfg`) arm
-//     the HPF (HPF_HOLD) and 4-ch ADC_MODE_ARMED ({5V_IN, TIA, DETECT, MIC} @
-//     125 ksps/ch, keeping +5V_IN fresh) and trigger directly from a pure-C11
-//     software Schmitt-trigger FSM on incremental ch5 DMA samples (Option B,
-//     retiring U15 / PIO2 SM0 from the detected-shot path while remaining
-//     mutually exclusive with bench `detect arm`). Plain `shot arm` stays
-//     strictly DRY ONLY (refused while live strobe mode is armed); explicit
-//     `shot arm live` enters monitored HPF_TRACK baseline settling
-//     (`SHOT_SETTLING`), then fires a two-phase live burst (first 30 ms
-//     watched on ADC0 in `ADC_MODE_BURST` with hardware-bounded IDLE handoff,
-//     optional unwatched tail up to 150 ms authorized only after Phase A
-//     passes `STROBE_VERDICT_OK` and schedule-matched load proof).
-//   - A saturated detected shot can report a nominal flank speed but always
-//     uses the fixed upstream driver fallback, never a speed-based deadline.
+//     the HPF (configurable via `shot cfg hpf track|hold`, default `HPF_TRACK`
+//     to eliminate ~15-17 s HOLD leakage drift disarms) and 4-ch ADC_MODE_ARMED
+//     ({5V_IN, TIA, DETECT, MIC} @ 125 ksps/ch, keeping +5V_IN fresh) and
+//     trigger directly from a pure-C11 software Schmitt-trigger FSM on
+//     incremental ch5 DMA samples (Option B, retiring U15 / PIO2 SM0 from the
+//     detected-shot path while remaining mutually exclusive with bench
+//     `detect arm`). Plain `shot arm` stays strictly DRY ONLY (refused while
+//     live strobe mode is armed); explicit `shot arm live` enters monitored
+//     HPF_TRACK baseline settling (`SHOT_SETTLING`), then fires a two-phase
+//     live burst (first 30 ms watched on ADC0 in `ADC_MODE_BURST` with
+//     hardware-bounded IDLE handoff, optional unwatched tail up to 150 ms
+//     authorized only after Phase A passes `STROBE_VERDICT_OK` and
+//     schedule-matched load proof).
+//   - A saturated detected shot defaults (`shot cfg clip fallback`) to the
+//     fixed upstream driver fallback with zero speed-based deadline. Optional
+//     `hybrid` / `estimate` modes may select a derated 4:1 profile while
+//     preserving `DQ_SATURATED`, zero certified bounds, `LINK_SHOT_F_UNCERTAIN`,
+//     and conservative `delay_us = 0`.
 //   - Every state that waits has a deadline (audit SHOT-01).
 //
 // ---------------------------------------------------------------------------
@@ -66,20 +71,54 @@
 #define SHOT_IRQ_PULSE_US         1000u
 #define SHOT_CAM_TIMEOUT_DEFAULT 20000u   // default camera strobe wait timeout (us)
 
+// Clipped-flank strobe planning policy (runtime-only; mutable only in SHOT_IDLE).
+typedef enum {
+    SHOT_CLIP_FALLBACK = 0, // always safe D4/D8 upstream driver fallback on DQ_SATURATED (default)
+    SHOT_CLIP_HYBRID,       // derated 4:1 plan when speed_valid && clip_frac <= clip_max_pct, else fallback
+    SHOT_CLIP_ESTIMATE,     // derated 4:1 plan whenever 4:1 fit passes quality gates (speed_valid)
+    SHOT_CLIP__COUNT
+} shot_clip_mode_t;
+
+#define SHOT_CLIP_MAX_PCT_DEFAULT     100u // 1.00x FWHM max clip fraction in hybrid mode
+#define SHOT_CLIP_MAX_PCT_LIMIT       200u // 0..200%
+#define SHOT_CLIP_DERATE_PCT_DEFAULT    8u // 8% downward speed derate on clipped plans
+#define SHOT_CLIP_DERATE_PCT_LIMIT     30u // 0..30%
+
+const char *shot_clip_mode_name(shot_clip_mode_t m);
+
 typedef struct {
     float                 x_ref_mm;       // calibrated reference x (mm past sheet center)
     uint32_t              quiet_us;       // detect_shot quiet window (us)
     uint32_t              min_transit_us; // detect_shot min active pulse duration (us)
     strobe_hand_t         hand;           // STROBE_HAND_RH or STROBE_HAND_LH
     strobe_pattern_mode_t pattern_mode;   // STROBE_PAT_LUT .. STROBE_PAT_CUSTOM
-    uint32_t              cam_timeout_us; // camera handshake wait timeout (us)
-    uint16_t              thr_high_delta; // runtime-only Schmitt rising delta above base (codes)
-    uint16_t              thr_low_delta;  // runtime-only Schmitt falling delta above base (codes)
+    uint32_t              cam_timeout_us; // runtime-only: camera handshake wait timeout (us)
+    uint16_t              thr_high_delta; // runtime-only: Schmitt rising delta above base (codes)
+    uint16_t              thr_low_delta;  // runtime-only: Schmitt falling delta above base (codes)
+    hpf_mode_t            armed_hpf_mode; // runtime-only: HPF mode while SHOT_ARMED (default HPF_TRACK)
+    shot_clip_mode_t      clip_mode;      // runtime-only: clipped-shot planning policy (default FALLBACK)
+    uint16_t              clip_max_pct;   // runtime-only: hybrid max clip fraction in % FWHM (0..200)
+    uint8_t               clip_derate_pct;// runtime-only: downward speed derate in % (0..30)
+    bool                  mic_diag;       // runtime-only: diagnostic mic onset scoring on ch7 (default true)
     strobe_profile_t      custom;         // explicit profile when pattern_mode == CUSTOM
 } shot_cfg_t;
 
+typedef struct {
+    uint32_t         cam_timeout_us;
+    uint16_t         thr_high_delta;
+    uint16_t         thr_low_delta;
+    hpf_mode_t       armed_hpf_mode;
+    shot_clip_mode_t clip_mode;
+    uint16_t         clip_max_pct;
+    uint8_t          clip_derate_pct;
+    bool             mic_diag;
+} shot_runtime_cfg_t;
+
 void shot_cfg_default(shot_cfg_t *out);
 const shot_cfg_t *shot_cfg(void);
+void shot_get_runtime_cfg(shot_runtime_cfg_t *out);
+void shot_set_runtime_cfg(const shot_runtime_cfg_t *rt);
+void shot_apply_runtime_cfg(shot_cfg_t *dst, const shot_runtime_cfg_t *rt);
 void shot_set_runtime_options(uint16_t high, uint16_t low, uint32_t timeout_us);
 void shot_set_cfg(const shot_cfg_t *cfg);
 
@@ -193,11 +232,19 @@ typedef struct {
     uint8_t               lut_bin;        // 0..100, or 0xFF if none/fallback
     uint8_t               lut_flags;      // STROBE_LUT_F_* (actual table/custom flags; never overloaded for interval uncertainty)
     bool                  used_fallback;  // D4 upstream driver fallback used
-    bool                  interval_rejected; // V141-N1: fallback: clipped peak or non-equivalent plans across the speed interval
+    bool                  interval_rejected; // V141-N1: clipped peak (uncertified) or non-equivalent unclipped speed interval
     bool                  late;           // true if target fire deadline was missed at PIO trigger-rise boundary
     uint32_t              first_delay_us; // actual delay programmed at PIO trigger-rise boundary (ref: physical fall midpoint)
     uint32_t              analysis_us;    // physical fall ref -> PIO trigger-rise launch elapsed (incl. delivery, refine, plan, strobe arm, cam setup)
     uint16_t              pulse_peak_ma[STROBE_PROFILE_MAX_PULSES]; // 0 in dry WP6
+
+    // Clipped-plan & diagnostic mic telemetry (CLI / log only; Protocol 5 layout unchanged)
+    shot_clip_mode_t      clip_mode;      // clip policy active when shot ran
+    uint16_t              clip_max_pct;
+    uint8_t               clip_derate_pct;
+    bool                  clip_plan_used; // true iff DQ_SATURATED shot used derated 4:1 plan (not fallback)
+    float                 clip_plan_speed_mps; // derated planning speed when clip_plan_used, else 0
+    detect_shot_mic_t     mic;            // diagnostic-only ch7 mic onset scoring
 } shot_result_t;
 
 // Start a test shot. Returns at once. false: refused and nothing was driven;

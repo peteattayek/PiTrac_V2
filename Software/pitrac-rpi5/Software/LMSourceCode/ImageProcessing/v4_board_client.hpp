@@ -86,6 +86,18 @@ struct BoardShotReport {
     // Beam velocity estimate (WP4 calibration diagnostic ONLY — never ground truth)
     std::optional<double> v_beam_mps;
 
+    // Optional Protocol 5 optical/planner diagnostics (never required; for logging/WP4 calibration)
+    std::optional<uint32_t> cmp_transit_us;
+    std::optional<uint32_t> adc_transit_ns;
+    std::optional<uint16_t> adc_peak;
+    std::optional<uint16_t> adc_baseline;
+    std::optional<uint8_t> adc_sat_samples;
+    std::optional<uint16_t> detect_quality;
+    std::optional<uint8_t> lut_bin;
+    bool used_fallback = false;
+    bool interval_uncertain = false;
+    bool late_trigger = false;
+
     // Monotonic arrival timestamp when daemon/LM observed report
     int64_t observed_monotonic_ns = 0;
     // Optional MCU millisecond timestamp from LINK_SHOT_REPORT (helps identify unchanged retained reports)

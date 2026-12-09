@@ -346,10 +346,12 @@ bool adc_armed_snapshot(size_t need, uint16_t *ch5, uint16_t *ch7,
     if (n < 600u) n = (cap >= 600u) ? 600u : cap;
     for (size_t i = 0u; i < n; i++) {
         ch5[i] = 100u;
-        if (ch7) ch7[i] = 100u;
+        if (ch7) ch7[i] = 2048u;
     }
     // 42.0 m/s pass: width = 125 samples @ 125 ksps = 1000 us, path = 42 mm.
     for (size_t k = 11u; k <= 135u && k < n; k++) ch5[k] = 2000u;
+    // Acoustic spike at k = 250 (~2000 us before ch7[0]) for `shot last` mic printout test.
+    if (ch7 && n > 250u) ch7[250] = 2048u + 412u;
     if (meta) {
         meta->valid_samples   = n;
         meta->decim           = 1u;
@@ -1232,6 +1234,156 @@ static bool option_b_shot_cfg_thresholds_and_guards(void) {
     return true;
 }
 
+// 1.68 Upgrades A/B/C: CLI parsing, validation, runtime-only persistence across
+// `cfg default -> cfg save`, armed refusal, and `shot` / `shot cfg` / `shot last` printouts.
+static bool v168_cli_hpf_clip_mic_cfg_and_last(void) {
+    boot_all();
+
+    // 1. Defaults printed in both `shot cfg` and `shot`:
+    CHECK(shot_cfg()->armed_hpf_mode == HPF_TRACK);
+    CHECK(shot_cfg()->clip_mode == SHOT_CLIP_FALLBACK);
+    CHECK(shot_cfg()->clip_max_pct == 100u && shot_cfg()->clip_derate_pct == 8u);
+    CHECK(shot_cfg()->mic_diag);
+    run_cli("shot cfg");
+    CHECK(strstr(g_out, "hpf=track") != NULL && strstr(g_out, "clip=fallback") != NULL &&
+          strstr(g_out, "clip_max=100%") != NULL && strstr(g_out, "clip_derate=8%") != NULL &&
+          strstr(g_out, "mic=log") != NULL);
+    run_cli("shot");
+    CHECK(strstr(g_out, "hpf=track") != NULL && strstr(g_out, "clip=fallback") != NULL &&
+          strstr(g_out, "clip_max=100%") != NULL && strstr(g_out, "clip_derate=8%") != NULL &&
+          strstr(g_out, "mic=log") != NULL);
+
+    // 2. Valid runtime mutations (all via parse_u32_in / strict token match):
+    run_cli("shot cfg hpf hold");
+    CHECK(strstr(g_out, "runtime-only") != NULL && shot_cfg()->armed_hpf_mode == HPF_HOLD);
+    run_cli("shot cfg clip hybrid");
+    CHECK(strstr(g_out, "runtime-only") != NULL && shot_cfg()->clip_mode == SHOT_CLIP_HYBRID);
+    run_cli("shot cfg clip estimate");
+    CHECK(strstr(g_out, "runtime-only") != NULL && shot_cfg()->clip_mode == SHOT_CLIP_ESTIMATE);
+    run_cli("shot cfg clip_max 0");
+    CHECK(strstr(g_out, "runtime-only") != NULL && shot_cfg()->clip_max_pct == 0u);
+    run_cli("shot cfg clip_max 200");
+    CHECK(strstr(g_out, "runtime-only") != NULL && shot_cfg()->clip_max_pct == 200u);
+    run_cli("shot cfg clip_max 135");
+    CHECK(strstr(g_out, "runtime-only") != NULL && shot_cfg()->clip_max_pct == 135u);
+    run_cli("shot cfg clip_derate 0");
+    CHECK(strstr(g_out, "runtime-only") != NULL && shot_cfg()->clip_derate_pct == 0u);
+    run_cli("shot cfg clip_derate 30");
+    CHECK(strstr(g_out, "runtime-only") != NULL && shot_cfg()->clip_derate_pct == 30u);
+    run_cli("shot cfg clip_derate 12");
+    CHECK(strstr(g_out, "runtime-only") != NULL && shot_cfg()->clip_derate_pct == 12u);
+    run_cli("shot cfg mic off");
+    CHECK(strstr(g_out, "runtime-only") != NULL && !shot_cfg()->mic_diag);
+
+    // 3. Invalid / out-of-range / trailing-garbage tokens MUST be rejected with state unchanged:
+    run_cli("shot cfg hpf bogus");
+    CHECK(strstr(g_out, "updated") == NULL && shot_cfg()->armed_hpf_mode == HPF_HOLD);
+    run_cli("shot cfg clip bogus");
+    CHECK(strstr(g_out, "updated") == NULL && shot_cfg()->clip_mode == SHOT_CLIP_ESTIMATE);
+    run_cli("shot cfg clip_max 201");
+    CHECK(strstr(g_out, "updated") == NULL && shot_cfg()->clip_max_pct == 135u);
+    run_cli("shot cfg clip_max -1");
+    CHECK(strstr(g_out, "updated") == NULL && shot_cfg()->clip_max_pct == 135u);
+    run_cli("shot cfg clip_max 100abc");
+    CHECK(strstr(g_out, "updated") == NULL && shot_cfg()->clip_max_pct == 135u);
+    run_cli("shot cfg clip_derate 31");
+    CHECK(strstr(g_out, "updated") == NULL && shot_cfg()->clip_derate_pct == 12u);
+    run_cli("shot cfg clip_derate 8xyz");
+    CHECK(strstr(g_out, "updated") == NULL && shot_cfg()->clip_derate_pct == 12u);
+    run_cli("shot cfg mic on");
+    CHECK(strstr(g_out, "updated") == NULL && !shot_cfg()->mic_diag);
+    run_cli("shot cfg mic log extra");
+    CHECK(strstr(g_out, "updated") == NULL && !shot_cfg()->mic_diag);
+
+    // 4. All 5 new runtime-only fields survive `cfg default -> cfg save` (never cleared
+    //    by cfg_apply_shot()) and never trigger premature apply of pending flash defaults!
+    run_cli("shot cfg hand lh");
+    run_cli("cfg default");
+    run_cli("shot cfg clip_derate 14");
+    CHECK(shot_cfg()->hand == STROBE_HAND_LH && shot_cfg()->clip_derate_pct == 14u);
+    run_cli("cfg save");
+    CHECK(strstr(g_out, "saved:") != NULL && shot_cfg()->hand == STROBE_HAND_RH);
+    CHECK(shot_cfg()->armed_hpf_mode == HPF_HOLD && shot_cfg()->clip_mode == SHOT_CLIP_ESTIMATE);
+    CHECK(shot_cfg()->clip_max_pct == 135u && shot_cfg()->clip_derate_pct == 14u && !shot_cfg()->mic_diag);
+
+    // 5. All 5 fields REFUSED while SHOT_ARMED:
+    run_cli("beam on");
+    run_cli("beam duty 5");
+    run_cli("shot arm");
+    CHECK(shot_state() == SHOT_ARMED && detect_hpf_mode() == HPF_HOLD);
+    run_cli("shot cfg hpf track");
+    CHECK(strstr(g_out, "REFUSED") != NULL && shot_cfg()->armed_hpf_mode == HPF_HOLD);
+    run_cli("shot cfg clip fallback");
+    CHECK(strstr(g_out, "REFUSED") != NULL && shot_cfg()->clip_mode == SHOT_CLIP_ESTIMATE);
+    run_cli("shot cfg clip_max 50");
+    CHECK(strstr(g_out, "REFUSED") != NULL && shot_cfg()->clip_max_pct == 135u);
+    run_cli("shot cfg clip_derate 5");
+    CHECK(strstr(g_out, "REFUSED") != NULL && shot_cfg()->clip_derate_pct == 14u);
+    run_cli("shot cfg mic log");
+    CHECK(strstr(g_out, "REFUSED") != NULL && !shot_cfg()->mic_diag);
+    run_cli("shot disarm");
+    CHECK(shot_state() == SHOT_IDLE);
+
+    // 6. `shot last` prints clip_q8, clip policy, and `mic    : base=...` (when mic=log) vs `mic    : n/a` (when mic=off)!
+    run_cli("shot cfg hpf track");
+    run_cli("shot cfg clip hybrid");
+    run_cli("shot cfg clip_max 95");
+    run_cli("shot cfg clip_derate 10");
+    run_cli("shot cfg mic log");
+    run_cli("shot arm");
+    CHECK(shot_state() == SHOT_ARMED && detect_hpf_mode() == HPF_TRACK);
+    memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
+    g_det_ev_next.seq = 1u;
+    g_det_ev_next.t_last_fall_min_us  = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us  = g_now_us - 80u;
+    g_det_ev_next.t_last_fall_est_us  = g_now_us - 85u;
+    g_det_ev_next.fall_uncertainty_us = 10u;
+    g_det_ev_next.t_ref_us            = g_now_us;
+    g_det_ev_next.age_us              = 80u;
+    g_det_ev_next.cmp_transit_us      = 980u;
+    g_det_ev_next.fragments           = 1u;
+    g_det_ev_pending = true;
+    shot_step();
+    CHECK(shot_state() == SHOT_CAM_WAIT);
+    g_pio_rx[1][0][0] = 0u; g_pio_rx_n[1][0] = 1u;
+    shot_step();
+    g_pio_pc[0][0] = 32u - strobe_burst_program.length;
+    g_pio_irq[0] |= 1u;
+    shot_step();
+    g_pio_rx[1][0][0] = CAM_WORD_END; g_pio_rx_n[1][0] = 1u;
+    for (int i = 0; i < 8 && shot_state() != SHOT_IDLE; i++) shot_step();
+    CHECK(shot_state() == SHOT_IDLE);
+    run_cli("shot last");
+    CHECK(strstr(g_out, "clip_q8=0 (0%)") != NULL);
+    CHECK(strstr(g_out, "clip=hybrid(max=95%,derate=10%)") != NULL);
+    CHECK(strstr(g_out, "mic    : base=2048 peak_dev=412 rms=") != NULL);
+    CHECK(strstr(g_out, "lead=") != NULL);
+
+    // Repeat with mic off -> `mic    : n/a`
+    run_cli("beam on");
+    run_cli("beam duty 5");
+    run_cli("shot cfg mic off");
+    run_cli("shot arm");
+    g_det_ev_next.seq = 2u;
+    g_det_ev_next.t_last_fall_min_us  = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us  = g_now_us - 80u;
+    g_det_ev_next.t_last_fall_est_us  = g_now_us - 85u;
+    g_det_ev_next.t_ref_us            = g_now_us;
+    g_det_ev_pending = true;
+    shot_step();
+    g_pio_rx[1][0][0] = 0u; g_pio_rx_n[1][0] = 1u;
+    shot_step();
+    g_pio_pc[0][0] = 32u - strobe_burst_program.length;
+    g_pio_irq[0] |= 1u;
+    shot_step();
+    g_pio_rx[1][0][0] = CAM_WORD_END; g_pio_rx_n[1][0] = 1u;
+    for (int i = 0; i < 8 && shot_state() != SHOT_IDLE; i++) shot_step();
+    CHECK(shot_state() == SHOT_IDLE);
+    run_cli("shot last");
+    CHECK(strstr(g_out, "mic    : n/a") != NULL);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -1244,6 +1396,7 @@ int main(int argc, char **argv) {
         TEST(w1_2_w1_6_w1_12_w1_13_cli_guards_and_cfg_default),
         TEST(f4_post_default_calibration_survives_cfg_save),
         TEST(option_b_shot_cfg_thresholds_and_guards),
+        TEST(v168_cli_hpf_clip_mic_cfg_and_last),
 #undef TEST
     };
     if (argc == 2) {

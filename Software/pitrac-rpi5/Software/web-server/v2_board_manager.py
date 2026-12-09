@@ -34,6 +34,7 @@ ALLOWED_DIAGNOSTICS: Dict[str, str] = {
     "stat": "stat",
     "pins": "pins",
     "shot": "shot",
+    "shot_last": "shot last",
     "strobe": "strobe",
     "strobe_live": "strobe live",
     "beam": "beam",

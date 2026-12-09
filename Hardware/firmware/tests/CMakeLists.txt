@@ -296,6 +296,8 @@ if(PITRAC_PIOASM)
             v133_f1_camera_trigger_and_dry_gate_ownership
             v133_f4_subtick_pipeline_tolerance_and_timeout_clip
             option_b_schmitt_dry_arm_drift_blocked_and_no_pio2
+            v168_upgrade_a_dry_armed_hpf_track_and_hold_integrity
+            v168_upgrade_c_dry_mic_diag_toggle_and_non_veto
         )
             add_test(NAME engine.${test} COMMAND engine_test ${test})
         endforeach()
@@ -332,6 +334,7 @@ if(PITRAC_PIOASM)
             w1_2_w1_6_w1_12_w1_13_cli_guards_and_cfg_default
             f4_post_default_calibration_survives_cfg_save
             option_b_shot_cfg_thresholds_and_guards
+            v168_cli_hpf_clip_mic_cfg_and_last
         )
             add_test(NAME cliopt.${test} COMMAND cli_optical_test ${test})
         endforeach()
@@ -545,6 +548,9 @@ if(PITRAC_PIOASM)
             option_b_live_clipped_ball_and_drift_and_blocked
             option_b_f1_seq24_gain_invariance_sequencer
             option_b_identical_clipped_peaks_fallback
+            v168_upgrade_a_live_hpf_track_hold_and_drift_fault
+            v168_upgrade_b_clip_fallback_hybrid_estimate_live_and_proto5
+            v168_upgrade_c_live_mic_scoring_and_proto5_invariance
         )
             add_test(NAME shotlive.${test} COMMAND shot_live_test ${test})
         endforeach()
@@ -974,6 +980,8 @@ foreach(test IN ITEMS
     option_b_schmitt_fsm_core_and_adversarial
     option_b_clipped_fwhm_recovery_and_adversarial
     option_b_board5_real_seq24_and_seq28_regression
+    v168_clip_frac_q8_and_zero_bounds
+    v168_mic_onset_scoring_and_bit15_safety
 )
     add_test(NAME dshot.${test} COMMAND detect_shot_test ${test})
 endforeach()

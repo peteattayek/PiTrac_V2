@@ -234,6 +234,7 @@ static bool                g_f7_pio_hook_active = false;
 static pio_sim_t          *g_f7_pio_sm = NULL;
 static uint32_t            g_f7_pad_rises = 0u;
 static uint16_t          (*g_armed_ch5_fn)(uint64_t t_us) = NULL;
+static uint16_t          (*g_armed_ch7_fn)(uint64_t t_us) = NULL;
 
 // Multi-slot hardware alarm_pool stand-in (supports start-snap + hard-stop alarms!)
 typedef int32_t alarm_id_t;
@@ -621,7 +622,7 @@ static void sim_advance_us(uint64_t dt_us) {
                     uint16_t val = (slot == 0u) ? g_v5_code :
                                    (slot == 1u) ? g_v156_f2_ch2_code :
                                    (slot == 2u) ? (g_armed_ch5_fn ? g_armed_ch5_fn(g_ring_sim_us) : g_idle_ch5_code)
-                                                : g_idle_mic_code;
+                                                : (g_armed_ch7_fn ? g_armed_ch7_fn(g_ring_sim_us) : g_idle_mic_code);
                     s_ring[idx] = val;
                     g_ring_w = (g_ring_w + 1u) & (ADC_RING_SAMPLES - 1u);
                 }
@@ -643,7 +644,7 @@ static void sim_advance_us(uint64_t dt_us) {
                 const uint16_t c1 = g_v5_code;
                 const uint16_t c2 = g_v156_f2_ch2_code;
                 const uint16_t c5 = g_armed_ch5_fn ? g_armed_ch5_fn(g_ring_sim_us) : g_idle_ch5_code;
-                const uint16_t c7 = g_idle_mic_code;
+                const uint16_t c7 = g_armed_ch7_fn ? g_armed_ch7_fn(g_ring_sim_us) : g_idle_mic_code;
                 if (g_v156_f2_phase_shifted) {
                     // RP2350 SDK contract: late conversion completing after
                     // AINSEL/RROBIN and before FIFO enable advances AINSEL to ch2!
@@ -1443,6 +1444,7 @@ static void reset_all(bool pi_present) {
     g_f7_pio_sm = NULL;
     g_f7_pad_rises = 0u;
     g_armed_ch5_fn = NULL;
+    g_armed_ch7_fn = NULL;
 
     s_ring_on = false;
     s_ring_dma_unsafe = false;
@@ -2337,13 +2339,14 @@ static bool wp5_f8_settling_phase_and_unwind(void) {
     }
     CHECK(shot_state() == SHOT_SETTLING);
 
-    // Advance through remaining 20 ms flat ch5 windows -> switches to HPF_HOLD + ARMED + READY!
+    // Advance through remaining 20 ms flat ch5 windows -> enters ARMED + READY in default HPF_TRACK!
     for (int i = 0; i < 20 && shot_state() == SHOT_SETTLING; i++) {
         sim_advance_us(5000u);
         pitrac_service();
     }
     CHECK(shot_state() == SHOT_ARMED && shot_armed_live());
-    CHECK(g_hpf_mode == HPF_HOLD && !detect_armed() && gpio_get_out_level(PIN_SYSTEM_READY));
+    CHECK(g_hpf_mode == HPF_TRACK && gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_TRACK != 0));
+    CHECK(!detect_armed() && gpio_get_out_level(PIN_SYSTEM_READY));
 
     // (b) Clean unwind on Pi drop mid-settle!
     CHECK(shot_arm(false) && shot_state() == SHOT_IDLE);
@@ -3312,7 +3315,7 @@ static bool wp5_v148_f7_monitored_baseline_settling(void) {
             pitrac_service();
         }
         CHECK(shot_state() == SHOT_ARMED && shot_armed_live());
-        CHECK(g_hpf_mode == HPF_HOLD && !detect_armed() && gpio_get_out_level(PIN_SYSTEM_READY));
+        CHECK(g_hpf_mode == HPF_TRACK && !detect_armed() && gpio_get_out_level(PIN_SYSTEM_READY));
     }
 
     // (b) Never-settling oscillating ch5 baseline: NEVER enters SHOT_ARMED and
@@ -8649,6 +8652,411 @@ static bool option_b_identical_clipped_peaks_fallback(void) {
     return true;
 }
 
+static uint64_t g_v168_sq_t0_us;
+static uint16_t synth_v168_clipped_square_ch5(uint64_t t_us) {
+    if (t_us >= g_v168_sq_t0_us && t_us < g_v168_sq_t0_us + 2000u) return 4095u;
+    return g_idle_ch5_code;
+}
+
+static uint64_t g_v168_mic_onset_us;
+static uint16_t synth_v168_mic_ch7(uint64_t t_us) {
+    if (t_us >= g_v168_mic_onset_us && t_us < g_v168_mic_onset_us + 400u) {
+        return (((t_us - g_v168_mic_onset_us) / 8u) & 1u) ? (2048u - 250u) : (2048u + 412u);
+    }
+    return 2048u;
+}
+
+// ===========================================================================
+// Upgrade A (1.68): Live armed HPF mode (`track` default vs `hold` option),
+// SHOT_SETTLING stays HPF_TRACK in both modes, armed integrity monitor checks
+// bound s_armed_hpf, and DSHOT_ADC_DRIFT_FAULT stays active in HPF_TRACK!
+// ===========================================================================
+static bool v168_upgrade_a_live_hpf_track_hold_and_drift_fault(void) {
+    // 1. Default HPF_TRACK: settles in TRACK, arms in TRACK, tamper to HOLD disarms cleanly.
+    reset_all(true);
+    CHECK(shot_cfg()->armed_hpf_mode == HPF_TRACK);
+    CHECK(arm_and_prove_live_gate(93u));
+    CHECK(arm_live_and_settle());
+    CHECK(shot_state() == SHOT_ARMED && shot_armed_live());
+    CHECK(g_hpf_mode == HPF_TRACK && gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_TRACK != 0));
+    gpio_put(PIN_HPF_TOGGLE, HPF_SEL_HOLD != 0);
+    pitrac_service();
+    CHECK(shot_state() == SHOT_IDLE && !shot_armed_live() && !beam_enabled());
+    CHECK(g_hpf_mode == HPF_TRACK && gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_TRACK != 0));
+    CHECK(!gpio_get_out_level(PIN_SYSTEM_READY));
+
+    // 2. Explicit HPF_HOLD: settles in TRACK, switches to HOLD on ARMED, tamper to TRACK disarms.
+    reset_all(true);
+    CHECK(arm_and_prove_live_gate(93u));
+    {
+        shot_cfg_t cfg;
+        shot_cfg_default(&cfg);
+        cfg.armed_hpf_mode = HPF_HOLD;
+        shot_set_cfg(&cfg);
+    }
+    CHECK(shot_arm_live() && shot_state() == SHOT_SETTLING);
+    CHECK(g_hpf_mode == HPF_TRACK && gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_TRACK != 0));
+    for (int i = 0; i < 40 && shot_state() == SHOT_SETTLING; i++) {
+        sim_advance_us(5000u);
+        pitrac_service();
+    }
+    CHECK(shot_state() == SHOT_ARMED && shot_armed_live());
+    CHECK(g_hpf_mode == HPF_HOLD && gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_HOLD != 0));
+    gpio_put(PIN_HPF_TOGGLE, HPF_SEL_TRACK != 0);
+    pitrac_service();
+    CHECK(shot_state() == SHOT_IDLE && !shot_armed_live() && !beam_enabled());
+    CHECK(g_hpf_mode == HPF_TRACK && gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_TRACK != 0));
+    CHECK(!gpio_get_out_level(PIN_SYSTEM_READY));
+
+    // 3. Sustained baseline drift fault remains active as a true fault detector in HPF_TRACK!
+    reset_all(true);
+    CHECK(arm_and_prove_live_gate(93u));
+    CHECK(arm_live_and_settle());
+    CHECK(shot_state() == SHOT_ARMED && g_hpf_mode == HPF_TRACK);
+    g_idle_ch5_code = 175u; // +75 >= 3/4 * 90 (+67) while < thr_high (280)
+    for (int i = 0; i < 400 && shot_state() == SHOT_ARMED; i++) {
+        sim_advance_us(200u);
+        pitrac_service();
+    }
+    CHECK(shot_state() == SHOT_IDLE && !shot_armed_live() && !beam_enabled());
+    return true;
+}
+
+// ===========================================================================
+// Upgrade B (1.68): Selectable / Hybrid Clipped-Flank Strobe Planning
+// (`fallback`, `hybrid`, `estimate`, `clip_max`, `clip_derate`) + strict
+// honesty & safety invariants (`DQ_SATURATED`, zero certified bounds,
+// `LINK_SHOT_F_UNCERTAIN = 1`, conservative `delay_us = 0`, live guards).
+// ===========================================================================
+static bool check_clipped_derated_plan(const shot_result_t *r, uint8_t expect_bin) {
+    CHECK(r && (r->refined.quality & DQ_SATURATED) && r->refined.adc_sat_samples >= 2u);
+    CHECK(r->refined.speed_valid && r->refined.speed_mps > 0.0f && r->refined.adc_clip_frac_q8 > 0u);
+    // NEVER fabricate certified bounds on a clipped peak!
+    CHECK(r->refined.adc_transit_lo_ns == 0u && r->refined.adc_transit_hi_ns == 0u);
+    CHECK(r->refined.speed_lo_mps == 0.0f && r->refined.speed_hi_mps == 0.0f);
+    // Clipped plan selected: NOT fallback, STILL marked uncertain, conservative delay_us == 0!
+    CHECK(!r->used_fallback && r->clip_plan_used && r->interval_rejected);
+    CHECK(r->lut_bin == expect_bin && r->first_delay_us == 0u && !r->late);
+    // Protocol 5 wire check: SPEED_VALID=1, FALLBACK=0, UNCERTAIN=1, bin == expect_bin!
+    uint8_t rsp[LINK_MAX_PAYLOAD];
+    const size_t n = link_proto_handle(LINK_SHOT_REPORT, NULL, 0u, rsp, sizeof rsp);
+    CHECK(n == LINK_SHOT_HEADER_BYTES + r->profile.count * LINK_SHOT_PULSE_BYTES);
+    CHECK((rsp[9] & LINK_SHOT_F_SPEED_VALID) != 0u);
+    CHECK((rsp[9] & LINK_SHOT_F_FALLBACK) == 0u);
+    CHECK((rsp[9] & LINK_SHOT_F_UNCERTAIN) != 0u);
+    CHECK((rsp[9] & LINK_SHOT_F_LATE) == 0u);
+    CHECK(rsp[36] == expect_bin && rsp[46] == r->profile.count);
+    const uint32_t delay_wire = le16(&rsp[42]) | ((uint32_t)le16(&rsp[44]) << 16);
+    CHECK(delay_wire == 0u);
+    return true;
+}
+
+static bool v168_upgrade_b_clip_fallback_hybrid_estimate_live_and_proto5(void) {
+    // 1. HYBRID (default clip_max=100%, clip_derate=8%) on Board 5 seq 24 @ 2x clip
+    //    (nominal ~10.13 m/s, clip_frac < 100%, derated ~9.32 m/s -> LUT bin 9!)
+    //    Fires LIVE end-to-end through full readback + schedule-matched load proof!
+    {
+        reset_all(true);
+        g_idle_ch5_code = 9u;
+        g_path_mm = 41.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg;
+        shot_cfg_default(&cfg);
+        cfg.clip_mode = SHOT_CLIP_HYBRID;
+        cfg.clip_max_pct = 100u;
+        cfg.clip_derate_pct = 8u;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+        sim_advance_serviced_us(12000u);
+        g_v167_f1_t0_us = g_now_us;
+        g_v167_f1_gain = 2.0;
+        g_armed_ch5_fn = synth_v167_f1_seq24_ch5;
+        for (int step = 0; step < 200 && shot_state() == SHOT_ARMED; step++) {
+            sim_advance_us(200u);
+            pitrac_service();
+        }
+        g_armed_ch5_fn = NULL;
+        CHECK(pump_ring_wait_to_cam_wait());
+        // Fire live using the actual planned bin 9 profile through strobe_live readback!
+        strobe_pattern_cfg_t pcfg;
+        strobe_pattern_cfg_default(&pcfg, STROBE_PAT_LUT);
+        strobe_pattern_result_t pres;
+        CHECK(strobe_build_pattern(&pcfg, 9.32f, &pres) == STROBE_PLAN_OK && pres.lut_bin == 9u);
+        uint64_t t_fire = 0u;
+        CHECK(trigger_cam_ready_and_open_gate(&pres.profile, WAVE_HEALTHY, &t_fire));
+        const uint32_t dur = strobe_profile_duration_us(&pres.profile);
+        sim_advance_us(dur + 20u);
+        g_irq[0][0] = true;
+        pitrac_service();
+        sim_advance_us(STROBE_LIVE_POST_US + 50u);
+        pitrac_service();
+        cam_rx_push(CAM_WORD_END);
+        for (int i = 0; i < 8 && shot_state() != SHOT_IDLE; i++) {
+            sim_advance_us(20u);
+            pitrac_service();
+        }
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live && r->strobe.live_fired);
+        CHECK(strobe_live_last()->meas.verdict == STROBE_VERDICT_OK);
+        CHECK(check_clipped_derated_plan(r, 9u));
+        CHECK((uint32_t)r->refined.adc_clip_frac_q8 * 100u <= 100u * 256u);
+    }
+
+    // 2. HYBRID (clip_max=100%) on Board 5 seq 24 @ 12x heavy clip (clip_frac > 100%):
+    //    MUST fall back to STROBE_UPSTREAM_DRIVER!
+    {
+        reset_all(true);
+        g_idle_ch5_code = 9u;
+        g_path_mm = 41.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg;
+        shot_cfg_default(&cfg);
+        cfg.clip_mode = SHOT_CLIP_HYBRID;
+        cfg.clip_max_pct = 100u;
+        cfg.clip_derate_pct = 8u;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+        sim_advance_serviced_us(12000u);
+        g_v167_f1_t0_us = g_now_us;
+        g_v167_f1_gain = 12.0;
+        CHECK(record_replay(synth_v167_f1_seq24_ch5));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(check_clipped_fallback(r));
+        CHECK(!r->clip_plan_used && (uint32_t)r->refined.adc_clip_frac_q8 * 100u > 100u * 256u);
+    }
+
+    // 3. HYBRID with clip_max=0%: ALWAYS falls back even on mild 1.5x clip!
+    {
+        reset_all(true);
+        g_idle_ch5_code = 9u;
+        g_path_mm = 41.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg;
+        shot_cfg_default(&cfg);
+        cfg.clip_mode = SHOT_CLIP_HYBRID;
+        cfg.clip_max_pct = 0u;
+        cfg.clip_derate_pct = 8u;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+        sim_advance_serviced_us(12000u);
+        g_v167_f1_t0_us = g_now_us;
+        g_v167_f1_gain = 1.5;
+        CHECK(record_replay(synth_v167_f1_seq24_ch5));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(check_clipped_fallback(r));
+        CHECK(!r->clip_plan_used && r->refined.adc_clip_frac_q8 > 0u);
+    }
+
+    // 4. ESTIMATE (clip_derate=8%) on heavy 12x seq 24 (clip_frac > 100%):
+    //    4:1 fit passes -> uses derated LUT bin (11.97 * 0.92 ~ 11.01 -> bin 11)!
+    {
+        reset_all(true);
+        g_idle_ch5_code = 9u;
+        g_path_mm = 41.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg;
+        shot_cfg_default(&cfg);
+        cfg.clip_mode = SHOT_CLIP_ESTIMATE;
+        cfg.clip_derate_pct = 8u;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+        sim_advance_serviced_us(12000u);
+        g_v167_f1_t0_us = g_now_us;
+        g_v167_f1_gain = 12.0;
+        CHECK(record_replay(synth_v167_f1_seq24_ch5));
+        const shot_result_t *r = shot_last_ref();
+        const uint8_t exp_bin = (uint8_t)floor((double)r->refined.speed_mps * 0.92);
+        CHECK(check_clipped_derated_plan(r, exp_bin));
+        CHECK((uint32_t)r->refined.adc_clip_frac_q8 * 100u > 100u * 256u);
+    }
+
+    // 5. ESTIMATE on clipped flat-top square (4:1 fit fails quality gates -> !speed_valid):
+    //    MUST STILL fall back safely to STROBE_UPSTREAM_DRIVER!
+    {
+        reset_all(true);
+        g_idle_ch5_code = 100u;
+        g_path_mm = 41.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg;
+        shot_cfg_default(&cfg);
+        cfg.clip_mode = SHOT_CLIP_ESTIMATE;
+        cfg.clip_derate_pct = 8u;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+        sim_advance_serviced_us(12000u);
+        g_v168_sq_t0_us = g_now_us;
+        CHECK(record_replay(synth_v168_clipped_square_ch5));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && (r->refined.quality & (DQ_SATURATED | DQ_NO_CROSSING)) == (DQ_SATURATED | DQ_NO_CROSSING));
+        CHECK(!r->refined.speed_valid && r->refined.adc_clip_frac_q8 == 0u);
+        CHECK(r->used_fallback && !r->clip_plan_used && r->interval_rejected);
+        CHECK(r->lut_bin == STROBE_LUT_NO_BIN && r->first_delay_us == 0u);
+    }
+
+    // 6. Derate shift & missing-bin fallback under ESTIMATE:
+    //    20.5 m/s clipped Gaussian: derate 0% -> bin 20; derate 20% (16.4 m/s) -> bin 16;
+    //    7.2 m/s clipped Gaussian with derate 10% (6.48 m/s -> missing bin 6) -> driver fallback!
+    {
+        const struct { float speed; uint8_t derate; uint8_t expect_bin; bool expect_fb; } cases[] = {
+            { 20.5f,  0u, 20u, false },
+            { 20.5f, 20u, 16u, false },
+            {  7.2f, 10u, STROBE_LUT_NO_BIN, true },
+        };
+        for (size_t ci = 0u; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+            reset_all(true);
+            g_idle_ch5_code = 100u;
+            g_path_mm = 40.0f;
+            CHECK(arm_and_prove_live_gate(93u));
+            shot_cfg_t cfg;
+            shot_cfg_default(&cfg);
+            cfg.clip_mode = SHOT_CLIP_ESTIMATE;
+            cfg.clip_derate_pct = cases[ci].derate;
+            shot_set_cfg(&cfg);
+            CHECK(arm_live_and_settle());
+            inject_ball_pass_ex(cases[ci].speed, 20000.0);
+            pitrac_service();
+            CHECK(pump_ring_wait_to_cam_wait());
+            cam_rx_push(CAM_WORD_TIMEOUT);
+            for (int step = 0; step < 8 && shot_state() != SHOT_IDLE; step++) {
+                sim_advance_us(20u);
+                pitrac_service();
+            }
+            const shot_result_t *r = shot_last_ref();
+            CHECK(r != NULL && r->end == SHOT_END_CAM_TIMEOUT);
+            if (cases[ci].expect_fb) {
+                CHECK(check_clipped_fallback(r));
+                CHECK(!r->clip_plan_used && (r->lut_flags & STROBE_LUT_F_MISSING) != 0u);
+            } else {
+                CHECK(check_clipped_derated_plan(r, cases[ci].expect_bin));
+            }
+        }
+    }
+
+    // Explicit fixed patterns ignore speed: retain that pattern and uncertainty,
+    // but do not claim a derated planning speed in the operator's shot report.
+    const strobe_pattern_mode_t fixed[] = { STROBE_PAT_UPSTREAM, STROBE_PAT_CUSTOM };
+    for (size_t i = 0u; i < sizeof fixed / sizeof fixed[0]; i++) {
+        reset_all(true);
+        g_idle_ch5_code = 9u;
+        g_path_mm = 41.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg;
+        shot_cfg_default(&cfg);
+        cfg.clip_mode = SHOT_CLIP_ESTIMATE;
+        cfg.pattern_mode = fixed[i];
+        CHECK(strobe_build_upstream(STROBE_UPSTREAM_PUTTER, STROBE_D8_PULSE0_US, &cfg.custom) == STROBE_BURST_OK);
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+        sim_advance_serviced_us(12000u);
+        g_v167_f1_t0_us = g_now_us;
+        g_v167_f1_gain = 2.0;
+        CHECK(record_replay(synth_v167_f1_seq24_ch5));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->refined.speed_valid && (r->refined.quality & DQ_SATURATED));
+        CHECK(r->interval_rejected && !r->used_fallback && r->first_delay_us == 0u);
+        CHECK(!r->clip_plan_used && r->clip_plan_speed_mps == 0.0f);
+    }
+
+    // 7. Unclipped seq 24 under HYBRID / ESTIMATE keeps 100% certified unclipped behavior!
+    {
+        reset_all(true);
+        g_idle_ch5_code = 9u;
+        g_path_mm = 41.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg;
+        shot_cfg_default(&cfg);
+        cfg.clip_mode = SHOT_CLIP_ESTIMATE;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+        sim_advance_serviced_us(12000u);
+        g_v167_f1_t0_us = g_now_us;
+        g_v167_f1_gain = 1.0;
+        CHECK(record_replay(synth_v167_f1_seq24_ch5));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && !(r->refined.quality & DQ_SATURATED) && r->refined.speed_valid);
+        CHECK(!r->used_fallback && !r->clip_plan_used && !r->interval_rejected);
+        CHECK(r->lut_bin == 9u && r->refined.adc_clip_frac_q8 == 0u);
+    }
+    return true;
+}
+
+// ===========================================================================
+// Upgrade C (1.68): End-to-end live mic onset scoring on existing s_snap_ch7
+// (`mic=log` vs `mic=off`) + Protocol 5 wire-layout invariance!
+// ===========================================================================
+static bool v168_upgrade_c_live_mic_scoring_and_proto5_invariance(void) {
+    // 1. Default mic_diag == true (log): scores acoustic onset leading optical fall.
+    {
+        reset_all(true);
+        g_idle_ch5_code = 9u;
+        g_idle_mic_code = 2048u;
+        g_path_mm = 41.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        CHECK(arm_live_and_settle());
+        sim_advance_serviced_us(12000u);
+        g_v167_f1_t0_us = g_now_us;
+        g_v167_f1_gain = 1.0;
+        // seq 24 falling thr_low crossing occurs near ~15,000 us after t0; place mic
+        // impact onset at t0 + 13,160 us (~1840 us lead before optical fall!).
+        g_v168_mic_onset_us = g_v167_f1_t0_us + 13160u;
+        g_armed_ch7_fn = synth_v168_mic_ch7;
+        CHECK(record_replay(synth_v167_f1_seq24_ch5));
+        g_armed_ch7_fn = NULL;
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r != NULL && r->refined.speed_valid && !r->used_fallback && r->lut_bin == 9u);
+        CHECK(r->mic.valid && r->mic.onset_valid && !r->mic.conv_err);
+        CHECK(r->mic.baseline == 2048u && r->mic.peak_dev == 412u && r->mic.rms_x16 > 0u);
+        const int32_t exp_lead_us = (int32_t)(r->det_ev.t_last_fall_est_us - g_v168_mic_onset_us);
+        CHECK(r->mic.samples > 1000u && exp_lead_us > 1700 && exp_lead_us < 2000);
+        CHECK(abs(r->mic.onset_lead_us - exp_lead_us) <= 16);
+        // Verify Protocol 5 wire length is strictly unchanged (47 + n_pulses * 8)!
+        uint8_t rsp[LINK_MAX_PAYLOAD];
+        const size_t n = link_proto_handle(LINK_SHOT_REPORT, NULL, 0u, rsp, sizeof rsp);
+        CHECK(n == LINK_SHOT_HEADER_BYTES + r->profile.count * LINK_SHOT_PULSE_BYTES);
+    }
+
+    // 2. mic_diag == false (off): skips mic scoring cleanly without affecting optical shot!
+    {
+        reset_all(true);
+        g_idle_ch5_code = 9u;
+        g_idle_mic_code = 2048u;
+        g_path_mm = 41.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg;
+        shot_cfg_default(&cfg);
+        cfg.mic_diag = false;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+        sim_advance_serviced_us(12000u);
+        g_v167_f1_t0_us = g_now_us;
+        g_v167_f1_gain = 1.0;
+        g_v168_mic_onset_us = g_v167_f1_t0_us + 11960u;
+        g_armed_ch7_fn = synth_v168_mic_ch7;
+        CHECK(record_replay(synth_v167_f1_seq24_ch5));
+        g_armed_ch7_fn = NULL;
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r != NULL && r->refined.speed_valid && !r->used_fallback && r->lut_bin == 9u);
+        CHECK(!r->mic.valid && !r->mic.onset_valid && r->mic.samples == 0u);
+    }
+    // Real DMA snapshot rejects MIC conversion errors. It cannot certify speed,
+    // but the optical event must still reach the camera with the existing fallback.
+    reset_all(true);
+    g_idle_ch5_code = 9u;
+    g_idle_mic_code = 0x8000u;
+    g_path_mm = 41.0f;
+    CHECK(arm_and_prove_live_gate(93u));
+    CHECK(arm_live_and_settle());
+    sim_advance_serviced_us(12000u);
+    g_v167_f1_t0_us = g_now_us;
+    g_v167_f1_gain = 1.0;
+    CHECK(record_replay(synth_v167_f1_seq24_ch5));
+    const shot_result_t *bad = shot_last_ref();
+    CHECK(bad && bad->snap_meta.conv_err && bad->snap_meta.valid_samples == 0u);
+    CHECK(bad->used_fallback && (bad->refined.quality & DQ_NO_ADC) && !bad->refined.speed_valid);
+    CHECK(!bad->mic.valid && !bad->mic.onset_valid && bad->mic.conv_err);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -8732,6 +9140,9 @@ int main(int argc, char **argv) {
         TEST(option_b_live_clipped_ball_and_drift_and_blocked),
         TEST(option_b_f1_seq24_gain_invariance_sequencer),
         TEST(option_b_identical_clipped_peaks_fallback),
+        TEST(v168_upgrade_a_live_hpf_track_hold_and_drift_fault),
+        TEST(v168_upgrade_b_clip_fallback_hybrid_estimate_live_and_proto5),
+        TEST(v168_upgrade_c_live_mic_scoring_and_proto5_invariance),
 #undef TEST
     };
     if (argc == 2) {

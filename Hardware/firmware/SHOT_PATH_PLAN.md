@@ -1,12 +1,39 @@
 # The detected-shot path: plan
 
-Written 2026-11-20. **Option B (`1.67` r2, 2026-12-08, branch `feature/pitrac-rpi5-integration`,
-uncommitted under `Hardware/firmware/` off `02cca05` — PASSED INDEPENDENT FINAL
+Written 2026-11-20. **Bench-validated Upgrades A/B/C (`1.68` r2, 2026-12-08, branch
+`feature/pitrac-rpi5-integration`, uncommitted under `Hardware/firmware/` off
+committed `1.67` r2 `d1cf98f` — doc & review-bundle-only closure of r1 `F1` + `N2`,
+binaries byte-identical to r1 — PASSED INDEPENDENT FINAL REVIEW `VERDICT: PASS`,
+0 blocking, 1 carried non-blocking comment note `N1` in `src/shot.h:126`,
+[r2 PASS report](captures/review_2026-12-08_v1.68/INDEPENDENT_REVIEW_v1.68_r2.md);
+r1 [FAIL report](captures/review_2026-12-08_v1.68/INDEPENDENT_REVIEW_v1.68.md)
+preserved untouched; offline Prototype-Ready / Bench-Bring-Up gate cleared,
+ready for Board 5 OTA, NOT YET FLASHED, zero hardware acceptance on `1.68`;
+[review brief](captures/review_2026-12-08_v1.68/REVIEW_BRIEF_v1.68.md),
+[acceptance contract](captures/review_2026-12-08_v1.68/ACCEPTANCE.md)):**
+builds on reviewed `1.67` r2 with three runtime-only upgrades (zero flash schema
+or Protocol 5 changes): (A) `shot cfg hpf track|hold` defaulting to `HPF_TRACK`
+while armed (eliminating ~15–17 s `HPF_HOLD` leakage drift disarms while keeping
+`HPF_TRACK` `SHOT_SETTLING`, bound armed HPF integrity checks, and
+`DSHOT_ADC_DRIFT_FAULT`); (B) `adc_clip_frac_q8` (`sat_span / fwhm` in Q8, zero
+certified bounds on clipped peaks) plus `shot cfg clip fallback|hybrid|estimate`
+(default `fallback`), `clip_max` (`0..200%`, default `100%`), and `clip_derate`
+(`0..30%`, default `8%`) keeping `DQ_SATURATED`, `LINK_SHOT_F_UNCERTAIN = 1`,
+conservative `first_delay_us = 0`, and unchanged live-strobe/safety guards; and
+(C) `shot cfg mic off|log` (default `log`) diagnostic-only O(N)/O(1)-stack (`72 B`
+frame, verified work bound `<= 64 + 2*N` reads for `N <= 3,840`) integer mic onset
+scoring (`detect_shot_refine_mic()`) on reused `s_snap_ch7[4096]` printed in
+`shot last` with zero optical veto (fast-shot processing `cmp_transit_us <= 1,500 us`
+starts while the 200 µs `ADC_MODE_BURST` baseline fills; slow-shot scoring precedes
+`ADC_MODE_BURST`; target RP2354B WCET and timing slack remain unmeasured).
+**Option B (`1.67` r2, 2026-12-08, branch `feature/pitrac-rpi5-integration`,
+committed `d1cf98f` off `02cca05` — PASSED INDEPENDENT FINAL
 REVIEW `VERDICT: PASS`, 0 blocking, 2 non-blocking doc/comment notes `R2-N1`–`R2-N2`,
 [r2 PASS report](captures/review_2026-12-08_v1.67/INDEPENDENT_REVIEW_v1.67_r2.md); r1
 [FAIL report](captures/review_2026-12-08_v1.67/INDEPENDENT_REVIEW_v1.67.md)
-preserved untouched; offline Prototype-Ready / Bench-Bring-Up gate cleared, NOT
-yet flashed, zero hardware acceptance yet;
+preserved untouched; LIVE ON BOARD 5 in Partition B `0x100000` bought via Pi OTA
+`1.66 -> 1.67`, `1.66` r3 intact in Partition A fallback, Step 1 `WP0.3` PASS
+`10/10` real balls / `3 min 14 s` quiet soak `0` false triggers;
 [review brief](captures/review_2026-12-08_v1.67/REVIEW_BRIEF_v1.67.md),
 [acceptance contract](captures/review_2026-12-08_v1.67/ACCEPTANCE.md)):**
 retires `U15` (LM393) / `PIO2 SM0` from the detected-shot path (`shot arm` /

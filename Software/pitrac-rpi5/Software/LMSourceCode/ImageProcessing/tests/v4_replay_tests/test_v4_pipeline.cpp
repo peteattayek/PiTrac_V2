@@ -1780,6 +1780,31 @@ void TestWave3ShotJoinerBaselineModeDeadlineDupsAndIdleRetry() {
               "Missing shot register cannot establish an empty pre-arm baseline");
         CHECK(ParseShotReportResponseJson(R"({"ok":true,"data":{"seq":0,"end_name":"NONE"}})", parsed, perr) && !parsed,
               "An explicit empty register is a valid baseline");
+
+        // Protocol 5 optional optical/planner telemetry fields parse cleanly (including null lut_bin).
+        const std::string p5_json =
+            R"({"ok":true,"data":{"seq":6,"t_ms":10312068,"mcu_session":59607795,"host_generation":1,"live":false,"test":false,"end_name":"FIRED","t_cam_ns":1942000,"speed_valid":false,"speed_mps":0.0,"cmp_transit_us":8365,"adc_transit_ns":3767456,"adc_peak":4035,"adc_baseline":60,"adc_sat_samples":255,"quality":1,"lut_bin":null,"used_fallback":true,"interval_uncertain":true,"late":false,"observed_monotonic_ns":999000,"pulses":[{"t_rise_us":0,"width_us":40,"peak_ma":0}]}})";
+        CHECK(ParseShotReportResponseJson(p5_json, parsed, perr) && parsed.has_value(),
+              "Protocol 5 shot report with optical telemetry must parse: " + perr);
+        CHECK(parsed->cmp_transit_us.has_value() && *parsed->cmp_transit_us == 8365u, "cmp_transit_us mismatch");
+        CHECK(parsed->adc_transit_ns.has_value() && *parsed->adc_transit_ns == 3767456u, "adc_transit_ns mismatch");
+        CHECK(parsed->adc_peak.has_value() && *parsed->adc_peak == 4035u, "adc_peak mismatch");
+        CHECK(parsed->adc_baseline.has_value() && *parsed->adc_baseline == 60u, "adc_baseline mismatch");
+        CHECK(parsed->adc_sat_samples.has_value() && *parsed->adc_sat_samples == 255u, "adc_sat_samples mismatch");
+        CHECK(parsed->detect_quality.has_value() && *parsed->detect_quality == 0x0001u, "detect_quality mismatch");
+        CHECK(!parsed->lut_bin.has_value(), "null lut_bin must remain std::nullopt");
+        CHECK(parsed->used_fallback && parsed->interval_uncertain && !parsed->late_trigger,
+              "Protocol 5 boolean flags mismatch");
+
+        const std::string p5_lut_json =
+            R"({"ok":true,"data":{"seq":7,"t_ms":10320000,"mcu_session":59607795,"host_generation":2,"live":true,"test":false,"end_name":"FIRED","t_cam_ns":1850000,"speed_valid":true,"speed_mps":44.25,"adc_transit_ns":1120000,"quality":0,"lut_bin":18,"used_fallback":false,"interval_uncertain":false,"late":true,"pulses":[]}})";
+        CHECK(ParseShotReportResponseJson(p5_lut_json, parsed, perr) && parsed.has_value(),
+              "Protocol 5 live shot report with numeric lut_bin must parse: " + perr);
+        CHECK(parsed->v_beam_mps.has_value() && std::abs(*parsed->v_beam_mps - 44.25) < 1e-6, "v_beam_mps mismatch");
+        CHECK(parsed->lut_bin.has_value() && *parsed->lut_bin == 18u, "numeric lut_bin mismatch");
+        CHECK(!parsed->used_fallback && !parsed->interval_uncertain && parsed->late_trigger,
+              "Protocol 5 live boolean flags mismatch");
+
         BoardStatusSnapshot good_st{};
         CHECK(ParseBoardStatusResponseJson(status_json, good_st), "Valid status JSON must parse");
         CHECK(good_st.ticket_session.has_value() && *good_st.ticket_session == 424242u,

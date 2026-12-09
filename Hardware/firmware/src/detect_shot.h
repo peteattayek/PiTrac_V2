@@ -33,8 +33,8 @@
 //     2. detect_shot_refine() -- ADC5 FWHM (or a clipped-flank estimate) on an
 //        IMMUTABLE snapshot copied out of the ARMED ring before switching to
 //        BURST (ARCHITECTURE.md A9 & D2(A)), so speed refinement overlaps the
-//        200 us ADC0 baseline fill. A clipped estimate is never a planning
-//        speed; the shot uses the fixed fallback regardless of the fit.
+//        200 us ADC0 baseline fill. A clipped estimate is never a certified interval;
+//        the default shot policy uses the fixed fallback regardless of the fit.
 
 #ifndef PITRAC_DETECT_SHOT_H
 #define PITRAC_DETECT_SHOT_H
@@ -387,12 +387,42 @@ typedef struct {
     uint16_t adc_peak;         // peak above baseline (codes)
     uint16_t adc_baseline;     // pre-bump baseline (codes)
     uint16_t adc_sat_samples;  // samples >= DETECT_SAT_CODE
+    uint16_t adc_clip_frac_q8; // saturated span / FWHM in Q8 (256 = 1.00x FWHM; 0 if unclipped/failed)
     int16_t  adc_asym_q8;      // (midpoint - peak) / span, Q8
-    float    speed_mps;        // nominal speed when speed_valid, else 0; diagnostic only if saturated
+    float    speed_mps;        // nominal speed when speed_valid, else 0; uncertified estimate if saturated
     float    speed_lo_mps;     // lower planning bound; both speed bounds zero if unavailable/clipped
     float    speed_hi_mps;     // upper planning bound from the observed unclipped crossings
-    bool     speed_valid;      // finite nominal speed available; does NOT authorize a clipped plan
+    bool     speed_valid;      // finite nominal speed available; does NOT certify a clipped interval
 } detect_shot_refined_t;
+
+// Diagnostic-only mic onset scoring on existing newest-first ch7[] snapshot.
+// Never vetoes optical triggers and never changes Protocol 5 wire layout.
+#define DETECT_MIC_PREFIX_MAX_SAMPLES   64u  // max oldest quiet-prefix samples (0.512 ms @ 125 ksps)
+#define DETECT_MIC_PREFIX_MIN_SAMPLES   16u  // min prefix samples when mic_len >= 16
+#define DETECT_MIC_QUIET_P2P_MAX        64u  // max prefix p2p to trust prefix baseline & noise floor
+#define DETECT_MIC_ONSET_THRESH_MIN     32u  // minimum |ch7 - baseline| onset threshold (codes)
+
+typedef struct {
+    bool     valid;            // true for coherent snapshots with >= 1 scored, non-error sample
+    bool     onset_valid;      // true for first excursion preceded by an observed below-threshold sample
+    bool     conv_err;         // true when snap->conv_err or any raw ch7 sample had bit 15 set
+    uint16_t baseline;         // robust DC baseline (codes, 0..4095)
+    uint16_t peak_dev;         // max |ch7[k] - baseline| across valid samples (codes, 0..4095)
+    uint16_t rms_x16;          // RMS deviation * 16 (Q4 fixed-point via exact integer isqrt, 0..65520)
+    uint16_t onset_thresh;     // threshold used for onset crossing (codes)
+    uint16_t samples;          // valid (non-bit-15) ch7 samples scored
+    int32_t  onset_lead_us;    // onset time BEFORE ref edge (positive = mic leads fall;
+                               // negative = onset after fall up to ch7[0]); 0 when !onset_valid
+} detect_shot_mic_t;
+
+// Deterministic O(N), O(1)-stack diagnostic mic scorer on newest-first ch7[].
+// Skips raw samples with bit 15 (0x8000) set and flags out->conv_err cleanly.
+// Lapped / oversized (> DETECT_SHOT_SNAP_MAX_SAMPLES) snapshots are invalid.
+// `ref_age_us` = time(ch7[0]) - time(optical fall); it can be negative
+// (pass 0 to measure onset lead directly relative to snapshot newest sample).
+bool detect_shot_refine_mic(const detect_shot_snap_t *snap,
+                            int64_t ref_age_us,
+                            detect_shot_mic_t *out);
 
 // Compute how many raw ARMED-rate (125 ksps in 4-ch Option B) samples per
 // channel are needed to hold the bump plus its pre-bump baseline for a pass of
@@ -400,7 +430,7 @@ typedef struct {
 size_t detect_shot_needed_samples(uint32_t cmp_transit_us, uint16_t fragments,
                                   uint64_t age_us, uint32_t raw_rate_hz);
 
-// Refine the measured FWHM (or diagnostic-only 4:1 clipped estimate) at a point age_us.
+// Refine the measured FWHM (or uncertified 4:1 clipped estimate) at a point age_us.
 // Always preserves DQ_CHATTER when fragments > 1, even on DQ_NO_ADC (V130-N2).
 uint16_t detect_shot_refine(const detect_shot_snap_t *snap,
                             uint32_t cmp_transit_us,

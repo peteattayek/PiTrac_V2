@@ -1043,6 +1043,7 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
     size_t   win_peak_k      = k_lo;
     size_t   win_seg_hi      = k_lo;
     uint16_t win_sat         = 0u;
+    uint16_t win_sat_span    = 0u;
     double   win_sat_mid_d   = 0.0;
     double   win_rise_d      = 0.0;
     double   win_fall_d      = 0.0;
@@ -1410,6 +1411,7 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
             win_peak_k    = (sat_lo + sat_hi) / 2u;
             win_seg_hi    = seg_hi;
             win_sat       = seg_sat;
+            win_sat_span  = (uint16_t)(sat_hi - sat_lo + 1u);
             win_sat_mid_d = sat_mid_d;
             win_rise_d    = r1_d;
             win_fall_d    = f1_d;
@@ -1606,6 +1608,7 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
         win_peak_k = pk_k;
         win_seg_hi = seg_hi;
         win_sat    = seg_sat;
+        win_sat_span = 0u;
         win_rise_d = r50;
         win_fall_d = f50;
         win_p50    = p50;  win_q50  = q50;
@@ -1655,6 +1658,18 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
     const double mid     = (win_rise_d + win_fall_d) * 0.5;
     const double mid_ref = win_clipped ? win_sat_mid_d : (double)win_peak_k;
     out->adc_asym_q8     = (int16_t)(((mid - mid_ref) / span_samples) * 256.0);
+    if (win_clipped && win_sat_span > 0u) {
+        const double clip_q8_d = ((double)win_sat_span / span_samples) * 256.0;
+        if (!isfinite(clip_q8_d) || clip_q8_d <= 0.0) {
+            out->adc_clip_frac_q8 = 0u;
+        } else if (clip_q8_d >= (double)UINT16_MAX) {
+            out->adc_clip_frac_q8 = UINT16_MAX;
+        } else {
+            uint32_t rounded = (uint32_t)(clip_q8_d + 0.5);
+            if (rounded == 0u) rounded = 1u;
+            out->adc_clip_frac_q8 = (uint16_t)rounded;
+        }
+    }
     out->quality = q;
     const uint16_t disqualifying =
         (uint16_t)(DQ_NO_CROSSING | DQ_WINDOW_CLIP | DQ_RING_LAPPED | DQ_NO_ADC);
@@ -1783,4 +1798,149 @@ uint16_t detect_shot_refine_event(const detect_shot_snap_t *snap,
 
     return refine_interval(snap, ev->cmp_transit_us, ev->fragments,
                            age_min_us, age_max_us, path_mm, out);
+}
+
+static uint32_t isqrt_u64(uint64_t n) {
+    uint64_t bit = 1ull << 62;
+    while (bit > n) bit >>= 2;
+    uint64_t res = 0u;
+    while (bit != 0u) {
+        if (n >= res + bit) {
+            n -= res + bit;
+            res = (res >> 1) + bit;
+        } else {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    return (uint32_t)res;
+}
+
+bool detect_shot_refine_mic(const detect_shot_snap_t *snap,
+                            int64_t ref_age_us,
+                            detect_shot_mic_t *out) {
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    out->conv_err = snap && snap->conv_err;
+    if (!snap || !snap->ch7 || snap->mic_len == 0u || snap->mic_len > DETECT_SHOT_SNAP_MAX_SAMPLES ||
+        snap->rate_hz == 0u || snap->hw_err || snap->lapped) {
+        return false;
+    }
+
+    const size_t n = snap->mic_len;
+    bool conv_err  = snap->conv_err;
+
+    // Inspect the oldest prefix first (newest-first array -> highest indices).
+    // If the prefix is genuinely quiet (<= DETECT_MIC_QUIET_P2P_MAX codes p2p),
+    // its mean is the exact quiet DC bias and we only need ONE full pass!
+    // Otherwise (impact audio already active at the oldest end), fall back to
+    // the AC-centered whole-window mean in a second pass.
+    size_t prefix_n = (n <= DETECT_MIC_PREFIX_MIN_SAMPLES) ? n : (n / 8u);
+    if (n >= DETECT_MIC_PREFIX_MIN_SAMPLES && prefix_n < DETECT_MIC_PREFIX_MIN_SAMPLES) {
+        prefix_n = DETECT_MIC_PREFIX_MIN_SAMPLES;
+    }
+    if (prefix_n > DETECT_MIC_PREFIX_MAX_SAMPLES) {
+        prefix_n = DETECT_MIC_PREFIX_MAX_SAMPLES;
+    }
+    const size_t pre_start = n - prefix_n;
+
+    uint32_t pre_sum = 0u;
+    size_t   pre_n   = 0u;
+    uint16_t pre_min = 0x0FFFu;
+    uint16_t pre_max = 0u;
+    for (size_t k = n; k-- > pre_start; ) {
+        const uint16_t raw = snap->ch7[k];
+        if (raw & 0x8000u) {
+            conv_err = true;
+            continue;
+        }
+        const uint16_t v = raw & 0x0FFFu;
+        pre_sum += (uint32_t)v;
+        pre_n++;
+        if (v < pre_min) pre_min = v;
+        if (v > pre_max) pre_max = v;
+    }
+
+    uint16_t baseline     = 0u;
+    uint16_t onset_thresh = DETECT_MIC_ONSET_THRESH_MIN;
+    if (pre_n >= 8u && pre_max >= pre_min &&
+        (uint16_t)(pre_max - pre_min) <= DETECT_MIC_QUIET_P2P_MAX) {
+        baseline = (uint16_t)((pre_sum + (uint32_t)(pre_n / 2u)) / (uint32_t)pre_n);
+        const uint32_t adapt_thr = (uint32_t)(pre_max - pre_min) * 2u;
+        onset_thresh = (adapt_thr > DETECT_MIC_ONSET_THRESH_MIN)
+                     ? (uint16_t)adapt_thr : (uint16_t)DETECT_MIC_ONSET_THRESH_MIN;
+    } else {
+        uint64_t win_sum = 0u;
+        size_t   win_n   = 0u;
+        for (size_t k = 0u; k < n; k++) {
+            const uint16_t raw = snap->ch7[k];
+            if (raw & 0x8000u) {
+                conv_err = true;
+                continue;
+            }
+            win_sum += (uint64_t)(raw & 0x0FFFu);
+            win_n++;
+        }
+        if (win_n == 0u) {
+            out->conv_err = conv_err;
+            return false;
+        }
+        baseline = (uint16_t)((win_sum + (uint64_t)(win_n / 2u)) / (uint64_t)win_n);
+    }
+
+    // Chronological oldest-to-newest scan (k = n - 1 down to 0) for peak_dev,
+    // exact integer sum-of-squares, and first onset crossing >= onset_thresh.
+    uint16_t peak_dev    = 0u;
+    uint64_t sum_sq      = 0u;
+    size_t   valid_n     = 0u;
+    bool     saw_excursion = false;
+    size_t   onset_k     = n;
+    for (size_t k = n; k-- > 0u; ) {
+        const uint16_t raw = snap->ch7[k];
+        if (raw & 0x8000u) {
+            conv_err = true;
+            continue;
+        }
+        const uint16_t v   = raw & 0x0FFFu;
+        const uint16_t dev = (v >= baseline) ? (uint16_t)(v - baseline)
+                                             : (uint16_t)(baseline - v);
+        if (dev > peak_dev) peak_dev = dev;
+        sum_sq += (uint32_t)dev * (uint32_t)dev;
+        valid_n++;
+        if (!saw_excursion && dev >= onset_thresh) {
+            saw_excursion = true;
+            // Already active at the first valid word: the onset may predate
+            // this capture. A later oscillation is not evidence of its start.
+            if (valid_n > 1u) onset_k = k;
+        }
+    }
+
+    if (valid_n == 0u) {
+        out->conv_err = conv_err;
+        return false;
+    }
+
+    // round(16*sqrt(S/n)) = (floor(sqrt(floor(1024*S/n))) + 1)/2.
+    // Do not round the mean square first: that loses half-Q4-step decisions.
+    // 1024 * 4096 * 4095^2 < 2^47. Only one division, outside the sample loop.
+    const uint64_t ms_x1024 = (1024ull * sum_sq) / valid_n;
+    const uint32_t rms_q4 = (isqrt_u64(ms_x1024) + 1u) / 2u;
+
+    out->valid        = true;
+    out->conv_err     = conv_err;
+    out->baseline     = baseline;
+    out->peak_dev     = peak_dev;
+    out->rms_x16      = (uint16_t)rms_q4;
+    out->onset_thresh = onset_thresh;
+    out->samples      = (valid_n > UINT16_MAX) ? UINT16_MAX : (uint16_t)valid_n;
+
+    if (onset_k < n) {
+        const uint64_t rate = snap->rate_hz;
+        const int64_t dt = (int64_t)(((uint64_t)onset_k * 1000000u + rate / 2u) / rate);
+        // dt <= 4095e6 us even at 1 Hz. Compare before signed subtraction.
+        out->onset_lead_us = ref_age_us < dt - INT32_MAX ? INT32_MAX :
+                             ref_age_us > dt - INT32_MIN ? INT32_MIN : (int32_t)(dt - ref_age_us);
+        out->onset_valid   = true;
+    }
+    return true;
 }

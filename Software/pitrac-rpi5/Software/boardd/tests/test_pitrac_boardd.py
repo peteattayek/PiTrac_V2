@@ -659,15 +659,17 @@ class TestPitracBoarddM1(unittest.TestCase):
             st_idle = core5.handle_request(self.cam, {"op": "get_status"})
             self.assertFalse(st_idle["data"]["shot_armed"])
 
-            # Optional enable_beam_for_dry turns beam on before `shot arm` and beam off on disarm
+            # Optional enable_beam_for_dry sets 25 % operating duty, turns beam on before
+            # `shot arm`, and turns beam off on disarm
             board5.executed_commands.clear()
-            board5.cli_overrides["beam on"] = "beam ON at 104166 Hz, 2.00 % duty\n"
+            board5.cli_overrides["beam duty 25"] = "duty <- 25.00 %  (level 360 of 1440, on the pin)\n"
+            board5.cli_overrides["beam on"] = "beam ON at 104166 Hz, 25.00 % duty\n"
             board5.cli_overrides["beam off"] = "beam off\n"
             arm_b = core5.handle_request(
                 self.cam, {"op": "arm_shot", "params": {"strobe_live": False, "enable_beam_for_dry": True}}
             )
             self.assertTrue(arm_b["ok"])
-            self.assertEqual(board5.executed_commands[:2], ["beam on", "shot arm"])
+            self.assertEqual(board5.executed_commands[:3], ["beam duty 25", "beam on", "shot arm"])
             dis_b = core5.handle_request(self.cam, {"op": "disarm_shot"})
             self.assertTrue(dis_b["ok"])
             self.assertEqual(board5.executed_commands[-2:], ["shot disarm", "beam off"])
@@ -2597,6 +2599,97 @@ class TestPitracBoarddM1(unittest.TestCase):
                     with self.assertRaises(OtaError) as blocked:
                         reopen().preflight(link, path, sha)
                     self.assertEqual(blocked.exception.code, "APPLY_UNCERTAIN")
+
+    def test_beam_operating_duty_set_for_dry_and_before_live_arm(self) -> None:
+        """Dry arm sets beam duty <= 25 % + settles before shot arm; live cal sets beam duty before live lock."""
+        with tempfile.TemporaryDirectory() as td:
+            board = FakeBoardPort(proto=5, version=(1 << 16) | 67)
+            for bad in (0, 26, -5, True):
+                with self.assertRaises(ValueError):
+                    BoardDaemonCore(
+                        link_factory=lambda: pl.Link(board, timeout=0.05, tries=2),
+                        state_dir=pathlib.Path(td) / f"bad_{bad}",
+                        beam_duty_pct=bad,  # type: ignore[arg-type]
+                    )
+
+            sleeps: list[float] = []
+            core = BoardDaemonCore(
+                link_factory=lambda: pl.Link(board, timeout=0.05, tries=2),
+                state_dir=pathlib.Path(td) / "ok",
+                stop_lm_fn=self._stop_lm,
+                dry_beam_settle_s=0.75,
+                sleep_fn=lambda s: sleeps.append(s),
+            )
+            self.assertTrue(core.handle_request(self.cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
+            shot_lease = core.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
+            self.assertTrue(shot_lease["ok"])
+            board.executed_commands.clear()
+            arm_r = core.handle_request(
+                self.cam, {"op": "arm_shot", "params": {"strobe_live": False, "enable_beam_for_dry": True}}
+            )
+            self.assertTrue(arm_r["ok"], arm_r)
+            self.assertEqual(board.executed_commands, ["beam duty 25", "beam on", "shot arm"])
+            self.assertEqual(sleeps, [0.75])
+            self.assertTrue(core.handle_request(self.cam, {"op": "disarm_shot"})["ok"])
+            self.assertTrue(
+                core.handle_request(self.cam, {"op": "release_lease", "params": {"lease_id": shot_lease["data"]["lease_id"]}})["ok"]
+            )
+
+            # Supervised live arm sets beam duty 25 BEFORE `strobe live on confirm` locks out `beam` CLI.
+            self.assertTrue(core.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})["ok"])
+            board.executed_commands.clear()
+            live_r = core.handle_request(
+                self.web, {"op": "run_supervised_cli", "params": {"command": "strobe live on confirm"}}
+            )
+            self.assertTrue(live_r["ok"], live_r)
+            self.assertEqual(board.executed_commands, ["beam duty 25", "strobe live on confirm"])
+
+    def test_system_ready_pin_detects_silent_mcu_disarm_while_honoring_live_settling(self) -> None:
+        """BCM27 SYSTEM_READY LOW reports shot_armed=False on dry disarm or post-settle live drop."""
+        with tempfile.TemporaryDirectory() as td:
+            now = [10_000]
+            pin = [True]
+            board = FakeBoardPort(proto=5, version=(1 << 16) | 67)
+            core = BoardDaemonCore(
+                link_factory=lambda: pl.Link(board, timeout=0.05, tries=2),
+                state_dir=pathlib.Path(td),
+                clock_ms=lambda: now[0],
+                stop_lm_fn=self._stop_lm,
+                dry_beam_settle_s=0.0,
+                read_system_ready_fn=lambda: pin[0],
+            )
+            self.assertTrue(core.handle_request(self.cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
+            self.assertTrue(core.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["ok"])
+            self.assertTrue(
+                core.handle_request(self.cam, {"op": "arm_shot", "params": {"strobe_live": False, "enable_beam_for_dry": True}})["ok"]
+            )
+            self.assertTrue(core.handle_request(self.cam, {"op": "get_status"})["data"]["shot_armed"])
+            # Silent MCU disarm (e.g. 1.67 DSHOT_ADC_DRIFT_FAULT) drops BCM27 -> shot_armed becomes False!
+            pin[0] = False
+            self.assertFalse(core.handle_request(self.cam, {"op": "get_status"})["data"]["shot_armed"])
+            # Lease obligation stays tracked so explicit disarm still cleans up MCU + owned beam.
+            self.assertTrue(core.leases.shot_armed)
+            self.assertTrue(core.handle_request(self.cam, {"op": "disarm_shot"})["ok"])
+            self.assertEqual(board.executed_commands[-2:], ["shot disarm", "beam off"])
+
+            # Live mode: BCM27 starts LOW during SHOT_SETTLING (<= 5.5 s), then goes HIGH, then drops.
+            board.cli_overrides["strobe live"] = (
+                "live : *** ARMED *** for 2 s\n"
+                "staircase: proven to level 437\n"
+                "cap : level 462\n"
+                "may fire : yes\n"
+            )
+            self.assertTrue(core.handle_request(self.cam, {"op": "verify_live_readiness"})["data"]["attested"])
+            pin[0] = False
+            self.assertTrue(core.handle_request(self.cam, {"op": "arm_shot", "params": {"strobe_live": True}})["ok"])
+            now[0] += 1000
+            self.assertTrue(core.handle_request(self.cam, {"op": "get_status"})["data"]["shot_armed"])
+            pin[0] = True
+            now[0] += 500
+            self.assertTrue(core.handle_request(self.cam, {"op": "get_status"})["data"]["shot_armed"])
+            pin[0] = False
+            now[0] += 100
+            self.assertFalse(core.handle_request(self.cam, {"op": "get_status"})["data"]["shot_armed"])
 
 
 if __name__ == "__main__":

@@ -11,6 +11,8 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <iomanip>
+#include <sstream>
 
 namespace golf_sim::v4 {
 
@@ -21,6 +23,48 @@ constexpr size_t kMaxPendingPublishes = 32;
 int64_t DefaultSessionClockMs() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+std::string FormatReportTelemetry(const BoardShotReport& r) {
+    std::ostringstream oss;
+    oss << std::fixed;
+    oss << " t_cam_us=" << std::setprecision(1) << r.t_cam_combined_us
+        << " pulses=" << r.scheduled_pulses.size();
+    if (r.cmp_transit_us.has_value()) {
+        oss << " cmp_us=" << *r.cmp_transit_us;
+    }
+    if (r.adc_transit_ns.has_value()) {
+        oss << " adc_us=" << std::setprecision(1) << (static_cast<double>(*r.adc_transit_ns) / 1000.0);
+    }
+    if (r.adc_peak.has_value()) {
+        oss << " peak=" << *r.adc_peak;
+    }
+    if (r.adc_baseline.has_value()) {
+        oss << " base=" << *r.adc_baseline;
+    }
+    if (r.adc_sat_samples.has_value()) {
+        oss << " sat=" << static_cast<unsigned>(*r.adc_sat_samples);
+    }
+    if (r.detect_quality.has_value()) {
+        oss << " q=0x" << std::hex << std::setfill('0') << std::setw(4) << *r.detect_quality
+            << std::dec << std::setfill(' ');
+    }
+    if (r.v_beam_mps.has_value()) {
+        oss << " v_beam=" << std::setprecision(2) << *r.v_beam_mps << "m/s";
+    } else {
+        oss << " v_beam=invalid";
+    }
+    if (r.lut_bin.has_value()) {
+        oss << " bin=" << static_cast<unsigned>(*r.lut_bin);
+    } else {
+        oss << " bin=none";
+    }
+    oss << " fb=" << (r.used_fallback ? 1 : 0)
+        << " unc=" << (r.interval_uncertain ? 1 : 0);
+    if (r.late_trigger) {
+        oss << " late=1";
+    }
+    return oss.str();
 }
 
 }  // namespace
@@ -555,11 +599,15 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
             }
         }
 
+        std::string report_diag;
+        if (bundle.report.has_value()) {
+            report_diag = FormatReportTelemetry(*bundle.report);
+        }
         Log("info", "Board v4 joined shot " + shot.event_key +
             " admissible=" + std::to_string(shot.admissible) +
             " publish_eligible=" + std::to_string(shot.publish_eligible) +
             " matched_3d=" + std::to_string(shot.matched_stereo_points) +
-            " reason=" + shot.reason);
+            " reason=" + shot.reason + report_diag);
         rep.processed_shot = std::move(shot);
         rep.detail = "shot_joined_clean";
 

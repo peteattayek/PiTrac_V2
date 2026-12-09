@@ -53,6 +53,10 @@ DEFAULT_SOCKET_PATH = "/run/pitrac-boardd/board.sock"
 DEFAULT_STATE_DIR = "/var/lib/pitrac-boardd"
 DEFAULT_STALE_MS = 2500
 DEFAULT_LIVE_ATTESTATION_TTL_MS = 30_000
+DEFAULT_BEAM_OPERATING_DUTY_PCT = 25
+DEFAULT_DRY_BEAM_SETTLE_S = 1.25
+LIVE_SETTLE_GRACE_MS = 5500
+BCM_SYSTEM_READY_PIN = 27  # J8.13 <- RP2354B GPIO2 (PIN_SYSTEM_READY)
 DEFAULT_CAMERA_LOCK_PATH = "/run/pitrac-camera/camera.lock"
 MAX_IPC_LINE_BYTES = 65536
 DEFAULT_IPC_READ_TIMEOUT_SEC = 10.0
@@ -72,6 +76,7 @@ ALLOWED_DIAGNOSTIC_COMMANDS: Dict[str, str] = {
     "stat": "stat",
     "pins": "pins",
     "shot": "shot",
+    "shot_last": "shot last",
     "strobe": "strobe",
     "strobe_live": "strobe live",
     "beam": "beam",
@@ -93,7 +98,7 @@ def _is_readonly_cli_command(command: str) -> bool:
         return False
     if len(tokens) == 1 and tokens[0] in _READ_ONLY_SINGLE_CMDS:
         return True
-    if tokens == ["strobe", "live"]:
+    if tokens == ["strobe", "live"] or tokens == ["shot", "last"]:
         return True
     if len(tokens) >= 2 and tokens[:2] == ["strobe", "prof"]:
         return True
@@ -260,6 +265,38 @@ def get_socket_peer_identity(
     raise PermissionError("Kernel SO_PEERCRED unavailable on this socket")
 
 
+class _SystemReadyGpioReader:
+    """Read-only BCM27 (J8.13, RP2354B PIN_SYSTEM_READY) reader via libgpiod v2."""
+
+    def __init__(self, chip_path: str = "/dev/gpiochip0", line: int = BCM_SYSTEM_READY_PIN) -> None:
+        self._chip_path = chip_path
+        self._line = line
+        self._lock = threading.Lock()
+        self._req: Any = None
+        self._gpiod: Any = None
+
+    def read(self) -> Optional[bool]:
+        with self._lock:
+            try:
+                if self._req is None:
+                    import gpiod  # type: ignore[import-not-found]
+                    self._gpiod = gpiod
+                    self._req = gpiod.request_lines(
+                        self._chip_path,
+                        consumer="pitrac-boardd-ready",
+                        config={self._line: gpiod.LineSettings(direction=gpiod.line.Direction.INPUT)},
+                    )
+                return bool(self._req.get_value(self._line) == self._gpiod.line.Value.ACTIVE)
+            except Exception:
+                if self._req is not None:
+                    try:
+                        self._req.release()
+                    except Exception:
+                        pass
+                    self._req = None
+                return None
+
+
 class BoardDaemonCore:
     """Transport-agnostic core of pitrac-boardd with one serialized UART lock."""
 
@@ -274,7 +311,13 @@ class BoardDaemonCore:
         allowed_ota_dirs: Optional[Sequence[pathlib.Path | str]] = None,
         stop_lm_fn: Optional[Callable[[], bool]] = None,
         poweroff_fn: Optional[Callable[[], str]] = None,
+        beam_duty_pct: int = DEFAULT_BEAM_OPERATING_DUTY_PCT,
+        dry_beam_settle_s: float = DEFAULT_DRY_BEAM_SETTLE_S,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        read_system_ready_fn: Optional[Callable[[], Optional[bool]]] = None,
     ) -> None:
+        if not isinstance(beam_duty_pct, int) or isinstance(beam_duty_pct, bool) or not (1 <= beam_duty_pct <= 25):
+            raise ValueError("beam_duty_pct must be an integer within 1..25 (CR-12 operating limit)")
         self._link_factory = link_factory
         self._state_dir = pathlib.Path(state_dir)
         self._state_dir.mkdir(parents=True, exist_ok=True)
@@ -284,6 +327,12 @@ class BoardDaemonCore:
         self._stop_lm_fn = stop_lm_fn
         self._camera_handover_pending = False
         self._poweroff_fn = poweroff_fn
+        self._beam_duty_pct = beam_duty_pct
+        self._dry_beam_settle_s = max(0.0, float(dry_beam_settle_s))
+        self._sleep_fn = sleep_fn
+        self._read_system_ready_fn = read_system_ready_fn
+        self._armed_at_ms: int = 0
+        self._armed_seen_ready_high: bool = False
 
         self._uart_lock = threading.RLock()
         self._link: Optional[pitrac_link.Link] = None
@@ -523,6 +572,7 @@ class BoardDaemonCore:
             if 0 <= fault_code < len(pitrac_link.FAULTS)
             else "UNKNOWN"
         )
+        effective_shot_armed = self._effective_shot_armed_locked(now_ms)
         return {
             "reachable": board_reachable,
             "observed_monotonic_ms": self._last_status_ms if self._last_status else 0,
@@ -534,12 +584,35 @@ class BoardDaemonCore:
             "power_state": power_name,
             "fault": fault_name,
             "fault_code": fault_code,
-            "shot_armed": bool(self.leases.shot_armed),
+            "shot_armed": effective_shot_armed,
             "armed_live": bool(self.leases.armed_live),
             "raw_status": self._last_status,
             "capabilities": self._capabilities.to_dict(),
             "gates": gates,
         }
+
+    def _effective_shot_armed_locked(self, now_ms: int) -> bool:
+        """Cross-check cached shot_armed against live hardware BCM27 (PIN_SYSTEM_READY).
+
+        Leaves self.leases.shot_armed untouched so disarm/beam-off teardown obligations
+        always run, while letting ShotJoiner detect silent MCU disarms (e.g. 1.67's
+        DSHOT_ADC_DRIFT_FAULT) or missed-IRQ shots immediately and recover cleanly.
+        """
+        if not self.leases.shot_armed:
+            return False
+        if self._read_system_ready_fn is None:
+            return True
+        ready = self._read_system_ready_fn()
+        if ready is None:
+            return True
+        if ready:
+            self._armed_seen_ready_high = True
+            return True
+        if not self.leases.armed_live:
+            return False
+        if self._armed_seen_ready_high:
+            return False
+        return (now_ms - self._armed_at_ms) <= LIVE_SETTLE_GRACE_MS
 
     def _disarm_and_verify_mcu_locked(self, *, force_cli_disarm: bool = False) -> bool:
         """Always issue explicit `shot disarm` on Protocol 5+ and verify MCU reports idle/fault-free."""
@@ -908,6 +981,24 @@ class BoardDaemonCore:
                         live_uncertain=live, enabling_beam=enable_beam_for_dry,
                     )
                     if enable_beam_for_dry:
+                        # Board 5 boots at 2 % beam duty by design (beam.c); explicitly set
+                        # operating duty (<= 25 %) before lighting the beam and allow HPF_TRACK
+                        # to settle briefly before 1.67's dry `shot arm` latches base_code/HPF_HOLD.
+                        try:
+                            duty_res = self._run_ticketed_cli_locked(
+                                f"beam duty {self._beam_duty_pct}",
+                                intent="arm_shot_dry_beam_duty",
+                            )
+                        except Exception:
+                            self.leases.flag_reconcile_required("Dry beam duty acknowledgment lost")
+                            raise
+                        duty_out = duty_res["output"]
+                        if not _cli_result_ok_clean(duty_res):
+                            self.leases.flag_reconcile_required("Dry beam duty state not verified")
+                            raise LeaseError(
+                                "BOARD_REFUSED",
+                                duty_out.strip() or f"MCU refused 'beam duty {self._beam_duty_pct}' (outcome={duty_res['outcome']})",
+                            )
                         self._dry_beam_owned = True  # Obligation exists before first command byte.
                         try:
                             beam_res = self._run_ticketed_cli_locked("beam on", intent="arm_shot_dry_beam_on")
@@ -921,6 +1012,8 @@ class BoardDaemonCore:
                                 "BOARD_REFUSED",
                                 beam_out.strip() or f"MCU refused 'beam on' (outcome={beam_res['outcome']})",
                             )
+                        if self._dry_beam_settle_s > 0.0:
+                            self._sleep_fn(self._dry_beam_settle_s)
                     arm_cmd = "shot arm live" if live else "shot arm"
                     arm_intent = "arm_shot_live" if live else "arm_shot_dry"
                     try:
@@ -963,6 +1056,8 @@ class BoardDaemonCore:
                     self.leases.shot_armed = True
                     self.leases.armed_live = live
                     self.leases.armed_generation += 1
+                    self._armed_at_ms = self._clock_ms()
+                    self._armed_seen_ready_high = False
                     return {
                         "ok": True,
                         "data": {
@@ -1105,6 +1200,18 @@ class BoardDaemonCore:
                             "Supervised live strobe arm attempted; live OFF not yet verified",
                             live_uncertain=True,
                         )
+                        # Firmware blocks `beam` commands once `strobe live` is armed (cli.c)
+                        # and boots at 2 % duty (beam.c). Set operating duty (beam stays OFF)
+                        # right before entering live mode so later `shot arm live` runs at 25 %.
+                        duty_res = self._run_ticketed_cli_locked(
+                            f"beam duty {self._beam_duty_pct}",
+                            intent="supervised_pre_live_beam_duty",
+                        )
+                        if not _cli_result_ok_clean(duty_res):
+                            raise LeaseError(
+                                "BOARD_REFUSED",
+                                duty_res["output"].strip() or f"MCU refused 'beam duty {self._beam_duty_pct}' before live arm",
+                            )
                     if not _is_readonly_cli_command(cmd):
                         self._invalidate_live_attestation_locked()
                     res = self._run_ticketed_cli_locked(cmd, intent=intent)
@@ -1422,6 +1529,7 @@ def main() -> int:
         allowed_ota_dirs=allowed_ota_dirs,
         stop_lm_fn=_stop_lm_and_verify_camera_release,
         poweroff_fn=pitrac_link.request_poweroff,
+        read_system_ready_fn=_SystemReadyGpioReader().read,
     )
     try:
         core.connect_and_reconcile()

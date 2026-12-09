@@ -496,6 +496,39 @@ bool ParseShotReportResponseJson(
     if (GetBoolVal(data->Find("speed_valid"), false)) {
         rep.v_beam_mps = GetDoubleVal(data->Find("speed_mps"), 0.0);
     }
+
+    int64_t opt_val = 0;
+    if (TryGetInt64Val(data->Find("cmp_transit_us"), opt_val) && opt_val >= 0 &&
+        opt_val <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        rep.cmp_transit_us = static_cast<uint32_t>(opt_val);
+    }
+    if (TryGetInt64Val(data->Find("adc_transit_ns"), opt_val) && opt_val >= 0 &&
+        opt_val <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        rep.adc_transit_ns = static_cast<uint32_t>(opt_val);
+    }
+    if (TryGetInt64Val(data->Find("adc_peak"), opt_val) && opt_val >= 0 &&
+        opt_val <= static_cast<int64_t>(std::numeric_limits<uint16_t>::max())) {
+        rep.adc_peak = static_cast<uint16_t>(opt_val);
+    }
+    if (TryGetInt64Val(data->Find("adc_baseline"), opt_val) && opt_val >= 0 &&
+        opt_val <= static_cast<int64_t>(std::numeric_limits<uint16_t>::max())) {
+        rep.adc_baseline = static_cast<uint16_t>(opt_val);
+    }
+    if (TryGetInt64Val(data->Find("adc_sat_samples"), opt_val) && opt_val >= 0 &&
+        opt_val <= static_cast<int64_t>(std::numeric_limits<uint8_t>::max())) {
+        rep.adc_sat_samples = static_cast<uint8_t>(opt_val);
+    }
+    if (TryGetInt64Val(data->Find("quality"), opt_val) && opt_val >= 0 &&
+        opt_val <= static_cast<int64_t>(std::numeric_limits<uint16_t>::max())) {
+        rep.detect_quality = static_cast<uint16_t>(opt_val);
+    }
+    if (TryGetInt64Val(data->Find("lut_bin"), opt_val) && opt_val >= 0 && opt_val < 255) {
+        rep.lut_bin = static_cast<uint8_t>(opt_val);
+    }
+    rep.used_fallback = GetBoolVal(data->Find("used_fallback"), false);
+    rep.interval_uncertain = GetBoolVal(data->Find("interval_uncertain"), false);
+    rep.late_trigger = GetBoolVal(data->Find("late"), false);
+
     rep.observed_monotonic_ns = GetInt64Val(data->Find("observed_monotonic_ns"), 0);
     ParsePulsesArray(data->Find("pulses"), live_mode, rep.scheduled_pulses);
 

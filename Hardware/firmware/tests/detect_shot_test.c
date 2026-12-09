@@ -2539,6 +2539,211 @@ static bool option_b_board5_real_seq24_and_seq28_regression(void) {
     return true;
 }
 
+static bool v168_clip_frac_q8_and_zero_bounds(void) {
+    // 1. Unclipped Gaussian: adc_clip_frac_q8 == 0, valid outward-rounded interval.
+    uint16_t ch5[2048];
+    const uint32_t rate = 125000u;
+    const double fwhm_s = 125.0; // 1000 us FWHM -> 42.0 m/s at path 42 mm
+    const double sigma  = fwhm_s / sqrt(8.0 * log(2.0));
+    const double center = 400.0;
+    {
+        for (size_t k = 0u; k < 2048u; k++) {
+            const double d = ((double)k - center) / sigma;
+            ch5[k] = (uint16_t)llround(100.0 + 2500.0 * exp(-0.5 * d * d));
+        }
+        detect_shot_snap_t snap = {
+            .ch5 = ch5, .ch7 = NULL, .len = 2048u, .mic_len = 0u,
+            .rate_hz = rate, .decim = 1u, .t_snap_us = 100000u
+        };
+        detect_shot_refined_t r;
+        const uint16_t q = detect_shot_refine(&snap, 1000u, 1u, (uint64_t)((center - 0.5 * fwhm_s) * 8.0), 42.0f, &r);
+        CHECK(q == DQ_OK && r.speed_valid && r.adc_clip_frac_q8 == 0u);
+        CHECK(r.adc_transit_lo_ns > 0u && r.adc_transit_hi_ns >= r.adc_transit_lo_ns);
+        CHECK(r.speed_lo_mps > 0.0f && r.speed_hi_mps >= r.speed_lo_mps);
+    }
+
+    // 2. Clipped Gaussians at increasing overdrive (1.5x..8x rail):
+    //    adc_clip_frac_q8 grows monotonically and matches sqrt(log2(overdrive)) * 256;
+    //    all four certified interval endpoints MUST stay strictly zero!
+    static const double overdrives[] = { 1.5, 2.0, 3.0, 4.0, 8.0 };
+    uint16_t prev_q8 = 0u;
+    for (size_t oi = 0u; oi < sizeof(overdrives) / sizeof(overdrives[0]); oi++) {
+        const double amp = overdrives[oi] * (double)(DETECT_SAT_CODE - 100u);
+        size_t sat_lo = 2048u, sat_hi = 0u;
+        for (size_t k = 0u; k < 2048u; k++) {
+            const double d = ((double)k - center) / sigma;
+            const double v = 100.0 + amp * exp(-0.5 * d * d);
+            ch5[k] = (uint16_t)llround(fmin(4095.0, v));
+            if (ch5[k] >= DETECT_SAT_CODE) {
+                if (k < sat_lo) sat_lo = k;
+                if (k > sat_hi) sat_hi = k;
+            }
+        }
+        const double f1_est = center - sigma * sqrt(2.0 * log(amp / 800.0));
+        const double cmp_est = 2.0 * sigma * sqrt(2.0 * log(amp / 100.0)) * 8.0;
+        detect_shot_snap_t snap = {
+            .ch5 = ch5, .ch7 = NULL, .len = 2048u, .mic_len = 0u,
+            .rate_hz = rate, .decim = 1u, .t_snap_us = 100000u
+        };
+        detect_shot_refined_t r;
+        const uint16_t q = detect_shot_refine(&snap, (uint32_t)cmp_est, 1u, (uint64_t)(f1_est * 8.0), 42.0f, &r);
+        CHECK((q & DQ_SATURATED) != 0u && (q & DQ_NO_CROSSING) == 0u && r.speed_valid);
+        CHECK(no_planning_interval(&r));
+        const double exp_q8 = ((double)(sat_hi - sat_lo + 1u) / fwhm_s) * 256.0;
+        CHECK(r.adc_clip_frac_q8 > prev_q8);
+        CHECK(fabs((double)r.adc_clip_frac_q8 - exp_q8) <= 6.0);
+        prev_q8 = r.adc_clip_frac_q8;
+
+        // With path_mm == 0: nominal width & clip_frac_q8 still exported, speed_valid false, bounds zero.
+        detect_shot_refined_t r0;
+        const uint16_t q0 = detect_shot_refine(&snap, (uint32_t)cmp_est, 1u, (uint64_t)(f1_est * 8.0), 0.0f, &r0);
+        CHECK((q0 & DQ_SATURATED) != 0u && !r0.speed_valid && r0.adc_clip_frac_q8 == r.adc_clip_frac_q8);
+        CHECK(no_planning_interval(&r0));
+    }
+
+    // 3. Clipped square wave (fails 4:1 quality gate): DQ_NO_CROSSING, !speed_valid, adc_clip_frac_q8 == 0!
+    for (size_t k = 0u; k < 2048u; k++) ch5[k] = (k >= 340u && k <= 460u) ? 4095u : 100u;
+    {
+        detect_shot_snap_t snap = {
+            .ch5 = ch5, .ch7 = NULL, .len = 2048u, .mic_len = 0u,
+            .rate_hz = rate, .decim = 1u, .t_snap_us = 100000u
+        };
+        detect_shot_refined_t r;
+        const uint16_t q = detect_shot_refine(&snap, 960u, 1u, 340u * 8u, 42.0f, &r);
+        CHECK((q & (DQ_SATURATED | DQ_NO_CROSSING)) == (DQ_SATURATED | DQ_NO_CROSSING));
+        CHECK(!r.speed_valid && r.adc_clip_frac_q8 == 0u && no_planning_interval(&r));
+    }
+    return true;
+}
+
+static bool v168_mic_onset_scoring_and_bit15_safety(void) {
+    uint16_t ch7[2048];
+    detect_shot_mic_t m;
+
+    // 1. Null / empty / zero-rate / hw_err return false cleanly.
+    CHECK(!detect_shot_refine_mic(NULL, 0u, &m) && !m.valid);
+    {
+        detect_shot_snap_t bad = { .ch7 = ch7, .mic_len = 0u, .rate_hz = 125000u };
+        CHECK(!detect_shot_refine_mic(&bad, 0u, &m) && !m.valid);
+        bad.mic_len = 128u; bad.rate_hz = 0u;
+        CHECK(!detect_shot_refine_mic(&bad, 0u, &m) && !m.valid);
+        bad.rate_hz = 125000u; bad.mic_len = DETECT_SHOT_SNAP_MAX_SAMPLES + 1u;
+        CHECK(!detect_shot_refine_mic(&bad, 0, &m) && !m.valid);
+        bad.mic_len = 128u; bad.hw_err = true;
+        CHECK(!detect_shot_refine_mic(&bad, 0u, &m) && !m.valid);
+    }
+
+    // A lapped capture can contain recent words in its oldest slots. Do not
+    // report a chronological onset or window statistics from that mixed history.
+    memset(ch7, 0, sizeof ch7);
+    ch7[10] = 100u;
+    detect_shot_snap_t edge = { .ch7 = ch7, .mic_len = 768u, .rate_hz = 125000u, .lapped = true };
+    CHECK(!detect_shot_refine_mic(&edge, 0, &m) && !m.valid && !m.onset_valid);
+    edge.lapped = false;
+    ch7[10] = 1u;
+    // One code of energy: 16/sqrt(N), just above, on, and below a Q4 half-step.
+    CHECK(detect_shot_refine_mic(&edge, 0, &m) && m.rms_x16 == 1u);
+    edge.mic_len = 1024u;
+    CHECK(detect_shot_refine_mic(&edge, 0, &m) && m.rms_x16 == 1u);
+    edge.mic_len = 1025u;
+    CHECK(detect_shot_refine_mic(&edge, 0, &m) && m.rms_x16 == 0u);
+    // The fall can be newer than the guarded snapshot head (minimum quiet setting).
+    ch7[10] = 100u;
+    CHECK(detect_shot_refine_mic(&edge, -12, &m) && m.onset_valid && m.onset_lead_us == 92);
+    CHECK(detect_shot_refine_mic(&edge, INT64_MIN, &m) && m.onset_lead_us == INT32_MAX);
+    CHECK(detect_shot_refine_mic(&edge, INT64_MAX, &m) && m.onset_lead_us == INT32_MIN);
+
+    // 2. Quiet mic window (2048 +/- 4 codes): valid, no onset, exact baseline & rms_x16.
+    for (size_t k = 0u; k < 2048u; k++) {
+        ch7[k] = (uint16_t)(2048 + ((k & 1u) ? 4 : -4));
+    }
+    {
+        detect_shot_snap_t snap = { .ch7 = ch7, .mic_len = 2048u, .rate_hz = 125000u };
+        CHECK(detect_shot_refine_mic(&snap, 160u, &m));
+        CHECK(m.valid && !m.onset_valid && !m.conv_err);
+        CHECK(m.baseline == 2048u && m.peak_dev == 4u && m.rms_x16 == 64u); // 4.0 * 16 = 64
+        CHECK(m.onset_thresh == DETECT_MIC_ONSET_THRESH_MIN && m.samples == 2048u && m.onset_lead_us == 0);
+    }
+
+    // 3. Golf impact onset at newest-first k = 250 (2000 us before ch7[0]), ref_age = 160 us:
+    //    positive onset_lead_us == 1840 us (mic leads optical fall by 1840 us).
+    for (size_t k = 0u; k < 2048u; k++) ch7[k] = 2048u;
+    ch7[250] = 2048u + 412u; // first crossing chronologically (k = 250)
+    for (size_t k = 200u; k < 250u; k++) ch7[k] = (k & 1u) ? (2048u + 200u) : (2048u - 200u);
+    {
+        detect_shot_snap_t snap = { .ch7 = ch7, .mic_len = 2048u, .rate_hz = 125000u };
+        CHECK(detect_shot_refine_mic(&snap, 160u, &m));
+        CHECK(m.valid && m.onset_valid && !m.conv_err);
+        CHECK(m.baseline == 2048u && m.peak_dev == 412u && m.onset_lead_us == 1840);
+        // Check exact integer RMS against double oracle:
+        const double exp_sq = (412.0 * 412.0 + 50.0 * 200.0 * 200.0) / 2048.0;
+        const uint16_t exp_rms_x16 = (uint16_t)llround(sqrt(exp_sq) * 16.0);
+        CHECK(m.rms_x16 == exp_rms_x16);
+
+        // ref_age == 0 measures directly from ch7[0] -> lead = 2000 us.
+        CHECK(detect_shot_refine_mic(&snap, 0u, &m) && m.onset_valid && m.onset_lead_us == 2000);
+    }
+
+    // 4. Late onset after optical fall (k = 5 -> 40 us before ch7[0], ref_age = 160 us):
+    //    negative onset_lead_us == -120 us.
+    for (size_t k = 0u; k < 512u; k++) ch7[k] = 2048u;
+    ch7[5] = 2048u - 150u;
+    {
+        detect_shot_snap_t snap = { .ch7 = ch7, .mic_len = 512u, .rate_hz = 125000u };
+        CHECK(detect_shot_refine_mic(&snap, 160u, &m));
+        CHECK(m.valid && m.onset_valid && m.peak_dev == 150u && m.onset_lead_us == -120);
+    }
+
+    // 5. Adaptive quiet-prefix noise threshold: prefix p2p = 44 (2026..2070) -> thresh = 88;
+    //    prefix never false-triggers; spike of 120 at k = 100 (800 us) triggers cleanly.
+    for (size_t k = 0u; k < 512u; k++) ch7[k] = (uint16_t)(2048 + ((k & 1u) ? 22 : -22));
+    ch7[100] = 2048u + 120u;
+    {
+        detect_shot_snap_t snap = { .ch7 = ch7, .mic_len = 512u, .rate_hz = 125000u };
+        CHECK(detect_shot_refine_mic(&snap, 80u, &m));
+        CHECK(m.valid && m.onset_valid && m.onset_thresh == 88u && m.onset_lead_us == 720);
+    }
+
+    // 6. Active prefix fallback (p2p > 64 in oldest prefix): uses AC whole-window mean (2048),
+    //    exact rms_x16 = 300 * 16 = 4800. Already active at oldest sample: onset is unknown.
+    for (size_t k = 0u; k < 512u; k++) ch7[k] = (k & 1u) ? (2048u + 300u) : (2048u - 300u);
+    {
+        detect_shot_snap_t snap = { .ch7 = ch7, .mic_len = 512u, .rate_hz = 125000u };
+        CHECK(detect_shot_refine_mic(&snap, 0u, &m));
+        CHECK(m.valid && m.baseline == 2048u && m.peak_dev == 300u);
+        CHECK(m.rms_x16 == 4800u && !m.onset_valid && m.onset_lead_us == 0);
+    }
+
+    // 7. Bit-15 (0x8000) partial poison skipped & flagged cleanly without corrupting metrics.
+    for (size_t k = 0u; k < 512u; k++) ch7[k] = 2048u;
+    ch7[500] = 0x8000u | 4095u; // poisoned sample in prefix
+    ch7[300] = 0x8000u | 0u;    // poisoned sample in body before real onset
+    ch7[120] = 2048u + 256u;    // real onset at k = 120 (960 us)
+    {
+        detect_shot_snap_t snap = { .ch7 = ch7, .mic_len = 512u, .rate_hz = 125000u };
+        CHECK(detect_shot_refine_mic(&snap, 60u, &m));
+        CHECK(m.valid && m.conv_err && m.samples == 510u);
+        CHECK(m.baseline == 2048u && m.peak_dev == 256u && m.onset_valid && m.onset_lead_us == 900);
+    }
+
+    // 8. All-poisoned window (every sample has bit 15): returns false, valid=false, conv_err=true, no div0.
+    for (size_t k = 0u; k < 64u; k++) ch7[k] = 0x8000u | (uint16_t)k;
+    {
+        detect_shot_snap_t snap = { .ch7 = ch7, .mic_len = 64u, .rate_hz = 125000u };
+        CHECK(!detect_shot_refine_mic(&snap, 0u, &m));
+        CHECK(!m.valid && m.conv_err && m.samples == 0u);
+    }
+
+    // 9. Full-scale 12-bit oscillation (0 and 4095 -> dev <= 2048) never overflows uint16_t rms_x16.
+    for (size_t k = 0u; k < 512u; k++) ch7[k] = (k & 1u) ? 4095u : 0u;
+    {
+        detect_shot_snap_t snap = { .ch7 = ch7, .mic_len = 512u, .rate_hz = 125000u };
+        CHECK(detect_shot_refine_mic(&snap, 0u, &m));
+        CHECK(m.valid && m.rms_x16 >= 32700u && m.rms_x16 <= 32800u);
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -2569,6 +2774,8 @@ int main(int argc, char **argv) {
         TEST(option_b_schmitt_fsm_core_and_adversarial),
         TEST(option_b_clipped_fwhm_recovery_and_adversarial),
         TEST(option_b_board5_real_seq24_and_seq28_regression),
+        TEST(v168_clip_frac_q8_and_zero_bounds),
+        TEST(v168_mic_onset_scoring_and_bit15_safety),
 #undef TEST
     };
     if (argc == 2) {

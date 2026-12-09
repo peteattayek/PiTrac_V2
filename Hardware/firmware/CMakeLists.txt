@@ -389,11 +389,24 @@ target_link_libraries(pitrac
 #     `DQ_SATURATED` is set (owner-approved Option B closing 1.67 r1 F1).
 #   - Preserves Protocol 5 LINK_SHOT_REPORT, pitrac_link.py, config_store, all
 #     PIO programs, safe_state.c, power_fsm.c, strobe_live.c, and retained RAM.
+# 1.68 (2026-12-08): Three bench-validated upgrades (Prototype-Ready / Bench-Bring-Up):
+#   - Upgrade A: runtime-only `shot cfg hpf track|hold` (default HPF_TRACK),
+#     eliminating ~15-17 s HPF_HOLD leakage drift disarms while retaining
+#     HPF_TRACK settling in SHOT_SETTLING, bound armed HPF integrity monitoring,
+#     and DSHOT_ADC_DRIFT_FAULT as a true fault detector.
+#   - Upgrade B: export `adc_clip_frac_q8` (sat_span/FWHM in Q8, zero certified
+#     bounds on clipped peaks) and runtime-only `shot cfg clip fallback|hybrid|estimate`
+#     (default fallback), `clip_max` (0..200%, default 100%), `clip_derate`
+#     (0..30%, default 8%) while preserving DQ_SATURATED, LINK_SHOT_F_UNCERTAIN=1,
+#     conservative `first_delay_us = 0`, and all live-strobe/safety guards.
+#   - Upgrade C: runtime-only `shot cfg mic off|log` (default log) diagnostic-only
+#     O(N)/O(1)-stack mic onset scoring on existing s_snap_ch7[4096] printed in
+#     `shot last` with zero Protocol 5 wire changes and zero optical veto.
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 67)
+set(PITRAC_FW_VERSION_MINOR 68)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # Try before you buy (fw_update.h): the boot ROM runs this image only on a

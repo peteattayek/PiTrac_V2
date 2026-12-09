@@ -252,6 +252,8 @@ static uint64_t   g_synth_t0_max = 0u;
 static uint16_t   g_synth_buf[1024];
 static bool       g_snap_provide_bump;
 static bool       g_snap_provide_decoy;
+static bool       g_snap_mic_spike;
+static bool       g_snap_mic_poison_all;
 static bool       g_snap_fail;
 static char       g_a9_log[64];
 static unsigned   g_a9_n;
@@ -330,6 +332,15 @@ bool    adc_armed_snapshot(size_t need, uint16_t *ch5, uint16_t *ch7,
         ch5[i] = 100u;
         if (ch7) ch7[i] = 2048u;
     }
+    if (ch7 && g_snap_mic_poison_all) {
+        // Real adc_armed_snapshot rejects the entire copy on either requested channel's ERR.
+        if (meta) meta->conv_err = true;
+        return false;
+    }
+    if (ch7 && g_snap_mic_spike && n > 250u) {
+        ch7[250] = 2048u + 412u;
+        for (size_t k = 220u; k < 250u; k++) ch7[k] = (k & 1u) ? (2048u + 180u) : (2048u - 180u);
+    }
     if (g_snap_provide_bump) {
         // Synthetic 42.0 m/s square bump (path_mm = 42.0 -> 1000 us = 125 samples @ 125 ksps)
         // placed newest-first at k = 10..134 inclusive (age ~80 us).
@@ -344,6 +355,10 @@ bool    adc_armed_snapshot(size_t need, uint16_t *ch5, uint16_t *ch7,
         meta->rate_hz       = ADC_RATE_MAX_HZ / 4u;
         meta->decim         = 1u;
         meta->t_snap_us     = g_now_us;
+        if (g_snap_mic_spike) {
+            meta->t_newest_min_us = g_now_us - 102u; // guarded ch5[0]; ch7 is one 2-us slot later
+            meta->t_newest_max_us = g_now_us - 86u;
+        }
     }
     return true;
 }
@@ -531,6 +546,8 @@ static void boot(void) {
     g_synth_len = 0u;
     g_snap_provide_bump = false;
     g_snap_provide_decoy = false;
+    g_snap_mic_spike = false;
+    g_snap_mic_poison_all = false;
     g_snap_fail = false;
     g_strobe_arm_delay_us = 0u;
     g_cam_setup_delay_us  = 0u;
@@ -1053,10 +1070,12 @@ static bool wp3_detected_shot_dry_e2e(void) {
     // Precondition: refuses while beam is off.
     CHECK(!shot_arm(true) && shot_state() == SHOT_IDLE);
 
-    // Arm with beam on, rails up, live Pi present (Option B: NO PIO2 SM0 / U15 armed!).
+    // Arm with beam on, rails up, live Pi present (Option B: NO PIO2 SM0 / U15 armed;
+    // Upgrade A: default armed_hpf_mode is HPF_TRACK!).
     g_beam_on = true;
     CHECK(shot_arm(true) && shot_state() == SHOT_ARMED);
-    CHECK(g_hpf_mode == HPF_HOLD && !g_detect_shot_mode && !g_detect_armed && g_adc_mode == ADC_MODE_ARMED);
+    CHECK(g_hpf_mode == HPF_TRACK && gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_TRACK != 0));
+    CHECK(!g_detect_shot_mode && !g_detect_armed && g_adc_mode == ADC_MODE_ARMED);
     CHECK(!detect_arm(true)); // concurrent bench detect arm refused while shot owns ADC
     CHECK(g_shot_adc_owned);
     CHECK(gpio_get_out_level(PIN_SYSTEM_READY));
@@ -1362,13 +1381,13 @@ static bool v131_f5_optical_controls_and_refused_arm_hpf(void) {
     CHECK(shot_arm(true));
     CHECK(shot_state() == SHOT_ARMED);
     CHECK(gpio_get_out_level(PIN_SYSTEM_READY));
-    CHECK(gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_HOLD != 0));
+    CHECK(gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_TRACK != 0));
 
-    // Raw GPIO33 (PIN_HPF_TOGGLE) CLI write MUST be refused while SHOT_ARMED!
-    char a0[] = "gpio", a1[] = "33", a2[] = "0";
+    // Raw GPIO33 (PIN_HPF_TOGGLE) CLI write MUST be refused while SHOT_ARMED (in TRACK)!
+    char a0[] = "gpio", a1[] = "33", a2[] = "1";
     char *av[] = { a0, a1, a2 };
     cmd_gpio(3, av);
-    CHECK(gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_HOLD != 0));
+    CHECK(gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_TRACK != 0));
     CHECK(shot_state() == SHOT_ARMED);
 
     // Beam safety off while ARMED disarms cleanly and drops READY.
@@ -1779,6 +1798,135 @@ static bool option_b_schmitt_dry_arm_drift_blocked_and_no_pio2(void) {
     return true;
 }
 
+static bool v168_upgrade_a_dry_armed_hpf_track_and_hold_integrity(void) {
+    // 1. Default armed_hpf_mode == HPF_TRACK: arms in TRACK, external flip to HOLD disarms!
+    boot();
+    set_pi(true, true);
+    g_beam_on = true;
+    CHECK(shot_cfg()->armed_hpf_mode == HPF_TRACK);
+    CHECK(shot_arm(true) && shot_state() == SHOT_ARMED);
+    CHECK(g_hpf_mode == HPF_TRACK && gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_TRACK != 0));
+    // Runtime config mutation refused while armed so s_armed_hpf stays immutable.
+    {
+        shot_runtime_cfg_t rt;
+        shot_get_runtime_cfg(&rt);
+        rt.armed_hpf_mode = HPF_HOLD;
+        shot_set_runtime_cfg(&rt);
+        CHECK(shot_cfg()->armed_hpf_mode == HPF_TRACK);
+    }
+    // Tampering PIN_HPF_TOGGLE high (HOLD) while armed in TRACK immediately disarms!
+    gpio_put(PIN_HPF_TOGGLE, HPF_SEL_HOLD != 0);
+    shot_step();
+    CHECK(shot_state() == SHOT_IDLE && !gpio_get_out_level(PIN_SYSTEM_READY));
+    CHECK(g_hpf_mode == HPF_TRACK && gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_TRACK != 0));
+    CHECK(g_adc_mode == ADC_MODE_IDLE && !g_shot_adc_owned);
+
+    // 2. Operator-selected HPF_HOLD: arms in HOLD, raw gpio 33 0 refused,
+    //    external flip to TRACK disarms cleanly back to SHOT_IDLE + HPF_TRACK!
+    {
+        shot_cfg_t c = *shot_cfg();
+        c.armed_hpf_mode = HPF_HOLD;
+        shot_set_cfg(&c);
+    }
+    CHECK(shot_arm(true) && shot_state() == SHOT_ARMED);
+    CHECK(g_hpf_mode == HPF_HOLD && gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_HOLD != 0));
+    {
+        char a0[] = "gpio", a1[] = "33", a2[] = "0";
+        char *av[] = { a0, a1, a2 };
+        cmd_gpio(3, av);
+        CHECK(gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_HOLD != 0) && shot_state() == SHOT_ARMED);
+    }
+    CHECK(detect_hpf_set(HPF_TRACK));
+    shot_step();
+    CHECK(shot_state() == SHOT_IDLE && !gpio_get_out_level(PIN_SYSTEM_READY));
+    CHECK(g_hpf_mode == HPF_TRACK && gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_TRACK != 0));
+    CHECK(g_adc_mode == ADC_MODE_IDLE && !g_shot_adc_owned);
+    return true;
+}
+
+static bool v168_upgrade_c_dry_mic_diag_toggle_and_non_veto(void) {
+    // 1. Default mic_diag == true (log): captures mic onset metrics on ch7 during dry shot.
+    boot();
+    set_pi(true, true);
+    g_path_mm = 42.0f;
+    g_beam_on = true;
+    g_snap_provide_bump = true;
+    g_snap_mic_spike = true;
+    CHECK(shot_cfg()->mic_diag);
+    CHECK(shot_arm(true));
+    memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
+    g_det_ev_next.seq = 1u;
+    g_det_ev_next.t_last_fall_min_us = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us = g_now_us - 80u;
+    g_det_ev_next.t_last_fall_est_us = g_now_us - 85u;
+    g_det_ev_next.fall_uncertainty_us = 10u;
+    g_det_ev_next.t_ref_us = g_now_us;
+    g_det_ev_next.age_us = 80u;
+    g_det_ev_next.cmp_transit_us = 980u;
+    g_det_ev_next.fragments = 1u;
+    g_det_ev_pending = true;
+    shot_step();
+    CHECK(shot_state() == SHOT_CAM_WAIT);
+    cam_word(0u); shot_step(); completed(); shot_step(); cam_word(CAM_WORD_END);
+    run_shot_steps();
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_FIRED && r->refined.speed_valid);
+    CHECK(r->mic.valid && r->mic.onset_valid && !r->mic.conv_err);
+    CHECK(r->mic.baseline == 2048u && r->mic.peak_dev == 412u && r->mic.rms_x16 > 0u);
+    const uint64_t mic0 = r->snap_meta.t_newest_min_us +
+                          (r->snap_meta.t_newest_max_us - r->snap_meta.t_newest_min_us) / 2u + 2u;
+    CHECK(mic0 < r->det_ev.t_last_fall_est_us); // signed age; do not clamp to zero
+    CHECK(r->mic.onset_lead_us == (int32_t)(2000 + (int64_t)r->det_ev.t_last_fall_est_us - (int64_t)mic0));
+
+    // 2. mic_diag == false (off): skips mic scoring cleanly (mic.valid == false).
+    {
+        shot_runtime_cfg_t rt;
+        shot_get_runtime_cfg(&rt);
+        rt.mic_diag = false;
+        shot_set_runtime_cfg(&rt);
+    }
+    g_beam_on = true;
+    CHECK(shot_arm(true));
+    g_det_ev_next.seq = 2u;
+    g_det_ev_next.t_last_fall_min_us = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us = g_now_us - 80u;
+    g_det_ev_next.t_last_fall_est_us = g_now_us - 85u;
+    g_det_ev_next.t_ref_us = g_now_us;
+    g_det_ev_pending = true;
+    shot_step();
+    CHECK(shot_state() == SHOT_CAM_WAIT);
+    cam_word(0u); shot_step(); completed(); shot_step(); cam_word(CAM_WORD_END);
+    run_shot_steps();
+    r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_FIRED && !r->mic.valid);
+
+    // 3. Diagnostic-only non-veto: all-poisoned ch7 with mic_diag == true NEVER vetoes optical shot!
+    {
+        shot_runtime_cfg_t rt;
+        shot_get_runtime_cfg(&rt);
+        rt.mic_diag = true;
+        shot_set_runtime_cfg(&rt);
+    }
+    g_snap_mic_poison_all = true;
+    g_beam_on = true;
+    CHECK(shot_arm(true));
+    g_det_ev_next.seq = 3u;
+    g_det_ev_next.t_last_fall_min_us = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us = g_now_us - 80u;
+    g_det_ev_next.t_last_fall_est_us = g_now_us - 85u;
+    g_det_ev_next.t_ref_us = g_now_us;
+    g_det_ev_pending = true;
+    shot_step();
+    CHECK(shot_state() == SHOT_CAM_WAIT);
+    cam_word(0u); shot_step(); completed(); shot_step(); cam_word(CAM_WORD_END);
+    run_shot_steps();
+    r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_FIRED && !r->refined.speed_valid);
+    CHECK(r->used_fallback && (r->refined.quality & DQ_NO_ADC) && r->snap_meta.conv_err);
+    CHECK(!r->mic.valid && r->mic.conv_err);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -1808,6 +1956,8 @@ int main(int argc, char **argv) {
         TEST(v133_f1_camera_trigger_and_dry_gate_ownership),
         TEST(v133_f4_subtick_pipeline_tolerance_and_timeout_clip),
         TEST(option_b_schmitt_dry_arm_drift_blocked_and_no_pio2),
+        TEST(v168_upgrade_a_dry_armed_hpf_track_and_hold_integrity),
+        TEST(v168_upgrade_c_dry_mic_diag_toggle_and_non_veto),
 #undef TEST
     };
     if (argc == 2) {

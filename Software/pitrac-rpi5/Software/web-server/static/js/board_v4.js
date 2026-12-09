@@ -593,8 +593,8 @@ async function solveRaw12Calibration() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ lens_id, focus_mark }),
     });
-    out.textContent = JSON.stringify(data, null, 2);
     await Promise.all([refreshRaw12Status(), refreshV4SessionConfig()]);
+    out.textContent += `\n\n--- Intrinsics solve result ---\n${JSON.stringify(data, null, 2)}`;
   } finally {
     btn.disabled = false;
   }
@@ -641,8 +641,8 @@ async function solveRaw12StereoAndWorld() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ board_placement }),
     });
-    out.textContent = JSON.stringify(data, null, 2);
     await Promise.all([refreshRaw12Status(), refreshV4SessionConfig()]);
+    out.textContent += `\n\n--- Stereo + World solve result ---\n${JSON.stringify(data, null, 2)}`;
   } finally {
     if (btn) btn.disabled = false;
   }
