@@ -53,9 +53,10 @@ Goal: Converge the code and host tests quickly before spending time on ARM relea
 1. **Clarify if blocked:** If requirements or safety constraints are genuinely ambiguous, ask the user via `ask_user` before starting.
 2. **Initial implementation (`coder` in `INITIAL_IMPLEMENT` mode):**
    - **Skip if review-first:** If the user says a candidate is already built and packaged for review, jump straight to Phase 2 Step 2 (`FINAL_GATE`). If the user says code edits are already in the working tree awaiting ping-pong review, start Phase 1 at Step 3 (`independent-reviewer` in `PING_PONG` mode).
-   - Otherwise launch `coder` in `INITIAL_IMPLEMENT` mode (implement + focused tests + fast MSVC x64 Release CTest only — NO version bump, NO ARM build, NO mutation campaign, NO `captures/review_*` folder).
+   - Otherwise launch `coder` in `INITIAL_IMPLEMENT` mode (implement + focused tests + default-change blast-radius sweep + paired-guard non-empty window checks + fast MSVC x64 Release CTest only — NO version bump, NO ARM build, NO mutation campaign, NO `captures/review_*` folder).
 3. **Ping-pong turn (`independent-reviewer` ↔ `coder` in `PING_PONG` mode):**
    - Alternate between `independent-reviewer` (`gpt-6.2-astra`) and `coder` (`gemini-4-neon`), passing neutral factual context (goal, constraints, active review standard, and files modified).
+   - Explicitly remind `independent-reviewer` to **front-load all behavioral/adversarial cross-mode host sweeps and boundary probes into `PING_PONG`** *before* returning `PRECHECK: READY_FOR_PACKAGE`, so `FINAL_GATE` does not discover behavioral regressions after heavy packaging.
    - Each agent reviews the other's diff and runs fast targeted host tests in `%TEMP%`:
      - If blockers exist → fixes ONLY those blockers surgically (no refactoring unrelated working code), adds focused regression tests, verifies fast host CTest passes, and returns `PING_PONG: FIXED_AND_HANDOFF`.
      - If zero blockers exist → makes **ZERO edits** and returns `PRECHECK: READY_FOR_PACKAGE`.
@@ -65,7 +66,7 @@ Goal: Converge the code and host tests quickly before spending time on ARM relea
 ### Phase 2 — Single Final Release Package & Read-Only Sign-Off
 
 1. **Package once (`coder` in `FINAL_PACKAGE` mode):**
-   - Keep precheck-verified `src/` and `tests/` untouched (bump minor version once, update status docs, run 3-artifact ARM Release reproduction, fixed-image stack proof, MSVC x64 & Win32 unfiltered CTest, standalone Python gates, full unfiltered mutation campaign, pure-LF patches, manifests, and programmatically verified `REVIEW_BRIEF` + `ACCEPTANCE.md`).
+   - **Hard freeze on `src/` and `tests/`:** Keep precheck-verified `src/` and `tests/` completely untouched during `FINAL_PACKAGE` (if a surviving mutation or test-fixture issue requires editing `src/` or `tests/`, stop and bounce back to Phase 1 `PING_PONG` first). Bump minor version once (and use a fresh `SOURCE_DATE_EPOCH` on any `r2`/`r3` re-package), update status docs, run 3-artifact ARM Release reproduction, fixed-image stack proof, MSVC x64 & Win32 unfiltered CTest, standalone Python gates, full unfiltered mutation campaign, pure-LF patches, manifests, and programmatically verified `REVIEW_BRIEF` + `ACCEPTANCE.md`.
 2. **Strictly read-only final independent review (`independent-reviewer` in `FINAL_GATE` mode):**
    - **Hard rule:** In `FINAL_GATE`, `independent-reviewer` may write **ONLY** the target `INDEPENDENT_REVIEW_v1.XX.md` inside the repository (never editing source, tests, builds, or manifests).
    - Pass only neutral, factual candidate details (paths, expected `SOURCE_DATE_EPOCH`, sizes, SHA-256 hashes, prior findings to verify, and target review file path). Do **not** pass rationalizations or instructions to be lenient.

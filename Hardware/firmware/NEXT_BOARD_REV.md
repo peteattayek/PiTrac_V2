@@ -45,8 +45,9 @@ Cross-references to `Q<n>` are open questions in `PROGRESS.md` §3. `A<n>` are f
 | **CR-26** | A seated, board-powered Pi cannot recover an RP2354 whose firmware no longer talks on the link | 🟢 Low — **firmware covers the normal case** (updates from the Pi with rollback, 2026-10-20) | Hold the latch through a reset, plus RUN and BOOTSEL to Pi GPIOs | An image that passes its trial but breaks the link needs a USB cable |
 | **CR-28** | A temperature sensor at the beam LED (D11) | 🟡 Med — requested 2026-11-11 (owner) | 1 I2C sensor + 2 pull-ups on spare GPIOs | The beam's thermal margin is visible only to a FLIR at bring-up; in the field a blocked vent or a hot enclosure goes unseen, and so does the LED-temperature part of detection drift |
 | **CR-29** | The board measures itself: a guided calibration without a scope, LA, DMM or FLIR | 🟡 Med — requested 2026-11-12 (owner) | An I2C ADC (two for every signal), a reference, 2 timing pins and CR-28's sensor, all on spare GPIOs | Every board needs a scope, LA, DMM and FLIR, and an operator who knows the board. This revision's five boards are brought up by hand |
-| **CR-30** | Fixed `30 %` beam modulation with `0.5–3.0 A` programmable constant-current LED drive (deletes `R73/R74` ballast) | 🟡 Med — requested 2026-12-08 (owner) | `Vin ≤ 4.5 V` CC buck driver (or `3.85 V` buck + linear CC sink); retune `U9` clamp | Beam stays on fixed `~3 A` `R73/R74` ballast (`~1.45 W` heat next to `D11` at `30 %`, `3 A` `+5 V` rail steps, supply/Vf current drift, no programmable indoor/outdoor current) |
+| **CR-30** | Fixed `30 %` beam modulation with `0.5–3.0 A` programmable constant-current LED drive (deletes `R73/R74` ballast) | 🟡 Med — requested 2026-12-08 (owner) | `Vin ≤ 4.5 V` CC buck, `4.2 V` buck + strobe-style `Q_reg`/`C_hold` sink, or direct `+5 V` strobe-style sink; retune `U9` clamp | Beam stays on fixed `~3 A` `R73/R74` ballast (`~1.45 W` heat next to `D11` at `30 %`, `3 A` `+5 V` rail steps, supply/Vf current drift, no programmable indoor/outdoor current) |
 | **CR-31** | Optional gated boxcar (`SW_GATE` + `C_hold`) synchronous demodulator + Rev 2 detect-chain architecture notes | 🟢 Low (optional — shines if duty drops to `10–15 %` × `5 A` outdoors) — logged 2026-12-08 (owner) | 1 analog switch + `R_int`/`C_hold` + buffer + 1 PIO GPIO | Existing 50/50 `U13` chopper integrates noise during LED-off dead time (`+2.2 dB` left on table at `30 %`; `+5.2–7.0 dB` if running narrow `10–15 %` high-peak pulses) |
+| **CR-32** | DC servo ambient-IR sense tap, outdoor sunlight sink headroom, and `850 nm` bandpass filter (pairs with `CR-30`) | 🟡 Med — requested 2026-12-09 (owner) | 1 ADC tap (`CR-29`) + `850 nm` filter + lower `R78` or transistor sink | No direct `D12` ambient-IR sensor to scale `CR-30` LED current; stock `R78 = 100 kΩ` servo rails at `25 µA` (`U11A` blinds in bright sunlight) |
 
 *CR-10 was never assigned.*
 
@@ -2488,7 +2489,7 @@ Replacing the `R73/R74` resistive ballast with a **programmable `0.5–3.0 A` co
 
 **Critical `Vin` constraint:** Board power is **`+5.0–5.2 V`**, which rules out common `6–7 V`-min automotive LED drivers (`LM3409` `6.0 V` min, `TPS92515` `5.5 V` startup / `2 A`, `TPS92641` `7.0 V` min, `TPS92518` `6.5 V` min, `MPQ7200` `6.0 V` min). Also, **do not** PWM-dim an ordinary buck LED driver's slow `EN`/`DIM` pin at `104.17 kHz` — inductor ramp time smears `2.88 µs` pulses into triangles.
 
-Three viable `5 V`-rail architectures (`0.5–3.0 A` at `104.17 kHz`, `30 %` duty, deleting `R73/R74`):
+Four viable `5 V`-rail architectures (`0.5–3.0 A` at `104.17 kHz`, `30 %` duty, deleting `R73/R74`):
 
 | Option | Part(s) | `Vin` / `Iout` | Approx. qty-1 cost | Notes & caveats |
 |---|---|---|---|---|
@@ -2496,7 +2497,8 @@ Three viable `5 V`-rail architectures (`0.5–3.0 A` at `104.17 kHz`, `30 %` dut
 | **B1. Shunt-FET buck controller (mid-cost)** | ADI/Maxim **`MAX20078`** + external FET + `Q11` shunt | `4.5–65 V` / ext. FET `3 A+` | **~$7.40–$7.60** *(IC only)* | Explicitly built for high-frequency shunt-FET dimming (`Vout → 0 V` safe) with `REFI` analog dimming. `Q11` (`AO3400A` or `~5–10 mΩ` DFN FET) shunts `D11` for `< 30 ns` edges. |
 | **B2. High-current pulsed buck controller** | ADI **`LT3744`** + external FETs | `3.3–36 V` / `20 A` cont. | **~$13.50–$16.60** *(IC only)* | Purpose-built for fast-pulsed high-current IR/projector LEDs down to `3.3 V`; bulletproof but high BOM cost. |
 | **B3. Shunt-FET dual buck (`2 A`/ch note)** | TI **`TPS92519-Q1`** | `4.5–65 V` / `2 A` per ch (dual) | **~$3.10–$4.50** | Explicitly built for high-frequency shunt-FET dimming (`±4 %`). Tops out at `2 A` single-channel (needs `2 A` cap or paralleled dual channels for `3 A`). |
-| **C. Low-cost `3.85 V` buck + linear CC sink** ⭐ | TI **`TPS62827`** (`4 A` buck @ `~3.85 V`) + fast op-amp (`TLV9061`/`MCP6021`) + N-FET + `0.10 Ω` sense + existing **`U9 → U10 → Q11`** | `2.5–5.5 V` / `4 A` | **~$1.35–$1.45** *(buck IC; ~$2–$3 total)* | Cuts `(V_rail − Vf)` from `1.8 V` to `~0.45 V`, so linear pass-FET heat at `3.0 A / 30 %` is only **`~0.40 W`** (zero heatsink). Guaranteed `< 30 ns` `104.17 kHz` edges, deletes `R73/R74`, keeps series `U9` fail-safe polarity, and draws smooth DC from `+5 V`. **Caveat:** clamp/pre-bias the CC op-amp during OFF intervals to prevent `CR-23`-style turn-on overshoot. |
+| **C. `4.2 V` buck + strobe-style `Q_reg`/`C_hold` sink** ⭐ *(updated 2026-12-09)* | TI **`TPS62827`** (`4 A` buck @ **`~4.2 V`**) + `5 V` RRIO op-amp + `R_iso` + `1 µF` `C_hold` + logic-level `Q_reg` + `0.10 Ω` `R_sense` + existing **`U9 → U10 → Q11`** | `2.5–5.5 V` / `4 A` | **~$2.30 total** *(~$1.40 buck IC)* | Reuses the **`CR-23`-fixed strobe source-follower** (no `U7`; `Q_reg`'s gate sits at a quiet DC voltage held by `1 µF` `C_hold` while `Q11` makes proven `< 50 ns` edges — **zero** fast-op-amp windup or turn-on spike). `4.2 V` leaves `≥ 0.40 V` `Q_reg` saturation margin above `D11` (`3.4 V`) + `R_sense` (`0.30 V`) + `Q11` (`0.09 V`) at `3.0 A` while cutting linear heat from `1.62 W` to **`~0.72 W`** (`~0.36 W` at `1.5 A`, plus `~0.15 W` buck), deleting `R73/R74`, keeping native series `U9` fail-safe polarity, and drawing smooth `~0.75 A` DC from `+5 V`. Close a slow (`~100 Hz`) average-`V_sense` loop (clamped when `beam off`) or let firmware trim the gate DAC via `CR-29`'s average-current ADC to eliminate `V_GS(T)` drift. |
+| **D. Strobe-style `Q_reg`/`C_hold` sink direct from `+5 V`** *(no buck; added 2026-12-09)* | Same **`CR-23`-fixed strobe source-follower** as Option C (`5 V` RRIO op-amp + `R_iso` + `1 µF` `C_hold` + D-PAK/SO-8 `Q_reg` + `0.15–0.20 Ω` `R_sense` + existing **`U9 → U10 → Q11`**) fed straight from `+5 V` | `+5.0–5.2 V` / `3 A` | **~$0.80 total** *(zero inductor / switcher)* | Simplest, lowest-BOM, already-proven circuit on the board: `< 50 ns` edges, native series `U9` fail-safe polarity, drives `Q_reg`'s gate from `+5 V` (never loads the `5 mA` `+12 V` shunt rail, `CR-07`). **Trade-offs vs. Option C:** (1) burns **`~1.62 W`** linearly across `Q_reg + R_sense` at `3.0 A / 30 %` (`~0.81 W` at `1.5 A` indoors) — same heat as `R73/R74`, so place `Q_reg`/`R_sense` away from `D11`; (2) still pulses `3 A` at `104.17 kHz` on `+5 V` (requires generous local MLCC + bulk decoupling at `D11`'s anode, plus `CR-02`'s real `2.5 V` reference); (3) `Q_reg` warms `+35–45 °C` continuously, causing `~+15–25 %` upward `V_GS(T)` current drift if left open-loop — mitigate with slow RC-averaged `V_sense` feedback (`0.30 · I_peak · R_sense`, clamped during `beam off`) or firmware DAC trim via `CR-29`. |
 
 **Mandatory safety checks for every option:**
 1. **Shunt-FET fail-safe polarity (Options B1–B3):** Unlike series switching (where `Q11` OFF = `D11` OFF), in shunt-FET mode `Q11` OFF leaves `D11` **ON at `100 %` DC (`3 A`)**. A stuck or idle `GPIO31` (`U9` / retriggerable watchdog) **must disable the buck driver's `EN` pin** so every firmware fault fails to **`0 A`**, never DC current.
@@ -2611,3 +2613,105 @@ Recorded here so future spins do not re-derive them:
 2. **SNR gain check:** Run identical far/dim ball passes at the same `I_avg` comparing 50/50 gate
    (always closed) vs. `2·D` boxcar gate; verify measured `SNR` improves by `~1/√(2·D)` (`~+2.2 dB`
    at `30 %`, `~+5.2 dB` at `15 %`) with zero Sallen-Key ringing on the ball envelope.
+
+---
+
+## CR-32 — 🟡 DC servo ambient-IR sense tap, outdoor sunlight sink headroom, and `850 nm` bandpass filter
+
+*Requested 2026-12-09 (owner).* Pairs with `CR-30` (programmable `0.5–3.0 A` beam current),
+`CR-29` (I2C housekeeping ADC), `CR-19` (`R80 = 120 kΩ / 1.5 pF`), and `CR-31` (optional narrow-duty
+boxcar for direct sunlight).
+
+### Why
+
+1. **Built-in `850 nm` ambient sensor at `D12` for ~$0 BOM:**
+   In steady state, the DC servo (`U11` `OPA4323` integrator `R83 = 1 MΩ / C73 = 330 nF` + unity
+   inverter `R84/R85 = 10 kΩ / 10 kΩ`) injects an equal and opposite DC current through
+   `R78 = 100 kΩ` into `U11A`'s `+2V5` summing node:
+
+   ```text
+   |V_servo − 2.5 V| = I_dc × R78   (100 mV per µA with stock R78 = 100 kΩ)
+   ```
+
+   Reading this low-impedance op-amp output with **`beam off`** (at arming / between shots) gives
+   the exact ambient IR photocurrent hitting `D12` through its actual baffle and filter — unlike
+   the Mira220 cameras, which sit dark/idle in slave trigger mode while armed and view the hitting
+   mat through their lenses rather than `D12`'s wide FOV. Reading it with **`beam on`** gives
+   `I_amb + I_crosstalk` and warns firmware before the servo approaches its rail.
+
+2. **Photodiode shot-noise physics sets the `CR-30` current scaling law:**
+   Steady ambient `850 nm` light does **not** directly shift the demodulated `ADC5` baseline (both
+   the DC servo and `104.17 kHz` `U13` lock-in reject DC and `100/120 Hz` lighting flicker), but it
+   raises photodiode **shot noise**: `i_n,shot = √(2 · q · I_amb)`. Once `I_amb` exceeds `~1–2 µA`
+   (where shot noise overtakes the `0.55 pA/√Hz` `R80 ∥ R78` thermal floor), maintaining constant
+   SNR requires scaling `I_LED ∝ √I_amb`:
+   - **Dim indoor / garage (`I_amb ≲ 1–2 µA`):** noise floor is flat (Board 5 2026-12-08 measured
+     `ADC5 σ = 4.51–4.66 mV` from dark to open-garage daylight). Dialing `CR-30` **down** to
+     `1.0–1.5 A` runs `D11` much cooler (`CR-12`), lowers crosstalk, and eliminates close-ball
+     `ADC5` saturation while preserving ample far-ball SNR.
+   - **Sunlit bay / outdoor (`I_amb = 20–200 µA`):** shot noise climbs `3–10×`, so firmware uses
+     `V_servo` to ramp `I_LED` up toward `3.0 A`.
+
+3. **Stock `R78 = 100 kΩ` servo rails at `25 µA` — unsafe for bright outdoor sun:**
+   On `+5VA` centred at `+2V5` (`±2.5 V` swing), the servo saturates at
+   `I_dc,max = 2.5 V / 100 kΩ = 25 µA`. That is fine indoors and in a shaded garage, but
+   `VBPW34FAS` (`7.5 mm²`, `~0.65 A/W`, wide `~780–1050 nm` built-in daylight filter) can reach
+   `100–500 µA` in bright sunlight — slamming the servo into the rail and blinding `U11A`.
+
+4. **Do NOT raise TIA `R80` back above `120 kΩ` (`CR-19`) to chase dark-room sensitivity:**
+   Although TIA feedback-resistor current noise scales as `√(4kT / R_f)` (`0.37 → 0.19 pA/√Hz`
+   from `120 kΩ → 470 kΩ`), parallel `R78 = 100 kΩ` (`0.41 pA/√Hz`) caps the net improvement to
+   only **`1.7 dB`** (`0.55 → 0.45 pA/√Hz`), and shot noise dominates above `~0.9 µA` anyway.
+   Meanwhile `470 kΩ` gives up **`4×` TIA AC headroom** (`±5.3 µA` vs. `±20.8 µA` peak) and forces
+   `C_f = 0.5 pF` (`C68`/`C70` series), where `0.2–0.4 pF` of PCB stray capacitance shifts the TIA
+   pole `30–45 %` board to board (`884 kHz` / `< 0.3 µs` settling at `120 kΩ / 1.5 pF` is far
+   faster and more repeatable). Keep **`R80 = 120 kΩ / 1.5 pF`** (`CR-19`) and get headroom from
+   `CR-16` + `CR-30` (plus an optional `TP9` ADC tap per `CR-31`).
+
+### The change
+
+1. **DC servo ambient-sense tap:**
+   Tap the low-impedance op-amp output driving `R78` (or the current-sink sense node below —
+   **never** `U11A`'s summing node or `C73`) through a series resistor (e.g. `10 kΩ`) and `0–3.3 V`
+   divider into a spare channel of **`CR-29`'s I2C housekeeping ADC** (or a freed RP2354 ADC pin
+   once `U15` / `GPIO44,46` are retired).
+
+2. **Optical `850 nm` narrowband bandpass filter over `D12`:**
+   Add an `850 ± 20–25 nm` interference bandpass filter in front of `D12` (instead of relying only
+   on `VBPW34FAS`'s wide `~780–1050 nm` plastic daylight filter). Cuts broadband solar IR
+   photocurrent by `~4–5×`, simultaneously lowering both servo DC current and ambient shot noise.
+
+3. **Higher-headroom DC servo sink (required if outdoor / sunlit-bay use is targeted; choose one):**
+   - **Option A — Lower `R78` (simplest):** Drop `R78` from `100 kΩ` to **`10 kΩ`**
+     (`I_dc,max = 250 µA`, `10 mV / µA`) and scale `R83·C73` up `10×` to hold the same `~0.58 Hz`
+     closed-loop servo corner (`f_servo = f_int · R80 / R78`). Trades `+7.7 dB` dark-room resistor
+     noise (`0.55 → 1.33 pA/√Hz` — still small against Board 5's `49 σ` far-ball margin, and
+     irrelevant once daylight shot noise exceeds `~5 pA/√Hz`).
+   - **Option B — Servo-controlled transistor/FET current sink (best dynamic range):** Replace
+     `R78` with a servo-driven NPN or N-FET current sink + emitter/source sense resistor (e.g.
+     `1–2 kΩ`). Sinks `> 1 mA` of direct sunlight with near-zero Johnson noise in a dark room, and
+     the voltage across the sense resistor gives a clean linear `I_dc` readout (or `V_be` for
+     logarithmic multi-decade range).
+
+### Firmware impact
+
+- Sample `V_servo` on the `CR-29` I2C ADC (or freed RP2354 ADC):
+  - **`beam off`** (idle / pre-arm): compute `I_amb` in `µA` and report it in `stat` / telemetry.
+  - **`beam on`**: monitor servo headroom and warn/fault if `V_servo` approaches within `10–15 %`
+    of the rail (prevents silent `U11A` blinding in direct sunlight).
+- Optional auto-current policy for `CR-30`: choose `I_LED` (`[0.5 A, 3.0 A]`) from `I_amb` at
+  idle/arm time (scaling `∝ √I_amb` above the indoor shot-noise knee, e.g. `1.0–1.5 A` indoors up
+  to `3.0 A` in bright sun) — **never** change `I_LED` while armed (`SHOT_ARMED` / `SHOT_SETTLING`).
+
+### Verify
+
+1. **Ambient readout linearity & ceiling:** With `beam off`, illuminate `D12` with a variable
+   `850 nm` source (or sunlight) across `< 1 µA` to `≥ 200 µA`; verify `V_servo` tracks `I_dc`
+   linearly while `TP7` (`TIA_Out`) stays pinned at `+2V5` with zero DC drift.
+2. **Dark-room noise check:** In a dark room with `beam on` (`1.5 A` and `3.0 A`), confirm `ADC5`
+   quiet `σ` and far-ball SNR (`≫ 20 σ`) remain healthy with the chosen servo sink option.
+3. **`850 nm` bandpass rejection:** Measure `I_amb` and daylight `ADC5 σ` in direct sun with and
+   without the narrowband filter; verify `≥ 3–4×` drop in solar DC current and `~2×` drop in `σ`.
+4. **Closed-loop `CR-30` scaling:** Verify firmware selects low current (`~1.0–1.5 A`) indoors with
+   zero close-ball `ADC5` clipping, ramps smoothly toward `3.0 A` under bright ambient IR, and
+   never alters `I_LED` mid-arm.

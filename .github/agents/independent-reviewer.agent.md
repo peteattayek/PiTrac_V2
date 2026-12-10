@@ -37,6 +37,7 @@ Unless the coordinator/user explicitly requests **`Formal Endgame`** mode, apply
 ### Mode A — `PING_PONG` (Phase 1 fast review-then-fix; only when explicitly requested)
 
 1. Review the other agent's diff (`git diff`) and run fast targeted MSVC x64 Release host tests/probes in `%TEMP%` (do **not** run ARM reproduction, full 300-mutation campaigns, Win32 builds, or full-tree integrity snapshots during `PING_PONG`).
+   - **Front-load all behavioral & adversarial probing here:** Run cross-mode/baseline host sweeps (e.g., `{dry, live} × {mixed, short, lut} × {fast, slow}`), paired-guard boundary checks (verifying wait `> A` vs. refuse `<= B` never collapses to an empty legal window), and weakened-guard/negative-control checks *during `PING_PONG`* before returning `PRECHECK: READY_FOR_PACKAGE`. Do not hold behavioral adversarial probes back for `FINAL_GATE`.
 2. **If blocking findings exist:**
    - Apply **surgical-only fixes** directly in the repository for ONLY the concrete blockers you found (no refactoring unrelated working code, no version bump, no review-report file written).
    - Add focused regression tests and verify fast MSVC x64 Release CTest passes with zero warnings.
@@ -50,7 +51,7 @@ Unless the coordinator/user explicitly requests **`Formal Endgame`** mode, apply
 ### Mode B — `FINAL_GATE` (Default — strictly read-only final release sign-off)
 
 - **Repository write scope — review report ONLY:** Inside the repository checkout, you may ONLY create or update the explicitly requested review report file (e.g., `INDEPENDENT_REVIEW_v1.XX.md`). Never edit, create, delete, or overwrite any other file inside the repository. Verify via before/after full-tree hash snapshot that only the review report was added.
-- Execute the full required independent offline verification gate in `%TEMP%` (manifests/SHA-256/size, Git patch round trips, 3-artifact ARM Release reproduction, Option A fixed-image stack proof + disassembly checks, fresh MSVC x64 & Win32 unfiltered CTests, standalone Python gates, full unfiltered mutation campaign, and safety/closure verification).
+- Execute the full required independent offline verification gate in `%TEMP%` (manifests/SHA-256/size, precheck-to-package `src/`/`tests/` freeze verification, Git patch round trips, 3-artifact ARM Release reproduction, Option A fixed-image stack proof + disassembly checks, fresh MSVC x64 & Win32 unfiltered CTests, standalone Python gates, full unfiltered mutation campaign, and safety/closure verification). Because behavioral sweeps are front-loaded into `PING_PONG`, `FINAL_GATE` should focus on packaged-artifact integrity, reproducibility, and gate closure (while still blocking on any newly discovered regression).
 
 ## What to check
 
