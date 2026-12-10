@@ -113,7 +113,7 @@ Open `http://<pi-host>:8080/board-v4` in a browser to access the dedicated Board
 The C++20 Board v4 pipeline in `Software/LMSourceCode/ImageProcessing/` implements:
 
 - **`V4L2Mira220Backend`** (`v4l2_mira220_backend.hpp/.cpp`) — native V4L2/RP1-CFE media graph setup (`Y8_1X8` / `Y12_1X12`), frame-boundary `I2C_SLAVE_FORCE` master→slave switch (`0x1003=0x04 STOP_AT_FRAME → 0x10F0=0x00 → 45 ms → 0x1001 &= ~0x41 → 0x1003=0x08 → 0x10F0=0x01`), native `Y12P` black-subtracted linear digital gain (`4×` default for motion-frozen `9 A × 9–15 µs` flashes since Mira220 hardware analog gain is fixed `1×`), physical sensor commissioning, and machine-wide `flock` camera lock.
-- **`RefineBallCircleSubpixel`** (`v4_ball_refiner.hpp/.cpp`) — Lambertian outside-in bright-limb radial detector with deterministic 3-point consensus circle seeding and tight Huber IRLS, plus sub-pixel centered square ball-crop extraction for `SpinPredictor`.
+- **`RefineBallCircleSubpixel`** (`v4_ball_refiner.hpp/.cpp`) — Lambertian outside-in bright-limb radial detector with sibling-ball neighbor exclusion, bounded `[0.72·r0, 1.15·r0]` peak band, deterministic 3-point consensus seeding, tight Huber IRLS, honest YOLO-limb fallback `blur_px` measurement when partial shadow/turf arcs defer center refinement to YOLO26, and sub-pixel centered square ball-crop extraction for `SpinPredictor`.
 - **`BoardV4SessionController` & `V4RigLoader`** (`v4_shot_session.*`, `v4_rig_loader.*`) — live auto-rearm state machine (`standby`/`dry`/`live`, tee-ball ready-zone gate `IsBallInReadyZone`) and fail-closed loader for validated mono/stereo/world rig JSON from `/api/internal/config`.
 - **`ShotJoiner`** (`shot_joiner.hpp/.cpp`) — associates one MCU shot report with one CAM0/CAM1 frame pair, rejects ambiguous cross-generation late frames after timeout/rearm via verified disarm + camera resynchronization, and refuses publication when ambiguous.
 - **`V2PulseMatcher` & `StereoReconstructor`** (`v2_pulse_matcher.*`, `stereo_reconstructor.*`) — physical pulse-to-blob matching and calibrated stereo 3D reconstruction (`MetricValidity` explicitly marks unsupported metrics `UNAVAILABLE` rather than sending plausible zeros).
@@ -125,23 +125,26 @@ The C++20 Board v4 pipeline in `Software/LMSourceCode/ImageProcessing/` implemen
 
 ## 5. Verification & Test Suites
 
-### Python Unit & Integration Tests (Linux ARM64 or Windows)
+### Python & Node Unit / Integration Tests (Linux ARM64 or Windows)
 
 ```bash
-# M0 installer & profile guard tests (8 tests)
-python3 -m unittest Software/pitrac-rpi5/packaging/tests/test_m0_installer.py
+# M0 installer & profile guard tests (24 tests; 1 POSIX AF_UNIX test skipped on Windows)
+python3 -m unittest discover -s Software/pitrac-rpi5/packaging/tests -p "test_m0_installer.py"
 
-# M1/M4 pitrac-boardd leases, journal, OTA, soft-fault reconcile & safety filter tests (9 tests)
-python3 -m unittest Software/pitrac-rpi5/Software/boardd/tests/test_pitrac_boardd.py
+# M1/M4 pitrac-boardd leases, journal, OTA, soft-fault reconcile & safety filter tests (32 tests)
+python3 -m unittest discover -s Software/pitrac-rpi5/Software/boardd/tests -p "test_pitrac_boardd.py"
 
-# M1/M3/M5a/M6 web server, persist-first admission & calibration importer tests (11 tests)
-python3 -m unittest Software/pitrac-rpi5/Software/web-server/tests/test_board_v4_integration.py
+# M1/M3/M5a/M6 web server, persist-first admission & calibration importer tests (12 tests)
+python3 -m unittest discover -s Software/pitrac-rpi5/Software/web-server/tests -p "test_board_v4_integration.py"
 
-# M5a/M6 offline RAW12 ChArUco mono + stereo + world calibrator tests (4 tests, requires OpenCV + NumPy)
-python3 -m unittest Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/tests/test_raw12_charuco_calibrator.py
+# /board-v4 Cockpit status freshness & preflight invalidation tests (4 tests)
+node --test Software/pitrac-rpi5/Software/web-server/tests/board_v4_status.test.cjs
+
+# M5a/M6 offline RAW12 ChArUco mono + stereo + world calibrator tests (7 tests; requires OpenCV + NumPy + repo root)
+python3 -m unittest discover -s Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/tests -p "test_raw12_charuco_calibrator.py"
 ```
 
-### C++20 Offline Replay & `V2ShotPipeline` Suite (13 Suites — Linux / Raspberry Pi 5 / MSVC `/W4 /WX`)
+### C++20 Offline Replay & `V2ShotPipeline` Suite (22 Suites — Linux ARM64 GCC `-Werror` / MSVC `/W4 /WX`)
 
 ```bash
 cmake -S Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/tests/v4_replay_tests \
@@ -154,12 +157,12 @@ ctest --test-dir /tmp/v4_replay_build --output-on-failure
 
 ## 6. Live Hardware Status vs. Frozen Firmware Gate
 
-On **2026-12-04**, Board 5 (`UID 6093584a7790419d`, firmware **`1.65` r4**, Protocol 5 `WP5` LIVE) seated under `pitrac2` (Debian 13 Trixie ARM64, kernel `6.18.50+rpt-rpi-2712`, `libcamera 0.8.0`) passed autonomous end-to-end verification of:
-- Reviewed zero-unplug A/B TBYB OTA `1.64 → 1.65` (`286,612 B`, `TRIAL_BOUGHT_OK`, Partition B bought, `1.64` fallback intact in A, `power_cuts 0`, `WP0.1` `SHOT_ARMED` superloop max `145–151 µs`, `0` passes `>= 1 ms`).
-- Dry ADC0 pre-flight (`200/200` DMA ringtest, widest bracket `17/40`), `BCM24/25` unclaimed, `GPIO27 = 0`, and `pitrac-boardd` soft-fault `CAM_TIMEOUT` reconcile without clearing hard/power/strobe faults.
-- Dual-Mira220 native `Y12P` slave capture (`STOP_AT_FRAME 0x04` → `0x08`) + `4×` black-subtracted integer unpack (`4.63–4.91 ms`, `-7` to `-8 µs` CAM0–CAM1 skew, `0` bad rows) and calibrated `9.00 A` (`level 437`) optical sweep (`9–60 µs`), proving `Y12P 4×` delivers `118–131` ball gray levels, `YOLO26` `0.96+`, `6/6` sub-pixel Lambertian limb refinement (`0.16–0.27 px` std on unfocused lenses), and `SpinPredictor` `0 RPM` baseline (`0.958`/`0.972` match score, `0.57–0.62°`, `0` fallbacks).
-- Live persist-first `POST /api/internal/shot-result` → SQLite (`shots` + `shot_events` dedup, `0` simulator deliveries for `publish_eligible: false`) → WebSocket (`20.7 ms` push).
-- 180-second quiet-room soak (`beam on 2%` + DRY `shot arm`): `0` false optical triggers, `0` UART1 CRC errors (`472` frames @ `921.6 kbaud`), steady `32.3°C` (`throttled=0x0`), `5V_IN = 5.173–5.176 V`, flat service RSS/FDs.
+On **2026-12-09**, Board 5 (`UID 6093584a7790419d`, firmware **`1.69` r3**, Protocol 5 `WP5` LIVE, `Dec  9 2026 18:20:00`, BIN SHA-256 `A88A4730…0CAB4785A32`) seated under `pitrac2` (Debian 13 Trixie ARM64, kernel `6.18.50+rpt-rpi-2712`, `libcamera 0.8.0`) has passed autonomous end-to-end verification of:
+- Reviewed zero-unplug A/B TBYB OTA progression (`1.12 → 1.23 → 1.64 → 1.65 → 1.66 → 1.67 → 1.68 → 1.69` r3; Partition B bought, `1.68` r2 fallback intact in Partition A, `power_cuts 0`, `boots 19`, `shutdown_clean 14`, `5V_IN 5.176–5.178 V`).
+- **7c.2 formal dual-Mira220 logic-analyzer verification PASSED (2026-12-09):** `4–16 ns` inter-camera exposure skew, `12/12` paired frames across `cam trig` and `cam shot`, `CAM_TIMEOUT` recovery PASS, `autosuspend_delay_ms = 10000` udev rule persisted across reboot, `0` `mira220`/`rp1-cfe` `dmesg` errors.
+- **P3 focus & P4 RAW12 ChArUco mono + stereo + world calibration VALIDATED (2026-12-07):** `CAM0` (`mira220 11-0054`, `mira220-3630`, `360 mm` focus) holdout `0.274 px`, `CAM1` (`mira220 10-0054`, `360 mm` focus) holdout `0.298 px`, stereo baseline `234.1 mm`, stereo holdout `0.146 px`, Sampson RMS `0.205 px`, world 3D RMS `0.120 mm` (`max 0.358 mm`).
+- **First live 9-iron detected-shot captures (`1.68`, 2026-12-09) + `1.69` / Track B remediation:** 6 live 9-iron hits captured end-to-end (`q2–q8`); offline replay with updated `v4_ball_refiner` (`0.25–1.82 px` stereo epipolar residuals, `0.6 mm` 3D step consistency, independent `CAM0` `3,481 RPM` vs. `CAM1` `3,517 RPM` spin agreement on `q7`) and `1.69`'s aperiodic non-overlapping `[54, 60, 96, 58] mm` schedule (`>= 10 µs` initial pulses, `SHOT_SETTLING` quiet re-arm, `22/22` C++20 replay suites PASS) are deployed and verified idle on `pitrac2` + Board 5.
+- Live persist-first `POST /api/internal/shot-result` → SQLite (`shots` + `shot_events` dedup, `0` simulator deliveries for `publish_eligible: false`) → WebSocket (`20.7 ms` push), dry ADC0 pre-flight (`200/200`), `BCM24/25` unclaimed, `GPIO27 = 0`, and 180-second quiet-room soak (`0` false triggers, `0` UART1 CRC errors).
 
 **What remains open for physical bench work (see [`CAPABILITY_MATRIX.md`](CAPABILITY_MATRIX.md)):**
-- Physical ball-pass dry-then-live `1.65` bench checks, formal 7c.2 logic-analyzer dual-exposure-skew verification, P3 lens focus ring tuning, P4 RAW12 ChArUco stereo calibration + world registration, and full 30-minute closed-enclosure garage soak (`P2`).
+- Live `1.69` hit acceptance session (end-to-end `STEREO` speed/VLA/HLA + same-camera `10/10 µs` spin validation, verifying `SHOT_SETTLING`, zero `6.2 s` bounce, and fast-shot `ring_first_us`), full 30-minute closed-enclosure garage soak (`P2`), 50-shot ground-truth benchmark (`P11`), and release `.deb` packaging (`I7`).

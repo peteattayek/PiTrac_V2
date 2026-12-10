@@ -265,10 +265,13 @@ bool detect_shot_poll_bounded(detect_shot_fsm_t *fsm,
 //   - Blocked beam (> DETECT_ADC_BLOCKED_MAX_US = 28 ms): discards the
 //     blocked pass and enters DSHOT_ADC_BLOCKED_WAIT, staying armed until
 //     quiet_us of ch5 <= thr_low clears back to DSHOT_ADC_IDLE.
-//   - Excessive HPF_HOLD baseline drift while IDLE: if the 256-sample block
-//     mean deviates from base_code by >= 3/4 * thr_low_delta for >= 25
-//     consecutive blocks (~51.2 ms @ 125 ksps), returns DSHOT_ADC_DRIFT_FAULT
-//     so shot.c cleanly disarms to SHOT_IDLE.
+//   - Excessive HPF_HOLD baseline drift while IDLE (1.70: gated to
+//     cfg.check_drift == true, i.e., HPF_HOLD only; disabled in HPF_TRACK):
+//     if the 256-sample block mean deviates from base_code by >= 3/4 *
+//     thr_low_delta for >= 25 consecutive blocks (~51.2 ms @ 125 ksps),
+//     returns DSHOT_ADC_DRIFT_FAULT so shot.c cleanly disarms to SHOT_IDLE.
+//     When cfg.check_drift == false (HPF_TRACK), idle_blk_n and
+//     idle_drift_blks remain 0 and DSHOT_ADC_DRIFT_FAULT is never returned.
 // ---------------------------------------------------------------------------
 
 #define DETECT_ADC_THR_HIGH_DEFAULT     180u   // +145 mV above baseline
@@ -282,7 +285,7 @@ bool detect_shot_poll_bounded(detect_shot_fsm_t *fsm,
 
 typedef enum {
     DSHOT_ADC_SYNC_QUIET = 0, // pre-arm / post-overrun quiet sync: wait for ch5 <= thr_low
-    DSHOT_ADC_IDLE,           // armed & quiet: watching for ch5 >= thr_high and HPF drift
+    DSHOT_ADC_IDLE,           // armed & quiet: watching for ch5 >= thr_high (and drift when check_drift)
     DSHOT_ADC_IN_PULSE,       // active pulse: crossed >= thr_high, waiting for <= thr_low
     DSHOT_ADC_QUIET_WAIT,     // fell <= thr_low: confirming quiet_us without re-crossing
     DSHOT_ADC_BLOCKED_WAIT,   // pulse exceeded 28 ms ceiling: discarded, waiting for quiet clear
@@ -291,7 +294,7 @@ typedef enum {
 typedef enum {
     DSHOT_ADC_NONE = 0,       // batch processed cleanly, no event emitted
     DSHOT_ADC_EMITTED,        // qualifying pass closed and populated in *ev_out
-    DSHOT_ADC_DRIFT_FAULT,    // sustained HPF_HOLD baseline drift in IDLE -> disarm to SHOT_IDLE
+    DSHOT_ADC_DRIFT_FAULT,    // sustained HPF_HOLD baseline drift in IDLE (check_drift) -> disarm to SHOT_IDLE
 } detect_adc_step_t;
 
 typedef struct {
@@ -299,6 +302,7 @@ typedef struct {
     uint32_t quiet_us;        // required uninterrupted <= thr_low window (default 50 us)
     uint16_t thr_high_delta;  // rising threshold delta above base_code (codes)
     uint16_t thr_low_delta;   // falling threshold delta above base_code (codes)
+    bool     check_drift;     // enable DSHOT_ADC_DRIFT_FAULT in IDLE (HPF_HOLD only; default true)
 } detect_adc_cfg_t;
 
 typedef struct {
@@ -348,8 +352,8 @@ void detect_adc_note_overrun(detect_adc_fsm_t *fsm);
 // adc_armed_read_ch5_since(). Returns DSHOT_ADC_EMITTED on the exact sample
 // where quiet_us confirms a qualifying pulse (stopping early and storing the
 // number of samples consumed in *consumed_out when non-NULL),
-// DSHOT_ADC_DRIFT_FAULT if sustained HPF_HOLD idle baseline drift is detected,
-// or DSHOT_ADC_NONE otherwise.
+// DSHOT_ADC_DRIFT_FAULT if cfg.check_drift is true (HPF_HOLD) and sustained
+// idle baseline drift is detected, or DSHOT_ADC_NONE otherwise.
 detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
                                         const uint16_t *samples,
                                         size_t count,

@@ -1789,11 +1789,31 @@ static bool option_b_schmitt_dry_arm_drift_blocked_and_no_pio2(void) {
     shot_step();
     CHECK(shot_state() == SHOT_ARMED && shot_last_ref() == NULL);
 
-    // 3. Sustained HPF_HOLD idle baseline drift (base=100, thr_low=190 -> drift limit = +67 -> 175)
-    //    for 25 * 256 = 6400 samples (~51.2 ms) cleanly disarms to SHOT_IDLE!
+    // 2b. v1.70: Default HPF_TRACK ignores idle drift fault across sustained > 200 ms
+    //     sub-threshold reflections (+75 codes >= 67, < thr_high 280): STAYS ARMED!
+    CHECK(g_hpf_mode == HPF_TRACK);
+    g_custom_ch5_val = 175u; g_custom_ch5_rem = 26000u; // 208 ms > 200 ms
+    for (int i = 0; i < 30 && g_custom_ch5_rem > 0u; i++) shot_step();
+    CHECK(shot_state() == SHOT_ARMED && gpio_get_out_level(PIN_SYSTEM_READY));
+    CHECK(shot_last_disarm()->reason == SHOT_DISARM_NONE);
+    CHECK(shot_arm(false) && shot_state() == SHOT_IDLE);
+
+    // 3. Explicit HPF_HOLD: sustained idle baseline drift (base=100, thr_low=190 ->
+    //    drift limit = +67 -> 175) for 25 * 256 = 6400 samples (~51.2 ms) cleanly
+    //    disarms to SHOT_IDLE with SHOT_DISARM_ARMED_DRIFT_FAULT!
+    {
+        shot_cfg_t c = *shot_cfg();
+        c.armed_hpf_mode = HPF_HOLD;
+        shot_set_cfg(&c);
+    }
+    CHECK(shot_arm(true) && shot_state() == SHOT_ARMED && g_hpf_mode == HPF_HOLD);
+    g_custom_ch5_val = 100u; g_custom_ch5_rem = 16u;
+    shot_step();
+    CHECK(shot_state() == SHOT_ARMED);
     g_custom_ch5_val = 175u; g_custom_ch5_rem = 6656u;
     for (int i = 0; i < 12 && shot_state() == SHOT_ARMED; i++) shot_step();
     CHECK(shot_state() == SHOT_IDLE);
+    CHECK(shot_last_disarm()->reason == SHOT_DISARM_ARMED_DRIFT_FAULT);
     CHECK(g_hpf_mode == HPF_TRACK && g_adc_mode == ADC_MODE_IDLE && !g_shot_adc_owned);
     CHECK(!gpio_get_out_level(PIN_SYSTEM_READY));
     return true;

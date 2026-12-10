@@ -392,18 +392,18 @@ bool shot_arm(bool on) {
             return false;
         }
 
+        const hpf_mode_t prev_hpf = detect_hpf_mode();
+        const hpf_mode_t want_hpf = (s_cfg.armed_hpf_mode == HPF_HOLD) ? HPF_HOLD : HPF_TRACK;
         const detect_adc_cfg_t acfg = {
             .min_transit_us = s_cfg.min_transit_us,
             .quiet_us       = s_cfg.quiet_us,
             .thr_high_delta = s_cfg.thr_high_delta,
             .thr_low_delta  = s_cfg.thr_low_delta,
+            .check_drift    = (want_hpf == HPF_HOLD),
         };
         if (!detect_adc_init(&s_adc_fsm, &acfg, base_code)) {
             return false;
         }
-
-        const hpf_mode_t prev_hpf = detect_hpf_mode();
-        const hpf_mode_t want_hpf = (s_cfg.armed_hpf_mode == HPF_HOLD) ? HPF_HOLD : HPF_TRACK;
 
         // Apply configured armed HPF mode (default HPF_TRACK; optional HPF_HOLD).
         if (!detect_hpf_set(want_hpf)) return false;
@@ -1492,7 +1492,7 @@ void shot_step(void) {
         // minimum dwell (250 ms) AND SHOT_LIVE_SETTLE_REQ_CONSEC (3) consecutive
         // 100 ms-spaced ch5 windows prove flat baseline stability (step drift <= 6
         // codes / 100 ms, 300 ms total span <= 12 codes, p2p <= 64 codes), or
-        // cleanly disarms at 5.0 s max timeout with a self-explaining disarm record.
+        // cleanly disarms at 10.0 s max timeout with a self-explaining disarm record.
         gpio_put(PIN_SYSTEM_READY, 0);
         const bool ok = s_shot_live &&
                         power_rails_ready() && fault_current() == FAULT_NONE &&
@@ -1585,6 +1585,7 @@ void shot_step(void) {
                         .quiet_us       = s_cfg.quiet_us,
                         .thr_high_delta = s_cfg.thr_high_delta,
                         .thr_low_delta  = s_cfg.thr_low_delta,
+                        .check_drift    = (s_armed_hpf == HPF_HOLD),
                     };
                     if (!detect_adc_init(&s_adc_fsm, &acfg, (uint16_t)mean_v) ||
                         !detect_hpf_set(s_armed_hpf) ||
@@ -1664,7 +1665,7 @@ void shot_step(void) {
                 batch.first_group, batch.t_first_min_us, batch.t_first_max_us,
                 batch.rate_hz, &ev, NULL);
             if (step == DSHOT_ADC_DRIFT_FAULT) {
-                // Owner-confirmed drift policy: cleanly disarm to SHOT_IDLE.
+                // Owner-confirmed 1.70 drift policy (HPF_HOLD only): cleanly disarm to SHOT_IDLE.
                 disarm_armed_to_idle(SHOT_DISARM_ARMED_DRIFT_FAULT, s_adc_fsm.base_code);
                 break;
             }

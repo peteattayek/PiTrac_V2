@@ -1457,6 +1457,40 @@ static bool v169_cli_disarm_reason_tmo_default_and_aperiodic_prof(void) {
     return true;
 }
 
+// v1.70 Item 3 (1.69 r3 N2): `shot cfg tmo` error message prints the actual
+// enforced board.h range (`10..50000 us`), rejecting out-of-range and malformed
+// values while accepting exact boundary endpoints `10` and `50000`.
+static bool v170_cli_shot_cfg_tmo_range_error(void) {
+    boot_all();
+    CHECK(shot_cfg()->cam_timeout_us == SHOT_CAM_TIMEOUT_DEFAULT);
+
+    // Below CAM_TIMEOUT_MIN_US (10): rejected with exact "10..50000 us" range.
+    run_cli("shot cfg tmo 9");
+    CHECK(shot_cfg()->cam_timeout_us == SHOT_CAM_TIMEOUT_DEFAULT);
+    CHECK(strstr(g_out, "ERR: tmo '9' -- want 10..50000 us. Nothing was changed.") != NULL);
+    CHECK(strstr(g_out, "100..500000") == NULL && strstr(g_out, "10u") == NULL);
+
+    // Above CAM_TIMEOUT_MAX_US (50000): rejected with exact "10..50000 us" range.
+    run_cli("shot cfg tmo 50001");
+    CHECK(shot_cfg()->cam_timeout_us == SHOT_CAM_TIMEOUT_DEFAULT);
+    CHECK(strstr(g_out, "ERR: tmo '50001' -- want 10..50000 us. Nothing was changed.") != NULL);
+
+    // Non-numeric & trailing garbage rejected cleanly:
+    run_cli("shot cfg tmo 1000x");
+    CHECK(shot_cfg()->cam_timeout_us == SHOT_CAM_TIMEOUT_DEFAULT);
+    CHECK(strstr(g_out, "10..50000 us") != NULL);
+    run_cli("shot cfg tmo 1000 extra");
+    CHECK(shot_cfg()->cam_timeout_us == SHOT_CAM_TIMEOUT_DEFAULT);
+    CHECK(strstr(g_out, "updated") == NULL);
+
+    // Exact boundary values CAM_TIMEOUT_MIN_US (10) and CAM_TIMEOUT_MAX_US (50000) succeed!
+    run_cli("shot cfg tmo 10");
+    CHECK(strstr(g_out, "updated") != NULL && shot_cfg()->cam_timeout_us == CAM_TIMEOUT_MIN_US);
+    run_cli("shot cfg tmo 50000");
+    CHECK(strstr(g_out, "updated") != NULL && shot_cfg()->cam_timeout_us == CAM_TIMEOUT_MAX_US);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -1471,6 +1505,7 @@ int main(int argc, char **argv) {
         TEST(option_b_shot_cfg_thresholds_and_guards),
         TEST(v168_cli_hpf_clip_mic_cfg_and_last),
         TEST(v169_cli_disarm_reason_tmo_default_and_aperiodic_prof),
+        TEST(v170_cli_shot_cfg_tmo_range_error),
 #undef TEST
     };
     if (argc == 2) {

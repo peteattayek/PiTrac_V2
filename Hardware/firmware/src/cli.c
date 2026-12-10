@@ -3540,7 +3540,9 @@ static void cmd_shot(int argc, char **argv) {
         } else if (argc == 4 && !strcmp(argv[2], "tmo")) {
             uint32_t us = 0u;
             if (!parse_u32_in(argv[3], CAM_TIMEOUT_MIN_US, CAM_TIMEOUT_MAX_US, &us)) {
-                bad_arg("tmo", argv[3], "100..500000 us"); return;
+                printf("ERR: tmo '%s' -- want %u..%u us. Nothing was changed.\n",
+                       argv[3], (unsigned)CAM_TIMEOUT_MIN_US, (unsigned)CAM_TIMEOUT_MAX_US);
+                return;
             }
             c.cam_timeout_us = us;
         } else if (argc == 4 && !strcmp(argv[2], "thr_high")) {

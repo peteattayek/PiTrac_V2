@@ -31,6 +31,7 @@ import socket
 import stat
 import struct
 import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Tuple
@@ -618,6 +619,27 @@ class BoardDaemonCore:
         """Always issue explicit `shot disarm` on Protocol 5+ and verify MCU reports idle/fault-free."""
         try:
             link = self._ensure_link_locked()
+            # If the MCU already disarmed itself (e.g. ARMED_DRIFT_FAULT or SETTLE_TIMEOUT),
+            # capture the board's `shot` diagnostic snapshot BEFORE `shot disarm` runs.
+            if (
+                self.leases.shot_armed
+                and self._capabilities.detected_dry_pass_arm
+                and self._capabilities.ticketed_cli
+                and not self._effective_shot_armed_locked(self._clock_ms())
+            ):
+                try:
+                    diag = self._run_ticketed_cli_locked("shot", intent="disarm_shot_diag")
+                    if _cli_result_ok_clean(diag):
+                        summary = " | ".join(
+                            ln.strip()
+                            for ln in diag["output"].splitlines()
+                            if ln.strip().startswith(("shot state", "shot disarm"))
+                        )
+                        if summary:
+                            sys.stderr.write(f"[pitrac-boardd] auto-disarm diag: {summary}\n")
+                            sys.stderr.flush()
+                except Exception:
+                    pass
             # Always send `shot disarm` on Protocol 5+ regardless of in-memory `shot_armed`,
             # so MCU state is authoritative even across daemon restarts or state drift.
             if self._capabilities.detected_dry_pass_arm and self._capabilities.ticketed_cli:

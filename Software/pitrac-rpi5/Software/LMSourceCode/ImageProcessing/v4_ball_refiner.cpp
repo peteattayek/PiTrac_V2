@@ -489,6 +489,34 @@ RefinedBallCircle RefineBallCircleSubpixel(
         });
     }
 
+    // Measure honest limb transition width (blur_px) along valid bright-limb rays near the
+    // YOLO circle BEFORE the strict circle-center refinement gates may defer back to YOLO's
+    // (cx, cy, r). On real garage/mat frames, bright floor or neighbor occlusion often leaves
+    // 25-48% of the perimeter transitioning cleanly to dark background: preserving YOLO's
+    // center (refined=false) protects stereo epipolar geometry, while still reporting the
+    // measured limb sharpness (sharp 7-10 us balls < 6 px pass spin, smeared 35 us balls
+    // > 6 px reject spin, and flat/missing-crossing frames stay NaN fail-closed).
+    {
+        const double limb_tol = std::max(3.0, 0.08 * r0);
+        std::vector<double> limb_blurs;
+        limb_blurs.reserve(edges.size());
+        int matched_limb = 0;
+        for (const auto& e : edges) {
+            const double d_yolo = std::abs(std::hypot(e.x - initial.cx_px, e.y - initial.cy_px) - r0);
+            if (d_yolo <= limb_tol) {
+                ++matched_limb;
+                if (std::isfinite(e.blur_px)) {
+                    limb_blurs.push_back(e.blur_px);
+                }
+            }
+        }
+        const int min_blur_rays = std::max(10, cfg.min_inliers / 2);
+        if (matched_limb >= min_blur_rays &&
+            static_cast<int>(limb_blurs.size()) >= std::max(1, (matched_limb + 1) / 2)) {
+            result.detection.blur_px = Percentile(limb_blurs, 0.50);
+        }
+    }
+
     if (static_cast<int>(edges.size()) < cfg.min_inliers) {
         return result;
     }

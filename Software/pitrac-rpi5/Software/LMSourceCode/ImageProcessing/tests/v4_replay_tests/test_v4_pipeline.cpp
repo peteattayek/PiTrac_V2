@@ -2619,6 +2619,47 @@ void TestBallRefinerNeighborExclusionAndTurfGuard() {
     CHECK_NEAR(occ_res.detection.cx_px, occ_init.cx_px, 1e-9, "Rejected fit must preserve YOLO cx");
     CHECK_NEAR(occ_res.detection.cy_px, occ_init.cy_px, 1e-9, "Rejected fit must preserve YOLO cy");
     CHECK_NEAR(occ_res.detection.radius_px, occ_init.radius_px, 1e-9, "Rejected fit must preserve YOLO r");
+    CHECK(std::isfinite(occ_res.detection.blur_px) && occ_res.detection.blur_px < 4.0,
+          "Sharp short-arc ball preserving YOLO center must still report finite sharp blur_px (got " +
+              std::to_string(occ_res.detection.blur_px) + ")");
+
+    // Same ~150 deg short-arc geometry with heavy 11.2 px motion blur must STILL preserve
+    // YOLO center (refined=false) AND measure blur_px > 6.0 so EstimateSameCameraSpin rejects it!
+    RawFrame occ_blur{};
+    occ_blur.valid = true;
+    occ_blur.width = 1600;
+    occ_blur.height = 1400;
+    occ_blur.bytes_per_line = 1600;
+    occ_blur.bytes_used = static_cast<size_t>(occ_blur.width) * static_cast<size_t>(occ_blur.height);
+    occ_blur.format = CapturePixelFormat::kGrey8;
+    occ_blur.data.assign(occ_blur.bytes_used, 16u);
+    const double sigma_occ = 11.2 / 2.563103;
+    for (int y = 480; y <= 720; ++y) {
+        uint8_t* row = occ_blur.data.data() + static_cast<size_t>(y) * occ_blur.bytes_per_line;
+        for (int x = 480; x <= 720; ++x) {
+            const double dx = static_cast<double>(x) - ocx;
+            const double dy = static_cast<double>(y) - ocy;
+            const double d = std::hypot(dx, dy);
+            const double alpha = 0.5 * std::erfc((d - orad) / (std::sqrt(2.0) * sigma_occ));
+            uint8_t px = static_cast<uint8_t>(std::clamp(std::llround(16.0 + alpha * 180.0), 0LL, 255LL));
+            if (dy > 5.0 || dx < -15.0) {
+                px = std::max<uint8_t>(px, 196u);
+            }
+            row[x] = px;
+        }
+    }
+    const RefinedBallCircle occ_blur_res = RefineBallCircleSubpixel(occ_blur, occ_init);
+    CHECK(!occ_blur_res.refined, "Blurred short-arc ball must also preserve YOLO center");
+    CHECK(std::isfinite(occ_blur_res.detection.blur_px) && occ_blur_res.detection.blur_px > 7.5,
+          "Blurred short-arc ball preserving YOLO center must still report > 7.5 px blur (got " +
+              std::to_string(occ_blur_res.detection.blur_px) + ")");
+    SameCameraSpinInput occ_spin_in{};
+    occ_spin_in.role_1 = CameraRole::kCam0;
+    occ_spin_in.role_2 = CameraRole::kCam0;
+    occ_spin_in.dt_sec = 0.002;
+    occ_spin_in.quality = {0.95f, 0.85, 0.0, false, occ_blur_res.detection.blur_px};
+    CHECK(!EstimateSameCameraSpin(occ_spin_in).valid,
+          "Blurred short-arc ball must still fail spin motion-blur gate");
 }
 
 // ---------------------------------------------------------------------------

@@ -420,11 +420,24 @@ target_link_libraries(pitrac
 #     default mixed 2x10 + 3x35 us (5 pulses, 1.125 mC, 268 mm nominal with Phase B
 #     tail-slack safety retiming across 2..100 m/s), and exact non-uniform LUT
 #     slot_coeff in plan_interval_consistent().
+# 1.70 (2026-12-10): Owner-approved HPF_TRACK drift-fault gating, 10.0 s live
+# settle timeout, and 1.69 r3 N2 CLI error range fix:
+#   - Item 1: add `bool check_drift` to detect_adc_cfg_t (default true in
+#     detect_adc_cfg_default()) and gate DSHOT_ADC_DRIFT_FAULT in
+#     detect_adc_feed_batch() strictly to HPF_HOLD (`check_drift = (hpf == HPF_HOLD)`
+#     in both dry shot_arm() and live SHOT_SETTLING -> SHOT_ARMED), eliminating
+#     false HPF_TRACK disarms during golfer-setup reflections and post-BLOCKED_WAIT
+#     tau=0.653 s decay tails while keeping HPF_HOLD drift-fault protection intact.
+#   - Item 2: raise SHOT_LIVE_SETTLE_MAX_US from 5.0 s to 10.0 s (keeping all 1.69
+#     stability criteria unchanged; requires raising Pi-side pitrac-boardd
+#     LIVE_SETTLE_GRACE_MS from 5500 to 10500 ms before live deployment).
+#   - Item 3: fix `shot cfg tmo` rejected-arg error text to print the actual
+#     board.h range `10..50000 us` (1.69 r3 N2).
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 69)
+set(PITRAC_FW_VERSION_MINOR 70)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # Try before you buy (fw_update.h): the boot ROM runs this image only on a

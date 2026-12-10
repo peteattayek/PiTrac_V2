@@ -126,12 +126,14 @@ void shot_set_cfg(const shot_cfg_t *cfg);
 // F7/F8: Monitored post-beam-on optical baseline settling criteria in HPF_TRACK
 // before live `shot arm live` enters SHOT_ARMED and asserts READY. Because the
 // board HPF has tau = 0.653 s (cli.c:69-79), exiting on 16 codes/20 ms (800
-// codes/s) exited prematurely at ~470 codes and tripped DSHOT_ADC_DRIFT_FAULT.
-// Requiring 250 ms minimum dwell, 100 ms probe spacing, <= 6 codes/100 ms
-// (<= 60 codes/s -> residual ~39 codes on tau=0.653 s), 3 consecutive flat
-// intervals (300 ms), and total 300 ms span <= 12 codes converges cleanly to
-// residual < 25 codes (< default drift_limit = 67) in ~2.4-3.1 s (< 5.0 s cap)
-// while rejecting non-monotonic post-strobe bounces.
+// codes/s) exited prematurely at ~470 codes. Requiring 250 ms minimum dwell,
+// 100 ms probe spacing, <= 6 codes/100 ms (<= 60 codes/s -> residual ~39 codes
+// on tau=0.653 s), 3 consecutive flat intervals (300 ms), and total 300 ms span
+// <= 12 codes converges cleanly to residual < 25 codes in ~2.4-3.1 s while
+// rejecting non-monotonic post-strobe bounces. The 10.0 s hard cap (raised from
+// 5.0 s in 1.70) gives a golfer ample time to settle/address the ball after
+// arming without timing out. (In 1.70, DSHOT_ADC_DRIFT_FAULT is gated strictly
+// to HPF_HOLD.)
 #define SHOT_LIVE_SETTLE_MIN_US          250000u   // 250 ms minimum dwell in HPF_TRACK
 #define SHOT_LIVE_SETTLE_US              SHOT_LIVE_SETTLE_MIN_US
 #define SHOT_LIVE_SETTLE_STEP_US         100000u   // 100 ms spacing between baseline probes
@@ -140,7 +142,7 @@ void shot_set_cfg(const shot_cfg_t *cfg);
 #define SHOT_LIVE_SETTLE_MAX_SPAN_CODES      12u   // max excursion across the 300 ms flat run
 #define SHOT_LIVE_SETTLE_MAX_P2P_CODES       64u   // max peak-to-peak excursion within 2.048 ms
 #define SHOT_LIVE_SETTLE_REQ_CONSEC           3u   // 3 consecutive stable 100 ms intervals (300 ms flat)
-#define SHOT_LIVE_SETTLE_MAX_US         5000000u   // 5.0 s (> 7.6 * tau) hard settle timeout
+#define SHOT_LIVE_SETTLE_MAX_US        10000000u   // 10.0 s (> 15.3 * tau) hard settle timeout
 
 typedef enum {
     SHOT_DISARM_NONE = 0,

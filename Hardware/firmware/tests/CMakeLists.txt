@@ -336,6 +336,7 @@ if(PITRAC_PIOASM)
             option_b_shot_cfg_thresholds_and_guards
             v168_cli_hpf_clip_mic_cfg_and_last
             v169_cli_disarm_reason_tmo_default_and_aperiodic_prof
+            v170_cli_shot_cfg_tmo_range_error
         )
             add_test(NAME cliopt.${test} COMMAND cli_optical_test ${test})
         endforeach()
@@ -994,6 +995,7 @@ foreach(test IN ITEMS
     option_b_board5_real_seq24_and_seq28_regression
     v168_clip_frac_q8_and_zero_bounds
     v168_mic_onset_scoring_and_bit15_safety
+    v170_adc_check_drift_policy
 )
     add_test(NAME dshot.${test} COMMAND detect_shot_test ${test})
 endforeach()

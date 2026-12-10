@@ -356,6 +356,7 @@ void detect_adc_cfg_default(detect_adc_cfg_t *cfg) {
     cfg->quiet_us       = DETECT_SHOT_QUIET_US_DEFAULT;
     cfg->thr_high_delta = DETECT_ADC_THR_HIGH_DEFAULT;
     cfg->thr_low_delta  = DETECT_ADC_THR_LOW_DEFAULT;
+    cfg->check_drift    = true;
 }
 
 static void adc_clear_candidate(detect_adc_fsm_t *fsm) {
@@ -488,7 +489,7 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
                 adc_start_segment(fsm, g_k, v, rate_hz);
                 fsm->pulse_peak        = v;
                 fsm->fragments         = 1u;
-            } else {
+            } else if (fsm->cfg.check_drift) {
                 fsm->idle_blk_sum += (uint32_t)v;
                 fsm->idle_blk_n++;
                 if (fsm->idle_blk_n >= DETECT_ADC_DRIFT_BLOCK_SAMPLES) {

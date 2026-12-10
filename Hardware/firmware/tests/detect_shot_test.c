@@ -2744,6 +2744,129 @@ static bool v168_mic_onset_scoring_and_bit15_safety(void) {
     return true;
 }
 
+// v1.70 Item 1: DSHOT_ADC_DRIFT_FAULT is gated strictly to cfg.check_drift == true
+// (HPF_HOLD; default true in detect_adc_cfg_default()). When check_drift == false
+// (HPF_TRACK), idle_blk_n and idle_drift_blks remain 0 across sustained golfer-setup
+// reflections and post-BLOCKED_WAIT tau=0.653 s decay tails while preserving all
+// other Schmitt FSM guards (SYNC_QUIET, hysteresis, min_transit, quiet_us, 28 ms
+// BLOCKED_WAIT, group continuity, and bit-15 poison).
+static bool v170_adc_check_drift_policy(void) {
+    detect_adc_cfg_t cfg;
+    memset(&cfg, 0, sizeof cfg);
+    detect_adc_cfg_default(&cfg);
+    CHECK(cfg.check_drift == true);
+
+    detect_adc_fsm_t fsm;
+    detect_shot_event_t ev;
+    uint16_t buf[256];
+
+    // 1. Default init (NULL cfg) enables check_drift and trips on sustained +/-75 drift.
+    CHECK(detect_adc_init(&fsm, NULL, 100u));
+    CHECK(fsm.cfg.check_drift == true);
+    uint64_t g = 0u;
+    buf[0] = 100u;
+    CHECK(detect_adc_feed_batch(&fsm, buf, 1u, g, 10000u, 10000u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
+    g += 1u;
+    for (size_t i = 0u; i < 256u; i++) buf[i] = 175u; // +75 >= drift_limit (67)
+    detect_adc_step_t st = DSHOT_ADC_NONE;
+    for (int b = 0; b < 30 && st == DSHOT_ADC_NONE; b++) {
+        st = detect_adc_feed_batch(&fsm, buf, 256u, g, 10000u + g * 8u, 10000u + g * 8u,
+                                   125000u, &ev, NULL);
+        g += 256u;
+    }
+    CHECK(st == DSHOT_ADC_DRIFT_FAULT && fsm.drift_faults == 1u);
+
+    // 2. check_drift = false (HPF_TRACK): sustained reflections inside
+    //    [0.75 * thr_low_delta, thr_high_delta) and downward drift NEVER trip drift fault.
+    detect_adc_cfg_default(&cfg);
+    cfg.check_drift = false;
+    CHECK(detect_adc_init(&fsm, &cfg, 100u)); // thr_low = 190, thr_high = 280, drift_limit = 67
+    CHECK(!fsm.cfg.check_drift);
+    g = 0u;
+    buf[0] = 100u;
+    CHECK(detect_adc_feed_batch(&fsm, buf, 1u, g, 10000u, 10000u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
+    CHECK(fsm.state == DSHOT_ADC_IDLE);
+    g += 1u;
+
+    const uint16_t levels[3] = { 175u, 250u, 25u }; // +75, +150 (in deadband), -75
+    for (size_t li = 0u; li < 3u; li++) {
+        for (size_t i = 0u; i < 256u; i++) buf[i] = levels[li];
+        // 120 blocks = 30,720 samples = 245.76 ms (> 200 ms, ~4.8x drift window)
+        for (int b = 0; b < 120; b++) {
+            st = detect_adc_feed_batch(&fsm, buf, 256u, g, 10000u + g * 8u, 10000u + g * 8u,
+                                       125000u, &ev, NULL);
+            CHECK(st == DSHOT_ADC_NONE && fsm.state == DSHOT_ADC_IDLE);
+            CHECK(fsm.idle_blk_n == 0u && fsm.idle_blk_sum == 0u &&
+                  fsm.idle_drift_blks == 0u && fsm.drift_faults == 0u);
+            g += 256u;
+        }
+    }
+
+    // 3. > 28 ms BLOCKED_WAIT followed by tau = 0.653 s decay tail from thr_low (190)
+    //    down through 0.75 * thr_low (167, taking 192.7 ms > 188 ms) stays armed in IDLE
+    //    with idle_blk_n == 0 and idle_drift_blks == 0, then triggers cleanly on a ball!
+    for (size_t i = 0u; i < 256u; i++) buf[i] = 2000u;
+    for (int b = 0; b < 16; b++) { // 16 * 2.048 ms = 32.77 ms > 28 ms
+        st = detect_adc_feed_batch(&fsm, buf, 256u, g, 10000u + g * 8u, 10000u + g * 8u,
+                                   125000u, &ev, NULL);
+        CHECK(st == DSHOT_ADC_NONE);
+        g += 256u;
+    }
+    CHECK(fsm.state == DSHOT_ADC_BLOCKED_WAIT && fsm.blocked_discarded == 1u);
+
+    // Numerical premise check: tau = 0.653 s decay from base+90 (190) stays >= base+67 (167)
+    // past 188 ms (>> 51.2 ms DETECT_ADC_DRIFT_BLOCKS window) and decays below 167 by 300 ms.
+    const uint16_t v_0ms   = (uint16_t)llround(100.0 + 90.0 * exp(0.0));
+    const uint16_t v_188ms = (uint16_t)llround(100.0 + 90.0 * exp(-0.188 / 0.653));
+    const uint16_t v_300ms = (uint16_t)llround(100.0 + 90.0 * exp(-0.300 / 0.653));
+    CHECK(v_0ms == 190u && v_188ms >= 167u && v_300ms < 167u);
+
+    const uint64_t g_decay0 = g;
+    for (int b = 0; b < 147; b++) { // ~301 ms decay tail
+        for (size_t i = 0u; i < 256u; i++) {
+            const double dt_s = (double)((g + (uint64_t)i) - g_decay0) / 125000.0;
+            buf[i] = (uint16_t)llround(100.0 + 90.0 * exp(-dt_s / 0.653));
+        }
+        st = detect_adc_feed_batch(&fsm, buf, 256u, g, 10000u + g * 8u, 10000u + g * 8u,
+                                   125000u, &ev, NULL);
+        CHECK(st == DSHOT_ADC_NONE && fsm.state == DSHOT_ADC_IDLE);
+        CHECK(fsm.idle_blk_n == 0u && fsm.idle_drift_blks == 0u && fsm.drift_faults == 0u);
+        g += 256u;
+    }
+
+    // Real 1000 us ball pass right after the decay tail triggers cleanly!
+    for (size_t i = 0u; i < 16u; i++) buf[i] = 100u;
+    for (size_t i = 16u; i < 141u; i++) buf[i] = 2000u; // 125 samples = 1000 us
+    for (size_t i = 141u; i < 256u; i++) buf[i] = 100u;
+    size_t consumed = 0u;
+    st = detect_adc_feed_batch(&fsm, buf, 256u, g, 10000u + g * 8u, 10000u + g * 8u,
+                               125000u, &ev, &consumed);
+    CHECK(st == DSHOT_ADC_EMITTED && ev.seq == 1u && ev.fragments == 1u);
+    CHECK(ev.cmp_transit_us >= 990u && ev.cmp_transit_us <= 1010u);
+    CHECK(fsm.drift_faults == 0u && fsm.idle_blk_n == 0u && fsm.idle_drift_blks == 0u);
+
+    // 4. All non-drift guards remain intact when check_drift == false:
+    //    SYNC_QUIET requires <= thr_low, group gap and bit-15 poison fail closed.
+    CHECK(detect_adc_init(&fsm, &cfg, 100u));
+    CHECK(fsm.state == DSHOT_ADC_SYNC_QUIET);
+    for (size_t i = 0u; i < 32u; i++) buf[i] = 500u; // > thr_low: stays SYNC_QUIET
+    CHECK(detect_adc_feed_batch(&fsm, buf, 32u, 0u, 10000u, 10000u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
+    CHECK(fsm.state == DSHOT_ADC_SYNC_QUIET);
+    buf[0] = 190u; // exact thr_low -> transitions to IDLE
+    for (size_t i = 1u; i < 20u; i++) buf[i] = 500u;
+    CHECK(detect_adc_feed_batch(&fsm, buf, 20u, 32u, 10256u, 10256u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
+    CHECK(fsm.state == DSHOT_ADC_IN_PULSE);
+    for (size_t i = 0u; i < 16u; i++) buf[i] = 100u;
+    // Group gap (expected 52, pass 80) mid-pulse fails closed: 0 shots!
+    CHECK(detect_adc_feed_batch(&fsm, buf, 16u, 80u, 10640u, 10640u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
+    CHECK(fsm.overruns == 1u && fsm.seq == 0u && fsm.state == DSHOT_ADC_IDLE);
+    // Bit-15 poison mid-pulse fails closed to SYNC_QUIET!
+    buf[0] = 500u; buf[1] = 0x8000u;
+    CHECK(detect_adc_feed_batch(&fsm, buf, 2u, 96u, 10768u, 10768u, 125000u, &ev, &consumed) == DSHOT_ADC_NONE);
+    CHECK(consumed == 2u && fsm.overruns == 2u && fsm.state == DSHOT_ADC_SYNC_QUIET);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -2776,6 +2899,7 @@ int main(int argc, char **argv) {
         TEST(option_b_board5_real_seq24_and_seq28_regression),
         TEST(v168_clip_frac_q8_and_zero_bounds),
         TEST(v168_mic_onset_scoring_and_bit15_safety),
+        TEST(v170_adc_check_drift_policy),
 #undef TEST
     };
     if (argc == 2) {

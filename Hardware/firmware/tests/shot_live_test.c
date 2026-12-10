@@ -3363,15 +3363,25 @@ static bool wp5_v148_f7_monitored_baseline_settling(void) {
         CHECK(g_hpf_mode == HPF_TRACK && !detect_armed() && gpio_get_out_level(PIN_SYSTEM_READY));
     }
 
-    // (b) Never-settling oscillating ch5 baseline: NEVER enters SHOT_ARMED and
-    //     cleanly times out at SHOT_LIVE_SETTLE_MAX_US (5.0 s) back to SHOT_IDLE!
+    // (b) Never-settling oscillating ch5 baseline: stays SHOT_SETTLING past old
+    //     5.0 s cap and cleanly times out at SHOT_LIVE_SETTLE_MAX_US (10.0 s)!
+    _Static_assert(SHOT_LIVE_SETTLE_MAX_US == 10000000u,
+                   "v1.70: live settle hard cap must be 10.0 s");
     {
         reset_all(true);
         CHECK(arm_and_prove_live_gate(93u));
         g_armed_ch5_fn = oscillating_ch5;
         CHECK(shot_arm_live() && shot_state() == SHOT_SETTLING);
 
-        for (int i = 0; i < 520 && shot_state() == SHOT_SETTLING; i++) {
+        // Must remain SETTLING well past old 5.0 s cap (at 5.5 s)!
+        for (int i = 0; i < 550; i++) {
+            sim_advance_us(10000u);
+            pitrac_service();
+        }
+        CHECK(shot_state() == SHOT_SETTLING && shot_armed_live() && beam_enabled());
+        CHECK(!gpio_get_out_level(PIN_SYSTEM_READY));
+
+        for (int i = 0; i < 470 && shot_state() == SHOT_SETTLING; i++) {
             sim_advance_us(10000u);
             pitrac_service();
         }
@@ -3379,7 +3389,60 @@ static bool wp5_v148_f7_monitored_baseline_settling(void) {
         CHECK(!beam_enabled() && !detect_armed() && !gpio_get_out_level(PIN_SYSTEM_READY));
         CHECK(adc_engine_mode() == ADC_MODE_IDLE);
         CHECK(shot_last_disarm()->reason == SHOT_DISARM_SETTLE_TIMEOUT);
-        CHECK(shot_last_disarm()->elapsed_ms >= 4990u);
+        CHECK(shot_last_disarm()->elapsed_ms >= 9990u && shot_last_disarm()->elapsed_ms <= 10100u);
+    }
+
+    // (c) Quiet arriving between 5.0 s and 10.0 s (6.2 s noisy -> flat): settles cleanly!
+    {
+        reset_all(true);
+        CHECK(arm_and_prove_live_gate(93u));
+        const uint64_t t_arm = g_now_us;
+        g_armed_ch5_fn = oscillating_ch5;
+        CHECK(shot_arm_live() && shot_state() == SHOT_SETTLING);
+
+        for (int i = 0; i < 620; i++) {
+            sim_advance_us(10000u);
+            pitrac_service();
+        }
+        CHECK(shot_state() == SHOT_SETTLING && !gpio_get_out_level(PIN_SYSTEM_READY));
+
+        // Golfer finishes addressing the ball: ch5 goes quiet at 6.2 s -> settles ~6.55 s!
+        g_armed_ch5_fn  = NULL;
+        g_idle_ch5_code = 100u;
+        for (int i = 0; i < 100 && shot_state() == SHOT_SETTLING; i++) {
+            sim_advance_us(10000u);
+            pitrac_service();
+        }
+        const uint64_t settle_ms = (g_now_us - t_arm) / 1000u;
+        CHECK(shot_state() == SHOT_ARMED && shot_armed_live());
+        CHECK(gpio_get_out_level(PIN_SYSTEM_READY) && shot_last_disarm()->reason == SHOT_DISARM_NONE);
+        CHECK(settle_ms >= 6450u && settle_ms <= 6750u);
+    }
+
+    // (d) Paired-guard boundary right before 10.0 s: noisy until 9.3 s, then quiet ->
+    //     completes 300 ms flat window at ~9.65 s (< 10.0 s cap) and enters SHOT_ARMED!
+    {
+        reset_all(true);
+        CHECK(arm_and_prove_live_gate(93u));
+        const uint64_t t_arm = g_now_us;
+        g_armed_ch5_fn = oscillating_ch5;
+        CHECK(shot_arm_live() && shot_state() == SHOT_SETTLING);
+
+        for (int i = 0; i < 930; i++) {
+            sim_advance_us(10000u);
+            pitrac_service();
+        }
+        CHECK(shot_state() == SHOT_SETTLING);
+
+        g_armed_ch5_fn  = NULL;
+        g_idle_ch5_code = 100u;
+        for (int i = 0; i < 70 && shot_state() == SHOT_SETTLING; i++) {
+            sim_advance_us(10000u);
+            pitrac_service();
+        }
+        const uint64_t settle_ms = (g_now_us - t_arm) / 1000u;
+        CHECK(shot_state() == SHOT_ARMED && shot_armed_live());
+        CHECK(gpio_get_out_level(PIN_SYSTEM_READY) && settle_ms >= 9550u && settle_ms < 10000u);
     }
     return true;
 }
@@ -8521,14 +8584,21 @@ static bool option_b_live_clipped_ball_and_drift_and_blocked(void) {
     //    for > 52 ms -> cleanly disarms to SHOT_IDLE (beam OFF, ADC IDLE, HPF TRACK, READY 0)!
     reset_all(true);
     CHECK(arm_and_prove_live_gate(93u));
+    {
+        shot_cfg_t cfg;
+        shot_cfg_default(&cfg);
+        cfg.armed_hpf_mode = HPF_HOLD;
+        shot_set_cfg(&cfg);
+    }
     CHECK(arm_live_and_settle());
-    CHECK(shot_state() == SHOT_ARMED && beam_enabled());
+    CHECK(shot_state() == SHOT_ARMED && beam_enabled() && g_hpf_mode == HPF_HOLD);
     g_idle_ch5_code = 175u;
     for (int i = 0; i < 400 && shot_state() == SHOT_ARMED; i++) {
         sim_advance_us(200u);
         pitrac_service();
     }
     CHECK(shot_state() == SHOT_IDLE && !shot_armed_live());
+    CHECK(shot_last_disarm()->reason == SHOT_DISARM_ARMED_DRIFT_FAULT);
     CHECK(!beam_enabled() && detect_hpf_mode() == HPF_TRACK && adc_engine_mode() == ADC_MODE_IDLE);
     CHECK(!gpio_get_out_level(PIN_SYSTEM_READY));
     return true;
@@ -8714,10 +8784,20 @@ static uint16_t synth_v168_mic_ch7(uint64_t t_us) {
 }
 
 // ===========================================================================
-// Upgrade A (1.68): Live armed HPF mode (`track` default vs `hold` option),
+// Upgrade A (1.68 -> 1.70): Live armed HPF mode (`track` default vs `hold`),
 // SHOT_SETTLING stays HPF_TRACK in both modes, armed integrity monitor checks
-// bound s_armed_hpf, and DSHOT_ADC_DRIFT_FAULT stays active in HPF_TRACK!
+// bound s_armed_hpf, and (1.70 owner policy) DSHOT_ADC_DRIFT_FAULT is gated
+// strictly to HPF_HOLD while HPF_TRACK stays armed across sustained golfer-
+// setup reflections and post-BLOCKED_WAIT tau=0.653 s decay tails!
 // ===========================================================================
+static uint64_t g_v170_decay_t0_us = 0u;
+static uint16_t v170_post_block_decay_ch5(uint64_t t_us) {
+    const double dt_s = (t_us > g_v170_decay_t0_us)
+                      ? ((double)(t_us - g_v170_decay_t0_us) / 1e6) : 0.0;
+    const double v = 100.0 + 90.0 * exp(-dt_s / 0.653);
+    return (uint16_t)llround(v);
+}
+
 static bool v168_upgrade_a_live_hpf_track_hold_and_drift_fault(void) {
     // 1. Default HPF_TRACK: settles in TRACK, arms in TRACK, tamper to HOLD disarms cleanly.
     reset_all(true);
@@ -8731,6 +8811,7 @@ static bool v168_upgrade_a_live_hpf_track_hold_and_drift_fault(void) {
     CHECK(shot_state() == SHOT_IDLE && !shot_armed_live() && !beam_enabled());
     CHECK(g_hpf_mode == HPF_TRACK && gpio_get_out_level(PIN_HPF_TOGGLE) == (HPF_SEL_TRACK != 0));
     CHECK(!gpio_get_out_level(PIN_SYSTEM_READY));
+    CHECK(shot_last_disarm()->reason == SHOT_DISARM_ARMED_HOLD_LOST);
 
     // 2. Explicit HPF_HOLD: settles in TRACK, switches to HOLD on ARMED, tamper to TRACK disarms.
     reset_all(true);
@@ -8756,11 +8837,17 @@ static bool v168_upgrade_a_live_hpf_track_hold_and_drift_fault(void) {
     CHECK(!gpio_get_out_level(PIN_SYSTEM_READY));
     CHECK(shot_last_disarm()->reason == SHOT_DISARM_ARMED_HOLD_LOST);
 
-    // 3. Sustained baseline drift fault remains active as a true fault detector in HPF_TRACK!
+    // 3. Explicit HPF_HOLD: sustained baseline drift STILL trips SHOT_DISARM_ARMED_DRIFT_FAULT!
     reset_all(true);
     CHECK(arm_and_prove_live_gate(93u));
+    {
+        shot_cfg_t cfg;
+        shot_cfg_default(&cfg);
+        cfg.armed_hpf_mode = HPF_HOLD;
+        shot_set_cfg(&cfg);
+    }
     CHECK(arm_live_and_settle());
-    CHECK(shot_state() == SHOT_ARMED && g_hpf_mode == HPF_TRACK);
+    CHECK(shot_state() == SHOT_ARMED && g_hpf_mode == HPF_HOLD);
     g_idle_ch5_code = 175u; // +75 >= 3/4 * 90 (+67) while < thr_high (280)
     for (int i = 0; i < 400 && shot_state() == SHOT_ARMED; i++) {
         sim_advance_us(200u);
@@ -8769,6 +8856,85 @@ static bool v168_upgrade_a_live_hpf_track_hold_and_drift_fault(void) {
     CHECK(shot_state() == SHOT_IDLE && !shot_armed_live() && !beam_enabled());
     CHECK(shot_last_disarm()->reason == SHOT_DISARM_ARMED_DRIFT_FAULT);
     CHECK(shot_last_disarm()->last_drift >= 67u && shot_last_disarm()->base_code == 100u);
+
+    // 4. Default HPF_TRACK (1.70): stays armed across BOTH:
+    //    (4a) sustained [0.75 * thr_low, thr_high) golfer-setup reflections (> 200 ms), AND
+    //    (4b) a > 28 ms BLOCKED_WAIT followed by a tau = 0.653 s decay tail from thr_low (190)
+    //         down through 0.75 * thr_low (167, > 188 ms),
+    //    then triggers, refines, and fires a subsequent real ball pass cleanly live!
+    reset_all(true);
+    CHECK(arm_and_prove_live_gate(93u));
+    CHECK(arm_live_and_settle());
+    CHECK(shot_state() == SHOT_ARMED && shot_armed_live() && g_hpf_mode == HPF_TRACK);
+    CHECK(shot_last_disarm()->reason == SHOT_DISARM_NONE);
+
+    // (4a) Sustained golfer-setup reflection: base=100, thr_low=190, thr_high=280;
+    //      hold 220 codes (+120, well inside [0.75*90=+67, +180)) for 250 ms (> 200 ms).
+    g_idle_ch5_code = 220u;
+    for (int i = 0; i < 250; i++) {
+        sim_advance_us(1000u);
+        pitrac_service();
+        CHECK(shot_state() == SHOT_ARMED && shot_armed_live() && beam_enabled());
+    }
+    CHECK(gpio_get_out_level(PIN_SYSTEM_READY) && shot_last_disarm()->reason == SHOT_DISARM_NONE);
+
+    // (4b) > 28 ms BLOCKED_WAIT (35 ms at 2500 codes) followed by tau = 0.653 s decay
+    //      tail from thr_low (190) down through 0.75 * thr_low (167, > 188 ms):
+    g_idle_ch5_code = 2500u;
+    for (int i = 0; i < 175; i++) { // 35 ms > 28 ms DETECT_ADC_BLOCKED_MAX_US
+        sim_advance_us(200u);
+        pitrac_service();
+        CHECK(shot_state() == SHOT_ARMED && shot_armed_live() && beam_enabled());
+    }
+    g_v170_decay_t0_us = g_now_us;
+    // Assert exact decay premise: starts at thr_low (190), still >= 167 (+67 drift_limit) at 188 ms,
+    // and decays below 167 by 300 ms.
+    CHECK(v170_post_block_decay_ch5(g_v170_decay_t0_us) == 190u);
+    CHECK(v170_post_block_decay_ch5(g_v170_decay_t0_us + 188000u) >= 167u);
+    CHECK(v170_post_block_decay_ch5(g_v170_decay_t0_us + 300000u) < 167u);
+    g_armed_ch5_fn = v170_post_block_decay_ch5;
+    for (int i = 0; i < 300; i++) { // 300 ms decay tail
+        sim_advance_us(1000u);
+        pitrac_service();
+        CHECK(shot_state() == SHOT_ARMED && shot_armed_live() && beam_enabled());
+    }
+    CHECK(gpio_get_out_level(PIN_SYSTEM_READY) && shot_last_disarm()->reason == SHOT_DISARM_NONE);
+
+    // Return to quiet 100-code baseline for 20 ms, then inject and fire a real 20.5 m/s ball!
+    g_armed_ch5_fn  = NULL;
+    g_idle_ch5_code = 100u;
+    for (int i = 0; i < 20; i++) {
+        sim_advance_us(1000u);
+        pitrac_service();
+        CHECK(shot_state() == SHOT_ARMED);
+    }
+    inject_ball_pass_ex(20.5f, 2000.0);
+    pitrac_service();
+    CHECK(pump_ring_wait_to_cam_wait());
+    strobe_pattern_cfg_t pcfg;
+    strobe_pattern_result_t pres;
+    strobe_pattern_cfg_default(&pcfg, STROBE_PAT_LUT);
+    pcfg.hand = STROBE_HAND_RH;
+    CHECK(strobe_build_pattern(&pcfg, 20.5f, &pres) == STROBE_PLAN_OK && !pres.used_fallback);
+    uint64_t t_fire = 0u;
+    CHECK(trigger_cam_ready_and_open_gate(&pres.profile, WAVE_HEALTHY, &t_fire));
+    const uint32_t dur_us = strobe_profile_duration_us(&pres.profile);
+    sim_advance_us(dur_us + 20u);
+    g_irq[0][0] = true;
+    pitrac_service();
+    sim_advance_us(STROBE_LIVE_POST_US + 50u);
+    pitrac_service();
+    cam_rx_push(CAM_WORD_END);
+    for (int i = 0; i < 8 && shot_state() != SHOT_IDLE; i++) {
+        sim_advance_us(20u);
+        pitrac_service();
+    }
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r != NULL && r->end == SHOT_END_FIRED && !r->used_fallback);
+    CHECK(r->refined.speed_valid && fabsf(r->refined.speed_mps - 20.5f) < 0.25f);
+    CHECK(r->strobe.live && r->strobe.live_fired && r->pulses_fired == pres.profile.count);
+    CHECK(strobe_live_last()->meas.verdict == STROBE_VERDICT_OK);
+    CHECK(shot_last_disarm()->reason == SHOT_DISARM_NONE);
     return true;
 }
 
@@ -9169,7 +9335,7 @@ static bool v169_item1_board5_decay_bounce_and_disarm_reasons(void) {
         }
         CHECK(shot_state() == SHOT_SETTLING);
 
-        // Converges cleanly within 2.3..3.2 s (< 5.0 s cap) with residual < 50 codes!
+        // Converges cleanly within 2.3..3.2 s (< 10.0 s cap) with residual < 50 codes!
         for (int i = 0; i < 150 && shot_state() == SHOT_SETTLING; i++) {
             sim_advance_us(10000u);
             pitrac_service();
@@ -9239,13 +9405,18 @@ static bool v169_item1_board5_decay_bounce_and_disarm_reasons(void) {
     }
 
     // (c) All disarm reasons + diagnostic fields:
-    //   1. SETTLE_TIMEOUT (and preserved across no-op shot_arm(false) in IDLE)
+    //   1. SETTLE_TIMEOUT (10.0 s in v1.70, preserved across no-op shot_arm(false) in IDLE)
     {
         reset_all(true);
         CHECK(arm_and_prove_live_gate(93u));
         g_armed_ch5_fn = oscillating_ch5;
         CHECK(shot_arm_live() && shot_state() == SHOT_SETTLING);
-        for (int i = 0; i < 520 && shot_state() == SHOT_SETTLING; i++) {
+        for (int i = 0; i < 550; i++) {
+            sim_advance_us(10000u);
+            pitrac_service();
+        }
+        CHECK(shot_state() == SHOT_SETTLING); // still settling past old 5.0 s cap
+        for (int i = 0; i < 470 && shot_state() == SHOT_SETTLING; i++) {
             sim_advance_us(10000u);
             pitrac_service();
         }
@@ -9253,7 +9424,8 @@ static bool v169_item1_board5_decay_bounce_and_disarm_reasons(void) {
         CHECK(shot_arm(false)); // no-op in IDLE MUST NOT overwrite SETTLE_TIMEOUT with USER!
         const shot_disarm_info_t *d = shot_last_disarm();
         CHECK(d->reason == SHOT_DISARM_SETTLE_TIMEOUT);
-        CHECK(d->elapsed_ms >= 4990u && d->last_mean >= 200u && d->last_drift == 200u && d->base_code == 0u);
+        CHECK(d->elapsed_ms >= 9990u && d->elapsed_ms <= 10100u &&
+              d->last_mean >= 200u && d->last_drift == 200u && d->base_code == 0u);
     }
 
     //   2. SETTLE_ADC_INIT (baseline converges at 3950 -> 3950+180 >= DETECT_SAT_CODE)
@@ -9272,11 +9444,18 @@ static bool v169_item1_board5_decay_bounce_and_disarm_reasons(void) {
         CHECK(d->last_mean == 3950u && d->base_code == 3950u && d->last_p2p == 0u);
     }
 
-    //   3. ARMED_DRIFT_FAULT
+    //   3. ARMED_DRIFT_FAULT (explicit HPF_HOLD in v1.70)
     {
         reset_all(true);
         CHECK(arm_and_prove_live_gate(93u));
+        {
+            shot_cfg_t cfg;
+            shot_cfg_default(&cfg);
+            cfg.armed_hpf_mode = HPF_HOLD;
+            shot_set_cfg(&cfg);
+        }
         CHECK(arm_live_and_settle());
+        CHECK(g_hpf_mode == HPF_HOLD);
         g_idle_ch5_code = 175u; // +75 >= 67 drift_limit
         for (int i = 0; i < 400 && shot_state() == SHOT_ARMED; i++) {
             sim_advance_us(200u);
