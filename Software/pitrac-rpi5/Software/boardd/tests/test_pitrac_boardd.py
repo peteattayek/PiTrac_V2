@@ -2672,7 +2672,8 @@ class TestPitracBoarddM1(unittest.TestCase):
             self.assertTrue(core.handle_request(self.cam, {"op": "disarm_shot"})["ok"])
             self.assertEqual(board.executed_commands[-2:], ["shot disarm", "beam off"])
 
-            # Live mode: BCM27 starts LOW during SHOT_SETTLING (<= 5.5 s), then goes HIGH, then drops.
+            # Live mode: BCM27 starts LOW during SHOT_SETTLING (<= 10.5 s for FW 1.70 10.0 s cap),
+            # stays armed past 5.5 s while still settling, then goes HIGH, then drops.
             board.cli_overrides["strobe live"] = (
                 "live : *** ARMED *** for 2 s\n"
                 "staircase: proven to level 437\n"
@@ -2682,13 +2683,20 @@ class TestPitracBoarddM1(unittest.TestCase):
             self.assertTrue(core.handle_request(self.cam, {"op": "verify_live_readiness"})["data"]["attested"])
             pin[0] = False
             self.assertTrue(core.handle_request(self.cam, {"op": "arm_shot", "params": {"strobe_live": True}})["ok"])
-            now[0] += 1000
+            now[0] += 6200
             self.assertTrue(core.handle_request(self.cam, {"op": "get_status"})["data"]["shot_armed"])
             pin[0] = True
             now[0] += 500
             self.assertTrue(core.handle_request(self.cam, {"op": "get_status"})["data"]["shot_armed"])
             pin[0] = False
             now[0] += 100
+            self.assertFalse(core.handle_request(self.cam, {"op": "get_status"})["data"]["shot_armed"])
+            self.assertTrue(core.handle_request(self.cam, {"op": "disarm_shot"})["ok"])
+
+            # True SETTLE_TIMEOUT (> 10.5 s with BCM27 never HIGH) MUST still report shot_armed=False.
+            pin[0] = False
+            self.assertTrue(core.handle_request(self.cam, {"op": "arm_shot", "params": {"strobe_live": True}})["ok"])
+            now[0] += 10600
             self.assertFalse(core.handle_request(self.cam, {"op": "get_status"})["data"]["shot_armed"])
 
 

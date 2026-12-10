@@ -131,7 +131,7 @@ The C++20 Board v4 pipeline in `Software/LMSourceCode/ImageProcessing/` implemen
 # M0 installer & profile guard tests (24 tests; 1 POSIX AF_UNIX test skipped on Windows)
 python3 -m unittest discover -s Software/pitrac-rpi5/packaging/tests -p "test_m0_installer.py"
 
-# M1/M4 pitrac-boardd leases, journal, OTA, soft-fault reconcile & safety filter tests (32 tests)
+# M1/M4 pitrac-boardd leases, journal, OTA, soft-fault reconcile & safety filter tests (34 tests)
 python3 -m unittest discover -s Software/pitrac-rpi5/Software/boardd/tests -p "test_pitrac_boardd.py"
 
 # M1/M3/M5a/M6 web server, persist-first admission & calibration importer tests (12 tests)
@@ -157,12 +157,12 @@ ctest --test-dir /tmp/v4_replay_build --output-on-failure
 
 ## 6. Live Hardware Status vs. Frozen Firmware Gate
 
-On **2026-12-09**, Board 5 (`UID 6093584a7790419d`, firmware **`1.69` r3**, Protocol 5 `WP5` LIVE, `Dec  9 2026 18:20:00`, BIN SHA-256 `A88A4730…0CAB4785A32`) seated under `pitrac2` (Debian 13 Trixie ARM64, kernel `6.18.50+rpt-rpi-2712`, `libcamera 0.8.0`) has passed autonomous end-to-end verification of:
-- Reviewed zero-unplug A/B TBYB OTA progression (`1.12 → 1.23 → 1.64 → 1.65 → 1.66 → 1.67 → 1.68 → 1.69` r3; Partition B bought, `1.68` r2 fallback intact in Partition A, `power_cuts 0`, `boots 19`, `shutdown_clean 14`, `5V_IN 5.176–5.178 V`).
+On **2026-12-10**, Board 5 (`UID 6093584a7790419d`, firmware **`1.70`**, Protocol 5 `WP5` LIVE, `Dec 10 2026 15:00:00`, BIN SHA-256 `6798DA15…878E9B`) seated under `pitrac2` (Debian 13 Trixie ARM64, kernel `6.18.50+rpt-rpi-2712`, `libcamera 0.8.0`) has passed autonomous end-to-end verification of:
+- Reviewed zero-unplug A/B TBYB OTA progression (`1.12 → 1.23 → 1.64 → 1.65 → 1.66 → 1.67 → 1.68 → 1.69 → 1.70`; Partition A bought, `1.69` r3 fallback intact in Partition B, `power_cuts 0`, `boots 20`, `shutdown_clean 15`, `faults +0`, `5V_IN 5.180–5.183 V`, `pitrac-boardd` synced to `LIVE_SETTLE_GRACE_MS=10500` ms).
 - **7c.2 formal dual-Mira220 logic-analyzer verification PASSED (2026-12-09):** `4–16 ns` inter-camera exposure skew, `12/12` paired frames across `cam trig` and `cam shot`, `CAM_TIMEOUT` recovery PASS, `autosuspend_delay_ms = 10000` udev rule persisted across reboot, `0` `mira220`/`rp1-cfe` `dmesg` errors.
 - **P3 focus & P4 RAW12 ChArUco mono + stereo + world calibration VALIDATED (2026-12-07):** `CAM0` (`mira220 11-0054`, `mira220-3630`, `360 mm` focus) holdout `0.274 px`, `CAM1` (`mira220 10-0054`, `360 mm` focus) holdout `0.298 px`, stereo baseline `234.1 mm`, stereo holdout `0.146 px`, Sampson RMS `0.205 px`, world 3D RMS `0.120 mm` (`max 0.358 mm`).
-- **First live 9-iron detected-shot captures (`1.68`, 2026-12-09) + `1.69` / Track B remediation:** 6 live 9-iron hits captured end-to-end (`q2–q8`); offline replay with updated `v4_ball_refiner` (`0.25–1.82 px` stereo epipolar residuals, `0.6 mm` 3D step consistency, independent `CAM0` `3,481 RPM` vs. `CAM1` `3,517 RPM` spin agreement on `q7`) and `1.69`'s aperiodic non-overlapping `[54, 60, 96, 58] mm` schedule (`>= 10 µs` initial pulses, `SHOT_SETTLING` quiet re-arm, `22/22` C++20 replay suites PASS) are deployed and verified idle on `pitrac2` + Board 5.
-- Live persist-first `POST /api/internal/shot-result` → SQLite (`shots` + `shot_events` dedup, `0` simulator deliveries for `publish_eligible: false`) → WebSocket (`20.7 ms` push), dry ADC0 pre-flight (`200/200`), `BCM24/25` unclaimed, `GPIO27 = 0`, and 180-second quiet-room soak (`0` false triggers, `0` UART1 CRC errors).
+- **First live end-to-end `STEREO_SOLVED` 9-iron hits (`1.69` r3, 2026-12-10) + `1.70` `HPF_TRACK` drift fix:** Captured two live `publish_eligible=1` `STEREO_SOLVED` 9-iron hits (`47.1 mph / VLA 14.5° / HLA +5.2°`, `1.27 mm` 3D RMS and `46.7 mph / VLA 14.3° / HLA +1.3°`, `0.26 mm` 3D RMS, `mic lead 5.5–5.9 ms` at `9.6–10.8×` SNR, `12/12` `blur_px` discrimination). Deployed `1.70` (gating `DSHOT_ADC_DRIFT_FAULT` strictly to `HPF_HOLD` and extending `SHOT_LIVE_SETTLE_MAX_US` to `10.0 s`) + `LIVE_SETTLE_GRACE_MS=10500` ms + `shot_analogue_gain=8`, and verified `1.70` DRY arm/park + `adc ringtest 50` (`100/100`) on Board 5.
+- Live persist-first `POST /api/internal/shot-result` → SQLite (`shots` + `shot_events` dedup, `0` simulator deliveries for `publish_eligible: false`) → WebSocket (`20.7 ms` push), dry ADC0 pre-flight (`100/100` & `200/200`), `BCM24/25` unclaimed, `GPIO27 = 0`, and 180-second quiet-room soak (`0` false triggers, `0` UART1 CRC errors).
 
 **What remains open for physical bench work (see [`CAPABILITY_MATRIX.md`](CAPABILITY_MATRIX.md)):**
-- Live `1.69` hit acceptance session (end-to-end `STEREO` speed/VLA/HLA + same-camera `10/10 µs` spin validation, verifying `SHOT_SETTLING`, zero `6.2 s` bounce, and fast-shot `ring_first_us`), full 30-minute closed-enclosure garage soak (`P2`), 50-shot ground-truth benchmark (`P11`), and release `.deb` packaging (`I7`).
+- Live `1.70` full-set hit acceptance (`mode=mixed` + `mode=lut` at `shot_analogue_gain=8`, confirming `100%` shot capture with zero `HPF_TRACK` setup disarms, live same-camera spin, and fast-shot `ring_first_us`), full 30-minute closed-enclosure garage soak (`P2`), 50-shot ground-truth benchmark (`P11`), and release `.deb` packaging (`I7`).
