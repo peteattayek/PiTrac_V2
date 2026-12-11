@@ -1,0 +1,116 @@
+/* SPDX-License-Identifier: GPL-2.0-only */
+/*
+ * Copyright (C) 2026 PiTrac contributors
+ *
+ * v4_dataset_archive.hpp -- Lossless offline replay & ML benchmark dataset
+ * archiver for Board v4 (dual-Mira220 stereo).
+ *
+ * Opt-in only (enabled when PITRAC_V4_DATASET_DIR is set in pitrac_lm).
+ * Archives per-shot bundles strictly AFTER simulator publish so live latency
+ * is untouched:
+ *   <dataset_dir>/rigs/rig_<sha256_16>.json       (immutable content-addressed rig snapshot)
+ *   <dataset_dir>/attempts.jsonl                  (one line per non-idle join, clean or failed)
+ *   <dataset_dir>/<utc>_<event_key>/
+ *     cam0.raw12 / cam1.raw12                     (tight Y12P, 3,360,000 B when 12-bit active)
+ *     cam0_grey8.pgm / cam1_grey8.pgm             (lossless 8-bit P5 PGM fed to vision)
+ *     meta.json                                   (rig_sha256, pulse schedule, detections, result)
+ *
+ * Pure C++20 (zero OpenCV/Boost dependencies) so it compiles and unit-tests
+ * identically under MSVC /W4 /WX and Raspberry Pi 5 ARM64 GCC -Werror.
+ */
+
+#pragma once
+
+#include "camera_backend.hpp"
+#include "shot_joiner.hpp"
+#include "stereo_reconstructor.hpp"
+#include "v2_shot_pipeline.hpp"
+#include "v4_rig_loader.hpp"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace golf_sim::v4 {
+
+struct DatasetArchiveMetadata {
+    std::string tag;
+    std::string captured_utc;      // Optional ISO-8601 UTC override; auto-filled if empty
+    uint32_t shot_analogue_gain = 1;
+    bool swap_cameras = false;
+    std::string rig_file;          // Relative path from shot dir, e.g. "../rigs/rig_<hash16>.json"
+    std::string rig_sha256;        // Full 64-hex-char SHA-256 of the immutable rig JSON payload
+};
+
+struct RigSnapshotRef {
+    std::string sha256;            // Full 64-hex-char SHA-256 of serialized rig JSON
+    std::string rel_path;          // Relative path from per-shot dir ("../rigs/rig_<hash16>.json")
+    std::string abs_path;          // Full path on disk
+};
+
+struct DatasetArchiveFileRefs {
+    std::string cam0_raw12_file;
+    std::string cam1_raw12_file;
+    std::string cam0_grey8_file;
+    std::string cam1_grey8_file;
+};
+
+// Pure C++20 FIPS 180-4 SHA-256 (lowercase 64-char hex).
+std::string ComputeSha256Hex(const void* data, size_t size);
+
+// Sanitize an event_key (e.g. "s42:q7:g3") into a safe directory/filename token
+// containing only [A-Za-z0-9_-] (no path separators, dots, or colons).
+std::string SanitizeEventKeyForFilename(const std::string& event_key);
+
+// Serialize the active Board v4 stereo/world calibration and physical witnesses to JSON.
+std::string SerializeRigCalibrationJson(
+    const StereoRigCalibration& rig,
+    const PhysicalCameraWitness& cam0,
+    const PhysicalCameraWitness& cam1,
+    const BoardV4CalibrationLoadStatus& cal_status);
+
+// Content-addressed immutable rig snapshot: writes <dataset_dir>/rigs/rig_<sha256_16>.json
+// atomically if not already present (never overwrites an existing calibration snapshot).
+bool WriteRigSnapshotFile(
+    const std::string& dataset_dir,
+    const StereoRigCalibration& rig,
+    const PhysicalCameraWitness& cam0,
+    const PhysicalCameraWitness& cam1,
+    const BoardV4CalibrationLoadStatus& cal_status,
+    RigSnapshotRef& ref_out,
+    std::string& error_out);
+
+// Append one RFC-8259 JSON line to <dataset_dir>/attempts.jsonl for EVERY non-idle join
+// outcome (clean or failed/timed-out/ambiguous) so missed joins remain in the denominator.
+bool AppendJoinAttemptLedger(
+    const std::string& dataset_dir,
+    const JoinedShotBundle& bundle,
+    const V2ProcessedShot* shot_or_null,
+    const std::string& shot_subdir_name,
+    const DatasetArchiveMetadata& extra,
+    std::string& error_out);
+
+// Serialize full per-shot replay metadata (BoardShotReport + scheduled_pulses +
+// frame metadata + live detections + live V2ProcessedShot) to strict RFC-8259 JSON.
+std::string SerializeDatasetShotMetaJson(
+    const JoinedShotBundle& bundle,
+    const std::vector<BallDetection2D>& det0,
+    const std::vector<BallDetection2D>& det1,
+    const V2ProcessedShot& shot,
+    const DatasetArchiveFileRefs& files,
+    const DatasetArchiveMetadata& extra);
+
+// Archive one joined shot bundle into <dataset_dir>/<utc>_<safe_event_key>/.
+// Saves tight canonical .raw12 (when 12-bit data is present), lossless P5 _grey8.pgm,
+// and atomic meta.json. Never throws.
+bool ArchiveJoinedShotBundle(
+    const std::string& dataset_dir,
+    const JoinedShotBundle& bundle,
+    const std::vector<BallDetection2D>& det0,
+    const std::vector<BallDetection2D>& det1,
+    const V2ProcessedShot& shot,
+    const DatasetArchiveMetadata& extra,
+    std::string& shot_dir_out,
+    std::string& error_out);
+
+}  // namespace golf_sim::v4

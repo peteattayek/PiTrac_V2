@@ -1425,8 +1425,10 @@ static bool v131_f5_optical_controls_and_refused_arm_hpf(void) {
 // V131-F6: first_delay_us subtracts variable setup latency (including strobe DMA
 // prefill/gate arming) right up to camera_start(), reporting late=true honestly.
 static bool v131_f6_first_delay_subtracts_setup_and_reports_late(void) {
-    // RH bin 42, v = 42.0 m/s, x_ref = 27.9 mm -> target = (36.3-27.9)*1000/42 + 25 = 225 us.
-    // (a) Delayed setup (250 us during strobe_gated_arm_profile) exhausts budget ->
+    // RH bin 42, v = 42.0 m/s, x_ref = 27.9 mm ->
+    // target_off = (36.3 - 27.9) * 1000 / 42 + STROBE_LUT_READINESS_US (200 + 250 = 450 us).
+    const uint32_t target_off = 200u + (uint32_t)STROBE_LUT_READINESS_US;
+    // (a) Delayed setup (target_off + 25 us during strobe_gated_arm_profile) exhausts budget ->
     //     first_delay_us == 0 and late == true!
     boot();
     set_pi(true, true);
@@ -1436,7 +1438,7 @@ static bool v131_f6_first_delay_subtracts_setup_and_reports_late(void) {
     c.x_ref_mm = 27.9f;
     shot_set_cfg(&c);
     g_beam_on = true;
-    g_strobe_arm_delay_us = 250u;
+    g_strobe_arm_delay_us = target_off + 25u;
     CHECK(shot_arm(true));
     memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
     g_det_ev_next.seq = 1u;
@@ -1453,19 +1455,19 @@ static bool v131_f6_first_delay_subtracts_setup_and_reports_late(void) {
     run_shot_steps();
     const shot_result_t *r = shot_last_ref();
     CHECK(r != NULL && r->end == SHOT_END_FIRED && !r->used_fallback);
-    CHECK(r->analysis_us >= 250u);
+    CHECK(r->analysis_us >= target_off + 25u);
     CHECK(r->first_delay_us == 0u && r->late);
     CHECK(r->cam_req.first_delay_us == 0u);
 
-    // (b) Moderate setup delay (100 us strobe arm + 85 us physical fall lag = 185 us
-    //     of 225 us target) reduces remaining first_delay_us accurately (~40 us, late=false).
+    // (b) Moderate setup delay ((target_off - 125 us) strobe arm + 85 us physical fall lag =
+    //     target_off - 40 us) reduces remaining first_delay_us accurately (~40 us, late=false).
     boot();
     set_pi(true, true);
     g_path_mm = 42.0f;
     g_snap_provide_bump = true;
     shot_set_cfg(&c);
     g_beam_on = true;
-    g_strobe_arm_delay_us = 100u;
+    g_strobe_arm_delay_us = target_off - 125u;
     CHECK(shot_arm(true));
     g_det_ev_next.t_last_fall_min_us = g_now_us - 90u;
     g_det_ev_next.t_last_fall_max_us = g_now_us - 80u;
@@ -1479,7 +1481,7 @@ static bool v131_f6_first_delay_subtracts_setup_and_reports_late(void) {
     CHECK(!r->late && r->first_delay_us >= 35u && r->first_delay_us <= 45u);
     CHECK(r->cam_req.first_delay_us == r->first_delay_us);
 
-    // (c) On-time positive control (0 us strobe arm + 85 us physical fall lag -> ~140 us, late=false).
+    // (c) On-time positive control (0 us strobe arm + 85 us physical fall lag -> target_off - 85 us).
     boot();
     set_pi(true, true);
     g_path_mm = 42.0f;
@@ -1497,24 +1499,25 @@ static bool v131_f6_first_delay_subtracts_setup_and_reports_late(void) {
     run_shot_steps();
     r = shot_last_ref();
     CHECK(r != NULL && r->end == SHOT_END_FIRED && !r->used_fallback);
-    CHECK(!r->late && r->first_delay_us >= 135u && r->first_delay_us <= 145u);
+    CHECK(!r->late && r->first_delay_us >= target_off - 90u && r->first_delay_us <= target_off - 80u);
     return true;
 }
 
 // V132-F4: Absolute launch deadline carried all the way to PIO trigger rise in
 // camera_start_for_deadline(). Exercises:
 //  (1) Preemption/delay injected AFTER strobe_gated_arm_profile() during camera
-//      setup (+130 us after +100 us strobe arm on 225 us target -> budget
-//      exhausted -> first_delay_us == 0 AND late == true!).
+//      setup (+100 us strobe arm + (target_off - 95 us) camera setup = target_off + 5 us
+//      -> budget exhausted -> first_delay_us == 0 AND late == true!).
 //  (2) Unexpected 2 us stall inside the IRQ-masked launch bracket with 1 us
 //      residual -> post-launch re-evaluation reports late == true!
 //  (3) On-time positive control: g_trig_rise_us + first_delay_us == target_fire_us!
 static bool v132_f4_camera_deadline_preemption_and_bracket_stall(void) {
-    // RH bin 42, v = 42.0 m/s, x_ref = 27.9 mm -> target offset = 225 us from fall ref.
+    // RH bin 42, v = 42.0 m/s, x_ref = 27.9 mm -> target offset = 200 + STROBE_LUT_READINESS_US.
+    const uint32_t target_off = 200u + (uint32_t)STROBE_LUT_READINESS_US;
     shot_cfg_t c = *shot_cfg();
     c.x_ref_mm = 27.9f;
 
-    // 1. +100 us strobe arm + +130 us camera setup = 230 us > 225 us -> expired!
+    // 1. +100 us strobe arm + +(target_off - 95) us camera setup = target_off + 5 us > target_off -> expired!
     boot();
     set_pi(true, true);
     g_path_mm = 42.0f;
@@ -1522,7 +1525,7 @@ static bool v132_f4_camera_deadline_preemption_and_bracket_stall(void) {
     shot_set_cfg(&c);
     g_beam_on = true;
     g_strobe_arm_delay_us = 100u;
-    g_cam_setup_delay_us  = 130u;
+    g_cam_setup_delay_us  = target_off - 95u;
     CHECK(shot_arm(true));
     memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
     g_det_ev_next.seq = 1u;
@@ -1549,10 +1552,11 @@ static bool v132_f4_camera_deadline_preemption_and_bracket_stall(void) {
     g_snap_provide_bump = true;
     shot_set_cfg(&c);
     g_beam_on = true;
-    // Physical fall lag = 85 us; strobe arm = 100 us; cam setup = 39 us -> 224 us (1 us residual).
-    // Then 2 us stall inside launch bracket -> trigger rises at +226 us -> late == true!
+    // Physical fall lag = 85 us; strobe arm = 100 us; cam setup = target_off - 186 us ->
+    // elapsed = target_off - 1 us (1 us residual). Then 2 us stall inside launch bracket
+    // -> trigger rises at +(target_off + 1 us) -> late == true!
     g_strobe_arm_delay_us = 100u;
-    g_cam_setup_delay_us  = 39u;
+    g_cam_setup_delay_us  = target_off - 186u;
     g_cam_launch_stall_us = 2u;
     CHECK(shot_arm(true));
     g_det_ev_next.t_last_fall_min_us = g_now_us - 90u;
@@ -1567,7 +1571,7 @@ static bool v132_f4_camera_deadline_preemption_and_bracket_stall(void) {
     CHECK(r->late);
 
     // 3. On-time positive control: 85 us fall lag + 50 us strobe + 30 us cam setup = 165 us
-    //    -> 60 us remaining, late == false, g_trig_rise_us + first_delay_us == target_fire_us!
+    //    -> (target_off - 165) us remaining, late == false, g_trig_rise_us + first_delay_us == target_fire_us!
     boot();
     set_pi(true, true);
     g_path_mm = 42.0f;
@@ -1587,8 +1591,8 @@ static bool v132_f4_camera_deadline_preemption_and_bracket_stall(void) {
     run_shot_steps();
     r = shot_last_ref();
     CHECK(r != NULL && r->end == SHOT_END_FIRED && !r->used_fallback);
-    CHECK(!r->late && r->first_delay_us == 60u);
-    CHECK(g_trig_rise_us + (uint64_t)r->first_delay_us == fall_ref + 225u);
+    CHECK(!r->late && r->first_delay_us == target_off - 165u);
+    CHECK(g_trig_rise_us + (uint64_t)r->first_delay_us == fall_ref + (uint64_t)target_off);
     return true;
 }
 

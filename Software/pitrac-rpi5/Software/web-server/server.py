@@ -331,10 +331,22 @@ class PiTracServer:
         }
 
         self.v2_board_manager = V2BoardManager() if self.hardware_profile.is_board_v4 else None
+        def _load_server_flash_timing_cal():
+            cal_file = Path(os.environ.get("PITRAC_FLASH_TIMING_CAL_FILE") or "/etc/pitrac/flash-timing-cal.json")
+            if cal_file.is_file():
+                try:
+                    loaded = json.loads(cal_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        return loaded
+                except (OSError, ValueError):
+                    return None
+            return self.config_manager.get_config("gs_config.board_v4.session.flash_timing_calibration")
+
         self.v2_camera_manager = (
             V2CameraManager(
                 images_dir=str(IMAGES_DIR),
                 swap_cameras_fn=lambda: bool(self.config_manager.get_config("gs_config.board_v4.session.swap_cameras")),
+                flash_timing_calibration_fn=_load_server_flash_timing_cal,
             )
             if self.hardware_profile.is_board_v4
             else None
@@ -1136,6 +1148,18 @@ class PiTracServer:
             body = await request.json() if await request.body() else {}
             if not isinstance(body, dict):
                 return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            rig_snapshot = None
+            if body.get("dataset_dir"):
+                # Read ONE atomic deepcopy of the calibration subtree under ConfigurationManager._lock
+                # so cam0, cam1, and stereo revisions cannot tear across a concurrent import.
+                cal_tree = self.config_manager.get_config("gs_config.board_v4.calibration")
+                if isinstance(cal_tree, dict):
+                    rig_snapshot = {
+                        "schema_version": 1,
+                        "cam0": (cal_tree.get("cam0") or {}).get("intrinsics") if isinstance(cal_tree.get("cam0"), dict) else None,
+                        "cam1": (cal_tree.get("cam1") or {}).get("intrinsics") if isinstance(cal_tree.get("cam1"), dict) else None,
+                        "stereo": cal_tree.get("stereo"),
+                    }
             return await asyncio.to_thread(
                 self.v2_camera_manager.capture_guarded_flash_snapshot,
                 self.v2_board_manager,
@@ -1144,6 +1168,25 @@ class PiTracServer:
                 pulse_us=int(body.get("pulse_us", 50)),
                 exposure_us=int(body.get("exposure_us", 120000)),
                 yolo=bool(body.get("yolo", True)),
+                raw12=(body.get("raw12") is True),
+                digital_gain=int(body.get("digital_gain") if body.get("digital_gain") is not None else 4),
+                dataset_dir=body.get("dataset_dir"),
+                dataset_tag=str(body.get("dataset_tag") or ""),
+                rig_snapshot=rig_snapshot,
+            )
+
+        @self.app.post("/api/v2/cameras/raw12-ambient")
+        async def v2_cameras_raw12_ambient(request: Request):
+            if self.v2_camera_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            return await asyncio.to_thread(
+                self.v2_camera_manager.capture_ambient_raw12_pair,
+                dataset_dir=str(body.get("dataset_dir") or ""),
+                dataset_tag=str(body.get("dataset_tag") or "dark"),
+                exposure_us=int(body.get("exposure_us") if body.get("exposure_us") is not None else 25000),
             )
 
         @self.app.get("/api/v2/calibration/raw12/status")

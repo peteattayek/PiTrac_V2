@@ -119,6 +119,7 @@ The C++20 Board v4 pipeline in `Software/LMSourceCode/ImageProcessing/` implemen
 - **`V2PulseMatcher` & `StereoReconstructor`** (`v2_pulse_matcher.*`, `stereo_reconstructor.*`) — physical pulse-to-blob matching and calibrated stereo 3D reconstruction (`MetricValidity` explicitly marks unsupported metrics `UNAVAILABLE` rather than sending plausible zeros).
 - **`V2SpinEstimator`** (`v2_spin_estimator.*`) — same-camera ball-crop pairing using continuous `cv::Vec3d` view offsets, full `R_world_from_mid`, and exact Rodrigues `log(R)/Δt` angular velocity (cross-camera spin pairing is refused).
 - **`V2ShotPipeline`** (`v2_shot_pipeline.*`) — unified end-to-end join → match → stereo → spin → `ShotResult` pipeline.
+- **Opt-in Lossless Dataset Archiver** (`v4_dataset_archive.*`) — enabled only when `PITRAC_V4_DATASET_DIR` (plus optional `PITRAC_V4_DATASET_TAG`) is set in `pitrac_lm`; writes immutable content-addressed `<dir>/rigs/rig_<sha256_16>.json`, appends every non-idle join (clean or failed) to `<dir>/attempts.jsonl`, and archives per-shot tight `.raw12` (`Y12P`, `3,360,000 B`), lossless `P5` `_grey8.pgm`, and RFC-8259 `meta.json` (bound to `rig_sha256`, pulse schedule, telemetry, detections, and pipeline result) strictly after simulator publish.
 - **Persist-First Simulator Deduplication** (`Software/web-server/shot_admission.py`, `db/migrations/005_board_v4_event_ledger.sql`) — atomically inserts hits by `UNIQUE(event_key)` before scheduling simulator connectors and records per-connector delivery state in `sim_delivery_ledger` for at-most-once delivery across HTTP retries and restarts.
 
 ---
@@ -144,7 +145,7 @@ node --test Software/pitrac-rpi5/Software/web-server/tests/board_v4_status.test.
 python3 -m unittest discover -s Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/tests -p "test_raw12_charuco_calibrator.py"
 ```
 
-### C++20 Offline Replay & `V2ShotPipeline` Suite (22 Suites — Linux ARM64 GCC `-Werror` / MSVC `/W4 /WX`)
+### C++20 Offline Replay & `V2ShotPipeline` Suite (23 Suites — Linux ARM64 GCC `-Werror` / MSVC `/W4 /WX`)
 
 ```bash
 cmake -S Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/tests/v4_replay_tests \

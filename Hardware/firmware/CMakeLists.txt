@@ -433,11 +433,22 @@ target_link_libraries(pitrac
 #     LIVE_SETTLE_GRACE_MS from 5500 to 10500 ms before live deployment).
 #   - Item 3: fix `shot cfg tmo` rejected-arg error text to print the actual
 #     board.h range `10..50000 us` (1.69 r3 N2).
+# 1.71 (2026-12-10): 12-deg rigid-pod rebuilt aperiodic strobe LUT
+# (CONTROLLER_FW169_LUT_250US.json, SHA-256 4af46c8b...7de248c1):
+#   - Regenerates src/strobe_lut.[ch] from the 12-deg rigid-pod winner LUT
+#     (contiguous 4..95 m/s, 92 RH + 92 LH = 184 strict OK bins, exact RH==LH
+#     mirror symmetry, 5 active pulses in slots 0..4 with >=10 us active floor,
+#     <=2.880 mC @ 9 A, >=553 us gap @ bin+1, <=67.111 ms PIO duration @ bin 4,
+#     54,000 um base aperiodic spacing, STROBE_LUT_READINESS_US = 250 us).
+#   - Extends tools/lut_from_controller.py to support pitrac-fw169-aperiodic-lut-v1
+#     fail-closed (exact duplicate-key rejection, required readiness_us, uint32_t
+#     timing bounds, exact C llround() parity, legacy CONTROLLER.json compat).
+#   - Zero other src/ changes, zero flash-schema / Protocol 5 / locked-file changes.
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 70)
+set(PITRAC_FW_VERSION_MINOR 71)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # Try before you buy (fw_update.h): the boot ROM runs this image only on a

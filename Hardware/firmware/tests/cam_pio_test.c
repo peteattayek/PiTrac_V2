@@ -730,11 +730,11 @@ static bool two_stage_fast_start_pio(void) {
     return true;
 }
 
-// V124-F4 PIO proof: fixed D8 9 us Stage 0 loaded BEFORE speed is known,
-// followed by Stage 1 from EVERY ONE of the 103 strict LUT hits (RH + LH,
-// including RH 60.0 m/s where planned width[0]=14 and rise1=789 us) on the
-// real assembled strobe_burst.pio. Every pulse 1..N-1 MUST land on the exact
-// scheduled rising and falling cycle (0 us error)!
+// V124-F4 PIO proof: fixed D8 10 us Stage 0 loaded BEFORE speed is known,
+// followed by Stage 1 from EVERY ONE of the 184 strict 12 deg LUT hits
+// (RH + LH, bins 4..95, including RH 60.0 m/s where planned width[0]=15 and
+// rise1=900 us) on the real assembled strobe_burst.pio. Every pulse 1..N-1
+// MUST land on the exact scheduled rising and falling cycle (0 us error)!
 static bool two_stage_fixed_d8_all_strict_lut_pio(void) {
     unsigned checked = 0u;
     for (unsigned h = 0u; h < STROBE_HAND__COUNT; h++) {
@@ -803,7 +803,7 @@ static bool two_stage_fixed_d8_all_strict_lut_pio(void) {
             }
         }
     }
-    CHECK(checked == 103u);
+    CHECK(checked == 184u);
     return true;
 }
 

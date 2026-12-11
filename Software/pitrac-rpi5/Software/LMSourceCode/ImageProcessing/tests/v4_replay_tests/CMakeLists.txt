@@ -25,6 +25,7 @@ add_executable(test_v4_pipeline
     "${IMGPROC_DIR}/v4_shot_session.cpp"
     "${IMGPROC_DIR}/v4_ball_refiner.cpp"
     "${IMGPROC_DIR}/v4_rig_loader.cpp"
+    "${IMGPROC_DIR}/v4_dataset_archive.cpp"
 )
 
 target_include_directories(test_v4_pipeline PRIVATE "${IMGPROC_DIR}")

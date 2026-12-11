@@ -9,6 +9,8 @@ over `/run/pitrac-camd/camd.sock` with kernel SO_PEERCRED and `/run/pitrac-camer
 
 from __future__ import annotations
 
+import datetime
+import hashlib
 import json
 import math
 import os
@@ -25,12 +27,353 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from v2_board_manager import _PULSE_GUARD_MARKERS, is_verified_disarm_response
+from v2_calibration_importer import (
+    CalibrationValidationError,
+    _verify_stereo_mono_bindings,
+    is_v2_stereo_bound_to_active_mono,
+    validate_v2_intrinsics_payload,
+    validate_v2_stereo_payload,
+)
 
 DEFAULT_CAMD_SOCKET = "/run/pitrac-camd/camd.sock"
 DEFAULT_CHARUCO_DIR = "/var/lib/pitrac/shots/charuco_v4"
 DEFAULT_IMAGES_DIR = "/var/lib/pitrac/images"
 
 _FRAME_INDEX_RE = re.compile(r"^frame_(\d+)\.raw12$")
+DEFAULT_SHOTS_ROOT = "/var/lib/pitrac/shots"
+
+
+def _sanitize_dataset_tag(raw: str, default: str = "sample") -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_-]", "_", str(raw or ""))[:48]
+    return cleaned or default
+
+
+def _validate_safe_dataset_dir(
+    dataset_dir: Optional[str],
+    allowed_root: str = DEFAULT_SHOTS_ROOT,
+    *,
+    forbid_charuco: bool = False,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Validate dataset_dir stays strictly under allowed_root with no traversal."""
+    if dataset_dir is None or str(dataset_dir).strip() == "":
+        return None, None
+    norm_root = str(allowed_root).replace("\\", "/").rstrip("/")
+    norm_dir = str(dataset_dir).strip().replace("\\", "/").rstrip("/")
+    if not norm_dir.startswith(norm_root + "/"):
+        return None, f"dataset_dir must be a safe subdirectory under {norm_root}/"
+    rel = norm_dir[len(norm_root) + 1 :]
+    parts = [p for p in rel.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return None, f"dataset_dir contains invalid path traversal components: {dataset_dir}"
+    if forbid_charuco and parts[0] == "charuco_v4":
+        return None, "dataset_dir must not target the active ChArUco session directory (charuco_v4)"
+    return norm_root + "/" + "/".join(parts), None
+
+
+def _expected_shared_posix_gid(path: Path) -> Optional[int]:
+    if os.name != "posix":
+        return None
+    try:
+        import grp
+
+        if str(path).startswith("/var/lib/pitrac/"):
+            return grp.getgrnam("pitrac-web").gr_gid
+    except (ImportError, KeyError):
+        pass
+    try:
+        pst = path.parent.stat()
+        if pst.st_mode & 0o2000:
+            return pst.st_gid
+    except OSError:
+        pass
+    return None
+
+
+def _ensure_shared_posix_mode(path: Path, mode: int, *, is_dir: bool = False) -> None:
+    """Apply and VERIFY shared-group POSIX permissions + group GID; raise PermissionError on mismatch."""
+    if os.name != "posix":
+        return
+    exp_gid = _expected_shared_posix_gid(path)
+    if exp_gid is not None:
+        try:
+            os.chown(path, -1, exp_gid)
+        except PermissionError:
+            pass
+    try:
+        os.chmod(path, mode)
+    except PermissionError:
+        # Allowed ONLY if owned by the peer service account AND already matches group + mode!
+        pass
+    st = path.stat()
+    if exp_gid is not None and st.st_gid != exp_gid:
+        raise PermissionError(
+            f"Shared dataset path {path} belongs to gid={st.st_gid}, expected shared group gid={exp_gid}"
+        )
+    req_access = os.R_OK | os.W_OK | (os.X_OK if is_dir else 0)
+    req_group_bits = 0o070 if is_dir else 0o060
+    if not os.access(path, req_access) or (st.st_mode & req_group_bits) != req_group_bits:
+        raise PermissionError(
+            f"Shared dataset path {path} lacks required group-writable access "
+            f"(mode={oct(st.st_mode & 0o7777)}, expected {'2775' if is_dir else '0664'})"
+        )
+
+
+def _validate_static_rig_snapshot(
+    rig_snapshot: Optional[Dict[str, Any]],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Validate cam0/cam1 mono intrinsics, stereo extrinsics, and stereo-to-mono revision bindings."""
+    if not isinstance(rig_snapshot, dict):
+        return None, "Active validated cam0/cam1/stereo rig calibration snapshot is required"
+    raw_cam0 = rig_snapshot.get("cam0")
+    raw_cam1 = rig_snapshot.get("cam1")
+    raw_stereo = rig_snapshot.get("stereo")
+    if not (isinstance(raw_cam0, dict) and isinstance(raw_cam1, dict) and isinstance(raw_stereo, dict)):
+        return None, "Rig snapshot must contain validated cam0, cam1, and stereo calibration records"
+    try:
+        c0 = validate_v2_intrinsics_payload(raw_cam0, expected_camera_role="CAM0", preserve_revision=True)
+        c1 = validate_v2_intrinsics_payload(raw_cam1, expected_camera_role="CAM1", preserve_revision=True)
+        bindings = _verify_stereo_mono_bindings(raw_stereo, c0, c1, require_explicit_revisions=True)
+        st = validate_v2_stereo_payload(raw_stereo)
+        st.update(bindings)
+        # Preserve stored imported_at so identical active calibrations hash deterministically
+        # to one immutable rigs/rig_<sha256_16>.json rather than minting a new hash per shot.
+        if isinstance(raw_stereo.get("imported_at"), str) and raw_stereo["imported_at"].strip():
+            st["imported_at"] = raw_stereo["imported_at"]
+        else:
+            st["imported_at"] = ""
+    except CalibrationValidationError as exc:
+        return None, f"Rig snapshot failed calibration validation: {exc}"
+    if not is_v2_stereo_bound_to_active_mono(c0, c1, st):
+        return None, "Stereo calibration is not bound to both active validated mono revisions"
+    if str(st.get("world_method") or "").strip().lower() == "cam0_pnp":
+        return None, "Provisional cam0_pnp world registration is not eligible for static dataset admission"
+    return {"schema_version": 1, "cam0": c0, "cam1": c1, "stereo": st}, None
+
+
+def _verify_captured_camera_witnesses(
+    validated_rig: Dict[str, Any],
+    cam_data: Dict[str, Any],
+) -> Optional[str]:
+    """Verify captured CAM0/CAM1 physical i2c_bus and module_id match the calibrated witnesses."""
+    for role in ("cam0", "cam1"):
+        captured = cam_data.get(role)
+        if not isinstance(captured, dict):
+            return f"Missing captured {role} camera witness metadata from pitrac-camd"
+        expected = (validated_rig.get(role) or {}).get("physical_witness") or {}
+        exp_bus = expected.get("i2c_bus")
+        exp_mod = str(expected.get("module_id") or "").strip()
+        cap_bus = captured.get("i2c_bus")
+        cap_mod = str(captured.get("module") or captured.get("module_id") or "").strip()
+        if exp_bus is not None:
+            if cap_bus is None or int(cap_bus) != int(exp_bus):
+                return (
+                    f"Captured {role} i2c_bus={cap_bus!r} does not match calibrated witness "
+                    f"i2c_bus={exp_bus!r} (cameras swapped or altered)"
+                )
+        if exp_mod:
+            if not cap_mod or cap_mod != exp_mod:
+                return (
+                    f"Captured {role} module={cap_mod!r} does not match calibrated witness "
+                    f"module_id={exp_mod!r}"
+                )
+    return None
+
+
+def _parse_server_flash_timing_calibration(
+    cal: Optional[Dict[str, Any]],
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Validate server-configured measured optical timestamp calibration (NEVER caller-supplied).
+
+    Required shape:
+      {
+        "verified": True,
+        "driver_id": "<e.g. rp1-cfe+mira220-y12p>",
+        "anchor": "exposure_start" | "exposure_end",
+        "latency_min_ms": float >= 0.0,    # ts >= optical_anchor + latency_min_ms
+        "latency_max_ms": float >= latency_min_ms,  # ts <= optical_anchor + latency_max_ms
+      }
+    """
+    if not isinstance(cal, dict) or cal.get("verified") is not True:
+        return None, (
+            "Server-side measured flash_timing_calibration is not verified; run the two-exposure "
+            "Step B0 sweep on the installed driver/mode and configure verified bounds before static admission"
+        )
+    anchor = str(cal.get("anchor") or "").strip().lower()
+    if anchor not in ("exposure_start", "exposure_end"):
+        return None, f"Invalid server flash_timing_calibration.anchor={anchor!r}"
+    driver_id = str(cal.get("driver_id") or "").strip()
+    if not driver_id:
+        return None, "Server flash_timing_calibration requires non-empty driver_id"
+    try:
+        lat_min_ms = float(cal.get("latency_min_ms", 0.0))
+        lat_max_ms = float(cal.get("latency_max_ms", 0.0))
+    except (TypeError, ValueError):
+        return None, "Server flash_timing_calibration latency bounds must be finite numbers"
+    if (
+        not math.isfinite(lat_min_ms)
+        or not math.isfinite(lat_max_ms)
+        or lat_min_ms < 0.0
+        or lat_max_ms < lat_min_ms
+        or lat_max_ms > 500.0
+    ):
+        return None, f"Invalid server flash_timing_calibration latency bounds [{lat_min_ms}, {lat_max_ms}] ms"
+    return {
+        "verified": True,
+        "driver_id": driver_id,
+        "anchor": anchor,
+        "latency_min_ms": lat_min_ms,
+        "latency_max_ms": lat_max_ms,
+    }, None
+
+
+def _verify_commanded_flash_window(
+    flash_evidence: Dict[str, Any],
+    cam_data: Dict[str, Any],
+    exp_us: int,
+    pulse_start_ns: int,
+    pulse_end_ns: int,
+    timing_cal: Optional[Dict[str, Any]],
+) -> Tuple[bool, str, str, Dict[str, Any]]:
+    """Verify the entire commanded pulse RPC bracket [pulse_start_ns, pulse_end_ns]
+    lies strictly inside the CONSERVATIVE GUARANTEED-OPEN common optical exposure interval
+    of BOTH cameras using ONLY server-side measured timing bounds.
+
+    Let ts = optical_anchor + L, with measured L in [L_min, L_max]:
+      - anchor == "exposure_end":
+          SOE = ts - L - exp  in [ts - L_max - exp, ts - L_min - exp]
+          EOE = ts - L        in [ts - L_max,       ts - L_min]
+          Guaranteed-open inner interval = [ts - L_min - exp, ts - L_max]
+      - anchor == "exposure_start":
+          SOE = ts - L        in [ts - L_max,       ts - L_min]
+          EOE = ts - L + exp  in [ts - L_max + exp, ts - L_min + exp]
+          Guaranteed-open inner interval = [ts - L_min,       ts - L_max + exp]
+
+    Fails closed (FLASH_TIMING_UNVERIFIED) whenever server timing_cal is unverified or
+    the RPC bracket does not lie strictly inside [common_start, common_end].
+    """
+    if flash_evidence.get("ok") is not True:
+        return (
+            False,
+            "FLASH_EVIDENCE_FAILED",
+            f"Dual-camera flash illumination check failed: {flash_evidence}",
+            flash_evidence,
+        )
+
+    cal_clean, cal_err = _parse_server_flash_timing_calibration(timing_cal)
+    if cal_err is not None or cal_clean is None:
+        return False, "FLASH_TIMING_UNVERIFIED", cal_err or "Unverified timing calibration", flash_evidence
+
+    def _extract_ts(role: str) -> Optional[int]:
+        raw = flash_evidence.get(f"{role}_timestamp_ns")
+        if raw is None and isinstance(cam_data.get(role), dict):
+            raw = cam_data[role].get("timestamp_ns")
+        try:
+            val = int(raw)
+            return val if val > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    ts0 = _extract_ts("cam0")
+    ts1 = _extract_ts("cam1")
+    if ts0 is None or ts1 is None:
+        return (
+            False,
+            "FLASH_TIMING_UNVERIFIED",
+            "Missing monotonic frame timestamps on CAM0/CAM1 flash frames",
+            flash_evidence,
+        )
+    if pulse_start_ns <= 0 or pulse_end_ns < pulse_start_ns:
+        return (
+            False,
+            "FLASH_TIMING_UNVERIFIED",
+            "Missing or invalid commanded strobe pulse monotonic RPC bracket",
+            flash_evidence,
+        )
+
+    exp_ns = int(exp_us) * 1000
+    lat_min_ns = int(round(cal_clean["latency_min_ms"] * 1e6))
+    lat_max_ns = int(round(cal_clean["latency_max_ms"] * 1e6))
+    anchor = cal_clean["anchor"]
+
+    if anchor == "exposure_start":
+        exp0_start, exp0_end = ts0 - lat_min_ns, ts0 - lat_max_ns + exp_ns
+        exp1_start, exp1_end = ts1 - lat_min_ns, ts1 - lat_max_ns + exp_ns
+    else:  # "exposure_end"
+        exp0_start, exp0_end = ts0 - lat_min_ns - exp_ns, ts0 - lat_max_ns
+        exp1_start, exp1_end = ts1 - lat_min_ns - exp_ns, ts1 - lat_max_ns
+
+    common_start = max(exp0_start, exp1_start)
+    common_end = min(exp0_end, exp1_end)
+    pair_skew_ns = abs(ts0 - ts1)
+    if common_start >= common_end:
+        return (
+            False,
+            "FLASH_TIMING_UNVERIFIED",
+            f"CAM0/CAM1 guaranteed-open optical exposures do not overlap "
+            f"(skew={pair_skew_ns / 1e6:.2f} ms, exposure={exp_us / 1000.0:.2f} ms, "
+            f"latency_band=[{cal_clean['latency_min_ms']:.2f}, {cal_clean['latency_max_ms']:.2f}] ms)",
+            flash_evidence,
+        )
+
+    # Strict guaranteed-open common-exposure containment: the ENTIRE commanded pulse RPC
+    # bracket must lie inside [common_start, common_end].
+    if not (common_start <= pulse_start_ns and pulse_end_ns <= common_end):
+        return (
+            False,
+            "FLASH_TIMING_UNVERIFIED",
+            "Commanded strobe pulse bracket does not fall inside the CAM0/CAM1 guaranteed-open optical exposure "
+            f"(anchor={anchor}, driver={cal_clean['driver_id']}, "
+            f"common_start_rel_ms={(common_start - pulse_start_ns) / 1e6:.2f}, "
+            f"common_end_rel_ms={(common_end - pulse_end_ns) / 1e6:.2f}, "
+            f"rpc_ms={(pulse_end_ns - pulse_start_ns) / 1e6:.2f})",
+            flash_evidence,
+        )
+
+    enriched = dict(flash_evidence)
+    enriched["timing_calibration"] = cal_clean
+    enriched["cam0_timestamp_ns"] = ts0
+    enriched["cam1_timestamp_ns"] = ts1
+    enriched["pair_skew_ms"] = round(pair_skew_ns / 1e6, 3)
+    enriched["common_exposure_start_ns"] = common_start
+    enriched["common_exposure_end_ns"] = common_end
+    enriched["pulse_window_start_ns"] = pulse_start_ns
+    enriched["pulse_window_end_ns"] = pulse_end_ns
+    enriched["commanded_pulse_bound"] = True
+    return True, "", "", enriched
+
+
+def _write_verified_immutable_rig_snapshot(
+    dataset_root: Path,
+    rig_snapshot: Dict[str, Any],
+) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+    """Write or verify content-addressed <dataset_root>/rigs/rig_<sha256_16>.json.
+
+    Returns (sha256, rel_path, error). Fails closed if an existing file at the
+    target hash filename does not match the expected SHA-256!
+    """
+    if not isinstance(rig_snapshot, dict) or not rig_snapshot:
+        return None, None, "Active calibrated rig snapshot is required to admit static dataset samples"
+    payload = (json.dumps(rig_snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()
+    fname = f"rig_{digest[:16]}.json"
+    dataset_root.mkdir(parents=True, exist_ok=True)
+    _ensure_shared_posix_mode(dataset_root, 0o2775, is_dir=True)
+    rigs_dir = dataset_root / "rigs"
+    rigs_dir.mkdir(parents=True, exist_ok=True)
+    _ensure_shared_posix_mode(rigs_dir, 0o2775, is_dir=True)
+    dest = rigs_dir / fname
+    if dest.exists():
+        existing_hash = hashlib.sha256(dest.read_bytes()).hexdigest()
+        if existing_hash != digest:
+            return None, None, f"Existing rig snapshot SHA-256 mismatch (corrupted or tampered): {dest}"
+        _ensure_shared_posix_mode(dest, 0o664, is_dir=False)
+        return digest, f"../rigs/{fname}", None
+    tmp = dest.with_suffix(".json.tmp")
+    tmp.write_bytes(payload)
+    _ensure_shared_posix_mode(tmp, 0o664, is_dir=False)
+    os.replace(tmp, dest)
+    _ensure_shared_posix_mode(dest, 0o664, is_dir=False)
+    return digest, f"../rigs/{fname}", None
 
 
 class CamDaemonUnavailableError(RuntimeError):
@@ -98,10 +441,14 @@ class V2CameraManager:
         calibrator_script: Optional[Path | str] = None,
         calibrator_timeout_sec: float = 120.0,
         swap_cameras_fn: Optional[Callable[[], bool]] = None,
+        shots_root: str = DEFAULT_SHOTS_ROOT,
+        flash_timing_calibration_fn: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
     ) -> None:
         self.socket_path = socket_path or os.environ.get("PITRAC_CAMD_SOCKET") or DEFAULT_CAMD_SOCKET
         self.charuco_dir = Path(charuco_dir or os.environ.get("PITRAC_CHARUCO_DIR") or DEFAULT_CHARUCO_DIR)
         self.images_dir = Path(images_dir or os.environ.get("PITRAC_IMAGES_DIR") or DEFAULT_IMAGES_DIR)
+        self.shots_root = str(shots_root or DEFAULT_SHOTS_ROOT)
+        self._flash_timing_calibration_fn = flash_timing_calibration_fn
         self._rpc_fn = rpc_fn
         self._flash_capture_fn = flash_capture_fn
         self.timeout_sec = timeout_sec
@@ -269,6 +616,11 @@ class V2CameraManager:
         exposure_us: int = 120000,
         yolo: bool = True,
         step_pause_sec: float = 0.12,
+        raw12: bool = False,
+        digital_gain: int = 4,
+        dataset_dir: Optional[str] = None,
+        dataset_tag: str = "",
+        rig_snapshot: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Guarded single-flash dual-Mira220 snapshot via pitrac-boardd + pitrac-camd.
 
@@ -276,9 +628,13 @@ class V2CameraManager:
         - Strict literal boolean operator confirmation (`confirm_live_flash is True`).
         - Safe current cap (target_amps <= 6.0 A, pulse_us <= 80 us).
         - 3%-stepped staircase with ADC0 plateau readback and 30% open-load stop checked AFTER pulsing 30%.
-        - Completed clean board pulse ticket before reporting ok/Flash OK.
+        - Completed clean board pulse ticket AND dual-camera flash evidence before admitting a dataset sample.
         - Mandatory `strobe live off` in `finally:` even if `strobe live on confirm` timed out;
           never reports `disarmed=True` without an affirmative verified OFF response.
+        - Staged lossless 12-bit archival: `pitrac-camd` writes only to `<dataset_dir>/_staging/<subdir>`,
+          and `pitrac-web` promotes the sample (binding immutable `rigs/rig_<sha256_16>.json` + `admission.json`)
+          STRICTLY AFTER pulse, dual-camera flash evidence, and disarm are all verified. Any failure deletes
+          the staged directory so zero unverified samples remain in `dataset_dir`.
         """
         if confirm_live_flash is not True:
             return {
@@ -296,6 +652,42 @@ class V2CameraManager:
         target_a = max(0.5, min(6.0, target_a))
         p_us = max(10, min(80, int(pulse_us)))
         exp_us = max(20000, min(200000, int(exposure_us)))
+        dgain = max(1, min(16, int(digital_gain)))
+
+        clean_ds_dir, ds_err = _validate_safe_dataset_dir(
+            dataset_dir, allowed_root=self.shots_root, forbid_charuco=True
+        )
+        if ds_err is not None:
+            return {
+                "ok": False,
+                "error": "INVALID_DATASET_DIR",
+                "message": ds_err,
+                "disarmed": False,
+            }
+        validated_rig: Optional[Dict[str, Any]] = None
+        server_timing_cal: Optional[Dict[str, Any]] = None
+        if clean_ds_dir:
+            validated_rig, rig_val_err = _validate_static_rig_snapshot(rig_snapshot)
+            if rig_val_err is not None or validated_rig is None:
+                return {
+                    "ok": False,
+                    "error": "RIG_SNAPSHOT_INVALID",
+                    "message": rig_val_err or "Invalid rig calibration snapshot",
+                    "disarmed": False,
+                }
+            raw_timing_cal = (
+                self._flash_timing_calibration_fn()
+                if self._flash_timing_calibration_fn is not None
+                else None
+            )
+            server_timing_cal, timing_pre_err = _parse_server_flash_timing_calibration(raw_timing_cal)
+            if timing_pre_err is not None or server_timing_cal is None:
+                return {
+                    "ok": False,
+                    "error": "FLASH_TIMING_UNVERIFIED",
+                    "message": timing_pre_err or "Server flash timing calibration is not verified",
+                    "disarmed": False,
+                }
 
         if self._flash_capture_fn is None:
             if not hasattr(socket, "AF_UNIX") or not Path(self.socket_path).exists():
@@ -311,6 +703,9 @@ class V2CameraManager:
         attempted_live_arm = False
         staircase: List[Dict[str, Any]] = []
         result: Optional[Dict[str, Any]] = None
+        staged_path: Optional[Path] = None
+        staged_subdir: str = ""
+        flash_evidence: Dict[str, Any] = {}
         try:
             lease_resp = board_manager._call_on_socket(board_sock, "acquire_lease", {"kind": "SUPERVISED_CAL"})
             if not lease_resp.get("ok"):
@@ -419,14 +814,24 @@ class V2CameraManager:
                         "out_prefix": str(self.images_dir / "v4_flash"),
                         "swap_cameras": self._swap_cameras(),
                     }
+                    if raw12:
+                        req["raw12"] = True
+                        req["digital_gain"] = dgain
+                    if clean_ds_dir:
+                        req["dataset_dir"] = clean_ds_dir
+                        if dataset_tag:
+                            req["dataset_tag"] = str(dataset_tag)[:48]
                     r_flash_holder: Dict[str, Any] = {}
+                    pulse_timing: Dict[str, int] = {}
 
                     def _fire_board_pulse() -> Dict[str, Any]:
+                        pulse_timing["start_ns"] = time.monotonic_ns()
                         r_fl = board_manager._call_on_socket(
                             board_sock,
                             "run_supervised_cli",
                             {"command": f"strobe pulse {p_us}", "intent": "web_guarded_flash_pulse"},
                         )
+                        pulse_timing["end_ns"] = time.monotonic_ns()
                         r_flash_holder["resp"] = r_fl
                         return r_fl
 
@@ -466,6 +871,13 @@ class V2CameraManager:
                             "staircase": staircase,
                         }
                     else:
+                        cam_data = cam_resp.get("data") if isinstance(cam_resp.get("data"), dict) else {}
+                        if clean_ds_dir and cam_data.get("staging_dir"):
+                            staged_path = Path(str(cam_data["staging_dir"]))
+                            staged_subdir = str(cam_data.get("shot_subdir") or staged_path.name)
+                        if isinstance(cam_data.get("flash_evidence"), dict):
+                            flash_evidence = dict(cam_data["flash_evidence"])
+
                         flash_data = r_flash.get("data") if isinstance(r_flash.get("data"), dict) else {}
                         flash_output = str(flash_data.get("output", ""))
                         measured_plateau = _parse_plateau_amps(flash_output)
@@ -479,6 +891,23 @@ class V2CameraManager:
                             and measured_plateau is not None
                             and 0.0 < measured_plateau <= 6.0
                         )
+                        evidence_ok = True
+                        evidence_err_code = "FLASH_EVIDENCE_FAILED"
+                        evidence_err = ""
+                        witness_err: Optional[str] = None
+                        if clean_ds_dir:
+                            evidence_ok, evidence_err_code, evidence_err, flash_evidence = (
+                                _verify_commanded_flash_window(
+                                    flash_evidence,
+                                    cam_data,
+                                    exp_us,
+                                    int(pulse_timing.get("start_ns", 0)),
+                                    int(pulse_timing.get("end_ns", 0)),
+                                    timing_cal=server_timing_cal,
+                                )
+                            )
+                            if evidence_ok and validated_rig is not None:
+                                witness_err = _verify_captured_camera_witnesses(validated_rig, cam_data)
                         if not pulse_clean:
                             result = {
                                 "ok": False,
@@ -498,6 +927,21 @@ class V2CameraManager:
                             }
                         elif not cam_resp.get("ok"):
                             result = cam_resp
+                        elif not evidence_ok:
+                            result = {
+                                "ok": False,
+                                "error": evidence_err_code,
+                                "message": evidence_err,
+                                "staircase": staircase,
+                                "flash_evidence": flash_evidence,
+                            }
+                        elif witness_err is not None:
+                            result = {
+                                "ok": False,
+                                "error": "RIG_WITNESS_MISMATCH",
+                                "message": witness_err,
+                                "staircase": staircase,
+                            }
                         else:
                             ts = int(time.time() * 1000)
                             data = dict(cam_resp.get("data", {}))
@@ -512,6 +956,8 @@ class V2CameraManager:
                                 "peak_amps": measured_peak,
                                 "raw_readback": flash_output.strip(),
                                 "staircase": staircase,
+                                "pulse_window_start_ns": int(pulse_timing.get("start_ns", 0)),
+                                "pulse_window_end_ns": int(pulse_timing.get("end_ns", 0)),
                             }
                             result = {"ok": True, "data": data}
         except Exception as exc:
@@ -569,8 +1015,164 @@ class V2CameraManager:
                     result["disarmed"] = bool(disarmed_verified)
                     if result.get("ok") and isinstance(result.get("data"), dict):
                         result["data"]["disarmed"] = bool(disarmed_verified)
+
+            # Staged dataset admission gate: promote <dataset_dir>/_staging/<subdir> ONLY
+            # after pulse, commanded-pulse flash evidence, physical witnesses, AND strobe
+            # disarm are ALL verified! Missing stage or promotion I/O failure returns an
+            # explicit ARCHIVE_PROMOTION_FAILED error and deletes any leftover staging dir.
+            if clean_ds_dir:
+                admitted_ok = (
+                    result is not None
+                    and result.get("ok") is True
+                    and disarmed_verified is True
+                )
+                if admitted_ok:
+                    if staged_path is None or not staged_path.is_dir():
+                        result = {
+                            "ok": False,
+                            "error": "ARCHIVE_PROMOTION_FAILED",
+                            "message": f"Staged static flash directory missing before promotion: {staged_path}",
+                            "disarmed": bool(disarmed_verified),
+                        }
+                    else:
+                        try:
+                            ds_root_path = Path(clean_ds_dir)
+                            rig_sha, rig_rel, rig_err = _write_verified_immutable_rig_snapshot(
+                                ds_root_path, validated_rig or {}
+                            )
+                            if rig_err is not None or not rig_sha or not rig_rel:
+                                shutil.rmtree(staged_path, ignore_errors=True)
+                                result = {
+                                    "ok": False,
+                                    "error": "RIG_SNAPSHOT_FAILED",
+                                    "message": rig_err or "Failed binding immutable rig snapshot",
+                                    "disarmed": bool(disarmed_verified),
+                                }
+                            else:
+                                flash_info = (result.get("data") or {}).get("flash", {})
+                                admission = {
+                                    "schema_version": 1,
+                                    "admitted": True,
+                                    "admitted_utc": datetime.datetime.now(datetime.timezone.utc).strftime(
+                                        "%Y-%m-%dT%H:%M:%S.%f"
+                                    )[:-3] + "Z",
+                                    "rig_sha256": rig_sha,
+                                    "rig_file": rig_rel,
+                                    "disarmed_verified": True,
+                                    "pulse_clean": True,
+                                    "flash": flash_info,
+                                    "flash_evidence": flash_evidence,
+                                }
+                                adm_tmp = staged_path / "admission.json.tmp"
+                                adm_dst = staged_path / "admission.json"
+                                adm_tmp.write_text(
+                                    json.dumps(admission, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+                                )
+                                _ensure_shared_posix_mode(adm_tmp, 0o664, is_dir=False)
+                                os.replace(adm_tmp, adm_dst)
+                                _ensure_shared_posix_mode(adm_dst, 0o664, is_dir=False)
+                                # Verify staged directory shared-group permissions BEFORE publishing
+                                # so os.replace(staged_path, dest_dir) is strictly the FINAL filesystem op!
+                                _ensure_shared_posix_mode(staged_path, 0o2775, is_dir=True)
+
+                                dest_name = staged_subdir or staged_path.name
+                                dest_dir = ds_root_path / dest_name
+                                suffix = 1
+                                while dest_dir.exists():
+                                    dest_dir = ds_root_path / f"{dest_name}_{suffix}"
+                                    suffix += 1
+                                os.replace(staged_path, dest_dir)
+                                result["data"].pop("staging_dir", None)
+                                result["data"]["archive_dir"] = str(dest_dir)
+                                result["data"]["rig_sha256"] = rig_sha
+                                result["data"]["rig_file"] = rig_rel
+                                result["data"]["admitted"] = True
+                        except PermissionError as exc:
+                            shutil.rmtree(staged_path, ignore_errors=True)
+                            result = {
+                                "ok": False,
+                                "error": "ARCHIVE_PROVISIONING_ERROR",
+                                "message": str(exc),
+                                "disarmed": bool(disarmed_verified),
+                            }
+                        except OSError as exc:
+                            shutil.rmtree(staged_path, ignore_errors=True)
+                            result = {
+                                "ok": False,
+                                "error": "ARCHIVE_PROMOTION_FAILED",
+                                "message": f"Failed promoting staged static sample: {exc}",
+                                "disarmed": bool(disarmed_verified),
+                            }
+                elif staged_path is not None:
+                    shutil.rmtree(staged_path, ignore_errors=True)
+                    if result is not None and isinstance(result.get("data"), dict):
+                        result["data"].pop("staging_dir", None)
+                        result["data"]["admitted"] = False
         assert result is not None
         return result
+
+    def capture_ambient_raw12_pair(
+        self,
+        *,
+        dataset_dir: str,
+        dataset_tag: str = "dark",
+        exposure_us: int = 25000,
+    ) -> Dict[str, Any]:
+        """Capture a lossless dark/ambient RAW12 stereo pair into a dedicated dataset destination.
+
+        Strictly forbids writing into the active ChArUco calibration directory (`charuco_v4`).
+        """
+        clean_ds_dir, ds_err = _validate_safe_dataset_dir(
+            dataset_dir, allowed_root=self.shots_root, forbid_charuco=True
+        )
+        if ds_err is not None or not clean_ds_dir:
+            return {
+                "ok": False,
+                "error": "INVALID_DATASET_DIR",
+                "message": ds_err or "dataset_dir is required under /var/lib/pitrac/shots/",
+            }
+        exp_us = max(100, min(250000, int(exposure_us)))
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
+        compact = now_utc.strftime("%Y%m%dT%H%M%S") + f"_{now_utc.microsecond // 1000:03d}Z"
+        safe_tag = _sanitize_dataset_tag(dataset_tag, default="dark")
+        base_sample_dir = f"{clean_ds_dir}/{compact}_{safe_tag}"
+        sample_dir = base_sample_dir
+        suffix = 1
+        while Path(sample_dir).exists():
+            sample_dir = f"{base_sample_dir}_{suffix}"
+            suffix += 1
+        with self._capture_lock:
+            resp = self._call(
+                {
+                    "op": "capture_raw12",
+                    "session_dir": sample_dir,
+                    "frame_index": 0,
+                    "exposure_us": exp_us,
+                }
+            )
+        if not resp.get("ok"):
+            return resp
+        meta = {
+            "schema_version": 1,
+            "capture_source": "pitrac-camd:capture_raw12_ambient",
+            "tag": safe_tag,
+            "captured_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
+            "exposure_us": exp_us,
+            "bit_depth": 12,
+            "is_linear": True,
+            "raw_pixel_format": "Y12P",
+            "cam0_raw12": "cam0/frame_0000.raw12",
+            "cam1_raw12": "cam1/frame_0000.raw12",
+        }
+        sample_path = Path(sample_dir)
+        if sample_path.is_dir():
+            tmp = sample_path / "meta.json.tmp"
+            tmp.write_text(json.dumps(meta, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, sample_path / "meta.json")
+        data = dict(resp.get("data") or {})
+        data["archive_dir"] = sample_dir
+        data["meta"] = meta
+        return {"ok": True, "data": data}
 
     # ------------------------------------------------------------------
     # Interactive M5a RAW12 (Y12P) ChArUco Calibration Workflow

@@ -3,12 +3,13 @@
 # Copyright (C) 2026 PiTrac contributors
 """
 lut_from_controller.py -- Generate src/strobe_lut.h and src/strobe_lut.c from
-a Faceplate workbench CONTROLLER.json (SHOT_PATH_PLAN.md WP1.3).
+a Faceplate workbench CONTROLLER.json or a Firmware 1.69+ aperiodic LUT JSON
+(schema "pitrac-fw169-aperiodic-lut-v1"; SHOT_PATH_PLAN.md WP1.3).
 
 Every bin is validated against the firmware's electrical and timing rules BEFORE
 rounding widths to integer microseconds:
   - active pulse count >= 1
-  - each active pulse width in [5.0, 100.0] us
+  - each active pulse width in [5.0, 100.0] us (floored to >= 10 us active)
   - inter-pulse gap >= 150 us at the bin ceiling (v = bin + 1 m/s)
   - burst charge at 9.0 A (clamp-limited to 137 us) <= 6.0 mC
   - total burst duration <= 150 ms at the bin floor (v = bin m/s)
@@ -30,6 +31,8 @@ import math
 import pathlib
 import sys
 from typing import Any, Dict, List, Tuple
+
+FW169_APERIODIC_SCHEMA = "pitrac-fw169-aperiodic-lut-v1"
 
 LUT_BIN_MAX = 100
 LUT_SLOTS = 10
@@ -81,6 +84,147 @@ def fmt_reasons(flags: int) -> str:
     return "|".join(name for bit, name in REASON_NAMES if flags & bit)
 
 
+def _llround_nonneg(x: float) -> int:
+    """Match C llround() half-away-from-zero rounding for finite x >= 0."""
+    whole = math.floor(x)
+    return whole + int(x - whole >= 0.5)
+
+
+def _unique_object(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    # Detect exact duplicate bin/metadata keys BEFORE json.loads loses the first value.
+    result: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _require_nonneg_number(val: Any, field: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(f"{field}: expected number, got {type(val).__name__}")
+    try:
+        vf = float(val)
+    except OverflowError as exc:
+        raise ValueError(f"{field}: number outside finite range") from exc
+    if not math.isfinite(vf) or vf < 0.0:
+        raise ValueError(f"{field}: expected finite non-negative number, got {val!r}")
+    return vf
+
+
+def _timing_us(value: Any, field: str) -> int:
+    rounded = _llround_nonneg(_require_nonneg_number(value, field))
+    if rounded > 0xFFFFFFFF:
+        raise ValueError(f"{field}: rounded value does not fit uint32_t")
+    return rounded
+
+
+def _require_int_tuple(val: Any, expected: Tuple[int, ...], field: str) -> None:
+    if not isinstance(val, list) or len(val) != len(expected):
+        raise ValueError(
+            f"{field}: expected {len(expected)}-element integer list, got {val!r}"
+        )
+    parsed: List[int] = []
+    for idx, item in enumerate(val):
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError(
+                f"{field}[{idx}]: expected int, got {type(item).__name__} ({item!r})"
+            )
+        parsed.append(item)
+    if tuple(parsed) != expected:
+        raise ValueError(f"{field}: expected {list(expected)}, got {parsed}")
+
+
+def _parse_controller_json(
+    data: Dict[str, Any],
+) -> Tuple[str, int, int, int, Dict[str, Dict[int, List[float]]], Dict[str, Any]]:
+    """Parse either pitrac-fw169-aperiodic-lut-v1 or legacy workbench CONTROLLER.json."""
+    if not isinstance(data, dict):
+        raise ValueError("Top-level JSON must be an object")
+
+    hands_in = data.get("hands")
+    if not isinstance(hands_in, dict):
+        raise ValueError("Missing or invalid 'hands' object")
+
+    meta: Dict[str, Any] = {}
+    hands_by_bin: Dict[str, Dict[int, List[float]]] = {}
+
+    if "schema" in data:
+        schema = data["schema"]
+        if schema != FW169_APERIODIC_SCHEMA:
+            raise ValueError(f"Unsupported LUT schema: {schema!r}")
+        _require_int_tuple(data.get("slot_positions_um"), SLOT_POS_UM, "slot_positions_um")
+        _require_int_tuple(
+            data.get("nonuniform_gaps_um"), NONUNIFORM_GAPS_UM, "nonuniform_gaps_um"
+        )
+        source_spacing_um = NONUNIFORM_GAPS_UM[0]
+        readiness_us = _timing_us(data.get("readiness_us"), "readiness_us")
+        delay_us = _timing_us(data.get("delay_us", 0), "delay_us")
+        for k in ("scene_name", "scene_revision", "theta_deg", "strobe_pitch_deg"):
+            if k in data:
+                meta[k] = data[k]
+
+        for hand in ("RH", "LH"):
+            hand_map = hands_in.get(hand)
+            if not isinstance(hand_map, dict):
+                raise ValueError(f"hands.{hand}: expected bin map object")
+            by_bin: Dict[int, List[float]] = {}
+            for k_raw, widths in hand_map.items():
+                if not isinstance(k_raw, str) or not k_raw.isdigit():
+                    raise ValueError(f"hands.{hand}: invalid bin key {k_raw!r}")
+                b = int(k_raw)
+                if b < 0 or b > LUT_BIN_MAX:
+                    raise ValueError(
+                        f"hands.{hand}: bin {b} outside [0, {LUT_BIN_MAX}]"
+                    )
+                if b in by_bin:
+                    raise ValueError(f"hands.{hand}: duplicate bin {b}")
+                if not isinstance(widths, list) or len(widths) != LUT_SLOTS:
+                    raise ValueError(
+                        f"hands.{hand}[{b}]: expected {LUT_SLOTS}-element width list"
+                    )
+                by_bin[b] = [
+                    _require_nonneg_number(w, f"hands.{hand}[{b}][{idx}]")
+                    for idx, w in enumerate(widths)
+                ]
+            hands_by_bin[hand] = by_bin
+        return schema, source_spacing_um, readiness_us, delay_us, hands_by_bin, meta
+
+    settings = data.get("settings")
+    if not isinstance(settings, dict):
+        raise ValueError("Missing 'schema' or legacy 'settings' object")
+    source_spacing_um = _llround_nonneg(
+        _require_nonneg_number(settings.get("spacing_mm"), "settings.spacing_mm") * 1000.0
+    )
+    readiness_us = _timing_us(settings.get("readiness_us", 0), "settings.readiness_us")
+    delay_us = _timing_us(settings.get("delay_us", 0), "settings.delay_us")
+    for hand in ("RH", "LH"):
+        hand_obj = hands_in.get(hand)
+        if not isinstance(hand_obj, dict) or not isinstance(hand_obj.get("lut_items"), list):
+            raise ValueError(f"hands.{hand}.lut_items: expected list")
+        by_bin = {}
+        for item in hand_obj["lut_items"]:
+            if not isinstance(item, list) or len(item) != 2:
+                raise ValueError(f"hands.{hand}.lut_items: expected [bin, entry] pair")
+            bin_idx, entry = item
+            if isinstance(bin_idx, bool) or not isinstance(bin_idx, int):
+                raise ValueError(f"hands.{hand}: invalid bin index {bin_idx!r}")
+            if bin_idx < 0 or bin_idx > LUT_BIN_MAX:
+                raise ValueError(
+                    f"hands.{hand}: bin {bin_idx} outside [0, {LUT_BIN_MAX}]"
+                )
+            if bin_idx in by_bin:
+                raise ValueError(f"hands.{hand}: duplicate bin {bin_idx}")
+            if not isinstance(entry, dict) or not isinstance(entry.get("pulse_width_us"), list):
+                raise ValueError(f"hands.{hand}[{bin_idx}]: missing pulse_width_us list")
+            by_bin[bin_idx] = [
+                _require_nonneg_number(w, f"hands.{hand}[{bin_idx}].pulse_width_us[{idx}]")
+                for idx, w in enumerate(entry["pulse_width_us"])
+            ]
+        hands_by_bin[hand] = by_bin
+    return "legacy-controller-v1", source_spacing_um, readiness_us, delay_us, hands_by_bin, meta
+
+
 def evaluate_bin(
     bin_mps: int,
     raw_widths: List[float],
@@ -95,13 +239,19 @@ def evaluate_bin(
 
     active: List[Tuple[int, float, int]] = []
     for k, w in enumerate(raw_widths):
+        if isinstance(w, bool) or not isinstance(w, (int, float)):
+            flags |= LUT_BIN_WIDTH
+            continue
         wf = float(w)
-        if wf <= 0.0:
+        if not math.isfinite(wf) or wf < 0.0:
+            flags |= LUT_BIN_WIDTH
+            continue
+        if wf == 0.0:
             widths_u8[k] = 0
             continue
         if wf < MIN_WIDTH_US or wf > MAX_WIDTH_US:
             flags |= LUT_BIN_WIDTH
-        wi = int(round(wf))
+        wi = _llround_nonneg(wf)
         if wf >= MIN_WIDTH_US and wi < ACTIVE_MIN_WIDTH_US:
             wi = ACTIVE_MIN_WIDTH_US
         wi = max(0, min(255, wi))
@@ -109,7 +259,7 @@ def evaluate_bin(
         active.append((k, wf, wi))
 
     if not active:
-        return widths_u8, LUT_BIN_EMPTY
+        return widths_u8, flags | LUT_BIN_EMPTY
 
     if active[0][0] != 0:
         flags |= LUT_BIN_NO_SLOT0
@@ -121,7 +271,7 @@ def evaluate_bin(
 
     # Check inter-pulse gaps at bin ceiling (fastest speed in bin -> tightest gap)
     v_fast = float(bin_mps + 1)
-    t_fast = [int(round(slot_pos_um[k] / v_fast)) for k, _, _ in active]
+    t_fast = [_llround_nonneg(slot_pos_um[k] / v_fast) for k, _, _ in active]
     for i in range(len(active) - 1):
         w_i = active[i][2]
         gap = t_fast[i + 1] - t_fast[i] - w_i
@@ -132,7 +282,7 @@ def evaluate_bin(
     # Check total PIO duration at bin floor (slowest speed in bin -> longest span),
     # including any Phase B tail-slack shift applied at runtime.
     v_slow = float(max(bin_mps, 1))
-    t_slow_abs = [int(round(slot_pos_um[k] / v_slow)) for k, _, _ in active]
+    t_slow_abs = [_llround_nonneg(slot_pos_um[k] / v_slow) for k, _, _ in active]
     t_slow = [t - t_slow_abs[0] for t in t_slow_abs]
     n_watched = 0
     for t in t_slow:
@@ -156,15 +306,15 @@ def evaluate_bin(
 
 
 def render_files(data: Dict[str, Any], sha256_hex: str) -> Tuple[str, str, Dict[str, Any]]:
-    settings = data["settings"]
-    source_spacing_um = int(round(float(settings["spacing_mm"]) * 1000.0))
+    schema, source_spacing_um, readiness_us, delay_us, hands_by_bin, meta = (
+        _parse_controller_json(data)
+    )
     spacing_um = BASE_SPACING_UM
-    readiness_us = int(round(float(settings.get("readiness_us", 0.0))))
-    delay_us = int(round(float(settings.get("delay_us", 0.0))))
 
-    hands_in = data["hands"]
     tables: Dict[str, List[Tuple[List[int], int]]] = {}
     summary: Dict[str, Any] = {
+        "schema": schema,
+        "meta": meta,
         "sha256": sha256_hex,
         "source_spacing_um": source_spacing_um,
         "spacing_um": spacing_um,
@@ -174,9 +324,7 @@ def render_files(data: Dict[str, Any], sha256_hex: str) -> Tuple[str, str, Dict[
     }
 
     for hand in ("RH", "LH"):
-        by_bin: Dict[int, List[float]] = {}
-        for bin_idx, entry in hands_in[hand]["lut_items"]:
-            by_bin[int(bin_idx)] = list(entry["pulse_width_us"])
+        by_bin = hands_by_bin[hand]
 
         rows: List[Tuple[List[int], int]] = []
         valid_strict = 0
@@ -307,15 +455,23 @@ def main(argv: List[str]) -> int:
 
     raw_bytes = args.controller_json.read_bytes()
     sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
-    data = json.loads(raw_bytes.decode("utf-8"))
-    h_text, c_text, summary = render_files(data, sha256_hex)
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"), object_pairs_hook=_unique_object)
+        h_text, c_text, summary = render_files(data, sha256_hex)
+    except (ValueError, KeyError, OverflowError) as exc:
+        print(f"INVALID CONTROLLER JSON: {exc}", file=sys.stderr)
+        return 2
 
     h_path = args.out_dir / "strobe_lut.h"
     c_path = args.out_dir / "strobe_lut.c"
 
     print(f"CONTROLLER.json SHA-256 : {summary['sha256']}")
+    print(f"schema                  : {summary['schema']}")
+    if summary["meta"].get("scene_name"):
+        print(f"scene                   : {summary['meta']['scene_name']}")
     print(
-        f"settings                : spacing={summary['spacing_um']} um, "
+        f"settings                : spacing={summary['spacing_um']} um "
+        f"(source={summary['source_spacing_um']} um), "
         f"readiness={summary['readiness_us']} us, delay={summary['delay_us']} us"
     )
     for hand in ("RH", "LH"):

@@ -222,6 +222,7 @@ pitrac_lm_sources += ([
                         'v4_shot_session.cpp',
                         'v4_ball_refiner.cpp',
                         'v4_rig_loader.cpp',
+                        'v4_dataset_archive.cpp',
 ])
 
 pitrac_lm_sources += ([
@@ -254,6 +255,29 @@ camd_exec = executable('pitrac_v4_camd',
 		'v4_hardware_profile.cpp',
 		'v4l2_mira220_backend.cpp',
 		'ncnn_detector.cpp',
+	],
+	include_directories : pitrac_lm_include_dirs,
+	install : true,
+	install_dir : '/usr/lib/pitrac',
+	dependencies : v4_camd_deps,
+	cpp_args : cpp_arguments,
+	link_args : ['-Wno-error=stringop-overflow'],
+	override_options : ['werror=false'],
+	)
+
+v4_replay_exec = executable('pitrac_v4_replay',
+	[
+		'v4_replay_cli.cpp',
+		'v4_dataset_archive.cpp',
+		'v4l2_mira220_backend.cpp',
+		'v4_ball_refiner.cpp',
+		'stereo_reconstructor.cpp',
+		'v2_pulse_matcher.cpp',
+		'v2_spin_estimator.cpp',
+		'v2_shot_pipeline.cpp',
+		'ncnn_detector.cpp',
+		'spin_predictor.cpp',
+		'spin_surface.cpp',
 	],
 	include_directories : pitrac_lm_include_dirs,
 	install : true,

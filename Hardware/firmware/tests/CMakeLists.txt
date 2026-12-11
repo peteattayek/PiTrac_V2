@@ -31,7 +31,7 @@ pitrac_host_test(telemetry_test telemetry_test.c ../src/telemetry.c)
 pitrac_host_test(config_store_test config_store_test.c ../src/config_store.c ../src/telemetry.c)
 pitrac_host_test(strobe_plan_test strobe_plan_test.c ../src/strobe_plan.c)
 pitrac_host_test(strobe_profile_test strobe_profile_test.c ../src/strobe_profile.c
-                 ../src/strobe_lut.c ../src/strobe_plan.c)
+                 lut_test_shim.c ../src/strobe_plan.c)
 pitrac_host_test(detect_shot_test detect_shot_test.c ../src/detect_shot.c)
 pitrac_host_test(strobe_live_test strobe_live_test.c ../src/strobe_live.c ../src/strobe_plan.c)
 pitrac_host_test(service_test service_test.c ../src/service.c)
@@ -241,6 +241,9 @@ if(PITRAC_PIOASM)
                          -s ${CMAKE_CURRENT_LIST_DIR}/../tools/tests -p test_scope.py)
         set_tests_properties(scope.reader PROPERTIES
                              ENVIRONMENT "PITRAC_STOP_TEST=$<TARGET_FILE:stop_test>")
+        add_test(NAME lut.from_controller
+                 COMMAND ${Python3_EXECUTABLE} -B -m unittest discover
+                         -s ${CMAKE_CURRENT_LIST_DIR}/../tools/tests -p test_lut_from_controller.py)
 
         # The UNCHANGED strobe.c, camera.c and shot.c -- and the `gpio` command copied
         # verbatim out of cli.c -- against a register model (sdk_standin/), for the
@@ -395,7 +398,7 @@ if(PITRAC_PIOASM)
         # supply & snapshot test linking REAL shot.c + verbatim adc_engine.c + REAL power_fsm.c!
         pitrac_host_test(shot_supply_test shot_supply_test.c ../src/shot.c
                          ../src/power_fsm.c ../src/telemetry.c ../src/detect_shot.c
-                         ../src/strobe_profile.c ../src/strobe_lut.c ../src/strobe_plan.c
+                         ../src/strobe_profile.c lut_test_shim.c ../src/strobe_plan.c
                          ../src/strobe_live.c
                          ../src/cam_plan.c ${pio_gen}/adc_snap_extract.c)
         target_include_directories(shot_supply_test BEFORE PRIVATE sdk_standin ${pio_gen})
@@ -465,7 +468,7 @@ if(PITRAC_PIOASM)
         pitrac_host_test(shot_live_test shot_live_test.c pio_sim.c ../src/shot.c ../src/strobe.c
                          ../src/camera.c ../src/power_fsm.c ../src/service.c ../src/telemetry.c
                          ../src/detect_shot.c ../src/strobe_live.c ../src/strobe_profile.c
-                         ../src/strobe_lut.c ../src/strobe_plan.c ../src/cam_plan.c
+                         lut_test_shim.c ../src/strobe_plan.c ../src/cam_plan.c
                          ../src/link_proto.c ../src/link_frame.c ../src/link_cli.c
                          ${pio_headers} ${pio_gen}/adc_live_extract.c
                          ${pio_gen}/detect_sweep_extract.c ${pio_gen}/cli_power_extract.c)
@@ -961,6 +964,7 @@ foreach(test IN ITEMS
     first_delay_geometry
     v130_n2_non_lut_sentinel_and_custom_err
     v169_item4_aperiodic_positions_and_10us_defaults
+    v171_rigid_pod_12deg_lut_invariants
 )
     add_test(NAME profile.${test} COMMAND strobe_profile_test ${test})
 endforeach()

@@ -796,13 +796,21 @@ static bool v132_n2_n4_cam_profile_text_and_strobe_prof_lut(void) {
     CHECK(strstr(g_out, "strobe   : LIVE profile ") != NULL);
     CHECK(strstr(g_out, "DRY profile") == NULL);
 
-    // V132-N4: `strobe prof lut 5.0` (missing bin 5) prints applied=none attempted=5, NOT 255!
-    run_cli("strobe prof lut 5.0");
+    // V132-N4: Missing bins (`3.0` below 4 m/s and `96.0` above 95 m/s in the 12 deg LUT)
+    // print applied=none attempted=<bin>, NOT 255!
+    run_cli("strobe prof lut 3.0");
     CHECK(strstr(g_out, "applied=none") != NULL);
-    CHECK(strstr(g_out, "attempted=5") != NULL);
+    CHECK(strstr(g_out, "attempted=3") != NULL);
     CHECK(strstr(g_out, "255") == NULL);
 
-    // Positive control: `strobe prof lut 42.0` prints applied=42!
+    run_cli("strobe prof lut 96.0");
+    CHECK(strstr(g_out, "applied=none") != NULL);
+    CHECK(strstr(g_out, "attempted=96") != NULL);
+    CHECK(strstr(g_out, "255") == NULL);
+
+    // Positive controls: `strobe prof lut 5.0` and `42.0` print applied=5 / applied=42!
+    run_cli("strobe prof lut 5.0");
+    CHECK(strstr(g_out, "applied=5") != NULL);
     run_cli("strobe prof lut 42.0");
     CHECK(strstr(g_out, "applied=42") != NULL);
     return true;

@@ -43,6 +43,7 @@
 #include "strobe.h"
 #include "strobe_live.h"
 #include "strobe_lut.h"
+#include "lut_test_shim.h"
 #include "strobe_plan.h"
 #include "strobe_profile.h"
 #include "telemetry.h"
@@ -8699,7 +8700,7 @@ static bool option_b_f1_seq24_gain_invariance_sequencer(void) {
                 CHECK(r->refined.adc_transit_lo_ns <= true_width_us*1000.0 &&
                       r->refined.adc_transit_hi_ns >= true_width_us*1000.0);
                 CHECK(!r->used_fallback && !r->interval_rejected && r->lut_bin == (bi == 0u ? 9u : 8u));
-                CHECK(r->profile.count == (bi == 0u ? 4u : 5u));
+                CHECK(r->profile.count == 5u);
             } else {
                 CHECK(check_clipped_fallback(r));
                 // The diagnostic follows visible flank levels, not the hidden
@@ -9111,12 +9112,12 @@ static bool v168_upgrade_b_clip_fallback_hybrid_estimate_live_and_proto5(void) {
 
     // 6. Derate shift & missing-bin fallback under ESTIMATE:
     //    20.5 m/s clipped Gaussian: derate 0% -> bin 20; derate 20% (16.4 m/s) -> bin 16;
-    //    7.2 m/s clipped Gaussian with derate 10% (6.48 m/s -> missing bin 6) -> driver fallback!
+    //    5.0 m/s clipped Gaussian with derate 25% (3.75 m/s -> missing bin 3) -> driver fallback!
     {
         const struct { float speed; uint8_t derate; uint8_t expect_bin; bool expect_fb; } cases[] = {
             { 20.5f,  0u, 20u, false },
             { 20.5f, 20u, 16u, false },
-            {  7.2f, 10u, STROBE_LUT_NO_BIN, true },
+            {  5.0f, 25u, STROBE_LUT_NO_BIN, true },
         };
         for (size_t ci = 0u; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
             reset_all(true);
@@ -9861,31 +9862,43 @@ static bool v169_item4_watch_plan_sweep_2_to_100_mps(void) {
 }
 
 // ===========================================================================
-// v1.69 FINAL_GATE F1: Healthy skipped-slot LUT shots (slot 2 = 114,000 um)
+// v1.69 FINAL_GATE F1: Healthy long-delay LUT shots (x_ref_mm = 1.0 mm ->
+//                      35.3 mm upstream travel > 4,000 us at 7.5 / 9.0 m/s)
 //                      at the 4,000 us default cam_timeout_us MUST dwell
-//                      non-blockingly and fire all 4 pulses at exact absolute
+//                      non-blockingly and fire all 5 pulses at exact absolute
 //                      target timestamps in BOTH dry mode and live fast-shot
 //                      mode (0 us and 1,800 us analysis time), while explicit
 //                      short-timeout live controls still refuse fail-closed
 //                      with ZERO charge booked!
 // ===========================================================================
-static bool v169_f1_skipped_slot_lut_default_4ms_dry_and_live(void) {
-    // (a) Dry skipped-slot LUT controls:
-    //     1) 40 mm, 9.5 m/s, RH bin 9  (first_slot_offset ~12,000 us > 4,000 us)
-    //     2) 40 mm, 14.5 m/s, RH bin 14 (first_slot_offset ~7,862 us > 4,000 us)
+static bool lut_default_4ms_deadlines(bool skipped) {
+    // Historical rows let the same real shot/camera path prove that a nonzero
+    // first_slot_offset survives all the way to launch, not merely to the planner.
+    const strobe_lut_bin_t slot2[] = {
+        {{0u, 0u, 31u, 38u, 51u, 100u}, STROBE_LUT_F_NO_SLOT0},
+        {{0u, 0u, 36u, 45u, 56u,  68u}, STROBE_LUT_F_NO_SLOT0}
+    };
+    // (a) Dry long-delay LUT controls (x_ref_mm = 1.0 -> x_exit - x_ref = 35.3 mm):
+    //     1) 40 mm, 7.5 m/s, RH bin 7 (travel 4,707 + 250 = 4,957 us > 4,000 us)
+    //     2) 40 mm, 9.2 m/s, RH bin 9 (travel 3,837 + 250 = 4,087 us > 4,000 us)
     const struct { float path_mm; float v_mps; uint8_t expect_bin; } dry_cases[2] = {
-        { 40.0f,  9.5f,  9u },
-        { 40.0f, 14.5f, 14u },
+        { 40.0f, 7.5f, 7u },
+        { 40.0f, 9.2f, 9u },
     };
     for (size_t ci = 0u; ci < 2u; ci++) {
         reset_all(true);
+        const uint8_t bin = skipped ? (ci == 0u ? 9u : 14u) : dry_cases[ci].expect_bin;
+        const float speed = skipped ? (ci == 0u ? 9.5f : 14.5f) : dry_cases[ci].v_mps;
+        if (skipped) lut_test_override_set(STROBE_HAND_RH, bin, &slot2[ci]);
         g_path_mm = dry_cases[ci].path_mm;
         g_beam_on = true;
         shot_cfg_t cfg; shot_cfg_default(&cfg);
         CHECK(cfg.cam_timeout_us == 4000u);
         cfg.pattern_mode = STROBE_PAT_LUT;
         cfg.hand         = STROBE_HAND_RH;
+        cfg.x_ref_mm     = skipped ? STROBE_EXIT_CENTER_MM : 1.0f;
         shot_set_cfg(&cfg);
+        CHECK(shot_cfg()->x_ref_mm == cfg.x_ref_mm);
         CHECK(shot_arm(true) && shot_state() == SHOT_ARMED);
         // Prime ARMED 100 ms (500 x 200 us) just like reviewer F1 probe.
         for (int i = 0; i < 500; i++) {
@@ -9895,7 +9908,7 @@ static bool v169_f1_skipped_slot_lut_default_4ms_dry_and_live(void) {
         CHECK(shot_state() == SHOT_ARMED);
 
         g_cam_sm_enable_count = 0u;
-        inject_ball_pass(dry_cases[ci].v_mps);
+        inject_ball_pass(speed);
         pitrac_service();
         // Must dwell non-blockingly in SHOT_ANALYSING (NOT refuse immediately!).
         CHECK(shot_state() == SHOT_ANALYSING && g_cam_sm_enable_count == 0u);
@@ -9911,20 +9924,21 @@ static bool v169_f1_skipped_slot_lut_default_4ms_dry_and_live(void) {
         cam_rx_push(cr->plan.d);
         pitrac_service();
         CHECK(shot_state() == SHOT_FIRING);
-        sim_advance_us(25000u);
+        sim_advance_us(40000u);
         g_irq[0][0] = true;
         cam_rx_push(CAM_WORD_END);
         pitrac_service(); pitrac_service();
 
         const shot_result_t *r = shot_last_ref();
         CHECK(r && r->end == SHOT_END_FIRED && !r->used_fallback);
-        CHECK(r->lut_bin == dry_cases[ci].expect_bin && r->pulses_fired == 4u);
+        CHECK(r->lut_bin == bin && r->pulses_fired == (skipped ? 4u : 5u));
         CHECK(!r->late && r->first_delay_us <= 4000u);
         // Verify exact absolute first-pulse deadline (analysis_us + first_delay_us)
         // matches strobe_compute_first_delay(v, ..., first_slot_offset_us, 0) within 2 us!
         strobe_pattern_cfg_t pcfg; strobe_pattern_result_t pres;
         strobe_pattern_cfg_default(&pcfg, STROBE_PAT_LUT);
         CHECK(strobe_build_pattern(&pcfg, r->refined.speed_mps, &pres) == STROBE_PLAN_OK);
+        CHECK(skipped ? pres.first_slot_offset_us > 4000u : pres.first_slot_offset_us == 0u);
         strobe_first_delay_t fd = strobe_compute_first_delay(
             r->refined.speed_mps, STROBE_EXIT_CENTER_MM, cfg.x_ref_mm,
             STROBE_LUT_READINESS_US, STROBE_LUT_DELAY_US, pres.first_slot_offset_us, 0u);
@@ -9936,19 +9950,24 @@ static bool v169_f1_skipped_slot_lut_default_4ms_dry_and_live(void) {
         CHECK(diff <= 2u);
     }
 
-    // (b) Live fast-shot branch: 10.5 mm, 14.5 m/s, RH bin 14 (measured Schmitt
-    //     transit <= 1,500 us -> step_triggered starts BURST immediately!), default
-    //     4,000 us timeout, tested with BOTH 0 us and 1,800 us modeled analysis time!
+    // (b) Live fast-shot branch: 6.0 mm, 9.2 m/s, RH bin 9, x_ref_mm = 1.0 mm
+    //     (measured Schmitt transit <= 1,500 us -> step_triggered starts BURST
+    //     immediately; single-phase 29.23 ms burst; target ~4,087 us > 4,000 us
+    //     default timeout), tested with BOTH 0 us and 1,800 us modeled analysis time!
     const uint64_t analysis_delays[2] = { 0u, 1800u };
+    const float live_speed = skipped ? 14.5f : 9.2f;
+    if (skipped) lut_test_override_set(STROBE_HAND_RH, 14u, &slot2[1]);
     for (size_t ai = 0u; ai < 2u; ai++) {
         reset_all(true);
-        g_path_mm = 10.5f;
+        g_path_mm = skipped ? 10.5f : 6.0f;
         CHECK(arm_and_prove_live_gate(93u));
         shot_cfg_t cfg; shot_cfg_default(&cfg);
         CHECK(cfg.cam_timeout_us == 4000u);
         cfg.pattern_mode = STROBE_PAT_LUT;
         cfg.hand         = STROBE_HAND_RH;
+        cfg.x_ref_mm     = skipped ? STROBE_EXIT_CENTER_MM : 1.0f;
         shot_set_cfg(&cfg);
+        CHECK(shot_cfg()->x_ref_mm == cfg.x_ref_mm);
         CHECK(arm_live_and_settle());
         for (int i = 0; i < 500; i++) {
             sim_advance_us(200u);
@@ -9957,14 +9976,14 @@ static bool v169_f1_skipped_slot_lut_default_4ms_dry_and_live(void) {
         strobe_info_t si0; strobe_info(&si0);
         g_cam_sm_enable_count = 0u;
         g_refine_delay_us     = analysis_delays[ai];
-        inject_ball_pass(14.5f);
+        inject_ball_pass(live_speed);
         pitrac_service();
         // Fast-shot overlap started BURST immediately!
         CHECK(shot_state() == SHOT_ANALYSING);
         CHECK(adc_engine_mode() == ADC_MODE_BURST && adc_ring_running());
         const uint32_t gen_first_burst = adc_ring_generation();
 
-        // Advance 20 us -> refine+plan runs, detects rem_to_fire > eff_cam_cap,
+        // Advance 20 us -> refine+plan runs, detects budget/cam dwell needed,
         // aborts premature BURST cleanly with ZERO charge booked, returns to IDLE!
         sim_advance_us(20u);
         pitrac_service();
@@ -9973,7 +9992,7 @@ static bool v169_f1_skipped_slot_lut_default_4ms_dry_and_live(void) {
         CHECK(fabsf(si_mid.budget_used_mc - si0.budget_used_mc) < 1e-4f);
         CHECK(strobe_live_armed());
 
-        // Dwell in ADC_MODE_IDLE (+5V_IN refreshes!) until target_fire - 800 us ->
+        // Dwell in ADC_MODE_IDLE (+5V_IN refreshes!) until target_fire - pre_fire ->
         // re-enters a fresh BURST -> RING_WAIT -> SHOT_CAM_WAIT!
         bool saw_idle_fresh = false;
         for (int i = 0; i < 1000 && shot_state() == SHOT_ANALYSING; i++) {
@@ -9990,7 +10009,7 @@ static bool v169_f1_skipped_slot_lut_default_4ms_dry_and_live(void) {
 
         strobe_pattern_cfg_t pcfg; strobe_pattern_result_t pres;
         strobe_pattern_cfg_default(&pcfg, STROBE_PAT_LUT);
-        CHECK(strobe_build_pattern(&pcfg, 14.5f, &pres) == STROBE_PLAN_OK && !pres.used_fallback);
+        CHECK(strobe_build_pattern(&pcfg, live_speed, &pres) == STROBE_PLAN_OK && !pres.used_fallback);
 
         uint64_t t_fire = 0u;
         CHECK(trigger_cam_ready_and_open_gate(&pres.profile, WAVE_HEALTHY, &t_fire));
@@ -10001,11 +10020,12 @@ static bool v169_f1_skipped_slot_lut_default_4ms_dry_and_live(void) {
         const shot_result_t *r = shot_last_ref();
         CHECK(r && r->end == SHOT_END_FIRED && !r->used_fallback);
         CHECK(r->det_ev.cmp_transit_us > 0u && r->det_ev.cmp_transit_us <= 1500u);
-        CHECK(r->lut_bin == 14u && r->pulses_fired == 4u && r->strobe.live_fired);
+        CHECK(r->lut_bin == (skipped ? 14u : 9u) && r->pulses_fired == (skipped ? 4u : 5u) && r->strobe.live_fired);
         CHECK(!r->late && r->first_delay_us <= 4000u);
         // Verify exact absolute first-pulse deadline (no schedule shortening!).
         strobe_pattern_result_t pres_r;
         CHECK(strobe_build_pattern(&pcfg, r->refined.speed_mps, &pres_r) == STROBE_PLAN_OK);
+        CHECK(skipped ? pres_r.first_slot_offset_us > 4000u : pres_r.first_slot_offset_us == 0u);
         strobe_first_delay_t fd = strobe_compute_first_delay(
             r->refined.speed_mps, STROBE_EXIT_CENTER_MM, cfg.x_ref_mm,
             STROBE_LUT_READINESS_US, STROBE_LUT_DELAY_US, pres_r.first_slot_offset_us, 0u);
@@ -10017,9 +10037,12 @@ static bool v169_f1_skipped_slot_lut_default_4ms_dry_and_live(void) {
         CHECK(diff <= 2u);
     }
 
-    // (c) Live explicit short-timeout refusal (tmo = 100 us < 800 us on skipped-slot
-    //     bin 14): MUST fail closed with CAM_START_DELAY_EXCEEDS_TIMEOUT, 0 camera
-    //     enables, 0 pulses, AND ZERO charge booked against the 30 mC rolling cap!
+    if (skipped) return true;
+
+    // (c) Live explicit short-timeout refusal (tmo = 100 us < 800 us on long-delay
+    //     bin 14, x_ref = 1.0 -> travel ~2,434 us): MUST fail closed with
+    //     CAM_START_DELAY_EXCEEDS_TIMEOUT, 0 camera enables, 0 pulses, AND ZERO
+    //     charge booked against the 30 mC rolling cap!
     {
         reset_all(true);
         g_path_mm = 10.5f;
@@ -10027,8 +10050,10 @@ static bool v169_f1_skipped_slot_lut_default_4ms_dry_and_live(void) {
         shot_cfg_t cfg; shot_cfg_default(&cfg);
         cfg.pattern_mode   = STROBE_PAT_LUT;
         cfg.hand           = STROBE_HAND_RH;
+        cfg.x_ref_mm       = 1.0f;
         cfg.cam_timeout_us = 100u;
         shot_set_cfg(&cfg);
+        CHECK(shot_cfg()->x_ref_mm == 1.0f);
         CHECK(arm_live_and_settle());
         for (int i = 0; i < 500; i++) {
             sim_advance_us(200u);
@@ -10106,6 +10131,14 @@ static bool v169_f1_skipped_slot_lut_default_4ms_dry_and_live(void) {
     return true;
 }
 
+static bool v169_f1_skipped_slot_lut_default_4ms_dry_and_live(void) {
+    CHECK(!lut_test_override_active());
+    CHECK(lut_default_4ms_deadlines(false)); // shipping table, geometry-only delays
+    const bool ok = lut_default_4ms_deadlines(true); // historical skipped-slot deadlines
+    lut_test_override_clear();
+    return ok;
+}
+
 static bool v169_f1_prefire_supply_reentry_and_slow_short_timeout(void) {
     // Slow live shots already dwelt safely in ARMED before 1.69, even with
     // a timeout shorter than 800 us. Once the baseline fills, 700 us is ample.
@@ -10113,8 +10146,10 @@ static bool v169_f1_prefire_supply_reentry_and_slow_short_timeout(void) {
     g_path_mm = 40.0f;
     CHECK(arm_and_prove_live_gate(93u));
     shot_cfg_t cfg; shot_cfg_default(&cfg);
+    cfg.x_ref_mm       = 1.0f; // 35.3 mm upstream travel -> ~2,684 us dwell
     cfg.cam_timeout_us = 700u;
     shot_set_cfg(&cfg);
+    CHECK(shot_cfg()->x_ref_mm == 1.0f);
     CHECK(arm_live_and_settle());
     inject_ball_pass(14.5f);
     pitrac_service();
@@ -10129,19 +10164,24 @@ static bool v169_f1_prefire_supply_reentry_and_slow_short_timeout(void) {
     g_irq[0][0] = true; cam_rx_push(CAM_WORD_END);
     pitrac_service(); pitrac_service();
     const shot_result_t *r = shot_last_ref();
-    CHECK(r && r->end == SHOT_END_FIRED && r->lut_bin == 14u && r->pulses_fired == 4u);
+    CHECK(r && r->end == SHOT_END_FIRED && r->lut_bin == 14u && r->pulses_fired == 5u);
     CHECK(r->det_ev.cmp_transit_us > 1500u && !r->late && r->first_delay_us <= 700u);
 
-    // After abort of a premature fast-shot BURST, fail closed on a faulty or
-    // USB-only IDLE window. No blocking ring reset, second blackout or booking.
+    // After abort of a premature fast-shot BURST (6.0 mm, 9.2 m/s, x_ref = 1.0 ->
+    // cmp_transit_us <= 1,500 us and target ~4,087 us > 4,000 us), fail closed on
+    // a faulty or USB-only IDLE window. No blocking ring reset, second blackout or booking.
     for (unsigned fault = 0u; fault < 4u; ++fault) {
         reset_all(true);
-        g_path_mm = 10.5f;
+        g_path_mm = 6.0f;
         CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t fcfg; shot_cfg_default(&fcfg);
+        fcfg.x_ref_mm = 1.0f;
+        shot_set_cfg(&fcfg);
+        CHECK(shot_cfg()->x_ref_mm == 1.0f);
         CHECK(arm_live_and_settle());
         strobe_info_t before; strobe_info(&before);
         g_cam_sm_enable_count = 0u;
-        inject_ball_pass(14.5f);
+        inject_ball_pass(9.2f);
         pitrac_service();
         CHECK(shot_state() == SHOT_ANALYSING && adc_engine_mode() == ADC_MODE_BURST);
         sim_advance_us(20u);
@@ -10301,8 +10341,8 @@ static bool v169_r2_f1_short_mode_tight_restart_window_and_refusals(void) {
         pitrac_service();
         CHECK(shot_state() == SHOT_ANALYSING && adc_engine_mode() == ADC_MODE_IDLE);
         const uint32_t idle_gen = adc_ring_generation();
-        // Advance 1,600 us in one jump so R <= 200 us when shot_step() next runs!
-        sim_advance_us(1600u);
+        // Advance past target - 200 us in one jump so R <= STROBE_LIVE_PRE_US when shot_step() next runs!
+        sim_advance_us(1600u + STROBE_LUT_READINESS_US);
         pitrac_service();
         pitrac_service();
         const shot_result_t *r = shot_last_ref();
@@ -10428,12 +10468,14 @@ static bool v169_staged_burst_short_camera_windows(void) {
     g_path_mm = 40.0f;
     CHECK(arm_and_prove_live_gate(93u));
     shot_cfg_t cfg; shot_cfg_default(&cfg);
+    cfg.x_ref_mm       = 1.0f; // 35.3 mm upstream travel -> staged dwell + short 200 us camera window
     cfg.cam_timeout_us = 200u;
     shot_set_cfg(&cfg);
+    CHECK(shot_cfg()->x_ref_mm == 1.0f);
     CHECK(arm_live_and_settle());
     g_v161_hw_2us_ring = true;
     g_cam_sm_enable_count = 0u;
-    inject_ball_pass(14.5f); // skipped-slot bin 14: ample ADC budget, short camera window
+    inject_ball_pass(14.5f); // long-delay bin 14: ample ADC budget, short camera window
     pitrac_service();
     for (int i = 0; i < 800 && !adc_ring_en_snap_ready(NULL); ++i) {
         sim_advance_us(20u);

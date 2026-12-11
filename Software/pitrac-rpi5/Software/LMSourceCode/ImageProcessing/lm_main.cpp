@@ -45,6 +45,7 @@
 #include "v4_shot_session.hpp"
 #include "v4_ball_refiner.hpp"
 #include "v4_rig_loader.hpp"
+#include "v4_dataset_archive.hpp"
 #include "ncnn_detector.hpp"
 #include "spin_predictor.hpp"
 #include <chrono>
@@ -945,6 +946,35 @@ static void RunBoardV4SessionLoop() {
         " shot_gain=" + std::to_string(scfg.shot_analogue_gain) +
         " sheet_x_px=" + std::to_string(scfg.ready_gate.sheet_x_boundary_px) + ")");
 
+    const char* dataset_dir_env = std::getenv("PITRAC_V4_DATASET_DIR");
+    std::string dataset_dir = (dataset_dir_env && *dataset_dir_env) ? dataset_dir_env : "";
+    const char* dataset_tag_env = std::getenv("PITRAC_V4_DATASET_TAG");
+    const std::string dataset_tag = (dataset_tag_env && *dataset_tag_env) ? dataset_tag_env : "";
+    RigSnapshotRef dataset_rig_ref{};
+    bool dataset_archive_active = false;
+    if (!dataset_dir.empty()) {
+        std::string rig_err;
+        if (WriteRigSnapshotFile(dataset_dir, rig, cam0, cam1, cal_status, dataset_rig_ref, rig_err)) {
+            dataset_archive_active = true;
+            backend.SetRetainRaw12(true);
+            GS_LOG_MSG(info, "Board v4 lossless dataset archive ENABLED: dir=" + dataset_dir +
+                (dataset_tag.empty() ? "" : (" tag=" + dataset_tag)) +
+                " rig=" + dataset_rig_ref.abs_path +
+                " sha256=" + dataset_rig_ref.sha256.substr(0, 16) +
+                " shot_gain=" + std::to_string(scfg.shot_analogue_gain));
+            if (scfg.shot_analogue_gain <= 1u) {
+                GS_LOG_MSG(info, "Board v4 dataset archive note: shot_analogue_gain<=1 uses native RAW8 "
+                    "(only lossless .pgm + meta.json will be saved; set PITRAC_V4_SHOT_GAIN=4 or 8 for 12-bit .raw12)");
+            }
+        } else {
+            // Fail closed: never archive shots without a verified immutable rig snapshot!
+            backend.SetRetainRaw12(false);
+            dataset_dir.clear();
+            GS_LOG_MSG(error, "Board v4 dataset archive DISABLED fail-closed (rig snapshot verification/write failed): " +
+                rig_err);
+        }
+    }
+
     // Initialize YOLO26 ball detector and SpinPredictor on demand when running dry/live shot loop.
     std::unique_ptr<NCNNDetector> detector;
     std::unique_ptr<SpinPredictor> spin_predictor;
@@ -1100,6 +1130,40 @@ static void RunBoardV4SessionLoop() {
         const std::string reply = GsHttpClient::PostResult(json_payload);
         return !reply.empty();
     };
+    if (dataset_archive_active && !dataset_dir.empty()) {
+        DatasetArchiveMetadata archive_meta{};
+        archive_meta.tag = dataset_tag;
+        archive_meta.shot_analogue_gain = scfg.shot_analogue_gain;
+        archive_meta.swap_cameras = scfg.swap_cameras;
+        archive_meta.rig_file = dataset_rig_ref.rel_path;
+        archive_meta.rig_sha256 = dataset_rig_ref.sha256;
+        hooks.archive_shot = [dataset_dir, archive_meta](
+            const JoinedShotBundle& bundle,
+            const std::vector<BallDetection2D>& det0,
+            const std::vector<BallDetection2D>& det1,
+            const V2ProcessedShot& shot,
+            const std::string&) {
+            std::string shot_dir;
+            std::string arch_err;
+            std::string subdir_name;
+            if (ArchiveJoinedShotBundle(dataset_dir, bundle, det0, det1, shot, archive_meta, shot_dir, arch_err)) {
+                subdir_name = std::filesystem::path(shot_dir).filename().string();
+                GS_LOG_MSG(info, "Board v4 archived lossless dataset shot: " + shot_dir);
+            } else {
+                GS_LOG_MSG(warning, "Board v4 dataset archive failed for " + bundle.event_key + ": " + arch_err);
+            }
+            std::string led_err;
+            if (!AppendJoinAttemptLedger(dataset_dir, bundle, &shot, subdir_name, archive_meta, led_err)) {
+                GS_LOG_MSG(warning, "Board v4 attempt ledger append failed: " + led_err);
+            }
+        };
+        hooks.archive_non_clean_join = [dataset_dir, archive_meta](const JoinedShotBundle& bundle) {
+            std::string led_err;
+            if (!AppendJoinAttemptLedger(dataset_dir, bundle, nullptr, "", archive_meta, led_err)) {
+                GS_LOG_MSG(warning, "Board v4 non-clean attempt ledger append failed: " + led_err);
+            }
+        };
+    }
 
     BoardV4SessionController controller(backend, board, rig, scfg, std::move(hooks));
     if (!controller.Start(err)) {

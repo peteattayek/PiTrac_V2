@@ -443,6 +443,532 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         self.assertFalse(flash_denied["ok"])
         self.assertEqual(flash_denied["error"], "CONFIRMATION_REQUIRED")
 
+        # Guarded flash MUST reject unsafe dataset_dir (outside shots root, traversal, or charuco_v4) BEFORE touching boardd
+        for bad_path in (
+            "/etc/pitrac/evil",
+            "/var/lib/pitrac/shots/../etc/pitrac",
+            "/var/lib/pitrac/shots/charuco_v4",
+        ):
+            bad_ds = cam_mgr.capture_guarded_flash_snapshot(
+                None,
+                confirm_live_flash=True,
+                raw12=True,
+                dataset_dir=bad_path,
+            )
+            self.assertFalse(bad_ds["ok"])
+            self.assertEqual(bad_ds["error"], "INVALID_DATASET_DIR")
+
+        # Guarded flash into dataset_dir MUST refuse missing OR shallow/incomplete rig snapshots
+        for bad_rig in (
+            None,
+            {"schema_version": 1, "cam0": {"status": "validated"}, "cam1": {"status": "validated"}, "stereo": {"status": "validated"}},
+        ):
+            no_rig = cam_mgr.capture_guarded_flash_snapshot(
+                None,
+                confirm_live_flash=True,
+                raw12=True,
+                dataset_dir="/var/lib/pitrac/shots/dataset_v1",
+                rig_snapshot=bad_rig,
+            )
+            self.assertFalse(no_rig["ok"])
+            self.assertEqual(no_rig["error"], "RIG_SNAPSHOT_INVALID")
+
+        # Build a REAL validated cam0/cam1/stereo rig through v2_calibration_importer
+        # (with camera matrices, R_10, R_world_from_cam0, stereo-to-mono revisions, and physical witnesses)
+        from v2_calibration_importer import validate_v2_intrinsics_payload, validate_v2_stereo_payload
+        import json as _json
+        import time as _time
+
+        tmp_shots_root = pathlib.Path(self.tmp.name) / "shots_root"
+        ds_dir = tmp_shots_root / "dataset_v1"
+        ds_dir.mkdir(parents=True, exist_ok=True)
+        w0 = {"i2c_bus": 10, "module_id": "mira220 10-0054", "lens_id": "6mm", "focus_mark": "360mm"}
+        w1 = {"i2c_bus": 11, "module_id": "mira220 11-0054", "lens_id": "6mm", "focus_mark": "360mm"}
+        val_c0 = validate_v2_intrinsics_payload(
+            {
+                "status": "validated",
+                "camera_role": "CAM0",
+                "image_size": [1600, 1400],
+                "camera_matrix": [[2380.0, 0.0, 800.0], [0.0, 2380.0, 700.0], [0.0, 0.0, 1.0]],
+                "dist_coeffs": [-0.07, 0.02, 0.0, 0.0, 0.0],
+                "holdout_validation": {"pose_disjoint": True, "rms_px": 0.274},
+                "physical_witness": w0,
+            },
+            expected_camera_role="CAM0",
+        )
+        val_c1 = validate_v2_intrinsics_payload(
+            {
+                "status": "validated",
+                "camera_role": "CAM1",
+                "image_size": [1600, 1400],
+                "camera_matrix": [[2382.0, 0.0, 798.0], [0.0, 2382.0, 702.0], [0.0, 0.0, 1.0]],
+                "dist_coeffs": [-0.08, 0.02, 0.0, 0.0, 0.0],
+                "holdout_validation": {"pose_disjoint": True, "rms_px": 0.298},
+                "physical_witness": w1,
+            },
+            expected_camera_role="CAM1",
+        )
+        raw_st = {
+            "status": "validated",
+            "pose_disjoint": True,
+            "R_10": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            "t_10": [-0.2341, 0.0, 0.0],
+            "R_world_from_cam0": [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
+            "t_world_cam0": [0.0, -0.68, 0.18],
+            "holdout_rms_px": 0.146,
+            "world_3d_rms_mm": 0.120,
+            "world_method": "stereo_kabsch",
+            "board_placement": "vertical_facing_lm",
+            "cam0_calibration_revision": val_c0["calibration_revision"],
+            "cam1_calibration_revision": val_c1["calibration_revision"],
+            "cam0_physical_witness": w0,
+            "cam1_physical_witness": w1,
+        }
+        val_st = validate_v2_stereo_payload(raw_st)
+        val_st.update(
+            {
+                "cam0_calibration_revision": val_c0["calibration_revision"],
+                "cam1_calibration_revision": val_c1["calibration_revision"],
+                "cam0_physical_witness": w0,
+                "cam1_physical_witness": w1,
+            }
+        )
+        valid_rig = {"schema_version": 1, "cam0": val_c0, "cam1": val_c1, "stereo": val_st}
+
+        class _StubBoardMgr:
+            def __init__(self, fail_final_pulse: bool = False):
+                self.cmds = []
+                self.fail_final_pulse = fail_final_pulse
+
+            def _open_session_socket(self):
+                class _S:
+                    def close(self):
+                        pass
+
+                return _S()
+
+            def _call_on_socket(self, _sock, op, params=None):
+                if op == "acquire_lease":
+                    return {"ok": True, "data": {"lease_id": "cal-1"}}
+                if op == "release_lease":
+                    return {"ok": True, "data": {}}
+                if op == "run_supervised_cli":
+                    cmd = (params or {}).get("command", "")
+                    intent = (params or {}).get("intent", "")
+                    self.cmds.append(cmd)
+                    if cmd == "strobe live off":
+                        return {
+                            "ok": True,
+                            "data": {
+                                "status": 0,
+                                "outcome": "done",
+                                "complete": True,
+                                "disarmed": True,
+                                "output": "strobe live: OFF (DRY)",
+                                "elapsed_ms": 5,
+                            },
+                        }
+                    if cmd.startswith("strobe pulse"):
+                        if self.fail_final_pulse and intent == "web_guarded_flash_pulse":
+                            return {
+                                "ok": True,
+                                "data": {
+                                    "status": 1,
+                                    "outcome": "done",
+                                    "complete": True,
+                                    "output": "ERR: no current pulse",
+                                    "elapsed_ms": 12,
+                                },
+                            }
+                        return {
+                            "ok": True,
+                            "data": {
+                                "status": 0,
+                                "outcome": "done",
+                                "complete": True,
+                                "output": "3.500 A plateau, peak 3.700 A, measured charge 0.120 mC",
+                                "elapsed_ms": 12,
+                            },
+                        }
+                    return {"ok": True, "data": {"status": 0, "outcome": "done", "complete": True, "output": "OK", "elapsed_ms": 5}}
+                return {"ok": True, "data": {}}
+
+        captured_flash_reqs = []
+
+        def _make_flash_fn(
+            subdir_name: str,
+            *,
+            evidence_ok: bool = True,
+            cam0_offset_ms: float = -40.0,
+            cam1_offset_ms: float = -35.0,
+            cam0_bus: int = 10,
+            cam1_bus: int = 11,
+            cam0_mod: str = "mira220 10-0054",
+            cam1_mod: str = "mira220 11-0054",
+            create_stage: bool = True,
+        ):
+            def _fn(fire_pulse_fn, req):
+                captured_flash_reqs.append(dict(req))
+                t_before = _time.monotonic_ns()
+                fire_pulse_fn()
+                t_after = _time.monotonic_ns()
+                # Offsets < 0 are measured from before the RPC; offsets >= 0 from after the RPC
+                # so post-RPC counterexamples (e.g., +20 ms after RPC returned) are exact!
+                ts0 = (t_before if cam0_offset_ms < 0 else t_after) + int(cam0_offset_ms * 1e6)
+                ts1 = (t_before if cam1_offset_ms < 0 else t_after) + int(cam1_offset_ms * 1e6)
+                stg = None
+                if req.get("dataset_dir"):
+                    stg = pathlib.Path(req["dataset_dir"]) / "_staging" / subdir_name
+                    if create_stage:
+                        stg.mkdir(parents=True, exist_ok=True)
+                        (stg / "cam0.raw12").write_bytes(b"\x00" * 16)
+                        (stg / "cam1.raw12").write_bytes(b"\x00" * 16)
+                        (stg / "meta.json").write_text('{"schema_version":1}\n', encoding="utf-8")
+                data = {
+                    "raw12": True,
+                    "cam0": {"i2c_bus": cam0_bus, "module": cam0_mod, "timestamp_ns": ts0},
+                    "cam1": {"i2c_bus": cam1_bus, "module": cam1_mod, "timestamp_ns": ts1},
+                    "flash_evidence": {
+                        "ok": evidence_ok,
+                        "cam0_lit": evidence_ok,
+                        "cam1_lit": True,
+                        "cam0_timestamp_ns": ts0,
+                        "cam1_timestamp_ns": ts1,
+                        "pair_skew_ms": abs(ts0 - ts1) / 1e6,
+                    },
+                }
+                if stg is not None:
+                    data["staging_dir"] = str(stg)
+                    data["shot_subdir"] = subdir_name
+                return {"ok": True, "data": data}
+
+            return _fn
+
+        soe_cal = {
+            "verified": True,
+            "driver_id": "test-soe-driver",
+            "anchor": "exposure_start",
+            "latency_min_ms": 0.0,
+            "latency_max_ms": 5.0,
+        }
+        eoe_cal = {
+            "verified": True,
+            "driver_id": "rp1-cfe+mira220-y12p",
+            "anchor": "exposure_end",
+            "latency_min_ms": 0.0,
+            "latency_max_ms": 10.0,
+        }
+
+        # (0a) Diagnostic Step B0 call (no dataset_dir, no server timing cal yet) MUST expose
+        #      pulse_window_start_ns & pulse_window_end_ns alongside cam0/cam1 timestamp_ns!
+        diag_mgr = V2CameraManager(
+            charuco_dir=str(pathlib.Path(self.tmp.name) / "charuco_raw12_flash"),
+            images_dir=str(pathlib.Path(self.tmp.name) / "images_flash"),
+            rpc_fn=lambda _req: {"ok": True},
+            flash_capture_fn=_make_flash_fn("unused_diag", cam0_offset_ms=55.0, cam1_offset_ms=60.0, create_stage=False),
+            shots_root=str(tmp_shots_root),
+            flash_timing_calibration_fn=lambda: None,
+        )
+        diag_res = diag_mgr.capture_guarded_flash_snapshot(
+            _StubBoardMgr(),
+            confirm_live_flash=True,
+            exposure_us=120000,
+            step_pause_sec=0.0,
+            raw12=True,
+        )
+        self.assertTrue(diag_res["ok"], f"Diagnostic flash failed: {diag_res}")
+        self.assertGreater(diag_res["data"]["flash"]["pulse_window_start_ns"], 0)
+        self.assertGreaterEqual(
+            diag_res["data"]["flash"]["pulse_window_end_ns"],
+            diag_res["data"]["flash"]["pulse_window_start_ns"],
+        )
+
+        # (0b) Unverified/missing server flash_timing_calibration MUST fail closed BEFORE board lease!
+        unver_res = diag_mgr.capture_guarded_flash_snapshot(
+            None,
+            confirm_live_flash=True,
+            raw12=True,
+            dataset_dir=str(ds_dir),
+            dataset_tag="unverified_cal",
+            rig_snapshot=valid_rig,
+        )
+        self.assertFalse(unver_res["ok"])
+        self.assertEqual(unver_res["error"], "FLASH_TIMING_UNVERIFIED")
+
+        # (1a) Happy path (server "exposure_start", latency [0, 5] ms): both 120 ms exposures opened
+        #      40/35 ms BEFORE RPC -> guaranteed-open inner interval strictly contains RPC bracket!
+        stub_board = _StubBoardMgr()
+        cam_mgr_flash = V2CameraManager(
+            charuco_dir=str(pathlib.Path(self.tmp.name) / "charuco_raw12_flash"),
+            images_dir=str(pathlib.Path(self.tmp.name) / "images_flash"),
+            rpc_fn=lambda _req: {"ok": True},
+            flash_capture_fn=_make_flash_fn("20261210T200000Z_static_grid", cam0_offset_ms=-40.0, cam1_offset_ms=-35.0),
+            shots_root=str(tmp_shots_root),
+            flash_timing_calibration_fn=lambda: soe_cal,
+        )
+        ok_flash = cam_mgr_flash.capture_guarded_flash_snapshot(
+            stub_board,
+            confirm_live_flash=True,
+            target_amps=3.5,
+            pulse_us=50,
+            exposure_us=120000,
+            yolo=True,
+            step_pause_sec=0.0,
+            raw12=True,
+            digital_gain=6,
+            dataset_dir=str(ds_dir),
+            dataset_tag="static_grid",
+            rig_snapshot=valid_rig,
+        )
+        self.assertTrue(ok_flash["ok"], f"Expected ok_flash success, got: {ok_flash}")
+        self.assertTrue(ok_flash["disarmed"])
+        self.assertTrue(ok_flash["data"]["admitted"])
+        admitted_dir = pathlib.Path(ok_flash["data"]["archive_dir"])
+        self.assertTrue(admitted_dir.is_dir())
+        adm_doc = _json.loads((admitted_dir / "admission.json").read_text(encoding="utf-8"))
+        self.assertTrue(adm_doc["admitted"] and adm_doc["flash_evidence"]["commanded_pulse_bound"])
+        self.assertEqual(adm_doc["flash_evidence"]["timing_calibration"]["anchor"], "exposure_start")
+        self.assertLessEqual(adm_doc["flash_evidence"]["common_exposure_start_ns"], adm_doc["flash_evidence"]["pulse_window_start_ns"])
+        self.assertGreaterEqual(adm_doc["flash_evidence"]["common_exposure_end_ns"], adm_doc["flash_evidence"]["pulse_window_end_ns"])
+        self.assertFalse((ds_dir / "_staging" / "20261210T200000Z_static_grid").exists())
+        rig_file_path = ds_dir / "rigs" / f"rig_{ok_flash['data']['rig_sha256'][:16]}.json"
+        self.assertTrue(rig_file_path.is_file())
+        self.assertEqual(captured_flash_reqs[-1]["digital_gain"], 6)
+        self.assertIn("strobe live off", stub_board.cmds)
+
+        # (1b) Happy path (server "exposure_end", latency [0, 10] ms): both 120 ms exposures ended
+        #      55/60 ms AFTER RPC -> guaranteed-open inner interval [ts - 120ms, ts - 10ms] strictly contains RPC!
+        cam_mgr_eoe = V2CameraManager(
+            charuco_dir=str(pathlib.Path(self.tmp.name) / "charuco_raw12_flash"),
+            images_dir=str(pathlib.Path(self.tmp.name) / "images_flash"),
+            rpc_fn=lambda _req: {"ok": True},
+            flash_capture_fn=_make_flash_fn("20261210T200000Z_static_eoe", cam0_offset_ms=55.0, cam1_offset_ms=60.0),
+            shots_root=str(tmp_shots_root),
+            flash_timing_calibration_fn=lambda: eoe_cal,
+        )
+        ok_eoe = cam_mgr_eoe.capture_guarded_flash_snapshot(
+            _StubBoardMgr(),
+            confirm_live_flash=True,
+            exposure_us=120000,
+            step_pause_sec=0.0,
+            raw12=True,
+            dataset_dir=str(ds_dir),
+            dataset_tag="static_eoe",
+            rig_snapshot=valid_rig,
+        )
+        self.assertTrue(ok_eoe["ok"], f"Expected ok_eoe success, got: {ok_eoe}")
+        self.assertEqual(ok_eoe["data"]["rig_sha256"], ok_flash["data"]["rig_sha256"])
+
+        # (2) Timing negative regressions (server-configured bounds — caller cannot override anchor!):
+        #   2a) Reviewer's exact counterexample: 120 ms SOE frames starting +20/+22 ms AFTER RPC returned -> REJECT!
+        #   2b) SOE where CAM1 opened +1 ms AFTER RPC returned -> REJECT!
+        #   2c) EOE where exposures ended 20/22 ms BEFORE RPC started -> REJECT!
+        #   2d) EOE where exposures ended 140/142 ms AFTER RPC (started 20 ms AFTER RPC!) -> REJECT!
+        #   2e) EOE conservative latency-band edge: ts = pulse_end + 5 ms with latency_max = 10 ms -> inner EOE = pulse_end - 5 ms -> REJECT!
+        #   2f) Non-overlapping exposures (skew 150 ms >= 120 ms) -> REJECT!
+        timing_neg_cases = [
+            ("post_rpc_soe", soe_cal, 20.0, 22.0),
+            ("cam1_after_rpc_soe", soe_cal, -40.0, 1.0),
+            ("pre_rpc_eoe", eoe_cal, -20.0, -22.0),
+            ("post_rpc_eoe", eoe_cal, 140.0, 142.0),
+            ("eoe_inside_latency_margin", eoe_cal, 5.0, 6.0),
+            ("non_overlap_soe", soe_cal, -40.0, 110.0),
+        ]
+        for label, tcal, off0, off1 in timing_neg_cases:
+            subdir = f"20261210T200001Z_{label}"
+            mgr_neg = V2CameraManager(
+                charuco_dir=str(pathlib.Path(self.tmp.name) / "charuco_raw12_flash"),
+                images_dir=str(pathlib.Path(self.tmp.name) / "images_flash"),
+                rpc_fn=lambda _req: {"ok": True},
+                flash_capture_fn=_make_flash_fn(subdir, cam0_offset_ms=off0, cam1_offset_ms=off1),
+                shots_root=str(tmp_shots_root),
+                flash_timing_calibration_fn=lambda _c=tcal: _c,
+            )
+            res_neg = mgr_neg.capture_guarded_flash_snapshot(
+                _StubBoardMgr(),
+                confirm_live_flash=True,
+                exposure_us=120000,
+                step_pause_sec=0.0,
+                raw12=True,
+                dataset_dir=str(ds_dir),
+                dataset_tag=label,
+                rig_snapshot=valid_rig,
+            )
+            self.assertFalse(res_neg["ok"], f"Case {label} MUST be rejected, got {res_neg}")
+            self.assertEqual(res_neg["error"], "FLASH_TIMING_UNVERIFIED", f"Case {label}: {res_neg}")
+            self.assertFalse((ds_dir / subdir).exists(), f"Case {label} must not promote")
+            self.assertFalse((ds_dir / "_staging" / subdir).exists(), f"Case {label} must delete staging")
+
+        # (3) Provisioning failure on staged dir MUST fail BEFORE os.replace (leaving ZERO published sample!)
+        import v2_camera_manager as _v2cm
+
+        orig_ensure = _v2cm._ensure_shared_posix_mode
+        prov_subdir = "20261210T200002Z_prov_fail"
+
+        def _fail_on_staged(p, mode, *, is_dir=False):
+            if p.name == prov_subdir:
+                raise PermissionError("simulated group mismatch on staged dir before rename")
+            return orig_ensure(p, mode, is_dir=is_dir)
+
+        _v2cm._ensure_shared_posix_mode = _fail_on_staged
+        try:
+            cam_mgr_prov = V2CameraManager(
+                charuco_dir=str(pathlib.Path(self.tmp.name) / "charuco_raw12_flash"),
+                images_dir=str(pathlib.Path(self.tmp.name) / "images_flash"),
+                rpc_fn=lambda _req: {"ok": True},
+                flash_capture_fn=_make_flash_fn(prov_subdir),
+                shots_root=str(tmp_shots_root),
+                flash_timing_calibration_fn=lambda: soe_cal,
+            )
+            prov_res = cam_mgr_prov.capture_guarded_flash_snapshot(
+                _StubBoardMgr(),
+                confirm_live_flash=True,
+                exposure_us=120000,
+                step_pause_sec=0.0,
+                raw12=True,
+                dataset_dir=str(ds_dir),
+                dataset_tag="prov_fail",
+                rig_snapshot=valid_rig,
+            )
+        finally:
+            _v2cm._ensure_shared_posix_mode = orig_ensure
+        self.assertFalse(prov_res["ok"])
+        self.assertEqual(prov_res["error"], "ARCHIVE_PROVISIONING_ERROR")
+        self.assertFalse((ds_dir / prov_subdir).exists(), "Failed provisioning MUST NOT leave published dir")
+        self.assertFalse((ds_dir / "_staging" / prov_subdir).exists(), "Failed provisioning must delete staging")
+
+        # (4) Swapped physical camera witnesses (cam0 reports bus 11 instead of 10) -> MUST reject & delete staging!
+        cam_mgr_swap_w = V2CameraManager(
+            charuco_dir=str(pathlib.Path(self.tmp.name) / "charuco_raw12_flash"),
+            images_dir=str(pathlib.Path(self.tmp.name) / "images_flash"),
+            rpc_fn=lambda _req: {"ok": True},
+            flash_capture_fn=_make_flash_fn(
+                "20261210T200003Z_swapped",
+                cam0_bus=11,
+                cam1_bus=10,
+                cam0_mod="mira220 11-0054",
+                cam1_mod="mira220 10-0054",
+            ),
+            shots_root=str(tmp_shots_root),
+            flash_timing_calibration_fn=lambda: soe_cal,
+        )
+        bad_witness = cam_mgr_swap_w.capture_guarded_flash_snapshot(
+            _StubBoardMgr(),
+            confirm_live_flash=True,
+            step_pause_sec=0.0,
+            raw12=True,
+            dataset_dir=str(ds_dir),
+            dataset_tag="swapped",
+            rig_snapshot=valid_rig,
+        )
+        self.assertFalse(bad_witness["ok"])
+        self.assertEqual(bad_witness["error"], "RIG_WITNESS_MISMATCH")
+        self.assertFalse((ds_dir / "20261210T200003Z_swapped").exists())
+        self.assertFalse((ds_dir / "_staging" / "20261210T200003Z_swapped").exists())
+
+        # (5) Missing staged directory before promotion -> explicit ARCHIVE_PROMOTION_FAILED (never silent ok=True!)
+        cam_mgr_missing_stg = V2CameraManager(
+            charuco_dir=str(pathlib.Path(self.tmp.name) / "charuco_raw12_flash"),
+            images_dir=str(pathlib.Path(self.tmp.name) / "images_flash"),
+            rpc_fn=lambda _req: {"ok": True},
+            flash_capture_fn=_make_flash_fn("20261210T200004Z_missing_stg", create_stage=False),
+            shots_root=str(tmp_shots_root),
+            flash_timing_calibration_fn=lambda: soe_cal,
+        )
+        miss_stg = cam_mgr_missing_stg.capture_guarded_flash_snapshot(
+            _StubBoardMgr(),
+            confirm_live_flash=True,
+            step_pause_sec=0.0,
+            raw12=True,
+            dataset_dir=str(ds_dir),
+            dataset_tag="missing_stg",
+            rig_snapshot=valid_rig,
+        )
+        self.assertFalse(miss_stg["ok"])
+        self.assertEqual(miss_stg["error"], "ARCHIVE_PROMOTION_FAILED")
+        self.assertTrue(miss_stg["disarmed"])
+
+        # (6) Failed board flash pulse -> rejected AND staged sample deleted (zero accepted sample!)
+        cam_mgr_bad_pulse = V2CameraManager(
+            charuco_dir=str(pathlib.Path(self.tmp.name) / "charuco_raw12_flash"),
+            images_dir=str(pathlib.Path(self.tmp.name) / "images_flash"),
+            rpc_fn=lambda _req: {"ok": True},
+            flash_capture_fn=_make_flash_fn("20261210T200005Z_bad_pulse"),
+            shots_root=str(tmp_shots_root),
+            flash_timing_calibration_fn=lambda: soe_cal,
+        )
+        bad_pulse = cam_mgr_bad_pulse.capture_guarded_flash_snapshot(
+            _StubBoardMgr(fail_final_pulse=True),
+            confirm_live_flash=True,
+            step_pause_sec=0.0,
+            raw12=True,
+            dataset_dir=str(ds_dir),
+            dataset_tag="bad_pulse",
+            rig_snapshot=valid_rig,
+        )
+        self.assertFalse(bad_pulse["ok"])
+        self.assertEqual(bad_pulse["error"], "FLASH_PULSE_FAILED")
+        self.assertFalse((ds_dir / "20261210T200005Z_bad_pulse").exists())
+        self.assertFalse((ds_dir / "_staging" / "20261210T200005Z_bad_pulse").exists())
+
+        # (7) Corrupted existing immutable rig snapshot -> fails closed AND deletes staged sample!
+        rig_file_path.write_text('{"tampered":true}\n', encoding="utf-8")
+        cam_mgr_tamper = V2CameraManager(
+            charuco_dir=str(pathlib.Path(self.tmp.name) / "charuco_raw12_flash"),
+            images_dir=str(pathlib.Path(self.tmp.name) / "images_flash"),
+            rpc_fn=lambda _req: {"ok": True},
+            flash_capture_fn=_make_flash_fn("20261210T200006Z_tamper"),
+            shots_root=str(tmp_shots_root),
+            flash_timing_calibration_fn=lambda: soe_cal,
+        )
+        tamper_res = cam_mgr_tamper.capture_guarded_flash_snapshot(
+            _StubBoardMgr(),
+            confirm_live_flash=True,
+            step_pause_sec=0.0,
+            raw12=True,
+            dataset_dir=str(ds_dir),
+            dataset_tag="tamper",
+            rig_snapshot=valid_rig,
+        )
+        self.assertFalse(tamper_res["ok"])
+        self.assertEqual(tamper_res["error"], "RIG_SNAPSHOT_FAILED")
+        self.assertFalse((ds_dir / "20261210T200006Z_tamper").exists())
+        self.assertFalse((ds_dir / "_staging" / "20261210T200006Z_tamper").exists())
+
+        # (8) Separate dark/ambient RAW12 capture: rejects charuco_v4, writes to dedicated destination
+        dark_reqs = []
+
+        def _dark_rpc(req):
+            dark_reqs.append(dict(req))
+            sdir = pathlib.Path(req["session_dir"])
+            (sdir / "cam0").mkdir(parents=True, exist_ok=True)
+            (sdir / "cam1").mkdir(parents=True, exist_ok=True)
+            (sdir / "cam0" / "frame_0000.raw12").write_bytes(b"\x00" * 16)
+            (sdir / "cam1" / "frame_0000.raw12").write_bytes(b"\x00" * 16)
+            return {"ok": True, "data": {"frame_index": 0}}
+
+        cam_mgr_dark = V2CameraManager(
+            charuco_dir=str(tmp_shots_root / "charuco_v4"),
+            images_dir=str(pathlib.Path(self.tmp.name) / "images_flash"),
+            rpc_fn=_dark_rpc,
+            shots_root=str(tmp_shots_root),
+        )
+        denied_charuco = cam_mgr_dark.capture_ambient_raw12_pair(
+            dataset_dir=str(tmp_shots_root / "charuco_v4"),
+            dataset_tag="dark",
+        )
+        self.assertFalse(denied_charuco["ok"])
+        self.assertEqual(denied_charuco["error"], "INVALID_DATASET_DIR")
+
+        dark_ok = cam_mgr_dark.capture_ambient_raw12_pair(
+            dataset_dir=str(tmp_shots_root / "dataset_dark"),
+            dataset_tag="ambient_closed",
+            exposure_us=25000,
+        )
+        self.assertTrue(dark_ok["ok"])
+        self.assertTrue((pathlib.Path(dark_ok["data"]["archive_dir"]) / "meta.json").is_file())
+        self.assertFalse((tmp_shots_root / "charuco_v4").exists())
+
         # RAW12 ChArUco capture + world pose + status + reset
         cap = cam_mgr.capture_charuco_raw12_pair(exposure_us=25000)
         self.assertTrue(cap["ok"])

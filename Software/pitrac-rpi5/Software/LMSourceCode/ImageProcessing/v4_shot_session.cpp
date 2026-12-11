@@ -609,6 +609,12 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
             }
         }
 
+        // Run opt-in lossless dataset archival strictly AFTER simulator publish so
+        // disk I/O never adds latency to the live shot-result path.
+        if (hooks_.archive_shot) {
+            hooks_.archive_shot(bundle, det0, det1, shot, json_payload);
+        }
+
         std::string report_diag;
         if (bundle.report.has_value()) {
             report_diag = FormatReportTelemetry(*bundle.report);
@@ -633,6 +639,9 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
     Log("warning", "Board v4 non-clean join (gen=" + std::to_string(gen) +
         " outcome=" + std::to_string(static_cast<int>(bundle.outcome)) +
         " full_reset=" + std::to_string(bundle.requires_full_stream_reset) + "): " + bundle.reason);
+    if (hooks_.archive_non_clean_join) {
+        hooks_.archive_non_clean_join(bundle);
+    }
     rep.detail = bundle.reason;
 
     if (board_.IsLeaseLost()) {

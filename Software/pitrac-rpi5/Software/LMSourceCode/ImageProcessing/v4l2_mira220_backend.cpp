@@ -554,6 +554,14 @@ public:
         out.has_monotonic_flag =
             (buf.flags & V4L2_BUF_FLAG_TIMESTAMP_MASK) == V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
         out.has_error_flag = (buf.flags & V4L2_BUF_FLAG_ERROR) != 0;
+        const uint32_t tsrc = buf.flags & V4L2_BUF_FLAG_TSTAMP_SRC_MASK;
+        if (tsrc == V4L2_BUF_FLAG_TSTAMP_SRC_SOE) {
+            out.tstamp_src = V4L2TstampSource::kSoe;
+        } else if (tsrc == V4L2_BUF_FLAG_TSTAMP_SRC_EOF) {
+            out.tstamp_src = V4L2TstampSource::kEof;
+        } else {
+            out.tstamp_src = V4L2TstampSource::kUnknown;
+        }
 
         // Honest one-copy handoff before re-queuing mmap slot; bytes_used <= slot.len verified above.
         out.payload.resize(buf.bytesused);
@@ -862,6 +870,34 @@ bool V4L2Mira220Backend::SwitchOneCameraToSlave(const PhysicalCameraWitness& cam
     return true;
 }
 
+bool V4L2Mira220Backend::RepackRaw12PToTight(
+    const uint8_t* src,
+    uint32_t width,
+    uint32_t height,
+    uint32_t bytes_per_line,
+    std::vector<uint8_t>& out_tight) {
+
+    if (!src || width == 0 || height == 0 || (width % 2u) != 0u) {
+        return false;
+    }
+    const size_t row_bytes = (static_cast<size_t>(width) * 3u) / 2u;
+    if (bytes_per_line < row_bytes) {
+        return false;
+    }
+    out_tight.resize(row_bytes * static_cast<size_t>(height));
+    if (bytes_per_line == row_bytes) {
+        std::memcpy(out_tight.data(), src, out_tight.size());
+    } else {
+        for (uint32_t y = 0; y < height; ++y) {
+            std::memcpy(
+                out_tight.data() + static_cast<size_t>(y) * row_bytes,
+                src + static_cast<size_t>(y) * static_cast<size_t>(bytes_per_line),
+                row_bytes);
+        }
+    }
+    return true;
+}
+
 bool V4L2Mira220Backend::UnpackRaw12PToScaledGrey8(
     const uint8_t* src,
     uint32_t width,
@@ -1119,21 +1155,39 @@ bool V4L2Mira220Backend::PollAndDequeue(CameraRole role, int timeout_ms, RawFram
     frame_out.height = meta.height;
     frame_out.sequence = meta.sequence;
     frame_out.timestamp_monotonic_ns = meta.timestamp_monotonic_ns;
+    frame_out.tstamp_src = meta.tstamp_src;
+
+    frame_out.raw12_tight.clear();
+    frame_out.pedestal12 = -1;
+    frame_out.digital_gain = 1;
+    frame_out.is_linear = true;  // Direct V4L2/CFE raw sensor path (no ISP gamma)
 
     if (slave_raw12_unpack_ && meta.format == CapturePixelFormat::kRaw12P) {
         std::vector<uint8_t> grey8;
+        int ped12 = -1;
         if (!UnpackRaw12PToScaledGrey8(
                 meta.payload.data(), meta.width, meta.height, meta.bytes_per_line,
-                shot_analogue_gain_, grey8)) {
+                shot_analogue_gain_, grey8, &ped12)) {
             frame_out.valid = false;
             frame_out.error = "Failed unpacking slave Y12P buffer to scaled GREY8";
             return true;
         }
+        if (retain_raw12_) {
+            if (!RepackRaw12PToTight(
+                    meta.payload.data(), meta.width, meta.height, meta.bytes_per_line,
+                    frame_out.raw12_tight)) {
+                frame_out.raw12_tight.clear();
+            }
+        }
+        frame_out.bit_depth = 12;
+        frame_out.pedestal12 = ped12;
+        frame_out.digital_gain = shot_analogue_gain_;
         frame_out.bytes_per_line = meta.width;
         frame_out.bytes_used = static_cast<uint32_t>(grey8.size());
         frame_out.format = CapturePixelFormat::kGrey8;
         frame_out.data = std::move(grey8);
     } else {
+        frame_out.bit_depth = (meta.format == CapturePixelFormat::kRaw12P) ? 12u : 8u;
         frame_out.bytes_per_line = meta.bytes_per_line;
         frame_out.bytes_used = meta.bytes_used;
         frame_out.format = meta.format;

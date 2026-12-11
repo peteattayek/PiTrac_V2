@@ -26,6 +26,12 @@ enum class CapturePixelFormat {
     kRaw12P = 1,  // V4L2_PIX_FMT_Y12P (Y12_1X12) — offline ChArUco intrinsics mode
 };
 
+enum class V4L2TstampSource {
+    kUnknown = 0,
+    kSoe = 1,     // V4L2_BUF_FLAG_TSTAMP_SRC_SOE
+    kEof = 2,     // V4L2_BUF_FLAG_TSTAMP_SRC_EOF
+};
+
 enum class CameraOperatingMode {
     kClosed = 0,
     kFreeRunningPreview = 1,
@@ -54,10 +60,21 @@ struct RawFrame {
     CapturePixelFormat format = CapturePixelFormat::kGrey8;
     uint32_t sequence = 0;
     int64_t timestamp_monotonic_ns = 0;
+    V4L2TstampSource tstamp_src = V4L2TstampSource::kUnknown;
     bool valid = false;
     std::string error;
     // Honest one-copy contiguous buffer (row stride = bytes_per_line)
     std::vector<uint8_t> data;
+    // Optional tight-packed MIPI RAW12 (Y12P, width*3/2 bytes/row) retained alongside
+    // unpacked 8-bit `data` when lossless dataset archival is enabled (empty by default).
+    std::vector<uint8_t> raw12_tight;
+    int pedestal12 = -1;
+    uint32_t digital_gain = 1;
+    // Sensor-agnostic radiometric descriptors for downstream vision & archival:
+    // bit_depth is the native sensor capture depth (8, 10, 12, 16); is_linear is true
+    // for raw sensor/V4L2 linear captures and false for ISP gamma-encoded frames.
+    uint8_t bit_depth = 8;
+    bool is_linear = true;
 };
 
 class ICameraCaptureBackend {

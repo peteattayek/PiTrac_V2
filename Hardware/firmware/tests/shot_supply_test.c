@@ -22,6 +22,7 @@
 #include "shot.h"
 #include "strobe.h"
 #include "strobe_lut.h"
+#include "lut_test_shim.h"
 #include "strobe_plan.h"
 #include "strobe_profile.h"
 #include "telemetry.h"
@@ -1597,26 +1598,32 @@ static bool v139_f1_crossing_ambiguity_through_planner(void) {
 // selection. Verifies:
 //   1. Exact V140-F1 11-, 12-, and 13-sample half-height shelves (1100 vs 1099)
 //      in BOTH orders -> ALL refuse to D4 fallback (NEVER 3-pulse bin 35 vs
-//      7-pulse bin 38!).
+//   1. Shelf lengths 11, 12, 13 (last shelf sample = 1100 vs 1099) in BOTH orders
+//      at path_mm = 25.0 mm -> speed interval spans [22.0..24.2] m/s across
+//      discontinuous 12-deg LUT bins 22 ([10,10,26,37,50]), 23 ([10,10,48,56,56],
+//      diff 22 us > 10 us), and 24 ([10,10,25,32,40], diff 24 us > 10 us) ->
+//      MUST conservatively fall back to D4!
 //   2. Clean bin transition with MATERIALLY EQUIVALENT plans (21.0 m/s straddling
-//      bins 20 & 21: both 6 pulses, slots 0..5, slot-0 active, max width diff 9 us;
-//      and 73.5 m/s noisy straddling identical bins 73 & 74: both 5 pulses) ->
+//      bins 20 & 21: both 5 pulses, slots 0..4, slot-0 active, max width diff 5 us;
+//      and 73.5 m/s noisy straddling bins 73 & 74: both 5 pulses, max width diff 5 us) ->
 //      PASS cleanly without fallback!
-//   3. Clean pulse straddling a DISCONTINUOUS transition (20.0 m/s straddling
-//      7-pulse bin 19 vs 6-pulse bin 20; and 39.0 m/s straddling valid bin 38 vs
-//      missing bin 39) -> speed_valid remains true, shot.c conservatively falls
+//   3. Clean pulse straddling a DISCONTINUOUS transition (22.0 m/s straddling
+//      bin 21 vs bin 22 with 24 us width jump; and 96.0 m/s straddling valid bin 95
+//      vs missing bin 96) -> speed_valid remains true, shot.c conservatively falls
 //      back to D4!
 static bool v140_f1_plan_interval_equivalence_and_shelf_sweep(void) {
+    CHECK(!lut_test_override_active());
     // 1. Shelf lengths 11, 12, 13 (last shelf sample = 1100 vs 1099) in BOTH orders
     const size_t lens[3] = { 11u, 12u, 13u };
     const uint16_t edge_vals[2] = { 1100u, 1099u };
+    unsigned interval_caught_cnt = 0u;
     for (size_t li = 0; li < 3u; li++) {
         for (size_t ei = 0; ei < 2u; ei++) {
             for (int order = 0; order < 2; order++) {
                 reset_all();
                 CHECK(bring_up_running_with_pi());
                 g_beam_on = true;
-                g_path_mm = 40.0f;
+                g_path_mm = 25.0f;
                 CHECK(shot_arm(true));
                 fill_ring_5vin(3250u);
                 s_ring_wrapped = true;
@@ -1652,19 +1659,24 @@ static bool v140_f1_plan_interval_equivalence_and_shelf_sweep(void) {
                 shot_step(); shot_step(); shot_step(); shot_step();
                 const shot_result_t *r = shot_last_ref();
                 CHECK(r != NULL && r->end == SHOT_END_FIRED);
+                if (r->refined.speed_valid) {
+                    CHECK(r->interval_rejected && r->refined.speed_lo_mps < 23.0f && r->refined.speed_hi_mps >= 23.0f);
+                    interval_caught_cnt++;
+                }
                 CHECK(r->used_fallback && r->lut_bin == STROBE_LUT_NO_BIN);
-                CHECK(r->profile.count == 8u); // D4 upstream driver, NEVER 3p bin 35 or 7p bin 38!
+                CHECK(r->profile.count == 8u); // D4 upstream driver across discontinuous bins 22/23/24
             }
         }
     }
+    CHECK(interval_caught_cnt > 0u);
 
     // 2. Clean bin transition with MATERIALLY EQUIVALENT plans:
     //    (a) 21.000 m/s clean Gaussian (fwhm=238.1 -> straddles RH bins 20 & 21,
-    //        both 6 pulses, slots 0..5, slot-0 active, max width diff 9 us) -> PASS!
-    //    (b) 73.5 m/s noisy Gaussian (fwhm=68.0 -> straddles identical bins 73 & 74,
-    //        both 5 pulses, 0 us width diff) -> PASS!
+    //        both 5 pulses, slots 0..4, slot-0 active, max width diff 5 us) -> PASS!
+    //    (b) 73.5 m/s noisy Gaussian (fwhm=68.0 -> straddles bins 73 & 74,
+    //        both 5 pulses, max width diff 5 us) -> PASS!
     const struct { double fwhm; bool noisy; uint32_t cmp_us; uint32_t expect_cnt; } equiv[2] = {
-        { 238.095, false, 2000u, 6u },
+        { 238.095, false, 2000u, 5u },
         {  68.0,   true,  1000u, 5u },
     };
     for (size_t ci = 0; ci < 2u; ci++) {
@@ -1709,14 +1721,18 @@ static bool v140_f1_plan_interval_equivalence_and_shelf_sweep(void) {
         CHECK(r->profile.count == equiv[ci].expect_cnt);
     }
 
-    // 3. Clean pulse straddling a DISCONTINUOUS transition (missing bin 39 at 39.0 m/s
-    //    or 7-pulse/6-pulse cliff at 20.0 m/s) -> speed_valid true, conservative D4 fallback!
-    const double disc_fwhm[2] = { 250.0, 128.2 }; // 20.00 m/s (19/20) and 39.00 m/s (38/39-missing)
+    // 3. Clean pulse straddling a DISCONTINUOUS transition (24 us width cliff at
+    //    22.0 m/s between bins 21/22, and valid bin 95 vs missing bin 96 at 96.0 m/s)
+    //    -> speed_valid true, conservative D4 fallback!
+    const struct { double fwhm; float path_mm; uint32_t cmp_us; bool expect_missing; } disc[2] = {
+        { 227.273, 40.0f, 2000u, false }, // 40 / 1.818 ms = 22.00 m/s (straddles 21/22, diff 24 us > 10)
+        { 125.000, 96.0f, 1000u, true  }, // 96 / 1.000 ms = 96.00 m/s (straddles 95/96-missing)
+    };
     for (size_t di = 0; di < 2u; di++) {
         reset_all();
         CHECK(bring_up_running_with_pi());
         g_beam_on = true;
-        g_path_mm = 40.0f;
+        g_path_mm = disc[di].path_mm;
         CHECK(shot_arm(true));
         fill_ring_5vin(3250u);
         s_ring_wrapped = true;
@@ -1725,8 +1741,8 @@ static bool v140_f1_plan_interval_equivalence_and_shelf_sweep(void) {
         ring_cad_seed(g_now_us - 24u, g_now_us - 24u, 0u, 0u);
         s_ring_last_poll_us = g_now_us - 24u;
         g_ring_moving = true;
-        const double sigma = disc_fwhm[di] / (2.0 * sqrt(2.0 * log(2.0)));
-        const double center = 450.0 + disc_fwhm[di] * 0.5;
+        const double sigma = disc[di].fwhm / (2.0 * sqrt(2.0 * log(2.0)));
+        const double center = 450.0 + disc[di].fwhm * 0.5;
         for (size_t k = 0u; k < 2048u; k++) {
             double d = ((double)k - center) / sigma;
             double v = 100.0 + 1800.0 * exp(-0.5 * d * d);
@@ -1740,7 +1756,7 @@ static bool v140_f1_plan_interval_equivalence_and_shelf_sweep(void) {
         g_det_ev_next.fall_uncertainty_us = 200u;
         g_det_ev_next.t_ref_us            = g_now_us;
         g_det_ev_next.age_us              = 3412u;
-        g_det_ev_next.cmp_transit_us      = 2000u;
+        g_det_ev_next.cmp_transit_us      = disc[di].cmp_us;
         g_det_ev_next.fragments           = 1u;
         g_det_ev_pending = true;
 
@@ -1749,6 +1765,8 @@ static bool v140_f1_plan_interval_equivalence_and_shelf_sweep(void) {
         CHECK(r != NULL && r->end == SHOT_END_FIRED);
         CHECK(r->refined.speed_valid && r->used_fallback && r->lut_bin == STROBE_LUT_NO_BIN);
         CHECK(r->profile.count == 8u);
+        if (disc[di].expect_missing) CHECK((r->lut_flags & STROBE_LUT_F_MISSING) != 0u);
+        else                         CHECK((r->lut_flags & STROBE_LUT_F_MISSING) == 0u && r->interval_rejected);
     }
     return true;
 }
@@ -1804,7 +1822,7 @@ static bool v140_f2_unobserved_newest_edge_through_planner(void) {
         CHECK(r != NULL && r->end == SHOT_END_FIRED);
         if (mode == 1) {
             CHECK(r->refined.speed_valid && !r->used_fallback && r->lut_bin == 35u);
-            CHECK(r->profile.count == 3u);
+            CHECK(r->profile.count == 5u);
         } else {
             CHECK(!r->refined.speed_valid && r->used_fallback && r->lut_bin == STROBE_LUT_NO_BIN);
             CHECK((r->refined.quality & DQ_NO_CROSSING) != 0u);
@@ -2023,12 +2041,12 @@ static bool v141_f1_fixed_mode_timing_and_n1_flags(void) {
         CHECK(r->profile.count == (bnd[bi].expect_fb ? 8u : 1u));
     }
 
-    // 5. Genuine missing bin (39.5 m/s -> RH bin 39 absent) MUST set STROBE_LUT_F_MISSING
-    //    and NOT set interval_rejected!
+    // 5. Genuine missing bin (96.73 m/s -> RH bin 96 absent in 12-deg LUT) MUST set
+    //    STROBE_LUT_F_MISSING and NOT set interval_rejected!
     reset_all();
     CHECK(bring_up_running_with_pi());
     g_beam_on = true;
-    g_path_mm = 40.0f;
+    g_path_mm = 97.5f;
     CHECK(shot_arm(true));
     fill_ring_5vin(3250u);
     s_ring_wrapped = true;
@@ -2039,7 +2057,7 @@ static bool v141_f1_fixed_mode_timing_and_n1_flags(void) {
     g_ring_moving = true;
     for (size_t k = 0u; k < 2048u; k++) {
         size_t idx = (8184u + 2u + ADC_RING_SAMPLES - k * 4u) & (ADC_RING_SAMPLES - 1u);
-        s_ring[idx] = (k >= 376u && k <= 501u) ? 2100u : 100u; // 126 samples = 39.68 m/s (bin 39 missing)
+        s_ring[idx] = (k >= 376u && k <= 501u) ? 2100u : 100u; // 126 samples = 96.73 m/s (bin 96 missing)
     }
     memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
     g_det_ev_next.seq = 1u;
@@ -2054,6 +2072,7 @@ static bool v141_f1_fixed_mode_timing_and_n1_flags(void) {
     shot_step(); shot_step(); shot_step(); shot_step();
     r = shot_last_ref();
     CHECK(r != NULL && r->end == SHOT_END_FIRED && r->refined.speed_valid);
+    CHECK(r->refined.speed_mps >= 96.0f && r->refined.speed_mps < 97.0f);
     CHECK(r->used_fallback && r->lut_bin == STROBE_LUT_NO_BIN);
     CHECK((r->lut_flags & STROBE_LUT_F_MISSING) != 0u && !r->interval_rejected);
     return true;
@@ -2062,13 +2081,15 @@ static bool v141_f1_fixed_mode_timing_and_n1_flags(void) {
 // V141-F2: Outward rounding of [adc_transit_lo_ns, adc_transit_hi_ns] and
 // [speed_lo_mps, speed_hi_mps] through the REAL production planner:
 //   1. 142 samples @ 747, path 40.90 mm -> lower endpoint 35.999994 m/s reaches
-//      bin 35 (3p NO_SLOT0) vs bin 36 (6p) -> MUST fall back to D4 (and NOT set MISSING)!
-//   2. 126 samples @ 1503, path 39.31 mm -> upper endpoint 39.0000009 m/s reaches
-//      missing bin 39 -> MUST fall back to D4 (and SET STROBE_LUT_F_MISSING)!
+//      bin 35 vs bin 36 (width diff 11 us > 10 us) -> MUST fall back to D4 (and NOT set MISSING)!
+//   2. 126 samples @ 1503, path 96.7631 mm -> nominal 95.9946 m/s (bin 95 OK),
+//      outward upper endpoint 96.000023 m/s reaches missing bin 96 (while nearest-rounded
+//      ns stays at 95.999992 m/s inside bin 95!) -> MUST fall back to D4 (and SET MISSING)!
 static bool v141_f2_outward_endpoint_rounding_through_planner(void) {
+    CHECK(!lut_test_override_active());
     const struct { size_t n; uint16_t amp; float path_mm; bool expect_missing_flag; } cases[2] = {
-        { 142u,  747u, 40.90f, false },
-        { 126u, 1503u, 39.31f, true  },
+        { 142u,  747u, 40.90f,   false },
+        { 126u, 1503u, 96.7631f, true  },
     };
     for (size_t ci = 0; ci < 2u; ci++) {
         reset_all();
@@ -2103,8 +2124,13 @@ static bool v141_f2_outward_endpoint_rounding_through_planner(void) {
         CHECK(r != NULL && r->end == SHOT_END_FIRED);
         CHECK(r->refined.speed_valid && r->used_fallback && r->lut_bin == STROBE_LUT_NO_BIN);
         CHECK(r->profile.count == 8u);
-        if (cases[ci].expect_missing_flag) CHECK((r->lut_flags & STROBE_LUT_F_MISSING) != 0u);
-        else                               CHECK((r->lut_flags & STROBE_LUT_F_MISSING) == 0u);
+        if (cases[ci].expect_missing_flag) {
+            CHECK(r->refined.speed_mps < 96.0f && r->refined.speed_hi_mps >= 96.0f);
+            CHECK((r->lut_flags & STROBE_LUT_F_MISSING) != 0u);
+        } else {
+            CHECK(r->refined.speed_mps >= 36.0f && r->refined.speed_lo_mps < 36.0f);
+            CHECK((r->lut_flags & STROBE_LUT_F_MISSING) == 0u);
+        }
     }
     return true;
 }
@@ -2161,7 +2187,7 @@ static bool v141_f3_terminal_reentry_through_planner(void) {
         const shot_result_t *r = shot_last_ref();
         CHECK(r != NULL && r->end == SHOT_END_FIRED);
         if (mode == 1) {
-            CHECK(r->refined.speed_valid && !r->used_fallback && r->lut_bin == 35u && r->profile.count == 3u);
+            CHECK(r->refined.speed_valid && !r->used_fallback && r->lut_bin == 35u && r->profile.count == 5u);
         } else {
             CHECK(!r->refined.speed_valid && r->used_fallback && r->lut_bin == STROBE_LUT_NO_BIN);
             CHECK((r->refined.quality & DQ_NO_CROSSING) != 0u && r->profile.count == 8u);
@@ -2172,13 +2198,15 @@ static bool v141_f3_terminal_reentry_through_planner(void) {
 
 // V142-F1: Translating a 141-sample rectangle across float precision boundaries
 // (start = 376, 525, 1050) through the REAL production snapshot -> refiner ->
-// shot.c planner MUST NEVER drop missing bin 39 (1505 / 43.99 mm) or 3-pulse
-// bin 35 (1250 / 40.61 mm)!
+// shot.c planner MUST NEVER drop missing bin 96 (1505 / 108.2831 mm, nominal
+// 95.9952 m/s, exact upper 96.000015 m/s) or discontinuous bin 35/36
+// (1250 / 40.61 mm, width diff 11 us > 10 us)!
 static bool v142_f1_translation_invariance_through_planner(void) {
+    CHECK(!lut_test_override_active());
     const size_t starts[3] = { 376u, 525u, 1050u };
     const struct { uint16_t peak; float path_mm; bool expect_missing; } cases[2] = {
-        { 1505u, 43.99f, true  },
-        { 1250u, 40.61f, false },
+        { 1505u, 108.2831f, true  },
+        { 1250u,  40.61f,   false },
     };
     for (size_t ci = 0; ci < 2u; ci++) {
         for (size_t si = 0; si < 3u; si++) {
@@ -2216,8 +2244,13 @@ static bool v142_f1_translation_invariance_through_planner(void) {
             CHECK(r != NULL && r->end == SHOT_END_FIRED);
             CHECK(r->refined.speed_valid && r->used_fallback && r->interval_rejected);
             CHECK(r->lut_bin == STROBE_LUT_NO_BIN && r->profile.count == 8u);
-            if (cases[ci].expect_missing) CHECK((r->lut_flags & STROBE_LUT_F_MISSING) != 0u);
-            else                          CHECK((r->lut_flags & STROBE_LUT_F_MISSING) == 0u);
+            if (cases[ci].expect_missing) {
+                CHECK(r->refined.speed_mps < 96.0f && r->refined.speed_hi_mps >= 96.0f);
+                CHECK((r->lut_flags & STROBE_LUT_F_MISSING) != 0u);
+            } else {
+                CHECK(r->refined.speed_mps >= 36.0f && r->refined.speed_lo_mps < 36.0f);
+                CHECK((r->lut_flags & STROBE_LUT_F_MISSING) == 0u);
+            }
         }
     }
     return true;
@@ -2239,17 +2272,22 @@ static void shot_supply_step_to_idle(void) {
 }
 
 // V142-F2: Non-monotonic separately-rounded launch targets for nonzero first slot
-// (RH bin 9, s0 = 2, positive aperiodic slot offset 114,000 um + negative travel time):
-//   1. Below-200 endpoint control (10.20 mm / x_ref=99.555: endpoints 5,657 / 5,458 us = 199 us
-//      apart < 200 us, while representable interior speeds 9.010075569 / 9.340818405 m/s hit
-//      5,658 / 5,457 us = 201 us apart!) AND 200-endpoint control (10.22 mm / x_ref=99.210:
-//      endpoints 200 us apart, interior bound 202 us) in BOTH orders -> MUST fall back to D4
+// (synthetic NO_SLOT0 RH bin 9 via lut_test_shim.c, s0 = 2, positive shipping
+// aperiodic slot offset strobe_lut_slot_pos_um(2) = 114,000 um + negative travel time):
+//   1. Below-200 endpoint control (10.20 mm / x_ref=99.555: endpoints 199 us apart
+//      < 200 us, while representable interior speeds 9.010075569 / 9.340818405 m/s hit
+//      201 us apart!) AND 200-endpoint control (10.22 mm / x_ref=99.210: endpoints
+//      200 us apart, interior bound 202 us) in BOTH orders -> MUST fall back to D4
 //      (used_fallback=true, interval_rejected=true, lut_flags=0x00)!
 //      Numerical endpoint-diff premise is explicitly asserted so coordinate drift cannot turn
 //      the below-200 control into an endpoint-only refusal.
 //   2. Clean tight RH bin 9 positive control (x_ref=80.15, no shelf -> spread ~2 us)
 //      AND same-signed RH bin 9 positive control (x_ref=36.3, 1-sample shelf) -> clean bin 9!
-static bool v142_f2_interior_nonmonotonic_launch_timing(void) {
+static const strobe_lut_bin_t k_syn_noslot0_bin9 = {
+    { 0u, 0u, 31u, 38u, 51u, 100u, 0u, 0u, 0u, 0u }, STROBE_LUT_F_NO_SLOT0
+};
+
+static bool v142_f2_interior_nonmonotonic_launch_timing_body(void) {
     const struct { float path_mm; float x_ref; int64_t expect_ep_diff; } neg[2] = {
         { 10.20f, 99.555f, 199 },
         { 10.22f, 99.210f, 200 },
@@ -2378,13 +2416,20 @@ static bool v142_f2_interior_nonmonotonic_launch_timing(void) {
     return true;
 }
 
+static bool v142_f2_interior_nonmonotonic_launch_timing(void) {
+    lut_test_override_set(STROBE_HAND_RH, 9u, &k_syn_noslot0_bin9);
+    const bool ok = v142_f2_interior_nonmonotonic_launch_timing_body();
+    lut_test_override_clear();
+    return ok;
+}
+
 // v1.69 Item 4: Exact non-monotonic interior launch-timing boundary for
-// aperiodic RH bin 9 (s0 = 2 -> strobe_lut_slot_pos_um(2) = 114,000 um):
+// aperiodic synthetic NO_SLOT0 RH bin 9 (s0 = 2 -> real shipping strobe_lut_slot_pos_um(2) = 114,000 um):
 //   - shelf=6, path=10.20 mm, x_ref=99.555 mm -> endpoints 199 us < 200 us,
 //     interior spread 201 us > 200 us (old uniform 2*47331=94,662 um gives ~122 us <= 200 us!).
 //   - MUST fall back to D4 (used_fallback=true, interval_rejected=true, lut_flags=0x00).
 //   - Tight positive control (path=10.50 mm, x_ref=99.555 mm, shelf=0) certifies clean RH bin 9!
-static bool v169_item4_nonuniform_lut_slot_coeff_plan_interval(void) {
+static bool v169_item4_nonuniform_lut_slot_coeff_plan_interval_body(void) {
     CHECK(strobe_lut_slot_pos_um(2u) == 114000u);
     for (int is_neg = 0; is_neg < 2; is_neg++) {
         for (int order = 0; order < 2; order++) {
@@ -2451,6 +2496,13 @@ static bool v169_item4_nonuniform_lut_slot_coeff_plan_interval(void) {
         }
     }
     return true;
+}
+
+static bool v169_item4_nonuniform_lut_slot_coeff_plan_interval(void) {
+    lut_test_override_set(STROBE_HAND_RH, 9u, &k_syn_noslot0_bin9);
+    const bool ok = v169_item4_nonuniform_lut_slot_coeff_plan_interval_body();
+    lut_test_override_clear();
+    return ok;
 }
 
 int main(int argc, char **argv) {

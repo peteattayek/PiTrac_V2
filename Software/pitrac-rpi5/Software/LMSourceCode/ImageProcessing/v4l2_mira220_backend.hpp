@@ -40,6 +40,7 @@ struct V4L2BufferMeta {
     CapturePixelFormat format = CapturePixelFormat::kGrey8;
     uint32_t sequence = 0;
     int64_t timestamp_monotonic_ns = 0;
+    V4L2TstampSource tstamp_src = V4L2TstampSource::kUnknown;
     bool has_monotonic_flag = true;
     bool has_error_flag = false;
     std::vector<uint8_t> payload;
@@ -146,9 +147,21 @@ public:
     //             subtraction and linear digital gain into 8-bit kGrey8 (4x empirically optimal at 9 A x 9-15 us).
     void SetShotAnalogueGain(uint32_t gain) { shot_analogue_gain_ = gain; }
     uint32_t ShotAnalogueGain() const { return shot_analogue_gain_; }
+    // Opt-in retention of tightly packed MIPI RAW12 (Y12P) alongside unpacked 8-bit kGrey8
+    // in RawFrame::raw12_tight for offline dataset archival (default false -> zero overhead).
+    void SetRetainRaw12(bool enable) { retain_raw12_ = enable; }
+    bool RetainRaw12() const { return retain_raw12_; }
     bool IsSlaveRaw12UnpackActive() const { return slave_raw12_unpack_; }
     bool IsCommissioned() const { return commissioned_; }
     uint64_t StreamEpoch() const { return stream_epoch_; }
+
+    // Pure helper: repack a (possibly stride-padded) MIPI RAW12 (Y12P) frame into
+    // canonical tight rows of (width * 3 / 2) bytes/row (3,360,000 B at 1600x1400).
+    static bool RepackRaw12PToTight(const uint8_t* src,
+                                    uint32_t width,
+                                    uint32_t height,
+                                    uint32_t bytes_per_line,
+                                    std::vector<uint8_t>& out_tight);
 
     // Pure helper: unpack MIPI RAW12 (Y12P) frame with fast strided dark-pedestal estimation
     // and integer linear gain into an 8-bit grayscale buffer (floor +12 DN, clamped [0, 255]).
@@ -173,6 +186,7 @@ private:
     CameraOperatingMode mode_ = CameraOperatingMode::kClosed;
     CapturePixelFormat active_format_ = CapturePixelFormat::kGrey8;
     uint32_t shot_analogue_gain_ = 0;
+    bool retain_raw12_ = false;
     bool slave_raw12_unpack_ = false;
 
     PhysicalCameraWitness cam0_{};

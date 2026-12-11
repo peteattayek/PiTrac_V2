@@ -11,11 +11,11 @@
 
 #define STROBE_LUT_BIN_MAX      100u
 #define STROBE_LUT_SLOTS        10u
-#define STROBE_LUT_SPACING_UM   54000u   // aperiodic base min gap (source CONTROLLER.json: 47331 um)
+#define STROBE_LUT_SPACING_UM   54000u   // aperiodic base min gap (source CONTROLLER.json: 54000 um)
 #define STROBE_LUT_MIN_WIDTH_US 10u      // minimum active LUT pulse width floor (us)
-#define STROBE_LUT_READINESS_US 25u
+#define STROBE_LUT_READINESS_US 250u
 #define STROBE_LUT_DELAY_US     0u
-#define STROBE_LUT_SOURCE_SHA256 "58a0087cb20094fdd5284b5cadeb44ac13837151f7bd94bcb685ac0e35f1c1bb"
+#define STROBE_LUT_SOURCE_SHA256 "4af46c8b576b6fdc90b3ed18178713067c0d04e52249beb89bddc76c7de248c1"
 
 typedef enum {
     STROBE_HAND_RH = 0,

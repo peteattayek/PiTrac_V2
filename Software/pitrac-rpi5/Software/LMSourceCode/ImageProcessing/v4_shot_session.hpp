@@ -87,6 +87,13 @@ struct BoardV4SessionHooks {
     using DetectBallsFn = std::function<std::vector<BallDetection2D>(CameraRole, const RawFrame&)>;
     using SaveImagesFn = std::function<std::vector<std::string>(const JoinedShotBundle&)>;
     using PublishResultFn = std::function<bool(const V2ProcessedShot&, const std::string& json_payload)>;
+    using ArchiveShotFn = std::function<void(
+        const JoinedShotBundle&,
+        const std::vector<BallDetection2D>& det0,
+        const std::vector<BallDetection2D>& det1,
+        const V2ProcessedShot&,
+        const std::string& json_payload)>;
+    using ArchiveNonCleanJoinFn = std::function<void(const JoinedShotBundle&)>;
     using LogFn = std::function<void(const std::string& level, const std::string& message)>;
     using BundleSpinPredictFn = std::function<SpinPredictionOutput(
         const JoinedShotBundle&,
@@ -99,6 +106,8 @@ struct BoardV4SessionHooks {
     DetectBallsFn detect_balls;
     SaveImagesFn save_images;
     PublishResultFn publish_result;
+    ArchiveShotFn archive_shot;
+    ArchiveNonCleanJoinFn archive_non_clean_join;
     SameCameraSpinPredictFn spin_predict;
     BundleSpinPredictFn spin_predict_on_bundle;
     ShotJoiner::ShouldStopFn should_stop;

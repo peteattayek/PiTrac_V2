@@ -31,12 +31,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <grp.h>
 #include <iomanip>
 #include <iostream>
+#include <locale>
 #include <memory>
 #include <mutex>
 #include <poll.h>
@@ -343,6 +345,15 @@ bool IsRaw12FrameBufferValid(const RawFrame& f) {
     return f.data.size() >= need && f.bytes_used <= f.data.size();
 }
 
+const char* V4L2TstampSrcStr(V4L2TstampSource s) {
+    switch (s) {
+        case V4L2TstampSource::kSoe: return "soe";
+        case V4L2TstampSource::kEof: return "eof";
+        case V4L2TstampSource::kUnknown: break;
+    }
+    return "unknown";
+}
+
 bool RepackY12PToTight(const RawFrame& f, std::vector<uint8_t>& tight_out) {
     if (!IsRaw12FrameBufferValid(f)) return false;
     const size_t row_bytes = static_cast<size_t>(f.width) * 3u / 2u;
@@ -353,6 +364,109 @@ bool RepackY12PToTight(const RawFrame& f, std::vector<uint8_t>& tight_out) {
         std::memcpy(dst, src, row_bytes);
     }
     return true;
+}
+
+void ComputeRaw12PeakAndMean(const RawFrame& f, double& max12_out, double& mean12_out) {
+    max12_out = 0.0;
+    mean12_out = 0.0;
+    if (!IsRaw12FrameBufferValid(f)) return;
+    uint32_t mx = 0;
+    uint64_t sum = 0;
+    const uint32_t pairs = f.width / 2u;
+    for (uint32_t y = 0; y < f.height; ++y) {
+        const uint8_t* src = f.data.data() + static_cast<size_t>(y) * static_cast<size_t>(f.bytes_per_line);
+        for (uint32_t i = 0; i < pairs; ++i) {
+            const uint8_t b0 = src[0], b1 = src[1], b2 = src[2];
+            src += 3;
+            const uint32_t p0 = (static_cast<uint32_t>(b0) << 4) | (b2 & 0x0Fu);
+            const uint32_t p1 = (static_cast<uint32_t>(b1) << 4) | ((b2 >> 4) & 0x0Fu);
+            if (p0 > mx) mx = p0;
+            if (p1 > mx) mx = p1;
+            sum += p0 + p1;
+        }
+    }
+    const double count = static_cast<double>(f.width) * static_cast<double>(f.height);
+    max12_out = static_cast<double>(mx);
+    mean12_out = count > 0.0 ? (static_cast<double>(sum) / count) : 0.0;
+}
+
+std::string SanitizeTagToken(const std::string& raw) {
+    std::string out;
+    out.reserve(std::min<size_t>(raw.size(), 48u));
+    for (unsigned char c : raw) {
+        if (out.size() >= 48u) break;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('_');
+        }
+    }
+    return out.empty() ? "flash" : out;
+}
+
+void GetUtcTimestampsCamd(std::string& iso_utc_out, std::string& compact_utc_out) {
+    const auto now = std::chrono::system_clock::now();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()) % 1000;
+    const std::time_t tt = std::chrono::system_clock::to_time_t(now);
+    std::tm tm_utc{};
+    ::gmtime_r(&tt, &tm_utc);
+    char iso_buf[96];
+    std::snprintf(iso_buf, sizeof(iso_buf), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ",
+                  tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
+                  tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec, static_cast<int>(ms.count()));
+    iso_utc_out = iso_buf;
+    char compact_buf[96];
+    std::snprintf(compact_buf, sizeof(compact_buf), "%04d%02d%02dT%02d%02d%02dZ",
+                  tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
+                  tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec);
+    compact_utc_out = compact_buf;
+}
+
+bool BuildGrey8PgmBytes(const RawFrame& f, std::vector<uint8_t>& out) {
+    if (!IsGreyFrameBufferValid(f)) return false;
+    const std::string header = "P5\n" + std::to_string(f.width) + " " + std::to_string(f.height) + "\n255\n";
+    const size_t pixels = static_cast<size_t>(f.width) * static_cast<size_t>(f.height);
+    out.resize(header.size() + pixels);
+    std::memcpy(out.data(), header.data(), header.size());
+    uint8_t* dst = out.data() + header.size();
+    if (f.bytes_per_line == f.width) {
+        std::memcpy(dst, f.data.data(), pixels);
+    } else {
+        for (uint32_t y = 0; y < f.height; ++y) {
+            std::memcpy(dst + static_cast<size_t>(y) * f.width,
+                        f.data.data() + static_cast<size_t>(y) * f.bytes_per_line,
+                        f.width);
+        }
+    }
+    return true;
+}
+
+bool CreateUniqueSubdirNoFollow(
+    int parent_fd,
+    const std::string& base_name,
+    mode_t dir_mode,
+    gid_t group_gid,
+    std::string& created_name_out,
+    ScopedFd& dirfd_out) {
+    dirfd_out.Reset();
+    created_name_out.clear();
+    for (int attempt = 0; attempt < 1000; ++attempt) {
+        const std::string candidate = (attempt == 0) ? base_name : (base_name + "_" + std::to_string(attempt));
+        if (::mkdirat(parent_fd, candidate.c_str(), dir_mode) == 0) {
+            int fd = ::openat(parent_fd, candidate.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (fd < 0) return false;
+            dirfd_out.Reset(fd);
+            if (group_gid != static_cast<gid_t>(-1)) {
+                if (::fchown(dirfd_out.fd, static_cast<uid_t>(-1), group_gid) != 0) return false;
+            }
+            if (::fchmod(dirfd_out.fd, dir_mode) != 0) return false;
+            created_name_out = candidate;
+            return true;
+        }
+        if (errno != EEXIST) return false;
+    }
+    return false;
 }
 
 cv::Mat UnpackY12PTo8BitPreview(const RawFrame& f, double& min12_out, double& mean12_out, double& max12_out) {
@@ -483,15 +597,30 @@ public:
 
     // Two-stage flash capture: sends {"event":"cameras_ready"}\n ONLY AFTER valid warmup
     // frames arrive from BOTH cameras so pitrac-web never fires a live flash into dead streams.
+    // Optional `"raw12": true`, `"digital_gain": 4`, `"dataset_dir": "/var/lib/pitrac/shots/..."`,
+    // and `"dataset_tag": "..."` enable lossless static 12-bit dataset capture (Batches 1A/1B-stat).
     std::string HandleFlashCapture(int client_fd, const std::string& req) {
         std::lock_guard<std::mutex> lk(op_mutex_);
         const uint32_t exp_us = static_cast<uint32_t>(std::clamp<int64_t>(JsonExtractInt(req, "exposure_us", 120000), 10000, 250000));
         const int nframes = static_cast<int>(std::clamp<int64_t>(JsonExtractInt(req, "nframes", 8), 3, 20));
         const bool run_yolo = JsonExtractBool(req, "yolo", true);
+        const bool raw12 = JsonExtractBool(req, "raw12", false);
+        const uint32_t digital_gain = static_cast<uint32_t>(
+            std::clamp<int64_t>(JsonExtractInt(req, "digital_gain", 4), 1, 16));
         const std::string out_prefix = JsonExtractString(req, "out_prefix", "/var/lib/pitrac/images/v4_flash");
+        const std::string dataset_dir = JsonExtractString(req, "dataset_dir", "");
+        const std::string dataset_tag = JsonExtractString(req, "dataset_tag", "");
 
         if (!IsPathAllowedUnder(out_prefix, {"/var/lib/pitrac/images/", "/var/lib/pitrac/shots/"})) {
             return "{\"ok\":false,\"error\":\"INVALID_PATH\",\"message\":\"out_prefix must be under /var/lib/pitrac/images or shots\"}";
+        }
+        std::string ds_root;
+        std::vector<std::string> ds_parts;
+        if (!dataset_dir.empty()) {
+            if (!SplitSafeRelativeComponents(dataset_dir, {"/var/lib/pitrac/shots"}, ds_root, ds_parts) ||
+                ds_parts.empty()) {
+                return "{\"ok\":false,\"error\":\"INVALID_PATH\",\"message\":\"dataset_dir must be under /var/lib/pitrac/shots/\"}";
+            }
         }
 
         const bool swap_cameras = JsonExtractBool(req, "swap_cameras", false);
@@ -505,18 +634,41 @@ public:
             const std::string code = (err.find("held by another") != std::string::npos) ? "CAMERA_BUSY" : "OPEN_FAILED";
             return "{\"ok\":false,\"error\":\"" + code + "\",\"message\":\"" + JsonEscape(err) + "\"}";
         }
-        if (!backend.EnterFreeRunningMode(CapturePixelFormat::kGrey8, exp_us, 0, err)) {
+        const CapturePixelFormat cap_fmt = raw12 ? CapturePixelFormat::kRaw12P : CapturePixelFormat::kGrey8;
+        if (!backend.EnterFreeRunningMode(cap_fmt, exp_us, 0, err)) {
             backend.Close();
             return "{\"ok\":false,\"error\":\"STREAM_FAILED\",\"message\":\"" + JsonEscape(err) + "\"}";
         }
 
+        auto is_valid_frame = [raw12](const RawFrame& f) {
+            return raw12 ? IsRaw12FrameBufferValid(f) : IsGreyFrameBufferValid(f);
+        };
         RawFrame w0{}, w1{};
-        const bool ok_w0 = backend.PollAndDequeue(CameraRole::kCam0, 2000, w0) && IsGreyFrameBufferValid(w0);
-        const bool ok_w1 = backend.PollAndDequeue(CameraRole::kCam1, 2000, w1) && IsGreyFrameBufferValid(w1);
+        const bool ok_w0 = backend.PollAndDequeue(CameraRole::kCam0, 2000, w0) && is_valid_frame(w0);
+        const bool ok_w1 = backend.PollAndDequeue(CameraRole::kCam1, 2000, w1) && is_valid_frame(w1);
         if (!ok_w0 || !ok_w1) {
             backend.Close();
             return "{\"ok\":false,\"error\":\"WARMUP_FAILED\",\"message\":\"Failed verifying valid warmup frames from both cameras before flash\"}";
         }
+
+        // Measure pre-flash warmup baseline BEFORE signaling cameras_ready so flash
+        // frame selection requires genuine illumination delta over background (immune
+        // to single hot-pixel spikes) and lets callers verify both cameras saw the flash.
+        auto measure_frame_stats = [raw12](const RawFrame& f, double& mx_out, double& mean_out) {
+            if (raw12) {
+                ComputeRaw12PeakAndMean(f, mx_out, mean_out);
+            } else {
+                cv::Mat m(static_cast<int>(f.height), static_cast<int>(f.width), CV_8UC1,
+                          const_cast<uint8_t*>(f.data.data()), f.bytes_per_line);
+                double mn = 0.0;
+                cv::minMaxLoc(m, &mn, &mx_out);
+                mean_out = cv::mean(m)[0];
+            }
+        };
+        double base_max0 = 0.0, base_mean0 = 0.0;
+        double base_max1 = 0.0, base_mean1 = 0.0;
+        measure_frame_stats(w0, base_max0, base_mean0);
+        measure_frame_stats(w1, base_max1, base_mean1);
 
         // Signal caller ONLY after both cameras proved valid active frames!
         const std::string ready_msg = "{\"event\":\"cameras_ready\"}\n";
@@ -526,44 +678,215 @@ public:
         }
 
         RawFrame best0{}, best1{};
-        double best_max0 = -1.0, best_mean0 = -1.0;
-        double best_max1 = -1.0, best_mean1 = -1.0;
-        auto collect = [&](CameraRole role, RawFrame& best, double& bmax, double& bmean) {
+        double best_dmean0 = -1e9, best_dmax0 = -1e9;
+        double best_dmean1 = -1e9, best_dmax1 = -1e9;
+        auto collect = [&](CameraRole role, double base_mean, double base_max,
+                           RawFrame& best, double& bdmean, double& bdmax) {
             for (int i = 0; i < nframes; ++i) {
                 RawFrame f{};
-                if (!backend.PollAndDequeue(role, 2000, f) || !IsGreyFrameBufferValid(f)) continue;
-                cv::Mat m(static_cast<int>(f.height), static_cast<int>(f.width), CV_8UC1, f.data.data(), f.bytes_per_line);
-                double mn = 0, mx = 0;
-                cv::minMaxLoc(m, &mn, &mx);
-                double mean_v = cv::mean(m)[0];
-                if (mx > bmax || (mx == bmax && mean_v > bmean)) {
-                    bmax = mx;
-                    bmean = mean_v;
+                if (!backend.PollAndDequeue(role, 2000, f) || !is_valid_frame(f)) continue;
+                double mx = 0.0, mean_v = 0.0;
+                measure_frame_stats(f, mx, mean_v);
+                const double dmean = mean_v - base_mean;
+                const double dmax = mx - base_max;
+                // Prefer highest mean-brightness jump over warmup baseline (robust to single hot pixels),
+                // breaking ties by peak jump.
+                if (dmean > bdmean + 1e-6 || (std::abs(dmean - bdmean) <= 1e-6 && dmax > bdmax)) {
+                    bdmean = dmean;
+                    bdmax = dmax;
                     best = std::move(f);
                 }
             }
         };
-        std::thread t0(collect, CameraRole::kCam0, std::ref(best0), std::ref(best_max0), std::ref(best_mean0));
-        std::thread t1(collect, CameraRole::kCam1, std::ref(best1), std::ref(best_max1), std::ref(best_mean1));
+        std::thread t0(collect, CameraRole::kCam0, base_mean0, base_max0,
+                       std::ref(best0), std::ref(best_dmean0), std::ref(best_dmax0));
+        std::thread t1(collect, CameraRole::kCam1, base_mean1, base_max1,
+                       std::ref(best1), std::ref(best_dmean1), std::ref(best_dmax1));
         t0.join();
         t1.join();
         backend.Close();
 
-        if (!IsGreyFrameBufferValid(best0) || !IsGreyFrameBufferValid(best1)) {
+        if (!is_valid_frame(best0) || !is_valid_frame(best1)) {
             return "{\"ok\":false,\"error\":\"CAPTURE_FAILED\",\"message\":\"Failed capturing valid flash frames from both cameras\"}";
         }
 
+        // Cross-camera flash-pair evidence: both cameras must show genuine illumination
+        // rise over their own pre-flash warmup baseline AND have strictly overlapping
+        // exposure windows (|t0 - t1| < exp_us, using 0.85 * exp_us margin; pitrac-web
+        // additionally verifies both timestamps bracket the commanded board pulse window).
+        const double pair_skew_ms =
+            std::abs(static_cast<double>(best0.timestamp_monotonic_ns - best1.timestamp_monotonic_ns)) / 1e6;
+        const double max_pair_skew_ms = std::max(1.0, (static_cast<double>(exp_us) / 1000.0) * 0.85);
+        const double min_dmean = raw12 ? 3.0 : 0.4;
+        const double min_dmax = raw12 ? 80.0 : 12.0;
+        const bool cam0_lit = (best_dmean0 >= min_dmean) && (best_dmax0 >= min_dmax);
+        const bool cam1_lit = (best_dmean1 >= min_dmean) && (best_dmax1 >= min_dmax);
+        const bool flash_evidence_ok = cam0_lit && cam1_lit && (pair_skew_ms < max_pair_skew_ms);
+
+        std::vector<uint8_t> tight0, tight1;
+        RawFrame grey0{}, grey1{};
+        if (raw12) {
+            if (!RepackY12PToTight(best0, tight0) || !RepackY12PToTight(best1, tight1)) {
+                return "{\"ok\":false,\"error\":\"RAW12_FORMAT_ERROR\",\"message\":\"Failed repacking Y12P flash frames\"}";
+            }
+            auto unpack_one = [digital_gain](const RawFrame& src, RawFrame& dst) -> bool {
+                std::vector<uint8_t> g8;
+                int ped12 = -1;
+                if (!V4L2Mira220Backend::UnpackRaw12PToScaledGrey8(
+                        src.data.data(), src.width, src.height, src.bytes_per_line,
+                        digital_gain, g8, &ped12)) {
+                    return false;
+                }
+                dst = src;
+                dst.format = CapturePixelFormat::kGrey8;
+                dst.bytes_per_line = src.width;
+                dst.bytes_used = static_cast<uint32_t>(g8.size());
+                dst.data = std::move(g8);
+                dst.bit_depth = 12;
+                dst.is_linear = true;
+                dst.pedestal12 = ped12;
+                dst.digital_gain = digital_gain;
+                return true;
+            };
+            if (!unpack_one(best0, grey0) || !unpack_one(best1, grey1)) {
+                return "{\"ok\":false,\"error\":\"RAW12_UNPACK_ERROR\",\"message\":\"Failed unpacking Y12P flash frames\"}";
+            }
+        } else {
+            grey0 = std::move(best0);
+            grey1 = std::move(best1);
+        }
+
         std::string cam0_json, cam1_json;
-        if (!ProcessAndWriteGreyFrame(best0, cam0, out_prefix + "_cam0.jpg", run_yolo, 90, cam0_json) ||
-            !ProcessAndWriteGreyFrame(best1, cam1, out_prefix + "_cam1.jpg", run_yolo, 90, cam1_json)) {
+        if (!ProcessAndWriteGreyFrame(grey0, cam0, out_prefix + "_cam0.jpg", run_yolo, 90, cam0_json) ||
+            !ProcessAndWriteGreyFrame(grey1, cam1, out_prefix + "_cam1.jpg", run_yolo, 90, cam1_json)) {
             return "{\"ok\":false,\"error\":\"IO_ERROR\",\"message\":\"Failed writing flash capture preview JPEGs\"}";
         }
 
+        std::string staging_dir_full;
+        std::string staged_shot_subdir;
+        if (!dataset_dir.empty()) {
+            const gid_t web_gid = LookupGroupGid("pitrac-web");
+            ScopedFd ds_staging_fd, shot_dirfd;
+            std::string iso_utc, compact_utc;
+            GetUtcTimestampsCamd(iso_utc, compact_utc);
+            const std::string base_name = compact_utc + "_" + SanitizeTagToken(dataset_tag);
+            // Stage strictly under <dataset_dir>/_staging/<shot_subdir>/ so pitrac-web promotes
+            // the sample ONLY AFTER verifying clean board pulse, dual-camera flash evidence,
+            // immutable rig binding, and verified strobe disarm!
+            std::vector<std::string> staging_parts = ds_parts;
+            staging_parts.push_back("_staging");
+            if (!OpenDirNoFollowUnderRoot(ds_root, staging_parts, /*create_missing=*/true, 0775, web_gid, ds_staging_fd) ||
+                !CreateUniqueSubdirNoFollow(ds_staging_fd.fd, base_name, 0775, web_gid, staged_shot_subdir, shot_dirfd)) {
+                return "{\"ok\":false,\"error\":\"IO_ERROR\",\"message\":\"Failed creating lossless flash staging directory safely\"}";
+            }
+
+            std::vector<uint8_t> pgm0, pgm1;
+            if (!BuildGrey8PgmBytes(grey0, pgm0) || !BuildGrey8PgmBytes(grey1, pgm1)) {
+                return "{\"ok\":false,\"error\":\"IO_ERROR\",\"message\":\"Failed encoding lossless PGM flash frames\"}";
+            }
+            if (raw12) {
+                if (!WriteFileAtomicNoFollow(shot_dirfd.fd, "cam0.raw12", tight0.data(), tight0.size(), 0664, web_gid) ||
+                    !WriteFileAtomicNoFollow(shot_dirfd.fd, "cam1.raw12", tight1.data(), tight1.size(), 0664, web_gid)) {
+                    return "{\"ok\":false,\"error\":\"IO_ERROR\",\"message\":\"Failed writing flash .raw12 files safely\"}";
+                }
+            }
+            if (!WriteFileAtomicNoFollow(shot_dirfd.fd, "cam0_grey8.pgm", pgm0.data(), pgm0.size(), 0664, web_gid) ||
+                !WriteFileAtomicNoFollow(shot_dirfd.fd, "cam1_grey8.pgm", pgm1.data(), pgm1.size(), 0664, web_gid)) {
+                return "{\"ok\":false,\"error\":\"IO_ERROR\",\"message\":\"Failed writing flash .pgm files safely\"}";
+            }
+
+            auto write_frame_meta = [raw12](std::ostringstream& ms, const RawFrame& f,
+                                            const char* raw_fname, const char* grey_fname, size_t raw_bytes) {
+                const uint32_t raw_stride = (raw12 && (f.width % 2u) == 0u) ? ((f.width * 3u) / 2u) : 0u;
+                ms << "{\"present\":true"
+                   << ",\"width\":" << f.width
+                   << ",\"height\":" << f.height
+                   << ",\"bit_depth\":" << static_cast<unsigned int>(f.bit_depth)
+                   << ",\"is_linear\":" << (f.is_linear ? "true" : "false")
+                   << ",\"raw_pixel_format\":" << (raw12 ? "\"Y12P\"" : "null")
+                   << ",\"sequence\":" << f.sequence
+                   << ",\"timestamp_monotonic_ns\":" << f.timestamp_monotonic_ns
+                   << ",\"digital_gain\":" << f.digital_gain
+                   << ",\"pedestal12\":";
+                if (f.pedestal12 >= 0) ms << f.pedestal12; else ms << "null";
+                ms << ",\"raw12_file\":" << (raw12 ? (std::string("\"") + raw_fname + "\"") : std::string("null"))
+                   << ",\"raw12_stride_bytes\":" << raw_stride
+                   << ",\"raw12_bytes\":" << (raw12 ? raw_bytes : 0u)
+                   << ",\"grey8_file\":\"" << grey_fname << "\"}";
+            };
+
+            std::ostringstream ms;
+            ms.imbue(std::locale::classic());
+            ms << std::fixed << std::setprecision(3);
+            ms << "{\"schema_version\":1"
+               << ",\"capture_source\":\"pitrac-camd:flash_capture\""
+               << ",\"admission_state\":\"PENDING_PULSE_VERIFY\""
+               << ",\"tag\":\"" << JsonEscape(dataset_tag) << "\""
+               << ",\"captured_utc\":\"" << JsonEscape(iso_utc) << "\""
+               << ",\"exposure_us\":" << exp_us
+               << ",\"shot_analogue_gain\":" << (raw12 ? digital_gain : 1u)
+               << ",\"swap_cameras\":" << (swap_cameras ? "true" : "false")
+               << ",\"flash_evidence\":{"
+               << "\"ok\":" << (flash_evidence_ok ? "true" : "false")
+               << ",\"cam0_lit\":" << (cam0_lit ? "true" : "false")
+               << ",\"cam1_lit\":" << (cam1_lit ? "true" : "false")
+               << ",\"cam0_delta_mean\":" << best_dmean0
+               << ",\"cam1_delta_mean\":" << best_dmean1
+               << ",\"cam0_delta_max\":" << best_dmax0
+               << ",\"cam1_delta_max\":" << best_dmax1
+               << ",\"cam0_timestamp_ns\":" << grey0.timestamp_monotonic_ns
+               << ",\"cam1_timestamp_ns\":" << grey1.timestamp_monotonic_ns
+               << ",\"cam0_v4l2_tstamp_src\":\"" << V4L2TstampSrcStr(grey0.tstamp_src) << "\""
+               << ",\"cam1_v4l2_tstamp_src\":\"" << V4L2TstampSrcStr(grey1.tstamp_src) << "\""
+               << ",\"pair_skew_ms\":" << pair_skew_ms
+               << ",\"max_pair_skew_ms\":" << max_pair_skew_ms
+               << "},\"frames\":{\"cam0\":";
+            write_frame_meta(ms, grey0, "cam0.raw12", "cam0_grey8.pgm", tight0.size());
+            ms << ",\"cam1\":";
+            write_frame_meta(ms, grey1, "cam1.raw12", "cam1_grey8.pgm", tight1.size());
+            ms << "},\"cam0_preview\":" << cam0_json
+               << ",\"cam1_preview\":" << cam1_json
+               << "}\n";
+            const std::string meta_str = ms.str();
+            if (!WriteFileAtomicNoFollow(shot_dirfd.fd, "meta.json",
+                                         reinterpret_cast<const uint8_t*>(meta_str.data()),
+                                         meta_str.size(), 0664, web_gid)) {
+                return "{\"ok\":false,\"error\":\"IO_ERROR\",\"message\":\"Failed writing flash meta.json safely\"}";
+            }
+            staging_dir_full = ds_root;
+            for (const auto& part : staging_parts) {
+                staging_dir_full += "/" + part;
+            }
+            staging_dir_full += "/" + staged_shot_subdir;
+        }
+
         std::ostringstream os;
+        os.imbue(std::locale::classic());
         os << std::fixed << std::setprecision(2);
         os << "{\"ok\":true,\"data\":{\"exposure_us\":" << exp_us
+           << ",\"raw12\":" << (raw12 ? "true" : "false")
+           << ",\"digital_gain\":" << (raw12 ? digital_gain : 1u)
            << ",\"swap_cameras\":" << (swap_cameras ? "true" : "false")
-           << ",\"cam0\":" << cam0_json
+           << ",\"flash_evidence\":{"
+           << "\"ok\":" << (flash_evidence_ok ? "true" : "false")
+           << ",\"cam0_lit\":" << (cam0_lit ? "true" : "false")
+           << ",\"cam1_lit\":" << (cam1_lit ? "true" : "false")
+           << ",\"cam0_delta_mean\":" << best_dmean0
+           << ",\"cam1_delta_mean\":" << best_dmean1
+           << ",\"cam0_delta_max\":" << best_dmax0
+           << ",\"cam1_delta_max\":" << best_dmax1
+           << ",\"cam0_timestamp_ns\":" << grey0.timestamp_monotonic_ns
+           << ",\"cam1_timestamp_ns\":" << grey1.timestamp_monotonic_ns
+           << ",\"cam0_v4l2_tstamp_src\":\"" << V4L2TstampSrcStr(grey0.tstamp_src) << "\""
+           << ",\"cam1_v4l2_tstamp_src\":\"" << V4L2TstampSrcStr(grey1.tstamp_src) << "\""
+           << ",\"pair_skew_ms\":" << pair_skew_ms
+           << ",\"max_pair_skew_ms\":" << max_pair_skew_ms
+           << "}";
+        if (!staging_dir_full.empty()) {
+            os << ",\"staging_dir\":\"" << JsonEscape(staging_dir_full) << "\""
+               << ",\"shot_subdir\":\"" << JsonEscape(staged_shot_subdir) << "\"";
+        }
+        os << ",\"cam0\":" << cam0_json
            << ",\"cam1\":" << cam1_json
            << "}}";
         return os.str();

@@ -3,12 +3,14 @@
 //
 // Host tests for strobe_profile.c and strobe_lut.c (SHOT_PATH_PLAN.md WP1):
 // variable-width profile validator, absolute-time slot rounding, skipped slots,
-// all 134 present weighted020 LUT bins + D4 fallback, 5 selectable pattern
-// modes, two-stage Stage 0 / Stage 1 PIO encoding, and first-delay arithmetic.
+// all 184 present 12-deg rigid-pod LUT bins + D4 fallback, defensive flag
+// handling, 5 selectable pattern modes, two-stage Stage 0 / Stage 1 PIO
+// encoding, and first-delay arithmetic.
 
 #include "strobe_profile.h"
 #include "strobe_plan.h"
 #include "strobe_lut.h"
+#include "lut_test_shim.h"
 #include "board.h"
 
 #include <math.h>
@@ -150,8 +152,58 @@ static bool slots_skipped_keep_positions(void) {
     return true;
 }
 
-// Sweep ALL 101 bins x 2 hands (including all 134 present weighted020 bins).
+// Sweep ALL 101 bins x 2 hands of the compiled 12-deg rigid-pod LUT
+// (184 present bins = 92 RH + 92 LH, contiguous 4..95 m/s, all 184 strict OK)
+// plus defensive synthetic EMPTY / WIDTH / NO_SLOT0 refusal checks against the
+// unchanged production strobe_build_pattern() via lut_test_shim.c.
+static bool lut_defensive_flags_with_override(void) {
+    strobe_pattern_cfg_t cfg;
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_LUT);
+
+    // 1. Synthetic EMPTY bin -> fallback even when require_slot0 is false.
+    //    V131-N1: applied lut_bin MUST be STROBE_LUT_NO_BIN while lut_attempted_bin == 23.
+    const strobe_lut_bin_t syn_empty = {
+        { 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u }, STROBE_LUT_F_EMPTY
+    };
+    lut_test_override_set(STROBE_HAND_RH, 23u, &syn_empty);
+    cfg.require_slot0 = false;
+    strobe_pattern_result_t r23;
+    CHECK(strobe_build_pattern(&cfg, 23.0f, &r23) == STROBE_PLAN_OK);
+    CHECK(r23.used_fallback && (r23.lut_flags & STROBE_LUT_F_EMPTY));
+    CHECK(r23.lut_bin == STROBE_LUT_NO_BIN && r23.lut_attempted_bin == 23u);
+
+    // 2. Synthetic pre-rounding WIDTH-violation bin (e.g. raw 4.9 us rounded to 5 us,
+    //    which passes runtime slot validation unless STROBE_LUT_F_HARD_MASK rejects it).
+    const strobe_lut_bin_t syn_width = {
+        { 5u, 10u, 20u, 30u, 40u, 0u, 0u, 0u, 0u, 0u }, STROBE_LUT_F_WIDTH
+    };
+    lut_test_override_set(STROBE_HAND_RH, 45u, &syn_width);
+    strobe_pattern_result_t r45;
+    CHECK(strobe_build_pattern(&cfg, 45.5f, &r45) == STROBE_PLAN_OK);
+    CHECK(r45.used_fallback && (r45.lut_flags & STROBE_LUT_F_WIDTH));
+    CHECK(r45.lut_bin == STROBE_LUT_NO_BIN && r45.lut_attempted_bin == 45u);
+
+    // 3. Synthetic NO_SLOT0 bin (s0 = 2, 4 pulses): works with require_slot0=false
+    //    (nonzero offset 114000 / 9.5 = 12000 us, lut_bin == 9), falls back when
+    //    require_slot0=true (lut_bin == NO_BIN, attempted == 9).
+    const strobe_lut_bin_t syn_noslot0 = {
+        { 0u, 0u, 31u, 38u, 51u, 100u, 0u, 0u, 0u, 0u }, STROBE_LUT_F_NO_SLOT0
+    };
+    lut_test_override_set(STROBE_HAND_RH, 9u, &syn_noslot0);
+    strobe_pattern_result_t r9;
+    cfg.require_slot0 = false;
+    CHECK(strobe_build_pattern(&cfg, 9.5f, &r9) == STROBE_PLAN_OK);
+    CHECK(!r9.used_fallback && r9.first_slot_offset_us == 12000u && r9.profile.count == 4u);
+    CHECK(r9.lut_bin == 9u && r9.lut_attempted_bin == 9u);
+    cfg.require_slot0 = true;
+    CHECK(strobe_build_pattern(&cfg, 9.5f, &r9) == STROBE_PLAN_OK);
+    CHECK(r9.used_fallback && r9.first_slot_offset_us == 0u);
+    CHECK(r9.lut_bin == STROBE_LUT_NO_BIN && r9.lut_attempted_bin == 9u);
+    return true;
+}
+
 static bool lut_all_134_present_bins(void) {
+    CHECK(!lut_test_override_active());
     CHECK(strlen(strobe_lut_source_sha256()) == 64u);
     unsigned present_total = 0u, valid_strict_total = 0u, fallback_total = 0u;
 
@@ -186,6 +238,7 @@ static bool lut_all_134_present_bins(void) {
             if (e->flags == STROBE_LUT_F_OK) {
                 CHECK(!res.used_fallback);
                 CHECK(res.first_slot_offset_us == 0u);
+                CHECK(res.profile.count == 5u);
                 valid_strict_total++;
             } else {
                 CHECK(res.used_fallback);
@@ -194,39 +247,37 @@ static bool lut_all_134_present_bins(void) {
             }
         }
     }
-    // weighted020 has exactly 67 RH + 67 LH = 134 present bins (51 RH + 52 LH = 103 strict valid).
-    CHECK(present_total == 134u);
-    CHECK(valid_strict_total == 103u);
-    CHECK(fallback_total > 0u);
+    // 12-deg rigid-pod LUT has 92 RH + 92 LH = 184 present bins (4..95 m/s),
+    // all 184 strict OK; bins 2..3 and 96..100 (7 x 2 = 14) are MISSING -> fallback.
+    CHECK(present_total == 184u);
+    CHECK(valid_strict_total == 184u);
+    CHECK(fallback_total == 14u);
 
-    // Check bin 23 is EMPTY -> fallback even when require_slot0 is false.
-    // V131-N1: applied lut_bin MUST be STROBE_LUT_NO_BIN while lut_attempted_bin == 23.
+    // Check real MISSING bins 3 and 96 fall back with STROBE_LUT_F_MISSING,
+    // applied lut_bin == STROBE_LUT_NO_BIN, and lut_attempted_bin == bin.
     strobe_pattern_cfg_t cfg;
     strobe_pattern_cfg_default(&cfg, STROBE_PAT_LUT);
     cfg.require_slot0 = false;
-    strobe_pattern_result_t r23;
-    CHECK(strobe_build_pattern(&cfg, 23.0f, &r23) == STROBE_PLAN_OK);
-    CHECK(r23.used_fallback && (r23.lut_flags & STROBE_LUT_F_EMPTY));
-    CHECK(r23.lut_bin == STROBE_LUT_NO_BIN && r23.lut_attempted_bin == 23u);
+    strobe_pattern_result_t r_miss;
+    CHECK(strobe_build_pattern(&cfg, 3.5f, &r_miss) == STROBE_PLAN_OK);
+    CHECK(r_miss.used_fallback && (r_miss.lut_flags & STROBE_LUT_F_MISSING));
+    CHECK(r_miss.lut_bin == STROBE_LUT_NO_BIN && r_miss.lut_attempted_bin == 3u);
+    CHECK(strobe_build_pattern(&cfg, 96.5f, &r_miss) == STROBE_PLAN_OK);
+    CHECK(r_miss.used_fallback && (r_miss.lut_flags & STROBE_LUT_F_MISSING));
+    CHECK(r_miss.lut_bin == STROBE_LUT_NO_BIN && r_miss.lut_attempted_bin == 96u);
 
-    // Check bin 9 (RH, NO_SLOT0): works with require_slot0=false (nonzero offset,
-    // lut_bin == 9), falls back when require_slot0=true (lut_bin == NO_BIN, attempted == 9).
-    strobe_pattern_result_t r9;
-    CHECK(strobe_build_pattern(&cfg, 9.5f, &r9) == STROBE_PLAN_OK);
-    CHECK(!r9.used_fallback && r9.first_slot_offset_us > 0u && r9.profile.count == 4u);
-    CHECK(r9.lut_bin == 9u && r9.lut_attempted_bin == 9u);
+    // Check bin 4 (5 pulses, 67.1 ms aperiodic span) passes both dry and D3 live 150 ms validation (WP5).
     cfg.require_slot0 = true;
-    CHECK(strobe_build_pattern(&cfg, 9.5f, &r9) == STROBE_PLAN_OK);
-    CHECK(r9.used_fallback && r9.first_slot_offset_us == 0u);
-    CHECK(r9.lut_bin == STROBE_LUT_NO_BIN && r9.lut_attempted_bin == 9u);
-
-    // Check bin 4 (103.6 ms aperiodic span) passes both dry and D3 live 150 ms validation (WP5).
     strobe_pattern_result_t r4;
     CHECK(strobe_build_pattern(&cfg, 4.0f, &r4) == STROBE_PLAN_OK);
-    CHECK(!r4.used_fallback && r4.profile.count == 7u);
-    CHECK(r4.profile.span_us > 103000u && r4.profile.span_us < 105000u);
+    CHECK(!r4.used_fallback && r4.profile.count == 5u);
+    CHECK(r4.profile.span_us == 67100u);
     CHECK(strobe_validate_live_profile(&r4.profile, STROBE_SW_MAX_US) == STROBE_BURST_OK);
-    return true;
+
+    // Exercise unchanged strobe_build_pattern() defensive EMPTY / WIDTH / NO_SLOT0 paths.
+    const bool def_ok = lut_defensive_flags_with_override();
+    lut_test_override_clear();
+    return def_ok;
 }
 
 // All 5 selectable pattern modes (WP1 + Burndown Item #7).
@@ -333,7 +384,7 @@ static bool stage0_and_stage1_encoding(void) {
     CHECK(strobe_encode_stage1(&p, 9u, 520u, s1, 16u, &info) == 6u);
     CHECK(info.late && s1[0] == 0u && info.actual_gap0_us == 528u && info.slip_us == 28u);
 
-    // V124-F4 exact counterexample: RH 60.0 m/s LUT has planned width[0]=14, t_rise[1]=900 (54 mm / 60 m/s).
+    // V124-F4 exact counterexample: RH 60.0 m/s 12-deg LUT has planned width[0]=15, t_rise[1]=900 (54 mm / 60 m/s).
     // With fixed D8 Stage 0 = 10 us, Stage 1 MUST emit gap0 = 890 us so pulse 1 rises at 900 us!
     strobe_pattern_cfg_t lcfg;
     strobe_pattern_cfg_default(&lcfg, STROBE_PAT_LUT);
@@ -341,13 +392,13 @@ static bool stage0_and_stage1_encoding(void) {
     lcfg.require_slot0 = true;
     strobe_pattern_result_t lres;
     CHECK(strobe_build_pattern(&lcfg, 60.0f, &lres) == STROBE_PLAN_OK);
-    CHECK(!lres.used_fallback && lres.profile.width_us[0] == 14u && lres.profile.t_rise_us[1] == 900u);
+    CHECK(!lres.used_fallback && lres.profile.width_us[0] == 15u && lres.profile.t_rise_us[1] == 900u);
     CHECK(strobe_encode_stage1(&lres.profile, STROBE_D8_PULSE0_US, 0u, s1,
                                sizeof(s1) / sizeof(s1[0]), &info) == 2u * lres.profile.count);
     CHECK(!info.late && info.actual_pulse0_us == 10u && info.actual_gap0_us == 890u &&
           info.actual_rise1_us == 900u && s1[0] == 882u);
 
-    // V124-F4 sweep: ALL 103 strict LUT hits (RH + LH) reconcile cleanly with fixed 9 us Stage 0!
+    // V124-F4 sweep: ALL 184 strict 12-deg LUT hits (RH + LH) reconcile cleanly with fixed 10 us Stage 0!
     unsigned strict_ok = 0u;
     for (unsigned h = 0u; h < STROBE_HAND__COUNT; h++) {
         for (uint32_t b = 2u; b <= STROBE_LUT_BIN_MAX; b++) {
@@ -366,7 +417,7 @@ static bool stage0_and_stage1_encoding(void) {
             CHECK(info.realized_charge_mc <= BURST_CHARGE_MAX_MC + 1e-4f);
         }
     }
-    CHECK(strict_ok == 103u);
+    CHECK(strict_ok == 184u);
 
     // V124-F4 refusal: realized train exceeding 6.0 mC charge cap MUST be refused!
     strobe_profile_t heavy;
@@ -700,6 +751,96 @@ static bool v169_item4_aperiodic_positions_and_10us_defaults(void) {
     return true;
 }
 
+// 12-deg rigid-pod LUT invariants (CONTROLLER_FW169_LUT_250US.json):
+//   - exact source SHA-256, 54,000 um base spacing, 10 us min active width, 250 us readiness
+//   - contiguous bins 4..95 m/s (92 RH + 92 LH = 184 strict OK), bins 0..3 & 96..100 MISSING
+//   - exact RH == LH mirror symmetry across all 101 bins
+//   - every present bin has exactly 5 active pulses in slots 0..4, widths in [10, 100] us,
+//     slots 5..9 == 0, charge <= 2.88 mC << 6.0 mC, gaps >= 552 us >> 150 us at bin+1,
+//     duration <= 67,111 us << 150,000 us at bin floor, and representative spot-checks.
+static bool v171_rigid_pod_12deg_lut_invariants(void) {
+    CHECK(!lut_test_override_active());
+    _Static_assert(STROBE_LUT_SPACING_UM == 54000u, "12-deg LUT spacing must be 54000 um");
+    _Static_assert(STROBE_LUT_MIN_WIDTH_US == 10u, "12-deg LUT min width must be 10 us");
+    _Static_assert(STROBE_LUT_READINESS_US == 250u, "12-deg LUT readiness must be 250 us");
+    _Static_assert(STROBE_LUT_DELAY_US == 0u, "12-deg LUT delay must be 0 us");
+    CHECK(strcmp(strobe_lut_source_sha256(),
+                 "4af46c8b576b6fdc90b3ed18178713067c0d04e52249beb89bddc76c7de248c1") == 0);
+
+    float max_charge_mc = 0.0f;
+    uint32_t max_dur_us = 0u;
+    uint32_t min_gap_us = UINT32_MAX;
+
+    for (uint32_t b = 0u; b <= STROBE_LUT_BIN_MAX; b++) {
+        const strobe_lut_bin_t *rh = strobe_lut_get(STROBE_HAND_RH, b);
+        const strobe_lut_bin_t *lh = strobe_lut_get(STROBE_HAND_LH, b);
+        CHECK(rh != NULL && lh != NULL);
+        CHECK(rh->flags == lh->flags);
+        CHECK(memcmp(rh->width_us, lh->width_us, sizeof(rh->width_us)) == 0);
+
+        if (b < 4u || b > 95u) {
+            CHECK(rh->flags == STROBE_LUT_F_MISSING);
+            for (size_t s = 0u; s < STROBE_LUT_SLOTS; s++) CHECK(rh->width_us[s] == 0u);
+            continue;
+        }
+        CHECK(rh->flags == STROBE_LUT_F_OK);
+        for (size_t s = 0u; s < 5u; s++) {
+            CHECK(rh->width_us[s] >= 10u && rh->width_us[s] <= 100u);
+        }
+        for (size_t s = 5u; s < STROBE_LUT_SLOTS; s++) {
+            CHECK(rh->width_us[s] == 0u);
+        }
+
+        // Verify live profile at BOTH bin floor (longest span) and bin ceiling (tightest gap).
+        strobe_pattern_cfg_t cfg;
+        strobe_pattern_cfg_default(&cfg, STROBE_PAT_LUT);
+        cfg.require_slot0 = true;
+        strobe_pattern_result_t r_lo, r_hi;
+        CHECK(strobe_build_pattern(&cfg, (float)b, &r_lo) == STROBE_PLAN_OK);
+        CHECK(!r_lo.used_fallback && r_lo.lut_bin == b && r_lo.profile.count == 5u);
+        CHECK(strobe_validate_live_profile(&r_lo.profile, STROBE_SW_MAX_US) == STROBE_BURST_OK);
+        if (r_lo.profile.charge_mc > max_charge_mc) max_charge_mc = r_lo.profile.charge_mc;
+        const uint32_t dur = strobe_profile_duration_us(&r_lo.profile);
+        if (dur > max_dur_us) max_dur_us = dur;
+
+        // Evaluate ceiling speed v_fast = b + 1 through raw slot builder (exact bin widths).
+        uint32_t slots[STROBE_LUT_SLOTS];
+        for (size_t s = 0u; s < STROBE_LUT_SLOTS; s++) slots[s] = rh->width_us[s];
+        uint32_t off_hi = 0u;
+        CHECK(strobe_profile_from_nonuniform_slots((float)(b + 1u), slots, STROBE_LUT_SLOTS,
+                                                   &r_hi.profile, &off_hi) == STROBE_BURST_OK);
+        CHECK(off_hi == 0u && r_hi.profile.count == 5u);
+        for (uint32_t i = 0u; i + 1u < r_hi.profile.count; i++) {
+            if (r_hi.profile.gap_us[i] < min_gap_us) min_gap_us = r_hi.profile.gap_us[i];
+        }
+    }
+
+    CHECK(nearf(max_charge_mc, 2.880f));
+    CHECK(max_charge_mc <= BURST_CHARGE_MAX_MC);
+    CHECK(max_dur_us == 67111u);
+    CHECK(max_dur_us <= STROBE_LIVE_SPAN_MAX_US);
+    CHECK(min_gap_us == 553u); // bin 95 @ 96 m/s: llround(54000 / 96) - 10 = 563 - 10 = 553 us
+    CHECK(min_gap_us >= STROBE_MIN_GAP_US);
+
+    // Representative bin spot-checks matching REPORT.md §4.3.
+    const struct { uint32_t bin; uint8_t w[5]; } spot[] = {
+        {  4u, { 15u, 15u, 57u, 78u, 100u } },
+        { 10u, { 16u, 10u, 34u, 47u,  63u } },
+        { 25u, { 10u, 10u, 25u, 44u,  52u } },
+        { 45u, { 10u, 10u, 16u, 22u,  29u } },
+        { 50u, { 10u, 10u, 12u, 18u,  23u } },
+        { 75u, { 12u, 12u, 10u, 15u,  19u } },
+        { 85u, { 11u, 11u, 10u, 13u,  17u } },
+        { 95u, { 10u, 10u, 10u, 14u,  18u } },
+    };
+    for (size_t i = 0u; i < sizeof(spot) / sizeof(spot[0]); i++) {
+        const strobe_lut_bin_t *e = strobe_lut_get(STROBE_HAND_RH, spot[i].bin);
+        CHECK(e != NULL && e->flags == STROBE_LUT_F_OK);
+        for (size_t s = 0u; s < 5u; s++) CHECK(e->width_us[s] == spot[i].w[s]);
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -715,6 +856,7 @@ int main(int argc, char **argv) {
         TEST(first_delay_geometry),
         TEST(v130_n2_non_lut_sentinel_and_custom_err),
         TEST(v169_item4_aperiodic_positions_and_10us_defaults),
+        TEST(v171_rigid_pod_12deg_lut_invariants),
 #undef TEST
     };
     if (argc == 2) {

@@ -16,6 +16,7 @@
 #include "v4_bounds_checks.hpp"
 #include "v4_hardware_profile.hpp"
 #include "v4_rig_loader.hpp"
+#include "v4_dataset_archive.hpp"
 #include "v4_shot_session.hpp"
 #include "v4l2_mira220_backend.hpp"
 
@@ -2858,6 +2859,338 @@ void TestNonUniform169PulseScheduleAndMultiPairSpin() {
     ctrl.Stop();
 }
 
+// ---------------------------------------------------------------------------
+// 23. Opt-in Lossless RAW12 + PGM + meta.json + rig.json Dataset Archiver
+// ---------------------------------------------------------------------------
+void TestDatasetArchiveRaw12AndMetaSidecar() {
+    namespace fs = std::filesystem;
+
+    // 23a. V4L2Mira220Backend::SetRetainRaw12(false vs true) with padded V4L2 Y12P stride
+    auto v4l2_u = std::make_unique<FakeV4L2Ops>();
+    auto* v4l2 = v4l2_u.get();
+    V4L2Mira220Backend backend(std::move(v4l2_u), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+    PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "mira220 10-0054", "6mm", "360mm", true};
+    PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "mira220 11-0054", "6mm", "360mm", true};
+    std::string err;
+    CHECK(backend.OpenAndCommission(c0, c1, err), "Commission failed: " + err);
+    backend.SetShotAnalogueGain(4);
+    CHECK(!backend.RetainRaw12(), "RetainRaw12 must default to false (zero overhead)");
+
+    auto make_padded_y12 = [](uint32_t seq, uint16_t bg12, uint16_t ball12) {
+        V4L2BufferMeta m{};
+        m.width = kMira220Width;
+        m.height = kMira220Height;
+        m.format = CapturePixelFormat::kRaw12P;
+        m.bytes_per_line = 2432u;  // 32 bytes of alignment padding past tight 2400 B/row
+        m.bytes_used = m.bytes_per_line * m.height;
+        m.sequence = seq;
+        m.timestamp_monotonic_ns = 2000000000LL + static_cast<int64_t>(seq) * 1000000LL;
+        m.has_monotonic_flag = true;
+        m.has_error_flag = false;
+        m.payload.assign(m.bytes_used, 0xAAu);
+        for (uint32_t y = 0; y < m.height; ++y) {
+            uint8_t* dst = m.payload.data() + static_cast<size_t>(y) * m.bytes_per_line;
+            for (uint32_t x = 0; x < m.width; x += 2) {
+                const bool in0 = (x >= 720 && x <= 800 && y >= 660 && y <= 740);
+                const bool in1 = (x + 1 >= 720 && x + 1 <= 800 && y >= 660 && y <= 740);
+                const uint16_t p0 = in0 ? ball12 : bg12;
+                const uint16_t p1 = in1 ? ball12 : bg12;
+                dst[0] = static_cast<uint8_t>((p0 >> 4) & 0xFFu);
+                dst[1] = static_cast<uint8_t>((p1 >> 4) & 0xFFu);
+                dst[2] = static_cast<uint8_t>((p0 & 0x0Fu) | ((p1 & 0x0Fu) << 4));
+                dst += 3;
+            }
+        }
+        return m;
+    };
+
+    CHECK(backend.EnterSlaveTriggeredMode(err), "EnterSlaveTriggeredMode failed: " + err);
+    v4l2->queues["/dev/video8"].push_back(make_padded_y12(10, 232, 500));
+    RawFrame f_no_retain{};
+    CHECK(backend.PollAndDequeue(CameraRole::kCam0, 50, f_no_retain) && f_no_retain.valid, "Dequeue failed");
+    CHECK(f_no_retain.raw12_tight.empty(), "raw12_tight must stay empty when RetainRaw12==false");
+    CHECK(f_no_retain.pedestal12 == 232 && f_no_retain.digital_gain == 4u,
+          "pedestal12 and digital_gain must be populated during Y12P unpack");
+
+    backend.SetRetainRaw12(true);
+    v4l2->queues["/dev/video8"].push_back(make_padded_y12(11, 232, 500));
+    v4l2->queues["/dev/video0"].push_back(make_padded_y12(11, 236, 480));
+    RawFrame f0{}, f1{};
+    CHECK(backend.PollAndDequeue(CameraRole::kCam0, 50, f0) && f0.valid, "CAM0 retained Y12P dequeue failed");
+    CHECK(backend.PollAndDequeue(CameraRole::kCam1, 50, f1) && f1.valid, "CAM1 retained Y12P dequeue failed");
+    constexpr size_t kTightY12Bytes = static_cast<size_t>(kMira220Width * 3u / 2u) * kMira220Height;
+    CHECK(f0.raw12_tight.size() == kTightY12Bytes && f1.raw12_tight.size() == kTightY12Bytes,
+          "Retained Y12P buffer must be tightly repacked to 3,360,000 bytes");
+
+    // Re-unpacking retained raw12_tight must reproduce f0.data bit-for-bit!
+    std::vector<uint8_t> repacked_grey8;
+    int ped_check = -1;
+    CHECK(V4L2Mira220Backend::UnpackRaw12PToScaledGrey8(
+              f0.raw12_tight.data(), f0.width, f0.height, (f0.width * 3u) / 2u, 4u, repacked_grey8, &ped_check),
+          "Re-unpack of tight Y12P failed");
+    CHECK(ped_check == f0.pedestal12 && repacked_grey8 == f0.data,
+          "Retained tight Y12P must reproduce unpacked 8-bit frame bit-for-bit");
+
+    // 23b. WriteRigSnapshotFile + ArchiveJoinedShotBundle (including NaN blur -> JSON null & duplicate-key collision safety)
+    const fs::path tmp_root = fs::temp_directory_path() / "pitrac_v4_dataset_archive_test";
+    std::error_code rm_ec;
+    fs::remove_all(tmp_root, rm_ec);
+
+    StereoRigCalibration rig{};
+    rig.cam0.fx = rig.cam0.fy = 2382.5; rig.cam0.cx = 801.2; rig.cam0.cy = 698.4;
+    rig.cam0.dist = {-0.075, 0.018, 0.0001, -0.0002, 0.0};
+    rig.cam0.validated = true;
+    rig.cam1 = rig.cam0;
+    rig.R_10 = {{{0.99, 0.0, 0.14106735979665885}, {0.0, 1.0, 0.0}, {-0.14106735979665885, 0.0, 0.99}}};
+    rig.t_10 = {-0.2341, 0.0, 0.0};
+    rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+    rig.t_world_cam0 = {0.0, -0.68, 0.18};
+    rig.world_registered = true;
+
+    BoardV4CalibrationLoadStatus cal_st{};
+    cal_st.cam0_loaded = cal_st.cam1_loaded = cal_st.stereo_world_loaded = true;
+    cal_st.cam0_holdout_rms_px = 0.274;
+    cal_st.cam1_holdout_rms_px = 0.298;
+    cal_st.stereo_holdout_rms_px = 0.146;
+    cal_st.stereo_world_3d_rms_mm = 0.120;
+    cal_st.summary = "validated_test_rig";
+
+    // FIPS 180-4 SHA-256 known-answer vector
+    CHECK(ComputeSha256Hex("abc", 3) ==
+              "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+          "SHA-256 known-answer test vector mismatch");
+
+    RigSnapshotRef rig_ref{};
+    CHECK(WriteRigSnapshotFile(tmp_root.string(), rig, c0, c1, cal_st, rig_ref, err),
+          "WriteRigSnapshotFile failed: " + err);
+    CHECK(rig_ref.sha256.size() == 64u && fs::exists(rig_ref.abs_path),
+          "Immutable content-addressed rig snapshot must exist");
+    CHECK(rig_ref.rel_path == "../rigs/rig_" + rig_ref.sha256.substr(0, 16) + ".json",
+          "rig_ref.rel_path must point to ../rigs/rig_<sha256_16>.json");
+
+    // Recalibrating inside the same dataset_dir writes a DISTINCT immutable rig snapshot
+    // and never mutates or overwrites the earlier rig snapshot!
+    StereoRigCalibration rig_v2 = rig;
+    rig_v2.t_10[0] = -0.2355;
+    RigSnapshotRef rig_ref_v2{};
+    CHECK(WriteRigSnapshotFile(tmp_root.string(), rig_v2, c0, c1, cal_st, rig_ref_v2, err),
+          "WriteRigSnapshotFile v2 failed: " + err);
+    CHECK(rig_ref_v2.sha256 != rig_ref.sha256 && rig_ref_v2.abs_path != rig_ref.abs_path &&
+          fs::exists(rig_ref.abs_path) && fs::exists(rig_ref_v2.abs_path),
+          "Recalibration must preserve prior immutable rig snapshot alongside new hash");
+
+    // Corrupted/tampered existing rig snapshot at same filename MUST fail closed on re-verify!
+    {
+        std::ofstream corrupt(rig_ref_v2.abs_path, std::ios::binary | std::ios::trunc);
+        corrupt << "{\"corrupted\":true}\n";
+    }
+    RigSnapshotRef rig_ref_corrupt{};
+    std::string corrupt_err;
+    CHECK(!WriteRigSnapshotFile(tmp_root.string(), rig_v2, c0, c1, cal_st, rig_ref_corrupt, corrupt_err),
+          "Corrupted existing rig snapshot must fail SHA-256 verification fail-closed");
+    CHECK(corrupt_err.find("SHA-256 mismatch") != std::string::npos,
+          "Corrupted rig snapshot error must report SHA-256 mismatch");
+    fs::remove(rig_ref_v2.abs_path, rm_ec);
+
+    BoardShotReport rep = MakeCleanReport(0x1234u, 7u, StrobeMode::kLive, TriggerKind::kDetected);
+    rep.v_beam_mps = 48.25;
+    rep.lut_bin = static_cast<uint8_t>(3);
+    rep.scheduled_pulses = {
+        ScheduledPulse{0, 0.0, 12.0, true},
+        ScheduledPulse{1, 1400.0, 12.0, true},
+        ScheduledPulse{2, 3100.0, 12.0, true},
+    };
+    JoinedShotBundle bundle{};
+    bundle.outcome = JoinOutcome::kJoinedClean;
+    bundle.generation = 2;
+    bundle.event_key = rep.BuildEventKey();
+    bundle.trigger_kind = TriggerKind::kDetected;
+    bundle.strobe_mode = StrobeMode::kLive;
+    bundle.publish_eligible = true;
+    bundle.cam0_frame = f0;
+    bundle.cam1_frame = f1;
+    bundle.report = rep;
+
+    std::vector<BallDetection2D> det0 = {
+        BallDetection2D{760.25, 700.5, 52.3, 0.94f, false, false, 0.42, 2.35},
+        BallDetection2D{920.0, 640.0, 51.8, 0.91f, false, false, 0.38, std::numeric_limits<double>::quiet_NaN()},
+    };
+    std::vector<BallDetection2D> det1 = {
+        BallDetection2D{680.1, 701.0, 52.0, 0.93f, false, false, 0.45, 2.10},
+    };
+    V2ProcessedShot shot{};
+    shot.event_key = bundle.event_key;
+    shot.admissible = true;
+    shot.publish_eligible = true;
+    shot.reconstruction_mode = ReconstructionMode::kStereo;
+    shot.pulse_status = PulseMatchStatus::kMatchedExact;
+    shot.absolute_slot_resolved = true;
+    shot.matched_stereo_points = 3;
+    shot.speed_mps = 47.8;
+    shot.vla_deg = 16.4;
+    shot.hla_deg = -1.2;
+    shot.back_spin_rpm = 6200;
+    shot.side_spin_rpm = -340;
+    shot.total_spin_rpm = 6209.3;
+    shot.validity = {true, true, true, true};
+    shot.reason = "STEREO_SOLVED";
+
+    DatasetArchiveMetadata ameta{};
+    ameta.tag = "7i_prov1";
+    ameta.captured_utc = "2026-12-10T15:00:00.000Z";
+    ameta.shot_analogue_gain = 4;
+    ameta.swap_cameras = false;
+    ameta.rig_file = rig_ref.rel_path;
+    ameta.rig_sha256 = rig_ref.sha256;
+
+    std::string shot_dir_1, shot_dir_2;
+    CHECK(ArchiveJoinedShotBundle(tmp_root.string(), bundle, det0, det1, shot, ameta, shot_dir_1, err),
+          "ArchiveJoinedShotBundle #1 failed: " + err);
+    CHECK(ArchiveJoinedShotBundle(tmp_root.string(), bundle, det0, det1, shot, ameta, shot_dir_2, err),
+          "ArchiveJoinedShotBundle #2 (collision test) failed: " + err);
+    CHECK(shot_dir_1 != shot_dir_2, "Duplicate event_key archive must allocate distinct directory");
+
+    const fs::path sd1(shot_dir_1);
+    CHECK(fs::file_size(sd1 / "cam0.raw12") == kTightY12Bytes, "cam0.raw12 size must be 3,360,000 B");
+    CHECK(fs::file_size(sd1 / "cam1.raw12") == kTightY12Bytes, "cam1.raw12 size must be 3,360,000 B");
+    const std::string pgm_hdr = "P5\n1600 1400\n255\n";
+    CHECK(fs::file_size(sd1 / "cam0_grey8.pgm") == pgm_hdr.size() + 1600u * 1400u,
+          "cam0_grey8.pgm must be lossless P5 header + exact 1600x1400 bytes");
+    CHECK(fs::file_size(sd1 / "cam1_grey8.pgm") == pgm_hdr.size() + 1600u * 1400u,
+          "cam1_grey8.pgm must be lossless P5 header + exact 1600x1400 bytes");
+
+    std::ifstream mfs(sd1 / "meta.json");
+    std::string meta_text((std::istreambuf_iterator<char>(mfs)), std::istreambuf_iterator<char>());
+    CHECK(meta_text.find("\"tag\":\"7i_prov1\"") != std::string::npos, "meta.json missing tag");
+    CHECK(meta_text.find("\"rig_sha256\":\"" + rig_ref.sha256 + "\"") != std::string::npos,
+          "meta.json must bind immutable rig_sha256");
+    CHECK(meta_text.find("\"rig_file\":\"" + rig_ref.rel_path + "\"") != std::string::npos,
+          "meta.json must point to immutable ../rigs/rig_<hash16>.json");
+    CHECK(meta_text.find("\"blur_px\":null") != std::string::npos, "NaN blur_px must serialize as JSON null");
+    CHECK(meta_text.find("\"scheduled_pulses\":[") != std::string::npos, "meta.json missing scheduled_pulses");
+    CHECK(meta_text.find("\"raw12_file\":\"cam0.raw12\"") != std::string::npos, "meta.json missing cam0.raw12 ref");
+    CHECK(meta_text.find("\"bit_depth\":12") != std::string::npos &&
+          meta_text.find("\"is_linear\":true") != std::string::npos &&
+          meta_text.find("\"raw_pixel_format\":\"Y12P\"") != std::string::npos,
+          "meta.json missing sensor-agnostic radiometric descriptors");
+    CHECK(meta_text.find("\"pedestal12\":232") != std::string::npos, "meta.json missing pedestal12");
+    CHECK(meta_text.find("nan") == std::string::npos && meta_text.find("NaN") == std::string::npos,
+          "meta.json must never contain unquoted NaN");
+
+    // Verify AppendJoinAttemptLedger records both clean and non-clean outcomes
+    CHECK(AppendJoinAttemptLedger(tmp_root.string(), bundle, &shot, sd1.filename().string(), ameta, err),
+          "AppendJoinAttemptLedger clean failed: " + err);
+    JoinedShotBundle missed_bundle{};
+    missed_bundle.outcome = JoinOutcome::kCameraTimeoutReported;
+    missed_bundle.generation = 3;
+    missed_bundle.event_key = "s4660:q8:g3";
+    missed_bundle.reason = "CAM1 hardware timeout";
+    CHECK(AppendJoinAttemptLedger(tmp_root.string(), missed_bundle, nullptr, "", ameta, err),
+          "AppendJoinAttemptLedger non-clean failed: " + err);
+    {
+        std::ifstream lfs(tmp_root / "attempts.jsonl");
+        std::string line1, line2;
+        CHECK(std::getline(lfs, line1) && std::getline(lfs, line2), "attempts.jsonl must have 2 lines");
+        CHECK(line1.find("\"outcome\":\"JOINED_CLEAN\"") != std::string::npos &&
+              line1.find("\"admissible\":true") != std::string::npos,
+              "Line 1 must record JOINED_CLEAN");
+        CHECK(line2.find("\"outcome\":\"CAMERA_TIMEOUT_REPORTED\"") != std::string::npos &&
+              line2.find("\"admissible\":null") != std::string::npos &&
+              line2.find("\"shot_dir\":null") != std::string::npos,
+              "Line 2 must record non-clean CAMERA_TIMEOUT_REPORTED in denominator");
+    }
+
+    // 23b-neg. Truncated kRaw12P RawFrame must fail cleanly without buffer over-read
+    JoinedShotBundle trunc_bundle{};
+    trunc_bundle.event_key = "s99:q1:g1";
+    RawFrame trunc_raw{};
+    trunc_raw.valid = true;
+    trunc_raw.format = CapturePixelFormat::kRaw12P;
+    trunc_raw.width = kMira220Width;
+    trunc_raw.height = kMira220Height;
+    trunc_raw.bytes_per_line = 2400u;
+    trunc_raw.data.assign(1024u, 0u);  // Deliberately truncated (< 3,360,000 B)
+    trunc_bundle.cam0_frame = trunc_raw;
+    std::string trunc_dir, trunc_err;
+    CHECK(!ArchiveJoinedShotBundle(tmp_root.string(), trunc_bundle, {}, {}, shot, ameta, trunc_dir, trunc_err),
+          "Truncated kRaw12P frame must fail archival fail-closed");
+    CHECK(trunc_err.find("Truncated") != std::string::npos,
+          "Truncated kRaw12P failure must report clear truncation error");
+
+    // 23c. BoardV4SessionController invokes archive_shot STRICTLY AFTER publish_result,
+    //      including on non-admissible hard-negative shots (0 ball detections)!
+    std::vector<std::string> call_order;
+    bool archived_non_admissible = false;
+    FakeBoardClient fboard;
+    fboard.live_attested = false;
+    BoardV4SessionConfig scfg{};
+    scfg.mode = SessionMode::kDry;
+    scfg.ready_gate.require_ready_ball = false;
+    scfg.joiner_cfg.max_idle_wait_ms = 50;
+    scfg.joiner_cfg.join_deadline_ms = 100;
+    scfg.shot_analogue_gain = 4;
+
+    BoardV4SessionHooks shooks{};
+    shooks.detect_balls = [](CameraRole, const RawFrame&) {
+        return std::vector<BallDetection2D>{};  // Hard-negative empty-mat practice swing (0 balls)
+    };
+    shooks.publish_result = [&](const V2ProcessedShot&, const std::string&) {
+        call_order.push_back("publish");
+        return true;
+    };
+    shooks.archive_shot = [&](const JoinedShotBundle& b,
+                              const std::vector<BallDetection2D>& d0,
+                              const std::vector<BallDetection2D>& d1,
+                              const V2ProcessedShot& s,
+                              const std::string&) {
+        call_order.push_back("archive");
+        archived_non_admissible = (!s.admissible && d0.empty() && d1.empty() &&
+                                   b.cam0_frame.has_value() && b.cam0_frame->raw12_tight.size() == kTightY12Bytes);
+    };
+
+    int non_clean_logged = 0;
+    shooks.archive_non_clean_join = [&](const JoinedShotBundle& b) {
+        if (b.outcome == JoinOutcome::kCameraTimeoutReported) {
+            ++non_clean_logged;
+        }
+    };
+
+    int64_t aclock = 3000;
+    fboard.arm_ack_ns = 2000000000LL;
+    bool inject_cam_timeout_next = false;
+    fboard.on_arm = [&](bool, uint32_t) {
+        if (inject_cam_timeout_next) {
+            auto r = MakeCleanReport(fboard.ticket_session, 31u, StrobeMode::kDry, TriggerKind::kDetected);
+            r.cam_outcome = CamHandshakeOutcome::kTimeout;
+            r.scheduled_pulses = {{0, 0.0, 10.0, false}, {1, 1500.0, 10.0, false}};
+            fboard.reports.push_back(r);
+            return;
+        }
+        v4l2->queues["/dev/video8"].push_back(make_padded_y12(30, 232, 232));
+        v4l2->queues["/dev/video0"].push_back(make_padded_y12(30, 232, 232));
+        auto r = MakeCleanReport(fboard.ticket_session, 30u, StrobeMode::kDry, TriggerKind::kDetected);
+        r.scheduled_pulses = {{0, 0.0, 10.0, false}, {1, 1500.0, 10.0, false}};
+        fboard.reports.push_back(r);
+    };
+    BoardV4SessionController actrl(backend, fboard, rig, scfg, shooks, [&]() { aclock += 5; return aclock; });
+    CHECK(actrl.Start(err), "Archive controller Start failed: " + err);
+    auto astep = actrl.StepOnce();
+    CHECK(astep.shot_processed && call_order.size() == 2 &&
+          call_order[0] == "publish" && call_order[1] == "archive",
+          "archive_shot must run strictly AFTER publish_result");
+    CHECK(archived_non_admissible,
+          "Non-admissible hard-negative kJoinedClean shots must still be archived with retained RAW12");
+
+    // Next attempt hits CAM_TIMEOUT -> archive_non_clean_join MUST be called so denominator stays exact!
+    inject_cam_timeout_next = true;
+    auto astep2 = actrl.StepOnce();
+    CHECK(!astep2.shot_processed && non_clean_logged == 1,
+          "Non-clean join outcome must invoke archive_non_clean_join for denominator ledger");
+    actrl.Stop();
+    backend.Close();
+    fs::remove_all(tmp_root, rm_ec);
+}
+
 }  // namespace
 
 int main() {
@@ -2906,7 +3239,9 @@ int main() {
         std::cout << "[PASS] TestBallRefinerNeighborExclusionAndTurfGuard\n";
         TestNonUniform169PulseScheduleAndMultiPairSpin();
         std::cout << "[PASS] TestNonUniform169PulseScheduleAndMultiPairSpin\n";
-        std::cout << "ALL 22 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 REPLAY SUITES PASSED.\n";
+        TestDatasetArchiveRaw12AndMetaSidecar();
+        std::cout << "[PASS] TestDatasetArchiveRaw12AndMetaSidecar\n";
+        std::cout << "ALL 23 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";
