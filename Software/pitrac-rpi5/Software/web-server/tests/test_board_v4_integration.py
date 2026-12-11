@@ -993,6 +993,159 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         self.assertEqual(cal_mgr._capture_backend, "v4l2-mira220-camd")
         self.assertFalse(cal_mgr._set_trigger_mode(0))
 
+    def test_strobe_lit_raw12_charuco_capture_and_safety_gates(self) -> None:
+        from v2_camera_manager import V2CameraManager
+
+        shots_root = pathlib.Path(self.tmp.name) / "shots_charuco_strobe"
+        charuco_dir = shots_root / "charuco_v4"
+        images_dir = pathlib.Path(self.tmp.name) / "images_charuco_strobe"
+        images_dir.mkdir(parents=True, exist_ok=True)
+        board_cmds: List[str] = []
+        cam_reqs: List[Dict[str, Any]] = []
+        fail_disarm = {"on": False}
+        miss_flash = {"on": False}
+
+        def fake_board_rpc(req: Dict[str, Any]) -> Dict[str, Any]:
+            op = req["op"]
+            if op == "acquire_lease":
+                return {"ok": True, "data": {"lease_id": "cal-lease-1"}}
+            if op == "release_lease":
+                return {"ok": True}
+            if op == "run_supervised_cli":
+                cmd = req["params"]["command"]
+                board_cmds.append(cmd)
+                if cmd == "strobe live on confirm":
+                    return {"ok": True, "data": {"complete": True, "outcome": "done", "status": 0, "output": "strobe LIVE ON\n"}}
+                if cmd.startswith("strobe gate "):
+                    return {"ok": True, "data": {"complete": True, "outcome": "done", "status": 0, "output": f"{cmd} ok\n"}}
+                if cmd.startswith("strobe pulse "):
+                    # Simulate reaching 4.1 A around 30% gate
+                    amps = 4.12 if any(c == "strobe gate 30" for c in board_cmds[-4:]) else 1.2
+                    return {
+                        "ok": True,
+                        "data": {
+                            "complete": True,
+                            "outcome": "done",
+                            "status": 0,
+                            "output": f"pulse ok plateau={amps:.3f} A peak={amps + 0.05:.3f} A\n",
+                        },
+                    }
+                if cmd == "strobe live off":
+                    if fail_disarm["on"]:
+                        return {"ok": False, "error": "TIMEOUT", "message": "disarm ack lost"}
+                    return {"ok": True, "data": {"complete": True, "outcome": "done", "status": 0, "disarmed": True, "output": "strobe live OFF\n"}}
+            return {"ok": True, "data": {}}
+
+        def fake_flash_capture(fire_cb, req: Dict[str, Any]) -> Dict[str, Any]:
+            cam_reqs.append(dict(req))
+            fire_cb()
+            st_dir = pathlib.Path(req["dataset_dir"]) / "_staging" / "20261211T190000Z_charuco"
+            st_dir.mkdir(parents=True, exist_ok=True)
+            # Tight Y12P sample: 2 pixels = 3 bytes -> p0 = (0xA0<<4)|0x5 = 2565, p1 = (0x80<<4)|0x3 = 2051
+            sample_y12p = bytes([0xA0, 0x80, 0x35]) * 128
+            (st_dir / "cam0.raw12").write_bytes(sample_y12p)
+            (st_dir / "cam1.raw12").write_bytes(sample_y12p)
+            p0 = images_dir / "v4_cal_cam0.jpg"
+            p1 = images_dir / "v4_cal_cam1.jpg"
+            p0.write_bytes(b"fake-jpg")
+            p1.write_bytes(b"fake-jpg")
+            if miss_flash["on"]:
+                fe = {
+                    "ok": False,
+                    "cam0_lit": True,
+                    "cam1_lit": False,
+                    "cam0_delta_mean": 45.0,
+                    "cam1_delta_mean": 0.1,
+                    "pair_skew_ms": 12.0,
+                    "max_pair_skew_ms": 102.0,
+                }
+            else:
+                fe = {
+                    "ok": True,
+                    "cam0_lit": True,
+                    "cam1_lit": True,
+                    "cam0_delta_mean": 62.0,
+                    "cam1_delta_mean": 58.0,
+                    "pair_skew_ms": 14.0,
+                    "max_pair_skew_ms": 102.0,
+                }
+            return {
+                "ok": True,
+                "data": {
+                    "staging_dir": str(st_dir),
+                    "flash_evidence": fe,
+                    "cam0": {"path": str(p0), "width": 1600, "height": 1400},
+                    "cam1": {"path": str(p1), "width": 1600, "height": 1400},
+                },
+            }
+
+        board_mgr = V2BoardManager(rpc_fn=fake_board_rpc)
+        cam_mgr = V2CameraManager(
+            charuco_dir=str(charuco_dir),
+            images_dir=str(images_dir),
+            flash_capture_fn=fake_flash_capture,
+            shots_root=str(shots_root),
+        )
+
+        # (1) Must refuse without literal confirm_live_flash=True (zero boardd/camd calls)
+        r_no = cam_mgr.capture_charuco_raw12_pair(
+            use_strobe=True, board_manager=board_mgr, confirm_live_flash=False, target_amps=4.0, pulse_us=70
+        )
+        self.assertFalse(r_no["ok"])
+        self.assertEqual(r_no["error"], "CONFIRMATION_REQUIRED")
+        self.assertEqual(board_cmds, [])
+        self.assertEqual(cam_reqs, [])
+
+        # (2) Missed flash on CAM1 MUST NOT publish into charuco_v4 and MUST disarm
+        miss_flash["on"] = True
+        r_miss = cam_mgr.capture_charuco_raw12_pair(
+            use_strobe=True, board_manager=board_mgr, confirm_live_flash=True, target_amps=4.0, pulse_us=70
+        )
+        self.assertFalse(r_miss["ok"])
+        self.assertEqual(r_miss["error"], "FLASH_EVIDENCE_FAILED")
+        self.assertTrue(r_miss["disarmed"])
+        self.assertEqual(board_cmds[-1], "strobe live off")
+        self.assertEqual(cam_mgr.get_charuco_session_status()["paired_frames"], 0)
+        self.assertEqual(list(charuco_dir.glob("_flash_stage_*")), [])
+        miss_flash["on"] = False
+
+        # (3) Unverified disarm MUST withhold publication into charuco_v4
+        fail_disarm["on"] = True
+        r_unv = cam_mgr.capture_charuco_raw12_pair(
+            use_strobe=True, board_manager=board_mgr, confirm_live_flash=True, target_amps=4.0, pulse_us=70
+        )
+        self.assertFalse(r_unv["ok"])
+        self.assertEqual(r_unv["error"], "DISARM_UNVERIFIED")
+        self.assertFalse(r_unv["disarmed"])
+        self.assertEqual(cam_mgr.get_charuco_session_status()["paired_frames"], 0)
+        fail_disarm["on"] = False
+
+        # (4) Happy path: stereo pair + world pose published atomically, verified DRY, exact max12, clean temp dirs
+        board_cmds.clear()
+        cam_reqs.clear()
+        r_ok = cam_mgr.capture_charuco_raw12_pair(
+            use_strobe=True, board_manager=board_mgr, confirm_live_flash=True, target_amps=4.0, pulse_us=70
+        )
+        self.assertTrue(r_ok["ok"])
+        self.assertTrue(r_ok["disarmed"])
+        self.assertIn("strobe pulse 70", board_cmds)
+        self.assertEqual(board_cmds[-1], "strobe live off")
+        self.assertTrue(cam_reqs[0]["raw12"])
+        self.assertEqual(r_ok["data"]["cam0"]["max12"], 2565)
+        self.assertEqual(r_ok["data"]["cam1"]["max12"], 2565)
+        self.assertTrue((charuco_dir / "cam0" / "frame_0001.raw12").is_file())
+        self.assertTrue((charuco_dir / "cam1" / "frame_0001.raw12").is_file())
+        self.assertEqual(list(charuco_dir.glob("_flash_stage_*")), [])
+
+        r_w = cam_mgr.capture_world_pose_raw12_pair(
+            use_strobe=True, board_manager=board_mgr, confirm_live_flash=True, target_amps=4.0, pulse_us=70
+        )
+        self.assertTrue(r_w["ok"])
+        self.assertTrue(r_w["disarmed"])
+        self.assertTrue((charuco_dir / "world" / "cam0" / "frame_0000.raw12").is_file())
+        self.assertTrue((charuco_dir / "world" / "cam1" / "frame_0000.raw12").is_file())
+        self.assertEqual(list(charuco_dir.glob("_flash_stage_*")), [])
+
     def test_guided_strobe_cal_open_load_guard_and_happy_path(self) -> None:
         # 1) Refuses without explicit confirm_live_cal=True
         calls: List[Dict[str, Any]] = []

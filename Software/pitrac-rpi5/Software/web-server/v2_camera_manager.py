@@ -407,6 +407,24 @@ def _parse_peak_amps(text: str) -> Optional[float]:
     return None
 
 
+def _compute_y12p_max12(raw_path: Path) -> Optional[int]:
+    """Compute exact 12-bit peak pixel value from a tight MIPI Y12P .raw12 file."""
+    try:
+        raw = raw_path.read_bytes()
+        if len(raw) < 3 or (len(raw) % 3) != 0:
+            return None
+        try:
+            import numpy as np
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 3)
+            p0 = (arr[:, 0].astype(np.uint16) << 4) | (arr[:, 2].astype(np.uint16) & 0x0F)
+            p1 = (arr[:, 1].astype(np.uint16) << 4) | ((arr[:, 2].astype(np.uint16) >> 4) & 0x0F)
+            return int(max(int(p0.max()), int(p1.max())))
+        except ImportError:
+            return int(max(max(raw[0::3]), max(raw[1::3]))) << 4
+    except OSError:
+        return None
+
+
 def _count_charuco_corners_in_jpeg(jpeg_path: str) -> Dict[str, Any]:
     """Quick live ChArUco corner count feedback on an 8-bit preview JPEG (DICT_5X5_250, 11x8, 20/15mm)."""
     try:
@@ -1221,6 +1239,59 @@ class V2CameraManager:
             "ready_to_solve_stereo": paired_count >= 9 and has_world_pose,
         }
 
+    def _publish_raw12_staging_atomic(
+        self,
+        *,
+        staging_dir: Path,
+        dest_base: Path,
+        frame_index: int,
+    ) -> Tuple[Path, Path]:
+        """Atomically publish validated cam0/cam1 RAW12 files from staging_dir into dest_base."""
+        fname = f"frame_{frame_index:04d}.raw12"
+        src0 = staging_dir / "cam0" / fname
+        src1 = staging_dir / "cam1" / fname
+        dst0, dst1 = (dest_base / cam / fname for cam in ("cam0", "cam1"))
+        if frame_index == 0:
+            # Rename whole synchronized directory generations. Never expose
+            # CAM0 from one generation with CAM1 from another. Keep the old
+            # generation on publish failure; readers use the capture lock.
+            if sys.platform.startswith("linux") and dest_base.exists():
+                # Linux ext4: exchange the two nonempty directory entries in
+                # one filesystem operation; no mixed or missing pair even on crash.
+                import ctypes
+                libc = ctypes.CDLL(None, use_errno=True)
+                exchange = getattr(libc, "renameat2", None)
+                if exchange is None or exchange(-100, os.fsencode(staging_dir), -100, os.fsencode(dest_base), 2):
+                    raise OSError(ctypes.get_errno(), "Atomic world pose exchange unavailable")
+            else:
+                # Portable offline-host fallback. Restore the old generation
+                # if the second rename fails; leave it intact on initial failure.
+                prior = self.charuco_dir / ".world_previous"
+                if prior.exists():
+                    if dest_base.exists():
+                        shutil.rmtree(prior)
+                    else:
+                        os.replace(prior, dest_base)
+                if dest_base.exists():
+                    os.replace(dest_base, prior)
+                try:
+                    os.replace(staging_dir, dest_base)
+                except OSError:
+                    if prior.exists():
+                        os.replace(prior, dest_base)
+                    raise
+                shutil.rmtree(prior, ignore_errors=True)
+        else:
+            for path in (dst0, dst1):
+                path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(src0, dst0)
+            try:
+                os.replace(src1, dst1)
+            except OSError:
+                dst0.unlink(missing_ok=True)
+                raise
+        return dst0, dst1
+
     def _capture_raw12_pair_atomic(
         self,
         *,
@@ -1232,6 +1303,8 @@ class V2CameraManager:
         self.charuco_dir.mkdir(parents=True, exist_ok=True)
         staging_dir = self.charuco_dir / f".staging_{uuid.uuid4().hex}"
         staging_dir.mkdir(mode=0o770)
+        if os.name == "posix":
+            staging_dir.chmod(0o770)
         # camd is a separate UID with supplementary group pitrac-web. Both
         # role dirs must remain web-owned so publication and cleanup work.
         for role in ("cam0", "cam1"):
@@ -1264,46 +1337,9 @@ class V2CameraManager:
                     "message": "RAW12 capture did not produce both non-empty CAM0 and CAM1 frames; existing files preserved.",
                 }
 
-            dst0, dst1 = (dest_base / cam / fname for cam in ("cam0", "cam1"))
-            if frame_index == 0:
-                # Rename whole synchronized directory generations. Never expose
-                # CAM0 from one generation with CAM1 from another. Keep the old
-                # generation on publish failure; readers use the capture lock.
-                if sys.platform.startswith("linux") and dest_base.exists():
-                    # Linux ext4: exchange the two nonempty directory entries in
-                    # one filesystem operation; no mixed or missing pair even on crash.
-                    import ctypes
-                    libc = ctypes.CDLL(None, use_errno=True)
-                    exchange = getattr(libc, "renameat2", None)
-                    if exchange is None or exchange(-100, os.fsencode(staging_dir), -100, os.fsencode(dest_base), 2):
-                        raise OSError(ctypes.get_errno(), "Atomic world pose exchange unavailable")
-                else:
-                    # Portable offline-host fallback. Restore the old generation
-                    # if the second rename fails; leave it intact on initial failure.
-                    prior = self.charuco_dir / ".world_previous"
-                    if prior.exists():
-                        if dest_base.exists():
-                            shutil.rmtree(prior)
-                        else:
-                            os.replace(prior, dest_base)
-                    if dest_base.exists():
-                        os.replace(dest_base, prior)
-                    try:
-                        os.replace(staging_dir, dest_base)
-                    except OSError:
-                        if prior.exists():
-                            os.replace(prior, dest_base)
-                        raise
-                    shutil.rmtree(prior, ignore_errors=True)
-            else:
-                for path in (dst0, dst1):
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(src0, dst0)
-                try:
-                    os.replace(src1, dst1)
-                except OSError:
-                    dst0.unlink(missing_ok=True)
-                    raise
+            dst0, dst1 = self._publish_raw12_staging_atomic(
+                staging_dir=staging_dir, dest_base=dest_base, frame_index=frame_index
+            )
 
             ts = int(time.time() * 1000)
             data = dict(resp.get("data", {}))
@@ -1323,18 +1359,492 @@ class V2CameraManager:
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
 
-    def capture_charuco_raw12_pair(self, *, exposure_us: int = 25000) -> Dict[str, Any]:
+    def _capture_raw12_flash_pair_atomic(
+        self,
+        board_manager: Any,
+        *,
+        dest_base: Path,
+        frame_index: int,
+        confirm_live_flash: bool = False,
+        target_amps: float = 4.0,
+        pulse_us: int = 70,
+        exposure_us: int = 120000,
+        digital_gain: int = 2,
+        step_pause_sec: float = 0.10,
+    ) -> Dict[str, Any]:
+        """Guarded single-flash RAW12 ChArUco capture with mandatory verified strobe disarm.
+
+        Enforces the exact same hardware safety caps as `capture_guarded_flash_snapshot`
+        (strict literal `confirm_live_flash is True`, target_amps <= 6.0 A, pulse_us <= 80 us,
+        3%-stepped staircase with >= 30% open-load stop, verified `strobe live off` in finally)
+        and only publishes into `charuco_v4/` after verifying pulse completion, dual-camera
+        flash evidence, and verified disarm.
+        """
+        if board_manager is None:
+            return {
+                "ok": False,
+                "error": "BOARD_UNAVAILABLE",
+                "message": "Board manager unavailable for strobe-lit ChArUco capture.",
+                "disarmed": False,
+            }
+        if confirm_live_flash is not True:
+            return {
+                "ok": False,
+                "error": "CONFIRMATION_REQUIRED",
+                "message": "Explicit literal confirm_live_flash=true required (verify garage clear, eyes clear, heatsink verified).",
+                "disarmed": False,
+            }
+        try:
+            target_a = float(target_amps)
+        except (TypeError, ValueError):
+            target_a = float("nan")
+        if isinstance(target_amps, bool) or not math.isfinite(target_a):
+            return {"ok": False, "error": "INVALID_TARGET_AMPS", "disarmed": False}
+        target_a = max(0.5, min(6.0, target_a))
+        p_us = max(10, min(80, int(pulse_us)))
+        exp_us = max(40000, min(200000, int(exposure_us)))
+        dgain = max(1, min(16, int(digital_gain)))
+
+        if self._flash_capture_fn is None:
+            if not hasattr(socket, "AF_UNIX") or not Path(self.socket_path).exists():
+                return {
+                    "ok": False,
+                    "error": "CAMD_UNAVAILABLE",
+                    "message": f"pitrac-camd socket missing at {self.socket_path}",
+                    "disarmed": False,
+                }
+
+        self.charuco_dir.mkdir(parents=True, exist_ok=True)
+        flash_stage_root = self.charuco_dir / f"_flash_stage_{uuid.uuid4().hex}"
+        publish_staging_dir = self.charuco_dir / f".staging_{uuid.uuid4().hex}"
+        flash_stage_root.mkdir(mode=0o770)
+        publish_staging_dir.mkdir(mode=0o770)
+        if os.name == "posix":
+            flash_stage_root.chmod(0o770)
+            publish_staging_dir.chmod(0o770)
+        for role in ("cam0", "cam1"):
+            child = publish_staging_dir / role
+            child.mkdir()
+            if os.name == "posix":
+                child.chmod(0o770)
+
+        board_sock = board_manager._open_session_socket()
+        lease_id: Optional[str] = None
+        attempted_live_arm = False
+        staircase: List[Dict[str, Any]] = []
+        result: Optional[Dict[str, Any]] = None
+        staged_path: Optional[Path] = None
+        flash_evidence: Dict[str, Any] = {}
+        cam_resp: Dict[str, Any] = {}
+        flash_meta: Dict[str, Any] = {}
+        pulse_clean = False
+        disarmed_verified = False
+        disarm_detail = ""
+
+        try:
+            lease_resp = board_manager._call_on_socket(board_sock, "acquire_lease", {"kind": "SUPERVISED_CAL"})
+            if not lease_resp.get("ok"):
+                result = dict(lease_resp)
+                result.setdefault("disarmed", True)
+            else:
+                lease_id = lease_resp["data"]["lease_id"]
+                attempted_live_arm = True
+                r_arm = board_manager._call_on_socket(
+                    board_sock,
+                    "run_supervised_cli",
+                    {"command": "strobe live on confirm", "intent": "web_charuco_flash_arm"},
+                )
+                arm_data = r_arm.get("data") if isinstance(r_arm, dict) else {}
+                arm_out = str((arm_data or {}).get("output", ""))
+                if (
+                    not r_arm.get("ok")
+                    or (arm_data or {}).get("status", 1) != 0
+                    or (arm_data or {}).get("outcome", "done") != "done"
+                    or "REFUSED" in arm_out
+                    or "ERR:" in arm_out
+                ):
+                    result = {"ok": False, "error": "ARM_FAILED", "message": arm_out.strip() or str(r_arm)}
+                else:
+                    reached_gate: Optional[int] = None
+                    last_amps = 0.0
+                    prev_pct = -1
+                    aborted = False
+                    for pct in range(0, 45, 3):
+                        params: Dict[str, Any] = {"command": f"strobe gate {pct}", "intent": "web_charuco_staircase"}
+                        if prev_pct >= 30:
+                            params["gate_percent"] = float(prev_pct)
+                            params["measured_peak_amps"] = last_amps
+                        r_g = board_manager._call_on_socket(board_sock, "run_supervised_cli", params)
+                        g_data = r_g.get("data") if isinstance(r_g, dict) else {}
+                        out_g = str((g_data or {}).get("output", str(r_g)))
+                        if (
+                            not r_g.get("ok")
+                            or (g_data or {}).get("status", 1) != 0
+                            or (g_data or {}).get("outcome", "done") != "done"
+                            or "REFUSED" in out_g
+                            or "ERR:" in out_g
+                        ):
+                            result = {"ok": False, "error": "STAIRCASE_STOPPED", "message": out_g.strip(), "staircase": staircase}
+                            aborted = True
+                            break
+                        if step_pause_sec > 0:
+                            time.sleep(min(step_pause_sec, 0.25))
+                        r_p = board_manager._call_on_socket(
+                            board_sock,
+                            "run_supervised_cli",
+                            {"command": "strobe pulse 20", "intent": "web_charuco_staircase_pulse"},
+                        )
+                        p_data = r_p.get("data") if isinstance(r_p, dict) else {}
+                        out_p = str((p_data or {}).get("output", str(r_p)))
+                        amps = _parse_plateau_amps(out_p)
+                        peak = _parse_peak_amps(out_p)
+                        staircase.append({"gate_percent": pct, "amps": amps, "peak_amps": peak})
+                        prev_pct = pct
+                        if (
+                            not r_p.get("ok")
+                            or (p_data or {}).get("status", 1) != 0
+                            or (p_data or {}).get("outcome", "done") != "done"
+                            or any(b in out_p for b in _PULSE_GUARD_MARKERS)
+                        ):
+                            result = {"ok": False, "error": "FIRMWARE_GUARD", "message": out_p.strip(), "staircase": staircase}
+                            aborted = True
+                            break
+                        if amps is not None:
+                            last_amps = amps
+                        if pct >= 30 and (amps is None or amps < 0.1):
+                            result = {
+                                "ok": False,
+                                "error": "OPEN_LOAD_STOP",
+                                "message": f"STOPPED at {pct}% gate: ADC0 plateau < 0.1 A (open/unconnected LED bank?).",
+                                "staircase": staircase,
+                            }
+                            aborted = True
+                            break
+                        if amps is not None and amps > 6.0:
+                            result = {
+                                "ok": False,
+                                "error": "FLASH_CURRENT_CAP",
+                                "message": "Measured plateau exceeds 6.0 A guarded flash cap; not issuing ChArUco pulse.",
+                                "staircase": staircase,
+                            }
+                            aborted = True
+                            break
+                        if amps is not None and amps >= target_a:
+                            reached_gate = pct
+                            break
+
+                    if not aborted and reached_gate is None:
+                        result = {
+                            "ok": False,
+                            "error": "TARGET_NOT_REACHED",
+                            "message": f"Did not reach {target_a:.1f} A within safe 42% gate ceiling.",
+                            "staircase": staircase,
+                        }
+                        aborted = True
+
+                    if not aborted:
+                        req = {
+                            "op": "flash_capture",
+                            "exposure_us": exp_us,
+                            "nframes": 8,
+                            "yolo": False,
+                            "raw12": True,
+                            "digital_gain": dgain,
+                            "out_prefix": str(self.images_dir / "v4_cal"),
+                            "dataset_dir": str(flash_stage_root),
+                            "dataset_tag": "charuco",
+                            "swap_cameras": self._swap_cameras(),
+                        }
+                        r_flash_holder: Dict[str, Any] = {}
+
+                        def _fire_board_pulse() -> Dict[str, Any]:
+                            r_fl = board_manager._call_on_socket(
+                                board_sock,
+                                "run_supervised_cli",
+                                {"command": f"strobe pulse {p_us}", "intent": "web_charuco_flash_pulse"},
+                            )
+                            r_flash_holder["resp"] = r_fl
+                            return r_fl
+
+                        if self._flash_capture_fn is not None:
+                            cam_resp = self._flash_capture_fn(_fire_board_pulse, req)
+                        else:
+                            cam_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                            cam_sock.settimeout(self.timeout_sec)
+                            try:
+                                cam_sock.connect(self.socket_path)
+                                cam_sock.sendall((json.dumps(req) + "\n").encode("utf-8"))
+                                fp = cam_sock.makefile("r", encoding="utf-8")
+                                ready_line = fp.readline()
+                                if not ready_line:
+                                    cam_resp = {"ok": False, "error": "CAMD_EOF", "message": "pitrac-camd closed before cameras_ready"}
+                                else:
+                                    ready_obj = json.loads(ready_line)
+                                    if ready_obj.get("event") != "cameras_ready":
+                                        cam_resp = ready_obj
+                                    else:
+                                        time.sleep(0.18)
+                                        _fire_board_pulse()
+                                        final_line = fp.readline()
+                                        if not final_line:
+                                            cam_resp = {"ok": False, "error": "CAMD_EOF", "message": "pitrac-camd closed before final result"}
+                                        else:
+                                            cam_resp = json.loads(final_line)
+                            finally:
+                                cam_sock.close()
+
+                        r_flash = r_flash_holder.get("resp")
+                        if not isinstance(r_flash, dict):
+                            result = {
+                                "ok": False,
+                                "error": "FLASH_PULSE_FAILED",
+                                "message": "Board strobe pulse was not executed during ChArUco flash capture.",
+                                "staircase": staircase,
+                            }
+                        else:
+                            cam_data = cam_resp.get("data") if isinstance(cam_resp.get("data"), dict) else {}
+                            if cam_data.get("staging_dir"):
+                                staged_path = Path(str(cam_data["staging_dir"]))
+                            if isinstance(cam_data.get("flash_evidence"), dict):
+                                flash_evidence = dict(cam_data["flash_evidence"])
+
+                            flash_data = r_flash.get("data") if isinstance(r_flash.get("data"), dict) else {}
+                            flash_output = str(flash_data.get("output", ""))
+                            measured_plateau = _parse_plateau_amps(flash_output)
+                            measured_peak = _parse_peak_amps(flash_output)
+                            flash_meta = {
+                                "gate_percent": reached_gate,
+                                "pulse_us": p_us,
+                                "measured_amps": measured_plateau,
+                                "peak_amps": measured_peak,
+                                "raw_readback": flash_output.strip(),
+                            }
+                            pulse_clean = (
+                                r_flash.get("ok") is True
+                                and flash_data.get("complete") is True
+                                and flash_data.get("outcome") == "done"
+                                and flash_data.get("status") == 0
+                                and not any(b in flash_output for b in _PULSE_GUARD_MARKERS)
+                                and measured_plateau is not None
+                                and 0.0 < measured_plateau <= 6.0
+                            )
+                            if not pulse_clean:
+                                result = {
+                                    "ok": False,
+                                    "error": "FLASH_PULSE_FAILED",
+                                    "message": (
+                                        "Board strobe pulse did not complete cleanly: "
+                                        f"{flash_output.strip() or r_flash.get('message') or r_flash}"
+                                    ),
+                                    "flash": flash_meta,
+                                    "staircase": staircase,
+                                }
+                            elif not cam_resp.get("ok"):
+                                result = dict(cam_resp)
+                            else:
+                                # Dual-camera flash illumination check: accept camd's strict `ok`,
+                                # or genuine frame-wide 12-bit mean jump on BOTH cameras with overlapping
+                                # exposures (handles a single static saturated background window pixel).
+                                skew = flash_evidence.get("pair_skew_ms")
+                                max_skew = flash_evidence.get("max_pair_skew_ms")
+                                dm0 = flash_evidence.get("cam0_delta_mean")
+                                dm1 = flash_evidence.get("cam1_delta_mean")
+                                overlap_ok = (
+                                    isinstance(skew, (int, float))
+                                    and isinstance(max_skew, (int, float))
+                                    and math.isfinite(float(skew))
+                                    and math.isfinite(float(max_skew))
+                                    and float(skew) < float(max_skew)
+                                )
+                                mean_jump_ok = (
+                                    isinstance(dm0, (int, float))
+                                    and isinstance(dm1, (int, float))
+                                    and float(dm0) >= 3.0
+                                    and float(dm1) >= 3.0
+                                )
+                                if not (flash_evidence.get("ok") is True or (overlap_ok and mean_jump_ok)):
+                                    result = {
+                                        "ok": False,
+                                        "error": "FLASH_EVIDENCE_FAILED",
+                                        "message": (
+                                            "Both cameras did not clearly see the strobe flash "
+                                            f"(dmean0={dm0}, dmean1={dm1}, skew={skew}ms); frame not saved — retry."
+                                        ),
+                                        "flash": flash_meta,
+                                        "flash_evidence": flash_evidence,
+                                    }
+        except Exception as exc:
+            result = {
+                "ok": False,
+                "error": type(exc).__name__,
+                "message": str(exc),
+                "staircase": staircase,
+            }
+        finally:
+            can_call = board_sock is not None or getattr(board_manager, "_rpc_fn", None) is not None
+            if attempted_live_arm and can_call:
+                try:
+                    r_off = board_manager._call_on_socket(
+                        board_sock,
+                        "run_supervised_cli",
+                        {"command": "strobe live off", "intent": "mandatory_charuco_disarm"},
+                    )
+                    disarmed_verified = is_verified_disarm_response(r_off)
+                    if not disarmed_verified:
+                        disarm_detail = str((r_off.get("data") or {}).get("output") or r_off.get("message") or r_off)
+                except Exception as exc:
+                    disarmed_verified = False
+                    disarm_detail = str(exc)
+            if lease_id is not None and can_call:
+                try:
+                    board_manager._call_on_socket(board_sock, "release_lease", {"lease_id": lease_id})
+                except Exception:
+                    pass
+            if board_sock is not None:
+                board_sock.close()
+
+        # Publish into charuco_v4 ONLY AFTER clean pulse, dual-camera flash evidence, AND verified disarm!
+        try:
+            if result is None:
+                if not disarmed_verified:
+                    result = {
+                        "ok": False,
+                        "error": "DISARM_UNVERIFIED",
+                        "message": (
+                            "Strobe disarm could not be affirmatively verified; ChArUco pair withheld "
+                            f"(run Reconcile immediately). Detail: {disarm_detail}"
+                        ),
+                        "disarmed": False,
+                        "flash": flash_meta,
+                    }
+                elif staged_path is None:
+                    result = {
+                        "ok": False,
+                        "error": "INCOMPLETE_RAW12_PAIR",
+                        "message": "pitrac-camd did not return a RAW12 staging directory for flash capture.",
+                        "disarmed": True,
+                        "flash": flash_meta,
+                    }
+                else:
+                    raw0_src = staged_path / "cam0.raw12"
+                    raw1_src = staged_path / "cam1.raw12"
+                    if not (raw0_src.is_file() and raw0_src.stat().st_size > 0 and raw1_src.is_file() and raw1_src.stat().st_size > 0):
+                        result = {
+                            "ok": False,
+                            "error": "INCOMPLETE_RAW12_PAIR",
+                            "message": "Flash RAW12 capture did not produce both non-empty cam0.raw12 and cam1.raw12 files.",
+                            "disarmed": True,
+                            "flash": flash_meta,
+                        }
+                    else:
+                        fname = f"frame_{frame_index:04d}.raw12"
+                        max12_0 = _compute_y12p_max12(raw0_src)
+                        max12_1 = _compute_y12p_max12(raw1_src)
+                        size0 = raw0_src.stat().st_size
+                        size1 = raw1_src.stat().st_size
+                        os.replace(raw0_src, publish_staging_dir / "cam0" / fname)
+                        os.replace(raw1_src, publish_staging_dir / "cam1" / fname)
+                        dst0, dst1 = self._publish_raw12_staging_atomic(
+                            staging_dir=publish_staging_dir, dest_base=dest_base, frame_index=frame_index
+                        )
+                        ts = int(time.time() * 1000)
+                        cam_data = cam_resp.get("data") if isinstance(cam_resp.get("data"), dict) else {}
+                        out_data: Dict[str, Any] = {
+                            "exposure_us": exp_us,
+                            "frame_index": frame_index,
+                            "strobe_lit": True,
+                            "disarmed": True,
+                            "flash": flash_meta,
+                            "flash_evidence": flash_evidence,
+                        }
+                        for role, final_path, fsize, m12 in (
+                            ("cam0", dst0, size0, max12_0),
+                            ("cam1", dst1, size1, max12_1),
+                        ):
+                            c_in = cam_data.get(role) if isinstance(cam_data.get(role), dict) else {}
+                            c_out = dict(c_in)
+                            w = int(c_out.get("width") or 1600)
+                            c_out["raw12_path"] = str(final_path)
+                            c_out["bytes_used"] = int(fsize)
+                            c_out["bytes_per_line"] = (w * 3) // 2
+                            if m12 is not None:
+                                c_out["max12"] = m12
+                            pp = c_out.get("path") or c_out.get("preview_path")
+                            if pp:
+                                c_out["preview_path"] = str(pp)
+                                c_out["image_url"] = f"/images/{Path(str(pp)).name}?t={ts}"
+                                c_out["charuco"] = _count_charuco_corners_in_jpeg(str(pp))
+                            out_data[role] = c_out
+                        out_data["session"] = self.get_charuco_session_status()
+                        result = {"ok": True, "disarmed": True, "data": out_data}
+            else:
+                result["disarmed"] = bool(disarmed_verified) if attempted_live_arm else True
+                if attempted_live_arm and not disarmed_verified:
+                    result["disarm_error"] = disarm_detail or "strobe live off was not affirmatively verified"
+        except OSError as exc:
+            result = {
+                "ok": False,
+                "error": "PAIR_PUBLISH_FAILED",
+                "message": str(exc),
+                "disarmed": bool(disarmed_verified) if attempted_live_arm else True,
+            }
+        finally:
+            shutil.rmtree(flash_stage_root, ignore_errors=True)
+            shutil.rmtree(publish_staging_dir, ignore_errors=True)
+
+        assert result is not None
+        return result
+
+    def capture_charuco_raw12_pair(
+        self,
+        *,
+        exposure_us: int = 25000,
+        use_strobe: bool = False,
+        board_manager: Any = None,
+        confirm_live_flash: bool = False,
+        target_amps: float = 4.0,
+        pulse_us: int = 70,
+    ) -> Dict[str, Any]:
         with self._capture_lock:
             next_idx = self._next_raw12_frame_index_locked()
+            if use_strobe:
+                return self._capture_raw12_flash_pair_atomic(
+                    board_manager,
+                    dest_base=self.charuco_dir,
+                    frame_index=next_idx,
+                    confirm_live_flash=confirm_live_flash,
+                    target_amps=target_amps,
+                    pulse_us=pulse_us,
+                    exposure_us=exposure_us,
+                )
             return self._capture_raw12_pair_atomic(
                 dest_base=self.charuco_dir,
                 frame_index=next_idx,
                 exposure_us=exposure_us,
             )
 
-    def capture_world_pose_raw12_pair(self, *, exposure_us: int = 25000) -> Dict[str, Any]:
+    def capture_world_pose_raw12_pair(
+        self,
+        *,
+        exposure_us: int = 25000,
+        use_strobe: bool = False,
+        board_manager: Any = None,
+        confirm_live_flash: bool = False,
+        target_amps: float = 4.0,
+        pulse_us: int = 70,
+    ) -> Dict[str, Any]:
         """Atomically capture and replace one synchronized RAW12 ChArUco pair for world-axis registration (M6)."""
         with self._capture_lock:
+            if use_strobe:
+                return self._capture_raw12_flash_pair_atomic(
+                    board_manager,
+                    dest_base=self.charuco_dir / "world",
+                    frame_index=0,
+                    confirm_live_flash=confirm_live_flash,
+                    target_amps=target_amps,
+                    pulse_us=pulse_us,
+                    exposure_us=exposure_us,
+                )
             return self._capture_raw12_pair_atomic(
                 dest_base=self.charuco_dir / "world",
                 frame_index=0,

@@ -551,19 +551,74 @@ async function refreshRaw12Status() {
   out.textContent = lines.join("\n");
 }
 
+function onRaw12StrobeToggle() {
+  const on = Boolean(document.getElementById("raw12-use-strobe")?.checked);
+  const amps = document.getElementById("raw12-flash-amps");
+  const us = document.getElementById("raw12-flash-us");
+  const row = document.getElementById("raw12-strobe-confirm-row");
+  if (amps) amps.disabled = !on;
+  if (us) us.disabled = !on;
+  if (row) row.classList.toggle("hidden", !on);
+}
+
+async function _waitRaw12Delay(outEl) {
+  const delaySec = Math.max(0, Math.min(10, Number(document.getElementById("raw12-delay-sec")?.value || 0)));
+  for (let rem = delaySec; rem > 0; rem--) {
+    if (outEl) outEl.textContent = `Hold ChArUco board steady… capturing in ${rem} s`;
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+}
+
+function _buildRaw12CapturePayload(outEl) {
+  const use_strobe = Boolean(document.getElementById("raw12-use-strobe")?.checked);
+  if (!use_strobe) {
+    const exposure_us = Number(document.getElementById("v4-exp-slider").value);
+    return { ok: true, use_strobe: false, payload: { exposure_us, use_strobe: false } };
+  }
+  const confirm_live_flash = Boolean(document.getElementById("raw12-strobe-confirm")?.checked);
+  if (!confirm_live_flash) {
+    if (outEl) outEl.textContent = "Check the live 850 nm flash safety confirmation box inside the ChArUco card first.";
+    return { ok: false, use_strobe: true, payload: null };
+  }
+  const target_amps = Number(document.getElementById("raw12-flash-amps")?.value || 4.0);
+  const pulse_us = Number(document.getElementById("raw12-flash-us")?.value || 70);
+  return {
+    ok: true,
+    use_strobe: true,
+    payload: {
+      use_strobe: true,
+      confirm_live_flash: true,
+      target_amps,
+      pulse_us,
+      exposure_us: 120000,
+    },
+  };
+}
+
 async function captureRaw12Pair() {
   const btn = document.getElementById("raw12-cap-btn");
+  const wbtn = document.getElementById("raw12-world-btn");
   const out = document.getElementById("raw12-output");
+  const spec = _buildRaw12CapturePayload(out);
+  if (!spec.ok) return;
   btn.disabled = true;
+  if (wbtn) wbtn.disabled = true;
   try {
-    const exposure_us = Number(document.getElementById("v4-exp-slider").value);
+    await _waitRaw12Delay(out);
+    if (spec.use_strobe) {
+      out.textContent = `Firing guarded ${spec.payload.target_amps.toFixed(1)} A / ${spec.payload.pulse_us} µs RAW12 ChArUco flash (auto-disarm to DRY)…`;
+    }
     const { data } = await fetchJson("/api/v2/calibration/raw12/capture", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ exposure_us }),
+      body: JSON.stringify(spec.payload),
     });
     if (!data || !data.ok) {
-      out.textContent = "RAW12 capture failed: " + ((data && data.message) || JSON.stringify(data));
+      const disarmNote = spec.use_strobe
+        ? (data && data.disarmed === true ? " [verified DRY]" : " [DISARM UNVERIFIED — run Reconcile!]")
+        : "";
+      out.textContent = `RAW12 capture failed${disarmNote}: ` + ((data && data.message) || JSON.stringify(data));
+      if (spec.use_strobe) refreshBoardStatus();
       return;
     }
     const c0 = data.data.cam0;
@@ -571,12 +626,19 @@ async function captureRaw12Pair() {
     if (c0.image_url) document.getElementById("cam0-img").src = c0.image_url;
     if (c1.image_url) document.getElementById("cam1-img").src = c1.image_url;
     await refreshRaw12Status();
+    if (spec.use_strobe) refreshBoardStatus();
+    const fl = data.data.flash;
+    const flLine = fl
+      ? `  Strobe (verified DRY): gate ${fl.gate_percent}% · ${fl.measured_amps ?? "?"} A · ${fl.pulse_us} µs\n`
+      : "";
     out.textContent +=
       `\n\nCaptured pair #${data.data.frame_index}:\n` +
-      `  CAM0: ${c0.bytes_used} B (stride ${c0.bytes_per_line}), 12-bit max ${c0.max12}, ChArUco corners=${c0.charuco ? c0.charuco.corners : 0}\n` +
-      `  CAM1: ${c1.bytes_used} B (stride ${c1.bytes_per_line}), 12-bit max ${c1.max12}, ChArUco corners=${c1.charuco ? c1.charuco.corners : 0}`;
+      flLine +
+      `  CAM0: ${c0.bytes_used} B (stride ${c0.bytes_per_line}), 12-bit max ${c0.max12 ?? "?"}, ChArUco corners=${c0.charuco ? c0.charuco.corners : 0}\n` +
+      `  CAM1: ${c1.bytes_used} B (stride ${c1.bytes_per_line}), 12-bit max ${c1.max12 ?? "?"}, ChArUco corners=${c1.charuco ? c1.charuco.corners : 0}`;
   } finally {
     btn.disabled = false;
+    if (wbtn) wbtn.disabled = false;
   }
 }
 
@@ -602,17 +664,28 @@ async function solveRaw12Calibration() {
 
 async function captureRaw12WorldPose() {
   const btn = document.getElementById("raw12-world-btn");
+  const cbtn = document.getElementById("raw12-cap-btn");
   const out = document.getElementById("raw12-output");
+  const spec = _buildRaw12CapturePayload(out);
+  if (!spec.ok) return;
   if (btn) btn.disabled = true;
+  if (cbtn) cbtn.disabled = true;
   try {
-    const exposure_us = Number(document.getElementById("v4-exp-slider").value);
+    await _waitRaw12Delay(out);
+    if (spec.use_strobe) {
+      out.textContent = `Firing guarded ${spec.payload.target_amps.toFixed(1)} A / ${spec.payload.pulse_us} µs World-Pose flash (auto-disarm to DRY)…`;
+    }
     const { data } = await fetchJson("/api/v2/calibration/raw12/capture-world", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ exposure_us }),
+      body: JSON.stringify(spec.payload),
     });
     if (!data || !data.ok) {
-      out.textContent = "World-pose capture failed: " + ((data && data.message) || JSON.stringify(data));
+      const disarmNote = spec.use_strobe
+        ? (data && data.disarmed === true ? " [verified DRY]" : " [DISARM UNVERIFIED — run Reconcile!]")
+        : "";
+      out.textContent = `World-pose capture failed${disarmNote}: ` + ((data && data.message) || JSON.stringify(data));
+      if (spec.use_strobe) refreshBoardStatus();
       return;
     }
     const c0 = data.data.cam0;
@@ -620,12 +693,19 @@ async function captureRaw12WorldPose() {
     if (c0 && c0.image_url) document.getElementById("cam0-img").src = c0.image_url;
     if (c1 && c1.image_url) document.getElementById("cam1-img").src = c1.image_url;
     await refreshRaw12Status();
+    if (spec.use_strobe) refreshBoardStatus();
+    const fl = data.data.flash;
+    const flLine = fl
+      ? `  Strobe (verified DRY): gate ${fl.gate_percent}% · ${fl.measured_amps ?? "?"} A · ${fl.pulse_us} µs\n`
+      : "";
     out.textContent +=
       `\n\nCaptured World-Line Reference Pose:\n` +
+      flLine +
       `  CAM0: ChArUco corners=${c0?.charuco?.corners ?? 0} (12-bit max ${c0?.max12 ?? "?"})\n` +
       `  CAM1: ChArUco corners=${c1?.charuco?.corners ?? 0} (12-bit max ${c1?.max12 ?? "?"})`;
   } finally {
     if (btn) btn.disabled = false;
+    if (cbtn) cbtn.disabled = false;
   }
 }
 

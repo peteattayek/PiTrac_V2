@@ -277,6 +277,41 @@
           </label>
         </div>
 
+        <!-- Strobe-lit RAW12 ChArUco capture controls (for dark/overcast garage calibration) -->
+        <div class="bg-base-100 rounded-box p-2.5 border border-base-300 space-y-2 text-xs">
+          <div class="flex flex-wrap items-center gap-3">
+            <label class="label cursor-pointer gap-1.5 py-0">
+              <input type="checkbox" id="raw12-use-strobe" class="checkbox checkbox-xs checkbox-warning" onchange="onRaw12StrobeToggle()" />
+              <span class="label-text text-xs font-semibold">Use 850 nm Strobe</span>
+            </label>
+            <label class="flex items-center gap-1">
+              Target A:
+              <input type="number" id="raw12-flash-amps" value="4.0" min="1.0" max="6.0" step="0.5"
+                     class="input input-xs input-bordered w-16 font-mono" disabled />
+            </label>
+            <label class="flex items-center gap-1">
+              Pulse µs:
+              <input type="number" id="raw12-flash-us" value="70" min="15" max="80" step="5"
+                     class="input input-xs input-bordered w-16 font-mono" disabled />
+            </label>
+            <label class="flex items-center gap-1" title="Optional countdown before capturing so you can hold the ChArUco board steady">
+              Delay:
+              <select id="raw12-delay-sec" class="select select-xs select-bordered font-mono">
+                <option value="0" selected>0 s</option>
+                <option value="2">2 s</option>
+                <option value="3">3 s</option>
+                <option value="5">5 s</option>
+              </select>
+            </label>
+          </div>
+          <label class="label cursor-pointer justify-start gap-2 py-0 hidden" id="raw12-strobe-confirm-row">
+            <input type="checkbox" id="raw12-strobe-confirm" class="checkbox checkbox-xs checkbox-warning" />
+            <span class="label-text text-xs">
+              Live 850 nm flash safety check: garage clear, eyes clear, heatsink verified (auto-disarms to DRY after every pair)
+            </span>
+          </label>
+        </div>
+
         <div class="flex flex-wrap gap-2">
           <button type="button" class="btn btn-sm btn-primary gap-1" id="raw12-cap-btn" onclick="captureRaw12Pair()">
             <i data-lucide="camera" class="w-4 h-4"></i> 1. Capture Pair

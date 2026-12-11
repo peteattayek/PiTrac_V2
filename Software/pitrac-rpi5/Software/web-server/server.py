@@ -1206,9 +1206,18 @@ class PiTracServer:
             if self.v2_camera_manager is None:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
             body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            use_strobe = bool(body.get("use_strobe", False))
+            default_exp = 120000 if use_strobe else 25000
             return await asyncio.to_thread(
                 self.v2_camera_manager.capture_charuco_raw12_pair,
-                exposure_us=int(body.get("exposure_us", 25000)),
+                exposure_us=int(body.get("exposure_us", default_exp)),
+                use_strobe=use_strobe,
+                board_manager=self.v2_board_manager if use_strobe else None,
+                confirm_live_flash=(body.get("confirm_live_flash") is True),
+                target_amps=float(body.get("target_amps", 4.0)),
+                pulse_us=int(body.get("pulse_us", 70)),
             )
 
         @self.app.post("/api/v2/calibration/raw12/capture-world")
@@ -1216,9 +1225,18 @@ class PiTracServer:
             if self.v2_camera_manager is None:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
             body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            use_strobe = bool(body.get("use_strobe", False))
+            default_exp = 120000 if use_strobe else 25000
             return await asyncio.to_thread(
                 self.v2_camera_manager.capture_world_pose_raw12_pair,
-                exposure_us=int(body.get("exposure_us", 25000)),
+                exposure_us=int(body.get("exposure_us", default_exp)),
+                use_strobe=use_strobe,
+                board_manager=self.v2_board_manager if use_strobe else None,
+                confirm_live_flash=(body.get("confirm_live_flash") is True),
+                target_amps=float(body.get("target_amps", 4.0)),
+                pulse_us=int(body.get("pulse_us", 70)),
             )
 
         @self.app.post("/api/v2/calibration/raw12/solve")
