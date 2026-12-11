@@ -439,9 +439,16 @@ gate passes without regressing valid-output rate or any other metric.
 
 ---
 
-## 9. Frozen Status & Next Concrete Milestone (Rev 8)
+## 9. Milestone 1 Result & Current Status (Rev 8 — 2026-12-11)
 
-- **Capture stack frozen at Rev 7** (`23/23` C++20 MSVC `/W4 /WX`, `12/12` web integration tests, `0` doc-link issues). No further capture/admission edits before Milestone 1 completes.
-- **Immediate Milestone 1 Deliverable:** One reproducible Pi 5 real-model replay command + warmed timing baseline on existing/pilot live shots + **one** baseline-driven keep-or-drop optimization (`C1-pregate` ONLY or `A1a` ONLY).
+- **Capture stack frozen at Rev 7** (`23/23` C++20 MSVC `/W4 /WX` & ARM64 GCC `-Werror`, `12/12` web integration tests, `0` doc-link issues).
+- **Milestone 1 COMPLETE — `C1-pregate` ONLY: `KEEP` (verified & installed on `pitrac2`):**
+  - Shared `PassesSpinPreGates(...)` helper added in `v2_spin_estimator.hpp/.cpp` and called before `spin_predict_fn` in `v2_shot_pipeline.cpp` (zero crop/resize/model/threshold changes).
+  - Warmed quiet-CPU Pi 5 A/B (`pitrac_v4_replay`, `warmup=2`, `runs=5`, `rig sha256=326af9cabf71d675`):
+    - **`Dec10_q1_g14` (`47.083 mph / 14.468° / +5.185°`):** 100% exact parity, `spin_calls 4 -> 2` (`failing_pregate 2 -> 0`), spin `563.2 -> 317.4 ms`, end-to-end **`694.0 -> 448.2 ms` (`-245.9 ms` / `-35.4%`)**.
+    - **`Dec10_q2_g7` (`46.718 mph / 14.239° / +1.341°`):** 100% exact parity, `spin_calls 4 -> 2` (`failing_pregate 2 -> 0`), spin `601.7 -> 307.8 ms`, end-to-end **`732.6 -> 438.2 ms` (`-294.4 ms` / `-40.2%`)**.
+    - **`Dec9_q7_g7` (`54.417 mph / 13.304° / +13.825°`):** 100% exact parity, `spin_calls 4 -> 0` (`failing_pregate 4 -> 0`), spin `613.1 -> 0.0 ms`, end-to-end **`744.5 -> 131.0 ms` (`-613.5 ms` / `-82.4%`)**.
+  - Installed on `pitrac2` with SHA-256 parity (`pitrac_lm` `57143306…a69c`, `pitrac_v4_replay` `aff2a8c6…ed3f`).
+- **Next Concrete Milestone:** Complete `12°` P4 RAW12 ChArUco stereo calibration, capture 5–10 lossless `.raw12` live pilot shots on `1.71` (`dataset_yaw12_v1`, `gain=8`) to verify `.raw12 -> _grey8.pgm` bit-exact replay + `LIVE_PARITY: EXACT_MATCH`, and profile the next single A/B candidate.
 
 

@@ -334,7 +334,7 @@ V2ProcessedShot ProcessJoinedShotBundle(
                     const auto& mA = matched[pair_idx];
                     const auto& mB = matched[pair_idx + 1];
                     const double dt_sec = (pm.relative_dt_us[pair_idx + 1] - pm.relative_dt_us[pair_idx]) * 1e-6;
-                    if (dt_sec <= 1e-6) continue;
+                    if (!std::isfinite(dt_sec) || dt_sec <= 1e-6) continue;
 
                     const CamSpinCand cands[2] = {
                         {CameraRole::kCam0, cam0_detections[mA.idx0], cam0_detections[mB.idx0],
@@ -344,10 +344,6 @@ V2ProcessedShot ProcessJoinedShotBundle(
                     };
 
                     for (const auto& c : cands) {
-                        const auto [v1_deg, v2_deg] = ComputeContinuousMidpointViewOffsetsDeg(c.pos1_m, c.pos2_m);
-                        SpinPredictionOutput sp = spin_predict_fn(c.role, c.det1, c.det2, v1_deg, v2_deg);
-                        if (!sp.ok) continue;
-
                         SameCameraSpinInput spin_in{};
                         spin_in.role_1 = c.role;
                         spin_in.role_2 = c.role;
@@ -355,9 +351,7 @@ V2ProcessedShot ProcessJoinedShotBundle(
                         spin_in.ball_pos_cam_1_m = c.pos1_m;
                         spin_in.ball_pos_cam_2_m = c.pos2_m;
                         spin_in.dt_sec = dt_sec;
-                        spin_in.R_mid = sp.R_mid;
                         spin_in.flight_dir_horiz_world = cfg.flight_dir_horiz_world;
-                        spin_in.quality.match_score = sp.match_score;
                         spin_in.quality.texture_score =
                             (!std::isfinite(c.det1.texture_score) || !std::isfinite(c.det2.texture_score))
                                 ? std::numeric_limits<double>::quiet_NaN()
@@ -369,6 +363,16 @@ V2ProcessedShot ProcessJoinedShotBundle(
                             (!std::isfinite(c.det1.blur_px) || !std::isfinite(c.det2.blur_px))
                                 ? std::numeric_limits<double>::quiet_NaN()
                                 : std::max(c.det1.blur_px, c.det2.blur_px);
+
+                        // Skip NCNN SpinPredictor inference on pairs that already fail cheap O(1) gates.
+                        if (!PassesSpinPreGates(spin_in, cfg.spin_cfg)) continue;
+
+                        const auto [v1_deg, v2_deg] = ComputeContinuousMidpointViewOffsetsDeg(c.pos1_m, c.pos2_m);
+                        SpinPredictionOutput sp = spin_predict_fn(c.role, c.det1, c.det2, v1_deg, v2_deg);
+                        if (!sp.ok) continue;
+
+                        spin_in.R_mid = sp.R_mid;
+                        spin_in.quality.match_score = sp.match_score;
 
                         SpinEstimateResult est = EstimateSameCameraSpin(spin_in, cfg.spin_cfg);
                         if (est.valid && (!have_best || sp.match_score > best_score)) {

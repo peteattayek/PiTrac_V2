@@ -190,6 +190,43 @@ Vec3d RodriguesLog(const Mat3d& R) {
     return {vee[0] * scale, vee[1] * scale, vee[2] * scale};
 }
 
+bool PassesSpinPreGates(
+    const SameCameraSpinInput& input,
+    const SpinGateConfig& gates,
+    std::string* reason_out) {
+
+    auto fail = [&](const char* msg) {
+        if (reason_out) *reason_out = msg;
+        return false;
+    };
+
+    // 1. Strict same-camera-only invariant (Rev 3.1 §7 D5)
+    if (input.role_1 != input.role_2) {
+        return fail("Cross-camera spin pair forbidden (must be CAM0-CAM0 or CAM1-CAM1)");
+    }
+    if (input.dt_sec <= 1e-6 || !std::isfinite(input.dt_sec)) {
+        return fail("Invalid positive time interval dt_sec");
+    }
+
+    // 2. Predictor-independent quality gates (strictly fail-closed on NaN/Inf or unknown measurements)
+    if (input.quality.clipped) {
+        return fail("Ball crop clipped at image boundary");
+    }
+    if (!std::isfinite(input.quality.texture_score) || input.quality.texture_score < gates.min_texture_score) {
+        return fail("Ball texture score below quality threshold");
+    }
+    if (!std::isfinite(input.quality.overlap_fraction) || input.quality.overlap_fraction > gates.max_overlap_fraction) {
+        return fail("Overlapping multi-exposure ball images exceed overlap gate");
+    }
+    if (!std::isfinite(input.quality.blur_px) || input.quality.blur_px < 0.0) {
+        return fail("Motion blur unknown/unmeasurable (fail-closed spin gate)");
+    }
+    if (input.quality.blur_px > gates.max_blur_px) {
+        return fail("Motion blur exceeds spin estimation gate");
+    }
+    return true;
+}
+
 SpinEstimateResult EstimateSameCameraSpin(
     const SameCameraSpinInput& input,
     const SpinGateConfig& gates) {
@@ -197,39 +234,11 @@ SpinEstimateResult EstimateSameCameraSpin(
     SpinEstimateResult out{};
     out.source_camera = input.role_1;
 
-    // 1. Strict same-camera-only invariant (Rev 3.1 §7 D5)
-    if (input.role_1 != input.role_2) {
-        out.reason = "Cross-camera spin pair forbidden (must be CAM0-CAM0 or CAM1-CAM1)";
-        return out;
-    }
-    if (input.dt_sec <= 1e-6 || !std::isfinite(input.dt_sec)) {
-        out.reason = "Invalid positive time interval dt_sec";
-        return out;
-    }
-
-    // 2. Quality gates (strictly fail-closed on NaN/Inf or unknown measurements)
-    if (input.quality.clipped) {
-        out.reason = "Ball crop clipped at image boundary";
+    if (!PassesSpinPreGates(input, gates, &out.reason)) {
         return out;
     }
     if (!std::isfinite(input.quality.match_score) || input.quality.match_score < gates.min_match_score) {
         out.reason = "Spin match_score below quality threshold";
-        return out;
-    }
-    if (!std::isfinite(input.quality.texture_score) || input.quality.texture_score < gates.min_texture_score) {
-        out.reason = "Ball texture score below quality threshold";
-        return out;
-    }
-    if (!std::isfinite(input.quality.overlap_fraction) || input.quality.overlap_fraction > gates.max_overlap_fraction) {
-        out.reason = "Overlapping multi-exposure ball images exceed overlap gate";
-        return out;
-    }
-    if (!std::isfinite(input.quality.blur_px) || input.quality.blur_px < 0.0) {
-        out.reason = "Motion blur unknown/unmeasurable (fail-closed spin gate)";
-        return out;
-    }
-    if (input.quality.blur_px > gates.max_blur_px) {
-        out.reason = "Motion blur exceeds spin estimation gate";
         return out;
     }
 

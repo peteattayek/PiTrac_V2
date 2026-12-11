@@ -1293,13 +1293,16 @@ void TestBestSameCameraSpinSelection() {
     const Mat3d R_wm1 = MatMul(R_wc1, BuildCameraFromMidSpinBasis(cam1_pts[0], cam1_pts[1]));
     const Mat3d R_mid1 = MatMul(MatMul(MatTranspose(R_wm1), R_world_true), R_wm1);
 
+    int cam0_calls = 0;
     int cam1_calls = 0;
     SameCameraSpinPredictFn spin_cb = [&](CameraRole role, const BallDetection2D&, const BallDetection2D&,
                                           const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
         SpinPredictionOutput out{};
         out.ok = true;
         out.match_score = 0.94f;
-        if (role == CameraRole::kCam1) {
+        if (role == CameraRole::kCam0) {
+            ++cam0_calls;
+        } else if (role == CameraRole::kCam1) {
             ++cam1_calls;
             out.R_mid = R_mid1;
         }
@@ -1308,9 +1311,64 @@ void TestBestSameCameraSpinSelection() {
 
     V2ProcessedShot shot = ProcessJoinedShotBundle(bundle, rig, det0, det1, {}, spin_cb);
     CHECK(shot.admissible && shot.validity.spin, "CAM1 fallback must recover valid spin when CAM0 is clipped");
+    CHECK(cam0_calls == 0, "C1-pregate must skip SpinPredictor calls on clipped CAM0 pair");
     CHECK(cam1_calls == 1, "Spin callback must have evaluated CAM1 same-camera pair");
     CHECK(shot.back_spin_rpm.has_value() && std::abs(*shot.back_spin_rpm - 3000) <= 5,
           "Expected ~3000 RPM backspin from CAM1 fallback");
+
+    // Verify all remaining O(1) pre-gates (excessive blur, unknown NaN blur, low/NaN texture,
+    // and circle overlap) trigger ZERO SpinPredictor calls while clean fallback pairs stay identical.
+    auto check_zero_calls = [&](const std::string& label,
+                                std::vector<BallDetection2D> d0,
+                                std::vector<BallDetection2D> d1) {
+        int total_calls = 0;
+        SameCameraSpinPredictFn cb = [&](CameraRole, const BallDetection2D&, const BallDetection2D&,
+                                         const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            ++total_calls;
+            SpinPredictionOutput out{};
+            out.ok = true;
+            out.match_score = 0.95f;
+            out.R_mid = R_mid1;
+            return out;
+        };
+        V2ProcessedShot s = ProcessJoinedShotBundle(bundle, rig, d0, d1, {}, cb);
+        CHECK(s.admissible && !s.validity.spin, label + ": shot kinematics stay admissible without spin");
+        CHECK(total_calls == 0, label + ": C1-pregate must make 0 predictor calls (got " + std::to_string(total_calls) + ")");
+    };
+
+    {   // Blur > max_blur_px (6.0) on middle ball invalidates both consecutive pairs
+        auto d0 = det1;
+        auto d1 = det1;
+        for (size_t i = 0; i < d0.size(); ++i) {
+            d0[i].cx_px = det0[i].cx_px;
+            d0[i].cy_px = det0[i].cy_px;
+        }
+        d0[1].blur_px = 7.2;
+        d1[1].blur_px = std::numeric_limits<double>::quiet_NaN();
+        check_zero_calls("High/NaN blur", d0, d1);
+    }
+    {   // Low / NaN texture_score on middle ball invalidates both consecutive pairs
+        auto d0 = det1;
+        auto d1 = det1;
+        for (size_t i = 0; i < d0.size(); ++i) {
+            d0[i].cx_px = det0[i].cx_px;
+            d0[i].cy_px = det0[i].cy_px;
+        }
+        d0[1].texture_score = 0.05;
+        d1[1].texture_score = std::numeric_limits<double>::quiet_NaN();
+        check_zero_calls("Low/NaN texture", d0, d1);
+    }
+    {   // Overlapping consecutive circles (> 10% overlap) on both cameras
+        auto d0 = det1;
+        auto d1 = det1;
+        for (size_t i = 0; i < d0.size(); ++i) {
+            d0[i].cx_px = det0[i].cx_px;
+            d0[i].cy_px = det0[i].cy_px;
+            d0[i].radius_px = 400.0;
+            d1[i].radius_px = 400.0;
+        }
+        check_zero_calls("Overlapping balls", d0, d1);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2805,8 +2863,11 @@ void TestNonUniform169PulseScheduleAndMultiPairSpin() {
     const Mat3d R_wm0 = MatMul(rig.R_world_from_cam0, BuildCameraFromMidSpinBasis(cam0_pts[1], cam0_pts[2]));
     const Mat3d R_mid0 = MatMul(MatMul(MatTranspose(R_wm0), R_world_true), R_wm0);
 
+    int pair22_calls = 0;
     SameCameraSpinPredictFn spin_cb = [&](CameraRole role, const BallDetection2D& d1, const BallDetection2D&,
                                           const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+        ++pair22_calls;
+        CHECK(!d1.clipped, "C1-pregate must never invoke SpinPredictor on clipped pair (0, 1)");
         SpinPredictionOutput sp{};
         sp.ok = true;
         sp.match_score = (role == CameraRole::kCam0 && !d1.clipped) ? 0.96f : 0.88f;
@@ -2816,6 +2877,7 @@ void TestNonUniform169PulseScheduleAndMultiPairSpin() {
 
     const V2ProcessedShot shot = ProcessJoinedShotBundle(bundle, rig, det0, det1, {}, spin_cb);
     CHECK(shot.admissible && shot.publish_eligible, "1.69 non-uniform stereo shot must be admissible & publishable");
+    CHECK(pair22_calls == 2, "C1-pregate must skip clipped pair (0, 1) and evaluate only pair (1, 2) on CAM0/CAM1");
     CHECK(shot.validity.spin && shot.back_spin_rpm.has_value(), "Multi-pair fallback must recover spin from pair (1, 2)");
     CHECK(std::abs(*shot.back_spin_rpm - 3600) <= 15, "Expected ~3600 RPM backspin from pair (1, 2)");
 

@@ -99,6 +99,14 @@ Mat3d BuildCameraFromMidSpinBasis(const Vec3d& ball_pos_cam_1_m, const Vec3d& ba
 Mat3d RodriguesExp(const Vec3d& rot_vec_rad);
 Vec3d RodriguesLog(const Mat3d& R);
 
+// O(1) predictor-independent eligibility pre-gates (same-camera, dt, clipped, texture,
+// overlap, finite/bounded blur). Shared between V2ShotPipeline (before NCNN inference)
+// and EstimateSameCameraSpin so pre-gate and post-gate logic cannot diverge.
+bool PassesSpinPreGates(
+    const SameCameraSpinInput& input,
+    const SpinGateConfig& gates = {},
+    std::string* reason_out = nullptr);
+
 // Estimate world-frame spin from one same-camera ball pair.
 SpinEstimateResult EstimateSameCameraSpin(
     const SameCameraSpinInput& input,
