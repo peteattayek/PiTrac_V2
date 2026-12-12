@@ -411,7 +411,14 @@ function renderCamResult(role, info) {
   }
 }
 
+let v4LmRunning = false;
+
 async function capturePreviewSnapshot() {
+  if (v4LmRunning) {
+    const sl = document.getElementById("v4-cam-status-line");
+    if (sl) sl.textContent = "pitrac-lm owns cameras — click Live Preview to view the P6 Ready-Zone feed without preempting your session, or Stop LM first.";
+    return false;
+  }
   if (v4CaptureInFlight) return;
   v4CaptureInFlight = true;
   const btn = document.getElementById("v4-snap-btn");
@@ -439,8 +446,27 @@ async function capturePreviewSnapshot() {
 
 let v4LiveActive = false;
 
+function _refreshLmReadyFeedOnce() {
+  const ts = Date.now();
+  const c0 = document.getElementById("cam0-img");
+  const c1 = document.getElementById("cam1-img");
+  if (c0) c0.src = `/images/v4_ready_cam0.jpg?t=${ts}`;
+  if (c1) c1.src = `/images/v4_ready_cam1.jpg?t=${ts}`;
+  const m0 = document.getElementById("cam0-metrics");
+  const m1 = document.getElementById("cam1-metrics");
+  if (m0) m0.textContent = "LM P6 Ready-Zone Feed (free-running)";
+  if (m1) m1.textContent = "LM P6 Ready-Zone Feed (free-running)";
+  const sl = document.getElementById("v4-cam-status-line");
+  if (sl) sl.textContent = "Streaming live P6 Ready-Zone feed from pitrac-lm (green polygon = ready box · zero board lease contention)";
+}
+
 async function _runLivePreviewLoop() {
   if (!v4LiveActive) return;
+  if (v4LmRunning) {
+    _refreshLmReadyFeedOnce();
+    v4LiveTimer = setTimeout(_runLivePreviewLoop, 250);
+    return;
+  }
   const ok = await capturePreviewSnapshot();
   if (!v4LiveActive) return;
   if (!ok) {
@@ -478,6 +504,11 @@ async function captureGuardedFlash() {
   const confirm = document.getElementById("v4-flash-confirm").checked;
   const out = document.getElementById("v4-flash-result");
   out.classList.remove("hidden");
+  if (v4LmRunning) {
+    out.textContent = "Stop pitrac-lm before running Single-Flash Ball Snapshot (otherwise it preempts SHOT_SESSION).";
+    out.className = "text-xs font-mono text-warning";
+    return;
+  }
   if (!confirm) {
     out.textContent = "Check the live 850 nm flash safety confirmation box first.";
     out.className = "text-xs font-mono text-warning";
@@ -772,6 +803,7 @@ async function refreshV4SessionConfig() {
     return;
   }
   const s = data.data;
+  v4LmRunning = Boolean(s.lm_running);
   if (lmBadge) {
     lmBadge.className = s.lm_running ? "badge badge-success badge-sm" : "badge badge-warning badge-sm";
     lmBadge.textContent = s.lm_running ? "RUNNING" : "STOPPED";

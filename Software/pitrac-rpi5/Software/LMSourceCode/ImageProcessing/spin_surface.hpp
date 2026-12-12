@@ -36,5 +36,23 @@ cv::Vec3d MatrixToEuler(const cv::Matx33d& R);
 cv::Matx33d RefineRotation(const SurfaceInput& a, const SurfaceInput& b,
                            const cv::Matx33d& start, float* match_score = nullptr);
 
+struct WideSearchResult {
+    cv::Matx33d R = cv::Matx33d::eye();
+    float best_score = -1.0f;
+    float second_best_score = -1.0f;  // Strongest distinct competing peak (>= 15 deg away)
+    float peak_margin = 0.0f;         // best_score - second_best_score
+    bool unique_lock = false;         // true iff best_score >= min_score && peak_margin >= min_margin
+};
+
+// Sensor-agnostic, hand-agnostic coarse-to-fine SO(3) spherical correlation fallback
+// used only when Stage-1 CNN fails to lock (e.g. wrong-sign guess). Enforces a strict
+// score + distinct-peak uniqueness margin so noisy/blurred crops stay fail-closed.
+WideSearchResult SearchRotationWide(const SurfaceInput& a, const SurfaceInput& b,
+                                    double z_max_deg = 60.0,
+                                    double xy_max_deg = 24.0,
+                                    float min_score = 0.48f,
+                                    float min_margin = 0.08f,
+                                    const cv::Matx33d* extra_seed = nullptr);
+
 } // namespace spin_surface
 } // namespace golf_sim

@@ -55,6 +55,11 @@ public:
     std::vector<Detection> Detect(const cv::Mat& image,
                                   PerformanceMetrics* metrics = nullptr);
 
+    // Sensor-agnostic 1-channel fast path for monochrome cameras (avoids GRAY2BGR,
+    // 3-channel resize, and BGR2RGB deinterleaving while producing identical float planes).
+    std::vector<Detection> DetectGray(const cv::Mat& gray,
+                                      PerformanceMetrics* metrics = nullptr);
+
     void WarmUp(int iterations = 5);
 
 private:
@@ -66,8 +71,19 @@ private:
     // Pre-allocated buffers
     cv::Mat letterbox_buf_;
     cv::Mat resized_buf_;
+    // Cached 11-bit exact 1-channel resize tables (matches OpenCV CV_8UC3 INTER_LINEAR bit-for-bit)
+    int gray_cache_src_w_ = 0;
+    int gray_cache_src_h_ = 0;
+    int gray_cache_dst_w_ = 0;
+    int gray_cache_dst_h_ = 0;
+    std::vector<int> gray_xofs_;
+    std::vector<int16_t> gray_ax0_;
+    std::vector<int16_t> gray_ax1_;
+    std::vector<int32_t> gray_row0_;
+    std::vector<int32_t> gray_row1_;
 
     void Letterbox(const cv::Mat& image, ncnn::Mat& out);
+    void LetterboxGray(const cv::Mat& gray, ncnn::Mat& out);
 
     std::vector<Detection> PostprocessYOLO(const ncnn::Mat& output);
 

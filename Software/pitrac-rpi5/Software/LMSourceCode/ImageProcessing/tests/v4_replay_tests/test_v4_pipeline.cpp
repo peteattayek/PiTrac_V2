@@ -862,6 +862,64 @@ void TestReadyBallGateGeometryAndModes() {
     BallDetection2D rh_ball{950.0, 900.0, 60.0, 0.95f, false, false, 1.0, 0.0};
     CHECK(IsBallInReadyZone(rh_ball, g), "Ball on right tee side must pass when tee_side_is_left=false");
     CHECK(!IsBallInReadyZone(ok_ball, g), "Ball on wrong side of sheet must fail");
+
+    // 3D physical hitting-zone gate & diagonal mat-polygon projection on a 12-deg yawed stereo rig
+    StereoRigCalibration rig12{};
+    rig12.cam0.fx = 1230.0; rig12.cam0.fy = 1230.0;
+    rig12.cam0.cx = 800.0;  rig12.cam0.cy = 700.0;
+    rig12.cam0.width = 1600; rig12.cam0.height = 1400;
+    rig12.cam0.validated = true;
+    rig12.cam1 = rig12.cam0;
+    const double yaw = 12.0 * kPi / 180.0;
+    // CAM0 yawed +12 deg toward +X (optical +z = (sin yaw, cos yaw, 0), +x = (cos yaw, -sin yaw, 0), +y = (0,0,-1))
+    rig12.R_world_from_cam0 = {{
+        { std::cos(yaw), 0.0, std::sin(yaw)},
+        {-std::sin(yaw), 0.0, std::cos(yaw)},
+        { 0.0,          -1.0, 0.0},
+    }};
+    rig12.t_world_cam0 = {0.0, -0.37, 0.0616};
+    rig12.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+    rig12.t_10 = {0.0, 0.23, 0.0};
+    rig12.world_registered = true;
+
+    ReadyBallGateConfig g3{};
+    g3.use_3d_physical_zone = true;
+    g3.sheet_x_boundary_px = 538.0;  // 0-deg light sheet is 12 deg left of optical center
+    g3.tee_side_is_left = true;
+    g3.min_depth_m = 0.27;
+    g3.max_depth_m = 0.53;
+    g3.min_behind_sheet_m = 0.042;
+    g3.max_behind_sheet_m = 0.22;
+
+    auto make_det_at_world = [&](const Vec3d& pw) {
+        const Mat3d R_cw = MatTranspose(rig12.R_world_from_cam0);
+        const Vec3d pc = MatMulVec(R_cw, {pw[0] - rig12.t_world_cam0[0], pw[1] - rig12.t_world_cam0[1], pw[2] - rig12.t_world_cam0[2]});
+        const Vec2d uv = ProjectDistortedPixel(rig12.cam0, pc);
+        const double dist = VecNorm(pc);
+        const double cos_a = pc[2] / dist;
+        const double r_px = (1230.0 * g3.ball_radius_m) / (dist * cos_a);
+        return BallDetection2D{uv[0], uv[1], r_px, 0.95f, false, false, 1.0, 0.0};
+    };
+
+    ReadyBall3DInfo info{};
+    // Ball cleanly in hitting zone (d=0.39 m, 85 mm behind sheet, resting on mat z=0.0213 m)
+    const BallDetection2D b_in = make_det_at_world({-0.085, 0.02, 0.021335});
+    CHECK(IsBallInReadyZone3D(b_in, CameraRole::kCam0, rig12, g3, &info),
+          "Ball inside 3D hitting zone must pass (reason=" + info.reason + ")");
+    // Stray ball far across the garage (d=0.95 m -> r~27 px) MUST be rejected as TOO FAR!
+    const BallDetection2D b_far = make_det_at_world({-0.085, 0.58, 0.021335});
+    CHECK(!IsBallInReadyZone3D(b_far, CameraRole::kCam0, rig12, g3, &info) && info.reason == "TOO FAR",
+          "Distant stray ball must be rejected as TOO FAR (got " + info.reason + ")");
+    // Ball past the diagonal light sheet (10 mm behind center < 42 mm margin) MUST be rejected!
+    const BallDetection2D b_sheet = make_det_at_world({-0.010, 0.02, 0.021335});
+    CHECK(!IsBallInReadyZone3D(b_sheet, CameraRole::kCam0, rig12, g3, &info) && info.reason == "PAST SHEET",
+          "Ball inside/past light sheet must be rejected as PAST SHEET (got " + info.reason + ")");
+
+    std::vector<Vec2d> sheet_seg;
+    const auto poly = ProjectReadyZoneMatPolygon(CameraRole::kCam0, rig12, g3, &sheet_seg);
+    CHECK(poly.size() == 4 && sheet_seg.size() == 2, "3D ready polygon and sheet segment must project cleanly");
+    CHECK(std::abs(poly[1][0] - poly[0][0]) > 20.0,
+          "Yawed light-sheet front edge must be a true diagonal trapezoid edge (not vertical)");
 }
 
 // ---------------------------------------------------------------------------
@@ -2919,6 +2977,173 @@ void TestNonUniform169PulseScheduleAndMultiPairSpin() {
     (void)ctrl.StepOnce();
     CHECK(blocked_logs == 2, "LIVE arm blocked warning must re-emit after 10 s throttle window");
     ctrl.Stop();
+
+    // 22d. Verify post_live_shot_rearm_cooldown_ms delays re-arm after a LIVE burst
+    {
+        auto v4l2_cd = std::make_unique<FakeV4L2Ops>();
+        auto* v4l2_cdr = v4l2_cd.get();
+        V4L2Mira220Backend cd_be(std::move(v4l2_cd), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+        CHECK(cd_be.OpenAndCommission(wc0, wc1, serr), "Cooldown test commission failed: " + serr);
+
+        FakeBoardClient cd_board;
+        cd_board.live_strobe_attestation = true;
+        cd_board.detected_dry_pass_arm = true;
+        cd_board.live_attested = true;
+        int64_t cd_clock = 5000;
+        uint32_t cd_seq = 50;
+        cd_board.arm_ack_ns = cd_clock * 1000000LL;
+        cd_board.on_arm = [&](bool, uint32_t gen) {
+            const int64_t fts = cd_board.arm_ack_ns + 5000000LL;
+            const uint32_t s = cd_seq++;
+            v4l2_cdr->queues["/dev/video8"].push_back(MakeValidMeta(s, fts, CapturePixelFormat::kGrey8));
+            v4l2_cdr->queues["/dev/video0"].push_back(MakeValidMeta(s, fts + 200000LL, CapturePixelFormat::kGrey8));
+            BoardShotReport lr = MakeCleanReport(cd_board.ticket_session, gen, StrobeMode::kLive);
+            lr.observed_monotonic_ns = fts + 500000LL;
+            lr.scheduled_pulses = {{0, 0.0, 10.0, true}, {1, 2000.0, 10.0, true}};
+            cd_board.reports.push_back(lr);
+            cd_board.mcu_armed = false;
+        };
+
+        BoardV4SessionConfig cd_cfg{};
+        cd_cfg.mode = SessionMode::kLive;
+        cd_cfg.ready_gate.require_ready_ball = false;
+        cd_cfg.post_live_shot_rearm_cooldown_ms = 2000;
+        BoardV4SessionController cd_ctrl(cd_be, cd_board, rig, cd_cfg, {}, [&]() { return cd_clock; });
+        CHECK(cd_ctrl.Start(serr), "Cooldown controller Start failed: " + serr);
+
+        // First shot arms immediately and completes cleanly at t = 5000 ms.
+        auto r1 = cd_ctrl.StepOnce();
+        CHECK(r1.armed_this_step && r1.shot_processed && cd_board.arm_calls == 1,
+              "First live shot must arm and process immediately: " + r1.detail);
+
+        // At t + 500 ms and t + 1999 ms, re-arm MUST wait in cooldown (no ArmOneShot call!).
+        cd_clock += 500;
+        cd_board.arm_ack_ns = cd_clock * 1000000LL;
+        auto r2 = cd_ctrl.StepOnce();
+        CHECK(!r2.armed_this_step && cd_board.arm_calls == 1 &&
+              r2.detail.find("post_live_shot_cooldown") != std::string::npos,
+              "Re-arm at +500 ms must stay in post-live-shot cooldown");
+        cd_clock += 1499;
+        cd_board.arm_ack_ns = cd_clock * 1000000LL;
+        auto r3 = cd_ctrl.StepOnce();
+        CHECK(!r3.armed_this_step && cd_board.arm_calls == 1,
+              "Re-arm at +1999 ms must still stay in post-live-shot cooldown");
+
+        // At t + 2000 ms, cooldown expires and second live shot arms cleanly!
+        cd_clock += 1;
+        cd_board.arm_ack_ns = cd_clock * 1000000LL;
+        auto r4 = cd_ctrl.StepOnce();
+        CHECK(r4.armed_this_step && r4.shot_processed && cd_board.arm_calls == 2,
+              "Re-arm at +2000 ms must proceed cleanly: " + r4.detail);
+        cd_ctrl.Stop();
+        cd_be.Close();
+    }
+
+    // 22e. Verify C4 Pass-2 stereo-corroborated wide fallback:
+    //   - 0 calls when Pass 1 locks,
+    //   - accepts when CAM0 & CAM1 independently corroborate 3D world spin with >= 0.08 margin,
+    //   - rejects fail-closed when CAM0 & CAM1 disagree in 3D world frame or margin < 0.08.
+    {
+        const Mat3d R_wc1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+        auto cam1_pt = [&](const Vec3d& pc0) -> Vec3d {
+            return {
+                rig.R_10[0][0] * pc0[0] + rig.R_10[0][1] * pc0[1] + rig.R_10[0][2] * pc0[2] + rig.t_10[0],
+                rig.R_10[1][0] * pc0[0] + rig.R_10[1][1] * pc0[1] + rig.R_10[1][2] * pc0[2] + rig.t_10[1],
+                rig.R_10[2][0] * pc0[0] + rig.R_10[2][1] * pc0[1] + rig.R_10[2][2] * pc0[2] + rig.t_10[2],
+            };
+        };
+        const Mat3d R_wm1 = MatMul(R_wc1, BuildCameraFromMidSpinBasis(cam1_pt(cam0_pts[1]), cam1_pt(cam0_pts[2])));
+        const Mat3d R_mid1 = MatMul(MatMul(MatTranspose(R_wm1), R_world_true), R_wm1);
+
+        // (1) Pass 1 locks -> Pass 2 MUST NOT be invoked (0 ms overhead).
+        int wide_calls = 0;
+        SameCameraSpinWidePredictFn wide_spy = [&](CameraRole, const BallDetection2D&, const BallDetection2D&,
+                                                   const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+            ++wide_calls;
+            return {};
+        };
+        const V2ProcessedShot s_pass1 = ProcessJoinedShotBundle(bundle, rig, det0, det1, {}, spin_cb, {}, wide_spy);
+        CHECK(s_pass1.validity.spin && wide_calls == 0,
+              "C4 Pass-2 fallback must NEVER be called when Stage-1 Pass-1 locks");
+
+        // (2) Pass 1 misses -> stereo-corroborated CAM0 + CAM1 agreement unlocks exact 3600 RPM!
+        SameCameraSpinPredictFn miss_cb = [](CameraRole, const BallDetection2D&, const BallDetection2D&,
+                                             const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            return {true, {{{1,0,0},{0,1,0},{0,0,1}}}, 0.30f, 0.0f};
+        };
+        int corrob_calls = 0;
+        SameCameraSpinWidePredictFn agree_wide = [&](CameraRole role, const BallDetection2D&, const BallDetection2D&,
+                                                     const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+            ++corrob_calls;
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            sp.match_score = (role == CameraRole::kCam0) ? 0.51f : 0.39f;
+            sp.peak_margin = 0.12f;
+            sp.R_mid = (role == CameraRole::kCam0) ? R_mid0 : R_mid1;
+            return sp;
+        };
+        const V2ProcessedShot s_corrob = ProcessJoinedShotBundle(bundle, rig, det0, det1, {}, miss_cb, {}, agree_wide);
+        CHECK(corrob_calls == 2, "C4 Pass-2 must evaluate only the earliest pre-gate pair (CAM0 + CAM1 = 2 calls)");
+        CHECK(s_corrob.validity.spin && s_corrob.back_spin_rpm.has_value() &&
+              std::abs(*s_corrob.back_spin_rpm - 3600) <= 15,
+              "C4 Pass-2 stereo-corroborated lock must recover ~3600 RPM");
+
+        // (2b) Cross-camera 3D stereo seed transfer: CAM1 locks, CAM0 initially misses,
+        //      then CAM0 receives CAM1's exact 3D-projected seed_R_mid and locks!
+        bool saw_seeded_cam0 = false;
+        SameCameraSpinWidePredictFn seeded_wide = [&](CameraRole role, const BallDetection2D&, const BallDetection2D&,
+                                                      const Vec3d&, const Vec3d&, const Mat3d* seed) -> SpinPredictionOutput {
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            if (role == CameraRole::kCam1) {
+                sp.match_score = 0.39f;
+                sp.peak_margin = 0.10f;
+                sp.R_mid = R_mid1;
+            } else if (seed == nullptr) {
+                sp.match_score = 0.38f;
+                sp.peak_margin = 0.03f;  // Unseeded coarse grid missed peak
+                sp.R_mid = {{{1,0,0},{0,1,0},{0,0,1}}};
+            } else {
+                saw_seeded_cam0 = true;
+                sp.match_score = 0.52f;
+                sp.peak_margin = 0.13f;
+                sp.R_mid = *seed;  // Verify projected seed itself yields ~3600 RPM!
+            }
+            return sp;
+        };
+        const V2ProcessedShot s_seed = ProcessJoinedShotBundle(bundle, rig, det0, det1, {}, miss_cb, {}, seeded_wide);
+        CHECK(saw_seeded_cam0 && s_seed.validity.spin && s_seed.back_spin_rpm.has_value() &&
+              std::abs(*s_seed.back_spin_rpm - 3600) <= 15,
+              "C4 Pass-2 cross-camera 3D stereo seed transfer must project exact ~3600 RPM into CAM0");
+
+        // (3) Pass 1 misses -> CAM0 & CAM1 DISAGREE (opposite sign) -> MUST fail closed!
+        const Mat3d R_wrong_world = RodriguesExp({0.0, +omega_rad_s * dt12_s, 0.0});
+        const Mat3d R_mid1_wrong = MatMul(MatMul(MatTranspose(R_wm1), R_wrong_world), R_wm1);
+        SameCameraSpinWidePredictFn disagree_wide = [&](CameraRole role, const BallDetection2D&, const BallDetection2D&,
+                                                        const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            sp.match_score = (role == CameraRole::kCam0) ? 0.54f : 0.49f;
+            sp.peak_margin = 0.12f;
+            sp.R_mid = (role == CameraRole::kCam0) ? R_mid0 : R_mid1_wrong;
+            return sp;
+        };
+        const V2ProcessedShot s_dis = ProcessJoinedShotBundle(bundle, rig, det0, det1, {}, miss_cb, {}, disagree_wide);
+        CHECK(!s_dis.validity.spin, "C4 Pass-2 must reject fail-closed when CAM0 and CAM1 disagree in 3D world frame");
+
+        // (4) Pass 1 misses -> low peak margin (< 0.08) -> MUST fail closed!
+        SameCameraSpinWidePredictFn flat_wide = [&](CameraRole role, const BallDetection2D&, const BallDetection2D&,
+                                                    const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            sp.match_score = 0.56f;
+            sp.peak_margin = 0.04f;
+            sp.R_mid = (role == CameraRole::kCam0) ? R_mid0 : R_mid1;
+            return sp;
+        };
+        const V2ProcessedShot s_flat = ProcessJoinedShotBundle(bundle, rig, det0, det1, {}, miss_cb, {}, flat_wide);
+        CHECK(!s_flat.validity.spin, "C4 Pass-2 must reject fail-closed when distinct-peak margin < 0.08");
+    }
 }
 
 // ---------------------------------------------------------------------------

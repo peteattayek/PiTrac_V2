@@ -8,6 +8,7 @@
 #include "v4l2_mira220_backend.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -130,6 +131,228 @@ bool IsBallInReadyZone(const BallDetection2D& det, const ReadyBallGateConfig& cf
     return true;
 }
 
+namespace {
+
+struct SheetWorldBasis {
+    bool valid = false;
+    Vec3d origin_xy = {0.0, 0.0, 0.0};  // CAM0 world XY, Z = mat top
+    Vec3d s_dir = {0.0, 1.0, 0.0};      // Horizontal unit vector from CAM0 along light-sheet plane
+    Vec3d s_norm = {1.0, 0.0, 0.0};     // Horizontal unit normal pointing from tee side toward sheet/downrange
+    double z_mat = 0.0;
+};
+
+SheetWorldBasis BuildSheetWorldBasis(const StereoRigCalibration& rig, const ReadyBallGateConfig& cfg) {
+    SheetWorldBasis b{};
+    if (!rig.world_registered || !rig.cam0.validated || rig.cam0.fx <= 0.0 || rig.cam0.fy <= 0.0) {
+        return b;
+    }
+    const double sheet_u = (cfg.sheet_x_boundary_px > 0.0) ? cfg.sheet_x_boundary_px : rig.cam0.cx;
+    const Vec2d n_sheet = UndistortToNormalized(rig.cam0, {sheet_u, rig.cam0.cy});
+    const Vec3d ray_cam0 = VecNormalize({n_sheet[0], 0.0, 1.0});
+    const Vec3d ray_w = MatMulVec(rig.R_world_from_cam0, ray_cam0);
+    const Vec3d s_horiz = {ray_w[0], ray_w[1], 0.0};
+    if (VecNorm(s_horiz) < 1e-6) return b;
+    b.s_dir = VecNormalize(s_horiz);
+
+    // Camera-right horizontal vector in world frame defines left vs right side of the sheet.
+    const Vec3d cam_right_w = MatMulVec(rig.R_world_from_cam0, {1.0, 0.0, 0.0});
+    Vec3d n = {b.s_dir[1], -b.s_dir[0], 0.0};
+    if (VecDot(n, cam_right_w) < 0.0) {
+        n = {-n[0], -n[1], 0.0};
+    }
+    if (!cfg.tee_side_is_left) {
+        n = {-n[0], -n[1], 0.0};
+    }
+    b.s_norm = VecNormalize(n);
+    b.z_mat = rig.t_world_cam0[2] - cfg.cam0_height_above_mat_m;
+    b.origin_xy = {rig.t_world_cam0[0], rig.t_world_cam0[1], b.z_mat};
+    b.valid = true;
+    return b;
+}
+
+bool GetCameraPoseWorld(
+    CameraRole role,
+    const StereoRigCalibration& rig,
+    const CameraIntrinsics*& intr_out,
+    Mat3d& R_world_from_cam_out,
+    Vec3d& t_world_cam_out) {
+
+    if (role == CameraRole::kCam0) {
+        if (!rig.cam0.validated || rig.cam0.fx <= 0.0 || rig.cam0.fy <= 0.0) return false;
+        intr_out = &rig.cam0;
+        R_world_from_cam_out = rig.R_world_from_cam0;
+        t_world_cam_out = rig.t_world_cam0;
+        return true;
+    }
+    if (!rig.cam1.validated || rig.cam1.fx <= 0.0 || rig.cam1.fy <= 0.0) return false;
+    intr_out = &rig.cam1;
+    R_world_from_cam_out = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+    const Vec3d shift = MatMulVec(R_world_from_cam_out, rig.t_10);
+    t_world_cam_out = {
+        rig.t_world_cam0[0] - shift[0],
+        rig.t_world_cam0[1] - shift[1],
+        rig.t_world_cam0[2] - shift[2],
+    };
+    return true;
+}
+
+}  // namespace
+
+bool IsBallInReadyZone3D(
+    const BallDetection2D& det,
+    CameraRole role,
+    const StereoRigCalibration& rig,
+    const ReadyBallGateConfig& cfg,
+    ReadyBall3DInfo* info_out) {
+
+    ReadyBall3DInfo info{};
+    const auto finish = [&](bool ok, const std::string& reason) {
+        info.in_zone = ok;
+        info.reason = reason;
+        if (info_out) *info_out = info;
+        return ok;
+    };
+
+    if (!std::isfinite(det.cx_px) || !std::isfinite(det.cy_px) || !std::isfinite(det.radius_px)) {
+        return finish(false, "non-finite");
+    }
+    if (!std::isfinite(det.confidence) || det.confidence < cfg.min_confidence) {
+        return finish(false, "low-conf");
+    }
+    if (det.radius_px < cfg.min_radius_px || det.radius_px > cfg.max_radius_px) {
+        return finish(false, "bad-r");
+    }
+    const CameraIntrinsics* intr = nullptr;
+    Mat3d R_wc{};
+    Vec3d t_wc{};
+    const double img_w = (role == CameraRole::kCam0 && rig.cam0.width > 0)
+                             ? static_cast<double>(rig.cam0.width)
+                             : ((role == CameraRole::kCam1 && rig.cam1.width > 0)
+                                    ? static_cast<double>(rig.cam1.width)
+                                    : static_cast<double>(kMira220Width));
+    const double img_h = (role == CameraRole::kCam0 && rig.cam0.height > 0)
+                             ? static_cast<double>(rig.cam0.height)
+                             : ((role == CameraRole::kCam1 && rig.cam1.height > 0)
+                                    ? static_cast<double>(rig.cam1.height)
+                                    : static_cast<double>(kMira220Height));
+    if (det.cx_px - det.radius_px < 0.0 || det.cx_px + det.radius_px > img_w ||
+        det.cy_px - det.radius_px < 0.0 || det.cy_px + det.radius_px > img_h) {
+        return finish(false, "edge");
+    }
+
+    if (!cfg.use_3d_physical_zone || !rig.world_registered ||
+        !GetCameraPoseWorld(role, rig, intr, R_wc, t_wc)) {
+        const bool ok2d = IsBallInReadyZone(det, cfg);
+        return finish(ok2d, ok2d ? "READY" : "past-sheet");
+    }
+
+    const SheetWorldBasis basis = BuildSheetWorldBasis(rig, cfg);
+    if (!basis.valid || det.radius_px <= 1e-3 || cfg.ball_radius_m <= 1e-4) {
+        const bool ok2d = IsBallInReadyZone(det, cfg);
+        return finish(ok2d, ok2d ? "READY" : "past-sheet");
+    }
+
+    // Single-camera 3D position estimate from calibrated ray + known physical golf-ball radius:
+    //   d_cam = f * R_ball / r_px  (works identically for mat-resting balls and high-teed drivers!)
+    const Vec2d n_uv = UndistortToNormalized(*intr, {det.cx_px, det.cy_px});
+    const Vec3d u_cam = VecNormalize({n_uv[0], n_uv[1], 1.0});
+    const double f_avg = 0.5 * (intr->fx + intr->fy);
+    // Perspective foreshortening correction: off-axis angular radius scales with cos(alpha) = u_cam.z.
+    const double d_cam_m = (f_avg * cfg.ball_radius_m) / (det.radius_px * std::max(0.5, u_cam[2]));
+    const Vec3d ray_w = MatMulVec(R_wc, u_cam);
+    const Vec3d pw = {
+        t_wc[0] + d_cam_m * ray_w[0],
+        t_wc[1] + d_cam_m * ray_w[1],
+        t_wc[2] + d_cam_m * ray_w[2],
+    };
+
+    const Vec3d rel = {pw[0] - basis.origin_xy[0], pw[1] - basis.origin_xy[1], pw[2] - basis.z_mat};
+    info.valid_3d = true;
+    info.point_world_m = pw;
+    info.depth_m = rel[0] * basis.s_dir[0] + rel[1] * basis.s_dir[1];
+    info.behind_sheet_m = -(rel[0] * basis.s_norm[0] + rel[1] * basis.s_norm[1]);
+    info.height_above_mat_m = rel[2];
+
+    if (info.depth_m < cfg.min_depth_m) {
+        return finish(false, "TOO CLOSE");
+    }
+    if (info.depth_m > cfg.max_depth_m) {
+        return finish(false, "TOO FAR");
+    }
+    if (cfg.sheet_x_boundary_px > 0.0) {
+        if (info.behind_sheet_m < cfg.min_behind_sheet_m) {
+            return finish(false, "PAST SHEET");
+        }
+        if (info.behind_sheet_m > cfg.max_behind_sheet_m) {
+            return finish(false, "TOO FAR BACK");
+        }
+    }
+    if (info.height_above_mat_m < cfg.min_height_above_mat_m ||
+        info.height_above_mat_m > cfg.max_height_above_mat_m) {
+        return finish(false, "OFF MAT Z");
+    }
+    return finish(true, "READY");
+}
+
+std::vector<Vec2d> ProjectReadyZoneMatPolygon(
+    CameraRole role,
+    const StereoRigCalibration& rig,
+    const ReadyBallGateConfig& cfg,
+    std::vector<Vec2d>* sheet_line_out) {
+
+    std::vector<Vec2d> poly;
+    if (sheet_line_out) sheet_line_out->clear();
+    const CameraIntrinsics* intr = nullptr;
+    Mat3d R_wc{};
+    Vec3d t_wc{};
+    if (!rig.world_registered || !GetCameraPoseWorld(role, rig, intr, R_wc, t_wc)) {
+        return poly;
+    }
+    const SheetWorldBasis basis = BuildSheetWorldBasis(rig, cfg);
+    if (!basis.valid) return poly;
+
+    const Mat3d R_cw = MatTranspose(R_wc);
+    auto proj_pt = [&](double behind_m, double depth_m, Vec2d& out_uv) -> bool {
+        const double z = basis.z_mat + cfg.ball_radius_m;
+        const Vec3d pw = {
+            basis.origin_xy[0] + depth_m * basis.s_dir[0] - behind_m * basis.s_norm[0],
+            basis.origin_xy[1] + depth_m * basis.s_dir[1] - behind_m * basis.s_norm[1],
+            z,
+        };
+        const Vec3d pc = MatMulVec(R_cw, {pw[0] - t_wc[0], pw[1] - t_wc[1], pw[2] - t_wc[2]});
+        if (pc[2] <= 0.05) return false;
+        out_uv = ProjectDistortedPixel(*intr, pc);
+        return std::isfinite(out_uv[0]) && std::isfinite(out_uv[1]);
+    };
+
+    const double u_front = (cfg.sheet_x_boundary_px > 0.0) ? cfg.min_behind_sheet_m : -0.15;
+    const double u_back = (cfg.sheet_x_boundary_px > 0.0) ? cfg.max_behind_sheet_m : 0.15;
+    const std::array<std::pair<double, double>, 4> corners = {{
+        {u_front, cfg.min_depth_m},
+        {u_front, cfg.max_depth_m},
+        {u_back,  cfg.max_depth_m},
+        {u_back,  cfg.min_depth_m},
+    }};
+    poly.reserve(4);
+    for (const auto& [ub, dep] : corners) {
+        Vec2d uv{};
+        if (!proj_pt(ub, dep, uv)) {
+            poly.clear();
+            break;
+        }
+        poly.push_back(uv);
+    }
+    if (sheet_line_out && cfg.sheet_x_boundary_px > 0.0) {
+        Vec2d p_near{}, p_far{};
+        if (proj_pt(0.0, std::max(0.20, cfg.min_depth_m - 0.04), p_near) &&
+            proj_pt(0.0, cfg.max_depth_m + 0.06, p_far)) {
+            sheet_line_out->push_back(p_near);
+            sheet_line_out->push_back(p_far);
+        }
+    }
+    return poly;
+}
+
 BoardV4SessionController::BoardV4SessionController(
     ICameraCaptureBackend& backend,
     IBoardControlClient& board,
@@ -218,6 +441,8 @@ bool BoardV4SessionController::Start(std::string& err_out) {
     }
     last_status_ = st;
     started_ = true;
+    last_live_shot_completed_ms_.reset();
+    post_live_cooldown_logged_ = false;
 
     effective_mode_ = cfg_.mode;
     if (effective_mode_ == SessionMode::kDry && !st.detected_dry_pass_arm) {
@@ -330,10 +555,14 @@ SessionStepReport BoardV4SessionController::StepWaitingForReadyBall() {
     SessionStepReport rep{};
     rep.state = SessionState::kWaitingForReadyBall;
 
-    if (backend_.GetMode() != CameraOperatingMode::kFreeRunningPreview) {
+    const CameraOperatingMode want_preview_mode =
+        (cfg_.ready_gate.preview_format == CapturePixelFormat::kRaw12P)
+            ? CameraOperatingMode::kFreeRunningRaw12Cal
+            : CameraOperatingMode::kFreeRunningPreview;
+    if (backend_.GetMode() != want_preview_mode) {
         std::string err;
         if (!backend_.EnterFreeRunningMode(
-                CapturePixelFormat::kGrey8,
+                cfg_.ready_gate.preview_format,
                 cfg_.ready_gate.preview_exposure_us,
                 cfg_.ready_gate.preview_analogue_gain,
                 err)) {
@@ -357,6 +586,15 @@ SessionStepReport BoardV4SessionController::StepWaitingForReadyBall() {
         if (!backend_.PollAndDequeue(role, cfg_.ready_gate.preview_poll_timeout_ms, frame) || !frame.valid) {
             continue;
         }
+        if (cfg_.ready_gate.preview_drain_to_latest) {
+            for (int drain = 0; drain < 8; ++drain) {
+                RawFrame newer{};
+                if (!backend_.PollAndDequeue(role, 0, newer)) break;
+                if (newer.valid) {
+                    frame = std::move(newer);
+                }
+            }
+        }
         // Require a valid monotonic capture timestamp in the shared clock domain and
         // reject already-expired queued V4L2 buffers before counting ready-ball evidence.
         if (frame.timestamp_monotonic_ns <= 0) {
@@ -372,7 +610,10 @@ SessionStepReport BoardV4SessionController::StepWaitingForReadyBall() {
         if (!hooks_.detect_balls) continue;
         const auto dets = hooks_.detect_balls(role, frame);
         for (const auto& d : dets) {
-            if (IsBallInReadyZone(d, cfg_.ready_gate)) {
+            const bool in_ready = cfg_.ready_gate.use_3d_physical_zone
+                                      ? IsBallInReadyZone3D(d, role, rig_, cfg_.ready_gate)
+                                      : IsBallInReadyZone(d, cfg_.ready_gate);
+            if (in_ready) {
                 found_ready = true;
                 ready_frame_ms = frame_ms;
                 break;
@@ -474,6 +715,27 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                 rep.detail = "ready_ball_expired";
                 return rep;
             }
+        }
+
+        // 1c. After a LIVE strobe burst, wait for photodiode HPF_TRACK (tau ~ 0.65 s)
+        // to decay off the 4095 rail before calling shot arm live, preventing SETTLE_ADC_INIT.
+        if (live_mode && cfg_.post_live_shot_rearm_cooldown_ms > 0 && last_live_shot_completed_ms_.has_value()) {
+            const int64_t now_ms = clock_ms_();
+            const int64_t elapsed_ms = now_ms - *last_live_shot_completed_ms_;
+            if (elapsed_ms >= 0 && elapsed_ms < cfg_.post_live_shot_rearm_cooldown_ms) {
+                if (!post_live_cooldown_logged_) {
+                    Log("info", "Board v4 post-live-shot cooldown: waiting " +
+                        std::to_string(cfg_.post_live_shot_rearm_cooldown_ms) +
+                        " ms for photodiode HPF recovery before re-arm");
+                    post_live_cooldown_logged_ = true;
+                }
+                rep.state = state_;
+                rep.detail = "post_live_shot_cooldown_" +
+                    std::to_string(cfg_.post_live_shot_rearm_cooldown_ms - elapsed_ms) + "ms";
+                return rep;
+            }
+            last_live_shot_completed_ms_.reset();
+            post_live_cooldown_logged_ = false;
         }
 
         // 2. Live mode requires fresh board attestation on the current transport epoch (fail-closed).
@@ -588,8 +850,20 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
             };
         }
 
+        SameCameraSpinWidePredictFn spin_wide_cb;
+        if (hooks_.spin_wide_fallback_on_bundle) {
+            spin_wide_cb = [&](CameraRole role,
+                               const BallDetection2D& d1,
+                               const BallDetection2D& d2,
+                               const Vec3d& v1_deg,
+                               const Vec3d& v2_deg,
+                               const Mat3d* seed_R_mid) {
+                return hooks_.spin_wide_fallback_on_bundle(bundle, role, d1, d2, v1_deg, v2_deg, seed_R_mid);
+            };
+        }
+
         V2ProcessedShot shot = ProcessJoinedShotBundle(
-            bundle, rig_, det0, det1, cfg_.pipeline_cfg, spin_cb, images);
+            bundle, rig_, det0, det1, cfg_.pipeline_cfg, spin_cb, images, spin_wide_cb);
         const std::string json_payload = SerializeShotResultJson(shot);
 
         ++shots_processed_;
@@ -629,13 +903,24 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         rep.processed_shot = std::move(shot);
         rep.detail = "shot_joined_clean";
 
-        // Auto-rearm cycle: reset ready streak if P6 ready gate is active.
+        // Auto-rearm cycle: reset ready streak if P6 ready gate is active, and record
+        // completion time after a LIVE burst so photodiode HPF recovers before re-arm.
+        if (live_mode) {
+            last_live_shot_completed_ms_ = clock_ms_();
+            post_live_cooldown_logged_ = false;
+        }
         ExpireReadyBallObservation();
         rep.state = state_;
         return rep;
     }
 
     // Non-clean join: NEVER publish a hit! Recover immediately unless shutting down or lease lost.
+    if (live_mode && bundle.report.has_value() &&
+        bundle.report->strobe_mode == StrobeMode::kLive &&
+        !bundle.report->scheduled_pulses.empty()) {
+        last_live_shot_completed_ms_ = clock_ms_();
+        post_live_cooldown_logged_ = false;
+    }
     Log("warning", "Board v4 non-clean join (gen=" + std::to_string(gen) +
         " outcome=" + std::to_string(static_cast<int>(bundle.outcome)) +
         " full_reset=" + std::to_string(bundle.requires_full_stream_reset) + "): " + bundle.reason);
@@ -695,6 +980,8 @@ void BoardV4SessionController::Stop() {
         cameras_ready_sent_ = false;
     }
     started_ = false;
+    last_live_shot_completed_ms_.reset();
+    post_live_cooldown_logged_ = false;
     (void)FlushPendingPublishes();  // Only after disarming and clearing cameras_ready.
 }
 

@@ -48,8 +48,11 @@
 #include "v4_dataset_archive.hpp"
 #include "ncnn_detector.hpp"
 #include "spin_predictor.hpp"
+#include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <thread>
 
 
@@ -927,6 +930,12 @@ static void RunBoardV4SessionLoop() {
 
     backend.SetShotAnalogueGain(scfg.shot_analogue_gain);
     scfg.joiner_cfg.max_idle_wait_ms = 15000;
+    scfg.post_live_shot_rearm_cooldown_ms = 2000;
+    const char* cooldown_env = std::getenv("PITRAC_V4_POST_LIVE_COOLDOWN_MS");
+    if (cooldown_env && *cooldown_env) {
+        const long cd = std::strtol(cooldown_env, nullptr, 10);
+        if (cd >= 0 && cd <= 10000) scfg.post_live_shot_rearm_cooldown_ms = static_cast<int64_t>(cd);
+    }
 
     // Load validated Board v4 intrinsics & stereo/world calibration fail-closed, then
     // cross-check discovered physical CAM0/CAM1 witnesses before enabling registered metrics.
@@ -1008,7 +1017,20 @@ static void RunBoardV4SessionLoop() {
         }
     }
 
+    if (scfg.shot_analogue_gain >= 2u) {
+        // Use native 12-bit Y12P for free-running Ready-for-Hit preview so dim indoor
+        // 850 nm tee balls get full black-subtracted linear digital gain for YOLO26.
+        scfg.ready_gate.preview_format = CapturePixelFormat::kRaw12P;
+    }
+    scfg.ready_gate.preview_drain_to_latest = true;
+    if (rig.world_registered && rig.cam0.validated) {
+        // Use sensor-agnostic 3D physical hitting-zone gate (depth 270..530 mm, diagonal 3D light sheet)
+        // whenever calibrated stereo/world geometry is loaded!
+        scfg.ready_gate.use_3d_physical_zone = true;
+    }
+
     const std::string img_dir = "/var/lib/pitrac/images";
+    std::array<int64_t, 2> last_ready_preview_ms{0, 0};
     BoardV4SessionHooks hooks{};
     hooks.should_stop = []() { return !GolfSimGlobals::golf_sim_running_; };
     hooks.log = [](const std::string& level, const std::string& msg) {
@@ -1020,17 +1042,42 @@ static void RunBoardV4SessionLoop() {
             GS_LOG_MSG(info, msg);
         }
     };
-    hooks.detect_balls = [&detector](CameraRole, const RawFrame& frame) {
+    hooks.detect_balls = [&detector, &backend, &rig, &scfg, &img_dir, &last_ready_preview_ms](
+        CameraRole role, const RawFrame& frame) {
         std::vector<BallDetection2D> out;
-        if (!detector || !frame.valid || frame.data.empty() || frame.bytes_per_line < frame.width ||
-            frame.data.size() < static_cast<size_t>(frame.bytes_per_line) * static_cast<size_t>(frame.height)) {
+        if (!detector || !frame.valid || frame.data.empty()) {
             return out;
         }
-        cv::Mat gray(static_cast<int>(frame.height), static_cast<int>(frame.width), CV_8UC1,
-                     const_cast<uint8_t*>(frame.data.data()), static_cast<size_t>(frame.bytes_per_line));
-        cv::Mat bgr;
-        cv::cvtColor(gray, bgr, cv::COLOR_GRAY2BGR);
-        const auto raw_boxes = detector->Detect(bgr);
+        RawFrame unpacked_storage{};
+        const RawFrame* work_frame = &frame;
+        if (frame.format == CapturePixelFormat::kRaw12P) {
+            std::vector<uint8_t> grey8;
+            int ped12 = -1;
+            const uint32_t preview_dgain = std::clamp<uint32_t>(scfg.shot_analogue_gain, 4u, 16u);
+            if (!V4L2Mira220Backend::UnpackRaw12PToScaledGrey8(
+                    frame.data.data(), frame.width, frame.height, frame.bytes_per_line,
+                    preview_dgain, grey8, &ped12)) {
+                return out;
+            }
+            unpacked_storage = frame;
+            unpacked_storage.format = CapturePixelFormat::kGrey8;
+            unpacked_storage.bytes_per_line = frame.width;
+            unpacked_storage.bytes_used = static_cast<uint32_t>(grey8.size());
+            unpacked_storage.pedestal12 = ped12;
+            unpacked_storage.digital_gain = preview_dgain;
+            unpacked_storage.data = std::move(grey8);
+            work_frame = &unpacked_storage;
+        }
+        if (work_frame->bytes_per_line < work_frame->width ||
+            work_frame->data.size() < static_cast<size_t>(work_frame->bytes_per_line) * static_cast<size_t>(work_frame->height)) {
+            return out;
+        }
+        cv::Mat gray(static_cast<int>(work_frame->height), static_cast<int>(work_frame->width), CV_8UC1,
+                     const_cast<uint8_t*>(work_frame->data.data()), static_cast<size_t>(work_frame->bytes_per_line));
+        const CameraOperatingMode cur_mode = backend.GetMode();
+        const bool is_preview = (cur_mode == CameraOperatingMode::kFreeRunningPreview ||
+                                 cur_mode == CameraOperatingMode::kFreeRunningRaw12Cal);
+        const auto raw_boxes = detector->DetectGray(gray);
         std::vector<BallDetection2D> raw_dets;
         raw_dets.reserve(raw_boxes.size());
         for (const auto& d : raw_boxes) {
@@ -1043,8 +1090,167 @@ static void RunBoardV4SessionLoop() {
         }
         out.reserve(raw_dets.size());
         for (const auto& b : raw_dets) {
-            const RefinedBallCircle refined = RefineBallCircleSubpixel(frame, b, {}, &raw_dets);
-            out.push_back(refined.detection);
+            if (is_preview) {
+                out.push_back(b);
+            } else {
+                const RefinedBallCircle refined = RefineBallCircleSubpixel(*work_frame, b, {}, &raw_dets);
+                out.push_back(refined.detection);
+            }
+        }
+
+        // Only write annotated Ready-Zone live preview JPEGs while in free-running preview
+        // (zero latency impact on slave-triggered shot captures, zero lease contention with pitrac-camd).
+        if (is_preview) {
+            const size_t cam_idx = (role == CameraRole::kCam0) ? 0u : 1u;
+            const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (now_ms - last_ready_preview_ms[cam_idx] >= 180) {
+                last_ready_preview_ms[cam_idx] = now_ms;
+                const int W = static_cast<int>(work_frame->width);
+                const int H = static_cast<int>(work_frame->height);
+                // Display-only gentle p97 contrast lift (never alters YOLO26 input).
+                cv::Mat vis_gray = gray;
+                std::vector<uint8_t> samp;
+                samp.reserve((static_cast<size_t>(H) / 16u + 1u) * (static_cast<size_t>(W) / 16u + 1u));
+                for (int y = 0; y < H; y += 16) {
+                    const uint8_t* row = gray.ptr<uint8_t>(y);
+                    for (int x = 0; x < W; x += 16) samp.push_back(row[x]);
+                }
+                if (!samp.empty()) {
+                    const size_t p05_i = samp.size() / 20u;
+                    const size_t p97_i = (samp.size() * 97u) / 100u;
+                    std::nth_element(samp.begin(), samp.begin() + p05_i, samp.end());
+                    const double lo = static_cast<double>(samp[p05_i]);
+                    std::nth_element(samp.begin(), samp.begin() + p97_i, samp.end());
+                    const double hi = static_cast<double>(samp[p97_i]);
+                    if (hi > lo + 4.0 && hi < 190.0) {
+                        const double scale = std::min(5.0, 220.0 / (hi - lo));
+                        gray.convertTo(vis_gray, CV_8UC1, scale, -lo * scale);
+                    }
+                }
+                cv::Mat vis;
+                cv::cvtColor(vis_gray, vis, cv::COLOR_GRAY2BGR);
+
+                // Draw exact P6 Ready-for-Hit 3D perspective mat trapezoid (when calibrated)
+                // or 2D fallback rectangle so what you see matches IsBallInReadyZone3D 1-to-1!
+                const auto& rg = scfg.ready_gate;
+                std::vector<Vec2d> sheet_seg;
+                const std::vector<Vec2d> poly3d = rg.use_3d_physical_zone
+                    ? ProjectReadyZoneMatPolygon(role, rig, rg, &sheet_seg)
+                    : std::vector<Vec2d>{};
+
+                if (poly3d.size() == 4) {
+                    std::vector<cv::Point> pts;
+                    pts.reserve(4);
+                    for (const auto& p : poly3d) {
+                        pts.emplace_back(static_cast<int>(std::lround(p[0])),
+                                         static_cast<int>(std::lround(p[1])));
+                    }
+                    cv::Mat overlay = vis.clone();
+                    cv::fillConvexPoly(overlay, pts, cv::Scalar(40, 195, 40), cv::LINE_AA);
+                    cv::addWeighted(overlay, 0.22, vis, 0.78, 0.0, vis);
+                    cv::polylines(vis, pts, true, cv::Scalar(55, 255, 75), 4, cv::LINE_AA);
+
+                    // Label near/far depth edges right on the trapezoid!
+                    const cv::Point lbl_pt(
+                        std::clamp((pts[0].x + pts[1].x) / 2 - 220, 16, std::max(16, W - 360)),
+                        std::clamp(std::min(pts[1].y, pts[2].y) - 18, 76, H - 24));
+                    cv::putText(vis, "3D HIT ZONE (270-530mm)", lbl_pt,
+                                cv::FONT_HERSHEY_SIMPLEX, 0.85, cv::Scalar(75, 255, 110), 2, cv::LINE_AA);
+
+                    if (sheet_seg.size() == 2) {
+                        const cv::Point sp0(static_cast<int>(std::lround(sheet_seg[0][0])),
+                                            static_cast<int>(std::lround(sheet_seg[0][1])));
+                        const cv::Point sp1(static_cast<int>(std::lround(sheet_seg[1][0])),
+                                            static_cast<int>(std::lround(sheet_seg[1][1])));
+                        cv::line(vis, sp0, sp1, cv::Scalar(0, 220, 255), 4, cv::LINE_AA);
+                        const cv::Point st_pt(
+                            std::clamp(sp1.x + 14, 16, std::max(16, W - 310)),
+                            std::clamp(sp1.y + 8, 80, H - 24));
+                        cv::putText(vis, "LIGHT SHEET", st_pt,
+                                    cv::FONT_HERSHEY_SIMPLEX, 0.85, cv::Scalar(0, 220, 255), 2, cv::LINE_AA);
+                    }
+                } else {
+                    int x0 = 0;
+                    int x1 = W - 1;
+                    int sx = -1;
+                    if (rg.sheet_x_boundary_px > 0.0) {
+                        sx = std::clamp(static_cast<int>(std::lround(rg.sheet_x_boundary_px)), 0, W - 1);
+                        if (rg.tee_side_is_left) {
+                            x1 = sx;
+                        } else {
+                            x0 = sx;
+                        }
+                    }
+                    if (x1 > x0) {
+                        cv::Mat overlay = vis.clone();
+                        cv::rectangle(overlay, cv::Point(x0, 0), cv::Point(x1, H - 1),
+                                      cv::Scalar(40, 190, 40), cv::FILLED);
+                        cv::addWeighted(overlay, 0.16, vis, 0.84, 0.0, vis);
+                        cv::rectangle(vis, cv::Point(x0 + 2, 2), cv::Point(x1 - 2, H - 3),
+                                      cv::Scalar(50, 235, 50), 4);
+                    }
+                    if (sx >= 0) {
+                        cv::line(vis, cv::Point(sx, 0), cv::Point(sx, H - 1),
+                                 cv::Scalar(0, 220, 255), 4, cv::LINE_AA);
+                        const int tx = std::clamp(sx + 12, 10, std::max(10, W - 320));
+                        cv::putText(vis, "SHEET LIMIT x=" + std::to_string(sx), cv::Point(tx, 92),
+                                    cv::FONT_HERSHEY_SIMPLEX, 0.9, cv::Scalar(0, 220, 255), 2, cv::LINE_AA);
+                    }
+                }
+
+                bool any_ready = false;
+                for (const auto& b : out) {
+                    ReadyBall3DInfo b3d{};
+                    const bool ok = rg.use_3d_physical_zone
+                                        ? IsBallInReadyZone3D(b, role, rig, rg, &b3d)
+                                        : IsBallInReadyZone(b, rg);
+                    if (ok) any_ready = true;
+                    const cv::Scalar color = ok ? cv::Scalar(40, 255, 60) : cv::Scalar(0, 165, 255);
+                    const cv::Point ctr(static_cast<int>(std::lround(b.cx_px)),
+                                        static_cast<int>(std::lround(b.cy_px)));
+                    const int rad = std::max(4, static_cast<int>(std::lround(b.radius_px)));
+                    cv::circle(vis, ctr, rad, color, 5, cv::LINE_AA);
+                    cv::circle(vis, ctr, 5, color, cv::FILLED);
+                    std::string tag = b3d.reason.empty() ? (ok ? "READY" : "OUT") : b3d.reason;
+                    if (b3d.valid_3d) {
+                        tag += " d=" + std::to_string(static_cast<int>(std::lround(b3d.depth_m * 1000.0))) +
+                               "mm beh=" + std::to_string(static_cast<int>(std::lround(b3d.behind_sheet_m * 1000.0))) + "mm";
+                    } else {
+                        tag += " cx=" + std::to_string(static_cast<int>(std::lround(b.cx_px))) +
+                               " r=" + std::to_string(rad);
+                    }
+                    const int lx = std::clamp(ctr.x - rad, 10, std::max(10, W - 460));
+                    const int ly = std::clamp(ctr.y - rad - 12, 68, H - 16);
+                    cv::putText(vis, tag, cv::Point(lx, ly),
+                                cv::FONT_HERSHEY_SIMPLEX, 0.80, color, 2, cv::LINE_AA);
+                }
+
+                const std::string banner =
+                    std::string(role == CameraRole::kCam0 ? "CAM0" : "CAM1") +
+                    " READY FEED (" + SessionModeName(scfg.mode) + ") | dets=" +
+                    std::to_string(out.size()) + (any_ready ? " | READY" : " | WAITING");
+                cv::rectangle(vis, cv::Point(0, 0), cv::Point(W - 1, 52), cv::Scalar(16, 16, 16), cv::FILLED);
+                cv::putText(vis, banner, cv::Point(16, 36), cv::FONT_HERSHEY_SIMPLEX, 0.95,
+                            any_ready ? cv::Scalar(60, 255, 80) : cv::Scalar(220, 230, 240), 2, cv::LINE_AA);
+
+                cv::Mat small;
+                cv::resize(vis, small, cv::Size(W / 2, H / 2), 0, 0, cv::INTER_AREA);
+                std::vector<uint8_t> jpg;
+                if (cv::imencode(".jpg", small, jpg, {cv::IMWRITE_JPEG_QUALITY, 80}) && !jpg.empty()) {
+                    const std::string role_name = (role == CameraRole::kCam0) ? "cam0" : "cam1";
+                    const std::string tmp_path = img_dir + "/.v4_ready_" + role_name + ".jpg.tmp";
+                    const std::string dst_path = img_dir + "/v4_ready_" + role_name + ".jpg";
+                    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+                    if (ofs.is_open()) {
+                        ofs.write(reinterpret_cast<const char*>(jpg.data()), static_cast<std::streamsize>(jpg.size()));
+                        ofs.close();
+                        if (ofs.good()) {
+                            (void)::rename(tmp_path.c_str(), dst_path.c_str());
+                        }
+                    }
+                }
+            }
         }
         return out;
     };
@@ -1102,6 +1308,69 @@ static void RunBoardV4SessionLoop() {
         }
         return sp_out;
     };
+    const char* c4_env = std::getenv("PITRAC_V4_ENABLE_C4_FALLBACK");
+    const bool enable_c4 = !(c4_env && (*c4_env == '0' || *c4_env == 'f' || *c4_env == 'F'));
+    if (enable_c4) {
+        GS_LOG_MSG(info, "Board v4 C4 Pass-2 stereo-corroborated wide spin fallback ENABLED");
+        hooks.spin_wide_fallback_on_bundle = [&spin_predictor](
+            const JoinedShotBundle& bundle,
+            CameraRole role,
+            const BallDetection2D& det1,
+            const BallDetection2D& det2,
+            const Vec3d& view_offset_1_deg,
+            const Vec3d& view_offset_2_deg,
+            const Mat3d* seed_R_mid) -> SpinPredictionOutput {
+            SpinPredictionOutput sp_out{};
+            if (!spin_predictor || !spin_predictor->IsInitialized()) return sp_out;
+            const std::optional<RawFrame>& opt_frame =
+                (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
+            if (!opt_frame.has_value() || !opt_frame->valid) return sp_out;
+            int side1 = 0, side2 = 0;
+            float r1 = 0.0f, r2 = 0.0f;
+            std::vector<uint8_t> buf1, buf2;
+            if (!ExtractSquareBallCrop(*opt_frame, det1.cx_px, det1.cy_px, det1.radius_px, side1, r1, buf1) ||
+                !ExtractSquareBallCrop(*opt_frame, det2.cx_px, det2.cy_px, det2.radius_px, side2, r2, buf2)) {
+                return sp_out;
+            }
+            cv::Mat crop1(side1, side1, CV_8UC1, buf1.data());
+            cv::Mat crop2(side2, side2, CV_8UC1, buf2.data());
+            if (side1 != side2) {
+                const int target_side = std::max(side1, side2);
+                if (side1 != target_side) {
+                    r1 *= static_cast<float>(target_side) / static_cast<float>(side1);
+                    cv::resize(crop1, crop1, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+                }
+                if (side2 != target_side) {
+                    r2 *= static_cast<float>(target_side) / static_cast<float>(side2);
+                    cv::resize(crop2, crop2, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+                }
+            }
+            cv::Matx33d seed_cv = cv::Matx33d::eye();
+            const cv::Matx33d* seed_ptr = nullptr;
+            if (seed_R_mid != nullptr) {
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        seed_cv(r, c) = (*seed_R_mid)[static_cast<size_t>(r)][static_cast<size_t>(c)];
+                seed_ptr = &seed_cv;
+            }
+            cv::Matx33d R_mid = cv::Matx33d::eye();
+            float margin = 0.0f;
+            const SpinPredictor::Result res = spin_predictor->PredictContinuousWideFallback(
+                crop1, r1, crop2, r2,
+                cv::Vec3d(view_offset_1_deg[0], view_offset_1_deg[1], view_offset_1_deg[2]),
+                cv::Vec3d(view_offset_2_deg[0], view_offset_2_deg[1], view_offset_2_deg[2]),
+                &R_mid, &margin, seed_ptr);
+            sp_out.ok = std::isfinite(res.match_score) && !res.z_used_fallback;
+            sp_out.match_score = res.match_score;
+            sp_out.peak_margin = margin;
+            for (int r = 0; r < 3; ++r) {
+                for (int c = 0; c < 3; ++c) {
+                    sp_out.R_mid[static_cast<size_t>(r)][static_cast<size_t>(c)] = R_mid(r, c);
+                }
+            }
+            return sp_out;
+        };
+    }
     hooks.save_images = [&img_dir](const JoinedShotBundle& bundle) {
         std::vector<std::string> saved;
         std::string safe_key = bundle.event_key;

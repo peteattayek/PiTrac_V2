@@ -439,16 +439,41 @@ gate passes without regressing valid-output rate or any other metric.
 
 ---
 
-## 9. Milestone 1 Result & Current Status (Rev 8 — 2026-12-11)
+## 9. Empirical Decision Log & Current Status (Rev 8 — 2026-12-11)
 
-- **Capture stack frozen at Rev 7** (`23/23` C++20 MSVC `/W4 /WX` & ARM64 GCC `-Werror`, `12/12` web integration tests, `0` doc-link issues).
-- **Milestone 1 COMPLETE — `C1-pregate` ONLY: `KEEP` (verified & installed on `pitrac2`):**
-  - Shared `PassesSpinPreGates(...)` helper added in `v2_spin_estimator.hpp/.cpp` and called before `spin_predict_fn` in `v2_shot_pipeline.cpp` (zero crop/resize/model/threshold changes).
-  - Warmed quiet-CPU Pi 5 A/B (`pitrac_v4_replay`, `warmup=2`, `runs=5`, `rig sha256=326af9cabf71d675`):
-    - **`Dec10_q1_g14` (`47.083 mph / 14.468° / +5.185°`):** 100% exact parity, `spin_calls 4 -> 2` (`failing_pregate 2 -> 0`), spin `563.2 -> 317.4 ms`, end-to-end **`694.0 -> 448.2 ms` (`-245.9 ms` / `-35.4%`)**.
-    - **`Dec10_q2_g7` (`46.718 mph / 14.239° / +1.341°`):** 100% exact parity, `spin_calls 4 -> 2` (`failing_pregate 2 -> 0`), spin `601.7 -> 307.8 ms`, end-to-end **`732.6 -> 438.2 ms` (`-294.4 ms` / `-40.2%`)**.
-    - **`Dec9_q7_g7` (`54.417 mph / 13.304° / +13.825°`):** 100% exact parity, `spin_calls 4 -> 0` (`failing_pregate 4 -> 0`), spin `613.1 -> 0.0 ms`, end-to-end **`744.5 -> 131.0 ms` (`-613.5 ms` / `-82.4%`)**.
-  - Installed on `pitrac2` with SHA-256 parity (`pitrac_lm` `57143306…a69c`, `pitrac_v4_replay` `aff2a8c6…ed3f`).
-- **Next Concrete Milestone:** Complete `12°` P4 RAW12 ChArUco stereo calibration, capture 5–10 lossless `.raw12` live pilot shots on `1.71` (`dataset_yaw12_v1`, `gain=8`) to verify `.raw12 -> _grey8.pgm` bit-exact replay + `LIVE_PARITY: EXACT_MATCH`, and profile the next single A/B candidate.
+- **Capture stack frozen at Rev 7** (`23/23` C++20 MSVC `/W4 /WX` & ARM64 GCC `-Werror`, `13/13` web integration tests, `0` doc-link issues).
+- **Phase 0 Live Replay Gate — `PASS` (5/5 `12°` `1.71` `mode=lut` `gain=8` lossless bundles in `dataset_yaw12_v1`, `rig_sha256=3e865e71b59128a5`):**
+  - All 5 live shots (`q9_g1`..`q13_g5`) solved `5/5` matched 3D balls (`STEREO_SOLVED`, `publish_eligible=1`, 5-pulse ballistic 3D RMS `0.44–1.26 mm`, LOPO `0.71–1.81 mm`) with **first two live published 3D spin shots**:
+    - `q9_g1`: `31.29 mph / VLA 21.52° / HLA +0.26°` · **Spin `1,892` back / `-121` side (`1,901 RPM`)** (`CAM0` `1,901` vs `CAM1` `2,020 RPM`).
+    - `q13_g5`: `48.45 mph / VLA 16.25° / HLA +3.82°` · **Spin `2,406` back / `-1,099` side (`2,658 RPM`)** — independent temporal agreement across distinct intervals `P(0→1)` `2.81 ms` (`2,658 RPM`) vs `P(1→2)` `3.14 ms` (`2,656 RPM`, **`2 RPM` / `0.08%`**!).
+  - `pitrac_v4_replay --use-raw12` verified **`10/10` cameras `BIT_EXACT`** (`.raw12 → _grey8.pgm`), immutable `rig_sha256`, and **`5/5` `LIVE_PARITY: EXACT_MATCH`**.
+- **Experiment #1 — `C1-pregate` ONLY (`PassesSpinPreGates` in `v2_spin_estimator.*` / `v2_shot_pipeline.cpp`): `KEEP` (installed on `pitrac2`):**
+  - Zero wasted `SpinPredictor` calls (`calls_failing_pregate = 0` on all 8 real shots); `Dec10 q1/q2` dropped `694 → 448 ms` (`-35.4%`) and `733 → 438 ms` (`-40.2%`), `Dec9 q7` dropped `744 → 131 ms` (`-82.4%`), 100% exact parity.
+- **Experiment #2 — `C1-refine-fast` (exact deterministic SoA + single-pass interior bilinear + OpenMP `RefineRotation` in `spin_surface.cpp`): `KEEP` (installed on `pitrac2`):**
+  - Profiling revealed `RefineRotation` (`854` single-threaded candidates) consumed `~115 ms / call` (`>90%` of spin time; `MakeSurfaceInput` `2.5 ms`, NCNN `< 10 ms`).
+  - Quiet-CPU warmed Pi 5 A/B (`warmup=2, runs=5`) across all 7 real stereo shots (`q9..q13` + `Dec10 q1/q2`): **`100.000% EXACT_MATCH`** (`0.000 RPM` delta on `q9_g1` `1901.370 RPM` & `q13_g5` `2657.745 RPM`) with **`5.0×–5.6×` faster spin stage**:
+    - `q9_g1` (live spin): `252.1 → 48.4 ms` spin, **`384.5 → 181.4 ms`** total (`-52.8%`).
+    - `q10_g2` (4 calls): `448.4 → 81.9 ms` spin, **`581.0 → 214.7 ms`** total (`-63.0%`).
+    - `q11_g3` (2 calls): `190.4 → 38.0 ms` spin, **`322.7 → 170.4 ms`** total (`-47.2%`).
+    - `q12_g4` (1 call): `134.7 → 24.0 ms` spin, **`266.4 → 156.9 ms`** total (`-41.1%`).
+    - `q13_g5` (live spin): `266.5 → 50.8 ms` spin, **`399.6 → 183.4 ms`** total (`-54.1%`).
+    - `Dec10 q1/q2` cumulative vs pre-`C1` baseline: **`694 → 187.7 ms`** (`3.7×`) and **`733 → 188.9 ms`** (`3.9×`).
+  - Installed on `pitrac2` with SHA-256 parity (`pitrac_lm` `002e6667…b48e`, `pitrac_v4_replay` `d8777fa7…dba7`).
+- **Offline Evaluation — `A3a` Analytical Silhouette Inverse: `DEFERRED` pending Batch `1A` static 3D truth:**
+  - Improved Sampson error on `20/25` real moving balls (`median 0.848 → 0.787 px`, RMS `1.458 → 1.424 px`), neutral on 5-pulse moving ballistic RMS (`0.749 → 0.749 mm`, LOPO `1.145 → 1.146 mm`) because limb-center jitter dominates. Re-evaluate once Batch `1A` static off-axis truth is collected.
+- **Experiment #3 — `A1a` Bit-Exact `CV11` `NCNNDetector::DetectGray` (`ncnn_detector.*`, `lm_main.cpp`, `v4_replay_cli.cpp`, `v4_camd_main.cpp`): `KEEP` (staged & A/B-proven on `pitrac2`; ready to install on next Pi power-on):**
+  - Caught that OpenCV ARM64 NEON `cv::resize(CV_8UC1, ..., INTER_LINEAR)` differs by `max_diff = 2 DN` (`54,556` px) from `CV_8UC3` `INTER_LINEAR`, shifting a raw unrefined YOLO26 box on `q9_g1` by `1.28 px` and dropping Stage-1 spin!
+  - Replaced with a cached 1-channel `11-bit` fixed-point bilinear resize matching OpenCV `CV_8UC3` `INTER_LINEAR` **bit-for-bit (`diff_px = 0, max_diff = 0` across all `337,824` pixels)** and fused `1/255.0f` plane emission + plane `memcpy` (zero `6.72 MB` `GRAY2BGR`, zero 3-channel resize, zero `BGR2RGB`).
+  - Quiet-CPU warmed Pi 5 A/B (`warmup=2, runs=5`) across all 7 real `12°` stereo shots (`q9..q13, q20, q21`): **`7/7` (`100.000%`) `LIVE_PARITY: EXACT_MATCH`** (`0.000 mph`, `0.000°`, `0.000 RPM` delta) with **`2.20×–2.31×` faster preprocessing** (`11.4–11.9 ms → 5.07–5.19 ms` combined `cam0+cam1`), cutting end-to-end live 3D spin latency to **`173.5 ms` (`q9_g1`, `-5.9 ms`)** and **`176.4 ms` (`q13_g5`, `-7.4 ms`)**, and non-spin `q21_g10` to **`124.7 ms` (`-7.4 ms`)**.
+- **Operational Reliability Fix — `2.0 s` Post-Live-Shot Re-Arm Cooldown (`v4_shot_session.*`, `lm_main.cpp`, `test_v4_pipeline.cpp` Test `22d`): `KEEP` (local + ARM64 `23/23` PASS; ready to install on next Pi power-on):**
+  - Multi-club `P6`-OFF session (`detect path 39.90 mm`, `q14..q22`) verified `detect path 39.9` matched stereo speed to **`1.5%–1.7%`** on wedges `q20`/`q21`, and uncovered an 11 s J7 Ready LED blackout (`4/4` times) caused by re-arming `~95 ms` after a `9 A` burst while Board 5's `HPF_TRACK` photodiode (`τ = 0.653 s`) was still pegged flat at `4095` → `SHOT_DISARM_SETTLE_ADC_INIT` (`shot.c:1578–1596`).
+  - Added configurable `post_live_shot_rearm_cooldown_ms` (`2000 ms` default in `lm_main.cpp`, overridable via `PITRAC_V4_POST_LIVE_COOLDOWN_MS`, `0` default in unit tests) so photodiode HPF decays `~3τ` (`95%`) before `shot arm live` (J7 green in `~2.6 s` instead of `11.1 s`), plus a Firmware `1.72` rail-guard handoff spec.
+- **Experiment #4 — `C4` Pass-2 Stereo-Corroborated Wide Spherical Spin Fallback + 3D Stereo Seed Transfer (`spin_surface.*`, `spin_predictor.*`, `v2_shot_pipeline.*`, `v4_shot_session.*`, `lm_main.cpp`, `v4_replay_cli.cpp`, Test `22e`): `KEEP` (enabled by default & installed on `pitrac2`; override with `PITRAC_V4_ENABLE_C4_FALLBACK=0`):**
+  - Diagnosed why Stage-1 NCNN missed genuine `< 60°` rotations on **`q20_g8`** (`47.1°` / `2,124/-179 RPM`) and **`q10_g2`** (`2,171/-1,104 RPM`), caught that blurring a zero-mean band-pass DoG cancels dimple lobes (replaced with unblurred stride-2 `6° Z × 8° XY` coarse grid + top-2 full-res refinements), and added sensor-agnostic **3D rigid-body stereo seed transfer** (`CAM1 ↔ CAM0` via $R_{\text{world}}$ projection into peer camera's midpoint basis).
+  - Full 20-bundle `dataset_yaw12_v1` A/B on `pitrac2`: **doubled live 3D spin recovery `2/7 → 4/7` (`28.6% → 57.1%`)** (`q10_g2`: `2,171 / -1,104 RPM`; `q20_g8`: `2,124 / -179 RPM`, stereo-corroborated across `CAM0` & `CAM1`!), **`0.0 ms` overhead** on Stage-1 locks (`q9_g1`: `172.8 ms`, `q13_g5`: `176.0 ms`, `EXACT_MATCH`), and **0 false locks** across all 16 other dry/unrecoverable/putt/graze/driver bundles!
+- **Key Operational & Next-Experiment Findings from Multi-Club Session (`q9..q22`):**
+  1. **`detect path 39.90 mm` verified on `12°` trigger mount:** Wedge shots `q20` (`31.8 mph / +22.9°`) and `q21` (`35.6 mph / +17.6°`) matched stereo speed to `+1.7%` and `+1.5%`.
+  2. **Driver far-tee optical misses + putter `< 4 m/s` LUT floor + dark-garage `P6`:** Logged concrete Firmware `1.72` handoff specs (strictly untouched `Hardware/firmware/`) for (a) `SHOT_SETTLING` `4095` rail guard, (b) `U16` (`ch7`) acoustic backup trigger (`mic=backup`) to catch far-teed drivers (`500–650 mm` out where optical `1/r⁴` drops below threshold), (c) low-speed `1–3 m/s` putter LUT bins, and (d) hardware-synced `10 µs` (`0.09 mC`) dark-garage `P6` stereo ready-probe.
+  3. **Next latency lever (`A1b` async JPEG + `A1c`/`A1d` YOLO26):** YOLO26 inference (`114 ms`, `66%` of the new `173.5 ms` live-spin total) is now the dominant remaining cost.
 
 

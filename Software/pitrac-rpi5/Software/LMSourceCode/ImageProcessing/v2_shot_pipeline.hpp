@@ -39,6 +39,8 @@ struct SpinPredictionOutput {
     bool ok = false;
     Mat3d R_mid = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
     float match_score = 0.0f;
+    // Optional distinct-peak margin (best_score - second_best_score) for Pass-2 wide search.
+    float peak_margin = 0.0f;
 };
 
 // Callback invoked by V2ShotPipeline to predict same-camera rotation R_mid between
@@ -49,6 +51,16 @@ using SameCameraSpinPredictFn = std::function<SpinPredictionOutput(
     const BallDetection2D& det2,
     const Vec3d& view_offset_1_deg,
     const Vec3d& view_offset_2_deg)>;
+
+// Optional C4 Pass-2 wide spherical fallback callback accepting an optional peer-camera
+// 3D-projected midpoint rotation seed (nullptr for initial unseeded wide search).
+using SameCameraSpinWidePredictFn = std::function<SpinPredictionOutput(
+    CameraRole role,
+    const BallDetection2D& det1,
+    const BallDetection2D& det2,
+    const Vec3d& view_offset_1_deg,
+    const Vec3d& view_offset_2_deg,
+    const Mat3d* seed_R_mid)>;
 
 struct V2ShotPipelineConfig {
     double max_sampson_px = 2.5;
@@ -101,7 +113,8 @@ V2ProcessedShot ProcessJoinedShotBundle(
     const std::vector<BallDetection2D>& cam1_detections,
     const V2ShotPipelineConfig& cfg = {},
     const SameCameraSpinPredictFn& spin_predict_fn = nullptr,
-    const std::vector<std::string>& image_filenames = {});
+    const std::vector<std::string>& image_filenames = {},
+    const SameCameraSpinWidePredictFn& spin_wide_fallback_fn = nullptr);
 
 // Serialize a V2ProcessedShot to the exact JSON body expected by POST /api/internal/shot-result.
 // Never synthesizes fake zeros for invalid/unavailable metrics (emits JSON null + validity=false).

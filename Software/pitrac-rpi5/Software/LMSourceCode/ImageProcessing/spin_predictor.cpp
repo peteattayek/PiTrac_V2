@@ -203,6 +203,66 @@ SpinPredictor::Result SpinPredictor::PredictContinuous(
 #endif
 }
 
+SpinPredictor::Result SpinPredictor::PredictContinuousWideFallback(
+    const cv::Mat& raw_ball_1, float radius_1,
+    const cv::Mat& raw_ball_2, float radius_2,
+    const cv::Vec3d& view_rotation_1_deg,
+    const cv::Vec3d& view_rotation_2_deg,
+    cv::Matx33d* out_R_mid,
+    float* out_peak_margin,
+    const cv::Matx33d* seed_R_mid) {
+
+    Result result;
+    if (out_peak_margin != nullptr) *out_peak_margin = 0.0f;
+    if (!initialized_ || raw_ball_1.empty() || raw_ball_2.empty()) {
+        if (out_R_mid != nullptr) *out_R_mid = cv::Matx33d::eye();
+        result.match_score = -1.0f;
+        result.z_used_fallback = true;
+        return result;
+    }
+
+    auto t_start = std::chrono::high_resolution_clock::now();
+    const int s = config_.input_size;
+    const auto input1 = spin_surface::MakeSurfaceInput(raw_ball_1, radius_1, s);
+    const auto input2 = spin_surface::MakeSurfaceInput(raw_ball_2, radius_2, s);
+
+    cv::Matx33d local_seed = cv::Matx33d::eye();
+    const cv::Matx33d* local_seed_ptr = nullptr;
+    if (seed_R_mid != nullptr) {
+        // Invert ComposeSpinAtMidpoint: R_mid = R_v2 * R_local * R_v1^T -> R_local = R_v2^T * R_mid * R_v1.
+        const auto R_v1 = spin_surface::EulerToMatrix(
+            view_rotation_1_deg[0], view_rotation_1_deg[1], view_rotation_1_deg[2]);
+        const auto R_v2 = spin_surface::EulerToMatrix(
+            view_rotation_2_deg[0], view_rotation_2_deg[1], view_rotation_2_deg[2]);
+        local_seed = R_v2.t() * (*seed_R_mid) * R_v1;
+        local_seed_ptr = &local_seed;
+    }
+
+    const auto ws = spin_surface::SearchRotationWide(
+        input1, input2, static_cast<double>(config_.z_fallback_threshold), 24.0, 0.35f, 0.08f, local_seed_ptr);
+
+    v4::Mat3d local{};
+    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) local[r][c] = ws.R(r, c);
+    const auto mid = v4::ComposeSpinAtMidpoint(local,
+        {view_rotation_1_deg[0], view_rotation_1_deg[1], view_rotation_1_deg[2]},
+        {view_rotation_2_deg[0], view_rotation_2_deg[1], view_rotation_2_deg[2]});
+    cv::Matx33d R_mid;
+    for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) R_mid(r, c) = mid[r][c];
+    if (out_R_mid != nullptr) *out_R_mid = R_mid;
+    if (out_peak_margin != nullptr) *out_peak_margin = ws.peak_margin;
+
+    const cv::Vec3d euler = spin_surface::MatrixToEuler(R_mid);
+    result.x_deg = euler[0];
+    result.y_deg = euler[1];
+    result.z_deg = euler[2];
+    result.match_score = ws.best_score;
+    result.z_used_fallback = (std::abs(result.z_deg) > config_.z_fallback_threshold);
+
+    auto t_end = std::chrono::high_resolution_clock::now();
+    result.inference_ms = std::chrono::duration<float, std::milli>(t_end - t_start).count();
+    return result;
+}
+
 cv::Matx33d SpinPredictor::GramSchmidt(const float* r6d) {
     double a1[3] = { r6d[0], r6d[1], r6d[2] };
     double a2[3] = { r6d[3], r6d[4], r6d[5] };

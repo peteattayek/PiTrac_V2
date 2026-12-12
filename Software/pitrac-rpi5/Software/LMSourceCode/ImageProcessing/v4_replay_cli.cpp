@@ -320,6 +320,7 @@ void PrintUsage(const char* argv0) {
               << "  --spin-dir DIR    (default /etc/pitrac/models/spin-predictor)\n"
               << "  --rig PATH        (override rig.json path)\n"
               << "  --use-raw12       (unpack cam0/1.raw12 instead of reading cam0/1_grey8.pgm)\n"
+              << "  --c4-fallback     (opt-in C4 Pass-2 stereo-corroborated wide spin fallback)\n"
               << "  --runs N          (timed iterations after warmup, default 5)\n"
               << "  --warmup W        (untimed warmup iterations, default 2)\n";
 }
@@ -332,6 +333,7 @@ int main(int argc, char** argv) {
     std::string yolo_dir = "/etc/pitrac/models/yolo26-ball-detector";
     std::string spin_dir = "/etc/pitrac/models/spin-predictor";
     bool use_raw12 = false;
+    bool enable_c4_fallback = false;
     int runs = 5;
     int warmup = 2;
 
@@ -359,6 +361,8 @@ int main(int argc, char** argv) {
             if (!need_val(spin_dir)) { PrintUsage(argv[0]); return 2; }
         } else if (a == "--use-raw12") {
             use_raw12 = true;
+        } else if (a == "--c4-fallback") {
+            enable_c4_fallback = true;
         } else if (a == "--runs") {
             std::string s;
             if (!need_val(s)) { PrintUsage(argv[0]); return 2; }
@@ -586,16 +590,11 @@ int main(int argc, char** argv) {
                                      double& post_ms,
                                      double& ref_ms) {
         std::vector<BallDetection2D> out;
-        auto t0 = std::chrono::steady_clock::now();
         cv::Mat gray(static_cast<int>(frame.height), static_cast<int>(frame.width), CV_8UC1,
                      const_cast<uint8_t*>(frame.data.data()), static_cast<size_t>(frame.bytes_per_line));
-        cv::Mat bgr;
-        cv::cvtColor(gray, bgr, cv::COLOR_GRAY2BGR);
-        auto t_cvt = std::chrono::steady_clock::now();
-
         NCNNDetector::PerformanceMetrics pm{};
-        const auto raw_boxes = detector.Detect(bgr, &pm);
-        cvt_pre_ms = std::chrono::duration<double, std::milli>(t_cvt - t0).count() + pm.preprocessing_ms;
+        const auto raw_boxes = detector.DetectGray(gray, &pm);
+        cvt_pre_ms = pm.preprocessing_ms;
         inf_ms = pm.inference_ms;
         post_ms = pm.postprocessing_ms;
 
@@ -689,8 +688,68 @@ int main(int argc, char** argv) {
             return sp_out;
         };
 
+        SameCameraSpinWidePredictFn spin_wide_cb;
+        if (enable_c4_fallback) {
+            spin_wide_cb = [&](CameraRole role,
+                               const BallDetection2D& d1,
+                               const BallDetection2D& d2,
+                               const Vec3d& v1_deg,
+                               const Vec3d& v2_deg,
+                               const Mat3d* seed_R_mid) -> SpinPredictionOutput {
+                SpinPredictionOutput sp_out{};
+                if (!spin_ok) return sp_out;
+                const auto& opt_f = (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
+                if (!opt_f.has_value() || !opt_f->valid) return sp_out;
+                auto ts0 = std::chrono::steady_clock::now();
+                int side1 = 0, side2 = 0;
+                float rad1 = 0.0f, rad2 = 0.0f;
+                std::vector<uint8_t> buf1, buf2;
+                if (!ExtractSquareBallCrop(*opt_f, d1.cx_px, d1.cy_px, d1.radius_px, side1, rad1, buf1) ||
+                    !ExtractSquareBallCrop(*opt_f, d2.cx_px, d2.cy_px, d2.radius_px, side2, rad2, buf2)) {
+                    return sp_out;
+                }
+                cv::Mat crop1(side1, side1, CV_8UC1, buf1.data());
+                cv::Mat crop2(side2, side2, CV_8UC1, buf2.data());
+                if (side1 != side2) {
+                    const int target_side = std::max(side1, side2);
+                    if (side1 != target_side) {
+                        rad1 *= static_cast<float>(target_side) / static_cast<float>(side1);
+                        cv::resize(crop1, crop1, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+                    }
+                    if (side2 != target_side) {
+                        rad2 *= static_cast<float>(target_side) / static_cast<float>(side2);
+                        cv::resize(crop2, crop2, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+                    }
+                }
+                cv::Matx33d seed_cv = cv::Matx33d::eye();
+                const cv::Matx33d* seed_ptr = nullptr;
+                if (seed_R_mid != nullptr) {
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c < 3; ++c)
+                            seed_cv(r, c) = (*seed_R_mid)[static_cast<size_t>(r)][static_cast<size_t>(c)];
+                    seed_ptr = &seed_cv;
+                }
+                cv::Matx33d R_mid = cv::Matx33d::eye();
+                float margin = 0.0f;
+                const SpinPredictor::Result res = spin_predictor.PredictContinuousWideFallback(
+                    crop1, rad1, crop2, rad2,
+                    cv::Vec3d(v1_deg[0], v1_deg[1], v1_deg[2]),
+                    cv::Vec3d(v2_deg[0], v2_deg[1], v2_deg[2]),
+                    &R_mid, &margin, seed_ptr);
+                auto ts1 = std::chrono::steady_clock::now();
+                spin_acc_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+                sp_out.ok = std::isfinite(res.match_score) && !res.z_used_fallback;
+                sp_out.match_score = res.match_score;
+                sp_out.peak_margin = margin;
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        sp_out.R_mid[static_cast<size_t>(r)][static_cast<size_t>(c)] = R_mid(r, c);
+                return sp_out;
+            };
+        }
+
         auto tp0 = std::chrono::steady_clock::now();
-        V2ProcessedShot shot = ProcessJoinedShotBundle(bundle, rig, det0, det1, pcfg, spin_cb);
+        V2ProcessedShot shot = ProcessJoinedShotBundle(bundle, rig, det0, det1, pcfg, spin_cb, {}, spin_wide_cb);
         auto wall1 = std::chrono::steady_clock::now();
 
         if (iter >= warmup) {

@@ -62,12 +62,55 @@ struct ReadyBallGateConfig {
     int64_t ready_observation_ttl_ms = 5000;
     uint32_t preview_exposure_us = 25000;
     uint32_t preview_analogue_gain = 0;
+    CapturePixelFormat preview_format = CapturePixelFormat::kGrey8;
     int preview_poll_timeout_ms = 200;
+    // Drain older queued V4L2 FIFO frames during free-running preview so P6 & live feed stay real-time.
+    bool preview_drain_to_latest = false;
+
+    // Optional sensor-agnostic 3D physical hitting-zone gate (requires world-registered rig).
+    // Estimates 3D ball position from calibrated intrinsics + R_ball = 21.335 mm and enforces
+    // depth bounds and the true diagonal 3D light-sheet plane in both cameras.
+    bool use_3d_physical_zone = false;
+    double ball_radius_m = 0.021335;
+    double cam0_height_above_mat_m = 0.0616;
+    double min_depth_m = 0.27;
+    double max_depth_m = 0.53;
+    double min_behind_sheet_m = 0.042;
+    double max_behind_sheet_m = 0.22;
+    double min_height_above_mat_m = -0.025;
+    double max_height_above_mat_m = 0.12;
+};
+
+struct ReadyBall3DInfo {
+    bool valid_3d = false;
+    bool in_zone = false;
+    Vec3d point_world_m = {0.0, 0.0, 0.0};
+    double depth_m = 0.0;           // Distance out from CAM0 along light-sheet plane
+    double behind_sheet_m = 0.0;    // Distance behind light-sheet center on tee side (>0 = behind)
+    double height_above_mat_m = 0.0;
+    std::string reason;
 };
 
 // P6 Ready-for-Hit geometric check: ball in FOV with valid confidence, radius,
 // sensor-border clearance, and (when configured) positioned behind the light sheet.
 bool IsBallInReadyZone(const BallDetection2D& det, const ReadyBallGateConfig& cfg);
+
+// Sensor-agnostic 3D physical Ready-for-Hit check using calibrated rig intrinsics/extrinsics
+// and known physical ball radius (falls back to 2D IsBallInReadyZone if rig is uncalibrated).
+bool IsBallInReadyZone3D(
+    const BallDetection2D& det,
+    CameraRole role,
+    const StereoRigCalibration& rig,
+    const ReadyBallGateConfig& cfg,
+    ReadyBall3DInfo* info_out = nullptr);
+
+// Project the 3D mat-plane hitting-zone polygon (4 corners at resting ball center height)
+// and optional 2-point light-sheet centerline segment into the requested camera's pixel frame.
+std::vector<Vec2d> ProjectReadyZoneMatPolygon(
+    CameraRole role,
+    const StereoRigCalibration& rig,
+    const ReadyBallGateConfig& cfg,
+    std::vector<Vec2d>* sheet_line_out = nullptr);
 
 struct BoardV4SessionConfig {
     SessionMode mode = SessionMode::kStandby;
@@ -81,6 +124,11 @@ struct BoardV4SessionConfig {
     // Swap physical CSI port / I2C bus assignment between logical CAM0 (Lower/Level) and CAM1 (Upper/-22 deg).
     bool swap_cameras = false;
     int max_consecutive_recovery_failures = 3;
+    // Minimum elapsed time after a LIVE strobe burst completes before re-arming the MCU.
+    // Gives the Board v4 photodiode HPF_TRACK (tau ~ 0.65 s) ~3 time constants to decay off
+    // the 4095 rail so SHOT_SETTLING does not trip SETTLE_ADC_INIT when P6 is disabled.
+    // Default 0 preserves zero-wait unit tests; lm_main sets 2000 ms for live sessions.
+    int64_t post_live_shot_rearm_cooldown_ms = 0;
 };
 
 struct BoardV4SessionHooks {
@@ -102,6 +150,14 @@ struct BoardV4SessionHooks {
         const BallDetection2D&,
         const Vec3d& view_offset_1_deg,
         const Vec3d& view_offset_2_deg)>;
+    using BundleSpinWidePredictFn = std::function<SpinPredictionOutput(
+        const JoinedShotBundle&,
+        CameraRole,
+        const BallDetection2D&,
+        const BallDetection2D&,
+        const Vec3d& view_offset_1_deg,
+        const Vec3d& view_offset_2_deg,
+        const Mat3d* seed_R_mid)>;
 
     DetectBallsFn detect_balls;
     SaveImagesFn save_images;
@@ -110,6 +166,7 @@ struct BoardV4SessionHooks {
     ArchiveNonCleanJoinFn archive_non_clean_join;
     SameCameraSpinPredictFn spin_predict;
     BundleSpinPredictFn spin_predict_on_bundle;
+    BundleSpinWidePredictFn spin_wide_fallback_on_bundle;
     ShotJoiner::ShouldStopFn should_stop;
     LogFn log;
 };
@@ -192,6 +249,8 @@ private:
     uint64_t shots_published_ = 0;
     std::optional<int64_t> last_live_blocked_log_ms_;
     std::string last_live_blocked_detail_;
+    std::optional<int64_t> last_live_shot_completed_ms_;
+    bool post_live_cooldown_logged_ = false;
     std::deque<PendingPublish> pending_publishes_;
 };
 

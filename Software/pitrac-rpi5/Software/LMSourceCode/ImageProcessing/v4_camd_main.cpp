@@ -1046,11 +1046,10 @@ private:
 
         bool wrote_ok = false;
         if (run_yolo && yolo_ready_ && yolo_) {
-            cv::Mat bgr;
-            cv::cvtColor(gray, bgr, cv::COLOR_GRAY2BGR);
             golf_sim::NCNNDetector::PerformanceMetrics m{};
-            auto dets = yolo_->Detect(bgr, &m);
-            cv::Mat vis = bgr.clone();
+            auto dets = yolo_->DetectGray(gray, &m);
+            cv::Mat vis;
+            cv::cvtColor(gray, vis, cv::COLOR_GRAY2BGR);
             os << ",\"yolo_ms\":" << m.total_ms << ",\"detections\":[";
             for (size_t i = 0; i < dets.size(); ++i) {
                 const auto& d = dets[i];

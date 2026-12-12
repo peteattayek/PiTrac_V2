@@ -58,6 +58,18 @@ public:
                              const cv::Vec3d& view_rotation_2_deg = cv::Vec3d(0.0, 0.0, 0.0),
                              cv::Matx33d* out_R_mid = nullptr);
 
+    // C4 Pass-2 coarse-to-fine spherical correlation fallback (invoked by V2ShotPipeline
+    // ONLY when Stage-1 NCNN finds no valid lock on any camera/pair, ensuring 0 ms overhead
+    // on Stage-1 locks). Optional seed_R_mid transfers the peer stereo camera's 3D world
+    // rotation into this camera's midpoint frame as one extra refinement seed.
+    Result PredictContinuousWideFallback(const cv::Mat& raw_ball_1, float radius_1,
+                                         const cv::Mat& raw_ball_2, float radius_2,
+                                         const cv::Vec3d& view_rotation_1_deg = cv::Vec3d(0.0, 0.0, 0.0),
+                                         const cv::Vec3d& view_rotation_2_deg = cv::Vec3d(0.0, 0.0, 0.0),
+                                         cv::Matx33d* out_R_mid = nullptr,
+                                         float* out_peak_margin = nullptr,
+                                         const cv::Matx33d* seed_R_mid = nullptr);
+
 private:
     Config config_;
     bool initialized_ = false;

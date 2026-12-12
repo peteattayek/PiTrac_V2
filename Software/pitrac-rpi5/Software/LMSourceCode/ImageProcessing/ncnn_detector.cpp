@@ -7,7 +7,9 @@
 #include "logging_tools.h"
 #include "v4_bounds_checks.hpp"
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <numeric>
 
@@ -60,6 +62,9 @@ std::vector<NCNNDetector::Detection> NCNNDetector::Detect(
     const cv::Mat& image, PerformanceMetrics* metrics) {
 
     if (image.empty() || !initialized_) return {};
+    if (image.type() == CV_8UC1) {
+        return DetectGray(image, metrics);
+    }
 
     auto t0 = std::chrono::high_resolution_clock::now();
 
@@ -100,6 +105,216 @@ std::vector<NCNNDetector::Detection> NCNNDetector::Detect(
     }
 
     return detections;
+}
+
+std::vector<NCNNDetector::Detection> NCNNDetector::DetectGray(
+    const cv::Mat& gray, PerformanceMetrics* metrics) {
+
+    if (gray.empty() || !initialized_) return {};
+    if (gray.type() != CV_8UC1) {
+        return Detect(gray, metrics);
+    }
+
+    auto t0 = std::chrono::high_resolution_clock::now();
+
+    ncnn::Mat in;
+    LetterboxGray(gray, in);
+
+    auto t1 = std::chrono::high_resolution_clock::now();
+
+    ncnn::Extractor ex = net_.create_extractor();
+    if (ex.input("in0", in) != 0) {
+        GS_LOG_MSG(error, "NCNNDetector: failed to bind input blob in0");
+        return {};
+    }
+
+    ncnn::Mat out;
+    if (ex.extract("out0", out) != 0) {
+        GS_LOG_MSG(error, "NCNNDetector: failed to extract output blob out0");
+        return {};
+    }
+
+    auto t2 = std::chrono::high_resolution_clock::now();
+
+    auto detections = PostprocessYOLO(out);
+
+    auto t3 = std::chrono::high_resolution_clock::now();
+
+    if (metrics) {
+        auto ms = [](auto a, auto b) {
+            return std::chrono::duration<float, std::milli>(b - a).count();
+        };
+        metrics->preprocessing_ms = ms(t0, t1);
+        metrics->inference_ms = ms(t1, t2);
+        metrics->postprocessing_ms = ms(t2, t3);
+        metrics->total_ms = ms(t0, t3);
+    }
+
+    return detections;
+}
+
+void NCNNDetector::LetterboxGray(const cv::Mat& gray, ncnn::Mat& out) {
+    if (gray.cols <= 0 || gray.rows <= 0 || config_.input_width <= 0 || config_.input_height <= 0) {
+        out = ncnn::Mat();
+        return;
+    }
+    const int src_w = gray.cols;
+    const int src_h = gray.rows;
+    const int W = config_.input_width;
+    const int H = config_.input_height;
+
+    const float scale = std::min(
+        static_cast<float>(W) / static_cast<float>(src_w),
+        static_cast<float>(H) / static_cast<float>(src_h));
+    if (!std::isfinite(scale) || scale <= 0.0f) {
+        out = ncnn::Mat();
+        return;
+    }
+
+    const int new_w = std::clamp(static_cast<int>(src_w * scale), 1, W);
+    const int new_h = std::clamp(static_cast<int>(src_h * scale), 1, H);
+    const int x_off = (W - new_w) / 2;
+    const int y_off = (H - new_h) / 2;
+    letterbox_params_.scale = scale;
+    letterbox_params_.x_offset = x_off;
+    letterbox_params_.y_offset = y_off;
+
+    // Exact 11-bit fixed-point horizontal/vertical bilinear resize matching OpenCV's
+    // CV_8UC3 INTER_LINEAR bit-for-bit (0 pixel diffs) while reading only 1 channel
+    // and emitting normalized float planes directly without GRAY2BGR or BGR2RGB copies.
+    constexpr int kCoefBits = 11;
+    constexpr int kCoefScale = 1 << kCoefBits;
+    if (gray_cache_src_w_ != src_w || gray_cache_src_h_ != src_h ||
+        gray_cache_dst_w_ != new_w || gray_cache_dst_h_ != new_h) {
+        gray_cache_src_w_ = src_w;
+        gray_cache_src_h_ = src_h;
+        gray_cache_dst_w_ = new_w;
+        gray_cache_dst_h_ = new_h;
+        gray_xofs_.resize(static_cast<size_t>(new_w));
+        gray_ax0_.resize(static_cast<size_t>(new_w));
+        gray_ax1_.resize(static_cast<size_t>(new_w));
+        gray_row0_.resize(static_cast<size_t>(new_w));
+        gray_row1_.resize(static_cast<size_t>(new_w));
+        const double inv_scale_x = static_cast<double>(src_w) / static_cast<double>(new_w);
+        for (int dx = 0; dx < new_w; ++dx) {
+            float fx = static_cast<float>((static_cast<double>(dx) + 0.5) * inv_scale_x - 0.5);
+            int sx = static_cast<int>(std::floor(fx));
+            fx -= static_cast<float>(sx);
+            if (sx < 0) {
+                fx = 0.0f;
+                sx = 0;
+            }
+            if (sx >= src_w - 1) {
+                fx = 0.0f;
+                sx = src_w - 1;
+            }
+            gray_xofs_[static_cast<size_t>(dx)] = sx;
+            const int16_t c1 = cv::saturate_cast<int16_t>(fx * static_cast<float>(kCoefScale));
+            gray_ax0_[static_cast<size_t>(dx)] = static_cast<int16_t>(kCoefScale - c1);
+            gray_ax1_[static_cast<size_t>(dx)] = c1;
+        }
+    }
+
+    static const auto kInv255 = []() {
+        std::array<float, 256> lut{};
+        constexpr float kScale = 1.0f / 255.0f;
+        for (int i = 0; i < 256; ++i) {
+            lut[static_cast<size_t>(i)] = static_cast<float>(i) * kScale;
+        }
+        return lut;
+    }();
+    const float kPadVal = kInv255[114];
+
+    out.create(W, H, 3, sizeof(float));
+    if (out.empty()) {
+        return;
+    }
+
+    float* dst0 = out.channel(0);
+    // Fill top & bottom letterbox pad rows in plane 0.
+    if (y_off > 0) {
+        std::fill_n(dst0, static_cast<size_t>(y_off) * static_cast<size_t>(W), kPadVal);
+    }
+    if (y_off + new_h < H) {
+        std::fill_n(dst0 + static_cast<size_t>(y_off + new_h) * static_cast<size_t>(W),
+                    static_cast<size_t>(H - (y_off + new_h)) * static_cast<size_t>(W), kPadVal);
+    }
+
+    const int* xofs = gray_xofs_.data();
+    const int16_t* ax0 = gray_ax0_.data();
+    const int16_t* ax1 = gray_ax1_.data();
+    int32_t* row0 = gray_row0_.data();
+    int32_t* row1 = gray_row1_.data();
+    int prev_sy0 = -1;
+    int prev_sy1 = -1;
+
+    auto hpass = [&](int sy, int32_t* row_out) {
+        const uint8_t* sp = gray.ptr<uint8_t>(sy);
+        const int max_x = src_w - 1;
+        for (int dx = 0; dx < new_w; ++dx) {
+            const int sx = xofs[dx];
+            const int sx1 = (sx < max_x) ? (sx + 1) : sx;
+            row_out[dx] = (static_cast<int32_t>(sp[sx]) * ax0[dx] +
+                           static_cast<int32_t>(sp[sx1]) * ax1[dx]) >> 4;
+        }
+    };
+
+    const double inv_scale_y = static_cast<double>(src_h) / static_cast<double>(new_h);
+    const int right_pad = W - (x_off + new_w);
+    for (int dy = 0; dy < new_h; ++dy) {
+        float fy = static_cast<float>((static_cast<double>(dy) + 0.5) * inv_scale_y - 0.5);
+        int sy = static_cast<int>(std::floor(fy));
+        fy -= static_cast<float>(sy);
+        if (sy < 0) {
+            fy = 0.0f;
+            sy = 0;
+        }
+        int sy1 = sy + 1;
+        if (sy >= src_h - 1) {
+            fy = 0.0f;
+            sy = src_h - 1;
+            sy1 = sy;
+        }
+        const int16_t cy1 = cv::saturate_cast<int16_t>(fy * static_cast<float>(kCoefScale));
+        const int16_t cy0 = static_cast<int16_t>(kCoefScale - cy1);
+
+        if (sy != prev_sy0) {
+            if (sy == prev_sy1) {
+                std::swap(row0, row1);
+                prev_sy0 = prev_sy1;
+                prev_sy1 = -1;
+            } else {
+                hpass(sy, row0);
+                prev_sy0 = sy;
+            }
+        }
+        if (sy1 != prev_sy1) {
+            if (sy1 == prev_sy0) {
+                std::memcpy(row1, row0, static_cast<size_t>(new_w) * sizeof(int32_t));
+                prev_sy1 = sy1;
+            } else {
+                hpass(sy1, row1);
+                prev_sy1 = sy1;
+            }
+        }
+
+        float* drow = dst0 + static_cast<size_t>(y_off + dy) * static_cast<size_t>(W);
+        if (x_off > 0) {
+            std::fill_n(drow, static_cast<size_t>(x_off), kPadVal);
+        }
+        float* dact = drow + x_off;
+        for (int dx = 0; dx < new_w; ++dx) {
+            const int32_t v = (((row0[dx] * cy0) >> 16) + ((row1[dx] * cy1) >> 16) + 2) >> 2;
+            dact[dx] = kInv255[static_cast<size_t>(std::clamp(v, 0, 255))];
+        }
+        if (right_pad > 0) {
+            std::fill_n(dact + new_w, static_cast<size_t>(right_pad), kPadVal);
+        }
+    }
+
+    const size_t plane_bytes = static_cast<size_t>(W) * static_cast<size_t>(H) * sizeof(float);
+    std::memcpy(out.channel(1), dst0, plane_bytes);
+    std::memcpy(out.channel(2), dst0, plane_bytes);
 }
 
 void NCNNDetector::Letterbox(const cv::Mat& image, ncnn::Mat& out) {

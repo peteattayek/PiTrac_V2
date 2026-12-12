@@ -9,6 +9,9 @@
 
 #include <cmath>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace golf_sim {
 namespace spin_surface {
@@ -47,61 +50,105 @@ cv::Matx33d RotationVectorToMatrix(double x_deg, double y_deg, double z_deg) {
     return cv::Matx33d::eye() + std::sin(angle) * K + (1.0 - std::cos(angle)) * (K * K);
 }
 
-// One pixel of ball b that lies on the part of the surface worth comparing
-struct SurfacePoint {
-    float x, y, z;   // unit-sphere position, x along rows and y along columns
-    float value;
-    bool valid;
+// Structure-of-Arrays for valid usable points of ball b (cache-friendly inner loop).
+struct ValidSurfacePointsSoA {
+    std::vector<float> x;
+    std::vector<float> y;
+    std::vector<float> z;
+    std::vector<float> val;
+    size_t total_usable = 0;
 };
 
-float SampleBilinear(const cv::Mat& plane, float row, float col) {
+float SampleBilinearEdge(const float* plane, int rows, int cols, float row, float col) {
     const int r0 = (int)std::floor(row);
     const int c0 = (int)std::floor(col);
-    const float fr = row - r0;
-    const float fc = col - c0;
+    const float fr = row - (float)r0;
+    const float fc = col - (float)c0;
     float sum = 0.0f;
     for (int dr = 0; dr <= 1; dr++) {
         const int r = r0 + dr;
-        if (r < 0 || r >= plane.rows) continue;
-        const float* line = plane.ptr<float>(r);
+        if (r < 0 || r >= rows) continue;
+        const float* line = plane + r * cols;
         const float wr = dr ? fr : 1.0f - fr;
         for (int dc = 0; dc <= 1; dc++) {
             const int c = c0 + dc;
-            if (c < 0 || c >= plane.cols) continue;
+            if (c < 0 || c >= cols) continue;
             sum += wr * (dc ? fc : 1.0f - fc) * line[c];
         }
     }
     return sum;
 }
 
-// Zero-mean correlation between ball a turned by R and ball b, over the surface both show
-float MatchScore(const SurfaceInput& a, const std::vector<SurfacePoint>& points_b,
-                 const cv::Matx33d& R, float radius, float center) {
+// Zero-mean correlation between ball a turned by R and ball b, over the surface both show.
+// Mathematically identical to the reference double-SampleBilinear loop, with single-pass
+// contiguous interior bilinear interpolation and pre-filtered valid points.
+float MatchScoreFast(const float* a_val, const float* a_valid, int rows, int cols,
+                     const ValidSurfacePointsSoA& pb,
+                     const cv::Matx33d& R, float radius, float center) {
+    const size_t count = pb.val.size();
+    if (pb.total_usable == 0 || count == 0) {
+        return -1.0f;
+    }
     const float usable_sq = kUsableRadius * kUsableRadius;
     const float r00 = (float)R(0, 0), r01 = (float)R(0, 1), r02 = (float)R(0, 2);
     const float r10 = (float)R(1, 0), r11 = (float)R(1, 1), r12 = (float)R(1, 2);
     const float r20 = (float)R(2, 0), r21 = (float)R(2, 1), r22 = (float)R(2, 2);
+    const unsigned max_r = (rows > 1) ? static_cast<unsigned>(rows - 1) : 0u;
+    const unsigned max_c = (cols > 1) ? static_cast<unsigned>(cols - 1) : 0u;
 
-    double n = 0, sum_a = 0, sum_b = 0, sum_aa = 0, sum_bb = 0, sum_ab = 0;
-    for (const SurfacePoint& p : points_b) {
-        if (!p.valid) continue;
+    const float* px = pb.x.data();
+    const float* py = pb.y.data();
+    const float* pz = pb.z.data();
+    const float* pval = pb.val.data();
+
+    int n_int = 0;
+    double sum_a = 0.0, sum_b = 0.0, sum_aa = 0.0, sum_bb = 0.0, sum_ab = 0.0;
+    for (size_t i = 0; i < count; ++i) {
+        const float x = px[i], y = py[i], z = pz[i];
         // Where this point of b was on a: R transposed times p
-        const float sz = r02 * p.x + r12 * p.y + r22 * p.z;
+        const float sz = r02 * x + r12 * y + r22 * z;
         if (sz <= 0.5f) continue;
-        const float sx = r00 * p.x + r10 * p.y + r20 * p.z;
-        const float sy = r01 * p.x + r11 * p.y + r21 * p.z;
+        const float sx = r00 * x + r10 * y + r20 * z;
+        const float sy = r01 * x + r11 * y + r21 * z;
         if (sx * sx + sy * sy > usable_sq) continue;
 
         const float row = sx * radius + center;
         const float col = sy * radius + center;
-        if (SampleBilinear(a.valid, row, col) <= 0.9f) continue;
-        const double va = SampleBilinear(a.value, row, col);
-        const double vb = p.value;
-        n += 1; sum_a += va; sum_b += vb;
-        sum_aa += va * va; sum_bb += vb * vb; sum_ab += va * vb;
+        const int r0 = (int)std::floor(row);
+        const int c0 = (int)std::floor(col);
+        double va = 0.0;
+        if (static_cast<unsigned>(r0) < max_r && static_cast<unsigned>(c0) < max_c) {
+            const float fr = row - (float)r0;
+            const float fc = col - (float)c0;
+            const float wr0 = 1.0f - fr;
+            const float wc0 = 1.0f - fc;
+            const float w00 = wr0 * wc0;
+            const float w01 = wr0 * fc;
+            const float w10 = fr * wc0;
+            const float w11 = fr * fc;
+            const int idx0 = r0 * cols + c0;
+            const int idx1 = idx0 + cols;
+            const float v_ok = w00 * a_valid[idx0] + w01 * a_valid[idx0 + 1] +
+                               w10 * a_valid[idx1] + w11 * a_valid[idx1 + 1];
+            if (v_ok <= 0.9f) continue;
+            va = (double)(w00 * a_val[idx0] + w01 * a_val[idx0 + 1] +
+                          w10 * a_val[idx1] + w11 * a_val[idx1 + 1]);
+        } else {
+            if (SampleBilinearEdge(a_valid, rows, cols, row, col) <= 0.9f) continue;
+            va = (double)SampleBilinearEdge(a_val, rows, cols, row, col);
+        }
+
+        const double vb = (double)pval[i];
+        ++n_int;
+        sum_a += va;
+        sum_b += vb;
+        sum_aa += va * va;
+        sum_bb += vb * vb;
+        sum_ab += va * vb;
     }
 
-    if (n / (double)points_b.size() < kMinOverlap) {
+    const double n = static_cast<double>(n_int);
+    if (n / (double)pb.total_usable < kMinOverlap) {
         return -1.0f;
     }
     const double mean_a = sum_a / n;
@@ -206,44 +253,97 @@ cv::Vec3d MatrixToEuler(const cv::Matx33d& R) {
     return cv::Vec3d(-x_neg_rad * to_deg, y_rad * to_deg, z_rad * to_deg);
 }
 
-cv::Matx33d RefineRotation(const SurfaceInput& a, const SurfaceInput& b,
-                           const cv::Matx33d& start, float* match_score) {
-    const int size = b.value.rows;
-    const float center = size / 2.0f;
-    const float radius = center / kCropPadding;
+namespace {
 
-    std::vector<SurfacePoint> points_b;
-    points_b.reserve((size_t)size * size);
-    for (int r = 0; r < size; r++) {
-        const float* value = b.value.ptr<float>(r);
-        const float* valid = b.valid.ptr<float>(r);
-        const float x = (r - center) / radius;
-        for (int c = 0; c < size; c++) {
-            const float y = (c - center) / radius;
-            const float rr = x * x + y * y;
-            if (rr > kUsableRadius * kUsableRadius) continue;
-            points_b.push_back({ x, y, std::sqrt(1.0f - rr), value[c], valid[c] > 0.9f });
+double GeodesicAngleDeg(const cv::Matx33d& a, const cv::Matx33d& b) {
+    // trace(a^T * b) = sum_ij a(i,j) * b(i,j)
+    double tr = 0.0;
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            tr += a(r, c) * b(r, c);
         }
     }
+    const double cos_theta = std::clamp(0.5 * (tr - 1.0), -1.0, 1.0);
+    return std::acos(cos_theta) * (180.0 / CV_PI);
+}
 
+ValidSurfacePointsSoA BuildValidPointsSoA(const SurfaceInput& b, float& radius_out, float& center_out, int stride = 1) {
+    const int size = b.value.rows;
+    center_out = size / 2.0f;
+    radius_out = center_out / kCropPadding;
+    const float usable_sq = kUsableRadius * kUsableRadius;
+    const int step = std::max(1, stride);
+
+    ValidSurfacePointsSoA pb{};
+    const size_t cap = static_cast<size_t>(size / step + 1) * static_cast<size_t>(size / step + 1);
+    pb.x.reserve(cap);
+    pb.y.reserve(cap);
+    pb.z.reserve(cap);
+    pb.val.reserve(cap);
+    for (int r = 0; r < size; r += step) {
+        const float* value = b.value.ptr<float>(r);
+        const float* valid = b.valid.ptr<float>(r);
+        const float x = (r - center_out) / radius_out;
+        for (int c = 0; c < size; c += step) {
+            const float y = (c - center_out) / radius_out;
+            const float rr = x * x + y * y;
+            if (rr > usable_sq) continue;
+            ++pb.total_usable;
+            if (valid[c] > 0.9f) {
+                pb.x.push_back(x);
+                pb.y.push_back(y);
+                pb.z.push_back(std::sqrt(1.0f - rr));
+                pb.val.push_back(value[c]);
+            }
+        }
+    }
+    return pb;
+}
+
+cv::Matx33d RefineRotationPrepared(const float* a_val_ptr,
+                                   const float* a_valid_ptr,
+                                   int a_rows,
+                                   int a_cols,
+                                   const ValidSurfacePointsSoA& pb,
+                                   float radius,
+                                   float center,
+                                   const cv::Matx33d& start,
+                                   float* match_score) {
     cv::Matx33d best = start;
     float best_score = -1.0f;
     const float passes[2][2] = { { kSearchHalfWidthDeg, kCoarseStepDeg }, { kFineHalfWidthDeg, kFineStepDeg } };
     for (const auto& pass : passes) {
         const cv::Matx33d base = best;
         const int steps = (int)std::lround(pass[0] / pass[1]);
+        const int span = 2 * steps + 1;
+        const int total_cands = span * span * span;
+        const double step_deg = (double)pass[1];
+
+        std::vector<float> scores(static_cast<size_t>(total_cands), -2.0f);
+        std::vector<cv::Matx33d> cands(static_cast<size_t>(total_cands));
+
+        // Evaluate all independent grid candidates in parallel; select deterministically in
+        // identical (ix, iy, iz) lexicographic order afterward so results are thread-count invariant.
+        #ifdef _OPENMP
+        #pragma omp parallel for schedule(static)
+        #endif
+        for (int idx = 0; idx < total_cands; ++idx) {
+            const int ix = (idx / (span * span)) - steps;
+            const int rem = idx % (span * span);
+            const int iy = (rem / span) - steps;
+            const int iz = (rem % span) - steps;
+            const cv::Matx33d candidate =
+                RotationVectorToMatrix(ix * step_deg, iy * step_deg, iz * step_deg) * base;
+            cands[static_cast<size_t>(idx)] = candidate;
+            scores[static_cast<size_t>(idx)] = MatchScoreFast(
+                a_val_ptr, a_valid_ptr, a_rows, a_cols, pb, candidate, radius, center);
+        }
+
         float pass_score = -2.0f;
-        for (int ix = -steps; ix <= steps; ix++) {
-            for (int iy = -steps; iy <= steps; iy++) {
-                for (int iz = -steps; iz <= steps; iz++) {
-                    const cv::Matx33d candidate =
-                        RotationVectorToMatrix(ix * pass[1], iy * pass[1], iz * pass[1]) * base;
-                    const float score = MatchScore(a, points_b, candidate, radius, center);
-                    if (score > pass_score) {
-                        pass_score = score;
-                        best = candidate;
-                    }
-                }
+        for (int idx = 0; idx < total_cands; ++idx) {
+            if (scores[static_cast<size_t>(idx)] > pass_score) {
+                pass_score = scores[static_cast<size_t>(idx)];
+                best = cands[static_cast<size_t>(idx)];
             }
         }
         best_score = pass_score;
@@ -253,6 +353,162 @@ cv::Matx33d RefineRotation(const SurfaceInput& a, const SurfaceInput& b,
         *match_score = best_score;
     }
     return best;
+}
+
+} // namespace
+
+cv::Matx33d RefineRotation(const SurfaceInput& a, const SurfaceInput& b,
+                           const cv::Matx33d& start, float* match_score) {
+    float radius = 0.0f;
+    float center = 0.0f;
+    const ValidSurfacePointsSoA pb = BuildValidPointsSoA(b, radius, center);
+
+    cv::Mat a_val_c = a.value.isContinuous() ? a.value : a.value.clone();
+    cv::Mat a_valid_c = a.valid.isContinuous() ? a.valid : a.valid.clone();
+    return RefineRotationPrepared(
+        a_val_c.ptr<float>(0), a_valid_c.ptr<float>(0),
+        a_val_c.rows, a_val_c.cols, pb, radius, center, start, match_score);
+}
+
+WideSearchResult SearchRotationWide(const SurfaceInput& a, const SurfaceInput& b,
+                                    double z_max_deg,
+                                    double xy_max_deg,
+                                    float min_score,
+                                    float min_margin,
+                                    const cv::Matx33d* extra_seed) {
+    WideSearchResult out{};
+    if (a.value.empty() || b.value.empty() || a.value.rows != b.value.rows) {
+        return out;
+    }
+
+    float radius = 0.0f;
+    float center = 0.0f;
+    const ValidSurfacePointsSoA pb = BuildValidPointsSoA(b, radius, center, 1);
+    const ValidSurfacePointsSoA pb_coarse = BuildValidPointsSoA(b, radius, center, 2);
+    if (pb.val.empty() || pb.total_usable == 0 || pb_coarse.val.empty()) {
+        return out;
+    }
+
+    cv::Mat a_val_c = a.value.isContinuous() ? a.value : a.value.clone();
+    cv::Mat a_valid_c = a.valid.isContinuous() ? a.valid : a.valid.clone();
+    const float* a_val_ptr = a_val_c.ptr<float>(0);
+    const float* a_valid_ptr = a_valid_c.ptr<float>(0);
+    const int a_rows = a_val_c.rows;
+    const int a_cols = a_val_c.cols;
+
+    // Fine 6-deg Z / 8-deg XY coarse scan on unblurred stride-2 surface points
+    // (stays within <=4 deg of any peak inside the ~5 deg dimple FWHM at ~4x lower cost).
+    constexpr double kZStepDeg = 6.0;
+    constexpr double kXYStepDeg = 8.0;
+    const int z_steps = std::max(1, static_cast<int>(std::lround(std::abs(z_max_deg) / kZStepDeg)));
+    const int xy_steps = std::max(1, static_cast<int>(std::lround(std::abs(xy_max_deg) / kXYStepDeg)));
+    const int z_span = 2 * z_steps + 1;
+    const int xy_span = 2 * xy_steps + 1;
+    const int total_coarse = z_span * xy_span * xy_span;
+
+    std::vector<cv::Matx33d> coarse_R(static_cast<size_t>(total_coarse));
+    std::vector<float> coarse_scores(static_cast<size_t>(total_coarse), -2.0f);
+
+    #ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+    #endif
+    for (int idx = 0; idx < total_coarse; ++idx) {
+        const int iz = (idx / (xy_span * xy_span)) - z_steps;
+        const int rem = idx % (xy_span * xy_span);
+        const int iy = (rem / xy_span) - xy_steps;
+        const int ix = (rem % xy_span) - xy_steps;
+        const cv::Matx33d R = EulerToMatrix(ix * kXYStepDeg, iy * kXYStepDeg, iz * kZStepDeg);
+        coarse_R[static_cast<size_t>(idx)] = R;
+        coarse_scores[static_cast<size_t>(idx)] = MatchScoreFast(
+            a_val_ptr, a_valid_ptr, a_rows, a_cols, pb_coarse, R, radius, center);
+    }
+
+    // Deterministic descending sort by (score desc, idx asc).
+    std::vector<int> order(static_cast<size_t>(total_coarse));
+    for (int i = 0; i < total_coarse; ++i) order[static_cast<size_t>(i)] = i;
+    std::sort(order.begin(), order.end(), [&](int lhs, int rhs) {
+        const float sl = coarse_scores[static_cast<size_t>(lhs)];
+        const float sr = coarse_scores[static_cast<size_t>(rhs)];
+        if (sl != sr) return sl > sr;
+        return lhs < rhs;
+    });
+
+    // Select up to 2 well-separated coarse seeds (>= 22 deg geodesic) for full refinement.
+    constexpr size_t kMaxSeeds = 2u;
+    constexpr double kSeedSepDeg = 22.0;
+    std::vector<int> seed_indices;
+    seed_indices.reserve(kMaxSeeds);
+    for (int idx : order) {
+        if (coarse_scores[static_cast<size_t>(idx)] <= -1.0f) break;
+        bool distinct = true;
+        for (int chosen : seed_indices) {
+            if (GeodesicAngleDeg(coarse_R[static_cast<size_t>(idx)],
+                                 coarse_R[static_cast<size_t>(chosen)]) < kSeedSepDeg) {
+                distinct = false;
+                break;
+            }
+        }
+        if (distinct) {
+            seed_indices.push_back(idx);
+            if (seed_indices.size() >= kMaxSeeds) break;
+        }
+    }
+    if (seed_indices.empty()) {
+        return out;
+    }
+
+    struct RefinedPeak {
+        cv::Matx33d R;
+        float score = -1.0f;
+        int seed_idx = 0;
+    };
+    std::vector<RefinedPeak> refined_peaks;
+    refined_peaks.reserve(seed_indices.size() + (extra_seed ? 1u : 0u));
+    for (int sidx : seed_indices) {
+        float sc = -1.0f;
+        const cv::Matx33d Rref = RefineRotationPrepared(
+            a_val_ptr, a_valid_ptr, a_rows, a_cols, pb, radius, center,
+            coarse_R[static_cast<size_t>(sidx)], &sc);
+        refined_peaks.push_back(RefinedPeak{Rref, sc, sidx});
+    }
+    if (extra_seed != nullptr) {
+        float sc = -1.0f;
+        const cv::Matx33d Rref = RefineRotationPrepared(
+            a_val_ptr, a_valid_ptr, a_rows, a_cols, pb, radius, center,
+            *extra_seed, &sc);
+        refined_peaks.push_back(RefinedPeak{Rref, sc, -1});
+    }
+    std::sort(refined_peaks.begin(), refined_peaks.end(), [](const RefinedPeak& lhs, const RefinedPeak& rhs) {
+        if (lhs.score != rhs.score) return lhs.score > rhs.score;
+        return lhs.seed_idx < rhs.seed_idx;
+    });
+
+    const RefinedPeak& best_peak = refined_peaks[0];
+    float second_best = -1.0f;
+    constexpr double kDistinctPeakDeg = 15.0;
+    for (size_t i = 1; i < refined_peaks.size(); ++i) {
+        if (GeodesicAngleDeg(best_peak.R, refined_peaks[i].R) >= kDistinctPeakDeg) {
+            second_best = std::max(second_best, refined_peaks[i].score);
+        }
+    }
+    // Also bound against the strongest full-res unrefined coarse cell >= 22 deg away from #1.
+    for (int idx : order) {
+        if (GeodesicAngleDeg(best_peak.R, coarse_R[static_cast<size_t>(idx)]) >= kSeedSepDeg) {
+            const float full_sc = MatchScoreFast(
+                a_val_ptr, a_valid_ptr, a_rows, a_cols, pb, coarse_R[static_cast<size_t>(idx)], radius, center);
+            second_best = std::max(second_best, full_sc);
+            break;
+        }
+    }
+
+    out.R = best_peak.R;
+    out.best_score = best_peak.score;
+    out.second_best_score = second_best;
+    out.peak_margin = (second_best > -1.0f) ? (best_peak.score - second_best) : 0.0f;
+    out.unique_lock = std::isfinite(out.best_score) &&
+                      out.best_score >= min_score &&
+                      out.peak_margin >= min_margin;
+    return out;
 }
 
 } // namespace spin_surface
