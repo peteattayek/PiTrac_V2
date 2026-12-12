@@ -832,7 +832,27 @@ std::string SerializeDatasetShotMetaJson(
         os << ",\"used_fallback\":" << (r.used_fallback ? "true" : "false")
            << ",\"interval_uncertain\":" << (r.interval_uncertain ? "true" : "false")
            << ",\"late_trigger\":" << (r.late_trigger ? "true" : "false")
-           << ",\"observed_monotonic_ns\":" << r.observed_monotonic_ns
+           << ",\"mic_backup\":" << (r.mic_backup ? "true" : "false")
+           << ",\"probe\":" << (r.is_probe ? "true" : "false")
+           << ",\"mic\":";
+        if (r.mic.has_value()) {
+            const auto& m = *r.mic;
+            os << "{\"seq\":" << m.seq
+               << ",\"valid\":" << (m.valid ? "true" : "false")
+               << ",\"onset_valid\":" << (m.onset_valid ? "true" : "false")
+               << ",\"conv_err\":" << (m.conv_err ? "true" : "false")
+               << ",\"mic_backup\":" << (m.mic_backup ? "true" : "false")
+               << ",\"backup_pat\":\"" << JsonEscape(m.backup_pat) << "\""
+               << ",\"baseline\":" << m.baseline
+               << ",\"peak_dev\":" << m.peak_dev
+               << ",\"rms\":";
+            WriteJsonDouble(os, m.rms, 3);
+            os << ",\"onset_thresh\":" << m.onset_thresh
+               << ",\"mic_onset_lead_us\":" << m.mic_onset_lead_us << "}";
+        } else {
+            os << "null";
+        }
+        os << ",\"observed_monotonic_ns\":" << r.observed_monotonic_ns
            << ",\"mcu_timestamp_ms\":";
         if (r.mcu_timestamp_ms.has_value()) os << *r.mcu_timestamp_ms; else os << "null";
         os << ",\"scheduled_pulses\":[";

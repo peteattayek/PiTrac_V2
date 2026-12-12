@@ -2191,9 +2191,10 @@ bool adc_armed_cursor_sync(adc_armed_cursor_t *cur) {
     return true;
 }
 
-bool adc_armed_read_ch5_since(adc_armed_cursor_t *cur,
-                              uint16_t *dst, size_t max_samples,
-                              adc_armed_ch5_batch_t *batch) {
+bool adc_armed_read_ch5_ch7_since(adc_armed_cursor_t *cur,
+                                  uint16_t *dst, uint16_t *ch7_dst,
+                                  size_t max_samples,
+                                  adc_armed_ch5_batch_t *batch) {
     if (!batch) return false;
     memset(batch, 0, sizeof(*batch));
     if (!cur || !dst || max_samples == 0u) return false;
@@ -2334,12 +2335,18 @@ bool adc_armed_read_ch5_since(adc_armed_cursor_t *cur,
     const size_t   slot5       = 2u;
 
     __dmb();
-    bool   conv_err = false;
-    size_t idx      = (size_t)(((first_group * (uint64_t)step) + (uint64_t)slot5) & (uint64_t)mask);
+    bool   conv_err     = false;
+    bool   mic_conv_err = false;
+    size_t idx          = (size_t)(((first_group * (uint64_t)step) + (uint64_t)slot5) & (uint64_t)mask);
     for (size_t k = 0u; k < to_copy; k++) {
         const uint16_t raw = s_ring[idx];
         if (raw & 0x8000u) conv_err = true;
         dst[k] = raw & 0x0FFFu;
+        if (ch7_dst) {
+            const uint16_t raw7 = s_ring[(idx + 1u) & mask];
+            if (raw7 & 0x8000u) mic_conv_err = true;
+            ch7_dst[k] = raw7; // preserve bit 15 for non-fatal mic skipping
+        }
         idx = (idx + step) & mask;
     }
     __dmb();
@@ -2407,17 +2414,29 @@ bool adc_armed_read_ch5_since(adc_armed_cursor_t *cur,
         const uint64_t step_us = 1000000u / (ADC_MAX_RATE_HZ / 4u);
         const uint64_t old = (cur->sync_us - batch->t_first_min_us) / step_us + 1u;
         skip = old < to_copy ? (size_t)old : to_copy;
-        if (skip < to_copy) memmove(dst, dst + skip, (to_copy - skip) * sizeof(*dst));
+        if (skip < to_copy) {
+            memmove(dst, dst + skip, (to_copy - skip) * sizeof(*dst));
+            if (ch7_dst) {
+                memmove(ch7_dst, ch7_dst + skip, (to_copy - skip) * sizeof(*ch7_dst));
+            }
+        }
         batch->t_first_min_us += skip * step_us;
         batch->t_first_max_us += skip * step_us;
     }
     if (skip < to_copy) cur->post_sync = true;
     batch->count        = to_copy - skip;
     batch->first_group  = first_group + skip;
+    batch->mic_conv_err = mic_conv_err;
     batch->more_pending = (unread > (uint64_t)to_copy);
     cur->next_group     = first_group + (uint64_t)to_copy;
     cur->last_read_us   = t_close;
     return true;
+}
+
+bool adc_armed_read_ch5_since(adc_armed_cursor_t *cur,
+                              uint16_t *dst, size_t max_samples,
+                              adc_armed_ch5_batch_t *batch) {
+    return adc_armed_read_ch5_ch7_since(cur, dst, NULL, max_samples, batch);
 }
 
 // ---------------------------------------------------------------------------

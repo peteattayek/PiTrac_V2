@@ -215,6 +215,7 @@ typedef struct {
     bool     overrun;        // true if unread >= guard, time gap >= 28 ms, lapped, or gen changed
     bool     hw_err;         // true if FCS.OVER/UNDER, DMA error, cadence bad, or mode/gen error
     bool     conv_err;       // true if any copied ch5 sample carried bit-15 ERR/poison
+    bool     mic_conv_err;   // true if any copied ch7 sample carried bit-15 ERR/poison (non-fatal to ch5)
     bool     more_pending;   // true if additional unread retired groups remain beyond max_samples
 } adc_armed_ch5_batch_t;
 
@@ -230,11 +231,19 @@ bool adc_idle_ch5_baseline(uint16_t *scratch, size_t n,
 // newest retired group position (strictly read-only on wrap/cadence state).
 bool adc_armed_cursor_sync(adc_armed_cursor_t *cur);
 
-// Read newly arrived retired ch5 samples since `cur->next_group` into `dst[]`
-// (up to `max_samples`, chronological oldest-first). Strictly non-blocking and
-// read-only on wrap/cadence state. Returns true on healthy read (including
-// count == 0 when no new retired group has landed yet), false on overrun,
-// hw_err, conv_err, or bad arguments (with batch->count == 0).
+// Read newly arrived retired ch5 samples (and optional raw 16-bit ch7 mic
+// samples when `ch7_dst != NULL`, keeping bit-15 ERR intact for non-fatal mic
+// filtering) since `cur->next_group` (up to `max_samples`, chronological
+// oldest-first). Strictly non-blocking and read-only on wrap/cadence state.
+// Returns true on healthy read (including count == 0 when no new retired group
+// has landed yet), false on overrun, hw_err, ch5 conv_err, or bad arguments
+// (with batch->count == 0).
+bool adc_armed_read_ch5_ch7_since(adc_armed_cursor_t *cur,
+                                  uint16_t *ch5_dst, uint16_t *ch7_dst,
+                                  size_t max_samples,
+                                  adc_armed_ch5_batch_t *batch);
+
+// Backwards-compatible ch5-only wrapper (`ch7_dst == NULL`).
 bool adc_armed_read_ch5_since(adc_armed_cursor_t *cur,
                               uint16_t *dst, size_t max_samples,
                               adc_armed_ch5_batch_t *batch);

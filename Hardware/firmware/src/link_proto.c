@@ -72,13 +72,17 @@ static size_t status(uint8_t *r) {
     const uint8_t flags = (uint8_t)((power_pi_present() ? 1u : 0u)
                         | (gpio_get_out_level(PIN_LATCH_CONTROL) ? 2u : 0u)
                         | (power_rails_ready() ? 4u : 0u));
+    shot_mic_tap_t tap;
+    shot_mic_tap_status(&tap);
     size_t n = put8(r, 0u, FWU_OK);
     n = put8(r, n, (uint8_t)power_fsm_state());
     n = put8(r, n, (uint8_t)fault_current());
     n = put16(r, n, mv);
     n = put8(r, n, flags);
     n = put32(r, n, to_ms_since_boot(get_absolute_time()));
-    return put32(r, n, power_state_elapsed_ms());
+    n = put32(r, n, power_state_elapsed_ms());
+    n = put32(r, n, tap.seq);
+    return put32(r, n, tap.last_tap_ms);
 }
 
 static size_t hist(uint8_t *r) {
@@ -103,8 +107,10 @@ static size_t shot_report(uint8_t *r) {
     // F7: Set LINK_SHOT_F_LIVE only when live pulse emission was confirmed
     // (not when aborted between PIO WAIT exit and the first rising edge SET).
     if (s->strobe.live && s->strobe.live_fired) flags |= LINK_SHOT_F_LIVE;
-    if (s->late)                flags |= LINK_SHOT_F_LATE;
-    if (s->interval_rejected)   flags |= LINK_SHOT_F_UNCERTAIN;
+    if (s->late)                 flags |= LINK_SHOT_F_LATE;
+    if (s->interval_rejected)    flags |= LINK_SHOT_F_UNCERTAIN;
+    if (s->mic_backup_triggered) flags |= LINK_SHOT_F_MIC_BACKUP;
+    if (s->probe)                flags |= LINK_SHOT_F_PROBE;
 
     uint32_t speed_mm_s = 0u;
     if (s->refined.speed_valid && isfinite(s->refined.speed_mps) && s->refined.speed_mps > 0.0f) {
@@ -170,6 +176,33 @@ static size_t shot_report(uint8_t *r) {
     return n;
 }
 
+static size_t shot_mic(uint8_t *r) {
+    const shot_result_t *s = shot_last_ref();
+    if (!s) {
+        memset(r, 0, LINK_SHOT_MIC_BYTES);
+        r[0] = FWU_OK;
+        return LINK_SHOT_MIC_BYTES;
+    }
+    uint8_t mflags = 0u;
+    if (s->mic.valid)            mflags |= LINK_MIC_F_VALID;
+    if (s->mic.onset_valid)      mflags |= LINK_MIC_F_ONSET_VALID;
+    if (s->mic.conv_err)         mflags |= LINK_MIC_F_CONV_ERR;
+    if (s->mic_backup_triggered) mflags |= LINK_MIC_F_BACKUP;
+
+    const int32_t lead = s->mic_backup_triggered ? s->mic_onset_lead_us
+                       : (s->mic.onset_valid ? s->mic.onset_lead_us : 0);
+
+    size_t n = put8(r, 0u, FWU_OK);
+    n = put32(r, n, s->seq);
+    n = put8(r,  n, mflags);
+    n = put8(r,  n, (uint8_t)(s->mic_backup_triggered ? s->mic_backup_pat : 0u));
+    n = put16(r, n, s->mic.baseline);
+    n = put16(r, n, s->mic.peak_dev);
+    n = put16(r, n, s->mic.rms_x16);
+    n = put16(r, n, s->mic.onset_thresh);
+    return put32(r, n, (uint32_t)lead);
+}
+
 static size_t upd_status(uint8_t *r) {
     fwu_status_t st;
     fwu_status(&st);
@@ -197,6 +230,7 @@ size_t link_proto_handle(uint8_t type, const uint8_t *req, size_t req_len,
     case LINK_STATUS:      if (req_len) break; return status(rsp);
     case LINK_HIST:        if (req_len) break; return hist(rsp);
     case LINK_SHOT_REPORT: if (req_len) break; return shot_report(rsp);
+    case LINK_SHOT_MIC:    if (req_len) break; return shot_mic(rsp);
     case LINK_UPD_STATUS:  if (req_len) break; return upd_status(rsp);
 
     case LINK_UPD_BEGIN: {

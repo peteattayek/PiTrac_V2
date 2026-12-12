@@ -141,6 +141,7 @@ class BoardCapabilities:
     detected_dry_pass_arm: bool = False
     live_strobe_attestation: bool = False
     binary_shot_report: bool = False
+    shot_mic_telemetry: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -153,6 +154,7 @@ class BoardCapabilities:
             "detected_dry_pass_arm": self.detected_dry_pass_arm,
             "live_strobe_attestation": self.live_strobe_attestation,
             "binary_shot_report": self.binary_shot_report,
+            "shot_mic_telemetry": self.shot_mic_telemetry,
         }
 
 

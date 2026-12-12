@@ -444,11 +444,60 @@ target_link_libraries(pitrac
 #     fail-closed (exact duplicate-key rejection, required readiness_us, uint32_t
 #     timing bounds, exact C llround() parity, legacy CONTROLLER.json compat).
 #   - Zero other src/ changes, zero flash-schema / Protocol 5 / locked-file changes.
+# 1.72 (2026-12-11): Four bench-bring-up fixes & dark-garage / driver features
+# (Prototype-Ready / Bench-Bring-Up):
+#   - 1.72-A: SHOT_SETTLING 4095 rail-flat guard (`detect_adc_thresholds_valid()`
+#     check before counting consecutive flat windows so post-strobe railed ch5
+#     waits within SHOT_LIVE_SETTLE_MAX_US instead of disarming SETTLE_ADC_INIT).
+#   - 1.72-B: Opt-in club-aware U16 (ch7) acoustic backup trigger (`shot mic`
+#     off|log|backup|preset|thresh) using O(1) pure-C11 streaming onset tracker
+#     (`detect_mic_tracker_t` with DMIC_SYNC_QUIET continuity guard and exact
+#     integer variance/SNR floor), shared DMA group-clock optical priority,
+#     `DQ_MIC_BACKUP` / `LINK_SHOT_F_MIC_BACKUP` (47-byte Protocol 5 wire length
+#     preserved), and additive read-only `LINK_SHOT_MIC` (0x06, 19 B).
+#   - 1.72-C: Low-speed putter LUT routing (`1.0 <= v < 4.0 m/s` missing bins
+#     1..3 route cleanly to 6-pulse 35 us STROBE_UPSTREAM_PUTTER within D3 150 ms
+#     live limits, keeping compiled `src/strobe_lut.[ch]` verbatim and
+#     `lut_from_controller.py --check` green).
+#   - 1.72-D: Live hardware-synced `shot probe [5..15]` (default 10 us, 1.5 ms
+#     slave shutter window, completion-anchored >= 1.5 s firmware rate limit,
+#     non-blocking `pi_link_probe_ack()`, full 30 mC / 10 s budget & ADC0 watch,
+#     `LINK_SHOT_F_PROBE`) + SHOT_IDLE ch7 tap-to-wake counter (`mic_tap_seq`,
+#     `last_tap_ms`, 500 ms debounce, whole-lap guard) exposed in CLI `stat`/`shot`
+#     and backward-compatible trailing `<II` bytes of `LINK_STATUS` (14 -> 22 B).
+# 1.73 (2026-12-12): Full runtime-only prototyping CLI + slow-putter & geometry
+# fixes (zero flash schema / Protocol 5 / locked-perimeter changes):
+#   - Updated 1.73 defaults: mic stream min_dev 350->120 (min 64->12, snr min
+#     4->3), rise_max 800->1500 (max 5000->20000), club grace presets
+#     driver/iron/wedge 4500/6500/8500 us, idle tap min_dev 250->80, and
+#     blocked_max_us 28000->80000 us (2000..100000; default ceiling on sampled
+#     Schmitt pulse span, not FWHM or ball speed alone).
+#   - Custom strobe profile CLI (`shot pat custom [clear|add <g> <w>..|<w0> [g0 w1..]]`)
+#     strictly validated through `strobe_validate_live_profile()` and
+#     `strobe_live_watch_plan()` (tail-slack dead-zone rejection), plus
+#     `SHOT_MIC_PAT_CUSTOM` (`shot mic backup <grace_us> custom`) with empty-custom
+#     refusal at CLI, C API, arm, and fire boundaries.
+#   - Compact table-driven runtime-only prototyping parameters (`shot_proto_t`
+#     `s_proto` 100 B in static BSS, `.data = 0`; 36 `k_param_descs` entries
+#     576 B in flash `.rodata`) exposed via `shot param` and `shot pat` (plus
+#     runtime aperiodic gap table `shot pat gaps` 4..9 gaps 30..200 mm,
+#     `force_uniform` for explicit 54 mm uniform spacing, `tap_reset`,
+#     `detect_shot_refine_mic_ex` configurable floor, and `strobe prof` reading
+#     configured pattern settings), with paired invariants (`putter_vmin <
+#     putter_vmax`, `mix_n_short + mix_n_long <= 16`, `settle_min_ms +
+#     settle_consec * 100 < settle_max_ms`, `min_transit_us <= blocked_max_us - 8`),
+#     `parse_float()` ERANGE rejection, and legacy 8-word CLI cap preserved for
+#     non-pattern commands.
+#   - Slow-putter `cmp_transit_us` fallback past 30.72 ms ARMED ring for passes
+#     within `blocked_max_us` (unsaturated only; saturated slow passes retain
+#     8-pulse driver fallback) + runtime `x_exit_mm` / `lut_delay_us` live flow
+#     through `plan_interval_consistent()` and `step_analysing()`, plus compact
+#     `k_help` retaining all 34 commands and safety warnings.
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 71)
+set(PITRAC_FW_VERSION_MINOR 73)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # Try before you buy (fw_update.h): the boot ROM runs this image only on a

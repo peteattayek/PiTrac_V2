@@ -412,6 +412,7 @@ function renderCamResult(role, info) {
 }
 
 let v4LmRunning = false;
+let v4RequireReadyBall = true;
 
 async function capturePreviewSnapshot() {
   if (v4LmRunning) {
@@ -419,7 +420,7 @@ async function capturePreviewSnapshot() {
     if (sl) sl.textContent = "pitrac-lm owns cameras — click Live Preview to view the P6 Ready-Zone feed without preempting your session, or Stop LM first.";
     return false;
   }
-  if (v4CaptureInFlight) return;
+  if (v4CaptureInFlight) return true;
   v4CaptureInFlight = true;
   const btn = document.getElementById("v4-snap-btn");
   if (btn) btn.disabled = true;
@@ -447,6 +448,11 @@ async function capturePreviewSnapshot() {
 let v4LiveActive = false;
 
 function _refreshLmReadyFeedOnce() {
+  const sl = document.getElementById("v4-cam-status-line");
+  if (!v4RequireReadyBall) {
+    if (sl) sl.textContent = "pitrac-lm is armed with P6 Ready-Ball Gate OFF (cameras are in hardware slave-trigger mode; enable P6 Ready Gate for live free-running feed)";
+    return;
+  }
   const ts = Date.now();
   const c0 = document.getElementById("cam0-img");
   const c1 = document.getElementById("cam1-img");
@@ -456,7 +462,6 @@ function _refreshLmReadyFeedOnce() {
   const m1 = document.getElementById("cam1-metrics");
   if (m0) m0.textContent = "LM P6 Ready-Zone Feed (free-running)";
   if (m1) m1.textContent = "LM P6 Ready-Zone Feed (free-running)";
-  const sl = document.getElementById("v4-cam-status-line");
   if (sl) sl.textContent = "Streaming live P6 Ready-Zone feed from pitrac-lm (green polygon = ready box · zero board lease contention)";
 }
 
@@ -630,6 +635,10 @@ async function captureRaw12Pair() {
   const btn = document.getElementById("raw12-cap-btn");
   const wbtn = document.getElementById("raw12-world-btn");
   const out = document.getElementById("raw12-output");
+  if (v4LmRunning) {
+    if (out) out.textContent = "Stop pitrac-lm before capturing RAW12 ChArUco poses (cameras & board are owned by SHOT_SESSION).";
+    return;
+  }
   const spec = _buildRaw12CapturePayload(out);
   if (!spec.ok) return;
   btn.disabled = true;
@@ -697,6 +706,10 @@ async function captureRaw12WorldPose() {
   const btn = document.getElementById("raw12-world-btn");
   const cbtn = document.getElementById("raw12-cap-btn");
   const out = document.getElementById("raw12-output");
+  if (v4LmRunning) {
+    if (out) out.textContent = "Stop pitrac-lm before capturing World-Line Reference Pose (cameras & board are owned by SHOT_SESSION).";
+    return;
+  }
   const spec = _buildRaw12CapturePayload(out);
   if (!spec.ok) return;
   if (btn) btn.disabled = true;
@@ -804,6 +817,7 @@ async function refreshV4SessionConfig() {
   }
   const s = data.data;
   v4LmRunning = Boolean(s.lm_running);
+  v4RequireReadyBall = Boolean(s.require_ready_ball);
   if (lmBadge) {
     lmBadge.className = s.lm_running ? "badge badge-success badge-sm" : "badge badge-warning badge-sm";
     lmBadge.textContent = s.lm_running ? "RUNNING" : "STOPPED";

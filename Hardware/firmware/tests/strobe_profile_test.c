@@ -240,6 +240,13 @@ static bool lut_all_134_present_bins(void) {
                 CHECK(res.first_slot_offset_us == 0u);
                 CHECK(res.profile.count == 5u);
                 valid_strict_total++;
+            } else if (b < 4u) {
+                // 1.72-C: Low-speed putts (1.0 <= v < 4.0 m/s, missing bins 1..3)
+                // route cleanly to the 6-pulse upstream putter pattern.
+                CHECK(res.used_fallback);
+                CHECK(res.profile.count == 6u);
+                CHECK(res.profile.width_us[0] == STROBE_PUTTER_WIDTH_US);
+                fallback_total++;
             } else {
                 CHECK(res.used_fallback);
                 CHECK(res.profile.count == 8u); // D4 upstream driver fallback
@@ -248,13 +255,13 @@ static bool lut_all_134_present_bins(void) {
         }
     }
     // 12-deg rigid-pod LUT has 92 RH + 92 LH = 184 present bins (4..95 m/s),
-    // all 184 strict OK; bins 2..3 and 96..100 (7 x 2 = 14) are MISSING -> fallback.
+    // all 184 strict OK; bins 2..3 (putter) and 96..100 (driver) are MISSING -> 14 fallbacks.
     CHECK(present_total == 184u);
     CHECK(valid_strict_total == 184u);
     CHECK(fallback_total == 14u);
 
-    // Check real MISSING bins 3 and 96 fall back with STROBE_LUT_F_MISSING,
-    // applied lut_bin == STROBE_LUT_NO_BIN, and lut_attempted_bin == bin.
+    // Check real MISSING bin 3 routes to 6-pulse putter and bin 96 falls back to 8-pulse driver,
+    // both with STROBE_LUT_F_MISSING, applied lut_bin == STROBE_LUT_NO_BIN, and lut_attempted_bin == bin.
     strobe_pattern_cfg_t cfg;
     strobe_pattern_cfg_default(&cfg, STROBE_PAT_LUT);
     cfg.require_slot0 = false;
@@ -262,9 +269,11 @@ static bool lut_all_134_present_bins(void) {
     CHECK(strobe_build_pattern(&cfg, 3.5f, &r_miss) == STROBE_PLAN_OK);
     CHECK(r_miss.used_fallback && (r_miss.lut_flags & STROBE_LUT_F_MISSING));
     CHECK(r_miss.lut_bin == STROBE_LUT_NO_BIN && r_miss.lut_attempted_bin == 3u);
+    CHECK(r_miss.profile.count == 6u && r_miss.profile.t_rise_us[5] == 145000u);
     CHECK(strobe_build_pattern(&cfg, 96.5f, &r_miss) == STROBE_PLAN_OK);
     CHECK(r_miss.used_fallback && (r_miss.lut_flags & STROBE_LUT_F_MISSING));
     CHECK(r_miss.lut_bin == STROBE_LUT_NO_BIN && r_miss.lut_attempted_bin == 96u);
+    CHECK(r_miss.profile.count == 8u && r_miss.profile.t_rise_us[7] == 21800u);
 
     // Check bin 4 (5 pulses, 67.1 ms aperiodic span) passes both dry and D3 live 150 ms validation (WP5).
     cfg.require_slot0 = true;
@@ -841,6 +850,133 @@ static bool v171_rigid_pod_12deg_lut_invariants(void) {
     return true;
 }
 
+// 1.72-C: Low-speed putter LUT routing (1.0 <= v < 4.0 m/s) blast-radius &
+// boundary sweep across RH/LH without altering compiled strobe_lut.c.
+static bool v172_c_low_speed_putter_lut_routing(void) {
+    CHECK(!lut_test_override_active());
+    strobe_pattern_cfg_t cfg;
+    strobe_pattern_result_t res;
+
+    // Below 1.0 m/s still rejected cleanly as BAD_SPEED.
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_LUT);
+    CHECK(strobe_build_pattern(&cfg, 0.99f, &res) == STROBE_PLAN_BAD_SPEED);
+    CHECK(strobe_build_pattern(&cfg, 0.0f, &res) == STROBE_PLAN_BAD_SPEED);
+    CHECK(strobe_build_pattern(&cfg, 100.1f, &res) == STROBE_PLAN_BAD_SPEED);
+
+    // SHORT & MIXED keep STROBE_V_MIN_MPS (2.0 m/s) unchanged!
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_SHORT);
+    CHECK(strobe_build_pattern(&cfg, 1.5f, &res) == STROBE_PLAN_BAD_SPEED);
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_MIXED);
+    CHECK(strobe_build_pattern(&cfg, 1.5f, &res) == STROBE_PLAN_BAD_SPEED);
+
+    // Sweep representative low speeds including exact q16 (3.55 m/s) and
+    // boundary endpoints 1.0, 1.99, 2.0, 3.99 m/s across both hands.
+    const float putter_v[] = { 1.0f, 1.5f, 1.99f, 2.0f, 2.75f, 3.0f, 3.55f, 3.99f };
+    const uint32_t expect_rise[6] = { 0u, 5000u, 35000u, 65000u, 95000u, 145000u };
+    for (unsigned h = 0u; h < STROBE_HAND__COUNT; h++) {
+        for (size_t i = 0u; i < sizeof(putter_v) / sizeof(putter_v[0]); i++) {
+            strobe_pattern_cfg_default(&cfg, STROBE_PAT_LUT);
+            cfg.hand = (strobe_hand_t)h;
+            CHECK(strobe_build_pattern(&cfg, putter_v[i], &res) == STROBE_PLAN_OK);
+            CHECK(res.used_fallback && res.lut_bin == STROBE_LUT_NO_BIN);
+            CHECK(res.lut_attempted_bin == (uint32_t)floor((double)putter_v[i]));
+            CHECK((res.lut_flags & STROBE_LUT_F_MISSING) != 0u);
+            CHECK(res.first_slot_offset_us == 0u);
+            CHECK(res.profile.count == 6u);
+            for (uint32_t p = 0u; p < 6u; p++) {
+                CHECK(res.profile.t_rise_us[p] == expect_rise[p]);
+                CHECK(res.profile.width_us[p] == STROBE_PUTTER_WIDTH_US);
+            }
+            CHECK(strobe_validate_live_profile(&res.profile, STROBE_SW_MAX_US) == STROBE_BURST_OK);
+            CHECK(strobe_profile_duration_us(&res.profile) <= STROBE_LIVE_SPAN_MAX_US);
+            CHECK(res.profile.charge_mc <= BURST_CHARGE_MAX_MC);
+            CHECK(nearf(res.profile.charge_mc, 1.890f));
+        }
+    }
+
+    // Exact upper boundary 4.00 m/s -> compiled LUT bin 4 (5 pulses, NOT putter).
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_LUT);
+    CHECK(strobe_build_pattern(&cfg, 4.0f, &res) == STROBE_PLAN_OK);
+    CHECK(!res.used_fallback && res.lut_bin == 4u && res.profile.count == 5u);
+
+    // High-speed missing bins (96..100 m/s) still route to 8-pulse driver.
+    CHECK(strobe_build_pattern(&cfg, 96.5f, &res) == STROBE_PLAN_OK);
+    CHECK(res.used_fallback && res.lut_bin == STROBE_LUT_NO_BIN && res.profile.count == 8u);
+    return true;
+}
+
+// 1.73: Runtime aperiodic gap table override, force_uniform at 54 mm, and
+// configurable putter_vmin/putter_vmax/putter_w/driver_w in STROBE_PAT_LUT.
+static bool v173_aperiodic_gaps_force_uniform_and_putter_range(void) {
+    strobe_nonuniform_gaps_reset();
+    CHECK(strobe_nonuniform_gap_count() == 9u && strobe_nonuniform_gap_um(0u) == 54000u);
+
+    // Reject invalid counts (<4 or >9) and out-of-range gaps (<30 mm or >200 mm) atomically.
+    const uint32_t bad_short[3] = { 40000u, 50000u, 60000u };
+    const uint32_t bad_lo[4]    = { 29999u, 50000u, 60000u, 70000u };
+    const uint32_t bad_hi[4]    = { 40000u, 50000u, 60000u, 200001u };
+    CHECK(!strobe_nonuniform_gaps_set(NULL, 4u));
+    CHECK(!strobe_nonuniform_gaps_set(bad_short, 3u));
+    CHECK(!strobe_nonuniform_gaps_set(bad_lo, 4u));
+    CHECK(!strobe_nonuniform_gaps_set(bad_hi, 4u));
+    CHECK(!strobe_nonuniform_gaps_set(bad_lo, 10u));
+    CHECK(strobe_nonuniform_gap_count() == 9u && strobe_nonuniform_gap_um(0u) == 54000u);
+
+    // Accept 4 custom gaps (30, 70, 90, 200 mm) and verify MIXED uses them!
+    const uint32_t custom4[4] = { 30000u, 70000u, 90000u, 200000u };
+    CHECK(strobe_nonuniform_gaps_set(custom4, 4u));
+    CHECK(strobe_nonuniform_gap_count() == 4u);
+    CHECK(strobe_nonuniform_slot_pos_um(0u) == 0u);
+    CHECK(strobe_nonuniform_slot_pos_um(1u) == 30000u);
+    CHECK(strobe_nonuniform_slot_pos_um(2u) == 100000u);
+    CHECK(strobe_nonuniform_slot_pos_um(3u) == 190000u);
+    CHECK(strobe_nonuniform_slot_pos_um(4u) == 390000u);
+    strobe_pattern_cfg_t cfg;
+    strobe_pattern_result_t res;
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_MIXED);
+    CHECK(strobe_build_pattern(&cfg, 40.0f, &res) == STROBE_PLAN_OK);
+    CHECK(res.profile.count == 5u && res.profile.t_rise_us[1] == 750u && res.profile.t_rise_us[4] == 9750u);
+
+    // Reset restores canonical 9-gap table identically.
+    strobe_nonuniform_gaps_reset();
+    CHECK(strobe_nonuniform_gap_count() == 9u && strobe_nonuniform_gap_um(0u) == 54000u &&
+          strobe_nonuniform_slot_pos_um(4u) == 268000u);
+
+    // force_uniform = true at 54000 um produces strictly uniform 54 mm spacing (NOT aperiodic)!
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_MIXED);
+    cfg.spacing_um    = STROBE_FREEZE_SPACING_UM;
+    cfg.force_uniform = true;
+    CHECK(strobe_build_pattern(&cfg, 40.0f, &res) == STROBE_PLAN_OK);
+    CHECK(res.profile.count == 5u);
+    for (uint32_t i = 0u; i < 5u; i++) {
+        CHECK(res.profile.t_rise_us[i] == i * 1350u); // 54000 / 40 = 1350 us uniform!
+    }
+
+    // Configurable putter_vmin / putter_vmax / putter_w / driver_w in STROBE_PAT_LUT!
+    strobe_pattern_cfg_default(&cfg, STROBE_PAT_LUT);
+    cfg.putter_vmin_mps = 0.5f;
+    cfg.putter_vmax_mps = 6.0f;
+    cfg.long_width_us   = 50u;
+    cfg.short_width_us  = 18u;
+    CHECK(strobe_build_pattern(&cfg, 0.5f, &res) == STROBE_PLAN_OK);
+    CHECK(res.used_fallback && res.profile.count == 6u && res.profile.width_us[0] == 50u);
+    CHECK(strobe_build_pattern(&cfg, 5.2f, &res) == STROBE_PLAN_OK);
+    CHECK(res.used_fallback && res.profile.count == 6u && res.profile.width_us[0] == 50u);
+    CHECK(strobe_build_pattern(&cfg, 6.0f, &res) == STROBE_PLAN_OK);
+    CHECK(!res.used_fallback && res.lut_bin == 6u && res.profile.count == 5u);
+    CHECK(strobe_build_pattern(&cfg, 97.0f, &res) == STROBE_PLAN_OK);
+    CHECK(res.used_fallback && res.profile.count == 8u && res.profile.width_us[0] == 18u);
+
+    // Invalid paired putter window (vmin >= vmax) fails closed!
+    cfg.putter_vmin_mps = 4.0f;
+    cfg.putter_vmax_mps = 4.0f;
+    CHECK(strobe_build_pattern(&cfg, 3.0f, &res) == STROBE_PLAN_BAD_SPEED);
+    cfg.putter_vmin_mps = 5.0f;
+    cfg.putter_vmax_mps = 4.0f;
+    CHECK(strobe_build_pattern(&cfg, 3.0f, &res) == STROBE_PLAN_BAD_SPEED);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -857,6 +993,8 @@ int main(int argc, char **argv) {
         TEST(v130_n2_non_lut_sentinel_and_custom_err),
         TEST(v169_item4_aperiodic_positions_and_10us_defaults),
         TEST(v171_rigid_pod_12deg_lut_invariants),
+        TEST(v172_c_low_speed_putter_lut_routing),
+        TEST(v173_aperiodic_gaps_force_uniform_and_putter_range),
 #undef TEST
     };
     if (argc == 2) {

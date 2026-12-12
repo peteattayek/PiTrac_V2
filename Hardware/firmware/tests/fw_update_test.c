@@ -1751,6 +1751,10 @@ static bool note_commit_resets(void) {
 
 static const shot_result_t *s_mock_shot;
 const shot_result_t *shot_last_ref(void) { return s_mock_shot; }
+static shot_mic_tap_t s_mock_tap;
+void shot_mic_tap_status(shot_mic_tap_t *out) {
+    if (out) *out = s_mock_tap;
+}
 
 static size_t req(uint8_t type, const uint8_t *p, size_t n, uint8_t *rsp) {
     return link_proto_handle(type, p, n, rsp, LINK_MAX_PAYLOAD);
@@ -1769,7 +1773,7 @@ static bool proto_shapes(void) {
     // A frame with bit 7 set is never answered: no conversation with an echo.
     for (unsigned t = 0x80; t <= 0xFF; t++) CHECK(req((uint8_t)t, NULL, 0, r) == 0u);
     static const uint8_t no_payload[] = { LINK_PING, LINK_INFO, LINK_STATUS, LINK_HIST,
-                                          LINK_SHOT_REPORT,
+                                          LINK_SHOT_REPORT, LINK_SHOT_MIC,
                                           LINK_UPD_END, LINK_UPD_APPLY, LINK_UPD_ABORT, LINK_UPD_STATUS };
     for (size_t k = 0; k < sizeof(no_payload); k++)
         CHECK(req(no_payload[k], p, 1, r) == 1u && r[0] == LINK_E_LENGTH);
@@ -1814,10 +1818,15 @@ static bool proto_info_fields(void) {
     CHECK(le32(&r[28]) == PART_A && le32(&r[32]) == PART_SIZE);
     CHECK(le32(&r[36]) == PART_B && le32(&r[40]) == PART_SIZE);
     CHECK(le32(&r[44]) == FWU_STAGE_BYTES);
+    memset(&s_mock_tap, 0, sizeof s_mock_tap);
+    s_mock_tap.seq = 42u;
+    s_mock_tap.last_tap_ms = 98765u;
     n = req(LINK_STATUS, NULL, 0, r);
-    CHECK(n == 14u && r[0] == 0 && r[1] == (uint8_t)PS_RUNNING && r[2] == 0u);
+    CHECK(n == LINK_STATUS_BYTES && r[0] == 0 && r[1] == (uint8_t)PS_RUNNING && r[2] == 0u);
     CHECK((r[3] | (r[4] << 8)) == 5123);
     CHECK(r[5] == (1u | 2u | 4u));
+    CHECK(le32(&r[14]) == 42u && le32(&r[18]) == 98765u);
+    memset(&s_mock_tap, 0, sizeof s_mock_tap);
     s_adc = ADC_5VIN_NOT_SAMPLED;
     n = req(LINK_STATUS, NULL, 0, r);
     CHECK((r[3] | (r[4] << 8)) == 0xFFFF);
@@ -1978,7 +1987,38 @@ static bool proto5_shot_report(void) {
         size_t off = LINK_SHOT_HEADER_BYTES + (size_t)i * LINK_SHOT_PULSE_BYTES;
         CHECK(le16(&r[off + 6u]) == LINK_SHOT_PEAK_UNWATCHED);
     }
+
+    // 6. 1.72-B / 1.72-D: LINK_SHOT_F_MIC_BACKUP, LINK_SHOT_F_PROBE, and LINK_SHOT_MIC (0x06).
+    s.mic_backup_triggered = true;
+    s.mic_backup_pat       = SHOT_MIC_PAT_IRON;
+    s.mic_onset_lead_us    = 3840;
+    s.refined.quality      = DQ_MIC_BACKUP;
+    s.mic.valid            = true;
+    s.mic.onset_valid      = true;
+    s.mic.baseline         = 2050u;
+    s.mic.peak_dev         = 612u;
+    s.mic.rms_x16          = 160u;
+    s.mic.onset_thresh     = 350u;
+    s.mic.onset_lead_us    = 3840;
+    n = req(LINK_SHOT_REPORT, NULL, 0, r);
+    CHECK(n == LINK_SHOT_HEADER_BYTES + 6u * LINK_SHOT_PULSE_BYTES);
+    CHECK((r[9] & LINK_SHOT_F_MIC_BACKUP) != 0u && (r[9] & LINK_SHOT_F_PROBE) == 0u);
+    CHECK(le16(&r[14]) == DQ_MIC_BACKUP);
+    n = req(LINK_SHOT_MIC, NULL, 0, r);
+    CHECK(n == LINK_SHOT_MIC_BYTES && r[0] == FWU_OK && le32(&r[1]) == 7u);
+    CHECK(r[5] == (LINK_MIC_F_VALID | LINK_MIC_F_ONSET_VALID | LINK_MIC_F_BACKUP));
+    CHECK(r[6] == (uint8_t)SHOT_MIC_PAT_IRON);
+    CHECK(le16(&r[7]) == 2050u && le16(&r[9]) == 612u && le16(&r[11]) == 160u && le16(&r[13]) == 350u);
+    CHECK((int32_t)le32(&r[15]) == 3840);
+
+    s.mic_backup_triggered = false;
+    s.probe                = true;
+    n = req(LINK_SHOT_REPORT, NULL, 0, r);
+    CHECK((r[9] & LINK_SHOT_F_PROBE) != 0u && (r[9] & LINK_SHOT_F_MIC_BACKUP) == 0u);
+
     s_mock_shot = NULL;
+    n = req(LINK_SHOT_MIC, NULL, 0, r);
+    CHECK(n == LINK_SHOT_MIC_BYTES && r[0] == FWU_OK && le32(&r[1]) == 0u && r[5] == 0u);
     return true;
 }
 

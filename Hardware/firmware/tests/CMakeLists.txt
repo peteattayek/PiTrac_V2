@@ -314,7 +314,7 @@ if(PITRAC_PIOASM)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
                     ${pio_gen}/cli_optical_extract.c
                     ${CMAKE_CURRENT_LIST_DIR}/../src/cli.c
-                    "#CFG_DEF_CARRIER,#CFG_DEF_PHASE,#CFG_DEF_THRESH,#CFG_DEF_COALESCE,#CFG_DEF_ADC5V,#CFG_DEF_PATH,#CFG_DEF_SHOT,#CFG_DEF_PHASE_MDL,#CFG_DEF_ALL,$s_cfg_default_mask,bad_arg,parse_u32,parse_u32_in,parse_i32,parse_float,parse_float_in,gpio_writable,cmd_gpio,cmd_help,cmd_adc5vcal,cmd_cfg,cmd_threshold,gate_dac_volts,gate_pct,gate_tp3_volts,coverage_residual,print_coverage,print_live_meas,print_strobe_result,cmd_strobe_prof,print_shot,cmd_shot,phase_carrier_ready,beam_sweep_steps,cmd_beam,allowed_while_live,allowed_while_shot_busy"
+                    "#CFG_DEF_CARRIER,#CFG_DEF_PHASE,#CFG_DEF_THRESH,#CFG_DEF_COALESCE,#CFG_DEF_ADC5V,#CFG_DEF_PATH,#CFG_DEF_SHOT,#CFG_DEF_PHASE_MDL,#CFG_DEF_ALL,$s_cfg_default_mask,bad_arg,parse_u32,parse_u32_in,parse_i32,parse_float,parse_float_in,gpio_writable,cmd_gpio,cmd_help,cmd_adc5vcal,cmd_cfg,cmd_threshold,gate_dac_volts,gate_pct,gate_tp3_volts,coverage_residual,print_coverage,print_live_meas,print_strobe_result,cmd_strobe_prof,print_shot,parse_mic_backup_pat,print_mic_mode_field,cmd_shot_mic,cmd_shot_probe,print_shot_param_one,print_shot_params,set_shot_param_cli,print_custom_profile,print_pat_gaps,cmd_shot_param,cmd_shot_pat,cmd_shot,phase_carrier_ready,beam_sweep_steps,cmd_beam,allowed_while_live,allowed_while_shot_busy"
             DEPENDS ${CMAKE_CURRENT_LIST_DIR}/../src/cli.c
                     ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
             VERBATIM
@@ -340,6 +340,12 @@ if(PITRAC_PIOASM)
             v168_cli_hpf_clip_mic_cfg_and_last
             v169_cli_disarm_reason_tmo_default_and_aperiodic_prof
             v170_cli_shot_cfg_tmo_range_error
+            v172_cli_mic_backup_probe_and_live_allowlist
+            v173_cli_params_patterns_custom_and_guards
+            v173_optical_transit_window
+            v173_inspector_uses_selected_train
+            v173_custom_tail_admission
+            v173_unrepresentable_numeric_tokens
         )
             add_test(NAME cliopt.${test} COMMAND cli_optical_test ${test})
         endforeach()
@@ -354,7 +360,7 @@ if(PITRAC_PIOASM)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
                     ${pio_gen}/adc_snap_extract.c
                     ${CMAKE_CURRENT_LIST_DIR}/../src/adc_engine.c
-                    "#ADC_CLK_HZ,#V5IN_FRESH_SAMPLES,#V5IN_FRESH_TIMEOUT_US,#ADC_ARMED_CADENCE_MAX_DEFICIT_SAMPLES,#ADC_ARMED_CADENCE_MAX_PHASE_US,#ADC_ARMED_HISTORY_FLUSH_US,#ADC_CAD_HIST_LEN,#ADC_CAD_HIST_STEP_US,$s_armed_reprime_words,$s_ring_cad_cache_gen,$s_ring_cad_cache_head,$s_ring_cad_cache_count,$s_ring_cad_p_lo_max,$s_ring_cad_p_hi_min,mask_lowest_channel,mask_popcount,rate_of_div,adc_capture_rate_for,adc_fifo_drain_bounded,adc_quiesce,adc_quiesce_sync,adc_read_single_bounded,adc_engine_set_shot_owned,adc_engine_shot_owned,adc_engine_bench_capture_active,ring_stop,ring_start,adc_ring_running,ring_slot_in_mask,active_ring_write_index,active_ring_track_locked,active_ring_snapshot,active_ring_newest_of,active_ring_valid_ch,ring_hw_bad,ring_cad_seed,ring_cad_recompute_extrema,ring_cad_read_window_locked,adc_ring_poll_wrap,adc_armed_snapshot,shot_stream_running,adc_idle_ch5_baseline,adc_armed_cursor_sync,adc_armed_read_ch5_since,adc_engine_start_mode_stopped,adc_engine_set_mode,adc_engine_mode,adc_read_avg_safe,adc_read_avg,adc_read_volts,$s_5vin_last_code,adc_5vin_latch_ok,adc_5vin_sustained_ok,adc_5vin_sustained_recover_ok,v5in_record,adc_5vin_read,adc_set_5vin_scale,adc_get_5vin_scale,adc_rail_latched,adc_capture_duration_ms,adc_capture_latched_admit,adc_capture,adc_capture_triggered"
+                    "#ADC_CLK_HZ,#V5IN_FRESH_SAMPLES,#V5IN_FRESH_TIMEOUT_US,#ADC_ARMED_CADENCE_MAX_DEFICIT_SAMPLES,#ADC_ARMED_CADENCE_MAX_PHASE_US,#ADC_ARMED_HISTORY_FLUSH_US,#ADC_CAD_HIST_LEN,#ADC_CAD_HIST_STEP_US,$s_armed_reprime_words,$s_ring_cad_cache_gen,$s_ring_cad_cache_head,$s_ring_cad_cache_count,$s_ring_cad_p_lo_max,$s_ring_cad_p_hi_min,mask_lowest_channel,mask_popcount,rate_of_div,adc_capture_rate_for,adc_fifo_drain_bounded,adc_quiesce,adc_quiesce_sync,adc_read_single_bounded,adc_engine_set_shot_owned,adc_engine_shot_owned,adc_engine_bench_capture_active,ring_stop,ring_start,adc_ring_running,ring_slot_in_mask,active_ring_write_index,active_ring_track_locked,active_ring_snapshot,active_ring_newest_of,active_ring_valid_ch,adc_ring_view,adc_ring_view_valid,ring_hw_bad,ring_cad_seed,ring_cad_recompute_extrema,ring_cad_read_window_locked,adc_ring_poll_wrap,adc_armed_snapshot,shot_stream_running,adc_idle_ch5_baseline,adc_armed_cursor_sync,adc_armed_read_ch5_ch7_since,adc_armed_read_ch5_since,adc_engine_start_mode_stopped,adc_engine_set_mode,adc_engine_mode,adc_read_avg_safe,adc_read_avg,adc_read_volts,$s_5vin_last_code,adc_5vin_latch_ok,adc_5vin_sustained_ok,adc_5vin_sustained_recover_ok,v5in_record,adc_5vin_read,adc_set_5vin_scale,adc_get_5vin_scale,adc_rail_latched,adc_capture_duration_ms,adc_capture_latched_admit,adc_capture,adc_capture_triggered"
             DEPENDS ${CMAKE_CURRENT_LIST_DIR}/../src/adc_engine.c
                     ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
             VERBATIM
@@ -436,7 +442,7 @@ if(PITRAC_PIOASM)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
                     ${pio_gen}/adc_live_extract.c
                     ${CMAKE_CURRENT_LIST_DIR}/../src/adc_engine.c
-                    "#ADC_CLK_HZ,#V5IN_FRESH_SAMPLES,#V5IN_FRESH_TIMEOUT_US,#ADC_PRE_STOP_RECOVERY_US,#ADC_ARMED_CADENCE_MAX_DEFICIT_SAMPLES,#ADC_ARMED_CADENCE_MAX_PHASE_US,#ADC_ARMED_HISTORY_FLUSH_US,#ADC_CAD_HIST_LEN,#ADC_CAD_HIST_STEP_US,$s_armed_reprime_words,$s_ring_cad_cache_gen,$s_ring_cad_cache_head,$s_ring_cad_cache_count,$s_ring_cad_p_lo_max,$s_ring_cad_p_hi_min,mask_lowest_channel,mask_popcount,rate_of_div,adc_capture_rate_for,adc_fifo_drain_bounded,adc_quiesce,adc_quiesce_sync,adc_read_single_bounded,adc_engine_set_shot_owned,adc_engine_shot_owned,adc_engine_bench_capture_active,ring_stop,ring_start,adc_ring_running,ring_slot_in_mask,active_ring_write_index,active_ring_track_locked,active_ring_snapshot,adc_ring_written,adc_retire_stop_alarm_locked,adc_burst_stop_cb,adc_ring_cancel_burst_stop,adc_ring_release_frozen_burst,adc_ring_supply_health,adc_ring_supply_healthy,adc_ring_dma_is_unsafe,adc_ring_on_idle_handoff,adc_ring_request_en_snap,adc_ring_en_snap_ready,adc_ring_arm_burst_stop,adc_ring_arm_pre_burst_stop,adc_ring_convert_stop_to_recovery,adc_ring_bind_burst_stop_gen,adc_ring_retarget_burst_stop,adc_ring_burst_stopped,adc_ring_burst_stop_armed_for,adc_ring_total_samples,active_ring_newest_of,ring_newest_of,active_ring_valid_ch,adc_ring_channel_rate_hz,adc_ring_depth,adc_ring_view,adc_ring_view_valid,adc_ring_avg,adc_ring_history,ring_hw_bad,ring_cad_seed,ring_cad_recompute_extrema,ring_cad_read_window_locked,adc_ring_poll_wrap,adc_armed_snapshot,shot_stream_running,adc_idle_ch5_baseline,adc_armed_cursor_sync,adc_armed_read_ch5_since,adc_engine_start_mode_stopped,adc_engine_set_mode,adc_engine_start_burst_nb,adc_engine_mode,adc_ring_freeze_copy,adc_ring_nb_stop_begin,adc_ring_nb_stop_pending,adc_engine_start_idle_if_stopped,adc_ring_convert_and_begin_nb_stop,adc_engine_ensure_idle_nb,adc_engine_service,adc_ring_nb_stop_poll,adc_ring_nb_copy,adc_read_avg_safe,adc_read_avg,adc_read_volts,$s_5vin_last_code,adc_5vin_latch_ok,adc_5vin_sustained_ok,adc_5vin_sustained_recover_ok,v5in_record,adc_restart_idle_handoff_ring,adc_5vin_read,adc_rail_latched"
+                    "#ADC_CLK_HZ,#V5IN_FRESH_SAMPLES,#V5IN_FRESH_TIMEOUT_US,#ADC_PRE_STOP_RECOVERY_US,#ADC_ARMED_CADENCE_MAX_DEFICIT_SAMPLES,#ADC_ARMED_CADENCE_MAX_PHASE_US,#ADC_ARMED_HISTORY_FLUSH_US,#ADC_CAD_HIST_LEN,#ADC_CAD_HIST_STEP_US,$s_armed_reprime_words,$s_ring_cad_cache_gen,$s_ring_cad_cache_head,$s_ring_cad_cache_count,$s_ring_cad_p_lo_max,$s_ring_cad_p_hi_min,mask_lowest_channel,mask_popcount,rate_of_div,adc_capture_rate_for,adc_fifo_drain_bounded,adc_quiesce,adc_quiesce_sync,adc_read_single_bounded,adc_engine_set_shot_owned,adc_engine_shot_owned,adc_engine_bench_capture_active,ring_stop,ring_start,adc_ring_running,ring_slot_in_mask,active_ring_write_index,active_ring_track_locked,active_ring_snapshot,adc_ring_written,adc_retire_stop_alarm_locked,adc_burst_stop_cb,adc_ring_cancel_burst_stop,adc_ring_release_frozen_burst,adc_ring_supply_health,adc_ring_supply_healthy,adc_ring_dma_is_unsafe,adc_ring_on_idle_handoff,adc_ring_request_en_snap,adc_ring_en_snap_ready,adc_ring_arm_burst_stop,adc_ring_arm_pre_burst_stop,adc_ring_convert_stop_to_recovery,adc_ring_bind_burst_stop_gen,adc_ring_retarget_burst_stop,adc_ring_burst_stopped,adc_ring_burst_stop_armed_for,adc_ring_total_samples,active_ring_newest_of,ring_newest_of,active_ring_valid_ch,adc_ring_channel_rate_hz,adc_ring_depth,adc_ring_view,adc_ring_view_valid,adc_ring_avg,adc_ring_history,ring_hw_bad,ring_cad_seed,ring_cad_recompute_extrema,ring_cad_read_window_locked,adc_ring_poll_wrap,adc_armed_snapshot,shot_stream_running,adc_idle_ch5_baseline,adc_armed_cursor_sync,adc_armed_read_ch5_ch7_since,adc_armed_read_ch5_since,adc_engine_start_mode_stopped,adc_engine_set_mode,adc_engine_start_burst_nb,adc_engine_mode,adc_ring_freeze_copy,adc_ring_nb_stop_begin,adc_ring_nb_stop_pending,adc_engine_start_idle_if_stopped,adc_ring_convert_and_begin_nb_stop,adc_engine_ensure_idle_nb,adc_engine_service,adc_ring_nb_stop_poll,adc_ring_nb_copy,adc_read_avg_safe,adc_read_avg,adc_read_volts,$s_5vin_last_code,adc_5vin_latch_ok,adc_5vin_sustained_ok,adc_5vin_sustained_recover_ok,v5in_record,adc_restart_idle_handoff_ring,adc_5vin_read,adc_rail_latched"
                     ${CMAKE_CURRENT_LIST_DIR}/../src/adc_engine.c adc_5vin_reentry_poll
             DEPENDS ${CMAKE_CURRENT_LIST_DIR}/../src/adc_engine.c
                     ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
@@ -459,7 +465,7 @@ if(PITRAC_PIOASM)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
                     ${pio_gen}/cli_power_extract.c
                     ${CMAKE_CURRENT_LIST_DIR}/../src/cli.c
-                    "pi_power_now,pi_rule_admits,cmd_adcmode,cmd_off,cmd_forceoff"
+                    "parse_u32,parse_u32_in,cmd_shot_probe,pi_power_now,pi_rule_admits,cmd_adcmode,cmd_off,cmd_forceoff"
             DEPENDS ${CMAKE_CURRENT_LIST_DIR}/../src/cli.c
                     ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
             VERBATIM
@@ -566,6 +572,14 @@ if(PITRAC_PIOASM)
             v169_f1_prefire_supply_reentry_and_slow_short_timeout
             v169_r2_f1_short_mode_tight_restart_window_and_refusals
             v169_staged_burst_short_camera_windows
+            v172_a_settling_4095_rail_flat_guard
+            v172_b_mic_backup_live_and_optical_priority
+            v172_grace_retired_optical_boundary
+            v172_c_putter_3p55_live_e2e
+            v172_d_shot_probe_and_idle_tap_to_wake
+            v173_slow_putter_1p2mps_custom_backup_geometry_and_tap_live_e2e
+            v173_saturated_window_clip_keeps_driver_fallback
+            v173_f1_slow_putt_1p0mps_blocked_ceiling_envelope
         )
             add_test(NAME shotlive.${test} COMMAND shot_live_test ${test})
         endforeach()
@@ -965,6 +979,8 @@ foreach(test IN ITEMS
     v130_n2_non_lut_sentinel_and_custom_err
     v169_item4_aperiodic_positions_and_10us_defaults
     v171_rigid_pod_12deg_lut_invariants
+    v172_c_low_speed_putter_lut_routing
+    v173_aperiodic_gaps_force_uniform_and_putter_range
 )
     add_test(NAME profile.${test} COMMAND strobe_profile_test ${test})
 endforeach()
@@ -1000,6 +1016,7 @@ foreach(test IN ITEMS
     v168_clip_frac_q8_and_zero_bounds
     v168_mic_onset_scoring_and_bit15_safety
     v170_adc_check_drift_policy
+    v172_b_streaming_mic_tracker_and_rejection
 )
     add_test(NAME dshot.${test} COMMAND detect_shot_test ${test})
 endforeach()

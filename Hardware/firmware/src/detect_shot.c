@@ -354,8 +354,10 @@ void detect_adc_cfg_default(detect_adc_cfg_t *cfg) {
     if (!cfg) return;
     cfg->min_transit_us = DETECT_SHOT_MIN_TRANSIT_US_DEFAULT;
     cfg->quiet_us       = DETECT_SHOT_QUIET_US_DEFAULT;
+    cfg->blocked_max_us = DETECT_ADC_BLOCKED_MAX_US;
     cfg->thr_high_delta = DETECT_ADC_THR_HIGH_DEFAULT;
     cfg->thr_low_delta  = DETECT_ADC_THR_LOW_DEFAULT;
+    cfg->drift_blocks   = DETECT_ADC_DRIFT_BLOCKS;
     cfg->check_drift    = true;
 }
 
@@ -393,6 +395,17 @@ bool detect_adc_init(detect_adc_fsm_t *fsm, const detect_adc_cfg_t *cfg, uint16_
         detect_adc_cfg_default(&c);
     }
     if (c.quiet_us > DETECT_SHOT_QUIET_US_MAX) c.quiet_us = DETECT_SHOT_QUIET_US_MAX;
+    if (c.blocked_max_us == 0u) c.blocked_max_us = DETECT_ADC_BLOCKED_MAX_US;
+    if (c.blocked_max_us < DETECT_ADC_BLOCKED_MAX_US_MIN ||
+        c.blocked_max_us > DETECT_ADC_BLOCKED_MAX_US_MAX ||
+        !detect_adc_transit_window_ok(c.min_transit_us, c.blocked_max_us)) {
+        return false;
+    }
+    if (c.drift_blocks == 0u) c.drift_blocks = DETECT_ADC_DRIFT_BLOCKS;
+    if (c.drift_blocks < DETECT_ADC_DRIFT_BLOCKS_MIN ||
+        c.drift_blocks > DETECT_ADC_DRIFT_BLOCKS_MAX) {
+        return false;
+    }
     if (!detect_adc_thresholds_valid(base_code, c.thr_high_delta, c.thr_low_delta)) {
         return false;
     }
@@ -501,7 +514,7 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
                     fsm->idle_blk_n   = 0u;
                     if (diff >= drift_limit) {
                         fsm->idle_drift_blks++;
-                        if (fsm->idle_drift_blks >= DETECT_ADC_DRIFT_BLOCKS) {
+                        if (fsm->idle_drift_blks >= fsm->cfg.drift_blocks) {
                             fsm->drift_faults++;
                             fsm->v_prev         = v;
                             fsm->t_prev_min_us  = t_k_min;
@@ -521,7 +534,7 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
         case DSHOT_ADC_IN_PULSE: {
             if (v > fsm->pulse_peak) fsm->pulse_peak = v;
             const uint64_t span_us = ((g_k - fsm->pulse_start_group) * 1000000ull) / (uint64_t)rate_hz;
-            if (span_us > (uint64_t)DETECT_ADC_BLOCKED_MAX_US) {
+            if (span_us > (uint64_t)fsm->cfg.blocked_max_us) {
                 fsm->blocked_discarded++;
                 adc_clear_candidate(fsm);
                 adc_reset_drift(fsm);
@@ -573,7 +586,7 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
             const uint64_t span_us = ((g_k - fsm->pulse_start_group) * 1000000ull) / (uint64_t)rate_hz;
             // An already-ended pass does not become a blockage merely because
             // its configured quiet confirmation extends past the pulse ceiling.
-            if (span_us > (uint64_t)DETECT_ADC_BLOCKED_MAX_US &&
+            if (span_us > (uint64_t)fsm->cfg.blocked_max_us &&
                 (!fsm->quiet_run_active || v > fsm->thr_low)) {
                 fsm->blocked_discarded++;
                 adc_clear_candidate(fsm);
@@ -612,6 +625,7 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
                         fsm->state = DSHOT_ADC_IDLE;
                     } else {
                         fsm->seq++;
+                        fsm->emitted_start_group = fsm->pulse_start_group;
                         if (ev_out) {
                             const uint64_t age_us = (t_k_max >= fsm->t_last_fall_max_us)
                                                   ? (t_k_max - fsm->t_last_fall_max_us) : 0u;
@@ -1817,12 +1831,17 @@ static uint32_t isqrt_u64(uint64_t n) {
     return (uint32_t)res;
 }
 
-bool detect_shot_refine_mic(const detect_shot_snap_t *snap,
-                            int64_t ref_age_us,
-                            detect_shot_mic_t *out) {
+bool detect_shot_refine_mic_ex(const detect_shot_snap_t *snap,
+                               int64_t ref_age_us,
+                               uint16_t min_thresh,
+                               detect_shot_mic_t *out) {
     if (!out) return false;
     memset(out, 0, sizeof(*out));
     out->conv_err = snap && snap->conv_err;
+    if (min_thresh < DETECT_MIC_ONSET_THRESH_MIN_LO ||
+        min_thresh > DETECT_MIC_ONSET_THRESH_MIN_HI) {
+        return false;
+    }
     if (!snap || !snap->ch7 || snap->mic_len == 0u || snap->mic_len > DETECT_SHOT_SNAP_MAX_SAMPLES ||
         snap->rate_hz == 0u || snap->hw_err || snap->lapped) {
         return false;
@@ -1863,13 +1882,13 @@ bool detect_shot_refine_mic(const detect_shot_snap_t *snap,
     }
 
     uint16_t baseline     = 0u;
-    uint16_t onset_thresh = DETECT_MIC_ONSET_THRESH_MIN;
+    uint16_t onset_thresh = min_thresh;
     if (pre_n >= 8u && pre_max >= pre_min &&
         (uint16_t)(pre_max - pre_min) <= DETECT_MIC_QUIET_P2P_MAX) {
         baseline = (uint16_t)((pre_sum + (uint32_t)(pre_n / 2u)) / (uint32_t)pre_n);
         const uint32_t adapt_thr = (uint32_t)(pre_max - pre_min) * 2u;
-        onset_thresh = (adapt_thr > DETECT_MIC_ONSET_THRESH_MIN)
-                     ? (uint16_t)adapt_thr : (uint16_t)DETECT_MIC_ONSET_THRESH_MIN;
+        onset_thresh = (adapt_thr > min_thresh)
+                     ? (uint16_t)adapt_thr : min_thresh;
     } else {
         uint64_t win_sum = 0u;
         size_t   win_n   = 0u;
@@ -1944,4 +1963,298 @@ bool detect_shot_refine_mic(const detect_shot_snap_t *snap,
         out->onset_valid   = true;
     }
     return true;
+}
+
+bool detect_shot_refine_mic(const detect_shot_snap_t *snap,
+                            int64_t ref_age_us,
+                            detect_shot_mic_t *out) {
+    return detect_shot_refine_mic_ex(snap, ref_age_us, DETECT_MIC_ONSET_THRESH_MIN, out);
+}
+
+// ---------------------------------------------------------------------------
+// 1.72-B / 1.72-D: O(1)-state, O(1)-stack streaming ch7 mic onset tracker.
+// ---------------------------------------------------------------------------
+
+bool detect_mic_cfg_valid(const detect_mic_cfg_t *cfg) {
+    if (!cfg) return false;
+    if (cfg->min_dev < DETECT_MIC_STREAM_MIN_DEV_MIN ||
+        cfg->min_dev > DETECT_MIC_STREAM_MIN_DEV_MAX) return false;
+    if (cfg->snr_mult < DETECT_MIC_STREAM_SNR_MIN ||
+        cfg->snr_mult > DETECT_MIC_STREAM_SNR_MAX) return false;
+    if (cfg->rise_max_us < DETECT_MIC_STREAM_RISE_MAX_MIN ||
+        cfg->rise_max_us > DETECT_MIC_STREAM_RISE_MAX_MAX) return false;
+    return true;
+}
+
+void detect_mic_cfg_default(detect_mic_cfg_t *cfg) {
+    if (!cfg) return;
+    cfg->min_dev     = DETECT_MIC_STREAM_MIN_DEV_DEFAULT;
+    cfg->snr_mult    = DETECT_MIC_STREAM_SNR_DEFAULT;
+    cfg->rise_max_us = DETECT_MIC_STREAM_RISE_MAX_DEFAULT;
+}
+
+static void mic_update_thresholds(detect_mic_tracker_t *tr) {
+    // Round the configured SNR floor upward. A threshold beyond the ADC
+    // range intentionally inhibits onsets; noisy input must not lower it.
+    uint32_t snr_thr = ((uint32_t)tr->cfg.snr_mult * (uint32_t)tr->quiet_rms_q4 + 15u) / 16u;
+    uint32_t tp = (snr_thr > (uint32_t)tr->cfg.min_dev) ? snr_thr : (uint32_t)tr->cfg.min_dev;
+    if (tp < DETECT_MIC_STREAM_MIN_DEV_MIN) tp = DETECT_MIC_STREAM_MIN_DEV_MIN;
+    if (tp > UINT16_MAX) tp = UINT16_MAX;
+    tr->thr_peak = (uint16_t)tp;
+
+    // Paired-guard invariant: 4 <= thr_pre <= thr_peak / 2 < thr_peak for all
+    // admissible min_dev in [12, 2000], snr_mult in [3, 32], quiet_rms >= 0
+    // (and >= 16 whenever thr_peak >= 64).
+    uint32_t pre_a = tp / 4u;
+    uint32_t pre_b = (3u * (uint32_t)tr->quiet_rms_q4 + 8u) / 16u;
+    uint32_t pre   = (pre_a > pre_b) ? pre_a : pre_b;
+    if (pre < 4u) pre = 4u;
+    if (pre > tp / 2u) pre = tp / 2u;
+    tr->thr_pre = (uint16_t)pre;
+}
+
+static void mic_reset_block(detect_mic_tracker_t *tr) {
+    tr->blk_n      = 0u;
+    tr->blk_min    = 4095u;
+    tr->blk_max    = 0u;
+    tr->blk_sum    = 0u;
+    tr->blk_sum_sq = 0u;
+}
+
+bool detect_mic_tracker_init(detect_mic_tracker_t *tr, const detect_mic_cfg_t *cfg) {
+    if (!tr) return false;
+    memset(tr, 0, sizeof(*tr));
+    detect_mic_cfg_t c;
+    if (cfg) {
+        c = *cfg;
+    } else {
+        detect_mic_cfg_default(&c);
+    }
+    if (!detect_mic_cfg_valid(&c)) return false;
+
+    tr->cfg         = c;
+    tr->state       = (uint8_t)DMIC_IDLE;
+    tr->dc_mean_q4  = (uint16_t)(2048u * 16u);
+    tr->initialized = true;
+    mic_reset_block(tr);
+    mic_update_thresholds(tr);
+    return true;
+}
+
+void detect_mic_tracker_note_overrun(detect_mic_tracker_t *tr) {
+    if (!tr || !tr->initialized) return;
+    tr->state         = (uint8_t)DMIC_SYNC_QUIET;
+    tr->quiet_run     = 0u;
+    tr->have_expected = false;
+    mic_reset_block(tr);
+}
+
+static uint16_t iir_shift_u16(uint16_t cur, uint16_t target, unsigned shift) {
+    if (target == cur) return cur;
+    if (target > cur) {
+        uint32_t d = (uint32_t)(target - cur) >> shift;
+        if (d == 0u) d = 1u;
+        return (uint16_t)(cur + d);
+    }
+    uint32_t d = (uint32_t)(cur - target) >> shift;
+    if (d == 0u) d = 1u;
+    return (uint16_t)(cur - d);
+}
+
+static void mic_finish_block(detect_mic_tracker_t *tr) {
+    const uint64_t n      = (uint64_t)DETECT_MIC_STREAM_BLOCK_SAMPLES;
+    const uint64_t sum    = (uint64_t)tr->blk_sum;
+    const uint64_t lhs    = n * tr->blk_sum_sq;
+    const uint64_t rhs    = sum * sum;
+    const uint64_t var_nu = (lhs >= rhs) ? (lhs - rhs) : 0u;
+    // 1024 * var = 1024 * var_nu / (256 * 256) = var_nu / 64.
+    const uint32_t rms_q4 = (isqrt_u64(var_nu >> 6) + 1u) / 2u;
+    const uint16_t rms16  = (rms_q4 > 65520u) ? 65520u : (uint16_t)rms_q4;
+    const uint16_t dc_q4  = (uint16_t)((tr->blk_sum * 16u + (DETECT_MIC_STREAM_BLOCK_SAMPLES / 2u)) /
+                                       DETECT_MIC_STREAM_BLOCK_SAMPLES);
+    const uint16_t p2p    = (tr->blk_max >= tr->blk_min) ? (uint16_t)(tr->blk_max - tr->blk_min) : 0u;
+
+    if (!tr->ready) {
+        // Warmup accepts any non-impact block: quiet (p2p <= min_dev) OR steady
+        // non-impulsive room noise (crest factor <= 4.0 and max_dev <= blk_thr)
+        // so low min_dev (down to 12 codes) still calibrates cleanly in noisy
+        // rooms while skipping active bangs during arming.
+        const uint16_t blk_dc  = (uint16_t)((dc_q4 + 8u) / 16u);
+        const uint16_t dev_hi  = (tr->blk_max >= blk_dc) ? (uint16_t)(tr->blk_max - blk_dc) : 0u;
+        const uint16_t dev_lo  = (blk_dc >= tr->blk_min) ? (uint16_t)(blk_dc - tr->blk_min) : 0u;
+        const uint16_t max_dev = (dev_hi >= dev_lo) ? dev_hi : dev_lo;
+        const uint32_t snr_blk = ((uint32_t)tr->cfg.snr_mult * (uint32_t)rms16 + 15u) / 16u;
+        const uint32_t blk_thr = (snr_blk > (uint32_t)tr->cfg.min_dev) ? snr_blk : (uint32_t)tr->cfg.min_dev;
+        const bool steady_ok   = ((uint32_t)max_dev <= blk_thr) &&
+                                 ((uint32_t)max_dev * 16u <= 4u * (uint32_t)rms16);
+        if (p2p <= tr->cfg.min_dev || steady_ok) {
+            if (tr->warmup_blocks == 0u) {
+                tr->dc_mean_q4   = dc_q4;
+                tr->quiet_rms_q4 = rms16;
+            } else {
+                tr->dc_mean_q4   = iir_shift_u16(tr->dc_mean_q4, dc_q4, 2u);
+                tr->quiet_rms_q4 = iir_shift_u16(tr->quiet_rms_q4, rms16, 2u);
+            }
+            tr->warmup_blocks++;
+            if (tr->warmup_blocks >= DETECT_MIC_STREAM_WARMUP_BLOCKS) {
+                tr->ready = true;
+            }
+            mic_update_thresholds(tr);
+        }
+    } else if (tr->state == (uint8_t)DMIC_IDLE) {
+        // Freeze baseline and quiet floor whenever the block is disturbed so
+        // slow ramps or loud noise bursts never mask real transients.
+        const uint16_t dc_cur  = (uint16_t)((tr->dc_mean_q4 + 8u) / 16u);
+        const uint16_t blk_dc  = (uint16_t)((dc_q4 + 8u) / 16u);
+        const uint16_t dc_diff = (blk_dc >= dc_cur) ? (uint16_t)(blk_dc - dc_cur)
+                                                    : (uint16_t)(dc_cur - blk_dc);
+        if ((uint32_t)p2p < 2u * (uint32_t)tr->thr_pre && dc_diff < tr->thr_pre) {
+            tr->dc_mean_q4   = iir_shift_u16(tr->dc_mean_q4, dc_q4, 4u);
+            tr->quiet_rms_q4 = iir_shift_u16(tr->quiet_rms_q4, rms16, 3u);
+            mic_update_thresholds(tr);
+        }
+    }
+    mic_reset_block(tr);
+}
+
+bool detect_mic_tracker_feed_batch(detect_mic_tracker_t *tr,
+                                   const uint16_t *raw_samples,
+                                   size_t count,
+                                   uint64_t first_group,
+                                   uint64_t t_first_us,
+                                   uint32_t rate_hz,
+                                   detect_mic_onset_t *onset_out) {
+    if (!tr || !tr->initialized || !raw_samples || count == 0u || rate_hz == 0u) {
+        return false;
+    }
+    if (tr->have_expected && first_group != tr->expected_group) {
+        detect_mic_tracker_note_overrun(tr);
+    }
+
+    bool emitted = false;
+    for (size_t k = 0u; k < count; k++) {
+        const uint64_t g_k = first_group + (uint64_t)k;
+        const uint16_t raw = raw_samples[k];
+        if (raw & 0x8000u) {
+            tr->conv_err = true;
+            detect_mic_tracker_note_overrun(tr);
+            tr->expected_group = g_k + 1u;
+            tr->have_expected  = true;
+            continue;
+        }
+        const uint16_t v = raw & 0x0FFFu;
+
+        // Accumulate 256-sample quiet stats block.
+        tr->blk_sum    += (uint32_t)v;
+        tr->blk_sum_sq += (uint64_t)v * (uint64_t)v;
+        if (v < tr->blk_min) tr->blk_min = v;
+        if (v > tr->blk_max) tr->blk_max = v;
+        tr->blk_n++;
+
+        if (tr->ready) {
+            const uint16_t base = (uint16_t)((tr->dc_mean_q4 + 8u) / 16u);
+            const uint16_t dev  = (v >= base) ? (uint16_t)(v - base) : (uint16_t)(base - v);
+            const uint64_t t_k  = t_first_us + (((uint64_t)k * 1000000ull) / (uint64_t)rate_hz);
+
+            switch ((detect_mic_state_t)tr->state) {
+            case DMIC_SYNC_QUIET:
+                if (dev < tr->thr_pre) tr->state = (uint8_t)DMIC_IDLE;
+                break;
+            case DMIC_IDLE:
+                if (dev >= tr->thr_peak) {
+                    // Instant sharp impact (0 us pre->peak rise).
+                    tr->onsets++;
+                    tr->last_peak_dev = dev;
+                    tr->state         = (uint8_t)DMIC_COOLDOWN_QUIET;
+                    tr->quiet_run     = 0u;
+                    if (!emitted) {
+                        emitted = true;
+                        if (onset_out) {
+                            onset_out->t_onset_us    = t_k;
+                            onset_out->onset_group   = g_k;
+                            onset_out->baseline      = base;
+                            onset_out->peak_dev      = dev;
+                            onset_out->quiet_rms_x16 = tr->quiet_rms_q4;
+                            onset_out->thr_peak      = tr->thr_peak;
+                            onset_out->rise_us       = 0u;
+                        }
+                    }
+                } else if (dev >= tr->thr_pre) {
+                    tr->state            = (uint8_t)DMIC_RISING;
+                    tr->rise_start_group = g_k;
+                    tr->rise_start_us    = t_k;
+                    tr->quiet_run        = 0u;
+                }
+                break;
+
+            case DMIC_RISING: {
+                const uint64_t rise_us = (g_k >= tr->rise_start_group)
+                    ? (((g_k - tr->rise_start_group) * 1000000ull) / (uint64_t)rate_hz)
+                    : (uint64_t)tr->cfg.rise_max_us + 1u;
+                if (dev >= tr->thr_peak) {
+                    if (rise_us <= (uint64_t)tr->cfg.rise_max_us) {
+                        tr->onsets++;
+                        tr->last_peak_dev = dev;
+                        tr->state         = (uint8_t)DMIC_COOLDOWN_QUIET;
+                        tr->quiet_run     = 0u;
+                        if (!emitted) {
+                            emitted = true;
+                            if (onset_out) {
+                                onset_out->t_onset_us    = tr->rise_start_us;
+                                onset_out->onset_group   = tr->rise_start_group;
+                                onset_out->baseline      = base;
+                                onset_out->peak_dev      = dev;
+                                onset_out->quiet_rms_x16 = tr->quiet_rms_q4;
+                                onset_out->thr_peak      = tr->thr_peak;
+                                onset_out->rise_us       = (uint16_t)rise_us;
+                            }
+                        }
+                    } else {
+                        tr->slow_rejected++;
+                        tr->state     = (uint8_t)DMIC_COOLDOWN_QUIET;
+                        tr->quiet_run = 0u;
+                    }
+                } else if (rise_us > (uint64_t)tr->cfg.rise_max_us) {
+                    tr->slow_rejected++;
+                    tr->state     = (uint8_t)DMIC_COOLDOWN_QUIET;
+                    tr->quiet_run = 0u;
+                } else if (dev < tr->thr_pre) {
+                    tr->quiet_run++;
+                    if (tr->quiet_run >= DETECT_MIC_STREAM_QUIET_RESET_N) {
+                        tr->state     = (uint8_t)DMIC_IDLE;
+                        tr->quiet_run = 0u;
+                    }
+                } else {
+                    tr->quiet_run = 0u;
+                }
+                break;
+            }
+
+            case DMIC_COOLDOWN_QUIET:
+            default:
+                if (emitted && onset_out && dev > onset_out->peak_dev) {
+                    onset_out->peak_dev = dev;
+                    tr->last_peak_dev   = dev;
+                }
+                if (dev < tr->thr_pre) {
+                    tr->quiet_run++;
+                    if (tr->quiet_run >= DETECT_MIC_STREAM_COOLDOWN_N) {
+                        tr->state     = (uint8_t)DMIC_IDLE;
+                        tr->quiet_run = 0u;
+                    }
+                } else {
+                    tr->quiet_run = 0u;
+                }
+                break;
+            }
+        }
+
+        if (tr->blk_n >= DETECT_MIC_STREAM_BLOCK_SAMPLES) {
+            mic_finish_block(tr);
+        }
+
+        tr->expected_group = g_k + 1u;
+        tr->have_expected  = true;
+    }
+    return emitted;
 }

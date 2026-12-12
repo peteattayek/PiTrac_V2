@@ -46,6 +46,7 @@ void pi_link_service(void);
 // ticket reply to the Pi if present; USB gets a short best-effort line, never
 // a blocking write (shot status/config remain available via the Pi link).
 void pi_link_arm_ack(const char *ticket_text, bool live);
+void pi_link_probe_ack(void); // accepted, not a claim that a pulse fired
 
 typedef struct {
     bool     ready;          // UART and RX DMA set up

@@ -1254,7 +1254,39 @@ static void RunBoardV4SessionLoop() {
         }
         return out;
     };
-    hooks.spin_predict_on_bundle = [&spin_predictor](
+    auto prepare_equal_spin_crops = [](
+        const RawFrame& frame,
+        const BallDetection2D& det1,
+        const BallDetection2D& det2,
+        std::vector<uint8_t>& buf1,
+        std::vector<uint8_t>& buf2,
+        cv::Mat& crop1,
+        cv::Mat& crop2,
+        float& r1,
+        float& r2) -> bool {
+        int side1 = 0;
+        int side2 = 0;
+        if (!ExtractSquareBallCrop(frame, det1.cx_px, det1.cy_px, det1.radius_px, side1, r1, buf1) ||
+            !ExtractSquareBallCrop(frame, det2.cx_px, det2.cy_px, det2.radius_px, side2, r2, buf2)) {
+            return false;
+        }
+        crop1 = cv::Mat(side1, side1, CV_8UC1, buf1.data());
+        crop2 = cv::Mat(side2, side2, CV_8UC1, buf2.data());
+        // Match SpinPredictor contract: square crops of equal size around ball center.
+        if (side1 != side2) {
+            const int target_side = std::max(side1, side2);
+            if (side1 != target_side) {
+                r1 *= static_cast<float>(target_side) / static_cast<float>(side1);
+                cv::resize(crop1, crop1, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+            }
+            if (side2 != target_side) {
+                r2 *= static_cast<float>(target_side) / static_cast<float>(side2);
+                cv::resize(crop2, crop2, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+            }
+        }
+        return true;
+    };
+    hooks.spin_predict_on_bundle = [&spin_predictor, prepare_equal_spin_crops](
         const JoinedShotBundle& bundle,
         CameraRole role,
         const BallDetection2D& det1,
@@ -1268,29 +1300,11 @@ static void RunBoardV4SessionLoop() {
             (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
         if (!opt_frame.has_value() || !opt_frame->valid) return sp_out;
 
-        int side1 = 0;
-        int side2 = 0;
-        float r1 = 0.0f;
-        float r2 = 0.0f;
-        std::vector<uint8_t> buf1;
-        std::vector<uint8_t> buf2;
-        if (!ExtractSquareBallCrop(*opt_frame, det1.cx_px, det1.cy_px, det1.radius_px, side1, r1, buf1) ||
-            !ExtractSquareBallCrop(*opt_frame, det2.cx_px, det2.cy_px, det2.radius_px, side2, r2, buf2)) {
+        std::vector<uint8_t> buf1, buf2;
+        cv::Mat crop1, crop2;
+        float r1 = 0.0f, r2 = 0.0f;
+        if (!prepare_equal_spin_crops(*opt_frame, det1, det2, buf1, buf2, crop1, crop2, r1, r2)) {
             return sp_out;
-        }
-        cv::Mat crop1(side1, side1, CV_8UC1, buf1.data());
-        cv::Mat crop2(side2, side2, CV_8UC1, buf2.data());
-        // Match SpinPredictor contract: square crops of equal size around ball center.
-        if (side1 != side2) {
-            const int target_side = std::max(side1, side2);
-            if (side1 != target_side) {
-                r1 *= static_cast<float>(target_side) / static_cast<float>(side1);
-                cv::resize(crop1, crop1, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
-            }
-            if (side2 != target_side) {
-                r2 *= static_cast<float>(target_side) / static_cast<float>(side2);
-                cv::resize(crop2, crop2, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
-            }
         }
 
         cv::Matx33d R_mid = cv::Matx33d::eye();
@@ -1312,7 +1326,7 @@ static void RunBoardV4SessionLoop() {
     const bool enable_c4 = !(c4_env && (*c4_env == '0' || *c4_env == 'f' || *c4_env == 'F'));
     if (enable_c4) {
         GS_LOG_MSG(info, "Board v4 C4 Pass-2 stereo-corroborated wide spin fallback ENABLED");
-        hooks.spin_wide_fallback_on_bundle = [&spin_predictor](
+        hooks.spin_wide_fallback_on_bundle = [&spin_predictor, prepare_equal_spin_crops](
             const JoinedShotBundle& bundle,
             CameraRole role,
             const BallDetection2D& det1,
@@ -1325,25 +1339,11 @@ static void RunBoardV4SessionLoop() {
             const std::optional<RawFrame>& opt_frame =
                 (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
             if (!opt_frame.has_value() || !opt_frame->valid) return sp_out;
-            int side1 = 0, side2 = 0;
-            float r1 = 0.0f, r2 = 0.0f;
             std::vector<uint8_t> buf1, buf2;
-            if (!ExtractSquareBallCrop(*opt_frame, det1.cx_px, det1.cy_px, det1.radius_px, side1, r1, buf1) ||
-                !ExtractSquareBallCrop(*opt_frame, det2.cx_px, det2.cy_px, det2.radius_px, side2, r2, buf2)) {
+            cv::Mat crop1, crop2;
+            float r1 = 0.0f, r2 = 0.0f;
+            if (!prepare_equal_spin_crops(*opt_frame, det1, det2, buf1, buf2, crop1, crop2, r1, r2)) {
                 return sp_out;
-            }
-            cv::Mat crop1(side1, side1, CV_8UC1, buf1.data());
-            cv::Mat crop2(side2, side2, CV_8UC1, buf2.data());
-            if (side1 != side2) {
-                const int target_side = std::max(side1, side2);
-                if (side1 != target_side) {
-                    r1 *= static_cast<float>(target_side) / static_cast<float>(side1);
-                    cv::resize(crop1, crop1, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
-                }
-                if (side2 != target_side) {
-                    r2 *= static_cast<float>(target_side) / static_cast<float>(side2);
-                    cv::resize(crop2, crop2, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
-                }
             }
             cv::Matx33d seed_cv = cv::Matx33d::eye();
             const cv::Matx33d* seed_ptr = nullptr;

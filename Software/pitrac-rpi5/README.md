@@ -81,7 +81,7 @@ What this performs:
 - Writes `/etc/pitrac/hardware-profile.conf` (`HARDWARE_PROFILE=board_v4`) and preserves clean Board v4 overlays in `/boot/firmware/config.txt`.
 - Creates the `pitrac-board`, `pitrac-cam`, `pitrac-web`, `pitrac-board-ipc`, and `pitrac-cam-lock` accounts/groups plus `/etc/tmpfiles.d/pitrac-v4.conf`.
 - Provisions `/etc/pitrac/operator.token` (`root:pitrac-web`, mode `0640`) if absent (preserving any existing token) for mutating Web/Cockpit controls over LAN/Tailscale. Read it on the Pi with `sudo cat /etc/pitrac/operator.token`.
-- Builds `pitrac_lm` and `pitrac_v4_camd` via Meson (with Debian 13 Trixie `libcamera 0.8.0` compatibility guards).
+- Builds `pitrac_lm`, `pitrac_v4_camd`, and `pitrac_v4_replay` via Meson (with Debian 13 Trixie `libcamera 0.8.0` compatibility guards).
 - Installs `pitrac-boardd.service`, `pitrac-camd.service`, `pitrac-lm.service`, `pitrac-web.service`, and narrow polkit rules (`50-pitrac-web.rules`, `50-pitrac-board-poweroff.rules`, `50-pitrac-board-lm-stop.rules`).
 - Runs `packaging/scripts/verify-v4-boot.sh` to verify UART ownership, `BCM24/25` unclaimed, and V2 power-contract readiness.
 
@@ -114,11 +114,11 @@ The C++20 Board v4 pipeline in `Software/LMSourceCode/ImageProcessing/` implemen
 
 - **`V4L2Mira220Backend`** (`v4l2_mira220_backend.hpp/.cpp`) — native V4L2/RP1-CFE media graph setup (`Y8_1X8` / `Y12_1X12`), frame-boundary `I2C_SLAVE_FORCE` master→slave switch (`0x1003=0x04 STOP_AT_FRAME → 0x10F0=0x00 → 45 ms → 0x1001 &= ~0x41 → 0x1003=0x08 → 0x10F0=0x01`), native `Y12P` black-subtracted linear digital gain (`4×` default for motion-frozen `9 A × 9–15 µs` flashes since Mira220 hardware analog gain is fixed `1×`), physical sensor commissioning, and machine-wide `flock` camera lock.
 - **`RefineBallCircleSubpixel`** (`v4_ball_refiner.hpp/.cpp`) — Lambertian outside-in bright-limb radial detector with sibling-ball neighbor exclusion, bounded `[0.72·r0, 1.15·r0]` peak band, deterministic 3-point consensus seeding, tight Huber IRLS, honest YOLO-limb fallback `blur_px` measurement when partial shadow/turf arcs defer center refinement to YOLO26, and sub-pixel centered square ball-crop extraction for `SpinPredictor`.
-- **`BoardV4SessionController` & `V4RigLoader`** (`v4_shot_session.*`, `v4_rig_loader.*`) — live auto-rearm state machine (`standby`/`dry`/`live`, tee-ball ready-zone gate `IsBallInReadyZone`) and fail-closed loader for validated mono/stereo/world rig JSON from `/api/internal/config`.
+- **`BoardV4SessionController` & `V4RigLoader`** (`v4_shot_session.*`, `v4_rig_loader.*`) — live auto-rearm state machine (`standby`/`dry`/`live`, sensor-agnostic 3D physical tee-ball ready-zone gate `IsBallInReadyZone3D` + AR mat-trapezoid projection, `2.0 s` post-live-shot photodiode cooldown) and fail-closed loader for validated mono/stereo/world rig JSON from `/api/internal/config`.
 - **`ShotJoiner`** (`shot_joiner.hpp/.cpp`) — associates one MCU shot report with one CAM0/CAM1 frame pair, rejects ambiguous cross-generation late frames after timeout/rearm via verified disarm + camera resynchronization, and refuses publication when ambiguous.
 - **`V2PulseMatcher` & `StereoReconstructor`** (`v2_pulse_matcher.*`, `stereo_reconstructor.*`) — physical pulse-to-blob matching and calibrated stereo 3D reconstruction (`MetricValidity` explicitly marks unsupported metrics `UNAVAILABLE` rather than sending plausible zeros).
-- **`V2SpinEstimator`** (`v2_spin_estimator.*`) — same-camera ball-crop pairing using continuous `cv::Vec3d` view offsets, full `R_world_from_mid`, and exact Rodrigues `log(R)/Δt` angular velocity (cross-camera spin pairing is refused).
-- **`V2ShotPipeline`** (`v2_shot_pipeline.*`) — unified end-to-end join → match → stereo → spin → `ShotResult` pipeline.
+- **`V2SpinEstimator` & `SpinSurface`** (`v2_spin_estimator.*`, `spin_surface.*`, `spin_predictor.*`) — same-camera ball-crop pairing using continuous `cv::Vec3d` view offsets, O(1) `PassesSpinPreGates`, deterministic multi-core SoA `RefineRotation`, and `C4` Pass-2 stereo-corroborated wide spherical fallback (`SearchRotationWide` + 3D world-frame `CAM0↔CAM1` seed transfer).
+- **`V2ShotPipeline` & `pitrac_v4_replay`** (`v2_shot_pipeline.*`, `v4_replay_cli.cpp`) — unified end-to-end join → bit-exact `DetectGray` → match → stereo → spin → `ShotResult` pipeline plus reproducible offline real-model benchmark & parity CLI.
 - **Opt-in Lossless Dataset Archiver** (`v4_dataset_archive.*`) — enabled only when `PITRAC_V4_DATASET_DIR` (plus optional `PITRAC_V4_DATASET_TAG`) is set in `pitrac_lm`; writes immutable content-addressed `<dir>/rigs/rig_<sha256_16>.json`, appends every non-idle join (clean or failed) to `<dir>/attempts.jsonl`, and archives per-shot tight `.raw12` (`Y12P`, `3,360,000 B`), lossless `P5` `_grey8.pgm`, and RFC-8259 `meta.json` (bound to `rig_sha256`, pulse schedule, telemetry, detections, and pipeline result) strictly after simulator publish.
 - **Persist-First Simulator Deduplication** (`Software/web-server/shot_admission.py`, `db/migrations/005_board_v4_event_ledger.sql`) — atomically inserts hits by `UNIQUE(event_key)` before scheduling simulator connectors and records per-connector delivery state in `sim_delivery_ledger` for at-most-once delivery across HTTP retries and restarts.
 
@@ -132,10 +132,10 @@ The C++20 Board v4 pipeline in `Software/LMSourceCode/ImageProcessing/` implemen
 # M0 installer & profile guard tests (24 tests; 1 POSIX AF_UNIX test skipped on Windows)
 python3 -m unittest discover -s Software/pitrac-rpi5/packaging/tests -p "test_m0_installer.py"
 
-# M1/M4 pitrac-boardd leases, journal, OTA, soft-fault reconcile & safety filter tests (34 tests)
+# M1/M4 pitrac-boardd leases, journal, OTA, soft-fault reconcile, 1.72 mic telemetry & safety filter tests (35 tests)
 python3 -m unittest discover -s Software/pitrac-rpi5/Software/boardd/tests -p "test_pitrac_boardd.py"
 
-# M1/M3/M5a/M6 web server, persist-first admission & calibration importer tests (12 tests)
+# M1/M3/M5a/M6 web server, persist-first admission, strobe ChArUco & calibration importer tests (13 tests)
 python3 -m unittest discover -s Software/pitrac-rpi5/Software/web-server/tests -p "test_board_v4_integration.py"
 
 # /board-v4 Cockpit status freshness & preflight invalidation tests (4 tests)
@@ -158,12 +158,12 @@ ctest --test-dir /tmp/v4_replay_build --output-on-failure
 
 ## 6. Live Hardware Status vs. Frozen Firmware Gate
 
-On **2026-12-10**, Board 5 (`UID 6093584a7790419d`, firmware **`1.70`**, Protocol 5 `WP5` LIVE, `Dec 10 2026 15:00:00`, BIN SHA-256 `6798DA15…878E9B`) seated under `pitrac2` (Debian 13 Trixie ARM64, kernel `6.18.50+rpt-rpi-2712`, `libcamera 0.8.0`) has passed autonomous end-to-end verification of:
-- Reviewed zero-unplug A/B TBYB OTA progression (`1.12 → 1.23 → 1.64 → 1.65 → 1.66 → 1.67 → 1.68 → 1.69 → 1.70`; Partition A bought, `1.69` r3 fallback intact in Partition B, `power_cuts 0`, `boots 20`, `shutdown_clean 15`, `faults +0`, `5V_IN 5.180–5.183 V`, `pitrac-boardd` synced to `LIVE_SETTLE_GRACE_MS=10500` ms).
-- **7c.2 formal dual-Mira220 logic-analyzer verification PASSED (2026-12-09):** `4–16 ns` inter-camera exposure skew, `12/12` paired frames across `cam trig` and `cam shot`, `CAM_TIMEOUT` recovery PASS, `autosuspend_delay_ms = 10000` udev rule persisted across reboot, `0` `mira220`/`rp1-cfe` `dmesg` errors.
-- **P3 focus & P4 RAW12 ChArUco mono + stereo + world calibration VALIDATED (2026-12-07):** `CAM0` (`mira220 11-0054`, `mira220-3630`, `360 mm` focus) holdout `0.274 px`, `CAM1` (`mira220 10-0054`, `360 mm` focus) holdout `0.298 px`, stereo baseline `234.1 mm`, stereo holdout `0.146 px`, Sampson RMS `0.205 px`, world 3D RMS `0.120 mm` (`max 0.358 mm`).
-- **First live end-to-end `STEREO_SOLVED` 9-iron hits (`1.69` r3, 2026-12-10) + `1.70` `HPF_TRACK` drift fix:** Captured two live `publish_eligible=1` `STEREO_SOLVED` 9-iron hits (`47.1 mph / VLA 14.5° / HLA +5.2°`, `1.27 mm` 3D RMS and `46.7 mph / VLA 14.3° / HLA +1.3°`, `0.26 mm` 3D RMS, `mic lead 5.5–5.9 ms` at `9.6–10.8×` SNR, `12/12` `blur_px` discrimination). Deployed `1.70` (gating `DSHOT_ADC_DRIFT_FAULT` strictly to `HPF_HOLD` and extending `SHOT_LIVE_SETTLE_MAX_US` to `10.0 s`) + `LIVE_SETTLE_GRACE_MS=10500` ms + `shot_analogue_gain=8`, and verified `1.70` DRY arm/park + `adc ringtest 50` (`100/100`) on Board 5.
-- Live persist-first `POST /api/internal/shot-result` → SQLite (`shots` + `shot_events` dedup, `0` simulator deliveries for `publish_eligible: false`) → WebSocket (`20.7 ms` push), dry ADC0 pre-flight (`100/100` & `200/200`), `BCM24/25` unclaimed, `GPIO27 = 0`, and 180-second quiet-room soak (`0` false triggers, `0` UART1 CRC errors).
+On **2026-12-12**, Board 5 (`UID 6093584a7790419d`, firmware **`1.72` r2**, Protocol 5 `WP5` + `LINK_SHOT_MIC`, `Dec 11 2026 22:00:00`, BIN SHA-256 `77338BD8…6B4CA842`) seated under `pitrac2` (Debian 13 Trixie ARM64, `12°` rigid stereo pod) has passed end-to-end verification of:
+- Reviewed zero-unplug A/B TBYB OTA progression through **`1.71 → 1.72`** (`TRIAL_BOUGHT_OK`, `RECONCILED`, Partition A bought, `1.71` r2 fallback intact in Partition B, `power_cuts 0`, `boots 23`, `shutdown_clean 18`, `faults +0`, `adc ringtest 200/200 PASS`, live `LINK_SHOT_MIC` `0x06` + `mic_tap_seq` verified).
+- **7c.2 formal dual-Mira220 logic-analyzer verification PASSED (2026-12-09):** `4–16 ns` inter-camera exposure skew, `12/12` paired frames, `CAM_TIMEOUT` recovery PASS, `power/control="on"` + `autosuspend_delay_ms = 10000` udev rule persisted across reboot, `0` kernel camera errors.
+- **`12°` rigid-pod P3 focus & P4 strobe-lit RAW12 ChArUco VALIDATED (2026-12-11):** `CAM0` `0.234 px`, `CAM1` `0.181 px`, stereo baseline `234.53 mm`, **stereo holdout `0.120 px`**, Sampson RMS `0.165 px`, **world 3D RMS `0.108 mm`** (`max 0.219 mm`).
+- **Live `1.71`/`1.72` multi-club hits (`42` lossless `.raw12` bundles across `dataset_yaw12_v1` + `dataset_yaw12_v2`):** Verified `detect path 39.90 mm`, J7 Ready LED + `IsBallInReadyZone3D` AR trapezoid, **`22/22` exact `2.20 s` post-shot re-arms** (zero `11 s` blackouts), **`1.72-B` acoustic backup (`mic_backup=1`) full-stereo solves up to `99.8 mph`**, `shot probe 10` (`9,026 mA`, `-8.0 µs` skew), **`173–175 ms` live 3D spin latency**, **`4.2 / 3.2 px` stereo gate + `0.25` multi-exposure neighbor-overlap guard** (`18 → 22` publishable stereo shots across `42` bundles, `0` false positives), and **`C4` Pass-2 stereo-corroborated spin fallback** (`4/7` on `v1`).
+- Live persist-first `POST /api/internal/shot-result` → SQLite (`shots` + `shot_events` dedup) → WebSocket (`20.7 ms` push), dry ADC0 pre-flight (`200/200`), `BCM24/25` unclaimed, `GPIO27 = 0`, and 180-second quiet-room soak (`0` false triggers, `0` UART1 CRC errors).
 
-**What remains open for physical bench work (see [`CAPABILITY_MATRIX.md`](CAPABILITY_MATRIX.md)):**
-- Live `1.70` full-set hit acceptance (`mode=mixed` + `mode=lut` at `shot_analogue_gain=8`, confirming `100%` shot capture with zero `HPF_TRACK` setup disarms, live same-camera spin, and fast-shot `ring_first_us`), full 30-minute closed-enclosure garage soak (`P2`), 50-shot ground-truth benchmark (`P11`), and release `.deb` packaging (`I7`).
+**What remains open (see [`CAPABILITY_MATRIX.md`](CAPABILITY_MATRIX.md)):**
+- Wedge + `1.72-C` putter live captures, dark-garage ready-ball UX (`CR-33` / probe loop) + UI club-preset controls, 30-minute closed-enclosure garage soak (`P2`), 50-shot ground-truth benchmark (`P11`), and release `.deb` packaging (`I7`).

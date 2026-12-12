@@ -295,6 +295,15 @@ bool adc_armed_read_ch5_since(adc_armed_cursor_t *cur, uint16_t *dst,
     if (batch) memset(batch, 0, sizeof *batch);
     return true;
 }
+bool adc_armed_read_ch5_ch7_since(adc_armed_cursor_t *cur, uint16_t *ch5_dst,
+                                  uint16_t *ch7_dst, size_t max_samples,
+                                  adc_armed_ch5_batch_t *batch) {
+    (void)cur; (void)ch5_dst; (void)ch7_dst; (void)max_samples;
+    if (batch) memset(batch, 0, sizeof *batch);
+    return true;
+}
+bool adc_ring_view(unsigned chan, adc_ring_view_t *v) { (void)chan; (void)v; return false; }
+bool adc_ring_view_valid(const adc_ring_view_t *v, size_t oldest_k) { (void)v; (void)oldest_k; return false; }
 void panel_onboard_update(void) { }
 void panel_update(void) { }
 void safe_state_pi_shutdown_line(pi_line_t mode) { (void)mode; }

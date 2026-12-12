@@ -218,6 +218,10 @@ bool PassesSpinPreGates(
     if (!std::isfinite(input.quality.overlap_fraction) || input.quality.overlap_fraction > gates.max_overlap_fraction) {
         return fail("Overlapping multi-exposure ball images exceed overlap gate");
     }
+    if (!std::isfinite(input.quality.neighbor_overlap_fraction) ||
+        input.quality.neighbor_overlap_fraction > gates.max_neighbor_overlap_fraction) {
+        return fail("Multi-exposure neighbor ball overlap exceeds double-exposure gate");
+    }
     if (!std::isfinite(input.quality.blur_px) || input.quality.blur_px < 0.0) {
         return fail("Motion blur unknown/unmeasurable (fail-closed spin gate)");
     }

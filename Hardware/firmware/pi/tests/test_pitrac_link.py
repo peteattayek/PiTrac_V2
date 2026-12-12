@@ -510,8 +510,9 @@ class FakeBoard:
         if f.type == pl.PING:
             return self.answer(f, struct.pack('<BBI', 0, self.proto, v))
         if f.type == pl.STATUS:                         # RUNNING, no fault, 5.20 V
-            return self.answer(f, struct.pack('<BBBHBII', 0, self.power_state, 0, 5200, 7,
-                                              60000, 50000))
+            base = struct.pack('<BBBHBII', 0, self.power_state, 0, 5200, 7, 60000, 50000)
+            tap = getattr(self, 'status_tap', None)
+            return self.answer(f, base + struct.pack('<II', *tap) if tap is not None else base)
         if f.type == pl.HIST:
             return self.answer(f, b'\x00' + struct.pack('<16I', *range(16)))
         if f.type == pl.SHOT_REPORT:
@@ -522,6 +523,13 @@ class FakeBoard:
             empty = bytearray(pl.SHOT_HDR_BYTES)
             empty[36] = 0xFF                             # STROBE_LUT_NO_BIN (matches link_proto.c)
             return self.answer(f, bytes(empty))
+        if f.type == pl.SHOT_MIC:
+            if self.proto < 5:
+                return self.answer(f, bytes([pl.E_LINK_UNKNOWN]))
+            mp = getattr(self, 'shot_mic_payload', None)
+            if mp is not None:
+                return self.answer(f, mp)
+            return self.answer(f, bytes(pl.SHOT_MIC_BYTES))
         if f.type == pl.UPD_STATUS:                     # its real state (image 1.21)
             st = pl.STATES.index(self.upd)
             return self.answer(f, struct.pack('<BBBIIIBIIB', 0, st, 0, self.size if st else 0,
@@ -3717,7 +3725,7 @@ class InStepWithTheFirmware(Base):
     def test_request_codes(self):
         text = self.source('link_proto.h')
         codes = dict(re.findall(r'LINK_([A-Z_]+)\s*=\s*(0x[0-9A-Fa-f]+)', text))
-        for name in ('PING', 'INFO', 'STATUS', 'HIST', 'SHOT_REPORT', 'UPD_BEGIN', 'UPD_DATA',
+        for name in ('PING', 'INFO', 'STATUS', 'HIST', 'SHOT_REPORT', 'SHOT_MIC', 'UPD_BEGIN', 'UPD_DATA',
                      'UPD_END', 'UPD_APPLY', 'UPD_ABORT', 'UPD_STATUS', 'CLI', 'CLI_OUT',
                      'CLI_ABORT', 'CLI_BEGIN'):
             self.assertEqual(int(codes[name], 16), getattr(pl, name))
@@ -3731,8 +3739,11 @@ class InStepWithTheFirmware(Base):
                             ('CLI_F_STOPPED', pl.F_STOPPED), ('CLI_F_CANCELLED', pl.F_CANCELLED),
                             ('SHOT_F_TEST', pl.SHOT_F_TEST), ('SHOT_F_SPEED_VALID', pl.SHOT_F_SPEED_VALID),
                             ('SHOT_F_FALLBACK', pl.SHOT_F_FALLBACK), ('SHOT_F_LIVE', pl.SHOT_F_LIVE),
-                            ('SHOT_F_LATE', pl.SHOT_F_LATE),
+                            ('SHOT_F_LATE', pl.SHOT_F_LATE), ('SHOT_F_UNCERTAIN', pl.SHOT_F_UNCERTAIN),
+                            ('SHOT_F_MIC_BACKUP', pl.SHOT_F_MIC_BACKUP), ('SHOT_F_PROBE', pl.SHOT_F_PROBE),
                             ('SHOT_PEAK_UNWATCHED', pl.SHOT_PEAK_UNWATCHED),
+                            ('MIC_F_VALID', pl.MIC_F_VALID), ('MIC_F_ONSET_VALID', pl.MIC_F_ONSET_VALID),
+                            ('MIC_F_CONV_ERR', pl.MIC_F_CONV_ERR), ('MIC_F_BACKUP', pl.MIC_F_BACKUP),
                             ('E_BUSY', pl.E_LINK_BUSY),
                             ('E_MISMATCH', pl.E_LINK_MISMATCH), ('E_STALE', pl.E_LINK_STALE),
                             ('E_SESSION', pl.E_LINK_SESSION), ('E_PI_RULE', pl.E_LINK_PI_RULE),
@@ -3742,6 +3753,7 @@ class InStepWithTheFirmware(Base):
         self.assertEqual(int(snums['HEADER_BYTES']), pl.SHOT_HDR_BYTES)
         self.assertEqual(int(snums['PULSE_BYTES']), pl.SHOT_PULSE_BYTES)
         self.assertEqual(int(snums['MAX_PULSES']), pl.SHOT_MAX_PULSES)
+        self.assertEqual(int(snums['MIC_BYTES']), pl.SHOT_MIC_BYTES)
         cli = self.source('link_cli.h')
         nums = dict(re.findall(r'#define LINK_CLI_([A-Z_]+)\s+(\d+)u', cli))
         self.assertEqual(int(nums['LINE_MAX']), pl.CLI_LINE_MAX)
@@ -3879,6 +3891,56 @@ class WP6ShotReport(unittest.TestCase):
         obj = _json.loads(out)
         self.assertTrue(obj['live'])
         self.assertEqual([p['peak_ma'] for p in obj['pulses']], list(peaks))
+
+    def test_v172_status_mic_tap_and_shot_mic_and_flags(self):
+        import json as _json
+        clock = Clock()
+        board = FakeBoard(clock, proto=5, version=(1, 72))
+        link = pl.Link(board, clock=clock)
+
+        # Backwards-compatible 14-byte STATUS defaults tap fields to (0, 0).
+        st14 = link.status()
+        self.assertEqual((st14['mic_tap_seq'], st14['last_tap_ms']), (0, 0))
+
+        # 22-byte STATUS carries idle ch7 tap-to-wake seq & last_tap_ms.
+        board.status_tap = (7, 45123)
+        st22 = link.status()
+        self.assertEqual((st22['mic_tap_seq'], st22['last_tap_ms']), (7, 45123))
+        rc, out, err = main_in_process(['status'], board, clock)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('mic tap  : seq 7, last 45123 ms', out)
+
+        # SHOT_REPORT mic_backup & probe flags + SHOT_MIC (0x06) decode & CLI.
+        flags_mb = pl.SHOT_F_FALLBACK | pl.SHOT_F_LIVE | pl.SHOT_F_MIC_BACKUP
+        hdr = struct.pack(pl.SHOT_HDR, 0, 19, 345678, flags_mb, 1, 5, 0, 0, 0x0040,
+                          0, 0, 0, 0, 0, 0, 0, pl.SHOT_NO_LUT_BIN, 0, 210, 0, 1)
+        board.shot_payload = hdr + struct.pack(pl.SHOT_PULSE, 0, 10, 8950)
+        s = link.shot_report()
+        self.assertTrue(s['mic_backup'] and not s['probe'] and s['quality'] == 0x0040)
+        rc, out, err = main_in_process(['shot-last'], board, clock)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('mic_backup', out)
+
+        mflags = pl.MIC_F_VALID | pl.MIC_F_ONSET_VALID | pl.MIC_F_BACKUP
+        board.shot_mic_payload = struct.pack(pl.SHOT_MIC_FMT, 0, 19, mflags, 0, 2048, 720, 144, 350, 1824)
+        m = link.shot_mic()
+        self.assertTrue(m['valid'] and m['onset_valid'] and m['mic_backup'] and not m['conv_err'])
+        self.assertEqual(m['backup_pat'], 'driver')
+        self.assertEqual(m['mic_onset_lead_us'], 1824)
+        rc, out, err = main_in_process(['shot-mic', '--json'], board, clock)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertEqual(_json.loads(out)['mic_onset_lead_us'], 1824)
+
+        # Probe flag on SHOT_REPORT.
+        flags_pr = pl.SHOT_F_LIVE | pl.SHOT_F_PROBE
+        board.shot_payload = struct.pack(pl.SHOT_HDR, 0, 20, 350000, flags_pr, 1, 5, 0, 4, 0,
+                                         0, 0, 0, 0, 0, 0, 0, pl.SHOT_NO_LUT_BIN, 0, 200, 0, 1) + \
+                             struct.pack(pl.SHOT_PULSE, 0, 10, 8910)
+        sp = link.shot_report()
+        self.assertTrue(sp['probe'] and sp['live'] and not sp['mic_backup'])
+        rc, out, err = main_in_process(['shot-last'], board, clock)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('probe', out)
 
 
 if __name__ == '__main__':

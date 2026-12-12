@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 PiTrac contributors
 #
-# Synced from Hardware/firmware/pi/pitrac_link.py (Wave 1 / image 1.66 prep, Protocol 5 WP5 live)
-# Verbatim source SHA-256: 835662E01A9005C6F66BDD8F7B95ACFD8B16EF0258AE6AF3D9FBA10CFF4A0836
+# Synced from Hardware/firmware/pi/pitrac_link.py (image 1.72, Protocol 5 WP5 + LINK_SHOT_MIC)
+# Verbatim source SHA-256: 85FAE2258239D42CE28E104660EE5C9ACBCECA36E959D847EB1D4F580B1F003E
 # Adaptation: additive optional `on_ticket=None` callback on Link.cli() so
 # pitrac-boardd durably fsyncs (session, ticket) BEFORE the first CLI byte is sent.
 """pitrac-link -- the Pi's end of the PiTrac board's serial link.
@@ -129,7 +129,7 @@ MAX_PAYLOAD = 255
 RESPONSE = 0x80
 BYTE_GAP_S = 0.050
 
-PING, INFO, STATUS, HIST, SHOT_REPORT = 0x01, 0x02, 0x03, 0x04, 0x05
+PING, INFO, STATUS, HIST, SHOT_REPORT, SHOT_MIC = 0x01, 0x02, 0x03, 0x04, 0x05, 0x06
 UPD_BEGIN, UPD_DATA, UPD_END, UPD_APPLY, UPD_ABORT, UPD_STATUS = 0x10, 0x11, 0x12, 0x13, 0x14, 0x15
 CLI, CLI_OUT, CLI_ABORT, CLI_BEGIN = 0x20, 0x21, 0x22, 0x23
 PROTO_VERSION = 5
@@ -143,12 +143,17 @@ SHOT_PULSE = '<IHH'
 SHOT_HDR_BYTES = struct.calcsize(SHOT_HDR)
 SHOT_PULSE_BYTES = struct.calcsize(SHOT_PULSE)
 SHOT_MAX_PULSES = 16
+SHOT_MIC_FMT = '<BIBBHHHHi'
+SHOT_MIC_BYTES = struct.calcsize(SHOT_MIC_FMT)
 SHOT_F_TEST, SHOT_F_SPEED_VALID, SHOT_F_FALLBACK, SHOT_F_LIVE, SHOT_F_LATE, SHOT_F_UNCERTAIN = (
     0x01, 0x02, 0x04, 0x08, 0x10, 0x20)
+SHOT_F_MIC_BACKUP, SHOT_F_PROBE = 0x40, 0x80
 SHOT_PEAK_UNWATCHED = 0xFFFF
+MIC_F_VALID, MIC_F_ONSET_VALID, MIC_F_CONV_ERR, MIC_F_BACKUP = 0x01, 0x02, 0x04, 0x08
 SHOT_ENDS = ['NONE', 'FIRED', 'HANDSHAKE', 'CAM_TIMEOUT', 'REFUSED',
              'ABORTED', 'ENGINE', 'NOT_IMPLEMENTED']
 SHOT_MODES = ['lut', 'short', 'mixed', 'upstream', 'custom']
+SHOT_MIC_PATS = ['driver', 'iron', 'wedge', 'short', 'mixed', 'putter']
 DATA_MAX = 251            # LINK_DATA_MAX
 CHUNK = 240               # what this tool sends per UPD_DATA
 
@@ -699,11 +704,12 @@ class Link:
                 'other_start': os_, 'other_size': on, 'capacity': cap}
 
     def status(self, stop=None):
-        st, ps, fault, mv, flags, up, el = struct.unpack_from('<BBBHBII',
-                                                              self.request(STATUS, stop=stop))
+        r = self.request(STATUS, stop=stop)
+        st, ps, fault, mv, flags, up, el = struct.unpack_from('<BBBHBII', r)
+        tap_seq, last_tap_ms = struct.unpack_from('<II', r, 14) if len(r) >= 22 else (0, 0)
         return {'status': st, 'state': ps, 'fault': fault, 'mv': mv, 'pi_present': bool(flags & 1),
                 'latch': bool(flags & 2), 'rails': bool(flags & 4), 'uptime_ms': up,
-                'state_ms': el}
+                'state_ms': el, 'mic_tap_seq': tap_seq, 'last_tap_ms': last_tap_ms}
 
     def hist(self, stop=None):
         r = self.request(HIST, stop=stop)
@@ -741,6 +747,8 @@ class Link:
             'live': bool(flags & SHOT_F_LIVE),
             'late': bool(flags & SHOT_F_LATE),
             'interval_uncertain': bool(flags & SHOT_F_UNCERTAIN),
+            'mic_backup': bool(flags & SHOT_F_MIC_BACKUP),
+            'probe': bool(flags & SHOT_F_PROBE),
             'end': end, 'end_name': SHOT_ENDS[end] if end < len(SHOT_ENDS) else '?',
             'ended_in': ended_in,
             'hand': 'LH' if hand == 1 else 'RH',
@@ -754,6 +762,29 @@ class Link:
             'lut_flags': lut_flags,
             't_cam_ns': t_cam_ns, 'first_delay_us': delay_us,
             'pulses': pulses,
+        }
+
+    def shot_mic(self, stop=None):
+        """Fetch the board's latest shot mic telemetry (LINK_SHOT_MIC 0x06, image 1.72+)."""
+        r = self.request(SHOT_MIC, stop=stop)
+        if len(r) == 1 and r[0] == E_LINK_UNKNOWN:
+            raise LinkError('this board\'s firmware has no shot-mic command (requires image 1.72+)')
+        if len(r) != SHOT_MIC_BYTES:
+            raise LinkError('shot-mic length %d != %d' % (len(r), SHOT_MIC_BYTES))
+        (st, seq, mflags, pat, base, peak_dev, rms_x16, thr, lead_us) = struct.unpack_from(
+            SHOT_MIC_FMT, r)
+        if st != 0:
+            raise LinkError('shot-mic status %s' % err_name(st))
+        return {
+            'status': st, 'seq': seq,
+            'valid': bool(mflags & MIC_F_VALID),
+            'onset_valid': bool(mflags & MIC_F_ONSET_VALID),
+            'conv_err': bool(mflags & MIC_F_CONV_ERR),
+            'mic_backup': bool(mflags & MIC_F_BACKUP),
+            'backup_pat': SHOT_MIC_PATS[pat] if pat < len(SHOT_MIC_PATS) else '?',
+            'baseline': base, 'peak_dev': peak_dev,
+            'rms_x16': rms_x16, 'rms': rms_x16 / 16.0,
+            'onset_thresh': thr, 'mic_onset_lead_us': lead_us,
         }
 
     def upd_status(self, stop=None):
@@ -1667,6 +1698,7 @@ def show_status(link, args, stop=None):
     _out('flags    : Pi present %s, latch %s, rails ready %s'
          % (s['pi_present'], 'closed' if s['latch'] else 'open', s['rails']))
     _out('uptime   : %.1f s' % (s['uptime_ms'] / 1000.0))
+    _out('mic tap  : seq %d, last %d ms' % (s['mic_tap_seq'], s['last_tap_ms']))
 
 
 def show_hist(link, args, stop=None):
@@ -1708,8 +1740,10 @@ def show_shot_last(link, args, stop=None):
     if s['seq'] == 0:
         _out('shot     : none recorded yet')
         return
+    kind = ('test' if s['test'] else 'probe' if s['probe']
+            else 'mic_backup' if s['mic_backup'] else 'detected')
     _out('shot     : #%d (%s, %s, t=%d ms)'
-         % (s['seq'], 'test' if s['test'] else 'detected', s['end_name'], s['t_ms']))
+         % (s['seq'], kind, s['end_name'], s['t_ms']))
     _out('detect   : cmp %d us, adc %d ns, peak %d, base %d, sat %d, quality 0x%04x'
          % (s['cmp_transit_us'], s['adc_transit_ns'], s['adc_peak'],
             s['adc_baseline'], s['adc_sat_samples'], s['quality']))
@@ -1729,6 +1763,22 @@ def show_shot_last(link, args, stop=None):
         else:
             _out('  [%2d] +%6d us  w=%3d us  peak=%5d mA'
                  % (i, p['t_rise_us'], p['width_us'], p['peak_ma']))
+
+
+def show_shot_mic(link, args, stop=None):
+    m = link.shot_mic(stop=stop)
+    decide(0)
+    if getattr(args, 'json', False):
+        _out(json.dumps(m, sort_keys=True))
+        return
+    if m['seq'] == 0:
+        _out('shot mic : none recorded yet')
+        return
+    _out('shot mic : #%d (valid=%s, backup=%s%s, base=%d, peak_dev=%d, rms=%.1f, thr=%d, lead=%s)'
+         % (m['seq'], m['valid'], m['mic_backup'],
+            ', pat=%s' % m['backup_pat'] if m['mic_backup'] else '',
+            m['baseline'], m['peak_dev'], m['rms'], m['onset_thresh'],
+            '%d us' % m['mic_onset_lead_us'] if m['onset_valid'] else 'none'))
 
 
 def do_abort(link, args, stop=None):
@@ -2014,6 +2064,8 @@ def main(argv=None):
         sub.add_parser(name)
     sl = sub.add_parser('shot-last', help='fetch the latest shot report (protocol 5)')
     sl.add_argument('--json', action='store_true', help='emit machine-readable JSON')
+    sm = sub.add_parser('shot-mic', help='fetch the latest shot mic telemetry (image 1.72+)')
+    sm.add_argument('--json', action='store_true', help='emit machine-readable JSON')
     up = sub.add_parser('update', help='send, check and install a firmware image')
     up.add_argument('image', help='build/pitrac.bin (or build/pitrac.uf2)')
     up.add_argument('--yes', action='store_true', help='apply without asking')
@@ -2078,7 +2130,8 @@ def _run(args):
         return 2
     link = Link(port)
     handlers = {'ping': show_ping, 'info': show_info, 'status': show_status, 'hist': show_hist,
-                'shot-last': show_shot_last, 'upd-status': show_upd_status, 'abort': do_abort}
+                'shot-last': show_shot_last, 'shot-mic': show_shot_mic,
+                'upd-status': show_upd_status, 'abort': do_abort}
     try:
         if args.cmd == 'update':
             return cmd_update(link, args, stop=stop)

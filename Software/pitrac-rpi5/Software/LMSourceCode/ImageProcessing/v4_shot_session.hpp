@@ -118,8 +118,8 @@ struct BoardV4SessionConfig {
     ShotJoinerConfig joiner_cfg{};
     V2ShotPipelineConfig pipeline_cfg{};
     // Shot digital gain (1 = native RAW8; 2..8 = native RAW12 Y12P black-subtracted linear gain).
-    // Board 5 empirical sweep (9 A x 9-15 us motion-frozen flashes): 4x maximizes SpinPredictor
-    // match score (0.96-0.97) and bright-limb precision with zero clipping across 9-20 us.
+    // 4x is the conservative default; 8x is live-verified on the 12 deg pod (9 A x 10-13 us)
+    // for crisp dimple contrast and live 3D spin with <1% saturation.
     uint32_t shot_analogue_gain = 4;
     // Swap physical CSI port / I2C bus assignment between logical CAM0 (Lower/Level) and CAM1 (Upper/-22 deg).
     bool swap_cameras = false;

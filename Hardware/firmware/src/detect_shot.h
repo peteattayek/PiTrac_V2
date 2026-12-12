@@ -279,16 +279,26 @@ bool detect_shot_poll_bounded(detect_shot_fsm_t *fsm,
 #define DETECT_ADC_THR_LOW_MIN           32u   // minimum low threshold delta
 #define DETECT_ADC_HYST_MIN              32u   // minimum thr_high - thr_low hysteresis
 #define DETECT_ADC_THR_HIGH_MAX        3900u   // bounded below DETECT_SAT_CODE (4080)
-#define DETECT_ADC_BLOCKED_MAX_US     28000u   // ring ceiling for blocked-beam discard
+#define DETECT_ADC_BLOCKED_MAX_US     80000u   // default ceiling on sampled Schmitt span, not on FWHM or ball speed
+#define DETECT_ADC_BLOCKED_MAX_US_MIN  2000u   // minimum configurable blocked_max_us (2 ms)
+#define DETECT_ADC_BLOCKED_MAX_US_MAX 100000u  // maximum configurable blocked_max_us (100 ms)
 #define DETECT_ADC_DRIFT_BLOCK_SAMPLES  256u   // 2.048 ms @ 125 ksps per idle drift block
 #define DETECT_ADC_DRIFT_BLOCKS          25u   // 51.2 ms sustained idle baseline drift -> fault
+#define DETECT_ADC_DRIFT_BLOCKS_MIN       5u   // minimum configurable drift_blocks
+#define DETECT_ADC_DRIFT_BLOCKS_MAX     250u   // maximum configurable drift_blocks
+
+// The blocked test uses sample-group boundaries; active time interpolates the
+// two crossings. Leave one whole 125 ksps ch5 period for a qualifying fall.
+static inline bool detect_adc_transit_window_ok(uint32_t min_us, uint32_t blocked_us) {
+    return blocked_us >= 8u && min_us <= blocked_us - 8u;
+}
 
 typedef enum {
     DSHOT_ADC_SYNC_QUIET = 0, // pre-arm / post-overrun quiet sync: wait for ch5 <= thr_low
     DSHOT_ADC_IDLE,           // armed & quiet: watching for ch5 >= thr_high (and drift when check_drift)
     DSHOT_ADC_IN_PULSE,       // active pulse: crossed >= thr_high, waiting for <= thr_low
     DSHOT_ADC_QUIET_WAIT,     // fell <= thr_low: confirming quiet_us without re-crossing
-    DSHOT_ADC_BLOCKED_WAIT,   // pulse exceeded 28 ms ceiling: discarded, waiting for quiet clear
+    DSHOT_ADC_BLOCKED_WAIT,   // pulse exceeded blocked_max_us ceiling: discarded, waiting for quiet clear
 } detect_adc_state_t;
 
 typedef enum {
@@ -300,8 +310,10 @@ typedef enum {
 typedef struct {
     uint32_t min_transit_us;  // minimum active pulse duration to accept (default 100 us)
     uint32_t quiet_us;        // required uninterrupted <= thr_low window (default 50 us)
+    uint32_t blocked_max_us;  // blocked-beam discard ceiling (us; 0 -> default 80000 us; 2000..100000)
     uint16_t thr_high_delta;  // rising threshold delta above base_code (codes)
     uint16_t thr_low_delta;   // falling threshold delta above base_code (codes)
+    uint16_t drift_blocks;    // consecutive drifted 256-sample blocks -> fault (0 -> default 25; 5..250)
     bool     check_drift;     // enable DSHOT_ADC_DRIFT_FAULT in IDLE (HPF_HOLD only; default true)
 } detect_adc_cfg_t;
 
@@ -326,6 +338,7 @@ typedef struct {
     uint32_t           max_low_upper_us;
     uint64_t           expected_group;
     uint64_t           pulse_start_group;
+    uint64_t           emitted_start_group; // first high group of most recent DSHOT_ADC_EMITTED
     uint64_t           quiet_start_group;
     uint64_t           seg_start_group;
     uint32_t           rise_lead_ns;    // interpolated rise to first high sample
@@ -404,7 +417,9 @@ typedef struct {
 #define DETECT_MIC_PREFIX_MAX_SAMPLES   64u  // max oldest quiet-prefix samples (0.512 ms @ 125 ksps)
 #define DETECT_MIC_PREFIX_MIN_SAMPLES   16u  // min prefix samples when mic_len >= 16
 #define DETECT_MIC_QUIET_P2P_MAX        64u  // max prefix p2p to trust prefix baseline & noise floor
-#define DETECT_MIC_ONSET_THRESH_MIN     32u  // minimum |ch7 - baseline| onset threshold (codes)
+#define DETECT_MIC_ONSET_THRESH_MIN     32u  // default minimum |ch7 - baseline| onset threshold (codes)
+#define DETECT_MIC_ONSET_THRESH_MIN_LO   8u  // configurable diagnostic onset floor min (codes)
+#define DETECT_MIC_ONSET_THRESH_MIN_HI 500u  // configurable diagnostic onset floor max (codes)
 
 typedef struct {
     bool     valid;            // true for coherent snapshots with >= 1 scored, non-error sample
@@ -424,9 +439,106 @@ typedef struct {
 // Lapped / oversized (> DETECT_SHOT_SNAP_MAX_SAMPLES) snapshots are invalid.
 // `ref_age_us` = time(ch7[0]) - time(optical fall); it can be negative
 // (pass 0 to measure onset lead directly relative to snapshot newest sample).
+bool detect_shot_refine_mic_ex(const detect_shot_snap_t *snap,
+                               int64_t ref_age_us,
+                               uint16_t min_thresh,
+                               detect_shot_mic_t *out);
 bool detect_shot_refine_mic(const detect_shot_snap_t *snap,
                             int64_t ref_age_us,
                             detect_shot_mic_t *out);
+
+// ---------------------------------------------------------------------------
+// 1.72-B / 1.72-D: O(1)-state, O(1)-stack streaming ch7 mic onset tracker.
+//
+// Shared by:
+//   - SHOT_ARMED club-aware acoustic backup trigger (`shot mic backup`), and
+//   - SHOT_IDLE tap-to-wake counter (mat tap / ball drop -> Pi `shot probe`).
+//
+// Tracks quiet DC mean and quiet RMS over 256-sample (2.048 ms @ 125 ksps)
+// quiet blocks using exact integer variance (zero floats, zero heap, ~80 B
+// state). Requires a sharp high-SNR transient:
+//   dev >= max(snr_mult * quiet_rms, min_dev)   with rise_us <= rise_max_us
+// from pre-onset threshold `thr_pre <= thr_peak / 2 < thr_peak` to `thr_peak`,
+// rejecting slow club whoosh, speech, footsteps, and garage door rumble.
+// ---------------------------------------------------------------------------
+#define DETECT_MIC_STREAM_MIN_DEV_DEFAULT  120u  // 1.73: default peak deviation floor (codes)
+#define DETECT_MIC_STREAM_MIN_DEV_MIN       12u  // 1.73: minimum configurable min_dev (codes)
+#define DETECT_MIC_STREAM_MIN_DEV_MAX     2000u  // maximum configurable min_dev (codes)
+#define DETECT_MIC_STREAM_SNR_DEFAULT        8u  // default SNR multiplier over quiet RMS
+#define DETECT_MIC_STREAM_SNR_MIN            3u  // 1.73: minimum configurable SNR multiplier
+#define DETECT_MIC_STREAM_SNR_MAX           32u  // maximum configurable SNR multiplier
+#define DETECT_MIC_STREAM_RISE_MAX_DEFAULT 1500u // 1.73: default max pre->peak rise time (us)
+#define DETECT_MIC_STREAM_RISE_MAX_MIN     100u  // minimum configurable rise_max_us
+#define DETECT_MIC_STREAM_RISE_MAX_MAX   20000u  // 1.73: maximum configurable rise_max_us
+#define DETECT_MIC_STREAM_BLOCK_SAMPLES    256u  // 2.048 ms @ 125 ksps quiet stats block
+#define DETECT_MIC_STREAM_WARMUP_BLOCKS      8u  // ~16.4 ms initial quiet warmup
+#define DETECT_MIC_STREAM_QUIET_RESET_N     64u  // 512 us quiet resets RISING -> IDLE
+#define DETECT_MIC_STREAM_COOLDOWN_N       256u  // 2.048 ms quiet exits COOLDOWN -> IDLE
+
+typedef enum {
+    DMIC_IDLE = 0,         // quiet: watching for >= thr_pre or direct >= thr_peak
+    DMIC_RISING,           // crossed >= thr_pre; must hit >= thr_peak within rise_max_us
+    DMIC_COOLDOWN_QUIET,   // post-trigger or rejected slow ramp; wait for sustained quiet
+    DMIC_SYNC_QUIET,       // continuity lost: witness quiet before accepting another rise
+} detect_mic_state_t;
+
+typedef struct {
+    uint16_t min_dev;      // absolute peak deviation floor (codes, 12..2000)
+    uint16_t rise_max_us;  // max pre->peak rise time (us, 100..20000)
+    uint8_t  snr_mult;     // quiet RMS multiplier (3..32)
+} detect_mic_cfg_t;
+
+typedef struct {
+    uint64_t t_onset_us;    // onset timestamp (start of rising edge)
+    uint64_t onset_group;   // same crossing on the common ch5/ch7 DMA group clock
+    uint16_t baseline;      // quiet DC mean at onset (codes)
+    uint16_t peak_dev;      // triggering peak deviation |v - baseline| (codes)
+    uint16_t quiet_rms_x16; // quiet RMS * 16 (Q4 fixed point)
+    uint16_t thr_peak;      // active peak threshold at onset (codes)
+    uint16_t rise_us;       // measured rise time from thr_pre to thr_peak (us)
+} detect_mic_onset_t;
+
+typedef struct {
+    detect_mic_cfg_t cfg;
+    uint8_t          state;          // detect_mic_state_t
+    uint8_t          warmup_blocks;  // 0..DETECT_MIC_STREAM_WARMUP_BLOCKS
+    bool             initialized;
+    bool             ready;          // true once warmup_blocks >= WARMUP_BLOCKS
+    bool             have_expected;
+    bool             conv_err;       // sticky bit-15 seen in stream
+    uint16_t         dc_mean_q4;     // running quiet DC mean * 16 (Q4)
+    uint16_t         quiet_rms_q4;   // running quiet RMS * 16 (Q4)
+    uint16_t         thr_peak;       // current max(snr_mult * quiet_rms, min_dev)
+    uint16_t         thr_pre;        // current pre-onset threshold (<= thr_peak / 2)
+    uint16_t         blk_n;          // valid samples in current 256-sample block
+    uint16_t         blk_min;        // min code in current block
+    uint16_t         blk_max;        // max code in current block
+    uint16_t         quiet_run;      // consecutive < thr_pre samples in RISING/COOLDOWN
+    uint16_t         last_peak_dev;  // peak dev of most recent accepted onset
+    uint32_t         blk_sum;        // sum(v) in current block
+    uint64_t         blk_sum_sq;     // sum(v^2) in current block
+    uint64_t         expected_group; // chronological group continuity check
+    uint64_t         rise_start_group;
+    uint64_t         rise_start_us;
+    uint32_t         onsets;         // total qualifying sharp transients observed
+    uint32_t         slow_rejected;  // total slow ramps rejected (> rise_max_us)
+} detect_mic_tracker_t;
+
+bool detect_mic_cfg_valid(const detect_mic_cfg_t *cfg);
+void detect_mic_cfg_default(detect_mic_cfg_t *cfg);
+bool detect_mic_tracker_init(detect_mic_tracker_t *tr, const detect_mic_cfg_t *cfg);
+void detect_mic_tracker_note_overrun(detect_mic_tracker_t *tr);
+
+// Feed chronological (oldest-first) raw 16-bit ch7 samples (skips bit-15 ERR).
+// Returns true iff a qualifying sharp transient occurred in this batch, filling
+// *onset_out (when non-NULL) with the first qualifying onset in the batch.
+bool detect_mic_tracker_feed_batch(detect_mic_tracker_t *tr,
+                                   const uint16_t *raw_samples,
+                                   size_t count,
+                                   uint64_t first_group,
+                                   uint64_t t_first_us,
+                                   uint32_t rate_hz,
+                                   detect_mic_onset_t *onset_out);
 
 // Compute how many raw ARMED-rate (125 ksps in 4-ch Option B) samples per
 // channel are needed to hold the bump plus its pre-bump baseline for a pass of

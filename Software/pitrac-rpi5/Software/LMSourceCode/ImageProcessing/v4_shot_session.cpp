@@ -65,6 +65,26 @@ std::string FormatReportTelemetry(const BoardShotReport& r) {
     if (r.late_trigger) {
         oss << " late=1";
     }
+    if (r.mic_backup) {
+        oss << " mic_backup=1";
+    }
+    if (r.is_probe) {
+        oss << " probe=1";
+    }
+    if (r.mic.has_value()) {
+        const auto& m = *r.mic;
+        oss << " mic(v=" << (m.valid ? 1 : 0)
+            << " pk=" << m.peak_dev
+            << " rms=" << std::setprecision(1) << m.rms
+            << " thr=" << m.onset_thresh;
+        if (m.onset_valid) {
+            oss << " lead=" << m.mic_onset_lead_us << "us";
+        }
+        if (m.mic_backup && !m.backup_pat.empty()) {
+            oss << " pat=" << m.backup_pat;
+        }
+        oss << ")";
+    }
     return oss.str();
 }
 

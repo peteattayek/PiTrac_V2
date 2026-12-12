@@ -87,6 +87,84 @@ typedef enum {
 
 const char *shot_clip_mode_name(shot_clip_mode_t m);
 
+// 1.72-B: Club-aware ch7 acoustic backup trigger policy (runtime-only; opt-in).
+typedef enum {
+    SHOT_MIC_OFF = 0,       // ch7 diagnostic scoring and acoustic backup disabled
+    SHOT_MIC_LOG,           // post-shot diagnostic onset logging only (default)
+    SHOT_MIC_BACKUP,        // streaming ch7 onset + grace countdown with optical priority
+    SHOT_MIC__COUNT
+} shot_mic_mode_t;
+
+typedef enum {
+    SHOT_MIC_PAT_DRIVER = 0,// upstream 8-pulse driver (21.8 ms, 10 us, 0.72 mC)
+    SHOT_MIC_PAT_IRON,      // aperiodic 5-pulse mixed @ 35 m/s (7.7 ms, 1.125 mC)
+    SHOT_MIC_PAT_WEDGE,     // aperiodic 5-pulse mixed @ 20 m/s (13.4 ms, 1.125 mC)
+    SHOT_MIC_PAT_SHORT,     // aperiodic 5-pulse short @ 20 m/s (13.4 ms, 0.45 mC)
+    SHOT_MIC_PAT_MIXED,     // aperiodic 5-pulse mixed @ 35 m/s (7.7 ms, 1.125 mC)
+    SHOT_MIC_PAT_PUTTER,    // upstream 6-pulse putter (145 ms, 35 us, 1.89 mC)
+    SHOT_MIC_PAT_CUSTOM,    // 1.73: explicit validated custom strobe_profile_t
+    SHOT_MIC_PAT__COUNT
+} shot_mic_backup_pat_t;
+
+#define SHOT_MIC_GRACE_MIN_US          200u
+#define SHOT_MIC_GRACE_MAX_US        25000u // strictly < 30.72 ms ARMED snapshot depth
+#define SHOT_MIC_GRACE_DRIVER_US      4500u // 1.73 reference club preset: Driver
+#define SHOT_MIC_GRACE_IRON_US        6500u // 1.73 reference club preset: Iron
+#define SHOT_MIC_GRACE_WEDGE_US       8500u // 1.73 reference club preset: Wedge
+
+const char *shot_mic_mode_name(shot_mic_mode_t m);
+const char *shot_mic_backup_pat_name(shot_mic_backup_pat_t p);
+
+// 1.72-D: Hardware-synced dark-garage P6 stereo ready-probe (`shot probe`)
+// and idle ch7 tap-to-wake counter.
+#define SHOT_PROBE_WIDTH_MIN_US          5u // matches STROBE_MIN_WIDTH_US
+#define SHOT_PROBE_WIDTH_DEFAULT_US     10u // 0.09 mC @ 9 A
+#define SHOT_PROBE_WIDTH_MAX_US         15u // hard probe width cap (<= 0.135 mC)
+#define SHOT_PROBE_MIN_INTERVAL_MS    1500u // firmware rate limit (>= 1.5 s)
+#define SHOT_PROBE_CAM_HOLD_US        1500u // 1.5 ms slave shutter exposure window
+
+#define SHOT_MIC_TAP_MIN_DEV_DEFAULT    80u // 1.73 idle mat-tap / ball-drop threshold (codes; 12..2000)
+#define SHOT_MIC_TAP_SNR_DEFAULT         8u // quiet RMS multiplier (3..32)
+#define SHOT_MIC_TAP_RISE_MAX_US      1000u // < 1 ms sharp tap rise bound (100..20000)
+#define SHOT_MIC_TAP_DEBOUNCE_MS       500u // 500 ms tap debounce (50..5000)
+
+typedef enum {
+    SHOT_PROBE_OK = 0,
+    SHOT_PROBE_ERR_WIDTH,        // width_us outside [5, 15] us
+    SHOT_PROBE_ERR_STATE,        // shot_state() != SHOT_IDLE
+    SHOT_PROBE_ERR_RATE_LIMIT,   // < SHOT_PROBE_MIN_INTERVAL_MS since previous probe
+    SHOT_PROBE_ERR_RAIL,         // rails not ready
+    SHOT_PROBE_ERR_FAULT,        // fault latched
+    SHOT_PROBE_ERR_CAM_BUSY,     // camera busy or trigger high
+    SHOT_PROBE_ERR_ADC_OWNED,    // bench capture or bench detect owns ADC
+    SHOT_PROBE_ERR_STROBE,       // strobe_live_shot_may_arm() refused (not live/calibrated)
+    SHOT_PROBE_ERR_BURST_BEGIN,  // strobe_live_burst_begin() failed
+} shot_probe_err_t;
+
+const char *shot_probe_err_text(shot_probe_err_t e);
+
+typedef struct {
+    uint32_t seq;            // monotonic count of idle ch7 mat-tap / ball-drop events
+    uint32_t last_tap_ms;    // boot timestamp (ms) of most recent tap (0 if seq == 0)
+    uint16_t last_peak_dev;  // peak deviation of most recent tap (codes)
+    uint16_t baseline;       // current idle ch7 quiet DC mean (codes)
+    uint16_t quiet_rms_x16;  // current idle ch7 quiet RMS * 16 (Q4)
+    uint16_t thr_peak;       // current idle tap peak threshold (codes)
+    bool     ready;          // true once 16 ms idle ch7 warmup completed
+} shot_mic_tap_t;
+
+typedef struct {
+    bool     ready;          // true once 16 ms armed ch7 warmup completed
+    bool     grace_active;   // true while waiting out grace_us for optical trigger
+    uint16_t baseline;       // current/last armed ch7 quiet DC mean (codes)
+    uint16_t quiet_rms_x16;  // current/last armed ch7 quiet RMS * 16 (Q4)
+    uint16_t thr_peak;       // active peak threshold (codes)
+    uint16_t thr_pre;        // active pre-onset threshold (codes)
+    uint16_t last_peak_dev;  // peak deviation of most recent accepted onset (codes)
+    uint32_t onsets;         // qualifying sharp transients observed in armed session
+    uint32_t slow_rejected;  // slow ramps rejected (> rise_max_us) in armed session
+} shot_mic_diag_t;
+
 typedef struct {
     float                 x_ref_mm;       // calibrated reference x (mm past sheet center)
     uint32_t              quiet_us;       // detect_shot quiet window (us)
@@ -100,19 +178,31 @@ typedef struct {
     shot_clip_mode_t      clip_mode;      // runtime-only: clipped-shot planning policy (default FALLBACK)
     uint16_t              clip_max_pct;   // runtime-only: hybrid max clip fraction in % FWHM (0..200)
     uint8_t               clip_derate_pct;// runtime-only: downward speed derate in % (0..30)
-    bool                  mic_diag;       // runtime-only: diagnostic mic onset scoring on ch7 (default true)
+    bool                  mic_diag;       // runtime-only: true when mic_mode != SHOT_MIC_OFF (default true)
+    shot_mic_mode_t       mic_mode;       // runtime-only: off / log (default) / backup
+    shot_mic_backup_pat_t mic_backup_pat; // runtime-only: fallback pattern in SHOT_MIC_BACKUP
+    uint32_t              mic_grace_us;   // runtime-only: grace countdown (200..25000 us)
+    uint16_t              mic_min_dev;    // runtime-only: onset min deviation floor (12..2000 codes)
+    uint16_t              mic_rise_max_us;// runtime-only: max pre->peak rise time (100..20000 us)
+    uint8_t               mic_snr_mult;   // runtime-only: SNR multiplier over quiet RMS (3..32)
     strobe_profile_t      custom;         // explicit profile when pattern_mode == CUSTOM
 } shot_cfg_t;
 
 typedef struct {
-    uint32_t         cam_timeout_us;
-    uint16_t         thr_high_delta;
-    uint16_t         thr_low_delta;
-    hpf_mode_t       armed_hpf_mode;
-    shot_clip_mode_t clip_mode;
-    uint16_t         clip_max_pct;
-    uint8_t          clip_derate_pct;
-    bool             mic_diag;
+    uint32_t              cam_timeout_us;
+    uint16_t              thr_high_delta;
+    uint16_t              thr_low_delta;
+    hpf_mode_t            armed_hpf_mode;
+    shot_clip_mode_t      clip_mode;
+    uint16_t              clip_max_pct;
+    uint8_t               clip_derate_pct;
+    bool                  mic_diag;
+    shot_mic_mode_t       mic_mode;
+    shot_mic_backup_pat_t mic_backup_pat;
+    uint32_t              mic_grace_us;
+    uint16_t              mic_min_dev;
+    uint16_t              mic_rise_max_us;
+    uint8_t               mic_snr_mult;
 } shot_runtime_cfg_t;
 
 void shot_cfg_default(shot_cfg_t *out);
@@ -142,7 +232,98 @@ void shot_set_cfg(const shot_cfg_t *cfg);
 #define SHOT_LIVE_SETTLE_MAX_SPAN_CODES      12u   // max excursion across the 300 ms flat run
 #define SHOT_LIVE_SETTLE_MAX_P2P_CODES       64u   // max peak-to-peak excursion within 2.048 ms
 #define SHOT_LIVE_SETTLE_REQ_CONSEC           3u   // 3 consecutive stable 100 ms intervals (300 ms flat)
+#define SHOT_SETTLE_CONSEC_MAX                8u   // max configurable settle_consec (1..8)
 #define SHOT_LIVE_SETTLE_MAX_US        10000000u   // 10.0 s (> 15.3 * tau) hard settle timeout
+
+// 1.73: Runtime-only prototyping parameters (static BSS in shot.c, zero flash
+// schema change, zero stack growth in cfg_apply_shot(), mutable only in
+// SHOT_IDLE, preserved across `cfg default -> cfg save`, reset via `default`).
+typedef struct {
+    // Optical geometry, timing, settling, and interval-check
+    float    x_exit_mm;        // 0.0..150.0 mm, def 36.3
+    uint32_t lut_delay_us;     // 0..5000 us, def STROBE_LUT_DELAY_US (0)
+    uint32_t settle_min_ms;    // 50..5000 ms, def 250
+    uint32_t settle_max_ms;    // 1000..30000 ms, def 10000
+    uint16_t settle_drift;     // 1..200 codes, def 6
+    uint16_t settle_span;      // 2..400 codes, def 12
+    uint16_t settle_p2p;       // 8..1000 codes, def 64
+    uint8_t  settle_consec;    // 1..8 intervals, def 3
+    uint16_t iv_wdiff_us;      // 0..50 us, def 10
+    uint16_t iv_tdiff_us;      // 0..2000 us, def 200
+    uint32_t probe_hold_us;    // 500..25000 us, def 1500
+    uint32_t blocked_max_us;   // 2000..100000 us, def 80000
+    uint16_t drift_blocks;     // 5..250 blocks, def 25
+    uint32_t cam_margin_us;    // 200..5000 us, def 1000
+
+    // Idle mic_tap + diagnostic post-shot mic onset floor
+    uint16_t tap_min_dev;      // 12..2000 codes, def 80
+    uint8_t  tap_snr;          // 3..32, def 8
+    uint16_t tap_rise_us;      // 100..20000 us, def 1000
+    uint16_t tap_debounce_ms;  // 50..5000 ms, def 500
+    uint16_t mic_diag_min;     // 8..500 codes, def 32
+
+    // Pattern-builder & acoustic-backup knobs
+    uint8_t  mix_n_short;      // 1..8, def 2  (paired: mix_n_short + mix_n_long <= 16)
+    uint8_t  mix_n_long;       // 0..12, def 3
+    uint16_t mix_short_w;      // 5..100 us, def 10
+    uint16_t mix_long_w;       // 5..100 us, def 35
+    float    mix_spacing_mm;   // 0 (aperiodic) or 25..150 mm, def 0
+    uint8_t  short_count;      // 2..16, def 10
+    uint8_t  mic_short_count;  // 2..16, def 5
+    uint16_t short_w;          // 0 (auto) or 5..100 us, def 10
+    float    short_spacing_mm; // 0 (aperiodic) or 25..150 mm, def 0
+    uint8_t  upstream_kind;    // 0=driver, 1=putter, def 0
+    uint16_t driver_w;         // 5..100 us, def 10
+    uint16_t putter_w;         // 5..100 us, def 35
+    float    putter_vmin;      // 0.5..3.0 m/s, def 1.0 (paired: putter_vmin < putter_vmax)
+    float    putter_vmax;      // 1.5..8.0 m/s, def 4.0
+    float    mic_iron_v;       // 5..90 m/s, def 35.0
+    float    mic_wedge_v;      // 5..90 m/s, def 20.0
+    float    mic_short_v;      // 5..90 m/s, def 20.0
+} shot_proto_t;
+
+typedef enum {
+    SHOT_PT_U8 = 0,
+    SHOT_PT_U16,
+    SHOT_PT_U32,
+    SHOT_PT_F32,
+    SHOT_PT_U16_ZERO_OR,
+    SHOT_PT_F32_ZERO_OR,
+    SHOT_PT_UPSTREAM,
+} shot_param_type_t;
+
+#define SHOT_PF_TAP  (1u << 0) // re-inits s_idle_tap_tracker on change
+#define SHOT_PF_PAT  (1u << 1) // pattern-builder parameter (`shot pat`)
+
+typedef struct {
+    const char *name;
+    uint16_t    off;
+    uint8_t     type;
+    uint8_t     flags;
+    float       lo;
+    float       hi;
+} shot_param_desc_t;
+
+typedef enum {
+    SHOT_PARAM_OK = 0,
+    SHOT_PARAM_ERR_STATE,     // shot_state() != SHOT_IDLE
+    SHOT_PARAM_ERR_UNKNOWN,   // unknown parameter name
+    SHOT_PARAM_ERR_RANGE,     // value malformed or outside [lo, hi]
+    SHOT_PARAM_ERR_PAIRED,    // paired invariant violated
+} shot_param_err_t;
+
+const shot_proto_t      *shot_proto(void);
+size_t                   shot_param_count(void);
+const shot_param_desc_t *shot_param_desc(size_t idx);
+const shot_param_desc_t *shot_param_find(const char *name);
+shot_param_err_t         shot_param_set_u32(const shot_param_desc_t *d, uint32_t v);
+shot_param_err_t         shot_param_set_f32(const shot_param_desc_t *d, float v);
+bool                     shot_proto_reset(uint8_t flag_mask);
+bool                     shot_mic_tap_reset(void);
+bool                     shot_custom_valid(void);
+strobe_burst_err_t       shot_set_custom_profile(const strobe_profile_t *prof);
+bool                     shot_clear_custom_profile(void);
+void                     shot_fill_pattern_cfg(strobe_pattern_cfg_t *out, strobe_pattern_mode_t mode);
 
 typedef enum {
     SHOT_DISARM_NONE = 0,
@@ -268,18 +449,34 @@ typedef struct {
     uint32_t              analysis_us;    // physical fall ref -> PIO trigger-rise launch elapsed (incl. delivery, refine, plan, strobe arm, cam setup)
     uint16_t              pulse_peak_ma[STROBE_PROFILE_MAX_PULSES]; // 0 in dry WP6
 
-    // Clipped-plan & diagnostic mic telemetry (CLI / log only; Protocol 5 layout unchanged)
+    // Clipped-plan & diagnostic mic telemetry (CLI / log / Protocol 5 flags & LINK_SHOT_MIC)
     shot_clip_mode_t      clip_mode;      // clip policy active when shot ran
     uint16_t              clip_max_pct;
     uint8_t               clip_derate_pct;
     bool                  clip_plan_used; // true iff DQ_SATURATED shot used derated 4:1 plan (not fallback)
     float                 clip_plan_speed_mps; // derated planning speed when clip_plan_used, else 0
-    detect_shot_mic_t     mic;            // diagnostic-only ch7 mic onset scoring
+    detect_shot_mic_t     mic;            // diagnostic / streaming ch7 mic onset scoring
+    bool                  mic_backup_triggered; // 1.72-B: fired via ch7 acoustic backup (no optical pass)
+    bool                  probe;          // 1.72-D: fired via live hardware-synced `shot probe`
+    shot_mic_backup_pat_t mic_backup_pat; // 1.72-B: backup pattern when mic_backup_triggered
+    uint32_t              mic_grace_us;   // 1.72-B: configured grace window when mic_backup_triggered
+    int32_t               mic_onset_lead_us; // 1.72-B: onset lead before trigger (us)
 } shot_result_t;
 
 // Start a test shot. Returns at once. false: refused and nothing was driven;
 // *out says why. true: running -- poll shot_busy(), then shot_last().
 bool shot_test_start(const shot_test_req_t *req, shot_result_t *out);
+
+// 1.72-D: Start a hardware-synced live stereo ready-probe (`shot probe [width_us]`).
+// Non-blocking: enforces SHOT_IDLE, width in [5, 15] us, >= 1.5 s firmware rate
+// limit, live strobe armed & calibrated, fault == NONE, cameras idle, and full
+// live charge-budget + ADC_MODE_BURST current readback.
+bool shot_probe_start(uint32_t width_us, shot_probe_err_t *err_out, uint32_t *wait_ms_out);
+
+// 1.72-D / 1.72-B: Read-only idle tap-to-wake status & armed acoustic tracker diagnostics.
+void shot_mic_tap_status(shot_mic_tap_t *out);
+void shot_mic_diag_status(shot_mic_diag_t *out);
+uint32_t shot_adc_blocked_discarded(void);
 
 // A shot is between its start and its log (not IDLE, not ARMED).
 bool shot_busy(void);

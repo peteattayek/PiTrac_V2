@@ -2055,15 +2055,16 @@ static bool option_b_schmitt_fsm_core_and_adversarial(void) {
                                 125000u, &ev, NULL) == DSHOT_ADC_EMITTED);
     CHECK(ev.fragments == 2u && ev.cmp_transit_us >= 140u && ev.seq == 1u);
 
-    // 5. Blocked beam (> 28 ms = 3500 samples) discards, enters BLOCKED_WAIT, stays armed,
-    //    clears on quiet, then emits a clean pass afterwards!
+    // 5. Blocked beam (> DETECT_ADC_BLOCKED_MAX_US = 80 ms default, AND custom 28 ms)
+    //    discards, enters BLOCKED_WAIT, stays armed, clears on quiet, then emits a clean pass!
     CHECK(detect_adc_init(&fsm, &cfg, 10u));
+    CHECK(fsm.cfg.blocked_max_us == DETECT_ADC_BLOCKED_MAX_US && fsm.cfg.drift_blocks == DETECT_ADC_DRIFT_BLOCKS);
     uint64_t g = 0u;
     uint16_t q0[2] = { 10u, 10u };
     CHECK(detect_adc_feed_batch(&fsm, q0, 2u, g, 10000u, 10000u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
     g += 2u;
     for (size_t i = 0u; i < 256u; i++) buf[i] = 1500u;
-    for (int b = 0; b < 15; b++) { // 15 * 256 = 3840 samples = 30.72 ms > 28 ms
+    for (int b = 0; b < 40; b++) { // 40 * 256 = 10,240 samples = 81.92 ms > 80 ms default
         CHECK(detect_adc_feed_batch(&fsm, buf, 256u, g, 10000u + g * 8u, 10000u + g * 8u,
                                     125000u, &ev, NULL) == DSHOT_ADC_NONE);
         g += 256u;
@@ -2082,9 +2083,33 @@ static bool option_b_schmitt_fsm_core_and_adversarial(void) {
                                 125000u, &ev, NULL) == DSHOT_ADC_EMITTED);
     CHECK(ev.seq == 1u);
 
-    // A 27.5 ms pass ended before the ceiling; a 2 ms quiet window
+    // 5b. 1.73: Custom blocked_max_us = 28,000 us still trips BLOCKED_WAIT at 30.72 ms,
+    //     while out-of-range blocked_max_us / drift_blocks fail detect_adc_init() cleanly!
+    {
+        detect_adc_cfg_t c28 = cfg;
+        c28.blocked_max_us = 1999u; CHECK(!detect_adc_init(&fsm, &c28, 10u));
+        c28.blocked_max_us = 100001u; CHECK(!detect_adc_init(&fsm, &c28, 10u));
+        c28.blocked_max_us = 28000u;
+        c28.drift_blocks = 4u; CHECK(!detect_adc_init(&fsm, &c28, 10u));
+        c28.drift_blocks = 251u; CHECK(!detect_adc_init(&fsm, &c28, 10u));
+        c28.drift_blocks = 25u;
+        CHECK(detect_adc_init(&fsm, &c28, 10u));
+        uint64_t g2 = 0u;
+        CHECK(detect_adc_feed_batch(&fsm, q0, 2u, g2, 10000u, 10000u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
+        g2 += 2u;
+        for (size_t i = 0u; i < 256u; i++) buf[i] = 1500u;
+        for (int b = 0; b < 15; b++) { // 30.72 ms > 28 ms
+            CHECK(detect_adc_feed_batch(&fsm, buf, 256u, g2, 10000u + g2 * 8u, 10000u + g2 * 8u,
+                                        125000u, &ev, NULL) == DSHOT_ADC_NONE);
+            g2 += 256u;
+        }
+        CHECK(fsm.state == DSHOT_ADC_BLOCKED_WAIT && fsm.blocked_discarded == 1u);
+    }
+
+    // A 27.5 ms pass ended before the 28 ms ceiling; a 2 ms quiet window
     // must not turn it into a >28 ms blocked beam while it is already low.
     cfg.quiet_us = 2000u;
+    cfg.blocked_max_us = 28000u;
     CHECK(detect_adc_init(&fsm, &cfg, 10u));
     g = 0u; buf[0] = 10u;
     CHECK(detect_adc_feed_batch(&fsm, buf, 1u, g++, 10000u, 10000u, 125000u, &ev, NULL) == DSHOT_ADC_NONE);
@@ -2802,11 +2827,11 @@ static bool v170_adc_check_drift_policy(void) {
         }
     }
 
-    // 3. > 28 ms BLOCKED_WAIT followed by tau = 0.653 s decay tail from thr_low (190)
-    //    down through 0.75 * thr_low (167, taking 192.7 ms > 188 ms) stays armed in IDLE
-    //    with idle_blk_n == 0 and idle_drift_blks == 0, then triggers cleanly on a ball!
+    // 3. > DETECT_ADC_BLOCKED_MAX_US (80 ms) BLOCKED_WAIT followed by tau = 0.653 s decay tail
+    //    from thr_low (190) down through 0.75 * thr_low (167, taking 192.7 ms > 188 ms) stays armed
+    //    in IDLE with idle_blk_n == 0 and idle_drift_blks == 0, then triggers cleanly on a ball!
     for (size_t i = 0u; i < 256u; i++) buf[i] = 2000u;
-    for (int b = 0; b < 16; b++) { // 16 * 2.048 ms = 32.77 ms > 28 ms
+    for (int b = 0; b < 41; b++) { // 41 * 2.048 ms = 83.97 ms > 80 ms
         st = detect_adc_feed_batch(&fsm, buf, 256u, g, 10000u + g * 8u, 10000u + g * 8u,
                                    125000u, &ev, NULL);
         CHECK(st == DSHOT_ADC_NONE);
@@ -2867,6 +2892,252 @@ static bool v170_adc_check_drift_policy(void) {
     return true;
 }
 
+// 1.72-B / 1.72-D: Pure-C11 O(1) streaming ch7 mic onset tracker:
+//   - config validation & algebraic paired-guard sweep (16 <= thr_pre <= thr_peak/2 < thr_peak)
+//   - 16 ms quiet warmup gating & arbitrary DC baseline + exact integer RMS
+//   - sharp impact acceptance (0 us step & <= rise_max_us ramp), exact rise boundary (800 vs 808 us)
+//   - slow whoosh, modulated speech/rumble, adaptive SNR floor, bit-15 ERR skipping, overrun reset
+static bool v172_b_streaming_mic_tracker_and_rejection(void) {
+    // 1. Config bounds & paired-guard non-empty window check across admissible parameter space.
+    detect_mic_cfg_t c;
+    detect_mic_cfg_default(&c);
+    CHECK(detect_mic_cfg_valid(&c));
+    c.min_dev = DETECT_MIC_STREAM_MIN_DEV_MIN - 1u; CHECK(!detect_mic_cfg_valid(&c));
+    detect_mic_cfg_default(&c);
+    c.min_dev = DETECT_MIC_STREAM_MIN_DEV_MAX + 1u; CHECK(!detect_mic_cfg_valid(&c));
+    detect_mic_cfg_default(&c);
+    c.snr_mult = DETECT_MIC_STREAM_SNR_MIN - 1u; CHECK(!detect_mic_cfg_valid(&c));
+    detect_mic_cfg_default(&c);
+    c.snr_mult = DETECT_MIC_STREAM_SNR_MAX + 1u; CHECK(!detect_mic_cfg_valid(&c));
+    detect_mic_cfg_default(&c);
+    c.rise_max_us = DETECT_MIC_STREAM_RISE_MAX_MIN - 1u; CHECK(!detect_mic_cfg_valid(&c));
+    detect_mic_cfg_default(&c);
+    c.rise_max_us = DETECT_MIC_STREAM_RISE_MAX_MAX + 1u; CHECK(!detect_mic_cfg_valid(&c));
+
+    const uint16_t devs[] = { 12u, 32u, 64u, 120u, 250u, 350u, 1000u, 2000u };
+    const uint8_t  snrs[] = { 3u, 4u, 8u, 16u, 32u };
+    for (size_t di = 0u; di < sizeof(devs) / sizeof(devs[0]); di++) {
+        for (size_t si = 0u; si < sizeof(snrs) / sizeof(snrs[0]); si++) {
+            detect_mic_tracker_t tr;
+            detect_mic_cfg_t mc = { devs[di], 1500u, snrs[si] };
+            CHECK(detect_mic_tracker_init(&tr, &mc));
+            CHECK(tr.thr_pre >= 4u && tr.thr_pre <= tr.thr_peak / 2u && tr.thr_pre < tr.thr_peak);
+            if (tr.thr_peak >= 64u) CHECK(tr.thr_pre >= 16u);
+        }
+    }
+
+    // 2. Warmup gating + exact integer RMS on non-2048 DC bias (1600 +/- 10 codes => RMS = 10.0, q4 = 160).
+    detect_mic_tracker_t tr;
+    detect_mic_cfg_default(&c);
+    CHECK(c.min_dev == 120u && c.snr_mult == 8u && c.rise_max_us == 1500u);
+    CHECK(detect_mic_tracker_init(&tr, &c));
+    uint16_t blk[256];
+    uint64_t g = 0u, t_us = 1000000u;
+    detect_mic_onset_t on;
+    // Loud bang during warmup block 0 MUST NOT trigger (crest factor 16 >> 4)!
+    for (size_t i = 0u; i < 256u; i++) blk[i] = (i == 50u) ? 3500u : 1600u;
+    CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+    CHECK(!tr.ready && tr.warmup_blocks == 0u);
+    g += 256u; t_us += 2048u;
+
+    // Feed 8 quiet blocks at DC=1600 +/- 10 -> ready == true, exact DC & RMS!
+    for (unsigned b = 0u; b < DETECT_MIC_STREAM_WARMUP_BLOCKS; b++) {
+        for (size_t i = 0u; i < 256u; i++) blk[i] = (i & 1u) ? 1610u : 1590u;
+        CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+        g += 256u; t_us += 2048u;
+    }
+    CHECK(tr.ready && tr.warmup_blocks == DETECT_MIC_STREAM_WARMUP_BLOCKS);
+    CHECK((tr.dc_mean_q4 + 8u) / 16u == 1600u);
+    CHECK(tr.quiet_rms_q4 == 160u); // exact 10.0 * 16
+    CHECK(tr.thr_peak == 120u);     // 1.73 default: max(8 * 10 = 80, 120) = 120
+
+    // 3. Bit-15 ERR word (0x8000 | 4095) skipped cleanly without false trigger!
+    for (size_t i = 0u; i < 256u; i++) blk[i] = (i == 40u) ? (uint16_t)(0x8000u | 4095u) : 1600u;
+    CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+    CHECK(tr.conv_err && tr.onsets == 0u);
+    g += 256u; t_us += 2048u;
+
+    // 4. Slow club whoosh (25 ms linear ramp 0 -> +700 codes = 28 codes/ms;
+    //    numerical premise: thr_pre=30 -> thr_peak=120 takes 90/0.028 = 3214 us > 1500 us): REJECTED!
+    CHECK(tr.thr_pre == 30u && tr.thr_peak == 120u);
+    CHECK(((tr.thr_peak - tr.thr_pre) * 25000u) / 700u > tr.cfg.rise_max_us);
+    for (unsigned b = 0u; b < 13u; b++) {
+        for (size_t i = 0u; i < 256u; i++) {
+            uint32_t idx = b * 256u + (uint32_t)i;
+            uint32_t ramp = (idx < 3125u) ? ((idx * 700u) / 3125u) : 0u;
+            blk[i] = (uint16_t)(1600u + ramp);
+        }
+        CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+        g += 256u; t_us += 2048u;
+    }
+    CHECK(tr.onsets == 0u && tr.slow_rejected >= 1u);
+
+    // Return quiet for 2 blocks (4 ms) so cooldown exits cleanly back to DMIC_IDLE.
+    for (unsigned b = 0u; b < 2u; b++) {
+        for (size_t i = 0u; i < 256u; i++) blk[i] = 1600u;
+        CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+        g += 256u; t_us += 2048u;
+    }
+    CHECK(tr.state == (uint8_t)DMIC_IDLE);
+
+    // 5. Speech / garage-door rumble (modulated 500 Hz wave growing slowly over 25 ms to +500;
+    //    envelope slope 20 codes/ms -> 90/0.020 = 4500 us > 1500 us): REJECTED!
+    CHECK(((tr.thr_peak - tr.thr_pre) * 25000u) / 500u > tr.cfg.rise_max_us);
+    for (unsigned b = 0u; b < 13u; b++) {
+        for (size_t i = 0u; i < 256u; i++) {
+            uint32_t idx = b * 256u + (uint32_t)i;
+            double env = (idx < 3125u) ? ((double)idx * 500.0 / 3125.0) : 0.0;
+            double s = sin(2.0 * 3.141592653589793 * 500.0 * (double)idx / 125000.0);
+            int32_t v = 1600 + (int32_t)(env * s);
+            blk[i] = (uint16_t)v;
+        }
+        CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+        g += 256u; t_us += 2048u;
+    }
+    CHECK(tr.onsets == 0u && tr.slow_rejected >= 2u);
+    for (unsigned b = 0u; b < 2u; b++) {
+        for (size_t i = 0u; i < 256u; i++) blk[i] = 1600u;
+        CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+        g += 256u; t_us += 2048u;
+    }
+
+    // 6. Exact rise-time boundary test for 1.73 default 1500 us:
+    //    1504 us (188 samples @ 8 us) REJECTED; 1496 us (187 samples) ACCEPTED!
+    for (size_t i = 0u; i < 256u; i++) blk[i] = 1600u;
+    blk[20]  = 1600u + tr.thr_pre;  // start RISING at idx 20
+    for (size_t i = 21u; i < 208u; i++) blk[i] = 1600u + tr.thr_pre + 10u; // stay elevated
+    blk[208] = 1600u + tr.thr_peak + 50u; // 188 * 8 = 1504 us > 1500 us -> MUST REJECT!
+    CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+    CHECK(tr.onsets == 0u);
+    g += 256u; t_us += 2048u;
+    for (unsigned b = 0u; b < 2u; b++) {
+        for (size_t i = 0u; i < 256u; i++) blk[i] = 1600u;
+        CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+        g += 256u; t_us += 2048u;
+    }
+
+    for (size_t i = 0u; i < 256u; i++) blk[i] = 1600u;
+    blk[20]  = 1600u + tr.thr_pre;        // start RISING at idx 20 (t_us + 160)
+    for (size_t i = 21u; i < 207u; i++) blk[i] = 1600u + tr.thr_pre + 10u;
+    blk[207] = 1600u + tr.thr_peak + 50u; // 187 * 8 = 1496 us <= 1500 us -> ACCEPTED!
+    CHECK(detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+    CHECK(tr.onsets == 1u && on.rise_us == 1496u && on.t_onset_us == t_us + 20u * 8u);
+    CHECK(on.peak_dev == tr.thr_peak + 50u && on.baseline == 1600u);
+    g += 256u; t_us += 2048u;
+
+    // 6b. 1.73: min_dev=12, snr_mult=3, rise_max_us=20000 calibrates cleanly in steady noise
+    //     (rms=4, p2p=8..24) and triggers on a sharp 16-code transient!
+    {
+        detect_mic_tracker_t tr_lo;
+        detect_mic_cfg_t c_lo = { 12u, 20000u, 3u };
+        CHECK(detect_mic_tracker_init(&tr_lo, &c_lo));
+        uint64_t gl = 0u, tl = 3000000u;
+        for (unsigned b = 0u; b < DETECT_MIC_STREAM_WARMUP_BLOCKS; b++) {
+            for (size_t i = 0u; i < 256u; i++) blk[i] = (i & 1u) ? 2052u : 2044u; // rms=4, p2p=8
+            CHECK(!detect_mic_tracker_feed_batch(&tr_lo, blk, 256u, gl, tl, 125000u, &on));
+            gl += 256u; tl += 2048u;
+        }
+        CHECK(tr_lo.ready && tr_lo.thr_peak == 12u && tr_lo.thr_pre == 6u);
+        uint16_t soft[] = { 2048u, 2064u, 2048u };
+        CHECK(detect_mic_tracker_feed_batch(&tr_lo, soft, 3u, gl, tl, 125000u, &on));
+        CHECK(on.peak_dev == 16u);
+    }
+
+    // 6c. 1.73: detect_shot_refine_mic_ex configurable onset floor [8..500] codes.
+    {
+        static uint16_t ch7_ex[128];
+        for (size_t i = 0u; i < 128u; i++) ch7_ex[i] = 2048u;
+        ch7_ex[20] = 2048u + 14u; // +14 codes: below default 32, above min_thresh=10
+        detect_shot_snap_t sn = {
+            .ch5 = NULL, .ch7 = ch7_ex, .len = 0u, .mic_len = 128u,
+            .rate_hz = 125000u, .decim = 1u, .lapped = false, .hw_err = false, .conv_err = false,
+        };
+        detect_shot_mic_t mex;
+        CHECK(!detect_shot_refine_mic_ex(&sn, 0, 7u, &mex));
+        CHECK(!detect_shot_refine_mic_ex(&sn, 0, 501u, &mex));
+        CHECK(detect_shot_refine_mic_ex(&sn, 0, 32u, &mex) && mex.valid && !mex.onset_valid);
+        CHECK(detect_shot_refine_mic_ex(&sn, 0, 10u, &mex) && mex.valid && mex.onset_valid &&
+              mex.onset_thresh == 10u && mex.peak_dev == 14u);
+        CHECK(detect_shot_refine_mic_ex(&sn, 0, 500u, &mex) && mex.valid && !mex.onset_valid &&
+              mex.onset_thresh == 500u);
+    }
+
+    // 7. Adaptive SNR floor: noisy garage with quiet_rms = 60 -> thr_peak = 8 * 60 = 480 > 350!
+    detect_mic_tracker_t tr_noisy;
+    CHECK(detect_mic_tracker_init(&tr_noisy, &c));
+    g = 0u; t_us = 2000000u;
+    for (unsigned b = 0u; b < DETECT_MIC_STREAM_WARMUP_BLOCKS; b++) {
+        for (size_t i = 0u; i < 256u; i++) blk[i] = (i & 1u) ? (2048u + 60u) : (2048u - 60u);
+        CHECK(!detect_mic_tracker_feed_batch(&tr_noisy, blk, 256u, g, t_us, 125000u, &on));
+        g += 256u; t_us += 2048u;
+    }
+    CHECK(tr_noisy.ready && tr_noisy.quiet_rms_q4 == 960u && tr_noisy.thr_peak == 480u);
+    // 420-code spike (> 350 default floor, but < 480 = 8 * 60 SNR floor!) MUST NOT trigger!
+    for (size_t i = 0u; i < 256u; i++) blk[i] = (i == 50u) ? (2048u + 420u) : 2048u;
+    CHECK(!detect_mic_tracker_feed_batch(&tr_noisy, blk, 256u, g, t_us, 125000u, &on));
+    CHECK(tr_noisy.onsets == 0u);
+    g += 256u; t_us += 2048u;
+    // 600-code sharp driver crack (>= 480) triggers immediately (rise_us == 0)!
+    for (size_t i = 0u; i < 256u; i++) blk[i] = (i == 60u) ? (2048u - 600u) : 2048u;
+    CHECK(detect_mic_tracker_feed_batch(&tr_noisy, blk, 256u, g, t_us, 125000u, &on));
+    CHECK(tr_noisy.onsets == 1u && on.peak_dev == 600u && on.rise_us == 0u &&
+          on.t_onset_us == t_us + 60u * 8u);
+
+    // On an off-centre mic a valid ADC step can exceed 3000 codes without
+    // meeting the configured SNR. 32 * 100 = 3200: 3100 must not fire.
+    c.snr_mult = 32u;
+    CHECK(detect_mic_tracker_init(&tr_noisy, &c));
+    for (unsigned b = 0u; b < DETECT_MIC_STREAM_WARMUP_BLOCKS; ++b) {
+        for (size_t i = 0u; i < 256u; i++) blk[i] = (i & 1u) ? 800u : 1000u;
+        CHECK(!detect_mic_tracker_feed_batch(&tr_noisy, blk, 256u, b * 256u, b * 2048u, 125000u, &on));
+    }
+    CHECK(tr_noisy.ready);
+    uint16_t high_noise[] = {900u, 4000u, 4095u};
+    CHECK(!detect_mic_tracker_feed_batch(&tr_noisy, high_noise, 3u, 2048u, 16384u, 125000u, &on));
+    CHECK(tr_noisy.thr_peak == 3200u);
+
+    // Fractional-RMS upward SNR rounding: 192 samples at 2048 + 64 at 2208 =>
+    // mean=2088, var=4800, rms_q4=1109 (69.3125); snr_mult=7 => 7*1109/16 =
+    // 485.1875 -> upward ceiling thr_peak = 486 (485 must NOT fire; 486 MUST).
+    detect_mic_cfg_default(&c);
+    c.snr_mult = 7u;
+    CHECK(detect_mic_tracker_init(&tr_noisy, &c));
+    for (unsigned b = 0u; b < DETECT_MIC_STREAM_WARMUP_BLOCKS; ++b) {
+        for (size_t i = 0u; i < 256u; i++) blk[i] = (i < 192u) ? 2048u : 2208u;
+        CHECK(!detect_mic_tracker_feed_batch(&tr_noisy, blk, 256u, b * 256u, b * 2048u, 125000u, &on));
+    }
+    CHECK(tr_noisy.ready && tr_noisy.quiet_rms_q4 == 1109u && tr_noisy.thr_peak == 486u);
+    uint16_t below_ceil[] = { 2088u, (uint16_t)(2088u + 485u), 2088u };
+    CHECK(!detect_mic_tracker_feed_batch(&tr_noisy, below_ceil, 3u, 2048u, 16384u, 125000u, &on));
+    uint16_t at_ceil[] = { 2088u, (uint16_t)(2088u + 486u), 2088u };
+    CHECK(detect_mic_tracker_feed_batch(&tr_noisy, at_ceil, 3u, 2051u, 16408u, 125000u, &on));
+
+    // Neither a lost batch nor a poisoned interval witnesses a sharp rise.
+    // A slowly rising signal can already be on a high plateau when DMA resumes.
+    for (unsigned gap = 0u; gap < 2u; ++gap) {
+        for (size_t i = 0u; i < 256u; i++) blk[i] = 1600u;
+        g += 256u; t_us += 2048u;
+        CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+        g += 256u; t_us += 2048u;
+        if (gap == 0u) {
+            g += 400u; t_us += 3200u;
+        } else {
+            for (size_t i = 0u; i < 256u; i++) blk[i] = 0x8000u;
+            CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+            g += 256u; t_us += 2048u;
+        }
+        for (size_t i = 0u; i < 256u; i++) blk[i] = 2500u;
+        CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+        g += 256u; t_us += 2048u;
+        for (size_t i = 0u; i < 256u; i++) blk[i] = 1600u;
+        CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+        g += 256u; t_us += 2048u;
+        blk[40] = 2500u;
+        CHECK(detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -2900,6 +3171,7 @@ int main(int argc, char **argv) {
         TEST(v168_clip_frac_q8_and_zero_bounds),
         TEST(v168_mic_onset_scoring_and_bit15_safety),
         TEST(v170_adc_check_drift_policy),
+        TEST(v172_b_streaming_mic_tracker_and_rejection),
 #undef TEST
     };
     if (argc == 2) {

@@ -224,9 +224,8 @@ static void link_out_chars(const char *buf, int len) {
 // Arm transitions start in IDLE: run_cli's entry-time USB mute cannot protect
 // their success reply. UART has a bounded line; a full USB FIFO must not hold
 // up the first acquisition poll. One whole, short USB line or no line at all.
-void pi_link_arm_ack(const char *ticket_text, bool live) {
+static void acquisition_ack(const char *ticket_text, const char *usb) {
     if (s_cli_running) link_out_chars(ticket_text, (int)strlen(ticket_text));
-    const char *usb = live ? "shot SETTLING (LIVE).\r\n" : "shot ARMED (dry only).\r\n";
     const uint32_t n = (uint32_t)strlen(usb);
     // Core 0 only. Exclude the SDK USB worker IRQ for the FIFO operation;
     // do not run tud_task, enter blocking stdio, or wait for the host to drain.
@@ -236,6 +235,14 @@ void pi_link_arm_ack(const char *ticket_text, bool live) {
         (void)tud_cdc_write_flush(); // submit only; no completion wait
     }
     restore_interrupts(irq);
+}
+
+void pi_link_arm_ack(const char *ticket_text, bool live) {
+    acquisition_ack(ticket_text, live ? "shot SETTLING (LIVE).\r\n" : "shot ARMED (dry only).\r\n");
+}
+
+void pi_link_probe_ack(void) {
+    acquisition_ack("shot probe accepted; poll shot-last for the result.\n", "shot probe accepted.\r\n");
 }
 
 static void link_out_flush(void) {

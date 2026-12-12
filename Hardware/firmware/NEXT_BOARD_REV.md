@@ -48,6 +48,7 @@ Cross-references to `Q<n>` are open questions in `PROGRESS.md` §3. `A<n>` are f
 | **CR-30** | Fixed `30 %` beam modulation with `0.5–3.0 A` programmable constant-current LED drive (deletes `R73/R74` ballast) | 🟡 Med — requested 2026-12-08 (owner) | `Vin ≤ 4.5 V` CC buck, `4.2 V` buck + strobe-style `Q_reg`/`C_hold` sink, or direct `+5 V` strobe-style sink; retune `U9` clamp | Beam stays on fixed `~3 A` `R73/R74` ballast (`~1.45 W` heat next to `D11` at `30 %`, `3 A` `+5 V` rail steps, supply/Vf current drift, no programmable indoor/outdoor current) |
 | **CR-31** | Optional gated boxcar (`SW_GATE` + `C_hold`) synchronous demodulator + Rev 2 detect-chain architecture notes | 🟢 Low (optional — shines if duty drops to `10–15 %` × `5 A` outdoors) — logged 2026-12-08 (owner) | 1 analog switch + `R_int`/`C_hold` + buffer + 1 PIO GPIO | Existing 50/50 `U13` chopper integrates noise during LED-off dead time (`+2.2 dB` left on table at `30 %`; `+5.2–7.0 dB` if running narrow `10–15 %` high-peak pulses) |
 | **CR-32** | DC servo ambient-IR sense tap, outdoor sunlight sink headroom, and `850 nm` bandpass filter (pairs with `CR-30`) | 🟡 Med — requested 2026-12-09 (owner) | 1 ADC tap (`CR-29`) + `850 nm` filter + lower `R78` or transistor sink | No direct `D12` ambient-IR sensor to scale `CR-30` LED current; stock `R78 = 100 kΩ` servo rails at `25 µA` (`U11A` blinds in bright sunlight) |
+| **CR-33** | Switched continuous 850 nm IR ready-ball flood LED (ON only in `WAITING_FOR_BALL`, forced OFF when armed/firing) | 🟡 Med — requested 2026-12-11 (owner) | 1 IR LED + logic-level MOSFET + ballast or CC driver on 1 spare GPIO | Dark-garage `P6` Ready-for-Hit and live WebUI aiming preview have to rely on pulsed `shot probe` flashes (no smooth 15–30 fps dark live preview) or an external clip-on IR lamp |
 
 *CR-10 was never assigned.*
 
@@ -2715,3 +2716,74 @@ boxcar for direct sunlight).
 4. **Closed-loop `CR-30` scaling:** Verify firmware selects low current (`~1.0–1.5 A`) indoors with
    zero close-ball `ADC5` clipping, ramps smoothly toward `3.0 A` under bright ambient IR, and
    never alters `I_LED` mid-arm.
+
+---
+
+## CR-33 — 🟡 Switched 850 nm IR ready-ball flood LED (for dark-garage P6 & live preview)
+
+*Requested 2026-12-11 (owner).*
+
+### Why
+
+Both Mira220 cameras carry `850 nm` narrowband bandpass filters to reject visible room and
+daylight flicker. In a dark garage (overhead LEDs/fluorescents emit almost zero `850 nm`), the
+hitting mat is completely dark to both cameras unless the high-current strobe fires.
+
+The `1.72` candidate provides a `shot probe` command and an idle `ch7` tap counter for future
+`P6` Ready-for-Hit integration. Its default probe is `10 µs` (`<= 15 µs`, `>= 1.5 s`
+interval); dark-garage ball recognition has not been demonstrated by the firmware tests. Pulsed
+`<= 0.67 Hz` probes cannot provide a smooth `15–30 fps` dark live WebUI aiming preview, and
+relying on an external clip-on IR lamp leaves continuous `850 nm` stray light shining during
+optical detection (raising `D12` ambient shot noise and risking `U11A` servo headroom loss).
+
+A small board-controlled continuous `850 nm` flood LED that is **ON only in `WAITING_FOR_BALL`
+(`SHOT_IDLE`) and guaranteed OFF before arming or firing** gives smooth dark-garage `P6`
+detection and `15–30 fps` WebUI aiming preview with zero optical interference on armed shots.
+
+### The change
+
+Add a dedicated low-power continuous `850 nm` IR ready-ball flood channel:
+- **Emitter:** One `850 nm` wide-angle diffused IR LED (target `90–120°` **full** viewing angle).
+  Candidate drive range: `100–300 mA` DC, subject to emitter, thermal and photobiological
+  safety qualification in the final enclosure. Do not equate LED forward power with
+  total board dissipation or assume invisible IR is eye-safe.
+- **Power & current regulation:** Fed from the switched **`+5 V`** rail (so standby/rail-down
+  guarantees `0 mA`) through a **current-limiting resistor or linear CC regulator** and a
+  **logic-level N-MOSFET** low-side switch (use `R_ds(on)` guaranteed at the GPIO drive voltage).
+  At `5 V`, `300 mA` the channel takes `1.5 W`; at `Vf = 1.5 V` the ballast/linear stage
+  alone dissipates about `1.05 W`. Size and derate it for worst-case supply, `Vf` and ambient.
+- **Control pin & fail-safe polarity:** Driven from **1 spare RP2354B GPIO** (e.g., from the
+  unconnected pool in `CR-29`: GPIOs `13, 16, 17, 20–23, 26, 29, 30, 34, 35, 38`) with a
+  **`10–100 kΩ` hardware pull-down** directly on the MOSFET gate so MCU reset, BOOTSEL, or
+  high-Z pad state unconditionally forces the LED **OFF**. Keep it **SIO on/off** (never PWM on
+  a slice colliding with `GATE_PWM`, `MOD_PWM`, `THRESHOLD_PWM`, `SYSTEM_READY`, or `IRQ_OUT`;
+  see `board.h` PWM slice collision map).
+- **Mechanical baffling:** Place and optically baffle the flood emitter from **`D12`
+  (`VBPW34FAS`)** so direct PCB/bezel crosstalk cannot hit the TIA even if toggled during bench
+  diagnostics.
+
+### Firmware impact
+
+- **SIO on/off driver (`safe_state.c` / `beam.c` or dedicated helper):** Default **OFF** at boot,
+  in `safe_state()`, and on every rail-down or fault transition.
+- **Mandatory optical interlock:** Force flood **OFF** unconditionally before entering
+  `SHOT_SETTLING` or `SHOT_ARMED`, and before starting a probe, camera handshake, or strobe
+  from idle. Keep it off through firing and whenever `fault_current() != FAULT_NONE` or
+  `!power_rails_ready()`.
+- **CLI & Pi-link command (`flood on|off`):** Admitted over USB and Protocol 5 `LINK_CLI`;
+  **`on` strictly refused** unless ready-ball illumination is requested, `shot_state() == SHOT_IDLE`,
+  `fault_current() == FAULT_NONE`, and `power_rails_ready()`. Always allow `off`.
+
+### Verify
+
+1. **Boot / reset / fault fail-safe OFF:** Confirm with a DMM/scope across the gate pull-down and
+   current-sense resistor that the flood LED draws **`0 mA`** through power-on, MCU `reset`,
+   BOOTSEL, `STANDBY`, and any latched fault (`FAULT_CAM_TIMEOUT`, `FAULT_SUPPLY_LOST`).
+2. **Dark-garage brightness & thermal soak:** In a completely dark garage with `flood on`, verify
+   both Mira220 cameras image a golf ball on the hitting mat at **`>= 40–80 DN`** at `25 ms`
+   exposure (smooth `15–30 fps` WebUI preview & reliable `P6` ball lock), and confirm `< 15 °C`
+   temperature rise on the flood LED / CC driver over a 20–30 min FLIR soak.
+3. **Arming optical interlock & zero `ch5` baseline shift:** With `flood on` in `SHOT_IDLE`, issue
+   `shot arm` / `shot arm live`; verify firmware forces the flood MOSFET gate to `0 V` before
+   `SHOT_SETTLING`, refuses `flood on` while armed, and leaves the settled `ch5` baseline within
+   **`<= 2` ADC codes** of a flood-never-enabled control run.

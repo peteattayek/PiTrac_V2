@@ -463,6 +463,17 @@ bool    adc_armed_read_ch5_since(adc_armed_cursor_t *cur, uint16_t *dst,
     }
     return true;
 }
+bool    adc_armed_read_ch5_ch7_since(adc_armed_cursor_t *cur, uint16_t *ch5_dst,
+                                     uint16_t *ch7_dst, size_t max_samples,
+                                     adc_armed_ch5_batch_t *batch) {
+    bool ok = adc_armed_read_ch5_since(cur, ch5_dst, max_samples, batch);
+    if (ok && ch7_dst && batch) {
+        for (size_t i = 0u; i < batch->count; i++) ch7_dst[i] = 2048u;
+    }
+    return ok;
+}
+bool    adc_ring_view(unsigned chan, adc_ring_view_t *v) { (void)chan; (void)v; return false; }
+bool    adc_ring_view_valid(const adc_ring_view_t *v, size_t oldest_k) { (void)v; (void)oldest_k; return false; }
 bool    adc_ring_running(void) { return g_adc_ring_running; }
 size_t  adc_ring_written(void) { return 0u; }
 bool    adc_ring_snapshot(adc_ring_snap_t *s) { (void)s; return false; }
@@ -1771,7 +1782,8 @@ static bool option_b_schmitt_dry_arm_drift_blocked_and_no_pio2(void) {
     CHECK(!shot_arm(true) && shot_state() == SHOT_IDLE);
     CHECK(g_hpf_mode == HPF_TRACK && g_adc_mode == ADC_MODE_IDLE);
 
-    // 2. Blocked beam (> 28 ms = 3500 samples @ 125 ksps) discards and STAYS ARMED!
+    // 2. Blocked beam (> DETECT_ADC_BLOCKED_MAX_US = 80 ms = 10,000 samples @ 125 ksps)
+    //    discards and STAYS ARMED!
     boot();
     set_pi(true, true);
     g_beam_on = true;
@@ -1780,14 +1792,14 @@ static bool option_b_schmitt_dry_arm_drift_blocked_and_no_pio2(void) {
     CHECK(shot_arm(true) && shot_state() == SHOT_ARMED);
     CHECK(!g_detect_shot_mode && !g_detect_armed);
 
-    // First sync quiet (16 samples @ 100), then hold blocked (2000) for 3600 samples (28.8 ms):
+    // First sync quiet (16 samples @ 100), then hold blocked (2000) for 10,500 samples (84.0 ms > 80 ms):
     g_custom_ch5_stream = true;
     g_custom_ch5_val = 100u; g_custom_ch5_rem = 16u;
     shot_step();
     CHECK(shot_state() == SHOT_ARMED);
-    g_custom_ch5_val = 2000u; g_custom_ch5_rem = 3600u;
-    for (int i = 0; i < 6 && g_custom_ch5_rem > 0u; i++) shot_step();
-    CHECK(shot_state() == SHOT_ARMED && gpio_get_out_level(PIN_SYSTEM_READY));
+    g_custom_ch5_val = 2000u; g_custom_ch5_rem = 10500u;
+    for (int i = 0; i < 16 && g_custom_ch5_rem > 0u; i++) shot_step();
+    CHECK(g_custom_ch5_rem == 0u && shot_state() == SHOT_ARMED && gpio_get_out_level(PIN_SYSTEM_READY));
     // Clear blocked object with quiet (16 samples @ 100 -> 128 us >= 50 us): still ARMED!
     g_custom_ch5_val = 100u; g_custom_ch5_rem = 16u;
     shot_step();

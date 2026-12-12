@@ -29,9 +29,15 @@
 #define STROBE_PROFILE_MAX_SPAN_US   150000u  // D3 dry/planned span (150 ms)
 #define STROBE_D8_PULSE0_US          10u      // D8 default sharp initial width (>= 10 us)
 #define STROBE_NONUNIFORM_GAPS_COUNT 9u       // aperiodic non-overlapping gap table length (10 slots)
+#define STROBE_NONUNIFORM_GAPS_MIN   4u       // min runtime-overridable aperiodic gap count
+#define STROBE_NONUNIFORM_GAP_MIN_UM 30000u   // 30 mm min runtime aperiodic gap
+#define STROBE_NONUNIFORM_GAP_MAX_UM 200000u  // 200 mm max runtime aperiodic gap
 #define STROBE_EXIT_CENTER_MM        36.3f    // workbench trailing edge past sheet center
 #define STROBE_LUT_NO_BIN            0xFFu    // sentinel when no LUT bin applies (non-LUT / fallback)
 #define STROBE_LUT_F_CUSTOM_INVALID  0x80u    // custom profile empty/invalid (distinct from STROBE_LUT_F_MISSING)
+#define STROBE_LUT_PUTTER_V_MIN_MPS  1.0f     // 1.72-C: low-speed putter LUT routing floor (m/s)
+#define STROBE_LUT_PUTTER_V_MAX_MPS  4.0f     // 1.72-C: low-speed putter LUT routing ceiling (exclusive; bins 1..3)
+#define STROBE_PUTTER_WIDTH_US       35u      // 1.72-C: blur-free bright putter pulse width (<= 0.14 mm @ 4 m/s, 1.89 mC)
 
 // A variable-width pulse train: `count` active pulses, each with its own width
 // and low gap to the next pulse. gap_us[count - 1] is 0 (no gap after last).
@@ -50,6 +56,7 @@ typedef struct {
 
 float    strobe_profile_charge_mc(const strobe_profile_t *p);
 uint32_t strobe_profile_duration_us(const strobe_profile_t *p);
+void     strobe_profile_finalize(strobe_profile_t *p);
 
 // Validate every pulse width [STROBE_MIN_WIDTH_US, max_width_us] (never 0),
 // every gap >= STROBE_MIN_GAP_US, total clamp-limited charge <= 6.0 mC, and
@@ -71,6 +78,9 @@ bool strobe_profile_from_burst(const strobe_burst_t *b, strobe_profile_t *out);
 //   positions:  0, 54, 114, 210, 268, 350, 414, 504, 560, 636 mm
 uint32_t strobe_nonuniform_gap_um(size_t gap_idx);
 uint32_t strobe_nonuniform_slot_pos_um(size_t slot_idx);
+size_t   strobe_nonuniform_gap_count(void);
+bool     strobe_nonuniform_gaps_set(const uint32_t *gaps_um, size_t count);
+void     strobe_nonuniform_gaps_reset(void);
 
 // Build a profile from fixed-spacing slot widths (0 = skipped slot; skipped
 // slots keep their absolute time positions). Rising edges are rounded to the
@@ -214,12 +224,15 @@ typedef struct {
     bool                   require_slot0;    // LUT mode: false in dry single-stage WP3 rehearsal (uses raw
                                              // CONTROLLER.json slot widths & skipped slot 0 directly);
                                              // true for WP5 two-stage live fast-start (D5/D8 fixed 10 us pulse 0)
-    uint32_t               spacing_um;       // SHORT / MIXED (0 or STROBE_FREEZE_SPACING_UM=54000 => aperiodic; other => uniform)
+    bool                   force_uniform;    // 1.73: true forces uniform spacing_um even at 54000 um
+    uint32_t               spacing_um;       // SHORT / MIXED (0 => aperiodic; STROBE_FREEZE_SPACING_UM => aperiodic unless force_uniform)
     uint32_t               count;            // SHORT total pulse count (default 10)
-    uint32_t               short_width_us;   // SHORT (0 = floor(1000/v)) / MIXED (default 10) / UPSTREAM
-    uint32_t               long_width_us;    // MIXED trailing pulse width (default 35)
+    uint32_t               short_width_us;   // SHORT (0 = floor(1000/v)) / MIXED (default 10) / UPSTREAM / LUT driver fb
+    uint32_t               long_width_us;    // MIXED trailing pulse width (default 35) / LUT putter width
     uint32_t               n_short;          // MIXED number of leading sharp pulses (default 2)
     uint32_t               n_long;           // MIXED number of trailing bright pulses (default 3)
+    float                  putter_vmin_mps;  // 1.73: LUT putter routing floor (0 => default 1.0 m/s)
+    float                  putter_vmax_mps;  // 1.73: LUT putter routing ceiling exclusive (0 => default 4.0 m/s)
     strobe_upstream_kind_t upstream_kind;    // UPSTREAM driver vs putter
     strobe_profile_t       custom;           // CUSTOM explicit profile
 } strobe_pattern_cfg_t;

@@ -79,6 +79,7 @@ void pi_link_arm_ack(const char *msg, bool live) {
     snprintf(g_out, sizeof g_out, "%s", msg);
     g_out_n = strlen(g_out);
 }
+void pi_link_probe_ack(void) { pi_link_arm_ack("shot probe accepted.\n", true); }
 static int cli_cap_printf(const char *fmt, ...) {
     if (shot_state() != SHOT_IDLE) blocking_after_arm++;
     va_list ap;
@@ -436,6 +437,17 @@ bool adc_armed_read_ch5_since(adc_armed_cursor_t *cur, uint16_t *dst,
     }
     return true;
 }
+bool adc_armed_read_ch5_ch7_since(adc_armed_cursor_t *cur, uint16_t *ch5_dst,
+                                  uint16_t *ch7_dst, size_t max_samples,
+                                  adc_armed_ch5_batch_t *batch) {
+    bool ok = adc_armed_read_ch5_since(cur, ch5_dst, max_samples, batch);
+    if (ok && ch7_dst && batch) {
+        for (size_t i = 0u; i < batch->count; i++) ch7_dst[i] = 2048u;
+    }
+    return ok;
+}
+bool adc_ring_view(unsigned chan, adc_ring_view_t *v) { (void)chan; (void)v; return false; }
+bool adc_ring_view_valid(const adc_ring_view_t *v, size_t oldest_k) { (void)v; (void)oldest_k; return false; }
 
 bool detect_armed(void) { return g_det_armed; }
 bool detect_arm_shot(bool on, struct detect_shot_fsm *fsm) {
@@ -561,10 +573,10 @@ void cfg_apply_shot(void) {
 static void run_cli(const char *line) {
     char buf[256];
     snprintf(buf, sizeof buf, "%s", line);
-    char *argv[16];
+    char *argv[40];
     int argc = 0;
     char *p = buf;
-    while (*p && argc < 16) {
+    while (*p && argc < 40) {
         while (*p && isspace((unsigned char)*p)) p++;
         if (!*p) break;
         argv[argc++] = p;
@@ -1499,6 +1511,463 @@ static bool v170_cli_shot_cfg_tmo_range_error(void) {
     return true;
 }
 
+// 1.72-B/C/D CLI tests: `shot mic` (status, off/log/backup/preset/thresh, armed
+// refusal, strict bounds), `shot cfg mic backup`, `strobe prof lut 1.5/3.55`,
+// `shot probe` bounds & dry refusal, and `allowed_while_live` admitting `shot probe`
+// & `shot mic` while keeping `shot cfg <mut>` and dry `shot arm` refused!
+static bool v172_cli_mic_backup_probe_and_live_allowlist(void) {
+    boot_all();
+
+    // 1. `shot mic` read-only status & presets (1.73 updated defaults).
+    run_cli("shot mic");
+    CHECK(strstr(g_out, "mic mode   : log") != NULL);
+    CHECK(strstr(g_out, "mic thresh : min_dev=120 codes  snr=8x  rise_max=1500 us") != NULL);
+    CHECK(strstr(g_out, "mic tap    : seq=0") != NULL);
+
+    run_cli("shot mic preset driver");
+    CHECK(shot_cfg()->mic_mode == SHOT_MIC_BACKUP && shot_cfg()->mic_diag);
+    CHECK(shot_cfg()->mic_grace_us == 4500u && shot_cfg()->mic_backup_pat == SHOT_MIC_PAT_DRIVER);
+    run_cli("shot cfg");
+    CHECK(strstr(g_out, "mic=backup(4500us,driver)") != NULL);
+
+    run_cli("shot mic preset iron");
+    CHECK(shot_cfg()->mic_mode == SHOT_MIC_BACKUP && shot_cfg()->mic_grace_us == 6500u &&
+          shot_cfg()->mic_backup_pat == SHOT_MIC_PAT_IRON);
+    run_cli("shot mic preset wedge");
+    CHECK(shot_cfg()->mic_mode == SHOT_MIC_BACKUP && shot_cfg()->mic_grace_us == 8500u &&
+          shot_cfg()->mic_backup_pat == SHOT_MIC_PAT_WEDGE);
+    run_cli("shot mic preset putter");
+    CHECK(shot_cfg()->mic_mode == SHOT_MIC_LOG && shot_cfg()->mic_diag);
+
+    run_cli("shot mic backup 2500 mixed");
+    CHECK(shot_cfg()->mic_mode == SHOT_MIC_BACKUP && shot_cfg()->mic_grace_us == 2500u &&
+          shot_cfg()->mic_backup_pat == SHOT_MIC_PAT_MIXED);
+    run_cli("shot cfg mic backup 4200 short");
+    CHECK(shot_cfg()->mic_mode == SHOT_MIC_BACKUP && shot_cfg()->mic_grace_us == 4200u &&
+          shot_cfg()->mic_backup_pat == SHOT_MIC_PAT_SHORT);
+
+    // Threshold tuning knobs & strict 1.73 range checks (min_dev 12..2000, snr 3..32, rise 100..20000).
+    run_cli("shot mic thresh 12 3 20000");
+    CHECK(shot_cfg()->mic_min_dev == 12u && shot_cfg()->mic_snr_mult == 3u &&
+          shot_cfg()->mic_rise_max_us == 20000u);
+    run_cli("shot mic thresh 400 10 600");
+    CHECK(shot_cfg()->mic_min_dev == 400u && shot_cfg()->mic_snr_mult == 10u &&
+          shot_cfg()->mic_rise_max_us == 600u);
+    run_cli("shot mic thresh 11");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_cfg()->mic_min_dev == 400u);
+    run_cli("shot mic thresh 400 2");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_cfg()->mic_snr_mult == 10u);
+    run_cli("shot mic thresh 400 33");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_cfg()->mic_snr_mult == 10u);
+    run_cli("shot mic thresh 400 10 99");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_cfg()->mic_rise_max_us == 600u);
+    run_cli("shot mic thresh 400 10 20001");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_cfg()->mic_rise_max_us == 600u);
+    run_cli("shot mic backup 199 driver");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_cfg()->mic_grace_us == 4200u);
+    run_cli("shot mic backup 25001 driver");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_cfg()->mic_grace_us == 4200u);
+    run_cli("shot mic backup 1800 bogus");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_cfg()->mic_backup_pat == SHOT_MIC_PAT_SHORT);
+    run_cli("shot mic preset bogus");
+    CHECK(strstr(g_out, "ERR:") != NULL);
+
+    // Armed refusal for `shot mic <mut>`, read-only `shot mic` still allowed!
+    run_cli("beam duty 10");
+    run_cli("beam on");
+    CHECK(shot_arm(true));
+    run_cli("shot mic off");
+    CHECK(strstr(g_out, "REFUSED") != NULL && shot_cfg()->mic_mode == SHOT_MIC_BACKUP);
+    run_cli("shot mic");
+    CHECK(strstr(g_out, "mic armed  :") != NULL);
+    CHECK(shot_arm(false));
+
+    // 2. 1.72-C: `strobe prof lut 1.5 rh` and `3.55 rh` preview 6-pulse 35 us putter!
+    run_cli("strobe prof lut 1.5 rh");
+    CHECK(strstr(g_out, "pulses=6") != NULL && strstr(g_out, "upstream putter") != NULL);
+    run_cli("strobe prof lut 3.55 rh");
+    CHECK(strstr(g_out, "pulses=6") != NULL && strstr(g_out, "upstream putter") != NULL);
+    run_cli("strobe prof lut 0.9 rh");
+    CHECK(strstr(g_out, "usage:") != NULL);
+
+    // 3. 1.72-D: `shot probe` width bounds & dry refusal + `allowed_while_live()` checks.
+    run_cli("shot probe 4");
+    CHECK(strstr(g_out, "usage:") != NULL);
+    run_cli("shot probe 16");
+    CHECK(strstr(g_out, "usage:") != NULL);
+    run_cli("shot probe 10"); // dry mode -> refused cleanly!
+    CHECK(strstr(g_out, "REFUSED:") != NULL && strstr(g_out, "strobe live") != NULL);
+
+    char *a_probe0[] = { "shot", "probe" };
+    char *a_probe1[] = { "shot", "probe", "10" };
+    char *a_probe2[] = { "shot", "probe", "10", "extra" };
+    char *a_mic_ro[] = { "shot", "mic" };
+    char *a_mic_pr[] = { "shot", "mic", "preset", "driver" };
+    char *a_cfg_wr[] = { "shot", "cfg", "hand", "lh" };
+    CHECK(allowed_while_live(2, a_probe0));
+    CHECK(allowed_while_live(3, a_probe1));
+    CHECK(!allowed_while_live(4, a_probe2));
+    CHECK(allowed_while_live(2, a_mic_ro));
+    CHECK(allowed_while_live(4, a_mic_pr));
+    CHECK(!allowed_while_live(4, a_cfg_wr));
+    return true;
+}
+
+// 1.73: Comprehensive CLI test for ALL 36 `shot param` / `shot pat` parameters:
+//   - valid bounds accepted; out-of-range / NaN / Inf / -Inf / malformed rejected without mutation
+//   - paired guards (putter_vmin < putter_vmax, settle_min + consec*100 < settle_max, mix_n_short+long <= 16)
+//   - `shot pat custom` (1..16 pulses, `add`, `clear`, strobe_validate_live_profile limits)
+//   - `SHOT_MIC_PAT_CUSTOM` refused when empty, accepted when populated, prevents `custom clear`
+//   - `shot pat gaps` (4..9 gaps, 30..200 mm, `default`)
+//   - armed refusal (`shot_state() != SHOT_IDLE`), `cfg default -> cfg save` preservation, `default` reset,
+//     and `allowed_while_live()` admitting `shot pat` and `shot param`
+static bool v173_cli_params_patterns_custom_and_guards(void) {
+    boot_all();
+
+    // 1. `shot param` & `shot param list` print all 36 key=val entries.
+    run_cli("shot param");
+    CHECK(strstr(g_out, "x_exit_mm=36.30") != NULL);
+    CHECK(strstr(g_out, "blocked_max_us=80000") != NULL);
+    CHECK(strstr(g_out, "tap_min_dev=80") != NULL);
+    CHECK(strstr(g_out, "putter_vmax=4.00") != NULL);
+    CHECK(shot_param_count() == 36u);
+
+    // 2. Sweep EVERY descriptor in the table: valid min/max accepted (respecting paired guards),
+    //    out-of-range, NaN, Inf, -Inf, negative, and malformed strings rejected WITHOUT mutation!
+    for (size_t i = 0u; i < shot_param_count(); i++) {
+        const shot_param_desc_t *d = shot_param_desc(i);
+        CHECK(d != NULL);
+        // Reset before each param so paired guards start from wide defaults.
+        run_cli("shot param default");
+        char cmd[128];
+
+        // Bad tokens must NEVER mutate state:
+        const shot_proto_t snap_before = *shot_proto();
+        const char *bad_vals[] = { "nan", "NaN", "inf", "-inf", "12abc", "-1", "bogus" };
+        for (size_t bi = 0u; bi < sizeof(bad_vals) / sizeof(bad_vals[0]); bi++) {
+            snprintf(cmd, sizeof cmd, "shot param %s %s", d->name, bad_vals[bi]);
+            run_cli(cmd);
+            CHECK(strstr(g_out, "ERR:") != NULL);
+            CHECK(memcmp(&snap_before, shot_proto(), sizeof snap_before) == 0);
+        }
+
+        if (d->type == SHOT_PT_UPSTREAM) {
+            snprintf(cmd, sizeof cmd, "shot param %s putter", d->name);
+            run_cli(cmd);
+            CHECK(strstr(g_out, "updated") != NULL && shot_proto()->upstream_kind == STROBE_UPSTREAM_PUTTER);
+            snprintf(cmd, sizeof cmd, "shot param %s driver", d->name);
+            run_cli(cmd);
+            CHECK(strstr(g_out, "updated") != NULL && shot_proto()->upstream_kind == STROBE_UPSTREAM_DRIVER);
+            snprintf(cmd, sizeof cmd, "shot param %s 0", d->name);
+            run_cli(cmd);
+            CHECK(strstr(g_out, "ERR:") != NULL);
+        } else if (d->type == SHOT_PT_F32 || d->type == SHOT_PT_F32_ZERO_OR) {
+            // Below min & above max rejected without mutation:
+            if (d->type == SHOT_PT_F32_ZERO_OR) {
+                snprintf(cmd, sizeof cmd, "shot param %s 10.0", d->name); // inside (0, 25) -> invalid!
+                run_cli(cmd);
+                CHECK(strstr(g_out, "ERR:") != NULL && memcmp(&snap_before, shot_proto(), sizeof snap_before) == 0);
+                snprintf(cmd, sizeof cmd, "shot param %s 0", d->name);
+                run_cli(cmd);
+                CHECK(strstr(g_out, "updated") != NULL);
+            } else if (d->lo > 0.0f) {
+                snprintf(cmd, sizeof cmd, "shot param %s %.2f", d->name, (double)(d->lo - 0.1f));
+                run_cli(cmd);
+                CHECK(strstr(g_out, "ERR:") != NULL && memcmp(&snap_before, shot_proto(), sizeof snap_before) == 0);
+            }
+            const shot_proto_t snap_hi = *shot_proto();
+            snprintf(cmd, sizeof cmd, "shot param %s %.2f", d->name, (double)(d->hi + 0.1f));
+            run_cli(cmd);
+            CHECK(strstr(g_out, "ERR:") != NULL && memcmp(&snap_hi, shot_proto(), sizeof snap_hi) == 0);
+
+            // Valid lo and hi accepted!
+            snprintf(cmd, sizeof cmd, "shot param %s %.2f", d->name, (double)d->lo);
+            run_cli(cmd);
+            CHECK(strstr(g_out, "updated") != NULL);
+            snprintf(cmd, sizeof cmd, "shot param %s %.2f", d->name, (double)d->hi);
+            run_cli(cmd);
+            CHECK(strstr(g_out, "updated") != NULL);
+        } else {
+            // Integer types: float literal rejected!
+            snprintf(cmd, sizeof cmd, "shot param %s 10.5", d->name);
+            run_cli(cmd);
+            CHECK(strstr(g_out, "ERR:") != NULL && memcmp(&snap_before, shot_proto(), sizeof snap_before) == 0);
+
+            if (d->type == SHOT_PT_U16_ZERO_OR) {
+                snprintf(cmd, sizeof cmd, "shot param %s 4", d->name); // 1..4 rejected!
+                run_cli(cmd);
+                CHECK(strstr(g_out, "ERR:") != NULL && memcmp(&snap_before, shot_proto(), sizeof snap_before) == 0);
+                snprintf(cmd, sizeof cmd, "shot param %s 0", d->name);
+                run_cli(cmd);
+                CHECK(strstr(g_out, "updated") != NULL);
+            } else if ((uint32_t)d->lo > 0u) {
+                snprintf(cmd, sizeof cmd, "shot param %s %lu", d->name, (unsigned long)((uint32_t)d->lo - 1u));
+                run_cli(cmd);
+                CHECK(strstr(g_out, "ERR:") != NULL && memcmp(&snap_before, shot_proto(), sizeof snap_before) == 0);
+            }
+            const shot_proto_t snap_hi = *shot_proto();
+            snprintf(cmd, sizeof cmd, "shot param %s %lu", d->name, (unsigned long)((uint32_t)d->hi + 1u));
+            run_cli(cmd);
+            CHECK(strstr(g_out, "ERR:") != NULL && memcmp(&snap_hi, shot_proto(), sizeof snap_hi) == 0);
+
+            snprintf(cmd, sizeof cmd, "shot param %s %lu", d->name, (unsigned long)(uint32_t)d->lo);
+            run_cli(cmd);
+            CHECK(strstr(g_out, "updated") != NULL);
+            snprintf(cmd, sizeof cmd, "shot param %s %lu", d->name, (unsigned long)(uint32_t)d->hi);
+            run_cli(cmd);
+            CHECK(strstr(g_out, "updated") != NULL);
+        }
+    }
+    run_cli("shot param default");
+
+    // 3. Paired-guard invariants: reject invalid pairs WITHOUT mutating state!
+    // (a) putter_vmin < putter_vmax
+    run_cli("shot param putter_vmin 2.5");
+    CHECK(fabsf(shot_proto()->putter_vmin - 2.5f) < 1e-4f);
+    run_cli("shot param putter_vmax 2.5");
+    CHECK(strstr(g_out, "ERR:") != NULL && fabsf(shot_proto()->putter_vmax - 4.0f) < 1e-4f);
+    run_cli("shot param putter_vmax 2.0");
+    CHECK(strstr(g_out, "ERR:") != NULL && fabsf(shot_proto()->putter_vmax - 4.0f) < 1e-4f);
+    run_cli("shot param putter_vmin 1.0");
+    run_cli("shot param putter_vmax 2.0");
+    CHECK(fabsf(shot_proto()->putter_vmax - 2.0f) < 1e-4f);
+    run_cli("shot param putter_vmin 2.0");
+    CHECK(strstr(g_out, "ERR:") != NULL && fabsf(shot_proto()->putter_vmin - 1.0f) < 1e-4f);
+    run_cli("shot param putter_vmin 2.5");
+    CHECK(strstr(g_out, "ERR:") != NULL && fabsf(shot_proto()->putter_vmin - 1.0f) < 1e-4f);
+
+    // (b) settle_min_ms + settle_consec * 100 < settle_max_ms (strictly implies settle_min <= settle_max)
+    run_cli("shot param default");
+    run_cli("shot param settle_max_ms 1000");
+    CHECK(shot_proto()->settle_max_ms == 1000u);
+    run_cli("shot param settle_min_ms 1500"); // > settle_max_ms
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_proto()->settle_min_ms == 250u);
+    run_cli("shot param settle_min_ms 700");  // 700 + 3*100 = 1000 >= 1000 (empty window!)
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_proto()->settle_min_ms == 250u);
+    run_cli("shot param settle_min_ms 600");  // 600 + 3*100 = 900 < 1000 (valid boundary!)
+    CHECK(shot_proto()->settle_min_ms == 600u);
+    run_cli("shot param settle_consec 4");    // 600 + 4*100 = 1000 >= 1000 -> rejected!
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_proto()->settle_consec == 3u);
+
+    // (c) mix_n_short + mix_n_long <= 16
+    run_cli("shot param default");
+    run_cli("shot pat mix_n_short 8");
+    run_cli("shot pat mix_n_long 8");
+    CHECK(shot_proto()->mix_n_short == 8u && shot_proto()->mix_n_long == 8u);
+    run_cli("shot pat mix_n_long 9");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_proto()->mix_n_long == 8u);
+
+    // 4. `shot pat custom` strict live validation + `SHOT_MIC_PAT_CUSTOM` guards!
+    run_cli("shot param default");
+    // Refuses custom acoustic backup when custom.count == 0:
+    run_cli("shot mic backup 4500 custom");
+    CHECK(strstr(g_out, "REFUSED:") != NULL && shot_cfg()->mic_mode == SHOT_MIC_LOG);
+    run_cli("shot cfg mic backup 4500 custom");
+    CHECK(strstr(g_out, "REFUSED:") != NULL && shot_cfg()->mic_mode == SHOT_MIC_LOG);
+
+    // Rejects every strobe_validate_live_profile violation without mutating custom:
+    run_cli("shot pat custom 4"); // < 5 us
+    CHECK(strstr(g_out, "ERR:") != NULL && !shot_custom_valid());
+    run_cli("shot pat custom 101"); // > 100 us
+    CHECK(strstr(g_out, "ERR:") != NULL && !shot_custom_valid());
+    run_cli("shot pat custom 10 149 10"); // gap < 150 us
+    CHECK(strstr(g_out, "ERR:") != NULL && !shot_custom_valid());
+    run_cli("shot pat custom 10 500"); // missing trailing width
+    CHECK(strstr(g_out, "ERR:") != NULL && !shot_custom_valid());
+    run_cli("shot pat custom 100 200 100 200 100 200 100 200 100 200 100 200 100"); // 7*100us = 6.3 mC > 6.0 mC!
+    CHECK(strstr(g_out, "ERR:") != NULL && !shot_custom_valid());
+    run_cli("shot pat custom 10 150000 10"); // span > 150 ms!
+    CHECK(strstr(g_out, "ERR:") != NULL && !shot_custom_valid());
+
+    // Valid multi-pulse custom accepted and prints count, span, charge, t_rise:
+    run_cli("shot pat custom 10 500 20 800 35");
+    CHECK(shot_custom_valid() && shot_cfg()->custom.count == 3u);
+    CHECK(shot_cfg()->custom.t_rise_us[0] == 0u &&
+          shot_cfg()->custom.t_rise_us[1] == 510u &&
+          shot_cfg()->custom.t_rise_us[2] == 1330u);
+    CHECK(shot_cfg()->custom.span_us == 1365u);
+    CHECK(strstr(g_out, "count=3") != NULL && strstr(g_out, "span=1365 us") != NULL &&
+          strstr(g_out, "charge=0.585 mC") != NULL && strstr(g_out, "t_rise=0(10),510(20),1330(35)") != NULL);
+
+    // Invalid subsequent edit preserves prior valid custom profile atomically!
+    run_cli("shot pat custom 10 100 10");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_cfg()->custom.count == 3u && shot_cfg()->custom.span_us == 1365u);
+
+    // `shot pat custom add` builds up to 16 pulses across <= 95-char lines and refuses pulse 17!
+    run_cli("shot pat custom 10 200 10 200 10 200 10 200 10 200 10 200 10 200 10"); // 8 pulses
+    CHECK(shot_cfg()->custom.count == 8u);
+    run_cli("shot pat custom add 200 10 200 10 200 10 200 10 200 10 200 10 200 10 200 10"); // +8 = 16 pulses
+    CHECK(shot_cfg()->custom.count == 16u);
+    run_cli("shot pat custom add 200 10"); // 17th pulse -> rejected cleanly, stays 16!
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_cfg()->custom.count == 16u);
+
+    // Now `shot mic backup 4500 custom` succeeds, and `shot pat custom clear` refuses while active!
+    run_cli("shot mic backup 4500 custom");
+    CHECK(shot_cfg()->mic_mode == SHOT_MIC_BACKUP && shot_cfg()->mic_backup_pat == SHOT_MIC_PAT_CUSTOM);
+    run_cli("shot pat custom clear");
+    CHECK(strstr(g_out, "REFUSED:") != NULL && shot_cfg()->custom.count == 16u);
+
+    // 5. `shot pat gaps` validation & persistence!
+    run_cli("shot pat gaps 50 60 70"); // < 4 gaps -> rejected!
+    CHECK(strstr(g_out, "ERR:") != NULL && strobe_nonuniform_gap_count() == 9u);
+    run_cli("shot pat gaps 29 60 70 80"); // < 30 mm -> rejected!
+    CHECK(strstr(g_out, "ERR:") != NULL && strobe_nonuniform_gap_count() == 9u);
+    run_cli("shot pat gaps 40 60 70 201"); // > 200 mm -> rejected!
+    CHECK(strstr(g_out, "ERR:") != NULL && strobe_nonuniform_gap_count() == 9u);
+    run_cli("shot pat gaps 45 55 75 95 115");
+    CHECK(strobe_nonuniform_gap_count() == 5u && strobe_nonuniform_gap_um(0u) == 45000u &&
+          strobe_nonuniform_gap_um(4u) == 115000u);
+
+    // 6. Armed refusal: ALL mutations refused while SHOT_ARMED, read-only queries allowed!
+    run_cli("shot param x_exit_mm 72.5");
+    run_cli("shot param lut_delay_us 850");
+    run_cli("shot param tap_min_dev 42");
+    run_cli("beam duty 10");
+    run_cli("beam on");
+    CHECK(shot_arm(true));
+    run_cli("shot param x_exit_mm 10.0");
+    CHECK(strstr(g_out, "REFUSED:") != NULL && fabsf(shot_proto()->x_exit_mm - 72.5f) < 1e-4f);
+    run_cli("shot param default");
+    CHECK(strstr(g_out, "REFUSED:") != NULL && shot_proto()->lut_delay_us == 850u);
+    run_cli("shot param tap_reset");
+    CHECK(strstr(g_out, "REFUSED:") != NULL);
+    run_cli("shot pat custom 15 300 15");
+    CHECK(strstr(g_out, "REFUSED:") != NULL && shot_cfg()->custom.count == 16u);
+    run_cli("shot pat gaps default");
+    CHECK(strstr(g_out, "REFUSED:") != NULL && strobe_nonuniform_gap_count() == 5u);
+    run_cli("shot pat default");
+    CHECK(strstr(g_out, "REFUSED:") != NULL);
+    run_cli("shot param");
+    CHECK(strstr(g_out, "x_exit_mm=72.50") != NULL);
+    run_cli("shot pat");
+    CHECK(strstr(g_out, "gaps(5)") != NULL && strstr(g_out, "count=16") != NULL);
+    CHECK(shot_arm(false));
+    run_cli("beam off");
+
+    // 7. `cfg default -> cfg save` preserves ALL runtime params, custom profile, custom gaps, and mic backup custom!
+    g_cfg_block_reason = NULL;
+    run_cli("cfg default");
+    run_cli("cfg save");
+    CHECK(strstr(g_out, "saved:") != NULL);
+    CHECK(fabsf(shot_proto()->x_exit_mm - 72.5f) < 1e-4f && shot_proto()->lut_delay_us == 850u);
+    CHECK(shot_proto()->tap_min_dev == 42u);
+    CHECK(strobe_nonuniform_gap_count() == 5u && strobe_nonuniform_gap_um(0u) == 45000u);
+    CHECK(shot_cfg()->custom.count == 16u);
+    CHECK(shot_cfg()->mic_mode == SHOT_MIC_BACKUP && shot_cfg()->mic_backup_pat == SHOT_MIC_PAT_CUSTOM);
+
+    // 8. `shot pat default` resets ONLY pattern params + gaps (keeps geometry/tap); `shot param default` resets ALL!
+    run_cli("shot pat putter_vmax 6.0");
+    run_cli("shot pat default");
+    CHECK(fabsf(shot_proto()->putter_vmax - 4.0f) < 1e-4f && strobe_nonuniform_gap_count() == 9u);
+    CHECK(fabsf(shot_proto()->x_exit_mm - 72.5f) < 1e-4f && shot_proto()->tap_min_dev == 42u);
+    run_cli("shot param default");
+    CHECK(fabsf(shot_proto()->x_exit_mm - STROBE_EXIT_CENTER_MM) < 1e-4f &&
+          shot_proto()->lut_delay_us == 0u && shot_proto()->tap_min_dev == SHOT_MIC_TAP_MIN_DEV_DEFAULT);
+
+    // Switch mic off custom -> now `shot pat custom clear` succeeds cleanly!
+    run_cli("shot mic log");
+    run_cli("shot pat custom clear");
+    CHECK(strstr(g_out, "cleared") != NULL && !shot_custom_valid());
+
+    // 9. `allowed_while_live()` admits `shot pat` and `shot param` while keeping `shot cfg <mut>` refused!
+    char *a_pat[]   = { "shot", "pat", "custom", "10", "500", "20" };
+    char *a_param[] = { "shot", "param", "lut_delay_us", "500" };
+    char *a_cfg[]   = { "shot", "cfg", "hand", "lh" };
+    CHECK(allowed_while_live(6, a_pat));
+    CHECK(allowed_while_live(4, a_param));
+    CHECK(!allowed_while_live(4, a_cfg));
+    return true;
+}
+
+static bool v173_optical_transit_window(void) {
+    boot_all();
+    run_cli("shot cfg min 5000");
+    run_cli("shot param blocked_max_us 2000");
+    CHECK(strstr(g_out, "ERR:") && shot_proto()->blocked_max_us == 80000u);
+
+    run_cli("shot cfg min 1992");
+    run_cli("shot param blocked_max_us 2000"); // one complete 8 us ch5 group of headroom
+    CHECK(shot_cfg()->min_transit_us == 1992u && shot_proto()->blocked_max_us == 2000u);
+    run_cli("shot cfg min 1993");
+    CHECK(strstr(g_out, "ERR:") && shot_cfg()->min_transit_us == 1992u);
+    CHECK(cfg()->detect_shot_min_us == 1992u);
+    shot_cfg_t bad = *shot_cfg();
+    bad.min_transit_us = 5000u;
+    shot_set_cfg(&bad);
+    CHECK(shot_cfg()->min_transit_us == 1992u);
+
+    detect_adc_cfg_t dc; detect_adc_cfg_default(&dc);
+    detect_adc_fsm_t fsm;
+    dc.blocked_max_us = 2000u; dc.min_transit_us = 5000u;
+    CHECK(!detect_adc_init(&fsm, &dc, 100u));
+    dc.min_transit_us = 1992u;
+    CHECK(detect_adc_init(&fsm, &dc, 100u));
+    uint16_t wave[275] = {0};
+    for (size_t i = 12u; i < 262u; ++i) wave[i] = 1000u;
+    detect_shot_event_t ev;
+    CHECK(detect_adc_feed_batch(&fsm, wave, 275u, 0u, 10000u, 10000u, 125000u,
+                                &ev, NULL) == DSHOT_ADC_EMITTED);
+    return true;
+}
+
+static bool v173_inspector_uses_selected_train(void) {
+    boot_all();
+    run_cli("shot pat mix_n_short 1");
+    run_cli("shot pat mix_n_long 0");
+    run_cli("shot pat mix_short_w 75");
+    run_cli("strobe prof mixed 30");
+    CHECK(strstr(g_out, "pulses=1") && strstr(g_out, "charge=0.675 mC"));
+    run_cli("shot pat short_count 4");
+    run_cli("shot pat short_w 15");
+    run_cli("shot pat short_spacing_mm 60");
+    run_cli("strobe prof short 30");
+    CHECK(strstr(g_out, "pulses=4") && strstr(g_out, "t=  6000 us  w= 15 us"));
+    run_cli("strobe prof short 30 20 54 3");
+    CHECK(strstr(g_out, "pulses=3") && strstr(g_out, "t=  3600 us  w= 20 us"));
+    run_cli("shot pat putter_w 83");
+    run_cli("shot pat driver_w 60");
+    run_cli("strobe prof putter");
+    CHECK(strstr(g_out, "pulses=6") && strstr(g_out, "charge=4.482 mC"));
+    run_cli("strobe prof driver");
+    CHECK(strstr(g_out, "pulses=8") && strstr(g_out, "charge=4.320 mC"));
+    run_cli("strobe prof putter 10");
+    CHECK(strstr(g_out, "charge=0.540 mC") && shot_proto()->putter_w == 83u);
+    return true;
+}
+
+static bool v173_custom_tail_admission(void) {
+    boot_all();
+    // At 30 ms the watch freezes; the first tail rise (including 4 us startup)
+    // must be >= 32 ms. Exactly one microsecond earlier can never fire live.
+    run_cli("shot pat custom 10 31985 10");
+    CHECK(strstr(g_out, "ERR:") && !shot_custom_valid());
+    run_cli("shot mic backup 500 custom");
+    CHECK(strstr(g_out, "REFUSED:") && shot_cfg()->mic_mode != SHOT_MIC_BACKUP);
+    run_cli("shot pat custom 10 31986 10");
+    CHECK(shot_custom_valid() && shot_cfg()->custom.t_rise_us[1] == 31996u);
+    run_cli("shot mic backup 500 custom");
+    CHECK(shot_cfg()->mic_mode == SHOT_MIC_BACKUP);
+    run_cli("shot pat custom 10 30100 10");
+    CHECK(strstr(g_out, "ERR:") && shot_cfg()->custom.t_rise_us[1] == 31996u);
+    return true;
+}
+
+static bool v173_unrepresentable_numeric_tokens(void) {
+    boot_all();
+    run_cli("shot pat short_spacing_mm 76");
+    const char *bad[] = {"-1e-900","1e-900","1e+900"};
+    for (size_t i = 0u; i < sizeof bad / sizeof bad[0]; ++i) {
+        char line[64]; snprintf(line, sizeof line, "shot pat short_spacing_mm %s", bad[i]);
+        run_cli(line);
+        CHECK(strstr(g_out, "ERR:") && shot_proto()->short_spacing_mm == 76.0f);
+    }
+    run_cli("shot pat short_spacing_mm 0");
+    CHECK(shot_proto()->short_spacing_mm == 0.0f);
+    run_cli("shot param lut_delay_us 4294967296");
+    CHECK(strstr(g_out, "ERR:") && shot_proto()->lut_delay_us == 0u);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -1514,6 +1983,12 @@ int main(int argc, char **argv) {
         TEST(v168_cli_hpf_clip_mic_cfg_and_last),
         TEST(v169_cli_disarm_reason_tmo_default_and_aperiodic_prof),
         TEST(v170_cli_shot_cfg_tmo_range_error),
+        TEST(v172_cli_mic_backup_probe_and_live_allowlist),
+        TEST(v173_cli_params_patterns_custom_and_guards),
+        TEST(v173_optical_transit_window),
+        TEST(v173_inspector_uses_selected_train),
+        TEST(v173_custom_tail_admission),
+        TEST(v173_unrepresentable_numeric_tokens),
 #undef TEST
     };
     if (argc == 2) {

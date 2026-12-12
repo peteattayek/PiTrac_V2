@@ -389,9 +389,11 @@ static void adc_run(bool on) {
 //  adc_capture, adc_read_avg, adc_5vin_read, adc_armed_snapshot,
 //  adc_idle_ch5_baseline, adc_armed_cursor_sync, adc_armed_read_ch5_since)
 // are extracted VERBATIM from src/adc_engine.c below!
+#define adc_armed_read_ch5_ch7_since prod_adc_armed_read_ch5_ch7_since
 #define adc_armed_read_ch5_since prod_adc_armed_read_ch5_since
 #include "adc_snap_extract.c"
 #undef adc_armed_read_ch5_since
+#undef adc_armed_read_ch5_ch7_since
 
 static size_t   g_synth_off = 0u;
 static size_t   g_synth_len = 0u;
@@ -399,10 +401,11 @@ static uint64_t g_synth_t0_min = 0u;
 static uint64_t g_synth_t0_max = 0u;
 static uint16_t g_synth_buf[1024];
 
-bool adc_armed_read_ch5_since(adc_armed_cursor_t *cur, uint16_t *dst,
-                              size_t max_samples, adc_armed_ch5_batch_t *batch) {
+bool adc_armed_read_ch5_ch7_since(adc_armed_cursor_t *cur, uint16_t *dst,
+                                  uint16_t *ch7_dst, size_t max_samples,
+                                  adc_armed_ch5_batch_t *batch) {
     if (!g_det_ev_pending) {
-        return prod_adc_armed_read_ch5_since(cur, dst, max_samples, batch);
+        return prod_adc_armed_read_ch5_ch7_since(cur, dst, ch7_dst, max_samples, batch);
     }
     if (!batch) return false;
     memset(batch, 0, sizeof *batch);
@@ -449,12 +452,20 @@ bool adc_armed_read_ch5_since(adc_armed_cursor_t *cur, uint16_t *dst,
     batch->more_pending   = (rem > n);
     cur->next_group      += (uint64_t)n;
     g_synth_off          += n;
+    if (ch7_dst) {
+        for (size_t i = 0u; i < n; i++) ch7_dst[i] = 2048u;
+    }
     if (g_synth_off >= g_synth_len) {
         g_det_ev_pending = false;
         g_synth_off      = 0u;
         g_synth_len      = 0u;
     }
     return true;
+}
+
+bool adc_armed_read_ch5_since(adc_armed_cursor_t *cur, uint16_t *dst,
+                              size_t max_samples, adc_armed_ch5_batch_t *batch) {
+    return adc_armed_read_ch5_ch7_since(cur, dst, NULL, max_samples, batch);
 }
 
 static void fill_ring_5vin(uint16_t code_ch1) {

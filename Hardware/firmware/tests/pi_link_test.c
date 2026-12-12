@@ -633,6 +633,12 @@ static bool f3_armed_and_settling_usb_backpressure_zero_stall(void) {
     g_cdc_room=64u;
     pi_link_arm_ack("unused", true);
     CHECK(!strcmp(g_usb_last,"shot SETTLING (LIVE).\r\n") && g_cdc_queued==strlen(g_usb_last));
+    g_cdc_room = g_cdc_queued = 0u;
+    pi_link_probe_ack();
+    CHECK(g_cdc_queued == 0u);
+    g_cdc_room = 64u;
+    pi_link_probe_ack();
+    CHECK(!strcmp(g_usb_last,"shot probe accepted.\r\n") && g_cdc_queued == strlen(g_usb_last));
     g_shot_state=SHOT_IDLE; g_usb_backpressure=false;
     return true;
 }

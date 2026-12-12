@@ -32,6 +32,9 @@ _Static_assert(STROBE_LUT_MIN_WIDTH_US == STROBE_D8_PULSE0_US,
 static const uint32_t k_nonuniform_gaps_um[STROBE_NONUNIFORM_GAPS_COUNT] = {
     54000u, 60000u, 96000u, 58000u, 82000u, 64000u, 90000u, 56000u, 76000u
 };
+// 1.73: Runtime-only aperiodic gap override (0 = use compile-time defaults).
+static uint32_t s_nonuniform_gaps_um[STROBE_NONUNIFORM_GAPS_COUNT];
+static uint8_t  s_nonuniform_gaps_len;
 
 // D4 upstream PiTrac driver & putter start-to-start interval vectors (us).
 // Source: PiTracLM/PiTrac main configurations.json (`kStrobePulseVectorDriver`
@@ -103,6 +106,10 @@ static void profile_finalize_derived(strobe_profile_t *p) {
     p->charge_mc = strobe_profile_charge_mc(p);
 }
 
+void strobe_profile_finalize(strobe_profile_t *p) {
+    profile_finalize_derived(p);
+}
+
 strobe_burst_err_t strobe_validate_profile(const strobe_profile_t *p,
                                            uint32_t max_width_us,
                                            uint32_t max_span_us) {
@@ -150,7 +157,37 @@ bool strobe_profile_from_burst(const strobe_burst_t *b, strobe_profile_t *out) {
 }
 
 uint32_t strobe_nonuniform_gap_um(size_t gap_idx) {
+    if (s_nonuniform_gaps_len >= STROBE_NONUNIFORM_GAPS_MIN) {
+        return s_nonuniform_gaps_um[gap_idx % (size_t)s_nonuniform_gaps_len];
+    }
     return k_nonuniform_gaps_um[gap_idx % STROBE_NONUNIFORM_GAPS_COUNT];
+}
+
+size_t strobe_nonuniform_gap_count(void) {
+    return (s_nonuniform_gaps_len >= STROBE_NONUNIFORM_GAPS_MIN)
+         ? (size_t)s_nonuniform_gaps_len : (size_t)STROBE_NONUNIFORM_GAPS_COUNT;
+}
+
+bool strobe_nonuniform_gaps_set(const uint32_t *gaps_um, size_t count) {
+    if (!gaps_um || count < STROBE_NONUNIFORM_GAPS_MIN ||
+        count > STROBE_NONUNIFORM_GAPS_COUNT) {
+        return false;
+    }
+    for (size_t i = 0u; i < count; i++) {
+        if (gaps_um[i] < STROBE_NONUNIFORM_GAP_MIN_UM ||
+            gaps_um[i] > STROBE_NONUNIFORM_GAP_MAX_UM) {
+            return false;
+        }
+    }
+    for (size_t i = 0u; i < count; i++) {
+        s_nonuniform_gaps_um[i] = gaps_um[i];
+    }
+    s_nonuniform_gaps_len = (uint8_t)count;
+    return true;
+}
+
+void strobe_nonuniform_gaps_reset(void) {
+    s_nonuniform_gaps_len = 0u;
 }
 
 uint32_t strobe_nonuniform_slot_pos_um(size_t slot_idx) {
@@ -534,16 +571,19 @@ strobe_first_delay_t strobe_compute_first_delay(float speed_mps,
 void strobe_pattern_cfg_default(strobe_pattern_cfg_t *cfg, strobe_pattern_mode_t mode) {
     if (!cfg) return;
     memset(cfg, 0, sizeof(*cfg));
-    cfg->mode           = mode;
-    cfg->hand           = STROBE_HAND_RH;
-    cfg->require_slot0  = false;
-    cfg->spacing_um     = STROBE_FREEZE_SPACING_UM;
-    cfg->count          = BURST_PULSES_NOMINAL;
-    cfg->short_width_us = STROBE_D8_PULSE0_US;
-    cfg->long_width_us  = 35u;
-    cfg->n_short        = 2u;
-    cfg->n_long         = 3u;
-    cfg->upstream_kind  = STROBE_UPSTREAM_DRIVER;
+    cfg->mode            = mode;
+    cfg->hand            = STROBE_HAND_RH;
+    cfg->require_slot0   = false;
+    cfg->force_uniform   = false;
+    cfg->spacing_um      = STROBE_FREEZE_SPACING_UM;
+    cfg->count           = BURST_PULSES_NOMINAL;
+    cfg->short_width_us  = STROBE_D8_PULSE0_US;
+    cfg->long_width_us   = 35u;
+    cfg->n_short         = 2u;
+    cfg->n_long          = 3u;
+    cfg->putter_vmin_mps = STROBE_LUT_PUTTER_V_MIN_MPS;
+    cfg->putter_vmax_mps = STROBE_LUT_PUTTER_V_MAX_MPS;
+    cfg->upstream_kind   = STROBE_UPSTREAM_DRIVER;
 }
 
 const char *strobe_pattern_mode_name(strobe_pattern_mode_t m) {
@@ -604,7 +644,8 @@ static strobe_plan_err_t build_short_pattern(const strobe_pattern_cfg_t *cfg,
     }
 
     const bool use_nonuniform = (cfg->spacing_um == 0u ||
-                                 cfg->spacing_um == (uint32_t)STROBE_FREEZE_SPACING_UM);
+                                 (!cfg->force_uniform &&
+                                  cfg->spacing_um == (uint32_t)STROBE_FREEZE_SPACING_UM));
     uint32_t spacing = cfg->spacing_um ? cfg->spacing_um : (uint32_t)STROBE_FREEZE_SPACING_UM;
     uint32_t count = cfg->count ? cfg->count : (uint32_t)BURST_PULSES_NOMINAL;
     if (count > STROBE_PROFILE_MAX_PULSES) count = STROBE_PROFILE_MAX_PULSES;
@@ -654,7 +695,8 @@ static strobe_plan_err_t build_mixed_pattern(const strobe_pattern_cfg_t *cfg,
     uint32_t w_short = cfg->short_width_us ? cfg->short_width_us : STROBE_D8_PULSE0_US;
     uint32_t w_long  = cfg->long_width_us  ? cfg->long_width_us  : 35u;
     const bool use_nonuniform = (cfg->spacing_um == 0u ||
-                                 cfg->spacing_um == (uint32_t)STROBE_FREEZE_SPACING_UM);
+                                 (!cfg->force_uniform &&
+                                  cfg->spacing_um == (uint32_t)STROBE_FREEZE_SPACING_UM));
     uint32_t spacing = cfg->spacing_um     ? cfg->spacing_um     : (uint32_t)STROBE_FREEZE_SPACING_UM;
 
     uint32_t total = n_short + n_long;
@@ -699,7 +741,24 @@ strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
     out->lut_bin           = STROBE_LUT_NO_BIN;
     out->lut_attempted_bin = STROBE_LUT_NO_BIN;
 
-    if (cfg->mode != STROBE_PAT_UPSTREAM && cfg->mode != STROBE_PAT_CUSTOM) {
+    float p_vmin = STROBE_LUT_PUTTER_V_MIN_MPS;
+    float p_vmax = STROBE_LUT_PUTTER_V_MAX_MPS;
+    if (cfg->mode == STROBE_PAT_LUT) {
+        if (cfg->putter_vmin_mps != 0.0f || cfg->putter_vmax_mps != 0.0f) {
+            p_vmin = (cfg->putter_vmin_mps != 0.0f) ? cfg->putter_vmin_mps : STROBE_LUT_PUTTER_V_MIN_MPS;
+            p_vmax = (cfg->putter_vmax_mps != 0.0f) ? cfg->putter_vmax_mps : STROBE_LUT_PUTTER_V_MAX_MPS;
+        }
+        if (!isfinite(p_vmin) || !isfinite(p_vmax) || !(p_vmin > 0.0f) ||
+            !(p_vmin < p_vmax) || p_vmax > STROBE_V_MAX_MPS) {
+            out->err = STROBE_PLAN_BAD_SPEED;
+            return out->err;
+        }
+        const float min_v = (p_vmin < STROBE_V_MIN_MPS) ? p_vmin : STROBE_V_MIN_MPS;
+        if (!(speed_mps >= min_v && speed_mps <= STROBE_V_MAX_MPS)) {
+            out->err = STROBE_PLAN_BAD_SPEED;
+            return out->err;
+        }
+    } else if (cfg->mode != STROBE_PAT_UPSTREAM && cfg->mode != STROBE_PAT_CUSTOM) {
         if (!speed_valid(speed_mps)) {
             out->err = STROBE_PLAN_BAD_SPEED;
             return out->err;
@@ -713,6 +772,19 @@ strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
         const strobe_lut_bin_t *entry = strobe_lut_get(cfg->hand, bin);
         uint8_t flags = entry ? entry->flags : STROBE_LUT_F_MISSING;
         out->lut_flags = flags;
+
+        // 1.72-C / 1.73: Low-speed putts inside [p_vmin, p_vmax) route cleanly
+        // to the 6-pulse upstream putter pattern (145 ms span <= 150 ms D3 live
+        // limit, 2 watched + 4 Phase B tail pulses with 5 ms slack).
+        if (speed_mps >= p_vmin && speed_mps < p_vmax) {
+            uint32_t pw = cfg->long_width_us ? cfg->long_width_us : STROBE_PUTTER_WIDTH_US;
+            out->lut_bin              = STROBE_LUT_NO_BIN;
+            out->used_fallback        = true;
+            out->first_slot_offset_us = 0u;
+            out->burst_err = strobe_build_upstream(STROBE_UPSTREAM_PUTTER, pw, &out->profile);
+            out->err = (out->burst_err == STROBE_BURST_OK) ? STROBE_PLAN_OK : STROBE_PLAN_OVER_CHARGE;
+            return out->err;
+        }
 
         uint8_t reject_mask = STROBE_LUT_F_HARD_MASK;
         if (cfg->require_slot0) reject_mask |= STROBE_LUT_F_NO_SLOT0;
@@ -736,13 +808,14 @@ strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
             out->burst_err = be;
         }
 
-        // D4 fallback: upstream PiTrac driver pattern at D8 pulse width.
         // lut_bin stays STROBE_LUT_NO_BIN (applied bin); lut_attempted_bin records `bin`.
-        out->lut_bin       = STROBE_LUT_NO_BIN;
-        out->used_fallback = true;
+        out->lut_bin              = STROBE_LUT_NO_BIN;
+        out->used_fallback        = true;
         out->first_slot_offset_us = 0u;
-        uint32_t fb_w = cfg->short_width_us ? cfg->short_width_us : STROBE_D8_PULSE0_US;
-        out->burst_err = strobe_build_upstream(STROBE_UPSTREAM_DRIVER, fb_w, &out->profile);
+        {
+            uint32_t fb_w = cfg->short_width_us ? cfg->short_width_us : STROBE_D8_PULSE0_US;
+            out->burst_err = strobe_build_upstream(STROBE_UPSTREAM_DRIVER, fb_w, &out->profile);
+        }
         out->err = (out->burst_err == STROBE_BURST_OK) ? STROBE_PLAN_OK : STROBE_PLAN_OVER_CHARGE;
         return out->err;
     }

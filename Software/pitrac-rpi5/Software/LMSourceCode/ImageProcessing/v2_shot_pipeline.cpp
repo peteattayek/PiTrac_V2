@@ -64,6 +64,23 @@ double CircleOverlapFraction(const BallDetection2D& a, const BallDetection2D& b)
     return std::clamp((rsum - dist) / rsum, 0.0, 1.0);
 }
 
+// Max 1D overlap of either ball in a same-camera pair (idx1, idx2) against any OTHER
+// detection k on the same multi-exposure frame (catches double-exposed Ball 1 from Ball 0).
+double MaxSameFrameNeighborOverlap(
+    const std::vector<BallDetection2D>& all_dets,
+    size_t idx1,
+    size_t idx2) {
+    double max_ov = 0.0;
+    const size_t n = all_dets.size();
+    if (idx1 >= n || idx2 >= n) return 0.0;
+    for (size_t k = 0; k < n; ++k) {
+        if (k == idx1 || k == idx2) continue;
+        max_ov = std::max(max_ov, CircleOverlapFraction(all_dets[idx1], all_dets[k]));
+        max_ov = std::max(max_ov, CircleOverlapFraction(all_dets[idx2], all_dets[k]));
+    }
+    return max_ov;
+}
+
 struct MatchedStereoObs {
     size_t idx0 = 0;
     size_t idx1 = 0;
@@ -207,6 +224,12 @@ V2ProcessedShot ProcessJoinedShotBundle(
     }
 
     const BoardShotReport& report = *bundle.report;
+    if (report.is_probe) {
+        out.admissible = false;
+        out.publish_eligible = false;
+        out.reason = "Ready-ball probe frame (not a golf shot)";
+        return out;
+    }
     if (report.scheduled_pulses.size() < 2) {
         out.admissible = false;
         out.reason = "Fewer than 2 scheduled pulses in BoardShotReport";
@@ -320,11 +343,38 @@ V2ProcessedShot ProcessJoinedShotBundle(
                 const Mat3d R_world_from_cam1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
                 struct CamSpinCand {
                     CameraRole role;
+                    size_t idx1;
+                    size_t idx2;
+                    const std::vector<BallDetection2D>& all_dets;
                     const BallDetection2D& det1;
                     const BallDetection2D& det2;
                     Vec3d pos1_m;
                     Vec3d pos2_m;
                     Mat3d R_world_from_cam;
+                };
+                auto build_spin_input = [&](const CamSpinCand& c, double dt_sec) {
+                    SameCameraSpinInput spin_in{};
+                    spin_in.role_1 = c.role;
+                    spin_in.role_2 = c.role;
+                    spin_in.R_world_from_camera = c.R_world_from_cam;
+                    spin_in.ball_pos_cam_1_m = c.pos1_m;
+                    spin_in.ball_pos_cam_2_m = c.pos2_m;
+                    spin_in.dt_sec = dt_sec;
+                    spin_in.flight_dir_horiz_world = cfg.flight_dir_horiz_world;
+                    spin_in.quality.texture_score =
+                        (!std::isfinite(c.det1.texture_score) || !std::isfinite(c.det2.texture_score))
+                            ? std::numeric_limits<double>::quiet_NaN()
+                            : std::min(c.det1.texture_score, c.det2.texture_score);
+                    spin_in.quality.overlap_fraction = CircleOverlapFraction(c.det1, c.det2);
+                    spin_in.quality.neighbor_overlap_fraction =
+                        MaxSameFrameNeighborOverlap(c.all_dets, c.idx1, c.idx2);
+                    spin_in.quality.clipped = c.det1.clipped || c.det2.clipped;
+                    // Propagate NaN (unknown blur) fail-closed instead of letting std::max swallow it.
+                    spin_in.quality.blur_px =
+                        (!std::isfinite(c.det1.blur_px) || !std::isfinite(c.det2.blur_px))
+                            ? std::numeric_limits<double>::quiet_NaN()
+                            : std::max(c.det1.blur_px, c.det2.blur_px);
+                    return spin_in;
                 };
 
                 bool have_best = false;
@@ -338,32 +388,16 @@ V2ProcessedShot ProcessJoinedShotBundle(
                     if (!std::isfinite(dt_sec) || dt_sec <= 1e-6) continue;
 
                     const CamSpinCand cands[2] = {
-                        {CameraRole::kCam0, cam0_detections[mA.idx0], cam0_detections[mB.idx0],
+                        {CameraRole::kCam0, mA.idx0, mB.idx0, cam0_detections,
+                         cam0_detections[mA.idx0], cam0_detections[mB.idx0],
                          mA.pt.point_cam0_m, mB.pt.point_cam0_m, rig.R_world_from_cam0},
-                        {CameraRole::kCam1, cam1_detections[mA.idx1], cam1_detections[mB.idx1],
+                        {CameraRole::kCam1, mA.idx1, mB.idx1, cam1_detections,
+                         cam1_detections[mA.idx1], cam1_detections[mB.idx1],
                          mA.pt.point_cam1_m, mB.pt.point_cam1_m, R_world_from_cam1},
                     };
 
                     for (const auto& c : cands) {
-                        SameCameraSpinInput spin_in{};
-                        spin_in.role_1 = c.role;
-                        spin_in.role_2 = c.role;
-                        spin_in.R_world_from_camera = c.R_world_from_cam;
-                        spin_in.ball_pos_cam_1_m = c.pos1_m;
-                        spin_in.ball_pos_cam_2_m = c.pos2_m;
-                        spin_in.dt_sec = dt_sec;
-                        spin_in.flight_dir_horiz_world = cfg.flight_dir_horiz_world;
-                        spin_in.quality.texture_score =
-                            (!std::isfinite(c.det1.texture_score) || !std::isfinite(c.det2.texture_score))
-                                ? std::numeric_limits<double>::quiet_NaN()
-                                : std::min(c.det1.texture_score, c.det2.texture_score);
-                        spin_in.quality.overlap_fraction = CircleOverlapFraction(c.det1, c.det2);
-                        spin_in.quality.clipped = c.det1.clipped || c.det2.clipped;
-                        // Propagate NaN (unknown blur) fail-closed instead of letting std::max swallow it.
-                        spin_in.quality.blur_px =
-                            (!std::isfinite(c.det1.blur_px) || !std::isfinite(c.det2.blur_px))
-                                ? std::numeric_limits<double>::quiet_NaN()
-                                : std::max(c.det1.blur_px, c.det2.blur_px);
+                        SameCameraSpinInput spin_in = build_spin_input(c, dt_sec);
 
                         // Skip NCNN SpinPredictor inference on pairs that already fail cheap O(1) gates.
                         if (!PassesSpinPreGates(spin_in, cfg.spin_cfg)) continue;
@@ -389,50 +423,44 @@ V2ProcessedShot ProcessJoinedShotBundle(
 
                 // C4 Pass-2 stereo-corroborated wide spherical fallback: invoked ONLY when
                 // Pass-1 Stage-1 CNN found NO valid lock on any camera/pair (0 ms overhead on
-                // existing Stage-1 locks) and bounded strictly to the earliest pre-gate-passing pair.
+                // existing Stage-1 locks) and bounded to at most 1 solo-camera pair + 1 dual-camera
+                // stereo pair so a leading single-camera-only pair never starves a clean stereo pair.
                 if (!have_best && spin_wide_fallback_fn) {
                     constexpr float kMinWideMargin = 0.08f;
                     constexpr float kMinCorrobScore = 0.35f;
                     constexpr float kMinSoloScore = 0.55f;
                     constexpr float kMinSoloMargin = 0.09f;
 
+                    bool tried_solo_pair = false;
+                    bool tried_stereo_pair = false;
+
                     for (size_t pair_idx = 0; pair_idx + 1 < matched.size(); ++pair_idx) {
+                        if (tried_solo_pair && tried_stereo_pair) break;
                         const auto& mA = matched[pair_idx];
                         const auto& mB = matched[pair_idx + 1];
                         const double dt_sec = (pm.relative_dt_us[pair_idx + 1] - pm.relative_dt_us[pair_idx]) * 1e-6;
                         if (!std::isfinite(dt_sec) || dt_sec <= 1e-6) continue;
 
                         const CamSpinCand cands[2] = {
-                            {CameraRole::kCam0, cam0_detections[mA.idx0], cam0_detections[mB.idx0],
+                            {CameraRole::kCam0, mA.idx0, mB.idx0, cam0_detections,
+                             cam0_detections[mA.idx0], cam0_detections[mB.idx0],
                              mA.pt.point_cam0_m, mB.pt.point_cam0_m, rig.R_world_from_cam0},
-                            {CameraRole::kCam1, cam1_detections[mA.idx1], cam1_detections[mB.idx1],
+                            {CameraRole::kCam1, mA.idx1, mB.idx1, cam1_detections,
+                             cam1_detections[mA.idx1], cam1_detections[mB.idx1],
                              mA.pt.point_cam1_m, mB.pt.point_cam1_m, R_world_from_cam1},
                         };
 
                         bool pre_ok[2] = {false, false};
                         SameCameraSpinInput ins[2]{};
                         for (int ci = 0; ci < 2; ++ci) {
-                            const auto& c = cands[ci];
-                            ins[ci].role_1 = c.role;
-                            ins[ci].role_2 = c.role;
-                            ins[ci].R_world_from_camera = c.R_world_from_cam;
-                            ins[ci].ball_pos_cam_1_m = c.pos1_m;
-                            ins[ci].ball_pos_cam_2_m = c.pos2_m;
-                            ins[ci].dt_sec = dt_sec;
-                            ins[ci].flight_dir_horiz_world = cfg.flight_dir_horiz_world;
-                            ins[ci].quality.texture_score =
-                                (!std::isfinite(c.det1.texture_score) || !std::isfinite(c.det2.texture_score))
-                                    ? std::numeric_limits<double>::quiet_NaN()
-                                    : std::min(c.det1.texture_score, c.det2.texture_score);
-                            ins[ci].quality.overlap_fraction = CircleOverlapFraction(c.det1, c.det2);
-                            ins[ci].quality.clipped = c.det1.clipped || c.det2.clipped;
-                            ins[ci].quality.blur_px =
-                                (!std::isfinite(c.det1.blur_px) || !std::isfinite(c.det2.blur_px))
-                                    ? std::numeric_limits<double>::quiet_NaN()
-                                    : std::max(c.det1.blur_px, c.det2.blur_px);
+                            ins[ci] = build_spin_input(cands[ci], dt_sec);
                             pre_ok[ci] = PassesSpinPreGates(ins[ci], cfg.spin_cfg);
                         }
                         if (!pre_ok[0] && !pre_ok[1]) continue;
+
+                        const bool is_stereo_pair = pre_ok[0] && pre_ok[1];
+                        if (is_stereo_pair && tried_stereo_pair) continue;
+                        if (!is_stereo_pair && tried_solo_pair) continue;
 
                         SpinPredictionOutput sps[2]{};
                         SpinEstimateResult ests[2]{};
@@ -457,7 +485,8 @@ V2ProcessedShot ProcessJoinedShotBundle(
                             eval_cam(ci, nullptr);
                         }
 
-                        if (pre_ok[0] && pre_ok[1]) {
+                        if (is_stereo_pair) {
+                            tried_stereo_pair = true;
                             auto check_stereo_agree = [&]() -> bool {
                                 const bool both_valid = ests[0].valid && ests[1].valid &&
                                     std::isfinite(sps[0].peak_margin) && sps[0].peak_margin >= kMinWideMargin &&
@@ -501,6 +530,7 @@ V2ProcessedShot ProcessJoinedShotBundle(
                             }
                         } else {
                             // Only one camera passed pre-gates: enforce stricter solo score & margin.
+                            tried_solo_pair = true;
                             const int ci = pre_ok[0] ? 0 : 1;
                             if (ests[ci].valid &&
                                 sps[ci].match_score >= kMinSoloScore &&
@@ -510,7 +540,7 @@ V2ProcessedShot ProcessJoinedShotBundle(
                                 best_est = ests[ci];
                             }
                         }
-                        break;  // Strictly bounded to the earliest pre-gate-passing pair.
+                        if (have_best) break;
                     }
                 }
 

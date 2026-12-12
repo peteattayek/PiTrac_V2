@@ -76,8 +76,13 @@
 //  0x03  STATUS       -                          power state u8, fault u8, +5V_IN mV u16
 //                                                (0xFFFF unread), flags u8 (1 Pi present,
 //                                                2 latch closed, 4 rails ready), uptime
-//                                                ms u32, time in state ms u32
+//                                                ms u32, time in state ms u32,
+//                                                [1.72+: mic_tap_seq u32, last_tap_ms u32]
 //  0x04  HIST         -                          the 16 halt-telemetry words, u32 each
+//  0x05  SHOT_REPORT  -                          47-byte shot header + 8-byte per-pulse list
+//  0x06  SHOT_MIC     -                          shot seq u32, mic flags u8, backup pat u8,
+//                                                baseline u16, peak_dev u16, rms_x16 u16,
+//                                                onset_thresh u16, onset_lead_us i32 (19 B)
 //  0x10  UPD_BEGIN    size u32, sha256[32]       max data per UPD_DATA u32
 //  0x11  UPD_DATA     offset u32, data[1..251]   next expected offset u32
 //  0x12  UPD_END      -                          staged image version u32
@@ -129,6 +134,7 @@ enum {
     LINK_STATUS      = 0x03,
     LINK_HIST        = 0x04,
     LINK_SHOT_REPORT = 0x05,
+    LINK_SHOT_MIC    = 0x06,
     LINK_UPD_BEGIN   = 0x10,
     LINK_UPD_DATA    = 0x11,
     LINK_UPD_END     = 0x12,
@@ -141,9 +147,11 @@ enum {
     LINK_CLI_BEGIN   = 0x23,
 };
 
+#define LINK_STATUS_BYTES      22u     // 14 B base status + 8 B idle ch7 tap-to-wake (1.72-D)
 #define LINK_SHOT_HEADER_BYTES 47u     // status + fixed shot-report header
 #define LINK_SHOT_PULSE_BYTES   8u     // t_rise_us(u32) + width_us(u16) + peak_ma(u16)
 #define LINK_SHOT_MAX_PULSES   16u     // matches STROBE_PROFILE_MAX_PULSES
+#define LINK_SHOT_MIC_BYTES    19u     // status + seq + flags + pat + 4*u16 + lead_us(i32)
 
 #define LINK_SHOT_F_TEST        0x01u
 #define LINK_SHOT_F_SPEED_VALID 0x02u
@@ -151,7 +159,14 @@ enum {
 #define LINK_SHOT_F_LIVE        0x08u  // 1 when live strobe fired (WP5); 0 for dry or unfired
 #define LINK_SHOT_F_LATE        0x10u
 #define LINK_SHOT_F_UNCERTAIN   0x20u  // V141-N1: fallback due to speed-interval plan/timing uncertainty
+#define LINK_SHOT_F_MIC_BACKUP  0x40u  // 1.72-B: fired via ch7 acoustic backup (no optical pass)
+#define LINK_SHOT_F_PROBE       0x80u  // 1.72-D: fired via live hardware-synced `shot probe`
 #define LINK_SHOT_PEAK_UNWATCHED 0xFFFFu // peak_ma sentinel for unwatched tail pulses (> 30 ms under D3)
+
+#define LINK_MIC_F_VALID        0x01u
+#define LINK_MIC_F_ONSET_VALID  0x02u
+#define LINK_MIC_F_CONV_ERR     0x04u
+#define LINK_MIC_F_BACKUP       0x08u
 
 #define LINK_RESPONSE        0x80u
 #define LINK_DATA_MAX        251u      // LINK_MAX_PAYLOAD less UPD_DATA's offset

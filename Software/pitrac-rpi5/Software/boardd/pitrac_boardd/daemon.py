@@ -65,6 +65,8 @@ DEFAULT_IPC_IDLE_TIMEOUT_SEC = 300.0
 MAX_CONCURRENT_IPC_CLIENTS = 32
 # Checkpoint 3 (WP5 live detected shot) landed in independently reviewed image 1.63.
 WP5_LIVE_MIN_FW_VERSION = (1 << 16) | 63
+# LINK_SHOT_MIC (0x06), idle ch7 tap-to-wake status tail, and probe/mic_backup flags landed in 1.72.
+SHOT_MIC_MIN_FW_VERSION = (1 << 16) | 72
 
 # Operational faults that latch while the MCU stays in PS_RUNNING (state 3) without dropping
 # the rail, and can be cleared safely via non-confirm `fault clear` during explicit reconcile:
@@ -464,6 +466,7 @@ class BoardDaemonCore:
             detected_dry_pass_arm=(proto >= pitrac_link.SHOT_PROTO),
             live_strobe_attestation=(proto >= pitrac_link.SHOT_PROTO and ver >= WP5_LIVE_MIN_FW_VERSION),
             binary_shot_report=(proto >= pitrac_link.SHOT_PROTO),
+            shot_mic_telemetry=(proto >= pitrac_link.SHOT_PROTO and ver >= SHOT_MIC_MIN_FW_VERSION),
         )
         reconciled: list[str] = []
         if self._capabilities.ticketed_cli and self.journal.unresolved_records():
@@ -587,6 +590,8 @@ class BoardDaemonCore:
             "fault_code": fault_code,
             "shot_armed": effective_shot_armed,
             "armed_live": bool(self.leases.armed_live),
+            "mic_tap_seq": int(self._last_status.get("mic_tap_seq", 0)) if self._last_status else 0,
+            "last_tap_ms": int(self._last_status.get("last_tap_ms", 0)) if self._last_status else 0,
             "raw_status": self._last_status,
             "capabilities": self._capabilities.to_dict(),
             "gates": gates,
@@ -847,7 +852,25 @@ class BoardDaemonCore:
                     rep["observed_monotonic_ns"] = time.monotonic_ns()
                     rep["mcu_session"] = self.leases.last_ticket_session or 0
                     rep["host_generation"] = self.leases.armed_generation
+                    if self._capabilities.shot_mic_telemetry and int(rep.get("seq", 0)) > 0:
+                        try:
+                            mic = link.shot_mic()
+                            if int(mic.get("seq", -1)) == int(rep["seq"]):
+                                rep["mic"] = mic
+                        except pitrac_link.LinkError:
+                            pass
                     return {"ok": True, "data": rep}
+
+                if op == "get_shot_mic":
+                    if peer.role not in (PeerRole.CAM, PeerRole.WEB, PeerRole.BOARD):
+                        raise LeaseError("PERMISSION_DENIED", "Unauthorized peer for get_shot_mic")
+                    link = self._ensure_link_locked()
+                    if not self._capabilities.shot_mic_telemetry:
+                        raise LeaseError(
+                            "CAPABILITY_UNAVAILABLE",
+                            "Shot mic telemetry (LINK_SHOT_MIC 0x06) requires Firmware 1.72+",
+                        )
+                    return {"ok": True, "data": link.shot_mic()}
 
                 if op == "verify_live_readiness":
                     if peer.role not in (PeerRole.CAM, PeerRole.WEB, PeerRole.BOARD):

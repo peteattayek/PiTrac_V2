@@ -369,10 +369,11 @@ class TestM0InstallerInvariants(unittest.TestCase):
             raw = sh_path.read_bytes()
             self.assertNotIn(b"\r\n", raw, f"CRLF found in {sh_path}")
 
-        # Mira220 runtime-PM autosuspend udev rule installed for Board v4 (prevents 1 s power-cycle I2C NACK / rp1_cfe Oops)
+        # Mira220 runtime-PM udev rule installed for Board v4 (prevents power-cycle I2C NACK / rp1_cfe Oops)
         udev_rule = _strip_comments(UDEV_MIRA220_PM_RULES.read_text(encoding="utf-8"), "#")
         self.assertIn('SUBSYSTEM=="i2c"', udev_rule)
         self.assertIn('DRIVER=="mira220"', udev_rule)
+        self.assertIn('ATTR{power/control}="on"', udev_rule)
         self.assertIn('ATTR{power/autosuspend_delay_ms}="10000"', udev_rule)
         self.assertIn("udev/99-pitrac-mira220-pm.rules", build_sh)
         self.assertIn("/etc/udev/rules.d/99-pitrac-mira220-pm.rules", build_sh)

@@ -35,6 +35,8 @@ struct SpinQualityMetrics {
     double overlap_fraction = 0.0;
     bool clipped = false;
     double blur_px = 0.0;
+    // Max 1D overlap of either ball with any OTHER detection on the same multi-exposure frame.
+    double neighbor_overlap_fraction = 0.0;
 };
 
 struct SpinGateConfig {
@@ -43,6 +45,8 @@ struct SpinGateConfig {
     double min_texture_score = 0.15;
     double max_overlap_fraction = 0.10;
     double max_blur_px = 6.0;
+    // Reject balls double-exposed by a 3rd flash penetrating >25% of r+r_other (inside 0.86R disk).
+    double max_neighbor_overlap_fraction = 0.25;
 };
 
 struct SameCameraSpinInput {

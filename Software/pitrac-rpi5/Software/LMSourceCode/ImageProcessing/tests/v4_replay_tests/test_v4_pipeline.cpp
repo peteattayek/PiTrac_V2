@@ -1927,6 +1927,43 @@ void TestWave3ShotJoinerBaselineModeDeadlineDupsAndIdleRetry() {
         CHECK(good_st.ticket_session.has_value() && *good_st.ticket_session == 424242u,
               "ticket_session must be extracted from status JSON");
         CHECK(good_st.transport_epoch == 7u && good_st.fw_version_str == "1.65", "Status fields mismatch");
+        CHECK(!good_st.shot_mic_telemetry && good_st.mic_tap_seq == 0u,
+              "Pre-1.72 status must default shot_mic_telemetry=false and mic_tap_seq=0");
+
+        // Firmware 1.72+ LINK_STATUS (mic_tap_seq/last_tap_ms) + LINK_SHOT_MIC + probe non-admission guard
+        const std::string status_172_json =
+            R"({"ok":true,"data":{"reachable":true,"stale":false,"transport_epoch":8,"ticket_session":9001,"fault_code":0,"shot_armed":false,"mic_tap_seq":5,"last_tap_ms":12345,"gates":{"can_arm_dry":true,"can_arm_live":false,"reconcile_required":false},"capabilities":{"detected_dry_pass_arm":true,"live_strobe_attestation":true,"binary_shot_report":true,"shot_mic_telemetry":true,"fw_version_str":"1.72"}}})";
+        BoardStatusSnapshot st172{};
+        CHECK(ParseBoardStatusResponseJson(status_172_json, st172), "1.72 status JSON must parse");
+        CHECK(st172.shot_mic_telemetry && st172.mic_tap_seq == 5u && st172.last_tap_ms == 12345u,
+              "1.72 mic_tap_seq / last_tap_ms / shot_mic_telemetry mismatch");
+
+        const std::string p5_172_mic_json =
+            R"({"ok":true,"data":{"seq":12,"t_ms":99000,"mcu_session":9001,"host_generation":3,"live":true,"test":false,"mic_backup":true,"probe":false,"end_name":"FIRED","t_cam_ns":1850000,"speed_valid":false,"speed_mps":0.0,"quality":64,"lut_bin":null,"used_fallback":true,"interval_uncertain":false,"late":false,"mic":{"seq":12,"valid":true,"onset_valid":true,"conv_err":false,"mic_backup":true,"backup_pat":"driver","baseline":2048,"peak_dev":910,"rms":12.5,"onset_thresh":350,"mic_onset_lead_us":1820},"pulses":[{"t_rise_us":0,"width_us":10,"peak_ma":9000},{"t_rise_us":1500,"width_us":10,"peak_ma":9000}]}})";
+        CHECK(ParseShotReportResponseJson(p5_172_mic_json, parsed, perr) && parsed.has_value(),
+              "1.72 mic_backup report must parse: " + perr);
+        CHECK(parsed->mic_backup && !parsed->is_probe && parsed->IsLiveEligibleByReport(),
+              "1.72 mic_backup live report must be live-eligible");
+        CHECK(parsed->mic.has_value() && parsed->mic->valid && parsed->mic->onset_valid &&
+              parsed->mic->backup_pat == "driver" && parsed->mic->peak_dev == 910u &&
+              parsed->mic->mic_onset_lead_us == 1820 && std::abs(parsed->mic->rms - 12.5) < 1e-6,
+              "1.72 ShotMicTelemetry fields mismatch");
+
+        const std::string p5_172_probe_json =
+            R"({"ok":true,"data":{"seq":13,"t_ms":101000,"mcu_session":9001,"host_generation":3,"live":true,"test":false,"mic_backup":false,"probe":true,"end_name":"FIRED","t_cam_ns":1500000,"speed_valid":false,"speed_mps":0.0,"quality":0,"lut_bin":null,"used_fallback":false,"interval_uncertain":false,"late":false,"pulses":[{"t_rise_us":0,"width_us":10,"peak_ma":9000}]}})";
+        std::optional<BoardShotReport> probe_rep;
+        CHECK(ParseShotReportResponseJson(p5_172_probe_json, probe_rep, perr) && probe_rep.has_value(),
+              "1.72 probe report must parse: " + perr);
+        CHECK(probe_rep->is_probe && !probe_rep->IsLiveEligibleByReport(),
+              "1.72 probe report MUST NEVER be live-eligible for golf shot admission");
+        JoinedShotBundle probe_bundle{};
+        probe_bundle.outcome = JoinOutcome::kJoinedClean;
+        probe_bundle.publish_eligible = true;
+        probe_bundle.report = *probe_rep;
+        const V2ProcessedShot probe_shot = ProcessJoinedShotBundle(probe_bundle, StereoRigCalibration{}, {}, {});
+        CHECK(!probe_shot.admissible && !probe_shot.publish_eligible &&
+              probe_shot.reason.find("probe") != std::string::npos,
+              "ProcessJoinedShotBundle MUST fail closed on 1.72 probe frames");
     }
 
     // 17b. ShotJoiner strict pre-arm baseline, session=0->ticket_session transition,
@@ -3143,6 +3180,160 @@ void TestNonUniform169PulseScheduleAndMultiPairSpin() {
         };
         const V2ProcessedShot s_flat = ProcessJoinedShotBundle(bundle, rig, det0, det1, {}, miss_cb, {}, flat_wide);
         CHECK(!s_flat.validity.spin, "C4 Pass-2 must reject fail-closed when distinct-peak margin < 0.08");
+    }
+
+    // 22f. Calibrated 4.2/3.2 stereo gate + multi-exposure neighbor-overlap guard +
+    //      bounded stereo-priority C4 search (from 42-bundle dataset_yaw12_v1+v2 audit).
+    {
+        // (1) Stereo gate accepts a ~3.0-3.8 px Sampson / <= 3.0 px reproj quantized ball
+        //     and still rejects a ~4.8-6.0 px Sampson distractor (matching 42-bundle audit).
+        auto det0_q = det0;
+        auto det1_q = det1;
+        // Find exact horizontal pixel shift (perpendicular to vertical stereo baseline)
+        // producing Sampson in (2.8, 3.8) px and in (4.6, 6.5) px
+        double shift_ok = 0.0, shift_rej = 0.0;
+        for (double dx = 0.5; dx <= 25.0; dx += 0.5) {
+            const TriangulatedPoint tp = TriangulateStereoPoint(
+                rig, {det0[2].cx_px, det0[2].cy_px}, {det1[2].cx_px + dx, det1[2].cy_px},
+                TriangulationMode::kIdealPixel, 20.0, 20.0);
+            if (shift_ok == 0.0 && tp.sampson_px > 2.8 && tp.sampson_px < 3.8 &&
+                std::max(tp.reproj_cam0_px, tp.reproj_cam1_px) < 3.0) {
+                shift_ok = dx;
+            }
+            if (shift_rej == 0.0 && tp.sampson_px > 4.6 && tp.sampson_px < 6.5) {
+                shift_rej = dx;
+                break;
+            }
+        }
+        CHECK(shift_ok > 0.0 && shift_rej > shift_ok, "Test rig must yield distinct accepted and rejected Sampson shifts");
+        det1_q[2].cx_px = det1[2].cx_px + shift_ok;
+        const V2ProcessedShot s_quant = ProcessJoinedShotBundle(bundle, rig, det0_q, det1_q, {});
+        CHECK(s_quant.admissible && s_quant.matched_stereo_points == det0.size(),
+              "Default 4.2/3.2 stereo gate must retain a ~3.1 px Sampson quantized ball: " + s_quant.reason);
+
+        det1_q[2].cx_px = det1[2].cx_px + shift_rej;
+        const V2ProcessedShot s_drop = ProcessJoinedShotBundle(bundle, rig, det0_q, det1_q, {});
+        CHECK(s_drop.matched_stereo_points == det0.size() - 1,
+              "Default 4.2/3.2 stereo gate must still reject a > 4.6 px Sampson distractor");
+
+        // Build a clean 4-ball stereo sequence (k=0..3) for multi-pair neighbor-overlap & C4 tests.
+        std::vector<BallDetection2D> d0_4, d1_4;
+        std::vector<Vec3d> c0_pts4;
+        for (size_t k = 0; k < 4; ++k) {
+            const double t_s = pulses6[k].NominalMidpointUs() * 1e-6;
+            const Vec3d pw = {
+                p_start[0] + v_shot[0] * t_s,
+                p_start[1] + v_shot[1] * t_s,
+                p_start[2] + v_shot[2] * t_s - 0.5 * 9.80665 * t_s * t_s,
+            };
+            const Vec3d pc0 = MatMulVec(R_cam0_from_world,
+                {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+            const Vec3d pc1 = {
+                rig.R_10[0][0] * pc0[0] + rig.R_10[0][1] * pc0[1] + rig.R_10[0][2] * pc0[2] + rig.t_10[0],
+                rig.R_10[1][0] * pc0[0] + rig.R_10[1][1] * pc0[1] + rig.R_10[1][2] * pc0[2] + rig.t_10[1],
+                rig.R_10[2][0] * pc0[0] + rig.R_10[2][1] * pc0[1] + rig.R_10[2][2] * pc0[2] + rig.t_10[2],
+            };
+            c0_pts4.push_back(pc0);
+            const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+            const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+            d0_4.push_back(BallDetection2D{uv0[0], uv0[1], 52.0, 0.95f, false, (k == 0), 0.55, 1.4});
+            d1_4.push_back(BallDetection2D{uv1[0], uv1[1], 52.0, 0.95f, false, (k == 0), 0.55, 1.4});
+        }
+
+        // (2) Multi-exposure neighbor-overlap contamination guard:
+        //     Inject an unmatched neighbor flash overlapping d0_4[1] & d1_4[1] by ~45% (1D)
+        //     while pair (1->2) itself has 0.0 pair overlap. Pair (1->2) MUST be skipped
+        //     before calling SpinPredictor (0 calls on ball 1), advancing to clean pair (2->3)!
+        auto det0_nb = d0_4;
+        auto det1_nb = d1_4;
+        BallDetection2D ghost0 = det0_nb[1];
+        ghost0.cx_px -= 1.10 * ghost0.radius_px;  // d = 1.10*r, rsum = 2*r -> ov1d = 0.45 > 0.25
+        BallDetection2D ghost1 = det1_nb[1];
+        ghost1.cx_px += 1.10 * ghost1.radius_px;  // Opposite side in X (perpendicular to vertical baseline) -> never stereo-matches ghost0!
+        det0_nb.push_back(ghost0);
+        det1_nb.push_back(ghost1);
+
+        int calls_on_contaminated_b1 = 0;
+        int calls_on_clean_b23 = 0;
+        SameCameraSpinPredictFn spy_nb = [&](CameraRole, const BallDetection2D& a, const BallDetection2D& b,
+                                             const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            if (std::abs(a.cx_px - d0_4[1].cx_px) < 1.0 || std::abs(a.cx_px - d1_4[1].cx_px) < 1.0) {
+                ++calls_on_contaminated_b1;
+            }
+            if (std::abs(a.cx_px - d0_4[2].cx_px) < 1.0 || std::abs(a.cx_px - d1_4[2].cx_px) < 1.0) {
+                ++calls_on_clean_b23;
+            }
+            (void)b;
+            return {false, {{{1,0,0},{0,1,0},{0,0,1}}}, 0.0f, 0.0f};
+        };
+        (void)ProcessJoinedShotBundle(bundle, rig, det0_nb, det1_nb, {}, spy_nb);
+        CHECK(calls_on_contaminated_b1 == 0 && calls_on_clean_b23 == 2,
+              "Neighbor-overlap guard must skip 45%-double-exposed ball 1 (0 calls) and advance to clean pair 2->3");
+
+        // (3) Mild rim kiss (~17% 1D <= 0.25, like v1/q10_g2 CAM1) MUST still be allowed!
+        auto det0_rim = d0_4;
+        auto det1_rim = d1_4;
+        BallDetection2D rim1 = det1_rim[1];
+        rim1.cx_px -= 1.66 * rim1.radius_px;  // ov1d = (2.0 - 1.66) / 2.0 = 0.17 <= 0.25
+        det1_rim.push_back(rim1);
+        int rim_calls_c1 = 0;
+        SameCameraSpinPredictFn spy_rim = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                              const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            if (role == CameraRole::kCam1 && std::abs(a.cx_px - d1_4[1].cx_px) < 1.0) ++rim_calls_c1;
+            return {false, {{{1,0,0},{0,1,0},{0,0,1}}}, 0.0f, 0.0f};
+        };
+        (void)ProcessJoinedShotBundle(bundle, rig, det0_rim, det1_rim, {}, spy_rim);
+        CHECK(rim_calls_c1 == 1, "Mild 17% 1D neighbor rim kiss (<= 0.25) must still be eligible for spin");
+
+        // (4) Bounded stereo-priority C4 Pass-2: when pair 1->2 passes pre-gates on CAM1 ONLY
+        //     (solo fails strict kMinSoloScore=0.55), C4 must NOT starve pair 2->3 where BOTH
+        //     CAM0 and CAM1 pass pre-gates and corroborate cleanly!
+        auto det0_sp = d0_4;
+        auto det1_sp = d1_4;
+        det0_sp[1].blur_px = 7.2;  // CAM0 fails pair 1->2 -> pair 1->2 is CAM1-solo; pair 2->3 is dual-camera!
+        const Mat3d R_wc1_sp = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+        auto cam1_pt_sp = [&](const Vec3d& pc0) -> Vec3d {
+            return {
+                rig.R_10[0][0] * pc0[0] + rig.R_10[0][1] * pc0[1] + rig.R_10[0][2] * pc0[2] + rig.t_10[0],
+                rig.R_10[1][0] * pc0[0] + rig.R_10[1][1] * pc0[1] + rig.R_10[1][2] * pc0[2] + rig.t_10[1],
+                rig.R_10[2][0] * pc0[0] + rig.R_10[2][1] * pc0[1] + rig.R_10[2][2] * pc0[2] + rig.t_10[2],
+            };
+        };
+        const double dt23_s = (bundle.report->scheduled_pulses[3].NominalMidpointUs() -
+                               bundle.report->scheduled_pulses[2].NominalMidpointUs()) * 1e-6;
+        // 2400 RPM pure backspin around world -Y keeps step angle inside max_step_angle_deg (65 deg)
+        const Vec3d omega_2400 = {0.0, -2400.0 * (2.0 * 3.14159265358979323846 / 60.0), 0.0};
+        const Mat3d R_world_23 = RodriguesExp({omega_2400[0] * dt23_s, omega_2400[1] * dt23_s, omega_2400[2] * dt23_s});
+        const Mat3d R_wm0_23 = MatMul(rig.R_world_from_cam0, BuildCameraFromMidSpinBasis(c0_pts4[2], c0_pts4[3]));
+        const Mat3d R_wm1_23 = MatMul(R_wc1_sp, BuildCameraFromMidSpinBasis(cam1_pt_sp(c0_pts4[2]), cam1_pt_sp(c0_pts4[3])));
+        const Mat3d R_mid0_23 = MatMul(MatMul(MatTranspose(R_wm0_23), R_world_23), R_wm0_23);
+        const Mat3d R_mid1_23 = MatMul(MatMul(MatTranspose(R_wm1_23), R_world_23), R_wm1_23);
+
+        SameCameraSpinPredictFn miss_sp = [](CameraRole, const BallDetection2D&, const BallDetection2D&,
+                                             const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            return {true, {{{1,0,0},{0,1,0},{0,0,1}}}, 0.25f, 0.0f};
+        };
+        int c4_calls_sp = 0;
+        SameCameraSpinWidePredictFn stereo_after_solo =
+            [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+            ++c4_calls_sp;
+            // On pair 1->2 (CAM1 solo), return weak 0.48 (< 0.55 solo threshold)
+            if (std::abs(a.cx_px - d1_4[1].cx_px) < 1.0) {
+                return {true, {{{1,0,0},{0,1,0},{0,0,1}}}, 0.48f, 0.05f};
+            }
+            // On pair 2->3 (CAM0 + CAM1 stereo), both corroborate cleanly!
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            sp.match_score = (role == CameraRole::kCam0) ? 0.52f : 0.42f;
+            sp.peak_margin = 0.12f;
+            sp.R_mid = (role == CameraRole::kCam0) ? R_mid0_23 : R_mid1_23;
+            return sp;
+        };
+        const V2ProcessedShot s_sp = ProcessJoinedShotBundle(bundle, rig, det0_sp, det1_sp, {}, miss_sp, {}, stereo_after_solo);
+        CHECK(c4_calls_sp == 3 && s_sp.validity.spin && s_sp.back_spin_rpm.has_value() &&
+              std::abs(*s_sp.back_spin_rpm - 2400) <= 20,
+              "Leading solo-only pair failing strict solo gate must not starve a subsequent stereo-corroborated C4 pair");
     }
 }
 

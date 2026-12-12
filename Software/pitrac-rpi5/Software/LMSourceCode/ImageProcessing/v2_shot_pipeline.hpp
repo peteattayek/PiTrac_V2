@@ -63,8 +63,12 @@ using SameCameraSpinWidePredictFn = std::function<SpinPredictionOutput(
     const Mat3d* seed_R_mid)>;
 
 struct V2ShotPipelineConfig {
-    double max_sampson_px = 2.5;
-    double max_reproj_px = 2.5;
+    // Calibrated across 42 real dual-Mira220 stereo bundles (dataset_yaw12_v1 + v2):
+    // 736x544 YOLO26 quantization (2.17 px/model-px) + close-ball phase-angle limb shift
+    // yields true pairs up to ~3.7 px Sampson / 2.7 px reproj while false cross-pulse
+    // pairs sit >= 22.7 px (and static distractors sit >= 4.9 px).
+    double max_sampson_px = 4.2;
+    double max_reproj_px = 3.2;
     // Competing cardinality-K 1-to-1 stereo matchings within this cost margin are rejected as ambiguous.
     double stereo_ambiguity_margin_px = 0.75;
     double nominal_flight_plane_y_m = 0.0;

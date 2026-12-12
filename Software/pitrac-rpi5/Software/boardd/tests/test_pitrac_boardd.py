@@ -71,6 +71,9 @@ class FakeBoardPort:
         self.executed_commands: list[str] = []
         self.cli_overrides: dict[str, str] = {"strobe live on confirm": "LIVE: ARMED. Gate 0; the staircase starts from level 0.\n", "strobe live off": "live OFF: gate 0, engine stopped, GPIO25 low. Watchdog now off.\n", "strobe live": "live     : OFF -- last ended: cli\n"}
         self.shot_report_payload: bytes | None = None
+        self.shot_mic_payload: bytes | None = None
+        self.mic_tap_seq: int = 0
+        self.last_tap_ms: int = 0
 
         self.dec = pl.Decoder()
         self.rx = bytearray()
@@ -127,13 +130,20 @@ class FakeBoardPort:
                 ),
             )
         elif f.type == pl.STATUS:
-            self._reply(
-                f.type,
-                f.seq,
-                struct.pack("<BBBHBII", 0, self.power_state, self.fault, self.mv, 0x07, 10000, 5000),
-            )
+            base = struct.pack("<BBBHBII", 0, self.power_state, self.fault, self.mv, 0x07, 10000, 5000)
+            if self.version >= ((1 << 16) | 72):
+                base += struct.pack("<II", self.mic_tap_seq, self.last_tap_ms)
+            self._reply(f.type, f.seq, base)
         elif f.type == pl.HIST:
             self._reply(f.type, f.seq, struct.pack("<B16I", 0, *self.hist))
+        elif f.type == pl.SHOT_MIC:
+            if self.version < ((1 << 16) | 72):
+                self._reply(f.type, f.seq, struct.pack("<B", pl.E_LINK_UNKNOWN))
+                return
+            if self.shot_mic_payload is not None:
+                self._reply(f.type, f.seq, self.shot_mic_payload)
+            else:
+                self._reply(f.type, f.seq, struct.pack(pl.SHOT_MIC_FMT, 0, 0, 0, 0, 0, 0, 0, 0, 0))
         elif f.type == pl.SHOT_REPORT:
             if self.proto < pl.SHOT_PROTO:
                 self._reply(f.type, f.seq, struct.pack("<B", pl.E_LINK_UNKNOWN))
@@ -2698,6 +2708,62 @@ class TestPitracBoarddM1(unittest.TestCase):
             self.assertTrue(core.handle_request(self.cam, {"op": "arm_shot", "params": {"strobe_live": True}})["ok"])
             now[0] += 10600
             self.assertFalse(core.handle_request(self.cam, {"op": "get_status"})["data"]["shot_armed"])
+
+    def test_v172_mic_telemetry_tap_seq_and_v171_fallback(self) -> None:
+        """1.72 exposes mic_tap_seq, probe/mic_backup flags, and seq-matched LINK_SHOT_MIC; 1.71 degrades cleanly."""
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Firmware 1.71: shot_mic_telemetry=False, get_shot_mic returns CAPABILITY_UNAVAILABLE, mic_tap_seq=0
+            b171 = FakeBoardPort(proto=5, version=(1 << 16) | 71, partitioned=True)
+            c171 = BoardDaemonCore(lambda: pl.Link(b171, timeout=0.02, tries=2), pathlib.Path(td) / "v171")
+            c171.connect_and_reconcile()
+            st71 = c171.handle_request(self.web, {"op": "get_status"})["data"]
+            self.assertFalse(st71["capabilities"]["shot_mic_telemetry"])
+            self.assertEqual(st71["mic_tap_seq"], 0)
+            self.assertEqual(c171.handle_request(self.web, {"op": "get_shot_mic"})["error"], "CAPABILITY_UNAVAILABLE")
+
+            # 2) Firmware 1.72: exposes mic_tap_seq/last_tap_ms, mic_backup/probe flags, and seq-matched LINK_SHOT_MIC
+            b172 = FakeBoardPort(proto=5, version=(1 << 16) | 72, partitioned=True)
+            b172.mic_tap_seq = 7
+            b172.last_tap_ms = 42310
+            # Build a live mic_backup shot report (seq=12, flags = LIVE | FALLBACK | MIC_BACKUP = 0x4C, n_pulses=1)
+            b172.shot_report_payload = struct.pack(
+                pl.SHOT_HDR,
+                0, 12, 99000,
+                pl.SHOT_F_LIVE | pl.SHOT_F_FALLBACK | pl.SHOT_F_MIC_BACKUP,
+                1, 0, 0, 0, 0x0040, 0, 0, 0, 0, 0, 0, 1850000,
+                pl.SHOT_NO_LUT_BIN, 0, 0, 0, 1,
+            ) + struct.pack(pl.SHOT_PULSE, 0, 10, 9000)
+            b172.shot_mic_payload = struct.pack(
+                pl.SHOT_MIC_FMT,
+                0, 12,
+                pl.MIC_F_VALID | pl.MIC_F_ONSET_VALID | pl.MIC_F_BACKUP,
+                0,  # driver
+                2048, 910, 16 * 12, 350, 1820,
+            )
+            c172 = BoardDaemonCore(lambda: pl.Link(b172, timeout=0.02, tries=2), pathlib.Path(td) / "v172")
+            c172.connect_and_reconcile()
+            st72 = c172.handle_request(self.web, {"op": "get_status"})["data"]
+            self.assertTrue(st72["capabilities"]["shot_mic_telemetry"])
+            self.assertEqual(st72["mic_tap_seq"], 7)
+            self.assertEqual(st72["last_tap_ms"], 42310)
+
+            rep = c172.handle_request(self.cam, {"op": "get_shot_report"})["data"]
+            self.assertTrue(rep["mic_backup"])
+            self.assertFalse(rep["probe"])
+            self.assertEqual(rep["mic"]["seq"], 12)
+            self.assertEqual(rep["mic"]["backup_pat"], "driver")
+            self.assertEqual(rep["mic"]["peak_dev"], 910)
+            self.assertEqual(rep["mic"]["mic_onset_lead_us"], 1820)
+
+            # Sequence mismatch in LINK_SHOT_MIC must NEVER attach stale mic data to a newer shot!
+            b172.shot_mic_payload = struct.pack(pl.SHOT_MIC_FMT, 0, 11, pl.MIC_F_VALID, 0, 2048, 500, 160, 350, 1200)
+            rep_mm = c172.handle_request(self.cam, {"op": "get_shot_report"})["data"]
+            self.assertNotIn("mic", rep_mm)
+
+            # Dedicated get_shot_mic RPC works directly on 1.72
+            mic_rpc = c172.handle_request(self.web, {"op": "get_shot_mic"})
+            self.assertTrue(mic_rpc["ok"], mic_rpc)
+            self.assertEqual(mic_rpc["data"]["seq"], 11)
 
 
 if __name__ == "__main__":

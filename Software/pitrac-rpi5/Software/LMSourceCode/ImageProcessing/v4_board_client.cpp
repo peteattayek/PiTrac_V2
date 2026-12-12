@@ -409,6 +409,18 @@ bool ParseBoardStatusResponseJson(const std::string& resp_json, BoardStatusSnaps
         caps ? caps->Find("live_strobe_attestation") : data->Find("live_strobe_attestation"), false);
     status_out.binary_shot_report = GetBoolVal(
         caps ? caps->Find("binary_shot_report") : data->Find("binary_shot_report"), false);
+    status_out.shot_mic_telemetry = GetBoolVal(
+        caps ? caps->Find("shot_mic_telemetry") : data->Find("shot_mic_telemetry"), false);
+    int64_t tap_seq = 0;
+    if (TryGetInt64Val(data->Find("mic_tap_seq"), tap_seq) && tap_seq >= 0 &&
+        tap_seq <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        status_out.mic_tap_seq = static_cast<uint32_t>(tap_seq);
+    }
+    int64_t tap_ms = 0;
+    if (TryGetInt64Val(data->Find("last_tap_ms"), tap_ms) && tap_ms >= 0 &&
+        tap_ms <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        status_out.last_tap_ms = static_cast<uint32_t>(tap_ms);
+    }
     status_out.fw_version_str = GetStringVal(
         caps ? caps->Find("fw_version_str") : data->Find("fw_version_str"), "");
 
@@ -528,6 +540,38 @@ bool ParseShotReportResponseJson(
     rep.used_fallback = GetBoolVal(data->Find("used_fallback"), false);
     rep.interval_uncertain = GetBoolVal(data->Find("interval_uncertain"), false);
     rep.late_trigger = GetBoolVal(data->Find("late"), false);
+    rep.mic_backup = GetBoolVal(data->Find("mic_backup"), false);
+    rep.is_probe = GetBoolVal(data->Find("probe"), false);
+
+    if (const auto* mic_node = data->Find("mic"); mic_node && mic_node->type == RpcJsonVal::Type::kObject) {
+        ShotMicTelemetry mt{};
+        int64_t mv = 0;
+        if (TryGetInt64Val(mic_node->Find("seq"), mv) && mv >= 0 &&
+            mv <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+            mt.seq = static_cast<uint32_t>(mv);
+        }
+        mt.valid = GetBoolVal(mic_node->Find("valid"), false);
+        mt.onset_valid = GetBoolVal(mic_node->Find("onset_valid"), false);
+        mt.conv_err = GetBoolVal(mic_node->Find("conv_err"), false);
+        mt.mic_backup = GetBoolVal(mic_node->Find("mic_backup"), false);
+        mt.backup_pat = GetStringVal(mic_node->Find("backup_pat"), "");
+        if (TryGetInt64Val(mic_node->Find("baseline"), mv) && mv >= 0 && mv <= 65535) {
+            mt.baseline = static_cast<uint16_t>(mv);
+        }
+        if (TryGetInt64Val(mic_node->Find("peak_dev"), mv) && mv >= 0 && mv <= 65535) {
+            mt.peak_dev = static_cast<uint16_t>(mv);
+        }
+        mt.rms = GetDoubleVal(mic_node->Find("rms"), 0.0);
+        if (TryGetInt64Val(mic_node->Find("onset_thresh"), mv) && mv >= 0 && mv <= 65535) {
+            mt.onset_thresh = static_cast<uint16_t>(mv);
+        }
+        if (TryGetInt64Val(mic_node->Find("mic_onset_lead_us"), mv) &&
+            mv >= std::numeric_limits<int32_t>::min() &&
+            mv <= std::numeric_limits<int32_t>::max()) {
+            mt.mic_onset_lead_us = static_cast<int32_t>(mv);
+        }
+        rep.mic = std::move(mt);
+    }
 
     rep.observed_monotonic_ns = GetInt64Val(data->Find("observed_monotonic_ns"), 0);
     ParsePulsesArray(data->Find("pulses"), live_mode, rep.scheduled_pulses);

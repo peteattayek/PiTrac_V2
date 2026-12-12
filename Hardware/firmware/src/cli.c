@@ -42,7 +42,7 @@
 #include <math.h>
 
 #define CLI_MAX_LINE 96
-#define CLI_MAX_ARGS 8
+#define CLI_MAX_ARGS 20
 
 // Fitted by `cal model`; consumed by `scan carrier`. Persisted by `cfg save`
 // and restored by cli_init().
@@ -139,8 +139,9 @@ static bool parse_i32(const char *s, int32_t *out) {
 static bool parse_float(const char *s, float *out) {
     if (!s || !*s) return false;
     char *end = NULL;
+    errno = 0;
     float v = strtof(s, &end);
-    if (end == s || *end != '\0' || !isfinite(v)) return false;
+    if (end == s || *end != '\0' || errno == ERANGE || !isfinite(v)) return false;
     *out = v;
     return true;
 }
@@ -164,185 +165,35 @@ static void bad_rate(const char *got) {
 }
 
 static const char *k_help =
-    "\n"
-    "PiTrac RP2354 bench CLI\n"
-    "  help                       this text\n"
-    "  id                         firmware + chip identity\n"
-    "  stat [reset]               power state, rails, faults, superloop latency\n"
-    "  pins                       read every signal pin\n"
-    "  hist                       halt telemetry (Phase 8.6): boots, Pi shutdowns,\n"
-    "                             Pi down unrequested, power cuts to a Pi, faults\n"
-    "  hist clear confirm         zero the counters (to flash after 10 s in STANDBY)\n"
-    "  link                       the Pi serial link (UART1, J8.8/J8.10): lines, counters\n"
-    "                             The Pi can run ANY command here over the link\n"
-    "                             ('pitrac-link cli'), under the same guards; it shows\n"
-    "                             here as '[pi] <command>', and a key asks it to stop.\n"
-    "                             From the Pi, forceoff / reset force / bootsel force /\n"
-    "                             adc5vcal <v> / fault clear in FAULT need 'confirm'\n"
-    "                             (they can cut the Pi's own power), and 'off' runs\n"
-    "                             only in RUNNING, as the orderly shutdown\n"
-    "  upd                        firmware version, A/B partitions, the partner image,\n"
-    "                             a staged update from the Pi, the last update's result\n"
-    "  upd abort                  discard a staged update; cancel a pending\n"
-    "                             power-on of the Pi after an update\n"
-    "\n"
-    "  adc <ch> [n]               oversampled read (ch: 0,1,2,5,7)\n"
-    "  adc ringtest [n]           switch the ring IDLE -> BURST n times (1-200, default\n"
-    "                             3), as a live strobe firing does: time when ADC0\n"
-    "                             samples arrive, and check the coverage relation\n"
-    "                             (samples x cycles/sample = SysTick). Fires nothing.\n"
-    "  adc5v                      +5V_IN in volts (divider + cal applied)\n"
-    "  adc5vcal <measured_volts>  trim the +5V_IN scale against a DMM\n"
-    "  capture <mask> <n> <rate> [id=<n>]\n"
-    "                             block capture -> CSV. mask is a channel bitmask;\n"
-    "                             rate " CLI_XSTR(ADC_RATE_MIN_HZ) "-" CLI_XSTR(ADC_RATE_MAX_HZ)
-    " Hz (the header gives the rate the ADC ran at)\n"
-    "                             A key stops the print-out, not the n/rate s of\n"
-    "                             acquisition before it (refused over 0.5 s with\n"
-    "                             the watchdog armed)\n"
-    "  capture trig <ch> [thr] [rate] [pre%] [tmo_s] [id=<n>]\n"
-    "                             TRIGGERED single shot. Runs the DMA in a ring\n"
-    "                             and stops AFTER the trigger, so the buffer holds\n"
-    "                             the baseline and the leading edge. 80 codes,\n"
-    "                             500 ksps, 25% pre-trigger, 30 s by default.\n"
-    "                             e.g. 'capture 0x20 2000 250000' = ADC5 @ 250 ksps\n"
-    "                             id=<n>: printed back in the header as id=<8 hex>,\n"
-    "                             so a tool can tell its record from another's\n"
-    "  adcmode off|idle|armed|burst\n"
-    "\n"
-    "  on                         request power on from STANDBY (USB guard applies)\n"
-    "                             refused elsewhere; never queues a later restart.\n"
-    "  off                        request orderly shutdown\n"
-    "  forceoff                   drop the latch immediately\n"
-    "  pisim                      show the simulated-Pi input levels and J8.37\n"
-    "\n"
-    "  gpio <n>                   read a pin\n"
-    "  gpio <n> <0|1>             drive a pin (outputs only; guarded). GPIO10, the\n"
-    "                             camera trigger: high only with the rail up, no\n"
-    "                             fault and no handshake running\n"
-    "  led r|y <0|1>              on-board status LEDs (+3V3, work in standby)\n"
-    "  panel pwr <0-100|auto>     power LED on J7 (needs the +5V rail latched)\n"
-    "  panel rdy <0-100|auto>     ready LED on J7: on/off only, >= 50 lights it\n"
-    "                             (GPIO12 gave PWM slice 6 to the strobe gate, A7)\n"
-    "  panel test                 ramp both LEDs 0->100->0 for a current check\n"
-    "  panel pattern <p|auto>     force a ring pattern; p = off powering booting\n"
-    "                             running shutdown fault\n"
-    "  panel demo                 play every pattern in turn, ~4 s each. A key stops\n"
-    "                             this or 'panel test'; the LEDs go back to automatic\n"
-    "\n"
-    "\n"
-    "  -- Phase 2: beam (needs the +5V rail up) --\n"
-    "  beam                       show carrier/demod state\n"
-    "  beam on | off\n"
-    "  beam freq <hz>             use 104166 (actual 104166.67 Hz, TOP=1439)\n"
-    "                             fixed carrier for every board; 25% at level 360.\n"
-    "                             1000-200000 Hz: no path sets the carrier outside it\n"
-    "  beam duty <pct>            IMMEDIATE. Refused over 25%: the PWM pin's high time\n"
-    "                             is held to a quarter of the period (the operating\n"
-    "                             limit, CR-12). 'beam ramp' above ~5%.\n"
-    "  beam ramp <pct> [step_ms]  gradual, 1% steps -- watch temps as it climbs.\n"
-    "                             A key stops it where it is\n"
-    "  beam phase <ticks>         demod offset, 0..TOP (1 tick = 6.67 ns = 0.25 deg)\n"
-    "  beam clamp                 1 kHz / 25% (250 us high) -- scope TP5 to measure\n"
-    "                             the U9 clamp (Q1)\n"
-    "  beam sweep <f0> <f1> <n> <dwell_ms>   duty-fidelity sweep (Q2); a key stops it.\n"
-    "                             The pin's duty never passes 25% at any frequency\n"
-    "\n"
-    "\n"
-    "  -- Phase 3: detection (needs the +5V rail up) --\n"
-    "  threshold                  show threshold DAC + comparator state\n"
-    "  threshold duty <pct>       set Threshold_DC via GPIO44 (TP8 = 3.3V x duty)\n"
-    "  threshold volts <v>\n"
-    "  threshold sweep [lo] [hi] [steps]   find the comparator flip point (3.5)\n"
-    "  hpf                        show baseline mode (TRACK / HOLD)\n"
-    "  hpf track | hpf hold\n"
-    "  hpf test [ms]              per-board polarity + switch-leakage measurement.\n"
-    "                             'hpf' shows this board's saved polarity status.\n"
-    "  detect                     comparator + PIO transit timer status\n"
-    "  detect arm | disarm        start/stop the PIO edge timer; arm resets counters.\n"
-    "                             HPF unchanged; use HOLD for ball transits.\n"
-    "  detect coalesce <us>       chatter-merge window (U15 has no hysteresis)\n"
-    "  detect path <mm>           beam width; no velocity is reported until set\n"
-    "  detect cond <0|1|2>        tag passes: 0 nominal 1 far 2 low-reflectance\n"
-    "  detect log | stats | clear per-pass CSV / the Phase 4 table / reset\n"
-    "  detect wave [seq]          dump a retained waveform as CSV\n"
-    "\n"
-    "  cfg                        show the saved calibration (carrier, phase, model)\n"
-    "  cfg save                   persist it, with the halt telemetry. Refuses\n"
-    "                             unless the machine is quiet\n"
-    "  cfg default                reset the in-RAM copy (does not erase flash)\n"
-    "  level                      LIVE % of full scale at the CURRENT demod phase:\n"
-    "                             an approximate aiming aid. Aim for 50-70 %, then\n"
-    "                             'cal demod' decides: its sweep peak and verdict\n"
-    "  cal demod                  sweep the demod phase and commit it (3.4, ~26 s)\n"
-    "  cal model [f0] [f1] [n]    fit phase vs frequency across a band (~128 s).\n"
-    "                             NOTHING may move for the whole run.\n"
-    "  cal gain <peak> [frac]     solve R98 from a measured transit peak (3.7)\n"
-    "  scan carrier [f0] [f1] [n] verify carrier robustness (3.6, minutes).\n"
-    "                             NOT frequency selection: carrier stays 104166.67 Hz.\n"
-    "                             needs a fitted phase model; run in FINAL geometry.\n"
-    "\n"
-    "  -- Phase 6: strobe. DRY by default (6a/6b): no LED-bank current possible --\n"
-    "  -- LIVE (6c/6d) only after 'strobe live on confirm': REAL LED-BANK CURRENT --\n"
-    "  strobe                     gate DAC, pulse engine, interlocks, live state, limits\n"
-    "  strobe gate <pct>          current-setpoint DAC 0-100 %; TP3 ~ 3 x DAC volts.\n"
-    "                             dry: raised only while no pulse can start.\n"
-    "                             live: at most ~3 % above the highest level already\n"
-    "                             fired and measured, under the ~70 % ceiling, and\n"
-    "                             under the session cap once 'strobe cal' has solved\n"
-    "  strobe pulse <us>          ONE pulse, " CLI_XSTR(STROBE_MIN_WIDTH_US) "-"
-                                  CLI_XSTR(STROBE_SW_MAX_US) " us. dry: needs the gate at 0.\n"
-    "  strobe burst <w> <gap> <n> uniform PIO/DMA burst: gap "
-                                  CLI_XSTR(STROBE_MIN_GAP_US) "-" CLI_XSTR(STROBE_MAX_GAP_US)
-                                  " us, n <= " CLI_XSTR(STROBE_BURST_MAX_PULSES) ",\n"
-    "                             burst charge limit at the design current\n"
-    "  strobe clamptest <us>      ONE pulse over " CLI_XSTR(STROBE_SW_MAX_US) ", up to "
-                                  CLI_XSTR(STROBE_CLAMPTEST_MAX_US) " us: U5 clamp (6a.1).\n"
-    "                             live (6d): only at a level that measured 0.5-2.5 A\n"
-    "  strobe sched <m/s> [fire]  section-15 schedule; 'fire' runs it (dry or live)\n"
-    "  strobe prof <mode> ...     WP1 pattern inspector (NEVER fires): lut | short |\n"
-    "                             mixed | driver | putter (widths, gaps, charge, span)\n"
-    "  strobe off                 gate to 0, engine stopped, GPIO25 low, live mode off\n"
-    "  strobe live                live state: staircase, budget, why it last ended\n"
-    "  strobe live on [confirm]   'on' prints the checklist; 'on confirm' ARMS live\n"
-    "                             mode (from gate 0; arms the watchdog unless a Pi is\n"
-    "                             powered; limits the CLI)\n"
-    "  strobe live off            leave live mode: gate 0, engine stopped\n"
-    "                             live: every firing is read back on ADC0. Overcurrent\n"
-    "                             or current outside the pulse latches a fault; a\n"
-    "                             spike, dip or extra pulse ends live mode\n"
-    "  strobe cal [A]             live: solve the gate level for A amps (default 9.0)\n"
-    "                             and set the session cap from it\n"
-    "  strobe wave                last live ADC0 record as CSV, 2 us per sample\n"
-    "\n"
-    "  -- Phase 7: camera handshake (PIO1). J4 is 3.3 V: a Mira220 only through a\n"
-    "  -- TXS0108E module (CR-09). The trigger is driven only with the rail up.\n"
-    "  cam                        handshake engine, trigger + strobe pins (read back),\n"
-    "                             the strobe gate, the last shot\n"
-    "  cam shot [first_us] [m/s] [timeout_us]\n"
-    "                             ONE test shot: trigger high, wait for both strobes,\n"
-    "                             then a DRY burst (the S15 schedule at m/s) fired by\n"
-    "                             the handshake at max(first delay, t_cam), in PIO.\n"
-    "                             Defaults " CLI_XSTR(CAM_SHOT_FIRST_DELAY_US) " us, 70 m/s, "
-                                  CLI_XSTR(CAM_TIMEOUT_US) " us. No strobes\n"
-    "                             by the timeout: the trigger drops, NOTHING fires,\n"
-    "                             CAM_TIMEOUT latches ('fault clear').\n"
-    "  cam trig [first_us] [timeout_us]\n"
-    "                             the handshake alone, no burst (trigger held "
-                                  CLI_XSTR(CAM_TRIG_HOLD_US) " us\n"
-    "                             after FIRE)\n"
-    "\n"
-    "  fault                      show / 'fault clear' (also acks FAULT -> STANDBY)\n"
-    "  reset [force]              soft reset. REFUSED while a Pi may be powered (its\n"
-    "                             3V3 sensed, or a Pi classified) or the board is\n"
-    "                             still POWERING_ON, with the latch closed: a reset\n"
-    "                             drops the latch = hard power cut. Checked again\n"
-    "                             just before the reset, after a 50 ms wait\n"
-    "  bootsel [force]            reboot to USB mass storage (same guard).\n"
-    "                             both disarm the watchdog just before. USB itself\n"
-    "                             cannot reset the board: 1200 baud, picotool -f off\n"
-    "  wdog [on|off]              hardware watchdog. OFF by default -- a reset\n"
-    "                             DROPS THE LATCH. Live strobe mode arms it itself.\n";
+    "\nPiTrac RP2354 bench CLI\n"
+    "  help | id | stat [reset] | pins | hist [clear confirm] | link | upd [abort]\n"
+    "   Pi link runs any cmd under same guards; power-cut cmds (forceoff, reset force,\n"
+    "   bootsel force, adc5vcal, fault clear in FAULT) need trailing 'confirm'.\n"
+    "  adc <ch> [n] | adc ringtest [n] | adc5v | adc5vcal <V> | adcmode off|idle|armed|burst\n"
+    "  capture <mask> <n> <rate> [id=<n>] | capture trig <ch> [thr] [rate] [pre%] [tmo_s] [id=<n>]\n"
+    "  on (USB guard) | off (orderly in RUNNING) | forceoff (drops +5V latch) | pisim\n"
+    "  gpio <n> [0|1] | led r|y <0|1> | panel pwr|rdy <0-100|auto> | panel test|demo|pattern <p|auto>\n"
+    "  -- Beam (<=25% pin duty, CR-12; +5V rail; use 'beam ramp' above ~5% & watch temps) --\n"
+    "  beam [on|off|freq <hz>|duty <pct>|ramp <pct> [ms]|phase <t>|clamp|sweep <f0> <f1> <n> <ms>]\n"
+    "  -- Detection & Calibration --\n"
+    "  threshold [duty <pct>|volts <v>|sweep [lo] [hi] [n]] | hpf [track|hold|test [ms]]\n"
+    "  detect [arm|disarm|coalesce <us>|path <mm>|cond <0-2>|log|stats|clear|wave [seq]]\n"
+    "  cfg [save|default] | level | cal demod|model [f0] [f1] [n]|gain <pk> [frac] | scan carrier [f0] [f1] [n]\n"
+    "  -- Strobe (DRY default; LIVE only after 'strobe live on confirm'; GPIO27=0) --\n"
+    "  strobe [off|gate <pct>|pulse <" CLI_XSTR(STROBE_MIN_WIDTH_US) "-" CLI_XSTR(STROBE_SW_MAX_US) ">|"
+    "burst <w> <gap " CLI_XSTR(STROBE_MIN_GAP_US) "-" CLI_XSTR(STROBE_MAX_GAP_US) "> <n<="
+    CLI_XSTR(STROBE_BURST_MAX_PULSES) ">]\n"
+    "  strobe clamptest <us> (live 6d: only at gate level measured 0.5-2.5 A) | sched <m/s> [fire] | prof <...>\n"
+    "  strobe live [on [confirm]|off] ('on' prints checklist; ADC0 readback per firing) | cal [A] | wave\n"
+    "  -- Camera (J4 3.3V: Mira220 via TXS0108E only, CR-09) & Shot --\n"
+    "  cam [shot [first_us] [m/s] [tmo_us] | trig [first_us] [tmo_us]]\n"
+    "  shot [arm [live]|disarm|last|cfg ...|mic ...|pat ...|param ...|probe [5..15]]\n"
+    "   mic: off|log|tap_reset|backup <us> <pat>|preset <club>|thresh <dev> [snr] [rise_us]\n"
+    "   pat: custom [clear|add <g> <w>..|<w0> [g0 w1..]] | gaps [default|<mm>..] | default | <k> <v>\n"
+    "   param: [list|default|tap_reset|<name> <val>] (runtime-only, SHOT_IDLE)\n"
+    "  fault [clear] | reset [force] | bootsel [force] | wdog [on|off]\n"
+    "   Any reset DROPS the +5V latch. Plain reset/bootsel are guarded; force bypasses the Pi guard.\n"
+    "   A watchdog expiry is also a hard Pi power cut. Leave wdog off with a powered Pi.\n";
 
 // ---------------------------------------------------------------------------
 
@@ -538,6 +389,13 @@ static void cmd_stat(void) {
            (unsigned long)telemetry_get(TELE_PI_DOWN_UNREQ),
            (unsigned long)telemetry_get(TELE_PI_POWER_CUT),
            (unsigned long)telemetry_get(TELE_FAULTS));
+    {
+        shot_mic_tap_t tap;
+        shot_mic_tap_status(&tap);
+        printf("mic_tap  : seq=%lu  last=%lu ms%s\n",
+               (unsigned long)tap.seq, (unsigned long)tap.last_tap_ms,
+               tap.ready ? "" : " (warming)");
+    }
     {
         pitrac_loop_stats_t ls;
         pitrac_loop_stats(&ls);
@@ -1655,10 +1513,13 @@ static void cmd_cfg(int argc, char **argv) {
                     if (apply_mask & CFG_DEF_THRESH)   cfg_apply_threshold();
                     if (apply_mask & CFG_DEF_SHOT) {
                         // cfg_apply_shot() reconstructs a config from flash defaults;
-                        // runtime-only controls are not part of that transaction.
+                        // preserve runtime-only controls and custom profile cleanly.
                         shot_runtime_cfg_t saved_rt;
+                        strobe_profile_t   saved_custom;
                         shot_get_runtime_cfg(&saved_rt);
+                        saved_custom = shot_cfg()->custom;
                         cfg_apply_shot();
+                        if (saved_custom.count > 0u) (void)shot_set_custom_profile(&saved_custom);
                         shot_set_runtime_cfg(&saved_rt);
                     }
                 }
@@ -3004,10 +2865,12 @@ static void cmd_strobe_prof(int argc, char **argv) {
     float v = 40.0f;
 
     if (!strcmp(mode, "lut")) {
-        strobe_pattern_cfg_default(&cfg, STROBE_PAT_LUT);
-        if (argc < 4 || argc > 6 || !parse_float_in(argv[3], STROBE_V_MIN_MPS, STROBE_V_MAX_MPS, &v)) {
-            printf("usage: strobe prof lut <m/s %.0f-%.0f> [rh|lh] [slot0]\n",
-                   (double)STROBE_V_MIN_MPS, (double)STROBE_V_MAX_MPS);
+        shot_fill_pattern_cfg(&cfg, STROBE_PAT_LUT);
+        const float min_v = (cfg.putter_vmin_mps < STROBE_V_MIN_MPS)
+                          ? cfg.putter_vmin_mps : STROBE_V_MIN_MPS;
+        if (argc < 4 || argc > 6 || !parse_float_in(argv[3], min_v, STROBE_V_MAX_MPS, &v)) {
+            printf("usage: strobe prof lut <m/s %.1f-%.0f> [rh|lh] [slot0]\n",
+                   (double)min_v, (double)STROBE_V_MAX_MPS);
             return;
         }
         if (argc >= 5) {
@@ -3020,7 +2883,7 @@ static void cmd_strobe_prof(int argc, char **argv) {
             else { bad_arg("option", argv[5], "slot0"); return; }
         }
     } else if (!strcmp(mode, "short")) {
-        strobe_pattern_cfg_default(&cfg, STROBE_PAT_SHORT);
+        shot_fill_pattern_cfg(&cfg, STROBE_PAT_SHORT);
         if (argc < 4 || argc > 7 || !parse_float_in(argv[3], STROBE_V_MIN_MPS, STROBE_V_MAX_MPS, &v)) {
             printf("usage: strobe prof short <m/s> [w_us 0=auto] [spacing_mm] [count]\n");
             return;
@@ -3036,13 +2899,14 @@ static void cmd_strobe_prof(int argc, char **argv) {
                 return;
             }
             cfg.spacing_um = (uint32_t)lroundf(sp_mm * 1000.0f);
+            cfg.force_uniform = true;
         }
         if (argc == 7 && !parse_u32_in(argv[6], 1u, STROBE_PROFILE_MAX_PULSES, &cfg.count)) {
             bad_arg("count", argv[6], "1-16");
             return;
         }
     } else if (!strcmp(mode, "mixed")) {
-        strobe_pattern_cfg_default(&cfg, STROBE_PAT_MIXED);
+        shot_fill_pattern_cfg(&cfg, STROBE_PAT_MIXED);
         if (argc < 4 || argc > 8 || !parse_float_in(argv[3], STROBE_V_MIN_MPS, STROBE_V_MAX_MPS, &v)) {
             printf("usage: strobe prof mixed <m/s> [n_short] [w_short] [n_long] [w_long]\n");
             return;
@@ -3062,6 +2926,7 @@ static void cmd_strobe_prof(int argc, char **argv) {
     } else if (!strcmp(mode, "driver") || !strcmp(mode, "putter")) {
         strobe_pattern_cfg_default(&cfg, STROBE_PAT_UPSTREAM);
         cfg.upstream_kind = (mode[0] == 'p') ? STROBE_UPSTREAM_PUTTER : STROBE_UPSTREAM_DRIVER;
+        cfg.short_width_us = (mode[0] == 'p') ? shot_proto()->putter_w : shot_proto()->driver_w;
         if (argc > 4 || (argc == 4 && !parse_u32_in(argv[3], (uint32_t)STROBE_MIN_WIDTH_US,
                                                     (uint32_t)STROBE_SW_MAX_US, &cfg.short_width_us))) {
             printf("usage: strobe prof %s [w_us 5-100]\n", mode);
@@ -3086,16 +2951,20 @@ static void cmd_strobe_prof(int argc, char **argv) {
            (unsigned long)r.profile.span_us, (unsigned long)strobe_profile_duration_us(&r.profile),
            (double)r.profile.charge_mc);
     if (cfg.mode == STROBE_PAT_LUT) {
+        const char *fb_tag = !r.used_fallback ? "(no bin)"
+            : (v >= cfg.putter_vmin_mps && v < cfg.putter_vmax_mps)
+              ? "(FALLBACK -> upstream putter)"
+              : "(FALLBACK -> upstream driver)";
         if (r.lut_bin == STROBE_LUT_NO_BIN) {
             if (r.lut_attempted_bin != STROBE_LUT_NO_BIN) {
                 printf("           lut applied=none attempted=%lu flags=0x%02x %s  slot0_off=%lu us  sha=%.12s\n",
                        (unsigned long)r.lut_attempted_bin, (unsigned)r.lut_flags,
-                       r.used_fallback ? "(FALLBACK -> upstream driver)" : "(no bin)",
+                       fb_tag,
                        (unsigned long)r.first_slot_offset_us, strobe_lut_source_sha256());
             } else {
                 printf("           lut applied=none flags=0x%02x %s  slot0_off=%lu us  sha=%.12s\n",
                        (unsigned)r.lut_flags,
-                       r.used_fallback ? "(FALLBACK -> upstream driver)" : "(no bin)",
+                       fb_tag,
                        (unsigned long)r.first_slot_offset_us, strobe_lut_source_sha256());
             }
         } else {
@@ -3413,17 +3282,497 @@ static void run_test_shot(const shot_test_req_t *q) {
     if (r) print_shot(r);
 }
 
+static bool parse_mic_backup_pat(const char *s, shot_mic_backup_pat_t *out) {
+    if (!s || !out) return false;
+    if      (!strcmp(s, "driver")) *out = SHOT_MIC_PAT_DRIVER;
+    else if (!strcmp(s, "iron"))   *out = SHOT_MIC_PAT_IRON;
+    else if (!strcmp(s, "wedge"))  *out = SHOT_MIC_PAT_WEDGE;
+    else if (!strcmp(s, "short"))  *out = SHOT_MIC_PAT_SHORT;
+    else if (!strcmp(s, "mixed"))  *out = SHOT_MIC_PAT_MIXED;
+    else if (!strcmp(s, "putter")) *out = SHOT_MIC_PAT_PUTTER;
+    else if (!strcmp(s, "custom")) *out = SHOT_MIC_PAT_CUSTOM;
+    else return false;
+    return true;
+}
+
+static void print_mic_mode_field(const shot_cfg_t *c) {
+    if (c->mic_mode == SHOT_MIC_BACKUP) {
+        printf("backup(%luus,%s)", (unsigned long)c->mic_grace_us,
+               shot_mic_backup_pat_name(c->mic_backup_pat));
+    } else {
+        printf("%s", c->mic_diag ? "log" : "off");
+    }
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void cmd_shot_mic(int argc, char **argv) {
+    const shot_cfg_t *sc = shot_cfg();
+    if (argc == 2) {
+        shot_mic_diag_t md;
+        shot_mic_tap_t  tap;
+        shot_mic_diag_status(&md);
+        shot_mic_tap_status(&tap);
+        printf("mic mode   : ");
+        print_mic_mode_field(sc);
+        printf("\n");
+        printf("mic thresh : min_dev=%u codes  snr=%ux  rise_max=%u us\n",
+               (unsigned)sc->mic_min_dev, (unsigned)sc->mic_snr_mult,
+               (unsigned)sc->mic_rise_max_us);
+        {
+            const uint32_t rms10 = ((uint32_t)md.quiet_rms_x16 * 10u + 8u) / 16u;
+            printf("mic armed  : ready=%d grace=%d base=%u rms=%lu.%lu thr=%u pre=%u last_pk=%u onsets=%lu slow_rej=%lu\n",
+                   md.ready ? 1 : 0, md.grace_active ? 1 : 0,
+                   (unsigned)md.baseline,
+                   (unsigned long)(rms10 / 10u), (unsigned long)(rms10 % 10u),
+                   (unsigned)md.thr_peak, (unsigned)md.thr_pre,
+                   (unsigned)md.last_peak_dev,
+                   (unsigned long)md.onsets, (unsigned long)md.slow_rejected);
+        }
+        {
+            const uint32_t trms10 = ((uint32_t)tap.quiet_rms_x16 * 10u + 8u) / 16u;
+            printf("mic tap    : seq=%lu last=%lu ms ready=%d base=%u rms=%lu.%lu thr=%u last_pk=%u\n",
+                   (unsigned long)tap.seq, (unsigned long)tap.last_tap_ms,
+                   tap.ready ? 1 : 0, (unsigned)tap.baseline,
+                   (unsigned long)(trms10 / 10u), (unsigned long)(trms10 % 10u),
+                   (unsigned)tap.thr_peak, (unsigned)tap.last_peak_dev);
+        }
+        return;
+    }
+
+    if (shot_state() != SHOT_IDLE) {
+        printf("REFUSED: disarm shot first (shot is %s).\n", shot_state_name(shot_state()));
+        return;
+    }
+
+    shot_runtime_cfg_t rt;
+    shot_get_runtime_cfg(&rt);
+
+    if (argc == 3 && !strcmp(argv[2], "off")) {
+        rt.mic_mode = SHOT_MIC_OFF;
+        rt.mic_diag = false;
+    } else if (argc == 3 && !strcmp(argv[2], "log")) {
+        rt.mic_mode = SHOT_MIC_LOG;
+        rt.mic_diag = true;
+    } else if (argc == 3 && !strcmp(argv[2], "tap_reset")) {
+        (void)shot_mic_tap_reset();
+        printf("mic tap counter reset.\n");
+        return;
+    } else if (argc == 5 && !strcmp(argv[2], "backup")) {
+        uint32_t grace_us = 0u;
+        shot_mic_backup_pat_t pat = SHOT_MIC_PAT_DRIVER;
+        if (!parse_u32_in(argv[3], SHOT_MIC_GRACE_MIN_US, SHOT_MIC_GRACE_MAX_US, &grace_us)) {
+            bad_arg("grace_us", argv[3], "200..25000 us");
+            return;
+        }
+        if (!parse_mic_backup_pat(argv[4], &pat)) {
+            bad_arg("pattern", argv[4], "driver|iron|wedge|short|mixed|putter|custom");
+            return;
+        }
+        if (pat == SHOT_MIC_PAT_CUSTOM && !shot_custom_valid()) {
+            printf("REFUSED: custom profile empty/invalid; set 'shot pat custom ...' first.\n");
+            return;
+        }
+        rt.mic_mode       = SHOT_MIC_BACKUP;
+        rt.mic_diag       = true;
+        rt.mic_grace_us   = grace_us;
+        rt.mic_backup_pat = pat;
+    } else if (argc == 4 && !strcmp(argv[2], "preset")) {
+        if (!strcmp(argv[3], "driver")) {
+            rt.mic_mode       = SHOT_MIC_BACKUP;
+            rt.mic_diag       = true;
+            rt.mic_grace_us   = SHOT_MIC_GRACE_DRIVER_US;
+            rt.mic_backup_pat = SHOT_MIC_PAT_DRIVER;
+        } else if (!strcmp(argv[3], "iron")) {
+            rt.mic_mode       = SHOT_MIC_BACKUP;
+            rt.mic_diag       = true;
+            rt.mic_grace_us   = SHOT_MIC_GRACE_IRON_US;
+            rt.mic_backup_pat = SHOT_MIC_PAT_IRON;
+        } else if (!strcmp(argv[3], "wedge")) {
+            rt.mic_mode       = SHOT_MIC_BACKUP;
+            rt.mic_diag       = true;
+            rt.mic_grace_us   = SHOT_MIC_GRACE_WEDGE_US;
+            rt.mic_backup_pat = SHOT_MIC_PAT_WEDGE;
+        } else if (!strcmp(argv[3], "putter")) {
+            rt.mic_mode       = SHOT_MIC_LOG;
+            rt.mic_diag       = true;
+        } else {
+            bad_arg("preset", argv[3], "driver|iron|wedge|putter");
+            return;
+        }
+    } else if ((argc >= 4 && argc <= 6) && !strcmp(argv[2], "thresh")) {
+        uint32_t mdev = rt.mic_min_dev;
+        uint32_t snr  = rt.mic_snr_mult;
+        uint32_t rise = rt.mic_rise_max_us;
+        if (!parse_u32_in(argv[3], DETECT_MIC_STREAM_MIN_DEV_MIN, DETECT_MIC_STREAM_MIN_DEV_MAX, &mdev)) {
+            bad_arg("min_dev", argv[3], "12..2000 codes");
+            return;
+        }
+        if (argc >= 5 && !parse_u32_in(argv[4], DETECT_MIC_STREAM_SNR_MIN, DETECT_MIC_STREAM_SNR_MAX, &snr)) {
+            bad_arg("snr", argv[4], "3..32");
+            return;
+        }
+        if (argc >= 6 && !parse_u32_in(argv[5], DETECT_MIC_STREAM_RISE_MAX_MIN, DETECT_MIC_STREAM_RISE_MAX_MAX, &rise)) {
+            bad_arg("rise_us", argv[5], "100..20000 us");
+            return;
+        }
+        rt.mic_min_dev     = (uint16_t)mdev;
+        rt.mic_snr_mult    = (uint8_t)snr;
+        rt.mic_rise_max_us = (uint16_t)rise;
+    } else {
+        printf("usage: shot mic [off|log|tap_reset|backup <200..25000> <driver|iron|wedge|short|mixed|putter|custom>|preset <driver|iron|wedge|putter>|thresh <12..2000> [3..32] [100..20000]]\n");
+        return;
+    }
+
+    shot_set_runtime_cfg(&rt);
+    printf("shot mic updated (runtime-only): ");
+    print_mic_mode_field(shot_cfg());
+    printf("  thresh=%u/%ux/%uus\n",
+           (unsigned)shot_cfg()->mic_min_dev,
+           (unsigned)shot_cfg()->mic_snr_mult,
+           (unsigned)shot_cfg()->mic_rise_max_us);
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void cmd_shot_probe(int argc, char **argv) {
+    uint32_t w = SHOT_PROBE_WIDTH_DEFAULT_US;
+    if (argc > 3 || (argc == 3 && !parse_u32_in(argv[2], SHOT_PROBE_WIDTH_MIN_US,
+                                                SHOT_PROBE_WIDTH_MAX_US, &w))) {
+        printf("usage: shot probe [width_us %u..%u]   (default %u us, live mode only)\n",
+               (unsigned)SHOT_PROBE_WIDTH_MIN_US, (unsigned)SHOT_PROBE_WIDTH_MAX_US,
+               (unsigned)SHOT_PROBE_WIDTH_DEFAULT_US);
+        return;
+    }
+    shot_probe_err_t err = SHOT_PROBE_OK;
+    uint32_t wait_ms = 0u;
+    if (!shot_probe_start(w, &err, &wait_ms)) {
+        if (err == SHOT_PROBE_ERR_RATE_LIMIT) {
+            printf("REFUSED: %s (wait %lu ms).\n", shot_probe_err_text(err),
+                   (unsigned long)wait_ms);
+        } else if (err == SHOT_PROBE_ERR_STROBE) {
+            printf("REFUSED: %s (%s).\n", shot_probe_err_text(err),
+                   strobe_refusal_text(strobe_live_shot_may_arm()));
+        } else {
+            printf("REFUSED: %s.\n", shot_probe_err_text(err));
+        }
+        return;
+    }
+
+    // Return to normal USB/Pi dispatch immediately. A yield loop consumes
+    // incoming emergency-stop commands as keys/foreign tickets.
+    pi_link_probe_ack();
+}
+
+static void print_shot_param_one(const shot_param_desc_t *d, const shot_proto_t *p) {
+    const uint8_t *src = (const uint8_t *)p + d->off;
+    switch ((shot_param_type_t)d->type) {
+    case SHOT_PT_U8: {
+        uint8_t v = 0u; memcpy(&v, src, sizeof v);
+        printf("%s=%u", d->name, (unsigned)v);
+        break;
+    }
+    case SHOT_PT_UPSTREAM: {
+        uint8_t v = 0u; memcpy(&v, src, sizeof v);
+        printf("%s=%s", d->name, v == (uint8_t)STROBE_UPSTREAM_PUTTER ? "putter" : "driver");
+        break;
+    }
+    case SHOT_PT_U16:
+    case SHOT_PT_U16_ZERO_OR: {
+        uint16_t v = 0u; memcpy(&v, src, sizeof v);
+        printf("%s=%u", d->name, (unsigned)v);
+        break;
+    }
+    case SHOT_PT_U32: {
+        uint32_t v = 0u; memcpy(&v, src, sizeof v);
+        printf("%s=%lu", d->name, (unsigned long)v);
+        break;
+    }
+    case SHOT_PT_F32:
+    case SHOT_PT_F32_ZERO_OR: {
+        float v = 0.0f; memcpy(&v, src, sizeof v);
+        printf("%s=%.2f", d->name, (double)v);
+        break;
+    }
+    }
+}
+
+static void print_shot_params(uint8_t flag_mask) {
+    const shot_proto_t *p = shot_proto();
+    const size_t n = shot_param_count();
+    unsigned col = 0u;
+    for (size_t i = 0u; i < n; i++) {
+        const shot_param_desc_t *d = shot_param_desc(i);
+        if (flag_mask && !(d->flags & flag_mask)) continue;
+        if (col == 0u) printf("  ");
+        else           printf("  ");
+        print_shot_param_one(d, p);
+        col++;
+        if (col >= 4u) {
+            printf("\n");
+            col = 0u;
+        }
+    }
+    if (col != 0u) printf("\n");
+}
+
+static void set_shot_param_cli(const char *name, const char *val_str, uint8_t req_flag) {
+    if (shot_state() != SHOT_IDLE) {
+        printf("REFUSED: disarm shot first (shot is %s).\n", shot_state_name(shot_state()));
+        return;
+    }
+    const shot_param_desc_t *d = shot_param_find(name);
+    if (!d || (req_flag && !(d->flags & req_flag))) {
+        printf("ERR: unknown param '%s'. Nothing was changed.\n", name);
+        return;
+    }
+    shot_param_err_t err = SHOT_PARAM_ERR_RANGE;
+    if (d->type == SHOT_PT_UPSTREAM) {
+        if      (!strcmp(val_str, "driver")) err = shot_param_set_u32(d, (uint32_t)STROBE_UPSTREAM_DRIVER);
+        else if (!strcmp(val_str, "putter")) err = shot_param_set_u32(d, (uint32_t)STROBE_UPSTREAM_PUTTER);
+        else { bad_arg(name, val_str, "driver|putter"); return; }
+    } else if (d->type == SHOT_PT_F32 || d->type == SHOT_PT_F32_ZERO_OR) {
+        float f = 0.0f;
+        if (!parse_float(val_str, &f)) {
+            printf("ERR: %s '%s' -- want %s%.1f..%.1f. Nothing was changed.\n",
+                   name, val_str, d->type == SHOT_PT_F32_ZERO_OR ? "0 or " : "",
+                   (double)d->lo, (double)d->hi);
+            return;
+        }
+        err = shot_param_set_f32(d, f);
+    } else {
+        uint32_t u = 0u;
+        if (!parse_u32(val_str, &u)) {
+            printf("ERR: %s '%s' -- want %s%lu..%lu. Nothing was changed.\n",
+                   name, val_str, d->type == SHOT_PT_U16_ZERO_OR ? "0 or " : "",
+                   (unsigned long)(uint32_t)d->lo, (unsigned long)(uint32_t)d->hi);
+            return;
+        }
+        err = shot_param_set_u32(d, u);
+    }
+    if (err == SHOT_PARAM_OK) {
+        printf("shot param updated (runtime-only): ");
+        print_shot_param_one(d, shot_proto());
+        printf("\n");
+    } else if (err == SHOT_PARAM_ERR_PAIRED) {
+        printf("ERR: %s '%s' violates paired invariant. Nothing was changed.\n", name, val_str);
+    } else if (err == SHOT_PARAM_ERR_STATE) {
+        printf("REFUSED: disarm shot first (shot is %s).\n", shot_state_name(shot_state()));
+    } else {
+        printf("ERR: %s '%s' out of range (%s%.1f..%.1f). Nothing was changed.\n",
+               name, val_str,
+               (d->type == SHOT_PT_U16_ZERO_OR || d->type == SHOT_PT_F32_ZERO_OR) ? "0 or " : "",
+               (double)d->lo, (double)d->hi);
+    }
+}
+
+static void print_custom_profile(const strobe_profile_t *p) {
+    if (!p || p->count == 0u) {
+        printf("custom   : empty\n");
+        return;
+    }
+    printf("custom   : count=%lu span=%lu us charge=%.3f mC  t_rise=",
+           (unsigned long)p->count, (unsigned long)p->span_us, (double)p->charge_mc);
+    for (uint32_t i = 0u; i < p->count; i++) {
+        printf("%s%lu(%lu)", i ? "," : "", (unsigned long)p->t_rise_us[i],
+               (unsigned long)p->width_us[i]);
+    }
+    printf(" us\n");
+}
+
+static void print_pat_gaps(void) {
+    const size_t n = strobe_nonuniform_gap_count();
+    printf("gaps(%u)  :", (unsigned)n);
+    for (size_t i = 0u; i < n; i++) {
+        printf(" %.1f", (double)strobe_nonuniform_gap_um(i) / 1000.0);
+    }
+    printf(" mm\n");
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void cmd_shot_param(int argc, char **argv) {
+    if (argc == 2 || (argc == 3 && !strcmp(argv[2], "list"))) {
+        print_shot_params(0u);
+        return;
+    }
+    if (argc == 3 && !strcmp(argv[2], "default")) {
+        if (!shot_proto_reset(0u)) {
+            printf("REFUSED: disarm shot first (shot is %s).\n", shot_state_name(shot_state()));
+            return;
+        }
+        printf("shot params reset to defaults (runtime-only).\n");
+        return;
+    }
+    if (argc == 3 && !strcmp(argv[2], "tap_reset")) {
+        if (!shot_mic_tap_reset()) {
+            printf("REFUSED: disarm shot first (shot is %s).\n", shot_state_name(shot_state()));
+            return;
+        }
+        printf("mic tap counter reset.\n");
+        return;
+    }
+    if (argc == 4) {
+        set_shot_param_cli(argv[2], argv[3], 0u);
+        return;
+    }
+    printf("usage: shot param [list | default | tap_reset | <name> <val>]\n");
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void cmd_shot_pat(int argc, char **argv) {
+    if (argc == 2) {
+        printf("pat mode : %s\n", strobe_pattern_mode_name(shot_cfg()->pattern_mode));
+        print_shot_params(SHOT_PF_PAT);
+        print_pat_gaps();
+        print_custom_profile(&shot_cfg()->custom);
+        return;
+    }
+    if (argc == 3 && !strcmp(argv[2], "default")) {
+        if (!shot_proto_reset(SHOT_PF_PAT)) {
+            printf("REFUSED: disarm shot first (shot is %s).\n", shot_state_name(shot_state()));
+            return;
+        }
+        printf("shot pat params and gaps reset to defaults (runtime-only).\n");
+        return;
+    }
+    if (argc >= 3 && !strcmp(argv[2], "gaps")) {
+        if (argc == 3) {
+            print_pat_gaps();
+            return;
+        }
+        if (shot_state() != SHOT_IDLE) {
+            printf("REFUSED: disarm shot first (shot is %s).\n", shot_state_name(shot_state()));
+            return;
+        }
+        if (argc == 4 && !strcmp(argv[3], "default")) {
+            strobe_nonuniform_gaps_reset();
+            print_pat_gaps();
+            return;
+        }
+        const size_t n = (size_t)(argc - 3);
+        if (n < STROBE_NONUNIFORM_GAPS_MIN || n > STROBE_NONUNIFORM_GAPS_COUNT) {
+            printf("ERR: want %u..%u gaps (30..200 mm each). Nothing was changed.\n",
+                   (unsigned)STROBE_NONUNIFORM_GAPS_MIN, (unsigned)STROBE_NONUNIFORM_GAPS_COUNT);
+            return;
+        }
+        uint32_t gaps_um[STROBE_NONUNIFORM_GAPS_COUNT];
+        for (size_t i = 0u; i < n; i++) {
+            float mm = 0.0f;
+            if (!parse_float_in(argv[3 + (int)i], 30.0f, 200.0f, &mm)) {
+                bad_arg("gap_mm", argv[3 + (int)i], "30..200 mm");
+                return;
+            }
+            gaps_um[i] = (uint32_t)lroundf(mm * 1000.0f);
+        }
+        if (!strobe_nonuniform_gaps_set(gaps_um, n)) {
+            printf("ERR: invalid gaps. Nothing was changed.\n");
+            return;
+        }
+        print_pat_gaps();
+        return;
+    }
+    if (argc >= 3 && !strcmp(argv[2], "custom")) {
+        if (argc == 3) {
+            print_custom_profile(&shot_cfg()->custom);
+            return;
+        }
+        if (shot_state() != SHOT_IDLE) {
+            printf("REFUSED: disarm shot first (shot is %s).\n", shot_state_name(shot_state()));
+            return;
+        }
+        if (argc == 4 && !strcmp(argv[3], "clear")) {
+            if (!shot_clear_custom_profile()) {
+                printf("REFUSED: custom profile in use by active 'shot mic backup ... custom'.\n");
+            } else {
+                printf("custom profile cleared.\n");
+            }
+            return;
+        }
+        strobe_profile_t cprof;
+        int start_idx = 4;
+        if (!strcmp(argv[3], "add")) {
+            if (argc < 6 || ((argc - 4) & 1) != 0) {
+                printf("ERR: usage: shot pat custom add <g_us> <w_us> [g w ...]. Nothing was changed.\n");
+                return;
+            }
+            if (!shot_custom_valid()) {
+                printf("REFUSED: custom profile is empty; set 'shot pat custom <w0> ...' first.\n");
+                return;
+            }
+            cprof = shot_cfg()->custom;
+        } else {
+            if (((argc - 3) & 1) != 1) {
+                printf("ERR: usage: shot pat custom <w0> [g0 w1 ...]. Nothing was changed.\n");
+                return;
+            }
+            memset(&cprof, 0, sizeof cprof);
+            if (!parse_u32(argv[3], &cprof.width_us[0])) {
+                bad_arg("w0", argv[3], "5..100 us");
+                return;
+            }
+            cprof.count = 1u;
+        }
+        for (int i = start_idx; i + 1 < argc; i += 2) {
+            if (cprof.count >= STROBE_PROFILE_MAX_PULSES) {
+                bad_arg("pulses", argv[i], "1..16 pulses");
+                return;
+            }
+            if (!parse_u32(argv[i], &cprof.gap_us[cprof.count - 1u]) ||
+                !parse_u32(argv[i + 1], &cprof.width_us[cprof.count])) {
+                bad_arg("pulse/gap", argv[i], "integer us");
+                return;
+            }
+            cprof.count++;
+        }
+        const strobe_burst_err_t be = shot_set_custom_profile(&cprof);
+        if (be != STROBE_BURST_OK) {
+            printf("ERR: invalid custom profile (%s). Nothing was changed.\n",
+                   strobe_burst_err_text(be));
+            return;
+        }
+        print_custom_profile(&shot_cfg()->custom);
+        return;
+    }
+    if (argc == 4) {
+        set_shot_param_cli(argv[2], argv[3], SHOT_PF_PAT);
+        return;
+    }
+    printf("usage: shot pat [default | custom [clear|add <g> <w>..|<w0> [g0 w1..]] | gaps [default|<mm0>..] | <name> <val>]\n");
+}
+
 #if defined(__GNUC__)
 __attribute__((noinline))
 #endif
 static void cmd_shot(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "probe")) {
+        cmd_shot_probe(argc, argv);
+        return;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "mic")) {
+        cmd_shot_mic(argc, argv);
+        return;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "param")) {
+        cmd_shot_param(argc, argv);
+        return;
+    }
+    if (argc >= 2 && !strcmp(argv[1], "pat")) {
+        cmd_shot_pat(argc, argv);
+        return;
+    }
     if (argc >= 2 && !strcmp(argv[1], "arm")) {
         static char ack[160]; // keep formatted ticket output off the Core-0 stack
         if (argc == 3 && !strcmp(argv[2], "live")) {
             if (shot_arm_live()) {
                 snprintf(ack, sizeof ack,
                          "shot SETTLING (LIVE, %lu ms HPF_TRACK settle -> armed %s, gate level %u, hand %s, mode %s).\n",
-                         (unsigned long)(SHOT_LIVE_SETTLE_US / 1000u),
+                         (unsigned long)shot_proto()->settle_min_ms,
                          shot_cfg()->armed_hpf_mode == HPF_HOLD ? "hold" : "track",
                          (unsigned)strobe_gate_level(),
                          shot_cfg()->hand == STROBE_HAND_LH ? "LH" : "RH",
@@ -3475,7 +3824,7 @@ static void cmd_shot(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "cfg")) {
         shot_cfg_t c = *shot_cfg();
         if (argc == 2) {
-            printf("shot cfg : hand=%s mode=%s xref=%.2f mm quiet=%lu us min=%lu us tmo=%lu us thr_high=%u thr_low=%u hpf=%s clip=%s clip_max=%u%% clip_derate=%u%% mic=%s path=%.2f mm\n",
+            printf("shot cfg : hand=%s mode=%s xref=%.2f mm quiet=%lu us min=%lu us tmo=%lu us thr_high=%u thr_low=%u hpf=%s clip=%s clip_max=%u%% clip_derate=%u%% mic=",
                    c.hand == STROBE_HAND_LH ? "LH" : "RH",
                    strobe_pattern_mode_name(c.pattern_mode),
                    (double)c.x_ref_mm,
@@ -3487,9 +3836,9 @@ static void cmd_shot(int argc, char **argv) {
                    c.armed_hpf_mode == HPF_HOLD ? "hold" : "track",
                    shot_clip_mode_name(c.clip_mode),
                    (unsigned)c.clip_max_pct,
-                   (unsigned)c.clip_derate_pct,
-                   c.mic_diag ? "log" : "off",
-                   (double)detect_path_mm());
+                   (unsigned)c.clip_derate_pct);
+            print_mic_mode_field(&c);
+            printf(" path=%.2f mm\n", (double)detect_path_mm());
             return;
         }
         // V132-N1: Refuse shot cfg mutations while armed or in flight so
@@ -3506,6 +3855,7 @@ static void cmd_shot(int argc, char **argv) {
                                    !strcmp(argv[2], "clip_derate") || !strcmp(argv[2], "mic");
         if (!runtime_field && (s_cfg_default_mask & CFG_DEF_SHOT)) {
             shot_cfg_default(&c);
+            c.custom = shot_cfg()->custom;
             shot_apply_runtime_cfg(&c, &saved_rt);
         }
         if (argc == 4 && !strcmp(argv[2], "hand")) {
@@ -3535,6 +3885,9 @@ static void cmd_shot(int argc, char **argv) {
             uint32_t us = 0u;
             if (!parse_u32_in(argv[3], 10u, 5000u, &us)) {
                 bad_arg("min", argv[3], "10..5000 us"); return;
+            }
+            if (!detect_adc_transit_window_ok(us, shot_proto()->blocked_max_us)) {
+                bad_arg("min", argv[3], "at least 8 us below blocked_max_us"); return;
             }
             c.min_transit_us = us;
         } else if (argc == 4 && !strcmp(argv[2], "tmo")) {
@@ -3583,11 +3936,28 @@ static void cmd_shot(int argc, char **argv) {
             }
             c.clip_derate_pct = (uint8_t)pct;
         } else if (argc == 4 && !strcmp(argv[2], "mic")) {
-            if      (!strcmp(argv[3], "off")) c.mic_diag = false;
-            else if (!strcmp(argv[3], "log")) c.mic_diag = true;
-            else { bad_arg("mic", argv[3], "off or log"); return; }
+            if      (!strcmp(argv[3], "off")) { c.mic_mode = SHOT_MIC_OFF; c.mic_diag = false; }
+            else if (!strcmp(argv[3], "log")) { c.mic_mode = SHOT_MIC_LOG; c.mic_diag = true; }
+            else { bad_arg("mic", argv[3], "off, log, or backup <grace_us> <pat>"); return; }
+        } else if (argc == 6 && !strcmp(argv[2], "mic") && !strcmp(argv[3], "backup")) {
+            uint32_t grace_us = 0u;
+            shot_mic_backup_pat_t pat = SHOT_MIC_PAT_DRIVER;
+            if (!parse_u32_in(argv[4], SHOT_MIC_GRACE_MIN_US, SHOT_MIC_GRACE_MAX_US, &grace_us)) {
+                bad_arg("grace_us", argv[4], "200..25000 us"); return;
+            }
+            if (!parse_mic_backup_pat(argv[5], &pat)) {
+                bad_arg("pattern", argv[5], "driver|iron|wedge|short|mixed|putter|custom"); return;
+            }
+            if (pat == SHOT_MIC_PAT_CUSTOM && !shot_custom_valid()) {
+                printf("REFUSED: custom profile empty/invalid; set 'shot pat custom ...' first.\n");
+                return;
+            }
+            c.mic_mode       = SHOT_MIC_BACKUP;
+            c.mic_diag       = true;
+            c.mic_grace_us   = grace_us;
+            c.mic_backup_pat = pat;
         } else {
-            printf("usage: shot cfg [hand rh|lh | mode lut|short|mixed|upstream|custom | xref <mm> | quiet <us> | min <us> | tmo <us> | thr_high <codes> | thr_low <codes> | hpf track|hold | clip fallback|hybrid|estimate | clip_max <0..200> | clip_derate <0..30> | mic off|log]\n");
+            printf("usage: shot cfg [hand rh|lh | mode lut|short|mixed|upstream|custom | xref <mm> | quiet <us> | min <us> | tmo <us> | thr_high <codes> | thr_low <codes> | hpf track|hold | clip fallback|hybrid|estimate | clip_max <0..200> | clip_derate <0..30> | mic off|log|backup <grace_us> <pat>]\n");
             return;
         }
         if (!runtime_field) {
@@ -3609,6 +3979,9 @@ static void cmd_shot(int argc, char **argv) {
             saved_rt.clip_max_pct    = c.clip_max_pct;
             saved_rt.clip_derate_pct = c.clip_derate_pct;
             saved_rt.mic_diag        = c.mic_diag;
+            saved_rt.mic_mode        = c.mic_mode;
+            saved_rt.mic_backup_pat  = c.mic_backup_pat;
+            saved_rt.mic_grace_us    = c.mic_grace_us;
             shot_set_runtime_cfg(&saved_rt);
             printf("shot cfg updated (runtime-only; not persisted in flash).\n");
         }
@@ -3617,10 +3990,23 @@ static void cmd_shot(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "last")) {
         const shot_result_t *s = shot_last_ref();
         if (!s) { printf("no shot recorded yet.\n"); return; }
+        const char *kind = s->test ? "test"
+                         : s->probe ? "probe"
+                         : s->mic_backup_triggered ? "mic_backup"
+                         : "detected";
         printf("shot #%lu (%s, t=%lu ms): %s (ended in %s)\n",
-               (unsigned long)s->seq, s->test ? "test" : "detected",
+               (unsigned long)s->seq, kind,
                (unsigned long)s->t_ms, shot_end_text(s->end), shot_state_name(s->ended_in));
         if (!s->test) {
+            if (s->mic_backup_triggered) {
+                printf("  trigger: mic_backup pat=%s grace=%lu us lead=%ld us\n",
+                       shot_mic_backup_pat_name(s->mic_backup_pat),
+                       (unsigned long)s->mic_grace_us,
+                       (long)s->mic_onset_lead_us);
+            } else if (s->probe) {
+                printf("  trigger: probe width=%lu us\n",
+                       (unsigned long)(s->profile.count ? s->profile.width_us[0] : 0u));
+            }
             const uint32_t clip_pct = ((uint32_t)s->refined.adc_clip_frac_q8 * 100u + 128u) / 256u;
             printf("  detect : cmp=%lu us (frags=%u)  adc=%lu ns  peak=%u base=%u sat=%u clip_q8=%u (%lu%%) q=0x%04x\n",
                    (unsigned long)s->det_ev.cmp_transit_us, (unsigned)s->det_ev.fragments,
@@ -3709,7 +4095,7 @@ static void cmd_shot(int argc, char **argv) {
             printf("shot disarm: none\n");
         }
     }
-    printf("shot cfg   : hand=%s mode=%s xref=%.2f mm quiet=%lu us min=%lu us tmo=%lu us thr_high=%u thr_low=%u hpf=%s clip=%s clip_max=%u%% clip_derate=%u%% mic=%s\n",
+    printf("shot cfg   : hand=%s mode=%s xref=%.2f mm quiet=%lu us min=%lu us tmo=%lu us thr_high=%u thr_low=%u hpf=%s clip=%s clip_max=%u%% clip_derate=%u%% mic=",
            shot_cfg()->hand == STROBE_HAND_LH ? "LH" : "RH",
            strobe_pattern_mode_name(shot_cfg()->pattern_mode),
            (double)shot_cfg()->x_ref_mm,
@@ -3721,9 +4107,17 @@ static void cmd_shot(int argc, char **argv) {
            shot_cfg()->armed_hpf_mode == HPF_HOLD ? "hold" : "track",
            shot_clip_mode_name(shot_cfg()->clip_mode),
            (unsigned)shot_cfg()->clip_max_pct,
-           (unsigned)shot_cfg()->clip_derate_pct,
-           shot_cfg()->mic_diag ? "log" : "off");
-    printf("usage      : shot [arm [live] | disarm | last | cfg ...]\n");
+           (unsigned)shot_cfg()->clip_derate_pct);
+    print_mic_mode_field(shot_cfg());
+    printf("\n");
+    {
+        shot_mic_tap_t tap;
+        shot_mic_tap_status(&tap);
+        printf("shot tap   : seq=%lu  last=%lu ms%s\n",
+               (unsigned long)tap.seq, (unsigned long)tap.last_tap_ms,
+               tap.ready ? "" : " (warming)");
+    }
+    printf("usage      : shot [arm [live] | disarm | last | cfg ... | mic ... | pat ... | param ... | probe [5..15]]\n");
 }
 
 static void cmd_cam(int argc, char **argv) {
@@ -4615,6 +5009,12 @@ static bool allowed_while_live(int argc, char **argv) {
                           !strcmp(argv[1], "cfg"))) return true;                // read-only / safe stop
         if (argc == 3 && !strcmp(argv[1], "arm") && !strcmp(argv[2], "live"))
             return true;                                                        // explicit `shot arm live`
+        if ((argc == 2 || argc == 3) && !strcmp(argv[1], "probe"))
+            return true;                                                        // 1.72-D live stereo probe
+        if (argc >= 2 && (!strcmp(argv[1], "mic") ||
+                          !strcmp(argv[1], "pat") ||
+                          !strcmp(argv[1], "param")))
+            return true;                                                        // 1.72-B / 1.73 runtime knobs/status
         return false;
     }
     return false;
@@ -4703,7 +5103,7 @@ static void dispatch_command(int argc, char **argv) {
         } else {
             printf("REFUSED: '%s' is not allowed while live strobe mode is armed.\n"
                    "  Allowed: help id stat pins hist adc5v fault off forceoff wdog strobe\n"
-                   "           shot [arm live | disarm | last | cfg].\n"
+                   "           shot [arm live | disarm | last | cfg | mic ... | pat ... | param ... | probe [us]].\n"
                    "  'strobe live off' first.\n", c);
         }
         return;
@@ -4722,8 +5122,9 @@ static void dispatch_command(int argc, char **argv) {
 // ---------------------------------------------------------------------------
 
 // Split a line in place into argv[0..*argc). False (and a message) if it has
-// more than CLI_MAX_ARGS words: then NOTHING runs. Shared by USB and the Pi, so
-// both parse a line the same way.
+// too many words: then NOTHING runs. Only pattern data needs more than the
+// legacy eight words; some other handlers intentionally ignore extra arguments.
+// Shared by USB and the Pi.
 static bool split_line(char *line, int *argc, char **argv) {
     *argc = 0;
     char *p = line;
@@ -4735,13 +5136,15 @@ static bool split_line(char *line, int *argc, char **argv) {
         if (*p) *p++ = '\0';
     }
     while (*p == ' ' || *p == '\t') p++;
-    if (*p) {
+    const int limit = *argc > 8 && !strcmp(argv[0], "shot") && !strcmp(argv[1], "pat") &&
+                      (!strcmp(argv[2], "custom") || !strcmp(argv[2], "gaps")) ? CLI_MAX_ARGS : 8;
+    if (*p || *argc > limit) {
         // F4 + F3: Never call blocking USB printf() while acquiring or busy.
         if (shot_busy() || (!s_from_pi && shot_active_or_busy())) {
             s_busy_refused_pending++;
             s_busy_prompt_pending = true;
         } else {
-            printf("ERR: more than %d words -- NOTHING was run.\n", CLI_MAX_ARGS);
+            printf("ERR: more than %d words -- NOTHING was run.\n", limit);
         }
         return false;
     }

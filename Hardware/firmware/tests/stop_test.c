@@ -1438,8 +1438,8 @@ static bool v150_f4_cli_busy_defers_split_and_prompt_redraw(void) {
     s_busy_prompt_pending  = false;
     g_shot_busy = true;
 
-    // 1. Too-many-words line (> CLI_MAX_ARGS = 10) while busy -> 0 bytes printed!
-    char many[] = "a b c d e f g h i j k l";
+    // 1. Too-many-words line (> CLI_MAX_ARGS = 20) while busy -> 0 bytes printed!
+    char many[] = "a b c d e f g h i j k l m n o p q r s t u";
     char *argv[CLI_MAX_ARGS];
     int argc = 0;
     CHECK(!split_line(many, &argc, argv));
@@ -1458,11 +1458,34 @@ static bool v150_f4_cli_busy_defers_split_and_prompt_redraw(void) {
     CHECK(has("> "));
     CHECK(!s_busy_prompt_pending);
 
-    // 4. Not busy: split_line() too-many-words prints normal ERR message!
+    // 4. Only pattern data needs the longer argument vector. In particular
+    // a legacy handler that ignores extra arguments must never receive 9.
     reset_fixture();
-    char many2[] = "a b c d e f g h i j k l";
+    char legacy8[] = "a b c d e f g h";
+    char legacy9[] = "cfg save a b c d e f g";
+    CHECK(split_line(legacy8, &argc, argv) && argc == 8);
+    CHECK(!split_line(legacy9, &argc, argv) && has("more than 8 words"));
+    char gaps12[] = "shot pat gaps 30 40 50 60 70 80 90 100 110";
+    CHECK(split_line(gaps12, &argc, argv) && argc == 12);
+    char exact20[] = "shot pat custom add 150 5 150 5 150 5 150 5 150 5 150 5 150 5 150 5";
+    CHECK(split_line(exact20, &argc, argv) && argc == CLI_MAX_ARGS);
+    char many2[] = "shot pat custom add 150 5 150 5 150 5 150 5 150 5 150 5 150 5 150 5 x";
     CHECK(!split_line(many2, &argc, argv));
-    CHECK(has("ERR: more than"));
+    CHECK(has("ERR: more than 20 words"));
+
+    // 95 printable characters reach the mock dispatcher; a 96th byte must
+    // invalidate the *whole* line, not apply the plausible 95-byte prefix.
+    for (size_t len = CLI_MAX_LINE - 1u; len <= CLI_MAX_LINE; ++len) {
+        reset_fixture();
+        char line[CLI_MAX_LINE + 1u];
+        memset(line, ' ', len);
+        memcpy(line, "shot pat custom 5", sizeof("shot pat custom 5") - 1u);
+        line[len] = '\r';
+        type_in(line, len + 1u, 0u);
+        console_until_read();
+        CHECK(has("? 'shot'") == (len < CLI_MAX_LINE));
+        CHECK(has("line longer than") == (len == CLI_MAX_LINE));
+    }
     return true;
 }
 

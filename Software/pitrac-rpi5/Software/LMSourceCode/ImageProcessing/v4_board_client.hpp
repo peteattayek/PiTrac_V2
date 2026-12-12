@@ -60,6 +60,20 @@ struct ScheduledPulse {
     double NominalMidpointUs() const { return t_start_us + 0.5 * width_us; }
 };
 
+struct ShotMicTelemetry {
+    uint32_t seq = 0;
+    bool valid = false;
+    bool onset_valid = false;
+    bool conv_err = false;
+    bool mic_backup = false;
+    std::string backup_pat;
+    uint16_t baseline = 0;
+    uint16_t peak_dev = 0;
+    double rms = 0.0;
+    uint16_t onset_thresh = 0;
+    int32_t mic_onset_lead_us = 0;
+};
+
 struct BoardShotReport {
     uint32_t mcu_session = 0;
     uint32_t shot_seq = 0;
@@ -97,6 +111,10 @@ struct BoardShotReport {
     bool used_fallback = false;
     bool interval_uncertain = false;
     bool late_trigger = false;
+    // Firmware 1.72+ acoustic backup trigger & dark-garage ready-ball probe flags + LINK_SHOT_MIC
+    bool mic_backup = false;
+    bool is_probe = false;
+    std::optional<ShotMicTelemetry> mic;
 
     // Monotonic arrival timestamp when daemon/LM observed report
     int64_t observed_monotonic_ns = 0;
@@ -109,7 +127,8 @@ struct BoardShotReport {
                strobe_mode == StrobeMode::kLive &&
                cam_outcome == CamHandshakeOutcome::kDone &&
                completion_state == BurstCompletionState::kComplete &&
-               !overcurrent_or_clamp_fault;
+               !overcurrent_or_clamp_fault &&
+               !is_probe;
     }
 
     std::string BuildEventKey() const {
@@ -133,6 +152,9 @@ struct BoardStatusSnapshot {
     bool detected_dry_pass_arm = false;
     bool live_strobe_attestation = false;
     bool binary_shot_report = false;
+    bool shot_mic_telemetry = false;
+    uint32_t mic_tap_seq = 0;
+    uint32_t last_tap_ms = 0;
     std::string fw_version_str;
     std::string error;
 };

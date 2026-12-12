@@ -529,9 +529,9 @@ build_dev() {
 
     log_info "Building with Ninja..."
     if [[ -s "ClosedSourceObjectFiles/gs_e6_response.cpp.o" ]]; then
-        ninja -C build pitrac_lm pitrac_v4_camd libpitrac_e6.so
+        ninja -C build pitrac_lm pitrac_v4_camd pitrac_v4_replay libpitrac_e6.so
     else
-        ninja -C build pitrac_lm pitrac_v4_camd
+        ninja -C build pitrac_lm pitrac_v4_camd pitrac_v4_replay
     fi
 
     # Check if build succeeded
@@ -545,6 +545,9 @@ build_dev() {
     install -m 755 build/pitrac_lm /usr/lib/pitrac/pitrac_lm
     if [[ -f build/pitrac_v4_camd ]]; then
         install -m 755 build/pitrac_v4_camd /usr/lib/pitrac/pitrac_v4_camd
+    fi
+    if [[ -f build/pitrac_v4_replay ]]; then
+        install -m 755 build/pitrac_v4_replay /usr/lib/pitrac/pitrac_v4_replay
     fi
     if [[ -f build/libpitrac_e6.so ]]; then
         install -s -m 644 build/libpitrac_e6.so /usr/lib/pitrac/libpitrac_e6.so

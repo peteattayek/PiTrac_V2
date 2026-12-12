@@ -2914,6 +2914,7 @@ static bool f2_usb_2851_and_alternating_boundary_veto(void) {
 // 8-word RP2350 in-flight guard, bit-15 poison, HW errors, overrun, and lap.
 static bool option_b_ch5_cursor_read_integrity_and_overrun(void) {
     static uint16_t buf[512];
+    static uint16_t mic[512];
     adc_armed_cursor_t cur;
     adc_armed_ch5_batch_t batch;
 
@@ -3007,6 +3008,7 @@ static bool option_b_ch5_cursor_read_integrity_and_overrun(void) {
     for (size_t g = 4088u; g < 4106u; g++) {
         size_t idx = (g * 4u + 2u) & (ADC_RING_SAMPLES - 1u);
         s_ring[idx] = (uint16_t)(500u + (g - 4088u));
+        s_ring[idx + 1u] = (uint16_t)((1700u + g - 4088u) | (g == 4096u ? 0x8000u : 0u));
     }
     ring_cad_seed(50000u, 50000u, 16368u, 16368u);
     s_ring_last_poll_us = 50000u;
@@ -3020,12 +3022,13 @@ static bool option_b_ch5_cursor_read_integrity_and_overrun(void) {
     // Read max_samples = 3 first (groups 4090..4092): skips pre-sync 4090, 4091
     // and publishes group 4092 (latching cur.post_sync == true).
     set_snap_seq(40u, 40u, 50112u, 50112u);
-    CHECK(adc_armed_read_ch5_since(&cur, buf, 3u, &batch));
+    CHECK(adc_armed_read_ch5_ch7_since(&cur, buf, mic, 3u, &batch));
     // Groups 4090 and 4091 were sampled before sync even though they had not
     // yet retired. They must not be used as post-arm quiet evidence.
     CHECK(batch.count == 1u && batch.first_group == 4092u && batch.more_pending && cur.post_sync);
     CHECK(batch.t_first_min_us > 50000u && batch.t_first_min_us <= 50006u && batch.t_first_max_us >= 50006u);
     CHECK(buf[0] == 504u && cur.next_group == 4093u);
+    CHECK(mic[0] == 1704u && !batch.mic_conv_err);
 
     // Next batch experiences a 20 us ISR between t_open_before (50112) and
     // DMA WRITE_ADDR (w advances 40 -> 50 by t_open_after = 50132), legally
@@ -3036,11 +3039,13 @@ static bool option_b_ch5_cursor_read_integrity_and_overrun(void) {
     sc.w_idx = 0u; sc.t_idx = 0u;
     sc.w_seq[0] = 50u; sc.w_seq[1] = 50u; sc.w_seq[2] = 50u; sc.w_len = 3u;
     sc.t_seq[0] = 50112u; sc.t_seq[1] = 50132u; sc.t_seq[2] = 50132u; sc.t_len = 3u;
-    CHECK(adc_armed_read_ch5_since(&cur, buf, 256u, &batch));
+    CHECK(adc_armed_read_ch5_ch7_since(&cur, buf, mic, 256u, &batch));
     CHECK(batch.t_first_min_us <= cur.sync_us && batch.t_first_max_us >= 50014u);
     CHECK(batch.count == 13u && batch.first_group == 4093u && !batch.more_pending);
+    CHECK(batch.mic_conv_err && !batch.conv_err);
     for (size_t k = 0u; k < 13u; k++) {
         CHECK(buf[k] == (uint16_t)(505u + k));
+        CHECK(mic[k] == (uint16_t)((1705u + k) | (k == 3u ? 0x8000u : 0u)));
     }
     CHECK(cur.next_group == 4106u);
 

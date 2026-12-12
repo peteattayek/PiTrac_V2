@@ -250,26 +250,70 @@ std::vector<ScheduledPulse> ParsePulsesArg(const std::string& spec) {
     return out;
 }
 
-double CircleOverlapFrac(const BallDetection2D& a, const BallDetection2D& b) {
-    const double dist = std::hypot(b.cx_px - a.cx_px, b.cy_px - a.cy_px);
-    const double rsum = a.radius_px + b.radius_px;
-    if (rsum <= 1e-6 || dist >= rsum) return 0.0;
-    return std::clamp((rsum - dist) / rsum, 0.0, 1.0);
+bool PrepareEqualSpinCrops(
+    const RawFrame& frame,
+    const BallDetection2D& d1,
+    const BallDetection2D& d2,
+    std::vector<uint8_t>& buf1,
+    std::vector<uint8_t>& buf2,
+    cv::Mat& crop1,
+    cv::Mat& crop2,
+    float& rad1,
+    float& rad2) {
+    int side1 = 0, side2 = 0;
+    if (!ExtractSquareBallCrop(frame, d1.cx_px, d1.cy_px, d1.radius_px, side1, rad1, buf1) ||
+        !ExtractSquareBallCrop(frame, d2.cx_px, d2.cy_px, d2.radius_px, side2, rad2, buf2)) {
+        return false;
+    }
+    crop1 = cv::Mat(side1, side1, CV_8UC1, buf1.data());
+    crop2 = cv::Mat(side2, side2, CV_8UC1, buf2.data());
+    if (side1 != side2) {
+        const int target_side = std::max(side1, side2);
+        if (side1 != target_side) {
+            rad1 *= static_cast<float>(target_side) / static_cast<float>(side1);
+            cv::resize(crop1, crop1, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+        }
+        if (side2 != target_side) {
+            rad2 *= static_cast<float>(target_side) / static_cast<float>(side2);
+            cv::resize(crop2, crop2, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+        }
+    }
+    return true;
 }
 
-bool WouldFailSpinPreGate(const BallDetection2D& d1, const BallDetection2D& d2, const SpinGateConfig& g) {
-    if (d1.clipped || d2.clipped) return true;
-    if (!std::isfinite(d1.texture_score) || !std::isfinite(d2.texture_score) ||
-        std::min(d1.texture_score, d2.texture_score) < g.min_texture_score) {
-        return true;
+bool WouldFailSpinPreGate(
+    CameraRole role,
+    const BallDetection2D& d1,
+    const BallDetection2D& d2,
+    const std::vector<BallDetection2D>& all_cam_dets,
+    const SpinGateConfig& g) {
+    auto circle_ov = [](const BallDetection2D& a, const BallDetection2D& b) {
+        const double dist = std::hypot(b.cx_px - a.cx_px, b.cy_px - a.cy_px);
+        const double rsum = a.radius_px + b.radius_px;
+        return (rsum > 1e-6 && dist < rsum) ? std::clamp((rsum - dist) / rsum, 0.0, 1.0) : 0.0;
+    };
+    SameCameraSpinInput in{};
+    in.role_1 = role;
+    in.role_2 = role;
+    in.dt_sec = 0.002;  // Nominal positive dt for pair-quality pre-gate audit
+    in.quality.clipped = d1.clipped || d2.clipped;
+    in.quality.texture_score =
+        (!std::isfinite(d1.texture_score) || !std::isfinite(d2.texture_score))
+            ? std::numeric_limits<double>::quiet_NaN()
+            : std::min(d1.texture_score, d2.texture_score);
+    in.quality.overlap_fraction = circle_ov(d1, d2);
+    double max_nb = 0.0;
+    for (const auto& other : all_cam_dets) {
+        if (&other == &d1 || &other == &d2) continue;
+        max_nb = std::max(max_nb, circle_ov(d1, other));
+        max_nb = std::max(max_nb, circle_ov(d2, other));
     }
-    if (CircleOverlapFrac(d1, d2) > g.max_overlap_fraction) return true;
-    if (!std::isfinite(d1.blur_px) || !std::isfinite(d2.blur_px) ||
-        d1.blur_px < 0.0 || d2.blur_px < 0.0 ||
-        std::max(d1.blur_px, d2.blur_px) > g.max_blur_px) {
-        return true;
-    }
-    return false;
+    in.quality.neighbor_overlap_fraction = max_nb;
+    in.quality.blur_px =
+        (!std::isfinite(d1.blur_px) || !std::isfinite(d2.blur_px))
+            ? std::numeric_limits<double>::quiet_NaN()
+            : std::max(d1.blur_px, d2.blur_px);
+    return !PassesSpinPreGates(in, g);
 }
 
 struct Stats {
@@ -642,7 +686,8 @@ int main(int argc, char** argv) {
                                               const Vec3d& v1_deg,
                                               const Vec3d& v2_deg) -> SpinPredictionOutput {
             ++spin_calls;
-            if (WouldFailSpinPreGate(d1, d2, pcfg.spin_cfg)) {
+            const auto& cam_dets = (role == CameraRole::kCam0) ? det0 : det1;
+            if (WouldFailSpinPreGate(role, d1, d2, cam_dets, pcfg.spin_cfg)) {
                 ++spin_pregate_fails;
             }
             SpinPredictionOutput sp_out{};
@@ -651,25 +696,11 @@ int main(int argc, char** argv) {
             if (!opt_f.has_value() || !opt_f->valid) return sp_out;
 
             auto ts0 = std::chrono::steady_clock::now();
-            int side1 = 0, side2 = 0;
-            float rad1 = 0.0f, rad2 = 0.0f;
             std::vector<uint8_t> buf1, buf2;
-            if (!ExtractSquareBallCrop(*opt_f, d1.cx_px, d1.cy_px, d1.radius_px, side1, rad1, buf1) ||
-                !ExtractSquareBallCrop(*opt_f, d2.cx_px, d2.cy_px, d2.radius_px, side2, rad2, buf2)) {
+            cv::Mat crop1, crop2;
+            float rad1 = 0.0f, rad2 = 0.0f;
+            if (!PrepareEqualSpinCrops(*opt_f, d1, d2, buf1, buf2, crop1, crop2, rad1, rad2)) {
                 return sp_out;
-            }
-            cv::Mat crop1(side1, side1, CV_8UC1, buf1.data());
-            cv::Mat crop2(side2, side2, CV_8UC1, buf2.data());
-            if (side1 != side2) {
-                const int target_side = std::max(side1, side2);
-                if (side1 != target_side) {
-                    rad1 *= static_cast<float>(target_side) / static_cast<float>(side1);
-                    cv::resize(crop1, crop1, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
-                }
-                if (side2 != target_side) {
-                    rad2 *= static_cast<float>(target_side) / static_cast<float>(side2);
-                    cv::resize(crop2, crop2, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
-                }
             }
             cv::Matx33d R_mid = cv::Matx33d::eye();
             const SpinPredictor::Result res = spin_predictor.PredictContinuous(
@@ -701,25 +732,11 @@ int main(int argc, char** argv) {
                 const auto& opt_f = (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
                 if (!opt_f.has_value() || !opt_f->valid) return sp_out;
                 auto ts0 = std::chrono::steady_clock::now();
-                int side1 = 0, side2 = 0;
-                float rad1 = 0.0f, rad2 = 0.0f;
                 std::vector<uint8_t> buf1, buf2;
-                if (!ExtractSquareBallCrop(*opt_f, d1.cx_px, d1.cy_px, d1.radius_px, side1, rad1, buf1) ||
-                    !ExtractSquareBallCrop(*opt_f, d2.cx_px, d2.cy_px, d2.radius_px, side2, rad2, buf2)) {
+                cv::Mat crop1, crop2;
+                float rad1 = 0.0f, rad2 = 0.0f;
+                if (!PrepareEqualSpinCrops(*opt_f, d1, d2, buf1, buf2, crop1, crop2, rad1, rad2)) {
                     return sp_out;
-                }
-                cv::Mat crop1(side1, side1, CV_8UC1, buf1.data());
-                cv::Mat crop2(side2, side2, CV_8UC1, buf2.data());
-                if (side1 != side2) {
-                    const int target_side = std::max(side1, side2);
-                    if (side1 != target_side) {
-                        rad1 *= static_cast<float>(target_side) / static_cast<float>(side1);
-                        cv::resize(crop1, crop1, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
-                    }
-                    if (side2 != target_side) {
-                        rad2 *= static_cast<float>(target_side) / static_cast<float>(side2);
-                        cv::resize(crop2, crop2, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
-                    }
                 }
                 cv::Matx33d seed_cv = cv::Matx33d::eye();
                 const cv::Matx33d* seed_ptr = nullptr;

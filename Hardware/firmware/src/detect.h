@@ -210,6 +210,7 @@ typedef enum {
     DQ_RING_LAPPED = 1u << 3,  // the DMA overwrote samples during the analysis
     DQ_CHATTER     = 1u << 4,  // fragments > 1: comparator transit is a bound
     DQ_NO_ADC      = 1u << 5,  // ch5 was not in the round-robin; no ADC result
+    DQ_MIC_BACKUP  = 1u << 6,  // triggered by ch7 acoustic backup (no optical pass)
 } detect_quality_t;
 
 typedef struct {

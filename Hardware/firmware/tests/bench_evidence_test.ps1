@@ -4,6 +4,16 @@
 $ErrorActionPreference = 'Stop'
 $tools = Join-Path $PSScriptRoot '../tools'
 function Check([bool]$ok, [string]$why) { if (-not $ok) { throw $why } }
+# Check the actual boot/help initializer, not warning strings from some other
+# handler. cli_optical_test deliberately substitutes MOCK_HELP for this text.
+$cli = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../src/cli.c'))
+$helpSource = [regex]::Match($cli, '(?ms)^static const char \*k_help\s*=(.*?);[ \t]*\r?$').Groups[1].Value
+$helpText = ([regex]::Matches($helpSource, '"([^"]*)"') | ForEach-Object { $_.Groups[1].Value }) -join ''
+Check ($helpText -match 'beam ramp.*above ~5%.*watch temps') 'help omitted the beam ramp/temperature warning'
+Check ($helpText -match 'clamptest.*measured 0\.5-2\.5 A') 'help omitted the live clamp-test prerequisite'
+Check ($helpText -match 'force bypasses the Pi guard') 'help must distinguish forced reset/bootsel from guarded forms'
+Check ($helpText -match 'watchdog expiry.*hard Pi power cut') 'help must not promise a guard against watchdog expiry'
+
 $focus = Join-Path $tools 'strobe_focus.ps1'
 . $focus -DefineOnly
 $off = "strobe live off`r`nlive OFF: gate 0, engine stopped, GPIO25 low. Watchdog now off.`r`n> "
