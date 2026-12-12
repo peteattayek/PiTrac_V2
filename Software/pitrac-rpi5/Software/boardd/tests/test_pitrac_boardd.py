@@ -2760,10 +2760,23 @@ class TestPitracBoarddM1(unittest.TestCase):
             rep_mm = c172.handle_request(self.cam, {"op": "get_shot_report"})["data"]
             self.assertNotIn("mic", rep_mm)
 
-            # Dedicated get_shot_mic RPC works directly on 1.72
+            # Dedicated get_shot_mic RPC works directly on 1.72+ and decodes 1.73 custom pattern ID 6
+            b172.shot_mic_payload = struct.pack(
+                pl.SHOT_MIC_FMT, 0, 13,
+                pl.MIC_F_VALID | pl.MIC_F_ONSET_VALID | pl.MIC_F_BACKUP,
+                6,  # 1.73 SHOT_MIC_PAT_CUSTOM
+                2048, 620, 16 * 10, 120, 4500,
+            )
             mic_rpc = c172.handle_request(self.web, {"op": "get_shot_mic"})
             self.assertTrue(mic_rpc["ok"], mic_rpc)
-            self.assertEqual(mic_rpc["data"]["seq"], 11)
+            self.assertEqual(mic_rpc["data"]["seq"], 13)
+            self.assertEqual(mic_rpc["data"]["backup_pat"], "custom")
+
+            # Unknown future pattern IDs remain fail-closed as '?'
+            b172.shot_mic_payload = struct.pack(pl.SHOT_MIC_FMT, 0, 14, pl.MIC_F_VALID, 99, 2048, 500, 160, 120, 1200)
+            mic_unk = c172.handle_request(self.web, {"op": "get_shot_mic"})
+            self.assertTrue(mic_unk["ok"], mic_unk)
+            self.assertEqual(mic_unk["data"]["backup_pat"], "?")
 
 
 if __name__ == "__main__":

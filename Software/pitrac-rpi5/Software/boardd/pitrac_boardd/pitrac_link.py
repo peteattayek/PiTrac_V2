@@ -153,7 +153,7 @@ MIC_F_VALID, MIC_F_ONSET_VALID, MIC_F_CONV_ERR, MIC_F_BACKUP = 0x01, 0x02, 0x04,
 SHOT_ENDS = ['NONE', 'FIRED', 'HANDSHAKE', 'CAM_TIMEOUT', 'REFUSED',
              'ABORTED', 'ENGINE', 'NOT_IMPLEMENTED']
 SHOT_MODES = ['lut', 'short', 'mixed', 'upstream', 'custom']
-SHOT_MIC_PATS = ['driver', 'iron', 'wedge', 'short', 'mixed', 'putter']
+SHOT_MIC_PATS = ['driver', 'iron', 'wedge', 'short', 'mixed', 'putter', 'custom']
 DATA_MAX = 251            # LINK_DATA_MAX
 CHUNK = 240               # what this tool sends per UPD_DATA
 
