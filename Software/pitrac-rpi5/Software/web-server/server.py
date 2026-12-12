@@ -381,6 +381,7 @@ class PiTracServer:
         self._last_power_event_detail: str = ""
         self._wake_needs_live_rearm: bool = False
         self._auto_shutdown_triggered: bool = False
+        self._auto_shutdown_retry_after_mono: float = 0.0
         self._auto_shutdown_last_error: Optional[str] = None
         self.shot_repo = ShotRepository(self.db)
         self.sim_delivery_ledger = SimDeliveryLedgerRepository(self.db)
@@ -850,7 +851,11 @@ class PiTracServer:
         async def v2_board_verify_live_readiness():
             if self.v2_board_manager is None:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
-            return await asyncio.to_thread(self.v2_board_manager.verify_live_readiness)
+            res = await asyncio.to_thread(self.v2_board_manager.verify_live_readiness)
+            if isinstance(res, dict) and res.get("ok") and (res.get("data") or {}).get("attested") is True:
+                self._wake_needs_live_rearm = False
+                self._record_power_activity("verify_live_readiness", "attested=true")
+            return res
 
         @self.app.get("/api/v2/board/ota/images")
         async def v2_board_ota_images():
@@ -1090,8 +1095,28 @@ class PiTracServer:
                     return JSONResponse(status_code=400, content={"ok": False, "error": "CONFIG_ERROR", "message": msg_set})
 
             board_beam_sync = await asyncio.to_thread(self.v2_board_manager.set_beam_duty, beam_duty_pct)
+            if not (isinstance(board_beam_sync, dict) and board_beam_sync.get("ok") is True):
+                err_msg = (
+                    board_beam_sync.get("message") or board_beam_sync.get("error")
+                    if isinstance(board_beam_sync, dict)
+                    else "pitrac-boardd set_beam_duty failed"
+                )
+                return JSONResponse(
+                    status_code=502,
+                    content={
+                        "ok": False,
+                        "error": "BEAM_DUTY_SYNC_FAILED",
+                        "message": f"Session saved in DB, but pitrac-boardd failed to sync beam_duty_pct={beam_duty_pct}%: {err_msg}",
+                        "board_beam_sync": board_beam_sync,
+                    },
+                )
+            sync_data = board_beam_sync.get("data") if isinstance(board_beam_sync.get("data"), dict) else {}
+            live_applied_duty = sync_data.get("live_applied_beam_duty_pct")
+            live_rearm_required = bool(sync_data.get("live_rearm_required", False))
             self._record_power_activity("session_config", f"mode={mode} beam_duty={beam_duty_pct}% sleep={idle_sleep_sec}s")
-            if mode != "standby":
+            # Do NOT clear _wake_needs_live_rearm on config save alone; LIVE wake clears only
+            # after verified live attestation (verify_live_readiness) or explicit operator dismiss.
+            if mode == "dry":
                 self._wake_needs_live_rearm = False
 
             calibration_invalidated = False
@@ -1123,6 +1148,8 @@ class PiTracServer:
                     "preview_exposure_us": preview_exp,
                     "swap_cameras": swap_cameras,
                     "beam_duty_pct": beam_duty_pct,
+                    "live_applied_beam_duty_pct": live_applied_duty,
+                    "live_rearm_required": live_rearm_required,
                     "idle_sleep_sec": idle_sleep_sec,
                     "standby_beam_duty_pct": standby_beam_duty_pct,
                     "wake_live_prompt_ui_only": wake_prompt,
@@ -1402,11 +1429,30 @@ class PiTracServer:
             if self.v2_camera_manager is None:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
             body = await request.json() if await request.body() else {}
-            return await asyncio.to_thread(
+            res = await asyncio.to_thread(
                 self.v2_camera_manager.solve_and_import_stereo_and_world,
                 self.config_manager,
                 board_placement=str(body.get("board_placement", "vertical_facing_lm")),
             )
+            if isinstance(res, dict) and res.get("ok"):
+                lm_st = await asyncio.to_thread(self.pitrac_manager.get_status)
+                res["lm_restart_required"] = bool(lm_st.get("is_running", False))
+            return res
+
+        @self.app.post("/api/v2/calibration/raw12/solve-world-only")
+        async def v2_raw12_solve_world_only(request: Request):
+            if self.v2_camera_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            body = await request.json() if await request.body() else {}
+            res = await asyncio.to_thread(
+                self.v2_camera_manager.solve_and_import_world_only,
+                self.config_manager,
+                board_placement=str(body.get("board_placement", "vertical_facing_lm")),
+            )
+            if isinstance(res, dict) and res.get("ok"):
+                lm_st = await asyncio.to_thread(self.pitrac_manager.get_status)
+                res["lm_restart_required"] = bool(lm_st.get("is_running", False))
+            return res
 
         @self.app.post("/api/v2/calibration/raw12/reset")
         async def v2_raw12_reset():
@@ -3197,6 +3243,7 @@ class PiTracServer:
         self._last_power_event = event
         self._last_power_event_detail = detail
         self._auto_shutdown_triggered = False
+        self._auto_shutdown_retry_after_mono = 0.0
 
     def _build_power_policy_snapshot(self) -> Dict[str, Any]:
         cfg = self._get_power_policy_config()
@@ -3243,16 +3290,17 @@ class PiTracServer:
     async def evaluate_power_watchdog_once(self) -> Dict[str, Any]:
         """Evaluate 1-hr idle auto-shutoff policy once; triggers orderly boardd poweroff only when due."""
         snap = self._build_power_policy_snapshot()
+        now_mono = float(self._power_clock_fn())
         if (
             self.v2_board_manager is None
             or self._auto_shutdown_triggered
+            or now_mono < self._auto_shutdown_retry_after_mono
             or not snap["countdown_active"]
             or snap["auto_shutdown_sec"] <= 0
             or snap["idle_sec"] < snap["auto_shutdown_sec"]
         ):
             return {"triggered": False, "snapshot": snap}
 
-        self._auto_shutdown_triggered = True
         self._auto_shutdown_last_error = None
         logger.warning(
             "Board v4 idle auto-shutoff due (idle=%ds >= %ds); requesting orderly poweroff via pitrac-boardd",
@@ -3265,17 +3313,24 @@ class PiTracServer:
                 confirm_poweroff=True,
             )
         except Exception as exc:
+            self._auto_shutdown_triggered = False
+            self._auto_shutdown_retry_after_mono = now_mono + 60.0
             self._auto_shutdown_last_error = str(exc)
             logger.exception("Idle auto-shutoff RPC raised exception")
             return {"triggered": False, "error": str(exc), "snapshot": self._build_power_policy_snapshot()}
 
-        if not isinstance(res, dict) or not res.get("ok"):
+        res_data = res.get("data") if isinstance(res, dict) and isinstance(res.get("data"), dict) else {}
+        pw_status = str(res_data.get("poweroff_status") or ("requested" if res_data.get("poweroff_requested") else "failed"))
+        if not isinstance(res, dict) or not res.get("ok") or pw_status == "failed":
+            self._auto_shutdown_triggered = False
+            self._auto_shutdown_retry_after_mono = now_mono + 60.0
             self._auto_shutdown_last_error = (
                 res.get("message") or res.get("error") if isinstance(res, dict) else "poweroff RPC failed"
             )
-            logger.error("Idle auto-shutoff refused by pitrac-boardd: %s", self._auto_shutdown_last_error)
+            logger.error("Idle auto-shutoff refused/failed by pitrac-boardd: %s", self._auto_shutdown_last_error)
             return {"triggered": False, "result": res, "snapshot": self._build_power_policy_snapshot()}
 
+        self._auto_shutdown_triggered = True
         return {"triggered": True, "result": res, "snapshot": self._build_power_policy_snapshot()}
 
     async def _power_watchdog_loop(self) -> None:

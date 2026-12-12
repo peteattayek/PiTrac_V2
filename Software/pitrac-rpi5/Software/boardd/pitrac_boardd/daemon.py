@@ -363,6 +363,7 @@ class BoardDaemonCore:
         self._live_attestation_epoch: int = -1
         self._live_attestation_ms: int = 0
         self._dry_beam_owned: bool = False
+        self._live_applied_beam_duty_pct: Optional[int] = None
         self._supervised_live_dirty: bool = False
         self._workflow_gate: Optional[int] = None
         self._workflow_load: Optional[float] = None
@@ -493,6 +494,7 @@ class BoardDaemonCore:
 
     def _drop_link_locked(self) -> None:
         self._workflow_gate = self._workflow_load = None
+        self._live_applied_beam_duty_pct = None
         if self._link is not None:
             try:
                 self._link.port.close()
@@ -591,6 +593,7 @@ class BoardDaemonCore:
             "shot_armed": effective_shot_armed,
             "armed_live": bool(self.leases.armed_live),
             "beam_duty_pct": int(self._beam_duty_pct),
+            "live_applied_beam_duty_pct": self._live_applied_beam_duty_pct,
             "mic_tap_seq": int(self._last_status.get("mic_tap_seq", 0)) if self._last_status else 0,
             "last_tap_ms": int(self._last_status.get("last_tap_ms", 0)) if self._last_status else 0,
             "raw_status": self._last_status,
@@ -686,6 +689,7 @@ class BoardDaemonCore:
     def _disarm_supervised_cal_and_verify_locked(self) -> bool:
         """Run verified safe disarm (`strobe live off` + `shot disarm`) for SUPERVISED_CAL drop."""
         self._invalidate_live_attestation_locked()
+        self._live_applied_beam_duty_pct = None
         self._supervised_live_dirty = True
         self._workflow_gate = self._workflow_load = None
         try:
@@ -1020,8 +1024,9 @@ class BoardDaemonCore:
                             "Live strobe arming requires WP5 Checkpoint 3 (1.63+) and fresh non-expired verify_live_readiness attestation",
                         )
                     enable_beam_for_dry = (not live) and params.get("enable_beam_for_dry") is True
+                    explicit_duty = "beam_duty_pct" in params and params["beam_duty_pct"] is not None
                     eff_duty_pct = self._beam_duty_pct
-                    if "beam_duty_pct" in params and params["beam_duty_pct"] is not None:
+                    if explicit_duty:
                         raw_duty = params["beam_duty_pct"]
                         if type(raw_duty) is not int or not (2 <= raw_duty <= 25):
                             raise LeaseError(
@@ -1029,6 +1034,26 @@ class BoardDaemonCore:
                                 "beam_duty_pct must be an integer within 2..25 (CR-12 operating limit)",
                             )
                         eff_duty_pct = raw_duty
+                    if live:
+                        # Firmware blocks `beam duty` while `strobe live` is armed (cli.c).
+                        # Never claim or arm an inconsistent/unverified LIVE beam duty.
+                        if explicit_duty and self._live_applied_beam_duty_pct != eff_duty_pct:
+                            raise LeaseError(
+                                "BEAM_DUTY_MISMATCH",
+                                f"Requested LIVE beam_duty_pct={eff_duty_pct}% does not match verified "
+                                f"applied LIVE duty ({self._live_applied_beam_duty_pct}); re-run supervised "
+                                f"live arm after setting beam duty.",
+                            )
+                        if (
+                            not explicit_duty
+                            and self._live_applied_beam_duty_pct is not None
+                            and self._live_applied_beam_duty_pct != self._beam_duty_pct
+                        ):
+                            raise LeaseError(
+                                "BEAM_DUTY_MISMATCH",
+                                f"LIVE strobe was armed at {self._live_applied_beam_duty_pct}% beam duty, "
+                                f"not configured {self._beam_duty_pct}%; re-run supervised live arm.",
+                            )
                     # Persist arm obligation BEFORE sending beam/arm bytes so a crash or restart
                     # before verified disarm always latches RECONCILE_REQUIRED on next boot.
                     self._write_reconcile_latch_locked(
@@ -1113,12 +1138,24 @@ class BoardDaemonCore:
                     self.leases.armed_generation += 1
                     self._armed_at_ms = self._clock_ms()
                     self._armed_seen_ready_high = False
+                    reported_duty = (
+                        self._live_applied_beam_duty_pct
+                        if live
+                        else (eff_duty_pct if enable_beam_for_dry else None)
+                    )
+                    duty_verified = (
+                        (self._live_applied_beam_duty_pct == eff_duty_pct)
+                        if live
+                        else bool(enable_beam_for_dry)
+                    )
                     return {
                         "ok": True,
                         "data": {
                             "generation": self.leases.armed_generation,
                             "strobe_live": live,
-                            "beam_duty_pct": eff_duty_pct,
+                            "beam_duty_pct": reported_duty,
+                            "requested_beam_duty_pct": eff_duty_pct,
+                            "beam_duty_verified": duty_verified,
                             "arm_ack_monotonic_ns": time.monotonic_ns(),
                             "cli_ident": cli_res["ident"],
                             "output": out_text,
@@ -1135,7 +1172,24 @@ class BoardDaemonCore:
                             "beam_duty_pct must be an integer within 2..25 (CR-12 operating limit)",
                         )
                     self._beam_duty_pct = raw_duty
-                    return {"ok": True, "data": {"beam_duty_pct": self._beam_duty_pct}}
+                    live_rearm_required = (
+                        (
+                            self._live_applied_beam_duty_pct is not None
+                            and self._live_applied_beam_duty_pct != self._beam_duty_pct
+                        )
+                        or (
+                            self._is_live_attestation_fresh_locked(self._clock_ms())
+                            and self._live_applied_beam_duty_pct != self._beam_duty_pct
+                        )
+                    )
+                    return {
+                        "ok": True,
+                        "data": {
+                            "beam_duty_pct": self._beam_duty_pct,
+                            "live_applied_beam_duty_pct": self._live_applied_beam_duty_pct,
+                            "live_rearm_required": live_rearm_required,
+                        },
+                    }
 
                 if op == "disarm_live_for_sleep":
                     self.leases.authorize(peer, LeaseKind.SHOT_SESSION)
@@ -1162,8 +1216,16 @@ class BoardDaemonCore:
                             f"Cannot power off while {cur_lease.kind.value} lease is active",
                         )
                     if self._stop_lm_fn is not None:
-                        if not self._stop_lm_fn():
+                        # Release _uart_lock under _camera_handover_pending while stopping pitrac-lm
+                        # so pitrac-lm's own clean disarm_shot / release_lease RPCs cannot deadlock!
+                        if not self._wait_for_camera_release_locked():
                             raise LeaseError("LM_STOP_FAILED", "Failed to stop pitrac-lm and release camera.lock")
+                    cur_after = self.leases.exclusive_lease
+                    if cur_after is not None and cur_after.kind in (LeaseKind.OTA_UPDATE, LeaseKind.SUPERVISED_CAL):
+                        raise LeaseError(
+                            "LEASE_BUSY",
+                            f"Cannot power off while {cur_after.kind.value} lease is active",
+                        )
                     if self._capabilities.ticketed_cli:
                         ok_disarm = self._disarm_supervised_cal_and_verify_locked()
                         if not ok_disarm:
@@ -1173,8 +1235,26 @@ class BoardDaemonCore:
                             )
                     if self._poweroff_fn is None:
                         raise LeaseError("POWEROFF_UNAVAILABLE", "Orderly poweroff hook not configured")
-                    pw_msg = self._poweroff_fn()
-                    return {"ok": True, "data": {"poweroff_requested": True, "detail": str(pw_msg or "ok")}}
+                    pw_raw = self._poweroff_fn()
+                    pw_text = str(pw_raw or "").strip()
+                    pw_lower = pw_text.lower()
+                    if pw_raw is True or pw_lower.startswith("requested"):
+                        pw_status = "requested"
+                    elif "was started" in pw_lower and "not finished" in pw_lower:
+                        pw_status = "uncertain"
+                    else:
+                        raise LeaseError(
+                            "POWEROFF_FAILED",
+                            pw_text or "Orderly poweroff helper failed without confirmation",
+                        )
+                    return {
+                        "ok": True,
+                        "data": {
+                            "poweroff_requested": pw_status == "requested",
+                            "poweroff_status": pw_status,
+                            "detail": pw_text or "requested",
+                        },
+                    }
 
                 if op == "disarm_shot":
                     self.leases.authorize(peer, LeaseKind.SHOT_SESSION)
@@ -1322,6 +1402,8 @@ class BoardDaemonCore:
                     if not _is_readonly_cli_command(cmd):
                         self._invalidate_live_attestation_locked()
                     res = self._run_ticketed_cli_locked(cmd, intent=intent)
+                    if cmd == "strobe live off":
+                        self._live_applied_beam_duty_pct = None
                     if arm or gate or pulse or solve:
                         previous_gate = self._workflow_gate
                         self._workflow_gate = self._workflow_load = None
@@ -1331,6 +1413,7 @@ class BoardDaemonCore:
                         if arm:
                             if not re.search(r"^LIVE: ARMED\. Gate 0;", res["output"], re.MULTILINE):
                                 raise LeaseError("ARM_UNVERIFIED", "No affirmative initial gate-zero live arm")
+                            self._live_applied_beam_duty_pct = self._beam_duty_pct
                             self._workflow_gate = -3
                         elif gate:
                             self._workflow_gate = int(gate[1])

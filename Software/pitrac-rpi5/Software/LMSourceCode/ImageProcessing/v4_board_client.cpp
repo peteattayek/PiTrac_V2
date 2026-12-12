@@ -872,7 +872,7 @@ bool UnixSocketBoardClient::SetBeamDutyPct(int duty_pct, std::string& err_out) {
     }
     std::string resp;
     const std::string req =
-        "{\"op\":\"set_beam_duty\",\"params\":{\"duty_pct\":" + std::to_string(duty_pct) + "}}";
+        "{\"op\":\"set_beam_duty\",\"params\":{\"beam_duty_pct\":" + std::to_string(duty_pct) + "}}";
     if (!SendRpc(req, resp, err_out)) {
         return false;
     }

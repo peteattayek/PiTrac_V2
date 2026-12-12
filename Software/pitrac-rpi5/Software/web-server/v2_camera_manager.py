@@ -2141,3 +2141,98 @@ class V2CameraManager:
             "imported": imported,
             "session": self.get_charuco_session_status(),
         }
+
+    def solve_and_import_world_only(
+        self,
+        config_manager: Any,
+        *,
+        board_placement: str = "vertical_facing_lm",
+    ) -> Dict[str, Any]:
+        """Re-solve ONLY world registration while preserving validated rigid (R_10, t_10) via standalone subprocess."""
+        from v2_calibration_importer import (
+            CalibrationValidationError,
+            import_v2_stereo_through_config,
+            is_v2_stereo_bound_to_active_mono,
+        )
+
+        c0_intr = config_manager.get_config("gs_config.board_v4.calibration.cam0.intrinsics")
+        c1_intr = config_manager.get_config("gs_config.board_v4.calibration.cam1.intrinsics")
+        cur_stereo = config_manager.get_config("gs_config.board_v4.calibration.stereo")
+        if not is_v2_stereo_bound_to_active_mono(c0_intr, c1_intr, cur_stereo):
+            return {
+                "ok": False,
+                "error": "STEREO_REQUIRED",
+                "message": "World-Only re-registration requires an active validated stereo calibration bound to CAM0/CAM1 intrinsics.",
+            }
+
+        script_path = self._resolve_calibrator_script()
+        if script_path is None:
+            return {
+                "ok": False,
+                "error": "CALIBRATOR_UNAVAILABLE",
+                "message": "Standalone raw12_charuco_calibrator.py CLI not found",
+            }
+
+        with tempfile.TemporaryDirectory(prefix="pitrac_cal_world_") as td:
+            td_path = Path(td)
+            staged_w0 = td_path / "world_cam0.raw12"
+            staged_w1 = td_path / "world_cam1.raw12"
+            with self._capture_lock:
+                w0_path = self.charuco_dir / "world" / "cam0" / "frame_0000.raw12"
+                w1_path = self.charuco_dir / "world" / "cam1" / "frame_0000.raw12"
+                if not w0_path.exists() or not w1_path.exists():
+                    return {
+                        "ok": False,
+                        "error": "WORLD_STEREO_POSE_REQUIRED",
+                        "message": "Capture a synchronized CAM0+CAM1 World-Reference Pose first before solving World-Only.",
+                    }
+                shutil.copy2(w0_path, staged_w0)
+                shutil.copy2(w1_path, staged_w1)
+
+            c0_intr_path = td_path / "cam0_intrinsics.json"
+            c1_intr_path = td_path / "cam1_intrinsics.json"
+            existing_st_path = td_path / "existing_stereo.json"
+            c0_intr_path.write_text(json.dumps(c0_intr), encoding="utf-8")
+            c1_intr_path.write_text(json.dumps(c1_intr), encoding="utf-8")
+            existing_st_path.write_text(json.dumps(cur_stereo), encoding="utf-8")
+
+            out_json = td_path / "world_only_result.json"
+            cli_args = [
+                "--world-only",
+                "--existing-stereo",
+                str(existing_st_path),
+                "--world-cam0",
+                str(staged_w0),
+                "--world-cam1",
+                str(staged_w1),
+                "--cam0-intrinsics",
+                str(c0_intr_path),
+                "--cam1-intrinsics",
+                str(c1_intr_path),
+                "--board-placement",
+                str(board_placement),
+                "--output",
+                str(out_json),
+            ]
+            solved, err = self._run_calibrator_subprocess(script_path, cli_args, output_path=out_json)
+
+        if solved is None:
+            return {"ok": False, "error": "WORLD_SOLVE_FAILED", "message": err or "World-only calibrator failed"}
+
+        try:
+            imported = import_v2_stereo_through_config(config_manager, solved)
+        except CalibrationValidationError as exc:
+            return {
+                "ok": False,
+                "error": "VALIDATION_REJECTED",
+                "message": str(exc),
+                "solve": solved,
+                "session": self.get_charuco_session_status(),
+            }
+
+        return {
+            "ok": True,
+            "solve": solved,
+            "imported": imported,
+            "session": self.get_charuco_session_status(),
+        }

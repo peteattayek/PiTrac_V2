@@ -1560,30 +1560,49 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         self.assertTrue(seen_reqs[-1]["swap_cameras"])
 
     def test_phase_b_board_manager_beam_duty_and_poweroff_rpcs(self):
-        """Phase B: V2BoardManager.set_beam_duty enforces 2..25% CR-12 bounds and request_idle_poweroff forwards confirm."""
+        """Phase B + Finding 05: V2BoardManager -> real BoardDaemonCore wire-contract integration test."""
         from v2_board_manager import V2BoardManager
+        boardd_dir = pathlib.Path(__file__).resolve().parents[2] / "boardd"
+        boardd_tests = boardd_dir / "tests"
+        for p in (str(boardd_dir), str(boardd_tests)):
+            if p not in sys.path:
+                sys.path.insert(0, p)
+        from pitrac_boardd import daemon as board_daemon
+        from pitrac_boardd import leases as board_leases
+        from pitrac_boardd import pitrac_link as pl
+        from test_pitrac_boardd import FakeBoardPort
 
-        seen = []
+        board = FakeBoardPort(proto=5, version=(1 << 16) | 73, partitioned=True)
+        web_peer = board_leases.PeerIdentity(uid=1001, gid=1001, pid=500, role=board_leases.PeerRole.WEB, conn_id=1)
+        core = board_daemon.BoardDaemonCore(
+            lambda: pl.Link(board, timeout=0.02, tries=2),
+            pathlib.Path(self.tmp.name) / "real_core",
+            dry_beam_settle_s=0.0,
+            stop_lm_fn=lambda: True,
+            poweroff_fn=lambda: "requested (`systemctl poweroff`)",
+        )
+        core.connect_and_reconcile()
+
+        # Wire REAL V2BoardManager serializer directly into REAL BoardDaemonCore!
         mgr = V2BoardManager()
-        mgr._call = lambda op, params=None: (seen.append((op, dict(params or {}))), {"ok": True, "data": {"op": op}})[1]
+        mgr._call = lambda op, params=None: core.handle_request(web_peer, {"op": op, "params": params or {}})
 
         for bad in (0, 1, 26, 50, True, "15"):
             res = mgr.set_beam_duty(bad)
             self.assertFalse(res["ok"])
             self.assertEqual(res["error"], "INVALID_PARAMS")
-        self.assertEqual(seen, [])
+        self.assertEqual(mgr.get_status()["beam_duty_pct"], 25)
 
-        ok_duty = mgr.set_beam_duty(15)
-        self.assertTrue(ok_duty["ok"])
+        for target in (25, 15, 10, 5):
+            r = mgr.set_beam_duty(target)
+            self.assertTrue(r["ok"], r)
+            self.assertEqual(r["data"]["beam_duty_pct"], target)
+            self.assertEqual(mgr.get_status()["beam_duty_pct"], target)
+
         ok_pw = mgr.request_idle_poweroff(confirm_poweroff=True)
-        self.assertTrue(ok_pw["ok"])
-        self.assertEqual(
-            seen,
-            [
-                ("set_beam_duty", {"duty_pct": 15}),
-                ("request_idle_poweroff", {"confirm_poweroff": True}),
-            ],
-        )
+        self.assertTrue(ok_pw["ok"], ok_pw)
+        self.assertEqual(ok_pw["data"]["poweroff_status"], "requested")
+        self.assertTrue(ok_pw["data"]["poweroff_requested"])
 
 
 if __name__ == "__main__":

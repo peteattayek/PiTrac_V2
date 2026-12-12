@@ -224,9 +224,11 @@ PulseMatchResult MatchPulsesPhysical3D(
     out.speed_mps = std::sqrt(vx * vx + vy * vy + vz * vz);
     out.vla_deg = std::atan2(vz, horiz) * (180.0 / kPi);
 
-    // Compute HLA in the configured horizontal target frame {fwd, lat = up x fwd} so
-    // straight RH (+50, 0, 0) with fwd=(+1,0,0) AND straight LH (-50, 0, 0) with
-    // fwd=(-1,0,0) both report 0.0 deg (never +/-180 deg).
+    // Compute HLA in the right-handed horizontal target frame {fwd, right = fwd x up}
+    // matching v2_spin_estimator.cpp and raw12_charuco_calibrator.py (+X target, +Y away
+    // from LM, +Z up): right_of_target = (fy, -fx, 0), so positive HLA is rightward/push
+    // and negative HLA is leftward/pull for both RH (+X) and LH (-X) golfers, while
+    // straight shots report 0.0 deg (never +/-180 deg).
     double fx = cfg.flight_dir_horiz_world[0];
     double fy = cfg.flight_dir_horiz_world[1];
     const double fnorm = std::hypot(fx, fy);
@@ -238,8 +240,8 @@ PulseMatchResult MatchPulsesPhysical3D(
         fy /= fnorm;
     }
     const double v_fwd = vx * fx + vy * fy;
-    const double v_lat = -vx * fy + vy * fx;
-    out.hla_deg = std::atan2(v_lat, v_fwd) * (180.0 / kPi);
+    const double v_right = vx * fy - vy * fx;
+    out.hla_deg = std::atan2(v_right, v_fwd) * (180.0 / kPi);
 
     const double span_us = best.rel_dt_us.back() - best.rel_dt_us.front();
     if (span_us > 1.0) {

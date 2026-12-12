@@ -790,13 +790,14 @@ void TestEndToEndV2ShotPipelineStereoAndMonoWithholding() {
     rig.t_10 = {-0.18, 0.0, 0.0};
     rig.world_registered = true;
 
-    // Synthesize a 4-pulse golf shot: 55 m/s, VLA = 14 deg, HLA = +3 deg (right of target)
+    // Synthesize a 4-pulse golf shot: 55 m/s, VLA = 14 deg, HLA = +3 deg (right of target).
+    // In PiTrac V2 right-handed world (+X target, +Y away from LM, +Z up), right = fwd x up = -Y.
     const double speed = 55.0;
     const double vla = 14.0 * 3.14159265358979323846 / 180.0;
     const double hla = 3.0 * 3.14159265358979323846 / 180.0;
     const Vec3d v0 = {
         speed * std::cos(vla) * std::cos(hla),
-        speed * std::cos(vla) * std::sin(hla),
+        -speed * std::cos(vla) * std::sin(hla),
         speed * std::sin(vla),
     };
     const Vec3d p0 = {-0.05, 0.0, 0.05};
@@ -1719,20 +1720,41 @@ void TestWave3LeftHandedHlaAndSpinViewCompensation() {
     CHECK_NEAR(pm_lh.hla_deg, 0.0, 1e-6, "Straight LH (-50, 0, 0) HLA must be 0 deg, NOT +/-180 deg");
     CHECK_NEAR(pm_lh.speed_mps, std::hypot(50.0, 10.0), 1e-3, "LH speed mismatch");
 
-    // Angled LH shot: +3 deg in target frame (lat = up x (-1,0,0) = (0,-1,0))
-    const double lh_ang = 3.0 * kPi / 180.0;
-    std::vector<Vec3d> lh_angled_obs;
-    for (const auto& p : lut) {
-        const double t = p.NominalMidpointUs() * 1e-6;
-        lh_angled_obs.push_back({
-            0.10 - 50.0 * std::cos(lh_ang) * t,
-            -50.0 * std::sin(lh_ang) * t,
-            0.05 + 8.0 * t - 0.5 * g * t * t,
-        });
+    // Surveyed right-of-target HLA sign verification for RH (+X), LH (-X), and rotated target:
+    // In right-handed world (+X target, +Y away from LM, +Z up), physically right = fwd x up:
+    //   - RH fwd=(+1,0,0) -> right=(0,-1,0) (-Y is toward LM / push right)
+    //   - LH fwd=(-1,0,0) -> right=(0,+1,0) (+Y is away from LM / push right)
+    //   - Rotated 30 deg  -> right=(sin 30, -cos 30, 0)
+    struct HlaCase {
+        const char* label;
+        Vec3d fwd;
+        Vec3d right_surveyed;
+    };
+    const double rot30 = 30.0 * kPi / 180.0;
+    const HlaCase hla_cases[] = {
+        {"RH(+X)", {1.0, 0.0, 0.0}, {0.0, -1.0, 0.0}},
+        {"LH(-X)", {-1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}},
+        {"ROT30", {std::cos(rot30), std::sin(rot30), 0.0}, {std::sin(rot30), -std::cos(rot30), 0.0}},
+    };
+    for (const auto& hc : hla_cases) {
+        PulseMatchConfig hcfg{};
+        hcfg.flight_dir_horiz_world = hc.fwd;
+        for (double expected_hla_deg : {0.0, 10.0, -10.0, 3.0}) {
+            const double rad = expected_hla_deg * kPi / 180.0;
+            const double vh = 50.0;
+            const double vx = vh * (std::cos(rad) * hc.fwd[0] + std::sin(rad) * hc.right_surveyed[0]);
+            const double vy = vh * (std::cos(rad) * hc.fwd[1] + std::sin(rad) * hc.right_surveyed[1]);
+            std::vector<Vec3d> obs;
+            for (const auto& p : lut) {
+                const double t = p.NominalMidpointUs() * 1e-6;
+                obs.push_back({0.10 + vx * t, vy * t, 0.05 + 8.0 * t - 0.5 * g * t * t});
+            }
+            const auto pm = MatchPulsesPhysical3D(obs, lut, hcfg);
+            CHECK(pm.kinematics_valid, std::string(hc.label) + " HLA pulse match must succeed");
+            CHECK_NEAR(pm.hla_deg, expected_hla_deg, 1e-3,
+                       std::string(hc.label) + " HLA sign mismatch for expected " + std::to_string(expected_hla_deg));
+        }
     }
-    auto pm_lh_ang = MatchPulsesPhysical3D(lh_angled_obs, lut, lh_cfg);
-    CHECK(pm_lh_ang.kinematics_valid, "LH angled pulse match must succeed");
-    CHECK_NEAR(pm_lh_ang.hla_deg, 3.0, 1e-3, "LH angled HLA mismatch");
 
     // 15b. Translating non-spinning textured sphere through FULL view-compensation composition path:
     //      view1 = Euler(v1), view2 = Euler(v2), R_mid = view2 * R_refined * view1^T -> EstimateSameCameraSpin!
@@ -2892,9 +2914,10 @@ void TestNonUniform169PulseScheduleAndMultiPairSpin() {
             const auto pulses = build_169_pulses(v_plan, mixed_widths);
             const double vla_rad = 13.5 * 3.14159265358979323846 / 180.0;
             const double hla_rad = 2.0 * 3.14159265358979323846 / 180.0;
+            // Right of +X target is -Y (fwd x up).
             const Vec3d v_vec = {
                 v_true * std::cos(vla_rad) * std::cos(hla_rad),
-                v_true * std::cos(vla_rad) * std::sin(hla_rad),
+                -v_true * std::cos(vla_rad) * std::sin(hla_rad),
                 v_true * std::sin(vla_rad),
             };
 

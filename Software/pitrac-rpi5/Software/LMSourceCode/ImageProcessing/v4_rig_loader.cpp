@@ -285,19 +285,19 @@ bool ReadVec3(const JsonVal* v, Vec3d& out) {
 }
 
 bool IsValidRotationMatrix(const Mat3d& R) {
-    // Check R^T * R ~ I and det(R) ~ +1 (right-handed proper rotation).
+    // Check R^T * R ~ I and det(R) ~ +1 (right-handed proper rotation; Finding 16 tight 1e-3 gate).
     const Mat3d RtR = MatMul(MatTranspose(R), R);
     for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) {
             const double expected = (r == c) ? 1.0 : 0.0;
-            if (std::abs(RtR[r][c] - expected) > 0.05) return false;
+            if (std::abs(RtR[r][c] - expected) > 1e-3) return false;
         }
     }
     const double det =
         R[0][0] * (R[1][1] * R[2][2] - R[1][2] * R[2][1]) -
         R[0][1] * (R[1][0] * R[2][2] - R[1][2] * R[2][0]) +
         R[0][2] * (R[1][0] * R[2][1] - R[1][1] * R[2][0]);
-    return std::isfinite(det) && std::abs(det - 1.0) <= 0.05;
+    return std::isfinite(det) && std::abs(det - 1.0) <= 1e-3;
 }
 
 bool ParseWitnessObj(const JsonVal* w, CalibratedCameraWitness& out) {

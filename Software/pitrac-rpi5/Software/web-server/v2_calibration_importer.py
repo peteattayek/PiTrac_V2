@@ -362,20 +362,20 @@ def _validate_mat3_rotation(mat: Any, name: str) -> list:
                 raise CalibrationValidationError(f"{name} contains non-finite or non-numeric value")
             parsed_row.append(float(x))
         rows.append(parsed_row)
-    # Check R^T R ~= I and det(R) ~= +1 (proper right-handed rotation)
+    # Check R^T R ~= I and det(R) ~= +1 (proper right-handed rotation; Finding 16 tight 1e-3 gate)
     for i in range(3):
         for j in range(3):
             dot = sum(rows[k][i] * rows[k][j] for k in range(3))
             expected = 1.0 if i == j else 0.0
-            if abs(dot - expected) > 0.05:
-                raise CalibrationValidationError(f"{name} is not orthonormal (R^T R [{i},{j}]={dot:.4f})")
+            if abs(dot - expected) > 1e-3:
+                raise CalibrationValidationError(f"{name} is not orthonormal (R^T R [{i},{j}]={dot:.6f})")
     det = (
         rows[0][0] * (rows[1][1] * rows[2][2] - rows[1][2] * rows[2][1])
         - rows[0][1] * (rows[1][0] * rows[2][2] - rows[1][2] * rows[2][0])
         + rows[0][2] * (rows[1][0] * rows[2][1] - rows[1][1] * rows[2][0])
     )
-    if not math.isfinite(det) or abs(det - 1.0) > 0.05:
-        raise CalibrationValidationError(f"{name} determinant {det:.4f} != +1 (improper rotation)")
+    if not math.isfinite(det) or abs(det - 1.0) > 1e-3:
+        raise CalibrationValidationError(f"{name} determinant {det:.6f} != +1 (improper rotation)")
     return rows
 
 

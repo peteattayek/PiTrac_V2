@@ -888,6 +888,37 @@ def solve_world_registration(
         D1 = np.asarray(cam1_intrinsics["dist_coeffs"], dtype=np.float64).reshape(-1)
 
         pts_c0 = _triangulate_cam0_points(uv0, uv1, K0, D0, K1, D1, R_10, t_10.reshape(3))
+
+        # Finding 16: Planar Kabsch requires non-degenerate rank-2 spread across BOTH board
+        # directions (reject single-row / collinear corner sets that leave roll unconstrained!).
+        xs = obj_b3[:, 0]
+        ys = obj_b3[:, 1]
+        n_cols = len(set(int(round(v / CHARUCO_SQUARE_LEN_M)) for v in xs.tolist()))
+        n_rows = len(set(int(round(v / CHARUCO_SQUARE_LEN_M)) for v in ys.tolist()))
+        x_span_m = float(np.max(xs) - np.min(xs)) if len(xs) else 0.0
+        y_span_m = float(np.max(ys) - np.min(ys)) if len(ys) else 0.0
+        obj_xy_centered = obj_b3[:, :2] - np.mean(obj_b3[:, :2], axis=0, keepdims=True)
+        sv_board = np.linalg.svd(obj_xy_centered, compute_uv=False)
+        sv_b0 = float(sv_board[0]) if len(sv_board) >= 1 else 0.0
+        sv_b1 = float(sv_board[1]) if len(sv_board) >= 2 else 0.0
+        c0_centered = pts_c0 - np.mean(pts_c0, axis=0, keepdims=True)
+        sv_c0 = np.linalg.svd(c0_centered, compute_uv=False)
+        sv_c1 = float(sv_c0[1]) if len(sv_c0) >= 2 else 0.0
+        min_span_m = 2.0 * CHARUCO_SQUARE_LEN_M - 1e-6
+        min_sv2_m = 0.03
+        min_aspect = 0.15
+        degenerate_reason = ""
+        if n_cols < 2 or n_rows < 2 or x_span_m < min_span_m or y_span_m < min_span_m:
+            degenerate_reason = (
+                f"Degenerate world corners: need >=2 board rows & cols spanning >= {min_span_m*1000:.0f} mm "
+                f"(got cols={n_cols} span_x={x_span_m*1000:.1f} mm, rows={n_rows} span_y={y_span_m*1000:.1f} mm)"
+            )
+        elif sv_b1 < min_sv2_m or (sv_b0 > 1e-12 and (sv_b1 / sv_b0) < min_aspect) or sv_c1 < min_sv2_m:
+            degenerate_reason = (
+                f"Degenerate rank-1 world corners (sv_board=[{sv_b0*1000:.1f}, {sv_b1*1000:.1f}] mm, "
+                f"sv_c0_2={sv_c1*1000:.1f} mm)"
+            )
+
         pts_world_true = (R_w_b @ (obj_b3 - board_center_m).T).T + origin_shift
         R_w_c0, t_w_c0 = _kabsch_rigid_transform(pts_c0, pts_world_true)
         pts_world_est = (R_w_c0 @ pts_c0.T).T + t_w_c0
@@ -895,12 +926,34 @@ def solve_world_registration(
         rms_mm = math.sqrt(float(np.mean(np.square(errs_mm))))
         max_mm = float(np.max(errs_mm))
         n_corners = int(len(obj_b3))
+        if degenerate_reason:
+            return {
+                "method": "stereo_kabsch_degenerate",
+                "provisional": True,
+                "board_placement": placement,
+                "num_corners": n_corners,
+                "num_board_cols": n_cols,
+                "num_board_rows": n_rows,
+                "board_sv_m": [sv_b0, sv_b1],
+                "triangulated_sv2_m": sv_c1,
+                "R_world_from_cam0": [[float(v) for v in row] for row in R_w_c0.tolist()],
+                "t_world_cam0": [float(v) for v in t_w_c0.tolist()],
+                "world_3d_rms_mm": None,
+                "world_3d_max_mm": None,
+                "limit_mm": float(max_world_3d_rms_mm),
+                "passed": False,
+                "error": degenerate_reason,
+            }
         passed = math.isfinite(rms_mm) and (rms_mm <= max_world_3d_rms_mm)
         return {
             "method": "stereo_kabsch",
             "provisional": False,
             "board_placement": placement,
             "num_corners": n_corners,
+            "num_board_cols": n_cols,
+            "num_board_rows": n_rows,
+            "board_sv_m": [sv_b0, sv_b1],
+            "triangulated_sv2_m": sv_c1,
             "R_world_from_cam0": [[float(v) for v in row] for row in R_w_c0.tolist()],
             "t_world_cam0": [float(v) for v in t_w_c0.tolist()],
             "world_3d_rms_mm": float(rms_mm),
@@ -1045,6 +1098,91 @@ def calibrate_stereo_and_world(
     return result
 
 
+def recalibrate_world_only(
+    existing_stereo: Dict[str, Any],
+    world_pair_gray_u8: Tuple[np.ndarray, Optional[np.ndarray]],
+    cam0_intrinsics: Dict[str, Any],
+    cam1_intrinsics: Dict[str, Any],
+    *,
+    board_placement: str = "vertical_facing_lm",
+    origin_offset_world_m: Sequence[float] = (0.0, 0.0, 0.0),
+    max_world_3d_rms_mm: float = WORLD_3D_RMS_RELEASE_LIMIT_MM,
+) -> Dict[str, Any]:
+    """Re-solve ONLY (R_world_from_cam0, t_world_cam0) while preserving validated rigid (R_10, t_10)."""
+    if not isinstance(existing_stereo, dict) or existing_stereo.get("status") != "validated":
+        raise ValueError("recalibrate_world_only requires an active status=='validated' stereo record")
+    if "R_10" not in existing_stereo or "t_10" not in existing_stereo:
+        raise ValueError("existing_stereo missing rigid R_10 / t_10")
+    c0_digest = _compute_mono_intrinsics_digest("CAM0", cam0_intrinsics)
+    c1_digest = _compute_mono_intrinsics_digest("CAM1", cam1_intrinsics)
+    R_10_list = [[float(v) for v in row] for row in existing_stereo["R_10"]]
+    t_10_list = [float(v) for v in existing_stereo["t_10"]]
+    R_10 = np.asarray(R_10_list, dtype=np.float64)
+    t_10 = np.asarray(t_10_list, dtype=np.float64)
+    if R_10.shape != (3, 3) or t_10.shape != (3,):
+        raise ValueError("existing_stereo R_10/t_10 have invalid shapes")
+
+    world = solve_world_registration(
+        world_pair_gray_u8[0],
+        world_pair_gray_u8[1],
+        cam0_intrinsics,
+        cam1_intrinsics,
+        R_10,
+        t_10,
+        board_placement=board_placement,
+        origin_offset_world_m=origin_offset_world_m,
+        max_world_3d_rms_mm=max_world_3d_rms_mm,
+    )
+    world_ok = bool(world["passed"]) and not bool(world.get("provisional", False))
+    c0_rev = str(cam0_intrinsics.get("calibration_revision") or "").strip()
+    c1_rev = str(cam1_intrinsics.get("calibration_revision") or "").strip()
+
+    holdout_val = existing_stereo.get("stereo_holdout_validation")
+    if not isinstance(holdout_val, dict):
+        holdout_val = {
+            "pose_disjoint": True,
+            "rms_px": float(existing_stereo["holdout_rms_px"]),
+            "sampson_rms_px": float(existing_stereo.get("sampson_rms_px", 0.0)),
+            "passed": True,
+        }
+    holdout_rms_px = float(existing_stereo.get("holdout_rms_px", holdout_val.get("rms_px", 0.0)))
+    sampson_rms_px = float(existing_stereo.get("sampson_rms_px", holdout_val.get("sampson_rms_px", 0.0)))
+    baseline_m = float(existing_stereo.get("baseline_m", float(np.linalg.norm(t_10))))
+
+    result: Dict[str, Any] = {
+        "schema_version": "1.0",
+        "status": "validated" if world_ok else "fitted",
+        "world_only_recalibrated": True,
+        "preserved_stereo_revision": str(existing_stereo.get("calibration_revision") or ""),
+        "baseline_m": baseline_m,
+        "holdout_rms_px": holdout_rms_px,
+        "sampson_rms_px": sampson_rms_px,
+        "world_3d_rms_mm": world["world_3d_rms_mm"],
+        "world_3d_max_mm": world["world_3d_max_mm"],
+        "world_provisional": bool(world.get("provisional", False)),
+        "board_placement": world["board_placement"],
+        "world_method": world["method"],
+        "R_10": R_10_list,
+        "t_10": t_10_list,
+        "R_world_from_cam0": world["R_world_from_cam0"],
+        "t_world_cam0": world["t_world_cam0"],
+        "stereo_holdout_validation": dict(holdout_val),
+        "world_registration": world,
+        "cam0_witness": dict(cam0_intrinsics.get("physical_witness", {})),
+        "cam1_witness": dict(cam1_intrinsics.get("physical_witness", {})),
+        "cam0_intrinsics_sha256": c0_digest,
+        "cam1_intrinsics_sha256": c1_digest,
+        **({"cam0_calibration_revision": c0_rev} if c0_rev else {}),
+        **({"cam1_calibration_revision": c1_rev} if c1_rev else {}),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    if isinstance(existing_stereo.get("stereo_train_fit"), dict):
+        result["stereo_train_fit"] = dict(existing_stereo["stereo_train_fit"])
+    canonical = json.dumps(result, sort_keys=True).encode("utf-8")
+    result["source_sha256"] = hashlib.sha256(canonical).hexdigest()
+    return result
+
+
 def _load_frame_gray_u8(path: Path, *, stride_bytes: Optional[int] = None) -> Optional[np.ndarray]:
     ext = path.suffix.lower()
     if ext in (".raw", ".raw12", ".y12p"):
@@ -1061,6 +1199,8 @@ def _load_frame_gray_u8(path: Path, *, stride_bytes: Optional[int] = None) -> Op
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Board v4 M5a/M6 offline RAW12 ChArUco calibrator")
     ap.add_argument("--stereo", action="store_true", help="Run joint stereo extrinsics + world registration")
+    ap.add_argument("--world-only", action="store_true", help="Re-solve ONLY world registration while preserving validated rigid (R_10, t_10)")
+    ap.add_argument("--existing-stereo", help="Path to existing validated stereo JSON (--world-only mode)")
     ap.add_argument("--stride-bytes", type=int, default=None, help="Explicit Y12P row stride in bytes for padded .raw12 files")
     ap.add_argument("--pose-map", help="JSON object mapping each input filename to its physical pose ID (repeats share one ID)")
     # Mono mode arguments
@@ -1084,7 +1224,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--output", required=True, help="Output result.json path")
     args = ap.parse_args(list(argv) if argv is not None else None)
 
-    if bool(args.schema_v1_output) != bool(args.schema_v1_evidence) or (args.stereo and args.schema_v1_output):
+    if args.stereo and args.world_only:
+        ap.error("--stereo and --world-only are mutually exclusive")
+    if bool(args.schema_v1_output) != bool(args.schema_v1_evidence) or ((args.stereo or args.world_only) and args.schema_v1_output):
         ap.error("--schema-v1-output and --schema-v1-evidence must be supplied together in mono mode")
 
     pose_map = json.loads(Path(args.pose_map).read_text(encoding="utf-8")) if args.pose_map else None
@@ -1157,6 +1299,45 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             f"Wrote {out_path} (status={res['status']}, holdout_rms_px={res['holdout_rms_px']:.4f}, "
             f"world_3d_rms_mm={w_rms_str})"
         )
+        return 0 if res["status"] == "validated" else 2
+
+    if args.world_only:
+        missing = [
+            flag
+            for flag, val in (
+                ("--existing-stereo", args.existing_stereo),
+                ("--world-cam0", args.world_cam0),
+                ("--world-cam1", args.world_cam1),
+                ("--cam0-intrinsics", args.cam0_intrinsics),
+                ("--cam1-intrinsics", args.cam1_intrinsics),
+            )
+            if not val
+        ]
+        if missing:
+            ap.error(f"--world-only requires: {', '.join(missing)}")
+        w0_img = _load_frame_gray_u8(Path(args.world_cam0), stride_bytes=args.stride_bytes)
+        if w0_img is None:
+            raise ValueError(f"Unable to load --world-cam0 image: {args.world_cam0}")
+        w1_img = _load_frame_gray_u8(Path(args.world_cam1), stride_bytes=args.stride_bytes)
+        if w1_img is None:
+            raise ValueError(f"Unable to load --world-cam1 image: {args.world_cam1}")
+        existing_st = json.loads(Path(args.existing_stereo).read_text(encoding="utf-8"))
+        c0_intr = json.loads(Path(args.cam0_intrinsics).read_text(encoding="utf-8"))
+        c1_intr = json.loads(Path(args.cam1_intrinsics).read_text(encoding="utf-8"))
+        res = recalibrate_world_only(
+            existing_st,
+            (w0_img, w1_img),
+            c0_intr,
+            c1_intr,
+            board_placement=args.board_placement,
+        )
+        out_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        w_rms_str = (
+            f"{res['world_3d_rms_mm']:.3f}"
+            if res["world_3d_rms_mm"] is not None
+            else "N/A(provisional/degenerate)"
+        )
+        print(f"Wrote {out_path} (world-only, status={res['status']}, world_3d_rms_mm={w_rms_str})")
         return 0 if res["status"] == "validated" else 2
 
     missing = [

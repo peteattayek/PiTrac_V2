@@ -373,9 +373,9 @@ class V2BoardManager:
             return {
                 "ok": False,
                 "error": "INVALID_PARAMS",
-                "message": "duty_pct must be an integer within 2..25 (CR-12 operating limit)",
+                "message": "beam_duty_pct must be an integer within 2..25 (CR-12 operating limit)",
             }
-        return self._call("set_beam_duty", {"duty_pct": duty_pct})
+        return self._call("set_beam_duty", {"beam_duty_pct": duty_pct})
 
     def request_idle_poweroff(self, *, confirm_poweroff: bool = False) -> Dict[str, Any]:
         """Request orderly Pi+board idle poweroff via pitrac-boardd's least-privilege polkit boundary."""

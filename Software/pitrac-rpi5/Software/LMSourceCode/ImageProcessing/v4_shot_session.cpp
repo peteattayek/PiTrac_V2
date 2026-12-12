@@ -830,8 +830,15 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
             }
             ready_until = *ready_confirmed_ms_ + cfg_.ready_gate.ready_observation_ttl_ms;
         }
-        if (!joiner_.ArmNextGeneration(live_mode, gen, arm_err, ready_until,
-                                       std::clamp(cfg_.beam_duty_pct, 2, 25))) {
+        const int clamped_duty = std::clamp(cfg_.beam_duty_pct, 2, 25);
+        // For DRY, always pass beam_duty_pct (boardd applies `beam duty N` before `beam on`).
+        // For LIVE, pass explicit beam_duty_pct whenever a reduced duty (< 25%) is requested
+        // so boardd refuses unverified duty sweeps; for default 25%, omit explicit override
+        // so externally-armed bench CLI sessions work while boardd still catches any mismatch
+        // against a boardd-applied live duty.
+        const std::optional<int> req_duty =
+            (!live_mode || clamped_duty != 25) ? std::optional<int>(clamped_duty) : std::nullopt;
+        if (!joiner_.ArmNextGeneration(live_mode, gen, arm_err, ready_until, req_duty)) {
             Log("warning", "Board v4 ArmNextGeneration refused: " + arm_err);
             if (joiner_.IsRecoveryRequired() && !board_.IsLeaseLost()) {
                 std::string recovery_err;

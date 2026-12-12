@@ -774,6 +774,26 @@ async function solveRaw12StereoAndWorld() {
   }
 }
 
+async function solveRaw12WorldOnly() {
+  const btn = document.getElementById("raw12-world-only-btn");
+  const out = document.getElementById("raw12-output");
+  if (btn) btn.disabled = true;
+  out.textContent = "Solving World-Only registration (preserving rigid R_10 / t_10)…";
+  try {
+    const board_placement = document.getElementById("raw12-world-placement")?.value || "vertical_facing_lm";
+    const { data } = await fetchJson("/api/v2/calibration/raw12/solve-world-only", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ board_placement }),
+    });
+    await Promise.all([refreshRaw12Status(), refreshV4SessionConfig()]);
+    const restartNote = data?.lm_restart_required ? "\nNOTE: pitrac-lm is running — restart LM to load the new world pose!" : "";
+    out.textContent += `\n\n--- World-Only result ---${restartNote}\n${JSON.stringify(data, null, 2)}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function resetRaw12Session() {
   await fetchJson("/api/v2/calibration/raw12/reset", { method: "POST" });
   await refreshRaw12Status();
@@ -953,6 +973,41 @@ async function dismissWakeBanner() {
   if (data && data.ok && data.data) _renderPowerPolicy(data.data);
 }
 
+async function verifyLiveAndRestartLm() {
+  const btn = document.getElementById("v4-wake-verify-btn");
+  const msg = document.getElementById("v4-sess-msg");
+  if (btn) btn.disabled = true;
+  if (msg) {
+    msg.classList.remove("hidden");
+    msg.className = "text-xs font-mono text-info";
+    msg.textContent = "Verifying LIVE strobe attestation on Board v4…";
+  }
+  try {
+    const { data } = await fetchJson("/api/v2/board/verify-live-readiness", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    if (!data || !data.ok || !data.data || data.data.attested !== true) {
+      if (msg) {
+        msg.className = "text-xs font-mono text-error";
+        msg.textContent = "LIVE strobe NOT attested — run supervised live arm first (" +
+          ((data && (data.message || data.data?.parsed?.reason)) || "strobe live is OFF") + ")";
+      }
+      await refreshPowerPolicy();
+      return;
+    }
+    if (msg) {
+      msg.className = "text-xs font-mono text-success";
+      msg.textContent = "LIVE attested! Restarting pitrac-lm.service…";
+    }
+    await controlPitracLm("restart");
+    await refreshPowerPolicy();
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function saveV4SessionConfig(restartLm) {
   const btn = document.getElementById("v4-sess-apply-btn");
   const msg = document.getElementById("v4-sess-msg");
@@ -987,9 +1042,12 @@ async function saveV4SessionConfig(restartLm) {
       return;
     }
     if (msg) {
-      msg.className = "text-xs font-mono text-success";
       const rstat = data.data?.restart_result?.status || "saved";
-      msg.textContent = `Session saved: mode=${data.data.mode.toUpperCase()} ready_gate=${data.data.require_ready_ball} gain=${data.data.shot_analogue_gain} beam=${data.data.beam_duty_pct}% sleep=${data.data.idle_sleep_sec}s (${rstat})`;
+      const rearmWarn = data.data?.live_rearm_required
+        ? ` — WARNING: LIVE strobe was armed at ${data.data.live_applied_beam_duty_pct ?? "?"}%; re-arm LIVE to apply ${data.data.beam_duty_pct}%`
+        : "";
+      msg.className = "text-xs font-mono " + (data.data?.live_rearm_required ? "text-warning" : "text-success");
+      msg.textContent = `Session saved: mode=${data.data.mode.toUpperCase()} ready_gate=${data.data.require_ready_ball} gain=${data.data.shot_analogue_gain} beam=${data.data.beam_duty_pct}% sleep=${data.data.idle_sleep_sec}s (${rstat})${rearmWarn}`;
     }
     await Promise.all([refreshV4SessionConfig(), refreshPowerPolicy(), refreshBoardStatus(), refreshCamStatus()]);
   } finally {

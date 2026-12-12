@@ -2429,15 +2429,24 @@ async def test_phase_b_beam_duty_and_auto_shutoff_watchdog(monkeypatch, tmp_path
 
         duty_calls = []
         poweroff_calls = []
+        fail_next_poweroff = [False]
+        fail_next_duty = [False]
 
         class _FakeBoardMgr:
             def set_beam_duty(self, pct):
                 duty_calls.append(pct)
-                return {"ok": True, "data": {"beam_duty_pct": pct}}
+                if fail_next_duty[0]:
+                    return {"ok": False, "error": "INVALID_PARAMS", "message": "simulated mismatch"}
+                return {"ok": True, "data": {"beam_duty_pct": pct, "live_applied_beam_duty_pct": None, "live_rearm_required": False}}
+
+            def verify_live_readiness(self):
+                return {"ok": True, "data": {"attested": True}}
 
             def request_idle_poweroff(self, *, confirm_poweroff=False):
                 poweroff_calls.append(confirm_poweroff)
-                return {"ok": True, "data": {"poweroff_requested": True}}
+                if fail_next_poweroff[0]:
+                    return {"ok": False, "error": "POWEROFF_FAILED", "message": "systemctl failed (exit 1)"}
+                return {"ok": True, "data": {"poweroff_requested": True, "poweroff_status": "requested"}}
 
         srv.v2_board_manager = _FakeBoardMgr()
         op_hdrs = {
@@ -2478,6 +2487,12 @@ async def test_phase_b_beam_duty_and_auto_shutoff_watchdog(monkeypatch, tmp_path
         assert r_ok.json()["data"]["idle_sleep_sec"] == 300
         assert duty_calls == [15]
 
+        # 2b. Finding 05: failed boardd duty sync MUST fail loudly (502), never hide inside ok=True!
+        fail_next_duty[0] = True
+        r_sync_fail = client.post("/api/v2/session/config", headers=op_hdrs, json={"mode": "dry", "beam_duty_pct": 10})
+        assert r_sync_fail.status_code == 502 and r_sync_fail.json()["error"] == "BEAM_DUTY_SYNC_FAILED"
+        fail_next_duty[0] = False
+
         # 3. Watchdog MUST NOT fire when debug_stay_on=True even after 5000 s idle
         now_box[0] += 5000.0
         w1 = await srv.evaluate_power_watchdog_once()
@@ -2506,7 +2521,8 @@ async def test_phase_b_beam_duty_and_auto_shutoff_watchdog(monkeypatch, tmp_path
         assert w3["snapshot"]["pause_reason"] == "env_override"
         monkeypatch.delenv("PITRAC_DISABLE_AUTO_SHUTDOWN", raising=False)
 
-        # 6. Internal heartbeat: wake_live_needs_rearm resets timer + flags banner; enter_sleep preserves idle timer
+        # 6. Internal heartbeat: wake_live_needs_rearm resets timer + flags banner;
+        #    saving mode="live" alone does NOT clear banner; verify_live_readiness(attested=True) DOES clear it!
         r_wk = client.post(
             "/api/internal/power-heartbeat",
             headers=int_hdrs,
@@ -2516,14 +2532,15 @@ async def test_phase_b_beam_duty_and_auto_shutoff_watchdog(monkeypatch, tmp_path
         assert r_wk.json()["data"]["wake_needs_live_rearm"] is True
         assert r_wk.json()["data"]["idle_sec"] == 0
 
-        r_clr = client.post(
-            "/api/v2/power/heartbeat",
-            headers=op_hdrs,
-            json={"reason": "dismiss", "clear_wake_notice": True},
-        )
-        assert r_clr.status_code == 200
-        assert r_clr.json()["data"]["wake_needs_live_rearm"] is False
+        r_save_live = client.post("/api/v2/session/config", headers=op_hdrs, json={"mode": "live", "beam_duty_pct": 15})
+        assert r_save_live.status_code == 200
+        assert client.get("/api/v2/power/policy").json()["data"]["wake_needs_live_rearm"] is True
 
+        r_att = client.post("/api/v2/board/verify-live-readiness", headers=op_hdrs, json={})
+        assert r_att.status_code == 200 and r_att.json()["data"]["attested"] is True
+        assert client.get("/api/v2/power/policy").json()["data"]["wake_needs_live_rearm"] is False
+
+        # 7. enter_sleep preserves idle timer; failed poweroff does NOT wedge watchdog (retries after 60 s backoff)
         now_box[0] += 300.0
         r_slp = client.post(
             "/api/internal/power-heartbeat",
@@ -2533,14 +2550,24 @@ async def test_phase_b_beam_duty_and_auto_shutoff_watchdog(monkeypatch, tmp_path
         assert r_slp.status_code == 200
         assert r_slp.json()["data"]["idle_sec"] == 300
 
-        # 7. After full 3600 s with debug_stay_on=False and no SSH -> orderly poweroff requested once
         now_box[0] += 3305.0
+        fail_next_poweroff[0] = True
+        w_fail = await srv.evaluate_power_watchdog_once()
+        assert w_fail["triggered"] is False
+        assert w_fail["snapshot"]["auto_shutdown_triggered"] is False
+        assert len(poweroff_calls) == 1
+        # Within 60 s backoff -> does not tight-loop
+        now_box[0] += 10.0
+        assert (await srv.evaluate_power_watchdog_once())["triggered"] is False and len(poweroff_calls) == 1
+        # After 60 s backoff with healthy poweroff -> succeeds cleanly and latches!
+        fail_next_poweroff[0] = False
+        now_box[0] += 65.0
         w4 = await srv.evaluate_power_watchdog_once()
         assert w4["triggered"] is True
-        assert poweroff_calls == [True]
+        assert len(poweroff_calls) == 2
         w5 = await srv.evaluate_power_watchdog_once()
         assert w5["triggered"] is False
-        assert poweroff_calls == [True]
+        assert len(poweroff_calls) == 2
     finally:
         srv.db.close()
 

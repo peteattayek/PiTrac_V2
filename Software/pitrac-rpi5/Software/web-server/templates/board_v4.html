@@ -140,8 +140,11 @@
         </div>
         <div id="v4-wake-rearm-banner" class="alert alert-warning py-2 px-3 text-xs hidden">
           <div class="flex flex-wrap items-center justify-between gap-2 w-full">
-            <span><strong>Woke from 5% standby:</strong> LIVE strobe was disarmed during sleep. Confirm Live Strobe below to re-arm (no auto 9 A flash).</span>
-            <button type="button" class="btn btn-xs btn-outline" onclick="dismissWakeBanner()">Dismiss</button>
+            <span><strong>Woke from 5% standby:</strong> LIVE strobe was disarmed during sleep (session parked in STANDBY, no auto 9 A flash). Re-arm LIVE strobe via your supervised bench procedure, then click <em>Verify Live &amp; Restart LM</em>.</span>
+            <div class="flex items-center gap-1.5">
+              <button type="button" class="btn btn-xs btn-primary" id="v4-wake-verify-btn" onclick="verifyLiveAndRestartLm()">Verify Live &amp; Restart LM</button>
+              <button type="button" class="btn btn-xs btn-outline" onclick="dismissWakeBanner()">Dismiss</button>
+            </div>
           </div>
         </div>
         <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-base-300/60 text-xs">
@@ -376,6 +379,10 @@
           </button>
           <button type="button" class="btn btn-sm btn-accent gap-1" id="raw12-stereo-btn" onclick="solveRaw12StereoAndWorld()">
             <i data-lucide="box" class="w-4 h-4"></i> 4. Solve Stereo + World
+          </button>
+          <button type="button" class="btn btn-sm btn-outline btn-accent gap-1" id="raw12-world-only-btn" onclick="solveRaw12WorldOnly()"
+                  title="Update ONLY world frame (R_world_from_cam0, t_world_cam0) after rotating the rigid pod, preserving validated R_10/t_10">
+            <i data-lucide="rotate-cw" class="w-4 h-4"></i> 4b. World-Only (Keep Stereo)
           </button>
           <button type="button" class="btn btn-sm btn-ghost gap-1" onclick="resetRaw12Session()">
             <i data-lucide="trash-2" class="w-4 h-4"></i> Reset
