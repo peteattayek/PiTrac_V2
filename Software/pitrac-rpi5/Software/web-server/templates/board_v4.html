@@ -118,6 +118,58 @@
             <input type="number" id="v4-sess-gain" value="4" min="1" max="8" step="1"
                    class="input input-xs input-bordered w-14 font-mono" />
           </label>
+          <label class="flex items-center gap-1" title="IR light-sheet duty cycle (5..25 %, hard-capped at CR-12 25 % limit)">
+            Beam Duty:
+            <select id="v4-sess-beam-duty" class="select select-xs select-bordered font-mono">
+              <option value="25" selected>25% (Max)</option>
+              <option value="20">20%</option>
+              <option value="15">15%</option>
+              <option value="10">10%</option>
+              <option value="5">5% (Low)</option>
+            </select>
+          </label>
+          <label class="flex items-center gap-1" title="Opt-in idle sleep: after idle timeout, disarms LIVE strobe and drops light sheet to 5 % DRY standby; waving a club wakes the unit">
+            Idle Sleep (5% Wake):
+            <select id="v4-sess-idle-sleep" class="select select-xs select-bordered font-mono">
+              <option value="0" selected>Off</option>
+              <option value="300">5 min</option>
+              <option value="600">10 min</option>
+              <option value="900">15 min</option>
+            </select>
+          </label>
+        </div>
+        <div id="v4-wake-rearm-banner" class="alert alert-warning py-2 px-3 text-xs hidden">
+          <div class="flex flex-wrap items-center justify-between gap-2 w-full">
+            <span><strong>Woke from 5% standby:</strong> LIVE strobe was disarmed during sleep. Confirm Live Strobe below to re-arm (no auto 9 A flash).</span>
+            <button type="button" class="btn btn-xs btn-outline" onclick="dismissWakeBanner()">Dismiss</button>
+          </div>
+        </div>
+        <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-base-300/60 text-xs">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="font-semibold">Auto-Shutoff:</span>
+            <span id="v4-power-badge" class="badge badge-info badge-sm">Debug Stay-On</span>
+            <label class="label cursor-pointer gap-1.5 py-0" title="Keep Raspberry Pi powered on for remote bench testing (overrides 1-hr auto-shutoff)">
+              <input type="checkbox" id="v4-power-debug" class="checkbox checkbox-xs checkbox-warning" checked />
+              <span class="label-text text-xs">Debug / Stay-On</span>
+            </label>
+            <label class="label cursor-pointer gap-1.5 py-0" title="Pause idle auto-shutoff countdown while an SSH session is connected">
+              <input type="checkbox" id="v4-power-pause-ssh" class="checkbox checkbox-xs checkbox-primary" checked />
+              <span class="label-text text-xs">Pause on SSH</span>
+            </label>
+            <label class="flex items-center gap-1">
+              Idle Limit:
+              <select id="v4-power-timeout" class="select select-xs select-bordered font-mono">
+                <option value="3600" selected>1 hr</option>
+                <option value="1800">30 min</option>
+                <option value="7200">2 hr</option>
+                <option value="0">Off</option>
+              </select>
+            </label>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button type="button" class="btn btn-xs btn-outline" id="v4-power-reset-btn" onclick="resetPowerTimer()">Reset Timer</button>
+            <button type="button" class="btn btn-xs btn-secondary btn-outline" id="v4-power-save-btn" onclick="savePowerPolicy()">Save Power</button>
+          </div>
         </div>
         <div id="v4-sess-msg" class="text-xs font-mono opacity-75 hidden"></div>
       </div>

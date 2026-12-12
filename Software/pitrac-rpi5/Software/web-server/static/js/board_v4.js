@@ -141,6 +141,7 @@ async function refreshBoardAll() {
     refreshRaw12Status(),
     refreshOtaImages(),
     refreshV4SessionConfig(),
+    refreshPowerPolicy(),
   ]);
 }
 
@@ -151,6 +152,7 @@ const _refreshSeq = {
   camStatus: 0,
   raw12Status: 0,
   v4Session: 0,
+  powerPolicy: 0,
   otaImages: 0,
   otaApproval: 0,
 };
@@ -840,11 +842,115 @@ async function refreshV4SessionConfig() {
   const sheetEl = document.getElementById("v4-sess-sheet-x");
   const teeEl = document.getElementById("v4-sess-tee-side");
   const gainEl = document.getElementById("v4-sess-gain");
+  const dutyEl = document.getElementById("v4-sess-beam-duty");
+  const sleepEl = document.getElementById("v4-sess-idle-sleep");
   if (modeEl) modeEl.value = s.mode || "standby";
   if (readyEl) readyEl.checked = Boolean(s.require_ready_ball);
   if (sheetEl) sheetEl.value = String(Number(s.sheet_x_boundary_px || 0));
   if (teeEl) teeEl.value = s.tee_side_is_left ? "left" : "right";
   if (gainEl) gainEl.value = String(Number(s.shot_analogue_gain || 4));
+  if (dutyEl) dutyEl.value = String(Number(s.beam_duty_pct ?? 25));
+  if (sleepEl) sleepEl.value = String(Number(s.idle_sleep_sec ?? 0));
+}
+
+function _formatPowerCountdown(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}m ${String(r).padStart(2, "0")}s`;
+}
+
+function _renderPowerPolicy(p) {
+  const badge = document.getElementById("v4-power-badge");
+  const dbgEl = document.getElementById("v4-power-debug");
+  const sshEl = document.getElementById("v4-power-pause-ssh");
+  const toEl = document.getElementById("v4-power-timeout");
+  const wakeBanner = document.getElementById("v4-wake-rearm-banner");
+  if (dbgEl) dbgEl.checked = Boolean(p.debug_stay_on);
+  if (sshEl) sshEl.checked = Boolean(p.pause_on_ssh);
+  if (toEl) toEl.value = String(Number(p.auto_shutdown_sec ?? 3600));
+  if (wakeBanner) {
+    wakeBanner.classList.toggle("hidden", !p.wake_needs_live_rearm);
+  }
+  if (!badge) return;
+  if (p.auto_shutdown_triggered) {
+    badge.className = "badge badge-error badge-sm";
+    badge.textContent = "Shutting Down…";
+  } else if (p.pause_reason === "env_override") {
+    badge.className = "badge badge-warning badge-sm";
+    badge.textContent = "Env Stay-On";
+  } else if (p.pause_reason === "debug_stay_on") {
+    badge.className = "badge badge-warning badge-sm";
+    badge.textContent = "Debug Stay-On";
+  } else if (p.pause_reason === "ssh_active") {
+    badge.className = "badge badge-info badge-sm";
+    badge.textContent = "Paused (SSH)";
+  } else if (p.pause_reason === "disabled") {
+    badge.className = "badge badge-outline badge-sm";
+    badge.textContent = "Off";
+  } else {
+    badge.className = "badge badge-success badge-sm font-mono";
+    badge.textContent = `Off in ${_formatPowerCountdown(p.remaining_sec)}`;
+  }
+}
+
+async function refreshPowerPolicy() {
+  const seq = ++_refreshSeq.powerPolicy;
+  const { ok, data } = await fetchJson("/api/v2/power/policy");
+  if (seq !== _refreshSeq.powerPolicy) return;
+  if (!ok || !data || !data.ok || !data.data) return;
+  _renderPowerPolicy(data.data);
+}
+
+async function savePowerPolicy() {
+  const btn = document.getElementById("v4-power-save-btn");
+  const msg = document.getElementById("v4-sess-msg");
+  if (btn) btn.disabled = true;
+  try {
+    const payload = {
+      debug_stay_on: Boolean(document.getElementById("v4-power-debug")?.checked),
+      pause_on_ssh: Boolean(document.getElementById("v4-power-pause-ssh")?.checked),
+      auto_shutdown_sec: Number(document.getElementById("v4-power-timeout")?.value ?? 3600),
+      reset_timer: true,
+    };
+    const { data } = await fetchJson("/api/v2/power/policy", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (data && data.ok && data.data) {
+      _renderPowerPolicy(data.data);
+      if (msg) {
+        msg.classList.remove("hidden");
+        msg.className = "text-xs font-mono text-success";
+        msg.textContent = `Power policy saved: debug_stay_on=${data.data.debug_stay_on} pause_on_ssh=${data.data.pause_on_ssh} limit=${data.data.auto_shutdown_sec}s`;
+      }
+    } else if (msg) {
+      msg.classList.remove("hidden");
+      msg.className = "text-xs font-mono text-error";
+      msg.textContent = "Power policy update failed: " + ((data && data.message) || JSON.stringify(data));
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function resetPowerTimer() {
+  const { data } = await fetchJson("/api/v2/power/heartbeat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reason: "ui_reset" }),
+  });
+  if (data && data.ok && data.data) _renderPowerPolicy(data.data);
+}
+
+async function dismissWakeBanner() {
+  const { data } = await fetchJson("/api/v2/power/heartbeat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reason: "dismiss_wake_banner", clear_wake_notice: true }),
+  });
+  if (data && data.ok && data.data) _renderPowerPolicy(data.data);
 }
 
 async function saveV4SessionConfig(restartLm) {
@@ -863,6 +969,9 @@ async function saveV4SessionConfig(restartLm) {
       sheet_x_boundary_px: Number(document.getElementById("v4-sess-sheet-x").value) || 0,
       tee_side_is_left: document.getElementById("v4-sess-tee-side").value === "left",
       shot_analogue_gain: Number(document.getElementById("v4-sess-gain").value) || 4,
+      beam_duty_pct: Number(document.getElementById("v4-sess-beam-duty")?.value ?? 25),
+      idle_sleep_sec: Number(document.getElementById("v4-sess-idle-sleep")?.value ?? 0),
+      standby_beam_duty_pct: 5,
       restart_lm: Boolean(restartLm),
     };
     const { data } = await fetchJson("/api/v2/session/config", {
@@ -880,9 +989,9 @@ async function saveV4SessionConfig(restartLm) {
     if (msg) {
       msg.className = "text-xs font-mono text-success";
       const rstat = data.data?.restart_result?.status || "saved";
-      msg.textContent = `Session saved: mode=${data.data.mode.toUpperCase()} ready_gate=${data.data.require_ready_ball} gain=${data.data.shot_analogue_gain} (${rstat})`;
+      msg.textContent = `Session saved: mode=${data.data.mode.toUpperCase()} ready_gate=${data.data.require_ready_ball} gain=${data.data.shot_analogue_gain} beam=${data.data.beam_duty_pct}% sleep=${data.data.idle_sleep_sec}s (${rstat})`;
     }
-    await Promise.all([refreshV4SessionConfig(), refreshBoardStatus(), refreshCamStatus()]);
+    await Promise.all([refreshV4SessionConfig(), refreshPowerPolicy(), refreshBoardStatus(), refreshCamStatus()]);
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -1754,4 +1863,5 @@ document.addEventListener("DOMContentLoaded", () => {
   _initFocusCanvasInteraction();
   refreshBoardAll();
   setInterval(refreshBoardStatus, 4000);
+  setInterval(refreshPowerPolicy, 10000);
 });

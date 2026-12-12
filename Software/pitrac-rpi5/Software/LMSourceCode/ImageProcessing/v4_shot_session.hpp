@@ -44,6 +44,7 @@ enum class SessionState {
     kWaitingForReadyBall = 2,
     kArmed = 3,
     kDegraded = 4,
+    kSleepingWake = 5,
 };
 
 const char* SessionModeName(SessionMode mode);
@@ -129,6 +130,17 @@ struct BoardV4SessionConfig {
     // the 4095 rail so SHOT_SETTLING does not trip SETTLE_ADC_INIT when P6 is disabled.
     // Default 0 preserves zero-wait unit tests; lm_main sets 2000 ms for live sessions.
     int64_t post_live_shot_rearm_cooldown_ms = 0;
+    // Active light-sheet duty cycle (2..25 %, hard-capped at CR-12 25 % operating limit).
+    int beam_duty_pct = 25;
+    // Opt-in idle sleep timeout (seconds, 0 = disabled). When idle for this duration,
+    // disarms LIVE strobe (if active) and arms DRY at standby_beam_duty_pct (e.g. 5 %)
+    // so waving a club across the light sheet wakes the session without publishing a shot.
+    int idle_sleep_sec = 0;
+    int standby_beam_duty_pct = 5;
+    // Safety policy when waking from sleep during a LIVE session: if true (default),
+    // enter STANDBY and raise wake_needs_live_rearm so the operator explicitly confirms
+    // Live Strobe in /board-v4 instead of surprise 9 A calibration pulses.
+    bool wake_live_prompt_ui_only = true;
 };
 
 struct BoardV4SessionHooks {
@@ -143,6 +155,7 @@ struct BoardV4SessionHooks {
         const std::string& json_payload)>;
     using ArchiveNonCleanJoinFn = std::function<void(const JoinedShotBundle&)>;
     using LogFn = std::function<void(const std::string& level, const std::string& message)>;
+    using PowerEventFn = std::function<void(const std::string& event, const std::string& detail)>;
     using BundleSpinPredictFn = std::function<SpinPredictionOutput(
         const JoinedShotBundle&,
         CameraRole,
@@ -169,6 +182,7 @@ struct BoardV4SessionHooks {
     BundleSpinWidePredictFn spin_wide_fallback_on_bundle;
     ShotJoiner::ShouldStopFn should_stop;
     LogFn log;
+    PowerEventFn on_power_event;
 };
 
 struct SessionStepReport {
@@ -179,6 +193,9 @@ struct SessionStepReport {
     bool shot_published = false;
     bool recovered_this_step = false;
     bool lease_lost = false;
+    bool entered_sleep_this_step = false;
+    bool woke_from_sleep_this_step = false;
+    bool wake_needs_live_rearm = false;
     std::optional<JoinOutcome> join_outcome;
     std::optional<V2ProcessedShot> processed_shot;
     std::string detail;
@@ -211,6 +228,7 @@ public:
     uint64_t ShotsPublished() const { return shots_published_; }
     size_t PendingPublishCount() const { return pending_publishes_.size(); }
     int ConsecutiveRecoveryFailures() const { return consecutive_recovery_failures_; }
+    bool WakeNeedsLiveRearm() const { return wake_needs_live_rearm_; }
     const BoardStatusSnapshot& LastStatus() const { return last_status_; }
 
 private:
@@ -220,11 +238,15 @@ private:
     };
 
     void Log(const std::string& level, const std::string& msg) const;
+    void NotifyPowerEvent(const std::string& event, const std::string& detail) const;
+    bool IsIdleSleepDue(int64_t now_ms) const;
+    bool EnterSleepingWake(SessionStepReport& rep);
     void ExpireReadyBallObservation();
     bool FlushPendingPublishes();
     SessionStepReport StepStandby();
     SessionStepReport StepWaitingForReadyBall();
     SessionStepReport StepArmedCycle();
+    SessionStepReport StepSleepingWake();
 
     ICameraCaptureBackend& backend_;
     IBoardControlClient& board_;
@@ -251,6 +273,8 @@ private:
     std::string last_live_blocked_detail_;
     std::optional<int64_t> last_live_shot_completed_ms_;
     bool post_live_cooldown_logged_ = false;
+    std::optional<int64_t> last_activity_ms_;
+    bool wake_needs_live_rearm_ = false;
     std::deque<PendingPublish> pending_publishes_;
 };
 

@@ -590,6 +590,7 @@ class BoardDaemonCore:
             "fault_code": fault_code,
             "shot_armed": effective_shot_armed,
             "armed_live": bool(self.leases.armed_live),
+            "beam_duty_pct": int(self._beam_duty_pct),
             "mic_tap_seq": int(self._last_status.get("mic_tap_seq", 0)) if self._last_status else 0,
             "last_tap_ms": int(self._last_status.get("last_tap_ms", 0)) if self._last_status else 0,
             "raw_status": self._last_status,
@@ -1019,6 +1020,15 @@ class BoardDaemonCore:
                             "Live strobe arming requires WP5 Checkpoint 3 (1.63+) and fresh non-expired verify_live_readiness attestation",
                         )
                     enable_beam_for_dry = (not live) and params.get("enable_beam_for_dry") is True
+                    eff_duty_pct = self._beam_duty_pct
+                    if "beam_duty_pct" in params and params["beam_duty_pct"] is not None:
+                        raw_duty = params["beam_duty_pct"]
+                        if type(raw_duty) is not int or not (2 <= raw_duty <= 25):
+                            raise LeaseError(
+                                "INVALID_PARAMS",
+                                "beam_duty_pct must be an integer within 2..25 (CR-12 operating limit)",
+                            )
+                        eff_duty_pct = raw_duty
                     # Persist arm obligation BEFORE sending beam/arm bytes so a crash or restart
                     # before verified disarm always latches RECONCILE_REQUIRED on next boot.
                     self._write_reconcile_latch_locked(
@@ -1031,7 +1041,7 @@ class BoardDaemonCore:
                         # to settle briefly before 1.67's dry `shot arm` latches base_code/HPF_HOLD.
                         try:
                             duty_res = self._run_ticketed_cli_locked(
-                                f"beam duty {self._beam_duty_pct}",
+                                f"beam duty {eff_duty_pct}",
                                 intent="arm_shot_dry_beam_duty",
                             )
                         except Exception:
@@ -1042,7 +1052,7 @@ class BoardDaemonCore:
                             self.leases.flag_reconcile_required("Dry beam duty state not verified")
                             raise LeaseError(
                                 "BOARD_REFUSED",
-                                duty_out.strip() or f"MCU refused 'beam duty {self._beam_duty_pct}' (outcome={duty_res['outcome']})",
+                                duty_out.strip() or f"MCU refused 'beam duty {eff_duty_pct}' (outcome={duty_res['outcome']})",
                             )
                         self._dry_beam_owned = True  # Obligation exists before first command byte.
                         try:
@@ -1108,11 +1118,63 @@ class BoardDaemonCore:
                         "data": {
                             "generation": self.leases.armed_generation,
                             "strobe_live": live,
+                            "beam_duty_pct": eff_duty_pct,
                             "arm_ack_monotonic_ns": time.monotonic_ns(),
                             "cli_ident": cli_res["ident"],
                             "output": out_text,
                         },
                     }
+
+                if op == "set_beam_duty":
+                    if peer.role not in (PeerRole.WEB, PeerRole.CAM, PeerRole.BOARD):
+                        raise LeaseError("PERMISSION_DENIED", "Unauthorized peer for set_beam_duty")
+                    raw_duty = params.get("beam_duty_pct")
+                    if type(raw_duty) is not int or not (2 <= raw_duty <= 25):
+                        raise LeaseError(
+                            "INVALID_PARAMS",
+                            "beam_duty_pct must be an integer within 2..25 (CR-12 operating limit)",
+                        )
+                    self._beam_duty_pct = raw_duty
+                    return {"ok": True, "data": {"beam_duty_pct": self._beam_duty_pct}}
+
+                if op == "disarm_live_for_sleep":
+                    self.leases.authorize(peer, LeaseKind.SHOT_SESSION)
+                    if (
+                        self.leases.exclusive_lease is None
+                        or self.leases.exclusive_lease.kind != LeaseKind.SHOT_SESSION
+                        or not self.leases.exclusive_lease.owner.same_connection(peer)
+                    ):
+                        raise LeaseError("LEASE_REQUIRED", "Caller must hold active SHOT_SESSION lease")
+                    ok = self._disarm_supervised_cal_and_verify_locked()
+                    if not ok:
+                        raise LeaseError("DISARM_VERIFY_FAILED", "Could not verify live strobe OFF and MCU idle for sleep")
+                    return {"ok": True, "data": {"disarmed": True, "live_off": True, "verified": True}}
+
+                if op == "request_idle_poweroff":
+                    if peer.role not in (PeerRole.WEB, PeerRole.BOARD):
+                        raise LeaseError("PERMISSION_DENIED", "Only pitrac-web may request orderly idle poweroff")
+                    if params.get("confirm_poweroff") is not True:
+                        raise LeaseError("CONFIRMATION_REQUIRED", "confirm_poweroff=true is required")
+                    cur_lease = self.leases.exclusive_lease
+                    if cur_lease is not None and cur_lease.kind in (LeaseKind.OTA_UPDATE, LeaseKind.SUPERVISED_CAL):
+                        raise LeaseError(
+                            "LEASE_BUSY",
+                            f"Cannot power off while {cur_lease.kind.value} lease is active",
+                        )
+                    if self._stop_lm_fn is not None:
+                        if not self._stop_lm_fn():
+                            raise LeaseError("LM_STOP_FAILED", "Failed to stop pitrac-lm and release camera.lock")
+                    if self._capabilities.ticketed_cli:
+                        ok_disarm = self._disarm_supervised_cal_and_verify_locked()
+                        if not ok_disarm:
+                            raise LeaseError(
+                                "DISARM_VERIFY_FAILED",
+                                "Refusing idle poweroff: could not verify strobe live OFF and MCU idle",
+                            )
+                    if self._poweroff_fn is None:
+                        raise LeaseError("POWEROFF_UNAVAILABLE", "Orderly poweroff hook not configured")
+                    pw_msg = self._poweroff_fn()
+                    return {"ok": True, "data": {"poweroff_requested": True, "detail": str(pw_msg or "ok")}}
 
                 if op == "disarm_shot":
                     self.leases.authorize(peer, LeaseKind.SHOT_SESSION)

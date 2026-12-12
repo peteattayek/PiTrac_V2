@@ -421,6 +421,10 @@ bool ParseBoardStatusResponseJson(const std::string& resp_json, BoardStatusSnaps
         tap_ms <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
         status_out.last_tap_ms = static_cast<uint32_t>(tap_ms);
     }
+    int64_t duty_pct = 0;
+    if (TryGetInt64Val(data->Find("beam_duty_pct"), duty_pct) && duty_pct >= 2 && duty_pct <= 25) {
+        status_out.beam_duty_pct = static_cast<int>(duty_pct);
+    }
     status_out.fw_version_str = GetStringVal(
         caps ? caps->Find("fw_version_str") : data->Find("fw_version_str"), "");
 
@@ -861,6 +865,45 @@ bool UnixSocketBoardClient::VerifyLiveReadiness(bool& attested_out, std::string&
     return true;
 }
 
+bool UnixSocketBoardClient::SetBeamDutyPct(int duty_pct, std::string& err_out) {
+    if (duty_pct < 2 || duty_pct > 25) {
+        err_out = "beam_duty_pct must be within 2..25 (CR-12 operating limit)";
+        return false;
+    }
+    std::string resp;
+    const std::string req =
+        "{\"op\":\"set_beam_duty\",\"params\":{\"duty_pct\":" + std::to_string(duty_pct) + "}}";
+    if (!SendRpc(req, resp, err_out)) {
+        return false;
+    }
+    RpcJsonVal root;
+    RpcJsonParser parser(resp);
+    if (!parser.Parse(root) || !GetBoolVal(root.Find("ok"), false)) {
+        err_out = GetStringVal(root.Find("message"), "set_beam_duty rejected");
+        return false;
+    }
+    return true;
+}
+
+bool UnixSocketBoardClient::DisarmLiveForSleep(std::string& err_out) {
+    std::string resp;
+    if (!SendRpc("{\"op\":\"disarm_live_for_sleep\",\"params\":{}}", resp, err_out)) {
+        return false;
+    }
+    RpcJsonVal root;
+    RpcJsonParser parser(resp);
+    if (!parser.Parse(root) || root.type != RpcJsonVal::Type::kObject) {
+        err_out = "Malformed JSON from disarm_live_for_sleep";
+        return false;
+    }
+    const RpcJsonVal* data = DataOrRoot(root);
+    if (!GetBoolVal(root.Find("ok"), false) || !GetBoolVal(data->Find("verified"), false)) {
+        err_out = GetStringVal(root.Find("message"), "disarm_live_for_sleep verification failed");
+        return false;
+    }
+    return true;
+}
+
 bool UnixSocketBoardClient::ArmOneShot(
     bool strobe_live,
     uint32_t& generation_out,
@@ -871,6 +914,39 @@ bool UnixSocketBoardClient::ArmOneShot(
     const std::string req = strobe_live
         ? "{\"op\":\"arm_shot\",\"params\":{\"strobe_live\":true}}"
         : "{\"op\":\"arm_shot\",\"params\":{\"strobe_live\":false,\"enable_beam_for_dry\":true}}";
+    if (!SendRpc(req, resp, err_out)) {
+        return false;
+    }
+    RpcJsonVal root;
+    RpcJsonParser parser(resp);
+    if (!parser.Parse(root) || root.type != RpcJsonVal::Type::kObject) {
+        err_out = "Malformed JSON from arm_shot";
+        return false;
+    }
+    if (!GetBoolVal(root.Find("ok"), false)) {
+        err_out = GetStringVal(root.Find("error"), "") + ": " + GetStringVal(root.Find("message"), "");
+        return false;
+    }
+    const RpcJsonVal* data = DataOrRoot(root);
+    generation_out = static_cast<uint32_t>(std::max<int64_t>(0, GetInt64Val(data->Find("generation"), 0)));
+    arm_ack_monotonic_ns_out = GetInt64Val(data->Find("arm_ack_monotonic_ns"), 0);
+    return generation_out > 0 && arm_ack_monotonic_ns_out > 0;
+}
+
+bool UnixSocketBoardClient::ArmOneShotWithBeamDuty(
+    bool strobe_live,
+    int beam_duty_pct,
+    uint32_t& generation_out,
+    int64_t& arm_ack_monotonic_ns_out,
+    std::string& err_out) {
+    if (beam_duty_pct < 2 || beam_duty_pct > 25) {
+        err_out = "beam_duty_pct must be within 2..25 (CR-12 operating limit)";
+        return false;
+    }
+    std::string resp;
+    const std::string req = strobe_live
+        ? "{\"op\":\"arm_shot\",\"params\":{\"strobe_live\":true,\"beam_duty_pct\":" + std::to_string(beam_duty_pct) + "}}"
+        : "{\"op\":\"arm_shot\",\"params\":{\"strobe_live\":false,\"enable_beam_for_dry\":true,\"beam_duty_pct\":" + std::to_string(beam_duty_pct) + "}}";
     if (!SendRpc(req, resp, err_out)) {
         return false;
     }

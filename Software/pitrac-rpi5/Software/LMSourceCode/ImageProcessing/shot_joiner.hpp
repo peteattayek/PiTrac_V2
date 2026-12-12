@@ -79,9 +79,13 @@ public:
     // Explicitly verify MCU disarm + drain/resync cameras after ANY ambiguous generation.
     bool RecoverAfterAmbiguity(bool full_stream_reset, std::string& error_out);
 
+    // Cleanly disarm an idle armed generation before entering low-power sleep/wake.
+    bool DisarmCleanForSleep(bool disarm_live_strobe, std::string& error_out);
+
     // Arm generation G (fails closed if recovery_required is latched or cameras not idle).
     bool ArmNextGeneration(bool strobe_live, uint32_t& generation_out, std::string& error_out,
-                           std::optional<int64_t> ready_until_ms = std::nullopt);
+                           std::optional<int64_t> ready_until_ms = std::nullopt,
+                           std::optional<int> beam_duty_pct = std::nullopt);
 
     // Wait for and join one armed generation. Never publishes a hit on ambiguity.
     // On ANY non-clean outcome, latches recovery_required_ = true so the next

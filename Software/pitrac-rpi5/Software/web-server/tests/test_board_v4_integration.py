@@ -1559,6 +1559,32 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         cam_mgr.capture_snapshot(camera="both", exposure_us=25000, yolo=False)
         self.assertTrue(seen_reqs[-1]["swap_cameras"])
 
+    def test_phase_b_board_manager_beam_duty_and_poweroff_rpcs(self):
+        """Phase B: V2BoardManager.set_beam_duty enforces 2..25% CR-12 bounds and request_idle_poweroff forwards confirm."""
+        from v2_board_manager import V2BoardManager
+
+        seen = []
+        mgr = V2BoardManager()
+        mgr._call = lambda op, params=None: (seen.append((op, dict(params or {}))), {"ok": True, "data": {"op": op}})[1]
+
+        for bad in (0, 1, 26, 50, True, "15"):
+            res = mgr.set_beam_duty(bad)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["error"], "INVALID_PARAMS")
+        self.assertEqual(seen, [])
+
+        ok_duty = mgr.set_beam_duty(15)
+        self.assertTrue(ok_duty["ok"])
+        ok_pw = mgr.request_idle_poweroff(confirm_poweroff=True)
+        self.assertTrue(ok_pw["ok"])
+        self.assertEqual(
+            seen,
+            [
+                ("set_beam_duty", {"duty_pct": 15}),
+                ("request_idle_poweroff", {"confirm_poweroff": True}),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

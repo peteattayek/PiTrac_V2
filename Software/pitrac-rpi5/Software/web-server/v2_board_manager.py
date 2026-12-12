@@ -367,6 +367,20 @@ class V2BoardManager:
         """Ask pitrac-boardd to perform a fresh live-strobe readiness check against MCU `strobe live`."""
         return self._call("verify_live_readiness")
 
+    def set_beam_duty(self, duty_pct: int) -> Dict[str, Any]:
+        """Set Board v4 active light-sheet duty cycle (2..25 %, CR-12 hard-capped)."""
+        if type(duty_pct) is not int or not (2 <= duty_pct <= 25):
+            return {
+                "ok": False,
+                "error": "INVALID_PARAMS",
+                "message": "duty_pct must be an integer within 2..25 (CR-12 operating limit)",
+            }
+        return self._call("set_beam_duty", {"duty_pct": duty_pct})
+
+    def request_idle_poweroff(self, *, confirm_poweroff: bool = False) -> Dict[str, Any]:
+        """Request orderly Pi+board idle poweroff via pitrac-boardd's least-privilege polkit boundary."""
+        return self._call("request_idle_poweroff", {"confirm_poweroff": bool(confirm_poweroff)})
+
     def preview_strobe_profile(
         self,
         *,

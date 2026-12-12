@@ -45,10 +45,12 @@ Cross-references to `Q<n>` are open questions in `PROGRESS.md` §3. `A<n>` are f
 | **CR-26** | A seated, board-powered Pi cannot recover an RP2354 whose firmware no longer talks on the link | 🟢 Low — **firmware covers the normal case** (updates from the Pi with rollback, 2026-10-20) | Hold the latch through a reset, plus RUN and BOOTSEL to Pi GPIOs | An image that passes its trial but breaks the link needs a USB cable |
 | **CR-28** | A temperature sensor at the beam LED (D11) | 🟡 Med — requested 2026-11-11 (owner) | 1 I2C sensor + 2 pull-ups on spare GPIOs | The beam's thermal margin is visible only to a FLIR at bring-up; in the field a blocked vent or a hot enclosure goes unseen, and so does the LED-temperature part of detection drift |
 | **CR-29** | The board measures itself: a guided calibration without a scope, LA, DMM or FLIR | 🟡 Med — requested 2026-11-12 (owner) | An I2C ADC (two for every signal), a reference, 2 timing pins and CR-28's sensor, all on spare GPIOs | Every board needs a scope, LA, DMM and FLIR, and an operator who knows the board. This revision's five boards are brought up by hand |
-| **CR-30** | Fixed `30 %` beam modulation with `0.5–3.0 A` programmable constant-current LED drive (deletes `R73/R74` ballast) | 🟡 Med — requested 2026-12-08 (owner) | `Vin ≤ 4.5 V` CC buck, `4.2 V` buck + strobe-style `Q_reg`/`C_hold` sink, or direct `+5 V` strobe-style sink; retune `U9` clamp | Beam stays on fixed `~3 A` `R73/R74` ballast (`~1.45 W` heat next to `D11` at `30 %`, `3 A` `+5 V` rail steps, supply/Vf current drift, no programmable indoor/outdoor current) |
+| **CR-30** | Fixed `30 %` beam modulation with `0.5–3.0 A` programmable constant-current LED drive (deletes `R73/R74` ballast) | 🟢 **Superseded by `CR-34` (owner, 2026-12-12)** — kept for reference | `Vin ≤ 4.5 V` CC buck, `4.2 V` buck + strobe-style `Q_reg`/`C_hold` sink, or direct `+5 V` strobe-style sink; retune `U9` clamp | Replaced as preferred path by `CR-34` (`~2.0–2.4 A` separated ballast + `5–42 %` variable duty cycle, zero CC-stage BOM) |
 | **CR-31** | Optional gated boxcar (`SW_GATE` + `C_hold`) synchronous demodulator + Rev 2 detect-chain architecture notes | 🟢 Low (optional — shines if duty drops to `10–15 %` × `5 A` outdoors) — logged 2026-12-08 (owner) | 1 analog switch + `R_int`/`C_hold` + buffer + 1 PIO GPIO | Existing 50/50 `U13` chopper integrates noise during LED-off dead time (`+2.2 dB` left on table at `30 %`; `+5.2–7.0 dB` if running narrow `10–15 %` high-peak pulses) |
-| **CR-32** | DC servo ambient-IR sense tap, outdoor sunlight sink headroom, and `850 nm` bandpass filter (pairs with `CR-30`) | 🟡 Med — requested 2026-12-09 (owner) | 1 ADC tap (`CR-29`) + `850 nm` filter + lower `R78` or transistor sink | No direct `D12` ambient-IR sensor to scale `CR-30` LED current; stock `R78 = 100 kΩ` servo rails at `25 µA` (`U11A` blinds in bright sunlight) |
+| **CR-32** | DC servo ambient-IR sense tap, outdoor sunlight sink headroom, and `850 nm` bandpass filter (pairs with `CR-30`/`CR-34`) | 🟡 Med — requested 2026-12-09 (owner) | 1 ADC tap (`CR-29`) + `850 nm` filter + lower `R78` or transistor sink | No direct `D12` ambient-IR sensor to scale beam duty/power; stock `R78 = 100 kΩ` servo rails at `25 µA` (`U11A` blinds in bright sunlight) |
 | **CR-33** | Switched continuous 850 nm IR ready-ball flood LED (ON only in `WAITING_FOR_BALL`, forced OFF when armed/firing) | 🟡 Med — requested 2026-12-11 (owner) | 1 IR LED + logic-level MOSFET + ballast or CC driver on 1 spare GPIO | Dark-garage `P6` Ready-for-Hit and live WebUI aiming preview have to rely on pulsed `shot probe` flashes (no smooth 15–30 fps dark live preview) or an external clip-on IR lamp |
+| **CR-34** | **Preferred Rev 2 Beam & Optical Layout:** `~2.0–2.4 A` separated ballast + `5–42 %` variable duty cycle (`U9` clamp `~4.2–4.4 µs`), `5 %` standby wake + `1 hr` auto-off, `0°`-yaw cameras with `~24°–28°` uprange light sheet, and **delete `U16` mic subsystem** | ⭐ **Preferred (owner, 2026-12-12)** — supersedes `CR-30` | Change `R73/R74` (`~0.78–0.94 Ω` off `D11` island) + `U9` RC + `CR-12` vias + local MLCCs + angled light-sheet mount; **remove `U16` mic circuit** | Eliminates CC-driver & mic BOM/board area, cools `D11` with higher photon efficiency & `-35 %` `+5 V` ripple, enables `5 %` RG0 eye-safe standby wake in total darkness, and gives constant-depth `0°`-yaw stereo imaging across `~500 mm` with clubhead separated uprange |
+| **CR-35** | **Fast `C81` HPF reset & strobe-blanking clamp on unused `U14.S2`** (cuts post-strobe / practice-swing / wake re-arm from `~2.5 s` to `< 0.4 s`) | ⭐ **Preferred (owner, 2026-12-12)** — pairs with `CR-34` | **1 resistor (`1 kΩ` `0603` from `U14.S2` → `GND`)** — zero new ICs, zero new GPIOs! | `C81/R96` (`330 nF × 2 MΩ`, `τ = 0.66 s`) forces a `2.0–3.1 s` settle after `beam on` or any `9 A` strobe burst (incl. practice swings); wiring `U14`'s unused `S2` throw through `1 kΩ` to `GND` gives `τ = 0.33 ms` (`2,000×` faster) reset/clamp using existing `GPIO33` |
 
 *CR-10 was never assigned.*
 
@@ -2470,7 +2472,12 @@ On the first board of the revision, a lab board with leads soldered:
 
 ---
 
-## CR-30 — 🟡 Fixed `30 %` beam modulation with `0.5–3.0 A` programmable constant-current LED drive
+## CR-30 — 🟢 Fixed `30 %` beam modulation with `0.5–3.0 A` programmable constant-current LED drive *(superseded by `CR-34`)*
+
+> **Status 2026-12-12 (owner):** Superseded as the preferred Rev 2 beam path by **`CR-34`**
+> (`~2.0–2.4 A` separated resistive ballast + `5–42 %` variable PWM duty cycle, zero CC-driver
+> BOM). Original `CR-30` analysis is preserved below for reference if a future outdoor-only spin
+> ever wants regulated DC `+5 V` draw.
 
 *Requested 2026-12-08 (owner).*
 
@@ -2787,3 +2794,157 @@ Add a dedicated low-power continuous `850 nm` IR ready-ball flood channel:
    `shot arm` / `shot arm live`; verify firmware forces the flood MOSFET gate to `0 V` before
    `SHOT_SETTLING`, refuses `flood on` while armed, and leaves the settled `ch5` baseline within
    **`<= 2` ADC codes** of a flood-never-enabled control run.
+
+---
+
+## CR-34 — ⭐ Preferred Rev 2 Beam Drive (`~2.0–2.4 A`, `5–42 %` Variable Duty), `5 %` Standby Wake & `0°`-Yaw / Uprange-Angled Light Sheet
+
+*Owner preferred Rev 2 upgrade — logged 2026-12-12 (supersedes `CR-30`'s programmable CC driver).*
+
+### Why
+
+On the existing `50/50` synchronous demodulator (`U13/U12A` + `15.39 kHz` Sallen-Key LPF),
+`V_LPF ∝ I_peak · D = I_avg`, so varying PWM duty cycle scales optical signal and average LED
+heat almost identically to programmable current control — with **zero extra CC-driver BOM or
+bring-up risk**.
+
+Lowering peak `D11` (`VSMA1085250x02`, `1.5 A` DC rating) current from `~3.1 A` to **`~2.0–2.4 A`**
+and widening the allowed duty ceiling from `25 %` to **`40–42 %`** improves every operating point:
+- **Higher photon efficiency & cooler `D11`:** At `2.0 A` (`Vf ≈ 3.25 V` vs. `3.65 V` at `3.0 A`),
+  the same `0.75 A` average current (`37.5 % × 2.0 A` vs. `25 % × 3.0 A`) cuts `D11` dissipation
+  by `~11 %` (`2.74 → 2.44 W`) and reduces high-current-density droop (`~10 %` more light/W),
+  while moving `~0.3 W` out of `D11` into the separated ballast resistors.
+- **Smaller `+5 V` rail ripple:** Cuts `104.17 kHz` switching current steps by `~35 %`.
+- **Clean low-duty standby wake (`5–7.5 %`):** At `2.0 A`, `5–7.5 %` duty (`480–720 ns`,
+  `0.10–0.15 A` avg, `~0.33–0.49 W` in `D11`) stays **ice cold**, sits comfortably inside
+  **IEC 62471 Exempt Group (RG0)** even at `200 mm` (`~30–45 W/m² < 100 W/m²`), stays cleanly
+  longer than Board 5's `~300 ns` `120 kΩ` TIA settling time, and detects a **club/hand wave in
+  total darkness** with zero ambient light or extra wake sensor.
+- **Why cap at `40–42 %` (NOT `50 %`):** On a `50/50` square-wave LO (`U13`), the flat phase
+  plateau is `±(25 % − D/2)`. At `50 %` the plateau collapses to `0 µs` and the `~0.3 µs` TIA
+  falling tail spills into the `−1` half-cycle; at **`40–42 %`** (`3.84–4.03 µs`), `~0.4–0.5 µs`
+  of flat margin remains for TIA settling and FET stretch.
+- **Paired optical layout (`0°`-yaw cameras + `~24°–28°` uprange light sheet):**
+  Bench analysis of `42` real `12°`-pod stereo shots (`dataset_yaw12_v1`/`v2`, 2026-12-12) showed
+  that tilting the cameras `12°` caused `62 %` `1/Z²` strobe brightness loss (`Z = 400 → 650 mm`),
+  ball radius shrinkage (`60 → 35 px`), and iron clubhead overlap when the tee sat only `~100 mm`
+  uprange (`s_0 ≈ 0.23 · D_travel`). Keeping **both stereo cameras at `0°` yaw** while angling
+  **only the light sheet `~24°–28°` uprange** (aligned near the left edge of `CAM0`'s `32.9°`
+  half-FOV) places the ball exit at the exact same left pixel column (`x ≈ 150–250 px`) across
+  all golfer distances `Y = 300–600 mm`, moves legs/shoes/impact clubhead outside the left edge,
+  and delivers **`~475–510 mm` of constant-depth, constant-brightness, constant-focus stereo
+  flight** while still measuring automatic `v_beam` (`L_eff ≈ L_0 / cos(θ)`, `±7.5–11 %` over
+  `±10°` HLA — ample for club-free LUT bin selection from `1 m/s` putts to `170 mph` drivers).
+
+### The change
+
+1. **Ballast & layout (`R73/R74` + `CR-12`):**
+   - Change `R73/R74` from `2 × 0.27 Ω` (`0.54 Ω`, `~3.05 A`) to **`2 × 0.47 Ω` (`0.94 Ω`, `~2.0 A`
+     @ `5.17 V`)** or **`2 × 0.39 Ω` (`0.78 Ω`, `~2.4 A`)** (2512, `≥ 3 W` each).
+   - **Route `R73/R74` on their own copper island separated from `D11`** (zero mutual heating),
+     add dense **thermal vias under `D11`'s pad** + larger heatsink/airflow (`CR-12`), and place
+     generous **local MLCC decoupling right at `D11`'s `+5 V` anode** (`CR-02`).
+2. **Hardware one-shot clamp (`U9`, `74LVC1G123`):**
+   - Retune `U9`'s RC single-pulse limit from `~2.4 µs` to **`~4.2–4.4 µs`** (`~44–46 %` at
+     `104.17 kHz`) so a stuck-high `GPIO31` still hardware-clamps cleanly below `50 %` and can
+     never run DC current through `D11`.
+3. **Optical / mechanical geometry:**
+   - Mount both Mira220 cameras at **`0°` yaw** (parallel to target line) and angle the light-sheet
+     emitter/photodiode optics (`D11`/`D12` + baffle) **`~24°–28°` uprange** so the vertical fan
+     intersects the left edge (`x ≈ 150–250 px`) of `CAM0`'s FOV.
+4. **Microphone (`U16`) deletion (cost & PCB space savings):**
+   - With `5 %` standby light-sheet wake, automatic `v_beam` optical triggering, and **allow-and-discard
+     practice swings** (0-ball frames tossed in `~122 ms`, re-armed in `< 0.4 s` when paired with
+     `CR-35` fast HPF reset!), **the `U16` microphone subsystem can be deleted** on Rev 2 to save
+     BOM cost and substantial PCB area (also freeing `ADC ch7` / `GPIO47`).
+   - *Trade-off recorded honestly:* deleting `U16` removes acoustic fallback (`mic_backup`) for
+     far-teed (`Y > 550 mm`) or low mat-skimming balls that miss the optical light sheet, so optical
+     sheet alignment and `~20–42 %` duty headroom become solely responsible for catching low drivers.
+
+### Firmware impact
+
+- Update `BEAM_DUTY_MAX` to **`42 %`** (matching retuned `U9` `~4.2–4.4 µs` hardware clamp,
+  verified via `beam clamp` and Step 6.3b drive-stretch check).
+- Support tiered duty profiles: **`5–7 %` standby wake** (detects club/hand wave across the
+  sheet in total darkness → ramps to active duty `15–25 %` indoor or `35–42 %` outdoor, settling
+  in `~2.5 s` while golfer takes stance), rolling **idle cooldown** back to `5 %` after `5–10 min`
+  of no shots, and clean **`1 hour` full PiTrac auto-shutdown** if unattended.
+- Calibrate `detect path` to the angled chord (`~43–45 mm` for `24°–28°`) using existing `detect path`
+  CLI (`1.71+`).
+
+### Verify
+
+1. **Current & `U9` clamp:** Scope differential voltage across `R73+R74` at `104.17 kHz` (`5 %`,
+   `20 %`, `42 %`): confirm `~2.0–2.4 A` flat plateau, `< 50 ns` edges, and `beam clamp` (`GPIO31`
+   DC high) strictly clamped at `~4.2–4.4 µs` with `0 A` DC conduction.
+2. **Demod phase & standby linearity:** Run `cal demod` at `42 %` and confirm `5 %`, `20 %`, and
+   `42 %` all sit cleanly on the flat `+1` phase plateau with zero phase re-cal and clean club-wave
+   detection at `5 %` in a dark room.
+3. **Thermal soak (`CR-12`/`CR-28`):** 20–30 min FLIR soak at `20 %` (indoor) and `42 %` (outdoor
+   ceiling) in the closed enclosure; confirm `D11` stays well below `T_j = 110 °C` with `R73/R74`
+   thermally isolated from `D11`.
+4. **Angled `v_beam` accuracy:** Verify stereo speed vs. `v_beam` across `1 m/s` putts, irons, and
+   drivers at `0°`-yaw cameras + `~24°–28°` light sheet (`detect path` within `±10 %` over `±10°` HLA).
+
+---
+
+## CR-35 — ⭐ Fast `C81` HPF Reset & Strobe-Blanking Clamp via Unused `U14.S2`
+
+*Requested 2026-12-12 (owner) — pairs with `CR-34` (mic-free optical triggering with allow-and-discard practice swings).*
+
+### Why
+
+Per the verified netlist (`HARDWARE_REFERENCE.md` §10), the detect-chain gated HPF uses:
+- **`C81 = 330 nF`** (`TP9` / `U12C.OUT3` → `U14.D` / `R99` → `U12B`),
+- **`U14 = TMUX1219DBVR`** (SPDT analog switch, `SEL = GPIO33 HPF_Toggle`),
+- **`U14.S1` → `R96 = 2 MΩ` → `GND`** (`τ = 330 nF × 2 MΩ = 0.66 s`, `f_c = 0.241 Hz`), and
+- **`U14.S2` = UNCONNECTED** (previously left floating for `HPF_HOLD`, which firmware `1.68+` retired in favor of `HPF_TRACK` due to `~15–17 s` open-node leakage drift).
+
+Because `τ = 0.66 s`, every `beam on` transition (e.g., waking from `5 %` standby → `20–42 %` active)
+and every `9 A` strobe firing (which briefly saturates `D12` and slams `ADC5` to `4095`) forces
+**`~2.0–3.1 s` (`~3–4.5 τ`)** of recovery before `SHOT_SETTLING` converges and the Ready LED turns
+back on.
+
+With `U14.S2` already sitting unused on the existing SPDT switch, wiring **`1 kΩ` from `U14.S2` → `GND`**
+turns `GPIO33 = 1` from an unused floating `HOLD` state into a **`0.33 ms` (`2,000×` faster!) fast-reset
+and strobe-blanking clamp** at **zero new ICs, zero new GPIOs, and ~$0.002 BOM**.
+
+### The change
+
+- Connect **`R_hpf_rst = 1 kΩ` (`0603`)** between **`U14.S2` (pin 6)** and **`GND`** (keep `U14.S1`
+  pin 4 → `R96 = 2 MΩ` → `GND` unchanged).
+- **Electrical stress check:** During `GPIO33 = 1` (`S2` closed), `C81` (`330 nF`) charges/discharges
+  through `1 kΩ` with **`τ_fast = 0.33 ms`** (`5 τ = 1.65 ms`, `15 τ = 5 ms`). Even across a full
+  `3.3 V` step at `U12C` (`TP9`), peak transient current is `≤ 3.3 mA` — well within both `U12C`
+  output drive and `TMUX1219`'s `30 mA` continuous switch current rating.
+- **Alternative (if ever replacing `U12C`/`C81` topology later):** DC-coupled demodulation (`TP9`)
+  with firmware baseline subtraction removes `C81` entirely, but requires verifying `U12B`'s `14.5×`
+  gain doesn't rail on static room-return DC offset (`TP9` ambient baseline). Using **`U14.S2` + `1 kΩ`**
+  preserves the proven AC-coupled `14.5×` sensitivity while giving sub-`10 ms` reset!
+
+### Firmware impact
+
+- Repurpose `GPIO33 = 1` (`HPF_FAST_RESET` on Rev 2 board profile; keep `HPF_TRACK` at `GPIO33 = 0`):
+  1. **Strobe-blanking clamp:** Assert `GPIO33 = 1` right before firing any live strobe burst (keeping
+     `U12B.IN+` clamped near `GND` so the `9 A` flash never pumps `C81` onto the rail) and hold for
+     `~10–20 ms` after the burst completes (once `D12`/TIA + `15 kHz` Sallen-Key LPF have settled),
+     then release `GPIO33 = 0` (`HPF_TRACK`).
+  2. **Beam-step fast settle:** Assert `GPIO33 = 1` for `~10–20 ms` after any `beam on` or duty jump
+     (`5 %` standby → `20–42 %` active), then release `GPIO33 = 0` before entering `SHOT_SETTLING`.
+  3. **Pi post-live cooldown:** Can drop from `2000 ms` (`PITRAC_V4_POST_LIVE_COOLDOWN_MS`) to
+     **`~100–200 ms`**, cutting total `practice swing → green Ready LED` recovery from `~2.5 s` to
+     **`~0.3–0.4 s`** (including `~122 ms` YOLO26 0-ball rejection)!
+
+### Verify
+
+1. **Fast step settle:** Scope `TP9` and `ADC5` across `beam duty 5 → 42` with a `15 ms` `GPIO33 = 1`
+   clamp pulse; confirm `ADC5` returns within `<= 20 codes` of quiet baseline in **`< 50 ms`**
+   (vs. `~2.5–3.1 s` without clamp) with zero `U12B` latchup or charge-injection glitch after release.
+2. **Post-live-strobe recovery:** Fire a `9 A` live burst with `GPIO33 = 1` held across the burst +
+   `15 ms` tail; confirm `ADC5` settles within `< 100 ms` and `shot arm live` reaches `SHOT_ARMED`
+   in **`< 0.4 s`** end-to-end (including Pi `0`-ball discard on a simulated practice swing).
+3. **Slow-putt passband preservation:** With `GPIO33 = 0` (`S1` = `2 MΩ`), verify a `1.0 m/s` putt
+   (`~40–80 ms` pulse) shows identical `0.241 Hz` `HPF_TRACK` waveform to Board 5 (no leakage through
+   off-state `S2`).
+
+

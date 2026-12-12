@@ -653,6 +653,26 @@ bool LoadBoardV4SessionConfigFromJson(
             scfg_out.swap_cameras = swap_cams;
             any_found = true;
         }
+        double beam_duty_d = 0.0;
+        if (AsDouble(sess->Find("beam_duty_pct"), beam_duty_d)) {
+            scfg_out.beam_duty_pct = std::clamp(static_cast<int>(std::llround(beam_duty_d)), 2, 25);
+            any_found = true;
+        }
+        double idle_sleep_d = 0.0;
+        if (AsDouble(sess->Find("idle_sleep_sec"), idle_sleep_d)) {
+            scfg_out.idle_sleep_sec = std::clamp(static_cast<int>(std::llround(idle_sleep_d)), 0, 3600);
+            any_found = true;
+        }
+        double standby_duty_d = 0.0;
+        if (AsDouble(sess->Find("standby_beam_duty_pct"), standby_duty_d)) {
+            scfg_out.standby_beam_duty_pct = std::clamp(static_cast<int>(std::llround(standby_duty_d)), 2, 25);
+            any_found = true;
+        }
+        bool wake_prompt = scfg_out.wake_live_prompt_ui_only;
+        if (AsBool(sess->Find("wake_live_prompt_ui_only"), wake_prompt)) {
+            scfg_out.wake_live_prompt_ui_only = wake_prompt;
+            any_found = true;
+        }
     }
 
     // Mirror golfer handedness into horizontal flight direction (+X for RH, -X for LH).

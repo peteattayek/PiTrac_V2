@@ -80,6 +80,25 @@ bool ShotJoiner::RecoverAfterAmbiguity(bool full_stream_reset, std::string& erro
     return true;
 }
 
+bool ShotJoiner::DisarmCleanForSleep(bool disarm_live_strobe, std::string& error_out) {
+    error_out.clear();
+    const bool ok = disarm_live_strobe
+        ? board_.DisarmLiveForSleep(error_out)
+        : board_.DisarmAndVerifyIdle(error_out);
+    if (!ok) {
+        LatchAmbiguity(true);
+        return false;
+    }
+    if (!backend_.DrainToIdle(50, seq0_base_, seq1_base_, error_out)) {
+        LatchAmbiguity(false);
+        return false;
+    }
+    armed_ = false;
+    recovery_required_ = false;
+    full_reset_required_ = false;
+    return true;
+}
+
 bool ShotJoiner::MatchesPreArmBaseline(const BoardShotReport& rep) const {
     if (!pre_arm_report_.has_value()) return false;
     const auto& base = *pre_arm_report_;
@@ -109,7 +128,8 @@ bool ShotJoiner::MatchesPreArmBaseline(const BoardShotReport& rep) const {
 }
 
 bool ShotJoiner::ArmNextGeneration(bool strobe_live, uint32_t& generation_out, std::string& error_out,
-                                   std::optional<int64_t> ready_until_ms) {
+                                   std::optional<int64_t> ready_until_ms,
+                                   std::optional<int> beam_duty_pct) {
     if (recovery_required_) {
         error_out = "BLOCKED: RecoverAfterAmbiguity() (MCU disarm verify + camera resync) required before rearming";
         return false;
@@ -173,7 +193,10 @@ bool ShotJoiner::ArmNextGeneration(bool strobe_live, uint32_t& generation_out, s
         error_out = "Ready observation expired or shutdown requested before arm";
         return false;
     }
-    if (!board_.ArmOneShot(strobe_live, gen, arm_ack_ns, error_out)) {
+    const bool arm_ok = beam_duty_pct.has_value()
+        ? board_.ArmOneShotWithBeamDuty(strobe_live, *beam_duty_pct, gen, arm_ack_ns, error_out)
+        : board_.ArmOneShot(strobe_live, gen, arm_ack_ns, error_out);
+    if (!arm_ok) {
         // A failed or malformed reply is not proof the MCU failed to arm.
         LatchAmbiguity(true);
         return false;

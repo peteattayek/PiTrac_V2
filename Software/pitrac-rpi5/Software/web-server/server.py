@@ -373,6 +373,15 @@ class PiTracServer:
         self.update_manager = UpdateManager()
         self.update_manager.set_broadcast_callback(self.connection_manager.broadcast)
         self.session_repo = SessionRepository(self.db)
+        self._power_clock_fn = time.monotonic
+        self._ssh_active_fn = self._detect_active_ssh_sessions
+        self._last_power_activity_mono: float = self._power_clock_fn()
+        self._last_power_activity_iso: str = datetime.now().isoformat()
+        self._last_power_event: str = "startup"
+        self._last_power_event_detail: str = ""
+        self._wake_needs_live_rearm: bool = False
+        self._auto_shutdown_triggered: bool = False
+        self._auto_shutdown_last_error: Optional[str] = None
         self.shot_repo = ShotRepository(self.db)
         self.sim_delivery_ledger = SimDeliveryLedgerRepository(self.db)
         metadata = self.config_manager.load_configurations_metadata()
@@ -696,6 +705,7 @@ class PiTracServer:
                 )
                 if admitted["duplicate"]:
                     return self._shot_result_reply()
+                self._record_power_activity("shot_result", str(body.get("event_key") or ""))
                 shot_data = admitted["shot_data"]
             else:
                 speed_mph = speed_mps * MPS_TO_MPH
@@ -813,12 +823,16 @@ class PiTracServer:
             body = await request.json() if await request.body() else {}
             if not isinstance(body, dict):
                 return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
-            return await asyncio.to_thread(
+            res = await asyncio.to_thread(
                 self.v2_board_manager.run_guided_strobe_calibration,
                 confirm_live_cal=(body.get("confirm_live_cal") is True),
                 target_amps=body.get("target_amps", 9.0),
                 max_staircase_pct=int(body.get("max_staircase_pct", 36)),
             )
+            if isinstance(res, dict) and res.get("ok"):
+                self._wake_needs_live_rearm = False
+                self._record_power_activity("strobe_cal", f"target_amps={body.get('target_amps', 9.0)}")
+            return res
 
         @self.app.post("/api/v2/board/strobe-prof")
         async def v2_board_strobe_prof(request: Request):
@@ -974,6 +988,10 @@ class PiTracServer:
             c1 = self.config_manager.get_config("gs_config.board_v4.calibration.cam1.intrinsics")
             st = self.config_manager.get_config("gs_config.board_v4.calibration.stereo")
             lm_status = await asyncio.to_thread(self.pitrac_manager.get_status)
+            beam_duty = max(2, min(25, int(raw_sess.get("beam_duty_pct", 25))))
+            idle_sleep = max(0, min(3600, int(raw_sess.get("idle_sleep_sec", 0))))
+            standby_duty = max(2, min(25, int(raw_sess.get("standby_beam_duty_pct", 5))))
+            wake_prompt = bool(raw_sess.get("wake_live_prompt_ui_only", True))
             return {
                 "ok": True,
                 "data": {
@@ -984,6 +1002,10 @@ class PiTracServer:
                     "tee_side_is_left": bool(raw_sess.get("tee_side_is_left", True)),
                     "preview_exposure_us": int(raw_sess.get("preview_exposure_us", 25000)),
                     "swap_cameras": bool(raw_sess.get("swap_cameras", False)),
+                    "beam_duty_pct": beam_duty,
+                    "idle_sleep_sec": idle_sleep,
+                    "standby_beam_duty_pct": standby_duty,
+                    "wake_live_prompt_ui_only": wake_prompt,
                     "lm_running": bool(lm_status.get("is_running", False)),
                     "calibration": {
                         "cam0_validated": isinstance(c0, dict) and c0.get("status") == "validated",
@@ -1001,6 +1023,10 @@ class PiTracServer:
             if not isinstance(body, dict):
                 return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
 
+            raw_sess = self.config_manager.get_config("gs_config.board_v4.session") or {}
+            if not isinstance(raw_sess, dict):
+                raw_sess = {}
+
             mode = str(body.get("mode", "standby")).strip().lower()
             if mode not in ("standby", "dry", "live"):
                 return JSONResponse(
@@ -1012,9 +1038,28 @@ class PiTracServer:
                 gain = max(1, min(8, int(body.get("shot_analogue_gain", 4))))
                 sheet_x = max(0.0, min(1600.0, float(body.get("sheet_x_boundary_px", 0.0))))
                 preview_exp = max(1000, min(150000, int(body.get("preview_exposure_us", 25000))))
+                raw_beam_duty = body.get("beam_duty_pct", raw_sess.get("beam_duty_pct", 25))
+                if isinstance(raw_beam_duty, bool):
+                    raise ValueError("beam_duty_pct must be an integer within 2..25")
+                beam_duty_pct = int(raw_beam_duty)
+                if not (2 <= beam_duty_pct <= 25):
+                    raise ValueError("beam_duty_pct must be within 2..25 (CR-12 operating limit)")
+                raw_idle_sleep = body.get("idle_sleep_sec", raw_sess.get("idle_sleep_sec", 0))
+                if isinstance(raw_idle_sleep, bool):
+                    raise ValueError("idle_sleep_sec must be an integer within 0..3600")
+                idle_sleep_sec = int(raw_idle_sleep)
+                if not (0 <= idle_sleep_sec <= 3600):
+                    raise ValueError("idle_sleep_sec must be within 0..3600")
+                raw_standby_duty = body.get("standby_beam_duty_pct", raw_sess.get("standby_beam_duty_pct", 5))
+                if isinstance(raw_standby_duty, bool):
+                    raise ValueError("standby_beam_duty_pct must be an integer within 2..25")
+                standby_beam_duty_pct = int(raw_standby_duty)
+                if not (2 <= standby_beam_duty_pct <= 25):
+                    raise ValueError("standby_beam_duty_pct must be within 2..25 (CR-12 operating limit)")
             except (TypeError, ValueError) as exc:
                 return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_VALUE", "message": str(exc)})
             tee_left = bool(body.get("tee_side_is_left", True))
+            wake_prompt = bool(body.get("wake_live_prompt_ui_only", raw_sess.get("wake_live_prompt_ui_only", True)))
             old_swap = bool(self.config_manager.get_config("gs_config.board_v4.session.swap_cameras") or False)
             if "swap_cameras" in body:
                 if not isinstance(body["swap_cameras"], bool):
@@ -1034,11 +1079,20 @@ class PiTracServer:
                 "gs_config.board_v4.session.tee_side_is_left": tee_left,
                 "gs_config.board_v4.session.preview_exposure_us": preview_exp,
                 "gs_config.board_v4.session.swap_cameras": swap_cameras,
+                "gs_config.board_v4.session.beam_duty_pct": beam_duty_pct,
+                "gs_config.board_v4.session.idle_sleep_sec": idle_sleep_sec,
+                "gs_config.board_v4.session.standby_beam_duty_pct": standby_beam_duty_pct,
+                "gs_config.board_v4.session.wake_live_prompt_ui_only": wake_prompt,
             }
             for k, v in updates.items():
                 ok_set, msg_set, _ = self.config_manager.set_config(k, v)
                 if not ok_set:
                     return JSONResponse(status_code=400, content={"ok": False, "error": "CONFIG_ERROR", "message": msg_set})
+
+            board_beam_sync = await asyncio.to_thread(self.v2_board_manager.set_beam_duty, beam_duty_pct)
+            self._record_power_activity("session_config", f"mode={mode} beam_duty={beam_duty_pct}% sleep={idle_sleep_sec}s")
+            if mode != "standby":
+                self._wake_needs_live_rearm = False
 
             calibration_invalidated = False
             raw12_reset = False
@@ -1068,11 +1122,99 @@ class PiTracServer:
                     "tee_side_is_left": tee_left,
                     "preview_exposure_us": preview_exp,
                     "swap_cameras": swap_cameras,
+                    "beam_duty_pct": beam_duty_pct,
+                    "idle_sleep_sec": idle_sleep_sec,
+                    "standby_beam_duty_pct": standby_beam_duty_pct,
+                    "wake_live_prompt_ui_only": wake_prompt,
+                    "board_beam_sync": board_beam_sync,
                     "calibration_invalidated": calibration_invalidated,
                     "raw12_reset": raw12_reset,
                     "restart_result": restart_result,
                 },
             }
+
+        @self.app.get("/api/v2/power/policy")
+        async def v2_get_power_policy():
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            return {"ok": True, "data": self._build_power_policy_snapshot()}
+
+        @self.app.post("/api/v2/power/policy")
+        async def v2_set_power_policy(request: Request):
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+
+            cur = self._get_power_policy_config()
+            updates: Dict[str, Any] = {}
+            if "auto_shutdown_sec" in body:
+                raw_sec = body["auto_shutdown_sec"]
+                if isinstance(raw_sec, bool):
+                    return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_VALUE", "message": "auto_shutdown_sec must be integer"})
+                try:
+                    sec = int(raw_sec)
+                except (TypeError, ValueError):
+                    return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_VALUE", "message": "auto_shutdown_sec must be integer"})
+                if sec != 0 and not (300 <= sec <= 86400):
+                    return JSONResponse(
+                        status_code=400,
+                        content={"ok": False, "error": "INVALID_VALUE", "message": "auto_shutdown_sec must be 0 or 300..86400"},
+                    )
+                updates["gs_config.board_v4.power.auto_shutdown_sec"] = sec
+            if "debug_stay_on" in body:
+                if not isinstance(body["debug_stay_on"], bool):
+                    return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_VALUE", "message": "debug_stay_on must be boolean"})
+                updates["gs_config.board_v4.power.debug_stay_on"] = body["debug_stay_on"]
+            if "pause_on_ssh" in body:
+                if not isinstance(body["pause_on_ssh"], bool):
+                    return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_VALUE", "message": "pause_on_ssh must be boolean"})
+                updates["gs_config.board_v4.power.pause_on_ssh"] = body["pause_on_ssh"]
+
+            for k, v in updates.items():
+                ok_set, msg_set, _ = self.config_manager.set_config(k, v)
+                if not ok_set:
+                    return JSONResponse(status_code=400, content={"ok": False, "error": "CONFIG_ERROR", "message": msg_set})
+
+            if body.get("clear_wake_notice") is True:
+                self._wake_needs_live_rearm = False
+            if body.get("reset_timer", True) is True:
+                self._record_power_activity("policy_updated", f"auto_shutdown_sec={updates.get('gs_config.board_v4.power.auto_shutdown_sec', cur['auto_shutdown_sec'])}")
+
+            return {"ok": True, "data": self._build_power_policy_snapshot()}
+
+        @self.app.post("/api/v2/power/heartbeat")
+        async def v2_power_heartbeat(request: Request):
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict):
+                body = {}
+            reason = str(body.get("reason") or "operator_reset")[:64]
+            if body.get("clear_wake_notice") is True:
+                self._wake_needs_live_rearm = False
+            self._record_power_activity("operator_heartbeat", reason)
+            return {"ok": True, "data": self._build_power_policy_snapshot()}
+
+        @self.app.post("/api/internal/power-heartbeat")
+        async def internal_power_heartbeat(request: Request):
+            body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict):
+                body = {}
+            ev = str(body.get("event") or "heartbeat").strip()[:64]
+            detail = str(body.get("detail") or "").strip()[:200]
+            if ev == "enter_sleep":
+                # Entering 5% optical standby does NOT reset the 1-hr idle auto-shutoff clock!
+                self._last_power_event = ev
+                self._last_power_event_detail = detail
+            else:
+                self._record_power_activity(ev, detail)
+                if ev == "wake_live_needs_rearm":
+                    self._wake_needs_live_rearm = True
+                elif ev in ("shot", "wake_dry_resumed"):
+                    self._wake_needs_live_rearm = False
+            return {"ok": True, "data": self._build_power_policy_snapshot()}
 
         @self.app.get("/api/v2/cameras/status")
         async def v2_cameras_status():
@@ -2910,6 +3052,11 @@ class PiTracServer:
         self.background_tasks.add(task)
         task.add_done_callback(self.background_tasks.discard)
 
+        if self.v2_board_manager is not None:
+            pw_task = asyncio.create_task(self._power_watchdog_loop())
+            self.background_tasks.add(pw_task)
+            pw_task.add_done_callback(self.background_tasks.discard)
+
         task = asyncio.create_task(self._detect_cameras_if_unset())
         self.background_tasks.add(task)
         task.add_done_callback(self.background_tasks.discard)
@@ -3003,6 +3150,141 @@ class PiTracServer:
         if self.sim_manager.club:
             reply["club"] = self.sim_manager.club
         return reply
+
+    @staticmethod
+    def _detect_active_ssh_sessions() -> bool:
+        """Detect active inbound SSH sessions (TCP port 22 ESTABLISHED) via /proc/net/tcp{,6}."""
+        for proc_path in ("/proc/net/tcp", "/proc/net/tcp6"):
+            try:
+                with open(proc_path, "r", encoding="utf-8") as fh:
+                    next(fh, None)  # header
+                    for line in fh:
+                        parts = line.split()
+                        if len(parts) < 4:
+                            continue
+                        local_addr, state = parts[1], parts[3]
+                        if state != "01":  # TCP_ESTABLISHED
+                            continue
+                        if ":" in local_addr and local_addr.rsplit(":", 1)[1].upper() == "0016":
+                            return True
+            except OSError:
+                continue
+        return False
+
+    def _get_power_policy_config(self) -> Dict[str, Any]:
+        raw = self.config_manager.get_config("gs_config.board_v4.power") or {}
+        if not isinstance(raw, dict):
+            raw = {}
+        try:
+            auto_sec = int(raw.get("auto_shutdown_sec", 3600))
+        except (TypeError, ValueError):
+            auto_sec = 3600
+        if auto_sec != 0:
+            auto_sec = max(300, min(86400, auto_sec))
+        debug_stay_on = bool(raw.get("debug_stay_on", True))
+        pause_on_ssh = bool(raw.get("pause_on_ssh", True))
+        env_disabled = os.environ.get("PITRAC_DISABLE_AUTO_SHUTDOWN", "").strip().lower() in ("1", "true", "yes")
+        return {
+            "auto_shutdown_sec": auto_sec,
+            "debug_stay_on": debug_stay_on,
+            "pause_on_ssh": pause_on_ssh,
+            "env_override_disabled": env_disabled,
+        }
+
+    def _record_power_activity(self, event: str, detail: str = "") -> None:
+        self._last_power_activity_mono = float(self._power_clock_fn())
+        self._last_power_activity_iso = datetime.now().isoformat()
+        self._last_power_event = event
+        self._last_power_event_detail = detail
+        self._auto_shutdown_triggered = False
+
+    def _build_power_policy_snapshot(self) -> Dict[str, Any]:
+        cfg = self._get_power_policy_config()
+        now_mono = float(self._power_clock_fn())
+        idle_sec = max(0.0, now_mono - self._last_power_activity_mono)
+        try:
+            ssh_active = bool(self._ssh_active_fn())
+        except Exception:
+            ssh_active = False
+
+        pause_reason: Optional[str] = None
+        if cfg["auto_shutdown_sec"] <= 0:
+            pause_reason = "disabled"
+        elif cfg["env_override_disabled"]:
+            pause_reason = "env_override"
+        elif cfg["debug_stay_on"]:
+            pause_reason = "debug_stay_on"
+        elif cfg["pause_on_ssh"] and ssh_active:
+            pause_reason = "ssh_active"
+
+        countdown_active = pause_reason is None
+        remaining_sec: Optional[int] = None
+        if cfg["auto_shutdown_sec"] > 0:
+            remaining_sec = max(0, int(round(cfg["auto_shutdown_sec"] - idle_sec)))
+
+        return {
+            "auto_shutdown_sec": cfg["auto_shutdown_sec"],
+            "debug_stay_on": cfg["debug_stay_on"],
+            "pause_on_ssh": cfg["pause_on_ssh"],
+            "env_override_disabled": cfg["env_override_disabled"],
+            "ssh_active": ssh_active,
+            "countdown_active": countdown_active,
+            "pause_reason": pause_reason,
+            "idle_sec": int(idle_sec),
+            "remaining_sec": remaining_sec,
+            "last_activity_iso": self._last_power_activity_iso,
+            "last_event": self._last_power_event,
+            "last_event_detail": self._last_power_event_detail,
+            "wake_needs_live_rearm": self._wake_needs_live_rearm,
+            "auto_shutdown_triggered": self._auto_shutdown_triggered,
+            "auto_shutdown_last_error": self._auto_shutdown_last_error,
+        }
+
+    async def evaluate_power_watchdog_once(self) -> Dict[str, Any]:
+        """Evaluate 1-hr idle auto-shutoff policy once; triggers orderly boardd poweroff only when due."""
+        snap = self._build_power_policy_snapshot()
+        if (
+            self.v2_board_manager is None
+            or self._auto_shutdown_triggered
+            or not snap["countdown_active"]
+            or snap["auto_shutdown_sec"] <= 0
+            or snap["idle_sec"] < snap["auto_shutdown_sec"]
+        ):
+            return {"triggered": False, "snapshot": snap}
+
+        self._auto_shutdown_triggered = True
+        self._auto_shutdown_last_error = None
+        logger.warning(
+            "Board v4 idle auto-shutoff due (idle=%ds >= %ds); requesting orderly poweroff via pitrac-boardd",
+            snap["idle_sec"],
+            snap["auto_shutdown_sec"],
+        )
+        try:
+            res = await asyncio.to_thread(
+                self.v2_board_manager.request_idle_poweroff,
+                confirm_poweroff=True,
+            )
+        except Exception as exc:
+            self._auto_shutdown_last_error = str(exc)
+            logger.exception("Idle auto-shutoff RPC raised exception")
+            return {"triggered": False, "error": str(exc), "snapshot": self._build_power_policy_snapshot()}
+
+        if not isinstance(res, dict) or not res.get("ok"):
+            self._auto_shutdown_last_error = (
+                res.get("message") or res.get("error") if isinstance(res, dict) else "poweroff RPC failed"
+            )
+            logger.error("Idle auto-shutoff refused by pitrac-boardd: %s", self._auto_shutdown_last_error)
+            return {"triggered": False, "result": res, "snapshot": self._build_power_policy_snapshot()}
+
+        return {"triggered": True, "result": res, "snapshot": self._build_power_policy_snapshot()}
+
+    async def _power_watchdog_loop(self) -> None:
+        while not self.shutdown_flag:
+            await asyncio.sleep(15)
+            try:
+                await self.evaluate_power_watchdog_once()
+            except Exception:
+                logger.exception("Power watchdog evaluation failed; will retry next cycle")
 
     async def shutdown_event(self) -> None:
         logger.info("Shutting down PiTrac Web Server...")

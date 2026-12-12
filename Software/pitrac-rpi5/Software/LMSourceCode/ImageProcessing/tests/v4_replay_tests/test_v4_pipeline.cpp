@@ -170,6 +170,11 @@ public:
     int arm_calls = 0;
     int disarm_calls = 0;
     int set_cameras_ready_calls = 0;
+    int set_beam_duty_calls = 0;
+    int disarm_live_for_sleep_calls = 0;
+    int beam_duty_pct = 25;
+    bool last_arm_live = false;
+    int last_arm_beam_duty_pct = 25;
     bool disarm_succeeds = true;
     uint32_t transport_epoch = 1;
     int fault_code = 0;
@@ -191,8 +196,40 @@ public:
         detail_out = live_attested ? "" : "strobe live is OFF";
         return true;
     }
+    bool SetBeamDutyPct(int duty_pct, std::string& err_out) override {
+        if (duty_pct < 2 || duty_pct > 25) {
+            err_out = "beam_duty_pct out of range";
+            return false;
+        }
+        beam_duty_pct = duty_pct;
+        ++set_beam_duty_calls;
+        return true;
+    }
+    bool DisarmLiveForSleep(std::string& err_out) override {
+        ++disarm_live_for_sleep_calls;
+        live_attested = false;
+        return DisarmAndVerifyIdle(err_out);
+    }
     bool ArmOneShot(bool live, uint32_t& gen_out, int64_t& ack_ns_out, std::string&) override {
         ++arm_calls;
+        last_arm_live = live;
+        last_arm_beam_duty_pct = beam_duty_pct;
+        mcu_armed = true;
+        gen_out = next_gen++;
+        ack_ns_out = arm_ack_ns;
+        if (on_arm) on_arm(live, gen_out);
+        return true;
+    }
+    bool ArmOneShotWithBeamDuty(bool live, int duty_pct, uint32_t& gen_out, int64_t& ack_ns_out,
+                                std::string& err_out) override {
+        if (duty_pct < 2 || duty_pct > 25) {
+            err_out = "beam_duty_pct out of range";
+            return false;
+        }
+        ++arm_calls;
+        last_arm_live = live;
+        last_arm_beam_duty_pct = duty_pct;
+        if (!live) beam_duty_pct = duty_pct;
         mcu_armed = true;
         gen_out = next_gen++;
         ack_ns_out = arm_ack_ns;
@@ -3669,6 +3706,230 @@ void TestDatasetArchiveRaw12AndMetaSidecar() {
     fs::remove_all(tmp_root, rm_ec);
 }
 
+// ---------------------------------------------------------------------------
+// 24. Phase B: Beam Duty (2..25%), Opt-In Idle Sleep (5% DRY) & Safe Wake
+// ---------------------------------------------------------------------------
+void TestPhaseBBeamDutyIdleSleepAndWake() {
+    // 24a. Session config JSON parsing + CR-12 hard <= 25% clamp.
+    {
+        BoardV4SessionConfig parsed{};
+        const std::string cfg_json = R"({
+            "gs_config": {
+                "board_v4": {
+                    "session": {
+                        "mode": "dry",
+                        "require_ready_ball": false,
+                        "beam_duty_pct": 15,
+                        "idle_sleep_sec": 300,
+                        "standby_beam_duty_pct": 5,
+                        "wake_live_prompt_ui_only": true
+                    }
+                }
+            }
+        })";
+        CHECK(LoadBoardV4SessionConfigFromJson(cfg_json, parsed), "Failed to parse Phase B session JSON");
+        CHECK(parsed.beam_duty_pct == 15, "Expected beam_duty_pct=15");
+        CHECK(parsed.idle_sleep_sec == 300, "Expected idle_sleep_sec=300");
+        CHECK(parsed.standby_beam_duty_pct == 5, "Expected standby_beam_duty_pct=5");
+        CHECK(parsed.wake_live_prompt_ui_only, "Expected wake_live_prompt_ui_only=true");
+
+        BoardV4SessionConfig clamped{};
+        CHECK(LoadBoardV4SessionConfigFromJson(
+            R"({"gs_config":{"board_v4":{"session":{"beam_duty_pct":45,"standby_beam_duty_pct":1}}}})",
+            clamped), "Failed to parse out-of-range Phase B duty JSON");
+        CHECK(clamped.beam_duty_pct == 25, "beam_duty_pct > 25 must clamp to CR-12 25% cap");
+        CHECK(clamped.standby_beam_duty_pct == 2, "standby_beam_duty_pct < 2 must clamp to 2% floor");
+    }
+
+    auto make_rig = []() {
+        StereoRigCalibration rig{};
+        rig.cam0.fx = 2380.0; rig.cam0.fy = 2380.0; rig.cam0.cx = 800.0; rig.cam0.cy = 700.0; rig.cam0.validated = true;
+        rig.cam1 = rig.cam0;
+        rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+        rig.t_world_cam0 = {0.0, -0.70, 0.20};
+        rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+        rig.t_10 = {-0.18, 0.0, 0.0};
+        rig.world_registered = true;
+        return rig;
+    };
+
+    // 24b. DRY mode: 5-min idle -> 5% DRY sleep -> club-wave wake resumes DRY at 15% with 0 published shots.
+    {
+        auto v4l2 = std::make_unique<FakeV4L2Ops>();
+        auto* v4l2_raw = v4l2.get();
+        V4L2Mira220Backend backend(std::move(v4l2), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+        PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "F1", true};
+        PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "F1", true};
+        std::string err;
+        CHECK(backend.OpenAndCommission(c0, c1, err), "Phase B DRY commission failed: " + err);
+        backend.SetShotAnalogueGain(1);
+
+        FakeBoardClient board;
+        board.fw_version_str = "1.73";
+        StereoRigCalibration rig = make_rig();
+        BoardV4SessionConfig cfg{};
+        cfg.mode = SessionMode::kDry;
+        cfg.ready_gate.require_ready_ball = false;
+        cfg.beam_duty_pct = 15;
+        cfg.idle_sleep_sec = 300;
+        cfg.standby_beam_duty_pct = 5;
+        cfg.joiner_cfg.max_idle_wait_ms = 20;
+        cfg.joiner_cfg.heartbeat_interval_ms = 50;
+        cfg.joiner_cfg.poll_step_ms = 5;
+
+        int64_t now_ms = 1000;
+        int published_count = 0;
+        std::vector<std::string> power_events;
+        BoardV4SessionHooks hooks{};
+        hooks.publish_result = [&](const V2ProcessedShot&, const std::string&) {
+            ++published_count;
+            return true;
+        };
+        hooks.on_power_event = [&](const std::string& ev, const std::string&) {
+            power_events.push_back(ev);
+        };
+
+        v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(1, 500000000LL, CapturePixelFormat::kGrey8));
+        v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(1, 500000000LL, CapturePixelFormat::kGrey8));
+
+        bool inject_wake_on_sleep_arm = false;
+        board.on_arm = [&](bool live, uint32_t gen) {
+            if (inject_wake_on_sleep_arm && !live) {
+                const int64_t ts = board.arm_ack_ns + 5000000LL;
+                v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(10u + gen, ts, CapturePixelFormat::kGrey8));
+                v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(10u + gen, ts + 100000LL, CapturePixelFormat::kGrey8));
+                auto r = MakeCleanReport(board.ticket_session, 100u + gen, StrobeMode::kDry, TriggerKind::kDetected);
+                r.scheduled_pulses = {{0, 0.0, 10.0, false}};
+                board.reports.push_back(r);
+                board.mcu_armed = false;
+            }
+        };
+
+        BoardV4SessionController ctrl(backend, board, rig, cfg, hooks, [&]() {
+            now_ms += 10;
+            return now_ms;
+        });
+        CHECK(ctrl.Start(err), "Phase B DRY Start failed: " + err);
+        CHECK(board.beam_duty_pct == 15, "DRY Start must apply configured 15% beam duty");
+
+        // Step 1: Arm DRY at 15% and expire idle slice before 300 s -> stays kArmed.
+        auto s1 = ctrl.StepOnce();
+        CHECK(s1.armed_this_step && s1.state == SessionState::kArmed, "Step 1 must stay kArmed");
+        CHECK(board.last_arm_beam_duty_pct == 15 && !board.last_arm_live, "Active DRY arm must use 15% duty");
+
+        // Advance past 300 s idle -> Step 2 disarms and enters kSleepingWake.
+        now_ms += 305000;
+        auto s2 = ctrl.StepOnce();
+        CHECK(s2.entered_sleep_this_step && s2.state == SessionState::kSleepingWake,
+              "After 300 s idle, session must enter kSleepingWake");
+        CHECK(!ctrl.IsJoinerArmed(), "Joiner must be disarmed cleanly upon entering kSleepingWake");
+        CHECK(!power_events.empty() && power_events.back() == "enter_sleep", "enter_sleep event expected");
+
+        // Step 3: Arms DRY at 5% standby duty and receives club-wave wake trigger -> 0 shots published, resumes kArmed!
+        inject_wake_on_sleep_arm = true;
+        auto s3 = ctrl.StepOnce();
+        CHECK(s3.woke_from_sleep_this_step && !s3.wake_needs_live_rearm, "DRY wake must resume cleanly");
+        CHECK(s3.state == SessionState::kArmed, "DRY wake must return to kArmed");
+        CHECK(board.last_arm_beam_duty_pct == 5 && !board.last_arm_live, "Sleep arm must be 5% DRY");
+        CHECK(board.beam_duty_pct == 15, "Active 15% beam duty must be restored after DRY wake");
+        CHECK(ctrl.ShotsProcessed() == 0 && published_count == 0,
+              "Optical wake gesture must NEVER process or publish a golf shot");
+        CHECK(power_events.back() == "wake_dry_resumed", "wake_dry_resumed power event expected");
+        ctrl.Stop();
+        backend.Close();
+    }
+
+    // 24c. LIVE mode (prompt_ui_only=true): 5-min idle -> DisarmLiveForSleep -> 5% DRY sleep ->
+    // club-wave wake enters kStandby + WakeNeedsLiveRearm=true with ZERO surprise live arms!
+    {
+        auto v4l2 = std::make_unique<FakeV4L2Ops>();
+        auto* v4l2_raw = v4l2.get();
+        V4L2Mira220Backend backend(std::move(v4l2), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+        PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "F1", true};
+        PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "F1", true};
+        std::string err;
+        CHECK(backend.OpenAndCommission(c0, c1, err), "Phase B LIVE commission failed: " + err);
+        backend.SetShotAnalogueGain(1);
+
+        FakeBoardClient board;
+        board.fw_version_str = "1.73";
+        StereoRigCalibration rig = make_rig();
+        BoardV4SessionConfig cfg{};
+        cfg.mode = SessionMode::kLive;
+        cfg.ready_gate.require_ready_ball = false;
+        cfg.beam_duty_pct = 20;
+        cfg.idle_sleep_sec = 300;
+        cfg.standby_beam_duty_pct = 5;
+        cfg.wake_live_prompt_ui_only = true;
+        cfg.joiner_cfg.max_idle_wait_ms = 20;
+        cfg.joiner_cfg.heartbeat_interval_ms = 50;
+        cfg.joiner_cfg.poll_step_ms = 5;
+
+        int64_t now_ms = 1000;
+        int published_count = 0;
+        int live_arm_count = 0;
+        std::vector<std::string> power_events;
+        BoardV4SessionHooks hooks{};
+        hooks.publish_result = [&](const V2ProcessedShot&, const std::string&) {
+            ++published_count;
+            return true;
+        };
+        hooks.on_power_event = [&](const std::string& ev, const std::string&) {
+            power_events.push_back(ev);
+        };
+
+        v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(1, 500000000LL, CapturePixelFormat::kGrey8));
+        v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(1, 500000000LL, CapturePixelFormat::kGrey8));
+
+        bool inject_wake_on_sleep_arm = false;
+        board.on_arm = [&](bool live, uint32_t gen) {
+            if (live) ++live_arm_count;
+            if (inject_wake_on_sleep_arm && !live) {
+                const int64_t ts = board.arm_ack_ns + 5000000LL;
+                v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(20u + gen, ts, CapturePixelFormat::kGrey8));
+                v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(20u + gen, ts + 100000LL, CapturePixelFormat::kGrey8));
+                auto r = MakeCleanReport(board.ticket_session, 200u + gen, StrobeMode::kDry, TriggerKind::kDetected);
+                r.scheduled_pulses = {{0, 0.0, 10.0, false}};
+                board.reports.push_back(r);
+                board.mcu_armed = false;
+            }
+        };
+
+        BoardV4SessionController ctrl(backend, board, rig, cfg, hooks, [&]() {
+            now_ms += 10;
+            return now_ms;
+        });
+        CHECK(ctrl.Start(err), "Phase B LIVE Start failed: " + err);
+
+        // Step 1: Arm LIVE cleanly.
+        auto s1 = ctrl.StepOnce();
+        CHECK(s1.armed_this_step && live_arm_count == 1, "Initial LIVE arm expected");
+
+        // Advance past 300 s idle -> MUST invoke DisarmLiveForSleep (strobe live off!).
+        now_ms += 305000;
+        auto s2 = ctrl.StepOnce();
+        CHECK(s2.entered_sleep_this_step && s2.state == SessionState::kSleepingWake,
+              "LIVE session must enter kSleepingWake after 300 s idle");
+        CHECK(board.disarm_live_for_sleep_calls == 1 && !board.live_attested,
+              "Entering sleep from LIVE must call DisarmLiveForSleep (strobe live off)");
+
+        // Step 3: Sleep arms DRY at 5%, receives wake trigger -> enters kStandby + WakeNeedsLiveRearm!
+        inject_wake_on_sleep_arm = true;
+        auto s3 = ctrl.StepOnce();
+        CHECK(s3.woke_from_sleep_this_step && s3.wake_needs_live_rearm,
+              "LIVE wake under prompt_ui_only must flag wake_needs_live_rearm");
+        CHECK(s3.state == SessionState::kStandby && ctrl.WakeNeedsLiveRearm(),
+              "LIVE wake under prompt_ui_only must park in kStandby");
+        CHECK(live_arm_count == 1, "LIVE wake must NEVER auto-issue a surprise LIVE arm");
+        CHECK(board.last_arm_beam_duty_pct == 5 && !board.last_arm_live, "Sleep arm must stay 5% DRY");
+        CHECK(ctrl.ShotsProcessed() == 0 && published_count == 0,
+              "LIVE wake gesture must NEVER publish a shot");
+        CHECK(power_events.back() == "wake_live_needs_rearm", "wake_live_needs_rearm power event expected");
+        ctrl.Stop();
+        backend.Close();
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -3719,7 +3980,9 @@ int main() {
         std::cout << "[PASS] TestNonUniform169PulseScheduleAndMultiPairSpin\n";
         TestDatasetArchiveRaw12AndMetaSidecar();
         std::cout << "[PASS] TestDatasetArchiveRaw12AndMetaSidecar\n";
-        std::cout << "ALL 23 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET REPLAY SUITES PASSED.\n";
+        TestPhaseBBeamDutyIdleSleepAndWake();
+        std::cout << "[PASS] TestPhaseBBeamDutyIdleSleepAndWake\n";
+        std::cout << "ALL 24 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

@@ -2778,6 +2778,69 @@ class TestPitracBoarddM1(unittest.TestCase):
             self.assertTrue(mic_unk["ok"], mic_unk)
             self.assertEqual(mic_unk["data"]["backup_pat"], "?")
 
+    def test_phase_b_beam_duty_sleep_disarm_and_idle_poweroff(self) -> None:
+        """Phase B: bounded beam_duty_pct (2..25%), 5% dry wake arm, sleep disarm, and orderly idle poweroff."""
+        with tempfile.TemporaryDirectory() as td:
+            board = FakeBoardPort(proto=5, version=(1 << 16) | 73, partitioned=True)
+            stopped_lm = []
+            powered_off = []
+            core = BoardDaemonCore(
+                lambda: pl.Link(board, timeout=0.02, tries=2),
+                pathlib.Path(td) / "phaseb",
+                dry_beam_settle_s=0.0,
+                stop_lm_fn=lambda: (stopped_lm.append(True) or True),
+                poweroff_fn=lambda: (powered_off.append(True) or "systemctl poweroff"),
+            )
+            core.connect_and_reconcile()
+
+            # 1. set_beam_duty validates strict 2..25% bounds (CR-12 safety ceiling never raised!)
+            self.assertEqual(core.handle_request(self.web, {"op": "get_status"})["data"]["beam_duty_pct"], 25)
+            bad_hi = core.handle_request(self.web, {"op": "set_beam_duty", "params": {"beam_duty_pct": 26}})
+            self.assertFalse(bad_hi["ok"])
+            self.assertEqual(bad_hi["error"], "INVALID_PARAMS")
+            bad_bool = core.handle_request(self.web, {"op": "set_beam_duty", "params": {"beam_duty_pct": True}})
+            self.assertFalse(bad_bool["ok"])
+            ok_15 = core.handle_request(self.web, {"op": "set_beam_duty", "params": {"beam_duty_pct": 15}})
+            self.assertTrue(ok_15["ok"], ok_15)
+            self.assertEqual(ok_15["data"]["beam_duty_pct"], 15)
+            self.assertEqual(core.handle_request(self.web, {"op": "get_status"})["data"]["beam_duty_pct"], 15)
+
+            # 2. arm_shot accepts per-call beam_duty_pct=5 (standby wake) without changing active 15%
+            lease_id = core.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["data"]["lease_id"]
+            self.assertTrue(core.handle_request(self.cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
+            arm5 = core.handle_request(
+                self.cam,
+                {"op": "arm_shot", "params": {"strobe_live": False, "enable_beam_for_dry": True, "beam_duty_pct": 5}},
+            )
+            self.assertTrue(arm5["ok"], arm5)
+            self.assertEqual(arm5["data"]["beam_duty_pct"], 5)
+            self.assertIn("beam duty 5", board.executed_commands)
+            self.assertEqual(core.handle_request(self.web, {"op": "get_status"})["data"]["beam_duty_pct"], 15)
+
+            # 3. disarm_live_for_sleep verifies strobe live off + shot disarm + beam off cleanly
+            slp = core.handle_request(self.cam, {"op": "disarm_live_for_sleep"})
+            self.assertTrue(slp["ok"], slp)
+            self.assertTrue(slp["data"]["live_off"])
+            self.assertIn("strobe live off", board.executed_commands)
+            self.assertIn("shot disarm", board.executed_commands)
+            self.assertIn("beam off", board.executed_commands)
+            core.handle_request(self.cam, {"op": "release_lease", "params": {"lease_id": lease_id}})
+
+            # 4. request_idle_poweroff enforces WEB role, confirm_poweroff=True, blocks during OTA/CAL, then powers off cleanly
+            self.assertFalse(core.handle_request(self.cam, {"op": "request_idle_poweroff", "params": {"confirm_poweroff": True}})["ok"])
+            self.assertFalse(core.handle_request(self.web, {"op": "request_idle_poweroff", "params": {"confirm_poweroff": False}})["ok"])
+            ota_id = core.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "OTA_UPDATE"}})["data"]["lease_id"]
+            busy_pw = core.handle_request(self.web, {"op": "request_idle_poweroff", "params": {"confirm_poweroff": True}})
+            self.assertFalse(busy_pw["ok"])
+            self.assertEqual(busy_pw["error"], "LEASE_BUSY")
+            core.handle_request(self.web, {"op": "release_lease", "params": {"lease_id": ota_id}})
+
+            stopped_lm.clear()
+            ok_pw = core.handle_request(self.web, {"op": "request_idle_poweroff", "params": {"confirm_poweroff": True}})
+            self.assertTrue(ok_pw["ok"], ok_pw)
+            self.assertEqual(len(stopped_lm), 1)
+            self.assertEqual(len(powered_off), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

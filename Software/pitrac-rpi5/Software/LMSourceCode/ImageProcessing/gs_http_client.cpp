@@ -107,6 +107,25 @@ void GsHttpClient::PostImageReady(const std::string& filename) {
     }
 }
 
+bool GsHttpClient::PostInternalJson(const std::string& path, const std::string& json_body) {
+    try {
+        httplib::Client cli(host_, port_);
+        cli.set_connection_timeout(1);
+        cli.set_read_timeout(1);
+
+        auto res = cli.Post(path, BuildInternalAuthHeaders(), json_body, "application/json");
+        if (!res || res->status != 200) {
+            GS_LOG_MSG(warning, "HTTP POST " + path + " failed (status " +
+                std::to_string(res ? res->status : 0) + ")");
+            return false;
+        }
+        return true;
+    } catch (const std::exception& e) {
+        GS_LOG_MSG(warning, "HTTP POST " + path + " exception: " + std::string(e.what()));
+        return false;
+    }
+}
+
 bool GsHttpClient::PutJson(const std::string& path, const std::string& json_body) {
     try {
         httplib::Client cli(host_, port_);

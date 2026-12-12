@@ -1399,6 +1399,20 @@ static void RunBoardV4SessionLoop() {
         const std::string reply = GsHttpClient::PostResult(json_payload);
         return !reply.empty();
     };
+    hooks.on_power_event = [](const std::string& event, const std::string& detail) {
+        auto esc = [](const std::string& s) {
+            std::string out;
+            out.reserve(s.size() + 8);
+            for (char c : s) {
+                if (c == '\\' || c == '"') out.push_back('\\');
+                if (static_cast<unsigned char>(c) >= 0x20) out.push_back(c);
+            }
+            return out;
+        };
+        const std::string payload =
+            "{\"event\":\"" + esc(event) + "\",\"detail\":\"" + esc(detail) + "\"}";
+        (void)GsHttpClient::PostInternalJson("/api/internal/power-heartbeat", payload);
+    };
     if (dataset_archive_active && !dataset_dir.empty()) {
         DatasetArchiveMetadata archive_meta{};
         archive_meta.tag = dataset_tag;

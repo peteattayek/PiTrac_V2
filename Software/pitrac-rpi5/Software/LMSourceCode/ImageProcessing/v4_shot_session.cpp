@@ -106,6 +106,7 @@ const char* SessionStateName(SessionState state) {
         case SessionState::kWaitingForReadyBall: return "WAITING_FOR_BALL";
         case SessionState::kArmed: return "ARMED";
         case SessionState::kDegraded: return "DEGRADED";
+        case SessionState::kSleepingWake: return "SLEEPING_WAKE";
     }
     return "UNKNOWN";
 }
@@ -463,6 +464,11 @@ bool BoardV4SessionController::Start(std::string& err_out) {
     started_ = true;
     last_live_shot_completed_ms_.reset();
     post_live_cooldown_logged_ = false;
+    cfg_.beam_duty_pct = std::clamp(cfg_.beam_duty_pct, 2, 25);
+    cfg_.standby_beam_duty_pct = std::clamp(cfg_.standby_beam_duty_pct, 2, 25);
+    cfg_.idle_sleep_sec = std::clamp(cfg_.idle_sleep_sec, 0, 3600);
+    last_activity_ms_ = clock_ms_();
+    wake_needs_live_rearm_ = false;
 
     effective_mode_ = cfg_.mode;
     if (effective_mode_ == SessionMode::kDry && !st.detected_dry_pass_arm) {
@@ -473,6 +479,13 @@ bool BoardV4SessionController::Start(std::string& err_out) {
         Log("warning", "Board v4 firmware (" + (st.fw_version_str.empty() ? std::string("unknown") : st.fw_version_str) +
             ") lacks WP5 live-strobe attestation (requires 1.63+); falling back to STANDBY.");
         effective_mode_ = SessionMode::kStandby;
+    }
+    if (effective_mode_ == SessionMode::kDry) {
+        std::string duty_err;
+        if (!board_.SetBeamDutyPct(cfg_.beam_duty_pct, duty_err)) {
+            Log("warning", "Board v4 SetBeamDutyPct(" + std::to_string(cfg_.beam_duty_pct) +
+                "%) warning: " + duty_err);
+        }
     }
 
     if (effective_mode_ == SessionMode::kStandby) {
@@ -525,6 +538,9 @@ SessionStepReport BoardV4SessionController::StepOnce() {
     }
     if (effective_mode_ == SessionMode::kStandby || state_ == SessionState::kStandby) {
         return StepStandby();
+    }
+    if (state_ == SessionState::kSleepingWake) {
+        return StepSleepingWake();
     }
     // A failed post-arm RPC may leave the MCU armed. Recover before switching
     // back to free-running preview, even when the ready observation expired.
@@ -660,6 +676,7 @@ SessionStepReport BoardV4SessionController::StepWaitingForReadyBall() {
             ready_streak_ = 0;
         }
         rep.ready_ball_seen = true;
+        last_activity_ms_ = clock_ms_();
         ++ready_streak_;
         last_ready_frame_ms_ = ready_frame_ms;
         if (ready_streak_ >= std::max(1, cfg_.ready_gate.consecutive_hits_required)) {
@@ -678,6 +695,10 @@ SessionStepReport BoardV4SessionController::StepWaitingForReadyBall() {
         last_ready_frame_ms_.reset();
         ready_confirmed_ms_.reset();
         rep.ready_ball_seen = false;
+        if (IsIdleSleepDue(clock_ms_())) {
+            (void)EnterSleepingWake(rep);
+            return rep;
+        }
         rep.detail = saw_invalid_or_stale_frame
             ? "Discarded stale/invalid preview frame; waiting for fresh tee ball"
             : "Waiting for tee ball in ready zone";
@@ -809,7 +830,8 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
             }
             ready_until = *ready_confirmed_ms_ + cfg_.ready_gate.ready_observation_ttl_ms;
         }
-        if (!joiner_.ArmNextGeneration(live_mode, gen, arm_err, ready_until)) {
+        if (!joiner_.ArmNextGeneration(live_mode, gen, arm_err, ready_until,
+                                       std::clamp(cfg_.beam_duty_pct, 2, 25))) {
             Log("warning", "Board v4 ArmNextGeneration refused: " + arm_err);
             if (joiner_.IsRecoveryRequired() && !board_.IsLeaseLost()) {
                 std::string recovery_err;
@@ -836,14 +858,20 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
     JoinedShotBundle bundle = joiner_.WaitAndJoinGeneration();
     rep.join_outcome = bundle.outcome;
 
-    // 5a. Healthy idle wait slice expired with zero shot activity: keep MCU & cameras armed!
+    // 5a. Healthy idle wait slice expired with zero shot activity: check opt-in idle sleep
+    // before continuing to wait armed.
     if (bundle.outcome == JoinOutcome::kIdleWaitSliceExpired) {
+        if (IsIdleSleepDue(clock_ms_())) {
+            (void)EnterSleepingWake(rep);
+            return rep;
+        }
         rep.state = SessionState::kArmed;
         rep.detail = "idle_wait_still_armed";
         return rep;
     }
 
     if (bundle.outcome == JoinOutcome::kJoinedClean) {
+        last_activity_ms_ = clock_ms_();
         consecutive_recovery_failures_ = 0;
         std::vector<std::string> images;
         if (hooks_.save_images) {
@@ -920,6 +948,7 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
             " det1=" + std::to_string(det1.size()) +
             " matched_3d=" + std::to_string(shot.matched_stereo_points) +
             " reason=" + shot.reason + report_diag);
+        NotifyPowerEvent("shot", shot.event_key);
         rep.processed_shot = std::move(shot);
         rep.detail = "shot_joined_clean";
 
@@ -978,6 +1007,187 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         ExpireReadyBallObservation();
         rep.state = state_;
     }
+    return rep;
+}
+
+void BoardV4SessionController::NotifyPowerEvent(const std::string& event, const std::string& detail) const {
+    if (hooks_.on_power_event) {
+        hooks_.on_power_event(event, detail);
+    }
+}
+
+bool BoardV4SessionController::IsIdleSleepDue(int64_t now_ms) const {
+    if (cfg_.idle_sleep_sec <= 0 || !last_activity_ms_.has_value()) return false;
+    const int64_t threshold_ms = static_cast<int64_t>(cfg_.idle_sleep_sec) * 1000LL;
+    return (now_ms - *last_activity_ms_) >= threshold_ms;
+}
+
+bool BoardV4SessionController::EnterSleepingWake(SessionStepReport& rep) {
+    const bool disarm_live = (effective_mode_ == SessionMode::kLive);
+    std::string err;
+    if (joiner_.IsArmed() || disarm_live) {
+        if (!joiner_.DisarmCleanForSleep(disarm_live, err)) {
+            ++consecutive_recovery_failures_;
+            Log("error", "Board v4 sleep disarm failed: " + err);
+            if (consecutive_recovery_failures_ >= std::max(1, cfg_.max_consecutive_recovery_failures) ||
+                board_.IsLeaseLost()) {
+                state_ = SessionState::kDegraded;
+                rep.lease_lost = board_.IsLeaseLost();
+            }
+            rep.state = state_;
+            rep.detail = "sleep_disarm_failed: " + err;
+            return false;
+        }
+    }
+    consecutive_recovery_failures_ = 0;
+    ExpireReadyBallObservation();
+    state_ = SessionState::kSleepingWake;
+    rep.state = state_;
+    rep.entered_sleep_this_step = true;
+    const int sleep_duty = std::clamp(cfg_.standby_beam_duty_pct, 2, 25);
+    const std::string detail =
+        "Entered " + std::to_string(sleep_duty) + "% DRY wake standby after " +
+        std::to_string(cfg_.idle_sleep_sec) + " s idle" +
+        (disarm_live ? " (LIVE strobe disarmed)" : "");
+    Log("info", "Board v4 " + detail);
+    NotifyPowerEvent("enter_sleep", detail);
+    rep.detail = "entered_sleeping_wake";
+    return true;
+}
+
+SessionStepReport BoardV4SessionController::StepSleepingWake() {
+    SessionStepReport rep{};
+    rep.state = SessionState::kSleepingWake;
+
+    if (joiner_.IsRecoveryRequired()) {
+        std::string rec_err;
+        if (!joiner_.RecoverAfterAmbiguity(joiner_.IsFullStreamResetRequired(), rec_err)) {
+            ++consecutive_recovery_failures_;
+            Log("error", "Board v4 sleep-wake recovery failed: " + rec_err);
+            if (consecutive_recovery_failures_ >= std::max(1, cfg_.max_consecutive_recovery_failures) ||
+                board_.IsLeaseLost()) {
+                state_ = SessionState::kDegraded;
+                rep.state = state_;
+                rep.lease_lost = board_.IsLeaseLost();
+            }
+            rep.detail = "sleep_recovery_failed: " + rec_err;
+            return rep;
+        }
+        consecutive_recovery_failures_ = 0;
+        rep.recovered_this_step = true;
+    }
+
+    const int sleep_duty = std::clamp(cfg_.standby_beam_duty_pct, 2, 25);
+    uint32_t gen = joiner_.ActiveGeneration();
+    if (!joiner_.IsArmed()) {
+        if (backend_.GetMode() != CameraOperatingMode::kSlaveTriggeredRaw8) {
+            std::string cam_err;
+            if (!backend_.EnterSlaveTriggeredMode(cam_err)) {
+                Log("warning", "Board v4 sleep-wake EnterSlaveTriggeredMode failed: " + cam_err);
+                rep.detail = "sleep_slave_mode_failed: " + cam_err;
+                return rep;
+            }
+        }
+        std::string arm_err;
+        if (!joiner_.ArmNextGeneration(false, gen, arm_err, std::nullopt, sleep_duty)) {
+            Log("warning", "Board v4 sleep-wake 5% DRY arm refused: " + arm_err);
+            if (joiner_.IsRecoveryRequired() && !board_.IsLeaseLost()) {
+                std::string rec_err;
+                rep.recovered_this_step = joiner_.RecoverAfterAmbiguity(true, rec_err);
+            }
+            rep.lease_lost = board_.IsLeaseLost();
+            if (rep.lease_lost) {
+                state_ = SessionState::kDegraded;
+            }
+            rep.state = state_;
+            rep.detail = "sleep_arm_refused: " + arm_err;
+            return rep;
+        }
+        rep.armed_this_step = true;
+        Log("info", "Board v4 armed SLEEPING_WAKE generation " + std::to_string(gen) +
+            " (DRY, beam=" + std::to_string(sleep_duty) + "%)");
+    }
+
+    JoinedShotBundle bundle = joiner_.WaitAndJoinGeneration();
+    rep.join_outcome = bundle.outcome;
+    if (bundle.outcome == JoinOutcome::kIdleWaitSliceExpired) {
+        rep.state = SessionState::kSleepingWake;
+        rep.detail = "sleeping_wake_still_armed";
+        return rep;
+    }
+
+    bool wake_detected = (bundle.outcome == JoinOutcome::kJoinedClean);
+    if (!wake_detected) {
+        if (bundle.report.has_value() && bundle.report->trigger_kind == TriggerKind::kDetected) {
+            wake_detected = true;
+        }
+        if (board_.IsLeaseLost()) {
+            state_ = SessionState::kDegraded;
+            rep.state = state_;
+            rep.lease_lost = true;
+            rep.detail = bundle.reason;
+            return rep;
+        }
+        if (hooks_.should_stop && hooks_.should_stop()) {
+            return rep;
+        }
+        std::string rec_err;
+        if (!joiner_.RecoverAfterAmbiguity(bundle.requires_full_stream_reset, rec_err)) {
+            ++consecutive_recovery_failures_;
+            if (consecutive_recovery_failures_ >= std::max(1, cfg_.max_consecutive_recovery_failures) ||
+                board_.IsLeaseLost()) {
+                state_ = SessionState::kDegraded;
+                rep.state = state_;
+                rep.lease_lost = board_.IsLeaseLost();
+            }
+            rep.detail = "sleep_post_wake_recovery_failed: " + rec_err;
+            return rep;
+        }
+        consecutive_recovery_failures_ = 0;
+        rep.recovered_this_step = true;
+    }
+
+    if (!wake_detected) {
+        rep.state = SessionState::kSleepingWake;
+        rep.detail = "sleep_non_wake_recovered: " + bundle.reason;
+        return rep;
+    }
+
+    // Optical wake detected! Never process/publish a shot from the wake gesture.
+    last_activity_ms_ = clock_ms_();
+    rep.woke_from_sleep_this_step = true;
+
+    const int active_duty = std::clamp(cfg_.beam_duty_pct, 2, 25);
+    std::string duty_err;
+    if (!board_.SetBeamDutyPct(active_duty, duty_err)) {
+        Log("warning", "Board v4 restore active beam_duty_pct(" + std::to_string(active_duty) +
+            "%) after wake warning: " + duty_err);
+    }
+
+    if (effective_mode_ == SessionMode::kLive && cfg_.wake_live_prompt_ui_only) {
+        wake_needs_live_rearm_ = true;
+        rep.wake_needs_live_rearm = true;
+        state_ = SessionState::kStandby;
+        rep.state = state_;
+        rep.detail = "woke_from_sleep_live_prompt_ui";
+        const std::string msg =
+            "Optical wake from " + std::to_string(sleep_duty) +
+            "% standby; confirm Live Strobe in /board-v4 to re-arm (no auto 9 A flash)";
+        Log("info", "Board v4 " + msg);
+        NotifyPowerEvent("wake_live_needs_rearm", msg);
+        return rep;
+    }
+
+    state_ = cfg_.ready_gate.require_ready_ball
+        ? SessionState::kWaitingForReadyBall
+        : SessionState::kArmed;
+    rep.state = state_;
+    rep.detail = "woke_from_sleep_dry_resumed";
+    const std::string msg =
+        "Optical wake from " + std::to_string(sleep_duty) +
+        "% standby; resumed active session at " + std::to_string(active_duty) + "% beam duty";
+    Log("info", "Board v4 " + msg);
+    NotifyPowerEvent("wake_dry_resumed", msg);
     return rep;
 }
 

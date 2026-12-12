@@ -155,6 +155,7 @@ struct BoardStatusSnapshot {
     bool shot_mic_telemetry = false;
     uint32_t mic_tap_seq = 0;
     uint32_t last_tap_ms = 0;
+    int beam_duty_pct = 25;
     std::string fw_version_str;
     std::string error;
 };
@@ -175,8 +176,27 @@ public:
         detail_out = "verify_live_readiness not implemented";
         return false;
     }
+    virtual bool SetBeamDutyPct(int duty_pct, std::string& err_out) {
+        if (duty_pct < 2 || duty_pct > 25) {
+            err_out = "beam_duty_pct must be within 2..25";
+            return false;
+        }
+        err_out.clear();
+        return true;
+    }
+    virtual bool DisarmLiveForSleep(std::string& err_out) {
+        return DisarmAndVerifyIdle(err_out);
+    }
     virtual bool ArmOneShot(bool strobe_live, uint32_t& generation_out, int64_t& arm_ack_monotonic_ns_out,
                             std::string& err_out) = 0;
+    virtual bool ArmOneShotWithBeamDuty(bool strobe_live, int beam_duty_pct, uint32_t& generation_out,
+                                        int64_t& arm_ack_monotonic_ns_out, std::string& err_out) {
+        if (beam_duty_pct < 2 || beam_duty_pct > 25) {
+            err_out = "beam_duty_pct must be within 2..25";
+            return false;
+        }
+        return ArmOneShot(strobe_live, generation_out, arm_ack_monotonic_ns_out, err_out);
+    }
     virtual bool DisarmAndVerifyIdle(std::string& err_out) = 0;
     virtual bool PollFreshStatus(BoardStatusSnapshot& status_out) = 0;
     // Fetch any retained shot report (used both on IRQ_OUT wake AND missed-IRQ reconciliation heartbeat).
@@ -221,8 +241,12 @@ public:
     bool ReleaseShotSessionLease(const std::string& lease_id, std::string& err_out) override;
     bool SetCamerasReady(bool ready, std::string& err_out) override;
     bool VerifyLiveReadiness(bool& attested_out, std::string& detail_out) override;
+    bool SetBeamDutyPct(int duty_pct, std::string& err_out) override;
+    bool DisarmLiveForSleep(std::string& err_out) override;
     bool ArmOneShot(bool strobe_live, uint32_t& generation_out, int64_t& arm_ack_monotonic_ns_out,
                     std::string& err_out) override;
+    bool ArmOneShotWithBeamDuty(bool strobe_live, int beam_duty_pct, uint32_t& generation_out,
+                                int64_t& arm_ack_monotonic_ns_out, std::string& err_out) override;
     bool DisarmAndVerifyIdle(std::string& err_out) override;
     bool PollFreshStatus(BoardStatusSnapshot& status_out) override;
     bool FetchRetainedReport(std::optional<BoardShotReport>& report_out, std::string& err_out) override;

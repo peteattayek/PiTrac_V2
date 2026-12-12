@@ -2407,3 +2407,140 @@ async def test_internal_config_put_supports_legacy_lm_calibration_and_blocks_v4_
             headers={"X-PiTrac-Internal-Token": "int-secret"},
         )
         assert r_good.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_phase_b_beam_duty_and_auto_shutoff_watchdog(monkeypatch, tmp_path):
+    """Phase B: session beam_duty_pct/idle_sleep_sec validation, wake notice, and 1-hr auto-shutoff watchdog."""
+    monkeypatch.delenv("PITRAC_DISABLE_AUTO_SHUTDOWN", raising=False)
+    srv = _make_v4_server(
+        monkeypatch,
+        tmp_path / "phase_b",
+        testing="true",
+        operator_token="op-phase-b",
+        internal_token="int-phase-b",
+    )
+    try:
+        now_box = [1000.0]
+        ssh_box = [False]
+        srv._power_clock_fn = lambda: now_box[0]
+        srv._ssh_active_fn = lambda: ssh_box[0]
+        srv._last_power_activity_mono = now_box[0]
+
+        duty_calls = []
+        poweroff_calls = []
+
+        class _FakeBoardMgr:
+            def set_beam_duty(self, pct):
+                duty_calls.append(pct)
+                return {"ok": True, "data": {"beam_duty_pct": pct}}
+
+            def request_idle_poweroff(self, *, confirm_poweroff=False):
+                poweroff_calls.append(confirm_poweroff)
+                return {"ok": True, "data": {"poweroff_requested": True}}
+
+        srv.v2_board_manager = _FakeBoardMgr()
+        op_hdrs = {
+            "X-PiTrac-Token": "op-phase-b",
+            "Origin": "http://testserver",
+            "Content-Type": "application/json",
+        }
+        int_hdrs = {
+            "X-PiTrac-Internal-Token": "int-phase-b",
+            "Content-Type": "application/json",
+        }
+        client = TestClient(srv.app)
+
+        # 1. Defaults in /api/v2/session/config and /api/v2/power/policy
+        sd = client.get("/api/v2/session/config").json()["data"]
+        assert sd["beam_duty_pct"] == 25
+        assert sd["idle_sleep_sec"] == 0
+        assert sd["standby_beam_duty_pct"] == 5
+        assert sd["wake_live_prompt_ui_only"] is True
+
+        pd = client.get("/api/v2/power/policy").json()["data"]
+        assert pd["auto_shutdown_sec"] == 3600
+        assert pd["debug_stay_on"] is True
+        assert pd["pause_on_ssh"] is True
+        assert pd["pause_reason"] == "debug_stay_on"
+        assert pd["countdown_active"] is False
+
+        # 2. CR-12 hard cap: reject beam_duty_pct > 25 or < 2; accept 15% + 5-min sleep
+        assert client.post("/api/v2/session/config", headers=op_hdrs, json={"mode": "dry", "beam_duty_pct": 26}).status_code == 400
+        assert client.post("/api/v2/session/config", headers=op_hdrs, json={"mode": "dry", "beam_duty_pct": 1}).status_code == 400
+        r_ok = client.post(
+            "/api/v2/session/config",
+            headers=op_hdrs,
+            json={"mode": "dry", "beam_duty_pct": 15, "idle_sleep_sec": 300, "standby_beam_duty_pct": 5},
+        )
+        assert r_ok.status_code == 200, r_ok.text
+        assert r_ok.json()["data"]["beam_duty_pct"] == 15
+        assert r_ok.json()["data"]["idle_sleep_sec"] == 300
+        assert duty_calls == [15]
+
+        # 3. Watchdog MUST NOT fire when debug_stay_on=True even after 5000 s idle
+        now_box[0] += 5000.0
+        w1 = await srv.evaluate_power_watchdog_once()
+        assert w1["triggered"] is False
+        assert poweroff_calls == []
+
+        # 4. Disable debug_stay_on, enable SSH -> paused by SSH even after 5000 s
+        ssh_box[0] = True
+        r_p2 = client.post(
+            "/api/v2/power/policy",
+            headers=op_hdrs,
+            json={"debug_stay_on": False, "pause_on_ssh": True, "auto_shutdown_sec": 3600},
+        )
+        assert r_p2.status_code == 200
+        assert r_p2.json()["data"]["pause_reason"] == "ssh_active"
+        now_box[0] += 5000.0
+        w2 = await srv.evaluate_power_watchdog_once()
+        assert w2["triggered"] is False
+        assert poweroff_calls == []
+
+        # 5. Env override PITRAC_DISABLE_AUTO_SHUTDOWN=1 blocks even with no SSH
+        ssh_box[0] = False
+        monkeypatch.setenv("PITRAC_DISABLE_AUTO_SHUTDOWN", "1")
+        w3 = await srv.evaluate_power_watchdog_once()
+        assert w3["triggered"] is False
+        assert w3["snapshot"]["pause_reason"] == "env_override"
+        monkeypatch.delenv("PITRAC_DISABLE_AUTO_SHUTDOWN", raising=False)
+
+        # 6. Internal heartbeat: wake_live_needs_rearm resets timer + flags banner; enter_sleep preserves idle timer
+        r_wk = client.post(
+            "/api/internal/power-heartbeat",
+            headers=int_hdrs,
+            json={"event": "wake_live_needs_rearm", "detail": "club wave at 5%"},
+        )
+        assert r_wk.status_code == 200
+        assert r_wk.json()["data"]["wake_needs_live_rearm"] is True
+        assert r_wk.json()["data"]["idle_sec"] == 0
+
+        r_clr = client.post(
+            "/api/v2/power/heartbeat",
+            headers=op_hdrs,
+            json={"reason": "dismiss", "clear_wake_notice": True},
+        )
+        assert r_clr.status_code == 200
+        assert r_clr.json()["data"]["wake_needs_live_rearm"] is False
+
+        now_box[0] += 300.0
+        r_slp = client.post(
+            "/api/internal/power-heartbeat",
+            headers=int_hdrs,
+            json={"event": "enter_sleep", "detail": "5% standby"},
+        )
+        assert r_slp.status_code == 200
+        assert r_slp.json()["data"]["idle_sec"] == 300
+
+        # 7. After full 3600 s with debug_stay_on=False and no SSH -> orderly poweroff requested once
+        now_box[0] += 3305.0
+        w4 = await srv.evaluate_power_watchdog_once()
+        assert w4["triggered"] is True
+        assert poweroff_calls == [True]
+        w5 = await srv.evaluate_power_watchdog_once()
+        assert w5["triggered"] is False
+        assert poweroff_calls == [True]
+    finally:
+        srv.db.close()
+
