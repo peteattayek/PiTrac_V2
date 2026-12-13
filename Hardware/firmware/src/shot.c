@@ -15,6 +15,7 @@
 #include "adc_engine.h"
 #include "power_fsm.h"
 #include "safe_state.h"
+#include "service.h"
 #include "strobe.h"
 #include "strobe_lut.h"
 #include "strobe_profile.h"
@@ -43,7 +44,7 @@ static uint64_t          s_plan_target_fire_us;
 static uint64_t          s_plan_t_fall_ref_us;
 static uint64_t          s_phase_start_us;     // entry timestamp of current SETTLING or ARMED phase
 static uint64_t          s_settle_next_us;     // F7: next ch5 stability probe time in SHOT_SETTLING
-static uint64_t          s_settle_deadline_us; // F7: hard max settle timeout (SHOT_LIVE_SETTLE_MAX_US)
+static uint64_t          s_settle_deadline_us; // F7: hard max settle timeout (SHOT_LIVE_SETTLE_MAX_US or mic warmup)
 static bool              s_settle_have_prev;   // F7: have previous stable window mean
 static uint16_t          s_settle_means[SHOT_SETTLE_CONSEC_MAX + 1u]; // sliding flat-run means (up to 8 intervals)
 static uint32_t          s_settle_consec;      // F7: consecutive stable 100 ms intervals (0..settle_consec)
@@ -54,7 +55,6 @@ static bool              s_diag_have_settle_mean;
 static uint16_t         *s_diag_armed_batch;   // last nonempty successful ARMED read
 static size_t            s_diag_armed_count;
 static shot_disarm_info_t s_last_disarm;       // most recent disarm diagnostic snapshot
-static uint16_t          s_settle_ch5[SHOT_LIVE_SETTLE_WIN_SAMPLES]; // static BSS (reused for ARMED ch5 batch reads)
 static shot_cfg_t        s_cfg;
 static shot_proto_t      s_proto;              // 1.73 runtime-only prototyping knobs (static BSS, 0 .data)
 static bool              s_proto_inited;
@@ -67,6 +67,63 @@ static uint64_t          s_irq_end_us;
 static shot_result_t     s_cur;              // the shot in progress
 static shot_result_t     s_last;
 static bool              s_have_last;
+
+// 1.74: Zero-loss static BSS deduplication (replaces separate bcfg/pcfg & bres/pres, -468 B;
+// s_settle_ch5[256] removed via s_snap_ch5[0..511] ping-pong, -512 B -> 980 B saved).
+static strobe_pattern_cfg_t    s_pat_cfg;
+static strobe_pattern_result_t s_pat_res;
+
+// 1.74: Review 06/07 & Scope C (MIC_ONLY) / observables state (compact BSS).
+static bool              s_custom_restore_blocked;
+static shot_mic_mode_t   s_armed_trig_mode = SHOT_MIC_LOG;
+static uint32_t          s_armed_ring_gen;
+static bool              s_arm_beam_on;
+static bool              s_beam_seen_on_armed;
+static uint16_t          s_arm_beam_cfg_pm;
+static uint16_t          s_arm_beam_applied_pm;
+static uint32_t          s_last_warmup_ms   = UINT32_MAX;
+static uint32_t          s_last_recovery_ms = UINT32_MAX;
+static uint32_t          s_last_shot_end_ms;
+static bool              s_have_last_shot_end;
+static bool              s_armed_mic_had_overrun;
+static uint32_t          s_shot_wave_gen; // distinguish this watch from calibration/previous shot
+
+// 1.74: Firmware-owned supervised single-detected-shot lifecycle (Scope B).
+typedef struct {
+    uint32_t boot_session_id;
+    uint32_t sup_session_id;
+    uint32_t attempt_gen;
+    uint32_t auth_nonce;
+    uint32_t bound_shot_seq;
+    uint32_t t_lease_exp_ms;
+    uint32_t t_phase_exp_ms;
+    uint32_t t_hard_exp_ms;
+    uint32_t owner_lease_ms;
+    uint32_t confirm_timeout_ms;
+    uint8_t  prior_mic_mode;
+    uint8_t  prior_mic_pat;
+    uint8_t  state;            // shot_sup_state_t
+    uint8_t  kind;             // shot_sup_kind_t
+    uint8_t  req_trigger_mode; // shot_mic_mode_t or 0xFF
+    uint8_t  req_mic_pat;      // shot_mic_backup_pat_t or 0xFF
+    uint8_t  term_reason;      // shot_sup_term_t
+    bool     cal_proven;
+    bool     auth_consumed;
+    bool     confirming_now;
+} shot_sup_ctx_t;
+
+static shot_sup_ctx_t s_sup;
+
+uint32_t shot_sup_active_id(void) {
+    return (s_sup.state == SHOT_SUP_IDLE || s_sup.state == SHOT_SUP_TERMINAL)
+         ? 0u : s_sup.sup_session_id;
+}
+
+bool shot_sup_calibrating(void) { return s_sup.state == SHOT_SUP_CALIBRATING; }
+
+static bool config_available(void) {
+    return s_state == SHOT_IDLE && !shot_sup_active_id();
+}
 
 // 1.72-B: Armed ch7 streaming acoustic backup tracker & grace countdown (O(1) BSS).
 static detect_mic_tracker_t s_mic_tracker;
@@ -142,35 +199,100 @@ const char *shot_end_text(shot_end_t e) {
     return "?";
 }
 
+static const char *lookup_name(uint32_t idx, const char *const *tbl, size_t n, const char *def) {
+    return (idx < n && tbl[idx]) ? tbl[idx] : def;
+}
+
 const char *shot_clip_mode_name(shot_clip_mode_t m) {
-    switch (m) {
-        case SHOT_CLIP_FALLBACK: return "fallback";
-        case SHOT_CLIP_HYBRID:   return "hybrid";
-        case SHOT_CLIP_ESTIMATE: return "estimate";
-        default:                 return "?";
-    }
+    static const char *const k[] = { "fallback", "hybrid", "estimate" };
+    return lookup_name((uint32_t)m, k, sizeof(k) / sizeof(k[0]), "?");
 }
 
 const char *shot_mic_mode_name(shot_mic_mode_t m) {
-    switch (m) {
-        case SHOT_MIC_OFF:    return "off";
-        case SHOT_MIC_LOG:    return "log";
-        case SHOT_MIC_BACKUP: return "backup";
-        default:              return "?";
+    static const char *const k[] = { "off", "log", "backup", "only" };
+    return lookup_name((uint32_t)m, k, sizeof(k) / sizeof(k[0]), "?");
+}
+
+const char *shot_prof_req_name(uint8_t p) {
+    static const char *const k[] = {
+        "lut", "short", "mixed", "upstream_driver", "upstream_putter", "custom",
+        "mic_driver", "mic_iron", "mic_wedge", "mic_short", "mic_mixed",
+        "mic_putter", "mic_custom", "probe", "test",
+    };
+    return lookup_name((uint32_t)p, k, sizeof(k) / sizeof(k[0]), "none");
+}
+
+const char *shot_prof_exec_name(uint8_t p) {
+    static const char *const k[] = {
+        "none", "lut", "short", "mixed", "upstream_driver", "upstream_putter",
+        "custom", "probe", "test",
+    };
+    return lookup_name((uint32_t)p, k, sizeof(k) / sizeof(k[0]), "?");
+}
+
+const char *shot_fallback_reason_name(uint8_t r) {
+    static const char *const k[] = {
+        "none", "lut_missing_bin", "lut_flagged_bin", "speed_invalid",
+        "interval_uncertain", "saturated_clip", "sat_history_unknown",
+        "window_clip_putter", "mic_backup_grace", "deliberate_upstream",
+        "custom_refused",
+    };
+    return lookup_name((uint32_t)r, k, sizeof(k) / sizeof(k[0]), "?");
+}
+
+const char *shot_sat_history_name(uint8_t h) {
+    if (h == (uint8_t)DETECT_SAT_HIST_NOT_APPLICABLE) return "na";
+    static const char *const k[] = { "unknown", "known_clean", "observed_clipped" };
+    return lookup_name((uint32_t)h, k, sizeof(k) / sizeof(k[0]), "?");
+}
+
+const char *shot_trig_source_name(uint8_t s) {
+    static const char *const k[] = { "none", "optical", "mic_backup", "mic_only", "probe", "test" };
+    return lookup_name((uint32_t)s, k, sizeof(k) / sizeof(k[0]), "?");
+}
+
+const char *shot_sup_state_name(shot_sup_state_t s) {
+    static const char *const k[] = { "IDLE", "CALIBRATING", "WAIT_CONFIRM", "AUTHORIZED", "TERMINAL" };
+    return lookup_name((uint32_t)s, k, sizeof(k) / sizeof(k[0]), "?");
+}
+
+const char *shot_sup_term_name(shot_sup_term_t t) {
+    static const char *const k[] = {
+        "none", "SHOT_COMPLETED", "SHOT_REFUSED", "SHOT_CAM_TIMEOUT",
+        "SHOT_ABORTED_OR_ENGINE", "CANCELLED_BY_OWNER", "OWNER_SILENT",
+        "TRANSPORT_DISCONNECTED", "PHASE_EXPIRED", "SESSION_TTL_EXPIRED",
+        "FAULT_LATCHED", "CAL_FAILED", "ARM_DISARMED_AUTO", "MANUAL_LIVE_LOST",
+    };
+    return lookup_name((uint32_t)t, k, sizeof(k) / sizeof(k[0]), "?");
+}
+
+uint16_t shot_beam_cfg_duty_permille(void) {
+    const float d = beam_duty();
+    if (!isfinite(d) || d < 0.0f) return 0xFFFFu;
+    const long pm = lroundf(d * 1000.0f);
+    if (pm <= 0L) return 0u;
+    return (pm > 250L) ? 250u : (uint16_t)pm;
+}
+
+static uint16_t beam_compare_permille(void) {
+    const uint32_t lvl = beam_level();
+    if (lvl == 0u) return 0u;
+    const uint32_t top = beam_top();
+    if (top > 0u) {
+        const uint64_t period = (uint64_t)top + 1ull;
+        const uint64_t pm = ((uint64_t)lvl * 1000ull + (period / 2ull)) / period;
+        return (pm > 250ull) ? UINT16_MAX : (uint16_t)pm;
     }
+    return UINT16_MAX;
+}
+
+uint16_t shot_beam_applied_duty_permille(void) {
+    return beam_enabled() ? beam_compare_permille() : 0u;
 }
 
 const char *shot_mic_backup_pat_name(shot_mic_backup_pat_t p) {
-    switch (p) {
-        case SHOT_MIC_PAT_DRIVER: return "driver";
-        case SHOT_MIC_PAT_IRON:   return "iron";
-        case SHOT_MIC_PAT_WEDGE:  return "wedge";
-        case SHOT_MIC_PAT_SHORT:  return "short";
-        case SHOT_MIC_PAT_MIXED:  return "mixed";
-        case SHOT_MIC_PAT_PUTTER: return "putter";
-        case SHOT_MIC_PAT_CUSTOM: return "custom";
-        default:                  return "?";
-    }
+    static const char *const k[] = { "driver", "iron", "wedge", "short", "mixed", "putter", "custom" };
+    return lookup_name((uint32_t)p, k, sizeof(k) / sizeof(k[0]), "?");
 }
 
 // ---------------------------------------------------------------------------
@@ -329,7 +451,7 @@ static size_t param_field_size(uint8_t type) {
 shot_param_err_t shot_param_set_u32(const shot_param_desc_t *d, uint32_t v) {
     ensure_proto_init();
     if (!d) return SHOT_PARAM_ERR_UNKNOWN;
-    if (s_state != SHOT_IDLE) return SHOT_PARAM_ERR_STATE;
+    if (!config_available()) return SHOT_PARAM_ERR_STATE;
 
     const uint32_t lo = (uint32_t)d->lo;
     const uint32_t hi = (uint32_t)d->hi;
@@ -367,7 +489,7 @@ shot_param_err_t shot_param_set_u32(const shot_param_desc_t *d, uint32_t v) {
 shot_param_err_t shot_param_set_f32(const shot_param_desc_t *d, float v) {
     ensure_proto_init();
     if (!d) return SHOT_PARAM_ERR_UNKNOWN;
-    if (s_state != SHOT_IDLE) return SHOT_PARAM_ERR_STATE;
+    if (!config_available()) return SHOT_PARAM_ERR_STATE;
     if (!isfinite(v)) return SHOT_PARAM_ERR_RANGE;
     if (v == 0.0f) v = 0.0f;
 
@@ -388,7 +510,7 @@ shot_param_err_t shot_param_set_f32(const shot_param_desc_t *d, float v) {
 
 bool shot_proto_reset(uint8_t flag_mask) {
     ensure_proto_init();
-    if (s_state != SHOT_IDLE) return false;
+    if (!config_available()) return false;
     if (flag_mask == 0u) {
         s_proto = k_proto_default;
         strobe_nonuniform_gaps_reset();
@@ -435,22 +557,31 @@ bool shot_custom_valid(void) {
 }
 
 strobe_burst_err_t shot_set_custom_profile(const strobe_profile_t *prof) {
-    if (!prof || s_state != SHOT_IDLE) return STROBE_BURST_COUNT;
+    if (!prof || !config_available()) return STROBE_BURST_COUNT;
     strobe_profile_t tmp = *prof;
     strobe_profile_finalize(&tmp);
     const strobe_burst_err_t err = custom_profile_error(&tmp);
     if (err != STROBE_BURST_OK) return err;
     s_cfg.custom = tmp;
+    s_custom_restore_blocked = false;
     return STROBE_BURST_OK;
 }
 
 bool shot_clear_custom_profile(void) {
-    if (s_state != SHOT_IDLE) return false;
-    if (s_cfg.mic_mode == SHOT_MIC_BACKUP && s_cfg.mic_backup_pat == SHOT_MIC_PAT_CUSTOM) {
+    if (!config_available()) return false;
+    if (s_cfg.pattern_mode == STROBE_PAT_CUSTOM) {
+        return false;
+    }
+    if ((s_cfg.mic_mode == SHOT_MIC_BACKUP || s_cfg.mic_mode == SHOT_MIC_ONLY) &&
+        s_cfg.mic_backup_pat == SHOT_MIC_PAT_CUSTOM) {
         return false;
     }
     memset(&s_cfg.custom, 0, sizeof s_cfg.custom);
     return true;
+}
+
+bool shot_custom_restore_blocked(void) {
+    return s_custom_restore_blocked;
 }
 
 void shot_fill_pattern_cfg(strobe_pattern_cfg_t *out, strobe_pattern_mode_t mode) {
@@ -525,10 +656,12 @@ const char *shot_disarm_reason_name(shot_disarm_reason_t r) {
         case SHOT_DISARM_SETTLE_TIMEOUT:    return "SETTLE_TIMEOUT";
         case SHOT_DISARM_SETTLE_HOLD_LOST:  return "SETTLE_HOLD_LOST";
         case SHOT_DISARM_SETTLE_ADC_INIT:   return "SETTLE_ADC_INIT";
-        case SHOT_DISARM_ARMED_DRIFT_FAULT: return "ARMED_DRIFT_FAULT";
-        case SHOT_DISARM_ARMED_HOLD_LOST:   return "ARMED_HOLD_LOST";
-        case SHOT_DISARM_ARMED_HW_ERR:      return "ARMED_HW_ERR";
-        default:                            return "?";
+        case SHOT_DISARM_ARMED_DRIFT_FAULT:  return "ARMED_DRIFT_FAULT";
+        case SHOT_DISARM_ARMED_HOLD_LOST:    return "ARMED_HOLD_LOST";
+        case SHOT_DISARM_ARMED_HW_ERR:       return "ARMED_HW_ERR";
+        case SHOT_DISARM_MIC_WARMUP_TIMEOUT: return "MIC_WARMUP_TIMEOUT";
+        case SHOT_DISARM_SUPERVISED_END:     return "SUPERVISED_END";
+        default:                             return "?";
     }
 }
 
@@ -600,7 +733,10 @@ static bool runtime_cfg_valid(const shot_runtime_cfg_t *rt) {
 
 static void normalize_mic_mode(shot_mic_mode_t in_mode, bool in_diag,
                                shot_mic_mode_t *out_mode, bool *out_diag) {
-    if (!in_diag) {
+    if (in_mode == SHOT_MIC_ONLY) {
+        *out_mode = SHOT_MIC_ONLY;
+        *out_diag = true;
+    } else if (!in_diag) {
         *out_mode = SHOT_MIC_OFF;
         *out_diag = false;
     } else if (in_mode == SHOT_MIC_BACKUP) {
@@ -630,9 +766,9 @@ void shot_apply_runtime_cfg(shot_cfg_t *dst, const shot_runtime_cfg_t *rt) {
 }
 
 void shot_set_runtime_cfg(const shot_runtime_cfg_t *rt) {
-    if (s_state != SHOT_IDLE || !runtime_cfg_valid(rt)) return;
-    if (rt->mic_mode == SHOT_MIC_BACKUP && rt->mic_backup_pat == SHOT_MIC_PAT_CUSTOM &&
-        !shot_custom_valid()) {
+    if (!config_available() || !runtime_cfg_valid(rt)) return;
+    if ((rt->mic_mode == SHOT_MIC_BACKUP || rt->mic_mode == SHOT_MIC_ONLY) &&
+        rt->mic_backup_pat == SHOT_MIC_PAT_CUSTOM && !shot_custom_valid()) {
         return;
     }
     shot_apply_runtime_cfg(&s_cfg, rt);
@@ -640,72 +776,112 @@ void shot_set_runtime_cfg(const shot_runtime_cfg_t *rt) {
 
 // Apply the non-persisted threshold/timeout controls without altering other fields.
 void shot_set_runtime_options(uint16_t high, uint16_t low, uint32_t timeout_us) {
-    if (s_state != SHOT_IDLE || !detect_adc_thresholds_valid(0u, high, low) ||
+    if (!config_available() || !detect_adc_thresholds_valid(0u, high, low) ||
         timeout_us < CAM_TIMEOUT_MIN_US || timeout_us > CAM_TIMEOUT_MAX_US) return;
     s_cfg.thr_high_delta = high;
     s_cfg.thr_low_delta = low;
     s_cfg.cam_timeout_us = timeout_us;
 }
 
-void shot_set_cfg(const shot_cfg_t *c) {
+static bool sanitize_shot_cfg(const shot_cfg_t *c, shot_cfg_t *v) {
+    shot_cfg_default(v);
+    if (!c) return true;
+    if (isfinite(c->x_ref_mm) && c->x_ref_mm >= 1.0f && c->x_ref_mm <= 100.0f)
+        v->x_ref_mm = c->x_ref_mm;
+    if (c->quiet_us >= 10u && c->quiet_us <= DETECT_SHOT_QUIET_US_MAX)
+        v->quiet_us = c->quiet_us;
+    if (c->min_transit_us >= 10u && c->min_transit_us <= 5000u) {
+        if (!detect_adc_transit_window_ok(c->min_transit_us, shot_proto()->blocked_max_us)) return false;
+        v->min_transit_us = c->min_transit_us;
+    }
+    if (c->hand < STROBE_HAND__COUNT)
+        v->hand = c->hand;
+    if (c->pattern_mode < STROBE_PAT__COUNT)
+        v->pattern_mode = c->pattern_mode;
+    if (c->cam_timeout_us >= CAM_TIMEOUT_MIN_US && c->cam_timeout_us <= CAM_TIMEOUT_MAX_US)
+        v->cam_timeout_us = c->cam_timeout_us;
+    if (detect_adc_thresholds_valid(0u, c->thr_high_delta, c->thr_low_delta)) {
+        v->thr_high_delta = c->thr_high_delta;
+        v->thr_low_delta  = c->thr_low_delta;
+    }
+    if (c->armed_hpf_mode == HPF_TRACK || c->armed_hpf_mode == HPF_HOLD)
+        v->armed_hpf_mode = c->armed_hpf_mode;
+    if (c->clip_mode < SHOT_CLIP__COUNT)
+        v->clip_mode = c->clip_mode;
+    if (c->clip_max_pct <= SHOT_CLIP_MAX_PCT_LIMIT)
+        v->clip_max_pct = c->clip_max_pct;
+    if (c->clip_derate_pct <= SHOT_CLIP_DERATE_PCT_LIMIT)
+        v->clip_derate_pct = c->clip_derate_pct;
+    if (c->mic_mode < SHOT_MIC__COUNT) {
+        normalize_mic_mode(c->mic_mode, c->mic_diag, &v->mic_mode, &v->mic_diag);
+    } else {
+        v->mic_mode = c->mic_diag ? SHOT_MIC_LOG : SHOT_MIC_OFF;
+        v->mic_diag = c->mic_diag;
+    }
+    if (c->mic_backup_pat < SHOT_MIC_PAT__COUNT)
+        v->mic_backup_pat = c->mic_backup_pat;
+    if (c->mic_grace_us >= SHOT_MIC_GRACE_MIN_US && c->mic_grace_us <= SHOT_MIC_GRACE_MAX_US)
+        v->mic_grace_us = c->mic_grace_us;
+    {
+        const detect_mic_cfg_t mc = {
+            .min_dev     = c->mic_min_dev,
+            .rise_max_us = c->mic_rise_max_us,
+            .snr_mult    = c->mic_snr_mult,
+        };
+        if (detect_mic_cfg_valid(&mc)) {
+            v->mic_min_dev     = c->mic_min_dev;
+            v->mic_rise_max_us = c->mic_rise_max_us;
+            v->mic_snr_mult    = c->mic_snr_mult;
+        }
+    }
+    v->custom = c->custom;
+    strobe_profile_finalize(&v->custom);
+    return true;
+}
+
+bool shot_set_cfg_checked(const shot_cfg_t *c) {
     // V132-N1: Refuse config mutations while a shot is armed or in flight so
     // s_adc_fsm.cfg and s_cfg never diverge mid-arm.
-    if (s_state != SHOT_IDLE) return;
+    if (!config_available()) return false;
     shot_cfg_t v;
-    shot_cfg_default(&v);
-    if (c) {
-        if (isfinite(c->x_ref_mm) && c->x_ref_mm >= 1.0f && c->x_ref_mm <= 100.0f)
-            v.x_ref_mm = c->x_ref_mm;
-        if (c->quiet_us >= 10u && c->quiet_us <= DETECT_SHOT_QUIET_US_MAX)
-            v.quiet_us = c->quiet_us;
-        if (c->min_transit_us >= 10u && c->min_transit_us <= 5000u) {
-            if (!detect_adc_transit_window_ok(c->min_transit_us, shot_proto()->blocked_max_us)) return;
-            v.min_transit_us = c->min_transit_us;
-        }
-        if (c->hand < STROBE_HAND__COUNT)
-            v.hand = c->hand;
-        if (c->pattern_mode < STROBE_PAT__COUNT)
-            v.pattern_mode = c->pattern_mode;
-        if (c->cam_timeout_us >= CAM_TIMEOUT_MIN_US && c->cam_timeout_us <= CAM_TIMEOUT_MAX_US)
-            v.cam_timeout_us = c->cam_timeout_us;
-        if (detect_adc_thresholds_valid(0u, c->thr_high_delta, c->thr_low_delta)) {
-            v.thr_high_delta = c->thr_high_delta;
-            v.thr_low_delta  = c->thr_low_delta;
-        }
-        if (c->armed_hpf_mode == HPF_TRACK || c->armed_hpf_mode == HPF_HOLD)
-            v.armed_hpf_mode = c->armed_hpf_mode;
-        if (c->clip_mode < SHOT_CLIP__COUNT)
-            v.clip_mode = c->clip_mode;
-        if (c->clip_max_pct <= SHOT_CLIP_MAX_PCT_LIMIT)
-            v.clip_max_pct = c->clip_max_pct;
-        if (c->clip_derate_pct <= SHOT_CLIP_DERATE_PCT_LIMIT)
-            v.clip_derate_pct = c->clip_derate_pct;
-        if (c->mic_mode < SHOT_MIC__COUNT) {
-            normalize_mic_mode(c->mic_mode, c->mic_diag, &v.mic_mode, &v.mic_diag);
-        } else {
-            v.mic_mode = c->mic_diag ? SHOT_MIC_LOG : SHOT_MIC_OFF;
-            v.mic_diag = c->mic_diag;
-        }
-        if (c->mic_backup_pat < SHOT_MIC_PAT__COUNT)
-            v.mic_backup_pat = c->mic_backup_pat;
-        if (c->mic_grace_us >= SHOT_MIC_GRACE_MIN_US && c->mic_grace_us <= SHOT_MIC_GRACE_MAX_US)
-            v.mic_grace_us = c->mic_grace_us;
-        {
-            const detect_mic_cfg_t mc = {
-                .min_dev     = c->mic_min_dev,
-                .rise_max_us = c->mic_rise_max_us,
-                .snr_mult    = c->mic_snr_mult,
-            };
-            if (detect_mic_cfg_valid(&mc)) {
-                v.mic_min_dev     = c->mic_min_dev;
-                v.mic_rise_max_us = c->mic_rise_max_us;
-                v.mic_snr_mult    = c->mic_snr_mult;
-            }
-        }
-        v.custom = c->custom;
-        strobe_profile_finalize(&v.custom);
+    if (!sanitize_shot_cfg(c, &v)) return false;
+    // 1.74 (Rev 07): Validate required CUSTOM profile at public API selection
+    // before activating optical CUSTOM or acoustic CUSTOM.
+    if (v.pattern_mode == STROBE_PAT_CUSTOM &&
+        custom_profile_error(&v.custom) != STROBE_BURST_OK) {
+        return false;
+    }
+    if ((v.mic_mode == SHOT_MIC_BACKUP || v.mic_mode == SHOT_MIC_ONLY) &&
+        v.mic_backup_pat == SHOT_MIC_PAT_CUSTOM &&
+        custom_profile_error(&v.custom) != STROBE_BURST_OK) {
+        return false;
     }
     s_cfg = v;
+    s_custom_restore_blocked = false;
+    return true;
+}
+
+void shot_set_cfg(const shot_cfg_t *c) {
+    (void)shot_set_cfg_checked(c);
+}
+
+void shot_restore_cfg(const shot_cfg_t *c) {
+    if (!config_available()) return;
+    shot_cfg_t v;
+    if (!sanitize_shot_cfg(c, &v)) return;
+    if (v.pattern_mode == STROBE_PAT_CUSTOM &&
+        custom_profile_error(&v.custom) != STROBE_BURST_OK) {
+        // 1.74 (Rev 07): Flash persisted CUSTOM without a RAM vector. Do NOT
+        // silently substitute LUT or allow arming an empty CUSTOM; keep the
+        // requested mode visible and explicitly block arming until reloaded
+        // via `shot pat custom ...` or switched to another valid mode.
+        memset(&v.custom, 0, sizeof v.custom);
+        s_cfg = v;
+        s_custom_restore_blocked = true;
+        return;
+    }
+    s_cfg = v;
+    s_custom_restore_blocked = false;
 }
 
 // V130-F1: Single owner for Pi-facing outputs (PIN_SYSTEM_READY, PIN_IRQ_OUT).
@@ -754,10 +930,13 @@ static void record_streaming_onset(uint64_t ref_us) {
     s_cur.mic.valid        = true;
     s_cur.mic.onset_valid  = true;
     s_cur.mic.conv_err     = s_mic_tracker.conv_err;
+    s_cur.mic.clipped      = s_mic_onset.clipped;
     s_cur.mic.baseline     = s_mic_onset.baseline;
     s_cur.mic.peak_dev     = s_mic_onset.peak_dev;
     s_cur.mic.rms_x16      = s_mic_onset.quiet_rms_x16;
     s_cur.mic.onset_thresh = s_mic_onset.thr_peak;
+    s_cur.mic_rise_us      = s_mic_onset.rise_us;
+    s_cur.mic_onset_t_ms   = (uint32_t)(t / 1000ull);
 }
 
 static void refine_shot_mic(const detect_shot_snap_t *snap, int64_t ref_age_us) {
@@ -770,6 +949,7 @@ static void refine_shot_mic(const detect_shot_snap_t *snap, int64_t ref_age_us) 
             s_cur.mic.rms_x16  = m.rms_x16;
             s_cur.mic.samples  = m.samples;
             s_cur.mic.conv_err = s_cur.mic.conv_err || m.conv_err;
+            s_cur.mic.clipped  = s_cur.mic.clipped  || m.clipped;
         }
     } else {
         (void)detect_shot_refine_mic_ex(snap, ref_age_us, s_proto.mic_diag_min, &s_cur.mic);
@@ -779,7 +959,8 @@ static void refine_shot_mic(const detect_shot_snap_t *snap, int64_t ref_age_us) 
 
 static void init_armed_mic_tracker(void) {
     clear_mic_latch();
-    if (s_cfg.mic_mode == SHOT_MIC_BACKUP) {
+    s_armed_mic_had_overrun = false;
+    if (s_cfg.mic_mode == SHOT_MIC_BACKUP || s_cfg.mic_mode == SHOT_MIC_ONLY) {
         const detect_mic_cfg_t mcfg = {
             .min_dev     = s_cfg.mic_min_dev,
             .rise_max_us = s_cfg.mic_rise_max_us,
@@ -817,6 +998,25 @@ void shot_init(void) {
     shot_cfg_default(&s_cfg);
     s_proto = k_proto_default;
     s_proto_inited = true;
+    s_custom_restore_blocked = false;
+    s_armed_trig_mode = SHOT_MIC_LOG;
+    s_armed_ring_gen  = 0u;
+    s_arm_beam_on     = false;
+    s_beam_seen_on_armed = false;
+    s_arm_beam_cfg_pm     = 0xFFFFu;
+    s_arm_beam_applied_pm = 0u;
+    s_last_warmup_ms      = UINT32_MAX;
+    s_last_recovery_ms    = UINT32_MAX;
+    s_last_shot_end_ms    = 0u;
+    s_have_last_shot_end  = false;
+    s_armed_mic_had_overrun = false;
+    {
+        const uint32_t keep_boot = s_sup.boot_session_id ? s_sup.boot_session_id : 0x5A170001u;
+        memset(&s_sup, 0, sizeof s_sup);
+        s_sup.boot_session_id  = keep_boot;
+        s_sup.req_trigger_mode = 0xFFu;
+        s_sup.req_mic_pat      = 0xFFu;
+    }
     strobe_nonuniform_gaps_reset();
     s_armed_hpf = HPF_TRACK;
     memset(&s_adc_fsm, 0, sizeof s_adc_fsm);
@@ -844,6 +1044,18 @@ void shot_init(void) {
 // zero duty) as not optically ready without modifying locked src/beam.c.
 static bool beam_optically_active(void) {
     return beam_enabled() && beam_level() > 0u && beam_duty() > 0.0f;
+}
+
+// 1.74 (Scope C): Keep strobe_info_t (~360 B) on its own noinline leaf frame
+// off shot_step() -> step_analysing()'s Core-0 critical stack path!
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static bool live_pacing_ready(void) {
+    strobe_info_t si;
+    strobe_info(&si);
+    return si.live && si.live_in.interval_ok && si.live_in.budget_ok &&
+           (double)si.budget_used_mc + s_cur.profile.charge_mc <= (double)STROBE_LIVE_BUDGET_MC + 1e-6;
 }
 
 static void record_disarm(shot_disarm_reason_t reason, uint16_t base_code) {
@@ -874,44 +1086,183 @@ static void record_disarm(shot_disarm_reason_t reason, uint16_t base_code) {
     s_last_disarm.base_code  = base_code;
 }
 
-static void disarm_armed_to_idle(shot_disarm_reason_t reason, uint16_t base_code) {
-    if (s_shot_live) beam_enable(false);
-    gpio_put(PIN_SYSTEM_READY, 0);
-    record_disarm(reason, base_code);
+static bool build_mic_backup_profile(shot_mic_backup_pat_t pat, strobe_profile_t *out);
+
+static uint8_t mic_pat_to_prof_req(shot_mic_backup_pat_t pat) {
+    switch (pat) {
+        case SHOT_MIC_PAT_DRIVER: return (uint8_t)SHOT_PROF_REQ_MIC_DRIVER;
+        case SHOT_MIC_PAT_IRON:   return (uint8_t)SHOT_PROF_REQ_MIC_IRON;
+        case SHOT_MIC_PAT_WEDGE:  return (uint8_t)SHOT_PROF_REQ_MIC_WEDGE;
+        case SHOT_MIC_PAT_SHORT:  return (uint8_t)SHOT_PROF_REQ_MIC_SHORT;
+        case SHOT_MIC_PAT_MIXED:  return (uint8_t)SHOT_PROF_REQ_MIC_MIXED;
+        case SHOT_MIC_PAT_PUTTER: return (uint8_t)SHOT_PROF_REQ_MIC_PUTTER;
+        case SHOT_MIC_PAT_CUSTOM: return (uint8_t)SHOT_PROF_REQ_MIC_CUSTOM;
+        default:                  return (uint8_t)SHOT_PROF_REQ_NONE;
+    }
+}
+
+static uint8_t mic_pat_to_prof_exec(shot_mic_backup_pat_t pat) {
+    switch (pat) {
+        case SHOT_MIC_PAT_DRIVER: return (uint8_t)SHOT_PROF_EXEC_UPSTREAM_DRIVER;
+        case SHOT_MIC_PAT_IRON:
+        case SHOT_MIC_PAT_WEDGE:
+        case SHOT_MIC_PAT_MIXED:  return (uint8_t)SHOT_PROF_EXEC_MIXED;
+        case SHOT_MIC_PAT_SHORT:  return (uint8_t)SHOT_PROF_EXEC_SHORT;
+        case SHOT_MIC_PAT_PUTTER: return (uint8_t)SHOT_PROF_EXEC_UPSTREAM_PUTTER;
+        case SHOT_MIC_PAT_CUSTOM: return (uint8_t)SHOT_PROF_EXEC_CUSTOM;
+        default:                  return (uint8_t)SHOT_PROF_EXEC_NONE;
+    }
+}
+
+static uint8_t opt_mode_to_prof_req(strobe_pattern_mode_t mode) {
+    switch (mode) {
+        case STROBE_PAT_LUT:      return (uint8_t)SHOT_PROF_REQ_LUT;
+        case STROBE_PAT_SHORT:    return (uint8_t)SHOT_PROF_REQ_SHORT;
+        case STROBE_PAT_MIXED:    return (uint8_t)SHOT_PROF_REQ_MIXED;
+        case STROBE_PAT_UPSTREAM:
+            return (shot_proto()->upstream_kind == (uint8_t)STROBE_UPSTREAM_PUTTER)
+                 ? (uint8_t)SHOT_PROF_REQ_UPSTREAM_PUTTER
+                 : (uint8_t)SHOT_PROF_REQ_UPSTREAM_DRIVER;
+        case STROBE_PAT_CUSTOM:   return (uint8_t)SHOT_PROF_REQ_CUSTOM;
+        default:                  return (uint8_t)SHOT_PROF_REQ_NONE;
+    }
+}
+
+// Called on a zeroed result: mark only the fields for which zero is data.
+static void init_provenance_defaults(shot_result_t *r) {
+    r->trigger_mode_req = 0xFFu;
+    r->profile_requested = (uint8_t)SHOT_PROF_REQ_NONE;
+    r->arm_beam_cfg_pm = r->arm_beam_applied_pm = r->trig_beam_applied_pm = UINT16_MAX;
+    r->mic_rise_us = UINT16_MAX;
+    r->mic_onset_t_ms = r->warmup_ms = r->trigger_latency_us = r->analysis_us = r->recovery_ms = UINT32_MAX;
+}
+
+static void init_cur_provenance_defaults(void) {
+    s_shot_wave_gen = strobe_live_wave_gen();
+    init_provenance_defaults(&s_cur);
+}
+
+static bool arm_required_profiles_valid(void) {
+    if (s_cfg.mic_mode != SHOT_MIC_ONLY) {
+        if (s_custom_restore_blocked) return false;
+        if (s_cfg.pattern_mode == STROBE_PAT_CUSTOM && !shot_custom_valid()) return false;
+    }
+    if (s_cfg.mic_mode == SHOT_MIC_BACKUP || s_cfg.mic_mode == SHOT_MIC_ONLY) {
+        if (s_cfg.mic_backup_pat == SHOT_MIC_PAT_CUSTOM && !shot_custom_valid()) return false;
+        if (s_cfg.mic_mode == SHOT_MIC_ONLY) {
+            // IDLE only. Keep the validated charge for the SETTLING readiness
+            // check; a trigger starts a fresh s_cur before analysis.
+            if (!build_mic_backup_profile(s_cfg.mic_backup_pat, &s_cur.profile)) return false;
+        }
+    }
+    return true;
+}
+
+static bool sup_allows_arm(void) {
+    if (s_sup.state == (uint8_t)SHOT_SUP_IDLE || s_sup.state == (uint8_t)SHOT_SUP_TERMINAL) {
+        return true; // legacy unsupervised path preserved
+    }
+    return (s_sup.state == (uint8_t)SHOT_SUP_WAIT_CONFIRM) && s_sup.confirming_now;
+}
+
+static void release_shot_hw_idle_nb(void) {
     clear_mic_latch();
     adc_engine_set_shot_owned(false);
     adc_engine_ensure_idle_nb();
     if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
     if (s_shot_live) strobe_live_set_shot_armed(false);
-    s_shot_live         = false;
-    s_armed_hpf         = HPF_TRACK;
-    s_ch5_cursor.synced = false;
-    s_idle_mic_have_gen = false;
+    s_shot_live                    = false;
+    s_live_burst_started           = false;
+    s_live_burst_need_5vin_refresh = false;
+    s_armed_hpf                    = HPF_TRACK;
+    s_armed_ring_gen               = 0u;
+    s_ch5_cursor.synced            = false;
+    s_idle_mic_have_gen            = false;
+    memset(&s_adc_fsm, 0, sizeof s_adc_fsm);
+    gpio_put(PIN_SYSTEM_READY, 0);
     enter(SHOT_IDLE, 0u);
+}
+
+static void disarm_armed_to_idle(shot_disarm_reason_t reason, uint16_t base_code) {
+    if (s_shot_live && s_armed_trig_mode != SHOT_MIC_ONLY) beam_enable(false);
+    gpio_put(PIN_SYSTEM_READY, 0);
+    record_disarm(reason, base_code);
+    release_shot_hw_idle_nb();
 }
 
 bool shot_armed_live(void) {
     return s_state != SHOT_IDLE && !s_test && s_shot_live;
 }
 
+static bool arm_mic_only_enter(bool live, hpf_mode_t prev_hpf) {
+    if (beam_enabled()) return false;
+    if (live) strobe_live_set_shot_armed(true);
+    if (!detect_hpf_set(HPF_TRACK)) {
+        if (live) strobe_live_set_shot_armed(false);
+        return false;
+    }
+    adc_engine_set_shot_owned(true);
+    adc_engine_set_mode(ADC_MODE_ARMED);
+    if (adc_engine_mode() != ADC_MODE_ARMED || !adc_ring_running() ||
+        !adc_armed_cursor_sync(&s_ch5_cursor)) {
+        adc_engine_set_shot_owned(false);
+        adc_engine_set_mode(ADC_MODE_IDLE);
+        if (live) {
+            if (power_rails_ready()) detect_hpf_set(prev_hpf);
+            strobe_live_set_shot_armed(false);
+        }
+        s_ch5_cursor.synced = false;
+        gpio_put(PIN_SYSTEM_READY, 0);
+        return false;
+    }
+    const uint64_t now_us = time_us_64();
+    memset(&s_adc_fsm, 0, sizeof s_adc_fsm);
+    s_test                         = false;
+    s_shot_live                    = live;
+    s_armed_hpf                    = HPF_TRACK;
+    s_armed_trig_mode              = SHOT_MIC_ONLY;
+    s_armed_ring_gen               = s_ch5_cursor.gen;
+    s_arm_beam_on                  = false;
+    s_beam_seen_on_armed           = false;
+    s_arm_beam_cfg_pm              = shot_beam_cfg_duty_permille();
+    s_arm_beam_applied_pm          = 0u;
+    s_live_burst_started           = false;
+    s_live_burst_need_5vin_refresh = false;
+    s_phase_start_us               = now_us;
+    s_settle_deadline_us           = now_us + SHOT_MIC_WARMUP_MAX_US;
+    s_diag_have_settle_mean        = false;
+    s_diag_last_mean               = 0u;
+    s_diag_last_p2p                = 0u;
+    s_diag_last_drift              = 0u;
+    s_idle_mic_have_gen            = false;
+    init_armed_mic_tracker();
+    gpio_put(PIN_SYSTEM_READY, 0);
+    enter(SHOT_SETTLING, 0u);
+    return true;
+}
+
 bool shot_arm(bool on) {
     if (on) {
         if (s_state != SHOT_IDLE) return false;
+        if (!sup_allows_arm()) return false;
         ensure_proto_init();
-        // Dry-only preconditions: rail up, no fault, beam enabled with nonzero
-        // carrier compare/duty, strobe NOT in live mode, dry gate provably zero,
-        // camera idle, no bench capture owning ADC, no bench detect SM.
         if (!power_rails_ready() || fault_current() != FAULT_NONE) return false;
-        if (!beam_optically_active() || strobe_live_armed() || !strobe_dry_gate_ready() ||
+        if (strobe_live_armed() || !strobe_dry_gate_ready() ||
             camera_busy() || camera_trigger_is_high()) return false;
         if (adc_engine_bench_capture_active()) return false;
         // V131-F5: Refuse before touching HPF if a bench SM already owns detect.
         if (detect_armed()) return false;
-        // 1.73: Refuse arming custom acoustic backup if custom profile is empty/invalid.
-        if (s_cfg.mic_mode == SHOT_MIC_BACKUP &&
-            s_cfg.mic_backup_pat == SHOT_MIC_PAT_CUSTOM && !shot_custom_valid()) {
-            return false;
+        // 1.74 (Rev 07): Validate required optical and/or acoustic CUSTOM profiles.
+        if (!arm_required_profiles_valid()) return false;
+
+        // 1.74 (Scope C): Explicit opt-in beam-off acoustic-only DRY arm.
+        // Requires detection beam OFF throughout (zero transient beam-on or optical checks).
+        if (s_cfg.mic_mode == SHOT_MIC_ONLY) {
+            return arm_mic_only_enter(false, HPF_TRACK);
         }
+
+        // Optical / optical-backup DRY preconditions: beam enabled with nonzero duty.
+        if (!beam_optically_active()) return false;
 
         // Option B (1.67): Capture a settled, flat pre-ball ch5 baseline from
         // the running ADC_MODE_IDLE ring BEFORE asserting HPF_HOLD or entering
@@ -957,14 +1308,24 @@ bool shot_arm(bool on) {
             return false;
         }
 
-        s_test            = false;
-        s_shot_live       = false;
-        s_armed_hpf       = want_hpf;
-        s_phase_start_us  = time_us_64();
-        s_diag_last_mean  = base_code;
-        s_diag_last_p2p   = base_p2p;
-        s_diag_last_drift = 0u;
-        s_idle_mic_have_gen = false;
+        detect_adc_set_ring_gen(&s_adc_fsm, s_ch5_cursor.gen);
+        s_test                = false;
+        s_shot_live           = false;
+        s_armed_hpf           = want_hpf;
+        s_armed_trig_mode     = s_cfg.mic_mode;
+        s_armed_ring_gen      = s_ch5_cursor.gen;
+        s_arm_beam_on         = beam_enabled();
+        s_beam_seen_on_armed  = s_arm_beam_on;
+        s_arm_beam_cfg_pm     = shot_beam_cfg_duty_permille();
+        s_arm_beam_applied_pm = shot_beam_applied_duty_permille();
+        s_phase_start_us      = time_us_64();
+        s_last_warmup_ms      = 0u;
+        s_last_recovery_ms    = s_have_last_shot_end
+                              ? (uint32_t)(now_ms() - s_last_shot_end_ms) : UINT32_MAX;
+        s_diag_last_mean      = base_code;
+        s_diag_last_p2p       = base_p2p;
+        s_diag_last_drift     = 0u;
+        s_idle_mic_have_gen   = false;
         init_armed_mic_tracker();
         gpio_put(PIN_SYSTEM_READY, pi_lines_allowed() ? 1 : 0);
         enter(SHOT_ARMED, 0u);
@@ -980,7 +1341,7 @@ bool shot_arm(bool on) {
     if (shot_busy()) return false;     // a shot in flight finishes first
     const uint16_t disarm_base = (s_state == SHOT_ARMED) ? s_adc_fsm.base_code : 0u;
     const bool was_live = s_shot_live;
-    if (was_live) beam_enable(false);  // beam off BEFORE releasing live shot-arm hold
+    if (was_live && s_armed_trig_mode != SHOT_MIC_ONLY) beam_enable(false);
     gpio_put(PIN_SYSTEM_READY, 0);
     record_disarm(SHOT_DISARM_USER, disarm_base);
     clear_mic_latch();
@@ -988,28 +1349,38 @@ bool shot_arm(bool on) {
     adc_engine_set_mode(ADC_MODE_IDLE);
     if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
     if (was_live) strobe_live_set_shot_armed(false);
-    s_shot_live         = false;
-    s_armed_hpf         = HPF_TRACK;
-    s_ch5_cursor.synced = false;
-    s_idle_mic_have_gen = false;
+    s_shot_live                    = false;
+    s_live_burst_started           = false;
+    s_live_burst_need_5vin_refresh = false;
+    s_armed_hpf                    = HPF_TRACK;
+    s_armed_ring_gen               = 0u;
+    s_ch5_cursor.synced            = false;
+    s_idle_mic_have_gen            = false;
+    memset(&s_adc_fsm, 0, sizeof s_adc_fsm);
     enter(SHOT_IDLE, 0u);
     return true;
 }
 
 bool shot_arm_live(void) {
     if (s_state != SHOT_IDLE) return false;
+    if (!sup_allows_arm()) return false;
     ensure_proto_init();
     if (!power_rails_ready() || fault_current() != FAULT_NONE) return false;
     if (camera_busy() || camera_trigger_is_high()) return false;
     if (adc_engine_bench_capture_active() || detect_armed()) return false;
-    if (beam_level() == 0u || !(beam_duty() > 0.0f)) return false;
     if (strobe_live_shot_may_arm() != STROBE_OK) return false;
-    if (s_cfg.mic_mode == SHOT_MIC_BACKUP &&
-        s_cfg.mic_backup_pat == SHOT_MIC_PAT_CUSTOM && !shot_custom_valid()) {
-        return false;
-    }
+    if (!arm_required_profiles_valid()) return false;
 
     const hpf_mode_t prev_hpf = detect_hpf_mode();
+
+    // 1.74 (Scope C): Genuine beam-off acoustic-only LIVE arm.
+    // Imaging strobe IS armed & calibrated; detection beam MUST stay OFF throughout
+    // (no transient beam_enable(true), no optical HPF settle, bounded mic warmup).
+    if (s_cfg.mic_mode == SHOT_MIC_ONLY) {
+        return arm_mic_only_enter(true, prev_hpf);
+    }
+
+    if (beam_level() == 0u || !(beam_duty() > 0.0f)) return false;
 
     // Inform strobe_live_service() before enabling beam/ARMED ADC so live
     // hold supervision switches atomically to strobe_live_may_hold_shot().
@@ -1043,6 +1414,12 @@ bool shot_arm_live(void) {
     s_test               = false;
     s_shot_live          = true;
     s_armed_hpf          = (s_cfg.armed_hpf_mode == HPF_HOLD) ? HPF_HOLD : HPF_TRACK;
+    s_armed_trig_mode    = s_cfg.mic_mode;
+    s_armed_ring_gen     = 0u;
+    s_arm_beam_on        = beam_enabled();
+    s_beam_seen_on_armed = s_arm_beam_on;
+    s_arm_beam_cfg_pm    = shot_beam_cfg_duty_permille();
+    s_arm_beam_applied_pm = shot_beam_applied_duty_permille();
     s_live_burst_started = false;
     s_live_burst_need_5vin_refresh = false;
     s_phase_start_us     = now_us;
@@ -1068,7 +1445,7 @@ bool shot_probe_start(uint32_t width_us, shot_probe_err_t *err_out, uint32_t *wa
         if (err_out) *err_out = SHOT_PROBE_ERR_WIDTH;
         return false;
     }
-    if (s_state != SHOT_IDLE) {
+    if (!config_available()) {
         if (err_out) *err_out = SHOT_PROBE_ERR_STATE;
         return false;
     }
@@ -1120,16 +1497,27 @@ bool shot_probe_start(uint32_t width_us, shot_probe_err_t *err_out, uint32_t *wa
 
     ensure_proto_init();
     memset(&s_cur, 0, sizeof s_cur);
-    s_cur.t_ms               = now_ms();
-    s_cur.probe              = true;
-    s_cur.hand               = s_cfg.hand;
-    s_cur.pattern_mode       = STROBE_PAT_CUSTOM;
-    s_cur.lut_bin            = STROBE_LUT_NO_BIN;
-    s_cur.lut_flags          = STROBE_LUT_F_OK;
-    s_cur.profile            = prof;
-    s_cur.req.strobe         = true;
-    s_cur.cam_req.timeout_us = s_cfg.cam_timeout_us;
-    s_cur.cam_req.hold_us    = s_proto.probe_hold_us;
+    init_cur_provenance_defaults();
+    s_cur.t_ms                 = now_ms();
+    s_cur.probe                = true;
+    s_cur.hand                 = s_cfg.hand;
+    s_cur.pattern_mode         = STROBE_PAT_CUSTOM;
+    s_cur.lut_bin              = STROBE_LUT_NO_BIN;
+    s_cur.lut_flags            = STROBE_LUT_F_OK;
+    s_cur.profile              = prof;
+    s_cur.req.strobe           = true;
+    s_cur.cam_req.timeout_us   = s_cfg.cam_timeout_us;
+    s_cur.cam_req.hold_us      = s_proto.probe_hold_us;
+    s_cur.trigger_source       = (uint8_t)SHOT_TRIG_SRC_PROBE;
+    s_cur.profile_requested    = (uint8_t)SHOT_PROF_REQ_PROBE;
+    s_cur.profile_executed     = (uint8_t)SHOT_PROF_EXEC_PROBE;
+    s_cur.fallback_reason      = (uint8_t)SHOT_FB_NONE;
+    s_cur.first_delay_time_ref = (uint8_t)SHOT_DELAY_REF_TEST_OR_PROBE;
+    s_cur.speed_quality_code   = (uint8_t)SHOT_SPEED_Q_NA_NON_OPTICAL;
+    s_cur.refined.sat_history  = (uint8_t)DETECT_SAT_HIST_NOT_APPLICABLE;
+    s_cur.arm_beam_cfg_pm      = shot_beam_cfg_duty_permille();
+    s_cur.arm_beam_applied_pm  = shot_beam_applied_duty_permille();
+    s_cur.trig_beam_applied_pm = s_cur.arm_beam_applied_pm;
 
     adc_engine_set_shot_owned(true);
     strobe_live_set_shot_armed(true);
@@ -1198,8 +1586,6 @@ uint32_t shot_adc_blocked_discarded(void) {
 static bool build_mic_backup_profile(shot_mic_backup_pat_t pat, strobe_profile_t *out) {
     if (!out) return false;
     ensure_proto_init();
-    static strobe_pattern_cfg_t    bcfg;
-    static strobe_pattern_result_t bres;
     bool ok = false;
     switch (pat) {
     case SHOT_MIC_PAT_DRIVER:
@@ -1207,20 +1593,20 @@ static bool build_mic_backup_profile(shot_mic_backup_pat_t pat, strobe_profile_t
         break;
     case SHOT_MIC_PAT_IRON:
     case SHOT_MIC_PAT_MIXED:
-        shot_fill_pattern_cfg(&bcfg, STROBE_PAT_MIXED);
-        ok = (strobe_build_pattern(&bcfg, s_proto.mic_iron_v, &bres) == STROBE_PLAN_OK);
-        if (ok) *out = bres.profile;
+        shot_fill_pattern_cfg(&s_pat_cfg, STROBE_PAT_MIXED);
+        ok = (strobe_build_pattern(&s_pat_cfg, s_proto.mic_iron_v, &s_pat_res) == STROBE_PLAN_OK);
+        if (ok) *out = s_pat_res.profile;
         break;
     case SHOT_MIC_PAT_WEDGE:
-        shot_fill_pattern_cfg(&bcfg, STROBE_PAT_MIXED);
-        ok = (strobe_build_pattern(&bcfg, s_proto.mic_wedge_v, &bres) == STROBE_PLAN_OK);
-        if (ok) *out = bres.profile;
+        shot_fill_pattern_cfg(&s_pat_cfg, STROBE_PAT_MIXED);
+        ok = (strobe_build_pattern(&s_pat_cfg, s_proto.mic_wedge_v, &s_pat_res) == STROBE_PLAN_OK);
+        if (ok) *out = s_pat_res.profile;
         break;
     case SHOT_MIC_PAT_SHORT:
-        shot_fill_pattern_cfg(&bcfg, STROBE_PAT_SHORT);
-        bcfg.count = s_proto.mic_short_count;
-        ok = (strobe_build_pattern(&bcfg, s_proto.mic_short_v, &bres) == STROBE_PLAN_OK);
-        if (ok) *out = bres.profile;
+        shot_fill_pattern_cfg(&s_pat_cfg, STROBE_PAT_SHORT);
+        s_pat_cfg.count = s_proto.mic_short_count;
+        ok = (strobe_build_pattern(&s_pat_cfg, s_proto.mic_short_v, &s_pat_res) == STROBE_PLAN_OK);
+        if (ok) *out = s_pat_res.profile;
         break;
     case SHOT_MIC_PAT_PUTTER:
         ok = (strobe_build_upstream(STROBE_UPSTREAM_PUTTER, s_proto.putter_w, out) == STROBE_BURST_OK);
@@ -1264,19 +1650,28 @@ static void engine_fault(void) {
 }
 
 bool shot_test_start(const shot_test_req_t *req, shot_result_t *out) {
+    // A refused bench handshake must not replace the supervised shot report.
+    if (shot_sup_active_id() && !out) return false;
     // V131-F1: Never allocate a 584 B shot_result_t on Core 0's stack.
     // When busy or invalid, write the refusal record directly to s_last without
     // disturbing an in-flight s_cur.
-    if (!req || s_state != SHOT_IDLE || camera_busy()) {
-        memset(&s_last, 0, sizeof s_last);
-        s_last.test      = true;
-        s_last.end       = SHOT_END_REFUSED;
-        s_last.lut_bin   = STROBE_LUT_NO_BIN;
-        if (req) s_last.req = *req;
-        s_last.cam_start = CAM_START_BUSY;
-        s_last.seq       = ++s_seq;
-        s_last.t_ms      = now_ms();
-        s_last.ended_in  = s_state;
+    if (!req || !config_available() || camera_busy()) {
+        shot_result_t *r = shot_sup_active_id() ? out : &s_last;
+        memset(r, 0, sizeof *r);
+        init_provenance_defaults(r);
+        r->test      = true;
+        r->end       = SHOT_END_REFUSED;
+        r->lut_bin   = STROBE_LUT_NO_BIN;
+        if (req) r->req = *req;
+        r->cam_start = CAM_START_BUSY;
+        r->t_ms      = now_ms();
+        r->ended_in  = s_state;
+        r->profile_requested = SHOT_PROF_REQ_TEST;
+        r->trigger_source = SHOT_TRIG_SRC_TEST;
+        r->speed_quality_code = SHOT_SPEED_Q_NA_NON_OPTICAL;
+        r->refined.sat_history = DETECT_SAT_HIST_NOT_APPLICABLE;
+        if (r != &s_last) return false;
+        s_last.seq = ++s_seq;
         s_have_last      = true;
         if (out) *out = s_last;
         return false;
@@ -1284,10 +1679,20 @@ bool shot_test_start(const shot_test_req_t *req, shot_result_t *out) {
 
     // s_state == SHOT_IDLE: s_cur is idle and safe to populate in place.
     memset(&s_cur, 0, sizeof s_cur);
-    s_cur.test    = true;
-    s_cur.end     = SHOT_END_REFUSED;
-    s_cur.lut_bin = STROBE_LUT_NO_BIN;
-    s_cur.req     = *req;
+    init_cur_provenance_defaults();
+    s_cur.test                 = true;
+    s_cur.end                  = SHOT_END_REFUSED;
+    s_cur.lut_bin              = STROBE_LUT_NO_BIN;
+    s_cur.req                  = *req;
+    s_cur.trigger_source       = (uint8_t)SHOT_TRIG_SRC_TEST;
+    s_cur.profile_requested    = (uint8_t)SHOT_PROF_REQ_TEST;
+    s_cur.profile_executed     = req->strobe ? (uint8_t)SHOT_PROF_EXEC_TEST : (uint8_t)SHOT_PROF_EXEC_NONE;
+    s_cur.first_delay_time_ref = (uint8_t)SHOT_DELAY_REF_TEST_OR_PROBE;
+    s_cur.speed_quality_code   = (uint8_t)SHOT_SPEED_Q_NA_NON_OPTICAL;
+    s_cur.refined.sat_history  = (uint8_t)DETECT_SAT_HIST_NOT_APPLICABLE;
+    s_cur.arm_beam_cfg_pm      = shot_beam_cfg_duty_permille();
+    s_cur.arm_beam_applied_pm  = shot_beam_applied_duty_permille();
+    s_cur.trig_beam_applied_pm = s_cur.arm_beam_applied_pm;
 
     // The handshake's hold covers the whole burst: it starts 4-5 us after FIRE
     // and ends before its IRQ0, which strobe_burst_duration_us() already counts.
@@ -1334,6 +1739,7 @@ bool shot_test_start(const shot_test_req_t *req, shot_result_t *out) {
 
 refused:
     // Logged like any other shot, so `cam` shows the last refusal too.
+    s_cur.profile_executed = SHOT_PROF_EXEC_NONE;
     s_cur.seq      = ++s_seq;
     s_cur.t_ms     = now_ms();
     s_cur.ended_in = s_state;
@@ -1630,6 +2036,36 @@ static bool shot_live_pre_enable_ok(void *ctx) {
     return strobe_gated_budget_ok_at_launch(cam_timeout_us);
 }
 
+static void apply_built_pattern_provenance(bool is_clip_plan, float clip_v_plan) {
+    s_cur.profile       = s_pat_res.profile;
+    s_cur.lut_bin       = (!s_pat_res.used_fallback && s_pat_res.lut_bin <= STROBE_LUT_BIN_MAX)
+                        ? (uint8_t)s_pat_res.lut_bin : (uint8_t)STROBE_LUT_NO_BIN;
+    s_cur.lut_flags     = s_pat_res.lut_flags;
+    s_cur.used_fallback = s_pat_res.used_fallback;
+    if (is_clip_plan) {
+        s_cur.clip_plan_used = !s_pat_res.used_fallback && s_pat_cfg.mode != STROBE_PAT_CUSTOM &&
+                               s_pat_cfg.mode != STROBE_PAT_UPSTREAM;
+        if (s_cur.clip_plan_used) s_cur.clip_plan_speed_mps = clip_v_plan;
+    }
+    if (s_pat_res.used_fallback) {
+        const bool is_putt_fb = (s_pat_res.profile.count == 6u && s_pat_res.profile.span_us >= 140000u);
+        s_cur.profile_executed = is_putt_fb ? (uint8_t)SHOT_PROF_EXEC_UPSTREAM_PUTTER
+                                            : (uint8_t)SHOT_PROF_EXEC_UPSTREAM_DRIVER;
+        s_cur.fallback_reason  = (s_pat_res.lut_flags & STROBE_LUT_F_MISSING)
+                               ? (uint8_t)SHOT_FB_LUT_MISSING_BIN
+                               : (uint8_t)SHOT_FB_LUT_FLAGGED_BIN;
+    } else {
+        s_cur.profile_executed = (s_pat_cfg.mode == STROBE_PAT_LUT)    ? (uint8_t)SHOT_PROF_EXEC_LUT
+                               : (s_pat_cfg.mode == STROBE_PAT_SHORT)  ? (uint8_t)SHOT_PROF_EXEC_SHORT
+                               : (s_pat_cfg.mode == STROBE_PAT_MIXED)  ? (uint8_t)SHOT_PROF_EXEC_MIXED
+                               : (s_pat_cfg.mode == STROBE_PAT_CUSTOM) ? (uint8_t)SHOT_PROF_EXEC_CUSTOM
+                               : (s_pat_cfg.upstream_kind == STROBE_UPSTREAM_PUTTER
+                                  ? (uint8_t)SHOT_PROF_EXEC_UPSTREAM_PUTTER
+                                  : (uint8_t)SHOT_PROF_EXEC_UPSTREAM_DRIVER);
+        s_cur.fallback_reason  = (uint8_t)SHOT_FB_NONE;
+    }
+}
+
 static void step_analysing(void) {
     if (!power_rails_ready() || fault_current() != FAULT_NONE ||
         (s_shot_live ? !strobe_live_armed() : strobe_live_armed())) {
@@ -1667,9 +2103,9 @@ static void step_analysing(void) {
     if (!s_plan_ready) {
         detect_shot_snap_t snap;
         memset(&snap, 0, sizeof snap);
-        snap.ch5             = s_snap_ch5;
+        snap.ch5             = s_cur.mic_only_triggered ? NULL : s_snap_ch5;
         snap.ch7             = s_snap_ch7;
-        snap.len             = s_snap_ok ? s_cur.snap_meta.valid_samples : 0u;
+        snap.len             = (!s_cur.mic_only_triggered && s_snap_ok) ? s_cur.snap_meta.valid_samples : 0u;
         snap.mic_len         = s_snap_ok ? s_cur.snap_meta.valid_samples : 0u;
         snap.rate_hz         = s_cur.snap_meta.rate_hz;
         snap.decim           = s_cur.snap_meta.decim;
@@ -1680,28 +2116,45 @@ static void step_analysing(void) {
         snap.t_newest_min_us = s_cur.snap_meta.t_newest_min_us;
         snap.t_newest_max_us = s_cur.snap_meta.t_newest_max_us;
 
-        if (s_cur.mic_backup_triggered) {
-            // 1.72-B: Acoustic backup fired after grace_us expired with no optical
-            // trigger. Refine ch7 snapshot for full-window peak/rms (keeping the
-            // exact streaming onset lead) and build the configured club fallback.
+        if (s_cur.mic_only_triggered || s_cur.mic_backup_triggered) {
+            // 1.72-B / 1.74: Acoustic trigger (either genuine beam-off MIC_ONLY or
+            // optical-priority MIC_BACKUP after grace_us expired). Refine immutable
+            // pre-BURST ch7 snapshot (A9) and build the configured acoustic schedule.
+            const bool is_only = s_cur.mic_only_triggered;
             refine_shot_mic(&snap, 0);
-            s_cur.refined.quality     = (uint16_t)DQ_MIC_BACKUP;
+            s_cur.refined.quality     = is_only ? (uint16_t)DQ_MIC_ONLY : (uint16_t)DQ_MIC_BACKUP;
+            s_cur.refined.sat_history = (uint8_t)DETECT_SAT_HIST_NOT_APPLICABLE;
             s_cur.refined.speed_valid = false;
             s_cur.refined.speed_mps   = 0.0f;
             s_cur.hand                = s_cfg.hand;
-            s_cur.pattern_mode        = s_cfg.pattern_mode;
+            s_cur.pattern_mode        = (s_cur.mic_backup_pat == SHOT_MIC_PAT_CUSTOM)
+                                      ? STROBE_PAT_CUSTOM : s_cfg.pattern_mode;
             s_cur.clip_mode           = s_cfg.clip_mode;
             s_cur.clip_max_pct        = s_cfg.clip_max_pct;
             s_cur.clip_derate_pct     = s_cfg.clip_derate_pct;
             s_cur.lut_bin             = STROBE_LUT_NO_BIN;
             s_cur.lut_flags           = STROBE_LUT_F_OK;
-            s_cur.used_fallback       = true;
+            s_cur.used_fallback       = !is_only;
+            s_cur.profile_requested   = mic_pat_to_prof_req(s_cur.mic_backup_pat);
+            s_cur.first_delay_time_ref = (uint8_t)SHOT_DELAY_REF_MIC_ONSET;
             if (!build_mic_backup_profile(s_cur.mic_backup_pat, &s_cur.profile)) {
+                s_cur.profile_executed = (uint8_t)SHOT_PROF_EXEC_NONE;
+                if (s_cur.mic_backup_pat == SHOT_MIC_PAT_CUSTOM) {
+                    s_cur.lut_flags       = STROBE_LUT_F_CUSTOM_INVALID;
+                    s_cur.fallback_reason = (uint8_t)SHOT_FB_CUSTOM_REFUSED;
+                }
                 if (s_shot_live) strobe_live_burst_abort();
                 end_shot(SHOT_END_REFUSED);
                 return;
             }
+            s_cur.profile_executed   = mic_pat_to_prof_exec(s_cur.mic_backup_pat);
+            s_cur.fallback_reason    = is_only ? (uint8_t)SHOT_FB_NONE
+                                               : (uint8_t)SHOT_FB_MIC_BACKUP_GRACE;
+            // The streaming onset pre-dates the service pass which accepted
+            // it. Report onset-to-camera, not acceptance-to-camera, latency.
             s_plan_t_fall_ref_us     = s_cur.det_ev.t_last_fall_est_us;
+            if (s_cur.trigger_latency_us != UINT32_MAX)
+                s_plan_t_fall_ref_us -= s_cur.trigger_latency_us;
             s_plan_has_deadline      = false;
             s_plan_target_fire_us    = 0u;
             s_cur.req.strobe         = true;
@@ -1709,9 +2162,19 @@ static void step_analysing(void) {
             s_cur.cam_req.hold_us    = strobe_profile_duration_us(&s_cur.profile) + CAM_HOLD_MARGIN_US;
             s_plan_ready             = true;
         } else {
+        // 1.74 (Rev 06): Verify event saturation history belongs to the active
+        // armed ring generation (zero cross-generation leakage on disarm/rearm).
+        if (s_armed_ring_gen != 0u && s_cur.det_ev.sat_ring_gen != s_armed_ring_gen) {
+            s_cur.det_ev.sat_history     = (uint8_t)DETECT_SAT_HIST_UNKNOWN;
+            s_cur.det_ev.adc_sat_samples = DETECT_SAT_COUNT_UNKNOWN;
+        }
         // V130-F6 + V131-F3: Bind refinement to the feasible fall interval against
         // the conservative [t_newest_min_us, t_newest_max_us] ch5 sample time range.
         (void)detect_shot_refine_event(&snap, &s_cur.det_ev, detect_path_mm(), &s_cur.refined);
+        if (s_cur.det_ev.sat_ring_gen != 0u && s_cur.det_ev.sat_ring_gen == s_armed_ring_gen &&
+            s_cur.det_ev.sat_history != (uint8_t)DETECT_SAT_HIST_UNKNOWN) {
+            s_cur.evidence_flags |= SHOT_EV_RING_GEN_BOUND_SAT;
+        }
 
         // Diagnostic-only mic onset scoring on immutable s_snap_ch7[] (O(N), O(1)
         // stack; never vetoes optical triggers; skipped completely when mic_diag==off).
@@ -1736,29 +2199,47 @@ static void step_analysing(void) {
             refine_shot_mic(&snap, ref_age_us);
         }
 
-        s_cur.hand            = s_cfg.hand;
-        s_cur.pattern_mode    = s_cfg.pattern_mode;
-        s_cur.clip_mode       = s_cfg.clip_mode;
-        s_cur.clip_max_pct    = s_cfg.clip_max_pct;
-        s_cur.clip_derate_pct = s_cfg.clip_derate_pct;
-        s_cur.lut_bin         = STROBE_LUT_NO_BIN;
-        s_cur.lut_flags       = STROBE_LUT_F_OK;
+        s_cur.hand                 = s_cfg.hand;
+        s_cur.pattern_mode         = s_cfg.pattern_mode;
+        s_cur.profile_requested    = opt_mode_to_prof_req(s_cfg.pattern_mode);
+        s_cur.first_delay_time_ref = (uint8_t)SHOT_DELAY_REF_OPTICAL_FALL;
+        s_cur.clip_mode            = s_cfg.clip_mode;
+        s_cur.clip_max_pct         = s_cfg.clip_max_pct;
+        s_cur.clip_derate_pct      = s_cfg.clip_derate_pct;
+        s_cur.lut_bin              = STROBE_LUT_NO_BIN;
+        s_cur.lut_flags            = STROBE_LUT_F_OK;
 
-        static strobe_pattern_cfg_t    pcfg;
-        static strobe_pattern_result_t pres;
         uint32_t first_slot_offset_us = 0u;
         bool plan_ok = false;
-        const bool is_saturated = (s_cur.refined.quality & DQ_SATURATED) != 0u;
+        const bool is_saturated = ((s_cur.refined.quality & DQ_SATURATED) != 0u) ||
+                                  (s_cur.refined.sat_history == (uint8_t)DETECT_SAT_HIST_OBSERVED_CLIPPED);
+        const bool sat_unknown  = (s_cur.refined.sat_history == (uint8_t)DETECT_SAT_HIST_UNKNOWN);
+        if (sat_unknown) {
+            s_cur.interval_rejected = true;
+        }
 
-        // Saturated-shot planning policy:
-        //   - Always mark interval_rejected = true so Protocol 5 LINK_SHOT_F_UNCERTAIN
-        //     remains 1 (a clipped 4:1 flank estimate is never a certified interval).
-        //   - Default SHOT_CLIP_FALLBACK uses the fixed D4/D8 driver fallback.
-        //   - SHOT_CLIP_HYBRID uses a derated 4:1 plan only when speed_valid &&
-        //     clip_frac <= clip_max_pct; SHOT_CLIP_ESTIMATE whenever speed_valid.
-        //   - First-pulse speed-based delay stays conservative (delay_us = 0) on
-        //     all saturated shots regardless of clip_mode.
+        // 1.74 (Rev 07): Defense-in-depth strict optical CUSTOM validation at final use.
+        // If optical CUSTOM is selected but its profile is empty/invalid, REFUSE
+        // unconditionally (ZERO silent substitution to D4 driver!). When CUSTOM IS
+        // valid, apply the normal saturation & interval-consistency safety policy
+        // below (deliberate safety fallback records distinct req/exec/fallback_reason).
+        if (s_cfg.pattern_mode == STROBE_PAT_CUSTOM && !shot_custom_valid()) {
+            s_cur.lut_flags        = STROBE_LUT_F_CUSTOM_INVALID;
+            s_cur.profile_executed = (uint8_t)SHOT_PROF_EXEC_NONE;
+            s_cur.fallback_reason  = (uint8_t)SHOT_FB_CUSTOM_REFUSED;
+            if (s_shot_live) strobe_live_burst_abort();
+            end_shot(SHOT_END_REFUSED);
+            return;
+        }
         if (is_saturated) {
+            // Saturated-shot planning policy:
+            //   - Always mark interval_rejected = true so Protocol 5 LINK_SHOT_F_UNCERTAIN
+            //     remains 1 (a clipped 4:1 flank estimate is never a certified interval).
+            //   - Default SHOT_CLIP_FALLBACK uses the fixed D4/D8 driver fallback.
+            //   - SHOT_CLIP_HYBRID uses a derated 4:1 plan only when speed_valid &&
+            //     clip_frac <= clip_max_pct; SHOT_CLIP_ESTIMATE whenever speed_valid.
+            //   - First-pulse speed-based delay stays conservative (delay_us = 0) on
+            //     all saturated shots regardless of clip_mode.
             s_cur.interval_rejected = true;
             bool allow_clip_plan = false;
             if (s_cur.refined.speed_valid && s_cfg.clip_mode == SHOT_CLIP_ESTIMATE) {
@@ -1772,53 +2253,56 @@ static void step_analysing(void) {
                 const float v_plan = (float)((double)s_cur.refined.speed_mps *
                                      (double)(100u - (uint32_t)s_cfg.clip_derate_pct) / 100.0);
                 if (isfinite(v_plan) && v_plan > 0.0f) {
-                    shot_fill_pattern_cfg(&pcfg, s_cfg.pattern_mode);
-                    if (strobe_build_pattern(&pcfg, v_plan, &pres) == STROBE_PLAN_OK) {
-                        s_cur.profile        = pres.profile;
-                        s_cur.lut_bin        = (!pres.used_fallback && pres.lut_bin <= STROBE_LUT_BIN_MAX)
-                                             ? (uint8_t)pres.lut_bin : (uint8_t)STROBE_LUT_NO_BIN;
-                        s_cur.lut_flags      = pres.lut_flags;
-                        s_cur.used_fallback  = pres.used_fallback;
-                        // CUSTOM and UPSTREAM are explicit, speed-independent vectors.
-                        s_cur.clip_plan_used = !pres.used_fallback && pcfg.mode != STROBE_PAT_CUSTOM &&
-                                               pcfg.mode != STROBE_PAT_UPSTREAM;
-                        if (s_cur.clip_plan_used) s_cur.clip_plan_speed_mps = v_plan;
-                        plan_ok              = true;
+                    shot_fill_pattern_cfg(&s_pat_cfg, s_cfg.pattern_mode);
+                    if (strobe_build_pattern(&s_pat_cfg, v_plan, &s_pat_res) == STROBE_PLAN_OK) {
+                        apply_built_pattern_provenance(true, v_plan);
+                        plan_ok = true;
                     } else {
-                        s_cur.lut_flags = pres.lut_flags;
+                        s_cur.lut_flags = s_pat_res.lut_flags;
                     }
                 }
             }
-        } else if (s_cur.refined.speed_valid) {
+        } else if (s_cur.refined.speed_valid && !sat_unknown) {
             // Single-stage planning (N1: ordering overlaps refine + pattern
-            // planning with ADC_MODE_BURST's measured 200 us baseline startup,
-            // while profile encoding runs at arm time; worst-case ARM CPU time
-            // of refine/plan/encode is unmeasured pending Board 5 bench checks).
-            shot_fill_pattern_cfg(&pcfg, s_cfg.pattern_mode);
-            if (strobe_build_pattern(&pcfg, s_cur.refined.speed_mps, &pres) == STROBE_PLAN_OK) {
+            // planning with ADC_MODE_BURST's measured 200 us baseline startup).
+            shot_fill_pattern_cfg(&s_pat_cfg, s_cfg.pattern_mode);
+            if (strobe_build_pattern(&s_pat_cfg, s_cur.refined.speed_mps, &s_pat_res) == STROBE_PLAN_OK) {
                 uint8_t interval_bad_flags = STROBE_LUT_F_OK;
-                if (!pres.used_fallback &&
-                    !plan_interval_consistent(&pcfg, &s_cur.refined, &pres, &interval_bad_flags)) {
+                if (!s_pat_res.used_fallback &&
+                    !plan_interval_consistent(&s_pat_cfg, &s_cur.refined, &s_pat_res, &interval_bad_flags)) {
                     s_cur.lut_flags         = (interval_bad_flags != STROBE_LUT_F_OK)
-                                            ? interval_bad_flags : pres.lut_flags;
+                                            ? interval_bad_flags : s_pat_res.lut_flags;
                     s_cur.interval_rejected = true;
                 } else {
-                    s_cur.profile        = pres.profile;
-                    s_cur.lut_bin        = (!pres.used_fallback && pres.lut_bin <= STROBE_LUT_BIN_MAX)
-                                         ? (uint8_t)pres.lut_bin : (uint8_t)STROBE_LUT_NO_BIN;
-                    s_cur.lut_flags      = pres.lut_flags;
-                    s_cur.used_fallback  = pres.used_fallback;
-                    first_slot_offset_us = pres.first_slot_offset_us;
-                    plan_ok              = true;
+                    first_slot_offset_us = s_pat_res.first_slot_offset_us;
+                    apply_built_pattern_provenance(false, 0.0f);
+                    plan_ok = true;
                 }
             } else {
-                s_cur.lut_flags = pres.lut_flags;
+                s_cur.lut_flags = s_pat_res.lut_flags;
+            }
+        } else if (!sat_unknown && s_cfg.pattern_mode == STROBE_PAT_UPSTREAM) {
+            // Deliberate speed-independent upstream selection (driver or putter).
+            shot_fill_pattern_cfg(&s_pat_cfg, STROBE_PAT_UPSTREAM);
+            if (strobe_build_pattern(&s_pat_cfg, 30.0f, &s_pat_res) == STROBE_PLAN_OK) {
+                s_cur.profile          = s_pat_res.profile;
+                s_cur.used_fallback    = false;
+                s_cur.profile_executed = (s_pat_cfg.upstream_kind == STROBE_UPSTREAM_PUTTER)
+                                       ? (uint8_t)SHOT_PROF_EXEC_UPSTREAM_PUTTER
+                                       : (uint8_t)SHOT_PROF_EXEC_UPSTREAM_DRIVER;
+                s_cur.fallback_reason  = (uint8_t)SHOT_FB_DELIBERATE_UPSTREAM;
+                plan_ok                = true;
             }
         }
 
         if (!plan_ok) {
             bool low_putt = false;
-            if (!is_saturated && s_cfg.pattern_mode == STROBE_PAT_LUT) {
+            bool window_clip_putt = false;
+            // 1.74 (Rev 06): Slow-putter fallback requires KNOWN_CLEAN saturation
+            // history; OBSERVED_CLIPPED and UNKNOWN both take conservative driver fallback!
+            if (!is_saturated && !sat_unknown &&
+                s_cur.refined.sat_history == (uint8_t)DETECT_SAT_HIST_KNOWN_CLEAN &&
+                s_cfg.pattern_mode == STROBE_PAT_LUT) {
                 if (s_cur.refined.speed_valid) {
                     low_putt = (s_cur.refined.speed_mps >= s_proto.putter_vmin &&
                                 s_cur.refined.speed_mps < s_proto.putter_vmax);
@@ -1826,28 +2310,46 @@ static void step_analysing(void) {
                            (s_cur.refined.quality & (DQ_NO_ADC | DQ_RING_LAPPED)) == 0u &&
                            s_cur.det_ev.cmp_transit_us > 0u &&
                            detect_path_mm() > 0.0f) {
-                    // 1.73: Slow putt exceeded the 30.72 ms ARMED snapshot ring;
-                    // use Schmitt transit width (cmp_transit_us >= FWHM, up to
-                    // ~2.2x FWHM on bright Gaussian bumps) to route cleanly to
-                    // the 6-pulse putter schedule instead of driver smear.
+                    // 1.73/1.74: Genuinely unsaturated (KNOWN_CLEAN) slow putt exceeded
+                    // the 30.72 ms ARMED snapshot ring; route via Schmitt transit width
+                    // to the 6-pulse putter schedule.
                     const double v_cmp = ((double)detect_path_mm() * 1000.0) /
                                          (double)s_cur.det_ev.cmp_transit_us;
                     if (isfinite(v_cmp) &&
                         v_cmp >= (double)s_proto.putter_vmin * 0.4 &&
                         v_cmp < (double)s_proto.putter_vmax) {
                         low_putt = true;
+                        window_clip_putt = true;
                     }
                 }
             }
             const strobe_upstream_kind_t fb_kind = low_putt ? STROBE_UPSTREAM_PUTTER : STROBE_UPSTREAM_DRIVER;
             const uint32_t fb_w = low_putt ? s_proto.putter_w : s_proto.driver_w;
             if (strobe_build_upstream(fb_kind, fb_w, &s_cur.profile) != STROBE_BURST_OK) {
+                s_cur.profile_executed = (uint8_t)SHOT_PROF_EXEC_NONE;
                 if (s_shot_live) strobe_live_burst_abort();
                 end_shot(SHOT_END_REFUSED);
                 return;
             }
-            s_cur.used_fallback = true;
-            s_cur.lut_bin       = STROBE_LUT_NO_BIN;
+            s_cur.used_fallback    = true;
+            s_cur.lut_bin          = STROBE_LUT_NO_BIN;
+            s_cur.profile_executed = low_putt ? (uint8_t)SHOT_PROF_EXEC_UPSTREAM_PUTTER
+                                              : (uint8_t)SHOT_PROF_EXEC_UPSTREAM_DRIVER;
+            if (is_saturated) {
+                s_cur.fallback_reason = (uint8_t)SHOT_FB_SATURATED_CLIP;
+            } else if (sat_unknown) {
+                s_cur.fallback_reason = (uint8_t)SHOT_FB_SAT_HISTORY_UNKNOWN;
+            } else if (window_clip_putt) {
+                s_cur.fallback_reason = (uint8_t)SHOT_FB_WINDOW_CLIP_PUTTER;
+            } else if (s_cur.interval_rejected) {
+                s_cur.fallback_reason = (uint8_t)SHOT_FB_INTERVAL_UNCERTAIN;
+            } else if (!s_cur.refined.speed_valid) {
+                s_cur.fallback_reason = (uint8_t)SHOT_FB_SPEED_INVALID;
+            } else if (s_cur.lut_flags & STROBE_LUT_F_MISSING) {
+                s_cur.fallback_reason = (uint8_t)SHOT_FB_LUT_MISSING_BIN;
+            } else {
+                s_cur.fallback_reason = (uint8_t)SHOT_FB_LUT_FLAGGED_BIN;
+            }
         }
 
         s_plan_t_fall_ref_us = s_cur.det_ev.t_last_fall_est_us;
@@ -2186,18 +2688,24 @@ static void step_analysing(void) {
     enter(SHOT_CAM_WAIT, s_cur.cam_req.timeout_us + CAM_ENGINE_MARGIN_US);
 }
 
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
 static void step_triggered(void) {
-    // Quench beam immediately (< 1 us SIO), then take the immutable ARMED
-    // snapshot BEFORE changing the ADC mode (ARCHITECTURE.md A9).
-    beam_enable(false);
+    // Quench beam immediately (< 1 us SIO) for optical/backup modes; in genuine
+    // beam-off MIC_ONLY mode the detection beam is already OFF throughout.
+    if (!s_cur.mic_only_triggered) {
+        beam_enable(false);
+    }
     s_ch5_cursor.synced = false;
 
     // V130-F2 (Option B): ARMED is 4-ch @ 125 ksps/ch (ADC_RATE_MAX_HZ / 4).
-    // V130-F6: Size the snapshot from the full feasible fall-age upper bound at
-    // trigger time (includes fall_uncertainty_us and elapsed offset).
+    // Take immutable ARMED snapshot BEFORE changing the ADC mode (A9).
     const uint64_t t_now = time_us_64();
     size_t need;
-    if (s_cur.mic_backup_triggered) {
+    if (s_cur.mic_only_triggered) {
+        need = SHOT_MIC_ONLY_SNAP_GROUPS;
+    } else if (s_cur.mic_backup_triggered) {
         const uint64_t span_us = (uint64_t)s_cur.mic_grace_us + 2000u;
         need = (size_t)((span_us * (uint64_t)(ADC_RATE_MAX_HZ / 4u) + 999999ull) / 1000000ull);
         if (need < 256u) need = 256u;
@@ -2210,10 +2718,16 @@ static void step_triggered(void) {
             age_max_us, ADC_RATE_MAX_HZ / 4u);
     }
     const size_t copy_groups = need < DETECT_SHOT_COPY_MAX_GROUPS ? need : DETECT_SHOT_COPY_MAX_GROUPS;
-    s_snap_ok = adc_armed_snapshot(copy_groups, s_snap_ch5, s_snap_ch7,
+    s_snap_ok = adc_armed_snapshot(copy_groups,
+                                   s_cur.mic_only_triggered ? NULL : s_snap_ch5,
+                                   s_snap_ch7,
                                    DETECT_SHOT_SNAP_MAX_SAMPLES,
                                    &s_cur.snap_meta);
     if (copy_groups < need && s_snap_ok) s_cur.snap_meta.truncated = true;
+    if ((s_cur.mic_only_triggered || s_cur.mic_backup_triggered) &&
+        s_snap_ok && !s_cur.snap_meta.hw_err && !s_cur.snap_meta.lapped) {
+        s_cur.evidence_flags |= SHOT_EV_MIC_RING_PRESERVED;
+    }
     s_plan_ready = false;
     s_plan_dwell = DWELL_NONE;
     s_live_burst_need_5vin_refresh = false;
@@ -2315,7 +2829,7 @@ static void step_idle_mic_tap(void) {
     const bool skipped = (new_groups > (uint64_t)to_read);
     for (size_t i = 0u; i < to_read; i++) {
         const size_t k = (to_read - 1u) - i; // chronological oldest-first
-        s_settle_ch5[i] = v.base[(v.newest - k * (size_t)v.stride) & v.mask];
+        s_snap_ch5[i] = v.base[(v.newest - k * (size_t)v.stride) & v.mask];
     }
     if (!adc_ring_view_valid(&v, to_read - 1u)) {
         s_idle_mic_last_retired = retired;
@@ -2331,7 +2845,7 @@ static void step_idle_mic_tap(void) {
     const uint64_t span_us = ((uint64_t)(to_read - 1u) * 1000000ull) / (uint64_t)v.rate_hz;
     const uint64_t t_first = (v.taken_us >= span_us) ? (v.taken_us - span_us) : 0u;
     detect_mic_onset_t tap_ev;
-    if (detect_mic_tracker_feed_batch(&s_idle_tap_tracker, s_settle_ch5, to_read,
+    if (detect_mic_tracker_feed_batch(&s_idle_tap_tracker, s_snap_ch5, to_read,
                                       first_group, t_first, v.rate_hz, &tap_ev)) {
         const uint32_t t_now_ms = now_ms();
         if (!s_mic_tap_have_last ||
@@ -2344,8 +2858,309 @@ static void step_idle_mic_tap(void) {
     }
 }
 
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void finalize_shot_evidence(shot_result_t *s) {
+    if (!s) return;
+    if (s->mic.clipped) {
+        s->evidence_flags |= SHOT_EV_MIC_CLIPPED;
+    }
+    const bool live_emitted = (s->strobe.live && s->strobe.live_fired);
+    if (live_emitted) {
+        s->evidence_flags |= SHOT_EV_LIVE_FIRED;
+        const strobe_live_shot_t *ls = strobe_live_last();
+        if (s_shot_wave_gen != strobe_live_wave_gen() && ls && ls->valid) {
+            if (ls->covered)      s->evidence_flags |= SHOT_EV_READBACK_COVERED;
+            if (ls->load_matched) s->evidence_flags |= SHOT_EV_LOAD_MATCHED;
+            strobe_gated_copy_peak_ma(s->pulse_peak_ma);
+        }
+    }
+    uint16_t w_mask = 0u, u_mask = 0u;
+    uint8_t  nw = 0u, nu = 0u;
+    if (!s->test && live_emitted) {
+        const uint32_t np = (s->profile.count <= STROBE_PROFILE_MAX_PULSES)
+                          ? s->profile.count : STROBE_PROFILE_MAX_PULSES;
+        for (uint32_t i = 0u; i < np; i++) {
+            if (s->pulse_peak_ma[i] == STROBE_PEAK_MA_UNWATCHED) {
+                u_mask |= (uint16_t)(1u << i);
+                nu++;
+            } else if ((s->evidence_flags & SHOT_EV_READBACK_COVERED) &&
+                       s->profile.t_rise_us[i] < STROBE_LIVE_WATCH_MAX_US) {
+                w_mask |= (uint16_t)(1u << i);
+                nw++;
+            }
+        }
+    }
+    s->watched_pulse_mask   = w_mask;
+    s->unwatched_pulse_mask = u_mask;
+    s->n_pulses_watched     = nw;
+    s->n_pulses_unwatched   = nu;
+
+    if (s->test || s->probe || s->mic_only_triggered || s->mic_backup_triggered) {
+        s->speed_quality_code = (uint8_t)SHOT_SPEED_Q_NA_NON_OPTICAL;
+    } else if (s->refined.speed_valid) {
+        if ((s->refined.quality & DQ_SATURATED) != 0u ||
+            s->refined.sat_history == (uint8_t)DETECT_SAT_HIST_OBSERVED_CLIPPED) {
+            s->speed_quality_code = (uint8_t)SHOT_SPEED_Q_CLIPPED_ESTIMATE;
+        } else if (s->interval_rejected) {
+            s->speed_quality_code = (uint8_t)SHOT_SPEED_Q_UNCERTAIN_INTERVAL;
+        } else {
+            s->speed_quality_code = (uint8_t)SHOT_SPEED_Q_CERTIFIED_OPTICAL;
+            s->evidence_flags |= SHOT_EV_SPEED_CERTIFIED;
+        }
+    } else {
+        s->speed_quality_code = (uint8_t)SHOT_SPEED_Q_UNAVAILABLE;
+    }
+
+    if (!s->pulses_fired && !live_emitted && s->end != SHOT_END_FIRED) {
+        s->profile_executed = (uint8_t)SHOT_PROF_EXEC_NONE;
+    }
+    if (s->end == SHOT_END_REFUSED) {
+        s->profile_executed = (uint8_t)SHOT_PROF_EXEC_NONE;
+    }
+    if (s_sup.state == (uint8_t)SHOT_SUP_AUTHORIZED && !s->test && !s->probe) {
+        s->sup_session_id  = s_sup.sup_session_id;
+        s->attempt_gen     = s_sup.attempt_gen;
+        s->evidence_flags |= SHOT_EV_SUPERVISED;
+    }
+}
+
+static bool ms_reached(uint32_t now, uint32_t deadline) {
+    return (int32_t)(now - deadline) >= 0;
+}
+
+static uint32_t ms_remaining(uint32_t now, uint32_t deadline) {
+    const int32_t rem = (int32_t)(deadline - now);
+    return (rem > 0) ? (uint32_t)rem : 0u;
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void sup_terminate(shot_sup_term_t reason) {
+    if (s_state != SHOT_IDLE) {
+        if (shot_busy()) {
+            if (s_state != SHOT_LOGGING) {
+                stop_engines();
+                if (s_shot_live) strobe_live_burst_abort();
+                s_cur.end      = SHOT_END_ABORTED;
+                s_cur.ended_in = s_state;
+            }
+            if (!s_test) {
+                s_cur.seq      = ++s_seq;
+                if (!s_cur.t_ms) s_cur.t_ms = now_ms();
+                finalize_shot_evidence(&s_cur);
+                s_last      = s_cur;
+                s_have_last = true;
+                if (s_sup.state == (uint8_t)SHOT_SUP_AUTHORIZED && !s_cur.probe) {
+                    s_sup.bound_shot_seq = s_cur.seq;
+                    s_last_shot_end_ms = now_ms();
+                    s_have_last_shot_end = true;
+                }
+            }
+            release_shot_hw_idle_nb();
+            s_test = false;
+        } else {
+            disarm_armed_to_idle(SHOT_DISARM_SUPERVISED_END,
+                                 (s_state == SHOT_ARMED) ? s_adc_fsm.base_code : 0u);
+        }
+    }
+    if (beam_enabled()) beam_enable(false);
+    strobe_live_disarm(); // zero even a legacy, non-LIVE gate setpoint
+    gpio_put(PIN_SYSTEM_READY, 0);
+    // The trigger selection belonged to this session, not a later legacy arm.
+    s_cfg.mic_mode = (shot_mic_mode_t)s_sup.prior_mic_mode;
+    s_cfg.mic_diag = s_cfg.mic_mode != SHOT_MIC_OFF;
+    s_cfg.mic_backup_pat = (shot_mic_backup_pat_t)s_sup.prior_mic_pat;
+    s_sup.state          = (uint8_t)SHOT_SUP_TERMINAL;
+    s_sup.term_reason    = (uint8_t)reason;
+    s_sup.auth_nonce     = 0u;
+    s_sup.confirming_now = false;
+}
+
+static shot_sup_term_t sup_term_for_shot_end(shot_end_t e) {
+    switch (e) {
+        case SHOT_END_FIRED:
+        case SHOT_END_HANDSHAKE:   return SHOT_SUP_TERM_SHOT_COMPLETED;
+        case SHOT_END_REFUSED:     return SHOT_SUP_TERM_SHOT_REFUSED;
+        case SHOT_END_CAM_TIMEOUT: return SHOT_SUP_TERM_SHOT_CAM_TIMEOUT;
+        default:                   return SHOT_SUP_TERM_SHOT_ABORTED_OR_ENGINE;
+    }
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void shot_sup_step(void) {
+    if (s_sup.state == (uint8_t)SHOT_SUP_IDLE || s_sup.state == (uint8_t)SHOT_SUP_TERMINAL) {
+        return;
+    }
+    if (!safe_state_pi_uart_connected()) {
+        sup_terminate(SHOT_SUP_TERM_TRANSPORT_DISCONNECTED);
+        return;
+    }
+    if (!power_rails_ready() || fault_current() != FAULT_NONE) {
+        sup_terminate(fault_current() == FAULT_CAM_TIMEOUT
+                      ? SHOT_SUP_TERM_SHOT_CAM_TIMEOUT
+                      : SHOT_SUP_TERM_FAULT_LATCHED);
+        return;
+    }
+    const uint32_t now = now_ms();
+    if (ms_reached(now, s_sup.t_hard_exp_ms)) {
+        sup_terminate(SHOT_SUP_TERM_SESSION_TTL_EXPIRED);
+        return;
+    }
+    if (ms_reached(now, s_sup.t_lease_exp_ms)) {
+        sup_terminate(SHOT_SUP_TERM_OWNER_SILENT);
+        return;
+    }
+    if ((s_sup.state == (uint8_t)SHOT_SUP_CALIBRATING ||
+         s_sup.state == (uint8_t)SHOT_SUP_WAIT_CONFIRM) &&
+        ms_reached(now, s_sup.t_phase_exp_ms)) {
+        sup_terminate(SHOT_SUP_TERM_PHASE_EXPIRED);
+        return;
+    }
+    if (s_sup.state == (uint8_t)SHOT_SUP_WAIT_CONFIRM &&
+        s_sup.kind == (uint8_t)SHOT_SUP_KIND_LIVE_ONCE &&
+        !strobe_live_armed()) {
+        sup_terminate(SHOT_SUP_TERM_MANUAL_LIVE_LOST);
+        return;
+    }
+    if (s_sup.state == (uint8_t)SHOT_SUP_AUTHORIZED) {
+        if (s_sup.kind == (uint8_t)SHOT_SUP_KIND_LIVE_ONCE && !strobe_live_armed()) {
+            sup_terminate(SHOT_SUP_TERM_MANUAL_LIVE_LOST);
+            return;
+        }
+        if (s_state == SHOT_IDLE) {
+            if (s_sup.bound_shot_seq != 0u && s_have_last && s_last.seq == s_sup.bound_shot_seq) {
+                sup_terminate(sup_term_for_shot_end(s_last.end));
+            } else {
+                sup_terminate(SHOT_SUP_TERM_ARM_DISARMED_AUTO);
+            }
+            return;
+        }
+    }
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void step_mic_only(bool settling, uint64_t now_s) {
+    const bool strobe_ok = s_shot_live
+                         ? (strobe_live_armed() && strobe_live_shot_hold_ok())
+                         : (!strobe_live_armed() && strobe_dry_gate_ready());
+    if (beam_enabled()) s_beam_seen_on_armed = true;
+    if (!power_rails_ready() || fault_current() != FAULT_NONE || !strobe_ok ||
+        camera_busy() || camera_trigger_is_high() || beam_enabled() ||
+        adc_engine_mode() != ADC_MODE_ARMED || !adc_ring_running()) {
+        disarm_armed_to_idle(settling ? SHOT_DISARM_SETTLE_HOLD_LOST : SHOT_DISARM_ARMED_HOLD_LOST, 0u);
+        return;
+    }
+    if (settling) {
+        if (now_s >= s_settle_deadline_us) {
+            disarm_armed_to_idle(SHOT_DISARM_MIC_WARMUP_TIMEOUT, 0u);
+            return;
+        }
+    } else {
+        gpio_put(PIN_SYSTEM_READY, pi_lines_allowed() ? 1 : 0);
+    }
+    for (unsigned iter = 0u; iter < 4u; iter++) {
+        if (!s_ch5_cursor.synced) {
+            const uint32_t arm_gen = s_ch5_cursor.gen;
+            if (!adc_armed_cursor_sync(&s_ch5_cursor) || s_ch5_cursor.gen != arm_gen) {
+                disarm_armed_to_idle(SHOT_DISARM_ARMED_HW_ERR, 0u);
+                return;
+            }
+        }
+        adc_armed_ch5_batch_t batch;
+        const bool read_ok = adc_armed_read_ch5_ch7_since(
+            &s_ch5_cursor, NULL, s_snap_ch7, SHOT_LIVE_SETTLE_WIN_SAMPLES, &batch);
+        if (!read_ok) {
+            if (batch.hw_err) {
+                disarm_armed_to_idle(SHOT_DISARM_ARMED_HW_ERR, 0u);
+            } else if (batch.overrun) {
+                s_armed_mic_had_overrun = true;
+                detect_mic_tracker_note_overrun(&s_mic_tracker);
+            }
+            return;
+        }
+        if (batch.count == 0u) {
+            if (batch.more_pending) continue;
+            return;
+        }
+        const uint64_t t_ch7 = batch.t_first_min_us +
+            (batch.t_first_max_us - batch.t_first_min_us) / 2u + 2u;
+        if (settling) {
+            (void)detect_mic_tracker_feed_batch(&s_mic_tracker, s_snap_ch7, batch.count,
+                                                batch.first_group, t_ch7, batch.rate_hz, NULL);
+            if (s_mic_tracker.ready && (!s_shot_live || live_pacing_ready())) {
+                // The oldest warmup batch can qualify readiness with older
+                // DMA groups still queued. A pre-READY impact must not be
+                // accepted by the next ARMED pass.
+                if (!adc_armed_cursor_sync(&s_ch5_cursor) ||
+                    s_ch5_cursor.gen != s_armed_ring_gen) {
+                    disarm_armed_to_idle(SHOT_DISARM_ARMED_HW_ERR, 0u);
+                    return;
+                }
+                detect_mic_tracker_note_overrun(&s_mic_tracker); // retain quiet bias; require a new edge
+                const uint64_t wu_ms = (now_s >= s_phase_start_us)
+                                     ? ((now_s - s_phase_start_us) / 1000ull) : 0u;
+                s_last_warmup_ms   = (wu_ms <= UINT32_MAX) ? (uint32_t)wu_ms : UINT32_MAX;
+                s_last_recovery_ms = s_have_last_shot_end
+                                   ? (uint32_t)(now_ms() - s_last_shot_end_ms) : UINT32_MAX;
+                s_phase_start_us   = now_s;
+                gpio_put(PIN_SYSTEM_READY, pi_lines_allowed() ? 1 : 0);
+                enter(SHOT_ARMED, 0u);
+                return;
+            }
+        } else {
+            detect_mic_onset_t mon;
+            if (detect_mic_tracker_feed_batch(&s_mic_tracker, s_snap_ch7, batch.count,
+                                              batch.first_group, t_ch7, batch.rate_hz, &mon)) {
+                const uint64_t now_m = time_us_64();
+                memset(&s_cur, 0, sizeof s_cur);
+                init_cur_provenance_defaults();
+                s_mic_onset = mon;
+                record_streaming_onset(now_m);
+                clear_mic_latch();
+                s_cur.lut_bin                    = STROBE_LUT_NO_BIN;
+                s_cur.t_ms                       = now_ms();
+                s_cur.mic_only_triggered         = true;
+                s_cur.mic_backup_pat             = s_cfg.mic_backup_pat;
+                s_cur.trigger_mode_req           = (uint8_t)SHOT_MIC_ONLY;
+                s_cur.trigger_source             = (uint8_t)SHOT_TRIG_SRC_MIC_ONLY;
+                s_cur.mic_decision               = (uint8_t)SHOT_MIC_DEC_MIC_ONLY_TRIGGERED;
+                s_cur.arm_beam_cfg_pm            = s_arm_beam_cfg_pm;
+                s_cur.arm_beam_applied_pm        = 0u;
+                s_cur.trig_beam_applied_pm       = 0u;
+                s_cur.warmup_ms                  = s_last_warmup_ms;
+                s_cur.recovery_ms                = s_last_recovery_ms;
+                s_cur.trigger_latency_us         = (now_m >= mon.t_onset_us && (now_m - mon.t_onset_us) <= UINT32_MAX)
+                                                 ? (uint32_t)(now_m - mon.t_onset_us) : UINT32_MAX;
+                s_cur.evidence_flags            |= SHOT_EV_MIC_WARMUP_OK;
+                if (s_beam_seen_on_armed) s_cur.evidence_flags |= SHOT_EV_BEAM_EVER_ON_ARMED;
+                s_cur.det_ev.t_first_fall_min_us = now_m;
+                s_cur.det_ev.t_first_fall_max_us = now_m;
+                s_cur.det_ev.t_last_fall_min_us  = now_m;
+                s_cur.det_ev.t_last_fall_max_us  = now_m;
+                s_cur.det_ev.t_last_fall_est_us  = now_m;
+                s_cur.det_ev.t_ref_us            = now_m;
+                s_cur.det_ev.sat_history         = (uint8_t)DETECT_SAT_HIST_NOT_APPLICABLE;
+                s_cur.det_ev.adc_sat_samples     = DETECT_SAT_COUNT_UNKNOWN;
+                gpio_put(PIN_SYSTEM_READY, 0);
+                enter(SHOT_TRIGGERED, 0u);
+                step_triggered();
+                return;
+            }
+        }
+        if (!batch.more_pending) return;
+    }
+}
+
 void shot_step(void) {
     irq_pulse_service();
+    shot_sup_step();
     if (s_state != SHOT_ARMED || !pi_lines_allowed()) {
         gpio_put(PIN_SYSTEM_READY, 0);
     }
@@ -2357,6 +3172,15 @@ void shot_step(void) {
         break;
 
     case SHOT_SETTLING: {
+        gpio_put(PIN_SYSTEM_READY, 0);
+        const uint64_t now_s = time_us_64();
+
+        // 1.74 (Scope C): Genuine beam-off acoustic-only bounded mic warmup.
+        if (s_armed_trig_mode == SHOT_MIC_ONLY) {
+            step_mic_only(true, now_s);
+            break;
+        }
+
         // F7 + F8 (tightened in 1.69 for tau = 0.653 s HPF + post-strobe bounce):
         // Non-blocking monitored optical baseline settling in HPF_TRACK.
         // Detector stays disarmed and PIN_SYSTEM_READY stays 0 until BOTH the
@@ -2364,7 +3188,6 @@ void shot_step(void) {
         // 100 ms-spaced ch5 windows prove flat baseline stability (step drift <= 6
         // codes / 100 ms, 300 ms total span <= 12 codes, p2p <= 64 codes), or
         // cleanly disarms at 10.0 s max timeout with a self-explaining disarm record.
-        gpio_put(PIN_SYSTEM_READY, 0);
         const bool ok = s_shot_live &&
                         power_rails_ready() && fault_current() == FAULT_NONE &&
                         strobe_live_armed() && strobe_live_shot_hold_ok() &&
@@ -2373,7 +3196,6 @@ void shot_step(void) {
                         detect_hpf_mode() == HPF_TRACK &&
                         gpio_get_out_level(PIN_HPF_TOGGLE) == HPF_SEL_TRACK &&
                         adc_engine_mode() == ADC_MODE_ARMED && adc_ring_running();
-        const uint64_t now_s = time_us_64();
         if (!ok || now_s >= s_settle_deadline_us) {
             record_disarm(!ok ? SHOT_DISARM_SETTLE_HOLD_LOST : SHOT_DISARM_SETTLE_TIMEOUT, 0u);
             beam_enable(false);
@@ -2383,6 +3205,7 @@ void shot_step(void) {
             strobe_live_set_shot_armed(false);
             s_shot_live = false;
             s_armed_hpf = HPF_TRACK;
+            s_armed_ring_gen = 0u;
             s_idle_mic_have_gen = false;
             enter(SHOT_IDLE, 0u);
             break;
@@ -2391,7 +3214,7 @@ void shot_step(void) {
             s_settle_next_us = now_s + SHOT_LIVE_SETTLE_STEP_US;
             adc_armed_snap_meta_t smeta;
             const bool snap_ok = adc_armed_snapshot(SHOT_LIVE_SETTLE_WIN_SAMPLES,
-                                                    s_settle_ch5, NULL,
+                                                    s_snap_ch5, NULL,
                                                     SHOT_LIVE_SETTLE_WIN_SAMPLES,
                                                     &smeta);
             if (!snap_ok || smeta.valid_samples < SHOT_LIVE_SETTLE_WIN_SAMPLES ||
@@ -2403,7 +3226,7 @@ void shot_step(void) {
             uint32_t sum = 0u;
             uint16_t vmin = 4095u, vmax = 0u;
             for (size_t i = 0u; i < SHOT_LIVE_SETTLE_WIN_SAMPLES; i++) {
-                uint16_t v = s_settle_ch5[i] & 0x0FFFu;
+                uint16_t v = s_snap_ch5[i] & 0x0FFFu;
                 sum += v;
                 if (v < vmin) vmin = v;
                 if (v > vmax) vmax = v;
@@ -2475,7 +3298,14 @@ void shot_step(void) {
                         disarm_armed_to_idle(SHOT_DISARM_SETTLE_ADC_INIT, (uint16_t)mean_v);
                         break;
                     }
-                    s_phase_start_us = now_s;
+                    detect_adc_set_ring_gen(&s_adc_fsm, s_ch5_cursor.gen);
+                    s_armed_ring_gen   = s_ch5_cursor.gen;
+                    const uint64_t wu_ms = (now_s >= s_phase_start_us)
+                                         ? ((now_s - s_phase_start_us) / 1000ull) : 0u;
+                    s_last_warmup_ms   = (wu_ms <= UINT32_MAX) ? (uint32_t)wu_ms : UINT32_MAX;
+                    s_last_recovery_ms = s_have_last_shot_end
+                                       ? (uint32_t)(now_ms() - s_last_shot_end_ms) : UINT32_MAX;
+                    s_phase_start_us   = now_s;
                     init_armed_mic_tracker();
                     gpio_put(PIN_SYSTEM_READY, pi_lines_allowed() ? 1 : 0);
                     enter(SHOT_ARMED, 0u);
@@ -2486,6 +3316,15 @@ void shot_step(void) {
     }
 
     case SHOT_ARMED: {
+        // 1.74 (Scope C): Genuine beam-off acoustic-only SHOT_ARMED loop.
+        // Zero optical ch5 processing, zero beam-on tolerance, immediate trigger on
+        // first qualified sharp ch7 transient (no optical grace delay).
+        if (s_armed_trig_mode == SHOT_MIC_ONLY) {
+            step_mic_only(false, 0u);
+            if (s_state == SHOT_ANALYSING) step_analysing();
+            break;
+        }
+
         // V131-F5 + V132-F1 + V133-F1 + WP5 + Option B + Upgrade A: Beam off,
         // zero carrier duty/compare, HPF leaving configured s_armed_hpf,
         // manually asserted camera trigger, strobe dry/live hold condition loss,
@@ -2503,11 +3342,11 @@ void shot_step(void) {
             disarm_armed_to_idle(SHOT_DISARM_ARMED_HOLD_LOST, s_adc_fsm.base_code);
             break;
         }
+        s_beam_seen_on_armed = true;
         gpio_put(PIN_SYSTEM_READY, pi_lines_allowed() ? 1 : 0);
 
-        // Option B (1.67): Drain newly arrived ch5 samples incrementally in
-        // bounded 256-sample batches (reusing static s_settle_ch5[], max 4
-        // batches = 1024 samples per shot_step(), strictly non-blocking).
+        // Option B (1.67) + 1.74 BSS hygiene: Drain newly arrived ch5 samples in
+        // bounded 256-sample batches ping-ponging inside unused s_snap_ch5[0..511].
         for (unsigned iter = 0u; iter < 4u; iter++) {
             // The baseline and HPF hold belong to the generation bound at arm.
             // A lap within it may re-sync; never carry that baseline to a new one.
@@ -2520,11 +3359,13 @@ void shot_step(void) {
             }
             adc_armed_ch5_batch_t batch;
             // A failed/lapped read can write dst before rejecting it. Alternate
-            // between existing buffers so even that failure preserves the last
-            // good diagnostic window. s_snap_ch5 isn't a snapshot until TRIGGERED.
-            uint16_t *dst = (s_diag_armed_batch == s_settle_ch5) ? s_snap_ch5 : s_settle_ch5;
-            _Static_assert(DETECT_SHOT_SNAP_MAX_SAMPLES >= SHOT_LIVE_SETTLE_WIN_SAMPLES,
-                           "armed batch must fit in both buffers");
+            // between two 256-sample halves of s_snap_ch5 so even that failure
+            // preserves the last good diagnostic window. s_snap_ch5 isn't a
+            // snapshot until TRIGGERED.
+            _Static_assert(DETECT_SHOT_SNAP_MAX_SAMPLES >= 2u * SHOT_LIVE_SETTLE_WIN_SAMPLES,
+                           "armed ping-pong batches must fit in s_snap_ch5");
+            uint16_t *dst = (s_diag_armed_batch == &s_snap_ch5[0])
+                          ? &s_snap_ch5[SHOT_LIVE_SETTLE_WIN_SAMPLES] : &s_snap_ch5[0];
             const bool want_mic_backup = (s_cfg.mic_mode == SHOT_MIC_BACKUP);
             uint16_t *ch7_dst = want_mic_backup ? s_snap_ch7 : NULL;
             const bool read_ok = adc_armed_read_ch5_ch7_since(
@@ -2536,6 +3377,7 @@ void shot_step(void) {
                     detect_adc_note_overrun(&s_adc_fsm);
                     if (want_mic_backup) {
                         // Missing ch5 evidence cannot certify an optical miss.
+                        s_armed_mic_had_overrun = true;
                         clear_mic_latch();
                         detect_mic_tracker_note_overrun(&s_mic_tracker);
                     }
@@ -2576,14 +3418,48 @@ void shot_step(void) {
             if (step == DSHOT_ADC_EMITTED &&
                 (!s_mic_armed_latch || s_adc_fsm.emitted_start_group < s_mic_first_late_group)) {
                 // Optical pass began before expiry (possibly finished after).
+                const uint64_t now_opt = time_us_64();
+                const bool had_mic = s_mic_armed_latch;
                 memset(&s_cur, 0, sizeof s_cur);
-                if (s_mic_armed_latch && s_mic_onset.onset_group < s_adc_fsm.expected_group) {
+                init_cur_provenance_defaults();
+                if (had_mic && s_mic_onset.onset_group < s_adc_fsm.expected_group) {
                     record_streaming_onset(ev.t_last_fall_est_us);
                 }
                 clear_mic_latch();
-                s_cur.lut_bin = STROBE_LUT_NO_BIN;
-                s_cur.t_ms    = now_ms();
-                s_cur.det_ev  = ev;
+                s_cur.lut_bin              = STROBE_LUT_NO_BIN;
+                s_cur.t_ms                 = now_ms();
+                s_cur.det_ev               = ev;
+                s_cur.trigger_mode_req     = (uint8_t)s_armed_trig_mode;
+                s_cur.trigger_source       = (uint8_t)SHOT_TRIG_SRC_OPTICAL;
+                if (s_armed_trig_mode == SHOT_MIC_OFF) {
+                    s_cur.mic_decision = (uint8_t)SHOT_MIC_DEC_OFF;
+                } else if (s_armed_trig_mode == SHOT_MIC_LOG) {
+                    s_cur.mic_decision = (uint8_t)SHOT_MIC_DEC_DIAG_LOG_ONLY;
+                } else if (had_mic) {
+                    s_cur.mic_decision = (uint8_t)SHOT_MIC_DEC_OPTICAL_IN_GRACE;
+                } else if (s_armed_mic_had_overrun) {
+                    s_cur.mic_decision = (uint8_t)SHOT_MIC_DEC_OVERRUN_CANCELLED;
+                } else if (s_mic_tracker.conv_err) {
+                    s_cur.mic_decision = (uint8_t)SHOT_MIC_DEC_CONV_ERR_REJECTED;
+                } else if (s_mic_tracker.slow_rejected > 0u) {
+                    s_cur.mic_decision = (uint8_t)SHOT_MIC_DEC_SLOW_REJECTED;
+                } else if (!s_mic_tracker.ready) {
+                    s_cur.mic_decision = (uint8_t)SHOT_MIC_DEC_NOT_READY;
+                } else {
+                    s_cur.mic_decision = (uint8_t)SHOT_MIC_DEC_OPTICAL_BEFORE_GRACE;
+                }
+                s_cur.arm_beam_cfg_pm      = s_arm_beam_cfg_pm;
+                s_cur.arm_beam_applied_pm  = s_arm_beam_applied_pm;
+                s_cur.trig_beam_applied_pm = shot_beam_applied_duty_permille();
+                if (s_arm_beam_on)        s_cur.evidence_flags |= SHOT_EV_ARM_BEAM_EN;
+                if (beam_enabled())       s_cur.evidence_flags |= SHOT_EV_TRIG_BEAM_EN;
+                if (s_beam_seen_on_armed) s_cur.evidence_flags |= SHOT_EV_BEAM_EVER_ON_ARMED;
+                if (want_mic_backup && s_mic_tracker.ready) s_cur.evidence_flags |= SHOT_EV_MIC_WARMUP_OK;
+                s_cur.warmup_ms            = s_last_warmup_ms;
+                s_cur.recovery_ms          = s_last_recovery_ms;
+                s_cur.trigger_latency_us   = (now_opt >= ev.t_last_fall_est_us &&
+                                              (now_opt - ev.t_last_fall_est_us) <= UINT32_MAX)
+                                           ? (uint32_t)(now_opt - ev.t_last_fall_est_us) : UINT32_MAX;
                 gpio_put(PIN_SYSTEM_READY, 0);
                 enter(SHOT_TRIGGERED, 0u);
                 step_triggered();
@@ -2602,7 +3478,9 @@ void shot_step(void) {
                                      s_adc_fsm.state == DSHOT_ADC_QUIET_WAIT);
             if (s_adc_fsm.have_prev && s_adc_fsm.expected_group > s_mic_first_late_group &&
                 !(opt_active && s_adc_fsm.pulse_start_group < s_mic_first_late_group)) {
+                const uint64_t t_onset_saved = s_mic_onset.t_onset_us;
                 memset(&s_cur, 0, sizeof s_cur);
+                init_cur_provenance_defaults();
                 record_streaming_onset(now_m);
                 clear_mic_latch();
                 s_cur.lut_bin              = STROBE_LUT_NO_BIN;
@@ -2610,12 +3488,28 @@ void shot_step(void) {
                 s_cur.mic_backup_triggered = true;
                 s_cur.mic_backup_pat       = s_cfg.mic_backup_pat;
                 s_cur.mic_grace_us         = s_cfg.mic_grace_us;
+                s_cur.trigger_mode_req     = (uint8_t)SHOT_MIC_BACKUP;
+                s_cur.trigger_source       = (uint8_t)SHOT_TRIG_SRC_MIC_BACKUP;
+                s_cur.mic_decision         = (uint8_t)SHOT_MIC_DEC_BACKUP_GRACE_EXPIRED;
+                s_cur.arm_beam_cfg_pm      = s_arm_beam_cfg_pm;
+                s_cur.arm_beam_applied_pm  = s_arm_beam_applied_pm;
+                s_cur.trig_beam_applied_pm = shot_beam_applied_duty_permille();
+                if (s_arm_beam_on)        s_cur.evidence_flags |= SHOT_EV_ARM_BEAM_EN;
+                if (beam_enabled())       s_cur.evidence_flags |= SHOT_EV_TRIG_BEAM_EN;
+                if (s_beam_seen_on_armed) s_cur.evidence_flags |= SHOT_EV_BEAM_EVER_ON_ARMED;
+                if (s_mic_tracker.ready)  s_cur.evidence_flags |= SHOT_EV_MIC_WARMUP_OK;
+                s_cur.warmup_ms            = s_last_warmup_ms;
+                s_cur.recovery_ms          = s_last_recovery_ms;
+                s_cur.trigger_latency_us   = (now_m >= t_onset_saved && (now_m - t_onset_saved) <= UINT32_MAX)
+                                           ? (uint32_t)(now_m - t_onset_saved) : UINT32_MAX;
                 s_cur.det_ev.t_first_fall_min_us = now_m;
                 s_cur.det_ev.t_first_fall_max_us = now_m;
                 s_cur.det_ev.t_last_fall_min_us  = now_m;
                 s_cur.det_ev.t_last_fall_max_us  = now_m;
                 s_cur.det_ev.t_last_fall_est_us  = now_m;
                 s_cur.det_ev.t_ref_us            = now_m;
+                s_cur.det_ev.sat_history         = (uint8_t)DETECT_SAT_HIST_NOT_APPLICABLE;
+                s_cur.det_ev.adc_sat_samples     = DETECT_SAT_COUNT_UNKNOWN;
                 gpio_put(PIN_SYSTEM_READY, 0);
                 enter(SHOT_TRIGGERED, 0u);
                 step_triggered();
@@ -2641,12 +3535,18 @@ void shot_step(void) {
         step_firing();
         break;
 
-    case SHOT_LOGGING:
+    case SHOT_LOGGING: {
         s_cur.seq  = ++s_seq;
         if (!s_cur.t_ms) s_cur.t_ms = now_ms();
         s_cur.test = s_test;
+        finalize_shot_evidence(&s_cur);
         s_last = s_cur;
         s_have_last = true;
+        const bool was_sup_shot = (s_sup.state == (uint8_t)SHOT_SUP_AUTHORIZED) &&
+                                  !s_test && !s_cur.probe;
+        if (was_sup_shot) {
+            s_sup.bound_shot_seq = s_cur.seq;
+        }
         if (!s_test) {
             if (s_shot_live) {
                 strobe_live_set_shot_armed(false);
@@ -2654,6 +3554,8 @@ void shot_step(void) {
             }
             s_live_burst_started = false;
             s_armed_hpf = HPF_TRACK;
+            s_armed_ring_gen = 0u;
+            memset(&s_adc_fsm, 0, sizeof s_adc_fsm);
             adc_engine_set_shot_owned(false);
             adc_engine_ensure_idle_nb();
             if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
@@ -2663,13 +3565,22 @@ void shot_step(void) {
                 // request (stereo readiness and thus FIRE latency can vary).
                 s_last_probe_us = time_us_64();
             } else {
+                s_last_shot_end_ms   = now_ms();
+                s_have_last_shot_end = true;
                 irq_pulse_start();
             }
         }
-        // Always return to SHOT_IDLE; never auto-rearm without beam + HPF settle.
+        // Always return to SHOT_IDLE; never auto-rearm.
         enter(SHOT_IDLE, 0u);
         s_test = false;
+        // 1.74 (Scope B): Autonomously complete supervised single-shot teardown
+        // (manual LIVE OFF, beam OFF, READY=0, SUP_TERMINAL) without waiting for
+        // any final host message!
+        if (was_sup_shot) {
+            sup_terminate(sup_term_for_shot_end(s_last.end));
+        }
         break;
+    }
 
     case SHOT_ABORT:
     default:
@@ -2677,6 +3588,11 @@ void shot_step(void) {
         if (s_shot_live) strobe_live_burst_abort();
         end_shot(SHOT_END_ABORTED);
         break;
+    }
+
+    // Re-check supervised post-transition termination (e.g. auto-disarm from SETTLING/ARMED).
+    if (s_sup.state == (uint8_t)SHOT_SUP_AUTHORIZED && s_state == SHOT_IDLE) {
+        shot_sup_step();
     }
 }
 
@@ -2688,4 +3604,393 @@ bool shot_last(shot_result_t *out) {
 
 const shot_result_t *shot_last_ref(void) {
     return s_have_last ? &s_last : NULL;
+}
+
+// ---------------------------------------------------------------------------
+// 1.74: Firmware-Owned Supervised Single-Detected-Shot Lifecycle API (Scope B)
+// ---------------------------------------------------------------------------
+
+void shot_set_boot_session(uint32_t boot_session_id) {
+    s_sup.boot_session_id = boot_session_id ? boot_session_id : 0x5A170001u;
+}
+
+uint32_t shot_boot_session(void) {
+    if (s_sup.boot_session_id == 0u) s_sup.boot_session_id = 0x5A170001u;
+    return s_sup.boot_session_id;
+}
+
+void shot_sup_on_transport_disconnect(void) {
+    if (s_sup.state != (uint8_t)SHOT_SUP_IDLE && s_sup.state != (uint8_t)SHOT_SUP_TERMINAL) {
+        sup_terminate(SHOT_SUP_TERM_TRANSPORT_DISCONNECTED);
+    }
+}
+
+static uint32_t next_auth_nonce(void) {
+    uint32_t x = s_sup.boot_session_id ^ (s_sup.sup_session_id * 0x9E3779B1u) ^
+                 (s_sup.attempt_gen * 0x85EBCA6Bu) ^ (uint32_t)time_us_64();
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    if (x == 0u) x = 0xA5A55A5Au;
+    return x;
+}
+
+static bool sup_cal_proof_current(void) {
+    const strobe_cal_t *cal = strobe_cal_last();
+    return strobe_live_armed() && strobe_live_shot_may_arm() == STROBE_OK &&
+           strobe_live_session_cap() > 0u && cal && cal->valid && cal->confirm_ok &&
+           cal->res == STROBE_CAL_RES_SOLVED && cal->solved_level > 0u &&
+           strobe_gate_level() == cal->solved_level;
+}
+
+void shot_sup_cal_failed(void) {
+    if (shot_sup_calibrating()) sup_terminate(SHOT_SUP_TERM_CAL_FAILED);
+}
+
+void shot_sup_get_status(shot_sup_status_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    // Read-only! Never refreshes owner lease or advances authorization,
+    // while ensuring any already-expired active session reflects its true state.
+    shot_sup_step();
+
+    strobe_info_t si;
+    strobe_info(&si);
+    const uint32_t now = now_ms();
+    const uint16_t b_cfg = shot_beam_cfg_duty_permille();
+    const uint16_t b_app = shot_beam_applied_duty_permille();
+    const bool ready_pin = gpio_get_out_level(PIN_SYSTEM_READY) || gpio_get(PIN_SYSTEM_READY);
+    const bool cam_hi    = camera_trigger_is_high();
+    const bool busy_now  = shot_busy();
+
+    uint16_t hw = 0u;
+    if (power_rails_ready())            hw |= SHOT_SUP_HW_RAILS_READY;
+    if (power_pi_present())             hw |= SHOT_SUP_HW_PI_PRESENT_FSM;
+    if (power_pi_3v3_sensed())          hw |= SHOT_SUP_HW_PI_3V3_SENSED;
+    if (si.live)                        hw |= SHOT_SUP_HW_STROBE_LIVE;
+    if (si.snap.gate_nonzero || si.gate_level != 0u || si.gate_hw_level != 0u)
+                                        hw |= SHOT_SUP_HW_STROBE_GATE_NZ;
+    if (si.pulse_pin_pad)               hw |= SHOT_SUP_HW_STROBE_PULSE_HI;
+    if (si.snap.pulse_limit_defeated)   hw |= SHOT_SUP_HW_GPIO27_DEFEATED;
+    if (beam_enabled())                 hw |= SHOT_SUP_HW_BEAM_ENABLED;
+    if (ready_pin)                      hw |= SHOT_SUP_HW_READY_PIN;
+    if (cam_hi)                         hw |= SHOT_SUP_HW_CAM_TRIG_HIGH;
+    if (busy_now)                       hw |= SHOT_SUP_HW_SHOT_BUSY;
+    if (pitrac_watchdog_enabled())      hw |= SHOT_SUP_HW_WDOG_ARMED;
+
+    const bool safe_off = (s_state == SHOT_IDLE) && !busy_now &&
+                          !si.live && (si.gate_level == 0u) && (si.gate_hw_level == 0u) &&
+                          ((hw & (SHOT_SUP_HW_STROBE_GATE_NZ | SHOT_SUP_HW_STROBE_PULSE_HI |
+                                  SHOT_SUP_HW_GPIO27_DEFEATED | SHOT_SUP_HW_BEAM_ENABLED |
+                                  SHOT_SUP_HW_READY_PIN | SHOT_SUP_HW_CAM_TRIG_HIGH)) == 0u) &&
+                          (b_app == 0u);
+
+    uint8_t af = 0u;
+    if (s_sup.cal_proven)                                     af |= SHOT_SUP_AF_CAL_PROVEN;
+    if (s_sup.state == (uint8_t)SHOT_SUP_WAIT_CONFIRM && !s_sup.auth_consumed && s_sup.auth_nonce != 0u)
+                                                              af |= SHOT_SUP_AF_CONFIRM_PENDING;
+    if (s_sup.state == (uint8_t)SHOT_SUP_AUTHORIZED)          af |= SHOT_SUP_AF_AUTH_ACTIVE;
+    if (s_sup.auth_consumed)                                  af |= SHOT_SUP_AF_AUTH_CONSUMED;
+    if (shot_custom_valid())                                  af |= SHOT_SUP_AF_CUSTOM_VALID;
+    if (s_custom_restore_blocked)                             af |= SHOT_SUP_AF_CUSTOM_RBLK;
+    if ((s_state == SHOT_SETTLING || s_state == SHOT_ARMED) &&
+        s_mic_tracker.initialized && s_mic_tracker.ready)     af |= SHOT_SUP_AF_MIC_READY;
+    if (safe_off)                                             af |= SHOT_SUP_AF_SAFE_OFF_PROVEN;
+
+    const bool active = (s_sup.state == (uint8_t)SHOT_SUP_CALIBRATING ||
+                         s_sup.state == (uint8_t)SHOT_SUP_WAIT_CONFIRM ||
+                         s_sup.state == (uint8_t)SHOT_SUP_AUTHORIZED);
+
+    out->ext_version          = SHOT_SUP_EXT_VERSION;
+    out->boot_session_id      = shot_boot_session();
+    out->sup_session_id       = s_sup.sup_session_id;
+    out->attempt_gen          = s_sup.attempt_gen;
+    out->sup_state            = s_sup.state;
+    out->sup_kind             = s_sup.kind;
+    out->req_trigger_mode     = s_sup.req_trigger_mode;
+    out->terminal_reason      = s_sup.term_reason;
+    out->auth_flags           = af;
+    out->hw_state_flags       = hw;
+    out->power_state          = (uint8_t)power_fsm_state();
+    out->fault_code           = (uint8_t)fault_current();
+    out->shot_state           = (uint8_t)s_state;
+    out->shot_disarm_reason   = (uint8_t)s_last_disarm.reason;
+    out->strobe_live_exit     = (uint8_t)si.live_exit;
+    out->strobe_gate_cmd      = si.gate_level;
+    out->strobe_gate_hw       = si.gate_hw_level;
+    out->beam_cfg_duty_pm     = b_cfg;
+    out->beam_applied_duty_pm = b_app;
+    out->uptime_ms            = now;
+    out->lease_rem_ms         = active ? ms_remaining(now, s_sup.t_lease_exp_ms)
+                              : (s_sup.state == (uint8_t)SHOT_SUP_TERMINAL ? 0u : UINT32_MAX);
+    out->phase_rem_ms         = s_sup.state == SHOT_SUP_AUTHORIZED ? UINT32_MAX
+                              : active ? ms_remaining(now, s_sup.t_phase_exp_ms)
+                              : (s_sup.state == (uint8_t)SHOT_SUP_TERMINAL ? 0u : UINT32_MAX);
+    out->ttl_rem_ms           = active ? ms_remaining(now, s_sup.t_hard_exp_ms)
+                              : (s_sup.state == (uint8_t)SHOT_SUP_TERMINAL ? 0u : UINT32_MAX);
+    out->bound_shot_seq       = s_sup.bound_shot_seq;
+    out->auth_nonce           = (s_sup.state == (uint8_t)SHOT_SUP_WAIT_CONFIRM && !s_sup.auth_consumed)
+                              ? s_sup.auth_nonce : 0u;
+}
+
+static shot_sup_err_t sup_finish_rsp(shot_sup_err_t err, shot_sup_outcome_t outcome,
+                                     shot_sup_outcome_t *out_outcome, shot_sup_status_t *out_st) {
+    if (out_outcome) *out_outcome = outcome;
+    if (out_st) shot_sup_get_status(out_st);
+    return err;
+}
+
+shot_sup_err_t shot_sup_begin(const shot_sup_begin_req_t *req,
+                              shot_sup_outcome_t *out_outcome,
+                              shot_sup_status_t *out_st) {
+    shot_sup_step();
+    shot_sup_err_t err = SHOT_SUP_E_PARAM_RANGE;
+    if (!req) goto refused;
+    if (req->ext_version != SHOT_SUP_EXT_VERSION) { err = SHOT_SUP_E_UNSUPPORTED_VERSION; goto refused; }
+    if ((req->sup_kind != (uint8_t)SHOT_SUP_KIND_DRY_ONCE &&
+         req->sup_kind != (uint8_t)SHOT_SUP_KIND_LIVE_ONCE) ||
+        req->req_trigger_mode >= (uint8_t)SHOT_MIC__COUNT ||
+        (req->req_mic_pat != 0xFFu && req->req_mic_pat >= (uint8_t)SHOT_MIC_PAT__COUNT)) {
+        err = SHOT_SUP_E_UNSUPPORTED_MODE; goto refused;
+    }
+    if (req->boot_session_id != shot_boot_session()) { err = SHOT_SUP_E_BOOT_MISMATCH; goto refused; }
+    if ((s_sup.state != (uint8_t)SHOT_SUP_IDLE && s_sup.state != (uint8_t)SHOT_SUP_TERMINAL) ||
+        s_state != SHOT_IDLE || s_sup.sup_session_id == UINT32_MAX) {
+        err = SHOT_SUP_E_STATE; goto refused;
+    }
+    if (req->req_flags != 0u ||
+        req->owner_lease_ms < SHOT_SUP_LEASE_MIN_MS || req->owner_lease_ms > SHOT_SUP_LEASE_MAX_MS ||
+        req->confirm_timeout_ms < SHOT_SUP_CONFIRM_MIN_MS || req->confirm_timeout_ms > SHOT_SUP_CONFIRM_MAX_MS ||
+        req->session_ttl_ms < SHOT_SUP_TTL_MIN_MS || req->session_ttl_ms > SHOT_SUP_TTL_MAX_MS ||
+        req->owner_lease_ms > req->session_ttl_ms ||
+        (req->sup_kind == (uint8_t)SHOT_SUP_KIND_LIVE_ONCE
+         ? (req->cal_timeout_ms < SHOT_SUP_CAL_MIN_MS || req->cal_timeout_ms > SHOT_SUP_CAL_MAX_MS)
+         : (req->cal_timeout_ms != 0u))) {
+        err = SHOT_SUP_E_PARAM_RANGE; goto refused;
+    }
+    if (!power_rails_ready() || fault_current() != FAULT_NONE ||
+        camera_busy() || camera_trigger_is_high() ||
+        adc_engine_bench_capture_active() || detect_armed() ||
+        !safe_state_pi_uart_connected() || strobe_live_armed() || !strobe_dry_gate_ready()) {
+        err = SHOT_SUP_E_PRECONDITION; goto refused;
+    }
+
+    const shot_mic_mode_t trig_mode = (shot_mic_mode_t)req->req_trigger_mode;
+    const shot_mic_backup_pat_t mic_pat = (req->req_mic_pat != 0xFFu)
+                                        ? (shot_mic_backup_pat_t)req->req_mic_pat
+                                        : s_cfg.mic_backup_pat;
+    if (trig_mode != SHOT_MIC_ONLY) {
+        if (s_custom_restore_blocked ||
+            (s_cfg.pattern_mode == STROBE_PAT_CUSTOM && !shot_custom_valid())) {
+            err = SHOT_SUP_E_CUSTOM_INVALID; goto refused;
+        }
+        if (req->sup_kind == SHOT_SUP_KIND_DRY_ONCE ? !beam_optically_active()
+            : (beam_enabled() || !beam_level() || !(beam_duty() > 0.0f))) {
+            err = SHOT_SUP_E_DUTY_MISMATCH; goto refused;
+        }
+    }
+    if ((trig_mode == SHOT_MIC_BACKUP || trig_mode == SHOT_MIC_ONLY) &&
+        mic_pat == SHOT_MIC_PAT_CUSTOM && !shot_custom_valid()) {
+        err = SHOT_SUP_E_CUSTOM_INVALID; goto refused;
+    }
+    if (trig_mode == SHOT_MIC_ONLY) {
+        if (beam_enabled()) { err = SHOT_SUP_E_DUTY_MISMATCH; goto refused; }
+        strobe_profile_t chk;
+        if (!build_mic_backup_profile(mic_pat, &chk)) { err = SHOT_SUP_E_CUSTOM_INVALID; goto refused; }
+    }
+
+    // Apply requested mode/mic pattern into runtime shot config.
+    s_sup.prior_mic_mode = (uint8_t)s_cfg.mic_mode;
+    s_sup.prior_mic_pat = (uint8_t)s_cfg.mic_backup_pat;
+    normalize_mic_mode(trig_mode, trig_mode != SHOT_MIC_OFF, &s_cfg.mic_mode, &s_cfg.mic_diag);
+    s_cfg.mic_backup_pat = mic_pat;
+
+    const uint32_t now = now_ms();
+    ++s_sup.sup_session_id;
+    s_sup.attempt_gen++;
+    s_sup.kind               = req->sup_kind;
+    s_sup.req_trigger_mode   = req->req_trigger_mode;
+    s_sup.req_mic_pat        = (uint8_t)mic_pat;
+    s_sup.term_reason        = (uint8_t)SHOT_SUP_TERM_NONE;
+    s_sup.bound_shot_seq     = 0u;
+    s_sup.cal_proven         = false;
+    s_sup.auth_consumed      = false;
+    s_sup.confirming_now     = false;
+    s_sup.owner_lease_ms     = req->owner_lease_ms;
+    s_sup.confirm_timeout_ms = req->confirm_timeout_ms;
+    s_sup.t_hard_exp_ms      = now + req->session_ttl_ms;
+    s_sup.t_lease_exp_ms     = now + req->owner_lease_ms;
+
+    if (req->sup_kind == (uint8_t)SHOT_SUP_KIND_LIVE_ONCE) {
+        s_sup.state          = (uint8_t)SHOT_SUP_CALIBRATING;
+        s_sup.t_phase_exp_ms = now + req->cal_timeout_ms;
+        s_sup.auth_nonce     = 0u; // calibration is NOT authorization
+    } else {
+        s_sup.state          = (uint8_t)SHOT_SUP_WAIT_CONFIRM;
+        s_sup.t_phase_exp_ms = now + req->confirm_timeout_ms;
+        s_sup.auth_nonce     = next_auth_nonce();
+    }
+    return sup_finish_rsp(SHOT_SUP_OK, SHOT_SUP_OUT_ACCEPTED, out_outcome, out_st);
+refused:
+    return sup_finish_rsp(err, SHOT_SUP_OUT_REFUSED, out_outcome, out_st);
+}
+
+static shot_sup_err_t sup_check_owner(uint8_t ext_ver, uint32_t boot_id, uint32_t sup_id) {
+    if (ext_ver != SHOT_SUP_EXT_VERSION) return SHOT_SUP_E_UNSUPPORTED_VERSION;
+    if (boot_id != shot_boot_session())  return SHOT_SUP_E_BOOT_MISMATCH;
+    if (sup_id == 0u || sup_id != s_sup.sup_session_id) return SHOT_SUP_E_SESSION_MISMATCH;
+    return SHOT_SUP_OK;
+}
+
+static bool sup_is_expired_terminal(void) {
+    return s_sup.state == (uint8_t)SHOT_SUP_TERMINAL &&
+           (s_sup.term_reason == (uint8_t)SHOT_SUP_TERM_PHASE_EXPIRED ||
+            s_sup.term_reason == (uint8_t)SHOT_SUP_TERM_OWNER_SILENT ||
+            s_sup.term_reason == (uint8_t)SHOT_SUP_TERM_SESSION_TTL_EXPIRED);
+}
+
+shot_sup_err_t shot_sup_cal_done(uint8_t ext_ver, uint32_t boot_id, uint32_t sup_id,
+                                 shot_sup_outcome_t *out_outcome, shot_sup_status_t *out_st) {
+    shot_sup_step();
+    shot_sup_err_t oe = sup_check_owner(ext_ver, boot_id, sup_id);
+    if (oe != SHOT_SUP_OK) return sup_finish_rsp(oe, SHOT_SUP_OUT_REFUSED, out_outcome, out_st);
+    if (sup_is_expired_terminal()) {
+        return sup_finish_rsp(SHOT_SUP_E_EXPIRED, SHOT_SUP_OUT_REFUSED, out_outcome, out_st);
+    }
+    if (s_sup.state != (uint8_t)SHOT_SUP_CALIBRATING ||
+        s_sup.kind != (uint8_t)SHOT_SUP_KIND_LIVE_ONCE) {
+        return sup_finish_rsp(SHOT_SUP_E_STATE, SHOT_SUP_OUT_REFUSED, out_outcome, out_st);
+    }
+    if (!sup_cal_proof_current()) {
+        return sup_finish_rsp(SHOT_SUP_E_CAL_NOT_PROVEN, SHOT_SUP_OUT_REFUSED, out_outcome, out_st);
+    }
+    const uint32_t now = now_ms();
+    s_sup.cal_proven     = true;
+    s_sup.state          = (uint8_t)SHOT_SUP_WAIT_CONFIRM;
+    s_sup.auth_nonce     = next_auth_nonce();
+    s_sup.t_phase_exp_ms = now + s_sup.confirm_timeout_ms;
+    return sup_finish_rsp(SHOT_SUP_OK, SHOT_SUP_OUT_ACCEPTED, out_outcome, out_st);
+}
+
+shot_sup_err_t shot_sup_confirm(const shot_sup_confirm_req_t *req,
+                                shot_sup_outcome_t *out_outcome,
+                                shot_sup_status_t *out_st) {
+    shot_sup_step();
+    shot_sup_err_t err = SHOT_SUP_E_PARAM_RANGE;
+    if (!req) goto refused;
+    err = sup_check_owner(req->ext_version, req->boot_session_id, req->sup_session_id);
+    if (err != SHOT_SUP_OK) goto refused;
+    if (s_sup.auth_consumed) { err = SHOT_SUP_E_DUPLICATE_AUTH; goto refused; }
+    if (sup_is_expired_terminal()) { err = SHOT_SUP_E_EXPIRED; goto refused; }
+    if (s_sup.state != (uint8_t)SHOT_SUP_WAIT_CONFIRM) { err = SHOT_SUP_E_STATE; goto refused; }
+    if (req->auth_nonce == 0u || req->auth_nonce != s_sup.auth_nonce) { err = SHOT_SUP_E_DUPLICATE_AUTH; goto refused; }
+    if (req->req_trigger_mode != s_sup.req_trigger_mode) { err = SHOT_SUP_E_UNSUPPORTED_MODE; goto refused; }
+    if (req->req_live != (uint8_t)(s_sup.kind == (uint8_t)SHOT_SUP_KIND_LIVE_ONCE) ||
+        s_cfg.mic_mode != (shot_mic_mode_t)s_sup.req_trigger_mode ||
+        s_cfg.mic_backup_pat != (shot_mic_backup_pat_t)s_sup.req_mic_pat ||
+        (req->req_pattern_mode != 0xFFu && req->req_pattern_mode != (uint8_t)s_cfg.pattern_mode) ||
+        (req->req_mic_pat != 0xFFu && req->req_mic_pat != (uint8_t)s_cfg.mic_backup_pat)) {
+        err = SHOT_SUP_E_STATE; goto refused;
+    }
+    // Beam duty attestation (closes Review 05 at the firmware boundary & proves beam-off MIC_ONLY).
+    if (s_sup.req_trigger_mode == (uint8_t)SHOT_MIC_ONLY) {
+        if (req->expected_beam_duty_pm != 0u || beam_enabled()) { err = SHOT_SUP_E_DUTY_MISMATCH; goto refused; }
+    } else {
+        const uint16_t actual_pm = (s_sup.kind == (uint8_t)SHOT_SUP_KIND_LIVE_ONCE)
+                                 ? beam_compare_permille()
+                                 : shot_beam_applied_duty_permille();
+        const uint32_t diff_pm = (actual_pm > req->expected_beam_duty_pm)
+                               ? (uint32_t)(actual_pm - req->expected_beam_duty_pm)
+                               : (uint32_t)(req->expected_beam_duty_pm - actual_pm);
+        if (req->expected_beam_duty_pm > 250u || actual_pm == 0xFFFFu || diff_pm > 1u) {
+            err = SHOT_SUP_E_DUTY_MISMATCH; goto refused;
+        }
+    }
+    if (!arm_required_profiles_valid()) { err = SHOT_SUP_E_CUSTOM_INVALID; goto refused; }
+    if (req->req_live && !sup_cal_proof_current()) {
+        sup_terminate(SHOT_SUP_TERM_CAL_FAILED);
+        err = SHOT_SUP_E_CAL_NOT_PROVEN; goto refused;
+    }
+
+    // Consume single-use auth_nonce atomically BEFORE arming.
+    s_sup.auth_nonce     = 0u;
+    s_sup.auth_consumed  = true;
+    s_sup.confirming_now = true;
+    const bool armed = (s_sup.kind == (uint8_t)SHOT_SUP_KIND_LIVE_ONCE)
+                     ? shot_arm_live() : shot_arm(true);
+    s_sup.confirming_now = false;
+
+    if (!armed) {
+        sup_terminate(SHOT_SUP_TERM_SHOT_REFUSED);
+        err = SHOT_SUP_E_ARM_REFUSED; goto refused;
+    }
+    s_sup.state          = (uint8_t)SHOT_SUP_AUTHORIZED;
+    s_sup.t_phase_exp_ms = s_sup.t_hard_exp_ms;
+    return sup_finish_rsp(SHOT_SUP_OK, SHOT_SUP_OUT_ACCEPTED, out_outcome, out_st);
+refused:
+    return sup_finish_rsp(err, SHOT_SUP_OUT_REFUSED, out_outcome, out_st);
+}
+
+shot_sup_err_t shot_sup_heartbeat(uint8_t ext_ver, uint32_t boot_id, uint32_t sup_id,
+                                  shot_sup_outcome_t *out_outcome, shot_sup_status_t *out_st) {
+    shot_sup_step();
+    shot_sup_err_t oe = sup_check_owner(ext_ver, boot_id, sup_id);
+    if (oe != SHOT_SUP_OK) return sup_finish_rsp(oe, SHOT_SUP_OUT_REFUSED, out_outcome, out_st);
+    if (s_sup.state == (uint8_t)SHOT_SUP_TERMINAL) {
+        return sup_finish_rsp(SHOT_SUP_E_EXPIRED, SHOT_SUP_OUT_REFUSED, out_outcome, out_st);
+    }
+    if (s_sup.state == (uint8_t)SHOT_SUP_IDLE) {
+        return sup_finish_rsp(SHOT_SUP_E_STATE, SHOT_SUP_OUT_REFUSED, out_outcome, out_st);
+    }
+    const uint32_t now = now_ms();
+    const uint32_t cand = now + s_sup.owner_lease_ms;
+    // Never extend past unextendable hard session TTL!
+    s_sup.t_lease_exp_ms = ms_reached(cand, s_sup.t_hard_exp_ms) ? s_sup.t_hard_exp_ms : cand;
+    return sup_finish_rsp(SHOT_SUP_OK, SHOT_SUP_OUT_ACCEPTED, out_outcome, out_st);
+}
+
+shot_sup_err_t shot_sup_cancel(uint8_t ext_ver, uint32_t boot_id, uint32_t sup_id,
+                               shot_sup_outcome_t *out_outcome, shot_sup_status_t *out_st) {
+    shot_sup_step();
+    if (ext_ver != SHOT_SUP_EXT_VERSION) {
+        return sup_finish_rsp(SHOT_SUP_E_UNSUPPORTED_VERSION, SHOT_SUP_OUT_REFUSED, out_outcome, out_st);
+    }
+    if (boot_id != 0u && boot_id != shot_boot_session()) {
+        return sup_finish_rsp(SHOT_SUP_E_BOOT_MISMATCH, SHOT_SUP_OUT_REFUSED, out_outcome, out_st);
+    }
+    const bool active = (s_sup.state == (uint8_t)SHOT_SUP_CALIBRATING ||
+                         s_sup.state == (uint8_t)SHOT_SUP_WAIT_CONFIRM ||
+                         s_sup.state == (uint8_t)SHOT_SUP_AUTHORIZED);
+    if (sup_id != 0u && sup_id != s_sup.sup_session_id) {
+        return sup_finish_rsp(SHOT_SUP_E_SESSION_MISMATCH, SHOT_SUP_OUT_REFUSED, out_outcome, out_st);
+    }
+    if (active) {
+        sup_terminate(SHOT_SUP_TERM_CANCELLED_BY_OWNER);
+        return sup_finish_rsp(SHOT_SUP_OK, SHOT_SUP_OUT_ACCEPTED, out_outcome, out_st);
+    }
+    // A retry naming a completed session cannot stop a later legacy shot.
+    // Only the explicit wildcard emergency stop owns unrelated outputs.
+    if (sup_id != 0u)
+        return sup_finish_rsp(SHOT_SUP_OK, SHOT_SUP_OUT_COMPLETED_IDEMPOTENT, out_outcome, out_st);
+    if (s_state != SHOT_IDLE) {
+        if (shot_busy()) {
+            stop_engines();
+            if (s_shot_live) strobe_live_burst_abort();
+            adc_engine_set_shot_owned(false);
+            adc_engine_ensure_idle_nb();
+            if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
+            if (s_shot_live) strobe_live_set_shot_armed(false);
+            s_shot_live = false;
+            enter(SHOT_IDLE, 0u);
+        } else {
+            (void)shot_arm(false);
+        }
+    }
+    if (beam_enabled()) beam_enable(false);
+    camera_safe_off();
+    strobe_live_disarm();
+    gpio_put(PIN_SYSTEM_READY, 0);
+    return sup_finish_rsp(SHOT_SUP_OK, SHOT_SUP_OUT_COMPLETED_IDEMPOTENT, out_outcome, out_st);
 }

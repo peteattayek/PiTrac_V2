@@ -32,6 +32,33 @@ def test_build_shot_payload_clamps_out_of_range():
     assert -45 <= s["spinAxis"] <= 45
 
 
+@pytest.mark.asyncio
+async def test_stereo_shot_out_of_ogs_range_is_withheld_without_clamping():
+    fake = _FakeOGS()
+    await fake.start()
+    sim = OGSSim(host="127.0.0.1", port=fake.port, keepalive_sec=999)
+    await sim.connect()
+
+    shot = ShotData(
+        speed=110.0,
+        launch_angle=60.0,
+        side_angle=0.0,
+        back_spin=2500,
+        side_spin=0,
+        reconstruction_mode="STEREO",
+    )
+    ok, reason = sim.validate_shot(shot)
+    assert ok is False
+    assert "launch_angle" in reason
+    outcome = await sim.send_shot(shot)
+    assert outcome.status == "not_sent"
+    await asyncio.sleep(0.05)
+    await sim.disconnect()
+    await fake.stop()
+
+    assert [m for m in fake.messages if m.get("type") == "shot"] == []
+
+
 class _FakeOGS:
     """Minimal asyncio TCP server that records newline-delimited JSON it receives."""
     def __init__(self):
@@ -341,3 +368,41 @@ async def test_overlapping_shots_and_untagged_duplicates_never_steal_a_result():
     sim._send_or_reconnect = early_reply
     assert (await sim.send_shot(b)).status == "sent"
     assert record.await_count == 3 and record.await_args.kwargs["event_key"] == "B"
+
+
+@pytest.mark.asyncio
+async def test_ogs_post_sleep_pre_send_check_withholds_zero_bytes():
+    from sim_interface import SEND_NOT_SENT, SEND_SENT
+
+    fake = _FakeOGS()
+    await fake.start()
+    sim = OGSSim(host="127.0.0.1", port=fake.port, keepalive_sec=999)
+    await sim.connect()
+    try:
+        first = ShotData(speed=99.0, launch_angle=12.0, side_angle=1.0, back_spin=2500, side_spin=200, shot_id=10, event_key="ogs-1")
+        out1 = await sim.send_shot(first, pre_send_check=lambda _s: (True, ""))
+        assert out1.status == SEND_SENT
+
+        # Second shot hits the 100 ms _MIN_SEND_GAP_SEC sleep; flip the check to expired during that sleep.
+        allowed = [True]
+
+        async def _expire_during_gap():
+            await asyncio.sleep(0.02)
+            allowed[0] = False
+
+        second = ShotData(speed=103.0, launch_angle=13.0, side_angle=0.5, back_spin=2700, side_spin=-50, shot_id=11, event_key="ogs-2")
+        expirer = asyncio.create_task(_expire_during_gap())
+        out2 = await sim.send_shot(second, pre_send_check=lambda _s: (allowed[0], "STALE_FOR_SIM" if not allowed[0] else ""))
+        await expirer
+        await asyncio.sleep(0.03)
+
+        assert out2.status == SEND_NOT_SENT
+        assert out2.detail == "STALE_FOR_SIM"
+        assert sim.status == "connected"
+        sent_shots = [m for m in fake.messages if m.get("type") == "shot"]
+        assert len(sent_shots) == 1
+        assert sent_shots[0]["shot"]["ballSpeed"] == 99.0
+        assert len(sim._result_slots) == 1
+    finally:
+        await sim.disconnect()
+        await fake.stop()

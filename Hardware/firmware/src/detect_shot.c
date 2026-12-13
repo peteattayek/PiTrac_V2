@@ -149,6 +149,10 @@ static void emit_candidate(detect_shot_fsm_t *fsm, uint64_t now_us,
         out->raw_ticks           = fsm->raw_ticks;
         out->max_low_upper_us    = fsm->max_low_upper_us;
         out->fragments           = fsm->fragments;
+        out->adc_sat_samples     = DETECT_SAT_COUNT_UNKNOWN;
+        out->sat_history         = (uint8_t)DETECT_SAT_HIST_UNKNOWN;
+        out->_sat_pad            = 0u;
+        out->sat_ring_gen        = 0u;
     }
 }
 
@@ -375,6 +379,8 @@ static void adc_clear_candidate(detect_adc_fsm_t *fsm) {
     fsm->t_first_fall_max_us = 0u;
     fsm->t_last_fall_min_us  = 0u;
     fsm->t_last_fall_max_us  = 0u;
+    fsm->pulse_sat_samples   = 0u;
+    fsm->pulse_history_clean = false;
     fsm->quiet_run_active    = false;
 }
 
@@ -417,6 +423,11 @@ bool detect_adc_init(detect_adc_fsm_t *fsm, const detect_adc_cfg_t *cfg, uint16_
     fsm->state       = DSHOT_ADC_SYNC_QUIET;
     fsm->initialized = true;
     return true;
+}
+
+void detect_adc_set_ring_gen(detect_adc_fsm_t *fsm, uint32_t ring_gen) {
+    if (!fsm) return;
+    fsm->ring_gen = ring_gen;
 }
 
 void detect_adc_note_overrun(detect_adc_fsm_t *fsm) {
@@ -497,11 +508,13 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
             if (v >= fsm->thr_high) {
                 adc_clear_candidate(fsm);
                 adc_reset_drift(fsm);
-                fsm->state             = DSHOT_ADC_IN_PULSE;
-                fsm->pulse_start_group = g_k;
+                fsm->state               = DSHOT_ADC_IN_PULSE;
+                fsm->pulse_start_group   = g_k;
                 adc_start_segment(fsm, g_k, v, rate_hz);
-                fsm->pulse_peak        = v;
-                fsm->fragments         = 1u;
+                fsm->pulse_peak          = v;
+                fsm->fragments           = 1u;
+                fsm->pulse_history_clean = true;
+                fsm->pulse_sat_samples   = (v >= DETECT_SAT_CODE) ? 1u : 0u;
             } else if (fsm->cfg.check_drift) {
                 fsm->idle_blk_sum += (uint32_t)v;
                 fsm->idle_blk_n++;
@@ -533,6 +546,9 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
 
         case DSHOT_ADC_IN_PULSE: {
             if (v > fsm->pulse_peak) fsm->pulse_peak = v;
+            if (v >= DETECT_SAT_CODE && fsm->pulse_sat_samples < UINT32_MAX) {
+                fsm->pulse_sat_samples++;
+            }
             const uint64_t span_us = ((g_k - fsm->pulse_start_group) * 1000000ull) / (uint64_t)rate_hz;
             if (span_us > (uint64_t)fsm->cfg.blocked_max_us) {
                 fsm->blocked_discarded++;
@@ -604,6 +620,9 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
                 if (low32 > fsm->max_low_upper_us) fsm->max_low_upper_us = low32;
                 if (fsm->fragments < UINT16_MAX) fsm->fragments++;
                 if (v > fsm->pulse_peak) fsm->pulse_peak = v;
+                if (v >= DETECT_SAT_CODE && fsm->pulse_sat_samples < UINT32_MAX) {
+                    fsm->pulse_sat_samples++;
+                }
                 adc_start_segment(fsm, g_k, v, rate_hz);
                 fsm->quiet_run_active = false;
                 fsm->state            = DSHOT_ADC_IN_PULSE;
@@ -644,6 +663,21 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
                             ev_out->raw_ticks           = 0u; // no PIO observation on the ADC path
                             ev_out->max_low_upper_us    = fsm->max_low_upper_us;
                             ev_out->fragments           = fsm->fragments;
+                            {
+                                const uint16_t sat16 = (fsm->pulse_sat_samples >= 0xFFFEu)
+                                                     ? 0xFFFEu : (uint16_t)fsm->pulse_sat_samples;
+                                ev_out->adc_sat_samples = fsm->pulse_history_clean
+                                                        ? sat16 : DETECT_SAT_COUNT_UNKNOWN;
+                                if (fsm->pulse_sat_samples >= 2u) {
+                                    ev_out->sat_history = (uint8_t)DETECT_SAT_HIST_OBSERVED_CLIPPED;
+                                } else if (fsm->pulse_history_clean) {
+                                    ev_out->sat_history = (uint8_t)DETECT_SAT_HIST_KNOWN_CLEAN;
+                                } else {
+                                    ev_out->sat_history = (uint8_t)DETECT_SAT_HIST_UNKNOWN;
+                                }
+                                ev_out->_sat_pad      = 0u;
+                                ev_out->sat_ring_gen  = fsm->ring_gen;
+                            }
                         }
                         adc_clear_candidate(fsm);
                         adc_reset_drift(fsm);
@@ -1020,6 +1054,9 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
         if ((raw & 0x0FFFu) >= DETECT_SAT_CODE) win_window_sat++;
     }
     if (win_window_sat >= 2u) q |= DQ_SATURATED;
+    // Reaching this point (not merely having a snapshot) proves the rail
+    // scan ran. Bad timestamps can reject the event before a single read.
+    out->sat_history = (uint8_t)DETECT_SAT_HIST_KNOWN_CLEAN;
     out->adc_baseline    = baseline;
     out->adc_sat_samples = win_window_sat;
 
@@ -1753,13 +1790,71 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
     return out->quality;
 }
 
+static void finalize_sat_history(const detect_shot_event_t *ev, detect_shot_refined_t *out) {
+    if (!out) return;
+    if (out->quality & DQ_RING_LAPPED) {
+        // The rejected DMA copy is not an event witness, even if its
+        // overwritten words look clipped. Only the streaming event can
+        // retain a positive observation here.
+        out->quality &= (uint16_t)~DQ_SATURATED;
+        out->adc_sat_samples = 0u;
+    }
+    const bool snap_sat  = (out->quality & DQ_SATURATED) != 0u;
+    const bool snap_loss = (out->quality & (DQ_WINDOW_CLIP | DQ_RING_LAPPED | DQ_NO_ADC)) != 0u;
+    const bool ev_clipped = ev && ev->sat_history == (uint8_t)DETECT_SAT_HIST_OBSERVED_CLIPPED;
+    const bool ev_clean   = ev && ev->sat_history == (uint8_t)DETECT_SAT_HIST_KNOWN_CLEAN;
+
+    if (snap_sat || ev_clipped) {
+        out->quality     |= DQ_SATURATED;
+        out->sat_history  = (uint8_t)DETECT_SAT_HIST_OBSERVED_CLIPPED;
+        if (ev && ev->adc_sat_samples != DETECT_SAT_COUNT_UNKNOWN &&
+            ev->adc_sat_samples > out->adc_sat_samples) {
+            out->adc_sat_samples = ev->adc_sat_samples;
+        }
+        if (ev_clipped && !snap_sat) {
+            // Event clipped outside the retained snapshot window: revoke any
+            // unclipped half-height speed/bounds derived from a truncated flank.
+            out->speed_valid       = false;
+            out->speed_mps         = 0.0f;
+            out->speed_lo_mps      = 0.0f;
+            out->speed_hi_mps      = 0.0f;
+            out->adc_transit_lo_ns = 0u;
+            out->adc_transit_hi_ns = 0u;
+        }
+        return;
+    }
+
+    if (!snap_loss && (ev_clean || out->sat_history == (uint8_t)DETECT_SAT_HIST_KNOWN_CLEAN)) {
+        out->sat_history = (uint8_t)DETECT_SAT_HIST_KNOWN_CLEAN;
+        if (ev_clean && ev->adc_sat_samples != DETECT_SAT_COUNT_UNKNOWN &&
+            ev->adc_sat_samples > out->adc_sat_samples) {
+            out->adc_sat_samples = ev->adc_sat_samples;
+        }
+        return;
+    }
+
+    // Snapshot lost/clipped history (DQ_WINDOW_CLIP | DQ_RING_LAPPED | DQ_NO_ADC):
+    // only an unbroken streaming event witness (ev_clean) can certify KNOWN_CLEAN
+    // across DQ_WINDOW_CLIP; otherwise saturation history is strictly UNKNOWN.
+    if (ev_clean && (out->quality & (DQ_RING_LAPPED | DQ_NO_ADC)) == 0u) {
+        out->sat_history = (uint8_t)DETECT_SAT_HIST_KNOWN_CLEAN;
+        if (ev->adc_sat_samples != DETECT_SAT_COUNT_UNKNOWN) {
+            out->adc_sat_samples = ev->adc_sat_samples;
+        }
+    } else {
+        out->sat_history = (uint8_t)DETECT_SAT_HIST_UNKNOWN;
+    }
+}
+
 uint16_t detect_shot_refine(const detect_shot_snap_t *snap,
                             uint32_t cmp_transit_us,
                             uint16_t fragments,
                             uint64_t age_us,
                             float path_mm,
                             detect_shot_refined_t *out) {
-    return refine_interval(snap, cmp_transit_us, fragments, age_us, age_us, path_mm, out);
+    (void)refine_interval(snap, cmp_transit_us, fragments, age_us, age_us, path_mm, out);
+    finalize_sat_history(NULL, out);
+    return out ? out->quality : DQ_NO_ADC;
 }
 
 uint16_t detect_shot_refine_event(const detect_shot_snap_t *snap,
@@ -1770,7 +1865,8 @@ uint16_t detect_shot_refine_event(const detect_shot_snap_t *snap,
     if (!out) return DQ_NO_ADC;
     memset(out, 0, sizeof(*out));
     if (!ev) {
-        out->quality = DQ_NO_ADC;
+        out->quality     = DQ_NO_ADC;
+        out->sat_history = (uint8_t)DETECT_SAT_HIST_UNKNOWN;
         return out->quality;
     }
 
@@ -1778,6 +1874,7 @@ uint16_t detect_shot_refine_event(const detect_shot_snap_t *snap,
     if (!snap || !snap->ch5 || snap->len < 8u || snap->rate_hz == 0u ||
         snap->hw_err || snap->conv_err) {
         out->quality = (uint16_t)(chatter_bit | DQ_NO_ADC);
+        finalize_sat_history(ev, out);
         return out->quality;
     }
 
@@ -1794,6 +1891,7 @@ uint16_t detect_shot_refine_event(const detect_shot_snap_t *snap,
         t_new_min > t_new_max ||
         t_new_max < ev->t_last_fall_min_us) {
         out->quality = (uint16_t)(base_q | DQ_NO_CROSSING);
+        finalize_sat_history(ev, out);
         return out->quality;
     }
 
@@ -1808,11 +1906,14 @@ uint16_t detect_shot_refine_event(const detect_shot_snap_t *snap,
     const uint64_t max_uncert_us = (ev->fragments > 1u) ? cmp_us : (cmp_us / 2u);
     if (uncert_us > max_uncert_us) {
         out->quality = (uint16_t)(base_q | DQ_NO_CROSSING);
+        finalize_sat_history(ev, out);
         return out->quality;
     }
 
-    return refine_interval(snap, ev->cmp_transit_us, ev->fragments,
-                           age_min_us, age_max_us, path_mm, out);
+    (void)refine_interval(snap, ev->cmp_transit_us, ev->fragments,
+                          age_min_us, age_max_us, path_mm, out);
+    finalize_sat_history(ev, out);
+    return out->quality;
 }
 
 static uint32_t isqrt_u64(uint64_t n) {
@@ -1914,6 +2015,7 @@ bool detect_shot_refine_mic_ex(const detect_shot_snap_t *snap,
     uint64_t sum_sq      = 0u;
     size_t   valid_n     = 0u;
     bool     saw_excursion = false;
+    bool     clipped     = false;
     size_t   onset_k     = n;
     for (size_t k = n; k-- > 0u; ) {
         const uint16_t raw = snap->ch7[k];
@@ -1922,6 +2024,7 @@ bool detect_shot_refine_mic_ex(const detect_shot_snap_t *snap,
             continue;
         }
         const uint16_t v   = raw & 0x0FFFu;
+        if (v == 0u || v == 4095u) clipped = true;
         const uint16_t dev = (v >= baseline) ? (uint16_t)(v - baseline)
                                              : (uint16_t)(baseline - v);
         if (dev > peak_dev) peak_dev = dev;
@@ -1948,6 +2051,7 @@ bool detect_shot_refine_mic_ex(const detect_shot_snap_t *snap,
 
     out->valid        = true;
     out->conv_err     = conv_err;
+    out->clipped      = clipped;
     out->baseline     = baseline;
     out->peak_dev     = peak_dev;
     out->rms_x16      = (uint16_t)rms_q4;
@@ -2087,7 +2191,9 @@ static void mic_finish_block(detect_mic_tracker_t *tr) {
         const uint32_t blk_thr = (snr_blk > (uint32_t)tr->cfg.min_dev) ? snr_blk : (uint32_t)tr->cfg.min_dev;
         const bool steady_ok   = ((uint32_t)max_dev <= blk_thr) &&
                                  ((uint32_t)max_dev * 16u <= 4u * (uint32_t)rms16);
-        if (p2p <= tr->cfg.min_dev || steady_ok) {
+        const bool bias_ok     = (blk_dc >= DETECT_MIC_QUIET_BIAS_MIN &&
+                                  blk_dc <= DETECT_MIC_QUIET_BIAS_MAX);
+        if (bias_ok && (p2p <= tr->cfg.min_dev || steady_ok)) {
             if (tr->warmup_blocks == 0u) {
                 tr->dc_mean_q4   = dc_q4;
                 tr->quiet_rms_q4 = rms16;
@@ -2177,6 +2283,7 @@ bool detect_mic_tracker_feed_batch(detect_mic_tracker_t *tr,
                             onset_out->quiet_rms_x16 = tr->quiet_rms_q4;
                             onset_out->thr_peak      = tr->thr_peak;
                             onset_out->rise_us       = 0u;
+                            onset_out->clipped       = (v == 0u || v == 4095u);
                         }
                     }
                 } else if (dev >= tr->thr_pre) {
@@ -2207,6 +2314,7 @@ bool detect_mic_tracker_feed_batch(detect_mic_tracker_t *tr,
                                 onset_out->quiet_rms_x16 = tr->quiet_rms_q4;
                                 onset_out->thr_peak      = tr->thr_peak;
                                 onset_out->rise_us       = (uint16_t)rise_us;
+                                onset_out->clipped       = (v == 0u || v == 4095u);
                             }
                         }
                     } else {
@@ -2232,9 +2340,12 @@ bool detect_mic_tracker_feed_batch(detect_mic_tracker_t *tr,
 
             case DMIC_COOLDOWN_QUIET:
             default:
-                if (emitted && onset_out && dev > onset_out->peak_dev) {
-                    onset_out->peak_dev = dev;
-                    tr->last_peak_dev   = dev;
+                if (emitted && onset_out) {
+                    if (dev > onset_out->peak_dev) {
+                        onset_out->peak_dev = dev;
+                        tr->last_peak_dev   = dev;
+                    }
+                    if (v == 0u || v == 4095u) onset_out->clipped = true;
                 }
                 if (dev < tr->thr_pre) {
                     tr->quiet_run++;

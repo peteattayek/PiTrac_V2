@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Callable, Dict, Optional
+import math
+from typing import Callable, Dict, Optional, Tuple
 
 from models import ShotData
 from sim_interface import (
@@ -21,6 +22,42 @@ logger = logging.getLogger(__name__)
 
 _CLUBS = {"Putter": "putter", "Driver": "driver"}
 _ZERO_CLUB_DATA = dict.fromkeys(("ClubHeadSpeed", "ClubAngleFace", "ClubAnglePath", "ClubHeadSpeedMPH"), 0.0)
+
+
+def validate_shot_for_e6(shot: ShotData) -> Tuple[bool, str]:
+    """Validate finite & non-clamped representable E6 ranges for Board v4 STEREO shots."""
+    fields = (
+        ("speed", getattr(shot, "speed", None)),
+        ("launch_angle", getattr(shot, "launch_angle", None)),
+        ("side_angle", getattr(shot, "side_angle", None)),
+        ("back_spin", getattr(shot, "back_spin", None)),
+        ("side_spin", getattr(shot, "side_spin", None)),
+    )
+    nums: Dict[str, float] = {}
+    for name, raw in fields:
+        if raw is None or isinstance(raw, bool):
+            return False, f"E6 requires finite non-null {name}"
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return False, f"E6 invalid numeric {name}"
+        if not math.isfinite(val):
+            return False, f"E6 non-finite {name}"
+        nums[name] = val
+
+    recon = str(getattr(shot, "reconstruction_mode", "LEGACY") or "LEGACY").upper()
+    if recon == "STEREO":
+        if nums["speed"] < 0.09 or nums["speed"] > 249.9:
+            return False, f"E6 STEREO speed={nums['speed']:.2f} mph out of range [0.09, 249.9]"
+        if nums["back_spin"] < -999.0 or nums["back_spin"] > 19999.0:
+            return False, f"E6 STEREO back_spin={nums['back_spin']:.0f} out of range [-999, 19999]"
+        if nums["side_spin"] < -5999.0 or nums["side_spin"] > 5999.0:
+            return False, f"E6 STEREO side_spin={nums['side_spin']:.0f} out of range [-5999, 5999]"
+        if nums["launch_angle"] < -20.0 or nums["launch_angle"] > 85.0:
+            return False, f"E6 STEREO launch_angle={nums['launch_angle']:.2f} out of range [-20, 85]"
+        if abs(nums["side_angle"]) > 75.0:
+            return False, f"E6 STEREO side_angle={nums['side_angle']:.2f} out of range [-75, 75]"
+    return True, ""
 
 
 def build_ball_data(shot: ShotData) -> Dict[str, object]:
@@ -97,7 +134,14 @@ class E6Sim(TcpSim):
         await self._set_status(STATUS_ERROR, detail)
         self._teardown_socket()
 
-    async def send_shot(self, shot: ShotData) -> SendOutcome:
+    def validate_shot(self, shot: ShotData) -> Tuple[bool, str]:
+        return validate_shot_for_e6(shot)
+
+    async def send_shot(
+        self,
+        shot: ShotData,
+        pre_send_check: Optional[Callable[[ShotData], Tuple[bool, str]]] = None,
+    ) -> SendOutcome:
         if not self.armed:
             logger.warning("E6 shot not sent: E6 is not armed")
             return SendOutcome(SEND_NOT_SENT, "E6 is not armed")
@@ -105,6 +149,17 @@ class E6Sim(TcpSim):
             return SendOutcome(SEND_NOT_SENT, "E6 not connected")
         if self._sending:
             return SendOutcome(SEND_NOT_SENT, "Another E6 shot is in progress")
+        ok, reason = self.validate_shot(shot)
+        if not ok:
+            logger.warning(f"E6 withheld shot {getattr(shot, 'event_key', '')}: {reason}")
+            return SendOutcome(SEND_NOT_SENT, reason)
+        if pre_send_check is not None:
+            fresh_ok, fresh_reason = pre_send_check(shot)
+            if not fresh_ok:
+                logger.warning(
+                    f"E6 withheld shot {getattr(shot, 'event_key', '')} before SetBallData: {fresh_reason}"
+                )
+                return SendOutcome(SEND_NOT_SENT, fresh_reason or "withheld before SetBallData")
         self._sending = True
         writer = self._writer
         delay = self.inter_message_delay_ms / 1000
@@ -114,6 +169,13 @@ class E6Sim(TcpSim):
                 await asyncio.sleep(delay)
                 if self._writer is not writer or not self.armed:
                     return SendOutcome(SEND_NOT_SENT, "E6 lost connection/arm before SendShot")
+                if pre_send_check is not None:
+                    fresh_ok, fresh_reason = pre_send_check(shot)
+                    if not fresh_ok:
+                        logger.warning(
+                            f"E6 withheld shot {getattr(shot, 'event_key', '')} before {message['Type']}: {fresh_reason}"
+                        )
+                        return SendOutcome(SEND_NOT_SENT, fresh_reason or f"withheld before {message['Type']}")
                 await self._send_or_reconnect(message)
             await self._set_armed(False)
             return SendOutcome(SEND_SENT)

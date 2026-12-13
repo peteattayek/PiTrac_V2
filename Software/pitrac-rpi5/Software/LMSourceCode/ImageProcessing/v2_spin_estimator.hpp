@@ -26,6 +26,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <vector>
 
 namespace golf_sim::v4 {
 
@@ -41,6 +42,7 @@ struct SpinQualityMetrics {
 
 struct SpinGateConfig {
     double max_step_angle_deg = 65.0;   // Reject rotational wrap ambiguity (> ~60-75 deg/step)
+    double max_plausible_spin_rpm = 14000.0;  // Single-interval aliasing bound (Finding 03)
     float min_match_score = 0.50f;
     double min_texture_score = 0.15;
     double max_overlap_fraction = 0.10;
@@ -111,9 +113,58 @@ bool PassesSpinPreGates(
     const SpinGateConfig& gates = {},
     std::string* reason_out = nullptr);
 
+// Exact proper SO(3) matrix invariant check (finite entries, R^T*R == I, det == +1).
+bool IsValidProperRotationMatrix(
+    const Mat3d& R,
+    double ortho_tol = 1e-3,
+    double det_tol = 1e-3);
+
 // Estimate world-frame spin from one same-camera ball pair.
 SpinEstimateResult EstimateSameCameraSpin(
     const SameCameraSpinInput& input,
     const SpinGateConfig& gates = {});
+
+// Finding 03: True when 6 * max_plausible_spin_rpm * dt >= (360 - max_step_angle_deg), meaning
+// high-spin 360-deg wrap aliases below max_step_angle_deg cannot be ruled out on a single interval.
+bool IsSingleIntervalSpinAliased(double dt_sec, const SpinGateConfig& gates = {});
+
+// Resolve 2*pi*k wrap branches across two unequal same-camera intervals when dt is aliased.
+SpinEstimateResult ResolveMultiIntervalSpinWrap(
+    const SameCameraSpinInput& primary_in,
+    const SpinEstimateResult& primary_est,
+    const SameCameraSpinInput& secondary_in,
+    const SpinEstimateResult& secondary_est,
+    const SpinGateConfig& gates = {},
+    double max_geodesic_err_deg = 12.0);
+
+// Finding 04: Full 3D angular-velocity disagreement norm |omega_a - omega_b| in RPM (includes rifle component).
+double SpinOmegaDifferenceRpm3D(const SpinEstimateResult& a, const SpinEstimateResult& b);
+
+// SO(3) geodesic error (deg) between predicted rotation exp(omega * dt) and observed step on `input`.
+double So3SpinPredictionErrorDeg(const SameCameraSpinInput& input, const Vec3d& omega_world_rad_s);
+
+// Finding 18: Pure C++20 wide-search distinct-peak uniqueness evaluator shared with spin_surface.
+struct WidePeakCandidate {
+    Mat3d R = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+    float score = -1.0f;
+    bool is_extra_seed = false;
+};
+
+struct WideUniquenessResult {
+    bool unique_lock = false;
+    Mat3d best_R = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+    float best_score = -1.0f;
+    float second_best_score = -1.0f;
+    float peak_margin = 0.0f;
+    int distinct_competitors_evaluated = 0;
+    bool winner_from_extra_seed = false;
+};
+
+WideUniquenessResult EvaluateWidePeakUniqueness(
+    const std::vector<WidePeakCandidate>& refined_peaks,
+    const std::vector<WidePeakCandidate>& coarse_candidates,
+    float min_score,
+    float min_margin,
+    double distinct_peak_deg = 15.0);
 
 }  // namespace golf_sim::v4

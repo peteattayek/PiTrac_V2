@@ -25,6 +25,8 @@ public:
         float scale;
         int x_offset;
         int y_offset;
+        float scale_x = 1.0f;
+        float scale_y = 1.0f;
     };
 
     struct PerformanceMetrics {
@@ -45,6 +47,7 @@ public:
         bool use_fp16_packing = true;
         bool is_single_class_model = true;
         int num_classes = 1;
+        bool use_realized_axis_scales = false;
     };
 
     explicit NCNNDetector(const Config& config);

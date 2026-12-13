@@ -14,7 +14,8 @@ that happens.
 | `tests/test_shutdown_hook.sh` | — (not installed) | Tests the hook against sample mount tables; any Linux, no GPIO |
 | `90-pitrac-persistent.conf` | `/etc/systemd/journald.conf.d/` | Keeps the journal across power cycles (8.6) |
 | `pitrac_link.py` | `/usr/local/bin/pitrac-link` | The serial link to the RP2354: status, and **firmware updates** (below) |
-| `tests/test_pitrac_link.py` | — (not installed) | Tests the link tool against a simulated board; any machine with Python 3 |
+| `tests/test_pitrac_link.py` | — (not installed) | Tests the link tool against a simulated board; any machine with Python 3 (self-contained with `tests/fixtures/golden_fixtures_v1.74.json`) |
+| `tests/fixtures/golden_fixtures_v1.74.json` | — (not installed) | Canonical 1.74 wire golden fixtures (`10` cases, `42` CRC-16 frames) used by `tests/test_pitrac_link.py` |
 | `install.sh` | — | Installs the four, enables the unit, and checks `config.txt` |
 
 Two lines in `/boot/firmware/config.txt` are also needed, and `install.sh` only checks for them:
@@ -75,10 +76,15 @@ In short:
 `src/link_proto.h`).
 
 ```bash
-pitrac-link ping          # board : PiTrac RP2354, protocol 4, version 1.23
+pitrac-link ping          # board : PiTrac RP2354, protocol 5, version 1.74
 pitrac-link info          # version, build stamp, A/B partition, boot type
-pitrac-link status        # power state, fault, +5V_IN
+pitrac-link status        # power state, fault, +5V_IN, idle mic tap counter
 pitrac-link hist          # the board's halt telemetry (its `hist`)
+pitrac-link shot-last     # last shot report (Protocol 5, 0x05)
+pitrac-link shot-mic      # last shot mic telemetry (Protocol 5, 0x06)
+pitrac-link caps          # 1.74+ capability & boot session discovery (0x07)
+pitrac-link sup-status    # 1.74+ fresh supervised & SAFE_OFF_PROVEN status (0x08)
+pitrac-link shot-ext      # 1.74+ extended shot provenance & observables (0x0A)
 pitrac-link upd-status    # a staged update, and how the last one ended
 ```
 
@@ -220,8 +226,9 @@ pitrac-link cli-cancel 5eed0001:12        # how a command ended, or cancel it if
 - **Output is checked.** Every chunk carries its offset, and the end carries the total and a
   CRC. If any was lost on the way, the exit is 4, even though the command ran. The board's USB
   console still has all of it.
-- **One at a time on the board.** While a command runs, the board reads nothing else from the
-  link but that command's own `CLI_ABORT`.
+- **One at a time on the board.** While a command runs, the board never dispatches a nested CLI
+  command; it reads only that command's own `CLI_ABORT` (plus, from image 1.74 during a
+  supervised calibration, read-only `LINK_SUP_STATUS`, `SUP_OP_HEARTBEAT`, and `SUP_OP_CANCEL`).
 - **Procedural rules still apply to Pi software:** nothing conductive near D12, eyes away from
   the LED bank, the 30 % open-load stop on a strobe staircase (`HANDOFF.md` §3).
 - **Exit codes of `cli`:**
@@ -312,7 +319,7 @@ its own USB-C: that supply would feed the board's switched +5 V rail through J8.
    `console=serial0,115200`, remove it with `sudo sed -i 's/console=serial0,115200 //'
    /boot/firmware/cmdline.txt`. Then `cat /boot/firmware/cmdline.txt` names neither `serial0`
    nor `ttyAMA0`.
-4. From the PC, in `Hardware\firmware`: `scp -r pi <user>@<hostname>.local:~/pitrac-pi`.
+4. From the PC, in `Hardware\firmware`: `scp -r pi <user>@<hostname>.local:~/pitrac-pi` (self-contained, including `tests/fixtures/golden_fixtures_v1.74.json` — nothing needs to be copied from `captures/`).
 
 ```bash
 # on the Pi, in ~/pitrac-pi
@@ -336,7 +343,7 @@ backup that has been restored and booted once before the Pi is seated.
 | The board's shutdown request, by hand: a female-female jumper from header pin 37 (GPIO26) to pin 39 (GND) for ~0.5 s. GPIO26 is an input with a pull-up, so this is a key press | the Pi starts an orderly shutdown within ~1 s. A menu, or nothing, means the request will not work on the board (see "Desktop images" below) |
 | `sudo sh /usr/lib/systemd/system-shutdown/pitrac-rpi5-on.shutdown check` | `pitrac: NOT safe -- / (/dev/mmcblk0p2) is still writable: would leave RPI5_ON (GPIO22) high`. That is the right answer on a running system: it shows the hook reads this image's mount table. `check` never touches GPIO22 |
 | `sh tests/test_shutdown_hook.sh`, in this folder | `21 cases, 0 failed` |
-| `python3 -m unittest discover -s tests -p test_pitrac_link.py`, in this folder | For 1.23 expect `Ran 141 tests` and `OK` in a Pi checkout with firmware sources. Without `src/`, four table comparisons skip. On Windows six need POSIX. Tests include the real process with closed/full pipes, SIGINT sweeps, and exact diagnostics, wire order and fake-board state on retry and transport failures. No test runs the real `systemctl poweroff`. |
+| `python3 -m unittest discover -s tests -p test_pitrac_link.py`, in this folder | For 1.74 expect `Ran 153 tests` and `OK` in a checkout with firmware sources (including all 42 golden-wire frames from self-contained `tests/fixtures/golden_fixtures_v1.74.json`, requiring nothing from `captures/`). Without `src/`, four table comparisons skip. On Windows six need POSIX. Tests include the real process with closed/full pipes, SIGINT sweeps, and exact diagnostics, wire order and fake-board state on retry and transport failures. No test runs the real `systemctl poweroff`. |
 | `ls -l /dev/ttyAMA0` (after the reboot with `dtparam=uart0=on`), then `sudo fuser /dev/ttyAMA0` | the device exists, and `fuser` prints nothing: no console or getty holds it |
 | `pinctrl get 14-15` | GPIO14 is `TXD0` and GPIO15 is `RXD0`: UART0 is on header pins 8 and 10 |
 | `groups` | includes `dialout`, so `pitrac-link` can open `/dev/ttyAMA0` without `sudo` |

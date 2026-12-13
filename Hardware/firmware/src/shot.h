@@ -87,11 +87,12 @@ typedef enum {
 
 const char *shot_clip_mode_name(shot_clip_mode_t m);
 
-// 1.72-B: Club-aware ch7 acoustic backup trigger policy (runtime-only; opt-in).
+// 1.72-B / 1.74: ch7 acoustic trigger policy (runtime-only; opt-in).
 typedef enum {
-    SHOT_MIC_OFF = 0,       // ch7 diagnostic scoring and acoustic backup disabled
-    SHOT_MIC_LOG,           // post-shot diagnostic onset logging only (default)
+    SHOT_MIC_OFF = 0,       // ch7 diagnostic scoring and acoustic backup disabled (OPTICAL_ONLY)
+    SHOT_MIC_LOG,           // post-shot diagnostic onset logging only (default; OPTICAL_MIC_LOG)
     SHOT_MIC_BACKUP,        // streaming ch7 onset + grace countdown with optical priority
+    SHOT_MIC_ONLY,          // 1.74: explicit opt-in beam-off acoustic-only trigger (DRY & LIVE)
     SHOT_MIC__COUNT
 } shot_mic_mode_t;
 
@@ -111,6 +112,100 @@ typedef enum {
 #define SHOT_MIC_GRACE_DRIVER_US      4500u // 1.73 reference club preset: Driver
 #define SHOT_MIC_GRACE_IRON_US        6500u // 1.73 reference club preset: Iron
 #define SHOT_MIC_GRACE_WEDGE_US       8500u // 1.73 reference club preset: Wedge
+#define SHOT_MIC_WARMUP_MAX_US     2000000u // 1.74: bounded mic warmup readiness ceiling (2.0 s)
+#define SHOT_MIC_ONLY_SNAP_GROUPS     1024u // 1.74: 8.192 ms ch7 snapshot preserved pre-BURST (A9)
+
+// 1.74: Extended per-attempt trigger, profile, fallback, and timing-origin enums
+// (exact wire values frozen in INTERFACE_CONTRACT_v1.74.md).
+typedef enum {
+    SHOT_TRIG_SRC_NONE = 0,
+    SHOT_TRIG_SRC_OPTICAL = 1,
+    SHOT_TRIG_SRC_MIC_BACKUP = 2,
+    SHOT_TRIG_SRC_MIC_ONLY = 3,
+    SHOT_TRIG_SRC_PROBE = 4,
+    SHOT_TRIG_SRC_TEST = 5,
+} shot_trig_source_t;
+
+typedef enum {
+    SHOT_MIC_DEC_NONE = 0,
+    SHOT_MIC_DEC_OFF = 1,
+    SHOT_MIC_DEC_DIAG_LOG_ONLY = 2,
+    SHOT_MIC_DEC_OPTICAL_BEFORE_GRACE = 3,
+    SHOT_MIC_DEC_OPTICAL_IN_GRACE = 4,
+    SHOT_MIC_DEC_BACKUP_GRACE_EXPIRED = 5,
+    SHOT_MIC_DEC_MIC_ONLY_TRIGGERED = 6,
+    SHOT_MIC_DEC_NOT_READY = 7,
+    SHOT_MIC_DEC_OVERRUN_CANCELLED = 8,
+    SHOT_MIC_DEC_SLOW_REJECTED = 9,
+    SHOT_MIC_DEC_CONV_ERR_REJECTED = 10,
+    SHOT_MIC_DEC_NO_ONSET = 11,
+} shot_mic_decision_t;
+
+typedef enum {
+    SHOT_PROF_REQ_LUT = 0,
+    SHOT_PROF_REQ_SHORT = 1,
+    SHOT_PROF_REQ_MIXED = 2,
+    SHOT_PROF_REQ_UPSTREAM_DRIVER = 3,
+    SHOT_PROF_REQ_UPSTREAM_PUTTER = 4,
+    SHOT_PROF_REQ_CUSTOM = 5,
+    SHOT_PROF_REQ_MIC_DRIVER = 6,
+    SHOT_PROF_REQ_MIC_IRON = 7,
+    SHOT_PROF_REQ_MIC_WEDGE = 8,
+    SHOT_PROF_REQ_MIC_SHORT = 9,
+    SHOT_PROF_REQ_MIC_MIXED = 10,
+    SHOT_PROF_REQ_MIC_PUTTER = 11,
+    SHOT_PROF_REQ_MIC_CUSTOM = 12,
+    SHOT_PROF_REQ_PROBE = 13,
+    SHOT_PROF_REQ_TEST = 14,
+    SHOT_PROF_REQ_NONE = 0xFFu,
+} shot_prof_req_t;
+
+typedef enum {
+    SHOT_PROF_EXEC_NONE = 0,
+    SHOT_PROF_EXEC_LUT = 1,
+    SHOT_PROF_EXEC_SHORT = 2,
+    SHOT_PROF_EXEC_MIXED = 3,
+    SHOT_PROF_EXEC_UPSTREAM_DRIVER = 4,
+    SHOT_PROF_EXEC_UPSTREAM_PUTTER = 5,
+    SHOT_PROF_EXEC_CUSTOM = 6,
+    SHOT_PROF_EXEC_PROBE = 7,
+    SHOT_PROF_EXEC_TEST = 8,
+} shot_prof_exec_t;
+
+typedef enum {
+    SHOT_FB_NONE = 0,
+    SHOT_FB_LUT_MISSING_BIN = 1,
+    SHOT_FB_LUT_FLAGGED_BIN = 2,
+    SHOT_FB_SPEED_INVALID = 3,
+    SHOT_FB_INTERVAL_UNCERTAIN = 4,
+    SHOT_FB_SATURATED_CLIP = 5,
+    SHOT_FB_SAT_HISTORY_UNKNOWN = 6,
+    SHOT_FB_WINDOW_CLIP_PUTTER = 7,
+    SHOT_FB_MIC_BACKUP_GRACE = 8,
+    SHOT_FB_DELIBERATE_UPSTREAM = 9,
+    SHOT_FB_CUSTOM_REFUSED = 10,
+} shot_fallback_reason_t;
+
+typedef enum {
+    SHOT_DELAY_REF_NONE = 0,
+    SHOT_DELAY_REF_OPTICAL_FALL = 1,
+    SHOT_DELAY_REF_MIC_ONSET = 2,
+    SHOT_DELAY_REF_TEST_OR_PROBE = 3,
+} shot_delay_ref_t;
+
+typedef enum {
+    SHOT_SPEED_Q_UNAVAILABLE = 0,
+    SHOT_SPEED_Q_CERTIFIED_OPTICAL = 1,
+    SHOT_SPEED_Q_UNCERTAIN_INTERVAL = 2,
+    SHOT_SPEED_Q_CLIPPED_ESTIMATE = 3,
+    SHOT_SPEED_Q_NA_NON_OPTICAL = 4,
+} shot_speed_qual_t;
+
+const char *shot_prof_req_name(uint8_t p);
+const char *shot_prof_exec_name(uint8_t p);
+const char *shot_fallback_reason_name(uint8_t r);
+const char *shot_sat_history_name(uint8_t h);
+const char *shot_trig_source_name(uint8_t s);
 
 const char *shot_mic_mode_name(shot_mic_mode_t m);
 const char *shot_mic_backup_pat_name(shot_mic_backup_pat_t p);
@@ -211,7 +306,14 @@ void shot_get_runtime_cfg(shot_runtime_cfg_t *out);
 void shot_set_runtime_cfg(const shot_runtime_cfg_t *rt);
 void shot_apply_runtime_cfg(shot_cfg_t *dst, const shot_runtime_cfg_t *rt);
 void shot_set_runtime_options(uint16_t high, uint16_t low, uint32_t timeout_us);
+bool shot_set_cfg_checked(const shot_cfg_t *cfg);
 void shot_set_cfg(const shot_cfg_t *cfg);
+// 1.74 (Rev 07): Flash-restore entry point called by config_store.c cfg_apply_shot().
+// Refuses to silently activate an empty CUSTOM mode across reboot; latches
+// shot_custom_restore_blocked() until a valid custom profile is loaded or
+// another valid pattern mode is explicitly selected.
+void shot_restore_cfg(const shot_cfg_t *cfg);
+bool shot_custom_restore_blocked(void);
 
 // F7/F8: Monitored post-beam-on optical baseline settling criteria in HPF_TRACK
 // before live `shot arm live` enters SHOT_ARMED and asserts READY. Because the
@@ -334,6 +436,8 @@ typedef enum {
     SHOT_DISARM_ARMED_DRIFT_FAULT,
     SHOT_DISARM_ARMED_HOLD_LOST,
     SHOT_DISARM_ARMED_HW_ERR,
+    SHOT_DISARM_MIC_WARMUP_TIMEOUT,
+    SHOT_DISARM_SUPERVISED_END,
     SHOT_DISARM__COUNT
 } shot_disarm_reason_t;
 
@@ -457,11 +561,209 @@ typedef struct {
     float                 clip_plan_speed_mps; // derated planning speed when clip_plan_used, else 0
     detect_shot_mic_t     mic;            // diagnostic / streaming ch7 mic onset scoring
     bool                  mic_backup_triggered; // 1.72-B: fired via ch7 acoustic backup (no optical pass)
-    bool                  probe;          // 1.72-D: fired via live hardware-synced `shot probe`
-    shot_mic_backup_pat_t mic_backup_pat; // 1.72-B: backup pattern when mic_backup_triggered
-    uint32_t              mic_grace_us;   // 1.72-B: configured grace window when mic_backup_triggered
-    int32_t               mic_onset_lead_us; // 1.72-B: onset lead before trigger (us)
+    bool                  mic_only_triggered;   // 1.74: fired via beam-off ch7 acoustic-only mode
+    bool                  probe;                // 1.72-D: fired via live hardware-synced `shot probe`
+    shot_mic_backup_pat_t mic_backup_pat;       // 1.72-B/1.74: acoustic pattern when mic_backup or mic_only
+    uint32_t              mic_grace_us;         // 1.72-B: configured grace window when mic_backup_triggered
+    int32_t               mic_onset_lead_us;    // 1.72-B: onset lead before trigger (us)
+
+    // 1.74: Supervised correlation, truthful provenance, applied beam duty & observables
+    uint32_t              sup_session_id;       // 0 if unsupervised/legacy
+    uint32_t              attempt_gen;          // 0 if unsupervised/legacy
+    uint8_t               trigger_mode_req;     // shot_mic_mode_t (0..3) or 0xFF
+    uint8_t               trigger_source;       // shot_trig_source_t
+    uint8_t               mic_decision;         // shot_mic_decision_t
+    uint8_t               profile_requested;    // shot_prof_req_t
+    uint8_t               profile_executed;     // shot_prof_exec_t (NONE when refused/unfired)
+    uint8_t               fallback_reason;      // shot_fallback_reason_t
+    uint8_t               first_delay_time_ref; // shot_delay_ref_t
+    uint8_t               speed_quality_code;   // shot_speed_qual_t
+    uint16_t              arm_beam_cfg_pm;      // configured beam duty permille at arm (0..250, 0xFFFF unknown)
+    uint16_t              arm_beam_applied_pm;  // applied PWM duty permille at arm (controller evidence != LED light)
+    uint16_t              trig_beam_applied_pm; // applied PWM duty permille at trigger
+    uint16_t              mic_rise_us;          // streaming mic pre->peak rise (0xFFFF if none)
+    uint32_t              mic_onset_t_ms;       // boot ms of streaming mic onset (0xFFFFFFFF if none)
+    uint32_t              warmup_ms;            // arm -> READY ms (0xFFFFFFFF if N/A)
+    uint32_t              trigger_latency_us;   // onset/fall -> SHOT_TRIGGERED us (0xFFFFFFFF if N/A)
+    uint32_t              recovery_ms;          // prior shot end -> READY ms (0xFFFFFFFF if N/A)
+    uint16_t              evidence_flags;       // LINK_SHOT_EXT evidence_flags bitmask
+    uint16_t              watched_pulse_mask;   // bit k = 1 iff pulse k was watched (<= 30 ms LIVE)
+    uint16_t              unwatched_pulse_mask; // bit k = 1 iff pulse k was unwatched Phase B tail
+    uint8_t               n_pulses_watched;
+    uint8_t               n_pulses_unwatched;
 } shot_result_t;
+
+// ---------------------------------------------------------------------------
+// 1.74: Firmware-Owned Supervised Single-Detected-Shot Lifecycle (Scope B)
+// ---------------------------------------------------------------------------
+#define SHOT_SUP_EXT_VERSION      1u
+#define SHOT_SUP_LEASE_MIN_MS     1000u
+#define SHOT_SUP_LEASE_MAX_MS    15000u
+#define SHOT_SUP_CAL_MIN_MS       2000u
+#define SHOT_SUP_CAL_MAX_MS      20000u
+#define SHOT_SUP_CONFIRM_MIN_MS   2000u
+#define SHOT_SUP_CONFIRM_MAX_MS  30000u
+#define SHOT_SUP_TTL_MIN_MS       2000u
+#define SHOT_SUP_TTL_MAX_MS      60000u
+
+typedef enum {
+    SHOT_SUP_IDLE = 0,
+    SHOT_SUP_CALIBRATING = 1,
+    SHOT_SUP_WAIT_CONFIRM = 2,
+    SHOT_SUP_AUTHORIZED = 3,
+    SHOT_SUP_TERMINAL = 4,
+} shot_sup_state_t;
+
+typedef enum {
+    SHOT_SUP_KIND_NONE = 0,
+    SHOT_SUP_KIND_DRY_ONCE = 1,
+    SHOT_SUP_KIND_LIVE_ONCE = 2,
+} shot_sup_kind_t;
+
+typedef enum {
+    SHOT_SUP_TERM_NONE = 0,
+    SHOT_SUP_TERM_SHOT_COMPLETED = 1,
+    SHOT_SUP_TERM_SHOT_REFUSED = 2,
+    SHOT_SUP_TERM_SHOT_CAM_TIMEOUT = 3,
+    SHOT_SUP_TERM_SHOT_ABORTED_OR_ENGINE = 4,
+    SHOT_SUP_TERM_CANCELLED_BY_OWNER = 5,
+    SHOT_SUP_TERM_OWNER_SILENT = 6,
+    SHOT_SUP_TERM_TRANSPORT_DISCONNECTED = 7,
+    SHOT_SUP_TERM_PHASE_EXPIRED = 8,
+    SHOT_SUP_TERM_SESSION_TTL_EXPIRED = 9,
+    SHOT_SUP_TERM_FAULT_LATCHED = 10,
+    SHOT_SUP_TERM_CAL_FAILED = 11,
+    SHOT_SUP_TERM_ARM_DISARMED_AUTO = 12,
+    SHOT_SUP_TERM_MANUAL_LIVE_LOST = 13,
+} shot_sup_term_t;
+
+typedef enum {
+    SHOT_SUP_OUT_ACCEPTED = 0,
+    SHOT_SUP_OUT_COMPLETED_IDEMPOTENT = 1,
+    SHOT_SUP_OUT_REFUSED = 2,
+} shot_sup_outcome_t;
+
+typedef enum {
+    SHOT_SUP_OK = 0x00,
+    SHOT_SUP_E_UNSUPPORTED_VERSION = 0x81,
+    SHOT_SUP_E_UNSUPPORTED_MODE    = 0x82,
+    SHOT_SUP_E_STATE               = 0x83,
+    SHOT_SUP_E_BOOT_MISMATCH       = 0x84,
+    SHOT_SUP_E_CUSTOM_INVALID      = 0x85,
+    SHOT_SUP_E_CAL_NOT_PROVEN      = 0x86,
+    SHOT_SUP_E_EXPIRED             = 0x87,
+    SHOT_SUP_E_DUPLICATE_AUTH      = 0x88,
+    SHOT_SUP_E_DUTY_MISMATCH       = 0x89,
+    SHOT_SUP_E_PARAM_RANGE         = 0x8A,
+    SHOT_SUP_E_PRECONDITION        = 0x8B,
+    SHOT_SUP_E_ARM_REFUSED         = 0x8C,
+    SHOT_SUP_E_SESSION_MISMATCH    = 0x8D,
+} shot_sup_err_t;
+
+#define SHOT_SUP_AF_CAL_PROVEN       0x01u
+#define SHOT_SUP_AF_CONFIRM_PENDING  0x02u
+#define SHOT_SUP_AF_AUTH_ACTIVE      0x04u
+#define SHOT_SUP_AF_AUTH_CONSUMED    0x08u
+#define SHOT_SUP_AF_CUSTOM_VALID     0x10u
+#define SHOT_SUP_AF_CUSTOM_RBLK      0x20u
+#define SHOT_SUP_AF_MIC_READY        0x40u
+#define SHOT_SUP_AF_SAFE_OFF_PROVEN  0x80u
+
+#define SHOT_SUP_HW_RAILS_READY      0x0001u
+#define SHOT_SUP_HW_PI_PRESENT_FSM   0x0002u
+#define SHOT_SUP_HW_PI_3V3_SENSED    0x0004u
+#define SHOT_SUP_HW_STROBE_LIVE      0x0008u
+#define SHOT_SUP_HW_STROBE_GATE_NZ   0x0010u
+#define SHOT_SUP_HW_STROBE_PULSE_HI  0x0020u
+#define SHOT_SUP_HW_GPIO27_DEFEATED  0x0040u
+#define SHOT_SUP_HW_BEAM_ENABLED     0x0080u
+#define SHOT_SUP_HW_READY_PIN        0x0100u
+#define SHOT_SUP_HW_CAM_TRIG_HIGH    0x0200u
+#define SHOT_SUP_HW_SHOT_BUSY        0x0400u
+#define SHOT_SUP_HW_WDOG_ARMED       0x0800u
+
+#define SHOT_EV_ARM_BEAM_EN          0x0001u
+#define SHOT_EV_TRIG_BEAM_EN         0x0002u
+#define SHOT_EV_BEAM_EVER_ON_ARMED   0x0004u
+#define SHOT_EV_MIC_RING_PRESERVED   0x0008u
+#define SHOT_EV_MIC_CLIPPED          0x0010u
+#define SHOT_EV_MIC_WARMUP_OK        0x0020u
+#define SHOT_EV_LIVE_FIRED           0x0040u
+#define SHOT_EV_READBACK_COVERED     0x0080u
+#define SHOT_EV_LOAD_MATCHED         0x0100u
+#define SHOT_EV_SPEED_CERTIFIED      0x0200u
+#define SHOT_EV_RING_GEN_BOUND_SAT   0x0400u
+#define SHOT_EV_SUPERVISED           0x0800u
+
+typedef struct {
+    uint8_t  ext_version;
+    uint32_t boot_session_id;
+    uint32_t sup_session_id;
+    uint32_t attempt_gen;
+    uint8_t  sup_state;
+    uint8_t  sup_kind;
+    uint8_t  req_trigger_mode;
+    uint8_t  terminal_reason;
+    uint8_t  auth_flags;
+    uint16_t hw_state_flags;
+    uint8_t  power_state;
+    uint8_t  fault_code;
+    uint8_t  shot_state;
+    uint8_t  shot_disarm_reason;
+    uint8_t  strobe_live_exit;
+    uint16_t strobe_gate_cmd;
+    uint16_t strobe_gate_hw;
+    uint16_t beam_cfg_duty_pm;
+    uint16_t beam_applied_duty_pm;
+    uint32_t uptime_ms;
+    uint32_t lease_rem_ms;
+    uint32_t phase_rem_ms;
+    uint32_t ttl_rem_ms;
+    uint32_t bound_shot_seq;
+    uint32_t auth_nonce;
+} shot_sup_status_t;
+
+typedef struct {
+    uint8_t  ext_version;
+    uint8_t  sup_kind;
+    uint8_t  req_trigger_mode;
+    uint8_t  req_mic_pat;         // 0..6 or 0xFF = keep current
+    uint8_t  req_flags;
+    uint32_t boot_session_id;
+    uint32_t owner_lease_ms;
+    uint32_t cal_timeout_ms;
+    uint32_t confirm_timeout_ms;
+    uint32_t session_ttl_ms;
+} shot_sup_begin_req_t;
+
+typedef struct {
+    uint8_t  ext_version;
+    uint8_t  req_trigger_mode;
+    uint8_t  req_live;            // 0 = DRY, 1 = LIVE
+    uint32_t boot_session_id;
+    uint32_t sup_session_id;
+    uint32_t auth_nonce;
+    uint16_t expected_beam_duty_pm; // 0 required for MIC_ONLY; 0..250 for optical
+    uint8_t  req_pattern_mode;    // 0..4 or 0xFF
+    uint8_t  req_mic_pat;         // 0..6 or 0xFF
+} shot_sup_confirm_req_t;
+
+void     shot_set_boot_session(uint32_t boot_session_id);
+uint32_t shot_boot_session(void);
+uint32_t shot_sup_active_id(void);     // zero outside an active owner session
+bool     shot_sup_calibrating(void);
+void     shot_sup_cal_failed(void);
+void     shot_sup_on_transport_disconnect(void);
+void     shot_sup_get_status(shot_sup_status_t *out);
+shot_sup_err_t shot_sup_begin(const shot_sup_begin_req_t *req, shot_sup_outcome_t *out_outcome, shot_sup_status_t *out_st);
+shot_sup_err_t shot_sup_cal_done(uint8_t ext_ver, uint32_t boot_id, uint32_t sup_id, shot_sup_outcome_t *out_outcome, shot_sup_status_t *out_st);
+shot_sup_err_t shot_sup_confirm(const shot_sup_confirm_req_t *req, shot_sup_outcome_t *out_outcome, shot_sup_status_t *out_st);
+shot_sup_err_t shot_sup_heartbeat(uint8_t ext_ver, uint32_t boot_id, uint32_t sup_id, shot_sup_outcome_t *out_outcome, shot_sup_status_t *out_st);
+shot_sup_err_t shot_sup_cancel(uint8_t ext_ver, uint32_t boot_id, uint32_t sup_id, shot_sup_outcome_t *out_outcome, shot_sup_status_t *out_st);
+const char *shot_sup_state_name(shot_sup_state_t s);
+const char *shot_sup_term_name(shot_sup_term_t t);
+uint16_t shot_beam_cfg_duty_permille(void);
+uint16_t shot_beam_applied_duty_permille(void);
 
 // Start a test shot. Returns at once. false: refused and nothing was driven;
 // *out says why. true: running -- poll shot_busy(), then shot_last().

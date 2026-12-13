@@ -293,6 +293,31 @@ async def test_ball_data_is_clamped_to_the_e6_ranges():
 
 
 @pytest.mark.asyncio
+async def test_stereo_shot_out_of_e6_range_is_withheld_without_clamping():
+    fake = _FakeE6()
+    await fake.start()
+    sim = await _armed(fake, inter_message_delay_ms=0)
+    shot = ShotData(
+        speed=120.0,
+        launch_angle=12.0,
+        side_angle=0.0,
+        back_spin=25000,
+        side_spin=0,
+        reconstruction_mode="STEREO",
+    )
+    ok, reason = sim.validate_shot(shot)
+    assert ok is False
+    assert "back_spin" in reason
+    outcome = await sim.send_shot(shot)
+    assert outcome.status == "not_sent"
+    await asyncio.sleep(0.05)
+    await sim.disconnect()
+    await fake.stop()
+
+    assert "SetBallData" not in fake.types()
+
+
+@pytest.mark.asyncio
 async def test_messages_sharing_a_segment_or_split_across_reads_are_all_handled():
     fake = _FakeE6()
     await fake.start()
@@ -369,3 +394,57 @@ async def test_disconnect_does_not_wait_forever_on_a_peer_that_stopped_reading()
 
     writer.transport.abort.assert_called_once()
     assert sim.status == "off"
+
+
+@pytest.mark.asyncio
+async def test_e6_post_sleep_pre_send_check_aborts_before_send_shot():
+    from sim_interface import SEND_NOT_SENT
+
+    fake = _FakeE6()
+    await fake.start()
+    try:
+        # 1) Retire during first inter-message delay (after SetBallData, before SetClubData/SendShot)
+        sim1 = await _armed(fake, inter_message_delay_ms=50)
+        allowed1 = [True]
+
+        async def _retire_first():
+            await asyncio.sleep(0.015)
+            allowed1[0] = False
+
+        retirer1 = asyncio.create_task(_retire_first())
+        out1 = await sim1.send_shot(
+            ShotData(speed=102.0, launch_angle=12.0, side_angle=0.0, back_spin=2600, side_spin=0),
+            pre_send_check=lambda _s: (allowed1[0], "CROSS_SESSION_WITHHELD" if not allowed1[0] else ""),
+        )
+        await retirer1
+        await asyncio.sleep(0.03)
+        assert out1.status == SEND_NOT_SENT
+        assert out1.detail == "CROSS_SESSION_WITHHELD"
+        assert "SetBallData" in fake.types()
+        assert "SetClubData" not in fake.types()
+        assert "SendShot" not in fake.types()
+        await sim1.disconnect()
+
+        # 2) Retire on 3rd check (during second 50 ms delay after SetClubData, before SendShot)
+        fake.messages.clear()
+        sim2 = await _armed(fake, inter_message_delay_ms=50)
+        checks = [0]
+
+        def _fail_before_send_shot(_s):
+            checks[0] += 1
+            if checks[0] >= 3:
+                return False, "CROSS_SESSION_WITHHELD"
+            return True, ""
+
+        out2 = await sim2.send_shot(
+            ShotData(speed=104.0, launch_angle=12.5, side_angle=0.0, back_spin=2650, side_spin=0),
+            pre_send_check=_fail_before_send_shot,
+        )
+        await asyncio.sleep(0.03)
+        assert out2.status == SEND_NOT_SENT
+        assert "SetBallData" in fake.types()
+        assert "SetClubData" in fake.types()
+        assert "SendShot" not in fake.types()
+        await sim2.disconnect()
+    finally:
+        await fake.stop()

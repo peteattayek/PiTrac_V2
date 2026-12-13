@@ -34,10 +34,27 @@ class ShotData:
     trigger_kind: str = "DETECTED"          # DETECTED | TEST | DARK | REPLAY | FAULT | DUPLICATE
     strobe_mode: str = "LIVE"               # LIVE | DRY
     reconstruction_mode: str = "LEGACY"     # LEGACY | MONO_ESTIMATE | STEREO
+    trajectory_model: str = "AIRBORNE_BALLISTIC"
     publish_eligible: bool = True
     metric_validity: Dict[str, bool] = field(
         default_factory=lambda: {"speed": True, "vla": True, "hla": True, "spin": True}
     )
+    # Phase 2 metrology provenance & 3D spin / velocity reference / staleness (Findings 10+F8, 21, 14)
+    rifle_spin: Optional[int] = None
+    total_spin: Optional[float] = None
+    effective_2d_spin: Optional[float] = None
+    omega_world_rad_s: Optional[List[float]] = None
+    spin_projection_basis: str = ""
+    spin_source: str = ""
+    velocity_reference: str = ""
+    first_observed_pulse_slot: Optional[int] = None
+    first_observed_midpoint_us: Optional[float] = None
+    observed_span_us: Optional[float] = None
+    p0_world_m: Optional[List[float]] = None
+    session_id: Optional[str] = None
+    captured_unix_ms: Optional[int] = None
+    captured_utc: Optional[str] = None
+    stale_for_sim: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

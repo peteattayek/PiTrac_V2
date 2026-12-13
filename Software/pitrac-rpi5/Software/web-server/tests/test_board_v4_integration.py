@@ -11,8 +11,9 @@ import pathlib
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 WEB_DIR = pathlib.Path(__file__).resolve().parents[1]
 if str(WEB_DIR) not in sys.path:
@@ -1253,6 +1254,11 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         self.assertIn("strobe live off", happy_cmds)
         self.assertIn("release_lease", happy_ops)
 
+        r_rounded = mgr_happy.run_guided_strobe_calibration(confirm_live_cal=True, target_amps=8.96, step_pause_sec=0.0)
+        self.assertTrue(r_rounded["ok"], r_rounded)
+        self.assertEqual(r_rounded["data"]["cal"]["target_amps"], 9.0)
+        self.assertEqual(happy_cmds.count("strobe cal 9.0"), 2)
+
     def test_strobe_prof_preview_and_ota_image_management(self) -> None:
         import hashlib
 
@@ -1441,6 +1447,8 @@ class TestBoardV4WebIntegration(unittest.TestCase):
             {"world_3d_rms_mm": 4.2},
             {"t_10": [0.005, 0.0, 0.0]},
             {"R_10": [[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]},
+            {"R_10": [[1.0, 0.045, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]},
+            {"R_world_from_cam0": [[1.0, 0.045, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]},
         ):
             bad = dict(valid_stereo)
             bad.update(bad_patch)
@@ -1464,6 +1472,59 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         self.assertTrue(changed)
         self.assertEqual(cfg.get_config("gs_config.board_v4.calibration.cam0.intrinsics")["status"], "invalidated")
         self.assertEqual(cfg.get_config("gs_config.board_v4.calibration.stereo")["status"], "invalidated")
+
+    def test_world_only_preserves_active_stereo_and_rolls_back_on_invalid_result(self) -> None:
+        import json
+        from unittest.mock import patch
+        from config_manager import ConfigurationManager
+        from v2_camera_manager import V2CameraManager
+
+        cfg = ConfigurationManager(self.db)
+        mgr = V2CameraManager(charuco_dir=str(self.root / "charuco"))
+        self.assertEqual(mgr.solve_and_import_world_only(cfg)["error"], "STEREO_REQUIRED")
+        stereo = dict(status="validated", pose_disjoint=True, holdout_rms_px=0.23, world_3d_rms_mm=0.4,
+                      R_10=[[1, 0, 0], [0, 1, 0], [0, 0, 1]], t_10=[-0.22, 0, 0],
+                      R_world_from_cam0=[[1, 0, 0], [0, 0, 1], [0, -1, 0]], t_world_cam0=[0, -0.7, 0.2])
+        for i, role in enumerate(("CAM0", "CAM1")):
+            mono = import_v2_intrinsics_through_config(cfg, role, {
+                "status": "validated", "camera_role": role, "image_size": [1600, 1400],
+                "camera_matrix": [[2380, 0, 800], [0, 2380, 700], [0, 0, 1]], "dist_coeffs": [0] * 5,
+                "holdout_validation": {"pose_disjoint": True, "rms_px": 0.2},
+                "physical_witness": {"i2c_bus": 10 + i, "module_id": role, "lens_id": "6mm", "focus_mark": "F3"},
+            })
+            stereo[f"cam{i}_calibration_revision"] = mono["calibration_revision"]
+            stereo[f"cam{i}_witness"] = mono["physical_witness"]
+        old = import_v2_stereo_through_config(cfg, stereo)
+        self.assertEqual(mgr.solve_and_import_world_only(cfg)["error"], "WORLD_STEREO_POSE_REQUIRED")
+        for role in ("cam0", "cam1"):
+            path = mgr.charuco_dir / "world" / role / "frame_0000.raw12"
+            path.parent.mkdir(parents=True)
+            path.write_bytes(role.encode())
+
+        def worker(script, args, *, output_path):
+            self.assertIn("--world-only", args)
+            self.assertNotIn("--stereo", args)
+            def staged(flag):
+                return pathlib.Path(args[args.index(flag) + 1])
+            self.assertEqual(json.loads(staged("--existing-stereo").read_text()), old)
+            for role in ("cam0", "cam1"):
+                self.assertEqual(staged("--world-" + role).read_bytes(), role.encode())
+            return dict(old, world_only_recalibrated=True, t_world_cam0=[0.1, -0.8, 0.2]), None
+
+        key = "gs_config.board_v4.calibration.stereo"
+        with patch.object(mgr, "_run_calibrator_subprocess", side_effect=worker):
+            result = mgr.solve_and_import_world_only(cfg)
+        self.assertTrue(result["ok"], result)
+        active = cfg.get_config(key)
+        self.assertEqual(active["t_world_cam0"], [0.1, -0.8, 0.2])
+        self.assertEqual(cfg.get_config(key + "_previous"), old)
+        for field in ("R_10", "t_10", "holdout_rms_px", "cam0_calibration_revision", "cam1_calibration_revision"):
+            self.assertEqual(active[field], old[field])
+        for bad in (dict(active, status="fitted"), dict(active, t_10=[0.22, 0, 0])):
+            with patch.object(mgr, "_run_calibrator_subprocess", return_value=(bad, None)):
+                self.assertEqual(mgr.solve_and_import_world_only(cfg)["error"], "VALIDATION_REJECTED")
+            self.assertEqual(cfg.get_config(key), active)
+            self.assertEqual(cfg.get_config(key + "_previous"), old)
 
     def test_swap_cameras_forwarding_and_calibration_invalidation(self) -> None:
         from config_manager import ConfigurationManager
@@ -1559,6 +1620,118 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         cam_mgr.capture_snapshot(camera="both", exposure_us=25000, yolo=False)
         self.assertTrue(seen_reqs[-1]["swap_cameras"])
 
+    def test_live_once_full_calibration_to_original_camera_and_verified_off(self):
+        boardd = WEB_DIR.parent / "boardd"
+        sys.path[:0] = [str(boardd), str(boardd / "tests")]
+        from pitrac_boardd import daemon, leases, pitrac_link as pl
+        from test_pitrac_boardd import SingleShotPort
+
+        board = SingleShotPort()
+        now = [1000]
+        core = daemon.BoardDaemonCore(lambda: pl.Link(board, timeout=0.02, tries=2), self.root / "once",
+                                      beam_duty_pct=15, clock_ms=lambda: now[0])
+        core.connect_and_reconcile()
+        cam = leases.PeerIdentity(101, 101, 201, leases.PeerRole.CAM, conn_id=8)
+        web = leases.PeerIdentity(102, 102, 202, leases.PeerRole.WEB, conn_id=9)
+        other = leases.PeerIdentity(101, 101, 201, leases.PeerRole.CAM, conn_id=10)
+        mgr = V2BoardManager(rpc_fn=lambda req: core.handle_request(web, req))
+
+        def call(who, op, **params):
+            return core.handle_request(who, {"op": op, "params": params})
+
+        def start():
+            lid = call(cam, "acquire_lease", kind="SHOT_SESSION")["data"]["lease_id"]
+            self.assertTrue(call(cam, "set_cameras_ready", ready=True)["ok"])
+            self.assertTrue(call(cam, "register_live_once", beam_duty_pct=15, require_ready_ball=False)["ok"])
+            return lid, mgr.get_status()["live_once"]["request_id"]
+
+        def calibrate(token):
+            return mgr.run_guided_strobe_calibration(confirm_live_cal=True, live_once_id=token, step_pause_sec=0)
+
+        lid, token = start()
+        self.assertFalse(calibrate("a" * 32)["ok"])
+        self.assertNotIn("strobe live on confirm", board.executed_commands)
+        result = calibrate(token)
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(result["data"]["awaiting_confirmation"])
+        self.assertFalse(result["disarmed"])
+        core.on_client_disconnect(web)
+        self.assertEqual(core.leases.exclusive_lease.lease_id, lid)
+        self.assertTrue(core.leases.exclusive_lease.owner.same_connection(cam))
+        self.assertNotIn("strobe live off", board.executed_commands)
+        self.assertTrue(core._reconcile_latch_path.exists())
+        self.assertFalse(call(cam, "verify_live_readiness")["ok"])
+        self.assertFalse(mgr.confirm_live_once(token)["ok"])
+        request = mgr.get_status()["live_once"]["request_id"]
+        self.assertTrue(mgr.confirm_live_once(request)["ok"])
+        self.assertFalse(mgr.confirm_live_once(request)["ok"])
+        self.assertFalse(call(other, "verify_live_readiness")["ok"])
+        self.assertTrue(call(cam, "verify_live_readiness")["data"]["attested"])
+        self.assertFalse(call(cam, "arm_shot", strobe_live=True, beam_duty_pct=10)["ok"])
+        first = call(cam, "arm_shot", strobe_live=True, beam_duty_pct=15)
+        self.assertTrue(first["ok"], first)
+        self.assertTrue(first["data"]["beam_duty_verified"])
+        self.assertFalse(call(cam, "arm_shot", strobe_live=True, beam_duty_pct=15)["ok"])
+        self.assertTrue(call(cam, "disarm_live_for_sleep")["data"]["verified"])
+        self.assertFalse(call(cam, "arm_shot", strobe_live=True, beam_duty_pct=15)["ok"])
+        self.assertFalse(core._reconcile_latch_path.exists())
+        self.assertTrue(call(cam, "release_lease", lease_id=lid)["ok"])
+
+        for failure in ("expired", "timer", "lost_camera", "lost_during_cal", "bad_evidence",
+                        "wrong_gate", "reset_before_arm", "unverified_off"):
+            with self.subTest(failure=failure):
+                lid, token = start()
+                if failure == "lost_during_cal":
+                    self.assertTrue(call(web, "acquire_lease", kind="SUPERVISED_CAL", live_once_id=token)["ok"])
+                    self.assertTrue(call(web, "run_supervised_cli", command="strobe live on confirm")["ok"])
+                    core.on_client_disconnect(cam)
+                    self.assertIn("strobe live off", board.executed_commands[-3:])
+                    self.assertFalse(call(web, "run_supervised_cli", command="strobe gate 0")["ok"])
+                    core.on_client_disconnect(web)
+                    continue
+                if failure == "wrong_gate":
+                    original = board.cli_overrides["strobe"]
+                    board.cli_overrides["strobe"] = original.replace("compare 437", "compare 438")
+                    failed = calibrate(token)
+                    self.assertFalse(failed["ok"])
+                    self.assertTrue(failed["disarmed"], failed)
+                    board.cli_overrides["strobe"] = original
+                    core.on_client_disconnect(cam)
+                    continue
+                self.assertTrue(calibrate(token)["ok"])
+                if failure == "expired":
+                    now[0] += 30001
+                    self.assertEqual(mgr.get_status()["live_once"]["phase"], "ended")
+                elif failure == "timer":
+                    # Fire the scheduled callback with no further client traffic.
+                    timer = core._live_once.timer
+                    timer.function()
+                    self.assertIn("strobe live off", board.executed_commands[-3:])
+                    self.assertFalse(core._reconcile_latch_path.exists())
+                elif failure == "lost_camera":
+                    core.on_client_disconnect(cam)
+                elif failure == "reset_before_arm":
+                    self.assertTrue(mgr.confirm_live_once(mgr.get_status()["live_once"]["request_id"])["ok"])
+                    self.assertTrue(call(cam, "verify_live_readiness")["data"]["attested"])
+                    board.session += 1
+                    self.assertFalse(call(cam, "arm_shot", strobe_live=True, beam_duty_pct=15)["ok"])
+                elif failure == "bad_evidence":
+                    self.assertTrue(mgr.confirm_live_once(mgr.get_status()["live_once"]["request_id"])["ok"])
+                    board.cli_overrides["strobe live"] = board.cli_overrides["strobe live"].replace("level 462", "level 463")
+                    self.assertFalse(call(cam, "verify_live_readiness")["data"]["attested"])
+                else:
+                    board.cli_overrides["strobe live off"] = "REFUSED: unknown\n"
+                core.on_client_disconnect(cam)
+                self.assertFalse(core.leases.shot_armed)
+                must_reconcile = failure in ("reset_before_arm", "unverified_off")
+                self.assertEqual(core.leases.reconcile_required, must_reconcile)
+                self.assertEqual(core._reconcile_latch_path.exists(), must_reconcile)
+                self.assertEqual(board.executed_commands.count("shot arm live"), 1)
+                self.assertIn("strobe live off", board.executed_commands[-5:])
+                if failure == "reset_before_arm":
+                    self.assertFalse(call(cam, "acquire_lease", kind="SHOT_SESSION")["ok"])
+                    self.assertTrue(call(web, "reconcile")["ok"])
+
     def test_phase_b_board_manager_beam_duty_and_poweroff_rpcs(self):
         """Phase B + Finding 05: V2BoardManager -> real BoardDaemonCore wire-contract integration test."""
         from v2_board_manager import V2BoardManager
@@ -1603,6 +1776,588 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         self.assertTrue(ok_pw["ok"], ok_pw)
         self.assertEqual(ok_pw["data"]["poweroff_status"], "requested")
         self.assertTrue(ok_pw["data"]["poweroff_requested"])
+
+    def test_phase2_hit_fields_stereo_range_ledger_and_staleness_firewall(self) -> None:
+        from sims.gspro_sim import GSProSim
+
+        sim_mgr = SimManager(self.sim_repo)
+        gspro = GSProSim(host="127.0.0.1", port=921)
+        gspro._status = STATUS_CONNECTED
+        sim_mgr._sims = {"sim-gspro": gspro}
+
+        # 1) Findings 10+F8 + 21 + 14 fields round-trip & Finding 12 STEREO range withhold -> WITHHELD ledger.
+        payload = {
+            "shot_id": 1700000101000,
+            "event_key": "sess-p2:seq1",
+            "session_id": "sess-live",
+            "captured_unix_ms": 1700000101000,
+            "captured_utc": "2026-12-13T12:00:00Z",
+            "stale_for_sim": False,
+            "result_type": 7,
+            "speed_mps": 100.0,  # ~223.7 mph -> STEREO out of GSPro [0, 200] range
+            "launch_angle": 12.0,
+            "side_angle": 1.5,
+            "back_spin": 2800,
+            "side_spin": -250,
+            "rifle_spin": 420.0,
+            "total_spin": 2842.0,
+            "effective_2d_spin": 2811.0,
+            "omega_world_rad_s": [12.0, 290.0, -26.0],
+            "spin_projection_basis": "MEASURED_HORIZONTAL_VELOCITY",
+            "spin_source": "STEREO",
+            "velocity_reference": "FIRST_OBSERVED_PULSE_MIDPOINT",
+            "first_observed_pulse_slot": 1,
+            "first_observed_midpoint_us": 250.0,
+            "observed_span_us": 4500.0,
+            "p0_world_m": [0.01, 0.02, 0.03],
+            "trigger_kind": "DETECTED",
+            "strobe_mode": "LIVE",
+            "reconstruction_mode": "STEREO",
+            "trajectory_model": "AIRBORNE_BALLISTIC",
+            "publish_eligible": True,
+            "metric_validity": {"speed": True, "vla": True, "hla": True, "spin": True},
+        }
+        shot, _, _ = parse_hit_payload(payload, "Hit")
+        self.assertEqual(shot.rifle_spin, 420.0)
+        self.assertEqual(shot.total_spin, 2842.0)
+        self.assertEqual(shot.effective_2d_spin, 2811.0)
+        self.assertEqual(shot.omega_world_rad_s, [12.0, 290.0, -26.0])
+        self.assertEqual(shot.spin_projection_basis, "MEASURED_HORIZONTAL_VELOCITY")
+        self.assertEqual(shot.velocity_reference, "FIRST_OBSERVED_PULSE_MIDPOINT")
+        self.assertEqual(shot.first_observed_pulse_slot, 1)
+        self.assertEqual(shot.first_observed_midpoint_us, 250.0)
+        self.assertEqual(shot.observed_span_us, 4500.0)
+        self.assertEqual(shot.p0_world_m, [0.01, 0.02, 0.03])
+        self.assertEqual(shot.session_id, "sess-live")
+
+        res_oor = asyncio.run(
+            admit_and_dispatch_hit(
+                body=payload,
+                result_type_str="Hit",
+                session_repo=self.session_repo,
+                shot_repo=self.shot_repo,
+                ledger_repo=self.ledger_repo,
+                sim_manager=sim_mgr,
+                dispatch_inline=True,
+                strict_board_v4=True,
+                active_session_id="sess-live",
+                now_unix_ms=1700000102000,
+            )
+        )
+        self.assertTrue(res_oor["admitted"])
+        self.assertEqual(res_oor["pending_sim_ids"], [])
+        ledger_oor = {r["simulator_id"]: r for r in self.ledger_repo.list_for_event("sess-p2:seq1")}
+        self.assertEqual(ledger_oor["sim-gspro"]["state"], "WITHHELD")
+
+        # 2) Finding 14: > 15s stale shot AND cross-session shot persist to DB/ledger with WITHHELD & 0 dispatches.
+        stale_payload = dict(payload, speed_mps=50.0, event_key="sess-p2:stale", shot_id=1700000101001)
+        res_stale = asyncio.run(
+            admit_and_dispatch_hit(
+                body=stale_payload,
+                result_type_str="Hit",
+                session_repo=self.session_repo,
+                shot_repo=self.shot_repo,
+                ledger_repo=self.ledger_repo,
+                sim_manager=sim_mgr,
+                dispatch_inline=True,
+                strict_board_v4=True,
+                active_session_id="sess-live",
+                now_unix_ms=1700000125000,  # +24s > 15s max_sim_age_ms
+            )
+        )
+        self.assertTrue(res_stale["admitted"])
+        self.assertTrue(res_stale["shot_data"].stale_for_sim)
+        self.assertFalse(res_stale["shot_data"].publish_eligible)
+        self.assertIsNotNone(self.shot_repo.get_event("sess-p2:stale"))
+        self.assertEqual(
+            {r["simulator_id"]: r for r in self.ledger_repo.list_for_event("sess-p2:stale")}["sim-gspro"]["state"],
+            "WITHHELD",
+        )
+
+        x_payload = dict(payload, speed_mps=50.0, event_key="sess-p2:xsess", session_id="sess-prior", shot_id=1700000101002)
+        res_x = asyncio.run(
+            admit_and_dispatch_hit(
+                body=x_payload,
+                result_type_str="Hit",
+                session_repo=self.session_repo,
+                shot_repo=self.shot_repo,
+                ledger_repo=self.ledger_repo,
+                sim_manager=sim_mgr,
+                dispatch_inline=True,
+                strict_board_v4=True,
+                active_session_id="sess-live",
+                now_unix_ms=1700000102000,
+            )
+        )
+        self.assertTrue(res_x["admitted"])
+        self.assertTrue(res_x["shot_data"].stale_for_sim)
+        self.assertFalse(res_x["shot_data"].publish_eligible)
+        self.assertEqual(
+            {r["simulator_id"]: r for r in self.ledger_repo.list_for_event("sess-p2:xsess")}["sim-gspro"]["state"],
+            "WITHHELD",
+        )
+
+    def test_phase2_http_shot_result_strict_validation_400_vs_422_and_withhold(self) -> None:
+        import os
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        import server as server_module
+        from db.database import Database as DbCls
+        from config_manager import ConfigurationManager
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            prof = root / "hardware-profile.conf"
+            marker = root / "v4-provisioned"
+            db_path = root / "v4_http.db"
+            prof.write_text("HARDWARE_PROFILE=board_v4\nBOARD_VERSION=4\nV2_POWER_CONTRACT=1\n", encoding="utf-8")
+            marker.write_text("1\n", encoding="utf-8")
+
+            db_init = DbCls(db_path)
+            ConfigurationManager(db_init).set_config("gs_config.strobing.kConnectionBoardVersion", "4")
+            db_init.close()
+
+            env = {
+                "PITRAC_HARDWARE_PROFILE_FILE": str(prof),
+                "PITRAC_V4_MARKER_FILE": str(marker),
+                "TESTING": "true",
+                "PITRAC_OPERATOR_TOKEN_FILE": str(root / "missing_op.token"),
+                "PITRAC_INTERNAL_TOKEN_FILE": str(root / "missing_int.token"),
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(server_module, "DB_PATH", db_path),
+                patch.object(server_module, "IMAGES_DIR", root / "images"),
+            ):
+                srv = server_module.PiTracServer()
+                fake_sim = FakeSimConnector("sim-gspro")
+                srv.sim_manager._sims = {"sim-gspro": fake_sim}
+                client = TestClient(srv.app)
+
+                # Missing event_key stays HTTP 422.
+                self.assertEqual(client.post("/api/internal/shot-result", json={"result_type": 7}).status_code, 422)
+
+                # Malformed / non-finite Board v4 JSON payloads -> HTTP 400 and zero DB rows!
+                for bad in (
+                    {"result_type": 7, "event_key": "k1", "speed_mps": "not-a-number"},
+                    {"result_type": 7, "event_key": "k2", "side_spin": True},
+                    {"result_type": 7, "event_key": "k3", "reconstruction_mode": "BOGUS"},
+                    {"result_type": 7, "event_key": "k4", "p0_world_m": [1.0, 2.0]},
+                    {"result_type": 7, "event_key": "k-shotid", "shot_id": True},
+                    {"result_type": 7, "event_key": "k-shotid-f", "shot_id": "2.0"},
+                    {"result_type": 7, "event_key": "k-nomode", "speed_mps": 45.0},
+                    {"result_type": 7, "event_key": "k-imgs", "images": 123},
+                ):
+                    r_bad = client.post("/api/internal/shot-result", json=bad)
+                    self.assertEqual(r_bad.status_code, 400, (bad, r_bad.text))
+
+                r_nan = client.post(
+                    "/api/internal/shot-result",
+                    content='{"result_type":7,"event_key":"k5","speed_mps":NaN}',
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(r_nan.status_code, 400)
+                self.assertEqual(srv.session_repo.list(), [])
+
+                # MONO_ESTIMATE and MAT_ROLLING return HTTP 200, persist in DB, and withhold from sims.
+                for key, extras in (
+                    ("k-mono", {"reconstruction_mode": "MONO_ESTIMATE", "trajectory_model": "AIRBORNE_BALLISTIC"}),
+                    ("k-roll", {"reconstruction_mode": "STEREO", "trajectory_model": "MAT_ROLLING"}),
+                ):
+                    ok_body = {
+                        "result_type": 7,
+                        "event_key": key,
+                        "speed_mps": 40.0,
+                        "launch_angle": 12.0,
+                        "side_angle": 0.0,
+                        "back_spin": 2000,
+                        "side_spin": 0,
+                        "trigger_kind": "DETECTED",
+                        "strobe_mode": "LIVE",
+                        "publish_eligible": True,
+                        "metric_validity": {"speed": True, "vla": True, "hla": True, "spin": True},
+                        **extras,
+                    }
+                    r_ok = client.post("/api/internal/shot-result", json=ok_body)
+                    self.assertEqual(r_ok.status_code, 200, r_ok.text)
+                    self.assertIsNotNone(srv.shot_repo.get_event(key))
+                    ledger = {row["simulator_id"]: row for row in srv.sim_delivery_ledger.list_for_event(key)}
+                    self.assertEqual(ledger["sim-gspro"]["state"], "WITHHELD")
+
+                self.assertEqual(fake_sim.sent_shots, [])
+
+                # Valid live shot under session_id="sess-A" delivers once; after LM stop/restart
+                # retires sess-A, a delayed retry with session_id="sess-A" persists as WITHHELD.
+                valid_a = {
+                    "result_type": 7,
+                    "event_key": "k-sess-a-1",
+                    "session_id": "sess-A",
+                    "captured_unix_ms": int(time.time() * 1000),
+                    "speed_mps": 50.0,
+                    "launch_angle": 12.0,
+                    "side_angle": 0.5,
+                    "back_spin": 2600,
+                    "side_spin": -100,
+                    "trigger_kind": "DETECTED",
+                    "strobe_mode": "LIVE",
+                    "reconstruction_mode": "STEREO",
+                    "trajectory_model": "AIRBORNE_BALLISTIC",
+                    "publish_eligible": True,
+                    "metric_validity": {"speed": True, "vla": True, "hla": True, "spin": True},
+                }
+                r_a1 = client.post("/api/internal/shot-result", json=valid_a)
+                self.assertEqual(r_a1.status_code, 200, r_a1.text)
+                self.assertEqual(len(fake_sim.sent_shots), 1)
+                srv._retire_active_lm_session()
+                r_a2 = client.post("/api/internal/shot-result", json=dict(valid_a, event_key="k-sess-a-delayed"))
+                self.assertEqual(r_a2.status_code, 200, r_a2.text)
+                self.assertIsNotNone(srv.shot_repo.get_event("k-sess-a-delayed"))
+                ledger_a2 = {row["simulator_id"]: row for row in srv.sim_delivery_ledger.list_for_event("k-sess-a-delayed")}
+                self.assertEqual(ledger_a2["sim-gspro"]["state"], "WITHHELD")
+                self.assertEqual(len(fake_sim.sent_shots), 1)
+
+                client.close()
+                srv.db.close()
+
+    def test_phase2_r2_f4_f5_dispatch_recheck_authoritative_session_and_required_mode(self) -> None:
+        import os
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        import server as server_module
+        from db.database import Database as DbCls
+        from config_manager import ConfigurationManager
+        from shot_admission import InvalidShotPayloadError
+        from sims.gspro_sim import GSProSim
+
+        # 1) P2-F5: Missing reconstruction_mode in strict_board_v4 NEVER falls back to LEGACY clamping.
+        sim_mgr = SimManager(self.sim_repo)
+        gspro = GSProSim(host="127.0.0.1", port=921)
+        gspro._status = STATUS_CONNECTED
+        sim_mgr._sims = {"sim-gspro": gspro}
+        no_mode_body = {
+            "event_key": "p2f5:no-mode",
+            "speed_mps": 95.0,
+            "launch_angle": 12.0,
+            "side_angle": 0.0,
+            "back_spin": 2500,
+            "side_spin": 0,
+            "trigger_kind": "DETECTED",
+            "strobe_mode": "LIVE",
+            "publish_eligible": True,
+            "metric_validity": {"speed": True, "vla": True, "hla": True, "spin": True},
+        }
+        with self.assertRaises(InvalidShotPayloadError):
+            asyncio.run(
+                admit_and_dispatch_hit(
+                    body=no_mode_body,
+                    result_type_str="Hit",
+                    session_repo=self.session_repo,
+                    shot_repo=self.shot_repo,
+                    ledger_repo=self.ledger_repo,
+                    sim_manager=sim_mgr,
+                    strict_board_v4=True,
+                )
+            )
+        ok_unspec, _ = SimManager.evaluate_shot_eligibility(
+            ShotData(
+                speed=95.0, launch_angle=12.0, side_angle=0.0, back_spin=2500, side_spin=0,
+                reconstruction_mode="UNSPECIFIED",
+            )
+        )
+        self.assertFalse(ok_unspec)
+
+        # 2) P2-F4 (Case 1 & Case 2): Admitted at age 14,900 ms then delayed +201 ms OR session retired BEFORE dispatch -> WITHHELD!
+        fake = FakeSimConnector("sim-gspro")
+        sim_mgr._sims = {"sim-gspro": fake}
+        clock = [1_700_000_014_900]
+        base_ok = dict(no_mode_body, speed_mps=50.0, reconstruction_mode="STEREO", session_id="sess-X", captured_unix_ms=1_700_000_000_000)
+
+        scheduled_coros: List[Any] = []
+        r_age = asyncio.run(
+            admit_and_dispatch_hit(
+                body=dict(base_ok, event_key="p2f4:age-slip"),
+                result_type_str="Hit",
+                session_repo=self.session_repo,
+                shot_repo=self.shot_repo,
+                ledger_repo=self.ledger_repo,
+                sim_manager=sim_mgr,
+                dispatch_inline=False,
+                background_scheduler=scheduled_coros.append,
+                strict_board_v4=True,
+                active_session_id="sess-X",
+                now_unix_ms_fn=lambda: clock[0],
+            )
+        )
+        self.assertEqual(r_age["pending_sim_ids"], ["sim-gspro"])
+        clock[0] += 201  # Now 15,101 ms old when background dispatch actually executes!
+        asyncio.run(scheduled_coros.pop(0))
+        self.assertEqual(len(fake.sent_shots), 0)
+        self.assertEqual(
+            {r["simulator_id"]: r for r in self.ledger_repo.list_for_event("p2f4:age-slip")}["sim-gspro"]["state"],
+            "WITHHELD",
+        )
+
+        # Case 2: Admit fresh, retire session via session_validator BEFORE queued dispatch runs -> WITHHELD!
+        clock[0] = 1_700_000_001_000
+        sess_alive = [True]
+        r_ret = asyncio.run(
+            admit_and_dispatch_hit(
+                body=dict(base_ok, event_key="p2f4:retire-before-send"),
+                result_type_str="Hit",
+                session_repo=self.session_repo,
+                shot_repo=self.shot_repo,
+                ledger_repo=self.ledger_repo,
+                sim_manager=sim_mgr,
+                dispatch_inline=False,
+                background_scheduler=scheduled_coros.append,
+                strict_board_v4=True,
+                active_session_id="sess-X",
+                now_unix_ms_fn=lambda: clock[0],
+                session_validator=lambda _s: (sess_alive[0], "" if sess_alive[0] else "CROSS_SESSION_WITHHELD"),
+            )
+        )
+        self.assertEqual(r_ret["pending_sim_ids"], ["sim-gspro"])
+        sess_alive[0] = False
+        asyncio.run(scheduled_coros.pop(0))
+        self.assertEqual(len(fake.sent_shots), 0)
+        self.assertEqual(
+            {r["simulator_id"]: r for r in self.ledger_repo.list_for_event("p2f4:retire-before-send")}["sim-gspro"]["state"],
+            "WITHHELD",
+        )
+
+        # 3) P2-F4 (Case 3 & 4): Authoritative session_B cannot be displaced by unseen delayed shot from older session_A!
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            prof = root / "hardware-profile.conf"
+            marker = root / "v4-provisioned"
+            db_path = root / "v4_p2f4.db"
+            prof.write_text("HARDWARE_PROFILE=board_v4\nBOARD_VERSION=4\nV2_POWER_CONTRACT=1\n", encoding="utf-8")
+            marker.write_text("1\n", encoding="utf-8")
+            db_init = DbCls(db_path)
+            ConfigurationManager(db_init).set_config("gs_config.strobing.kConnectionBoardVersion", "4")
+            db_init.close()
+            env = {
+                "PITRAC_HARDWARE_PROFILE_FILE": str(prof),
+                "PITRAC_V4_MARKER_FILE": str(marker),
+                "TESTING": "true",
+                "PITRAC_OPERATOR_TOKEN_FILE": str(root / "missing_op.token"),
+                "PITRAC_INTERNAL_TOKEN_FILE": str(root / "missing_int.token"),
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(server_module, "DB_PATH", db_path),
+                patch.object(server_module, "IMAGES_DIR", root / "images"),
+            ):
+                srv = server_module.PiTracServer()
+                fake_http_sim = FakeSimConnector("sim-gspro")
+                srv.sim_manager._sims = {"sim-gspro": fake_http_sim}
+                client = TestClient(srv.app)
+                try:
+                    self.assertEqual(
+                        client.post("/api/internal/power-heartbeat", json={"event": "session_start", "detail": "sess-B"}).status_code,
+                        200,
+                    )
+                    now_unix = int(time.time() * 1000)
+                    shot_b1 = dict(base_ok, result_type=7, event_key="k-b1", session_id="sess-B", captured_unix_ms=now_unix)
+                    shot_a_late = dict(base_ok, result_type=7, event_key="k-a-late", session_id="sess-A", captured_unix_ms=now_unix)
+                    shot_b2 = dict(base_ok, result_type=7, event_key="k-b2", session_id="sess-B", captured_unix_ms=now_unix)
+
+                    self.assertEqual(client.post("/api/internal/shot-result", json=shot_b1).status_code, 200)
+                    self.assertEqual(len(fake_http_sim.sent_shots), 1)
+
+                    # Delayed unseen shot from sess-A MUST be WITHHELD and MUST NOT displace sess-B!
+                    self.assertEqual(client.post("/api/internal/shot-result", json=shot_a_late).status_code, 200)
+                    self.assertEqual(len(fake_http_sim.sent_shots), 1)
+                    self.assertEqual(srv._active_lm_session_id, "sess-B")
+                    self.assertEqual(
+                        {r["simulator_id"]: r for r in srv.sim_delivery_ledger.list_for_event("k-a-late")}["sim-gspro"]["state"],
+                        "WITHHELD",
+                    )
+
+                    # Genuine subsequent shot from sess-B MUST still deliver!
+                    self.assertEqual(client.post("/api/internal/shot-result", json=shot_b2).status_code, 200)
+                    self.assertEqual(len(fake_http_sim.sent_shots), 2)
+                finally:
+                    client.close()
+                    srv.db.close()
+
+        # 4) Direct SimManager.dispatch_admitted_shot time.time() fallback when pre_send_check=None
+        expired_shot = ShotData(
+            speed=110.0, launch_angle=12.0, side_angle=0.0, back_spin=2500, side_spin=0,
+            reconstruction_mode="STEREO", captured_unix_ms=1_000_000,
+        )
+        withheld_calls: List[Any] = []
+        class _LedgerSpy:
+            def claim_for_dispatch(self, _ek: str, _sid: str) -> bool:
+                raise AssertionError("claim_for_dispatch must NOT run on expired shot")
+            def mark_withheld(self, ek: str, sid: str, reason: str) -> None:
+                withheld_calls.append((ek, sid, reason))
+
+        asyncio.run(sim_mgr.dispatch_admitted_shot("p2f4:direct-time", expired_shot, ["sim-gspro"], _LedgerSpy()))
+        self.assertEqual(len(withheld_calls), 1)
+        self.assertEqual(withheld_calls[0][0], "p2f4:direct-time")
+        self.assertEqual(len(fake.sent_shots), 0)
+
+    def test_phase2_r3_post_claim_connector_sleeps_and_missing_provenance_withheld(self) -> None:
+        from sims.ogs_sim import OGSSim
+        from sims.e6_sim import E6Sim
+        from sims.gspro_sim import GSProSim
+
+        class _MemWriter:
+            def __init__(self) -> None:
+                self.chunks: List[bytes] = []
+                self.closed = False
+
+            def write(self, data: bytes) -> None:
+                self.chunks.append(bytes(data))
+
+            async def drain(self) -> None:
+                return None
+
+            def close(self) -> None:
+                self.closed = True
+
+            def payload_text(self) -> str:
+                return b"".join(self.chunks).decode("utf-8", errors="replace")
+
+        base_body = {
+            "speed_mps": 50.0,
+            "launch_angle": 12.0,
+            "side_angle": 0.5,
+            "back_spin": 2600,
+            "side_spin": -100,
+            "trigger_kind": "DETECTED",
+            "strobe_mode": "LIVE",
+            "reconstruction_mode": "STEREO",
+            "trajectory_model": "AIRBORNE_BALLISTIC",
+            "publish_eligible": True,
+            "metric_validity": {"speed": True, "vla": True, "hla": True, "spin": True},
+            "session_id": "sess-live-r3",
+        }
+
+        # 1) OGS post-claim 100 ms gap expiry + session retire -> 0 bytes written, ledger WITHHELD.
+        async def _run_ogs_case() -> Tuple[str, str]:
+            ogs = OGSSim(host="127.0.0.1", port=3111, keepalive_sec=999)
+            writer = _MemWriter()
+            ogs._writer = writer
+            ogs._status = STATUS_CONNECTED
+            loop = asyncio.get_running_loop()
+            ogs._last_send = loop.time()  # Force full ~100 ms _MIN_SEND_GAP_SEC sleep
+
+            sim_mgr = SimManager(self.sim_repo)
+            sim_mgr._sims = {"sim-ogs": ogs}
+            clock = [1_700_000_014_950]  # Age = 14,950 ms at claim
+            active_sess = ["sess-live-r3"]
+            scheduled: List[Any] = []
+
+            admitted = await admit_and_dispatch_hit(
+                body=dict(base_body, event_key="r2f3:ogs-gap", captured_unix_ms=1_700_000_000_000),
+                result_type_str="Hit",
+                session_repo=self.session_repo,
+                shot_repo=self.shot_repo,
+                ledger_repo=self.ledger_repo,
+                sim_manager=sim_mgr,
+                dispatch_inline=False,
+                background_scheduler=scheduled.append,
+                strict_board_v4=True,
+                active_session_id="sess-live-r3",
+                now_unix_ms_fn=lambda: clock[0],
+                session_validator=lambda s: (s.session_id == active_sess[0], "CROSS_SESSION_WITHHELD"),
+            )
+            self.assertEqual(admitted["pending_sim_ids"], ["sim-ogs"])
+
+            async def _retire_during_gap():
+                await asyncio.sleep(0.02)
+                clock[0] += 100  # Now 15,050 ms (> 15,000 ms)
+                active_sess[0] = "sess-next-r3"
+
+            await asyncio.gather(scheduled.pop(0), _retire_during_gap())
+            row = {r["simulator_id"]: r for r in self.ledger_repo.list_for_event("r2f3:ogs-gap")}["sim-ogs"]
+            return writer.payload_text(), row["state"]
+
+        ogs_wire, ogs_state = asyncio.run(_run_ogs_case())
+        self.assertEqual(ogs_wire, "")
+        self.assertEqual(ogs_state, "WITHHELD")
+
+        # 2) E6 post-claim 50 ms delay stop -> SendShot never written, ledger WITHHELD.
+        async def _run_e6_case() -> Tuple[str, str]:
+            e6 = E6Sim(host="127.0.0.1", port=2483, inter_message_delay_ms=50)
+            writer = _MemWriter()
+            e6._writer = writer
+            e6._status = STATUS_CONNECTED
+            e6.armed = True
+
+            sim_mgr = SimManager(self.sim_repo)
+            sim_mgr._sims = {"sim-e6": e6}
+            session_active = [True]
+            scheduled: List[Any] = []
+
+            admitted = await admit_and_dispatch_hit(
+                body=dict(base_body, event_key="r2f3:e6-gap", captured_unix_ms=1_700_000_001_000),
+                result_type_str="Hit",
+                session_repo=self.session_repo,
+                shot_repo=self.shot_repo,
+                ledger_repo=self.ledger_repo,
+                sim_manager=sim_mgr,
+                dispatch_inline=False,
+                background_scheduler=scheduled.append,
+                strict_board_v4=True,
+                active_session_id="sess-live-r3",
+                now_unix_ms_fn=lambda: 1_700_000_002_000,
+                session_validator=lambda _s: (session_active[0], "CROSS_SESSION_WITHHELD"),
+            )
+            self.assertEqual(admitted["pending_sim_ids"], ["sim-e6"])
+
+            async def _stop_after_setballdata():
+                while "SetBallData" not in writer.payload_text():
+                    await asyncio.sleep(0.002)
+                session_active[0] = False
+
+            await asyncio.gather(scheduled.pop(0), _stop_after_setballdata())
+            row = {r["simulator_id"]: r for r in self.ledger_repo.list_for_event("r2f3:e6-gap")}["sim-e6"]
+            return writer.payload_text(), row["state"]
+
+        e6_wire, e6_state = asyncio.run(_run_e6_case())
+        self.assertIn("SetBallData", e6_wire)
+        self.assertNotIn("SetClubData", e6_wire)
+        self.assertNotIn("SendShot", e6_wire)
+        self.assertEqual(e6_state, "WITHHELD")
+
+        # 3) Board v4 missing session_id OR missing captured_unix_ms fails closed to WITHHELD with 0 GSPro bytes.
+        gspro = GSProSim(host="127.0.0.1", port=921)
+        gwriter = _MemWriter()
+        gspro._writer = gwriter
+        gspro._status = STATUS_CONNECTED
+        gspro_mgr = SimManager(self.sim_repo)
+        gspro_mgr._sims = {"sim-gspro": gspro}
+
+        no_sess = dict(base_body, event_key="r2f3:no-session", captured_unix_ms=1_700_000_001_000)
+        del no_sess["session_id"]
+        no_ts = dict(base_body, event_key="r2f3:no-capture-ts")
+
+        for ev_key, payload in (("r2f3:no-session", no_sess), ("r2f3:no-capture-ts", no_ts)):
+            res = asyncio.run(
+                admit_and_dispatch_hit(
+                    body=payload,
+                    result_type_str="Hit",
+                    session_repo=self.session_repo,
+                    shot_repo=self.shot_repo,
+                    ledger_repo=self.ledger_repo,
+                    sim_manager=gspro_mgr,
+                    dispatch_inline=True,
+                    strict_board_v4=True,
+                    active_session_id="sess-live-r3",
+                    now_unix_ms=1_700_000_002_000,
+                )
+            )
+            self.assertTrue(res["admitted"])
+            self.assertFalse(res["shot_data"].publish_eligible)
+            self.assertTrue(res["shot_data"].stale_for_sim)
+            self.assertIsNotNone(self.shot_repo.get_event(ev_key))
+            row = {r["simulator_id"]: r for r in self.ledger_repo.list_for_event(ev_key)}["sim-gspro"]
+            self.assertEqual(row["state"], "WITHHELD")
+
+        self.assertEqual(gwriter.payload_text(), "")
 
 
 if __name__ == "__main__":

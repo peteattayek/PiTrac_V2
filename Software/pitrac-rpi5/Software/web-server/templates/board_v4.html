@@ -94,7 +94,8 @@
             <select id="v4-sess-mode" class="select select-xs select-bordered font-mono">
               <option value="standby">STANDBY</option>
               <option value="dry">DRY (Detected Pass)</option>
-              <option value="live">LIVE (WP5 — Needs Live Gate)</option>
+              <option value="live_once">LIVE once (wait for supervision)</option>
+              <option value="live">LIVE continuous (auto-rearm)</option>
             </select>
           </label>
           <label class="label cursor-pointer gap-1.5 py-0">
@@ -404,6 +405,12 @@
           <p class="text-xs opacity-70">Routed via pitrac-boardd ticketed Protocol 5 CLI (power-cut &amp; GPIO27 overrides blocked).</p>
         </div>
 
+        <div class="flex flex-wrap items-center gap-1.5 text-xs">
+          <span class="font-semibold">Idle readback (no disarm):</span>
+          <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('shot_cfg')">shot cfg</button>
+          <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('beam')">beam</button>
+        </div>
+        <p class="text-xs opacity-70">Read path, hand, pattern, HPF, clipping and mic mode with shot cfg. Beam shows the pin setting, not proof of LIVE duty. The supervised commands below can disarm.</p>
         <div class="flex flex-wrap gap-1.5">
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('id')">id</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('stat')">stat</button>
@@ -412,7 +419,6 @@
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('shot_last')">shot last</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('strobe')">strobe</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('strobe_live')">strobe live</button>
-          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('beam')">beam</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('detect')">detect</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('cam')">cam</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('adc0')">adc 0</button>
@@ -462,7 +468,20 @@
               <i data-lucide="shield-check" class="w-4 h-4"></i> Verify Live Gate
             </button>
           </div>
-          <div id="v4-cal-summary" class="text-xs font-mono opacity-80">Ready. Click "Run 3% Staircase + Calibrate" to plot Gate % vs Amps.</div>
+          <div class="border-t border-base-300 pt-2 space-y-2">
+            <strong>Supervised LIVE once</strong>
+            <p id="v4-once-status" class="text-xs">Select LIVE once and start the LM to prepare the cameras. No automatic arm.</p>
+            <div class="flex flex-wrap gap-2">
+              <button type="button" class="btn btn-sm btn-warning" id="v4-once-calibrate" disabled
+                      onclick="runLiveOnce('calibrate')">Calibrate for one shot</button>
+              <button type="button" class="btn btn-sm btn-error" id="v4-once-confirm" disabled
+                      onclick="runLiveOnce('confirm')">Arm one shot</button>
+              <button type="button" class="btn btn-sm btn-outline" onclick="controlPitracLm('stop')">Stop LM</button>
+            </div>
+            <p class="text-xs">Calibration emits IR and holds LIVE for up to 30 s for a separate confirmation. No automatic rearm. Stop LM to cancel. Never swing on a browser indication alone.</p>
+            <pre id="v4-once-result" class="text-xs whitespace-pre-wrap"></pre>
+          </div>
+          <div id="v4-cal-summary" class="text-xs font-mono opacity-80">Ordinary calibration ends in DRY.</div>
         </div>
 
         <div class="bg-base-100 rounded-box p-2 border border-base-300">

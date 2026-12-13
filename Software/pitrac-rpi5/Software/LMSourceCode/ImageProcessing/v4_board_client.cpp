@@ -310,23 +310,33 @@ const RpcJsonVal* DataOrRoot(const RpcJsonVal& root) {
     return (d && d->type == RpcJsonVal::Type::kObject) ? d : &root;
 }
 
-void ParsePulsesArray(const RpcJsonVal* pulses_val, bool live_mode, std::vector<ScheduledPulse>& out) {
+bool ParsePulsesArray(const RpcJsonVal* pulses_val, bool live_mode, std::vector<ScheduledPulse>& out) {
     out.clear();
-    if (!pulses_val || pulses_val->type != RpcJsonVal::Type::kArray) return;
-    uint8_t idx = 0;
+    if (!pulses_val || pulses_val->type != RpcJsonVal::Type::kArray || pulses_val->arr.size() > 16) {
+        return false;
+    }
+    double previous_end_us = 0.0;
     for (const auto& elem : pulses_val->arr) {
-        if (elem.type != RpcJsonVal::Type::kObject) continue;
+        if (elem.type != RpcJsonVal::Type::kObject) return false;
         ScheduledPulse p{};
-        p.slot_index = idx++;
-        p.t_start_us = GetDoubleVal(elem.Find("t_rise_us"), 0.0);
-        p.width_us = GetDoubleVal(elem.Find("width_us"), 0.0);
-        const int64_t peak_ma = GetInt64Val(elem.Find("peak_ma"), 0);
+        p.slot_index = static_cast<uint8_t>(out.size());
+        p.t_start_us = GetDoubleVal(elem.Find("t_rise_us"), -1.0);
+        p.width_us = GetDoubleVal(elem.Find("width_us"), -1.0);
+        // Protocol 5 encodes rise and width as unsigned integer microseconds (IHH).
+        if (p.t_start_us < previous_end_us || p.t_start_us > std::numeric_limits<uint32_t>::max() ||
+            p.width_us <= 0.0 || p.width_us > std::numeric_limits<uint16_t>::max() ||
+            std::trunc(p.t_start_us) != p.t_start_us || std::trunc(p.width_us) != p.width_us) {
+            return false;
+        }
+        previous_end_us = p.t_start_us + p.width_us;
+        const double peak_ma = GetDoubleVal(elem.Find("peak_ma"), 0.0);
         // Pulses in dry mode (live_mode == false), unwatched sentinel (0xFFFF), or
         // extending past the 30 ms ADC0 watch window are never marked current_verified.
-        p.current_verified = live_mode && peak_ma > 0 && peak_ma != 0xFFFF &&
-                             (p.t_start_us + p.width_us) <= 30000.0;
+        p.current_verified = live_mode && peak_ma > 0 && peak_ma < 0xFFFF &&
+                             std::trunc(peak_ma) == peak_ma && previous_end_us <= 30000.0;
         out.push_back(p);
     }
+    return true;
 }
 
 }  // namespace
@@ -425,8 +435,14 @@ bool ParseBoardStatusResponseJson(const std::string& resp_json, BoardStatusSnaps
     if (TryGetInt64Val(data->Find("beam_duty_pct"), duty_pct) && duty_pct >= 2 && duty_pct <= 25) {
         status_out.beam_duty_pct = static_cast<int>(duty_pct);
     }
+    if (TryGetInt64Val(data->Find("live_applied_beam_duty_pct"), duty_pct) && duty_pct >= 1 && duty_pct <= 25) {
+        status_out.live_applied_beam_duty_pct = static_cast<int>(duty_pct);
+    }
     status_out.fw_version_str = GetStringVal(
         caps ? caps->Find("fw_version_str") : data->Find("fw_version_str"), "");
+    if (const auto* run = data->Find("live_once"); run && run->type == RpcJsonVal::Type::kObject) {
+        status_out.live_once_phase = GetStringVal(run->Find("phase"));
+    }
 
     return status_out.reachable;
 }
@@ -531,8 +547,18 @@ bool ParseShotReportResponseJson(
         rep.adc_baseline = static_cast<uint16_t>(opt_val);
     }
     if (TryGetInt64Val(data->Find("adc_sat_samples"), opt_val) && opt_val >= 0 &&
-        opt_val <= static_cast<int64_t>(std::numeric_limits<uint8_t>::max())) {
-        rep.adc_sat_samples = static_cast<uint8_t>(opt_val);
+        opt_val <= std::numeric_limits<uint16_t>::max()) {
+        rep.adc_sat_samples = static_cast<uint16_t>(opt_val);
+    }
+    if (const auto* hand = data->Find("hand"); hand && hand->type == RpcJsonVal::Type::kString) {
+        rep.hand = hand->str;
+    }
+    if (const auto* mode = data->Find("pattern_mode"); mode && mode->type == RpcJsonVal::Type::kString) {
+        rep.pattern_mode = mode->str;
+    }
+    if (TryGetInt64Val(data->Find("first_delay_us"), opt_val) && opt_val >= 0 &&
+        opt_val <= std::numeric_limits<uint32_t>::max()) {
+        rep.first_delay_us = static_cast<uint32_t>(opt_val);
     }
     if (TryGetInt64Val(data->Find("quality"), opt_val) && opt_val >= 0 &&
         opt_val <= static_cast<int64_t>(std::numeric_limits<uint16_t>::max())) {
@@ -578,7 +604,11 @@ bool ParseShotReportResponseJson(
     }
 
     rep.observed_monotonic_ns = GetInt64Val(data->Find("observed_monotonic_ns"), 0);
-    ParsePulsesArray(data->Find("pulses"), live_mode, rep.scheduled_pulses);
+    if (!ParsePulsesArray(data->Find("pulses"), live_mode, rep.scheduled_pulses) ||
+        (end_name == "FIRED" && rep.scheduled_pulses.empty())) {
+        err_out = "Missing or invalid shot report pulses (expected ordered rises and positive widths in us)";
+        return false;
+    }
 
     // Optional fields (t_cam0_us, t_cam1_us, cam_timeout_mask, board_uid,
     // echoed_host_generation) remain std::nullopt because Protocol 5 does not emit them.
@@ -861,6 +891,20 @@ bool UnixSocketBoardClient::VerifyLiveReadiness(bool& attested_out, std::string&
     if (!attested_out) {
         detail_out = GetStringVal(data->Find("reason"), "");
         if (detail_out.empty()) detail_out = "Board strobe live readiness not attested";
+    }
+    return true;
+}
+
+bool UnixSocketBoardClient::RegisterLiveOnce(int duty_pct, bool require_ready_ball, std::string& err_out) {
+    const std::string req = "{\"op\":\"register_live_once\",\"params\":{\"beam_duty_pct\":" +
+        std::to_string(duty_pct) + ",\"require_ready_ball\":" + (require_ready_ball ? "true" : "false") + "}}";
+    std::string resp;
+    if (!SendRpc(req, resp, err_out)) return false;
+    RpcJsonVal root;
+    RpcJsonParser parser(resp);
+    if (!parser.Parse(root) || !GetBoolVal(root.Find("ok")) || !GetBoolVal(DataOrRoot(root)->Find("waiting"))) {
+        err_out = GetStringVal(root.Find("message"), "One-shot registration not acknowledged");
+        return false;
     }
     return true;
 }

@@ -4,6 +4,8 @@ import asyncio
 import functools
 import inspect
 import logging
+import math
+import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Type
 
 from config_manager import HOST_ERROR, _is_valid_host, coerce
@@ -330,25 +332,41 @@ class SimManager:
         """
         trigger_kind = str(getattr(shot, "trigger_kind", "DETECTED") or "").upper()
         strobe_mode = str(getattr(shot, "strobe_mode", "LIVE") or "").upper()
+        recon_mode = str(getattr(shot, "reconstruction_mode", "LEGACY") or "LEGACY").upper()
+        traj_model = str(getattr(shot, "trajectory_model", "AIRBORNE_BALLISTIC") or "AIRBORNE_BALLISTIC").upper()
         if trigger_kind != "DETECTED":
             return False, f"trigger_kind={trigger_kind} excluded from simulators"
         if strobe_mode != "LIVE":
             return False, f"strobe_mode={strobe_mode} excluded from simulators"
+        if recon_mode not in ("LEGACY", "STEREO"):
+            return False, f"reconstruction_mode={recon_mode or 'UNSPECIFIED'} excluded from simulators"
+        if traj_model not in ("", "AIRBORNE_BALLISTIC"):
+            return False, f"trajectory_model={traj_model} excluded from simulators"
+        if getattr(shot, "stale_for_sim", False) is True:
+            return False, "stale_for_sim=True excluded from simulators"
         if getattr(shot, "publish_eligible", True) is not True:
             return False, "publish_eligible=False"
+
+        def _is_finite_num(v: Any) -> bool:
+            if v is None or isinstance(v, bool):
+                return False
+            try:
+                return math.isfinite(float(v))
+            except (TypeError, ValueError):
+                return False
 
         raw_mv = getattr(shot, "metric_validity", {})
         if not isinstance(raw_mv, dict):
             return False, "malformed metric_validity (withheld fail-closed)"
         mv = raw_mv or {}
         metric_ok = {
-            "speed": (mv.get("speed", True) is True) and shot.speed is not None,
-            "vla": (mv.get("vla", True) is True) and shot.launch_angle is not None,
-            "hla": (mv.get("hla", True) is True) and shot.side_angle is not None,
+            "speed": (mv.get("speed", True) is True) and _is_finite_num(shot.speed),
+            "vla": (mv.get("vla", True) is True) and _is_finite_num(shot.launch_angle),
+            "hla": (mv.get("hla", True) is True) and _is_finite_num(shot.side_angle),
             "spin": (
                 (mv.get("spin", True) is True)
-                and shot.back_spin is not None
-                and shot.side_spin is not None
+                and _is_finite_num(shot.back_spin)
+                and _is_finite_num(shot.side_spin)
             ),
         }
         if not metric_ok["speed"] or not metric_ok["vla"]:
@@ -376,8 +394,31 @@ class SimManager:
             if eligible and hasattr(sim, "armed") and not bool(getattr(sim, "armed")):
                 eligible = False
                 reason = f"simulator '{sim_id}' is not armed"
+            if eligible and hasattr(sim, "validate_shot"):
+                v_ok, v_reason = sim.validate_shot(shot)
+                if not v_ok:
+                    eligible = False
+                    reason = v_reason
             targets.append((sim_id, eligible, reason))
         return targets
+
+    @staticmethod
+    async def _invoke_sim_send_shot(
+        sim: Any,
+        shot: ShotData,
+        pre_send_check: Optional[Callable[[ShotData], Tuple[bool, str]]],
+    ) -> Any:
+        try:
+            sig = inspect.signature(sim.send_shot)
+            accepts_check = (
+                "pre_send_check" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            accepts_check = False
+        if accepts_check:
+            return await sim.send_shot(shot, pre_send_check=pre_send_check)
+        return await sim.send_shot(shot)
 
     async def dispatch_admitted_shot(
         self,
@@ -385,23 +426,46 @@ class SimManager:
         shot: ShotData,
         target_sim_ids: List[str],
         ledger_repo: Any,
+        *,
+        pre_send_check: Optional[Any] = None,
+        now_unix_ms_fn: Optional[Any] = None,
+        max_sim_age_ms: int = 15000,
     ) -> None:
         """At-most-once per-connector dispatch AFTER atomic SQLite persist (Rev 3.1 §7 D1).
 
-        Transitions PENDING -> DISPATCHING before awaiting send_shot; marks SENT only on
-        explicit SEND_SENT (or legacy None), WITHHELD on explicit SEND_NOT_SENT (e.g.
-        unarmed E6), or UNKNOWN on SEND_UNCERTAIN / error / cancellation.
+        Re-validates staleness/session boundary, armed/connected state, and connector
+        range bounds immediately before claim_for_dispatch AND propagates pre_send_check
+        into connectors so post-claim inter-message or send-gap waits fail closed before
+        irreversible shot bytes are transmitted.
         """
+        def _effective_pre_send_check(shot_obj: ShotData) -> Tuple[bool, str]:
+            if pre_send_check is not None:
+                return pre_send_check(shot_obj)
+            if getattr(shot_obj, "captured_unix_ms", None) is not None and max_sim_age_ms > 0:
+                now_ms = int(now_unix_ms_fn()) if now_unix_ms_fn is not None else int(time.time() * 1000)
+                if (now_ms - shot_obj.captured_unix_ms) > max_sim_age_ms:
+                    return False, "shot expired before simulator dispatch"
+            return True, ""
+
         for sim_id in target_sim_ids:
+            fresh_ok, fresh_reason = _effective_pre_send_check(shot)
+            if not fresh_ok:
+                ledger_repo.mark_withheld(event_key, sim_id, fresh_reason or "withheld before dispatch")
+                continue
             sim = self._sims.get(sim_id)
             if sim is None or sim.status != STATUS_CONNECTED:
                 ledger_repo.mark_withheld(event_key, sim_id, "simulator disconnected before dispatch")
                 continue
+            if hasattr(sim, "validate_shot"):
+                v_ok, v_reason = sim.validate_shot(shot)
+                if not v_ok:
+                    ledger_repo.mark_withheld(event_key, sim_id, v_reason or "invalid shot at dispatch")
+                    continue
             if not ledger_repo.claim_for_dispatch(event_key, sim_id):
                 # Already DISPATCHING, SENT, UNKNOWN, or WITHHELD -> enforce at-most-once!
                 continue
             try:
-                outcome = await sim.send_shot(shot)
+                outcome = await self._invoke_sim_send_shot(sim, shot, _effective_pre_send_check)
             except BaseException as exc:
                 ledger_repo.mark_unknown(event_key, sim_id, f"{type(exc).__name__}: {exc}")
                 logger.warning(f"sim {sim_id} send_shot uncertain for {event_key}; marked UNKNOWN: {exc}")

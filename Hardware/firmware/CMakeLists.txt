@@ -493,11 +493,39 @@ target_link_libraries(pitrac
 #     8-pulse driver fallback) + runtime `x_exit_mm` / `lut_delay_us` live flow
 #     through `plan_interval_consistent()` and `step_analysing()`, plus compact
 #     `k_help` retaining all 34 commands and safety warnings.
+# 1.74 (2026-12-12): Scopes A + B + C offline candidate (zero flash schema /
+# Protocol 1..5 / locked-safety-perimeter changes):
+#   - Zero-loss static BSS hygiene (-980 B in shot.c: shared s_pat_cfg/s_pat_res
+#     and eliminated redundant s_settle_ch5[256] via s_snap_ch5 reuse; -784 B net
+#     .bss -> 13,188 B free main RAM above .heap, +900 B over 12 KiB floor).
+#   - Scope A (Review 06 & 07): event/generation-bound streaming rail saturation
+#     history (UNKNOWN/KNOWN_CLEAN/OBSERVED_CLIPPED, 0xFFFF unknown count)
+#     surviving 30.72 ms ring wrap/loss; strict optical CUSTOM validation across
+#     selection/clear/replace/reboot-restore (`shot_restore_cfg`)/API/arm/final-use
+#     with zero silent substitution and distinct profile_requested,
+#     profile_executed, and fallback_reason provenance.
+#   - Scope B: Firmware-owned supervised single-detected-shot lifecycle via
+#     additive opcodes LINK_CAPS (0x07), LINK_SUP_STATUS (0x08), LINK_SUP_CTL
+#     (0x09), and LINK_SHOT_EXT (0x0A) (keeping LINK_PING.proto = 5 and Protocol
+#     1..5 byte-compatible): distinct calibration vs single-use nonce shot
+#     confirmation, owner liveness lease (refreshed only by HEARTBEAT, serviced
+#     cooperatively during blocking cal via link_sup_during_cli()), autonomous
+#     safe teardown on shot end, cancel, fault/CAM_TIMEOUT, UART disconnect,
+#     owner silence, phase expiry, or hard TTL, fresh authoritative
+#     SAFE_OFF_PROVEN readback (honoring 20 ms gate RC decay), and preserved
+#     legacy clients.
+#   - Scope C: Genuine opt-in beam-off SHOT_MIC_ONLY triggering for DRY & LIVE
+#     (zero transient beam-on or ch5 optical coupling via ch5_dst==NULL in
+#     adc_engine.c, bounded 2.0 s mic warmup with railed-bias guard and LIVE
+#     100 ms pacing hold, A9 1024-group ch7 preservation before ARMED->BURST,
+#     T1-A 13-pulse 10 us CUSTOM fixture last rise 34,860 us, and observables
+#     warmup_ms/trigger_latency_us/analysis_us/recovery_ms), plus pi/pitrac_link.py
+#     0x07..0x0A codecs and 'custom' in SHOT_MIC_PATS (closing 1.73 N1).
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 73)
+set(PITRAC_FW_VERSION_MINOR 74)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # Try before you buy (fw_update.h): the boot ROM runs this image only on a

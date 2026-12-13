@@ -234,6 +234,11 @@ class TestM0InstallerInvariants(unittest.TestCase):
         self.assertNotIn("spi", web)
         self.assertNotIn("AmbientCapabilities", web)
 
+    def test_lm_supervised_failure_excluded_from_normal_restart_policy(self) -> None:
+        lm = _strip_comments(LM_UNIT.read_text(encoding="utf-8"), "#")
+        self.assertIn("Restart=on-failure", lm.splitlines())
+        self.assertIn("RestartPreventExitStatus=78", lm.splitlines())
+
     def test_polkit_rule_scopes_web_only_to_pitrac_lm_service(self) -> None:
         rule = _strip_comments(POLKIT_RULES.read_text(encoding="utf-8"), "//")
         self.assertIn('subject.user === "pitrac-web"', rule)

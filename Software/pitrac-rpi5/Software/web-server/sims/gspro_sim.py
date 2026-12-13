@@ -4,10 +4,10 @@ import itertools
 import json
 import logging
 import math
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, Tuple
 
 from models import ShotData
-from sim_interface import SEND_SENT, SendOutcome
+from sim_interface import SEND_NOT_SENT, SEND_SENT, SendOutcome
 from sims.tcp_sim import HOST_FIELD, TcpSim, port_field, round1
 
 logger = logging.getLogger(__name__)
@@ -57,6 +57,42 @@ def _message(shot_number: int, ball: Dict[str, float], heartbeat: bool, ball_det
             "IsHeartBeat": heartbeat,
         },
     }
+
+
+def validate_shot_for_gspro(shot: ShotData) -> Tuple[bool, str]:
+    """Enforce finite metrics and strict range bounds for Board v4 STEREO shots (no silent clamping)."""
+    fields = (
+        ("speed", getattr(shot, "speed", None)),
+        ("launch_angle", getattr(shot, "launch_angle", None)),
+        ("side_angle", getattr(shot, "side_angle", None)),
+        ("back_spin", getattr(shot, "back_spin", None)),
+        ("side_spin", getattr(shot, "side_spin", None)),
+    )
+    nums: Dict[str, float] = {}
+    for name, raw in fields:
+        if raw is None or isinstance(raw, bool):
+            return False, f"GSPro requires finite non-null {name}"
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return False, f"GSPro invalid numeric {name}"
+        if not math.isfinite(val):
+            return False, f"GSPro non-finite {name}"
+        nums[name] = val
+
+    recon = str(getattr(shot, "reconstruction_mode", "LEGACY") or "LEGACY").upper()
+    if recon == "STEREO":
+        if nums["speed"] <= 0.0 or nums["speed"] > _MAX_SPEED_MPH:
+            return False, f"GSPro STEREO speed={nums['speed']:.2f} mph out of range (0, {_MAX_SPEED_MPH}]"
+        if nums["launch_angle"] < -20.0 or nums["launch_angle"] > 85.0:
+            return False, f"GSPro STEREO launch_angle={nums['launch_angle']:.2f} out of range [-20, 85]"
+        if abs(nums["side_angle"]) > 75.0:
+            return False, f"GSPro STEREO side_angle={nums['side_angle']:.2f} out of range [-75, 75]"
+        if abs(nums["back_spin"]) > 20000.0:
+            return False, f"GSPro STEREO back_spin={nums['back_spin']:.0f} out of range [-20000, 20000]"
+        if abs(nums["side_spin"]) > 15000.0:
+            return False, f"GSPro STEREO side_spin={nums['side_spin']:.0f} out of range [-15000, 15000]"
+    return True, ""
 
 
 def build_shot_payload(shot: ShotData, shot_number: int) -> Dict[str, object]:
@@ -112,9 +148,25 @@ class GSProSim(TcpSim):
         except Exception:
             pass
 
-    async def send_shot(self, shot: ShotData) -> SendOutcome:
+    def validate_shot(self, shot: ShotData) -> Tuple[bool, str]:
+        return validate_shot_for_gspro(shot)
+
+    async def send_shot(
+        self,
+        shot: ShotData,
+        pre_send_check: Optional[Callable[[ShotData], Tuple[bool, str]]] = None,
+    ) -> SendOutcome:
         if self._writer is None:
             raise ConnectionError("GSPro not connected")
+        ok, reason = self.validate_shot(shot)
+        if not ok:
+            logger.warning(f"GSPro withheld shot {getattr(shot, 'event_key', '')}: {reason}")
+            return SendOutcome(SEND_NOT_SENT, reason)
+        if pre_send_check is not None:
+            fresh_ok, fresh_reason = pre_send_check(shot)
+            if not fresh_ok:
+                logger.warning(f"GSPro withheld shot {getattr(shot, 'event_key', '')} before send: {fresh_reason}")
+                return SendOutcome(SEND_NOT_SENT, fresh_reason or "withheld before send")
         await self._send_or_reconnect(build_shot_payload(shot, next(_shot_numbers)))
         return SendOutcome(SEND_SENT)
 

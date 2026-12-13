@@ -211,6 +211,7 @@ typedef enum {
     DQ_CHATTER     = 1u << 4,  // fragments > 1: comparator transit is a bound
     DQ_NO_ADC      = 1u << 5,  // ch5 was not in the round-robin; no ADC result
     DQ_MIC_BACKUP  = 1u << 6,  // triggered by ch7 acoustic backup (no optical pass)
+    DQ_MIC_ONLY    = 1u << 7,  // 1.74: genuine beam-off ch7 acoustic-only trigger
 } detect_quality_t;
 
 typedef struct {

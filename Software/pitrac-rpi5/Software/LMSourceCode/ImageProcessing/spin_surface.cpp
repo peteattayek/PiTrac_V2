@@ -4,6 +4,7 @@
  */
 
 #include "spin_surface.hpp"
+#include "v2_spin_estimator.hpp"
 
 #include <opencv2/imgproc.hpp>
 
@@ -433,81 +434,111 @@ WideSearchResult SearchRotationWide(const SurfaceInput& a, const SurfaceInput& b
         return lhs < rhs;
     });
 
-    // Select up to 2 well-separated coarse seeds (>= 22 deg geodesic) for full refinement.
-    constexpr size_t kMaxSeeds = 2u;
-    constexpr double kSeedSepDeg = 22.0;
+    // Select up to 8 separated coarse seeds (>= 12 deg <= kDistinctPeakDeg=15 deg) so
+    // close competing basins in [15..22) deg are never hidden from uniqueness checks.
+    constexpr size_t kMaxCoarseSeeds = 8u;
+    constexpr size_t kDefaultRefinedSeeds = 2u;
+    constexpr size_t kExtraRefinedDistinct = 2u;
+    constexpr double kCoarseSeedSepDeg = 12.0;
+    constexpr double kDistinctPeakDeg = 15.0;
     std::vector<int> seed_indices;
-    seed_indices.reserve(kMaxSeeds);
+    seed_indices.reserve(kMaxCoarseSeeds);
     for (int idx : order) {
         if (coarse_scores[static_cast<size_t>(idx)] <= -1.0f) break;
         bool distinct = true;
         for (int chosen : seed_indices) {
             if (GeodesicAngleDeg(coarse_R[static_cast<size_t>(idx)],
-                                 coarse_R[static_cast<size_t>(chosen)]) < kSeedSepDeg) {
+                                 coarse_R[static_cast<size_t>(chosen)]) < kCoarseSeedSepDeg) {
                 distinct = false;
                 break;
             }
         }
         if (distinct) {
             seed_indices.push_back(idx);
-            if (seed_indices.size() >= kMaxSeeds) break;
+            if (seed_indices.size() >= kMaxCoarseSeeds) break;
         }
     }
     if (seed_indices.empty()) {
         return out;
     }
 
-    struct RefinedPeak {
-        cv::Matx33d R;
-        float score = -1.0f;
-        int seed_idx = 0;
+    auto to_mat3 = [](const cv::Matx33d& m) -> v4::Mat3d {
+        v4::Mat3d r{};
+        for (int row = 0; row < 3; ++row)
+            for (int col = 0; col < 3; ++col)
+                r[static_cast<size_t>(row)][static_cast<size_t>(col)] = m(row, col);
+        return r;
     };
-    std::vector<RefinedPeak> refined_peaks;
-    refined_peaks.reserve(seed_indices.size() + (extra_seed ? 1u : 0u));
-    for (int sidx : seed_indices) {
+
+    std::vector<v4::WidePeakCandidate> refined_peaks;
+    refined_peaks.reserve(kDefaultRefinedSeeds + kExtraRefinedDistinct + (extra_seed ? 1u : 0u));
+    const size_t n_base_refine = std::min(kDefaultRefinedSeeds, seed_indices.size());
+    for (size_t i = 0; i < n_base_refine; ++i) {
+        const int sidx = seed_indices[i];
         float sc = -1.0f;
         const cv::Matx33d Rref = RefineRotationPrepared(
             a_val_ptr, a_valid_ptr, a_rows, a_cols, pb, radius, center,
             coarse_R[static_cast<size_t>(sidx)], &sc);
-        refined_peaks.push_back(RefinedPeak{Rref, sc, sidx});
+        refined_peaks.push_back(v4::WidePeakCandidate{to_mat3(Rref), sc, false});
     }
     if (extra_seed != nullptr) {
+        out.used_extra_seed = true;
         float sc = -1.0f;
         const cv::Matx33d Rref = RefineRotationPrepared(
             a_val_ptr, a_valid_ptr, a_rows, a_cols, pb, radius, center,
             *extra_seed, &sc);
-        refined_peaks.push_back(RefinedPeak{Rref, sc, -1});
+        refined_peaks.push_back(v4::WidePeakCandidate{to_mat3(Rref), sc, true});
     }
-    std::sort(refined_peaks.begin(), refined_peaks.end(), [](const RefinedPeak& lhs, const RefinedPeak& rhs) {
-        if (lhs.score != rhs.score) return lhs.score > rhs.score;
-        return lhs.seed_idx < rhs.seed_idx;
-    });
 
-    const RefinedPeak& best_peak = refined_peaks[0];
-    float second_best = -1.0f;
-    constexpr double kDistinctPeakDeg = 15.0;
-    for (size_t i = 1; i < refined_peaks.size(); ++i) {
-        if (GeodesicAngleDeg(best_peak.R, refined_peaks[i].R) >= kDistinctPeakDeg) {
-            second_best = std::max(second_best, refined_peaks[i].score);
+    // Refine up to 2 extra coarse competitors >= kDistinctPeakDeg from the strongest initial peak.
+    cv::Matx33d top_cv = cv::Matx33d::eye();
+    float top_sc = -2.0f;
+    for (const auto& rp : refined_peaks) {
+        if (rp.score > top_sc) {
+            top_sc = rp.score;
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    top_cv(r, c) = rp.R[static_cast<size_t>(r)][static_cast<size_t>(c)];
         }
     }
-    // Also bound against the strongest full-res unrefined coarse cell >= 22 deg away from #1.
+    size_t extra_refined = 0;
+    for (size_t i = n_base_refine; i < seed_indices.size() && extra_refined < kExtraRefinedDistinct; ++i) {
+        const int sidx = seed_indices[i];
+        if (GeodesicAngleDeg(top_cv, coarse_R[static_cast<size_t>(sidx)]) >= kDistinctPeakDeg) {
+            float sc = -1.0f;
+            const cv::Matx33d Rref = RefineRotationPrepared(
+                a_val_ptr, a_valid_ptr, a_rows, a_cols, pb, radius, center,
+                coarse_R[static_cast<size_t>(sidx)], &sc);
+            refined_peaks.push_back(v4::WidePeakCandidate{to_mat3(Rref), sc, false});
+            ++extra_refined;
+        }
+    }
+
+    // Evaluate top full-res coarse cells >= kDistinctPeakDeg from top peak as unrefined competitors.
+    std::vector<v4::WidePeakCandidate> coarse_competitors;
     for (int idx : order) {
-        if (GeodesicAngleDeg(best_peak.R, coarse_R[static_cast<size_t>(idx)]) >= kSeedSepDeg) {
+        if (GeodesicAngleDeg(top_cv, coarse_R[static_cast<size_t>(idx)]) >= kDistinctPeakDeg) {
             const float full_sc = MatchScoreFast(
                 a_val_ptr, a_valid_ptr, a_rows, a_cols, pb, coarse_R[static_cast<size_t>(idx)], radius, center);
-            second_best = std::max(second_best, full_sc);
-            break;
+            coarse_competitors.push_back(v4::WidePeakCandidate{to_mat3(coarse_R[static_cast<size_t>(idx)]), full_sc, false});
+            if (coarse_competitors.size() >= 8u) break;
         }
     }
 
-    out.R = best_peak.R;
-    out.best_score = best_peak.score;
-    out.second_best_score = second_best;
-    out.peak_margin = (second_best > -1.0f) ? (best_peak.score - second_best) : 0.0f;
-    out.unique_lock = std::isfinite(out.best_score) &&
-                      out.best_score >= min_score &&
-                      out.peak_margin >= min_margin;
+    const v4::WideUniquenessResult uniq = v4::EvaluateWidePeakUniqueness(
+        refined_peaks, coarse_competitors, min_score, min_margin, kDistinctPeakDeg);
+
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            out.R(r, c) = uniq.best_R[static_cast<size_t>(r)][static_cast<size_t>(c)];
+        }
+    }
+    out.best_score = uniq.best_score;
+    out.second_best_score = uniq.second_best_score;
+    out.peak_margin = uniq.peak_margin;
+    out.unique_lock = uniq.unique_lock;
+    out.distinct_competitors_evaluated = uniq.distinct_competitors_evaluated;
+    out.winner_from_extra_seed = uniq.winner_from_extra_seed;
     return out;
 }
 

@@ -47,6 +47,34 @@ const char* ReconModeToStr(ReconstructionMode m) {
     return (m == ReconstructionMode::kStereo) ? "STEREO" : "MONO_ESTIMATE";
 }
 
+const char* TrajectoryModelToStr(TrajectoryModel m) {
+    switch (m) {
+        case TrajectoryModel::kAirborneBallistic:     return "AIRBORNE_BALLISTIC";
+        case TrajectoryModel::kMatRolling:            return "MAT_ROLLING";
+        case TrajectoryModel::kBounceOrImpulse:       return "BOUNCE_OR_IMPULSE";
+        case TrajectoryModel::kAmbiguousRollVsFlight: return "AMBIGUOUS_ROLL_VS_FLIGHT";
+    }
+    return "AIRBORNE_BALLISTIC";
+}
+
+bool CheckPhysicalBallRadiusRatio(
+    const BallDetection2D& det,
+    const CameraIntrinsics& cam,
+    const Vec3d& pos_cam_m,
+    const V2ShotPipelineConfig& cfg) {
+    if (!cfg.enable_physical_radius_gate || det.radius_px <= 0.0 || cam.fx <= 0.0) {
+        return true;
+    }
+    if (!std::isfinite(pos_cam_m[2]) || pos_cam_m[2] <= 0.05) {
+        return false;
+    }
+    constexpr double kGolfBallRadiusM = 0.021335;
+    const double r_exp = cam.fx * kGolfBallRadiusM / pos_cam_m[2];
+    if (!std::isfinite(r_exp) || r_exp <= 1e-3) return false;
+    const double ratio = det.radius_px / r_exp;
+    return std::isfinite(ratio) && ratio >= cfg.min_physical_radius_ratio && ratio <= cfg.max_physical_radius_ratio;
+}
+
 Vec2d ToNativeUv(const BallDetection2D& d, const CameraIntrinsics& intr) {
     Vec2d uv = {d.cx_px, d.cy_px};
     if (d.display_rotated_180) {
@@ -263,7 +291,9 @@ V2ProcessedShot ProcessJoinedShotBundle(
                 const Vec2d uv1 = ToNativeUv(cam1_detections[j], rig.cam1);
                 TriangulatedPoint tp = TriangulateStereoPoint(
                     rig, uv0, uv1, cfg.triangulation_mode, cfg.max_sampson_px, cfg.max_reproj_px);
-                if (tp.valid) {
+                if (tp.valid &&
+                    CheckPhysicalBallRadiusRatio(cam0_detections[i], rig.cam0, tp.point_cam0_m, cfg) &&
+                    CheckPhysicalBallRadiusRatio(cam1_detections[j], rig.cam1, tp.point_cam1_m, cfg)) {
                     valid_edge[i][j] = true;
                     edge_cost[i][j] = tp.sampson_px + 0.5 * (tp.reproj_cam0_px + tp.reproj_cam1_px);
                     tri_table[i][j] = std::move(tp);
@@ -318,10 +348,19 @@ V2ProcessedShot ProcessJoinedShotBundle(
             PulseMatchResult pm = MatchPulsesPhysical3D(
                 world_pts, report.scheduled_pulses, pcfg, report.v_beam_mps);
             out.pulse_status = pm.status;
+            out.trajectory_model = pm.trajectory_model;
             out.absolute_slot_resolved = pm.absolute_slot_resolved;
+            out.velocity_reference = pm.velocity_reference;
+            out.first_observed_pulse_slot = pm.first_observed_pulse_slot;
+            out.first_observed_midpoint_us = pm.first_observed_midpoint_us;
+            out.observed_span_us = pm.observed_span_us;
+            if (pm.kinematics_valid) {
+                out.p0_world_m = pm.p0_m;
+            }
 
             if (!pm.kinematics_valid) {
                 out.admissible = false;
+                out.publish_eligible = false;
                 out.reason = "Physical pulse matching rejected shot: " + pm.reason;
                 return out;
             }
@@ -329,16 +368,31 @@ V2ProcessedShot ProcessJoinedShotBundle(
             out.admissible = true;
             out.reconstruction_mode = ReconstructionMode::kStereo;
             out.speed_mps = pm.speed_mps;
-            out.vla_deg = pm.vla_deg;
             out.hla_deg = pm.hla_deg;
             out.validity.speed = true;
-            out.validity.vla = true;
             out.validity.hla = true;
+            if (pm.vla_supported) {
+                out.vla_deg = pm.vla_deg;
+                out.validity.vla = true;
+            } else {
+                out.vla_deg = std::nullopt;
+                out.validity.vla = false;
+            }
+
+            // Finding 10 + F8: Decompose spin along actual measured horizontal flight velocity
+            // whenever speed is >= 0.2 m/s so off-axis HLA shots never leak rifle spin into backspin.
+            Vec3d spin_flight_dir = cfg.flight_dir_horiz_world;
+            std::string spin_basis = "TARGET_HEADING_FALLBACK";
+            const double vh_norm = std::hypot(pm.velocity_mps[0], pm.velocity_mps[1]);
+            if (std::isfinite(vh_norm) && vh_norm >= 0.2) {
+                spin_flight_dir = {pm.velocity_mps[0] / vh_norm, pm.velocity_mps[1] / vh_norm, 0.0};
+                spin_basis = "MEASURED_HORIZONTAL_VELOCITY";
+            }
+            out.spin_projection_basis = spin_basis;
 
             // Same-camera spin estimation (strictly CAM0-CAM0 or CAM1-CAM1 — NEVER cross-camera!).
-            // Evaluates consecutive matched pairs on CAM0 and CAM1 independently and picks the
-            // valid same-camera estimate with the highest match_score so a dim/clipped/blurred
-            // leading flash or glare on one camera does not drop spin.
+            // Enforces full 3D SO(3) stereo agreement (Finding 04), single-interval aliasing guard &
+            // multi-interval unwrapping (Finding 03), and rotation/range guards (Finding 11).
             if (spin_predict_fn && matched.size() >= 2 && pm.relative_dt_us.size() == matched.size()) {
                 const Mat3d R_world_from_cam1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
                 struct CamSpinCand {
@@ -360,7 +414,7 @@ V2ProcessedShot ProcessJoinedShotBundle(
                     spin_in.ball_pos_cam_1_m = c.pos1_m;
                     spin_in.ball_pos_cam_2_m = c.pos2_m;
                     spin_in.dt_sec = dt_sec;
-                    spin_in.flight_dir_horiz_world = cfg.flight_dir_horiz_world;
+                    spin_in.flight_dir_horiz_world = spin_flight_dir;
                     spin_in.quality.texture_score =
                         (!std::isfinite(c.det1.texture_score) || !std::isfinite(c.det2.texture_score))
                             ? std::numeric_limits<double>::quiet_NaN()
@@ -377,15 +431,41 @@ V2ProcessedShot ProcessJoinedShotBundle(
                     return spin_in;
                 };
 
+                auto stereo_omega_agree = [&](const SpinEstimateResult& a,
+                                              const SpinEstimateResult& b,
+                                              double& diff_rpm_out) -> bool {
+                    diff_rpm_out = SpinOmegaDifferenceRpm3D(a, b);
+                    const double max_tot = std::max(a.total_spin_rpm, b.total_spin_rpm);
+                    const double tol_rpm = std::max(
+                        cfg.spin_stereo_min_diff_rpm,
+                        cfg.spin_stereo_rel_diff_frac * max_tot);
+                    return std::isfinite(diff_rpm_out) && diff_rpm_out <= tol_rpm;
+                };
+
+                struct ValidPass1Record {
+                    size_t pair_idx = 0;
+                    CameraRole role = CameraRole::kCam0;
+                    double dt_sec = 0.0;
+                    float match_score = -2.0f;
+                    SameCameraSpinInput in{};
+                    SpinEstimateResult est{};
+                };
+                std::vector<ValidPass1Record> valid_records;
+                std::vector<ValidPass1Record> usable_records;
+
                 bool have_best = false;
-                float best_score = -2.0f;
                 SpinEstimateResult best_est{};
+                bool have_conflict = false;
+                SpinEstimateResult conflict_a{}, conflict_b{};
+                float conflict_score_a = -2.0f, conflict_score_b = -2.0f;
+                double conflict_diff_rpm = 0.0;
 
                 for (size_t pair_idx = 0; pair_idx + 1 < matched.size(); ++pair_idx) {
                     const auto& mA = matched[pair_idx];
                     const auto& mB = matched[pair_idx + 1];
                     const double dt_sec = (pm.relative_dt_us[pair_idx + 1] - pm.relative_dt_us[pair_idx]) * 1e-6;
                     if (!std::isfinite(dt_sec) || dt_sec <= 1e-6) continue;
+                    const bool aliased_dt = IsSingleIntervalSpinAliased(dt_sec, cfg.spin_cfg);
 
                     const CamSpinCand cands[2] = {
                         {CameraRole::kCam0, mA.idx0, mB.idx0, cam0_detections,
@@ -396,36 +476,162 @@ V2ProcessedShot ProcessJoinedShotBundle(
                          mA.pt.point_cam1_m, mB.pt.point_cam1_m, R_world_from_cam1},
                     };
 
-                    for (const auto& c : cands) {
-                        SameCameraSpinInput spin_in = build_spin_input(c, dt_sec);
+                    bool cam_valid[2] = {false, false};
+                    SameCameraSpinInput ins[2]{};
+                    SpinPredictionOutput sps[2]{};
+                    SpinEstimateResult ests[2]{};
+                    for (int ci = 0; ci < 2; ++ci) {
+                        ins[ci] = build_spin_input(cands[ci], dt_sec);
+                        if (!PassesSpinPreGates(ins[ci], cfg.spin_cfg)) continue;
 
-                        // Skip NCNN SpinPredictor inference on pairs that already fail cheap O(1) gates.
-                        if (!PassesSpinPreGates(spin_in, cfg.spin_cfg)) continue;
+                        const auto [v1_deg, v2_deg] =
+                            ComputeContinuousMidpointViewOffsetsDeg(cands[ci].pos1_m, cands[ci].pos2_m);
+                        sps[ci] = spin_predict_fn(cands[ci].role, cands[ci].det1, cands[ci].det2, v1_deg, v2_deg);
+                        if (!sps[ci].ok) continue;
 
-                        const auto [v1_deg, v2_deg] = ComputeContinuousMidpointViewOffsetsDeg(c.pos1_m, c.pos2_m);
-                        SpinPredictionOutput sp = spin_predict_fn(c.role, c.det1, c.det2, v1_deg, v2_deg);
-                        if (!sp.ok) continue;
-
-                        spin_in.R_mid = sp.R_mid;
-                        spin_in.quality.match_score = sp.match_score;
-
-                        SpinEstimateResult est = EstimateSameCameraSpin(spin_in, cfg.spin_cfg);
-                        if (est.valid && (!have_best || sp.match_score > best_score)) {
-                            have_best = true;
-                            best_score = sp.match_score;
-                            best_est = est;
+                        ins[ci].R_mid = sps[ci].R_mid;
+                        ins[ci].quality.match_score = sps[ci].match_score;
+                        if (std::isfinite(sps[ci].match_score) &&
+                            sps[ci].match_score >= cfg.spin_cfg.min_match_score &&
+                            IsValidProperRotationMatrix(ins[ci].R_mid) &&
+                            IsValidProperRotationMatrix(ins[ci].R_world_from_camera)) {
+                            usable_records.push_back(ValidPass1Record{
+                                pair_idx, cands[ci].role, dt_sec, sps[ci].match_score, ins[ci], SpinEstimateResult{}});
+                        }
+                        ests[ci] = EstimateSameCameraSpin(ins[ci], cfg.spin_cfg);
+                        if (ests[ci].valid) {
+                            cam_valid[ci] = true;
+                            valid_records.push_back(ValidPass1Record{
+                                pair_idx, cands[ci].role, dt_sec, sps[ci].match_score, ins[ci], ests[ci]});
                         }
                     }
-                    // Prefer the earliest valid motion-frozen consecutive pair (and avoid
-                    // redundant NCNN SpinPredictor calls once a clean pair passes all gates).
-                    if (have_best) break;
+
+                    if (cam_valid[0] && cam_valid[1]) {
+                        double diff_3d = 0.0;
+                        if (stereo_omega_agree(ests[0], ests[1], diff_3d)) {
+                            const int winner = (sps[0].match_score >= sps[1].match_score) ? 0 : 1;
+                            if (!aliased_dt) {
+                                have_best = true;
+                                best_est = ests[winner];
+                                out.spin_stereo_diff_3d_rpm = diff_3d;
+                                out.spin_source = have_conflict ? "PASS1_INTERVAL_RESOLVED" : "PASS1_STEREO_AGREED";
+                                break;
+                            }
+                        } else if (!have_conflict) {
+                            have_conflict = true;
+                            conflict_a = ests[0];
+                            conflict_b = ests[1];
+                            conflict_score_a = sps[0].match_score;
+                            conflict_score_b = sps[1].match_score;
+                            conflict_diff_rpm = diff_3d;
+                            out.spin_rejection_reasons.push_back("PASS1_STEREO_DISAGREEMENT");
+                        }
+                    } else if (cam_valid[0] || cam_valid[1]) {
+                        const int ci = cam_valid[0] ? 0 : 1;
+                        if (have_conflict) {
+                            double da = 0.0, db = 0.0;
+                            const bool match_a = stereo_omega_agree(ests[ci], conflict_a, da);
+                            const bool match_b = stereo_omega_agree(ests[ci], conflict_b, db);
+                            if ((match_a != match_b) && !aliased_dt) {
+                                have_best = true;
+                                best_est = ests[ci];
+                                out.spin_stereo_diff_3d_rpm = match_a ? da : db;
+                                out.spin_source = "PASS1_INTERVAL_RESOLVED";
+                                break;
+                            }
+                        } else if (!aliased_dt) {
+                            have_best = true;
+                            best_est = ests[ci];
+                            out.spin_source = "PASS1_SINGLE_VIEW";
+                            break;
+                        }
+                    }
+                }
+
+                // Attempt multi-interval SO(3) wrap resolution ONLY when Pass 1 yielded valid
+                // aliased lock(s) without an unresolved stereo conflict, requiring agreement
+                // across ALL independently unwrapped hypotheses and usable observations.
+                bool pass1_aliased_withheld = false;
+                if (!have_best && !have_conflict && !valid_records.empty()) {
+                    struct UnwrappedHyp {
+                        SpinEstimateResult est{};
+                        float avg_sc = -3.0f;
+                    };
+                    std::vector<UnwrappedHyp> hyps;
+                    for (size_t i = 0; i < valid_records.size(); ++i) {
+                        for (size_t j = 0; j < usable_records.size(); ++j) {
+                            if (valid_records[i].pair_idx == usable_records[j].pair_idx) continue;
+                            const SpinEstimateResult unwrapped = ResolveMultiIntervalSpinWrap(
+                                valid_records[i].in, valid_records[i].est,
+                                usable_records[j].in, usable_records[j].est,
+                                cfg.spin_cfg);
+                            if (unwrapped.valid) {
+                                hyps.push_back(UnwrappedHyp{
+                                    unwrapped,
+                                    0.5f * (valid_records[i].match_score + usable_records[j].match_score)});
+                            }
+                        }
+                    }
+
+                    bool unwrap_disagreed = false;
+                    double max_unwrap_diff = 0.0;
+                    for (size_t a = 0; a < hyps.size(); ++a) {
+                        for (size_t b = a + 1; b < hyps.size(); ++b) {
+                            double diff_rpm = 0.0;
+                            if (!stereo_omega_agree(hyps[a].est, hyps[b].est, diff_rpm)) {
+                                unwrap_disagreed = true;
+                                max_unwrap_diff = std::max(max_unwrap_diff, diff_rpm);
+                            }
+                        }
+                    }
+
+                    if (!hyps.empty() && !unwrap_disagreed) {
+                        size_t best_h = 0;
+                        for (size_t k = 1; k < hyps.size(); ++k) {
+                            if (hyps[k].avg_sc > hyps[best_h].avg_sc) {
+                                best_h = k;
+                            }
+                        }
+                        bool consistent_with_all = true;
+                        for (const auto& urec : usable_records) {
+                            const double geo_err = So3SpinPredictionErrorDeg(
+                                urec.in, hyps[best_h].est.omega_world_rad_s);
+                            if (!std::isfinite(geo_err) || geo_err > 20.0) {
+                                consistent_with_all = false;
+                                break;
+                            }
+                        }
+                        if (consistent_with_all) {
+                            have_best = true;
+                            best_est = hyps[best_h].est;
+                            out.spin_stereo_diff_3d_rpm = max_unwrap_diff;
+                            out.spin_source = "MULTI_INTERVAL_UNWRAPPED";
+                        } else {
+                            unwrap_disagreed = true;
+                        }
+                    }
+
+                    if (unwrap_disagreed) {
+                        have_conflict = true;
+                        conflict_diff_rpm = max_unwrap_diff;
+                        out.spin_rejection_reasons.push_back("MULTI_INTERVAL_UNWRAP_DISAGREEMENT");
+                        out.spin_source = "WITHHELD_STEREO_DISAGREEMENT";
+                    } else if (!have_best) {
+                        pass1_aliased_withheld = true;
+                        out.spin_rejection_reasons.push_back("SINGLE_INTERVAL_SPIN_ALIASED");
+                        out.spin_source = "WITHHELD_SPIN_ALIASED";
+                    }
+                }
+
+                if (!have_best && have_conflict) {
+                    out.spin_stereo_diff_3d_rpm = conflict_diff_rpm;
+                    out.spin_source = "WITHHELD_STEREO_DISAGREEMENT";
                 }
 
                 // C4 Pass-2 stereo-corroborated wide spherical fallback: invoked ONLY when
-                // Pass-1 Stage-1 CNN found NO valid lock on any camera/pair (0 ms overhead on
-                // existing Stage-1 locks) and bounded to at most 1 solo-camera pair + 1 dual-camera
-                // stereo pair so a leading single-camera-only pair never starves a clean stereo pair.
-                if (!have_best && spin_wide_fallback_fn) {
+                // Pass-1 Stage-1 CNN found NO usable lock (and did not detect a strong conflict or
+                // aliased-only interval), enforcing full 3D angular-velocity agreement & aliasing checks.
+                if (!have_best && !have_conflict && !pass1_aliased_withheld && spin_wide_fallback_fn) {
                     constexpr float kMinWideMargin = 0.08f;
                     constexpr float kMinCorrobScore = 0.35f;
                     constexpr float kMinSoloScore = 0.55f;
@@ -440,6 +646,7 @@ V2ProcessedShot ProcessJoinedShotBundle(
                         const auto& mB = matched[pair_idx + 1];
                         const double dt_sec = (pm.relative_dt_us[pair_idx + 1] - pm.relative_dt_us[pair_idx]) * 1e-6;
                         if (!std::isfinite(dt_sec) || dt_sec <= 1e-6) continue;
+                        if (IsSingleIntervalSpinAliased(dt_sec, cfg.spin_cfg)) continue;
 
                         const CamSpinCand cands[2] = {
                             {CameraRole::kCam0, mA.idx0, mB.idx0, cam0_detections,
@@ -487,18 +694,15 @@ V2ProcessedShot ProcessJoinedShotBundle(
 
                         if (is_stereo_pair) {
                             tried_stereo_pair = true;
+                            double last_diff_3d = 0.0;
+                            bool used_seed = false;
                             auto check_stereo_agree = [&]() -> bool {
                                 const bool both_valid = ests[0].valid && ests[1].valid &&
                                     std::isfinite(sps[0].peak_margin) && sps[0].peak_margin >= kMinWideMargin &&
                                     std::isfinite(sps[1].peak_margin) && sps[1].peak_margin >= kMinWideMargin &&
                                     std::max(sps[0].match_score, sps[1].match_score) >= cfg.spin_cfg.min_match_score;
                                 if (!both_valid) return false;
-                                const double diff_rpm = std::hypot(
-                                    ests[0].back_spin_rpm - ests[1].back_spin_rpm,
-                                    ests[0].side_spin_rpm - ests[1].side_spin_rpm);
-                                const double max_tot = std::max(ests[0].total_spin_rpm, ests[1].total_spin_rpm);
-                                const double tol_rpm = std::max(450.0, 0.25 * max_tot);
-                                return diff_rpm <= tol_rpm;
+                                return stereo_omega_agree(ests[0], ests[1], last_diff_3d);
                             };
 
                             // Sensor-agnostic 3D stereo seed transfer: if one camera locked a distinct peak
@@ -516,6 +720,7 @@ V2ProcessedShot ProcessJoinedShotBundle(
                                         (!ests[dst].valid || sps[dst].peak_margin < kMinWideMargin)) {
                                         const Mat3d R_world_src = MatMul(MatMul(R_wm[src], sps[src].R_mid), MatTranspose(R_wm[src]));
                                         const Mat3d seed_dst = MatMul(MatMul(MatTranspose(R_wm[dst]), R_world_src), R_wm[dst]);
+                                        used_seed = true;
                                         eval_cam(dst, &seed_dst);
                                         if (check_stereo_agree()) break;
                                     }
@@ -525,8 +730,10 @@ V2ProcessedShot ProcessJoinedShotBundle(
                             if (check_stereo_agree()) {
                                 const int winner = (sps[0].match_score >= sps[1].match_score) ? 0 : 1;
                                 have_best = true;
-                                best_score = sps[winner].match_score;
                                 best_est = ests[winner];
+                                out.spin_stereo_diff_3d_rpm = last_diff_3d;
+                                out.spin_used_peer_seed = used_seed;
+                                out.spin_source = used_seed ? "PASS2_C4_STEREO_SEEDED" : "PASS2_C4_STEREO_AGREED";
                             }
                         } else {
                             // Only one camera passed pre-gates: enforce stricter solo score & margin.
@@ -536,8 +743,8 @@ V2ProcessedShot ProcessJoinedShotBundle(
                                 sps[ci].match_score >= kMinSoloScore &&
                                 std::isfinite(sps[ci].peak_margin) && sps[ci].peak_margin >= kMinSoloMargin) {
                                 have_best = true;
-                                best_score = sps[ci].match_score;
                                 best_est = ests[ci];
+                                out.spin_source = "PASS2_C4_SOLO";
                             }
                         }
                         if (have_best) break;
@@ -545,17 +752,37 @@ V2ProcessedShot ProcessJoinedShotBundle(
                 }
 
                 if (have_best) {
-                    out.validity.spin = true;
-                    out.back_spin_rpm = static_cast<int>(std::llround(best_est.back_spin_rpm));
-                    out.side_spin_rpm = static_cast<int>(std::llround(best_est.side_spin_rpm));
-                    out.total_spin_rpm = best_est.total_spin_rpm;
+                    const bool rpm_ok =
+                        std::isfinite(best_est.back_spin_rpm) && std::abs(best_est.back_spin_rpm) <= 50000.0 &&
+                        std::isfinite(best_est.side_spin_rpm) && std::abs(best_est.side_spin_rpm) <= 50000.0 &&
+                        std::isfinite(best_est.rifle_spin_rpm) && std::abs(best_est.rifle_spin_rpm) <= 50000.0 &&
+                        std::isfinite(best_est.total_spin_rpm) && best_est.total_spin_rpm <= 50000.0;
+                    if (rpm_ok) {
+                        out.validity.spin = true;
+                        out.back_spin_rpm = static_cast<int>(std::llround(best_est.back_spin_rpm));
+                        out.side_spin_rpm = static_cast<int>(std::llround(best_est.side_spin_rpm));
+                        out.rifle_spin_rpm = static_cast<int>(std::llround(best_est.rifle_spin_rpm));
+                        out.total_spin_rpm = best_est.total_spin_rpm;
+                        out.effective_2d_spin_rpm = std::hypot(best_est.back_spin_rpm, best_est.side_spin_rpm);
+                        out.omega_world_rad_s = best_est.omega_world_rad_s;
+                    } else {
+                        out.spin_rejection_reasons.push_back("SPIN_RPM_RANGE_INVALID");
+                        out.spin_source = "WITHHELD_RPM_RANGE";
+                    }
                 }
             }
 
-            // Simulator publish eligibility requires clean LIVE DETECTED bundle + full stereo kinematics
+            // Simulator publish eligibility requires clean LIVE DETECTED bundle + full airborne stereo kinematics
             out.publish_eligible = bundle.publish_eligible &&
+                                   out.trajectory_model == TrajectoryModel::kAirborneBallistic &&
                                    out.validity.speed && out.validity.vla && out.validity.hla;
-            out.reason = "STEREO_SOLVED";
+            if (out.trajectory_model == TrajectoryModel::kMatRolling) {
+                out.reason = "MAT_ROLLING_VLA_WITHHELD";
+            } else if (out.trajectory_model == TrajectoryModel::kAmbiguousRollVsFlight) {
+                out.reason = "AMBIGUOUS_ROLL_VS_FLIGHT_VLA_WITHHELD";
+            } else {
+                out.reason = "STEREO_SOLVED";
+            }
             return out;
         }
     }
@@ -613,7 +840,15 @@ V2ProcessedShot ProcessJoinedShotBundle(
             PulseMatchResult pm = MatchPulsesPhysical3D(
                 plane_pts, report.scheduled_pulses, pcfg, report.v_beam_mps);
             out.pulse_status = pm.status;
+            out.trajectory_model = pm.trajectory_model;
             out.absolute_slot_resolved = pm.absolute_slot_resolved;
+            out.velocity_reference = pm.velocity_reference;
+            out.first_observed_pulse_slot = pm.first_observed_pulse_slot;
+            out.first_observed_midpoint_us = pm.first_observed_midpoint_us;
+            out.observed_span_us = pm.observed_span_us;
+            if (pm.kinematics_valid) {
+                out.p0_world_m = pm.p0_m;
+            }
             if (!pm.kinematics_valid) {
                 out.admissible = false;
                 out.reason = "Monocular physical pulse matching rejected shot: " + pm.reason;
@@ -626,15 +861,22 @@ V2ProcessedShot ProcessJoinedShotBundle(
             if (mono.valid) {
                 out.admissible = true;
                 out.reconstruction_mode = ReconstructionMode::kMonoEstimate;
-                out.speed_mps = mono.speed_mps;
-                out.vla_deg = mono.vla_deg;
+                out.speed_mps = pm.vla_supported ? mono.speed_mps : pm.speed_mps;
+                if (pm.vla_supported && mono.vla_valid) {
+                    out.vla_deg = mono.vla_deg;
+                    out.validity.vla = true;
+                } else {
+                    out.vla_deg = std::nullopt;
+                    out.validity.vla = false;
+                }
                 out.hla_deg = std::nullopt;  // Strictly withheld on constant-Y plane!
                 out.validity.speed = mono.speed_valid;
-                out.validity.vla = mono.vla_valid;
                 out.validity.hla = false;
                 out.validity.spin = false;
                 out.publish_eligible = false;  // Simulator firewall blocks uncalibrated MONO_ESTIMATE!
-                out.reason = "MONO_STAGE1_FALLBACK (HLA withheld; stereo calibration required for simulator publish)";
+                out.reason = pm.vla_supported
+                    ? "MONO_STAGE1_FALLBACK (HLA withheld; stereo calibration required for simulator publish)"
+                    : "MONO_STAGE1_FALLBACK (rolling/ambiguous VLA & HLA withheld)";
                 return out;
             }
         }
@@ -651,10 +893,34 @@ std::string SerializeShotResultJson(const V2ProcessedShot& shot) {
     os << "{"
        << "\"result_type\":7"
        << ",\"event_key\":\"" << JsonEscapeStr(shot.event_key) << "\""
+       << ",\"session_id\":\"" << JsonEscapeStr(shot.session_id) << "\""
+       << ",\"captured_unix_ms\":" << shot.captured_unix_ms
+       << ",\"captured_utc\":\"" << JsonEscapeStr(shot.captured_utc) << "\""
+       << ",\"stale_for_sim\":" << (shot.stale_for_sim ? "true" : "false")
        << ",\"trigger_kind\":\"" << TriggerKindToStr(shot.trigger_kind) << "\""
        << ",\"strobe_mode\":\"" << StrobeModeToStr(shot.strobe_mode) << "\""
        << ",\"reconstruction_mode\":\"" << ReconModeToStr(shot.reconstruction_mode) << "\""
-       << ",\"publish_eligible\":" << (shot.publish_eligible ? "true" : "false");
+       << ",\"trajectory_model\":\"" << TrajectoryModelToStr(shot.trajectory_model) << "\""
+       << ",\"publish_eligible\":" << (shot.publish_eligible ? "true" : "false")
+       << ",\"velocity_reference\":\"" << JsonEscapeStr(shot.velocity_reference) << "\""
+       << ",\"observed_span_us\":" << shot.observed_span_us;
+
+    if (shot.first_observed_pulse_slot.has_value()) {
+        os << ",\"first_observed_pulse_slot\":" << static_cast<unsigned int>(*shot.first_observed_pulse_slot);
+    } else {
+        os << ",\"first_observed_pulse_slot\":null";
+    }
+    if (shot.first_observed_midpoint_us.has_value()) {
+        os << ",\"first_observed_midpoint_us\":" << *shot.first_observed_midpoint_us;
+    } else {
+        os << ",\"first_observed_midpoint_us\":null";
+    }
+    if (shot.p0_world_m.has_value()) {
+        os << ",\"p0_world_m\":[" << (*shot.p0_world_m)[0] << ","
+           << (*shot.p0_world_m)[1] << "," << (*shot.p0_world_m)[2] << "]";
+    } else {
+        os << ",\"p0_world_m\":null";
+    }
 
     if (shot.validity.speed && shot.speed_mps.has_value()) {
         os << ",\"speed_mps\":" << *shot.speed_mps;
@@ -674,9 +940,33 @@ std::string SerializeShotResultJson(const V2ProcessedShot& shot) {
     if (shot.validity.spin && shot.back_spin_rpm.has_value() && shot.side_spin_rpm.has_value()) {
         os << ",\"back_spin\":" << *shot.back_spin_rpm
            << ",\"side_spin\":" << *shot.side_spin_rpm;
+        if (shot.rifle_spin_rpm.has_value()) {
+            os << ",\"rifle_spin\":" << *shot.rifle_spin_rpm;
+        } else {
+            os << ",\"rifle_spin\":null";
+        }
+        if (shot.total_spin_rpm.has_value()) {
+            os << ",\"total_spin\":" << *shot.total_spin_rpm;
+        } else {
+            os << ",\"total_spin\":null";
+        }
+        if (shot.effective_2d_spin_rpm.has_value()) {
+            os << ",\"effective_2d_spin\":" << *shot.effective_2d_spin_rpm;
+        } else {
+            os << ",\"effective_2d_spin\":null";
+        }
+        if (shot.omega_world_rad_s.has_value()) {
+            os << ",\"omega_world_rad_s\":[" << (*shot.omega_world_rad_s)[0] << ","
+               << (*shot.omega_world_rad_s)[1] << "," << (*shot.omega_world_rad_s)[2] << "]";
+        } else {
+            os << ",\"omega_world_rad_s\":null";
+        }
     } else {
-        os << ",\"back_spin\":null,\"side_spin\":null";
+        os << ",\"back_spin\":null,\"side_spin\":null,\"rifle_spin\":null"
+           << ",\"total_spin\":null,\"effective_2d_spin\":null,\"omega_world_rad_s\":null";
     }
+    os << ",\"spin_projection_basis\":\"" << JsonEscapeStr(shot.spin_projection_basis) << "\""
+       << ",\"spin_source\":\"" << JsonEscapeStr(shot.spin_source) << "\"";
 
     os << ",\"metric_validity\":{"
        << "\"speed\":" << (shot.validity.speed ? "true" : "false")

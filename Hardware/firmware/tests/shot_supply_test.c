@@ -201,7 +201,10 @@ fault_t fault_current(void) { return g_fault; }
 void    fault_raise(fault_t f) { if (g_fault == FAULT_NONE) g_fault = f; }
 void    fault_clear(void) { g_fault = FAULT_NONE; }
 void    safe_state_pi_shutdown_line(pi_line_t mode) { (void)mode; }
-void    safe_state_pi_uart_lines(bool on) { (void)on; }
+static bool g_uart_conn = false;
+void    safe_state_pi_uart_lines(bool on) { g_uart_conn = on; }
+bool    safe_state_pi_uart_connected(void) { return g_uart_conn; }
+bool    pitrac_watchdog_enabled(void) { return false; }
 void    safe_state_all_off(void) {
     g_beam_on = false;
     g_pin_out[PIN_LATCH_CONTROL] = false;
@@ -211,6 +214,7 @@ void    safe_state_all_off(void) {
 
 bool     beam_enabled(void) { return g_beam_on; }
 uint32_t beam_level(void)   { return g_beam_on ? 100u : 0u; }
+uint32_t beam_top(void)     { return 1439u; }
 float    beam_duty(void)    { return g_beam_on ? 0.05f : 0.0f; }
 bool     beam_enable(bool on) { g_beam_on = on; return true; }
 void beam_safe_off(void) { g_beam_on = false; }
@@ -248,6 +252,13 @@ hpf_mode_t detect_hpf_mode(void) { return g_hpf_mode; }
 
 void pi_link_uart_enable(bool on) { (void)on; }
 void strobe_safe_off(void) {}
+uint16_t strobe_gate_level(void) { return 0u; }
+void strobe_live_disarm(void) {}
+const strobe_live_shot_t *strobe_live_last(void) { static const strobe_live_shot_t z = {0}; return &z; }
+uint32_t strobe_live_wave_gen(void) { return 0u; }
+uint16_t strobe_live_session_cap(void) { return 0u; }
+const strobe_cal_t *strobe_cal_last(void) { static const strobe_cal_t z = {0}; return &z; }
+void strobe_info(strobe_info_t *out) { if (out) memset(out, 0, sizeof *out); }
 size_t adc_ring_written(void) { return 0u; }
 bool adc_ring_nb_stop_pending(void) { return false; }
 adc_supply_health_t adc_5vin_reentry_poll(adc_ring_snap_t *w) { (void)w; return ADC_SUPPLY_UNHEALTHY; }

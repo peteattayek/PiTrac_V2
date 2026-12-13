@@ -135,6 +135,10 @@ enum {
     LINK_HIST        = 0x04,
     LINK_SHOT_REPORT = 0x05,
     LINK_SHOT_MIC    = 0x06,
+    LINK_CAPS        = 0x07,   // 1.74: capability & ext_version discovery (32 B rsp)
+    LINK_SUP_STATUS  = 0x08,   // 1.74: fresh read-only supervised + HW safe-state proof (58 B rsp)
+    LINK_SUP_CTL     = 0x09,   // 1.74: supervised one-shot lifecycle control (59 B rsp)
+    LINK_SHOT_EXT    = 0x0A,   // 1.74: extended per-attempt provenance & observables (72 B rsp)
     LINK_UPD_BEGIN   = 0x10,
     LINK_UPD_DATA    = 0x11,
     LINK_UPD_END     = 0x12,
@@ -152,6 +156,30 @@ enum {
 #define LINK_SHOT_PULSE_BYTES   8u     // t_rise_us(u32) + width_us(u16) + peak_ma(u16)
 #define LINK_SHOT_MAX_PULSES   16u     // matches STROBE_PROFILE_MAX_PULSES
 #define LINK_SHOT_MIC_BYTES    19u     // status + seq + flags + pat + 4*u16 + lead_us(i32)
+#define LINK_CAPS_BYTES        32u     // 1.74: capability discovery response
+#define LINK_SUP_STATUS_BYTES  58u     // 1.74: supervised status response
+#define LINK_SUP_CTL_RSP_BYTES 59u     // 1.74: status + action_outcome + 57 B status body
+#define LINK_SHOT_EXT_BYTES    72u     // 1.74: extended shot evidence response
+
+#define LINK_CAP_SAT_HISTORY_06     (1u << 0)
+#define LINK_CAP_CUSTOM_STRICT_07   (1u << 1)
+#define LINK_CAP_SUPERVISED_ONESHOT (1u << 2)
+#define LINK_CAP_MIC_ONLY_BEAM_OFF  (1u << 3)
+#define LINK_CAP_SHOT_EXT_EVIDENCE  (1u << 4)
+#define LINK_CAP_APPLIED_BEAM_DUTY  (1u << 5)
+#define LINK_CAPS_V174_ALL          0x0000003Fu
+
+enum {
+    LINK_SUP_OP_BEGIN     = 0x01,
+    LINK_SUP_OP_CAL_DONE  = 0x02,
+    LINK_SUP_OP_CONFIRM   = 0x03,
+    LINK_SUP_OP_HEARTBEAT = 0x04,
+    LINK_SUP_OP_CANCEL    = 0x05,
+};
+
+#define LINK_SUP_BEGIN_REQ_BYTES   26u
+#define LINK_SUP_SIMPLE_REQ_BYTES  10u
+#define LINK_SUP_CONFIRM_REQ_BYTES 20u
 
 #define LINK_SHOT_F_TEST        0x01u
 #define LINK_SHOT_F_SPEED_VALID 0x02u
@@ -167,6 +195,7 @@ enum {
 #define LINK_MIC_F_ONSET_VALID  0x02u
 #define LINK_MIC_F_CONV_ERR     0x04u
 #define LINK_MIC_F_BACKUP       0x08u
+#define LINK_MIC_F_ONLY         0x10u  // 1.74: genuine beam-off acoustic-only trigger (distinct from BACKUP)
 
 #define LINK_RESPONSE        0x80u
 #define LINK_DATA_MAX        251u      // LINK_MAX_PAYLOAD less UPD_DATA's offset
@@ -206,5 +235,8 @@ enum {
 // type with bit 7 set).
 size_t link_proto_handle(uint8_t type, const uint8_t *req, size_t req_len,
                          uint8_t *rsp, size_t cap);
+// Narrow yield path during a supervised CLI calibration. Never starts another
+// command, arms capture, or dispatches an update. rsp has LINK_MAX_PAYLOAD bytes.
+size_t link_sup_during_cli(uint8_t type, const uint8_t *req, size_t n, uint8_t *rsp);
 
 #endif // PITRAC_LINK_PROTO_H

@@ -5,11 +5,13 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+import errno
 import hashlib
 import pathlib
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +20,7 @@ if str(BOARDD_ROOT) not in sys.path:
     sys.path.insert(0, str(BOARDD_ROOT))
 
 from pitrac_boardd import pitrac_link as pl
+import pitrac_boardd.daemon as daemon_mod
 from pitrac_boardd.daemon import (
     BoardDaemonCore,
     _read_bounded_json_line,
@@ -278,6 +281,289 @@ class FakeBoardPort:
                 self._reply(f.type, f.seq, struct.pack(pl.RESULT, 0, pl.F_CANCELLED | pl.F_REPEAT, s, t, 0, 0))
 
 
+class SingleShotPort(FakeBoardPort):
+    """Model manual LIVE separately from the shot sequencer, including a refused OFF."""
+
+    def __init__(self):
+        super().__init__(proto=5, version=(1 << 16) | 73)
+        self.live = self.armed = False
+        self.live_status = (
+            "live     : *** ARMED *** for 12 s; idle exit in 288 s\n"
+            "watchdog : off: not armed with a Pi powered (a reset would cut its power)\n"
+            "staircase: proven to level 437 (42.68 %); may raise to 462\n"
+            "cap      : level 462 (45.12 %), from 'strobe cal': where the\n"
+            "may fire : yes\ncal      : 9.00 A -> level 437 (42.68 %), confirmation mean 8.999 A, within 5 %.\n"
+        )
+        self.cli_overrides.update({
+            "beam duty 15": "duty <- 15.00 %  (level 216 of 1440, on the pin)\n",
+            "strobe": "strobe   : *** LIVE *** -- pulses fire WITH the gate setpoint\n"
+                      "rail     : up (state RUNNING)   fault none   pi PRESENT\n"
+                      "GPIO27   : SIO output, driven 0, pad 0  -> U5 pulse limiter armed\n"
+                      "A7       : GPIO12 ready LED on SIO (on/off); slice 6 belongs to the gate DAC\n"
+                      "gate DAC : level 437 of 1024 (42.68 %)   hw compare 437   GPIO28 PWM\n"
+                      "engine   : idle   PIO0 SM1 @ 1 MHz, offset 0, DMA ch 1   GPIO25 SIO, pad 0\n" + self.live_status,
+            "adc 0 4096": "ch0 = 14  (0.0113 V at pin, n=4096)\n",
+            "strobe pulse 20": "  pulse  1: 0.25 A plateau   peak 0.29 A\n",
+            "strobe cal 9.0": "SOLVED: level 437 (42.68 %, TP3 nominal 5.29 V) for 9.00 A.\n"
+                              "  confirmation mean 8.999 A (-0.0 %) over 3 pulses: every pulse within 5 % -- PASS\n"
+                              "  Gate left at level 437. RAM only -- nothing is saved.\n"
+                              "  Session cap: level 462 (45.12 %, TP3 nominal 5.60 V).\n",
+            "shot arm live": "shot SETTLING (LIVE, 500 ms HPF_TRACK settle -> armed track, gate level 437, hand RH, mode lut).\n",
+        })
+
+    def _handle(self, f):
+        if f.type == pl.CLI:
+            cmd = f.payload[8:].decode("ascii")
+            if cmd == "strobe live on confirm":
+                self.live = True
+            if cmd == "strobe live off" and self.cli_overrides[cmd].startswith("live OFF:"):
+                self.live = False
+                self.cli_overrides["strobe live"] = "live     : OFF -- last ended: cli\n"
+            if cmd == "strobe cal 9.0":
+                self.cli_overrides["strobe live"] = self.live_status
+            if cmd in ("shot arm live", "shot disarm"):
+                self.armed = cmd == "shot arm live"
+        super()._handle(f)
+
+
+class TestSingleShotFailures(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.port = SingleShotPort()
+        self.core = BoardDaemonCore(lambda: pl.Link(self.port, timeout=0.02, tries=2),
+                                    pathlib.Path(tmp.name), beam_duty_pct=15)
+        self.core.connect_and_reconcile()
+        self.cam = PeerIdentity(101, 101, 201, PeerRole.CAM, conn_id=8)
+        self.web = PeerIdentity(102, 102, 202, PeerRole.WEB, conn_id=9)
+        self.addCleanup(self.core.on_client_disconnect, self.cam)
+        self.addCleanup(self.core.on_client_disconnect, self.web)
+        self.camera_lease = self.ok(self.cam, "acquire_lease", kind="SHOT_SESSION")["lease_id"]
+        self.ok(self.cam, "set_cameras_ready", ready=True)
+        self.ok(self.cam, "register_live_once", beam_duty_pct=15, require_ready_ball=False)
+        token = self.ok(self.cam, "get_status")["live_once"]["request_id"]
+        self.cal_lease = self.ok(self.web, "acquire_lease", kind="SUPERVISED_CAL", live_once_id=token)["lease_id"]
+
+    def rpc(self, peer, op, **params):
+        return self.core.handle_request(peer, {"op": op, "params": params})
+
+    def ok(self, peer, op, **params):
+        resp = self.rpc(peer, op, **params)
+        self.assertTrue(resp["ok"], resp)
+        return resp["data"]
+
+    def cli(self, command):
+        return self.ok(self.web, "run_supervised_cli", command=command)
+
+    def solve(self):
+        for cmd in ("beam off", "adc 0 4096", "strobe live on confirm", "strobe gate 0",
+                    "strobe pulse 20", "strobe cal 9.0"):
+            self.cli(cmd)
+
+    def approve(self):
+        self.solve()
+        self.ok(self.web, "handover_live_once", lease_id=self.cal_lease)
+        token = self.ok(self.cam, "get_status")["live_once"]["request_id"]
+        self.ok(self.web, "confirm_live_once", request_id=token, confirm_one_shot=True)
+
+    def arm(self):
+        self.approve()
+        self.assertTrue(self.ok(self.cam, "verify_live_readiness")["attested"])
+        self.ok(self.cam, "arm_shot", strobe_live=True, beam_duty_pct=15)
+        self.assertTrue(self.port.live and self.port.armed)
+
+    def assert_closed(self, *, reconcile=False):
+        self.assertFalse(self.port.live)
+        self.assertFalse(self.port.armed)
+        self.assertEqual(self.core.leases.reconcile_required, reconcile)
+        self.assertEqual(self.ok(self.cam, "get_status")["live_once"]["phase"], "ended")
+        self.assertFalse(self.rpc(self.web, "run_supervised_cli", command="strobe live on confirm")["ok"])
+        self.assertLessEqual(self.port.executed_commands.count("strobe live on confirm"), 1)
+
+    def test_failed_live_off_never_reports_verified_shot_disarm(self):
+        self.arm()
+        self.port.cli_overrides["strobe live off"] = "REFUSED: strobe busy\n"
+        for op in ("disarm_shot", "disarm_live_for_sleep", "disarm_shot"):
+            resp = self.rpc(self.cam, op)
+            self.assertFalse(resp["ok"])
+            self.assertEqual(resp["error"], "DISARM_VERIFY_FAILED")
+        self.assertTrue(self.core.leases.reconcile_required and self.port.live)
+        self.assertFalse(self.port.armed)
+
+    def test_latch_fsync_failure_before_arm_forces_stop(self):
+        self.approve()
+        self.assertTrue(self.ok(self.cam, "verify_live_readiness")["attested"])
+        with patch("pitrac_boardd.daemon.atomic_write_json", side_effect=OSError(errno.EIO, "fsync")):
+            self.assertFalse(self.rpc(self.cam, "arm_shot", strobe_live=True, beam_duty_pct=15)["ok"])
+        self.assertNotIn("shot arm live", self.port.executed_commands)
+        self.assert_closed(reconcile=True)
+
+    def test_uart_loss_on_verification_forces_stop(self):
+        self.approve()
+        with patch.object(self.core._link, "cli", side_effect=pl.LinkError("UART error")):
+            self.assertFalse(self.rpc(self.cam, "verify_live_readiness")["ok"])
+        self.assert_closed(reconcile=True)
+
+    def test_handover_journal_failure_cannot_prevent_stop(self):
+        self.solve()
+        with patch("pitrac_boardd.ticket_journal.atomic_write_json", side_effect=OSError(errno.ENOSPC, "full")):
+            self.assertFalse(self.rpc(self.web, "handover_live_once", lease_id=self.cal_lease)["ok"])
+        self.assert_closed(reconcile=True)
+
+    def test_disk_full_still_sends_both_stops_but_never_verifies(self):
+        self.arm()
+        self.port.executed_commands.clear()
+        with patch("pitrac_boardd.ticket_journal.atomic_write_json", side_effect=OSError(errno.ENOSPC, "full")):
+            self.assertEqual(self.rpc(self.cam, "disarm_live_for_sleep")["error"], "DISARM_VERIFY_FAILED")
+        self.assertEqual(self.port.executed_commands, ["strobe live off", "shot disarm"])
+        self.assert_closed(reconcile=True)
+
+    def test_reconnect_and_full_journal_cannot_block_timer_stops(self):
+        self.arm()
+        self.core.journal.record_issued_before_send(self.port.session, 9000, "interrupted", "shot")
+        self.core._drop_link_locked()
+        self.port.executed_commands.clear()
+        with patch("pitrac_boardd.ticket_journal.atomic_write_json", side_effect=OSError(errno.ENOSPC, "full")):
+            self.core._live_once.timer.function()
+        self.assertEqual(self.port.executed_commands, ["strobe live off", "shot disarm"])
+        self.assert_closed(reconcile=True)
+
+    def test_journal_error_never_lets_an_activation_command_through(self):
+        with patch("pitrac_boardd.ticket_journal.atomic_write_json", side_effect=OSError(errno.EIO, "fsync")):
+            resp = self.rpc(self.web, "run_supervised_cli", command="strobe live on confirm")
+        self.assertFalse(resp["ok"])
+        self.assertNotIn("strobe live on confirm", self.port.executed_commands)
+        self.assertNotIn("beam duty 15", self.port.executed_commands)
+        self.assert_closed(reconcile=True)
+
+    def test_warmup_power_state_retires_attestation(self):
+        self.approve()
+        self.port.power_state = 1
+        self.assertFalse(self.ok(self.cam, "verify_live_readiness")["attested"])
+        self.assert_closed()
+
+    def test_shutdown_after_attestation_blocks_arm(self):
+        self.approve()
+        self.assertTrue(self.ok(self.cam, "verify_live_readiness")["attested"])
+        self.port.power_state = 5
+        self.assertEqual(self.rpc(self.cam, "arm_shot", strobe_live=True, beam_duty_pct=15)["error"], "BOARD_NOT_READY")
+        self.assertNotIn("shot arm live", self.port.executed_commands)
+        self.assert_closed()
+
+    def test_mismatched_measurement_and_armed_watchdog_block_handover(self):
+        self.solve()
+        self.port.cli_overrides["strobe live"] = self.port.live_status.replace(
+            "9.00 A ->", "2.00 A ->").replace("8.999 A", "0.500 A").replace(
+            "off: not armed with a Pi powered", "ARMED by 'wdog on'")
+        response = self.rpc(self.web, "handover_live_once", lease_id=self.cal_lease)
+        self.assertEqual(response["error"], "HANDOVER_REFUSED")
+        self.assert_closed()
+
+    def test_live_status_evidence_is_unique_and_matches_verified_solve(self):
+        self.solve()
+        from pitrac_boardd.daemon import _matches_once_solve
+        for old, new in (("9.00 A ->", "8.99 A ->"), ("8.999 A", "8.998 A"), ("8.999 A", "0.500 A"),
+                         ("off: not armed with a Pi powered", "ARMED by 'wdog on'"),
+                         ("may fire : yes", "may fire : yes\nmay fire : no"),
+                         ("cap      : level 462", "cap : level 462\ncap : none yet")):
+            with self.subTest(new=new):
+                self.assertFalse(_matches_once_solve(self.core._live_once, self.port.live_status.replace(old, new)))
+
+    def test_contradictory_hardware_readback_ends_approved_session(self):
+        self.approve()
+        self.port.cli_overrides["strobe"] += "live : OFF -- last ended: fault\nmay fire : no\n"
+        self.assertFalse(self.ok(self.cam, "verify_live_readiness")["attested"])
+        self.assert_closed()
+
+    def test_hardware_lines_must_individually_support_live_state(self):
+        self.solve()
+        evidence = self.core._run_ticketed_cli_locked("strobe live", "fixture")
+        original = self.port.cli_overrides["strobe"]
+        for old, new in (("up (state RUNNING)", "DOWN (state SHUTTING_DOWN)"),
+                         ("fault none", "fault STROBE_CLAMP"), ("pi PRESENT", "pi absent"),
+                         ("on SIO", "*** NOT SIO ***"), ("engine   : idle", "engine   : BUSY"),
+                         ("may fire : yes", "may fire : no"), ("*** ARMED ***", "OFF"),
+                         ("pad 0  ->", "pad 1  ->")):
+            with self.subTest(new=new):
+                self.port.cli_overrides["strobe"] = original.replace(old, new)
+                self.assertFalse(self.core._once_evidence_locked(self.core._live_once, evidence))
+
+    def test_bad_duty_ack_prevents_calibration_retry(self):
+        self.port.cli_overrides["beam duty 15"] = "duty <- 5.00 %  (level 72 of 1440, on the pin)\n"
+        self.assertEqual(self.rpc(self.web, "run_supervised_cli", command="strobe live on confirm")["error"],
+                         "BEAM_DUTY_MISMATCH")
+        self.assert_closed()
+
+    def test_unclean_pulse_ends_calibration(self):
+        self.cli("strobe live on confirm")
+        self.cli("strobe gate 0")
+        self.port.cli_overrides["strobe pulse 20"] = "NOT CLEAN: shape\n"
+        self.assertEqual(self.rpc(self.web, "run_supervised_cli", command="strobe pulse 20")["error"], "BOARD_REFUSED")
+        self.assert_closed()
+
+    def test_unverified_arm_ends_calibration(self):
+        self.port.cli_overrides["strobe live on confirm"] = "unknown\n"
+        self.assertEqual(self.rpc(self.web, "run_supervised_cli", command="strobe live on confirm")["error"],
+                         "ARM_UNVERIFIED")
+        self.assert_closed()
+
+    def test_calibration_guard_is_terminal_without_client_cleanup(self):
+        self.cli("strobe live on confirm")
+        for level in range(0, 30, 3):
+            self.cli(f"strobe gate {level}")
+            self.cli("strobe pulse 20")
+        self.cli("strobe gate 30")
+        self.port.cli_overrides["strobe pulse 20"] = "0.080 A plateau\n"
+        resp = self.rpc(self.web, "run_supervised_cli", command="strobe pulse 20")
+        self.assertEqual(resp["error"], "OPEN_LOAD_STOP")
+        self.assert_closed()
+
+    def test_second_live_arm_is_terminal(self):
+        self.cli("strobe live on confirm")
+        self.assertEqual(self.rpc(self.web, "run_supervised_cli", command="strobe live on confirm")["error"], "ARM_BLOCKED")
+        self.assert_closed()
+
+    def test_calibration_disallows_camera_trigger(self):
+        self.assertEqual(self.rpc(self.web, "run_supervised_cli", command="cam trig 2000 5000")["error"], "FORBIDDEN_COMMAND")
+        self.assertNotIn("cam trig 2000 5000", self.port.executed_commands)
+        self.assert_closed()
+
+    def test_web_disconnect_returns_only_spent_camera_lease(self):
+        self.cli("strobe live on confirm")
+        self.core.on_client_disconnect(self.web)
+        self.assert_closed()
+        self.assertTrue(self.ok(self.cam, "disarm_live_for_sleep")["verified"])
+        self.assertFalse(self.rpc(self.cam, "arm_shot", strobe_live=True, beam_duty_pct=15)["ok"])
+        self.ok(self.cam, "release_lease", lease_id=self.camera_lease)
+
+    def test_camera_heartbeat_does_not_wait_on_calibration_uart(self):
+        started = threading.Event()
+        release = threading.Event()
+        for cmd in ("strobe live on confirm", "strobe gate 0", "strobe pulse 20"):
+            self.cli(cmd)
+        original = self.port._handle
+        def blocked_calibration(frame):
+            if frame.type == pl.CLI and frame.payload[8:] == b"strobe cal 9.0":
+                started.set()
+                release.wait(3)
+            original(frame)
+        self.port._handle = blocked_calibration
+        results = []
+        t = threading.Thread(target=lambda: results.append(self.rpc(self.web, "run_supervised_cli", command="strobe cal 9.0")))
+        t.start()
+        try:
+            self.assertTrue(started.wait(1))
+            status = self.ok(self.cam, "get_status", fresh=True)
+            self.assertTrue(t.is_alive(), "camera heartbeat blocked behind UART")
+            self.assertTrue(status["stale"])
+            self.assertFalse(status["gates"]["can_arm_live"])
+            self.assertEqual(status["live_once"]["phase"], "calibrating")
+        finally:
+            release.set()
+            t.join(1)
+        self.assertTrue(results[0]["ok"], results)
+
+
 class TestPitracBoarddM1(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -342,6 +628,102 @@ class TestPitracBoarddM1(unittest.TestCase):
         )
         self.assertFalse(res["ok"])
         self.assertEqual(res["error"], "OPEN_LOAD_STOP")
+
+    def test_idle_readbacks_never_take_over_or_disarm(self) -> None:
+        board = FakeBoardPort(proto=5, version=(1 << 16) | 73)
+        board.cli_overrides.update({
+            "shot cfg": "shot cfg : hand=RH mode=lut xref=45.00 mm hpf=track clip=hybrid mic=off path=40.79 mm\n",
+            "beam": "beam     : off\nfreq     : 104166 Hz\nduty     : 2.00 %  (level 29)\n",
+        })
+        core = BoardDaemonCore(lambda: pl.Link(board, timeout=0.02, tries=2), self.state_dir / "idle",
+                               stop_lm_fn=self._stop_lm)
+        core.connect_and_reconcile()
+        for key, command in (("shot_cfg", "shot cfg"), ("beam", "beam")):
+            req = {"op": "read_idle_diagnostic", "params": {"diagnostic": key}}
+            result = core.handle_request(self.web, req)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["data"]["output"], board.cli_overrides[command])
+            self.assertIsNone(core.leases.exclusive_lease)
+            core.on_client_disconnect(self.web)
+        self.assertEqual(board.executed_commands, ["shot cfg", "beam"])
+        self.assertFalse(self.lm_stopped)
+        self.assertEqual(core.journal.unresolved_records(), [])
+        self.assertIsNone(core.handle_request(self.web, {"op": "get_status"})["data"]["live_applied_beam_duty_pct"])
+
+        for kind, peer in (("SHOT_SESSION", self.cam), ("SUPERVISED_CAL", self.web), ("OTA_UPDATE", self.web)):
+            lease = core.handle_request(peer, {"op": "acquire_lease", "params": {"kind": kind}})
+            self.assertTrue(lease["ok"], lease)
+            self.lm_stopped = False  # Acquiring OTA itself invokes the stop hook.
+            before = list(board.executed_commands)
+            for key in ("shot_cfg", "beam"):
+                busy = core.handle_request(self.web, {"op": "read_idle_diagnostic", "params": {"diagnostic": key}})
+                self.assertEqual(busy["error"], "LEASE_BUSY")
+            self.assertEqual(board.executed_commands, before)
+            self.assertFalse(self.lm_stopped)
+            self.assertEqual(core.leases.exclusive_lease.lease_id, lease["data"]["lease_id"])
+            released = core.handle_request(peer, {"op": "release_lease", "params": {"lease_id": lease["data"]["lease_id"]}})
+            self.assertTrue(released["ok"], released)
+
+    def test_idle_readbacks_reject_bad_input_and_uncertain_evidence(self) -> None:
+        def read(peer, name, **extra):
+            return self.core.handle_request(peer, {"op": "read_idle_diagnostic",
+                                                  "params": {"diagnostic": name, **extra}})
+
+        self.assertEqual(read(self.unknown, "beam")["error"], "PERMISSION_DENIED")
+        self.assertEqual(read(self.cam, "beam")["error"], "PERMISSION_DENIED")
+        self.assertEqual(read(self.web, "shot_cfg")["error"], "CAPABILITY_UNAVAILABLE")
+        for key in ("shot cfg hand lh", "beam off", "cam_trig_dry", "adc0", ["beam"]):
+            self.assertEqual(read(self.web, key)["error"], "INVALID_DIAGNOSTIC")
+        self.assertEqual(read(self.web, "beam", command="beam on")["error"], "INVALID_DIAGNOSTIC")
+        self.board.fault = 9
+        self.assertEqual(read(self.web, "beam")["error"], "BOARD_NOT_READY")
+        self.board.fault = 0
+        self.assertEqual(self.board.executed_commands, [])
+        for output in ("REFUSED: busy\n", "", "beam     : off\n"):
+            self.board.cli_overrides["beam"] = output
+            self.assertEqual(read(self.web, "beam")["error"], "READBACK_FAILED")
+        self.core.leases.flag_reconcile_required("test unresolved state")
+        self.assertEqual(read(self.web, "beam")["error"], "RECONCILE_REQUIRED")
+        self.assertEqual(self.board.executed_commands, ["beam"] * 3)
+
+    def test_supervised_optical_pilot_checks_idle_and_reads_back_without_saving(self) -> None:
+        board = FakeBoardPort(proto=5, version=(1 << 16) | 73)
+        core = BoardDaemonCore(lambda: pl.Link(board, timeout=0.02, tries=2), self.state_dir / "pilot")
+        core.connect_and_reconcile()
+        args = {"path_hundredths_mm": 4079, "confirm_optical_pilot": True}
+        req = {"op": "configure_optical_pilot", "params": args}
+        self.assertEqual(core.handle_request(self.web, req)["error"], "LEASE_REQUIRED")
+        self.assertEqual(core.handle_request(self.cam, req)["error"], "PERMISSION_DENIED")
+        lease = core.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})
+        self.assertTrue(lease["ok"], lease)
+        board.executed_commands.clear()
+        for invalid in ({"path_hundredths_mm": True}, {"path_hundredths_mm": 0}, {"path_hundredths_mm": 100001},
+                        {"command": "cfg save"}, {"confirm_optical_pilot": 1}):
+            self.assertEqual(core.handle_request(self.web, dict(req, params={**args, **invalid}))["error"], "INVALID_PARAMS")
+        self.assertFalse(board.executed_commands)
+        board.cli_overrides.update({
+            "shot": "shot state : IDLE (dry)\n",
+            "beam": "beam     : off\nfreq     : 104166 Hz\n",
+            "shot cfg clip hybrid": "shot cfg updated (runtime-only; not persisted in flash).\n",
+            "shot mic off": "shot mic updated (runtime-only): off  thresh=120/3x/1500us\n",
+            "detect path 40.79": "beam path <- 40.79 mm\n",
+            "shot cfg": "shot cfg : hand=RH mode=lut hpf=track clip=hybrid clip_max=100% mic=off path=40.79 mm\n",
+        })
+        for command, bad in (("strobe live", "live : *** ARMED ***"), ("shot", "shot state : ARMED (dry)"),
+                             ("beam", "beam : ON"), ("shot mic off", "REFUSED: busy"),
+                             ("shot cfg", "shot cfg : clip=hybrid mic=off path=0.00 mm")):
+            previous = board.cli_overrides[command]
+            board.cli_overrides[command] = bad
+            board.executed_commands.clear()
+            self.assertEqual(core.handle_request(self.web, req)["error"], "PILOT_UNVERIFIED")
+            self.assertEqual(board.executed_commands[-1], command)
+            board.cli_overrides[command] = previous
+        board.executed_commands.clear()
+        result = core.handle_request(self.web, req)
+        self.assertTrue(result["ok"], result)
+        self.assertIn("path=40.79 mm", result["data"]["output"])
+        self.assertEqual(board.executed_commands, ["strobe live", "shot", "beam", "shot cfg clip hybrid",
+                                                   "shot mic off", "detect path 40.79", "shot cfg"])
 
     def test_1_23_capability_gating_blocks_detected_arm_and_live_arm(self) -> None:
         st = self.core.handle_request(self.web, {"op": "get_status"})
@@ -2876,6 +3258,10 @@ class TestPitracBoarddM1(unittest.TestCase):
             # 4. Finding 15: request_idle_poweroff releases _uart_lock during stop_lm so active SHOT_SESSION can disarm cleanly without deadlock!
             shot_id = core.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["data"]["lease_id"]
             self.assertTrue(core.handle_request(self.cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
+            still_owned = core.handle_request(self.web, {"op": "request_idle_poweroff", "params": {"confirm_poweroff": True}})
+            self.assertFalse(still_owned["ok"])
+            self.assertEqual(still_owned["error"], "LEASE_BUSY")
+            self.assertEqual(powered_off, [])
             teardown_results = []
 
             def _stop_lm_concurrent_teardown() -> bool:
@@ -2926,6 +3312,500 @@ class TestPitracBoarddM1(unittest.TestCase):
             self.assertFalse(busy_pw["ok"])
             self.assertEqual(busy_pw["error"], "LEASE_BUSY")
             core.handle_request(self.web, {"op": "release_lease", "params": {"lease_id": ota_id}})
+
+
+class _ReopeningSingleShotPortFactory:
+    """Port factory tracking each opened serial port instance for R3 fault/reopen tests."""
+
+    def __init__(self, ports: list[SingleShotPort | Exception]) -> None:
+        self._ports = list(ports)
+        self.opened: list[SingleShotPort] = []
+
+    def __call__(self) -> pl.Link:
+        if not self._ports:
+            raise OSError(errno.ENOENT, "serial device absent")
+        nxt = self._ports.pop(0)
+        if isinstance(nxt, BaseException):
+            raise nxt
+        self.opened.append(nxt)
+        return pl.Link(nxt, timeout=0.02, tries=2)
+
+
+class TestLiveOnceR3FailClosedStopRecovery(unittest.TestCase):
+    """R3 regressions for R2-F1 (paths W, X, Y, Z, V, U, T), R2-N4, and R2-N2."""
+
+    def _new_core_with_ports(
+        self, ports: list[SingleShotPort | Exception], tmp_dir: str, *, poweroff_fn=None
+    ) -> tuple[BoardDaemonCore, _ReopeningSingleShotPortFactory, PeerIdentity, PeerIdentity]:
+        factory = _ReopeningSingleShotPortFactory(ports)
+        core = BoardDaemonCore(
+            factory,
+            pathlib.Path(tmp_dir),
+            beam_duty_pct=15,
+            dry_beam_settle_s=0.0,
+            poweroff_fn=poweroff_fn or (lambda: "requested (mock systemctl poweroff)"),
+        )
+        core.connect_and_reconcile()
+        cam = PeerIdentity(101, 101, 201, PeerRole.CAM, conn_id=8)
+        web = PeerIdentity(102, 102, 202, PeerRole.WEB, conn_id=9)
+        return core, factory, cam, web
+
+    def _arm_live_once(self, core: BoardDaemonCore, cam: PeerIdentity, web: PeerIdentity) -> tuple[str, str]:
+        cam_lid = core.handle_request(cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["data"]["lease_id"]
+        self.assertTrue(core.handle_request(cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
+        self.assertTrue(
+            core.handle_request(cam, {"op": "register_live_once", "params": {"beam_duty_pct": 15, "require_ready_ball": False}})["ok"]
+        )
+        tok = core.handle_request(cam, {"op": "get_status"})["data"]["live_once"]["request_id"]
+        cal_lid = core.handle_request(web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL", "live_once_id": tok}})["data"]["lease_id"]
+        for cmd in ("beam off", "adc 0 4096", "strobe live on confirm", "strobe gate 0", "strobe pulse 20", "strobe cal 9.0"):
+            r = core.handle_request(web, {"op": "run_supervised_cli", "params": {"command": cmd}})
+            self.assertTrue(r["ok"], (cmd, r))
+        self.assertTrue(core.handle_request(web, {"op": "handover_live_once", "params": {"lease_id": cal_lid}})["ok"])
+        confirm_tok = core.handle_request(cam, {"op": "get_status"})["data"]["live_once"]["request_id"]
+        self.assertTrue(
+            core.handle_request(web, {"op": "confirm_live_once", "params": {"request_id": confirm_tok, "confirm_one_shot": True}})["ok"]
+        )
+        att = core.handle_request(cam, {"op": "verify_live_readiness"})
+        self.assertTrue(att["ok"] and att["data"]["attested"], att)
+        arm = core.handle_request(cam, {"op": "arm_shot", "params": {"strobe_live": True, "beam_duty_pct": 15}})
+        self.assertTrue(arm["ok"], arm)
+        return cam_lid, cal_lid
+
+    def test_path_w_raw_serial_eio_drops_dead_port_and_retries_stops_on_reopened_port(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p1, p2 = SingleShotPort(), SingleShotPort()
+            core, factory, cam, web = self._new_core_with_ports([p1, p2], td)
+            cam_lid = core.handle_request(cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["data"]["lease_id"]
+            self.assertTrue(core.handle_request(cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
+            self.assertTrue(core.handle_request(cam, {"op": "register_live_once", "params": {"beam_duty_pct": 15, "require_ready_ball": False}})["ok"])
+            tok = core.handle_request(cam, {"op": "get_status"})["data"]["live_once"]["request_id"]
+            core.handle_request(web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL", "live_once_id": tok}})
+            self.assertTrue(core.handle_request(web, {"op": "run_supervised_cli", "params": {"command": "strobe live on confirm"}})["ok"])
+
+            # Simulate dead ttyACM/ttyAMA fd raising raw OSError(EIO) in read() before CLI send.
+            orig_read = p1.read
+            def fail_read(timeout: float) -> bytes:
+                raise OSError(errno.EIO, "Input/output error")
+            p1.read = fail_read  # type: ignore[method-assign]
+            try:
+                res = core.handle_request(web, {"op": "run_supervised_cli", "params": {"command": "strobe gate 0"}})
+                self.assertFalse(res["ok"])
+            finally:
+                p1.read = orig_read  # type: ignore[method-assign]
+
+            self.assertEqual(len(factory.opened), 2, "Dead port #1 must be dropped and healthy port #2 opened")
+            self.assertIn("strobe live off", p2.executed_commands)
+            self.assertIn("shot disarm", p2.executed_commands)
+            self.assertTrue(core.leases.reconcile_required)
+            core.on_client_disconnect(web)
+            core.handle_request(cam, {"op": "release_lease", "params": {"lease_id": cam_lid}})
+
+    def test_path_x_and_y_unknown_outcome_and_dead_port_retry_both_stops(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p1, p2 = SingleShotPort(), SingleShotPort()
+            core, factory, cam, web = self._new_core_with_ports([p1, p2], td)
+            cam_lid, _ = self._arm_live_once(core, cam, web)
+
+            # Port #1 dies right after write during `strobe live off` -> Link.cli() returns outcome='unknown'.
+            orig_handle = p1._handle
+            def drop_on_live_off(f) -> None:
+                if f.type == pl.CLI and f.payload[8:] == b"strobe live off":
+                    p1.fail_io = True
+                    raise OSError(errno.EIO, "Input/output error during reply")
+                orig_handle(f)
+            p1._handle = drop_on_live_off  # type: ignore[method-assign]
+
+            resp = core.handle_request(cam, {"op": "disarm_live_for_sleep"})
+            self.assertFalse(resp["ok"])
+            self.assertEqual(resp["error"], "DISARM_VERIFY_FAILED")
+            # Dead port #1 must be dropped and reopened on port #2, which MUST execute BOTH stops!
+            self.assertEqual(len(factory.opened), 2)
+            self.assertIn("strobe live off", p2.executed_commands)
+            self.assertIn("strobe live", p2.executed_commands)
+            self.assertIn("shot disarm", p2.executed_commands)
+            self.assertFalse(p2.live)
+            self.assertFalse(p2.armed)
+            self.assertTrue(core.leases.reconcile_required)
+            core.handle_request(cam, {"op": "release_lease", "params": {"lease_id": cam_lid}})
+
+    def test_path_z_failure_in_second_stop_retries_shot_disarm_and_beam_off(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p1, p2 = SingleShotPort(), SingleShotPort()
+            core, factory, cam, web = self._new_core_with_ports([p1, p2], td)
+            cam_lid = core.handle_request(cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["data"]["lease_id"]
+            self.assertTrue(core.handle_request(cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
+            self.assertTrue(
+                core.handle_request(cam, {"op": "arm_shot", "params": {"strobe_live": False, "enable_beam_for_dry": True}})["ok"]
+            )
+            p1.executed_commands.clear()
+
+            # Let `shot disarm` die inside read() after ticket write -> outcome='unknown' on p1.
+            orig_handle = p1._handle
+            def drop_on_disarm(f) -> None:
+                if f.type == pl.CLI and f.payload[8:] == b"shot disarm":
+                    p1.fail_io = True
+                    raise OSError(errno.EIO, "Input/output error on shot disarm")
+                orig_handle(f)
+            p1._handle = drop_on_disarm  # type: ignore[method-assign]
+
+            resp = core.handle_request(cam, {"op": "disarm_shot"})
+            self.assertFalse(resp["ok"])
+            self.assertEqual(resp["error"], "DISARM_VERIFY_FAILED")
+            self.assertEqual(len(factory.opened), 2, "Must reopen port #2 when second stop fails on p1")
+            self.assertIn("shot disarm", p2.executed_commands)
+            self.assertIn("beam off", p2.executed_commands)
+            self.assertFalse(p2.armed)
+            self.assertTrue(core.leases.reconcile_required)
+            core.handle_request(cam, {"op": "release_lease", "params": {"lease_id": cam_lid}})
+
+    def test_path_v_ended_run_after_persistent_outage_retries_stops_on_recovered_port(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p1 = SingleShotPort()
+            p3 = SingleShotPort()
+            outage = OSError(errno.ENXIO, "port temporarily absent")
+            core, factory, cam, web = self._new_core_with_ports([p1, outage, p3], td)
+            cam_lid, _ = self._arm_live_once(core, cam, web)
+
+            # Kill port #1 completely AND next reopen fails (outage). Timer/disarm ends run dirty.
+            p1.fail_io = True
+            r_fail = core.handle_request(cam, {"op": "disarm_live_for_sleep"})
+            self.assertFalse(r_fail["ok"])
+            self.assertEqual(core.handle_request(cam, {"op": "get_status"})["data"]["live_once"]["phase"], "ended")
+            self.assertTrue(core.leases.reconcile_required)
+            self.assertTrue(core._supervised_live_dirty)
+
+            # Now port #3 recovers! Explicit disarm / release / disconnect must NOT short-circuit on phase=='ended'.
+            core.handle_request(cam, {"op": "disarm_live_for_sleep"})
+            self.assertEqual(len(factory.opened), 2)
+            self.assertIn("strobe live off", p3.executed_commands)
+            self.assertIn("shot disarm", p3.executed_commands)
+            self.assertFalse(p3.live)
+            self.assertFalse(p3.armed)
+            core.handle_request(cam, {"op": "release_lease", "params": {"lease_id": cam_lid}})
+
+    def test_path_u_and_t_non_oneshot_and_cached_receipt_after_newer_fault(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Path T / R2-N4: after clean live-once end, a newer fault must invalidate any cached OFF receipt.
+            p1 = SingleShotPort()
+            core, _, cam, web = self._new_core_with_ports([p1], td)
+            cam_lid, _ = self._arm_live_once(core, cam, web)
+            ok_sleep = core.handle_request(cam, {"op": "disarm_live_for_sleep"})
+            self.assertTrue(ok_sleep["ok"] and ok_sleep["data"]["verified"])
+
+            # Now inject a hardware fault / session reset while run.phase == "ended"!
+            p1.fault = 3  # e.g. newer board fault
+            resp_after_fault = core.handle_request(cam, {"op": "disarm_live_for_sleep"})
+            self.assertFalse(resp_after_fault["ok"], "Ended one-shot MUST NOT return cached verified OFF after newer board fault")
+            self.assertEqual(resp_after_fault["error"], "DISARM_VERIFY_FAILED")
+            p1.fault = 0
+            self.assertTrue(core.handle_request(web, {"op": "reconcile"})["ok"])
+            core.handle_request(cam, {"op": "release_lease", "params": {"lease_id": cam_lid}})
+
+            # 2) Path U: non-one-shot run_supervised_cli("strobe live off") on dead port must not claim ok=True falsely.
+            p2 = SingleShotPort()
+            p3 = SingleShotPort()
+            core2, f2, cam2, web2 = self._new_core_with_ports([p2, p3], td)
+            cal2 = core2.handle_request(web2, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})["data"]["lease_id"]
+            self.assertTrue(core2.handle_request(web2, {"op": "run_supervised_cli", "params": {"command": "strobe live on confirm"}})["ok"])
+            orig_h = p2._handle
+            def die_on_off(f) -> None:
+                if f.type == pl.CLI and f.payload[8:] == b"strobe live off":
+                    p2.fail_io = True
+                    raise OSError(errno.EIO, "dead fd on manual strobe live off")
+                orig_h(f)
+            p2._handle = die_on_off  # type: ignore[method-assign]
+            off_res = core2.handle_request(web2, {"op": "run_supervised_cli", "params": {"command": "strobe live off"}})
+            self.assertFalse(off_res["ok"])
+            self.assertEqual(len(f2.opened), 2)
+            self.assertIn("strobe live off", p3.executed_commands)
+            self.assertIn("shot disarm", p3.executed_commands)
+            self.assertTrue(core2.leases.reconcile_required)
+            core2.handle_request(web2, {"op": "release_lease", "params": {"lease_id": cal2}})
+
+    def test_r2_n2_gpio25_sio_pad0_required_in_once_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p1 = SingleShotPort()
+            core, _, cam, web = self._new_core_with_ports([p1], td)
+            core.handle_request(cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
+            core.handle_request(cam, {"op": "set_cameras_ready", "params": {"ready": True}})
+            core.handle_request(cam, {"op": "register_live_once", "params": {"beam_duty_pct": 15, "require_ready_ball": False}})
+            tok = core.handle_request(cam, {"op": "get_status"})["data"]["live_once"]["request_id"]
+            core.handle_request(web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL", "live_once_id": tok}})
+            for cmd in ("beam off", "adc 0 4096", "strobe live on confirm", "strobe gate 0", "strobe pulse 20", "strobe cal 9.0"):
+                self.assertTrue(core.handle_request(web, {"op": "run_supervised_cli", "params": {"command": cmd}})["ok"])
+            evidence = core._run_ticketed_cli_locked("strobe live", "fixture_r2n2")
+            p1.cli_overrides["strobe"] = p1.cli_overrides["strobe"].replace("GPIO25 SIO, pad 0", "GPIO25 PIO0, pad 1")
+            self.assertFalse(core._once_evidence_locked(core._live_once, evidence))
+            core.on_client_disconnect(web)
+            core.on_client_disconnect(cam)
+
+    def test_verbatim_r2_report_scenarios_w_x_y_v_u_t_shared_mcu(self) -> None:
+        """Exact reproductions of SCENARIO_W, X, Y, V, U, T from R2_REPORT.txt against a shared MCU state."""
+
+        class _ProxyPort:
+            def __init__(self, mcu: SingleShotPort, *, write_fn=None, read_fn=None) -> None:
+                self.mcu = mcu
+                self.cmds: list[str] = []
+                self._write_fn = write_fn
+                self._read_fn = read_fn
+
+            def write(self, data: bytes, timeout: float = 1.0, stop=None) -> int:
+                before = len(self.mcu.executed_commands)
+                try:
+                    if self._write_fn is not None:
+                        return self._write_fn(self.mcu, data, timeout, stop)
+                    return self.mcu.write(data, timeout, stop)
+                finally:
+                    self.cmds.extend(self.mcu.executed_commands[before:])
+
+            def read(self, timeout: float) -> bytes:
+                if self._read_fn is not None:
+                    return self._read_fn(self.mcu, timeout)
+                return self.mcu.read(timeout)
+
+            def close(self) -> None:
+                return None
+
+        # SCENARIO_W: get_status serial OSError(EIO) in approved phase -> opens port #2, both stops reach MCU
+        with tempfile.TemporaryDirectory() as td:
+            mcu = SingleShotPort()
+            p1_dead = [False]
+            p1 = _ProxyPort(
+                mcu,
+                read_fn=lambda m, t: (_ for _ in ()).throw(OSError(errno.EIO, "dead fd")) if p1_dead[0] else m.read(t),
+            )
+            p2 = _ProxyPort(mcu)
+            core, fac, cam, web = self._new_core_with_ports([p1, p2], td)
+            cam_lid = core.handle_request(cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["data"]["lease_id"]
+            self.assertTrue(core.handle_request(cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
+            self.assertTrue(core.handle_request(cam, {"op": "register_live_once", "params": {"beam_duty_pct": 15, "require_ready_ball": False}})["ok"])
+            tok = core.handle_request(cam, {"op": "get_status"})["data"]["live_once"]["request_id"]
+            cal_lid = core.handle_request(web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL", "live_once_id": tok}})["data"]["lease_id"]
+            for cmd in ("beam off", "adc 0 4096", "strobe live on confirm", "strobe gate 0", "strobe pulse 20", "strobe cal 9.0"):
+                self.assertTrue(core.handle_request(web, {"op": "run_supervised_cli", "params": {"command": cmd}})["ok"])
+            self.assertTrue(core.handle_request(web, {"op": "handover_live_once", "params": {"lease_id": cal_lid}})["ok"])
+            ctok = core.handle_request(cam, {"op": "get_status"})["data"]["live_once"]["request_id"]
+            self.assertTrue(core.handle_request(web, {"op": "confirm_live_once", "params": {"request_id": ctok, "confirm_one_shot": True}})["ok"])
+            self.assertTrue(mcu.live)
+            p1_dead[0] = True
+            st = core.handle_request(cam, {"op": "get_status", "params": {"fresh": True}})
+            self.assertTrue(st["ok"] and st["data"]["stale"] and not st["data"]["reachable"])
+            self.assertEqual(len(fac.opened), 2)
+            self.assertIn("strobe live off", p2.cmds)
+            self.assertIn("shot disarm", p2.cmds)
+            self.assertFalse(mcu.live)
+            self.assertFalse(mcu.armed)
+            self.assertTrue(core.leases.reconcile_required)
+            core.handle_request(cam, {"op": "release_lease", "params": {"lease_id": cam_lid}})
+
+        # SCENARIO_X: arm_shot transmits shot arm live, then EIO on read -> outcome='unknown' -> opens port #2, both stops
+        with tempfile.TemporaryDirectory() as td:
+            mcu = SingleShotPort()
+            drop_arm = [False]
+            def p1_write_x(m, data, timeout, stop):
+                n = m.write(data, timeout, stop)
+                if m.executed_commands and m.executed_commands[-1] == "shot arm live":
+                    drop_arm[0] = True
+                return n
+            p1 = _ProxyPort(
+                mcu,
+                write_fn=p1_write_x,
+                read_fn=lambda m, t: (_ for _ in ()).throw(OSError(errno.EIO, "read EIO after arm")) if drop_arm[0] else m.read(t),
+            )
+            p2 = _ProxyPort(mcu)
+            core, fac, cam, web = self._new_core_with_ports([p1, p2], td)
+            cam_lid = core.handle_request(cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["data"]["lease_id"]
+            self.assertTrue(core.handle_request(cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
+            self.assertTrue(core.handle_request(cam, {"op": "register_live_once", "params": {"beam_duty_pct": 15, "require_ready_ball": False}})["ok"])
+            tok = core.handle_request(cam, {"op": "get_status"})["data"]["live_once"]["request_id"]
+            cal_lid = core.handle_request(web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL", "live_once_id": tok}})["data"]["lease_id"]
+            for cmd in ("beam off", "adc 0 4096", "strobe live on confirm", "strobe gate 0", "strobe pulse 20", "strobe cal 9.0"):
+                self.assertTrue(core.handle_request(web, {"op": "run_supervised_cli", "params": {"command": cmd}})["ok"])
+            self.assertTrue(core.handle_request(web, {"op": "handover_live_once", "params": {"lease_id": cal_lid}})["ok"])
+            ctok = core.handle_request(cam, {"op": "get_status"})["data"]["live_once"]["request_id"]
+            self.assertTrue(core.handle_request(web, {"op": "confirm_live_once", "params": {"request_id": ctok, "confirm_one_shot": True}})["ok"])
+            self.assertTrue(core.handle_request(cam, {"op": "verify_live_readiness"})["data"]["attested"])
+            arm_r = core.handle_request(cam, {"op": "arm_shot", "params": {"strobe_live": True, "beam_duty_pct": 15}})
+            self.assertFalse(arm_r["ok"])
+            self.assertEqual(len(fac.opened), 2)
+            self.assertIn("strobe live off", p2.cmds)
+            self.assertIn("shot disarm", p2.cmds)
+            self.assertFalse(mcu.live)
+            self.assertFalse(mcu.armed)
+            self.assertTrue(core.leases.reconcile_required)
+            core.handle_request(cam, {"op": "release_lease", "params": {"lease_id": cam_lid}})
+
+        # SCENARIO_Y: safety timer fires with stale port #1 -> opens port #2, both stops reach MCU
+        with tempfile.TemporaryDirectory() as td:
+            mcu = SingleShotPort()
+            stale_p1 = [False]
+            p1 = _ProxyPort(
+                mcu,
+                read_fn=lambda m, t: (_ for _ in ()).throw(OSError(errno.EIO, "stale fd")) if stale_p1[0] else m.read(t),
+            )
+            p2 = _ProxyPort(mcu)
+            core, fac, cam, web = self._new_core_with_ports([p1, p2], td)
+            cam_lid, _ = self._arm_live_once(core, cam, web)
+            stale_p1[0] = True
+            core._live_once.timer.function()
+            self.assertEqual(len(fac.opened), 2)
+            self.assertIn("strobe live off", p2.cmds)
+            self.assertIn("shot disarm", p2.cmds)
+            self.assertFalse(mcu.live)
+            self.assertFalse(mcu.armed)
+            self.assertEqual(core.handle_request(cam, {"op": "get_status"})["data"]["live_once"]["phase"], "ended")
+            self.assertTrue(core.leases.reconcile_required)
+            core.handle_request(cam, {"op": "release_lease", "params": {"lease_id": cam_lid}})
+
+        # SCENARIO_V: partial WriteFailure(taken=3) on `strobe live off` -> opens port #2, both stops reach MCU
+        with tempfile.TemporaryDirectory() as td:
+            mcu = SingleShotPort()
+            def p1_write_v(m, data, timeout, stop):
+                if b"strobe live off" in data:
+                    raise pl.WriteFailure(3, len(data), OSError(errno.EIO, "short write"))
+                return m.write(data, timeout, stop)
+            p1 = _ProxyPort(mcu, write_fn=p1_write_v)
+            p2 = _ProxyPort(mcu)
+            core, fac, cam, web = self._new_core_with_ports([p1, p2], td)
+            cam_lid, _ = self._arm_live_once(core, cam, web)
+            d_r = core.handle_request(cam, {"op": "disarm_live_for_sleep"})
+            self.assertFalse(d_r["ok"])
+            self.assertEqual(d_r["error"], "DISARM_VERIFY_FAILED")
+            self.assertEqual(len(fac.opened), 2)
+            self.assertIn("strobe live off", p2.cmds)
+            self.assertIn("shot disarm", p2.cmds)
+            self.assertFalse(mcu.live)
+            self.assertFalse(mcu.armed)
+            self.assertTrue(core.leases.reconcile_required)
+            core.handle_request(cam, {"op": "release_lease", "params": {"lease_id": cam_lid}})
+
+        # SCENARIO_U: handover_live_once hits EIO reading `strobe live` -> opens port #2, both stops reach MCU
+        with tempfile.TemporaryDirectory() as td:
+            mcu = SingleShotPort()
+            in_ho = [False]
+            drop_sl = [False]
+            def p1_write_u(m, data, timeout, stop):
+                n = m.write(data, timeout, stop)
+                if in_ho[0] and m.executed_commands and m.executed_commands[-1] == "strobe live":
+                    drop_sl[0] = True
+                return n
+            p1 = _ProxyPort(
+                mcu,
+                write_fn=p1_write_u,
+                read_fn=lambda m, t: (_ for _ in ()).throw(OSError(errno.EIO, "read EIO on strobe live")) if drop_sl[0] else m.read(t),
+            )
+            p2 = _ProxyPort(mcu)
+            core, fac, cam, web = self._new_core_with_ports([p1, p2], td)
+            cam_lid = core.handle_request(cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["data"]["lease_id"]
+            self.assertTrue(core.handle_request(cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
+            self.assertTrue(core.handle_request(cam, {"op": "register_live_once", "params": {"beam_duty_pct": 15, "require_ready_ball": False}})["ok"])
+            tok = core.handle_request(cam, {"op": "get_status"})["data"]["live_once"]["request_id"]
+            cal_lid = core.handle_request(web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL", "live_once_id": tok}})["data"]["lease_id"]
+            for cmd in ("beam off", "adc 0 4096", "strobe live on confirm", "strobe gate 0", "strobe pulse 20", "strobe cal 9.0"):
+                self.assertTrue(core.handle_request(web, {"op": "run_supervised_cli", "params": {"command": cmd}})["ok"])
+            in_ho[0] = True
+            ho = core.handle_request(web, {"op": "handover_live_once", "params": {"lease_id": cal_lid}})
+            self.assertFalse(ho["ok"])
+            self.assertEqual(len(fac.opened), 2)
+            self.assertIn("strobe live off", p2.cmds)
+            self.assertIn("shot disarm", p2.cmds)
+            self.assertFalse(mcu.live)
+            self.assertTrue(core.leases.reconcile_required)
+            core.on_client_disconnect(web)
+            core.handle_request(cam, {"op": "release_lease", "params": {"lease_id": cam_lid}})
+
+        # SCENARIO_T: ordinary non-live_once disarm_live_for_sleep on stale port #1 -> opens port #2, both stops reach MCU
+        with tempfile.TemporaryDirectory() as td:
+            mcu = SingleShotPort()
+            stale_t = [False]
+            p1 = _ProxyPort(
+                mcu,
+                read_fn=lambda m, t: (_ for _ in ()).throw(OSError(errno.EIO, "stale fd")) if stale_t[0] else m.read(t),
+            )
+            p2 = _ProxyPort(mcu)
+            core, fac, cam, web = self._new_core_with_ports([p1, p2], td)
+            cal_lid = core.handle_request(web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})["data"]["lease_id"]
+            self.assertTrue(core.handle_request(web, {"op": "run_supervised_cli", "params": {"command": "strobe live on confirm"}})["ok"])
+            core._supervised_live_dirty = False
+            core.handle_request(web, {"op": "release_lease", "params": {"lease_id": cal_lid}})
+            cam_lid = core.handle_request(cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["data"]["lease_id"]
+            stale_t[0] = True
+            d_t = core.handle_request(cam, {"op": "disarm_live_for_sleep"})
+            self.assertFalse(d_t["ok"])
+            self.assertEqual(d_t["error"], "DISARM_VERIFY_FAILED")
+            self.assertEqual(len(fac.opened), 2)
+            self.assertIn("strobe live off", p2.cmds)
+            self.assertIn("shot disarm", p2.cmds)
+            self.assertFalse(mcu.live)
+            self.assertFalse(mcu.armed)
+            self.assertTrue(core.leases.reconcile_required)
+            core.handle_request(cam, {"op": "release_lease", "params": {"lease_id": cam_lid}})
+
+    def test_r3_f1_combined_enospc_and_serial_eio_still_reopens_and_stops_mcu(self) -> None:
+        """R3-F1: Persistent ENOSPC on latch/journal must NEVER mask serial EIO during emergency teardown."""
+        class _ProxyPort:
+            def __init__(self, mcu: SingleShotPort, *, read_fn=None) -> None:
+                self.mcu = mcu
+                self.cmds: list[str] = []
+                self._read_fn = read_fn
+
+            def write(self, data: bytes, timeout: float = 1.0, stop=None) -> int:
+                before = len(self.mcu.executed_commands)
+                try:
+                    return self.mcu.write(data, timeout, stop)
+                finally:
+                    self.cmds.extend(self.mcu.executed_commands[before:])
+
+            def read(self, timeout: float) -> bytes:
+                if self._read_fn is not None:
+                    return self._read_fn(self.mcu, timeout)
+                return self.mcu.read(timeout)
+
+            def close(self) -> None:
+                return None
+
+        for trigger in ("disconnect", "timer", "disarm_live_for_sleep", "disarm_shot"):
+            with self.subTest(trigger=trigger), tempfile.TemporaryDirectory() as td:
+                mcu = SingleShotPort()
+                p1_dead = [False]
+                p1 = _ProxyPort(
+                    mcu,
+                    read_fn=lambda m, t: (_ for _ in ()).throw(OSError(errno.EIO, "serial read EIO"))
+                    if p1_dead[0]
+                    else m.read(t),
+                )
+                p2 = _ProxyPort(mcu)
+                core, fac, cam, web = self._new_core_with_ports([p1, p2], td)
+                cam_lid, _ = self._arm_live_once(core, cam, web)
+                self.assertTrue(mcu.live)
+                self.assertTrue(mcu.armed)
+
+                p1_dead[0] = True
+                with patch.object(
+                    daemon_mod,
+                    "atomic_write_json",
+                    side_effect=OSError(errno.ENOSPC, "No space left on device"),
+                ):
+                    if trigger == "disconnect":
+                        core.on_client_disconnect(cam)
+                    elif trigger == "timer":
+                        core._live_once.timer.function()
+                    elif trigger == "disarm_live_for_sleep":
+                        res = core.handle_request(cam, {"op": "disarm_live_for_sleep"})
+                        self.assertFalse(res["ok"])
+                    elif trigger == "disarm_shot":
+                        res = core.handle_request(cam, {"op": "disarm_shot"})
+                        self.assertFalse(res["ok"])
+
+                self.assertEqual(len(fac.opened), 2, f"{trigger}: expected port #2 reopen under ENOSPC+EIO")
+                self.assertIn("strobe live off", p2.cmds, f"{trigger}: missing strobe live off on port #2")
+                self.assertIn("shot disarm", p2.cmds, f"{trigger}: missing shot disarm on port #2")
+                self.assertFalse(mcu.live, f"{trigger}: MCU manual LIVE stayed ARMED")
+                self.assertFalse(mcu.armed, f"{trigger}: MCU sequencer stayed ARMED")
+                self.assertTrue(core.leases.reconcile_required)
+                if trigger != "disconnect":
+                    core.handle_request(cam, {"op": "release_lease", "params": {"lease_id": cam_lid}})
 
 
 if __name__ == "__main__":

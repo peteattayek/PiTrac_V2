@@ -53,6 +53,22 @@ static uint8_t        s_last_type;
 // The Pi's CLI (protocol 4). Static, not on the stack: a command's own call
 // chain runs on top of these, and printf -> out_chars -> a frame is deep already.
 static link_cli_book_t s_book;                        // the tickets (link_cli.h)
+static uint32_t s_ticket_owner;
+
+// An issued-but-unrun legacy ticket cannot cross a supervision boundary and
+// re-enable manual LIVE after autonomous teardown. Preserve all prior results.
+static void sync_ticket_owner(void) {
+    const uint32_t id = shot_sup_active_id();
+    if (id == s_ticket_owner) return;
+    s_ticket_owner = id;
+    for (size_t i = 0u; i < LINK_CLI_BOOK; ++i) {
+        link_cli_slot_t *slot = &s_book.slot[i];
+        if (slot->state == LINK_CLI_T_ISSUED) {
+            slot->state = LINK_CLI_T_CANCELLED;
+            slot->r = (link_cli_result_t){0u, LINK_CLI_F_CANCELLED, s_book.session, slot->ticket, 0u, 0u};
+        }
+    }
+}
 static link_cli_out_t  s_cli_out;                     // output not yet sent
 static char            s_cli_line[LINK_CLI_LINE_MAX + 1u];   // the request, split by the CLI
 typedef struct {
@@ -151,6 +167,7 @@ void pi_link_init(void) {
     // A new id for every boot, so a ticket from before a reset is never taken
     // for one of this session's (link_cli.h).
     link_cli_book_init(&s_book, new_session(0u));
+    shot_set_boot_session(s_book.session);
 
     // Configures the block only; the pins stay as safe_state_init() left them.
     s_baud = uart_init(LINK_UART, LINK_BAUD);
@@ -238,7 +255,8 @@ static void acquisition_ack(const char *ticket_text, const char *usb) {
 }
 
 void pi_link_arm_ack(const char *ticket_text, bool live) {
-    acquisition_ack(ticket_text, live ? "shot SETTLING (LIVE).\r\n" : "shot ARMED (dry only).\r\n");
+    acquisition_ack(ticket_text, live ? "shot SETTLING (LIVE).\r\n" :
+                    shot_state() == SHOT_SETTLING ? "shot SETTLING (dry only).\r\n" : "shot ARMED (dry only).\r\n");
 }
 
 void pi_link_probe_ack(void) {
@@ -258,15 +276,27 @@ static stdio_driver_t s_link_stdio = {
 };
 
 // pitrac_abort_source() while a Pi command runs: called from the yield path
-// only. Reads what has arrived -- this ticket's CLI_ABORT asks the command to
-// stop, anything else is dropped (link_cli_scan()) -- and sends a keepalive if
+// only. During supervised calibration the same ring also carries the owner's
+// heartbeat, independent stop and read-only status. Never dispatch a nested CLI.
+// Send a keepalive if
 // nothing has gone out for LINK_CLI_KEEPALIVE_MS.
+static uint32_t ring_settled_now(void);
 static bool cli_poll(void) {
     bool stop = false;
     const uint32_t now = to_ms_since_boot(get_absolute_time());
     (void)ring_check_hw_overrun();
     uint32_t upto_total;
-    if (link_rx_settled(&s_snap, ring_written_total(), time_us_64(), &upto_total)) {
+    bool settled;
+    if (shot_sup_active_id() && ring_written_total() != s_rd_total) {
+        // A cooperative cal can spend 5 ms between polls. Settle this
+        // writer snapshot now rather than waiting one more full yield.
+        upto_total = ring_settled_now();
+        settled = !ring_check_hw_overrun();
+        s_snap.valid = false;
+    } else {
+        settled = link_rx_settled(&s_snap, ring_written_total(), time_us_64(), &upto_total);
+    }
+    if (settled) {
         const uint32_t w_now = ring_written_total();
         if (!safe_state_pi_uart_connected()) {
             s_rd_total = upto_total;
@@ -280,8 +310,18 @@ static bool cli_poll(void) {
                 s_rd_total++;
                 s_rd = s_rd_total & (RX_RING - 1u);
                 s_rx_bytes++;
-                if (link_cli_scan(&s_dec, &b, 1u, now, s_book.session, s_cli_ticket, &s_cli_dropped))
+                if (link_dec_push(&s_dec, b, now) != LINK_DEC_FRAME) continue;
+                if (s_dec.type == LINK_CLI_ABORT && s_dec.len == LINK_CLI_ID_BYTES &&
+                    get32(s_dec.payload) == s_book.session && get32(s_dec.payload + 4) == s_cli_ticket) {
                     stop = true;
+                } else {
+                    size_t n = shot_sup_active_id()
+                             ? link_sup_during_cli(s_dec.type, s_dec.payload, s_dec.len, s_rsp) : 0u;
+                    if (!n) { s_cli_dropped++; continue; }
+                    if (s_dec.type == LINK_SUP_CTL && s_dec.payload[0] == LINK_SUP_OP_CANCEL &&
+                        s_rsp[0] == 0u) stop = true;
+                    send_frame_now((uint8_t)(s_dec.type | LINK_RESPONSE), s_dec.seq, s_rsp, n);
+                }
             }
         }
     }
@@ -317,7 +357,7 @@ static bool cancel_waiting(uint32_t session, uint32_t ticket, uint32_t upto_tota
 }
 
 static bool link_shot_acquiring(void) {
-    return shot_busy() || shot_state() != SHOT_IDLE;
+    return shot_state() != SHOT_IDLE || shot_busy() || shot_sup_active_id() != 0u;
 }
 
 // Run one CLI request that the book has released (link_cli_idle()): its output
@@ -417,8 +457,10 @@ static bool cli_request(uint8_t type, uint8_t seq, const uint8_t *p, size_t n, u
     // CLI_BEGIN starts a new session. Every ticket of the old one is then refused
     // as another session's (LINK_E_SESSION), which the Pi reads as "whether it
     // ran is unknown" -- 2^32 - 1 tickets on, so in practice never.
-    if (type == LINK_CLI_BEGIN && link_cli_book_full(&s_book))
+    if (type == LINK_CLI_BEGIN && link_cli_book_full(&s_book)) {
         link_cli_book_init(&s_book, new_session(s_book.session));
+        shot_set_boot_session(s_book.session);
+    }
 
     const size_t len = link_cli_idle(&s_book, type, p, n, s_rsp, &run, &ticket);
     if (run) {
@@ -439,6 +481,7 @@ static bool cli_request(uint8_t type, uint8_t seq, const uint8_t *p, size_t n, u
 
 void pi_link_service(void) {
     if (!s_ready) return;
+    sync_ticket_owner();
 
     if ((s_deferred_echo_count > 0u || s_deferred_echo_dropped > 0u) && !link_shot_acquiring()) {
         if (s_deferred_echo_dropped > 0u) {
@@ -463,6 +506,7 @@ void pi_link_service(void) {
     if (conn != s_was_connected) {
         s_was_connected = conn;
         if (conn) s_connects++;
+        else      shot_sup_on_transport_disconnect();
         link_dec_reset(&s_dec);
         s_tx_len = s_tx_at = 0u;
         s_rd_total = ring_written_total();
@@ -510,6 +554,7 @@ void pi_link_service(void) {
         }
 
         const size_t n = link_proto_handle(s_dec.type, s_dec.payload, s_dec.len, s_rsp, sizeof(s_rsp));
+        if (s_dec.type == LINK_SUP_CTL) sync_ticket_owner();
         if (n == 0u) continue;
         s_requests++;
         if (s_rsp[0] == LINK_E_UNKNOWN) s_unknown++;

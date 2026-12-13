@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import Awaitable, Callable, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 from models import ShotData
 
@@ -78,8 +78,16 @@ class SimInterface(ABC):
         ...
 
     @abstractmethod
-    async def send_shot(self, shot: ShotData) -> None:
+    async def send_shot(
+        self,
+        shot: ShotData,
+        pre_send_check: Optional[Callable[[ShotData], Tuple[bool, str]]] = None,
+    ) -> Any:
         ...
 
     async def on_ball_state(self, ball_detected: bool) -> None:
         pass
+
+    def validate_shot(self, shot: ShotData) -> Tuple[bool, str]:
+        """Validate whether `shot` is representable by this simulator connector."""
+        return True, ""

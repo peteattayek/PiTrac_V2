@@ -172,7 +172,9 @@ public:
     int set_cameras_ready_calls = 0;
     int set_beam_duty_calls = 0;
     int disarm_live_for_sleep_calls = 0;
+    std::string once_phase;
     int beam_duty_pct = 25;
+    std::optional<int> live_applied_beam_duty_pct;
     bool last_arm_live = false;
     int last_arm_beam_duty_pct = 25;
     bool disarm_succeeds = true;
@@ -195,6 +197,10 @@ public:
         attested_out = live_attested;
         detail_out = live_attested ? "" : "strobe live is OFF";
         return true;
+    }
+    bool RegisterLiveOnce(int, bool, std::string&) override {
+        once_phase = "waiting";
+        return cameras_ready;
     }
     bool SetBeamDutyPct(int duty_pct, std::string& err_out) override {
         if (duty_pct < 2 || duty_pct > 25) {
@@ -252,6 +258,8 @@ public:
         status_out.stale = false;
         status_out.fault_code = fault_code;
         status_out.mcu_armed = mcu_armed;
+        status_out.live_applied_beam_duty_pct = live_applied_beam_duty_pct;
+        status_out.live_once_phase = once_phase;
         status_out.transport_epoch = transport_epoch;
         status_out.detected_dry_pass_arm = detected_dry_pass_arm;
         status_out.live_strobe_attestation = live_strobe_attestation;
@@ -427,10 +435,14 @@ void TestShotJoinerDecisiveCrossGenAndHeartbeat() {
     // Generation A arms at t=1.0s, only CAM0 arrives -> A TIMES OUT!
     uint32_t genA = 0;
     board.arm_ack_ns = 1000000000LL;
+    board.live_applied_beam_duty_pct = 15;
     CHECK(joiner.ArmNextGeneration(true, genA, err), err);
+    board.live_applied_beam_duty_pct.reset();
     v4l2->queues["/dev/video0"].push_back(MakeValidMeta(50, 1005000000LL));
     auto resA = joiner.WaitAndJoinGeneration();
     CHECK(resA.outcome == JoinOutcome::kTimeoutMissingInputs, "A must time out with missing CAM1 & report");
+    CHECK(resA.strobe_mode == StrobeMode::kLive && resA.live_applied_beam_duty_pct == 15,
+          "Failed attempt must retain its own post-arm duty snapshot without a report");
     CHECK(!resA.publish_eligible, "Timed-out A must NEVER be publish_eligible");
     CHECK(!resA.cam0_frame.has_value() && !resA.cam1_frame.has_value(), "Failed join must not leak partial frames");
     CHECK(joiner.IsRecoveryRequired(), "Ambiguous A must latch recovery_required");
@@ -470,6 +482,7 @@ void TestShotJoinerDecisiveCrossGenAndHeartbeat() {
     board.reports.push_back(MakeCleanReport(0x5EED0001, 3, StrobeMode::kLive, TriggerKind::kDetected));
     auto resBp = joiner.WaitAndJoinGeneration();
     CHECK(resBp.outcome == JoinOutcome::kJoinedClean, "Clean B' after recovery must join cleanly");
+    CHECK(!resBp.live_applied_beam_duty_pct, "A previous generation's duty must not leak into a new arm");
     CHECK(resBp.publish_eligible, "Clean LIVE DETECTED B' must be publish_eligible");
 
     // DECISIVE SCENARIO 2: Missed IRQ_OUT + zero frames delivered -> reconciliation heartbeat catches disarmed MCU!
@@ -1112,6 +1125,70 @@ void TestSessionControllerDryLiveAndRecoveryLoop() {
     // Clean stop must disarm and clear cameras_ready=false
     ctrl.Stop();
     CHECK(!board.cameras_ready, "Stop() must clear cameras_ready=false on pitrac-boardd");
+
+    enum class SingleOutcome { clean, timeout, off_unverified, disconnected };
+    for (const auto outcome : {SingleOutcome::clean, SingleOutcome::timeout, SingleOutcome::off_unverified,
+                               SingleOutcome::disconnected}) {
+        const bool timeout = outcome == SingleOutcome::timeout;
+        const bool off_failed = outcome == SingleOutcome::off_unverified;
+        auto single = cfg;
+        single.mode = ParseSessionMode("live_once");
+        single.ready_gate.require_ready_ball = false;
+        single.beam_duty_pct = 15;
+        const int arms = board.arm_calls;
+        const int offs = board.disarm_live_for_sleep_calls;
+        inject_cam_timeout = timeout;
+        board.live_attested = true;
+        auto single_hooks = hooks;
+        int images = 0, publishes = 0, shot_events = 0;
+        single_hooks.save_images = [&](const JoinedShotBundle&) {
+            ++images;
+            return std::vector<std::string>{};
+        };
+        single_hooks.on_power_event = [&](const std::string& ev, const std::string&) {
+            if (ev == "shot") ++shot_events;
+        };
+        single_hooks.publish_result = [&](const V2ProcessedShot&, const std::string&) {
+            ++publishes;
+            CHECK(!board.live_attested, "One-shot must verify LIVE OFF before publishing");
+            return true;
+        };
+        BoardV4SessionController once(backend, board, rig, single, single_hooks, [&]() { fake_now_ms += 5; return fake_now_ms; });
+        CHECK(once.Start(err), "One-shot startup failed: " + err);
+        for (const char* phase : {"waiting", "calibrating", "confirm"}) {
+            board.once_phase = phase;
+            CHECK(once.StepOnce().state == SessionState::kWaitingForHandover && board.arm_calls == arms,
+                  "Calibration and strobe readiness must not grant a shot");
+        }
+        if (outcome == SingleOutcome::disconnected) {
+            board.lease_lost = true;
+            const auto lost = once.StepOnce();
+            CHECK(lost.lease_lost && lost.state == SessionState::kDegraded &&
+                  SessionFailureExitCode(once.RequestedMode()) == 78 && SessionFailureExitCode(cfg.mode) == 2,
+                  "Lost one-shot lease must select the LM unit's non-restarting failure status");
+            once.Stop();
+            board.lease_lost = false;
+            continue;
+        }
+        board.once_phase = "approved";
+        board.disarm_succeeds = !off_failed;
+        const auto done = once.StepOnce();
+        CHECK(done.shot_processed == !timeout && done.state == (off_failed ? SessionState::kDegraded : SessionState::kStandby) &&
+              board.disarm_live_for_sleep_calls == offs + 1, "Every terminal join must retire LIVE");
+        if (off_failed) {
+            CHECK(done.processed_shot && !done.processed_shot->publish_eligible && !done.shot_published,
+                  "Failed OFF can only retain a non-publishable diagnostic result");
+        }
+        CHECK(board.last_arm_live && board.last_arm_beam_duty_pct == 15, "Explicit one-shot duty required");
+        board.live_attested = true;
+        (void)once.StepOnce();
+        CHECK(board.arm_calls == arms + 1, "No automatic retry/rearm, even after camera timeout");
+        once.Stop();
+        const int expected = outcome == SingleOutcome::clean ? 1 : 0;
+        CHECK(images == expected && publishes == expected && shot_events == expected,
+              "Only a clean join with verified OFF may announce images, a hit or a power event");
+        board.disarm_succeeds = true;
+    }
 
     // 2) Verify retained non-destructive LINK_SHOT_REPORT register (stale pre-arm report
     //    stays readable on every poll until a new shot fires and must NEVER trigger false join/abort!)
@@ -1973,7 +2050,7 @@ void TestWave3ShotJoinerBaselineModeDeadlineDupsAndIdleRetry() {
               "Protocol 5 boolean flags mismatch");
 
         const std::string p5_lut_json =
-            R"({"ok":true,"data":{"seq":7,"t_ms":10320000,"mcu_session":59607795,"host_generation":2,"live":true,"test":false,"end_name":"FIRED","t_cam_ns":1850000,"speed_valid":true,"speed_mps":44.25,"adc_transit_ns":1120000,"quality":0,"lut_bin":18,"used_fallback":false,"interval_uncertain":false,"late":true,"pulses":[]}})";
+            R"({"ok":true,"data":{"seq":7,"t_ms":10320000,"mcu_session":59607795,"host_generation":2,"live":true,"test":false,"end_name":"FIRED","t_cam_ns":1850000,"speed_valid":true,"speed_mps":44.25,"adc_transit_ns":1120000,"quality":0,"lut_bin":18,"used_fallback":false,"interval_uncertain":false,"late":true,"pulses":[{"t_rise_us":0,"width_us":10,"peak_ma":9000}]}})";
         CHECK(ParseShotReportResponseJson(p5_lut_json, parsed, perr) && parsed.has_value(),
               "Protocol 5 live shot report with numeric lut_bin must parse: " + perr);
         CHECK(parsed->v_beam_mps.has_value() && std::abs(*parsed->v_beam_mps - 44.25) < 1e-6, "v_beam_mps mismatch");
@@ -1981,8 +2058,42 @@ void TestWave3ShotJoinerBaselineModeDeadlineDupsAndIdleRetry() {
         CHECK(!parsed->used_fallback && !parsed->interval_uncertain && parsed->late_trigger,
               "Protocol 5 live boolean flags mismatch");
 
+        const std::string fired = R"({"ok":true,"data":{"seq":8,"mcu_session":42,"live":true,"test":false,"end_name":"FIRED",)";
+        for (const char* invalid : {
+                 R"("pulses":[])", R"("pulses":[null])", R"("pulses":[{"width_us":10}])",
+                 R"("pulses":[{"t_rise_us":0,"width_us":10},{"t_rise_us":820,"peak_ma":9000}])",
+                 R"("pulses":[{"t_rise_us":0,"width_us":0}])", R"("pulses":[{"t_rise_us":0,"width_us":-1}])",
+                 R"("pulses":[{"t_rise_us":-1,"width_us":10}])", R"("pulses":[{"t_rise_us":0,"width_us":"10"}])",
+                 R"("pulses":[{"t_rise_us":1e999,"width_us":10}])", R"("pulses":[{"t_rise_us":0,"width_us":1e999}])",
+                 R"("pulses":[{"t_rise_us":0,"width_us":10},{"t_rise_us":9,"width_us":10}])",
+                 R"("first_delay_us":25)"}) {
+            CHECK(!ParseShotReportResponseJson(fired + invalid + "}}", parsed, perr) && !parsed && !perr.empty(),
+                  std::string("Malformed schedule must reject the entire report: ") + invalid);
+        }
+        CHECK(ParseShotReportResponseJson(
+                  R"({"ok":true,"data":{"seq":9,"mcu_session":42,"live":true,"test":false,"end_name":"CAM_TIMEOUT","pulses":[]}})",
+                  parsed, perr) && parsed && parsed->scheduled_pulses.empty(),
+              "An abort before a burst may legitimately have no pulses");
+        const std::string timing =
+            R"("pulses":[{"t_rise_us":0,"width_us":10,"peak_ma":65535},{"t_rise_us":29980,"width_us":20,"peak_ma":9000},)"
+            R"({"t_rise_us":34860,"width_us":10,"peak_ma":9000},{"t_rise_us":145000,"width_us":35,"peak_ma":65535}]}})";
+        for (int count : {0, 256, 1119, 65535}) {
+            CHECK(ParseShotReportResponseJson(fired + "\"adc_sat_samples\":" + std::to_string(count) + "," + timing,
+                                              parsed, perr) && parsed && parsed->adc_sat_samples == count,
+                  "Full uint16 saturation count must survive Protocol 5 parsing");
+            const auto& p = parsed->scheduled_pulses;
+            CHECK(p.size() == 4 && !p[0].current_verified && p[1].current_verified &&
+                  !p[2].current_verified && !p[3].current_verified && p[3].NominalMidpointUs() == 145017.5,
+                  "Preserve long tails, 30 ms watch boundary, sentinel and variable-width midpoints");
+        }
+
         BoardStatusSnapshot good_st{};
+        CHECK(ParseBoardStatusResponseJson(
+                  R"({"ok":true,"data":{"reachable":true,"transport_epoch":7,"beam_duty_pct":10,"live_applied_beam_duty_pct":15}})", good_st)
+                  && good_st.beam_duty_pct == 10 && good_st.live_applied_beam_duty_pct == 15,
+              "Applied LIVE duty is distinct from the configured duty");
         CHECK(ParseBoardStatusResponseJson(status_json, good_st), "Valid status JSON must parse");
+        CHECK(!good_st.live_applied_beam_duty_pct, "Missing applied duty must not inherit an old or configured duty");
         CHECK(good_st.ticket_session.has_value() && *good_st.ticket_session == 424242u,
               "ticket_session must be extracted from status JSON");
         CHECK(good_st.transport_epoch == 7u && good_st.fw_version_str == "1.65", "Status fields mismatch");
@@ -2505,6 +2616,15 @@ void TestWave3RigLoaderRmsWitnessesAndBoundsChecks() {
         CHECK(!st.stereo_world_loaded && !rig.world_registered,
               "Provisional cam0_pnp world registration MUST fail closed");
     }
+    for (const std::string field : {"R_10", "R_world_from_cam0"}) {
+        auto json = make_rig_json(R"("holdout_rms_px": 0.30, "world_3d_rms_mm": 0.85)");
+        const auto row = json.find("[1.0, 0.0, 0.0]", json.find("\"" + field + "\""));
+        json.replace(row, std::string("[1.0, 0.0, 0.0]").size(), "[1.0, 0.045, 0.0]");
+        StereoRigCalibration rig{};
+        const auto st = LoadBoardV4CalibrationFromJson(json, rig);
+        CHECK(st.cam0_loaded && st.cam1_loaded && !st.stereo_world_loaded && !rig.world_registered,
+              field + " with determinant-one 0.045 shear must not register the rig");
+    }
     // Valid stereo + world RMS + physical witness cross-check!
     {
         StereoRigCalibration rig{};
@@ -3017,6 +3137,16 @@ void TestNonUniform169PulseScheduleAndMultiPairSpin() {
     const Mat3d R_world_true = RodriguesExp(theta_world);
     const Mat3d R_wm0 = MatMul(rig.R_world_from_cam0, BuildCameraFromMidSpinBasis(cam0_pts[1], cam0_pts[2]));
     const Mat3d R_mid0 = MatMul(MatMul(MatTranspose(R_wm0), R_world_true), R_wm0);
+    const Mat3d R_wc1_22b = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+    auto to_cam1_22b = [&](const Vec3d& pc0) -> Vec3d {
+        return {
+            rig.R_10[0][0] * pc0[0] + rig.R_10[0][1] * pc0[1] + rig.R_10[0][2] * pc0[2] + rig.t_10[0],
+            rig.R_10[1][0] * pc0[0] + rig.R_10[1][1] * pc0[1] + rig.R_10[1][2] * pc0[2] + rig.t_10[1],
+            rig.R_10[2][0] * pc0[0] + rig.R_10[2][1] * pc0[1] + rig.R_10[2][2] * pc0[2] + rig.t_10[2],
+        };
+    };
+    const Mat3d R_wm1_22b = MatMul(R_wc1_22b, BuildCameraFromMidSpinBasis(to_cam1_22b(cam0_pts[1]), to_cam1_22b(cam0_pts[2])));
+    const Mat3d R_mid1_22b = MatMul(MatMul(MatTranspose(R_wm1_22b), R_world_true), R_wm1_22b);
 
     int pair22_calls = 0;
     SameCameraSpinPredictFn spin_cb = [&](CameraRole role, const BallDetection2D& d1, const BallDetection2D&,
@@ -3026,7 +3156,7 @@ void TestNonUniform169PulseScheduleAndMultiPairSpin() {
         SpinPredictionOutput sp{};
         sp.ok = true;
         sp.match_score = (role == CameraRole::kCam0 && !d1.clipped) ? 0.96f : 0.88f;
-        sp.R_mid = R_mid0;
+        sp.R_mid = (role == CameraRole::kCam0) ? R_mid0 : R_mid1_22b;
         return sp;
     };
 
@@ -3530,14 +3660,15 @@ void TestDatasetArchiveRaw12AndMetaSidecar() {
           "Corrupted rig snapshot error must report SHA-256 mismatch");
     fs::remove(rig_ref_v2.abs_path, rm_ec);
 
-    BoardShotReport rep = MakeCleanReport(0x1234u, 7u, StrobeMode::kLive, TriggerKind::kDetected);
-    rep.v_beam_mps = 48.25;
-    rep.lut_bin = static_cast<uint8_t>(3);
-    rep.scheduled_pulses = {
-        ScheduledPulse{0, 0.0, 12.0, true},
-        ScheduledPulse{1, 1400.0, 12.0, true},
-        ScheduledPulse{2, 3100.0, 12.0, true},
-    };
+    std::optional<BoardShotReport> wire_report;
+    CHECK(ParseShotReportResponseJson(
+              R"({"ok":true,"data":{"seq":7,"mcu_session":4660,"host_generation":2,"live":true,"test":false,)"
+              R"("end_name":"FIRED","speed_valid":true,"speed_mps":48.25,"lut_bin":3,"adc_sat_samples":1119,)"
+              R"("hand":"LH","pattern_mode":"custom","first_delay_us":70000,"pulses":[)"
+              R"({"t_rise_us":0,"width_us":12,"peak_ma":9000},{"t_rise_us":1400,"width_us":12,"peak_ma":9000},)"
+              R"({"t_rise_us":3100,"width_us":12,"peak_ma":9000}]}})", wire_report, err) && wire_report,
+          "Archive fixture must parse from the actual board RPC: " + err);
+    const auto& rep = *wire_report;
     JoinedShotBundle bundle{};
     bundle.outcome = JoinOutcome::kJoinedClean;
     bundle.generation = 2;
@@ -3548,6 +3679,7 @@ void TestDatasetArchiveRaw12AndMetaSidecar() {
     bundle.cam0_frame = f0;
     bundle.cam1_frame = f1;
     bundle.report = rep;
+    bundle.live_applied_beam_duty_pct = 15;
 
     std::vector<BallDetection2D> det0 = {
         BallDetection2D{760.25, 700.5, 52.3, 0.94f, false, false, 0.42, 2.35},
@@ -3578,6 +3710,9 @@ void TestDatasetArchiveRaw12AndMetaSidecar() {
     ameta.captured_utc = "2026-12-10T15:00:00.000Z";
     ameta.shot_analogue_gain = 4;
     ameta.swap_cameras = false;
+    ameta.flight_dir_horiz_world = Vec3d{-1.0, 0.0, 0.0};
+    ameta.beam_duty_pct = 10;
+    ameta.enable_c4 = false;
     ameta.rig_file = rig_ref.rel_path;
     ameta.rig_sha256 = rig_ref.sha256;
 
@@ -3606,6 +3741,11 @@ void TestDatasetArchiveRaw12AndMetaSidecar() {
           "meta.json must point to immutable ../rigs/rig_<hash16>.json");
     CHECK(meta_text.find("\"blur_px\":null") != std::string::npos, "NaN blur_px must serialize as JSON null");
     CHECK(meta_text.find("\"scheduled_pulses\":[") != std::string::npos, "meta.json missing scheduled_pulses");
+    for (const char* field : {"\"adc_sat_samples\":1119", "\"hand\":\"LH\"", "\"pattern_mode\":\"custom\"",
+                              "\"first_delay_us\":70000", "\"flight_dir_horiz_world\":[-1,0,0]",
+                              "\"beam_duty_pct\":10", "\"live_applied_beam_duty_pct\":15", "\"enable_c4\":false"}) {
+        CHECK(meta_text.find(field) != std::string::npos, std::string("Missing archive provenance: ") + field);
+    }
     CHECK(meta_text.find("\"raw12_file\":\"cam0.raw12\"") != std::string::npos, "meta.json missing cam0.raw12 ref");
     CHECK(meta_text.find("\"bit_depth\":12") != std::string::npos &&
           meta_text.find("\"is_linear\":true") != std::string::npos &&
@@ -3630,9 +3770,12 @@ void TestDatasetArchiveRaw12AndMetaSidecar() {
         std::string line1, line2;
         CHECK(std::getline(lfs, line1) && std::getline(lfs, line2), "attempts.jsonl must have 2 lines");
         CHECK(line1.find("\"outcome\":\"JOINED_CLEAN\"") != std::string::npos &&
+              line1.find("\"live_applied_beam_duty_pct\":15") != std::string::npos &&
               line1.find("\"admissible\":true") != std::string::npos,
               "Line 1 must record JOINED_CLEAN");
         CHECK(line2.find("\"outcome\":\"CAMERA_TIMEOUT_REPORTED\"") != std::string::npos &&
+              line2.find("\"beam_duty_pct\":10") != std::string::npos &&
+              line2.find("\"live_applied_beam_duty_pct\":null") != std::string::npos &&
               line2.find("\"admissible\":null") != std::string::npos &&
               line2.find("\"shot_dir\":null") != std::string::npos,
               "Line 2 must record non-clean CAMERA_TIMEOUT_REPORTED in denominator");
@@ -3953,6 +4096,1279 @@ void TestPhaseBBeamDutyIdleSleepAndWake() {
     }
 }
 
+void TestPhase2ClusterAReplayAmbiguityBounceRollAndVelRef() {
+    auto make_rig = []() {
+        StereoRigCalibration rig{};
+        rig.cam0.fx = 2380.0; rig.cam0.fy = 2380.0; rig.cam0.cx = 800.0; rig.cam0.cy = 700.0;
+        rig.cam0.validated = true;
+        rig.cam1 = rig.cam0;
+        rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+        rig.t_world_cam0 = {0.0, -0.70, 0.20};
+        rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+        rig.t_10 = {0.0, 0.18, 0.0};  // Vertical Board v4 camera offset (orthogonal to horizontal ball travel)
+        rig.world_registered = true;
+        return rig;
+    };
+    const StereoRigCalibration rig = make_rig();
+
+    // Helper: project world point into CAM0 & CAM1 native pixel coords with physical apparent radius
+    auto project_stereo = [&](const Vec3d& pw, double radius_override_px = -1.0) {
+        const Mat3d R_cam0_from_w = MatTranspose(rig.R_world_from_cam0);
+        const Vec3d dw0 = {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]};
+        const Vec3d pc0 = MatMulVec(R_cam0_from_w, dw0);
+        const Vec3d pc1 = {
+            rig.R_10[0][0] * pc0[0] + rig.R_10[0][1] * pc0[1] + rig.R_10[0][2] * pc0[2] + rig.t_10[0],
+            rig.R_10[1][0] * pc0[0] + rig.R_10[1][1] * pc0[1] + rig.R_10[1][2] * pc0[2] + rig.t_10[1],
+            rig.R_10[2][0] * pc0[0] + rig.R_10[2][1] * pc0[1] + rig.R_10[2][2] * pc0[2] + rig.t_10[2],
+        };
+        const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+        const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+        constexpr double kBallRadiusM = 0.021335;
+        const double r0 = (radius_override_px > 0.0) ? radius_override_px : (rig.cam0.fx * kBallRadiusM / pc0[2]);
+        const double r1 = (radius_override_px > 0.0) ? radius_override_px : (rig.cam1.fx * kBallRadiusM / pc1[2]);
+        BallDetection2D d0{}, d1{};
+        d0.cx_px = uv0[0]; d0.cy_px = uv0[1]; d0.radius_px = r0; d0.confidence = 0.9f;
+        d1.cx_px = uv1[0]; d1.cy_px = uv1[1]; d1.radius_px = r1; d1.confidence = 0.9f;
+        return std::make_pair(d0, d1);
+    };
+
+    // --- 1. Finding 09: Strict RFC-8259 meta.json + rig.json + fail-closed ResolveReplayInputs ---
+    {
+        PhysicalCameraWitness w0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "F1", true};
+        PhysicalCameraWitness w1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "F1", true};
+        BoardV4CalibrationLoadStatus cal_st{};
+        cal_st.cam0_loaded = true;
+        cal_st.cam1_loaded = true;
+        cal_st.stereo_world_loaded = true;
+        cal_st.cam0_holdout_rms_px = 0.25;
+        cal_st.cam1_holdout_rms_px = 0.25;
+        cal_st.stereo_holdout_rms_px = 0.25;
+        cal_st.stereo_world_3d_rms_mm = 0.6;
+        const std::string rig_json = SerializeRigCalibrationJson(rig, w0, w1, cal_st);
+        const std::string rig_sha = ComputeSha256Hex(rig_json.data(), rig_json.size());
+
+        StereoRigCalibration parsed_rig{};
+        std::string actual_sha, err;
+        CHECK(LoadRigCalibrationSnapshotJson(rig_json, rig_sha, parsed_rig, actual_sha, err),
+              "LoadRigCalibrationSnapshotJson failed on valid payload: " + err);
+        CHECK(actual_sha == rig_sha && parsed_rig.world_registered && parsed_rig.cam0.validated,
+              "Parsed rig fields mismatch");
+        CHECK(!LoadRigCalibrationSnapshotJson(rig_json, std::string(64, '0'), parsed_rig, actual_sha, err),
+              "LoadRigCalibrationSnapshotJson MUST fail closed on SHA-256 mismatch");
+
+        JoinedShotBundle b{};
+        b.event_key = "s7:q3:g9";
+        b.outcome = JoinOutcome::kJoinedClean;
+        b.generation = 9;
+        b.trigger_kind = TriggerKind::kDetected;
+        b.strobe_mode = StrobeMode::kLive;
+        b.publish_eligible = true;
+        BoardShotReport rpt{};
+        rpt.mcu_session = 7;
+        rpt.shot_seq = 3;
+        rpt.host_generation = 9;
+        rpt.trigger_kind = TriggerKind::kDetected;
+        rpt.strobe_mode = StrobeMode::kLive;
+        rpt.cam_outcome = CamHandshakeOutcome::kDone;
+        rpt.completion_state = BurstCompletionState::kComplete;
+        rpt.adc_sat_samples = uint16_t{65535};
+        rpt.scheduled_pulses = {{0, 0.0, 20.0, true}, {1, 1500.0, 20.0, true}, {2, 3700.0, 20.0, true}};
+        b.report = rpt;
+
+        V2ProcessedShot shot{};
+        shot.event_key = b.event_key;
+        shot.admissible = true;
+        shot.publish_eligible = true;
+        shot.reconstruction_mode = ReconstructionMode::kStereo;
+        shot.trajectory_model = TrajectoryModel::kAirborneBallistic;
+        shot.matched_stereo_points = 3;
+        shot.validity = {true, true, true, true};
+        shot.speed_mps = 48.0;
+        shot.vla_deg = 12.5;
+        shot.hla_deg = -1.2;
+        shot.back_spin_rpm = 3100;
+        shot.side_spin_rpm = -250;
+        shot.rifle_spin_rpm = 420;
+        shot.total_spin_rpm = 3138.3;
+        shot.effective_2d_spin_rpm = 3110.1;
+        shot.first_observed_pulse_slot = uint8_t{0};
+        shot.first_observed_midpoint_us = 10.0;
+        shot.observed_span_us = 3700.0;
+        shot.p0_world_m = Vec3d{0.01, 0.02, 0.05};
+        shot.reason = "STEREO_SOLVED";
+
+        DatasetArchiveMetadata ameta{};
+        ameta.tag = "phase2_test";
+        ameta.captured_utc = "2026-12-12T00:00:00Z";
+        ameta.shot_analogue_gain = 4;
+        ameta.flight_dir_horiz_world = Vec3d{-1.0, 0.0, 0.0};
+        ameta.enable_c4 = true;
+        ameta.rig_file = "../rigs/rig_abc.json";
+        ameta.rig_sha256 = rig_sha;
+        ameta.input_source = "raw12";
+        ameta.yolo_model_sha256 = std::string(64, 'a');
+        ameta.spin_model_sha256 = std::string(64, 'b');
+        ameta.session_id = "sess-09";
+
+        DatasetArchiveFileRefs frefs{"cam0.raw12", "cam1.raw12", "cam0_grey8.pgm", "cam1_grey8.pgm"};
+        const std::string meta_json = SerializeDatasetShotMetaJson(b, {}, {}, shot, frefs, ameta);
+        ReplayShotMetadata parsed_meta{};
+        CHECK(ParseDatasetShotMetaJson(meta_json, parsed_meta, err),
+              "ParseDatasetShotMetaJson failed: " + err);
+        CHECK(parsed_meta.bundle.report.has_value() && parsed_meta.bundle.report->adc_sat_samples == 65535u,
+              "Full 16-bit adc_sat_samples=65535 must round-trip cleanly");
+        CHECK(parsed_meta.flight_dir_horiz_world.has_value() && (*parsed_meta.flight_dir_horiz_world)[0] == -1.0,
+              "Left-handed flight_dir_horiz_world must round-trip cleanly");
+        CHECK(parsed_meta.enable_c4.has_value() && *parsed_meta.enable_c4,
+              "enable_c4 must round-trip cleanly");
+        CHECK(parsed_meta.input_source == "raw12" && parsed_meta.session_id == "sess-09",
+              "input_source/session_id must round-trip cleanly");
+        CHECK(parsed_meta.legacy_missing_fields.empty(), "Full modern meta.json must have 0 legacy_missing_fields");
+
+        // Boundary 16-bit adc_sat_samples checks ({256, 1119} valid; 65536 rejected)
+        std::string meta_256 = meta_json;
+        const size_t sat_pos = meta_256.find("65535");
+        CHECK(sat_pos != std::string::npos, "Expected 65535 token");
+        meta_256.replace(sat_pos, 5, "1119");
+        CHECK(ParseDatasetShotMetaJson(meta_256, parsed_meta, err) &&
+              parsed_meta.bundle.report->adc_sat_samples == 1119u,
+              "adc_sat_samples=1119 must parse cleanly");
+        std::string meta_oob = meta_json;
+        meta_oob.replace(meta_oob.find("65535"), 5, "65536");
+        CHECK(!ParseDatasetShotMetaJson(meta_oob, parsed_meta, err),
+              "adc_sat_samples=65536 MUST fail closed");
+
+        // Legacy stripped JSON reports legacy_missing_fields explicitly
+        ReplayShotMetadata legacy_meta{};
+        CHECK(ParseDatasetShotMetaJson(R"({"event_key":"legacy_1","join":{"strobe_mode":"LIVE","trigger_kind":"DETECTED"}})",
+                                       legacy_meta, err),
+              "Minimal legacy meta.json should still parse with explicit missing list");
+        CHECK(!legacy_meta.legacy_missing_fields.empty(), "Legacy JSON must report missing provenance fields");
+
+        // Fail-closed ResolveReplayInputs when --use-raw12 requested but .raw12 files are absent
+        const auto tmp_dir = std::filesystem::temp_directory_path() / "pitrac_cA_resolve_test";
+        std::filesystem::remove_all(tmp_dir);
+        std::filesystem::create_directories(tmp_dir);
+        {
+            std::ofstream ofs0(tmp_dir / "cam0_grey8.pgm", std::ios::binary);
+            ofs0 << "P5\n2 2\n255\n\0\0\0\0";
+        }
+        ReplayShotMetadata dir_meta{};
+        dir_meta.cam0_present = true;
+        dir_meta.cam0_grey8_file = "cam0_grey8.pgm";
+        dir_meta.cam0_raw12_file = "cam0.raw12";
+        ReplayOverrideOptions raw_req{};
+        raw_req.use_raw12 = true;
+        ReplayResolvedInputs resolved{};
+        CHECK(!ResolveReplayInputs(tmp_dir.string(), dir_meta, raw_req, resolved, err),
+              "ResolveReplayInputs MUST fail closed when --use-raw12 is requested and .raw12 is missing");
+        ReplayOverrideOptions grey_ok{};
+        grey_ok.flight_dir_override = Vec3d{-1.0, 0.0, 0.0};
+        grey_ok.enable_c4_override = true;
+        CHECK(ResolveReplayInputs(tmp_dir.string(), dir_meta, grey_ok, resolved, err) &&
+              resolved.input_source == "grey8" && resolved.enable_c4 && resolved.override_notes.size() >= 2,
+              "ResolveReplayInputs must resolve grey8 and log explicit CLI overrides");
+        std::filesystem::remove_all(tmp_dir);
+    }
+
+    // --- 2. Finding 17: Noise-aware pulse ambiguity & physical ball radius stereo gate ---
+    {
+        std::vector<ScheduledPulse> pulses = {
+            {0, 0.0,    20.0, true},
+            {1, 1500.0, 20.0, true},
+            {2, 2400.0, 20.0, true},
+            {3, 4800.0, 20.0, true},
+        };
+        const Vec3d p0 = {0.0, 0.0, 0.05};
+        const Vec3d v0 = {42.0, 1.0, 9.0};
+        auto pt_at = [&](double t_us) -> Vec3d {
+            const double t = t_us * 1e-6;
+            return {p0[0] + v0[0] * t, p0[1] + v0[1] * t, p0[2] + v0[2] * t - 0.5 * 9.80665 * t * t};
+        };
+        // Clean observation of slots (0, 2, 3) resolves uniquely
+        const std::vector<Vec3d> clean_obs = {
+            pt_at(pulses[0].NominalMidpointUs()),
+            pt_at(pulses[2].NominalMidpointUs()),
+            pt_at(pulses[3].NominalMidpointUs()),
+        };
+        auto res_clean = MatchPulsesPhysical3D(clean_obs, pulses);
+        CHECK(res_clean.status == PulseMatchStatus::kMatchedExact && res_clean.kinematics_valid,
+              "Clean (0,2,3) pulse match must pass");
+        CHECK(res_clean.second_best_distinct_rms_mm.has_value() && !res_clean.competing_candidates.empty(),
+              "Competing pulse candidate provenance expected");
+
+        // Perturbed observation where both (0,1,3) and (0,2,3) land inside <= 1.5 mm noise floor
+        // (e.g. ~0.48 mm vs ~1.12 mm), so MatchPulsesPhysical3D MUST fail closed as kAmbiguousTiming!
+        std::vector<ScheduledPulse> close_pulses = {
+            {0, 0.0,    20.0, true},
+            {1, 1500.0, 20.0, true},
+            {2, 1590.0, 20.0, true},
+            {3, 4800.0, 20.0, true},
+        };
+        const std::vector<Vec3d> ambig_obs = {
+            pt_at(close_pulses[0].NominalMidpointUs()),
+            pt_at(1535.0),  // 25 us past slot 1 mid (1510), 65 us before slot 2 mid (1600)
+            pt_at(close_pulses[3].NominalMidpointUs()),
+        };
+        auto res_amb = MatchPulsesPhysical3D(ambig_obs, close_pulses);
+        CHECK(res_amb.status == PulseMatchStatus::kAmbiguousTiming && !res_amb.kinematics_valid,
+              "Competing hypotheses inside noise floor/margin MUST fail closed as kAmbiguousTiming");
+
+        // Physical ball radius gate in ProcessJoinedShotBundle rejects ghost/tiny static distractor
+        JoinedShotBundle gb{};
+        gb.event_key = "s1:q1:ghost";
+        gb.outcome = JoinOutcome::kJoinedClean;
+        gb.publish_eligible = true;
+        gb.trigger_kind = TriggerKind::kDetected;
+        gb.strobe_mode = StrobeMode::kLive;
+        BoardShotReport gr{};
+        gr.trigger_kind = TriggerKind::kDetected;
+        gr.strobe_mode = StrobeMode::kLive;
+        gr.cam_outcome = CamHandshakeOutcome::kDone;
+        gr.completion_state = BurstCompletionState::kComplete;
+        gr.scheduled_pulses = {{0, 0.0, 20.0, true}, {1, 1400.0, 20.0, true}, {2, 3500.0, 20.0, true}};
+        gb.report = gr;
+
+        std::vector<BallDetection2D> det0, det1;
+        for (size_t k = 0; k < 3; ++k) {
+            auto pr = project_stereo(pt_at(gr.scheduled_pulses[k].NominalMidpointUs()));
+            det0.push_back(pr.first);
+            det1.push_back(pr.second);
+        }
+        // Inject a tiny epipolar-coincident static ghost (radius=10 px vs physical ~72 px)
+        auto ghost = project_stereo({0.35, 0.0, 0.05}, 10.0);
+        det0.push_back(ghost.first);
+        det1.push_back(ghost.second);
+        V2ShotPipelineConfig gcfg{};
+        const V2ProcessedShot gshot = ProcessJoinedShotBundle(gb, rig, det0, det1, gcfg);
+        CHECK(gshot.admissible && gshot.matched_stereo_points == 3u,
+              "Physical ball radius gate must drop tiny ghost without spoiling 3 true balls");
+    }
+
+    // --- 3. Finding 02: Mat rolling putt vs low airborne flight, F5 bounce vs -VLA airborne ---
+    {
+        // 3a. Mat rolling putt on [0, 5, 35, 65] ms (gravity drop ~ 20.7 mm): VLA withheld, speed+HLA kept
+        std::vector<ScheduledPulse> putt_pulses = {
+            {0, 0.0,     20.0, true},
+            {1, 5000.0,  20.0, true},
+            {2, 35000.0, 20.0, true},
+            {3, 65000.0, 20.0, true},
+        };
+        std::vector<Vec3d> roll_obs;
+        for (const auto& p : putt_pulses) {
+            const double t = p.NominalMidpointUs() * 1e-6;
+            roll_obs.push_back({0.0 + 2.0 * t, -0.05 * t, 0.021335});  // pure horizontal mat roll!
+        }
+        auto res_roll = MatchPulsesPhysical3D(roll_obs, putt_pulses);
+        CHECK(res_roll.kinematics_valid && res_roll.trajectory_model == TrajectoryModel::kMatRolling,
+              "Linear-Z mat roll over 65 ms MUST classify as TrajectoryModel::kMatRolling");
+        CHECK(!res_roll.vla_supported, "Rolling putt MUST withhold VLA");
+        CHECK_NEAR(res_roll.speed_mps, std::hypot(2.0, 0.05), 0.02, "Rolling putt horizontal speed expected");
+
+        // End-to-end stereo pipeline marks rolling putt publish_eligible=false & validity.vla=false
+        JoinedShotBundle rb{};
+        rb.event_key = "s1:q2:roll";
+        rb.outcome = JoinOutcome::kJoinedClean;
+        rb.publish_eligible = true;
+        rb.trigger_kind = TriggerKind::kDetected;
+        rb.strobe_mode = StrobeMode::kLive;
+        BoardShotReport rr{};
+        rr.trigger_kind = TriggerKind::kDetected;
+        rr.strobe_mode = StrobeMode::kLive;
+        rr.cam_outcome = CamHandshakeOutcome::kDone;
+        rr.completion_state = BurstCompletionState::kComplete;
+        rr.scheduled_pulses = putt_pulses;
+        rb.report = rr;
+        std::vector<BallDetection2D> rd0, rd1;
+        for (const auto& pt : roll_obs) {
+            auto pr = project_stereo(pt);
+            rd0.push_back(pr.first);
+            rd1.push_back(pr.second);
+        }
+        const V2ProcessedShot rshot = ProcessJoinedShotBundle(rb, rig, rd0, rd1);
+        CHECK(rshot.admissible && !rshot.publish_eligible &&
+              rshot.trajectory_model == TrajectoryModel::kMatRolling &&
+              rshot.validity.speed && rshot.validity.hla && !rshot.validity.vla && !rshot.vla_deg.has_value(),
+              "Stereo rolling putt must withhold VLA & block simulator publish_eligible");
+
+        // 3b. Genuine +2.0 deg low airborne chip over [65, 95, 145] ms stays kAirborneBallistic!
+        std::vector<ScheduledPulse> air_pulses = {
+            {0, 65000.0,  20.0, true},
+            {1, 95000.0,  20.0, true},
+            {2, 145000.0, 20.0, true},
+        };
+        const double air_spd = 15.0;
+        const double vla_2 = 2.0 * 3.14159265358979323846 / 180.0;
+        const double vx_a = air_spd * std::cos(vla_2);
+        const double vz_a = air_spd * std::sin(vla_2);
+        std::vector<Vec3d> air_obs;
+        for (const auto& p : air_pulses) {
+            const double t = (p.NominalMidpointUs() - air_pulses[0].NominalMidpointUs()) * 1e-6;
+            air_obs.push_back({vx_a * t, 0.0, 0.03 + vz_a * t - 0.5 * 9.80665 * t * t});
+        }
+        auto res_air = MatchPulsesPhysical3D(air_obs, air_pulses);
+        CHECK(res_air.kinematics_valid && res_air.trajectory_model == TrajectoryModel::kAirborneBallistic &&
+              res_air.vla_supported,
+              "Low +2 deg airborne chip MUST remain kAirborneBallistic");
+
+        // 3c. F5 interior upward bounce (vz: -3.0 -> +2.15 m/s) rejects fail-closed as kNonBallisticBounce!
+        std::vector<ScheduledPulse> b_pulses = {
+            {0, 0.0,    20.0, true},
+            {1, 2000.0, 20.0, true},
+            {2, 4000.0, 20.0, true},
+            {3, 6000.0, 20.0, true},
+        };
+        auto z_bounce_at = [](double t_s) -> double {
+            const double tb = 0.003;
+            const double z0 = 0.030;
+            const double vz0 = -3.0;
+            const double dvz = 5.15;  // -3.0 -> +2.15 m/s upward impulse!
+            return z0 + vz0 * t_s - 0.5 * 9.80665 * t_s * t_s + ((t_s > tb) ? dvz * (t_s - tb) : 0.0);
+        };
+        std::vector<Vec3d> bounce_obs;
+        for (const auto& p : b_pulses) {
+            const double t = p.NominalMidpointUs() * 1e-6;
+            bounce_obs.push_back({30.0 * t, 0.0, z_bounce_at(t)});
+        }
+        auto res_bounce = MatchPulsesPhysical3D(bounce_obs, b_pulses);
+        CHECK(!res_bounce.kinematics_valid &&
+              res_bounce.status == PulseMatchStatus::kNonBallisticBounce &&
+              res_bounce.trajectory_model == TrajectoryModel::kBounceOrImpulse,
+              "Interior upward bounce MUST fail closed as kNonBallisticBounce");
+
+        // Smooth downward -3 deg airborne ballistic arc stays valid
+        std::vector<Vec3d> neg_vla_obs;
+        const double vla_neg = -3.0 * 3.14159265358979323846 / 180.0;
+        for (const auto& p : b_pulses) {
+            const double t = p.NominalMidpointUs() * 1e-6;
+            neg_vla_obs.push_back({30.0 * std::cos(vla_neg) * t, 0.0,
+                                   0.05 + 30.0 * std::sin(vla_neg) * t - 0.5 * 9.80665 * t * t});
+        }
+        auto res_neg = MatchPulsesPhysical3D(neg_vla_obs, b_pulses);
+        CHECK(res_neg.kinematics_valid && res_neg.trajectory_model == TrajectoryModel::kAirborneBallistic,
+              "Smooth negative-VLA airborne trajectory must stay kAirborneBallistic");
+    }
+
+    // --- 4. Finding 21: FIRST_OBSERVED_PULSE_MIDPOINT velocity reference ---
+    {
+        std::vector<ScheduledPulse> pulses = {
+            {0, 0.0,    20.0, true},
+            {1, 1400.0, 20.0, true},
+            {2, 3500.0, 20.0, true},
+            {3, 6200.0, 20.0, true},
+        };
+        std::vector<Vec3d> obs;
+        for (size_t idx : {1u, 2u, 3u}) {
+            const double t = (pulses[idx].NominalMidpointUs() - pulses[1].NominalMidpointUs()) * 1e-6;
+            obs.push_back({0.02 + 50.0 * t, 0.0, 0.05 + 10.0 * t - 0.5 * 9.80665 * t * t});
+        }
+        auto res = MatchPulsesPhysical3D(obs, pulses);
+        CHECK(res.status == PulseMatchStatus::kMatchedExact, "Expected exact match starting at slot 1");
+        CHECK(res.velocity_reference == "FIRST_OBSERVED_PULSE_MIDPOINT", "Unexpected velocity_reference string");
+        CHECK(res.first_observed_pulse_slot.has_value() && *res.first_observed_pulse_slot == 1u,
+              "first_observed_pulse_slot must equal 1");
+        CHECK(res.first_observed_midpoint_us.has_value() &&
+              std::abs(*res.first_observed_midpoint_us - 1410.0) < 1e-6,
+              "first_observed_midpoint_us must equal 1410.0");
+        CHECK_NEAR(res.observed_span_us, pulses[3].NominalMidpointUs() - pulses[1].NominalMidpointUs(), 1e-6,
+                   "observed_span_us mismatch");
+
+        // Uniform shift tie must omit first_observed_pulse_slot & first_observed_midpoint_us!
+        std::vector<ScheduledPulse> unif = {
+            {0, 0.0, 10.0, true}, {1, 1000.0, 10.0, true}, {2, 2000.0, 10.0, true}, {3, 3000.0, 10.0, true}
+        };
+        std::vector<Vec3d> uobs;
+        for (int k = 0; k < 3; ++k) {
+            const double t = k * 0.001;
+            uobs.push_back({40.0 * t, 0.0, 0.05 + 8.0 * t - 0.5 * 9.80665 * t * t});
+        }
+        PulseMatchConfig ccfg{};
+        ccfg.max_interior_skips = 0;
+        auto res_u = MatchPulsesPhysical3D(uobs, unif, ccfg);
+        CHECK(res_u.status == PulseMatchStatus::kMatchedRelativeOnly &&
+              !res_u.first_observed_pulse_slot.has_value() &&
+              !res_u.first_observed_midpoint_us.has_value(),
+              "kMatchedRelativeOnly must leave first_observed_pulse_slot and midpoint nullopt");
+
+        V2ProcessedShot ps{};
+        ps.event_key = "s1:q1:velref";
+        ps.velocity_reference = res_u.velocity_reference;
+        ps.observed_span_us = res_u.observed_span_us;
+        const std::string j = SerializeShotResultJson(ps);
+        CHECK(j.find("\"velocity_reference\":\"FIRST_OBSERVED_PULSE_MIDPOINT\"") != std::string::npos &&
+              j.find("\"first_observed_pulse_slot\":null") != std::string::npos &&
+              j.find("\"first_observed_midpoint_us\":null") != std::string::npos,
+              "Serialized JSON must expose null slot/midpoint for kMatchedRelativeOnly");
+    }
+}
+
+void TestPhase2ClusterBSpinRefinerAndStalePublish() {
+    auto make_rig = []() {
+        StereoRigCalibration rig{};
+        rig.cam0.fx = 2380.0; rig.cam0.fy = 2380.0; rig.cam0.cx = 800.0; rig.cam0.cy = 700.0;
+        rig.cam0.validated = true;
+        rig.cam1 = rig.cam0;
+        rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+        rig.t_world_cam0 = {0.0, -0.70, 0.20};
+        rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+        rig.t_10 = {0.0, 0.18, 0.0};
+        rig.world_registered = true;
+        return rig;
+    };
+    const StereoRigCalibration rig = make_rig();
+    const Mat3d R_cam0_from_w = MatTranspose(rig.R_world_from_cam0);
+    const Mat3d R_wc1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+
+    auto to_cam0 = [&](const Vec3d& pw) -> Vec3d {
+        return MatMulVec(R_cam0_from_w, {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+    };
+    auto to_cam1 = [&](const Vec3d& pc0) -> Vec3d {
+        return {
+            rig.R_10[0][0] * pc0[0] + rig.R_10[0][1] * pc0[1] + rig.R_10[0][2] * pc0[2] + rig.t_10[0],
+            rig.R_10[1][0] * pc0[0] + rig.R_10[1][1] * pc0[1] + rig.R_10[1][2] * pc0[2] + rig.t_10[1],
+            rig.R_10[2][0] * pc0[0] + rig.R_10[2][1] * pc0[1] + rig.R_10[2][2] * pc0[2] + rig.t_10[2],
+        };
+    };
+    auto proj_pair = [&](const Vec3d& pw) {
+        const Vec3d pc0 = to_cam0(pw);
+        const Vec3d pc1 = to_cam1(pc0);
+        const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+        const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+        constexpr double kBallR = 0.021335;
+        BallDetection2D d0{}, d1{};
+        d0.cx_px = uv0[0]; d0.cy_px = uv0[1]; d0.radius_px = rig.cam0.fx * kBallR / pc0[2]; d0.confidence = 0.92f;
+        d1.cx_px = uv1[0]; d1.cy_px = uv1[1]; d1.radius_px = rig.cam1.fx * kBallR / pc1[2]; d1.confidence = 0.92f;
+        return std::make_pair(d0, d1);
+    };
+
+    // --- 1. Finding 11: SO(3) invariance & RPM finite/range bounds ---
+    {
+        const Mat3d I = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+        CHECK(IsValidProperRotationMatrix(I), "Identity must pass SO(3) check");
+        const Mat3d refl = {{{1, 0, 0}, {0, -1, 0}, {0, 0, 1}}};
+        CHECK(!IsValidProperRotationMatrix(refl), "det=-1 reflection MUST be rejected");
+        const Mat3d non_ortho = {{{2, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+        CHECK(!IsValidProperRotationMatrix(non_ortho), "Scaled non-orthogonal matrix MUST be rejected");
+        Mat3d nan_m = I;
+        nan_m[1][2] = std::numeric_limits<double>::quiet_NaN();
+        CHECK(!IsValidProperRotationMatrix(nan_m), "NaN matrix MUST be rejected");
+
+        SameCameraSpinInput in{};
+        in.role_1 = CameraRole::kCam0;
+        in.role_2 = CameraRole::kCam0;
+        in.R_world_from_camera = rig.R_world_from_cam0;
+        in.ball_pos_cam_1_m = {0.0, 0.0, 0.70};
+        in.ball_pos_cam_2_m = {0.05, 0.0, 0.70};
+        in.dt_sec = 0.002;
+        in.R_mid = refl;
+        CHECK(!EstimateSameCameraSpin(in).valid, "EstimateSameCameraSpin MUST reject improper rotation R_mid");
+
+        in.R_mid = RodriguesExp({0.0, 0.5, 0.0});
+        in.dt_sec = 5e-5;  // 50 us + 0.5 rad -> ~95,493 RPM (> 50,000 RPM bound)
+        CHECK(!EstimateSameCameraSpin(in).valid, "Extreme > 50,000 RPM output MUST be rejected");
+    }
+
+    // --- 2. Finding 03: Single-interval aliasing (>= 3.512 ms) & multi-interval unwrap ---
+    {
+        CHECK(!IsSingleIntervalSpinAliased(0.0020), "2.0 ms must NOT be marked aliased");
+        CHECK(IsSingleIntervalSpinAliased(0.0040), "4.0 ms >= 3.512 ms MUST be marked aliased");
+
+        // 2a. Only one usable interval at 4.0 ms -> withheld fail-closed as WITHHELD_SPIN_ALIASED
+        std::vector<ScheduledPulse> p2 = {{0, 0.0, 20.0, true}, {1, 4000.0, 20.0, true}};
+        JoinedShotBundle b2{};
+        b2.event_key = "s1:q1:alias2";
+        b2.outcome = JoinOutcome::kJoinedClean;
+        b2.trigger_kind = TriggerKind::kDetected;
+        b2.strobe_mode = StrobeMode::kLive;
+        b2.publish_eligible = true;
+        BoardShotReport r2{};
+        r2.trigger_kind = TriggerKind::kDetected; r2.strobe_mode = StrobeMode::kLive;
+        r2.cam_outcome = CamHandshakeOutcome::kDone; r2.completion_state = BurstCompletionState::kComplete;
+        r2.scheduled_pulses = p2;
+        b2.report = r2;
+        std::vector<BallDetection2D> d0, d1;
+        for (const auto& p : p2) {
+            const double t = p.NominalMidpointUs() * 1e-6;
+            auto pr = proj_pair({45.0 * t, 0.0, 0.05 + 9.0 * t - 0.5 * 9.80665 * t * t});
+            d0.push_back(pr.first); d1.push_back(pr.second);
+        }
+        // 2000 RPM over 4.0 ms is 48 deg (<= 65 deg), yet collides with -13,000 RPM (-312 deg == +48 deg)!
+        const Mat3d R_w = RodriguesExp({0.0, -(2000.0 * 2.0 * kPi / 60.0) * 0.004, 0.0});
+        SameCameraSpinPredictFn spin_2 = [&](CameraRole role, const BallDetection2D&, const BallDetection2D&,
+                                             const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            SpinPredictionOutput sp{};
+            sp.ok = true; sp.match_score = 0.90f;
+            const Vec3d pA = to_cam0({0.0, 0.0, 0.05});
+            const Vec3d pB = to_cam0({0.18, 0.0, 0.086});
+            const Mat3d R_wm = (role == CameraRole::kCam0)
+                ? MatMul(rig.R_world_from_cam0, BuildCameraFromMidSpinBasis(pA, pB))
+                : MatMul(R_wc1, BuildCameraFromMidSpinBasis(to_cam1(pA), to_cam1(pB)));
+            sp.R_mid = MatMul(MatMul(MatTranspose(R_wm), R_w), R_wm);
+            return sp;
+        };
+        const V2ProcessedShot sa = ProcessJoinedShotBundle(b2, rig, d0, d1, {}, spin_2);
+        CHECK(sa.admissible && !sa.validity.spin && sa.spin_source == "WITHHELD_SPIN_ALIASED",
+              "Single 4.0 ms aliased interval MUST withhold spin: " + sa.spin_source);
+        CHECK(!sa.spin_rejection_reasons.empty() &&
+              sa.spin_rejection_reasons.front() == "SINGLE_INTERVAL_SPIN_ALIASED",
+              "Expected SINGLE_INTERVAL_SPIN_ALIASED rejection reason");
+
+        // 2b. Two unequal aliased intervals (4.5 ms and 6.5 ms) at TRUE 12,000 RPM (wraps 324 -> -36 deg on 4.5 ms!)
+        //     -> ResolveMultiIntervalSpinWrap & pipeline unwrap cleanly to ~12,000 RPM!
+        std::vector<ScheduledPulse> p3 = {{0, 0.0, 20.0, true}, {1, 4500.0, 20.0, true}, {2, 11000.0, 20.0, true}};
+        JoinedShotBundle b3 = b2;
+        b3.event_key = "s1:q2:unwrap3";
+        b3.report->scheduled_pulses = p3;
+        std::vector<Vec3d> wpts;
+        std::vector<BallDetection2D> ud0, ud1;
+        for (const auto& p : p3) {
+            const double t = p.NominalMidpointUs() * 1e-6;
+            Vec3d pw{40.0 * t, 0.0, 0.05 + 9.0 * t - 0.5 * 9.80665 * t * t};
+            wpts.push_back(pw);
+            auto pr = proj_pair(pw);
+            ud0.push_back(pr.first); ud1.push_back(pr.second);
+        }
+        const double omega_12k = 12000.0 * (2.0 * kPi / 60.0);
+        // Right-of-target is -Y -> +12,000 RPM pure backspin around -Y!
+        auto unwrap_cb = [&](CameraRole role, const BallDetection2D& det1, const BallDetection2D&,
+                             const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            const bool is_first_pair = (std::abs(det1.cx_px - ud0[0].cx_px) < 5.0 ||
+                                        std::abs(det1.cx_px - ud1[0].cx_px) < 5.0);
+            const size_t idxA = is_first_pair ? 0u : 1u;
+            const size_t idxB = idxA + 1u;
+            const double dt = (p3[idxB].NominalMidpointUs() - p3[idxA].NominalMidpointUs()) * 1e-6;
+            const Mat3d R_wt = RodriguesExp({0.0, -omega_12k * dt, 0.0});
+            const Vec3d pA = to_cam0(wpts[idxA]);
+            const Vec3d pB = to_cam0(wpts[idxB]);
+            const Mat3d R_wm = (role == CameraRole::kCam0)
+                ? MatMul(rig.R_world_from_cam0, BuildCameraFromMidSpinBasis(pA, pB))
+                : MatMul(R_wc1, BuildCameraFromMidSpinBasis(to_cam1(pA), to_cam1(pB)));
+            SpinPredictionOutput sp{};
+            sp.ok = true; sp.match_score = 0.91f;
+            sp.R_mid = MatMul(MatMul(MatTranspose(R_wm), R_wt), R_wm);
+            return sp;
+        };
+        const V2ProcessedShot su = ProcessJoinedShotBundle(b3, rig, ud0, ud1, {}, unwrap_cb);
+        CHECK(su.validity.spin && su.spin_source == "MULTI_INTERVAL_UNWRAPPED" &&
+              su.back_spin_rpm.has_value() && std::abs(*su.back_spin_rpm - 12000) <= 50,
+              "Unequal aliased intervals (4.5 & 6.5 ms) must unwrap 12,000 RPM cleanly");
+    }
+
+    // --- 3. Finding 04 + 10 + F8: 3D stereo agreement (incl. rifle) & measured velocity projection ---
+    {
+        std::vector<ScheduledPulse> pulses = {
+            {0, 0.0, 20.0, true}, {1, 1500.0, 20.0, true}, {2, 3700.0, 20.0, true}
+        };
+        // Off-axis HLA = +15 deg shot!
+        const double hla = 15.0 * kPi / 180.0;
+        const double vla = 12.0 * kPi / 180.0;
+        const double spd = 50.0;
+        const Vec3d v0 = {spd * std::cos(vla) * std::cos(hla),
+                          -spd * std::cos(vla) * std::sin(hla),
+                          spd * std::sin(vla)};
+        const Vec3d vh = VecNormalize({v0[0], v0[1], 0.0});
+        const Vec3d vr = VecNormalize(VecCross(vh, Vec3d{0.0, 0.0, 1.0}));  // right of flight
+
+        JoinedShotBundle sb{};
+        sb.event_key = "s1:q3:f04f10";
+        sb.outcome = JoinOutcome::kJoinedClean;
+        sb.trigger_kind = TriggerKind::kDetected;
+        sb.strobe_mode = StrobeMode::kLive;
+        sb.publish_eligible = true;
+        BoardShotReport sr{};
+        sr.trigger_kind = TriggerKind::kDetected; sr.strobe_mode = StrobeMode::kLive;
+        sr.cam_outcome = CamHandshakeOutcome::kDone; sr.completion_state = BurstCompletionState::kComplete;
+        sr.scheduled_pulses = pulses;
+        sb.report = sr;
+
+        std::vector<Vec3d> wpts;
+        std::vector<BallDetection2D> sd0, sd1;
+        for (const auto& p : pulses) {
+            const double t = p.NominalMidpointUs() * 1e-6;
+            Vec3d pw{v0[0] * t, v0[1] * t, 0.05 + v0[2] * t - 0.5 * 9.80665 * t * t};
+            wpts.push_back(pw);
+            auto pr = proj_pair(pw);
+            sd0.push_back(pr.first); sd1.push_back(pr.second);
+        }
+
+        // True spin along flight frame: 3000 RPM backspin + 1500 RPM rifle spin!
+        const double w_back = 3000.0 * (2.0 * kPi / 60.0);
+        const double w_rifle = 1500.0 * (2.0 * kPi / 60.0);
+        const Vec3d omega_true = {w_back * vr[0] + w_rifle * vh[0], w_back * vr[1] + w_rifle * vh[1], 0.0};
+        const Vec3d omega_wrong_rifle = {w_back * vr[0] - w_rifle * vh[0], w_back * vr[1] - w_rifle * vh[1], 0.0};
+
+        // 3a. Finding 10+F8: both cameras agree on true off-axis spin -> zero rifle->backspin leak!
+        auto agreed_cb = [&](CameraRole role, const BallDetection2D& dA, const BallDetection2D&,
+                             const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            const size_t idxA = (std::abs(dA.cx_px - sd0[0].cx_px) < 5.0 ||
+                                 std::abs(dA.cx_px - sd1[0].cx_px) < 5.0) ? 0u : 1u;
+            const size_t idxB = idxA + 1u;
+            const double dt = (pulses[idxB].NominalMidpointUs() - pulses[idxA].NominalMidpointUs()) * 1e-6;
+            const Mat3d R_w = RodriguesExp({omega_true[0] * dt, omega_true[1] * dt, omega_true[2] * dt});
+            const Vec3d pA = to_cam0(wpts[idxA]);
+            const Vec3d pB = to_cam0(wpts[idxB]);
+            const Mat3d R_wm = (role == CameraRole::kCam0)
+                ? MatMul(rig.R_world_from_cam0, BuildCameraFromMidSpinBasis(pA, pB))
+                : MatMul(R_wc1, BuildCameraFromMidSpinBasis(to_cam1(pA), to_cam1(pB)));
+            SpinPredictionOutput sp{};
+            sp.ok = true; sp.match_score = 0.90f;
+            sp.R_mid = MatMul(MatMul(MatTranspose(R_wm), R_w), R_wm);
+            return sp;
+        };
+        const V2ProcessedShot sf10 = ProcessJoinedShotBundle(sb, rig, sd0, sd1, {}, agreed_cb);
+        CHECK(sf10.validity.spin && sf10.spin_projection_basis == "MEASURED_HORIZONTAL_VELOCITY",
+              "Expected MEASURED_HORIZONTAL_VELOCITY projection basis");
+        CHECK(sf10.spin_source == "PASS1_STEREO_AGREED" &&
+              sf10.back_spin_rpm.has_value() && std::abs(*sf10.back_spin_rpm - 3000) <= 15 &&
+              sf10.rifle_spin_rpm.has_value() && std::abs(*sf10.rifle_spin_rpm - 1500) <= 15 &&
+              sf10.total_spin_rpm.has_value() && sf10.effective_2d_spin_rpm.has_value() &&
+              *sf10.total_spin_rpm > *sf10.effective_2d_spin_rpm + 200.0 &&
+              sf10.omega_world_rad_s.has_value(),
+              "Finding 10+F8: expected un-leaked back/rifle/3D-total spin and omega_world_rad_s");
+        const std::string j10 = SerializeShotResultJson(sf10);
+        CHECK(j10.find("\"rifle_spin\":1500") != std::string::npos &&
+              j10.find("\"omega_world_rad_s\":[") != std::string::npos &&
+              j10.find("\"spin_projection_basis\":\"MEASURED_HORIZONTAL_VELOCITY\"") != std::string::npos,
+              "Serialized JSON missing Finding 10/F8 fields");
+
+        // 3b. Finding 04: Pass-1 CAM0 vs CAM1 pure rifle-spin disagreement (3000 RPM diff!)
+        //     where back/side match -> MUST fail closed as WITHHELD_STEREO_DISAGREEMENT!
+        auto rifle_disagree_cb = [&](CameraRole role, const BallDetection2D& dA, const BallDetection2D&,
+                                     const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            const size_t idxA = (std::abs(dA.cx_px - sd0[0].cx_px) < 5.0 ||
+                                 std::abs(dA.cx_px - sd1[0].cx_px) < 5.0) ? 0u : 1u;
+            const size_t idxB = idxA + 1u;
+            const double dt = (pulses[idxB].NominalMidpointUs() - pulses[idxA].NominalMidpointUs()) * 1e-6;
+            const Vec3d om = (role == CameraRole::kCam0) ? omega_true : omega_wrong_rifle;
+            const Mat3d R_w = RodriguesExp({om[0] * dt, om[1] * dt, om[2] * dt});
+            const Vec3d pA = to_cam0(wpts[idxA]);
+            const Vec3d pB = to_cam0(wpts[idxB]);
+            const Mat3d R_wm = (role == CameraRole::kCam0)
+                ? MatMul(rig.R_world_from_cam0, BuildCameraFromMidSpinBasis(pA, pB))
+                : MatMul(R_wc1, BuildCameraFromMidSpinBasis(to_cam1(pA), to_cam1(pB)));
+            SpinPredictionOutput sp{};
+            sp.ok = true; sp.match_score = (role == CameraRole::kCam0) ? 0.92f : 0.85f;
+            sp.R_mid = MatMul(MatMul(MatTranspose(R_wm), R_w), R_wm);
+            return sp;
+        };
+        const V2ProcessedShot sf04_bad = ProcessJoinedShotBundle(sb, rig, sd0, sd1, {}, rifle_disagree_cb);
+        CHECK(!sf04_bad.validity.spin && sf04_bad.spin_source == "WITHHELD_STEREO_DISAGREEMENT" &&
+              sf04_bad.spin_stereo_diff_3d_rpm.has_value() && *sf04_bad.spin_stereo_diff_3d_rpm > 2800.0,
+              "Finding 04: Pass-1 pure rifle-spin disagreement MUST be withheld");
+
+        // 3c. Finding 04: Pair 0 disagrees, but independent Pair 1 single-view CAM0 corroborates omega_true -> resolves!
+        auto resolve_cb = [&](CameraRole role, const BallDetection2D& dA, const BallDetection2D&,
+                              const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            const bool is_pair0 = (std::abs(dA.cx_px - sd0[0].cx_px) < 5.0 ||
+                                   std::abs(dA.cx_px - sd1[0].cx_px) < 5.0);
+            SpinPredictionOutput sp{};
+            if (!is_pair0 && role == CameraRole::kCam1) {
+                sp.ok = false;
+                return sp;
+            }
+            const size_t idxA = is_pair0 ? 0u : 1u;
+            const size_t idxB = idxA + 1u;
+            const double dt = (pulses[idxB].NominalMidpointUs() - pulses[idxA].NominalMidpointUs()) * 1e-6;
+            const Vec3d om = (is_pair0 && role == CameraRole::kCam1) ? omega_wrong_rifle : omega_true;
+            const Mat3d R_w = RodriguesExp({om[0] * dt, om[1] * dt, om[2] * dt});
+            const Vec3d pA = to_cam0(wpts[idxA]);
+            const Vec3d pB = to_cam0(wpts[idxB]);
+            const Mat3d R_wm = (role == CameraRole::kCam0)
+                ? MatMul(rig.R_world_from_cam0, BuildCameraFromMidSpinBasis(pA, pB))
+                : MatMul(R_wc1, BuildCameraFromMidSpinBasis(to_cam1(pA), to_cam1(pB)));
+            sp.ok = true; sp.match_score = 0.88f;
+            sp.R_mid = MatMul(MatMul(MatTranspose(R_wm), R_w), R_wm);
+            return sp;
+        };
+        const V2ProcessedShot sf04_res = ProcessJoinedShotBundle(sb, rig, sd0, sd1, {}, resolve_cb);
+        CHECK(sf04_res.validity.spin && sf04_res.spin_source == "PASS1_INTERVAL_RESOLVED",
+              "Finding 04: independent second interval corroborating one hypothesis must resolve");
+    }
+
+    // --- 4. Finding 18: Close-peak uniqueness at 18 deg (< 22 deg) & zero-competitor fail-closed ---
+    {
+        const Mat3d R_win = RodriguesExp({0.0, 0.20, 0.0});
+        // Competitor at 18 deg away with nearly equal score (0.61 vs 0.65 -> margin 0.04 < 0.08)
+        const Mat3d R_comp18 = MatMul(R_win, RodriguesExp({0.0, 0.0, 18.0 * kPi / 180.0}));
+        const auto u_zero = EvaluateWidePeakUniqueness({WidePeakCandidate{R_win, 0.85f, false}}, {}, 0.48f, 0.08f, 15.0);
+        CHECK(!u_zero.unique_lock && u_zero.distinct_competitors_evaluated == 0,
+              "Finding 18: 0 distinct competitors MUST fail closed");
+
+        const auto u_ambig = EvaluateWidePeakUniqueness(
+            {WidePeakCandidate{R_win, 0.65f, true}, WidePeakCandidate{R_comp18, 0.61f, false}},
+            {}, 0.48f, 0.08f, 15.0);
+        CHECK(!u_ambig.unique_lock && u_ambig.winner_from_extra_seed &&
+              u_ambig.distinct_competitors_evaluated == 1 && u_ambig.peak_margin < 0.05f,
+              "Finding 18: competitor 18 deg away with margin 0.04 MUST fail uniqueness");
+    }
+
+    // --- 5. Finding 20: Subpixel refiner provenance, border vs saturated split & translating zero-spin control ---
+    {
+        RawFrame bright_edge{};
+        bright_edge.width = 200; bright_edge.height = 200; bright_edge.bytes_per_line = 200;
+        bright_edge.format = CapturePixelFormat::kGrey8; bright_edge.valid = true;
+        bright_edge.data.assign(200u * 200u, uint8_t{10});
+        for (int y = 0; y < 200; ++y) {
+            for (int x = 0; x < 200; ++x) {
+                if (std::hypot(x - 100.4, y - 100.3) <= 30.0) {
+                    bright_edge.data[static_cast<size_t>(y) * 200u + static_cast<size_t>(x)] = uint8_t{255};
+                }
+            }
+        }
+        BallDetection2D init_sat{100.4, 100.3, 30.0, 0.9f};
+        const auto ref_sat = RefineBallCircleSubpixel(bright_edge, init_sat);
+        CHECK(ref_sat.detection.saturated && !ref_sat.detection.border_clipped &&
+              ref_sat.detection.clipped && ref_sat.detection.saturated_fraction > 0.90 &&
+              ref_sat.detection.center_uncertainty_px > 0.0,
+              "Finding 20: saturated interior ball must set saturated=true, border_clipped=false, clipped=true");
+
+        // Right-edge 1600x1400 -> 736x544 quantization arithmetic check (~1.84 px under scalar vs 0.0 px under realized sx)
+        const float scale_scalar = std::min(736.0f / 1600.0f, 544.0f / 1400.0f);  // 544/1400 = 0.38857143
+        const int new_w = static_cast<int>(1600.0f * scale_scalar);  // 621 px
+        const float sx_real = static_cast<float>(new_w) / 1600.0f;
+        const float x_off = (736.0f - static_cast<float>(new_w)) * 0.5f;
+        const float lb_x = 1599.0f * sx_real + x_off;
+        const float drift_px = std::abs(((lb_x - x_off) / scale_scalar) - 1599.0f);
+        CHECK(drift_px > 1.7f && drift_px < 2.0f, "Expected ~1.84 px scalar-scale drift at X=1599 on 1600x1400");
+        CHECK(std::abs(((lb_x - x_off) / sx_real) - 1599.0f) < 1e-3f,
+              "Realized sx eliminates 1600x1400 right-edge scale drift");
+    }
+
+    // --- 6. Finding 14 C++: Stale (> 15000 ms) retry re-serializes with stale_for_sim=true, publish_eligible=false ---
+    {
+        auto v4l2 = std::make_unique<FakeV4L2Ops>();
+        auto* v4l2_raw = v4l2.get();
+        V4L2Mira220Backend backend(std::move(v4l2), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+        PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "F1", true};
+        PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "F1", true};
+        std::string err;
+        CHECK(backend.OpenAndCommission(c0, c1, err), "Finding 14 backend commission failed: " + err);
+        backend.SetShotAnalogueGain(1);
+
+        FakeBoardClient board;
+        board.fw_version_str = "1.73";
+        BoardV4SessionConfig cfg{};
+        cfg.mode = SessionMode::kLive;
+        cfg.session_id = "sess-f14-test";
+        cfg.max_sim_publish_age_ms = 15000;
+        cfg.ready_gate.require_ready_ball = false;
+        cfg.joiner_cfg.max_idle_wait_ms = 20;
+        cfg.joiner_cfg.heartbeat_interval_ms = 50;
+        cfg.joiner_cfg.poll_step_ms = 5;
+
+        int64_t now_ms = 5000;
+        bool fail_first_publish = true;
+        std::vector<V2ProcessedShot> published_shots;
+        std::vector<std::string> published_jsons;
+        BoardV4SessionHooks hooks{};
+        hooks.detect_balls = [&](CameraRole role, const RawFrame&) {
+            std::vector<BallDetection2D> out;
+            for (int k = 0; k < 3; ++k) {
+                const double t = (k == 0 ? 0.0 : (k == 1 ? 0.0014 : 0.0036));
+                auto pr = proj_pair({45.0 * t, 0.0, 0.05 + 9.0 * t - 0.5 * 9.80665 * t * t});
+                out.push_back(role == CameraRole::kCam0 ? pr.first : pr.second);
+            }
+            return out;
+        };
+        hooks.publish_result = [&](const V2ProcessedShot& shot, const std::string& json) {
+            if (fail_first_publish) {
+                fail_first_publish = false;
+                return false;
+            }
+            published_shots.push_back(shot);
+            published_jsons.push_back(json);
+            return true;
+        };
+
+        v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(1, 500000000LL, CapturePixelFormat::kGrey8));
+        v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(1, 500000000LL, CapturePixelFormat::kGrey8));
+        bool sent_shot = false;
+        board.on_arm = [&](bool live, uint32_t gen) {
+            if (live && !sent_shot) {
+                sent_shot = true;
+                const int64_t ts = board.arm_ack_ns + 5000000LL;
+                v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(10u + gen, ts, CapturePixelFormat::kGrey8));
+                v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(10u + gen, ts + 50000LL, CapturePixelFormat::kGrey8));
+                auto r = MakeCleanReport(board.ticket_session, 77u, StrobeMode::kLive, TriggerKind::kDetected);
+                r.scheduled_pulses = {{0, 0.0, 20.0, true}, {1, 1400.0, 20.0, true}, {2, 3600.0, 20.0, true}};
+                board.reports.push_back(r);
+                board.mcu_armed = false;
+            }
+        };
+
+        BoardV4SessionController ctrl(backend, board, rig, cfg, hooks, [&]() {
+            now_ms += 10;
+            return now_ms;
+        });
+        CHECK(ctrl.Start(err) && ctrl.SessionId() == "sess-f14-test", "Controller Start failed: " + err);
+        auto st1 = ctrl.StepOnce();
+        CHECK(st1.shot_processed && !st1.shot_published && ctrl.PendingPublishCount() == 1u,
+              "Transient failed publish must stay queued in pending_publishes_");
+
+        now_ms += 16000;  // Exceed 15,000 ms age ceiling!
+        auto st2 = ctrl.StepOnce();
+        (void)st2;
+        CHECK(ctrl.PendingPublishCount() == 0u && published_shots.size() == 1u,
+              "Retry after clock advance should flush queued shot");
+        CHECK(published_shots[0].stale_for_sim && !published_shots[0].publish_eligible &&
+              published_shots[0].session_id == "sess-f14-test" && published_shots[0].captured_unix_ms > 0 &&
+              published_jsons[0].find("\"stale_for_sim\":true") != std::string::npos &&
+              published_jsons[0].find("\"publish_eligible\":false") != std::string::npos,
+              "Finding 14: stale queued retry MUST re-serialize with stale_for_sim=true, publish_eligible=false");
+        ctrl.Stop();
+        backend.Close();
+    }
+}
+
+void TestPhase2R2BlockersRegression() {
+    auto make_rig = []() {
+        StereoRigCalibration rig{};
+        rig.cam0.fx = 2380.0; rig.cam0.fy = 2380.0; rig.cam0.cx = 800.0; rig.cam0.cy = 700.0;
+        rig.cam0.validated = true;
+        rig.cam1 = rig.cam0;
+        rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+        rig.t_world_cam0 = {0.0, -0.70, 0.20};
+        rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+        rig.t_10 = {0.0, 0.18, 0.0};
+        rig.world_registered = true;
+        return rig;
+    };
+    const StereoRigCalibration rig = make_rig();
+    const Mat3d R_cam0_from_w = MatTranspose(rig.R_world_from_cam0);
+    const Mat3d R_wc1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+    auto to_cam0 = [&](const Vec3d& pw) -> Vec3d {
+        return MatMulVec(R_cam0_from_w, {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+    };
+    auto to_cam1 = [&](const Vec3d& pc0) -> Vec3d {
+        return {
+            rig.R_10[0][0] * pc0[0] + rig.R_10[0][1] * pc0[1] + rig.R_10[0][2] * pc0[2] + rig.t_10[0],
+            rig.R_10[1][0] * pc0[0] + rig.R_10[1][1] * pc0[1] + rig.R_10[1][2] * pc0[2] + rig.t_10[1],
+            rig.R_10[2][0] * pc0[0] + rig.R_10[2][1] * pc0[1] + rig.R_10[2][2] * pc0[2] + rig.t_10[2],
+        };
+    };
+    auto proj_pair = [&](const Vec3d& pw) {
+        const Vec3d pc0 = to_cam0(pw);
+        const Vec3d pc1 = to_cam1(pc0);
+        const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+        const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+        constexpr double kBallR = 0.021335;
+        BallDetection2D d0{}, d1{};
+        d0.cx_px = uv0[0]; d0.cy_px = uv0[1]; d0.radius_px = rig.cam0.fx * kBallR / pc0[2]; d0.confidence = 0.92f;
+        d1.cx_px = uv1[0]; d1.cy_px = uv1[1]; d1.radius_px = rig.cam1.fx * kBallR / pc1[2]; d1.confidence = 0.92f;
+        return std::make_pair(d0, d1);
+    };
+
+    // --- 1. P2-F1: Flat short-span/2-point putts, 6 m/s shallow bounce, and monocular VLA preservation ---
+    {
+        // 1a. Flat 4 m/s putt at 0, 12, 24 ms, constant Z = 21.335 mm -> VLA MUST be withheld!
+        std::vector<ScheduledPulse> p4 = {{0, 0.0, 20.0, true}, {1, 12000.0, 20.0, true}, {2, 24000.0, 20.0, true}};
+        std::vector<Vec3d> o4 = {{0.0, 0.0, 0.021335}, {0.048, 0.0, 0.021335}, {0.096, 0.0, 0.021335}};
+        auto r4 = MatchPulsesPhysical3D(o4, p4);
+        CHECK(r4.kinematics_valid && !r4.vla_supported && r4.trajectory_model == TrajectoryModel::kAmbiguousRollVsFlight,
+              "P2-F1: 4 m/s putt @ 0/12/24 ms MUST withhold VLA");
+
+        // 1b. Flat 2 m/s putt, 2 observations 55 ms apart -> VLA MUST be withheld!
+        std::vector<ScheduledPulse> p2 = {{0, 0.0, 20.0, true}, {1, 55000.0, 20.0, true}};
+        std::vector<Vec3d> o2 = {{0.0, 0.0, 0.021335}, {0.110, 0.0, 0.021335}};
+        auto r2 = MatchPulsesPhysical3D(o2, p2);
+        CHECK(r2.kinematics_valid && !r2.vla_supported && r2.trajectory_model == TrajectoryModel::kAmbiguousRollVsFlight,
+              "P2-F1: 2 m/s 2-point putt @ 55 ms MUST withhold VLA");
+
+        // 1c. 6 m/s shallow bouncing ball Z = [28.345, 21.335, 26.345, 30.374] mm at 10 ms intervals -> reject bounce!
+        std::vector<ScheduledPulse> pb = {
+            {0, 0.0, 20.0, true}, {1, 10000.0, 20.0, true}, {2, 20000.0, 20.0, true}, {3, 30000.0, 20.0, true},
+        };
+        std::vector<Vec3d> ob = {
+            {0.0, 0.0, 0.028345}, {0.06, 0.0, 0.021335}, {0.12, 0.0, 0.026345}, {0.18, 0.0, 0.030374},
+        };
+        auto rb = MatchPulsesPhysical3D(ob, pb);
+        CHECK(!rb.kinematics_valid && rb.status == PulseMatchStatus::kNonBallisticBounce &&
+              rb.trajectory_model == TrajectoryModel::kBounceOrImpulse,
+              "P2-F1: 6 m/s shallow bounce MUST fail closed as kNonBallisticBounce");
+
+        // 1d. Monocular fallback on a rolling putt MUST keep validity.vla == false!
+        std::vector<ScheduledPulse> pm_roll = {
+            {0, 0.0, 20.0, true}, {1, 5000.0, 20.0, true}, {2, 35000.0, 20.0, true}, {3, 65000.0, 20.0, true},
+        };
+        JoinedShotBundle jb{};
+        jb.event_key = "p2f1:mono-roll";
+        jb.outcome = JoinOutcome::kJoinedClean;
+        jb.trigger_kind = TriggerKind::kDetected;
+        jb.strobe_mode = StrobeMode::kLive;
+        BoardShotReport rep{};
+        rep.trigger_kind = TriggerKind::kDetected;
+        rep.strobe_mode = StrobeMode::kLive;
+        rep.cam_outcome = CamHandshakeOutcome::kDone;
+        rep.completion_state = BurstCompletionState::kComplete;
+        rep.scheduled_pulses = pm_roll;
+        jb.report = rep;
+        std::vector<BallDetection2D> md0, empty_det1;
+        for (const auto& p : pm_roll) {
+            const double t = p.NominalMidpointUs() * 1e-6;
+            md0.push_back(proj_pair({3.0 * t, 0.0, 0.021335}).first);
+        }
+        const V2ProcessedShot ms = ProcessJoinedShotBundle(jb, rig, md0, empty_det1);
+        CHECK(ms.admissible && ms.reconstruction_mode == ReconstructionMode::kMonoEstimate &&
+              !ms.validity.vla && !ms.vla_deg.has_value() && ms.trajectory_model == TrajectoryModel::kMatRolling,
+              "P2-F1: Monocular rolling putt MUST preserve withheld VLA");
+    }
+
+    // --- 2. P2-F2: Identity/full-turn ambiguity (5ms,10ms) & contradictory stereo unwrap (1k vs 13k RPM) ---
+    {
+        const Mat3d I = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+        SameCameraSpinInput a1{}, a2{};
+        a1.role_1 = CameraRole::kCam0; a1.role_2 = CameraRole::kCam0;
+        a1.R_world_from_camera = rig.R_world_from_cam0;
+        a1.ball_pos_cam_1_m = {0.0, 0.0, 0.70}; a1.ball_pos_cam_2_m = {0.10, 0.0, 0.70};
+        a1.dt_sec = 0.005; a1.R_mid = I; a1.quality.match_score = 0.90f;
+        a2 = a1;
+        a2.dt_sec = 0.010;
+        const SpinEstimateResult est_zero = EstimateSameCameraSpin(a1);
+        const SpinEstimateResult unwrapped_id = ResolveMultiIntervalSpinWrap(a1, est_zero, a2, est_zero);
+        CHECK(!unwrapped_id.valid,
+              "P2-F2: Identity (5 ms, 10 ms) full-turn 0 vs 12,000 RPM ambiguity MUST be rejected");
+
+        // Contradictory stereo unwrap: dt1=5.0 ms (both cams 30 deg -> 1,000 RPM),
+        // dt2=5.6 ms (CAM0 33.6 deg -> 1,000 RPM, CAM1 76.8 deg -> 13,000 RPM).
+        std::vector<ScheduledPulse> pc = {{0, 0.0, 20.0, true}, {1, 5000.0, 20.0, true}, {2, 10600.0, 20.0, true}};
+        JoinedShotBundle bc{};
+        bc.event_key = "p2f2:contradictory";
+        bc.outcome = JoinOutcome::kJoinedClean;
+        bc.trigger_kind = TriggerKind::kDetected;
+        bc.strobe_mode = StrobeMode::kLive;
+        bc.publish_eligible = true;
+        BoardShotReport rc{};
+        rc.trigger_kind = TriggerKind::kDetected; rc.strobe_mode = StrobeMode::kLive;
+        rc.cam_outcome = CamHandshakeOutcome::kDone; rc.completion_state = BurstCompletionState::kComplete;
+        rc.scheduled_pulses = pc;
+        bc.report = rc;
+        std::vector<BallDetection2D> cd0, cd1;
+        for (const auto& p : pc) {
+            const double t = p.NominalMidpointUs() * 1e-6;
+            auto pr = proj_pair({40.0 * t, 0.0, 0.05 + 8.0 * t - 0.5 * 9.80665 * t * t});
+            cd0.push_back(pr.first); cd1.push_back(pr.second);
+        }
+        auto contradict_cb = [&](CameraRole role, const BallDetection2D& det1, const BallDetection2D&,
+                                 const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            const bool is_first = (std::abs(det1.cx_px - cd0[0].cx_px) < 5.0 ||
+                                   std::abs(det1.cx_px - cd1[0].cx_px) < 5.0);
+            const size_t idxA = is_first ? 0u : 1u;
+            const double dt = (pc[idxA + 1u].NominalMidpointUs() - pc[idxA].NominalMidpointUs()) * 1e-6;
+            const double deg = is_first ? 30.0 : (role == CameraRole::kCam0 ? 33.6 : 76.8);
+            const Mat3d R_wt = RodriguesExp({0.0, -deg * (kPi / 180.0), 0.0});
+            const double t1 = pc[idxA].NominalMidpointUs() * 1e-6;
+            const double t2 = t1 + dt;
+            const Vec3d p1w{40.0 * t1, 0.0, 0.05 + 8.0 * t1 - 0.5 * 9.80665 * t1 * t1};
+            const Vec3d p2w{40.0 * t2, 0.0, 0.05 + 8.0 * t2 - 0.5 * 9.80665 * t2 * t2};
+            const Vec3d p1c = (role == CameraRole::kCam0) ? to_cam0(p1w) : to_cam1(to_cam0(p1w));
+            const Vec3d p2c = (role == CameraRole::kCam0) ? to_cam0(p2w) : to_cam1(to_cam0(p2w));
+            const Mat3d R_wm = (role == CameraRole::kCam0)
+                ? MatMul(rig.R_world_from_cam0, BuildCameraFromMidSpinBasis(p1c, p2c))
+                : MatMul(R_wc1, BuildCameraFromMidSpinBasis(p1c, p2c));
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            sp.match_score = (role == CameraRole::kCam1 && !is_first) ? 0.98f : 0.90f;
+            sp.R_mid = MatMul(MatMul(MatTranspose(R_wm), R_wt), R_wm);
+            return sp;
+        };
+        const V2ProcessedShot sc = ProcessJoinedShotBundle(bc, rig, cd0, cd1, {}, contradict_cb);
+        CHECK(sc.admissible && sc.publish_eligible && !sc.validity.spin &&
+              !sc.back_spin_rpm.has_value() && sc.spin_source == "WITHHELD_STEREO_DISAGREEMENT",
+              "P2-F2: Contradictory multi-interval stereo unwrap (1,000 vs 13,000 RPM) MUST withhold spin");
+    }
+
+    // --- 3. P2-F3: Standalone raw12 arg check, UNAVAILABLE print, and extended parity comparison ---
+    {
+        std::string src_out, err_out;
+        CHECK(!ValidateStandaloneReplayImageArgs("a.pgm", "b.pgm", true, src_out, err_out),
+              "P2-F3: --use-raw12 on .pgm inputs MUST fail closed");
+        CHECK(ValidateStandaloneReplayImageArgs("a.raw12", "b.raw12", true, src_out, err_out) && src_out == "raw12",
+              "P2-F3: --use-raw12 on .raw12 inputs must resolve raw12");
+
+        V2ProcessedShot rolling{};
+        rolling.validity.speed = true;
+        rolling.speed_mps = 3.0;
+        rolling.validity.vla = false;
+        rolling.validity.hla = false;
+        const std::string line = FormatReplayKinematicsLine(rolling);
+        CHECK(line.find("VLA=UNAVAILABLE") != std::string::npos &&
+              line.find("HLA=UNAVAILABLE") != std::string::npos,
+              "P2-F3: FormatReplayKinematicsLine MUST print UNAVAILABLE instead of 0.000 deg: " + line);
+
+        V2ProcessedShot a{}, b{};
+        a.admissible = true; a.publish_eligible = true;
+        a.validity = {true, true, true, true};
+        a.velocity_reference = "FIRST_OBSERVED_PULSE_MIDPOINT";
+        a.first_observed_pulse_slot = uint8_t{0};
+        a.first_observed_midpoint_us = 100.0;
+        a.observed_span_us = 2500.0;
+        a.speed_mps = 45.0; a.vla_deg = 12.0; a.hla_deg = 1.0;
+        a.back_spin_rpm = 2500; a.side_spin_rpm = -100;
+        b = a;
+        CHECK(CompareReplayParity(a, b), "Identical V2ProcessedShot must pass CompareReplayParity");
+        b.first_observed_midpoint_us = 250.0;
+        CHECK(!CompareReplayParity(a, b), "Changed first_observed_midpoint_us MUST fail CompareReplayParity");
+        b = a; b.observed_span_us = 3100.0;
+        CHECK(!CompareReplayParity(a, b), "Changed observed_span_us MUST fail CompareReplayParity");
+        b = a; b.validity.vla = false;
+        CHECK(!CompareReplayParity(a, b), "Changed metric_validity MUST fail CompareReplayParity");
+    }
+
+    // --- 4. P2-F4 C++: Capture age starts BEFORE slow processing & session_start heartbeat emitted ---
+    {
+        auto v4l2 = std::make_unique<FakeV4L2Ops>();
+        auto* v4l2_raw = v4l2.get();
+        V4L2Mira220Backend backend(std::move(v4l2), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+        PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "F1", true};
+        PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "F1", true};
+        std::string err;
+        CHECK(backend.OpenAndCommission(c0, c1, err), "P2-F4 backend commission failed: " + err);
+        backend.SetShotAnalogueGain(1);
+
+        FakeBoardClient board;
+        board.fw_version_str = "1.73";
+        BoardV4SessionConfig cfg{};
+        cfg.mode = SessionMode::kLive;
+        cfg.session_id = "sess-p2f4-age";
+        cfg.max_sim_publish_age_ms = 15000;
+        cfg.ready_gate.require_ready_ball = false;
+        cfg.joiner_cfg.max_idle_wait_ms = 20;
+        cfg.joiner_cfg.heartbeat_interval_ms = 50;
+        cfg.joiner_cfg.poll_step_ms = 5;
+
+        int64_t now_ms = 5000;
+        std::vector<V2ProcessedShot> published_shots;
+        std::vector<std::pair<std::string, std::string>> power_events;
+        BoardV4SessionHooks hooks{};
+        hooks.detect_balls = [&](CameraRole role, const RawFrame&) {
+            // Simulate slow ML processing (16 s on cam0) between join and publish!
+            if (role == CameraRole::kCam0) now_ms += 16000;
+            std::vector<BallDetection2D> out;
+            for (int k = 0; k < 3; ++k) {
+                const double t = (k == 0 ? 0.0 : (k == 1 ? 0.0014 : 0.0036));
+                auto pr = proj_pair({45.0 * t, 0.0, 0.05 + 9.0 * t - 0.5 * 9.80665 * t * t});
+                out.push_back(role == CameraRole::kCam0 ? pr.first : pr.second);
+            }
+            return out;
+        };
+        hooks.publish_result = [&](const V2ProcessedShot& shot, const std::string&) {
+            published_shots.push_back(shot);
+            return true;
+        };
+        hooks.on_power_event = [&](const std::string& ev, const std::string& detail) {
+            power_events.emplace_back(ev, detail);
+        };
+
+        v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(1, 500000000LL, CapturePixelFormat::kGrey8));
+        v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(1, 500000000LL, CapturePixelFormat::kGrey8));
+        bool sent = false;
+        board.on_arm = [&](bool live, uint32_t gen) {
+            if (live && !sent) {
+                sent = true;
+                const int64_t ts = board.arm_ack_ns + 5000000LL;
+                v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(10u + gen, ts, CapturePixelFormat::kGrey8));
+                v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(10u + gen, ts + 50000LL, CapturePixelFormat::kGrey8));
+                auto r = MakeCleanReport(board.ticket_session, 88u, StrobeMode::kLive, TriggerKind::kDetected);
+                r.scheduled_pulses = {{0, 0.0, 20.0, true}, {1, 1400.0, 20.0, true}, {2, 3600.0, 20.0, true}};
+                board.reports.push_back(r);
+                board.mcu_armed = false;
+            }
+        };
+
+        BoardV4SessionController ctrl(backend, board, rig, cfg, hooks, [&]() {
+            now_ms += 10;
+            return now_ms;
+        });
+        CHECK(ctrl.Start(err), "P2-F4 Start failed: " + err);
+        CHECK(!power_events.empty() && power_events[0].first == "session_start" &&
+              power_events[0].second == "sess-p2f4-age",
+              "P2-F4: Start() MUST emit session_start heartbeat with session_id");
+        auto st = ctrl.StepOnce();
+        CHECK(st.shot_processed && st.shot_published && published_shots.size() == 1u &&
+              published_shots[0].stale_for_sim && !published_shots[0].publish_eligible,
+              "P2-F4: Capture age > 15 s due to processing latency MUST mark stale_for_sim=true on FIRST publish");
+        ctrl.Stop();
+        backend.Close();
+    }
+}
+
+void TestPhase2R3BlockersRegression() {
+    auto make_rig = []() {
+        StereoRigCalibration rig{};
+        rig.cam0.fx = 2380.0; rig.cam0.fy = 2380.0; rig.cam0.cx = 800.0; rig.cam0.cy = 700.0;
+        rig.cam0.validated = true;
+        rig.cam1 = rig.cam0;
+        rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+        rig.t_world_cam0 = {0.0, -0.70, 0.20};
+        rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+        rig.t_10 = {0.0, 0.18, 0.0};
+        rig.world_registered = true;
+        return rig;
+    };
+    const StereoRigCalibration rig = make_rig();
+    const Mat3d R_cam0_from_w = MatTranspose(rig.R_world_from_cam0);
+    const Mat3d R_wc1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+    auto to_cam0 = [&](const Vec3d& pw) -> Vec3d {
+        return MatMulVec(R_cam0_from_w, {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+    };
+    auto to_cam1 = [&](const Vec3d& pc0) -> Vec3d {
+        return {
+            rig.R_10[0][0] * pc0[0] + rig.R_10[0][1] * pc0[1] + rig.R_10[0][2] * pc0[2] + rig.t_10[0],
+            rig.R_10[1][0] * pc0[0] + rig.R_10[1][1] * pc0[1] + rig.R_10[1][2] * pc0[2] + rig.t_10[1],
+            rig.R_10[2][0] * pc0[0] + rig.R_10[2][1] * pc0[1] + rig.R_10[2][2] * pc0[2] + rig.t_10[2],
+        };
+    };
+    auto proj_pair = [&](const Vec3d& pw) {
+        const Vec3d pc0 = to_cam0(pw);
+        const Vec3d pc1 = to_cam1(pc0);
+        const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+        const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+        constexpr double kBallR = 0.021335;
+        BallDetection2D d0{}, d1{};
+        d0.cx_px = uv0[0]; d0.cy_px = uv0[1]; d0.radius_px = rig.cam0.fx * kBallR / pc0[2]; d0.confidence = 0.92f;
+        d1.cx_px = uv1[0]; d1.cy_px = uv1[1]; d1.radius_px = rig.cam1.fx * kBallR / pc1[2]; d1.confidence = 0.92f;
+        return std::make_pair(d0, d1);
+    };
+
+    // --- 1. R2-F1: Sparse 3-observation bounce (obs 0, 2, 4 & 0, 3, 4) MUST fail closed ---
+    {
+        // Nominal midpoints from the 1.69 5-pulse pattern [0, 54, 114, 210, 268] mm @ 6.0 m/s:
+        // [0, 9.0, 19.0, 35.0, 44.667] ms (start = midpoint - 10 us, width = 20 us).
+        std::vector<ScheduledPulse> pulses_full = {
+            {0, -10.0, 20.0, true},
+            {1, 8990.0, 20.0, true},
+            {2, 18990.0, 20.0, true},
+            {3, 34990.0, 20.0, true},
+            {4, 44657.0, 20.0, true},
+        };
+        std::vector<Vec3d> obs_024 = {
+            {0.0, 0.0, 0.0283447},
+            {0.114, 0.0, 0.0258878},
+            {0.268002, 0.0, 0.0345090},
+        };
+        auto res_024 = MatchPulsesPhysical3D(obs_024, pulses_full);
+        CHECK(!res_024.kinematics_valid && !res_024.vla_supported &&
+              res_024.status == PulseMatchStatus::kNonBallisticBounce &&
+              res_024.trajectory_model == TrajectoryModel::kBounceOrImpulse,
+              "R2-F1: Sparse (0,2,4) shallow bounce MUST be rejected as kNonBallisticBounce");
+
+        // Also test direct sparse 3-pulse schedule [0, 19, 44.667 ms] without skipped slots.
+        std::vector<ScheduledPulse> pulses_024 = {pulses_full[0], pulses_full[2], pulses_full[4]};
+        auto res_direct = MatchPulsesPhysical3D(obs_024, pulses_024);
+        CHECK(!res_direct.kinematics_valid && !res_direct.vla_supported &&
+              res_direct.status == PulseMatchStatus::kNonBallisticBounce,
+              "R2-F1: Direct 3-obs bounce [0, 19, 44.667 ms] MUST be rejected as kNonBallisticBounce");
+
+        // Ensure a genuine flat 3-obs rolling putt still classifies as kMatRolling (NOT bounce).
+        std::vector<ScheduledPulse> pulses_roll = {
+            {0, -10.0, 20.0, true}, {1, 29990.0, 20.0, true}, {2, 59990.0, 20.0, true},
+        };
+        std::vector<Vec3d> obs_roll = {
+            {0.0, 0.0, 0.021335}, {0.090, 0.0, 0.021335}, {0.180, 0.0, 0.021335},
+        };
+        auto res_roll = MatchPulsesPhysical3D(obs_roll, pulses_roll);
+        CHECK(res_roll.kinematics_valid && !res_roll.vla_supported &&
+              res_roll.trajectory_model == TrajectoryModel::kMatRolling,
+              "R2-F1: Flat 3-obs rolling putt must remain kMatRolling");
+    }
+
+    // --- 2. R2-F2: Dynamic branch search (k > 3) & symmetric direction verification ---
+    {
+        const Mat3d I = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+        SameCameraSpinInput i5{}, i20{};
+        i5.role_1 = CameraRole::kCam0; i5.role_2 = CameraRole::kCam0;
+        i5.R_world_from_camera = rig.R_world_from_cam0;
+        i5.ball_pos_cam_1_m = {0.0, 0.0, 0.70}; i5.ball_pos_cam_2_m = {0.05, 0.0, 0.70};
+        i5.dt_sec = 0.005; i5.R_mid = I; i5.quality.match_score = 0.92f;
+        i20 = i5;
+        i20.dt_sec = 0.020;
+        const SpinEstimateResult est_i5 = EstimateSameCameraSpin(i5);
+        const SpinEstimateResult est_i20 = EstimateSameCameraSpin(i20);
+        CHECK(!ResolveMultiIntervalSpinWrap(i5, est_i5, i20, est_i20).valid,
+              "R2-F2: Identity (5 ms -> 20 ms) must reject 0 vs 12,000 RPM (4 turns)");
+        CHECK(!ResolveMultiIntervalSpinWrap(i20, est_i20, i5, est_i5).valid,
+              "R2-F2: Identity (20 ms -> 5 ms) MUST also reject 0 vs 12,000 RPM (4 turns)");
+
+        // Reviewer counterexample: 5-pulse pattern at 10.8 m/s retaining slots 0, 1, 4
+        // (intervals 5.000 ms and 19.815 ms) at +12,000 RPM -> observed 0 deg and -13.32 deg.
+        const double omega_12k = 12000.0 * (2.0 * kPi / 60.0);
+        SameCameraSpinInput s5 = i5;
+        s5.dt_sec = 0.005000;
+        s5.R_mid = I;
+        SameCameraSpinInput s19 = i5;
+        s19.dt_sec = 0.019815;
+        const Mat3d R_wm_s19 = MatMul(rig.R_world_from_cam0, BuildCameraFromMidSpinBasis(s19.ball_pos_cam_1_m, s19.ball_pos_cam_2_m));
+        const Mat3d R_w_s19 = RodriguesExp({0.0, -omega_12k * s19.dt_sec, 0.0});
+        s19.R_mid = MatMul(MatMul(MatTranspose(R_wm_s19), R_w_s19), R_wm_s19);
+        const SpinEstimateResult est_s5 = EstimateSameCameraSpin(s5);
+        const SpinEstimateResult est_s19 = EstimateSameCameraSpin(s19);
+        CHECK(!ResolveMultiIntervalSpinWrap(s19, est_s19, s5, est_s5).valid,
+              "R2-F2: Reverse order (19.815 ms, -13.32 deg -> 5.000 ms, 0 deg) MUST withhold spin, never accept -112 RPM");
+
+        // Full end-to-end pipeline reproduction with 1.69 pattern @ 10.8 m/s retaining slots 0, 1, 4 (5.000 / 19.815 ms).
+        std::vector<ScheduledPulse> p5 = {
+            {0, -10.0, 20.0, true},
+            {1, 4990.0, 20.0, true},
+            {2, 10546.0, 20.0, true},
+            {3, 19434.0, 20.0, true},
+            {4, 24805.0, 20.0, true},
+        };
+        JoinedShotBundle bp{};
+        bp.event_key = "r2f2:wrap4";
+        bp.outcome = JoinOutcome::kJoinedClean;
+        bp.trigger_kind = TriggerKind::kDetected;
+        bp.strobe_mode = StrobeMode::kLive;
+        bp.publish_eligible = true;
+        BoardShotReport rp{};
+        rp.trigger_kind = TriggerKind::kDetected;
+        rp.strobe_mode = StrobeMode::kLive;
+        rp.cam_outcome = CamHandshakeOutcome::kDone;
+        rp.completion_state = BurstCompletionState::kComplete;
+        rp.scheduled_pulses = p5;
+        bp.report = rp;
+
+        const std::vector<size_t> kept_slots = {0u, 1u, 4u};
+        const double spd = 10.8;
+        const double vla = 14.0 * kPi / 180.0;
+        const Vec3d v0 = {spd * std::cos(vla), 0.0, spd * std::sin(vla)};
+        std::vector<Vec3d> kept_world;
+        std::vector<BallDetection2D> kd0, kd1;
+        for (size_t idx : kept_slots) {
+            const double t = p5[idx].NominalMidpointUs() * 1e-6;
+            Vec3d pw{v0[0] * t, 0.0, 0.05 + v0[2] * t - 0.5 * 9.80665 * t * t};
+            kept_world.push_back(pw);
+            auto pr = proj_pair(pw);
+            kd0.push_back(pr.first);
+            kd1.push_back(pr.second);
+        }
+        auto wrap4_cb = [&](CameraRole role, const BallDetection2D& det1, const BallDetection2D&,
+                            const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            const bool is_first_pair = (std::abs(det1.cx_px - kd0[0].cx_px) < 5.0 ||
+                                        std::abs(det1.cx_px - kd1[0].cx_px) < 5.0);
+            const size_t iA = is_first_pair ? 0u : 1u;
+            const size_t iB = iA + 1u;
+            const size_t slotA = kept_slots[iA];
+            const size_t slotB = kept_slots[iB];
+            const double dt = (p5[slotB].NominalMidpointUs() - p5[slotA].NominalMidpointUs()) * 1e-6;
+            const Mat3d R_wt = RodriguesExp({0.0, -omega_12k * dt, 0.0});
+            const Vec3d pA = (role == CameraRole::kCam0) ? to_cam0(kept_world[iA]) : to_cam1(to_cam0(kept_world[iA]));
+            const Vec3d pB = (role == CameraRole::kCam0) ? to_cam0(kept_world[iB]) : to_cam1(to_cam0(kept_world[iB]));
+            const Mat3d R_wm = (role == CameraRole::kCam0)
+                ? MatMul(rig.R_world_from_cam0, BuildCameraFromMidSpinBasis(pA, pB))
+                : MatMul(R_wc1, BuildCameraFromMidSpinBasis(pA, pB));
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            sp.match_score = 0.93f;
+            sp.R_mid = MatMul(MatMul(MatTranspose(R_wm), R_wt), R_wm);
+            return sp;
+        };
+        const V2ProcessedShot res_wrap = ProcessJoinedShotBundle(bp, rig, kd0, kd1, {}, wrap4_cb);
+        CHECK(res_wrap.admissible && !res_wrap.validity.spin && !res_wrap.back_spin_rpm.has_value() &&
+              res_wrap.spin_source == "WITHHELD_SPIN_ALIASED",
+              "R2-F2: Full pipeline (5.000 / 19.815 ms, 12,000 RPM -> 0/-13.32 deg) MUST withhold spin");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -4005,7 +5421,15 @@ int main() {
         std::cout << "[PASS] TestDatasetArchiveRaw12AndMetaSidecar\n";
         TestPhaseBBeamDutyIdleSleepAndWake();
         std::cout << "[PASS] TestPhaseBBeamDutyIdleSleepAndWake\n";
-        std::cout << "ALL 24 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B REPLAY SUITES PASSED.\n";
+        TestPhase2ClusterAReplayAmbiguityBounceRollAndVelRef();
+        std::cout << "[PASS] TestPhase2ClusterAReplayAmbiguityBounceRollAndVelRef\n";
+        TestPhase2ClusterBSpinRefinerAndStalePublish();
+        std::cout << "[PASS] TestPhase2ClusterBSpinRefinerAndStalePublish\n";
+        TestPhase2R2BlockersRegression();
+        std::cout << "[PASS] TestPhase2R2BlockersRegression\n";
+        TestPhase2R3BlockersRegression();
+        std::cout << "[PASS] TestPhase2R3BlockersRegression\n";
+        std::cout << "ALL 28 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

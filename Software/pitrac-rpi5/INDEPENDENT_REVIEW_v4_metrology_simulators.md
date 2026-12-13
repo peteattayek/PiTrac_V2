@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: GPL-2.0-only -->
 # Independent PiTrac V2 review: stereo vision, launch metrology, spin and simulator delivery
 
+> **Status update (2026-12-13):** Findings `F1–F12` below were remediated across Phase 2 `r1–r3` and superseded for the **Supervised Prototype Data-Collection Gate** (simulators disabled) by the 2026-12-13 **GO** re-review in [`INDEPENDENT_REVIEW_v4_phase2_r3.md`](INDEPENDENT_REVIEW_v4_phase2_r3.md) (`0` Bucket A blockers; Bucket B backlog tracked there). Stage 1 `LIVE-once` R4 retained its `PASS`. Commercial accuracy (`P11`) and live simulator delivery (`P10`) remain deferred.
+
 **Verdict: FAIL for accuracy-certified simulator delivery.** The stereo reconstruction
 and rigid-body rotation algebra are fundamentally sound. However, several incorrect
 measurements passed the quality gates and reached all three simulator connectors

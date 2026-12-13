@@ -1823,7 +1823,7 @@ static void ring_cad_read_window_locked(uint64_t t_open_before,
 bool adc_armed_snapshot(size_t need_samples_per_ch, uint16_t *ch5_dst, uint16_t *ch7_dst, size_t cap_per_ch, adc_armed_snap_meta_t *meta) {
     if (!meta) return false;
     memset(meta, 0, sizeof(*meta));
-    if (!ch5_dst || cap_per_ch == 0u || need_samples_per_ch == 0u) return false;
+    if ((!ch5_dst && !ch7_dst) || cap_per_ch == 0u || need_samples_per_ch == 0u) return false;
 
     // V130-F2 (Option B): ARMED uses 4-channel {5V_IN, TIA, DETECT, MIC} @ 125 ksps/ch
     // so +5V_IN remains continuously fresh during SHOT_ARMED.
@@ -1964,10 +1964,12 @@ bool adc_armed_snapshot(size_t need_samples_per_ch, uint16_t *ch5_dst, uint16_t 
     bool conv_err = false;
     if (decim == 1u) {
         for (size_t k = 0; k < out_n; k++) {
-            const uint16_t r5 = s_ring[i5];
-            if (r5 & 0x8000u) conv_err = true;
-            ch5_dst[k] = r5 & 0x0FFFu;
-            i5 = (i5 + ADC_RING_SAMPLES - step) & mask;
+            if (ch5_dst) {
+                const uint16_t r5 = s_ring[i5];
+                if (r5 & 0x8000u) conv_err = true;
+                ch5_dst[k] = r5 & 0x0FFFu;
+                i5 = (i5 + ADC_RING_SAMPLES - step) & mask;
+            }
             if (ch7_dst) {
                 const uint16_t r7 = s_ring[i7];
                 if (r7 & 0x8000u) conv_err = true;
@@ -1977,12 +1979,14 @@ bool adc_armed_snapshot(size_t need_samples_per_ch, uint16_t *ch5_dst, uint16_t 
         }
     } else {
         for (size_t k = 0; k < out_n; k++) {
-            const uint16_t a5 = s_ring[i5];
-            i5 = (i5 + ADC_RING_SAMPLES - step) & mask;
-            const uint16_t b5 = s_ring[i5];
-            i5 = (i5 + ADC_RING_SAMPLES - step) & mask;
-            if ((a5 | b5) & 0x8000u) conv_err = true;
-            ch5_dst[k] = (uint16_t)(((uint32_t)(a5 & 0x0FFFu) + (uint32_t)(b5 & 0x0FFFu)) / 2u);
+            if (ch5_dst) {
+                const uint16_t a5 = s_ring[i5];
+                i5 = (i5 + ADC_RING_SAMPLES - step) & mask;
+                const uint16_t b5 = s_ring[i5];
+                i5 = (i5 + ADC_RING_SAMPLES - step) & mask;
+                if ((a5 | b5) & 0x8000u) conv_err = true;
+                ch5_dst[k] = (uint16_t)(((uint32_t)(a5 & 0x0FFFu) + (uint32_t)(b5 & 0x0FFFu)) / 2u);
+            }
             if (ch7_dst) {
                 const uint16_t a7 = s_ring[i7];
                 i7 = (i7 + ADC_RING_SAMPLES - step) & mask;
@@ -2197,7 +2201,7 @@ bool adc_armed_read_ch5_ch7_since(adc_armed_cursor_t *cur,
                                   adc_armed_ch5_batch_t *batch) {
     if (!batch) return false;
     memset(batch, 0, sizeof(*batch));
-    if (!cur || !dst || max_samples == 0u) return false;
+    if (!cur || (!dst && !ch7_dst) || max_samples == 0u) return false;
 
     const uint armed_mask = (1u << ADC_CH_5VIN) | (1u << ADC_CH_TIA) |
                             (1u << ADC_CH_DETECT) | (1u << ADC_CH_MIC);
@@ -2339,9 +2343,11 @@ bool adc_armed_read_ch5_ch7_since(adc_armed_cursor_t *cur,
     bool   mic_conv_err = false;
     size_t idx          = (size_t)(((first_group * (uint64_t)step) + (uint64_t)slot5) & (uint64_t)mask);
     for (size_t k = 0u; k < to_copy; k++) {
-        const uint16_t raw = s_ring[idx];
-        if (raw & 0x8000u) conv_err = true;
-        dst[k] = raw & 0x0FFFu;
+        if (dst) {
+            const uint16_t raw = s_ring[idx];
+            if (raw & 0x8000u) conv_err = true;
+            dst[k] = raw & 0x0FFFu;
+        }
         if (ch7_dst) {
             const uint16_t raw7 = s_ring[(idx + 1u) & mask];
             if (raw7 & 0x8000u) mic_conv_err = true;
@@ -2415,7 +2421,9 @@ bool adc_armed_read_ch5_ch7_since(adc_armed_cursor_t *cur,
         const uint64_t old = (cur->sync_us - batch->t_first_min_us) / step_us + 1u;
         skip = old < to_copy ? (size_t)old : to_copy;
         if (skip < to_copy) {
-            memmove(dst, dst + skip, (to_copy - skip) * sizeof(*dst));
+            if (dst) {
+                memmove(dst, dst + skip, (to_copy - skip) * sizeof(*dst));
+            }
             if (ch7_dst) {
                 memmove(ch7_dst, ch7_dst + skip, (to_copy - skip) * sizeof(*ch7_dst));
             }

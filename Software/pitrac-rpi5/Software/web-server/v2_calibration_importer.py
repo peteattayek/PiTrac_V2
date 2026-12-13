@@ -747,6 +747,8 @@ def is_v2_stereo_bound_to_active_mono(
 def import_v2_stereo_through_config(
     config_manager: Any,
     payload: Dict[str, Any],
+    *,
+    expected_stereo: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """Validate and store Board v4 stereo extrinsics bound to BOTH active mono calibration revisions."""
     c0 = config_manager.get_config("gs_config.board_v4.calibration.cam0.intrinsics")
@@ -764,6 +766,12 @@ def import_v2_stereo_through_config(
     prev_key = "gs_config.board_v4.calibration.stereo_previous"
     updates: Dict[str, Any] = {}
     previous = config_manager.get_config(active_key)
+    if expected_stereo is not None:
+        if previous != expected_stereo:
+            raise CalibrationValidationError("Active stereo changed during world-only solve; retry with the current rig")
+        for field in ("R_10", "t_10", "holdout_rms_px", "sampson_rms_px"):
+            if validated[field] != expected_stereo.get(field):
+                raise CalibrationValidationError(f"World-only solve changed rigid stereo field {field}")
     if previous is not None:
         updates[prev_key] = previous
     updates[active_key] = validated

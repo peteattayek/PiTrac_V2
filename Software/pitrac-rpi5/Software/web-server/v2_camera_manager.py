@@ -2220,7 +2220,7 @@ class V2CameraManager:
             return {"ok": False, "error": "WORLD_SOLVE_FAILED", "message": err or "World-only calibrator failed"}
 
         try:
-            imported = import_v2_stereo_through_config(config_manager, solved)
+            imported = import_v2_stereo_through_config(config_manager, solved, expected_stereo=cur_stereo)
         except CalibrationValidationError as exc:
             return {
                 "ok": False,

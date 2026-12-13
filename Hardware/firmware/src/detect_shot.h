@@ -119,6 +119,15 @@ typedef struct {
     uint32_t quiet_us;         // required LOW quiet window after last falling edge
 } detect_shot_cfg_t;
 
+typedef enum {
+    DETECT_SAT_HIST_UNKNOWN          = 0,    // history lost, aged out without witness, or PIO-only
+    DETECT_SAT_HIST_KNOWN_CLEAN      = 1,    // unbroken pass observed with < 2 samples >= DETECT_SAT_CODE
+    DETECT_SAT_HIST_OBSERVED_CLIPPED = 2,    // >= 2 samples >= DETECT_SAT_CODE observed in pass
+    DETECT_SAT_HIST_NOT_APPLICABLE   = 0xFFu,// non-optical shot (MIC_ONLY / MIC_BACKUP / PROBE / TEST)
+} detect_sat_history_t;
+
+#define DETECT_SAT_COUNT_UNKNOWN     0xFFFFu // truthful count sentinel when history is UNKNOWN/NA
+
 typedef struct detect_shot_event {
     uint32_t seq;
     uint64_t t_first_fall_min_us; // lower bound on first fragment's physical falling edge
@@ -133,6 +142,10 @@ typedef struct detect_shot_event {
     uint32_t raw_ticks;           // cumulative raw PIO ticks (zero on ADC path)
     uint32_t max_low_upper_us;    // largest proven upper bound L_max on merged LOW gaps (< quiet_us)
     uint16_t fragments;           // number of fragments merged in this pass
+    uint16_t adc_sat_samples;     // 1.74 (Rev 06): event-observed ch5 samples >= DETECT_SAT_CODE (0xFFFF unknown)
+    uint8_t  sat_history;         // 1.74 (Rev 06): detect_sat_history_t
+    uint8_t  _sat_pad;
+    uint32_t sat_ring_gen;        // 1.74 (Rev 06): ARMED ring generation bound to this event (0 if none)
 } detect_shot_event_t;
 
 typedef struct detect_shot_fsm {
@@ -349,6 +362,9 @@ typedef struct {
     uint64_t           t_first_fall_max_us;
     uint64_t           t_last_fall_min_us;
     uint64_t           t_last_fall_max_us;
+    uint32_t           pulse_sat_samples; // 1.74 (Rev 06): ch5 samples >= DETECT_SAT_CODE in active candidate
+    uint32_t           ring_gen;          // 1.74 (Rev 06): bound ARMED ring generation
+    bool               pulse_history_clean;
     bool               initialized;
     bool               have_prev;
     bool               quiet_run_active;
@@ -359,6 +375,7 @@ bool detect_adc_thresholds_valid(uint16_t base_code,
                                  uint16_t thr_low_delta);
 void detect_adc_cfg_default(detect_adc_cfg_t *cfg);
 bool detect_adc_init(detect_adc_fsm_t *fsm, const detect_adc_cfg_t *cfg, uint16_t base_code);
+void detect_adc_set_ring_gen(detect_adc_fsm_t *fsm, uint32_t ring_gen);
 void detect_adc_note_overrun(detect_adc_fsm_t *fsm);
 
 // Feed a chronological (oldest-first) batch of ch5 samples from
@@ -410,6 +427,7 @@ typedef struct {
     float    speed_lo_mps;     // lower planning bound; both speed bounds zero if unavailable/clipped
     float    speed_hi_mps;     // upper planning bound from the observed unclipped crossings
     bool     speed_valid;      // finite nominal speed available; does NOT certify a clipped interval
+    uint8_t  sat_history;      // 1.74 (Rev 06): detect_sat_history_t (UNKNOWN / KNOWN_CLEAN / OBSERVED_CLIPPED)
 } detect_shot_refined_t;
 
 // Diagnostic-only mic onset scoring on existing newest-first ch7[] snapshot.
@@ -425,6 +443,7 @@ typedef struct {
     bool     valid;            // true for coherent snapshots with >= 1 scored, non-error sample
     bool     onset_valid;      // true for first excursion preceded by an observed below-threshold sample
     bool     conv_err;         // true when snap->conv_err or any raw ch7 sample had bit 15 set
+    bool     clipped;          // 1.74: true when any valid ch7 sample hit ADC rail (0 or 4095)
     uint16_t baseline;         // robust DC baseline (codes, 0..4095)
     uint16_t peak_dev;         // max |ch7[k] - baseline| across valid samples (codes, 0..4095)
     uint16_t rms_x16;          // RMS deviation * 16 (Q4 fixed-point via exact integer isqrt, 0..65520)
@@ -474,6 +493,8 @@ bool detect_shot_refine_mic(const detect_shot_snap_t *snap,
 #define DETECT_MIC_STREAM_WARMUP_BLOCKS      8u  // ~16.4 ms initial quiet warmup
 #define DETECT_MIC_STREAM_QUIET_RESET_N     64u  // 512 us quiet resets RISING -> IDLE
 #define DETECT_MIC_STREAM_COOLDOWN_N       256u  // 2.048 ms quiet exits COOLDOWN -> IDLE
+#define DETECT_MIC_QUIET_BIAS_MIN          128u  // 1.74: reject railed-low mic amp during warmup
+#define DETECT_MIC_QUIET_BIAS_MAX         3967u  // 1.74: reject railed-high mic amp during warmup
 
 typedef enum {
     DMIC_IDLE = 0,         // quiet: watching for >= thr_pre or direct >= thr_peak
@@ -496,6 +517,7 @@ typedef struct {
     uint16_t quiet_rms_x16; // quiet RMS * 16 (Q4 fixed point)
     uint16_t thr_peak;      // active peak threshold at onset (codes)
     uint16_t rise_us;       // measured rise time from thr_pre to thr_peak (us)
+    bool     clipped;       // 1.74: true if any sample during triggering batch hit 0 or 4095
 } detect_mic_onset_t;
 
 typedef struct {

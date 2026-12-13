@@ -1,0 +1,1635 @@
+{
+  "contract_name": "PiTrac V2 RP2354B Firmware Interface Contract",
+  "contract_version": "1.74-draft-1",
+  "date": "2026-12-12",
+  "target_fw_version": "1.74",
+  "target_fw_version_u32_hex": "0x0001004a",
+  "base_link_proto_version": 5,
+  "ext_contract_version": 1,
+  "framing": "0xA5 | len(u8) | type(u8) | seq(u8) | payload[len] | crc16_ccitt_false_le(u16)",
+  "sentinels": {
+    "u8_na": 255,
+    "u16_unknown_or_na": 65535,
+    "u32_unknown_or_na": 4294967295,
+    "peak_ma_unwatched_tail": 65535,
+    "missing_is_not_zero_rule": "Unknown/unavailable count, timestamp, duty, or latency uses all-ones sentinel (0xFF/0xFFFF/0xFFFFFFFF), NEVER 0."
+  },
+  "evidence_caveats": {
+    "beam_duty": "beam_applied_duty_pm is controller PWM compare-register evidence, NOT a measured LED optical waveform.",
+    "strobe_pulses": "t_rise_us and width_us are programmed PIO timing; peak_ma on watched pulses (<= 30 ms) is TP4 electrical current sense (135 mV/A), NOT direct optical light. Unwatched Phase B tail pulses (peak_ma=0xFFFF) carry programmed timing only.",
+    "recovery_target": "recovery_ms < 200 ms is a target observable, NOT an accepted bench result or permission to auto-rearm."
+  },
+  "discovery_caps_example": {
+    "request_wire": {
+      "type_hex": "0x07",
+      "seq": 1,
+      "payload_len": 0,
+      "payload_hex": "",
+      "frame_len": 6,
+      "frame_hex": "a50007012a45",
+      "crc16_hex": "0x452a"
+    },
+    "response_wire": {
+      "type_hex": "0x87",
+      "seq": 1,
+      "payload_len": 32,
+      "payload_hex": "0001003f00000001c0175a4a00010010e803983a204e00003075000060ea0000",
+      "frame_len": 38,
+      "frame_hex": "a52087010001003f00000001c0175a4a00010010e803983a204e00003075000060ea00005ed1",
+      "crc16_hex": "0xd15e"
+    },
+    "decoded": {
+      "status": 0,
+      "ext_version": 1,
+      "cap_flags_hex": "0x0000003f",
+      "boot_session_id_hex": "0x5a17c001",
+      "fw_version": "1.74",
+      "max_pulses": 16,
+      "lease_min_ms": 1000,
+      "lease_max_ms": 15000,
+      "cal_max_ms": 20000,
+      "confirm_max_ms": 30000,
+      "ttl_max_ms": 60000
+    }
+  },
+  "t1a_custom_fixture_reference": {
+    "name": "T1-A speed-blind 13-pulse chirped-geometric CUSTOM fixture",
+    "pulse_count": 13,
+    "uniform_width_us": 10,
+    "total_on_us": 130,
+    "nominal_charge_mc_at_9a": 1.17,
+    "rise_to_rise_intervals_us": [
+      820,
+      810,
+      1060,
+      1200,
+      2010,
+      2530,
+      1820,
+      2350,
+      4640,
+      3420,
+      6960,
+      7240
+    ],
+    "cli_low_gaps_us": [
+      810,
+      800,
+      1050,
+      1190,
+      2000,
+      2520,
+      1810,
+      2340,
+      4630,
+      3410,
+      6950,
+      7230
+    ],
+    "reconstructed_t_rise_us": [
+      0,
+      820,
+      1630,
+      2690,
+      3890,
+      5900,
+      8430,
+      10250,
+      12600,
+      17240,
+      20660,
+      27620,
+      34860
+    ],
+    "reconstructed_midpoints_us": [
+      5.0,
+      825.0,
+      1635.0,
+      2695.0,
+      3895.0,
+      5905.0,
+      8435.0,
+      10255.0,
+      12605.0,
+      17245.0,
+      20665.0,
+      27625.0,
+      34865.0
+    ],
+    "last_rise_us": 34860,
+    "wrong_if_rise_intervals_passed_as_low_gaps_last_rise_us": 34980,
+    "watched_pulses": 12,
+    "unwatched_tail_pulses": 1,
+    "phase_b_tail_slack_us": 4860,
+    "cli_load_sequence_max_95_chars": [
+      "shot pat custom 10 810 10 800 10 1050 10 1190 10 2000 10",
+      "shot pat custom add 2520 10 1810 10 2340 10 4630 10",
+      "shot pat custom add 3410 10 6950 10 7230 10"
+    ]
+  },
+  "fixtures": [
+    {
+      "id": "01_optical_success",
+      "title": "Supervised LIVE_ONCE optical-only success (known-clean saturation, 15% applied beam duty, autonomous terminal OFF)",
+      "correlation_key": {
+        "boot_session_id": "0x5a17c001",
+        "sup_session_id": 101,
+        "attempt_gen": 1,
+        "shot_seq": 1
+      },
+      "shot_report_0x05": {
+        "wire": {
+          "type_hex": "0x85",
+          "seq": 10,
+          "payload_len": 87,
+          "payload_hex": "0001000000dcc201000a01050000000098030000ccd40d001c07e50100000400c8af00002d00e9000000b400000005000000000a003223b00400000a002d23e509000012002a233b12000016002623441700001e001e23",
+          "frame_len": 93,
+          "frame_hex": "a557850a0001000000dcc201000a01050000000098030000ccd40d001c07e50100000400c8af00002d00e9000000b400000005000000000a003223b00400000a002d23e509000012002a233b12000016002623441700001e001e236435",
+          "crc16_hex": "0x3564"
+        },
+        "decoded": {
+          "seq": 1,
+          "t_ms": 115420,
+          "flags": 10,
+          "end": 1,
+          "ended_in": 5,
+          "hand": 0,
+          "pattern_mode": 0,
+          "quality": 0,
+          "cmp_transit_us": 920,
+          "adc_transit_ns": 906444,
+          "adc_peak": 1820,
+          "adc_baseline": 485,
+          "adc_sat_samples": 0,
+          "adc_asym_q8": 4,
+          "speed_mm_s": 45000,
+          "lut_bin": 45,
+          "lut_flags": 0,
+          "t_cam_ns": 233,
+          "first_delay_us": 180,
+          "n_pulses": 5,
+          "pulses": [
+            {
+              "index": 0,
+              "t_rise_us": 0,
+              "width_us": 10,
+              "midpoint_us": 5.0,
+              "peak_ma": 9010,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 1,
+              "t_rise_us": 1200,
+              "width_us": 10,
+              "midpoint_us": 1205.0,
+              "peak_ma": 9005,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 2,
+              "t_rise_us": 2533,
+              "width_us": 18,
+              "midpoint_us": 2542.0,
+              "peak_ma": 9002,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 3,
+              "t_rise_us": 4667,
+              "width_us": 22,
+              "midpoint_us": 4678.0,
+              "peak_ma": 8998,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 4,
+              "t_rise_us": 5956,
+              "width_us": 30,
+              "midpoint_us": 5971.0,
+              "peak_ma": 8990,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            }
+          ]
+        }
+      },
+      "shot_mic_0x06": {
+        "wire": {
+          "type_hex": "0x86",
+          "seq": 11,
+          "payload_len": 19,
+          "payload_hex": "00010000000000000000000000000000000000",
+          "frame_len": 25,
+          "frame_hex": "a513860b000100000000000000000000000000000000005d6d",
+          "crc16_hex": "0x6d5d"
+        },
+        "decoded": {
+          "shot_seq": 1,
+          "mic_flags": 0,
+          "backup_pat": 0,
+          "baseline": 0,
+          "peak_dev": 0,
+          "rms_x16": 0,
+          "onset_thresh": 0,
+          "onset_lead_us": 0
+        }
+      },
+      "shot_ext_0x0a": {
+        "wire": {
+          "type_hex": "0x8a",
+          "seq": 12,
+          "payload_len": 72,
+          "payload_hex": "000101c0175a650000000100000001000000dcc2010000010101000000010001c70f960096009600ffffffffffff3c0a000040000000c3000000ffffffff1f000000050500000100",
+          "frame_len": 78,
+          "frame_hex": "a5488a0c000101c0175a650000000100000001000000dcc2010000010101000000010001c70f960096009600ffffffffffff3c0a000040000000c3000000ffffffff1f000000050500000100a2ca",
+          "crc16_hex": "0xcaa2"
+        },
+        "decoded": {
+          "boot_session_id": 1511505921,
+          "sup_session_id": 101,
+          "attempt_gen": 1,
+          "shot_seq": 1,
+          "t_ms": 115420,
+          "trigger_mode_requested": 0,
+          "trigger_source_actual": 1,
+          "mic_decision_reason": 1,
+          "sat_history": 1,
+          "sat_samples_truthful": 0,
+          "profile_requested": 0,
+          "profile_executed": 1,
+          "fallback_reason": 0,
+          "first_delay_time_ref": 1,
+          "evidence_flags": 4039,
+          "arm_beam_cfg_duty_pm": 150,
+          "arm_beam_applied_duty_pm": 150,
+          "trig_beam_applied_duty_pm": 150,
+          "mic_rise_us": 65535,
+          "mic_onset_t_ms": 4294967295,
+          "warmup_ms": 2620,
+          "trigger_latency_us": 64,
+          "analysis_us": 195,
+          "recovery_ms": 4294967295,
+          "watched_pulse_mask": 31,
+          "unwatched_pulse_mask": 0,
+          "n_pulses_programmed": 5,
+          "n_pulses_watched": 5,
+          "n_pulses_unwatched": 0,
+          "hand": 0,
+          "speed_quality_code": 1
+        }
+      },
+      "post_shot_sup_status_0x08": {
+        "wire": {
+          "type_hex": "0x88",
+          "seq": 13,
+          "payload_len": 58,
+          "payload_hex": "000101c0175a65000000010000000402000189070003000000010000000096000000ebc201000000000000000000000000000100000000000000",
+          "frame_len": 64,
+          "frame_hex": "a53a880d000101c0175a65000000010000000402000189070003000000010000000096000000ebc201000000000000000000000000000100000000000000159a",
+          "crc16_hex": "0x9a15"
+        },
+        "decoded": {
+          "boot_session_id": 1511505921,
+          "sup_session_id": 101,
+          "attempt_gen": 1,
+          "sup_state": 4,
+          "sup_kind": 2,
+          "req_trigger_mode": 0,
+          "terminal_reason": 1,
+          "auth_flags": 137,
+          "hw_state_flags": 7,
+          "strobe_live_exit": 1,
+          "beam_cfg_duty_pm": 150,
+          "beam_applied_duty_pm": 0,
+          "uptime_ms": 115435,
+          "bound_shot_seq": 1,
+          "lease_rem_ms": 0,
+          "phase_rem_ms": 0,
+          "ttl_rem_ms": 0
+        }
+      }
+    },
+    {
+      "id": "02_optical_priority_mic_backup",
+      "title": "Supervised LIVE_ONCE optical-priority mic backup (grace expired, beam was ON, ch7 preserved pre-BURST)",
+      "correlation_key": {
+        "boot_session_id": "0x5a17c001",
+        "sup_session_id": 102,
+        "attempt_gen": 2,
+        "shot_seq": 2
+      },
+      "shot_report_0x05": {
+        "wire": {
+          "type_hex": "0x85",
+          "seq": 20,
+          "payload_len": 111,
+          "payload_hex": "0002000000fafe01004c0105000040000000000000000000000000000000000000000000ff00f00000000000000008000000000a002323bc0200000a002323c40900000a0023237c1500000a002323141e00000a002323cc2900000a002323884500000a002323285500000a002323",
+          "frame_len": 117,
+          "frame_hex": "a56f85140002000000fafe01004c0105000040000000000000000000000000000000000000000000ff00f00000000000000008000000000a002323bc0200000a002323c40900000a0023237c1500000a002323141e00000a002323cc2900000a002323884500000a002323285500000a002323341b",
+          "crc16_hex": "0x1b34"
+        },
+        "decoded": {
+          "seq": 2,
+          "t_ms": 130810,
+          "flags": 76,
+          "end": 1,
+          "ended_in": 5,
+          "hand": 0,
+          "pattern_mode": 0,
+          "quality": 64,
+          "cmp_transit_us": 0,
+          "adc_transit_ns": 0,
+          "adc_peak": 0,
+          "adc_baseline": 0,
+          "adc_sat_samples": 0,
+          "adc_asym_q8": 0,
+          "speed_mm_s": 0,
+          "lut_bin": 255,
+          "lut_flags": 0,
+          "t_cam_ns": 240,
+          "first_delay_us": 0,
+          "n_pulses": 8,
+          "pulses": [
+            {
+              "index": 0,
+              "t_rise_us": 0,
+              "width_us": 10,
+              "midpoint_us": 5.0,
+              "peak_ma": 8995,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 1,
+              "t_rise_us": 700,
+              "width_us": 10,
+              "midpoint_us": 705.0,
+              "peak_ma": 8995,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 2,
+              "t_rise_us": 2500,
+              "width_us": 10,
+              "midpoint_us": 2505.0,
+              "peak_ma": 8995,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 3,
+              "t_rise_us": 5500,
+              "width_us": 10,
+              "midpoint_us": 5505.0,
+              "peak_ma": 8995,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 4,
+              "t_rise_us": 7700,
+              "width_us": 10,
+              "midpoint_us": 7705.0,
+              "peak_ma": 8995,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 5,
+              "t_rise_us": 10700,
+              "width_us": 10,
+              "midpoint_us": 10705.0,
+              "peak_ma": 8995,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 6,
+              "t_rise_us": 17800,
+              "width_us": 10,
+              "midpoint_us": 17805.0,
+              "peak_ma": 8995,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 7,
+              "t_rise_us": 21800,
+              "width_us": 10,
+              "midpoint_us": 21805.0,
+              "peak_ma": 8995,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            }
+          ]
+        }
+      },
+      "shot_mic_0x06": {
+        "wire": {
+          "type_hex": "0x86",
+          "seq": 21,
+          "payload_len": 19,
+          "payload_hex": "00020000000b00000860042a00780094110000",
+          "frame_len": 25,
+          "frame_hex": "a513861500020000000b00000860042a0078009411000026cf",
+          "crc16_hex": "0xcf26"
+        },
+        "decoded": {
+          "shot_seq": 2,
+          "mic_flags": 11,
+          "backup_pat": 0,
+          "baseline": 2048,
+          "peak_dev": 1120,
+          "rms_x16": 42,
+          "onset_thresh": 120,
+          "onset_lead_us": 4500
+        }
+      },
+      "shot_ext_0x0a": {
+        "wire": {
+          "type_hex": "0x8a",
+          "seq": 22,
+          "payload_len": 72,
+          "payload_hex": "000101c0175a660000000200000002000000fafe0100020205ffffff06040802ef09fa00fa00fa00b400e0fe0100140a0000b0110000d7000000230a0000ff000000080800000400",
+          "frame_len": 78,
+          "frame_hex": "a5488a16000101c0175a660000000200000002000000fafe0100020205ffffff06040802ef09fa00fa00fa00b400e0fe0100140a0000b0110000d7000000230a0000ff0000000808000004000c7b",
+          "crc16_hex": "0x7b0c"
+        },
+        "decoded": {
+          "boot_session_id": 1511505921,
+          "sup_session_id": 102,
+          "attempt_gen": 2,
+          "shot_seq": 2,
+          "t_ms": 130810,
+          "trigger_mode_requested": 2,
+          "trigger_source_actual": 2,
+          "mic_decision_reason": 5,
+          "sat_history": 255,
+          "sat_samples_truthful": 65535,
+          "profile_requested": 6,
+          "profile_executed": 4,
+          "fallback_reason": 8,
+          "first_delay_time_ref": 2,
+          "evidence_flags": 2543,
+          "arm_beam_cfg_duty_pm": 250,
+          "arm_beam_applied_duty_pm": 250,
+          "trig_beam_applied_duty_pm": 250,
+          "mic_rise_us": 180,
+          "mic_onset_t_ms": 130784,
+          "warmup_ms": 2580,
+          "trigger_latency_us": 4528,
+          "analysis_us": 215,
+          "recovery_ms": 2595,
+          "watched_pulse_mask": 255,
+          "unwatched_pulse_mask": 0,
+          "n_pulses_programmed": 8,
+          "n_pulses_watched": 8,
+          "n_pulses_unwatched": 0,
+          "hand": 0,
+          "speed_quality_code": 4
+        }
+      },
+      "post_shot_sup_status_0x08": {
+        "wire": {
+          "type_hex": "0x88",
+          "seq": 23,
+          "payload_len": 58,
+          "payload_hex": "000101c0175a660000000200000004020201890700030000000100000000fa00000018ff01000000000000000000000000000200000000000000",
+          "frame_len": 64,
+          "frame_hex": "a53a8817000101c0175a660000000200000004020201890700030000000100000000fa00000018ff010000000000000000000000000002000000000000005b7a",
+          "crc16_hex": "0x7a5b"
+        },
+        "decoded": {
+          "boot_session_id": 1511505921,
+          "sup_session_id": 102,
+          "attempt_gen": 2,
+          "sup_state": 4,
+          "sup_kind": 2,
+          "req_trigger_mode": 2,
+          "terminal_reason": 1,
+          "auth_flags": 137,
+          "hw_state_flags": 7,
+          "strobe_live_exit": 1,
+          "beam_cfg_duty_pm": 250,
+          "beam_applied_duty_pm": 0,
+          "uptime_ms": 130840,
+          "bound_shot_seq": 2,
+          "lease_rem_ms": 0,
+          "phase_rem_ms": 0,
+          "ttl_rem_ms": 0
+        }
+      }
+    },
+    {
+      "id": "03_beam_off_audio_only_live_t1a",
+      "title": "Genuine beam-off audio-only LIVE with T1-A 13-pulse 10 us CUSTOM fixture (last rise 34860 us, 12 watched + 1 unwatched tail)",
+      "correlation_key": {
+        "boot_session_id": "0x5a17c001",
+        "sup_session_id": 103,
+        "attempt_gen": 3,
+        "shot_seq": 3
+      },
+      "shot_report_0x05": {
+        "wire": {
+          "type_hex": "0x85",
+          "seq": 30,
+          "payload_len": 151,
+          "payload_hex": "000300000030370200080105000480000000000000000000000000000000000000000000ff00e9000000000000000d000000000a003423340300000a0034235e0600000a003423820a00000a003423320f00000a0034230c1700000a003423ee2000000a0034230a2800000a003423383100000a003423584300000a003423b45000000a003423e46b00000a0034232c8800000a00ffff",
+          "frame_len": 157,
+          "frame_hex": "a597851e000300000030370200080105000480000000000000000000000000000000000000000000ff00e9000000000000000d000000000a003423340300000a0034235e0600000a003423820a00000a003423320f00000a0034230c1700000a003423ee2000000a0034230a2800000a003423383100000a003423584300000a003423b45000000a003423e46b00000a0034232c8800000a00ffffabc1",
+          "crc16_hex": "0xc1ab"
+        },
+        "decoded": {
+          "seq": 3,
+          "t_ms": 145200,
+          "flags": 8,
+          "end": 1,
+          "ended_in": 5,
+          "hand": 0,
+          "pattern_mode": 4,
+          "quality": 128,
+          "cmp_transit_us": 0,
+          "adc_transit_ns": 0,
+          "adc_peak": 0,
+          "adc_baseline": 0,
+          "adc_sat_samples": 0,
+          "adc_asym_q8": 0,
+          "speed_mm_s": 0,
+          "lut_bin": 255,
+          "lut_flags": 0,
+          "t_cam_ns": 233,
+          "first_delay_us": 0,
+          "n_pulses": 13,
+          "pulses": [
+            {
+              "index": 0,
+              "t_rise_us": 0,
+              "width_us": 10,
+              "midpoint_us": 5.0,
+              "peak_ma": 9012,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 1,
+              "t_rise_us": 820,
+              "width_us": 10,
+              "midpoint_us": 825.0,
+              "peak_ma": 9012,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 2,
+              "t_rise_us": 1630,
+              "width_us": 10,
+              "midpoint_us": 1635.0,
+              "peak_ma": 9012,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 3,
+              "t_rise_us": 2690,
+              "width_us": 10,
+              "midpoint_us": 2695.0,
+              "peak_ma": 9012,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 4,
+              "t_rise_us": 3890,
+              "width_us": 10,
+              "midpoint_us": 3895.0,
+              "peak_ma": 9012,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 5,
+              "t_rise_us": 5900,
+              "width_us": 10,
+              "midpoint_us": 5905.0,
+              "peak_ma": 9012,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 6,
+              "t_rise_us": 8430,
+              "width_us": 10,
+              "midpoint_us": 8435.0,
+              "peak_ma": 9012,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 7,
+              "t_rise_us": 10250,
+              "width_us": 10,
+              "midpoint_us": 10255.0,
+              "peak_ma": 9012,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 8,
+              "t_rise_us": 12600,
+              "width_us": 10,
+              "midpoint_us": 12605.0,
+              "peak_ma": 9012,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 9,
+              "t_rise_us": 17240,
+              "width_us": 10,
+              "midpoint_us": 17245.0,
+              "peak_ma": 9012,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 10,
+              "t_rise_us": 20660,
+              "width_us": 10,
+              "midpoint_us": 20665.0,
+              "peak_ma": 9012,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 11,
+              "t_rise_us": 27620,
+              "width_us": 10,
+              "midpoint_us": 27625.0,
+              "peak_ma": 9012,
+              "watched": true,
+              "unwatched_tail_sentinel": false
+            },
+            {
+              "index": 12,
+              "t_rise_us": 34860,
+              "width_us": 10,
+              "midpoint_us": 34865.0,
+              "peak_ma": 65535,
+              "watched": false,
+              "unwatched_tail_sentinel": true
+            }
+          ]
+        }
+      },
+      "shot_mic_0x06": {
+        "wire": {
+          "type_hex": "0x86",
+          "seq": 31,
+          "payload_len": 19,
+          "payload_hex": "000300000013060108c80526007800d2000000",
+          "frame_len": 25,
+          "frame_hex": "a513861f000300000013060108c80526007800d2000000fa18",
+          "crc16_hex": "0x18fa"
+        },
+        "decoded": {
+          "shot_seq": 3,
+          "mic_flags": 19,
+          "backup_pat": 6,
+          "baseline": 2049,
+          "peak_dev": 1480,
+          "rms_x16": 38,
+          "onset_thresh": 120,
+          "onset_lead_us": 210
+        }
+      },
+      "shot_ext_0x0a": {
+        "wire": {
+          "type_hex": "0x8a",
+          "seq": 32,
+          "payload_len": 72,
+          "payload_hex": "000101c0175a67000000030000000300000030370200030306ffffff0c060002e809fa00000000008c000c37020012000000d2000000cd0000007a000000ff0f00100d0c01000400",
+          "frame_len": 78,
+          "frame_hex": "a5488a20000101c0175a67000000030000000300000030370200030306ffffff0c060002e809fa00000000008c000c37020012000000d2000000cd0000007a000000ff0f00100d0c010004006b99",
+          "crc16_hex": "0x996b"
+        },
+        "decoded": {
+          "boot_session_id": 1511505921,
+          "sup_session_id": 103,
+          "attempt_gen": 3,
+          "shot_seq": 3,
+          "t_ms": 145200,
+          "trigger_mode_requested": 3,
+          "trigger_source_actual": 3,
+          "mic_decision_reason": 6,
+          "sat_history": 255,
+          "sat_samples_truthful": 65535,
+          "profile_requested": 12,
+          "profile_executed": 6,
+          "fallback_reason": 0,
+          "first_delay_time_ref": 2,
+          "evidence_flags": 2536,
+          "arm_beam_cfg_duty_pm": 250,
+          "arm_beam_applied_duty_pm": 0,
+          "trig_beam_applied_duty_pm": 0,
+          "mic_rise_us": 140,
+          "mic_onset_t_ms": 145164,
+          "warmup_ms": 18,
+          "trigger_latency_us": 210,
+          "analysis_us": 205,
+          "recovery_ms": 122,
+          "watched_pulse_mask": 4095,
+          "unwatched_pulse_mask": 4096,
+          "n_pulses_programmed": 13,
+          "n_pulses_watched": 12,
+          "n_pulses_unwatched": 1,
+          "hand": 0,
+          "speed_quality_code": 4
+        }
+      },
+      "post_shot_sup_status_0x08": {
+        "wire": {
+          "type_hex": "0x88",
+          "seq": 33,
+          "payload_len": 58,
+          "payload_hex": "000101c0175a670000000300000004020301990700030000000100000000fa000000583702000000000000000000000000000300000000000000",
+          "frame_len": 64,
+          "frame_hex": "a53a8821000101c0175a670000000300000004020301990700030000000100000000fa0000005837020000000000000000000000000003000000000000007b6e",
+          "crc16_hex": "0x6e7b"
+        },
+        "decoded": {
+          "boot_session_id": 1511505921,
+          "sup_session_id": 103,
+          "attempt_gen": 3,
+          "sup_state": 4,
+          "sup_kind": 2,
+          "req_trigger_mode": 3,
+          "terminal_reason": 1,
+          "auth_flags": 153,
+          "hw_state_flags": 7,
+          "strobe_live_exit": 1,
+          "beam_cfg_duty_pm": 250,
+          "beam_applied_duty_pm": 0,
+          "uptime_ms": 145240,
+          "bound_shot_seq": 3,
+          "lease_rem_ms": 0,
+          "phase_rem_ms": 0,
+          "ttl_rem_ms": 0
+        }
+      }
+    },
+    {
+      "id": "04_refused_custom",
+      "title": "Refused CUSTOM (empty/reboot-cleared vector rejected at BEGIN + defense-in-depth REFUSED shot record, zero silent substitution)",
+      "begin_refused_ctl_0x09": {
+        "request_wire": {
+          "type_hex": "0x09",
+          "seq": 40,
+          "payload_len": 26,
+          "payload_hex": "01010203060001c0175a88130000204e0000983a0000c8af0000",
+          "frame_len": 32,
+          "frame_hex": "a51a092801010203060001c0175a88130000204e0000983a0000c8af00000ccb",
+          "crc16_hex": "0xcb0c"
+        },
+        "response_wire": {
+          "type_hex": "0x89",
+          "seq": 40,
+          "payload_len": 59,
+          "payload_hex": "85020101c0175a00000000030000000000ff00a00700030000000000000000fa000000f0490200ffffffffffffffffffffffff0000000000000000",
+          "frame_len": 65,
+          "frame_hex": "a53b892885020101c0175a00000000030000000000ff00a00700030000000000000000fa000000f0490200ffffffffffffffffffffffff000000000000000031d4",
+          "crc16_hex": "0xd431"
+        },
+        "response_decoded": {
+          "status": 133,
+          "action_outcome": 2,
+          "boot_session_id": 1511505921,
+          "sup_session_id": 0,
+          "attempt_gen": 3,
+          "sup_state": 0,
+          "sup_kind": 0,
+          "req_trigger_mode": 255,
+          "terminal_reason": 0,
+          "auth_flags": 160,
+          "hw_state_flags": 7,
+          "beam_cfg_duty_pm": 250,
+          "beam_applied_duty_pm": 0,
+          "uptime_ms": 150000
+        }
+      },
+      "defense_in_depth_refused_shot_ext_0x0a": {
+        "wire": {
+          "type_hex": "0x8a",
+          "seq": 41,
+          "payload_len": 72,
+          "payload_hex": "000101c0175a000000000000000004000000e44b020000010101000005000a000704fa00fa00fa00ffffffffffffc40900003c000000ffffffffffffffff00000000000000000100",
+          "frame_len": 78,
+          "frame_hex": "a5488a29000101c0175a000000000000000004000000e44b020000010101000005000a000704fa00fa00fa00ffffffffffffc40900003c000000ffffffffffffffff00000000000000000100f12e",
+          "crc16_hex": "0x2ef1"
+        },
+        "decoded": {
+          "boot_session_id": 1511505921,
+          "sup_session_id": 0,
+          "attempt_gen": 0,
+          "shot_seq": 4,
+          "t_ms": 150500,
+          "trigger_mode_requested": 0,
+          "trigger_source_actual": 1,
+          "mic_decision_reason": 1,
+          "sat_history": 1,
+          "sat_samples_truthful": 0,
+          "profile_requested": 5,
+          "profile_executed": 0,
+          "fallback_reason": 10,
+          "first_delay_time_ref": 0,
+          "evidence_flags": 1031,
+          "arm_beam_cfg_duty_pm": 250,
+          "arm_beam_applied_duty_pm": 250,
+          "trig_beam_applied_duty_pm": 250,
+          "mic_rise_us": 65535,
+          "mic_onset_t_ms": 4294967295,
+          "warmup_ms": 2500,
+          "trigger_latency_us": 60,
+          "analysis_us": 4294967295,
+          "recovery_ms": 4294967295,
+          "watched_pulse_mask": 0,
+          "unwatched_pulse_mask": 0,
+          "n_pulses_programmed": 0,
+          "n_pulses_watched": 0,
+          "n_pulses_unwatched": 0,
+          "hand": 0,
+          "speed_quality_code": 1
+        }
+      }
+    },
+    {
+      "id": "05_ambiguous_unknown_and_aged_out_sat_history",
+      "title": "Review 06: (a) unknown saturation history (lapped/lost ring) fails closed with sat=0xFFFF to driver fallback; (b) aged-out 1.2 m/s 4200-code putt preserves streaming sat=1159 and DQ_SATURATED",
+      "case_a_unknown_history": {
+        "shot_report_0x05": {
+          "wire": {
+            "type_hex": "0x85",
+            "seq": 50,
+            "payload_len": 111,
+            "payload_hex": "0005000000d07802002c010500000c0030f2000000000000000000000000000000000000ff00e90000000000000008000000000a002323bc0200000a002323c40900000a0023237c1500000a002323141e00000a002323cc2900000a002323884500000a002323285500000a002323",
+            "frame_len": 117,
+            "frame_hex": "a56f85320005000000d07802002c010500000c0030f2000000000000000000000000000000000000ff00e90000000000000008000000000a002323bc0200000a002323c40900000a0023237c1500000a002323141e00000a002323cc2900000a002323884500000a002323285500000a0023234698",
+            "crc16_hex": "0x9846"
+          },
+          "decoded": {
+            "seq": 5,
+            "t_ms": 162000,
+            "flags": 44,
+            "end": 1,
+            "ended_in": 5,
+            "hand": 0,
+            "pattern_mode": 0,
+            "quality": 12,
+            "cmp_transit_us": 62000,
+            "adc_transit_ns": 0,
+            "adc_peak": 0,
+            "adc_baseline": 0,
+            "adc_sat_samples": 0,
+            "adc_asym_q8": 0,
+            "speed_mm_s": 0,
+            "lut_bin": 255,
+            "lut_flags": 0,
+            "t_cam_ns": 233,
+            "first_delay_us": 0,
+            "n_pulses": 8,
+            "pulses": [
+              {
+                "index": 0,
+                "t_rise_us": 0,
+                "width_us": 10,
+                "midpoint_us": 5.0,
+                "peak_ma": 8995,
+                "watched": true,
+                "unwatched_tail_sentinel": false
+              },
+              {
+                "index": 1,
+                "t_rise_us": 700,
+                "width_us": 10,
+                "midpoint_us": 705.0,
+                "peak_ma": 8995,
+                "watched": true,
+                "unwatched_tail_sentinel": false
+              },
+              {
+                "index": 2,
+                "t_rise_us": 2500,
+                "width_us": 10,
+                "midpoint_us": 2505.0,
+                "peak_ma": 8995,
+                "watched": true,
+                "unwatched_tail_sentinel": false
+              },
+              {
+                "index": 3,
+                "t_rise_us": 5500,
+                "width_us": 10,
+                "midpoint_us": 5505.0,
+                "peak_ma": 8995,
+                "watched": true,
+                "unwatched_tail_sentinel": false
+              },
+              {
+                "index": 4,
+                "t_rise_us": 7700,
+                "width_us": 10,
+                "midpoint_us": 7705.0,
+                "peak_ma": 8995,
+                "watched": true,
+                "unwatched_tail_sentinel": false
+              },
+              {
+                "index": 5,
+                "t_rise_us": 10700,
+                "width_us": 10,
+                "midpoint_us": 10705.0,
+                "peak_ma": 8995,
+                "watched": true,
+                "unwatched_tail_sentinel": false
+              },
+              {
+                "index": 6,
+                "t_rise_us": 17800,
+                "width_us": 10,
+                "midpoint_us": 17805.0,
+                "peak_ma": 8995,
+                "watched": true,
+                "unwatched_tail_sentinel": false
+              },
+              {
+                "index": 7,
+                "t_rise_us": 21800,
+                "width_us": 10,
+                "midpoint_us": 21805.0,
+                "peak_ma": 8995,
+                "watched": true,
+                "unwatched_tail_sentinel": false
+              }
+            ]
+          }
+        },
+        "shot_ext_0x0a": {
+          "wire": {
+            "type_hex": "0x8a",
+            "seq": 51,
+            "payload_len": 72,
+            "payload_hex": "000101c0175a680000000400000005000000d078020000010100ffff00040601c709fa00fa00fa00ffffffffffff280a000058000000dc000000ffffffffff000000080800000000",
+            "frame_len": 78,
+            "frame_hex": "a5488a33000101c0175a680000000400000005000000d078020000010100ffff00040601c709fa00fa00fa00ffffffffffff280a000058000000dc000000ffffffffff00000008080000000032a1",
+            "crc16_hex": "0xa132"
+          },
+          "decoded": {
+            "boot_session_id": 1511505921,
+            "sup_session_id": 104,
+            "attempt_gen": 4,
+            "shot_seq": 5,
+            "t_ms": 162000,
+            "trigger_mode_requested": 0,
+            "trigger_source_actual": 1,
+            "mic_decision_reason": 1,
+            "sat_history": 0,
+            "sat_samples_truthful": 65535,
+            "profile_requested": 0,
+            "profile_executed": 4,
+            "fallback_reason": 6,
+            "first_delay_time_ref": 1,
+            "evidence_flags": 2503,
+            "arm_beam_cfg_duty_pm": 250,
+            "arm_beam_applied_duty_pm": 250,
+            "trig_beam_applied_duty_pm": 250,
+            "mic_rise_us": 65535,
+            "mic_onset_t_ms": 4294967295,
+            "warmup_ms": 2600,
+            "trigger_latency_us": 88,
+            "analysis_us": 220,
+            "recovery_ms": 4294967295,
+            "watched_pulse_mask": 255,
+            "unwatched_pulse_mask": 0,
+            "n_pulses_programmed": 8,
+            "n_pulses_watched": 8,
+            "n_pulses_unwatched": 0,
+            "hand": 0,
+            "speed_quality_code": 0
+          }
+        }
+      },
+      "case_b_observed_clipped_aged_out_1p2mps": {
+        "shot_report_0x05": {
+          "wire": {
+            "type_hex": "0x85",
+            "seq": 52,
+            "payload_len": 111,
+            "payload_hex": "000600000098ab02002c01050000050048230100000000000b0ef4018704000000000000ff00e90000000000000008000000000a002323bc0200000a002323c40900000a0023237c1500000a002323141e00000a002323cc2900000a002323884500000a002323285500000a002323",
+            "frame_len": 117,
+            "frame_hex": "a56f8534000600000098ab02002c01050000050048230100000000000b0ef4018704000000000000ff00e90000000000000008000000000a002323bc0200000a002323c40900000a0023237c1500000a002323141e00000a002323cc2900000a002323884500000a002323285500000a002323a46c",
+            "crc16_hex": "0x6ca4"
+          },
+          "decoded": {
+            "seq": 6,
+            "t_ms": 175000,
+            "flags": 44,
+            "end": 1,
+            "ended_in": 5,
+            "hand": 0,
+            "pattern_mode": 0,
+            "quality": 5,
+            "cmp_transit_us": 74568,
+            "adc_transit_ns": 0,
+            "adc_peak": 3595,
+            "adc_baseline": 500,
+            "adc_sat_samples": 1159,
+            "adc_asym_q8": 0,
+            "speed_mm_s": 0,
+            "lut_bin": 255,
+            "lut_flags": 0,
+            "t_cam_ns": 233,
+            "first_delay_us": 0,
+            "n_pulses": 8,
+            "pulses": [
+              {
+                "index": 0,
+                "t_rise_us": 0,
+                "width_us": 10,
+                "midpoint_us": 5.0,
+                "peak_ma": 8995,
+                "watched": true,
+                "unwatched_tail_sentinel": false
+              },
+              {
+                "index": 1,
+                "t_rise_us": 700,
+                "width_us": 10,
+                "midpoint_us": 705.0,
+                "peak_ma": 8995,
+                "watched": true,
+                "unwatched_tail_sentinel": false
+              },
+              {
+                "index": 2,
+                "t_rise_us": 2500,
+                "width_us": 10,
+                "midpoint_us": 2505.0,
+                "peak_ma": 8995,
+                "watched": true,
+                "unwatched_tail_sentinel": false
+              },
+              {
+                "index": 3,
+                "t_rise_us": 5500,
+                "width_us": 10,
+                "midpoint_us": 5505.0,
+                "peak_ma": 8995,
+                "watched": true,
+                "unwatched_tail_sentinel": false
+              },
+              {
+                "index": 4,
+                "t_rise_us": 7700,
+                "width_us": 10,
+                "midpoint_us": 7705.0,
+                "peak_ma": 8995,
+                "watched": true,
+                "unwatched_tail_sentinel": false
+              },
+              {
+                "index": 5,
+                "t_rise_us": 10700,
+                "width_us": 10,
+                "midpoint_us": 10705.0,
+                "peak_ma": 8995,
+                "watched": true,
+                "unwatched_tail_sentinel": false
+              },
+              {
+                "index": 6,
+                "t_rise_us": 17800,
+                "width_us": 10,
+                "midpoint_us": 17805.0,
+                "peak_ma": 8995,
+                "watched": true,
+                "unwatched_tail_sentinel": false
+              },
+              {
+                "index": 7,
+                "t_rise_us": 21800,
+                "width_us": 10,
+                "midpoint_us": 21805.0,
+                "peak_ma": 8995,
+                "watched": true,
+                "unwatched_tail_sentinel": false
+              }
+            ]
+          }
+        },
+        "shot_ext_0x0a": {
+          "wire": {
+            "type_hex": "0x8a",
+            "seq": 53,
+            "payload_len": 72,
+            "payload_hex": "000101c0175a69000000050000000600000098ab020000010102870400040501c70dfa00fa00fa00ffffffffffff320a000048000000d7000000ffffffffff000000080800000000",
+            "frame_len": 78,
+            "frame_hex": "a5488a35000101c0175a69000000050000000600000098ab020000010102870400040501c70dfa00fa00fa00ffffffffffff320a000048000000d7000000ffffffffff0000000808000000004454",
+            "crc16_hex": "0x5444"
+          },
+          "decoded": {
+            "boot_session_id": 1511505921,
+            "sup_session_id": 105,
+            "attempt_gen": 5,
+            "shot_seq": 6,
+            "t_ms": 175000,
+            "trigger_mode_requested": 0,
+            "trigger_source_actual": 1,
+            "mic_decision_reason": 1,
+            "sat_history": 2,
+            "sat_samples_truthful": 1159,
+            "profile_requested": 0,
+            "profile_executed": 4,
+            "fallback_reason": 5,
+            "first_delay_time_ref": 1,
+            "evidence_flags": 3527,
+            "arm_beam_cfg_duty_pm": 250,
+            "arm_beam_applied_duty_pm": 250,
+            "trig_beam_applied_duty_pm": 250,
+            "mic_rise_us": 65535,
+            "mic_onset_t_ms": 4294967295,
+            "warmup_ms": 2610,
+            "trigger_latency_us": 72,
+            "analysis_us": 215,
+            "recovery_ms": 4294967295,
+            "watched_pulse_mask": 255,
+            "unwatched_pulse_mask": 0,
+            "n_pulses_programmed": 8,
+            "n_pulses_watched": 8,
+            "n_pulses_unwatched": 0,
+            "hand": 0,
+            "speed_quality_code": 0
+          }
+        }
+      }
+    },
+    {
+      "id": "06_cancel_and_timeout",
+      "title": "Idempotent CANCEL (ACCEPTED then COMPLETED_IDEMPOTENT) and camera timeout (FAULT_CAM_TIMEOUT + safe-off)",
+      "case_a_cancel_first": {
+        "request_wire": {
+          "type_hex": "0x09",
+          "seq": 60,
+          "payload_len": 10,
+          "payload_hex": "050101c0175a6a000000",
+          "frame_len": 16,
+          "frame_hex": "a50a093c050101c0175a6a0000007615",
+          "crc16_hex": "0x1576"
+        },
+        "response_wire": {
+          "type_hex": "0x89",
+          "seq": 60,
+          "payload_len": 59,
+          "payload_hex": "00000101c0175a6a0000000600000004020305890700030000010100000000fa000000a8d202000000000000000000000000000000000000000000",
+          "frame_len": 65,
+          "frame_hex": "a53b893c00000101c0175a6a0000000600000004020305890700030000010100000000fa000000a8d20200000000000000000000000000000000000000000048bb",
+          "crc16_hex": "0xbb48"
+        },
+        "response_decoded": {
+          "status": 0,
+          "action_outcome": 0,
+          "boot_session_id": 1511505921,
+          "sup_session_id": 106,
+          "attempt_gen": 6,
+          "sup_state": 4,
+          "sup_kind": 2,
+          "req_trigger_mode": 3,
+          "terminal_reason": 5,
+          "auth_flags": 137,
+          "hw_state_flags": 7,
+          "shot_disarm_reason": 1,
+          "strobe_live_exit": 1,
+          "beam_cfg_duty_pm": 250,
+          "beam_applied_duty_pm": 0,
+          "uptime_ms": 185000
+        }
+      },
+      "case_a_cancel_idempotent_repeat": {
+        "request_wire": {
+          "type_hex": "0x09",
+          "seq": 61,
+          "payload_len": 10,
+          "payload_hex": "050101c0175a6a000000",
+          "frame_len": 16,
+          "frame_hex": "a50a093d050101c0175a6a0000003fcd",
+          "crc16_hex": "0xcd3f"
+        },
+        "response_wire": {
+          "type_hex": "0x89",
+          "seq": 61,
+          "payload_len": 59,
+          "payload_hex": "00010101c0175a6a0000000600000004020305890700030000010100000000fa000000bcd202000000000000000000000000000000000000000000",
+          "frame_len": 65,
+          "frame_hex": "a53b893d00010101c0175a6a0000000600000004020305890700030000010100000000fa000000bcd2020000000000000000000000000000000000000000000e0b",
+          "crc16_hex": "0x0b0e"
+        },
+        "response_decoded": {
+          "status": 0,
+          "action_outcome": 1,
+          "boot_session_id": 1511505921,
+          "sup_session_id": 106,
+          "attempt_gen": 6,
+          "sup_state": 4,
+          "sup_kind": 2,
+          "req_trigger_mode": 3,
+          "terminal_reason": 5,
+          "auth_flags": 137,
+          "hw_state_flags": 7,
+          "shot_disarm_reason": 1,
+          "strobe_live_exit": 1,
+          "beam_cfg_duty_pm": 250,
+          "beam_applied_duty_pm": 0,
+          "uptime_ms": 185020
+        }
+      },
+      "case_b_camera_timeout_terminal": {
+        "wire": {
+          "type_hex": "0x88",
+          "seq": 62,
+          "payload_len": 58,
+          "payload_hex": "000101c0175a6b000000070000000402000389070007090000030000000096000000b8f902000000000000000000000000000700000000000000",
+          "frame_len": 64,
+          "frame_hex": "a53a883e000101c0175a6b000000070000000402000389070007090000030000000096000000b8f902000000000000000000000000000700000000000000b4f6",
+          "crc16_hex": "0xf6b4"
+        },
+        "decoded": {
+          "boot_session_id": 1511505921,
+          "sup_session_id": 107,
+          "attempt_gen": 7,
+          "sup_state": 4,
+          "sup_kind": 2,
+          "req_trigger_mode": 0,
+          "terminal_reason": 3,
+          "auth_flags": 137,
+          "hw_state_flags": 7,
+          "power_state": 7,
+          "fault_code": 9,
+          "strobe_live_exit": 3,
+          "beam_cfg_duty_pm": 150,
+          "beam_applied_duty_pm": 0,
+          "uptime_ms": 195000,
+          "bound_shot_seq": 7,
+          "lease_rem_ms": 0,
+          "phase_rem_ms": 0,
+          "ttl_rem_ms": 0
+        }
+      }
+    },
+    {
+      "id": "07_link_loss_and_owner_silence",
+      "title": "Autonomous firmware teardown on (a) owner silence (live UART with ordinary polls, no SUP_HEARTBEAT) and (b) UART disconnect",
+      "case_a_owner_silence_terminal": {
+        "wire": {
+          "type_hex": "0x88",
+          "seq": 70,
+          "payload_len": 58,
+          "payload_hex": "000101c0175a6c0000000800000004020306890700030000090100000000fa000000553403000000000000000000000000000000000000000000",
+          "frame_len": 64,
+          "frame_hex": "a53a8846000101c0175a6c0000000800000004020306890700030000090100000000fa0000005534030000000000000000000000000000000000000000003035",
+          "crc16_hex": "0x3530"
+        },
+        "decoded": {
+          "boot_session_id": 1511505921,
+          "sup_session_id": 108,
+          "attempt_gen": 8,
+          "sup_state": 4,
+          "sup_kind": 2,
+          "req_trigger_mode": 3,
+          "terminal_reason": 6,
+          "auth_flags": 137,
+          "hw_state_flags": 7,
+          "shot_disarm_reason": 9,
+          "strobe_live_exit": 1,
+          "beam_cfg_duty_pm": 250,
+          "beam_applied_duty_pm": 0,
+          "uptime_ms": 210005,
+          "lease_rem_ms": 0,
+          "phase_rem_ms": 0,
+          "ttl_rem_ms": 0
+        }
+      },
+      "case_b_transport_disconnect_terminal": {
+        "wire": {
+          "type_hex": "0x88",
+          "seq": 71,
+          "payload_len": 58,
+          "payload_hex": "000101c0175a6d000000090000000402000789070003000009010000000096000000e86e03000000000000000000000000000000000000000000",
+          "frame_len": 64,
+          "frame_hex": "a53a8847000101c0175a6d000000090000000402000789070003000009010000000096000000e86e030000000000000000000000000000000000000000001da0",
+          "crc16_hex": "0xa01d"
+        },
+        "decoded": {
+          "boot_session_id": 1511505921,
+          "sup_session_id": 109,
+          "attempt_gen": 9,
+          "sup_state": 4,
+          "sup_kind": 2,
+          "req_trigger_mode": 0,
+          "terminal_reason": 7,
+          "auth_flags": 137,
+          "hw_state_flags": 7,
+          "shot_disarm_reason": 9,
+          "strobe_live_exit": 1,
+          "beam_cfg_duty_pm": 150,
+          "beam_applied_duty_pm": 0,
+          "uptime_ms": 225000,
+          "lease_rem_ms": 0,
+          "phase_rem_ms": 0,
+          "ttl_rem_ms": 0
+        }
+      }
+    },
+    {
+      "id": "08_duplicate_or_expired_approval",
+      "title": "Refused duplicate SUP_CONFIRM (consumed auth_nonce), expired confirm, and post-reboot stale boot_session_id",
+      "case_a_duplicate_confirm_refused": {
+        "request_wire": {
+          "type_hex": "0x09",
+          "seq": 80,
+          "payload_len": 20,
+          "payload_hex": "0301030101c0175a670000000310feca0000ff06",
+          "frame_len": 26,
+          "frame_hex": "a51409500301030101c0175a670000000310feca0000ff0614aa",
+          "crc16_hex": "0xaa14"
+        },
+        "response_wire": {
+          "type_hex": "0x89",
+          "seq": 80,
+          "payload_len": 59,
+          "payload_hex": "88020101c0175a670000000300000004020301990700030000000100000000fa000000943702000000000000000000000000000300000000000000",
+          "frame_len": 65,
+          "frame_hex": "a53b895088020101c0175a670000000300000004020301990700030000000100000000fa000000943702000000000000000000000000000300000000000000a596",
+          "crc16_hex": "0x96a5"
+        },
+        "response_decoded": {
+          "status": 136,
+          "action_outcome": 2,
+          "boot_session_id": 1511505921,
+          "sup_session_id": 103,
+          "attempt_gen": 3,
+          "sup_state": 4,
+          "sup_kind": 2,
+          "req_trigger_mode": 3,
+          "terminal_reason": 1,
+          "auth_flags": 153,
+          "hw_state_flags": 7,
+          "strobe_live_exit": 1,
+          "beam_cfg_duty_pm": 250,
+          "beam_applied_duty_pm": 0,
+          "uptime_ms": 145300,
+          "bound_shot_seq": 3
+        }
+      },
+      "case_b_expired_confirm_refused": {
+        "request_wire": {
+          "type_hex": "0x09",
+          "seq": 81,
+          "payload_len": 20,
+          "payload_hex": "0301000101c0175a6e0000001010feca960000ff",
+          "frame_len": 26,
+          "frame_hex": "a51409510301000101c0175a6e0000001010feca960000ff430e",
+          "crc16_hex": "0x0e43"
+        },
+        "response_wire": {
+          "type_hex": "0x89",
+          "seq": 81,
+          "payload_len": 59,
+          "payload_hex": "87020101c0175a6e0000000a00000004020008810700030000000100000000960000009ad003000000000000000000000000000000000000000000",
+          "frame_len": 65,
+          "frame_hex": "a53b895187020101c0175a6e0000000a00000004020008810700030000000100000000960000009ad003000000000000000000000000000000000000000000e45d",
+          "crc16_hex": "0x5de4"
+        },
+        "response_decoded": {
+          "status": 135,
+          "action_outcome": 2,
+          "boot_session_id": 1511505921,
+          "sup_session_id": 110,
+          "attempt_gen": 10,
+          "sup_state": 4,
+          "sup_kind": 2,
+          "req_trigger_mode": 0,
+          "terminal_reason": 8,
+          "auth_flags": 129,
+          "hw_state_flags": 7,
+          "strobe_live_exit": 1,
+          "beam_cfg_duty_pm": 150,
+          "beam_applied_duty_pm": 0,
+          "uptime_ms": 250010
+        }
+      },
+      "case_c_post_reboot_stale_boot_id_refused": {
+        "request_wire": {
+          "type_hex": "0x09",
+          "seq": 82,
+          "payload_len": 20,
+          "payload_hex": "0301030101c0175a6e0000001010feca0000ff06",
+          "frame_len": 26,
+          "frame_hex": "a51409520301030101c0175a6e0000001010feca0000ff06c5fc",
+          "crc16_hex": "0xfcc5"
+        },
+        "response_wire": {
+          "type_hex": "0x89",
+          "seq": 82,
+          "payload_len": 59,
+          "payload_hex": "84020102d1229f00000000000000000000ff008007000300000000000000001400000068100000ffffffffffffffffffffffff0000000000000000",
+          "frame_len": 65,
+          "frame_hex": "a53b895284020102d1229f00000000000000000000ff008007000300000000000000001400000068100000ffffffffffffffffffffffff0000000000000000bbcc",
+          "crc16_hex": "0xccbb"
+        },
+        "response_decoded": {
+          "status": 132,
+          "action_outcome": 2,
+          "boot_session_id": 2669859074,
+          "sup_session_id": 0,
+          "attempt_gen": 0,
+          "sup_state": 0,
+          "sup_kind": 0,
+          "req_trigger_mode": 255,
+          "terminal_reason": 0,
+          "auth_flags": 128,
+          "hw_state_flags": 7,
+          "beam_cfg_duty_pm": 20,
+          "beam_applied_duty_pm": 0,
+          "uptime_ms": 4200
+        }
+      }
+    },
+    {
+      "id": "09_incompatible_host_or_unsupported_mode",
+      "title": "Fail-closed discovery on pre-1.74 FW (LINK_E_UNKNOWN) and fail-closed refusal on unsupported trigger_mode or ext_version (never silently becomes backup)",
+      "case_a_legacy_fw_caps_unknown": {
+        "request_wire": {
+          "type_hex": "0x07",
+          "seq": 90,
+          "payload_len": 0,
+          "payload_hex": "",
+          "frame_len": 6,
+          "frame_hex": "a500075ab4ae",
+          "crc16_hex": "0xaeb4"
+        },
+        "response_wire": {
+          "type_hex": "0x87",
+          "seq": 90,
+          "payload_len": 1,
+          "payload_hex": "fe",
+          "frame_len": 7,
+          "frame_hex": "a501875afe1ba3",
+          "crc16_hex": "0xa31b"
+        },
+        "decoded": {
+          "status": 254,
+          "status_name": "LINK_E_UNKNOWN",
+          "required_host_action": "FAIL_CLOSED_DO_NOT_SUBSTITUTE_BACKUP"
+        }
+      },
+      "case_b_unsupported_trigger_mode": {
+        "request_wire": {
+          "type_hex": "0x09",
+          "seq": 91,
+          "payload_len": 26,
+          "payload_hex": "01010209ff0001c0175a88130000204e0000983a0000c8af0000",
+          "frame_len": 32,
+          "frame_hex": "a51a095b01010209ff0001c0175a88130000204e0000983a0000c8af0000326e",
+          "crc16_hex": "0x6e32"
+        },
+        "response_wire": {
+          "type_hex": "0x89",
+          "seq": 91,
+          "payload_len": 59,
+          "payload_hex": "82020101c0175a000000000a0000000000ff00800700030000000000000000fa000000a0f70300ffffffffffffffffffffffff0000000000000000",
+          "frame_len": 65,
+          "frame_hex": "a53b895b82020101c0175a000000000a0000000000ff00800700030000000000000000fa000000a0f70300ffffffffffffffffffffffff00000000000000002628",
+          "crc16_hex": "0x2826"
+        },
+        "response_decoded": {
+          "status": 130,
+          "action_outcome": 2,
+          "boot_session_id": 1511505921,
+          "sup_session_id": 0,
+          "attempt_gen": 10,
+          "sup_state": 0,
+          "sup_kind": 0,
+          "req_trigger_mode": 255,
+          "terminal_reason": 0,
+          "auth_flags": 128,
+          "hw_state_flags": 7,
+          "beam_cfg_duty_pm": 250,
+          "beam_applied_duty_pm": 0,
+          "uptime_ms": 260000
+        }
+      },
+      "case_c_unsupported_ext_version": {
+        "request_wire": {
+          "type_hex": "0x09",
+          "seq": 92,
+          "payload_len": 26,
+          "payload_hex": "01020203060001c0175a88130000204e0000983a0000c8af0000",
+          "frame_len": 32,
+          "frame_hex": "a51a095c01020203060001c0175a88130000204e0000983a0000c8af0000ae93",
+          "crc16_hex": "0x93ae"
+        },
+        "response_wire": {
+          "type_hex": "0x89",
+          "seq": 92,
+          "payload_len": 59,
+          "payload_hex": "81020101c0175a000000000a0000000000ff00800700030000000000000000fa000000d2f70300ffffffffffffffffffffffff0000000000000000",
+          "frame_len": 65,
+          "frame_hex": "a53b895c81020101c0175a000000000a0000000000ff00800700030000000000000000fa000000d2f70300ffffffffffffffffffffffff0000000000000000f578",
+          "crc16_hex": "0x78f5"
+        },
+        "response_decoded": {
+          "status": 129,
+          "action_outcome": 2,
+          "boot_session_id": 1511505921,
+          "sup_session_id": 0,
+          "attempt_gen": 10,
+          "sup_state": 0,
+          "sup_kind": 0,
+          "req_trigger_mode": 255,
+          "terminal_reason": 0,
+          "auth_flags": 128,
+          "hw_state_flags": 7,
+          "beam_cfg_duty_pm": 250,
+          "beam_applied_duty_pm": 0,
+          "uptime_ms": 260050
+        }
+      }
+    },
+    {
+      "id": "10_terminal_off_authoritative_postcondition",
+      "title": "Fresh read-only LINK_SUP_STATUS authoritative terminal OFF postcondition confirming every independent hardware/controller safe-off witness",
+      "request_wire": {
+        "type_hex": "0x08",
+        "seq": 100,
+        "payload_len": 0,
+        "payload_hex": "",
+        "frame_len": 6,
+        "frame_hex": "a50008641769",
+        "crc16_hex": "0x6917"
+      },
+      "sup_status_0x08": {
+        "wire": {
+          "type_hex": "0x88",
+          "seq": 100,
+          "payload_len": 58,
+          "payload_hex": "000101c0175a670000000300000004020301990700030000000100000000fa0000005c3802000000000000000000000000000300000000000000",
+          "frame_len": 64,
+          "frame_hex": "a53a8864000101c0175a670000000300000004020301990700030000000100000000fa0000005c3802000000000000000000000000000300000000000000f373",
+          "crc16_hex": "0x73f3"
+        },
+        "decoded": {
+          "boot_session_id": 1511505921,
+          "sup_session_id": 103,
+          "attempt_gen": 3,
+          "sup_state": 4,
+          "sup_kind": 2,
+          "req_trigger_mode": 3,
+          "terminal_reason": 1,
+          "auth_flags": 153,
+          "hw_state_flags": 7,
+          "power_state": 3,
+          "fault_code": 0,
+          "shot_state": 0,
+          "shot_disarm_reason": 0,
+          "strobe_live_exit": 1,
+          "strobe_gate_cmd": 0,
+          "strobe_gate_hw": 0,
+          "beam_cfg_duty_pm": 250,
+          "beam_applied_duty_pm": 0,
+          "uptime_ms": 145500,
+          "lease_rem_ms": 0,
+          "phase_rem_ms": 0,
+          "ttl_rem_ms": 0,
+          "bound_shot_seq": 3,
+          "auth_nonce": 0
+        }
+      },
+      "required_postcondition_assertions": {
+        "sup_state_non_authorizing": "sup_state in {0 (IDLE), 4 (TERMINAL)}",
+        "auth_active_zero": "(auth_flags & 0x04) == 0",
+        "safe_off_proven": "(auth_flags & 0x80) != 0",
+        "manual_live_off": "(hw_state_flags & 0x0008) == 0",
+        "gate_zero_cmd_and_hw": "strobe_gate_cmd == 0 and strobe_gate_hw == 0 and (hw_state_flags & 0x0010) == 0",
+        "pulse_pin_low": "(hw_state_flags & 0x0020) == 0",
+        "gpio27_safe_low": "(hw_state_flags & 0x0040) == 0",
+        "beam_off_and_zero_applied_duty": "(hw_state_flags & 0x0080) == 0 and beam_applied_duty_pm == 0",
+        "ready_deasserted": "(hw_state_flags & 0x0100) == 0",
+        "shot_idle_and_not_busy": "shot_state == 0 and (hw_state_flags & 0x0400) == 0",
+        "freshness_witness": "boot_session_id == expected and uptime_ms strictly monotonic"
+      }
+    }
+  ]
+}

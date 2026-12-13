@@ -172,6 +172,7 @@ function clearOtaSlot() {
 }
 
 function _clearBoardStatusIndicators(reasonText) {
+  renderLiveOnce(null);
   _refreshSeq.otaImages += 1;
   clearOtaSlot();
   const info = document.getElementById("v4-ota-info");
@@ -243,13 +244,16 @@ async function refreshBoardStatus() {
   rail.textContent = `+5V: ${mv}`;
 
   const gates = data.gates || {};
+  renderLiveOnce(data.power_state === "RUNNING" && data.fault_code === 0 && !gates.reconcile_required ? data.live_once : null);
   gDiag.textContent = gates.can_start_diagnostics ? "READY" : "BLOCKED";
   gDiag.className = "stat-value text-base " + (gates.can_start_diagnostics ? "text-success" : "text-warning");
   gLease.textContent = "Lease: " + (gates.busy_lease || "none");
 
   gArm.className = "stat-value text-base";
   gArm.textContent = `${gates.can_arm_dry ? "DRY OK" : "DRY GATED"} / ${gates.can_arm_live ? "LIVE OK" : "LIVE GATED"}`;
-  if (data.shot_armed) {
+  if (data.live_once) {
+    gCaps.textContent = `Supervised one-shot: ${data.live_once.phase} (check physical J7)`;
+  } else if (data.shot_armed) {
     gCaps.textContent = data.armed_live ? "ARMED (LIVE shot mode)" : "ARMED (DRY shot mode)";
   } else if (caps.live_strobe_attestation) {
     gCaps.textContent = "WP5/WP6 live tier (verify live gate to arm live)";
@@ -893,9 +897,12 @@ function _renderPowerPolicy(p) {
     wakeBanner.classList.toggle("hidden", !p.wake_needs_live_rearm);
   }
   if (!badge) return;
-  if (p.auto_shutdown_triggered) {
+  if (p.auto_shutdown_uncertain || p.auto_shutdown_last_error) {
+    badge.className = "badge badge-warning badge-sm";
+    badge.textContent = p.auto_shutdown_uncertain ? "Shutdown unconfirmed" : "Shutdown failed";
+  } else if (p.auto_shutdown_triggered) {
     badge.className = "badge badge-error badge-sm";
-    badge.textContent = "Shutting Down…";
+    badge.textContent = "Shutdown requested";
   } else if (p.pause_reason === "env_override") {
     badge.className = "badge badge-warning badge-sm";
     badge.textContent = "Env Stay-On";
@@ -1212,6 +1219,72 @@ function renderStrobeCalSvg(staircase, targetAmps, cal) {
       stroke: "#0f172a",
       "stroke-width": 1,
     });
+  }
+}
+
+let liveOnce = null;
+let liveOnceBusy = false;
+
+function renderLiveOnce(run) {
+  const status = document.getElementById("v4-once-status");
+  const cal = document.getElementById("v4-once-calibrate");
+  const arm = document.getElementById("v4-once-confirm");
+  liveOnce = run && run.remaining_ms > 0 && run.request_id ? run : null;
+  if (!status || !cal || !arm) return;
+  cal.disabled = liveOnceBusy || liveOnce?.phase !== "waiting";
+  arm.disabled = liveOnceBusy || liveOnce?.phase !== "confirm";
+  const labels = {
+    waiting: "Cameras reserved. Calibration not started.",
+    calibrating: "Calibrating. Stay clear.",
+    confirm: "Calibration held LIVE. No shot armed. Confirm separately or stop LM.",
+    approved: "Approved. Waiting for the LM and any ready-ball gate.",
+    consumed: "Arm consumed. No rearm. Check J7, not this screen.",
+  };
+  status.textContent = liveOnce
+    ? `${labels[liveOnce.phase] || "Unavailable"} P6 ${liveOnce.require_ready_ball ? "ON" : "OFF"} · beam setting ${liveOnce.beam_duty_pct}% · ${Math.ceil(liveOnce.remaining_ms / 1000)} s at last poll`
+    : "No current authorization. Select LIVE once and start the LM to prepare cameras.";
+}
+
+async function runLiveOnce(action) {
+  const run = liveOnce;
+  const cal = action === "calibrate";
+  if (liveOnceBusy || !run || run.phase !== (cal ? "waiting" : "confirm")) return;
+  const result = document.getElementById("v4-once-result");
+  const body = { request_id: run.request_id };
+  if (cal) {
+    const safety = document.getElementById("v4-cal-confirm");
+    if (!safety.checked) {
+      result.textContent = "Complete the calibration safety check first.";
+      return;
+    }
+    body.confirm_live_cal = true;
+    body.target_amps = Number(document.getElementById("v4-cal-amps").value);
+    safety.checked = false;
+  } else {
+    body.confirm_one_shot = true;
+  }
+  const prompt = cal
+    ? `Supervised IR calibration at ${body.target_amps} A will emit pulses and hold LIVE for separate shot approval. Area and eyes clear?`
+    : `Authorize ONE detected LIVE shot at ${run.beam_duty_pct}% beam duty? P6 is ${run.require_ready_ball ? "ON" : "OFF: no visible ball required"}. Area and eyes clear?`;
+  if (!window.confirm(prompt)) return;
+  liveOnceBusy = true;
+  renderLiveOnce(null);
+  result.textContent = cal ? "Calibrating; stay clear." : "Requesting approval; wait for hardware.";
+  try {
+    const { data } = await fetchJson(`/api/v2/board/live-once/${action}`, {
+      method: "POST", body: JSON.stringify(body),
+    });
+    if (!data?.ok) {
+      result.textContent = `STOP. ${data?.message || data?.error || "No acknowledgement."} Verify OFF before retrying.`;
+    } else if (cal && data.data?.awaiting_confirmation === true) {
+      renderStrobeCalSvg(data.data.staircase, body.target_amps, data.data.cal);
+      result.textContent = `Solved: ${data.data.cal.confirm_mean_amps} A. Calibration is NOT a shot authorization.`;
+    } else {
+      result.textContent = data.data?.approved === true ? "Approval received. Not a ready signal." : "STOP. Unknown response.";
+    }
+  } finally {
+    liveOnceBusy = false;
+    await refreshBoardStatus();
   }
 }
 

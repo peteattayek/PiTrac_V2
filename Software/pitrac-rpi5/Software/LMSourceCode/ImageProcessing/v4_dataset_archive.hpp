@@ -28,6 +28,7 @@
 #include "v4_rig_loader.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -38,8 +39,74 @@ struct DatasetArchiveMetadata {
     std::string captured_utc;      // Optional ISO-8601 UTC override; auto-filled if empty
     uint32_t shot_analogue_gain = 1;
     bool swap_cameras = false;
+    std::optional<Vec3d> flight_dir_horiz_world;
+    std::optional<int> beam_duty_pct;
+    std::optional<bool> enable_c4;
     std::string rig_file;          // Relative path from shot dir, e.g. "../rigs/rig_<hash16>.json"
     std::string rig_sha256;        // Full 64-hex-char SHA-256 of the immutable rig JSON payload
+    // Finding 09 + 14 remaining capture provenance
+    std::string input_source;      // e.g. "raw12", "grey8"
+    std::string yolo_model_sha256;
+    std::string spin_model_sha256;
+    std::string pipeline_config_json; // Optional serialized JSON object of active config gates
+    std::string session_id;
+};
+
+struct ReplayShotMetadata {
+    JoinedShotBundle bundle{};
+    std::optional<Vec3d> flight_dir_horiz_world;
+    std::optional<bool> enable_c4;
+    std::optional<int> beam_duty_pct;
+    std::optional<int> live_applied_beam_duty_pct;
+    uint32_t shot_analogue_gain = 1;
+    bool swap_cameras = false;
+    std::string tag;
+    std::string captured_utc;
+    std::string session_id;
+    std::string input_source;
+    std::string yolo_model_sha256;
+    std::string spin_model_sha256;
+    std::string rig_file;
+    std::string rig_sha256;
+
+    // Frame metadata from meta.json
+    bool cam0_present = false;
+    uint32_t cam0_width = 1600;
+    uint32_t cam0_height = 1400;
+    uint32_t cam0_digital_gain = 1;
+    std::optional<int> cam0_pedestal12;
+    std::string cam0_raw12_file;
+    std::string cam0_grey8_file;
+
+    bool cam1_present = false;
+    uint32_t cam1_width = 1600;
+    uint32_t cam1_height = 1400;
+    uint32_t cam1_digital_gain = 1;
+    std::optional<int> cam1_pedestal12;
+    std::string cam1_raw12_file;
+    std::string cam1_grey8_file;
+
+    // Archived live detections & pipeline result for parity comparison
+    std::vector<BallDetection2D> cam0_detections;
+    std::vector<BallDetection2D> cam1_detections;
+    bool has_pipeline_result = false;
+    V2ProcessedShot live_result{};
+
+    // Legacy bundles missing newer provenance keys report them explicitly instead of silently defaulting
+    std::vector<std::string> legacy_missing_fields;
+};
+
+struct ReplayOverrideOptions {
+    bool use_raw12 = false;
+    std::optional<Vec3d> flight_dir_override;
+    std::optional<bool> enable_c4_override;
+};
+
+struct ReplayResolvedInputs {
+    std::string input_source;      // "raw12" or "grey8"
+    Vec3d flight_dir_horiz_world = {1.0, 0.0, 0.0};
+    bool enable_c4 = false;
+    std::vector<std::string> override_notes;
 };
 
 struct RigSnapshotRef {
@@ -112,5 +179,40 @@ bool ArchiveJoinedShotBundle(
     const DatasetArchiveMetadata& extra,
     std::string& shot_dir_out,
     std::string& error_out);
+
+// Pure C++20 replay metadata & rig parsers (shared by pitrac_v4_replay and MSVC tests).
+bool ParseDatasetShotMetaJson(
+    const std::string& meta_json,
+    ReplayShotMetadata& out,
+    std::string& error_out);
+
+bool LoadRigCalibrationSnapshotJson(
+    const std::string& rig_json,
+    const std::string& expected_sha256,
+    StereoRigCalibration& rig_out,
+    std::string& actual_sha256_out,
+    std::string& error_out);
+
+bool ResolveReplayInputs(
+    const std::string& shot_dir,
+    const ReplayShotMetadata& meta,
+    const ReplayOverrideOptions& opts,
+    ReplayResolvedInputs& out,
+    std::string& error_out);
+
+// P2-F3 shared replay truthfulness & parity helpers (used by pitrac_v4_replay and tests).
+bool ValidateStandaloneReplayImageArgs(
+    const std::string& cam0_path,
+    const std::string& cam1_path,
+    bool use_raw12,
+    std::string& resolved_input_source_out,
+    std::string& error_out);
+
+std::string FormatReplayKinematicsLine(const V2ProcessedShot& shot);
+
+bool CompareReplayParity(
+    const V2ProcessedShot& replayed,
+    const V2ProcessedShot& live_exp,
+    std::string* diff_detail_out = nullptr);
 
 }  // namespace golf_sim::v4

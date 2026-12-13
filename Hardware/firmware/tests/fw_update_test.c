@@ -1755,6 +1755,30 @@ static shot_mic_tap_t s_mock_tap;
 void shot_mic_tap_status(shot_mic_tap_t *out) {
     if (out) *out = s_mock_tap;
 }
+static uint32_t s_mock_boot_session = 0x5A17C001u;
+static shot_sup_status_t s_mock_sup;
+uint32_t shot_boot_session(void) { return s_mock_boot_session; }
+void shot_sup_get_status(shot_sup_status_t *out) {
+    if (!out) return;
+    *out = s_mock_sup;
+    out->ext_version = SHOT_SUP_EXT_VERSION;
+    out->boot_session_id = s_mock_boot_session;
+}
+shot_sup_err_t shot_sup_begin(const shot_sup_begin_req_t *r, shot_sup_outcome_t *o, shot_sup_status_t *st) {
+    (void)r; if (o) *o = SHOT_SUP_OUT_ACCEPTED; shot_sup_get_status(st); return SHOT_SUP_OK;
+}
+shot_sup_err_t shot_sup_cal_done(uint8_t ev, uint32_t b, uint32_t s, shot_sup_outcome_t *o, shot_sup_status_t *st) {
+    (void)ev; (void)b; (void)s; if (o) *o = SHOT_SUP_OUT_ACCEPTED; shot_sup_get_status(st); return SHOT_SUP_OK;
+}
+shot_sup_err_t shot_sup_confirm(const shot_sup_confirm_req_t *r, shot_sup_outcome_t *o, shot_sup_status_t *st) {
+    (void)r; if (o) *o = SHOT_SUP_OUT_ACCEPTED; shot_sup_get_status(st); return SHOT_SUP_OK;
+}
+shot_sup_err_t shot_sup_heartbeat(uint8_t ev, uint32_t b, uint32_t s, shot_sup_outcome_t *o, shot_sup_status_t *st) {
+    (void)ev; (void)b; (void)s; if (o) *o = SHOT_SUP_OUT_ACCEPTED; shot_sup_get_status(st); return SHOT_SUP_OK;
+}
+shot_sup_err_t shot_sup_cancel(uint8_t ev, uint32_t b, uint32_t s, shot_sup_outcome_t *o, shot_sup_status_t *st) {
+    (void)ev; (void)b; (void)s; if (o) *o = SHOT_SUP_OUT_COMPLETED_IDEMPOTENT; shot_sup_get_status(st); return SHOT_SUP_OK;
+}
 
 static size_t req(uint8_t type, const uint8_t *p, size_t n, uint8_t *rsp) {
     return link_proto_handle(type, p, n, rsp, LINK_MAX_PAYLOAD);
@@ -1774,9 +1798,18 @@ static bool proto_shapes(void) {
     for (unsigned t = 0x80; t <= 0xFF; t++) CHECK(req((uint8_t)t, NULL, 0, r) == 0u);
     static const uint8_t no_payload[] = { LINK_PING, LINK_INFO, LINK_STATUS, LINK_HIST,
                                           LINK_SHOT_REPORT, LINK_SHOT_MIC,
+                                          LINK_CAPS, LINK_SUP_STATUS, LINK_SHOT_EXT,
                                           LINK_UPD_END, LINK_UPD_APPLY, LINK_UPD_ABORT, LINK_UPD_STATUS };
     for (size_t k = 0; k < sizeof(no_payload); k++)
         CHECK(req(no_payload[k], p, 1, r) == 1u && r[0] == LINK_E_LENGTH);
+    CHECK(req(LINK_SUP_CTL, p, 1, r) == LINK_SUP_CTL_RSP_BYTES && r[0] == LINK_E_LENGTH &&
+          r[1] == SHOT_SUP_OUT_REFUSED && r[2] == SHOT_SUP_EXT_VERSION);
+    p[0] = LINK_SUP_OP_BEGIN; p[1] = 1u;
+    CHECK(req(LINK_SUP_CTL, p, 10, r) == LINK_SUP_CTL_RSP_BYTES && r[0] == LINK_E_LENGTH &&
+          r[1] == SHOT_SUP_OUT_REFUSED && r[2] == SHOT_SUP_EXT_VERSION);
+    CHECK(req(LINK_CAPS, NULL, 0, r) == LINK_CAPS_BYTES && r[0] == 0u);
+    CHECK(req(LINK_SUP_STATUS, NULL, 0, r) == LINK_SUP_STATUS_BYTES && r[0] == 0u);
+    CHECK(req(LINK_SHOT_EXT, NULL, 0, r) == LINK_SHOT_EXT_BYTES && r[0] == 0u);
     CHECK(req(LINK_UPD_BEGIN, p, 35, r) == 1u && r[0] == LINK_E_LENGTH);
     CHECK(req(LINK_UPD_BEGIN, p, 37, r) == 1u && r[0] == LINK_E_LENGTH);
     CHECK(req(LINK_UPD_DATA, p, 4, r) == 1u && r[0] == LINK_E_LENGTH);

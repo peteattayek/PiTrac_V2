@@ -30,9 +30,17 @@ struct BallDetection2D {
     double radius_px = 0.0;
     float confidence = 0.0f;
     bool display_rotated_180 = false;
-    bool clipped = false;
+    bool clipped = false;     // border_clipped || saturated (preserved backward-compatible flag)
     double texture_score = 1.0;
     double blur_px = 0.0;
+    // Finding 20 (F10) per-detection subpixel refinement & saturation provenance
+    bool refined = false;
+    double center_uncertainty_px = 0.0;
+    double radial_rms_px = 0.0;
+    double inlier_fraction = 0.0;
+    double saturated_fraction = 0.0;
+    bool border_clipped = false;
+    bool saturated = false;
 };
 
 struct SpinPredictionOutput {
@@ -41,6 +49,10 @@ struct SpinPredictionOutput {
     float match_score = 0.0f;
     // Optional distinct-peak margin (best_score - second_best_score) for Pass-2 wide search.
     float peak_margin = 0.0f;
+    // Finding 18 (F7) C4 wide uniqueness provenance
+    int distinct_competitors_evaluated = 0;
+    bool used_extra_seed = false;
+    bool winner_from_extra_seed = false;
 };
 
 // Callback invoked by V2ShotPipeline to predict same-camera rotation R_mid between
@@ -71,10 +83,17 @@ struct V2ShotPipelineConfig {
     double max_reproj_px = 3.2;
     // Competing cardinality-K 1-to-1 stereo matchings within this cost margin are rejected as ambiguous.
     double stereo_ambiguity_margin_px = 0.75;
+    // Physical golf ball apparent-radius consistency check against ghost/outlier stereo pairings (Finding 17).
+    bool enable_physical_radius_gate = true;
+    double min_physical_radius_ratio = 0.40;
+    double max_physical_radius_ratio = 1.80;
     double nominal_flight_plane_y_m = 0.0;
     TriangulationMode triangulation_mode = TriangulationMode::kIdealPixel;
     PulseMatchConfig pulse_cfg{};
     SpinGateConfig spin_cfg{};
+    // Full 3D stereo spin agreement floor/relative tolerance (Finding 04 / F6).
+    double spin_stereo_min_diff_rpm = 450.0;
+    double spin_stereo_rel_diff_frac = 0.25;
     // Flight direction unit vector in horizontal world plane (+X = target for RH, -X for LH)
     Vec3d flight_dir_horiz_world = {1.0, 0.0, 0.0};
 };
@@ -92,15 +111,37 @@ struct V2ProcessedShot {
     TriggerKind trigger_kind = TriggerKind::kDetected;
     StrobeMode strobe_mode = StrobeMode::kDry;
     ReconstructionMode reconstruction_mode = ReconstructionMode::kMonoEstimate;
+    TrajectoryModel trajectory_model = TrajectoryModel::kAirborneBallistic;
     bool publish_eligible = false;
     V2MetricValidity validity{};
+
+    // Finding 14 session & capture timestamps
+    std::string session_id;
+    int64_t captured_unix_ms = 0;
+    std::string captured_utc;
+    bool stale_for_sim = false;
 
     std::optional<double> speed_mps;
     std::optional<double> vla_deg;
     std::optional<double> hla_deg;
     std::optional<int> back_spin_rpm;
     std::optional<int> side_spin_rpm;
-    std::optional<double> total_spin_rpm;
+    std::optional<int> rifle_spin_rpm;          // Finding 10 / F8
+    std::optional<double> total_spin_rpm;       // True 3D L2 norm sqrt(back^2 + side^2 + rifle^2)
+    std::optional<double> effective_2d_spin_rpm;// sqrt(back^2 + side^2)
+    std::optional<Vec3d> omega_world_rad_s;     // Finding 10 / F8 full 3D angular velocity vector
+    std::string spin_projection_basis;          // "MEASURED_HORIZONTAL_VELOCITY" vs "TARGET_HEADING_FALLBACK"
+    std::string spin_source;                    // Provenance (e.g. PASS1_STEREO_AGREED, PASS1_SINGLE_VIEW, WITHHELD_*)
+    std::optional<double> spin_stereo_diff_3d_rpm;
+    bool spin_used_peer_seed = false;
+    std::vector<std::string> spin_rejection_reasons;
+
+    // Finding 21 (F12) explicit launch velocity reference
+    std::string velocity_reference = "FIRST_OBSERVED_PULSE_MIDPOINT";
+    std::optional<uint8_t> first_observed_pulse_slot;
+    std::optional<double> first_observed_midpoint_us;
+    double observed_span_us = 0.0;
+    std::optional<Vec3d> p0_world_m;
 
     size_t matched_stereo_points = 0;
     PulseMatchStatus pulse_status = PulseMatchStatus::kInsufficientData;

@@ -157,8 +157,16 @@ RefinedBallCircle RefineBallCircleSubpixel(
 
     RefinedBallCircle result{};
     result.detection = initial;
-    // Fail-closed default: unknown blur until crossing widths are measured on valid inlier rays.
+    // Fail-closed defaults: unknown blur and coarse YOLO uncertainty until radial refinement succeeds.
     result.detection.blur_px = std::numeric_limits<double>::quiet_NaN();
+    result.detection.refined = false;
+    result.detection.center_uncertainty_px =
+        std::isfinite(initial.radius_px) ? std::max(1.0, 0.04 * initial.radius_px) : 1.0;
+    result.detection.radial_rms_px = 0.0;
+    result.detection.inlier_fraction = 0.0;
+    result.detection.saturated_fraction = 0.0;
+    result.detection.border_clipped = false;
+    result.detection.saturated = false;
 
     if (!frame.valid || frame.data.empty() || frame.width < 16 || frame.height < 16) {
         return result;
@@ -250,6 +258,7 @@ RefinedBallCircle RefineBallCircleSubpixel(
         ? static_cast<double>(inner_sat) / static_cast<double>(inner_total)
         : 0.0;
     result.saturated_fraction = sat_frac;
+    result.detection.saturated_fraction = sat_frac;
 
     const double fg = inner_vals.empty() ? 0.0 : Percentile(inner_vals, 0.80);
     const double bg = outer_vals.empty() ? 0.0 : Percentile(outer_vals, 0.25);
@@ -270,15 +279,18 @@ RefinedBallCircle RefineBallCircleSubpixel(
         result.detection.texture_score = std::clamp(sd / std::max(12.0, 0.25 * contrast), 0.0, 1.0);
     }
 
-    auto compute_clipped = [&](double cx, double cy, double r) {
+    const bool is_saturated = (sat_frac > cfg.max_saturated_fraction);
+    auto update_clip_flags = [&](BallDetection2D& det, double cx, double cy, double r) {
         const bool touch_border =
             (cx - r < cfg.border_margin_px) ||
             (cx + r > static_cast<double>(w) - cfg.border_margin_px) ||
             (cy - r < cfg.border_margin_px) ||
             (cy + r > static_cast<double>(h) - cfg.border_margin_px);
-        return touch_border || (sat_frac > cfg.max_saturated_fraction);
+        det.border_clipped = touch_border;
+        det.saturated = is_saturated;
+        det.clipped = touch_border || is_saturated;
     };
-    result.detection.clipped = compute_clipped(initial.cx_px, initial.cy_px, initial.radius_px);
+    update_clip_flags(result.detection, initial.cx_px, initial.cy_px, initial.radius_px);
 
     if (contrast < cfg.min_contrast_dn) {
         return result;
@@ -683,10 +695,15 @@ RefinedBallCircle RefineBallCircleSubpixel(
     result.refined = true;
     result.rms_radial_residual_px = rms_res;
     result.inlier_fraction = inl_frac;
+    result.detection.refined = true;
+    result.detection.radial_rms_px = rms_res;
+    result.detection.inlier_fraction = inl_frac;
+    result.detection.center_uncertainty_px =
+        rms_res / std::sqrt(static_cast<double>(std::max(1, inliers)));
     result.detection.cx_px = cx;
     result.detection.cy_px = cy;
     result.detection.radius_px = r;
-    result.detection.clipped = compute_clipped(cx, cy, r);
+    update_clip_flags(result.detection, cx, cy, r);
     // Report unknown blur (NaN) if crossings were missing on >= half of inlier rays.
     if (blur_valid >= std::max(1, (inliers + 1) / 2)) {
         result.detection.blur_px = blur_sum / static_cast<double>(blur_valid);

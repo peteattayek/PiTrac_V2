@@ -51,6 +51,7 @@ foreach(test IN ITEMS
     w1_7_busy_link_status_retry_and_abort
     w1_16_rx_dma_overrun_detection
     f3_armed_and_settling_usb_backpressure_zero_stall
+    v174_boot_session_and_disconnect_hook
 )
     add_test(NAME pilink.${test} COMMAND pi_link_test ${test})
 endforeach()
@@ -180,7 +181,7 @@ if(PITRAC_PIOASM)
         # (V116-F1, F3) adds the carrier's range, the pin traced through a
         # reconfiguration, and `capture`'s id (its type copied too, as @capture_id_t).
         set(stop_cli_names
-            "#DUMP_POLL_EVERY,#CAPTURE_WDOG_MAX_MS,#CLI_MAX_LINE,#CLI_MAX_ARGS,$s_line,$s_len,$s_overflow,$s_from_pi,@capture_id_t,parse_u32,parse_u32_in,bad_arg,bad_rate,coverage_residual,print_coverage,cmd_adc_ringtest,cmd_adc,cmd_adc5v,capture_wait_poll,dump_poll_due,dump_stopped,dump_end,capture_take_id,capture_header_end,cmd_capture_trig,cmd_capture,cmd_strobe_wave,cmd_panel,beam_sweep_steps,allowed_while_shot_busy,shot_active_or_busy,allowed_on_usb_while_acquiring,split_line,dispatch,handle_line,cli_prompt_redraw,cli_service")
+            "#DUMP_POLL_EVERY,#CAPTURE_WDOG_MAX_MS,#CLI_MAX_LINE,#CLI_MAX_ARGS,$s_line,$s_len,$s_overflow,$s_from_pi,@capture_id_t,parse_u32,parse_u32_in,bad_arg,bad_rate,coverage_residual,print_coverage,cmd_adc_ringtest,cmd_adc,cmd_adc5v,capture_wait_poll,dump_poll_due,dump_stopped,dump_end,capture_take_id,capture_header_end,cmd_capture_trig,cmd_capture,cmd_strobe_wave,cmd_panel,beam_sweep_steps,allowed_while_shot_busy,shot_active_or_busy,allowed_on_usb_while_acquiring,allowed_on_pi_while_supervised,split_line,dispatch,handle_line,cli_prompt_redraw,cli_service")
         set(stop_cal_names
             "wrap_ticks_centered,delay_ns_from_ticks,cal_model_delay_ns,cal_demod_model,cal_model_phase_ticks,cal_model_covers,cal_scan_carrier")
         # Image 1.18 (V117-N2): the boot's carrier restore, with its config record.
@@ -346,6 +347,7 @@ if(PITRAC_PIOASM)
             v173_inspector_uses_selected_train
             v173_custom_tail_admission
             v173_unrepresentable_numeric_tokens
+            v174_rev07_custom_cli_and_mic_only_t1a
         )
             add_test(NAME cliopt.${test} COMMAND cli_optical_test ${test})
         endforeach()
@@ -396,6 +398,7 @@ if(PITRAC_PIOASM)
             w1_15_capture_integrity_and_count0_wrap
             f2_usb_2851_and_alternating_boundary_veto
             option_b_ch5_cursor_read_integrity_and_overrun
+            v174_ch5_null_mic_only_read_and_snapshot
         )
             add_test(NAME adcsnap.${test} COMMAND adc_snap_test ${test})
         endforeach()
@@ -580,6 +583,11 @@ if(PITRAC_PIOASM)
             v173_slow_putter_1p2mps_custom_backup_geometry_and_tap_live_e2e
             v173_saturated_window_clip_keeps_driver_fallback
             v173_f1_slow_putt_1p0mps_blocked_ceiling_envelope
+            v174_rev06_e2e_aged_out_clipped_clean_and_unknown
+            v174_rev07_e2e_custom_validation_restore_and_provenance
+            v174_scope_b_supervised_oneshot_fault_injection
+            v174_owner_boundaries_and_pre_ready_queue
+            v174_scope_c_mic_only_beam_off_t1a_and_matrix
         )
             add_test(NAME shotlive.${test} COMMAND shot_live_test ${test})
         endforeach()
@@ -1017,6 +1025,8 @@ foreach(test IN ITEMS
     v168_mic_onset_scoring_and_bit15_safety
     v170_adc_check_drift_policy
     v172_b_streaming_mic_tracker_and_rejection
+    v174_rev06_streaming_sat_history_and_wrap
+    v174_mic_railed_warmup_and_clipped_hit
 )
     add_test(NAME dshot.${test} COMMAND detect_shot_test ${test})
 endforeach()

@@ -7,15 +7,20 @@
 #include "v4l2_mira220_backend.hpp"
 
 #include <array>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <locale>
+#include <map>
 #include <sstream>
 
 #ifndef _WIN32
@@ -198,6 +203,28 @@ void WriteJsonVec3(std::ostringstream& os, const Vec3d& v) {
     os << "]";
 }
 
+void WriteCaptureSettings(std::ostringstream& os, const JoinedShotBundle& bundle,
+                          const DatasetArchiveMetadata& extra) {
+    os << ",\"flight_dir_horiz_world\":";
+    if (extra.flight_dir_horiz_world) WriteJsonVec3(os, *extra.flight_dir_horiz_world); else os << "null";
+    os << ",\"beam_duty_pct\":";
+    if (extra.beam_duty_pct) os << *extra.beam_duty_pct; else os << "null";
+    os << ",\"live_applied_beam_duty_pct\":";
+    if (bundle.live_applied_beam_duty_pct) os << *bundle.live_applied_beam_duty_pct; else os << "null";
+    os << ",\"enable_c4\":";
+    if (extra.enable_c4.has_value()) os << (*extra.enable_c4 ? "true" : "false"); else os << "null";
+    os << ",\"input_source\":";
+    if (!extra.input_source.empty()) os << "\"" << JsonEscape(extra.input_source) << "\""; else os << "null";
+    os << ",\"yolo_model_sha256\":";
+    if (!extra.yolo_model_sha256.empty()) os << "\"" << JsonEscape(extra.yolo_model_sha256) << "\""; else os << "null";
+    os << ",\"spin_model_sha256\":";
+    if (!extra.spin_model_sha256.empty()) os << "\"" << JsonEscape(extra.spin_model_sha256) << "\""; else os << "null";
+    os << ",\"session_id\":";
+    if (!extra.session_id.empty()) os << "\"" << JsonEscape(extra.session_id) << "\""; else os << "null";
+    os << ",\"pipeline_config\":";
+    if (!extra.pipeline_config_json.empty()) os << extra.pipeline_config_json; else os << "null";
+}
+
 void WriteJsonWitness(std::ostringstream& os, const PhysicalCameraWitness& w) {
     os << "{"
        << "\"role\":\"" << (w.role == CameraRole::kCam0 ? "cam0" : "cam1") << "\""
@@ -271,8 +298,19 @@ const char* PulseStatusStr(PulseMatchStatus s) {
         case PulseMatchStatus::kAmbiguousTiming:     return "AMBIGUOUS_TIMING";
         case PulseMatchStatus::kResidualTooHigh:     return "RESIDUAL_TOO_HIGH";
         case PulseMatchStatus::kInsufficientData:    return "INSUFFICIENT_DATA";
+        case PulseMatchStatus::kNonBallisticBounce:  return "NON_BALLISTIC_BOUNCE";
     }
     return "INSUFFICIENT_DATA";
+}
+
+const char* TrajectoryModelStr(TrajectoryModel m) {
+    switch (m) {
+        case TrajectoryModel::kAirborneBallistic:     return "AIRBORNE_BALLISTIC";
+        case TrajectoryModel::kMatRolling:            return "MAT_ROLLING";
+        case TrajectoryModel::kBounceOrImpulse:       return "BOUNCE_OR_IMPULSE";
+        case TrajectoryModel::kAmbiguousRollVsFlight: return "AMBIGUOUS_ROLL_VS_FLIGHT";
+    }
+    return "AIRBORNE_BALLISTIC";
 }
 
 void GetUtcTimestamps(std::string& iso_utc_out, std::string& compact_utc_out) {
@@ -457,7 +495,18 @@ void WriteDetectionsJson(std::ostringstream& os, const std::vector<BallDetection
         WriteJsonDouble(os, static_cast<double>(d.confidence), 4);
         os << ",\"display_rotated_180\":" << (d.display_rotated_180 ? "true" : "false")
            << ",\"clipped\":" << (d.clipped ? "true" : "false")
-           << ",\"texture_score\":";
+           << ",\"border_clipped\":" << (d.border_clipped ? "true" : "false")
+           << ",\"saturated\":" << (d.saturated ? "true" : "false")
+           << ",\"refined\":" << (d.refined ? "true" : "false")
+           << ",\"center_uncertainty_px\":";
+        WriteJsonDouble(os, d.center_uncertainty_px, 4);
+        os << ",\"radial_rms_px\":";
+        WriteJsonDouble(os, d.radial_rms_px, 4);
+        os << ",\"inlier_fraction\":";
+        WriteJsonDouble(os, d.inlier_fraction, 4);
+        os << ",\"saturated_fraction\":";
+        WriteJsonDouble(os, d.saturated_fraction, 4);
+        os << ",\"texture_score\":";
         WriteJsonDouble(os, d.texture_score, 4);
         os << ",\"blur_px\":";
         WriteJsonDouble(os, d.blur_px, 4);
@@ -719,6 +768,7 @@ bool AppendJoinAttemptLedger(
     } else {
         os << "null";
     }
+    WriteCaptureSettings(os, bundle, extra);
     const std::string& reason = (shot_or_null != nullptr && !shot_or_null->reason.empty())
                                     ? shot_or_null->reason
                                     : bundle.reason;
@@ -775,10 +825,12 @@ std::string SerializeDatasetShotMetaJson(
     } else {
         os << "null";
     }
+    WriteCaptureSettings(os, bundle, extra);
     os << ",\"shot_analogue_gain\":" << extra.shot_analogue_gain
        << ",\"swap_cameras\":" << (extra.swap_cameras ? "true" : "false")
        << ",\"join\":{"
        << "\"generation\":" << bundle.generation
+       << ",\"outcome\":\"" << JoinOutcomeStr(bundle.outcome) << "\""
        << ",\"trigger_kind\":\"" << TriggerKindStr(bundle.trigger_kind) << "\""
        << ",\"strobe_mode\":\"" << StrobeModeStr(bundle.strobe_mode) << "\""
        << ",\"publish_eligible\":" << (bundle.publish_eligible ? "true" : "false")
@@ -825,6 +877,12 @@ std::string SerializeDatasetShotMetaJson(
         if (r.adc_baseline.has_value()) os << *r.adc_baseline; else os << "null";
         os << ",\"adc_sat_samples\":";
         if (r.adc_sat_samples.has_value()) os << static_cast<unsigned int>(*r.adc_sat_samples); else os << "null";
+        os << ",\"hand\":";
+        if (r.hand) os << "\"" << JsonEscape(*r.hand) << "\""; else os << "null";
+        os << ",\"pattern_mode\":";
+        if (r.pattern_mode) os << "\"" << JsonEscape(*r.pattern_mode) << "\""; else os << "null";
+        os << ",\"first_delay_us\":";
+        if (r.first_delay_us) os << *r.first_delay_us; else os << "null";
         os << ",\"detect_quality\":";
         if (r.detect_quality.has_value()) os << *r.detect_quality; else os << "null";
         os << ",\"lut_bin\":";
@@ -888,10 +946,24 @@ std::string SerializeDatasetShotMetaJson(
     os << ",\"pipeline_result\":{"
        << "\"admissible\":" << (shot.admissible ? "true" : "false")
        << ",\"publish_eligible\":" << (shot.publish_eligible ? "true" : "false")
+       << ",\"stale_for_sim\":" << (shot.stale_for_sim ? "true" : "false")
        << ",\"reconstruction_mode\":\"" << ReconModeStr(shot.reconstruction_mode) << "\""
+       << ",\"trajectory_model\":\"" << TrajectoryModelStr(shot.trajectory_model) << "\""
        << ",\"pulse_status\":\"" << PulseStatusStr(shot.pulse_status) << "\""
        << ",\"absolute_slot_resolved\":" << (shot.absolute_slot_resolved ? "true" : "false")
-       << ",\"matched_stereo_points\":" << shot.matched_stereo_points
+       << ",\"velocity_reference\":\"" << JsonEscape(shot.velocity_reference) << "\""
+       << ",\"observed_span_us\":";
+    WriteJsonDouble(os, shot.observed_span_us, 3);
+    os << ",\"first_observed_pulse_slot\":";
+    if (shot.first_observed_pulse_slot.has_value()) os << static_cast<unsigned int>(*shot.first_observed_pulse_slot);
+    else os << "null";
+    os << ",\"first_observed_midpoint_us\":";
+    if (shot.first_observed_midpoint_us.has_value()) WriteJsonDouble(os, *shot.first_observed_midpoint_us, 3);
+    else os << "null";
+    os << ",\"p0_world_m\":";
+    if (shot.p0_world_m.has_value()) WriteJsonVec3(os, *shot.p0_world_m);
+    else os << "null";
+    os << ",\"matched_stereo_points\":" << shot.matched_stereo_points
        << ",\"speed_mps\":";
     if (shot.validity.speed && shot.speed_mps.has_value()) WriteJsonDouble(os, *shot.speed_mps, 4); else os << "null";
     os << ",\"vla_deg\":";
@@ -902,9 +974,17 @@ std::string SerializeDatasetShotMetaJson(
     if (shot.validity.spin && shot.back_spin_rpm.has_value()) os << *shot.back_spin_rpm; else os << "null";
     os << ",\"side_spin_rpm\":";
     if (shot.validity.spin && shot.side_spin_rpm.has_value()) os << *shot.side_spin_rpm; else os << "null";
+    os << ",\"rifle_spin_rpm\":";
+    if (shot.validity.spin && shot.rifle_spin_rpm.has_value()) os << *shot.rifle_spin_rpm; else os << "null";
     os << ",\"total_spin_rpm\":";
     if (shot.validity.spin && shot.total_spin_rpm.has_value()) WriteJsonDouble(os, *shot.total_spin_rpm, 2); else os << "null";
-    os << ",\"metric_validity\":{"
+    os << ",\"effective_2d_spin_rpm\":";
+    if (shot.validity.spin && shot.effective_2d_spin_rpm.has_value()) WriteJsonDouble(os, *shot.effective_2d_spin_rpm, 2); else os << "null";
+    os << ",\"omega_world_rad_s\":";
+    if (shot.validity.spin && shot.omega_world_rad_s.has_value()) WriteJsonVec3(os, *shot.omega_world_rad_s); else os << "null";
+    os << ",\"spin_projection_basis\":\"" << JsonEscape(shot.spin_projection_basis) << "\""
+       << ",\"spin_source\":\"" << JsonEscape(shot.spin_source) << "\""
+       << ",\"metric_validity\":{"
        << "\"speed\":" << (shot.validity.speed ? "true" : "false")
        << ",\"vla\":" << (shot.validity.vla ? "true" : "false")
        << ",\"hla\":" << (shot.validity.hla ? "true" : "false")
@@ -1041,6 +1121,907 @@ bool ArchiveJoinedShotBundle(
 
     shot_dir_out = shot_dir.string();
     return true;
+}
+
+namespace {
+
+struct JsonValue {
+    enum class Kind { kNull, kBool, kNumber, kString, kArray, kObject };
+    Kind kind = Kind::kNull;
+    bool bool_val = false;
+    double num_val = 0.0;
+    std::string str_val;
+    std::vector<JsonValue> arr_val;
+    std::map<std::string, JsonValue> obj_val;
+
+    const JsonValue* Find(const std::string& key) const {
+        if (kind != Kind::kObject) return nullptr;
+        auto it = obj_val.find(key);
+        return (it == obj_val.end()) ? nullptr : &it->second;
+    }
+};
+
+class StrictJsonParser {
+public:
+    explicit StrictJsonParser(const std::string& src) : s_(src) {}
+
+    bool Parse(JsonValue& out, std::string& err_out) {
+        SkipWs();
+        if (!ParseValue(out, err_out, 0)) return false;
+        SkipWs();
+        if (pos_ != s_.size()) {
+            err_out = "Trailing characters in JSON at byte " + std::to_string(pos_);
+            return false;
+        }
+        return true;
+    }
+
+private:
+    const std::string& s_;
+    size_t pos_ = 0;
+
+    void SkipWs() {
+        while (pos_ < s_.size() &&
+               (s_[pos_] == ' ' || s_[pos_] == '\t' || s_[pos_] == '\r' || s_[pos_] == '\n')) {
+            ++pos_;
+        }
+    }
+
+    bool ParseValue(JsonValue& out, std::string& err, int depth) {
+        if (depth > 32) {
+            err = "JSON nesting depth exceeded";
+            return false;
+        }
+        SkipWs();
+        if (pos_ >= s_.size()) {
+            err = "Unexpected end of JSON input";
+            return false;
+        }
+        const char ch = s_[pos_];
+        if (ch == 'n') return ParseLiteral("null", JsonValue::Kind::kNull, false, out, err);
+        if (ch == 't') return ParseLiteral("true", JsonValue::Kind::kBool, true, out, err);
+        if (ch == 'f') return ParseLiteral("false", JsonValue::Kind::kBool, false, out, err);
+        if (ch == '"') {
+            out = JsonValue{};
+            out.kind = JsonValue::Kind::kString;
+            return ParseString(out.str_val, err);
+        }
+        if (ch == '{') return ParseObject(out, err, depth);
+        if (ch == '[') return ParseArray(out, err, depth);
+        if (ch == '-' || (ch >= '0' && ch <= '9')) return ParseNumber(out, err);
+        err = std::string("Unexpected JSON token at byte ") + std::to_string(pos_);
+        return false;
+    }
+
+    bool ParseLiteral(const char* lit, JsonValue::Kind kind, bool bval, JsonValue& out, std::string& err) {
+        const size_t len = std::strlen(lit);
+        if (pos_ + len > s_.size() || s_.compare(pos_, len, lit) != 0) {
+            err = std::string("Invalid JSON literal expected ") + lit;
+            return false;
+        }
+        pos_ += len;
+        out = JsonValue{};
+        out.kind = kind;
+        out.bool_val = bval;
+        return true;
+    }
+
+    bool ParseString(std::string& str_out, std::string& err) {
+        if (pos_ >= s_.size() || s_[pos_] != '"') {
+            err = "Expected '\"' starting JSON string";
+            return false;
+        }
+        ++pos_;
+        str_out.clear();
+        while (pos_ < s_.size()) {
+            const unsigned char c = static_cast<unsigned char>(s_[pos_++]);
+            if (c == '"') return true;
+            if (c < 0x20u) {
+                err = "Unescaped control char inside JSON string";
+                return false;
+            }
+            if (c != '\\') {
+                str_out.push_back(static_cast<char>(c));
+                continue;
+            }
+            if (pos_ >= s_.size()) {
+                err = "Unterminated escape in JSON string";
+                return false;
+            }
+            const char esc = s_[pos_++];
+            switch (esc) {
+                case '"': str_out.push_back('"'); break;
+                case '\\': str_out.push_back('\\'); break;
+                case '/': str_out.push_back('/'); break;
+                case 'b': str_out.push_back('\b'); break;
+                case 'f': str_out.push_back('\f'); break;
+                case 'n': str_out.push_back('\n'); break;
+                case 'r': str_out.push_back('\r'); break;
+                case 't': str_out.push_back('\t'); break;
+                case 'u': {
+                    if (pos_ + 4u > s_.size()) {
+                        err = "Incomplete \\uXXXX escape in JSON string";
+                        return false;
+                    }
+                    uint32_t cp = 0;
+                    for (int k = 0; k < 4; ++k) {
+                        const char hc = s_[pos_++];
+                        cp <<= 4;
+                        if (hc >= '0' && hc <= '9') cp |= static_cast<uint32_t>(hc - '0');
+                        else if (hc >= 'a' && hc <= 'f') cp |= static_cast<uint32_t>(hc - 'a' + 10);
+                        else if (hc >= 'A' && hc <= 'F') cp |= static_cast<uint32_t>(hc - 'A' + 10);
+                        else {
+                            err = "Invalid hex digit in \\uXXXX escape";
+                            return false;
+                        }
+                    }
+                    if (cp <= 0x7Fu) {
+                        str_out.push_back(static_cast<char>(cp));
+                    } else if (cp <= 0x7FFu) {
+                        str_out.push_back(static_cast<char>(0xC0u | (cp >> 6)));
+                        str_out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                    } else {
+                        str_out.push_back(static_cast<char>(0xE0u | (cp >> 12)));
+                        str_out.push_back(static_cast<char>(0x80u | ((cp >> 6) & 0x3Fu)));
+                        str_out.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+                    }
+                    break;
+                }
+                default:
+                    err = "Invalid escape sequence in JSON string";
+                    return false;
+            }
+        }
+        err = "Unterminated JSON string";
+        return false;
+    }
+
+    bool ParseNumber(JsonValue& out, std::string& err) {
+        const size_t start = pos_;
+        if (s_[pos_] == '-') ++pos_;
+        if (pos_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
+            err = "Invalid JSON number";
+            return false;
+        }
+        if (s_[pos_] == '0') {
+            ++pos_;
+        } else {
+            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        }
+        if (pos_ < s_.size() && s_[pos_] == '.') {
+            ++pos_;
+            if (pos_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
+                err = "Invalid JSON fractional number";
+                return false;
+            }
+            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        }
+        if (pos_ < s_.size() && (s_[pos_] == 'e' || s_[pos_] == 'E')) {
+            ++pos_;
+            if (pos_ < s_.size() && (s_[pos_] == '+' || s_[pos_] == '-')) ++pos_;
+            if (pos_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
+                err = "Invalid JSON exponent";
+                return false;
+            }
+            while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
+        }
+        const std::string token = s_.substr(start, pos_ - start);
+        char* endp = nullptr;
+        errno = 0;
+        const double v = std::strtod(token.c_str(), &endp);
+        if (errno == ERANGE || endp != token.c_str() + token.size() || !std::isfinite(v)) {
+            err = "JSON number out of finite double range";
+            return false;
+        }
+        out = JsonValue{};
+        out.kind = JsonValue::Kind::kNumber;
+        out.num_val = v;
+        return true;
+    }
+
+    bool ParseArray(JsonValue& out, std::string& err, int depth) {
+        ++pos_;  // '['
+        out = JsonValue{};
+        out.kind = JsonValue::Kind::kArray;
+        SkipWs();
+        if (pos_ < s_.size() && s_[pos_] == ']') {
+            ++pos_;
+            return true;
+        }
+        while (true) {
+            JsonValue elem{};
+            if (!ParseValue(elem, err, depth + 1)) return false;
+            out.arr_val.push_back(std::move(elem));
+            SkipWs();
+            if (pos_ >= s_.size()) {
+                err = "Unterminated JSON array";
+                return false;
+            }
+            if (s_[pos_] == ']') {
+                ++pos_;
+                return true;
+            }
+            if (s_[pos_] != ',') {
+                err = "Expected ',' or ']' in JSON array";
+                return false;
+            }
+            ++pos_;
+        }
+    }
+
+    bool ParseObject(JsonValue& out, std::string& err, int depth) {
+        ++pos_;  // '{'
+        out = JsonValue{};
+        out.kind = JsonValue::Kind::kObject;
+        SkipWs();
+        if (pos_ < s_.size() && s_[pos_] == '}') {
+            ++pos_;
+            return true;
+        }
+        while (true) {
+            SkipWs();
+            std::string key;
+            if (!ParseString(key, err)) return false;
+            SkipWs();
+            if (pos_ >= s_.size() || s_[pos_] != ':') {
+                err = "Expected ':' after JSON object key";
+                return false;
+            }
+            ++pos_;
+            JsonValue val{};
+            if (!ParseValue(val, err, depth + 1)) return false;
+            out.obj_val[key] = std::move(val);
+            SkipWs();
+            if (pos_ >= s_.size()) {
+                err = "Unterminated JSON object";
+                return false;
+            }
+            if (s_[pos_] == '}') {
+                ++pos_;
+                return true;
+            }
+            if (s_[pos_] != ',') {
+                err = "Expected ',' or '}' in JSON object";
+                return false;
+            }
+            ++pos_;
+        }
+    }
+};
+
+std::optional<double> JsonOptDouble(const JsonValue& obj, const std::string& key) {
+    const JsonValue* v = obj.Find(key);
+    if (!v || v->kind != JsonValue::Kind::kNumber || !std::isfinite(v->num_val)) return std::nullopt;
+    return v->num_val;
+}
+
+std::optional<int64_t> JsonOptInt64(const JsonValue& obj, const std::string& key) {
+    const JsonValue* v = obj.Find(key);
+    if (!v || v->kind != JsonValue::Kind::kNumber || !std::isfinite(v->num_val)) return std::nullopt;
+    const double d = v->num_val;
+    if (d < -9e18 || d > 9e18 || std::floor(d) != d) return std::nullopt;
+    return static_cast<int64_t>(d);
+}
+
+std::optional<bool> JsonOptBool(const JsonValue& obj, const std::string& key) {
+    const JsonValue* v = obj.Find(key);
+    if (!v || v->kind != JsonValue::Kind::kBool) return std::nullopt;
+    return v->bool_val;
+}
+
+std::optional<std::string> JsonOptString(const JsonValue& obj, const std::string& key) {
+    const JsonValue* v = obj.Find(key);
+    if (!v || v->kind != JsonValue::Kind::kString) return std::nullopt;
+    return v->str_val;
+}
+
+bool JsonParseVec3(const JsonValue& arr, Vec3d& out) {
+    if (arr.kind != JsonValue::Kind::kArray || arr.arr_val.size() != 3u) return false;
+    for (size_t i = 0; i < 3u; ++i) {
+        if (arr.arr_val[i].kind != JsonValue::Kind::kNumber || !std::isfinite(arr.arr_val[i].num_val)) return false;
+        out[i] = arr.arr_val[i].num_val;
+    }
+    return true;
+}
+
+bool JsonParseMat3(const JsonValue& arr, Mat3d& out) {
+    if (arr.kind != JsonValue::Kind::kArray || arr.arr_val.size() != 3u) return false;
+    for (size_t r = 0; r < 3u; ++r) {
+        if (!JsonParseVec3(arr.arr_val[r], out[r])) return false;
+    }
+    return true;
+}
+
+bool JsonParseIntrinsics(const JsonValue& node, CameraIntrinsics& cam) {
+    if (node.kind != JsonValue::Kind::kObject) return false;
+    cam = CameraIntrinsics{};
+    cam.validated = JsonOptBool(node, "validated").value_or(false);
+    if (const JsonValue* sz = node.Find("image_size")) {
+        if (sz->kind != JsonValue::Kind::kArray || sz->arr_val.size() != 2u) return false;
+        if (sz->arr_val[0].kind != JsonValue::Kind::kNumber || sz->arr_val[1].kind != JsonValue::Kind::kNumber) return false;
+        cam.width = static_cast<int>(sz->arr_val[0].num_val);
+        cam.height = static_cast<int>(sz->arr_val[1].num_val);
+    }
+    const JsonValue* k_node = node.Find("camera_matrix");
+    Mat3d K{};
+    if (!k_node || !JsonParseMat3(*k_node, K)) return false;
+    cam.fx = K[0][0];
+    cam.fy = K[1][1];
+    cam.cx = K[0][2];
+    cam.cy = K[1][2];
+    if (const JsonValue* d_node = node.Find("dist_coeffs")) {
+        if (d_node->kind != JsonValue::Kind::kArray) return false;
+        for (size_t i = 0; i < cam.dist.size() && i < d_node->arr_val.size(); ++i) {
+            if (d_node->arr_val[i].kind == JsonValue::Kind::kNumber && std::isfinite(d_node->arr_val[i].num_val)) {
+                cam.dist[i] = d_node->arr_val[i].num_val;
+            }
+        }
+    }
+    return std::isfinite(cam.fx) && std::isfinite(cam.fy) && cam.fx > 0.0 && cam.fy > 0.0;
+}
+
+JoinOutcome ParseJoinOutcomeStr(const std::string& s, bool& known) {
+    known = true;
+    if (s == "JOINED_CLEAN") return JoinOutcome::kJoinedClean;
+    if (s == "TIMEOUT_MISSING_INPUTS") return JoinOutcome::kTimeoutMissingInputs;
+    if (s == "CAMERA_TIMEOUT_REPORTED") return JoinOutcome::kCameraTimeoutReported;
+    if (s == "BURST_NOT_COMPLETE") return JoinOutcome::kBurstNotComplete;
+    if (s == "FRAME_INTEGRITY_ERROR") return JoinOutcome::kFrameIntegrityError;
+    if (s == "STALE_OR_OUT_OF_EPOCH_FRAME") return JoinOutcome::kStaleOrOutOfEpochFrame;
+    if (s == "EXTRA_FRAME_ANOMALY") return JoinOutcome::kExtraFrameAnomaly;
+    if (s == "DUPLICATE_REPORT") return JoinOutcome::kDuplicateReport;
+    if (s == "BOARD_DISARMED_WITHOUT_FRAMES") return JoinOutcome::kBoardDisarmedWithoutFrames;
+    if (s == "BOARD_FAULT_OR_SESSION_RESET") return JoinOutcome::kBoardFaultOrSessionReset;
+    if (s == "RECOVERY_REQUIRED_BLOCKED") return JoinOutcome::kRecoveryRequiredBlocked;
+    if (s == "IDLE_WAIT_SLICE_EXPIRED") return JoinOutcome::kIdleWaitSliceExpired;
+    known = false;
+    return JoinOutcome::kFrameIntegrityError;
+}
+
+PulseMatchStatus ParsePulseStatusStr(const std::string& s) {
+    if (s == "MATCHED_EXACT") return PulseMatchStatus::kMatchedExact;
+    if (s == "MATCHED_RELATIVE_ONLY") return PulseMatchStatus::kMatchedRelativeOnly;
+    if (s == "AMBIGUOUS_TIMING") return PulseMatchStatus::kAmbiguousTiming;
+    if (s == "RESIDUAL_TOO_HIGH") return PulseMatchStatus::kResidualTooHigh;
+    if (s == "NON_BALLISTIC_BOUNCE") return PulseMatchStatus::kNonBallisticBounce;
+    return PulseMatchStatus::kInsufficientData;
+}
+
+TrajectoryModel ParseTrajectoryModelStr(const std::string& s) {
+    if (s == "MAT_ROLLING") return TrajectoryModel::kMatRolling;
+    if (s == "BOUNCE_OR_IMPULSE") return TrajectoryModel::kBounceOrImpulse;
+    if (s == "AMBIGUOUS_ROLL_VS_FLIGHT") return TrajectoryModel::kAmbiguousRollVsFlight;
+    return TrajectoryModel::kAirborneBallistic;
+}
+
+std::vector<BallDetection2D> ParseDetectionArray(const JsonValue* arr) {
+    std::vector<BallDetection2D> out;
+    if (!arr || arr->kind != JsonValue::Kind::kArray) return out;
+    for (const auto& item : arr->arr_val) {
+        if (item.kind != JsonValue::Kind::kObject) continue;
+        BallDetection2D d{};
+        d.cx_px = JsonOptDouble(item, "cx_px").value_or(0.0);
+        d.cy_px = JsonOptDouble(item, "cy_px").value_or(0.0);
+        d.radius_px = JsonOptDouble(item, "radius_px").value_or(0.0);
+        d.confidence = static_cast<float>(JsonOptDouble(item, "confidence").value_or(0.0));
+        d.display_rotated_180 = JsonOptBool(item, "display_rotated_180").value_or(false);
+        d.clipped = JsonOptBool(item, "clipped").value_or(false);
+        d.border_clipped = JsonOptBool(item, "border_clipped").value_or(d.clipped);
+        d.saturated = JsonOptBool(item, "saturated").value_or(false);
+        d.refined = JsonOptBool(item, "refined").value_or(false);
+        d.center_uncertainty_px = JsonOptDouble(item, "center_uncertainty_px").value_or(0.0);
+        d.radial_rms_px = JsonOptDouble(item, "radial_rms_px").value_or(0.0);
+        d.inlier_fraction = JsonOptDouble(item, "inlier_fraction").value_or(0.0);
+        d.saturated_fraction = JsonOptDouble(item, "saturated_fraction").value_or(0.0);
+        d.texture_score = JsonOptDouble(item, "texture_score")
+                              .value_or(std::numeric_limits<double>::quiet_NaN());
+        d.blur_px = JsonOptDouble(item, "blur_px")
+                        .value_or(std::numeric_limits<double>::quiet_NaN());
+        out.push_back(d);
+    }
+    return out;
+}
+
+}  // namespace
+
+bool ParseDatasetShotMetaJson(
+    const std::string& meta_json,
+    ReplayShotMetadata& out,
+    std::string& error_out) {
+    out = ReplayShotMetadata{};
+    JsonValue root{};
+    StrictJsonParser parser(meta_json);
+    if (!parser.Parse(root, error_out)) {
+        return false;
+    }
+    if (root.kind != JsonValue::Kind::kObject) {
+        error_out = "meta.json root must be a JSON object";
+        return false;
+    }
+
+    out.bundle.event_key = JsonOptString(root, "event_key").value_or("");
+    out.tag = JsonOptString(root, "tag").value_or("");
+    out.captured_utc = JsonOptString(root, "captured_utc").value_or("");
+    out.session_id = JsonOptString(root, "session_id").value_or("");
+    out.rig_file = JsonOptString(root, "rig_file").value_or("");
+    out.rig_sha256 = JsonOptString(root, "rig_sha256").value_or("");
+    out.shot_analogue_gain = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(root, "shot_analogue_gain").value_or(1)));
+    out.swap_cameras = JsonOptBool(root, "swap_cameras").value_or(false);
+    out.beam_duty_pct = [&]() -> std::optional<int> {
+        auto v = JsonOptInt64(root, "beam_duty_pct");
+        return v ? std::optional<int>(static_cast<int>(*v)) : std::nullopt;
+    }();
+    out.live_applied_beam_duty_pct = [&]() -> std::optional<int> {
+        auto v = JsonOptInt64(root, "live_applied_beam_duty_pct");
+        return v ? std::optional<int>(static_cast<int>(*v)) : std::nullopt;
+    }();
+    out.bundle.live_applied_beam_duty_pct = out.live_applied_beam_duty_pct;
+
+    if (const JsonValue* fd = root.Find("flight_dir_horiz_world"); fd && fd->kind != JsonValue::Kind::kNull) {
+        Vec3d vec{};
+        if (!JsonParseVec3(*fd, vec)) {
+            error_out = "Invalid flight_dir_horiz_world array in meta.json";
+            return false;
+        }
+        out.flight_dir_horiz_world = vec;
+    } else {
+        out.legacy_missing_fields.push_back("flight_dir_horiz_world");
+    }
+
+    if (auto c4 = JsonOptBool(root, "enable_c4")) {
+        out.enable_c4 = *c4;
+    } else {
+        out.legacy_missing_fields.push_back("enable_c4");
+    }
+
+    if (auto src = JsonOptString(root, "input_source")) {
+        out.input_source = *src;
+    } else {
+        out.legacy_missing_fields.push_back("input_source");
+    }
+    out.yolo_model_sha256 = JsonOptString(root, "yolo_model_sha256").value_or("");
+    out.spin_model_sha256 = JsonOptString(root, "spin_model_sha256").value_or("");
+
+    if (const JsonValue* jn = root.Find("join"); jn && jn->kind == JsonValue::Kind::kObject) {
+        out.bundle.generation = static_cast<uint32_t>(std::max<int64_t>(0, JsonOptInt64(*jn, "generation").value_or(1)));
+        out.bundle.publish_eligible = JsonOptBool(*jn, "publish_eligible").value_or(false);
+        out.bundle.reason = JsonOptString(*jn, "reason").value_or("");
+        if (auto oc = JsonOptString(*jn, "outcome")) {
+            bool known = false;
+            out.bundle.outcome = ParseJoinOutcomeStr(*oc, known);
+            if (!known) {
+                error_out = "Unknown join.outcome value in meta.json: " + *oc;
+                return false;
+            }
+        } else {
+            out.bundle.outcome = JoinOutcome::kJoinedClean;
+            out.legacy_missing_fields.push_back("join.outcome");
+        }
+        const std::string sm = JsonOptString(*jn, "strobe_mode").value_or("LIVE");
+        out.bundle.strobe_mode = (sm == "LIVE") ? StrobeMode::kLive : StrobeMode::kDry;
+        const std::string tk = JsonOptString(*jn, "trigger_kind").value_or("DETECTED");
+        out.bundle.trigger_kind = (tk == "DETECTED") ? TriggerKind::kDetected
+                                                     : (tk == "DARK" ? TriggerKind::kDark : TriggerKind::kTest);
+    }
+
+    if (const JsonValue* rn = root.Find("report"); rn && rn->kind == JsonValue::Kind::kObject) {
+        BoardShotReport r{};
+        r.mcu_session = static_cast<uint32_t>(std::max<int64_t>(0, JsonOptInt64(*rn, "mcu_session").value_or(0)));
+        r.shot_seq = static_cast<uint32_t>(std::max<int64_t>(0, JsonOptInt64(*rn, "shot_seq").value_or(0)));
+        r.host_generation = static_cast<uint32_t>(std::max<int64_t>(0, JsonOptInt64(*rn, "host_generation").value_or(out.bundle.generation)));
+        r.trigger_kind = out.bundle.trigger_kind;
+        r.strobe_mode = out.bundle.strobe_mode;
+        const std::string co = JsonOptString(*rn, "cam_outcome").value_or("DONE");
+        if (co == "DONE") r.cam_outcome = CamHandshakeOutcome::kDone;
+        else if (co == "TIMEOUT") r.cam_outcome = CamHandshakeOutcome::kTimeout;
+        else if (co == "ABORTED") r.cam_outcome = CamHandshakeOutcome::kAborted;
+        else if (co == "ENGINE_ERROR") r.cam_outcome = CamHandshakeOutcome::kEngineError;
+        else r.cam_outcome = CamHandshakeOutcome::kUnknown;
+
+        const std::string cs = JsonOptString(*rn, "completion_state").value_or("COMPLETE");
+        if (cs == "COMPLETE") r.completion_state = BurstCompletionState::kComplete;
+        else if (cs == "PARTIAL") r.completion_state = BurstCompletionState::kPartial;
+        else if (cs == "ABORTED") r.completion_state = BurstCompletionState::kAborted;
+        else r.completion_state = BurstCompletionState::kUnknown;
+
+        r.t_cam_combined_us = JsonOptDouble(*rn, "t_cam_combined_us").value_or(0.0);
+        r.t_cam0_us = JsonOptDouble(*rn, "t_cam0_us");
+        r.t_cam1_us = JsonOptDouble(*rn, "t_cam1_us");
+        if (auto tm = JsonOptInt64(*rn, "cam_timeout_mask")) r.cam_timeout_mask = static_cast<uint8_t>(*tm);
+        r.board_uid = JsonOptString(*rn, "board_uid");
+        r.adc_watch_origin_us = JsonOptDouble(*rn, "adc_watch_origin_us").value_or(0.0);
+        r.adc_watch_window_us = JsonOptDouble(*rn, "adc_watch_window_us").value_or(0.0);
+        r.overcurrent_or_clamp_fault = JsonOptBool(*rn, "overcurrent_or_clamp_fault").value_or(false);
+        r.v_beam_mps = JsonOptDouble(*rn, "v_beam_mps");
+        r.cmp_transit_us = [&]() -> std::optional<uint32_t> {
+            auto v = JsonOptInt64(*rn, "cmp_transit_us");
+            return v ? std::optional<uint32_t>(static_cast<uint32_t>(std::max<int64_t>(0, *v))) : std::nullopt;
+        }();
+        r.adc_transit_ns = [&]() -> std::optional<uint32_t> {
+            auto v = JsonOptInt64(*rn, "adc_transit_ns");
+            return v ? std::optional<uint32_t>(static_cast<uint32_t>(std::max<int64_t>(0, *v))) : std::nullopt;
+        }();
+        r.adc_peak = [&]() -> std::optional<uint16_t> {
+            auto v = JsonOptInt64(*rn, "adc_peak");
+            return v ? std::optional<uint16_t>(static_cast<uint16_t>(std::clamp<int64_t>(*v, 0, 65535))) : std::nullopt;
+        }();
+        r.adc_baseline = [&]() -> std::optional<uint16_t> {
+            auto v = JsonOptInt64(*rn, "adc_baseline");
+            return v ? std::optional<uint16_t>(static_cast<uint16_t>(std::clamp<int64_t>(*v, 0, 65535))) : std::nullopt;
+        }();
+        if (const JsonValue* sat_v = rn->Find("adc_sat_samples"); sat_v && sat_v->kind != JsonValue::Kind::kNull) {
+            auto sat_i = JsonOptInt64(*rn, "adc_sat_samples");
+            if (!sat_i || *sat_i < 0 || *sat_i > 65535) {
+                error_out = "adc_sat_samples out of uint16 [0..65535] range in meta.json";
+                return false;
+            }
+            r.adc_sat_samples = static_cast<uint16_t>(*sat_i);
+        }
+        r.hand = JsonOptString(*rn, "hand");
+        r.pattern_mode = JsonOptString(*rn, "pattern_mode");
+        if (auto fd_us = JsonOptInt64(*rn, "first_delay_us")) {
+            r.first_delay_us = static_cast<uint32_t>(std::max<int64_t>(0, *fd_us));
+        }
+        if (auto dq = JsonOptInt64(*rn, "detect_quality")) r.detect_quality = static_cast<uint16_t>(*dq);
+        if (auto lb = JsonOptInt64(*rn, "lut_bin")) r.lut_bin = static_cast<uint8_t>(*lb);
+        r.used_fallback = JsonOptBool(*rn, "used_fallback").value_or(false);
+        r.interval_uncertain = JsonOptBool(*rn, "interval_uncertain").value_or(false);
+        r.late_trigger = JsonOptBool(*rn, "late_trigger").value_or(false);
+        r.mic_backup = JsonOptBool(*rn, "mic_backup").value_or(false);
+        r.is_probe = JsonOptBool(*rn, "probe").value_or(false);
+        r.observed_monotonic_ns = JsonOptInt64(*rn, "observed_monotonic_ns").value_or(0);
+        if (auto mms = JsonOptInt64(*rn, "mcu_timestamp_ms")) r.mcu_timestamp_ms = static_cast<uint32_t>(std::max<int64_t>(0, *mms));
+
+        if (const JsonValue* mn = rn->Find("mic"); mn && mn->kind == JsonValue::Kind::kObject) {
+            ShotMicTelemetry m{};
+            m.seq = static_cast<uint32_t>(std::max<int64_t>(0, JsonOptInt64(*mn, "seq").value_or(0)));
+            m.valid = JsonOptBool(*mn, "valid").value_or(false);
+            m.onset_valid = JsonOptBool(*mn, "onset_valid").value_or(false);
+            m.conv_err = JsonOptBool(*mn, "conv_err").value_or(false);
+            m.mic_backup = JsonOptBool(*mn, "mic_backup").value_or(false);
+            m.backup_pat = JsonOptString(*mn, "backup_pat").value_or("");
+            m.baseline = static_cast<uint16_t>(std::clamp<int64_t>(JsonOptInt64(*mn, "baseline").value_or(0), 0, 65535));
+            m.peak_dev = static_cast<uint16_t>(std::clamp<int64_t>(JsonOptInt64(*mn, "peak_dev").value_or(0), 0, 65535));
+            m.rms = JsonOptDouble(*mn, "rms").value_or(0.0);
+            m.onset_thresh = static_cast<uint16_t>(std::clamp<int64_t>(JsonOptInt64(*mn, "onset_thresh").value_or(0), 0, 65535));
+            m.mic_onset_lead_us = static_cast<int32_t>(JsonOptInt64(*mn, "mic_onset_lead_us").value_or(0));
+            r.mic = m;
+        }
+
+        if (const JsonValue* sp = rn->Find("scheduled_pulses")) {
+            if (sp->kind != JsonValue::Kind::kArray) {
+                error_out = "scheduled_pulses must be an array";
+                return false;
+            }
+            for (const auto& pv : sp->arr_val) {
+                if (pv.kind != JsonValue::Kind::kObject) {
+                    error_out = "scheduled_pulses element must be an object";
+                    return false;
+                }
+                auto slot = JsonOptInt64(pv, "slot_index");
+                auto t_start = JsonOptDouble(pv, "t_start_us");
+                auto width = JsonOptDouble(pv, "width_us");
+                if (!slot || *slot < 0 || *slot > 255 || !t_start || !width || *width <= 0.0) {
+                    error_out = "Invalid scheduled_pulses entry in meta.json";
+                    return false;
+                }
+                ScheduledPulse p{};
+                p.slot_index = static_cast<uint8_t>(*slot);
+                p.t_start_us = *t_start;
+                p.width_us = *width;
+                p.current_verified = JsonOptBool(pv, "current_verified").value_or(false);
+                if (!r.scheduled_pulses.empty() &&
+                    p.NominalMidpointUs() <= r.scheduled_pulses.back().NominalMidpointUs()) {
+                    error_out = "scheduled_pulses midpoints not strictly increasing in meta.json";
+                    return false;
+                }
+                r.scheduled_pulses.push_back(p);
+            }
+        }
+        out.bundle.report = std::move(r);
+    }
+
+    if (const JsonValue* fn = root.Find("frames"); fn && fn->kind == JsonValue::Kind::kObject) {
+        if (const JsonValue* c0 = fn->Find("cam0"); c0 && c0->kind == JsonValue::Kind::kObject) {
+            out.cam0_present = JsonOptBool(*c0, "present").value_or(false);
+            out.cam0_width = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(*c0, "width").value_or(1600)));
+            out.cam0_height = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(*c0, "height").value_or(1400)));
+            out.cam0_digital_gain = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(*c0, "digital_gain").value_or(out.shot_analogue_gain)));
+            if (auto p0 = JsonOptInt64(*c0, "pedestal12")) out.cam0_pedestal12 = static_cast<int>(*p0);
+            out.cam0_raw12_file = JsonOptString(*c0, "raw12_file").value_or("");
+            out.cam0_grey8_file = JsonOptString(*c0, "grey8_file").value_or("");
+        }
+        if (const JsonValue* c1 = fn->Find("cam1"); c1 && c1->kind == JsonValue::Kind::kObject) {
+            out.cam1_present = JsonOptBool(*c1, "present").value_or(false);
+            out.cam1_width = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(*c1, "width").value_or(1600)));
+            out.cam1_height = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(*c1, "height").value_or(1400)));
+            out.cam1_digital_gain = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(*c1, "digital_gain").value_or(out.shot_analogue_gain)));
+            if (auto p1 = JsonOptInt64(*c1, "pedestal12")) out.cam1_pedestal12 = static_cast<int>(*p1);
+            out.cam1_raw12_file = JsonOptString(*c1, "raw12_file").value_or("");
+            out.cam1_grey8_file = JsonOptString(*c1, "grey8_file").value_or("");
+        }
+    }
+
+    if (const JsonValue* dn = root.Find("detections"); dn && dn->kind == JsonValue::Kind::kObject) {
+        out.cam0_detections = ParseDetectionArray(dn->Find("cam0"));
+        out.cam1_detections = ParseDetectionArray(dn->Find("cam1"));
+    }
+
+    if (const JsonValue* pr = root.Find("pipeline_result"); pr && pr->kind == JsonValue::Kind::kObject) {
+        out.has_pipeline_result = true;
+        out.live_result.event_key = out.bundle.event_key;
+        out.live_result.admissible = JsonOptBool(*pr, "admissible").value_or(false);
+        out.live_result.publish_eligible = JsonOptBool(*pr, "publish_eligible").value_or(false);
+        out.live_result.stale_for_sim = JsonOptBool(*pr, "stale_for_sim").value_or(false);
+        out.live_result.reconstruction_mode =
+            (JsonOptString(*pr, "reconstruction_mode").value_or("STEREO") == "STEREO")
+                ? ReconstructionMode::kStereo
+                : ReconstructionMode::kMonoEstimate;
+        out.live_result.trajectory_model =
+            ParseTrajectoryModelStr(JsonOptString(*pr, "trajectory_model").value_or("AIRBORNE_BALLISTIC"));
+        out.live_result.pulse_status =
+            ParsePulseStatusStr(JsonOptString(*pr, "pulse_status").value_or("INSUFFICIENT_DATA"));
+        out.live_result.absolute_slot_resolved = JsonOptBool(*pr, "absolute_slot_resolved").value_or(false);
+        out.live_result.matched_stereo_points =
+            static_cast<size_t>(std::max<int64_t>(0, JsonOptInt64(*pr, "matched_stereo_points").value_or(0)));
+        out.live_result.speed_mps = JsonOptDouble(*pr, "speed_mps");
+        out.live_result.vla_deg = JsonOptDouble(*pr, "vla_deg");
+        out.live_result.hla_deg = JsonOptDouble(*pr, "hla_deg");
+        if (auto bs = JsonOptInt64(*pr, "back_spin_rpm")) out.live_result.back_spin_rpm = static_cast<int>(*bs);
+        if (auto ss = JsonOptInt64(*pr, "side_spin_rpm")) out.live_result.side_spin_rpm = static_cast<int>(*ss);
+        if (auto rs = JsonOptInt64(*pr, "rifle_spin_rpm")) out.live_result.rifle_spin_rpm = static_cast<int>(*rs);
+        out.live_result.total_spin_rpm = JsonOptDouble(*pr, "total_spin_rpm");
+        out.live_result.effective_2d_spin_rpm = JsonOptDouble(*pr, "effective_2d_spin_rpm");
+        if (const JsonValue* ov = pr->Find("omega_world_rad_s"); ov && ov->kind == JsonValue::Kind::kArray) {
+            Vec3d ow{};
+            if (JsonParseVec3(*ov, ow)) out.live_result.omega_world_rad_s = ow;
+        }
+        out.live_result.spin_projection_basis = JsonOptString(*pr, "spin_projection_basis").value_or("");
+        out.live_result.spin_source = JsonOptString(*pr, "spin_source").value_or("");
+        out.live_result.velocity_reference =
+            JsonOptString(*pr, "velocity_reference").value_or("FIRST_OBSERVED_PULSE_MIDPOINT");
+        if (auto fslot = JsonOptInt64(*pr, "first_observed_pulse_slot")) {
+            out.live_result.first_observed_pulse_slot = static_cast<uint8_t>(*fslot);
+        }
+        out.live_result.first_observed_midpoint_us = JsonOptDouble(*pr, "first_observed_midpoint_us");
+        out.live_result.observed_span_us = JsonOptDouble(*pr, "observed_span_us").value_or(0.0);
+        if (const JsonValue* pv = pr->Find("p0_world_m"); pv && pv->kind == JsonValue::Kind::kArray) {
+            Vec3d p0{};
+            if (JsonParseVec3(*pv, p0)) out.live_result.p0_world_m = p0;
+        }
+        if (const JsonValue* mv = pr->Find("metric_validity"); mv && mv->kind == JsonValue::Kind::kObject) {
+            out.live_result.validity.speed = JsonOptBool(*mv, "speed").value_or(false);
+            out.live_result.validity.vla = JsonOptBool(*mv, "vla").value_or(false);
+            out.live_result.validity.hla = JsonOptBool(*mv, "hla").value_or(false);
+            out.live_result.validity.spin = JsonOptBool(*mv, "spin").value_or(false);
+        }
+        out.live_result.reason = JsonOptString(*pr, "reason").value_or("");
+    }
+    return true;
+}
+
+bool LoadRigCalibrationSnapshotJson(
+    const std::string& rig_json,
+    const std::string& expected_sha256,
+    StereoRigCalibration& rig_out,
+    std::string& actual_sha256_out,
+    std::string& error_out) {
+    rig_out = StereoRigCalibration{};
+    actual_sha256_out = ComputeSha256Hex(rig_json.data(), rig_json.size());
+    if (!expected_sha256.empty() && actual_sha256_out != expected_sha256) {
+        error_out = "Rig SHA-256 mismatch (expected " + expected_sha256 + ", got " + actual_sha256_out + ")";
+        return false;
+    }
+    JsonValue root{};
+    StrictJsonParser parser(rig_json);
+    if (!parser.Parse(root, error_out)) return false;
+    if (root.kind != JsonValue::Kind::kObject) {
+        error_out = "rig.json root must be a JSON object";
+        return false;
+    }
+    rig_out.world_registered = JsonOptBool(root, "world_registered").value_or(false);
+    const JsonValue* c0 = root.Find("cam0");
+    const JsonValue* c1 = root.Find("cam1");
+    if (!c0 || !c1 ||
+        !c0->Find("intrinsics") || !c1->Find("intrinsics") ||
+        !JsonParseIntrinsics(*c0->Find("intrinsics"), rig_out.cam0) ||
+        !JsonParseIntrinsics(*c1->Find("intrinsics"), rig_out.cam1)) {
+        error_out = "Failed parsing cam0/cam1 intrinsics from rig JSON";
+        return false;
+    }
+    const JsonValue* st = root.Find("stereo");
+    if (!st ||
+        !st->Find("R_10") || !JsonParseMat3(*st->Find("R_10"), rig_out.R_10) ||
+        !st->Find("t_10") || !JsonParseVec3(*st->Find("t_10"), rig_out.t_10) ||
+        !st->Find("R_world_from_cam0") || !JsonParseMat3(*st->Find("R_world_from_cam0"), rig_out.R_world_from_cam0) ||
+        !st->Find("t_world_cam0") || !JsonParseVec3(*st->Find("t_world_cam0"), rig_out.t_world_cam0)) {
+        error_out = "Failed parsing stereo/world transforms from rig JSON";
+        return false;
+    }
+    return true;
+}
+
+bool ResolveReplayInputs(
+    const std::string& shot_dir,
+    const ReplayShotMetadata& meta,
+    const ReplayOverrideOptions& opts,
+    ReplayResolvedInputs& out,
+    std::string& error_out) {
+    out = ReplayResolvedInputs{};
+    const fs::path sdir(shot_dir);
+
+    auto has_file = [&](bool present, const std::string& fname) -> bool {
+        return present && !fname.empty() && fs::exists(sdir / fname);
+    };
+
+    const bool raw0_ok = has_file(meta.cam0_present, meta.cam0_raw12_file);
+    const bool raw1_ok = has_file(meta.cam1_present, meta.cam1_raw12_file);
+    const bool grey0_ok = has_file(meta.cam0_present, meta.cam0_grey8_file);
+    const bool grey1_ok = has_file(meta.cam1_present, meta.cam1_grey8_file);
+
+    if (opts.use_raw12) {
+        if ((meta.cam0_present && !raw0_ok) || (meta.cam1_present && !raw1_ok) ||
+            (!meta.cam0_present && !meta.cam1_present)) {
+            error_out = "--use-raw12 requested but .raw12 capture file is missing in " + shot_dir;
+            return false;
+        }
+        out.input_source = "raw12";
+        if (!meta.input_source.empty() && meta.input_source != "raw12") {
+            out.override_notes.push_back("input_source overridden: " + meta.input_source + " -> raw12 (--use-raw12)");
+        }
+    } else if (grey0_ok || grey1_ok) {
+        out.input_source = "grey8";
+        if (!meta.input_source.empty() && meta.input_source != "grey8") {
+            out.override_notes.push_back("input_source resolved as grey8 (archived: " + meta.input_source + ")");
+        }
+    } else if (raw0_ok || raw1_ok) {
+        out.input_source = "raw12";
+    } else {
+        error_out = "No readable cam0/cam1 image files found in " + shot_dir;
+        return false;
+    }
+
+    if (opts.flight_dir_override.has_value()) {
+        out.flight_dir_horiz_world = *opts.flight_dir_override;
+        out.override_notes.push_back("flight_dir_horiz_world explicitly overridden via CLI");
+    } else if (meta.flight_dir_horiz_world.has_value()) {
+        out.flight_dir_horiz_world = *meta.flight_dir_horiz_world;
+    } else {
+        out.flight_dir_horiz_world = {1.0, 0.0, 0.0};
+        out.override_notes.push_back("flight_dir_horiz_world missing (legacy meta.json); defaulted to {1,0,0}");
+    }
+
+    if (opts.enable_c4_override.has_value()) {
+        out.enable_c4 = *opts.enable_c4_override;
+        out.override_notes.push_back("enable_c4 explicitly overridden via CLI");
+    } else if (meta.enable_c4.has_value()) {
+        out.enable_c4 = *meta.enable_c4;
+    } else {
+        out.enable_c4 = false;
+        out.override_notes.push_back("enable_c4 missing (legacy meta.json); defaulted to false");
+    }
+    return true;
+}
+
+bool ValidateStandaloneReplayImageArgs(
+    const std::string& cam0_path,
+    const std::string& cam1_path,
+    bool use_raw12,
+    std::string& resolved_input_source_out,
+    std::string& error_out) {
+    auto has_raw12_ext = [](const std::string& p) -> bool {
+        if (p.size() < 6u) return false;
+        std::string tail = p.substr(p.size() - 6u);
+        for (char& ch : tail) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        return tail == ".raw12";
+    };
+    const bool r0 = has_raw12_ext(cam0_path);
+    const bool r1 = has_raw12_ext(cam1_path);
+    if (use_raw12) {
+        if (!r0 || !r1) {
+            error_out = "--use-raw12 requires .raw12 input files for both --cam0 and --cam1";
+            return false;
+        }
+        resolved_input_source_out = "raw12";
+        return true;
+    }
+    if (r0 != r1) {
+        error_out = "Mismatched image formats between --cam0 and --cam1";
+        return false;
+    }
+    resolved_input_source_out = r0 ? "raw12" : "grey8";
+    return true;
+}
+
+std::string FormatReplayKinematicsLine(const V2ProcessedShot& shot) {
+    std::ostringstream os;
+    os << std::fixed << std::setprecision(3);
+    os << "kinematics:      ";
+    if (shot.validity.speed && shot.speed_mps.has_value()) {
+        os << "speed=" << (*shot.speed_mps * 2.23693629) << " mph (" << *shot.speed_mps << " m/s)";
+    } else {
+        os << "speed=UNAVAILABLE";
+    }
+    os << "  VLA=";
+    if (shot.validity.vla && shot.vla_deg.has_value()) {
+        os << *shot.vla_deg << " deg";
+    } else {
+        os << "UNAVAILABLE";
+    }
+    os << "  HLA=";
+    if (shot.validity.hla && shot.hla_deg.has_value()) {
+        os << *shot.hla_deg << " deg";
+    } else {
+        os << "UNAVAILABLE";
+    }
+    return os.str();
+}
+
+bool CompareReplayParity(
+    const V2ProcessedShot& replayed,
+    const V2ProcessedShot& live_exp,
+    std::string* diff_detail_out) {
+    auto opt_double_close = [](const std::optional<double>& a, const std::optional<double>& b, double tol) -> bool {
+        if (a.has_value() != b.has_value()) return false;
+        return !a.has_value() || (std::isfinite(*a) && std::isfinite(*b) && std::abs(*a - *b) <= tol);
+    };
+    auto vec3_close = [](const std::optional<Vec3d>& a, const std::optional<Vec3d>& b, double tol) -> bool {
+        if (a.has_value() != b.has_value()) return false;
+        if (!a.has_value()) return true;
+        for (size_t i = 0; i < 3; ++i) {
+            if (!std::isfinite((*a)[i]) || !std::isfinite((*b)[i]) || std::abs((*a)[i] - (*b)[i]) > tol) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    std::vector<std::string> diffs;
+    if (replayed.admissible != live_exp.admissible) diffs.push_back("admissible");
+    if (replayed.publish_eligible != live_exp.publish_eligible) diffs.push_back("publish_eligible");
+    if (replayed.reconstruction_mode != live_exp.reconstruction_mode) diffs.push_back("reconstruction_mode");
+    if (replayed.trajectory_model != live_exp.trajectory_model) diffs.push_back("trajectory_model");
+    if (replayed.pulse_status != live_exp.pulse_status) diffs.push_back("pulse_status");
+    if (replayed.absolute_slot_resolved != live_exp.absolute_slot_resolved) diffs.push_back("absolute_slot_resolved");
+    if (replayed.matched_stereo_points != live_exp.matched_stereo_points) diffs.push_back("matched_stereo_points");
+    if (replayed.validity.speed != live_exp.validity.speed ||
+        replayed.validity.vla != live_exp.validity.vla ||
+        replayed.validity.hla != live_exp.validity.hla ||
+        replayed.validity.spin != live_exp.validity.spin) {
+        diffs.push_back("metric_validity");
+    }
+    if (replayed.velocity_reference != live_exp.velocity_reference) diffs.push_back("velocity_reference");
+    if (replayed.first_observed_pulse_slot != live_exp.first_observed_pulse_slot) {
+        diffs.push_back("first_observed_pulse_slot");
+    }
+    if (!opt_double_close(replayed.first_observed_midpoint_us, live_exp.first_observed_midpoint_us, 1e-2)) {
+        diffs.push_back("first_observed_midpoint_us");
+    }
+    if (std::abs(replayed.observed_span_us - live_exp.observed_span_us) > 1e-2) {
+        diffs.push_back("observed_span_us");
+    }
+    if (!vec3_close(replayed.p0_world_m, live_exp.p0_world_m, 1e-4)) {
+        diffs.push_back("p0_world_m");
+    }
+    if (!opt_double_close(replayed.speed_mps, live_exp.speed_mps, 1e-2)) diffs.push_back("speed_mps");
+    if (!opt_double_close(replayed.vla_deg, live_exp.vla_deg, 1e-2)) diffs.push_back("vla_deg");
+    if (!opt_double_close(replayed.hla_deg, live_exp.hla_deg, 1e-2)) diffs.push_back("hla_deg");
+    if (replayed.back_spin_rpm != live_exp.back_spin_rpm) diffs.push_back("back_spin_rpm");
+    if (replayed.side_spin_rpm != live_exp.side_spin_rpm) diffs.push_back("side_spin_rpm");
+    if (replayed.rifle_spin_rpm != live_exp.rifle_spin_rpm) diffs.push_back("rifle_spin_rpm");
+    if (!opt_double_close(replayed.total_spin_rpm, live_exp.total_spin_rpm, 1e-1)) diffs.push_back("total_spin_rpm");
+    if (!opt_double_close(replayed.effective_2d_spin_rpm, live_exp.effective_2d_spin_rpm, 1e-1)) {
+        diffs.push_back("effective_2d_spin_rpm");
+    }
+
+    if (diff_detail_out) {
+        diff_detail_out->clear();
+        for (size_t i = 0; i < diffs.size(); ++i) {
+            if (i > 0) *diff_detail_out += ", ";
+            *diff_detail_out += diffs[i];
+        }
+    }
+    return diffs.empty();
 }
 
 }  // namespace golf_sim::v4

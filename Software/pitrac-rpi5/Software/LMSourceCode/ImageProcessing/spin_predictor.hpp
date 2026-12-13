@@ -32,6 +32,9 @@ public:
         bool z_used_fallback = false;
         float inference_ms = 0;
         float match_score = 0;  // how well the two balls line up under the result, -1 to 1
+        int distinct_competitors_evaluated = 0;
+        bool used_extra_seed = false;
+        bool winner_from_extra_seed = false;
     };
 
     explicit SpinPredictor(const Config& config);

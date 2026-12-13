@@ -541,3 +541,32 @@ def test_old_keys_with_another_host_still_make_an_instance(db, repo):
     settings = _legacy(db, {"simulators.gspro.host": "10.0.0.6", "simulators.gspro.enabled": True})
     import_legacy_settings(settings, repo)
     assert [s["name"] for s in repo.list()] == ["Garage", "GSPro"]
+
+
+def test_phase2_eligibility_withholds_mono_non_airborne_stale_nonfinite_and_out_of_range(mgr):
+    from sims.gspro_sim import GSProSim
+
+    base = dict(speed=115.0, launch_angle=12.0, side_angle=0.5, back_spin=2600, side_spin=-100)
+    ok, _ = SimManager.evaluate_shot_eligibility(ShotData(**base, trajectory_model="AIRBORNE_BALLISTIC"))
+    assert ok is True
+
+    for kwargs in (
+        {"reconstruction_mode": "MONO_ESTIMATE"},
+        {"trajectory_model": "MAT_ROLLING"},
+        {"trajectory_model": "BOUNCE_OR_IMPULSE"},
+        {"stale_for_sim": True},
+        {"speed": float("nan")},
+    ):
+        allowed, reason = SimManager.evaluate_shot_eligibility(ShotData(**{**base, **kwargs}))
+        assert allowed is False and reason
+
+    gspro = GSProSim(host="127.0.0.1", port=921)
+    gspro._status = "connected"
+    mgr._sims = {"gspro-1": gspro}
+    out_of_range = ShotData(**{**base, "speed": 230.0, "reconstruction_mode": "STEREO"})
+    targets = mgr.connected_targets_for_shot(out_of_range)
+    assert len(targets) == 1
+    sim_id, eligible, reason = targets[0]
+    assert sim_id == "gspro-1"
+    assert eligible is False
+    assert "speed" in reason

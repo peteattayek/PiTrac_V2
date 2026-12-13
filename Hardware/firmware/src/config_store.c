@@ -248,7 +248,7 @@ void cfg_apply_shot(void) {
         sc.hand = (strobe_hand_t)s_cfg.shot_hand;
     if (s_cfg.shot_pattern_mode < STROBE_PAT__COUNT)
         sc.pattern_mode = (strobe_pattern_mode_t)s_cfg.shot_pattern_mode;
-    shot_set_cfg(&sc);
+    shot_restore_cfg(&sc);
 }
 
 typedef struct { uint32_t off; const uint8_t *src; } write_arg_t;

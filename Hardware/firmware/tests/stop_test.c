@@ -79,6 +79,9 @@ static shot_state_t g_shot_state = SHOT_IDLE;
 static bool         g_shot_busy  = false;
 shot_state_t shot_state(void) { return g_shot_state; }
 bool shot_busy(void) { return g_shot_busy; }
+static bool g_supervised, g_calibrating;
+uint32_t shot_sup_active_id(void) { return g_supervised ? 17u : 0u; }
+bool shot_sup_calibrating(void) { return g_calibrating; }
 static uint32_t s_busy_refused_pending = 0u;
 static bool     s_busy_prompt_pending = false;
 const char *shot_state_name(shot_state_t s) {
@@ -1632,6 +1635,23 @@ static bool w1_14_beam_warmup_and_cal_1khz_descending(void) {
 // 0 prompt) and complete in << 28,000 us, while emergency `strobe live off`
 // and `shot disarm` still dispatch immediately with zero prior USB stall!
 static bool f3_usb_console_armed_settling_backpressure_defer(void) {
+    reset_fixture();
+    g_supervised = true;
+    g_calibrating = true;
+    char *live[] = {"strobe","live","on","confirm"};
+    char *cal[] = {"strobe","cal","9"};
+    char *fire[] = {"strobe","pulse","10"};
+    char *probe[] = {"shot","probe","10"};
+    char *beam[] = {"beam","on"};
+    char *stop[] = {"strobe","off"};
+    CHECK(shot_active_or_busy() && allowed_on_pi_while_supervised(4, live) &&
+          allowed_on_pi_while_supervised(3, cal));
+    CHECK(!allowed_on_pi_while_supervised(3, fire) && !allowed_on_pi_while_supervised(3, probe) &&
+          !allowed_on_pi_while_supervised(2, beam));
+    g_calibrating = false;
+    CHECK(!allowed_on_pi_while_supervised(4, live) && !allowed_on_pi_while_supervised(3, cal) &&
+          allowed_on_pi_while_supervised(2, stop));
+    g_supervised = false;
     const shot_state_t states[2] = { SHOT_ARMED, SHOT_SETTLING };
     for (int si = 0; si < 2; si++) {
         reset_fixture();

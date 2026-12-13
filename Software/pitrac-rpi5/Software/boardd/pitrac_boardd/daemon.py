@@ -22,11 +22,13 @@ Implements Rev 3.1 §3 and §5 B1/B2:
 from __future__ import annotations
 
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
 import os
 import pathlib
 import re
+import secrets
 import socket
 import stat
 import struct
@@ -38,6 +40,7 @@ from typing import Any, Callable, Dict, Iterator, Optional, Sequence, Tuple
 
 from . import pitrac_link
 from .leases import (
+    ActiveLease,
     BoardCapabilities,
     LeaseCoordinator,
     LeaseError,
@@ -51,6 +54,18 @@ from .ota import DEFAULT_APPROVED_OTA_DIRS, OtaError, OtaOrchestrator, parse_shu
 from .ticket_journal import TicketJournal, _fsync_dir, atomic_write_json
 
 DEFAULT_SOCKET_PATH = "/run/pitrac-boardd/board.sock"
+
+
+class _StorageIOError(OSError):
+    """Sentinel wrapper when a storage OSError cannot accept a dynamic attribute."""
+
+
+def _is_storage_oserror(exc: BaseException) -> bool:
+    return (
+        isinstance(exc, OSError)
+        and not isinstance(exc, (pitrac_link.LinkError, pitrac_link.WriteFailure))
+        and (isinstance(exc, _StorageIOError) or getattr(exc, "_pitrac_storage_io", False) is True)
+    )
 DEFAULT_STATE_DIR = "/var/lib/pitrac-boardd"
 DEFAULT_STALE_MS = 2500
 DEFAULT_LIVE_ATTESTATION_TTL_MS = 30_000
@@ -90,6 +105,10 @@ ALLOWED_DIAGNOSTIC_COMMANDS: Dict[str, str] = {
     "upd": "upd",
     "cam_trig_dry": "cam trig 2000 5000",
 }
+
+# Fixed, argument-free queries only. Supervised diagnostics include actions such as camera triggers.
+_IDLE_READBACKS = {"shot_cfg": "shot cfg", "beam": "beam"}
+_SAFETY_STOPS = frozenset(("strobe live off", "shot disarm", "beam off"))
 
 _READ_ONLY_SINGLE_CMDS = frozenset({"id", "stat", "pins", "shot", "strobe", "beam", "detect", "cam", "upd"})
 
@@ -227,6 +246,48 @@ def parse_strobe_live_status(output: str) -> Dict[str, Any]:
         "may_fire": may_fire,
         "ready_for_live_shot": ready,
     }
+
+
+@dataclass
+class _LiveOnce:
+    camera: ActiveLease
+    epoch: int
+    duty: int
+    ready_ball: bool
+    phase: str = "waiting"
+    request_id: str = ""
+    deadline_ms: int = 0
+    session: Optional[int] = None
+    solved_level: int = 0
+    cap: int = 0
+    target_amps: float = 0.0
+    confirm_mean: float = 0.0
+    arm_attempted: bool = False
+    verified_off: bool = False
+    timer: Optional[threading.Timer] = None
+
+
+def _status_field(output: str, key: str) -> str:
+    """Reject ambiguous duplicate lines, even when one of them looks healthy."""
+    fields = (line.partition(":") for line in output.splitlines())
+    values = [value.strip() for name, sep, value in fields if sep and name.strip() == key]
+    return values[0] if len(values) == 1 else ""
+
+
+def _matches_once_solve(run: _LiveOnce, output: str) -> bool:
+    cal = re.fullmatch(r"(\d+\.\d+) A -> level (\d+) \([0-9.]+ %\), confirmation mean (\d+\.\d+) A, within 5 %\.",
+                       _status_field(output, "cal"))
+    proven = re.match(r"proven to level (\d+)\b", _status_field(output, "staircase"))
+    cap = re.match(r"level (\d+)\b", _status_field(output, "cap"))
+    return bool(
+        cal and proven and cap and "LIVE MODE ENDED" not in output
+        and _status_field(output, "live").startswith("*** ARMED ***")
+        and _status_field(output, "watchdog").startswith("off: not armed with a Pi powered")
+        and _status_field(output, "may fire") == "yes"
+        and 0 < run.solved_level == int(cal[2]) <= int(proven[1]) and run.solved_level <= run.cap == int(cap[1])
+        and 2.0 <= float(cal[1]) == run.target_amps <= 9.0 and float(cal[3]) == run.confirm_mean
+        and abs(run.confirm_mean - run.target_amps) <= run.target_amps * 0.05
+    )
 
 
 def resolve_peer_role_from_uid(uid: int, role_uids: Optional[Dict[int, PeerRole]] = None) -> PeerRole:
@@ -367,6 +428,8 @@ class BoardDaemonCore:
         self._supervised_live_dirty: bool = False
         self._workflow_gate: Optional[int] = None
         self._workflow_load: Optional[float] = None
+        self._live_once: Optional[_LiveOnce] = None
+        self._calibration_view: Optional[Tuple[PeerIdentity, int, Dict[str, Any]]] = None
         self._last_reconciled_tickets: list[str] = []
 
         latched, latch_reason, may_own_beam = self._load_reconcile_latch()
@@ -398,26 +461,41 @@ class BoardDaemonCore:
             pass
         return True, reason, may_own_beam
 
+    @contextmanager
+    def _storage_io(self) -> Iterator[None]:
+        try:
+            yield
+        except OSError as exc:
+            if isinstance(exc, (pitrac_link.LinkError, pitrac_link.WriteFailure)):
+                raise
+            try:
+                setattr(exc, "_pitrac_storage_io", True)
+            except Exception:
+                raise _StorageIOError(exc.errno, exc.strerror, exc.filename) from exc
+            raise
+
     def _write_reconcile_latch_locked(self, reason: str, *, live_uncertain: bool, enabling_beam: bool = False) -> None:
         """Durably persist live/reconcile obligation without downgrading live_uncertain."""
         eff_live = bool(live_uncertain or self._reconcile_latch_live_uncertain)
-        atomic_write_json(
-            self._reconcile_latch_path,
-            {
-                "version": 1,
-                "reason": reason,
-                "live_uncertain": eff_live,
-                "dry_beam_owned": self._dry_beam_owned or enabling_beam,
-                "recorded_at": datetime.now(timezone.utc).isoformat(),
-            },
-        )
+        with self._storage_io():
+            atomic_write_json(
+                self._reconcile_latch_path,
+                {
+                    "version": 1,
+                    "reason": reason,
+                    "live_uncertain": eff_live,
+                    "dry_beam_owned": self._dry_beam_owned or enabling_beam,
+                    "recorded_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
         self._reconcile_latch_live_uncertain = eff_live
 
     def _clear_reconcile_latch_locked(self) -> None:
         """Remove durable safety latch ONLY after verified MCU recovery."""
         if self._reconcile_latch_path.exists():
-            self._reconcile_latch_path.unlink()
-            _fsync_dir(self._reconcile_latch_path.parent)
+            with self._storage_io():
+                self._reconcile_latch_path.unlink()
+                _fsync_dir(self._reconcile_latch_path.parent)
         self._reconcile_latch_live_uncertain = False
 
     def _on_lease_flag_reconcile(self, reason: str) -> None:
@@ -448,7 +526,7 @@ class BoardDaemonCore:
             return False
         return True
 
-    def _probe_and_reconcile_link_locked(self, link: pitrac_link.Link) -> list[str]:
+    def _probe_and_reconcile_link_locked(self, link: pitrac_link.Link, *, for_stop: bool = False) -> list[str]:
         """Probe board protocol/version/capabilities and reconcile pending pre-write tickets."""
         ping = link.ping()
         info = link.info()
@@ -471,17 +549,31 @@ class BoardDaemonCore:
         )
         reconciled: list[str] = []
         if self._capabilities.ticketed_cli and self.journal.unresolved_records():
-            reconciled = [r.ident for r in self.journal.reconcile_pending(link.cli_cancel)]
+            def _cancel_serial(session: int, ticket: int) -> Any:
+                try:
+                    return link.cli_cancel(session, ticket)
+                except OSError as exc:
+                    if isinstance(exc, (pitrac_link.LinkError, pitrac_link.WriteFailure)):
+                        raise
+                    raise pitrac_link.LinkError(f"Serial error during cli_cancel: {exc}") from exc
+
+            try:
+                with self._storage_io():
+                    reconciled = [r.ident for r in self.journal.reconcile_pending(_cancel_serial)]
+            except OSError as exc:
+                if not for_stop or not _is_storage_oserror(exc):
+                    raise
+                self.leases.flag_reconcile_required(f"Journal recovery failed during emergency stop: {exc}")
         self._last_reconciled_tickets = reconciled
         return reconciled
 
-    def _ensure_link_locked(self) -> pitrac_link.Link:
+    def _ensure_link_locked(self, *, for_stop: bool = False) -> pitrac_link.Link:
         if self._link is None:
             link = self._link_factory()
             self.leases.transport_epoch += 1
             self._invalidate_live_attestation_locked()
             try:
-                self._probe_and_reconcile_link_locked(link)
+                self._probe_and_reconcile_link_locked(link, for_stop=for_stop)
             except Exception:
                 try:
                     link.port.close()
@@ -493,6 +585,7 @@ class BoardDaemonCore:
         return self._link
 
     def _drop_link_locked(self) -> None:
+        self._calibration_view = None
         self._workflow_gate = self._workflow_load = None
         self._live_applied_beam_duty_pct = None
         if self._link is not None:
@@ -534,10 +627,8 @@ class BoardDaemonCore:
                     self.leases.flag_reconcile_required(
                         f"Board latched fault={raw['fault']} while SHOT_SESSION armed"
                     )
-            except Exception as exc:
-                self._drop_link_locked()
-                if self.leases.shot_armed:
-                    self.leases.flag_reconcile_required(f"UART lost while armed: {exc}")
+            except (pitrac_link.LinkError, pitrac_link.WriteFailure, OSError) as exc:
+                self._io_failure_locked(exc)
                 board_reachable = False
         else:
             board_reachable = self._link is not None and self._last_status is not None
@@ -594,6 +685,7 @@ class BoardDaemonCore:
             "armed_live": bool(self.leases.armed_live),
             "beam_duty_pct": int(self._beam_duty_pct),
             "live_applied_beam_duty_pct": self._live_applied_beam_duty_pct,
+            "live_once": self._once_status_locked(now_ms),
             "mic_tap_seq": int(self._last_status.get("mic_tap_seq", 0)) if self._last_status else 0,
             "last_tap_ms": int(self._last_status.get("last_tap_ms", 0)) if self._last_status else 0,
             "raw_status": self._last_status,
@@ -626,59 +718,87 @@ class BoardDaemonCore:
 
     def _disarm_and_verify_mcu_locked(self, *, force_cli_disarm: bool = False) -> bool:
         """Always issue explicit `shot disarm` on Protocol 5+ and verify MCU reports idle/fault-free."""
-        try:
-            link = self._ensure_link_locked()
-            # If the MCU already disarmed itself (e.g. ARMED_DRIFT_FAULT or SETTLE_TIMEOUT),
-            # capture the board's `shot` diagnostic snapshot BEFORE `shot disarm` runs.
-            if (
-                self.leases.shot_armed
-                and self._capabilities.detected_dry_pass_arm
-                and self._capabilities.ticketed_cli
-                and not self._effective_shot_armed_locked(self._clock_ms())
-            ):
-                try:
-                    diag = self._run_ticketed_cli_locked("shot", intent="disarm_shot_diag")
-                    if _cli_result_ok_clean(diag):
-                        summary = " | ".join(
-                            ln.strip()
-                            for ln in diag["output"].splitlines()
-                            if ln.strip().startswith(("shot state", "shot disarm"))
-                        )
-                        if summary:
-                            sys.stderr.write(f"[pitrac-boardd] auto-disarm diag: {summary}\n")
-                            sys.stderr.flush()
-                except Exception:
-                    pass
-            # Always send `shot disarm` on Protocol 5+ regardless of in-memory `shot_armed`,
-            # so MCU state is authoritative even across daemon restarts or state drift.
-            if self._capabilities.detected_dry_pass_arm and self._capabilities.ticketed_cli:
-                res = self._run_ticketed_cli_locked("shot disarm", intent="disarm_shot")
-                if not _cli_result_ok_clean(res) or res["output"].strip() != "shot IDLE.":
-                    return False
-            if self._dry_beam_owned and self._capabilities.ticketed_cli:
-                beam_res = self._run_ticketed_cli_locked("beam off", intent="disarm_shot_beam_off")
-                if not _cli_result_ok_clean(beam_res) or beam_res["output"].strip().lower() != "beam off":
-                    return False
-                self._dry_beam_owned = False
-            raw = link.status()
-            self._last_status = raw
-            self._last_status_ms = self._clock_ms()
-            if raw["fault"] != 0:
+        transport_fault = False
+        for _attempt in range(2):
+            try:
+                link = self._ensure_link_locked(for_stop=True)
+            except Exception:
+                self._drop_link_locked()
                 return False
-            self.leases.shot_armed = False
-            self.leases.armed_live = False
-            if (
-                not self.leases.reconcile_required
-                and not self._supervised_live_dirty
-                and not self._reconcile_latch_live_uncertain
-                and not self.journal.corrupt_on_load
-                and not self.journal.unresolved_records()
-            ):
-                self._clear_reconcile_latch_locked()
-            return True
-        except Exception:
-            self._drop_link_locked()
-            return False
+            try:
+                # If the MCU already disarmed itself (e.g. ARMED_DRIFT_FAULT or SETTLE_TIMEOUT),
+                # capture the board's `shot` diagnostic snapshot BEFORE `shot disarm` runs.
+                if (
+                    self.leases.shot_armed
+                    and self._capabilities.detected_dry_pass_arm
+                    and self._capabilities.ticketed_cli
+                    and not self._effective_shot_armed_locked(self._clock_ms())
+                ):
+                    try:
+                        diag = self._run_ticketed_cli_locked("shot", intent="disarm_shot_diag")
+                        if _cli_result_ok_clean(diag):
+                            summary = " | ".join(
+                                ln.strip()
+                                for ln in diag["output"].splitlines()
+                                if ln.strip().startswith(("shot state", "shot disarm"))
+                            )
+                            if summary:
+                                sys.stderr.write(f"[pitrac-boardd] auto-disarm diag: {summary}\n")
+                                sys.stderr.flush()
+                    except Exception:
+                        if self._link is None:
+                            raise pitrac_link.LinkError("Link dropped during shot diagnostic")
+                # Always send `shot disarm` on Protocol 5+ regardless of in-memory `shot_armed`,
+                # so MCU state is authoritative even across daemon restarts or state drift.
+                shot_ok = True
+                shot_persistence_err = False
+                if self._capabilities.detected_dry_pass_arm and self._capabilities.ticketed_cli:
+                    res = self._run_ticketed_cli_locked("shot disarm", intent="disarm_shot")
+                    if res["outcome"] == "unknown":
+                        raise pitrac_link.LinkError(res["why"] or "shot disarm transport outcome unknown")
+                    shot_persistence_err = bool(res.get("persistence_error"))
+                    shot_ok = _cli_result_ok_clean(res) and res["output"].strip() == "shot IDLE."
+                beam_persistence_err = False
+                if self._dry_beam_owned and self._capabilities.ticketed_cli:
+                    beam_res = self._run_ticketed_cli_locked("beam off", intent="disarm_shot_beam_off")
+                    if beam_res["outcome"] == "unknown":
+                        raise pitrac_link.LinkError(beam_res["why"] or "beam off transport outcome unknown")
+                    beam_persistence_err = bool(beam_res.get("persistence_error"))
+                    if not _cli_result_ok_clean(beam_res) or beam_res["output"].strip().lower() != "beam off":
+                        return False
+                if shot_persistence_err or beam_persistence_err:
+                    return False
+                raw = link.status()
+                self._last_status = raw
+                self._last_status_ms = self._clock_ms()
+                if raw["fault"] != 0 or not shot_ok:
+                    return False
+                if self._capabilities.ticketed_cli:
+                    self._dry_beam_owned = False
+                self.leases.shot_armed = False
+                self.leases.armed_live = False
+                if (
+                    not transport_fault
+                    and not self.leases.reconcile_required
+                    and not self._supervised_live_dirty
+                    and not self._reconcile_latch_live_uncertain
+                    and not self.journal.corrupt_on_load
+                    and not self.journal.unresolved_records()
+                ):
+                    self._clear_reconcile_latch_locked()
+                return not transport_fault
+            except (pitrac_link.LinkError, pitrac_link.WriteFailure, OSError) as exc:
+                storage_err = _is_storage_oserror(exc)
+                if storage_err:
+                    self.leases.flag_reconcile_required(f"Storage error verifying MCU idle: {exc}")
+                    return False
+                transport_fault = True
+                self._drop_link_locked()
+                self.leases.flag_reconcile_required(f"Transport error during shot disarm: {exc}")
+            except Exception:
+                self._drop_link_locked()
+                return False
+        return False
 
     def _retire_shot_session_locked(self) -> bool:
         # Per-shot idle is intentionally not a manual OFF. End of ownership is.
@@ -692,32 +812,68 @@ class BoardDaemonCore:
         self._live_applied_beam_duty_pct = None
         self._supervised_live_dirty = True
         self._workflow_gate = self._workflow_load = None
+        marker_ok = True
         try:
             self._write_reconcile_latch_locked(
                 "Supervised live OFF verification in progress",
                 live_uncertain=True,
             )
-        except OSError:
-            self._reconcile_latch_live_uncertain = True
+        except OSError as exc:
+            marker_ok = False
+            self.leases.flag_reconcile_required(f"Could not persist OFF obligation: {exc}")
         live_off = False
-        try:
-            self._ensure_link_locked()
-            res = self._run_ticketed_cli_locked("strobe live off", intent="supervised_cal_disarm")
-            live_off = _cli_result_ok_clean(res) and bool(re.search(
-                r"^(?:live OFF: gate 0, engine stopped|live mode was not armed\. Gate 0, engine stopped)",
-                res["output"], re.MULTILINE,
-            ))
-            # Manual strobe OFF is not the newer detected-live-shot capability.
-            # An unavailable or ambiguous status readback cannot retire this obligation.
-            if live_off:
-                check = self._run_ticketed_cli_locked("strobe live", intent="supervised_cal_verify_off")
-                live_off = (_cli_result_ok_clean(check) and not parse_strobe_live_status(check["output"])["live_armed"]
-                            and bool(re.search(r"^\s*live\s*:\s*OFF\b", check["output"], re.MULTILINE)))
-        except Exception:
-            self._drop_link_locked()
-        # Independently attempt both stops, including after a refused or lost OFF reply.
-        idle = self._disarm_and_verify_mcu_locked(force_cli_disarm=True)
-        verified = live_off and idle and not self.journal.unresolved_records()
+        transport_fault = False
+        open_failed = False
+        for _attempt in range(2):
+            try:
+                self._ensure_link_locked(for_stop=True)
+            except Exception as exc:
+                open_failed = True
+                transport_fault = True
+                self._drop_link_locked()
+                self.leases.flag_reconcile_required(f"Could not open serial port for live OFF: {exc}")
+                break
+            try:
+                res = self._run_ticketed_cli_locked("strobe live off", intent="supervised_cal_disarm")
+                if res["outcome"] == "unknown":
+                    raise pitrac_link.LinkError(res["why"] or "strobe live off transport outcome unknown")
+                live_off = _cli_result_ok_clean(res) and bool(re.search(
+                    r"^(?:live OFF: gate 0, engine stopped|live mode was not armed\. Gate 0, engine stopped)",
+                    res["output"], re.MULTILINE,
+                ))
+                # Manual strobe OFF is not the newer detected-live-shot capability.
+                # An unavailable or ambiguous status readback cannot retire this obligation.
+                if live_off:
+                    check = self._run_ticketed_cli_locked("strobe live", intent="supervised_cal_verify_off")
+                    if check["outcome"] == "unknown":
+                        live_off = False
+                        raise pitrac_link.LinkError(check["why"] or "strobe live readback transport outcome unknown")
+                    live_off = (_cli_result_ok_clean(check) and not parse_strobe_live_status(check["output"])["live_armed"]
+                                and bool(re.search(r"^\s*live\s*:\s*OFF\b", check["output"], re.MULTILINE)))
+                # Clean non-unknown refusal or storage failure: do not retry strobe live off blindly.
+                break
+            except (pitrac_link.LinkError, pitrac_link.WriteFailure, OSError) as exc:
+                storage_err = _is_storage_oserror(exc)
+                if storage_err:
+                    self.leases.flag_reconcile_required(f"Storage error verifying live OFF: {exc}")
+                    break
+                live_off = False
+                transport_fault = True
+                self._drop_link_locked()
+                self.leases.flag_reconcile_required(f"Transport error during live OFF: {exc}")
+            except Exception:
+                live_off = False
+                self._drop_link_locked()
+                break
+        # Independently attempt both stops whenever a serial link is open, including after a refused or lost OFF reply.
+        idle = False if open_failed else self._disarm_and_verify_mcu_locked(force_cli_disarm=True)
+        hardware_off = bool(live_off and idle)
+        verified = (
+            marker_ok
+            and hardware_off
+            and not transport_fault
+            and not self.journal.unresolved_records()
+        )
         if verified:
             if (
                 not self.leases.reconcile_required
@@ -749,19 +905,53 @@ class BoardDaemonCore:
                 f"Ticketed CLI requires Protocol 4 (image 1.23+); board speaks protocol {self._capabilities.protocol}",
             )
 
-        link = self._ensure_link_locked()
+        link = self._ensure_link_locked(for_stop=(command in _SAFETY_STOPS))
         chunks: list[str] = []
+        persistence_error = ""
 
         def on_ticket(session: int, ticket: int) -> None:
-            # Durably fsync BEFORE the first CLI command byte goes out on UART!
+            nonlocal persistence_error
             self.leases.last_ticket_session = session
-            self.journal.record_issued_before_send(session, ticket, intent=intent, command=command)
+            try:
+                with self._storage_io():
+                    self.journal.record_issued_before_send(session, ticket, intent=intent, command=command)
+            except OSError as exc:
+                # Disk failure must inhibit activation, never an idempotent hardware stop.
+                if command not in _SAFETY_STOPS:
+                    raise
+                persistence_error = f"Unjournaled safety stop {command}: {exc}"
+                self.leases.flag_reconcile_required(persistence_error)
+            run = self._live_once
+            if (run and run.phase != "ended" and command not in _SAFETY_STOPS
+                    and (session != run.session or self.leases.transport_epoch != run.epoch
+                         or self._clock_ms() >= run.deadline_ms)):
+                with self._storage_io():
+                    self.journal.mark_state(session, ticket, "NOT_SENT", "One-shot binding expired before command")
+                raise LeaseError("HANDOVER_EXPIRED", "Controller session or deadline changed before send")
             if pre_send_hook is not None:
                 pre_send_hook(session, ticket)
 
-        res = link.cli(command, out=chunks.append, on_ticket=on_ticket)
-        if res.session or res.ticket:
-            self.journal.update_from_cli_result(res.session, res.ticket, res)
+        try:
+            res = link.cli(command, out=chunks.append, on_ticket=on_ticket)
+        except LeaseError:
+            self._end_once_locked()
+            raise
+        if (res.session or res.ticket) and not persistence_error:
+            try:
+                with self._storage_io():
+                    self.journal.update_from_cli_result(res.session, res.ticket, res)
+            except OSError as exc:
+                if command not in _SAFETY_STOPS:
+                    raise
+                persistence_error = f"Could not journal safety stop result {command}: {exc}"
+                self.leases.flag_reconcile_required(persistence_error)
+        if res.outcome == "unknown":
+            self._drop_link_locked()
+            if (command in _SAFETY_STOPS or self._supervised_live_dirty or self.leases.shot_armed
+                    or self._dry_beam_owned or self._live_once is not None):
+                self.leases.flag_reconcile_required(
+                    f"Ambiguous CLI transport outcome ({res.outcome}) for '{command}': {res.why or 'unknown'}"
+                )
         return {
             "session": res.session,
             "ticket": res.ticket,
@@ -769,15 +959,280 @@ class BoardDaemonCore:
             "outcome": res.outcome,
             "status": res.status,
             "flags": res.flags,
-            "complete": res.complete,
-            "why": res.why,
+            "complete": res.complete and not persistence_error,
+            "persistence_error": bool(persistence_error),
+            "why": persistence_error or res.why,
             "output": "".join(chunks),
         }
 
-    def _wait_for_camera_release_locked(self) -> bool:
-        """Called only by acquire_lease with one level of _uart_lock held.
+    def _read_idle_diagnostic_locked(self, peer: PeerIdentity, params: Dict[str, Any]) -> Dict[str, Any]:
+        self.leases.authorize(peer, LeaseKind.MONITOR)
+        name = params.get("diagnostic")
+        if set(params) != {"diagnostic"} or not isinstance(name, str) or name not in _IDLE_READBACKS:
+            raise LeaseError("INVALID_DIAGNOSTIC", "Expected only diagnostic=shot_cfg or beam")
+        # Never preempt an owner or acquire SUPERVISED_CAL: its handover sends shot disarm.
+        if self.leases.is_monitor_paused() or self.leases.shot_armed or self.leases.armed_live:
+            raise LeaseError("LEASE_BUSY", "Readback requires an idle board with no exclusive lease")
+        if (self.leases.reconcile_required or self._supervised_live_dirty or self._reconcile_latch_live_uncertain
+                or self.journal.unresolved_records()):
+            raise LeaseError("RECONCILE_REQUIRED", "Cannot read settings with unresolved board state")
+        if self._link is None:
+            raise LeaseError("BOARD_UNAVAILABLE", "Wait for a healthy board connection before reading settings")
+        status = self._poll_status_locked(force_fresh=True)
+        if status["stale"] or status["fault_code"] != 0 or status["power_state"] != "RUNNING":
+            raise LeaseError("BOARD_NOT_READY", "Readback requires a healthy RUNNING board")
+        if self._fresh_live_attestation_valid:
+            raise LeaseError("LEASE_BUSY", "Readback unavailable during live attestation")
+        if name == "shot_cfg" and not self._capabilities.detected_dry_pass_arm:
+            raise LeaseError("CAPABILITY_UNAVAILABLE", "shot cfg requires Protocol 5")
+        result = self._run_ticketed_cli_locked(_IDLE_READBACKS[name], intent=f"diag_{name}")
+        output = result["output"]
+        if not _cli_result_ok_clean(result):
+            raise LeaseError("READBACK_FAILED", output.strip() or result["why"] or "Incomplete CLI response")
+        if name == "shot_cfg":
+            valid = re.search(r"^shot cfg\s*:\s*hand=(RH|LH)\b.*\bpath=\d+(?:\.\d+)? mm", output, re.MULTILINE)
+        else:
+            valid = re.search(r"^beam\s*:\s*(ON|off)\b", output, re.MULTILINE) and re.search(
+                r"^duty\s*:\s*\d+(?:\.\d+)?\s*%", output, re.MULTILINE
+            )
+        if not valid:
+            raise LeaseError("READBACK_FAILED", f"Unexpected {name} response: {output.strip() or 'empty'}")
+        return {"ok": True, "data": result}
 
-        The MCU has been disarmed. Reserve the handover, but do not hold
+    def _configure_optical_pilot_locked(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Set the optical-only pilot in RAM while the supervised owner holds the UART lock."""
+        path = params.get("path_hundredths_mm")
+        if (set(params) != {"path_hundredths_mm", "confirm_optical_pilot"}
+                or params.get("confirm_optical_pilot") is not True or type(path) is not int or not 1 <= path <= 100000):
+            raise LeaseError("INVALID_PARAMS", "Confirm optical pilot and supply 1..100000 hundredths of a mm")
+        if (self.leases.shot_armed or self.leases.armed_live or self._supervised_live_dirty
+                or self._reconcile_latch_live_uncertain or self.journal.unresolved_records()):
+            raise LeaseError("BOARD_NOT_READY", "Resolve outstanding board operations before configuring detection")
+        status = self._poll_status_locked(force_fresh=True)
+        if status["stale"] or status["fault_code"] or status["power_state"] != "RUNNING" or self.leases.reconcile_required:
+            raise LeaseError("BOARD_NOT_READY", "A healthy RUNNING board is required")
+        if not self._capabilities.shot_mic_telemetry:
+            raise LeaseError("CAPABILITY_UNAVAILABLE", "Optical pilot requires firmware 1.72 or newer")
+
+        def checked(command: str, pattern: str) -> Dict[str, Any]:
+            res = self._run_ticketed_cli_locked(command, intent="optical_pilot")
+            if not _cli_result_ok_clean(res) or not re.search(pattern, res["output"], re.MULTILINE):
+                raise LeaseError("PILOT_UNVERIFIED", f"{command}: {res['output'].strip() or res['why']}; "
+                                 "settings may be partially applied; check shot cfg before proceeding")
+            return res
+
+        live = checked("strobe live", r"^\s*live\s*:\s*OFF\b")
+        if _RE_LIVE_ARMED.search(live["output"]):
+            raise LeaseError("BOARD_NOT_READY", "LIVE mode is not confirmed off")
+        checked("shot", r"^shot state\s*:\s*IDLE \(dry\)\s*$")
+        checked("beam", r"^beam\s*:\s*off\s*$")
+        self._invalidate_live_attestation_locked()
+        self._live_applied_beam_duty_pct = None
+        mm = f"{path // 100}.{path % 100:02d}"
+        checked("shot cfg clip hybrid", r"^shot cfg updated \(runtime-only; not persisted in flash\)\.")
+        checked("shot mic off", r"^shot mic updated \(runtime-only\): off\b")
+        checked(f"detect path {mm}", rf"^beam path <- {re.escape(mm)} mm\s*$")
+        result = checked("shot cfg", rf"^shot cfg\s*:.*\bclip=hybrid\b.*\bmic=off path={re.escape(mm)} mm\s*$")
+        return {"ok": True, "data": result}
+
+    def _once_status_locked(self, now: int) -> Optional[Dict[str, Any]]:
+        run = self._live_once
+        if run is None:
+            return None
+        return {
+            "phase": run.phase, "request_id": run.request_id,
+            "remaining_ms": max(0, run.deadline_ms - now), "beam_duty_pct": run.duty,
+            "require_ready_ball": run.ready_ball,
+        }
+
+    def _once_phase_locked(self, run: _LiveOnce, phase: str, seconds: int) -> None:
+        # A stalled socket must not keep a solved manual LIVE session open.
+        request_id = secrets.token_hex(16)
+
+        def expire() -> None:
+            with self._uart_lock:
+                if self._live_once is run and run.request_id == request_id:
+                    self._end_once_locked()
+
+        timer = threading.Timer(seconds, expire)
+        timer.daemon = True
+        timer.start()
+        if run.timer:
+            run.timer.cancel()
+        run.timer = timer
+        run.deadline_ms = self._clock_ms() + seconds * 1000
+        run.phase, run.request_id = phase, request_id
+        self._calibration_view = None
+        if phase == "calibrating":
+            # Publish a non-authorizing snapshot for the reserved camera while a
+            # long calibration ticket owns the UART. No mutable gates are shared.
+            status = self._poll_status_locked(force_fresh=False)
+            status["stale"] = True
+            status["gates"] = {k: False if k.startswith("can_") else v for k, v in status["gates"].items()}
+            self._calibration_view = (run.camera.owner, run.deadline_ms, status)
+
+    def _end_once_locked(
+        self,
+        *,
+        reverify_if_ended: bool = True,
+        verify_hardware_if_ended: bool = False,
+    ) -> bool:
+        run = self._live_once
+        if run is None:
+            return False
+        dirty = bool(
+            not run.verified_off
+            or self.leases.reconcile_required
+            or self._supervised_live_dirty
+            or self._reconcile_latch_live_uncertain
+            or self.leases.shot_armed
+        )
+        if run.phase == "ended":
+            if not dirty:
+                if verify_hardware_if_ended:
+                    verified = self._disarm_supervised_cal_and_verify_locked() and not self.leases.reconcile_required
+                    run.verified_off = verified
+                    return verified
+                return True
+            if not reverify_if_ended:
+                return False
+            verified = self._disarm_supervised_cal_and_verify_locked() and not self.leases.reconcile_required
+            run.verified_off = verified
+            return verified
+        if run.timer:
+            run.timer.cancel()
+        # Keep the spent reservation until its lease is released. Never let a retry
+        # fall through to the ordinary continuous LIVE path on the same connection.
+        run.phase, run.request_id, run.deadline_ms = "ended", "", 0
+        self._calibration_view = None
+        self._invalidate_live_attestation_locked()
+        verified = self._disarm_supervised_cal_and_verify_locked() and not self.leases.reconcile_required
+        run.verified_off = verified
+        return verified
+
+    def _io_failure_locked(self, exc: Exception) -> None:
+        storage_err = _is_storage_oserror(exc)
+        active = self._live_once is not None and self._live_once.phase != "ended"
+        live = self._supervised_live_dirty or self._reconcile_latch_live_uncertain or self.leases.armed_live
+        if not storage_err:
+            # Drop dead/failed transport (including raw serial OSError such as EIO) before retrying stops.
+            self._drop_link_locked()
+        if active or live or self.leases.shot_armed:
+            self.leases.flag_reconcile_required(f"Controller or persistence error during session: {exc}")
+            if active:
+                self._end_once_locked()
+            elif live:
+                self._disarm_supervised_cal_and_verify_locked()
+            else:
+                self._disarm_and_verify_mcu_locked()
+        self._drop_link_locked()
+
+    @contextmanager
+    def _request_lock(self, peer: PeerIdentity, op: str) -> Iterator[Optional[Dict[str, Any]]]:
+        if op == "get_status":
+            while not self._uart_lock.acquire(timeout=0.05):
+                view = self._calibration_view
+                if view and view[0].same_connection(peer):
+                    _, deadline, snapshot = view
+                    now = self._clock_ms()
+                    if now >= deadline:
+                        raise LeaseError("HANDOVER_EXPIRED", "Calibration deadline elapsed")
+                    yield {**snapshot, "age_ms": max(0, now - snapshot["observed_monotonic_ms"]),
+                           "live_once": {**snapshot["live_once"], "remaining_ms": deadline - now}}
+                    return
+        else:
+            self._uart_lock.acquire()
+        try:
+            yield None
+        except (pitrac_link.LinkError, pitrac_link.WriteFailure, OSError) as exc:
+            self._io_failure_locked(exc)
+            raise
+        except (LeaseError, ValueError, TypeError, OverflowError):
+            run = self._live_once
+            owner = self.leases.exclusive_lease
+            if (run and run.phase == "calibrating" and owner and owner.owner.same_connection(peer)
+                    and op in ("run_supervised_cli", "handover_live_once")):
+                self._end_once_locked()
+            raise
+        finally:
+            self._uart_lock.release()
+
+    def _return_ended_camera_locked(self, peer: PeerIdentity, *, verified_off: Optional[bool] = None) -> bool:
+        run = self._live_once
+        current = self.leases.exclusive_lease
+        if (run and run.phase == "ended" and current and current.kind == LeaseKind.SUPERVISED_CAL
+                and current.owner.same_connection(peer) and self._cameras_ready_owner
+                and self._cameras_ready_owner.same_connection(run.camera.owner)):
+            ok = self._end_once_locked() if verified_off is None else bool(verified_off)
+            if ok:
+                # Keep the OFF receipt and spent lease available until the LM retires.
+                self.leases.return_supervised_lease(peer, run.camera)
+                return True
+        return False
+
+    def _check_once_locked(self, run: _LiveOnce) -> None:
+        if (run.phase == "ended" or self._clock_ms() >= run.deadline_ms
+                or run.epoch != self.leases.transport_epoch or self._link is None
+                or self.leases.reconcile_required or self.journal.unresolved_records()
+                or run.duty != self._beam_duty_pct or not self._cameras_ready
+                or not self._cameras_ready_owner or not run.camera.owner.same_connection(self._cameras_ready_owner)):
+            self._end_once_locked()
+            raise LeaseError("HANDOVER_EXPIRED", "Single-shot session closed; stop LM and start a new session")
+
+    def _register_once_locked(self, peer: PeerIdentity, params: Dict[str, Any]) -> Dict[str, Any]:
+        lease = self.leases.exclusive_lease
+        if not lease or lease.kind != LeaseKind.SHOT_SESSION or not lease.owner.same_connection(peer):
+            raise LeaseError("LEASE_REQUIRED", "Only the current camera owner can request one shot")
+        if (self._live_once or self.leases.shot_armed or self.leases.armed_live or self._supervised_live_dirty
+                or self._reconcile_latch_live_uncertain or self._dry_beam_owned or self.leases.reconcile_required
+                or not self._cameras_ready_owner or not self._cameras_ready_owner.same_connection(peer)
+                or not self._cameras_ready or self.journal.unresolved_records()):
+            raise LeaseError("BOARD_NOT_READY", "A new, idle camera session is required")
+        duty, ready = params.get("beam_duty_pct"), params.get("require_ready_ball")
+        if type(duty) is not int or not 2 <= duty <= 25 or duty != self._beam_duty_pct or type(ready) is not bool:
+            raise LeaseError("INVALID_PARAMS", "LM duty and P6 policy must be explicit and duty synchronized")
+        status = self._poll_status_locked()
+        if (status["stale"] or status["fault_code"] or status["power_state"] != "RUNNING"
+                or not self._capabilities.live_strobe_attestation or not self._capabilities.shot_mic_telemetry):
+            raise LeaseError("BOARD_NOT_READY", "Healthy LIVE-capable board required")
+        off = self._run_ticketed_cli_locked("strobe live", intent="single_shot_precheck")
+        if (not _cli_result_ok_clean(off) or _RE_LIVE_ARMED.search(off["output"])
+                or not re.search(r"^\s*live\s*:\s*OFF\b", off["output"], re.MULTILINE)):
+            raise LeaseError("LIVE_NOT_OFF", "Verify manual LIVE off before starting a one-shot session")
+        self._invalidate_live_attestation_locked()
+        run = _LiveOnce(lease, self.leases.transport_epoch, duty, ready, session=off["session"])
+        self._once_phase_locked(run, "waiting", 120)
+        self._live_once = run
+        return {"ok": True, "data": {"waiting": True}}
+
+    def _once_evidence_locked(self, run: _LiveOnce, result: Dict[str, Any]) -> bool:
+        live_ok = bool(
+            _cli_result_ok_clean(result) and result["session"] == run.session
+            and self._live_applied_beam_duty_pct == run.duty and self._supervised_live_dirty
+            and self._reconcile_latch_live_uncertain and _matches_once_solve(run, result["output"])
+        )
+        if not live_ok:
+            return False
+        # A stored solve and a nonzero cap alone do not prove the DAC is still at that solve.
+        hw = self._run_ticketed_cli_locked("strobe", intent="one_shot_gate_readback")
+        level = run.solved_level
+        self._check_once_locked(run)
+        output = hw["output"]
+        return bool(
+            _cli_result_ok_clean(hw) and hw["session"] == run.session and _matches_once_solve(run, output)
+            and _status_field(output, "strobe").startswith("*** LIVE ***")
+            and re.fullmatch(r"up \(state RUNNING\)\s+fault none\s+pi PRESENT", _status_field(output, "rail"))
+            and re.fullmatch(r"SIO output, driven 0, pad 0\s+-> U5 pulse limiter armed", _status_field(output, "GPIO27"))
+            and _status_field(output, "A7").startswith("GPIO12 ready LED on SIO")
+            and re.fullmatch(r"idle\b.*\bGPIO25 SIO, pad 0", _status_field(output, "engine"))
+            and re.fullmatch(rf"level {level} of \d+ \([0-9.]+ %\)\s+hw compare {level}\s+GPIO28 PWM",
+                             _status_field(output, "gate DAC"))
+        )
+
+    def _wait_for_camera_release_locked(self) -> bool:
+        """Called by lease handover or idle poweroff with one level of _uart_lock held.
+
+        Reserve the handover, but do not hold
         the dispatcher lock while systemctl waits for LM's shutdown RPCs.
         """
         if self._stop_lm_fn is None:
@@ -804,7 +1259,9 @@ class BoardDaemonCore:
             return {"ok": False, "error": "INVALID_PARAMS", "message": "params must be an object"}
 
         try:
-            with self._uart_lock:
+            with self._request_lock(peer, op) as snapshot:
+                if snapshot is not None:
+                    return {"ok": True, "data": snapshot}
                 if self._camera_handover_pending:
                     current = self.leases.exclusive_lease
                     is_lm_owner = (current is not None and current.kind == LeaseKind.SHOT_SESSION
@@ -813,6 +1270,64 @@ class BoardDaemonCore:
                                    (op == "set_cameras_ready" and params.get("ready") is False))
                     if not (is_lm_owner and is_teardown):
                         raise LeaseError("HANDOVER_IN_PROGRESS", "Waiting for LM exit and camera release")
+                run = self._live_once
+                if run and run.phase != "ended" and self._clock_ms() >= run.deadline_ms:
+                    self._end_once_locked()
+                if op == "register_live_once":
+                    return self._register_once_locked(peer, params)
+                if op == "confirm_live_once":
+                    self.leases.authorize(peer, LeaseKind.SUPERVISED_CAL)
+                    if (not run or run.phase != "confirm" or params.get("confirm_one_shot") is not True
+                            or params.get("request_id") != run.request_id or self.leases.exclusive_lease is not run.camera):
+                        raise LeaseError("CONFIRMATION_REQUIRED", "Confirm the current pending shot only")
+                    self._check_once_locked(run)
+                    status = self._poll_status_locked()
+                    if status["stale"] or status["fault_code"] or status["power_state"] != "RUNNING":
+                        self._end_once_locked()
+                        raise LeaseError("BOARD_NOT_READY", "No fresh, healthy board status")
+                    self._check_once_locked(run)
+                    self._once_phase_locked(run, "approved", 30)
+                    return {"ok": True, "data": {"approved": True}}
+                if op == "handover_live_once":
+                    lease = self.leases.exclusive_lease
+                    if (not run or run.phase != "calibrating" or not lease or lease.kind != LeaseKind.SUPERVISED_CAL
+                            or lease.lease_id != params.get("lease_id") or not lease.owner.same_connection(peer)
+                            or not run.solved_level):
+                        raise LeaseError("HANDOVER_REFUSED", "A verified solve on this supervised connection is required")
+                    self._check_once_locked(run)
+                    status = self._poll_status_locked()
+                    if status["stale"] or status["fault_code"] or status["power_state"] != "RUNNING":
+                        self._end_once_locked()
+                        raise LeaseError("BOARD_NOT_READY", "No fresh, healthy board status")
+                    evidence = self._run_ticketed_cli_locked("strobe live", intent="handover_live_once")
+                    self._check_once_locked(run)
+                    if not self._once_evidence_locked(run, evidence):
+                        self._end_once_locked()
+                        raise LeaseError("HANDOVER_REFUSED", "Current LIVE evidence does not match the supervised solve")
+                    self._invalidate_live_attestation_locked()
+                    self.leases.return_supervised_lease(peer, run.camera)
+                    # The durable LIVE teardown obligation follows the original camera
+                    # connection. An ambiguous web response cannot authorize an arm.
+                    self._once_phase_locked(run, "confirm", 30)
+                    return {"ok": True, "data": {"awaiting_confirmation": True}}
+                if run and op in ("set_beam_duty", "trigger_dry_test", "configure_optical_pilot", "run_diagnostic"):
+                    raise LeaseError("LEASE_BUSY", "Stop the one-shot session before changing board settings")
+                if run and op in ("reconcile", "disarm_shot", "disarm_live_for_sleep", "set_cameras_ready"):
+                    if op == "set_cameras_ready" and params.get("ready") is not False:
+                        raise LeaseError("LEASE_BUSY", "Camera readiness is bound to the original one-shot owner")
+                    if op == "reconcile":
+                        if peer.role not in (PeerRole.CAM, PeerRole.WEB, PeerRole.BOARD):
+                            raise LeaseError("PERMISSION_DENIED", "Unauthorized peer")
+                    elif not run.camera.owner.same_connection(peer):
+                        raise LeaseError("LEASE_REQUIRED", "Not the reserved camera owner")
+                    verified_off = self._end_once_locked(
+                        reverify_if_ended=(op != "set_cameras_ready"),
+                        verify_hardware_if_ended=(op in ("disarm_shot", "disarm_live_for_sleep", "reconcile")),
+                    )
+                    if op in ("disarm_shot", "disarm_live_for_sleep"):
+                        if not verified_off:
+                            raise LeaseError("DISARM_VERIFY_FAILED", self.leases.reconcile_reason or "LIVE OFF unverified")
+                        return {"ok": True, "data": {"disarmed": True, "live_off": True, "verified": True}}
                 if op == "get_status":
                     # Monitor polling pauses UART writes during exclusive maintenance/OTA leases,
                     # returning honest busy/age metadata; SHOT_SESSION gets its own fresh status feed!
@@ -878,6 +1393,10 @@ class BoardDaemonCore:
                     return {"ok": True, "data": link.shot_mic()}
 
                 if op == "verify_live_readiness":
+                    if run:
+                        self._check_once_locked(run)
+                        if run.phase != "approved" or not run.camera.owner.same_connection(peer):
+                            raise LeaseError("HANDOVER_PENDING", "Only the confirmed one-shot owner may attest")
                     if peer.role not in (PeerRole.CAM, PeerRole.WEB, PeerRole.BOARD):
                         raise LeaseError("PERMISSION_DENIED", "Unauthorized peer for verify_live_readiness")
                     self._ensure_link_locked()
@@ -889,13 +1408,15 @@ class BoardDaemonCore:
                     if self.leases.reconcile_required:
                         raise LeaseError("RECONCILE_REQUIRED", self.leases.reconcile_reason)
                     st_fresh = self._poll_status_locked(force_fresh=True)
-                    if st_fresh["stale"] or st_fresh["fault_code"] != 0:
+                    if st_fresh["stale"] or st_fresh["fault_code"] != 0 or st_fresh["power_state"] != "RUNNING":
                         self._invalidate_live_attestation_locked()
+                        if run:
+                            self._end_once_locked()
                         return {
                             "ok": True,
                             "data": {
                                 "attested": False,
-                                "reason": f"Board status not healthy (stale={st_fresh['stale']}, fault={st_fresh['fault']})",
+                                "reason": f"Board not ready ({st_fresh['power_state']}, stale={st_fresh['stale']}, fault={st_fresh['fault']})",
                                 "status": st_fresh,
                             },
                         }
@@ -905,12 +1426,18 @@ class BoardDaemonCore:
                         _cli_result_ok_clean(cli_res)
                         and parsed["ready_for_live_shot"]
                     )
+                    if run:
+                        self._check_once_locked(run)
+                        ok_live = ok_live and self._once_evidence_locked(run, cli_res)
+                        if not ok_live:
+                            self._end_once_locked()
                     if ok_live:
                         self._fresh_live_attestation_valid = True
                         self._live_attestation_epoch = self.leases.transport_epoch
                         self._live_attestation_ms = self._clock_ms()
                     else:
                         self._invalidate_live_attestation_locked()
+                        self._live_applied_beam_duty_pct = None
                     return {
                         "ok": True,
                         "data": {
@@ -936,6 +1463,15 @@ class BoardDaemonCore:
 
                 if op == "acquire_lease":
                     kind = LeaseKind(str(params.get("kind", "")))
+                    lending = "live_once_id" in params
+                    if lending:
+                        if (not run or run.phase != "waiting" or kind != LeaseKind.SUPERVISED_CAL
+                                or params["live_once_id"] != run.request_id or params.get("require_camera_release")
+                                or self.leases.exclusive_lease is not run.camera):
+                            raise LeaseError("HANDOVER_REFUSED", "No matching waiting camera session")
+                        self._check_once_locked(run)
+                    elif run and kind != LeaseKind.MONITOR:
+                        raise LeaseError("LEASE_BUSY", "Stop the one-shot session before switching owners")
                     prev_kind = self.leases.exclusive_lease.kind if self.leases.exclusive_lease else None
                     lease = self.leases.acquire(
                         peer,
@@ -946,7 +1482,9 @@ class BoardDaemonCore:
                     )
                     if lease.kind in (LeaseKind.SUPERVISED_CAL, LeaseKind.OTA_UPDATE) and prev_kind != lease.kind:
                         self._workflow_gate = self._workflow_load = None
-                    if prev_kind == LeaseKind.SHOT_SESSION and lease.kind != LeaseKind.SHOT_SESSION:
+                    if lending and run:
+                        self._once_phase_locked(run, "calibrating", 45)
+                    elif prev_kind == LeaseKind.SHOT_SESSION and lease.kind not in (LeaseKind.SHOT_SESSION, LeaseKind.MONITOR):
                         self._cameras_ready = False
                         self._cameras_ready_owner = None
                     return {
@@ -955,11 +1493,19 @@ class BoardDaemonCore:
                             "lease_id": lease.lease_id,
                             "kind": lease.kind.value,
                             "acquired_monotonic_ms": lease.acquired_monotonic_ms,
+                            "live_once": lending,
                         },
                     }
 
                 if op == "release_lease":
                     lease_id = str(params.get("lease_id", ""))
+                    current = self.leases.exclusive_lease
+                    release_once = bool(run and current and current.lease_id == lease_id
+                                        and current.owner.same_connection(peer))
+                    if release_once:
+                        verified_off = self._end_once_locked()
+                        if self._return_ended_camera_locked(peer, verified_off=verified_off):
+                            return {"ok": True, "data": {"released": lease_id}}
                     releasing_shot = (
                         self.leases.exclusive_lease is not None
                         and self.leases.exclusive_lease.lease_id == lease_id
@@ -972,7 +1518,9 @@ class BoardDaemonCore:
                         supervised_disarm_and_verify_fn=self._disarm_supervised_cal_and_verify_locked,
                         supervised_live_dirty=self._supervised_live_dirty,
                     )
-                    if releasing_shot:
+                    if release_once:
+                        self._live_once = None
+                    if releasing_shot or release_once:
                         self._cameras_ready = False
                         self._cameras_ready_owner = None
                     if self.leases.reconcile_required:
@@ -995,6 +1543,11 @@ class BoardDaemonCore:
                     if type(params.get("strobe_live", False)) is not bool:
                         raise LeaseError("INVALID_PARAMS", "strobe_live must be boolean")
                     live = params.get("strobe_live") is True
+                    if run:
+                        self._check_once_locked(run)
+                        if (run.phase != "approved" or not run.camera.owner.same_connection(peer)
+                                or not live or params.get("beam_duty_pct") != run.duty):
+                            raise LeaseError("ARM_BLOCKED", "Single-shot arm not authorized or already consumed")
                     self._ensure_link_locked()
                     if not self._capabilities.detected_dry_pass_arm:
                         raise LeaseError(
@@ -1007,10 +1560,14 @@ class BoardDaemonCore:
                             "Cameras must report ready via set_cameras_ready before arming a shot",
                         )
                     st_fresh = self._poll_status_locked(force_fresh=True)
-                    if not st_fresh["reachable"] or st_fresh["stale"] or st_fresh["fault_code"] != 0 or self.leases.reconcile_required:
+                    if (not st_fresh["reachable"] or st_fresh["stale"] or st_fresh["fault_code"] != 0
+                            or st_fresh["power_state"] != "RUNNING" or self.leases.reconcile_required):
+                        self._invalidate_live_attestation_locked()
+                        if run:
+                            self._end_once_locked()
                         raise LeaseError(
                             "BOARD_NOT_READY",
-                            f"Fresh fault-free board status required before arming "
+                            f"Fresh fault-free RUNNING status required before arming ({st_fresh['power_state']}) "
                             f"(reachable={st_fresh['reachable']}, stale={st_fresh['stale']}, fault={st_fresh['fault']})",
                         )
                     if not st_fresh["gates"]["can_arm_dry"]:
@@ -1037,7 +1594,7 @@ class BoardDaemonCore:
                     if live:
                         # Firmware blocks `beam duty` while `strobe live` is armed (cli.c).
                         # Never claim or arm an inconsistent/unverified LIVE beam duty.
-                        if explicit_duty and self._live_applied_beam_duty_pct != eff_duty_pct:
+                        if (explicit_duty or eff_duty_pct != 25) and self._live_applied_beam_duty_pct != eff_duty_pct:
                             raise LeaseError(
                                 "BEAM_DUTY_MISMATCH",
                                 f"Requested LIVE beam_duty_pct={eff_duty_pct}% does not match verified "
@@ -1054,6 +1611,12 @@ class BoardDaemonCore:
                                 f"LIVE strobe was armed at {self._live_applied_beam_duty_pct}% beam duty, "
                                 f"not configured {self._beam_duty_pct}%; re-run supervised live arm.",
                             )
+                    if run:
+                        self._check_once_locked(run)
+                        if self.leases.last_ticket_session != run.session:
+                            self._end_once_locked()
+                            raise LeaseError("HANDOVER_REFUSED", "Controller session changed")
+                        self._once_phase_locked(run, "consumed", 60)
                     # Persist arm obligation BEFORE sending beam/arm bytes so a crash or restart
                     # before verified disarm always latches RECONCILE_REQUIRED on next boot.
                     self._write_reconcile_latch_locked(
@@ -1102,6 +1665,12 @@ class BoardDaemonCore:
                         self.leases.flag_reconcile_required("Shot ARM acknowledgment lost")
                         raise
                     out_text = cli_res["output"]
+                    if run and (self._clock_ms() >= run.deadline_ms or not _cli_result_ok_clean(cli_res)
+                                or cli_res["session"] != run.session
+                                or not re.search(rf"^shot SETTLING \(LIVE, .*gate level {run.solved_level},",
+                                                 cli_res["output"], re.MULTILINE)):
+                        self._end_once_locked()
+                        raise LeaseError("ARM_UNVERIFIED", "Single-shot arm acknowledgement invalid; not retrying")
                     if not _cli_result_ok_clean(cli_res):
                         if cli_res.get("outcome") not in ("not sent", "not run", "cancelled") and not cli_res.get("complete"):
                             self.leases.flag_reconcile_required("Shot ARM evidence incomplete")
@@ -1200,7 +1769,7 @@ class BoardDaemonCore:
                     ):
                         raise LeaseError("LEASE_REQUIRED", "Caller must hold active SHOT_SESSION lease")
                     ok = self._disarm_supervised_cal_and_verify_locked()
-                    if not ok:
+                    if not ok or self.leases.reconcile_required or self._supervised_live_dirty or self.leases.shot_armed:
                         raise LeaseError("DISARM_VERIFY_FAILED", "Could not verify live strobe OFF and MCU idle for sleep")
                     return {"ok": True, "data": {"disarmed": True, "live_off": True, "verified": True}}
 
@@ -1221,14 +1790,15 @@ class BoardDaemonCore:
                         if not self._wait_for_camera_release_locked():
                             raise LeaseError("LM_STOP_FAILED", "Failed to stop pitrac-lm and release camera.lock")
                     cur_after = self.leases.exclusive_lease
-                    if cur_after is not None and cur_after.kind in (LeaseKind.OTA_UPDATE, LeaseKind.SUPERVISED_CAL):
+                    if cur_after is not None:
                         raise LeaseError(
                             "LEASE_BUSY",
                             f"Cannot power off while {cur_after.kind.value} lease is active",
                         )
                     if self._capabilities.ticketed_cli:
                         ok_disarm = self._disarm_supervised_cal_and_verify_locked()
-                        if not ok_disarm:
+                        if (not ok_disarm or self.leases.reconcile_required
+                                or self._supervised_live_dirty or self.leases.shot_armed):
                             raise LeaseError(
                                 "DISARM_VERIFY_FAILED",
                                 "Refusing idle poweroff: could not verify strobe live OFF and MCU idle",
@@ -1259,7 +1829,7 @@ class BoardDaemonCore:
                 if op == "disarm_shot":
                     self.leases.authorize(peer, LeaseKind.SHOT_SESSION)
                     ok = self._disarm_and_verify_mcu_locked(force_cli_disarm=True)
-                    if not ok:
+                    if not ok or self.leases.reconcile_required or self._supervised_live_dirty:
                         self.leases.flag_reconcile_required("Explicit disarm_shot could not verify MCU idle")
                         raise LeaseError("DISARM_VERIFY_FAILED", "Could not verify MCU disarmed/idle")
                     return {"ok": True, "data": {"disarmed": True, "verified": True}}
@@ -1269,7 +1839,16 @@ class BoardDaemonCore:
                         raise LeaseError("PERMISSION_DENIED", "Unauthorized peer for reconcile")
                     link = self._ensure_link_locked()
                     if self._capabilities.ticketed_cli and self.journal.unresolved_records():
-                        self.journal.reconcile_pending(link.cli_cancel)
+                        def _cancel_serial(session: int, ticket: int) -> Any:
+                            try:
+                                return link.cli_cancel(session, ticket)
+                            except OSError as exc:
+                                if isinstance(exc, (pitrac_link.LinkError, pitrac_link.WriteFailure)):
+                                    raise
+                                raise pitrac_link.LinkError(f"Serial error during cli_cancel: {exc}") from exc
+
+                        with self._storage_io():
+                            self.journal.reconcile_pending(_cancel_serial)
                     cleared_soft_fault: Optional[str] = None
                     if bool(params.get("clear_soft_fault", True)) and self._capabilities.ticketed_cli:
                         pre = link.status()
@@ -1302,7 +1881,8 @@ class BoardDaemonCore:
                     # Clear durable barriers BEFORE releasing the in-memory latch so a failed
                     # marker removal keeps reconcile_required raised.
                     if self.journal.corrupt_on_load:
-                        self.journal.clear_recovery_marker()
+                        with self._storage_io():
+                            self.journal.clear_recovery_marker()
                     self._clear_reconcile_latch_locked()
                     self.leases.clear_reconcile(mcu_verified_idle=True, detail="reconcile RPC")
                     self._supervised_live_dirty = False
@@ -1314,6 +1894,9 @@ class BoardDaemonCore:
                             "status": self._poll_status_locked(force_fresh=True),
                         },
                     }
+
+                if op == "read_idle_diagnostic":
+                    return self._read_idle_diagnostic_locked(peer, params)
 
                 if op == "run_diagnostic":
                     self.leases.authorize(peer, LeaseKind.SUPERVISED_CAL)
@@ -1335,7 +1918,7 @@ class BoardDaemonCore:
                         self._invalidate_live_attestation_locked()
                     return {"ok": True, "data": res}
 
-                if op == "run_supervised_cli":
+                if op in ("run_supervised_cli", "configure_optical_pilot"):
                     self.leases.authorize(peer, LeaseKind.SUPERVISED_CAL)
                     if (
                         self.leases.exclusive_lease is None
@@ -1343,6 +1926,8 @@ class BoardDaemonCore:
                         or not self.leases.exclusive_lease.owner.same_connection(peer)
                     ):
                         raise LeaseError("LEASE_REQUIRED", "SUPERVISED_CAL lease required")
+                    if op == "configure_optical_pilot":
+                        return self._configure_optical_pilot_locked(params)
                     cmd = str(params.get("command", ""))
                     intent = str(params.get("intent", "supervised_cal"))
                     # Procedural 30% open-load guard when caller supplies staircase readback
@@ -1354,11 +1939,23 @@ class BoardDaemonCore:
                         if stop_msg is not None:
                             raise LeaseError("OPEN_LOAD_STOP", stop_msg)
                     if _is_live_off_command(cmd):
-                        verified = self._disarm_supervised_cal_and_verify_locked()
+                        if run:
+                            verified = self._end_once_locked(verify_hardware_if_ended=True)
+                        else:
+                            verified = (
+                                self._disarm_supervised_cal_and_verify_locked()
+                                and not self.leases.reconcile_required
+                                and not self._supervised_live_dirty
+                                and not self.leases.shot_armed
+                            )
                         return {"ok": verified, "data": {"disarmed": verified},
                                 **({} if verified else {"error": "DISARM_UNVERIFIED"})}
                     if self.leases.reconcile_required:
                         raise LeaseError("RECONCILE_REQUIRED", self.leases.reconcile_reason)
+                    if run:
+                        self._check_once_locked(run)
+                        if run.phase != "calibrating" or run.solved_level:
+                            raise LeaseError("HANDOVER_REFUSED", "One-shot calibration closed")
                     # Only the typed cockpit operations may cross the web/board boundary.
                     # Derive progression and load proof from MCU tickets, not caller telemetry.
                     gate = re.fullmatch(r"strobe gate ([0-9]{1,2})", cmd)
@@ -1366,6 +1963,13 @@ class BoardDaemonCore:
                     solve = re.fullmatch(r"strobe cal ([2-9]\.[0-9])", cmd)
                     profile = re.fullmatch(r"strobe prof (?:driver|putter|(?:short|mixed) [0-9]{1,3}\.[0-9]|lut [0-9]{1,3}\.[0-9] (?:rh|lh))", cmd)
                     arm = cmd == "strobe live on confirm"
+                    if run:
+                        if not (arm or gate or solve or cmd in ("beam off", "adc 0 4096", "strobe pulse 20")):
+                            raise LeaseError("FORBIDDEN_COMMAND", "Only one-shot calibration operations are allowed")
+                        if arm:
+                            if run.arm_attempted:
+                                raise LeaseError("ARM_BLOCKED", "Calibration already attempted")
+                            run.arm_attempted = True
                     if not (arm or gate or pulse or solve or profile or cmd in ALLOWED_DIAGNOSTIC_COMMANDS.values() or cmd == "beam off"):
                         raise LeaseError("FORBIDDEN_COMMAND", "Not a supported supervised workflow operation")
                     if gate:
@@ -1389,7 +1993,7 @@ class BoardDaemonCore:
                         )
                         # Firmware blocks `beam` commands once `strobe live` is armed (cli.c)
                         # and boots at 2 % duty (beam.c). Set operating duty (beam stays OFF)
-                        # right before entering live mode so later `shot arm live` runs at 25 %.
+                        # right before entering live mode at the configured operating duty.
                         duty_res = self._run_ticketed_cli_locked(
                             f"beam duty {self._beam_duty_pct}",
                             intent="supervised_pre_live_beam_duty",
@@ -1399,9 +2003,19 @@ class BoardDaemonCore:
                                 "BOARD_REFUSED",
                                 duty_res["output"].strip() or f"MCU refused 'beam duty {self._beam_duty_pct}' before live arm",
                             )
+                        if run and (duty_res["session"] != run.session or not re.search(
+                                rf"^duty <- {run.duty}\.00 %\s+\(level \d+ of \d+, on the pin\)", duty_res["output"], re.MULTILINE)):
+                            raise LeaseError("BEAM_DUTY_MISMATCH", "Missing supervised beam duty acknowledgement")
                     if not _is_readonly_cli_command(cmd):
                         self._invalidate_live_attestation_locked()
                     res = self._run_ticketed_cli_locked(cmd, intent=intent)
+                    if cmd == "beam off" and not _cli_result_ok_clean(res):
+                        raise LeaseError("DISARM_VERIFY_FAILED", res["why"] or "Beam OFF unverified")
+                    if run:
+                        self._check_once_locked(run)
+                        if res["session"] != run.session or not _cli_result_ok_clean(res):
+                            self._end_once_locked()
+                            raise LeaseError("HANDOVER_REFUSED", "Incomplete or out-of-session calibration ticket")
                     if cmd == "strobe live off":
                         self._live_applied_beam_duty_pct = None
                     if arm or gate or pulse or solve:
@@ -1425,6 +2039,21 @@ class BoardDaemonCore:
                                 self._workflow_gate = self._workflow_load = None
                                 raise LeaseError("OPEN_LOAD_STOP", "No verified load at the 30% guard")
                             self._workflow_gate = previous_gate
+                        elif solve and run:
+                            output = res["output"]
+                            solved = re.search(r"^SOLVED: level (\d+) .* for (\d+\.\d+) A\.$", output, re.MULTILINE)
+                            mean = re.search(r"^\s*confirmation mean (\d+\.\d+) A .*over [1-9]\d* pulses: "
+                                             r"every pulse within 5 % -- PASS", output, re.MULTILINE)
+                            cap = re.search(r"^\s*Session cap: level (\d+) ", output, re.MULTILINE)
+                            if (not solved or not cap or not mean or float(solved[2]) != float(solve[1])
+                                    or not 0 < int(solved[1]) <= int(cap[1])
+                                    or abs(float(mean[1]) - float(solve[1])) > 0.05 * float(solve[1])
+                                    or f"Gate left at level {solved[1]}." not in output
+                                    or "CAL FAILED" in output or "do not trust" in output):
+                                self._end_once_locked()
+                                raise LeaseError("CAL_NOT_SOLVED", "Missing affirmative solve, confirmation or cap")
+                            run.solved_level, run.cap = int(solved[1]), int(cap[1])
+                            run.target_amps, run.confirm_mean = float(solved[2]), float(mean[1])
                     return {"ok": True, "data": res}
 
                 if op == "trigger_dry_test":
@@ -1505,16 +2134,20 @@ class BoardDaemonCore:
                     self._drop_link_locked()
             return {"ok": False, "error": exc.code, "message": exc.message, "detail": exc.detail}
         except (pitrac_link.LinkError, pitrac_link.WriteFailure, OSError) as exc:
-            with self._uart_lock:
-                self._drop_link_locked()
-                if self.leases.shot_armed:
-                    self.leases.flag_reconcile_required(f"UART serial error while armed: {exc}")
             return {"ok": False, "error": type(exc).__name__, "message": str(exc)}
         except Exception as exc:
             return {"ok": False, "error": type(exc).__name__, "message": str(exc)}
 
     def on_client_disconnect(self, peer: PeerIdentity) -> None:
         with self._uart_lock:
+            run = self._live_once
+            current = self.leases.exclusive_lease
+            if run and (run.camera.owner.same_connection(peer) or (current and current.owner.same_connection(peer))):
+                verified_off = self._end_once_locked()
+                if current and current.owner.same_connection(peer) and not self._return_ended_camera_locked(peer, verified_off=verified_off):
+                    self._live_once = None
+                    self._cameras_ready = False
+                    self._cameras_ready_owner = None
             if self._cameras_ready_owner is not None and self._cameras_ready_owner.same_connection(peer):
                 self._cameras_ready = False
                 self._cameras_ready_owner = None

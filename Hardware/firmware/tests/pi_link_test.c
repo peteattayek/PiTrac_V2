@@ -200,7 +200,21 @@ void cli_prompt_redraw(void) {
     if (shot_busy() || shot_state() != SHOT_IDLE) return;
     test_usb_stall_write();
 }
-bool safe_state_pi_uart_connected(void) { return true; }
+static bool g_uart_connected = true;
+static uint32_t g_boot_session_seen = 0u;
+static unsigned g_sup_disconnects = 0u;
+static uint32_t g_sup_active_id;
+uint32_t shot_sup_active_id(void) { return g_sup_active_id; }
+size_t link_sup_during_cli(uint8_t type, const uint8_t *p, size_t n, uint8_t *rsp) {
+    if (type != LINK_SUP_CTL || n != LINK_SUP_SIMPLE_REQ_BYTES ||
+        (p[0] != LINK_SUP_OP_CANCEL && p[0] != LINK_SUP_OP_HEARTBEAT)) return 0u;
+    memset(rsp, 0, LINK_SUP_CTL_RSP_BYTES);
+    if (p[0] == LINK_SUP_OP_CANCEL) g_sup_active_id = 0u;
+    return LINK_SUP_CTL_RSP_BYTES;
+}
+void shot_set_boot_session(uint32_t id) { g_boot_session_seen = id; }
+void shot_sup_on_transport_disconnect(void) { g_sup_disconnects++; }
+bool safe_state_pi_uart_connected(void) { return g_uart_connected; }
 size_t link_proto_handle(uint8_t type, const uint8_t *req, size_t req_len, uint8_t *rsp, size_t cap) {
     (void)type; (void)req; (void)req_len; (void)rsp; (void)cap;
     return 0u;
@@ -633,6 +647,9 @@ static bool f3_armed_and_settling_usb_backpressure_zero_stall(void) {
     g_cdc_room=64u;
     pi_link_arm_ack("unused", true);
     CHECK(!strcmp(g_usb_last,"shot SETTLING (LIVE).\r\n") && g_cdc_queued==strlen(g_usb_last));
+    g_shot_state = SHOT_SETTLING;
+    pi_link_arm_ack("mic warmup", false);
+    CHECK(!strcmp(g_usb_last,"shot SETTLING (dry only).\r\n"));
     g_cdc_room = g_cdc_queued = 0u;
     pi_link_probe_ack();
     CHECK(g_cdc_queued == 0u);
@@ -640,6 +657,48 @@ static bool f3_armed_and_settling_usb_backpressure_zero_stall(void) {
     pi_link_probe_ack();
     CHECK(!strcmp(g_usb_last,"shot probe accepted.\r\n") && g_cdc_queued == strlen(g_usb_last));
     g_shot_state=SHOT_IDLE; g_usb_backpressure=false;
+    return true;
+}
+
+// 1.74 (Scope B): pi_link_init() synchronizes boot_session_id to shot.c and
+// UART disconnect notifies shot_sup_on_transport_disconnect() immediately!
+static bool v174_boot_session_and_disconnect_hook(void) {
+    g_uart_connected = true;
+    g_boot_session_seen = 0u;
+    g_sup_disconnects = 0u;
+    boot();
+    CHECK(begin() != 0u);
+    CHECK(g_boot_session_seen != 0u && g_boot_session_seen == g_session);
+    pi_link_service(); // observes connected
+    CHECK(g_sup_disconnects == 0u);
+    g_uart_connected = false;
+    pi_link_service(); // transition connected -> disconnected!
+    CHECK(g_sup_disconnects == 1u);
+    g_uart_connected = true;
+    pi_link_service(); // reconnect does NOT fire extra disconnect
+    CHECK(g_sup_disconnects == 1u);
+    // The blocking calibration command drains this very UART ring in
+    // cli_poll(), NOT pi_link_service(). Never drop an owner's stop there.
+    g_sup_active_id = 17u;
+    uint8_t ctl[LINK_SUP_SIMPLE_REQ_BYTES] = {LINK_SUP_OP_HEARTBEAT, 1u};
+    put32le(&ctl[2], g_session); put32le(&ctl[6], 17u);
+    const uint8_t hb = send(LINK_SUP_CTL, ctl, sizeof ctl);
+    pause_us(50u); CHECK(!cli_poll()); pause_us(50u); CHECK(!cli_poll());
+    CHECK(answer(LINK_SUP_CTL, hb) && answer(LINK_SUP_CTL, hb)->len == LINK_SUP_CTL_RSP_BYTES);
+    ctl[0] = LINK_SUP_OP_CANCEL;
+    const uint8_t cn = send(LINK_SUP_CTL, ctl, sizeof ctl);
+    CHECK(cli_poll()); // DMA index has advanced; bytes are still landing
+    CHECK(g_sup_active_id == 0u && answer(LINK_SUP_CTL, cn) && answer(LINK_SUP_CTL, cn)->p[0] == 0u);
+    // An unused ticket issued to calibration must not outlive its owner.
+    g_sup_active_id = 18u;
+    const uint32_t old_ticket = begin();
+    CHECK(old_ticket != 0u);
+    g_sup_active_id = 0u;
+    unsigned before = g_dispatched;
+    const uint8_t late = send_cli(g_session, old_ticket, "strobe live on confirm");
+    for (int i = 0; i < 4; ++i) pass();
+    CHECK(g_dispatched == before && answer(LINK_CLI, late) &&
+          (answer(LINK_CLI, late)->p[1] & LINK_CLI_F_CANCELLED));
     return true;
 }
 
@@ -653,6 +712,7 @@ int main(int argc, char **argv) {
         TEST(w1_7_busy_link_status_retry_and_abort),
         TEST(w1_16_rx_dma_overrun_detection),
         TEST(f3_armed_and_settling_usb_backpressure_zero_stall),
+        TEST(v174_boot_session_and_disconnect_hook),
 #undef TEST
     };
     if (argc == 2) {

@@ -390,6 +390,7 @@ static uint32_t   g_fault_gen = 0u;
 static bool       g_beam_on = false;
 static float      g_beam_duty = 0.05f;
 static uint32_t   g_beam_level = 100u;
+static unsigned   g_beam_enable_requests;
 static bool       g_detect_armed = false;
 static bool       g_detect_shot_mode = false;
 static hpf_mode_t g_hpf_mode = HPF_TRACK;
@@ -517,12 +518,20 @@ static uint16_t amps_to_code_u16(float amps, uint16_t base) {
     return (uint16_t)lroundf(c);
 }
 
+static bool g_wave_cal_linear = false;
+
 // Compute the synthetic ADC0 sample code at timestamp `t_us` during BURST mode.
 static uint16_t synth_burst_sample(uint64_t t_us) {
     if (!g_wave_active || t_us < g_wave_fire_us || g_wave_fault == WAVE_OPEN_LOAD) {
         return g_burst_base_code;
     }
     const uint64_t rel = t_us - g_wave_fire_us;
+    if (g_wave_cal_linear && rel >= 3u && rel < 3u + STROBE_CAL_WIDTH_US) {
+        const uint16_t lvl = strobe_gate_level();
+        if (lvl <= 300u) return g_burst_base_code;
+        const float a = ((float)(lvl - 300u)) * (9.0f / 137.0f);
+        return amps_to_code_u16(a, g_burst_base_code);
+    }
 
     if (g_wave_fault == WAVE_EXCURSION_29950_13A8 && rel >= 29950u && rel < 29980u) {
         return amps_to_code_u16(13.8f, g_burst_base_code);
@@ -1208,7 +1217,9 @@ uint32_t fault_generation(void) { return g_fault_gen; }
 void     fault_raise(fault_t f) { if (g_fault == FAULT_NONE) { g_fault = f; g_fault_gen++; } }
 void     fault_clear(void) { g_fault = FAULT_NONE; }
 void     safe_state_pi_shutdown_line(pi_line_t mode) { (void)mode; }
-void     safe_state_pi_uart_lines(bool on) { (void)on; }
+static bool g_pi_uart_connected = false;
+void     safe_state_pi_uart_lines(bool on) { g_pi_uart_connected = on; }
+bool     safe_state_pi_uart_connected(void) { return g_pi_uart_connected; }
 void     safe_state_all_off(void) {
     g_beam_on = false;
     gpio_put(PIN_LATCH_CONTROL, 0);
@@ -1228,8 +1239,10 @@ void     panel_update(void) {}
 
 bool     beam_enabled(void) { return g_beam_on; }
 uint32_t beam_level(void)   { return g_beam_level; }
+uint32_t beam_top(void)     { return 1999u; } // 100 compare ticks at default 50 permille
 float    beam_duty(void)    { return g_beam_duty; }
 bool     beam_enable(bool on) {
+    if (on) ++g_beam_enable_requests;
     if (on && !power_rails_ready()) return false;
     g_beam_on = on;
     return true;
@@ -1375,6 +1388,8 @@ static void reset_all(bool pi_present) {
     g_v5_code = 3220u;
     g_wave_fault = WAVE_HEALTHY;
     g_wave_active = false;
+    g_wave_cal_linear = false;
+    g_pi_uart_connected = pi_present;
     g_ring_w = 0u;
     g_idle_ring_w = 0u;
     g_ring_sim_us = 0u;
@@ -11340,15 +11355,27 @@ static bool v173_slow_putter_1p2mps_custom_backup_geometry_and_tap_live_e2e(void
     reset_all(true);
     CHECK(arm_and_prove_live_gate(93u));
     {
-        // Direct shot_set_cfg with empty custom + mic_backup_pat=CUSTOM -> shot_arm_live MUST refuse!
+        // 1.74 (Rev 07): Direct shot_set_cfg with empty custom + mic_backup_pat=CUSTOM
+        // is refused right at public API selection (leaving s_cfg uncorrupted), and
+        // empty optical CUSTOM restore also blocks shot_arm_live() cleanly!
         shot_cfg_t badc = *shot_cfg();
         badc.mic_mode       = SHOT_MIC_BACKUP;
         badc.mic_diag       = true;
         badc.mic_backup_pat = SHOT_MIC_PAT_CUSTOM;
         badc.mic_grace_us   = 2000u;
         memset(&badc.custom, 0, sizeof badc.custom);
-        shot_set_cfg(&badc);
-        CHECK(!shot_arm_live() && shot_state() == SHOT_IDLE);
+        CHECK(!shot_set_cfg_checked(&badc));
+        CHECK(shot_cfg()->mic_mode != SHOT_MIC_BACKUP);
+        {
+            shot_cfg_t rest = *shot_cfg();
+            rest.pattern_mode = STROBE_PAT_CUSTOM;
+            memset(&rest.custom, 0, sizeof rest.custom);
+            shot_restore_cfg(&rest);
+            CHECK(shot_custom_restore_blocked());
+            CHECK(!shot_arm_live() && shot_state() == SHOT_IDLE);
+            rest.pattern_mode = STROBE_PAT_LUT;
+            CHECK(shot_set_cfg_checked(&rest) && !shot_custom_restore_blocked());
+        }
 
         // Configure valid 3-pulse custom profile {10, 600, 25, 900, 40}:
         strobe_profile_t cp;
@@ -11629,6 +11656,923 @@ static bool v173_f1_slow_putt_1p0mps_blocked_ceiling_envelope(void) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// 1.74 Tests: Scope A (Rev 06 & 07), Scope B (Supervised One-Shot), Scope C (MIC_ONLY + T1-A)
+// ---------------------------------------------------------------------------
+
+static uint16_t u16_le(const uint8_t *p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+static uint32_t u32_le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static void put16_le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+}
+static void put32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static bool solve_real_strobe_cal_9a_ex(bool wait_interval) {
+    if (strobe_live_arm() != STROBE_OK) return false;
+    memset(&g_wave_prof, 0, sizeof g_wave_prof);
+    g_wave_prof.count = 1u;
+    g_wave_prof.width_us[0] = STROBE_CAL_WIDTH_US;
+    g_wave_fault = WAVE_HEALTHY;
+    g_wave_cal_linear = true;
+    g_wave_active = true;
+    g_auto_tick_burst_ring = true;
+    g_staircase_auto_irq0 = true;
+    strobe_cal_t c = strobe_cal(9.0f, NULL);
+    g_auto_tick_burst_ring = false;
+    g_staircase_auto_irq0 = false;
+    g_wave_active = false;
+    g_wave_cal_linear = false;
+    if (wait_interval) sim_advance_us((uint64_t)(STROBE_LIVE_MIN_INTERVAL_MS + 10u) * 1000u);
+    return c.valid && c.res == STROBE_CAL_RES_SOLVED && c.confirm_ok &&
+           c.solved_level > 0u && strobe_gate_level() == c.solved_level &&
+           strobe_live_session_cap() > 0u;
+}
+static bool solve_real_strobe_cal_9a(void) { return solve_real_strobe_cal_9a_ex(true); }
+
+static void build_t1a_profile(strobe_profile_t *out) {
+    static const uint32_t k_rise_iv[12] = {
+        820u, 810u, 1060u, 1200u, 2010u, 2530u, 1820u, 2350u, 4640u, 3420u, 6960u, 7240u
+    };
+    memset(out, 0, sizeof *out);
+    out->count = 13u;
+    for (uint32_t i = 0u; i < 13u; i++) {
+        out->width_us[i] = 10u;
+        out->gap_us[i]   = (i < 12u) ? (k_rise_iv[i] - 10u) : 0u;
+    }
+    strobe_profile_finalize(out);
+}
+
+static bool complete_live_t1a_from_cam_wait(const strobe_profile_t *t1a) {
+    uint64_t t_fire = 0u;
+    CHECK(trigger_cam_ready_and_open_gate(t1a, WAVE_HEALTHY, &t_fire));
+    // Phase A: 12 watched pulses end at 27630 us; hardware stop freezes at 30000 us.
+    sim_advance_us(27700u);
+    g_irq[0][0] = true;
+    pitrac_service();
+    sim_advance_us(2500u);
+    pitrac_service();
+    // Phase B: 13th pulse (unwatched tail) launches at t_fire + 34860 us.
+    const uint64_t t_tail_launch = t_fire + 34860u;
+    while (g_now_us + 200u < t_tail_launch) {
+        sim_advance_us(200u);
+        pitrac_service();
+    }
+    sim_advance_us((t_tail_launch > g_now_us) ? (t_tail_launch - g_now_us + 2u) : 2u);
+    pitrac_service();
+    sim_advance_us(50u);
+    g_irq[0][0] = true;
+    pitrac_service();
+    cam_rx_push(CAM_WORD_END);
+    for (int i = 0; i < 16 && shot_state() != SHOT_IDLE; i++) {
+        sim_advance_us(50u);
+        pitrac_service();
+    }
+    g_wave_active = false;
+    return shot_state() == SHOT_IDLE;
+}
+
+// 1.74 (Rev 06 E2E): Clipped slow 1.2 m/s putt whose peak ages out of the 30.72 ms
+// snapshot preserves event-bound OBSERVED_CLIPPED + sat_samples == 1159 + DQ_SATURATED
+// across all 3 clip policies and takes the conservative 8-pulse driver fallback (NOT
+// the 6-pulse 145 ms putter), while a genuinely unsaturated 1.2 m/s putt stays KNOWN_CLEAN
+// and routes to the 6-pulse putter, and disarm/rearm has zero generation leakage.
+static bool v174_rev06_e2e_aged_out_clipped_clean_and_unknown(void) {
+    const shot_clip_mode_t policies[3] = { SHOT_CLIP_FALLBACK, SHOT_CLIP_HYBRID, SHOT_CLIP_ESTIMATE };
+    strobe_profile_t drv;
+    CHECK(strobe_build_upstream(STROBE_UPSTREAM_DRIVER, STROBE_D8_PULSE0_US, &drv) == STROBE_BURST_OK);
+
+    // 1. Aged-out clipped 1.2 m/s 39.9 mm 4200-code putt across ALL 3 clip policies!
+    for (size_t pi = 0u; pi < 3u; pi++) {
+        reset_all(true);
+        g_path_mm = 39.9f;
+        shot_runtime_cfg_t rt;
+        shot_get_runtime_cfg(&rt);
+        rt.clip_mode = policies[pi];
+        shot_set_runtime_cfg(&rt);
+        CHECK(arm_and_prove_live_gate(93u));
+        CHECK(arm_live_and_settle());
+        sim_advance_us(200u);
+        pitrac_service();
+        inject_ball_pass_ex(1.2f, 4200.0);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+        CHECK(complete_live_short_burst_from_cam_wait(&drv));
+
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live_fired);
+        CHECK((r->refined.quality & DQ_WINDOW_CLIP) != 0u);
+        CHECK((r->refined.quality & DQ_SATURATED) != 0u);
+        CHECK(r->refined.sat_history == DETECT_SAT_HIST_OBSERVED_CLIPPED);
+        CHECK(r->refined.adc_sat_samples >= 1100u && r->refined.adc_sat_samples <= 1200u);
+        CHECK(r->interval_rejected && r->used_fallback);
+        CHECK(r->pulses_fired == 8u && r->profile.count == 8u && r->profile.t_rise_us[1] == 700u);
+        CHECK(r->profile_requested == SHOT_PROF_REQ_LUT &&
+              r->profile_executed == SHOT_PROF_EXEC_UPSTREAM_DRIVER &&
+              r->fallback_reason == SHOT_FB_SATURATED_CLIP);
+
+        // Verify LINK_SHOT_EXT (0x0A) wire encoding matches exact truthful count & history!
+        uint8_t rsp[LINK_MAX_PAYLOAD];
+        CHECK(link_proto_handle(LINK_SHOT_EXT, NULL, 0u, rsp, sizeof rsp) == LINK_SHOT_EXT_BYTES);
+        CHECK(rsp[0] == 0u && rsp[1] == SHOT_SUP_EXT_VERSION);
+        CHECK(rsp[25] == DETECT_SAT_HIST_OBSERVED_CLIPPED);
+        CHECK(u16_le(&rsp[26]) == r->refined.adc_sat_samples);
+        CHECK(rsp[28] == SHOT_PROF_REQ_LUT && rsp[29] == SHOT_PROF_EXEC_UPSTREAM_DRIVER &&
+              rsp[30] == SHOT_FB_SATURATED_CLIP);
+    }
+
+    // 2. Real clean unsaturated 1.2 m/s 39.9 mm 2000-code putt (> 30.72 ms):
+    //    KNOWN_CLEAN survives wrap and routes to 6-pulse 145 ms putter!
+    reset_all(true);
+    g_path_mm = 39.9f;
+    CHECK(arm_and_prove_live_gate(93u));
+    CHECK(arm_live_and_settle());
+    sim_advance_us(200u);
+    pitrac_service();
+    inject_ball_pass_ex(1.2f, 2000.0);
+    pitrac_service();
+    CHECK(pump_ring_wait_to_cam_wait());
+    CHECK(complete_live_putter_from_cam_wait(STROBE_PUTTER_WIDTH_US));
+    const shot_result_t *rc = shot_last_ref();
+    CHECK(rc && rc->end == SHOT_END_FIRED && rc->strobe.live_fired);
+    CHECK((rc->refined.quality & DQ_WINDOW_CLIP) != 0u && (rc->refined.quality & DQ_SATURATED) == 0u);
+    CHECK(rc->refined.sat_history == DETECT_SAT_HIST_KNOWN_CLEAN && rc->refined.adc_sat_samples == 0u);
+    CHECK(rc->pulses_fired == 6u && rc->profile.t_rise_us[5] == 145000u);
+    CHECK(rc->profile_executed == SHOT_PROF_EXEC_UPSTREAM_PUTTER &&
+          rc->fallback_reason == SHOT_FB_WINDOW_CLIP_PUTTER);
+
+    // 3. No generation leakage: clipped pass followed by re-arm and clean 20 m/s pass!
+    sim_advance_us(200000u);
+    CHECK(arm_live_and_settle());
+    sim_advance_us(200u);
+    pitrac_service();
+    inject_ball_pass_ex(1.2f, 4200.0);
+    pitrac_service();
+    CHECK(pump_ring_wait_to_cam_wait());
+    CHECK(complete_live_short_burst_from_cam_wait(&drv));
+    CHECK(shot_last_ref()->refined.sat_history == DETECT_SAT_HIST_OBSERVED_CLIPPED);
+    sim_advance_us(200000u);
+    CHECK(arm_live_and_settle());
+    sim_advance_us(200u);
+    pitrac_service();
+    inject_ball_pass(20.5f);
+    pitrac_service();
+    CHECK(pump_ring_wait_to_cam_wait());
+    strobe_pattern_cfg_t lcfg; strobe_pattern_cfg_default(&lcfg, STROBE_PAT_LUT);
+    strobe_pattern_result_t lres;
+    CHECK(strobe_build_pattern(&lcfg, 20.5f, &lres) == STROBE_PLAN_OK);
+    CHECK(complete_live_short_burst_from_cam_wait(&lres.profile));
+    const shot_result_t *r2 = shot_last_ref();
+    CHECK(r2 && r2->end == SHOT_END_FIRED && r2->refined.sat_history == DETECT_SAT_HIST_KNOWN_CLEAN &&
+          r2->refined.adc_sat_samples == 0u && (r2->refined.quality & DQ_SATURATED) == 0u &&
+          r2->profile_executed == SHOT_PROF_EXEC_LUT && r2->fallback_reason == SHOT_FB_NONE);
+    return true;
+}
+
+// 1.74 (Rev 07 E2E): Optical CUSTOM validated at selection, clear, replacement,
+// reboot restore, DRY/LIVE arm, and final use; mic backup dependencies preserved;
+// distinct requested vs executed profile & fallback reason on deliberate fallback.
+static bool v174_rev07_e2e_custom_validation_restore_and_provenance(void) {
+    reset_all(true);
+    CHECK(arm_and_prove_live_gate(93u));
+
+    // 1. Empty optical CUSTOM refused at public API selection (leaves mode=LUT).
+    shot_cfg_t bad = *shot_cfg();
+    bad.pattern_mode = STROBE_PAT_CUSTOM;
+    memset(&bad.custom, 0, sizeof bad.custom);
+    CHECK(!shot_set_cfg_checked(&bad) && shot_cfg()->pattern_mode == STROBE_PAT_LUT);
+
+    // 2. Corrupted custom (gap < 150 us) refused atomically.
+    strobe_profile_t corrupt;
+    memset(&corrupt, 0, sizeof corrupt);
+    corrupt.count = 2u;
+    corrupt.width_us[0] = 10u; corrupt.gap_us[0] = 50u;
+    corrupt.width_us[1] = 10u;
+    CHECK(shot_set_custom_profile(&corrupt) == STROBE_BURST_GAP && !shot_custom_valid());
+
+    // 3. Simulated reboot flash restore with CUSTOM + empty RAM vector:
+    //    marks custom_restore_blocked, refuses LIVE and DRY arm!
+    shot_restore_cfg(&bad);
+    CHECK(shot_custom_restore_blocked() && shot_cfg()->pattern_mode == STROBE_PAT_CUSTOM);
+    CHECK(!shot_arm_live() && shot_state() == SHOT_IDLE);
+    // Check AF_CUST_RBLK bit in LINK_SUP_STATUS!
+    {
+        uint8_t rsp[LINK_MAX_PAYLOAD];
+        CHECK(link_proto_handle(LINK_SUP_STATUS, NULL, 0u, rsp, sizeof rsp) == LINK_SUP_STATUS_BYTES);
+        CHECK((rsp[18] & SHOT_SUP_AF_CUSTOM_RBLK) != 0u && (rsp[18] & SHOT_SUP_AF_CUSTOM_VALID) == 0u);
+    }
+
+    // 4. Loading a valid 2-pulse custom profile clears restore block & arms/fires exact CUSTOM!
+    strobe_profile_t valid2;
+    memset(&valid2, 0, sizeof valid2);
+    valid2.count = 2u;
+    valid2.width_us[0] = 10u; valid2.gap_us[0] = 990u;
+    valid2.width_us[1] = 20u; valid2.gap_us[1] = 0u;
+    CHECK(shot_set_custom_profile(&valid2) == STROBE_BURST_OK);
+    CHECK(!shot_custom_restore_blocked() && shot_custom_valid());
+    // Clear MUST be refused while optical mode=CUSTOM!
+    CHECK(!shot_clear_custom_profile() && shot_custom_valid());
+    // Partial/corrupted replacement MUST NOT disturb valid2!
+    CHECK(shot_set_custom_profile(&corrupt) != STROBE_BURST_OK);
+    CHECK(shot_cfg()->custom.count == 2u && shot_cfg()->custom.t_rise_us[1] == 1000u);
+
+    CHECK(arm_live_and_settle());
+    inject_ball_pass(30.0f);
+    pitrac_service();
+    CHECK(pump_ring_wait_to_cam_wait());
+    CHECK(complete_live_short_burst_from_cam_wait(&shot_cfg()->custom));
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r && r->end == SHOT_END_FIRED && !r->used_fallback);
+    CHECK(r->pulses_fired == 2u && r->profile.t_rise_us[1] == 1000u);
+    CHECK(r->profile_requested == SHOT_PROF_REQ_CUSTOM &&
+          r->profile_executed == SHOT_PROF_EXEC_CUSTOM &&
+          r->fallback_reason == SHOT_FB_NONE);
+
+    // 5. Deliberate safety fallback (valid optical CUSTOM + saturated pass under clip=fallback):
+    //    requested=CUSTOM stays DISTINCT from executed=UPSTREAM_DRIVER + fb=SATURATED_CLIP!
+    sim_advance_us(200000u);
+    CHECK(arm_live_and_settle());
+    inject_ball_pass_ex(20.0f, 5000.0);
+    pitrac_service();
+    CHECK(pump_ring_wait_to_cam_wait());
+    strobe_profile_t drv;
+    CHECK(strobe_build_upstream(STROBE_UPSTREAM_DRIVER, STROBE_D8_PULSE0_US, &drv) == STROBE_BURST_OK);
+    CHECK(complete_live_short_burst_from_cam_wait(&drv));
+    r = shot_last_ref();
+    CHECK(r && r->end == SHOT_END_FIRED && r->used_fallback && r->interval_rejected);
+    CHECK(r->profile_requested == SHOT_PROF_REQ_CUSTOM &&
+          r->profile_executed == SHOT_PROF_EXEC_UPSTREAM_DRIVER &&
+          r->fallback_reason == SHOT_FB_SATURATED_CLIP);
+
+    // 6. Preserves mic backup dependency when optical mode leaves CUSTOM!
+    shot_runtime_cfg_t rt;
+    shot_get_runtime_cfg(&rt);
+    rt.mic_mode = SHOT_MIC_BACKUP;
+    rt.mic_diag = true;
+    rt.mic_backup_pat = SHOT_MIC_PAT_CUSTOM;
+    shot_set_runtime_cfg(&rt);
+    shot_cfg_t back = *shot_cfg();
+    back.pattern_mode = STROBE_PAT_LUT;
+    CHECK(shot_set_cfg_checked(&back));
+    CHECK(!shot_clear_custom_profile()); // mic backup still depends on custom!
+    rt.mic_mode = SHOT_MIC_LOG;
+    shot_set_runtime_cfg(&rt);
+    CHECK(shot_clear_custom_profile() && !shot_custom_valid());
+    return true;
+}
+
+// 1.74 (Scope B): Firmware-owned supervised one-shot lifecycle & stateful fault injection
+// over real link_proto_handle(0x07..0x0A): calibration != authorization, single-use nonce,
+// autonomous safe-off on completion/silence/disconnect/cancel/timeout/fault, legacy preserved.
+static bool v174_scope_b_supervised_oneshot_fault_injection(void) {
+    reset_all(true);
+    g_pi_uart_connected = true;
+    shot_set_boot_session(0x5A17C001u);
+    uint8_t req[64], rsp[LINK_MAX_PAYLOAD];
+
+    // 1. Discovery: LINK_PING keeps proto=5 (zero OTA break); LINK_CAPS returns 32 B v1 contract!
+    CHECK(link_proto_handle(LINK_PING, NULL, 0u, rsp, sizeof rsp) == 6u && rsp[0] == 0u && rsp[1] == 5u);
+    CHECK(link_proto_handle(LINK_CAPS, NULL, 0u, rsp, sizeof rsp) == LINK_CAPS_BYTES);
+    CHECK(rsp[0] == 0u && u16_le(&rsp[1]) == 1u && u32_le(&rsp[3]) == LINK_CAPS_V174_ALL &&
+          u32_le(&rsp[7]) == 0x5A17C001u && rsp[15] == 16u);
+
+    // 2. Fail closed on incompatible ext_version=2 and unsupported trigger_mode=9!
+    memset(req, 0, sizeof req);
+    req[0] = LINK_SUP_OP_BEGIN; req[1] = 2u; req[2] = SHOT_SUP_KIND_LIVE_ONCE; req[3] = 0u; req[4] = 0xFFu;
+    put32_le(&req[6], 0x5A17C001u); put32_le(&req[10], 5000u); put32_le(&req[14], 20000u);
+    put32_le(&req[18], 15000u); put32_le(&req[22], 45000u);
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_BEGIN_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_E_UNSUPPORTED_VERSION && rsp[1] == SHOT_SUP_OUT_REFUSED);
+
+    req[1] = 1u; req[3] = 9u; // unsupported trigger mode -> NEVER silently becomes backup!
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_BEGIN_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_E_UNSUPPORTED_MODE && rsp[1] == SHOT_SUP_OUT_REFUSED);
+
+    // 3. Full supervised LIVE_ONCE optical success -> autonomous teardown WITHOUT any host stop!
+    g_beam_duty = 0.15f;
+    g_beam_level = 300u;
+    req[3] = (uint8_t)SHOT_MIC_OFF;
+    req[5] = 1u;
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_BEGIN_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_E_PARAM_RANGE);
+    req[5] = 0u;
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_BEGIN_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_OK && rsp[1] == SHOT_SUP_OUT_ACCEPTED);
+    const uint32_t sup1 = u32_le(&rsp[7]);
+    const uint32_t gen1 = u32_le(&rsp[11]);
+    CHECK(sup1 >= 1u && gen1 == 1u && rsp[15] == SHOT_SUP_CALIBRATING && u32_le(&rsp[55]) == 0u);
+    // Calibration NOT done: shot_arm_live() and CAL_DONE both refused!
+    CHECK(!shot_arm_live());
+    req[0] = LINK_SUP_OP_CAL_DONE; req[1] = 1u; put32_le(&req[2], 0x5A17C001u); put32_le(&req[6], sup1);
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_SIMPLE_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_E_CAL_NOT_PROVEN);
+
+    // Run real strobe_cal(9.0f) -> now CAL_DONE succeeds & mints single-use auth_nonce (still NOT armed!)
+    CHECK(solve_real_strobe_cal_9a());
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_SIMPLE_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_OK && rsp[15] == SHOT_SUP_WAIT_CONFIRM);
+    const uint32_t nonce1 = u32_le(&rsp[55]);
+    CHECK(nonce1 != 0u && (rsp[19] & SHOT_SUP_AF_CAL_PROVEN) != 0u && (rsp[19] & SHOT_SUP_AF_CONFIRM_PENDING) != 0u);
+    CHECK(!shot_arm_live()); // calibration success is STILL NOT authorization to capture!
+    CHECK(!shot_probe_start(10u, NULL, NULL));
+
+    // Wrong expected beam duty (250 pm vs actual 150 pm) -> refused SUP_E_DUTY_MISMATCH!
+    uint8_t creq[LINK_SUP_CONFIRM_REQ_BYTES];
+    creq[0] = LINK_SUP_OP_CONFIRM; creq[1] = 1u; creq[2] = (uint8_t)SHOT_MIC_OFF; creq[3] = 1u;
+    put32_le(&creq[4], 0x5A17C001u); put32_le(&creq[8], sup1); put32_le(&creq[12], nonce1);
+    put16_le(&creq[16], 250u); creq[18] = (uint8_t)STROBE_PAT_LUT; creq[19] = 0xFFu;
+    CHECK(link_proto_handle(LINK_SUP_CTL, creq, sizeof creq, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_E_DUTY_MISMATCH && rsp[15] == SHOT_SUP_WAIT_CONFIRM);
+    put16_le(&creq[16], UINT16_MAX); // missing attestation must never authorize LIVE
+    CHECK(link_proto_handle(LINK_SUP_CTL, creq, sizeof creq, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_E_DUTY_MISMATCH && !beam_enabled() && u32_le(&rsp[55]) == nonce1);
+
+    // Correct expected duty (150 pm) -> AUTHORIZED & arms ONE shot!
+    put16_le(&creq[16], 150u);
+    CHECK(link_proto_handle(LINK_SUP_CTL, creq, sizeof creq, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_OK && rsp[15] == SHOT_SUP_AUTHORIZED && u32_le(&rsp[55]) == 0u);
+    CHECK(shot_state() == SHOT_SETTLING);
+
+    // Duplicate CONFIRM replay -> refused SUP_E_DUPLICATE_AUTH!
+    CHECK(link_proto_handle(LINK_SUP_CTL, creq, sizeof creq, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_E_DUPLICATE_AUTH && rsp[1] == SHOT_SUP_OUT_REFUSED);
+
+    // Settle (in 5 ms ring-safe steps, sending heartbeats so lease stays fresh) & fire 1 shot:
+    for (int i = 0; i < 200 && shot_state() == SHOT_SETTLING; i++) {
+        sim_advance_us(5000u);
+        pitrac_service();
+        if ((i % 20) == 0) {
+            req[0] = LINK_SUP_OP_HEARTBEAT; req[1] = 1u; put32_le(&req[2], 0x5A17C001u); put32_le(&req[6], sup1);
+            CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_SIMPLE_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+            CHECK(rsp[0] == SHOT_SUP_OK);
+        }
+    }
+    CHECK(shot_state() == SHOT_ARMED);
+    inject_ball_pass(30.0f);
+    pitrac_service();
+    CHECK(pump_ring_wait_to_cam_wait());
+    strobe_pattern_cfg_t lcfg; strobe_pattern_cfg_default(&lcfg, STROBE_PAT_LUT);
+    strobe_pattern_result_t lres;
+    CHECK(strobe_build_pattern(&lcfg, 30.0f, &lres) == STROBE_PLAN_OK);
+    CHECK(complete_live_short_burst_from_cam_wait(&lres.profile));
+
+    // ZERO host teardown sent -> firmware MUST ALREADY BE TERMINAL + manual LIVE OFF + beam OFF!
+    // Immediately at t=0 after strobe_live_disarm(), the hardware gate RC filter is still
+    // discharging (DAC_SETTLE_MS), so SAFE_OFF_PROVEN truthfully stays 0
+    // until physical RC settle completes, then flips to 1!
+    CHECK(!strobe_live_armed() && strobe_gate_level() == 0u && !beam_enabled() &&
+          shot_state() == SHOT_IDLE && !gpio_get_out_level(PIN_SYSTEM_READY));
+    CHECK(link_proto_handle(LINK_SUP_STATUS, NULL, 0u, rsp, sizeof rsp) == LINK_SUP_STATUS_BYTES);
+    CHECK(rsp[14] == SHOT_SUP_TERMINAL && rsp[17] == SHOT_SUP_TERM_SHOT_COMPLETED);
+    CHECK((rsp[18] & SHOT_SUP_AF_AUTH_ACTIVE) == 0u && (rsp[18] & SHOT_SUP_AF_SAFE_OFF_PROVEN) == 0u);
+    CHECK((u16_le(&rsp[19]) & SHOT_SUP_HW_STROBE_GATE_NZ) != 0u); // honest RC discharge!
+    sim_advance_us((uint64_t)DAC_SETTLE_MS * 1000u + 1000u);
+    pitrac_service();
+    CHECK(link_proto_handle(LINK_SUP_STATUS, NULL, 0u, rsp, sizeof rsp) == LINK_SUP_STATUS_BYTES);
+    CHECK((rsp[18] & SHOT_SUP_AF_SAFE_OFF_PROVEN) != 0u && (rsp[18] & SHOT_SUP_AF_AUTH_ACTIVE) == 0u);
+    CHECK((u16_le(&rsp[19]) & (SHOT_SUP_HW_STROBE_LIVE | SHOT_SUP_HW_STROBE_GATE_NZ |
+                               SHOT_SUP_HW_BEAM_ENABLED | SHOT_SUP_HW_READY_PIN)) == 0u);
+    CHECK(u32_le(&rsp[50]) == shot_last_ref()->seq);
+
+    // 4. Owner silence with active ordinary LINK_STATUS & LINK_SUP_STATUS polls:
+    //    polls MUST NOT extend owner_lease_ms -> autonomous TERM_OWNER_SILENT + manual LIVE OFF!
+    for (int i = 0; i < 20; i++) { sim_advance_us(10000u); pitrac_service(); }
+    memset(req, 0, sizeof req);
+    req[0] = LINK_SUP_OP_BEGIN; req[1] = 1u; req[2] = SHOT_SUP_KIND_LIVE_ONCE; req[3] = (uint8_t)SHOT_MIC_OFF; req[4] = 0xFFu;
+    put32_le(&req[6], 0x5A17C001u); put32_le(&req[10], 5000u); put32_le(&req[14], 15000u);
+    put32_le(&req[18], 15000u); put32_le(&req[22], 30000u);
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_BEGIN_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_OK);
+    const uint32_t sup2 = u32_le(&rsp[7]);
+    CHECK(solve_real_strobe_cal_9a());
+    // Send heartbeat once, enter WAIT_CONFIRM, then ONLY poll LINK_STATUS / LINK_SUP_STATUS (NO heartbeat!) for 5.6 s:
+    req[0] = LINK_SUP_OP_HEARTBEAT; req[1] = 1u; put32_le(&req[2], 0x5A17C001u); put32_le(&req[6], sup2);
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_SIMPLE_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES && rsp[0] == SHOT_SUP_OK);
+    req[0] = LINK_SUP_OP_CAL_DONE;
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_SIMPLE_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES && rsp[0] == SHOT_SUP_OK);
+    const uint32_t nonce2 = u32_le(&rsp[55]);
+    for (int i = 0; i < 14; i++) {
+        sim_advance_us(400000u); // 5.6 s > 5.0 s owner_lease_ms
+        pitrac_service();
+        CHECK(link_proto_handle(LINK_STATUS, NULL, 0u, rsp, sizeof rsp) == LINK_STATUS_BYTES);
+        CHECK(link_proto_handle(LINK_SUP_STATUS, NULL, 0u, rsp, sizeof rsp) == LINK_SUP_STATUS_BYTES);
+    }
+    CHECK(!strobe_live_armed() && strobe_gate_level() == 0u);
+    CHECK(rsp[14] == SHOT_SUP_TERMINAL && rsp[17] == SHOT_SUP_TERM_OWNER_SILENT &&
+          (rsp[18] & SHOT_SUP_AF_SAFE_OFF_PROVEN) != 0u);
+    // Expired CONFIRM with old nonce2 -> SUP_E_EXPIRED!
+    put32_le(&creq[8], sup2); put32_le(&creq[12], nonce2); put16_le(&creq[16], 150u);
+    CHECK(link_proto_handle(LINK_SUP_CTL, creq, sizeof creq, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_E_EXPIRED && rsp[1] == SHOT_SUP_OUT_REFUSED);
+
+    // 5. Transport disconnect tears down immediately; reconnect cannot resume!
+    for (int i = 0; i < 20; i++) { sim_advance_us(10000u); pitrac_service(); }
+    memset(req, 0, sizeof req);
+    req[0] = LINK_SUP_OP_BEGIN; req[1] = 1u; req[2] = SHOT_SUP_KIND_LIVE_ONCE; req[3] = (uint8_t)SHOT_MIC_OFF; req[4] = 0xFFu;
+    put32_le(&req[6], 0x5A17C001u); put32_le(&req[10], 5000u); put32_le(&req[14], 15000u);
+    put32_le(&req[18], 15000u); put32_le(&req[22], 30000u);
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_BEGIN_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES && rsp[0] == SHOT_SUP_OK);
+    CHECK(solve_real_strobe_cal_9a());
+    CHECK(strobe_live_armed());
+    safe_state_pi_uart_lines(false);
+    shot_sup_on_transport_disconnect();
+    pitrac_service();
+    CHECK(!strobe_live_armed() && strobe_gate_level() == 0u);
+    sim_advance_us((uint64_t)DAC_SETTLE_MS * 1000u + 1000u);
+    pitrac_service();
+    safe_state_pi_uart_lines(true); // reconnect!
+    CHECK(link_proto_handle(LINK_SUP_STATUS, NULL, 0u, rsp, sizeof rsp) == LINK_SUP_STATUS_BYTES);
+    CHECK(rsp[14] == SHOT_SUP_TERMINAL && rsp[17] == SHOT_SUP_TERM_TRANSPORT_DISCONNECTED &&
+          (rsp[18] & SHOT_SUP_AF_SAFE_OFF_PROVEN) != 0u);
+
+    // 6. Hard unextendable session_ttl_ms (heartbeats cannot extend past 4000 ms TTL) + idempotent CANCEL!
+    for (int i = 0; i < 20; i++) { sim_advance_us(10000u); pitrac_service(); }
+    memset(req, 0, sizeof req);
+    g_beam_on = true; // supervised DRY optical uses the already-enabled beam
+    req[0] = LINK_SUP_OP_BEGIN; req[1] = 1u; req[2] = SHOT_SUP_KIND_DRY_ONCE; req[3] = (uint8_t)SHOT_MIC_OFF; req[4] = 0xFFu;
+    put32_le(&req[6], 0x5A17C001u); put32_le(&req[10], 2000u); put32_le(&req[14], 0u);
+    put32_le(&req[18], 10000u); put32_le(&req[22], 4000u);
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_BEGIN_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES && rsp[0] == SHOT_SUP_OK);
+    const uint32_t sup4 = u32_le(&rsp[7]);
+    for (int i = 0; i < 5; i++) {
+        sim_advance_us(1000000u); // 5 x 1 s > 4 s hard TTL
+        pitrac_service();
+        req[0] = LINK_SUP_OP_HEARTBEAT; req[1] = 1u; put32_le(&req[2], 0x5A17C001u); put32_le(&req[6], sup4);
+        (void)link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_SIMPLE_REQ_BYTES, rsp, sizeof rsp);
+    }
+    CHECK(rsp[0] == SHOT_SUP_E_EXPIRED && rsp[15] == SHOT_SUP_TERMINAL &&
+          rsp[18] == SHOT_SUP_TERM_SESSION_TTL_EXPIRED);
+
+    // Idempotent CANCEL during active session (ACCEPTED) then repeated (COMPLETED_IDEMPOTENT):
+    memset(req, 0, sizeof req);
+    g_beam_on = true;
+    req[0] = LINK_SUP_OP_BEGIN; req[1] = 1u; req[2] = SHOT_SUP_KIND_DRY_ONCE; req[3] = (uint8_t)SHOT_MIC_OFF; req[4] = 0xFFu;
+    put32_le(&req[6], 0x5A17C001u); put32_le(&req[10], 5000u); put32_le(&req[14], 0u);
+    put32_le(&req[18], 10000u); put32_le(&req[22], 20000u);
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_BEGIN_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES && rsp[0] == SHOT_SUP_OK);
+    const uint32_t sup5 = u32_le(&rsp[7]);
+    req[0] = LINK_SUP_OP_CANCEL; req[1] = 1u; put32_le(&req[2], 0x5A17C001u); put32_le(&req[6], sup5);
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_SIMPLE_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_OK && rsp[1] == SHOT_SUP_OUT_ACCEPTED && rsp[18] == SHOT_SUP_TERM_CANCELLED_BY_OWNER &&
+          (rsp[19] & SHOT_SUP_AF_SAFE_OFF_PROVEN) != 0u);
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_SIMPLE_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_OK && rsp[1] == SHOT_SUP_OUT_COMPLETED_IDEMPOTENT &&
+          (rsp[19] & SHOT_SUP_AF_SAFE_OFF_PROVEN) != 0u);
+
+    // 7. Post-reboot stale boot_session_id refused with SUP_E_BOOT_MISMATCH!
+    shot_set_boot_session(0x9F22D102u);
+    put32_le(&creq[4], 0x5A17C001u);
+    CHECK(link_proto_handle(LINK_SUP_CTL, creq, sizeof creq, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_E_BOOT_MISMATCH && rsp[1] == SHOT_SUP_OUT_REFUSED);
+
+    // 7b. Paired-guard check (owner_lease_ms > session_ttl_ms -> SUP_E_PARAM_RANGE) +
+    //     in-flight SUP_OP_CANCEL while shot_busy() (mid SHOT_CAM_WAIT) +
+    //     FAULT_CAM_TIMEOUT autonomous termination -> TERM_CAM_TIMEOUT + SAFE_OFF_PROVEN!
+    shot_set_boot_session(0x5A17C001u);
+    for (int i = 0; i < 20; i++) { sim_advance_us(10000u); pitrac_service(); }
+    memset(req, 0, sizeof req);
+    req[0] = LINK_SUP_OP_BEGIN; req[1] = 1u; req[2] = SHOT_SUP_KIND_DRY_ONCE; req[3] = (uint8_t)SHOT_MIC_OFF; req[4] = 0xFFu;
+    put32_le(&req[6], 0x5A17C001u); put32_le(&req[10], 8000u); put32_le(&req[14], 0u);
+    put32_le(&req[18], 10000u); put32_le(&req[22], 5000u); // lease 8000 > ttl 5000!
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_BEGIN_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_E_PARAM_RANGE && rsp[1] == SHOT_SUP_OUT_REFUSED);
+
+    // In-flight SUP_OP_CANCEL while shot_busy() in SHOT_CAM_WAIT (LIVE_ONCE):
+    req[0] = LINK_SUP_OP_BEGIN; req[1] = 1u; req[2] = SHOT_SUP_KIND_LIVE_ONCE; req[3] = (uint8_t)SHOT_MIC_OFF; req[4] = 0xFFu;
+    put32_le(&req[6], 0x5A17C001u); put32_le(&req[10], 8000u); put32_le(&req[14], 20000u);
+    put32_le(&req[18], 15000u); put32_le(&req[22], 45000u);
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_BEGIN_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES && rsp[0] == SHOT_SUP_OK);
+    const uint32_t sup6 = u32_le(&rsp[7]);
+    CHECK(solve_real_strobe_cal_9a());
+    req[0] = LINK_SUP_OP_CAL_DONE; req[1] = 1u; put32_le(&req[2], 0x5A17C001u); put32_le(&req[6], sup6);
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_SIMPLE_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES && rsp[0] == SHOT_SUP_OK);
+    const uint32_t nonce6 = u32_le(&rsp[55]);
+    g_beam_duty = 0.15f;
+    creq[0] = LINK_SUP_OP_CONFIRM; creq[1] = 1u; creq[2] = (uint8_t)SHOT_MIC_OFF; creq[3] = 1u;
+    put32_le(&creq[4], 0x5A17C001u); put32_le(&creq[8], sup6); put32_le(&creq[12], nonce6);
+    put16_le(&creq[16], 150u); creq[18] = (uint8_t)STROBE_PAT_LUT; creq[19] = 0xFFu;
+    CHECK(link_proto_handle(LINK_SUP_CTL, creq, sizeof creq, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES && rsp[0] == SHOT_SUP_OK);
+    for (int i = 0; i < 200 && shot_state() == SHOT_SETTLING; i++) {
+        sim_advance_us(5000u); pitrac_service();
+    }
+    CHECK(shot_state() == SHOT_ARMED);
+    inject_ball_pass(30.0f); pitrac_service();
+    CHECK(pump_ring_wait_to_cam_wait());
+    CHECK(shot_state() == SHOT_CAM_WAIT && shot_busy());
+    req[0] = LINK_SUP_OP_CANCEL; req[1] = 1u; put32_le(&req[2], 0x5A17C001u); put32_le(&req[6], sup6);
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_SIMPLE_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_OK && rsp[1] == SHOT_SUP_OUT_ACCEPTED &&
+          rsp[15] == SHOT_SUP_TERMINAL && rsp[18] == SHOT_SUP_TERM_CANCELLED_BY_OWNER);
+    CHECK(shot_state() == SHOT_IDLE && !shot_busy() && !strobe_live_armed() && !beam_enabled());
+    CHECK(shot_last_ref() && shot_last_ref()->profile_executed == SHOT_PROF_EXEC_NONE);
+    for (int i = 0; i < 5; i++) { sim_advance_us(5000u); pitrac_service(); }
+    CHECK(link_proto_handle(LINK_SUP_STATUS, NULL, 0u, rsp, sizeof rsp) == LINK_SUP_STATUS_BYTES);
+    CHECK((rsp[18] & SHOT_SUP_AF_SAFE_OFF_PROVEN) != 0u);
+
+    // Supervised LIVE_ONCE camera timeout -> FAULT_CAM_TIMEOUT + TERM_CAM_TIMEOUT + manual LIVE OFF!
+    for (int i = 0; i < 20; i++) { sim_advance_us(10000u); pitrac_service(); }
+    memset(req, 0, sizeof req);
+    req[0] = LINK_SUP_OP_BEGIN; req[1] = 1u; req[2] = SHOT_SUP_KIND_LIVE_ONCE; req[3] = (uint8_t)SHOT_MIC_OFF; req[4] = 0xFFu;
+    put32_le(&req[6], 0x5A17C001u); put32_le(&req[10], 8000u); put32_le(&req[14], 20000u);
+    put32_le(&req[18], 15000u); put32_le(&req[22], 45000u);
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_BEGIN_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES && rsp[0] == SHOT_SUP_OK);
+    const uint32_t sup7 = u32_le(&rsp[7]);
+    CHECK(solve_real_strobe_cal_9a());
+    req[0] = LINK_SUP_OP_CAL_DONE; req[1] = 1u; put32_le(&req[2], 0x5A17C001u); put32_le(&req[6], sup7);
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_SIMPLE_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES && rsp[0] == SHOT_SUP_OK);
+    const uint32_t nonce7 = u32_le(&rsp[55]);
+    g_beam_duty = 0.15f;
+    put32_le(&creq[8], sup7); put32_le(&creq[12], nonce7);
+    CHECK(link_proto_handle(LINK_SUP_CTL, creq, sizeof creq, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES && rsp[0] == SHOT_SUP_OK);
+    for (int i = 0; i < 200 && shot_state() == SHOT_SETTLING; i++) {
+        sim_advance_us(5000u); pitrac_service();
+    }
+    CHECK(shot_state() == SHOT_ARMED);
+    inject_ball_pass(30.0f); pitrac_service();
+    CHECK(pump_ring_wait_to_cam_wait());
+    cam_rx_push(CAM_WORD_TIMEOUT);
+    for (int i = 0; i < 16 && shot_state() != SHOT_IDLE; i++) { sim_advance_us(200u); pitrac_service(); }
+    for (int i = 0; i < 5; i++) { sim_advance_us(5000u); pitrac_service(); }
+    CHECK(!strobe_live_armed() && !beam_enabled() && fault_current() == FAULT_CAM_TIMEOUT);
+    CHECK(link_proto_handle(LINK_SUP_STATUS, NULL, 0u, rsp, sizeof rsp) == LINK_SUP_STATUS_BYTES);
+    CHECK(rsp[14] == SHOT_SUP_TERMINAL && rsp[17] == SHOT_SUP_TERM_SHOT_CAM_TIMEOUT &&
+          rsp[22] == FAULT_CAM_TIMEOUT && (rsp[18] & SHOT_SUP_AF_SAFE_OFF_PROVEN) != 0u);
+    CHECK(shot_last_ref() && shot_last_ref()->end == SHOT_END_CAM_TIMEOUT &&
+          shot_last_ref()->ended_in == SHOT_CAM_WAIT && shot_last_ref()->profile_executed == SHOT_PROF_EXEC_NONE);
+    g_fault = FAULT_NONE;
+
+    // 8. Legacy unsupervised client path STILL works identically after terminal session!
+    g_beam_on = true;
+    CHECK(shot_arm(true) && shot_state() == SHOT_ARMED);
+    CHECK(shot_arm(false) && shot_state() == SHOT_IDLE);
+    return true;
+}
+
+// 1.74 (Scope C): Genuine opt-in beam-off MIC_ONLY triggering for supervised DRY & LIVE
+// with T1-A 13-pulse 10 us CUSTOM fixture (last rise 34860 us, 12 watched + 1 unwatched),
+// zero transient beam-on or optical contamination, A9 ch7 ring preservation before BURST,
+// warmup/railed-amp timeout, soft/loud/clipped/poison/double-impulse/tap/mode-change matrix.
+static uint64_t g_v174_mic_t0_us;
+static uint16_t g_v174_mic_amp;
+static bool     g_v174_mic_poison_one;
+static uint16_t synth_v174_mic_ch7(uint64_t t_us) {
+    if (g_v174_mic_poison_one && t_us >= g_v174_mic_t0_us - 40u && t_us < g_v174_mic_t0_us - 32u) {
+        return (uint16_t)(0x8000u | 2048u);
+    }
+    if (t_us >= g_v174_mic_t0_us && t_us < g_v174_mic_t0_us + 200u) {
+        uint32_t v = 2048u + (uint32_t)g_v174_mic_amp;
+        return (v > 4095u) ? 4095u : (uint16_t)v;
+    }
+    // Second reverberant impulse 400 us later (double-impulse test, only on loud hit)
+    if (g_v174_mic_amp >= 500u && t_us >= g_v174_mic_t0_us + 400u && t_us < g_v174_mic_t0_us + 520u) {
+        return 3500u;
+    }
+    return g_idle_mic_code;
+}
+static uint16_t synth_v174_opt_decoy_ch5(uint64_t t_us) {
+    (void)t_us;
+    return 4095u; // massive optical rail signal that MIC_ONLY MUST completely ignore!
+}
+
+static unsigned v174_cal_reports;
+static uint8_t v174_cancel_req[LINK_SUP_SIMPLE_REQ_BYTES], v174_cancel_rsp[LINK_MAX_PAYLOAD];
+static size_t v174_cancel_n;
+static void cancel_real_cal(const strobe_cal_point_t *pt, bool confirm) {
+    (void)pt; (void)confirm;
+    ++v174_cal_reports;
+}
+static bool poll_cancel_in_cal(void) {
+    if (v174_cal_reports != 1u || v174_cancel_n) return false;
+    v174_cancel_n = link_sup_during_cli(LINK_SUP_CTL, v174_cancel_req,
+                                         sizeof v174_cancel_req, v174_cancel_rsp);
+    return v174_cancel_n != 0u && !v174_cancel_rsp[0];
+}
+
+static bool v174_owner_boundaries_and_pre_ready_queue(void) {
+    reset_all(true);
+    shot_sup_begin_req_t b = {0};
+    b.ext_version = 1u; b.boot_session_id = shot_boot_session();
+    b.sup_kind = SHOT_SUP_KIND_LIVE_ONCE; b.req_trigger_mode = SHOT_MIC_ONLY;
+    b.req_mic_pat = SHOT_MIC_PAT_DRIVER; b.owner_lease_ms = 15000u;
+    b.cal_timeout_ms = 20000u; b.confirm_timeout_ms = 2000u; b.session_ttl_ms = 60000u;
+    shot_sup_status_t st;
+    CHECK(shot_sup_begin(&b, NULL, &st) == SHOT_SUP_OK);
+    CHECK(strobe_live_arm() == STROBE_OK);
+    v174_cancel_req[0] = LINK_SUP_OP_CANCEL; v174_cancel_req[1] = 1u;
+    put32_le(v174_cancel_req + 2, b.boot_session_id);
+    put32_le(v174_cancel_req + 6, st.sup_session_id);
+    memset(&g_wave_prof, 0, sizeof g_wave_prof);
+    g_wave_prof.count = 1u; g_wave_prof.width_us[0] = STROBE_CAL_WIDTH_US;
+    g_wave_fault = WAVE_HEALTHY;
+    g_wave_cal_linear = g_wave_active = g_auto_tick_burst_ring = g_staircase_auto_irq0 = true;
+    v174_cal_reports = 0u; v174_cancel_n = 0u;
+    pitrac_abort_clear(); pitrac_abort_source(poll_cancel_in_cal);
+    strobe_cal_t cal = strobe_cal(9.0f, cancel_real_cal);
+    pitrac_abort_source(NULL); pitrac_abort_clear();
+    g_wave_cal_linear = g_wave_active = g_auto_tick_burst_ring = g_staircase_auto_irq0 = false;
+    CHECK(v174_cancel_n == LINK_SUP_CTL_RSP_BYTES && !v174_cancel_rsp[0] && v174_cal_reports == 1u);
+    CHECK(cal.res != STROBE_CAL_RES_SOLVED && !strobe_live_armed() && strobe_gate_level() == 0u);
+    shot_sup_get_status(&st);
+    CHECK(st.terminal_reason == SHOT_SUP_TERM_CANCELLED_BY_OWNER && st.auth_nonce == 0u);
+    CHECK(shot_cfg()->mic_mode == SHOT_MIC_LOG); // BEGIN/CANCEL did not change the next legacy arm
+
+    // Cancel just AFTER the first witnessed LIVE edge but BEFORE the ADC0
+    // watch. The previous successful calibration is not this shot's readback.
+    reset_all(true);
+    b.req_trigger_mode = SHOT_MIC_OFF;
+    CHECK(shot_sup_begin(&b, NULL, &st) == SHOT_SUP_OK);
+    CHECK(solve_real_strobe_cal_9a());
+    CHECK(shot_sup_cal_done(1u, b.boot_session_id, st.sup_session_id, NULL, &st) == SHOT_SUP_OK);
+    shot_sup_confirm_req_t c = {0};
+    c.ext_version = 1u; c.req_live = 1u; c.boot_session_id = b.boot_session_id;
+    c.sup_session_id = st.sup_session_id; c.auth_nonce = st.auth_nonce;
+    c.expected_beam_duty_pm = 50u; c.req_pattern_mode = c.req_mic_pat = UINT8_MAX;
+    CHECK(shot_sup_confirm(&c, NULL, &st) == SHOT_SUP_OK);
+    for (unsigned i = 0; i < 180u && shot_state() == SHOT_SETTLING; ++i) {
+        sim_advance_us(5000u); pitrac_service();
+    }
+    CHECK(shot_state() == SHOT_ARMED);
+    inject_ball_pass(30.0f); pitrac_service(); CHECK(pump_ring_wait_to_cam_wait());
+    strobe_pattern_cfg_t pc; strobe_pattern_result_t plan;
+    strobe_pattern_cfg_default(&pc, STROBE_PAT_LUT);
+    CHECK(strobe_build_pattern(&pc, 30.0f, &plan) == STROBE_PLAN_OK);
+    CHECK(trigger_cam_ready_and_open_gate(&plan.profile, WAVE_HEALTHY, NULL));
+    CHECK(shot_sup_cancel(1u, b.boot_session_id, c.sup_session_id, NULL, &st) == SHOT_SUP_OK);
+    const shot_result_t *cut = shot_last_ref();
+    CHECK(cut && cut->strobe.live_fired && cut->seq == st.bound_shot_seq);
+    CHECK(!(cut->evidence_flags & (SHOT_EV_READBACK_COVERED | SHOT_EV_LOAD_MATCHED)) &&
+          !cut->watched_pulse_mask && !cut->unwatched_pulse_mask);
+
+    reset_all(true);
+    // Let milliseconds wrap in WAIT_CONFIRM. Never advance the DMA simulator
+    // across 49 days: set the epoch, exercise only actual status/control calls.
+    g_now_us = ((uint64_t)UINT32_MAX - 500u) * 1000u;
+    b.boot_session_id = shot_boot_session(); b.sup_kind = SHOT_SUP_KIND_DRY_ONCE;
+    b.req_trigger_mode = SHOT_MIC_ONLY;
+    b.cal_timeout_ms = 0u; b.owner_lease_ms = 1000u;
+    CHECK(shot_sup_begin(&b, NULL, &st) == SHOT_SUP_OK);
+    const uint32_t first = st.sup_session_id, nonce = st.auth_nonce;
+    g_now_us += 999000u;
+    shot_sup_get_status(&st);
+    CHECK(st.sup_state == SHOT_SUP_WAIT_CONFIRM && st.lease_rem_ms == 1u && st.auth_nonce == nonce);
+    g_now_us += 1000u;
+    CHECK(shot_sup_heartbeat(1u, b.boot_session_id, first, NULL, &st) == SHOT_SUP_E_EXPIRED);
+    CHECK(st.terminal_reason == SHOT_SUP_TERM_OWNER_SILENT && !st.auth_nonce);
+    CHECK(shot_sup_begin(&b, NULL, &st) == SHOT_SUP_OK);
+    CHECK(st.sup_session_id != first && st.auth_nonce != 0u);
+    CHECK(shot_sup_cancel(1u, b.boot_session_id, first, NULL, &st) == SHOT_SUP_E_SESSION_MISMATCH);
+    CHECK(shot_sup_cancel(1u, b.boot_session_id, st.sup_session_id, NULL, &st) == SHOT_SUP_OK);
+
+    reset_all(true);
+    shot_runtime_cfg_t rt; shot_get_runtime_cfg(&rt); rt.mic_mode = SHOT_MIC_ONLY;
+    shot_set_runtime_cfg(&rt);
+    CHECK(shot_arm(true));
+    // 10 ms of samples is ~5 DMA batches. Warmup can finish while older
+    // unprocessed groups, including a loud pre-READY edge, are queued.
+    for (unsigned i = 0; i < 10 && shot_state() == SHOT_SETTLING; ++i) {
+        g_v174_mic_t0_us = g_now_us + 9200u; g_v174_mic_amp = 1500u;
+        g_armed_ch7_fn = synth_v174_mic_ch7;
+        sim_advance_us(10000u); pitrac_service();
+    }
+    CHECK(shot_state() == SHOT_ARMED);
+    g_armed_ch7_fn = NULL;
+    for (int i = 0; i < 10; ++i) { sim_advance_us(400u); pitrac_service(); }
+    CHECK(shot_state() == SHOT_ARMED && !shot_last_ref() && !beam_enabled());
+    return true;
+}
+
+static bool v174_scope_c_mic_only_beam_off_t1a_and_matrix(void) {
+    reset_all(true);
+    const unsigned beam_on_before = g_beam_enable_requests;
+    g_pi_uart_connected = true;
+    shot_set_boot_session(0x5A17C001u);
+    g_beam_duty = 0.25f; // configured duty 25%, applied duty MUST stay 0 throughout MIC_ONLY!
+    g_beam_on   = false;
+    g_idle_mic_code = 2048u;
+
+    // 1. Load validated T1-A 13-pulse 10 us CUSTOM profile (last rise 34860 us).
+    strobe_profile_t t1a;
+    build_t1a_profile(&t1a);
+    CHECK(t1a.count == 13u && t1a.t_rise_us[12] == 34860u);
+    CHECK(shot_set_custom_profile(&t1a) == STROBE_BURST_OK);
+
+    // 2. Beam ON while attempting MIC_ONLY MUST fail closed (zero transient beam-on)!
+    shot_runtime_cfg_t rt;
+    shot_get_runtime_cfg(&rt);
+    rt.mic_mode       = SHOT_MIC_ONLY;
+    rt.mic_diag       = true;
+    rt.mic_backup_pat = SHOT_MIC_PAT_CUSTOM;
+    shot_set_runtime_cfg(&rt);
+    g_beam_on = true;
+    CHECK(!shot_arm(true) && shot_state() == SHOT_IDLE);
+    g_beam_on = false;
+
+    // 3. Railed ch7 mic amp (bias 4050) fails bounded warmup with SHOT_DISARM_MIC_WARMUP_TIMEOUT!
+    g_idle_mic_code = 4050u;
+    CHECK(shot_arm(true) && shot_state() == SHOT_SETTLING && !beam_enabled());
+    for (int i = 0; i < 210 && shot_state() != SHOT_IDLE; i++) {
+        sim_advance_us(10000u); // 2.1 s > 2.0 s SHOT_MIC_WARMUP_MAX_US
+        pitrac_service();
+        CHECK(!beam_enabled());
+    }
+    CHECK(shot_state() == SHOT_IDLE && shot_last_disarm()->reason == SHOT_DISARM_MIC_WARMUP_TIMEOUT);
+    g_idle_mic_code = 2048u;
+
+    // 4. Supervised LIVE_ONCE genuine beam-off MIC_ONLY with T1-A + massive optical ch5 decoy +
+    //    clipped 4095 loud hit + double impulse!
+    uint8_t req[64], rsp[LINK_MAX_PAYLOAD];
+    memset(req, 0, sizeof req);
+    req[0] = LINK_SUP_OP_BEGIN; req[1] = 1u; req[2] = SHOT_SUP_KIND_LIVE_ONCE;
+    req[3] = (uint8_t)SHOT_MIC_ONLY; req[4] = (uint8_t)SHOT_MIC_PAT_CUSTOM;
+    put32_le(&req[6], 0x5A17C001u); put32_le(&req[10], 8000u); put32_le(&req[14], 20000u);
+    put32_le(&req[18], 15000u); put32_le(&req[22], 45000u);
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_BEGIN_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_OK);
+    const uint32_t sup_id = u32_le(&rsp[7]);
+
+    CHECK(solve_real_strobe_cal_9a_ex(false));
+    strobe_info_t pacing; strobe_info(&pacing);
+    CHECK(!pacing.live_in.interval_ok && !beam_enabled());
+    req[0] = LINK_SUP_OP_CAL_DONE; req[1] = 1u; put32_le(&req[2], 0x5A17C001u); put32_le(&req[6], sup_id);
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_SIMPLE_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_OK);
+    const uint32_t nonce = u32_le(&rsp[55]);
+
+    // Confirm with expected_beam_duty_pm = 0 (non-zero must fail!).
+    uint8_t creq[LINK_SUP_CONFIRM_REQ_BYTES];
+    creq[0] = LINK_SUP_OP_CONFIRM; creq[1] = 1u; creq[2] = (uint8_t)SHOT_MIC_ONLY; creq[3] = 1u;
+    put32_le(&creq[4], 0x5A17C001u); put32_le(&creq[8], sup_id); put32_le(&creq[12], nonce);
+    put16_le(&creq[16], 250u); creq[18] = 0xFFu; creq[19] = (uint8_t)SHOT_MIC_PAT_CUSTOM;
+    CHECK(link_proto_handle(LINK_SUP_CTL, creq, sizeof creq, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_E_DUTY_MISMATCH);
+
+    put16_le(&creq[16], 0u);
+    // A public config write between BEGIN and CONFIRM may not turn a beam-off
+    // session into optical LIVE while its nonce still attests MIC_ONLY.
+    shot_runtime_cfg_t drift = rt;
+    drift.mic_mode = SHOT_MIC_OFF;
+    drift.mic_diag = false;
+    shot_set_runtime_cfg(&drift);
+    CHECK(shot_cfg()->mic_mode == SHOT_MIC_ONLY && !beam_enabled());
+    CHECK(link_proto_handle(LINK_SUP_CTL, creq, sizeof creq, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
+    CHECK(rsp[0] == SHOT_SUP_OK && rsp[15] == SHOT_SUP_AUTHORIZED);
+    CHECK(shot_state() == SHOT_SETTLING && !beam_enabled() && !gpio_get_out_level(PIN_SYSTEM_READY));
+
+    // Inject continuous optical ch5 rail decoy during warmup AND armed!
+    // In LIVE MIC_ONLY, READY stays 0 until BOTH mic warmup AND post-cal
+    // STROBE_LIVE_MIN_INTERVAL_MS (100 ms) pacing cooldown complete!
+    g_armed_ch5_fn = synth_v174_opt_decoy_ch5;
+    for (int i = 0; i < 150 && shot_state() == SHOT_SETTLING; i++) {
+        sim_advance_us(1000u);
+        pitrac_service();
+        CHECK(!beam_enabled()); // ZERO transient beam-on!
+        strobe_info(&pacing);
+        CHECK(pacing.live_in.interval_ok || !gpio_get_out_level(PIN_SYSTEM_READY));
+    }
+    CHECK(shot_state() == SHOT_ARMED && gpio_get_out_level(PIN_SYSTEM_READY) && !beam_enabled());
+
+    // Soft sub-threshold noise (+40 codes < 120 default min_dev) MUST NOT trigger!
+    // (Use 8 us-aligned advances when g_v161_hw_2us_ring == false so mock DMA phase stays exact.)
+    g_v174_mic_t0_us = g_ring_sim_us + 96u;
+    g_v174_mic_amp   = 40u;
+    g_v174_mic_poison_one = false;
+    g_armed_ch7_fn   = synth_v174_mic_ch7;
+    for (int i = 0; i < 10; i++) {
+        sim_advance_us(104u);
+        pitrac_service();
+        CHECK(!beam_enabled());
+    }
+    CHECK(shot_state() == SHOT_ARMED && shot_last_ref() == NULL);
+
+    // Real loud clipped hit (4095) with double impulse -> triggers ONCE immediately, preserves ch7 pre-BURST!
+    g_armed_ch7_fn = NULL;
+    for (int i = 0; i < 10; i++) { sim_advance_us(504u); pitrac_service(); }
+    g_v174_mic_t0_us = g_ring_sim_us + 80u;
+    g_v174_mic_amp   = 2100u; // clips to 4095!
+    g_v174_mic_poison_one = false;
+    g_armed_ch7_fn   = synth_v174_mic_ch7;
+    for (int i = 0; i < 10 && shot_state() == SHOT_ARMED; i++) {
+        sim_advance_us(104u);
+        pitrac_service();
+        CHECK(!beam_enabled());
+    }
+    g_armed_ch5_fn = NULL;
+    g_armed_ch7_fn = NULL;
+    CHECK(shot_state() == SHOT_ANALYSING || shot_state() == SHOT_CAM_WAIT);
+    CHECK(!beam_enabled());
+    CHECK(pump_ring_wait_to_cam_wait());
+    CHECK(complete_live_t1a_from_cam_wait(&t1a));
+    CHECK(!beam_enabled() && !strobe_live_armed() && shot_state() == SHOT_IDLE);
+
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live_fired);
+    CHECK(r->mic_only_triggered && !r->mic_backup_triggered && !r->used_fallback);
+    CHECK(r->refined.quality == DQ_MIC_ONLY && !r->refined.speed_valid &&
+          r->det_ev.cmp_transit_us == 0u && r->refined.sat_history == DETECT_SAT_HIST_NOT_APPLICABLE);
+    CHECK(r->pulses_fired == 13u && r->profile.count == 13u && r->profile.t_rise_us[12] == 34860u);
+    static const uint32_t midpoint_us[13] = {
+        5,825,1635,2695,3895,5905,8435,10255,12605,17245,20665,27625,34865
+    };
+    for (unsigned i = 0u; i < 13u; i++)
+        CHECK(r->profile.width_us[i] == 10u && r->profile.t_rise_us[i] + 5u == midpoint_us[i]);
+    CHECK(r->watched_pulse_mask == 0x0FFFu && r->unwatched_pulse_mask == 0x1000u);
+    CHECK(r->n_pulses_watched == 12u && r->n_pulses_unwatched == 1u);
+    CHECK(r->pulse_peak_ma[0] >= 8500u && r->pulse_peak_ma[11] >= 8500u &&
+          r->pulse_peak_ma[12] == LINK_SHOT_PEAK_UNWATCHED);
+    CHECK(r->arm_beam_cfg_pm == 250u && r->arm_beam_applied_pm == 0u && r->trig_beam_applied_pm == 0u);
+    CHECK((r->evidence_flags & (SHOT_EV_ARM_BEAM_EN | SHOT_EV_TRIG_BEAM_EN | SHOT_EV_BEAM_EVER_ON_ARMED)) == 0u);
+    CHECK((r->evidence_flags & SHOT_EV_MIC_RING_PRESERVED) != 0u);
+    CHECK((r->evidence_flags & SHOT_EV_MIC_CLIPPED) != 0u);
+    CHECK((r->evidence_flags & SHOT_EV_SUPERVISED) != 0u);
+    CHECK(r->warmup_ms <= STROBE_LIVE_MIN_INTERVAL_MS + 2u && r->trigger_latency_us < 2000u);
+    CHECK(r->analysis_us >= r->trigger_latency_us && r->analysis_us != UINT32_MAX);
+
+    // Verify Protocol 5 LINK_SHOT_REPORT, LINK_SHOT_MIC, and 1.74 LINK_SHOT_EXT wire outputs!
+    CHECK(link_proto_handle(LINK_SHOT_REPORT, NULL, 0u, rsp, sizeof rsp) == LINK_SHOT_HEADER_BYTES + 13u * LINK_SHOT_PULSE_BYTES);
+    CHECK((rsp[9] & LINK_SHOT_F_LIVE) != 0u && (rsp[9] & LINK_SHOT_F_MIC_BACKUP) == 0u &&
+          (rsp[9] & LINK_SHOT_F_FALLBACK) == 0u && (rsp[9] & LINK_SHOT_F_SPEED_VALID) == 0u);
+    CHECK(u16_le(&rsp[14]) == DQ_MIC_ONLY && rsp[46] == 13u);
+    CHECK(link_proto_handle(LINK_SHOT_MIC, NULL, 0u, rsp, sizeof rsp) == LINK_SHOT_MIC_BYTES);
+    CHECK((rsp[5] & LINK_MIC_F_ONLY) != 0u && (rsp[5] & LINK_MIC_F_BACKUP) == 0u && rsp[6] == SHOT_MIC_PAT_CUSTOM);
+    CHECK(link_proto_handle(LINK_SHOT_EXT, NULL, 0u, rsp, sizeof rsp) == LINK_SHOT_EXT_BYTES);
+    CHECK(rsp[22] == SHOT_MIC_ONLY && rsp[23] == SHOT_TRIG_SRC_MIC_ONLY && rsp[24] == SHOT_MIC_DEC_MIC_ONLY_TRIGGERED);
+    CHECK(rsp[25] == DETECT_SAT_HIST_NOT_APPLICABLE && u16_le(&rsp[26]) == DETECT_SAT_COUNT_UNKNOWN);
+    CHECK(rsp[28] == SHOT_PROF_REQ_MIC_CUSTOM && rsp[29] == SHOT_PROF_EXEC_CUSTOM && rsp[30] == SHOT_FB_NONE);
+    CHECK(u16_le(&rsp[34]) == 250u && u16_le(&rsp[36]) == 0u && u16_le(&rsp[38]) == 0u);
+    CHECK(u16_le(&rsp[62]) == 0x0FFFu && u16_le(&rsp[64]) == 0x1000u && rsp[66] == 13u && rsp[67] == 12u && rsp[68] == 1u);
+
+    // 5. Supervised DRY_ONCE beam-off MIC_ONLY with bit-15 poisoned ch7 sample skipped cleanly!
+    for (int i = 0; i < 20; i++) { sim_advance_us(10000u); pitrac_service(); }
+    memset(req, 0, sizeof req);
+    req[0] = LINK_SUP_OP_BEGIN; req[1] = 1u; req[2] = SHOT_SUP_KIND_DRY_ONCE;
+    req[3] = (uint8_t)SHOT_MIC_ONLY; req[4] = (uint8_t)SHOT_MIC_PAT_CUSTOM;
+    put32_le(&req[6], 0x5A17C001u); put32_le(&req[10], 8000u); put32_le(&req[14], 0u);
+    put32_le(&req[18], 15000u); put32_le(&req[22], 30000u);
+    CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_BEGIN_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES && rsp[0] == SHOT_SUP_OK);
+    const uint32_t sup_dry = u32_le(&rsp[7]);
+    const uint32_t nonce_dry = u32_le(&rsp[55]);
+    creq[0] = LINK_SUP_OP_CONFIRM; creq[1] = 1u; creq[2] = (uint8_t)SHOT_MIC_ONLY; creq[3] = 0u;
+    put32_le(&creq[4], 0x5A17C001u); put32_le(&creq[8], sup_dry); put32_le(&creq[12], nonce_dry);
+    put16_le(&creq[16], 0u); creq[18] = 0xFFu; creq[19] = (uint8_t)SHOT_MIC_PAT_CUSTOM;
+    CHECK(link_proto_handle(LINK_SUP_CTL, creq, sizeof creq, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES && rsp[0] == SHOT_SUP_OK);
+    for (int i = 0; i < 40 && shot_state() == SHOT_SETTLING; i++) {
+        sim_advance_us(1000u); pitrac_service(); CHECK(!beam_enabled());
+    }
+    CHECK(shot_state() == SHOT_ARMED && !beam_enabled() && !strobe_live_armed());
+    // Inject a single bit-15 poisoned ch7 sample (40 us before a loud 800-code hit):
+    // bit-15 poison is skipped non-fatally and loud hit STILL triggers DRY T1-A!
+    g_v174_mic_t0_us = g_ring_sim_us + 96u;
+    g_v174_mic_amp   = 800u;
+    g_v174_mic_poison_one = true;
+    g_armed_ch7_fn   = synth_v174_mic_ch7;
+    for (int i = 0; i < 12 && shot_state() == SHOT_ARMED; i++) {
+        sim_advance_us(104u); pitrac_service(); CHECK(!beam_enabled());
+    }
+    g_armed_ch7_fn = NULL;
+    g_v174_mic_poison_one = false;
+    CHECK(shot_state() == SHOT_CAM_WAIT && !beam_enabled() && !strobe_live_armed());
+    // Complete DRY handshake
+    {
+        const cam_run_t *cr = camera_last();
+        CHECK(cr && cr->state == CAM_RUN_WAITING);
+        cam_rx_push(cr->plan.d);
+        sim_advance_us(200u); pitrac_service();
+        g_irq[0][0] = true; pitrac_service();
+        sim_advance_us(40000u); cam_rx_push(CAM_WORD_END);
+        for (int i = 0; i < 10 && shot_state() != SHOT_IDLE; i++) { sim_advance_us(200u); pitrac_service(); }
+    }
+    CHECK(shot_state() == SHOT_IDLE && !beam_enabled() && !strobe_live_armed());
+    CHECK(shot_last_ref()->end == SHOT_END_FIRED && !shot_last_ref()->strobe.live &&
+          shot_last_ref()->mic_only_triggered && shot_last_ref()->profile.count == 13u &&
+          shot_last_ref()->profile.t_rise_us[12] == 34860u);
+    CHECK(link_proto_handle(LINK_SUP_STATUS, NULL, 0u, rsp, sizeof rsp) == LINK_SUP_STATUS_BYTES);
+    CHECK(rsp[14] == SHOT_SUP_TERMINAL && rsp[17] == SHOT_SUP_TERM_SHOT_COMPLETED &&
+          (rsp[18] & SHOT_SUP_AF_SAFE_OFF_PROVEN) != 0u);
+
+    // 6. Idle tap in SHOT_IDLE is NOT shot consent, and mode switch back to OPTICAL works cleanly!
+    const uint32_t seq_before = shot_last_ref()->seq;
+    for (int i = 0; i < 20; i++) { sim_advance_us(1000u); pitrac_service(); }
+    g_idle_mic_code = 2600u;
+    sim_advance_us(1000u); pitrac_service();
+    g_idle_mic_code = 2048u;
+    sim_advance_us(1000u); pitrac_service();
+    CHECK(shot_state() == SHOT_IDLE && shot_last_ref()->seq == seq_before && !strobe_live_armed());
+
+    // Repeated mode switch: MIC_ONLY -> OPTICAL_ONLY DRY -> arm/disarm cleanly!
+    CHECK(g_beam_enable_requests == beam_on_before); // includes events between service polls
+    rt.mic_mode = SHOT_MIC_OFF; rt.mic_diag = false;
+    shot_set_runtime_cfg(&rt);
+    g_beam_on = true;
+    CHECK(shot_arm(true) && shot_state() == SHOT_ARMED);
+    CHECK(shot_arm(false) && shot_state() == SHOT_IDLE);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -11731,6 +12675,11 @@ int main(int argc, char **argv) {
         TEST(v173_slow_putter_1p2mps_custom_backup_geometry_and_tap_live_e2e),
         TEST(v173_saturated_window_clip_keeps_driver_fallback),
         TEST(v173_f1_slow_putt_1p0mps_blocked_ceiling_envelope),
+        TEST(v174_rev06_e2e_aged_out_clipped_clean_and_unknown),
+        TEST(v174_rev07_e2e_custom_validation_restore_and_provenance),
+        TEST(v174_scope_b_supervised_oneshot_fault_injection),
+        TEST(v174_owner_boundaries_and_pre_ready_queue),
+        TEST(v174_scope_c_mic_only_beam_off_t1a_and_matrix),
 #undef TEST
     };
     if (argc == 2) {

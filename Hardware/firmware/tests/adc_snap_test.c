@@ -3126,6 +3126,49 @@ static bool option_b_ch5_cursor_read_integrity_and_overrun(void) {
     return true;
 }
 
+// 1.74 (Scope C): MIC_ONLY ch5_dst == NULL reads & snapshots ch7 cleanly even
+// when optical ch5 carries bit-15 poison (zero optical coupling), while rejecting
+// ch5_dst == NULL && ch7_dst == NULL.
+static bool v174_ch5_null_mic_only_read_and_snapshot(void) {
+    reset_fixture(true, 10000u);
+    mock_adc.cs |= ADC_CS_START_MANY_BITS;
+    mock_dma.ch[s_ring_dma].ctrl_trig |= DMA_CH0_CTRL_TRIG_EN_BITS | DMA_CH0_CTRL_TRIG_BUSY_BITS;
+    ring_cad_seed(80000u, 80000u, 10000u, 10000u);
+    s_ring_last_poll_us = 80000u;
+    for (size_t g = 0u; g < ADC_RING_SAMPLES / 4u; g++) {
+        s_ring[g * 4u + 0u] = 3200u;
+        s_ring[g * 4u + 1u] = 100u;
+        s_ring[g * 4u + 2u] = 0x8000u | 4095u; // poisoned optical ch5!
+        s_ring[g * 4u + 3u] = (uint16_t)(2000u + (g & 63u));
+    }
+
+    adc_armed_cursor_t cur;
+    set_snap_seq(10000u, 10000u, 80000u, 80000u);
+    CHECK(adc_armed_cursor_sync(&cur));
+
+    uint16_t ch7[256];
+    adc_armed_ch5_batch_t batch;
+    // Both NULL must fail cleanly.
+    CHECK(!adc_armed_read_ch5_ch7_since(&cur, NULL, NULL, 256u, &batch));
+    // ch5_dst == NULL, ch7_dst != NULL succeeds despite poisoned ch5!
+    set_snap_seq(10064u, 10064u, 80128u, 80128u);
+    CHECK(adc_armed_read_ch5_ch7_since(&cur, NULL, ch7, 256u, &batch));
+    CHECK(batch.count > 0u && !batch.conv_err && !batch.mic_conv_err);
+    for (size_t i = 0u; i < batch.count; i++) {
+        CHECK((ch7[i] & 0x8000u) == 0u && ch7[i] >= 2000u && ch7[i] <= 2063u);
+    }
+
+    // adc_armed_snapshot with ch5_dst == NULL, ch7_dst != NULL also succeeds despite poisoned ch5!
+    adc_armed_snap_meta_t meta;
+    CHECK(!adc_armed_snapshot(64u, NULL, NULL, 256u, &meta));
+    sc.w_idx = 0u; sc.t_idx = 0u;
+    sc.w_seq[0] = 10064u; sc.w_seq[1] = 10064u; sc.w_seq[2] = 10072u; sc.w_len = 3u;
+    sc.t_seq[0] = 80128u; sc.t_seq[1] = 80128u; sc.t_seq[2] = 80144u; sc.t_len = 3u;
+    CHECK(adc_armed_snapshot(64u, NULL, ch7, 256u, &meta));
+    CHECK(meta.valid_samples == 64u && !meta.conv_err && !meta.hw_err);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -3155,6 +3198,7 @@ int main(int argc, char **argv) {
         TEST(w1_15_capture_integrity_and_count0_wrap),
         TEST(f2_usb_2851_and_alternating_boundary_veto),
         TEST(option_b_ch5_cursor_read_integrity_and_overrun),
+        TEST(v174_ch5_null_mic_only_read_and_snapshot),
 #undef TEST
     };
     if (argc == 2) {

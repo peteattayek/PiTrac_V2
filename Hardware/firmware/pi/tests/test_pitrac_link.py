@@ -3348,6 +3348,226 @@ class AsAProcess(Base):
         self.process_sweep(['update', self.image(), '--yes', '--no-poweroff'], before)
 
 
+class V174GoldenContract(Base):
+    """1.74 additive opcodes (0x07..0x0A), SHOT_MIC_PATS 'custom' (closes 1.73 N1),
+    fail-closed on pre-1.74 LINK_E_UNKNOWN, and round-trip verification against
+    captures/contract_2026-12-12_v1.74/golden_fixtures_v1.74.json."""
+
+    class _ReplayPort:
+        def __init__(self, expected_type, rsp_payload):
+            self.expected_type = expected_type
+            self.rsp_payload = rsp_payload
+            self.rx = bytearray()
+            self.last_req = None
+
+        def write(self, data, timeout=None, stop=None):
+            # Decode sent request frame and immediately enqueue matching seq response.
+            dec = pl.Decoder()
+            for b in data:
+                f = dec.push(b, 0.0)
+                if f is not None:
+                    self.last_req = f
+                    assert f.type == self.expected_type
+                    self.rx.extend(pl.encode(f.type | pl.RESPONSE, f.seq, self.rsp_payload))
+            return len(data)
+
+        def read(self, timeout_s=0.1):
+            if not self.rx:
+                return b''
+            out = bytes(self.rx)
+            self.rx.clear()
+            return out
+
+        def close(self):
+            pass
+
+    def _link_for(self, req_type, rsp_payload):
+        return pl.Link(self._ReplayPort(req_type, rsp_payload), clock=Clock())
+
+    def test_v174_pre174_fail_closed(self):
+        for op, method in ((pl.CAPS, 'caps'), (pl.SUP_STATUS, 'sup_status'),
+                           (pl.SHOT_EXT, 'shot_ext')):
+            link = self._link_for(op, bytes([pl.E_LINK_UNKNOWN]))
+            with self.assertRaises(pl.LinkError):
+                getattr(link, method)()
+        link = self._link_for(pl.SUP_CTL, bytes([pl.E_LINK_UNKNOWN]))
+        with self.assertRaises(pl.LinkError):
+            link.sup_cancel()
+
+    def test_v174_owner_and_evidence_fields_fail_closed(self):
+        body = bytearray(pl.SUP_CTL_RSP_BYTES)
+        body[2] = 1
+        link = self._link_for(pl.SUP_CTL, body)
+        for invalid in ('false', 'dry', 2, None):
+            with self.assertRaises(pl.LinkError):
+                link.sup_confirm(3, invalid, 1, 1, 1, 0)
+        self.assertIsNone(link.port.last_req)
+        link.sup_begin(1, 3, 123)
+        self.assertEqual(struct.unpack_from('<I', link.port.last_req.payload, 14)[0], 0)
+        future = bytearray(pl.SUP_STATUS_BYTES)
+        future[1] = 2
+        future[18] = 0x80  # an unknown layout must not attest safe-off
+        with self.assertRaises(pl.LinkError):
+            self._link_for(pl.SUP_STATUS, future).sup_status()
+        for bad_w, second_rise in ((0, 100), (101, 100), (10, 0)):
+            payload = bytearray(pl.SHOT_HDR_BYTES)
+            payload[-1] = 2
+            payload.extend(struct.pack(pl.SHOT_PULSE, 0, 10, 120))
+            payload.extend(struct.pack(pl.SHOT_PULSE, second_rise, bad_w, 120))
+            with self.assertRaises(pl.LinkError):
+                self._link_for(pl.SHOT_REPORT, payload).shot_report()
+
+    def test_v174_golden_fixtures_decode_exact(self):
+        from pathlib import Path
+        golden = Path(__file__).resolve().parent / 'fixtures' / 'golden_fixtures_v1.74.json'
+        self.assertTrue(golden.is_file(), str(golden))
+        with golden.open('r', encoding='utf-8') as f:
+            doc = json.load(f)
+        self.assertEqual(len(doc['fixtures']), 10)
+
+        # 1. Discovery CAPS (0x07) — FWU_VERSION(1, 74) = 0x0001004A
+        caps_hex = doc['discovery_caps_example']['response_wire']['payload_hex']
+        c = self._link_for(pl.CAPS, bytes.fromhex(caps_hex)).caps()
+        self.assertEqual(c['ext_version'], 1)
+        self.assertEqual(c['cap_flags'], 0x3F)
+        self.assertEqual(c['boot_session_id'], 0x5A17C001)
+        self.assertEqual(c['fw_version'], 0x0001004A)
+        self.assertEqual(pl.vstr(c['fw_version']), '1.74')
+
+        # 1b. Every golden frame must pass framing + CRC-16, and every TERMINAL/IDLE
+        #     status payload must obey the timer contract (TERMINAL=0, IDLE=0xFFFFFFFF).
+        n_frames = 0
+        def _walk_frames(node):
+            nonlocal n_frames
+            if isinstance(node, dict):
+                if 'frame_hex' in node and 'payload_hex' in node:
+                    n_frames += 1
+                    frame = bytes.fromhex(node['frame_hex'])
+                    payload = bytes.fromhex(node['payload_hex'])
+                    dec = pl.Decoder()
+                    got = None
+                    for b in frame:
+                        got = dec.push(b, 0.0)
+                    self.assertIsNotNone(got)
+                    self.assertEqual(got.type, int(node['type_hex'], 16))
+                    self.assertEqual(got.seq, node['seq'])
+                    self.assertEqual(got.payload, payload)
+                    if got.type == (pl.SUP_STATUS | pl.RESPONSE) and len(payload) == pl.SUP_STATUS_BYTES:
+                        st = self._link_for(pl.SUP_STATUS, payload).sup_status()
+                        if st['sup_state_name'] == 'TERMINAL':
+                            self.assertEqual(payload[38:50], b'\x00' * 12)
+                            self.assertEqual((st['lease_rem_ms'], st['phase_rem_ms'], st['ttl_rem_ms']), (0, 0, 0))
+                        elif st['sup_state_name'] == 'IDLE':
+                            self.assertEqual(payload[38:50], b'\xff' * 12)
+                            self.assertEqual((st['lease_rem_ms'], st['phase_rem_ms'], st['ttl_rem_ms']), (None, None, None))
+                    elif got.type == (pl.SUP_CTL | pl.RESPONSE) and len(payload) == pl.SUP_CTL_RSP_BYTES:
+                        vals = struct.unpack_from(pl.SUP_CTL_RSP_FMT, payload)
+                        st = pl.Link._decode_sup_body(vals[2:])
+                        if st['sup_state_name'] == 'TERMINAL':
+                            self.assertEqual(payload[39:51], b'\x00' * 12)
+                            self.assertEqual((st['lease_rem_ms'], st['phase_rem_ms'], st['ttl_rem_ms']), (0, 0, 0))
+                        elif st['sup_state_name'] == 'IDLE':
+                            self.assertEqual(payload[39:51], b'\xff' * 12)
+                            self.assertEqual((st['lease_rem_ms'], st['phase_rem_ms'], st['ttl_rem_ms']), (None, None, None))
+                for v in node.values():
+                    _walk_frames(v)
+            elif isinstance(node, list):
+                for v in node:
+                    _walk_frames(v)
+        _walk_frames(doc)
+        self.assertEqual(n_frames, 42)
+
+        # 2. Fixture 03: genuine beam-off MIC_ONLY T1-A 13-pulse CUSTOM
+        f3 = doc['fixtures'][2]
+        self.assertEqual(f3['id'], '03_beam_off_audio_only_live_t1a')
+        sr = self._link_for(
+            pl.SHOT_REPORT, bytes.fromhex(f3['shot_report_0x05']['wire']['payload_hex'])
+        ).shot_report()
+        self.assertEqual(len(sr['pulses']), 13)
+        self.assertEqual(sr['pulses'][-1]['t_rise_us'], 34860)
+        self.assertEqual(sr['pulses'][-1]['peak_ma'], pl.SHOT_PEAK_UNWATCHED)
+        self.assertFalse(sr['mic_backup'])
+        self.assertFalse(sr['used_fallback'])
+
+        sm = self._link_for(
+            pl.SHOT_MIC, bytes.fromhex(f3['shot_mic_0x06']['wire']['payload_hex'])
+        ).shot_mic()
+        self.assertEqual(sm['backup_pat'], 'custom')  # closes 1.73 N1
+        self.assertTrue(sm['mic_only'])
+        self.assertFalse(sm['mic_backup'])
+
+        se = self._link_for(
+            pl.SHOT_EXT, bytes.fromhex(f3['shot_ext_0x0a']['wire']['payload_hex'])
+        ).shot_ext()
+        self.assertEqual(se['trigger_source_name'], 'mic_only')
+        self.assertEqual(se['arm_beam_cfg_duty_pm'], 250)
+        self.assertEqual(se['arm_beam_applied_duty_pm'], 0)
+        self.assertEqual(se['trig_beam_applied_duty_pm'], 0)
+        self.assertIsNone(se['sat_samples_truthful'])
+        self.assertEqual(se['sat_history_name'], 'not_applicable')
+        self.assertEqual(se['watched_pulse_mask'], 0x0FFF)
+        self.assertEqual(se['unwatched_pulse_mask'], 0x1000)
+
+        # 3. Fixture 05a & 05b: unknown sat history (None, NOT 0!) & aged-out clipped (1159)
+        f5 = doc['fixtures'][4]
+        se5a = self._link_for(
+            pl.SHOT_EXT,
+            bytes.fromhex(f5['case_a_unknown_history']['shot_ext_0x0a']['wire']['payload_hex'])
+        ).shot_ext()
+        self.assertEqual(se5a['sat_history_name'], 'unknown')
+        self.assertIsNone(se5a['sat_samples_truthful'])
+
+        se5b = self._link_for(
+            pl.SHOT_EXT,
+            bytes.fromhex(f5['case_b_observed_clipped_aged_out_1p2mps']['shot_ext_0x0a']['wire']['payload_hex'])
+        ).shot_ext()
+        self.assertEqual(se5b['sat_history_name'], 'observed_clipped')
+        self.assertEqual(se5b['sat_samples_truthful'], 1159)
+
+        # 4. Fixture 06a (cancel ACCEPTED + COMPLETED_IDEMPOTENT) & Fixture 08a (DUPLICATE_AUTH)
+        f6 = doc['fixtures'][5]
+        rs6a = self._link_for(
+            pl.SUP_CTL,
+            bytes.fromhex(f6['case_a_cancel_first']['response_wire']['payload_hex'])
+        ).sup_cancel(0x5A17C001, 106)
+        self.assertEqual(rs6a['action_outcome_name'], 'ACCEPTED')
+        self.assertTrue(rs6a['safe_off_proven'])
+
+        rs6b = self._link_for(
+            pl.SUP_CTL,
+            bytes.fromhex(f6['case_a_cancel_idempotent_repeat']['response_wire']['payload_hex'])
+        ).sup_cancel(0x5A17C001, 106)
+        self.assertEqual(rs6b['action_outcome_name'], 'COMPLETED_IDEMPOTENT')
+        self.assertTrue(rs6b['safe_off_proven'])
+
+        f8 = doc['fixtures'][7]
+        rs8a = self._link_for(
+            pl.SUP_CTL,
+            bytes.fromhex(f8['case_a_duplicate_confirm_refused']['response_wire']['payload_hex'])
+        ).sup_confirm(3, True, 0x5A17C001, 103, 0xCAFE1003, 0, 0xFF, 6)
+        self.assertEqual(rs8a['status_name'], 'SUP_E_DUPLICATE_AUTH')
+        self.assertEqual(rs8a['action_outcome_name'], 'REFUSED')
+
+        # 5. Fixture 03 & Fixture 10: authoritative terminal OFF postcondition & aligned timers (0,0,0)
+        p03 = bytes.fromhex(f3['post_shot_sup_status_0x08']['wire']['payload_hex'])
+        st03 = self._link_for(pl.SUP_STATUS, p03).sup_status()
+        f10 = doc['fixtures'][9]
+        p10 = bytes.fromhex(f10['sup_status_0x08']['wire']['payload_hex'])
+        st10 = self._link_for(pl.SUP_STATUS, p10).sup_status()
+        self.assertEqual(p03[38:50], b'\x00' * 12)
+        self.assertEqual(p10[38:50], b'\x00' * 12)
+        self.assertEqual((st03['sup_session_id'], st03['attempt_gen'], st03['bound_shot_seq']), (103, 3, 3))
+        self.assertEqual((st10['sup_session_id'], st10['attempt_gen'], st10['bound_shot_seq']), (103, 3, 3))
+        self.assertEqual((st03['lease_rem_ms'], st03['phase_rem_ms'], st03['ttl_rem_ms']), (0, 0, 0))
+        self.assertEqual((st10['lease_rem_ms'], st10['phase_rem_ms'], st10['ttl_rem_ms']), (0, 0, 0))
+        self.assertEqual(st10['sup_state_name'], 'TERMINAL')
+        self.assertTrue(st10['safe_off_proven'])
+        self.assertEqual(st10['strobe_gate_cmd'], 0)
+        self.assertEqual(st10['strobe_gate_hw'], 0)
+        self.assertEqual(st10['beam_applied_duty_pm'], 0)
+
+
+
 @unittest.skipUnless(hasattr(os, 'openpty') and os.name == 'posix', 'needs a POSIX pty')
 class PortLock(Base):
     """V113-F1: the port is one pitrac-link's alone before a byte moves."""

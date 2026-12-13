@@ -257,6 +257,9 @@ SpinPredictor::Result SpinPredictor::PredictContinuousWideFallback(
     result.z_deg = euler[2];
     result.match_score = ws.best_score;
     result.z_used_fallback = (std::abs(result.z_deg) > config_.z_fallback_threshold);
+    result.distinct_competitors_evaluated = ws.distinct_competitors_evaluated;
+    result.used_extra_seed = ws.used_extra_seed;
+    result.winner_from_extra_seed = ws.winner_from_extra_seed;
 
     auto t_end = std::chrono::high_resolution_clock::now();
     result.inference_ms = std::chrono::duration<float, std::milli>(t_end - t_start).count();

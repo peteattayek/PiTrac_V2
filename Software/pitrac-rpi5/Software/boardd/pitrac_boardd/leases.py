@@ -316,6 +316,17 @@ class LeaseCoordinator:
         self.arm_blocked = kind != LeaseKind.SHOT_SESSION
         return lease
 
+    def return_supervised_lease(self, peer: PeerIdentity, reserved: ActiveLease) -> None:
+        """Hand control straight back to a reserved camera connection, never to an unowned state."""
+        current = self._exclusive_lease
+        if (current is None or current.kind != LeaseKind.SUPERVISED_CAL
+                or not current.owner.same_connection(peer) or reserved.kind != LeaseKind.SHOT_SESSION
+                or self.reconcile_required or self.shot_armed or self.armed_live):
+            raise LeaseError("HANDOVER_REFUSED", "No clean supervised-to-camera handover available")
+        self.authorize(reserved.owner, LeaseKind.SHOT_SESSION)
+        self._exclusive_lease = reserved
+        self.arm_blocked = False
+
     def release(
         self,
         lease_id: str,

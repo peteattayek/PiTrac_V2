@@ -68,12 +68,12 @@ from pico_manager import (
     PicoManager,
 )
 from pitrac_manager import PiTracProcessManager
-from shot_admission import admit_and_dispatch_hit
+from shot_admission import InvalidShotPayloadError, admit_and_dispatch_hit
 from sim_manager import SimManager, SimSettingsError, import_legacy_settings
 from strobe_calibration_manager import StrobeCalibrationManager
 from testing_tools_manager import TestingToolsManager
 from update_manager import UpdateManager
-from v2_board_manager import MAX_OTA_IMAGE_BYTES, V2BoardManager
+from v2_board_manager import MAX_OTA_IMAGE_BYTES, BoardDaemonUnavailableError, V2BoardManager
 from v2_calibration_importer import (
     CalibrationValidationError,
     import_v2_intrinsics_through_config,
@@ -381,10 +381,14 @@ class PiTracServer:
         self._last_power_event_detail: str = ""
         self._wake_needs_live_rearm: bool = False
         self._auto_shutdown_triggered: bool = False
+        self._auto_shutdown_uncertain: bool = False
         self._auto_shutdown_retry_after_mono: float = 0.0
         self._auto_shutdown_last_error: Optional[str] = None
         self.shot_repo = ShotRepository(self.db)
         self.sim_delivery_ledger = SimDeliveryLedgerRepository(self.db)
+        self._active_lm_session_id: Optional[str] = None
+        self._retired_lm_sessions: set[str] = set()
+        self._session_epoch_retired_ms: Optional[int] = None
         metadata = self.config_manager.load_configurations_metadata()
         self.session_timeout_minutes = metadata.get("storage", {}).get("sessionTimeoutMinutes", {}).get("default", 30)
         self.image_cap_mb = metadata.get("storage", {}).get("imageStorageCapMB", {}).get("default", 5000)
@@ -406,6 +410,45 @@ class PiTracServer:
 
         self._setup_security_middleware()
         self._setup_routes()
+
+    def _retire_active_lm_session(self) -> None:
+        if self._active_lm_session_id:
+            self._retired_lm_sessions.add(self._active_lm_session_id)
+            self._active_lm_session_id = None
+        self._session_epoch_retired_ms = int(datetime.now().timestamp() * 1000)
+
+    def _activate_lm_session(self, session_id: str) -> bool:
+        sid = session_id.strip()
+        if not sid or sid in self._retired_lm_sessions:
+            return False
+        if self._active_lm_session_id and self._active_lm_session_id != sid:
+            self._retired_lm_sessions.add(self._active_lm_session_id)
+        self._active_lm_session_id = sid
+        self._session_epoch_retired_ms = None
+        return True
+
+    def _check_lm_session_current(self, shot: ShotData) -> Tuple[bool, str]:
+        sid = getattr(shot, "session_id", None)
+        if not sid:
+            if self.hardware_profile.is_board_v4:
+                return False, "MISSING_SESSION_ID"
+            if (
+                self._session_epoch_retired_ms is not None
+                and getattr(shot, "captured_unix_ms", None) is not None
+                and shot.captured_unix_ms <= self._session_epoch_retired_ms
+            ):
+                return False, "CROSS_SESSION_WITHHELD"
+            return True, ""
+        if sid in self._retired_lm_sessions:
+            return False, "CROSS_SESSION_WITHHELD"
+        if self._active_lm_session_id is not None:
+            if sid != self._active_lm_session_id:
+                return False, "CROSS_SESSION_WITHHELD"
+            return True, ""
+        if self._session_epoch_retired_ms is not None:
+            # Post-retire orphaned hit without session_start registration for a newer session.
+            return False, "CROSS_SESSION_WITHHELD"
+        return True, ""
 
     def _is_origin_allowed(self, url_value: str, host_header: str, scheme: str) -> bool:
         try:
@@ -669,11 +712,21 @@ class PiTracServer:
         @self.app.post("/api/internal/shot-result")
         async def receive_shot_result(request: Request) -> Dict[str, Any]:
             """Receives shot results from the C++ pitrac_lm process via HTTP POST."""
-            body = await request.json()
+            try:
+                body = await request.json()
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+            if not isinstance(body, dict):
+                raise HTTPException(status_code=400, detail="Shot result body must be a JSON object")
 
-            result_type_int = int(body.get("result_type") or 0)
+            raw_rt = body.get("result_type", 0)
+            if isinstance(raw_rt, bool):
+                raise HTTPException(status_code=400, detail="Invalid result_type boolean")
+            try:
+                result_type_int = int(raw_rt or 0)
+            except (TypeError, ValueError) as exc:
+                raise HTTPException(status_code=400, detail="Invalid result_type") from exc
             result_type_str = self.parser._get_result_type_string(result_type_int)
-            speed_mps = float(body.get("speed_mps") or 0.0)
             message = str(body.get("message") or "")
 
             # Club changes the C++ already applied; not for the dashboard, history or sims
@@ -694,31 +747,57 @@ class PiTracServer:
                 # BEFORE scheduling any simulator dispatch, preserving MetricValidity!
                 if self.hardware_profile.is_board_v4 and not (isinstance(body.get("event_key"), str) and body["event_key"].strip()):
                     raise HTTPException(status_code=422, detail="Board v4 hit requires a stable producer event_key")
-                admitted = await admit_and_dispatch_hit(
-                    body=body,
-                    result_type_str=result_type_str,
-                    session_repo=self.session_repo,
-                    shot_repo=self.shot_repo,
-                    ledger_repo=self.sim_delivery_ledger,
-                    sim_manager=self.sim_manager,
-                    session_timeout_minutes=self.session_timeout_minutes,
-                    background_scheduler=self._run_in_background,
-                )
+                raw_sess = body.get("session_id")
+                incoming_sess = raw_sess.strip() if isinstance(raw_sess, str) and raw_sess.strip() else None
+                # On a fresh boot only (no active session and no prior retire boundary), bind
+                # first non-retired, non-stale session_id. Incoming hits NEVER displace or retire
+                # an active LM session!
+                if (
+                    incoming_sess is not None
+                    and incoming_sess not in self._retired_lm_sessions
+                    and self._active_lm_session_id is None
+                    and self._session_epoch_retired_ms is None
+                    and body.get("stale_for_sim") is not True
+                ):
+                    self._active_lm_session_id = incoming_sess
+                try:
+                    admitted = await admit_and_dispatch_hit(
+                        body=body,
+                        result_type_str=result_type_str,
+                        session_repo=self.session_repo,
+                        shot_repo=self.shot_repo,
+                        ledger_repo=self.sim_delivery_ledger,
+                        sim_manager=self.sim_manager,
+                        session_timeout_minutes=self.session_timeout_minutes,
+                        background_scheduler=self._run_in_background,
+                        strict_board_v4=self.hardware_profile.is_board_v4,
+                        active_session_id=self._active_lm_session_id,
+                        session_validator=self._check_lm_session_current,
+                    )
+                except InvalidShotPayloadError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
                 if admitted["duplicate"]:
                     return self._shot_result_reply()
                 self._record_power_activity("shot_result", str(body.get("event_key") or ""))
                 shot_data = admitted["shot_data"]
             else:
+                try:
+                    speed_mps = float(body.get("speed_mps") or 0.0)
+                    launch_angle = float(body.get("launch_angle") or 0.0)
+                    side_angle = float(body.get("side_angle") or 0.0)
+                    carry = float(body.get("carry") or 0.0)
+                    back_spin = int(body.get("back_spin") or 0)
+                    side_spin = int(body.get("side_spin") or 0)
+                except (TypeError, ValueError) as exc:
+                    raise HTTPException(status_code=400, detail=f"Invalid non-hit shot numeric field: {exc}") from exc
                 speed_mph = speed_mps * MPS_TO_MPH
-                launch_angle = float(body.get("launch_angle") or 0.0)
-                side_angle = float(body.get("side_angle") or 0.0)
                 shot_data = ShotData(
                     speed=round(speed_mph, 1),
-                    carry=float(body.get("carry") or 0.0),
+                    carry=carry,
                     launch_angle=round(launch_angle, 1),
                     side_angle=round(side_angle, 1),
-                    back_spin=int(body.get("back_spin") or 0),
-                    side_spin=int(body.get("side_spin") or 0),
+                    back_spin=back_spin,
+                    side_spin=side_spin,
                     result_type=result_type_str,
                     message=message,
                     timestamp=datetime.now().isoformat(),
@@ -831,8 +910,37 @@ class PiTracServer:
                 max_staircase_pct=int(body.get("max_staircase_pct", 36)),
             )
             if isinstance(res, dict) and res.get("ok"):
-                self._wake_needs_live_rearm = False
                 self._record_power_activity("strobe_cal", f"target_amps={body.get('target_amps', 9.0)}")
+            return res
+
+        @self.app.post("/api/v2/board/live-once/{action}")
+        async def v2_board_live_once(action: str, request: Request):
+            if self.v2_board_manager is None or action not in ("calibrate", "confirm"):
+                return JSONResponse(status_code=404, content={"ok": False, "error": "NOT_AVAILABLE"})
+            try:
+                body = await request.json()
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY", "disarmed": False})
+            confirmation = "confirm_live_cal" if action == "calibrate" else "confirm_one_shot"
+            if (not isinstance(body, dict) or body.get(confirmation) is not True
+                    or not isinstance(body.get("request_id"), str) or not body["request_id"]):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "CONFIRMATION_REQUIRED"})
+            try:
+                if action == "calibrate":
+                    res = await asyncio.to_thread(
+                        self.v2_board_manager.run_guided_strobe_calibration,
+                        confirm_live_cal=True, target_amps=body.get("target_amps"), live_once_id=body["request_id"],
+                    )
+                else:
+                    res = await asyncio.to_thread(self.v2_board_manager.confirm_live_once, body["request_id"])
+            except BoardDaemonUnavailableError as exc:
+                return JSONResponse(status_code=503, content={
+                    "ok": False, "error": "BOARD_UNAVAILABLE", "disarmed": False, "message": str(exc),
+                })
+            if res.get("error") == "BOARD_UNAVAILABLE":
+                return JSONResponse(status_code=503, content=res)
+            if res.get("ok") is True:
+                self._record_power_activity("live_once", action)
             return res
 
         @self.app.post("/api/v2/board/strobe-prof")
@@ -1033,11 +1141,19 @@ class PiTracServer:
                 raw_sess = {}
 
             mode = str(body.get("mode", "standby")).strip().lower()
-            if mode not in ("standby", "dry", "live"):
+            if mode not in ("standby", "dry", "live", "live_once"):
                 return JSONResponse(
                     status_code=400,
-                    content={"ok": False, "error": "INVALID_MODE", "message": "mode must be standby, dry, or live"},
+                    content={"ok": False, "error": "INVALID_MODE", "message": "mode must be standby, dry, live, or live_once"},
                 )
+            if mode == "live_once" and type(body.get("require_ready_ball", True)) is not bool:
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_READY_GATE"})
+            # A service environment override can start live_once independently of SQLite.
+            status = await asyncio.to_thread(self.v2_board_manager.get_status)
+            if not status.get("reachable") or status.get("stale") or status.get("live_once"):
+                return JSONResponse(status_code=409, content={
+                    "ok": False, "error": "SESSION_BUSY", "message": "Verify board availability and stop the single-shot LM before editing settings",
+                })
             require_ready_ball = bool(body.get("require_ready_ball", True))
             try:
                 gain = max(1, min(8, int(body.get("shot_analogue_gain", 4))))
@@ -1094,6 +1210,18 @@ class PiTracServer:
                 if not ok_set:
                     return JSONResponse(status_code=400, content={"ok": False, "error": "CONFIG_ERROR", "message": msg_set})
 
+            # A persisted role swap invalidates the old rig even when the subsequent RPC fails.
+            calibration_invalidated = False
+            raw12_reset = False
+            if swap_cameras != old_swap:
+                calibration_invalidated = invalidate_all_v2_calibrations(
+                    self.config_manager,
+                    f"CAM0/CAM1 role swap changed ({old_swap} -> {swap_cameras})",
+                )
+                if self.v2_camera_manager is not None:
+                    await asyncio.to_thread(self.v2_camera_manager.reset_charuco_session)
+                    raw12_reset = True
+
             board_beam_sync = await asyncio.to_thread(self.v2_board_manager.set_beam_duty, beam_duty_pct)
             if not (isinstance(board_beam_sync, dict) and board_beam_sync.get("ok") is True):
                 err_msg = (
@@ -1119,22 +1247,12 @@ class PiTracServer:
             if mode == "dry":
                 self._wake_needs_live_rearm = False
 
-            calibration_invalidated = False
-            raw12_reset = False
-            if swap_cameras != old_swap:
-                calibration_invalidated = invalidate_all_v2_calibrations(
-                    self.config_manager,
-                    f"CAM0/CAM1 role swap changed ({old_swap} -> {swap_cameras})",
-                )
-                if self.v2_camera_manager is not None:
-                    await asyncio.to_thread(self.v2_camera_manager.reset_charuco_session)
-                    raw12_reset = True
-
             restart_result = None
             if bool(body.get("restart_lm", False)):
                 safety = await asyncio.to_thread(self.strobe_calibration_manager.is_strobe_safe)
                 if not safety["safe"]:
                     return {"ok": False, "error": "BOARD_NOT_SAFE", "message": safety["reason"]}
+                self._retire_active_lm_session()
                 restart_result = await self.pitrac_manager.restart()
 
             return {
@@ -1231,7 +1349,9 @@ class PiTracServer:
                 body = {}
             ev = str(body.get("event") or "heartbeat").strip()[:64]
             detail = str(body.get("detail") or "").strip()[:200]
-            if ev == "enter_sleep":
+            if ev == "session_start" and detail:
+                self._activate_lm_session(detail)
+            elif ev == "enter_sleep":
                 # Entering 5% optical standby does NOT reset the 1-hr idle auto-shutoff clock!
                 self._last_power_event = ev
                 self._last_power_event_detail = detail
@@ -1689,6 +1809,7 @@ class PiTracServer:
             # the LM's STATUS handshake into the silent legacy-strobe fallback.
             if not self.hardware_profile.is_board_v4:
                 await self.pico_manager.stop_rms_stream()
+            self._retire_active_lm_session()
             result = await self.pitrac_manager.start()
             logger.info(f"PiTrac start request: {result}")
             return result
@@ -1696,6 +1817,7 @@ class PiTracServer:
         @self.app.post("/api/pitrac/stop")
         async def stop_pitrac() -> Dict[str, Any]:
             """Stop the PiTrac launch monitor process"""
+            self._retire_active_lm_session()
             result = await self.pitrac_manager.stop()
             logger.info(f"PiTrac stop request: {result}")
             if result.get("status") == "stopped":
@@ -1713,6 +1835,7 @@ class PiTracServer:
             # Same port handoff as start: release the mic stream before the LM reclaims it.
             if not self.hardware_profile.is_board_v4:
                 await self.pico_manager.stop_rms_stream()
+            self._retire_active_lm_session()
             result = await self.pitrac_manager.restart()
             logger.info(f"PiTrac restart request: {result}")
             return result
@@ -3243,6 +3366,8 @@ class PiTracServer:
         self._last_power_event = event
         self._last_power_event_detail = detail
         self._auto_shutdown_triggered = False
+        self._auto_shutdown_uncertain = False
+        self._auto_shutdown_last_error = None
         self._auto_shutdown_retry_after_mono = 0.0
 
     def _build_power_policy_snapshot(self) -> Dict[str, Any]:
@@ -3284,6 +3409,7 @@ class PiTracServer:
             "last_event_detail": self._last_power_event_detail,
             "wake_needs_live_rearm": self._wake_needs_live_rearm,
             "auto_shutdown_triggered": self._auto_shutdown_triggered,
+            "auto_shutdown_uncertain": self._auto_shutdown_uncertain,
             "auto_shutdown_last_error": self._auto_shutdown_last_error,
         }
 
@@ -3294,6 +3420,7 @@ class PiTracServer:
         if (
             self.v2_board_manager is None
             or self._auto_shutdown_triggered
+            or self._auto_shutdown_uncertain
             or now_mono < self._auto_shutdown_retry_after_mono
             or not snap["countdown_active"]
             or snap["auto_shutdown_sec"] <= 0
@@ -3321,7 +3448,13 @@ class PiTracServer:
 
         res_data = res.get("data") if isinstance(res, dict) and isinstance(res.get("data"), dict) else {}
         pw_status = str(res_data.get("poweroff_status") or ("requested" if res_data.get("poweroff_requested") else "failed"))
-        if not isinstance(res, dict) or not res.get("ok") or pw_status == "failed":
+        if isinstance(res, dict) and res.get("ok") and pw_status == "uncertain":
+            # The command may still complete. Don't issue another until new activity resets the timer.
+            self._auto_shutdown_uncertain = True
+            self._auto_shutdown_last_error = res_data.get("detail") or "Poweroff outcome unknown"
+            logger.warning("Idle auto-shutoff uncertain: %s", self._auto_shutdown_last_error)
+            return {"triggered": False, "result": res, "snapshot": self._build_power_policy_snapshot()}
+        if not isinstance(res, dict) or not res.get("ok") or pw_status != "requested" or res_data.get("poweroff_requested") is not True:
             self._auto_shutdown_triggered = False
             self._auto_shutdown_retry_after_mono = now_mono + 60.0
             self._auto_shutdown_last_error = (

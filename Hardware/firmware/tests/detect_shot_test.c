@@ -3138,6 +3138,192 @@ static bool v172_b_streaming_mic_tracker_and_rejection(void) {
     return true;
 }
 
+// 1.74 (Rev 06): Event/generation-bound rail saturation history survives ring
+// wrap and loss; distinguishes KNOWN_CLEAN, OBSERVED_CLIPPED, and UNKNOWN
+// (UNKNOWN never qualifies as KNOWN_CLEAN); exact boundaries 0/1/2 rail samples;
+// zero leakage across disarm/rearm or ring generation change.
+static bool v174_rev06_streaming_sat_history_and_wrap(void) {
+    detect_adc_cfg_t cfg;
+    detect_adc_cfg_default(&cfg);
+    cfg.blocked_max_us = 100000u;
+
+    // 1. Streaming ADC boundary: 0, 1, and 2 samples >= DETECT_SAT_CODE (4080).
+    for (unsigned nsat = 0u; nsat <= 2u; nsat++) {
+        detect_adc_fsm_t fsm;
+        CHECK(detect_adc_init(&fsm, &cfg, 500u));
+        detect_adc_set_ring_gen(&fsm, 77u + nsat);
+        uint16_t wave[128];
+        for (size_t i = 0u; i < 128u; i++) wave[i] = 500u;
+        for (size_t i = 10u; i < 40u; i++) wave[i] = 2000u;
+        for (unsigned s = 0u; s < nsat; s++) wave[20u + s] = (s == 0u) ? DETECT_SAT_CODE : 4095u;
+        detect_shot_event_t ev;
+        CHECK(detect_adc_feed_batch(&fsm, wave, 128u, 0u, 10000u, 10000u, 125000u, &ev, NULL) == DSHOT_ADC_EMITTED);
+        CHECK(ev.sat_ring_gen == 77u + nsat);
+        CHECK(ev.adc_sat_samples == nsat);
+        if (nsat >= 2u) {
+            CHECK(ev.sat_history == DETECT_SAT_HIST_OBSERVED_CLIPPED);
+        } else {
+            CHECK(ev.sat_history == DETECT_SAT_HIST_KNOWN_CLEAN);
+        }
+    }
+
+    // 2. Aged-out clipped peak (> 30.72 ms snapshot, 0 rail samples in snapshot):
+    //    event-bound OBSERVED_CLIPPED + exact sat count survives DQ_WINDOW_CLIP!
+    {
+        detect_adc_fsm_t fsm;
+        CHECK(detect_adc_init(&fsm, &cfg, 500u));
+        detect_adc_set_ring_gen(&fsm, 42u);
+        uint16_t blk[256];
+        detect_shot_event_t ev;
+        memset(&ev, 0, sizeof ev);
+        bool emitted = false;
+        uint64_t g = 0u;
+        unsigned expected_sat = 0u;
+        // 10 quiet groups, then 9000-group (72 ms) pulse clipped at center [2000..3158] (1159 samples), then quiet.
+        for (unsigned b = 0u; b < 40u && !emitted; b++) {
+            for (size_t i = 0u; i < 256u; i++) {
+                uint64_t gk = g + i;
+                if (gk < 10u || gk >= 9010u) {
+                    blk[i] = 500u;
+                } else if (gk >= 2000u && gk < 3159u) {
+                    blk[i] = 4095u;
+                    expected_sat++;
+                } else {
+                    blk[i] = 1500u;
+                }
+            }
+            if (detect_adc_feed_batch(&fsm, blk, 256u, g, 100000u + g * 8u, 100000u + g * 8u,
+                                      125000u, &ev, NULL) == DSHOT_ADC_EMITTED) {
+                emitted = true;
+            }
+            g += 256u;
+        }
+        CHECK(emitted);
+        CHECK(ev.sat_ring_gen == 42u);
+        CHECK(ev.sat_history == DETECT_SAT_HIST_OBSERVED_CLIPPED);
+        CHECK(ev.adc_sat_samples == expected_sat && expected_sat == 1159u);
+
+        // Snapshot holds ONLY the newest 3840 samples (trailing flank at 1500, ZERO rail samples!).
+        static uint16_t snap_ch5[DETECT_SHOT_COPY_MAX_GROUPS];
+        for (size_t k = 0u; k < DETECT_SHOT_COPY_MAX_GROUPS; k++) {
+            snap_ch5[k] = (k < 20u) ? 500u : 1500u;
+        }
+        detect_shot_snap_t snap;
+        memset(&snap, 0, sizeof snap);
+        snap.ch5 = snap_ch5;
+        snap.len = DETECT_SHOT_COPY_MAX_GROUPS;
+        snap.rate_hz = 125000u;
+        snap.decim = 1u;
+        snap.t_snap_us = ev.t_ref_us;
+        snap.t_newest_min_us = ev.t_ref_us;
+        snap.t_newest_max_us = ev.t_ref_us;
+
+        detect_shot_refined_t ref;
+        uint16_t q = detect_shot_refine_event(&snap, &ev, 39.9f, &ref);
+        CHECK((q & DQ_WINDOW_CLIP) != 0u);
+        CHECK((q & DQ_SATURATED) != 0u);
+        CHECK(ref.sat_history == DETECT_SAT_HIST_OBSERVED_CLIPPED);
+        CHECK(ref.adc_sat_samples == 1159u);
+        CHECK(!ref.speed_valid && ref.speed_lo_mps == 0.0f && ref.speed_hi_mps == 0.0f);
+
+        // 3. Same aged-out snapshot with a genuinely CLEAN streaming pass -> KNOWN_CLEAN!
+        detect_shot_event_t ev_clean = ev;
+        ev_clean.sat_history     = DETECT_SAT_HIST_KNOWN_CLEAN;
+        ev_clean.adc_sat_samples = 0u;
+        q = detect_shot_refine_event(&snap, &ev_clean, 39.9f, &ref);
+        CHECK((q & DQ_WINDOW_CLIP) != 0u && (q & DQ_SATURATED) == 0u);
+        CHECK(ref.sat_history == DETECT_SAT_HIST_KNOWN_CLEAN && ref.adc_sat_samples == 0u);
+
+        // 4. Same aged-out snapshot with UNKNOWN event history (e.g. PIO or lost witness) ->
+        //    MUST remain UNKNOWN, NEVER qualify as KNOWN_CLEAN!
+        detect_shot_event_t ev_unk = ev;
+        ev_unk.sat_history     = DETECT_SAT_HIST_UNKNOWN;
+        ev_unk.adc_sat_samples = DETECT_SAT_COUNT_UNKNOWN;
+        q = detect_shot_refine_event(&snap, &ev_unk, 39.9f, &ref);
+        CHECK((q & DQ_WINDOW_CLIP) != 0u && (q & DQ_SATURATED) == 0u);
+        CHECK(ref.sat_history == DETECT_SAT_HIST_UNKNOWN);
+
+        detect_shot_event_t unbound = ev_unk;
+        unbound.t_last_fall_min_us = snap.t_newest_max_us + 1u;
+        unbound.t_last_fall_max_us = unbound.t_last_fall_min_us;
+        q = detect_shot_refine_event(&snap, &unbound, 39.9f, &ref);
+        CHECK((q & DQ_NO_CROSSING) && ref.sat_history == DETECT_SAT_HIST_UNKNOWN);
+
+        // 5. Lapped snapshot with KNOWN_CLEAN event still fails closed to UNKNOWN on DQ_RING_LAPPED!
+        snap.lapped = true;
+        q = detect_shot_refine_event(&snap, &ev_clean, 39.9f, &ref);
+        CHECK((q & DQ_RING_LAPPED) != 0u && ref.sat_history == DETECT_SAT_HIST_UNKNOWN);
+        // ...whereas OBSERVED_CLIPPED survives even a lapped/missing snapshot!
+        q = detect_shot_refine_event(&snap, &ev, 39.9f, &ref);
+        CHECK((q & DQ_SATURATED) != 0u && ref.sat_history == DETECT_SAT_HIST_OBSERVED_CLIPPED &&
+              ref.adc_sat_samples == 1159u);
+
+        // 6. Disarm/overrun clears candidate saturation with zero leakage into next clean pass!
+        detect_adc_note_overrun(&fsm);
+        uint16_t clean_w[128];
+        for (size_t i = 0u; i < 128u; i++) clean_w[i] = (i >= 10u && i < 40u) ? 1600u : 500u;
+        detect_shot_event_t ev2;
+        CHECK(detect_adc_feed_batch(&fsm, clean_w, 128u, 20000u, 2000000u, 2000000u, 125000u, &ev2, NULL) == DSHOT_ADC_EMITTED);
+        CHECK(ev2.sat_history == DETECT_SAT_HIST_KNOWN_CLEAN && ev2.adc_sat_samples == 0u);
+    }
+
+    // 7. Legacy PIO event always emits DETECT_SAT_HIST_UNKNOWN + DETECT_SAT_COUNT_UNKNOWN.
+    {
+        detect_shot_fsm_t pfsm;
+        detect_shot_init(&pfsm, NULL);
+        detect_shot_event_t pev;
+        CHECK(detect_shot_feed_word(&pfsm, 1000u, 1002u, 200u, &pev) == DSHOT_FEED_NONE);
+        CHECK(!detect_shot_poll(&pfsm, 1010u, false, &pev));
+        CHECK(detect_shot_poll(&pfsm, 1100u, false, &pev));
+        CHECK(pev.sat_history == DETECT_SAT_HIST_UNKNOWN && pev.adc_sat_samples == DETECT_SAT_COUNT_UNKNOWN);
+    }
+    return true;
+}
+
+// 1.74 (Scope C): Railed mic amp fails warmup readiness; loud clipped hit reports clipped=true.
+static bool v174_mic_railed_warmup_and_clipped_hit(void) {
+    detect_mic_cfg_t c;
+    detect_mic_cfg_default(&c);
+    uint16_t blk[256];
+    detect_mic_onset_t on;
+
+    // Railed-low (50) and railed-high (4050) quiescent amp MUST NOT qualify as ready!
+    const uint16_t bad_bias[2] = { 50u, 4050u };
+    for (size_t bi = 0u; bi < 2u; bi++) {
+        detect_mic_tracker_t tr;
+        CHECK(detect_mic_tracker_init(&tr, &c));
+        for (unsigned b = 0u; b < 16u; b++) {
+            for (size_t i = 0u; i < 256u; i++) blk[i] = bad_bias[bi];
+            CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, b * 256u, b * 2048u, 125000u, &on));
+        }
+        CHECK(!tr.ready && tr.warmup_blocks == 0u);
+    }
+
+    // Mid-scale quiet amp warms up in 8 blocks, then clipped 4095 impact sets clipped=true!
+    detect_mic_tracker_t tr;
+    CHECK(detect_mic_tracker_init(&tr, &c));
+    for (unsigned b = 0u; b < DETECT_MIC_STREAM_WARMUP_BLOCKS; b++) {
+        for (size_t i = 0u; i < 256u; i++) blk[i] = 2048u;
+        CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, b * 256u, b * 2048u, 125000u, &on));
+    }
+    CHECK(tr.ready);
+    for (size_t i = 0u; i < 256u; i++) blk[i] = 2048u;
+    blk[20] = 2120u; blk[21] = 2500u; blk[22] = 4095u;
+    CHECK(detect_mic_tracker_feed_batch(&tr, blk, 256u, 2048u, 16384u, 125000u, &on));
+    CHECK(on.clipped && on.peak_dev == 2047u);
+
+    // Snapshot mic scorer also marks clipped=true on 0 or 4095 rail sample.
+    uint16_t snap7[128];
+    for (size_t i = 0u; i < 128u; i++) snap7[i] = 2048u;
+    snap7[10] = 0u;
+    detect_shot_snap_t snap;
+    memset(&snap, 0, sizeof snap);
+    snap.ch7 = snap7; snap.mic_len = 128u; snap.rate_hz = 125000u;
+    detect_shot_mic_t mout;
+    CHECK(detect_shot_refine_mic(&snap, 0, &mout) && mout.valid && mout.clipped && mout.onset_valid);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -3172,6 +3358,8 @@ int main(int argc, char **argv) {
         TEST(v168_mic_onset_scoring_and_bit15_safety),
         TEST(v170_adc_check_drift_policy),
         TEST(v172_b_streaming_mic_tracker_and_rejection),
+        TEST(v174_rev06_streaming_sat_history_and_wrap),
+        TEST(v174_mic_railed_warmup_and_clipped_hit),
 #undef TEST
     };
     if (argc == 2) {

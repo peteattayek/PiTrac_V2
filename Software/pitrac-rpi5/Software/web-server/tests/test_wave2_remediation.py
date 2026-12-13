@@ -433,6 +433,10 @@ def test_w2_2_auth_csrf_internal_isolation_typed_diag_and_uploads(monkeypatch, t
             return {"ok": True}
         if op == "run_diagnostic":
             return {"ok": True, "data": {"status": 0, "outcome": "done", "ident": "1:1", "output": "id ok\n"}}
+        if op == "read_idle_diagnostic":
+            if req["params"]["diagnostic"] == "beam":
+                return {"ok": False, "error": "LEASE_BUSY", "message": "LM owns the board"}
+            return {"ok": True, "data": {"output": "shot cfg : hand=RH mode=lut mic=off path=40.79 mm\n"}}
         if op == "ota_preflight":
             return {"ok": True, "data": {"sha256": req["params"]["expected_sha256"].upper(), "resolved_path": req["params"]["image_path"]}}
         if op == "ota_apply":
@@ -484,6 +488,19 @@ def test_w2_2_auth_csrf_internal_isolation_typed_diag_and_uploads(monkeypatch, t
     assert r_diag.status_code == 200 and r_diag.json()["ok"] is True
     r_bad_diag = client.post("/api/v2/board/diagnostic", headers=auth_hdr, json={"diagnostic": "forceoff"})
     assert r_bad_diag.status_code == 400
+
+    board_calls.clear()
+    diag = "/api/v2/board/diagnostic"
+    assert client.post(diag, json={"diagnostic": "shot_cfg"}).status_code == 401
+    assert client.post(diag, headers=auth_hdr, json={"diagnostic": "shot cfg hand lh"}).status_code == 400
+    cfg = client.post(diag, headers=auth_hdr, json={"diagnostic": "shot_cfg"}).json()
+    assert cfg["ok"] and "path=40.79 mm" in cfg["data"]["output"]
+    busy = client.post(diag, headers=auth_hdr, json={"diagnostic": "beam"}).json()
+    assert not busy["ok"] and busy["error"] == "LEASE_BUSY"
+    assert board_calls == [
+        {"op": "read_idle_diagnostic", "params": {"diagnostic": "shot_cfg"}},
+        {"op": "read_idle_diagnostic", "params": {"diagnostic": "beam"}},
+    ]
 
     # 4) Strict literal JSON boolean enforcement on strobe-cal & ota/abort
     r_str_cal = client.post(
@@ -2409,6 +2426,52 @@ async def test_internal_config_put_supports_legacy_lm_calibration_and_blocks_v4_
         assert r_good.status_code == 200
 
 
+def test_live_once_http_separate_operator_confirmations(monkeypatch, tmp_path):
+    srv = _make_v4_server(monkeypatch, tmp_path / "one", operator_token="test-once")
+    try:
+        monkeypatch.setattr(srv.pitrac_manager, "is_running", lambda: False)
+        mgr = Mock(spec=V2BoardManager)
+        srv.v2_board_manager = mgr
+        mgr.get_status.return_value = {"reachable": True, "live_once": {"phase": "waiting"}}
+        mgr.set_beam_duty.return_value = {"ok": True, "data": {"beam_duty_pct": 15}}
+        mgr.run_guided_strobe_calibration.return_value = {"ok": True, "data": {"awaiting_confirmation": True}}
+        mgr.confirm_live_once.return_value = {"ok": True, "data": {"approved": True}}
+        client = TestClient(srv.app)
+        hdrs = {"X-PiTrac-Token": "test-once", "Origin": "http://testserver"}
+        url = "/api/v2/board/live-once/"
+        old = srv.config_manager.get_config("gs_config.board_v4.session")
+        denied = client.post("/api/v2/session/config", headers=hdrs, json={"mode": "live"})
+        assert denied.status_code == 409 and denied.json()["error"] == "SESSION_BUSY"
+        assert srv.config_manager.get_config("gs_config.board_v4.session") == old
+        mgr.set_beam_duty.assert_not_called()
+        mgr.get_status.return_value = {"reachable": True, "live_once": None}
+        saved = client.post("/api/v2/session/config", headers=hdrs, json={"mode": "live_once", "beam_duty_pct": 15})
+        assert saved.json()["data"]["mode"] == "live_once"
+        for action, key in (("calibrate", "confirm_live_cal"), ("confirm", "confirm_one_shot")):
+            assert client.post(url + action, json={}).status_code == 401
+            for value in (1, "true", False):
+                assert client.post(url + action, headers=hdrs, json={"request_id": "a"*32, key: value}).status_code == 400
+        mgr.run_guided_strobe_calibration.assert_not_called()
+        mgr.confirm_live_once.assert_not_called()
+        cal = {"confirm_live_cal": True, "request_id": "a"*32, "target_amps": 4.0}
+        assert client.post(url + "calibrate", headers=hdrs, json=cal).json()["data"]["awaiting_confirmation"]
+        mgr.run_guided_strobe_calibration.assert_called_once_with(confirm_live_cal=True, target_amps=4.0, live_once_id="a"*32)
+        mgr.confirm_live_once.assert_not_called()
+        assert client.post(url + "confirm", headers=hdrs, json=cal).status_code == 400
+        approve = {"confirm_one_shot": True, "request_id": "b"*32}
+        assert client.post(url + "confirm", headers=hdrs, json=approve).json()["data"]["approved"]
+        mgr.confirm_live_once.assert_called_once_with("b"*32)
+        srv.v2_board_manager = V2BoardManager(socket_path=str(tmp_path / "no-board.sock"))
+        for action, payload in (("calibrate", cal), ("confirm", approve)):
+            broken = client.post(url + action, headers={**hdrs, "Content-Type": "application/json"}, content="{")
+            assert broken.status_code == 400 and broken.json()["error"] == "INVALID_BODY"
+            offline = client.post(url + action, headers=hdrs, json=payload)
+            assert offline.status_code == 503 and offline.json()["error"] == "BOARD_UNAVAILABLE"
+            assert offline.json()["disarmed"] is False
+    finally:
+        srv.db.close()
+
+
 @pytest.mark.asyncio
 async def test_phase_b_beam_duty_and_auto_shutoff_watchdog(monkeypatch, tmp_path):
     """Phase B: session beam_duty_pct/idle_sleep_sec validation, wake notice, and 1-hr auto-shutoff watchdog."""
@@ -2423,6 +2486,7 @@ async def test_phase_b_beam_duty_and_auto_shutoff_watchdog(monkeypatch, tmp_path
     try:
         now_box = [1000.0]
         ssh_box = [False]
+        monkeypatch.setattr(srv.pitrac_manager, "is_running", lambda: False)
         srv._power_clock_fn = lambda: now_box[0]
         srv._ssh_active_fn = lambda: ssh_box[0]
         srv._last_power_activity_mono = now_box[0]
@@ -2433,6 +2497,9 @@ async def test_phase_b_beam_duty_and_auto_shutoff_watchdog(monkeypatch, tmp_path
         fail_next_duty = [False]
 
         class _FakeBoardMgr:
+            def get_status(self):
+                return {"reachable": True, "live_once": None}
+
             def set_beam_duty(self, pct):
                 duty_calls.append(pct)
                 if fail_next_duty[0]:
@@ -2568,6 +2635,18 @@ async def test_phase_b_beam_duty_and_auto_shutoff_watchdog(monkeypatch, tmp_path
         w5 = await srv.evaluate_power_watchdog_once()
         assert w5["triggered"] is False
         assert len(poweroff_calls) == 2
+
+        srv._record_power_activity("reset")
+        now_box[0] += 3601.0
+        def uncertain(**kwargs):
+            poweroff_calls.append(kwargs["confirm_poweroff"])
+            return {"ok": True, "data": {"poweroff_requested": False, "poweroff_status": "uncertain"}}
+        monkeypatch.setattr(srv.v2_board_manager, "request_idle_poweroff", uncertain)
+        pending = await srv.evaluate_power_watchdog_once()
+        assert not pending["triggered"] and pending["snapshot"]["auto_shutdown_uncertain"]
+        now_box[0] += 120.0
+        assert not (await srv.evaluate_power_watchdog_once())["triggered"]
+        assert len(poweroff_calls) == 3
     finally:
         srv.db.close()
 

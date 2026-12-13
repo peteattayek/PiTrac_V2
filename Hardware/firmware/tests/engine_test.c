@@ -263,8 +263,10 @@ static void a9_rec(char c) {
 
 bool     beam_enabled(void) { return g_beam_on; }
 uint32_t beam_level(void)   { return g_beam_on ? 100u : 0u; }
+uint32_t beam_top(void)     { return 1439u; }
 float    beam_duty(void)    { return g_beam_on ? 0.05f : 0.0f; }
 bool     beam_enable(bool on) { g_beam_on = on; if (!on) a9_rec('B'); return true; }
+bool     safe_state_pi_uart_connected(void) { return g_pi && g_sensed; }
 bool    detect_armed(void) { return g_detect_armed; }
 bool    detect_arm(bool on) {
     if (g_detect_shot_mode || (on && g_shot_adc_owned)) return false;
@@ -1328,8 +1330,9 @@ static bool v130_f6_decoy_rejection_and_n2_custom_and_sentinel(void) {
     CHECK(!r->refined.speed_valid && (r->refined.quality & DQ_NO_CROSSING));
     CHECK(r->used_fallback && r->lut_bin == STROBE_LUT_NO_BIN && r->profile.count == 8u);
 
-    // 2. V130-N2: Empty CUSTOM mode -> falls back to D4 with STROBE_LUT_F_CUSTOM_INVALID
-    //    (NOT STROBE_LUT_F_MISSING) and lut_bin == STROBE_LUT_NO_BIN.
+    // 2. 1.74 (Rev 07, supersedes old V130-N2 empty-CUSTOM fallback): Empty optical
+    //    CUSTOM MUST be refused at public API selection AND at flash-restore + arm
+    //    (zero silent substitution to D4 driver!).
     boot();
     set_pi(true, true);
     g_path_mm = 42.0f;
@@ -1337,26 +1340,16 @@ static bool v130_f6_decoy_rejection_and_n2_custom_and_sentinel(void) {
     shot_cfg_t c = *shot_cfg();
     c.pattern_mode = STROBE_PAT_CUSTOM;
     memset(&c.custom, 0, sizeof c.custom); // empty/invalid custom
-    shot_set_cfg(&c);
+    CHECK(!shot_set_cfg_checked(&c));
+    CHECK(shot_cfg()->pattern_mode == STROBE_PAT_LUT);
+    // Simulated flash restore of CUSTOM with empty RAM vector blocks dry arming cleanly:
+    shot_restore_cfg(&c);
+    CHECK(shot_custom_restore_blocked() && shot_cfg()->pattern_mode == STROBE_PAT_CUSTOM);
     g_beam_on = true;
-    CHECK(shot_arm(true));
-    memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
-    g_det_ev_next.seq = 1u;
-    g_det_ev_next.t_last_fall_min_us  = g_now_us - 90u;
-    g_det_ev_next.t_last_fall_max_us  = g_now_us - 80u;
-    g_det_ev_next.fall_uncertainty_us = 10u;
-    g_det_ev_next.t_ref_us            = g_now_us;
-    g_det_ev_next.age_us              = 80u;
-    g_det_ev_next.cmp_transit_us      = 980u;
-    g_det_ev_next.fragments           = 1u;
-    g_det_ev_pending = true;
-    shot_step();
-    cam_word(0u); shot_step(); completed(); shot_step(); cam_word(CAM_WORD_END);
-    run_shot_steps();
-    r = shot_last_ref();
-    CHECK(r != NULL && r->end == SHOT_END_FIRED && r->refined.speed_valid);
-    CHECK(r->used_fallback && r->lut_bin == STROBE_LUT_NO_BIN);
-    CHECK(r->lut_flags == STROBE_LUT_F_CUSTOM_INVALID);
+    CHECK(!shot_arm(true) && shot_state() == SHOT_IDLE);
+    // Selecting a valid non-CUSTOM mode clears restore block:
+    c.pattern_mode = STROBE_PAT_LUT;
+    CHECK(shot_set_cfg_checked(&c) && !shot_custom_restore_blocked());
 
     // 3. V130-N2: Non-LUT STROBE_PAT_SHORT -> lut_bin == STROBE_LUT_NO_BIN (0xFF, NOT 0).
     boot();
@@ -1368,10 +1361,15 @@ static bool v130_f6_decoy_rejection_and_n2_custom_and_sentinel(void) {
     shot_set_cfg(&c);
     g_beam_on = true;
     CHECK(shot_arm(true));
+    memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
+    g_det_ev_next.seq                 = 1u;
     g_det_ev_next.t_last_fall_min_us  = g_now_us - 90u;
     g_det_ev_next.t_last_fall_max_us  = g_now_us - 80u;
     g_det_ev_next.fall_uncertainty_us = 10u;
     g_det_ev_next.t_ref_us            = g_now_us;
+    g_det_ev_next.age_us              = 80u;
+    g_det_ev_next.cmp_transit_us      = 980u;
+    g_det_ev_next.fragments           = 1u;
     g_det_ev_pending = true;
     shot_step();
     cam_word(0u); shot_step(); completed(); shot_step(); cam_word(CAM_WORD_END);

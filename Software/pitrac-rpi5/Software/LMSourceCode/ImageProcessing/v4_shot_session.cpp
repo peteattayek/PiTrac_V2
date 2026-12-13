@@ -12,6 +12,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <ctime>
 #include <iomanip>
 #include <sstream>
 
@@ -24,6 +25,24 @@ constexpr size_t kMaxPendingPublishes = 32;
 int64_t DefaultSessionClockMs() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+int64_t SystemUnixMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+}
+
+std::string FormatUtcIso8601(int64_t unix_ms) {
+    const std::time_t tt = static_cast<std::time_t>(unix_ms / 1000LL);
+    std::tm tm_utc{};
+#ifdef _WIN32
+    gmtime_s(&tm_utc, &tt);
+#else
+    gmtime_r(&tt, &tm_utc);
+#endif
+    char buf[32]{};
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+    return std::string(buf);
 }
 
 std::string FormatReportTelemetry(const BoardShotReport& r) {
@@ -95,6 +114,7 @@ const char* SessionModeName(SessionMode mode) {
         case SessionMode::kStandby: return "standby";
         case SessionMode::kDry: return "dry";
         case SessionMode::kLive: return "live";
+        case SessionMode::kLiveOnce: return "live_once";
     }
     return "standby";
 }
@@ -107,6 +127,7 @@ const char* SessionStateName(SessionState state) {
         case SessionState::kArmed: return "ARMED";
         case SessionState::kDegraded: return "DEGRADED";
         case SessionState::kSleepingWake: return "SLEEPING_WAKE";
+        case SessionState::kWaitingForHandover: return "WAITING_FOR_HANDOVER";
     }
     return "UNKNOWN";
 }
@@ -121,6 +142,7 @@ SessionMode ParseSessionMode(const std::string& raw) {
     }
     if (lower == "dry" || lower == "detected_dry") return SessionMode::kDry;
     if (lower == "live" || lower == "detected_live" || lower == "wp5") return SessionMode::kLive;
+    if (lower == "live_once") return SessionMode::kLiveOnce;
     return SessionMode::kStandby;
 }
 
@@ -407,7 +429,16 @@ void BoardV4SessionController::ExpireReadyBallObservation() {
 bool BoardV4SessionController::FlushPendingPublishes() {
     if (!hooks_.publish_result) return true;
     while (!pending_publishes_.empty()) {
-        const auto& front = pending_publishes_.front();
+        PendingPublish& front = pending_publishes_.front();
+        const int64_t now_mono = clock_ms_();
+        const bool age_expired = (cfg_.max_sim_publish_age_ms > 0) &&
+            ((now_mono - front.captured_mono_ms) > cfg_.max_sim_publish_age_ms);
+        const bool cross_session = !front.shot.session_id.empty() && front.shot.session_id != session_id_;
+        if ((age_expired || cross_session) && (!front.shot.stale_for_sim || front.shot.publish_eligible)) {
+            front.shot.stale_for_sim = true;
+            front.shot.publish_eligible = false;
+            front.json_payload = SerializeShotResultJson(front.shot);
+        }
         if (!hooks_.publish_result(front.shot, front.json_payload)) {
             return false;
         }
@@ -461,7 +492,6 @@ bool BoardV4SessionController::Start(std::string& err_out) {
         return false;
     }
     last_status_ = st;
-    started_ = true;
     last_live_shot_completed_ms_.reset();
     post_live_cooldown_logged_ = false;
     cfg_.beam_duty_pct = std::clamp(cfg_.beam_duty_pct, 2, 25);
@@ -469,8 +499,25 @@ bool BoardV4SessionController::Start(std::string& err_out) {
     cfg_.idle_sleep_sec = std::clamp(cfg_.idle_sleep_sec, 0, 3600);
     last_activity_ms_ = clock_ms_();
     wake_needs_live_rearm_ = false;
+    session_id_ = cfg_.session_id.empty() ? ("v4-" + std::to_string(clock_ms_())) : cfg_.session_id;
 
     effective_mode_ = cfg_.mode;
+    if (cfg_.mode == SessionMode::kLiveOnce) {
+        cfg_.idle_sleep_sec = 0;
+        if (!rig_.world_registered || !rig_.cam0.validated || !rig_.cam1.validated ||
+            !st.live_strobe_attestation || st.stale || st.fault_code != 0 || st.reconcile_required) {
+            err_out = "One-shot requires a validated stereo rig and fresh, healthy LIVE capability";
+            return false;
+        }
+        if (!board_.RegisterLiveOnce(cfg_.beam_duty_pct, cfg_.ready_gate.require_ready_ball, err_out)) {
+            return false;
+        }
+        started_ = true;
+        state_ = SessionState::kWaitingForHandover;
+        if (hooks_.on_power_event) hooks_.on_power_event("session_start", session_id_);
+        Log("info", "Cameras ready; waiting for supervised calibration and separate single-shot approval");
+        return true;
+    }
     if (effective_mode_ == SessionMode::kDry && !st.detected_dry_pass_arm) {
         Log("warning", "Board v4 firmware (" + (st.fw_version_str.empty() ? std::string("unknown") : st.fw_version_str) +
             ") lacks Protocol 5 dry-pass arming; falling back to STANDBY.");
@@ -488,6 +535,8 @@ bool BoardV4SessionController::Start(std::string& err_out) {
         }
     }
 
+    started_ = true;
+    if (hooks_.on_power_event) hooks_.on_power_event("session_start", session_id_);
     if (effective_mode_ == SessionMode::kStandby) {
         state_ = SessionState::kStandby;
         Log("info", "Board v4 session READY in STANDBY (fw=" +
@@ -508,6 +557,18 @@ bool BoardV4SessionController::Start(std::string& err_out) {
     return true;
 }
 
+void BoardV4SessionController::FinishLiveOnce(SessionStepReport& rep) {
+    std::string err;
+    if (board_.IsLeaseLost() || !board_.DisarmLiveForSleep(err)) {
+        Log("error", "Single-shot OFF not verified: " + err);
+        state_ = SessionState::kDegraded;
+    } else {
+        state_ = SessionState::kStandby;
+    }
+    effective_mode_ = SessionMode::kStandby;
+    rep.state = state_;
+}
+
 SessionStepReport BoardV4SessionController::StepOnce() {
     SessionStepReport rep{};
     rep.state = state_;
@@ -526,6 +587,27 @@ SessionStepReport BoardV4SessionController::StepOnce() {
 
     if (!joiner_.IsRecoveryRequired()) (void)FlushPendingPublishes();
 
+    if (cfg_.mode == SessionMode::kLiveOnce && effective_mode_ != SessionMode::kStandby && !joiner_.IsArmed()) {
+        BoardStatusSnapshot hb{};
+        if (!board_.PollFreshStatus(hb) || !hb.reachable || hb.reconcile_required || hb.fault_code != 0 ||
+            (hb.stale && hb.live_once_phase != "calibrating")) {
+            FinishLiveOnce(rep);
+            return rep;
+        }
+        if (state_ == SessionState::kWaitingForHandover &&
+            (hb.live_once_phase == "waiting" || hb.live_once_phase == "calibrating" || hb.live_once_phase == "confirm")) {
+            rep.state = state_;
+            return rep;
+        }
+        if (hb.live_once_phase != "approved") {
+            FinishLiveOnce(rep);
+            return rep;
+        }
+        if (state_ == SessionState::kWaitingForHandover) {
+            effective_mode_ = SessionMode::kLive;
+            state_ = cfg_.ready_gate.require_ready_ball ? SessionState::kWaitingForReadyBall : SessionState::kArmed;
+        }
+    }
     if (state_ == SessionState::kDegraded) {
         BoardStatusSnapshot hb{};
         if (board_.PollFreshStatus(hb)) {
@@ -563,7 +645,12 @@ SessionStepReport BoardV4SessionController::StepOnce() {
         }
         return StepWaitingForReadyBall();
     }
-    return StepArmedCycle();
+    auto step = StepArmedCycle();
+    if (cfg_.mode == SessionMode::kLiveOnce && effective_mode_ != SessionMode::kStandby &&
+        !joiner_.IsArmed() && !step.join_outcome) {
+        FinishLiveOnce(step);
+    }
+    return step;
 }
 
 SessionStepReport BoardV4SessionController::StepStandby() {
@@ -837,7 +924,8 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         // so externally-armed bench CLI sessions work while boardd still catches any mismatch
         // against a boardd-applied live duty.
         const std::optional<int> req_duty =
-            (!live_mode || clamped_duty != 25) ? std::optional<int>(clamped_duty) : std::nullopt;
+            (!live_mode || clamped_duty != 25 || cfg_.mode == SessionMode::kLiveOnce)
+                ? std::optional<int>(clamped_duty) : std::nullopt;
         if (!joiner_.ArmNextGeneration(live_mode, gen, arm_err, ready_until, req_duty)) {
             Log("warning", "Board v4 ArmNextGeneration refused: " + arm_err);
             if (joiner_.IsRecoveryRequired() && !board_.IsLeaseLost()) {
@@ -877,11 +965,18 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         return rep;
     }
 
+    // Capture authoritative timestamps BEFORE image processing/detect/spin so processing latency
+    // never erases capture age against the 15 s simulator publish deadline (P2-F4).
+    const int64_t cap_mono_ms = clock_ms_();
+    const int64_t cap_unix_ms = SystemUnixMs();
+
+    // Retire the calibrated strobe before any image processing, publishing or disk IO.
+    if (cfg_.mode == SessionMode::kLiveOnce) FinishLiveOnce(rep);
     if (bundle.outcome == JoinOutcome::kJoinedClean) {
         last_activity_ms_ = clock_ms_();
         consecutive_recovery_failures_ = 0;
         std::vector<std::string> images;
-        if (hooks_.save_images) {
+        if (hooks_.save_images && state_ != SessionState::kDegraded) {
             images = hooks_.save_images(bundle);
         }
 
@@ -919,17 +1014,25 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
 
         V2ProcessedShot shot = ProcessJoinedShotBundle(
             bundle, rig_, det0, det1, cfg_.pipeline_cfg, spin_cb, images, spin_wide_cb);
+        shot.session_id = session_id_;
+        shot.captured_unix_ms = cap_unix_ms;
+        shot.captured_utc = FormatUtcIso8601(cap_unix_ms);
+        shot.stale_for_sim = false;
+        if (cfg_.mode == SessionMode::kLiveOnce && state_ == SessionState::kDegraded) {
+            shot.publish_eligible = false;
+            shot.reason = "DISARM_UNVERIFIED: " + shot.reason;
+        }
         const std::string json_payload = SerializeShotResultJson(shot);
 
         ++shots_processed_;
         rep.shot_processed = true;
-        if (hooks_.publish_result) {
+        if (hooks_.publish_result && state_ != SessionState::kDegraded) {
             if (pending_publishes_.size() >= kMaxPendingPublishes) {
                 Log("warning", "Board v4 pending publish queue full; dropping oldest undelivered event_key=" +
                     pending_publishes_.front().shot.event_key);
                 pending_publishes_.pop_front();
             }
-            pending_publishes_.push_back(PendingPublish{shot, json_payload});
+            pending_publishes_.push_back(PendingPublish{shot, json_payload, cap_mono_ms});
             rep.shot_published = FlushPendingPublishes();
             if (!rep.shot_published) {
                 Log("warning", "Board v4 transient HTTP publish failure for event_key=" + shot.event_key +
@@ -955,9 +1058,10 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
             " det1=" + std::to_string(det1.size()) +
             " matched_3d=" + std::to_string(shot.matched_stereo_points) +
             " reason=" + shot.reason + report_diag);
-        NotifyPowerEvent("shot", shot.event_key);
+        if (state_ != SessionState::kDegraded) NotifyPowerEvent("shot", shot.event_key);
         rep.processed_shot = std::move(shot);
         rep.detail = "shot_joined_clean";
+        if (cfg_.mode == SessionMode::kLiveOnce) return rep;
 
         // Auto-rearm cycle: reset ready streak if P6 ready gate is active, and record
         // completion time after a LIVE burst so photodiode HPF recovers before re-arm.
@@ -984,6 +1088,7 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         hooks_.archive_non_clean_join(bundle);
     }
     rep.detail = bundle.reason;
+    if (cfg_.mode == SessionMode::kLiveOnce) return rep;
 
     if (board_.IsLeaseLost()) {
         state_ = SessionState::kDegraded;
@@ -1200,10 +1305,12 @@ SessionStepReport BoardV4SessionController::StepSleepingWake() {
 
 void BoardV4SessionController::Stop() {
     std::string err;
+    bool can_flush = !board_.IsLeaseLost() && state_ != SessionState::kDegraded;
     if (!board_.IsLeaseLost()) {
         if (effective_mode_ != SessionMode::kStandby || joiner_.IsRecoveryRequired() || joiner_.IsArmed()) {
             if (!board_.DisarmAndVerifyIdle(err)) {
                 Log("warning", "Board v4 stop disarm warning: " + err);
+                can_flush = false;
             }
         }
         if (cameras_ready_sent_) {
@@ -1219,7 +1326,7 @@ void BoardV4SessionController::Stop() {
     started_ = false;
     last_live_shot_completed_ms_.reset();
     post_live_cooldown_logged_ = false;
-    (void)FlushPendingPublishes();  // Only after disarming and clearing cameras_ready.
+    if (cfg_.mode != SessionMode::kLiveOnce || can_flush) (void)FlushPendingPublishes();
 }
 
 }  // namespace golf_sim::v4

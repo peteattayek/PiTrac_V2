@@ -53,6 +53,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
+#include <sstream>
 #include <thread>
 
 
@@ -856,6 +858,15 @@ static void RunBoardV4StillCapture() {
 
 static void RunBoardV4SessionLoop() {
     using namespace golf_sim::v4;
+    // Resolve mode before lease acquisition: even a failed startup must not
+    // recreate a live_once reservation through systemd's failure restart.
+    BoardV4SessionConfig scfg{};
+    const std::string& raw_cfg_json = GolfSimConfiguration::GetRawConfigJson();
+    (void)LoadBoardV4SessionConfigFromJson(raw_cfg_json, scfg);
+    if (const char* mode_env = std::getenv("PITRAC_V4_SESSION_MODE"); mode_env && *mode_env) {
+        scfg.mode = ParseSessionMode(mode_env);
+    }
+    const int failure_exit = SessionFailureExitCode(scfg.mode);
     const char* sock_env = std::getenv("PITRAC_BOARDD_SOCKET");
     const std::string sock_path = (sock_env && *sock_env) ? sock_env : "/run/pitrac-boardd/board.sock";
     const char* lock_env = std::getenv("PITRAC_CAMERA_LOCK_PATH");
@@ -866,7 +877,7 @@ static void RunBoardV4SessionLoop() {
     std::string err;
     if (!board.AcquireShotSessionLease(lease_id, err)) {
         GS_LOG_MSG(error, "Board v4 FAIL-CLOSED: cannot acquire SHOT_SESSION lease from pitrac-boardd: " + err);
-        run_exit_code = 2;
+        run_exit_code = failure_exit;
         return;
     }
     GS_LOG_MSG(info, "Board v4 acquired SHOT_SESSION lease " + lease_id + " from pitrac-boardd");
@@ -875,7 +886,7 @@ static void RunBoardV4SessionLoop() {
     if (!board.PollFreshStatus(status) || !status.reachable) {
         GS_LOG_MSG(error, "Board v4 status check failed: " + status.error);
         (void)board.ReleaseShotSessionLease(lease_id, err);
-        run_exit_code = 2;
+        run_exit_code = failure_exit;
         return;
     }
     GS_LOG_MSG(info, "Board v4 fresh status: reachable=" + std::to_string(status.reachable) +
@@ -883,18 +894,6 @@ static void RunBoardV4SessionLoop() {
         " can_arm_dry=" + std::to_string(status.can_arm_dry) +
         " can_arm_live=" + std::to_string(status.can_arm_live));
 
-    // Configure Board v4 M4/M5 session controller from /api/internal/config first,
-    // allowing explicit environment variables to override for CLI/bench debugging.
-    // Must load before DiscoverDualMira220Witnesses() so swap_cameras applies to both
-    // hardware commissioning and physical_witness calibration verification.
-    BoardV4SessionConfig scfg{};
-    const std::string& raw_cfg_json = GolfSimConfiguration::GetRawConfigJson();
-    (void)LoadBoardV4SessionConfigFromJson(raw_cfg_json, scfg);
-
-    const char* mode_env = std::getenv("PITRAC_V4_SESSION_MODE");
-    if (mode_env && *mode_env) {
-        scfg.mode = ParseSessionMode(mode_env);
-    }
     const char* ready_env = std::getenv("PITRAC_V4_REQUIRE_READY_BALL");
     if (ready_env && *ready_env) {
         scfg.ready_gate.require_ready_ball = !(*ready_env == '0' || *ready_env == 'f' || *ready_env == 'F');
@@ -914,7 +913,7 @@ static void RunBoardV4SessionLoop() {
     if (!V4L2Mira220Backend::DiscoverDualMira220Witnesses(cam0, cam1, err, scfg.swap_cameras)) {
         GS_LOG_MSG(error, "Board v4 dual-Mira220 discovery failed: " + err);
         (void)board.ReleaseShotSessionLease(lease_id, err);
-        run_exit_code = 2;
+        run_exit_code = failure_exit;
         return;
     }
     GS_LOG_MSG(info, "Board v4 discovered CAM0=" + cam0.video_device + " (bus " + std::to_string(cam0.i2c_bus) +
@@ -924,7 +923,7 @@ static void RunBoardV4SessionLoop() {
     if (!backend.OpenAndCommission(cam0, cam1, err)) {
         GS_LOG_MSG(error, "Board v4 camera commissioning failed: " + err);
         (void)board.ReleaseShotSessionLease(lease_id, err);
-        run_exit_code = 2;
+        run_exit_code = failure_exit;
         return;
     }
 
@@ -935,6 +934,11 @@ static void RunBoardV4SessionLoop() {
     if (cooldown_env && *cooldown_env) {
         const long cd = std::strtol(cooldown_env, nullptr, 10);
         if (cd >= 0 && cd <= 10000) scfg.post_live_shot_rearm_cooldown_ms = static_cast<int64_t>(cd);
+    }
+    if (scfg.session_id.empty()) {
+        const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        scfg.session_id = "lm-" + std::to_string(lease_id) + "-" + std::to_string(now_ms);
     }
 
     // Load validated Board v4 intrinsics & stereo/world calibration fail-closed, then
@@ -1313,13 +1317,14 @@ static void RunBoardV4SessionLoop() {
             cv::Vec3d(view_offset_1_deg[0], view_offset_1_deg[1], view_offset_1_deg[2]),
             cv::Vec3d(view_offset_2_deg[0], view_offset_2_deg[1], view_offset_2_deg[2]),
             &R_mid);
-        sp_out.ok = std::isfinite(res.match_score) && !res.z_used_fallback;
-        sp_out.match_score = res.match_score;
         for (int r = 0; r < 3; ++r) {
             for (int c = 0; c < 3; ++c) {
                 sp_out.R_mid[static_cast<size_t>(r)][static_cast<size_t>(c)] = R_mid(r, c);
             }
         }
+        sp_out.ok = std::isfinite(res.match_score) && !res.z_used_fallback &&
+                    IsValidProperRotationMatrix(sp_out.R_mid);
+        sp_out.match_score = res.match_score;
         return sp_out;
     };
     const char* c4_env = std::getenv("PITRAC_V4_ENABLE_C4_FALLBACK");
@@ -1360,14 +1365,18 @@ static void RunBoardV4SessionLoop() {
                 cv::Vec3d(view_offset_1_deg[0], view_offset_1_deg[1], view_offset_1_deg[2]),
                 cv::Vec3d(view_offset_2_deg[0], view_offset_2_deg[1], view_offset_2_deg[2]),
                 &R_mid, &margin, seed_ptr);
-            sp_out.ok = std::isfinite(res.match_score) && !res.z_used_fallback;
-            sp_out.match_score = res.match_score;
-            sp_out.peak_margin = margin;
             for (int r = 0; r < 3; ++r) {
                 for (int c = 0; c < 3; ++c) {
                     sp_out.R_mid[static_cast<size_t>(r)][static_cast<size_t>(c)] = R_mid(r, c);
                 }
             }
+            sp_out.ok = std::isfinite(res.match_score) && !res.z_used_fallback &&
+                        IsValidProperRotationMatrix(sp_out.R_mid);
+            sp_out.match_score = res.match_score;
+            sp_out.peak_margin = margin;
+            sp_out.distinct_competitors_evaluated = res.distinct_competitors_evaluated;
+            sp_out.used_extra_seed = res.used_extra_seed;
+            sp_out.winner_from_extra_seed = res.winner_from_extra_seed;
             return sp_out;
         };
     }
@@ -1414,12 +1423,34 @@ static void RunBoardV4SessionLoop() {
         (void)GsHttpClient::PostInternalJson("/api/internal/power-heartbeat", payload);
     };
     if (dataset_archive_active && !dataset_dir.empty()) {
+        auto file_sha256_or_empty = [](const std::string& p) -> std::string {
+            std::ifstream ifs(p, std::ios::binary);
+            if (!ifs.is_open()) return "";
+            std::string bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            return bytes.empty() ? "" : ComputeSha256Hex(bytes.data(), bytes.size());
+        };
+        std::ostringstream pcfg_os;
+        pcfg_os << std::fixed << std::setprecision(4)
+                << "{\"max_sampson_px\":" << scfg.pipeline_cfg.max_sampson_px
+                << ",\"max_reproj_px\":" << scfg.pipeline_cfg.max_reproj_px
+                << ",\"enable_physical_radius_gate\":" << (scfg.pipeline_cfg.enable_physical_radius_gate ? "true" : "false")
+                << ",\"position_uncertainty_mm\":" << scfg.pipeline_cfg.pulse_cfg.position_uncertainty_mm
+                << ",\"enable_c4\":" << (enable_c4 ? "true" : "false") << "}";
+
         DatasetArchiveMetadata archive_meta{};
         archive_meta.tag = dataset_tag;
         archive_meta.shot_analogue_gain = scfg.shot_analogue_gain;
         archive_meta.swap_cameras = scfg.swap_cameras;
+        archive_meta.flight_dir_horiz_world = scfg.pipeline_cfg.flight_dir_horiz_world;
+        archive_meta.beam_duty_pct = scfg.beam_duty_pct;
+        archive_meta.enable_c4 = enable_c4;
         archive_meta.rig_file = dataset_rig_ref.rel_path;
         archive_meta.rig_sha256 = dataset_rig_ref.sha256;
+        archive_meta.session_id = scfg.session_id;
+        archive_meta.input_source = (scfg.shot_analogue_gain >= 2u) ? "raw12" : "grey8";
+        archive_meta.yolo_model_sha256 = file_sha256_or_empty("/etc/pitrac/models/yolo26-ball-detector/best.ncnn.bin");
+        archive_meta.spin_model_sha256 = file_sha256_or_empty("/etc/pitrac/models/spin-predictor/best.ncnn.bin");
+        archive_meta.pipeline_config_json = pcfg_os.str();
         hooks.archive_shot = [dataset_dir, archive_meta](
             const JoinedShotBundle& bundle,
             const std::vector<BallDetection2D>& det0,
@@ -1448,20 +1479,33 @@ static void RunBoardV4SessionLoop() {
         };
     }
 
+    if (scfg.mode == SessionMode::kLiveOnce && (!dataset_archive_active || !detector || scfg.shot_analogue_gain < 2)) {
+        GS_LOG_MSG(error, "Single-shot session requires lossless RAW12 archival and a working ball detector");
+        backend.Close();
+        (void)board.ReleaseShotSessionLease(lease_id, err);
+        run_exit_code = failure_exit;
+        return;
+    }
     BoardV4SessionController controller(backend, board, rig, scfg, std::move(hooks));
     if (!controller.Start(err)) {
         GS_LOG_MSG(error, "Board v4 session controller start failed: " + err);
         backend.Close();
         (void)board.ReleaseShotSessionLease(lease_id, err);
-        run_exit_code = 2;
+        run_exit_code = failure_exit;
         return;
     }
 
     int standby_tick = 0;
     while (GolfSimGlobals::golf_sim_running_) {
+        if (scfg.mode == SessionMode::kLiveOnce &&
+            (controller.State() == SessionState::kStandby || controller.State() == SessionState::kDegraded)) {
+            GS_LOG_MSG(info, "Supervised single-shot session ended; no automatic rearm");
+            if (controller.State() == SessionState::kDegraded) run_exit_code = failure_exit;
+            break;
+        }
         if (board.IsLeaseLost()) {
             GS_LOG_MSG(error, "Board v4 SHOT_SESSION lease lost on pitrac-boardd disconnect; releasing cameras and exiting for supervised restart");
-            run_exit_code = 2;
+            run_exit_code = failure_exit;
             break;
         }
         if (controller.State() == SessionState::kStandby || controller.State() == SessionState::kDegraded) {
@@ -1471,7 +1515,7 @@ static void RunBoardV4SessionLoop() {
                 const SessionStepReport sr = controller.StepOnce();
                 if (sr.lease_lost || board.IsLeaseLost()) {
                     GS_LOG_MSG(error, "Board v4 SHOT_SESSION lease lost during standby heartbeat; exiting for supervised restart");
-                    run_exit_code = 2;
+                    run_exit_code = failure_exit;
                     break;
                 }
             }
@@ -1479,7 +1523,7 @@ static void RunBoardV4SessionLoop() {
             const SessionStepReport sr = controller.StepOnce();
             if (sr.lease_lost || board.IsLeaseLost()) {
                 GS_LOG_MSG(error, "Board v4 SHOT_SESSION lease lost during active session; releasing camera.lock and exiting for supervised restart");
-                run_exit_code = 2;
+                run_exit_code = failure_exit;
                 break;
             }
             // Do not sleep when still cleanly armed after an idle wait slice expiry!
@@ -1496,6 +1540,7 @@ static void RunBoardV4SessionLoop() {
     if (!board.IsLeaseLost()) {
         if (!board.ReleaseShotSessionLease(lease_id, err)) {
             GS_LOG_MSG(warning, "Board v4 lease release warning: " + err);
+            if (scfg.mode == SessionMode::kLiveOnce) run_exit_code = failure_exit;
         } else {
             GS_LOG_MSG(info, "Board v4 released SHOT_SESSION lease cleanly");
         }

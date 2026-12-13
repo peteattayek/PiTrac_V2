@@ -254,6 +254,7 @@ void fault_clear(void) { g_fault = FAULT_NONE; }
 uint32_t fault_generation(void) { return g_fault_gen; }
 bool     beam_enabled(void) { return false; }
 uint32_t beam_level(void)   { return 0u; }
+uint32_t beam_top(void)     { return 1439u; }
 float    beam_duty(void)    { return 0.0f; }
 bool     beam_enable(bool on) { (void)on; return true; }
 bool detect_armed(void) { return false; }
@@ -307,7 +308,9 @@ bool adc_ring_view_valid(const adc_ring_view_t *v, size_t oldest_k) { (void)v; (
 void panel_onboard_update(void) { }
 void panel_update(void) { }
 void safe_state_pi_shutdown_line(pi_line_t mode) { (void)mode; }
-void safe_state_pi_uart_lines(bool on) { (void)on; }
+static bool g_uart_conn;
+void safe_state_pi_uart_lines(bool on) { g_uart_conn = on; }
+bool safe_state_pi_uart_connected(void) { return g_uart_conn; }
 bool adc_5vin_latch_ok(float v) { return v >= V5_MIN_FOR_LATCH; } // voltage-only port mock
 bool adc_5vin_sustained_ok(float v) { return v >= V5_MIN_SUSTAINED; } // voltage-only port mock
 bool adc_5vin_sustained_recover_ok(float v) { return v >= V5_MIN_SUSTAINED; } // voltage-only port mock

@@ -36,6 +36,7 @@ enum class SessionMode {
     kStandby = 0,
     kDry = 1,
     kLive = 2,
+    kLiveOnce = 3,
 };
 
 enum class SessionState {
@@ -45,11 +46,17 @@ enum class SessionState {
     kArmed = 3,
     kDegraded = 4,
     kSleepingWake = 5,
+    kWaitingForHandover = 6,
 };
 
 const char* SessionModeName(SessionMode mode);
 const char* SessionStateName(SessionState state);
 SessionMode ParseSessionMode(const std::string& raw);
+// The Board v4 LM unit lists 78 in RestartPreventExitStatus: report the
+// failure, but never request a replacement for a supervised attempt.
+constexpr int SessionFailureExitCode(SessionMode mode) {
+    return mode == SessionMode::kLiveOnce ? 78 : 2;
+}
 
 struct ReadyBallGateConfig {
     bool require_ready_ball = true;
@@ -141,6 +148,9 @@ struct BoardV4SessionConfig {
     // enter STANDBY and raise wake_needs_live_rearm so the operator explicitly confirms
     // Live Strobe in /board-v4 instead of surprise 9 A calibration pulses.
     bool wake_live_prompt_ui_only = true;
+    // Finding 14 session ID & simulator publish staleness ceiling (ms).
+    std::string session_id;
+    int64_t max_sim_publish_age_ms = 15000;
 };
 
 struct BoardV4SessionHooks {
@@ -229,12 +239,14 @@ public:
     size_t PendingPublishCount() const { return pending_publishes_.size(); }
     int ConsecutiveRecoveryFailures() const { return consecutive_recovery_failures_; }
     bool WakeNeedsLiveRearm() const { return wake_needs_live_rearm_; }
+    const std::string& SessionId() const { return session_id_; }
     const BoardStatusSnapshot& LastStatus() const { return last_status_; }
 
 private:
     struct PendingPublish {
         V2ProcessedShot shot;
         std::string json_payload;
+        int64_t captured_mono_ms = 0;
     };
 
     void Log(const std::string& level, const std::string& msg) const;
@@ -246,6 +258,7 @@ private:
     SessionStepReport StepStandby();
     SessionStepReport StepWaitingForReadyBall();
     SessionStepReport StepArmedCycle();
+    void FinishLiveOnce(SessionStepReport& rep);
     SessionStepReport StepSleepingWake();
 
     ICameraCaptureBackend& backend_;
@@ -275,6 +288,7 @@ private:
     bool post_live_cooldown_logged_ = false;
     std::optional<int64_t> last_activity_ms_;
     bool wake_needs_live_rearm_ = false;
+    std::string session_id_;
     std::deque<PendingPublish> pending_publishes_;
 };
 

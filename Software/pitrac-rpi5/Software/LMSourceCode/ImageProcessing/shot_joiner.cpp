@@ -230,6 +230,7 @@ bool ShotJoiner::ArmNextGeneration(bool strobe_live, uint32_t& generation_out, s
     }
 
     expected_strobe_mode_ = strobe_live ? StrobeMode::kLive : StrobeMode::kDry;
+    live_applied_beam_duty_pct_ = strobe_live ? post_st.live_applied_beam_duty_pct : std::nullopt;
     active_generation_ = gen;
     arm_ack_monotonic_ns_ = arm_ack_ns;
     armed_ = true;
@@ -266,6 +267,8 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
         bundle.reason = "ShotJoiner not cleanly armed or recovery required";
         return bundle;
     }
+    bundle.strobe_mode = expected_strobe_mode_;
+    bundle.live_applied_beam_duty_pct = live_applied_beam_duty_pct_;
     if (board_.IsLeaseLost()) {
         bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
         bundle.reason = "SHOT_SESSION lease lost before armed join";

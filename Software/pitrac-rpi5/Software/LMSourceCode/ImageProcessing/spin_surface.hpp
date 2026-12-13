@@ -41,7 +41,10 @@ struct WideSearchResult {
     float best_score = -1.0f;
     float second_best_score = -1.0f;  // Strongest distinct competing peak (>= 15 deg away)
     float peak_margin = 0.0f;         // best_score - second_best_score
-    bool unique_lock = false;         // true iff best_score >= min_score && peak_margin >= min_margin
+    bool unique_lock = false;         // true iff distinct_competitors > 0 && best_score >= min_score && peak_margin >= min_margin
+    int distinct_competitors_evaluated = 0;
+    bool used_extra_seed = false;
+    bool winner_from_extra_seed = false;
 };
 
 // Sensor-agnostic, hand-agnostic coarse-to-fine SO(3) spherical correlation fallback

@@ -105,7 +105,10 @@ struct BoardShotReport {
     std::optional<uint32_t> adc_transit_ns;
     std::optional<uint16_t> adc_peak;
     std::optional<uint16_t> adc_baseline;
-    std::optional<uint8_t> adc_sat_samples;
+    std::optional<uint16_t> adc_sat_samples;
+    std::optional<std::string> hand;
+    std::optional<std::string> pattern_mode;
+    std::optional<uint32_t> first_delay_us;
     std::optional<uint16_t> detect_quality;
     std::optional<uint8_t> lut_bin;
     bool used_fallback = false;
@@ -156,6 +159,8 @@ struct BoardStatusSnapshot {
     uint32_t mic_tap_seq = 0;
     uint32_t last_tap_ms = 0;
     int beam_duty_pct = 25;
+    std::optional<int> live_applied_beam_duty_pct;
+    std::string live_once_phase;
     std::string fw_version_str;
     std::string error;
 };
@@ -174,6 +179,10 @@ public:
     virtual bool VerifyLiveReadiness(bool& attested_out, std::string& detail_out) {
         attested_out = false;
         detail_out = "verify_live_readiness not implemented";
+        return false;
+    }
+    virtual bool RegisterLiveOnce(int, bool, std::string& err_out) {
+        err_out = "Supervised one-shot handover unavailable";
         return false;
     }
     virtual bool SetBeamDutyPct(int duty_pct, std::string& err_out) {
@@ -241,6 +250,7 @@ public:
     bool ReleaseShotSessionLease(const std::string& lease_id, std::string& err_out) override;
     bool SetCamerasReady(bool ready, std::string& err_out) override;
     bool VerifyLiveReadiness(bool& attested_out, std::string& detail_out) override;
+    bool RegisterLiveOnce(int duty_pct, bool require_ready_ball, std::string& err_out) override;
     bool SetBeamDutyPct(int duty_pct, std::string& err_out) override;
     bool DisarmLiveForSleep(std::string& err_out) override;
     bool ArmOneShot(bool strobe_live, uint32_t& generation_out, int64_t& arm_ack_monotonic_ns_out,

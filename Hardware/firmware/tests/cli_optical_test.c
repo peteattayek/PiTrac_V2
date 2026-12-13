@@ -269,6 +269,7 @@ static detect_shot_event_t g_det_ev_next;
 bool power_rails_ready(void) { return g_rails; }
 bool power_pi_present(void) { return g_pi_present; }
 bool power_pi_3v3_sensed(void) { return g_pi_3v3; }
+bool safe_state_pi_uart_connected(void) { return g_pi_present && g_pi_3v3 && g_rails; }
 pstate_t power_fsm_state(void) { return g_rails ? PS_RUNNING : PS_STANDBY; }
 const char *power_state_name(pstate_t s) { return s == PS_RUNNING ? "RUNNING" : "STANDBY"; }
 void panel_update(void) {}
@@ -1968,6 +1969,88 @@ static bool v173_unrepresentable_numeric_tokens(void) {
     return true;
 }
 
+// 1.74 (Rev 07 + Scope C T1-A CLI): optical CUSTOM CLI validation, clear guard,
+// atomic replacement, T1-A 13-pulse low-gap -> rise-to-rise reconstruction
+// (last rise 34860 us, NOT 34980 us), and explicit `shot mic only <pat>`.
+static bool v174_rev07_custom_cli_and_mic_only_t1a(void) {
+    boot_all();
+
+    // 1. Optical CUSTOM selection refused when empty; flash mirror untouched.
+    run_cli("shot cfg mode custom");
+    CHECK(strstr(g_out, "REFUSED") != NULL);
+    CHECK(shot_cfg()->pattern_mode == STROBE_PAT_LUT);
+    CHECK(cfg()->shot_pattern_mode == (uint8_t)STROBE_PAT_LUT);
+
+    // 2. `shot mic only custom` refused when empty!
+    run_cli("shot mic only custom");
+    CHECK(strstr(g_out, "REFUSED") != NULL && shot_cfg()->mic_mode != SHOT_MIC_ONLY);
+
+    // 3. Load exact T1-A 13-pulse 10 us CUSTOM fixture via 3 <=95-char CLI lines
+    //    (low gaps = rise_interval - 10 us).
+    run_cli("shot pat custom 10 810 10 800 10 1050 10 1190 10 2000 10");
+    CHECK(strstr(g_out, "ERR:") == NULL && shot_custom_valid() && shot_cfg()->custom.count == 6u);
+    run_cli("shot pat custom add 2520 10 1810 10 2340 10 4630 10");
+    CHECK(strstr(g_out, "ERR:") == NULL && shot_cfg()->custom.count == 10u);
+    run_cli("shot pat custom add 3410 10 6950 10 7230 10");
+    CHECK(strstr(g_out, "ERR:") == NULL && shot_custom_valid() && shot_cfg()->custom.count == 13u);
+
+    // Verify all 13 reconstructed rises, widths, midpoints, charge, and D3 watch plan!
+    static const uint32_t k_t1a_rises[13] = {
+        0u, 820u, 1630u, 2690u, 3890u, 5900u, 8430u,
+        10250u, 12600u, 17240u, 20660u, 27620u, 34860u
+    };
+    const strobe_profile_t *cp = &shot_cfg()->custom;
+    CHECK(cp->count == 13u);
+    for (uint32_t i = 0u; i < 13u; i++) {
+        CHECK(cp->width_us[i] == 10u);
+        CHECK(cp->t_rise_us[i] == k_t1a_rises[i]);
+        CHECK(cp->t_rise_us[i] * 2u + cp->width_us[i] == k_t1a_rises[i] * 2u + 10u); // exact midpoint
+    }
+    CHECK(cp->t_rise_us[12] == 34860u && cp->t_rise_us[12] != 34980u);
+    CHECK(cp->span_us == 34870u && fabsf(cp->charge_mc - 1.17f) < 1e-3f);
+    strobe_watch_plan_t wp;
+    CHECK(strobe_live_watch_plan(cp->t_rise_us, cp->width_us, cp->gap_us, cp->count,
+                                 strobe_profile_duration_us(cp), STROBE_LIVE_WATCH_MAX_US, &wp));
+    CHECK(!wp.full_burst && wp.n_watched == 12u && wp.next_unwatched_rise_us == 34864u);
+    CHECK(wp.next_unwatched_rise_us - wp.freeze_rel_us == 4864u);
+
+    // 4. Select optical CUSTOM -> `shot pat custom clear` MUST refuse!
+    run_cli("shot cfg mode custom");
+    CHECK(strstr(g_out, "updated") != NULL && shot_cfg()->pattern_mode == STROBE_PAT_CUSTOM);
+    run_cli("shot pat custom clear");
+    CHECK(strstr(g_out, "REFUSED") != NULL && shot_custom_valid() && shot_cfg()->custom.count == 13u);
+
+    // 5. Corrupted / illegal replacement leaves valid 13-pulse T1-A intact!
+    run_cli("shot pat custom 10 50 10"); // gap 50 < 150 us
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_cfg()->custom.count == 13u &&
+          shot_cfg()->custom.t_rise_us[12] == 34860u);
+
+    // 6. Switch optical off custom, select `shot mic only custom` -> clear STILL refused!
+    run_cli("shot cfg mode lut");
+    run_cli("shot mic only custom");
+    CHECK(strstr(g_out, "only(custom,beam=off)") != NULL &&
+          shot_cfg()->mic_mode == SHOT_MIC_ONLY &&
+          shot_cfg()->mic_backup_pat == SHOT_MIC_PAT_CUSTOM);
+    run_cli("shot pat custom clear");
+    CHECK(strstr(g_out, "REFUSED") != NULL && shot_custom_valid());
+
+    // 7. `allowed_while_live()` admits `shot mic only custom`; `shot` shows supervised status!
+    char *a_only[] = { "shot", "mic", "only", "custom" };
+    CHECK(allowed_while_live(4, a_only));
+    run_cli("shot");
+    CHECK(strstr(g_out, "only(custom,beam=off)") != NULL && strstr(g_out, "shot sup") != NULL);
+    (void)beam_enable(false);
+    run_cli("shot arm");
+    CHECK(shot_state() == SHOT_SETTLING && strstr(g_out, "shot SETTLING (dry only, mic warmup"));
+    CHECK(shot_arm(false));
+
+    // 8. Switch mic off custom -> clear now succeeds!
+    run_cli("shot mic log");
+    run_cli("shot pat custom clear");
+    CHECK(strstr(g_out, "cleared") != NULL && !shot_custom_valid());
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -1989,6 +2072,7 @@ int main(int argc, char **argv) {
         TEST(v173_inspector_uses_selected_train),
         TEST(v173_custom_tail_admission),
         TEST(v173_unrepresentable_numeric_tokens),
+        TEST(v174_rev07_custom_cli_and_mic_only_t1a),
 #undef TEST
     };
     if (argc == 2) {

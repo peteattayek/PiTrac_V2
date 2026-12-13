@@ -34,6 +34,7 @@ ALLOWED_DIAGNOSTICS: Dict[str, str] = {
     "stat": "stat",
     "pins": "pins",
     "shot": "shot",
+    "shot_cfg": "shot cfg",
     "shot_last": "shot last",
     "strobe": "strobe",
     "strobe_live": "strobe live",
@@ -314,8 +315,11 @@ class V2BoardManager:
                 "error": "INVALID_DIAGNOSTIC",
                 "message": f"Unsupported diagnostic '{diag_key}'. Allowed: {', '.join(sorted(ALLOWED_DIAGNOSTICS))}",
             }
-        sock = self._open_session_socket(timeout_sec=timeout_sec)
+        sock = None
         try:
+            sock = self._open_session_socket(timeout_sec=timeout_sec)
+            if diag_key in ("shot_cfg", "beam"):
+                return self._call_on_socket(sock, "read_idle_diagnostic", {"diagnostic": diag_key})
             lease_resp = self._call_on_socket(sock, "acquire_lease", {"kind": "SUPERVISED_CAL"})
             if not lease_resp.get("ok"):
                 return lease_resp
@@ -327,6 +331,8 @@ class V2BoardManager:
                     self._call_on_socket(sock, "release_lease", {"lease_id": lease_id})
                 except Exception:
                     pass
+        except BoardDaemonUnavailableError as exc:
+            return {"ok": False, "error": "BOARD_UNAVAILABLE", "message": str(exc)}
         finally:
             if sock is not None:
                 sock.close()
@@ -366,6 +372,9 @@ class V2BoardManager:
     def verify_live_readiness(self) -> Dict[str, Any]:
         """Ask pitrac-boardd to perform a fresh live-strobe readiness check against MCU `strobe live`."""
         return self._call("verify_live_readiness")
+
+    def confirm_live_once(self, request_id: str) -> Dict[str, Any]:
+        return self._call("confirm_live_once", {"request_id": request_id, "confirm_one_shot": True})
 
     def set_beam_duty(self, duty_pct: int) -> Dict[str, Any]:
         """Set Board v4 active light-sheet duty cycle (2..25 %, CR-12 hard-capped)."""
@@ -417,6 +426,7 @@ class V2BoardManager:
         target_amps: float = 9.0,
         max_staircase_pct: int = 36,
         step_pause_sec: float = 0.15,
+        live_once_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Guided 6c 3%-staircase + `strobe cal <A>` on ONE SUPERVISED_CAL lease with verified DRY disarm.
 
@@ -427,8 +437,8 @@ class V2BoardManager:
         - 3% staircase up to min(max_staircase_pct, 42)% checking 30% open-load AFTER pulsing 30%.
         - Positive load proof (>= 0.1 A) required before invoking `strobe cal <target_amps>`.
         - `cal_parsed["solved"] is True` required for `ok=True`.
-        - Mandatory `strobe live off` attempted even if `strobe live on confirm` timed out;
-          never returns `disarmed=True` without an affirmative verified OFF response.
+        - Mandatory `strobe live off` attempted even on timeout, except on acknowledged
+          transfer to the original waiting camera owner. Transfer does not authorize arming.
         """
         if confirm_live_cal is not True:
             return {
@@ -460,19 +470,29 @@ class V2BoardManager:
                 "message": f"target_amps={target_a} out of valid range [2.0, 9.0] A",
                 "disarmed": False,
             }
+        # Use the exact controller precision for both the staircase and its receipt.
+        target_a = float(f"{target_a:.1f}")
         ceil_pct = max(24, min(42, int(max_staircase_pct)))
 
+        if live_once_id is not None and (not isinstance(live_once_id, str) or not re.fullmatch("[0-9a-f]{32}", live_once_id)):
+            return {"ok": False, "error": "INVALID_HANDOVER", "message": "A waiting LM session is required"}
         sock = self._open_session_socket(timeout_sec=45.0)
         lease_id: Optional[str] = None
         attempted_live_arm = False
+        handed_over = False
         staircase: List[Dict[str, Any]] = []
         baseline_adc0 = ""
         result: Optional[Dict[str, Any]] = None
         try:
-            lease_resp = self._call_on_socket(sock, "acquire_lease", {"kind": "SUPERVISED_CAL"})
+            lease_params = {"kind": "SUPERVISED_CAL"}
+            if live_once_id is not None:
+                lease_params["live_once_id"] = live_once_id
+            lease_resp = self._call_on_socket(sock, "acquire_lease", lease_params)
             if not lease_resp.get("ok"):
                 return lease_resp
             lease_id = lease_resp["data"]["lease_id"]
+            if live_once_id is not None and lease_resp["data"].get("live_once") is not True:
+                return {"ok": False, "error": "HANDOVER_UNAVAILABLE", "message": "Daemon did not reserve LM"}
 
             def run_cli(cmd: str, intent: str, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
                 p: Dict[str, Any] = {"command": cmd, "intent": intent}
@@ -673,10 +693,21 @@ class V2BoardManager:
                                     "cal": cal_parsed,
                                 },
                             }
+                            if live_once_id is not None:
+                                # Allow the ordinary post-calibration firing interval to elapse.
+                                time.sleep(0.2)
+                                handover = self._call_on_socket(sock, "handover_live_once", {"lease_id": lease_id})
+                                if (handover.get("ok") is True
+                                        and (handover.get("data") or {}).get("awaiting_confirmation") is True):
+                                    handed_over = True
+                                    result["data"]["awaiting_confirmation"] = True
+                                else:
+                                    result = {"ok": False, "error": "HANDOVER_REFUSED",
+                                              "message": handover.get("message") or "Missing handover acknowledgement"}
         except Exception as exc:
             result = {
                 "ok": False,
-                "error": type(exc).__name__,
+                "error": "BOARD_UNAVAILABLE" if isinstance(exc, BoardDaemonUnavailableError) else type(exc).__name__,
                 "message": str(exc),
                 "baseline_adc0": baseline_adc0,
                 "staircase": staircase,
@@ -685,7 +716,7 @@ class V2BoardManager:
             can_call = sock is not None or self._rpc_fn is not None
             disarmed_verified = False
             disarm_detail = ""
-            if attempted_live_arm and can_call:
+            if attempted_live_arm and not handed_over and can_call:
                 try:
                     r_off = self._call_on_socket(
                         sock,
@@ -698,7 +729,7 @@ class V2BoardManager:
                 except Exception as exc:
                     disarmed_verified = False
                     disarm_detail = str(exc)
-            if lease_id is not None and can_call:
+            if lease_id is not None and not handed_over and can_call:
                 try:
                     self._call_on_socket(sock, "release_lease", {"lease_id": lease_id})
                 except Exception:
@@ -707,7 +738,10 @@ class V2BoardManager:
                 sock.close()
 
             if result is not None:
-                if attempted_live_arm and not disarmed_verified:
+                if handed_over:
+                    result["disarmed"] = False
+                    result["data"]["disarmed"] = False
+                elif attempted_live_arm and not disarmed_verified:
                     if result.get("ok"):
                         prev_data = dict(result.get("data") or {})
                         prev_data["disarmed"] = False

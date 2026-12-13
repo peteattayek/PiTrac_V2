@@ -50,6 +50,34 @@ def test_build_shot_payload_matches_the_cpp_object():
     assert build_shot_payload(ShotData(speed=101.25), 1)["BallData"]["Speed"] == 101.3
 
 
+@pytest.mark.asyncio
+async def test_stereo_shot_out_of_gspro_range_is_withheld_without_clamping():
+    fake = _FakeGSPro()
+    await fake.start()
+    sim = GSProSim(host="127.0.0.1", port=fake.port)
+    await sim.connect()
+
+    shot = ShotData(
+        speed=250.0,
+        launch_angle=12.0,
+        side_angle=1.0,
+        back_spin=2500,
+        side_spin=100,
+        reconstruction_mode="STEREO",
+    )
+    ok, reason = sim.validate_shot(shot)
+    assert ok is False
+    assert "speed" in reason
+    outcome = await sim.send_shot(shot)
+    assert outcome.status == "not_sent"
+    await asyncio.sleep(0.05)
+    await sim.disconnect()
+    await fake.stop()
+
+    non_hb = [m for m in fake.messages if not m["ShotDataOptions"]["IsHeartBeat"]]
+    assert non_hb == []
+
+
 def test_build_heartbeat_flips_the_flags():
     hb = build_heartbeat(True)
     assert hb["ShotNumber"] == 0

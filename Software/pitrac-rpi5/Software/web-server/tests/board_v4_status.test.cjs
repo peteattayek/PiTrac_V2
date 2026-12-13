@@ -6,6 +6,58 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
 
+test('LIVE once never auto-confirms, and a stale observation cannot authorize a shot', async () => {
+    const elements = {};
+    const ctx = vm.createContext({document: {
+        addEventListener() {},
+        getElementById: id => elements[id] ||= {},
+    }, window: {confirm: () => true}});
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../static/js/board_v4.js'), 'utf8'), ctx);
+    const calls = [];
+    ctx.refreshBoardStatus = async () => {};
+    ctx.renderStrobeCalSvg = () => {};
+    ctx.fetchJson = async (url, opts) => {
+        calls.push([url, JSON.parse(opts.body)]);
+        return {data: {ok: true, data: {awaiting_confirmation: true, cal: {confirm_mean_amps: 4}}}};
+    };
+    const state = {phase:'waiting', request_id:'first', remaining_ms:120000, beam_duty_pct:15, require_ready_ball:false};
+    elements['v4-cal-confirm'] = {checked:true};
+    elements['v4-cal-amps'] = {value:'4'};
+    ctx.renderLiveOnce(state);
+    await ctx.runLiveOnce('confirm');
+    assert.equal(calls.length, 0);
+    await ctx.runLiveOnce('calibrate');
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0][1].confirm_live_cal,true);
+    assert.equal(elements['v4-cal-confirm'].checked, false);
+    ctx.renderLiveOnce({...state, phase:'confirm', request_id:'second'});
+    ctx._clearBoardStatusIndicators('stale');
+    await ctx.runLiveOnce('confirm');
+    assert.equal(calls.length, 1);
+    ctx.renderLiveOnce({...state, phase:'confirm', request_id:'second'});
+    await ctx.runLiveOnce('confirm');
+    await ctx.runLiveOnce('confirm');
+    assert.equal(calls.length, 2);
+    assert.deepEqual(calls[1], ['/api/v2/board/live-once/confirm', {request_id:'second',confirm_one_shot:true}]);
+});
+
+test('non-RUNNING controller cannot offer one-shot controls', async () => {
+    const elements = {};
+    const ctx = vm.createContext({AbortController, setTimeout, clearTimeout, document: {
+        addEventListener() {},
+        getElementById: id => elements[id] ||= {},
+    }});
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../static/js/board_v4.js'), 'utf8'), ctx);
+    for (const power_state of ['RUNNING', 'SHUTTING_DOWN', 'POWERING_ON']) {
+        ctx.fetchJson = async () => ({ok:true, status:200, data:{
+            reachable:true, stale:false, fault_code:0, power_state, gates:{reconcile_required:false},
+            live_once:{phase:'confirm',request_id:'next',remaining_ms:2000},
+        }});
+        await ctx.refreshBoardStatus();
+        assert.equal(elements['v4-once-confirm'].disabled, power_state !== 'RUNNING');
+    }
+});
+
 test('a stale or lost poll clears previously green gate and rail indicators', async () => {
     const elements = {};
     const ctx = vm.createContext({AbortController, setTimeout, clearTimeout, document: {

@@ -1113,14 +1113,43 @@ def recalibrate_world_only(
         raise ValueError("recalibrate_world_only requires an active status=='validated' stereo record")
     if "R_10" not in existing_stereo or "t_10" not in existing_stereo:
         raise ValueError("existing_stereo missing rigid R_10 / t_10")
-    c0_digest = _compute_mono_intrinsics_digest("CAM0", cam0_intrinsics)
-    c1_digest = _compute_mono_intrinsics_digest("CAM1", cam1_intrinsics)
+    c0_digest = _mono_intrinsics_input_digest("CAM0", cam0_intrinsics)
+    c1_digest = _mono_intrinsics_input_digest("CAM1", cam1_intrinsics)
+    for role, mono, digest in (("CAM0", cam0_intrinsics, c0_digest), ("CAM1", cam1_intrinsics, c1_digest)):
+        if mono.get("status") != "validated" or mono.get("camera_role") != role:
+            raise ValueError(f"{role}: expected validated intrinsics for this camera")
+        old_digest = existing_stereo.get(f"{role.lower()}_intrinsics_sha256")
+        old_rev = existing_stereo.get(f"{role.lower()}_calibration_revision")
+        if (not old_digest and not old_rev) or (old_digest and old_digest != digest) or (
+            old_rev and old_rev != mono.get("calibration_revision")
+        ):
+            raise ValueError(f"{role}: existing stereo is not bound to these intrinsics")
     R_10_list = [[float(v) for v in row] for row in existing_stereo["R_10"]]
     t_10_list = [float(v) for v in existing_stereo["t_10"]]
     R_10 = np.asarray(R_10_list, dtype=np.float64)
     t_10 = np.asarray(t_10_list, dtype=np.float64)
     if R_10.shape != (3, 3) or t_10.shape != (3,):
         raise ValueError("existing_stereo R_10/t_10 have invalid shapes")
+    if (not np.isfinite(R_10).all() or not np.isfinite(t_10).all()
+            or not np.allclose(R_10.T @ R_10, np.eye(3), atol=1e-3, rtol=0)
+            or abs(np.linalg.det(R_10) - 1.0) > 1e-3 or np.linalg.norm(t_10) < MIN_STEREO_BASELINE_M):
+        raise ValueError("existing_stereo requires a proper rigid rotation and valid baseline")
+
+    holdout_val = existing_stereo.get("stereo_holdout_validation")
+    if holdout_val is None:
+        # The imported record keeps only the validated holdout summary.
+        holdout_val = {
+            "pose_disjoint": existing_stereo.get("pose_disjoint"),
+            "rms_px": existing_stereo.get("holdout_rms_px"),
+            "sampson_rms_px": existing_stereo.get("sampson_rms_px"),
+        }
+    if (not isinstance(holdout_val, dict) or holdout_val.get("pose_disjoint") is not True
+            or holdout_val.get("passed", True) is not True):
+        raise ValueError("existing_stereo requires validated pose-disjoint holdout evidence")
+    holdout_rms_px = float(holdout_val["rms_px"])
+    sampson_rms_px = float(holdout_val["sampson_rms_px"])
+    if not (0 <= holdout_rms_px <= HOLDOUT_RMS_RELEASE_LIMIT_PX and 0 <= sampson_rms_px < math.inf):
+        raise ValueError("Invalid stereo holdout metrics")
 
     world = solve_world_registration(
         world_pair_gray_u8[0],
@@ -1137,16 +1166,6 @@ def recalibrate_world_only(
     c0_rev = str(cam0_intrinsics.get("calibration_revision") or "").strip()
     c1_rev = str(cam1_intrinsics.get("calibration_revision") or "").strip()
 
-    holdout_val = existing_stereo.get("stereo_holdout_validation")
-    if not isinstance(holdout_val, dict):
-        holdout_val = {
-            "pose_disjoint": True,
-            "rms_px": float(existing_stereo["holdout_rms_px"]),
-            "sampson_rms_px": float(existing_stereo.get("sampson_rms_px", 0.0)),
-            "passed": True,
-        }
-    holdout_rms_px = float(existing_stereo.get("holdout_rms_px", holdout_val.get("rms_px", 0.0)))
-    sampson_rms_px = float(existing_stereo.get("sampson_rms_px", holdout_val.get("sampson_rms_px", 0.0)))
     baseline_m = float(existing_stereo.get("baseline_m", float(np.linalg.norm(t_10))))
 
     result: Dict[str, Any] = {

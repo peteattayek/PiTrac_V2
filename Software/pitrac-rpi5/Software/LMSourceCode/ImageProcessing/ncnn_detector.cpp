@@ -176,6 +176,8 @@ void NCNNDetector::LetterboxGray(const cv::Mat& gray, ncnn::Mat& out) {
     const int x_off = (W - new_w) / 2;
     const int y_off = (H - new_h) / 2;
     letterbox_params_.scale = scale;
+    letterbox_params_.scale_x = static_cast<float>(new_w) / static_cast<float>(src_w);
+    letterbox_params_.scale_y = static_cast<float>(new_h) / static_cast<float>(src_h);
     letterbox_params_.x_offset = x_off;
     letterbox_params_.y_offset = y_off;
 
@@ -341,6 +343,8 @@ void NCNNDetector::Letterbox(const cv::Mat& image, ncnn::Mat& out) {
     int y_off = (config_.input_height - new_h) / 2;
 
     letterbox_params_.scale = scale;
+    letterbox_params_.scale_x = static_cast<float>(new_w) / static_cast<float>(image.cols);
+    letterbox_params_.scale_y = static_cast<float>(new_h) / static_cast<float>(image.rows);
     letterbox_params_.x_offset = x_off;
     letterbox_params_.y_offset = y_off;
 
@@ -440,10 +444,16 @@ std::vector<NCNNDetector::Detection> NCNNDetector::PostprocessYOLO(
         if (conf < config_.confidence_threshold) continue;
 
         // Convert from letterbox coords to original image coords
-        float cx_orig = (cx - letterbox_params_.x_offset) / letterbox_params_.scale;
-        float cy_orig = (cy - letterbox_params_.y_offset) / letterbox_params_.scale;
-        float w_orig = w / letterbox_params_.scale;
-        float h_orig = h / letterbox_params_.scale;
+        const float sx = (config_.use_realized_axis_scales && letterbox_params_.scale_x > 0.0f)
+            ? letterbox_params_.scale_x
+            : letterbox_params_.scale;
+        const float sy = (config_.use_realized_axis_scales && letterbox_params_.scale_y > 0.0f)
+            ? letterbox_params_.scale_y
+            : letterbox_params_.scale;
+        float cx_orig = (cx - letterbox_params_.x_offset) / sx;
+        float cy_orig = (cy - letterbox_params_.y_offset) / sy;
+        float w_orig = w / sx;
+        float h_orig = h / sy;
 
         Detection det;
         det.bbox.x = cx_orig - w_orig / 2.0f;

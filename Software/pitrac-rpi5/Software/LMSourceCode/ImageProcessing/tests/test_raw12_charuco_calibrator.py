@@ -7,6 +7,7 @@ from __future__ import annotations
 import pathlib
 import sys
 import unittest
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -25,11 +26,13 @@ from raw12_charuco_calibrator import (
     MIRA220_WIDTH,
     _dehomogenize_triangulated_points,
     _load_frame_gray_u8,
+    _mono_intrinsics_input_digest,
     calibrate_stereo_and_world,
     calibrate_stereo_extrinsics,
     calibrate_with_pose_disjoint_holdout,
     create_v2_charuco_board,
     export_distortion_result_v1,
+    recalibrate_world_only,
     solve_world_registration,
     unpack_y12p_to_u16,
     write_y12p_with_sidecar,
@@ -417,6 +420,21 @@ class TestRaw12CharucoCalibratorM5a(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "physical witness"):
                         calibrate_stereo_and_world(pairs, world_pair, bad_intr, cam1_intr)
 
+                    world_out = td_p / "world_only.json"
+                    world_proc = subprocess.run(
+                        [sys.executable, "-B", str(script_path), "--world-only", "--existing-stereo", str(out_j),
+                         "--world-cam0", str(w0_p), "--world-cam1", str(w1_p),
+                         "--cam0-intrinsics", str(c0_j), "--cam1-intrinsics", str(c1_j), "--output", str(world_out)],
+                        capture_output=True, text=True, timeout=60, check=False,
+                    )
+                    self.assertEqual(world_proc.returncode, 0, world_proc.stderr or world_proc.stdout)
+                    updated = json.loads(world_out.read_text(encoding="utf-8"))
+                    self.assertTrue(updated["world_only_recalibrated"])
+                    self.assertEqual(validate_v2_stereo_payload(updated)["status"], "validated")
+                    _verify_stereo_mono_bindings(updated, c0, c1)
+                    for key in ("R_10", "t_10", "baseline_m", "stereo_holdout_validation", "stereo_train_fit"):
+                        self.assertEqual(updated[key], cli_solved[key])
+
                     # The actual CLI, not just the solver API, must honor repeated physical IDs.
                     pose_map = td_p / "pose-map.json"
                     pose_map.write_text(json.dumps({p.name: "one-pose" for p in c0_dir.iterdir()}))
@@ -510,6 +528,51 @@ class TestRaw12CharucoCalibratorM5a(unittest.TestCase):
         pts4_behind_cam1 = np.array([[0.0], [0.0], [0.10], [1.0]], dtype=np.float64)
         with self.assertRaisesRegex(ValueError, "non-positive depth"):
             _dehomogenize_triangulated_points(pts4_behind_cam1, R_10, np.array([-0.20, 0.0, -0.50]))
+
+    def test_world_only_yaw_and_single_row_rejection(self) -> None:
+        K = np.array([[2000., 0., 800.], [0., 2000., 700.], [0., 0., 1.]])
+        cams = [
+            dict(status="validated", camera_role=role, camera_matrix=K.tolist(), dist_coeffs=[0.] * 5,
+                 calibration_revision=role + "-rev",
+                 physical_witness=dict(i2c_bus=10 + i, module_id=role, lens_id="6mm", focus_mark="F3"))
+            for i, role in enumerate(("CAM0", "CAM1"))
+        ]
+        existing = dict(status="validated", R_10=np.eye(3).tolist(), t_10=[-0.22, 0., 0.],
+                        pose_disjoint=True, holdout_rms_px=0.19, sampson_rms_px=0.14,
+                        R_world_from_cam0=BOARD_TO_WORLD_ROTATIONS["vertical_facing_lm"].tolist(),
+                        cam0_calibration_revision="CAM0-rev", cam1_calibration_revision="CAM1-rev",
+                        cam0_intrinsics_sha256=_mono_intrinsics_input_digest("CAM0", cams[0]),
+                        cam1_intrinsics_sha256=_mono_intrinsics_input_digest("CAM1", cams[1]))
+        board, _ = create_v2_charuco_board()
+        obj = board.getChessboardCorners()
+        yaw = np.deg2rad(12.)
+        rvec = np.array([0., yaw, 0.])
+        tvec = np.array([0., -0.08, 0.8])
+        uv = [cv2.projectPoints(obj, rvec, t, K, None)[0] for t in (tvec, tvec + existing["t_10"])]
+        pair = (np.zeros((8, 8), np.uint8), np.zeros((8, 8), np.uint8))
+
+        for n in (len(obj), 10):
+            detections = [(np.arange(n), obj[:n], points[:n]) for points in uv]
+            with patch("raw12_charuco_calibrator.detect_charuco_corners_with_ids", side_effect=detections):
+                updated = recalibrate_world_only(existing, pair, cams[0], cams[1])
+            if n == 10:
+                self.assertEqual(updated["status"], "fitted")
+                self.assertTrue(updated["world_provisional"])
+                self.assertIsNone(updated["world_3d_rms_mm"])
+                self.assertEqual(updated["world_registration"]["num_board_rows"], 1)
+                self.assertFalse(updated["world_registration"]["passed"])
+            else:
+                self.assertEqual(updated["status"], "validated")
+                expected = np.asarray(existing["R_world_from_cam0"]) @ cv2.Rodrigues(rvec)[0].T
+                np.testing.assert_allclose(updated["R_world_from_cam0"], expected, atol=1e-5)
+                for key in ("R_10", "t_10", "holdout_rms_px", "cam0_calibration_revision", "cam1_calibration_revision"):
+                    self.assertEqual(updated[key], existing[key])
+
+        for stale in (dict(cams[0], calibration_revision="refocused"), dict(cams[0], dist_coeffs=[0.1] * 5)):
+            with self.assertRaisesRegex(ValueError, "CAM0"):
+                recalibrate_world_only(existing, pair, stale, cams[1])
+        with self.assertRaisesRegex(ValueError, "validated"):
+            recalibrate_world_only(dict(existing, status="fitted"), pair, cams[0], cams[1])
 
     def test_wave3_monocular_provisional_world_pose_and_stereo_metric_gate(self) -> None:
         board, _ = create_v2_charuco_board()

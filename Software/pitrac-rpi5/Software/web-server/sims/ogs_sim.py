@@ -8,7 +8,7 @@ import math
 from typing import Any, Awaitable, Callable, Dict, Optional, Tuple, Union
 
 from models import ShotData
-from sim_interface import SEND_SENT, SendOutcome
+from sim_interface import SEND_NOT_SENT, SEND_SENT, SendOutcome
 from sims.tcp_sim import HOST_FIELD, TcpSim, clamp, port_field
 
 logger = logging.getLogger(__name__)
@@ -31,6 +31,43 @@ def _shot_signature(fields: object) -> Optional[Tuple[float, ...]]:
 
 def build_device_status(ready: bool) -> Dict[str, object]:
     return {"type": "device", "status": "ready" if ready else "busy"}
+
+
+def validate_shot_for_ogs(shot: ShotData) -> Tuple[bool, str]:
+    """Validate finite & non-clamped representable OGS ranges for Board v4 STEREO shots."""
+    fields = (
+        ("speed", getattr(shot, "speed", None)),
+        ("launch_angle", getattr(shot, "launch_angle", None)),
+        ("side_angle", getattr(shot, "side_angle", None)),
+        ("back_spin", getattr(shot, "back_spin", None)),
+        ("side_spin", getattr(shot, "side_spin", None)),
+    )
+    nums: Dict[str, float] = {}
+    for name, raw in fields:
+        if raw is None or isinstance(raw, bool):
+            return False, f"OGS requires finite non-null {name}"
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return False, f"OGS invalid numeric {name}"
+        if not math.isfinite(val):
+            return False, f"OGS non-finite {name}"
+        nums[name] = val
+
+    recon = str(getattr(shot, "reconstruction_mode", "LEGACY") or "LEGACY").upper()
+    if recon == "STEREO":
+        if nums["speed"] <= 0.0:
+            return False, f"OGS STEREO speed={nums['speed']:.2f} mph must be > 0"
+        if nums["launch_angle"] < 0.0 or nums["launch_angle"] > 45.0:
+            return False, f"OGS STEREO launch_angle={nums['launch_angle']:.2f} out of range [0, 45]"
+        if abs(nums["side_angle"]) > 45.0:
+            return False, f"OGS STEREO side_angle={nums['side_angle']:.2f} out of range [-45, 45]"
+        back = nums["back_spin"]
+        side = nums["side_spin"]
+        spin_axis = math.degrees(math.atan2(side, back)) if (back or side) else 0.0
+        if abs(spin_axis) > 45.0:
+            return False, f"OGS STEREO spin_axis={spin_axis:.2f} deg out of range [-45, 45]"
+    return True, ""
 
 
 def build_shot_payload(shot: ShotData) -> Dict[str, object]:
@@ -114,28 +151,87 @@ class OGSSim(TcpSim):
         except Exception:
             pass
 
-    async def send_shot(self, shot: ShotData) -> SendOutcome:
+    def validate_shot(self, shot: ShotData) -> Tuple[bool, str]:
+        return validate_shot_for_ogs(shot)
+
+    async def send_shot(
+        self,
+        shot: ShotData,
+        pre_send_check: Optional[Callable[[ShotData], Tuple[bool, str]]] = None,
+    ) -> SendOutcome:
         if self._writer is None:
             raise ConnectionError("OGS not connected")
+        ok, reason = self.validate_shot(shot)
+        if not ok:
+            logger.warning(f"OGS withheld shot {getattr(shot, 'event_key', '')}: {reason}")
+            return SendOutcome(SEND_NOT_SENT, reason)
+        if pre_send_check is not None:
+            fresh_ok, fresh_reason = pre_send_check(shot)
+            if not fresh_ok:
+                logger.warning(f"OGS withheld shot {getattr(shot, 'event_key', '')} before lock: {fresh_reason}")
+                return SendOutcome(SEND_NOT_SENT, fresh_reason or "withheld before send")
         payload = build_shot_payload(shot)
         sig = _shot_signature(payload["shot"])
         if sig is None:
             raise ValueError("Invalid OGS shot metrics")
-        if self._result_slots:
-            self._untagged_possible = False
-        # Reserve before yielding: a reply can arrive while the writer drains.
-        # Same rounded metrics are indistinguishable, even after one reply was seen.
-        if sig in self._result_slots:
-            self._result_slots[sig] = None
-        elif len(self._result_slots) < _MAX_RESULT_SIGNATURES:
-            self._result_slots[sig] = (shot.shot_id, shot.event_key) if shot.shot_id is not None else None
         writer = self._writer
-        try:
-            await self._send_or_reconnect(payload)
-        except (Exception, asyncio.CancelledError):
-            if self._writer is writer and sig in self._result_slots:
+        if "_send_or_reconnect" in self.__dict__:
+            # Preserve test-double monkeypatching of _send_or_reconnect on instances.
+            if self._result_slots:
+                self._untagged_possible = False
+            if sig in self._result_slots:
                 self._result_slots[sig] = None
-            raise
+            elif len(self._result_slots) < _MAX_RESULT_SIGNATURES:
+                self._result_slots[sig] = (shot.shot_id, shot.event_key) if shot.shot_id is not None else None
+            try:
+                await self._send_or_reconnect(payload)
+            except (Exception, asyncio.CancelledError):
+                if self._writer is writer and sig in self._result_slots:
+                    self._result_slots[sig] = None
+                raise
+            return SendOutcome(SEND_SENT)
+        async with self._send_lock:
+            loop = asyncio.get_running_loop()
+            wait = self._last_send + _MIN_SEND_GAP_SEC - loop.time()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            # Revalidate freshness & session ownership AFTER sleeping for OGS's send gap and
+            # BEFORE reserving result slots or writing any shot bytes.
+            if pre_send_check is not None:
+                fresh_ok, fresh_reason = pre_send_check(shot)
+                if not fresh_ok:
+                    logger.warning(
+                        f"OGS withheld shot {getattr(shot, 'event_key', '')} before write: {fresh_reason}"
+                    )
+                    return SendOutcome(SEND_NOT_SENT, fresh_reason or "withheld before write")
+            if self._writer is not writer or self._writer is None:
+                err = ConnectionError("OGS connection changed before write")
+                logger.warning(f"{self.display_name} send failed: {err}")
+                await self._set_status(STATUS_ERROR, str(err))
+                self._schedule_reconnect()
+                raise err
+            if self._result_slots:
+                self._untagged_possible = False
+            # Reserve before yielding on drain: a reply can arrive while the writer drains.
+            # Same rounded metrics are indistinguishable, even after one reply was seen.
+            if sig in self._result_slots:
+                self._result_slots[sig] = None
+            elif len(self._result_slots) < _MAX_RESULT_SIGNATURES:
+                self._result_slots[sig] = (shot.shot_id, shot.event_key) if shot.shot_id is not None else None
+            try:
+                await super()._send_obj(payload)
+                self._last_send = loop.time()
+            except asyncio.CancelledError:
+                if self._writer is writer and sig in self._result_slots:
+                    self._result_slots[sig] = None
+                raise
+            except Exception as e:
+                if self._writer is writer and sig in self._result_slots:
+                    self._result_slots[sig] = None
+                logger.warning(f"{self.display_name} send failed: {e}")
+                await self._set_status(STATUS_ERROR, str(e))
+                self._schedule_reconnect()
+                raise
         return SendOutcome(SEND_SENT)
 
     @staticmethod

@@ -116,13 +116,29 @@ The C++20 Board v4 pipeline in `Software/LMSourceCode/ImageProcessing/` implemen
 - **`RefineBallCircleSubpixel`** (`v4_ball_refiner.hpp/.cpp`) — Lambertian outside-in bright-limb radial detector with sibling-ball neighbor exclusion, bounded `[0.72·r0, 1.15·r0]` peak band, deterministic 3-point consensus seeding, tight Huber IRLS, honest YOLO-limb fallback `blur_px` measurement when partial shadow/turf arcs defer center refinement to YOLO26, and sub-pixel centered square ball-crop extraction for `SpinPredictor`.
 - **`BoardV4SessionController` & `V4RigLoader`** (`v4_shot_session.*`, `v4_rig_loader.*`) — live auto-rearm state machine (`standby`/`dry`/`live`, sensor-agnostic 3D physical tee-ball ready-zone gate `IsBallInReadyZone3D` + AR mat-trapezoid projection, `2.0 s` post-live-shot photodiode cooldown) and fail-closed loader for validated mono/stereo/world rig JSON from `/api/internal/config`.
 - **`ShotJoiner`** (`shot_joiner.hpp/.cpp`) — associates one MCU shot report with one CAM0/CAM1 frame pair, rejects ambiguous cross-generation late frames after timeout/rearm via verified disarm + camera resynchronization, and refuses publication when ambiguous.
-- **`V2PulseMatcher` & `StereoReconstructor`** (`v2_pulse_matcher.*`, `stereo_reconstructor.*`) — physical pulse-to-blob matching and calibrated stereo 3D reconstruction (`MetricValidity` explicitly marks unsupported metrics `UNAVAILABLE` rather than sending plausible zeros).
-- **`V2SpinEstimator` & `SpinSurface`** (`v2_spin_estimator.*`, `spin_surface.*`, `spin_predictor.*`) — same-camera ball-crop pairing using continuous `cv::Vec3d` view offsets, O(1) `PassesSpinPreGates`, deterministic multi-core SoA `RefineRotation`, and `C4` Pass-2 stereo-corroborated wide spherical fallback (`SearchRotationWide` + 3D world-frame `CAM0↔CAM1` seed transfer).
-- **`V2ShotPipeline` & `pitrac_v4_replay`** (`v2_shot_pipeline.*`, `v4_replay_cli.cpp`) — unified end-to-end join → bit-exact `DetectGray` → match → stereo → spin → `ShotResult` pipeline plus reproducible offline real-model benchmark & parity CLI.
-- **Opt-in Lossless Dataset Archiver** (`v4_dataset_archive.*`) — enabled only when `PITRAC_V4_DATASET_DIR` (plus optional `PITRAC_V4_DATASET_TAG`) is set in `pitrac_lm`; writes immutable content-addressed `<dir>/rigs/rig_<sha256_16>.json`, appends every non-idle join (clean or failed) to `<dir>/attempts.jsonl`, and archives per-shot tight `.raw12` (`Y12P`, `3,360,000 B`), lossless `P5` `_grey8.pgm`, and RFC-8259 `meta.json` (bound to `rig_sha256`, pulse schedule, telemetry, detections, and pipeline result) strictly after simulator publish.
-- **Persist-First Simulator Deduplication** (`Software/web-server/shot_admission.py`, `db/migrations/005_board_v4_event_ledger.sql`) — atomically inserts hits by `UNIQUE(event_key)` before scheduling simulator connectors and records per-connector delivery state in `sim_delivery_ledger` for at-most-once delivery across HTTP retries and restarts.
+- **`V2PulseMatcher` & `StereoReconstructor`** (`v2_pulse_matcher.*`, `stereo_reconstructor.*`) — physical pulse-to-blob matching (positive-right `vx*fy - vy*fx` HLA, noise-floor/margin timing ambiguity rejection, bounce/rolling `trajectory_model` detection withholding unsupported VLA, `FIRST_OBSERVED_PULSE_MIDPOINT` provenance) and calibrated stereo 3D reconstruction (`MetricValidity` explicitly marks unsupported metrics `UNAVAILABLE` rather than sending plausible zeros).
+- **`V2SpinEstimator` & `SpinSurface`** (`v2_spin_estimator.*`, `spin_surface.*`, `spin_predictor.*`) — same-camera ball-crop pairing using continuous `cv::Vec3d` view offsets, O(1) `PassesSpinPreGates`, proper `SO(3)` determinant/orthogonality validation, multi-interval high-spin wrap resolution, 3D stereo agreement check, true 3D `total_spin_rpm` / `omega_world_rad_s` / `MEASURED_HORIZONTAL_VELOCITY` decomposition, deterministic multi-core SoA `RefineRotation`, and `C4` multi-seed wide spherical uniqueness evaluation.
+- **`V2ShotPipeline` & `pitrac_v4_replay`** (`v2_shot_pipeline.*`, `v4_replay_cli.cpp`) — unified end-to-end join → bit-exact `DetectGray` → match → stereo → spin → `ShotResult` pipeline plus strict RFC-8259 reproducible offline replay CLI (`--use-raw12` fail-closed when missing, `--no-c4-fallback`, `--flight-dir FX,FY`).
+- **Opt-in Lossless Dataset Archiver** (`v4_dataset_archive.*`) — enabled only when `PITRAC_V4_DATASET_DIR` (plus optional `PITRAC_V4_DATASET_TAG`) is set in `pitrac_lm`; writes immutable content-addressed `<dir>/rigs/rig_<sha256_16>.json`, preserves archive `input_source`, `pipeline_config_json`, and NCNN `.param`/`.bin` SHA-256 provenance, appends every non-idle join (clean or failed) to `<dir>/attempts.jsonl`, and archives per-shot tight `.raw12` (`Y12P`, `3,360,000 B`), lossless `P5` `_grey8.pgm`, and RFC-8259 `meta.json` strictly after simulator publish.
+- **Persist-First Simulator Deduplication & Boundaries** (`Software/web-server/shot_admission.py`, `sim_manager.py`, `sims/`, `db/migrations/005_board_v4_event_ledger.sql`) — atomically inserts hits by `UNIQUE(event_key)` before scheduling simulator connectors, rejects malformed/non-finite Board v4 payloads (HTTP `400`), withholds stale (`> 15 s`), cross-session, `MONO_ESTIMATE`, non-airborne, and out-of-range `STEREO` shots without silent clamping (`WITHHELD` in `sim_delivery_ledger`).
 
 ---
+
+### Pre-data checks after moving a rigid pod
+
+With focus locked, capture a **new synchronized world pair** and choose **World-Only (Keep Stereo)**. The standalone alternative is `raw12_charuco_calibrator.py --world-only --existing-stereo stereo.json --cam0-intrinsics cam0.json --cam1-intrinsics cam1.json --world-cam0 world0.raw12 --world-cam1 world1.raw12 --board-placement vertical_facing_lm --output updated.json`. Use the actual placement. Collinear corners cannot certify a world frame; a low residual alone cannot verify target direction, vertical, or mat height. Verify those independently, check the resting-ball view if the ready gate is enabled, and reload the LM after an import. Positive HLA means right of target (`forward × up`), including for a left-handed target.
+
+For each non-idle join, `attempts.jsonl` and any corresponding `meta.json` record `flight_dir_horiz_world`, configured `beam_duty_pct`, nullable `live_applied_beam_duty_pct` from that generation's post-arm status, and `enable_c4`. The bundle's `report` retains firmware `hand`, `pattern_mode`, `first_delay_us`, the full 16-bit `adc_sat_samples`, and the pulse train. Missing evidence stays `null`. A fired report requires ordered, non-overlapping pulses with finite unsigned rise times and positive widths. A valid tail beyond 30 ms is retained but never current-verified. These are **capture** fields; replay does not yet restore all of them.
+
+Do not count an unknown applied duty as a verified sweep point. Normal supervised lease release disarms LIVE and clears duty evidence; a separate external LIVE arm does not establish that evidence. Firmware 1.73's live shot arm enables the beam; microphone backup is not proof of a beam-off trial.
+
+### Supervised single-shot mode (software validation only)
+
+`live_once` is distinct from continuous `live`. It requires an active RAW12 archive, working detector, validated stereo/world rig, both camera probes and a matching configured duty. LM startup only requests supervision. The existing calibration-only button still returns to DRY. The separate one-shot calibration can transfer a verified solve directly back to the original camera connection; **it does not authorize a shot**. A new operator confirmation is required, and the configured P6 ready-ball policy still applies. Use **Stop LM** to cancel. No browser badge, calibration success or saved mode is proof of hardware readiness.
+
+The first terminal join, including a failed join, ends the attempt. The LM requests verified LIVE OFF before processing and exits instead of rearming. If OFF is unverified, the diagnostic archive may be retained but no image-ready notifications, hit delivery or shot heartbeat are sent. Idle poll slices are not shots. The selected mode is saved, but the authorization is not: restart requires new supervision. After the pilot restore standby and P6. See [board ownership and timeouts](Software/boardd/README.md#supervised-one-shot) and the [API](Software/web-server/API_DOCUMENTATION.md).
+
+**Matched installation required:** the LM, daemon, web application and [LM service unit](packaging/templates/pitrac-lm.service.template) must be reviewed together. Handled one-shot startup failures, lease loss and degraded completion use exit status `78`, excluded from `Restart=on-failure` by `RestartPreventExitStatus=78`. An older unit does not have this exclusion. Verify the effective unit before bench acceptance. No firmware changes; software tests are not bench qualification.
 
 ## 5. Verification & Test Suites
 
@@ -132,20 +148,20 @@ The C++20 Board v4 pipeline in `Software/LMSourceCode/ImageProcessing/` implemen
 # M0 installer & profile guard tests (24 tests; 1 POSIX AF_UNIX test skipped on Windows)
 python3 -m unittest discover -s Software/pitrac-rpi5/packaging/tests -p "test_m0_installer.py"
 
-# M1/M4 pitrac-boardd leases, journal, OTA, soft-fault reconcile, 1.72 mic telemetry & safety filter tests (35 tests)
+# M1/M4 pitrac-boardd leases, journal, OTA, soft-fault reconcile, mic telemetry & safety filter tests
 python3 -m unittest discover -s Software/pitrac-rpi5/Software/boardd/tests -p "test_pitrac_boardd.py"
 
-# M1/M3/M5a/M6 web server, persist-first admission, strobe ChArUco & calibration importer tests (13 tests)
+# M1/M3/M5a/M6 web server, persist-first admission, strobe ChArUco & calibration importer tests
 python3 -m unittest discover -s Software/pitrac-rpi5/Software/web-server/tests -p "test_board_v4_integration.py"
 
-# /board-v4 Cockpit status freshness & preflight invalidation tests (4 tests)
+# /board-v4 Cockpit status freshness & preflight invalidation tests (6 tests)
 node --test Software/pitrac-rpi5/Software/web-server/tests/board_v4_status.test.cjs
 
-# M5a/M6 offline RAW12 ChArUco mono + stereo + world calibrator tests (7 tests; requires OpenCV + NumPy + repo root)
+# M5a/M6 offline RAW12 ChArUco mono + stereo + world calibrator tests (requires OpenCV, NumPy, jsonschema and repo root)
 python3 -m unittest discover -s Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/tests -p "test_raw12_charuco_calibrator.py"
 ```
 
-### C++20 Offline Replay & `V2ShotPipeline` Suite (23 Suites — Linux ARM64 GCC `-Werror` / MSVC `/W4 /WX`)
+### C++20 Offline Replay & `V2ShotPipeline` Suite (28 Suites — Linux ARM64 GCC `-Werror` / MSVC `/W4 /WX`)
 
 ```bash
 cmake -S Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/tests/v4_replay_tests \
@@ -165,5 +181,6 @@ On **2026-12-12**, Board 5 (`UID 6093584a7790419d`, firmware **`1.73` r3**, Prot
 - **Live `1.71`/`1.72` multi-club hits (`42` lossless `.raw12` bundles across `dataset_yaw12_v1` + `dataset_yaw12_v2`):** Verified `detect path 39.90 mm`, J7 Ready LED + `IsBallInReadyZone3D` AR trapezoid, **`22/22` exact `2.20 s` post-shot re-arms** (zero `11 s` blackouts), **`1.72-B` acoustic backup (`mic_backup=1`) full-stereo solves up to `99.8 mph`**, `shot probe 10` (`9,026 mA`, `-8.0 µs` skew), **`173–175 ms` live 3D spin latency**, **`4.2 / 3.2 px` stereo gate + `0.25` multi-exposure neighbor-overlap guard** (`18 → 22` publishable stereo shots across `42` bundles, `0` false positives), and **`C4` Pass-2 stereo-corroborated spin fallback** (`4/7` on `v1`).
 - Live persist-first `POST /api/internal/shot-result` → SQLite (`shots` + `shot_events` dedup) → WebSocket (`20.7 ms` push), dry ADC0 pre-flight (`200/200`), `BCM24/25` unclaimed, `GPIO27 = 0`, and 180-second quiet-room soak (`0` false triggers, `0` UART1 CRC errors).
 
-**What remains open (see [`CAPABILITY_MATRIX.md`](CAPABILITY_MATRIX.md)):**
-- Wedge + `1.72-C` putter live captures, dark-garage ready-ball UX (`CR-33` / probe loop) + UI club-preset controls, 30-minute closed-enclosure garage soak (`P2`), 50-shot ground-truth benchmark (`P11`), and release `.deb` packaging (`I7`).
+**Gate status & what remains next (see [`CAPABILITY_MATRIX.md`](CAPABILITY_MATRIX.md) & [`INDEPENDENT_REVIEW_v4_phase2_r3.md`](INDEPENDENT_REVIEW_v4_phase2_r3.md)):**
+- **Stage 1 (`LIVE-once` R4):** Independent review **`PASS`** (`0` blockers). **Phase 2 `r3`:** Independent review **`GO — Supervised Prototype Data Collection`** (`0` Bucket A blockers, simulators disabled).
+- **Next steps:** Pi 5 ARM64 native build parity & supervised stereo `.raw12` data collection (simulators off), next-stage Pi-side adoption of Firmware `1.74` r2 additive opcodes (`0x07..0x0A`), Bucket B track-for-later refinements against real captures, wedge + `1.72-C` putter captures, dark-garage ready-ball UX (`CR-33` / probe loop), 30-minute closed-enclosure garage soak (`P2`), live simulator delivery (`P10`), 50-shot ground-truth benchmark (`P11`), and release `.deb` packaging (`I7`).

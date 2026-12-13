@@ -55,6 +55,7 @@ struct JoinedShotBundle {
     std::optional<RawFrame> cam0_frame;
     std::optional<RawFrame> cam1_frame;
     std::optional<BoardShotReport> report;
+    std::optional<int> live_applied_beam_duty_pct;
 };
 
 struct ShotJoinerConfig {
@@ -115,6 +116,7 @@ private:
 
     uint32_t active_generation_ = 0;
     StrobeMode expected_strobe_mode_ = StrobeMode::kDry;
+    std::optional<int> live_applied_beam_duty_pct_;
     uint32_t seq0_base_ = 0;
     uint32_t seq1_base_ = 0;
     int64_t arm_ack_monotonic_ns_ = 0;

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace golf_sim::v4 {
 
@@ -14,6 +15,35 @@ namespace {
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kRadPerSecToRpm = 60.0 / (2.0 * kPi);
+constexpr double kMaxValidSpinRpm = 50000.0;
+
+void DecomposeWorldOmegaToFlight(
+    const Vec3d& omega_world_rad_s,
+    const Vec3d& flight_dir_horiz_world,
+    double& back_spin_rpm_out,
+    double& side_spin_rpm_out,
+    double& rifle_spin_rpm_out,
+    double& total_spin_rpm_out) {
+    static constexpr Vec3d kUp = {0.0, 0.0, 1.0};
+    Vec3d v_horiz = {flight_dir_horiz_world[0], flight_dir_horiz_world[1], 0.0};
+    if (VecNorm(v_horiz) < 1e-6) {
+        v_horiz = {1.0, 0.0, 0.0};
+    }
+    const Vec3d v_hat = VecNormalize(v_horiz);
+    const Vec3d right_of_target = VecNormalize(VecCross(v_hat, kUp));
+
+    back_spin_rpm_out = VecDot(omega_world_rad_s, right_of_target) * kRadPerSecToRpm;
+    side_spin_rpm_out = -VecDot(omega_world_rad_s, kUp) * kRadPerSecToRpm;
+    rifle_spin_rpm_out = VecDot(omega_world_rad_s, v_hat) * kRadPerSecToRpm;
+    total_spin_rpm_out = VecNorm(omega_world_rad_s) * kRadPerSecToRpm;
+}
+
+double So3GeodesicDeg(const Mat3d& a, const Mat3d& b) {
+    const Mat3d rel = MatMul(MatTranspose(a), b);
+    const double tr = rel[0][0] + rel[1][1] + rel[2][2];
+    const double cos_theta = std::clamp(0.5 * (tr - 1.0), -1.0, 1.0);
+    return std::acos(cos_theta) * (180.0 / kPi);
+}
 
 // Build right-handed optical basis centered on unit viewing ray u_mid:
 // +z = u_mid, +x aligned as closely as possible with camera +x (1,0,0), +y = z x x.
@@ -245,6 +275,14 @@ SpinEstimateResult EstimateSameCameraSpin(
         out.reason = "Spin match_score below quality threshold";
         return out;
     }
+    if (!IsValidProperRotationMatrix(input.R_mid)) {
+        out.reason = "Invalid non-SO(3) or non-finite R_mid";
+        return out;
+    }
+    if (!IsValidProperRotationMatrix(input.R_world_from_camera)) {
+        out.reason = "Invalid non-SO(3) or non-finite R_world_from_camera";
+        return out;
+    }
 
     // 3. Full change of basis applied ONCE:
     //    R_world_from_mid = R_world_from_camera * R_camera_from_mid
@@ -258,7 +296,7 @@ SpinEstimateResult EstimateSameCameraSpin(
     const double step_angle_rad = VecNorm(rot_vec_world);
     out.step_angle_deg = step_angle_rad * (180.0 / kPi);
 
-    if (out.step_angle_deg > gates.max_step_angle_deg) {
+    if (!std::isfinite(out.step_angle_deg) || out.step_angle_deg > gates.max_step_angle_deg) {
         out.reason = "Rotation step exceeds wrap-ambiguity threshold";
         return out;
     }
@@ -273,19 +311,303 @@ SpinEstimateResult EstimateSameCameraSpin(
     //    Exact Magnus-force sign convention for BOTH RH and LH golfers:
     //      back_spin > 0 -> Magnus lift UP (+Z)
     //      side_spin > 0 -> clockwise viewed from above (Magnus force toward right_of_target)
-    static constexpr Vec3d kUp = {0.0, 0.0, 1.0};
-    Vec3d v_horiz = {input.flight_dir_horiz_world[0], input.flight_dir_horiz_world[1], 0.0};
-    if (VecNorm(v_horiz) < 1e-6) {
-        v_horiz = {1.0, 0.0, 0.0};
-    }
-    const Vec3d v_hat = VecNormalize(v_horiz);
-    const Vec3d right_of_target = VecNormalize(VecCross(v_hat, kUp));
+    DecomposeWorldOmegaToFlight(
+        out.omega_world_rad_s,
+        input.flight_dir_horiz_world,
+        out.back_spin_rpm,
+        out.side_spin_rpm,
+        out.rifle_spin_rpm,
+        out.total_spin_rpm);
 
-    out.back_spin_rpm = VecDot(out.omega_world_rad_s, right_of_target) * kRadPerSecToRpm;
-    out.side_spin_rpm = -VecDot(out.omega_world_rad_s, kUp) * kRadPerSecToRpm;
-    out.rifle_spin_rpm = VecDot(out.omega_world_rad_s, v_hat) * kRadPerSecToRpm;
-    out.total_spin_rpm = VecNorm(out.omega_world_rad_s) * kRadPerSecToRpm;
+    if (!std::isfinite(out.back_spin_rpm) || !std::isfinite(out.side_spin_rpm) ||
+        !std::isfinite(out.rifle_spin_rpm) || !std::isfinite(out.total_spin_rpm) ||
+        out.total_spin_rpm > kMaxValidSpinRpm) {
+        out.reason = "Non-finite or out-of-range spin RPM";
+        return out;
+    }
     out.valid = true;
+    return out;
+}
+
+bool IsValidProperRotationMatrix(const Mat3d& R, double ortho_tol, double det_tol) {
+    for (int r = 0; r < 3; ++r) {
+        for (int c = 0; c < 3; ++c) {
+            if (!std::isfinite(R[static_cast<size_t>(r)][static_cast<size_t>(c)])) {
+                return false;
+            }
+        }
+    }
+    const Mat3d rtr = MatMul(MatTranspose(R), R);
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            const double target = (i == j) ? 1.0 : 0.0;
+            if (std::abs(rtr[static_cast<size_t>(i)][static_cast<size_t>(j)] - target) > ortho_tol) {
+                return false;
+            }
+        }
+    }
+    const double det =
+        R[0][0] * (R[1][1] * R[2][2] - R[1][2] * R[2][1]) -
+        R[0][1] * (R[1][0] * R[2][2] - R[1][2] * R[2][0]) +
+        R[0][2] * (R[1][0] * R[2][1] - R[1][1] * R[2][0]);
+    return std::isfinite(det) && std::abs(det - 1.0) <= det_tol;
+}
+
+bool IsSingleIntervalSpinAliased(double dt_sec, const SpinGateConfig& gates) {
+    if (!std::isfinite(dt_sec) || dt_sec <= 0.0 ||
+        !std::isfinite(gates.max_plausible_spin_rpm) || gates.max_plausible_spin_rpm <= 0.0) {
+        return true;
+    }
+    const double max_unwrapped_deg = std::max(0.0, 360.0 - std::max(0.0, gates.max_step_angle_deg));
+    return (6.0 * gates.max_plausible_spin_rpm * dt_sec) >= max_unwrapped_deg;
+}
+
+SpinEstimateResult ResolveMultiIntervalSpinWrap(
+    const SameCameraSpinInput& primary_in,
+    const SpinEstimateResult& primary_est,
+    const SameCameraSpinInput& secondary_in,
+    const SpinEstimateResult& /*secondary_est*/,
+    const SpinGateConfig& gates,
+    double max_geodesic_err_deg) {
+
+    SpinEstimateResult out{};
+    out.source_camera = primary_in.role_1;
+    if (!primary_est.valid ||
+        !PassesSpinPreGates(primary_in, gates, &out.reason) ||
+        !PassesSpinPreGates(secondary_in, gates, &out.reason)) {
+        return out;
+    }
+    if (!std::isfinite(primary_in.quality.match_score) || primary_in.quality.match_score < gates.min_match_score ||
+        !std::isfinite(secondary_in.quality.match_score) || secondary_in.quality.match_score < gates.min_match_score) {
+        out.reason = "Multi-interval unwrap candidate below min_match_score";
+        return out;
+    }
+    if (!IsValidProperRotationMatrix(primary_in.R_mid) ||
+        !IsValidProperRotationMatrix(primary_in.R_world_from_camera) ||
+        !IsValidProperRotationMatrix(secondary_in.R_mid) ||
+        !IsValidProperRotationMatrix(secondary_in.R_world_from_camera)) {
+        out.reason = "Invalid SO(3) rotation in multi-interval unwrap";
+        return out;
+    }
+    const double dt1 = primary_in.dt_sec;
+    const double dt2 = secondary_in.dt_sec;
+    if (std::abs(dt1 - dt2) < 0.05 * std::max(dt1, dt2)) {
+        out.reason = "Secondary interval too close to primary dt for multi-interval wrap resolution";
+        return out;
+    }
+
+    const Mat3d R_wm1 = MatMul(
+        primary_in.R_world_from_camera,
+        BuildCameraFromMidSpinBasis(primary_in.ball_pos_cam_1_m, primary_in.ball_pos_cam_2_m));
+    const Mat3d R_w1 = MatMul(MatMul(R_wm1, primary_in.R_mid), MatTranspose(R_wm1));
+    const Vec3d rot1 = RodriguesLog(R_w1);
+    const double theta1 = VecNorm(rot1);
+
+    const Mat3d R_wm2 = MatMul(
+        secondary_in.R_world_from_camera,
+        BuildCameraFromMidSpinBasis(secondary_in.ball_pos_cam_1_m, secondary_in.ball_pos_cam_2_m));
+    const Mat3d R_w2 = MatMul(MatMul(R_wm2, secondary_in.R_mid), MatTranspose(R_wm2));
+    const Vec3d rot2 = RodriguesLog(R_w2);
+    const double theta2 = VecNorm(rot2);
+    auto eval_direction = [&](
+        const Mat3d& R_a, const Vec3d& rot_a, double theta_a, double dt_a,
+        const Mat3d& R_b, const Vec3d& rot_b, double theta_b, double dt_b,
+        Vec3d& best_omega_out, double& best_err_out, double& second_err_out) -> bool {
+        const double max_revs = (gates.max_plausible_spin_rpm / 60.0) * dt_a;
+        if (!std::isfinite(max_revs) || max_revs > 100.0) {
+            return false;
+        }
+        const int max_k = std::max(3, static_cast<int>(std::ceil(max_revs)) + 1);
+        const Vec3d fb_axis = (theta_b >= 1e-6)
+            ? Vec3d{rot_b[0] / theta_b, rot_b[1] / theta_b, rot_b[2] / theta_b}
+            : Vec3d{0.0, 1.0, 0.0};
+        const Vec3d primary_axis = (theta_a >= 1e-4)
+            ? Vec3d{rot_a[0] / theta_a, rot_a[1] / theta_a, rot_a[2] / theta_a}
+            : fb_axis;
+
+        double best_err = std::numeric_limits<double>::infinity();
+        double second_err = std::numeric_limits<double>::infinity();
+        Vec3d best_omega{};
+        bool found = false;
+
+        auto consider_omega = [&](const Vec3d& omega_k) {
+            const double rpm_k = VecNorm(omega_k) * kRadPerSecToRpm;
+            if (!std::isfinite(rpm_k) || rpm_k > gates.max_plausible_spin_rpm) {
+                return;
+            }
+            const double err_a = So3GeodesicDeg(
+                RodriguesExp({omega_k[0] * dt_a, omega_k[1] * dt_a, omega_k[2] * dt_a}), R_a);
+            const double err_b = So3GeodesicDeg(
+                RodriguesExp({omega_k[0] * dt_b, omega_k[1] * dt_b, omega_k[2] * dt_b}), R_b);
+            if (!std::isfinite(err_a) || !std::isfinite(err_b)) return;
+            const double err_deg = std::max(err_a, err_b);
+            if (!found || err_deg < best_err) {
+                if (found) {
+                    second_err = std::min(second_err, best_err);
+                }
+                best_err = err_deg;
+                best_omega = omega_k;
+                found = true;
+            } else {
+                second_err = std::min(second_err, err_deg);
+            }
+        };
+
+        for (int k = -max_k; k <= max_k; ++k) {
+            Vec3d rot_k = rot_a;
+            if (k != 0) {
+                const double mag_k = theta_a + static_cast<double>(k) * (2.0 * kPi);
+                rot_k = {primary_axis[0] * mag_k, primary_axis[1] * mag_k, primary_axis[2] * mag_k};
+            }
+            consider_omega({rot_k[0] / dt_a, rot_k[1] / dt_a, rot_k[2] / dt_a});
+        }
+
+        // If primary rotation is near-identity (< 5 deg) with a noisy axis misaligned from
+        // secondary's axis, also test full-turn branches along secondary's well-conditioned axis.
+        if (theta_a >= 1e-4 && theta_a < 5.0 * (kPi / 180.0) && theta_b >= 1e-4 &&
+            std::abs(VecDot(primary_axis, fb_axis)) < 0.95) {
+            for (int k = -max_k; k <= max_k; ++k) {
+                if (k == 0) continue;
+                const double mag_k = static_cast<double>(k) * (2.0 * kPi);
+                consider_omega({fb_axis[0] * mag_k / dt_a,
+                                fb_axis[1] * mag_k / dt_a,
+                                fb_axis[2] * mag_k / dt_a});
+            }
+        }
+
+        const double min_second_err = std::max(20.0, 2.0 * max_geodesic_err_deg);
+        if (!found || best_err > max_geodesic_err_deg || second_err < min_second_err) {
+            return false;
+        }
+        best_omega_out = best_omega;
+        best_err_out = best_err;
+        second_err_out = second_err;
+        return true;
+    };
+
+    Vec3d omega_12{}, omega_21{};
+    double best_12 = 0.0, sec_12 = 0.0, best_21 = 0.0, sec_21 = 0.0;
+    const bool ok_12 = eval_direction(R_w1, rot1, theta1, dt1, R_w2, rot2, theta2, dt2, omega_12, best_12, sec_12);
+    const bool ok_21 = eval_direction(R_w2, rot2, theta2, dt2, R_w1, rot1, theta1, dt1, omega_21, best_21, sec_21);
+    if (!ok_12 || !ok_21) {
+        out.reason = "Ambiguous or inconsistent multi-interval spin wrap branches";
+        return out;
+    }
+    const double rpm_12 = VecNorm(omega_12) * kRadPerSecToRpm;
+    const double rpm_21 = VecNorm(omega_21) * kRadPerSecToRpm;
+    const double diff_rpm = VecNorm({
+        omega_12[0] - omega_21[0],
+        omega_12[1] - omega_21[1],
+        omega_12[2] - omega_21[2],
+    }) * kRadPerSecToRpm;
+    if (!std::isfinite(diff_rpm) || diff_rpm > std::max(500.0, 0.15 * std::max(rpm_12, rpm_21))) {
+        out.reason = "Asymmetric multi-interval spin wrap branches disagreed";
+        return out;
+    }
+    const Vec3d best_omega = omega_12;
+
+    out.omega_world_rad_s = best_omega;
+    out.step_angle_deg = VecNorm(best_omega) * dt1 * (180.0 / kPi);
+    DecomposeWorldOmegaToFlight(
+        out.omega_world_rad_s,
+        primary_in.flight_dir_horiz_world,
+        out.back_spin_rpm,
+        out.side_spin_rpm,
+        out.rifle_spin_rpm,
+        out.total_spin_rpm);
+    if (!std::isfinite(out.back_spin_rpm) || !std::isfinite(out.side_spin_rpm) ||
+        !std::isfinite(out.rifle_spin_rpm) || !std::isfinite(out.total_spin_rpm) ||
+        out.total_spin_rpm > kMaxValidSpinRpm) {
+        out.reason = "Unwrapped spin RPM out of valid range";
+        return out;
+    }
+    out.valid = true;
+    out.reason = "MULTI_INTERVAL_UNWRAPPED";
+    return out;
+}
+
+double SpinOmegaDifferenceRpm3D(const SpinEstimateResult& a, const SpinEstimateResult& b) {
+    return VecNorm({
+        a.omega_world_rad_s[0] - b.omega_world_rad_s[0],
+        a.omega_world_rad_s[1] - b.omega_world_rad_s[1],
+        a.omega_world_rad_s[2] - b.omega_world_rad_s[2],
+    }) * kRadPerSecToRpm;
+}
+
+double So3SpinPredictionErrorDeg(const SameCameraSpinInput& input, const Vec3d& omega_world_rad_s) {
+    if (!std::isfinite(input.dt_sec) || input.dt_sec <= 1e-6 ||
+        !IsValidProperRotationMatrix(input.R_mid) ||
+        !IsValidProperRotationMatrix(input.R_world_from_camera)) {
+        return std::numeric_limits<double>::infinity();
+    }
+    const Mat3d R_wm = MatMul(
+        input.R_world_from_camera,
+        BuildCameraFromMidSpinBasis(input.ball_pos_cam_1_m, input.ball_pos_cam_2_m));
+    const Mat3d R_w_obs = MatMul(MatMul(R_wm, input.R_mid), MatTranspose(R_wm));
+    const Mat3d R_pred = RodriguesExp({
+        omega_world_rad_s[0] * input.dt_sec,
+        omega_world_rad_s[1] * input.dt_sec,
+        omega_world_rad_s[2] * input.dt_sec,
+    });
+    return So3GeodesicDeg(R_pred, R_w_obs);
+}
+
+WideUniquenessResult EvaluateWidePeakUniqueness(
+    const std::vector<WidePeakCandidate>& refined_peaks,
+    const std::vector<WidePeakCandidate>& coarse_candidates,
+    float min_score,
+    float min_margin,
+    double distinct_peak_deg) {
+
+    WideUniquenessResult out{};
+    if (refined_peaks.empty()) {
+        return out;
+    }
+
+    size_t best_idx = 0;
+    for (size_t i = 1; i < refined_peaks.size(); ++i) {
+        if (refined_peaks[i].score > refined_peaks[best_idx].score) {
+            best_idx = i;
+        }
+    }
+    const WidePeakCandidate& best = refined_peaks[best_idx];
+    out.best_R = best.R;
+    out.best_score = best.score;
+    out.winner_from_extra_seed = best.is_extra_seed;
+
+    float second_best = -std::numeric_limits<float>::infinity();
+    int distinct_count = 0;
+    auto consider = [&](const WidePeakCandidate& c) {
+        if (!std::isfinite(c.score) || c.score <= -1.0f) return;
+        if (So3GeodesicDeg(best.R, c.R) >= distinct_peak_deg) {
+            ++distinct_count;
+            if (c.score > second_best) {
+                second_best = c.score;
+            }
+        }
+    };
+
+    for (size_t i = 0; i < refined_peaks.size(); ++i) {
+        if (i == best_idx) continue;
+        consider(refined_peaks[i]);
+    }
+    for (const auto& cc : coarse_candidates) {
+        consider(cc);
+    }
+
+    out.distinct_competitors_evaluated = distinct_count;
+    if (distinct_count > 0 && std::isfinite(second_best)) {
+        out.second_best_score = second_best;
+        out.peak_margin = best.score - second_best;
+    } else {
+        out.second_best_score = -1.0f;
+        out.peak_margin = 0.0f;
+    }
+    out.unique_lock = (distinct_count > 0) &&
+                      std::isfinite(out.best_score) &&
+                      out.best_score >= min_score &&
+                      std::isfinite(out.peak_margin) &&
+                      out.peak_margin >= min_margin;
     return out;
 }
 

@@ -125,9 +125,11 @@ RESPONSE = 0x80
 BYTE_GAP_S = 0.050
 
 PING, INFO, STATUS, HIST, SHOT_REPORT, SHOT_MIC = 0x01, 0x02, 0x03, 0x04, 0x05, 0x06
+CAPS, SUP_STATUS, SUP_CTL, SHOT_EXT = 0x07, 0x08, 0x09, 0x0A
 UPD_BEGIN, UPD_DATA, UPD_END, UPD_APPLY, UPD_ABORT, UPD_STATUS = 0x10, 0x11, 0x12, 0x13, 0x14, 0x15
 CLI, CLI_OUT, CLI_ABORT, CLI_BEGIN = 0x20, 0x21, 0x22, 0x23
 PROTO_VERSION = 5
+EXT_CONTRACT_VERSION = 1
 UPDATE_PROTOS = (1, 2, 3, 4, 5)  # the update requests are the same in all five
 CLI_PROTO = 4             # the CLI with tickets and sessions: image 1.16 on (protocol 2, image
                           # 1.13, and protocol 3, images 1.14 and 1.15, were rejected unshipped)
@@ -140,15 +142,53 @@ SHOT_PULSE_BYTES = struct.calcsize(SHOT_PULSE)
 SHOT_MAX_PULSES = 16
 SHOT_MIC_FMT = '<BIBBHHHHi'
 SHOT_MIC_BYTES = struct.calcsize(SHOT_MIC_FMT)
+CAPS_FMT = '<BHIIIBHHIII'
+CAPS_BYTES = struct.calcsize(CAPS_FMT)
+SUP_STATUS_FMT = '<BBIIIBBBBBHBBBBBHHHHIIIIII'
+SUP_STATUS_BYTES = struct.calcsize(SUP_STATUS_FMT)
+SUP_CTL_RSP_FMT = '<BBBIIIBBBBBHBBBBBHHHHIIIIII'
+SUP_CTL_RSP_BYTES = struct.calcsize(SUP_CTL_RSP_FMT)
+SUP_BEGIN_FMT = '<BBBBBBIIIII'
+SUP_SIMPLE_FMT = '<BBII'
+SUP_CONFIRM_FMT = '<BBBBIIIHBB'
+SHOT_EXT_FMT = '<BBIIIIIBBBBHBBBBHHHHHIIIIIHHBBBBBB'
+SHOT_EXT_BYTES = struct.calcsize(SHOT_EXT_FMT)
+SUP_OP_BEGIN, SUP_OP_CAL_DONE, SUP_OP_CONFIRM, SUP_OP_HEARTBEAT, SUP_OP_CANCEL = 1, 2, 3, 4, 5
 SHOT_F_TEST, SHOT_F_SPEED_VALID, SHOT_F_FALLBACK, SHOT_F_LIVE, SHOT_F_LATE, SHOT_F_UNCERTAIN = (
     0x01, 0x02, 0x04, 0x08, 0x10, 0x20)
 SHOT_F_MIC_BACKUP, SHOT_F_PROBE = 0x40, 0x80
 SHOT_PEAK_UNWATCHED = 0xFFFF
-MIC_F_VALID, MIC_F_ONSET_VALID, MIC_F_CONV_ERR, MIC_F_BACKUP = 0x01, 0x02, 0x04, 0x08
+MIC_F_VALID, MIC_F_ONSET_VALID, MIC_F_CONV_ERR, MIC_F_BACKUP, MIC_F_ONLY = (
+    0x01, 0x02, 0x04, 0x08, 0x10)
 SHOT_ENDS = ['NONE', 'FIRED', 'HANDSHAKE', 'CAM_TIMEOUT', 'REFUSED',
              'ABORTED', 'ENGINE', 'NOT_IMPLEMENTED']
 SHOT_MODES = ['lut', 'short', 'mixed', 'upstream', 'custom']
-SHOT_MIC_PATS = ['driver', 'iron', 'wedge', 'short', 'mixed', 'putter']
+SHOT_MIC_PATS = ['driver', 'iron', 'wedge', 'short', 'mixed', 'putter', 'custom']
+SUP_STATES = ['IDLE', 'CALIBRATING', 'WAIT_CONFIRM', 'AUTHORIZED', 'TERMINAL']
+SUP_KINDS = ['NONE', 'DRY_ONCE', 'LIVE_ONCE']
+SUP_OUTCOMES = ['ACCEPTED', 'COMPLETED_IDEMPOTENT', 'REFUSED']
+SUP_TERMS = ['NONE', 'SHOT_COMPLETED', 'SHOT_REFUSED', 'SHOT_CAM_TIMEOUT',
+             'SHOT_ABORTED_OR_ENGINE', 'CANCELLED_BY_OWNER', 'OWNER_SILENT',
+             'TRANSPORT_DISCONNECTED', 'PHASE_EXPIRED', 'SESSION_TTL_EXPIRED',
+             'FAULT_LATCHED', 'CAL_FAILED', 'ARM_DISARMED_AUTO', 'MANUAL_LIVE_LOST']
+SAT_HISTORIES = {0: 'unknown', 1: 'known_clean', 2: 'observed_clipped', 0xFF: 'not_applicable'}
+TRIG_SOURCES = ['none', 'optical', 'mic_backup', 'mic_only', 'probe', 'test']
+SUP_ERRORS = {
+    0x00: 'OK',
+    0x81: 'SUP_E_UNSUPPORTED_VERSION',
+    0x82: 'SUP_E_UNSUPPORTED_MODE',
+    0x83: 'SUP_E_STATE',
+    0x84: 'SUP_E_BOOT_MISMATCH',
+    0x85: 'SUP_E_CUSTOM_INVALID',
+    0x86: 'SUP_E_CAL_NOT_PROVEN',
+    0x87: 'SUP_E_EXPIRED',
+    0x88: 'SUP_E_DUPLICATE_AUTH',
+    0x89: 'SUP_E_DUTY_MISMATCH',
+    0x8A: 'SUP_E_PARAM_RANGE',
+    0x8B: 'SUP_E_PRECONDITION',
+    0x8C: 'SUP_E_ARM_REFUSED',
+    0x8D: 'SUP_E_SESSION_MISMATCH',
+}
 DATA_MAX = 251            # LINK_DATA_MAX
 CHUNK = 240               # what this tool sends per UPD_DATA
 
@@ -732,6 +772,8 @@ class Link:
         off = SHOT_HDR_BYTES
         for _ in range(n_pulses):
             tr, w, ma = struct.unpack_from(SHOT_PULSE, r, off)
+            if not 5 <= w <= 100 or (pulses and tr <= pulses[-1]['t_rise_us']):
+                raise LinkError('shot-report invalid pulse timing at index %d' % len(pulses))
             pulses.append({'t_rise_us': tr, 'width_us': w, 'peak_ma': ma})
             off += SHOT_PULSE_BYTES
         return {
@@ -776,10 +818,186 @@ class Link:
             'onset_valid': bool(mflags & MIC_F_ONSET_VALID),
             'conv_err': bool(mflags & MIC_F_CONV_ERR),
             'mic_backup': bool(mflags & MIC_F_BACKUP),
+            'mic_only': bool(mflags & MIC_F_ONLY),
             'backup_pat': SHOT_MIC_PATS[pat] if pat < len(SHOT_MIC_PATS) else '?',
             'baseline': base, 'peak_dev': peak_dev,
             'rms_x16': rms_x16, 'rms': rms_x16 / 16.0,
             'onset_thresh': thr, 'mic_onset_lead_us': lead_us,
+        }
+
+    @staticmethod
+    def _decode_sup_body(vals):
+        (ext_ver, boot_id, sup_id, gen, sstate, skind, rmode, term, af, hw,
+         pstate, fcode, shstate, dreas, slexit, gcmd, ghw, bcfg, bapp,
+         uptime, lrem, prem, trem, bseq, nonce) = vals
+        if ext_ver != EXT_CONTRACT_VERSION:
+            raise LinkError('unsupported supervised status version %d' % ext_ver)
+        return {
+            'ext_version': ext_ver,
+            'boot_session_id': boot_id,
+            'sup_session_id': sup_id,
+            'attempt_gen': gen,
+            'sup_state': sstate,
+            'sup_state_name': SUP_STATES[sstate] if sstate < len(SUP_STATES) else '?',
+            'sup_kind': skind,
+            'sup_kind_name': SUP_KINDS[skind] if skind < len(SUP_KINDS) else '?',
+            'req_trigger_mode': None if rmode == 0xFF else rmode,
+            'terminal_reason': term,
+            'terminal_reason_name': SUP_TERMS[term] if term < len(SUP_TERMS) else '?',
+            'auth_flags': af,
+            'safe_off_proven': bool(af & 0x80),
+            'hw_state_flags': hw,
+            'power_state': pstate,
+            'fault_code': fcode,
+            'shot_state': shstate,
+            'shot_disarm_reason': dreas,
+            'strobe_live_exit': slexit,
+            'strobe_gate_cmd': gcmd,
+            'strobe_gate_hw': ghw,
+            'beam_cfg_duty_pm': None if bcfg == 0xFFFF else bcfg,
+            'beam_applied_duty_pm': None if bapp == 0xFFFF else bapp,
+            'uptime_ms': uptime,
+            'lease_rem_ms': None if lrem == 0xFFFFFFFF else lrem,
+            'phase_rem_ms': None if prem == 0xFFFFFFFF else prem,
+            'ttl_rem_ms': None if trem == 0xFFFFFFFF else trem,
+            'bound_shot_seq': bseq,
+            'auth_nonce': nonce,
+        }
+
+    def caps(self, stop=None):
+        """Fetch board 1.74+ capability contract (LINK_CAPS 0x07). Fails closed on pre-1.74 FW."""
+        r = self.request(CAPS, stop=stop)
+        if len(r) == 1 and r[0] == E_LINK_UNKNOWN:
+            raise LinkError('this board\'s firmware has no capability discovery (requires image 1.74+)')
+        if len(r) != CAPS_BYTES:
+            raise LinkError('caps length %d != %d' % (len(r), CAPS_BYTES))
+        (st, ext_ver, cflags, boot_id, fw_ver, max_p,
+         lmin, lmax, cmax, cfmax, tmax) = struct.unpack_from(CAPS_FMT, r)
+        if st != 0:
+            raise LinkError('caps status %s' % err_name(st))
+        if ext_ver != EXT_CONTRACT_VERSION:
+            raise LinkError('unsupported capability version %d' % ext_ver)
+        return {
+            'status': st, 'ext_version': ext_ver, 'cap_flags': cflags,
+            'boot_session_id': boot_id, 'fw_version': fw_ver,
+            'max_pulses': max_p, 'lease_min_ms': lmin, 'lease_max_ms': lmax,
+            'cal_max_ms': cmax, 'confirm_max_ms': cfmax, 'ttl_max_ms': tmax,
+        }
+
+    def sup_status(self, stop=None):
+        """Fetch fresh read-only supervised session & HW safe-off status (LINK_SUP_STATUS 0x08)."""
+        r = self.request(SUP_STATUS, stop=stop)
+        if len(r) == 1 and r[0] == E_LINK_UNKNOWN:
+            raise LinkError('this board\'s firmware has no supervised status (requires image 1.74+)')
+        if len(r) != SUP_STATUS_BYTES:
+            raise LinkError('sup-status length %d != %d' % (len(r), SUP_STATUS_BYTES))
+        vals = struct.unpack_from(SUP_STATUS_FMT, r)
+        if vals[0] != 0:
+            raise LinkError('sup-status status %s' % err_name(vals[0]))
+        out = self._decode_sup_body(vals[1:])
+        out['status'] = vals[0]
+        return out
+
+    def _sup_ctl(self, payload, stop=None):
+        r = self.request(SUP_CTL, payload, stop=stop)
+        if len(r) == 1 and r[0] == E_LINK_UNKNOWN:
+            raise LinkError('this board\'s firmware has no supervised control (requires image 1.74+)')
+        if len(r) == 1:
+            raise LinkError('sup-ctl status %s' % err_name(r[0]))
+        if len(r) != SUP_CTL_RSP_BYTES:
+            raise LinkError('sup-ctl length %d != %d' % (len(r), SUP_CTL_RSP_BYTES))
+        vals = struct.unpack_from(SUP_CTL_RSP_FMT, r)
+        out = self._decode_sup_body(vals[2:])
+        out['status'] = vals[0]
+        out['status_name'] = SUP_ERRORS.get(vals[0], err_name(vals[0]))
+        out['action_outcome'] = vals[1]
+        out['action_outcome_name'] = SUP_OUTCOMES[vals[1]] if vals[1] < len(SUP_OUTCOMES) else '?'
+        return out
+
+    def sup_begin(self, sup_kind, req_trigger_mode, boot_session_id,
+                  owner_lease_ms=5000, cal_timeout_ms=None,
+                  confirm_timeout_ms=15000, session_ttl_ms=45000,
+                  req_mic_pat=0xFF, req_flags=0, ext_version=EXT_CONTRACT_VERSION, stop=None):
+        if cal_timeout_ms is None:
+            cal_timeout_ms = 0 if sup_kind == 1 else 20000
+        p = struct.pack(SUP_BEGIN_FMT, SUP_OP_BEGIN, ext_version, sup_kind,
+                        req_trigger_mode, req_mic_pat, req_flags, boot_session_id,
+                        owner_lease_ms, cal_timeout_ms, confirm_timeout_ms, session_ttl_ms)
+        return self._sup_ctl(p, stop=stop)
+
+    def sup_cal_done(self, boot_session_id, sup_session_id,
+                     ext_version=EXT_CONTRACT_VERSION, stop=None):
+        p = struct.pack(SUP_SIMPLE_FMT, SUP_OP_CAL_DONE, ext_version, boot_session_id, sup_session_id)
+        return self._sup_ctl(p, stop=stop)
+
+    def sup_confirm(self, req_trigger_mode, req_live, boot_session_id, sup_session_id,
+                    auth_nonce, expected_beam_duty_pm, req_pattern_mode=0xFF,
+                    req_mic_pat=0xFF, ext_version=EXT_CONTRACT_VERSION, stop=None):
+        if not isinstance(req_live, int) or req_live not in (0, 1):
+            raise LinkError('req_live must explicitly be 0 (DRY) or 1 (LIVE)')
+        p = struct.pack(SUP_CONFIRM_FMT, SUP_OP_CONFIRM, ext_version, req_trigger_mode,
+                        req_live, boot_session_id, sup_session_id,
+                        auth_nonce, expected_beam_duty_pm, req_pattern_mode, req_mic_pat)
+        return self._sup_ctl(p, stop=stop)
+
+    def sup_heartbeat(self, boot_session_id, sup_session_id,
+                      ext_version=EXT_CONTRACT_VERSION, stop=None):
+        p = struct.pack(SUP_SIMPLE_FMT, SUP_OP_HEARTBEAT, ext_version, boot_session_id, sup_session_id)
+        return self._sup_ctl(p, stop=stop)
+
+    def sup_cancel(self, boot_session_id=0, sup_session_id=0,
+                   ext_version=EXT_CONTRACT_VERSION, stop=None):
+        p = struct.pack(SUP_SIMPLE_FMT, SUP_OP_CANCEL, ext_version, boot_session_id, sup_session_id)
+        return self._sup_ctl(p, stop=stop)
+
+    def shot_ext(self, stop=None):
+        """Fetch extended per-attempt provenance & observables (LINK_SHOT_EXT 0x0A, image 1.74+)."""
+        r = self.request(SHOT_EXT, stop=stop)
+        if len(r) == 1 and r[0] == E_LINK_UNKNOWN:
+            raise LinkError('this board\'s firmware has no shot-ext command (requires image 1.74+)')
+        if len(r) != SHOT_EXT_BYTES:
+            raise LinkError('shot-ext length %d != %d' % (len(r), SHOT_EXT_BYTES))
+        (st, ext_ver, boot_id, sup_id, gen, sseq, t_ms,
+         tm_req, tsrc, mdec, shist, sat_t, preq, pexec, fbr, dref,
+         evf, bcfg, bapp, btapp, mrise, mon_ms,
+         wu_ms, tlat_us, ana_us, rec_ms,
+         wmask, umask, nprog, nw, nu, hand, sqc, _res) = struct.unpack_from(SHOT_EXT_FMT, r)
+        if st != 0:
+            raise LinkError('shot-ext status %s' % err_name(st))
+        if ext_ver != EXT_CONTRACT_VERSION:
+            raise LinkError('unsupported shot-ext version %d' % ext_ver)
+        return {
+            'status': st, 'ext_version': ext_ver,
+            'boot_session_id': boot_id, 'sup_session_id': sup_id,
+            'attempt_gen': gen, 'shot_seq': sseq, 't_ms': t_ms,
+            'trigger_mode_requested': None if tm_req == 0xFF else tm_req,
+            'trigger_source_actual': tsrc,
+            'trigger_source_name': TRIG_SOURCES[tsrc] if tsrc < len(TRIG_SOURCES) else '?',
+            'mic_decision_reason': mdec,
+            'sat_history': shist,
+            'sat_history_name': SAT_HISTORIES.get(shist, '?'),
+            'sat_samples_truthful': None if sat_t == 0xFFFF else sat_t,
+            'profile_requested': None if preq == 0xFF else preq,
+            'profile_executed': pexec,
+            'fallback_reason': fbr,
+            'first_delay_time_ref': dref,
+            'evidence_flags': evf,
+            'arm_beam_cfg_duty_pm': None if bcfg == 0xFFFF else bcfg,
+            'arm_beam_applied_duty_pm': None if bapp == 0xFFFF else bapp,
+            'trig_beam_applied_duty_pm': None if btapp == 0xFFFF else btapp,
+            'mic_rise_us': None if mrise == 0xFFFF else mrise,
+            'mic_onset_t_ms': None if mon_ms == 0xFFFFFFFF else mon_ms,
+            'warmup_ms': None if wu_ms == 0xFFFFFFFF else wu_ms,
+            'trigger_latency_us': None if tlat_us == 0xFFFFFFFF else tlat_us,
+            'analysis_us': None if ana_us == 0xFFFFFFFF else ana_us,
+            'recovery_ms': None if rec_ms == 0xFFFFFFFF else rec_ms,
+            'watched_pulse_mask': wmask,
+            'unwatched_pulse_mask': umask,
+            'n_pulses_programmed': nprog,
+            'n_pulses_watched': nw,
+            'n_pulses_unwatched': nu,
+            'hand': None if hand == 0xFF else ('LH' if hand == 1 else 'RH'),
+            'speed_quality_code': sqc,
         }
 
     def upd_status(self, stop=None):
@@ -1767,11 +1985,46 @@ def show_shot_mic(link, args, stop=None):
     if m['seq'] == 0:
         _out('shot mic : none recorded yet')
         return
-    _out('shot mic : #%d (valid=%s, backup=%s%s, base=%d, peak_dev=%d, rms=%.1f, thr=%d, lead=%s)'
-         % (m['seq'], m['valid'], m['mic_backup'],
-            ', pat=%s' % m['backup_pat'] if m['mic_backup'] else '',
+    _out('shot mic : #%d (valid=%s, backup=%s, only=%s%s, base=%d, peak_dev=%d, rms=%.1f, thr=%d, lead=%s)'
+         % (m['seq'], m['valid'], m['mic_backup'], m['mic_only'],
+            ', pat=%s' % m['backup_pat'] if (m['mic_backup'] or m['mic_only']) else '',
             m['baseline'], m['peak_dev'], m['rms'], m['onset_thresh'],
             '%d us' % m['mic_onset_lead_us'] if m['onset_valid'] else 'none'))
+
+
+def show_caps(link, args, stop=None):
+    c = link.caps(stop=stop)
+    decide(0)
+    if getattr(args, 'json', False):
+        _out(json.dumps(c, sort_keys=True))
+        return
+    _out('caps     : ext_v%d flags=0x%08x boot=%08x fw=%s lease=%d..%d ms ttl<=%d ms'
+         % (c['ext_version'], c['cap_flags'], c['boot_session_id'], vstr(c['fw_version']),
+            c['lease_min_ms'], c['lease_max_ms'], c['ttl_max_ms']))
+
+
+def show_sup_status(link, args, stop=None):
+    s = link.sup_status(stop=stop)
+    decide(0)
+    if getattr(args, 'json', False):
+        _out(json.dumps(s, sort_keys=True))
+        return
+    _out('sup      : %s kind=%s id=%d gen=%d term=%s safe_off=%s beam_app=%s/%s pm'
+         % (s['sup_state_name'], s['sup_kind_name'], s['sup_session_id'],
+            s['attempt_gen'], s['terminal_reason_name'], s['safe_off_proven'],
+            s['beam_applied_duty_pm'], s['beam_cfg_duty_pm']))
+
+
+def show_shot_ext(link, args, stop=None):
+    e = link.shot_ext(stop=stop)
+    decide(0)
+    if getattr(args, 'json', False):
+        _out(json.dumps(e, sort_keys=True))
+        return
+    _out('shot ext : #%d src=%s sat=%s(%s) req=%s exec=%d fb=%d watched=%d unwatched=%d'
+         % (e['shot_seq'], e['trigger_source_name'], e['sat_history_name'],
+            e['sat_samples_truthful'], e['profile_requested'], e['profile_executed'],
+            e['fallback_reason'], e['n_pulses_watched'], e['n_pulses_unwatched']))
 
 
 def do_abort(link, args, stop=None):
@@ -2059,6 +2312,12 @@ def main(argv=None):
     sl.add_argument('--json', action='store_true', help='emit machine-readable JSON')
     sm = sub.add_parser('shot-mic', help='fetch the latest shot mic telemetry (image 1.72+)')
     sm.add_argument('--json', action='store_true', help='emit machine-readable JSON')
+    sc = sub.add_parser('caps', help='fetch board 1.74+ capability contract (0x07)')
+    sc.add_argument('--json', action='store_true', help='emit machine-readable JSON')
+    ss = sub.add_parser('sup-status', help='fetch fresh supervised & safe-off status (0x08)')
+    ss.add_argument('--json', action='store_true', help='emit machine-readable JSON')
+    se = sub.add_parser('shot-ext', help='fetch extended shot provenance & observables (0x0A)')
+    se.add_argument('--json', action='store_true', help='emit machine-readable JSON')
     up = sub.add_parser('update', help='send, check and install a firmware image')
     up.add_argument('image', help='build/pitrac.bin (or build/pitrac.uf2)')
     up.add_argument('--yes', action='store_true', help='apply without asking')
@@ -2124,6 +2383,7 @@ def _run(args):
     link = Link(port)
     handlers = {'ping': show_ping, 'info': show_info, 'status': show_status, 'hist': show_hist,
                 'shot-last': show_shot_last, 'shot-mic': show_shot_mic,
+                'caps': show_caps, 'sup-status': show_sup_status, 'shot-ext': show_shot_ext,
                 'upd-status': show_upd_status, 'abort': do_abort}
     try:
         if args.cmd == 'update':

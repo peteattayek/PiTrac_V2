@@ -23,8 +23,6 @@
 #include "v4_dataset_archive.hpp"
 #include "v4l2_mira220_backend.hpp"
 
-#include <boost/property_tree/json_parser.hpp>
-#include <boost/property_tree/ptree.hpp>
 #include <opencv2/opencv.hpp>
 
 #include <algorithm>
@@ -42,7 +40,6 @@
 #include <vector>
 
 namespace fs = std::filesystem;
-namespace pt = boost::property_tree;
 using namespace golf_sim;
 using namespace golf_sim::v4;
 
@@ -63,110 +60,6 @@ std::string FileSha256OrMissing(const fs::path& p) {
     const std::string data = ReadFileBytes(p, ok);
     if (!ok) return "MISSING";
     return ComputeSha256Hex(data.data(), data.size());
-}
-
-bool ParseMat3(const pt::ptree& node, Mat3d& out) {
-    int r = 0;
-    for (const auto& row_kv : node) {
-        if (r >= 3) return false;
-        int c = 0;
-        for (const auto& col_kv : row_kv.second) {
-            if (c >= 3) return false;
-            out[static_cast<size_t>(r)][static_cast<size_t>(c)] = col_kv.second.get_value<double>();
-            ++c;
-        }
-        if (c != 3) return false;
-        ++r;
-    }
-    return r == 3;
-}
-
-bool ParseVec3(const pt::ptree& node, Vec3d& out) {
-    int i = 0;
-    for (const auto& kv : node) {
-        if (i >= 3) return false;
-        out[static_cast<size_t>(i)] = kv.second.get_value<double>();
-        ++i;
-    }
-    return i == 3;
-}
-
-bool ParseIntrinsics(const pt::ptree& node, CameraIntrinsics& cam) {
-    cam.validated = node.get<bool>("validated", false);
-    auto sz = node.get_child_optional("image_size");
-    if (sz) {
-        std::vector<int> dims;
-        for (const auto& kv : *sz) dims.push_back(kv.second.get_value<int>());
-        if (dims.size() == 2) {
-            cam.width = dims[0];
-            cam.height = dims[1];
-        }
-    }
-    Mat3d K{};
-    auto k_node = node.get_child_optional("camera_matrix");
-    if (!k_node || !ParseMat3(*k_node, K)) return false;
-    cam.fx = K[0][0];
-    cam.fy = K[1][1];
-    cam.cx = K[0][2];
-    cam.cy = K[1][2];
-
-    auto d_node = node.get_child_optional("dist_coeffs");
-    if (d_node) {
-        size_t i = 0;
-        for (const auto& kv : *d_node) {
-            if (i < cam.dist.size()) cam.dist[i] = kv.second.get_value<double>();
-            ++i;
-        }
-    }
-    return cam.fx > 0.0 && cam.fy > 0.0;
-}
-
-bool LoadRigSnapshotFile(
-    const fs::path& rig_path,
-    const std::string& expected_sha256,
-    StereoRigCalibration& rig_out,
-    std::string& actual_sha256_out,
-    std::string& err_out) {
-    bool ok = false;
-    const std::string raw = ReadFileBytes(rig_path, ok);
-    if (!ok) {
-        err_out = "Failed reading rig snapshot: " + rig_path.string();
-        return false;
-    }
-    actual_sha256_out = ComputeSha256Hex(raw.data(), raw.size());
-    if (!expected_sha256.empty() && actual_sha256_out != expected_sha256) {
-        err_out = "Rig SHA-256 mismatch for " + rig_path.string() +
-                  " (expected " + expected_sha256 + ", got " + actual_sha256_out + ")";
-        return false;
-    }
-    try {
-        std::istringstream iss(raw);
-        pt::ptree root;
-        pt::read_json(iss, root);
-
-        rig_out.world_registered = root.get<bool>("world_registered", false);
-        auto c0_intr = root.get_child_optional("cam0.intrinsics");
-        auto c1_intr = root.get_child_optional("cam1.intrinsics");
-        if (!c0_intr || !c1_intr ||
-            !ParseIntrinsics(*c0_intr, rig_out.cam0) ||
-            !ParseIntrinsics(*c1_intr, rig_out.cam1)) {
-            err_out = "Failed parsing cam0/cam1 intrinsics from rig snapshot";
-            return false;
-        }
-        auto st = root.get_child_optional("stereo");
-        if (!st ||
-            !ParseMat3(st->get_child("R_10"), rig_out.R_10) ||
-            !ParseVec3(st->get_child("t_10"), rig_out.t_10) ||
-            !ParseMat3(st->get_child("R_world_from_cam0"), rig_out.R_world_from_cam0) ||
-            !ParseVec3(st->get_child("t_world_cam0"), rig_out.t_world_cam0)) {
-            err_out = "Failed parsing stereo/world transforms from rig snapshot";
-            return false;
-        }
-        return true;
-    } catch (const std::exception& e) {
-        err_out = std::string("Failed parsing rig JSON: ") + e.what();
-        return false;
-    }
 }
 
 bool LoadGreyImageToRawFrame(const fs::path& img_path, CameraRole role, RawFrame& out, std::string& err_out) {
@@ -330,29 +223,29 @@ Stats Summarize(std::vector<double> vals) {
     return {med, vals.front(), vals.back()};
 }
 
-struct LiveExpectedResult {
-    bool present = false;
-    bool admissible = false;
-    bool publish_eligible = false;
-    size_t matched_stereo_points = 0;
-    std::optional<double> speed_mps;
-    std::optional<double> vla_deg;
-    std::optional<double> hla_deg;
-    std::optional<int> back_spin_rpm;
-    std::optional<int> side_spin_rpm;
-    std::string reason;
-};
-
-std::optional<double> OptDouble(const pt::ptree& node, const std::string& key) {
-    auto v = node.get_optional<std::string>(key);
-    if (!v || v->empty() || *v == "null") return std::nullopt;
-    try { return std::stod(*v); } catch (...) { return std::nullopt; }
+bool ParseFlightDirArg(const std::string& spec, Vec3d& out) {
+    const size_t comma = spec.find(',');
+    if (comma == std::string::npos) return false;
+    try {
+        const double fx = std::stod(spec.substr(0, comma));
+        const double fy = std::stod(spec.substr(comma + 1));
+        const double norm = std::hypot(fx, fy);
+        if (!std::isfinite(fx) || !std::isfinite(fy) || !std::isfinite(norm) || norm < 1e-6) return false;
+        out = {fx / norm, fy / norm, 0.0};
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
-std::optional<int> OptInt(const pt::ptree& node, const std::string& key) {
-    auto v = node.get_optional<std::string>(key);
-    if (!v || v->empty() || *v == "null") return std::nullopt;
-    try { return std::stoi(*v); } catch (...) { return std::nullopt; }
+const char* TrajectoryModelName(TrajectoryModel m) {
+    switch (m) {
+        case TrajectoryModel::kAirborneBallistic:     return "AIRBORNE_BALLISTIC";
+        case TrajectoryModel::kMatRolling:            return "MAT_ROLLING";
+        case TrajectoryModel::kBounceOrImpulse:       return "BOUNCE_OR_IMPULSE";
+        case TrajectoryModel::kAmbiguousRollVsFlight: return "AMBIGUOUS_ROLL_VS_FLIGHT";
+    }
+    return "AIRBORNE_BALLISTIC";
 }
 
 void PrintUsage(const char* argv0) {
@@ -360,13 +253,15 @@ void PrintUsage(const char* argv0) {
               << "  " << argv0 << " <shot_dir> [--runs 5] [--warmup 2] [--use-raw12]\n"
               << "  " << argv0 << " --cam0 <img0> --cam1 <img1> --rig <rig.json> [--pulses \"t0:w0,t1:w1,...\"] [--runs 5] [--warmup 2]\n"
               << "Options:\n"
-              << "  --yolo-dir DIR    (default /etc/pitrac/models/yolo26-ball-detector)\n"
-              << "  --spin-dir DIR    (default /etc/pitrac/models/spin-predictor)\n"
-              << "  --rig PATH        (override rig.json path)\n"
-              << "  --use-raw12       (unpack cam0/1.raw12 instead of reading cam0/1_grey8.pgm)\n"
-              << "  --c4-fallback     (opt-in C4 Pass-2 stereo-corroborated wide spin fallback)\n"
-              << "  --runs N          (timed iterations after warmup, default 5)\n"
-              << "  --warmup W        (untimed warmup iterations, default 2)\n";
+              << "  --yolo-dir DIR     (default /etc/pitrac/models/yolo26-ball-detector)\n"
+              << "  --spin-dir DIR     (default /etc/pitrac/models/spin-predictor)\n"
+              << "  --rig PATH         (override rig.json path)\n"
+              << "  --use-raw12        (require & unpack cam0/1.raw12; fails closed if missing)\n"
+              << "  --c4-fallback      (force C4 Pass-2 stereo-corroborated wide spin fallback on)\n"
+              << "  --no-c4-fallback   (force C4 Pass-2 wide spin fallback off)\n"
+              << "  --flight-dir FX,FY (override horizontal world target unit vector)\n"
+              << "  --runs N           (timed iterations after warmup, default 5)\n"
+              << "  --warmup W         (untimed warmup iterations, default 2)\n";
 }
 
 }  // namespace
@@ -377,7 +272,8 @@ int main(int argc, char** argv) {
     std::string yolo_dir = "/etc/pitrac/models/yolo26-ball-detector";
     std::string spin_dir = "/etc/pitrac/models/spin-predictor";
     bool use_raw12 = false;
-    bool enable_c4_fallback = false;
+    std::optional<bool> enable_c4_override;
+    std::optional<Vec3d> flight_dir_override;
     int runs = 5;
     int warmup = 2;
 
@@ -406,7 +302,17 @@ int main(int argc, char** argv) {
         } else if (a == "--use-raw12") {
             use_raw12 = true;
         } else if (a == "--c4-fallback") {
-            enable_c4_fallback = true;
+            enable_c4_override = true;
+        } else if (a == "--no-c4-fallback") {
+            enable_c4_override = false;
+        } else if (a == "--flight-dir") {
+            std::string s;
+            Vec3d fd{};
+            if (!need_val(s) || !ParseFlightDirArg(s, fd)) {
+                std::cerr << "Invalid --flight-dir (expected FX,FY)\n";
+                return 2;
+            }
+            flight_dir_override = fd;
         } else if (a == "--runs") {
             std::string s;
             if (!need_val(s)) { PrintUsage(argv[0]); return 2; }
@@ -444,9 +350,11 @@ int main(int argc, char** argv) {
 
     StereoRigCalibration rig{};
     std::string expected_rig_sha, actual_rig_sha, tag;
+    std::string archived_yolo_sha, archived_spin_sha;
     uint32_t shot_gain = 1;
     fs::path rig_path;
-    LiveExpectedResult live_exp{};
+    ReplayShotMetadata shot_meta{};
+    ReplayResolvedInputs resolved{};
     std::string raw12_parity_note = "N/A";
     std::string err;
 
@@ -459,45 +367,65 @@ int main(int argc, char** argv) {
             std::cerr << "ERROR: cannot read " << meta_path << "\n";
             return 1;
         }
-        pt::ptree meta;
-        try {
-            std::istringstream iss(meta_raw);
-            pt::read_json(iss, meta);
-        } catch (const std::exception& e) {
-            std::cerr << "ERROR: invalid meta.json: " << e.what() << "\n";
+        if (!ParseDatasetShotMetaJson(meta_raw, shot_meta, err)) {
+            std::cerr << "ERROR: invalid meta.json: " << err << "\n";
             return 1;
         }
 
-        bundle.event_key = meta.get<std::string>("event_key", sdir.filename().string());
-        tag = meta.get<std::string>("tag", "");
-        shot_gain = meta.get<uint32_t>("shot_analogue_gain", 1u);
-        expected_rig_sha = meta.get<std::string>("rig_sha256", "");
-        if (expected_rig_sha == "null") expected_rig_sha.clear();
-
-        if (!rig_arg.empty()) {
-            rig_path = fs::path(rig_arg);
-        } else {
-            const std::string rel = meta.get<std::string>("rig_file", "../rig.json");
-            rig_path = (sdir / rel).lexically_normal();
-        }
-        if (!LoadRigSnapshotFile(rig_path, expected_rig_sha, rig, actual_rig_sha, err)) {
+        ReplayOverrideOptions overrides{};
+        overrides.use_raw12 = use_raw12;
+        overrides.flight_dir_override = flight_dir_override;
+        overrides.enable_c4_override = enable_c4_override;
+        if (!ResolveReplayInputs(sdir.string(), shot_meta, overrides, resolved, err)) {
             std::cerr << "ERROR: " << err << "\n";
             return 1;
         }
 
-        auto load_cam = [&](const char* key, CameraRole role, std::optional<RawFrame>& dst, std::string& parity_out) -> bool {
-            auto fnode = meta.get_child_optional(std::string("frames.") + key);
-            if (!fnode || !fnode->get<bool>("present", false)) return true;
-            const uint32_t w = fnode->get<uint32_t>("width", 1600u);
-            const uint32_t h = fnode->get<uint32_t>("height", 1400u);
-            const uint32_t dgain = fnode->get<uint32_t>("digital_gain", shot_gain);
-            const auto ped_opt = OptInt(*fnode, "pedestal12");
-            const std::string gfile = fnode->get<std::string>("grey8_file", "");
-            const std::string rfile = fnode->get<std::string>("raw12_file", "");
+        bundle = shot_meta.bundle;
+        if (bundle.event_key.empty()) bundle.event_key = sdir.filename().string();
+        tag = shot_meta.tag;
+        shot_gain = shot_meta.shot_analogue_gain;
+        expected_rig_sha = shot_meta.rig_sha256;
+        archived_yolo_sha = shot_meta.yolo_model_sha256;
+        archived_spin_sha = shot_meta.spin_model_sha256;
+        if (bundle.report.has_value()) {
+            report = *bundle.report;
+        }
 
+        if (!rig_arg.empty()) {
+            rig_path = fs::path(rig_arg);
+            expected_rig_sha.clear();
+            resolved.override_notes.push_back("rig overridden via --rig: " + rig_arg);
+        } else {
+            const std::string rel = shot_meta.rig_file.empty() ? "../rig.json" : shot_meta.rig_file;
+            rig_path = (sdir / rel).lexically_normal();
+        }
+        bool ok_rig = false;
+        const std::string rig_raw = ReadFileBytes(rig_path, ok_rig);
+        if (!ok_rig) {
+            std::cerr << "ERROR: failed reading rig snapshot " << rig_path << "\n";
+            return 1;
+        }
+        if (!LoadRigCalibrationSnapshotJson(rig_raw, expected_rig_sha, rig, actual_rig_sha, err)) {
+            std::cerr << "ERROR: " << err << "\n";
+            return 1;
+        }
+
+        auto load_cam = [&](const char* key,
+                            CameraRole role,
+                            bool present,
+                            uint32_t w,
+                            uint32_t h,
+                            uint32_t dgain,
+                            std::optional<int> ped_opt,
+                            const std::string& rfile,
+                            const std::string& gfile,
+                            std::optional<RawFrame>& dst,
+                            std::string& parity_out) -> bool {
+            if (!present) return true;
             RawFrame grey_f{}, raw_f{};
-            bool has_grey = (!gfile.empty() && gfile != "null" && fs::exists(sdir / gfile));
-            bool has_raw = (!rfile.empty() && rfile != "null" && fs::exists(sdir / rfile));
+            const bool has_grey = !gfile.empty() && fs::exists(sdir / gfile);
+            const bool has_raw = !rfile.empty() && fs::exists(sdir / rfile);
             if (has_grey && !LoadGreyImageToRawFrame(sdir / gfile, role, grey_f, err)) return false;
             if (has_raw && !LoadRaw12ToRawFrame(sdir / rfile, role, w, h, dgain, raw_f, err)) return false;
 
@@ -510,7 +438,11 @@ int main(int argc, char** argv) {
                     return false;
                 }
             }
-            if (use_raw12 && has_raw) {
+            if (resolved.input_source == "raw12") {
+                if (!has_raw) {
+                    err = std::string(key) + " raw12 input requested but missing";
+                    return false;
+                }
                 dst = std::move(raw_f);
             } else if (has_grey) {
                 dst = std::move(grey_f);
@@ -521,70 +453,55 @@ int main(int argc, char** argv) {
         };
 
         std::string p0 = "N/A", p1 = "N/A";
-        if (!load_cam("cam0", CameraRole::kCam0, bundle.cam0_frame, p0) ||
-            !load_cam("cam1", CameraRole::kCam1, bundle.cam1_frame, p1)) {
+        if (!load_cam("cam0", CameraRole::kCam0, shot_meta.cam0_present, shot_meta.cam0_width,
+                      shot_meta.cam0_height, shot_meta.cam0_digital_gain, shot_meta.cam0_pedestal12,
+                      shot_meta.cam0_raw12_file, shot_meta.cam0_grey8_file, bundle.cam0_frame, p0) ||
+            !load_cam("cam1", CameraRole::kCam1, shot_meta.cam1_present, shot_meta.cam1_width,
+                      shot_meta.cam1_height, shot_meta.cam1_digital_gain, shot_meta.cam1_pedestal12,
+                      shot_meta.cam1_raw12_file, shot_meta.cam1_grey8_file, bundle.cam1_frame, p1)) {
             std::cerr << "ERROR: " << err << "\n";
             return 1;
         }
         raw12_parity_note = "cam0=" + p0 + " cam1=" + p1;
 
-        if (auto jn = meta.get_child_optional("join")) {
-            bundle.generation = jn->get<uint32_t>("generation", 1u);
-            bundle.publish_eligible = jn->get<bool>("publish_eligible", false);
-            const std::string sm = jn->get<std::string>("strobe_mode", "LIVE");
-            bundle.strobe_mode = (sm == "LIVE") ? StrobeMode::kLive : StrobeMode::kDry;
-            const std::string tk = jn->get<std::string>("trigger_kind", "DETECTED");
-            bundle.trigger_kind = (tk == "DETECTED") ? TriggerKind::kDetected
-                                                     : (tk == "DARK" ? TriggerKind::kDark : TriggerKind::kTest);
-        }
-
-        if (auto rn = meta.get_child_optional("report")) {
-            report.mcu_session = rn->get<uint32_t>("mcu_session", 0u);
-            report.shot_seq = rn->get<uint32_t>("shot_seq", 0u);
-            report.host_generation = rn->get<uint32_t>("host_generation", bundle.generation);
-            report.trigger_kind = bundle.trigger_kind;
-            report.strobe_mode = bundle.strobe_mode;
-            report.v_beam_mps = OptDouble(*rn, "v_beam_mps");
-            if (auto sp = rn->get_child_optional("scheduled_pulses")) {
-                for (const auto& kv : *sp) {
-                    ScheduledPulse p{};
-                    p.slot_index = static_cast<uint8_t>(kv.second.get<unsigned int>("slot_index", 0u));
-                    p.t_start_us = kv.second.get<double>("t_start_us", 0.0);
-                    p.width_us = kv.second.get<double>("width_us", 0.0);
-                    p.current_verified = kv.second.get<bool>("current_verified", false);
-                    report.scheduled_pulses.push_back(p);
-                }
-            }
-        }
         if (!pulses_arg.empty()) {
             report.scheduled_pulses = ParsePulsesArg(pulses_arg);
+            resolved.override_notes.push_back("scheduled_pulses overridden via --pulses");
         }
         bundle.report = report;
-
-        if (auto pr = meta.get_child_optional("pipeline_result")) {
-            live_exp.present = true;
-            live_exp.admissible = pr->get<bool>("admissible", false);
-            live_exp.publish_eligible = pr->get<bool>("publish_eligible", false);
-            live_exp.matched_stereo_points = pr->get<size_t>("matched_stereo_points", 0u);
-            live_exp.speed_mps = OptDouble(*pr, "speed_mps");
-            live_exp.vla_deg = OptDouble(*pr, "vla_deg");
-            live_exp.hla_deg = OptDouble(*pr, "hla_deg");
-            live_exp.back_spin_rpm = OptInt(*pr, "back_spin_rpm");
-            live_exp.side_spin_rpm = OptInt(*pr, "side_spin_rpm");
-            live_exp.reason = pr->get<std::string>("reason", "");
-        }
     } else {
         bundle.event_key = fs::path(cam0_arg).stem().string();
         rig_path = fs::path(rig_arg);
-        if (!LoadRigSnapshotFile(rig_path, "", rig, actual_rig_sha, err)) {
+        bool ok_rig = false;
+        const std::string rig_raw = ReadFileBytes(rig_path, ok_rig);
+        if (!ok_rig || !LoadRigCalibrationSnapshotJson(rig_raw, "", rig, actual_rig_sha, err)) {
+            std::cerr << "ERROR: " << (ok_rig ? err : ("cannot read " + rig_path.string())) << "\n";
+            return 1;
+        }
+        if (!ValidateStandaloneReplayImageArgs(
+                cam0_arg, cam1_arg, use_raw12, resolved.input_source, err)) {
             std::cerr << "ERROR: " << err << "\n";
             return 1;
         }
+        resolved.flight_dir_horiz_world = flight_dir_override.value_or(Vec3d{1.0, 0.0, 0.0});
+        resolved.enable_c4 = enable_c4_override.value_or(false);
         RawFrame f0{}, f1{};
-        if (!LoadGreyImageToRawFrame(cam0_arg, CameraRole::kCam0, f0, err) ||
-            !LoadGreyImageToRawFrame(cam1_arg, CameraRole::kCam1, f1, err)) {
-            std::cerr << "ERROR: " << err << "\n";
-            return 1;
+        if (resolved.input_source == "raw12") {
+            const uint32_t w0 = rig.cam0.width > 0 ? static_cast<uint32_t>(rig.cam0.width) : 1600u;
+            const uint32_t h0 = rig.cam0.height > 0 ? static_cast<uint32_t>(rig.cam0.height) : 1400u;
+            const uint32_t w1 = rig.cam1.width > 0 ? static_cast<uint32_t>(rig.cam1.width) : 1600u;
+            const uint32_t h1 = rig.cam1.height > 0 ? static_cast<uint32_t>(rig.cam1.height) : 1400u;
+            if (!LoadRaw12ToRawFrame(cam0_arg, CameraRole::kCam0, w0, h0, 4u, f0, err) ||
+                !LoadRaw12ToRawFrame(cam1_arg, CameraRole::kCam1, w1, h1, 4u, f1, err)) {
+                std::cerr << "ERROR: " << err << "\n";
+                return 1;
+            }
+        } else {
+            if (!LoadGreyImageToRawFrame(cam0_arg, CameraRole::kCam0, f0, err) ||
+                !LoadGreyImageToRawFrame(cam1_arg, CameraRole::kCam1, f1, err)) {
+                std::cerr << "ERROR: " << err << "\n";
+                return 1;
+            }
         }
         bundle.cam0_frame = std::move(f0);
         bundle.cam1_frame = std::move(f1);
@@ -593,6 +510,7 @@ int main(int argc, char** argv) {
         }
         bundle.report = report;
     }
+    const bool enable_c4_fallback = resolved.enable_c4;
 
     // Initialize production NCNNDetector + SpinPredictor matching lm_main.cpp identically!
     NCNNDetector::Config dcfg{};
@@ -620,6 +538,7 @@ int main(int argc, char** argv) {
     const std::string spin_sha = FileSha256OrMissing(spcfg.bin_path);
 
     V2ShotPipelineConfig pcfg{};
+    pcfg.flight_dir_horiz_world = resolved.flight_dir_horiz_world;
     std::vector<double> t_cvt_pre0, t_inf0, t_post0, t_ref0;
     std::vector<double> t_cvt_pre1, t_inf1, t_post1, t_ref1;
     std::vector<double> t_pipe, t_spin, t_total;
@@ -711,11 +630,12 @@ int main(int argc, char** argv) {
             auto ts1 = std::chrono::steady_clock::now();
             spin_acc_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
 
-            sp_out.ok = std::isfinite(res.match_score) && !res.z_used_fallback;
-            sp_out.match_score = res.match_score;
             for (int r = 0; r < 3; ++r)
                 for (int c = 0; c < 3; ++c)
                     sp_out.R_mid[static_cast<size_t>(r)][static_cast<size_t>(c)] = R_mid(r, c);
+            sp_out.ok = std::isfinite(res.match_score) && !res.z_used_fallback &&
+                        IsValidProperRotationMatrix(sp_out.R_mid);
+            sp_out.match_score = res.match_score;
             return sp_out;
         };
 
@@ -755,12 +675,16 @@ int main(int argc, char** argv) {
                     &R_mid, &margin, seed_ptr);
                 auto ts1 = std::chrono::steady_clock::now();
                 spin_acc_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
-                sp_out.ok = std::isfinite(res.match_score) && !res.z_used_fallback;
-                sp_out.match_score = res.match_score;
-                sp_out.peak_margin = margin;
                 for (int r = 0; r < 3; ++r)
                     for (int c = 0; c < 3; ++c)
                         sp_out.R_mid[static_cast<size_t>(r)][static_cast<size_t>(c)] = R_mid(r, c);
+                sp_out.ok = std::isfinite(res.match_score) && !res.z_used_fallback &&
+                            IsValidProperRotationMatrix(sp_out.R_mid);
+                sp_out.match_score = res.match_score;
+                sp_out.peak_margin = margin;
+                sp_out.distinct_competitors_evaluated = res.distinct_competitors_evaluated;
+                sp_out.used_extra_seed = res.used_extra_seed;
+                sp_out.winner_from_extra_seed = res.winner_from_extra_seed;
                 return sp_out;
             };
         }
@@ -791,27 +715,50 @@ int main(int argc, char** argv) {
     std::cout << "=== PiTrac Board v4 Real-Model Offline Replay ===\n";
     std::cout << "event_key:       " << bundle.event_key << (tag.empty() ? "" : ("  tag=" + tag)) << "\n";
     std::cout << "rig:             " << rig_path.string() << "  sha256=" << actual_rig_sha.substr(0, 16) << "\n";
-    std::cout << "yolo_bin_sha256: " << yolo_sha.substr(0, 16) << "  spin_bin_sha256=" << spin_sha.substr(0, 16) << "\n";
-    std::cout << "gain:            " << shot_gain << "x  raw12_parity: " << raw12_parity_note
+    std::cout << "yolo_bin_sha256: " << yolo_sha.substr(0, 16)
+              << (archived_yolo_sha.empty() ? "" : (" (archived=" + archived_yolo_sha.substr(0, std::min<size_t>(16, archived_yolo_sha.size())) +
+                  (archived_yolo_sha == yolo_sha ? " MATCH" : " DIFF") + ")"))
+              << "  spin_bin_sha256=" << spin_sha.substr(0, 16)
+              << (archived_spin_sha.empty() ? "" : (" (archived=" + archived_spin_sha.substr(0, std::min<size_t>(16, archived_spin_sha.size())) +
+                  (archived_spin_sha == spin_sha ? " MATCH" : " DIFF") + ")")) << "\n";
+    std::cout << "input_source:    " << resolved.input_source
+              << "  gain: " << shot_gain << "x  c4_fallback=" << (enable_c4_fallback ? 1 : 0)
+              << "  flight_dir=[" << pcfg.flight_dir_horiz_world[0] << "," << pcfg.flight_dir_horiz_world[1] << "]"
+              << "  raw12_parity: " << raw12_parity_note
               << "  pulses: " << report.scheduled_pulses.size() << "\n";
+    if (!shot_meta.legacy_missing_fields.empty()) {
+        std::cout << "legacy_missing: ";
+        for (size_t i = 0; i < shot_meta.legacy_missing_fields.size(); ++i) {
+            if (i > 0) std::cout << ", ";
+            std::cout << shot_meta.legacy_missing_fields[i];
+        }
+        std::cout << "\n";
+    }
+    for (const auto& note : resolved.override_notes) {
+        std::cout << "override_note:   " << note << "\n";
+    }
     std::cout << "detections:      cam0=" << last_det0.size() << "  cam1=" << last_det1.size()
               << "  matched_3d=" << last_shot.matched_stereo_points << "\n";
     std::cout << "result:          admissible=" << (last_shot.admissible ? 1 : 0)
               << " publish_eligible=" << (last_shot.publish_eligible ? 1 : 0)
+              << " trajectory_model=" << TrajectoryModelName(last_shot.trajectory_model)
               << " reason=" << last_shot.reason << "\n";
-    if (last_shot.validity.speed && last_shot.speed_mps) {
-        std::cout << "kinematics:      speed=" << (*last_shot.speed_mps * 2.23693629) << " mph ("
-                  << *last_shot.speed_mps << " m/s)"
-                  << "  VLA=" << (last_shot.vla_deg ? *last_shot.vla_deg : 0.0) << " deg"
-                  << "  HLA=" << (last_shot.hla_deg ? *last_shot.hla_deg : 0.0) << " deg\n";
+    std::cout << "velocity_ref:    " << last_shot.velocity_reference
+              << "  first_slot=" << (last_shot.first_observed_pulse_slot ? std::to_string(*last_shot.first_observed_pulse_slot) : "null")
+              << "  span_us=" << last_shot.observed_span_us << "\n";
+    if (last_shot.validity.speed || last_shot.validity.vla || last_shot.validity.hla) {
+        std::cout << FormatReplayKinematicsLine(last_shot) << "\n";
     }
     if (last_shot.validity.spin && last_shot.back_spin_rpm && last_shot.side_spin_rpm) {
         std::cout << "spin:            back=" << *last_shot.back_spin_rpm
                   << " RPM  side=" << *last_shot.side_spin_rpm
-                  << " RPM  total=" << (last_shot.total_spin_rpm ? *last_shot.total_spin_rpm : 0.0) << " RPM\n";
+                  << " RPM  rifle=" << (last_shot.rifle_spin_rpm ? std::to_string(*last_shot.rifle_spin_rpm) : "null")
+                  << " RPM  total=" << (last_shot.total_spin_rpm ? std::to_string(*last_shot.total_spin_rpm) : "UNAVAILABLE")
+                  << " RPM  source=" << last_shot.spin_source << "\n";
     } else {
         std::cout << "spin:            UNAVAILABLE (spin_calls=" << last_spin_calls
-                  << ", calls_failing_pregate=" << last_spin_pregate_fails << ")\n";
+                  << ", calls_failing_pregate=" << last_spin_pregate_fails
+                  << ", source=" << last_shot.spin_source << ")\n";
     }
 
     std::cout << "\n--- Warmed Stage Timings (warmup=" << warmup << ", runs=" << runs << ", ms: median [min..max]) ---\n";
@@ -833,23 +780,14 @@ int main(int argc, char** argv) {
     std::cout << "  spin_calls=" << last_spin_calls
               << "  spin_calls_failing_pregate=" << last_spin_pregate_fails << "\n";
 
-    if (live_exp.present) {
-        auto opt_close = [](const std::optional<double>& a, const std::optional<double>& b, double tol) {
-            if (a.has_value() != b.has_value()) return false;
-            return !a.has_value() || std::abs(*a - *b) <= tol;
-        };
-        const bool parity_ok =
-            (last_shot.admissible == live_exp.admissible) &&
-            (last_shot.publish_eligible == live_exp.publish_eligible) &&
-            (last_shot.matched_stereo_points == live_exp.matched_stereo_points) &&
-            opt_close(last_shot.speed_mps, live_exp.speed_mps, 1e-2) &&
-            opt_close(last_shot.vla_deg, live_exp.vla_deg, 1e-2) &&
-            opt_close(last_shot.hla_deg, live_exp.hla_deg, 1e-2) &&
-            (last_shot.back_spin_rpm == live_exp.back_spin_rpm) &&
-            (last_shot.side_spin_rpm == live_exp.side_spin_rpm);
+    if (shot_meta.has_pipeline_result) {
+        const V2ProcessedShot& live_exp = shot_meta.live_result;
+        std::string diff_detail;
+        const bool parity_ok = CompareReplayParity(last_shot, live_exp, &diff_detail);
         std::cout << "\nLIVE_PARITY: " << (parity_ok ? "EXACT_MATCH" : "DIFF") << "\n";
         if (!parity_ok) {
-            std::cout << "  expected: admissible=" << live_exp.admissible
+            std::cout << "  diff_fields: " << diff_detail
+                      << " | expected: admissible=" << live_exp.admissible
                       << " matched_3d=" << live_exp.matched_stereo_points
                       << " reason=" << live_exp.reason << "\n";
             return 3;

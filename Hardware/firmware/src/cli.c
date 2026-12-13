@@ -188,7 +188,7 @@ static const char *k_help =
     "  -- Camera (J4 3.3V: Mira220 via TXS0108E only, CR-09) & Shot --\n"
     "  cam [shot [first_us] [m/s] [tmo_us] | trig [first_us] [tmo_us]]\n"
     "  shot [arm [live]|disarm|last|cfg ...|mic ...|pat ...|param ...|probe [5..15]]\n"
-    "   mic: off|log|tap_reset|backup <us> <pat>|preset <club>|thresh <dev> [snr] [rise_us]\n"
+    "   mic: off|log|only <pat>|tap_reset|backup <us> <pat>|preset <club>|thresh <dev> [snr] [rise_us]\n"
     "   pat: custom [clear|add <g> <w>..|<w0> [g0 w1..]] | gaps [default|<mm>..] | default | <k> <v>\n"
     "   param: [list|default|tap_reset|<name> <val>] (runtime-only, SHOT_IDLE)\n"
     "  fault [clear] | reset [force] | bootsel [force] | wdog [on|off]\n"
@@ -206,42 +206,11 @@ static void print_version(uint32_t v) {
 static void cmd_id(void) {
     pico_unique_board_id_t uid;
     pico_get_unique_board_id(&uid);
-    // Phases the image actually implements. Was hardcoded "phase0/1/1b" and
-    // stayed that way through phases 2, 3 and 4 -- a version string nobody
-    // updates is worse than none, because it reads as authoritative.
-    printf("fw       : pitrac phases 0-4 + mic capture (block/triggered)\n"
-           "           + strobe 6a/6b dry tests + 6c/6d live current (guarded, ADC0 per firing)\n"
-           "           + ADC0 ring wait + DMA-counted readback, bracketed SRAM coverage (2026-10-12)\n"
-           "           + E5-safe DMA stops, record proven by ADC/DMA flags, fresh + intact 5V_IN\n"
-           "           + ADC at true 500 ksps (DIV 0), synchronised snapshots\n"
-           "           + live readback: fixed floor, pulse shape check, two-sample overcurrent\n"
-           "             (2026-10-15)\n"
-           "           + Phase 8 prep: J8.37 driven only for a powered Pi, USB reboot paths\n"
-           "             closed, halt telemetry ('hist'); session cap from 'strobe cal'\n"
-           "             (2026-10-19)\n"
-           "           + the Pi serial link ('link') and firmware updates from the Pi into\n"
-           "             the other A/B partition, try-before-you-buy ('upd') (2026-10-20)\n"
-           "           + Phase 7: the camera handshake (PIO1: trigger, both strobes, t_cam,\n"
-           "             timeout) firing a DRY strobe burst at max(first delay, t_cam);\n"
-           "             test shots only ('cam') (2026-11-10)\n"
-           "           + 'cal demod' refuses under 30 %% and puts the phase back when it\n"
-           "             does not commit; a saved threshold restored at boot; 'cfg save'\n"
-           "             names the fix (2026-11-11)\n"
-           "           + the strobe may fire with a Pi powered; live mode then arms no\n"
-           "             watchdog, and ends if a Pi appears or goes away, judged from\n"
-           "             its 3V3 as sensed now; 'level' is an aiming aid (2026-11-12)\n"
-           "           + 'reset', 'bootsel' and 'cfg save' count a Pi's 3V3 sensed now as a\n"
-           "             Pi, before the power state has classified it; 'reset' and\n"
-           "             'bootsel' refuse in POWERING_ON and check again just before\n"
-           "             the reboot (2026-11-12)\n"
-           "           + Checkpoint 2 (DRY ONLY): detected-shot sequencer ('shot'), 4-ch\n"
-           "             ARMED ADC snapshot, speed refinement, LUT/D4 variable-width dry\n"
-           "             bursts, and Protocol 5 shot report on the Pi link (2026-11-30)\n"
-           "           + Checkpoint 3 (WP5 live detected shot): two-phase watched/tail\n"
-           "             live bursts (<= 150 ms, hardware GPIO10 tail interlock), -Os/312 KiB\n"
-           "             OTA staging, non-blocking SHOT_ARMED supply monitor, 30 %% open-load\n"
-           "             guard, and panel Ready LED (2026-12-03)\n");
-    printf("pending  : mic post-shot analysis (D6)\n");
+    // Concise summary of active firmware capabilities (full history in CMakeLists.txt).
+    printf("fw       : pitrac RP2354B: power/Pi link + A/B OTA ('upd'), beam/TIA/HPF/ADC\n"
+           "           + guarded dry/live strobe ('strobe', 6c/6d ADC0 watch, <=150 ms tail)\n"
+           "           + camera handshake ('cam') & detected shot ('shot': ADC Schmitt,\n"
+           "             rev06 sat history, strict CUSTOM, supervised 0x07..0x0A, mic_only)\n");
     printf("version  : ");
     print_version(PITRAC_FW_VERSION);
     {
@@ -2754,6 +2723,18 @@ static void cal_report(const strobe_cal_point_t *p, bool confirm) {
     else             printf("      -- (nothing above ~72 mA)\n");
 }
 
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static bool sup_cal_handle_failure(strobe_cal_res_t res, bool confirm_ok) {
+    if (!shot_sup_calibrating() || (res == STROBE_CAL_RES_SOLVED && confirm_ok)) {
+        return false;
+    }
+    shot_sup_cal_failed();
+    printf("CAL FAILED: supervised attempt ended; no capture authorized, gate 0.\n");
+    return true;
+}
+
 static void cmd_strobe_cal(int argc, char **argv) {
     float a = STROBE_TARGET_CURRENT_A;
     if (argc > 3 || (argc == 3 && !parse_float_in(argv[2], STROBE_CAL_MIN_A,
@@ -2773,8 +2754,8 @@ static void cmd_strobe_cal(int argc, char **argv) {
            "           level   gate     TP3   current\n",
            (double)a, (unsigned)STROBE_CAL_WIDTH_US, (unsigned)STROBE_CAL_COARSE_STEP,
            (unsigned)STROBE_CAL_FINE_STEP, (double)(a * STROBE_CAL_ABORT_RATIO));
-    bool was_live = strobe_live_armed();
     strobe_cal_t c = strobe_cal(a, cal_report);
+    if (sup_cal_handle_failure(c.res, c.confirm_ok)) return;
     if (c.res == STROBE_CAL_RES_SOLVED) {
         float err = 100.0f * (c.confirm_mean_a - a) / a;
         printf("SOLVED: level %u (%.2f %%, TP3 nominal %.2f V) for %.2f A.\n"
@@ -2797,7 +2778,7 @@ static void cmd_strobe_cal(int argc, char **argv) {
         if (strobe_live_armed())
             printf("  No session cap: the ceiling and the staircase apply, as before a cal.\n");
     }
-    if (was_live && !strobe_live_armed()) print_live_ended();
+    if (!strobe_live_armed()) print_live_ended();
 }
 
 static void cmd_strobe_wave(void) {
@@ -3296,7 +3277,9 @@ static bool parse_mic_backup_pat(const char *s, shot_mic_backup_pat_t *out) {
 }
 
 static void print_mic_mode_field(const shot_cfg_t *c) {
-    if (c->mic_mode == SHOT_MIC_BACKUP) {
+    if (c->mic_mode == SHOT_MIC_ONLY) {
+        printf("only(%s,beam=off)", shot_mic_backup_pat_name(c->mic_backup_pat));
+    } else if (c->mic_mode == SHOT_MIC_BACKUP) {
         printf("backup(%luus,%s)", (unsigned long)c->mic_grace_us,
                shot_mic_backup_pat_name(c->mic_backup_pat));
     } else {
@@ -3378,6 +3361,19 @@ static void cmd_shot_mic(int argc, char **argv) {
         rt.mic_diag       = true;
         rt.mic_grace_us   = grace_us;
         rt.mic_backup_pat = pat;
+    } else if (argc == 4 && !strcmp(argv[2], "only")) {
+        shot_mic_backup_pat_t pat = SHOT_MIC_PAT_DRIVER;
+        if (!parse_mic_backup_pat(argv[3], &pat)) {
+            bad_arg("pattern", argv[3], "driver|iron|wedge|short|mixed|putter|custom");
+            return;
+        }
+        if (pat == SHOT_MIC_PAT_CUSTOM && !shot_custom_valid()) {
+            printf("REFUSED: custom profile empty/invalid; set 'shot pat custom ...' first.\n");
+            return;
+        }
+        rt.mic_mode       = SHOT_MIC_ONLY;
+        rt.mic_diag       = true;
+        rt.mic_backup_pat = pat;
     } else if (argc == 4 && !strcmp(argv[2], "preset")) {
         if (!strcmp(argv[3], "driver")) {
             rt.mic_mode       = SHOT_MIC_BACKUP;
@@ -3421,7 +3417,7 @@ static void cmd_shot_mic(int argc, char **argv) {
         rt.mic_snr_mult    = (uint8_t)snr;
         rt.mic_rise_max_us = (uint16_t)rise;
     } else {
-        printf("usage: shot mic [off|log|tap_reset|backup <200..25000> <driver|iron|wedge|short|mixed|putter|custom>|preset <driver|iron|wedge|putter>|thresh <12..2000> [3..32] [100..20000]]\n");
+        printf("usage: shot mic [off|log|tap_reset|only <pat>|backup <200..25000> <driver|iron|wedge|short|mixed|putter|custom>|preset <driver|iron|wedge|putter>|thresh <12..2000> [3..32] [100..20000]]\n");
         return;
     }
 
@@ -3688,7 +3684,7 @@ static void cmd_shot_pat(int argc, char **argv) {
         }
         if (argc == 4 && !strcmp(argv[3], "clear")) {
             if (!shot_clear_custom_profile()) {
-                printf("REFUSED: custom profile in use by active 'shot mic backup ... custom'.\n");
+                printf("REFUSED: custom profile in use by active optical 'mode=custom' or 'shot mic backup/only ... custom'.\n");
             } else {
                 printf("custom profile cleared.\n");
             }
@@ -3770,6 +3766,10 @@ static void cmd_shot(int argc, char **argv) {
         static char ack[160]; // keep formatted ticket output off the Core-0 stack
         if (argc == 3 && !strcmp(argv[2], "live")) {
             if (shot_arm_live()) {
+                if (shot_cfg()->mic_mode == SHOT_MIC_ONLY) {
+                    pi_link_arm_ack("shot SETTLING (LIVE, mic warmup, detection beam OFF).\n", true);
+                    return;
+                }
                 snprintf(ack, sizeof ack,
                          "shot SETTLING (LIVE, %lu ms HPF_TRACK settle -> armed %s, gate level %u, hand %s, mode %s).\n",
                          (unsigned long)shot_proto()->settle_min_ms,
@@ -3796,6 +3796,10 @@ static void cmd_shot(int argc, char **argv) {
             return;
         }
         if (shot_arm(true)) {
+            if (shot_state() == SHOT_SETTLING) {
+                pi_link_arm_ack("shot SETTLING (dry only, mic warmup, detection beam OFF).\n", false);
+                return;
+            }
             snprintf(ack, sizeof ack,
                      "shot ARMED (dry only, hpf %s, hand %s, mode %s, quiet %lu us, min %lu us, xref %.2f mm).\n",
                      shot_cfg()->armed_hpf_mode == HPF_HOLD ? "hold" : "track",
@@ -3867,7 +3871,13 @@ static void cmd_shot(int argc, char **argv) {
             else if (!strcmp(argv[3], "short"))    c.pattern_mode = STROBE_PAT_SHORT;
             else if (!strcmp(argv[3], "mixed"))    c.pattern_mode = STROBE_PAT_MIXED;
             else if (!strcmp(argv[3], "upstream")) c.pattern_mode = STROBE_PAT_UPSTREAM;
-            else if (!strcmp(argv[3], "custom"))   c.pattern_mode = STROBE_PAT_CUSTOM;
+            else if (!strcmp(argv[3], "custom")) {
+                if (!shot_custom_valid()) {
+                    printf("REFUSED: custom profile empty/invalid; set 'shot pat custom ...' first.\n");
+                    return;
+                }
+                c.pattern_mode = STROBE_PAT_CUSTOM;
+            }
             else { bad_arg("mode", argv[3], "lut|short|mixed|upstream|custom"); return; }
         } else if (argc == 4 && !strcmp(argv[2], "xref")) {
             float mm = 0.0f;
@@ -3956,12 +3966,27 @@ static void cmd_shot(int argc, char **argv) {
             c.mic_diag       = true;
             c.mic_grace_us   = grace_us;
             c.mic_backup_pat = pat;
+        } else if (argc == 5 && !strcmp(argv[2], "mic") && !strcmp(argv[3], "only")) {
+            shot_mic_backup_pat_t pat = SHOT_MIC_PAT_DRIVER;
+            if (!parse_mic_backup_pat(argv[4], &pat)) {
+                bad_arg("pattern", argv[4], "driver|iron|wedge|short|mixed|putter|custom"); return;
+            }
+            if (pat == SHOT_MIC_PAT_CUSTOM && !shot_custom_valid()) {
+                printf("REFUSED: custom profile empty/invalid; set 'shot pat custom ...' first.\n");
+                return;
+            }
+            c.mic_mode       = SHOT_MIC_ONLY;
+            c.mic_diag       = true;
+            c.mic_backup_pat = pat;
         } else {
-            printf("usage: shot cfg [hand rh|lh | mode lut|short|mixed|upstream|custom | xref <mm> | quiet <us> | min <us> | tmo <us> | thr_high <codes> | thr_low <codes> | hpf track|hold | clip fallback|hybrid|estimate | clip_max <0..200> | clip_derate <0..30> | mic off|log|backup <grace_us> <pat>]\n");
+            printf("usage: shot cfg [hand rh|lh | mode lut|short|mixed|upstream|custom | xref <mm> | quiet <us> | min <us> | tmo <us> | thr_high <codes> | thr_low <codes> | hpf track|hold | clip fallback|hybrid|estimate | clip_max <0..200> | clip_derate <0..30> | mic off|log|only <pat>|backup <grace_us> <pat>]\n");
             return;
         }
         if (!runtime_field) {
-            shot_set_cfg(&c);
+            if (!shot_set_cfg_checked(&c)) {
+                printf("REFUSED: invalid shot cfg (check custom profile / transit bounds). Nothing was changed.\n");
+                return;
+            }
             s_cfg_default_mask &= ~CFG_DEF_SHOT;
             pitrac_cfg_t *m = cfg_mut();
             m->x_ref_mm             = c.x_ref_mm;
@@ -3992,13 +4017,21 @@ static void cmd_shot(int argc, char **argv) {
         if (!s) { printf("no shot recorded yet.\n"); return; }
         const char *kind = s->test ? "test"
                          : s->probe ? "probe"
+                         : s->mic_only_triggered ? "mic_only"
                          : s->mic_backup_triggered ? "mic_backup"
                          : "detected";
         printf("shot #%lu (%s, t=%lu ms): %s (ended in %s)\n",
                (unsigned long)s->seq, kind,
                (unsigned long)s->t_ms, shot_end_text(s->end), shot_state_name(s->ended_in));
         if (!s->test) {
-            if (s->mic_backup_triggered) {
+            if (s->mic_only_triggered) {
+                printf("  trigger: mic_only pat=%s beam_applied=%u pm (cfg=%u pm) rise=%u us lat=%lu us\n",
+                       shot_mic_backup_pat_name(s->mic_backup_pat),
+                       (unsigned)s->trig_beam_applied_pm,
+                       (unsigned)s->arm_beam_cfg_pm,
+                       (unsigned)s->mic_rise_us,
+                       (unsigned long)s->trigger_latency_us);
+            } else if (s->mic_backup_triggered) {
                 printf("  trigger: mic_backup pat=%s grace=%lu us lead=%ld us\n",
                        shot_mic_backup_pat_name(s->mic_backup_pat),
                        (unsigned long)s->mic_grace_us,
@@ -4008,11 +4041,12 @@ static void cmd_shot(int argc, char **argv) {
                        (unsigned long)(s->profile.count ? s->profile.width_us[0] : 0u));
             }
             const uint32_t clip_pct = ((uint32_t)s->refined.adc_clip_frac_q8 * 100u + 128u) / 256u;
-            printf("  detect : cmp=%lu us (frags=%u)  adc=%lu ns  peak=%u base=%u sat=%u clip_q8=%u (%lu%%) q=0x%04x\n",
+            printf("  detect : cmp=%lu us (frags=%u)  adc=%lu ns  peak=%u base=%u sat=%u(%s) clip_q8=%u (%lu%%) q=0x%04x\n",
                    (unsigned long)s->det_ev.cmp_transit_us, (unsigned)s->det_ev.fragments,
                    (unsigned long)s->refined.adc_transit_ns,
                    (unsigned)s->refined.adc_peak, (unsigned)s->refined.adc_baseline,
                    (unsigned)s->refined.adc_sat_samples,
+                   shot_sat_history_name(s->refined.sat_history),
                    (unsigned)s->refined.adc_clip_frac_q8, (unsigned long)clip_pct,
                    (unsigned)s->refined.quality);
             const char *v_note = !s->refined.speed_valid ? "INVALID" :
@@ -4024,9 +4058,12 @@ static void cmd_shot(int argc, char **argv) {
             if (s->clip_plan_used) {
                 printf(" v_plan=%.2f", (double)s->clip_plan_speed_mps);
             }
-            printf("  hand=%s mode=%s clip=%s(max=%u%%,derate=%u%%) bin=",
+            printf("  hand=%s mode=%s req=%s exec=%s fb_why=%s clip=%s(max=%u%%,derate=%u%%) bin=",
                    s->hand == STROBE_HAND_LH ? "LH" : "RH",
                    strobe_pattern_mode_name(s->pattern_mode),
+                   shot_prof_req_name(s->profile_requested),
+                   shot_prof_exec_name(s->profile_executed),
+                   shot_fallback_reason_name(s->fallback_reason),
                    shot_clip_mode_name(s->clip_mode),
                    (unsigned)s->clip_max_pct,
                    (unsigned)s->clip_derate_pct);
@@ -4109,7 +4146,22 @@ static void cmd_shot(int argc, char **argv) {
            (unsigned)shot_cfg()->clip_max_pct,
            (unsigned)shot_cfg()->clip_derate_pct);
     print_mic_mode_field(shot_cfg());
+    if (shot_custom_restore_blocked()) {
+        printf("  [CUSTOM UNAVAILABLE AFTER REBOOT: reload 'shot pat custom ...' or change mode]");
+    }
     printf("\n");
+    {
+        shot_sup_status_t ss;
+        shot_sup_get_status(&ss);
+        printf("shot sup   : %s (id=%lu gen=%lu term=%s safe_off=%d beam_app=%u/%u pm)\n",
+               shot_sup_state_name((shot_sup_state_t)ss.sup_state),
+               (unsigned long)ss.sup_session_id,
+               (unsigned long)ss.attempt_gen,
+               shot_sup_term_name((shot_sup_term_t)ss.terminal_reason),
+               (ss.auth_flags & SHOT_SUP_AF_SAFE_OFF_PROVEN) ? 1 : 0,
+               (unsigned)ss.beam_applied_duty_pm,
+               (unsigned)ss.beam_cfg_duty_pm);
+    }
     {
         shot_mic_tap_t tap;
         shot_mic_tap_status(&tap);
@@ -5035,7 +5087,7 @@ static bool allowed_while_shot_busy(int argc, char **argv) {
 }
 
 static bool shot_active_or_busy(void) {
-    return shot_busy() || shot_state() != SHOT_IDLE;
+    return shot_busy() || shot_state() != SHOT_IDLE || shot_sup_active_id() != 0u;
 }
 
 // F3: On the USB console while acquiring (`SHOT_ARMED`, `SHOT_SETTLING`, or
@@ -5046,6 +5098,14 @@ static bool allowed_on_usb_while_acquiring(int argc, char **argv) {
     if (!shot_busy() && argc == 2 && !strcmp(argv[0], "shot") && !strcmp(argv[1], "disarm"))
         return true;
     return false;
+}
+
+static bool allowed_on_pi_while_supervised(int argc, char **argv) {
+    if (allowed_on_usb_while_acquiring(argc, argv)) return true;
+    return shot_sup_calibrating() && argc >= 2 && !strcmp(argv[0], "strobe") &&
+           ((!strcmp(argv[1], "cal") && argc <= 3) ||
+            (argc == 4 && !strcmp(argv[1], "live") &&
+             !strcmp(argv[2], "on") && !strcmp(argv[3], "confirm")));
 }
 
 static void dispatch_command(int argc, char **argv);
@@ -5087,6 +5147,11 @@ static void dispatch(int argc, char **argv) {
 static void dispatch_command(int argc, char **argv) {
     if (argc == 0) return;
     const char *c = argv[0];
+    if (shot_sup_active_id() && allowed_on_usb_while_acquiring(argc, argv)) {
+        // An emergency stop also revokes a not-yet-consumed authorization.
+        (void)shot_sup_cancel(SHOT_SUP_EXT_VERSION, 0u, 0u, NULL, NULL);
+        if (!strcmp(c, "shot")) return;
+    }
 
     // F3: While a shot is in flight, NEVER call blocking USB CDC printf() on
     // non-emergency commands (USB stdio carries a 500 ms no-space timeout);
@@ -5230,6 +5295,13 @@ cli_remote_t cli_run_remote(char *line) {
     if (argc > 0 && !pi_rule_admits(&argc, argv)) {
         s_from_pi = false;
         return CLI_REMOTE_PI_RULE;
+    }
+    // During a supervised attempt use binary status/heartbeat/cancel. Only
+    // the two calibration commands and exact emergency stops may enter the
+    // legacy dispatcher; a stale bench command cannot run a probe or pulse.
+    if (shot_sup_active_id() && argc > 0 && !allowed_on_pi_while_supervised(argc, argv)) {
+        s_from_pi = false;
+        return CLI_REMOTE_BUSY;
     }
     // W1-7: Non-emergency Pi commands refused during shot_busy() return a
     // distinct non-zero link status (LINK_E_BUSY) with ZERO USB printf calls.
