@@ -936,6 +936,104 @@ class PiTracServer:
                 return JSONResponse(status_code=400, content=res)
             return res
 
+        @self.app.post("/api/v2/board/configure-optical-pilot")
+        async def v2_board_configure_optical_pilot(request: Request):
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            raw_body = await request.body()
+            if not raw_body:
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            if body.get("confirm_optical_pilot") is not True:
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "CONFIRMATION_REQUIRED", "message": "confirm_optical_pilot=true required"},
+                )
+            path_hmm = body.get("path_hundredths_mm", 4079)
+            if type(path_hmm) is not int or not (1 <= path_hmm <= 100000):
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "INVALID_PARAMS", "message": "path_hundredths_mm must be int 1..100000"},
+                )
+            gaps_preset = body.get("gaps_preset")
+            if gaps_preset is not None and (not isinstance(gaps_preset, str) or gaps_preset not in ("default", "t1_opt")):
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "INVALID_PARAMS", "message": "gaps_preset must be 'default' or 't1_opt'"},
+                )
+            res = await asyncio.to_thread(
+                self.v2_board_manager.configure_optical_pilot,
+                path_hundredths_mm=path_hmm,
+                confirm_optical_pilot=True,
+                gaps_preset=gaps_preset,
+            )
+            if res.get("error") == "BOARD_UNAVAILABLE":
+                return JSONResponse(status_code=503, content=res)
+            if res.get("ok") is True:
+                self._record_power_activity("configure_optical_pilot", f"path_hmm={path_hmm}")
+            return res
+
+        @self.app.post("/api/v2/board/configure-mic-only")
+        async def v2_board_configure_mic_only(request: Request):
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            raw_body = await request.body()
+            if not raw_body:
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            if body.get("confirm_mic_only") is not True:
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "CONFIRMATION_REQUIRED", "message": "confirm_mic_only=true required"},
+                )
+            preset = body.get("preset", "t1_a")
+            if not isinstance(preset, str) or preset not in ("t1_a", "driver", "iron", "wedge", "short", "mixed", "putter"):
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "INVALID_PARAMS", "message": "Unsupported mic_only preset"},
+                )
+            mdev = body.get("mic_min_dev")
+            snr = body.get("mic_snr_mult")
+            rise = body.get("mic_rise_max_us")
+            for k, v, lo, hi in (
+                ("mic_min_dev", mdev, 12, 2000),
+                ("mic_snr_mult", snr, 3, 32),
+                ("mic_rise_max_us", rise, 100, 20000),
+            ):
+                if v is not None and (type(v) is not int or not (lo <= v <= hi)):
+                    return JSONResponse(
+                        status_code=400,
+                        content={"ok": False, "error": "INVALID_PARAMS", "message": f"{k} must be int {lo}..{hi}"},
+                    )
+            if (snr is not None and mdev is None) or (rise is not None and (mdev is None or snr is None)):
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "INVALID_PARAMS", "message": "Thresholds must be supplied in order"},
+                )
+            res = await asyncio.to_thread(
+                self.v2_board_manager.configure_mic_only,
+                preset=preset,
+                confirm_mic_only=True,
+                mic_min_dev=mdev,
+                mic_snr_mult=snr,
+                mic_rise_max_us=rise,
+            )
+            if res.get("error") == "BOARD_UNAVAILABLE":
+                return JSONResponse(status_code=503, content=res)
+            if res.get("ok") is True:
+                self._record_power_activity("configure_mic_only", f"preset={preset}")
+            return res
+
         @self.app.post("/api/v2/board/supervised-cal")
         async def v2_board_supervised_cal(request: Request):
             if self.v2_board_manager is None:

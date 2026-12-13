@@ -2443,6 +2443,146 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                 finally:
                     srv.db.close()
 
+    def test_v174_trigger_mode_ab_and_idle_readback_routes(self) -> None:
+        import os
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from config_manager import ConfigurationManager
+        from db.database import Database as DbCls
+        from v2_board_manager import BoardDaemonUnavailableError
+        import server as server_module
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            prof = root / "hardware-profile.conf"
+            marker = root / "v4-provisioned"
+            db_path = root / "v4_http_trig_ab.db"
+            prof.write_text("HARDWARE_PROFILE=board_v4\nBOARD_VERSION=4\nV2_POWER_CONTRACT=1\n", encoding="utf-8")
+            marker.write_text("1\n", encoding="utf-8")
+
+            db_init = DbCls(db_path)
+            ConfigurationManager(db_init).set_config("gs_config.strobing.kConnectionBoardVersion", "4")
+            db_init.close()
+
+            calls = []
+            mode = ["ok"]
+
+            def rpc_fn(req):
+                op = req.get("op")
+                params = req.get("params") or {}
+                calls.append((op, params))
+                if mode[0] == "down":
+                    raise BoardDaemonUnavailableError("daemon offline")
+                if op == "acquire_lease":
+                    return {"ok": True, "data": {"lease_id": "sup-1"}}
+                if op == "release_lease":
+                    return {"ok": True, "data": {"released": True}}
+                if op == "configure_optical_pilot":
+                    return {"ok": True, "data": {"output": "shot cfg : clip=hybrid mic=off path=40.79 mm"}}
+                if op == "configure_mic_only":
+                    return {
+                        "ok": True,
+                        "data": {
+                            "preset": params.get("preset"),
+                            "beam_off": True,
+                            "output": "shot cfg : mic=only(custom,beam=off)",
+                            "custom_output": "custom : count=13 span=34870 us",
+                        },
+                    }
+                if op == "read_idle_diagnostic":
+                    return {"ok": True, "data": {"ident": 1, "status": 0, "output": f"diag:{params.get('diagnostic')}"}}
+                return {"ok": False, "error": "UNKNOWN_OP"}
+
+            env = {
+                "PITRAC_HARDWARE_PROFILE_FILE": str(prof),
+                "PITRAC_V4_MARKER_FILE": str(marker),
+                "TESTING": "true",
+                "PITRAC_OPERATOR_TOKEN_FILE": str(root / "missing_op.token"),
+                "PITRAC_INTERNAL_TOKEN_FILE": str(root / "missing_int.token"),
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(server_module, "DB_PATH", db_path),
+                patch.object(server_module, "IMAGES_DIR", root / "images"),
+            ):
+                srv = server_module.PiTracServer()
+                try:
+                    srv.v2_board_manager = V2BoardManager(rpc_fn=rpc_fn)
+                    client = TestClient(srv.app)
+
+                    # Validation rejects missing confirm / bools / bad presets
+                    self.assertEqual(
+                        client.post("/api/v2/board/configure-optical-pilot", json={"path_hundredths_mm": 4079}).status_code,
+                        400,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/api/v2/board/configure-optical-pilot",
+                            json={"confirm_optical_pilot": True, "path_hundredths_mm": True},
+                        ).status_code,
+                        400,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/api/v2/board/configure-mic-only",
+                            json={"confirm_mic_only": False, "preset": "t1_a"},
+                        ).status_code,
+                        400,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/api/v2/board/configure-mic-only",
+                            json={"confirm_mic_only": True, "preset": "bad"},
+                        ).status_code,
+                        400,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/api/v2/board/configure-mic-only",
+                            json={"confirm_mic_only": True, "preset": "t1_a", "mic_snr_mult": 6},
+                        ).status_code,
+                        400,
+                    )
+
+                    # Happy path: optical pilot, mic_only, and idle diagnostics
+                    r_opt = client.post(
+                        "/api/v2/board/configure-optical-pilot",
+                        json={"confirm_optical_pilot": True, "path_hundredths_mm": 4079, "gaps_preset": "t1_opt"},
+                    )
+                    self.assertEqual(r_opt.status_code, 200)
+                    self.assertTrue(r_opt.json()["ok"])
+
+                    r_mic = client.post(
+                        "/api/v2/board/configure-mic-only",
+                        json={"confirm_mic_only": True, "preset": "t1_a"},
+                    )
+                    self.assertEqual(r_mic.status_code, 200)
+                    self.assertTrue(r_mic.json()["data"]["beam_off"])
+
+                    for diag_name in ("shot_mic", "shot_pat_custom"):
+                        r_d = client.post("/api/v2/board/diagnostic", json={"diagnostic": diag_name})
+                        self.assertEqual(r_d.status_code, 200)
+                        self.assertEqual(r_d.json()["data"]["output"], f"diag:{diag_name}")
+
+                    # Daemon down -> 503
+                    mode[0] = "down"
+                    self.assertEqual(
+                        client.post(
+                            "/api/v2/board/configure-mic-only",
+                            json={"confirm_mic_only": True, "preset": "t1_a"},
+                        ).status_code,
+                        503,
+                    )
+                    self.assertEqual(
+                        client.post(
+                            "/api/v2/board/configure-optical-pilot",
+                            json={"confirm_optical_pilot": True, "path_hundredths_mm": 4079},
+                        ).status_code,
+                        503,
+                    )
+                finally:
+                    srv.db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

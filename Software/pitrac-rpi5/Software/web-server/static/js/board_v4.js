@@ -201,6 +201,8 @@ function _clearBoardStatusIndicators(reasonText) {
     gArm.textContent = "GATED / UNKNOWN";
   }
   if (gCaps) gCaps.textContent = reasonText || "Status unavailable";
+  const micBtn = document.getElementById("v4-trig-mic-btn");
+  if (micBtn) micBtn.disabled = true;
 }
 
 async function refreshBoardStatus() {
@@ -240,6 +242,8 @@ async function refreshBoardStatus() {
 
   const caps = data.capabilities || {};
   fw.textContent = `FW ${caps.fw_version_str || "?"} (proto ${caps.protocol || "?"})`;
+  const micBtn = document.getElementById("v4-trig-mic-btn");
+  if (micBtn) micBtn.disabled = !caps.mic_only_beam_off;
   const mv = data.raw_status && data.raw_status.mv ? (data.raw_status.mv / 1000).toFixed(3) + " V" : "—";
   rail.textContent = `+5V: ${mv}`;
 
@@ -816,6 +820,39 @@ async function runSafeDiag(diagnostic) {
     return;
   }
   out.textContent = `$ diag ${diagnostic}  [ticket ${data.data.ident || "?"} rc=${data.data.status}]\n\n${data.data.output || ""}`;
+  refreshBoardStatus();
+}
+
+async function configureTriggerMode(kind) {
+  const out = document.getElementById("v4-diag-output");
+  const isMicOnly = kind === "mic_only";
+  const url = isMicOnly ? "/api/v2/board/configure-mic-only" : "/api/v2/board/configure-optical-pilot";
+  const body = isMicOnly
+    ? { confirm_mic_only: true, preset: "t1_a" }
+    : { confirm_optical_pilot: true, path_hundredths_mm: 4079 };
+  if (out) {
+    out.textContent = `Configuring ${isMicOnly ? "Step 2b Audio-Only T1-A (beam=off)" : "Step 2a Optical-Only (40.79 mm, mic=off)"} in RAM…`;
+  }
+  const { data } = await fetchJson(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (out) {
+    if (!data || !data.ok) {
+      out.textContent = `Trigger mode config ERROR: ${(data && data.message) || JSON.stringify(data)}`;
+    } else {
+      const d = data.data || {};
+      const lines = [
+        isMicOnly
+          ? `Configured 2b MIC_ONLY (${d.preset || "t1_a"}, beam_off=${Boolean(d.beam_off)}):`
+          : `Configured 2a OPTICAL_ONLY (40.79 mm, mic=off):`,
+        d.output || "",
+      ];
+      if (d.custom_output) lines.push(d.custom_output);
+      out.textContent = lines.filter(Boolean).join("\n\n");
+    }
+  }
   refreshBoardStatus();
 }
 

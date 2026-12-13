@@ -123,10 +123,38 @@ ALLOWED_DIAGNOSTIC_COMMANDS: Dict[str, str] = {
 }
 
 # Fixed, argument-free queries only. Supervised diagnostics include actions such as camera triggers.
-_IDLE_READBACKS = {"shot_cfg": "shot cfg", "beam": "beam"}
+_IDLE_READBACKS = {
+    "shot_cfg": "shot cfg",
+    "beam": "beam",
+    "shot_mic": "shot mic",
+    "shot_pat_custom": "shot pat custom",
+}
 _SAFETY_STOPS = frozenset(("strobe live off", "shot disarm", "beam off"))
 
 _READ_ONLY_SINGLE_CMDS = frozenset({"id", "stat", "pins", "shot", "strobe", "beam", "detect", "cam", "upd"})
+
+# Verified T1-A 13-pulse 10 us beam-off audio-only pattern (`VISION_IMPROVEMENT_TEST_PLAN.md` §3.5 / cli_optical_test.c).
+# Low gaps = rise_interval - 10 us, split into <= 95-char ticketed CLI lines.
+T1_A_CUSTOM_COMMANDS: Tuple[Tuple[str, str], ...] = (
+    (
+        "shot pat custom 10 810 10 800 10 1050 10 1190 10 2000 10",
+        r"^custom\s*:\s*count=6\b",
+    ),
+    (
+        "shot pat custom add 2520 10 1810 10 2340 10 4630 10",
+        r"^custom\s*:\s*count=10\b",
+    ),
+    (
+        "shot pat custom add 3410 10 6950 10 7230 10",
+        r"^custom\s*:\s*count=13\s+span=34870 us\b.*34860\(10\)",
+    ),
+)
+T1_OPT_GAPS_COMMAND = "shot pat gaps 40 58 58 58"
+MIC_ONLY_PRESETS = frozenset({"t1_a", "driver", "iron", "wedge", "short", "mixed", "putter"})
+_MIC_ONLY_LIVE_ACK_RE = re.compile(
+    r"^shot SETTLING \(LIVE, mic warmup, detection beam OFF\)\.\s*$",
+    re.MULTILINE,
+)
 
 
 def _is_readonly_cli_command(command: str) -> bool:
@@ -136,7 +164,7 @@ def _is_readonly_cli_command(command: str) -> bool:
         return False
     if len(tokens) == 1 and tokens[0] in _READ_ONLY_SINGLE_CMDS:
         return True
-    if tokens == ["strobe", "live"] or tokens == ["shot", "last"]:
+    if tokens in (["strobe", "live"], ["shot", "last"], ["shot", "cfg"], ["shot", "mic"], ["shot", "pat", "custom"]):
         return True
     if len(tokens) >= 2 and tokens[:2] == ["strobe", "prof"]:
         return True
@@ -1043,7 +1071,10 @@ class BoardDaemonCore:
         self.leases.authorize(peer, LeaseKind.MONITOR)
         name = params.get("diagnostic")
         if set(params) != {"diagnostic"} or not isinstance(name, str) or name not in _IDLE_READBACKS:
-            raise LeaseError("INVALID_DIAGNOSTIC", "Expected only diagnostic=shot_cfg or beam")
+            raise LeaseError(
+                "INVALID_DIAGNOSTIC",
+                f"Expected diagnostic in {', '.join(sorted(_IDLE_READBACKS))}",
+            )
         # Never preempt an owner or acquire SUPERVISED_CAL: its handover sends shot disarm.
         if self.leases.is_monitor_paused() or self.leases.shot_armed or self.leases.armed_live:
             raise LeaseError("LEASE_BUSY", "Readback requires an idle board with no exclusive lease")
@@ -1057,43 +1088,62 @@ class BoardDaemonCore:
             raise LeaseError("BOARD_NOT_READY", "Readback requires a healthy RUNNING board")
         if self._fresh_live_attestation_valid:
             raise LeaseError("LEASE_BUSY", "Readback unavailable during live attestation")
-        if name == "shot_cfg" and not self._capabilities.detected_dry_pass_arm:
-            raise LeaseError("CAPABILITY_UNAVAILABLE", "shot cfg requires Protocol 5")
+        if name in ("shot_cfg", "shot_mic", "shot_pat_custom") and not self._capabilities.detected_dry_pass_arm:
+            raise LeaseError("CAPABILITY_UNAVAILABLE", f"{name} requires Protocol 5")
         result = self._run_ticketed_cli_locked(_IDLE_READBACKS[name], intent=f"diag_{name}")
         output = result["output"]
         if not _cli_result_ok_clean(result):
             raise LeaseError("READBACK_FAILED", output.strip() or result["why"] or "Incomplete CLI response")
         if name == "shot_cfg":
             valid = re.search(r"^shot cfg\s*:\s*hand=(RH|LH)\b.*\bpath=\d+(?:\.\d+)? mm", output, re.MULTILINE)
-        else:
+        elif name == "beam":
             valid = re.search(r"^beam\s*:\s*(ON|off)\b", output, re.MULTILINE) and re.search(
                 r"^duty\s*:\s*\d+(?:\.\d+)?\s*%", output, re.MULTILINE
             )
+        elif name == "shot_mic":
+            valid = re.search(r"^mic mode\s*:", output, re.MULTILINE)
+        else:
+            valid = re.search(r"^custom\s*:\s*(?:empty|count=\d+\b)", output, re.MULTILINE)
         if not valid:
             raise LeaseError("READBACK_FAILED", f"Unexpected {name} response: {output.strip() or 'empty'}")
         return {"ok": True, "data": result}
 
-    def _configure_optical_pilot_locked(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Set the optical-only pilot in RAM while the supervised owner holds the UART lock."""
-        path = params.get("path_hundredths_mm")
-        if (set(params) != {"path_hundredths_mm", "confirm_optical_pilot"}
-                or params.get("confirm_optical_pilot") is not True or type(path) is not int or not 1 <= path <= 100000):
-            raise LeaseError("INVALID_PARAMS", "Confirm optical pilot and supply 1..100000 hundredths of a mm")
+    def _preflight_supervised_config_locked(self) -> None:
         if (self.leases.shot_armed or self.leases.armed_live or self._supervised_live_dirty
                 or self._reconcile_latch_live_uncertain or self.journal.unresolved_records()):
             raise LeaseError("BOARD_NOT_READY", "Resolve outstanding board operations before configuring detection")
         status = self._poll_status_locked(force_fresh=True)
         if status["stale"] or status["fault_code"] or status["power_state"] != "RUNNING" or self.leases.reconcile_required:
             raise LeaseError("BOARD_NOT_READY", "A healthy RUNNING board is required")
+
+    def _run_checked_config_cli_locked(self, command: str, pattern: str, *, intent: str) -> Dict[str, Any]:
+        res = self._run_ticketed_cli_locked(command, intent=intent)
+        if not _cli_result_ok_clean(res) or not re.search(pattern, res["output"], re.MULTILINE):
+            raise LeaseError(
+                "PILOT_UNVERIFIED",
+                f"{command}: {res['output'].strip() or res['why']}; "
+                "settings may be partially applied; check shot cfg before proceeding",
+            )
+        return res
+
+    def _configure_optical_pilot_locked(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Set the optical-only pilot in RAM while the supervised owner holds the UART lock."""
+        allowed_keys = {"path_hundredths_mm", "confirm_optical_pilot", "gaps_preset"}
+        path = params.get("path_hundredths_mm")
+        gaps_preset = params.get("gaps_preset")
+        if (not set(params).issubset(allowed_keys)
+                or params.get("confirm_optical_pilot") is not True
+                or type(path) is not int or not 1 <= path <= 100000):
+            raise LeaseError("INVALID_PARAMS", "Confirm optical pilot and supply 1..100000 hundredths of a mm")
+        if gaps_preset is not None and (not isinstance(gaps_preset, str) or gaps_preset not in ("default", "t1_opt")):
+            raise LeaseError("INVALID_PARAMS", "gaps_preset must be 'default' or 't1_opt'")
+        self._preflight_supervised_config_locked()
         if not self._capabilities.shot_mic_telemetry:
             raise LeaseError("CAPABILITY_UNAVAILABLE", "Optical pilot requires firmware 1.72 or newer")
 
-        def checked(command: str, pattern: str) -> Dict[str, Any]:
-            res = self._run_ticketed_cli_locked(command, intent="optical_pilot")
-            if not _cli_result_ok_clean(res) or not re.search(pattern, res["output"], re.MULTILINE):
-                raise LeaseError("PILOT_UNVERIFIED", f"{command}: {res['output'].strip() or res['why']}; "
-                                 "settings may be partially applied; check shot cfg before proceeding")
-            return res
+        checked = lambda command, pattern: self._run_checked_config_cli_locked(
+            command, pattern, intent="optical_pilot"
+        )
 
         live = checked("strobe live", r"^\s*live\s*:\s*OFF\b")
         if _RE_LIVE_ARMED.search(live["output"]):
@@ -1103,11 +1153,90 @@ class BoardDaemonCore:
         self._invalidate_live_attestation_locked()
         self._live_applied_beam_duty_pct = None
         mm = f"{path // 100}.{path % 100:02d}"
+        if gaps_preset == "t1_opt":
+            checked(T1_OPT_GAPS_COMMAND, r"^gaps\(\d+\)\s*:\s*40\.0\s+58\.0\s+58\.0\s+58\.0\b")
+        elif gaps_preset == "default":
+            checked("shot pat gaps default", r"^gaps\(\d+\)\s*:")
         checked("shot cfg clip hybrid", r"^shot cfg updated \(runtime-only; not persisted in flash\)\.")
         checked("shot mic off", r"^shot mic updated \(runtime-only\): off\b")
         checked(f"detect path {mm}", rf"^beam path <- {re.escape(mm)} mm\s*$")
         result = checked("shot cfg", rf"^shot cfg\s*:.*\bclip=hybrid\b.*\bmic=off path={re.escape(mm)} mm\s*$")
         return {"ok": True, "data": result}
+
+    def _configure_mic_only_locked(self, params: Dict[str, Any]) -> Dict[str, Any]:
+        """Configure Firmware 1.74 genuine beam-off MIC_ONLY (+ optional T1-A CUSTOM pattern) in RAM."""
+        allowed_keys = {"confirm_mic_only", "preset", "mic_min_dev", "mic_snr_mult", "mic_rise_max_us"}
+        if not set(params).issubset(allowed_keys) or params.get("confirm_mic_only") is not True:
+            raise LeaseError("INVALID_PARAMS", "confirm_mic_only=true and valid mic_only parameters required")
+        preset = params.get("preset", "t1_a")
+        if not isinstance(preset, str) or preset not in MIC_ONLY_PRESETS:
+            raise LeaseError("INVALID_PARAMS", f"preset must be one of: {', '.join(sorted(MIC_ONLY_PRESETS))}")
+
+        mdev = params.get("mic_min_dev")
+        snr = params.get("mic_snr_mult")
+        rise = params.get("mic_rise_max_us")
+        if (snr is not None and mdev is None) or (rise is not None and (mdev is None or snr is None)):
+            raise LeaseError("INVALID_PARAMS", "mic_min_dev, mic_snr_mult, and mic_rise_max_us must be supplied in positional order")
+        if mdev is not None and (type(mdev) is not int or not (12 <= mdev <= 2000)):
+            raise LeaseError("INVALID_PARAMS", "mic_min_dev must be integer 12..2000 codes")
+        if snr is not None and (type(snr) is not int or not (3 <= snr <= 32)):
+            raise LeaseError("INVALID_PARAMS", "mic_snr_mult must be integer 3..32")
+        if rise is not None and (type(rise) is not int or not (100 <= rise <= 20000)):
+            raise LeaseError("INVALID_PARAMS", "mic_rise_max_us must be integer 100..20000 us")
+
+        self._preflight_supervised_config_locked()
+        if not self._capabilities.mic_only_beam_off:
+            raise LeaseError(
+                "CAPABILITY_UNAVAILABLE",
+                "Genuine beam-off MIC_ONLY requires firmware 1.74+ (CAP_F_MIC_ONLY_BEAM_OFF)",
+            )
+
+        checked = lambda command, pattern: self._run_checked_config_cli_locked(
+            command, pattern, intent="mic_only"
+        )
+
+        live = checked("strobe live", r"^\s*live\s*:\s*OFF\b")
+        if _RE_LIVE_ARMED.search(live["output"]):
+            raise LeaseError("BOARD_NOT_READY", "LIVE mode is not confirmed off")
+        checked("shot", r"^shot state\s*:\s*IDLE \(dry\)\s*$")
+        checked("beam", r"^beam\s*:\s*off\s*$")
+        self._invalidate_live_attestation_locked()
+        self._live_applied_beam_duty_pct = None
+
+        pat_name = "custom" if preset == "t1_a" else preset
+        custom_out = ""
+        if preset == "t1_a":
+            for cmd, pat in T1_A_CUSTOM_COMMANDS:
+                checked(cmd, pat)
+        checked(
+            f"shot mic only {pat_name}",
+            rf"^shot mic updated \(runtime-only\):\s*only\({re.escape(pat_name)},beam=off\)",
+        )
+        if mdev is not None:
+            thresh_cmd = f"shot mic thresh {mdev}"
+            if snr is not None:
+                thresh_cmd += f" {snr}"
+            if rise is not None:
+                thresh_cmd += f" {rise}"
+            checked(thresh_cmd, r"^shot mic updated \(runtime-only\):")
+
+        cfg_res = checked("shot cfg", rf"^shot cfg\s*:.*\bmic=only\({re.escape(pat_name)},beam=off\)")
+        if preset == "t1_a":
+            cust_res = checked(
+                "shot pat custom",
+                r"^custom\s*:\s*count=13\s+span=34870 us\b.*34860\(10\)",
+            )
+            custom_out = cust_res["output"]
+        return {
+            "ok": True,
+            "data": {
+                **cfg_res,
+                "preset": preset,
+                "pattern": pat_name,
+                "beam_off": True,
+                "custom_output": custom_out,
+            },
+        }
 
     def _once_status_locked(self, now: int) -> Optional[Dict[str, Any]]:
         run = self._live_once
@@ -1494,7 +1623,7 @@ class BoardDaemonCore:
                     # connection. An ambiguous web response cannot authorize an arm.
                     self._once_phase_locked(run, "confirm", 30)
                     return {"ok": True, "data": {"awaiting_confirmation": True}}
-                if run and op in ("set_beam_duty", "trigger_dry_test", "configure_optical_pilot", "run_diagnostic"):
+                if run and op in ("set_beam_duty", "trigger_dry_test", "configure_optical_pilot", "configure_mic_only", "run_diagnostic"):
                     raise LeaseError("LEASE_BUSY", "Stop the one-shot session before changing board settings")
                 if run and op in ("reconcile", "disarm_shot", "disarm_live_for_sleep", "set_cameras_ready"):
                     if op == "set_cameras_ready" and params.get("ready") is not False:
@@ -2152,6 +2281,18 @@ class BoardDaemonCore:
                             "Live strobe arming requires WP5 Checkpoint 3 (1.63+) and fresh non-expired verify_live_readiness attestation",
                         )
                     enable_beam_for_dry = (not live) and params.get("enable_beam_for_dry") is True
+                    mic_only_beam_off_dry = False
+                    if enable_beam_for_dry and self._capabilities.mic_only_beam_off:
+                        cfg_res = self._run_ticketed_cli_locked("shot cfg", intent="arm_shot_check_mic_mode")
+                        cfg_out = str(cfg_res.get("output", ""))
+                        if not _cli_result_ok_clean(cfg_res) or not re.search(r"^shot cfg\s*:", cfg_out, re.MULTILINE):
+                            raise LeaseError(
+                                "READBACK_FAILED",
+                                cfg_out.strip() or str(cfg_res.get("why") or "Failed to read shot cfg before dry arm"),
+                            )
+                        if re.search(r"\bmic=only\(", cfg_out):
+                            enable_beam_for_dry = False
+                            mic_only_beam_off_dry = True
                     explicit_duty = "beam_duty_pct" in params and params["beam_duty_pct"] is not None
                     eff_duty_pct = self._beam_duty_pct
                     if explicit_duty:
@@ -2236,10 +2377,18 @@ class BoardDaemonCore:
                         self.leases.flag_reconcile_required("Shot ARM acknowledgment lost")
                         raise
                     out_text = cli_res["output"]
+                    mic_only_live_ack = bool(
+                        live
+                        and self._capabilities.mic_only_beam_off
+                        and _MIC_ONLY_LIVE_ACK_RE.search(out_text)
+                    )
                     if run and (self._clock_ms() >= run.deadline_ms or not _cli_result_ok_clean(cli_res)
                                 or cli_res["session"] != run.session
-                                or not re.search(rf"^shot SETTLING \(LIVE, .*gate level {run.solved_level},",
-                                                 cli_res["output"], re.MULTILINE)):
+                                or not (
+                                    mic_only_live_ack
+                                    or re.search(rf"^shot SETTLING \(LIVE, .*gate level {run.solved_level},",
+                                                 out_text, re.MULTILINE)
+                                )):
                         self._end_once_locked()
                         raise LeaseError("ARM_UNVERIFIED", "Single-shot arm acknowledgement invalid; not retrying")
                     if not _cli_result_ok_clean(cli_res):
@@ -2278,15 +2427,24 @@ class BoardDaemonCore:
                     self.leases.armed_generation += 1
                     self._armed_at_ms = self._clock_ms()
                     self._armed_seen_ready_high = False
+                    mic_only_active = mic_only_beam_off_dry or mic_only_live_ack
                     reported_duty = (
-                        self._live_applied_beam_duty_pct
-                        if live
-                        else (eff_duty_pct if enable_beam_for_dry else None)
+                        0
+                        if mic_only_active
+                        else (
+                            self._live_applied_beam_duty_pct
+                            if live
+                            else (eff_duty_pct if enable_beam_for_dry else None)
+                        )
                     )
                     duty_verified = (
-                        (self._live_applied_beam_duty_pct == eff_duty_pct)
-                        if live
-                        else bool(enable_beam_for_dry)
+                        True
+                        if mic_only_active
+                        else (
+                            (self._live_applied_beam_duty_pct == eff_duty_pct)
+                            if live
+                            else bool(enable_beam_for_dry)
+                        )
                     )
                     return {
                         "ok": True,
@@ -2296,6 +2454,7 @@ class BoardDaemonCore:
                             "beam_duty_pct": reported_duty,
                             "requested_beam_duty_pct": eff_duty_pct,
                             "beam_duty_verified": duty_verified,
+                            "mic_only_beam_off": mic_only_active,
                             "arm_ack_monotonic_ns": time.monotonic_ns(),
                             "cli_ident": cli_res["ident"],
                             "output": out_text,
@@ -2492,7 +2651,7 @@ class BoardDaemonCore:
                         self._invalidate_live_attestation_locked()
                     return {"ok": True, "data": res}
 
-                if op in ("run_supervised_cli", "configure_optical_pilot"):
+                if op in ("run_supervised_cli", "configure_optical_pilot", "configure_mic_only"):
                     self.leases.authorize(peer, LeaseKind.SUPERVISED_CAL)
                     if (
                         self.leases.exclusive_lease is None
@@ -2502,6 +2661,8 @@ class BoardDaemonCore:
                         raise LeaseError("LEASE_REQUIRED", "SUPERVISED_CAL lease required")
                     if op == "configure_optical_pilot":
                         return self._configure_optical_pilot_locked(params)
+                    if op == "configure_mic_only":
+                        return self._configure_mic_only_locked(params)
                     cmd = str(params.get("command", ""))
                     intent = str(params.get("intent", "supervised_cal"))
                     # Procedural 30% open-load guard when caller supplies staircase readback

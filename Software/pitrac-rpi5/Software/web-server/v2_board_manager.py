@@ -35,6 +35,8 @@ ALLOWED_DIAGNOSTICS: Dict[str, str] = {
     "pins": "pins",
     "shot": "shot",
     "shot_cfg": "shot cfg",
+    "shot_mic": "shot mic",
+    "shot_pat_custom": "shot pat custom",
     "shot_last": "shot last",
     "strobe": "strobe",
     "strobe_live": "strobe live",
@@ -344,7 +346,7 @@ class V2BoardManager:
         sock = None
         try:
             sock = self._open_session_socket(timeout_sec=timeout_sec)
-            if diag_key in ("shot_cfg", "beam"):
+            if diag_key in ("shot_cfg", "beam", "shot_mic", "shot_pat_custom"):
                 return self._call_on_socket(sock, "read_idle_diagnostic", {"diagnostic": diag_key})
             lease_resp = self._call_on_socket(sock, "acquire_lease", {"kind": "SUPERVISED_CAL"})
             if not lease_resp.get("ok"):
@@ -415,6 +417,114 @@ class V2BoardManager:
     def request_idle_poweroff(self, *, confirm_poweroff: bool = False) -> Dict[str, Any]:
         """Request orderly Pi+board idle poweroff via pitrac-boardd's least-privilege polkit boundary."""
         return self._call("request_idle_poweroff", {"confirm_poweroff": bool(confirm_poweroff)})
+
+    def configure_optical_pilot(
+        self,
+        *,
+        path_hundredths_mm: int = 4079,
+        confirm_optical_pilot: bool = False,
+        gaps_preset: Optional[str] = None,
+        timeout_sec: float = 25.0,
+    ) -> Dict[str, Any]:
+        """Configure OPTICAL_ONLY RAM detection settings on one SUPERVISED_CAL lease."""
+        if confirm_optical_pilot is not True or type(path_hundredths_mm) is not int or not (1 <= path_hundredths_mm <= 100000):
+            return {
+                "ok": False,
+                "error": "INVALID_PARAMS",
+                "message": "confirm_optical_pilot=true and integer path_hundredths_mm (1..100000) required",
+            }
+        if gaps_preset is not None and (not isinstance(gaps_preset, str) or gaps_preset not in ("default", "t1_opt")):
+            return {
+                "ok": False,
+                "error": "INVALID_PARAMS",
+                "message": "gaps_preset must be 'default' or 't1_opt'",
+            }
+        sock = None
+        try:
+            sock = self._open_session_socket(timeout_sec=timeout_sec)
+            lease_resp = self._call_on_socket(sock, "acquire_lease", {"kind": "SUPERVISED_CAL"})
+            if not lease_resp.get("ok"):
+                return lease_resp
+            lease_id = lease_resp["data"]["lease_id"]
+            try:
+                params: Dict[str, Any] = {
+                    "confirm_optical_pilot": True,
+                    "path_hundredths_mm": path_hundredths_mm,
+                }
+                if gaps_preset is not None:
+                    params["gaps_preset"] = gaps_preset
+                return self._call_on_socket(sock, "configure_optical_pilot", params)
+            finally:
+                try:
+                    self._call_on_socket(sock, "release_lease", {"lease_id": lease_id})
+                except Exception:
+                    pass
+        except BoardDaemonUnavailableError as exc:
+            return {"ok": False, "error": "BOARD_UNAVAILABLE", "message": str(exc)}
+        finally:
+            if sock is not None:
+                sock.close()
+
+    def configure_mic_only(
+        self,
+        *,
+        preset: str = "t1_a",
+        confirm_mic_only: bool = False,
+        mic_min_dev: Optional[int] = None,
+        mic_snr_mult: Optional[int] = None,
+        mic_rise_max_us: Optional[int] = None,
+        timeout_sec: float = 25.0,
+    ) -> Dict[str, Any]:
+        """Configure Firmware 1.74 genuine beam-off MIC_ONLY (+ T1-A) on one SUPERVISED_CAL lease."""
+        if confirm_mic_only is not True:
+            return {
+                "ok": False,
+                "error": "CONFIRMATION_REQUIRED",
+                "message": "Explicit confirm_mic_only=true is required",
+            }
+        if not isinstance(preset, str) or preset not in ("t1_a", "driver", "iron", "wedge", "short", "mixed", "putter"):
+            return {
+                "ok": False,
+                "error": "INVALID_PARAMS",
+                "message": "preset must be one of t1_a, driver, iron, wedge, short, mixed, putter",
+            }
+        params: Dict[str, Any] = {"confirm_mic_only": True, "preset": preset}
+        for k, v, lo, hi in (
+            ("mic_min_dev", mic_min_dev, 12, 2000),
+            ("mic_snr_mult", mic_snr_mult, 3, 32),
+            ("mic_rise_max_us", mic_rise_max_us, 100, 20000),
+        ):
+            if v is not None:
+                if type(v) is not int or not (lo <= v <= hi):
+                    return {"ok": False, "error": "INVALID_PARAMS", "message": f"{k} must be integer {lo}..{hi}"}
+                params[k] = v
+        if ("mic_snr_mult" in params and "mic_min_dev" not in params) or (
+            "mic_rise_max_us" in params and ("mic_min_dev" not in params or "mic_snr_mult" not in params)
+        ):
+            return {
+                "ok": False,
+                "error": "INVALID_PARAMS",
+                "message": "mic_min_dev, mic_snr_mult, and mic_rise_max_us must be supplied in order",
+            }
+        sock = None
+        try:
+            sock = self._open_session_socket(timeout_sec=timeout_sec)
+            lease_resp = self._call_on_socket(sock, "acquire_lease", {"kind": "SUPERVISED_CAL"})
+            if not lease_resp.get("ok"):
+                return lease_resp
+            lease_id = lease_resp["data"]["lease_id"]
+            try:
+                return self._call_on_socket(sock, "configure_mic_only", params)
+            finally:
+                try:
+                    self._call_on_socket(sock, "release_lease", {"lease_id": lease_id})
+                except Exception:
+                    pass
+        except BoardDaemonUnavailableError as exc:
+            return {"ok": False, "error": "BOARD_UNAVAILABLE", "message": str(exc)}
+        finally:
+            if sock is not None:
+                sock.close()
 
     def preview_strobe_profile(
         self,

@@ -3851,6 +3851,57 @@ class V174FakeBoardPort(FakeBoardPort):
         self.auth_nonce = 0
         self.used_nonces: set[int] = set()
         self.shot_ext_payload: bytes | None = None
+        self.beam_on = False
+        self.beam_duty_pct = 25
+        self.clip_mode = "lut"
+        self.detect_path_mm = 39.90
+        self.mic_mode = "off"
+        self.mic_pat = "driver"
+        self.custom_rises: list[int] = []
+        self.custom_widths: list[int] = []
+        self.gaps_mm = [54.0, 60.0, 96.0, 58.0]
+        self.live_armed = False
+        self.solved_level = 437
+        self.cli_overrides.update(
+            {
+                "strobe live": "live     : OFF -- last ended: none\n",
+                "shot": "shot state : IDLE (dry)\n",
+                "beam duty 15": "duty <- 15.00 %  (level 216 of 1440, on the pin)\n",
+                "strobe cal 9.0": (
+                    "SOLVED: level 437 (42.68 %, TP3 nominal 5.29 V) for 9.00 A.\n"
+                    "  confirmation mean 8.999 A (-0.0 %) over 3 pulses: every pulse within 5 % -- PASS\n"
+                    "  Gate left at level 437. RAM only -- nothing is saved.\n"
+                    "  Session cap: level 462 (45.12 %, TP3 nominal 5.60 V).\n"
+                ),
+                "adc 0 4096": "ch0 = 14  (0.0113 V at pin, n=4096)\n",
+                "strobe pulse 20": "  pulse  1: 0.25 A plateau   peak 0.29 A\n",
+            }
+        )
+
+    def _custom_summary(self) -> str:
+        if not self.custom_widths:
+            return "custom   : empty\n"
+        span = (self.custom_rises[-1] + self.custom_widths[-1]) if self.custom_rises else 0
+        charge = sum(self.custom_widths) * 0.009
+        pairs = ",".join(f"{r}({w})" for r, w in zip(self.custom_rises, self.custom_widths))
+        return f"custom   : count={len(self.custom_widths)} span={span} us charge={charge:.3f} mC  t_rise={pairs} us\n"
+
+    def _mic_field(self) -> str:
+        if self.mic_mode == "only":
+            return f"only({self.mic_pat},beam=off)"
+        return self.mic_mode
+
+    def _sync_dynamic_cli_overrides(self) -> None:
+        self.cli_overrides["beam"] = (
+            f"beam     : {'ON' if self.beam_on else 'off'}\n"
+            f"duty     : {self.beam_duty_pct:.2f} %\n"
+        )
+        self.cli_overrides["shot pat custom"] = self._custom_summary()
+        self.cli_overrides["shot mic"] = f"mic mode   : {self._mic_field()}\n"
+        self.cli_overrides["shot cfg"] = (
+            f"shot cfg : hand=RH mode=lut xref=45.00 mm hpf=track clip={self.clip_mode} "
+            f"mic={self._mic_field()} path={self.detect_path_mm:.2f} mm\n"
+        )
 
     def _encode_sup_status_body(self) -> bytes:
         return struct.pack(
@@ -3883,6 +3934,127 @@ class V174FakeBoardPort(FakeBoardPort):
         )
 
     def _handle(self, f: pl.Frame) -> None:
+        if f.type == pl.CLI:
+            s, t = struct.unpack_from("<II", f.payload, 0)
+            line = f.payload[8:].decode("ascii")
+            if line not in self.cli_overrides or line in (
+                "beam on",
+                "beam off",
+                "shot arm",
+                "shot arm live",
+                "shot disarm",
+                "shot cfg",
+                "shot mic",
+                "shot pat custom",
+                "shot cfg clip hybrid",
+                "shot mic off",
+                "shot pat gaps default",
+                "strobe live on confirm",
+                "strobe live off",
+            ) or line.startswith(("beam duty ", "detect path ", "shot pat custom ", "shot pat gaps ", "shot mic only ", "shot mic thresh ")):
+                self._sync_dynamic_cli_overrides()
+                if line == "beam on":
+                    self.beam_on = True
+                elif line == "beam off":
+                    self.beam_on = False
+                elif line.startswith("beam duty "):
+                    self.beam_duty_pct = int(line.split()[-1])
+                    self.cli_overrides[line] = f"duty <- {self.beam_duty_pct}.00 %  (level 216 of 1440, on the pin)\n"
+                elif line == "strobe live on confirm":
+                    self.live_armed = True
+                    live_status = (
+                        f"live     : *** ARMED *** for 12 s; idle exit in 288 s\n"
+                        f"watchdog : off: not armed with a Pi powered (a reset would cut its power)\n"
+                        f"staircase: proven to level {self.solved_level} (42.68 %); may raise to 462\n"
+                        f"cap      : level 462 (45.12 %), from 'strobe cal': where the\n"
+                        f"may fire : yes\n"
+                        f"cal      : 9.00 A -> level {self.solved_level} (42.68 %), confirmation mean 8.999 A, within 5 %.\n"
+                    )
+                    self.cli_overrides["strobe live"] = live_status
+                    self.cli_overrides["strobe"] = (
+                        "strobe   : *** LIVE *** -- pulses fire WITH the gate setpoint\n"
+                        "rail     : up (state RUNNING)   fault none   pi PRESENT\n"
+                        "GPIO27   : SIO output, driven 0, pad 0  -> U5 pulse limiter armed\n"
+                        "A7       : GPIO12 ready LED on SIO (on/off); slice 6 belongs to the gate DAC\n"
+                        f"gate DAC : level {self.solved_level} of 1024 (42.68 %)   hw compare {self.solved_level}   GPIO28 PWM\n"
+                        "engine   : idle   PIO0 SM1 @ 1 MHz, offset 0, DMA ch 1   GPIO25 SIO, pad 0\n"
+                        + live_status
+                    )
+                elif line == "strobe live off":
+                    self.live_armed = False
+                    self.cli_overrides["strobe live"] = "live     : OFF -- last ended: cli\n"
+                    self.cli_overrides["strobe"] = "strobe   : DRY -- live off\n"
+                    self.cli_overrides[line] = "live OFF: gate 0, engine stopped, GPIO25 low. Watchdog now off.\n"
+                elif line == "shot cfg clip hybrid":
+                    self.clip_mode = "hybrid"
+                    self.cli_overrides[line] = "shot cfg updated (runtime-only; not persisted in flash).\n"
+                elif line == "shot mic off":
+                    self.mic_mode = "off"
+                    self.cli_overrides[line] = "shot mic updated (runtime-only): off\n"
+                elif line.startswith("shot mic only "):
+                    pat = line.split()[-1]
+                    if pat == "custom" and not self.custom_widths:
+                        self.cli_overrides[line] = "REFUSED: custom profile empty/invalid; set 'shot pat custom ...' first.\n"
+                    else:
+                        self.mic_mode = "only"
+                        self.mic_pat = pat
+                        self.cli_overrides[line] = f"shot mic updated (runtime-only): only({pat},beam=off)  thresh=120/6x/4000us\n"
+                elif line.startswith("shot mic thresh "):
+                    self.cli_overrides[line] = f"shot mic updated (runtime-only): {self._mic_field()}\n"
+                elif line.startswith("detect path "):
+                    self.detect_path_mm = float(line.split()[-1])
+                    self.cli_overrides[line] = f"beam path <- {self.detect_path_mm:.2f} mm\n"
+                elif line == "shot pat gaps default":
+                    self.gaps_mm = [54.0, 60.0, 96.0, 58.0]
+                    self.cli_overrides[line] = "gaps(4)  : 54.0 60.0 96.0 58.0 mm\n"
+                elif line.startswith("shot pat gaps "):
+                    self.gaps_mm = [float(tok) for tok in line.split()[3:]]
+                    self.cli_overrides[line] = "gaps(%d)  : %s mm\n" % (
+                        len(self.gaps_mm),
+                        " ".join(f"{g:.1f}" for g in self.gaps_mm),
+                    )
+                elif line.startswith("shot pat custom "):
+                    toks = line.split()[3:]
+                    if toks == ["clear"]:
+                        self.custom_rises.clear()
+                        self.custom_widths.clear()
+                        self.cli_overrides[line] = "custom profile cleared.\n"
+                    elif toks and toks[0] == "add":
+                        vals = [int(x) for x in toks[1:]]
+                        for i in range(0, len(vals), 2):
+                            gap, w = vals[i], vals[i + 1]
+                            next_r = self.custom_rises[-1] + self.custom_widths[-1] + gap
+                            self.custom_rises.append(next_r)
+                            self.custom_widths.append(w)
+                        self.cli_overrides[line] = self._custom_summary()
+                    else:
+                        vals = [int(x) for x in toks]
+                        self.custom_rises = [0]
+                        self.custom_widths = [vals[0]]
+                        for i in range(1, len(vals), 2):
+                            gap, w = vals[i], vals[i + 1]
+                            next_r = self.custom_rises[-1] + self.custom_widths[-1] + gap
+                            self.custom_rises.append(next_r)
+                            self.custom_widths.append(w)
+                        self.cli_overrides[line] = self._custom_summary()
+                elif line == "shot arm":
+                    if self.mic_mode == "only" and self.beam_on:
+                        self.cli_overrides[line] = "REFUSED: cannot arm dry shot (beam=1).\n"
+                    elif self.mic_mode == "only":
+                        self.cli_overrides[line] = "shot SETTLING (dry only, mic warmup, detection beam OFF).\n"
+                    else:
+                        self.cli_overrides[line] = "shot ARMED (dry only, hand RH, mode lut).\n"
+                elif line == "shot arm live":
+                    if self.mic_mode == "only":
+                        if self.beam_on:
+                            self.cli_overrides[line] = "REFUSED: cannot arm live shot (beam=1).\n"
+                        else:
+                            self.cli_overrides[line] = "shot SETTLING (LIVE, mic warmup, detection beam OFF).\n"
+                    else:
+                        self.cli_overrides[line] = (
+                            f"shot SETTLING (LIVE, 500 ms HPF_TRACK settle -> armed track, gate level {self.solved_level}, hand RH, mode lut).\n"
+                        )
+                self._sync_dynamic_cli_overrides()
         if f.type == pl.CAPS:
             self._reply(
                 f.type,
@@ -4409,6 +4581,157 @@ class TestFirmwareV174AdditiveOpcodes(unittest.TestCase):
             self.assertTrue(mcu.sup_cancel_calls)
             self.assertEqual(mcu.sup_state, 4)  # TERMINAL
             self.assertTrue(bool(mcu.auth_flags & 0x80))
+
+    def test_v174_configure_mic_only_t1a_and_beam_off_arming(self) -> None:
+        # 1) Pre-1.74 refuses configure_mic_only fail-closed with CAPABILITY_UNAVAILABLE.
+        with tempfile.TemporaryDirectory() as td0:
+            port73 = FakeBoardPort(proto=5, version=(1 << 16) | 73, partitioned=True)
+            port73.cli_overrides.update(
+                {"strobe live": "live     : OFF\n", "shot": "shot state : IDLE (dry)\n", "beam": "beam     : off\n"}
+            )
+            core73 = BoardDaemonCore(lambda: pl.Link(port73, timeout=0.02, tries=2), pathlib.Path(td0) / "73")
+            core73.connect_and_reconcile()
+            lid73 = core73.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})[
+                "data"
+            ]["lease_id"]
+            ref = core73.handle_request(
+                self.web,
+                {"op": "configure_mic_only", "params": {"confirm_mic_only": True, "preset": "t1_a"}},
+            )
+            self.assertFalse(ref["ok"])
+            self.assertEqual(ref["error"], "CAPABILITY_UNAVAILABLE")
+            core73.handle_request(self.web, {"op": "release_lease", "params": {"lease_id": lid73}})
+
+        # 2) Firmware 1.74 loads exact T1-A custom profile, keeps DRY beam OFF, and accepts LIVE_ONCE MIC_ONLY ack.
+        with tempfile.TemporaryDirectory() as td1:
+            b174 = V174FakeBoardPort()
+            core = BoardDaemonCore(
+                lambda: pl.Link(b174, timeout=0.02, tries=2),
+                pathlib.Path(td1) / "174",
+                beam_duty_pct=15,
+            )
+            core.connect_and_reconcile()
+
+            sup_lid = core.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})[
+                "data"
+            ]["lease_id"]
+            bad_preset = core.handle_request(
+                self.web,
+                {"op": "configure_mic_only", "params": {"confirm_mic_only": True, "preset": "unknown"}},
+            )
+            self.assertFalse(bad_preset["ok"])
+            self.assertEqual(bad_preset["error"], "INVALID_PARAMS")
+
+            bad_order = core.handle_request(
+                self.web,
+                {"op": "configure_mic_only", "params": {"confirm_mic_only": True, "preset": "t1_a", "mic_snr_mult": 6}},
+            )
+            self.assertFalse(bad_order["ok"])
+            self.assertEqual(bad_order["error"], "INVALID_PARAMS")
+
+            res_mic = core.handle_request(
+                self.web,
+                {
+                    "op": "configure_mic_only",
+                    "params": {"confirm_mic_only": True, "preset": "t1_a", "mic_min_dev": 90, "mic_snr_mult": 6},
+                },
+            )
+            self.assertTrue(res_mic["ok"], res_mic)
+            self.assertTrue(res_mic["data"]["beam_off"])
+            self.assertEqual(res_mic["data"]["pattern"], "custom")
+            self.assertEqual(len(b174.custom_widths), 13)
+            self.assertEqual(b174.custom_rises[-1], 34860)
+            self.assertIn("shot pat custom 10 810 10 800 10 1050 10 1190 10 2000 10", b174.executed_commands)
+            self.assertIn("shot pat custom add 2520 10 1810 10 2340 10 4630 10", b174.executed_commands)
+            self.assertIn("shot pat custom add 3410 10 6950 10 7230 10", b174.executed_commands)
+            self.assertIn("shot mic only custom", b174.executed_commands)
+            self.assertIn("shot mic thresh 90 6", b174.executed_commands)
+
+            # Configure optical pilot with T1-OPT gaps preset as well
+            res_opt = core.handle_request(
+                self.web,
+                {
+                    "op": "configure_optical_pilot",
+                    "params": {"confirm_optical_pilot": True, "path_hundredths_mm": 4079, "gaps_preset": "t1_opt"},
+                },
+            )
+            self.assertTrue(res_opt["ok"], res_opt)
+            self.assertEqual(b174.gaps_mm, [40.0, 58.0, 58.0, 58.0])
+
+            # Switch back to T1-A MIC_ONLY before testing DRY + LIVE_ONCE arming
+            res_mic2 = core.handle_request(
+                self.web,
+                {"op": "configure_mic_only", "params": {"confirm_mic_only": True, "preset": "t1_a"}},
+            )
+            self.assertTrue(res_mic2["ok"], res_mic2)
+            self.assertTrue(core.handle_request(self.web, {"op": "release_lease", "params": {"lease_id": sup_lid}})["ok"])
+
+            # Idle readbacks for shot_mic and shot_pat_custom
+            r_mic = core.handle_request(self.web, {"op": "read_idle_diagnostic", "params": {"diagnostic": "shot_mic"}})
+            self.assertTrue(r_mic["ok"], r_mic)
+            self.assertIn("only(custom,beam=off)", r_mic["data"]["output"])
+            r_cust = core.handle_request(
+                self.web, {"op": "read_idle_diagnostic", "params": {"diagnostic": "shot_pat_custom"}}
+            )
+            self.assertTrue(r_cust["ok"], r_cust)
+            self.assertIn("count=13 span=34870 us", r_cust["data"]["output"])
+
+            # DRY arm_shot with enable_beam_for_dry=True MUST keep beam OFF in MIC_ONLY
+            core.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
+            core.handle_request(self.cam, {"op": "set_cameras_ready", "params": {"ready": True}})
+            cmds_before_dry = len(b174.executed_commands)
+            arm_dry = core.handle_request(
+                self.cam,
+                {"op": "arm_shot", "params": {"strobe_live": False, "enable_beam_for_dry": True}},
+            )
+            self.assertTrue(arm_dry["ok"], arm_dry)
+            self.assertTrue(arm_dry["data"]["mic_only_beam_off"])
+            self.assertEqual(arm_dry["data"]["beam_duty_pct"], 0)
+            self.assertNotIn("beam on", b174.executed_commands[cmds_before_dry:])
+            self.assertTrue(core.handle_request(self.cam, {"op": "disarm_shot"})["ok"])
+
+            # LIVE_ONCE in MIC_ONLY accepts "shot SETTLING (LIVE, mic warmup, detection beam OFF)."
+            self.assertTrue(
+                core.handle_request(
+                    self.cam,
+                    {"op": "register_live_once", "params": {"beam_duty_pct": 15, "require_ready_ball": False}},
+                )["ok"]
+            )
+            tok = core.handle_request(self.cam, {"op": "get_status"})["data"]["live_once"]["request_id"]
+            cal_lid = core.handle_request(
+                self.web,
+                {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL", "live_once_id": tok}},
+            )["data"]["lease_id"]
+            # configure_mic_only is blocked while live_once is active
+            busy_mic = core.handle_request(
+                self.web,
+                {"op": "configure_mic_only", "params": {"confirm_mic_only": True, "preset": "t1_a"}},
+            )
+            self.assertFalse(busy_mic["ok"])
+            self.assertEqual(busy_mic["error"], "LEASE_BUSY")
+
+            for c in ("beam off", "adc 0 4096", "strobe live on confirm", "strobe gate 0", "strobe pulse 20", "strobe cal 9.0"):
+                self.assertTrue(
+                    core.handle_request(self.web, {"op": "run_supervised_cli", "params": {"command": c}})["ok"], c
+                )
+            self.assertTrue(core.handle_request(self.web, {"op": "handover_live_once", "params": {"lease_id": cal_lid}})["ok"])
+            tok2 = core.handle_request(self.cam, {"op": "get_status"})["data"]["live_once"]["request_id"]
+            self.assertTrue(
+                core.handle_request(
+                    self.web,
+                    {"op": "confirm_live_once", "params": {"request_id": tok2, "confirm_one_shot": True}},
+                )["ok"]
+            )
+            self.assertTrue(core.handle_request(self.cam, {"op": "verify_live_readiness"})["data"]["attested"])
+            arm_live = core.handle_request(
+                self.cam,
+                {"op": "arm_shot", "params": {"strobe_live": True, "beam_duty_pct": 15}},
+            )
+            self.assertTrue(arm_live["ok"], arm_live)
+            self.assertTrue(arm_live["data"]["mic_only_beam_off"])
+            self.assertEqual(arm_live["data"]["beam_duty_pct"], 0)
+            self.assertTrue(core.handle_request(self.cam, {"op": "disarm_live_for_sleep"})["ok"])
+            self.assertTrue(core.handle_request(self.cam, {"op": "disarm_shot"})["ok"])
 
 
 if __name__ == "__main__":

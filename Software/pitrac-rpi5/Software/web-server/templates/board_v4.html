@@ -408,7 +408,18 @@
         <div class="flex flex-wrap items-center gap-1.5 text-xs">
           <span class="font-semibold">Idle readback (no disarm):</span>
           <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('shot_cfg')">shot cfg</button>
+          <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('shot_mic')">shot mic</button>
+          <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('shot_pat_custom')">shot pat custom</button>
           <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('beam')">beam</button>
+        </div>
+        <div class="flex flex-wrap items-center gap-1.5 text-xs">
+          <span class="font-semibold">Trigger Mode A/B (RAM, LM stopped):</span>
+          <button type="button" class="btn btn-xs btn-outline btn-primary" id="v4-trig-opt-btn" onclick="configureTriggerMode('optical')">
+            2a: Optical-Only (40.79 mm, mic=off)
+          </button>
+          <button type="button" class="btn btn-xs btn-outline btn-secondary" id="v4-trig-mic-btn" onclick="configureTriggerMode('mic_only')">
+            2b: Audio-Only T1-A (1.74 beam=off)
+          </button>
         </div>
         <p class="text-xs opacity-70">Read path, hand, pattern, HPF, clipping and mic mode with shot cfg. Beam shows the pin setting, not proof of LIVE duty. The supervised commands below can disarm.</p>
         <div class="flex flex-wrap gap-1.5">
