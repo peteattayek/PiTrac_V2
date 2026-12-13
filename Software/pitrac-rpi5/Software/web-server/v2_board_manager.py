@@ -303,6 +303,32 @@ class V2BoardManager:
     def get_hist(self) -> Dict[str, Any]:
         return self._call("get_hist")
 
+    def get_sup_status(self) -> Dict[str, Any]:
+        """Fetch fresh Firmware 1.74+ LINK_SUP_STATUS (0x08); fails closed on pre-1.74 FW."""
+        return self._call("get_sup_status")
+
+    def get_shot_ext(self) -> Dict[str, Any]:
+        """Fetch Firmware 1.74+ LINK_SHOT_EXT (0x0A) provenance & observables; fails closed on pre-1.74 FW."""
+        return self._call("get_shot_ext")
+
+    def sup_cancel(self, *, boot_session_id: int = 0, sup_session_id: int = 0) -> Dict[str, Any]:
+        """Cancel a Firmware 1.74+ supervised session and require verified SAFE_OFF_PROVEN."""
+        if (
+            type(boot_session_id) is not int
+            or boot_session_id < 0
+            or type(sup_session_id) is not int
+            or sup_session_id < 0
+        ):
+            return {
+                "ok": False,
+                "error": "INVALID_PARAMS",
+                "message": "boot_session_id and sup_session_id must be non-negative integers",
+            }
+        return self._call(
+            "sup_cancel",
+            {"boot_session_id": boot_session_id, "sup_session_id": sup_session_id},
+        )
+
     def reconcile(self) -> Dict[str, Any]:
         return self._call("reconcile")
 

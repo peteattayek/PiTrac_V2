@@ -443,10 +443,151 @@ Evaluate whether removing the IR light sheet completely (BOM, PCB area, optical 
     - `gaps_mm`: **`[40, 58, 58, 58] mm`** (`214 mm` span, 5 pulses scaled by `v_beam`) — outperforms both strictly uniform `[45, 45, 45, 45] mm` (`0.00 mm` `2×` speed ties, `0°` spin-wrap residual) and multi-key aperiodic `[39, 56, 82, 52] mm` (`0.86 mm` 3-ball near-ties): delivers **`7.69 mm`** worst-case 3-ball speed-alias separation across all 10 triplets (`0` ties `< 5 mm`), **`162.0°`** 1-turn (`360°`) spin-wrap disambiguation between gap 0 and gap 1, and a tight non-overlapping `40 mm` front spin pair (`6%` overlap).
 - **What `T1` Must Measure Head-to-Head Against Optical-Only (`Step 2`):**
   1. **Acoustic catch rate & threshold sensitivity** (`U16` `2.41 kHz` HPF, `thresh = 120` vs. tuned lower): soft chips (`10–18 m/s`), lob/pitching wedges, mid-irons, drivers, foam/practice balls, and putters (`1–6 m/s`, expected to miss or require a separate putter mode / dual-band mic).
-  2. **False-trigger & recovery rate (`1C`):** practice swings, rubber-mat club taps (baseline `< 3.2 codes` vs. `247–2,044` real hits), fat turf-first hits, ambient garage noises (claps, door slams). Note that without a light-sheet photodiode to saturate, post-shot/false-trigger recovery drops from `2.2 s` (`HPF_TRACK`) to `< 200 ms`.
+  2. **False-trigger & recovery rate (`1C`):** practice swings, rubber-mat club taps (baseline `< 3.2 codes` vs. `247–2,044` real hits), fat turf-first hits, ambient garage noises (claps, door slams). Measure whether removing photodiode saturation reduces recovery from `2.2 s` (`HPF_TRACK`) to the proposed `< 200 ms`; include the cost of draining any extra frames.
   3. **Image SNR & ambient-glare tradeoff:** compare `13 × 10 µs` (`130 µs` strobe ON, `~36 ms` global shutter) vs. `5`-pulse optical LUT (`50–125 µs` strobe ON, `5–15 ms` shutter) for astroturf mat background brightness and open-garage daylight floor.
   4. **Matcher slot accuracy & spin yield (`1D` / `1E`):** verify `V2PulseMatcher` `kMatchedExact` rate, zero wrong-slot speed jumps on 3–4 ball subsets (incorporating independent review Findings `03`, `04`, `17`), and paired Speed / VLA / HLA / Spin yield vs. Optical-Only.
-- **Rev 2 Hardware Decision Gate:** Choose between **Optical-Only (`CR-34` + `CR-35`, deleting `U16` mic — keeps putters, `v_beam`, and short `5–10 ms` outdoor shutter)** vs. **Audio-Only (deleting entire IR light-sheet emitter/optics/demodulator — lowest BOM/power/size, instant re-arm, putter coverage handled separately or omitted)** based on paired bench catch-rate, ambient-light, and putter requirements.
+- **Rev 2 Hardware Decision Gate:** Choose between **Optical-Only (`CR-34` + `CR-35`, deleting `U16` mic — keeps putters, `v_beam`, and short `5–10 ms` outdoor shutter)** vs. **Audio-Only (deleting the light-sheet emitter/optics/demodulator, putter coverage handled separately or omitted)** based on paired bench catch-rate, recovery, ambient-light and putter requirements.
+
+### T2: Adaptive segmented exposure
+
+**Parallel R&D, not a change to the frozen capture path.** `T1` asks what triggers the shot;
+`T2` asks how to expose it. Keep one authorization, one detected hit, one unchanged flash train
+and at most one result. Compare **one stereo pair** (control), **a fixed-rate stereo burst**
+near maximum fps, and **windows scheduled around groups of flashes**. A frame may contain
+zero, some or all pulses. Keep short trains in one frame when splitting offers no benefit.
+Neither first-hit collection nor the current firmware release depends on `T2`.
+
+**Timing and memory budget.** The [Mira220 datasheet (DS000642 v9-00, §§7.6–7.7, 8.2)](https://look.ams-osram.com/m/7591efdbe4af32dc/original/Mira220-1-2-7-2-2-MP-NIR-enhanced-global-shutter-image-sensor.pdf#page=35)
+specifies `90 fps` at `1600×1400` RAW12. Figure 15 allows the next exposure during readout
+using the common external `REQ_EXP` pin. The controller must request **each** window; do not
+start two independent free-running clocks on a hit. At `38.4 MHz` and `304` clocks/row:
+
+- Slave period must exceed `(1928 + 304 × 1400) / 38.4 ≈ 11,133.54 µs`. Global sampling
+  takes `50.21 µs`, **not** a full frame of blindness. The [free-running model](../camera-comparison/README.md)
+  gives `11,225.83 − 11,188.51 ≈ 37.32 µs` blind at maximum integration. This is **not**
+  a measured slave-mode gap or a safe edge margin. Measure the optical boundaries of both sensors.
+- [Prior dual-camera streaming](../../Hardware/firmware/PROGRESS.md) at `89.08 fps` and `11 ms`
+  exposure supports the bandwidth estimate, not triggered-burst acceptance. Budget `6.72 MB`
+  packed per stereo pair (`11.20 MB` with GREY8), about `599 MB/s` packed at that rate,
+  plus DMA buffers and processing copies. Preallocate on the Pi, drain both queues during
+  acquisition and defer inference and disk writes. A 13-pair burst exceeds the eight buffers
+  requested per camera by the [current backend](Software/LMSourceCode/ImageProcessing/v4l2_mira220_backend.cpp).
+
+**Offline fixtures, not trigger settings.** Times are nominal optical integration windows in ms
+relative to the first flash rise. The `0.10 ms` lead is illustrative; verify it fits the existing
+first-delay and camera handshake budgets without moving the flashes. Slot numbers start at zero.
+
+| Train | Window starts (ms) | Duration each | Slots per pair | Packed stereo total |
+|---|---|---:|---|---:|
+| `T1-A` above (`34.87 ms` through last fall) | `−0.10, 11.90, 23.90` | `11.5 ms` | `0–7 / 8–10 / 11–12` | `20.16 MB` |
+| [Putter](../../Hardware/firmware/src/strobe_profile.c) (rises `0, 5, 35, 65, 95, 145 ms`) | `−0.10, 34.90, 64.90, 94.90, 144.90` | `5.5 ms` | `0–1 / 2 / 3 / 4 / 5` | `33.60 MB` |
+
+Against the same train in one exposure, these windows predict about `3×` and `26×` less
+steady ambient signal **per frame**, respectively, not equivalent SNR gains. A near-full-rate
+putter control (`11.25 ms` period, `11 ms` integration) needs 13 pairs (`87.36 MB` packed),
+including empty windows.
+
+**Experiment sequence and stop criteria**
+
+1. **T2.0 — Offline.** Sweep all LUT bins, putter, `T1-A`, CUSTOM and fallback profiles.
+   For each strategy report pair count, bytes, readout spacing and minimum edge clearance.
+   Require every full pulse (rise through fall) inside exactly one common CAM0/CAM1 window
+   after shutter lag, skew and jitter allowances. Reject infeasible plans before capture;
+   never silently move, split, omit or add a flash.
+2. **T2.1 — Firmware feasibility and DRY timing.** Review the [single-handshake PIO](../../Hardware/firmware/src/cam_handshake.pio)
+   and resource budget before any implementation. Require both camera acknowledgements for
+   every window, bounded cancellation/timeout and no further flashes on a failed handshake.
+   After independent review and owner approval, characterize minimum reliable retrigger
+   spacing and skew with the strobe DRY. Use a timed low-power optical reference to measure
+   actual blind gaps; trigger/ack edges alone cannot establish integration.
+3. **T2.2 — Pi capture and replay.** The [single-pair joiner](Software/LMSourceCode/ImageProcessing/shot_joiner.cpp)
+   rejects extra frames. Keep that rule for the control. In an explicit burst mode, archive
+   shot ID, expected pair count, window index, each camera's sequence/timestamp and RAW12,
+   requested vs. observed windows and actual pulse membership. Inject dropped, duplicate,
+   late and cross-shot frames: reject ambiguous joins, never shift later pairs to fill a hole.
+   Detect per frame, then fit one trajectory using flash midpoints, not frame arrival times.
+   Do not sum images or confuse an expected empty window with a missing frame.
+4. **T2.3 — Integration gate.** Require independent review of the exact firmware/Pi pair,
+   lossless stereo replay, zero unexplained drops or split pulses and verified safe termination.
+   Preserve all limits and prohibit automatic re-arm. LIVE requires separate owner approval.
+5. **T2.4 — Matched A/B.** Hold trigger mode, train, gain, rig and lighting fixed within each
+   comparison. Use repeatable motion first, then matched slow shots and fast controls in the
+   garage and daylight. Report §6 metrics per attempt, ambient DN, clipping, ball contrast,
+   slot errors, peak RAM and queue depth. Keep only where background falls without worse
+   capture yield, wrong locks or p95 latency. Defer a `1600×480` putting strip until full-frame
+   results justify separate driver, calibration and whole-ball coverage checks.
+
+### T3: Active NIR background suppression
+
+**Parallel R&D — start with existing single-frame captures.** Turf can reflect every flash
+while a moving ball occupies a pixel for only one. Test whether removing the stationary NIR
+pattern helps recover low shots without mistaking clothing, club shafts or mat edges for balls.
+`T3.0–T3.5` need no new flashes, firmware or `T2` support. Keep the original YOLO26 and spin
+inputs unchanged. Use residuals first to propose or check candidates; refine centers and
+sample ball texture on the original image. Subtracting the turf hidden by a ball can imprint
+false texture on its surface.
+
+**First deliverable — paired replay contact sheet.** Start with the `42` archived `12°`
+bundles (`34` LIVE, `8` DRY). Include hard turf misses, successful shots and available
+ball-free controls; use Batch `1C` for moving pants, shoes, clubheads and shafts. For the
+same crop in each camera, show **original / estimated background / white top-hat / black
+top-hat / size band-pass / stabilized division / candidates overlaid on original**. Record
+shot ID, scale and kernel diameters. Compare methods on the same held-out shots; do not
+pool camera views or transfer a background across a rig move. Repeat on `0°` data when available.
+
+**Software-only experiments** (change one variable at a time):
+
+| ID | Test | What to compare |
+|---|---|---|
+| **T3.0** | White and black top-hats | For black-level-corrected linear RAW12 `I`, estimate broad bright structure by opening `O_d(I)` with a disk of diameter `d`. Compare `I − O_d(I)` with `C_d(I) − I` using closing `C_d` for a ball darker than its surroundings. Keep polarities separate. |
+| **T3.1** | Ball-size band-pass | Compare `O_small(I) − O_large(I)` against white top-hat alone. Start with `31 px` small; suppress narrow glints and shafts while retaining ball-scale features. Test touching balls, bright boundaries and partial silhouettes. |
+| **T3.2** | Subtraction vs. division | For each background estimate `B`, compare signed `I − B`, stabilized ratio `(I + ε)/(B + ε)` and noise-weighted residual `(I − B)/sqrt(σ_I² + σ_B² + ε²)`. Ratio minus one is normalized difference `(I − B)/(B + ε)`, not an independent detector. Set `ε` from the camera noise floor; validate noise estimates on static controls. |
+| **T3.3** | Pi cost vs. detail | Compare full resolution with `4×` downsampling per axis (`400×350`, approximately `7/51 px` instead of `31/201 px`). Upsample only the background before full-resolution correction. Benchmark elliptical vs. separable rectangular kernels, edge artifacts and p95 runtime. |
+| **T3.4** | Historical background | Build an aligned, illumination-normalized median per camera from compatible **other** frames. Mask repeated ball locations and moving objects. Exclude the evaluated shot and future frames in online simulations; log insufficient support rather than filling holes with the test image. |
+| **T3.5** | Detection A/B (`A4`) | Compare unchanged YOLO26, YOLO26 plus foreground checks, and classical connected components filtered by diameter, circularity, epipolar consistency and pulse trajectory. Measure misses as well as rejected clutter; do not replace YOLO26 on appearance alone. |
+
+**Kernel sizing.** Estimate projected diameter `D_px ≈ fx × 42.67 mm / Z_mm` using each
+camera's optical depth. At `fx ≈ 1234 px`, `Z = 330–530 mm` gives roughly `160–99 px`
+(`124 px` at `426 mm`). Sweep large **diameters** `151, 181, 201, 225 px`, starting at
+`201 px`. Include undersized controls; check off-axis distortion, blur and the largest
+projected ball before assuming the opening removes it. A spatial estimate cannot recover
+the actual occluded texture.
+
+**Synthetic check only (2026-12-13).** On a noiseless eight-flash scene with a `62 px`
+radius disk and `9 px` bright stripe, a `161 px` white top-hat retained nonzero response
+on `100%` of both. A `31/161 px` band-pass retained `99.92%` of the disk and `0%` of the
+stripe. With a bright mat edge through the center, disk coverage fell to `79.68%` and
+`78.17%` respectively. A darker disk on uniform turf gave `0%` white vs. `100%` black
+top-hat coverage. These are pixel responses, **not** detection rates or center accuracy.
+
+**Illuminated references — only after the offline comparison**
+
+- **T3.6 — Session or pre-shot reference.** Compare an averaged empty-scene reference
+  with the nearest existing, verified ball-free illuminated pair before the swing. Check
+  alignment, shadows and moving-clothing ghosts. Never assume a ready-ball probe is empty.
+- **T3.7 — Reuse [T2](#t2-adaptive-segmented-exposure) frames.** Prefer an already
+  illuminated, clear pair from the same shot. Test masked estimates from unobstructed
+  pixels across windows and a hybrid with `T3.4`. A zero-flash window measures ambient
+  only; it cannot supply the strobe-lit turf pattern.
+- **T3.8 — First clear pair after exit.** With qualified optical speed, predict the
+  earliest window after the **trailing edge** clears both calibrated views, accounting
+  for path, speed and timing uncertainty. For audio-only or unknown speed, select
+  retrospectively from a bounded sequence using trajectory evidence in both views.
+  A missed detection or a pre-entry frame is not proof of exit. If uncertain, retain
+  the baseline and log why. A dedicated extra pulse changes the `T2` schedule and needs
+  separate firmware feasibility, safety review and owner approval; no automatic re-arm.
+
+**Reference scaling and decision gate.** Before digital gain or GREY8 clipping, model
+`B(x,y) = A(x,y) × integration_time + R(x,y) × effective_flash_energy`. Normalize the
+two terms separately. Use actual pulse membership and widths as a starting estimate,
+not proof of optical energy; check the scale on stationary unsaturated patches. Reject
+misregistered or contaminated references. Scaling a weak reference amplifies its noise;
+neither subtraction nor division undoes photon noise or saturation.
+
+Report §6 paired metrics plus ball/background contrast, clipped fraction, reference rejection
+rate, center bias, FP/frame, recall, stereo and spin yield, wrong locks and Pi 5 p95 latency.
+Keep a method only for a measured benefit without regression against the frozen control.
+Use `1A` for static geometry, `1B-dyn` for spin truth and `1E` for accuracy claims.
 
 ---
 

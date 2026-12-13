@@ -279,6 +279,9 @@ class FakeBoardPort:
                 )
             elif rec["state"] == "cancelled":
                 self._reply(f.type, f.seq, struct.pack(pl.RESULT, 0, pl.F_CANCELLED | pl.F_REPEAT, s, t, 0, 0))
+        else:
+            # Real firmware immediately replies E_LINK_UNKNOWN (0xFE) for unsupported opcodes (e.g., 0x07..0x0A on pre-1.74).
+            self._reply(f.type, f.seq, struct.pack("<B", pl.E_LINK_UNKNOWN))
 
 
 class SingleShotPort(FakeBoardPort):
@@ -3806,6 +3809,606 @@ class TestLiveOnceR3FailClosedStopRecovery(unittest.TestCase):
                 self.assertTrue(core.leases.reconcile_required)
                 if trigger != "disconnect":
                     core.handle_request(cam, {"op": "release_lease", "params": {"lease_id": cam_lid}})
+
+
+class V174FakeBoardPort(FakeBoardPort):
+    """Fake RP2354B board speaking Firmware 1.74 additive opcodes 0x07..0x0A."""
+
+    def __init__(
+        self,
+        *,
+        boot_session_id: int = 0x5A17C001,
+        cap_flags: int = 0x3F,
+        ext_version: int = 1,
+        cancel_delay_polls: int = 0,
+        cancel_never_safe_off: bool = False,
+    ) -> None:
+        super().__init__(proto=5, version=(1 << 16) | 74, partitioned=True)
+        self.boot_session_id = boot_session_id
+        self.cap_flags = cap_flags
+        self.ext_version = ext_version
+        self.cancel_delay_polls = cancel_delay_polls
+        self.cancel_never_safe_off = cancel_never_safe_off
+        self.cancel_polls_seen = 0
+        self.sup_cancel_calls: list[tuple[int, int]] = []
+        self.sup_heartbeat_calls: int = 0
+
+        self.sup_session_id = 0
+        self.attempt_gen = 0
+        self.sup_state = 0  # IDLE
+        self.sup_kind = 0
+        self.req_trigger_mode = 0xFF
+        self.terminal_reason = 0
+        self.auth_flags = 0x80  # SAFE_OFF_PROVEN initially
+        self.hw_state_flags = 0x07
+        self.beam_cfg_duty_pm = 150
+        self.beam_applied_duty_pm = 0
+        self.uptime_ms = 100_000
+        self.lease_rem_ms = 0xFFFFFFFF
+        self.phase_rem_ms = 0xFFFFFFFF
+        self.ttl_rem_ms = 0xFFFFFFFF
+        self.bound_shot_seq = 0
+        self.auth_nonce = 0
+        self.used_nonces: set[int] = set()
+        self.shot_ext_payload: bytes | None = None
+
+    def _encode_sup_status_body(self) -> bytes:
+        return struct.pack(
+            "<BIIIBBBBBHBBBBBHHHHIIIIII",
+            1,
+            self.boot_session_id,
+            self.sup_session_id,
+            self.attempt_gen,
+            self.sup_state,
+            self.sup_kind,
+            self.req_trigger_mode,
+            self.terminal_reason,
+            self.auth_flags,
+            self.hw_state_flags,
+            self.power_state,
+            self.fault,
+            0,  # shot_state
+            0,  # shot_disarm_reason
+            1 if self.sup_state == 4 else 0,  # strobe_live_exit
+            0,  # strobe_gate_cmd
+            0,  # strobe_gate_hw
+            self.beam_cfg_duty_pm,
+            self.beam_applied_duty_pm,
+            self.uptime_ms,
+            self.lease_rem_ms,
+            self.phase_rem_ms,
+            self.ttl_rem_ms,
+            self.bound_shot_seq,
+            self.auth_nonce,
+        )
+
+    def _handle(self, f: pl.Frame) -> None:
+        if f.type == pl.CAPS:
+            self._reply(
+                f.type,
+                f.seq,
+                struct.pack(
+                    pl.CAPS_FMT,
+                    0,
+                    self.ext_version,
+                    self.cap_flags,
+                    self.boot_session_id,
+                    self.version,
+                    16,
+                    1000,
+                    15000,
+                    20000,
+                    30000,
+                    60000,
+                ),
+            )
+            return
+        if f.type == pl.SUP_STATUS:
+            self.uptime_ms += 25
+            if self.sup_state == 4 and not (self.auth_flags & 0x80) and not self.cancel_never_safe_off:
+                self.cancel_polls_seen += 1
+                if self.cancel_polls_seen >= self.cancel_delay_polls:
+                    self.auth_flags |= 0x80
+                    self.hw_state_flags &= ~0x0098
+                    self.beam_applied_duty_pm = 0
+            self._reply(f.type, f.seq, struct.pack("<B", 0) + self._encode_sup_status_body())
+            return
+        if f.type == pl.SUP_CTL:
+            subop = f.payload[0]
+            ext_ver = f.payload[1]
+            self.uptime_ms += 5
+            if ext_ver != 1:
+                self._reply(f.type, f.seq, struct.pack("<BB", 0x81, 2) + self._encode_sup_status_body())
+                return
+            if subop == pl.SUP_OP_BEGIN:
+                _, _, skind, tmode, _mpat, _rflags, boot_id, lease_ms, cal_ms, confirm_ms, ttl_ms = struct.unpack_from(
+                    pl.SUP_BEGIN_FMT, f.payload
+                )
+                if boot_id != self.boot_session_id:
+                    self._reply(f.type, f.seq, struct.pack("<BB", 0x84, 2) + self._encode_sup_status_body())
+                    return
+                if tmode > 3 or (tmode == 3 and not (self.cap_flags & 0x08)):
+                    self._reply(f.type, f.seq, struct.pack("<BB", 0x82, 2) + self._encode_sup_status_body())
+                    return
+                if self.sup_state in (1, 2, 3):
+                    self._reply(f.type, f.seq, struct.pack("<BB", 0x83, 2) + self._encode_sup_status_body())
+                    return
+                self.attempt_gen += 1
+                self.sup_session_id = 100 + self.attempt_gen
+                self.sup_kind = skind
+                self.req_trigger_mode = tmode
+                self.terminal_reason = 0
+                self.lease_rem_ms = lease_ms
+                self.ttl_rem_ms = ttl_ms
+                if skind == 1:  # DRY_ONCE -> WAIT_CONFIRM
+                    self.sup_state = 2
+                    self.phase_rem_ms = confirm_ms
+                    self.auth_nonce = 0xCAFE1000 + self.attempt_gen
+                    self.auth_flags = 0x80 | 0x02  # CONFIRM_PENDING + SAFE_OFF_PROVEN
+                else:  # LIVE_ONCE -> CALIBRATING
+                    self.sup_state = 1
+                    self.phase_rem_ms = cal_ms
+                    self.auth_nonce = 0
+                    self.auth_flags = 0x80
+                self._reply(f.type, f.seq, struct.pack("<BB", 0, 0) + self._encode_sup_status_body())
+                return
+            if subop == pl.SUP_OP_CAL_DONE:
+                _, _, boot_id, sup_id = struct.unpack_from(pl.SUP_SIMPLE_FMT, f.payload)
+                if boot_id != self.boot_session_id:
+                    self._reply(f.type, f.seq, struct.pack("<BB", 0x84, 2) + self._encode_sup_status_body())
+                    return
+                if sup_id != self.sup_session_id or self.sup_state != 1:
+                    self._reply(f.type, f.seq, struct.pack("<BB", 0x8D, 2) + self._encode_sup_status_body())
+                    return
+                self.sup_state = 2  # WAIT_CONFIRM
+                self.auth_nonce = 0xCAFE2000 + self.attempt_gen
+                self.auth_flags = 0x80 | 0x01 | 0x02  # CAL_PROVEN | CONFIRM_PENDING | SAFE_OFF_PROVEN
+                self.hw_state_flags |= 0x0008  # manual LIVE calibrated
+                self.auth_flags &= ~0x80
+                self._reply(f.type, f.seq, struct.pack("<BB", 0, 0) + self._encode_sup_status_body())
+                return
+            if subop == pl.SUP_OP_CONFIRM:
+                _, _, tmode, rlive, boot_id, sup_id, nonce, exp_duty_pm, _pm, _mp = struct.unpack_from(
+                    pl.SUP_CONFIRM_FMT, f.payload
+                )
+                if boot_id != self.boot_session_id:
+                    self._reply(f.type, f.seq, struct.pack("<BB", 0x84, 2) + self._encode_sup_status_body())
+                    return
+                if sup_id != self.sup_session_id or self.sup_state != 2:
+                    self._reply(f.type, f.seq, struct.pack("<BB", 0x8D, 2) + self._encode_sup_status_body())
+                    return
+                if nonce in self.used_nonces or nonce != self.auth_nonce:
+                    self._reply(f.type, f.seq, struct.pack("<BB", 0x88, 2) + self._encode_sup_status_body())
+                    return
+                if tmode == 3 and exp_duty_pm != 0:
+                    self._reply(f.type, f.seq, struct.pack("<BB", 0x89, 2) + self._encode_sup_status_body())
+                    return
+                self.used_nonces.add(nonce)
+                self.auth_nonce = 0
+                self.sup_state = 3  # AUTHORIZED
+                self.auth_flags = 0x01 | 0x04 | 0x08  # CAL_PROVEN | AUTH_ACTIVE | AUTH_CONSUMED
+                if rlive:
+                    self.hw_state_flags |= 0x0008
+                self._reply(f.type, f.seq, struct.pack("<BB", 0, 0) + self._encode_sup_status_body())
+                return
+            if subop == pl.SUP_OP_HEARTBEAT:
+                _, _, boot_id, sup_id = struct.unpack_from(pl.SUP_SIMPLE_FMT, f.payload)
+                if boot_id != self.boot_session_id or sup_id != self.sup_session_id or self.sup_state not in (1, 2, 3):
+                    self._reply(f.type, f.seq, struct.pack("<BB", 0x8D, 2) + self._encode_sup_status_body())
+                    return
+                self.sup_heartbeat_calls += 1
+                self.lease_rem_ms = 5000
+                self._reply(f.type, f.seq, struct.pack("<BB", 0, 0) + self._encode_sup_status_body())
+                return
+            if subop == pl.SUP_OP_CANCEL:
+                _, _, boot_id, sup_id = struct.unpack_from(pl.SUP_SIMPLE_FMT, f.payload)
+                self.sup_cancel_calls.append((boot_id, sup_id))
+                was_active = self.sup_state in (1, 2, 3)
+                self.sup_state = 4  # TERMINAL
+                self.terminal_reason = 5  # CANCELLED_BY_OWNER
+                self.lease_rem_ms = 0
+                self.phase_rem_ms = 0
+                self.ttl_rem_ms = 0
+                self.auth_nonce = 0
+                self.cancel_polls_seen = 0
+                if self.cancel_never_safe_off or self.cancel_delay_polls > 0:
+                    self.auth_flags &= ~0x80
+                else:
+                    self.auth_flags = 0x81
+                    self.hw_state_flags &= ~0x0098
+                    self.beam_applied_duty_pm = 0
+                outcome = 0 if was_active else 1  # ACCEPTED vs COMPLETED_IDEMPOTENT
+                self._reply(f.type, f.seq, struct.pack("<BB", 0, outcome) + self._encode_sup_status_body())
+                return
+            self._reply(f.type, f.seq, struct.pack("<BB", 0x82, 2) + self._encode_sup_status_body())
+            return
+        if f.type == pl.SHOT_EXT:
+            if self.shot_ext_payload is not None:
+                self._reply(f.type, f.seq, self.shot_ext_payload)
+            else:
+                self._reply(
+                    f.type,
+                    f.seq,
+                    struct.pack(
+                        pl.SHOT_EXT_FMT,
+                        0, 1, self.boot_session_id, self.sup_session_id, self.attempt_gen,
+                        0, 0, 0xFF, 0, 0, 0, 0xFFFF, 0xFF, 0, 0, 0, 0,
+                        0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFFFFFF,
+                        0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
+                        0, 0, 0, 0, 0, 0xFF, 0, 0,
+                    ),
+                )
+            return
+        super()._handle(f)
+
+
+class TestFirmwareV174AdditiveOpcodes(unittest.TestCase):
+    """Step 3: Firmware 1.74 (0x07..0x0A) discovery, provenance join, supervised control & 1.73 backward compat."""
+
+    def setUp(self) -> None:
+        self.cam = PeerIdentity(101, 101, 201, PeerRole.CAM, conn_id=31)
+        self.web = PeerIdentity(102, 102, 202, PeerRole.WEB, conn_id=32)
+
+    def test_v174_embedded_and_disk_golden_fixtures_decode_exact(self) -> None:
+        import json
+
+        class _PayloadPort:
+            def __init__(self, expected_type: int, payload: bytes) -> None:
+                self.expected_type = expected_type
+                self.payload = payload
+                self.rx = bytearray()
+
+            def write(self, data: bytes, timeout: float = 1.0, stop=None) -> int:
+                dec = pl.Decoder()
+                for b in data:
+                    fr = dec.push(b, 0.0)
+                    if fr is not None:
+                        assert fr.type == self.expected_type
+                        self.rx.extend(pl.encode(fr.type | pl.RESPONSE, fr.seq, self.payload))
+                return len(data)
+
+            def read(self, timeout: float) -> bytes:
+                out = bytes(self.rx)
+                self.rx.clear()
+                return out
+
+            def close(self) -> None:
+                pass
+
+        # 1) Embedded golden vectors verbatim from Hardware/firmware/pi/tests/fixtures/golden_fixtures_v1.74.json
+        caps_hex = "0001003f00000001c0175a4a00010010e803983a204e00003075000060ea0000"
+        c = pl.Link(_PayloadPort(pl.CAPS, bytes.fromhex(caps_hex))).caps()
+        self.assertEqual((c["ext_version"], c["cap_flags"], c["boot_session_id"], pl.vstr(c["fw_version"])),
+                         (1, 0x3F, 0x5A17C001, "1.74"))
+
+        # Fixture 03: genuine beam-off MIC_ONLY T1-A 13-pulse CUSTOM
+        f3_rep_hex = (
+            "000300000030370200080105000480000000000000000000000000000000000000000000ff00e9000000000000000d00"
+            "0000000a003423340300000a0034235e0600000a003423820a00000a003423320f00000a0034230c1700000a003423ee"
+            "2000000a0034230a2800000a003423383100000a003423584300000a003423b45000000a003423e46b00000a0034232c"
+            "8800000a00ffff"
+        )
+        f3_mic_hex = "000300000013060108c80526007800d2000000"
+        f3_ext_hex = "000101c0175a67000000030000000300000030370200030306ffffff0c060002e809fa00000000008c000c37020012000000d2000000cd0000007a000000ff0f00100d0c01000400"
+        sr3 = pl.Link(_PayloadPort(pl.SHOT_REPORT, bytes.fromhex(f3_rep_hex))).shot_report()
+        self.assertEqual(len(sr3["pulses"]), 13)
+        self.assertEqual(sr3["pulses"][-1]["t_rise_us"], 34860)
+        self.assertEqual(sr3["pulses"][-1]["peak_ma"], pl.SHOT_PEAK_UNWATCHED)
+        self.assertFalse(sr3["mic_backup"])
+        sm3 = pl.Link(_PayloadPort(pl.SHOT_MIC, bytes.fromhex(f3_mic_hex))).shot_mic()
+        self.assertEqual(sm3["backup_pat"], "custom")
+        self.assertTrue(sm3["mic_only"])
+        self.assertFalse(sm3["mic_backup"])
+        se3 = pl.Link(_PayloadPort(pl.SHOT_EXT, bytes.fromhex(f3_ext_hex))).shot_ext()
+        self.assertEqual(se3["trigger_source_name"], "mic_only")
+        self.assertIsNone(se3["sat_samples_truthful"])
+        self.assertEqual((se3["arm_beam_cfg_duty_pm"], se3["arm_beam_applied_duty_pm"], se3["trig_beam_applied_duty_pm"]), (250, 0, 0))
+        self.assertEqual((se3["watched_pulse_mask"], se3["unwatched_pulse_mask"]), (0x0FFF, 0x1000))
+
+        # Fixture 05a & 05b: missing sat sentinel is None (NOT 0!) vs observed_clipped=1159
+        f5a_ext = "000101c0175a680000000400000005000000d078020000010100ffff00040601c709fa00fa00fa00ffffffffffff280a000058000000dc000000ffffffffff000000080800000000"
+        f5b_ext = "000101c0175a69000000050000000600000098ab020000010102870400040501c70dfa00fa00fa00ffffffffffff320a000048000000d7000000ffffffffff000000080800000000"
+        se5a = pl.Link(_PayloadPort(pl.SHOT_EXT, bytes.fromhex(f5a_ext))).shot_ext()
+        se5b = pl.Link(_PayloadPort(pl.SHOT_EXT, bytes.fromhex(f5b_ext))).shot_ext()
+        self.assertEqual(se5a["sat_history_name"], "unknown")
+        self.assertIsNone(se5a["sat_samples_truthful"])
+        self.assertEqual(se5b["sat_history_name"], "observed_clipped")
+        self.assertEqual(se5b["sat_samples_truthful"], 1159)
+
+        # Fixture 06a & 08a & 10
+        f6a_1 = "00000101c0175a6a0000000600000004020305890700030000010100000000fa000000a8d202000000000000000000000000000000000000000000"
+        f6a_2 = "00010101c0175a6a0000000600000004020305890700030000010100000000fa000000bcd202000000000000000000000000000000000000000000"
+        f8a = "88020101c0175a670000000300000004020301990700030000000100000000fa000000943702000000000000000000000000000300000000000000"
+        f10 = "000101c0175a670000000300000004020301990700030000000100000000fa0000005c3802000000000000000000000000000300000000000000"
+        c6_1 = pl.Link(_PayloadPort(pl.SUP_CTL, bytes.fromhex(f6a_1))).sup_cancel(0x5A17C001, 106)
+        c6_2 = pl.Link(_PayloadPort(pl.SUP_CTL, bytes.fromhex(f6a_2))).sup_cancel(0x5A17C001, 106)
+        r8 = pl.Link(_PayloadPort(pl.SUP_CTL, bytes.fromhex(f8a))).sup_confirm(3, 1, 0x5A17C001, 103, 0xCAFE1003, 0, 0xFF, 6)
+        s10 = pl.Link(_PayloadPort(pl.SUP_STATUS, bytes.fromhex(f10))).sup_status()
+        self.assertEqual((c6_1["action_outcome_name"], c6_1["safe_off_proven"]), ("ACCEPTED", True))
+        self.assertEqual((c6_2["action_outcome_name"], c6_2["safe_off_proven"]), ("COMPLETED_IDEMPOTENT", True))
+        self.assertEqual((r8["status_name"], r8["action_outcome_name"]), ("SUP_E_DUPLICATE_AUTH", "REFUSED"))
+        self.assertEqual((s10["sup_state_name"], s10["safe_off_proven"]), ("TERMINAL", True))
+
+        # 2) Full 42-frame disk golden walk when Firmware checkout is present
+        repo_root = pathlib.Path(__file__).resolve().parents[4]
+        golden = repo_root / "Hardware" / "firmware" / "pi" / "tests" / "fixtures" / "golden_fixtures_v1.74.json"
+        if golden.is_file():
+            doc = json.loads(golden.read_text(encoding="utf-8"))
+            seen_frames = 0
+
+            def _walk(node):
+                nonlocal seen_frames
+                if isinstance(node, dict):
+                    if "frame_hex" in node and "payload_hex" in node:
+                        seen_frames += 1
+                        dec = pl.Decoder()
+                        fr = None
+                        for b in bytes.fromhex(node["frame_hex"]):
+                            fr = dec.push(b, 0.0)
+                        self.assertIsNotNone(fr)
+                        self.assertEqual(fr.payload, bytes.fromhex(node["payload_hex"]))
+                    for v in node.values():
+                        _walk(v)
+                elif isinstance(node, list):
+                    for v in node:
+                        _walk(v)
+
+            _walk(doc)
+            self.assertEqual(seen_frames, 42)
+
+    def test_pre174_firmware_173_fails_closed_for_0x07_0x0a(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            b173 = SingleShotPort()
+            core = BoardDaemonCore(lambda: pl.Link(b173, timeout=0.02, tries=2), pathlib.Path(td) / "v173")
+            conn = core.connect_and_reconcile()
+            caps = conn["capabilities"]
+            self.assertEqual(caps["fw_version_str"], "1.73")
+            self.assertFalse(caps["caps_discovered"])
+            self.assertFalse(caps["supervised_oneshot_v174"])
+            self.assertFalse(caps["mic_only_beam_off"])
+            self.assertFalse(caps["shot_ext_evidence"])
+            st = core.handle_request(self.web, {"op": "get_status"})["data"]
+            self.assertIsNone(st["sup_status"])
+
+            # Every 1.74-only RPC fails closed with CAPABILITY_UNAVAILABLE on 1.73
+            self.assertEqual(core.handle_request(self.web, {"op": "get_sup_status"})["error"], "CAPABILITY_UNAVAILABLE")
+            self.assertEqual(core.handle_request(self.web, {"op": "get_shot_ext"})["error"], "CAPABILITY_UNAVAILABLE")
+            self.assertEqual(core.handle_request(self.web, {"op": "sup_cancel"})["error"], "CAPABILITY_UNAVAILABLE")
+
+            lid = core.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["data"]["lease_id"]
+            sb = core.handle_request(
+                self.cam,
+                {"op": "sup_begin", "params": {"sup_kind": 2, "req_trigger_mode": 3}},
+            )
+            self.assertFalse(sb["ok"])
+            self.assertEqual(sb["error"], "CAPABILITY_UNAVAILABLE")
+            self.assertEqual(b173.executed_commands, [])  # NEVER silently sent `shot mic backup`!
+            self.assertTrue(core.handle_request(self.cam, {"op": "release_lease", "params": {"lease_id": lid}})["ok"])
+
+    def test_v174_discovery_stale_status_and_shot_ext_join_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            b174 = V174FakeBoardPort()
+            b174.shot_report_payload = bytes.fromhex(
+                "000300000030370200080105000480000000000000000000000000000000000000000000ff00e9000000000000000d00"
+                "0000000a003423340300000a0034235e0600000a003423820a00000a003423320f00000a0034230c1700000a003423ee"
+                "2000000a0034230a2800000a003423383100000a003423584300000a003423b45000000a003423e46b00000a0034232c"
+                "8800000a00ffff"
+            )
+            b174.shot_mic_payload = bytes.fromhex("000300000013060108c80526007800d2000000")
+            b174.shot_ext_payload = bytes.fromhex(
+                "000101c0175a67000000030000000300000030370200030306ffffff0c060002e809fa00000000008c000c37020012000000d2000000cd0000007a000000ff0f00100d0c01000400"
+            )
+            core = BoardDaemonCore(lambda: pl.Link(b174, timeout=0.02, tries=2), pathlib.Path(td) / "v174")
+            conn = core.connect_and_reconcile()
+            caps = conn["capabilities"]
+            self.assertTrue(caps["caps_discovered"])
+            self.assertEqual(caps["cap_flags"], 0x3F)
+            self.assertEqual(caps["boot_session_id"], 0x5A17C001)
+            self.assertTrue(caps["supervised_oneshot_v174"])
+            self.assertTrue(caps["mic_only_beam_off"])
+            self.assertTrue(caps["shot_ext_evidence"])
+
+            fresh_st = core.handle_request(self.web, {"op": "get_status", "params": {"fresh": True}})["data"]
+            self.assertIsNotNone(fresh_st["sup_status"])
+            stale_st = core.handle_request(self.web, {"op": "get_status", "params": {"fresh": False}})["data"]
+            self.assertIsNone(stale_st["sup_status"])
+
+            # Correlation match attaches shot_ext + mic
+            rep_ok = core.handle_request(self.cam, {"op": "get_shot_report"})["data"]
+            self.assertIn("shot_ext", rep_ok)
+            self.assertIn("mic", rep_ok)
+            self.assertEqual(rep_ok["shot_ext"]["profile_executed"], 6)
+            self.assertEqual(rep_ok["mic"]["backup_pat"], "custom")
+            self.assertTrue(rep_ok["mic"]["mic_only"])
+
+            # Correlation mismatch omits shot_ext and records shot_ext_join_error (seq/t_ms/boot/n_pulses)
+            b174.shot_ext_payload = bytes.fromhex(
+                "000101c0175a680000000400000005000000d078020000010100ffff00040601c709fa00fa00fa00ffffffffffff280a000058000000dc000000ffffffffff000000080800000000"
+            )
+            rep_mm = core.handle_request(self.cam, {"op": "get_shot_report"})["data"]
+            self.assertNotIn("shot_ext", rep_mm)
+            self.assertIn("shot_ext_join_error", rep_mm)
+
+    def test_v174_supervised_lifecycle_mic_only_and_cancel_postconditions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            # 1) LIVE_ONCE MIC_ONLY full handshake + single-use nonce + delayed SAFE_OFF_PROVEN polling
+            b174 = V174FakeBoardPort(cancel_delay_polls=2)
+            sleeps: list[float] = []
+            core = BoardDaemonCore(
+                lambda: pl.Link(b174, timeout=0.02, tries=2),
+                pathlib.Path(td) / "life",
+                sleep_fn=sleeps.append,
+            )
+            core.connect_and_reconcile()
+            lid = core.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["data"]["lease_id"]
+
+            beg = core.handle_request(
+                self.cam,
+                {
+                    "op": "sup_begin",
+                    "params": {
+                        "sup_kind": 2,
+                        "req_trigger_mode": 3,
+                        "req_mic_pat": 6,
+                        "owner_lease_ms": 5000,
+                        "cal_timeout_ms": 15000,
+                        "confirm_timeout_ms": 15000,
+                        "session_ttl_ms": 45000,
+                    },
+                },
+            )
+            self.assertTrue(beg["ok"], beg)
+            sup_id = beg["data"]["sup_session_id"]
+
+            # Heartbeat works only during active session
+            hb = core.handle_request(self.cam, {"op": "sup_heartbeat", "params": {"sup_session_id": sup_id}})
+            self.assertTrue(hb["ok"], hb)
+            self.assertEqual(b174.sup_heartbeat_calls, 1)
+
+            cd = core.handle_request(self.cam, {"op": "sup_cal_done", "params": {"sup_session_id": sup_id}})
+            self.assertTrue(cd["ok"], cd)
+            nonce = cd["data"]["auth_nonce"]
+            self.assertGreater(nonce, 0)
+
+            # MIC_ONLY rejects nonzero expected_beam_duty_pm fail-closed
+            bad_duty = core.handle_request(
+                self.cam,
+                {
+                    "op": "sup_confirm",
+                    "params": {
+                        "sup_session_id": sup_id,
+                        "req_trigger_mode": 3,
+                        "req_live": 1,
+                        "auth_nonce": nonce,
+                        "expected_beam_duty_pm": 150,
+                        "confirm_one_shot": True,
+                    },
+                },
+            )
+            self.assertFalse(bad_duty["ok"])
+            self.assertEqual(bad_duty["error"], "INVALID_PARAMS")
+
+            cf = core.handle_request(
+                self.cam,
+                {
+                    "op": "sup_confirm",
+                    "params": {
+                        "sup_session_id": sup_id,
+                        "req_trigger_mode": 3,
+                        "req_live": 1,
+                        "auth_nonce": nonce,
+                        "expected_beam_duty_pm": 0,
+                        "req_mic_pat": 6,
+                        "confirm_one_shot": True,
+                    },
+                },
+            )
+            self.assertTrue(cf["ok"], cf)
+            self.assertEqual(cf["data"]["sup_state_name"], "AUTHORIZED")
+
+            # Nonce replay refuses fail-closed
+            replay = core.handle_request(
+                self.cam,
+                {
+                    "op": "sup_confirm",
+                    "params": {
+                        "sup_session_id": sup_id,
+                        "req_trigger_mode": 3,
+                        "req_live": 1,
+                        "auth_nonce": nonce,
+                        "expected_beam_duty_pm": 0,
+                        "req_mic_pat": 6,
+                        "confirm_one_shot": True,
+                    },
+                },
+            )
+            self.assertFalse(replay["ok"])
+
+            # sup_cancel polls across DAC_SETTLE_MS until SAFE_OFF_PROVEN == True
+            can = core.handle_request(self.web, {"op": "sup_cancel"})
+            self.assertTrue(can["ok"], can)
+            self.assertTrue(can["data"]["safe_off_verified"])
+            self.assertTrue(can["data"]["final_status"]["safe_off_proven"])
+            self.assertGreaterEqual(len(sleeps), 2)
+            self.assertFalse(core.leases.reconcile_required)
+            self.assertTrue(core.handle_request(self.cam, {"op": "release_lease", "params": {"lease_id": lid}})["ok"])
+
+        # 2) COMPLETED_IDEMPOTENT / TERMINAL with safe_off_proven=False MUST fail closed!
+        with tempfile.TemporaryDirectory() as td2:
+            bad_port = V174FakeBoardPort(cancel_never_safe_off=True)
+            core2 = BoardDaemonCore(
+                lambda: pl.Link(bad_port, timeout=0.02, tries=2),
+                pathlib.Path(td2) / "unsafe",
+                sleep_fn=lambda _s: None,
+            )
+            core2.connect_and_reconcile()
+            can_bad = core2.handle_request(self.web, {"op": "sup_cancel"})
+            self.assertFalse(can_bad["ok"])
+            self.assertEqual(can_bad["error"], "SAFE_OFF_UNVERIFIED")
+            self.assertEqual(can_bad["data"]["action_outcome_name"], "COMPLETED_IDEMPOTENT")
+            self.assertTrue(core2.leases.reconcile_required)
+
+        # 3) Missing CAP_F_MIC_ONLY_BEAM_OFF refuses MIC_ONLY without falling back
+        with tempfile.TemporaryDirectory() as td3:
+            no_mic = V174FakeBoardPort(cap_flags=0x17)  # omits b3 MIC_ONLY_BEAM_OFF
+            core3 = BoardDaemonCore(lambda: pl.Link(no_mic, timeout=0.02, tries=2), pathlib.Path(td3) / "nomic")
+            core3.connect_and_reconcile()
+            core3.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
+            ref = core3.handle_request(self.cam, {"op": "sup_begin", "params": {"sup_kind": 1, "req_trigger_mode": 3}})
+            self.assertFalse(ref["ok"])
+            self.assertEqual(ref["error"], "CAPABILITY_UNAVAILABLE")
+
+    def test_v174_combined_enospc_and_eio_tears_down_active_sup_session(self) -> None:
+        class _ProxyPort:
+            def __init__(self, mcu: V174FakeBoardPort, *, read_fn=None) -> None:
+                self.mcu = mcu
+                self._read_fn = read_fn
+
+            def write(self, data: bytes, timeout: float = 1.0, stop=None) -> int:
+                return self.mcu.write(data, timeout, stop)
+
+            def read(self, timeout: float) -> bytes:
+                if self._read_fn is not None:
+                    return self._read_fn(self.mcu, timeout)
+                return self.mcu.read(timeout)
+
+            def close(self) -> None:
+                return None
+
+        with tempfile.TemporaryDirectory() as td:
+            mcu = V174FakeBoardPort()
+            p1_dead = [False]
+            p1 = _ProxyPort(
+                mcu,
+                read_fn=lambda m, t: (_ for _ in ()).throw(OSError(errno.EIO, "serial EIO")) if p1_dead[0] else m.read(t),
+            )
+            p2 = _ProxyPort(mcu)
+            ports = [p1, p2]
+            opened = [0]
+
+            def fac():
+                opened[0] += 1
+                return pl.Link(ports.pop(0), timeout=0.02, tries=2)
+
+            core = BoardDaemonCore(fac, pathlib.Path(td) / "eio", sleep_fn=lambda _s: None)
+            core.connect_and_reconcile()
+            core.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
+            beg = core.handle_request(self.cam, {"op": "sup_begin", "params": {"sup_kind": 1, "req_trigger_mode": 3}})
+            self.assertTrue(beg["ok"], beg)
+            self.assertEqual(mcu.sup_state, 2)  # WAIT_CONFIRM
+
+            p1_dead[0] = True
+            with patch.object(
+                daemon_mod,
+                "atomic_write_json",
+                side_effect=OSError(errno.ENOSPC, "No space left on device"),
+            ):
+                core.on_client_disconnect(self.cam)
+
+            self.assertEqual(opened[0], 2)
+            self.assertTrue(mcu.sup_cancel_calls)
+            self.assertEqual(mcu.sup_state, 4)  # TERMINAL
+            self.assertTrue(bool(mcu.auth_flags & 0x80))
 
 
 if __name__ == "__main__":

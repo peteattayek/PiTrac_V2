@@ -225,6 +225,76 @@ void WriteCaptureSettings(std::ostringstream& os, const JoinedShotBundle& bundle
     if (!extra.pipeline_config_json.empty()) os << extra.pipeline_config_json; else os << "null";
 }
 
+template <typename OptIntT>
+void WriteOptUIntJson(std::ostringstream& os, const std::optional<OptIntT>& val) {
+    if (val.has_value()) {
+        os << static_cast<uint64_t>(*val);
+    } else {
+        os << "null";
+    }
+}
+
+void WriteShotExtJson(std::ostringstream& os, const std::optional<ShotExtTelemetry>& shot_ext) {
+    if (!shot_ext.has_value()) {
+        os << "null";
+        return;
+    }
+    const ShotExtTelemetry& e = *shot_ext;
+    os << "{"
+       << "\"ext_version\":" << static_cast<unsigned int>(e.ext_version)
+       << ",\"boot_session_id\":" << e.boot_session_id
+       << ",\"sup_session_id\":" << e.sup_session_id
+       << ",\"attempt_gen\":" << e.attempt_gen
+       << ",\"shot_seq\":" << e.shot_seq
+       << ",\"t_ms\":" << e.t_ms
+       << ",\"trigger_mode_requested\":";
+    WriteOptUIntJson(os, e.trigger_mode_requested);
+    os << ",\"trigger_source_actual\":" << static_cast<unsigned int>(e.trigger_source_actual)
+       << ",\"trigger_source_name\":\"" << JsonEscape(e.trigger_source_name) << "\""
+       << ",\"mic_decision_reason\":" << static_cast<unsigned int>(e.mic_decision_reason)
+       << ",\"sat_history\":" << static_cast<unsigned int>(e.sat_history)
+       << ",\"sat_history_name\":\"" << JsonEscape(e.sat_history_name) << "\""
+       << ",\"sat_samples_truthful\":";
+    WriteOptUIntJson(os, e.sat_samples_truthful);
+    os << ",\"profile_requested\":";
+    WriteOptUIntJson(os, e.profile_requested);
+    os << ",\"profile_executed\":" << static_cast<unsigned int>(e.profile_executed)
+       << ",\"fallback_reason\":" << static_cast<unsigned int>(e.fallback_reason)
+       << ",\"first_delay_time_ref\":" << static_cast<unsigned int>(e.first_delay_time_ref)
+       << ",\"evidence_flags\":" << static_cast<unsigned int>(e.evidence_flags)
+       << ",\"arm_beam_cfg_duty_pm\":";
+    WriteOptUIntJson(os, e.arm_beam_cfg_duty_pm);
+    os << ",\"arm_beam_applied_duty_pm\":";
+    WriteOptUIntJson(os, e.arm_beam_applied_duty_pm);
+    os << ",\"trig_beam_applied_duty_pm\":";
+    WriteOptUIntJson(os, e.trig_beam_applied_duty_pm);
+    os << ",\"mic_rise_us\":";
+    WriteOptUIntJson(os, e.mic_rise_us);
+    os << ",\"mic_onset_t_ms\":";
+    WriteOptUIntJson(os, e.mic_onset_t_ms);
+    os << ",\"warmup_ms\":";
+    WriteOptUIntJson(os, e.warmup_ms);
+    os << ",\"trigger_latency_us\":";
+    WriteOptUIntJson(os, e.trigger_latency_us);
+    os << ",\"analysis_us\":";
+    WriteOptUIntJson(os, e.analysis_us);
+    os << ",\"recovery_ms\":";
+    WriteOptUIntJson(os, e.recovery_ms);
+    os << ",\"watched_pulse_mask\":" << static_cast<unsigned int>(e.watched_pulse_mask)
+       << ",\"unwatched_pulse_mask\":" << static_cast<unsigned int>(e.unwatched_pulse_mask)
+       << ",\"n_pulses_programmed\":" << static_cast<unsigned int>(e.n_pulses_programmed)
+       << ",\"n_pulses_watched\":" << static_cast<unsigned int>(e.n_pulses_watched)
+       << ",\"n_pulses_unwatched\":" << static_cast<unsigned int>(e.n_pulses_unwatched)
+       << ",\"hand\":";
+    if (e.hand.has_value()) {
+        os << "\"" << JsonEscape(*e.hand) << "\"";
+    } else {
+        os << "null";
+    }
+    os << ",\"speed_quality_code\":" << static_cast<unsigned int>(e.speed_quality_code)
+       << "}";
+}
+
 void WriteJsonWitness(std::ostringstream& os, const PhysicalCameraWitness& w) {
     os << "{"
        << "\"role\":\"" << (w.role == CameraRole::kCam0 ? "cam0" : "cam1") << "\""
@@ -900,6 +970,7 @@ std::string SerializeDatasetShotMetaJson(
                << ",\"onset_valid\":" << (m.onset_valid ? "true" : "false")
                << ",\"conv_err\":" << (m.conv_err ? "true" : "false")
                << ",\"mic_backup\":" << (m.mic_backup ? "true" : "false")
+               << ",\"mic_only\":" << (m.mic_only ? "true" : "false")
                << ",\"backup_pat\":\"" << JsonEscape(m.backup_pat) << "\""
                << ",\"baseline\":" << m.baseline
                << ",\"peak_dev\":" << m.peak_dev
@@ -910,6 +981,8 @@ std::string SerializeDatasetShotMetaJson(
         } else {
             os << "null";
         }
+        os << ",\"shot_ext\":";
+        WriteShotExtJson(os, r.shot_ext);
         os << ",\"observed_monotonic_ns\":" << r.observed_monotonic_ns
            << ",\"mcu_timestamp_ms\":";
         if (r.mcu_timestamp_ms.has_value()) os << *r.mcu_timestamp_ms; else os << "null";
@@ -1415,6 +1488,79 @@ std::optional<std::string> JsonOptString(const JsonValue& obj, const std::string
     return v->str_val;
 }
 
+template <typename UIntT>
+bool TryArchiveReqUInt(const JsonValue& obj, const std::string& key, UIntT& out, std::string& err_out) {
+    auto v = JsonOptInt64(obj, key);
+    if (!v || *v < 0 || *v > static_cast<int64_t>(std::numeric_limits<UIntT>::max())) {
+        err_out = "Invalid or missing report.shot_ext." + key + " in meta.json";
+        return false;
+    }
+    out = static_cast<UIntT>(*v);
+    return true;
+}
+
+template <typename UIntT>
+bool TryArchiveOptUIntSentinel(const JsonValue& obj, const std::string& key, UIntT sentinel,
+                                 std::optional<UIntT>& out, std::string& err_out) {
+    out.reset();
+    const JsonValue* node = obj.Find(key);
+    if (!node || node->kind == JsonValue::Kind::kNull) return true;
+    auto v = JsonOptInt64(obj, key);
+    if (!v || *v < 0 || *v > static_cast<int64_t>(std::numeric_limits<UIntT>::max())) {
+        err_out = "Invalid report.shot_ext." + key + " in meta.json";
+        return false;
+    }
+    const auto uval = static_cast<UIntT>(*v);
+    if (uval != sentinel) {
+        out = uval;
+    }
+    return true;
+}
+
+bool TryLoadShotExtJson(const JsonValue& en, ShotExtTelemetry& out, std::string& err_out) {
+    if (!TryArchiveReqUInt<uint8_t>(en, "ext_version", out.ext_version, err_out) ||
+        out.ext_version != 1) {
+        if (err_out.empty()) err_out = "Unsupported report.shot_ext.ext_version in meta.json";
+        return false;
+    }
+    if (!TryArchiveReqUInt<uint32_t>(en, "boot_session_id", out.boot_session_id, err_out) ||
+        !TryArchiveReqUInt<uint32_t>(en, "sup_session_id", out.sup_session_id, err_out) ||
+        !TryArchiveReqUInt<uint32_t>(en, "attempt_gen", out.attempt_gen, err_out) ||
+        !TryArchiveReqUInt<uint32_t>(en, "shot_seq", out.shot_seq, err_out) ||
+        !TryArchiveReqUInt<uint32_t>(en, "t_ms", out.t_ms, err_out) ||
+        !TryArchiveOptUIntSentinel<uint8_t>(en, "trigger_mode_requested", 0xFFu, out.trigger_mode_requested, err_out) ||
+        !TryArchiveReqUInt<uint8_t>(en, "trigger_source_actual", out.trigger_source_actual, err_out) ||
+        !TryArchiveReqUInt<uint8_t>(en, "mic_decision_reason", out.mic_decision_reason, err_out) ||
+        !TryArchiveReqUInt<uint8_t>(en, "sat_history", out.sat_history, err_out) ||
+        !TryArchiveOptUIntSentinel<uint16_t>(en, "sat_samples_truthful", 0xFFFFu, out.sat_samples_truthful, err_out) ||
+        !TryArchiveOptUIntSentinel<uint8_t>(en, "profile_requested", 0xFFu, out.profile_requested, err_out) ||
+        !TryArchiveReqUInt<uint8_t>(en, "profile_executed", out.profile_executed, err_out) ||
+        !TryArchiveReqUInt<uint8_t>(en, "fallback_reason", out.fallback_reason, err_out) ||
+        !TryArchiveReqUInt<uint8_t>(en, "first_delay_time_ref", out.first_delay_time_ref, err_out) ||
+        !TryArchiveReqUInt<uint16_t>(en, "evidence_flags", out.evidence_flags, err_out) ||
+        !TryArchiveOptUIntSentinel<uint16_t>(en, "arm_beam_cfg_duty_pm", 0xFFFFu, out.arm_beam_cfg_duty_pm, err_out) ||
+        !TryArchiveOptUIntSentinel<uint16_t>(en, "arm_beam_applied_duty_pm", 0xFFFFu, out.arm_beam_applied_duty_pm, err_out) ||
+        !TryArchiveOptUIntSentinel<uint16_t>(en, "trig_beam_applied_duty_pm", 0xFFFFu, out.trig_beam_applied_duty_pm, err_out) ||
+        !TryArchiveOptUIntSentinel<uint16_t>(en, "mic_rise_us", 0xFFFFu, out.mic_rise_us, err_out) ||
+        !TryArchiveOptUIntSentinel<uint32_t>(en, "mic_onset_t_ms", 0xFFFFFFFFu, out.mic_onset_t_ms, err_out) ||
+        !TryArchiveOptUIntSentinel<uint32_t>(en, "warmup_ms", 0xFFFFFFFFu, out.warmup_ms, err_out) ||
+        !TryArchiveOptUIntSentinel<uint32_t>(en, "trigger_latency_us", 0xFFFFFFFFu, out.trigger_latency_us, err_out) ||
+        !TryArchiveOptUIntSentinel<uint32_t>(en, "analysis_us", 0xFFFFFFFFu, out.analysis_us, err_out) ||
+        !TryArchiveOptUIntSentinel<uint32_t>(en, "recovery_ms", 0xFFFFFFFFu, out.recovery_ms, err_out) ||
+        !TryArchiveReqUInt<uint16_t>(en, "watched_pulse_mask", out.watched_pulse_mask, err_out) ||
+        !TryArchiveReqUInt<uint16_t>(en, "unwatched_pulse_mask", out.unwatched_pulse_mask, err_out) ||
+        !TryArchiveReqUInt<uint8_t>(en, "n_pulses_programmed", out.n_pulses_programmed, err_out) ||
+        !TryArchiveReqUInt<uint8_t>(en, "n_pulses_watched", out.n_pulses_watched, err_out) ||
+        !TryArchiveReqUInt<uint8_t>(en, "n_pulses_unwatched", out.n_pulses_unwatched, err_out) ||
+        !TryArchiveReqUInt<uint8_t>(en, "speed_quality_code", out.speed_quality_code, err_out)) {
+        return false;
+    }
+    out.trigger_source_name = JsonOptString(en, "trigger_source_name").value_or("");
+    out.sat_history_name = JsonOptString(en, "sat_history_name").value_or("");
+    out.hand = JsonOptString(en, "hand");
+    return true;
+}
+
 bool JsonParseVec3(const JsonValue& arr, Vec3d& out) {
     if (arr.kind != JsonValue::Kind::kArray || arr.arr_val.size() != 3u) return false;
     for (size_t i = 0; i < 3u; ++i) {
@@ -1679,6 +1825,7 @@ bool ParseDatasetShotMetaJson(
             m.onset_valid = JsonOptBool(*mn, "onset_valid").value_or(false);
             m.conv_err = JsonOptBool(*mn, "conv_err").value_or(false);
             m.mic_backup = JsonOptBool(*mn, "mic_backup").value_or(false);
+            m.mic_only = JsonOptBool(*mn, "mic_only").value_or(false);
             m.backup_pat = JsonOptString(*mn, "backup_pat").value_or("");
             m.baseline = static_cast<uint16_t>(std::clamp<int64_t>(JsonOptInt64(*mn, "baseline").value_or(0), 0, 65535));
             m.peak_dev = static_cast<uint16_t>(std::clamp<int64_t>(JsonOptInt64(*mn, "peak_dev").value_or(0), 0, 65535));
@@ -1686,6 +1833,18 @@ bool ParseDatasetShotMetaJson(
             m.onset_thresh = static_cast<uint16_t>(std::clamp<int64_t>(JsonOptInt64(*mn, "onset_thresh").value_or(0), 0, 65535));
             m.mic_onset_lead_us = static_cast<int32_t>(JsonOptInt64(*mn, "mic_onset_lead_us").value_or(0));
             r.mic = m;
+        }
+
+        if (const JsonValue* en = rn->Find("shot_ext"); en && en->kind != JsonValue::Kind::kNull) {
+            if (en->kind != JsonValue::Kind::kObject) {
+                error_out = "report.shot_ext must be an object or null in meta.json";
+                return false;
+            }
+            ShotExtTelemetry ext{};
+            if (!TryLoadShotExtJson(*en, ext, error_out)) {
+                return false;
+            }
+            r.shot_ext = std::move(ext);
         }
 
         if (const JsonValue* sp = rn->Find("scheduled_pulses")) {

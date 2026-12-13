@@ -2359,6 +2359,90 @@ class TestBoardV4WebIntegration(unittest.TestCase):
 
         self.assertEqual(gwriter.payload_text(), "")
 
+    def test_v174_supervised_status_shot_ext_and_cancel_routes(self) -> None:
+        import os
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from config_manager import ConfigurationManager
+        from db.database import Database as DbCls
+        from v2_board_manager import BoardDaemonUnavailableError
+        import server as server_module
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            prof = root / "hardware-profile.conf"
+            marker = root / "v4-provisioned"
+            db_path = root / "v4_http_174.db"
+            prof.write_text("HARDWARE_PROFILE=board_v4\nBOARD_VERSION=4\nV2_POWER_CONTRACT=1\n", encoding="utf-8")
+            marker.write_text("1\n", encoding="utf-8")
+
+            db_init = DbCls(db_path)
+            ConfigurationManager(db_init).set_config("gs_config.strobing.kConnectionBoardVersion", "4")
+            db_init.close()
+
+            mode = ["v173"]
+
+            def rpc_fn(req):
+                op = req.get("op")
+                if mode[0] == "down":
+                    raise BoardDaemonUnavailableError("daemon offline")
+                if mode[0] == "v173":
+                    return {"ok": False, "error": "CAPABILITY_UNAVAILABLE", "message": "Requires Firmware 1.74+"}
+                if op == "get_sup_status":
+                    return {"ok": True, "data": {"sup_state_name": "TERMINAL", "safe_off_proven": True, "uptime_ms": 1000}}
+                if op == "get_shot_ext":
+                    return {"ok": True, "data": {"shot_seq": 3, "sat_samples_truthful": None, "profile_executed": 6}}
+                if op == "sup_cancel":
+                    return {"ok": True, "data": {"safe_off_verified": True, "sup_state_name": "TERMINAL"}}
+                return {"ok": False, "error": "UNKNOWN_OP"}
+
+            env = {
+                "PITRAC_HARDWARE_PROFILE_FILE": str(prof),
+                "PITRAC_V4_MARKER_FILE": str(marker),
+                "TESTING": "true",
+                "PITRAC_OPERATOR_TOKEN_FILE": str(root / "missing_op.token"),
+                "PITRAC_INTERNAL_TOKEN_FILE": str(root / "missing_int.token"),
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(server_module, "DB_PATH", db_path),
+                patch.object(server_module, "IMAGES_DIR", root / "images"),
+            ):
+                srv = server_module.PiTracServer()
+                try:
+                    srv.v2_board_manager = V2BoardManager(rpc_fn=rpc_fn)
+                    client = TestClient(srv.app)
+
+                    # 1) 1.73 fail-closed passthrough
+                    r_st_73 = client.get("/api/v2/board/supervised/status")
+                    self.assertEqual(r_st_73.status_code, 200)
+                    self.assertEqual(r_st_73.json()["error"], "CAPABILITY_UNAVAILABLE")
+                    r_ext_73 = client.get("/api/v2/board/shot-ext")
+                    self.assertEqual(r_ext_73.json()["error"], "CAPABILITY_UNAVAILABLE")
+                    r_can_73 = client.post("/api/v2/board/supervised/cancel", json={})
+                    self.assertEqual(r_can_73.json()["error"], "CAPABILITY_UNAVAILABLE")
+
+                    # 2) 1.74 happy path + INVALID_BODY on bool/negative params
+                    mode[0] = "v174"
+                    self.assertTrue(client.get("/api/v2/board/supervised/status").json()["data"]["safe_off_proven"])
+                    ext_j = client.get("/api/v2/board/shot-ext").json()
+                    self.assertIsNone(ext_j["data"]["sat_samples_truthful"])
+                    self.assertEqual(ext_j["data"]["profile_executed"], 6)
+                    self.assertTrue(client.post("/api/v2/board/supervised/cancel", json={"boot_session_id": 1}).json()["ok"])
+
+                    for bad_body in ({"boot_session_id": True}, {"sup_session_id": -1}, [1, 2]):
+                        r_bad = client.post("/api/v2/board/supervised/cancel", json=bad_body)
+                        self.assertEqual(r_bad.status_code, 400)
+                        self.assertEqual(r_bad.json()["error"], "INVALID_BODY")
+
+                    # 3) Daemon unavailable returns clean 503
+                    mode[0] = "down"
+                    self.assertEqual(client.get("/api/v2/board/supervised/status").status_code, 503)
+                    self.assertEqual(client.get("/api/v2/board/shot-ext").status_code, 503)
+                    self.assertEqual(client.post("/api/v2/board/supervised/cancel", json={}).status_code, 503)
+                finally:
+                    srv.db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlsplit
 
 from starlette.formparsers import MultiPartException, MultiPartParser
@@ -846,6 +846,72 @@ class PiTracServer:
             if self.v2_board_manager is None:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
             return await asyncio.to_thread(self.v2_board_manager.get_status)
+
+        @self.app.get("/api/v2/board/supervised/status")
+        async def v2_board_supervised_status():
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            try:
+                return await asyncio.to_thread(self.v2_board_manager.get_sup_status)
+            except BoardDaemonUnavailableError as exc:
+                return JSONResponse(
+                    status_code=503,
+                    content={"ok": False, "error": "BOARD_UNAVAILABLE", "message": str(exc)},
+                )
+
+        @self.app.get("/api/v2/board/shot-ext")
+        async def v2_board_shot_ext():
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            try:
+                return await asyncio.to_thread(self.v2_board_manager.get_shot_ext)
+            except BoardDaemonUnavailableError as exc:
+                return JSONResponse(
+                    status_code=503,
+                    content={"ok": False, "error": "BOARD_UNAVAILABLE", "message": str(exc)},
+                )
+
+        @self.app.post("/api/v2/board/supervised/cancel")
+        async def v2_board_supervised_cancel(request: Request):
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            raw_body = await request.body()
+            if raw_body:
+                try:
+                    body = json.loads(raw_body.decode("utf-8"))
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            else:
+                body = {}
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            boot_id = body.get("boot_session_id", 0)
+            sup_id = body.get("sup_session_id", 0)
+            if (
+                type(boot_id) is not int
+                or boot_id < 0
+                or type(sup_id) is not int
+                or sup_id < 0
+            ):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "ok": False,
+                        "error": "INVALID_BODY",
+                        "message": "boot_session_id and sup_session_id must be non-negative integers",
+                    },
+                )
+            try:
+                return await asyncio.to_thread(
+                    self.v2_board_manager.sup_cancel,
+                    boot_session_id=boot_id,
+                    sup_session_id=sup_id,
+                )
+            except BoardDaemonUnavailableError as exc:
+                return JSONResponse(
+                    status_code=503,
+                    content={"ok": False, "error": "BOARD_UNAVAILABLE", "message": str(exc)},
+                )
 
         @self.app.get("/api/v2/board/gates")
         async def v2_board_gates() -> Dict[str, Any]:

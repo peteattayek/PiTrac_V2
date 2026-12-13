@@ -128,6 +128,15 @@ class ActiveLease:
     acquired_monotonic_ms: int
 
 
+# LINK_CAPS (0x07) cap_flags bits (Firmware 1.74+ INTERFACE_CONTRACT_v1.74.md §3.1).
+CAP_F_SAT_HISTORY_06 = 0x01
+CAP_F_CUSTOM_STRICT_07 = 0x02
+CAP_F_SUPERVISED_ONESHOT = 0x04
+CAP_F_MIC_ONLY_BEAM_OFF = 0x08
+CAP_F_SHOT_EXT_EVIDENCE = 0x10
+CAP_F_APPLIED_BEAM_DUTY = 0x20
+
+
 @dataclass
 class BoardCapabilities:
     """Frozen §4 capability view observed from the live board."""
@@ -142,6 +151,18 @@ class BoardCapabilities:
     live_strobe_attestation: bool = False
     binary_shot_report: bool = False
     shot_mic_telemetry: bool = False
+    # Firmware 1.74+ additive LINK_CAPS (0x07) capability discovery fields.
+    caps_discovered: bool = False
+    ext_contract_version: int = 0
+    cap_flags: int = 0
+    boot_session_id: Optional[int] = None
+    sat_history_truthful: bool = False
+    custom_profile_strict: bool = False
+    supervised_oneshot_v174: bool = False
+    mic_only_beam_off: bool = False
+    shot_ext_evidence: bool = False
+    applied_beam_duty: bool = False
+    v174_limits: Optional[Dict[str, int]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -155,6 +176,17 @@ class BoardCapabilities:
             "live_strobe_attestation": self.live_strobe_attestation,
             "binary_shot_report": self.binary_shot_report,
             "shot_mic_telemetry": self.shot_mic_telemetry,
+            "caps_discovered": self.caps_discovered,
+            "ext_contract_version": self.ext_contract_version,
+            "cap_flags": self.cap_flags,
+            "boot_session_id": self.boot_session_id,
+            "sat_history_truthful": self.sat_history_truthful,
+            "custom_profile_strict": self.custom_profile_strict,
+            "supervised_oneshot_v174": self.supervised_oneshot_v174,
+            "mic_only_beam_off": self.mic_only_beam_off,
+            "shot_ext_evidence": self.shot_ext_evidence,
+            "applied_beam_duty": self.applied_beam_duty,
+            "v174_limits": dict(self.v174_limits) if self.v174_limits is not None else None,
         }
 
 

@@ -161,7 +161,7 @@ node --test Software/pitrac-rpi5/Software/web-server/tests/board_v4_status.test.
 python3 -m unittest discover -s Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/tests -p "test_raw12_charuco_calibrator.py"
 ```
 
-### C++20 Offline Replay & `V2ShotPipeline` Suite (28 Suites — Linux ARM64 GCC `-Werror` / MSVC `/W4 /WX`)
+### C++20 Offline Replay & `V2ShotPipeline` Suite (29 Suites — Linux ARM64 GCC `-Werror` / MSVC `/W4 /WX`)
 
 ```bash
 cmake -S Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/tests/v4_replay_tests \
@@ -183,4 +183,5 @@ On **2026-12-12**, Board 5 (`UID 6093584a7790419d`, firmware **`1.73` r3**, Prot
 
 **Gate status & what remains next (see [`CAPABILITY_MATRIX.md`](CAPABILITY_MATRIX.md) & [`INDEPENDENT_REVIEW_v4_phase2_r3.md`](INDEPENDENT_REVIEW_v4_phase2_r3.md)):**
 - **Stage 1 (`LIVE-once` R4):** Independent review **`PASS`** (`0` blockers). **Phase 2 `r3`:** Independent review **`GO — Supervised Prototype Data Collection`** (`0` Bucket A blockers, simulators disabled).
-- **Next steps:** Pi 5 ARM64 native build parity & supervised stereo `.raw12` data collection (simulators off), next-stage Pi-side adoption of Firmware `1.74` r2 additive opcodes (`0x07..0x0A`), Bucket B track-for-later refinements against real captures, wedge + `1.72-C` putter captures, dark-garage ready-ball UX (`CR-33` / probe loop), 30-minute closed-enclosure garage soak (`P2`), live simulator delivery (`P10`), 50-shot ground-truth benchmark (`P11`), and release `.deb` packaging (`I7`).
+- **Pi-side Firmware `1.74` integration & `pitrac2` parity:** Pi-side `0x07..0x0A` discovery, provenance join (`LINK_SHOT_EXT`), C++ archive/replay fields, and web routes (`/api/v2/board/supervised/*`, `/api/v2/board/shot-ext`) are integrated offline with full fail-closed `1.73` backward compatibility and `pitrac2` native ARM64 GCC 14 build parity (Board 5 remains on live `1.73` until owner-authorized OTA).
+- **Next steps:** Supervised stereo `.raw12` data collection (simulators off), optional owner-authorized `1.74` bench trial/OTA, Bucket B track-for-later refinements against real captures, wedge + `1.72-C` putter captures, dark-garage ready-ball UX (`CR-33` / probe loop), 30-minute closed-enclosure garage soak (`P2`), live simulator delivery (`P10`), 50-shot ground-truth benchmark (`P11`), and release `.deb` packaging (`I7`).

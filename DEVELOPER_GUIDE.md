@@ -133,6 +133,9 @@ The mic's real-ball-impact test (CR-18) can run in parallel.
 
 ### 1.3 How the work is organised
 
+- **Copilot experiments.** Select [prototype-loop](.github/prototype/README.md) in a new chat
+  for a feature and blocker-only review. The default is four review turns; start with
+  `max-turns=6` to override it for one request. Offline convergence is not firmware sign-off.
 - **Phased bring-up, with the documents as the record.** Each phase has a procedure document
   that states, for every step, the board state and a pass criterion. Every measurement, decision
   and error lands in `PROGRESS.md` (§6 measurements, §8 decisions, §9 deferred items).

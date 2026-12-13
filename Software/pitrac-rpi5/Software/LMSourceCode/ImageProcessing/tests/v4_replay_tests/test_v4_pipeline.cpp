@@ -5369,6 +5369,149 @@ void TestPhase2R3BlockersRegression() {
     }
 }
 
+void TestFirmwareV174BoardClientAndArchiveRoundTrip() {
+    // 1) Parse 1.73 status vs 1.74 capability-discovered status
+    const std::string st_173_json = R"({
+        "ok": true,
+        "data": {
+            "reachable": true, "stale": false, "observed_monotonic_ms": 1200, "age_ms": 2,
+            "transport_epoch": 1, "ticket_session": 77, "fault_code": 0, "shot_armed": false,
+            "capabilities": {
+                "fw_version_str": "1.73",
+                "detected_dry_pass_arm": true, "live_strobe_attestation": true,
+                "binary_shot_report": true, "shot_mic_telemetry": true
+            },
+            "gates": {"can_arm_dry": true, "can_arm_live": false, "reconcile_required": false}
+        }
+    })";
+    BoardStatusSnapshot st173{};
+    CHECK(ParseBoardStatusResponseJson(st_173_json, st173) && !st173.caps_discovered &&
+          !st173.supervised_oneshot_v174 && !st173.mic_only_beam_off && !st173.boot_session_id.has_value(),
+          "1.73 status must leave 1.74 capability flags false");
+
+    const std::string st_174_json = R"({
+        "ok": true,
+        "data": {
+            "reachable": true, "stale": false, "observed_monotonic_ms": 1300, "age_ms": 1,
+            "transport_epoch": 2, "ticket_session": 88, "fault_code": 0, "shot_armed": false,
+            "capabilities": {
+                "fw_version_str": "1.74",
+                "detected_dry_pass_arm": true, "live_strobe_attestation": true,
+                "binary_shot_report": true, "shot_mic_telemetry": true,
+                "caps_discovered": true, "ext_contract_version": 1, "cap_flags": 63,
+                "boot_session_id": 1511505921, "sat_history_truthful": true,
+                "custom_profile_strict": true, "supervised_oneshot_v174": true,
+                "mic_only_beam_off": true, "shot_ext_evidence": true, "applied_beam_duty": true
+            },
+            "gates": {"can_arm_dry": true, "can_arm_live": true, "reconcile_required": false}
+        }
+    })";
+    BoardStatusSnapshot st174{};
+    CHECK(ParseBoardStatusResponseJson(st_174_json, st174) && st174.caps_discovered &&
+          st174.ext_contract_version == 1 && st174.cap_flags == 63u &&
+          st174.boot_session_id == 1511505921u && st174.supervised_oneshot_v174 &&
+          st174.mic_only_beam_off && st174.shot_ext_evidence && st174.applied_beam_duty,
+          "1.74 status must decode all LINK_CAPS fields");
+
+    // 2) Parse 1.74 get_shot_report with mic_only + custom + T1-A pulses + shot_ext null & sentinel handling
+    const std::string rep_174_json = R"({
+        "ok": true,
+        "data": {
+            "seq": 3, "t_ms": 145200, "mcu_session": 1511505921, "host_generation": 4,
+            "live": true, "test": false, "end_name": "FIRED",
+            "t_cam_ns": 233000, "speed_valid": false, "speed_mps": 0.0,
+            "mic_backup": false, "probe": false,
+            "mic": {
+                "seq": 3, "valid": true, "onset_valid": true, "conv_err": false,
+                "mic_backup": false, "mic_only": true, "backup_pat": "custom",
+                "baseline": 2049, "peak_dev": 1480, "rms": 2.375, "onset_thresh": 120,
+                "mic_onset_lead_us": 210
+            },
+            "pulses": [
+                {"t_rise_us": 0, "width_us": 10, "peak_ma": 9012},
+                {"t_rise_us": 820, "width_us": 10, "peak_ma": 9012},
+                {"t_rise_us": 1630, "width_us": 10, "peak_ma": 9012}
+            ],
+            "shot_ext": {
+                "ext_version": 1, "boot_session_id": 1511505921, "sup_session_id": 103,
+                "attempt_gen": 3, "shot_seq": 3, "t_ms": 145200,
+                "trigger_mode_requested": 3, "trigger_source_actual": 3, "trigger_source_name": "mic_only",
+                "mic_decision_reason": 6, "sat_history": 255, "sat_history_name": "not_applicable",
+                "sat_samples_truthful": null, "profile_requested": 12, "profile_executed": 6,
+                "fallback_reason": 0, "first_delay_time_ref": 2, "evidence_flags": 2536,
+                "arm_beam_cfg_duty_pm": 250, "arm_beam_applied_duty_pm": 0, "trig_beam_applied_duty_pm": 0,
+                "mic_rise_us": 140, "mic_onset_t_ms": 145164, "warmup_ms": 18,
+                "trigger_latency_us": 210, "analysis_us": 205, "recovery_ms": 4294967295,
+                "watched_pulse_mask": 7, "unwatched_pulse_mask": 0,
+                "n_pulses_programmed": 3, "n_pulses_watched": 3, "n_pulses_unwatched": 0,
+                "hand": "RH", "speed_quality_code": 4
+            }
+        }
+    })";
+    std::optional<BoardShotReport> rep174;
+    std::string parse_err;
+    CHECK(ParseShotReportResponseJson(rep_174_json, rep174, parse_err) && rep174.has_value(),
+          "1.74 get_shot_report JSON must parse cleanly: " + parse_err);
+    CHECK(rep174->mic.has_value() && rep174->mic->mic_only && rep174->mic->backup_pat == "custom",
+          "1.74 LINK_SHOT_MIC mic_only + custom pattern must parse");
+    CHECK(rep174->shot_ext.has_value() && !rep174->shot_ext->sat_samples_truthful.has_value() &&
+          !rep174->shot_ext->recovery_ms.has_value() && rep174->shot_ext->profile_executed == 6 &&
+          rep174->shot_ext->arm_beam_applied_duty_pm == 0 && rep174->IsLiveEligibleByReport(),
+          "1.74 shot_ext sentinels must stay nullopt (never 0) and executed profile=6 stays eligible");
+
+    // 3) Correlation mismatch and profile_executed=0 guards fail closed
+    const std::string bad_seq_json = [&]() {
+        std::string s = rep_174_json;
+        const size_t pos = s.find("\"shot_seq\": 3");
+        if (pos != std::string::npos) s.replace(pos, 13, "\"shot_seq\": 9");
+        return s;
+    }();
+    std::optional<BoardShotReport> bad_rep;
+    CHECK(!ParseShotReportResponseJson(bad_seq_json, bad_rep, parse_err) && !bad_rep.has_value(),
+          "shot_ext shot_seq mismatch must fail closed");
+
+    BoardShotReport unfired = *rep174;
+    unfired.shot_ext->profile_executed = 0;
+    CHECK(!unfired.IsLiveEligibleByReport(), "profile_executed == 0 must not be live eligible");
+
+    // 4) Archive meta.json serialize/load round-trip with shot_ext + legacy meta.json compat
+    JoinedShotBundle b{};
+    b.generation = 4;
+    b.outcome = JoinOutcome::kJoinedClean;
+    b.trigger_kind = TriggerKind::kDetected;
+    b.strobe_mode = StrobeMode::kLive;
+    b.report = *rep174;
+    b.event_key = rep174->BuildEventKey();
+    V2ProcessedShot ps{};
+    DatasetArchiveMetadata dm{};
+    DatasetArchiveFileRefs refs{};
+    const std::string meta_str = SerializeDatasetShotMetaJson(b, {}, {}, ps, refs, dm);
+    ReplayShotMetadata loaded{};
+    std::string load_err;
+    CHECK(ParseDatasetShotMetaJson(meta_str, loaded, load_err) && loaded.bundle.report.has_value() &&
+          loaded.bundle.report->shot_ext.has_value() &&
+          loaded.bundle.report->mic.has_value() && loaded.bundle.report->mic->mic_only &&
+          !loaded.bundle.report->shot_ext->sat_samples_truthful.has_value() &&
+          !loaded.bundle.report->shot_ext->recovery_ms.has_value() &&
+          loaded.bundle.report->shot_ext->profile_executed == 6,
+          "meta.json round-trip must preserve shot_ext and nullopt sentinels: " + load_err);
+
+    // Legacy 1.73 archive with neither shot_ext nor mic.mic_only must still load cleanly
+    JoinedShotBundle b_legacy = b;
+    b_legacy.report->shot_ext.reset();
+    b_legacy.report->mic->mic_only = false;
+    std::string meta_legacy = SerializeDatasetShotMetaJson(b_legacy, {}, {}, ps, refs, dm);
+    const size_t ext_pos = meta_legacy.find(",\"shot_ext\":null");
+    if (ext_pos != std::string::npos) meta_legacy.erase(ext_pos, 16);
+    const size_t mo_pos = meta_legacy.find(",\"mic_only\":false");
+    if (mo_pos != std::string::npos) meta_legacy.erase(mo_pos, 17);
+    ReplayShotMetadata loaded_leg{};
+    CHECK(ParseDatasetShotMetaJson(meta_legacy, loaded_leg, load_err) && loaded_leg.bundle.report.has_value() &&
+          !loaded_leg.bundle.report->shot_ext.has_value() &&
+          loaded_leg.bundle.report->mic.has_value() && !loaded_leg.bundle.report->mic->mic_only,
+          "Legacy 1.73 meta.json without shot_ext/mic_only must load cleanly: " + load_err);
+}
+
 }  // namespace
 
 int main() {
@@ -5429,7 +5572,9 @@ int main() {
         std::cout << "[PASS] TestPhase2R2BlockersRegression\n";
         TestPhase2R3BlockersRegression();
         std::cout << "[PASS] TestPhase2R3BlockersRegression\n";
-        std::cout << "ALL 28 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 REPLAY SUITES PASSED.\n";
+        TestFirmwareV174BoardClientAndArchiveRoundTrip();
+        std::cout << "[PASS] TestFirmwareV174BoardClientAndArchiveRoundTrip\n";
+        std::cout << "ALL 29 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

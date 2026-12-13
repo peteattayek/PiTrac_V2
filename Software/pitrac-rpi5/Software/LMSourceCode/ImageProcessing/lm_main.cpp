@@ -938,7 +938,7 @@ static void RunBoardV4SessionLoop() {
     if (scfg.session_id.empty()) {
         const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();
-        scfg.session_id = "lm-" + std::to_string(lease_id) + "-" + std::to_string(now_ms);
+        scfg.session_id = (lease_id.empty() ? std::string("lm") : ("lm-" + lease_id)) + "-" + std::to_string(now_ms);
     }
 
     // Load validated Board v4 intrinsics & stereo/world calibration fail-closed, then

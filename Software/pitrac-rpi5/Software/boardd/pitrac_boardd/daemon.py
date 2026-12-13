@@ -42,6 +42,12 @@ from . import pitrac_link
 from .leases import (
     ActiveLease,
     BoardCapabilities,
+    CAP_F_APPLIED_BEAM_DUTY,
+    CAP_F_CUSTOM_STRICT_07,
+    CAP_F_MIC_ONLY_BEAM_OFF,
+    CAP_F_SAT_HISTORY_06,
+    CAP_F_SHOT_EXT_EVIDENCE,
+    CAP_F_SUPERVISED_ONESHOT,
     LeaseCoordinator,
     LeaseError,
     LeaseKind,
@@ -82,6 +88,16 @@ MAX_CONCURRENT_IPC_CLIENTS = 32
 WP5_LIVE_MIN_FW_VERSION = (1 << 16) | 63
 # LINK_SHOT_MIC (0x06), idle ch7 tap-to-wake status tail, and probe/mic_backup flags landed in 1.72.
 SHOT_MIC_MIN_FW_VERSION = (1 << 16) | 72
+
+# Firmware 1.74+ additive supervised control & SAFE_OFF_PROVEN polling allowance (DAC_SETTLE_MS = 20 ms).
+SUP_KIND_DRY_ONCE = 1
+SUP_KIND_LIVE_ONCE = 2
+TRIG_MODE_OPTICAL_ONLY = 0
+TRIG_MODE_OPTICAL_MIC_LOG = 1
+TRIG_MODE_OPTICAL_MIC_BACKUP = 2
+TRIG_MODE_MIC_ONLY = 3
+V174_SAFE_OFF_POLL_ATTEMPTS = 4
+V174_SAFE_OFF_POLL_INTERVAL_S = 0.025
 
 # Operational faults that latch while the MCU stays in PS_RUNNING (state 3) without dropping
 # the rail, and can be cleared safely via non-confirm `fault clear` during explicit reconcile:
@@ -430,6 +446,12 @@ class BoardDaemonCore:
         self._workflow_load: Optional[float] = None
         self._live_once: Optional[_LiveOnce] = None
         self._calibration_view: Optional[Tuple[PeerIdentity, int, Dict[str, Any]]] = None
+        self._v174_sup_active: bool = False
+        self._v174_sup_dirty: bool = False
+        self._v174_sup_owner: Optional[PeerIdentity] = None
+        self._v174_sup_session_id: int = 0
+        self._v174_sup_boot_id: int = 0
+        self._v174_sup_kind: int = 0
         self._last_reconciled_tickets: list[str] = []
 
         latched, latch_reason, may_own_beam = self._load_reconcile_latch()
@@ -532,6 +554,31 @@ class BoardDaemonCore:
         info = link.info()
         proto = int(ping["proto"])
         ver = int(ping["version"])
+        caps_doc: Optional[Dict[str, Any]] = None
+        if proto >= pitrac_link.SHOT_PROTO:
+            try:
+                candidate = link.caps()
+                if (
+                    int(candidate.get("ext_version", -1)) == pitrac_link.EXT_CONTRACT_VERSION
+                    and int(candidate.get("boot_session_id", 0)) != 0
+                    and int(candidate.get("fw_version", -1)) == ver
+                ):
+                    caps_doc = candidate
+            except pitrac_link.LinkError as exc:
+                msg = str(exc)
+                if "has no capability discovery" not in msg and "unsupported capability version" not in msg:
+                    raise
+        cap_flags = int(caps_doc["cap_flags"]) if caps_doc is not None else 0
+        v174_limits: Optional[Dict[str, int]] = None
+        if caps_doc is not None:
+            v174_limits = {
+                "max_pulses": int(caps_doc["max_pulses"]),
+                "lease_min_ms": int(caps_doc["lease_min_ms"]),
+                "lease_max_ms": int(caps_doc["lease_max_ms"]),
+                "cal_max_ms": int(caps_doc["cal_max_ms"]),
+                "confirm_max_ms": int(caps_doc["confirm_max_ms"]),
+                "ttl_max_ms": int(caps_doc["ttl_max_ms"]),
+            }
         self._capabilities = BoardCapabilities(
             protocol=proto,
             fw_version=ver,
@@ -546,6 +593,17 @@ class BoardDaemonCore:
             live_strobe_attestation=(proto >= pitrac_link.SHOT_PROTO and ver >= WP5_LIVE_MIN_FW_VERSION),
             binary_shot_report=(proto >= pitrac_link.SHOT_PROTO),
             shot_mic_telemetry=(proto >= pitrac_link.SHOT_PROTO and ver >= SHOT_MIC_MIN_FW_VERSION),
+            caps_discovered=(caps_doc is not None),
+            ext_contract_version=(int(caps_doc["ext_version"]) if caps_doc is not None else 0),
+            cap_flags=cap_flags,
+            boot_session_id=(int(caps_doc["boot_session_id"]) if caps_doc is not None else None),
+            sat_history_truthful=bool(cap_flags & CAP_F_SAT_HISTORY_06),
+            custom_profile_strict=bool(cap_flags & CAP_F_CUSTOM_STRICT_07),
+            supervised_oneshot_v174=bool(cap_flags & CAP_F_SUPERVISED_ONESHOT),
+            mic_only_beam_off=bool(cap_flags & CAP_F_MIC_ONLY_BEAM_OFF),
+            shot_ext_evidence=bool(cap_flags & CAP_F_SHOT_EXT_EVIDENCE),
+            applied_beam_duty=bool(cap_flags & CAP_F_APPLIED_BEAM_DUTY),
+            v174_limits=v174_limits,
         )
         reconciled: list[str] = []
         if self._capabilities.ticketed_cli and self.journal.unresolved_records():
@@ -588,6 +646,8 @@ class BoardDaemonCore:
         self._calibration_view = None
         self._workflow_gate = self._workflow_load = None
         self._live_applied_beam_duty_pct = None
+        if self._v174_sup_active:
+            self._v174_sup_dirty = True
         if self._link is not None:
             try:
                 self._link.port.close()
@@ -615,6 +675,7 @@ class BoardDaemonCore:
 
     def _poll_status_locked(self, force_fresh: bool = True) -> Dict[str, Any]:
         board_reachable = False
+        fresh_sup_status: Optional[Dict[str, Any]] = None
         if force_fresh:
             try:
                 link = self._ensure_link_locked()
@@ -627,9 +688,19 @@ class BoardDaemonCore:
                     self.leases.flag_reconcile_required(
                         f"Board latched fault={raw['fault']} while SHOT_SESSION armed"
                     )
+                if self._capabilities.supervised_oneshot_v174:
+                    fresh_sup_status = link.sup_status()
+                    if (
+                        self._v174_sup_active
+                        and int(fresh_sup_status.get("sup_session_id", -1)) == self._v174_sup_session_id
+                        and fresh_sup_status.get("sup_state_name") in ("IDLE", "TERMINAL")
+                        and fresh_sup_status.get("safe_off_proven") is True
+                    ):
+                        self._v174_sup_active = False
             except (pitrac_link.LinkError, pitrac_link.WriteFailure, OSError) as exc:
                 self._io_failure_locked(exc)
                 board_reachable = False
+                fresh_sup_status = None
         else:
             board_reachable = self._link is not None and self._last_status is not None
 
@@ -670,6 +741,8 @@ class BoardDaemonCore:
             else "UNKNOWN"
         )
         effective_shot_armed = self._effective_shot_armed_locked(now_ms)
+        if stale or not force_fresh:
+            fresh_sup_status = None
         return {
             "reachable": board_reachable,
             "observed_monotonic_ms": self._last_status_ms if self._last_status else 0,
@@ -686,6 +759,7 @@ class BoardDaemonCore:
             "beam_duty_pct": int(self._beam_duty_pct),
             "live_applied_beam_duty_pct": self._live_applied_beam_duty_pct,
             "live_once": self._once_status_locked(now_ms),
+            "sup_status": fresh_sup_status,
             "mic_tap_seq": int(self._last_status.get("mic_tap_seq", 0)) if self._last_status else 0,
             "last_tap_ms": int(self._last_status.get("last_tap_ms", 0)) if self._last_status else 0,
             "raw_status": self._last_status,
@@ -1110,20 +1184,130 @@ class BoardDaemonCore:
         run.verified_off = verified
         return verified
 
+    def _clear_v174_latch_if_clean_locked(self) -> None:
+        if (
+            not self.leases.reconcile_required
+            and not self._supervised_live_dirty
+            and not self.leases.shot_armed
+            and not self._dry_beam_owned
+            and not self.journal.corrupt_on_load
+            and not self.journal.unresolved_records()
+        ):
+            try:
+                self._clear_reconcile_latch_locked()
+            except OSError as exc:
+                self.leases.flag_reconcile_required(f"Failed clearing reconcile latch after SUP_OP_CANCEL: {exc}")
+
+    def _cancel_v174_sup_and_verify_locked(
+        self,
+        *,
+        boot_session_id: int = 0,
+        sup_session_id: int = 0,
+        wildcard: bool = False,
+    ) -> Tuple[bool, Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Issue Firmware 1.74 SUP_OP_CANCEL and require fresh SAFE_OFF_PROVEN postcondition."""
+        req_boot = 0 if wildcard else int(boot_session_id)
+        req_sup = 0 if wildcard else int(sup_session_id)
+        resp: Optional[Dict[str, Any]] = None
+        latest: Optional[Dict[str, Any]] = None
+        for _attempt in range(2):
+            try:
+                link = self._ensure_link_locked(for_stop=True)
+            except OSError as exc:
+                if _is_storage_oserror(exc):
+                    self._v174_sup_dirty = True
+                    self.leases.flag_reconcile_required(f"Storage error opening link for SUP_OP_CANCEL: {exc}")
+                    return False, None, None
+                self._v174_sup_dirty = True
+                self._drop_link_locked()
+                self.leases.flag_reconcile_required(f"Transport error opening link for SUP_OP_CANCEL: {exc}")
+                continue
+            except Exception as exc:
+                self._v174_sup_dirty = True
+                self._drop_link_locked()
+                self.leases.flag_reconcile_required(f"Could not open serial link for SUP_OP_CANCEL: {exc}")
+                return False, None, None
+
+            if not self._capabilities.supervised_oneshot_v174:
+                return False, None, None
+
+            eff_boot, eff_sup = req_boot, req_sup
+            if (
+                _attempt > 0
+                and eff_boot != 0
+                and self._capabilities.boot_session_id is not None
+                and int(self._capabilities.boot_session_id) != eff_boot
+            ):
+                eff_boot, eff_sup = 0, 0
+
+            try:
+                resp = link.sup_cancel(eff_boot, eff_sup)
+                latest = resp
+                safe_ok = bool(
+                    latest.get("safe_off_proven") is True
+                    and latest.get("sup_state_name") in ("IDLE", "TERMINAL")
+                )
+                prev_uptime_ms = int(latest.get("uptime_ms", 0))
+                if not safe_ok:
+                    for _poll in range(V174_SAFE_OFF_POLL_ATTEMPTS):
+                        if V174_SAFE_OFF_POLL_INTERVAL_S > 0:
+                            self._sleep_fn(V174_SAFE_OFF_POLL_INTERVAL_S)
+                        fresh = link.sup_status()
+                        cur_uptime_ms = int(fresh.get("uptime_ms", -1))
+                        if cur_uptime_ms < prev_uptime_ms:
+                            break
+                        prev_uptime_ms = cur_uptime_ms
+                        latest = fresh
+                        if (
+                            fresh.get("safe_off_proven") is True
+                            and fresh.get("sup_state_name") in ("IDLE", "TERMINAL")
+                        ):
+                            safe_ok = True
+                            break
+                if safe_ok:
+                    self._v174_sup_active = False
+                    self._v174_sup_dirty = False
+                    self._v174_sup_owner = None
+                    self._v174_sup_session_id = 0
+                    self._v174_sup_boot_id = 0
+                    self._v174_sup_kind = 0
+                    self._clear_v174_latch_if_clean_locked()
+                else:
+                    self._v174_sup_dirty = True
+                    self.leases.flag_reconcile_required(
+                        "Firmware 1.74 SUP_OP_CANCEL did not achieve SAFE_OFF_PROVEN"
+                    )
+                return safe_ok, resp, latest
+            except (pitrac_link.LinkError, pitrac_link.WriteFailure, OSError) as exc:
+                if _is_storage_oserror(exc):
+                    self._v174_sup_dirty = True
+                    self.leases.flag_reconcile_required(f"Storage error during SUP_OP_CANCEL: {exc}")
+                    return False, resp, latest
+                self._v174_sup_dirty = True
+                self._drop_link_locked()
+                self.leases.flag_reconcile_required(f"Transport error during SUP_OP_CANCEL: {exc}")
+        return False, resp, latest
+
     def _io_failure_locked(self, exc: Exception) -> None:
         storage_err = _is_storage_oserror(exc)
         active = self._live_once is not None and self._live_once.phase != "ended"
+        v174_sup = self._v174_sup_active or self._v174_sup_dirty
         live = self._supervised_live_dirty or self._reconcile_latch_live_uncertain or self.leases.armed_live
         if not storage_err:
             # Drop dead/failed transport (including raw serial OSError such as EIO) before retrying stops.
             self._drop_link_locked()
-        if active or live or self.leases.shot_armed:
+        if active or live or self.leases.shot_armed or v174_sup:
             self.leases.flag_reconcile_required(f"Controller or persistence error during session: {exc}")
+            v174_cancelled = False
+            if v174_sup:
+                v174_cancelled, _, _ = self._cancel_v174_sup_and_verify_locked(wildcard=True)
             if active:
                 self._end_once_locked()
-            elif live:
+            elif (
+                (live and (not v174_sup or not v174_cancelled or self._supervised_live_dirty))
+            ):
                 self._disarm_supervised_cal_and_verify_locked()
-            else:
+            elif self.leases.shot_armed:
                 self._disarm_and_verify_mcu_locked()
         self._drop_link_locked()
 
@@ -1379,6 +1563,27 @@ class BoardDaemonCore:
                                 rep["mic"] = mic
                         except pitrac_link.LinkError:
                             pass
+                    if self._capabilities.shot_ext_evidence and int(rep.get("seq", 0)) > 0:
+                        try:
+                            ext = link.shot_ext()
+                            if (
+                                int(ext.get("shot_seq", -1)) == int(rep["seq"])
+                                and int(ext.get("t_ms", -1)) == int(rep["t_ms"])
+                                and self._capabilities.boot_session_id is not None
+                                and int(ext.get("boot_session_id", -1)) == int(self._capabilities.boot_session_id)
+                                and int(ext.get("n_pulses_programmed", -1)) == len(rep["pulses"])
+                            ):
+                                rep["shot_ext"] = ext
+                            else:
+                                rep["shot_ext_join_error"] = (
+                                    f"LINK_SHOT_EXT correlation mismatch "
+                                    f"(ext seq={ext.get('shot_seq')} t_ms={ext.get('t_ms')} "
+                                    f"boot={ext.get('boot_session_id')} n={ext.get('n_pulses_programmed')}; "
+                                    f"report seq={rep.get('seq')} t_ms={rep.get('t_ms')} "
+                                    f"boot={self._capabilities.boot_session_id} n={len(rep['pulses'])})"
+                                )
+                        except pitrac_link.LinkError as exc:
+                            rep["shot_ext_join_error"] = str(exc)
                     return {"ok": True, "data": rep}
 
                 if op == "get_shot_mic":
@@ -1391,6 +1596,355 @@ class BoardDaemonCore:
                             "Shot mic telemetry (LINK_SHOT_MIC 0x06) requires Firmware 1.72+",
                         )
                     return {"ok": True, "data": link.shot_mic()}
+
+                if op == "get_shot_ext":
+                    if peer.role not in (PeerRole.CAM, PeerRole.WEB, PeerRole.BOARD):
+                        raise LeaseError("PERMISSION_DENIED", "Unauthorized peer for get_shot_ext")
+                    link = self._ensure_link_locked()
+                    if not self._capabilities.shot_ext_evidence:
+                        raise LeaseError(
+                            "CAPABILITY_UNAVAILABLE",
+                            "Extended shot evidence (LINK_SHOT_EXT 0x0A) requires Firmware 1.74+",
+                        )
+                    return {"ok": True, "data": link.shot_ext()}
+
+                if op == "get_sup_status":
+                    if peer.role not in (PeerRole.CAM, PeerRole.WEB, PeerRole.BOARD):
+                        raise LeaseError("PERMISSION_DENIED", "Unauthorized peer for get_sup_status")
+                    link = self._ensure_link_locked()
+                    if not self._capabilities.supervised_oneshot_v174:
+                        raise LeaseError(
+                            "CAPABILITY_UNAVAILABLE",
+                            "Supervised status (LINK_SUP_STATUS 0x08) requires Firmware 1.74+",
+                        )
+                    if (
+                        self.leases.exclusive_lease is not None
+                        and self.leases.exclusive_lease.kind == LeaseKind.OTA_UPDATE
+                        and not self.leases.exclusive_lease.owner.same_connection(peer)
+                    ):
+                        raise LeaseError("LEASE_BUSY", "Supervised status unavailable during foreign OTA_UPDATE lease")
+                    st = link.sup_status()
+                    return {
+                        "ok": True,
+                        "data": {
+                            **st,
+                            "observed_monotonic_ms": self._clock_ms(),
+                            "fresh": True,
+                        },
+                    }
+
+                if op == "sup_begin":
+                    lease = self.leases.exclusive_lease
+                    if (
+                        lease is None
+                        or lease.kind not in (LeaseKind.SHOT_SESSION, LeaseKind.SUPERVISED_CAL)
+                        or not lease.owner.same_connection(peer)
+                    ):
+                        raise LeaseError(
+                            "LEASE_REQUIRED",
+                            "Caller must hold active SHOT_SESSION or SUPERVISED_CAL lease for sup_begin",
+                        )
+                    self.leases.authorize(peer, lease.kind)
+                    if self.leases.reconcile_required:
+                        raise LeaseError("RECONCILE_REQUIRED", self.leases.reconcile_reason)
+                    if (
+                        self._live_once
+                        or self._v174_sup_active
+                        or self._v174_sup_dirty
+                        or self.leases.shot_armed
+                        or self.leases.armed_live
+                        or self._supervised_live_dirty
+                        or self._reconcile_latch_live_uncertain
+                        or self._dry_beam_owned
+                        or self.journal.unresolved_records()
+                    ):
+                        raise LeaseError("BOARD_NOT_READY", "Idle, reconciled board required before 1.74 sup_begin")
+                    link = self._ensure_link_locked()
+                    if not self._capabilities.supervised_oneshot_v174:
+                        raise LeaseError(
+                            "CAPABILITY_UNAVAILABLE",
+                            "Supervised one-shot control (LINK_SUP_CTL 0x09) requires Firmware 1.74+",
+                        )
+                    sup_kind = params.get("sup_kind")
+                    if type(sup_kind) is not int or sup_kind not in (SUP_KIND_DRY_ONCE, SUP_KIND_LIVE_ONCE):
+                        raise LeaseError("INVALID_PARAMS", "sup_kind must be 1 (DRY_ONCE) or 2 (LIVE_ONCE)")
+                    req_trigger_mode = params.get("req_trigger_mode")
+                    if type(req_trigger_mode) is not int or not (0 <= req_trigger_mode <= 3):
+                        raise LeaseError("INVALID_PARAMS", "req_trigger_mode must be integer 0..3")
+                    if req_trigger_mode == TRIG_MODE_MIC_ONLY and not self._capabilities.mic_only_beam_off:
+                        raise LeaseError(
+                            "CAPABILITY_UNAVAILABLE",
+                            "Genuine beam-off MIC_ONLY requires Firmware 1.74+ CAP_F_MIC_ONLY_BEAM_OFF",
+                        )
+                    req_mic_pat = params.get("req_mic_pat", 0xFF)
+                    if type(req_mic_pat) is not int or not ((0 <= req_mic_pat <= 6) or req_mic_pat == 0xFF):
+                        raise LeaseError("INVALID_PARAMS", "req_mic_pat must be 0..6 or 255 (0xFF)")
+                    req_flags = params.get("req_flags", 0)
+                    if type(req_flags) is not int or req_flags != 0:
+                        raise LeaseError("INVALID_PARAMS", "req_flags must be 0")
+                    limits = self._capabilities.v174_limits or {}
+                    lease_min = int(limits.get("lease_min_ms", 1000))
+                    lease_max = int(limits.get("lease_max_ms", 15000))
+                    cal_max = int(limits.get("cal_max_ms", 20000))
+                    confirm_max = int(limits.get("confirm_max_ms", 30000))
+                    ttl_max = int(limits.get("ttl_max_ms", 60000))
+                    owner_lease_ms = params.get("owner_lease_ms", 5000)
+                    if type(owner_lease_ms) is not int or not (lease_min <= owner_lease_ms <= lease_max):
+                        raise LeaseError(
+                            "INVALID_PARAMS",
+                            f"owner_lease_ms must be integer within {lease_min}..{lease_max}",
+                        )
+                    default_cal = 0 if sup_kind == SUP_KIND_DRY_ONCE else min(20000, cal_max)
+                    cal_timeout_ms = params.get("cal_timeout_ms", default_cal)
+                    if sup_kind == SUP_KIND_DRY_ONCE:
+                        if type(cal_timeout_ms) is not int or cal_timeout_ms != 0:
+                            raise LeaseError("INVALID_PARAMS", "DRY_ONCE requires cal_timeout_ms == 0")
+                    elif type(cal_timeout_ms) is not int or not (2000 <= cal_timeout_ms <= cal_max):
+                        raise LeaseError(
+                            "INVALID_PARAMS",
+                            f"LIVE_ONCE cal_timeout_ms must be integer within 2000..{cal_max}",
+                        )
+                    confirm_timeout_ms = params.get("confirm_timeout_ms", 15000)
+                    if type(confirm_timeout_ms) is not int or not (2000 <= confirm_timeout_ms <= confirm_max):
+                        raise LeaseError(
+                            "INVALID_PARAMS",
+                            f"confirm_timeout_ms must be integer within 2000..{confirm_max}",
+                        )
+                    session_ttl_ms = params.get("session_ttl_ms", 45000)
+                    if (
+                        type(session_ttl_ms) is not int
+                        or not (2000 <= session_ttl_ms <= ttl_max)
+                        or owner_lease_ms > session_ttl_ms
+                    ):
+                        raise LeaseError(
+                            "INVALID_PARAMS",
+                            f"session_ttl_ms must be within max(owner_lease_ms, 2000)..{ttl_max}",
+                        )
+                    exp_boot = self._capabilities.boot_session_id
+                    if exp_boot is None or exp_boot <= 0:
+                        raise LeaseError("CAPABILITY_UNAVAILABLE", "Board boot_session_id missing from LINK_CAPS")
+                    req_boot = params.get("boot_session_id", exp_boot)
+                    if type(req_boot) is not int:
+                        raise LeaseError("INVALID_PARAMS", "boot_session_id must be integer")
+                    if req_boot != exp_boot:
+                        raise LeaseError(
+                            "BOOT_SESSION_MISMATCH",
+                            f"Requested boot_session_id={req_boot} != current {exp_boot}",
+                        )
+                    self._v174_sup_dirty = True
+                    self._write_reconcile_latch_locked(
+                        f"Firmware 1.74 supervised session (kind={sup_kind}) pending",
+                        live_uncertain=(sup_kind == SUP_KIND_LIVE_ONCE),
+                    )
+                    resp = link.sup_begin(
+                        sup_kind,
+                        req_trigger_mode,
+                        exp_boot,
+                        owner_lease_ms=owner_lease_ms,
+                        cal_timeout_ms=cal_timeout_ms,
+                        confirm_timeout_ms=confirm_timeout_ms,
+                        session_ttl_ms=session_ttl_ms,
+                        req_mic_pat=req_mic_pat,
+                        req_flags=req_flags,
+                    )
+                    if int(resp["status"]) != 0:
+                        if resp.get("safe_off_proven") is True and resp.get("sup_state_name") in ("IDLE", "TERMINAL"):
+                            self._v174_sup_dirty = False
+                            self._clear_v174_latch_if_clean_locked()
+                        return {
+                            "ok": False,
+                            "error": resp["status_name"],
+                            "message": f"SUP_OP_BEGIN refused: {resp['status_name']}",
+                            "data": resp,
+                        }
+                    self._v174_sup_active = True
+                    self._v174_sup_dirty = True
+                    self._v174_sup_owner = peer
+                    self._v174_sup_session_id = int(resp["sup_session_id"])
+                    self._v174_sup_boot_id = int(resp["boot_session_id"])
+                    self._v174_sup_kind = sup_kind
+                    return {"ok": True, "data": resp}
+
+                if op == "sup_cal_done":
+                    link = self._ensure_link_locked()
+                    if not self._capabilities.supervised_oneshot_v174:
+                        raise LeaseError(
+                            "CAPABILITY_UNAVAILABLE",
+                            "SUP_OP_CAL_DONE requires Firmware 1.74+",
+                        )
+                    if (
+                        not self._v174_sup_active
+                        or self._v174_sup_owner is None
+                        or not self._v174_sup_owner.same_connection(peer)
+                    ):
+                        raise LeaseError("LEASE_REQUIRED", "Only active 1.74 supervised owner may call sup_cal_done")
+                    b_id = params.get("boot_session_id", self._v174_sup_boot_id)
+                    s_id = params.get("sup_session_id", self._v174_sup_session_id)
+                    if type(b_id) is not int or type(s_id) is not int:
+                        raise LeaseError("INVALID_PARAMS", "boot_session_id and sup_session_id must be integers")
+                    if b_id != self._v174_sup_boot_id:
+                        raise LeaseError("BOOT_SESSION_MISMATCH", "boot_session_id mismatch")
+                    if s_id != self._v174_sup_session_id:
+                        raise LeaseError("SUP_E_SESSION_MISMATCH", "sup_session_id mismatch")
+                    resp = link.sup_cal_done(b_id, s_id)
+                    if int(resp["status"]) != 0:
+                        return {
+                            "ok": False,
+                            "error": resp["status_name"],
+                            "message": f"SUP_OP_CAL_DONE refused: {resp['status_name']}",
+                            "data": resp,
+                        }
+                    return {"ok": True, "data": resp}
+
+                if op == "sup_confirm":
+                    link = self._ensure_link_locked()
+                    if not self._capabilities.supervised_oneshot_v174:
+                        raise LeaseError(
+                            "CAPABILITY_UNAVAILABLE",
+                            "SUP_OP_CONFIRM requires Firmware 1.74+",
+                        )
+                    if (
+                        not self._v174_sup_active
+                        or self._v174_sup_owner is None
+                        or not self._v174_sup_owner.same_connection(peer)
+                    ):
+                        raise LeaseError("LEASE_REQUIRED", "Only active 1.74 supervised owner may call sup_confirm")
+                    if self.leases.reconcile_required:
+                        raise LeaseError("RECONCILE_REQUIRED", self.leases.reconcile_reason)
+                    if params.get("confirm_one_shot") is not True:
+                        raise LeaseError("CONFIRMATION_REQUIRED", "confirm_one_shot=true required")
+                    b_id = params.get("boot_session_id", self._v174_sup_boot_id)
+                    s_id = params.get("sup_session_id", self._v174_sup_session_id)
+                    req_live = params.get("req_live")
+                    req_trigger_mode = params.get("req_trigger_mode")
+                    auth_nonce = params.get("auth_nonce")
+                    expected_beam_duty_pm = params.get("expected_beam_duty_pm")
+                    req_pattern_mode = params.get("req_pattern_mode", 0xFF)
+                    req_mic_pat = params.get("req_mic_pat", 0xFF)
+                    if (
+                        type(b_id) is not int
+                        or type(s_id) is not int
+                        or type(req_live) is not int
+                        or req_live not in (0, 1)
+                        or type(req_trigger_mode) is not int
+                        or not (0 <= req_trigger_mode <= 3)
+                        or type(auth_nonce) is not int
+                        or auth_nonce <= 0
+                        or type(expected_beam_duty_pm) is not int
+                        or not (0 <= expected_beam_duty_pm <= 250)
+                        or type(req_pattern_mode) is not int
+                        or not ((0 <= req_pattern_mode <= 4) or req_pattern_mode == 0xFF)
+                        or type(req_mic_pat) is not int
+                        or not ((0 <= req_mic_pat <= 6) or req_mic_pat == 0xFF)
+                    ):
+                        raise LeaseError("INVALID_PARAMS", "Invalid sup_confirm parameters")
+                    if b_id != self._v174_sup_boot_id:
+                        raise LeaseError("BOOT_SESSION_MISMATCH", "boot_session_id mismatch")
+                    if s_id != self._v174_sup_session_id:
+                        raise LeaseError("SUP_E_SESSION_MISMATCH", "sup_session_id mismatch")
+                    if req_trigger_mode == TRIG_MODE_MIC_ONLY and not self._capabilities.mic_only_beam_off:
+                        raise LeaseError(
+                            "CAPABILITY_UNAVAILABLE",
+                            "Genuine beam-off MIC_ONLY requires Firmware 1.74+ CAP_F_MIC_ONLY_BEAM_OFF",
+                        )
+                    if req_trigger_mode == TRIG_MODE_MIC_ONLY and expected_beam_duty_pm != 0:
+                        raise LeaseError("INVALID_PARAMS", "MIC_ONLY requires expected_beam_duty_pm == 0")
+                    self._v174_sup_dirty = True
+                    self._write_reconcile_latch_locked(
+                        f"Firmware 1.74 SUP_OP_CONFIRM (req_live={req_live}) armed/pending",
+                        live_uncertain=(req_live == 1),
+                    )
+                    resp = link.sup_confirm(
+                        req_trigger_mode,
+                        req_live,
+                        b_id,
+                        s_id,
+                        auth_nonce,
+                        expected_beam_duty_pm,
+                        req_pattern_mode=req_pattern_mode,
+                        req_mic_pat=req_mic_pat,
+                    )
+                    if int(resp["status"]) != 0:
+                        if resp.get("sup_state_name") == "TERMINAL" and resp.get("safe_off_proven") is True:
+                            self._v174_sup_active = False
+                        return {
+                            "ok": False,
+                            "error": resp["status_name"],
+                            "message": f"SUP_OP_CONFIRM refused: {resp['status_name']}",
+                            "data": resp,
+                        }
+                    return {"ok": True, "data": resp}
+
+                if op == "sup_heartbeat":
+                    link = self._ensure_link_locked()
+                    if not self._capabilities.supervised_oneshot_v174:
+                        raise LeaseError(
+                            "CAPABILITY_UNAVAILABLE",
+                            "SUP_OP_HEARTBEAT requires Firmware 1.74+",
+                        )
+                    if (
+                        not self._v174_sup_active
+                        or self._v174_sup_owner is None
+                        or not self._v174_sup_owner.same_connection(peer)
+                    ):
+                        raise LeaseError("LEASE_REQUIRED", "Only active 1.74 supervised owner may send sup_heartbeat")
+                    b_id = params.get("boot_session_id", self._v174_sup_boot_id)
+                    s_id = params.get("sup_session_id", self._v174_sup_session_id)
+                    if type(b_id) is not int or type(s_id) is not int:
+                        raise LeaseError("INVALID_PARAMS", "boot_session_id and sup_session_id must be integers")
+                    if b_id != self._v174_sup_boot_id:
+                        raise LeaseError("BOOT_SESSION_MISMATCH", "boot_session_id mismatch")
+                    if s_id != self._v174_sup_session_id:
+                        raise LeaseError("SUP_E_SESSION_MISMATCH", "sup_session_id mismatch")
+                    resp = link.sup_heartbeat(b_id, s_id)
+                    if int(resp["status"]) != 0:
+                        return {
+                            "ok": False,
+                            "error": resp["status_name"],
+                            "message": f"SUP_OP_HEARTBEAT refused: {resp['status_name']}",
+                            "data": resp,
+                        }
+                    return {"ok": True, "data": resp}
+
+                if op == "sup_cancel":
+                    if peer.role not in (PeerRole.CAM, PeerRole.WEB, PeerRole.BOARD):
+                        raise LeaseError("PERMISSION_DENIED", "Unauthorized peer for sup_cancel")
+                    b_id = params.get("boot_session_id", 0)
+                    s_id = params.get("sup_session_id", 0)
+                    if type(b_id) is not int or b_id < 0 or type(s_id) is not int or s_id < 0:
+                        raise LeaseError("INVALID_PARAMS", "boot_session_id and sup_session_id must be non-negative integers")
+                    if self._link is not None and not self._capabilities.supervised_oneshot_v174:
+                        raise LeaseError(
+                            "CAPABILITY_UNAVAILABLE",
+                            "Supervised cancel (SUP_OP_CANCEL 0x09) requires Firmware 1.74+",
+                        )
+                    safe_ok, resp, latest = self._cancel_v174_sup_and_verify_locked(
+                        boot_session_id=b_id,
+                        sup_session_id=s_id,
+                        wildcard=(b_id == 0 and s_id == 0),
+                    )
+                    if resp is None:
+                        if self._link is not None and not self._capabilities.supervised_oneshot_v174:
+                            raise LeaseError(
+                                "CAPABILITY_UNAVAILABLE",
+                                "Supervised cancel (SUP_OP_CANCEL 0x09) requires Firmware 1.74+",
+                            )
+                        raise LeaseError(
+                            "BOARD_UNAVAILABLE",
+                            self.leases.reconcile_reason or "SUP_OP_CANCEL failed",
+                        )
+                    return {
+                        "ok": safe_ok,
+                        **({} if safe_ok else {
+                            "error": "SAFE_OFF_UNVERIFIED",
+                            "message": "Firmware did not prove SAFE_OFF_PROVEN after SUP_OP_CANCEL",
+                        }),
+                        "data": {
+                            **resp,
+                            "safe_off_verified": safe_ok,
+                            "final_status": latest,
+                        },
+                    }
 
                 if op == "verify_live_readiness":
                     if run:
@@ -1506,6 +2060,23 @@ class BoardDaemonCore:
                         verified_off = self._end_once_locked()
                         if self._return_ended_camera_locked(peer, verified_off=verified_off):
                             return {"ok": True, "data": {"released": lease_id}}
+                    if (
+                        (self._v174_sup_active or self._v174_sup_dirty)
+                        and current is not None
+                        and current.lease_id == lease_id
+                        and current.owner.same_connection(peer)
+                    ):
+                        b_id = self._v174_sup_boot_id
+                        s_id = self._v174_sup_session_id
+                        safe_ok, _, _ = self._cancel_v174_sup_and_verify_locked(
+                            boot_session_id=b_id,
+                            sup_session_id=s_id,
+                            wildcard=(b_id == 0 and s_id == 0),
+                        )
+                        if not safe_ok:
+                            self.leases.flag_reconcile_required(
+                                "1.74 supervised SAFE_OFF_PROVEN unverified on release_lease"
+                            )
                     releasing_shot = (
                         self.leases.exclusive_lease is not None
                         and self.leases.exclusive_lease.lease_id == lease_id
@@ -1860,6 +2431,9 @@ class BoardDaemonCore:
                                 if 0 <= pre_fault < len(pitrac_link.FAULTS)
                                 else str(pre_fault)
                             )
+                    v174_ok = True
+                    if self._capabilities.supervised_oneshot_v174:
+                        v174_ok, _, _ = self._cancel_v174_sup_and_verify_locked(wildcard=True)
                     # With lost ticket evidence or a durable live-uncertainty latch we cannot
                     # assume manual live strobe is OFF; require full verified two-stop recovery.
                     unknown_live = (
@@ -1873,7 +2447,7 @@ class BoardDaemonCore:
                         reason = "Pending ticket outcome is still unknown after reconciliation"
                         self.leases.flag_reconcile_required(reason)
                         raise LeaseError("RECONCILE_FAILED", reason)
-                    if not idle_ok:
+                    if not idle_ok or not v174_ok:
                         self.leases.flag_reconcile_required(
                             self.leases.reconcile_reason or "MCU disarm/idle verification failed"
                         )
@@ -2151,6 +2725,21 @@ class BoardDaemonCore:
             if self._cameras_ready_owner is not None and self._cameras_ready_owner.same_connection(peer):
                 self._cameras_ready = False
                 self._cameras_ready_owner = None
+            if (self._v174_sup_active or self._v174_sup_dirty) and (
+                (self._v174_sup_owner is not None and self._v174_sup_owner.same_connection(peer))
+                or (current is not None and current.owner.same_connection(peer))
+            ):
+                b_id = self._v174_sup_boot_id
+                s_id = self._v174_sup_session_id
+                safe_ok, _, _ = self._cancel_v174_sup_and_verify_locked(
+                    boot_session_id=b_id,
+                    sup_session_id=s_id,
+                    wildcard=(b_id == 0 and s_id == 0),
+                )
+                if not safe_ok:
+                    self.leases.flag_reconcile_required(
+                        f"1.74 supervised client conn={peer.conn_id} pid={peer.pid} died; SAFE_OFF_PROVEN unverified"
+                    )
             disconnected_kind = self.leases.on_client_disconnect(
                 peer,
                 disarm_and_verify_fn=self._retire_shot_session_locked,

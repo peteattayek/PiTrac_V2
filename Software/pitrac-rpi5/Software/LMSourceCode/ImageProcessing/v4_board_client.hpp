@@ -66,12 +66,50 @@ struct ShotMicTelemetry {
     bool onset_valid = false;
     bool conv_err = false;
     bool mic_backup = false;
+    bool mic_only = false;
     std::string backup_pat;
     uint16_t baseline = 0;
     uint16_t peak_dev = 0;
     double rms = 0.0;
     uint16_t onset_thresh = 0;
     int32_t mic_onset_lead_us = 0;
+};
+
+struct ShotExtTelemetry {
+    uint8_t ext_version = 1;
+    uint32_t boot_session_id = 0;
+    uint32_t sup_session_id = 0;
+    uint32_t attempt_gen = 0;
+    uint32_t shot_seq = 0;
+    uint32_t t_ms = 0;
+    std::optional<uint8_t> trigger_mode_requested;
+    uint8_t trigger_source_actual = 0;
+    std::string trigger_source_name;
+    uint8_t mic_decision_reason = 0;
+    uint8_t sat_history = 0;
+    std::string sat_history_name;
+    std::optional<uint16_t> sat_samples_truthful;
+    std::optional<uint8_t> profile_requested;
+    uint8_t profile_executed = 0;
+    uint8_t fallback_reason = 0;
+    uint8_t first_delay_time_ref = 0;
+    uint16_t evidence_flags = 0;
+    std::optional<uint16_t> arm_beam_cfg_duty_pm;
+    std::optional<uint16_t> arm_beam_applied_duty_pm;
+    std::optional<uint16_t> trig_beam_applied_duty_pm;
+    std::optional<uint16_t> mic_rise_us;
+    std::optional<uint32_t> mic_onset_t_ms;
+    std::optional<uint32_t> warmup_ms;
+    std::optional<uint32_t> trigger_latency_us;
+    std::optional<uint32_t> analysis_us;
+    std::optional<uint32_t> recovery_ms;
+    uint16_t watched_pulse_mask = 0;
+    uint16_t unwatched_pulse_mask = 0;
+    uint8_t n_pulses_programmed = 0;
+    uint8_t n_pulses_watched = 0;
+    uint8_t n_pulses_unwatched = 0;
+    std::optional<std::string> hand;
+    uint8_t speed_quality_code = 0;
 };
 
 struct BoardShotReport {
@@ -118,6 +156,8 @@ struct BoardShotReport {
     bool mic_backup = false;
     bool is_probe = false;
     std::optional<ShotMicTelemetry> mic;
+    // Firmware 1.74+ additive LINK_SHOT_EXT (0x0A) provenance & observables
+    std::optional<ShotExtTelemetry> shot_ext;
 
     // Monotonic arrival timestamp when daemon/LM observed report
     int64_t observed_monotonic_ns = 0;
@@ -131,7 +171,8 @@ struct BoardShotReport {
                cam_outcome == CamHandshakeOutcome::kDone &&
                completion_state == BurstCompletionState::kComplete &&
                !overcurrent_or_clamp_fault &&
-               !is_probe;
+               !is_probe &&
+               (!shot_ext.has_value() || shot_ext->profile_executed != 0);
     }
 
     std::string BuildEventKey() const {
@@ -156,6 +197,17 @@ struct BoardStatusSnapshot {
     bool live_strobe_attestation = false;
     bool binary_shot_report = false;
     bool shot_mic_telemetry = false;
+    // Firmware 1.74+ additive LINK_CAPS (0x07) capability discovery fields
+    bool caps_discovered = false;
+    int ext_contract_version = 0;
+    uint32_t cap_flags = 0;
+    std::optional<uint32_t> boot_session_id;
+    bool sat_history_truthful = false;
+    bool custom_profile_strict = false;
+    bool supervised_oneshot_v174 = false;
+    bool mic_only_beam_off = false;
+    bool shot_ext_evidence = false;
+    bool applied_beam_duty = false;
     uint32_t mic_tap_seq = 0;
     uint32_t last_tap_ms = 0;
     int beam_duty_pct = 25;

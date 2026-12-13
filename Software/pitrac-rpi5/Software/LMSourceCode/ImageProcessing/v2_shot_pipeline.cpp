@@ -457,7 +457,6 @@ V2ProcessedShot ProcessJoinedShotBundle(
                 SpinEstimateResult best_est{};
                 bool have_conflict = false;
                 SpinEstimateResult conflict_a{}, conflict_b{};
-                float conflict_score_a = -2.0f, conflict_score_b = -2.0f;
                 double conflict_diff_rpm = 0.0;
 
                 for (size_t pair_idx = 0; pair_idx + 1 < matched.size(); ++pair_idx) {
@@ -521,8 +520,6 @@ V2ProcessedShot ProcessJoinedShotBundle(
                             have_conflict = true;
                             conflict_a = ests[0];
                             conflict_b = ests[1];
-                            conflict_score_a = sps[0].match_score;
-                            conflict_score_b = sps[1].match_score;
                             conflict_diff_rpm = diff_3d;
                             out.spin_rejection_reasons.push_back("PASS1_STEREO_DISAGREEMENT");
                         }

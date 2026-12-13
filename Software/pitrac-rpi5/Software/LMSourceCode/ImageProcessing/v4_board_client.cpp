@@ -339,6 +339,100 @@ bool ParsePulsesArray(const RpcJsonVal* pulses_val, bool live_mode, std::vector<
     return true;
 }
 
+template <typename UIntT>
+bool TryReadReqUInt(
+    const RpcJsonVal* obj,
+    const char* field_name,
+    UIntT& out,
+    std::string& err_out) {
+    const RpcJsonVal* node = obj ? obj->Find(field_name) : nullptr;
+    int64_t val = -1;
+    if (!TryGetInt64Val(node, val) || val < 0 ||
+        val > static_cast<int64_t>(std::numeric_limits<UIntT>::max())) {
+        err_out = std::string("Missing or out-of-range shot_ext.") + field_name;
+        return false;
+    }
+    out = static_cast<UIntT>(val);
+    return true;
+}
+
+template <typename UIntT>
+bool TryReadOptUIntSentinel(
+    const RpcJsonVal* obj,
+    const char* field_name,
+    UIntT sentinel,
+    std::optional<UIntT>& out,
+    std::string& err_out) {
+    out.reset();
+    const RpcJsonVal* node = obj ? obj->Find(field_name) : nullptr;
+    if (!node || node->type == RpcJsonVal::Type::kNull) return true;
+    int64_t val = -1;
+    if (!TryGetInt64Val(node, val) || val < 0 ||
+        val > static_cast<int64_t>(std::numeric_limits<UIntT>::max())) {
+        err_out = std::string("Invalid or out-of-range shot_ext.") + field_name;
+        return false;
+    }
+    const auto uval = static_cast<UIntT>(val);
+    if (uval != sentinel) {
+        out = uval;
+    }
+    return true;
+}
+
+bool TryParseShotExtNode(const RpcJsonVal* ext_node, ShotExtTelemetry& out, std::string& err_out) {
+    if (!ext_node || ext_node->type != RpcJsonVal::Type::kObject) {
+        err_out = "shot_ext must be a JSON object";
+        return false;
+    }
+    if (!TryReadReqUInt<uint8_t>(ext_node, "ext_version", out.ext_version, err_out) ||
+        out.ext_version != 1) {
+        if (err_out.empty()) err_out = "Unsupported shot_ext.ext_version";
+        return false;
+    }
+    if (!TryReadReqUInt<uint32_t>(ext_node, "boot_session_id", out.boot_session_id, err_out) ||
+        !TryReadReqUInt<uint32_t>(ext_node, "sup_session_id", out.sup_session_id, err_out) ||
+        !TryReadReqUInt<uint32_t>(ext_node, "attempt_gen", out.attempt_gen, err_out) ||
+        !TryReadReqUInt<uint32_t>(ext_node, "shot_seq", out.shot_seq, err_out) ||
+        !TryReadReqUInt<uint32_t>(ext_node, "t_ms", out.t_ms, err_out) ||
+        !TryReadOptUIntSentinel<uint8_t>(ext_node, "trigger_mode_requested", 0xFFu, out.trigger_mode_requested, err_out) ||
+        !TryReadReqUInt<uint8_t>(ext_node, "trigger_source_actual", out.trigger_source_actual, err_out) ||
+        !TryReadReqUInt<uint8_t>(ext_node, "mic_decision_reason", out.mic_decision_reason, err_out) ||
+        !TryReadReqUInt<uint8_t>(ext_node, "sat_history", out.sat_history, err_out) ||
+        !TryReadOptUIntSentinel<uint16_t>(ext_node, "sat_samples_truthful", 0xFFFFu, out.sat_samples_truthful, err_out) ||
+        !TryReadOptUIntSentinel<uint8_t>(ext_node, "profile_requested", 0xFFu, out.profile_requested, err_out) ||
+        !TryReadReqUInt<uint8_t>(ext_node, "profile_executed", out.profile_executed, err_out) ||
+        !TryReadReqUInt<uint8_t>(ext_node, "fallback_reason", out.fallback_reason, err_out) ||
+        !TryReadReqUInt<uint8_t>(ext_node, "first_delay_time_ref", out.first_delay_time_ref, err_out) ||
+        !TryReadReqUInt<uint16_t>(ext_node, "evidence_flags", out.evidence_flags, err_out) ||
+        !TryReadOptUIntSentinel<uint16_t>(ext_node, "arm_beam_cfg_duty_pm", 0xFFFFu, out.arm_beam_cfg_duty_pm, err_out) ||
+        !TryReadOptUIntSentinel<uint16_t>(ext_node, "arm_beam_applied_duty_pm", 0xFFFFu, out.arm_beam_applied_duty_pm, err_out) ||
+        !TryReadOptUIntSentinel<uint16_t>(ext_node, "trig_beam_applied_duty_pm", 0xFFFFu, out.trig_beam_applied_duty_pm, err_out) ||
+        !TryReadOptUIntSentinel<uint16_t>(ext_node, "mic_rise_us", 0xFFFFu, out.mic_rise_us, err_out) ||
+        !TryReadOptUIntSentinel<uint32_t>(ext_node, "mic_onset_t_ms", 0xFFFFFFFFu, out.mic_onset_t_ms, err_out) ||
+        !TryReadOptUIntSentinel<uint32_t>(ext_node, "warmup_ms", 0xFFFFFFFFu, out.warmup_ms, err_out) ||
+        !TryReadOptUIntSentinel<uint32_t>(ext_node, "trigger_latency_us", 0xFFFFFFFFu, out.trigger_latency_us, err_out) ||
+        !TryReadOptUIntSentinel<uint32_t>(ext_node, "analysis_us", 0xFFFFFFFFu, out.analysis_us, err_out) ||
+        !TryReadOptUIntSentinel<uint32_t>(ext_node, "recovery_ms", 0xFFFFFFFFu, out.recovery_ms, err_out) ||
+        !TryReadReqUInt<uint16_t>(ext_node, "watched_pulse_mask", out.watched_pulse_mask, err_out) ||
+        !TryReadReqUInt<uint16_t>(ext_node, "unwatched_pulse_mask", out.unwatched_pulse_mask, err_out) ||
+        !TryReadReqUInt<uint8_t>(ext_node, "n_pulses_programmed", out.n_pulses_programmed, err_out) ||
+        !TryReadReqUInt<uint8_t>(ext_node, "n_pulses_watched", out.n_pulses_watched, err_out) ||
+        !TryReadReqUInt<uint8_t>(ext_node, "n_pulses_unwatched", out.n_pulses_unwatched, err_out) ||
+        !TryReadReqUInt<uint8_t>(ext_node, "speed_quality_code", out.speed_quality_code, err_out)) {
+        return false;
+    }
+    out.trigger_source_name = GetStringVal(ext_node->Find("trigger_source_name"), "");
+    out.sat_history_name = GetStringVal(ext_node->Find("sat_history_name"), "");
+    if (const RpcJsonVal* h = ext_node->Find("hand"); h && h->type != RpcJsonVal::Type::kNull) {
+        if (h->type != RpcJsonVal::Type::kString) {
+            err_out = "Invalid shot_ext.hand";
+            return false;
+        }
+        out.hand = h->str;
+    }
+    return true;
+}
+
 }  // namespace
 
 RpcFrameExtractStatus ExtractBoundedRpcLine(
@@ -421,6 +515,32 @@ bool ParseBoardStatusResponseJson(const std::string& resp_json, BoardStatusSnaps
         caps ? caps->Find("binary_shot_report") : data->Find("binary_shot_report"), false);
     status_out.shot_mic_telemetry = GetBoolVal(
         caps ? caps->Find("shot_mic_telemetry") : data->Find("shot_mic_telemetry"), false);
+    status_out.caps_discovered = GetBoolVal(
+        caps ? caps->Find("caps_discovered") : data->Find("caps_discovered"), false);
+    status_out.ext_contract_version = static_cast<int>(GetInt64Val(
+        caps ? caps->Find("ext_contract_version") : data->Find("ext_contract_version"), 0));
+    int64_t cflags = 0;
+    if (TryGetInt64Val(caps ? caps->Find("cap_flags") : data->Find("cap_flags"), cflags) &&
+        cflags >= 0 && cflags <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        status_out.cap_flags = static_cast<uint32_t>(cflags);
+    }
+    int64_t boot_id = 0;
+    if (TryGetInt64Val(caps ? caps->Find("boot_session_id") : data->Find("boot_session_id"), boot_id) &&
+        boot_id > 0 && boot_id <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        status_out.boot_session_id = static_cast<uint32_t>(boot_id);
+    }
+    status_out.sat_history_truthful = GetBoolVal(
+        caps ? caps->Find("sat_history_truthful") : data->Find("sat_history_truthful"), false);
+    status_out.custom_profile_strict = GetBoolVal(
+        caps ? caps->Find("custom_profile_strict") : data->Find("custom_profile_strict"), false);
+    status_out.supervised_oneshot_v174 = GetBoolVal(
+        caps ? caps->Find("supervised_oneshot_v174") : data->Find("supervised_oneshot_v174"), false);
+    status_out.mic_only_beam_off = GetBoolVal(
+        caps ? caps->Find("mic_only_beam_off") : data->Find("mic_only_beam_off"), false);
+    status_out.shot_ext_evidence = GetBoolVal(
+        caps ? caps->Find("shot_ext_evidence") : data->Find("shot_ext_evidence"), false);
+    status_out.applied_beam_duty = GetBoolVal(
+        caps ? caps->Find("applied_beam_duty") : data->Find("applied_beam_duty"), false);
     int64_t tap_seq = 0;
     if (TryGetInt64Val(data->Find("mic_tap_seq"), tap_seq) && tap_seq >= 0 &&
         tap_seq <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
@@ -584,6 +704,7 @@ bool ParseShotReportResponseJson(
         mt.onset_valid = GetBoolVal(mic_node->Find("onset_valid"), false);
         mt.conv_err = GetBoolVal(mic_node->Find("conv_err"), false);
         mt.mic_backup = GetBoolVal(mic_node->Find("mic_backup"), false);
+        mt.mic_only = GetBoolVal(mic_node->Find("mic_only"), false);
         mt.backup_pat = GetStringVal(mic_node->Find("backup_pat"), "");
         if (TryGetInt64Val(mic_node->Find("baseline"), mv) && mv >= 0 && mv <= 65535) {
             mt.baseline = static_cast<uint16_t>(mv);
@@ -608,6 +729,20 @@ bool ParseShotReportResponseJson(
         (end_name == "FIRED" && rep.scheduled_pulses.empty())) {
         err_out = "Missing or invalid shot report pulses (expected ordered rises and positive widths in us)";
         return false;
+    }
+
+    if (const auto* ext_node = data->Find("shot_ext"); ext_node && ext_node->type != RpcJsonVal::Type::kNull) {
+        ShotExtTelemetry ext{};
+        if (!TryParseShotExtNode(ext_node, ext, err_out)) {
+            return false;
+        }
+        if (ext.shot_seq != rep.shot_seq ||
+            (rep.mcu_timestamp_ms.has_value() && ext.t_ms != *rep.mcu_timestamp_ms) ||
+            static_cast<size_t>(ext.n_pulses_programmed) != rep.scheduled_pulses.size()) {
+            err_out = "shot_ext correlation mismatch against LINK_SHOT_REPORT";
+            return false;
+        }
+        rep.shot_ext = std::move(ext);
     }
 
     // Optional fields (t_cam0_us, t_cam1_us, cam_timeout_mask, board_uid,

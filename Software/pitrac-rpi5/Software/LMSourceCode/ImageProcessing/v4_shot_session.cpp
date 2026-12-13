@@ -99,10 +99,24 @@ std::string FormatReportTelemetry(const BoardShotReport& r) {
         if (m.onset_valid) {
             oss << " lead=" << m.mic_onset_lead_us << "us";
         }
-        if (m.mic_backup && !m.backup_pat.empty()) {
+        if (m.mic_only) {
+            oss << " only=1";
+        }
+        if ((m.mic_backup || m.mic_only) && !m.backup_pat.empty()) {
             oss << " pat=" << m.backup_pat;
         }
         oss << ")";
+    }
+    if (r.shot_ext.has_value()) {
+        const auto& e = *r.shot_ext;
+        oss << " ext(src=" << (e.trigger_source_name.empty() ? std::to_string(e.trigger_source_actual) : e.trigger_source_name)
+            << " sat=" << (e.sat_history_name.empty() ? std::to_string(e.sat_history) : e.sat_history_name)
+            << "(" << (e.sat_samples_truthful ? std::to_string(*e.sat_samples_truthful) : "null") << ")"
+            << " prof_exec=" << static_cast<unsigned>(e.profile_executed)
+            << " fb=" << static_cast<unsigned>(e.fallback_reason)
+            << " beam_pm=" << (e.arm_beam_applied_duty_pm ? std::to_string(*e.arm_beam_applied_duty_pm) : "null")
+            << "/" << (e.trig_beam_applied_duty_pm ? std::to_string(*e.trig_beam_applied_duty_pm) : "null")
+            << ")";
     }
     return oss.str();
 }
