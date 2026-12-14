@@ -212,3 +212,154 @@ test('an offline status invalidates an in-flight preflight as well as the old ap
     const retry = ctx.runOtaPreflight(); pending.shift().resolve(approved); await retry;
     assert.equal(vm.runInContext('v4OtaPreflightApproved.sha256', ctx), el['v4-ota-sha'].value);
 });
+
+test('v4-live-session-btn recovers after clear on healthy RUNNING status and disables when gated', async () => {
+    const elements = {};
+    const ctx = vm.createContext({AbortController, setTimeout, clearTimeout, document: {
+        addEventListener() {},
+        getElementById: id => elements[id] ||= {},
+    }});
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../static/js/board_v4.js'), 'utf8'), ctx);
+
+    ctx._clearBoardStatusIndicators('Board status timed out');
+    assert.equal(elements['v4-live-session-btn'].disabled, true);
+
+    const healthyPayload = {
+        reachable: true,
+        stale: false,
+        power_state: 'RUNNING',
+        fault: 'none',
+        fault_code: 0,
+        live_once: null,
+        raw_status: {mv: 5174},
+        capabilities: {fw_version_str: '1.74', protocol: 5, mic_only_beam_off: true},
+        gates: {
+            can_start_diagnostics: true,
+            can_arm_dry: true,
+            can_arm_live: false,
+            reconcile_required: false,
+            busy_lease: null,
+        },
+    };
+    ctx.fetchJson = async () => ({ok: true, status: 200, data: healthyPayload});
+    await ctx.refreshBoardStatus();
+    assert.equal(elements['v4-live-session-btn'].disabled, false);
+    assert.equal(elements['v4-trig-mic-btn'].disabled, false);
+    assert.equal(elements['v4-rail-badge'].textContent, '+5V: 5.174 V');
+    assert.equal(elements['gate-diag'].textContent, 'READY');
+
+    const gatedVariants = [
+        {...healthyPayload, gates: {...healthyPayload.gates, reconcile_required: true}},
+        {...healthyPayload, fault_code: 1},
+        {...healthyPayload, power_state: 'SHUTTING_DOWN'},
+        {...healthyPayload, live_once: {phase: 'waiting', request_id: 'abc', remaining_ms: 5000}},
+    ];
+    for (const variant of gatedVariants) {
+        ctx.fetchJson = async () => ({ok: true, status: 200, data: variant});
+        await ctx.refreshBoardStatus();
+        assert.equal(elements['v4-live-session-btn'].disabled, true);
+    }
+});
+
+test('0-deg yaw alignment guide projects calibrated parallax points and draws onto overlay canvas', () => {
+    const ops = [];
+    const mockCtx = {
+        clearRect: (...a) => ops.push(['clearRect', a]),
+        save: () => {},
+        restore: () => {},
+        beginPath: () => {},
+        moveTo: (x, y) => ops.push(['moveTo', x, y]),
+        lineTo: (x, y) => ops.push(['lineTo', x, y]),
+        stroke: () => ops.push(['stroke']),
+        setLineDash: () => {},
+        fillRect: () => {},
+        fillText: (t) => ops.push(['fillText', t]),
+        measureText: (t) => ({width: t.length * 12}),
+    };
+    const elements = {
+        'v4-align-toggle': {checked: true},
+        'v4-focus-toggle': {checked: false},
+        'v4-align-frame': {value: 'world'},
+        'v4-align-z-cm': {value: '-6.5'},
+        'v4-align-sheet-toggle': {checked: true},
+        'cam0-focus-canvas': {width: 1600, height: 1400, getContext: () => mockCtx},
+        'cam0-img': {complete: true, naturalWidth: 1600, naturalHeight: 1400},
+        'cam1-focus-canvas': {width: 1600, height: 1400, getContext: () => mockCtx},
+        'cam1-img': {complete: true, naturalWidth: 1600, naturalHeight: 1400},
+    };
+    const ctx = vm.createContext({
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        document: {addEventListener() {}, getElementById: id => elements[id] ||= {}},
+    });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../static/js/board_v4.js'), 'utf8'), ctx);
+
+    const rig = {
+        cam0: {
+            image_size: [1600, 1400],
+            camera_matrix: [[1227.40676546484, 0, 792.058976244644], [0, 1232.31686180271, 674.891195702173], [0, 0, 1]],
+            dist_coeffs: [0.029974253065418, -0.0587145626948425, -0.00168151951129403, -1.755986118933e-06, 0.0115790279650838],
+        },
+        cam1: {
+            image_size: [1600, 1400],
+            camera_matrix: [[1226.53419623503, 0, 762.772517462753], [0, 1232.47377471367, 671.364422368394], [0, 0, 1]],
+            dist_coeffs: [0.0333500459923356, -0.0615213753468015, 0.000174591546625365, 0.00164950691423789, 0.00359442245689963],
+        },
+        stereo: {
+            R_10: [[0.999960661686418, -0.00161130196553437, -0.0087223153828441], [-0.00162525217963112, 0.933428199600535, -0.358760581371277], [0.00871972677407602, 0.358760644297114, 0.933388861337281]],
+            t_10: [0.000563515482499155, 0.218185953328354, 0.086006098172131],
+            R_world_from_cam0: [[0.999999460651922, 0.00064573896234978, 0.000813459929784493], [-0.000838448618706926, 0.0396901892703724, 0.999211682217335], [0.00061294353626579, -0.999211825338789, 0.0396907092824861]],
+            t_world_cam0: [-0.00758986337094591, -0.405708927028153, -0.0502286995953063],
+        },
+    };
+
+    const p0 = ctx._projectAlignmentPoint(0, 0.45, -0.065, 'cam0', 'world', rig, 1600, 1400);
+    const p1 = ctx._projectAlignmentPoint(0, 0.45, -0.065, 'cam1', 'world', rig, 1600, 1400);
+    assert.ok(Math.abs(p0.u - 790.9) < 2.0 && Math.abs(p0.v - 903.2) < 2.0, `unexpected cam0 proj ${JSON.stringify(p0)}`);
+    assert.ok(Math.abs(p1.u - 753.9) < 2.0 && Math.abs(p1.v - 984.4) < 2.0, `unexpected cam1 proj ${JSON.stringify(p1)}`);
+
+    const pc0 = ctx._projectAlignmentPoint(0, 0.45, 0, 'cam0', 'cam0', rig, 1600, 1400);
+    assert.ok(Math.abs(pc0.u - 792.1) < 1.0 && Math.abs(pc0.v - 674.9) < 1.0, `unexpected cam0 sensor proj ${JSON.stringify(pc0)}`);
+
+    vm.runInContext('v4ActiveRig = ' + JSON.stringify(rig), ctx);
+    ctx._updateAlignInfoBadge();
+    assert.match(elements['v4-align-info'].textContent, /Calibrated stereo rig/);
+
+    ctx.updateFocusOverlay('cam0');
+    assert.ok(ops.some(o => o[0] === 'stroke'));
+    assert.ok(ops.some(o => o[0] === 'fillText' && String(o[1]).includes('45cm TEE')));
+
+    // Stereo ball triangulation & Snap Z -> Ball / Snap Z -> Mat
+    const bWorld = ctx._triangulateStereoBall({cx: 361.2, cy: 842.2}, {cx: 402.0, cy: 1050.1}, 'world', rig, 1600, 1400);
+    assert.ok(bWorld && Math.abs(bWorld.dM - 0.362) < 0.005, `unexpected world dM ${JSON.stringify(bWorld)}`);
+    assert.ok(Math.abs(bWorld.xM + 0.126) < 0.005);
+    assert.ok(Math.abs(bWorld.zM + 0.035) < 0.005);
+    assert.ok(Math.abs(bWorld.zMatM + 0.056) < 0.005);
+    assert.ok(bWorld.reprojPx < 2.5);
+
+    const bCam0 = ctx._triangulateStereoBall({cx: 361.2, cy: 842.2}, {cx: 402.0, cy: 1050.1}, 'cam0', rig, 1600, 1400);
+    assert.ok(bCam0 && Math.abs(bCam0.zM + 0.049) < 0.005, `unexpected cam0 zM ${JSON.stringify(bCam0)}`);
+    assert.ok(Math.abs(bCam0.zMatM + 0.070) < 0.005);
+
+    elements['cam0-img'] = {complete: true, naturalWidth: 1600, naturalHeight: 1400};
+    ctx.renderCamResult('cam0', {detections: [{cx: 361.2, cy: 842.2, r: 75, conf: 0.96}]});
+    ctx.renderCamResult('cam1', {detections: [{cx: 402.0, cy: 1050.1, r: 62, conf: 0.95}]});
+    assert.equal(elements['v4-align-snap-ball'].disabled, false);
+    assert.equal(elements['v4-align-snap-mat'].disabled, false);
+    assert.match(elements['v4-align-ball-readout'].textContent, /Center Z=-3\.5cm/);
+
+    ops.length = 0;
+    ctx.snapAlignZToBall('center');
+    assert.equal(elements['v4-align-z-cm'].value, '-3.5');
+    assert.ok(ops.some(o => o[0] === 'fillText' && String(o[1]).includes('BALL d=')));
+
+    ctx.snapAlignZToBall('mat');
+    assert.equal(elements['v4-align-z-cm'].value, '-5.6');
+
+    ops.length = 0;
+    elements['v4-align-toggle'].checked = false;
+    ctx.updateFocusOverlay('cam0');
+    assert.equal(ops.length, 1);
+    assert.equal(ops[0][0], 'clearRect');
+});

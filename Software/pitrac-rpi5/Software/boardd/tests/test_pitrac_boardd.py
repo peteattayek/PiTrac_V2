@@ -4733,6 +4733,126 @@ class TestFirmwareV174AdditiveOpcodes(unittest.TestCase):
             self.assertTrue(core.handle_request(self.cam, {"op": "disarm_live_for_sleep"})["ok"])
             self.assertTrue(core.handle_request(self.cam, {"op": "disarm_shot"})["ok"])
 
+    def test_handover_live_session_auto_rearm_timeout_and_teardown(self) -> None:
+        import time
+
+        # 1) Calibrate -> handover_live_session -> SHOT_SESSION arms multiple shots -> disconnect verifies OFF
+        with tempfile.TemporaryDirectory() as td:
+            port = V174FakeBoardPort()
+            core = BoardDaemonCore(
+                lambda: pl.Link(port, timeout=0.02, tries=2),
+                pathlib.Path(td) / "live_sess",
+                beam_duty_pct=15,
+                live_session_start_timeout_s=5.0,
+            )
+            core.connect_and_reconcile()
+
+            sup = core.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})[
+                "data"
+            ]["lease_id"]
+            for c in ("beam off", "adc 0 4096", "strobe live on confirm", "strobe gate 0", "strobe pulse 20", "strobe cal 9.0"):
+                self.assertTrue(
+                    core.handle_request(self.web, {"op": "run_supervised_cli", "params": {"command": c}})["ok"], c
+                )
+
+            # Reject without explicit confirm_continuous_live=True
+            no_conf = core.handle_request(self.web, {"op": "handover_live_session", "params": {"lease_id": sup}})
+            self.assertFalse(no_conf["ok"])
+            self.assertEqual(no_conf["error"], "CONFIRMATION_REQUIRED")
+
+            ho = core.handle_request(
+                self.web,
+                {"op": "handover_live_session", "params": {"lease_id": sup, "confirm_continuous_live": True}},
+            )
+            self.assertTrue(ho["ok"], ho)
+            self.assertTrue(ho["data"]["live_session_armed"])
+            self.assertEqual(ho["data"]["beam_duty_pct"], 15)
+            self.assertIsNone(core.leases.exclusive_lease)
+            self.assertTrue(port.live_armed)
+
+            # SHOT_SESSION acquires lease cleanly, verifies live readiness, and auto-rearms twice!
+            cam_lid = core.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})[
+                "data"
+            ]["lease_id"]
+            self.assertTrue(core.handle_request(self.cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
+            for _shot_idx in (1, 2):
+                vr = core.handle_request(self.cam, {"op": "verify_live_readiness"})
+                self.assertTrue(vr["ok"] and vr["data"]["attested"], vr)
+                arm = core.handle_request(
+                    self.cam,
+                    {"op": "arm_shot", "params": {"strobe_live": True, "beam_duty_pct": 15}},
+                )
+                self.assertTrue(arm["ok"], arm)
+                self.assertEqual(arm["data"]["beam_duty_pct"], 15)
+                self.assertTrue(core.handle_request(self.cam, {"op": "disarm_shot"})["ok"])
+                self.assertTrue(port.live_armed)
+
+            # Disconnecting camera session guarantees `strobe live off` teardown!
+            core.on_client_disconnect(self.cam)
+            self.assertFalse(port.live_armed)
+            self.assertIsNone(core.leases.exclusive_lease)
+            self.assertFalse(core.leases.reconcile_required)
+            core._cancel_live_session_timer_locked()
+
+        # 2) Unclaimed pending live session auto-disarms on start watchdog timeout AND explicit disarm_live_session
+        with tempfile.TemporaryDirectory() as td2:
+            port2 = V174FakeBoardPort()
+            core2 = BoardDaemonCore(
+                lambda: pl.Link(port2, timeout=0.02, tries=2),
+                pathlib.Path(td2) / "timeout",
+                beam_duty_pct=15,
+                live_session_start_timeout_s=0.08,
+            )
+            core2.connect_and_reconcile()
+            sup2 = core2.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})[
+                "data"
+            ]["lease_id"]
+            for c in ("beam off", "adc 0 4096", "strobe live on confirm", "strobe gate 0", "strobe pulse 20", "strobe cal 9.0"):
+                self.assertTrue(
+                    core2.handle_request(self.web, {"op": "run_supervised_cli", "params": {"command": c}})["ok"], c
+                )
+            self.assertTrue(
+                core2.handle_request(
+                    self.web,
+                    {"op": "handover_live_session", "params": {"lease_id": sup2, "confirm_continuous_live": True}},
+                )["ok"]
+            )
+            self.assertTrue(port2.live_armed)
+            time.sleep(0.25)
+            self.assertFalse(port2.live_armed)
+            self.assertFalse(core2.leases.reconcile_required)
+
+            # Explicit disarm_live_session also works idempotently when already idle or pending
+            dis_idle = core2.handle_request(self.web, {"op": "disarm_live_session"})
+            self.assertTrue(dis_idle["ok"] and dis_idle["data"]["already_idle"])
+
+        # 3) handover_live_session refused while live_once is active
+        with tempfile.TemporaryDirectory() as td3:
+            port3 = V174FakeBoardPort()
+            core3 = BoardDaemonCore(
+                lambda: pl.Link(port3, timeout=0.02, tries=2),
+                pathlib.Path(td3) / "once_conflict",
+                beam_duty_pct=15,
+            )
+            core3.connect_and_reconcile()
+            core3.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
+            core3.handle_request(self.cam, {"op": "set_cameras_ready", "params": {"ready": True}})
+            core3.handle_request(
+                self.cam, {"op": "register_live_once", "params": {"beam_duty_pct": 15, "require_ready_ball": False}}
+            )
+            tok = core3.handle_request(self.cam, {"op": "get_status"})["data"]["live_once"]["request_id"]
+            sup3 = core3.handle_request(
+                self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL", "live_once_id": tok}}
+            )["data"]["lease_id"]
+            refused = core3.handle_request(
+                self.web,
+                {"op": "handover_live_session", "params": {"lease_id": sup3, "confirm_continuous_live": True}},
+            )
+            self.assertFalse(refused["ok"])
+            self.assertEqual(refused["error"], "LEASE_BUSY")
+            core3.handle_request(self.web, {"op": "release_lease", "params": {"lease_id": sup3}})
+            core3.on_client_disconnect(self.cam)
+
 
 if __name__ == "__main__":
     unittest.main()

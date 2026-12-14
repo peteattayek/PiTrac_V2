@@ -7,6 +7,9 @@ let v4CaptureInFlight = false;
 let v4OtaImagesCache = [];
 let v4OtaPreflightApproved = null;
 let v4SwapCameras = false;
+let v4ActiveRig = null;
+let v4LastBallDets = { cam0: null, cam1: null };
+let v4LastBall3D = null;
 
 function _v4GetToken() {
   if (typeof getOperatorToken === "function") return getOperatorToken();
@@ -203,6 +206,8 @@ function _clearBoardStatusIndicators(reasonText) {
   if (gCaps) gCaps.textContent = reasonText || "Status unavailable";
   const micBtn = document.getElementById("v4-trig-mic-btn");
   if (micBtn) micBtn.disabled = true;
+  const sessBtn = document.getElementById("v4-live-session-btn");
+  if (sessBtn) sessBtn.disabled = true;
 }
 
 async function refreshBoardStatus() {
@@ -248,6 +253,15 @@ async function refreshBoardStatus() {
   rail.textContent = `+5V: ${mv}`;
 
   const gates = data.gates || {};
+  const sessBtn = document.getElementById("v4-live-session-btn");
+  if (sessBtn) {
+    sessBtn.disabled =
+      liveSessionBusy ||
+      Boolean(data.live_once) ||
+      data.power_state !== "RUNNING" ||
+      data.fault_code !== 0 ||
+      Boolean(gates.reconcile_required);
+  }
   renderLiveOnce(data.power_state === "RUNNING" && data.fault_code === 0 && !gates.reconcile_required ? data.live_once : null);
   gDiag.textContent = gates.can_start_diagnostics ? "READY" : "BLOCKED";
   gDiag.className = "stat-value text-base " + (gates.can_start_diagnostics ? "text-success" : "text-warning");
@@ -408,6 +422,9 @@ function renderCamResult(role, info) {
   }
   if (yoloEl) {
     const dets = info.detections || [];
+    v4LastBallDets[role] = dets.length > 0
+      ? { cx: Number(dets[0].cx), cy: Number(dets[0].cy), r: Number(dets[0].r), conf: Number(dets[0].conf) }
+      : null;
     if (dets.length > 0) {
       const d = dets[0];
       yoloEl.textContent = `YOLO26 (${Number(info.yolo_ms || 0).toFixed(1)} ms): ball ${(d.conf * 100).toFixed(1)}% @ (${d.cx.toFixed(1)}, ${d.cy.toFixed(1)}) r=${d.r.toFixed(1)} px`;
@@ -418,6 +435,7 @@ function renderCamResult(role, info) {
     } else {
       yoloEl.textContent = "";
     }
+    _updateDetectedBall3D();
   }
 }
 
@@ -575,12 +593,19 @@ async function refreshRaw12Status() {
   const badge = document.getElementById("raw12-count-badge");
   const out = document.getElementById("raw12-output");
   if (!ok || !data || data.error) {
+    v4ActiveRig = null;
+    _updateAlignInfoBadge();
     badge.textContent = "Pairs: unknown";
     out.textContent = "RAW12 calibration unavailable: " + ((data && data.error) || "error");
     return;
   }
   badge.textContent = `Pairs ${data.paired_frames ?? data.cam0_frames} / ${data.target_frames}${data.has_world_pose ? " · World OK" : ""}`;
   const act = data.active_intrinsics || {};
+  v4ActiveRig = act;
+  _updateAlignInfoBadge();
+  _updateDetectedBall3D();
+  updateFocusOverlay("cam0");
+  updateFocusOverlay("cam1");
   const st = act.stereo;
   const stereoLine = st
     ? `${st.status} (baseline ${(Number(st.baseline_m || 0) * 1000).toFixed(1)} mm · holdout ${Number(st.holdout_rms_px || 0).toFixed(3)} px · world 3D ${Number(st.world_3d_rms_mm || 0).toFixed(2)} mm)`
@@ -1261,6 +1286,7 @@ function renderStrobeCalSvg(staircase, targetAmps, cal) {
 
 let liveOnce = null;
 let liveOnceBusy = false;
+let liveSessionBusy = false;
 
 function renderLiveOnce(run) {
   const status = document.getElementById("v4-once-status");
@@ -1322,6 +1348,65 @@ async function runLiveOnce(action) {
   } finally {
     liveOnceBusy = false;
     await refreshBoardStatus();
+  }
+}
+
+async function startLiveContinuousSession() {
+  const safety = document.getElementById("v4-cal-confirm");
+  const out = document.getElementById("v4-live-session-result");
+  const btn = document.getElementById("v4-live-session-btn");
+  if (!safety || !safety.checked) {
+    if (out) out.textContent = "Check the live 850 nm calibration safety box above first.";
+    return;
+  }
+  const targetAmps = Number(document.getElementById("v4-cal-amps")?.value ?? 9.0) || 9.0;
+  const beamDuty = Number(document.getElementById("v4-sess-beam-duty")?.value ?? 25);
+  const reqReady = Boolean(document.getElementById("v4-sess-ready")?.checked);
+  const gain = Number(document.getElementById("v4-sess-gain")?.value ?? 4) || 4;
+  const sheetX = Number(document.getElementById("v4-sess-sheet-x")?.value ?? 0) || 0;
+  const teeLeft = (document.getElementById("v4-sess-tee-side")?.value ?? "left") === "left";
+  const idleSleep = Number(document.getElementById("v4-sess-idle-sleep")?.value ?? 0) || 0;
+  const prompt =
+    `Calibrate at ${targetAmps.toFixed(1)} A and start CONTINUOUS auto-rearm LIVE session?\n` +
+    `Beam Duty: ${beamDuty}% · Gain: ${gain}x · P6 Ready Gate: ${reqReady ? "ON" : "OFF"}.\n` +
+    `Click Stop LM when finished. Area and eyes clear?`;
+  if (!window.confirm(prompt)) return;
+  safety.checked = false;
+  liveSessionBusy = true;
+  if (btn) btn.disabled = true;
+  if (out) out.textContent = `Running 3% staircase + strobe cal ${targetAmps.toFixed(1)} A and starting pitrac-lm…`;
+  try {
+    const { data } = await fetchJson("/api/v2/board/live-session/arm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        confirm_live_cal: true,
+        confirm_continuous_live: true,
+        target_amps: targetAmps,
+        beam_duty_pct: beamDuty,
+        require_ready_ball: reqReady,
+        shot_analogue_gain: gain,
+        sheet_x_boundary_px: sheetX,
+        tee_side_is_left: teeLeft,
+        idle_sleep_sec: idleSleep,
+      }),
+    });
+    if (!data || !data.ok) {
+      if (data && Array.isArray(data.staircase)) renderStrobeCalSvg(data.staircase, targetAmps, null);
+      if (out) out.textContent = `STOP. ${(data && (data.message || data.error)) || "Failed to start continuous LIVE"}. Verify DRY before retrying.`;
+      return;
+    }
+    const d = data.data || {};
+    renderStrobeCalSvg(d.staircase || [], targetAmps, d.cal || null);
+    if (out) {
+      out.textContent =
+        `LIVE auto-rearm active: solved level ${d.cal?.level ?? "?"} (${d.cal?.confirm_mean_amps ?? "?"} A), ` +
+        `duty ${d.beam_duty_pct ?? beamDuty}%, P6 ${d.require_ready_ball ? "ON" : "OFF"}. Wait for solid J7 green LED before swinging.`;
+    }
+  } finally {
+    liveSessionBusy = false;
+    if (btn) btn.disabled = false;
+    await Promise.all([refreshBoardStatus(), refreshV4SessionConfig()]);
   }
 }
 
@@ -1859,6 +1944,442 @@ function resetFocusBoxes() {
   resetFocusBest();
 }
 
+const V4_ALIGN_STORAGE_KEY = "pitrac_v4_align_guide_v1";
+
+function _mat3Vec(M, v) {
+  return [
+    M[0][0] * v[0] + M[0][1] * v[1] + M[0][2] * v[2],
+    M[1][0] * v[0] + M[1][1] * v[1] + M[1][2] * v[2],
+    M[2][0] * v[0] + M[2][1] * v[1] + M[2][2] * v[2],
+  ];
+}
+
+function _mat3TVec(M, v) {
+  return [
+    M[0][0] * v[0] + M[1][0] * v[1] + M[2][0] * v[2],
+    M[0][1] * v[0] + M[1][1] * v[1] + M[2][1] * v[2],
+    M[0][2] * v[0] + M[1][2] * v[1] + M[2][2] * v[2],
+  ];
+}
+
+function _projectCamPoint(pCam, camCal, iw, ih) {
+  if (!pCam || !(pCam[2] > 0.05)) return null;
+  const x = pCam[0] / pCam[2];
+  const y = pCam[1] / pCam[2];
+  const K = camCal && Array.isArray(camCal.camera_matrix) ? camCal.camera_matrix : null;
+  const D = camCal && Array.isArray(camCal.dist_coeffs) ? camCal.dist_coeffs : null;
+  let xd = x;
+  let yd = y;
+  if (D && D.length >= 4) {
+    const k1 = Number(D[0] || 0);
+    const k2 = Number(D[1] || 0);
+    const p1 = Number(D[2] || 0);
+    const p2 = Number(D[3] || 0);
+    const k3 = Number(D[4] || 0);
+    const r2 = x * x + y * y;
+    const rad = 1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
+    xd = x * rad + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
+    yd = y * rad + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
+  }
+  const fx = K ? Number(K[0][0]) : 1230.0 * (iw / 1600.0);
+  const fy = K ? Number(K[1][1]) : 1230.0 * (ih / 1400.0);
+  const cx = K ? Number(K[0][2]) : iw * 0.5;
+  const cy = K ? Number(K[1][2]) : ih * 0.5;
+  const calW = camCal && Array.isArray(camCal.image_size) ? Number(camCal.image_size[0] || iw) : iw;
+  const calH = camCal && Array.isArray(camCal.image_size) ? Number(camCal.image_size[1] || ih) : ih;
+  return {
+    u: (fx * xd + cx) * (iw / (calW || iw)),
+    v: (fy * yd + cy) * (ih / (calH || ih)),
+  };
+}
+
+function _projectAlignmentPoint(xM, dM, zRelCam0M, role, mode, rig, iw, ih) {
+  const st = rig && rig.stereo ? rig.stereo : null;
+  const hasWorld = Boolean(
+    st &&
+    Array.isArray(st.R_world_from_cam0) &&
+    st.R_world_from_cam0.length === 3
+  );
+  const hasStereo = Boolean(
+    st &&
+    Array.isArray(st.R_10) &&
+    st.R_10.length === 3 &&
+    Array.isArray(st.t_10) &&
+    st.t_10.length === 3
+  );
+  let pCam0;
+  if (mode === "world" && hasWorld) {
+    // Delta from CAM0 origin in world coordinates: +X target right, +Y away from pod, +Z up.
+    pCam0 = _mat3TVec(st.R_world_from_cam0, [xM, dM, zRelCam0M]);
+  } else {
+    // Pure CAM0 sensor frame: +X right, +Y down, +Z forward along optical axis.
+    pCam0 = [xM, -zRelCam0M, dM];
+  }
+  let pCam = pCam0;
+  if (role === "cam1") {
+    if (hasStereo) {
+      const rVec = _mat3Vec(st.R_10, pCam0);
+      pCam = [rVec[0] + st.t_10[0], rVec[1] + st.t_10[1], rVec[2] + st.t_10[2]];
+    } else {
+      // Nominal -21.9 deg upper-camera fallback when stereo rig is uncalibrated
+      const a = (-21.9 * Math.PI) / 180.0;
+      const ca = Math.cos(a);
+      const sa = Math.sin(a);
+      pCam = [
+        pCam0[0],
+        ca * pCam0[1] + sa * pCam0[2] + 0.218,
+        -sa * pCam0[1] + ca * pCam0[2] + 0.086,
+      ];
+    }
+  }
+  return _projectCamPoint(pCam, rig ? rig[role] : null, iw, ih);
+}
+
+function _undistortPixel(u, v, camCal, iw, ih) {
+  const K = camCal && Array.isArray(camCal.camera_matrix) ? camCal.camera_matrix : null;
+  const D = camCal && Array.isArray(camCal.dist_coeffs) ? camCal.dist_coeffs : null;
+  const calW = camCal && Array.isArray(camCal.image_size) ? Number(camCal.image_size[0] || iw) : iw;
+  const calH = camCal && Array.isArray(camCal.image_size) ? Number(camCal.image_size[1] || ih) : ih;
+  const uc = u * ((calW || iw) / (iw || 1600));
+  const vc = v * ((calH || ih) / (ih || 1400));
+  const fx = K ? Number(K[0][0]) : 1230.0 * ((calW || 1600) / 1600.0);
+  const fy = K ? Number(K[1][1]) : 1230.0 * ((calH || 1400) / 1400.0);
+  const cx = K ? Number(K[0][2]) : (calW || 1600) * 0.5;
+  const cy = K ? Number(K[1][2]) : (calH || 1400) * 0.5;
+  const xd = (uc - cx) / fx;
+  const yd = (vc - cy) / fy;
+  let x = xd;
+  let y = yd;
+  if (D && D.length >= 4) {
+    const k1 = Number(D[0] || 0);
+    const k2 = Number(D[1] || 0);
+    const p1 = Number(D[2] || 0);
+    const p2 = Number(D[3] || 0);
+    const k3 = Number(D[4] || 0);
+    for (let it = 0; it < 6; it++) {
+      const r2 = x * x + y * y;
+      const rad = 1.0 + k1 * r2 + k2 * r2 * r2 + k3 * r2 * r2 * r2;
+      const dx = 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
+      const dy = p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
+      x = (xd - dx) / rad;
+      y = (yd - dy) / rad;
+    }
+  }
+  const n = Math.hypot(x, y, 1.0);
+  return [x / n, y / n, 1.0 / n];
+}
+
+function _triangulateStereoBall(det0, det1, mode, rig, iw, ih) {
+  if (!det0 || !det1 || !Number.isFinite(det0.cx) || !Number.isFinite(det1.cx)) return null;
+  const st = rig && rig.stereo ? rig.stereo : null;
+  const hasStereo = Boolean(
+    st &&
+    Array.isArray(st.R_10) &&
+    st.R_10.length === 3 &&
+    Array.isArray(st.t_10) &&
+    st.t_10.length === 3
+  );
+  if (!hasStereo) return null;
+  const w = iw || 1600;
+  const h = ih || 1400;
+  const d0 = _undistortPixel(det0.cx, det0.cy, rig.cam0, w, h);
+  const d1c = _undistortPixel(det1.cx, det1.cy, rig.cam1, w, h);
+  const d1 = _mat3TVec(st.R_10, d1c);
+  const negO1 = _mat3TVec(st.R_10, st.t_10);
+  const O1 = [-negO1[0], -negO1[1], -negO1[2]];
+  const a = d0[0] * d0[0] + d0[1] * d0[1] + d0[2] * d0[2];
+  const b = d0[0] * d1[0] + d0[1] * d1[1] + d0[2] * d1[2];
+  const c = d1[0] * d1[0] + d1[1] * d1[1] + d1[2] * d1[2];
+  const d = d0[0] * O1[0] + d0[1] * O1[1] + d0[2] * O1[2];
+  const e = d1[0] * O1[0] + d1[1] * O1[1] + d1[2] * O1[2];
+  const denom = a * c - b * b;
+  if (!(Math.abs(denom) > 1e-8)) return null;
+  const s = (c * d - b * e) / denom;
+  const t = (b * d - a * e) / denom;
+  if (!(s > 0.05 && t > 0.05)) return null;
+  const P0 = [s * d0[0], s * d0[1], s * d0[2]];
+  const P1 = [O1[0] + t * d1[0], O1[1] + t * d1[1], O1[2] + t * d1[2]];
+  const pCam0 = [0.5 * (P0[0] + P1[0]), 0.5 * (P0[1] + P1[1]), 0.5 * (P0[2] + P1[2])];
+  const raySepMm = Math.hypot(P0[0] - P1[0], P0[1] - P1[1], P0[2] - P1[2]) * 1000.0;
+  const hasWorld = Boolean(Array.isArray(st.R_world_from_cam0) && st.R_world_from_cam0.length === 3);
+  let xM, dM, zM;
+  if (mode === "world" && hasWorld) {
+    const dw = _mat3Vec(st.R_world_from_cam0, pCam0);
+    xM = dw[0];
+    dM = dw[1];
+    zM = dw[2];
+  } else {
+    xM = pCam0[0];
+    dM = pCam0[2];
+    zM = -pCam0[1];
+  }
+  const rp0 = _projectAlignmentPoint(xM, dM, zM, "cam0", mode, rig, w, h);
+  const rp1 = _projectAlignmentPoint(xM, dM, zM, "cam1", mode, rig, w, h);
+  const err0 = rp0 ? Math.hypot(rp0.u - det0.cx, rp0.v - det0.cy) : 999;
+  const err1 = rp1 ? Math.hypot(rp1.u - det1.cx, rp1.v - det1.cy) : 999;
+  return {
+    xM,
+    dM,
+    zM,
+    zMatM: zM - 0.021335,
+    raySepMm,
+    reprojPx: 0.5 * (err0 + err1),
+    pCam0,
+  };
+}
+
+function _updateDetectedBall3D() {
+  if (typeof document === "undefined") return;
+  const prefs = _readAlignGuidePrefsFromDom();
+  const img0 = document.getElementById("cam0-img");
+  const iw = (img0 && img0.naturalWidth >= 100) ? img0.naturalWidth : 1600;
+  const ih = (img0 && img0.naturalHeight >= 100) ? img0.naturalHeight : 1400;
+  v4LastBall3D = _triangulateStereoBall(v4LastBallDets.cam0, v4LastBallDets.cam1, prefs.mode, v4ActiveRig, iw, ih);
+
+  const readout = document.getElementById("v4-align-ball-readout");
+  const bBtn = document.getElementById("v4-align-snap-ball");
+  const mBtn = document.getElementById("v4-align-snap-mat");
+  if (bBtn) bBtn.disabled = !v4LastBall3D;
+  if (mBtn) mBtn.disabled = !v4LastBall3D;
+  if (!readout) return;
+
+  if (!v4LastBall3D) {
+    readout.textContent = "Stereo Ball 3D: take a Snapshot / Flash with ball detected in both CAM0 and CAM1 to lock Z.";
+    readout.className = "font-mono text-xs opacity-80";
+    return;
+  }
+  const b = v4LastBall3D;
+  const frameLbl = prefs.mode === "world" ? "World 0°" : "Camera 0°";
+  readout.textContent =
+    `Ball 3D (${frameLbl}): X=${(b.xM * 100).toFixed(1)}cm · d=${(b.dM * 100).toFixed(1)}cm · ` +
+    `Center Z=${(b.zM * 100).toFixed(1)}cm · Mat Z=${(b.zMatM * 100).toFixed(1)}cm ` +
+    `(reproj ${b.reprojPx.toFixed(1)}px)`;
+  readout.className = "font-mono text-xs text-success";
+}
+
+function snapAlignZToBall(which) {
+  if (!v4LastBall3D || typeof document === "undefined") return;
+  const zEl = document.getElementById("v4-align-z-cm");
+  const tEl = document.getElementById("v4-align-toggle");
+  const zMeters = which === "mat" ? v4LastBall3D.zMatM : v4LastBall3D.zM;
+  if (zEl) zEl.value = (zMeters * 100.0).toFixed(1);
+  if (tEl && !tEl.checked) tEl.checked = true;
+  onAlignGuideChange();
+}
+
+function _isAlignGuideEnabled() {
+  const el = typeof document !== "undefined" ? document.getElementById("v4-align-toggle") : null;
+  return Boolean(el && el.checked);
+}
+
+function _readAlignGuidePrefsFromDom() {
+  const enabled = Boolean(document.getElementById("v4-align-toggle")?.checked);
+  const modeEl = document.getElementById("v4-align-frame");
+  const mode = modeEl && modeEl.value === "cam0" ? "cam0" : "world";
+  const zEl = document.getElementById("v4-align-z-cm");
+  const zRaw = zEl && zEl.value !== "" ? Number(zEl.value) : -5.6;
+  const zCm = Number.isFinite(zRaw) ? Math.max(-25, Math.min(30, zRaw)) : -5.6;
+  const sheetEl = document.getElementById("v4-align-sheet-toggle");
+  const showSheet = sheetEl ? Boolean(sheetEl.checked) : true;
+  return { enabled, mode, zCm, showSheet };
+}
+
+function _saveAlignGuidePrefs(prefs) {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(V4_ALIGN_STORAGE_KEY, JSON.stringify(prefs));
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
+function _loadAlignGuidePrefs() {
+  try {
+    if (typeof localStorage === "undefined" || typeof document === "undefined") return;
+    const raw = localStorage.getItem(V4_ALIGN_STORAGE_KEY);
+    if (!raw) return;
+    const p = JSON.parse(raw);
+    if (!p || typeof p !== "object") return;
+    const tEl = document.getElementById("v4-align-toggle");
+    const mEl = document.getElementById("v4-align-frame");
+    const zEl = document.getElementById("v4-align-z-cm");
+    const sEl = document.getElementById("v4-align-sheet-toggle");
+    if (tEl && typeof p.enabled === "boolean") tEl.checked = p.enabled;
+    if (mEl && (p.mode === "world" || p.mode === "cam0")) mEl.value = p.mode;
+    if (zEl && typeof p.zCm === "number" && Number.isFinite(p.zCm)) zEl.value = String(p.zCm);
+    if (sEl && typeof p.showSheet === "boolean") sEl.checked = p.showSheet;
+  } catch {
+    /* ignore */
+  }
+}
+
+function _updateAlignInfoBadge() {
+  if (typeof document === "undefined") return;
+  const el = document.getElementById("v4-align-info");
+  if (!el) return;
+  const st = v4ActiveRig && v4ActiveRig.stereo ? v4ActiveRig.stereo : null;
+  if (st && Array.isArray(st.R_world_from_cam0) && st.R_world_from_cam0.length === 3) {
+    const R = st.R_world_from_cam0;
+    const yawDeg = (Math.atan2(R[1][0], R[0][0]) * 180.0) / Math.PI;
+    el.textContent = `Calibrated stereo rig · World↔CAM0 yaw: ${yawDeg >= 0 ? "+" : ""}${yawDeg.toFixed(2)}°`;
+  } else if (v4ActiveRig && (v4ActiveRig.cam0 || v4ActiveRig.cam1)) {
+    el.textContent = "Partial rig · Nominal stereo parallax fallback";
+  } else {
+    el.textContent = "Nominal fallback (no calibrated stereo rig)";
+  }
+}
+
+function onAlignGuideChange() {
+  const prefs = _readAlignGuidePrefsFromDom();
+  _saveAlignGuidePrefs(prefs);
+  _updateDetectedBall3D();
+  updateFocusOverlay("cam0");
+  updateFocusOverlay("cam1");
+}
+
+const V4_ALIGN_DEPTH_BANDS = [
+  { dCm: 25, color: "#f472b6", side: "right", label: "25cm" },
+  { dCm: 35, color: "#22d3ee", side: "left",  label: "35cm" },
+  { dCm: 45, color: "#22c55e", side: "right", label: "45cm TEE", tee: true },
+  { dCm: 55, color: "#facc15", side: "left",  label: "55cm" },
+  { dCm: 70, color: "#fb923c", side: "right", label: "70cm" },
+  { dCm: 90, color: "#c084fc", side: "left",  label: "90cm" },
+];
+
+function _drawTagPill(ctx, text, x, y, color, iw, ih) {
+  ctx.font = "bold 22px monospace";
+  const w = ctx.measureText(text).width + 12;
+  const h = 28;
+  const px = Math.max(8, Math.min(iw - w - 8, x));
+  const py = Math.max(86, Math.min(ih - h - 8, y));
+  ctx.fillStyle = "rgba(0, 0, 0, 0.78)";
+  ctx.fillRect(px, py, w, h);
+  ctx.fillStyle = color;
+  ctx.fillText(text, px + 6, py + 21);
+}
+
+function _drawPolylinePts(ctx, pts, color, lineWidth, dash) {
+  if (pts.length < 2) return;
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.lineWidth = lineWidth;
+  if (dash) ctx.setLineDash(dash);
+  ctx.beginPath();
+  let started = false;
+  for (const p of pts) {
+    if (!p) {
+      started = false;
+      continue;
+    }
+    if (!started) {
+      ctx.moveTo(p.u, p.v);
+      started = true;
+    } else {
+      ctx.lineTo(p.u, p.v);
+    }
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function _drawAlignmentGuideOverlay(ctx, role, iw, ih) {
+  const prefs = _readAlignGuidePrefsFromDom();
+  const zM = prefs.zCm / 100.0;
+  const rig = v4ActiveRig;
+  const placedLabels = { left: [], right: [] };
+
+  for (const band of V4_ALIGN_DEPTH_BANDS) {
+    const dM = band.dCm / 100.0;
+    const pts = [];
+    for (let xi = -22; xi <= 22; xi++) {
+      const p = _projectAlignmentPoint(xi * 0.025, dM, zM, role, prefs.mode, rig, iw, ih);
+      pts.push(p && p.u >= -200 && p.u <= iw + 200 && p.v >= -200 && p.v <= ih + 200 ? p : null);
+    }
+    _drawPolylinePts(ctx, pts, band.color, band.tee ? 4.5 : 2.5, null);
+
+    const vis = pts.filter((p) => p && p.u >= 20 && p.u <= iw - 20 && p.v >= 92 && p.v <= ih - 16);
+    if (vis.length > 0) {
+      const anchor = band.side === "left" ? vis[0] : vis[vis.length - 1];
+      let ly = anchor.v - 14;
+      for (const prevY of placedLabels[band.side]) {
+        if (Math.abs(ly - prevY) < 30) {
+          ly = prevY > ly ? prevY - 30 : prevY + 30;
+        }
+      }
+      placedLabels[band.side].push(ly);
+      const lx = band.side === "left" ? Math.max(12, anchor.u) : anchor.u - 115;
+      _drawTagPill(ctx, band.label, lx, ly, band.color, iw, ih);
+    }
+  }
+
+  if (prefs.showSheet) {
+    for (const xCm of [-20, -10, 0, 10, 20]) {
+      const xM = xCm / 100.0;
+      const pts = [];
+      for (let dCm = 25; dCm <= 90; dCm += 5) {
+        const p = _projectAlignmentPoint(xM, dCm / 100.0, zM, role, prefs.mode, rig, iw, ih);
+        pts.push(p && p.u >= -200 && p.u <= iw + 200 && p.v >= -200 && p.v <= ih + 200 ? p : null);
+      }
+      const isCenter = xCm === 0;
+      _drawPolylinePts(
+        ctx,
+        pts,
+        isCenter ? "rgba(255, 255, 255, 0.82)" : "rgba(148, 163, 184, 0.50)",
+        isCenter ? 2.5 : 1.8,
+        isCenter ? [10, 8] : [6, 8]
+      );
+      const tickPt = _projectAlignmentPoint(xM, 0.45, zM, role, prefs.mode, rig, iw, ih);
+      if (tickPt && tickPt.u >= 12 && tickPt.u <= iw - 60 && tickPt.v >= 92 && tickPt.v <= ih - 32) {
+        _drawTagPill(ctx, isCenter ? "X=0" : `${xCm > 0 ? "+" : ""}${xCm}`, tickPt.u + 4, tickPt.v + 6, isCenter ? "#ffffff" : "#cbd5e1", iw, ih);
+      }
+    }
+
+    // +12 deg uprange optical light-sheet centerline (x = -d * tan(12°))
+    const tan12 = Math.tan((12.0 * Math.PI) / 180.0);
+    const sheetPts = [];
+    for (let dCm = 20; dCm <= 90; dCm += 5) {
+      const dM = dCm / 100.0;
+      const p = _projectAlignmentPoint(-dM * tan12, dM, zM, role, prefs.mode, rig, iw, ih);
+      sheetPts.push(p && p.u >= -200 && p.u <= iw + 200 && p.v >= -200 && p.v <= ih + 200 ? p : null);
+    }
+    _drawPolylinePts(ctx, sheetPts, "#f59e0b", 3.5, [14, 8]);
+    const sAnchor = _projectAlignmentPoint(-0.45 * tan12, 0.45, zM, role, prefs.mode, rig, iw, ih);
+    if (sAnchor && sAnchor.u >= 12 && sAnchor.u <= iw - 140 && sAnchor.v >= 92 && sAnchor.v <= ih - 32) {
+      _drawTagPill(ctx, "+12° SHEET", sAnchor.u - 130, sAnchor.v - 32, "#f59e0b", iw, ih);
+    }
+  }
+
+  // Exact stereo-locked 0-deg yaw line through the currently detected ball center (at its true 3D Z)
+  if (v4LastBall3D) {
+    const b = v4LastBall3D;
+    const ballPts = [];
+    for (let xi = -22; xi <= 22; xi++) {
+      const p = _projectAlignmentPoint(xi * 0.025, b.dM, b.zM, role, prefs.mode, rig, iw, ih);
+      ballPts.push(p && p.u >= -200 && p.u <= iw + 200 && p.v >= -200 && p.v <= ih + 200 ? p : null);
+    }
+    _drawPolylinePts(ctx, ballPts, "#ef4444", 3.0, [8, 6]);
+    const bp = _projectAlignmentPoint(b.xM, b.dM, b.zM, role, prefs.mode, rig, iw, ih);
+    if (bp) {
+      ctx.save();
+      ctx.strokeStyle = "#ef4444";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(bp.u - 14, bp.v);
+      ctx.lineTo(bp.u + 14, bp.v);
+      ctx.moveTo(bp.u, bp.v - 14);
+      ctx.lineTo(bp.u, bp.v + 14);
+      ctx.stroke();
+      ctx.restore();
+      _drawTagPill(ctx, `BALL d=${(b.dM * 100).toFixed(1)}cm Z=${(b.zM * 100).toFixed(1)}cm`, bp.u + 18, bp.v - 36, "#ef4444", iw, ih);
+    }
+  }
+
+  const hasWorld = Boolean(rig && rig.stereo && Array.isArray(rig.stereo.R_world_from_cam0));
+  const frameTag = prefs.mode === "world" && hasWorld ? "WORLD 0° (HLA=0°)" : "CAM0 0°";
+  _drawTagPill(ctx, `${frameTag} · Z=${prefs.zCm.toFixed(1)}cm | 25/35/45TEE/55/70/90cm`, 12, ih - 38, "#22c55e", iw, ih);
+}
+
 function updateFocusOverlay(role) {
   if (typeof document === "undefined") return;
   const cv = document.getElementById(`${role}-focus-canvas`);
@@ -1867,15 +2388,23 @@ function updateFocusOverlay(role) {
   const ctx = cv.getContext("2d");
   if (!ctx) return;
   ctx.clearRect(0, 0, cv.width, cv.height);
-  if (!_isFocusOverlayEnabled()) return;
-  if (!img.complete || img.naturalWidth < 100 || img.naturalHeight < 100) return;
+  const focusOn = _isFocusOverlayEnabled();
+  const alignOn = _isAlignGuideEnabled();
+  if (!focusOn && !alignOn) return;
 
-  const iw = img.naturalWidth;
-  const ih = img.naturalHeight;
+  const haveImg = Boolean(img.complete && img.naturalWidth >= 100 && img.naturalHeight >= 100);
+  const iw = haveImg ? img.naturalWidth : (cv.width || 1600);
+  const ih = haveImg ? img.naturalHeight : (cv.height || 1400);
   if (cv.width !== iw || cv.height !== ih) {
     cv.width = iw;
     cv.height = ih;
   }
+
+  if (alignOn) {
+    _drawAlignmentGuideOverlay(ctx, role, iw, ih);
+  }
+
+  if (!focusOn || !haveImg) return;
   if (!v4FocusScratchCanvas) {
     v4FocusScratchCanvas = document.createElement("canvas");
   }
@@ -2028,6 +2557,7 @@ function _initFocusCanvasInteraction() {
 
 document.addEventListener("DOMContentLoaded", () => {
   updateExpLabel();
+  _loadAlignGuidePrefs();
   _initFocusCanvasInteraction();
   refreshBoardAll();
   setInterval(refreshBoardStatus, 4000);

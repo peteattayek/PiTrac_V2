@@ -2583,6 +2583,153 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                 finally:
                     srv.db.close()
 
+    def test_v174_continuous_live_session_arm_and_stop_rollback(self) -> None:
+        import os
+        from unittest.mock import AsyncMock, patch
+        from fastapi.testclient import TestClient
+        from config_manager import ConfigurationManager
+        from db.database import Database as DbCls
+        import server as server_module
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            prof = root / "hardware-profile.conf"
+            marker = root / "v4-provisioned"
+            db_path = root / "v4_http_live_sess.db"
+            prof.write_text("HARDWARE_PROFILE=board_v4\nBOARD_VERSION=4\nV2_POWER_CONTRACT=1\n", encoding="utf-8")
+            marker.write_text("1\n", encoding="utf-8")
+
+            db_init = DbCls(db_path)
+            ConfigurationManager(db_init).set_config("gs_config.strobing.kConnectionBoardVersion", "4")
+            db_init.close()
+
+            calls = []
+            handover_called = [0]
+            disarm_called = [0]
+
+            def rpc_fn(req):
+                op = req.get("op")
+                params = req.get("params") or {}
+                calls.append((op, params))
+                if op == "get_status":
+                    return {
+                        "ok": True,
+                        "data": {
+                            "reachable": True,
+                            "stale": False,
+                            "power_state": "RUNNING",
+                            "fault_code": 0,
+                            "live_once": None,
+                            "gates": {"reconcile_required": False, "can_arm_live": True},
+                        },
+                    }
+                if op == "set_beam_duty":
+                    return {"ok": True, "data": {"beam_duty_pct": params.get("beam_duty_pct")}}
+                if op == "acquire_lease":
+                    return {"ok": True, "data": {"lease_id": "sup-live"}}
+                if op == "release_lease":
+                    return {"ok": True, "data": {"released": True}}
+                if op == "run_supervised_cli":
+                    cmd = params.get("command", "")
+                    if cmd == "beam off":
+                        out = "beam off"
+                    elif cmd == "adc 0 4096":
+                        out = "ch0 = 14  (0.0113 V at pin, n=4096)"
+                    elif cmd.startswith("strobe pulse"):
+                        out = "  pulse  1: 9.00 A plateau   peak 9.10 A"
+                    elif cmd.startswith("strobe cal"):
+                        out = (
+                            "SOLVED: level 437 (42.68 %) for 9.0 A.\n"
+                            "  confirmation mean 9.000 A over 3 pulses: every pulse within 5 % -- PASS\n"
+                            "  Gate left at level 437.\n"
+                            "  Session cap: level 462 (45.12 %).\n"
+                        )
+                    else:
+                        out = "OK"
+                    return {"ok": True, "data": {"status": 0, "outcome": "done", "complete": True, "flags": 0, "output": out}}
+                if op == "handover_live_session":
+                    handover_called[0] += 1
+                    return {
+                        "ok": True,
+                        "data": {
+                            "live_session_armed": True,
+                            "beam_duty_pct": 15,
+                            "proven_level": 437,
+                            "session_cap_level": 462,
+                        },
+                    }
+                if op == "disarm_live_session":
+                    disarm_called[0] += 1
+                    return {"ok": True, "data": {"disarmed": True}}
+                return {"ok": False, "error": "UNKNOWN_OP"}
+
+            env = {
+                "PITRAC_HARDWARE_PROFILE_FILE": str(prof),
+                "PITRAC_V4_MARKER_FILE": str(marker),
+                "TESTING": "true",
+                "PITRAC_OPERATOR_TOKEN_FILE": str(root / "missing_op.token"),
+                "PITRAC_INTERNAL_TOKEN_FILE": str(root / "missing_int.token"),
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(server_module, "DB_PATH", db_path),
+                patch.object(server_module, "IMAGES_DIR", root / "images"),
+            ):
+                srv = server_module.PiTracServer()
+                try:
+                    srv.v2_board_manager = V2BoardManager(rpc_fn=rpc_fn)
+                    srv.strobe_calibration_manager.is_strobe_safe = lambda: {"safe": True, "reason": "ok"}
+                    srv.pitrac_manager.stop = AsyncMock(return_value={"status": "stopped"})
+                    srv.pitrac_manager.start = AsyncMock(return_value={"status": "started"})
+                    client = TestClient(srv.app)
+
+                    self.assertEqual(
+                        client.post("/api/v2/board/live-session/arm", json={"confirm_live_cal": True}).status_code,
+                        400,
+                    )
+
+                    r_ok = client.post(
+                        "/api/v2/board/live-session/arm",
+                        json={
+                            "confirm_live_cal": True,
+                            "confirm_continuous_live": True,
+                            "target_amps": 9.0,
+                            "beam_duty_pct": 15,
+                            "require_ready_ball": False,
+                            "shot_analogue_gain": 8,
+                        },
+                    )
+                    self.assertEqual(r_ok.status_code, 200)
+                    j = r_ok.json()
+                    self.assertTrue(j["ok"], j)
+                    self.assertTrue(j["data"]["lm_started"])
+                    self.assertTrue(j["data"]["live_session_armed"])
+                    self.assertEqual(j["data"]["beam_duty_pct"], 15)
+                    self.assertEqual(handover_called[0], 1)
+                    self.assertEqual(srv.config_manager.get_config("gs_config.board_v4.session.mode"), "live")
+
+                    # If LM fails to start, rolls back to standby and disarms LIVE
+                    srv.pitrac_manager.start = AsyncMock(return_value={"status": "error", "message": "boom"})
+                    r_fail = client.post(
+                        "/api/v2/board/live-session/arm",
+                        json={
+                            "confirm_live_cal": True,
+                            "confirm_continuous_live": True,
+                            "target_amps": 9.0,
+                            "beam_duty_pct": 15,
+                        },
+                    )
+                    self.assertEqual(r_fail.status_code, 500)
+                    self.assertEqual(srv.config_manager.get_config("gs_config.board_v4.session.mode"), "standby")
+                    self.assertGreaterEqual(disarm_called[0], 1)
+
+                    # Stop LM also invokes disarm_live_session
+                    before_stop = disarm_called[0]
+                    self.assertEqual(client.post("/api/pitrac/stop").status_code, 200)
+                    self.assertEqual(disarm_called[0], before_stop + 1)
+                finally:
+                    srv.db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -264,6 +264,44 @@
         </div>
       </div>
 
+      <!-- 0° Yaw & Parallax Alignment Guide Bar -->
+      <div class="bg-base-100 rounded-box px-3 py-2 border border-base-300 mt-2 text-xs space-y-1.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-3">
+            <label class="label cursor-pointer gap-1.5 py-0">
+              <input type="checkbox" id="v4-align-toggle" class="checkbox checkbox-xs checkbox-success" onchange="onAlignGuideChange()" />
+              <span class="label-text text-xs font-semibold">0° Yaw Alignment Lines (Parallax)</span>
+            </label>
+            <label class="flex items-center gap-1">
+              Ref:
+              <select id="v4-align-frame" class="select select-xs select-bordered font-mono" onchange="onAlignGuideChange()">
+                <option value="world" selected>World 0° (HLA = 0°)</option>
+                <option value="cam0">Camera 0° (CAM0 sensor)</option>
+              </select>
+            </label>
+            <label class="flex items-center gap-1" title="Horizontal alignment plane height relative to CAM0 lens center (-5.6 cm ≈ mat surface, -3.5 cm ≈ ball on mat)">
+              Plane Z vs CAM0 (cm):
+              <input type="number" id="v4-align-z-cm" value="-5.6" min="-25" max="30" step="0.1"
+                     class="input input-xs input-bordered w-16 font-mono" oninput="onAlignGuideChange()" onchange="onAlignGuideChange()" />
+            </label>
+            <div class="flex items-center gap-1">
+              <button type="button" class="btn btn-xs btn-outline btn-error" id="v4-align-snap-ball" disabled
+                      onclick="snapAlignZToBall('center')">Snap Z → Ball</button>
+              <button type="button" class="btn btn-xs btn-outline btn-success" id="v4-align-snap-mat" disabled
+                      onclick="snapAlignZToBall('mat')">Snap Z → Mat</button>
+            </div>
+            <label class="label cursor-pointer gap-1.5 py-0">
+              <input type="checkbox" id="v4-align-sheet-toggle" class="checkbox checkbox-xs checkbox-warning" checked onchange="onAlignGuideChange()" />
+              <span class="label-text text-xs">+12° Sheet &amp; X-ticks</span>
+            </label>
+          </div>
+          <span id="v4-align-info" class="font-mono opacity-75">Loading stereo calibration…</span>
+        </div>
+        <div id="v4-align-ball-readout" class="font-mono text-xs opacity-80">
+          Stereo Ball 3D: take a Snapshot / Flash with ball detected in both CAM0 and CAM1 to lock Z.
+        </div>
+      </div>
+
       <!-- Side-by-side CAM0 & CAM1 Viewport -->
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-2">
         <div class="bg-base-100 rounded-box p-3 border border-base-300">
@@ -491,6 +529,16 @@
             </div>
             <p class="text-xs">Calibration emits IR and holds LIVE for up to 30 s for a separate confirmation. No automatic rearm. Stop LM to cancel. Never swing on a browser indication alone.</p>
             <pre id="v4-once-result" class="text-xs whitespace-pre-wrap"></pre>
+          </div>
+          <div class="border-t border-base-300 pt-2 space-y-2">
+            <strong>Continuous LIVE Session (Auto-Rearm)</strong>
+            <p class="text-xs opacity-75">Calibrates 9 A, syncs Beam Duty &amp; P6 above, starts <code>pitrac-lm</code> in continuous auto-rearm, and disarms LIVE automatically on Stop LM or exit. Check physical J7 green LED before swinging.</p>
+            <div class="flex flex-wrap gap-2">
+              <button type="button" class="btn btn-sm btn-error" id="v4-live-session-btn"
+                      onclick="startLiveContinuousSession()">Calibrate &amp; Start LIVE Auto-Rearm</button>
+              <button type="button" class="btn btn-sm btn-outline" onclick="controlPitracLm('stop')">Stop LM &amp; Disarm LIVE</button>
+            </div>
+            <pre id="v4-live-session-result" class="text-xs font-mono whitespace-pre-wrap"></pre>
           </div>
           <div id="v4-cal-summary" class="text-xs font-mono opacity-80">Ordinary calibration ends in DRY.</div>
         </div>

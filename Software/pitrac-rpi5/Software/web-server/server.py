@@ -3,6 +3,7 @@ import hmac
 import io
 import json
 import logging
+import math
 import os
 import secrets
 import shutil
@@ -1107,6 +1108,153 @@ class PiTracServer:
                 self._record_power_activity("live_once", action)
             return res
 
+        @self.app.post("/api/v2/board/live-session/arm")
+        async def v2_board_live_session_arm(request: Request):
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            raw_body = await request.body()
+            if not raw_body:
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            if body.get("confirm_live_cal") is not True or body.get("confirm_continuous_live") is not True:
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "CONFIRMATION_REQUIRED", "message": "confirm_live_cal=true and confirm_continuous_live=true required"},
+                )
+
+            raw_amps = body.get("target_amps", 9.0)
+            if isinstance(raw_amps, bool):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_TARGET_AMPS"})
+            try:
+                target_amps = float(raw_amps)
+            except (TypeError, ValueError):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_TARGET_AMPS"})
+            if not math.isfinite(target_amps) or not (2.0 <= target_amps <= 9.0):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_TARGET_AMPS"})
+
+            raw_sess = self.config_manager.get_config("gs_config.board_v4.session") or {}
+            if not isinstance(raw_sess, dict):
+                raw_sess = {}
+            try:
+                raw_duty = body.get("beam_duty_pct", raw_sess.get("beam_duty_pct", 25))
+                if isinstance(raw_duty, bool):
+                    raise ValueError("beam_duty_pct must be integer 2..25")
+                beam_duty_pct = int(raw_duty)
+                if not (2 <= beam_duty_pct <= 25):
+                    raise ValueError("beam_duty_pct must be 2..25")
+                raw_req_ready = body.get("require_ready_ball", raw_sess.get("require_ready_ball", True))
+                if type(raw_req_ready) is not bool:
+                    raise ValueError("require_ready_ball must be boolean")
+                require_ready_ball = raw_req_ready
+                raw_gain = body.get("shot_analogue_gain", raw_sess.get("shot_analogue_gain", 4))
+                if isinstance(raw_gain, bool):
+                    raise ValueError("shot_analogue_gain must be int 1..8")
+                gain = int(raw_gain)
+                if not (1 <= gain <= 8):
+                    raise ValueError("shot_analogue_gain must be 1..8")
+                raw_sleep = body.get("idle_sleep_sec", raw_sess.get("idle_sleep_sec", 0))
+                if isinstance(raw_sleep, bool):
+                    raise ValueError("idle_sleep_sec must be int 0..3600")
+                idle_sleep_sec = int(raw_sleep)
+                if not (0 <= idle_sleep_sec <= 3600):
+                    raise ValueError("idle_sleep_sec must be 0..3600")
+                raw_sx = body.get("sheet_x_boundary_px", raw_sess.get("sheet_x_boundary_px", 0.0))
+                if isinstance(raw_sx, bool):
+                    raise ValueError("sheet_x_boundary_px must be number 0..1600")
+                sheet_x = float(raw_sx)
+                if not math.isfinite(sheet_x) or not (0.0 <= sheet_x <= 1600.0):
+                    raise ValueError("sheet_x_boundary_px must be 0..1600")
+                raw_tee = body.get("tee_side_is_left", raw_sess.get("tee_side_is_left", True))
+                if type(raw_tee) is not bool:
+                    raise ValueError("tee_side_is_left must be boolean")
+                tee_left = raw_tee
+            except (TypeError, ValueError) as exc:
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_VALUE", "message": str(exc)})
+
+            safety = await asyncio.to_thread(self.strobe_calibration_manager.is_strobe_safe)
+            if not safety["safe"]:
+                return JSONResponse(status_code=409, content={"ok": False, "error": "BOARD_NOT_SAFE", "message": safety["reason"]})
+
+            status = await asyncio.to_thread(self.v2_board_manager.get_status)
+            gates = status.get("gates") or {}
+            if (not status.get("reachable") or status.get("stale") or status.get("live_once")
+                    or status.get("power_state") != "RUNNING" or status.get("fault_code", 0) != 0
+                    or gates.get("reconcile_required")):
+                return JSONResponse(
+                    status_code=409,
+                    content={"ok": False, "error": "SESSION_BUSY", "message": "Healthy idle RUNNING board without active LIVE once required"},
+                )
+
+            self._retire_active_lm_session()
+            await self.pitrac_manager.stop()
+
+            updates = {
+                "gs_config.board_v4.session.mode": "live",
+                "gs_config.board_v4.session.require_ready_ball": require_ready_ball,
+                "gs_config.board_v4.session.shot_analogue_gain": gain,
+                "gs_config.board_v4.session.sheet_x_boundary_px": sheet_x,
+                "gs_config.board_v4.session.tee_side_is_left": tee_left,
+                "gs_config.board_v4.session.beam_duty_pct": beam_duty_pct,
+                "gs_config.board_v4.session.idle_sleep_sec": idle_sleep_sec,
+            }
+            for k, v in updates.items():
+                ok_set, msg_set, _ = self.config_manager.set_config(k, v)
+                if not ok_set:
+                    return JSONResponse(status_code=400, content={"ok": False, "error": "CONFIG_ERROR", "message": msg_set})
+
+            beam_sync = await asyncio.to_thread(self.v2_board_manager.set_beam_duty, beam_duty_pct)
+            if not (isinstance(beam_sync, dict) and beam_sync.get("ok") is True):
+                self.config_manager.set_config("gs_config.board_v4.session.mode", "standby")
+                return JSONResponse(
+                    status_code=502,
+                    content={"ok": False, "error": "BEAM_DUTY_SYNC_FAILED", "message": (beam_sync or {}).get("message") or "beam duty sync failed"},
+                )
+
+            cal_res = await asyncio.to_thread(
+                self.v2_board_manager.run_guided_strobe_calibration,
+                confirm_live_cal=True,
+                target_amps=target_amps,
+                max_staircase_pct=36,
+                hold_for_live_session=True,
+            )
+            if not isinstance(cal_res, dict) or cal_res.get("ok") is not True:
+                self.config_manager.set_config("gs_config.board_v4.session.mode", "standby")
+                if isinstance(cal_res, dict) and cal_res.get("error") == "BOARD_UNAVAILABLE":
+                    return JSONResponse(status_code=503, content=cal_res)
+                return cal_res
+
+            start_res = await self.pitrac_manager.start()
+            if not isinstance(start_res, dict) or start_res.get("status") != "started":
+                disarm_res = await asyncio.to_thread(self.v2_board_manager.disarm_live_session)
+                self.config_manager.set_config("gs_config.board_v4.session.mode", "standby")
+                return JSONResponse(
+                    status_code=500,
+                    content={
+                        "ok": False,
+                        "error": "LM_START_FAILED",
+                        "message": f"Calibration succeeded but pitrac-lm failed to start: {start_res}",
+                        "disarmed": bool((disarm_res or {}).get("ok") and ((disarm_res or {}).get("data") or {}).get("disarmed")),
+                    },
+                )
+
+            self._wake_needs_live_rearm = False
+            self._record_power_activity("live_session_arm", f"amps={target_amps:.1f} duty={beam_duty_pct}% p6={require_ready_ball}")
+            data_out = dict(cal_res.get("data") or {})
+            data_out.update(
+                {
+                    "lm_started": True,
+                    "mode": "live",
+                    "beam_duty_pct": beam_duty_pct,
+                    "require_ready_ball": require_ready_ball,
+                }
+            )
+            return {"ok": True, "data": data_out}
+
         @self.app.post("/api/v2/board/strobe-prof")
         async def v2_board_strobe_prof(request: Request):
             if self.v2_board_manager is None:
@@ -1983,6 +2131,11 @@ class PiTracServer:
             """Stop the PiTrac launch monitor process"""
             self._retire_active_lm_session()
             result = await self.pitrac_manager.stop()
+            if self.v2_board_manager is not None:
+                try:
+                    await asyncio.to_thread(self.v2_board_manager.disarm_live_session)
+                except BoardDaemonUnavailableError:
+                    pass
             logger.info(f"PiTrac stop request: {result}")
             if result.get("status") == "stopped":
                 self.session_repo.close_open(datetime.now().isoformat())

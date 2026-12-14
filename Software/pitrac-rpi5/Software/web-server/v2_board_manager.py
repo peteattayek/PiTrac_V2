@@ -418,6 +418,10 @@ class V2BoardManager:
         """Request orderly Pi+board idle poweroff via pitrac-boardd's least-privilege polkit boundary."""
         return self._call("request_idle_poweroff", {"confirm_poweroff": bool(confirm_poweroff)})
 
+    def disarm_live_session(self) -> Dict[str, Any]:
+        """Verify pending continuous LIVE session is disarmed if no LM lease owns it."""
+        return self._call("disarm_live_session")
+
     def configure_optical_pilot(
         self,
         *,
@@ -563,6 +567,7 @@ class V2BoardManager:
         max_staircase_pct: int = 36,
         step_pause_sec: float = 0.15,
         live_once_id: Optional[str] = None,
+        hold_for_live_session: bool = False,
     ) -> Dict[str, Any]:
         """Guided 6c 3%-staircase + `strobe cal <A>` on ONE SUPERVISED_CAL lease with verified DRY disarm.
 
@@ -610,6 +615,8 @@ class V2BoardManager:
         target_a = float(f"{target_a:.1f}")
         ceil_pct = max(24, min(42, int(max_staircase_pct)))
 
+        if live_once_id is not None and hold_for_live_session:
+            return {"ok": False, "error": "INVALID_PARAMS", "message": "Choose either live_once_id or hold_for_live_session"}
         if live_once_id is not None and (not isinstance(live_once_id, str) or not re.fullmatch("[0-9a-f]{32}", live_once_id)):
             return {"ok": False, "error": "INVALID_HANDOVER", "message": "A waiting LM session is required"}
         sock = self._open_session_socket(timeout_sec=45.0)
@@ -840,6 +847,22 @@ class V2BoardManager:
                                 else:
                                     result = {"ok": False, "error": "HANDOVER_REFUSED",
                                               "message": handover.get("message") or "Missing handover acknowledgement"}
+                            elif hold_for_live_session:
+                                time.sleep(0.2)
+                                handover = self._call_on_socket(
+                                    sock,
+                                    "handover_live_session",
+                                    {"lease_id": lease_id, "confirm_continuous_live": True},
+                                )
+                                hd = handover.get("data") if isinstance(handover, dict) else {}
+                                if handover.get("ok") is True and (hd or {}).get("live_session_armed") is True:
+                                    handed_over = True
+                                    lease_id = None  # Released cleanly by handover_live_session
+                                    result["data"]["live_session_armed"] = True
+                                    result["data"]["beam_duty_pct"] = hd.get("beam_duty_pct")
+                                else:
+                                    result = {"ok": False, "error": "HANDOVER_REFUSED",
+                                              "message": (handover or {}).get("message") or "Continuous LIVE handover refused"}
         except Exception as exc:
             result = {
                 "ok": False,

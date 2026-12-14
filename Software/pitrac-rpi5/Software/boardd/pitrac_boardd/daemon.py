@@ -423,6 +423,7 @@ class BoardDaemonCore:
         dry_beam_settle_s: float = DEFAULT_DRY_BEAM_SETTLE_S,
         sleep_fn: Callable[[float], None] = time.sleep,
         read_system_ready_fn: Optional[Callable[[], Optional[bool]]] = None,
+        live_session_start_timeout_s: float = 60.0,
     ) -> None:
         if not isinstance(beam_duty_pct, int) or isinstance(beam_duty_pct, bool) or not (1 <= beam_duty_pct <= 25):
             raise ValueError("beam_duty_pct must be an integer within 1..25 (CR-12 operating limit)")
@@ -469,6 +470,9 @@ class BoardDaemonCore:
         self._live_attestation_ms: int = 0
         self._dry_beam_owned: bool = False
         self._live_applied_beam_duty_pct: Optional[int] = None
+        self._live_session_pending: bool = False
+        self._live_session_timer: Optional[threading.Timer] = None
+        self._live_session_start_timeout_s: float = max(0.01, float(live_session_start_timeout_s))
         self._supervised_live_dirty: bool = False
         self._workflow_gate: Optional[int] = None
         self._workflow_load: Optional[float] = None
@@ -561,6 +565,25 @@ class BoardDaemonCore:
         self._fresh_live_attestation_valid = False
         self._live_attestation_epoch = -1
         self._live_attestation_ms = 0
+
+    def _cancel_live_session_timer_locked(self) -> None:
+        if self._live_session_timer is not None:
+            self._live_session_timer.cancel()
+            self._live_session_timer = None
+        self._live_session_pending = False
+
+    def _on_live_session_start_timeout(self) -> None:
+        with self._uart_lock:
+            if not self._live_session_pending:
+                return
+            self._live_session_timer = None
+            self._live_session_pending = False
+            if self.leases.exclusive_lease is None and (
+                self._reconcile_latch_live_uncertain
+                or self._supervised_live_dirty
+                or self._fresh_live_attestation_valid
+            ):
+                self._disarm_supervised_cal_and_verify_locked()
 
     def _is_live_attestation_fresh_locked(self, now_ms: Optional[int] = None) -> bool:
         if not (
@@ -910,6 +933,7 @@ class BoardDaemonCore:
 
     def _disarm_supervised_cal_and_verify_locked(self) -> bool:
         """Run verified safe disarm (`strobe live off` + `shot disarm`) for SUPERVISED_CAL drop."""
+        self._cancel_live_session_timer_locked()
         self._invalidate_live_attestation_locked()
         self._live_applied_beam_duty_pct = None
         self._supervised_live_dirty = True
@@ -1623,6 +1647,71 @@ class BoardDaemonCore:
                     # connection. An ambiguous web response cannot authorize an arm.
                     self._once_phase_locked(run, "confirm", 30)
                     return {"ok": True, "data": {"awaiting_confirmation": True}}
+                if op == "handover_live_session":
+                    self.leases.authorize(peer, LeaseKind.SUPERVISED_CAL)
+                    if run:
+                        raise LeaseError("LEASE_BUSY", "Stop the one-shot session before starting continuous LIVE")
+                    if params.get("confirm_continuous_live") is not True:
+                        raise LeaseError("CONFIRMATION_REQUIRED", "confirm_continuous_live=true is required")
+                    lease = self.leases.exclusive_lease
+                    if (
+                        lease is None
+                        or lease.kind != LeaseKind.SUPERVISED_CAL
+                        or lease.lease_id != params.get("lease_id")
+                        or not lease.owner.same_connection(peer)
+                        or self.leases.reconcile_required
+                        or self.leases.shot_armed
+                        or self.leases.armed_live
+                        or not self._supervised_live_dirty
+                        or self._live_applied_beam_duty_pct != self._beam_duty_pct
+                    ):
+                        raise LeaseError("HANDOVER_REFUSED", "Verified supervised LIVE solve matching beam duty required")
+                    status = self._poll_status_locked(force_fresh=True)
+                    if status["stale"] or status["fault_code"] != 0 or status["power_state"] != "RUNNING":
+                        raise LeaseError("BOARD_NOT_READY", "Fresh, fault-free RUNNING board required")
+                    cli_res = self._run_ticketed_cli_locked("strobe live", intent="handover_live_session")
+                    parsed = parse_strobe_live_status(cli_res["output"])
+                    if not (_cli_result_ok_clean(cli_res) and parsed["ready_for_live_shot"]):
+                        raise LeaseError("HANDOVER_REFUSED", "Board did not report LIVE ready_for_live_shot")
+                    # Preserve _reconcile_latch_live_uncertain=True and _live_applied_beam_duty_pct
+                    # so SHOT_SESSION owns mandatory teardown until LM exits or disconnects.
+                    self._fresh_live_attestation_valid = True
+                    self._live_attestation_epoch = self.leases.transport_epoch
+                    self._live_attestation_ms = self._clock_ms()
+                    self._supervised_live_dirty = False
+                    self.leases.release(lease.lease_id, peer, supervised_live_dirty=False)
+                    self._cancel_live_session_timer_locked()
+                    self._live_session_pending = True
+                    timer = threading.Timer(self._live_session_start_timeout_s, self._on_live_session_start_timeout)
+                    timer.daemon = True
+                    self._live_session_timer = timer
+                    timer.start()
+                    return {
+                        "ok": True,
+                        "data": {
+                            "live_session_armed": True,
+                            "beam_duty_pct": self._live_applied_beam_duty_pct,
+                            "proven_level": parsed["proven_level"],
+                            "session_cap_level": parsed["session_cap_level"],
+                            "start_timeout_sec": self._live_session_start_timeout_s,
+                        },
+                    }
+                if op == "disarm_live_session":
+                    if peer.role not in (PeerRole.WEB, PeerRole.BOARD):
+                        raise LeaseError("PERMISSION_DENIED", "Only pitrac-web or board may disarm pending live session")
+                    self._cancel_live_session_timer_locked()
+                    if self.leases.exclusive_lease is not None:
+                        raise LeaseError("LEASE_BUSY", "Stop the active lease owner to disarm LIVE")
+                    if (
+                        self._reconcile_latch_live_uncertain
+                        or self._supervised_live_dirty
+                        or self._fresh_live_attestation_valid
+                    ):
+                        ok = self._disarm_supervised_cal_and_verify_locked()
+                        if not ok or self.leases.reconcile_required or self._supervised_live_dirty:
+                            raise LeaseError("DISARM_VERIFY_FAILED", "Could not verify LIVE strobe OFF")
+                        return {"ok": True, "data": {"disarmed": True}}
+                    return {"ok": True, "data": {"disarmed": True, "already_idle": True}}
                 if run and op in ("set_beam_duty", "trigger_dry_test", "configure_optical_pilot", "configure_mic_only", "run_diagnostic"):
                     raise LeaseError("LEASE_BUSY", "Stop the one-shot session before changing board settings")
                 if run and op in ("reconcile", "disarm_shot", "disarm_live_for_sleep", "set_cameras_ready"):
@@ -2155,6 +2244,8 @@ class BoardDaemonCore:
                         self._check_once_locked(run)
                     elif run and kind != LeaseKind.MONITOR:
                         raise LeaseError("LEASE_BUSY", "Stop the one-shot session before switching owners")
+                    if kind in (LeaseKind.SUPERVISED_CAL, LeaseKind.OTA_UPDATE) and self._live_session_pending:
+                        self._cancel_live_session_timer_locked()
                     prev_kind = self.leases.exclusive_lease.kind if self.leases.exclusive_lease else None
                     lease = self.leases.acquire(
                         peer,
@@ -2163,6 +2254,8 @@ class BoardDaemonCore:
                         stop_lm_and_release_cameras_fn=self._wait_for_camera_release_locked,
                         require_camera_release=bool(params.get("require_camera_release", False)),
                     )
+                    if lease.kind == LeaseKind.SHOT_SESSION:
+                        self._cancel_live_session_timer_locked()
                     if lease.kind in (LeaseKind.SUPERVISED_CAL, LeaseKind.OTA_UPDATE) and prev_kind != lease.kind:
                         self._workflow_gate = self._workflow_load = None
                     if lending and run:
@@ -2567,6 +2660,7 @@ class BoardDaemonCore:
                 if op == "reconcile":
                     if peer.role not in (PeerRole.WEB, PeerRole.CAM, PeerRole.BOARD):
                         raise LeaseError("PERMISSION_DENIED", "Unauthorized peer for reconcile")
+                    self._cancel_live_session_timer_locked()
                     link = self._ensure_link_locked()
                     if self._capabilities.ticketed_cli and self.journal.unresolved_records():
                         def _cancel_serial(session: int, ticket: int) -> Any:
