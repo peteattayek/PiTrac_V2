@@ -23,9 +23,9 @@ static bool near(float a, float b) { return fabsf(a - b) < 1e-4f; }
 
 // Compile-time relations between the board.h live constants.
 _Static_assert(STROBE_LIVE_GATE_CEILING <= DAC_TOP + 1u, "ceiling above full scale");
-// The record buffer holds the whole watched readback window (30 ms + PRE + POST),
+// The record buffer holds the whole watched readback window (28 ms + PRE + POST),
 // and the 16384-sample ADC ring (ADC_RING_SAMPLES) holds the buffer.
-_Static_assert(STROBE_LIVE_WATCH_MAX_US == 30000u, "watched live window must stay 30 ms");
+_Static_assert(STROBE_LIVE_WATCH_MAX_US == 28000u, "watched live window must stay 28 ms");
 _Static_assert(STROBE_LIVE_SPAN_MAX_US == 150000u, "D3 live span ceiling is 150 ms");
 _Static_assert(STROBE_LIVE_WAVE_MAX_SAMPLES * STROBE_LIVE_SAMPLE_US
                >= STROBE_LIVE_WATCH_MAX_US + STROBE_LIVE_PRE_US + STROBE_LIVE_POST_US,
@@ -644,8 +644,8 @@ static bool live_validate_span(void) {
     CHECK(strobe_validate_burst(&slow, sw) == STROBE_BURST_OK);
     CHECK(strobe_validate_live_burst(&slow, sw) == STROBE_BURST_SPAN);
 
-    // Exactly at the watched 30 ms window (blocking strobe_run()), then one microsecond over.
-    strobe_burst_t edge = { 20u, 29949u, 2u };
+    // Exactly at the watched 28 ms window (blocking strobe_run()), then one microsecond over.
+    strobe_burst_t edge = { 20u, 27949u, 2u };
     CHECK(strobe_burst_duration_us(&edge) == (uint32_t)STROBE_LIVE_WATCH_MAX_US);
     CHECK(strobe_validate_live_burst(&edge, sw) == STROBE_BURST_OK);
     edge.gap_us++;

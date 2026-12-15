@@ -9,7 +9,8 @@
  * - Carries honest wire observables: combined t_cam (per-camera t_cam0/t_cam1
  *   and timeout_mask are std::optional and NEVER synthesized when omitted).
  * - Distinguishes scheduled_pulses, completion_state, and ADC0 watched-window
- *   readback (pulses past 30 ms flagged current_verified = false).
+ *   readback (pulses outside the active ADC0 watched window — 28 ms on FW 1.75+,
+ *   30 ms on FW <= 1.74 — or marked unwatched are flagged current_verified = false).
  * - Separates trigger_kind (TEST|DARK|DETECTED), strobe_mode (DRY|LIVE),
  *   and publish_eligible.
  */
@@ -23,6 +24,9 @@
 #include <vector>
 
 namespace golf_sim::v4 {
+
+constexpr double kAdcWatchWindowV175Us = 28000.0;
+constexpr double kAdcWatchWindowLegacyUs = 30000.0;
 
 enum class TriggerKind {
     kDetected = 0,
@@ -54,7 +58,7 @@ struct ScheduledPulse {
     uint8_t slot_index = 0;         // LUT slot index (disabled slots skipped; time positions preserved)
     double t_start_us = 0.0;        // Scheduled rising edge relative to burst time origin (us)
     double width_us = 0.0;          // Scheduled pulse width (us)
-    bool current_verified = false;  // True ONLY if entire pulse fell inside ADC0 watched window (30 ms)
+    bool current_verified = false;  // True ONLY if entire pulse fell inside ADC0 watched window (28 ms FW 1.75+, 30 ms <= 1.74) and verified by readback/shot_ext
 
     // Nominal scheduled midpoint (NOT a measured optical center-of-light unless waveform proven!)
     double NominalMidpointUs() const { return t_start_us + 0.5 * width_us; }
@@ -120,6 +124,7 @@ struct BoardShotReport {
     StrobeMode strobe_mode = StrobeMode::kDry;
     CamHandshakeOutcome cam_outcome = CamHandshakeOutcome::kUnknown;
     BurstCompletionState completion_state = BurstCompletionState::kUnknown;
+    std::string mcu_end_name;
 
     // Required combined t_cam (us) from camera.h detect_cycles (both strobes high)
     double t_cam_combined_us = 0.0;
@@ -130,9 +135,9 @@ struct BoardShotReport {
     std::optional<std::string> board_uid;
     std::optional<uint32_t> echoed_host_generation;
 
-    // ADC0 watched-window metadata (30 ms under D3/WP5)
+    // ADC0 watched-window metadata (28 ms on FW 1.75+, 30 ms on FW <= 1.74)
     double adc_watch_origin_us = 0.0;
-    double adc_watch_window_us = 30000.0;
+    double adc_watch_window_us = kAdcWatchWindowV175Us;
     bool overcurrent_or_clamp_fault = false;
 
     // Beam velocity estimate (WP4 calibration diagnostic ONLY — never ground truth)
@@ -286,7 +291,8 @@ RpcFrameExtractStatus ExtractBoundedRpcLine(
 bool ParseBoardStatusResponseJson(const std::string& resp_json, BoardStatusSnapshot& status_out);
 bool ParseShotReportResponseJson(const std::string& resp_json,
                                  std::optional<BoardShotReport>& report_out,
-                                 std::string& err_out);
+                                 std::string& err_out,
+                                 const std::string& fallback_fw_version_str = "");
 
 // Production Unix-socket client communicating with /run/pitrac-boardd/board.sock.
 // Keeps ONE persistent AF_UNIX connection open while a lease is held so client
@@ -324,6 +330,7 @@ private:
     bool lease_held_ = false;
     bool lease_lost_ = false;
     std::string rx_buffer_;
+    std::string last_fw_version_str_;
 };
 
 }  // namespace golf_sim::v4

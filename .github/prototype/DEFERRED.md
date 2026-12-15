@@ -9,8 +9,8 @@ promotion condition. Mark `resolved` only with dated evidence; retain the ID.
 
 | ID | Entered | State | Area / evidence | Finding | Recheck as blocker when |
 | --- | --- | --- | --- | --- | --- |
-| D001 | 2026-12-13 | historical | Vision / [phase 2 r3, section 4](../../Software/pitrac-rpi5/INDEPENDENT_REVIEW_v4_phase2_r3.md) | A synthetic bounce with two missing observations reversed the sign of the reported angle. | The experiment relies on sparse stereo trajectories or bounce rejection. |
-| D002 | 2026-12-13 | historical | Archive / [phase 2 r3, section 4](../../Software/pitrac-rpi5/INDEPENDENT_REVIEW_v4_phase2_r3.md) | `v4_dataset_archive.cpp` reported archive-write UTC rather than shot UTC. | Joining external measurements on `captured_utc` or measuring wall-clock latency. |
+| D001 | 2026-12-13 | verified (2026-12-14) | Vision / [phase 2 r3, section 4](../../Software/pitrac-rpi5/INDEPENDENT_REVIEW_v4_phase2_r3.md), `v2_pulse_matcher.cpp` | Synthetic early bounce at 4.25 m/s reversed true initial VLA −12.60° to +8.945° on default gaps `(0,2,4)` and to +9.078° (3 obs) / +9.285° (5 obs) on wide `[64, 72, 108, 68] mm` gaps in unchanged `MatchPulsesPhysical3D` (2-ball recovery withholds VLA and `publish_eligible`). | Relying on bounce-contaminated VLA, sparse stereo trajectories, or enabling live simulator delivery (`P10`). |
+| D002 | 2026-12-13 | verified (2026-12-14) | Archive / [phase 2 r3, section 4](../../Software/pitrac-rpi5/INDEPENDENT_REVIEW_v4_phase2_r3.md), `lm_main.cpp:1454`, `v4_dataset_archive.cpp:1090` | `lm_main.cpp` does not forward shot UTC into archive metadata; `v4_dataset_archive.cpp` records archive-write UTC rather than shot UTC. | Joining external measurements on `captured_utc` or measuring wall-clock latency. |
 | D003 | 2026-12-13 | historical | Simulator / [board and web review, N3](../../Software/pitrac-rpi5/INDEPENDENT_REVIEW_v4_boardd_web.md) | Delayed OGS results may be ambiguous without a confirmed simulator echo. | Live simulator results must be attributed to individual shots. |
 
 This is a selective index. Check relevant earlier sources too:

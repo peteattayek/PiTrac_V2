@@ -425,9 +425,12 @@ class V2BoardManager:
     def configure_optical_pilot(
         self,
         *,
-        path_hundredths_mm: int = 4079,
+        path_hundredths_mm: int = 3800,
         confirm_optical_pilot: bool = False,
         gaps_preset: Optional[str] = None,
+        pattern_mode: Optional[str] = None,
+        short_width_us: Optional[int] = None,
+        short_count: Optional[int] = None,
         timeout_sec: float = 25.0,
     ) -> Dict[str, Any]:
         """Configure OPTICAL_ONLY RAM detection settings on one SUPERVISED_CAL lease."""
@@ -437,11 +440,38 @@ class V2BoardManager:
                 "error": "INVALID_PARAMS",
                 "message": "confirm_optical_pilot=true and integer path_hundredths_mm (1..100000) required",
             }
-        if gaps_preset is not None and (not isinstance(gaps_preset, str) or gaps_preset not in ("default", "t1_opt")):
+        if gaps_preset is not None and (
+            not isinstance(gaps_preset, str)
+            or gaps_preset not in ("default", "t1_opt", "wide_halfball", "alt_56", "alt_53")
+        ):
             return {
                 "ok": False,
                 "error": "INVALID_PARAMS",
-                "message": "gaps_preset must be 'default' or 't1_opt'",
+                "message": "gaps_preset must be 'default', 't1_opt', 'wide_halfball', 'alt_56', or 'alt_53'",
+            }
+        if pattern_mode is not None and (not isinstance(pattern_mode, str) or pattern_mode not in ("lut", "short")):
+            return {
+                "ok": False,
+                "error": "INVALID_PARAMS",
+                "message": "pattern_mode must be 'lut' or 'short'",
+            }
+        if pattern_mode != "short" and (short_width_us is not None or short_count is not None):
+            return {
+                "ok": False,
+                "error": "INVALID_PARAMS",
+                "message": "short_width_us and short_count are only valid when pattern_mode == 'short'",
+            }
+        if short_width_us is not None and (type(short_width_us) is not int or not (5 <= short_width_us <= 100)):
+            return {
+                "ok": False,
+                "error": "INVALID_PARAMS",
+                "message": "short_width_us must be int 5..100",
+            }
+        if short_count is not None and (type(short_count) is not int or not (2 <= short_count <= 10)):
+            return {
+                "ok": False,
+                "error": "INVALID_PARAMS",
+                "message": "short_count must be int 2..10",
             }
         sock = None
         try:
@@ -457,6 +487,12 @@ class V2BoardManager:
                 }
                 if gaps_preset is not None:
                     params["gaps_preset"] = gaps_preset
+                if pattern_mode is not None:
+                    params["pattern_mode"] = pattern_mode
+                if short_width_us is not None:
+                    params["short_width_us"] = short_width_us
+                if short_count is not None:
+                    params["short_count"] = short_count
                 return self._call_on_socket(sock, "configure_optical_pilot", params)
             finally:
                 try:
@@ -486,11 +522,11 @@ class V2BoardManager:
                 "error": "CONFIRMATION_REQUIRED",
                 "message": "Explicit confirm_mic_only=true is required",
             }
-        if not isinstance(preset, str) or preset not in ("t1_a", "driver", "iron", "wedge", "short", "mixed", "putter"):
+        if not isinstance(preset, str) or preset not in ("t1_a", "t1_a_20us", "driver", "iron", "wedge", "short", "mixed", "putter"):
             return {
                 "ok": False,
                 "error": "INVALID_PARAMS",
-                "message": "preset must be one of t1_a, driver, iron, wedge, short, mixed, putter",
+                "message": "preset must be one of t1_a, t1_a_20us, driver, iron, wedge, short, mixed, putter",
             }
         params: Dict[str, Any] = {"confirm_mic_only": True, "preset": preset}
         for k, v, lo, hi in (

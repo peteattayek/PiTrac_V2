@@ -548,13 +548,13 @@ static void cmd_capture_trig(int argc, char **argv) {
     // The rate the divider will really run at (it rounds, and clamps near 500 k);
     // the range check above guarantees one exists.
     const uint32_t run_hz = adc_capture_rate_for(rate);
-    const uint32_t acq_ms = adc_capture_duration_ms(ADC_CAPTURE_MAX_SAMPLES, rate);
+    const uint32_t acq_ms = adc_capture_duration_ms(ADC_CAPTURE_TRIG_MAX_SAMPLES, rate);
     if (adc_rail_latched() &&
         ((uint64_t)tmo + (uint64_t)acq_ms) > (uint64_t)ADC_LATCHED_CAPTURE_MAX_MS) {
         printf("REFUSED: triggered capture (timeout %lu s + %.1f ms window) exceeds the %u ms\n"
                "  supply-monitoring limit while the switched +5V rail is latched (state %s).\n"
                "  Run 'off' first for long bench trigger waits, or use short 'capture' (<= %u ms).\n",
-               (unsigned long)tmo_s, (double)ADC_CAPTURE_MAX_SAMPLES * 1000.0 / (double)run_hz,
+               (unsigned long)tmo_s, (double)ADC_CAPTURE_TRIG_MAX_SAMPLES * 1000.0 / (double)run_hz,
                (unsigned)ADC_LATCHED_CAPTURE_MAX_MS, power_state_name(power_fsm_state()),
                (unsigned)ADC_LATCHED_CAPTURE_MAX_MS);
         return;
@@ -563,11 +563,11 @@ static void cmd_capture_trig(int argc, char **argv) {
            ch, thr, (unsigned long)run_hz, (double)(pref * 100.0f));
     // "  window" must stay the line prefix: tools/scope.py keys on it.
     printf("  window %.1f ms. Trigger the event now (%s). Any key aborts.\n",
-           (double)ADC_CAPTURE_MAX_SAMPLES * 1000.0 / (double)run_hz,
+           (double)ADC_CAPTURE_TRIG_MAX_SAMPLES * 1000.0 / (double)run_hz,
            ch == (uint)ADC_CH_DETECT ? "roll the ball"
                : (ch == (uint)ADC_CH_MIC ? "make the sound" : "the stimulus"));
 
-    adc_trig_result_t r = adc_capture_triggered(ch, ADC_CAPTURE_MAX_SAMPLES, rate,
+    adc_trig_result_t r = adc_capture_triggered(ch, ADC_CAPTURE_TRIG_MAX_SAMPLES, rate,
                                                 thr, pref, tmo,
                                                 capture_wait_poll, &base, &trig);
     switch (r) {
@@ -591,7 +591,7 @@ static void cmd_capture_trig(int argc, char **argv) {
     const size_t start = adc_capture_start();
     for (size_t i = 0; i < got; i++) {
         printf("%u\n", b[(start + i) % ADC_CAPTURE_MAX_SAMPLES]);
-        // A full dump is 16384 lines over CDC: serviced, and stoppable, as it drains.
+        // A full dump is 15360 lines over CDC: serviced, and stoppable, as it drains.
         if (dump_poll_due(i + 1, got, DUMP_POLL_EVERY) && dump_stopped(i + 1, got)) return;
     }
     dump_end();
@@ -2506,9 +2506,9 @@ static void live_status(const strobe_info_t *i) {
 
     const strobe_live_shot_t *s = strobe_live_last();
     if (s->valid) {
-        printf("shot     : last live firing, %lu x %lu us at level %u (%.2f %%):\n",
+        printf("shot     : last live firing, %lu x %lu us at level %u (%.2f %%) tail_cut=%u:\n",
                (unsigned long)s->burst.count, (unsigned long)s->burst.width_us,
-               s->gate_level, gate_pct(s->gate_level));
+               s->gate_level, gate_pct(s->gate_level), (unsigned)strobe_tail_cut_reason());
         print_live_meas(s);
     }
 }
@@ -3202,7 +3202,8 @@ static void print_shot(const shot_result_t *s) {
                    (unsigned)STROBE_PIO_GATE_TO_EDGE_US, (unsigned)STROBE_PIO_GATE_TO_EDGE_US + 1u);
         if (s->end == SHOT_END_CAM_TIMEOUT || s->end == SHOT_END_ENGINE ||
             s->end == SHOT_END_ABORTED)
-            printf("           strobe gate: %s\n", strobe_gate_seen_text(s->gate));
+            printf("           strobe gate: %s tail_cut=%u\n", strobe_gate_seen_text(s->gate),
+                   (unsigned)s->strobe.tail_cut_reason);
     }
     if (s->end == SHOT_END_CAM_TIMEOUT)
         printf("fault    : CAM_TIMEOUT latched -- 'fault clear' before the next shot\n");
@@ -3305,13 +3306,14 @@ static void cmd_shot_mic(int argc, char **argv) {
                (unsigned)sc->mic_rise_max_us);
         {
             const uint32_t rms10 = ((uint32_t)md.quiet_rms_x16 * 10u + 8u) / 16u;
-            printf("mic armed  : ready=%d grace=%d base=%u rms=%lu.%lu thr=%u pre=%u last_pk=%u onsets=%lu slow_rej=%lu\n",
+            printf("mic armed  : ready=%d grace=%d base=%u rms=%lu.%lu thr=%u pre=%u last_pk=%u onsets=%lu slow_rej=%lu max_dev=%u\n",
                    md.ready ? 1 : 0, md.grace_active ? 1 : 0,
                    (unsigned)md.baseline,
                    (unsigned long)(rms10 / 10u), (unsigned long)(rms10 % 10u),
                    (unsigned)md.thr_peak, (unsigned)md.thr_pre,
                    (unsigned)md.last_peak_dev,
-                   (unsigned long)md.onsets, (unsigned long)md.slow_rejected);
+                   (unsigned long)md.onsets, (unsigned long)md.slow_rejected,
+                   (unsigned)md.max_dev);
         }
         {
             const uint32_t trms10 = ((uint32_t)tap.quiet_rms_x16 * 10u + 8u) / 16u;

@@ -643,7 +643,7 @@ bool __not_in_flash_func(adc_ring_snapshot)(adc_ring_snap_t *s) {
             const uint32_t t_after = *cvr;
             const size_t w_now = ((a - base) / sizeof(uint16_t)) & (ADC_RING_SAMPLES - 1u);
             // Update monotonic total sample counter atomically while IRQ-masked
-            // so CAM_WAIT wraps (e.g. 10-20 ms + 30 ms watch) preserve exact sample delta.
+            // so CAM_WAIT wraps (e.g. 10-20 ms + 28 ms watch) preserve exact sample delta.
             const size_t prev = s_ring_prev_w;
             const size_t delta = (w_now - prev) & (ADC_RING_SAMPLES - 1u);
             if (w_now < prev) s_ring_wrapped = true;
@@ -4230,11 +4230,12 @@ adc_trig_result_t adc_capture_triggered(uint chan, size_t n_samples, uint32_t ra
         if (out_trig) *out_trig = pre;
 
         // As adc_capture(): lost conversions, a phantom read, or a conversion
-        // error anywhere in the buffer.
+        // error anywhere in the captured [trig - pre, trig + post) window.
         s_overran = (fcs_run & (ADC_FCS_OVER_BITS | ADC_FCS_UNDER_BITS)) != 0u;
-        for (size_t i = 0; i < CAP; i++) {
-            if (s_buf[i] & 0x8000u) s_overran = true;
-            s_buf[i] &= 0x0FFFu;
+        for (size_t i = 0; i < s_buf_count; i++) {
+            const size_t idx = (s_buf_start + i) & (CAP - 1u);
+            if (s_buf[idx] & 0x8000u) s_overran = true;
+            s_buf[idx] &= 0x0FFFu;
         }
         if (s_overran) fault_raise(FAULT_ADC_OVERRUN);
 

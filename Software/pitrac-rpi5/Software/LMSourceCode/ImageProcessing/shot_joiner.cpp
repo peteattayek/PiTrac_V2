@@ -13,6 +13,9 @@ namespace golf_sim::v4 {
 
 namespace {
 
+constexpr int kFaultCamTimeout = 9;  // LINK_STATUS fault_code (safe_state.h)
+constexpr char kMissingCameraTimeout[] = "MCU reported CAM_TIMEOUT with missing camera frame(s)";
+
 int64_t DefaultMonotonicMs() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
@@ -102,7 +105,7 @@ bool ShotJoiner::DisarmCleanForSleep(bool disarm_live_strobe, std::string& error
 bool ShotJoiner::MatchesPreArmBaseline(const BoardShotReport& rep) const {
     if (!pre_arm_report_.has_value()) return false;
     const auto& base = *pre_arm_report_;
-    if (rep.shot_seq != base.shot_seq) return false;
+    if (rep.shot_seq != base.shot_seq || rep.mcu_end_name != base.mcu_end_name) return false;
     if (base.board_uid.has_value() && rep.board_uid.has_value() && *base.board_uid != *rep.board_uid) {
         return false;
     }
@@ -315,6 +318,9 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
         start_deadline_if_unset();
         seen_reports_.insert(rep_key);
         rep.host_generation = active_generation_;
+        bundle.event_key = rep.BuildEventKey();
+        bundle.trigger_kind = rep.trigger_kind;
+        bundle.strobe_mode = rep.strobe_mode;
         bundle.report = std::move(rep);
         return false;
     };
@@ -405,13 +411,12 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
         //    no-extra-queued-frames BEFORE returning kJoinedClean!
         if (bundle.cam0_frame.has_value() && bundle.cam1_frame.has_value() && bundle.report.has_value()) {
             const auto& r = *bundle.report;
-            bundle.trigger_kind = r.trigger_kind;
-            bundle.strobe_mode = r.strobe_mode;
-            bundle.event_key = r.BuildEventKey();
 
-            // 4a. Enforce absolute join deadline BEFORE committing kJoinedClean.
+            // 4a. A late DONE tuple cannot commit. A late non-DONE tuple still
+            // needs the stronger reset in 4b, not a generic drain-only timeout.
             const int64_t commit_now_ms = clock_ms_();
-            if (join_deadline_ms.has_value() && commit_now_ms >= *join_deadline_ms) {
+            if (r.cam_outcome == CamHandshakeOutcome::kDone &&
+                join_deadline_ms.has_value() && commit_now_ms >= *join_deadline_ms) {
                 bundle.outcome = JoinOutcome::kTimeoutMissingInputs;
                 bundle.reason = "Bounded join deadline expired before 3-input tuple completed";
                 bundle.cam0_frame.reset();
@@ -420,10 +425,17 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                 return bundle;
             }
 
-            // 4b. Never publish if report recorded CAM_TIMEOUT, even if frames arrived!
+            // 4b. Never publish if report recorded non-DONE cam_outcome, even if frames arrived!
             if (r.cam_outcome != CamHandshakeOutcome::kDone) {
-                bundle.outcome = JoinOutcome::kCameraTimeoutReported;
-                bundle.reason = "MCU report recorded non-DONE cam_outcome (CAM_TIMEOUT/ABORT/ENGINE)";
+                if (r.cam_outcome == CamHandshakeOutcome::kTimeout) {
+                    bundle.outcome = JoinOutcome::kCameraTimeoutReported;
+                    bundle.reason = "MCU reported CAM_TIMEOUT despite camera frames arriving";
+                } else {
+                    bundle.outcome = JoinOutcome::kShotRefusedOrAborted;
+                    const std::string end_label =
+                        r.mcu_end_name.empty() ? "REFUSED/ABORTED/ENGINE" : r.mcu_end_name;
+                    bundle.reason = "MCU reported " + end_label + " despite camera frames arriving";
+                }
                 bundle.requires_full_stream_reset = true;
                 bundle.cam0_frame.reset();
                 bundle.cam1_frame.reset();
@@ -582,29 +594,34 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
 
         // 5. Low-rate reconciliation heartbeat (closes missed-IRQ + zero-frames gap!)
         const int64_t now2_ms = clock_ms_();
-        if (now2_ms - last_heartbeat_ms >= cfg_.heartbeat_interval_ms) {
+        // Don't infer a harmless refusal from a previous transport epoch. Check
+        // immediately before the final queue probes, even on short join budgets.
+        const bool verify_refusal = join_deadline_ms && now2_ms >= *join_deadline_ms &&
+            !bundle.cam0_frame && !bundle.cam1_frame && bundle.report &&
+            bundle.report->cam_outcome == CamHandshakeOutcome::kAborted;
+        if (verify_refusal || now2_ms - last_heartbeat_ms >= cfg_.heartbeat_interval_ms) {
             last_heartbeat_ms = now2_ms;
             BoardStatusSnapshot st{};
-            if (board_.IsLeaseLost() || !board_.PollFreshStatus(st) ||
-                !st.reachable || st.stale || st.fault_code != 0 || st.reconcile_required) {
+            const bool fresh = !board_.IsLeaseLost() && board_.PollFreshStatus(st) && st.reachable && !st.stale;
+            if (!fresh || st.fault_code != 0 || st.reconcile_required ||
+                (has_transport_epoch_ && st.transport_epoch != last_transport_epoch_) ||
+                st.ticket_session != expected_ticket_session_) {
                 bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
-                bundle.reason = "Board unreachable, stale, faulted, or requires reconcile during armed wait";
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
-                LatchAmbiguity(true);
-                return bundle;
-            }
-            if (has_transport_epoch_ && st.transport_epoch != last_transport_epoch_) {
-                bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
-                bundle.reason = "Daemon/UART transport epoch changed (restart) while armed";
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
-                LatchAmbiguity(true);
-                return bundle;
-            }
-            if (st.ticket_session != expected_ticket_session_) {
-                bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
-                bundle.reason = "Board ticket_session changed while armed";
+                if (fresh && has_transport_epoch_ && st.transport_epoch != last_transport_epoch_) {
+                    bundle.reason = "Daemon/UART transport epoch changed (restart) while armed";
+                } else if (fresh && st.ticket_session != expected_ticket_session_) {
+                    bundle.reason = "Board ticket_session changed while armed";
+                } else if (fresh && st.fault_code == kFaultCamTimeout && bundle.report &&
+                           bundle.report->cam_outcome == CamHandshakeOutcome::kTimeout &&
+                           st.ticket_session == bundle.report->mcu_session) {
+                    // Firmware latches this fault before posting CAM_TIMEOUT.
+                    // Keep that diagnosis without bypassing disarm or reconciliation.
+                    bundle.outcome = JoinOutcome::kCameraTimeoutReported;
+                    bundle.reason = kMissingCameraTimeout;
+                } else {
+                    bundle.reason = "Board unreachable, stale, faulted, or requires reconcile during armed wait";
+                }
+                bundle.requires_full_stream_reset = true;
                 bundle.cam0_frame.reset();
                 bundle.cam1_frame.reset();
                 LatchAmbiguity(true);
@@ -633,9 +650,53 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                 bundle.outcome = JoinOutcome::kBoardDisarmedWithoutFrames;
                 bundle.reason = "Reconciliation heartbeat observed MCU disarmed with zero frames and no report";
             } else if (bundle.report.has_value() && bundle.report->cam_outcome != CamHandshakeOutcome::kDone) {
-                bundle.outcome = JoinOutcome::kCameraTimeoutReported;
-                bundle.reason = "MCU reported CAM_TIMEOUT with missing camera frame(s)";
-                bundle.requires_full_stream_reset = true;
+                const auto& r = *bundle.report;
+                bool has_any_frame = bundle.cam0_frame.has_value() || bundle.cam1_frame.has_value();
+                if (!has_any_frame && r.cam_outcome == CamHandshakeOutcome::kAborted) {
+                    // Non-blocking final probe so a frame arriving right at deadline still escalates fail-safe.
+                    RawFrame stray0{}, stray1{};
+                    const bool stray0_ok = backend_.PollAndDequeue(CameraRole::kCam0, 0, stray0);
+                    const bool stray1_ok = backend_.PollAndDequeue(CameraRole::kCam1, 0, stray1);
+                    if (stray0_ok || stray1_ok) {
+                        has_any_frame = true;
+                    }
+                }
+                if (r.cam_outcome == CamHandshakeOutcome::kTimeout) {
+                    bundle.outcome = JoinOutcome::kCameraTimeoutReported;
+                    bundle.reason = kMissingCameraTimeout;
+                    bundle.requires_full_stream_reset = true;
+                } else if (r.cam_outcome == CamHandshakeOutcome::kAborted) {
+                    bundle.outcome = JoinOutcome::kShotRefusedOrAborted;
+                    const std::string end_label =
+                        r.mcu_end_name.empty() ? "REFUSED/ABORTED" : r.mcu_end_name;
+                    // LINK_SHOT_F_LIVE is emission evidence, not the requested
+                    // mode. Unfired LIVE arms legitimately return live=false.
+                    const bool identity_mismatch =
+                        (expected_ticket_session_.has_value() && r.mcu_session != *expected_ticket_session_) ||
+                        (r.echoed_host_generation && *r.echoed_host_generation != active_generation_) ||
+                        (r.shot_ext && r.shot_ext->boot_session_id != r.mcu_session) ||
+                        (pre_arm_report_ && pre_arm_report_->board_uid && r.board_uid &&
+                         r.board_uid != pre_arm_report_->board_uid) ||
+                        (expected_strobe_mode_ == StrobeMode::kDry && r.strobe_mode == StrobeMode::kLive);
+                    if (!has_any_frame && !identity_mismatch) {
+                        bundle.reason = "MCU reported " + end_label + " without camera frames";
+                        bundle.requires_full_stream_reset = false;
+                    } else {
+                        bundle.reason = "MCU reported " + end_label +
+                                        (has_any_frame ? " with partial camera frame(s)"
+                                                       : " without camera frames (identity mismatch)");
+                        bundle.requires_full_stream_reset = true;
+                    }
+                } else {
+                    bundle.outcome = JoinOutcome::kShotRefusedOrAborted;
+                    const std::string end_label =
+                        r.mcu_end_name.empty()
+                            ? (r.cam_outcome == CamHandshakeOutcome::kEngineError ? "ENGINE" : "UNKNOWN")
+                            : r.mcu_end_name;
+                    bundle.reason = "MCU reported " + end_label +
+                                    (has_any_frame ? " with partial camera frame(s)" : " without camera frames");
+                    bundle.requires_full_stream_reset = true;
+                }
             } else {
                 bundle.outcome = JoinOutcome::kTimeoutMissingInputs;
                 bundle.reason = "Bounded join deadline expired with incomplete {CAM0, CAM1, Report} tuple";

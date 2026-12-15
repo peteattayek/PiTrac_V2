@@ -728,6 +728,207 @@ class TestPitracBoarddM1(unittest.TestCase):
         self.assertEqual(board.executed_commands, ["strobe live", "shot", "beam", "shot cfg clip hybrid",
                                                    "shot mic off", "detect path 40.79", "shot cfg"])
 
+    def test_optical_pilot_rejects_stale_gaps_and_wrong_field_ack(self) -> None:
+        board = FakeBoardPort(proto=5, version=(1 << 16) | 74)
+        core = BoardDaemonCore(lambda: pl.Link(board, timeout=0.02, tries=2), self.state_dir / "pilot_ack")
+        core.connect_and_reconcile()
+        lease = core.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})
+        self.assertTrue(lease["ok"], lease)
+        board.cli_overrides.update({
+            "shot": "shot state : IDLE (dry)\n",
+            "beam": "beam     : off\n",
+            "shot pat gaps default": "gaps(4)  : 64.0 72.0 108.0 68.0 mm\n",
+            # Firmware 1.74 cli.c: only runtime fields (e.g. clip) give this ack, NOT mode.
+            "shot cfg mode lut": "shot cfg updated (runtime-only; not persisted in flash).\n",
+        })
+        for extra, stop_at in (({"gaps_preset": "default"}, "shot pat gaps default"), ({}, "shot cfg mode lut")):
+            board.executed_commands.clear()
+            params = {"confirm_optical_pilot": True, "path_hundredths_mm": 3800, "pattern_mode": "lut", **extra}
+            res = core.handle_request(self.web, {"op": "configure_optical_pilot", "params": params})
+            self.assertEqual(res["error"], "PILOT_UNVERIFIED")
+            self.assertEqual(board.executed_commands[-1], stop_at)
+        for preset, gaps in (("alt_56", "56 98 65 79"), ("alt_53", "53 99 64 78")):
+            command = f"shot pat gaps {gaps}"
+            values = " ".join(f"{n}.0" for n in gaps.split())
+            for bad in (f"gaps(5)  : {values} 60.0 mm", f"gaps(4)  : {values} 60.0 mm",
+                        f"gaps(3)  : {values} mm", f"gaps(4)  : {values}"):
+                with self.subTest(preset=preset, readback=bad):
+                    board.cli_overrides[command] = bad + "\n"
+                    params = {"confirm_optical_pilot": True, "gaps_preset": preset, "pattern_mode": "lut"}
+                    res = core.handle_request(self.web, {"op": "configure_optical_pilot", "params": params})
+                    self.assertEqual(res.get("error"), "PILOT_UNVERIFIED", res)
+                    self.assertEqual(board.executed_commands[-1], command)
+
+    def test_optical_pilot_short_preset_and_lut_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            b174 = V174FakeBoardPort()
+            b174.short_spacing_mm = 50.0  # pre-set uniform spacing to verify reset to 0
+            core = BoardDaemonCore(lambda: pl.Link(b174, timeout=0.02, tries=2), pathlib.Path(td))
+            core.connect_and_reconcile()
+            lease = core.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})
+            self.assertTrue(lease["ok"], lease)
+
+            # Reject invalid gaps_preset / pattern_mode / short_* combinations without touching UART
+            b174.executed_commands.clear()
+            bad_params = [
+                {"confirm_optical_pilot": True, "path_hundredths_mm": 3800, "gaps_preset": "bogus"},
+                {"confirm_optical_pilot": True, "path_hundredths_mm": 3800, "pattern_mode": "mixed"},
+                {"confirm_optical_pilot": True, "path_hundredths_mm": 3800, "short_width_us": 20},
+                {"confirm_optical_pilot": True, "path_hundredths_mm": 3800, "short_count": 5},
+                {"confirm_optical_pilot": True, "path_hundredths_mm": 3800, "pattern_mode": "lut", "short_width_us": 20},
+                {"confirm_optical_pilot": True, "path_hundredths_mm": 3800, "pattern_mode": "short", "short_width_us": 4},
+                {"confirm_optical_pilot": True, "path_hundredths_mm": 3800, "pattern_mode": "short", "short_width_us": 101},
+                {"confirm_optical_pilot": True, "path_hundredths_mm": 3800, "pattern_mode": "short", "short_width_us": True},
+                {"confirm_optical_pilot": True, "path_hundredths_mm": 3800, "pattern_mode": "short", "short_count": 1},
+                {"confirm_optical_pilot": True, "path_hundredths_mm": 3800, "pattern_mode": "short", "short_count": 11},
+                {"confirm_optical_pilot": True, "path_hundredths_mm": 3800, "pattern_mode": "short", "short_count": True},
+            ]
+            for bp in bad_params:
+                res_bad = core.handle_request(self.web, {"op": "configure_optical_pilot", "params": bp})
+                self.assertEqual(res_bad["error"], "INVALID_PARAMS", bp)
+            self.assertEqual(b174.executed_commands, [])
+
+            # Apply new Board v4 Optical Pilot SHORT preset (5x20us, wide_halfball, 38.00mm)
+            res_short = core.handle_request(
+                self.web,
+                {
+                    "op": "configure_optical_pilot",
+                    "params": {
+                        "confirm_optical_pilot": True,
+                        "path_hundredths_mm": 3800,
+                        "gaps_preset": "wide_halfball",
+                        "pattern_mode": "short",
+                        "short_width_us": 20,
+                        "short_count": 5,
+                    },
+                },
+            )
+            self.assertTrue(res_short["ok"], res_short)
+            self.assertEqual(
+                b174.executed_commands,
+                [
+                    "strobe live",
+                    "shot",
+                    "beam",
+                    "shot pat gaps 64 72 108 68",
+                    "shot pat short_count 5",
+                    "shot pat short_w 20",
+                    "shot pat short_spacing_mm 0",
+                    "shot cfg mode short",
+                    "shot cfg clip hybrid",
+                    "shot mic off",
+                    "detect path 38.00",
+                    "shot cfg",
+                ],
+            )
+            self.assertEqual(b174.gaps_mm, [64.0, 72.0, 108.0, 68.0])
+            self.assertEqual(b174.pattern_mode, "short")
+            self.assertEqual(b174.short_count, 5)
+            self.assertEqual(b174.short_w, 20)
+            self.assertEqual(b174.short_spacing_mm, 0.0)
+            self.assertIn("mode=short", res_short["data"]["output"])
+            self.assertIn("path=38.00 mm", res_short["data"]["output"])
+
+            # Daemon defaults also apply to direct IPC callers (38.00 mm, 5 x 20 us).
+            b174.executed_commands.clear()
+            res_def = core.handle_request(
+                self.web,
+                {
+                    "op": "configure_optical_pilot",
+                    "params": {
+                        "confirm_optical_pilot": True,
+                        "pattern_mode": "short",
+                    },
+                },
+            )
+            self.assertTrue(res_def["ok"], res_def)
+            self.assertIn("detect path 38.00", b174.executed_commands)
+            self.assertIn("shot pat short_count 5", b174.executed_commands)
+
+            # Alternating 2a gap presets: alt_56 [56, 98, 65, 79] and alt_53 [53, 99, 64, 78]
+            for preset_name, expected_cmd, expected_gaps in (
+                ("alt_56", "shot pat gaps 56 98 65 79", [56.0, 98.0, 65.0, 79.0]),
+                ("alt_53", "shot pat gaps 53 99 64 78", [53.0, 99.0, 64.0, 78.0]),
+            ):
+                b174.executed_commands.clear()
+                res_alt = core.handle_request(
+                    self.web,
+                    {
+                        "op": "configure_optical_pilot",
+                        "params": {
+                            "confirm_optical_pilot": True,
+                            "path_hundredths_mm": 3800,
+                            "gaps_preset": preset_name,
+                            "pattern_mode": "short",
+                            "short_width_us": 20,
+                            "short_count": 5,
+                        },
+                    },
+                )
+                self.assertTrue(res_alt["ok"], (preset_name, res_alt))
+                self.assertIn(expected_cmd, b174.executed_commands)
+                self.assertEqual(b174.gaps_mm, expected_gaps)
+                self.assertEqual(res_alt["data"]["gaps_preset"], preset_name)
+            self.assertIn("shot pat short_w 20", b174.executed_commands)
+            self.assertIn("shot pat short_spacing_mm 0", b174.executed_commands)
+
+            # Firmware restores all nine gaps, not just the first four used by five flashes.
+            b174.executed_commands.clear()
+            res_lut = core.handle_request(
+                self.web,
+                {
+                    "op": "configure_optical_pilot",
+                    "params": {
+                        "confirm_optical_pilot": True,
+                        "path_hundredths_mm": 3800,
+                        "gaps_preset": "default",
+                        "pattern_mode": "lut",
+                    },
+                },
+            )
+            self.assertTrue(res_lut["ok"], res_lut)
+            self.assertEqual(
+                b174.executed_commands,
+                [
+                    "strobe live",
+                    "shot",
+                    "beam",
+                    "shot pat gaps default",
+                    "shot cfg mode lut",
+                    "shot cfg clip hybrid",
+                    "shot mic off",
+                    "detect path 38.00",
+                    "shot cfg",
+                ],
+            )
+            self.assertEqual(b174.gaps_mm, [54.0, 60.0, 96.0, 58.0, 82.0, 64.0, 90.0, 56.0, 76.0])
+            self.assertEqual(b174.pattern_mode, "lut")
+            self.assertIn("mode=lut", res_lut["data"]["output"])
+
+            # Mismatched mode in shot cfg readback must fail closed with PILOT_UNVERIFIED
+            orig_sync = b174._sync_dynamic_cli_overrides
+
+            def stale_lut_sync() -> None:
+                orig_sync()
+                b174.cli_overrides["shot cfg"] = (
+                    "shot cfg : hand=RH mode=lut xref=45.00 mm hpf=track clip=hybrid mic=off path=38.00 mm\n"
+                )
+
+            b174._sync_dynamic_cli_overrides = stale_lut_sync  # type: ignore[method-assign]
+            res_mismatch = core.handle_request(
+                self.web,
+                {
+                    "op": "configure_optical_pilot",
+                    "params": {
+                        "confirm_optical_pilot": True,
+                        "path_hundredths_mm": 3800,
+                        "pattern_mode": "short",
+                    },
+                },
+            )
+            self.assertEqual(res_mismatch["error"], "PILOT_UNVERIFIED")
+            self.assertEqual(b174.executed_commands[-1], "shot cfg")
+
     def test_1_23_capability_gating_blocks_detected_arm_and_live_arm(self) -> None:
         st = self.core.handle_request(self.web, {"op": "get_status"})
         self.assertTrue(st["ok"])
@@ -3853,13 +4054,17 @@ class V174FakeBoardPort(FakeBoardPort):
         self.shot_ext_payload: bytes | None = None
         self.beam_on = False
         self.beam_duty_pct = 25
+        self.pattern_mode = "lut"
+        self.short_count = 5
+        self.short_w = 10
+        self.short_spacing_mm = 0.0
         self.clip_mode = "lut"
         self.detect_path_mm = 39.90
         self.mic_mode = "off"
         self.mic_pat = "driver"
         self.custom_rises: list[int] = []
         self.custom_widths: list[int] = []
-        self.gaps_mm = [54.0, 60.0, 96.0, 58.0]
+        self.gaps_mm = [54.0, 60.0, 96.0, 58.0, 82.0, 64.0, 90.0, 56.0, 76.0]
         self.live_armed = False
         self.solved_level = 437
         self.cli_overrides.update(
@@ -3899,7 +4104,7 @@ class V174FakeBoardPort(FakeBoardPort):
         self.cli_overrides["shot pat custom"] = self._custom_summary()
         self.cli_overrides["shot mic"] = f"mic mode   : {self._mic_field()}\n"
         self.cli_overrides["shot cfg"] = (
-            f"shot cfg : hand=RH mode=lut xref=45.00 mm hpf=track clip={self.clip_mode} "
+            f"shot cfg : hand=RH mode={self.pattern_mode} xref=45.00 mm hpf=track clip={self.clip_mode} "
             f"mic={self._mic_field()} path={self.detect_path_mm:.2f} mm\n"
         )
 
@@ -3947,11 +4152,23 @@ class V174FakeBoardPort(FakeBoardPort):
                 "shot mic",
                 "shot pat custom",
                 "shot cfg clip hybrid",
+                "shot cfg mode short",
+                "shot cfg mode lut",
                 "shot mic off",
                 "shot pat gaps default",
                 "strobe live on confirm",
                 "strobe live off",
-            ) or line.startswith(("beam duty ", "detect path ", "shot pat custom ", "shot pat gaps ", "shot mic only ", "shot mic thresh ")):
+            ) or line.startswith((
+                "beam duty ",
+                "detect path ",
+                "shot pat custom ",
+                "shot pat gaps ",
+                "shot pat short_count ",
+                "shot pat short_w ",
+                "shot pat short_spacing_mm ",
+                "shot mic only ",
+                "shot mic thresh ",
+            )):
                 self._sync_dynamic_cli_overrides()
                 if line == "beam on":
                     self.beam_on = True
@@ -3988,6 +4205,18 @@ class V174FakeBoardPort(FakeBoardPort):
                 elif line == "shot cfg clip hybrid":
                     self.clip_mode = "hybrid"
                     self.cli_overrides[line] = "shot cfg updated (runtime-only; not persisted in flash).\n"
+                elif line in ("shot cfg mode short", "shot cfg mode lut"):
+                    self.pattern_mode = line.split()[-1]
+                    self.cli_overrides[line] = "shot cfg updated (use 'cfg save' when quiet to persist).\n"
+                elif line.startswith("shot pat short_count "):
+                    self.short_count = int(line.split()[-1])
+                    self.cli_overrides[line] = f"shot param updated (runtime-only): short_count={self.short_count}\n"
+                elif line.startswith("shot pat short_w "):
+                    self.short_w = int(line.split()[-1])
+                    self.cli_overrides[line] = f"shot param updated (runtime-only): short_w={self.short_w}\n"
+                elif line.startswith("shot pat short_spacing_mm "):
+                    self.short_spacing_mm = float(line.split()[-1])
+                    self.cli_overrides[line] = f"shot param updated (runtime-only): short_spacing_mm={self.short_spacing_mm:.2f}\n"
                 elif line == "shot mic off":
                     self.mic_mode = "off"
                     self.cli_overrides[line] = "shot mic updated (runtime-only): off\n"
@@ -4004,11 +4233,11 @@ class V174FakeBoardPort(FakeBoardPort):
                 elif line.startswith("detect path "):
                     self.detect_path_mm = float(line.split()[-1])
                     self.cli_overrides[line] = f"beam path <- {self.detect_path_mm:.2f} mm\n"
-                elif line == "shot pat gaps default":
-                    self.gaps_mm = [54.0, 60.0, 96.0, 58.0]
-                    self.cli_overrides[line] = "gaps(4)  : 54.0 60.0 96.0 58.0 mm\n"
                 elif line.startswith("shot pat gaps "):
-                    self.gaps_mm = [float(tok) for tok in line.split()[3:]]
+                    if line == "shot pat gaps default":
+                        self.gaps_mm = [54.0, 60.0, 96.0, 58.0, 82.0, 64.0, 90.0, 56.0, 76.0]
+                    else:
+                        self.gaps_mm = [float(tok) for tok in line.split()[3:]]
                     self.cli_overrides[line] = "gaps(%d)  : %s mm\n" % (
                         len(self.gaps_mm),
                         " ".join(f"{g:.1f}" for g in self.gaps_mm),
@@ -4646,6 +4875,69 @@ class TestFirmwareV174AdditiveOpcodes(unittest.TestCase):
             self.assertIn("shot pat custom add 3410 10 6950 10 7230 10", b174.executed_commands)
             self.assertIn("shot mic only custom", b174.executed_commands)
             self.assertIn("shot mic thresh 90 6", b174.executed_commands)
+
+            # SW-4: Verify t1_a_20us (13 x 20 us, identical rise times, span=34880 us, all CLI lines < 96 chars)
+            b174.executed_commands.clear()
+            res_mic20 = core.handle_request(
+                self.web,
+                {"op": "configure_mic_only", "params": {"confirm_mic_only": True, "preset": "t1_a_20us"}},
+            )
+            self.assertTrue(res_mic20["ok"], res_mic20)
+            self.assertTrue(res_mic20["data"]["beam_off"])
+            self.assertEqual(res_mic20["data"]["preset"], "t1_a_20us")
+            self.assertEqual(res_mic20["data"]["pattern"], "custom")
+            self.assertEqual(len(b174.custom_widths), 13)
+            self.assertTrue(all(w == 20 for w in b174.custom_widths), b174.custom_widths)
+            self.assertEqual(
+                b174.custom_rises,
+                [0, 820, 1630, 2690, 3890, 5900, 8430, 10250, 12600, 17240, 20660, 27620, 34860],
+            )
+            expected_20us_cmds = (
+                "shot pat custom 20 800 20 790 20 1040 20 1180 20 1990 20",
+                "shot pat custom add 2510 20 1800 20 2330 20 4620 20",
+                "shot pat custom add 3400 20 6940 20 7220 20",
+            )
+            for cmd in expected_20us_cmds:
+                self.assertLess(len(cmd), 96)
+                self.assertIn(cmd, b174.executed_commands)
+            self.assertIn("count=13 span=34880 us", res_mic20["data"]["custom_output"])
+            self.assertIn("34860(20)", res_mic20["data"]["custom_output"])
+            # Same count, span and last pulse, wrong interior pulse: not the requested pattern.
+            original_summary = b174._custom_summary
+            b174._custom_summary = lambda: original_summary().replace("8430(20)", "8440(20)")
+            try:
+                bad_readback = core.handle_request(
+                    self.web,
+                    {"op": "configure_mic_only", "params": {"confirm_mic_only": True, "preset": "t1_a_20us"}},
+                )
+                self.assertEqual(bad_readback.get("error"), "PILOT_UNVERIFIED")
+            finally:
+                b174._custom_summary = original_summary
+
+            # SW-4: Verify pitrac_link.show_shot_last prints '>28 ms' (not stale '>30 ms') for unwatched pulses.
+            import io
+            from types import SimpleNamespace
+            from unittest.mock import patch as _patch
+
+            fake_report = {
+                "seq": 5, "test": False, "probe": False, "mic_backup": False, "end_name": "FIRED",
+                "t_ms": 1000, "cmp_transit_us": 500, "adc_transit_ns": 500000, "adc_peak": 3000,
+                "adc_baseline": 50, "adc_sat_samples": 0, "quality": 0, "speed_mps": 35.0,
+                "speed_valid": True, "hand": "RH", "pattern_mode": "short", "lut_bin": None,
+                "lut_flags": 0, "used_fallback": False, "interval_uncertain": False,
+                "first_delay_us": 0, "late": False, "t_cam_ns": 100000, "live": True,
+                "pulses": [
+                    {"t_rise_us": 0, "width_us": 20, "peak_ma": 9000},
+                    {"t_rise_us": 34860, "width_us": 20, "peak_ma": pl.SHOT_PEAK_UNWATCHED},
+                ],
+            }
+            fake_link = SimpleNamespace(shot_report=lambda stop=None: fake_report)
+            buf = io.StringIO()
+            with _patch.object(pl, "decide", lambda code: None), _patch.object(pl, "_out", lambda s: buf.write(s + "\n")):
+                pl.show_shot_last(fake_link, SimpleNamespace(json=False))
+            rendered = buf.getvalue()
+            self.assertIn("peak=unwatched (>28 ms)", rendered)
+            self.assertNotIn(">30 ms", rendered)
 
             # Configure optical pilot with T1-OPT gaps preset as well
             res_opt = core.handle_request(

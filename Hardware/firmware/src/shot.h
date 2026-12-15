@@ -28,7 +28,7 @@
 //     `detect arm`). Plain `shot arm` stays strictly DRY ONLY (refused while
 //     live strobe mode is armed); explicit `shot arm live` enters monitored
 //     HPF_TRACK baseline settling (`SHOT_SETTLING`), then fires a two-phase
-//     live burst (first 30 ms watched on ADC0 in `ADC_MODE_BURST` with
+//     live burst (first 28 ms watched on ADC0 in `ADC_MODE_BURST` with
 //     hardware-bounded IDLE handoff, optional unwatched tail up to 150 ms
 //     authorized only after Phase A passes `STROBE_VERDICT_OK` and
 //     schedule-matched load proof).
@@ -256,6 +256,7 @@ typedef struct {
     uint16_t thr_peak;       // active peak threshold (codes)
     uint16_t thr_pre;        // active pre-onset threshold (codes)
     uint16_t last_peak_dev;  // peak deviation of most recent accepted onset (codes)
+    uint16_t max_dev;        // max |v - baseline| over valid ch7 samples after ready==true in SHOT_MIC_BACKUP/ONLY (reset on new arm, retained across shot end & disarm)
     uint32_t onsets;         // qualifying sharp transients observed in armed session
     uint32_t slow_rejected;  // slow ramps rejected (> rise_max_us) in armed session
 } shot_mic_diag_t;
@@ -587,7 +588,7 @@ typedef struct {
     uint32_t              trigger_latency_us;   // onset/fall -> SHOT_TRIGGERED us (0xFFFFFFFF if N/A)
     uint32_t              recovery_ms;          // prior shot end -> READY ms (0xFFFFFFFF if N/A)
     uint16_t              evidence_flags;       // LINK_SHOT_EXT evidence_flags bitmask
-    uint16_t              watched_pulse_mask;   // bit k = 1 iff pulse k was watched (<= 30 ms LIVE)
+    uint16_t              watched_pulse_mask;   // bit k = 1 iff pulse k was watched (<= 28 ms LIVE)
     uint16_t              unwatched_pulse_mask; // bit k = 1 iff pulse k was unwatched Phase B tail
     uint8_t               n_pulses_watched;
     uint8_t               n_pulses_unwatched;

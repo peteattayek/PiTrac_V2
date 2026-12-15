@@ -210,6 +210,7 @@ void pio_sm_set_enabled(PIO p, uint sm, bool en) {
 }
 void pio_sm_clear_fifos(PIO p, uint sm) { g_pio_tx[blk(p)][sm] = 0u; g_pio_rx_n[blk(p)][sm] = 0u; }
 void pio_sm_restart(PIO p, uint sm) { (void)p; (void)sm; }
+void pio_sm_clkdiv_restart(PIO p, uint sm) { (void)p; (void)sm; }
 uint pio_encode_jmp(uint addr) { return addr & 31u; }
 void pio_sm_exec(PIO p, uint sm, uint instr) { g_pio_pc[blk(p)][sm] = instr & 31u; }
 void pio_sm_set_pins_with_mask(PIO p, uint sm, uint32_t v, uint32_t m) { (void)p; (void)sm; (void)v; (void)m; }
@@ -808,6 +809,12 @@ static bool v132_n2_n4_cam_profile_text_and_strobe_prof_lut(void) {
     print_shot(&live_result);
     CHECK(strstr(g_out, "strobe   : LIVE profile ") != NULL);
     CHECK(strstr(g_out, "DRY profile") == NULL);
+
+    live_result.end = SHOT_END_ABORTED;
+    live_result.strobe.tail_cut_reason = STROBE_TAIL_CUT_IRQ_END;
+    out_clear();
+    print_shot(&live_result);
+    CHECK(strstr(g_out, "tail_cut=6") != NULL);
 
     // V132-N4: Missing bins (`3.0` below 4 m/s and `96.0` above 95 m/s in the 12 deg LUT)
     // print applied=none attempted=<bin>, NOT 255!
@@ -1581,6 +1588,7 @@ static bool v172_cli_mic_backup_probe_and_live_allowlist(void) {
     CHECK(strstr(g_out, "REFUSED") != NULL && shot_cfg()->mic_mode == SHOT_MIC_BACKUP);
     run_cli("shot mic");
     CHECK(strstr(g_out, "mic armed  :") != NULL);
+    CHECK(strstr(g_out, "slow_rej=0 max_dev=0\n") != NULL);
     CHECK(shot_arm(false));
 
     // 2. 1.72-C: `strobe prof lut 1.5 rh` and `3.55 rh` preview 6-pulse 35 us putter!
@@ -1938,18 +1946,19 @@ static bool v173_inspector_uses_selected_train(void) {
 
 static bool v173_custom_tail_admission(void) {
     boot_all();
-    // At 30 ms the watch freezes; the first tail rise (including 4 us startup)
-    // must be >= 32 ms. Exactly one microsecond earlier can never fire live.
-    run_cli("shot pat custom 10 31985 10");
+    // At 28 ms the watch freezes; with STROBE_LIVE_TAIL_MIN_SLACK_US = 6,000 us
+    // the first tail rise (including 4 us startup) must be >= 34 ms (t_rise >= 33,996).
+    // Exactly one microsecond earlier can never fire live.
+    run_cli("shot pat custom 10 33985 10");
     CHECK(strstr(g_out, "ERR:") && !shot_custom_valid());
     run_cli("shot mic backup 500 custom");
     CHECK(strstr(g_out, "REFUSED:") && shot_cfg()->mic_mode != SHOT_MIC_BACKUP);
-    run_cli("shot pat custom 10 31986 10");
-    CHECK(shot_custom_valid() && shot_cfg()->custom.t_rise_us[1] == 31996u);
+    run_cli("shot pat custom 10 33986 10");
+    CHECK(shot_custom_valid() && shot_cfg()->custom.t_rise_us[1] == 33996u);
     run_cli("shot mic backup 500 custom");
     CHECK(shot_cfg()->mic_mode == SHOT_MIC_BACKUP);
-    run_cli("shot pat custom 10 30100 10");
-    CHECK(strstr(g_out, "ERR:") && shot_cfg()->custom.t_rise_us[1] == 31996u);
+    run_cli("shot pat custom 10 28100 10");
+    CHECK(strstr(g_out, "ERR:") && shot_cfg()->custom.t_rise_us[1] == 33996u);
     return true;
 }
 
@@ -2012,7 +2021,7 @@ static bool v174_rev07_custom_cli_and_mic_only_t1a(void) {
     CHECK(strobe_live_watch_plan(cp->t_rise_us, cp->width_us, cp->gap_us, cp->count,
                                  strobe_profile_duration_us(cp), STROBE_LIVE_WATCH_MAX_US, &wp));
     CHECK(!wp.full_burst && wp.n_watched == 12u && wp.next_unwatched_rise_us == 34864u);
-    CHECK(wp.next_unwatched_rise_us - wp.freeze_rel_us == 4864u);
+    CHECK(wp.next_unwatched_rise_us - wp.freeze_rel_us == 6864u);
 
     // 4. Select optical CUSTOM -> `shot pat custom clear` MUST refuse!
     run_cli("shot cfg mode custom");

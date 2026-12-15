@@ -181,6 +181,23 @@ struct BoardV4SessionHooks {
         const Vec3d& view_offset_1_deg,
         const Vec3d& view_offset_2_deg,
         const Mat3d* seed_R_mid)>;
+    using BundleSpinUniquenessFn = std::function<SpinUniquenessOutput(
+        const JoinedShotBundle&,
+        CameraRole,
+        const BallDetection2D&,
+        const BallDetection2D&,
+        const Vec3d& view_offset_1_deg,
+        const Vec3d& view_offset_2_deg,
+        const Mat3d& candidate_R_mid,
+        float candidate_score)>;
+    using BundleSpinBatchScoreFn = std::function<std::vector<float>(
+        const JoinedShotBundle&,
+        CameraRole,
+        const BallDetection2D&,
+        const BallDetection2D&,
+        const Vec3d& view_offset_1_deg,
+        const Vec3d& view_offset_2_deg,
+        const std::vector<Mat3d>& R_mid_candidates)>;
 
     DetectBallsFn detect_balls;
     SaveImagesFn save_images;
@@ -190,6 +207,8 @@ struct BoardV4SessionHooks {
     SameCameraSpinPredictFn spin_predict;
     BundleSpinPredictFn spin_predict_on_bundle;
     BundleSpinWidePredictFn spin_wide_fallback_on_bundle;
+    BundleSpinUniquenessFn spin_uniqueness_on_bundle;
+    BundleSpinBatchScoreFn spin_batch_score_on_bundle;
     ShotJoiner::ShouldStopFn should_stop;
     LogFn log;
     PowerEventFn on_power_event;

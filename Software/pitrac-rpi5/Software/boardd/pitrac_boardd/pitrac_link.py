@@ -1976,7 +1976,7 @@ def show_shot_last(link, args, stop=None):
     _out('pulses   : %d%s' % (len(s['pulses']), ' (dry)' if not s['live'] else ' (LIVE)'))
     for i, p in enumerate(s['pulses']):
         if s['live'] and p['peak_ma'] == SHOT_PEAK_UNWATCHED:
-            _out('  [%2d] +%6d us  w=%3d us  peak=unwatched (>30 ms)'
+            _out('  [%2d] +%6d us  w=%3d us  peak=unwatched (>28 ms)'
                  % (i, p['t_rise_us'], p['width_us']))
         else:
             _out('  [%2d] +%6d us  w=%3d us  peak=%5d mA'

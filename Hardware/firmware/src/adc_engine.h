@@ -658,6 +658,13 @@ float    adc_default_5vin_scale(void);
 // log2 of the buffer size IN BYTES -- what DMA ring mode wants. 16384 samples
 // x 2 bytes = 32768 = 2^15. Keep these two in step.
 #define ADC_CAPTURE_RING_BITS   15
+// Stopping headroom reserved by CLI `capture trig` so DMA conversions retired
+// during capture_wait_poll() -> pitrac_service() and dma_stop_safely() cannot
+// wrap over [trig - pre, trig + post) (2.048 ms @ 500 ksps, 8.192 ms @ 125 ksps,
+// 32.77 ms @ 31.25 ksps). Plain `capture` and direct adc_capture_triggered()
+// callers may still use up to ADC_CAPTURE_MAX_SAMPLES.
+#define ADC_CAPTURE_TRIG_HEADROOM    1024u
+#define ADC_CAPTURE_TRIG_MAX_SAMPLES (ADC_CAPTURE_MAX_SAMPLES - ADC_CAPTURE_TRIG_HEADROOM)
 
 // The sample rates the ADC can be programmed to at its 48 MHz clock: back to
 // back (500 ksps) down to the slowest the 16-bit DIV.INT can count,

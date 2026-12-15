@@ -419,7 +419,7 @@ typedef enum {
     WAVE_BOUNDARY_OVERCURRENT,
     WAVE_MISSING_PULSE0,
     WAVE_OVERCURRENT_AT_PULSE1,
-    WAVE_EXCURSION_29950_13A8,
+    WAVE_EXCURSION_27950_13A8,
     WAVE_OPEN_LOAD,
     WAVE_DARK_GAP_TRANSIENT,
     WAVE_NEAR_EDGE_40US_TRANSIENT,
@@ -533,7 +533,9 @@ static uint16_t synth_burst_sample(uint64_t t_us) {
         return amps_to_code_u16(a, g_burst_base_code);
     }
 
-    if (g_wave_fault == WAVE_EXCURSION_29950_13A8 && rel >= 29950u && rel < 29980u) {
+    if (g_wave_fault == WAVE_EXCURSION_27950_13A8 &&
+        rel >= (uint64_t)(STROBE_LIVE_WATCH_MAX_US - 50u) &&
+        rel < (uint64_t)(STROBE_LIVE_WATCH_MAX_US - 20u)) {
         return amps_to_code_u16(13.8f, g_burst_base_code);
     }
     if (g_wave_fault == WAVE_DARK_GAP_TRANSIENT) {
@@ -790,13 +792,34 @@ int  pio_add_program(PIO p, const pio_program_t *prog) { (void)p; return 32 - (i
 int  pio_add_program_at_offset(PIO p, const pio_program_t *prog, uint off) { (void)p; (void)prog; return (int)off; }
 static void cam_rx_push(uint32_t w);
 
+static uint32_t g_pio0_clkdiv_restarts = 0u;
+static uint32_t g_pio0_words[36];
+static size_t   g_pio0_words_n = 0u;
+static uint64_t g_pio0_enable_us = 0u;
+static uint32_t g_pio0_feed_delay_us;
+static bool     g_end_at_clkdiv_restart;
+static unsigned g_pio0_stop_pending;
+static uint32_t g_phase_a_analysis_us;
+static uint64_t g_end_after_irq0_read_us;
+
 void pio_sm_set_enabled(PIO p, uint sm, bool en) {
     if (en && p == PIO_BLK_CAMERA && sm == PIO_SM_CAMERA) g_cam_sm_enable_count++;
+    if (en && blk(p) == 0u && sm == 0u) g_pio0_enable_us = g_now_us;
     g_sm[blk(p)][sm].enabled = en;
     if (en) p->ctrl |= 1u << sm; else p->ctrl &= ~(1u << sm);
 }
-void pio_sm_clear_fifos(PIO p, uint sm) { g_sm[blk(p)][sm].tx = 0; g_sm[blk(p)][sm].rx_n = 0; }
+void pio_sm_clear_fifos(PIO p, uint sm) {
+    g_sm[blk(p)][sm].tx = 0;
+    g_sm[blk(p)][sm].rx_n = 0;
+    if (blk(p) == 0u && sm == 0u) g_pio0_words_n = 0u;
+}
 void pio_sm_restart(PIO p, uint sm) { (void)p; (void)sm; }
+void pio_sm_clkdiv_restart(PIO p, uint sm) {
+    if (blk(p) == 0u && sm == 0u) {
+        g_pio0_clkdiv_restarts++;
+        if (g_end_at_clkdiv_restart) cam_rx_push(CAM_WORD_END);
+    }
+}
 uint pio_encode_jmp(uint addr) { return addr & 31u; }
 void pio_sm_exec(PIO p, uint sm, uint instr) {
     if ((instr >> 13) == 0u) g_sm[blk(p)][sm].pc = instr & 31u;
@@ -813,8 +836,8 @@ uint pio_sm_get_tx_fifo_level(PIO p, uint sm) { return g_sm[blk(p)][sm].tx; }
 uint pio_sm_get_rx_fifo_level(PIO p, uint sm) { return g_sm[blk(p)][sm].rx_n; }
 bool pio_sm_is_rx_fifo_empty(PIO p, uint sm) { return g_sm[blk(p)][sm].rx_n == 0u; }
 void pio_sm_put(PIO p, uint sm, uint32_t d) {
-    (void)d;
     if (blk(p) == 0u && sm == 0u) {
+        if (g_pio0_words_n < count_of(g_pio0_words)) g_pio0_words[g_pio0_words_n++] = d;
         g_pio0_tx_puts++;
         // F6(a) test hook: inject CAM_WORD_END during Phase B TX pushes!
         if (g_inject_end_on_pio0_put) {
@@ -832,7 +855,21 @@ uint32_t pio_sm_get(PIO p, uint sm) {
     s->rx_n--;
     return v;
 }
-bool pio_interrupt_get(PIO p, uint n) { return g_irq[blk(p)][n & 7u]; }
+bool pio_interrupt_get(PIO p, uint n) {
+    const bool seen = g_irq[blk(p)][n & 7u];
+    if (p == pio0 && n == 0u && !seen && g_end_after_irq0_read_us) {
+        // Foreground preempted just after the read. PIO completes one tick
+        // later, then END arrives while the old IRQ0 sample is still false.
+        const uint64_t end = g_end_after_irq0_read_us;
+        g_end_after_irq0_read_us = 0u;
+        sim_advance_us(1u);
+        g_irq[0][0] = true;
+        g_sm[0][0].pc = strobe_tail_CUT_OFFSET;
+        if (end > g_now_us) sim_advance_us(end - g_now_us);
+        cam_rx_push(CAM_WORD_END);
+    }
+    return seen;
+}
 void pio_interrupt_clear(PIO p, uint n) { g_irq[blk(p)][n & 7u] = false; }
 
 static void maybe_fire_pio1_irq0(void) {
@@ -880,7 +917,15 @@ void channel_config_set_dreq(dma_channel_config *c, uint dreq) { (void)c; (void)
 static void channel_config_set_ring(dma_channel_config *c, bool write, uint bits) { (void)c; (void)write; (void)bits; }
 void dma_channel_configure(uint ch, const dma_channel_config *c, volatile void *wa,
                            const volatile void *ra, uint cnt, bool trig) {
-    (void)ch; (void)c; (void)wa; (void)ra; (void)trig;
+    (void)ch; (void)c;
+    // Capture DMA-fed words (> 8) appended to PIO0 SM0 TX stream for pio_sim verification.
+    if (ra && trig && wa == &pio0->txf[0]) {
+        if (g_pio0_feed_delay_us) sim_advance_us(g_pio0_feed_delay_us);
+        const uint32_t *src = (const uint32_t *)ra;
+        for (uint i = 0u; i < cnt && g_pio0_words_n < count_of(g_pio0_words); i++) {
+            g_pio0_words[g_pio0_words_n++] = src[i];
+        }
+    }
     // Pre-fill PIO0 SM0 TX FIFO immediately when strobe configures DMA.
     g_sm[0][0].tx = cnt < 8u ? cnt : 8u;
 }
@@ -962,6 +1007,13 @@ dma_stop_t dma_stop_safely(uint ch) {
 }
 
 void dma_stop_nb_begin(uint ch) {
+    if ((int)ch != s_ring_dma && g_phase_a_analysis_us) {
+        // Charge judgement at Phase A's PIO stop: after the real post-copy
+        // progress refresh, before the production tail supply check.
+        const uint32_t dt = g_phase_a_analysis_us;
+        g_phase_a_analysis_us = 0u;
+        sim_advance_us(dt);
+    }
     if ((int)ch == s_ring_dma && g_fail_ring_dma_stop) {
         mock_dma.ch[ch].ctrl_trig |= DMA_CH0_CTRL_TRIG_BUSY_BITS;
         return;
@@ -970,6 +1022,10 @@ void dma_stop_nb_begin(uint ch) {
 }
 
 bool dma_stop_nb_poll(uint ch, dma_stop_t *out) {
+    if ((int)ch != s_ring_dma && g_pio0_stop_pending) {
+        g_pio0_stop_pending--;
+        return false;
+    }
     if ((int)ch == s_ring_dma && g_fail_ring_dma_stop) return false;
     if ((int)ch == s_ring_dma && g_delay_dma_stop_polls > 0u) {
         g_delay_dma_stop_polls--;
@@ -1008,7 +1064,15 @@ static uint16_t adc_fifo_get(void) {
     }
     return 0u;
 }
+static uint32_t g_burst_switch_delay_us;
 static void adc_select_input(uint ch) {
+    // FW-1: charge setup time after stopping ARMED but before ADC0 and
+    // its DMA ring start. The original ch1-loss alarm is already running.
+    if (ch == ADC_CH_CURRENT && g_burst_switch_delay_us) {
+        const uint32_t dt = g_burst_switch_delay_us;
+        g_burst_switch_delay_us = 0u;
+        sim_advance_us(dt);
+    }
     // V151-F1 + V152-N1 test hook: hold the late in-flight ADC0 word in the
     // modeled peripheral FIFO when adc_select_input(1) runs; it transfers into
     // s_idle_ring[0] when destination DMA starts (shifting 4-ch phase by +1!).
@@ -1037,9 +1101,10 @@ static bool set_rate(uint32_t hz, uint32_t *actual) { if (actual) *actual = hz; 
 static void fifo_clear_sticky(void) { mock_adc.fcs &= ~(ADC_FCS_OVER_BITS | ADC_FCS_UNDER_BITS); }
 // Account for DMA progress during the Bin 4 immutable two-channel copy.
 static unsigned g_slow_copy_reads;
+static uint32_t g_slow_copy_advance_us = 512u;
 static size_t ring_write_index(void) {
     if (g_slow_copy_reads && shot_state() == SHOT_TRIGGERED && --g_slow_copy_reads == 0u)
-        sim_advance_us(512u); // third index read: closing bracket, 256 more raw words
+        sim_advance_us(g_slow_copy_advance_us); // third index read: closing bracket
     if (g_v161_hw_2us_ring && s_ring_on && (s_mode == ADC_MODE_IDLE || s_mode == ADC_MODE_ARMED) &&
         !s_idle_handoff_active && !s_ring_dma_unsafe) {
         if (g_now_us == g_v161_last_snap_us) {
@@ -1378,11 +1443,22 @@ static void reset_all(bool pi_present) {
     g_beam_on = false;
     g_beam_duty = 0.05f;
     g_beam_level = 100u;
+    g_pio0_clkdiv_restarts = 0u;
+    g_pio0_words_n = 0u;
+    g_pio0_enable_us = 0u;
+    g_pio0_feed_delay_us = 0u;
+    g_end_at_clkdiv_restart = false;
+    g_pio0_stop_pending = 0u;
+    g_phase_a_analysis_us = 0u;
+    g_end_after_irq0_read_us = 0u;
     g_detect_armed = false;
     g_detect_shot_mode = false;
     g_hpf_mode = HPF_TRACK;
     g_det_ev_pending = false;
     g_fail_ring_dma_stop = false;
+    g_slow_copy_reads = 0u;
+    g_slow_copy_advance_us = 512u;
+    g_burst_switch_delay_us = 0u;
     g_stall_burst_ring = false;
     g_inject_fcs_over_in_burst = false;
     g_v5_code = 3220u;
@@ -1723,8 +1799,64 @@ static bool trigger_cam_ready_and_open_gate(const strobe_profile_t *expected_pro
     return trigger_cam_ready_and_open_gate_ex(expected_prof, wfault, 0u, 0u, fire_us_out);
 }
 
+static uint64_t burst_stop_alarm_at_us(uint64_t fallback_us) {
+    if (s_burst_stop_alarm >= 0) {
+        for (int i = 0; i < MAX_MOCK_ALARMS; i++) {
+            if (g_alarms[i].active && g_alarms[i].id == s_burst_stop_alarm) {
+                return g_alarms[i].at_us;
+            }
+        }
+    }
+    return fallback_us;
+}
+
+static bool complete_live_profile_from_cam_wait(const strobe_profile_t *prof,
+                                                wave_fault_t wfault) {
+    strobe_watch_plan_t wp;
+    CHECK(strobe_live_watch_plan(prof->t_rise_us, prof->width_us, prof->gap_us, prof->count,
+                                 strobe_profile_duration_us(prof), STROBE_LIVE_WATCH_MAX_US, &wp));
+    uint64_t t_fire = 0u;
+    CHECK(trigger_cam_ready_and_open_gate(prof, wfault, &t_fire));
+    if (wp.full_burst) {
+        const uint32_t dur = strobe_profile_duration_us(prof);
+        sim_advance_us(dur + 20u);
+        g_irq[0][0] = true;
+        pitrac_service();
+        sim_advance_us(STROBE_LIVE_POST_US + CAM_HOLD_MARGIN_US + 50u);
+        pitrac_service();
+    } else {
+        const uint32_t phase_a_end = prof->t_rise_us[wp.n_watched - 1u] +
+                                     prof->width_us[wp.n_watched - 1u] + 20u;
+        sim_advance_us(phase_a_end);
+        g_irq[0][0] = true;
+        pitrac_service();
+        if (t_fire + (uint64_t)wp.freeze_rel_us + 250u > g_now_us) {
+            sim_advance_us((t_fire + (uint64_t)wp.freeze_rel_us + 250u) - g_now_us);
+        }
+        pitrac_service();
+        CHECK(strobe_live_last()->covered && strobe_live_last()->meas.verdict == STROBE_VERDICT_OK);
+        // v1.76: Phase B launches immediately into strobe_tail.pio pre_wait (PC == 0)
+        // with hardware pre-delay D once Phase A is judged OK and supply is healthy.
+        CHECK(g_sm[0][0].enabled && g_sm[0][0].pc == 0u && shot_state() == SHOT_FIRING);
+        CHECK(g_pio0_clkdiv_restarts >= 1u);
+        const uint32_t dur = strobe_profile_duration_us(prof);
+        if (t_fire + (uint64_t)dur + 50u > g_now_us) {
+            sim_advance_serviced_until(t_fire + (uint64_t)dur + 50u);
+        }
+        g_irq[0][0] = true;
+        pitrac_service();
+    }
+    cam_rx_push(CAM_WORD_END);
+    for (int i = 0; i < 16 && shot_state() != SHOT_IDLE; i++) {
+        sim_advance_us(20u);
+        pitrac_service();
+    }
+    g_wave_active = false;
+    return shot_state() == SHOT_IDLE;
+}
+
 // ===========================================================================
-// Test 1: Healthy live detected shot <= 30 ms (42 m/s LUT bin 42)
+// Test 1: Healthy live detected shot <= 28 ms (42 m/s LUT bin 42)
 // ===========================================================================
 static bool wp5_live_short_burst_e2e(void) {
     reset_all(true /* Pi present */);
@@ -1763,7 +1895,7 @@ static bool wp5_live_short_burst_e2e(void) {
         CHECK(shot_state() == SHOT_ARMED && strobe_live_armed());
     }
 
-    // Trigger 20.5 m/s ball (LUT bin 20, 6 pulses, ~11.9 ms <= 30 ms) -> A9 snapshot -> ADC_MODE_BURST -> D2(A) overlapped RING_WAIT!
+    // Trigger 20.5 m/s ball (LUT bin 20, 6 pulses, ~11.9 ms <= 28 ms) -> A9 snapshot -> ADC_MODE_BURST -> D2(A) overlapped RING_WAIT!
     inject_ball_pass(20.5f);
     shot_step();
     CHECK(!beam_enabled() && !detect_armed());
@@ -1786,7 +1918,7 @@ static bool wp5_live_short_burst_e2e(void) {
     uint64_t t_fire = 0u;
     CHECK(trigger_cam_ready_and_open_gate(&pres.profile, WAVE_HEALTHY, &t_fire));
 
-    // Play out entire short burst (<= 30 ms) to IRQ0 + camera END + POST_US!
+    // Play out entire short burst (<= 28 ms) to IRQ0 + camera END + POST_US!
     const uint32_t dur_us = strobe_profile_duration_us(&pres.profile);
     sim_advance_us(dur_us + 2u);
     g_irq[0][0] = true; // STROBE_IRQ0
@@ -1829,7 +1961,7 @@ static bool wp5_live_short_burst_e2e(void) {
 }
 
 // ===========================================================================
-// Test 2: Healthy live detected shot > 30 ms: bin 4 (71.1 ms) AND putter (145 ms)
+// Test 2: Healthy live detected shot > 28 ms: bin 4 (68.6 ms) AND putter (145 ms)
 // ===========================================================================
 static bool run_long_burst_case(bool putter, bool tight_restart, uint32_t timeout_us) {
     reset_all(true);
@@ -1840,7 +1972,7 @@ static bool run_long_burst_case(bool putter, bool tight_restart, uint32_t timeou
     shot_cfg_default(&cfg);
     cfg.cam_timeout_us = timeout_us;
     if (tight_restart) {
-        g_path_mm = 10.5f;
+        g_path_mm = 7.0f;
         cfg.x_ref_mm = 1.0f;
     }
     if (putter) {
@@ -1864,7 +1996,7 @@ static bool run_long_burst_case(bool putter, bool tight_restart, uint32_t timeou
     strobe_info(&si0);
     const float budget_before = si0.budget_used_mc;
 
-    inject_ball_pass(putter ? 20.0f : 4.2f);
+    inject_ball_pass(putter ? (tight_restart ? 12.5f : 20.0f) : 4.2f);
     if (!putter) g_slow_copy_reads = 3u;
     pitrac_service();
     CHECK(g_slow_copy_reads == 0u);
@@ -1885,36 +2017,38 @@ static bool run_long_burst_case(bool putter, bool tight_restart, uint32_t timeou
     CHECK(trigger_cam_ready_and_open_gate(&exp_prof, WAVE_HEALTHY, &t_fire));
 
     // F2 + F3: Even on putter (pulses at 0 and 5 ms, then dark until 35 ms), the
-    // watched window MUST stay open for the FULL 30,000 us (+ 200 us post)!
+    // watched window MUST stay open for the FULL 28,000 us (POST fits inside)!
     // Mid-window (10 ms): still in ADC_MODE_BURST, Phase B NOT loaded!
     sim_advance_us(10000u);
     pitrac_service();
     CHECK(shot_state() == SHOT_FIRING);
     CHECK(adc_engine_mode() == ADC_MODE_BURST);
 
-    // Phase A finishes inside 30 ms -> raises PIO0 IRQ0 (F1!); advance to 30,250 us.
+    // Phase A finishes inside 28 ms -> raises PIO0 IRQ0 (F1!); advance to 28,250 us.
     g_irq[0][0] = true;
-    sim_advance_us(20250u);
+    sim_advance_us(18250u);
     pitrac_service();
 
     // Watched window MUST now be frozen, judged OK, ADC ALREADY back in IDLE,
-    // and Phase B NOT yet enabled until t_fire + tail_start_us (35+ ms)!
-    CHECK(shot_state() == SHOT_FIRING);
-    CHECK(adc_engine_mode() == ADC_MODE_IDLE && adc_ring_running());
-    CHECK(!g_sm[0][0].enabled); // F3: waiting in TAIL_WAIT until tail start!
-    CHECK(strobe_live_last()->covered && strobe_live_last()->meas.verdict == STROBE_VERDICT_OK);
-    CHECK(fault_current() == FAULT_NONE);
-
-    // Advance RIGHT into Phase B's exact scheduled launch window (within <= 30 us, F2!)
+    // and (v1.76) Phase B ALREADY launched early into strobe_tail.pio pre_wait
+    // (PC == 0, clock divider restarted, hardware pre-delay D > 0)!
     strobe_watch_plan_t wp;
     CHECK(strobe_live_watch_plan(exp_prof.t_rise_us, exp_prof.width_us, exp_prof.gap_us,
                                  exp_prof.count, strobe_profile_duration_us(&exp_prof),
                                  STROBE_LIVE_WATCH_MAX_US, &wp));
-    const uint64_t tail_launch_us = t_fire + (uint64_t)(wp.next_unwatched_rise_us - 3u);
-    if (tail_launch_us + 5u > g_now_us) sim_advance_serviced_us((tail_launch_us + 5u) - g_now_us);
+    CHECK(shot_state() == SHOT_FIRING);
+    CHECK(adc_engine_mode() == ADC_MODE_IDLE && adc_ring_running());
+    CHECK(g_sm[0][0].enabled && g_sm[0][0].pc == 0u && g_pio0_clkdiv_restarts >= 1u);
+    CHECK(g_pio0_words_n >= 4u && g_pio0_words[0] > 0u); // hardware pre_wait D > 0!
+    CHECK(strobe_live_last()->covered && strobe_live_last()->meas.verdict == STROBE_VERDICT_OK);
+    CHECK(fault_current() == FAULT_NONE);
+
+    // Advance past Phase B's hardware-timed pre_wait into the active tail.
+    const uint64_t tail_rise_us = t_fire + (uint64_t)wp.next_unwatched_rise_us;
+    if (tail_rise_us + 5u > g_now_us) sim_advance_serviced_us((tail_rise_us + 5u) - g_now_us);
     pitrac_service();
     CHECK(shot_state() == SHOT_FIRING);
-    CHECK(g_sm[0][0].enabled); // Phase B tail launched ONLY after Phase A IRQ0 + OK and inside 30 us!
+    CHECK(g_sm[0][0].enabled);
 
     // During the remaining unwatched tail (up to 145 ms), real unchanged power_fsm.c
     // continues seeing ADC_5VIN_FRESH with zero supply fault!
@@ -2008,9 +2142,9 @@ static bool wp5_live_early_cut_faults_on_145ms_burst(void) {
         uint64_t t_fire = 0u;
         CHECK(trigger_cam_ready_and_open_gate(&putter, cases[c].wfault, &t_fire));
 
-        // Advance past full 30 ms watched-window freeze (+ 200 us post) -- STILL
+        // Advance 250 us past the full 28 ms watched-window freeze -- STILL
         // BEFORE pulse 2 at 35 ms (which is NEVER loaded into PIO0 until OK)!
-        g_irq[0][0] = true; // Phase A finished its 2 pulses inside 30 ms
+        g_irq[0][0] = true; // Phase A finished its 2 pulses inside 28 ms
         sim_advance_us(STROBE_LIVE_WATCH_MAX_US + STROBE_LIVE_POST_US + 50u);
         pitrac_service();
         pitrac_service();
@@ -2038,13 +2172,13 @@ static bool wp5_live_early_cut_faults_on_145ms_burst(void) {
 }
 
 // ===========================================================================
-// Test 4: Boundary pulse straddling the 30 ms watch limit (F2 + F3!)
-//         Pulse 2 starts at 29,950 us (width 100 us -> ends 30,050 us), so it
-//         IS INCLUDED in Phase A (n_watched = 3, freeze_rel_us = 30,250 us),
-//         and Phase B (pulse 3 at 35,000 us, slack = 4,750 us >= 2,000 us) is
+// Test 4: Boundary pulse straddling the 28 ms watch limit (F2 + F3!)
+//         Pulse 2 starts at 27,950 us (width 100 us -> ends 28,050 us), so it
+//         IS INCLUDED in Phase A (n_watched = 3, freeze_rel_us = 28,254 us),
+//         and Phase B (pulse 3 at 35,000 us, slack = 6,750 us >= 2,000 us) is
 //         NEVER loaded into PIO0 until Phase A returns STROBE_VERDICT_OK!
 //         (a) Healthy straddling pulse -> full capture, NO false STUCK_ON, OK!
-//         (b) Healthy straddling pulse with +10,000 us delayed CAM_WAIT + +100 us
+//         (b) Healthy straddling pulse with +1,000 us delayed CAM_WAIT + +100 us
 //             late open poll -> STILL OK!
 //         (c) 13.8 A OVERCURRENT on straddling pulse 2 -> caught, pulse 3 NEVER loaded!
 // ===========================================================================
@@ -2052,9 +2186,9 @@ static bool wp5_live_boundary_straddling_pulse(void) {
     strobe_profile_t prof;
     memset(&prof, 0, sizeof prof);
     prof.count = 4u;
-    prof.width_us[0] = 10u;  prof.gap_us[0] = 29390u; prof.t_rise_us[0] = 0u;
-    prof.width_us[1] = 50u;  prof.gap_us[1] = 500u;   prof.t_rise_us[1] = 29400u;
-    prof.width_us[2] = 100u; prof.gap_us[2] = 4950u;  prof.t_rise_us[2] = 29950u;
+    prof.width_us[0] = 10u;  prof.gap_us[0] = 27390u; prof.t_rise_us[0] = 0u;
+    prof.width_us[1] = 50u;  prof.gap_us[1] = 500u;   prof.t_rise_us[1] = 27400u;
+    prof.width_us[2] = 100u; prof.gap_us[2] = 6950u;  prof.t_rise_us[2] = 27950u;
     prof.width_us[3] = 50u;  prof.gap_us[3] = 0u;     prof.t_rise_us[3] = 35000u;
     CHECK(strobe_validate_live_profile(&prof, STROBE_SW_MAX_US) == STROBE_BURST_OK);
 
@@ -2071,9 +2205,9 @@ static bool wp5_live_boundary_straddling_pulse(void) {
         CHECK(pump_ring_wait_to_cam_wait());
         uint64_t t_fire = 0u;
         CHECK(trigger_cam_ready_and_open_gate(&prof, WAVE_BOUNDARY_HEALTHY, &t_fire));
-        sim_advance_us(30100u);
+        sim_advance_us(28100u);
         g_irq[0][0] = true; // Phase A finished all 3 pulses -> IRQ0!
-        sim_advance_us(200u); // past 30,250 us freeze target!
+        sim_advance_us(200u); // past 28,254 us freeze target!
         pitrac_service();
         CHECK(!strobe_live_last()->meas.on_at_end);
         CHECK(strobe_live_last()->meas.verdict == STROBE_VERDICT_OK);
@@ -2105,9 +2239,9 @@ static bool wp5_live_boundary_straddling_pulse(void) {
         CHECK(pump_ring_wait_to_cam_wait());
         uint64_t t_fire = 0u;
         CHECK(trigger_cam_ready_and_open_gate_ex(&prof, WAVE_BOUNDARY_HEALTHY, 1000u, 100u, &t_fire));
-        sim_advance_us(30000u);
+        sim_advance_us(28000u);
         g_irq[0][0] = true; // Phase A finished -> IRQ0!
-        sim_advance_us(200u); // now at t_fire + 30,300 us
+        sim_advance_us(200u); // now at t_fire + 28,300 us
         pitrac_service();
         CHECK(strobe_live_last()->meas.verdict == STROBE_VERDICT_OK);
         CHECK(strobe_live_armed() && fault_current() == FAULT_NONE);
@@ -2121,7 +2255,7 @@ static bool wp5_live_boundary_straddling_pulse(void) {
         CHECK(shot_last_ref()->end == SHOT_END_FIRED);
     }
 
-    // (c) 13.8 A OVERCURRENT on straddling pulse 2 (29,950..30,050 us):
+    // (c) 13.8 A OVERCURRENT on straddling pulse 2 (27,950..28,050 us):
     //     MUST catch OVERCURRENT and NEVER load/fire pulse 3!
     {
         reset_all(true);
@@ -2135,7 +2269,7 @@ static bool wp5_live_boundary_straddling_pulse(void) {
         CHECK(pump_ring_wait_to_cam_wait());
         uint64_t t_fire = 0u;
         CHECK(trigger_cam_ready_and_open_gate(&prof, WAVE_BOUNDARY_OVERCURRENT, &t_fire));
-        sim_advance_us(30300u);
+        sim_advance_us(28300u);
         pitrac_service();
         pitrac_service();
         CHECK(!g_sm[0][0].enabled); // pulse 3 NEVER loaded!
@@ -2436,12 +2570,12 @@ static bool wp5_f8_settling_phase_and_unwind(void) {
 }
 
 // ===========================================================================
-// Test 9 (F2 + F3): Full 30 ms watch catches 13.8 A pulse at 24 ms; hardware
+// Test 9 (F2 + F3): Full 28 ms watch catches 13.8 A pulse at 24 ms; hardware
 //                   alarm stops ADC before ring wrap across a 37 ms stall!
 // ===========================================================================
 static bool wp5_f2_f3_delayed_cam_full_30ms_and_hw_stop_vs_37ms_stall(void) {
     // (a) 13.8 A overcurrent on pulse 1 at +24,000 us (with Phase B tail at +35,000 us)
-    //     MUST be caught during full 30 ms watch and Phase B NEVER loaded!
+    //     MUST be caught during full 28 ms watch and Phase B NEVER loaded!
     {
         strobe_profile_t prof;
         memset(&prof, 0, sizeof prof);
@@ -2473,7 +2607,7 @@ static bool wp5_f2_f3_delayed_cam_full_30ms_and_hw_stop_vs_37ms_stall(void) {
     }
 
     // (b) 37 ms Core-0 foreground stall during 145 ms putter live watch!
-    //     Hardware timer alarm fires at t_fire + 30,200 us, stops ADC BEFORE the
+    //     Hardware timer alarm fires at t_fire + 28,000 us, stops ADC BEFORE the
     //     32.768 ms ring can wrap, AND Phase B tail NEVER fires during the stall!
     {
         strobe_profile_t putter;
@@ -2493,11 +2627,13 @@ static bool wp5_f2_f3_delayed_cam_full_30ms_and_hw_stop_vs_37ms_stall(void) {
         CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
 
         // Simulate 37 ms unserviced foreground stall (> 32.768 ms ring capacity!):
-        // Phase A completed inside 30 ms (IRQ0 set before stall ended).
+        // Phase A completed inside 28 ms (IRQ0 set before stall ended).
         g_irq[0][0] = true;
         sim_advance_us(37000u);
-        // Hardware alarm stopped ADC right at 30,200 us! Ring did NOT wrap!
+        // The stop callback brackets the next 2 us sample. Ring did NOT wrap!
         CHECK(adc_ring_burst_stopped(NULL));
+        CHECK(s_burst_hw_stop_us >= t_fire + STROBE_LIVE_WATCH_MAX_US &&
+              s_burst_hw_stop_us <= t_fire + STROBE_LIVE_WATCH_MAX_US + STROBE_LIVE_SAMPLE_US);
         // Now foreground wakes up: freezes cleanly, judges OK!
         pitrac_service();
         CHECK(strobe_live_last()->covered && strobe_live_last()->meas.verdict == STROBE_VERDICT_OK);
@@ -2797,7 +2933,7 @@ static bool wp5_f7_missing_pulse0_slot_and_pre_edge_abort(void) {
         uint64_t t_fire = 0u;
         CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_MISSING_PULSE0, &t_fire));
 
-        // Watch finishes at 30,250 us: pulse 0 had 0 mA, pulse 1 had ~8.9 A (no fault)
+        // Poll at 30,250 us after the 28 ms freeze: pulse 0 had 0 mA, pulse 1 had ~8.9 A.
         g_irq[0][0] = true; // Phase A finished -> IRQ0!
         sim_advance_us(30250u);
         pitrac_service();
@@ -2894,7 +3030,7 @@ static bool wp5_v148_f1_phase_a_gate_and_irq_required(void) {
     }
 
     // (b) Split 4-pulse putter profile: camera READY queued (no END yet), strobe PC
-    //     stays on WAIT, IRQ0 == 0, ADC flat through 30.2 ms -> MUST abort cleanly
+    //     stays on WAIT, IRQ0 == 0, ADC flat through the 28 ms freeze -> MUST abort cleanly
     //     with LIVE=0 and ZERO Phase B TX words pushed / B enabled == 0!
     {
         strobe_profile_t putter;
@@ -2937,9 +3073,9 @@ static bool wp5_v148_f2_tail_late_and_cam_end_interlock(void) {
     strobe_profile_t putter;
     CHECK(strobe_build_upstream(STROBE_UPSTREAM_PUTTER, 20u, &putter) == STROBE_BURST_OK);
 
-    // (a) Healthy Phase A judged OK at +30,250 us -> enters TAIL_WAIT (due +35,001 us).
-    //     Camera END is queued and Core 0 resumes late at +40,000 us -> MUST abort
-    //     with B enabled == 0 and ZERO Phase B TX words!
+    // (a) Healthy Phase A freezes at +28,000 us, camera END arrives and Core 0
+    //     resumes late at +40,250 us -> MUST abort with B enabled == 0, ZERO
+    //     Phase B TX words, and tail_cut == CAM_DONE!
     {
         reset_all(true);
         CHECK(arm_and_prove_live_gate(93u));
@@ -2953,23 +3089,22 @@ static bool wp5_v148_f2_tail_late_and_cam_end_interlock(void) {
         uint64_t t_fire = 0u;
         CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
         g_irq[0][0] = true;
-        sim_advance_us(30250u);
-        pitrac_service();
-        CHECK(shot_state() == SHOT_FIRING && !g_sm[0][0].enabled);
-
         g_pio0_tx_puts = 0u;
         cam_rx_push(CAM_WORD_END);
-        sim_advance_us(10000u); // +40,250 us (5 ms past Phase B start, camera END queued!)
+        sim_advance_us(40250u); // +40,250 us (5 ms past Phase B start, camera END queued!)
         pitrac_service();
         pitrac_service();
 
         CHECK(g_pio0_tx_puts == 0u && !g_sm[0][0].enabled);
         CHECK(shot_state() == SHOT_IDLE && shot_last_ref()->end == SHOT_END_ABORTED);
+        CHECK(shot_last_ref()->strobe.tail_cut_reason == STROBE_TAIL_CUT_CAM_DONE);
+        CHECK(strobe_tail_cut_reason() == STROBE_TAIL_CUT_CAM_DONE);
         CHECK(!strobe_live_armed() && strobe_gate_level() == 0u);
     }
 
-    // (b) Late resume inside TAIL_WAIT at +35,100 us (> 30 us max lateness!) even
-    //     WITHOUT camera END queued -> MUST abort with B enabled == 0, tx == 0!
+    // (b) Late resume at +35,100 us (> max launch deadline +35,028 us) even
+    //     WITHOUT camera END queued -> MUST abort with B enabled == 0, tx == 0,
+    //     tail_cut == LATE!
     {
         reset_all(true);
         CHECK(arm_and_prove_live_gate(93u));
@@ -2983,23 +3118,29 @@ static bool wp5_v148_f2_tail_late_and_cam_end_interlock(void) {
         uint64_t t_fire = 0u;
         CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
         g_irq[0][0] = true;
-        sim_advance_us(30250u);
-        pitrac_service();
-        CHECK(shot_state() == SHOT_FIRING && !g_sm[0][0].enabled);
-
         g_pio0_tx_puts = 0u;
-        sim_advance_serviced_until(t_fire + 34950u);
-        const uint64_t overdue = t_fire + 35100u;
-        sim_advance_us(overdue - g_now_us);
+        // Advance past freeze (+28,000 us), keep ring healthy, then stall past +35,028 us
+        // BEFORE gated_live_analyse() runs:
+        sim_advance_us(30250u);
+        CHECK(s_idle_handoff_active);
+        (void)adc_ring_supply_health();
+        sim_advance_us(2400u);
+        (void)adc_ring_supply_health();
+        sim_advance_us((t_fire + 35100u) - g_now_us);
+        (void)adc_ring_supply_health();
         pitrac_service();
         pitrac_service();
 
         CHECK(g_pio0_tx_puts == 0u && !g_sm[0][0].enabled);
         CHECK(shot_state() == SHOT_IDLE && shot_last_ref()->end == SHOT_END_ABORTED);
+        CHECK(shot_last_ref()->strobe.tail_cut_reason == STROBE_TAIL_CUT_LATE);
+        CHECK(strobe_tail_cut_reason() == STROBE_TAIL_CUT_LATE);
+        CHECK(shot_last_ref()->strobe.pin_low_after && !shot_last_ref()->strobe.irq_seen);
+        CHECK(shot_last_ref()->strobe.observed_us >= 35100u);
         CHECK(!strobe_live_armed() && strobe_gate_level() == 0u);
     }
 
-    // (c) On-time inside the 30 us window (+35,005 us), BUT camera END already
+    // (c) On-time before max launch (+30,250 us), BUT camera END already
     //     arrived early -> MUST STILL refuse Phase B with B enabled == 0, tx == 0!
     {
         reset_all(true);
@@ -3014,19 +3155,15 @@ static bool wp5_v148_f2_tail_late_and_cam_end_interlock(void) {
         uint64_t t_fire = 0u;
         CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
         g_irq[0][0] = true;
-        sim_advance_us(30250u);
-        pitrac_service();
-        CHECK(shot_state() == SHOT_FIRING && !g_sm[0][0].enabled);
-
         g_pio0_tx_puts = 0u;
+        sim_advance_us(30250u);
         cam_rx_push(CAM_WORD_END);
-        const uint64_t on_time = t_fire + 35004u - 3u + 5u; // inside <= 30 us window!
-        sim_advance_us(on_time - g_now_us);
         pitrac_service();
         pitrac_service();
 
         CHECK(g_pio0_tx_puts == 0u && !g_sm[0][0].enabled);
         CHECK(shot_state() == SHOT_IDLE && shot_last_ref()->end == SHOT_END_ABORTED);
+        CHECK(shot_last_ref()->strobe.tail_cut_reason == STROBE_TAIL_CUT_CAM_DONE);
         CHECK(!strobe_live_armed() && strobe_gate_level() == 0u);
     }
     return true;
@@ -3262,7 +3399,7 @@ static bool wp5_v148_f5_strict_post_set_witness(void) {
 //                    ADC_MODE_BURST / +5V_IN blackout strictly <= 32,000 us
 // ===========================================================================
 static bool wp5_v148_f6_nonblocking_shot_step_and_32ms_burst_cap(void) {
-    // Slow 4.2 m/s ball (LUT bin 4, 71.1 ms burst, 11.3 ms travel time):
+    // Slow 4.2 m/s ball (LUT bin 4, nominal 268 mm train):
     // verifies ZERO blocking wait calls (busy_wait_us / sleep_ms) throughout the
     // ENTIRE shot lifecycle AND continuous ADC_MODE_BURST duration <= 32,000 us!
     reset_all(true);
@@ -3318,7 +3455,7 @@ static bool wp5_v148_f6_nonblocking_shot_step_and_32ms_burst_cap(void) {
     CHECK(g_blocking_wait_calls == 0u);
 
     // Direct 32 ms BURST cap refusal test: requesting gate_window_us = 10,000 us
-    // with a 30,000 us watched profile (40 ms > 32 ms!) MUST refuse BEFORE emission!
+    // with a 28,000 us watched profile (38 ms > 32 ms!) MUST refuse BEFORE emission!
     {
         reset_all(true);
         CHECK(arm_and_prove_live_gate(93u));
@@ -3469,8 +3606,8 @@ static bool wp5_v148_f7_monitored_baseline_settling(void) {
 
 // ===========================================================================
 // Test 21 (V149-F1): Zero unsampled POST credit & launch-time budget check!
-//   (a) Short capture ending at FIRE + 29,902 us on 30 ms putter with 13.8 A
-//       excursion at +29,950..29,980 us -> MUST NOT judge OK or enable Phase B!
+//   (a) Short capture ending at FIRE + 27,895 us on 28 ms putter with 13.8 A
+//       excursion at +27,950..27,980 us -> MUST NOT judge OK or enable Phase B!
 //   (b) 37 ms pre-camera-launch pause -> strobe_gated_budget_ok_at_launch()
 //       MUST return false so camera NEVER starts after hard stop expired!
 // ===========================================================================
@@ -3478,8 +3615,9 @@ static bool wp5_v149_f1_short_capture_and_pre_cam_pause_refused(void) {
     strobe_profile_t putter;
     CHECK(strobe_build_upstream(STROBE_UPSTREAM_PUTTER, 20u, &putter) == STROBE_BURST_OK);
 
-    // (a) Pause 200 us before FIRE so hard stop lands at FIRE + 29,900 us (< 30,000 us)
-    //     while a 13.8 A excursion happens at +29,950..29,980 us: MUST refuse (NO Phase B)!
+    // (a) Pause 150 us past gate window before FIRE so hard stop lands at
+    //     FIRE + 27,895 us (< 28,000 us) while a 13.8 A excursion happens at
+    //     +27,950..27,980 us: MUST refuse (NO Phase B)!
     {
         reset_all(true);
         CHECK(arm_and_prove_live_gate(93u));
@@ -3489,15 +3627,15 @@ static bool wp5_v149_f1_short_capture_and_pre_cam_pause_refused(void) {
         CHECK(strobe_live_ring_poll(&r) == STROBE_RING_WAIT);
         sim_advance_us(5u);
         CHECK(strobe_live_ring_poll(&r) == STROBE_RING_READY);
-        // Arm with tight 1,200 us gate window (total = 255 + 1200 + 30000 = 31455 <= 31500 hard stop)
-        CHECK(strobe_gated_arm_profile_live(&putter, 1200u, &r));
+        // Arm with tight 3,200 us gate window (total = 255 + 3200 + 28000 = 31455 <= 31500 hard stop)
+        CHECK(strobe_gated_arm_profile_live(&putter, 3200u, &r));
 
-        // Simulate late camera FIRE at +1,350 us -> hard stop at 31,500 us is only
-        // FIRE + 29,895 us (< 30,000 us required watch_end_us)!
-        sim_advance_us(1350u);
+        // Simulate late camera FIRE at +3,350 us -> hard stop at 31,500 us is only
+        // FIRE + 27,895 us (< 28,000 us required watch_end_us)!
+        sim_advance_us(3350u);
         const uint64_t t_fire = g_now_us;
         g_wave_prof    = putter;
-        g_wave_fault   = WAVE_EXCURSION_29950_13A8;
+        g_wave_fault   = WAVE_EXCURSION_27950_13A8;
         g_wave_fire_us = t_fire;
         g_wave_active  = true;
         g_sm[0][0].pc  = strobe_info_pc_past_gate();
@@ -3506,11 +3644,11 @@ static bool wp5_v149_f1_short_capture_and_pre_cam_pause_refused(void) {
         g_pio0_tx_puts = 0u;
 
         CHECK(strobe_gated_note_fire(t_fire));
-        sim_advance_us(30200u);
+        sim_advance_us(STROBE_LIVE_WATCH_MAX_US + 200u);
         strobe_result_t sr;
         strobe_gated_t st = strobe_gated_poll(&sr);
         CHECK(st == STROBE_GATED_FINISHED);
-        CHECK(sr.outcome == STROBE_RUN_READBACK_LOST && sr.live_fired); // W1-6: fired, short 29,895 us readback unusable
+        CHECK(sr.outcome == STROBE_RUN_READBACK_LOST && sr.live_fired); // W1-6: fired, short 27,895 us readback unusable
         CHECK(strstr(strobe_run_text(sr.outcome), "NOT FIRED") == NULL);
         CHECK(g_pio0_tx_puts == 0u && !g_sm[0][0].enabled); // ZERO Phase B!
         CHECK(!strobe_live_armed() && strobe_gate_level() == 0u);
@@ -3714,8 +3852,8 @@ static bool wp5_v149_f6_realtime_cam_end_at_phase_b_and_tail_run_cut(void) {
     strobe_profile_t putter;
     CHECK(strobe_build_upstream(STROBE_UPSTREAM_PUTTER, 20u, &putter) == STROBE_BURST_OK);
 
-    // (a) Early END queued directly in CAM RX FIFO right before on-time Phase B
-    //     enable WITHOUT any intervening camera_poll() -> MUST abort (B enabled=0, tx=0)!
+    // (a) Early END queued directly in CAM RX FIFO right before early Phase B
+    //     launch WITHOUT any intervening camera_poll() -> MUST abort (B enabled=0, tx=0)!
     {
         reset_all(true);
         CHECK(arm_and_prove_live_gate(93u));
@@ -3729,24 +3867,22 @@ static bool wp5_v149_f6_realtime_cam_end_at_phase_b_and_tail_run_cut(void) {
         uint64_t t_fire = 0u;
         CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
         g_irq[0][0] = true;
-        sim_advance_us(30250u);
-        pitrac_service();
-        CHECK(shot_state() == SHOT_FIRING && !g_sm[0][0].enabled);
-
-        // Push END directly into CAM RX FIFO right at on-time Phase B start, then
-        // call strobe_gated_poll() directly (WITHOUT camera_poll() first!):
         g_pio0_tx_puts = 0u;
-        const uint64_t on_time = t_fire + 35004u - 3u + 5u;
-        sim_advance_serviced_until(on_time);
+        sim_advance_us(30250u);
+
+        // Push END directly into CAM RX FIFO right before strobe_gated_poll()
+        // runs gated_live_analyse() (WITHOUT camera_poll() first!):
         cam_rx_push(CAM_WORD_END);
         strobe_result_t sr;
         CHECK(strobe_gated_poll(&sr) == STROBE_GATED_FINISHED);
         CHECK(g_pio0_tx_puts == 0u && !g_sm[0][0].enabled);
+        CHECK(sr.tail_cut_reason == STROBE_TAIL_CUT_CAM_DONE);
         CHECK(!strobe_live_armed() && strobe_gate_level() == 0u);
     }
 
-    // (b) On-time Phase B launches cleanly (GATED_LIVE_TAIL_RUN), THEN camera END
-    //     arrives early while Phase B IRQ0 is still 0 -> MUST immediately cut SM0!
+    // (b) Early Phase B launches cleanly into pre_wait (GATED_LIVE_TAIL_RUN),
+    //     THEN camera END arrives early while Phase B IRQ0 is still 0 -> MUST
+    //     immediately cut SM0 via PIO1_IRQ_0!
     {
         reset_all(true);
         CHECK(arm_and_prove_live_gate(93u));
@@ -3761,12 +3897,7 @@ static bool wp5_v149_f6_realtime_cam_end_at_phase_b_and_tail_run_cut(void) {
         CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
         g_irq[0][0] = true;
         sim_advance_us(30250u);
-        pitrac_service();
-
-        // Launch Phase B cleanly on time:
-        const uint64_t on_time = t_fire + 35004u - 3u + 5u;
-        sim_advance_serviced_us(on_time - g_now_us);
-        pitrac_service();
+        pitrac_service(); // launches Phase B immediately into strobe_tail pre_wait!
         CHECK(g_sm[0][0].enabled && shot_state() == SHOT_FIRING);
 
         // Deliver early camera END while Phase B tail is STILL running (IRQ0 == 0)!
@@ -3776,6 +3907,7 @@ static bool wp5_v149_f6_realtime_cam_end_at_phase_b_and_tail_run_cut(void) {
         pitrac_service();
         CHECK(!g_sm[0][0].enabled); // IMMEDIATELY CUT!
         CHECK(shot_state() == SHOT_IDLE && shot_last_ref()->end == SHOT_END_ABORTED);
+        CHECK(shot_last_ref()->strobe.tail_cut_reason == STROBE_TAIL_CUT_IRQ_END);
         CHECK(!strobe_live_armed() && strobe_gate_level() == 0u);
     }
     return true;
@@ -4151,21 +4283,18 @@ static bool wp5_v150_f6_phase_b_post_push_end_veto_and_hw_irq_tail_cut(void) {
         CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
         g_irq[0][0] = true;
         sim_advance_us(30250u);
-        pitrac_service();
-        CHECK(shot_state() == SHOT_FIRING && !g_sm[0][0].enabled);
 
-        // Advance to on-time Phase B launch, and inject END on the first Phase B TX push!
-        const uint64_t on_time = t_fire + 35004u - 3u + 5u;
-        sim_advance_serviced_us(on_time - g_now_us);
+        // Inject END on the first Phase B TX push during gated_live_analyse() launch!
         g_inject_end_on_pio0_put = true;
         strobe_result_t sr;
         CHECK(strobe_gated_poll(&sr) == STROBE_GATED_FINISHED);
         CHECK(!g_sm[0][0].enabled);             // SM0 was NEVER enabled!
         CHECK(sr.outcome == STROBE_RUN_GATE_CUT);
+        CHECK(sr.tail_cut_reason == STROBE_TAIL_CUT_CAM_DONE);
         CHECK(!strobe_live_armed() && strobe_gate_level() == 0u);
     }
 
-    // (b) END arriving right after Phase B enable with a 31 ms service gap ->
+    // (b) END arriving right after early Phase B enable with a 31 ms service gap ->
     //     hardware PIO1_IRQ_0 cuts SM0 immediately before ANY pulse can rise!
     {
         reset_all(true);
@@ -4181,12 +4310,7 @@ static bool wp5_v150_f6_phase_b_post_push_end_veto_and_hw_irq_tail_cut(void) {
         CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
         g_irq[0][0] = true;
         sim_advance_us(30250u);
-        pitrac_service();
-
-        // Launch Phase B cleanly on time:
-        const uint64_t on_time = t_fire + 35004u - 3u + 5u;
-        sim_advance_serviced_until(on_time);
-        pitrac_service();
+        pitrac_service(); // launches Phase B immediately into strobe_tail pre_wait!
         CHECK(g_sm[0][0].enabled && shot_state() == SHOT_FIRING);
         CHECK(g_pio1_irq0_en && g_pio1_rx_irq_src_en);
 
@@ -4606,16 +4730,14 @@ static bool wp5_v151_f3_hw_tail_interlock_vetoes_with_deferred_isr(void) {
     sim_advance_us(30250u);
     pitrac_service();
 
-    // Launch Phase B cleanly on time -> SM0 starts at s_tail_offset (3)!
-    const uint64_t on_time = t_fire + 35004u - 3u + 5u;
-    sim_advance_serviced_us(on_time - g_now_us);
-    pitrac_service();
+    // Early Phase B launch -> SM0 starts at s_tail_offset (0)!
     CHECK(g_sm[0][0].enabled && shot_state() == SHOT_FIRING);
     const unsigned tail_off = 19u - (unsigned)count_of(strobe_tail_program_instructions);
-    CHECK(g_sm[0][0].pc == tail_off);
+    CHECK(tail_off == 0u && g_sm[0][0].pc == tail_off);
 
     // Run REAL assembled strobe_tail.pio at real 150 MHz / 1 MHz divider,
-    // with CPU PIO1_IRQ_0 ISR DEFERRED past cycle 4 (exact V151-F3 interleaving!):
+    // with CPU PIO1_IRQ_0 ISR DEFERRED past cycle 7 (exact V151-F3 interleaving
+    // with v1.76 pre_wait D=0 -> rise at tick 6)!
     bool tirq[8] = { false };
     live_tail_pin_ctx_t pctx = { 1u << PIN_CAM_TRIGGER };
     pio_sim_t tsm;
@@ -4633,21 +4755,23 @@ static bool wp5_v151_f3_hw_tail_interlock_vetoes_with_deferred_isr(void) {
     tsm.pins = live_tail_pins_cb; tsm.pins_ctx = &pctx;
     pio_sim_set_pc(&tsm, tail_off);
     tsm.enabled = true;
+    CHECK(pio_sim_tx_push(&tsm, 0u));     // v1.76 pre_wait D = 0 us -> rise at tick 6
     CHECK(pio_sim_tx_push(&tsm, 16u));    // 20 us pulse (minus 4 us tail width overhead)
     CHECK(pio_sim_tx_push(&tsm, 29992u)); // 30 ms gap (minus 8 us tail gap overhead)
     CHECK(pio_sim_tx_push(&tsm, 16u));    // 20 us pulse
-    CHECK(pio_sim_tx_push(&tsm, 0u));     // sentinel
 
-    g_defer_pio1_irq0 = true; // DEFER ISR delivery across cycle 3..4!
+    g_defer_pio1_irq0 = true; // DEFER ISR delivery across cycle 6..7!
     uint32_t rises = 0u, prev_pin = 0u;
+    bool pushed_end = false;
     for (uint64_t cyc = 0u; cyc < 50u * 150u; cyc++) {
-        // Right before SM tick 3: cam_handshake.pio drops GPIO10 LOW and pushes END!
-        if (cyc == 3u * 150u - 10u) {
+        if (!pushed_end && tsm.tx.count < 4u) { CHECK(pio_sim_tx_push(&tsm, 0u)); pushed_end = true; }
+        // Right before SM tick 6: cam_handshake.pio drops GPIO10 LOW and pushes END!
+        if (cyc == 6u * 150u - 10u) {
             pctx.level = 0u;
             cam_rx_push(CAM_WORD_END); // ISR stays DEFERRED!
         }
-        // Only deliver deferred CPU ISR AFTER cycle 4 (e.g. at cycle 10)!
-        if (cyc == 10u * 150u) {
+        // Only deliver deferred CPU ISR AFTER cycle 7 (e.g. at cycle 12)!
+        if (cyc == 12u * 150u) {
             g_defer_pio1_irq0 = false;
             maybe_fire_pio1_irq0();
         }
@@ -4659,7 +4783,7 @@ static bool wp5_v151_f3_hw_tail_interlock_vetoes_with_deferred_isr(void) {
             prev_pin = cur;
         }
     }
-    // Hardware `jmp pin emit` vetoed the rising edge at cycle 3 EVEN WITH ISR DEFERRED!
+    // Hardware `mov pins, pins` + `jmp pin emit` vetoed the rising edge at tick 6 EVEN WITH ISR DEFERRED!
     CHECK(rises == 0u);
     CHECK(!tirq[1] && !tirq[0]);
     CHECK(tsm.pc == tail_off + strobe_tail_CUT_OFFSET);
@@ -4702,7 +4826,7 @@ static bool wp5_v151_f4_unprimed_prefix_and_full_wrap_expiry(void) {
 
         // Fire production adc_burst_stop_cb() at exact watch_at without extra advance:
         g_auto_tick_4ch_ring = false;
-        const uint64_t stop_at = g_alarms[0].active ? g_alarms[0].at_us : (t_fire + 30000u);
+        const uint64_t stop_at = burst_stop_alarm_at_us(t_fire + STROBE_LIVE_WATCH_MAX_US);
         if (stop_at > g_now_us) sim_advance_us(stop_at - g_now_us);
         CHECK(adc_ring_burst_stopped(NULL) && s_idle_handoff_active);
         CHECK(adc_ring_written() == 0u);
@@ -4799,12 +4923,9 @@ static bool wp5_v152_f1_zero_gap_tail_cycle_sweep(void) {
     sim_advance_us(30250u);
     pitrac_service();
 
-    const uint64_t on_time = t_fire + 35000u - 3u + 5u;
-    sim_advance_serviced_us(on_time - g_now_us);
-    pitrac_service();
     CHECK(g_sm[0][0].enabled && shot_state() == SHOT_FIRING);
     const unsigned tail_off = 19u - (unsigned)count_of(strobe_tail_program_instructions);
-    CHECK(g_sm[0][0].pc == tail_off);
+    CHECK(tail_off == 0u && g_sm[0][0].pc == tail_off);
 
     strobe_profile_t phase_b;
     memset(&phase_b, 0, sizeof phase_b);
@@ -4812,12 +4933,14 @@ static bool wp5_v152_f1_zero_gap_tail_cycle_sweep(void) {
     phase_b.width_us[0] = 20u; phase_b.gap_us[0] = 580u; phase_b.t_rise_us[0] = 0u;
     phase_b.width_us[1] = 20u; phase_b.gap_us[1] = 0u;   phase_b.t_rise_us[1] = 600u;
     uint32_t words[8];
-    CHECK(strobe_encode_profile_tail(&phase_b, words, count_of(words)) == 5u);
+    words[0] = 0u; // v1.76 pre_wait D = 0 us -> pulse 0 rise at clk 900, pulse 1 at 90,900
+    CHECK(strobe_encode_profile_tail(&phase_b, &words[1], count_of(words) - 1u) == 5u);
+    const size_t total_w = 6u;
 
-    // Test exact V152-F1 failure points (445..465 incl. 460, and 90,445..90,465 incl. 90,460)
+    // Test exact V152-F1 failure points around tick 6 (clk 900) & tick 606 (clk 90,900)
     // with CPU ISR completely deferred!
-    const uint64_t probes[] = { 445u, 448u, 449u, 450u, 451u, 460u, 465u,
-                                90445u, 90449u, 90450u, 90451u, 90460u, 90465u };
+    const uint64_t probes[] = { 895u, 898u, 899u, 900u, 901u, 910u, 915u,
+                                90895u, 90899u, 90900u, 90901u, 90910u, 90915u };
     for (size_t pi = 0u; pi < sizeof(probes) / sizeof(probes[0]); pi++) {
         const uint64_t fall_cyc = probes[pi];
         bool tirq[8] = { false };
@@ -4836,15 +4959,15 @@ static bool wp5_v152_f1_zero_gap_tail_cycle_sweep(void) {
         tsm.clkdiv = 150u;
         tsm.pins = live_tail_pins_cb; tsm.pins_ctx = &pctx;
         pio_sim_set_pc(&tsm, tail_off);
-        for (size_t i = 0u; i < 4u; i++) CHECK(pio_sim_tx_push(&tsm, words[i]));
+        size_t next_w = 0u;
+        while (next_w < total_w && tsm.tx.count < 4u) CHECK(pio_sim_tx_push(&tsm, words[next_w++]));
         tsm.enabled = true;
 
-        const uint64_t end_cyc = (fall_cyc < 1000u) ? (20u * 150u) : (620u * 150u);
+        const uint64_t end_cyc = (fall_cyc < 2000u) ? (24u * 150u) : (625u * 150u);
         uint32_t rises_after = 0u, prev = 0u;
-        bool pushed5 = false;
         for (uint64_t cyc = 0u; cyc < end_cyc; cyc++) {
             if (cyc == fall_cyc) pctx.level = 0u;
-            if (!pushed5 && tsm.tx.count < 4u) { CHECK(pio_sim_tx_push(&tsm, words[4])); pushed5 = true; }
+            while (next_w < total_w && tsm.tx.count < 4u) CHECK(pio_sim_tx_push(&tsm, words[next_w++]));
             pio_sim_step(&tsm);
             CHECK(!tsm.error);
             uint32_t cur = (tsm.out_level >> PIN_STROBE_PULSE) & 1u;
@@ -4977,7 +5100,7 @@ static bool wp5_v152_f4_stall_partial_progress_and_inflight_word(void) {
         g_irq[0][0] = true;
 
         g_auto_tick_4ch_ring = false;
-        const uint64_t stop_at = g_alarms[0].active ? g_alarms[0].at_us : (t_fire + 30000u);
+        const uint64_t stop_at = burst_stop_alarm_at_us(t_fire + STROBE_LIVE_WATCH_MAX_US);
         if (stop_at > g_now_us) sim_advance_us(stop_at - g_now_us);
         CHECK(adc_ring_burst_stopped(NULL) && s_idle_handoff_active);
 
@@ -5019,7 +5142,7 @@ static bool wp5_v152_f4_stall_partial_progress_and_inflight_word(void) {
         g_irq[0][0] = true;
 
         g_auto_tick_4ch_ring = false;
-        const uint64_t stop_at = g_alarms[0].active ? g_alarms[0].at_us : (t_fire + 30000u);
+        const uint64_t stop_at = burst_stop_alarm_at_us(t_fire + STROBE_LIVE_WATCH_MAX_US);
         if (stop_at > g_now_us) sim_advance_us(stop_at - g_now_us);
         CHECK(adc_ring_burst_stopped(NULL) && s_idle_handoff_active);
 
@@ -5130,7 +5253,7 @@ static bool wp5_v152_f5_post_shot_idle_restore_and_threshold_sweep(void) {
 
 // ===========================================================================
 // Test 44 (V153-F1): Exact counterexample -- +5 ms / 12 A putter waveform,
-//                    SRAM stop completes cleanly at +30,002 us, THEN FCS.OVER
+//                    SRAM stop completes cleanly at +28,002 us, THEN FCS.OVER
 //                    occurs on the resumed s_idle_ring[] stream and power FSM
 //                    runs adc_5vin_read() at +102 ms BEFORE shot_step()!
 //                    Supply recovery MUST restart strictly on s_idle_ring[] and
@@ -5155,7 +5278,7 @@ static bool wp5_v153_f1_idle_fcs_over_preserves_frozen_12a_oc(void) {
     CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_OVERCURRENT_12A, &t_fire));
     g_irq[0][0] = true;
 
-    // Advance past SRAM stop (+30,250 us): s_ring[] holds frozen 12 A BURST record
+    // Poll at +30,250 us, past the 28 ms stop: s_ring[] holds frozen 12 A BURST record
     // with s_frozen_burst_held == true, s_idle_ring[] is running IDLE!
     sim_advance_us(30250u);
     CHECK(adc_ring_burst_stopped(NULL) && s_frozen_burst_held && s_idle_handoff_active);
@@ -5265,6 +5388,28 @@ static bool wp5_v153_f2_quarantined_adc_blocks_phase_b_and_healthy_keeps_idle_ri
     return true;
 }
 
+// V153-F3 / V154-F4: no foreground recovery service between cancellation
+// and the absolute 32 ms deadline. Observe the new ring before the 3 ms
+// V157-N1 gap limit, then again at 32 ms. Never move the deadline with
+// the alarm under test: the first FRESH read must already finish by 32 ms.
+static bool check_unserviced_ch1_recovery(uint64_t t_burst0) {
+    const uint64_t at_32ms = t_burst0 + STROBE_LIVE_BURST_MAX_US;
+    const uint64_t hard_stop = t_burst0 + STROBE_LIVE_BURST_HARD_STOP_US;
+    const uint64_t after_stop = burst_stop_alarm_at_us(hard_stop) + 1500u;
+    CHECK(g_now_us < after_stop && after_stop < at_32ms);
+    sim_advance_us(after_stop - g_now_us);
+    CHECK(s_burst_hw_stop_us >= t_burst0 && s_burst_hw_stop_us <= hard_stop + 10u);
+    CHECK(s_idle_handoff_active && s_active_start_us >= s_burst_hw_stop_us);
+    CHECK((mock_adc.cs & ADC_CS_START_MANY_BITS) != 0u);
+    float v5 = 0.0f;
+    CHECK(adc_5vin_read(&v5) == ADC_5VIN_FRESH && v5 > 5.0f);
+    CHECK(g_now_us < at_32ms);
+    sim_advance_us(at_32ms - g_now_us);
+    CHECK(g_now_us == at_32ms);
+    CHECK(adc_5vin_read(&v5) == ADC_5VIN_FRESH && v5 > 5.0f);
+    return true;
+}
+
 // ===========================================================================
 // Test 46 (V153-F3):
 //   (a) Emergency disarm (strobe_safe_off / strobe_live_disarm) during initial
@@ -5321,19 +5466,14 @@ static bool wp5_v153_f3_cancel_preserves_absolute_32ms_ch1_deadline(void) {
         CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
 
         sim_advance_us(25000u);
+        const alarm_id_t orig_alarm = s_burst_stop_alarm;
+        CHECK(orig_alarm >= 0);
         g_delay_dma_stop_polls = 4u;
         g_fail_alarm_alloc     = true; // EVEN WITH ALLOC FAILURE!
         strobe_live_disarm();          // emergency cut at FIRE +25,000 us!
         CHECK(!g_sm[0][0].enabled && !strobe_live_armed() && strobe_gate_level() == 0u);
-        CHECK(s_burst_stop_alarm >= 0 && s_burst_pre_stop_armed); // Original alarm kept in place!
-
-        // Advance to BURST + 32,000 us -> MUST ALREADY be recovered & FRESH (NEVER +56,720 us)!
-        const uint64_t at_32ms = t_burst0 + STROBE_LIVE_BURST_MAX_US;
-        if (at_32ms > g_now_us) sim_advance_us(at_32ms - g_now_us);
-        CHECK(s_burst_hw_stop_us <= t_burst0 + STROBE_LIVE_BURST_HARD_STOP_US + 10u);
-        CHECK((mock_adc.cs & ADC_CS_START_MANY_BITS) != 0u);
-        float v5 = 0.0f;
-        CHECK(adc_5vin_read(&v5) == ADC_5VIN_FRESH && v5 > 5.0f);
+        CHECK(s_burst_stop_alarm == orig_alarm && s_burst_pre_stop_armed);
+        CHECK(check_unserviced_ch1_recovery(t_burst0));
     }
     return true;
 }
@@ -5435,7 +5575,7 @@ static bool wp5_v153_f5_multi_word_inflight_dma_guard_rejects_w4_stale(void) {
     g_irq[0][0] = true;
 
     g_auto_tick_4ch_ring = false;
-    const uint64_t stop_at = g_alarms[0].active ? g_alarms[0].at_us : (t_fire + 30000u);
+    const uint64_t stop_at = burst_stop_alarm_at_us(t_fire + STROBE_LIVE_WATCH_MAX_US);
     if (stop_at > g_now_us) sim_advance_us(stop_at - g_now_us);
     CHECK(adc_ring_burst_stopped(NULL) && s_idle_handoff_active);
 
@@ -5496,7 +5636,7 @@ static bool wp5_v153_f6_discarded_frozen_shot_restores_main_ring_and_sweep(void)
     CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
     g_irq[0][0] = true;
 
-    // Healthy SRAM freeze runs at +30,002 us -> s_frozen_burst_held=true, s_idle_handoff_active=true!
+    // Healthy SRAM freeze runs at +28,002 us -> s_frozen_burst_held=true, s_idle_handoff_active=true!
     sim_advance_us(30250u);
     CHECK(adc_ring_burst_stopped(NULL) && s_frozen_burst_held && s_idle_handoff_active);
 
@@ -5807,14 +5947,7 @@ static bool wp5_v154_f4_auto_pi_loss_preserves_recovery_alarm_on_alloc_fail(void
     CHECK(!g_sm[0][0].enabled && !strobe_live_armed() && strobe_gate_level() == 0u);
     CHECK(s_burst_stop_alarm == orig_alarm && s_burst_pre_stop_armed);
 
-    // Advance to BURST + 32,000 us (no foreground service!) -> original alarm
-    // fires <= 31,500 us and resumes START_MANY = 1, ADC_5VIN_FRESH!
-    const uint64_t at_32ms = t_burst0 + STROBE_LIVE_BURST_MAX_US;
-    if (at_32ms > g_now_us) sim_advance_us(at_32ms - g_now_us);
-    CHECK(s_burst_hw_stop_us <= t_burst0 + STROBE_LIVE_BURST_HARD_STOP_US + 10u);
-    CHECK((mock_adc.cs & ADC_CS_START_MANY_BITS) != 0u);
-    float v5 = 0.0f;
-    CHECK(adc_5vin_read(&v5) == ADC_5VIN_FRESH && v5 > 5.0f);
+    CHECK(check_unserviced_ch1_recovery(t_burst0));
     return true;
 }
 
@@ -6663,8 +6796,10 @@ static bool wp5_v158_f3_healthy_3015us_analysis_confirms_and_launches_tail(void)
     CHECK(strobe_build_upstream(STROBE_UPSTREAM_PUTTER, 20u, &putter) == STROBE_BURST_OK);
 
     // (a) Healthy moving writer with 3,015 us simulated copy+analysis work
-    //     (FIRE +30,010 -> +33,025 us, before +35,004 us launch): earns second
-    //     confirmation cleanly and launches Phase B (8 pushes, SM0 enabled)!
+    //     (FIRE +28,010 -> +31,025 us): gated_live_analyse() observes
+    //     ADC_SUPPLY_NEEDS_CONFIRM, parks cleanly in TAIL_WAIT (0 pushes,
+    //     does NOT disarm live!), earns its second confirmation on the next
+    //     service tick (+10 us), and launches Phase B early into pre_wait!
     {
         reset_all(true);
         CHECK(arm_and_prove_live_gate(93u));
@@ -6679,34 +6814,31 @@ static bool wp5_v158_f3_healthy_3015us_analysis_confirms_and_launches_tail(void)
         uint64_t t_fire = 0u;
         CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
         g_irq[0][0] = true;
-        sim_advance_us(30010u);
+        sim_advance_us(28030u);
         CHECK(s_idle_handoff_active);
-        pitrac_service(); // enters TAIL_WAIT at FIRE +30,010 us
-
-        // Charge 3,015 us CPU work (now FIRE +33,025 us -> triggers gap_unconfirmed!)
-        sim_advance_us(3015u);
-        CHECK(adc_ring_supply_health() == ADC_SUPPLY_NEEDS_CONFIRM);
-        CHECK(s_active_gap_unconfirmed);
-        // First pitrac_service() in TAIL_WAIT MUST NOT kill live mode!
-        pitrac_service();
-        CHECK(shot_state() == SHOT_FIRING && strobe_live_armed());
-        // Next tick (10 us later) on moving writer confirms cleanly -> ADC_SUPPLY_HEALTHY!
-        sim_advance_us(10u);
         CHECK(adc_ring_supply_health() == ADC_SUPPLY_HEALTHY);
-        CHECK(!s_active_gap_unconfirmed);
 
-        // Advance cleanly into launch window (+35,004 us) -> Phase B launches (8 pushes, SM0=1)!
+        // Charge 3,015 us CPU work (now FIRE +31,053 us -> triggers gap_unconfirmed!)
         g_pio0_tx_puts = 0u;
-        const uint64_t on_time = t_fire + 35004u - 3u + 5u;
-        sim_advance_serviced_until(on_time);
+        sim_advance_us(3015u);
+        g_auto_tick_4ch_ring = false;
+        pitrac_service(); // runs gated_live_analyse() -> NEEDS_CONFIRM -> parks in TAIL_WAIT!
+        g_auto_tick_4ch_ring = true;
+        CHECK(s_active_gap_unconfirmed);
+        CHECK(shot_state() == SHOT_FIRING && strobe_live_armed());
+        CHECK(g_pio0_tx_puts == 0u && !g_sm[0][0].enabled);
+
+        // Next tick (10 us later) on moving writer confirms cleanly and launches Phase B!
+        sim_advance_us(10u);
         pitrac_service();
-        CHECK(g_sm[0][0].enabled && g_pio0_tx_puts >= 8u);
+        CHECK(!s_active_gap_unconfirmed);
+        CHECK(g_sm[0][0].enabled && g_pio0_tx_puts >= 8u && g_pio0_words[0] > 0u);
         CHECK(shot_state() == SHOT_FIRING && strobe_live_armed());
     }
 
-    // (b) Healthy moving writer arriving inside +35,001..35,031 us right after
-    //     a 3,015 us gap: stays parked on ADC_SUPPLY_NEEDS_CONFIRM without
-    //     aborting, confirms on the next retired-ch1 observation, and launches Phase B!
+    // (b) Healthy moving writer arriving near +35,000 us right after a 3,015 us gap:
+    //     stays parked on ADC_SUPPLY_NEEDS_CONFIRM without aborting, confirms on
+    //     the next retired-ch1 observation, and launches Phase B cleanly!
     {
         reset_all(true);
         CHECK(arm_and_prove_live_gate(93u));
@@ -6721,16 +6853,22 @@ static bool wp5_v158_f3_healthy_3015us_analysis_confirms_and_launches_tail(void)
         uint64_t t_fire = 0u;
         CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
         g_irq[0][0] = true;
-        sim_advance_us(30250u);
-        pitrac_service(); // TAIL_WAIT
-        sim_advance_serviced_until(t_fire + 31960u);
-        pitrac_service();
+        sim_advance_us(28030u);
+        CHECK(s_idle_handoff_active);
+        CHECK(adc_ring_supply_health() == ADC_SUPPLY_HEALTHY);
+        sim_advance_us(2000u);
+        CHECK(adc_ring_supply_health() == ADC_SUPPLY_HEALTHY);
+        sim_advance_us((t_fire + 31960u) - g_now_us);
+        CHECK(adc_ring_supply_health() == ADC_SUPPLY_HEALTHY);
 
-        // 3,015 us gap lands right before/inside the +35,001..35,031 us launch window:
+        // 3,015 us gap lands right before +35,004 us target rise:
         g_pio0_tx_puts = 0u;
         sim_advance_us(3015u);
-        pitrac_service();
+        g_auto_tick_4ch_ring = false;
+        pitrac_service(); // parks on NEEDS_CONFIRM!
+        g_auto_tick_4ch_ring = true;
         CHECK(shot_state() == SHOT_FIRING && strobe_live_armed());
+        CHECK(!g_sm[0][0].enabled && g_pio0_tx_puts == 0u);
         while (g_now_us < t_fire + 35025u && !g_sm[0][0].enabled) {
             sim_advance_us(2u);
             pitrac_service();
@@ -6746,11 +6884,10 @@ static bool wp5_v158_f3_healthy_3015us_analysis_confirms_and_launches_tail(void)
 //       wrap-around, odd oldest index, odd sample count (15,081 / 7 / 1),
 //       exact chronological order, 12-bit masking, and bit-15
 //       ADC_FREEZE_CONV_ERROR at first, middle, and odd-tail samples!
-//   (b) Linked v1.60 Cortex-M33 conservative upper-bound timing proof
-//       (2,300 us charged for copy + judgement + launch overhead):
-//       - Bin 4 (4.2 m/s RH, 3,839 us Phase B budget) -> launches Phase B
-//         cleanly with >1.5 ms margin (and stalled writer still gets 0 pushes)!
-//       - Canonical 9 us putter (5,031 us Phase B budget) -> launches Phase B
+//   (b) Charge the v1.62 model (3,500 us for copy + judgement + launch overhead):
+//       - Bin 4 (4.2 m/s RH, 22,031 us Phase B budget) -> launches Phase B
+//         cleanly (and stalled writer still gets 0 pushes)!
+//       - Canonical 10 us putter (7,031 us Phase B budget) -> launches Phase B
 //         cleanly inside budget WITHOUT even tripping the 3,000 us gap guard!
 // ===========================================================================
 static bool wp5_v159_f1_bin4_and_putter_upper_bound_timing(void) {
@@ -6798,8 +6935,7 @@ static bool wp5_v159_f1_bin4_and_putter_upper_bound_timing(void) {
         }
     }
 
-    // (b) Bin 4 (4.2 m/s RH, 3,839 us Phase B budget) charging the linked v1.60
-    //     ELF conservative upper bound (2,300 us copy + judgement)!
+    // (b) Bin 4 (4.2 m/s RH) under the conservative copy + judgement model.
     {
         strobe_pattern_cfg_t pcfg;
         strobe_pattern_result_t pres;
@@ -6819,7 +6955,7 @@ static bool wp5_v159_f1_bin4_and_putter_upper_bound_timing(void) {
                                      acc + 11u, STROBE_LIVE_WATCH_MAX_US, &wp));
         CHECK(!wp.full_burst && wp.next_unwatched_rise_us > STROBE_LIVE_WATCH_MAX_US);
         const uint32_t bin4_budget_us = wp.next_unwatched_rise_us + 30u - 3u - wp.freeze_rel_us;
-        CHECK(bin4_budget_us >= 3500u); // aperiodic bin 4 @ 4.2 m/s gives ~20,031 us budget (>= 3,500 us)!
+        CHECK(bin4_budget_us >= 3500u); // 50,004 + 30 - 3 - 28,000 = 22,031 us
 
         // Healthy moving writer:
         reset_all(true);
@@ -6838,7 +6974,6 @@ static bool wp5_v159_f1_bin4_and_putter_upper_bound_timing(void) {
         const uint64_t t_freeze = t_fire + wp.freeze_rel_us + 10u;
         if (t_freeze > g_now_us) sim_advance_us(t_freeze - g_now_us);
         CHECK(s_idle_handoff_active);
-        pitrac_service(); // copies + analyses Phase A -> TAIL_WAIT
 
         // Charge the full 3,500 us linked v1.62 UNCONDITIONAL worst-case upper bound
         // (including 3x 100-sample strictly descending plateaus + 3,696 isolated 11.0 A
@@ -6852,14 +6987,13 @@ static bool wp5_v159_f1_bin4_and_putter_upper_bound_timing(void) {
         CHECK(adc_ring_supply_health() == ADC_SUPPLY_HEALTHY);
         CHECK(!s_active_gap_unconfirmed);
 
-        // Advance cleanly to bin 4 Phase B launch window -> MUST launch with > 250 us margin
-        // even under the adversarial descending-plateau + 3,696-spike unconditional bound!
+        // v1.76: Phase B launches immediately into hardware-timed pre_wait with
+        // huge margin (> 18 ms on bin 4) even under the adversarial 3,500 us bound!
         g_pio0_tx_puts = 0u;
-        const uint64_t t_launch = t_fire + wp.next_unwatched_rise_us - 3u + 5u;
-        CHECK(g_now_us + 250u < t_launch);
-        sim_advance_serviced_until(t_launch);
-        pitrac_service();
-        CHECK(g_sm[0][0].enabled && g_pio0_tx_puts >= 4u);
+        const uint64_t t_target = t_fire + wp.next_unwatched_rise_us;
+        CHECK(g_now_us + 18000u < t_target);
+        pitrac_service(); // copies + analyses Phase A -> launches Phase B into pre_wait!
+        CHECK(g_sm[0][0].enabled && g_pio0_tx_puts >= 4u && g_pio0_words[0] > 18000u);
         CHECK(shot_state() == SHOT_FIRING && strobe_live_armed());
 
         // Stalled writer under the same bin 4 schedule STILL gets 0 pushes and SM0 off!
@@ -6886,9 +7020,8 @@ static bool wp5_v159_f1_bin4_and_putter_upper_bound_timing(void) {
         CHECK(shot_state() == SHOT_IDLE && shot_last_ref()->end == SHOT_END_ABORTED);
     }
 
-    // (c) V160-N2: Canonical 10 us putter (STROBE_D8_PULSE0_US = 10u, 5,031 us budget)
-    //     charging 3,450 us unconditional linked upper bound -> launches Phase B
-    //     cleanly with > 1.5 ms margin WITHOUT tripping gap_unconfirmed!
+    // (c) V160-N2: Canonical 10 us putter (7,031 us budget), including 2,010 us
+    //     until the foreground poll plus 3,500 us of work after the 28 ms freeze.
     {
         strobe_profile_t putter;
         CHECK(strobe_build_upstream(STROBE_UPSTREAM_PUTTER, STROBE_D8_PULSE0_US, &putter) == STROBE_BURST_OK);
@@ -6907,7 +7040,6 @@ static bool wp5_v159_f1_bin4_and_putter_upper_bound_timing(void) {
         CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
         g_irq[0][0] = true;
         sim_advance_us(30010u);
-        pitrac_service();
         sim_advance_us(450u);
         CHECK(adc_ring_supply_health() == ADC_SUPPLY_HEALTHY);
         sim_advance_us(2750u);
@@ -6916,11 +7048,10 @@ static bool wp5_v159_f1_bin4_and_putter_upper_bound_timing(void) {
         CHECK(adc_ring_supply_health() == ADC_SUPPLY_HEALTHY);
         CHECK(!s_active_gap_unconfirmed);
         g_pio0_tx_puts = 0u;
-        const uint64_t on_time = t_fire + 35004u - 3u + 5u;
-        CHECK(g_now_us + 1450u < on_time); // > 1.45 ms margin even on adversarial 3,500 us bound!
-        sim_advance_serviced_until(on_time);
-        pitrac_service();
-        CHECK(g_sm[0][0].enabled && g_pio0_tx_puts >= 8u);
+        const uint64_t target_rise = t_fire + 35004u;
+        CHECK(g_now_us + 1450u < target_rise); // > 1.45 ms margin even with 2 ms poll delay + 3.5 ms work!
+        pitrac_service(); // launches Phase B early into pre_wait!
+        CHECK(g_sm[0][0].enabled && g_pio0_tx_puts >= 8u && g_pio0_words[0] > 1400u);
         CHECK(shot_state() == SHOT_FIRING && strobe_live_armed());
     }
     return true;
@@ -6966,9 +7097,9 @@ static bool wp5_v159_n1_enter_tail_wait_in_window_needs_confirm(void) {
         CHECK(s_idle_handoff_active);
         (void)adc_ring_supply_health(); // records s_active_prev_obs_us (~t_fire + 31,908 us)
         g_pio0_tx_puts = 0u;
-        sim_advance_us((t_fire + 35005u) - g_now_us); // exact t_fire + 35,005 us (gap ~3,097 >= 3,000!)
+        sim_advance_us((t_fire + 34990u) - g_now_us); // gap ~3,082 >= 3,000 us, inside max_launch (+35,028 us)!
         g_auto_tick_4ch_ring = false;
-        strobe_gated_poll(NULL); // runs gated_live_analyse() already inside launch window!
+        strobe_gated_poll(NULL); // runs gated_live_analyse() near launch deadline with NEEDS_CONFIRM!
         g_auto_tick_4ch_ring = true;
 
         // MUST NOT have aborted live mode, and MUST NOT have launched Phase B yet!
@@ -6976,15 +7107,15 @@ static bool wp5_v159_n1_enter_tail_wait_in_window_needs_confirm(void) {
         CHECK(s_active_gap_unconfirmed);
         CHECK(g_pio0_tx_puts == 0u && !g_sm[0][0].enabled);
 
-        // Next tick (+10 us, still inside <= 30 us window): healthy moving writer
-        // confirms and launches Phase B cleanly!
+        // Next tick (+10 us, still inside <= 30 us lateness cap even with mock auto-ticks):
+        // healthy moving writer confirms and launches Phase B cleanly with D == 0!
         sim_advance_us(10u);
         pitrac_service();
         CHECK(g_sm[0][0].enabled && g_pio0_tx_puts >= 8u);
         CHECK(shot_state() == SHOT_FIRING && strobe_live_armed());
     }
 
-    // (b) Stalled writer entering TAIL_WAIT inside launch window with NEEDS_CONFIRM:
+    // (b) Stalled writer entering TAIL_WAIT near launch deadline with NEEDS_CONFIRM:
     //     stays parked with 0 pushes and aborts cleanly past s_gated_tail_max_start_us!
     {
         reset_all(true);
@@ -7001,14 +7132,14 @@ static bool wp5_v159_n1_enter_tail_wait_in_window_needs_confirm(void) {
         CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
         g_irq[0][0] = true;
         // Take initial observation at +31,900 us, let writer advance 24 us unseen,
-        // then stall and land at +35,005 us inside gated_live_analyse()!
+        // then stall and land at +35,000 us inside gated_live_analyse()!
         sim_advance_us((t_fire + 31900u) - g_now_us);
         CHECK(s_idle_handoff_active);
         (void)adc_ring_supply_health();
         sim_advance_us(24u);
         g_v155_f1_stall_idle_dma = true;
         g_pio0_tx_puts = 0u;
-        sim_advance_us((t_fire + 35005u) - g_now_us);
+        sim_advance_us((t_fire + 35000u) - g_now_us);
         g_auto_tick_4ch_ring = false;
         strobe_gated_poll(NULL); // gated_live_analyse() parks on NEEDS_CONFIRM (0 pushes!)
         g_auto_tick_4ch_ring = true;
@@ -7023,6 +7154,8 @@ static bool wp5_v159_n1_enter_tail_wait_in_window_needs_confirm(void) {
         pitrac_service();
         CHECK(g_pio0_tx_puts == 0u && !g_sm[0][0].enabled);
         CHECK(shot_state() == SHOT_IDLE && shot_last_ref()->end == SHOT_END_ABORTED);
+        CHECK(shot_last_ref()->strobe.tail_cut_reason == STROBE_TAIL_CUT_SUPPLY &&
+              strobe_tail_cut_reason() == STROBE_TAIL_CUT_SUPPLY);
     }
     return true;
 }
@@ -7095,8 +7228,9 @@ static bool wp5_v160_f2_supply_check_across_tail_launch_window(void) {
             CHECK(pump_ring_wait_to_cam_wait());
             uint64_t t_fire0 = 0u;
             CHECK(trigger_cam_ready_and_open_gate(prof, WAVE_HEALTHY, &t_fire0));
-            const uint64_t ap_mid0 = t_fire0 + (uint64_t)(rise_us - 3u) +
-                                     (uint64_t)(STROBE_LIVE_TAIL_MAX_LATE_US / 2u);
+            // v1.76: Phase B launches immediately upon completing the 3,500 us
+            // copy+judgement workload after wp.freeze_rel_us (+10 us)!
+            const uint64_t ap_mid0 = t_fire0 + (uint64_t)wp.freeze_rel_us + 3510u + 15u;
             const uint64_t delta_to_ap = ap_mid0 - t_dwell_end0;
 
             // Now start fresh after arm_live_and_settle() and advance in 1 ms steps
@@ -7169,20 +7303,16 @@ static bool wp5_v160_f2_supply_check_across_tail_launch_window(void) {
             sim_advance_us(2750u); // worst-case descending-plateau + 3,696-spike judgement
             CHECK(adc_ring_supply_health() == ADC_SUPPLY_HEALTHY);
             sim_advance_us(300u);  // wrapper + IRQ allowance
-            pitrac_service();      // completes gated_live_analyse() -> TAIL_WAIT!
-            CHECK(shot_state() == SHOT_FIRING && strobe_live_armed());
 
-            // Exact Phase B launch aperture: [rise - 3, rise + 27] (30 us wide)!
-            const uint64_t ap_start = t_fire + (uint64_t)(rise_us - 3u);
+            // Exact v1.76 early Phase B launch window around completion of analysis:
+            const uint64_t ap_start = t_fire + (uint64_t)wp.freeze_rel_us + 3510u;
             const uint64_t ap_end   = ap_start + (uint64_t)STROBE_LIVE_TAIL_MAX_LATE_US;
             bool this_dwell_overlapped = false;
 
             // Drive REAL pitrac_service() (power_fsm_step() FIRST, then shot_step()!)
-            // at exact 8 us superloop cadence across the 30 us Phase B launch aperture!
+            // across the early Phase B launch call AND subsequent pre_wait ticks!
             g_pio0_tx_puts = 0u;
-            const uint64_t t_end = ap_end + 16u;
-            while (g_now_us <= t_end && !g_sm[0][0].enabled) {
-                sim_advance_us(8u);
+            for (uint32_t step = 0u; step < 6u; step++) {
                 const uint32_t calls_before = g_v162_v5in_calls;
                 pitrac_service();
                 if (g_v162_v5in_calls != calls_before) {
@@ -7194,24 +7324,26 @@ static bool wp5_v160_f2_supply_check_across_tail_launch_window(void) {
                         aperture_overlap_count++;
                     }
                 }
+                sim_advance_us(8u);
             }
             g_v161_hw_2us_ring = false;
             if (!this_dwell_overlapped) non_overlap_control_count++;
             CHECK(g_sm[0][0].enabled && g_pio0_tx_puts >= 4u);
             CHECK(shot_state() == SHOT_FIRING && strobe_live_armed());
             CHECK(fault_current() == FAULT_NONE);
+            (void)rise_us;
         }
         // V162-F2: MUST observe >= 1 actual ADC_5VIN_FRESH interval intersecting
-        // [rise - 3, rise + 27] AND retain >= 1 non-overlap control for EACH profile!
+        // the launch window AND retain >= 1 non-overlap control for EACH profile!
         CHECK(aperture_overlap_count >= 1u && non_overlap_control_count >= 1u);
     }
 
     // 2. V162-F1: Exact unprimed-handoff counterexample -- Routine 100 ms supply
-    //    poll due RIGHT AFTER SRAM handoff (FIRE + 30,002 us, total_w == 0,
+    //    poll due RIGHT AFTER SRAM handoff (FIRE + 28,002 us, total_w == 0,
     //    dwell 63,050 us) on RH bin 4 (4.2 m/s) with the full 3,500 us workload!
     //    (a) Healthy advancing unprimed s_idle_ring -> returns ADC_5VIN_NOT_SAMPLED
     //        in <= 4 us (ZERO 1,048 us spin!), bin 4 finishes copy+judgement and
-    //        launches Phase B cleanly inside [33,809..33,839]!
+    //        launches Phase B cleanly inside the 30 us aperture!
     //    (b) Stalled unprimed s_idle_ring (total_w == 0, START_MANY=1, DMA EN|BUSY=1,
     //        converter frozen) -> returns ADC_5VIN_STALLED in <= 20 us (NEVER masks
     //        a dead converter behind NOT_SAMPLED!)!
@@ -7222,7 +7354,7 @@ static bool wp5_v160_f2_supply_check_across_tail_launch_window(void) {
                                      STROBE_LIVE_WATCH_MAX_US, &wp));
         const uint32_t rise_us = wp.next_unwatched_rise_us;
 
-        // (a) Healthy advancing unprimed s_idle_ring at FIRE + 30,002 us (dwell 63,050 us):
+        // (a) Healthy advancing unprimed s_idle_ring at FIRE + 28,002 us (dwell 63,050 us):
         reset_all(true);
         CHECK(arm_and_prove_live_gate(93u));
         shot_cfg_t cfg; shot_cfg_default(&cfg);
@@ -7245,23 +7377,22 @@ static bool wp5_v160_f2_supply_check_across_tail_launch_window(void) {
         g_v161_hw_2us_ring = true;
         g_v161_last_snap_us = 0u;
 
-        // Trigger unprimed-handoff supply read right at FIRE + 30,002 us (exact V162-F1!):
+        // Trigger unprimed-handoff supply read immediately after freeze (V162-F1):
         float v5 = 0.0f;
         const uint64_t t_u0 = g_now_us;
         const adc_5vin_status_t st_u = adc_5vin_read(&v5);
         CHECK(st_u == ADC_5VIN_NOT_SAMPLED); // 0 ms priming spin, NEVER false FRESH!
         CHECK((g_now_us - t_u0) <= 16u);     // << 1,048 us!
 
-        // Now charge full 3,500 us worst-case copy+judgement work and drive to launch:
+        // Now charge full 3,500 us worst-case copy+judgement work and launch early:
         sim_advance_us(450u);
         CHECK(adc_ring_supply_health() == ADC_SUPPLY_HEALTHY);
         sim_advance_us(2750u);
         CHECK(adc_ring_supply_health() == ADC_SUPPLY_HEALTHY);
         sim_advance_us(300u);
+        g_pio0_tx_puts = 0u;
         pitrac_service();
         CHECK(shot_state() == SHOT_FIRING && strobe_live_armed());
-
-        g_pio0_tx_puts = 0u;
         const uint64_t t_end = t_fire + rise_us + 40u;
         while (g_now_us <= t_end && !g_sm[0][0].enabled) {
             sim_advance_us(8u);
@@ -7299,7 +7430,7 @@ static bool wp5_v160_f2_supply_check_across_tail_launch_window(void) {
         //     r.total_w < 524 (61,000 us dwell + 3,000 us modeled work on bin 4):
         //     adc_5vin_read() while shot_busy() MUST NEVER fall through to the
         //     1,048 us blocking wait -> returns ADC_5VIN_NOT_SAMPLED in <= 16 us
-        //     and bin 4 launches Phase B cleanly inside [33,809..33,839]!
+        //     and bin 4 launches Phase B cleanly inside the 30 us aperture!
         reset_all(true);
         CHECK(arm_and_prove_live_gate(93u));
         shot_set_cfg(&cfg);
@@ -7323,9 +7454,9 @@ static bool wp5_v160_f2_supply_check_across_tail_launch_window(void) {
         CHECK(adc_5vin_read(&v5) == ADC_5VIN_NOT_SAMPLED); // NEVER 1,048 us wait!
         CHECK((g_now_us - t_w0) <= 16u);
         // Complete analysis and confirm moving writer -> bin 4 launches cleanly!
+        g_pio0_tx_puts = 0u;
         pitrac_service();
         CHECK(shot_state() == SHOT_FIRING && strobe_live_armed());
-        g_pio0_tx_puts = 0u;
         const uint64_t t_end3 = t_fire + rise_us + 40u;
         while (g_now_us <= t_end3 && !g_sm[0][0].enabled) {
             sim_advance_us(8u);
@@ -7837,6 +7968,8 @@ static bool wp5_v165_open_load_30pct_guard_manual_cal_and_detected(void) {
         }
         sr = shot_last_ref();
         CHECK(sr != NULL && sr->end == SHOT_END_ABORTED && sr->strobe.outcome == STROBE_RUN_GATE_CUT);
+        CHECK(sr->strobe.tail_cut_reason == STROBE_TAIL_CUT_LAUNCH &&
+              strobe_tail_cut_reason() == STROBE_TAIL_CUT_LAUNCH);
         CHECK(link_proto_handle(LINK_SHOT_REPORT, NULL, 0u, rsp, sizeof rsp) >= LINK_SHOT_HEADER_BYTES);
         CHECK(rsp[10] == SHOT_END_ABORTED && (rsp[9] & LINK_SHOT_F_LIVE) != 0u);
     }
@@ -9018,19 +9151,7 @@ static bool v168_upgrade_b_clip_fallback_hybrid_estimate_live_and_proto5(void) {
         strobe_pattern_cfg_default(&pcfg, STROBE_PAT_LUT);
         strobe_pattern_result_t pres;
         CHECK(strobe_build_pattern(&pcfg, 9.32f, &pres) == STROBE_PLAN_OK && pres.lut_bin == 9u);
-        uint64_t t_fire = 0u;
-        CHECK(trigger_cam_ready_and_open_gate(&pres.profile, WAVE_HEALTHY, &t_fire));
-        const uint32_t dur = strobe_profile_duration_us(&pres.profile);
-        sim_advance_us(dur + 20u);
-        g_irq[0][0] = true;
-        pitrac_service();
-        sim_advance_us(STROBE_LIVE_POST_US + 50u);
-        pitrac_service();
-        cam_rx_push(CAM_WORD_END);
-        for (int i = 0; i < 8 && shot_state() != SHOT_IDLE; i++) {
-            sim_advance_us(20u);
-            pitrac_service();
-        }
+        CHECK(complete_live_profile_from_cam_wait(&pres.profile, WAVE_HEALTHY));
         const shot_result_t *r = shot_last_ref();
         CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live && r->strobe.live_fired);
         CHECK(strobe_live_last()->meas.verdict == STROBE_VERDICT_OK);
@@ -9582,8 +9703,8 @@ static bool v169_item2_cam_timeout_default_max_cam_and_post_launch_budget(void) 
         CHECK(shot_last_ref()->cam_req.timeout_us < 20000u);
     }
 
-    // (b) Split putter freeze_rel_us = 30,000 us with tmo = 20,000 us:
-    //     clamps cleanly to ~280 us >= CAM_TIMEOUT_MIN_US and completes FIRED!
+    // (b) Split putter freeze_rel_us = 28,000 us with tmo = 20,000 us:
+    //     clamps cleanly to ~2,245 us >= CAM_TIMEOUT_MIN_US and completes FIRED!
     {
         strobe_profile_t putter;
         CHECK(strobe_build_upstream(STROBE_UPSTREAM_PUTTER, STROBE_D8_PULSE0_US, &putter) == STROBE_BURST_OK);
@@ -9601,11 +9722,11 @@ static bool v169_item2_cam_timeout_default_max_cam_and_post_launch_budget(void) 
         CHECK(pump_ring_wait_to_cam_wait());
         const float encoded_tmo_us = cam_cycles_to_us(
             cam_timeout_release_cycles(&camera_last()->plan), camera_last()->plan.sys_hz);
-        CHECK(encoded_tmo_us >= (float)CAM_TIMEOUT_MIN_US && encoded_tmo_us <= 500.0f);
+        CHECK(encoded_tmo_us >= 1500.0f && encoded_tmo_us <= 2500.0f);
         uint64_t t_fire = 0u;
         CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
         g_irq[0][0] = true;
-        sim_advance_us(30250u);
+        sim_advance_us(STROBE_LIVE_WATCH_MAX_US + 250u);
         pitrac_service();
         CHECK(strobe_live_last()->meas.verdict == STROBE_VERDICT_OK);
     }
@@ -9651,35 +9772,37 @@ static bool v169_item2_cam_timeout_default_max_cam_and_post_launch_budget(void) 
         pitrac_service();
         sim_advance_us(5u);
         g_pause_on_clk_hz_us = 700u;
-        g_pause_after_cam_enable_us = 650u;
+        g_pause_after_cam_enable_us = 2500u;
         pitrac_service();
         CHECK(g_pause_after_cam_enable_us == 0u && shot_state() == SHOT_CAM_WAIT);
         CHECK(cam_cycles_to_us(cam_timeout_release_cycles(&camera_last()->plan),
-                               camera_last()->plan.sys_hz) < 650.0f);
+                               camera_last()->plan.sys_hz) < 2500.0f);
         cam_rx_push(CAM_WORD_TIMEOUT);
         pitrac_service(); pitrac_service();
         CHECK(shot_state() == SHOT_IDLE && shot_last_ref()->end == SHOT_END_CAM_TIMEOUT);
     }
 
-    // A fully watched last rise at 29,999 us with a 100 us width needs
-    // 30,311 us (including gated PIO END and post samples), NOT 30,000.
-    // Even ideal 200 us fill + 1,000 us reserve cannot fit. Never launch.
+    // A fully watched last rise at 27,999 us with a 100 us width needs
+    // 28,311 us (including gated PIO END and post samples), NOT 28,000.
+    // With a 3,000 us cam_margin_us reserve (28,000 + 3,000 + 200 = 31,200 would
+    // fit, whereas 28,311 + 3,000 + 200 = 31,511 > 31,500 hard stop), it must never launch.
     {
         reset_all(true);
         CHECK(arm_and_prove_live_gate(93u));
+        CHECK(shot_param_set_u32(shot_param_find("cam_margin_us"), 3000u) == SHOT_PARAM_OK);
         shot_cfg_t cfg; shot_cfg_default(&cfg);
         cfg.pattern_mode = STROBE_PAT_CUSTOM;
         cfg.custom.count = 2u;
         cfg.custom.width_us[0] = 10u;
-        cfg.custom.gap_us[0] = 29989u;
+        cfg.custom.gap_us[0] = 27989u;
         cfg.custom.width_us[1] = 100u;
-        cfg.custom.t_rise_us[1] = 29999u;
+        cfg.custom.t_rise_us[1] = 27999u;
         cfg.cam_timeout_us = 20000u;
         strobe_watch_plan_t w;
         CHECK(strobe_live_watch_plan(cfg.custom.t_rise_us, cfg.custom.width_us, cfg.custom.gap_us,
                                      2u, strobe_profile_duration_us(&cfg.custom),
                                      STROBE_LIVE_WATCH_MAX_US, &w));
-        CHECK(w.full_burst && w.freeze_rel_us == 30311u);
+        CHECK(w.full_burst && w.freeze_rel_us == 28311u);
         shot_set_cfg(&cfg);
         CHECK(arm_live_and_settle());
         const uint32_t n_cam = g_cam_sm_enable_count;
@@ -9794,7 +9917,7 @@ static bool v169_item3_fast_shot_burst_overlap_before_analysis_and_slow_dwell(vo
 //               verifying strobe_build_pattern() + strobe_validate_live_profile()
 //               + REAL strobe_live_watch_plan() across MIXED, SHORT (10 us &
 //               auto), LUT (RH/LH, slot0 false/true), and UPSTREAM, PLUS live
-//               E2E firing of mode=mixed inside the 8.7 m/s Phase B tail band!
+//               E2E firing of mode=mixed inside the 9.3 m/s Phase B tail band!
 // ===========================================================================
 static bool v169_item4_watch_plan_sweep_2_to_100_mps(void) {
     strobe_pattern_cfg_t cfg;
@@ -9841,8 +9964,8 @@ static bool v169_item4_watch_plan_sweep_2_to_100_mps(void) {
         }
     }
 
-    // 4. Live E2E firing of default mode=mixed at 8.7 m/s (where raw pulse #4 at
-    //    268/8.7 = 30,805 us is shifted by tail-slack to 31,996 us for clean Phase B!):
+    // 4. Live E2E firing of default mode=mixed at 9.3 m/s (where raw pulse #4 at
+    //    268/9.3 = 28,817 us is shifted by tail-slack to 29,996 us for clean Phase B!):
     {
         reset_all(true);
         CHECK(arm_and_prove_live_gate(93u));
@@ -9854,30 +9977,30 @@ static bool v169_item4_watch_plan_sweep_2_to_100_mps(void) {
         strobe_pattern_cfg_default(&cfg, STROBE_PAT_MIXED);
         // Distinguish exact nominal geometry from the live tail-slack adjustment.
         // Both contracts cannot hold at this speed: the nominal 268 mm pulse
-        // rises at FIRE+30,809 us, just 809 us after freeze (2,000 required).
+        // rises at FIRE+28,821 us, just 821 us after freeze (2,000 required).
         const uint32_t widths[] = {10u, 10u, 35u, 35u, 35u};
         strobe_profile_t nominal;
-        CHECK(strobe_profile_from_nonuniform_slots(8.7f, widths, 5u, &nominal, NULL)
+        CHECK(strobe_profile_from_nonuniform_slots(9.3f, widths, 5u, &nominal, NULL)
               == STROBE_BURST_OK);
-        CHECK(nominal.t_rise_us[4] == 30805u);
+        CHECK(nominal.t_rise_us[4] == 28817u);
         CHECK(!strobe_live_watch_plan(nominal.t_rise_us, nominal.width_us, nominal.gap_us,
                                       nominal.count, strobe_profile_duration_us(&nominal),
                                       STROBE_LIVE_WATCH_MAX_US, &wp));
-        CHECK(strobe_build_pattern(&cfg, 8.7f, &res) == STROBE_PLAN_OK);
-        CHECK(res.profile.count == 5u && res.profile.t_rise_us[4] >= 31996u);
+        CHECK(strobe_build_pattern(&cfg, 9.3f, &res) == STROBE_PLAN_OK);
+        CHECK(res.profile.count == 5u && res.profile.t_rise_us[4] >= 29996u);
         CHECK(strobe_live_watch_plan(res.profile.t_rise_us, res.profile.width_us,
                                      res.profile.gap_us, res.profile.count,
                                      strobe_profile_duration_us(&res.profile),
                                      STROBE_LIVE_WATCH_MAX_US, &wp));
         CHECK(!wp.full_burst && wp.n_watched == 4u);
 
-        inject_ball_pass(8.7f);
+        inject_ball_pass(9.3f);
         pitrac_service();
         CHECK(pump_ring_wait_to_cam_wait());
         uint64_t t_fire = 0u;
         CHECK(trigger_cam_ready_and_open_gate(&res.profile, WAVE_HEALTHY, &t_fire));
         g_irq[0][0] = true;
-        sim_advance_us(30250u);
+        sim_advance_us(STROBE_LIVE_WATCH_MAX_US + 250u);
         pitrac_service();
         CHECK(strobe_live_last()->meas.verdict == STROBE_VERDICT_OK);
         const uint64_t tail_us = t_fire + (uint64_t)(wp.next_unwatched_rise_us - 3u);
@@ -9984,7 +10107,7 @@ static bool lut_default_4ms_deadlines(bool skipped) {
 
     // (b) Live fast-shot branch: 6.0 mm, 9.2 m/s, RH bin 9, x_ref_mm = 1.0 mm
     //     (measured Schmitt transit <= 1,500 us -> step_triggered starts BURST
-    //     immediately; single-phase 29.23 ms burst; target ~4,087 us > 4,000 us
+    //     immediately; two-phase burst at 28 ms watch; target ~4,087 us > 4,000 us
     //     default timeout), tested with BOTH 0 us and 1,800 us modeled analysis time!
     const uint64_t analysis_delays[2] = { 0u, 1800u };
     const float live_speed = skipped ? 14.5f : 9.2f;
@@ -10043,11 +10166,7 @@ static bool lut_default_4ms_deadlines(bool skipped) {
         strobe_pattern_cfg_default(&pcfg, STROBE_PAT_LUT);
         CHECK(strobe_build_pattern(&pcfg, live_speed, &pres) == STROBE_PLAN_OK && !pres.used_fallback);
 
-        uint64_t t_fire = 0u;
-        CHECK(trigger_cam_ready_and_open_gate(&pres.profile, WAVE_HEALTHY, &t_fire));
-        sim_advance_us(strobe_profile_duration_us(&pres.profile) + STROBE_LIVE_POST_US + CAM_HOLD_MARGIN_US + 20u);
-        g_irq[0][0] = true; cam_rx_push(CAM_WORD_END);
-        pitrac_service(); pitrac_service();
+        CHECK(complete_live_profile_from_cam_wait(&pres.profile, WAVE_HEALTHY));
 
         const shot_result_t *r = shot_last_ref();
         CHECK(r && r->end == SHOT_END_FIRED && !r->used_fallback);
@@ -10242,17 +10361,17 @@ static bool v169_f1_prefire_supply_reentry_and_slow_short_timeout(void) {
         strobe_info_t after; strobe_info(&after);
         CHECK(fabsf(after.budget_used_mc - before.budget_used_mc) < 1e-4f);
     }
-    // At 20 m/s the remaining travel is under pre_fire + 1.5 ms, but
-    // retaining the original capture cannot fit a 30 ms watch and the
-    // launch margin. A verified fresh IDLE interval and new BURST *do* fit.
+    // At 12.5 m/s (7 mm path -> fast-shot overlap), retaining the original capture
+    // cannot fit a 28 ms watch and the launch margin. A verified fresh IDLE interval
+    // and new BURST *do* fit.
     return run_long_burst_case(true, true, SHOT_CAM_TIMEOUT_DEFAULT);
 }
 
 // ===========================================================================
 // v1.69 FINAL_GATE r2 F1: Stock `short` mode (ten 10 us pulses), path=10.5 mm,
-//                         x_ref=1.0 mm, default 4,000 us timeout at 21.22 and
-//                         21.23 m/s (post-reserve budget in (200, 300] us:
-//                         281 us and 297 us). MUST fire all 10 pulses on time
+//                         x_ref=1.0 mm, default 4,000 us timeout, near 22.74 m/s
+//                         with 3,000 us reserve (post-reserve budget in (200, 300]
+//                         us). MUST fire all 10 pulses on time
 //                         (late == false) with fresh supply, required baseline,
 //                         zero blocking DMA stops, and single charge booking,
 //                         while late-dwell low-supply drop and missed (R <= 200)
@@ -10260,16 +10379,13 @@ static bool v169_f1_prefire_supply_reentry_and_slow_short_timeout(void) {
 // ===========================================================================
 static bool v169_r2_f1_short_mode_tight_restart_window_and_refusals(void) {
     // (a) Positive controls across the tight (200, 300] us post-reserve floor in stock
-    //     `short` mode (ten 10 us pulses, path=10.5 mm, x_ref=1.0 mm, default 4,000 us tmo):
-    //     - 21.20 m/s (g_v161_hw_2us_ring=true -> refined 21.20044, freeze_rel=30,221, post_res=279 us)
-    //     - 21.21 m/s (g_v161_hw_2us_ring=true -> refined 21.20736, freeze_rel=30,212, post_res=288 us)
-    //     - 21.22 m/s (g_v161_hw_2us_ring=true after settle -> refined ~21.202, post_res=281 us)
-    //     - 21.23 m/s (g_v161_hw_2us_ring=true after settle -> refined ~21.214, post_res=297 us)
+    //     `short` mode (ten 10 us pulses, path=10.5 mm, x_ref=1.0 mm, default 4,000 us tmo,
+    //     with cam_margin_us=3,000 us so 28 ms watch reproduces the exact (200, 300] us floor):
     const struct { float inj_mps; float ref_mps; bool hw_before_settle; } cases[4] = {
-        { 21.20f, 21.20044f, true  },
-        { 21.21f, 21.20736f, true  },
-        { 21.22f, 21.20200f, false },
-        { 21.23f, 21.21359f, false },
+        { 22.738f, 22.72527f, true  },
+        { 22.740f, 22.72727f, true  },
+        { 22.738f, 22.72518f, false },
+        { 22.741f, 22.72727f, false },
     };
     int transition_tick = -1;
     for (size_t si = 0u; si < 4u; si++) {
@@ -10277,6 +10393,7 @@ static bool v169_r2_f1_short_mode_tight_restart_window_and_refusals(void) {
         if (cases[si].hw_before_settle) g_v161_hw_2us_ring = true;
         g_path_mm = 10.5f;
         CHECK(arm_and_prove_live_gate(93u));
+        CHECK(shot_param_set_u32(shot_param_find("cam_margin_us"), 3000u) == SHOT_PARAM_OK);
         shot_cfg_t cfg; shot_cfg_default(&cfg);
         CHECK(cfg.cam_timeout_us == 4000u);
         cfg.pattern_mode = STROBE_PAT_SHORT;
@@ -10343,7 +10460,7 @@ static bool v169_r2_f1_short_mode_tight_restart_window_and_refusals(void) {
                                      strobe_profile_duration_us(&r->profile),
                                      STROBE_LIVE_WATCH_MAX_US, &wp));
         const uint32_t post_res = (uint32_t)STROBE_LIVE_BURST_HARD_STOP_US
-                                - wp.freeze_rel_us - SHOT_LIVE_CAM_BUDGET_MARGIN_US;
+                                - wp.freeze_rel_us - shot_proto()->cam_margin_us;
         CHECK(post_res > STROBE_LIVE_PRE_US && post_res <= 300u);
         CHECK(r->first_delay_us > 0u && r->first_delay_us <= post_res - STROBE_LIVE_PRE_US);
         // Single charge booking equal to profile charge!
@@ -10360,6 +10477,7 @@ static bool v169_r2_f1_short_mode_tight_restart_window_and_refusals(void) {
         g_v161_hw_2us_ring = true;
         g_path_mm = 10.5f;
         CHECK(arm_and_prove_live_gate(93u));
+        CHECK(shot_param_set_u32(shot_param_find("cam_margin_us"), 3000u) == SHOT_PARAM_OK);
         shot_cfg_t cfg; shot_cfg_default(&cfg);
         cfg.pattern_mode = STROBE_PAT_SHORT;
         cfg.x_ref_mm     = 1.0f;
@@ -10367,7 +10485,7 @@ static bool v169_r2_f1_short_mode_tight_restart_window_and_refusals(void) {
         CHECK(arm_live_and_settle());
         strobe_info_t si0; strobe_info(&si0);
         g_cam_sm_enable_count = 0u;
-        inject_ball_pass(21.22f);
+        inject_ball_pass(22.738f);
         pitrac_service();
         sim_advance_us(20u);
         pitrac_service();
@@ -10386,23 +10504,24 @@ static bool v169_r2_f1_short_mode_tight_restart_window_and_refusals(void) {
     }
 
     // (c) Negative control 2: late-dwell supply fault injected right before the
-    //     (200, 281] us transition (after supply had ALREADY passed early in dwell)
+    //     (200, 300] us transition (after supply had ALREADY passed early in dwell)
     //     MUST still reject at transition with zero second BURST, zero camera enable,
     //     zero blocking DMA stop, and zero charge booking!
     {
         reset_all(true);
         g_path_mm = 10.5f;
         CHECK(arm_and_prove_live_gate(93u));
+        CHECK(shot_param_set_u32(shot_param_find("cam_margin_us"), 3000u) == SHOT_PARAM_OK);
         shot_cfg_t cfg; shot_cfg_default(&cfg);
         cfg.pattern_mode = STROBE_PAT_SHORT;
         cfg.x_ref_mm     = 1.0f;
         shot_set_cfg(&cfg);
         CHECK(arm_live_and_settle());
-        g_v161_hw_2us_ring = true; // identical to the healthy 21.22 m/s control
+        g_v161_hw_2us_ring = true; // identical to the healthy 22.738 m/s control
         strobe_info_t si0; strobe_info(&si0);
         const uint32_t stops0 = g_dma_stop_safely_calls;
         g_cam_sm_enable_count = 0u;
-        inject_ball_pass(21.22f);
+        inject_ball_pass(22.738f);
         pitrac_service();
         sim_advance_us(20u);
         pitrac_service();
@@ -10474,11 +10593,7 @@ static bool v169_staged_burst_short_camera_windows(void) {
         strobe_pattern_cfg_t pcfg; strobe_pattern_result_t plan;
         strobe_pattern_cfg_default(&pcfg, cases[i].mode);
         CHECK(strobe_build_pattern(&pcfg, cases[i].refined, &plan) == STROBE_PLAN_OK);
-        uint64_t fire;
-        CHECK(trigger_cam_ready_and_open_gate(&plan.profile, WAVE_HEALTHY, &fire));
-        sim_advance_us(strobe_profile_duration_us(&plan.profile) + STROBE_LIVE_POST_US + 30u);
-        g_irq[0][0] = true; cam_rx_push(CAM_WORD_END);
-        pitrac_service(); pitrac_service();
+        CHECK(complete_live_profile_from_cam_wait(&plan.profile, WAVE_HEALTHY));
         const shot_result_t *r = shot_last_ref();
         CHECK(r && r->end == SHOT_END_FIRED && !r->late && !r->used_fallback);
         CHECK(r->pulses_fired == cases[i].count && r->strobe.live_fired);
@@ -10978,11 +11093,11 @@ static bool v172_c_putter_3p55_live_e2e(void) {
     uint64_t t_fire = 0u;
     CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
 
-    // Phase A (2 watched pulses: 0 ms and 5 ms; IRQ0 at ~5.05 ms; freeze at 30 ms):
+    // Phase A (2 watched pulses: 0 ms and 5 ms; IRQ0 at ~5.05 ms; freeze at 28 ms):
     sim_advance_us(5100u);
     g_irq[0][0] = true;
     pitrac_service();
-    sim_advance_us(25200u); // past 30 ms watch freeze -> Phase A verdict OK -> TAIL_WAIT!
+    sim_advance_us(23200u); // past 28 ms watch freeze -> Phase A verdict OK -> TAIL_WAIT!
     pitrac_service();
     // Advance through Phase B launch at 35 ms -> 145 ms final pulse:
     const uint64_t t_tail_launch = t_fire + 35000u;
@@ -11711,7 +11826,7 @@ static void build_t1a_profile(strobe_profile_t *out) {
 static bool complete_live_t1a_from_cam_wait(const strobe_profile_t *t1a) {
     uint64_t t_fire = 0u;
     CHECK(trigger_cam_ready_and_open_gate(t1a, WAVE_HEALTHY, &t_fire));
-    // Phase A: 12 watched pulses end at 27630 us; hardware stop freezes at 30000 us.
+    // Phase A: 12 watched pulses end at 27630 us; hardware stop freezes at 28000 us.
     sim_advance_us(27700u);
     g_irq[0][0] = true;
     pitrac_service();
@@ -12573,6 +12688,1143 @@ static bool v174_scope_c_mic_only_beam_off_t1a_and_matrix(void) {
     return true;
 }
 
+// ===========================================================================
+// 1.75 FW-1: Lower STROBE_LIVE_WATCH_MAX_US 30000 -> 28000 us (28 ms) while
+//            keeping all safety limits unchanged. Verify clean firing with
+//            500 us TOTAL to readiness and separately 500 us switch alone
+//            (720 us to readiness), with default cam_margin_us = 1000 us:
+//            (0) worst-case boundary straddling (100 us at 27,999 us ->
+//                freeze_rel_us = 28,303 us -> max_cam = 1,697 us at 500 us total),
+//            (1) SHORT [64, 72, 108, 68] mm (5x20 us, path=38 mm) at 7.0 & 8.15 m/s,
+//            (2) MIC_ONLY T1-A custom profile (12 watched + 1 tail, 6,864 us slack),
+//            (3) UPSTREAM_PUTTER (2 watched + 4 tail, 7,004 us slack).
+// ===========================================================================
+static bool check_switch_and_cam_budget(uint32_t switch_us, uint32_t freeze_us) {
+    CHECK(pump_ring_wait_to_cam_wait());
+    CHECK(shot_proto()->cam_margin_us == 1000u && g_burst_switch_delay_us == 0u);
+    const uint64_t t_loss = s_ch1_loss_deadline_us - STROBE_LIVE_BURST_HARD_STOP_US;
+    CHECK(s_ring_t0_us == t_loss + switch_us);
+    // 200 us to fill, then one 20 us service tick for the enable snapshot.
+    CHECK(camera_last()->t_start_us == t_loss + switch_us + 220u);
+    const uint32_t max_cam = 31500u - switch_us - 220u - freeze_us - 1000u;
+    const cam_plan_t *plan = &camera_last()->plan;
+    const uint32_t want = cam_us_to_cycles(max_cam, plan->sys_hz);
+    const uint32_t got = cam_timeout_release_cycles(plan);
+    CHECK((got >= want ? got - want : want - got) <= CAM_PIO_LOOP_CYCLES / 2u);
+    return true;
+}
+
+static bool v175_fw1_live_cases(uint32_t switch_us) {
+    // 0. Worst-case boundary straddling: 100 us pulse rising at 27,999 us + tail at 35 ms.
+    //    freeze_rel_us = 27,999 + 4 + 100 + 200 = 28,303 us.
+    //    With 500 us switch+baseline overhead and default cam_margin_us = 1000 us,
+    //    max_cam = 31,500 - 500 - 28,303 - 1,000 = 1,697 us >> CAM_TIMEOUT_MIN_US!
+    {
+        strobe_profile_t edge_prof;
+        memset(&edge_prof, 0, sizeof edge_prof);
+        edge_prof.count = 3u;
+        edge_prof.width_us[0] = 10u;  edge_prof.gap_us[0] = 27989u;
+        edge_prof.width_us[1] = 100u; edge_prof.gap_us[1] = 6901u;
+        edge_prof.width_us[2] = 20u;  edge_prof.gap_us[2] = 0u;
+        strobe_profile_finalize(&edge_prof);
+        CHECK(edge_prof.t_rise_us[1] == 27999u && edge_prof.t_rise_us[2] == 35000u);
+        strobe_watch_plan_t wp;
+        CHECK(strobe_live_watch_plan(edge_prof.t_rise_us, edge_prof.width_us, edge_prof.gap_us,
+                                     edge_prof.count, strobe_profile_duration_us(&edge_prof),
+                                     STROBE_LIVE_WATCH_MAX_US, &wp));
+        CHECK(!wp.full_burst && wp.n_watched == 2u && wp.freeze_rel_us == 28303u);
+        CHECK(wp.next_unwatched_rise_us == 35004u);
+        CHECK((uint32_t)STROBE_LIVE_BURST_HARD_STOP_US - 500u - wp.freeze_rel_us -
+              (uint32_t)SHOT_LIVE_CAM_BUDGET_MARGIN_US == 1697u);
+
+        reset_all(true);
+        CHECK(arm_and_prove_live_gate(93u));
+        CHECK(shot_proto()->cam_margin_us == 1000u);
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode   = STROBE_PAT_CUSTOM;
+        cfg.custom         = edge_prof;
+        cfg.cam_timeout_us = 4000u;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+        g_burst_switch_delay_us = switch_us;
+        inject_ball_pass(20.0f);
+        pitrac_service();
+        CHECK(check_switch_and_cam_budget(switch_us, wp.freeze_rel_us));
+        CHECK(complete_live_profile_from_cam_wait(&edge_prof, WAVE_HEALTHY));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live_fired && r->pulses_fired == 3u);
+        CHECK(r->strobe.ring_ready_us == switch_us + 220u);
+        CHECK(r->cam_req.timeout_us == (switch_us == 280u ? 1697u : 1477u));
+        CHECK(r->pulse_peak_ma[1] >= 8500u && r->pulse_peak_ma[2] == LINK_SHOT_PEAK_UNWATCHED);
+    }
+
+    // 1. Batch 3 SHORT [64, 72, 108, 68] mm (5x20 us, path=38.0 mm) at 7.0 and 8.15 m/s
+    //    with ~500 us ARMED->BURST latency + default cam_margin_us = 1000 us:
+    //    MUST fire cleanly (never SHOT_END_REFUSED / STROBE_REFUSE_ADC)!
+    static const uint32_t k_wide_gaps_um[4] = { 64000u, 72000u, 108000u, 68000u };
+    const float short_speeds[2] = { 7.0f, 8.15f };
+    for (size_t si = 0u; si < 2u; si++) {
+        reset_all(true);
+        g_path_mm = 38.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        CHECK(shot_proto()->cam_margin_us == 1000u);
+        CHECK(strobe_nonuniform_gaps_set(k_wide_gaps_um, 4u));
+        CHECK(shot_param_set_u32(shot_param_find("short_w"), 20u) == SHOT_PARAM_OK);
+        CHECK(shot_param_set_u32(shot_param_find("short_count"), 5u) == SHOT_PARAM_OK);
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode   = STROBE_PAT_SHORT;
+        cfg.cam_timeout_us = 4000u;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+
+        g_burst_switch_delay_us = switch_us;
+        inject_ball_pass(short_speeds[si]);
+        pitrac_service();
+        CHECK(check_switch_and_cam_budget(switch_us, 28000u));
+
+        // Generate the synthetic current waveform at the injected speed.
+        strobe_pattern_cfg_t pcfg;
+        strobe_pattern_result_t pres;
+        shot_fill_pattern_cfg(&pcfg, STROBE_PAT_SHORT);
+        CHECK(strobe_build_pattern(&pcfg, short_speeds[si], &pres) == STROBE_PLAN_OK);
+        strobe_watch_plan_t wp;
+        CHECK(strobe_live_watch_plan(pres.profile.t_rise_us, pres.profile.width_us,
+                                     pres.profile.gap_us, pres.profile.count,
+                                     strobe_profile_duration_us(&pres.profile),
+                                     STROBE_LIVE_WATCH_MAX_US, &wp));
+        CHECK(!wp.full_burst && wp.n_watched == 3u && wp.freeze_rel_us == 28000u);
+
+        CHECK(complete_live_profile_from_cam_wait(&pres.profile, WAVE_HEALTHY));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live_fired && !r->used_fallback);
+        CHECK(r->strobe.ring_ready_us == switch_us + 220u);
+        CHECK(r->pulses_fired == 5u && r->profile.count == 5u);
+        CHECK(r->refined.speed_valid && fabsf(r->refined.speed_mps - short_speeds[si]) < 0.01f);
+        CHECK(strobe_build_pattern(&pcfg, r->refined.speed_mps, &pres) == STROBE_PLAN_OK);
+        for (uint32_t i = 0u; i < 5u; ++i) {
+            CHECK(r->profile.t_rise_us[i] == pres.profile.t_rise_us[i] && r->profile.width_us[i] == 20u);
+        }
+        if (si == 1u) CHECK(r->profile.t_rise_us[3] == 33996u); // exact 6 ms slack (v1.76)
+        CHECK(r->profile_executed == SHOT_PROF_EXEC_SHORT && r->fallback_reason == SHOT_FB_NONE);
+        CHECK(r->watched_pulse_mask == 0x0007u && r->unwatched_pulse_mask == 0x0018u);
+        CHECK(r->pulse_peak_ma[0] >= 8500u && r->pulse_peak_ma[2] >= 8500u &&
+              r->pulse_peak_ma[3] == LINK_SHOT_PEAK_UNWATCHED &&
+              r->pulse_peak_ma[4] == LINK_SHOT_PEAK_UNWATCHED);
+        strobe_nonuniform_gaps_reset();
+    }
+
+    // 2. MIC_ONLY T1-A custom profile (12 watched + 1 tail, 6,864 us slack) with
+    //    ~500 us ARMED->BURST switch latency + default cam_margin_us = 1000 us!
+    {
+        reset_all(true);
+        strobe_profile_t t1a;
+        build_t1a_profile(&t1a);
+        strobe_watch_plan_t wp;
+        CHECK(strobe_live_watch_plan(t1a.t_rise_us, t1a.width_us, t1a.gap_us, t1a.count,
+                                     strobe_profile_duration_us(&t1a),
+                                     STROBE_LIVE_WATCH_MAX_US, &wp));
+        CHECK(!wp.full_burst && wp.n_watched == 12u && wp.freeze_rel_us == 28000u);
+        CHECK(wp.next_unwatched_rise_us == 34864u &&
+              wp.next_unwatched_rise_us - wp.freeze_rel_us == 6864u);
+
+        CHECK(arm_and_prove_live_gate(93u));
+        CHECK(shot_set_custom_profile(&t1a) == STROBE_BURST_OK);
+        shot_runtime_cfg_t rt;
+        shot_get_runtime_cfg(&rt);
+        rt.mic_mode       = SHOT_MIC_ONLY;
+        rt.mic_backup_pat = SHOT_MIC_PAT_CUSTOM;
+        shot_set_runtime_cfg(&rt);
+        CHECK(shot_arm_live() && shot_state() == SHOT_SETTLING);
+        for (int i = 0; i < 150 && shot_state() == SHOT_SETTLING; i++) {
+            sim_advance_us(1000u);
+            pitrac_service();
+        }
+        CHECK(shot_state() == SHOT_ARMED && !beam_enabled());
+
+        g_burst_switch_delay_us = switch_us;
+        g_v174_mic_t0_us = g_ring_sim_us + 80u;
+        g_v174_mic_amp   = 1500u;
+        g_v174_mic_poison_one = false;
+        g_armed_ch7_fn   = synth_v174_mic_ch7;
+        for (int i = 0; i < 10 && shot_state() == SHOT_ARMED; i++) {
+            sim_advance_us(104u);
+            pitrac_service();
+        }
+        g_armed_ch7_fn = NULL;
+        CHECK(shot_state() == SHOT_ANALYSING);
+        CHECK(check_switch_and_cam_budget(switch_us, wp.freeze_rel_us));
+        CHECK(complete_live_profile_from_cam_wait(&t1a, WAVE_HEALTHY));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live_fired && r->mic_only_triggered);
+        CHECK(r->strobe.ring_ready_us == switch_us + 220u);
+        CHECK(r->pulses_fired == 13u && r->watched_pulse_mask == 0x0FFFu &&
+              r->unwatched_pulse_mask == 0x1000u);
+        CHECK(r->pulse_peak_ma[11] >= 8500u && r->pulse_peak_ma[12] == LINK_SHOT_PEAK_UNWATCHED);
+    }
+
+    // 3. UPSTREAM_PUTTER (2 watched + 4 tail, 7,004 us slack) with ~500 us
+    //    ARMED->BURST switch latency + default cam_margin_us = 1000 us!
+    {
+        reset_all(true);
+        strobe_profile_t putter;
+        CHECK(strobe_build_upstream(STROBE_UPSTREAM_PUTTER, STROBE_PUTTER_WIDTH_US, &putter)
+              == STROBE_BURST_OK);
+        strobe_watch_plan_t wp;
+        CHECK(strobe_live_watch_plan(putter.t_rise_us, putter.width_us, putter.gap_us,
+                                     putter.count, strobe_profile_duration_us(&putter),
+                                     STROBE_LIVE_WATCH_MAX_US, &wp));
+        CHECK(!wp.full_burst && wp.n_watched == 2u && wp.freeze_rel_us == 28000u);
+        CHECK(wp.next_unwatched_rise_us == 35004u &&
+              wp.next_unwatched_rise_us - wp.freeze_rel_us == 7004u);
+
+        CHECK(arm_and_prove_live_gate(93u));
+        CHECK(shot_param_set_u32(shot_param_find("upstream_kind"), STROBE_UPSTREAM_PUTTER) == SHOT_PARAM_OK);
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode   = STROBE_PAT_UPSTREAM;
+        cfg.cam_timeout_us = 4000u;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+
+        g_burst_switch_delay_us = switch_us;
+        inject_ball_pass(20.0f);
+        pitrac_service();
+        CHECK(check_switch_and_cam_budget(switch_us, wp.freeze_rel_us));
+        CHECK(complete_live_profile_from_cam_wait(&putter, WAVE_HEALTHY));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live_fired && r->pulses_fired == 6u);
+        CHECK(r->strobe.ring_ready_us == switch_us + 220u);
+        CHECK(r->watched_pulse_mask == 0x0003u && r->unwatched_pulse_mask == 0x003Cu);
+        CHECK(r->pulse_peak_ma[0] >= 8500u && r->pulse_peak_ma[1] >= 8500u &&
+              r->pulse_peak_ma[2] == LINK_SHOT_PEAK_UNWATCHED &&
+              r->pulse_peak_ma[5] == LINK_SHOT_PEAK_UNWATCHED);
+    }
+    return true;
+}
+
+static bool v175_fw1_watch_28ms_500us_switch_latency_live_e2e(void) {
+    CHECK(v175_fw1_live_cases(280u)); // 500 us total to readiness
+    CHECK(v175_fw1_live_cases(500u)); // 500 us for switch alone, 720 us total
+    return true;
+}
+
+// ===========================================================================
+// 1.75 FW-2: Slow-chip & slow-putt fallback routing in STROBE_PAT_SHORT
+//            (while preserving Review 06 saturation, strict CUSTOM, and LUT):
+//   1. SHORT + KNOWN_CLEAN + DQ_NO_CROSSING + cmp_transit_us = 13079 ->
+//      SHORT @ 10.0 m/s (wide gaps: 4 watched + 1 tail, 3.2 ms slack;
+//      default gaps: all 5 pulses < 28 ms), used_fallback=true,
+//      profile_executed=SHORT, fallback_reason=SPEED_INVALID.
+//   2. SHORT + KNOWN_CLEAN + DQ_NO_CROSSING + cmp_transit_us = 317 (fast whiff) ->
+//      UPSTREAM_DRIVER (used_fallback=true, fallback_reason=SPEED_INVALID).
+//   3. SHORT + OBSERVED_CLIPPED or UNKNOWN + cmp_transit_us = 13079 ->
+//      conservative UPSTREAM_DRIVER (Review 06 preserved).
+//   4. SHORT + KNOWN_CLEAN + DQ_WINDOW_CLIP + slow putt ->
+//      UPSTREAM_PUTTER (fallback_reason=WINDOW_CLIP_PUTTER).
+// ===========================================================================
+static uint64_t g_v175_bimodal_t0_us  = 0u;
+static uint32_t g_v175_bimodal_dur_us = 0u;
+static uint32_t g_v175_bimodal_amp    = 1200u;
+static bool     g_v175_bimodal_poison = false;
+
+// Synthesizes a bimodal ball + trailing wedge clubhead optical pass on ch5:
+// stays continuously above thr_low across [t0, t0 + dur) so the software Schmitt
+// measures cmp_transit_us ~= dur, while two distinct equal peaks separated by a
+// valley below 50% peak trigger DQ_NO_CROSSING in detect_shot_refine().
+static uint16_t synth_v175_bimodal_ch5(uint64_t t_us) {
+    if (t_us < g_v175_bimodal_t0_us || t_us >= g_v175_bimodal_t0_us + (uint64_t)g_v175_bimodal_dur_us) {
+        return g_idle_ch5_code;
+    }
+    const uint64_t rel = t_us - g_v175_bimodal_t0_us;
+    const uint64_t dur = (uint64_t)g_v175_bimodal_dur_us;
+    if (g_v175_bimodal_poison && rel >= dur / 2u && rel < dur / 2u + 16u) {
+        return (uint16_t)((g_idle_ch5_code + 250u) | 0x8000u); // ADC conv_err -> SAT_HIST_UNKNOWN
+    }
+    const double u  = (double)rel / (double)dur;
+    const double d1 = (u - 0.20) / 0.08;
+    const double d2 = (u - 0.80) / 0.08;
+    const double bump = (double)g_v175_bimodal_amp * (exp(-0.5 * d1 * d1) + exp(-0.5 * d2 * d2));
+    double v = (double)g_idle_ch5_code + 220.0 + bump;
+    if (v > 4095.0) v = 4095.0;
+    return (uint16_t)llround(v);
+}
+
+static void inject_bimodal_pass(uint32_t dur_us, uint32_t amp, bool poison) {
+    uint16_t (*saved_fn)(uint64_t) = g_armed_ch5_fn;
+    g_v175_bimodal_dur_us = dur_us;
+    g_v175_bimodal_amp    = amp;
+    g_v175_bimodal_poison = poison;
+    g_v175_bimodal_t0_us  = g_ring_sim_us + 240u;
+    g_armed_ch5_fn        = synth_v175_bimodal_ch5;
+
+    const uint64_t end_us = g_v175_bimodal_t0_us + (uint64_t)dur_us + 400u;
+    while (g_now_us < end_us && shot_state() == SHOT_ARMED) {
+        sim_advance_us(160u);
+        pitrac_service();
+    }
+    g_armed_ch5_fn = saved_fn;
+}
+
+static bool v175_fw2_short_slow_chip_and_slow_putt_fallback(void) {
+    static const uint32_t k_wide_gaps_um[4] = { 64000u, 72000u, 108000u, 68000u };
+    strobe_profile_t drv;
+    CHECK(strobe_build_upstream(STROBE_UPSTREAM_DRIVER, STROBE_D8_PULSE0_US, &drv) == STROBE_BURST_OK);
+
+    // 1a. SHORT (wide gaps [64, 72, 108, 68] mm, 5x20 us) + KNOWN_CLEAN +
+    //     DQ_NO_CROSSING + cmp_transit_us ~= 13079 us -> SHORT @ 10.0 m/s!
+    {
+        reset_all(true);
+        g_path_mm = 38.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        CHECK(strobe_nonuniform_gaps_set(k_wide_gaps_um, 4u));
+        CHECK(shot_param_set_u32(shot_param_find("short_w"), 20u) == SHOT_PARAM_OK);
+        CHECK(shot_param_set_u32(shot_param_find("short_count"), 5u) == SHOT_PARAM_OK);
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+
+        inject_bimodal_pass(13079u, 1200u, false);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+
+        strobe_pattern_cfg_t pcfg; strobe_pattern_result_t pres;
+        shot_fill_pattern_cfg(&pcfg, STROBE_PAT_SHORT);
+        CHECK(strobe_build_pattern(&pcfg, 10.0f, &pres) == STROBE_PLAN_OK);
+        // v1.76: STROBE_LIVE_TAIL_MIN_SLACK_US = 6000 us -> nominal 31,200 us shifted to 33,996 us
+        CHECK(pres.profile.count == 5u &&
+              pres.profile.t_rise_us[0] == 0u && pres.profile.t_rise_us[1] == 6400u &&
+              pres.profile.t_rise_us[2] == 13600u && pres.profile.t_rise_us[3] == 24400u &&
+              pres.profile.t_rise_us[4] == 33996u);
+
+        CHECK(complete_live_profile_from_cam_wait(&pres.profile, WAVE_HEALTHY));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live_fired);
+        CHECK(!r->refined.speed_valid && (r->refined.quality & DQ_NO_CROSSING) != 0u &&
+              (r->refined.quality & (DQ_WINDOW_CLIP | DQ_SATURATED | DQ_NO_ADC | DQ_RING_LAPPED)) == 0u);
+        CHECK(r->refined.sat_history == DETECT_SAT_HIST_KNOWN_CLEAN && r->refined.adc_sat_samples == 0u);
+        CHECK(r->det_ev.cmp_transit_us >= 13000u && r->det_ev.cmp_transit_us <= 13200u);
+        CHECK(r->used_fallback && r->lut_bin == STROBE_LUT_NO_BIN);
+        CHECK(r->profile_requested == SHOT_PROF_REQ_SHORT &&
+              r->profile_executed == SHOT_PROF_EXEC_SHORT &&
+              r->fallback_reason == SHOT_FB_SPEED_INVALID);
+        CHECK(r->pulses_fired == 5u && r->profile.width_us[0] == 20u &&
+              r->profile.t_rise_us[4] == 33996u);
+        CHECK(r->watched_pulse_mask == 0x000Fu && r->unwatched_pulse_mask == 0x0010u);
+        CHECK(r->pulse_peak_ma[3] >= 8500u && r->pulse_peak_ma[4] == LINK_SHOT_PEAK_UNWATCHED);
+        strobe_nonuniform_gaps_reset();
+    }
+
+    // 1b. SHORT (default gaps [54, 60, 96, 58] mm, 5x20 us) + KNOWN_CLEAN +
+    //     DQ_NO_CROSSING + cmp_transit_us ~= 13079 us -> all 5 pulses fit < 28 ms!
+    {
+        reset_all(true);
+        g_path_mm = 38.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        CHECK(shot_param_set_u32(shot_param_find("short_w"), 20u) == SHOT_PARAM_OK);
+        CHECK(shot_param_set_u32(shot_param_find("short_count"), 5u) == SHOT_PARAM_OK);
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+
+        inject_bimodal_pass(13079u, 1200u, false);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+
+        strobe_pattern_cfg_t pcfg; strobe_pattern_result_t pres;
+        shot_fill_pattern_cfg(&pcfg, STROBE_PAT_SHORT);
+        CHECK(strobe_build_pattern(&pcfg, 10.0f, &pres) == STROBE_PLAN_OK);
+        CHECK(pres.profile.count == 5u && pres.profile.t_rise_us[4] == 26800u &&
+              pres.profile.span_us < STROBE_LIVE_WATCH_MAX_US);
+        CHECK(complete_live_profile_from_cam_wait(&pres.profile, WAVE_HEALTHY));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->used_fallback);
+        CHECK(r->profile_executed == SHOT_PROF_EXEC_SHORT &&
+              r->fallback_reason == SHOT_FB_SPEED_INVALID &&
+              r->watched_pulse_mask == 0x001Fu && r->unwatched_pulse_mask == 0u);
+    }
+
+    // 2. SHORT + KNOWN_CLEAN + DQ_NO_CROSSING + cmp_transit_us ~= 317 us (fast whiff) ->
+    //    MUST still take STROBE_UPSTREAM_DRIVER!
+    {
+        reset_all(true);
+        g_path_mm = 38.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        CHECK(strobe_nonuniform_gaps_set(k_wide_gaps_um, 4u));
+        CHECK(shot_param_set_u32(shot_param_find("short_w"), 20u) == SHOT_PARAM_OK);
+        CHECK(shot_param_set_u32(shot_param_find("short_count"), 5u) == SHOT_PARAM_OK);
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+
+        inject_bimodal_pass(317u, 1200u, false);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+        CHECK(complete_live_profile_from_cam_wait(&drv, WAVE_HEALTHY));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live_fired);
+        CHECK(!r->refined.speed_valid && (r->refined.quality & DQ_NO_CROSSING) != 0u);
+        CHECK(r->refined.sat_history == DETECT_SAT_HIST_KNOWN_CLEAN);
+        CHECK(r->det_ev.cmp_transit_us >= 280u && r->det_ev.cmp_transit_us < 5000u);
+        CHECK(r->used_fallback && r->pulses_fired == 8u && r->profile.t_rise_us[1] == 700u);
+        CHECK(r->profile_requested == SHOT_PROF_REQ_SHORT &&
+              r->profile_executed == SHOT_PROF_EXEC_UPSTREAM_DRIVER &&
+              r->fallback_reason == SHOT_FB_SPEED_INVALID);
+        strobe_nonuniform_gaps_reset();
+    }
+
+    // 3a. SHORT + OBSERVED_CLIPPED + cmp_transit_us ~= 13079 us ->
+    //     MUST still take conservative STROBE_UPSTREAM_DRIVER (Review 06 preserved)!
+    {
+        reset_all(true);
+        g_path_mm = 38.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        CHECK(strobe_nonuniform_gaps_set(k_wide_gaps_um, 4u));
+        CHECK(shot_param_set_u32(shot_param_find("short_w"), 20u) == SHOT_PARAM_OK);
+        CHECK(shot_param_set_u32(shot_param_find("short_count"), 5u) == SHOT_PARAM_OK);
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+
+        inject_bimodal_pass(13079u, 4500u, false);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+        CHECK(complete_live_profile_from_cam_wait(&drv, WAVE_HEALTHY));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live_fired);
+        CHECK(r->refined.sat_history == DETECT_SAT_HIST_OBSERVED_CLIPPED &&
+              (r->refined.quality & DQ_SATURATED) != 0u);
+        CHECK(r->det_ev.cmp_transit_us >= 13000u);
+        CHECK(r->used_fallback && r->interval_rejected && r->pulses_fired == 8u &&
+              r->profile.t_rise_us[1] == 700u);
+        CHECK(r->profile_executed == SHOT_PROF_EXEC_UPSTREAM_DRIVER &&
+              r->fallback_reason == SHOT_FB_SATURATED_CLIP);
+        strobe_nonuniform_gaps_reset();
+    }
+
+    // 3b. SHORT + DETECT_SAT_HIST_UNKNOWN + cmp_transit_us ~= 13079 us ->
+    //     MUST still take conservative STROBE_UPSTREAM_DRIVER (Review 06 preserved)!
+    {
+        reset_all(true);
+        g_path_mm = 38.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        CHECK(strobe_nonuniform_gaps_set(k_wide_gaps_um, 4u));
+        CHECK(shot_param_set_u32(shot_param_find("short_w"), 20u) == SHOT_PARAM_OK);
+        CHECK(shot_param_set_u32(shot_param_find("short_count"), 5u) == SHOT_PARAM_OK);
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+
+        g_slow_copy_reads = 3u;
+        g_slow_copy_advance_us = 2600u; // > 2048 us ring margin -> DQ_RING_LAPPED -> SAT_HIST_UNKNOWN
+        inject_bimodal_pass(13079u, 1200u, false);
+        pitrac_service();
+        CHECK(g_slow_copy_reads == 0u);
+        CHECK(pump_ring_wait_to_cam_wait());
+        CHECK(complete_live_profile_from_cam_wait(&drv, WAVE_HEALTHY));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live_fired);
+        CHECK((r->refined.quality & DQ_RING_LAPPED) != 0u &&
+              r->refined.sat_history == DETECT_SAT_HIST_UNKNOWN);
+        CHECK(r->det_ev.cmp_transit_us >= 13000u);
+        CHECK(r->used_fallback && r->interval_rejected && r->pulses_fired == 8u &&
+              r->profile.t_rise_us[1] == 700u);
+        CHECK(r->profile_executed == SHOT_PROF_EXEC_UPSTREAM_DRIVER &&
+              r->fallback_reason == SHOT_FB_SAT_HISTORY_UNKNOWN);
+        strobe_nonuniform_gaps_reset();
+    }
+
+    // 4. SHORT + KNOWN_CLEAN + DQ_WINDOW_CLIP + slow putt (1.2 m/s, > 30.72 ms ring) ->
+    //    routes to STROBE_UPSTREAM_PUTTER (SHOT_FB_WINDOW_CLIP_PUTTER)!
+    {
+        reset_all(true);
+        g_path_mm = 38.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        CHECK(strobe_nonuniform_gaps_set(k_wide_gaps_um, 4u));
+        CHECK(shot_param_set_u32(shot_param_find("short_w"), 20u) == SHOT_PARAM_OK);
+        CHECK(shot_param_set_u32(shot_param_find("short_count"), 5u) == SHOT_PARAM_OK);
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+        sim_advance_us(200u);
+        pitrac_service();
+
+        inject_ball_pass_ex(1.2f, 2000.0);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+
+        strobe_profile_t putter;
+        CHECK(strobe_build_upstream(STROBE_UPSTREAM_PUTTER, STROBE_PUTTER_WIDTH_US, &putter)
+              == STROBE_BURST_OK);
+        CHECK(complete_live_profile_from_cam_wait(&putter, WAVE_HEALTHY));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live_fired);
+        CHECK((r->refined.quality & DQ_WINDOW_CLIP) != 0u &&
+              (r->refined.quality & DQ_SATURATED) == 0u);
+        CHECK(r->refined.sat_history == DETECT_SAT_HIST_KNOWN_CLEAN &&
+              r->refined.adc_sat_samples == 0u);
+        CHECK(r->used_fallback && r->lut_bin == STROBE_LUT_NO_BIN);
+        CHECK(r->pulses_fired == 6u && r->profile.t_rise_us[5] == 145000u);
+        CHECK(r->profile_requested == SHOT_PROF_REQ_SHORT &&
+              r->profile_executed == SHOT_PROF_EXEC_UPSTREAM_PUTTER &&
+              r->fallback_reason == SHOT_FB_WINDOW_CLIP_PUTTER);
+        strobe_nonuniform_gaps_reset();
+    }
+    return true;
+}
+
+// ===========================================================================
+// 1.76 Silicon-Realistic Phase B Verification:
+//   Runs REAL shot.c + strobe.c + adc_engine.c + camera.c + power_fsm.c under
+//   an injected 3,500 us copy+analyse budget AND 45/150 us tail superloop
+//   cadence, then feeds the EXACT production-encoded
+//   Phase B word stream (direct TX + DMA) into real pio_sim executing assembled
+//   strobe_tail.pio (19 insns at PIO0 0..18, clkdiv = 150). Exact times
+//   below are SM-model times (zero register latency, pull on tick 0), NOT
+//   silicon edge measurements. Test nonzero TX latency separately below.
+//     1. SHORT @ 10.0 m/s (wide_halfball, cmp_us=17,411, q=DQ_NO_CROSSING) ->
+//        Pulse 4 fires at EXACT t_fire + 34,000 us (+/- 0 us), 20 us width,
+//        SHOT_END_FIRED, tail_cut=0 (Board 5 q1:g1 fix).
+//     2. MIC_ONLY T1-A (12+1, 13x10 us) under 150 us worst-case superloop ->
+//        Pulse 13 fires at EXACT t_fire + 34,864 us (+/- 0 us), 10 us width,
+//        SHOT_END_FIRED, tail_cut=0 (Board 5 q10:g11 fix).
+//     3. UPSTREAM_PUTTER (2+4, 10 words = 8 direct + 2 DMA) -> ALL 4 Phase B
+//        pulses fire at EXACT t_fire + {35004, 65004, 95004, 145004} us,
+//        20 us widths, SHOT_END_FIRED, tail_cut=0.
+//     4a. CAM_WORD_END / PIO1_IRQ_0 mid-pre_wait -> SM0 cut immediately,
+//         SHOT_END_ABORTED, STROBE_RUN_GATE_CUT, tail_cut=6 (IRQ_END).
+//     4b. Deferred-ISR GPIO10 drop mid-pre_wait -> real pio_sim emits 0 rising
+//         edges and lands at CUT_OFFSET (18); foreground reports tail_cut=7
+//         (HW_VETO); subsequent strobe_live_arm() clears tail_cut back to 0.
+// ===========================================================================
+static bool v176_verify_phase_b_pio_sim(const uint32_t *words, size_t n_words,
+                                        uint64_t t_enable_us,
+                                        const uint64_t *exp_rises_abs,
+                                        const uint32_t *exp_widths_us,
+                                        size_t n_exp,
+                                        uint32_t drop_gpio10_after_us,
+                                        uint64_t *stop_us) {
+    CHECK(n_words >= 4u && n_words <= 34u);
+    const unsigned tail_off = 19u - (unsigned)count_of(strobe_tail_program_instructions);
+    CHECK(tail_off == 0u);
+
+    bool tirq[8] = { false };
+    live_tail_pin_ctx_t pctx = { 1u << PIN_CAM_TRIGGER };
+    pio_sim_t tsm;
+    pio_sim_init(&tsm, tirq);
+    pio_sim_load(&tsm, strobe_tail_program_instructions,
+                 (unsigned)count_of(strobe_tail_program_instructions), tail_off);
+    tsm.set_base = PIN_STROBE_PULSE; tsm.set_count = 1u;
+    tsm.sideset_base = PIN_STROBE_PULSE; tsm.sideset_count = 1u; tsm.sideset_opt = true;
+    tsm.in_base = g_strobe_jmp_pin; tsm.in_count = 1u;
+    tsm.out_base = g_strobe_out_pin; tsm.out_count = 1u;
+    tsm.jmp_pin = g_strobe_jmp_pin;
+    tsm.input_sync_bypass = 1u << g_strobe_jmp_pin;
+    tsm.out_shift_right = false;
+    tsm.clkdiv = 150u;
+    tsm.pins = live_tail_pins_cb; tsm.pins_ctx = &pctx;
+    pio_sim_set_pc(&tsm, tail_off);
+    tsm.enabled = true;
+
+    size_t next_w = 0u;
+    while (next_w < n_words && tsm.tx.count < 4u) CHECK(pio_sim_tx_push(&tsm, words[next_w++]));
+
+    const uint64_t max_cyc = (drop_gpio10_after_us > 0u)
+                           ? ((uint64_t)words[0] + 64u) * 150u
+                           : 160000u * 150u;
+    const uint64_t drop_cyc = (uint64_t)drop_gpio10_after_us * 150u;
+    uint32_t prev = 0u;
+    uint64_t rise_cyc[16];
+    uint64_t fall_cyc[16];
+    size_t n_rises = 0u, n_falls = 0u;
+
+    for (uint64_t cyc = 0u; cyc < max_cyc; cyc++) {
+        if (drop_gpio10_after_us > 0u && cyc == drop_cyc) pctx.level = 0u;
+        while (next_w < n_words && tsm.tx.count < 4u) CHECK(pio_sim_tx_push(&tsm, words[next_w++]));
+        pio_sim_step(&tsm);
+        CHECK(!tsm.error);
+        const uint32_t cur = (tsm.out_level >> PIN_STROBE_PULSE) & 1u;
+        if (!prev && cur) {
+            CHECK(n_rises < count_of(rise_cyc));
+            rise_cyc[n_rises++] = cyc;
+        } else if (prev && !cur) {
+            CHECK(n_falls < count_of(fall_cyc));
+            fall_cyc[n_falls++] = cyc;
+        }
+        prev = cur;
+        if (tirq[0] || tsm.pc == tail_off + strobe_tail_CUT_OFFSET) {
+            CHECK(cyc % 150u == 0u);
+            *stop_us = t_enable_us + cyc / 150u;
+            break;
+        }
+    }
+
+    if (drop_gpio10_after_us > 0u) {
+        CHECK(n_rises == 0u && n_falls == 0u);
+        CHECK(!tirq[0] && !tirq[1]);
+        CHECK(tsm.pc == tail_off + strobe_tail_CUT_OFFSET);
+        return true;
+    }
+
+    CHECK(next_w == n_words && tirq[0] && tirq[1]);
+    CHECK(n_rises == n_exp && n_falls == n_exp);
+    for (size_t i = 0u; i < n_exp; i++) {
+        CHECK(rise_cyc[i] % 150u == 0u);
+        CHECK(t_enable_us + (rise_cyc[i] / 150u) == exp_rises_abs[i]);
+        CHECK(fall_cyc[i] - rise_cyc[i] == (uint64_t)exp_widths_us[i] * 150u);
+    }
+    return true;
+}
+
+static bool v176_launch_after_work(uint64_t fire) {
+    g_irq[0][0] = true;
+    sim_advance_us(fire + STROBE_LIVE_WATCH_MAX_US + 150u - g_now_us);
+    CHECK(s_idle_handoff_active);
+    g_v161_hw_2us_ring = true;
+    g_v161_last_snap_us = 0u;
+    sim_advance_us(450u);
+    g_phase_a_analysis_us = 3050u; // judgement + wrapper/IRQ; no synthetic supply observations
+    g_pio0_clkdiv_restarts = 0u;
+    g_pio0_tx_puts = 0u;
+    pitrac_service();
+    CHECK(g_phase_a_analysis_us == 0u && !g_sm[0][0].enabled && !g_pio0_tx_puts);
+    CHECK(strobe_live_armed() && shot_state() == SHOT_FIRING);
+    sim_advance_us(150u); // confirm ch1 on the next superloop pass
+    pitrac_service();
+    CHECK(g_sm[0][0].enabled && g_sm[0][0].pc == 0u && g_pio0_clkdiv_restarts == 1u);
+    CHECK(g_pio0_tx_puts == (g_pio0_words_n < 8u ? g_pio0_words_n : 8u));
+    return true;
+}
+
+// Deliver both hardware events in order, including when END beats the
+// foreground poll of IRQ0. Do not extend exposure to make a late tail pass.
+static bool v176_finish_at_cadence(uint64_t irq_us, bool worst_150us) {
+    const cam_run_t *cr = camera_last();
+    const uint32_t cycles = cam_release_after_fire_cycles(&cr->plan, cr->res.fire_cycles);
+    const uint64_t end_us = cr->t_start_us + (uint32_t)cam_cycles_to_us(cycles, cr->plan.sys_hz);
+    CHECK(g_now_us < irq_us && irq_us < end_us);
+    bool done = false, ended = false;
+    for (unsigned iter = 0; iter < 4000u && shot_state() != SHOT_IDLE; iter++) {
+        const uint64_t next = g_now_us + ((worst_150us || iter % 4u == 3u) ? 150u : 45u);
+        if (!done && irq_us <= next) {
+            CHECK(g_sm[0][0].enabled && !g_irq[0][0]);
+            if (irq_us > g_now_us) sim_advance_us(irq_us - g_now_us);
+            g_irq[0][0] = true;
+            done = true;
+        }
+        if (!ended && end_us <= next) {
+            if (end_us > g_now_us) sim_advance_us(end_us - g_now_us);
+            cam_rx_push(CAM_WORD_END);
+            ended = true;
+        }
+        if (next > g_now_us) sim_advance_us(next - g_now_us);
+        pitrac_service();
+    }
+    g_v161_hw_2us_ring = false;
+    CHECK(done && ended && shot_state() == SHOT_IDLE);
+    return true;
+}
+
+static bool v176_silicon_realistic_phase_b_pre_wait_and_tail_cut(void) {
+    static const uint32_t k_wide_gaps_um[4] = { 64000u, 72000u, 108000u, 68000u };
+
+    // 1. Exact Board 5 q1:g1: SHORT @ 10.0 m/s (wide_halfball, cmp_us=17411,
+    //    DQ_NO_CROSSING, KNOWN_CLEAN) under 3,500 us copy+analyse + 45/150 us superloop!
+    {
+        reset_all(true);
+        g_path_mm = 38.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        CHECK(strobe_nonuniform_gaps_set(k_wide_gaps_um, 4u));
+        CHECK(shot_param_set_u32(shot_param_find("short_w"), 20u) == SHOT_PARAM_OK);
+        CHECK(shot_param_set_u32(shot_param_find("short_count"), 5u) == SHOT_PARAM_OK);
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+
+        inject_bimodal_pass(17411u, 1200u, false);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+
+        strobe_pattern_cfg_t pcfg; strobe_pattern_result_t pres;
+        shot_fill_pattern_cfg(&pcfg, STROBE_PAT_SHORT);
+        CHECK(strobe_build_pattern(&pcfg, 10.0f, &pres) == STROBE_PLAN_OK);
+        strobe_watch_plan_t wp;
+        CHECK(strobe_live_watch_plan(pres.profile.t_rise_us, pres.profile.width_us,
+                                     pres.profile.gap_us, pres.profile.count,
+                                     strobe_profile_duration_us(&pres.profile),
+                                     STROBE_LIVE_WATCH_MAX_US, &wp));
+        CHECK(!wp.full_burst && wp.n_watched == 4u && wp.freeze_rel_us == 28000u &&
+              wp.next_unwatched_rise_us == 34000u);
+
+        uint64_t t_fire = 0u;
+        CHECK(trigger_cam_ready_and_open_gate(&pres.profile, WAVE_HEALTHY, &t_fire));
+        CHECK(v176_launch_after_work(t_fire));
+        CHECK(g_pio0_words_n == 4u && g_pio0_words[0] > 2000u);
+
+        // Verify EXACT Phase B waveform with real assembled strobe_tail.pio!
+        const uint64_t exp_r[1] = { t_fire + 34000u };
+        const uint32_t exp_w[1] = { 20u };
+        uint64_t irq_us = 0u;
+        CHECK(v176_verify_phase_b_pio_sim(g_pio0_words, g_pio0_words_n, g_pio0_enable_us,
+                                          exp_r, exp_w, 1u, 0u, &irq_us));
+
+        CHECK(v176_finish_at_cadence(irq_us, false));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live_fired);
+        CHECK(r->watched_pulse_mask == 0x000Fu && r->unwatched_pulse_mask == 0x0010u);
+        CHECK(r->strobe.tail_cut_reason == STROBE_TAIL_CUT_NONE && strobe_tail_cut_reason() == 0u);
+        strobe_nonuniform_gaps_reset();
+    }
+
+    // 2. Exact Board 5 q10:g11: MIC_ONLY T1-A (12 watched + 1 tail @ 34,860 us,
+    //    6.86 ms slack) under 3,500 us copy+analyse + 150 us worst-case superloop!
+    {
+        reset_all(true);
+        strobe_profile_t t1a;
+        build_t1a_profile(&t1a);
+        CHECK(arm_and_prove_live_gate(93u));
+        CHECK(shot_set_custom_profile(&t1a) == STROBE_BURST_OK);
+        shot_runtime_cfg_t rt;
+        shot_get_runtime_cfg(&rt);
+        rt.mic_mode       = SHOT_MIC_ONLY;
+        rt.mic_backup_pat = SHOT_MIC_PAT_CUSTOM;
+        shot_set_runtime_cfg(&rt);
+        CHECK(shot_arm_live() && shot_state() == SHOT_SETTLING);
+        for (int i = 0; i < 150 && shot_state() == SHOT_SETTLING; i++) {
+            sim_advance_us(1000u);
+            pitrac_service();
+        }
+        CHECK(shot_state() == SHOT_ARMED && !beam_enabled());
+
+        g_v174_mic_t0_us = g_ring_sim_us + 80u;
+        g_v174_mic_amp   = 1500u;
+        g_v174_mic_poison_one = false;
+        g_armed_ch7_fn   = synth_v174_mic_ch7;
+        for (int i = 0; i < 10 && shot_state() == SHOT_ARMED; i++) {
+            sim_advance_us(104u);
+            pitrac_service();
+        }
+        g_armed_ch7_fn = NULL;
+        CHECK(shot_state() == SHOT_ANALYSING);
+        CHECK(pump_ring_wait_to_cam_wait());
+
+        uint64_t t_fire = 0u;
+        CHECK(trigger_cam_ready_and_open_gate(&t1a, WAVE_HEALTHY, &t_fire));
+        CHECK(v176_launch_after_work(t_fire));
+        CHECK(g_pio0_words_n == 4u && g_pio0_words[0] > 3000u);
+
+        const uint64_t exp_r[1] = { t_fire + 34864u };
+        const uint32_t exp_w[1] = { 10u };
+        uint64_t irq_us = 0u;
+        CHECK(v176_verify_phase_b_pio_sim(g_pio0_words, g_pio0_words_n, g_pio0_enable_us,
+                                          exp_r, exp_w, 1u, 0u, &irq_us));
+
+        CHECK(v176_finish_at_cadence(irq_us, true));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live_fired && r->mic_only_triggered);
+        CHECK(r->watched_pulse_mask == 0x0FFFu && r->unwatched_pulse_mask == 0x1000u);
+        CHECK(r->strobe.tail_cut_reason == STROBE_TAIL_CUT_NONE);
+    }
+
+    // 3. UPSTREAM_PUTTER (2 watched + 4 tail -> 10 words = 8 direct + 2 DMA!)
+    //    under 3,500 us copy+analyse + 45/150 us superloop!
+    {
+        reset_all(true);
+        strobe_profile_t putter;
+        CHECK(strobe_build_upstream(STROBE_UPSTREAM_PUTTER, STROBE_PUTTER_WIDTH_US, &putter)
+              == STROBE_BURST_OK);
+        CHECK(arm_and_prove_live_gate(93u));
+        CHECK(shot_param_set_u32(shot_param_find("upstream_kind"), STROBE_UPSTREAM_PUTTER) == SHOT_PARAM_OK);
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_UPSTREAM;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+        inject_ball_pass(20.0f);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+
+        uint64_t t_fire = 0u;
+        CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
+        CHECK(v176_launch_after_work(t_fire));
+        CHECK(g_pio0_words_n == 10u && g_pio0_words[0] > 3000u); // 8 direct + 2 DMA!
+
+        const uint64_t exp_r[4] = {
+            t_fire + 35004u, t_fire + 65004u, t_fire + 95004u, t_fire + 145004u
+        };
+        const uint32_t exp_w[4] = {
+            putter.width_us[2], putter.width_us[3], putter.width_us[4], putter.width_us[5]
+        };
+        uint64_t irq_us = 0u;
+        CHECK(v176_verify_phase_b_pio_sim(g_pio0_words, g_pio0_words_n, g_pio0_enable_us,
+                                          exp_r, exp_w, 4u, 0u, &irq_us));
+
+        CHECK(v176_finish_at_cadence(irq_us, false));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live_fired);
+        CHECK(r->strobe.irq_seen && r->strobe.words == 5u + 10u);
+        CHECK(r->watched_pulse_mask == 0x0003u && r->unwatched_pulse_mask == 0x003Cu);
+        CHECK(r->strobe.tail_cut_reason == STROBE_TAIL_CUT_NONE);
+    }
+
+    // 4a & 4b. Mid-pre_wait hardware interlocks (PIO1_IRQ_0 END -> tail_cut=6;
+    //          deferred-ISR GPIO10 drop -> 0 rises in pio_sim + tail_cut=7 HW_VETO;
+    //          subsequent strobe_live_arm() clears tail_cut back to 0).
+    for (int mode = 0; mode < 2; mode++) {
+        reset_all(true);
+        strobe_profile_t putter;
+        CHECK(strobe_build_upstream(STROBE_UPSTREAM_PUTTER, STROBE_PUTTER_WIDTH_US, &putter)
+              == STROBE_BURST_OK);
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_CUSTOM; cfg.custom = putter;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+        inject_ball_pass(20.0f);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+
+        uint64_t t_fire = 0u;
+        CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, &t_fire));
+        g_irq[0][0] = true;
+        sim_advance_us(28150u);
+        sim_advance_us(2000u);
+        pitrac_service(); // launches Phase B early into pre_wait with D > 4,500 us!
+        CHECK(g_sm[0][0].enabled && g_sm[0][0].pc == 0u && g_pio0_words[0] > 4500u);
+
+        if (mode == 0) {
+            // (4a) PIO1_IRQ_0 fires 1,000 us into pre_wait -> immediate cut, tail_cut=6!
+            sim_advance_us(1000u);
+            cam_rx_push(CAM_WORD_END);
+            CHECK(!g_sm[0][0].enabled); // cut by ISR before foreground even runs!
+            pitrac_service();
+            pitrac_service();
+            const shot_result_t *r = shot_last_ref();
+            CHECK(r && r->end == SHOT_END_ABORTED && r->strobe.outcome == STROBE_RUN_GATE_CUT);
+            CHECK(r->unwatched_pulse_mask == 0u);
+            CHECK(r->strobe.tail_cut_reason == STROBE_TAIL_CUT_IRQ_END &&
+                  strobe_tail_cut_reason() == STROBE_TAIL_CUT_IRQ_END);
+            strobe_info_t ss; strobe_info(&ss);
+            CHECK(ss.live_exit == STROBE_LIVE_EXIT_RUN);
+        } else {
+            // (4b) Deferred-ISR GPIO10 drop 1,000 us into pre_wait -> real pio_sim
+            //      emits 0 rising edges and parks at CUT_OFFSET (18); foreground
+            //      observes PC == CUT_OFFSET and reports tail_cut=7 (HW_VETO)!
+            uint64_t cut_us = 0u;
+            CHECK(v176_verify_phase_b_pio_sim(g_pio0_words, g_pio0_words_n, g_pio0_enable_us,
+                                              NULL, NULL, 0u, 1000u, &cut_us));
+            g_defer_pio1_irq0 = true;
+            CHECK(cut_us > g_pio0_enable_us + 4500u);
+            sim_advance_serviced_until(cut_us);
+            g_sm[0][0].pc = strobe_tail_CUT_OFFSET;
+            pitrac_service();
+            pitrac_service();
+            g_defer_pio1_irq0 = false;
+            const shot_result_t *r = shot_last_ref();
+            CHECK(r && r->end == SHOT_END_ABORTED && r->strobe.outcome == STROBE_RUN_GATE_CUT);
+            CHECK(r->unwatched_pulse_mask == 0u);
+            CHECK(r->strobe.tail_cut_reason == STROBE_TAIL_CUT_HW_VETO &&
+                  strobe_tail_cut_reason() == STROBE_TAIL_CUT_HW_VETO);
+            // Re-arming live mode clears the sticky tail_cut_reason back to 0!
+            sim_advance_us(5000000u);
+            CHECK(strobe_live_arm() == STROBE_OK);
+            CHECK(strobe_tail_cut_reason() == STROBE_TAIL_CUT_NONE);
+        }
+    }
+    return true;
+}
+
+// Stop before the first foreground observation of the frozen Phase A. Use the
+// putter to exercise both the joined FIFO and the two-word DMA remainder.
+static bool v176_prepare_tail(uint64_t *fire, bool fail_retarget) {
+    reset_all(true);
+    strobe_profile_t putter;
+    CHECK(strobe_build_upstream(STROBE_UPSTREAM_PUTTER, 20u, &putter) == STROBE_BURST_OK);
+    CHECK(arm_and_prove_live_gate(93u));
+    shot_cfg_t cfg; shot_cfg_default(&cfg);
+    cfg.pattern_mode = STROBE_PAT_CUSTOM; cfg.custom = putter;
+    shot_set_cfg(&cfg);
+    CHECK(arm_live_and_settle());
+    inject_ball_pass(20.0f);
+    pitrac_service();
+    CHECK(pump_ring_wait_to_cam_wait());
+    g_fail_alarm_alloc = fail_retarget;
+    CHECK(trigger_cam_ready_and_open_gate(&putter, WAVE_HEALTHY, fire));
+    g_fail_alarm_alloc = false;
+    g_irq[0][0] = true;
+    sim_advance_us((*fire + (fail_retarget ? 31700u : 28500u)) - g_now_us);
+    CHECK(s_idle_handoff_active);
+    g_pio0_tx_puts = 0u;
+    g_pio0_enable_us = 0u;
+    return true;
+}
+
+static bool v176_tail_feed_deadline(void) {
+    // After sampling now_launch, DMA setup can cross the deadline even
+    // with D=0. With D>0, test the projected rise, not just enable time.
+    static const struct { uint32_t start, feed; bool late; } cases[] = {
+        {35026u, 3u, true}, {32000u, 31u, true}, {35028u, 0u, true},
+        {35004u, 1u, false}, {35024u, 1u, false}
+    };
+    for (size_t i = 0u; i < count_of(cases); i++) {
+        uint64_t fire;
+        CHECK(v176_prepare_tail(&fire, false));
+        g_auto_tick_4ch_ring = false;
+        while (g_now_us < fire + cases[i].start) {
+            const uint64_t left = fire + cases[i].start - g_now_us;
+            sim_advance_us(left > 1800u ? 1800u : left);
+            CHECK(adc_ring_supply_healthy());
+        }
+        g_pio0_feed_delay_us = cases[i].feed;
+        strobe_result_t sr;
+        const strobe_gated_t st = strobe_gated_poll(&sr);
+        g_auto_tick_4ch_ring = true;
+        CHECK(g_now_us >= fire + cases[i].start + cases[i].feed);
+        if (cases[i].late) {
+            CHECK(st == STROBE_GATED_FINISHED && g_pio0_enable_us == 0u);
+            CHECK(sr.outcome == STROBE_RUN_GATE_CUT && sr.pin_low_after && !sr.irq_seen);
+            CHECK(sr.tail_cut_reason == STROBE_TAIL_CUT_LATE &&
+                  strobe_tail_cut_reason() == STROBE_TAIL_CUT_LATE);
+            CHECK(!g_sm[0][0].enabled && !g_pio1_irq0_en && !g_pio1_rx_irq_src_en);
+            CHECK(!strobe_live_armed() && strobe_gate_level() == 0u);
+        } else {
+            CHECK(st == STROBE_GATED_RUNNING && g_sm[0][0].enabled);
+            CHECK(g_pio0_tx_puts == 8u && g_pio0_words_n == 10u && g_pio0_words[0] == 0u);
+            CHECK(g_pio0_enable_us + 6u <= fire + 35004u + STROBE_LIVE_TAIL_MAX_LATE_US);
+            CHECK(sr.tail_cut_reason == STROBE_TAIL_CUT_NONE);
+        }
+    }
+    return true;
+}
+
+static bool v176_tail_cancel_witness(void) {
+    // Stop/cancel can take precedence over the next poll (e.g. owner lease
+    // loss). Preserve the frozen reason, even if camera_safe_off clears RX.
+    for (unsigned mode = 0; mode < 5u; mode++) {
+        uint64_t fire;
+        CHECK(v176_prepare_tail(&fire, mode == 4u));
+        g_pio0_stop_pending = (mode == 0u) ? 1u : 0u;
+        g_end_at_clkdiv_restart = (mode == 2u);
+        strobe_result_t sr;
+        if (mode == 4u) {
+            CHECK(strobe_gated_poll(&sr) == STROBE_GATED_FINISHED);
+            CHECK(sr.tail_cut_reason == STROBE_TAIL_CUT_RETARGET && !g_pio0_tx_puts);
+        } else {
+            CHECK(strobe_gated_poll(&sr) == STROBE_GATED_RUNNING);
+            CHECK((g_pio0_enable_us != 0u) == (mode != 0u));
+            if (mode == 0u) CHECK(!g_pio0_tx_puts && !g_sm[0][0].enabled); // TAIL_WAIT
+            if (mode == 2u) CHECK(!g_sm[0][0].enabled && !g_irq_masked); // pending END ran on unmask
+            if (mode == 3u) {
+                sim_advance_serviced_until(fire + 35010u);
+                g_sm[0][0].pc = strobe_tail_CUT_OFFSET;
+            }
+            camera_safe_off();
+            CHECK(strobe_gated_cancel(&sr) == STROBE_GATE_OPENED);
+            const uint8_t reason = mode == 2u ? STROBE_TAIL_CUT_IRQ_END :
+                                   mode == 3u ? STROBE_TAIL_CUT_HW_VETO : STROBE_TAIL_CUT_CAM_DONE;
+            CHECK(sr.tail_cut_reason == reason);
+        }
+        CHECK(sr.tail_cut_reason == strobe_tail_cut_reason());
+        CHECK(sr.outcome == STROBE_RUN_GATE_CUT && sr.live_fired && !sr.irq_seen);
+        CHECK(sr.pin_low_after && sr.observed_us >= STROBE_LIVE_WATCH_MAX_US);
+        CHECK(!g_sm[0][0].enabled && !g_pio1_irq0_en && !g_pio1_rx_irq_src_en);
+        strobe_info_t si; strobe_info(&si);
+        CHECK(si.last.tail_cut_reason == sr.tail_cut_reason && si.last.pin_low_after);
+    }
+
+    // The converse ordering must not invent a cut. IRQ0 occurs before END,
+    // but both hardware events land during the same foreground poll.
+    uint64_t fire;
+    CHECK(v176_prepare_tail(&fire, false));
+    CHECK(strobe_gated_poll(NULL) == STROBE_GATED_RUNNING && g_pio0_words_n == 10u);
+    const uint64_t done = g_pio0_enable_us + g_pio0_words[0] + 6u + 110000u + 20u + 8u;
+    const cam_run_t *cr = camera_last();
+    const uint32_t cycles = cam_release_after_fire_cycles(&cr->plan, cr->res.fire_cycles);
+    const uint64_t end = cr->t_start_us + (uint32_t)cam_cycles_to_us(cycles, cr->plan.sys_hz);
+    CHECK(done < end && done > fire + 145000u);
+    sim_advance_serviced_until(done - 1000u);
+    CHECK(g_now_us < done && g_sm[0][0].enabled);
+    sim_advance_us(done - 1u - g_now_us);
+    g_auto_tick_4ch_ring = false;
+    g_sm[0][0].pc = 17u; // about to execute irq set 0
+    g_end_after_irq0_read_us = end;
+    (void)strobe_gated_poll(NULL);
+    g_auto_tick_4ch_ring = true;
+    CHECK(!g_end_after_irq0_read_us && !g_sm[0][0].enabled);
+    for (unsigned i = 0u; i < 4u && shot_state() != SHOT_IDLE; i++) pitrac_service();
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r && r->end == SHOT_END_FIRED && r->strobe.outcome == STROBE_RUN_OK);
+    CHECK(r->strobe.irq_seen && r->unwatched_pulse_mask == 0x003cu);
+    CHECK(!r->strobe.tail_cut_reason && !strobe_tail_cut_reason());
+    return true;
+}
+
+static uint64_t g_v177_sub_t0_us = 0u;
+static uint16_t g_v177_sub_amp   = 0u;
+
+static uint16_t synth_v177_sub_ch7(uint64_t t_us) {
+    if (g_v177_sub_amp > 0u && t_us >= g_v177_sub_t0_us && t_us < g_v177_sub_t0_us + 24u) {
+        return (uint16_t)(2048u + g_v177_sub_amp);
+    }
+    return 2048u;
+}
+
+// 1.77 FW-2: shot_mic_diag_status().max_dev tracks subthreshold, slow-rejected,
+// and accepted pulses in SHOT_MIC_BACKUP and SHOT_MIC_ONLY, is retained across
+// shot completion, manual disarm, and automatic disarm (ARMED_HOLD_LOST), and is
+// reset at the start of every new arm attempt (including SHOT_SETTLING entry so
+// an aborted settling attempt never leaks a stale max_dev from the prior session).
+static bool v177_fw2_mic_max_dev_lifecycle(void) {
+    shot_mic_diag_t md;
+
+    // 1. SHOT_MIC_BACKUP live armed session: subthreshold + slow-rejected -> manual disarm retains!
+    reset_all(true);
+    CHECK(arm_and_prove_live_gate(93u));
+    {
+        shot_runtime_cfg_t rt;
+        shot_get_runtime_cfg(&rt);
+        rt.mic_mode       = SHOT_MIC_BACKUP;
+        rt.mic_diag       = true;
+        rt.mic_grace_us   = SHOT_MIC_GRACE_DRIVER_US;
+        rt.mic_backup_pat = SHOT_MIC_PAT_DRIVER;
+        shot_set_runtime_cfg(&rt);
+    }
+    g_v177_sub_amp = 0u;
+    g_armed_ch7_fn = synth_v177_sub_ch7;
+    CHECK(arm_live_and_settle());
+    for (int i = 0; i < 25; i++) { sim_advance_us(1000u); pitrac_service(); }
+    shot_mic_diag_status(&md);
+    CHECK(md.ready && md.max_dev == 0u && md.onsets == 0u && md.slow_rejected == 0u);
+
+    // Subthreshold +75 codes (< min_dev 120): updates max_dev without triggering or slow-rejecting!
+    g_v177_sub_t0_us = g_now_us + 100u;
+    g_v177_sub_amp   = 75u;
+    for (int i = 0; i < 4; i++) { sim_advance_us(200u); pitrac_service(); }
+    shot_mic_diag_status(&md);
+    CHECK(shot_state() == SHOT_ARMED && md.max_dev == 75u &&
+          md.last_peak_dev == 0u && md.onsets == 0u && md.slow_rejected == 0u);
+
+    // Slow club whoosh (~750 codes, slow-rejected): updates max_dev!
+    g_v172_mic_t0_us    = g_now_us + 100u;
+    g_v172_mic_mode_sig = 2u;
+    g_armed_ch7_fn      = synth_v172_ch7;
+    for (int i = 0; i < 32; i++) { sim_advance_us(1000u); pitrac_service(); }
+    shot_mic_diag_status(&md);
+    CHECK(shot_state() == SHOT_ARMED && md.slow_rejected >= 1u && md.onsets == 0u &&
+          md.last_peak_dev == 0u && md.max_dev >= 700u);
+    const uint16_t saved_whoosh_max = md.max_dev;
+
+    // Manual disarm MUST retain max_dev!
+    CHECK(shot_arm(false));
+    CHECK(shot_state() == SHOT_IDLE);
+    shot_mic_diag_status(&md);
+    CHECK(md.max_dev == saved_whoosh_max);
+
+    // 2. Starting a new shot_arm_live() enters SHOT_SETTLING and MUST clear stale max_dev
+    //    immediately so an aborted SHOT_SETTLING never carries over the previous session!
+    CHECK(shot_arm_live());
+    CHECK(shot_state() == SHOT_SETTLING);
+    shot_mic_diag_status(&md);
+    CHECK(!md.ready && md.max_dev == 0u && md.onsets == 0u && md.slow_rejected == 0u);
+    // Abort SHOT_SETTLING via SETTLE_HOLD_LOST (beam off) -> max_dev MUST stay 0!
+    beam_enable(false);
+    sim_advance_us(1000u);
+    pitrac_service();
+    CHECK(shot_state() == SHOT_IDLE);
+    shot_mic_diag_status(&md);
+    CHECK(md.max_dev == 0u);
+
+    // 3. Automatic disarm (ARMED_HOLD_LOST) MUST retain max_dev!
+    g_v177_sub_amp = 0u;
+    g_armed_ch7_fn = synth_v177_sub_ch7;
+    CHECK(arm_live_and_settle());
+    for (int i = 0; i < 25; i++) { sim_advance_us(1000u); pitrac_service(); }
+    g_v177_sub_t0_us = g_now_us + 100u;
+    g_v177_sub_amp   = 90u;
+    for (int i = 0; i < 4; i++) { sim_advance_us(200u); pitrac_service(); }
+    shot_mic_diag_status(&md);
+    CHECK(shot_state() == SHOT_ARMED && md.max_dev == 90u);
+    beam_enable(false); // triggers SHOT_DISARM_ARMED_HOLD_LOST
+    sim_advance_us(1000u);
+    pitrac_service();
+    CHECK(shot_state() == SHOT_IDLE && shot_last_disarm()->reason == SHOT_DISARM_ARMED_HOLD_LOST);
+    shot_mic_diag_status(&md);
+    CHECK(md.max_dev == 90u);
+
+    // 4. Shot completion retains max_dev; next arm in SHOT_MIC_ONLY resets it and tracks
+    //    its own max_dev; switching to SHOT_MIC_LOG and arming clears it to 0!
+    g_v172_mic_mode_sig = 0u;
+    g_armed_ch7_fn      = synth_v172_ch7;
+    CHECK(arm_live_and_settle());
+    for (int i = 0; i < 25; i++) { sim_advance_us(1000u); pitrac_service(); }
+    g_v172_mic_t0_us    = g_now_us + 100u;
+    g_v172_mic_mode_sig = 1u;
+    for (int i = 0; i < 35 && shot_state() == SHOT_ARMED; i++) {
+        sim_advance_us(200u);
+        pitrac_service();
+    }
+    CHECK(pump_ring_wait_to_cam_wait());
+    strobe_profile_t drv;
+    CHECK(strobe_build_upstream(STROBE_UPSTREAM_DRIVER, STROBE_D8_PULSE0_US, &drv) == STROBE_BURST_OK);
+    CHECK(complete_live_short_burst_from_cam_wait(&drv));
+    CHECK(shot_state() == SHOT_IDLE);
+    shot_mic_diag_status(&md);
+    CHECK(md.max_dev >= 700u && md.onsets == 1u);
+
+    // Next arm in SHOT_MIC_ONLY (dry, beam off): resets max_dev on entry to SHOT_SETTLING!
+    strobe_live_disarm();
+    beam_enable(false);
+    sim_advance_us(25000u); // allow DAC_SETTLE_MS (20 ms) before dry arm
+    pitrac_service();
+    {
+        shot_runtime_cfg_t rt;
+        shot_get_runtime_cfg(&rt);
+        rt.mic_mode       = SHOT_MIC_ONLY;
+        rt.mic_backup_pat = SHOT_MIC_PAT_DRIVER;
+        shot_set_runtime_cfg(&rt);
+    }
+    g_v177_sub_amp = 0u;
+    g_armed_ch7_fn = synth_v177_sub_ch7;
+    CHECK(shot_arm(true));
+    CHECK(shot_state() == SHOT_SETTLING);
+    shot_mic_diag_status(&md);
+    CHECK(md.max_dev == 0u);
+    for (int i = 0; i < 30 && shot_state() == SHOT_SETTLING; i++) {
+        sim_advance_us(1000u);
+        pitrac_service();
+    }
+    CHECK(shot_state() == SHOT_ARMED);
+    g_v177_sub_t0_us = g_now_us + 100u;
+    g_v177_sub_amp   = 60u;
+    for (int i = 0; i < 4; i++) { sim_advance_us(200u); pitrac_service(); }
+    shot_mic_diag_status(&md);
+    CHECK(md.max_dev == 60u);
+    CHECK(shot_arm(false));
+    shot_mic_diag_status(&md);
+    CHECK(md.max_dev == 60u);
+
+    // Switch to SHOT_MIC_LOG and arm -> clears s_mic_tracker so max_dev == 0!
+    {
+        shot_runtime_cfg_t rt;
+        shot_get_runtime_cfg(&rt);
+        rt.mic_mode = SHOT_MIC_LOG;
+        shot_set_runtime_cfg(&rt);
+    }
+    beam_enable(true);
+    sim_advance_us(3000u); // populate IDLE ch5 baseline window
+    pitrac_service();
+    CHECK(shot_arm(true));
+    shot_mic_diag_status(&md);
+    CHECK(md.max_dev == 0u && !md.ready);
+    CHECK(shot_arm(false));
+    g_armed_ch7_fn = NULL;
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -12680,6 +13932,12 @@ int main(int argc, char **argv) {
         TEST(v174_scope_b_supervised_oneshot_fault_injection),
         TEST(v174_owner_boundaries_and_pre_ready_queue),
         TEST(v174_scope_c_mic_only_beam_off_t1a_and_matrix),
+        TEST(v175_fw1_watch_28ms_500us_switch_latency_live_e2e),
+        TEST(v175_fw2_short_slow_chip_and_slow_putt_fallback),
+        TEST(v176_silicon_realistic_phase_b_pre_wait_and_tail_cut),
+        TEST(v176_tail_feed_deadline),
+        TEST(v176_tail_cancel_witness),
+        TEST(v177_fw2_mic_max_dev_lifecycle),
 #undef TEST
     };
     if (argc == 2) {

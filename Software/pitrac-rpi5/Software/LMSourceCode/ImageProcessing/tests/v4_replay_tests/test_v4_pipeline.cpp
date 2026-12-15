@@ -773,9 +773,13 @@ void TestSameCameraSpinOffAxisNonzeroRotation() {
         CHECK_NEAR(r.total_spin_rpm, want_tot, 1e-3, "Total RPM conservation failed");
     }
 
-    // 4. Quality & wrap-ambiguity rejection gates!
-    auto wrap = make_synthetic_input(CameraRole::kCam0, {1.0, 0.0, 0.0}, 8500.0, 0.0, 0.0);  // 91.8 deg in 1.8 ms!
-    CHECK(!EstimateSameCameraSpin(wrap).valid, "Wrap ambiguity (> 65 deg/step) must be rejected");
+    // 4. Quality & wrap-ambiguity rejection gates (SW-2 widened max_step_angle_deg to 115 deg)!
+    auto high_wedge = make_synthetic_input(CameraRole::kCam0, {1.0, 0.0, 0.0}, 8500.0, 0.0, 0.0);  // 91.8 deg in 1.8 ms
+    auto hw_res = EstimateSameCameraSpin(high_wedge);
+    CHECK(hw_res.valid && std::abs(hw_res.back_spin_rpm - 8500.0) < 1e-3,
+          "91.8 deg/step (<= 115 deg) high-spin wedge must pass under SW-2");
+    auto wrap = make_synthetic_input(CameraRole::kCam0, {1.0, 0.0, 0.0}, 11000.0, 0.0, 0.0);  // 118.8 deg in 1.8 ms!
+    CHECK(!EstimateSameCameraSpin(wrap).valid, "Wrap ambiguity (> 115 deg/step) must be rejected");
 
     auto low_score = make_synthetic_input(CameraRole::kCam0, {1.0, 0.0, 0.0}, 2500.0, 0.0, 0.0);
     low_score.quality.match_score = 0.25f;
@@ -1473,6 +1477,7 @@ void TestBestSameCameraSpinSelection() {
         SpinPredictionOutput out{};
         out.ok = true;
         out.match_score = 0.94f;
+        out.peak_margin = 0.20f;
         if (role == CameraRole::kCam0) {
             ++cam0_calls;
         } else if (role == CameraRole::kCam1) {
@@ -1485,7 +1490,7 @@ void TestBestSameCameraSpinSelection() {
     V2ProcessedShot shot = ProcessJoinedShotBundle(bundle, rig, det0, det1, {}, spin_cb);
     CHECK(shot.admissible && shot.validity.spin, "CAM1 fallback must recover valid spin when CAM0 is clipped");
     CHECK(cam0_calls == 0, "C1-pregate must skip SpinPredictor calls on clipped CAM0 pair");
-    CHECK(cam1_calls == 1, "Spin callback must have evaluated CAM1 same-camera pair");
+    CHECK(cam1_calls == 2, "Pass 1 must evaluate all pairs without early-breaking on solo (got " + std::to_string(cam1_calls) + ")");
     CHECK(shot.back_spin_rpm.has_value() && std::abs(*shot.back_spin_rpm - 3000) <= 5,
           "Expected ~3000 RPM backspin from CAM1 fallback");
 
@@ -1509,16 +1514,40 @@ void TestBestSameCameraSpinSelection() {
         CHECK(total_calls == 0, label + ": C1-pregate must make 0 predictor calls (got " + std::to_string(total_calls) + ")");
     };
 
-    {   // Blur > max_blur_px (6.0) on middle ball invalidates both consecutive pairs
+    {   // Blur > max_blur_px (10.0) on middle ball invalidates both consecutive pairs
         auto d0 = det1;
         auto d1 = det1;
         for (size_t i = 0; i < d0.size(); ++i) {
             d0[i].cx_px = det0[i].cx_px;
             d0[i].cy_px = det0[i].cy_px;
         }
-        d0[1].blur_px = 7.2;
+        d0[1].blur_px = 11.5;
         d1[1].blur_px = std::numeric_limits<double>::quiet_NaN();
         check_zero_calls("High/NaN blur", d0, d1);
+    }
+    {   // Feature 2: blur_px = 7.5 (between old 6.0 and new 10.0) now PASSES spin pre-gate
+        auto d0 = det1;
+        auto d1 = det1;
+        for (size_t i = 0; i < d0.size(); ++i) {
+            d0[i].cx_px = det0[i].cx_px;
+            d0[i].cy_px = det0[i].cy_px;
+        }
+        d0[1].blur_px = 7.5;
+        d1[1].blur_px = 7.5;
+        int pass_calls = 0;
+        SameCameraSpinPredictFn cb_ok = [&](CameraRole, const BallDetection2D&, const BallDetection2D&,
+                                            const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            ++pass_calls;
+            SpinPredictionOutput out{};
+            out.ok = true;
+            out.match_score = 0.95f;
+            out.R_mid = R_mid1;
+            return out;
+        };
+        V2ProcessedShot s_ok = ProcessJoinedShotBundle(bundle, rig, d0, d1, {}, cb_ok);
+        CHECK(s_ok.admissible && pass_calls > 0,
+              "blur_px = 7.5 must pass raised max_blur_px (10.0) pre-gate (got " +
+                  std::to_string(pass_calls) + " calls)");
     }
     {   // Low / NaN texture_score on middle ball invalidates both consecutive pairs
         auto d0 = det1;
@@ -1931,7 +1960,7 @@ void TestWave3LeftHandedHlaAndSpinViewCompensation() {
 }
 
 // ---------------------------------------------------------------------------
-// 16. Wave 3 (W3-2): > 6 px Blur Rejection (11.2 px) & Missing Crossing = Unknown Blur
+// 16. Wave 3 (W3-2): > 10 px Blur Rejection (13.5 px) & Missing Crossing = Unknown Blur
 // ---------------------------------------------------------------------------
 void TestWave3BlurWindowRejectionAndUnknownBlur() {
     auto make_blurred_ball_frame = [](double true_cx, double true_cy, double true_r, double width_10_90_px) {
@@ -1961,13 +1990,13 @@ void TestWave3BlurWindowRejectionAndUnknownBlur() {
         return f;
     };
 
-    // 16a. 11.2 px blurred ball MUST measure blur_px > 6.0 and be REJECTED by EstimateSameCameraSpin!
-    RawFrame f_blur = make_blurred_ball_frame(800.0, 700.0, 52.0, 11.2);
+    // 16a. 13.5 px blurred ball MUST measure blur_px > 10.0 and be REJECTED by EstimateSameCameraSpin!
+    RawFrame f_blur = make_blurred_ball_frame(800.0, 700.0, 52.0, 13.5);
     BallDetection2D init_b{800.5, 699.5, 52.0, 0.95f, false, false, 0.5, 0.0};
     RefinedBallCircle ref_blur = RefineBallCircleSubpixel(f_blur, init_b);
-    CHECK(ref_blur.refined, "11.2 px blurred ball should still locate circle");
-    CHECK(std::isfinite(ref_blur.detection.blur_px) && ref_blur.detection.blur_px > 8.5,
-          "11.2 px blurred ball must measure > 8.5 px blur (got " + std::to_string(ref_blur.detection.blur_px) + ")");
+    CHECK(ref_blur.refined, "13.5 px blurred ball should still locate circle");
+    CHECK(std::isfinite(ref_blur.detection.blur_px) && ref_blur.detection.blur_px > 10.5,
+          "13.5 px blurred ball must measure > 10.5 px blur (got " + std::to_string(ref_blur.detection.blur_px) + ")");
 
     SameCameraSpinInput spin_in{};
     spin_in.role_1 = CameraRole::kCam0;
@@ -1975,7 +2004,7 @@ void TestWave3BlurWindowRejectionAndUnknownBlur() {
     spin_in.dt_sec = 0.002;
     spin_in.quality = {0.95f, 0.85, 0.0, false, ref_blur.detection.blur_px};
     auto est_blur = EstimateSameCameraSpin(spin_in);
-    CHECK(!est_blur.valid, "11.2 px blurred detection MUST be rejected by EstimateSameCameraSpin");
+    CHECK(!est_blur.valid, "13.5 px blurred detection MUST be rejected by EstimateSameCameraSpin");
 
     // 16b. Missing crossing (unrefined / flat low-contrast / extreme blur) MUST report NaN (unknown blur),
     //      NOT sharp 0.0, and MUST be rejected fail-closed by EstimateSameCameraSpin!
@@ -1990,11 +2019,11 @@ void TestWave3BlurWindowRejectionAndUnknownBlur() {
     CHECK(!ref_flat.refined && std::isnan(ref_flat.detection.blur_px),
           "Unrefined/missing-crossing ball MUST report NaN (unknown) blur, never sharp 0.0");
 
-    // Extreme blur (~45 px ramp wider than search window) -> unknown blur (NaN) or > 6 px, never sharp!
+    // Extreme blur (~45 px ramp wider than search window) -> unknown blur (NaN) or > 10 px, never sharp!
     RawFrame f_extreme = make_blurred_ball_frame(800.0, 700.0, 52.0, 45.0);
     RefinedBallCircle ref_ext = RefineBallCircleSubpixel(f_extreme, init_b);
-    CHECK(std::isnan(ref_ext.detection.blur_px) || ref_ext.detection.blur_px > 6.0,
-          "Extreme blur beyond search window must report unknown (NaN) or > 6 px, never sharp");
+    CHECK(std::isnan(ref_ext.detection.blur_px) || ref_ext.detection.blur_px > 10.0,
+          "Extreme blur beyond search window must report unknown (NaN) or > 10 px, never sharp");
 
     spin_in.quality.blur_px = std::numeric_limits<double>::quiet_NaN();
     auto est_nan = EstimateSameCameraSpin(spin_in);
@@ -2079,13 +2108,18 @@ void TestWave3ShotJoinerBaselineModeDeadlineDupsAndIdleRetry() {
             R"({"t_rise_us":34860,"width_us":10,"peak_ma":9000},{"t_rise_us":145000,"width_us":35,"peak_ma":65535}]}})";
         for (int count : {0, 256, 1119, 65535}) {
             CHECK(ParseShotReportResponseJson(fired + "\"adc_sat_samples\":" + std::to_string(count) + "," + timing,
-                                              parsed, perr) && parsed && parsed->adc_sat_samples == count,
+                                              parsed, perr, "1.74") && parsed && parsed->adc_sat_samples == count,
                   "Full uint16 saturation count must survive Protocol 5 parsing");
             const auto& p = parsed->scheduled_pulses;
-            CHECK(p.size() == 4 && !p[0].current_verified && p[1].current_verified &&
+            CHECK(parsed->adc_watch_window_us == 30000.0 &&
+                  p.size() == 4 && !p[0].current_verified && p[1].current_verified &&
                   !p[2].current_verified && !p[3].current_verified && p[3].NominalMidpointUs() == 145017.5,
-                  "Preserve long tails, 30 ms watch boundary, sentinel and variable-width midpoints");
+                  "Preserve long tails, legacy 1.74 30 ms watch boundary, sentinel and variable-width midpoints");
         }
+        CHECK(ParseShotReportResponseJson(fired + "\"adc_sat_samples\":0," + timing, parsed, perr) && parsed,
+              "Default (FW 1.75+) Protocol 5 shot report must parse");
+        CHECK(parsed->adc_watch_window_us == 28000.0 && !parsed->scheduled_pulses[1].current_verified,
+              "Default FW 1.75+ 28 ms watch window must fail closed on 29980..30000 us pulse");
 
         BoardStatusSnapshot good_st{};
         CHECK(ParseBoardStatusResponseJson(
@@ -2956,8 +2990,8 @@ void TestBallRefinerNeighborExclusionAndTurfGuard() {
           "Sharp short-arc ball preserving YOLO center must still report finite sharp blur_px (got " +
               std::to_string(occ_res.detection.blur_px) + ")");
 
-    // Same ~150 deg short-arc geometry with heavy 11.2 px motion blur must STILL preserve
-    // YOLO center (refined=false) AND measure blur_px > 6.0 so EstimateSameCameraSpin rejects it!
+    // Same ~150 deg short-arc geometry with heavy 13.5 px motion blur must STILL preserve
+    // YOLO center (refined=false) AND measure blur_px > 10.0 so EstimateSameCameraSpin rejects it!
     RawFrame occ_blur{};
     occ_blur.valid = true;
     occ_blur.width = 1600;
@@ -2966,7 +3000,7 @@ void TestBallRefinerNeighborExclusionAndTurfGuard() {
     occ_blur.bytes_used = static_cast<size_t>(occ_blur.width) * static_cast<size_t>(occ_blur.height);
     occ_blur.format = CapturePixelFormat::kGrey8;
     occ_blur.data.assign(occ_blur.bytes_used, 16u);
-    const double sigma_occ = 11.2 / 2.563103;
+    const double sigma_occ = 13.5 / 2.563103;
     for (int y = 480; y <= 720; ++y) {
         uint8_t* row = occ_blur.data.data() + static_cast<size_t>(y) * occ_blur.bytes_per_line;
         for (int x = 480; x <= 720; ++x) {
@@ -2983,8 +3017,8 @@ void TestBallRefinerNeighborExclusionAndTurfGuard() {
     }
     const RefinedBallCircle occ_blur_res = RefineBallCircleSubpixel(occ_blur, occ_init);
     CHECK(!occ_blur_res.refined, "Blurred short-arc ball must also preserve YOLO center");
-    CHECK(std::isfinite(occ_blur_res.detection.blur_px) && occ_blur_res.detection.blur_px > 7.5,
-          "Blurred short-arc ball preserving YOLO center must still report > 7.5 px blur (got " +
+    CHECK(std::isfinite(occ_blur_res.detection.blur_px) && occ_blur_res.detection.blur_px > 10.5,
+          "Blurred short-arc ball preserving YOLO center must still report > 10.5 px blur (got " +
               std::to_string(occ_blur_res.detection.blur_px) + ")");
     SameCameraSpinInput occ_spin_in{};
     occ_spin_in.role_1 = CameraRole::kCam0;
@@ -3476,11 +3510,11 @@ void TestNonUniform169PulseScheduleAndMultiPairSpin() {
         CHECK(rim_calls_c1 == 1, "Mild 17% 1D neighbor rim kiss (<= 0.25) must still be eligible for spin");
 
         // (4) Bounded stereo-priority C4 Pass-2: when pair 1->2 passes pre-gates on CAM1 ONLY
-        //     (solo fails strict kMinSoloScore=0.55), C4 must NOT starve pair 2->3 where BOTH
-        //     CAM0 and CAM1 pass pre-gates and corroborate cleanly!
+        //     and pair 2->3 passes on BOTH CAM0 and CAM1, C4 prioritizes stereo pair 2->3 first
+        //     and corroborates cleanly without wasting a call on solo pair 1->2!
         auto det0_sp = d0_4;
         auto det1_sp = d1_4;
-        det0_sp[1].blur_px = 7.2;  // CAM0 fails pair 1->2 -> pair 1->2 is CAM1-solo; pair 2->3 is dual-camera!
+        det0_sp[1].blur_px = 11.5;  // CAM0 fails pair 1->2 (> 10.0) -> pair 1->2 is CAM1-solo; pair 2->3 is dual-camera!
         const Mat3d R_wc1_sp = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
         auto cam1_pt_sp = [&](const Vec3d& pc0) -> Vec3d {
             return {
@@ -3521,9 +3555,9 @@ void TestNonUniform169PulseScheduleAndMultiPairSpin() {
             return sp;
         };
         const V2ProcessedShot s_sp = ProcessJoinedShotBundle(bundle, rig, det0_sp, det1_sp, {}, miss_sp, {}, stereo_after_solo);
-        CHECK(c4_calls_sp == 3 && s_sp.validity.spin && s_sp.back_spin_rpm.has_value() &&
-              std::abs(*s_sp.back_spin_rpm - 2400) <= 20,
-              "Leading solo-only pair failing strict solo gate must not starve a subsequent stereo-corroborated C4 pair");
+        CHECK(c4_calls_sp == 2 && s_sp.validity.spin && s_sp.spin_source == "PASS2_C4_STEREO_AGREED" &&
+              s_sp.back_spin_rpm.has_value() && std::abs(*s_sp.back_spin_rpm - 2400) <= 20,
+              "Stereo-priority C4 must evaluate dual-camera pair 2->3 ahead of solo-only pair 1->2");
     }
 }
 
@@ -4614,7 +4648,7 @@ void TestPhase2ClusterBSpinRefinerAndStalePublish() {
               "Expected SINGLE_INTERVAL_SPIN_ALIASED rejection reason");
 
         // 2b. Two unequal aliased intervals (4.5 ms and 6.5 ms) at TRUE 12,000 RPM (wraps 324 -> -36 deg on 4.5 ms!)
-        //     -> ResolveMultiIntervalSpinWrap & pipeline unwrap cleanly to ~12,000 RPM!
+        //     Pass-1 peaks alone do not prove a lock. Only Tier 2 may publish the unwrap.
         std::vector<ScheduledPulse> p3 = {{0, 0.0, 20.0, true}, {1, 4500.0, 20.0, true}, {2, 11000.0, 20.0, true}};
         JoinedShotBundle b3 = b2;
         b3.event_key = "s1:q2:unwrap3";
@@ -4648,8 +4682,23 @@ void TestPhase2ClusterBSpinRefinerAndStalePublish() {
             sp.R_mid = MatMul(MatMul(MatTranspose(R_wm), R_wt), R_wm);
             return sp;
         };
-        const V2ProcessedShot su = ProcessJoinedShotBundle(b3, rig, ud0, ud1, {}, unwrap_cb);
-        CHECK(su.validity.spin && su.spin_source == "MULTI_INTERVAL_UNWRAPPED" &&
+        const auto no_surface = ProcessJoinedShotBundle(b3, rig, ud0, ud1, {}, unwrap_cb);
+        CHECK(!no_surface.validity.spin && no_surface.spin_source == "WITHHELD_SPIN_ALIASED",
+              "Pass-1 unwrap must not bypass the Tier-2 surface score and margin gates");
+        V2SpinExtraCallbacks measured{};
+        measured.spin_batch_score_fn = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D& b,
+                                           const Vec3d& v1, const Vec3d& v2, const std::vector<Mat3d>& candidates) {
+            const auto& dets = role == CameraRole::kCam0 ? ud0 : ud1;
+            const Mat3d expected = unwrap_cb(role, a, b, v1, v2).R_mid;
+            std::vector<float> scores(candidates.size(), 0.2f);
+            if (a.cx_px == dets.front().cx_px && b.cx_px == dets.back().cx_px) return scores;
+            for (size_t i = 0; i < candidates.size(); ++i) {
+                if (So3GeodesicAngleDeg(candidates[i], expected) < 1.0) scores[i] = 0.91f;
+            }
+            return scores;
+        };
+        const auto su = ProcessJoinedShotBundle(b3, rig, ud0, ud1, {}, unwrap_cb, {}, nullptr, measured);
+        CHECK(su.validity.spin && su.spin_source == "TIER2_JOINT_OMEGA_UNWRAPPED" &&
               su.back_spin_rpm.has_value() && std::abs(*su.back_spin_rpm - 12000) <= 50,
               "Unequal aliased intervals (4.5 & 6.5 ms) must unwrap 12,000 RPM cleanly");
     }
@@ -5512,6 +5561,1616 @@ void TestFirmwareV174BoardClientAndArchiveRoundTrip() {
           "Legacy 1.73 meta.json without shot_ext/mic_only must load cleanly: " + load_err);
 }
 
+void TestBlurGateC4ShortestDtOrderAndTwoBallAngles() {
+    auto make_rig = []() {
+        StereoRigCalibration rig{};
+        rig.cam0.fx = 2380.0; rig.cam0.fy = 2380.0; rig.cam0.cx = 800.0; rig.cam0.cy = 700.0;
+        rig.cam0.validated = true;
+        rig.cam1 = rig.cam0;
+        rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+        rig.t_world_cam0 = {0.0, -0.70, 0.20};
+        rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+        rig.t_10 = {0.0, 0.18, 0.0};
+        rig.world_registered = true;
+        return rig;
+    };
+    const StereoRigCalibration rig = make_rig();
+    const Mat3d R_cam0_from_w = MatTranspose(rig.R_world_from_cam0);
+    const Mat3d R_wc1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+    auto to_cam0 = [&](const Vec3d& pw) -> Vec3d {
+        return MatMulVec(R_cam0_from_w, {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+    };
+    auto to_cam1 = [&](const Vec3d& pc0) -> Vec3d {
+        return {
+            rig.R_10[0][0] * pc0[0] + rig.R_10[0][1] * pc0[1] + rig.R_10[0][2] * pc0[2] + rig.t_10[0],
+            rig.R_10[1][0] * pc0[0] + rig.R_10[1][1] * pc0[1] + rig.R_10[1][2] * pc0[2] + rig.t_10[1],
+            rig.R_10[2][0] * pc0[0] + rig.R_10[2][1] * pc0[1] + rig.R_10[2][2] * pc0[2] + rig.t_10[2],
+        };
+    };
+    auto proj_pair = [&](const Vec3d& pw, double blur0 = 1.5, double blur1 = 1.5) {
+        const Vec3d pc0 = to_cam0(pw);
+        const Vec3d pc1 = to_cam1(pc0);
+        const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+        const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+        constexpr double kBallR = 0.021335;
+        BallDetection2D d0{}, d1{};
+        d0.cx_px = uv0[0]; d0.cy_px = uv0[1]; d0.radius_px = rig.cam0.fx * kBallR / pc0[2];
+        d0.confidence = 0.94f; d0.texture_score = 0.65; d0.blur_px = blur0;
+        d1.cx_px = uv1[0]; d1.cy_px = uv1[1]; d1.radius_px = rig.cam1.fx * kBallR / pc1[2];
+        d1.confidence = 0.94f; d1.texture_score = 0.65; d1.blur_px = blur1;
+        return std::make_pair(d0, d1);
+    };
+
+    // Build 5-pulse wide_halfball [64, 72, 108, 68] mm schedule @ 40.0 m/s:
+    // Positions: 0, 64, 136, 244, 312 mm -> midpoints: 0, 1600, 3400, 6100, 7800 us
+    // Intervals (dt): pair 0 = 1600 us (64 mm), pair 1 = 1800 us (72 mm),
+    //                 pair 2 = 2700 us (108 mm), pair 3 = 1700 us (68 mm).
+    // Shortest-dt order MUST be: pair 0 (1600 us), pair 3 (1700 us), pair 1 (1800 us), pair 2 (2700 us).
+    const std::vector<ScheduledPulse> wide_pulses = {
+        {0,    0.0, 20.0, true},
+        {1, 1600.0, 20.0, true},
+        {2, 3400.0, 20.0, true},
+        {3, 6100.0, 20.0, true},
+        {4, 7800.0, 20.0, true},
+    };
+    auto make_bundle = [&](const std::string& key, const std::vector<ScheduledPulse>& ps) {
+        JoinedShotBundle b{};
+        b.event_key = key;
+        b.outcome = JoinOutcome::kJoinedClean;
+        b.trigger_kind = TriggerKind::kDetected;
+        b.strobe_mode = StrobeMode::kLive;
+        b.publish_eligible = true;
+        BoardShotReport r{};
+        r.trigger_kind = TriggerKind::kDetected;
+        r.strobe_mode = StrobeMode::kLive;
+        r.cam_outcome = CamHandshakeOutcome::kDone;
+        r.completion_state = BurstCompletionState::kComplete;
+        r.scheduled_pulses = ps;
+        b.report = r;
+        return b;
+    };
+
+    // --- 1. Feature 3: Pass-2 C4 shortest-dt order, 2nd stereo pair recovery, 2-stereo cap & 1-solo cap ---
+    {
+        const Vec3d p_start = {-0.14, 0.0, 0.04};
+        const Vec3d v_shot = {39.0, 0.0, 8.8};
+        std::vector<Vec3d> wpts(5);
+        std::vector<BallDetection2D> d0(5), d1(5);
+        for (size_t k = 0; k < 5u; ++k) {
+            const double t = (wide_pulses[k].NominalMidpointUs() - wide_pulses[0].NominalMidpointUs()) * 1e-6;
+            wpts[k] = {
+                p_start[0] + v_shot[0] * t,
+                p_start[1] + v_shot[1] * t,
+                p_start[2] + v_shot[2] * t - 0.5 * 9.80665 * t * t,
+            };
+            auto pr = proj_pair(wpts[k]);
+            d0[k] = pr.first;
+            d1[k] = pr.second;
+        }
+        auto pair_idx_of = [&](CameraRole role, const BallDetection2D& det1) -> size_t {
+            const auto& arr = (role == CameraRole::kCam0) ? d0 : d1;
+            for (size_t k = 0; k < arr.size(); ++k) {
+                if (std::abs(det1.cx_px - arr[k].cx_px) < 1.5 && std::abs(det1.cy_px - arr[k].cy_px) < 1.5) {
+                    return k;
+                }
+            }
+            return 99u;
+        };
+        SameCameraSpinPredictFn pass1_miss = [](CameraRole, const BallDetection2D&, const BallDetection2D&,
+                                                const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            return {true, {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}, 0.20f, 0.0f};
+        };
+
+        // 1a. All 4 stereo pairs fail -> tries pair 0 (64mm) then pair 3 (68mm), STOPS after 2 stereo pairs!
+        std::vector<size_t> tried_order;
+        SameCameraSpinWidePredictFn all_fail = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                   const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+            const size_t pidx = pair_idx_of(role, a);
+            if (tried_order.empty() || tried_order.back() != pidx) {
+                tried_order.push_back(pidx);
+            }
+            return {true, {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}, 0.30f, 0.02f};
+        };
+        const V2ProcessedShot s_cap = ProcessJoinedShotBundle(
+            make_bundle("f3:cap2", wide_pulses), rig, d0, d1, {}, pass1_miss, {}, all_fail);
+        CHECK(s_cap.admissible && !s_cap.validity.spin &&
+              tried_order.size() == 2u && tried_order[0] == 0u && tried_order[1] == 3u,
+              "Pass-2 C4 must try shortest-dt stereo pairs (0,1) then (3,4) and stop after 2 stereo pairs");
+
+        // 1b. Pair 0 (64mm) fails to lock, Pair 3 (68mm) agrees -> succeeds as PASS2_C4_STEREO_AGREED!
+        const double dt34 = (wide_pulses[4].NominalMidpointUs() - wide_pulses[3].NominalMidpointUs()) * 1e-6;
+        const double omega_3100 = 3100.0 * (2.0 * kPi / 60.0);
+        const Mat3d R_w34 = RodriguesExp({0.0, -omega_3100 * dt34, 0.0});
+        const Mat3d R_wm0_34 = MatMul(rig.R_world_from_cam0, BuildCameraFromMidSpinBasis(to_cam0(wpts[3]), to_cam0(wpts[4])));
+        const Mat3d R_wm1_34 = MatMul(R_wc1, BuildCameraFromMidSpinBasis(to_cam1(to_cam0(wpts[3])), to_cam1(to_cam0(wpts[4]))));
+        const Mat3d R_mid0_34 = MatMul(MatMul(MatTranspose(R_wm0_34), R_w34), R_wm0_34);
+        const Mat3d R_mid1_34 = MatMul(MatMul(MatTranspose(R_wm1_34), R_w34), R_wm1_34);
+
+        tried_order.clear();
+        SameCameraSpinWidePredictFn pair3_agrees = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                       const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+            const size_t pidx = pair_idx_of(role, a);
+            if (tried_order.empty() || tried_order.back() != pidx) tried_order.push_back(pidx);
+            if (pidx == 0u) return {true, {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}, 0.30f, 0.02f};
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            sp.match_score = (role == CameraRole::kCam0) ? 0.56f : 0.44f;
+            sp.peak_margin = 0.12f;
+            sp.R_mid = (role == CameraRole::kCam0) ? R_mid0_34 : R_mid1_34;
+            return sp;
+        };
+        const V2ProcessedShot s_p3 = ProcessJoinedShotBundle(
+            make_bundle("f3:p3agree", wide_pulses), rig, d0, d1, {}, pass1_miss, {}, pair3_agrees);
+        CHECK(s_p3.validity.spin && s_p3.spin_source == "PASS2_C4_STEREO_AGREED" &&
+              s_p3.back_spin_rpm.has_value() && std::abs(*s_p3.back_spin_rpm - 3100) <= 20 &&
+              tried_order.size() == 2u && tried_order[0] == 0u && tried_order[1] == 3u,
+              "Pass-2 C4 must recover PASS2_C4_STEREO_AGREED on 2nd shortest pair (3,4) after (0,1) fails");
+
+        // 1c. Pair 0 (64mm) fails, Pair 3 (68mm) succeeds via 3D peer seed transfer -> PASS2_C4_STEREO_SEEDED!
+        SameCameraSpinWidePredictFn pair3_seeded = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                       const Vec3d&, const Vec3d&, const Mat3d* seed) -> SpinPredictionOutput {
+            const size_t pidx = pair_idx_of(role, a);
+            if (pidx == 0u) return {true, {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}, 0.29f, 0.02f};
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            if (role == CameraRole::kCam1) {
+                sp.match_score = 0.55f;
+                sp.peak_margin = 0.13f;
+                sp.R_mid = R_mid1_34;
+            } else if (seed == nullptr) {
+                sp.match_score = 0.36f;
+                sp.peak_margin = 0.03f;
+                sp.R_mid = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+            } else {
+                sp.match_score = 0.51f;
+                sp.peak_margin = 0.12f;
+                sp.R_mid = *seed;
+            }
+            return sp;
+        };
+        const V2ProcessedShot s_seed3 = ProcessJoinedShotBundle(
+            make_bundle("f3:p3seed", wide_pulses), rig, d0, d1, {}, pass1_miss, {}, pair3_seeded);
+        CHECK(s_seed3.validity.spin && s_seed3.spin_used_peer_seed &&
+              s_seed3.spin_source == "PASS2_C4_STEREO_SEEDED" &&
+              s_seed3.back_spin_rpm.has_value() && std::abs(*s_seed3.back_spin_rpm - 3100) <= 20,
+              "Pass-2 C4 must recover PASS2_C4_STEREO_SEEDED on 2nd shortest pair (3,4)");
+
+        // 1d. Solo C4 stays strictly capped at 1 (even with 2 eligible solo pairs when stereo fails).
+        auto d0_solo = d0;
+        d0_solo[1].blur_px = 12.0;  // Invalidates CAM0 on pairs (0,1) and (1,2) -> both are CAM1-solo; (2,3) & (3,4) are stereo!
+        std::vector<std::pair<size_t, CameraRole>> solo_seq;
+        SameCameraSpinWidePredictFn fail_all_for_solo_cap =
+            [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+            solo_seq.emplace_back(pair_idx_of(role, a), role);
+            return {true, {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}, 0.30f, 0.02f};
+        };
+        const V2ProcessedShot s_sc = ProcessJoinedShotBundle(
+            make_bundle("f3:solocap", wide_pulses), rig, d0_solo, d1, {}, pass1_miss, {}, fail_all_for_solo_cap);
+        CHECK(!s_sc.validity.spin && solo_seq.size() == 5u &&
+              solo_seq[0].first == 3u && solo_seq[1].first == 3u &&
+              solo_seq[2].first == 2u && solo_seq[3].first == 2u &&
+              solo_seq[4].first == 0u && solo_seq[4].second == CameraRole::kCam1,
+              "Pass-2 C4 must try stereo pairs (3,4) & (2,3) first, then at most ONE shortest solo pair (0,1)");
+    }
+
+    // --- 2. Feature 4: 2-ball stereo launch-angle recovery (HLA + bounded airborne VLA, publish_eligible=false) ---
+    {
+        // 2a. Airborne inward shank (q14-like: VLA ~ +7.9 deg, HLA ~ +29.3 deg, 5-pulse burst, 2 balls seen)
+        const double v_true = 28.0;
+        const double vla_true_deg = 7.9;
+        const double hla_true_deg = 29.3;
+        const double vla_rad = vla_true_deg * kPi / 180.0;
+        const double hla_rad = hla_true_deg * kPi / 180.0;
+        const double vh = v_true * std::cos(vla_rad);
+        // RH world frame: +X target, +Y away from LM (left), -Y toward LM (right -> positive HLA)
+        const Vec3d v_shank = {vh * std::cos(hla_rad), -vh * std::sin(hla_rad), v_true * std::sin(vla_rad)};
+        const Vec3d p0_s = {-0.05, 0.0, 0.03};
+        const std::vector<ScheduledPulse> shank_pulses = {
+            {0,     0.0, 20.0, true},
+            {1,  2286.0, 20.0, true},  // 64 mm @ 28 m/s
+            {2,  4857.0, 20.0, true},  // +72 mm
+            {3,  8714.0, 20.0, true},  // +108 mm
+            {4, 11143.0, 20.0, true},  // +68 mm
+        };
+        const double dt_s = (shank_pulses[1].NominalMidpointUs() - shank_pulses[0].NominalMidpointUs()) * 1e-6;
+        const Vec3d p1_s = {
+            p0_s[0] + v_shank[0] * dt_s,
+            p0_s[1] + v_shank[1] * dt_s,
+            p0_s[2] + v_shank[2] * dt_s - 0.5 * 9.80665 * dt_s * dt_s,
+        };
+        auto pr0 = proj_pair(p0_s);
+        auto pr1 = proj_pair(p1_s);
+        int spin_calls_2b = 0;
+        SameCameraSpinPredictFn spy_2b = [&](CameraRole, const BallDetection2D&, const BallDetection2D&,
+                                             const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            ++spin_calls_2b;
+            return {};
+        };
+        const V2ProcessedShot s_shank = ProcessJoinedShotBundle(
+            make_bundle("f4:shank", shank_pulses), rig, {pr0.first, pr1.first}, {pr0.second, pr1.second}, {}, spy_2b);
+        CHECK(s_shank.admissible && !s_shank.publish_eligible &&
+              s_shank.reconstruction_mode == ReconstructionMode::kStereo &&
+              s_shank.pulse_status == PulseMatchStatus::kAmbiguousTiming &&
+              s_shank.trajectory_model == TrajectoryModel::kAirborneBallistic &&
+              !s_shank.validity.speed && !s_shank.speed_mps.has_value() &&
+              s_shank.validity.hla && s_shank.hla_deg.has_value() &&
+              std::abs(*s_shank.hla_deg - hla_true_deg) < 0.20 &&
+              s_shank.validity.vla && s_shank.vla_deg.has_value() &&
+              std::abs(*s_shank.vla_deg - vla_true_deg) < 0.30 &&
+              !s_shank.validity.spin && s_shank.spin_source.empty() && spin_calls_2b == 0 &&
+              s_shank.observed_span_us == 0.0 && !s_shank.first_observed_pulse_slot.has_value() &&
+              s_shank.reason.find("STEREO_2BALL_ANGLES_ONLY") == 0u,
+              "2-ball airborne stereo shank must recover HLA & bounded VLA with speed/spin withheld and publish_eligible=false: " +
+                  s_shank.reason);
+        const std::string j_shank = SerializeShotResultJson(s_shank);
+        CHECK(j_shank.find("\"publish_eligible\":false") != std::string::npos &&
+              j_shank.find("\"speed_mps\":null") != std::string::npos &&
+              j_shank.find("\"speed\":false,\"vla\":true,\"hla\":true,\"spin\":false") != std::string::npos,
+              "2-ball stereo JSON must emit null speed, valid VLA/HLA, and publish_eligible=false");
+
+        // 2b. Left-handed 2-ball airborne push (+HLA = rightward = +Y for LH -X target)
+        V2ShotPipelineConfig lh_cfg{};
+        lh_cfg.flight_dir_horiz_world = {-1.0, 0.0, 0.0};
+        const Vec3d v_lh = {-vh * std::cos(15.0 * kPi / 180.0), +vh * std::sin(15.0 * kPi / 180.0), v_true * std::sin(vla_rad)};
+        const Vec3d p0_lh = {0.05, 0.0, 0.03};
+        const Vec3d p1_lh = {
+            p0_lh[0] + v_lh[0] * dt_s,
+            p0_lh[1] + v_lh[1] * dt_s,
+            p0_lh[2] + v_lh[2] * dt_s - 0.5 * 9.80665 * dt_s * dt_s,
+        };
+        auto lpr0 = proj_pair(p0_lh);
+        auto lpr1 = proj_pair(p1_lh);
+        const V2ProcessedShot s_lh = ProcessJoinedShotBundle(
+            make_bundle("f4:lh", shank_pulses), rig, {lpr0.first, lpr1.first}, {lpr0.second, lpr1.second}, lh_cfg);
+        CHECK(s_lh.admissible && !s_lh.publish_eligible && s_lh.validity.hla && s_lh.hla_deg.has_value() &&
+              std::abs(*s_lh.hla_deg - 15.0) < 0.20 && s_lh.validity.vla && !s_lh.validity.speed,
+              "LH 2-ball stereo push must report positive +15 deg HLA with publish_eligible=false");
+
+        // 2c. 2-ball flat/rolling putt (P2-F1 preserved: VLA MUST be withheld, HLA retained!)
+        const Vec3d p0_putt = {-0.04, 0.0, 0.021};
+        const Vec3d p1_putt = {+0.04, -0.005, 0.0215};  // dz = 0.5 mm <= max(5 mm, 0.06 * 80 mm)
+        auto ppr0 = proj_pair(p0_putt);
+        auto ppr1 = proj_pair(p1_putt);
+        const V2ProcessedShot s_putt = ProcessJoinedShotBundle(
+            make_bundle("f4:putt", shank_pulses), rig, {ppr0.first, ppr1.first}, {ppr0.second, ppr1.second}, {});
+        CHECK(s_putt.admissible && !s_putt.publish_eligible &&
+              s_putt.pulse_status == PulseMatchStatus::kAmbiguousTiming &&
+              s_putt.trajectory_model == TrajectoryModel::kAmbiguousRollVsFlight &&
+              !s_putt.validity.speed && !s_putt.validity.vla && !s_putt.vla_deg.has_value() &&
+              s_putt.validity.hla && s_putt.hla_deg.has_value() &&
+              s_putt.reason.find("STEREO_2BALL_HLA_ONLY") == 0u,
+              "2-ball flat/rolling putt MUST withhold VLA (P2-F1) while retaining exact HLA and publish_eligible=false");
+
+        // 2d. 2-ball slow/wide-spread burst where gravity spread > 0.5 deg -> VLA MUST be withheld, HLA retained!
+        const std::vector<ScheduledPulse> wide_spread_pulses = {
+            {0,      0.0, 20.0, true},
+            {1,   5000.0, 20.0, true},
+            {2,  45000.0, 20.0, true},
+            {3, 120000.0, 20.0, true},
+        };
+        const Vec3d p0_ws = {-0.04, 0.0, 0.03};
+        const Vec3d p1_ws = {+0.04, -0.01, 0.045};  // dh ~ 80.6 mm, dz = 15 mm (airborne, but dt ranges 5..120 ms -> > 5 deg spread!)
+        auto wpr0 = proj_pair(p0_ws);
+        auto wpr1 = proj_pair(p1_ws);
+        const V2ProcessedShot s_ws = ProcessJoinedShotBundle(
+            make_bundle("f4:spread", wide_spread_pulses), rig, {wpr0.first, wpr1.first}, {wpr0.second, wpr1.second}, {});
+        CHECK(s_ws.admissible && !s_ws.publish_eligible &&
+              !s_ws.validity.speed && !s_ws.validity.vla && !s_ws.vla_deg.has_value() &&
+              s_ws.validity.hla && s_ws.hla_deg.has_value() &&
+              s_ws.reason.find("STEREO_2BALL_HLA_ONLY") == 0u,
+              "2-ball slow/wide-spread burst (vla_max - vla_min > 0.5 deg) MUST withhold VLA and keep publish_eligible=false");
+
+        // 2e. 2-ball tiny horizontal travel (< 15 mm) MUST still reject (!admissible)
+        const Vec3d p0_tiny = {0.0, 0.0, 0.03};
+        const Vec3d p1_tiny = {0.010, 0.0, 0.035};  // dh = 10 mm < 15 mm
+        auto tpr0 = proj_pair(p0_tiny);
+        auto tpr1 = proj_pair(p1_tiny);
+        const V2ProcessedShot s_tiny = ProcessJoinedShotBundle(
+            make_bundle("f4:tiny", shank_pulses), rig, {tpr0.first, tpr1.first}, {tpr0.second, tpr1.second}, {});
+        CHECK(!s_tiny.admissible && !s_tiny.publish_eligible,
+              "2-ball stereo with horizontal travel < 15 mm must stay rejected");
+
+        // A replay can supply a finite but degenerate target vector. There is no forward
+        // projection in this case; silently inventing +X reports a spurious valid HLA.
+        V2ShotPipelineConfig no_target{};
+        no_target.flight_dir_horiz_world = {0.0, 0.0, 0.0};
+        const auto s_no_target = ProcessJoinedShotBundle(
+            make_bundle("f4:no_target", shank_pulses), rig, {pr0.first, pr1.first}, {pr0.second, pr1.second}, no_target);
+        CHECK(s_no_target.pulse_status == PulseMatchStatus::kAmbiguousTiming &&
+              !s_no_target.admissible && !s_no_target.publish_eligible &&
+              !s_no_target.validity.hla && !s_no_target.validity.vla,
+              "2-ball recovery requires a nonzero horizontal flight direction");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 31. SW-1 / SW-2 / SW-3: MCU REFUSED/ABORTED separation, non-clean report
+//     diagnostics (logs + attempts.jsonl + meta.json), and FW 1.75 28 ms
+//     ADC0 watch window / shot_ext mask verification + v1.74 archive parity
+// ---------------------------------------------------------------------------
+void TestFirmwareV175RefusedJoinDiagnosticsAndWatchWindow() {
+    namespace fs = std::filesystem;
+
+    // 1) ParseShotReportResponseJson preserves mcu_end_name across all end outcomes.
+    {
+        struct EndCase {
+            const char* name;
+            CamHandshakeOutcome cam_out;
+            bool need_pulse;
+        };
+        const EndCase cases[] = {
+            {"REFUSED",     CamHandshakeOutcome::kAborted,     false},
+            {"ABORTED",     CamHandshakeOutcome::kAborted,     false},
+            {"CAM_TIMEOUT", CamHandshakeOutcome::kTimeout,     false},
+            {"FIRED",       CamHandshakeOutcome::kDone,        true},
+            {"HANDSHAKE",   CamHandshakeOutcome::kDone,        false},
+            {"ENGINE",      CamHandshakeOutcome::kEngineError, false},
+        };
+        for (const auto& c : cases) {
+            const std::string pulses = c.need_pulse
+                ? R"([{"t_rise_us":0,"width_us":10,"peak_ma":9000}])"
+                : R"([])";
+            const std::string json =
+                std::string(R"({"ok":true,"data":{"seq":12,"mcu_session":4242,"host_generation":7,)") +
+                R"("live":true,"test":false,"end_name":")" + c.name + R"(","pulses":)" + pulses + R"(}})";
+            std::optional<BoardShotReport> parsed;
+            std::string perr;
+            CHECK(ParseShotReportResponseJson(json, parsed, perr) && parsed.has_value(),
+                  std::string("ParseShotReportResponseJson failed for end_name=") + c.name + ": " + perr);
+            CHECK(parsed->mcu_end_name == c.name && parsed->cam_outcome == c.cam_out,
+                  std::string("mcu_end_name / cam_outcome mismatch for ") + c.name);
+        }
+    }
+
+    // 2) ShotJoiner separation: REFUSED+0 frames vs CAM_TIMEOUT+0 frames vs REFUSED+1 partial vs REFUSED+2 frames vs ENGINE+0 frames.
+    {
+        auto v4l2_u = std::make_unique<FakeV4L2Ops>();
+        auto* v4l2 = v4l2_u.get();
+        auto i2c_u = std::make_unique<FakeI2COps>();
+        V4L2Mira220Backend backend(std::move(v4l2_u), std::move(i2c_u), std::make_unique<FakeLockOps>());
+        PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "f0", true};
+        PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "f1", true};
+        std::string err;
+        CHECK(backend.OpenAndCommission(c0, c1, err), err);
+        CHECK(backend.EnterSlaveTriggeredMode(err), err);
+
+        FakeBoardClient board;
+        board.ticket_session = 777001u;
+        int64_t fake_ms = 0;
+        auto clock_fn = [&]() { fake_ms += 20; return fake_ms; };
+        ShotJoinerConfig jcfg{};
+        jcfg.join_deadline_ms = 60;
+        jcfg.heartbeat_interval_ms = 200;
+        jcfg.max_idle_wait_ms = 500;
+        ShotJoiner joiner(backend, board, jcfg, clock_fn);
+
+        auto make_non_done_report = [&](uint32_t seq, const char* end_name, CamHandshakeOutcome co) {
+            BoardShotReport r{};
+            r.mcu_session = board.ticket_session;
+            r.shot_seq = seq;
+            r.trigger_kind = TriggerKind::kDetected;
+            r.strobe_mode = StrobeMode::kLive;
+            r.cam_outcome = co;
+            r.completion_state = BurstCompletionState::kAborted;
+            r.mcu_end_name = end_name;
+            r.cmp_transit_us = 1850u;
+            r.v_beam_mps = 21.4;
+            r.detect_quality = static_cast<uint16_t>(0x0004u);
+            r.used_fallback = true;
+            ShotExtTelemetry ext{};
+            ext.boot_session_id = board.ticket_session;
+            ext.shot_seq = seq;
+            ext.profile_executed = 0;
+            ext.fallback_reason = 5;
+            r.shot_ext = ext;
+            return r;
+        };
+
+        // 2a. REFUSED + 0 camera frames -> kShotRefusedOrAborted, requires_full_stream_reset == false,
+        //     publish_eligible == false, non-empty event_key, latches recovery_required until RecoverAfterAmbiguity(false).
+        uint32_t gen1 = 0;
+        board.arm_ack_ns = 1000000000LL;
+        CHECK(joiner.ArmNextGeneration(true, gen1, err), err);
+        board.reports.push_back(make_non_done_report(10u, "REFUSED", CamHandshakeOutcome::kAborted));
+        board.mcu_armed = false;
+        const JoinedShotBundle b_ref0 = joiner.WaitAndJoinGeneration();
+        CHECK(b_ref0.outcome == JoinOutcome::kShotRefusedOrAborted &&
+              !b_ref0.requires_full_stream_reset &&
+              !b_ref0.publish_eligible &&
+              b_ref0.event_key == ("s777001:q10:g" + std::to_string(gen1)) &&
+              b_ref0.trigger_kind == TriggerKind::kDetected &&
+              b_ref0.report.has_value() && b_ref0.report->mcu_end_name == "REFUSED" &&
+              b_ref0.reason == "MCU reported REFUSED without camera frames" &&
+              joiner.IsRecoveryRequired() && !joiner.IsFullStreamResetRequired(),
+              "REFUSED + 0 frames must yield kShotRefusedOrAborted without full CSI reset and latch recovery");
+
+        // Rearm without recovery MUST stay blocked!
+        uint32_t gen_blocked = 0;
+        CHECK(!joiner.ArmNextGeneration(true, gen_blocked, err),
+              "Rearm after REFUSED must remain blocked until RecoverAfterAmbiguity(false)");
+
+        const int off_before = v4l2->stream_off_count;
+        const int on_before = v4l2->stream_on_count;
+        const int disarms_before = board.disarm_calls;
+        CHECK(joiner.RecoverAfterAmbiguity(false, err), "RecoverAfterAmbiguity(false) failed: " + err);
+        CHECK(!joiner.IsRecoveryRequired() && board.disarm_calls == disarms_before + 1 &&
+              v4l2->stream_off_count == off_before && v4l2->stream_on_count == on_before,
+              "RecoverAfterAmbiguity(false) after REFUSED + 0 frames must verify MCU disarm without bouncing CSI streams");
+
+        // 2b. CAM_TIMEOUT + 0 camera frames -> kCameraTimeoutReported + requires_full_stream_reset == true!
+        uint32_t gen2 = 0;
+        board.arm_ack_ns = 2000000000LL;
+        CHECK(joiner.ArmNextGeneration(true, gen2, err), err);
+        board.reports.push_back(make_non_done_report(11u, "CAM_TIMEOUT", CamHandshakeOutcome::kTimeout));
+        board.mcu_armed = false;
+        const JoinedShotBundle b_to0 = joiner.WaitAndJoinGeneration();
+        CHECK(b_to0.outcome == JoinOutcome::kCameraTimeoutReported &&
+              b_to0.requires_full_stream_reset &&
+              !b_to0.publish_eligible &&
+              b_to0.event_key == ("s777001:q11:g" + std::to_string(gen2)) &&
+              b_to0.reason == "MCU reported CAM_TIMEOUT with missing camera frame(s)" &&
+              joiner.IsRecoveryRequired() && joiner.IsFullStreamResetRequired(),
+              "CAM_TIMEOUT + 0 frames must stay kCameraTimeoutReported with requires_full_stream_reset=true");
+        const int off_before_to = v4l2->stream_off_count;
+        CHECK(joiner.RecoverAfterAmbiguity(b_to0.requires_full_stream_reset, err), err);
+        CHECK(v4l2->stream_off_count > off_before_to,
+              "CAM_TIMEOUT recovery must bounce CSI streams");
+
+        // 2c. REFUSED + 1 partial frame -> kShotRefusedOrAborted + requires_full_stream_reset == true (fail-safe!).
+        uint32_t gen3 = 0;
+        board.arm_ack_ns = 3000000000LL;
+        CHECK(joiner.ArmNextGeneration(true, gen3, err), err);
+        v4l2->queues["/dev/video8"].push_back(MakeValidMeta(200, 3010000000LL));  // CAM0 only!
+        board.reports.push_back(make_non_done_report(12u, "REFUSED", CamHandshakeOutcome::kAborted));
+        board.mcu_armed = false;
+        const JoinedShotBundle b_ref1 = joiner.WaitAndJoinGeneration();
+        CHECK(b_ref1.outcome == JoinOutcome::kShotRefusedOrAborted &&
+              b_ref1.requires_full_stream_reset &&
+              !b_ref1.publish_eligible &&
+              !b_ref1.cam0_frame.has_value() && !b_ref1.cam1_frame.has_value() &&
+              b_ref1.event_key == ("s777001:q12:g" + std::to_string(gen3)) &&
+              b_ref1.reason == "MCU reported REFUSED with partial camera frame(s)" &&
+              joiner.IsRecoveryRequired() && joiner.IsFullStreamResetRequired(),
+              "REFUSED + 1 partial frame must escalate fail-safe to requires_full_stream_reset=true");
+        CHECK(joiner.RecoverAfterAmbiguity(b_ref1.requires_full_stream_reset, err), err);
+
+        // 2d. REFUSED + BOTH frames (step 4b) -> kShotRefusedOrAborted + requires_full_stream_reset == true!
+        uint32_t gen4 = 0;
+        board.arm_ack_ns = 4000000000LL;
+        CHECK(joiner.ArmNextGeneration(true, gen4, err), err);
+        v4l2->queues["/dev/video8"].push_back(MakeValidMeta(210, 4010000000LL));
+        v4l2->queues["/dev/video0"].push_back(MakeValidMeta(210, 4010050000LL));
+        board.reports.push_back(make_non_done_report(13u, "REFUSED", CamHandshakeOutcome::kAborted));
+        board.mcu_armed = false;
+        const JoinedShotBundle b_ref2 = joiner.WaitAndJoinGeneration();
+        CHECK(b_ref2.outcome == JoinOutcome::kShotRefusedOrAborted &&
+              b_ref2.requires_full_stream_reset &&
+              !b_ref2.publish_eligible &&
+              !b_ref2.cam0_frame.has_value() && !b_ref2.cam1_frame.has_value() &&
+              b_ref2.event_key == ("s777001:q13:g" + std::to_string(gen4)) &&
+              joiner.IsRecoveryRequired() && joiner.IsFullStreamResetRequired(),
+              "REFUSED + both frames must yield kShotRefusedOrAborted with full stream reset and never publish");
+        CHECK(joiner.RecoverAfterAmbiguity(b_ref2.requires_full_stream_reset, err), err);
+
+        // 2e. ENGINE (kEngineError) + 0 frames -> kShotRefusedOrAborted + requires_full_stream_reset == true!
+        uint32_t gen5 = 0;
+        board.arm_ack_ns = 5000000000LL;
+        CHECK(joiner.ArmNextGeneration(true, gen5, err), err);
+        board.reports.push_back(make_non_done_report(14u, "ENGINE", CamHandshakeOutcome::kEngineError));
+        board.mcu_armed = false;
+        const JoinedShotBundle b_eng0 = joiner.WaitAndJoinGeneration();
+        CHECK(b_eng0.outcome == JoinOutcome::kShotRefusedOrAborted &&
+              b_eng0.requires_full_stream_reset &&
+              !b_eng0.publish_eligible &&
+              b_eng0.event_key == ("s777001:q14:g" + std::to_string(gen5)) &&
+              joiner.IsRecoveryRequired() && joiner.IsFullStreamResetRequired(),
+              "ENGINE + 0 frames must keep requires_full_stream_reset=true fail-safe");
+        CHECK(joiner.RecoverAfterAmbiguity(b_eng0.requires_full_stream_reset, err), err);
+
+        // A slow poll can complete the tuple exactly at the deadline. A non-DONE
+        // report still requires a hard reset, even if the caller requests a drain.
+        ShotJoinerConfig edge_cfg = jcfg;
+        edge_cfg.join_deadline_ms = 20;  // one clock tick between first frame and commit
+        ShotJoiner edge(backend, board, edge_cfg, clock_fn);
+        uint32_t gen = 0;
+        CHECK(edge.ArmNextGeneration(true, gen, err), err);
+        v4l2->queues["/dev/video8"].push_back(MakeValidMeta(220, 5010000000LL));
+        v4l2->queues["/dev/video0"].push_back(MakeValidMeta(220, 5010050000LL));
+        board.reports.push_back(make_non_done_report(15u, "ABORTED", CamHandshakeOutcome::kAborted));
+        const auto late = edge.WaitAndJoinGeneration();
+        CHECK(late.outcome == JoinOutcome::kShotRefusedOrAborted && !late.publish_eligible &&
+              late.requires_full_stream_reset && edge.IsFullStreamResetRequired(),
+              "Both frames + non-DONE exactly at deadline must not downgrade to drain-only");
+        const int before_late = v4l2->stream_off_count;
+        CHECK(edge.RecoverAfterAmbiguity(false, err) && v4l2->stream_off_count > before_late,
+              "Hard-reset latch must override a caller requesting only a drain");
+
+        auto baseline = MakeCleanReport(board.ticket_session, 16u);
+        baseline.board_uid = "A";
+        board.reports.push_back(baseline);
+        CHECK(joiner.ArmNextGeneration(true, gen, err), err);
+        auto wrong_board = make_non_done_report(17u, "REFUSED", CamHandshakeOutcome::kAborted);
+        wrong_board.board_uid = "B";
+        board.reports.push_back(wrong_board);
+        const auto mismatch = joiner.WaitAndJoinGeneration();
+        CHECK(mismatch.requires_full_stream_reset && joiner.IsFullStreamResetRequired() &&
+              mismatch.outcome == JoinOutcome::kShotRefusedOrAborted && !mismatch.publish_eligible,
+              "A different board's refusal is not evidence for a drain-only recovery");
+        CHECK(joiner.RecoverAfterAmbiguity(false, err), err);
+
+        // LINK_SHOT_F_LIVE means emission, not arming. A real unfired LIVE
+        // refusal has live=false. Recheck the epoch and both queues at expiry.
+        auto unfired = make_non_done_report(18u, "REFUSED", CamHandshakeOutcome::kAborted);
+        unfired.strobe_mode = StrobeMode::kDry;
+        CHECK(joiner.ArmNextGeneration(true, gen, err), err);
+        board.reports.push_back(unfired);
+        board.mcu_armed = false;
+        const auto refused = joiner.WaitAndJoinGeneration();
+        CHECK(refused.report && refused.outcome == JoinOutcome::kShotRefusedOrAborted && !refused.requires_full_stream_reset &&
+              refused.strobe_mode == StrobeMode::kDry && refused.event_key == refused.report->BuildEventKey(),
+              "Unfired report from a LIVE arm must still allow verified drain recovery");
+        CHECK(joiner.RecoverAfterAmbiguity(false, err), err);
+
+        board.reports.push_back(unfired);
+        CHECK(joiner.ArmNextGeneration(true, gen, err), err);
+        unfired.mcu_end_name = "ABORTED";
+        board.reports.push_back(unfired);
+        const auto changed = joiner.WaitAndJoinGeneration();
+        CHECK(changed.outcome == JoinOutcome::kDuplicateReport && changed.requires_full_stream_reset &&
+              !changed.publish_eligible, "Changed end_name at the baseline identity is not an unchanged register");
+        CHECK(joiner.RecoverAfterAmbiguity(false, err), err);
+
+        CHECK(joiner.ArmNextGeneration(true, gen, err), err);
+        board.reports.push_back(make_non_done_report(19u, "ABORTED", CamHandshakeOutcome::kAborted));
+        board.on_status = [&]() {
+            v4l2->queues["/dev/video0"].push_back(MakeValidMeta(230, 5020000000LL));
+        };
+        const auto stray = joiner.WaitAndJoinGeneration();
+        board.on_status = nullptr;
+        CHECK(stray.requires_full_stream_reset && joiner.IsFullStreamResetRequired() &&
+              stray.reason == "MCU reported ABORTED with partial camera frame(s)" && !stray.publish_eligible,
+              "A CAM1 frame queued during the final status RPC must force a full reset");
+        CHECK(joiner.RecoverAfterAmbiguity(false, err), err);
+
+        CHECK(joiner.ArmNextGeneration(true, gen, err), err);
+        board.reports.push_back(make_non_done_report(20u, "REFUSED", CamHandshakeOutcome::kAborted));
+        ++board.transport_epoch;
+        const auto reset = joiner.WaitAndJoinGeneration();
+        CHECK(reset.outcome == JoinOutcome::kBoardFaultOrSessionReset && reset.requires_full_stream_reset &&
+              joiner.IsFullStreamResetRequired() && reset.report && reset.event_key == reset.report->BuildEventKey(),
+              "Epoch change before the next periodic heartbeat must preclude drain-only recovery");
+        CHECK(joiner.RecoverAfterAmbiguity(false, err), err);
+
+        // Real CAM_TIMEOUT raises fault 9 before the default 250 ms heartbeat,
+        // well before the 500 ms deadline. The log and recovery latch must agree.
+        ShotJoiner normal(backend, board, {}, clock_fn);
+        CHECK(normal.ArmNextGeneration(true, gen, err), err);
+        board.reports.push_back(make_non_done_report(21u, "CAM_TIMEOUT", CamHandshakeOutcome::kTimeout));
+        board.fault_code = 9;
+        const auto fault = normal.WaitAndJoinGeneration();
+        CHECK(fault.outcome == JoinOutcome::kCameraTimeoutReported && fault.requires_full_stream_reset &&
+              normal.IsFullStreamResetRequired() && !fault.publish_eligible &&
+              fault.reason == "MCU reported CAM_TIMEOUT with missing camera frame(s)",
+              "A matching MCU camera fault must not hide the timeout or log full_reset=0");
+    }
+
+    // 3) SW-2: Session warning log appends FormatReportTelemetry (with end=REFUSED) and
+    //    AppendJoinAttemptLedger writes SHOT_REFUSED_OR_ABORTED + additive diagnostics.
+    {
+        auto v4l2_u = std::make_unique<FakeV4L2Ops>();
+        V4L2Mira220Backend backend(std::move(v4l2_u), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+        PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "f0", true};
+        PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "f1", true};
+        std::string err;
+        CHECK(backend.OpenAndCommission(c0, c1, err), err);
+
+        FakeBoardClient fboard;
+        fboard.fw_version_str = "1.75";
+        fboard.ticket_session = 888001u;
+        fboard.arm_ack_ns = 1000000000LL;
+        int64_t sclock = 1000;
+        BoardV4SessionConfig scfg{};
+        scfg.mode = SessionMode::kLive;
+        scfg.ready_gate.require_ready_ball = false;
+        scfg.joiner_cfg.join_deadline_ms = 60;
+        scfg.joiner_cfg.heartbeat_interval_ms = 200;
+        scfg.joiner_cfg.max_idle_wait_ms = 500;
+
+        const fs::path tmp_root = fs::temp_directory_path() / "pitrac_v4_sw123_ledger_test";
+        std::error_code rm_ec;
+        fs::remove_all(tmp_root, rm_ec);
+
+        DatasetArchiveMetadata ameta{};
+        ameta.tag = "sw123_test";
+        ameta.captured_utc = "2026-12-14T18:00:00.000Z";
+        ameta.beam_duty_pct = 15;
+
+        std::vector<std::string> warnings;
+        bool ledger_written = false;
+        BoardV4SessionHooks shooks{};
+        shooks.log = [&](const std::string& lvl, const std::string& msg) {
+            if (lvl == "warning") warnings.push_back(msg);
+        };
+        shooks.archive_non_clean_join = [&](const JoinedShotBundle& b) {
+            std::string lerr;
+            ledger_written = AppendJoinAttemptLedger(tmp_root.string(), b, nullptr, "", ameta, lerr);
+            CHECK(ledger_written, "AppendJoinAttemptLedger failed: " + lerr);
+        };
+
+        StereoRigCalibration rig{};
+        rig.cam0.fx = rig.cam0.fy = 2380.0; rig.cam0.cx = 800.0; rig.cam0.cy = 700.0; rig.cam0.validated = true;
+        rig.cam1 = rig.cam0;
+        rig.world_registered = true;
+        BoardV4SessionController ctrl(backend, fboard, rig, scfg, shooks,
+                                      [&]() { sclock += 20; return sclock; });
+        CHECK(ctrl.Start(err), err);
+
+        // Inject REFUSED report on first arm.
+        fboard.on_arm = [&](bool, uint32_t) {
+            if (!fboard.reports.empty()) return;
+            BoardShotReport r{};
+            r.mcu_session = fboard.ticket_session;
+            r.shot_seq = 55u;
+            r.trigger_kind = TriggerKind::kDetected;
+            r.strobe_mode = StrobeMode::kLive;
+            r.cam_outcome = CamHandshakeOutcome::kAborted;
+            r.completion_state = BurstCompletionState::kAborted;
+            r.mcu_end_name = "REFUSED";
+            r.cmp_transit_us = 9123u;
+            r.v_beam_mps = 4.321;
+            r.detect_quality = static_cast<uint16_t>(0x0021u);
+            r.used_fallback = true;
+            ShotExtTelemetry ext{};
+            ext.boot_session_id = fboard.ticket_session;
+            ext.shot_seq = 55u;
+            ext.trigger_source_name = "optical";
+            ext.sat_history_name = "none";
+            ext.profile_executed = 0;
+            ext.fallback_reason = 7;
+            r.shot_ext = ext;
+            fboard.reports.push_back(r);
+            fboard.mcu_armed = false;
+        };
+
+        const SessionStepReport sr = ctrl.StepOnce();
+        CHECK(sr.join_outcome == JoinOutcome::kShotRefusedOrAborted && sr.recovered_this_step && ledger_written,
+              "Session controller must classify REFUSED non-clean join, archive attempt, and recover");
+
+        bool found_diag_warning = false;
+        for (const auto& w : warnings) {
+            if (w.find("Board v4 non-clean join") != std::string::npos &&
+                w.find("full_reset=0") != std::string::npos &&
+                w.find("end=REFUSED") != std::string::npos &&
+                w.find("cmp_us=9123") != std::string::npos &&
+                w.find("v_beam=4.32m/s") != std::string::npos &&
+                w.find("q=0x0021") != std::string::npos &&
+                w.find("fb=1") != std::string::npos &&
+                w.find("ext(") != std::string::npos) {
+                found_diag_warning = true;
+            }
+        }
+        CHECK(found_diag_warning, "Non-clean join warning log must include FormatReportTelemetry with end=REFUSED");
+
+        std::ifstream lfs(tmp_root / "attempts.jsonl");
+        std::string line;
+        CHECK(std::getline(lfs, line), "attempts.jsonl must contain the refused attempt");
+        for (const char* tok : {
+                 "\"outcome\":\"SHOT_REFUSED_OR_ABORTED\"",
+                 "\"event_key\":\"s888001:q55:g1\"",
+                 "\"has_cam0\":false",
+                 "\"has_cam1\":false",
+                 "\"has_report\":true",
+                 "\"mcu_end_name\":\"REFUSED\"",
+                 "\"shot_seq\":55",
+                 "\"cmp_transit_us\":9123",
+                 "\"v_beam_mps\":4.3210",
+                 "\"detect_quality\":33",
+                 "\"used_fallback\":true",
+                 "\"profile_executed\":0",
+                 "\"fallback_reason\":7"}) {
+            CHECK(line.find(tok) != std::string::npos,
+                  std::string("attempts.jsonl missing additive diagnostic token: ") + tok + " in " + line);
+        }
+        lfs.close();
+        JoinedShotBundle escaped{};
+        escaped.outcome = JoinOutcome::kShotRefusedOrAborted;
+        escaped.report.emplace();
+        escaped.report->mcu_end_name = "UNKNOWN\"\\\n";
+        escaped.report->v_beam_mps = std::numeric_limits<double>::quiet_NaN();
+        CHECK(AppendJoinAttemptLedger(tmp_root.string(), escaped, nullptr, "", ameta, err), err);
+        std::ifstream ledger(tmp_root / "attempts.jsonl");
+        CHECK(std::getline(ledger, line) && std::getline(ledger, line) &&
+              line.find(R"("mcu_end_name":"UNKNOWN\"\\\n")") != std::string::npos &&
+              line.find("\"v_beam_mps\":null") != std::string::npos &&
+              line.find("\"profile_executed\"") == std::string::npos && !std::getline(ledger, line),
+              "Unknown end names must be escaped, nonfinite speeds null and absent extensions omitted");
+        ledger.close();
+        ctrl.Stop();
+        fs::remove_all(tmp_root, rm_ec);
+    }
+
+    // 4) SW-3: current_verified respects shot_ext watched/unwatched masks and peak_ma == 0xFFFF
+    //    (including pulses between 28 ms and 30 ms on FW 1.75), plus fw_version inference.
+    {
+        const std::string rep_175_json = R"({
+            "ok": true,
+            "data": {
+                "seq": 21, "t_ms": 220000, "mcu_session": 555123, "host_generation": 2,
+                "fw_version_str": "1.75",
+                "live": true, "test": false, "end_name": "FIRED",
+                "t_cam_ns": 250000, "speed_valid": true, "speed_mps": 3.2,
+                "pulses": [
+                    {"t_rise_us": 0,     "width_us": 20, "peak_ma": 9000},
+                    {"t_rise_us": 5000,  "width_us": 20, "peak_ma": 9000},
+                    {"t_rise_us": 10000, "width_us": 20, "peak_ma": 65535},
+                    {"t_rise_us": 27980, "width_us": 20, "peak_ma": 9000},
+                    {"t_rise_us": 28500, "width_us": 20, "peak_ma": 65535},
+                    {"t_rise_us": 29500, "width_us": 20, "peak_ma": 9000}
+                ],
+                "shot_ext": {
+                    "ext_version": 1, "boot_session_id": 555123, "sup_session_id": 1,
+                    "attempt_gen": 2, "shot_seq": 21, "t_ms": 220000,
+                    "trigger_mode_requested": 1, "trigger_source_actual": 1, "trigger_source_name": "optical",
+                    "mic_decision_reason": 0, "sat_history": 0, "sat_history_name": "none",
+                    "sat_samples_truthful": 0, "profile_requested": 1, "profile_executed": 1,
+                    "fallback_reason": 0, "first_delay_time_ref": 1, "evidence_flags": 1,
+                    "arm_beam_cfg_duty_pm": 250, "arm_beam_applied_duty_pm": 250, "trig_beam_applied_duty_pm": 250,
+                    "mic_rise_us": null, "mic_onset_t_ms": null, "warmup_ms": 10,
+                    "trigger_latency_us": 100, "analysis_us": 100, "recovery_ms": null,
+                    "watched_pulse_mask": 13, "unwatched_pulse_mask": 50,
+                    "n_pulses_programmed": 6, "n_pulses_watched": 3, "n_pulses_unwatched": 3,
+                    "hand": "RH", "speed_quality_code": 1
+                }
+            }
+        })";
+        // watched_pulse_mask = 13 (0b001101 -> bits 0,2,3 set); unwatched_pulse_mask = 50 (0b110010 -> bits 1,4,5 set)
+        // p[0]: 0..20, peak=9000, watched=1, unwatched=0 -> true
+        // p[1]: 5000..5020, peak=9000, unwatched=1 -> false (shot_ext unwatched_pulse_mask overrides peak_ma!)
+        // p[2]: 10000..10020, peak=65535, watched=1 -> false (peak_ma==0xFFFF overrides watched_pulse_mask!)
+        // p[3]: 27980..28000, peak=9000, watched=1, unwatched=0 -> true (exact FW 1.75 28 ms boundary)
+        // p[4]: 28500..28520, peak=65535, unwatched=1 -> false (28..30 ms unwatched on FW 1.75)
+        // p[5]: 29500..29520, peak=9000, unwatched=1 -> false (28..30 ms unwatched + > 28 ms window on FW 1.75)
+        std::optional<BoardShotReport> rep175;
+        std::string perr;
+        CHECK(ParseShotReportResponseJson(rep_175_json, rep175, perr) && rep175.has_value(),
+              "FW 1.75 report with shot_ext failed to parse: " + perr);
+        CHECK(rep175->adc_watch_window_us == 28000.0 && rep175->mcu_end_name == "FIRED",
+              "FW 1.75 report must record adc_watch_window_us == 28000.0 and mcu_end_name == FIRED");
+        const auto& p = rep175->scheduled_pulses;
+        CHECK(p.size() == 6u &&
+              p[0].current_verified &&
+              !p[1].current_verified &&
+              !p[2].current_verified &&
+              p[3].current_verified &&
+              !p[4].current_verified &&
+              !p[5].current_verified,
+              "current_verified must enforce shot_ext masks, 0xFFFF sentinel, and FW 1.75 28 ms window");
+
+        // FW 1.74 report with pulse at 28500..28520 marked watched by shot_ext:
+        // - without fw_version -> shot_ext infers 30000.0 and verifies pulse 1
+        // - with fallback fw_version_str="1.75" -> enforces 28000.0 and rejects pulse 1 fail-closed!
+        const std::string rep_174_29ms_json = R"({
+            "ok": true,
+            "data": {
+                "seq": 22, "t_ms": 225000, "mcu_session": 555123, "host_generation": 3,
+                "live": true, "test": false, "end_name": "FIRED",
+                "pulses": [
+                    {"t_rise_us": 0,     "width_us": 20, "peak_ma": 9000},
+                    {"t_rise_us": 28500, "width_us": 20, "peak_ma": 9000}
+                ],
+                "shot_ext": {
+                    "ext_version": 1, "boot_session_id": 555123, "sup_session_id": 1,
+                    "attempt_gen": 3, "shot_seq": 22, "t_ms": 225000,
+                    "trigger_mode_requested": 1, "trigger_source_actual": 1, "trigger_source_name": "optical",
+                    "mic_decision_reason": 0, "sat_history": 0, "sat_history_name": "none",
+                    "sat_samples_truthful": 0, "profile_requested": 1, "profile_executed": 1,
+                    "fallback_reason": 0, "first_delay_time_ref": 1, "evidence_flags": 1,
+                    "arm_beam_cfg_duty_pm": 250, "arm_beam_applied_duty_pm": 250, "trig_beam_applied_duty_pm": 250,
+                    "mic_rise_us": null, "mic_onset_t_ms": null, "warmup_ms": 10,
+                    "trigger_latency_us": 100, "analysis_us": 100, "recovery_ms": null,
+                    "watched_pulse_mask": 3, "unwatched_pulse_mask": 0,
+                    "n_pulses_programmed": 2, "n_pulses_watched": 2, "n_pulses_unwatched": 0,
+                    "hand": "RH", "speed_quality_code": 1
+                }
+            }
+        })";
+        std::optional<BoardShotReport> r174_inf, r175_ov;
+        CHECK(ParseShotReportResponseJson(rep_174_29ms_json, r174_inf, perr) && r174_inf &&
+              r174_inf->adc_watch_window_us == 30000.0 &&
+              r174_inf->scheduled_pulses[0].current_verified &&
+              r174_inf->scheduled_pulses[1].current_verified,
+              "Authentic FW 1.74 shot_ext watching a 28.5 ms pulse must infer 30000.0 us window");
+        CHECK(ParseShotReportResponseJson(rep_174_29ms_json, r175_ov, perr, "1.75") && r175_ov &&
+              r175_ov->adc_watch_window_us == 28000.0 &&
+              r175_ov->scheduled_pulses[0].current_verified &&
+              !r175_ov->scheduled_pulses[1].current_verified,
+              "Explicit FW 1.75 status fallback must enforce 28000.0 us watch window fail-closed");
+        // FW watches by rising edge; a straddling pulse can have a valid mask
+        // and peak on either image. It does not prove the legacy 30 ms limit.
+        std::string straddle = rep_174_29ms_json;
+        straddle.replace(straddle.find("28500"), 5, "27981");
+        CHECK(ParseShotReportResponseJson(straddle, r175_ov, perr) && r175_ov &&
+              r175_ov->adc_watch_window_us == 28000.0 && !r175_ov->scheduled_pulses[1].current_verified,
+              "A watched 27981..28001 us pulse must not widen the default window");
+
+        // Packed integer fw_version ((1 << 16) | 74 = 65610 vs (1 << 16) | 75 = 65611)
+        const std::string int_ver_74 =
+            R"({"ok":true,"data":{"seq":23,"mcu_session":555123,"live":true,"test":false,"end_name":"FIRED","fw_version":65610,"pulses":[{"t_rise_us":29980,"width_us":20,"peak_ma":9000}]}})";
+        const std::string int_ver_75 =
+            R"({"ok":true,"data":{"seq":24,"mcu_session":555123,"live":true,"test":false,"end_name":"FIRED","fw_version":65611,"pulses":[{"t_rise_us":29980,"width_us":20,"peak_ma":9000}]}})";
+        std::optional<BoardShotReport> rv74, rv75;
+        CHECK(ParseShotReportResponseJson(int_ver_74, rv74, perr) && rv74 &&
+              rv74->adc_watch_window_us == 30000.0 && rv74->scheduled_pulses[0].current_verified,
+              "Packed fw_version 1.74 must resolve 30000.0 us watch window");
+        CHECK(ParseShotReportResponseJson(int_ver_75, rv75, perr) && rv75 &&
+              rv75->adc_watch_window_us == 28000.0 && !rv75->scheduled_pulses[0].current_verified,
+              "Packed fw_version 1.75 must resolve 28000.0 us watch window");
+
+        BoardStatusSnapshot status{};
+        CHECK(ParseBoardStatusResponseJson(
+                  R"({"ok":true,"data":{"reachable":true,"stale":false,"transport_epoch":2,"capabilities":{"fw_version":65610}}})",
+                  status) && status.fw_version_str == "1.74",
+              "Status-only packed version must supply the correct legacy fallback");
+        const std::string prefix =
+            R"({"ok":true,"data":{"seq":25,"mcu_session":555123,"live":true,"test":false,"end_name":"FIRED",)";
+        const std::string tail = R"("pulses":[{"t_rise_us":28500,"width_us":20,"peak_ma":9000}]}})";
+        for (const char* evidence : {R"("fw_version_str":"0.0",)",
+                                     R"("fw_version_str":"1.75","adc_watch_window_us":30000,)",
+                                     R"("adc_watch_window_us":300000,)"}) {
+            CHECK(ParseShotReportResponseJson(prefix + evidence + tail, rv75, perr) && rv75 &&
+                  rv75->adc_watch_window_us == 28000.0 && !rv75->scheduled_pulses[0].current_verified,
+                  std::string("Untrusted evidence must not widen the 28 ms window: ") + evidence);
+        }
+        // Isolate each mask: neither a missing watched bit nor a conflicting
+        // unwatched bit is proof, even with an in-window, positive peak.
+        const std::pair<const char*, size_t> cases[] = {{"12", 0}, {"15", 1}};
+        for (const auto& [mask, index] : cases) {
+            std::string masks = rep_175_json;
+            masks.replace(masks.find("13, \"unwatched_pulse_mask\""), 2, mask);
+            CHECK(ParseShotReportResponseJson(masks, rv75, perr) && rv75 &&
+                  !rv75->scheduled_pulses[index].current_verified,
+                  "Both watched and not-unwatched must independently hold");
+        }
+    }
+
+    // 5) Backwards compatibility: existing v1.74 meta.json with 30000.0 adc_watch_window_us
+    //    and without mcu_end_name round-trips cleanly, AND new SHOT_REFUSED_OR_ABORTED +
+    //    mcu_end_name round-trips cleanly through SerializeDatasetShotMetaJson / ParseDatasetShotMetaJson.
+    {
+        JoinedShotBundle legacy_b{};
+        legacy_b.generation = 9;
+        legacy_b.outcome = JoinOutcome::kJoinedClean;
+        legacy_b.trigger_kind = TriggerKind::kDetected;
+        legacy_b.strobe_mode = StrobeMode::kLive;
+        legacy_b.publish_eligible = true;
+        BoardShotReport legacy_r{};
+        legacy_r.mcu_session = 9009u;
+        legacy_r.shot_seq = 4u;
+        legacy_r.host_generation = 9u;
+        legacy_r.trigger_kind = TriggerKind::kDetected;
+        legacy_r.strobe_mode = StrobeMode::kLive;
+        legacy_r.cam_outcome = CamHandshakeOutcome::kDone;
+        legacy_r.completion_state = BurstCompletionState::kComplete;
+        legacy_r.adc_watch_window_us = 30000.0;
+        legacy_r.scheduled_pulses = {
+            {0, 0.0, 20.0, true},
+            {1, 29980.0, 20.0, true},
+            {2, 35000.0, 20.0, false},
+        };
+        legacy_b.report = legacy_r;
+        legacy_b.event_key = legacy_r.BuildEventKey();
+
+        V2ProcessedShot ps{};
+        DatasetArchiveMetadata dm{};
+        DatasetArchiveFileRefs refs{};
+        std::string meta_v174 = SerializeDatasetShotMetaJson(legacy_b, {}, {}, ps, refs, dm);
+        // Simulate pre-SW-2 v1.74 archive that had no "mcu_end_name" field at all.
+        const std::string empty_end = ",\"mcu_end_name\":null";
+        const size_t en_pos = meta_v174.find(empty_end);
+        CHECK(en_pos != std::string::npos, "Empty mcu_end_name must serialize cleanly");
+        meta_v174.erase(en_pos, empty_end.size());
+        CHECK(meta_v174.find("\"adc_watch_window_us\":30000.000") != std::string::npos,
+              "v1.74 archive fixture must contain 30000.000 adc_watch_window_us");
+
+        ReplayShotMetadata loaded_174{};
+        std::string load_err;
+        CHECK(ParseDatasetShotMetaJson(meta_v174, loaded_174, load_err) &&
+              loaded_174.bundle.report.has_value() &&
+              loaded_174.bundle.report->adc_watch_window_us == 30000.0 &&
+              loaded_174.bundle.report->mcu_end_name.empty() &&
+              loaded_174.bundle.report->scheduled_pulses.size() == 3u &&
+              loaded_174.bundle.report->scheduled_pulses[1].current_verified &&
+              !loaded_174.bundle.report->scheduled_pulses[2].current_verified,
+              "Archived v1.74 30000.0 meta.json without mcu_end_name must round-trip with exact parity: " + load_err);
+
+        // Round-trip new JoinOutcome::kShotRefusedOrAborted + mcu_end_name="REFUSED"
+        JoinedShotBundle ref_b = legacy_b;
+        ref_b.outcome = JoinOutcome::kShotRefusedOrAborted;
+        ref_b.publish_eligible = false;
+        ref_b.report->cam_outcome = CamHandshakeOutcome::kAborted;
+        ref_b.report->completion_state = BurstCompletionState::kAborted;
+        ref_b.report->mcu_end_name = "REFUSED";
+        ref_b.report->adc_watch_window_us = 28000.0;
+        ref_b.report->scheduled_pulses.clear();
+        const std::string meta_ref = SerializeDatasetShotMetaJson(ref_b, {}, {}, ps, refs, dm);
+        CHECK(meta_ref.find("\"outcome\":\"SHOT_REFUSED_OR_ABORTED\"") != std::string::npos &&
+              meta_ref.find("\"mcu_end_name\":\"REFUSED\"") != std::string::npos &&
+              meta_ref.find("\"adc_watch_window_us\":28000.000") != std::string::npos,
+              "Serialized refused meta.json missing SHOT_REFUSED_OR_ABORTED / mcu_end_name / 28000.000");
+        ReplayShotMetadata loaded_ref{};
+        CHECK(ParseDatasetShotMetaJson(meta_ref, loaded_ref, load_err) &&
+              loaded_ref.bundle.outcome == JoinOutcome::kShotRefusedOrAborted &&
+              loaded_ref.bundle.report.has_value() &&
+              loaded_ref.bundle.report->mcu_end_name == "REFUSED" &&
+              loaded_ref.bundle.report->adc_watch_window_us == 28000.0,
+              "SHOT_REFUSED_OR_ABORTED + mcu_end_name meta.json must round-trip cleanly: " + load_err);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 32. SW-1 / SW-2 / SW-3: Asymmetric Z [-24, +108], Pass-1 Non-Early-Break,
+//     Guard C Solo Gates, and Tier-2 Multi-Interval + Stereo Joint Omega Solver
+// ---------------------------------------------------------------------------
+void TestSpinSolverSw1Sw2Sw3() {
+    auto make_rig = []() {
+        StereoRigCalibration rig{};
+        rig.cam0.fx = 2380.0; rig.cam0.fy = 2380.0; rig.cam0.cx = 800.0; rig.cam0.cy = 700.0;
+        rig.cam0.validated = true;
+        rig.cam1 = rig.cam0;
+        rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+        rig.t_world_cam0 = {0.0, -0.70, 0.20};
+        // Pitched CAM1 (~21 deg) matching Board 5 dual-Mira220 pod
+        rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 0.9335804265, -0.3583679495}, {0.0, 0.3583679495, 0.9335804265}}};
+        rig.t_10 = {0.0, 0.218, 0.086};
+        rig.world_registered = true;
+        return rig;
+    };
+    const StereoRigCalibration rig = make_rig();
+    const Mat3d R_cam0_from_w = MatTranspose(rig.R_world_from_cam0);
+    const Mat3d R_wc1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+    auto to_cam0 = [&](const Vec3d& pw) -> Vec3d {
+        return MatMulVec(R_cam0_from_w, {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+    };
+    auto to_cam1 = [&](const Vec3d& pc0) -> Vec3d {
+        return {
+            rig.R_10[0][0] * pc0[0] + rig.R_10[0][1] * pc0[1] + rig.R_10[0][2] * pc0[2] + rig.t_10[0],
+            rig.R_10[1][0] * pc0[0] + rig.R_10[1][1] * pc0[1] + rig.R_10[1][2] * pc0[2] + rig.t_10[1],
+            rig.R_10[2][0] * pc0[0] + rig.R_10[2][1] * pc0[1] + rig.R_10[2][2] * pc0[2] + rig.t_10[2],
+        };
+    };
+    auto proj_pair = [&](const Vec3d& pw) {
+        const Vec3d pc0 = to_cam0(pw);
+        const Vec3d pc1 = to_cam1(pc0);
+        const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+        const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+        constexpr double kBallR = 0.021335;
+        BallDetection2D d0{}, d1{};
+        d0.cx_px = uv0[0]; d0.cy_px = uv0[1]; d0.radius_px = rig.cam0.fx * kBallR / pc0[2];
+        d0.confidence = 0.95f; d0.texture_score = 0.65; d0.blur_px = 1.5;
+        d1.cx_px = uv1[0]; d1.cy_px = uv1[1]; d1.radius_px = rig.cam1.fx * kBallR / pc1[2];
+        d1.confidence = 0.95f; d1.texture_score = 0.65; d1.blur_px = 1.5;
+        return std::make_pair(d0, d1);
+    };
+    auto make_bundle = [&](const std::string& key, const std::vector<ScheduledPulse>& ps) {
+        JoinedShotBundle b{};
+        b.event_key = key;
+        b.outcome = JoinOutcome::kJoinedClean;
+        b.trigger_kind = TriggerKind::kDetected;
+        b.strobe_mode = StrobeMode::kLive;
+        b.publish_eligible = true;
+        BoardShotReport r{};
+        r.trigger_kind = TriggerKind::kDetected;
+        r.strobe_mode = StrobeMode::kLive;
+        r.cam_outcome = CamHandshakeOutcome::kDone;
+        r.completion_state = BurstCompletionState::kComplete;
+        r.scheduled_pulses = ps;
+        b.report = r;
+        return b;
+    };
+    auto r_mid_for = [&](CameraRole role, const Vec3d& pwA, const Vec3d& pwB,
+                         const Vec3d& omega_w, double dt_s) -> Mat3d {
+        const Vec3d pA = (role == CameraRole::kCam0) ? to_cam0(pwA) : to_cam1(to_cam0(pwA));
+        const Vec3d pB = (role == CameraRole::kCam0) ? to_cam0(pwB) : to_cam1(to_cam0(pwB));
+        const Mat3d R_wm = MatMul(
+            (role == CameraRole::kCam0) ? rig.R_world_from_cam0 : R_wc1,
+            BuildCameraFromMidSpinBasis(pA, pB));
+        const Mat3d R_w = RodriguesExp({omega_w[0] * dt_s, omega_w[1] * dt_s, omega_w[2] * dt_s});
+        return MatMul(MatMul(MatTranspose(R_wm), R_w), R_wm);
+    };
+
+    // --- 1. SW-2: Asymmetric Z in [-24, +108] deg grid, Z=+78 deg lock, out-of-range reject, RH/LH sign & 3.512 ms alias ---
+    {
+        const auto grid = BuildWideSearchCoarseEulerGridDeg(-24.0, 108.0, 24.0, 6.0, 8.0);
+        CHECK(grid.size() == 1127u, "Asymmetric [-24, +108] x [-24, +24] coarse grid must have 23*7*7 = 1,127 poses, got " +
+              std::to_string(grid.size()));
+
+        const SpinZRangeDeg rh_range{-24.0, 108.0};
+        bool found_z78 = false;
+        for (const auto& e : grid) {
+            CHECK(IsSpinZAngleInRange(e[2], rh_range), "Coarse grid pose Z outside [-24, +108] deg");
+            CHECK(std::abs(e[0]) <= 24.0 + 1e-9 && std::abs(e[1]) <= 24.0 + 1e-9, "Coarse grid XY outside [-24, +24] deg");
+            if (std::abs(e[0]) < 1e-9 && std::abs(e[1]) < 1e-9 && std::abs(e[2] - 78.0) < 1e-9) {
+                found_z78 = true;
+            }
+        }
+        CHECK(found_z78, "Asymmetric coarse grid MUST include exact Z=+78 deg pose");
+
+        // Evaluate synthetic surface peak at Z=+78 deg on the 1,127-pose grid via EvaluateWidePeakUniqueness
+        const Mat3d R_true_78 = SpinEulerDegToMatrix({0.0, 0.0, 78.0});
+        std::vector<WidePeakCandidate> cands;
+        cands.reserve(grid.size());
+        size_t best_i = 0;
+        float best_sc = -2.0f;
+        for (size_t i = 0; i < grid.size(); ++i) {
+            const Mat3d R_i = SpinEulerDegToMatrix(grid[i]);
+            const double ang = So3GeodesicAngleDeg(R_i, R_true_78);
+            const float sc = static_cast<float>(0.15 + 0.72 * std::exp(-(ang * ang) / (2.0 * 7.0 * 7.0)));
+            cands.push_back(WidePeakCandidate{R_i, sc, false});
+            if (sc > best_sc) {
+                best_sc = sc;
+                best_i = i;
+            }
+        }
+        const auto uniq78 = EvaluateWidePeakUniqueness({cands[best_i]}, cands, 0.48f, 0.08f, 15.0);
+        const Vec3d locked_euler = SpinMatrixToEulerDeg(uniq78.best_R);
+        CHECK(uniq78.unique_lock && std::abs(locked_euler[2] - 78.0) < 1e-6 && uniq78.peak_margin > 0.50f,
+              "Asymmetric wide grid MUST uniquely lock Z=+78 deg");
+
+        // Reject outside [-24, +108] deg
+        CHECK(IsSpinZAngleInRange(-24.0, rh_range) && IsSpinZAngleInRange(78.0, rh_range) &&
+              IsSpinZAngleInRange(108.0, rh_range), "Boundary angles -24, +78, +108 must be in range");
+        CHECK(!IsSpinZAngleInRange(-24.5, rh_range) && !IsSpinZAngleInRange(-30.0, rh_range) &&
+              !IsSpinZAngleInRange(108.5, rh_range) && !IsSpinZAngleInRange(114.0, rh_range) &&
+              !IsSpinZAngleInRange(std::numeric_limits<double>::quiet_NaN(), rh_range),
+              "Angles outside [-24, +108] deg and NaN MUST be rejected");
+
+        // Handedness-aware Z range on both CAM0 and pitched CAM1
+        const Mat3d R_wm0 = MatMul(rig.R_world_from_cam0, SpinSurfaceToOpticalBasis());
+        const Mat3d R_wm1 = MatMul(R_wc1, SpinSurfaceToOpticalBasis());
+        const auto r0_rh = ComputeCameraSpinZRangeDeg(R_wm0, {1.0, 0.0, 0.0});
+        const auto r1_rh = ComputeCameraSpinZRangeDeg(R_wm1, {1.0, 0.0, 0.0});
+        const auto r0_lh = ComputeCameraSpinZRangeDeg(R_wm0, {-1.0, 0.0, 0.0});
+        const auto r1_lh = ComputeCameraSpinZRangeDeg(R_wm1, {-1.0, 0.0, 0.0});
+        CHECK(r0_rh.z_min_deg == -24.0 && r0_rh.z_max_deg == 108.0 &&
+              r1_rh.z_min_deg == -24.0 && r1_rh.z_max_deg == 108.0,
+              "RH Board v4 CAM0 & CAM1 must both map backspin to Z in [-24, +108] deg");
+        CHECK(r0_lh.z_min_deg == -108.0 && r0_lh.z_max_deg == 24.0 &&
+              r1_lh.z_min_deg == -108.0 && r1_lh.z_max_deg == 24.0,
+              "LH Board v4 CAM0 & CAM1 must both mirror backspin to Z in [-108, +24] deg");
+        // Camera looking along flight line (orthogonal to backspin axis) -> symmetric [-108, +108]
+        const auto r_perp = ComputeCameraSpinZRangeDeg(R_wm0, {0.0, 1.0, 0.0});
+        CHECK(r_perp.z_min_deg == -108.0 && r_perp.z_max_deg == 108.0,
+              "Orthogonal camera orientation must fall back to symmetric [-108, +108] deg");
+        const auto unknown = ComputeCameraSpinZRangeDeg(Mat3d{}, {1.0, 0.0, 0.0});
+        CHECK(unknown.z_min_deg == -108.0 && unknown.z_max_deg == 108.0,
+              "Unknown camera orientation must not assume right-handed backspin");
+
+        // SpinGateConfig::max_step_angle_deg == 115.0 while IsSingleIntervalSpinAliased stays at 3.512 ms
+        const SpinGateConfig def_cfg{};
+        CHECK(def_cfg.max_step_angle_deg == 115.0 &&
+              def_cfg.min_solo_match_score == 0.52f &&
+              def_cfg.min_solo_peak_margin == 0.10f,
+              "SW-1/SW-2 SpinGateConfig defaults mismatch");
+        CHECK(!IsSingleIntervalSpinAliased(3511.5e-6, def_cfg), "3511.5 us must NOT be aliased");
+        CHECK(!IsSingleIntervalSpinAliased(std::nextafter(0.003512, 0.0), def_cfg),
+              "The inclusive threshold must be exactly 3.512 ms");
+        CHECK(IsSingleIntervalSpinAliased(3512e-6, def_cfg), "3512 us MUST remain aliased");
+    }
+
+    // Build a 5-ball alt_56 [56, 98, 65, 79] mm @ 30 m/s forward airborne shot
+    // Midpoints: 0, 1867, 5133, 7300, 9933 us -> dts: 1.867, 3.266, 2.167, 2.633 ms (all < 3.512 ms!)
+    const std::vector<ScheduledPulse> alt56_pulses = {
+        {0,    0.0, 20.0, true},
+        {1, 1867.0, 20.0, true},
+        {2, 5133.0, 20.0, true},
+        {3, 7300.0, 20.0, true},
+        {4, 9933.0, 20.0, true},
+    };
+    const Vec3d p0_a = {-0.14, 0.0, 0.04};
+    const double vla_12 = 12.0 * kPi / 180.0;
+    const Vec3d v_a = {30.0 * std::cos(vla_12), 0.0, 30.0 * std::sin(vla_12)};
+    std::vector<Vec3d> wpts_a(5);
+    std::vector<BallDetection2D> d0_a(5), d1_a(5);
+    for (size_t k = 0; k < 5u; ++k) {
+        const double t = (alt56_pulses[k].NominalMidpointUs() - alt56_pulses[0].NominalMidpointUs()) * 1e-6;
+        wpts_a[k] = {p0_a[0] + v_a[0] * t, p0_a[1] + v_a[1] * t, p0_a[2] + v_a[2] * t - 0.5 * 9.80665 * t * t};
+        auto pr = proj_pair(wpts_a[k]);
+        d0_a[k] = pr.first;
+        d1_a[k] = pr.second;
+    }
+    auto idx_of_a = [&](CameraRole role, const BallDetection2D& det) -> size_t {
+        const auto& arr = (role == CameraRole::kCam0) ? d0_a : d1_a;
+        for (size_t k = 0; k < arr.size(); ++k) {
+            if (std::abs(det.cx_px - arr[k].cx_px) < 1.5 && std::abs(det.cy_px - arr[k].cy_px) < 1.5) return k;
+        }
+        return 99u;
+    };
+    const double rpm_to_rad = (2.0 * kPi) / 60.0;
+
+    // --- 2. SW-1: Pass-1 MUST NOT break early on PASS1_SINGLE_VIEW when a later pair is PASS1_STEREO_AGREED (B5 q7) ---
+    {
+        const Vec3d om_biased = {0.0, -2345.0 * rpm_to_rad, 0.0};
+        const Vec3d om_true0 = {0.0, -2007.0 * rpm_to_rad, 0.0};
+        const Vec3d om_true1 = {0.0, -2172.0 * rpm_to_rad, 0.0};  // 165 RPM stereo diff <= tol
+        int wide_calls = 0;
+        SameCameraSpinPredictFn b5q7_cb = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                              const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            const size_t p = idx_of_a(role, a);
+            const double dt = (alt56_pulses[p + 1].NominalMidpointUs() - alt56_pulses[p].NominalMidpointUs()) * 1e-6;
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            if (p == 1u) {
+                if (role == CameraRole::kCam0) {
+                    sp.match_score = 0.504f;
+                    sp.R_mid = r_mid_for(role, wpts_a[1], wpts_a[2], om_biased, dt);
+                } else {
+                    sp.match_score = 0.029f;
+                }
+            } else if (p == 3u) {
+                sp.match_score = (role == CameraRole::kCam0) ? 0.757f : 0.526f;
+                sp.R_mid = r_mid_for(role, wpts_a[3], wpts_a[4],
+                                     (role == CameraRole::kCam0) ? om_true0 : om_true1, dt);
+            } else {
+                sp.match_score = 0.20f;
+            }
+            return sp;
+        };
+        SameCameraSpinWidePredictFn spy_wide = [&](CameraRole, const BallDetection2D&, const BallDetection2D&,
+                                                   const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+            ++wide_calls;
+            return {};
+        };
+        const auto s_q7 = ProcessJoinedShotBundle(
+            make_bundle("sw1:b5q7", alt56_pulses), rig, d0_a, d1_a, {}, b5q7_cb, {}, spy_wide);
+        CHECK(s_q7.validity.spin && s_q7.spin_source == "PASS1_STEREO_AGREED" &&
+              s_q7.back_spin_rpm.has_value() && std::abs(*s_q7.back_spin_rpm - 2007) <= 15 &&
+              wide_calls == 0,
+              "SW-1 (B5 q7): Pass-1 must NOT break early on 1->2 single-view; must lock 3->4 PASS1_STEREO_AGREED ~2007 RPM");
+    }
+
+    // --- 3. SW-1 Guard C: reject weak margin (<0.10) & negative forward solo, rescue B4 q4, preserve stereo negative ---
+    {
+        // 3a. B4 q4: Pair 1 false 474 RPM (m=0.001) + Pair 0 true 2798 RPM (sc=0.569, m=0.18) via lazy uniqueness_fn
+        const Vec3d om_474 = {0.0, -474.0 * rpm_to_rad, 0.0};
+        const Vec3d om_2798 = {0.0, -2798.0 * rpm_to_rad, 0.0};
+        SameCameraSpinPredictFn b4q4_cb = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                              const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            const size_t p = idx_of_a(role, a);
+            const double dt = (alt56_pulses[p + 1].NominalMidpointUs() - alt56_pulses[p].NominalMidpointUs()) * 1e-6;
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            if (p == 0u && role == CameraRole::kCam0) {
+                sp.match_score = 0.569f;
+                sp.R_mid = r_mid_for(role, wpts_a[0], wpts_a[1], om_2798, dt);
+            } else if (p == 1u && role == CameraRole::kCam0) {
+                sp.match_score = 0.620f;  // Higher raw score than 0->1, but margin = 0.001!
+                sp.R_mid = r_mid_for(role, wpts_a[1], wpts_a[2], om_474, dt);
+            } else {
+                sp.match_score = 0.18f;
+            }
+            return sp;
+        };
+        V2SpinExtraCallbacks u_cbs{};
+        u_cbs.spin_uniqueness_fn = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                       const Vec3d&, const Vec3d&, const Mat3d&, float) -> SpinUniquenessOutput {
+            const size_t p = idx_of_a(role, a);
+            if (p == 1u) return {true, 0.001f, 8};
+            if (p == 0u) return {true, 0.180f, 8};
+            return {true, 0.01f, 8};
+        };
+        const auto s_q4 = ProcessJoinedShotBundle(
+            make_bundle("sw1:b4q4", alt56_pulses), rig, d0_a, d1_a, {}, b4q4_cb, {}, nullptr, u_cbs);
+        CHECK(s_q4.validity.spin && s_q4.spin_source == "PASS1_SINGLE_VIEW" &&
+              s_q4.back_spin_rpm.has_value() && std::abs(*s_q4.back_spin_rpm - 2798) <= 15,
+              "SW-1 Guard C (B4 q4): must reject 474 RPM (m=0.001) and accept 0->1 2798 RPM (sc=0.569, m=0.18)");
+
+        // 3b. B3 q29: only low-margin solo (1241 RPM, sc=0.60, m=0.011 < 0.10) -> WITHHELD_GUARD_C
+        SameCameraSpinPredictFn b3q29_cb = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                               const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            const size_t p = idx_of_a(role, a);
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            if (p == 0u && role == CameraRole::kCam0) {
+                const double dt = (alt56_pulses[1].NominalMidpointUs() - alt56_pulses[0].NominalMidpointUs()) * 1e-6;
+                sp.match_score = 0.60f;
+                sp.peak_margin = 0.011f;
+                sp.R_mid = r_mid_for(role, wpts_a[0], wpts_a[1], {0.0, -1241.0 * rpm_to_rad, 0.0}, dt);
+            } else {
+                sp.match_score = 0.20f;
+            }
+            return sp;
+        };
+        const auto s_q29 = ProcessJoinedShotBundle(
+            make_bundle("sw1:b3q29", alt56_pulses), rig, d0_a, d1_a, {}, b3q29_cb);
+        CHECK(!s_q29.validity.spin && s_q29.spin_source == "WITHHELD_GUARD_C" &&
+              std::find(s_q29.spin_rejection_reasons.begin(), s_q29.spin_rejection_reasons.end(),
+                        "SOLO_WEAK_PEAK_MARGIN") != s_q29.spin_rejection_reasons.end(),
+              "SW-1 Guard C (B3 q29): low margin 0.011 < 0.10 MUST be rejected fail-closed");
+
+        // 3c. B5 q8: forward airborne solo with negative backspin (-661 RPM, sc=0.70, m=0.20) -> rejected!
+        int neg_u_calls = 0;
+        V2SpinExtraCallbacks spy_u{};
+        spy_u.spin_uniqueness_fn = [&](CameraRole, const BallDetection2D&, const BallDetection2D&,
+                                       const Vec3d&, const Vec3d&, const Mat3d&, float) -> SpinUniquenessOutput {
+            ++neg_u_calls;
+            return {true, 0.20f, 8};
+        };
+        SameCameraSpinPredictFn b5q8_cb = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                              const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            const size_t p = idx_of_a(role, a);
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            if (p == 0u && role == CameraRole::kCam0) {
+                const double dt = (alt56_pulses[1].NominalMidpointUs() - alt56_pulses[0].NominalMidpointUs()) * 1e-6;
+                sp.match_score = 0.70f;
+                sp.R_mid = r_mid_for(role, wpts_a[0], wpts_a[1], {0.0, +661.0 * rpm_to_rad, 0.0}, dt);
+            } else {
+                sp.match_score = 0.20f;
+            }
+            return sp;
+        };
+        const auto s_q8 = ProcessJoinedShotBundle(
+            make_bundle("sw1:b5q8", alt56_pulses), rig, d0_a, d1_a, {}, b5q8_cb, {}, nullptr, spy_u);
+        CHECK(!s_q8.validity.spin && s_q8.spin_source == "WITHHELD_GUARD_C" && neg_u_calls == 0 &&
+              std::find(s_q8.spin_rejection_reasons.begin(), s_q8.spin_rejection_reasons.end(),
+                        "SOLO_NEGATIVE_BACKSPIN") != s_q8.spin_rejection_reasons.end(),
+              "SW-1 Guard C (B5 q8): negative backspin on forward airborne solo MUST be rejected");
+
+        // 3d. Stereo-agreed negative backspin (topped forward ball) stays untouched!
+        SameCameraSpinPredictFn stereo_neg_cb = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                    const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            const size_t p = idx_of_a(role, a);
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            if (p == 0u) {
+                const double dt = (alt56_pulses[1].NominalMidpointUs() - alt56_pulses[0].NominalMidpointUs()) * 1e-6;
+                sp.match_score = 0.78f;
+                sp.R_mid = r_mid_for(role, wpts_a[0], wpts_a[1], {0.0, +900.0 * rpm_to_rad, 0.0}, dt);
+            } else {
+                sp.match_score = 0.20f;
+            }
+            return sp;
+        };
+        const auto s_sneg = ProcessJoinedShotBundle(
+            make_bundle("sw1:stereo_neg", alt56_pulses), rig, d0_a, d1_a, {}, stereo_neg_cb);
+        CHECK(s_sneg.validity.spin && s_sneg.spin_source == "PASS1_STEREO_AGREED" &&
+              s_sneg.back_spin_rpm.has_value() && std::abs(*s_sneg.back_spin_rpm - (-900)) <= 15,
+              "SW-1 Guard C: stereo-agreed negative backspin must remain untouched");
+
+        // 3e. Solo with score 0.505 (< 0.52 Guard C floor) rejected; solo with missing NaN margin rejected!
+        SameCameraSpinPredictFn low_solo_cb = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                  const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            const size_t p = idx_of_a(role, a);
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            if (p == 0u && role == CameraRole::kCam0) {
+                const double dt = (alt56_pulses[1].NominalMidpointUs() - alt56_pulses[0].NominalMidpointUs()) * 1e-6;
+                sp.match_score = 0.505f;
+                sp.peak_margin = 0.20f;
+                sp.R_mid = r_mid_for(role, wpts_a[0], wpts_a[1], om_2798, dt);
+            } else {
+                sp.match_score = 0.20f;
+            }
+            return sp;
+        };
+        const auto s_low = ProcessJoinedShotBundle(
+            make_bundle("sw1:lowsolo", alt56_pulses), rig, d0_a, d1_a, {}, low_solo_cb);
+        CHECK(!s_low.validity.spin && s_low.spin_source == "WITHHELD_GUARD_C",
+              "SW-1 Guard C: solo match_score < 0.52 MUST be rejected");
+
+        // A nearby C4 winner cannot donate its margin to a different Pass-1 rotation.
+        auto solo_peak = [&](CameraRole role, const BallDetection2D& a, double rpm, float score) {
+            SpinPredictionOutput sp{};
+            if (role != CameraRole::kCam0 || idx_of_a(role, a) != 0u) return sp;
+            sp.ok = true;
+            sp.match_score = score;
+            sp.R_mid = r_mid_for(role, wpts_a[0], wpts_a[1], {0.0, -rpm * rpm_to_rad, 0.0}, 0.001867);
+            return sp;
+        };
+        auto nearby_p1 = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                             const Vec3d&, const Vec3d&) { return solo_peak(role, a, 300.0, 0.60f); };
+        auto nearby_c4 = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                             const Vec3d&, const Vec3d&, const Mat3d*) {
+            auto sp = solo_peak(role, a, -300.0, 0.75f);
+            sp.peak_margin = 0.17f;
+            return sp;
+        };
+        V2SpinExtraCallbacks margin_check{};
+        margin_check.spin_uniqueness_fn = [](CameraRole, const BallDetection2D&, const BallDetection2D&,
+                                              const Vec3d&, const Vec3d&, const Mat3d&, float) {
+            return SpinUniquenessOutput{true, 0.02f, 8};
+        };
+        const auto nearby = ProcessJoinedShotBundle(
+            make_bundle("sw1:nearby", alt56_pulses), rig, d0_a, d1_a, {}, nearby_p1, {}, nearby_c4, margin_check);
+        CHECK(!nearby.validity.spin, "C4 margin 0.17 must not rescue a different solo peak with margin 0.02");
+    }
+
+    // --- 4. SW-3: Tier-2 Multi-Interval & Stereo Joint Omega Unwrapper + Strict 3-Tier Hierarchy ---
+    {
+        // Build a slow wedge shot with ALL intervals aliased (>= 3.512 ms):
+        // Midpoints: 0, 4500, 11000 us -> dt01 = 4.5 ms, dt12 = 6.5 ms (ratio 1.44 >= 1.12), dt02 = 11.0 ms (<= 15 ms!)
+        const std::vector<ScheduledPulse> slow_pulses = {
+            {0,     0.0, 20.0, true},
+            {1,  4500.0, 20.0, true},
+            {2, 11000.0, 20.0, true},
+        };
+        const Vec3d p0_s = {-0.08, 0.0, 0.04};
+        const double vla_22 = 22.0 * kPi / 180.0;
+        const Vec3d v_s = {18.0 * std::cos(vla_22), 0.0, 18.0 * std::sin(vla_22)};
+        std::vector<Vec3d> wpts_s(3);
+        std::vector<BallDetection2D> d0_s(3), d1_s(3);
+        for (size_t k = 0; k < 3u; ++k) {
+            const double t = slow_pulses[k].NominalMidpointUs() * 1e-6;
+            wpts_s[k] = {p0_s[0] + v_s[0] * t, p0_s[1] + v_s[1] * t, p0_s[2] + v_s[2] * t - 0.5 * 9.80665 * t * t};
+            auto pr = proj_pair(wpts_s[k]);
+            d0_s[k] = pr.first;
+            d1_s[k] = pr.second;
+        }
+        auto idx_of_s = [&](CameraRole role, const BallDetection2D& det) -> size_t {
+            const auto& arr = (role == CameraRole::kCam0) ? d0_s : d1_s;
+            for (size_t k = 0; k < arr.size(); ++k) {
+                if (std::abs(det.cx_px - arr[k].cx_px) < 1.5 && std::abs(det.cy_px - arr[k].cy_px) < 1.5) return k;
+            }
+            return 99u;
+        };
+
+        const Vec3d om_8500 = {0.0, -8500.0 * rpm_to_rad, 0.0};
+        SameCameraSpinPredictFn slow_p1_seed_only_p0 = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                           const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            const size_t i = idx_of_s(role, a);
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            // Only CAM1 pair (0,1) locks wrapped angle in Pass-1; CAM0 is anti-correlated
+            if (role == CameraRole::kCam1 && i == 0u) {
+                const double dt = (slow_pulses[1].NominalMidpointUs() - slow_pulses[0].NominalMidpointUs()) * 1e-6;
+                sp.match_score = 0.72f;
+                sp.R_mid = r_mid_for(role, wpts_s[0], wpts_s[1], om_8500, dt);
+            } else {
+                sp.match_score = -0.15f;
+            }
+            return sp;
+        };
+
+        // 4a. B5 q10: CAM0 anti-correlated, ONLY 1 CAM1 interval (0,1) correlates -> Tier 2 & Tier 3 MUST REFUSE!
+        V2SpinExtraCallbacks b5q10_cbs{};
+        b5q10_cbs.spin_batch_score_fn = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D& b,
+                                            const Vec3d&, const Vec3d&,
+                                            const std::vector<Mat3d>& R_cands) -> std::vector<float> {
+            const size_t i = idx_of_s(role, a);
+            const size_t j = idx_of_s(role, b);
+            std::vector<float> out(R_cands.size(), -0.25f);  // CAM0 & other pairs anti-correlated
+            if (role == CameraRole::kCam1 && i == 0u && j == 1u) {
+                const double dt = (slow_pulses[1].NominalMidpointUs() - slow_pulses[0].NominalMidpointUs()) * 1e-6;
+                const Mat3d R_true = r_mid_for(role, wpts_s[0], wpts_s[1], om_8500, dt);
+                for (size_t m = 0; m < R_cands.size(); ++m) {
+                    const double ang = So3GeodesicAngleDeg(R_cands[m], R_true);
+                    out[m] = static_cast<float>(0.10 + 0.65 * std::exp(-(ang * ang) / (2.0 * 6.0 * 6.0)));
+                }
+            }
+            return out;
+        };
+        const auto s_q10 = ProcessJoinedShotBundle(
+            make_bundle("sw3:b5q10", slow_pulses), rig, d0_s, d1_s, {}, slow_p1_seed_only_p0, {}, nullptr, b5q10_cbs);
+        CHECK(!s_q10.validity.spin && !s_q10.back_spin_rpm.has_value(),
+              "SW-3 (B5 q10): Tier-2 MUST refuse dt >= 3.512 ms when CAM0 is anti-correlated and only 1 interval correlates");
+
+        // 4b. Multi-interval aliased unwrap: CAM0 anti-correlated, CAM1 correlates across BOTH 4.5 ms and 6.5 ms (ratio 1.44)!
+        V2SpinExtraCallbacks unwrap_cbs{};
+        unwrap_cbs.spin_batch_score_fn = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D& b,
+                                             const Vec3d&, const Vec3d&,
+                                             const std::vector<Mat3d>& R_cands) -> std::vector<float> {
+            const size_t i = idx_of_s(role, a);
+            const size_t j = idx_of_s(role, b);
+            std::vector<float> out(R_cands.size(), -0.20f);
+            if (role == CameraRole::kCam1 && ((i == 0u && j == 1u) || (i == 1u && j == 2u))) {
+                const double dt = (slow_pulses[j].NominalMidpointUs() - slow_pulses[i].NominalMidpointUs()) * 1e-6;
+                const Mat3d R_true = r_mid_for(role, wpts_s[i], wpts_s[j], om_8500, dt);
+                const float peak = (i == 0u) ? 0.74f : 0.66f;
+                for (size_t m = 0; m < R_cands.size(); ++m) {
+                    const double ang = So3GeodesicAngleDeg(R_cands[m], R_true);
+                    out[m] = static_cast<float>(0.10 + (peak - 0.10f) * std::exp(-(ang * ang) / (2.0 * 6.0 * 6.0)));
+                }
+            }
+            return out;
+        };
+        const auto s_t2_unwrap = ProcessJoinedShotBundle(
+            make_bundle("sw3:t2_unwrap", slow_pulses), rig, d0_s, d1_s, {}, slow_p1_seed_only_p0, {}, nullptr, unwrap_cbs);
+        CHECK(s_t2_unwrap.validity.spin && s_t2_unwrap.spin_source == "TIER2_JOINT_OMEGA_UNWRAPPED" &&
+              s_t2_unwrap.back_spin_rpm.has_value() && std::abs(*s_t2_unwrap.back_spin_rpm - 8500) <= 60,
+              "SW-3: Tier-2 MUST unwrap 8,500 RPM across distinct aliased intervals (4.5 & 6.5 ms), got source=" +
+                  s_t2_unwrap.spin_source);
+
+        // Unlike 8500 or 12000 pure backspin, this tilted axis is not in the baseline grid.
+        // Its only seed is the Z-rejected, wrapped principal angle of CAM1's first pair.
+        const Vec3d tilted = {900.0 * rpm_to_rad, -8300.0 * rpm_to_rad, -500.0 * rpm_to_rad};
+        auto wrapped_seed = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                const Vec3d&, const Vec3d&) {
+            SpinPredictionOutput sp{};
+            if (role == CameraRole::kCam1 && idx_of_s(role, a) == 0u) {
+                const auto R = r_mid_for(role, wpts_s[0], wpts_s[1], tilted, 0.0045);
+                CHECK(!IsSpinZAngleInRange(SpinMatrixToEulerDeg(R)[2], {}),
+                      "Wrapped seed must exercise the Z fallback");
+                sp.extra_peaks.push_back({R, 0.72f, false});
+            }
+            return sp;
+        };
+        V2SpinExtraCallbacks tilted_cbs{};
+        tilted_cbs.spin_batch_score_fn = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D& b,
+                                             const Vec3d&, const Vec3d&, const std::vector<Mat3d>& candidates) {
+            const size_t i = idx_of_s(role, a), j = idx_of_s(role, b);
+            const double dt = (slow_pulses[j].NominalMidpointUs() - slow_pulses[i].NominalMidpointUs()) * 1e-6;
+            const auto expected = r_mid_for(role, wpts_s[i], wpts_s[j], tilted, dt);
+            std::vector<float> scores(candidates.size(), 0.10f);
+            for (size_t m = 0; m < candidates.size(); ++m) {
+                if (So3GeodesicAngleDeg(candidates[m], expected) < 0.5) scores[m] = 0.72f;
+            }
+            return scores;
+        };
+        const auto tilted_lock = ProcessJoinedShotBundle(
+            make_bundle("sw3:tilted", slow_pulses), rig, d0_s, d1_s, {}, wrapped_seed, {}, nullptr, tilted_cbs);
+        CHECK(tilted_lock.validity.spin && tilted_lock.spin_source == "TIER2_JOINT_OMEGA_UNWRAPPED" &&
+              tilted_lock.back_spin_rpm == 8300 && tilted_lock.rifle_spin_rpm == 900 && tilted_lock.side_spin_rpm == 500,
+              "Tier 2 must recover the off-grid world vector via a nonzero 2*pi*k branch");
+
+        // 4c. Single aliased interval (dt = 4.0 ms only) MUST fail closed even when BOTH CAM0 and CAM1 correlate!
+        const std::vector<ScheduledPulse> one_alias_pulses = {{0, 0.0, 20.0, true}, {1, 4000.0, 20.0, true}};
+        std::vector<Vec3d> wpts_1a(2);
+        std::vector<BallDetection2D> d0_1a(2), d1_1a(2);
+        for (size_t k = 0; k < 2u; ++k) {
+            const double t = one_alias_pulses[k].NominalMidpointUs() * 1e-6;
+            wpts_1a[k] = {p0_s[0] + v_s[0] * t, p0_s[1] + v_s[1] * t, p0_s[2] + v_s[2] * t - 0.5 * 9.80665 * t * t};
+            auto pr = proj_pair(wpts_1a[k]);
+            d0_1a[k] = pr.first;
+            d1_1a[k] = pr.second;
+        }
+        const Vec3d om_2000 = {0.0, -2000.0 * rpm_to_rad, 0.0};
+        V2SpinExtraCallbacks single_alias_cbs{};
+        single_alias_cbs.spin_batch_score_fn = [&](CameraRole role, const BallDetection2D&, const BallDetection2D&,
+                                                   const Vec3d&, const Vec3d&,
+                                                   const std::vector<Mat3d>& R_cands) -> std::vector<float> {
+            const Mat3d R_true = r_mid_for(role, wpts_1a[0], wpts_1a[1], om_2000, 0.004);
+            std::vector<float> out(R_cands.size(), 0.0f);
+            for (size_t m = 0; m < R_cands.size(); ++m) {
+                const double ang = So3GeodesicAngleDeg(R_cands[m], R_true);
+                out[m] = static_cast<float>(0.10 + 0.72 * std::exp(-(ang * ang) / (2.0 * 6.0 * 6.0)));
+            }
+            return out;
+        };
+        const auto s_1a = ProcessJoinedShotBundle(
+            make_bundle("sw3:single_alias", one_alias_pulses), rig, d0_1a, d1_1a, {}, nullptr, {}, nullptr, single_alias_cbs);
+        CHECK(!s_1a.validity.spin, "SW-3: Single aliased dt (4.0 ms) MUST refuse even if both cameras correlate");
+
+        // 4d. Tier-2 stereo corroboration on non-aliased alt_56 shot (when Pass-1 missed single-pair gate)
+        const Vec3d om_3200 = {0.0, -3200.0 * rpm_to_rad, 0.0};
+        SameCameraSpinPredictFn weak_p1 = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                              const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            const size_t p = idx_of_a(role, a);
+            const double dt = (alt56_pulses[p + 1].NominalMidpointUs() - alt56_pulses[p].NominalMidpointUs()) * 1e-6;
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            sp.match_score = 0.44f;  // Below Pass-1 0.50 gate, seeds Tier 2!
+            sp.R_mid = r_mid_for(role, wpts_a[p], wpts_a[p + 1], om_3200, dt);
+            return sp;
+        };
+        V2SpinExtraCallbacks stereo_t2_cbs{};
+        stereo_t2_cbs.spin_batch_score_fn = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D& b,
+                                                const Vec3d&, const Vec3d&,
+                                                const std::vector<Mat3d>& R_cands) -> std::vector<float> {
+            const size_t i = idx_of_a(role, a);
+            const size_t j = idx_of_a(role, b);
+            const double dt = (alt56_pulses[j].NominalMidpointUs() - alt56_pulses[i].NominalMidpointUs()) * 1e-6;
+            const Mat3d R_true = r_mid_for(role, wpts_a[i], wpts_a[j], om_3200, dt);
+            std::vector<float> out(R_cands.size(), 0.15f);
+            if ((i == 0u && j == 1u) || (i == 0u && j == 2u)) {
+                const float pk = (role == CameraRole::kCam0) ? 0.62f : 0.57f;
+                for (size_t m = 0; m < R_cands.size(); ++m) {
+                    const double ang = So3GeodesicAngleDeg(R_cands[m], R_true);
+                    out[m] = static_cast<float>(0.15 + (pk - 0.15f) * std::exp(-(ang * ang) / (2.0 * 6.0 * 6.0)));
+                }
+            }
+            return out;
+        };
+        const auto s_t2_st = ProcessJoinedShotBundle(
+            make_bundle("sw3:t2_stereo", alt56_pulses), rig, d0_a, d1_a, {}, weak_p1, {}, nullptr, stereo_t2_cbs);
+        CHECK(s_t2_st.validity.spin && s_t2_st.spin_source == "TIER2_JOINT_OMEGA_STEREO" &&
+              s_t2_st.back_spin_rpm.has_value() && std::abs(*s_t2_st.back_spin_rpm - 3200) <= 40,
+              "SW-3: Tier-2 must corroborate stereo views across pairs to ~3200 RPM, got source=" + s_t2_st.spin_source);
+
+        // 4e. 0.45 floor protection (B3 q32 / B4 q4): noisy blank-ball pairs scoring 0.42 (< 0.45) at 500 RPM
+        //     must contribute 0.0 to E2 and NEVER outvote a clean Tier-3 logo solo lock at 2798 RPM!
+        const Vec3d om_500 = {0.0, -500.0 * rpm_to_rad, 0.0};
+        const Vec3d om_2798 = {0.0, -2798.0 * rpm_to_rad, 0.0};
+        SameCameraSpinPredictFn logo_solo_p1 = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                   const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            const size_t p = idx_of_a(role, a);
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            if (p == 0u && role == CameraRole::kCam0) {
+                const double dt = (alt56_pulses[1].NominalMidpointUs() - alt56_pulses[0].NominalMidpointUs()) * 1e-6;
+                sp.match_score = 0.58f;
+                sp.peak_margin = 0.16f;
+                sp.R_mid = r_mid_for(role, wpts_a[0], wpts_a[1], om_2798, dt);
+            } else {
+                sp.match_score = 0.42f;
+                const double dt = (alt56_pulses[p + 1].NominalMidpointUs() - alt56_pulses[p].NominalMidpointUs()) * 1e-6;
+                sp.R_mid = r_mid_for(role, wpts_a[p], wpts_a[p + 1], om_500, dt);
+            }
+            return sp;
+        };
+        V2SpinExtraCallbacks floor45_cbs{};
+        floor45_cbs.spin_batch_score_fn = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D& b,
+                                              const Vec3d&, const Vec3d&,
+                                              const std::vector<Mat3d>& R_cands) -> std::vector<float> {
+            const size_t i = idx_of_a(role, a);
+            const size_t j = idx_of_a(role, b);
+            const double dt = (alt56_pulses[j].NominalMidpointUs() - alt56_pulses[i].NominalMidpointUs()) * 1e-6;
+            std::vector<float> out(R_cands.size(), 0.20f);
+            if (role == CameraRole::kCam0 && i == 0u && j == 1u) {
+                const Mat3d R_logo = r_mid_for(role, wpts_a[0], wpts_a[1], om_2798, dt);
+                for (size_t m = 0; m < R_cands.size(); ++m) {
+                    const double ang = So3GeodesicAngleDeg(R_cands[m], R_logo);
+                    out[m] = static_cast<float>(0.20 + 0.38 * std::exp(-(ang * ang) / (2.0 * 6.0 * 6.0)));
+                }
+            } else {
+                // Blank-ball pairs all peak at 0.42 (< 0.45 floor!) around false 500 RPM
+                const Mat3d R_blank = r_mid_for(role, wpts_a[i], wpts_a[j], om_500, dt);
+                for (size_t m = 0; m < R_cands.size(); ++m) {
+                    const double ang = So3GeodesicAngleDeg(R_cands[m], R_blank);
+                    out[m] = static_cast<float>(0.20 + 0.22 * std::exp(-(ang * ang) / (2.0 * 8.0 * 8.0)));
+                }
+            }
+            return out;
+        };
+        const auto s_floor = ProcessJoinedShotBundle(
+            make_bundle("sw3:floor45", alt56_pulses), rig, d0_a, d1_a, {}, logo_solo_p1, {}, nullptr, floor45_cbs);
+        CHECK(s_floor.validity.spin && s_floor.spin_source == "PASS1_SINGLE_VIEW" &&
+              s_floor.back_spin_rpm.has_value() && std::abs(*s_floor.back_spin_rpm - 2798) <= 15,
+              "SW-3 (B3 q32/B4 q4): 0.42 blank-ball pairs (<0.45 floor) must NEVER outvote a clean 2798 RPM logo solo lock");
+    }
+
+    // Sample known, narrow peaks in the identity midpoint frame, independently of seed order.
+    {
+        JointOmegaConfig cfg{};
+        cfg.forward_airborne_shot = true;
+        std::vector<JointOmegaObservation> obs(2);
+        obs[1].role = CameraRole::kCam1;
+        obs[0].dt_sec = obs[1].dt_sec = 0.002;
+        auto solve = [&](double first_rpm, double other_rpm, float cam1_first, float cam1_other) {
+            return SolveJointWorldOmegaSpin(obs, {}, {1.0, 0.0, 0.0}, {}, cfg,
+                [&](size_t p, const std::vector<Mat3d>& rotations) {
+                    std::vector<float> scores;
+                    for (const auto& R : rotations) {
+                        const double rpm = -RodriguesLog(R)[1] / (rpm_to_rad * obs[p].dt_sec);
+                        if (std::abs(rpm - first_rpm) < 0.01) scores.push_back(p ? cam1_first : 0.80f);
+                        else if (std::abs(rpm - other_rpm) < 0.01) scores.push_back(p ? cam1_other : 0.01f);
+                        else scores.push_back(0.01f);
+                    }
+                    return scores;
+                });
+        };
+        const auto disputed = solve(-2000.0, 3000.0, 0.49f, 0.55f);
+        CHECK(!disputed.valid && !disputed.stereo_corroborated,
+              "CAM1 peaking 5000 RPM away must not authorize negative backspin via a 0.49 shoulder");
+        const auto agreed = solve(-2000.0, 3000.0, 0.70f, 0.55f);
+        CHECK(agreed.valid && agreed.stereo_corroborated && agreed.estimate.back_spin_rpm < 0.0,
+              "Genuinely stereo-agreed negative backspin must remain valid");
+        const auto close = solve(3000.0, 3500.0, 0.46f, 0.78f);
+        CHECK(!close.valid && close.rejection_reason == "TIER2_WEAK_PEAK_MARGIN",
+              "A competitor exactly 500 RPM away must count against the E2 margin");
+        CHECK_NEAR(close.best_e2, 0.35 * 0.35 + 0.01 * 0.01, 1e-6, "Incorrect squared excess at 0.45");
+        CHECK_NEAR(close.second_best_e2, 0.33 * 0.33, 1e-6, "Incorrect 500-RPM competitor score");
+        obs[1].role = CameraRole::kCam0;
+        obs[0].dt_sec = 5000.0 * 1e-6;
+        obs[1].dt_sec = 5600.0 * 1e-6;
+        const auto exact_ratio = solve(3000.0, 1000.0, 0.75f, 0.01f);
+        CHECK(exact_ratio.valid && exact_ratio.multi_interval_corroborated,
+              "Exactly 5600 / 5000 us must satisfy the inclusive 1.12 ratio");
+        obs[1].dt_sec = 5599.5e-6;
+        CHECK(!solve(3000.0, 1000.0, 0.75f, 0.01f).valid, "Below 1.12 must not unwrap");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -5574,7 +7233,13 @@ int main() {
         std::cout << "[PASS] TestPhase2R3BlockersRegression\n";
         TestFirmwareV174BoardClientAndArchiveRoundTrip();
         std::cout << "[PASS] TestFirmwareV174BoardClientAndArchiveRoundTrip\n";
-        std::cout << "ALL 29 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 REPLAY SUITES PASSED.\n";
+        TestBlurGateC4ShortestDtOrderAndTwoBallAngles();
+        std::cout << "[PASS] TestBlurGateC4ShortestDtOrderAndTwoBallAngles\n";
+        TestFirmwareV175RefusedJoinDiagnosticsAndWatchWindow();
+        std::cout << "[PASS] TestFirmwareV175RefusedJoinDiagnosticsAndWatchWindow\n";
+        TestSpinSolverSw1Sw2Sw3();
+        std::cout << "[PASS] TestSpinSolverSw1Sw2Sw3\n";
+        std::cout << "ALL 32 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

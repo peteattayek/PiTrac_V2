@@ -363,3 +363,113 @@ test('0-deg yaw alignment guide projects calibrated parallax points and draws on
     assert.equal(ops.length, 1);
     assert.equal(ops[0][0], 'clearRect');
 });
+
+test('configureTriggerMode sends alt_56/t1_a_20us defaults, custom path/gaps/preset selections, and rejects out-of-range path', async () => {
+    const elements = {
+        'v4-trig-opt-path-mm': {value: '38.0'},
+        'v4-trig-opt-gaps': {value: 'alt_56'},
+        'v4-trig-mic-preset': {value: 't1_a_20us'},
+    };
+    const ctx = vm.createContext({
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        document: {addEventListener() {}, getElementById: id => elements[id] ||= {}},
+    });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../static/js/board_v4.js'), 'utf8'), ctx);
+    const calls = [];
+    ctx.refreshBoardStatus = async () => {};
+    ctx.fetchJson = async (url, opts) => {
+        const body = JSON.parse(opts.body);
+        calls.push([url, body]);
+        return {data: {ok: true, data: {output: 'shot cfg : ok', preset: body.preset, beam_off: true}}};
+    };
+
+    // Defaults: alt_56 + 38.00 mm for 2a, default gaps for 2a-LUT, t1_a_20us for 2b
+    await ctx.configureTriggerMode('optical');
+    assert.match(elements['v4-diag-output'].textContent, /5×20 µs requested.*alt_56.*38\.00 mm.*scheduled pulses/);
+    await ctx.configureTriggerMode('optical_lut');
+    await ctx.configureTriggerMode('mic_only');
+    assert.match(elements['v4-diag-output'].textContent, /t1_a_20us/);
+
+    // Custom selections: alt_53 + 40.5 mm for 2a, t1_a for 2b
+    elements['v4-trig-opt-path-mm'].value = '40.5';
+    elements['v4-trig-opt-gaps'].value = 'alt_53';
+    elements['v4-trig-mic-preset'].value = 't1_a';
+    await ctx.configureTriggerMode('optical');
+    await ctx.configureTriggerMode('mic_only');
+
+    // Out-of-range optical path (< 20.0 or > 60.0) must be rejected without posting
+    elements['v4-trig-opt-path-mm'].value = '19.5';
+    await ctx.configureTriggerMode('optical');
+    assert.match(elements['v4-diag-output'].textContent, /between 20\.0 and 60\.0/);
+    elements['v4-trig-opt-path-mm'].value = '60.5';
+    await ctx.configureTriggerMode('optical_lut');
+    assert.match(elements['v4-diag-output'].textContent, /between 20\.0 and 60\.0/);
+    for (const value of ['', '38.25']) {
+        elements['v4-trig-opt-path-mm'].value = value;
+        await ctx.configureTriggerMode('optical');
+        assert.match(elements['v4-diag-output'].textContent, /ERROR/);
+    }
+
+    assert.equal(calls.length, 5);
+    assert.deepEqual(calls[0], [
+        '/api/v2/board/configure-optical-pilot',
+        {
+            confirm_optical_pilot: true,
+            path_hundredths_mm: 3800,
+            pattern_mode: 'short',
+            short_width_us: 20,
+            short_count: 5,
+            gaps_preset: 'alt_56',
+        },
+    ]);
+    assert.deepEqual(calls[1], [
+        '/api/v2/board/configure-optical-pilot',
+        {
+            confirm_optical_pilot: true,
+            path_hundredths_mm: 3800,
+            pattern_mode: 'lut',
+            gaps_preset: 'default',
+        },
+    ]);
+    assert.deepEqual(calls[2], [
+        '/api/v2/board/configure-mic-only',
+        {confirm_mic_only: true, preset: 't1_a_20us'},
+    ]);
+    assert.deepEqual(calls[3], [
+        '/api/v2/board/configure-optical-pilot',
+        {
+            confirm_optical_pilot: true,
+            path_hundredths_mm: 4050,
+            pattern_mode: 'short',
+            short_width_us: 20,
+            short_count: 5,
+            gaps_preset: 'alt_53',
+        },
+    ]);
+    assert.deepEqual(calls[4], [
+        '/api/v2/board/configure-mic-only',
+        {confirm_mic_only: true, preset: 't1_a'},
+    ]);
+});
+
+test('common.js renders null speed cleanly as -- while preserving 2-ball VLA/HLA angles', () => {
+    const ctx = vm.createContext({
+        document: {
+            addEventListener() {},
+            getElementById: () => null,
+            documentElement: {setAttribute() {}},
+        },
+        window: {matchMedia: () => ({matches: false, addEventListener() {}})},
+        localStorage: {getItem: () => null, setItem() {}},
+        sessionStorage: {getItem: () => '', setItem() {}, removeItem() {}},
+    });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../static/js/common.js'), 'utf8'), ctx);
+    assert.equal(ctx.formatNumber(null, 1), '--');
+    assert.equal(ctx.formatNumber(undefined, 1), '--');
+    assert.equal(ctx.formatNumber(7.9, 1), '7.9');
+    assert.equal(ctx.formatSided(29.3, 1), '29.3 R');
+    assert.equal(ctx.formatSided(-5.8, 1), '5.8 L');
+    assert.equal(ctx.formatNumber(0.0, 1), '0.0');
+});

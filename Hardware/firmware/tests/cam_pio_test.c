@@ -1689,14 +1689,18 @@ static uint32_t tail_pins_cb(uint64_t cycle, void *ctx) {
     return ((const tail_pin_ctx_t *)ctx)->level;
 }
 
-// V151-F3 + V152-F1: Real assembled strobe_tail.pio (offsets 3..18, 16 insns,
-// zero-gap `mov pins, pins` with IN_BASE=JMP_PIN=GPIO10, OUT_BASE=GPIO25,
-// OUT_COUNT=1, INPUT_SYNC_BYPASS for GPIO10) co-simulated with ZERO CPU ISR:
-//   (a) GPIO10 drops LOW right before cycle 3 -> 0 rising edges, IRQ1==0, IRQ0==0, PC==cut!
+// V151-F3 + V152-F1 + v1.76: Real assembled strobe_tail.pio (offsets 0..18,
+// 19 insns with 3-insn pre_wait:, zero-gap `mov pins, pins` with
+// IN_BASE=JMP_PIN=GPIO10, OUT_BASE=GPIO25, OUT_COUNT=1, INPUT_SYNC_BYPASS):
+//   (a) GPIO10 drops LOW right before cycle 6 (D=0) -> 0 rising edges, IRQ1==0, IRQ0==0, PC==cut!
 //   (b) GPIO10 stays HIGH through pulse 0 (exact 20 us width), drops LOW during
 //       the 580 us gap -> pulse 1 VETOED in hardware (1 rise total, IRQ0==0, PC==cut)!
-//   (c) Nominal exposure (GPIO10 HIGH throughout) -> 2 pulses at exact 20 us widths
-//       and exact 580 us gap (600 us period), IRQ0==1! Also check min width 5 us!
+//   (c) Nominal exposure (GPIO10 HIGH throughout, D=0) -> 2 pulses at exact 20 us
+//       widths and exact 580 us gap (600 us period), first rise at cycle 6*150, IRQ0==1!
+//   (d) Min width 5 us encodes as X = 1 (non-zero!) and produces exact 5 us HIGH!
+//   (e) v1.76 non-zero pre_wait (D = 2500 us): exact rise at (2500 + 6)*150 cycles
+//       with GPIO25 strictly LOW throughout pre_wait; GPIO10 drop mid-pre_wait
+//       produces 0 rises, IRQ1==0, IRQ0==0, PC==cut!
 static void init_tail_sim(pio_sim_t *s, bool irq0[8], unsigned tail_off,
                           pio_sim_pins_fn pfn, void *pctx) {
     pio_sim_init(s, irq0);
@@ -1717,8 +1721,8 @@ static void init_tail_sim(pio_sim_t *s, bool irq0[8], unsigned tail_off,
 static bool v151_f3_strobe_tail_hw_cam_trigger_veto(void) {
     const unsigned tail_len = (unsigned)count_of(strobe_tail_program_instructions);
     const unsigned TAIL_OFFSET = GATE_OFFSET - tail_len;
-    CHECK(TAIL_OFFSET == 3u);
-    CHECK(tail_len == 16u);
+    CHECK(TAIL_OFFSET == 0u);
+    CHECK(tail_len == 19u);
 
     strobe_profile_t prof;
     memset(&prof, 0, sizeof prof);
@@ -1727,21 +1731,25 @@ static bool v151_f3_strobe_tail_hw_cam_trigger_veto(void) {
     prof.width_us[1] = 20u; prof.gap_us[1] = 0u;   prof.t_rise_us[1] = 600u;
 
     uint32_t words[8];
-    const size_t nw = strobe_encode_profile_tail(&prof, words, count_of(words));
+    words[0] = 0u; // pre_wait D = 0 us -> rise at D + 6 = 6 us
+    const size_t nw = strobe_encode_profile_tail(&prof, &words[1], count_of(words) - 1u);
     CHECK(nw == 5u);
+    const size_t total_w = nw + 1u;
 
-    // (a) GPIO10 drops LOW right before cycle 3 (no ISR at all!) -> 0 rises!
+    // (a) GPIO10 drops LOW right before cycle 6 (no ISR at all!) -> 0 rises!
     {
         bool irq0[8] = { false };
         tail_pin_ctx_t pctx = { 1u << PIN_CAM_TRIGGER };
         pio_sim_t s;
         init_tail_sim(&s, irq0, TAIL_OFFSET, tail_pins_cb, &pctx);
-        for (size_t i = 0u; i < 4u; i++) CHECK(pio_sim_tx_push(&s, words[i]));
+        size_t next_w = 0u;
+        while (next_w < total_w && s.tx.count < 4u) CHECK(pio_sim_tx_push(&s, words[next_w++]));
         s.enabled = true;
 
         uint32_t rises = 0u, prev = 0u;
         for (uint64_t cyc = 0u; cyc < 100u * 150u; cyc++) {
-            if (cyc == 3u * 150u - 10u) pctx.level = 0u;
+            while (next_w < total_w && s.tx.count < 4u) CHECK(pio_sim_tx_push(&s, words[next_w++]));
+            if (cyc == 6u * 150u - 10u) pctx.level = 0u;
             pio_sim_step(&s);
             CHECK(!s.error);
             uint32_t cur = (s.out_level >> PIN_STROBE_PULSE) & 1u;
@@ -1759,11 +1767,13 @@ static bool v151_f3_strobe_tail_hw_cam_trigger_veto(void) {
         tail_pin_ctx_t pctx = { 1u << PIN_CAM_TRIGGER };
         pio_sim_t s;
         init_tail_sim(&s, irq0, TAIL_OFFSET, tail_pins_cb, &pctx);
-        for (size_t i = 0u; i < 4u; i++) CHECK(pio_sim_tx_push(&s, words[i]));
+        size_t next_w = 0u;
+        while (next_w < total_w && s.tx.count < 4u) CHECK(pio_sim_tx_push(&s, words[next_w++]));
         s.enabled = true;
 
         uint32_t rises = 0u, prev = 0u, high_us = 0u;
         for (uint64_t cyc = 0u; cyc < 700u * 150u; cyc++) {
+            while (next_w < total_w && s.tx.count < 4u) CHECK(pio_sim_tx_push(&s, words[next_w++]));
             if (cyc == 200u * 150u) pctx.level = 0u; // END arrives mid-gap!
             pio_sim_step(&s);
             CHECK(!s.error);
@@ -1783,14 +1793,14 @@ static bool v151_f3_strobe_tail_hw_cam_trigger_veto(void) {
         tail_pin_ctx_t pctx = { 1u << PIN_CAM_TRIGGER };
         pio_sim_t s;
         init_tail_sim(&s, irq0, TAIL_OFFSET, tail_pins_cb, &pctx);
-        for (size_t i = 0u; i < 4u; i++) CHECK(pio_sim_tx_push(&s, words[i]));
+        size_t next_w = 0u;
+        while (next_w < total_w && s.tx.count < 4u) CHECK(pio_sim_tx_push(&s, words[next_w++]));
         s.enabled = true;
 
         uint64_t rise_t[4] = {0}, fall_t[4] = {0};
         uint32_t rises = 0u, falls = 0u, prev = 0u;
-        bool pushed5 = false;
         for (uint64_t cyc = 0u; cyc < 700u * 150u; cyc++) {
-            if (!pushed5 && s.tx.count < 4u) { CHECK(pio_sim_tx_push(&s, words[4])); pushed5 = true; }
+            while (next_w < total_w && s.tx.count < 4u) CHECK(pio_sim_tx_push(&s, words[next_w++]));
             pio_sim_step(&s);
             CHECK(!s.error);
             uint32_t cur = (s.out_level >> PIN_STROBE_PULSE) & 1u;
@@ -1799,6 +1809,7 @@ static bool v151_f3_strobe_tail_hw_cam_trigger_veto(void) {
             prev = cur;
         }
         CHECK(rises == 2u && falls == 2u);
+        CHECK(rise_t[0] == 6u * 150u);
         CHECK((fall_t[0] - rise_t[0]) == 20u * 150u);
         CHECK((fall_t[1] - rise_t[1]) == 20u * 150u);
         CHECK((rise_t[1] - rise_t[0]) == 600u * 150u);
@@ -1811,14 +1822,15 @@ static bool v151_f3_strobe_tail_hw_cam_trigger_veto(void) {
         memset(&p5, 0, sizeof p5);
         p5.count = 1u; p5.width_us[0] = 5u;
         uint32_t w5[4];
-        CHECK(strobe_encode_profile_tail(&p5, w5, 4u) == 3u);
-        CHECK(w5[0] == 1u && w5[1] == 0u && w5[2] == 0u);
+        w5[0] = 0u;
+        CHECK(strobe_encode_profile_tail(&p5, &w5[1], 3u) == 3u);
+        CHECK(w5[1] == 1u && w5[2] == 0u && w5[3] == 0u);
 
         bool irq0[8] = { false };
         tail_pin_ctx_t pctx = { 1u << PIN_CAM_TRIGGER };
         pio_sim_t s;
         init_tail_sim(&s, irq0, TAIL_OFFSET, tail_pins_cb, &pctx);
-        for (size_t i = 0u; i < 3u; i++) CHECK(pio_sim_tx_push(&s, w5[i]));
+        for (size_t i = 0u; i < 4u; i++) CHECK(pio_sim_tx_push(&s, w5[i]));
         s.enabled = true;
         uint64_t rt = 0u, ft = 0u;
         uint32_t rises = 0u, falls = 0u, prev = 0u;
@@ -1830,7 +1842,68 @@ static bool v151_f3_strobe_tail_hw_cam_trigger_veto(void) {
             if (prev && !cur) { ft = cyc; falls++; }
             prev = cur;
         }
-        CHECK(rises == 1u && falls == 1u && (ft - rt) == 5u * 150u && irq0[0] && irq0[1]);
+        CHECK(rises == 1u && falls == 1u && rt == 6u * 150u &&
+              (ft - rt) == 5u * 150u && irq0[0] && irq0[1]);
+    }
+
+    // (e) v1.76 pre_wait with non-zero D = 2500 us: exact rise at (2500 + 6)*150
+    //     cycles when GPIO10 stays HIGH; 0 rises & PC==cut when GPIO10 drops mid-pre_wait!
+    {
+        uint32_t wd[8];
+        wd[0] = 2500u;
+        CHECK(strobe_encode_profile_tail(&prof, &wd[1], count_of(wd) - 1u) == 5u);
+
+        // Nominal:
+        {
+            bool irq0[8] = { false };
+            tail_pin_ctx_t pctx = { 1u << PIN_CAM_TRIGGER };
+            pio_sim_t s;
+            init_tail_sim(&s, irq0, TAIL_OFFSET, tail_pins_cb, &pctx);
+            size_t next_w = 0u;
+            while (next_w < total_w && s.tx.count < 4u) CHECK(pio_sim_tx_push(&s, wd[next_w++]));
+            s.enabled = true;
+
+            uint64_t rise_t[4] = {0}, fall_t[4] = {0};
+            uint32_t rises = 0u, falls = 0u, prev = 0u;
+            for (uint64_t cyc = 0u; cyc < 3200u * 150u; cyc++) {
+                while (next_w < total_w && s.tx.count < 4u) CHECK(pio_sim_tx_push(&s, wd[next_w++]));
+                pio_sim_step(&s);
+                CHECK(!s.error);
+                uint32_t cur = (s.out_level >> PIN_STROBE_PULSE) & 1u;
+                if (!prev && cur && rises < 4u) rise_t[rises++] = cyc;
+                if (prev && !cur && falls < 4u) fall_t[falls++] = cyc;
+                prev = cur;
+            }
+            CHECK(rises == 2u && falls == 2u);
+            CHECK(rise_t[0] == (2500u + 6u) * 150u);
+            CHECK((fall_t[0] - rise_t[0]) == 20u * 150u);
+            CHECK((rise_t[1] - rise_t[0]) == 600u * 150u);
+            CHECK(irq0[1] && irq0[0]);
+        }
+
+        // GPIO10 drops LOW mid-pre_wait (at 1000 us, ZERO CPU ISR) -> 0 rises, PC==cut!
+        {
+            bool irq0[8] = { false };
+            tail_pin_ctx_t pctx = { 1u << PIN_CAM_TRIGGER };
+            pio_sim_t s;
+            init_tail_sim(&s, irq0, TAIL_OFFSET, tail_pins_cb, &pctx);
+            size_t next_w = 0u;
+            while (next_w < total_w && s.tx.count < 4u) CHECK(pio_sim_tx_push(&s, wd[next_w++]));
+            s.enabled = true;
+
+            uint32_t rises = 0u, prev = 0u;
+            for (uint64_t cyc = 0u; cyc < 2600u * 150u; cyc++) {
+                while (next_w < total_w && s.tx.count < 4u) CHECK(pio_sim_tx_push(&s, wd[next_w++]));
+                if (cyc == 1000u * 150u) pctx.level = 0u;
+                pio_sim_step(&s);
+                CHECK(!s.error);
+                uint32_t cur = (s.out_level >> PIN_STROBE_PULSE) & 1u;
+                if (!prev && cur) rises++;
+                prev = cur;
+            }
+            CHECK(rises == 0u && !irq0[1] && !irq0[0]);
+            CHECK(s.pc == TAIL_OFFSET + strobe_tail_CUT_OFFSET);
+        }
     }
     return true;
 }
@@ -1842,9 +1915,9 @@ static uint32_t tail_fall_pins_cb(uint64_t cycle, void *ctx) {
 }
 
 // V152-F1: Exhaustive cycle-by-cycle sweep of GPIO10 falling at EVERY SINGLE
-// system clock 0..600 (pulse 0 rise at clk 450) AND 90,000..90,600 (pulse 1
-// rise at clk 90,450) with ZERO CPU ISR -> ZERO rising edges strictly after
-// GPIO10 falls at ANY clock!
+// system clock 450..1050 (pulse 0 rise at clk 900 with D=0) AND 90,450..91,050
+// (pulse 1 rise at clk 90,900) with ZERO CPU ISR -> ZERO rising edges strictly
+// after GPIO10 falls at ANY clock!
 static bool v152_f1_strobe_tail_zero_gap_clock_sweep(void) {
     const unsigned tail_len = (unsigned)count_of(strobe_tail_program_instructions);
     const unsigned TAIL_OFFSET = GATE_OFFSET - tail_len;
@@ -1856,19 +1929,23 @@ static bool v152_f1_strobe_tail_zero_gap_clock_sweep(void) {
     prof.width_us[1] = 20u; prof.gap_us[1] = 0u;   prof.t_rise_us[1] = 600u;
 
     uint32_t words[8];
-    CHECK(strobe_encode_profile_tail(&prof, words, count_of(words)) == 5u);
+    words[0] = 0u;
+    CHECK(strobe_encode_profile_tail(&prof, &words[1], count_of(words) - 1u) == 5u);
+    const size_t total_w = 6u;
 
-    // 1. Pulse 0: sweep ALL 601 fall clocks 0..600 inclusive!
-    for (uint64_t fall_cyc = 0u; fall_cyc <= 600u; fall_cyc++) {
+    // 1. Pulse 0: sweep ALL 601 fall clocks 450..1050 inclusive (rise at 900)!
+    for (uint64_t fall_cyc = 450u; fall_cyc <= 1050u; fall_cyc++) {
         bool irq0[8] = { false };
         tail_fall_ctx_t fctx = { fall_cyc };
         pio_sim_t s;
         init_tail_sim(&s, irq0, TAIL_OFFSET, tail_fall_pins_cb, &fctx);
-        for (size_t i = 0u; i < 4u; i++) CHECK(pio_sim_tx_push(&s, words[i]));
+        size_t next_w = 0u;
+        while (next_w < total_w && s.tx.count < 4u) CHECK(pio_sim_tx_push(&s, words[next_w++]));
         s.enabled = true;
 
         uint32_t rises = 0u, rises_after_fall = 0u, prev = 0u;
-        for (uint64_t cyc = 0u; cyc < 15u * 150u; cyc++) {
+        for (uint64_t cyc = 0u; cyc < 18u * 150u; cyc++) {
+            while (next_w < total_w && s.tx.count < 4u) CHECK(pio_sim_tx_push(&s, words[next_w++]));
             pio_sim_step(&s);
             CHECK(!s.error);
             uint32_t cur = (s.out_level >> PIN_STROBE_PULSE) & 1u;
@@ -1879,7 +1956,7 @@ static bool v152_f1_strobe_tail_zero_gap_clock_sweep(void) {
             prev = cur;
         }
         CHECK(rises_after_fall == 0u);
-        if (fall_cyc <= 450u) {
+        if (fall_cyc <= 900u) {
             CHECK(rises == 0u && !irq0[1] && !irq0[0]);
         } else {
             CHECK(rises == 1u && !irq0[0]);
@@ -1888,19 +1965,19 @@ static bool v152_f1_strobe_tail_zero_gap_clock_sweep(void) {
     }
 
     // 2. Pulse 1: exhaustive unit-stride sweep across ALL 601 fall clocks
-    //    90,000..90,600 inclusive in the PIO model (V153-N2)!
-    for (uint64_t fall_cyc = 90000u; fall_cyc <= 90600u; fall_cyc++) {
+    //    90,450..91,050 inclusive in the PIO model (rise at 90,900)!
+    for (uint64_t fall_cyc = 90450u; fall_cyc <= 91050u; fall_cyc++) {
         bool irq0[8] = { false };
         tail_fall_ctx_t fctx = { fall_cyc };
         pio_sim_t s;
         init_tail_sim(&s, irq0, TAIL_OFFSET, tail_fall_pins_cb, &fctx);
-        for (size_t i = 0u; i < 4u; i++) CHECK(pio_sim_tx_push(&s, words[i]));
+        size_t next_w = 0u;
+        while (next_w < total_w && s.tx.count < 4u) CHECK(pio_sim_tx_push(&s, words[next_w++]));
         s.enabled = true;
 
         uint32_t rises = 0u, rises_after_fall = 0u, prev = 0u;
-        bool pushed5 = false;
-        for (uint64_t cyc = 0u; cyc < 620u * 150u; cyc++) {
-            if (!pushed5 && s.tx.count < 4u) { CHECK(pio_sim_tx_push(&s, words[4])); pushed5 = true; }
+        for (uint64_t cyc = 0u; cyc < 625u * 150u; cyc++) {
+            while (next_w < total_w && s.tx.count < 4u) CHECK(pio_sim_tx_push(&s, words[next_w++]));
             pio_sim_step(&s);
             CHECK(!s.error);
             uint32_t cur = (s.out_level >> PIN_STROBE_PULSE) & 1u;
@@ -1911,7 +1988,7 @@ static bool v152_f1_strobe_tail_zero_gap_clock_sweep(void) {
             prev = cur;
         }
         CHECK(rises_after_fall == 0u);
-        if (fall_cyc <= 90450u) {
+        if (fall_cyc <= 90900u) {
             CHECK(rises == 1u && !irq0[0]);
         } else {
             CHECK(rises == 2u && !irq0[0]);

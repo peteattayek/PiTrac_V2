@@ -40,6 +40,7 @@ enum class JoinOutcome {
     kBoardFaultOrSessionReset,
     kRecoveryRequiredBlocked,
     kIdleWaitSliceExpired,
+    kShotRefusedOrAborted,
 };
 
 struct JoinedShotBundle {

@@ -2478,7 +2478,13 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                 if op == "release_lease":
                     return {"ok": True, "data": {"released": True}}
                 if op == "configure_optical_pilot":
-                    return {"ok": True, "data": {"output": "shot cfg : clip=hybrid mic=off path=40.79 mm"}}
+                    return {
+                        "ok": True,
+                        "data": {
+                            "output": "shot cfg : mode=short clip=hybrid mic=off path=38.00 mm",
+                            "received_params": dict(params),
+                        },
+                    }
                 if op == "configure_mic_only":
                     return {
                         "ok": True,
@@ -2544,7 +2550,79 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                         400,
                     )
 
-                    # Happy path: optical pilot, mic_only, and idle diagnostics
+                    # Happy path: optical pilot (default 3800, SHORT wide_halfball, LUT default, t1_opt), mic_only, and idle diagnostics
+                    r_opt_def = client.post(
+                        "/api/v2/board/configure-optical-pilot",
+                        json={"confirm_optical_pilot": True},
+                    )
+                    self.assertEqual(r_opt_def.status_code, 200)
+                    self.assertEqual(
+                        r_opt_def.json()["data"]["received_params"],
+                        {"confirm_optical_pilot": True, "path_hundredths_mm": 3800},
+                    )
+
+                    r_opt_short = client.post(
+                        "/api/v2/board/configure-optical-pilot",
+                        json={
+                            "confirm_optical_pilot": True,
+                            "path_hundredths_mm": 3800,
+                            "gaps_preset": "wide_halfball",
+                            "pattern_mode": "short",
+                            "short_width_us": 20,
+                            "short_count": 5,
+                        },
+                    )
+                    self.assertEqual(r_opt_short.status_code, 200)
+                    self.assertEqual(
+                        r_opt_short.json()["data"]["received_params"],
+                        {
+                            "confirm_optical_pilot": True,
+                            "path_hundredths_mm": 3800,
+                            "gaps_preset": "wide_halfball",
+                            "pattern_mode": "short",
+                            "short_width_us": 20,
+                            "short_count": 5,
+                        },
+                    )
+
+                    r_opt_lut = client.post(
+                        "/api/v2/board/configure-optical-pilot",
+                        json={
+                            "confirm_optical_pilot": True,
+                            "path_hundredths_mm": 3800,
+                            "gaps_preset": "default",
+                            "pattern_mode": "lut",
+                        },
+                    )
+                    self.assertEqual(r_opt_lut.status_code, 200)
+                    self.assertEqual(
+                        r_opt_lut.json()["data"]["received_params"],
+                        {
+                            "confirm_optical_pilot": True,
+                            "path_hundredths_mm": 3800,
+                            "gaps_preset": "default",
+                            "pattern_mode": "lut",
+                        },
+                    )
+
+                    for bad_opt in (
+                        {"confirm_optical_pilot": True, "gaps_preset": "unknown"},
+                        {"confirm_optical_pilot": True, "pattern_mode": "mixed"},
+                        {"confirm_optical_pilot": True, "short_width_us": 20},
+                        {"confirm_optical_pilot": True, "pattern_mode": "lut", "short_count": 5},
+                        {"confirm_optical_pilot": True, "pattern_mode": "short", "short_width_us": 4},
+                        {"confirm_optical_pilot": True, "pattern_mode": "short", "short_width_us": 101},
+                        {"confirm_optical_pilot": True, "pattern_mode": "short", "short_width_us": True},
+                        {"confirm_optical_pilot": True, "pattern_mode": "short", "short_count": 1},
+                        {"confirm_optical_pilot": True, "pattern_mode": "short", "short_count": 11},
+                        {"confirm_optical_pilot": True, "pattern_mode": "short", "short_count": True},
+                    ):
+                        self.assertEqual(
+                            client.post("/api/v2/board/configure-optical-pilot", json=bad_opt).status_code,
+                            400,
+                            bad_opt,
+                        )
+
                     r_opt = client.post(
                         "/api/v2/board/configure-optical-pilot",
                         json={"confirm_optical_pilot": True, "path_hundredths_mm": 4079, "gaps_preset": "t1_opt"},
@@ -2552,12 +2630,41 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                     self.assertEqual(r_opt.status_code, 200)
                     self.assertTrue(r_opt.json()["ok"])
 
+                    for alt_preset in ("alt_56", "alt_53"):
+                        r_alt = client.post(
+                            "/api/v2/board/configure-optical-pilot",
+                            json={
+                                "confirm_optical_pilot": True,
+                                "path_hundredths_mm": 3800,
+                                "gaps_preset": alt_preset,
+                                "pattern_mode": "short",
+                                "short_width_us": 20,
+                                "short_count": 5,
+                            },
+                        )
+                        self.assertEqual(r_alt.status_code, 200, alt_preset)
+                        self.assertEqual(
+                            r_alt.json()["data"]["received_params"]["gaps_preset"],
+                            alt_preset,
+                        )
+
                     r_mic = client.post(
                         "/api/v2/board/configure-mic-only",
                         json={"confirm_mic_only": True, "preset": "t1_a"},
                     )
                     self.assertEqual(r_mic.status_code, 200)
                     self.assertTrue(r_mic.json()["data"]["beam_off"])
+
+                    r_mic20 = client.post(
+                        "/api/v2/board/configure-mic-only",
+                        json={"confirm_mic_only": True, "preset": "t1_a_20us"},
+                    )
+                    self.assertEqual(r_mic20.status_code, 200)
+                    self.assertEqual(r_mic20.json()["data"]["preset"], "t1_a_20us")
+                    self.assertIn(
+                        ("configure_mic_only", {"confirm_mic_only": True, "preset": "t1_a_20us"}),
+                        calls,
+                    )
 
                     for diag_name in ("shot_mic", "shot_pat_custom"):
                         r_d = client.post("/api/v2/board/diagnostic", json={"diagnostic": diag_name})
@@ -2729,6 +2836,125 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                     self.assertEqual(disarm_called[0], before_stop + 1)
                 finally:
                     srv.db.close()
+
+    def test_v4_2ball_null_speed_angle_only_admission(self) -> None:
+        """2-ball stereo angle-only shot (speed=None, VLA+HLA valid, publish_eligible=False)
+        persists cleanly with exact NULL speed & valid angles and triggers 0 simulator swings."""
+        now_ms = int(time.time() * 1000)
+        body = {
+            "event_key": "v4:2ball-shank:q14:1",
+            "shot_id": 14,
+            "result_type": 7,
+            "trigger_kind": "DETECTED",
+            "strobe_mode": "LIVE",
+            "reconstruction_mode": "STEREO",
+            "trajectory_model": "AIRBORNE_BALLISTIC",
+            "publish_eligible": False,
+            "speed_mps": None,
+            "launch_angle": 7.9,
+            "side_angle": 29.3,
+            "back_spin": None,
+            "side_spin": None,
+            "metric_validity": {"speed": False, "vla": True, "hla": True, "spin": False},
+            "session_id": "sess-2ball",
+            "captured_unix_ms": now_ms,
+            "message": "STEREO_2BALL_ANGLES_ONLY (timing ambiguous; speed & spin withheld)",
+            "images": [],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            db = Database(pathlib.Path(td) / "v4_2ball.db")
+            try:
+                sess_repo = SessionRepository(db)
+                shot_repo = ShotRepository(db)
+                ledger_repo = SimDeliveryLedgerRepository(db)
+                sim_repo = SimulatorRepository(db)
+                gspro = FakeSimConnector("gspro")
+                ogs = FakeSimConnector("ogs")
+                sim_mgr = SimManager(sim_repo)
+                sim_mgr._sims = {"gspro": gspro, "ogs": ogs}
+
+                res = asyncio.run(
+                    admit_and_dispatch_hit(
+                        body=body,
+                        result_type_str="Hit",
+                        session_repo=sess_repo,
+                        shot_repo=shot_repo,
+                        ledger_repo=ledger_repo,
+                        sim_manager=sim_mgr,
+                        dispatch_inline=True,
+                        strict_board_v4=True,
+                        active_session_id="sess-2ball",
+                        now_unix_ms=now_ms,
+                    )
+                )
+                self.assertTrue(res["admitted"])
+                self.assertFalse(res["duplicate"])
+                self.assertEqual(res["pending_sim_ids"], [])
+                self.assertEqual(len(gspro.sent_shots), 0)
+                self.assertEqual(len(ogs.sent_shots), 0)
+
+                sd = res["shot_data"]
+                self.assertIsNone(sd.speed)
+                self.assertAlmostEqual(sd.launch_angle, 7.9, places=1)
+                self.assertAlmostEqual(sd.side_angle, 29.3, places=1)
+                self.assertIsNone(sd.back_spin)
+                self.assertIsNone(sd.side_spin)
+                self.assertFalse(sd.publish_eligible)
+                self.assertEqual(
+                    sd.metric_validity,
+                    {"speed": False, "carry": False, "vla": True, "hla": True, "spin": False},
+                )
+
+                # Verify SQLite round-trip preserves speed=None (never 0.0) and exact VLA/HLA
+                persisted = shot_repo.get(sd.shot_id)
+                self.assertIsNotNone(persisted)
+                self.assertIsNone(persisted["speed"])
+                self.assertAlmostEqual(persisted["launch_angle"], 7.9, places=1)
+                self.assertAlmostEqual(persisted["side_angle"], 29.3, places=1)
+                self.assertIsNone(persisted["back_spin"])
+                self.assertIsNone(persisted["side_spin"])
+                self.assertFalse(persisted["publish_eligible"])
+                self.assertFalse(persisted["metric_validity"]["speed"])
+                self.assertTrue(persisted["metric_validity"]["vla"])
+                self.assertTrue(persisted["metric_validity"]["hla"])
+
+                # Verify session shot list also preserves speed=None
+                listed = shot_repo.list_for_session(persisted["session_id"])
+                self.assertEqual(len(listed), 1)
+                self.assertIsNone(listed[0]["speed"])
+                self.assertAlmostEqual(listed[0]["launch_angle"], 7.9, places=1)
+                self.assertAlmostEqual(listed[0]["side_angle"], 29.3, places=1)
+
+                # Connected simulators are recorded as WITHHELD (0 dispatches)
+                ledger = ledger_repo.list_for_event("v4:2ball-shank:q14:1")
+                self.assertEqual(
+                    {r["simulator_id"]: r["state"] for r in ledger},
+                    {"gspro": "WITHHELD", "ogs": "WITHHELD"},
+                )
+                self.assertTrue(all(not eligible for _, eligible, _ in sim_mgr.connected_targets_for_shot(sd)))
+
+                # Defense-in-depth: even if publish_eligible were forged True, null/invalid speed STILL withholds sims!
+                forged = dict(body, event_key="v4:2ball-shank:forged:1", shot_id=15, publish_eligible=True)
+                res_forged = asyncio.run(
+                    admit_and_dispatch_hit(
+                        body=forged,
+                        result_type_str="Hit",
+                        session_repo=sess_repo,
+                        shot_repo=shot_repo,
+                        ledger_repo=ledger_repo,
+                        sim_manager=sim_mgr,
+                        dispatch_inline=True,
+                        strict_board_v4=True,
+                        active_session_id="sess-2ball",
+                        now_unix_ms=now_ms,
+                    )
+                )
+                self.assertTrue(res_forged["admitted"])
+                self.assertEqual(res_forged["pending_sim_ids"], [])
+                self.assertEqual(len(gspro.sent_shots), 0)
+                self.assertEqual(len(ogs.sent_shots), 0)
+            finally:
+                db.close()
 
 
 if __name__ == "__main__":

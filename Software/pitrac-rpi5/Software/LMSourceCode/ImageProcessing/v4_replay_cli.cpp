@@ -20,6 +20,7 @@
 #include "v2_shot_pipeline.hpp"
 #include "v2_spin_estimator.hpp"
 #include "v4_ball_refiner.hpp"
+#include "v4_board_client.hpp"
 #include "v4_dataset_archive.hpp"
 #include "v4l2_mira220_backend.hpp"
 
@@ -137,7 +138,9 @@ std::vector<ScheduledPulse> ParsePulsesArg(const std::string& spec) {
         p.slot_index = slot++;
         p.t_start_us = std::stod(item.substr(0, colon));
         p.width_us = std::stod(item.substr(colon + 1));
-        p.current_verified = (p.t_start_us + p.width_us <= 30000.0);
+        // Standalone --pulses CLI fallback uses FW 1.75+ 28 ms ADC0 watched window
+        // (archived meta.json replay reads per-pulse current_verified & adc_watch_window_us verbatim).
+        p.current_verified = (p.t_start_us + p.width_us <= kAdcWatchWindowV175Us);
         out.push_back(p);
     }
     return out;
@@ -599,6 +602,17 @@ int main(int argc, char** argv) {
             det1 = run_detect_and_refine(*bundle.cam1_frame, cp1, i1, po1, r1);
         }
 
+        auto camera_spin_z_range = [&](CameraRole role) -> SpinZRangeDeg {
+            const Mat3d R_wc = (role == CameraRole::kCam0)
+                ? rig.R_world_from_cam0
+                : MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+            if (!rig.world_registered || !IsValidProperRotationMatrix(R_wc)) {
+                return SpinZRangeDeg{-108.0, 108.0};
+            }
+            return ComputeCameraSpinZRangeDeg(
+                MatMul(R_wc, SpinSurfaceToOpticalBasis()), pcfg.flight_dir_horiz_world);
+        };
+
         SameCameraSpinPredictFn spin_cb = [&](CameraRole role,
                                               const BallDetection2D& d1,
                                               const BallDetection2D& d2,
@@ -621,12 +635,13 @@ int main(int argc, char** argv) {
             if (!PrepareEqualSpinCrops(*opt_f, d1, d2, buf1, buf2, crop1, crop2, rad1, rad2)) {
                 return sp_out;
             }
+            const SpinZRangeDeg z_range = camera_spin_z_range(role);
             cv::Matx33d R_mid = cv::Matx33d::eye();
             const SpinPredictor::Result res = spin_predictor.PredictContinuous(
                 crop1, rad1, crop2, rad2,
                 cv::Vec3d(v1_deg[0], v1_deg[1], v1_deg[2]),
                 cv::Vec3d(v2_deg[0], v2_deg[1], v2_deg[2]),
-                &R_mid);
+                &R_mid, z_range.z_min_deg, z_range.z_max_deg);
             auto ts1 = std::chrono::steady_clock::now();
             spin_acc_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
 
@@ -636,7 +651,84 @@ int main(int argc, char** argv) {
             sp_out.ok = std::isfinite(res.match_score) && !res.z_used_fallback &&
                         IsValidProperRotationMatrix(sp_out.R_mid);
             sp_out.match_score = res.match_score;
+            if (res.z_used_fallback && std::isfinite(res.match_score) && res.match_score > -1.0f &&
+                IsValidProperRotationMatrix(sp_out.R_mid)) {
+                sp_out.extra_peaks.push_back(WidePeakCandidate{sp_out.R_mid, res.match_score, false});
+            }
             return sp_out;
+        };
+
+        V2SpinExtraCallbacks spin_extra_cbs{};
+        spin_extra_cbs.spin_uniqueness_fn = [&](CameraRole role,
+                                                const BallDetection2D& d1,
+                                                const BallDetection2D& d2,
+                                                const Vec3d& v1_deg,
+                                                const Vec3d& v2_deg,
+                                                const Mat3d& cand_R_mid,
+                                                float cand_score) -> SpinUniquenessOutput {
+            SpinUniquenessOutput u_out{};
+            if (!spin_ok) return u_out;
+            const auto& opt_f = (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
+            if (!opt_f.has_value() || !opt_f->valid) return u_out;
+            auto ts0 = std::chrono::steady_clock::now();
+            std::vector<uint8_t> buf1, buf2;
+            cv::Mat crop1, crop2;
+            float rad1 = 0.0f, rad2 = 0.0f;
+            if (!PrepareEqualSpinCrops(*opt_f, d1, d2, buf1, buf2, crop1, crop2, rad1, rad2)) {
+                return u_out;
+            }
+            cv::Matx33d cand_cv = cv::Matx33d::eye();
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    cand_cv(r, c) = cand_R_mid[static_cast<size_t>(r)][static_cast<size_t>(c)];
+            const SpinZRangeDeg z_range = camera_spin_z_range(role);
+            float margin = 0.0f;
+            int n_comp = 0;
+            u_out.ok = spin_predictor.EvaluateContinuousWideUniqueness(
+                crop1, rad1, crop2, rad2,
+                cv::Vec3d(v1_deg[0], v1_deg[1], v1_deg[2]),
+                cv::Vec3d(v2_deg[0], v2_deg[1], v2_deg[2]),
+                cand_cv, cand_score, &margin, &n_comp, z_range.z_min_deg, z_range.z_max_deg);
+            auto ts1 = std::chrono::steady_clock::now();
+            spin_acc_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+            u_out.peak_margin = margin;
+            u_out.distinct_competitors_evaluated = n_comp;
+            return u_out;
+        };
+        spin_extra_cbs.spin_batch_score_fn = [&](CameraRole role,
+                                                 const BallDetection2D& d1,
+                                                 const BallDetection2D& d2,
+                                                 const Vec3d& v1_deg,
+                                                 const Vec3d& v2_deg,
+                                                 const std::vector<Mat3d>& R_mid_cands) -> std::vector<float> {
+            std::vector<float> scores(R_mid_cands.size(), -1.0f);
+            if (!spin_ok || R_mid_cands.empty()) return scores;
+            const auto& opt_f = (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
+            if (!opt_f.has_value() || !opt_f->valid) return scores;
+            auto ts0 = std::chrono::steady_clock::now();
+            std::vector<uint8_t> buf1, buf2;
+            cv::Mat crop1, crop2;
+            float rad1 = 0.0f, rad2 = 0.0f;
+            if (!PrepareEqualSpinCrops(*opt_f, d1, d2, buf1, buf2, crop1, crop2, rad1, rad2)) {
+                return scores;
+            }
+            std::vector<cv::Matx33d> cv_cands;
+            cv_cands.reserve(R_mid_cands.size());
+            for (const auto& rm : R_mid_cands) {
+                cv::Matx33d m = cv::Matx33d::eye();
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        m(r, c) = rm[static_cast<size_t>(r)][static_cast<size_t>(c)];
+                cv_cands.push_back(m);
+            }
+            scores = spin_predictor.ScoreRotationsAtMidpointBatch(
+                crop1, rad1, crop2, rad2,
+                cv::Vec3d(v1_deg[0], v1_deg[1], v1_deg[2]),
+                cv::Vec3d(v2_deg[0], v2_deg[1], v2_deg[2]),
+                cv_cands);
+            auto ts1 = std::chrono::steady_clock::now();
+            spin_acc_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+            return scores;
         };
 
         SameCameraSpinWidePredictFn spin_wide_cb;
@@ -666,13 +758,14 @@ int main(int argc, char** argv) {
                             seed_cv(r, c) = (*seed_R_mid)[static_cast<size_t>(r)][static_cast<size_t>(c)];
                     seed_ptr = &seed_cv;
                 }
+                const SpinZRangeDeg z_range = camera_spin_z_range(role);
                 cv::Matx33d R_mid = cv::Matx33d::eye();
                 float margin = 0.0f;
                 const SpinPredictor::Result res = spin_predictor.PredictContinuousWideFallback(
                     crop1, rad1, crop2, rad2,
                     cv::Vec3d(v1_deg[0], v1_deg[1], v1_deg[2]),
                     cv::Vec3d(v2_deg[0], v2_deg[1], v2_deg[2]),
-                    &R_mid, &margin, seed_ptr);
+                    &R_mid, &margin, seed_ptr, z_range.z_min_deg, z_range.z_max_deg);
                 auto ts1 = std::chrono::steady_clock::now();
                 spin_acc_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
                 for (int r = 0; r < 3; ++r)
@@ -685,12 +778,21 @@ int main(int argc, char** argv) {
                 sp_out.distinct_competitors_evaluated = res.distinct_competitors_evaluated;
                 sp_out.used_extra_seed = res.used_extra_seed;
                 sp_out.winner_from_extra_seed = res.winner_from_extra_seed;
+                sp_out.extra_peaks.reserve(res.extra_peaks_mid.size());
+                for (const auto& pk : res.extra_peaks_mid) {
+                    Mat3d pm{};
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c < 3; ++c)
+                            pm[static_cast<size_t>(r)][static_cast<size_t>(c)] = pk.first(r, c);
+                    sp_out.extra_peaks.push_back(WidePeakCandidate{pm, pk.second, false});
+                }
                 return sp_out;
             };
         }
 
         auto tp0 = std::chrono::steady_clock::now();
-        V2ProcessedShot shot = ProcessJoinedShotBundle(bundle, rig, det0, det1, pcfg, spin_cb, {}, spin_wide_cb);
+        V2ProcessedShot shot = ProcessJoinedShotBundle(
+            bundle, rig, det0, det1, pcfg, spin_cb, {}, spin_wide_cb, spin_extra_cbs);
         auto wall1 = std::chrono::steady_clock::now();
 
         if (iter >= warmup) {
@@ -759,6 +861,9 @@ int main(int argc, char** argv) {
         std::cout << "spin:            UNAVAILABLE (spin_calls=" << last_spin_calls
                   << ", calls_failing_pregate=" << last_spin_pregate_fails
                   << ", source=" << last_shot.spin_source << ")\n";
+    }
+    for (const auto& reason : last_shot.spin_rejection_reasons) {
+        std::cout << "spin_rejection:  " << reason << "\n";
     }
 
     std::cout << "\n--- Warmed Stage Timings (warmup=" << warmup << ", runs=" << runs << ", ms: median [min..max]) ---\n";

@@ -8,7 +8,7 @@
 // Compiled identically into ARM firmware and native MSVC /W4 /WX host tests.
 //
 // SAFETY BOUNDARY (WP5 / D3):
-//   - STROBE_LIVE_WATCH_MAX_US in board.h stays 30000 us (30 ms, 2 us readback).
+//   - STROBE_LIVE_WATCH_MAX_US in board.h stays 28000 us (28 ms, 2 us readback).
 //   - STROBE_LIVE_SPAN_MAX_US in board.h is 150000 us (150 ms) per owner
 //     decision D3: strobe_validate_live_profile() enforces 150 ms total span,
 //     widths 5..100 us, gaps >= 150 us, and 6.0 mC charge across ALL pulses
@@ -65,7 +65,7 @@ strobe_burst_err_t strobe_validate_profile(const strobe_profile_t *p,
                                            uint32_t max_width_us,
                                            uint32_t max_span_us);
 
-// Enforces STROBE_LIVE_SPAN_MAX_US (150 ms under D3; first 30 ms watched).
+// Enforces STROBE_LIVE_SPAN_MAX_US (150 ms under D3; first 28 ms watched).
 strobe_burst_err_t strobe_validate_live_profile(const strobe_profile_t *p,
                                                 uint32_t max_width_us);
 
@@ -116,6 +116,7 @@ size_t strobe_encode_profile(const strobe_profile_t *p,
 #define STROBE_PIO_TAIL_WIDTH_OVERHEAD_US 4u
 #define STROBE_PIO_TAIL_MIN_WIDTH_US      5u
 #define STROBE_PIO_TAIL_GAP_OVERHEAD_US   8u
+#define STROBE_PIO_TAIL_PRE_OVERHEAD_US   6u   // pre_wait (pull+mov+jmp y--[D+1]) + start (pull+mov+jmp) -> rise at D+6 us
 size_t strobe_encode_profile_tail(const strobe_profile_t *p,
                                   uint32_t *words,
                                   size_t capacity);

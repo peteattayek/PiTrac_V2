@@ -297,12 +297,12 @@ RefinedBallCircle RefineBallCircleSubpixel(
     }
 
     // 2. Cast N radial rays and localize steepest outward negative gradient (bright -> dark).
-    // Widen radial search window well past SpinGateConfig::max_blur_px (6.0 px) so wide
-    // motion-blurred limbs (e.g. 11.2 px 10%->90% transitions) are accurately measured
-    // rather than clamped below 6.0 px.
+    // Widen radial search window well past SpinGateConfig::max_blur_px (10.0 px) so wide
+    // motion-blurred limbs (> 10 px 10%->90% transitions) are accurately measured
+    // rather than clamped below 10.0 px.
     const int n_rays = std::max(16, cfg.num_rays);
     const double dr = std::max(0.25, cfg.radial_step_px);
-    const double blur_half_px = std::max(14.0, 0.35 * r0);
+    const double blur_half_px = std::max(18.0, 0.42 * r0);
     const double r_start = std::max(2.0, std::min(cfg.r_min_scale * r0, r0 - blur_half_px - 2.0));
     const double r_end = std::max(cfg.r_max_scale * r0, r0 + blur_half_px + 2.0);
     const int n_steps = static_cast<int>(std::floor((r_end - r_start) / dr)) + 1;
@@ -506,8 +506,8 @@ RefinedBallCircle RefineBallCircleSubpixel(
     // (cx, cy, r). On real garage/mat frames, bright floor or neighbor occlusion often leaves
     // 25-48% of the perimeter transitioning cleanly to dark background: preserving YOLO's
     // center (refined=false) protects stereo epipolar geometry, while still reporting the
-    // measured limb sharpness (sharp 7-10 us balls < 6 px pass spin, smeared 35 us balls
-    // > 6 px reject spin, and flat/missing-crossing frames stay NaN fail-closed).
+    // measured limb sharpness (sharp balls <= SpinGateConfig::max_blur_px (10.0 px) pass
+    // spin, smeared balls > 10.0 px reject spin, and flat/missing-crossing frames stay NaN).
     {
         const double limb_tol = std::max(3.0, 0.08 * r0);
         std::vector<double> limb_blurs;

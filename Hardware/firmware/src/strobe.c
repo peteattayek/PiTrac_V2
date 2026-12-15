@@ -54,7 +54,7 @@ static int             s_dma = -1;
 static uint            s_gate_slice, s_gate_chan;
 static uint16_t        s_gate_level;
 static uint64_t        s_gate_zeroed_us;   // last non-zero -> zero transition; 0 = never
-static uint32_t        s_words[2u * STROBE_BURST_MAX_PULSES + 1u];
+static uint32_t        s_words[2u * STROBE_BURST_MAX_PULSES + 2u]; // +1 for strobe_tail pre_wait word D
 static strobe_result_t s_last;
 
 // Bumped by every strobe_safe_off(). A firing notes it before enabling the
@@ -92,8 +92,8 @@ typedef enum {
     GATED_LIVE_WATCH,      // Phase A playing & ADC0 watching through freeze_rel_us (hw alarm bounded)
     GATED_LIVE_DRAIN,      // F6: non-blocking ADC/DMA stop & drain before copy + IDLE restore
     GATED_LIVE_ANALYSE,    // F6: ADC already back in IDLE; judge Phase A & decide Phase B
-    GATED_LIVE_TAIL_WAIT,  // Phase A judged OK; waiting non-blocking for Phase B start (strict upper bound!)
-    GATED_LIVE_TAIL_RUN,   // Phase B unwatched tail (> 30 ms) playing to IRQ0
+    GATED_LIVE_TAIL_WAIT,  // Phase A judged OK; ready to launch Phase B into strobe_tail pre_wait
+    GATED_LIVE_TAIL_RUN,   // Phase B unwatched tail (> 28 ms) in pre_wait / playing to IRQ0
 } gated_live_phase_t;
 
 static bool                s_live_shot_armed;   // shot.c holds live SHOT_SETTLING or SHOT_ARMED
@@ -120,7 +120,7 @@ static uint64_t            s_gated_deadline;
 static uint64_t            s_gated_t_en;        // s_gated_s_en.t_us
 static uint64_t            s_gated_fire_us;     // authoritative physical FIRE instant
 static uint64_t            s_gated_watch_at_us; // target hardware ADC stop time
-static uint64_t            s_gated_tail_start_us;     // target Phase B PIO launch time
+static uint64_t            s_gated_tail_start_us;     // target first Phase B rising edge
 static uint64_t            s_gated_tail_max_start_us; // F2: strict upper bound on Phase B launch
 static uint64_t            s_live_ring_t0_us;   // ADC_MODE_BURST start for non-blocking RING_WAIT & 32 ms cap
 static uint64_t            s_live_burst_hard_stop_us; // F4: hard <= 31,500 us stop alarm deadline armed at BURST entry
@@ -131,6 +131,7 @@ static adc_ring_snap_t     s_gated_s_post;      // stop-time ADC0 bracketed snap
 static bool                s_gated_post_ok;     // s_gated_s_post valid
 static bool                s_gated_copy_err;    // readback error from non-blocking copy
 static bool                s_tail_supply_needs_confirm; // V158-F3: TAIL_WAIT awaiting post-gap ch1 confirmation
+static uint8_t             s_tail_cut_reason;   // v1.76: 0=none,1=retarget,2=late,3=cam_done,4=supply,5=launch,6=irq_end,7=hw_veto
 static uint32_t            s_gated_copy_flags;  // V153-N1: captured BURST freeze flags before any IDLE restore
 static uint64_t            s_gated_copy_t_stop; // stop timestamp from non-blocking copy
 static uint64_t            s_gated_copy_total;  // total_samples at stop
@@ -172,7 +173,7 @@ static void strobe_phase_b_irq_disarm(void) {
 }
 
 // F6 + F7: Tiny SRAM-resident hardware camera-END interlock for Phase B
-// (unwatched tail > 30 ms). Fires immediately on PIO1 SM0 RX-not-empty
+// (unwatched tail > 28 ms). Fires immediately on PIO1 SM0 RX-not-empty
 // (CAM_WORD_END) even during a multi-millisecond foreground service gap:
 // freezes STROBE_PIO SM0 FIRST, switches GPIO25 to SIO low, disables the PIO1
 // RX-not-empty IRQ source (leaving CAM_WORD_END in RX FIFO for camera_poll()),
@@ -1116,9 +1117,9 @@ bool strobe_gated_arm_profile(const strobe_profile_t *p, uint32_t gate_window_us
 
 // Over: freeze SM0 & GPIO25 SIO low first, disarm Phase B END IRQ, then record.
 static void gated_finish(strobe_run_t outcome) {
-    strobe_phase_b_irq_disarm();
     bool emitted = false;
     s_gated_r.gate = gated_stop_witness_ex(&emitted);
+    strobe_phase_b_irq_disarm();
     if (s_gated_r.live) {
         s_gated_r.live_fired = s_gated_r.live_fired || emitted || s_gated_emitted;
         // W1-6: Never report STROBE_RUN_NO_ADC ("NOT FIRED") once emission was
@@ -1138,6 +1139,22 @@ static void gated_finish(strobe_run_t outcome) {
     // Resolve the provisional stop against the frozen witness BEFORE publishing s_last.
     if (outcome == STROBE_RUN_GATE_HELD &&
         (s_gated_r.gate != STROBE_GATE_CLOSED || s_gated_r.live_fired)) outcome = STROBE_RUN_GATE_CUT;
+    if (outcome == STROBE_RUN_GATE_CUT && s_gated_r.live) {
+        // Cancellation can beat the next poll, including when stop_engines()
+        // already cleared camera RX. Read the frozen witnesses before reset.
+        if (s_gated_phase == GATED_LIVE_TAIL_RUN && s_phase_b_end_cut) {
+            s_tail_cut_reason = STROBE_TAIL_CUT_IRQ_END;
+        } else if (s_gated_phase == GATED_LIVE_TAIL_RUN &&
+                   pio_sm_get_pc(STROBE_PIO, STROBE_SM) == s_tail_offset + strobe_tail_CUT_OFFSET &&
+                   !pio_interrupt_get(STROBE_PIO, STROBE_IRQ)) {
+            s_tail_cut_reason = STROBE_TAIL_CUT_HW_VETO;
+        } else if ((s_gated_phase == GATED_LIVE_TAIL_WAIT || s_gated_phase == GATED_LIVE_TAIL_RUN) &&
+                   s_tail_cut_reason == STROBE_TAIL_CUT_NONE) {
+            s_tail_cut_reason = (s_gated_cam_done || camera_exposure_ended_now())
+                              ? STROBE_TAIL_CUT_CAM_DONE : STROBE_TAIL_CUT_LAUNCH;
+        }
+        s_gated_r.tail_cut_reason = s_tail_cut_reason;
+    }
     s_gated_r.outcome     = outcome;
     s_gated_r.observed_us = (uint32_t)(time_us_64() - s_gated_t0);
     engine_stop_pio_nb();
@@ -1528,39 +1545,93 @@ static void feed_pio_words_nb(PIO pio, uint sm, const uint32_t *words, size_t n)
     }
 }
 
-// Launch Phase B unwatched tail pulses directly on PIO0 SM0 (s_offset, no gate
-// wait) ONLY after Phase A passed STROBE_VERDICT_OK, completed IRQ0, passed
-// continuous supervision, and STILL satisfies strict upper launch bound & real-time
-// hardware camera exposure state (F2 + F4 + F6)!
+// Record post-Phase-A-OK Phase B gate-cut sub-reason and close out live mode.
+static void gated_live_tail_cut(uint8_t reason) {
+    s_tail_cut_reason = reason;
+    gated_finish(STROBE_RUN_GATE_CUT);
+    s_live_firing   = false;
+    s_live_inflight = false;
+    s_gated_live    = false;
+    live_exit(STROBE_LIVE_EXIT_RUN, STROBE_OK);
+}
+
+// IRQs masked, FIFO/DMA configured and END checked. Keep the final time
+// comparison and register writes in SRAM. Reserve one timer tick for rounding,
+// one us for the straight-line enable sequence at 150 MHz and one SM tick
+// for divider phase before the first pull. D+6 runs from that first pull.
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static bool __not_in_flash_func(gated_tail_enable_by)(uint64_t latest_us) {
+    if (time_us_64() + 3u > latest_us) return false;
+    pio_sm_clkdiv_restart(STROBE_PIO, STROBE_SM);
+    s_busy = true;
+    pio_sm_set_enabled(STROBE_PIO, STROBE_SM, true);
+    return true;
+}
+
+// Launch Phase B unwatched tail pulses directly on PIO0 SM0 (s_tail_offset,
+// pre_wait hardware delay) ONLY after Phase A passed STROBE_VERDICT_OK,
+// completed IRQ0, passed continuous supervision, and STILL satisfies strict
+// upper launch bound, healthy supply, & real-time hardware camera exposure
+// state (F2 + F4 + F6 + v1.76)!
 static bool gated_live_launch_phase_b(void) {
     // F2 + F6 + V153-F2: Never launch Phase B if camera ended (cached OR live HW
     // RX FIFO), past max launch deadline, strobe feed DMA is stopping/unsafe, OR
     // supply ADC acquisition is quarantined/not running!
-    if (s_gated_cam_done || camera_exposure_ended_now() ||
-        time_us_64() > s_gated_tail_max_start_us ||
-        !adc_ring_supply_healthy()) return false;
-    if (!engine_dma_nb_poll() || s_dma_unsafe) return false;
-    // V151-F3 + V152-F1: Encode Phase B for zero-gap hardware-interlocked strobe_tail.pio
-    // (4 us width overhead, 8 us gap overhead; `mov pins, pins` copies GPIO10 -> GPIO25).
-    const size_t n = strobe_encode_profile_tail(&s_gated_phase_b, s_words, count_of(s_words));
-    if (n == 0u || s_dma_unsafe) return false;
+    if (s_gated_cam_done || camera_exposure_ended_now()) {
+        s_tail_cut_reason = STROBE_TAIL_CUT_CAM_DONE;
+        return false;
+    }
+    if (time_us_64() > s_gated_tail_max_start_us) {
+        s_tail_cut_reason = STROBE_TAIL_CUT_LATE;
+        return false;
+    }
+    if (!adc_ring_supply_healthy()) {
+        s_tail_cut_reason = STROBE_TAIL_CUT_SUPPLY;
+        return false;
+    }
+    if (!engine_dma_nb_poll() || s_dma_unsafe) {
+        s_tail_cut_reason = STROBE_TAIL_CUT_LAUNCH;
+        return false;
+    }
+    // V151-F3 + V152-F1 + v1.76: Encode Phase B into &s_words[1] for zero-gap
+    // hardware-interlocked strobe_tail.pio (4 us width overhead, 8 us gap
+    // overhead; s_words[0] receives hardware pre_wait delay word D inside cpsid i).
+    const size_t n = strobe_encode_profile_tail(&s_gated_phase_b, &s_words[1],
+                                                count_of(s_words) - 1u);
+    if (n == 0u || s_dma_unsafe) {
+        s_tail_cut_reason = STROBE_TAIL_CUT_LAUNCH;
+        return false;
+    }
 
     PIO pio = STROBE_PIO;
     uint sm = STROBE_SM;
     const uint32_t pin_mask = 1u << PIN_STROBE_PULSE;
 
-    engine_stop_pio_nb();
-    if (s_strobe_dma_stopping || s_dma_unsafe) return false;
+    pio_sm_set_enabled(pio, sm, false);
+    pulse_pin_sio_low();
+    pio_sm_clear_fifos(pio, sm);
+    pio_sm_restart(pio, sm);
+    pio_interrupt_clear(pio, STROBE_IRQ);
+    pio_interrupt_clear(pio, STROBE_IRQ_EMITTED);
+    s_busy = false;
+    if (s_strobe_dma_stopping || s_dma_unsafe) {
+        s_tail_cut_reason = STROBE_TAIL_CUT_LAUNCH;
+        return false;
+    }
     pio_sm_exec(pio, sm, pio_encode_jmp(s_tail_offset));
     pio_sm_set_pins_with_mask(pio, sm, 0u, pin_mask);
     pio_sm_set_pindirs_with_mask(pio, sm, pin_mask, pin_mask);
-
-    // Push ALL Phase B TX words and mux GPIO25 while SM0 is still DISABLED
-    // (output latch 0 -> pad stays low, zero pulses possible), THEN perform
-    // the final hardware END veto inside the IRQ-masked bracket immediately
-    // before the single-instruction pio_sm_set_enabled(STROBE_PIO, sm, true) (F6)!
-    feed_pio_words_nb(pio, sm, s_words, n);
     pio_gpio_init(pio, PIN_STROBE_PULSE);
+
+    // v1.76: Compute pre_wait delay word D, push Phase B TX words (direct + DMA
+    // for n+1 > 8), restart SM0's 1 MHz clock divider, and enable SM0 inside the
+    // IRQ-masked bracket with PIO1_IRQ_0 armed and final hardware END checks
+    // both before and after TX pushes (eliminating the 30 us foreground polling
+    // keyhole against the 35-151 us superloop while preserving F6 zero-gap veto).
+    const uint64_t target_rise_us = s_gated_tail_start_us;
+    const uint64_t max_launch_us = s_gated_tail_max_start_us;
 
     uint32_t irq = save_and_disable_interrupts();
     s_phase_b_end_cut   = false;
@@ -1568,21 +1639,43 @@ static bool gated_live_launch_phase_b(void) {
     __dmb();
     pio_set_irq0_source_enabled(PIO_BLK_CAMERA, pis_sm0_rx_fifo_not_empty, true);
     irq_set_enabled(PIO1_IRQ_0, true);
-    if (s_gated_cam_done || camera_exposure_ended_now() ||
-        time_us_64() > s_gated_tail_max_start_us ||
-        !adc_ring_supply_healthy()) {
+    uint8_t abort_reason = STROBE_TAIL_CUT_NONE;
+    if (s_gated_cam_done || camera_exposure_ended_now()) {
+        abort_reason = STROBE_TAIL_CUT_CAM_DONE;
+    } else if (time_us_64() > max_launch_us) {
+        abort_reason = STROBE_TAIL_CUT_LATE;
+    } else if (!adc_ring_supply_healthy()) {
+        abort_reason = STROBE_TAIL_CUT_SUPPLY;
+    } else {
+        const uint64_t now_launch = time_us_64();
+        if (now_launch > max_launch_us) {
+            abort_reason = STROBE_TAIL_CUT_LATE;
+        } else {
+            const uint64_t min_rise_us = now_launch + (uint64_t)STROBE_PIO_TAIL_PRE_OVERHEAD_US;
+            s_words[0] = (target_rise_us > min_rise_us)
+                       ? (uint32_t)(target_rise_us - min_rise_us) : 0u;
+            feed_pio_words_nb(pio, sm, s_words, n + 1u);
+            // The delay is already in the FIFO. Charge all time since
+            // now_launch against the rise deadline, even when D is nonzero.
+            if (s_gated_cam_done || camera_exposure_ended_now()) {
+                abort_reason = STROBE_TAIL_CUT_CAM_DONE;
+            } else if (!gated_tail_enable_by(max_launch_us - s_words[0])) {
+                abort_reason = STROBE_TAIL_CUT_LATE;
+            }
+        }
+    }
+    if (abort_reason != STROBE_TAIL_CUT_NONE) {
         s_phase_b_irq_armed = false;
         pio_set_irq0_source_enabled(PIO_BLK_CAMERA, pis_sm0_rx_fifo_not_empty, false);
         irq_set_enabled(PIO1_IRQ_0, false);
         restore_interrupts(irq);
+        s_tail_cut_reason = abort_reason;
         engine_stop_pio_nb();
         return false;
     }
-    s_busy = true;
-    pio_sm_set_enabled(pio, sm, true);
-    restore_interrupts(irq);
-
     s_gated_phase = GATED_LIVE_TAIL_RUN;
+    restore_interrupts(irq);
+    s_gated_r.words += (uint32_t)n + 1u;
     // W1-15: Do NOT stamp unwatched tail slots STROBE_PEAK_MA_UNWATCHED at
     // launch; stamp them ONLY when Phase B verifiably completes STROBE_IRQ so
     // an END-cut / aborted tail never looks identical to a verified-complete tail.
@@ -1796,12 +1889,14 @@ static void gated_live_analyse(void) {
         live_exit(STROBE_LIVE_EXIT_SHAPE, STROBE_OK);
         return;
     }
+    // Phase A's IRQ is not evidence of a completed two-phase burst.
+    s_gated_r.irq_seen = s_gated_watch_plan.full_burst;
     // The below-307 blind staircase applies to watched pulses, not to an
     // unwatched tail. Never release Phase B without load proof from this shot.
     if ((!s_gated_watch_plan.full_burst && !s_shot.load_matched) ||
         strobe_live_open_load_detected(s_gated_r.gate_level, s_shot.load_matched)) {
         // Phase A completed. Only a profile with an unlaunched tail was cut short.
-        s_gated_r.irq_seen = s_gated_watch_plan.full_burst;
+        if (!s_gated_r.irq_seen) s_tail_cut_reason = STROBE_TAIL_CUT_LAUNCH;
         gated_finish(s_gated_r.irq_seen ? STROBE_RUN_OPEN_LOAD : STROBE_RUN_GATE_CUT);
         s_live_firing   = false;
         s_live_inflight = false;
@@ -1825,22 +1920,12 @@ static void gated_live_analyse(void) {
         return;
     }
 
-    // Phase B unwatched tail (> 30 ms up to 150 ms) is now authorized ONLY after
+    // Phase B unwatched tail (> 28 ms up to 150 ms) is now authorized ONLY after
     // affirmative Phase A completion + STROBE_VERDICT_OK + intact retargeting!
     engine_stop_pio_nb();
 
     if (s_gated_retarget_failed) {
-        live_extend_pacing(time_us_64());
-        s_live_firing   = false;
-        s_live_inflight = false;
-        s_gated_live    = false;
-        s_gated         = false;
-        s_gated_done    = true;
-        s_gated_phase   = GATED_LIVE_IDLE;
-        s_gated_r.gate    = STROBE_GATE_OPENED;
-        s_gated_r.outcome = STROBE_RUN_GATE_CUT;
-        s_last            = s_gated_r;
-        live_exit(STROBE_LIVE_EXIT_RUN, STROBE_OK);
+        gated_live_tail_cut(STROBE_TAIL_CUT_RETARGET);
         return;
     }
 
@@ -1864,52 +1949,40 @@ static void gated_live_analyse(void) {
         }
     }
 
-    // F2 + V151-F3 + V152-F1: Strict Phase B launch window (<= STROBE_LIVE_TAIL_MAX_LATE_US = 30 us,
-    // strictly inside CAM_HOLD_MARGIN_US = 50 us; 3 us zero-gap strobe_tail.pio startup lead).
-    s_gated_tail_start_us = s_gated_fire_us +
-        (uint64_t)(s_gated_watch_plan.next_unwatched_rise_us > 3u
-                   ? (s_gated_watch_plan.next_unwatched_rise_us - 3u) : 0u);
-    s_gated_tail_max_start_us = s_gated_tail_start_us + (uint64_t)STROBE_LIVE_TAIL_MAX_LATE_US;
-    if (s_gated_cam_done || time_us_64() > s_gated_tail_max_start_us) {
-        live_extend_pacing(time_us_64());
-        s_live_firing   = false;
-        s_live_inflight = false;
-        s_gated_live    = false;
-        s_gated         = false;
-        s_gated_done    = true;
-        s_gated_phase   = GATED_LIVE_IDLE;
-        s_gated_r.gate    = STROBE_GATE_OPENED;
-        s_gated_r.outcome = STROBE_RUN_GATE_CUT;
-        s_last            = s_gated_r;
-        live_exit(STROBE_LIVE_EXIT_RUN, STROBE_OK);
+    // F2 + V151-F3 + V152-F1 + v1.76: Hardware-timed strobe_tail.pio pre_wait
+    // removes the 30 us foreground polling keyhole while preserving strict
+    // <= STROBE_LIVE_TAIL_MAX_LATE_US (30 us < CAM_HOLD_MARGIN_US = 50 us)
+    // upper lateness bound (6 us pre_wait + start overhead when D == 0).
+    const uint64_t target_rise_us =
+        s_gated_fire_us + (uint64_t)s_gated_watch_plan.next_unwatched_rise_us;
+    s_gated_tail_start_us = target_rise_us;
+    s_gated_tail_max_start_us = target_rise_us +
+        (uint64_t)(STROBE_LIVE_TAIL_MAX_LATE_US - STROBE_PIO_TAIL_PRE_OVERHEAD_US);
+    const uint64_t now_tail = time_us_64();
+    if (s_gated_cam_done || camera_exposure_ended_now()) {
+        gated_live_tail_cut(STROBE_TAIL_CUT_CAM_DONE);
+        return;
+    }
+    if (now_tail > s_gated_tail_max_start_us) {
+        gated_live_tail_cut(STROBE_TAIL_CUT_LATE);
         return;
     }
 
     s_gated_phase = GATED_LIVE_TAIL_WAIT;
-    const uint64_t now_tail = time_us_64();
-    if (now_tail >= s_gated_tail_start_us) {
-        // V159-N1: Use the same parked confirmation rule as strobe_gated_poll()
-        // when entering TAIL_WAIT already inside the launch window: if supply is
-        // only awaiting post-gap confirmation and time remains before
-        // s_gated_tail_max_start_us, keep output parked for the next tick!
-        if (adc_ring_supply_health() == ADC_SUPPLY_NEEDS_CONFIRM &&
-            now_tail < s_gated_tail_max_start_us) {
-            s_tail_supply_needs_confirm = true;
-            return;
-        }
-        if (!gated_live_launch_phase_b()) {
-            live_extend_pacing(time_us_64());
-            s_live_firing   = false;
-            s_live_inflight = false;
-            s_gated_live    = false;
-            s_gated         = false;
-            s_gated_done    = true;
-            s_gated_phase   = GATED_LIVE_IDLE;
-            s_gated_r.gate    = STROBE_GATE_OPENED;
-            s_gated_r.outcome = STROBE_RUN_GATE_CUT;
-            s_last            = s_gated_r;
-            live_exit(STROBE_LIVE_EXIT_RUN, STROBE_OK);
-        }
+    // v1.76: Launch Phase B immediately into strobe_tail.pio pre_wait once
+    // supply is healthy (do NOT wait until now >= target_rise_us!). If supply
+    // awaits post-gap confirmation (V159-N1) or Phase A feed DMA stop is still
+    // draining and room remains before max_start, stay parked in TAIL_WAIT.
+    if (s_strobe_dma_stopping && now_tail < s_gated_tail_max_start_us) {
+        return;
+    }
+    if (adc_ring_supply_health() == ADC_SUPPLY_NEEDS_CONFIRM &&
+        now_tail < s_gated_tail_max_start_us) {
+        s_tail_supply_needs_confirm = true;
+        return;
+    }
+    if (!gated_live_launch_phase_b()) {
+        gated_live_tail_cut(s_tail_cut_reason);
     }
 }
 
@@ -1919,6 +1992,7 @@ bool strobe_gated_arm_profile_live(const strobe_profile_t *p, uint32_t gate_wind
     memset(&r, 0, sizeof(r));
     if (refuse_if_busy(&r)) { if (out) *out = r; return false; }
     s_gated_done = false;
+    s_tail_cut_reason = STROBE_TAIL_CUT_NONE;
     s_live_touch_ms = now_ms();
 
     r.valid         = true;
@@ -1939,8 +2013,8 @@ bool strobe_gated_arm_profile_live(const strobe_profile_t *p, uint32_t gate_wind
         goto fail_restore_adc;
     }
 
-    // F2 + F3: Partition profile into Phase A (all pulses starting < 30 ms) and
-    // optional Phase B (unwatched tail >= 30 ms) BEFORE loading PIO0, verifying
+    // F2 + F3: Partition profile into Phase A (all pulses starting < 28 ms) and
+    // optional Phase B (unwatched tail >= 28 ms) BEFORE loading PIO0, verifying
     // >= STROBE_LIVE_TAIL_MIN_SLACK_US slack before any tail pulse.
     r.expected_us = strobe_profile_duration_us(p);
     if (!strobe_live_watch_plan(p->t_rise_us, p->width_us, p->gap_us,
@@ -2234,12 +2308,7 @@ strobe_gated_t strobe_gated_poll(strobe_result_t *out) {
             // END (`s_phase_b_end_cut`), report STROBE_RUN_GATE_CUT first even
             // if foreground woke up after a long service gap.
             if (s_gated_phase == GATED_LIVE_TAIL_RUN && s_phase_b_end_cut) {
-                strobe_phase_b_irq_disarm();
-                s_live_firing   = false;
-                s_live_inflight = false;
-                s_gated_live    = false;
-                gated_finish(STROBE_RUN_GATE_CUT);
-                live_exit(STROBE_LIVE_EXIT_RUN, STROBE_OK);
+                gated_live_tail_cut(STROBE_TAIL_CUT_IRQ_END);
             } else {
             // F4: Continuous supervision across CAM_WAIT, WATCH, TAIL_WAIT, and TAIL_RUN!
             const strobe_refusal_t ir = inflight_check();
@@ -2355,56 +2424,40 @@ strobe_gated_t strobe_gated_poll(strobe_result_t *out) {
                 gated_live_analyse();
             } else if (s_gated_phase == GATED_LIVE_TAIL_WAIT) {
                 (void)engine_dma_nb_poll();
-                // F2 + F6: Check real-time hardware camera-END and strict upper launch
-                // deadline FIRST, BEFORE testing `now >= s_gated_tail_start_us`!
-                if (s_gated_cam_done || camera_exposure_ended_now() ||
-                    now > s_gated_tail_max_start_us || now > s_gated_deadline || s_dma_unsafe) {
-                    live_extend_pacing(now);
-                    s_live_firing   = false;
-                    s_live_inflight = false;
-                    s_gated_live    = false;
-                    s_gated         = false;
-                    s_gated_done    = true;
-                    s_gated_phase   = GATED_LIVE_IDLE;
-                    s_gated_r.gate    = STROBE_GATE_OPENED;
-                    s_gated_r.outcome = STROBE_RUN_GATE_CUT;
-                    s_last            = s_gated_r;
-                    live_exit(STROBE_LIVE_EXIT_RUN, STROBE_OK);
-                } else if (now >= s_gated_tail_start_us) {
-                    // V158-F3: If supply is only awaiting its post-gap confirming
-                    // ch1 observation (ADC_SUPPLY_NEEDS_CONFIRM) and we still have
-                    // room before s_gated_tail_max_start_us, keep output parked for
-                    // the next service pass (~10 us) to confirm a healthy moving
-                    // writer! A stalled writer never confirms and aborts cleanly.
-                    if (s_tail_supply_needs_confirm && now < s_gated_tail_max_start_us) {
-                        /* stay parked in TAIL_WAIT until next tick confirms or expires */
-                    } else if (!gated_live_launch_phase_b()) {
-                        live_extend_pacing(now);
-                        s_live_firing   = false;
-                        s_live_inflight = false;
-                        s_gated_live    = false;
-                        s_gated         = false;
-                        s_gated_done    = true;
-                        s_gated_phase   = GATED_LIVE_IDLE;
-                        s_gated_r.gate    = STROBE_GATE_OPENED;
-                        s_gated_r.outcome = STROBE_RUN_GATE_CUT;
-                        s_last            = s_gated_r;
-                        live_exit(STROBE_LIVE_EXIT_RUN, STROBE_OK);
-                    }
+                // F2 + F6 + v1.76: Check real-time hardware camera-END and strict
+                // upper launch deadline FIRST, then launch Phase B immediately into
+                // strobe_tail.pio pre_wait as soon as supply is healthy (do NOT
+                // wait until now >= s_gated_tail_start_us!).
+                if (s_gated_cam_done || camera_exposure_ended_now()) {
+                    gated_live_tail_cut(STROBE_TAIL_CUT_CAM_DONE);
+                } else if (now > s_gated_tail_max_start_us || now > s_gated_deadline) {
+                    gated_live_tail_cut(s_tail_supply_needs_confirm
+                                        ? STROBE_TAIL_CUT_SUPPLY : STROBE_TAIL_CUT_LATE);
+                } else if (s_dma_unsafe) {
+                    gated_live_tail_cut(STROBE_TAIL_CUT_LAUNCH);
+                } else if ((s_tail_supply_needs_confirm || s_strobe_dma_stopping) &&
+                           now < s_gated_tail_max_start_us) {
+                    // V158-F3: Keep output parked while awaiting post-gap ch1
+                    // supply confirmation or Phase A feed-DMA drain.
+                } else if (!gated_live_launch_phase_b()) {
+                    gated_live_tail_cut(s_tail_cut_reason);
                 }
             } else if (s_gated_phase == GATED_LIVE_TAIL_RUN) {
+                // Sample END *before* completion. If IRQ0 and then camera END
+                // both land during a preemption, never combine a stale low
+                // IRQ0 with a newer END and report a successfully fired tail
+                // as cut. END with IRQ0 still low freezes the engine here
+                // even if the PIO1 ISR has not run yet.
+                const bool cam_done = s_gated_cam_done || camera_exposure_ended_now();
+                if (cam_done) pio_sm_set_enabled(pio, STROBE_SM, false);
                 const bool hw_tail_cut =
                     (pio_sm_get_pc(pio, STROBE_SM) == (s_tail_offset + (uint)strobe_tail_CUT_OFFSET)) &&
                     !pio_interrupt_get(pio, STROBE_IRQ);
                 if (s_phase_b_end_cut || hw_tail_cut) {
                     // F6 + V151-F3: Hardware GPIO10 `jmp pin` veto or PIO1_IRQ_0 END
                     // interlock cut STROBE_PIO SM0 BEFORE Phase B completed IRQ0!
-                    strobe_phase_b_irq_disarm();
-                    s_live_firing   = false;
-                    s_live_inflight = false;
-                    s_gated_live    = false;
-                    gated_finish(STROBE_RUN_GATE_CUT);
-                    live_exit(STROBE_LIVE_EXIT_RUN, STROBE_OK);
+                    gated_live_tail_cut(s_phase_b_end_cut ? STROBE_TAIL_CUT_IRQ_END
+                                                         : STROBE_TAIL_CUT_HW_VETO);
                 } else if (pio_interrupt_get(pio, STROBE_IRQ)) {
                     // F5 + W1-15: Advance pacing & rolling charge booking to actual
                     // tail completion, and mark unwatched tail slots complete NOW.
@@ -2418,14 +2471,9 @@ strobe_gated_t strobe_gated_poll(strobe_result_t *out) {
                     gated_finish(STROBE_RUN_OK);
                     // V153-F2: Restore full 4,096-sample/ch s_ring[] IDLE ring after Phase B!
                     adc_engine_ensure_idle_nb();
-                } else if (s_gated_cam_done || camera_exposure_ended_now()) {
+                } else if (cam_done) {
                     // F6: Software backstop if END observed before IRQ0.
-                    strobe_phase_b_irq_disarm();
-                    s_live_firing   = false;
-                    s_live_inflight = false;
-                    s_gated_live    = false;
-                    gated_finish(STROBE_RUN_GATE_CUT);
-                    live_exit(STROBE_LIVE_EXIT_RUN, STROBE_OK);
+                    gated_live_tail_cut(STROBE_TAIL_CUT_CAM_DONE);
                 } else if (now > s_gated_deadline) {
                     strobe_phase_b_irq_disarm();
                     s_live_firing   = false;
@@ -2513,6 +2561,7 @@ strobe_refusal_t strobe_live_arm(void) {
     s_live_since_ms = s_live_touch_ms = now_ms();
     s_live_proven   = 0;                 // the staircase starts again from zero
     s_live_cap      = 0;                 // and no cap until a cal solves
+    s_tail_cut_reason = STROBE_TAIL_CUT_NONE;
     memset(&s_shot, 0, sizeof(s_shot));
     s_wave_gen++;
     s_wave_n        = 0;
@@ -2557,6 +2606,8 @@ void strobe_live_service(void) {
 uint32_t strobe_live_exit_count(void) { return s_live_exits; }
 
 const strobe_live_shot_t *strobe_live_last(void) { return &s_shot; }
+
+uint8_t strobe_tail_cut_reason(void) { return s_tail_cut_reason; }
 
 size_t strobe_live_wave(const uint16_t **samples) {
     if (samples) *samples = s_wave;

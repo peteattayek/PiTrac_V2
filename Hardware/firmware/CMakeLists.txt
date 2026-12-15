@@ -521,11 +521,34 @@ target_link_libraries(pitrac
 #     T1-A 13-pulse 10 us CUSTOM fixture last rise 34,860 us, and observables
 #     warmup_ms/trigger_latency_us/analysis_us/recovery_ms), plus pi/pitrac_link.py
 #     0x07..0x0A codecs and 'custom' in SHOT_MIC_PATS (closing 1.73 N1).
+# 1.75: FW-1 lowers STROBE_LIVE_WATCH_MAX_US 30000 -> 28000 us (28 ms) while
+#   preserving every live safety ceiling (31.5 ms BURST_HARD_STOP, 32 ms BURST_MAX,
+#   150 ms SPAN_MAX, 2 ms TAIL_MIN_SLACK, 1 ms cam_margin, 6 mC, 10.8 A / 13.0 A),
+#   eliminating the two-phase / near-boundary live watch-window budget pinch.
+#   FW-2 adds KNOWN_CLEAN slow-putt (window_clip_putt -> UPSTREAM_PUTTER) and
+#   non-clipped slow-chip (cmp_transit_us >= 5000 us -> configured SHORT @ 10.0 m/s
+#   with truthful fallback provenance) routing in STROBE_PAT_SHORT while preserving
+#   Review 06 saturation, strict CUSTOM, and LUT invariants unchanged.
+# 1.76: Fixes real-silicon Phase B launch (STROBE_RUN_GATE_CUT / EXIT_RUN) on
+#   Board 5's 35-151 us superloop: adds 3-instruction hardware-timed pre_wait:
+#   to strobe_tail.pio (offsets 0..18, 32/32 PIO0 slots, CUT_OFFSET=18) with
+#   pio_sm_clkdiv_restart() + immediate Phase B launch once supply is healthy;
+#   raises STROBE_LIVE_TAIL_MIN_SLACK_US 2000 -> 6000 us (stricter safety margin
+#   covering ~3.46 ms ELF WCET + supply confirm); adds uint8_t s_tail_cut_reason
+#   (0=none..7=hw_veto) printed as tail_cut=%u on strobe shot CLI report lines.
+# 1.77: FW-1 reserves ADC_CAPTURE_TRIG_HEADROOM = 1024 ring slots for CLI
+#   `capture trig` (ADC_CAPTURE_TRIG_MAX_SAMPLES = 15360) and tightens the
+#   post-stop 0x8000 conversion-error scan in adc_capture_triggered() to the
+#   captured [trig - pre, trig + post) window while keeping W1-15 wrap proof
+#   and 16384-sample plain `capture` unchanged. FW-2 adds independent post-warmup
+#   microphone max_dev diagnostic (detect_mic_tracker_t / shot_mic_diag_t,
+#   reset on every arm attempt including SHOT_SETTLING entry, retained across
+#   shot completion and disarm, printed as max_dev=%u on `shot mic`).
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 74)
+set(PITRAC_FW_VERSION_MINOR 77)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # Try before you buy (fw_update.h): the boot ROM runs this image only on a

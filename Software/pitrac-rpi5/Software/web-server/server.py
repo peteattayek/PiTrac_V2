@@ -955,23 +955,56 @@ class PiTracServer:
                     status_code=400,
                     content={"ok": False, "error": "CONFIRMATION_REQUIRED", "message": "confirm_optical_pilot=true required"},
                 )
-            path_hmm = body.get("path_hundredths_mm", 4079)
+            path_hmm = body.get("path_hundredths_mm", 3800)
             if type(path_hmm) is not int or not (1 <= path_hmm <= 100000):
                 return JSONResponse(
                     status_code=400,
                     content={"ok": False, "error": "INVALID_PARAMS", "message": "path_hundredths_mm must be int 1..100000"},
                 )
             gaps_preset = body.get("gaps_preset")
-            if gaps_preset is not None and (not isinstance(gaps_preset, str) or gaps_preset not in ("default", "t1_opt")):
+            if gaps_preset is not None and (
+                not isinstance(gaps_preset, str)
+                or gaps_preset not in ("default", "t1_opt", "wide_halfball", "alt_56", "alt_53")
+            ):
                 return JSONResponse(
                     status_code=400,
-                    content={"ok": False, "error": "INVALID_PARAMS", "message": "gaps_preset must be 'default' or 't1_opt'"},
+                    content={
+                        "ok": False,
+                        "error": "INVALID_PARAMS",
+                        "message": "gaps_preset must be 'default', 't1_opt', 'wide_halfball', 'alt_56', or 'alt_53'",
+                    },
+                )
+            pattern_mode = body.get("pattern_mode")
+            if pattern_mode is not None and (not isinstance(pattern_mode, str) or pattern_mode not in ("lut", "short")):
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "INVALID_PARAMS", "message": "pattern_mode must be 'lut' or 'short'"},
+                )
+            short_width_us = body.get("short_width_us")
+            short_count = body.get("short_count")
+            if pattern_mode != "short" and (short_width_us is not None or short_count is not None):
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "INVALID_PARAMS", "message": "short_width_us and short_count require pattern_mode='short'"},
+                )
+            if short_width_us is not None and (type(short_width_us) is not int or not (5 <= short_width_us <= 100)):
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "INVALID_PARAMS", "message": "short_width_us must be int 5..100"},
+                )
+            if short_count is not None and (type(short_count) is not int or not (2 <= short_count <= 10)):
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "INVALID_PARAMS", "message": "short_count must be int 2..10"},
                 )
             res = await asyncio.to_thread(
                 self.v2_board_manager.configure_optical_pilot,
                 path_hundredths_mm=path_hmm,
                 confirm_optical_pilot=True,
                 gaps_preset=gaps_preset,
+                pattern_mode=pattern_mode,
+                short_width_us=short_width_us,
+                short_count=short_count,
             )
             if res.get("error") == "BOARD_UNAVAILABLE":
                 return JSONResponse(status_code=503, content=res)
@@ -998,7 +1031,7 @@ class PiTracServer:
                     content={"ok": False, "error": "CONFIRMATION_REQUIRED", "message": "confirm_mic_only=true required"},
                 )
             preset = body.get("preset", "t1_a")
-            if not isinstance(preset, str) or preset not in ("t1_a", "driver", "iron", "wedge", "short", "mixed", "putter"):
+            if not isinstance(preset, str) or preset not in ("t1_a", "t1_a_20us", "driver", "iron", "wedge", "short", "mixed", "putter"):
                 return JSONResponse(
                     status_code=400,
                     content={"ok": False, "error": "INVALID_PARAMS", "message": "Unsupported mic_only preset"},

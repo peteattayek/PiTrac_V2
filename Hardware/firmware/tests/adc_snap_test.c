@@ -2790,6 +2790,114 @@ static bool w1_15_capture_integrity_and_count0_wrap(void) {
     return true;
 }
 
+static uint32_t g_v177_err_idx = UINT32_MAX;
+static bool     g_v177_poison_headroom = false;
+
+static uint16_t v177_expected_sample(uint32_t idx) {
+    if (idx == 12288u) return 1600u; // trigger point: |1600 - 1234| = 366 >= 100
+    // Distinct 12-bit pattern with |v - 1234| <= 34 < 100 threshold.
+    return (uint16_t)(1200u + (idx & 0x3Fu));
+}
+
+static bool v177_fw1_trig_poll(void) {
+    // Advances 256 samples per poll so written hits trig + post = 12288 + 11520 = 23808
+    // cleanly (93 polls). Window [8448, 23808) wraps across the 16384-sample ring boundary,
+    // leaving unused headroom slots [7424, 8448) in s_buf[].
+    const uint32_t written = 0x0FFFFFFFu - mock_dma.ch[s_dma_chan].transfer_count;
+    const uint32_t step = 256u;
+    for (uint32_t k = 0u; k < step; k++) {
+        const uint32_t idx = written + k;
+        uint16_t v = v177_expected_sample(idx);
+        if (idx == g_v177_err_idx) v |= 0x8000u;
+        s_buf[idx % ADC_CAPTURE_MAX_SAMPLES] = v;
+    }
+    mock_dma.ch[s_dma_chan].transfer_count -= step;
+    if (g_v177_poison_headroom && written + step == 23808u) {
+        // Simulate stale / post-window 0x8000 conversion-error bits in unused headroom slots.
+        for (uint32_t slot = 7424u; slot < 8448u; slot++) {
+            s_buf[slot] = (uint16_t)(0x8000u | 0x0555u);
+        }
+    }
+    sc.sim_clock_us += 200u;
+    pf_clock_ms += 1u;
+    return false;
+}
+
+// 1.77 FW-1: ADC_CAPTURE_TRIG_MAX_SAMPLES (15360) tolerates up to 1024 extra retired
+// DMA samples during stop with exact pre/post sample recovery across ring wrap and
+// ignores 0x8000 conversion-error bits in unused headroom slots, while still catching
+// 0x8000 inside [trig - pre, trig + post) and still failing W1-15 at > 1024 extra samples.
+static bool v177_fw1_trig_headroom_and_window_scan(void) {
+    _Static_assert(ADC_CAPTURE_TRIG_HEADROOM == 1024u, "triggered stopping headroom must be 1024");
+    _Static_assert(ADC_CAPTURE_TRIG_MAX_SAMPLES == 15360u, "triggered capture max samples must be 15360");
+
+    reset_fixture(true, 100u);
+    adc_engine_set_mode(ADC_MODE_IDLE);
+    sc.ring_auto_advance = true;
+    sc.ring_auto_step    = 64u;
+    sc.ring_auto_w       = 100u;
+    power_fsm_init();
+    sc.direct_adc_code   = 1234u;
+
+    uint16_t base = 0u;
+    size_t   trig = 0u;
+
+    // 1. Post-stop overrun within headroom (10 and exact boundary 1024 extra samples),
+    //    with 0x8000 bits planted in every unused headroom slot -> MUST PASS cleanly!
+    const uint32_t ok_extras[2] = { 10u, ADC_CAPTURE_TRIG_HEADROOM };
+    for (size_t ei = 0u; ei < 2u; ei++) {
+        pf_fault = FAULT_NONE;
+        g_v177_err_idx = UINT32_MAX;
+        g_v177_poison_headroom = true;
+        sc.trig_extra_on_stop = ok_extras[ei];
+        CHECK(adc_capture_triggered(ADC_CH_MIC, ADC_CAPTURE_TRIG_MAX_SAMPLES, 500000u,
+                                    100u, 0.25f, 2000u, v177_fw1_trig_poll, &base, &trig)
+              == ADC_TRIG_OK);
+        CHECK(!s_overran && pf_fault == FAULT_NONE);
+        CHECK(base == 1234u && trig == 3840u && s_trig_off == 3840u);
+        CHECK(s_buf_count == ADC_CAPTURE_TRIG_MAX_SAMPLES);
+        CHECK(s_buf_start == 8448u);
+        for (size_t i = 0u; i < ADC_CAPTURE_TRIG_MAX_SAMPLES; i++) {
+            const uint16_t got = s_buf[(s_buf_start + i) % ADC_CAPTURE_MAX_SAMPLES];
+            const uint16_t exp = v177_expected_sample(8448u + (uint32_t)i);
+            CHECK(got == exp);
+        }
+    }
+
+    // 2. 0x8000 conversion-error bit INSIDE captured [trig - pre, trig + post) at both
+    //    endpoints (first slot 8448 and last slot 23807) MUST still set s_overran + fault
+    //    and mask bit 15 off in s_buf!
+    const uint32_t in_win_errs[2] = { 8448u, 23807u };
+    for (size_t ei = 0u; ei < 2u; ei++) {
+        pf_fault = FAULT_NONE;
+        g_v177_err_idx = in_win_errs[ei];
+        g_v177_poison_headroom = false;
+        sc.trig_extra_on_stop = 16u;
+        CHECK(adc_capture_triggered(ADC_CH_MIC, ADC_CAPTURE_TRIG_MAX_SAMPLES, 500000u,
+                                    100u, 0.25f, 2000u, v177_fw1_trig_poll, &base, &trig)
+              == ADC_TRIG_OK);
+        CHECK(s_overran && pf_fault == FAULT_ADC_OVERRUN);
+        for (size_t i = 0u; i < ADC_CAPTURE_TRIG_MAX_SAMPLES; i++) {
+            const uint16_t got = s_buf[(s_buf_start + i) % ADC_CAPTURE_MAX_SAMPLES];
+            CHECK((got & 0x8000u) == 0u);
+            CHECK(got == v177_expected_sample(8448u + (uint32_t)i));
+        }
+    }
+
+    // 3. Exceeding headroom by 1 sample (1025 > 1024) wraps into [trig - pre, trig + post)
+    //    and MUST still fail W1-15 with ADC_TRIG_ERROR + FAULT_ADC_OVERRUN!
+    pf_fault = FAULT_NONE;
+    g_v177_err_idx = UINT32_MAX;
+    g_v177_poison_headroom = false;
+    sc.trig_extra_on_stop = ADC_CAPTURE_TRIG_HEADROOM + 1u;
+    CHECK(adc_capture_triggered(ADC_CH_MIC, ADC_CAPTURE_TRIG_MAX_SAMPLES, 500000u,
+                                100u, 0.25f, 2000u, v177_fw1_trig_poll, &base, &trig)
+          == ADC_TRIG_ERROR);
+    CHECK(s_overran && pf_fault == FAULT_ADC_OVERRUN);
+    sc.trig_extra_on_stop = 0u;
+    return true;
+}
+
 // F2: Recorded Board 1 USB-only raw code 2851 (4.885 V @ 1.0630) at accepted
 // Board 4 trim (1.0781) and max legal trim (1.085), PLUS alternating boundary
 // codes (2833/2834, 2851/2852, 2875/2876, 2875/2891) across 2 s MUST neither
@@ -3196,6 +3304,7 @@ int main(int argc, char **argv) {
         TEST(v165_r3_capture_deadlines_and_off_mode),
         TEST(w1_2_usb_only_refusal_vs_adc5vcal_scale),
         TEST(w1_15_capture_integrity_and_count0_wrap),
+        TEST(v177_fw1_trig_headroom_and_window_scan),
         TEST(f2_usb_2851_and_alternating_boundary_veto),
         TEST(option_b_ch5_cursor_read_integrity_and_overrun),
         TEST(v174_ch5_null_mic_only_read_and_snapshot),

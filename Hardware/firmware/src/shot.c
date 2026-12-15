@@ -1433,7 +1433,7 @@ bool shot_arm_live(void) {
     s_diag_last_p2p      = 0u;
     s_diag_last_drift    = 0u;
     s_idle_mic_have_gen  = false;
-    clear_mic_latch();
+    init_armed_mic_tracker();
     gpio_put(PIN_SYSTEM_READY, 0);
     enter(SHOT_SETTLING, 0u);
     return true;
@@ -1572,6 +1572,7 @@ void shot_mic_diag_status(shot_mic_diag_t *out) {
         out->thr_peak      = s_mic_tracker.thr_peak;
         out->thr_pre       = s_mic_tracker.thr_pre;
         out->last_peak_dev = s_mic_tracker.last_peak_dev;
+        out->max_dev       = s_mic_tracker.max_dev;
         out->onsets        = s_mic_tracker.onsets;
         out->slow_rejected = s_mic_tracker.slow_rejected;
     }
@@ -2298,57 +2299,79 @@ static void step_analysing(void) {
         if (!plan_ok) {
             bool low_putt = false;
             bool window_clip_putt = false;
-            // 1.74 (Rev 06): Slow-putter fallback requires KNOWN_CLEAN saturation
-            // history; OBSERVED_CLIPPED and UNKNOWN both take conservative driver fallback!
+            bool short_slow_chip = false;
+            // 1.74/1.75 (Rev 06): Slow-putter and slow-chip fallbacks require
+            // KNOWN_CLEAN saturation history; OBSERVED_CLIPPED and UNKNOWN both
+            // take the conservative upstream driver fallback.
             if (!is_saturated && !sat_unknown &&
-                s_cur.refined.sat_history == (uint8_t)DETECT_SAT_HIST_KNOWN_CLEAN &&
-                s_cfg.pattern_mode == STROBE_PAT_LUT) {
-                if (s_cur.refined.speed_valid) {
+                s_cur.refined.sat_history == (uint8_t)DETECT_SAT_HIST_KNOWN_CLEAN) {
+                if (s_cfg.pattern_mode == STROBE_PAT_LUT && s_cur.refined.speed_valid) {
                     low_putt = (s_cur.refined.speed_mps >= s_proto.putter_vmin &&
                                 s_cur.refined.speed_mps < s_proto.putter_vmax);
-                } else if ((s_cur.refined.quality & DQ_WINDOW_CLIP) != 0u &&
-                           (s_cur.refined.quality & (DQ_NO_ADC | DQ_RING_LAPPED)) == 0u &&
-                           s_cur.det_ev.cmp_transit_us > 0u &&
-                           detect_path_mm() > 0.0f) {
-                    // 1.73/1.74: Genuinely unsaturated (KNOWN_CLEAN) slow putt exceeded
-                    // the 30.72 ms ARMED snapshot ring; route via Schmitt transit width
-                    // to the 6-pulse putter schedule.
-                    const double v_cmp = ((double)detect_path_mm() * 1000.0) /
-                                         (double)s_cur.det_ev.cmp_transit_us;
-                    if (isfinite(v_cmp) &&
-                        v_cmp >= (double)s_proto.putter_vmin * 0.4 &&
-                        v_cmp < (double)s_proto.putter_vmax) {
-                        low_putt = true;
-                        window_clip_putt = true;
+                } else if ((s_cfg.pattern_mode == STROBE_PAT_LUT ||
+                            s_cfg.pattern_mode == STROBE_PAT_SHORT) &&
+                           !s_cur.refined.speed_valid &&
+                           (s_cur.refined.quality & (DQ_NO_ADC | DQ_RING_LAPPED)) == 0u) {
+                    if ((s_cur.refined.quality & DQ_WINDOW_CLIP) != 0u &&
+                        s_cur.det_ev.cmp_transit_us > 0u &&
+                        detect_path_mm() > 0.0f) {
+                        // 1.73/1.74/1.75: Genuinely unsaturated (KNOWN_CLEAN) slow putt exceeded
+                        // the 30.72 ms ARMED snapshot ring; route via Schmitt transit width
+                        // to the 6-pulse putter schedule (LUT and SHORT modes).
+                        const double v_cmp = ((double)detect_path_mm() * 1000.0) /
+                                             (double)s_cur.det_ev.cmp_transit_us;
+                        if (isfinite(v_cmp) &&
+                            v_cmp >= (double)s_proto.putter_vmin * 0.4 &&
+                            v_cmp < (double)s_proto.putter_vmax) {
+                            low_putt = true;
+                            window_clip_putt = true;
+                        }
+                    } else if (s_cfg.pattern_mode == STROBE_PAT_SHORT &&
+                               (s_cur.refined.quality & DQ_WINDOW_CLIP) == 0u &&
+                               s_cur.det_ev.cmp_transit_us >= 5000u) {
+                        // 1.75 (FW-2): Non-clipped slow wedge-chip fallback in SHORT mode
+                        // uses configured SHORT spacing/width/count at 10.0 m/s to avoid
+                        // overlapping upstream driver pulses while preserving fallback provenance.
+                        shot_fill_pattern_cfg(&s_pat_cfg, STROBE_PAT_SHORT);
+                        if (strobe_build_pattern(&s_pat_cfg, 10.0f, &s_pat_res) == STROBE_PLAN_OK) {
+                            s_cur.profile          = s_pat_res.profile;
+                            s_cur.used_fallback    = true;
+                            s_cur.lut_bin          = STROBE_LUT_NO_BIN;
+                            s_cur.profile_executed = (uint8_t)SHOT_PROF_EXEC_SHORT;
+                            s_cur.fallback_reason  = (uint8_t)SHOT_FB_SPEED_INVALID;
+                            short_slow_chip        = true;
+                        }
                     }
                 }
             }
-            const strobe_upstream_kind_t fb_kind = low_putt ? STROBE_UPSTREAM_PUTTER : STROBE_UPSTREAM_DRIVER;
-            const uint32_t fb_w = low_putt ? s_proto.putter_w : s_proto.driver_w;
-            if (strobe_build_upstream(fb_kind, fb_w, &s_cur.profile) != STROBE_BURST_OK) {
-                s_cur.profile_executed = (uint8_t)SHOT_PROF_EXEC_NONE;
-                if (s_shot_live) strobe_live_burst_abort();
-                end_shot(SHOT_END_REFUSED);
-                return;
-            }
-            s_cur.used_fallback    = true;
-            s_cur.lut_bin          = STROBE_LUT_NO_BIN;
-            s_cur.profile_executed = low_putt ? (uint8_t)SHOT_PROF_EXEC_UPSTREAM_PUTTER
-                                              : (uint8_t)SHOT_PROF_EXEC_UPSTREAM_DRIVER;
-            if (is_saturated) {
-                s_cur.fallback_reason = (uint8_t)SHOT_FB_SATURATED_CLIP;
-            } else if (sat_unknown) {
-                s_cur.fallback_reason = (uint8_t)SHOT_FB_SAT_HISTORY_UNKNOWN;
-            } else if (window_clip_putt) {
-                s_cur.fallback_reason = (uint8_t)SHOT_FB_WINDOW_CLIP_PUTTER;
-            } else if (s_cur.interval_rejected) {
-                s_cur.fallback_reason = (uint8_t)SHOT_FB_INTERVAL_UNCERTAIN;
-            } else if (!s_cur.refined.speed_valid) {
-                s_cur.fallback_reason = (uint8_t)SHOT_FB_SPEED_INVALID;
-            } else if (s_cur.lut_flags & STROBE_LUT_F_MISSING) {
-                s_cur.fallback_reason = (uint8_t)SHOT_FB_LUT_MISSING_BIN;
-            } else {
-                s_cur.fallback_reason = (uint8_t)SHOT_FB_LUT_FLAGGED_BIN;
+            if (!short_slow_chip) {
+                const strobe_upstream_kind_t fb_kind = low_putt ? STROBE_UPSTREAM_PUTTER : STROBE_UPSTREAM_DRIVER;
+                const uint32_t fb_w = low_putt ? s_proto.putter_w : s_proto.driver_w;
+                if (strobe_build_upstream(fb_kind, fb_w, &s_cur.profile) != STROBE_BURST_OK) {
+                    s_cur.profile_executed = (uint8_t)SHOT_PROF_EXEC_NONE;
+                    if (s_shot_live) strobe_live_burst_abort();
+                    end_shot(SHOT_END_REFUSED);
+                    return;
+                }
+                s_cur.used_fallback    = true;
+                s_cur.lut_bin          = STROBE_LUT_NO_BIN;
+                s_cur.profile_executed = low_putt ? (uint8_t)SHOT_PROF_EXEC_UPSTREAM_PUTTER
+                                                  : (uint8_t)SHOT_PROF_EXEC_UPSTREAM_DRIVER;
+                if (is_saturated) {
+                    s_cur.fallback_reason = (uint8_t)SHOT_FB_SATURATED_CLIP;
+                } else if (sat_unknown) {
+                    s_cur.fallback_reason = (uint8_t)SHOT_FB_SAT_HISTORY_UNKNOWN;
+                } else if (window_clip_putt) {
+                    s_cur.fallback_reason = (uint8_t)SHOT_FB_WINDOW_CLIP_PUTTER;
+                } else if (s_cur.interval_rejected) {
+                    s_cur.fallback_reason = (uint8_t)SHOT_FB_INTERVAL_UNCERTAIN;
+                } else if (!s_cur.refined.speed_valid) {
+                    s_cur.fallback_reason = (uint8_t)SHOT_FB_SPEED_INVALID;
+                } else if (s_cur.lut_flags & STROBE_LUT_F_MISSING) {
+                    s_cur.fallback_reason = (uint8_t)SHOT_FB_LUT_MISSING_BIN;
+                } else {
+                    s_cur.fallback_reason = (uint8_t)SHOT_FB_LUT_FLAGGED_BIN;
+                }
             }
         }
 

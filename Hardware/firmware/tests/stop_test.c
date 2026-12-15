@@ -345,6 +345,7 @@ static void out_clear(void) { g_out[0] = '\0'; g_out_len = 0u; }
 // --- the ADC capture, for `capture` and `capture trig` (V114-F6) ------------------
 static uint16_t g_cap[ADC_CAPTURE_MAX_SAMPLES];
 static size_t   g_cap_n;
+static size_t   g_cap_start;
 static unsigned g_cap_mask;
 static unsigned g_probe_runs;
 static adc_5vin_status_t g_read_status;
@@ -383,7 +384,7 @@ const uint16_t *adc_capture_buffer(void) { return g_cap; }
 size_t          adc_capture_count(void) { return g_cap_n; }
 unsigned        adc_capture_mask(void) { return g_cap_mask; }
 uint32_t        adc_capture_rate(void) { return 500000u; }
-size_t          adc_capture_start(void) { return 0u; }
+size_t          adc_capture_start(void) { return g_cap_start; }
 bool            adc_capture_overran(void) { return false; }
 
 // --- `strobe wave`'s record: an inert waveform, nothing fired (V114-F6, V115-F6) ----
@@ -475,6 +476,7 @@ static bool has(const char *want) { return strstr(g_out, want) != NULL; }
 
 static void reset_fixture(void) {
     g_now_us = 1000000u;
+    g_cap_start = 0u;
     g_key_at_us = 0u;
     g_key_polls = g_services = 0u;
     g_key_on_poll = g_fault_at_service = g_bump_wave_gen_at = 0u;
@@ -862,7 +864,7 @@ static size_t sample_lines(void) {
 static char k_capture[] = "capture", k_trig[] = "trig", k_ch5[] = "5";
 static char k_mask[] = "0x21", k_count[] = "4096", k_rate[] = "500000";
 
-// `capture trig`: 16384 lines. 1.14 serviced them with a bare pitrac_service():
+// `capture trig`: 15360 lines from 1.77. 1.14 serviced its dump with a bare pitrac_service():
 // a stop went unseen, and the Pi was told it ran to its end.
 static bool capture_trig_dump_stops(void) {
     char *argv[] = { k_capture, k_trig, k_ch5 };
@@ -871,15 +873,20 @@ static bool capture_trig_dump_stops(void) {
     g_pstate = PS_RUNNING;
     g_cap_n = 0u;
     cmd_capture(3, argv);
-    CHECK(has("REFUSED: triggered capture") && g_cap_n == 0u && !has("armed:"));
-    // Unlatched (PS_STANDBY): full 30 s trigger wait + 16,384-line dump runs & stops cleanly.
+    CHECK(has("REFUSED: triggered capture (timeout 30 s + 30.7 ms window)") &&
+          g_cap_n == 0u && !has("armed:"));
+    // Unlatched: trigger immediately. Force the CLI to cross the physical ring
+    // boundary, not wrap at the shorter requested window or always start at 0.
     reset_fixture();                                      // whole: every sample, then "# end"
     g_pstate = PS_STANDBY;
     for (size_t i = 0; i < ADC_CAPTURE_MAX_SAMPLES; i++) g_cap[i] = (uint16_t)(i & 0xFFFu);
+    g_cap_start = ADC_CAPTURE_MAX_SAMPLES - 2u;
     cmd_capture(3, argv);
-    CHECK(sample_lines() == ADC_CAPTURE_MAX_SAMPLES);
+    CHECK(has("  window 30.7 ms.") && has("# columns: ch5\n4094\n4095\n0\n1\n"));
+    CHECK(has("\n3069\n# end\n"));
+    CHECK(sample_lines() == ADC_CAPTURE_TRIG_MAX_SAMPLES);
     CHECK(has("\n# end\n") && !has("PARTIAL") && !pitrac_abort_was_taken());
-    CHECK(g_services == 65u);                             // one pass per 256 lines, and the last
+    CHECK(g_services == 61u);                             // one pass per 256 lines (60), and the last
 
     reset_fixture();                                      // the Pi's CLI_ABORT, at the 3rd poll
     g_pstate = PS_STANDBY;
@@ -888,14 +895,14 @@ static bool capture_trig_dump_stops(void) {
     pitrac_abort_source(src);
     cmd_capture(3, argv);
     pitrac_abort_source(NULL);
-    CHECK(has("# end PARTIAL -- stopped after 513 of 16384 samples\n"));
+    CHECK(has("# end PARTIAL -- stopped after 513 of 15360 samples\n"));
     CHECK(sample_lines() == 513u && !has("\n# end\n") && pitrac_abort_was_taken());
 
     reset_fixture();                                      // a key at USB, at the 2nd
     g_pstate = PS_STANDBY;
     g_key_on_poll = 2u;
     cmd_capture(3, argv);
-    CHECK(has("# end PARTIAL -- stopped after 257 of 16384 samples\n"));
+    CHECK(has("# end PARTIAL -- stopped after 257 of 15360 samples\n"));
     CHECK(sample_lines() == 257u && pitrac_abort_was_taken());
     g_pstate = PS_BENCH_RUNNING;
     return true;
@@ -951,17 +958,17 @@ static bool capture_stop_on_the_last_line(void) {
     cmd_capture(4, two);
     CHECK(has("# end PARTIAL -- stopped after 258 of 514 samples\n"));
 
-    char *trig[] = { k_capture, k_trig, k_ch5 };          // `capture trig`: the 65th poll is the last
+    char *trig[] = { k_capture, k_trig, k_ch5 };          // `capture trig` (15360): the 61st poll is the last
     reset_fixture();
     g_pstate = PS_STANDBY;
-    g_key_on_poll = 65u;
+    g_key_on_poll = 61u;
     cmd_capture(3, trig);
-    CHECK(sample_lines() == ADC_CAPTURE_MAX_SAMPLES && has("\n# end\n") && !pitrac_abort_was_taken());
+    CHECK(sample_lines() == ADC_CAPTURE_TRIG_MAX_SAMPLES && has("\n# end\n") && !pitrac_abort_was_taken());
     reset_fixture();
     g_pstate = PS_STANDBY;
-    g_key_on_poll = 64u;                                  // after line 16129: still cut
+    g_key_on_poll = 60u;                                  // after line 15105: still cut
     cmd_capture(3, trig);
-    CHECK(has("# end PARTIAL -- stopped after 16129 of 16384 samples\n") && pitrac_abort_was_taken());
+    CHECK(has("# end PARTIAL -- stopped after 15105 of 15360 samples\n") && pitrac_abort_was_taken());
     g_pstate = PS_BENCH_RUNNING;
     return true;
 }
@@ -1274,7 +1281,7 @@ static bool capture_says_its_id(void) {
     reset_fixture();
     g_pstate = PS_STANDBY;
     cmd_capture(4, trig);
-    CHECK(has(" trig=4096 base=100 id=1a2b3c4d\n# columns: ch5\n"));
+    CHECK(has(" n=15360 rate=500000 overran=0 trig=3840 base=100 id=1a2b3c4d\n# columns: ch5\n"));
     char *bad[] = { k_capture, k_mask20, k_257, k_rate, k_idbad };
     reset_fixture();
     g_cap_n = 0u;
@@ -1285,7 +1292,7 @@ static bool capture_says_its_id(void) {
         { "capture 0x20 4 500000 id=0x1a2b3c4d\r",
           "capture 0x20 4 500000 id=0x1a2b3c4d\n# capture mask=0x20 n=4 rate=500000 overran=0 id=1a2b3c4d\n" },
         { "capture trig 5 80 500000 25 30 id=0x0000002a\r",
-          " trig=4096 base=100 id=0000002a\n" },
+          " n=15360 rate=500000 overran=0 trig=3840 base=100 id=0000002a\n" },
     };
     for (size_t i = 0; i < sizeof lines / sizeof lines[0]; i++) {
         reset_fixture();

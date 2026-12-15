@@ -50,7 +50,8 @@ Cross-references to `Q<n>` are open questions in `PROGRESS.md` §3. `A<n>` are f
 | **CR-32** | DC servo ambient-IR sense tap, outdoor sunlight sink headroom, and `850 nm` bandpass filter (pairs with `CR-30`/`CR-34`) | 🟡 Med — requested 2026-12-09 (owner) | 1 ADC tap (`CR-29`) + `850 nm` filter + lower `R78` or transistor sink | No direct `D12` ambient-IR sensor to scale beam duty/power; stock `R78 = 100 kΩ` servo rails at `25 µA` (`U11A` blinds in bright sunlight) |
 | **CR-33** | Switched continuous 850 nm IR ready-ball flood LED (ON only in `WAITING_FOR_BALL`, forced OFF when armed/firing) | 🟡 Med — requested 2026-12-11 (owner) | 1 IR LED + logic-level MOSFET + ballast or CC driver on 1 spare GPIO | Dark-garage `P6` Ready-for-Hit and live WebUI aiming preview have to rely on pulsed `shot probe` flashes (no smooth 15–30 fps dark live preview) or an external clip-on IR lamp |
 | **CR-34** | **Preferred Rev 2 Beam & Optical Layout:** `~2.0–2.4 A` separated ballast + `5–42 %` variable duty cycle (`U9` clamp `~4.2–4.4 µs`), `5 %` standby wake + `1 hr` auto-off, `0°`-yaw cameras with `~24°–28°` uprange light sheet, and **delete `U16` mic subsystem** | ⭐ **Preferred (owner, 2026-12-12)** — supersedes `CR-30` | Change `R73/R74` (`~0.78–0.94 Ω` off `D11` island) + `U9` RC + `CR-12` vias + local MLCCs + angled light-sheet mount; **remove `U16` mic circuit** | Eliminates CC-driver & mic BOM/board area, cools `D11` with higher photon efficiency & `-35 %` `+5 V` ripple, enables `5 %` RG0 eye-safe standby wake in total darkness, and gives constant-depth `0°`-yaw stereo imaging across `~500 mm` with clubhead separated uprange |
-| **CR-35** | **Fast `C81` HPF reset & strobe-blanking clamp on unused `U14.S2`** (cuts post-strobe / practice-swing / wake re-arm from `~2.5 s` to `< 0.4 s`) | ⭐ **Preferred (owner, 2026-12-12)** — pairs with `CR-34` | **1 resistor (`1 kΩ` `0603` from `U14.S2` → `GND`)** — zero new ICs, zero new GPIOs! | `C81/R96` (`330 nF × 2 MΩ`, `τ = 0.66 s`) forces a `2.0–3.1 s` settle after `beam on` or any `9 A` strobe burst (incl. practice swings); wiring `U14`'s unused `S2` throw through `1 kΩ` to `GND` gives `τ = 0.33 ms` (`2,000×` faster) reset/clamp using existing `GPIO33` |
+| **CR-35** | **Fast `C81` HPF reset & strobe-blanking clamp on unused `U14.S2`** (cuts post-strobe / practice-swing / wake re-arm from `~2.5 s` to `< 0.4 s`) | ⭐ **Preferred (owner, 2026-12-12)** — pairs with `CR-34` & `CR-36` | **1 resistor (`1 kΩ` `0603` from `U14.S2` → `V_ped` per `CR-36`, or `GND` on Rev 1 rework)** — zero new ICs, zero new GPIOs! | `C81/R96` (`330 nF × 2 MΩ`, `τ = 0.66 s`, or `1 µF × 2 MΩ = 2.0 s`) forces a `2–6 s` settle after `beam on` or any `9 A` strobe burst (incl. practice swings); wiring `U14`'s unused `S2` throw through `1 kΩ` to `V_ped` gives `τ = 0.33–1.0 ms` (`2,000×` faster) reset/clamp using existing `GPIO33` (see `CR-36` if omitting `U14` altogether) |
+| **CR-36** | **Positive `~0.35–0.50 V` DC pedestal on `U12B` (`R96`, `R100`/`R98`) & `U14` (`HPF_HOLD`) disposition** | 🔴 **High — measured in Batches 2–5 on Board 5 (2026-12-14)** — pairs with `CR-35` | Low-Z `~0.35–0.50 V` `V_ped` buffer + re-tie `R96`/`R100` (`R98`, `CR-35` `1 kΩ`); optional `C81 → 1 µF` or omit `U14` | `R96`/`R100` to `GND` parks `U12B` at `+13.75 mV` (`8–9` codes, `< 1 mV` downward margin); a clearing address reflection drives `U12B` `~400–600` codes below `0 V`, clamping `ADC5` for `~0.7–1.5 s` and shrinking `L_eff_X` from `40.15 mm` to `23–31 mm` (`Partial r = +0.916, p = 5.9e-9`, `N = 27`). Armed-wide `HPF_HOLD` is unsuitable; `HPF_TRACK` (`τ = 0.66 s` or `2.0 s`) covers down to `0.5 m/s` putts cleanly, so `U14` is needed only for `CR-35` fast reset (or optional pulse-gated `< 1–2 m/s` `HOLD`) and can otherwise be omitted |
 
 *CR-10 was never assigned.*
 
@@ -2905,18 +2906,25 @@ and every `9 A` strobe firing (which briefly saturates `D12` and slams `ADC5` to
 **`~2.0–3.1 s` (`~3–4.5 τ`)** of recovery before `SHOT_SETTLING` converges and the Ready LED turns
 back on.
 
-With `U14.S2` already sitting unused on the existing SPDT switch, wiring **`1 kΩ` from `U14.S2` → `GND`**
+With `U14.S2` already sitting unused on the existing SPDT switch, wiring **`1 kΩ` from `U14.S2` → `V_ped`**
+(per `CR-36`; `GND` only on single-supply Rev 1 bench rework)
 turns `GPIO33 = 1` from an unused floating `HOLD` state into a **`0.33 ms` (`2,000×` faster!) fast-reset
-and strobe-blanking clamp** at **zero new ICs, zero new GPIOs, and ~$0.002 BOM**.
+and strobe-blanking clamp** at **zero new ICs, zero new GPIOs, and ~$0.002 BOM**. *(Note: per
+`CR-36`, `HPF_HOLD` is not needed for normal play or slow putts once `U12B` has `V_ped` downward
+headroom; keep `U14` only if using this `CR-35` fast-reset clamp — or omit `U14` altogether if
+software post-strobe cooldown is acceptable.)*
 
 ### The change
 
-- Connect **`R_hpf_rst = 1 kΩ` (`0603`)** between **`U14.S2` (pin 6)** and **`GND`** (keep `U14.S1`
-  pin 4 → `R96 = 2 MΩ` → `GND` unchanged).
-- **Electrical stress check:** During `GPIO33 = 1` (`S2` closed), `C81` (`330 nF`) charges/discharges
-  through `1 kΩ` with **`τ_fast = 0.33 ms`** (`5 τ = 1.65 ms`, `15 τ = 5 ms`). Even across a full
-  `3.3 V` step at `U12C` (`TP9`), peak transient current is `≤ 3.3 mA` — well within both `U12C`
-  output drive and `TMUX1219`'s `30 mA` continuous switch current rating.
+- Connect **`R_hpf_rst = 1 kΩ` (`0603`)** between **`U14.S2` (pin 6)** and **`CR-36`'s low-impedance
+  `V_ped` (`~0.35–0.50 V`) node** — **not `GND`** once `CR-36` is incorporated, so `U14.S1` (`R96 = 2 MΩ`),
+  `U14.S2` (`1 kΩ`), and `R100`/`R98` all share the same `V_ped` reference and clamping `C81` never
+  yanks `U12B.IN+` to the negative rail.
+- **Electrical stress check:** During `GPIO33 = 1` (`S2` closed), `C81` (`330 nF`, or `1 µF` if enlarged
+  per `CR-36`) charges/discharges through `1 kΩ` with **`τ_fast = 0.33 ms`** (`1.0 ms` at `1 µF`;
+  `15 τ = 5–15 ms`). Even across a full `3.3 V` step at `U12C` (`TP9`), peak transient current is
+  `≤ 3.3 mA` — well within both `U12C` output drive and `TMUX1219`'s `30 mA` continuous switch
+  current rating.
 - **Alternative (if ever replacing `U12C`/`C81` topology later):** DC-coupled demodulation (`TP9`)
   with firmware baseline subtraction removes `C81` entirely, but requires verifying `U12B`'s `14.5×`
   gain doesn't rail on static room-return DC offset (`TP9` ambient baseline). Using **`U14.S2` + `1 kΩ`**
@@ -2926,7 +2934,7 @@ and strobe-blanking clamp** at **zero new ICs, zero new GPIOs, and ~$0.002 BOM**
 
 - Repurpose `GPIO33 = 1` (`HPF_FAST_RESET` on Rev 2 board profile; keep `HPF_TRACK` at `GPIO33 = 0`):
   1. **Strobe-blanking clamp:** Assert `GPIO33 = 1` right before firing any live strobe burst (keeping
-     `U12B.IN+` clamped near `GND` so the `9 A` flash never pumps `C81` onto the rail) and hold for
+     `U12B.IN+` clamped near `V_ped` / `0 V` so the `9 A` flash never pumps `C81` onto the rail) and hold for
      `~10–20 ms` after the burst completes (once `D12`/TIA + `15 kHz` Sallen-Key LPF have settled),
      then release `GPIO33 = 0` (`HPF_TRACK`).
   2. **Beam-step fast settle:** Assert `GPIO33 = 1` for `~10–20 ms` after any `beam on` or duty jump
@@ -2944,7 +2952,113 @@ and strobe-blanking clamp** at **zero new ICs, zero new GPIOs, and ~$0.002 BOM**
    `15 ms` tail; confirm `ADC5` settles within `< 100 ms` and `shot arm live` reaches `SHOT_ARMED`
    in **`< 0.4 s`** end-to-end (including Pi `0`-ball discard on a simulated practice swing).
 3. **Slow-putt passband preservation:** With `GPIO33 = 0` (`S1` = `2 MΩ`), verify a `1.0 m/s` putt
-   (`~40–80 ms` pulse) shows identical `0.241 Hz` `HPF_TRACK` waveform to Board 5 (no leakage through
-   off-state `S2`).
+   (`~40–80 ms` pulse) shows identical `0.241 Hz` (`0.080 Hz` if `C81 = 1 µF`) `HPF_TRACK` waveform
+   to Board 5 (no leakage through off-state `S2`).
+
+---
+
+## CR-36 — 🔴 Positive DC Pedestal on `U12B` (`R96`, `R100`/`R98`) & `U14` (`HPF_HOLD`) Disposition
+
+*Found in Batches 2–5 on Board 5 (2026-12-14) — pairs with `CR-35` (shared `V_ped` return).*
+
+### Why
+
+`U12B` (`OPA4323`, single-supply `+5VA / GND`, non-inverting gain `G = 1 + R101 / (R100 || R98) = 14.5`)
+terminates **both** `R96` (`2 MΩ` HPF return from `U14.S1`) and `R100` (`2 kΩ` feedback return, plus
+unpopulated `R98`) directly to **`GND`**. Because `U12B` has no negative supply, its settled `HPF_TRACK`
+output sits on the negative-rail floor at **`+13.75 mV` (`8–9` ADC codes)** with **`< 1 mV` downward
+headroom at `U12B+`**.
+
+That breaks whenever an address/club/hand reflection leaves `TP9` slightly elevated (`+25..+35 mV`,
+which `C81`/`R96` settles across `τ = 0.66 s`) and then clears on the backswing:
+- The clearing negative step at `TP9` drives `U12B` **`~400–600` codes below `0 V`**, silently clamping
+  `ADC5` at `8–9` codes for **`~0.7–1.5 s`**.
+- A ball crossing during that clamped recovery sits on a hidden negative floor: the bottom of the
+  Gaussian crossing is truncated below `8–9` codes, collapsing apparent `L_eff_X` from **`40.15 ± 0.73 mm`**
+  down to **`23–31 mm`** (`Partial r(ln adc_peak, L_eff_X | Y, Z, v) = +0.916, p = 5.9e-9`, `N = 27`
+  Dec 14 shots across Batches 2–5).
+- By contrast, in **Batch 5** (`N = 8` unclamped `HPF_TRACK` shots where a positive baseline offset
+  `adc_base = 19..162` codes kept `U12B` off `GND`, `v_3d = 4.33..24.38 m/s`, `adc_us = 1.65..10.17 ms`),
+  `L_eff_X` stayed tightly centered at **`40.15 ± 0.73 mm`** with **zero measurable `HPF_TRACK` droop
+  shrinkage**: `r(adc_ms, L_eff_X) = -0.288` (`p = 0.489`, slope `-0.064 mm/ms`), slow half (`v < 10 m/s`,
+  `n = 4`) mean `39.93 ± 0.56 mm` vs. fast half (`v >= 12 m/s`, `n = 4`) `40.37 ± 0.90 mm` (`p = 0.446`).
+
+### The change
+
+1. **Bias `U12B` to a modest low-impedance positive DC pedestal `V_ped` (`~0.35–0.50 V`):**
+   - Generate **`V_ped ≈ 0.40 V`** (`0.35–0.50 V`, `~430–620` ADC codes at `ADC5`) via a **low-impedance
+     unity-gain op-amp buffer** fed from a clean regulated reference (e.g., `+3V3` or `CR-02` Option B's
+     `+2V5_REF`, decoupled with a local MLCC — **never** raw `+5VA`, which would couple rail sag at
+     unity DC gain).
+   - Terminate **all** `U12B`-side DC returns to `V_ped` instead of `GND`:
+     - **`R96` (`2 MΩ`)** (`U14.S1` / HPF return),
+     - **`R100` (`2 kΩ`)** and **`R98` (DNP)** (non-inverting feedback return — tying this to the
+       low-Z `V_ped` buffer keeps `G_DC = 1.0` and preserves `G_AC = 14.5`, whereas driving `R100` from
+       an unbuffered divider would degrade AC gain and inject divider noise), and
+     - **`CR-35`'s `R_hpf_rst` (`1 kΩ` on `U14.S2`)** if `U14` is retained for fast reset.
+   - **Headroom balance:** At `V_ped = 0.35–0.50 V` (`~430–620` codes on `0..3.30 V` / `4095`), `ADC5`
+     loses only **`~10–15 %`** of upward headroom (leaving `~3,460–3,650` codes before `DETECT_SAT_CODE = 4080`),
+     while gaining **`400–600` codes (`-24` to `-34 mV` at `TP9`)** of unclipped downward range so
+     `detect_shot.c` measures the true shifted baseline without rail truncation.
+2. **Optional `C81` increase (`330 nF → 1 µF`, `τ = 0.66 s → 2.0 s`):**
+   - Optional if ultra-slow lag putts (`< 1 m/s`) need `< 1.5 %` pulse-width accuracy (see `U14` analysis
+     below); pairs cleanly with `CR-35`'s `1 kΩ` reset (`τ_fast = 1.0 ms`, full reset in `15 ms`).
+
+### `U14` (`TMUX1219` `HPF_HOLD`) disposition & slow-putt droop verdict
+
+- **Armed-wide `HPF_HOLD` is unsuitable for normal play:** Apart from open-node drift on Rev 1's floating
+  `S2`, holding DC unfiltered causes any leg, shoe, or club reflection at address to raise the DC floor
+  until it either saturates `ADC5` or trips `DSHOT_ADC_DRIFT_FAULT` (firmware `1.70+` boots and arms
+  strictly in `HPF_TRACK` unless the user explicitly runs `shot cfg hpf hold`).
+- **Exact numerical simulation** of a unit Gaussian optical crossing `g(t) = exp(-4 ln 2 · (t / W)²)`
+  with physical sheet FWHM `W = 40.15 mm / v` through a 1st-order HPF (`R96 = 2 MΩ`) shows `HPF_TRACK`
+  droop alone is benign once `V_ped` removes the `0 V` clamp:
+
+| `v` (m/s) | `W` (ms) | `τ = 0.66 s` (`330 nF`) droop / FWHM err / undershoot | `τ = 2.0 s` (`1 µF`) droop / FWHM err / undershoot |
+|---:|---:|---:|---:|
+| `0.50` | `80.30` | `6.10 %` / `-4.01 %` (`+4.18 %` `v_beam`) / `11.30 %` | `2.09 %` / `-1.46 %` (`+1.48 %` `v_beam`) / `4.05 %` |
+| `1.00` | `40.15` | `3.14 %` / `-2.16 %` (`+2.20 %` `v_beam`) / `6.00 %` | `1.06 %` / `-0.75 %` (`+0.76 %` `v_beam`) / `2.07 %` |
+| `1.50` | `26.77` | `2.12 %` / `-1.48 %` (`+1.50 %` `v_beam`) / `4.09 %` | `0.71 %` / `-0.50 %` (`+0.51 %` `v_beam`) / `1.40 %` |
+| `2.00` | `20.08` | `1.59 %` / `-1.12 %` (`+1.13 %` `v_beam`) / `3.10 %` | `0.53 %` / `-0.38 %` (`+0.38 %` `v_beam`) / `1.05 %` |
+| `4.33` | `9.27` | `0.74 %` / `-0.53 %` (`+0.53 %` `v_beam`) / `1.46 %` | `0.25 %` / `-0.18 %` (`+0.18 %` `v_beam`) / `0.49 %` |
+| `10.00` | `4.02` | `0.32 %` / `-0.23 %` (`+0.23 %` `v_beam`) / `0.64 %` | `0.11 %` / `-0.08 %` (`+0.08 %` `v_beam`) / `0.21 %` |
+| `25.00` | `1.61` | `0.13 %` / `-0.09 %` (`+0.09 %` `v_beam`) / `0.26 %` | `0.04 %` / `-0.03 %` (`+0.03 %` `v_beam`) / `0.09 %` |
+| `50.00` | `0.80` | `0.065 %` / `-0.047 %` (`+0.047 %` `v_beam`) / `0.13 %` | `0.021 %` / `-0.015 %` (`+0.015 %` `v_beam`) / `0.043 %` |
+
+  *(Undershoot is trailing negative depth as `%` of attenuated pulse peak; `τ = 1.5 s` / `750 nF` sits
+  linearly in between: `1.92 %` / `0.99 %` FWHM error at `0.5` / `1.0 m/s`.)*
+
+- **Verdict on `U14`:**
+  - **Keep `U14` only for `CR-35`'s `1 kΩ` fast-reset / strobe-blanking clamp on `U14.S2`** (returned
+    to `V_ped`, cutting post-strobe / wake settle from `2–6 s` to `< 20 ms`), **or** — only if `CR-35`
+    is not implemented — solely for **pulse-gated `HOLD`** asserted during a slow `< 1–2 m/s` putt
+    transit once triggered (never armed-wide).
+  - **Otherwise omit `U14` completely** (connecting `C81`/`R99`/`R96` directly to `V_ped`), simplifying
+    BOM and freeing `GPIO33`: `τ = 0.66 s` already keeps `v >= 1.0 m/s` FWHM error within `2.16 %`
+    (`4.01 %` even at `0.5 m/s` lag putts), and `C81 = 1 µF` (`τ = 2.0 s`) pushes `0.5 m/s` lag-putt
+    error down to `1.46 %` with `4.05 %` undershoot — cleanly inside `V_ped`'s downward headroom.
+
+### Firmware impact
+
+- `detect_shot.c` (`detect_adc_init()`) already thresholds dynamically relative to the measured
+  pre-ball `base_code` (`thr_high = base_code + thr_high_delta`, bounded below `DETECT_SAT_CODE = 4080`),
+  so shifting `base_code` to `~430–620` codes requires no detection-algorithm change.
+- Update any idle-baseline diagnostics or comparator threshold expectations (`Threshold_DC` for `U15`,
+  `hpf test` baseline check) from `~0 V` to `V_ped`.
+- Keep `HPF_TRACK` as boot/armed default (`shot.c` / `detect.c`); if `U14` is omitted, retire
+  `PIN_HPF_TOGGLE` (`GPIO33`).
+
+### Verify
+
+1. **Pedestal & downward headroom:** With beam ON and quiet, confirm `ADC5` settles at **`~430–620`
+   codes (`0.35–0.50 V`)** with unchanged noise (`σ ≈ 5–6` codes). Wave a club/hand into and back out
+   of the sheet (`+30 mV` settled at `TP9` then cleared): confirm `ADC5` swings cleanly **below**
+   `V_ped` (`~100–200` codes) and recovers along `τ = 0.66 s` (or `2.0 s`) without ever pinning at `8–9` codes.
+2. **Zero `L_eff_X` truncation:** Shoot iron/wedge shots immediately after standing/address reflections
+   in the beam edge; confirm `detect_shot.c` captures the true shifted baseline and `L_eff_X` holds
+   `~40.15 ± 0.7 mm` with zero `23–31 mm` bottom-truncated outliers.
+3. **Slow-putt verification:** Roll `0.5–1.5 m/s` putts in `HPF_TRACK`; confirm unclipped trailing
+   undershoot (`<= 11.3 %` of peak at `τ = 0.66 s`, `<= 4.05 %` at `τ = 2.0 s`) and `v_beam` within
+   `< 5 %` of stereo.
 
 

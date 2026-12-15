@@ -310,8 +310,54 @@ const RpcJsonVal* DataOrRoot(const RpcJsonVal& root) {
     return (d && d->type == RpcJsonVal::Type::kObject) ? d : &root;
 }
 
-bool ParsePulsesArray(const RpcJsonVal* pulses_val, bool live_mode, std::vector<ScheduledPulse>& out) {
+struct ParsedPulseMeta {
+    double peak_ma = 0.0;
+    bool unwatched_flag = false;
+};
+
+bool TryParseFwVersionMajorMinor(const std::string& s, uint32_t& major_out, uint32_t& minor_out) {
+    if (s.empty()) return false;
+    size_t i = 0;
+    auto parse_u32 = [&](uint32_t& dst) -> bool {
+        if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i]))) return false;
+        uint64_t v = 0;
+        while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i]))) {
+            v = v * 10u + static_cast<uint64_t>(s[i] - '0');
+            if (v > std::numeric_limits<uint32_t>::max()) return false;
+            ++i;
+        }
+        dst = static_cast<uint32_t>(v);
+        return true;
+    };
+    uint32_t maj = 0;
+    uint32_t min = 0;
+    // boardd uses 0.0 before capability discovery. It is not a legacy image.
+    if (!parse_u32(maj) || maj == 0 || maj > 0xFFFFu) return false;
+    if (i >= s.size() || s[i] != '.') return false;
+    ++i;
+    if (!parse_u32(min) || min > 0xFFFFu) return false;
+    if (i < s.size() && s[i] != '.' && s[i] != '-' && s[i] != ' ') return false;
+    major_out = maj;
+    minor_out = min;
+    return true;
+}
+
+// LINK_PING carries a packed major:minor. boardd normally supplies both
+// representations under capabilities; report-only fixtures can use either.
+std::string ReadFwVersion(const RpcJsonVal& data) {
+    const auto* fw = data.Find("fw_version");
+    if (fw && fw->is_int && fw->i64 >= 0x10000 && fw->i64 <= std::numeric_limits<uint32_t>::max()) {
+        const auto packed = static_cast<uint32_t>(fw->i64);
+        return std::to_string(packed >> 16u) + "." + std::to_string(packed & 0xFFFFu);
+    }
+    return GetStringVal(data.Find("fw_version_str"), GetStringVal(fw));
+}
+
+bool ParsePulsesArray(const RpcJsonVal* pulses_val,
+                      std::vector<ScheduledPulse>& out,
+                      std::vector<ParsedPulseMeta>& meta_out) {
     out.clear();
+    meta_out.clear();
     if (!pulses_val || pulses_val->type != RpcJsonVal::Type::kArray || pulses_val->arr.size() > 16) {
         return false;
     }
@@ -329,12 +375,12 @@ bool ParsePulsesArray(const RpcJsonVal* pulses_val, bool live_mode, std::vector<
             return false;
         }
         previous_end_us = p.t_start_us + p.width_us;
-        const double peak_ma = GetDoubleVal(elem.Find("peak_ma"), 0.0);
-        // Pulses in dry mode (live_mode == false), unwatched sentinel (0xFFFF), or
-        // extending past the 30 ms ADC0 watch window are never marked current_verified.
-        p.current_verified = live_mode && peak_ma > 0 && peak_ma < 0xFFFF &&
-                             std::trunc(peak_ma) == peak_ma && previous_end_us <= 30000.0;
+        ParsedPulseMeta pm{};
+        pm.peak_ma = GetDoubleVal(elem.Find("peak_ma"), 0.0);
+        pm.unwatched_flag = GetBoolVal(elem.Find("unwatched"), false);
+        p.current_verified = false;
         out.push_back(p);
+        meta_out.push_back(pm);
     }
     return true;
 }
@@ -558,8 +604,8 @@ bool ParseBoardStatusResponseJson(const std::string& resp_json, BoardStatusSnaps
     if (TryGetInt64Val(data->Find("live_applied_beam_duty_pct"), duty_pct) && duty_pct >= 1 && duty_pct <= 25) {
         status_out.live_applied_beam_duty_pct = static_cast<int>(duty_pct);
     }
-    status_out.fw_version_str = GetStringVal(
-        caps ? caps->Find("fw_version_str") : data->Find("fw_version_str"), "");
+    if (caps) status_out.fw_version_str = ReadFwVersion(*caps);
+    if (status_out.fw_version_str.empty()) status_out.fw_version_str = ReadFwVersion(*data);
     if (const auto* run = data->Find("live_once"); run && run->type == RpcJsonVal::Type::kObject) {
         status_out.live_once_phase = GetStringVal(run->Find("phase"));
     }
@@ -570,7 +616,8 @@ bool ParseBoardStatusResponseJson(const std::string& resp_json, BoardStatusSnaps
 bool ParseShotReportResponseJson(
     const std::string& resp_json,
     std::optional<BoardShotReport>& report_out,
-    std::string& err_out) {
+    std::string& err_out,
+    const std::string& fallback_fw_version_str) {
 
     report_out.reset();
     err_out.clear();
@@ -623,6 +670,7 @@ bool ParseShotReportResponseJson(
     rep.trigger_kind = GetBoolVal(data->Find("test"), false) ? TriggerKind::kTest : TriggerKind::kDetected;
     const bool live_mode = GetBoolVal(data->Find("live"), false);
     rep.strobe_mode = live_mode ? StrobeMode::kLive : StrobeMode::kDry;
+    rep.mcu_end_name = end_name;
 
     if (end_name == "FIRED") {
         rep.cam_outcome = CamHandshakeOutcome::kDone;
@@ -725,7 +773,8 @@ bool ParseShotReportResponseJson(
     }
 
     rep.observed_monotonic_ns = GetInt64Val(data->Find("observed_monotonic_ns"), 0);
-    if (!ParsePulsesArray(data->Find("pulses"), live_mode, rep.scheduled_pulses) ||
+    std::vector<ParsedPulseMeta> pulse_meta;
+    if (!ParsePulsesArray(data->Find("pulses"), rep.scheduled_pulses, pulse_meta) ||
         (end_name == "FIRED" && rep.scheduled_pulses.empty())) {
         err_out = "Missing or invalid shot report pulses (expected ordered rises and positive widths in us)";
         return false;
@@ -743,6 +792,59 @@ bool ParseShotReportResponseJson(
             return false;
         }
         rep.shot_ext = std::move(ext);
+    }
+
+    // Resolve truthful ADC0 watched window (28 ms on FW 1.75+, 30 ms on FW <= 1.74).
+    uint32_t major = 0, minor = 0;
+    const bool have_version = TryParseFwVersionMajorMinor(ReadFwVersion(*data), major, minor) ||
+                              TryParseFwVersionMajorMinor(fallback_fw_version_str, major, minor);
+    if (have_version && major == 1u && minor < 75u) {
+        rep.adc_watch_window_us = kAdcWatchWindowLegacyUs;
+    }
+    // Live evidence can narrow a known window, never extend it. Archived
+    // metadata takes the separate ParseDatasetShotMetaJson path unchanged.
+    const double window = GetDoubleVal(data->Find("adc_watch_window_us"), 0.0);
+    if (window > 0.0 && window <= kAdcWatchWindowLegacyUs) {
+        rep.adc_watch_window_us = have_version ? std::min(window, rep.adc_watch_window_us) : window;
+    }
+
+    // Without an explicit watch window or fw_version, if shot_ext itself marks a live
+    // pulse starting >= 28 ms (and ending <= 30 ms) as watched with valid peak_ma,
+    // infer the legacy 30 ms FW 1.74 watch window so valid 1.74 reports stay truthful.
+    if (!have_version && window == 0.0 && live_mode && rep.shot_ext.has_value()) {
+        for (size_t i = 0; i < rep.scheduled_pulses.size(); ++i) {
+            const auto& p = rep.scheduled_pulses[i];
+            const auto& pm = pulse_meta[i];
+            const double end_us = p.t_start_us + p.width_us;
+            const uint16_t bit = static_cast<uint16_t>(1u << i);
+            const bool peak_valid = (pm.peak_ma > 0.0 && pm.peak_ma < 65535.0 &&
+                                     std::trunc(pm.peak_ma) == pm.peak_ma);
+            const bool ext_watched = ((rep.shot_ext->watched_pulse_mask & bit) != 0u) &&
+                                     ((rep.shot_ext->unwatched_pulse_mask & bit) == 0u);
+            if (!pm.unwatched_flag && peak_valid && ext_watched &&
+                p.t_start_us >= kAdcWatchWindowV175Us && end_us <= kAdcWatchWindowLegacyUs) {
+                rep.adc_watch_window_us = kAdcWatchWindowLegacyUs;
+                break;
+            }
+        }
+    }
+
+    for (size_t i = 0; i < rep.scheduled_pulses.size(); ++i) {
+        auto& p = rep.scheduled_pulses[i];
+        const auto& pm = pulse_meta[i];
+        const double end_us = p.t_start_us + p.width_us;
+        const bool peak_valid = (pm.peak_ma > 0.0 && pm.peak_ma < 65535.0 &&
+                                 std::trunc(pm.peak_ma) == pm.peak_ma);
+        bool ext_ok = true;
+        if (rep.shot_ext.has_value()) {
+            const uint16_t bit = static_cast<uint16_t>(1u << i);
+            ext_ok = ((rep.shot_ext->watched_pulse_mask & bit) != 0u) &&
+                     ((rep.shot_ext->unwatched_pulse_mask & bit) == 0u);
+        }
+        // Pulses in dry mode, unwatched sentinel (0xFFFF), marked unwatched in shot_ext,
+        // or extending past the active ADC0 watched window are never marked current_verified.
+        p.current_verified = live_mode && !pm.unwatched_flag && peak_valid &&
+                             (end_us <= rep.adc_watch_window_us) && ext_ok;
     }
 
     // Optional fields (t_cam0_us, t_cam1_us, cam_timeout_mask, board_uid,
@@ -767,6 +869,7 @@ void UnixSocketBoardClient::Disconnect() {
     }
 #endif
     rx_buffer_.clear();
+    last_fw_version_str_.clear();
 }
 
 void UnixSocketBoardClient::HandleTransportDrop() {
@@ -1166,6 +1269,9 @@ bool UnixSocketBoardClient::DisarmAndVerifyIdle(std::string& err_out) {
 
 bool UnixSocketBoardClient::PollFreshStatus(BoardStatusSnapshot& status_out) {
     status_out = BoardStatusSnapshot{};
+    // boardd may reopen its UART (new epoch/image) on the same AF_UNIX
+    // connection. A failed, stale or versionless poll invalidates the old hint.
+    last_fw_version_str_.clear();
     std::string resp, err;
     if (!SendRpc("{\"op\":\"get_status\",\"params\":{\"fresh\":true}}", resp, err)) {
         status_out.reachable = false;
@@ -1173,7 +1279,11 @@ bool UnixSocketBoardClient::PollFreshStatus(BoardStatusSnapshot& status_out) {
         status_out.error = err;
         return false;
     }
-    return ParseBoardStatusResponseJson(resp, status_out);
+    const bool ok = ParseBoardStatusResponseJson(resp, status_out);
+    if (ok && !status_out.stale) {
+        last_fw_version_str_ = status_out.fw_version_str;
+    }
+    return ok;
 }
 
 bool UnixSocketBoardClient::FetchRetainedReport(std::optional<BoardShotReport>& report_out, std::string& err_out) {
@@ -1183,7 +1293,7 @@ bool UnixSocketBoardClient::FetchRetainedReport(std::optional<BoardShotReport>& 
     if (!SendRpc("{\"op\":\"get_shot_report\",\"params\":{}}", resp, err_out)) {
         return false;
     }
-    return ParseShotReportResponseJson(resp, report_out, err_out);
+    return ParseShotReportResponseJson(resp, report_out, err_out, last_fw_version_str_);
 }
 
 }  // namespace golf_sim::v4

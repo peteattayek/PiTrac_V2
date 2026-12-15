@@ -48,6 +48,9 @@ std::string FormatUtcIso8601(int64_t unix_ms) {
 std::string FormatReportTelemetry(const BoardShotReport& r) {
     std::ostringstream oss;
     oss << std::fixed;
+    if (!r.mcu_end_name.empty()) {
+        oss << " end=" << r.mcu_end_name;
+    }
     oss << " t_cam_us=" << std::setprecision(1) << r.t_cam_combined_us
         << " pulses=" << r.scheduled_pulses.size();
     if (r.cmp_transit_us.has_value()) {
@@ -1026,8 +1029,33 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
             };
         }
 
+        V2SpinExtraCallbacks spin_extra_cbs{};
+        if (hooks_.spin_uniqueness_on_bundle) {
+            spin_extra_cbs.spin_uniqueness_fn = [&](CameraRole role,
+                                                    const BallDetection2D& d1,
+                                                    const BallDetection2D& d2,
+                                                    const Vec3d& v1_deg,
+                                                    const Vec3d& v2_deg,
+                                                    const Mat3d& cand_R_mid,
+                                                    float cand_score) {
+                return hooks_.spin_uniqueness_on_bundle(
+                    bundle, role, d1, d2, v1_deg, v2_deg, cand_R_mid, cand_score);
+            };
+        }
+        if (hooks_.spin_batch_score_on_bundle) {
+            spin_extra_cbs.spin_batch_score_fn = [&](CameraRole role,
+                                                     const BallDetection2D& d1,
+                                                     const BallDetection2D& d2,
+                                                     const Vec3d& v1_deg,
+                                                     const Vec3d& v2_deg,
+                                                     const std::vector<Mat3d>& R_mid_cands) {
+                return hooks_.spin_batch_score_on_bundle(
+                    bundle, role, d1, d2, v1_deg, v2_deg, R_mid_cands);
+            };
+        }
+
         V2ProcessedShot shot = ProcessJoinedShotBundle(
-            bundle, rig_, det0, det1, cfg_.pipeline_cfg, spin_cb, images, spin_wide_cb);
+            bundle, rig_, det0, det1, cfg_.pipeline_cfg, spin_cb, images, spin_wide_cb, spin_extra_cbs);
         shot.session_id = session_id_;
         shot.captured_unix_ms = cap_unix_ms;
         shot.captured_utc = FormatUtcIso8601(cap_unix_ms);
@@ -1065,6 +1093,9 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         if (bundle.report.has_value()) {
             report_diag = FormatReportTelemetry(*bundle.report);
         }
+        for (const auto& reason : shot.spin_rejection_reasons) {
+            report_diag += " spin_rejection=" + reason;
+        }
         Log("info", "Board v4 joined shot " + shot.event_key +
             " admissible=" + std::to_string(shot.admissible) +
             " publish_eligible=" + std::to_string(shot.publish_eligible) +
@@ -1095,9 +1126,14 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         last_live_shot_completed_ms_ = clock_ms_();
         post_live_cooldown_logged_ = false;
     }
+    std::string non_clean_report_diag;
+    if (bundle.report.has_value()) {
+        non_clean_report_diag = FormatReportTelemetry(*bundle.report);
+    }
     Log("warning", "Board v4 non-clean join (gen=" + std::to_string(gen) +
         " outcome=" + std::to_string(static_cast<int>(bundle.outcome)) +
-        " full_reset=" + std::to_string(bundle.requires_full_stream_reset) + "): " + bundle.reason);
+        " full_reset=" + std::to_string(bundle.requires_full_stream_reset) + "): " +
+        bundle.reason + non_clean_report_diag);
     if (hooks_.archive_non_clean_join) {
         hooks_.archive_non_clean_join(bundle);
     }

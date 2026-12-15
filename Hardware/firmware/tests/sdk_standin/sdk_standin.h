@@ -102,6 +102,7 @@ int   pio_add_program_at_offset(PIO pio, const pio_program_t *prog, uint offset)
 void  pio_sm_set_enabled(PIO pio, uint sm, bool enabled);
 void  pio_sm_clear_fifos(PIO pio, uint sm);
 void  pio_sm_restart(PIO pio, uint sm);
+void  pio_sm_clkdiv_restart(PIO pio, uint sm);
 uint  pio_encode_jmp(uint addr);
 void  pio_sm_exec(PIO pio, uint sm, uint instr);
 void  pio_sm_set_pins_with_mask(PIO pio, uint sm, uint32_t values, uint32_t mask);

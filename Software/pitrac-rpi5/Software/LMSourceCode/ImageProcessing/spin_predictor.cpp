@@ -75,11 +75,12 @@ SpinPredictor::Result SpinPredictor::Predict(
     const cv::Mat& raw_ball_2, float radius_2,
     const cv::Vec3i& view_rotation_1,
     const cv::Vec3i& view_rotation_2) {
+    const double sym_z = std::abs(static_cast<double>(config_.z_fallback_threshold));
     return PredictContinuous(
         raw_ball_1, radius_1, raw_ball_2, radius_2,
         cv::Vec3d(view_rotation_1[0], view_rotation_1[1], view_rotation_1[2]),
         cv::Vec3d(view_rotation_2[0], view_rotation_2[1], view_rotation_2[2]),
-        nullptr);
+        nullptr, -sym_z, sym_z);
 }
 
 SpinPredictor::Result SpinPredictor::PredictContinuous(
@@ -87,13 +88,16 @@ SpinPredictor::Result SpinPredictor::PredictContinuous(
     const cv::Mat& raw_ball_2, float radius_2,
     const cv::Vec3d& view_rotation_1_deg,
     const cv::Vec3d& view_rotation_2_deg,
-    cv::Matx33d* out_R_mid) {
+    cv::Matx33d* out_R_mid,
+    double z_min_deg,
+    double z_max_deg) {
 
     Result result;
 
 #ifndef HAS_NCNN
     (void)raw_ball_1; (void)radius_1; (void)raw_ball_2; (void)radius_2;
     (void)view_rotation_1_deg; (void)view_rotation_2_deg;
+    (void)z_min_deg; (void)z_max_deg;
     if (out_R_mid != nullptr) *out_R_mid = cv::Matx33d::eye();
     GS_LOG_MSG(error, "SpinPredictor::PredictContinuous called without NCNN support");
     return result;
@@ -193,10 +197,15 @@ SpinPredictor::Result SpinPredictor::PredictContinuous(
     auto t_end = std::chrono::high_resolution_clock::now();
     result.inference_ms = std::chrono::duration<float, std::milli>(t_end - t_start).count();
 
-    if (std::abs(result.z_deg) > config_.z_fallback_threshold) {
+    const v4::SpinZRangeDeg eff_range{
+        std::isfinite(z_min_deg) ? z_min_deg : static_cast<double>(config_.z_min_deg),
+        std::isfinite(z_max_deg) ? z_max_deg : static_cast<double>(config_.z_max_deg),
+    };
+    if (!v4::IsSpinZAngleInRange(result.z_deg, eff_range)) {
         result.z_used_fallback = true;
         GS_LOG_MSG(info, "SpinPredictor: Z=" + std::to_string(result.z_deg) +
-                   "° exceeds threshold, flagging for fallback");
+                   " deg outside [" + std::to_string(eff_range.z_min_deg) + ", " +
+                   std::to_string(eff_range.z_max_deg) + "] deg, flagging for fallback");
     }
 
     return result;
@@ -210,11 +219,16 @@ SpinPredictor::Result SpinPredictor::PredictContinuousWideFallback(
     const cv::Vec3d& view_rotation_2_deg,
     cv::Matx33d* out_R_mid,
     float* out_peak_margin,
-    const cv::Matx33d* seed_R_mid) {
+    const cv::Matx33d* seed_R_mid,
+    double z_min_deg,
+    double z_max_deg) {
 
     Result result;
     if (out_peak_margin != nullptr) *out_peak_margin = 0.0f;
-    if (!initialized_ || raw_ball_1.empty() || raw_ball_2.empty()) {
+    if (!initialized_ || raw_ball_1.empty() || raw_ball_2.empty() ||
+        raw_ball_1.type() != CV_8UC1 || raw_ball_2.type() != CV_8UC1 ||
+        !std::isfinite(radius_1) || !std::isfinite(radius_2) ||
+        radius_1 <= 0.0f || radius_2 <= 0.0f) {
         if (out_R_mid != nullptr) *out_R_mid = cv::Matx33d::eye();
         result.match_score = -1.0f;
         result.z_used_fallback = true;
@@ -226,20 +240,25 @@ SpinPredictor::Result SpinPredictor::PredictContinuousWideFallback(
     const auto input1 = spin_surface::MakeSurfaceInput(raw_ball_1, radius_1, s);
     const auto input2 = spin_surface::MakeSurfaceInput(raw_ball_2, radius_2, s);
 
+    const auto R_v1 = spin_surface::EulerToMatrix(
+        view_rotation_1_deg[0], view_rotation_1_deg[1], view_rotation_1_deg[2]);
+    const auto R_v2 = spin_surface::EulerToMatrix(
+        view_rotation_2_deg[0], view_rotation_2_deg[1], view_rotation_2_deg[2]);
+
     cv::Matx33d local_seed = cv::Matx33d::eye();
     const cv::Matx33d* local_seed_ptr = nullptr;
     if (seed_R_mid != nullptr) {
         // Invert ComposeSpinAtMidpoint: R_mid = R_v2 * R_local * R_v1^T -> R_local = R_v2^T * R_mid * R_v1.
-        const auto R_v1 = spin_surface::EulerToMatrix(
-            view_rotation_1_deg[0], view_rotation_1_deg[1], view_rotation_1_deg[2]);
-        const auto R_v2 = spin_surface::EulerToMatrix(
-            view_rotation_2_deg[0], view_rotation_2_deg[1], view_rotation_2_deg[2]);
         local_seed = R_v2.t() * (*seed_R_mid) * R_v1;
         local_seed_ptr = &local_seed;
     }
 
+    const v4::SpinZRangeDeg eff_range{
+        std::isfinite(z_min_deg) ? z_min_deg : static_cast<double>(config_.z_min_deg),
+        std::isfinite(z_max_deg) ? z_max_deg : static_cast<double>(config_.z_max_deg),
+    };
     const auto ws = spin_surface::SearchRotationWide(
-        input1, input2, static_cast<double>(config_.z_fallback_threshold), 24.0, 0.35f, 0.08f, local_seed_ptr);
+        input1, input2, eff_range.z_min_deg, eff_range.z_max_deg, 24.0, 0.35f, 0.08f, local_seed_ptr);
 
     v4::Mat3d local{};
     for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) local[r][c] = ws.R(r, c);
@@ -251,12 +270,18 @@ SpinPredictor::Result SpinPredictor::PredictContinuousWideFallback(
     if (out_R_mid != nullptr) *out_R_mid = R_mid;
     if (out_peak_margin != nullptr) *out_peak_margin = ws.peak_margin;
 
+    result.extra_peaks_mid.reserve(ws.top_peaks.size());
+    for (const auto& pk : ws.top_peaks) {
+        const cv::Matx33d pk_mid = R_v2 * pk.R * R_v1.t();
+        result.extra_peaks_mid.emplace_back(pk_mid, pk.score);
+    }
+
     const cv::Vec3d euler = spin_surface::MatrixToEuler(R_mid);
     result.x_deg = euler[0];
     result.y_deg = euler[1];
     result.z_deg = euler[2];
     result.match_score = ws.best_score;
-    result.z_used_fallback = (std::abs(result.z_deg) > config_.z_fallback_threshold);
+    result.z_used_fallback = !v4::IsSpinZAngleInRange(result.z_deg, eff_range);
     result.distinct_competitors_evaluated = ws.distinct_competitors_evaluated;
     result.used_extra_seed = ws.used_extra_seed;
     result.winner_from_extra_seed = ws.winner_from_extra_seed;
@@ -264,6 +289,80 @@ SpinPredictor::Result SpinPredictor::PredictContinuousWideFallback(
     auto t_end = std::chrono::high_resolution_clock::now();
     result.inference_ms = std::chrono::duration<float, std::milli>(t_end - t_start).count();
     return result;
+}
+
+bool SpinPredictor::EvaluateContinuousWideUniqueness(
+    const cv::Mat& raw_ball_1, float radius_1,
+    const cv::Mat& raw_ball_2, float radius_2,
+    const cv::Vec3d& view_rotation_1_deg,
+    const cv::Vec3d& view_rotation_2_deg,
+    const cv::Matx33d& candidate_R_mid,
+    float candidate_score,
+    float* out_peak_margin,
+    int* out_distinct_competitors,
+    double z_min_deg,
+    double z_max_deg) {
+
+    if (out_peak_margin != nullptr) *out_peak_margin = 0.0f;
+    if (out_distinct_competitors != nullptr) *out_distinct_competitors = 0;
+    const int s = config_.input_size;
+    if (s <= 0 || raw_ball_1.empty() || raw_ball_2.empty() ||
+        raw_ball_1.type() != CV_8UC1 || raw_ball_2.type() != CV_8UC1 ||
+        !std::isfinite(radius_1) || !std::isfinite(radius_2) ||
+        radius_1 <= 0.0f || radius_2 <= 0.0f || !std::isfinite(candidate_score)) {
+        return false;
+    }
+
+    const auto input1 = spin_surface::MakeSurfaceInput(raw_ball_1, radius_1, s);
+    const auto input2 = spin_surface::MakeSurfaceInput(raw_ball_2, radius_2, s);
+    const auto R_v1 = spin_surface::EulerToMatrix(
+        view_rotation_1_deg[0], view_rotation_1_deg[1], view_rotation_1_deg[2]);
+    const auto R_v2 = spin_surface::EulerToMatrix(
+        view_rotation_2_deg[0], view_rotation_2_deg[1], view_rotation_2_deg[2]);
+    const cv::Matx33d local_cand = R_v2.t() * candidate_R_mid * R_v1;
+
+    const v4::SpinZRangeDeg eff_range{
+        std::isfinite(z_min_deg) ? z_min_deg : static_cast<double>(config_.z_min_deg),
+        std::isfinite(z_max_deg) ? z_max_deg : static_cast<double>(config_.z_max_deg),
+    };
+    const auto ws = spin_surface::EvaluateCandidateWideUniqueness(
+        input1, input2, local_cand, candidate_score,
+        eff_range.z_min_deg, eff_range.z_max_deg, 24.0, 0.52f, 0.10f);
+    if (out_peak_margin != nullptr) *out_peak_margin = ws.peak_margin;
+    if (out_distinct_competitors != nullptr) *out_distinct_competitors = ws.distinct_competitors_evaluated;
+    return ws.distinct_competitors_evaluated > 0;
+}
+
+std::vector<float> SpinPredictor::ScoreRotationsAtMidpointBatch(
+    const cv::Mat& raw_ball_1, float radius_1,
+    const cv::Mat& raw_ball_2, float radius_2,
+    const cv::Vec3d& view_rotation_1_deg,
+    const cv::Vec3d& view_rotation_2_deg,
+    const std::vector<cv::Matx33d>& R_mid_candidates) {
+
+    std::vector<float> out(R_mid_candidates.size(), -1.0f);
+    const int s = config_.input_size;
+    if (R_mid_candidates.empty() || s <= 0 || raw_ball_1.empty() || raw_ball_2.empty() ||
+        raw_ball_1.type() != CV_8UC1 || raw_ball_2.type() != CV_8UC1 ||
+        !std::isfinite(radius_1) || !std::isfinite(radius_2) ||
+        radius_1 <= 0.0f || radius_2 <= 0.0f) {
+        return out;
+    }
+
+    const auto input1 = spin_surface::MakeSurfaceInput(raw_ball_1, radius_1, s);
+    const auto input2 = spin_surface::MakeSurfaceInput(raw_ball_2, radius_2, s);
+    const auto R_v1 = spin_surface::EulerToMatrix(
+        view_rotation_1_deg[0], view_rotation_1_deg[1], view_rotation_1_deg[2]);
+    const auto R_v2 = spin_surface::EulerToMatrix(
+        view_rotation_2_deg[0], view_rotation_2_deg[1], view_rotation_2_deg[2]);
+    const auto R_v2_t = R_v2.t();
+
+    std::vector<cv::Matx33d> local_rotations;
+    local_rotations.reserve(R_mid_candidates.size());
+    for (const auto& R_mid : R_mid_candidates) {
+        local_rotations.push_back(R_v2_t * R_mid * R_v1);
+    }
+    return spin_surface::EvaluateRotationScores(input1, input2, local_rotations);
 }
 
 cv::Matx33d SpinPredictor::GramSchmidt(const float* r6d) {

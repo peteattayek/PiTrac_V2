@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -47,12 +48,21 @@ struct SpinPredictionOutput {
     bool ok = false;
     Mat3d R_mid = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
     float match_score = 0.0f;
-    // Optional distinct-peak margin (best_score - second_best_score) for Pass-2 wide search.
-    float peak_margin = 0.0f;
+    // Distinct-peak margin (best_score - second_best_score). NaN indicates margin was not yet
+    // computed (e.g. fast Pass-1 NCNN call); Guard C evaluates wide uniqueness lazily in Tier 3.
+    float peak_margin = std::numeric_limits<float>::quiet_NaN();
     // Finding 18 (F7) C4 wide uniqueness provenance
     int distinct_competitors_evaluated = 0;
     bool used_extra_seed = false;
     bool winner_from_extra_seed = false;
+    // Optional distinct refined peaks from wide search for Tier-2 omega-hypothesis seeding.
+    std::vector<WidePeakCandidate> extra_peaks{};
+};
+
+struct SpinUniquenessOutput {
+    bool ok = false;
+    float peak_margin = 0.0f;
+    int distinct_competitors_evaluated = 0;
 };
 
 // Callback invoked by V2ShotPipeline to predict same-camera rotation R_mid between
@@ -74,6 +84,30 @@ using SameCameraSpinWidePredictFn = std::function<SpinPredictionOutput(
     const Vec3d& view_offset_2_deg,
     const Mat3d* seed_R_mid)>;
 
+// Optional Guard-C lightweight wide uniqueness check around a Stage-1 solo candidate.
+using SameCameraSpinUniquenessFn = std::function<SpinUniquenessOutput(
+    CameraRole role,
+    const BallDetection2D& det1,
+    const BallDetection2D& det2,
+    const Vec3d& view_offset_1_deg,
+    const Vec3d& view_offset_2_deg,
+    const Mat3d& candidate_R_mid,
+    float candidate_score)>;
+
+// Optional Tier-2 batch surface-correlation scorer for a same-camera pair (det1, det2).
+using SameCameraSpinBatchScoreFn = std::function<std::vector<float>(
+    CameraRole role,
+    const BallDetection2D& det1,
+    const BallDetection2D& det2,
+    const Vec3d& view_offset_1_deg,
+    const Vec3d& view_offset_2_deg,
+    const std::vector<Mat3d>& R_mid_candidates)>;
+
+struct V2SpinExtraCallbacks {
+    SameCameraSpinUniquenessFn spin_uniqueness_fn;
+    SameCameraSpinBatchScoreFn spin_batch_score_fn;
+};
+
 struct V2ShotPipelineConfig {
     // Calibrated across 42 real dual-Mira220 stereo bundles (dataset_yaw12_v1 + v2):
     // 736x544 YOLO26 quantization (2.17 px/model-px) + close-ball phase-angle limb shift
@@ -94,6 +128,12 @@ struct V2ShotPipelineConfig {
     // Full 3D stereo spin agreement floor/relative tolerance (Finding 04 / F6).
     double spin_stereo_min_diff_rpm = 450.0;
     double spin_stereo_rel_diff_frac = 0.25;
+    // Pass-2 C4 wide fallback attempts up to N stereo pairs (sorted shortest dt first); solo stays capped at 1.
+    size_t max_c4_stereo_pairs = 2;
+    // Tier-2 work caps targeting < 750 ms on Pi 5; verify latency with warmed replay.
+    double tier2_max_pair_dt_sec = 0.015;
+    size_t tier2_max_observations = 12;
+    size_t tier2_max_wide_seed_pairs = 2;
     // Flight direction unit vector in horizontal world plane (+X = target for RH, -X for LH)
     Vec3d flight_dir_horiz_world = {1.0, 0.0, 0.0};
 };
@@ -159,7 +199,8 @@ V2ProcessedShot ProcessJoinedShotBundle(
     const V2ShotPipelineConfig& cfg = {},
     const SameCameraSpinPredictFn& spin_predict_fn = nullptr,
     const std::vector<std::string>& image_filenames = {},
-    const SameCameraSpinWidePredictFn& spin_wide_fallback_fn = nullptr);
+    const SameCameraSpinWidePredictFn& spin_wide_fallback_fn = nullptr,
+    const V2SpinExtraCallbacks& spin_extra_cbs = {});
 
 // Serialize a V2ProcessedShot to the exact JSON body expected by POST /api/internal/shot-result.
 // Never synthesizes fake zeros for invalid/unavailable metrics (emits JSON null + validity=false).

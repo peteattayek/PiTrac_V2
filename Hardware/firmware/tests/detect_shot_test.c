@@ -3324,6 +3324,94 @@ static bool v174_mic_railed_warmup_and_clipped_hit(void) {
     return true;
 }
 
+// 1.77 FW-2: Independent microphone max_dev diagnostic tracks max |v - base| over
+// all valid post-warmup ch7 samples (subthreshold, slow-rejected, sync-quiet, and
+// accepted onsets), ignores pre-warmup samples and bit-15 conversion errors, survives
+// overrun recovery, and resets on detect_mic_tracker_init().
+static bool v177_fw2_mic_tracker_max_dev(void) {
+    detect_mic_tracker_t tr;
+    detect_mic_cfg_t c;
+    detect_mic_cfg_default(&c); // min_dev=120, snr_mult=8, rise_max_us=1500
+    CHECK(detect_mic_tracker_init(&tr, &c));
+    CHECK(tr.max_dev == 0u && !tr.ready);
+
+    uint16_t blk[256];
+    uint64_t g = 0u, t_us = 1000000u;
+    detect_mic_onset_t on;
+
+    // 1. Pre-warmup loud bang (ready == false) MUST NOT pollute max_dev!
+    for (size_t i = 0u; i < 256u; i++) blk[i] = (i == 32u) ? 3900u : 2000u;
+    CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+    CHECK(!tr.ready && tr.max_dev == 0u);
+    g += 256u; t_us += 2048u;
+
+    // 2. Complete 8 quiet warmup blocks at DC=2000 +/- 10 -> ready == true, max_dev STILL 0!
+    for (unsigned b = 0u; b < DETECT_MIC_STREAM_WARMUP_BLOCKS; b++) {
+        for (size_t i = 0u; i < 256u; i++) blk[i] = (i & 1u) ? 2010u : 1990u;
+        CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+        g += 256u; t_us += 2048u;
+    }
+    CHECK(tr.ready && tr.max_dev == 0u && tr.thr_peak == 120u && tr.thr_pre == 30u);
+
+    // 3. Bit-15 ERR word (0x8000 | 4095) MUST NOT pollute max_dev!
+    for (size_t i = 0u; i < 256u; i++) blk[i] = (i == 10u) ? (uint16_t)(0x8000u | 4095u) : 2000u;
+    CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+    CHECK(tr.conv_err && tr.max_dev == 0u && tr.onsets == 0u && tr.slow_rejected == 0u);
+    g += 256u; t_us += 2048u;
+
+    // 4. Subthreshold pulses (< thr_peak=120, onsets=0, slow_rej=0) update max_dev accurately
+    //    for both positive and negative deviations and stay monotonic.
+    for (size_t i = 0u; i < 256u; i++) blk[i] = 2000u;
+    blk[20] = 2055u; // +55 codes (< 120, returns quiet immediately)
+    CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+    CHECK(tr.max_dev == 55u && tr.onsets == 0u && tr.slow_rejected == 0u && tr.last_peak_dev == 0u);
+    g += 256u; t_us += 2048u;
+
+    for (size_t i = 0u; i < 256u; i++) blk[i] = 2000u;
+    blk[40] = 1912u; // -88 codes
+    blk[80] = 2040u; // smaller +40 codes -> must not decrease max_dev
+    CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+    CHECK(tr.max_dev == 88u && tr.onsets == 0u && tr.slow_rejected == 0u && tr.last_peak_dev == 0u);
+    g += 256u; t_us += 2048u;
+
+    // 5. Rise-time rejected pulse (slow_rejected=1, onsets=0, last_peak_dev=0) updates max_dev!
+    for (size_t i = 0u; i < 256u; i++) blk[i] = 2000u;
+    blk[10] = 2000u + tr.thr_pre; // starts DMIC_RISING at idx 10
+    for (size_t i = 11u; i < 199u; i++) blk[i] = 2000u + tr.thr_pre + 10u; // stay elevated
+    blk[199] = 2260u; // 189 * 8 = 1512 us > 1500 us -> slow_rejected!
+    CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+    CHECK(tr.slow_rejected == 1u && tr.onsets == 0u && tr.last_peak_dev == 0u && tr.max_dev == 260u);
+    g += 256u; t_us += 2048u;
+
+    // 6. Overrun recovery (detect_mic_tracker_note_overrun) & subsequent 0x8000 ERR preserve max_dev!
+    detect_mic_tracker_note_overrun(&tr);
+    CHECK(tr.state == (uint8_t)DMIC_SYNC_QUIET && tr.max_dev == 260u);
+    uint16_t err_and_quiet[4] = { (uint16_t)(0x8000u | 0u), 2000u, 2000u, 2000u };
+    CHECK(!detect_mic_tracker_feed_batch(&tr, err_and_quiet, 4u, g + 500u, t_us + 4000u, 125000u, &on));
+    CHECK(tr.max_dev == 260u && tr.state == (uint8_t)DMIC_IDLE);
+    g += 504u; t_us += 4032u;
+
+    // 7. Accepted sharp onset raises both last_peak_dev and max_dev; smaller later onset
+    //    updates last_peak_dev while keeping session max_dev intact.
+    uint16_t sharp1[4] = { 2000u, 2420u, 2000u, 2000u };
+    CHECK(detect_mic_tracker_feed_batch(&tr, sharp1, 4u, g, t_us, 125000u, &on));
+    CHECK(tr.onsets == 1u && tr.last_peak_dev == 420u && tr.max_dev == 420u);
+    g += 4u; t_us += 32u;
+    for (unsigned b = 0u; b < 2u; b++) {
+        for (size_t i = 0u; i < 256u; i++) blk[i] = 2000u;
+        CHECK(!detect_mic_tracker_feed_batch(&tr, blk, 256u, g, t_us, 125000u, &on));
+        g += 256u; t_us += 2048u;
+    }
+    uint16_t sharp2[4] = { 2000u, 2200u, 2000u, 2000u };
+    CHECK(detect_mic_tracker_feed_batch(&tr, sharp2, 4u, g, t_us, 125000u, &on));
+    CHECK(tr.onsets == 2u && tr.last_peak_dev == 200u && tr.max_dev == 420u);
+
+    // 8. Fresh init resets max_dev back to 0.
+    CHECK(detect_mic_tracker_init(&tr, &c));
+    CHECK(tr.max_dev == 0u);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -3360,6 +3448,7 @@ int main(int argc, char **argv) {
         TEST(v172_b_streaming_mic_tracker_and_rejection),
         TEST(v174_rev06_streaming_sat_history_and_wrap),
         TEST(v174_mic_railed_warmup_and_clipped_hit),
+        TEST(v177_fw2_mic_tracker_max_dev),
 #undef TEST
     };
     if (argc == 2) {

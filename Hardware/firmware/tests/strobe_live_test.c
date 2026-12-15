@@ -1436,7 +1436,7 @@ static bool session_cap_bounds_current(void) {
 // WP5 D3 two-phase watched-window planner (F2+F3) + boundary measurement +
 // time-matched peak_ma assignment (F7) + budget timestamp extension (F5).
 static bool wp5_watch_plan_and_boundary(void) {
-    // 1. Short burst (<= 30 ms): full_burst = true, all pulses in Phase A.
+    // 1. Short burst (<= 28 ms): full_burst = true, all pulses in Phase A.
     const uint32_t sr[4] = { 0u, 1000u, 2000u, 3000u };
     const uint32_t sw[4] = { 10u, 10u, 20u, 30u };
     const uint32_t sg[4] = { 990u, 990u, 980u, 0u };
@@ -1445,8 +1445,8 @@ static bool wp5_watch_plan_and_boundary(void) {
     CHECK(wp.full_burst && wp.n_watched == 4u && wp.next_unwatched_rise_us == 0u);
 
     // 2. Upstream putter (145 ms, 6 pulses at 0, 5, 35, 65, 95, 145 ms, width 9 us):
-    //    F2: watches the FULL 30,000 us (incl. 25 ms dark interval, NOT 5.2 ms!);
-    //    Phase A = 2 pulses; Phase B starts at 35,004 us (5,004 us slack >= 2,000 us).
+    //    F2: watches the FULL 28,000 us (incl. 23 ms dark interval, NOT 5.2 ms!);
+    //    Phase A = 2 pulses; Phase B starts at 35,004 us (7,004 us slack >= 6,000 us).
     const uint32_t pr[6] = { 0u, 5000u, 35000u, 65000u, 95000u, 145000u };
     const uint32_t pw[6] = { 9u, 9u, 9u, 9u, 9u, 9u };
     const uint32_t pg[6] = { 4991u, 29991u, 29991u, 29991u, 49991u, 0u };
@@ -1455,22 +1455,28 @@ static bool wp5_watch_plan_and_boundary(void) {
     CHECK(wp.freeze_rel_us == STROBE_LIVE_WATCH_MAX_US);
     CHECK(wp.next_unwatched_rise_us == 35004u);
 
-    // 3. Straddling pulse at 29,950..30,050 us: F2+F3 INCLUDES pulse 2 in Phase A
-    //    (n_watched == 3, freeze_rel_us == 30,054 + 200 = 30,254 us) so pulse 2
-    //    completes inside Phase A and pulse 3 at 35,004 us has 4,750 us slack!
-    const uint32_t br[4] = { 0u, 29400u, 29950u, 35000u };
+    // 3. Straddling pulse at 27,950..28,050 us: F2+F3 INCLUDES pulse 2 in Phase A
+    //    (n_watched == 3, freeze_rel_us == 28,254 us) so pulse 2 completes inside
+    //    Phase A and pulse 3 at 35,004 us has 6,750 us slack (>= 6,000 us)!
+    const uint32_t br[4] = { 0u, 27400u, 27950u, 35000u };
     const uint32_t bw[4] = { 10u, 50u, 100u, 50u };
-    const uint32_t bg[4] = { 29390u, 500u, 4950u, 0u };
+    const uint32_t bg[4] = { 27390u, 500u, 6950u, 0u };
     CHECK(strobe_live_watch_plan(br, bw, bg, 4u, 35061u, STROBE_LIVE_WATCH_MAX_US, &wp));
     CHECK(!wp.full_burst && wp.n_watched == 3u);
-    CHECK(wp.freeze_rel_us == 30254u && wp.next_unwatched_rise_us == 35004u);
+    CHECK(wp.freeze_rel_us == 28254u && wp.next_unwatched_rise_us == 35004u);
 
-    // 4. F3 slack check: unwatched tail pulse at 30,500 us (< 30,000 + 2,000 us)
-    //    MUST be refused!
-    const uint32_t tr[3] = { 0u, 5000u, 30500u };
-    const uint32_t tw[3] = { 10u, 10u, 10u };
-    const uint32_t tg[3] = { 4990u, 25490u, 0u };
-    CHECK(!strobe_live_watch_plan(tr, tw, tg, 3u, 30521u, STROBE_LIVE_WATCH_MAX_US, &wp));
+    // 4. F3 slack check (v1.76: STROBE_LIVE_TAIL_MIN_SLACK_US = 6,000 us):
+    //    5,999 us slack (next_rise 33,999 -> t_rise 33,995) MUST be refused;
+    //    6,000 us slack (next_rise 34,000 -> t_rise 33,996) MUST be accepted!
+    const uint32_t tr_lo[3] = { 0u, 5000u, 33995u };
+    const uint32_t tw_lo[3] = { 10u, 10u, 10u };
+    const uint32_t tg_lo[3] = { 4990u, 28985u, 0u };
+    CHECK(!strobe_live_watch_plan(tr_lo, tw_lo, tg_lo, 3u, 34016u, STROBE_LIVE_WATCH_MAX_US, &wp));
+    const uint32_t tr_ok[3] = { 0u, 5000u, 33996u };
+    const uint32_t tw_ok[3] = { 10u, 10u, 10u };
+    const uint32_t tg_ok[3] = { 4990u, 28986u, 0u };
+    CHECK(strobe_live_watch_plan(tr_ok, tw_ok, tg_ok, 3u, 34017u, STROBE_LIVE_WATCH_MAX_US, &wp));
+    CHECK(!wp.full_burst && wp.n_watched == 2u && wp.next_unwatched_rise_us == 34000u);
     CHECK(!strobe_live_watch_plan(pr, pw, pg, 6u, 145020u, 0u, &wp));
 
     // 5. Boundary-straddling pulse in strobe_live_measure_window():

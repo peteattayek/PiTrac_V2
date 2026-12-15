@@ -1690,22 +1690,41 @@ the status and raw no-ball record. Keep `detect` disarmed and `path 0.00 mm`; do
 
 #### 1d. Pilot waveform before comparator statistics
 
-The next record is a **single ball waveform**, with a trigger chosen from the measured
-background, HPF HOLD immediately before release, and steady beam/rail/load. Use a scope
-with a sufficiently long record, or a **single-channel ADC5 triggered capture at 100 ksps**.
-The existing 16384-sample capture buffer then holds **163.84 ms**, versus only **32.768 ms**
-at its 500 ksps default; 25 % pre-trigger gives **40.96 ms before / 122.88 ms after**.
-No new capture firmware is needed. **The first pilot is complete** (2026-09-18):
+> **Current firmware: use an external scope for this rail-up pilot.** The switched
+> +5 V rail must stay up for the optical measurement. While latched, the supply
+> monitor allows at most **200 ms** for timeout plus capture. Even the shortest
+> CLI trigger timeout is 1 s. Both historical `capture trig 5 64 100000 25 10`
+> commands below now return `REFUSED: triggered capture (timeout 10 s + 153.6 ms window)`
+> on FW 1.77, **not** `armed:`, `NO TRIGGER` or a waveform. A refusal is not a
+> passed control. Do not bypass the guard or turn the rail off to run this pilot.
+
+The target is a **single ball waveform**, with a trigger chosen from the measured
+background, HPF HOLD immediately before release, and steady beam/rail/load.
+For comparison, **when capture is permitted**, FW 1.77 `capture trig` returns
+15360 samples (1024 of the 16384 ring slots reserved for DMA stopping). That is
+**153.6 ms at 100 ksps** versus **30.72 ms at 500 ksps**. At 100 ksps and 25 %
+pre-trigger, the interval is **[−38.4, +115.2) ms** relative to sample 3840:
+
+```
+# capture mask=0x20 n=15360 rate=100000 overran=0 trig=3840 base=<measured>
+# columns: ch5
+```
+
+Expect **15360 rows** then `# end`. This is the record format, not an
+expected response with the rail up.
+
+**The first pilot is complete** (2026-09-18):
 **3.102 V peak, ~22.7 ms FWHM**, no observed clipping, but only **0.198 V ADC headroom**.
 The 10 s no-ball HOLD control also passed. It also exposed an independent **stale-`on`
 power-request bug**, since fixed, flashed and passed BENCH.md Test 6 (2026-09-28); the
-current host suite is 32 tests. See PROGRESS §6 before repeating.
+test results are in PROGRESS §6.
 The standard ring is too short for this pulse at half-height
 threshold; **do not advance directly to the normal 20-pass statistics**.
 Capture-trigger thresholds are **ADC codes relative to baseline**,
 not TP8 volts or the comparator threshold. At nominal 3.3 V full scale, one code is
 **0.806 mV**. Select the actual trigger from the baseline, not an unexplained default.
 
+**Historical board 3 procedure only — not runnable with the rail up on FW 1.77.**
 Keep the comparator timer **disarmed** during this separate capture: it temporarily
 replaces the normal ADC ring. For channel 5 the CLI prints **"Trigger the event now (roll the
 ball)"** (builds before 2026-10-05 said "Make the sound" for every channel): release the ball,
@@ -1783,7 +1802,7 @@ Keep the supply setting, loads, lights and operator position steady, especially 
    "roll the ball"; older builds said "Make the sound" — **do not clap**). Keep hands out of view,
    and do not send another command until `# end` and the prompt, or a timeout/abort.
 
-   **Expected capture shape:**
+   **Historical capture shape:**
 
    ```
    # capture mask=0x20 n=16384 rate=100000 overran=0 trig=4096 base=<measured>
@@ -1791,8 +1810,8 @@ Keep the supply setting, loads, lights and operator position steady, especially 
    ```
 
    followed by **16384 rows** and `# end`. Retain the entire log, even on timeout.
-   A no-trigger ball trial means this 51.6 mV-deviation criterion was not reached during
-   the wait; it is not proof of a dead detector. Note if acquisition began before release.
+   A timeout means no complete triggered window was obtained, not proof of a dead
+   detector. Note if acquisition began before release.
 
 4. On return, restore the baseline and collect status:
 

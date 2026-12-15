@@ -31,6 +31,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 try:
@@ -98,6 +99,24 @@ SENT = re.compile(rb'^capture 0x20 4096 500000 id=0x([0-9a-f]{8})\r$')
 @unittest.skipUnless(STOP_TEST, 'no host build of tests/stop_test: build tests/ first '
                      '(HANDOFF.md section 4), or set PITRAC_STOP_TEST')
 class EndToEnd(unittest.TestCase):
+    def test_triggered_percent_and_latched_window(self):
+        # The console fixture is BENCH_RUNNING: the historical ADC5 pilot is
+        # refused even at 100 ksps. Check what --pre actually sends, not just
+        # whether the reader agrees with the board about that command.
+        for pct in (25, 29, 57, 58):
+            port = BoardPort()
+            argv = ['scope.py', '--port', 'mock', '--channel', '5', '--trig', '64',
+                    '--rate', '100000', '--trig-timeout', '10', '--pre', f'0.{pct}']
+            with self.subTest(pct=pct), mock.patch.object(sys, 'argv', argv), \
+                    mock.patch.object(scope.serial, 'Serial', create=True) as serial_port, \
+                    mock.patch.object(scope.time, 'sleep'), mock.patch('builtins.print'):
+                serial_port.return_value.__enter__.return_value = port
+                with self.assertRaisesRegex(SystemExit, r'REFUSED: triggered capture '
+                                            r'\(timeout 10 s \+ 153\.6 ms window\) exceeds the 200 ms'):
+                    scope.main()
+                self.assertTrue(port.sent.startswith(f'capture trig 5 64 100000 {pct} 10 id='.encode()),
+                                port.sent)
+
     def test_scope_capture_whole(self):
         port = BoardPort()
         header, columns, rows = scope.read_capture_on(port, 0x20, 4096, 500000, timeout=5.0)
@@ -403,14 +422,23 @@ class Reader(unittest.TestCase):
     def test_v116_f3_triggered(self):
         req = scope.Request.triggered(5, 80, 500000, 25, 30, ident=ID)
         self.assertEqual(req.command, 'capture trig 5 80 500000 25 30 id=0x1a2b3c4d')
-        rows = [str(i & 0xFFF) for i in range(16384)]
-        head = '# capture mask=0x20 n=16384 rate=500000 overran=0 trig=4096 base=100 id=1a2b3c4d'
-        # V141-N2: 16,384-sample complete record ends with '# end' (returns immediately
-        # when parsed); give generous budget so host CPU scheduling load never flakes it.
+        self.assertEqual((req.n, req.trig_at), (15360, 3840))
+        rows = [str(i & 0xFFF) for i in range(15360)]
+        head = '# capture mask=0x20 n=15360 rate=500000 overran=0 trig=3840 base=100 id=1a2b3c4d'
+        # V141-N2 / 1.77 FW-1: 15,360-sample complete triggered record ends with '# end'
+        # (returns immediately when parsed); give generous budget so host CPU scheduling
+        # load never flakes it.
         h, _, r = self.read(head, COLS1, *rows, '# end', req=req, timeout=5.0)
-        self.assertEqual((h['trig'], len(r)), ('4096', 16384))
-        self.rejected(r'without a usable trig', head.replace('trig=4096 ', ''), req=req)
-        self.rejected(r'trigger at 16384', head.replace('trig=4096', 'trig=16384'), req=req)
+        self.assertEqual((h['trig'], len(r)), ('3840', 15360))
+        self.rejected(r'without a usable trig', head.replace('trig=3840 ', ''), req=req)
+        self.rejected(r'trigger at 15360', head.replace('trig=3840', 'trig=15360'), req=req)
+        # 1.77 FW-1 regression: reject mismatched want (e.g. legacy 16384) and trig headers.
+        self.rejected(r'declares 16384 samples where this request makes 15360',
+                      head.replace('n=15360', 'n=16384'), req=req)
+        self.rejected(r'declares 15359 samples where this request makes 15360',
+                      head.replace('n=15360', 'n=15359'), req=req)
+        self.rejected(r'trigger at 4096, where .* puts it at 3840',
+                      head.replace('trig=3840', 'trig=4096'), req=req)
 
     def test_v141_n2_subsecond_timeout_message(self):
         # Subsecond timeouts MUST format accurately (e.g. '0.15 s', never '0 s').
@@ -419,18 +447,18 @@ class Reader(unittest.TestCase):
 
     def test_v117_n3_trigger_and_baseline(self):
         # The 1.17 review's fixture: a whole, tagged 25 % pre-trigger record with trig=1
-        # and base=9999, which 1.17 returned. The firmware puts this trigger at 4096, and a
-        # baseline is a 12-bit code.
+        # and base=9999, which 1.17 returned. From 1.77 (FW-1), triggered captures return
+        # 15360 samples and put 25 % trigger at 3840, and a baseline is a 12-bit code.
         req = scope.Request.triggered(5, 80, 500000, 25, 30, ident=ID)
-        head = '# capture mask=0x20 n=16384 rate=500000 overran=0 trig=1 base=9999 id=1a2b3c4d'
-        self.rejected(r'trigger at 1, where .* puts it at 4096', head, req=req)
+        head = '# capture mask=0x20 n=15360 rate=500000 overran=0 trig=1 base=9999 id=1a2b3c4d'
+        self.rejected(r'trigger at 1, where .* puts it at 3840', head, req=req)
         self.rejected(r'baseline 9999 is not an ADC code',
-                      head.replace('trig=1', 'trig=4096'), req=req)
-        self.rejected(r'baseline -1 is not', head.replace('trig=1', 'trig=4096')
+                      head.replace('trig=1', 'trig=3840'), req=req)
+        self.rejected(r'baseline -1 is not', head.replace('trig=1', 'trig=3840')
                       .replace('9999', '-1'), req=req)
         # The offset as adc_capture_triggered() rounds it, in single precision.
         offsets = {p: scope.Request.triggered(5, 80, 500000, p, 30).trig_at for p in (0, 10, 25, 33, 90)}
-        self.assertEqual(offsets, {0: 0, 10: 1638, 25: 4096, 33: 5406, 90: 14745})
+        self.assertEqual(offsets, {0: 0, 10: 1536, 25: 3840, 33: 5068, 90: 13824})
 
     def test_the_firmware_rounding(self):
         # adc_capture()'s count: cut to the buffer, then to whole rows.

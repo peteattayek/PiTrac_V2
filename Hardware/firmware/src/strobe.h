@@ -85,6 +85,15 @@ typedef enum {
 
 const char *strobe_gate_seen_text(strobe_gate_seen_t g);
 
+#define STROBE_TAIL_CUT_NONE      0u
+#define STROBE_TAIL_CUT_RETARGET  1u
+#define STROBE_TAIL_CUT_LATE      2u
+#define STROBE_TAIL_CUT_CAM_DONE  3u
+#define STROBE_TAIL_CUT_SUPPLY    4u
+#define STROBE_TAIL_CUT_LAUNCH    5u   // launch refused/cancelled (incl. missing load proof; see live_exit)
+#define STROBE_TAIL_CUT_IRQ_END   6u
+#define STROBE_TAIL_CUT_HW_VETO   7u
+
 typedef struct {
     bool               valid;          // false until the first run attempt
     bool               live;           // fired in live mode, with ADC0 readback
@@ -108,6 +117,7 @@ typedef struct {
     // Camera-gated only (Phase 7 / WP5): the gate, as the stopped engine showed it.
     strobe_gate_seen_t gate;
     bool               live_fired;     // F7: true iff live firing reached/passed first rising edge
+    uint8_t            tail_cut_reason;// v1.76: Phase B cut sub-reason (STROBE_TAIL_CUT_*)
 } strobe_result_t;
 
 // Validate, check admission, then run one uniform burst on PIO0 SM0, DMA-fed,
@@ -198,7 +208,7 @@ bool strobe_gated_arm_profile_live(const strobe_profile_t *p, uint32_t gate_wind
 
 // Inform the live gated readback FSM of the exact physical FIRE timestamp
 // (`cam.t_start_us + fire_offset_us`) once the camera handshake reports READY/DONE.
-// Computes the D3 watched-window plan (first 30 ms watched, tail up to 150 ms
+// Computes the D3 watched-window plan (first 28 ms watched, tail up to 150 ms
 // unwatched). Returns false and aborts cleanly (zero fire or immediate cut,
 // ADC IDLE, live_exit(READBACK)) if insufficient ring headroom remains.
 bool strobe_gated_note_fire(uint64_t t_fire_us);
@@ -320,6 +330,7 @@ typedef struct {
 } strobe_live_shot_t;
 
 const strobe_live_shot_t *strobe_live_last(void);
+uint8_t                   strobe_tail_cut_reason(void);
 
 // The ADC0 record of the most recent live firing, oldest first, 2 us apart.
 size_t   strobe_live_wave(const uint16_t **samples);

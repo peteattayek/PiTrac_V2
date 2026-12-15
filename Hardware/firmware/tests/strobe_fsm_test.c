@@ -135,6 +135,7 @@ void pio_sm_set_enabled(PIO p, uint sm, bool en) {
 }
 void pio_sm_clear_fifos(PIO p, uint sm) { g_sm[blk(p)][sm].tx = 0; g_sm[blk(p)][sm].rx_n = 0; }
 void pio_sm_restart(PIO p, uint sm) { (void)p; (void)sm; }   // the PC is NOT reset (datasheet)
+void pio_sm_clkdiv_restart(PIO p, uint sm) { (void)p; (void)sm; }
 uint pio_encode_jmp(uint addr) { return addr & 31u; }        // JMP always: opcode 000, cond 000
 void pio_sm_exec(PIO p, uint sm, uint instr) {
     if ((instr >> 13) == 0u) g_sm[blk(p)][sm].pc = instr & 31u;     // only jmps are exec'd

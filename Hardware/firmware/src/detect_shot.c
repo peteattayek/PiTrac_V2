@@ -2260,6 +2260,7 @@ bool detect_mic_tracker_feed_batch(detect_mic_tracker_t *tr,
         if (tr->ready) {
             const uint16_t base = (uint16_t)((tr->dc_mean_q4 + 8u) / 16u);
             const uint16_t dev  = (v >= base) ? (uint16_t)(v - base) : (uint16_t)(base - v);
+            if (dev > tr->max_dev) tr->max_dev = dev;
             const uint64_t t_k  = t_first_us + (((uint64_t)k * 1000000ull) / (uint64_t)rate_hz);
 
             switch ((detect_mic_state_t)tr->state) {

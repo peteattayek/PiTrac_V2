@@ -275,12 +275,13 @@ static bool lut_all_134_present_bins(void) {
     CHECK(r_miss.lut_bin == STROBE_LUT_NO_BIN && r_miss.lut_attempted_bin == 96u);
     CHECK(r_miss.profile.count == 8u && r_miss.profile.t_rise_us[7] == 21800u);
 
-    // Check bin 4 (5 pulses, 67.1 ms aperiodic span) passes both dry and D3 live 150 ms validation (WP5).
+    // Check bin 4 (5 pulses, 67.1 ms nominal + 5.496 ms Phase B tail slack at 28 ms watch = 72.596 ms)
+    // passes both dry and D3 live 150 ms validation (WP5).
     cfg.require_slot0 = true;
     strobe_pattern_result_t r4;
     CHECK(strobe_build_pattern(&cfg, 4.0f, &r4) == STROBE_PLAN_OK);
     CHECK(!r4.used_fallback && r4.profile.count == 5u);
-    CHECK(r4.profile.span_us == 67100u);
+    CHECK(r4.profile.span_us == 72596u);
     CHECK(strobe_validate_live_profile(&r4.profile, STROBE_SW_MAX_US) == STROBE_BURST_OK);
 
     // Exercise unchanged strobe_build_pattern() defensive EMPTY / WIDTH / NO_SLOT0 paths.
@@ -330,7 +331,7 @@ static bool pattern_modes_all_five(void) {
     CHECK(res.profile.width_us[2] == 50u && res.profile.width_us[7] == 50u);
     CHECK(strobe_validate_live_profile(&res.profile, STROBE_SW_MAX_US) == STROBE_BURST_OK);
 
-    // 3. UPSTREAM driver (8 pulses, 21.8 ms, fits live 30 ms) and putter (6 pulses, 145 ms, D3 live 150 ms).
+    // 3. UPSTREAM driver (8 pulses, 21.8 ms, fits live 28 ms) and putter (6 pulses, 145 ms, D3 live 150 ms).
     strobe_pattern_cfg_default(&cfg, STROBE_PAT_UPSTREAM);
     cfg.upstream_kind = STROBE_UPSTREAM_DRIVER;
     CHECK(strobe_build_pattern(&cfg, 0.0f, &res) == STROBE_PLAN_OK);
@@ -684,10 +685,13 @@ static bool v169_item4_aperiodic_positions_and_10us_defaults(void) {
           res.profile.t_rise_us[2] == 3800u && res.profile.t_rise_us[3] == 7000u &&
           res.profile.t_rise_us[4] == 8933u);
 
-    // At 9.0 m/s: total span 268 mm / 9.0 = 29,778 us -> all 5 pulses fit inside 30 ms watched window!
-    CHECK(strobe_build_pattern(&cfg, 9.0f, &res) == STROBE_PLAN_OK);
-    CHECK(res.profile.count == 5u && res.profile.t_rise_us[4] == 29778u &&
+    // At 10.0 m/s: total span 268 mm / 10.0 = 26,800 us -> all 5 pulses fit inside 28 ms watched window!
+    CHECK(strobe_build_pattern(&cfg, 10.0f, &res) == STROBE_PLAN_OK);
+    CHECK(res.profile.count == 5u && res.profile.t_rise_us[4] == 26800u &&
           res.profile.span_us < STROBE_LIVE_WATCH_MAX_US);
+    // At 9.0 m/s: nominal pulse 4 at 29,778 us >= 28 ms is automatically shifted to 33,996 us for 6 ms tail slack.
+    CHECK(strobe_build_pattern(&cfg, 9.0f, &res) == STROBE_PLAN_OK);
+    CHECK(res.profile.count == 5u && res.profile.t_rise_us[4] == 33996u);
 
     // Skipped leading slots in strobe_profile_from_nonuniform_slots preserve cumulative 114 mm offset.
     {
@@ -826,7 +830,7 @@ static bool v171_rigid_pod_12deg_lut_invariants(void) {
 
     CHECK(nearf(max_charge_mc, 2.880f));
     CHECK(max_charge_mc <= BURST_CHARGE_MAX_MC);
-    CHECK(max_dur_us == 67111u);
+    CHECK(max_dur_us == 72607u); // bin 4 @ 4 m/s: 67,111 us nominal + 5,496 us tail slack at 28 ms watch (6 ms min slack)
     CHECK(max_dur_us <= STROBE_LIVE_SPAN_MAX_US);
     CHECK(min_gap_us == 553u); // bin 95 @ 96 m/s: llround(54000 / 96) - 10 = 563 - 10 = 553 us
     CHECK(min_gap_us >= STROBE_MIN_GAP_US);

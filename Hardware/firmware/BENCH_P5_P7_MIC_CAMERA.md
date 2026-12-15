@@ -116,9 +116,14 @@ python tools\scope.py --port COM7 --channel 7 --samples 8000 --volts
 >
 > 🔵 **It runs the DMA continuously and stops it AFTER the trigger**, so the buffer holds
 > the baseline and the leading edge -- the part an onset detector has to be tuned on, and the
-> part a start-on-command capture can never contain. 25 % of the window is pre-trigger by
-> default: **8.2 ms at the 500 ksps default, 16.4 ms at 250 ksps.** `t = 0` is the trigger in
-> both the plot and the CSV.
+> part a start-on-command capture can never contain. 25 % of the 15360-sample window (16384
+> minus 1024 ring slots of DMA stopping headroom from FW 1.77) is pre-trigger by
+> default: **7.7 ms at the 500 ksps default, 15.4 ms at 250 ksps.** `t = 0` is the trigger in
+> both the plot and the CSV. Use this `scope.py --trig` with **FW 1.77**: it rejects
+> the older 16384-sample triggered format. Require `overran=0` for measurements;
+> `overran=1` can also mean a conversion error in the returned window, not just
+> FIFO overflow. The stopping margin is finite: more than 1024 extra samples
+> invalidates the capture.
 >
 > Starting thresholds: **60-80** codes for a snap, **150** for a clap, **400+** for a ball.
 >
@@ -144,6 +149,14 @@ Run the capture for each and keep the CSV (`--csv`):
 
 ⚠ **Keep the clipped/unclipped judgement.** The onset detector's threshold is meaningless if
 the signal it is tuned on was already railed.
+
+**Separate armed diagnostic (FW 1.77):** `shot mic` reports `max_dev` on `mic armed  :`
+for backup and mic-only sessions, not for this USB-only capture. It is the largest
+absolute deviation in ADC codes from the running baseline among valid samples
+processed after mic tracker warmup, including subthreshold and rejected sounds.
+Tracker readiness is not system READY. Unlike `last_pk`, it does not imply an
+accepted onset. It survives a shot or disarm and resets on entry to a new arm
+session, including settling. A zero without tracker readiness is not evidence of silence.
 
 ## ✅ MEASURED -- board 3, 2026-08-31. The front end is healthy.
 

@@ -452,14 +452,37 @@
         </div>
         <div class="flex flex-wrap items-center gap-1.5 text-xs">
           <span class="font-semibold">Trigger Mode A/B (RAM, LM stopped):</span>
+          <label class="inline-flex items-center gap-1">
+            <span class="opacity-75">path (mm)</span>
+            <input type="number" id="v4-trig-opt-path-mm" class="input input-bordered input-xs w-20 font-mono" value="38.0" min="20.0" max="60.0" step="0.5" title="Optical beam path length in mm (20.0..60.0)" />
+          </label>
+          <label class="inline-flex items-center gap-1">
+            <span class="opacity-75">gaps</span>
+            <select id="v4-trig-opt-gaps" class="select select-bordered select-xs font-mono" title="Optical SHORT gap table preset">
+              <option value="alt_56" selected>alt_56 [56,98,65,79]</option>
+              <option value="alt_53">alt_53 [53,99,64,78]</option>
+              <option value="wide_halfball">wide_halfball [64,72,108,68]</option>
+              <option value="default">default</option>
+            </select>
+          </label>
           <button type="button" class="btn btn-xs btn-outline btn-primary" id="v4-trig-opt-btn" onclick="configureTriggerMode('optical')">
-            2a: Optical-Only (40.79 mm, mic=off)
+            2a: Optical-Only (SHORT 5×20 µs)
           </button>
+          <button type="button" class="btn btn-xs btn-outline" id="v4-trig-opt-lut-btn" onclick="configureTriggerMode('optical_lut')">
+            2a-LUT: Optical-Only (LUT, default gaps — slow putts &lt; 4.5 mph)
+          </button>
+          <label class="inline-flex items-center gap-1">
+            <span class="opacity-75">preset</span>
+            <select id="v4-trig-mic-preset" class="select select-bordered select-xs font-mono" title="Audio-only MIC_ONLY pattern preset">
+              <option value="t1_a_20us" selected>t1_a_20us (13×20 µs)</option>
+              <option value="t1_a">t1_a (13×10 µs)</option>
+            </select>
+          </label>
           <button type="button" class="btn btn-xs btn-outline btn-secondary" id="v4-trig-mic-btn" onclick="configureTriggerMode('mic_only')">
-            2b: Audio-Only T1-A (1.74 beam=off)
+            2b: Audio-Only (1.74+ beam=off)
           </button>
         </div>
-        <p class="text-xs opacity-70">Read path, hand, pattern, HPF, clipping and mic mode with shot cfg. Beam shows the pin setting, not proof of LIVE duty. The supervised commands below can disarm.</p>
+        <p class="text-xs opacity-70">Use SHORT for ≥ 4.5 mph and 2a-LUT for slow putts (&lt; 4.5 mph). SHORT requests five pulses; firmware can adjust gaps or drop pulses to stay within 150 ms (four at 4.5 mph). Check the shot report for scheduled pulses. Read path, hand, pattern, HPF, clipping and mic mode with shot cfg. Beam shows the pin setting, not proof of LIVE duty. The supervised commands below can disarm.</p>
         <div class="flex flex-wrap gap-1.5">
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('id')">id</button>
           <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('stat')">stat</button>

@@ -206,6 +206,8 @@ function _clearBoardStatusIndicators(reasonText) {
   if (gCaps) gCaps.textContent = reasonText || "Status unavailable";
   const micBtn = document.getElementById("v4-trig-mic-btn");
   if (micBtn) micBtn.disabled = true;
+  const micPresetSel = document.getElementById("v4-trig-mic-preset");
+  if (micPresetSel) micPresetSel.disabled = true;
   const sessBtn = document.getElementById("v4-live-session-btn");
   if (sessBtn) sessBtn.disabled = true;
 }
@@ -249,6 +251,8 @@ async function refreshBoardStatus() {
   fw.textContent = `FW ${caps.fw_version_str || "?"} (proto ${caps.protocol || "?"})`;
   const micBtn = document.getElementById("v4-trig-mic-btn");
   if (micBtn) micBtn.disabled = !caps.mic_only_beam_off;
+  const micPresetSel = document.getElementById("v4-trig-mic-preset");
+  if (micPresetSel) micPresetSel.disabled = !caps.mic_only_beam_off;
   const mv = data.raw_status && data.raw_status.mv ? (data.raw_status.mv / 1000).toFixed(3) + " V" : "—";
   rail.textContent = `+5V: ${mv}`;
 
@@ -848,15 +852,74 @@ async function runSafeDiag(diagnostic) {
   refreshBoardStatus();
 }
 
+const V4_OPTICAL_GAPS_LABELS = {
+  alt_56: "alt_56 [56,98,65,79] mm",
+  alt_53: "alt_53 [53,99,64,78] mm",
+  wide_halfball: "wide_halfball [64,72,108,68] mm",
+  default: "default gaps",
+};
+
+const V4_MIC_PRESET_LABELS = {
+  t1_a_20us: "t1_a_20us (13×20 µs)",
+  t1_a: "t1_a (13×10 µs)",
+};
+
 async function configureTriggerMode(kind) {
   const out = document.getElementById("v4-diag-output");
   const isMicOnly = kind === "mic_only";
+  const isOpticalLut = kind === "optical_lut";
   const url = isMicOnly ? "/api/v2/board/configure-mic-only" : "/api/v2/board/configure-optical-pilot";
-  const body = isMicOnly
-    ? { confirm_mic_only: true, preset: "t1_a" }
-    : { confirm_optical_pilot: true, path_hundredths_mm: 4079 };
+
+  let body;
+  let label;
+  let pathMmStr = "38.00";
+  let gapsPreset = "alt_56";
+  let micPreset = "t1_a_20us";
+
+  if (isMicOnly) {
+    const presetEl = document.getElementById("v4-trig-mic-preset");
+    const rawPreset = presetEl && typeof presetEl.value === "string" && presetEl.value ? presetEl.value : "t1_a_20us";
+    micPreset = Object.prototype.hasOwnProperty.call(V4_MIC_PRESET_LABELS, rawPreset) ? rawPreset : "t1_a_20us";
+    body = { confirm_mic_only: true, preset: micPreset };
+    label = `Step 2b Audio-Only ${V4_MIC_PRESET_LABELS[micPreset]} (beam=off)`;
+  } else {
+    const pathEl = document.getElementById("v4-trig-opt-path-mm");
+    // These buttons do not submit a form, so native min/max/step validation never runs.
+    const rawPath = pathEl ? Number(pathEl.value) : 38.0;
+    if (!Number.isFinite(rawPath) || rawPath < 20.0 || rawPath > 60.0 || !Number.isInteger(rawPath * 2)) {
+      if (out) {
+        out.textContent = "Trigger mode config ERROR: Optical path (mm) must be between 20.0 and 60.0 mm in 0.5 mm steps.";
+      }
+      return;
+    }
+    const pathHmm = Math.round(rawPath * 100);
+    pathMmStr = (pathHmm / 100).toFixed(2);
+    if (isOpticalLut) {
+      body = {
+        confirm_optical_pilot: true,
+        path_hundredths_mm: pathHmm,
+        pattern_mode: "lut",
+        gaps_preset: "default",
+      };
+      label = `Step 2a-LUT Optical-Only (LUT, default gaps, ${pathMmStr} mm, mic=off)`;
+    } else {
+      const gapsEl = document.getElementById("v4-trig-opt-gaps");
+      const rawGaps = gapsEl && typeof gapsEl.value === "string" && gapsEl.value ? gapsEl.value : "alt_56";
+      gapsPreset = Object.prototype.hasOwnProperty.call(V4_OPTICAL_GAPS_LABELS, rawGaps) ? rawGaps : "alt_56";
+      body = {
+        confirm_optical_pilot: true,
+        path_hundredths_mm: pathHmm,
+        pattern_mode: "short",
+        short_width_us: 20,
+        short_count: 5,
+        gaps_preset: gapsPreset,
+      };
+      label = `Step 2a Optical-Only (SHORT 5×20 µs, ${V4_OPTICAL_GAPS_LABELS[gapsPreset]}, ${pathMmStr} mm, mic=off)`;
+    }
+  }
+
   if (out) {
-    out.textContent = `Configuring ${isMicOnly ? "Step 2b Audio-Only T1-A (beam=off)" : "Step 2a Optical-Only (40.79 mm, mic=off)"} in RAM…`;
+    out.textContent = `Configuring ${label} in RAM…`;
   }
   const { data } = await fetchJson(url, {
     method: "POST",
@@ -870,8 +933,10 @@ async function configureTriggerMode(kind) {
       const d = data.data || {};
       const lines = [
         isMicOnly
-          ? `Configured 2b MIC_ONLY (${d.preset || "t1_a"}, beam_off=${Boolean(d.beam_off)}):`
-          : `Configured 2a OPTICAL_ONLY (40.79 mm, mic=off):`,
+          ? `Configured 2b MIC_ONLY (${d.preset || micPreset}, beam_off=${Boolean(d.beam_off)}):`
+          : isOpticalLut
+            ? `Configured 2a-LUT OPTICAL_ONLY (mode=lut, default gaps, ${pathMmStr} mm, mic=off):`
+            : `Configured 2a OPTICAL_ONLY (mode=short, 5×20 µs requested, ${V4_OPTICAL_GAPS_LABELS[gapsPreset]}, ${pathMmStr} mm, mic=off). Check scheduled pulses in the shot report:`,
         d.output || "",
       ];
       if (d.custom_output) lines.push(d.custom_output);

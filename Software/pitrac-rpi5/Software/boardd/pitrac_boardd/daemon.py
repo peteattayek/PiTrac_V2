@@ -149,8 +149,35 @@ T1_A_CUSTOM_COMMANDS: Tuple[Tuple[str, str], ...] = (
         r"^custom\s*:\s*count=13\s+span=34870 us\b.*34860\(10\)",
     ),
 )
+# Check the entire planned pulse list, not just its span and last pulse.
+_T1_A_RISES_US = (0, 820, 1630, 2690, 3890, 5900, 8430, 10250, 12600, 17240, 20660, 27620, 34860)
+_T1_A_20US_READBACK = (
+    r"\A\s*custom\s*:\s*count=13\s+span=34880 us\s+charge=\d+\.\d+ mC\s+t_rise="
+    + re.escape(",".join(f"{rise}(20)" for rise in _T1_A_RISES_US))
+    + r" us\s*\Z"
+)
+# Low gaps = rise_interval - 20 us, split into < 96-char ticketed CLI lines.
+T1_A_20US_CUSTOM_COMMANDS: Tuple[Tuple[str, str], ...] = (
+    (
+        "shot pat custom 20 800 20 790 20 1040 20 1180 20 1990 20",
+        r"^custom\s*:\s*count=6\b",
+    ),
+    (
+        "shot pat custom add 2510 20 1800 20 2330 20 4620 20",
+        r"^custom\s*:\s*count=10\b",
+    ),
+    (
+        "shot pat custom add 3400 20 6940 20 7220 20",
+        _T1_A_20US_READBACK,
+    ),
+)
 T1_OPT_GAPS_COMMAND = "shot pat gaps 40 58 58 58"
-MIC_ONLY_PRESETS = frozenset({"t1_a", "driver", "iron", "wedge", "short", "mixed", "putter"})
+WIDE_HALFBALL_GAPS_COMMAND = "shot pat gaps 64 72 108 68"
+ALT_56_GAPS_COMMAND = "shot pat gaps 56 98 65 79"
+ALT_53_GAPS_COMMAND = "shot pat gaps 53 99 64 78"
+OPTICAL_GAPS_PRESETS = frozenset({"default", "t1_opt", "wide_halfball", "alt_56", "alt_53"})
+OPTICAL_PATTERN_MODES = frozenset({"lut", "short"})
+MIC_ONLY_PRESETS = frozenset({"t1_a", "t1_a_20us", "driver", "iron", "wedge", "short", "mixed", "putter"})
 _MIC_ONLY_LIVE_ACK_RE = re.compile(
     r"^shot SETTLING \(LIVE, mic warmup, detection beam OFF\)\.\s*$",
     re.MULTILINE,
@@ -1152,15 +1179,38 @@ class BoardDaemonCore:
 
     def _configure_optical_pilot_locked(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Set the optical-only pilot in RAM while the supervised owner holds the UART lock."""
-        allowed_keys = {"path_hundredths_mm", "confirm_optical_pilot", "gaps_preset"}
-        path = params.get("path_hundredths_mm")
+        allowed_keys = {
+            "path_hundredths_mm",
+            "confirm_optical_pilot",
+            "gaps_preset",
+            "pattern_mode",
+            "short_width_us",
+            "short_count",
+        }
+        path = params.get("path_hundredths_mm", 3800)
         gaps_preset = params.get("gaps_preset")
+        pattern_mode = params.get("pattern_mode")
+        short_width_us = params.get("short_width_us")
+        short_count = params.get("short_count")
         if (not set(params).issubset(allowed_keys)
                 or params.get("confirm_optical_pilot") is not True
                 or type(path) is not int or not 1 <= path <= 100000):
             raise LeaseError("INVALID_PARAMS", "Confirm optical pilot and supply 1..100000 hundredths of a mm")
-        if gaps_preset is not None and (not isinstance(gaps_preset, str) or gaps_preset not in ("default", "t1_opt")):
-            raise LeaseError("INVALID_PARAMS", "gaps_preset must be 'default' or 't1_opt'")
+        if gaps_preset is not None and (not isinstance(gaps_preset, str) or gaps_preset not in OPTICAL_GAPS_PRESETS):
+            raise LeaseError("INVALID_PARAMS", f"gaps_preset must be one of: {', '.join(sorted(OPTICAL_GAPS_PRESETS))}")
+        if pattern_mode is not None and (not isinstance(pattern_mode, str) or pattern_mode not in OPTICAL_PATTERN_MODES):
+            raise LeaseError("INVALID_PARAMS", "pattern_mode must be 'lut' or 'short'")
+        if pattern_mode != "short" and (short_width_us is not None or short_count is not None):
+            raise LeaseError("INVALID_PARAMS", "short_width_us and short_count are only valid when pattern_mode == 'short'")
+        eff_short_w: Optional[int] = None
+        eff_short_count: Optional[int] = None
+        if pattern_mode == "short":
+            eff_short_w = 20 if short_width_us is None else short_width_us
+            eff_short_count = 5 if short_count is None else short_count
+            if type(eff_short_w) is not int or not (5 <= eff_short_w <= 100):
+                raise LeaseError("INVALID_PARAMS", "short_width_us must be integer 5..100 us")
+            if type(eff_short_count) is not int or not (2 <= eff_short_count <= 10):
+                raise LeaseError("INVALID_PARAMS", "short_count must be integer 2..10 pulses")
         self._preflight_supervised_config_locked()
         if not self._capabilities.shot_mic_telemetry:
             raise LeaseError("CAPABILITY_UNAVAILABLE", "Optical pilot requires firmware 1.72 or newer")
@@ -1177,15 +1227,58 @@ class BoardDaemonCore:
         self._invalidate_live_attestation_locked()
         self._live_applied_beam_duty_pct = None
         mm = f"{path // 100}.{path % 100:02d}"
-        if gaps_preset == "t1_opt":
+        if gaps_preset == "alt_56":
+            checked(ALT_56_GAPS_COMMAND, r"\A\s*gaps\(4\) *: +56\.0 +98\.0 +65\.0 +79\.0 mm\s*\Z")
+        elif gaps_preset == "alt_53":
+            checked(ALT_53_GAPS_COMMAND, r"\A\s*gaps\(4\) *: +53\.0 +99\.0 +64\.0 +78\.0 mm\s*\Z")
+        elif gaps_preset == "wide_halfball":
+            checked(WIDE_HALFBALL_GAPS_COMMAND, r"^gaps\(\d+\)\s*:\s*64\.0\s+72\.0\s+108\.0\s+68\.0\b")
+        elif gaps_preset == "t1_opt":
             checked(T1_OPT_GAPS_COMMAND, r"^gaps\(\d+\)\s*:\s*40\.0\s+58\.0\s+58\.0\s+58\.0\b")
         elif gaps_preset == "default":
-            checked("shot pat gaps default", r"^gaps\(\d+\)\s*:")
+            checked(
+                "shot pat gaps default",
+                r"^gaps\(9\)\s*:\s*54\.0\s+60\.0\s+96\.0\s+58\.0\s+82\.0\s+64\.0\s+90\.0\s+56\.0\s+76\.0 mm\s*$",
+            )
+        if pattern_mode == "short":
+            checked(
+                f"shot pat short_count {eff_short_count}",
+                rf"^shot param updated \(runtime-only\):\s*short_count={eff_short_count}\b",
+            )
+            checked(
+                f"shot pat short_w {eff_short_w}",
+                rf"^shot param updated \(runtime-only\):\s*short_w={eff_short_w}\b",
+            )
+            # 0 selects the aperiodic gap table instead of uniform spacing (force_uniform=false).
+            checked(
+                "shot pat short_spacing_mm 0",
+                r"^shot param updated \(runtime-only\):\s*short_spacing_mm=0(?:\.0+)?\s*$",
+            )
+        if pattern_mode is not None:
+            # Firmware 1.74 stages mode in RAM as a saveable field, unlike clip. Never issue cfg save.
+            checked(f"shot cfg mode {pattern_mode}", r"^shot cfg updated \(use 'cfg save' when quiet to persist\)\.\s*$")
         checked("shot cfg clip hybrid", r"^shot cfg updated \(runtime-only; not persisted in flash\)\.")
         checked("shot mic off", r"^shot mic updated \(runtime-only\): off\b")
         checked(f"detect path {mm}", rf"^beam path <- {re.escape(mm)} mm\s*$")
-        result = checked("shot cfg", rf"^shot cfg\s*:.*\bclip=hybrid\b.*\bmic=off path={re.escape(mm)} mm\s*$")
-        return {"ok": True, "data": result}
+        if pattern_mode is not None:
+            cfg_pattern = (
+                rf"^shot cfg\s*:.*\bmode={re.escape(pattern_mode)}\b"
+                rf".*\bclip=hybrid\b.*\bmic=off path={re.escape(mm)} mm\s*$"
+            )
+        else:
+            cfg_pattern = rf"^shot cfg\s*:.*\bclip=hybrid\b.*\bmic=off path={re.escape(mm)} mm\s*$"
+        result = checked("shot cfg", cfg_pattern)
+        data: Dict[str, Any] = {
+            **result,
+            "path_hundredths_mm": path,
+            "gaps_preset": gaps_preset,
+            "pattern_mode": pattern_mode,
+        }
+        if pattern_mode == "short":
+            data["short_width_us"] = eff_short_w
+            data["short_count"] = eff_short_count
+            data["short_spacing_mm"] = 0
+        return {"ok": True, "data": data}
 
     def _configure_mic_only_locked(self, params: Dict[str, Any]) -> Dict[str, Any]:
         """Configure Firmware 1.74 genuine beam-off MIC_ONLY (+ optional T1-A CUSTOM pattern) in RAM."""
@@ -1227,10 +1320,13 @@ class BoardDaemonCore:
         self._invalidate_live_attestation_locked()
         self._live_applied_beam_duty_pct = None
 
-        pat_name = "custom" if preset == "t1_a" else preset
+        pat_name = "custom" if preset in ("t1_a", "t1_a_20us") else preset
         custom_out = ""
         if preset == "t1_a":
             for cmd, pat in T1_A_CUSTOM_COMMANDS:
+                checked(cmd, pat)
+        elif preset == "t1_a_20us":
+            for cmd, pat in T1_A_20US_CUSTOM_COMMANDS:
                 checked(cmd, pat)
         checked(
             f"shot mic only {pat_name}",
@@ -1250,6 +1346,9 @@ class BoardDaemonCore:
                 "shot pat custom",
                 r"^custom\s*:\s*count=13\s+span=34870 us\b.*34860\(10\)",
             )
+            custom_out = cust_res["output"]
+        elif preset == "t1_a_20us":
+            cust_res = checked("shot pat custom", _T1_A_20US_READBACK)
             custom_out = cust_res["output"]
         return {
             "ok": True,

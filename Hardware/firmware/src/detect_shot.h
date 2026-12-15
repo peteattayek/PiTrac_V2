@@ -537,6 +537,7 @@ typedef struct {
     uint16_t         blk_max;        // max code in current block
     uint16_t         quiet_run;      // consecutive < thr_pre samples in RISING/COOLDOWN
     uint16_t         last_peak_dev;  // peak dev of most recent accepted onset
+    uint16_t         max_dev;        // max |v - base| over valid samples after ready==true (retained across overrun)
     uint32_t         blk_sum;        // sum(v) in current block
     uint64_t         blk_sum_sq;     // sum(v^2) in current block
     uint64_t         expected_group; // chronological group continuity check

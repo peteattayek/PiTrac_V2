@@ -4104,7 +4104,7 @@ class WP6ShotReport(unittest.TestCase):
         self.assertIn('6 (LIVE)', out)
         self.assertIn('peak= 8920 mA', out)
         self.assertIn('peak= 8980 mA', out)
-        self.assertIn('peak=unwatched (>30 ms)', out)
+        self.assertIn('peak=unwatched (>28 ms)', out)
 
         rc, out, err = main_in_process(['shot-last', '--json'], board, clock)
         self.assertEqual((rc, err), (0, ''))

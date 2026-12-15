@@ -16,8 +16,8 @@ _Static_assert(STROBE_PROFILE_MAX_PULSES == STROBE_BURST_MAX_PULSES,
 _Static_assert(STROBE_D8_PULSE0_US >= STROBE_MIN_WIDTH_US &&
                STROBE_D8_PULSE0_US <= STROBE_SW_MAX_US,
                "D8 default pulse width out of range");
-_Static_assert(STROBE_LIVE_WATCH_MAX_US == 30000u,
-               "live watched window must stay 30 ms to fit 32.768 ms ADC0 ring");
+_Static_assert(STROBE_LIVE_WATCH_MAX_US == 28000u,
+               "live watched window must stay 28 ms to fit 31.5 ms BURST hard stop with switch + cam margin");
 _Static_assert(STROBE_LIVE_SPAN_MAX_US == 150000u,
                "D3 live span limit is 150 ms (WP5)");
 _Static_assert(STROBE_LUT_SPACING_UM == STROBE_FREEZE_SPACING_UM,
@@ -773,9 +773,9 @@ strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
         uint8_t flags = entry ? entry->flags : STROBE_LUT_F_MISSING;
         out->lut_flags = flags;
 
-        // 1.72-C / 1.73: Low-speed putts inside [p_vmin, p_vmax) route cleanly
+        // 1.72-C / 1.73 / 1.75: Low-speed putts inside [p_vmin, p_vmax) route cleanly
         // to the 6-pulse upstream putter pattern (145 ms span <= 150 ms D3 live
-        // limit, 2 watched + 4 Phase B tail pulses with 5 ms slack).
+        // limit, 2 watched + 4 Phase B tail pulses with 7 ms slack at 28 ms watch).
         if (speed_mps >= p_vmin && speed_mps < p_vmax) {
             uint32_t pw = cfg->long_width_us ? cfg->long_width_us : STROBE_PUTTER_WIDTH_US;
             out->lut_bin              = STROBE_LUT_NO_BIN;

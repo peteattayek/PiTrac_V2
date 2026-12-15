@@ -1290,7 +1290,17 @@ static void RunBoardV4SessionLoop() {
         }
         return true;
     };
-    hooks.spin_predict_on_bundle = [&spin_predictor, prepare_equal_spin_crops](
+    auto camera_spin_z_range = [&rig, &scfg](CameraRole role) -> SpinZRangeDeg {
+        const Mat3d R_wc = (role == CameraRole::kCam0)
+            ? rig.R_world_from_cam0
+            : MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+        if (!rig.world_registered || !IsValidProperRotationMatrix(R_wc)) {
+            return SpinZRangeDeg{-108.0, 108.0};
+        }
+        return ComputeCameraSpinZRangeDeg(
+            MatMul(R_wc, SpinSurfaceToOpticalBasis()), scfg.pipeline_cfg.flight_dir_horiz_world);
+    };
+    hooks.spin_predict_on_bundle = [&spin_predictor, prepare_equal_spin_crops, camera_spin_z_range](
         const JoinedShotBundle& bundle,
         CameraRole role,
         const BallDetection2D& det1,
@@ -1311,12 +1321,13 @@ static void RunBoardV4SessionLoop() {
             return sp_out;
         }
 
+        const SpinZRangeDeg z_range = camera_spin_z_range(role);
         cv::Matx33d R_mid = cv::Matx33d::eye();
         const SpinPredictor::Result res = spin_predictor->PredictContinuous(
             crop1, r1, crop2, r2,
             cv::Vec3d(view_offset_1_deg[0], view_offset_1_deg[1], view_offset_1_deg[2]),
             cv::Vec3d(view_offset_2_deg[0], view_offset_2_deg[1], view_offset_2_deg[2]),
-            &R_mid);
+            &R_mid, z_range.z_min_deg, z_range.z_max_deg);
         for (int r = 0; r < 3; ++r) {
             for (int c = 0; c < 3; ++c) {
                 sp_out.R_mid[static_cast<size_t>(r)][static_cast<size_t>(c)] = R_mid(r, c);
@@ -1325,13 +1336,87 @@ static void RunBoardV4SessionLoop() {
         sp_out.ok = std::isfinite(res.match_score) && !res.z_used_fallback &&
                     IsValidProperRotationMatrix(sp_out.R_mid);
         sp_out.match_score = res.match_score;
+        if (res.z_used_fallback && std::isfinite(res.match_score) && res.match_score > -1.0f &&
+            IsValidProperRotationMatrix(sp_out.R_mid)) {
+            sp_out.extra_peaks.push_back(WidePeakCandidate{sp_out.R_mid, res.match_score, false});
+        }
         return sp_out;
+    };
+    hooks.spin_uniqueness_on_bundle = [&spin_predictor, prepare_equal_spin_crops, camera_spin_z_range](
+        const JoinedShotBundle& bundle,
+        CameraRole role,
+        const BallDetection2D& det1,
+        const BallDetection2D& det2,
+        const Vec3d& view_offset_1_deg,
+        const Vec3d& view_offset_2_deg,
+        const Mat3d& candidate_R_mid,
+        float candidate_score) -> SpinUniquenessOutput {
+        SpinUniquenessOutput u_out{};
+        if (!spin_predictor || !spin_predictor->IsInitialized()) return u_out;
+        const std::optional<RawFrame>& opt_frame =
+            (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
+        if (!opt_frame.has_value() || !opt_frame->valid) return u_out;
+        std::vector<uint8_t> buf1, buf2;
+        cv::Mat crop1, crop2;
+        float r1 = 0.0f, r2 = 0.0f;
+        if (!prepare_equal_spin_crops(*opt_frame, det1, det2, buf1, buf2, crop1, crop2, r1, r2)) {
+            return u_out;
+        }
+        cv::Matx33d cand_cv = cv::Matx33d::eye();
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                cand_cv(r, c) = candidate_R_mid[static_cast<size_t>(r)][static_cast<size_t>(c)];
+        const SpinZRangeDeg z_range = camera_spin_z_range(role);
+        float margin = 0.0f;
+        int n_comp = 0;
+        u_out.ok = spin_predictor->EvaluateContinuousWideUniqueness(
+            crop1, r1, crop2, r2,
+            cv::Vec3d(view_offset_1_deg[0], view_offset_1_deg[1], view_offset_1_deg[2]),
+            cv::Vec3d(view_offset_2_deg[0], view_offset_2_deg[1], view_offset_2_deg[2]),
+            cand_cv, candidate_score, &margin, &n_comp, z_range.z_min_deg, z_range.z_max_deg);
+        u_out.peak_margin = margin;
+        u_out.distinct_competitors_evaluated = n_comp;
+        return u_out;
+    };
+    hooks.spin_batch_score_on_bundle = [&spin_predictor, prepare_equal_spin_crops](
+        const JoinedShotBundle& bundle,
+        CameraRole role,
+        const BallDetection2D& det1,
+        const BallDetection2D& det2,
+        const Vec3d& view_offset_1_deg,
+        const Vec3d& view_offset_2_deg,
+        const std::vector<Mat3d>& R_mid_candidates) -> std::vector<float> {
+        std::vector<float> scores(R_mid_candidates.size(), -1.0f);
+        if (!spin_predictor || !spin_predictor->IsInitialized() || R_mid_candidates.empty()) return scores;
+        const std::optional<RawFrame>& opt_frame =
+            (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
+        if (!opt_frame.has_value() || !opt_frame->valid) return scores;
+        std::vector<uint8_t> buf1, buf2;
+        cv::Mat crop1, crop2;
+        float r1 = 0.0f, r2 = 0.0f;
+        if (!prepare_equal_spin_crops(*opt_frame, det1, det2, buf1, buf2, crop1, crop2, r1, r2)) {
+            return scores;
+        }
+        std::vector<cv::Matx33d> cv_cands;
+        cv_cands.reserve(R_mid_candidates.size());
+        for (const auto& rm : R_mid_candidates) {
+            cv::Matx33d m = cv::Matx33d::eye();
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c)
+                    m(r, c) = rm[static_cast<size_t>(r)][static_cast<size_t>(c)];
+            cv_cands.push_back(m);
+        }
+        return spin_predictor->ScoreRotationsAtMidpointBatch(
+            crop1, r1, crop2, r2,
+            cv::Vec3d(view_offset_1_deg[0], view_offset_1_deg[1], view_offset_1_deg[2]),
+            cv::Vec3d(view_offset_2_deg[0], view_offset_2_deg[1], view_offset_2_deg[2]),
+            cv_cands);
     };
     const char* c4_env = std::getenv("PITRAC_V4_ENABLE_C4_FALLBACK");
     const bool enable_c4 = !(c4_env && (*c4_env == '0' || *c4_env == 'f' || *c4_env == 'F'));
     if (enable_c4) {
         GS_LOG_MSG(info, "Board v4 C4 Pass-2 stereo-corroborated wide spin fallback ENABLED");
-        hooks.spin_wide_fallback_on_bundle = [&spin_predictor, prepare_equal_spin_crops](
+        hooks.spin_wide_fallback_on_bundle = [&spin_predictor, prepare_equal_spin_crops, camera_spin_z_range](
             const JoinedShotBundle& bundle,
             CameraRole role,
             const BallDetection2D& det1,
@@ -1358,13 +1443,14 @@ static void RunBoardV4SessionLoop() {
                         seed_cv(r, c) = (*seed_R_mid)[static_cast<size_t>(r)][static_cast<size_t>(c)];
                 seed_ptr = &seed_cv;
             }
+            const SpinZRangeDeg z_range = camera_spin_z_range(role);
             cv::Matx33d R_mid = cv::Matx33d::eye();
             float margin = 0.0f;
             const SpinPredictor::Result res = spin_predictor->PredictContinuousWideFallback(
                 crop1, r1, crop2, r2,
                 cv::Vec3d(view_offset_1_deg[0], view_offset_1_deg[1], view_offset_1_deg[2]),
                 cv::Vec3d(view_offset_2_deg[0], view_offset_2_deg[1], view_offset_2_deg[2]),
-                &R_mid, &margin, seed_ptr);
+                &R_mid, &margin, seed_ptr, z_range.z_min_deg, z_range.z_max_deg);
             for (int r = 0; r < 3; ++r) {
                 for (int c = 0; c < 3; ++c) {
                     sp_out.R_mid[static_cast<size_t>(r)][static_cast<size_t>(c)] = R_mid(r, c);
@@ -1377,6 +1463,14 @@ static void RunBoardV4SessionLoop() {
             sp_out.distinct_competitors_evaluated = res.distinct_competitors_evaluated;
             sp_out.used_extra_seed = res.used_extra_seed;
             sp_out.winner_from_extra_seed = res.winner_from_extra_seed;
+            sp_out.extra_peaks.reserve(res.extra_peaks_mid.size());
+            for (const auto& pk : res.extra_peaks_mid) {
+                Mat3d pm{};
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c)
+                        pm[static_cast<size_t>(r)][static_cast<size_t>(c)] = pk.first(r, c);
+                sp_out.extra_peaks.push_back(WidePeakCandidate{pm, pk.second, false});
+            }
             return sp_out;
         };
     }

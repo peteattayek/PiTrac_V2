@@ -134,6 +134,7 @@ const char* JoinOutcomeStr(JoinOutcome o) {
         case JoinOutcome::kBoardFaultOrSessionReset:  return "BOARD_FAULT_OR_SESSION_RESET";
         case JoinOutcome::kRecoveryRequiredBlocked:   return "RECOVERY_REQUIRED_BLOCKED";
         case JoinOutcome::kIdleWaitSliceExpired:      return "IDLE_WAIT_SLICE_EXPIRED";
+        case JoinOutcome::kShotRefusedOrAborted:      return "SHOT_REFUSED_OR_ABORTED";
     }
     return "UNKNOWN";
 }
@@ -839,6 +840,27 @@ bool AppendJoinAttemptLedger(
         os << "null";
     }
     WriteCaptureSettings(os, bundle, extra);
+    if (bundle.report.has_value()) {
+        const BoardShotReport& r = *bundle.report;
+        os << ",\"mcu_end_name\":";
+        if (!r.mcu_end_name.empty()) {
+            os << "\"" << JsonEscape(r.mcu_end_name) << "\"";
+        } else {
+            os << "null";
+        }
+        os << ",\"shot_seq\":" << r.shot_seq
+           << ",\"cmp_transit_us\":";
+        if (r.cmp_transit_us.has_value()) os << *r.cmp_transit_us; else os << "null";
+        os << ",\"v_beam_mps\":";
+        if (r.v_beam_mps.has_value()) WriteJsonDouble(os, *r.v_beam_mps, 4); else os << "null";
+        os << ",\"detect_quality\":";
+        if (r.detect_quality.has_value()) os << *r.detect_quality; else os << "null";
+        os << ",\"used_fallback\":" << (r.used_fallback ? "true" : "false");
+        if (r.shot_ext.has_value()) {
+            os << ",\"profile_executed\":" << static_cast<unsigned int>(r.shot_ext->profile_executed)
+               << ",\"fallback_reason\":" << static_cast<unsigned int>(r.shot_ext->fallback_reason);
+        }
+    }
     const std::string& reason = (shot_or_null != nullptr && !shot_or_null->reason.empty())
                                     ? shot_or_null->reason
                                     : bundle.reason;
@@ -919,7 +941,9 @@ std::string SerializeDatasetShotMetaJson(
            << ",\"trigger_kind\":\"" << TriggerKindStr(r.trigger_kind) << "\""
            << ",\"strobe_mode\":\"" << StrobeModeStr(r.strobe_mode) << "\""
            << ",\"cam_outcome\":\"" << CamOutcomeStr(r.cam_outcome) << "\""
-           << ",\"completion_state\":\"" << CompletionStateStr(r.completion_state) << "\""
+           << ",\"mcu_end_name\":";
+        if (!r.mcu_end_name.empty()) os << "\"" << JsonEscape(r.mcu_end_name) << "\""; else os << "null";
+        os << ",\"completion_state\":\"" << CompletionStateStr(r.completion_state) << "\""
            << ",\"t_cam_combined_us\":";
         WriteJsonDouble(os, r.t_cam_combined_us, 3);
         os << ",\"t_cam0_us\":";
@@ -1620,6 +1644,7 @@ JoinOutcome ParseJoinOutcomeStr(const std::string& s, bool& known) {
     if (s == "BOARD_FAULT_OR_SESSION_RESET") return JoinOutcome::kBoardFaultOrSessionReset;
     if (s == "RECOVERY_REQUIRED_BLOCKED") return JoinOutcome::kRecoveryRequiredBlocked;
     if (s == "IDLE_WAIT_SLICE_EXPIRED") return JoinOutcome::kIdleWaitSliceExpired;
+    if (s == "SHOT_REFUSED_OR_ABORTED") return JoinOutcome::kShotRefusedOrAborted;
     known = false;
     return JoinOutcome::kFrameIntegrityError;
 }
@@ -1763,6 +1788,7 @@ bool ParseDatasetShotMetaJson(
         else if (co == "ABORTED") r.cam_outcome = CamHandshakeOutcome::kAborted;
         else if (co == "ENGINE_ERROR") r.cam_outcome = CamHandshakeOutcome::kEngineError;
         else r.cam_outcome = CamHandshakeOutcome::kUnknown;
+        r.mcu_end_name = JsonOptString(*rn, "mcu_end_name").value_or("");
 
         const std::string cs = JsonOptString(*rn, "completion_state").value_or("COMPLETE");
         if (cs == "COMPLETE") r.completion_state = BurstCompletionState::kComplete;

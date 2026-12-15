@@ -623,24 +623,26 @@
 
 // ADC0 readback. BURST mode is ch0 alone at 500 ksps = 2 us per sample, into the
 // 16384-sample ring (32.768 ms).
-//   WATCH_MAX : the watched first 30 ms window (fits the 32.768 ms ring with PRE
-//               baseline and POST turn-off headroom; blocking strobe_run() also
-//               requires enable->IRQ0 <= WATCH_MAX).
+//   WATCH_MAX : the watched first 28 ms window (fits the 32.768 ms ring and the
+//               31.5 ms BURST_HARD_STOP with PRE baseline, POST turn-off
+//               headroom, ARMED->BURST switch latency, and default 1 ms camera
+//               launch margin; blocking strobe_run() also requires
+//               enable->IRQ0 <= WATCH_MAX).
 //   SPAN_MAX  : total live burst span under owner decision D3 (150 ms, covering
 //               bin 4 71.1 ms and upstream's 145 ms putter pattern). Pulses
-//               after 30 ms play out unwatched ONLY after the watched first 30 ms
+//               after 28 ms play out unwatched ONLY after the watched first 28 ms
 //               passes STROBE_VERDICT_OK; 6 mC burst charge, booking, widths
 //               5..100 us, gaps >= 150 us, and pacing still count every pulse.
 #define STROBE_LIVE_SAMPLE_US             2u
 #define STROBE_LIVE_PRE_US              200u
 #define STROBE_LIVE_POST_US             200u
-#define STROBE_LIVE_WATCH_MAX_US      30000u
+#define STROBE_LIVE_WATCH_MAX_US      28000u
 #define STROBE_LIVE_SPAN_MAX_US      150000u
 #define STROBE_LIVE_BURST_MAX_US            32000u   // hard upper bound on continuous ADC_MODE_BURST / +5V_IN blackout (us)
 #define STROBE_LIVE_BURST_HANDOFF_MARGIN_US   500u   // F4: headroom for SRAM stop/handoff + resumed ch1 conversion <= 32,000 us
 #define STROBE_LIVE_BURST_HARD_STOP_US      (STROBE_LIVE_BURST_MAX_US - STROBE_LIVE_BURST_HANDOFF_MARGIN_US)
 #define STROBE_LIVE_LAUNCH_MARGIN_US           50u   // F1: conservative launch-to-FIRE PIO/tick margin inside IRQ-masked bracket
-#define STROBE_LIVE_TAIL_MIN_SLACK_US        2000u   // min slack between watch freeze and first unwatched tail pulse
+#define STROBE_LIVE_TAIL_MIN_SLACK_US        6000u   // min slack between watch freeze and first unwatched tail pulse (covers ~3.46 ms ELF WCET + supply-confirm + margin)
 #define STROBE_LIVE_TAIL_MAX_LATE_US           30u   // max Phase B launch lateness (< CAM_HOLD_MARGIN_US = 50 us)
 #define STROBE_LIVE_IDLE_PRE_FIRE_US          800u   // slow-ball ADC_MODE_IDLE pre-fire dwell switch margin (us)
 #define STROBE_LIVE_WAVE_MAX_SAMPLES        16128u   // 32.256 ms (< 16384 ring): full STROBE_LIVE_BURST_MAX_US (32 ms) + margin

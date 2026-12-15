@@ -78,7 +78,7 @@ strobe_burst_err_t strobe_validate_burst(const strobe_burst_t *b, uint32_t max_w
 const char *strobe_burst_err_text(strobe_burst_err_t e);
 
 // Blocking live firings (strobe_run()) watch the entire burst, so enable->IRQ0
-// must fit STROBE_LIVE_WATCH_MAX_US (30 ms). Runs strobe_validate_burst() first.
+// must fit STROBE_LIVE_WATCH_MAX_US (28 ms). Runs strobe_validate_burst() first.
 strobe_burst_err_t strobe_validate_live_burst(const strobe_burst_t *b, uint32_t max_width_us);
 
 // Encode for strobe_burst.pio: (width, gap) per pulse, then the 0 sentinel.

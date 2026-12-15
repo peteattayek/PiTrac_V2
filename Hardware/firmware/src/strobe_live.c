@@ -335,7 +335,7 @@ void strobe_live_measure_window(const uint16_t *s, size_t n, size_t pre_n,
     m->detected  = m->n_pulses > 0u;
 
     // WP5 D3 boundary-straddling unwatched pulse check: ONLY when watching a
-    // strict prefix of a >30 ms burst, tolerate a legitimate run reaching the
+    // strict prefix of a >28 ms burst, tolerate a legitimate run reaching the
     // end of the window if it began at/after the scheduled unwatched pulse rise,
     // stays within the pulse's expected width (+margin) and clamp ceiling, and
     // adds at most 1 run beyond `fired_watched`. Overcurrent, clamp width,
@@ -422,7 +422,7 @@ bool strobe_live_watch_plan(const uint32_t *t_rise_us,
         - (uint32_t)STROBE_LIVE_PRE_US;
 
     // F2 + F3: Include EVERY pulse whose rising edge starts < max_watch_us
-    // (30,000 us) in Phase A so NO pre-30 ms or boundary-straddling pulse is
+    // (28,000 us) in Phase A so NO pre-28 ms or boundary-straddling pulse is
     // silently pushed into the unwatched tail.
     uint32_t n_watched = 0u;
     for (uint32_t i = 0u; i < count; i++) {
@@ -447,8 +447,8 @@ bool strobe_live_watch_plan(const uint32_t *t_rise_us,
     }
 
     // Long D3 burst (Phase B unwatched tail exists at index `n_watched`).
-    // Watch the FULL max_watch_us (30,000 us) including dark intervals (F2),
-    // or last_end + POST_US if a boundary-straddling pulse extends just past 30 ms.
+    // Watch the FULL max_watch_us (28,000 us) including dark intervals (F2),
+    // or last_end + POST_US if a boundary-straddling pulse extends just past 28 ms.
     const uint32_t watch_end = (last_end > max_watch_us) ? last_end : max_watch_us;
     uint32_t freeze_rel = max_watch_us;
     if (last_end + (uint32_t)STROBE_LIVE_POST_US > freeze_rel) {

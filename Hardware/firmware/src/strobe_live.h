@@ -139,7 +139,7 @@ void        strobe_live_measure(const uint16_t *s, size_t n, size_t pre_n, uint3
 
 // WP5 D3 watched-window measurement: identical to strobe_live_measure() when
 // `partial_window == false`. When `partial_window == true` (unwatched tail
-// pulses > 30 ms follow `fired_watched`), a run reaching sample `n - 1` is
+// pulses >= 28 ms follow `fired_watched`), a run reaching sample `n - 1` is
 // tolerated as a boundary-straddling unwatched pulse ONLY if:
 //   - it begins at or after `pre_n` AND at or after `boundary_allowed_start_us`
 //     (sample offset from s[0]),
@@ -157,16 +157,16 @@ void        strobe_live_measure_window(const uint16_t *s, size_t n, size_t pre_n
 
 // D3 two-phase watched-window planner for variable-width profiles (pure C, no HW).
 // Partitions a validated live profile into:
-//   - Phase A (watched): EVERY pulse starting < STROBE_LIVE_WATCH_MAX_US (30 ms),
+//   - Phase A (watched): EVERY pulse starting < STROBE_LIVE_WATCH_MAX_US (28 ms),
 //     loaded into PIO0 before FIRE.
-//   - Phase B (unwatched tail, optional): pulses starting >= 30 ms, NEVER loaded
+//   - Phase B (unwatched tail, optional): pulses starting >= 28 ms, NEVER loaded
 //     into PIO0 until Phase A freezes and passes STROBE_VERDICT_OK (F3).
 // For long bursts (n_watched < count), `freeze_rel_us` is at least
-// STROBE_LIVE_WATCH_MAX_US (30,000 us) -- covering dark intervals up to 30 ms
+// STROBE_LIVE_WATCH_MAX_US (28,000 us) -- covering dark intervals up to 28 ms
 // (F2) -- and at least `last_watched_end + STROBE_LIVE_POST_US` (so a pulse
-// starting < 30 ms that straddles 30 ms finishes completely inside Phase A!).
+// starting < 28 ms that straddles 28 ms finishes completely inside Phase A!).
 // Rejects (returns false) any profile whose first unwatched tail pulse lacks
-// STROBE_LIVE_TAIL_MIN_SLACK_US (2,000 us) after `freeze_rel_us` (F3).
+// STROBE_LIVE_TAIL_MIN_SLACK_US (6,000 us) after `freeze_rel_us` (F3).
 typedef struct {
     bool     full_burst;             // true iff all `count` pulses fit in Phase A
     uint32_t n_watched;              // number of Phase A watched pulses (1..count)

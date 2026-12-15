@@ -25,8 +25,9 @@ Raw TIA carrier (ADC2). Note you only get ~4.8 samples per period at a
 Channels: 0=strobe current  1=+5V_IN/2  2=TIA raw  5=detect  7=mic
 (3 and 4 are digital outputs on this board -- the firmware will reject them.)
 
-Needs firmware 1.23 or later (1.17 to 1.22 had it too, but none of them was ever
-flashed): every request carries a fresh `id=`, which the board
+Use --trig with firmware 1.77 (15360 samples). This reader rejects the older
+16384-sample triggered format. Plain capture and --roll still need firmware 1.23
+or later: every request carries a fresh `id=`, which the board
 says back in the record's header, and only that record is taken (review finding
 V116-F3). Older firmware ignores the id, so this tool finds no record of its own and
 says so. Use it only when nothing else is using the board's console: a byte that
@@ -42,6 +43,7 @@ has one opener; on Linux nothing here stops a second program opening it.
 """
 
 import argparse
+from decimal import Decimal, InvalidOperation
 import os
 import random
 import re
@@ -87,8 +89,9 @@ class CaptureRejected(Exception):
     samples are returned. The message says why."""
 
 
-ADC_CAPTURE_MAX_SAMPLES = 16384     # src/adc_engine.h
-ADC_RATE_MAX_HZ = 500000            # src/adc_engine.h
+ADC_CAPTURE_MAX_SAMPLES = 16384          # src/adc_engine.h (plain `capture`, ring depth)
+ADC_CAPTURE_TRIG_MAX_SAMPLES = 15360     # src/adc_engine.h (`capture trig`: 16384 - 1024 stopping headroom)
+ADC_RATE_MAX_HZ = 500000                 # src/adc_engine.h
 ADC_CLK_HZ = 48000000.0             # src/adc_engine.c
 
 
@@ -129,6 +132,17 @@ def _new_id():
     return _last_id[0]
 
 
+def _pre_percent(text):
+    """Truncate to the CLI's whole percent in decimal: int(0.29 * 100) would send 28."""
+    try:
+        fraction = Decimal(text)
+    except InvalidOperation:
+        raise argparse.ArgumentTypeError("expected a decimal fraction") from None
+    if not fraction.is_finite() or not 0 <= fraction <= Decimal("0.90"):
+        raise argparse.ArgumentTypeError("expected a fraction from 0 to 0.90")
+    return int(fraction * 100)
+
+
 def _trig_offset(n, pre_pct):
     """Where `capture trig` puts the trigger in its record: adc_capture_triggered()'s
     (size_t)(n * pre_frac), with pre_frac = pre / 100.0f, in single precision
@@ -167,11 +181,12 @@ class Request:
 
     @classmethod
     def triggered(cls, ch, threshold, rate, pre_pct, timeout_s, ident=None):
-        """`capture trig`: one channel, always the whole buffer, with trig= at the
-        pre-trigger share of it and base= a 12-bit ADC code."""
+        """`capture trig`: one channel, ADC_CAPTURE_TRIG_MAX_SAMPLES (15360, reserving
+        1024 ring slots of DMA stopping headroom), with trig= at the pre-trigger share
+        of it and base= a 12-bit ADC code."""
         return cls(f"capture trig {ch} {threshold} {rate} {pre_pct} {timeout_s}", 1 << ch,
-                   ADC_CAPTURE_MAX_SAMPLES, adc_rate_for(rate),
-                   trig_at=_trig_offset(ADC_CAPTURE_MAX_SAMPLES, pre_pct), ident=ident)
+                   ADC_CAPTURE_TRIG_MAX_SAMPLES, adc_rate_for(rate),
+                   trig_at=_trig_offset(ADC_CAPTURE_TRIG_MAX_SAMPLES, pre_pct), ident=ident)
 
     def owns(self, header_line):
         return _header_fields(header_line).get("id") == f"{self.ident:08x}"
@@ -621,9 +636,9 @@ def main():
     ap.add_argument("--trig", type=int, metavar="CODES",
                     help="hardware-triggered single shot: arm the board and wait "
                          "for a deviation of CODES from baseline. Needs --channel.")
-    ap.add_argument("--pre", type=float, default=0.25,
+    ap.add_argument("--pre", type=_pre_percent, default="0.25", metavar="FRACTION",
                     help="--trig: fraction of the window kept BEFORE the trigger "
-                         "(default 0.25)")
+                         "(0 to 0.90, truncated to whole percent; default 0.25)")
     ap.add_argument("--trig-timeout", type=float, default=30.0,
                     help="--trig: seconds to wait for the sound (default 30)")
     args = ap.parse_args()
@@ -640,7 +655,7 @@ def main():
         if args.channel is None:
             sys.exit("--trig needs --channel N (a trigger on interleaved channels "
                      "would be ambiguous)")
-        req = Request.triggered(args.channel, args.trig, args.rate, int(args.pre * 100),
+        req = Request.triggered(args.channel, args.trig, args.rate, args.pre,
                                 int(args.trig_timeout))
         print(f"> {req.command}")
         with serial.Serial(args.port, args.baud, timeout=1.0) as ser:

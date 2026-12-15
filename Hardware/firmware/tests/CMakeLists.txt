@@ -396,6 +396,7 @@ if(PITRAC_PIOASM)
             v165_r3_capture_deadlines_and_off_mode
             w1_2_usb_only_refusal_vs_adc5vcal_scale
             w1_15_capture_integrity_and_count0_wrap
+            v177_fw1_trig_headroom_and_window_scan
             f2_usb_2851_and_alternating_boundary_veto
             option_b_ch5_cursor_read_integrity_and_overrun
             v174_ch5_null_mic_only_read_and_snapshot
@@ -588,6 +589,12 @@ if(PITRAC_PIOASM)
             v174_scope_b_supervised_oneshot_fault_injection
             v174_owner_boundaries_and_pre_ready_queue
             v174_scope_c_mic_only_beam_off_t1a_and_matrix
+            v175_fw1_watch_28ms_500us_switch_latency_live_e2e
+            v175_fw2_short_slow_chip_and_slow_putt_fallback
+            v176_silicon_realistic_phase_b_pre_wait_and_tail_cut
+            v176_tail_feed_deadline
+            v176_tail_cancel_witness
+            v177_fw2_mic_max_dev_lifecycle
         )
             add_test(NAME shotlive.${test} COMMAND shot_live_test ${test})
         endforeach()
@@ -1027,6 +1034,7 @@ foreach(test IN ITEMS
     v172_b_streaming_mic_tracker_and_rejection
     v174_rev06_streaming_sat_history_and_wrap
     v174_mic_railed_warmup_and_clipped_hit
+    v177_fw2_mic_tracker_max_dev
 )
     add_test(NAME dshot.${test} COMMAND detect_shot_test ${test})
 endforeach()

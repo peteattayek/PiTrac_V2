@@ -189,7 +189,7 @@ enum {
 #define LINK_SHOT_F_UNCERTAIN   0x20u  // V141-N1: fallback due to speed-interval plan/timing uncertainty
 #define LINK_SHOT_F_MIC_BACKUP  0x40u  // 1.72-B: fired via ch7 acoustic backup (no optical pass)
 #define LINK_SHOT_F_PROBE       0x80u  // 1.72-D: fired via live hardware-synced `shot probe`
-#define LINK_SHOT_PEAK_UNWATCHED 0xFFFFu // peak_ma sentinel for unwatched tail pulses (> 30 ms under D3)
+#define LINK_SHOT_PEAK_UNWATCHED 0xFFFFu // peak_ma sentinel for unwatched tail pulses (> 28 ms under D3)
 
 #define LINK_MIC_F_VALID        0x01u
 #define LINK_MIC_F_ONSET_VALID  0x02u

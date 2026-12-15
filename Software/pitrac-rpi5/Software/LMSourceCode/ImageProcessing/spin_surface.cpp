@@ -8,7 +8,9 @@
 
 #include <opencv2/imgproc.hpp>
 
+#include <algorithm>
 #include <cmath>
+#include <limits>
 #include <vector>
 #ifdef _OPENMP
 #include <omp.h>
@@ -372,6 +374,7 @@ cv::Matx33d RefineRotation(const SurfaceInput& a, const SurfaceInput& b,
 }
 
 WideSearchResult SearchRotationWide(const SurfaceInput& a, const SurfaceInput& b,
+                                    double z_min_deg,
                                     double z_max_deg,
                                     double xy_max_deg,
                                     float min_score,
@@ -397,15 +400,16 @@ WideSearchResult SearchRotationWide(const SurfaceInput& a, const SurfaceInput& b
     const int a_rows = a_val_c.rows;
     const int a_cols = a_val_c.cols;
 
-    // Fine 6-deg Z / 8-deg XY coarse scan on unblurred stride-2 surface points
-    // (stays within <=4 deg of any peak inside the ~5 deg dimple FWHM at ~4x lower cost).
+    // Fine 6-deg Z / 8-deg XY asymmetric coarse scan on unblurred stride-2 surface points
+    // (default [-24, +108] deg Z x [-24, +24] deg XY => 23 x 7 x 7 = 1,127 coarse poses).
     constexpr double kZStepDeg = 6.0;
     constexpr double kXYStepDeg = 8.0;
-    const int z_steps = std::max(1, static_cast<int>(std::lround(std::abs(z_max_deg) / kZStepDeg)));
-    const int xy_steps = std::max(1, static_cast<int>(std::lround(std::abs(xy_max_deg) / kXYStepDeg)));
-    const int z_span = 2 * z_steps + 1;
-    const int xy_span = 2 * xy_steps + 1;
-    const int total_coarse = z_span * xy_span * xy_span;
+    const std::vector<v4::Vec3d> euler_grid = v4::BuildWideSearchCoarseEulerGridDeg(
+        z_min_deg, z_max_deg, xy_max_deg, kZStepDeg, kXYStepDeg);
+    if (euler_grid.empty()) {
+        return out;
+    }
+    const int total_coarse = static_cast<int>(euler_grid.size());
 
     std::vector<cv::Matx33d> coarse_R(static_cast<size_t>(total_coarse));
     std::vector<float> coarse_scores(static_cast<size_t>(total_coarse), -2.0f);
@@ -414,11 +418,8 @@ WideSearchResult SearchRotationWide(const SurfaceInput& a, const SurfaceInput& b
     #pragma omp parallel for schedule(static)
     #endif
     for (int idx = 0; idx < total_coarse; ++idx) {
-        const int iz = (idx / (xy_span * xy_span)) - z_steps;
-        const int rem = idx % (xy_span * xy_span);
-        const int iy = (rem / xy_span) - xy_steps;
-        const int ix = (rem % xy_span) - xy_steps;
-        const cv::Matx33d R = EulerToMatrix(ix * kXYStepDeg, iy * kXYStepDeg, iz * kZStepDeg);
+        const v4::Vec3d& e = euler_grid[static_cast<size_t>(idx)];
+        const cv::Matx33d R = EulerToMatrix(e[0], e[1], e[2]);
         coarse_R[static_cast<size_t>(idx)] = R;
         coarse_scores[static_cast<size_t>(idx)] = MatchScoreFast(
             a_val_ptr, a_valid_ptr, a_rows, a_cols, pb_coarse, R, radius, center);
@@ -469,6 +470,13 @@ WideSearchResult SearchRotationWide(const SurfaceInput& a, const SurfaceInput& b
                 r[static_cast<size_t>(row)][static_cast<size_t>(col)] = m(row, col);
         return r;
     };
+    auto to_cv_mat = [](const v4::Mat3d& m) -> cv::Matx33d {
+        cv::Matx33d r = cv::Matx33d::eye();
+        for (int row = 0; row < 3; ++row)
+            for (int col = 0; col < 3; ++col)
+                r(row, col) = m[static_cast<size_t>(row)][static_cast<size_t>(col)];
+        return r;
+    };
 
     std::vector<v4::WidePeakCandidate> refined_peaks;
     refined_peaks.reserve(kDefaultRefinedSeeds + kExtraRefinedDistinct + (extra_seed ? 1u : 0u));
@@ -496,9 +504,7 @@ WideSearchResult SearchRotationWide(const SurfaceInput& a, const SurfaceInput& b
     for (const auto& rp : refined_peaks) {
         if (rp.score > top_sc) {
             top_sc = rp.score;
-            for (int r = 0; r < 3; ++r)
-                for (int c = 0; c < 3; ++c)
-                    top_cv(r, c) = rp.R[static_cast<size_t>(r)][static_cast<size_t>(c)];
+            top_cv = to_cv_mat(rp.R);
         }
     }
     size_t extra_refined = 0;
@@ -528,18 +534,208 @@ WideSearchResult SearchRotationWide(const SurfaceInput& a, const SurfaceInput& b
     const v4::WideUniquenessResult uniq = v4::EvaluateWidePeakUniqueness(
         refined_peaks, coarse_competitors, min_score, min_margin, kDistinctPeakDeg);
 
-    for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 3; ++c) {
-            out.R(r, c) = uniq.best_R[static_cast<size_t>(r)][static_cast<size_t>(c)];
-        }
-    }
+    out.R = to_cv_mat(uniq.best_R);
     out.best_score = uniq.best_score;
     out.second_best_score = uniq.second_best_score;
     out.peak_margin = uniq.peak_margin;
     out.unique_lock = uniq.unique_lock;
     out.distinct_competitors_evaluated = uniq.distinct_competitors_evaluated;
     out.winner_from_extra_seed = uniq.winner_from_extra_seed;
+
+    // Expose sorted refined peaks for downstream Tier-2 multi-interval hypothesis seeding.
+    out.top_peaks.reserve(refined_peaks.size());
+    for (const auto& rp : refined_peaks) {
+        if (std::isfinite(rp.score) && rp.score > -1.0f) {
+            out.top_peaks.push_back(PeakCandidate{to_cv_mat(rp.R), rp.score, rp.is_extra_seed});
+        }
+    }
+    std::sort(out.top_peaks.begin(), out.top_peaks.end(),
+              [](const PeakCandidate& lhs, const PeakCandidate& rhs) { return lhs.score > rhs.score; });
     return out;
+}
+
+WideSearchResult EvaluateCandidateWideUniqueness(const SurfaceInput& a, const SurfaceInput& b,
+                                                 const cv::Matx33d& candidate_R,
+                                                 float candidate_score,
+                                                 double z_min_deg,
+                                                 double z_max_deg,
+                                                 double xy_max_deg,
+                                                 float min_score,
+                                                 float min_margin) {
+    WideSearchResult out{};
+    out.R = candidate_R;
+    out.best_score = candidate_score;
+    if (a.value.empty() || b.value.empty() || a.value.rows != b.value.rows ||
+        !std::isfinite(candidate_score)) {
+        return out;
+    }
+
+    float radius = 0.0f;
+    float center = 0.0f;
+    const ValidSurfacePointsSoA pb = BuildValidPointsSoA(b, radius, center, 1);
+    const ValidSurfacePointsSoA pb_coarse = BuildValidPointsSoA(b, radius, center, 2);
+    if (pb.val.empty() || pb.total_usable == 0 || pb_coarse.val.empty()) {
+        return out;
+    }
+
+    cv::Mat a_val_c = a.value.isContinuous() ? a.value : a.value.clone();
+    cv::Mat a_valid_c = a.valid.isContinuous() ? a.valid : a.valid.clone();
+    const float* a_val_ptr = a_val_c.ptr<float>(0);
+    const float* a_valid_ptr = a_valid_c.ptr<float>(0);
+    const int a_rows = a_val_c.rows;
+    const int a_cols = a_val_c.cols;
+
+    constexpr double kZStepDeg = 6.0;
+    constexpr double kXYStepDeg = 8.0;
+    constexpr double kCoarseSeedSepDeg = 12.0;
+    constexpr double kDistinctPeakDeg = 15.0;
+    const std::vector<v4::Vec3d> euler_grid = v4::BuildWideSearchCoarseEulerGridDeg(
+        z_min_deg, z_max_deg, xy_max_deg, kZStepDeg, kXYStepDeg);
+    if (euler_grid.empty()) {
+        return out;
+    }
+    const int total_coarse = static_cast<int>(euler_grid.size());
+
+    std::vector<cv::Matx33d> coarse_R(static_cast<size_t>(total_coarse));
+    std::vector<float> coarse_scores(static_cast<size_t>(total_coarse), -2.0f);
+
+    #ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+    #endif
+    for (int idx = 0; idx < total_coarse; ++idx) {
+        const v4::Vec3d& e = euler_grid[static_cast<size_t>(idx)];
+        const cv::Matx33d R = EulerToMatrix(e[0], e[1], e[2]);
+        coarse_R[static_cast<size_t>(idx)] = R;
+        coarse_scores[static_cast<size_t>(idx)] = MatchScoreFast(
+            a_val_ptr, a_valid_ptr, a_rows, a_cols, pb_coarse, R, radius, center);
+    }
+
+    std::vector<int> order(static_cast<size_t>(total_coarse));
+    for (int i = 0; i < total_coarse; ++i) order[static_cast<size_t>(i)] = i;
+    std::sort(order.begin(), order.end(), [&](int lhs, int rhs) {
+        const float sl = coarse_scores[static_cast<size_t>(lhs)];
+        const float sr = coarse_scores[static_cast<size_t>(rhs)];
+        if (sl != sr) return sl > sr;
+        return lhs < rhs;
+    });
+
+    auto to_mat3 = [](const cv::Matx33d& m) -> v4::Mat3d {
+        v4::Mat3d r{};
+        for (int row = 0; row < 3; ++row)
+            for (int col = 0; col < 3; ++col)
+                r[static_cast<size_t>(row)][static_cast<size_t>(col)] = m(row, col);
+        return r;
+    };
+    auto to_cv_mat = [](const v4::Mat3d& m) -> cv::Matx33d {
+        cv::Matx33d r = cv::Matx33d::eye();
+        for (int row = 0; row < 3; ++row)
+            for (int col = 0; col < 3; ++col)
+                r(row, col) = m[static_cast<size_t>(row)][static_cast<size_t>(col)];
+        return r;
+    };
+
+    // Refine up to 2 top distinct coarse competitors >= 15 deg away from candidate_R.
+    std::vector<v4::WidePeakCandidate> refined_peaks;
+    refined_peaks.reserve(3u);
+    refined_peaks.push_back(v4::WidePeakCandidate{to_mat3(candidate_R), candidate_score, true});
+
+    std::vector<int> comp_seeds;
+    for (int idx : order) {
+        if (coarse_scores[static_cast<size_t>(idx)] <= -1.0f) break;
+        if (GeodesicAngleDeg(candidate_R, coarse_R[static_cast<size_t>(idx)]) < kDistinctPeakDeg) {
+            continue;
+        }
+        bool distinct = true;
+        for (int chosen : comp_seeds) {
+            if (GeodesicAngleDeg(coarse_R[static_cast<size_t>(idx)],
+                                 coarse_R[static_cast<size_t>(chosen)]) < kCoarseSeedSepDeg) {
+                distinct = false;
+                break;
+            }
+        }
+        if (distinct) {
+            comp_seeds.push_back(idx);
+            float sc = -1.0f;
+            const cv::Matx33d Rref = RefineRotationPrepared(
+                a_val_ptr, a_valid_ptr, a_rows, a_cols, pb, radius, center,
+                coarse_R[static_cast<size_t>(idx)], &sc);
+            if (GeodesicAngleDeg(candidate_R, Rref) >= kDistinctPeakDeg) {
+                refined_peaks.push_back(v4::WidePeakCandidate{to_mat3(Rref), sc, false});
+            }
+            if (comp_seeds.size() >= 2u) break;
+        }
+    }
+
+    // Evaluate up to 8 top full-res coarse competitors >= 15 deg away from candidate_R.
+    std::vector<v4::WidePeakCandidate> coarse_competitors;
+    for (int idx : order) {
+        if (GeodesicAngleDeg(candidate_R, coarse_R[static_cast<size_t>(idx)]) >= kDistinctPeakDeg) {
+            const float full_sc = MatchScoreFast(
+                a_val_ptr, a_valid_ptr, a_rows, a_cols, pb, coarse_R[static_cast<size_t>(idx)], radius, center);
+            coarse_competitors.push_back(
+                v4::WidePeakCandidate{to_mat3(coarse_R[static_cast<size_t>(idx)]), full_sc, false});
+            if (coarse_competitors.size() >= 8u) break;
+        }
+    }
+
+    const v4::WideUniquenessResult uniq = v4::EvaluateWidePeakUniqueness(
+        refined_peaks, coarse_competitors, min_score, min_margin, kDistinctPeakDeg);
+
+    const cv::Matx33d best_cv = to_cv_mat(uniq.best_R);
+    out.used_extra_seed = true;
+    if (GeodesicAngleDeg(best_cv, candidate_R) < kDistinctPeakDeg) {
+        out.R = candidate_R;
+        out.best_score = candidate_score;
+        out.second_best_score = uniq.second_best_score;
+        out.peak_margin = (uniq.distinct_competitors_evaluated > 0)
+            ? (candidate_score - uniq.second_best_score)
+            : 0.0f;
+        out.distinct_competitors_evaluated = uniq.distinct_competitors_evaluated;
+        out.winner_from_extra_seed = true;
+        out.unique_lock = (out.distinct_competitors_evaluated > 0) &&
+                          std::isfinite(out.best_score) && out.best_score >= min_score &&
+                          std::isfinite(out.peak_margin) && out.peak_margin >= min_margin;
+    } else {
+        // A distinct competitor scored higher than candidate_R -> non-unique (margin <= 0).
+        out.R = candidate_R;
+        out.best_score = candidate_score;
+        out.second_best_score = uniq.best_score;
+        out.peak_margin = candidate_score - uniq.best_score;
+        out.distinct_competitors_evaluated = std::max(1, uniq.distinct_competitors_evaluated);
+        out.winner_from_extra_seed = false;
+        out.unique_lock = false;
+    }
+    return out;
+}
+
+std::vector<float> EvaluateRotationScores(const SurfaceInput& a, const SurfaceInput& b,
+                                          const std::vector<cv::Matx33d>& rotations) {
+    std::vector<float> scores(rotations.size(), -1.0f);
+    if (rotations.empty() || a.value.empty() || b.value.empty() || a.value.rows != b.value.rows) {
+        return scores;
+    }
+    float radius = 0.0f;
+    float center = 0.0f;
+    const ValidSurfacePointsSoA pb = BuildValidPointsSoA(b, radius, center, 1);
+    if (pb.val.empty() || pb.total_usable == 0) {
+        return scores;
+    }
+    cv::Mat a_val_c = a.value.isContinuous() ? a.value : a.value.clone();
+    cv::Mat a_valid_c = a.valid.isContinuous() ? a.valid : a.valid.clone();
+    const float* a_val_ptr = a_val_c.ptr<float>(0);
+    const float* a_valid_ptr = a_valid_c.ptr<float>(0);
+    const int a_rows = a_val_c.rows;
+    const int a_cols = a_val_c.cols;
+
+    const int n = static_cast<int>(rotations.size());
+    #ifdef _OPENMP
+    #pragma omp parallel for schedule(static)
+    #endif
+    for (int i = 0; i < n; ++i) {
+        scores[static_cast<size_t>(i)] = MatchScoreFast(
+            a_val_ptr, a_valid_ptr, a_rows, a_cols, pb, rotations[static_cast<size_t>(i)], radius, center);
+    }
+    return scores;
 }
 
 } // namespace spin_surface

@@ -24,6 +24,7 @@
 #include "stereo_reconstructor.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -41,12 +42,18 @@ struct SpinQualityMetrics {
 };
 
 struct SpinGateConfig {
-    double max_step_angle_deg = 65.0;   // Reject rotational wrap ambiguity (> ~60-75 deg/step)
-    double max_plausible_spin_rpm = 14000.0;  // Single-interval aliasing bound (Finding 03)
+    double max_step_angle_deg = 115.0;             // Supports asymmetric Z in [-24, +108] deg + small XY tilt
+    // Keeps single-interval aliasing cutoff at dt >= 3.512 ms (295 / (6 * 14000)) while allowing
+    // forward backspin up to +108 deg without falsely aliasing forward spins (which wrap only >= 4.0 ms).
+    double single_interval_alias_step_deg = 65.0;
+    double max_plausible_spin_rpm = 14000.0;       // Single-interval aliasing bound (Finding 03)
     float min_match_score = 0.50f;
+    // Guard C thresholds for uncorroborated single-view (Tier-3 solo) locks:
+    float min_solo_match_score = 0.52f;
+    float min_solo_peak_margin = 0.10f;
     double min_texture_score = 0.15;
     double max_overlap_fraction = 0.10;
-    double max_blur_px = 6.0;
+    double max_blur_px = 10.0;
     // Reject balls double-exposed by a 3rd flash penetrating >25% of r+r_other (inside 0.86R disk).
     double max_neighbor_overlap_fraction = 0.25;
 };
@@ -101,9 +108,11 @@ std::pair<Vec3d, Vec3d> ComputeContinuousMidpointViewOffsetsDeg(
 // Reduces to R_cam_from_spin on the optical axis (u_mid = (0, 0, 1)).
 Mat3d BuildCameraFromMidSpinBasis(const Vec3d& ball_pos_cam_1_m, const Vec3d& ball_pos_cam_2_m);
 
-// Exact SO(3) exponential map (Rodrigues) and matrix logarithm log(R) -> rotation vector (rad).
+// Exact SO(3) exponential map (Rodrigues), matrix logarithm log(R) -> rotation vector (rad),
+// and geodesic angular separation between two proper rotation matrices (deg).
 Mat3d RodriguesExp(const Vec3d& rot_vec_rad);
 Vec3d RodriguesLog(const Mat3d& R);
+double So3GeodesicAngleDeg(const Mat3d& a, const Mat3d& b);
 
 // O(1) predictor-independent eligibility pre-gates (same-camera, dt, clipped, texture,
 // overlap, finite/bounded blur). Shared between V2ShotPipeline (before NCNN inference)
@@ -124,9 +133,44 @@ SpinEstimateResult EstimateSameCameraSpin(
     const SameCameraSpinInput& input,
     const SpinGateConfig& gates = {});
 
-// Finding 03: True when 6 * max_plausible_spin_rpm * dt >= (360 - max_step_angle_deg), meaning
-// high-spin 360-deg wrap aliases below max_step_angle_deg cannot be ruled out on a single interval.
+// Finding 03: First nominal half-us interval where 6 * max_plausible_spin_rpm * dt
+// reaches (360 - single_interval_alias_step_deg), never later than 3.512 ms.
 bool IsSingleIntervalSpinAliased(double dt_sec, const SpinGateConfig& gates = {});
+
+// Asymmetric in-plane Z rotation range (deg) for wide search & predictor fallback.
+// Default [-24, +108] deg matches right-handed side-on backspin (+Z toward camera);
+// ComputeCameraSpinZRangeDeg mirrors to [-108, +24] deg for LH or falls back to
+// symmetric [-108, +108] deg when camera viewing axis is near-orthogonal to backspin.
+struct SpinZRangeDeg {
+    double z_min_deg = -24.0;
+    double z_max_deg = 108.0;
+};
+
+SpinZRangeDeg ComputeCameraSpinZRangeDeg(
+    const Mat3d& R_world_from_mid,
+    const Vec3d& flight_dir_horiz_world,
+    double reverse_deg = 24.0,
+    double forward_deg = 108.0);
+
+bool IsSpinZAngleInRange(double z_deg, const SpinZRangeDeg& range);
+
+// Deterministic coarse Euler grid (x_deg, y_deg, z_deg) shared with spin_surface::SearchRotationWide.
+// Default [-24, +108] deg @ 6 deg step x [-24, +24] deg XY @ 8 deg step => 23 x 7 x 7 = 1,127 poses.
+std::vector<Vec3d> BuildWideSearchCoarseEulerGridDeg(
+    double z_min_deg = -24.0,
+    double z_max_deg = 108.0,
+    double xy_max_deg = 24.0,
+    double z_step_deg = 6.0,
+    double xy_step_deg = 8.0);
+
+// Decompose a world-frame angular velocity vector into SpinEstimateResult using the exact
+// same flight-frame Magnus sign convention as EstimateSameCameraSpin.
+SpinEstimateResult BuildSpinEstimateFromWorldOmega(
+    CameraRole source_camera,
+    const Vec3d& omega_world_rad_s,
+    const Vec3d& flight_dir_horiz_world,
+    double ref_dt_sec = 0.0,
+    const std::string& reason = "");
 
 // Resolve 2*pi*k wrap branches across two unequal same-camera intervals when dt is aliased.
 SpinEstimateResult ResolveMultiIntervalSpinWrap(
@@ -166,5 +210,61 @@ WideUniquenessResult EvaluateWidePeakUniqueness(
     float min_score,
     float min_margin,
     double distinct_peak_deg = 15.0);
+
+// Tier-2 multi-interval + stereo joint world-omega unwrapper (excess squared correlation
+// E2(omega) = sum max(0, s_p(omega) - 0.45)^2 with strict corroboration & distinct-peak gates).
+struct JointOmegaObservation {
+    CameraRole role = CameraRole::kCam0;
+    size_t idx1 = 0;
+    size_t idx2 = 0;
+    double dt_sec = 0.0;
+    Mat3d R_world_from_mid = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+};
+
+struct JointOmegaSeed {
+    size_t obs_idx = 0;
+    Mat3d R_mid = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+    float score = 0.0f;
+};
+
+struct JointOmegaConfig {
+    float score_floor = 0.45f;
+    float min_multi_interval_max_score = 0.52f;
+    double min_dt_ratio = 1.12;
+    double min_e2_margin = 0.03;
+    double distinct_omega_rpm = 500.0;
+    double stereo_min_diff_rpm = 450.0;
+    double stereo_rel_diff_frac = 0.25;
+    double max_plausible_spin_rpm = 14000.0;
+    bool forward_airborne_shot = false;
+    size_t max_hypotheses = 256u;
+};
+
+struct JointOmegaResult {
+    bool valid = false;
+    bool stereo_corroborated = false;
+    std::optional<double> stereo_diff_rpm{};
+    bool multi_interval_corroborated = false;
+    bool unwrapped_aliased = false;
+    SpinEstimateResult estimate{};
+    double best_e2 = 0.0;
+    double second_best_e2 = 0.0;
+    double e2_margin = 0.0;
+    size_t agreeing_observations = 0;
+    int distinct_competitors_evaluated = 0;
+    std::string rejection_reason;
+};
+
+using JointOmegaObsScoreBatchFn = std::function<std::vector<float>(
+    size_t obs_idx,
+    const std::vector<Mat3d>& R_mid_candidates)>;
+
+JointOmegaResult SolveJointWorldOmegaSpin(
+    const std::vector<JointOmegaObservation>& observations,
+    const std::vector<JointOmegaSeed>& pairwise_seeds,
+    const Vec3d& flight_dir_horiz_world,
+    const SpinGateConfig& gates,
+    const JointOmegaConfig& config,
+    const JointOmegaObsScoreBatchFn& score_batch_fn);
 
 }  // namespace golf_sim::v4
