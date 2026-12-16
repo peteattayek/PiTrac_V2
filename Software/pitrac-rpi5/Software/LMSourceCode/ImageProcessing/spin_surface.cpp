@@ -23,7 +23,9 @@ namespace {
 
 // Input preparation. See surface_input.py for why each step is there.
 const float kBallMaskFraction = 0.97f;     // fraction of the radius kept as "on the ball"
+const float kMedianMaskFraction = 0.85f;   // interior radius used for robust diffuse median
 const float kLocalSigmaFraction = 0.22f;   // width of the local brightness average, relative to the radius
+const float kPreSpecRatio = 2.0f;          // pre-Gaussian specular cap relative to ball_median (diffuse p95/med <= 1.43)
 const float kGlareLevel = 1.15f;           // brightness over the local average that counts as glare
 const float kReferenceRadius = 58.0f;      // radius the two band-pass sigmas are quoted for
 const float kFineSigma = 1.2f;
@@ -164,44 +166,134 @@ float MatchScoreFast(const float* a_val, const float* a_valid, int rows, int col
 } // namespace
 
 SurfaceInput MakeSurfaceInput(const cv::Mat& raw_gray_crop, float radius, int size) {
-    CV_Assert(raw_gray_crop.type() == CV_8UC1);
+    CV_Assert(raw_gray_crop.type() == CV_8UC1 || raw_gray_crop.type() == CV_32FC1);
+    CV_Assert(size > 0 && raw_gray_crop.rows > 0 && raw_gray_crop.cols > 0);
+    CV_Assert(std::isfinite(radius) && radius > 0.0f);
     const int rows = raw_gray_crop.rows;
     const int cols = raw_gray_crop.cols;
 
-    cv::Mat crop;
-    raw_gray_crop.convertTo(crop, CV_32F);
-
-    cv::Mat disk(rows, cols, CV_32F);
-    const float mask_radius_sq = (kBallMaskFraction * radius) * (kBallMaskFraction * radius);
-    for (int r = 0; r < rows; r++) {
-        float* line = disk.ptr<float>(r);
-        const float dy = r - rows / 2.0f;
-        for (int c = 0; c < cols; c++) {
-            const float dx = c - cols / 2.0f;
-            line[c] = (dx * dx + dy * dy < mask_radius_sq) ? 1.0f : 0.0f;
+    cv::Mat crop(rows, cols, CV_32F);
+    cv::Mat finite_u8(rows, cols, CV_8UC1, cv::Scalar(255));
+    if (raw_gray_crop.type() == CV_8UC1) {
+        raw_gray_crop.convertTo(crop, CV_32F);
+    } else {
+        for (int r = 0; r < rows; ++r) {
+            const float* src = raw_gray_crop.ptr<float>(r);
+            float* dst = crop.ptr<float>(r);
+            uchar* fin = finite_u8.ptr<uchar>(r);
+            for (int c = 0; c < cols; ++c) {
+                const float v = src[c];
+                if (std::isfinite(v)) {
+                    dst[c] = (v > 0.0f) ? v : 0.0f;
+                } else {
+                    dst[c] = 0.0f;
+                    fin[c] = 0;
+                }
+            }
         }
     }
 
-    // Brightness of the ball around each pixel, counting only pixels on the ball
-    const double local_sigma = kLocalSigmaFraction * radius;
-    const int k = (int)(kLocalSigmaFraction * radius * 6) | 1;
-    cv::Mat weighted, coverage;
-    cv::GaussianBlur(crop.mul(disk), weighted, cv::Size(k, k), local_sigma);
-    cv::GaussianBlur(disk, coverage, cv::Size(k, k), local_sigma);
-    cv::Mat local = weighted / cv::max(coverage, 1e-3);
-    cv::Mat flat = crop / cv::max(local, 1.0);
+    cv::Mat disk(rows, cols, CV_32F);
+    cv::Mat disk_u8(rows, cols, CV_8UC1);
+    const float mask_radius_sq = (kBallMaskFraction * radius) * (kBallMaskFraction * radius);
+    const float med_radius_sq = (kMedianMaskFraction * radius) * (kMedianMaskFraction * radius);
+    std::vector<float> inner_pos;
+    inner_pos.reserve(static_cast<size_t>(rows) * static_cast<size_t>(cols));
+    for (int r = 0; r < rows; ++r) {
+        float* d_line = disk.ptr<float>(r);
+        uchar* d8_line = disk_u8.ptr<uchar>(r);
+        const float* c_line = crop.ptr<float>(r);
+        const uchar* fin_line = finite_u8.ptr<uchar>(r);
+        const float dy = static_cast<float>(r) - static_cast<float>(rows) / 2.0f;
+        for (int c = 0; c < cols; ++c) {
+            const float dx = static_cast<float>(c) - static_cast<float>(cols) / 2.0f;
+            const float r2 = dx * dx + dy * dy;
+            const bool on_disk = (fin_line[c] != 0) && (r2 < mask_radius_sq);
+            d_line[c] = on_disk ? 1.0f : 0.0f;
+            d8_line[c] = on_disk ? 255 : 0;
+            if (on_disk && r2 < med_radius_sq && c_line[c] > 0.0f) {
+                inner_pos.push_back(c_line[c]);
+            }
+        }
+    }
 
-    const double scale = radius / kReferenceRadius;
+    float ball_median = 0.0f;
+    if (!inner_pos.empty()) {
+        const size_t mid = inner_pos.size() / 2u;
+        std::nth_element(inner_pos.begin(), inner_pos.begin() + static_cast<std::ptrdiff_t>(mid), inner_pos.end());
+        ball_median = inner_pos[mid];
+    }
+    const float local_floor = std::max(1.0f, 0.02f * ball_median);
+
+    // Pre-Gaussian specular cap: clamp extreme LED specular glints (> kPreSpecRatio * ball_median)
+    // inside the ball disk before the local-mean normalized convolution so 10-26x RAW12 spikes
+    // cannot inflate `local` on surrounding dimples while normal diffuse shading stays untouched.
+    cv::Mat crop_for_local(rows, cols, CV_32F);
+    const float pre_spec_cap = kPreSpecRatio * ball_median;
+    for (int r = 0; r < rows; ++r) {
+        const float* c_line = crop.ptr<float>(r);
+        const uchar* d8_line = disk_u8.ptr<uchar>(r);
+        float* cl_line = crop_for_local.ptr<float>(r);
+        for (int c = 0; c < cols; ++c) {
+            if (d8_line[c] == 0) {
+                cl_line[c] = 0.0f;
+                continue;
+            }
+            // With no positive interior samples, a bright rim must not define local.
+            cl_line[c] = std::min(c_line[c], pre_spec_cap);
+        }
+    }
+
+    // Brightness of the ball around each pixel, counting only pixels on the ball.
+    const double local_sigma = std::max(0.5, static_cast<double>(kLocalSigmaFraction) * radius);
+    const int k = std::max(1, static_cast<int>(static_cast<double>(kLocalSigmaFraction) * radius * 6.0)) | 1;
+    cv::Mat weighted, coverage;
+    cv::GaussianBlur(crop_for_local, weighted, cv::Size(k, k), local_sigma);
+    cv::GaussianBlur(disk, coverage, cv::Size(k, k), local_sigma);
+
+    // Compute uncapped `fr` for glare detection and continuously capped `flat_for_dog`
+    // in [0, kGlareLevel] across the full crop (preserving smooth natural off-disk falloff
+    // and avoiding discontinuous 1.15 -> 1.00 cliffs around glare_dilated before DoG).
+    cv::Mat glare(rows, cols, CV_8UC1, cv::Scalar(0));
+    cv::Mat flat_for_dog(rows, cols, CV_32F);
+    for (int r = 0; r < rows; ++r) {
+        const float* c_line = crop.ptr<float>(r);
+        const uchar* d8_line = disk_u8.ptr<uchar>(r);
+        const float* w_line = weighted.ptr<float>(r);
+        const float* cov_line = coverage.ptr<float>(r);
+        uchar* g_line = glare.ptr<uchar>(r);
+        float* fd_line = flat_for_dog.ptr<float>(r);
+        for (int c = 0; c < cols; ++c) {
+            const float loc = w_line[c] / std::max(cov_line[c], 1e-3f);
+            const float denom = std::max(loc, local_floor);
+            const float raw_ratio = c_line[c] / denom;
+            const float fr = std::isfinite(raw_ratio) ? raw_ratio : 0.0f;
+            if (d8_line[c] != 0 && fr > kGlareLevel) {
+                g_line[c] = 255;
+            }
+            fd_line[c] = std::clamp(fr, 0.0f, kGlareLevel);
+        }
+    }
+
+    cv::Mat glare_dilated;
+    cv::dilate(glare, glare_dilated, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5)));
+    cv::Mat valid_native(rows, cols, CV_8UC1);
+    for (int r = 0; r < rows; ++r) {
+        const uchar* d8_line = disk_u8.ptr<uchar>(r);
+        const uchar* gd_line = glare_dilated.ptr<uchar>(r);
+        uchar* vn_line = valid_native.ptr<uchar>(r);
+        for (int c = 0; c < cols; ++c) {
+            vn_line[c] = (d8_line[c] != 0 && gd_line[c] == 0) ? 255 : 0;
+        }
+    }
+
+    const double scale = static_cast<double>(radius) / static_cast<double>(kReferenceRadius);
     cv::Mat fine, coarse;
-    cv::GaussianBlur(flat, fine, cv::Size(0, 0), kFineSigma * scale);
-    cv::GaussianBlur(flat, coarse, cv::Size(0, 0), kCoarseSigma * scale);
+    cv::GaussianBlur(flat_for_dog, fine, cv::Size(0, 0), std::max(0.1, static_cast<double>(kFineSigma) * scale));
+    cv::GaussianBlur(flat_for_dog, coarse, cv::Size(0, 0), std::max(0.1, static_cast<double>(kCoarseSigma) * scale));
     cv::Mat detail = (fine - coarse) / kValueScale;
     cv::min(detail, 1.0, detail);
     cv::max(detail, -1.0, detail);
-
-    cv::Mat glare = flat > kGlareLevel;
-    cv::dilate(glare, glare, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(5, 5)));
-    cv::Mat valid_native = (disk > 0) & ~glare;
 
     SurfaceInput input;
     cv::Mat valid_resized;
@@ -209,14 +301,15 @@ SurfaceInput MakeSurfaceInput(const cv::Mat& raw_gray_crop, float radius, int si
     cv::resize(valid_native, valid_resized, cv::Size(size, size), 0, 0, cv::INTER_NEAREST);
     input.valid = cv::Mat(size, size, CV_32F);
 
-    for (int r = 0; r < size; r++) {
+    for (int r = 0; r < size; ++r) {
         float* value = input.value.ptr<float>(r);
         float* valid = input.valid.ptr<float>(r);
         const uchar* keep = valid_resized.ptr<uchar>(r);
-        for (int c = 0; c < size; c++) {
-            valid[c] = keep[c] ? 1.0f : 0.0f;
+        for (int c = 0; c < size; ++c) {
+            const bool ok = (keep[c] != 0) && std::isfinite(value[c]);
+            valid[c] = ok ? 1.0f : 0.0f;
             // The training images store the value in 8 bits, so round it the same way here
-            value[c] = keep[c] ? (float)(std::nearbyint(value[c] * 127.0f) / 127.0) : 0.0f;
+            value[c] = ok ? static_cast<float>(std::nearbyint(value[c] * 127.0f) / 127.0) : 0.0f;
         }
     }
     return input;

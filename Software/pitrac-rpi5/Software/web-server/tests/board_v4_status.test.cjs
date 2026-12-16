@@ -23,12 +23,18 @@ test('LIVE once never auto-confirms, and a stale observation cannot authorize a 
     const state = {phase:'waiting', request_id:'first', remaining_ms:120000, beam_duty_pct:15, require_ready_ball:false};
     elements['v4-cal-confirm'] = {checked:true};
     elements['v4-cal-amps'] = {value:'4'};
+    elements['v4-sess-ready-gate'] = {value:'p6_required'};
+    ctx.renderLiveOnce({...state, require_ready_ball:undefined});
+    assert.equal(elements['v4-once-calibrate'].disabled, true);
     ctx.renderLiveOnce(state);
+    assert.match(elements['v4-ready-gate-badge'].textContent, /MAT-MARK BYPASS ACTIVE/);
     await ctx.runLiveOnce('confirm');
     assert.equal(calls.length, 0);
     await ctx.runLiveOnce('calibrate');
     assert.equal(calls.length, 1);
     assert.equal(calls[0][1].confirm_live_cal,true);
+    assert.equal(calls[0][1].ready_gate, 'mat_mark_bypass');
+    assert.equal(calls[0][1].require_ready_ball, false);
     assert.equal(elements['v4-cal-confirm'].checked, false);
     ctx.renderLiveOnce({...state, phase:'confirm', request_id:'second'});
     ctx._clearBoardStatusIndicators('stale');
@@ -38,7 +44,9 @@ test('LIVE once never auto-confirms, and a stale observation cannot authorize a 
     await ctx.runLiveOnce('confirm');
     await ctx.runLiveOnce('confirm');
     assert.equal(calls.length, 2);
-    assert.deepEqual(calls[1], ['/api/v2/board/live-once/confirm', {request_id:'second',confirm_one_shot:true}]);
+    assert.deepEqual(calls[1], ['/api/v2/board/live-once/confirm', {
+        request_id:'second', confirm_one_shot:true, ready_gate:'mat_mark_bypass', require_ready_ball:false,
+    }]);
 });
 
 test('non-RUNNING controller cannot offer one-shot controls', async () => {
@@ -51,7 +59,7 @@ test('non-RUNNING controller cannot offer one-shot controls', async () => {
     for (const power_state of ['RUNNING', 'SHUTTING_DOWN', 'POWERING_ON']) {
         ctx.fetchJson = async () => ({ok:true, status:200, data:{
             reachable:true, stale:false, fault_code:0, power_state, gates:{reconcile_required:false},
-            live_once:{phase:'confirm',request_id:'next',remaining_ms:2000},
+            live_once:{phase:'confirm',request_id:'next',remaining_ms:2000,require_ready_ball:true},
         }});
         await ctx.refreshBoardStatus();
         assert.equal(elements['v4-once-confirm'].disabled, power_state !== 'RUNNING');
@@ -472,4 +480,91 @@ test('common.js renders null speed cleanly as -- while preserving 2-ball VLA/HLA
     assert.equal(ctx.formatSided(29.3, 1), '29.3 R');
     assert.equal(ctx.formatSided(-5.8, 1), '5.8 L');
     assert.equal(ctx.formatNumber(0.0, 1), '0.0');
+});
+
+test('Ready Gate selector defaults to p6_required, shows textContent-only warning badge on mat_mark_bypass, and syncs payloads', async () => {
+    const jsSrc = fs.readFileSync(path.join(__dirname, '../static/js/board_v4.js'), 'utf8');
+    const htmlSrc = fs.readFileSync(path.join(__dirname, '../templates/board_v4.html'), 'utf8');
+    assert.match(htmlSrc, /id="v4-sess-ready-gate"/);
+    assert.match(htmlSrc, /<option value="p6_required" selected>/);
+    assert.match(htmlSrc, /<option value="mat_mark_bypass">/);
+    assert.match(htmlSrc, /id="v4-ready-gate-badge"/);
+    assert.doesNotMatch(jsSrc, /innerHTML/);
+
+    const elements = {
+        'v4-sess-mode': {value: 'dry'},
+        'v4-sess-ready-gate': {value: 'p6_required'},
+        'v4-ready-gate-badge': {className: 'badge badge-warning badge-sm hidden', textContent: ''},
+        'v4-sess-sheet-x': {value: '0'},
+        'v4-sess-tee-side': {value: 'left'},
+        'v4-sess-gain': {value: '8'},
+        'v4-sess-beam-duty': {value: '25'},
+        'v4-sess-idle-sleep': {value: '0'},
+        'v4-sess-msg': {classList: {remove() {}, add() {}}, className: '', textContent: ''},
+        'v4-cal-confirm': {checked: true},
+        'v4-cal-amps': {value: '9.0'},
+    };
+    const ctx = vm.createContext({
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        window: {confirm: () => true},
+        document: {addEventListener() {}, getElementById: id => elements[id] ||= {}},
+    });
+    vm.runInContext(jsSrc, ctx);
+
+    // Default p6_required keeps warning badge hidden and empty
+    ctx.updateV4ReadyGateBadge();
+    assert.match(elements['v4-ready-gate-badge'].className, /\bhidden\b/);
+    assert.equal(elements['v4-ready-gate-badge'].textContent, '');
+
+    // Switching to mat_mark_bypass reveals warning badge via textContent only
+    elements['v4-sess-ready-gate'].value = 'mat_mark_bypass';
+    ctx.updateV4ReadyGateBadge();
+    assert.doesNotMatch(elements['v4-ready-gate-badge'].className, /\bhidden\b/);
+    assert.match(elements['v4-ready-gate-badge'].textContent, /MAT-MARK BYPASS SELECTED/i);
+
+    // saveV4SessionConfig posts synced ready_gate + require_ready_ball
+    const calls = [];
+    ctx.refreshPowerPolicy = async () => {};
+    ctx.refreshBoardStatus = async () => {};
+    ctx.refreshCamStatus = async () => {};
+    ctx.renderStrobeCalSvg = () => {};
+    ctx.fetchJson = async (url, opts) => {
+        if (url === '/api/v2/session/config' && opts && opts.method === 'POST') {
+            const body = JSON.parse(opts.body);
+            calls.push([url, body]);
+            return {ok: true, data: {ok: true, data: {...body}}};
+        }
+        if (url === '/api/v2/session/config') {
+            return {ok: true, data: {ok: true, data: {mode: 'dry', ready_gate: 'mat_mark_bypass', require_ready_ball: false, shot_analogue_gain: 8}}};
+        }
+        if (url === '/api/v2/board/live-session/arm') {
+            const body = JSON.parse(opts.body);
+            calls.push([url, body]);
+            return {ok: true, data: {ok: true, data: {beam_duty_pct: body.beam_duty_pct, ready_gate: body.ready_gate, require_ready_ball: body.require_ready_ball, cal: {level: 437, confirm_mean_amps: 9.0}}}};
+        }
+        return {ok: true, data: {ok: true, data: {}}};
+    };
+
+    await ctx.saveV4SessionConfig(false);
+    assert.equal(calls[0][0], '/api/v2/session/config');
+    assert.equal(calls[0][1].ready_gate, 'mat_mark_bypass');
+    assert.equal(calls[0][1].require_ready_ball, false);
+    assert.match(elements['v4-sess-msg'].textContent, /ready_gate=mat_mark_bypass/);
+
+    await ctx.startLiveContinuousSession();
+    assert.equal(calls[1][0], '/api/v2/board/live-session/arm');
+    assert.equal(calls[1][1].ready_gate, 'mat_mark_bypass');
+    assert.equal(calls[1][1].require_ready_ball, false);
+    assert.match(elements['v4-live-session-result'].textContent, /mat_mark_bypass/);
+    elements['v4-sess-ready-gate'].value = 'p6_required';
+    ctx.updateV4ReadyGateBadge();
+    assert.match(elements['v4-ready-gate-badge'].textContent, /MAT-MARK BYPASS CONFIGURED/i);
+
+    // refreshV4SessionConfig handles legacy require_ready_ball-only responses (p6_required default)
+    ctx.fetchJson = async () => ({ok: true, data: {ok: true, data: {mode: 'standby', require_ready_ball: true}}});
+    await ctx.refreshV4SessionConfig();
+    assert.equal(elements['v4-sess-ready-gate'].value, 'p6_required');
+    assert.match(elements['v4-ready-gate-badge'].className, /\bhidden\b/);
 });

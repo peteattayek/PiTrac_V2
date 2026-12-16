@@ -615,62 +615,84 @@ bool LoadBoardV4SessionConfigFromJson(
     MiniJsonParser parser(config_json);
     if (!parser.Parse(root)) return false;
 
+    BoardV4SessionConfig tmp = scfg_out;
+    tmp.ready_gate.SetMode(tmp.ready_gate.EffectiveMode());
     bool any_found = false;
     if (const JsonVal* sess = root.FindPath({"gs_config", "board_v4", "session"})) {
         std::string mode_str;
         if (AsString(sess->Find("mode"), mode_str) && !mode_str.empty()) {
-            scfg_out.mode = ParseSessionMode(mode_str);
+            tmp.mode = ParseSessionMode(mode_str);
             any_found = true;
         }
-        bool req_ready = scfg_out.ready_gate.require_ready_ball;
-        if (AsBool(sess->Find("require_ready_ball"), req_ready)) {
-            scfg_out.ready_gate.require_ready_ball = req_ready;
+        if (const JsonVal* rg_val = sess->Find("ready_gate")) {
+            std::string rg_str;
+            ReadyGateMode parsed_rg = ReadyGateMode::kP6Required;
+            const JsonVal* req = sess->Find("require_ready_ball");
+            if (!AsString(rg_val, rg_str) || !TryParseReadyGateMode(rg_str, parsed_rg) ||
+                (req && (req->type != JsonVal::Type::kBool ||
+                         req->b != (parsed_rg == ReadyGateMode::kP6Required)))) {
+                // Never turn a malformed or partially updated policy into bypass.
+                scfg_out.ready_gate.SetMode(ReadyGateMode::kP6Required);
+                return false;
+            }
+            tmp.ready_gate.SetMode(parsed_rg);
+            any_found = true;
+        } else {
+            bool req_ready = tmp.ready_gate.require_ready_ball;
+            if (AsBool(sess->Find("require_ready_ball"), req_ready)) {
+                tmp.ready_gate.SetRequireReadyBall(req_ready);
+                any_found = true;
+            }
+        }
+        double min_behind_m = 0.0;
+        if (AsDouble(sess->Find("min_behind_sheet_m"), min_behind_m) && std::isfinite(min_behind_m)) {
+            tmp.ready_gate.min_behind_sheet_m = std::clamp(min_behind_m, 0.015, 0.12);
             any_found = true;
         }
         double gain_d = 0.0;
         if (AsDouble(sess->Find("shot_analogue_gain"), gain_d)) {
             const int g = std::clamp(static_cast<int>(std::llround(gain_d)), 0, 8);
-            scfg_out.shot_analogue_gain = static_cast<uint32_t>(g);
+            tmp.shot_analogue_gain = static_cast<uint32_t>(g);
             any_found = true;
         }
         double sheet_x = 0.0;
         if (AsDouble(sess->Find("sheet_x_boundary_px"), sheet_x) && sheet_x >= 0.0 && sheet_x <= 1600.0) {
-            scfg_out.ready_gate.sheet_x_boundary_px = sheet_x;
+            tmp.ready_gate.sheet_x_boundary_px = sheet_x;
             any_found = true;
         }
-        bool tee_left = scfg_out.ready_gate.tee_side_is_left;
+        bool tee_left = tmp.ready_gate.tee_side_is_left;
         if (AsBool(sess->Find("tee_side_is_left"), tee_left)) {
-            scfg_out.ready_gate.tee_side_is_left = tee_left;
+            tmp.ready_gate.tee_side_is_left = tee_left;
             any_found = true;
         }
         double prev_exp = 0.0;
         if (AsDouble(sess->Find("preview_exposure_us"), prev_exp) && prev_exp >= 1000.0 && prev_exp <= 150000.0) {
-            scfg_out.ready_gate.preview_exposure_us = static_cast<uint32_t>(std::llround(prev_exp));
+            tmp.ready_gate.preview_exposure_us = static_cast<uint32_t>(std::llround(prev_exp));
             any_found = true;
         }
-        bool swap_cams = scfg_out.swap_cameras;
+        bool swap_cams = tmp.swap_cameras;
         if (AsBool(sess->Find("swap_cameras"), swap_cams)) {
-            scfg_out.swap_cameras = swap_cams;
+            tmp.swap_cameras = swap_cams;
             any_found = true;
         }
         double beam_duty_d = 0.0;
         if (AsDouble(sess->Find("beam_duty_pct"), beam_duty_d)) {
-            scfg_out.beam_duty_pct = std::clamp(static_cast<int>(std::llround(beam_duty_d)), 2, 25);
+            tmp.beam_duty_pct = std::clamp(static_cast<int>(std::llround(beam_duty_d)), 2, 25);
             any_found = true;
         }
         double idle_sleep_d = 0.0;
         if (AsDouble(sess->Find("idle_sleep_sec"), idle_sleep_d)) {
-            scfg_out.idle_sleep_sec = std::clamp(static_cast<int>(std::llround(idle_sleep_d)), 0, 3600);
+            tmp.idle_sleep_sec = std::clamp(static_cast<int>(std::llround(idle_sleep_d)), 0, 3600);
             any_found = true;
         }
         double standby_duty_d = 0.0;
         if (AsDouble(sess->Find("standby_beam_duty_pct"), standby_duty_d)) {
-            scfg_out.standby_beam_duty_pct = std::clamp(static_cast<int>(std::llround(standby_duty_d)), 2, 25);
+            tmp.standby_beam_duty_pct = std::clamp(static_cast<int>(std::llround(standby_duty_d)), 2, 25);
             any_found = true;
         }
-        bool wake_prompt = scfg_out.wake_live_prompt_ui_only;
+        bool wake_prompt = tmp.wake_live_prompt_ui_only;
         if (AsBool(sess->Find("wake_live_prompt_ui_only"), wake_prompt)) {
-            scfg_out.wake_live_prompt_ui_only = wake_prompt;
+            tmp.wake_live_prompt_ui_only = wake_prompt;
             any_found = true;
         }
     }
@@ -681,14 +703,15 @@ bool LoadBoardV4SessionConfigFromJson(
         std::string lo;
         for (unsigned char c : handed) lo.push_back(static_cast<char>(std::tolower(c)));
         if (lo.find("left") != std::string::npos) {
-            scfg_out.pipeline_cfg.flight_dir_horiz_world = {-1.0, 0.0, 0.0};
+            tmp.pipeline_cfg.flight_dir_horiz_world = {-1.0, 0.0, 0.0};
         } else {
-            scfg_out.pipeline_cfg.flight_dir_horiz_world = {1.0, 0.0, 0.0};
+            tmp.pipeline_cfg.flight_dir_horiz_world = {1.0, 0.0, 0.0};
         }
-        scfg_out.pipeline_cfg.pulse_cfg.flight_dir_horiz_world = scfg_out.pipeline_cfg.flight_dir_horiz_world;
+        tmp.pipeline_cfg.pulse_cfg.flight_dir_horiz_world = tmp.pipeline_cfg.flight_dir_horiz_world;
         any_found = true;
     }
 
+    scfg_out = std::move(tmp);
     return any_found;
 }
 

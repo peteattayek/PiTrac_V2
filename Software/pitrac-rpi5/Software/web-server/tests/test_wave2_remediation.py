@@ -2454,12 +2454,26 @@ def test_live_once_http_separate_operator_confirmations(monkeypatch, tmp_path):
         mgr.run_guided_strobe_calibration.assert_not_called()
         mgr.confirm_live_once.assert_not_called()
         cal = {"confirm_live_cal": True, "request_id": "a"*32, "target_amps": 4.0}
-        assert client.post(url + "calibrate", headers=hdrs, json=cal).json()["data"]["awaiting_confirmation"]
+        # The LM may override the saved P6 setting. The reservation owns the policy.
+        mgr.get_status.return_value = {"reachable": True, "stale": False, "live_once": {
+            "phase": "waiting", "request_id": "a"*32, "require_ready_ball": False,
+        }}
+        mismatch = client.post(url + "calibrate", headers=hdrs, json={**cal, "require_ready_ball": True})
+        assert mismatch.status_code == 409 and mismatch.json()["error"] == "READY_GATE_MISMATCH"
+        mgr.run_guided_strobe_calibration.assert_not_called()
+        result = client.post(url + "calibrate", headers=hdrs, json=cal).json()["data"]
+        assert result["awaiting_confirmation"]
+        assert result["ready_gate"] == "mat_mark_bypass" and result["require_ready_ball"] is False
         mgr.run_guided_strobe_calibration.assert_called_once_with(confirm_live_cal=True, target_amps=4.0, live_once_id="a"*32)
         mgr.confirm_live_once.assert_not_called()
         assert client.post(url + "confirm", headers=hdrs, json=cal).status_code == 400
         approve = {"confirm_one_shot": True, "request_id": "b"*32}
-        assert client.post(url + "confirm", headers=hdrs, json=approve).json()["data"]["approved"]
+        assert client.post(url + "confirm", headers=hdrs, json=approve).status_code == 409
+        mgr.confirm_live_once.assert_not_called()
+        mgr.get_status.return_value["live_once"].update(phase="confirm", request_id="b"*32)
+        result = client.post(url + "confirm", headers=hdrs, json=approve).json()["data"]
+        assert result["approved"]
+        assert result["ready_gate"] == "mat_mark_bypass" and result["require_ready_ball"] is False
         mgr.confirm_live_once.assert_called_once_with("b"*32)
         srv.v2_board_manager = V2BoardManager(socket_path=str(tmp_path / "no-board.sock"))
         for action, payload in (("calibrate", cal), ("confirm", approve)):

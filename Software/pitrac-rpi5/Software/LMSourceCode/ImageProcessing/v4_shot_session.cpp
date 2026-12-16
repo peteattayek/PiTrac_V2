@@ -163,6 +163,23 @@ SessionMode ParseSessionMode(const std::string& raw) {
     return SessionMode::kStandby;
 }
 
+bool ReadyBallGateConfig::ApplyEnvironment(const char* ready_gate, const char* legacy_require) {
+    if (ready_gate) {
+        ReadyGateMode parsed{};
+        const bool ok = TryParseReadyGateMode(ready_gate, parsed);
+        SetMode(parsed);
+        return ok;
+    }
+    if (!legacy_require) return true;
+    std::string value(legacy_require);
+    for (char& c : value) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    const bool bypass = value == "0" || value == "false" || value == "f";
+    SetRequireReadyBall(!bypass);
+    return bypass || value == "1" || value == "true" || value == "t";
+}
+
 bool IsBallInReadyZone(const BallDetection2D& det, const ReadyBallGateConfig& cfg) {
     if (!std::isfinite(det.cx_px) || !std::isfinite(det.cy_px) || !std::isfinite(det.radius_px)) {
         return false;
@@ -426,7 +443,9 @@ BoardV4SessionController::BoardV4SessionController(
       cfg_(std::move(cfg)),
       hooks_(std::move(hooks)),
       clock_ms_(clock_ms ? std::move(clock_ms) : DefaultSessionClockMs),
-      joiner_(backend_, board_, cfg_.joiner_cfg, clock_ms_, hooks_.should_stop) {}
+      joiner_(backend_, board_, cfg_.joiner_cfg, clock_ms_, hooks_.should_stop) {
+    cfg_.ready_gate.SetMode(cfg_.ready_gate.EffectiveMode());
+}
 
 void BoardV4SessionController::Log(const std::string& level, const std::string& msg) const {
     if (hooks_.log) {
@@ -438,7 +457,7 @@ void BoardV4SessionController::ExpireReadyBallObservation() {
     ready_streak_ = 0;
     last_ready_frame_ms_.reset();
     ready_confirmed_ms_.reset();
-    if (cfg_.ready_gate.require_ready_ball && effective_mode_ != SessionMode::kStandby) {
+    if (cfg_.ready_gate.IsP6Required() && effective_mode_ != SessionMode::kStandby) {
         state_ = SessionState::kWaitingForReadyBall;
     }
 }
@@ -509,8 +528,9 @@ bool BoardV4SessionController::Start(std::string& err_out) {
         return false;
     }
     last_status_ = st;
-    last_live_shot_completed_ms_.reset();
-    post_live_cooldown_logged_ = false;
+    last_shot_completed_ms_.reset();
+    post_shot_cooldown_logged_ = false;
+    cfg_.ready_gate.SetMode(cfg_.ready_gate.EffectiveMode());
     cfg_.beam_duty_pct = std::clamp(cfg_.beam_duty_pct, 2, 25);
     cfg_.standby_beam_duty_pct = std::clamp(cfg_.standby_beam_duty_pct, 2, 25);
     cfg_.idle_sleep_sec = std::clamp(cfg_.idle_sleep_sec, 0, 3600);
@@ -526,7 +546,7 @@ bool BoardV4SessionController::Start(std::string& err_out) {
             err_out = "One-shot requires a validated stereo rig and fresh, healthy LIVE capability";
             return false;
         }
-        if (!board_.RegisterLiveOnce(cfg_.beam_duty_pct, cfg_.ready_gate.require_ready_ball, err_out)) {
+        if (!board_.RegisterLiveOnce(cfg_.beam_duty_pct, cfg_.ready_gate.IsP6Required(), err_out)) {
             return false;
         }
         started_ = true;
@@ -562,14 +582,16 @@ bool BoardV4SessionController::Start(std::string& err_out) {
             " can_arm_live=" + std::to_string(st.can_arm_live) +
             " detected_dry_pass_arm=" + std::to_string(st.detected_dry_pass_arm) +
             " live_strobe_attestation=" + std::to_string(st.live_strobe_attestation) + ")");
-    } else if (cfg_.ready_gate.require_ready_ball) {
+    } else if (cfg_.ready_gate.IsP6Required()) {
         state_ = SessionState::kWaitingForReadyBall;
         Log("info", std::string("Board v4 session started in ") + SessionModeName(effective_mode_) +
-            " mode with P6 Ready-for-Hit ball gate enabled (fw=" + st.fw_version_str + ")");
+            " mode with ready_gate=p6_required (fw=" + st.fw_version_str + ")");
     } else {
         state_ = SessionState::kArmed;
+        const int64_t eff_cd = std::max<int64_t>(2000, cfg_.post_live_shot_rearm_cooldown_ms);
         Log("info", std::string("Board v4 session started in ") + SessionModeName(effective_mode_) +
-            " mode (direct arming, fw=" + st.fw_version_str + ")");
+            " mode with ready_gate=mat_mark_bypass (direct arming, mandatory post-shot cooldown=" +
+            std::to_string(eff_cd) + " ms, fw=" + st.fw_version_str + ")");
     }
     return true;
 }
@@ -622,7 +644,7 @@ SessionStepReport BoardV4SessionController::StepOnce() {
         }
         if (state_ == SessionState::kWaitingForHandover) {
             effective_mode_ = SessionMode::kLive;
-            state_ = cfg_.ready_gate.require_ready_ball ? SessionState::kWaitingForReadyBall : SessionState::kArmed;
+            state_ = cfg_.ready_gate.IsP6Required() ? SessionState::kWaitingForReadyBall : SessionState::kArmed;
         }
     }
     if (state_ == SessionState::kDegraded) {
@@ -813,11 +835,22 @@ SessionStepReport BoardV4SessionController::StepWaitingForReadyBall() {
 SessionStepReport BoardV4SessionController::StepArmedCycle() {
     SessionStepReport rep{};
     rep.state = SessionState::kArmed;
+    const bool mat_mark_bypass = !cfg_.ready_gate.IsP6Required();
+    auto recover = [&](bool full_reset, std::string& err) {
+        if (!joiner_.RecoverAfterAmbiguity(full_reset, err)) return false;
+        // Even an unacknowledged arm may have fired. Only verified recovery
+        // bounds the last possible shot if the report or post-arm status was lost.
+        if (mat_mark_bypass) {
+            last_shot_completed_ms_ = clock_ms_();
+            post_shot_cooldown_logged_ = false;
+        }
+        return true;
+    };
 
     // 1. Complete any pending ambiguity recovery before arming next generation.
     if (joiner_.IsRecoveryRequired()) {
         std::string rec_err;
-        if (!joiner_.RecoverAfterAmbiguity(joiner_.IsFullStreamResetRequired(), rec_err)) {
+        if (!recover(joiner_.IsFullStreamResetRequired(), rec_err)) {
             ++consecutive_recovery_failures_;
             Log("error", "Board v4 ambiguity recovery failed (" +
                 std::to_string(consecutive_recovery_failures_) + "/" +
@@ -834,7 +867,7 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         consecutive_recovery_failures_ = 0;
         rep.recovered_this_step = true;
         // Expire any pre-recovery ready-ball observation so we re-verify a ball is on the tee.
-        if (cfg_.ready_gate.require_ready_ball) {
+        if (cfg_.ready_gate.IsP6Required()) {
             ExpireReadyBallObservation();
             rep.state = state_;
             rep.detail = "recovered_reverify_ready_ball";
@@ -849,7 +882,7 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
     // cleanly armed (an idle wait slice expiry keeps the MCU armed for >15 s golfer addresses!).
     if (!joiner_.IsArmed()) {
         // 1b. Expire stale ready-ball observation if arming was delayed past TTL.
-        if (cfg_.ready_gate.require_ready_ball && ready_confirmed_ms_.has_value()) {
+        if (cfg_.ready_gate.IsP6Required() && ready_confirmed_ms_.has_value()) {
             const int64_t age_ms = clock_ms_() - *ready_confirmed_ms_;
             if (age_ms >= cfg_.ready_gate.ready_observation_ttl_ms) {
                 Log("info", "Board v4 ready-ball observation expired before arm (" +
@@ -862,25 +895,30 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
             }
         }
 
-        // 1c. After a LIVE strobe burst, wait for photodiode HPF_TRACK (tau ~ 0.65 s)
-        // to decay off the 4095 rail before calling shot arm live, preventing SETTLE_ADC_INIT.
-        if (live_mode && cfg_.post_live_shot_rearm_cooldown_ms > 0 && last_live_shot_completed_ms_.has_value()) {
+        // 1c. Enforce post-shot re-arm cooldown:
+        //   - Under mat_mark_bypass: mandatory >= 2000 ms in BOTH LIVE and DRY so DRY never busy-loops
+        //     and LIVE photodiode HPF_TRACK (tau ~ 0.65 s) always decays off the 4095 rail.
+        //   - Under p6_required: honors configured post_live_shot_rearm_cooldown_ms in LIVE.
+        const int64_t effective_cooldown_ms = mat_mark_bypass
+            ? std::max<int64_t>(2000, cfg_.post_live_shot_rearm_cooldown_ms)
+            : (live_mode ? cfg_.post_live_shot_rearm_cooldown_ms : 0);
+        if (effective_cooldown_ms > 0 && last_shot_completed_ms_.has_value()) {
             const int64_t now_ms = clock_ms_();
-            const int64_t elapsed_ms = now_ms - *last_live_shot_completed_ms_;
-            if (elapsed_ms >= 0 && elapsed_ms < cfg_.post_live_shot_rearm_cooldown_ms) {
-                if (!post_live_cooldown_logged_) {
-                    Log("info", "Board v4 post-live-shot cooldown: waiting " +
-                        std::to_string(cfg_.post_live_shot_rearm_cooldown_ms) +
-                        " ms for photodiode HPF recovery before re-arm");
-                    post_live_cooldown_logged_ = true;
+            const int64_t elapsed_ms = now_ms - *last_shot_completed_ms_;
+            if (elapsed_ms >= 0 && elapsed_ms < effective_cooldown_ms) {
+                if (!post_shot_cooldown_logged_) {
+                    Log("info", std::string("Board v4 post-shot cooldown: waiting ") +
+                        std::to_string(effective_cooldown_ms) + " ms before re-arm (" +
+                        (mat_mark_bypass ? "mat_mark_bypass" : "photodiode HPF recovery") + ")");
+                    post_shot_cooldown_logged_ = true;
                 }
                 rep.state = state_;
-                rep.detail = "post_live_shot_cooldown_" +
-                    std::to_string(cfg_.post_live_shot_rearm_cooldown_ms - elapsed_ms) + "ms";
+                rep.detail = std::string(live_mode ? "post_live_shot_cooldown_" : "post_shot_cooldown_") +
+                    std::to_string(effective_cooldown_ms - elapsed_ms) + "ms";
                 return rep;
             }
-            last_live_shot_completed_ms_.reset();
-            post_live_cooldown_logged_ = false;
+            last_shot_completed_ms_.reset();
+            post_shot_cooldown_logged_ = false;
         }
 
         // 2. Live mode requires fresh board attestation on the current transport epoch (fail-closed).
@@ -926,7 +964,7 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         // 4. Arm next generation cleanly via ShotJoiner (verifies cameras idle + fresh MCU status + baseline).
         std::string arm_err;
         std::optional<int64_t> ready_until;
-        if (cfg_.ready_gate.require_ready_ball) {
+        if (cfg_.ready_gate.IsP6Required()) {
             if (!ready_confirmed_ms_) {
                 ExpireReadyBallObservation();
                 rep.state = state_;
@@ -947,7 +985,7 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
             Log("warning", "Board v4 ArmNextGeneration refused: " + arm_err);
             if (joiner_.IsRecoveryRequired() && !board_.IsLeaseLost()) {
                 std::string recovery_err;
-                rep.recovered_this_step = joiner_.RecoverAfterAmbiguity(true, recovery_err);
+                rep.recovered_this_step = recover(true, recovery_err);
                 if (!rep.recovered_this_step) Log("error", "Unverified arm; recovery pending: " + recovery_err);
             }
             ExpireReadyBallObservation();
@@ -1109,10 +1147,11 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         if (cfg_.mode == SessionMode::kLiveOnce) return rep;
 
         // Auto-rearm cycle: reset ready streak if P6 ready gate is active, and record
-        // completion time after a LIVE burst so photodiode HPF recovers before re-arm.
-        if (live_mode) {
-            last_live_shot_completed_ms_ = clock_ms_();
-            post_live_cooldown_logged_ = false;
+        // completion time after a LIVE burst or any mat_mark_bypass shot so photodiode HPF
+        // recovers and DRY bypass never busy-loops.
+        if (live_mode || mat_mark_bypass) {
+            last_shot_completed_ms_ = clock_ms_();
+            post_shot_cooldown_logged_ = false;
         }
         ExpireReadyBallObservation();
         rep.state = state_;
@@ -1120,11 +1159,12 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
     }
 
     // Non-clean join: NEVER publish a hit! Recover immediately unless shutting down or lease lost.
-    if (live_mode && bundle.report.has_value() &&
+    const bool live_burst_fired = live_mode && bundle.report.has_value() &&
         bundle.report->strobe_mode == StrobeMode::kLive &&
-        !bundle.report->scheduled_pulses.empty()) {
-        last_live_shot_completed_ms_ = clock_ms_();
-        post_live_cooldown_logged_ = false;
+        !bundle.report->scheduled_pulses.empty();
+    if (live_burst_fired || mat_mark_bypass) {
+        last_shot_completed_ms_ = clock_ms_();
+        post_shot_cooldown_logged_ = false;
     }
     std::string non_clean_report_diag;
     if (bundle.report.has_value()) {
@@ -1152,7 +1192,7 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
     }
 
     std::string rec_err;
-    if (!joiner_.RecoverAfterAmbiguity(bundle.requires_full_stream_reset, rec_err)) {
+    if (!recover(bundle.requires_full_stream_reset, rec_err)) {
         ++consecutive_recovery_failures_;
         Log("error", "Board v4 post-join recovery failed (" +
             std::to_string(consecutive_recovery_failures_) + "/" +
@@ -1340,7 +1380,7 @@ SessionStepReport BoardV4SessionController::StepSleepingWake() {
         return rep;
     }
 
-    state_ = cfg_.ready_gate.require_ready_ball
+    state_ = cfg_.ready_gate.IsP6Required()
         ? SessionState::kWaitingForReadyBall
         : SessionState::kArmed;
     rep.state = state_;
@@ -1374,8 +1414,8 @@ void BoardV4SessionController::Stop() {
         cameras_ready_sent_ = false;
     }
     started_ = false;
-    last_live_shot_completed_ms_.reset();
-    post_live_cooldown_logged_ = false;
+    last_shot_completed_ms_.reset();
+    post_shot_cooldown_logged_ = false;
     if (cfg_.mode != SessionMode::kLiveOnce || can_flush) (void)FlushPendingPublishes();
 }
 

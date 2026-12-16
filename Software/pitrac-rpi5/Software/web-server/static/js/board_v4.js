@@ -445,6 +445,46 @@ function renderCamResult(role, info) {
 
 let v4LmRunning = false;
 let v4RequireReadyBall = true;
+let v4ReadyGate = "p6_required";
+
+function _normalizeReadyGate(val, fallbackRequireReadyBall = true) {
+  if (val === "p6_required" || val === "mat_mark_bypass") return val;
+  return val === undefined && !fallbackRequireReadyBall ? "mat_mark_bypass" : "p6_required";
+}
+
+function _selectedReadyGate() {
+  const el = document.getElementById("v4-sess-ready-gate");
+  if (el && (el.value === "p6_required" || el.value === "mat_mark_bypass")) {
+    return el.value;
+  }
+  return "p6_required";
+}
+
+function updateV4ReadyGateBadge(modeOverride) {
+  const mode = _normalizeReadyGate(
+    modeOverride !== undefined ? modeOverride : _selectedReadyGate(),
+    true
+  );
+  const badge = document.getElementById("v4-ready-gate-badge");
+  if (!badge) return;
+  const onceBypass = liveOnce?.require_ready_ball === false;
+  const configured = v4ReadyGate === "mat_mark_bypass";
+  if (onceBypass || configured || mode === "mat_mark_bypass") {
+    badge.className = "badge badge-warning badge-sm";
+    badge.textContent = onceBypass
+      ? "MAT-MARK BYPASS ACTIVE (P6 OFF · LIVE once)"
+      : `MAT-MARK BYPASS ${configured ? "CONFIGURED" : "SELECTED"} (P6 OFF · >=2s cooldown)`;
+    if (badge.classList && typeof badge.classList.remove === "function") {
+      badge.classList.remove("hidden");
+    }
+  } else {
+    badge.className = "badge badge-warning badge-sm hidden";
+    badge.textContent = "";
+    if (badge.classList && typeof badge.classList.add === "function") {
+      badge.classList.add("hidden");
+    }
+  }
+}
 
 async function capturePreviewSnapshot() {
   if (v4LmRunning) {
@@ -482,7 +522,7 @@ let v4LiveActive = false;
 function _refreshLmReadyFeedOnce() {
   const sl = document.getElementById("v4-cam-status-line");
   if (!v4RequireReadyBall) {
-    if (sl) sl.textContent = "pitrac-lm is armed with P6 Ready-Ball Gate OFF (cameras are in hardware slave-trigger mode; enable P6 Ready Gate for live free-running feed)";
+    if (sl) sl.textContent = "pitrac-lm is armed with Ready Gate = mat_mark_bypass (P6 OFF; cameras are in hardware slave-trigger mode — select P6 Required for live free-running feed)";
     return;
   }
   const ts = Date.now();
@@ -970,7 +1010,8 @@ async function refreshV4SessionConfig() {
   }
   const s = data.data;
   v4LmRunning = Boolean(s.lm_running);
-  v4RequireReadyBall = Boolean(s.require_ready_ball);
+  v4ReadyGate = _normalizeReadyGate(s.ready_gate, s.require_ready_ball !== false);
+  v4RequireReadyBall = v4ReadyGate === "p6_required";
   if (lmBadge) {
     lmBadge.className = s.lm_running ? "badge badge-success badge-sm" : "badge badge-warning badge-sm";
     lmBadge.textContent = s.lm_running ? "RUNNING" : "STOPPED";
@@ -989,14 +1030,15 @@ async function refreshV4SessionConfig() {
     }
   }
   const modeEl = document.getElementById("v4-sess-mode");
-  const readyEl = document.getElementById("v4-sess-ready");
+  const readyGateEl = document.getElementById("v4-sess-ready-gate");
   const sheetEl = document.getElementById("v4-sess-sheet-x");
   const teeEl = document.getElementById("v4-sess-tee-side");
   const gainEl = document.getElementById("v4-sess-gain");
   const dutyEl = document.getElementById("v4-sess-beam-duty");
   const sleepEl = document.getElementById("v4-sess-idle-sleep");
   if (modeEl) modeEl.value = s.mode || "standby";
-  if (readyEl) readyEl.checked = Boolean(s.require_ready_ball);
+  if (readyGateEl) readyGateEl.value = v4ReadyGate;
+  updateV4ReadyGateBadge(v4ReadyGate);
   if (sheetEl) sheetEl.value = String(Number(s.sheet_x_boundary_px || 0));
   if (teeEl) teeEl.value = s.tee_side_is_left ? "left" : "right";
   if (gainEl) gainEl.value = String(Number(s.shot_analogue_gain || 4));
@@ -1152,9 +1194,12 @@ async function saveV4SessionConfig(restartLm) {
     msg.textContent = restartLm ? "Saving Board v4 session config & restarting pitrac-lm…" : "Saving config…";
   }
   try {
+    const readyGate = _selectedReadyGate();
+    const requireReadyBall = readyGate === "p6_required";
     const payload = {
       mode: document.getElementById("v4-sess-mode").value,
-      require_ready_ball: document.getElementById("v4-sess-ready").checked,
+      ready_gate: readyGate,
+      require_ready_ball: requireReadyBall,
       sheet_x_boundary_px: Number(document.getElementById("v4-sess-sheet-x").value) || 0,
       tee_side_is_left: document.getElementById("v4-sess-tee-side").value === "left",
       shot_analogue_gain: Number(document.getElementById("v4-sess-gain").value) || 4,
@@ -1177,11 +1222,12 @@ async function saveV4SessionConfig(restartLm) {
     }
     if (msg) {
       const rstat = data.data?.restart_result?.status || "saved";
+      const savedGate = _normalizeReadyGate(data.data?.ready_gate, data.data?.require_ready_ball !== false);
       const rearmWarn = data.data?.live_rearm_required
         ? ` — WARNING: LIVE strobe was armed at ${data.data.live_applied_beam_duty_pct ?? "?"}%; re-arm LIVE to apply ${data.data.beam_duty_pct}%`
         : "";
       msg.className = "text-xs font-mono " + (data.data?.live_rearm_required ? "text-warning" : "text-success");
-      msg.textContent = `Session saved: mode=${data.data.mode.toUpperCase()} ready_gate=${data.data.require_ready_ball} gain=${data.data.shot_analogue_gain} beam=${data.data.beam_duty_pct}% sleep=${data.data.idle_sleep_sec}s (${rstat})${rearmWarn}`;
+      msg.textContent = `Session saved: mode=${data.data.mode.toUpperCase()} ready_gate=${savedGate} gain=${data.data.shot_analogue_gain} beam=${data.data.beam_duty_pct}% sleep=${data.data.idle_sleep_sec}s (${rstat})${rearmWarn}`;
     }
     await Promise.all([refreshV4SessionConfig(), refreshPowerPolicy(), refreshBoardStatus(), refreshCamStatus()]);
   } finally {
@@ -1357,7 +1403,8 @@ function renderLiveOnce(run) {
   const status = document.getElementById("v4-once-status");
   const cal = document.getElementById("v4-once-calibrate");
   const arm = document.getElementById("v4-once-confirm");
-  liveOnce = run && run.remaining_ms > 0 && run.request_id ? run : null;
+  liveOnce = run && run.remaining_ms > 0 && run.request_id && typeof run.require_ready_ball === "boolean" ? run : null;
+  updateV4ReadyGateBadge();
   if (!status || !cal || !arm) return;
   cal.disabled = liveOnceBusy || liveOnce?.phase !== "waiting";
   arm.disabled = liveOnceBusy || liveOnce?.phase !== "confirm";
@@ -1369,7 +1416,7 @@ function renderLiveOnce(run) {
     consumed: "Arm consumed. No rearm. Check J7, not this screen.",
   };
   status.textContent = liveOnce
-    ? `${labels[liveOnce.phase] || "Unavailable"} P6 ${liveOnce.require_ready_ball ? "ON" : "OFF"} · beam setting ${liveOnce.beam_duty_pct}% · ${Math.ceil(liveOnce.remaining_ms / 1000)} s at last poll`
+    ? `${labels[liveOnce.phase] || "Unavailable"} P6 ${liveOnce.require_ready_ball ? "ON (p6_required)" : "OFF (mat_mark_bypass)"} · beam setting ${liveOnce.beam_duty_pct}% · ${Math.ceil(liveOnce.remaining_ms / 1000)} s at last poll`
     : "No current authorization. Select LIVE once and start the LM to prepare cameras.";
 }
 
@@ -1391,9 +1438,11 @@ async function runLiveOnce(action) {
   } else {
     body.confirm_one_shot = true;
   }
+  body.ready_gate = run.require_ready_ball ? "p6_required" : "mat_mark_bypass";
+  body.require_ready_ball = run.require_ready_ball;
   const prompt = cal
     ? `Supervised IR calibration at ${body.target_amps} A will emit pulses and hold LIVE for separate shot approval. Area and eyes clear?`
-    : `Authorize ONE detected LIVE shot at ${run.beam_duty_pct}% beam duty? P6 is ${run.require_ready_ball ? "ON" : "OFF: no visible ball required"}. Area and eyes clear?`;
+    : `Authorize ONE detected LIVE shot at ${run.beam_duty_pct}% beam duty? Ready Gate is ${run.require_ready_ball ? "p6_required (P6 ON)" : "mat_mark_bypass (P6 OFF: no visible ball required)"}. Area and eyes clear?`;
   if (!window.confirm(prompt)) return;
   liveOnceBusy = true;
   renderLiveOnce(null);
@@ -1426,14 +1475,15 @@ async function startLiveContinuousSession() {
   }
   const targetAmps = Number(document.getElementById("v4-cal-amps")?.value ?? 9.0) || 9.0;
   const beamDuty = Number(document.getElementById("v4-sess-beam-duty")?.value ?? 25);
-  const reqReady = Boolean(document.getElementById("v4-sess-ready")?.checked);
+  const readyGate = _selectedReadyGate();
+  const reqReady = readyGate === "p6_required";
   const gain = Number(document.getElementById("v4-sess-gain")?.value ?? 4) || 4;
   const sheetX = Number(document.getElementById("v4-sess-sheet-x")?.value ?? 0) || 0;
   const teeLeft = (document.getElementById("v4-sess-tee-side")?.value ?? "left") === "left";
   const idleSleep = Number(document.getElementById("v4-sess-idle-sleep")?.value ?? 0) || 0;
   const prompt =
     `Calibrate at ${targetAmps.toFixed(1)} A and start CONTINUOUS auto-rearm LIVE session?\n` +
-    `Beam Duty: ${beamDuty}% · Gain: ${gain}x · P6 Ready Gate: ${reqReady ? "ON" : "OFF"}.\n` +
+    `Beam Duty: ${beamDuty}% · Gain: ${gain}x · Ready Gate: ${readyGate === "mat_mark_bypass" ? "MAT-MARK BYPASS (P6 OFF)" : "P6 Required"}.\n` +
     `Click Stop LM when finished. Area and eyes clear?`;
   if (!window.confirm(prompt)) return;
   safety.checked = false;
@@ -1449,6 +1499,7 @@ async function startLiveContinuousSession() {
         confirm_continuous_live: true,
         target_amps: targetAmps,
         beam_duty_pct: beamDuty,
+        ready_gate: readyGate,
         require_ready_ball: reqReady,
         shot_analogue_gain: gain,
         sheet_x_boundary_px: sheetX,
@@ -1462,11 +1513,12 @@ async function startLiveContinuousSession() {
       return;
     }
     const d = data.data || {};
+    const armedGate = _normalizeReadyGate(d.ready_gate, d.require_ready_ball !== false);
     renderStrobeCalSvg(d.staircase || [], targetAmps, d.cal || null);
     if (out) {
       out.textContent =
         `LIVE auto-rearm active: solved level ${d.cal?.level ?? "?"} (${d.cal?.confirm_mean_amps ?? "?"} A), ` +
-        `duty ${d.beam_duty_pct ?? beamDuty}%, P6 ${d.require_ready_ball ? "ON" : "OFF"}. Wait for solid J7 green LED before swinging.`;
+        `duty ${d.beam_duty_pct ?? beamDuty}%, Ready Gate ${armedGate === "mat_mark_bypass" ? "mat_mark_bypass (P6 OFF)" : "p6_required"}. Wait for solid J7 green LED before swinging.`;
     }
   } finally {
     liveSessionBusy = false;

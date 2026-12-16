@@ -98,10 +98,14 @@
               <option value="live">LIVE continuous (auto-rearm)</option>
             </select>
           </label>
-          <label class="label cursor-pointer gap-1.5 py-0">
-            <input type="checkbox" id="v4-sess-ready" class="checkbox checkbox-xs checkbox-primary" checked />
-            <span class="label-text text-xs">P6 Ready-for-Hit Gate</span>
+          <label class="flex items-center gap-1" title="P6 Ready-for-Hit tee-ball gate policy (p6_required is fail-closed default; mat_mark_bypass skips P6 for out-of-FOV tee experiments with >= 2 s post-shot cooldown)">
+            Ready Gate:
+            <select id="v4-sess-ready-gate" class="select select-xs select-bordered font-mono" onchange="updateV4ReadyGateBadge()">
+              <option value="p6_required" selected>P6 Required (Default)</option>
+              <option value="mat_mark_bypass">Mat-Mark Bypass (Out-of-FOV Tee Experiment)</option>
+            </select>
           </label>
+          <span id="v4-ready-gate-badge" class="badge badge-warning badge-sm hidden"></span>
           <label class="flex items-center gap-1" title="Native 1600 px X boundary of IR light sheet (0 = disabled)">
             Sheet X (px):
             <input type="number" id="v4-sess-sheet-x" value="0" min="0" max="1600" step="10"

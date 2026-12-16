@@ -23,8 +23,8 @@ struct SurfaceInput {
     cv::Mat valid;  // 1 on usable ball pixels, 0 off the ball and on glare
 };
 
-// raw_gray_crop is the un-equalized square crop around the ball (CV_8UC1) with the
-// ball centered, and radius is the ball radius in that crop's pixels.
+// raw_gray_crop is the un-equalized square crop around the ball (CV_8UC1 or linear
+// CV_32FC1) with the ball centered, and radius is the ball radius in that crop's pixels.
 SurfaceInput MakeSurfaceInput(const cv::Mat& raw_gray_crop, float radius, int size);
 
 // Rotations follow the model's convention: p_b = R * p_a, with the image row as X

@@ -28,6 +28,7 @@
 #include <functional>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace golf_sim::v4 {
@@ -49,9 +50,26 @@ enum class SessionState {
     kWaitingForHandover = 6,
 };
 
+enum class ReadyGateMode {
+    kP6Required = 0,
+    kMatMarkBypass = 1,
+};
+
 const char* SessionModeName(SessionMode mode);
 const char* SessionStateName(SessionState state);
 SessionMode ParseSessionMode(const std::string& raw);
+// Shared with the offline archive parser, which does not link the session controller.
+constexpr const char* ReadyGateModeName(ReadyGateMode mode) {
+    return mode == ReadyGateMode::kMatMarkBypass ? "mat_mark_bypass" : "p6_required";
+}
+
+constexpr bool TryParseReadyGateMode(std::string_view raw, ReadyGateMode& out) {
+    out = ReadyGateMode::kP6Required;
+    if (raw == ReadyGateModeName(out)) return true;
+    if (raw != ReadyGateModeName(ReadyGateMode::kMatMarkBypass)) return false;
+    out = ReadyGateMode::kMatMarkBypass;
+    return true;
+}
 // The Board v4 LM unit lists 78 in RestartPreventExitStatus: report the
 // failure, but never request a replacement for a supervised attempt.
 constexpr int SessionFailureExitCode(SessionMode mode) {
@@ -59,7 +77,26 @@ constexpr int SessionFailureExitCode(SessionMode mode) {
 }
 
 struct ReadyBallGateConfig {
+    ReadyGateMode mode = ReadyGateMode::kP6Required;
     bool require_ready_ball = true;
+
+    void SetMode(ReadyGateMode m) {
+        SetRequireReadyBall(m != ReadyGateMode::kMatMarkBypass);
+    }
+    // nullptr means unset. An explicit invalid value forces P6, even if legacy says otherwise.
+    bool ApplyEnvironment(const char* ready_gate, const char* legacy_require);
+    void SetRequireReadyBall(bool req) {
+        require_ready_ball = req;
+        mode = req ? ReadyGateMode::kP6Required : ReadyGateMode::kMatMarkBypass;
+    }
+    ReadyGateMode EffectiveMode() const {
+        return (mode == ReadyGateMode::kMatMarkBypass || !require_ready_ball)
+            ? ReadyGateMode::kMatMarkBypass
+            : ReadyGateMode::kP6Required;
+    }
+    bool IsP6Required() const {
+        return EffectiveMode() == ReadyGateMode::kP6Required;
+    }
     float min_confidence = 0.55f;
     double min_radius_px = 20.0;
     double max_radius_px = 180.0;
@@ -303,8 +340,8 @@ private:
     uint64_t shots_published_ = 0;
     std::optional<int64_t> last_live_blocked_log_ms_;
     std::string last_live_blocked_detail_;
-    std::optional<int64_t> last_live_shot_completed_ms_;
-    bool post_live_cooldown_logged_ = false;
+    std::optional<int64_t> last_shot_completed_ms_;
+    bool post_shot_cooldown_logged_ = false;
     std::optional<int64_t> last_activity_ms_;
     bool wake_needs_live_rearm_ = false;
     std::string session_id_;

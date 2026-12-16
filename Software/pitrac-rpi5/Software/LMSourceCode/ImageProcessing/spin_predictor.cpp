@@ -16,6 +16,36 @@
 
 namespace golf_sim {
 
+namespace {
+
+bool IsValidSpinCrop(const cv::Mat& crop) {
+    if (crop.empty() || crop.rows <= 0 || crop.cols <= 0) {
+        return false;
+    }
+    const int t = crop.type();
+    if (t == CV_8UC1) {
+        return true;
+    }
+    if (t != CV_32FC1) {
+        return false;
+    }
+    for (int r = 0; r < crop.rows; ++r) {
+        const float* row = crop.ptr<float>(r);
+        for (int c = 0; c < crop.cols; ++c) {
+            if (!std::isfinite(row[c]) || row[c] < 0.0f) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool IsValidSpinCropPair(const cv::Mat& crop1, const cv::Mat& crop2) {
+    return IsValidSpinCrop(crop1) && IsValidSpinCrop(crop2) && crop1.type() == crop2.type();
+}
+
+}  // namespace
+
 SpinPredictor::SpinPredictor(const Config& config)
     : config_(config) {
 }
@@ -111,8 +141,7 @@ SpinPredictor::Result SpinPredictor::PredictContinuous(
     }
 
     const int s = config_.input_size;
-    if (s <= 0 || raw_ball_1.empty() || raw_ball_2.empty() ||
-        raw_ball_1.type() != CV_8UC1 || raw_ball_2.type() != CV_8UC1 ||
+    if (s <= 0 || !IsValidSpinCropPair(raw_ball_1, raw_ball_2) ||
         !std::isfinite(radius_1) || !std::isfinite(radius_2) ||
         radius_1 <= 0.0f || radius_2 <= 0.0f) {
         if (out_R_mid != nullptr) *out_R_mid = cv::Matx33d::eye();
@@ -225,8 +254,7 @@ SpinPredictor::Result SpinPredictor::PredictContinuousWideFallback(
 
     Result result;
     if (out_peak_margin != nullptr) *out_peak_margin = 0.0f;
-    if (!initialized_ || raw_ball_1.empty() || raw_ball_2.empty() ||
-        raw_ball_1.type() != CV_8UC1 || raw_ball_2.type() != CV_8UC1 ||
+    if (!initialized_ || !IsValidSpinCropPair(raw_ball_1, raw_ball_2) ||
         !std::isfinite(radius_1) || !std::isfinite(radius_2) ||
         radius_1 <= 0.0f || radius_2 <= 0.0f) {
         if (out_R_mid != nullptr) *out_R_mid = cv::Matx33d::eye();
@@ -306,8 +334,7 @@ bool SpinPredictor::EvaluateContinuousWideUniqueness(
     if (out_peak_margin != nullptr) *out_peak_margin = 0.0f;
     if (out_distinct_competitors != nullptr) *out_distinct_competitors = 0;
     const int s = config_.input_size;
-    if (s <= 0 || raw_ball_1.empty() || raw_ball_2.empty() ||
-        raw_ball_1.type() != CV_8UC1 || raw_ball_2.type() != CV_8UC1 ||
+    if (s <= 0 || !IsValidSpinCropPair(raw_ball_1, raw_ball_2) ||
         !std::isfinite(radius_1) || !std::isfinite(radius_2) ||
         radius_1 <= 0.0f || radius_2 <= 0.0f || !std::isfinite(candidate_score)) {
         return false;
@@ -342,8 +369,7 @@ std::vector<float> SpinPredictor::ScoreRotationsAtMidpointBatch(
 
     std::vector<float> out(R_mid_candidates.size(), -1.0f);
     const int s = config_.input_size;
-    if (R_mid_candidates.empty() || s <= 0 || raw_ball_1.empty() || raw_ball_2.empty() ||
-        raw_ball_1.type() != CV_8UC1 || raw_ball_2.type() != CV_8UC1 ||
+    if (R_mid_candidates.empty() || s <= 0 || !IsValidSpinCropPair(raw_ball_1, raw_ball_2) ||
         !std::isfinite(radius_1) || !std::isfinite(radius_2) ||
         radius_1 <= 0.0f || radius_2 <= 0.0f) {
         return out;

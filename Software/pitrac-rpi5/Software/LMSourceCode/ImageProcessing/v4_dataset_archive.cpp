@@ -61,7 +61,8 @@ bool EnsureSharedDirPerms(const fs::path& p, std::string& error_out) {
     gid_t exp_gid = 0;
     const bool check_gid = ExpectedSharedGroupId(p, exp_gid);
     if (check_gid) {
-        (void)::chown(p.c_str(), static_cast<uid_t>(-1), exp_gid);
+        const int chown_rc = ::chown(p.c_str(), static_cast<uid_t>(-1), exp_gid);
+        (void)chown_rc;
     }
     (void)::chmod(p.c_str(), 02775);
     struct stat st{};
@@ -91,7 +92,8 @@ bool EnsureSharedFilePerms(const fs::path& p, std::string& error_out) {
     gid_t exp_gid = 0;
     const bool check_gid = ExpectedSharedGroupId(p, exp_gid);
     if (check_gid) {
-        (void)::chown(p.c_str(), static_cast<uid_t>(-1), exp_gid);
+        const int chown_rc = ::chown(p.c_str(), static_cast<uid_t>(-1), exp_gid);
+        (void)chown_rc;
     }
     (void)::chmod(p.c_str(), 0664);
     struct stat st{};
@@ -214,6 +216,10 @@ void WriteCaptureSettings(std::ostringstream& os, const JoinedShotBundle& bundle
     if (bundle.live_applied_beam_duty_pct) os << *bundle.live_applied_beam_duty_pct; else os << "null";
     os << ",\"enable_c4\":";
     if (extra.enable_c4.has_value()) os << (*extra.enable_c4 ? "true" : "false"); else os << "null";
+    os << ",\"ready_gate\":";
+    if (!extra.ready_gate.empty()) os << "\"" << JsonEscape(extra.ready_gate) << "\""; else os << "null";
+    os << ",\"require_ready_ball\":";
+    if (extra.require_ready_ball.has_value()) os << (*extra.require_ready_ball ? "true" : "false"); else os << "null";
     os << ",\"input_source\":";
     if (!extra.input_source.empty()) os << "\"" << JsonEscape(extra.input_source) << "\""; else os << "null";
     os << ",\"yolo_model_sha256\":";
@@ -1743,6 +1749,30 @@ bool ParseDatasetShotMetaJson(
         out.enable_c4 = *c4;
     } else {
         out.legacy_missing_fields.push_back("enable_c4");
+    }
+
+    if (const JsonValue* rg = root.Find("ready_gate"); rg && rg->kind != JsonValue::Kind::kNull) {
+        if (rg->kind != JsonValue::Kind::kString) {
+            error_out = "Invalid ready_gate value in meta.json (must be string or null)";
+            return false;
+        }
+        ReadyGateMode parsed_rg = ReadyGateMode::kP6Required;
+        if (!TryParseReadyGateMode(rg->str_val, parsed_rg)) {
+            error_out = "Unknown ready_gate value in meta.json: " + rg->str_val;
+            return false;
+        }
+        out.ready_gate = ReadyGateModeName(parsed_rg);
+    }
+    if (const JsonValue* req = root.Find("require_ready_ball"); req && req->kind != JsonValue::Kind::kNull) {
+        if (req->kind != JsonValue::Kind::kBool) {
+            error_out = "Invalid require_ready_ball value in meta.json (must be bool or null)";
+            return false;
+        }
+        if (!out.ready_gate.empty() && req->bool_val != (out.ready_gate == "p6_required")) {
+            error_out = "Contradictory ready_gate and require_ready_ball in meta.json";
+            return false;
+        }
+        out.require_ready_ball = req->bool_val;
     }
 
     if (auto src = JsonOptString(root, "input_source")) {

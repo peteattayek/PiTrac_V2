@@ -198,7 +198,9 @@ public:
         detail_out = live_attested ? "" : "strobe live is OFF";
         return true;
     }
-    bool RegisterLiveOnce(int, bool, std::string&) override {
+    bool last_once_require_ready_ball = true;
+    bool RegisterLiveOnce(int, bool req_ready, std::string&) override {
+        last_once_require_ready_ball = req_ready;
         once_phase = "waiting";
         return cameras_ready;
     }
@@ -3747,6 +3749,8 @@ void TestDatasetArchiveRaw12AndMetaSidecar() {
     ameta.flight_dir_horiz_world = Vec3d{-1.0, 0.0, 0.0};
     ameta.beam_duty_pct = 10;
     ameta.enable_c4 = false;
+    ameta.ready_gate = "mat_mark_bypass";
+    ameta.require_ready_ball = false;
     ameta.rig_file = rig_ref.rel_path;
     ameta.rig_sha256 = rig_ref.sha256;
 
@@ -3803,6 +3807,11 @@ void TestDatasetArchiveRaw12AndMetaSidecar() {
         std::ifstream lfs(tmp_root / "attempts.jsonl");
         std::string line1, line2;
         CHECK(std::getline(lfs, line1) && std::getline(lfs, line2), "attempts.jsonl must have 2 lines");
+        for (const auto* line : {&line1, &line2}) {
+            CHECK(line->find("\"ready_gate\":\"mat_mark_bypass\"") != std::string::npos &&
+                  line->find("\"require_ready_ball\":false") != std::string::npos,
+                  "Both clean and failed attempts must record the effective ready policy");
+        }
         CHECK(line1.find("\"outcome\":\"JOINED_CLEAN\"") != std::string::npos &&
               line1.find("\"live_applied_beam_duty_pct\":15") != std::string::npos &&
               line1.find("\"admissible\":true") != std::string::npos,
@@ -3896,7 +3905,9 @@ void TestDatasetArchiveRaw12AndMetaSidecar() {
     CHECK(archived_non_admissible,
           "Non-admissible hard-negative kJoinedClean shots must still be archived with retained RAW12");
 
-    // Next attempt hits CAM_TIMEOUT -> archive_non_clean_join MUST be called so denominator stays exact!
+    // Next attempt hits CAM_TIMEOUT after mandatory mat_mark_bypass DRY cooldown (>= 2000 ms) ->
+    // archive_non_clean_join MUST be called so denominator stays exact!
+    aclock += 2500;
     inject_cam_timeout_next = true;
     auto astep2 = actrl.StepOnce();
     CHECK(!astep2.shot_processed && non_clean_logged == 1,
@@ -7171,6 +7182,623 @@ void TestSpinSolverSw1Sw2Sw3() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 33. Linear RAW12 Ball Refiner & Crop Extraction + Opt-In ready_gate=mat_mark_bypass
+// ---------------------------------------------------------------------------
+void TestRaw12LinearRefinerCropAndReadyGateMatMarkBypass() {
+    auto pack_y12p = [](const std::vector<uint16_t>& img, uint32_t w, uint32_t h) {
+        const size_t row_bytes = (static_cast<size_t>(w) * 3u) / 2u;
+        std::vector<uint8_t> out(row_bytes * static_cast<size_t>(h), 0u);
+        for (uint32_t y = 0; y < h; ++y) {
+            uint8_t* dst = out.data() + static_cast<size_t>(y) * row_bytes;
+            const uint16_t* src = img.data() + static_cast<size_t>(y) * w;
+            for (uint32_t x = 0; x < w; x += 2u) {
+                const uint16_t r0 = std::min<uint16_t>(src[x], 4095u);
+                const uint16_t r1 = std::min<uint16_t>(src[x + 1u], 4095u);
+                dst[0] = static_cast<uint8_t>(r0 >> 4);
+                dst[1] = static_cast<uint8_t>(r1 >> 4);
+                dst[2] = static_cast<uint8_t>((r0 & 0x0Fu) | ((r1 & 0x0Fu) << 4));
+                dst += 3;
+            }
+        }
+        return out;
+    };
+
+    // --- Part 1: Bright ball at lin12 = 1200 DN clips grey8 @ gain=8 (255 DN) yet is UNCLIPPED in RAW12 ---
+    {
+        constexpr uint32_t kW = 320u;
+        constexpr uint32_t kH = 280u;
+        constexpr uint16_t kPed = 230u;
+        constexpr uint32_t kGain = 8u;
+        const double true_cx = 160.35;
+        const double true_cy = 140.65;
+        const double true_r = 42.40;
+
+        std::vector<uint16_t> img12(static_cast<size_t>(kW) * static_cast<size_t>(kH), kPed);
+        for (uint32_t y = 0; y < kH; ++y) {
+            for (uint32_t x = 0; x < kW; ++x) {
+                const double d = std::hypot(static_cast<double>(x) - true_cx, static_cast<double>(y) - true_cy);
+                const double alpha = std::clamp(0.5 + (true_r - d) / 1.2, 0.0, 1.0);
+                // 1200 DN linear interior with +/-90 DN dimple modulation -> grey8 clips solid 255 at gain=8!
+                const double dimple = 90.0 * std::sin(0.50 * static_cast<double>(x)) * std::cos(0.50 * static_cast<double>(y));
+                const double lin = alpha * (1200.0 + dimple);
+                const int raw = static_cast<int>(std::llround(static_cast<double>(kPed) + lin));
+                img12[static_cast<size_t>(y) * kW + x] = static_cast<uint16_t>(std::clamp(raw, 0, 4095));
+            }
+        }
+
+        RawFrame f_raw{};
+        f_raw.valid = true;
+        f_raw.width = kW;
+        f_raw.height = kH;
+        f_raw.bytes_per_line = kW;
+        f_raw.format = CapturePixelFormat::kGrey8;
+        f_raw.bit_depth = 12;
+        f_raw.is_linear = true;
+        f_raw.digital_gain = kGain;
+        f_raw.raw12_tight = pack_y12p(img12, kW, kH);
+        int unpacked_ped = -1;
+        CHECK(V4L2Mira220Backend::UnpackRaw12PToScaledGrey8(
+                  f_raw.raw12_tight.data(), kW, kH, (kW * 3u) / 2u, kGain, f_raw.data, &unpacked_ped),
+              "UnpackRaw12PToScaledGrey8 must succeed");
+        f_raw.pedestal12 = unpacked_ped;
+        f_raw.bytes_used = static_cast<uint32_t>(f_raw.data.size());
+        CHECK(unpacked_ped == static_cast<int>(kPed), "Unpacked pedestal12 must match kPed=230");
+        CHECK(HasValidRaw12(f_raw), "HasValidRaw12 must accept valid tight Y12P RawFrame");
+        // Verify exact even & odd Y12P pixel decode
+        CHECK(SampleRaw12Pixel(f_raw, 160, 140) == img12[140u * kW + 160u] &&
+              SampleRaw12Pixel(f_raw, 161, 140) == img12[140u * kW + 161u],
+              "SampleRaw12Pixel must decode exact 12-bit even & odd pixels");
+        // Confirm grey8 interior truly clipped to 255
+        CHECK(f_raw.data[140u * kW + 160u] == 255u, "Synthetic bright ball must clip in grey8 at gain=8");
+
+        const BallDetection2D coarse{true_cx + 2.1, true_cy - 1.7, true_r + 2.4, 0.96f, false, false, 0.0, 0.0};
+        const RefinedBallCircle res_raw = RefineBallCircleSubpixel(f_raw, coarse);
+        CHECK(res_raw.refined, "RAW12 refiner must refine bright ball cleanly");
+        CHECK(!res_raw.detection.clipped && !res_raw.detection.saturated && res_raw.saturated_fraction == 0.0,
+              "Bright lin12=1200 DN (<4080) ball MUST report clipped=false & saturated=false with raw12_tight");
+        CHECK_NEAR(res_raw.detection.cx_px, true_cx, 0.25, "RAW12 refiner cx accuracy");
+        CHECK_NEAR(res_raw.detection.cy_px, true_cy, 0.25, "RAW12 refiner cy accuracy");
+        CHECK_NEAR(res_raw.detection.radius_px, true_r, 0.30, "RAW12 refiner radius accuracy");
+        CHECK(res_raw.detection.texture_score > 0.10,
+              "RAW12 refiner must preserve interior dimple texture_score despite grey8 clipping");
+
+        // Same frame without raw12_tight (grey8 fallback) MUST report clipped=true & saturated=true!
+        RawFrame f_grey = f_raw;
+        f_grey.raw12_tight.clear();
+        CHECK(!HasValidRaw12(f_grey), "Empty raw12_tight must report HasValidRaw12=false");
+        CHECK(ReplayRaw12MatchesGrey8(f_raw, f_grey, unpacked_ped) &&
+              !ReplayRaw12MatchesGrey8(f_raw, f_grey, unpacked_ped + 1),
+              "RAW12 replay must enforce archived pedestal parity");
+        std::swap(f_grey.width, f_grey.height);
+        CHECK(!ReplayRaw12MatchesGrey8(f_raw, f_grey, std::nullopt),
+              "Equal byte streams with different row geometry must not pass parity");
+        std::swap(f_grey.width, f_grey.height);
+        f_grey.data.back() ^= 1u;
+        CHECK(!ReplayRaw12MatchesGrey8(f_raw, f_grey, std::nullopt),
+              "A one-bit GREY8 difference must not pass parity");
+        f_grey.data.back() ^= 1u;
+        const RefinedBallCircle res_grey = RefineBallCircleSubpixel(f_grey, coarse);
+        CHECK(res_grey.detection.clipped && res_grey.detection.saturated && res_grey.saturated_fraction > 0.15,
+              "grey8-only fallback MUST still flag 255-clipped ball as clipped=true");
+
+        // ExtractSquareBallCropLinear: unclipped gain-matched linear DN:
+        //   max(0, (raw12 - ped12) * (digital_gain / 16.0)) + 12.0
+        // Compare against grey8 where all taps are above black and unclipped.
+        int side_lin = 0;
+        float rad_lin = 0.0f;
+        std::vector<float> crop_lin;
+        CHECK(ExtractSquareBallCropLinear(f_raw, res_raw.detection.cx_px, res_raw.detection.cy_px,
+                                          res_raw.detection.radius_px, side_lin, rad_lin, crop_lin),
+              "ExtractSquareBallCropLinear must succeed on RAW12 frame");
+        CHECK(side_lin >= 80 && (side_lin % 2) == 0 &&
+              crop_lin.size() == static_cast<size_t>(side_lin) * static_cast<size_t>(side_lin),
+              "Linear crop must be even square");
+        const float ctr_lin = crop_lin[static_cast<size_t>(side_lin / 2) * static_cast<size_t>(side_lin) +
+                                       static_cast<size_t>(side_lin / 2)];
+        const float corner_lin = crop_lin[0];
+        // At kGain=8 (scale=0.5), lin12=1200 +/- 90 -> 612 +/- 45 DN; dark floor is 12.0 DN.
+        CHECK(ctr_lin > 540.0f && ctr_lin < 690.0f,
+              "Gain-matched linear crop center must preserve unclipped ~612 DN (got " + std::to_string(ctr_lin) + ")");
+        CHECK_NEAR(corner_lin, 12.0, 0.25,
+                   "Gain-matched linear crop background must preserve +12 DN dark floor");
+
+        // Exact above-255 linearity check: raw12=1200, ped12=256, digital_gain=8 -> 484.0f (grey8 clips to 255)
+        {
+            constexpr uint32_t kSW = 64u;
+            constexpr uint32_t kSH = 64u;
+            constexpr uint16_t kSPed = 256u;
+            constexpr uint32_t kSGain = 8u;
+            std::vector<uint16_t> flat12(static_cast<size_t>(kSW) * static_cast<size_t>(kSH), kSPed);
+            for (uint32_t y = 16; y < 48; ++y) {
+                for (uint32_t x = 16; x < 48; ++x) {
+                    flat12[static_cast<size_t>(y) * kSW + x] = 1200u;
+                }
+            }
+            // Off the pedestal estimator's grid: below black, black, 1200, sensor rail.
+            flat12[31u * kSW + 24u] = 252u;
+            flat12[31u * kSW + 25u] = kSPed;
+            flat12[31u * kSW + 27u] = 4095u;
+            RawFrame f_exact{};
+            f_exact.valid = true;
+            f_exact.width = kSW;
+            f_exact.height = kSH;
+            f_exact.bytes_per_line = kSW;
+            f_exact.format = CapturePixelFormat::kGrey8;
+            f_exact.bit_depth = 12;
+            f_exact.is_linear = true;
+            f_exact.digital_gain = kSGain;
+            f_exact.raw12_tight = pack_y12p(flat12, kSW, kSH);
+            int exact_ped = -1;
+            CHECK(V4L2Mira220Backend::UnpackRaw12PToScaledGrey8(
+                      f_exact.raw12_tight.data(), kSW, kSH, (kSW * 3u) / 2u, kSGain, f_exact.data, &exact_ped) &&
+                  exact_ped == static_cast<int>(kSPed),
+                  "Exact gain-matched fixture unpack must match ped12=256");
+            f_exact.pedestal12 = exact_ped;
+            f_exact.bytes_used = static_cast<uint32_t>(f_exact.data.size());
+            CHECK(f_exact.data[32u * kSW + 32u] == 255u, "raw12=1200 @ ped=256, gain=8 must clip grey8 to 255");
+
+            int side_ex = 0;
+            float rad_ex = 0.0f;
+            std::vector<float> crop_ex;
+            CHECK(ExtractSquareBallCropLinear(f_exact, 32.0, 32.0, 10.0, side_ex, rad_ex, crop_ex),
+                  "ExtractSquareBallCropLinear exact fixture must succeed");
+            const float ctr_ex = crop_ex[static_cast<size_t>(side_ex / 2) * static_cast<size_t>(side_ex) +
+                                         static_cast<size_t>(side_ex / 2)];
+            CHECK_NEAR(ctr_ex, 484.0, 1e-4,
+                       "raw12=1200, ped12=256, gain=8 MUST yield exact 484.0f (got " + std::to_string(ctr_ex) + ")");
+
+            // At integer taps the RAW floor and upper range differ from GREY8.
+            CHECK(ExtractSquareBallCropLinear(f_exact, 23.5, 30.5, 10.0, side_ex, rad_ex, crop_ex),
+                  "Boundary crop must succeed");
+            const size_t mid = static_cast<size_t>(side_ex / 2) * (static_cast<size_t>(side_ex) + 1u);
+            CHECK(crop_ex.at(mid) == 12.0f && f_exact.data[31u * kSW + 24u] == 10u,
+                  "A sub-pedestal RAW tap floors at 12 even when grey8 is below 12");
+            CHECK(crop_ex.at(mid + 3u) == 1931.5f, "RAW12 must remain linear through raw=4095");
+
+            // Mixing 12 and 484 yields 248, not the 133.5 from already clipped 12 and 255.
+            CHECK(ExtractSquareBallCropLinear(f_exact, 25.0, 30.5, 10.0, side_ex, rad_ex, crop_ex) &&
+                  crop_ex.at(mid) == 248.0f, "Interpolation must retain an above-255 tap");
+            f_exact.raw12_tight.clear();
+            CHECK(ExtractSquareBallCropLinear(f_exact, 25.0, 30.5, 10.0, side_ex, rad_ex, crop_ex) &&
+                  crop_ex.at(mid) == 133.5f, "GREY8 fallback must interpolate the actual clipped bytes");
+        }
+
+        // Below-255 parity check: every pixel of an unclipped ball crop matches ExtractSquareBallCrop within <= 0.55 DN
+        {
+            std::vector<uint16_t> mid12(static_cast<size_t>(kW) * static_cast<size_t>(kH), kPed);
+            for (uint32_t y = 0; y < kH; ++y) {
+                for (uint32_t x = 0; x < kW; ++x) {
+                    const double d = std::hypot(static_cast<double>(x) - true_cx, static_cast<double>(y) - true_cy);
+                    const double alpha = std::clamp(0.5 + (true_r - d) / 1.2, 0.0, 1.0);
+                    const double dimple = 40.0 * std::sin(0.50 * static_cast<double>(x)) * std::cos(0.50 * static_cast<double>(y));
+                    // max gain-matched DN = (320 + 40) * 0.5 + 12 = 192 < 255 (strictly unclipped everywhere)
+                    const int raw = static_cast<int>(std::llround(static_cast<double>(kPed) + alpha * (320.0 + dimple)));
+                    mid12[static_cast<size_t>(y) * kW + x] = static_cast<uint16_t>(std::clamp(raw, 0, 4095));
+                }
+            }
+            RawFrame f_mid{};
+            f_mid.valid = true;
+            f_mid.width = kW;
+            f_mid.height = kH;
+            f_mid.bytes_per_line = kW;
+            f_mid.format = CapturePixelFormat::kGrey8;
+            f_mid.bit_depth = 12;
+            f_mid.is_linear = true;
+            f_mid.digital_gain = kGain;
+            f_mid.raw12_tight = pack_y12p(mid12, kW, kH);
+            int mid_ped = -1;
+            CHECK(V4L2Mira220Backend::UnpackRaw12PToScaledGrey8(
+                      f_mid.raw12_tight.data(), kW, kH, (kW * 3u) / 2u, kGain, f_mid.data, &mid_ped),
+                  "Unclipped ball unpack must succeed");
+            f_mid.pedestal12 = mid_ped;
+            f_mid.bytes_used = static_cast<uint32_t>(f_mid.data.size());
+
+            // 1) Integer-aligned centers (sx, sy exact integers): zero second rounding -> matches ExtractSquareBallCrop <= 0.55 DN
+            int side_u8 = 0, side_f = 0;
+            float rad_u8 = 0.0f, rad_f = 0.0f;
+            std::vector<uint8_t> crop_u8;
+            std::vector<float> crop_f;
+            CHECK(ExtractSquareBallCrop(f_mid, 160.5, 140.5, true_r, side_u8, rad_u8, crop_u8) &&
+                  ExtractSquareBallCropLinear(f_mid, 160.5, 140.5, true_r, side_f, rad_f, crop_f) &&
+                  side_u8 == side_f && crop_u8.size() == crop_f.size(),
+                  "Below-255 integer-aligned parity crops must succeed with equal dimensions");
+            float max_int_diff = 0.0f;
+            for (size_t i = 0; i < crop_u8.size(); ++i) {
+                CHECK(std::isfinite(crop_f[i]), "Integer-aligned RAW12 crop must be finite");
+                max_int_diff = std::max(max_int_diff, std::abs(crop_f[i] - static_cast<float>(crop_u8[i])));
+            }
+            CHECK(max_int_diff <= 0.55f,
+                  "Unclipped RAW12 gain-matched crop must match grey8 ExtractSquareBallCrop within <= 0.55 DN at integer samples (got " +
+                  std::to_string(max_int_diff) + ")");
+
+            // 2) Sub-pixel centers: bilinear RAW12 matches bilinear grey8 within <= 0.55 DN
+            //    (and double-rounded uint8_t ExtractSquareBallCrop within <= 1.05 DN).
+            RawFrame f_mid_grey = f_mid;
+            f_mid_grey.raw12_tight.clear();
+            int side_sp_u8 = 0, side_sp_f = 0, side_sp_gf = 0;
+            float rad_sp_u8 = 0.0f, rad_sp_f = 0.0f, rad_sp_gf = 0.0f;
+            std::vector<uint8_t> crop_sp_u8;
+            std::vector<float> crop_sp_f, crop_sp_gf;
+            CHECK(ExtractSquareBallCrop(f_mid, true_cx, true_cy, true_r, side_sp_u8, rad_sp_u8, crop_sp_u8) &&
+                  ExtractSquareBallCropLinear(f_mid, true_cx, true_cy, true_r, side_sp_f, rad_sp_f, crop_sp_f) &&
+                  ExtractSquareBallCropLinear(f_mid_grey, true_cx, true_cy, true_r, side_sp_gf, rad_sp_gf, crop_sp_gf) &&
+                  side_sp_u8 == side_sp_f && side_sp_f == side_sp_gf &&
+                  crop_sp_u8.size() == crop_sp_f.size() && crop_sp_f.size() == crop_sp_gf.size(),
+                  "Below-255 sub-pixel parity crops must succeed with equal dimensions");
+            float max_bilin_diff = 0.0f;
+            float max_u8_diff = 0.0f;
+            for (size_t i = 0; i < crop_sp_f.size(); ++i) {
+                CHECK(std::isfinite(crop_sp_f[i]) && std::isfinite(crop_sp_gf[i]),
+                      "Sub-pixel RAW12 and GREY8 crops must be finite");
+                max_bilin_diff = std::max(max_bilin_diff, std::abs(crop_sp_f[i] - crop_sp_gf[i]));
+                max_u8_diff = std::max(max_u8_diff, std::abs(crop_sp_f[i] - static_cast<float>(crop_sp_u8[i])));
+            }
+            CHECK(max_bilin_diff <= 0.55f && max_u8_diff <= 1.05f,
+                  "Unclipped sub-pixel RAW12 crop parity failed (bilin_diff=" + std::to_string(max_bilin_diff) +
+                  ", u8_diff=" + std::to_string(max_u8_diff) + ")");
+        }
+
+        int side_g = 0;
+        float rad_g = 0.0f;
+        std::vector<float> crop_g;
+        CHECK(ExtractSquareBallCropLinear(f_grey, true_cx, true_cy, true_r, side_g, rad_g, crop_g),
+              "ExtractSquareBallCropLinear must fall back cleanly to grey8 float when raw12_tight is empty");
+        const float ctr_g = crop_g[static_cast<size_t>(side_g / 2) * static_cast<size_t>(side_g) +
+                                   static_cast<size_t>(side_g / 2)];
+        const float corner_g = crop_g[0];
+        CHECK_NEAR(ctr_g, 255.0, 1.0, "grey8 linear fallback center should match 255 DN");
+        CHECK_NEAR(corner_g, 12.0, 1.0, "grey8 linear fallback dark background should match 12 DN");
+
+        // Genuinely sensor-saturated RAW12 ball (raw12 = 4095 >= 4080) MUST STILL flag clipped=true!
+        std::vector<uint16_t> sat12 = img12;
+        for (uint32_t y = 115; y <= 165; ++y) {
+            for (uint32_t x = 135; x <= 185; ++x) {
+                if (std::hypot(static_cast<double>(x) - true_cx, static_cast<double>(y) - true_cy) <= 0.65 * true_r) {
+                    sat12[static_cast<size_t>(y) * kW + x] = 4095u;
+                }
+            }
+        }
+        RawFrame f_sat = f_raw;
+        f_sat.raw12_tight = pack_y12p(sat12, kW, kH);
+        const RefinedBallCircle res_sat = RefineBallCircleSubpixel(f_sat, coarse);
+        CHECK(res_sat.detection.clipped && res_sat.detection.saturated && res_sat.saturated_fraction > 0.15,
+              "Genuinely saturated RAW12 (4095 DN >= 4080) MUST still report clipped=true & saturated=true");
+    }
+
+    // --- Part 2: ready_gate defaults, fail-closed JSON parsing, min_behind_sheet_m clamping ---
+    {
+        BoardV4SessionConfig def{};
+        CHECK(def.ready_gate.mode == ReadyGateMode::kP6Required &&
+              def.ready_gate.require_ready_ball &&
+              def.ready_gate.IsP6Required() &&
+              std::abs(def.ready_gate.min_behind_sheet_m - 0.042) < 1e-9,
+              "Default ready_gate MUST be fail-closed kP6Required with min_behind_sheet_m=0.042");
+
+        BoardV4SessionConfig bypass_cfg{};
+        CHECK(LoadBoardV4SessionConfigFromJson(
+                  R"({"gs_config":{"board_v4":{"session":{"mode":"dry","ready_gate":"mat_mark_bypass","min_behind_sheet_m":0.025}}}})",
+                  bypass_cfg),
+              "Valid mat_mark_bypass session JSON must parse");
+        CHECK(bypass_cfg.ready_gate.mode == ReadyGateMode::kMatMarkBypass &&
+              !bypass_cfg.ready_gate.require_ready_ball &&
+              !bypass_cfg.ready_gate.IsP6Required() &&
+              std::abs(bypass_cfg.ready_gate.min_behind_sheet_m - 0.025) < 1e-9,
+              "mat_mark_bypass and min_behind_sheet_m must parse & sync");
+
+        // min_behind_sheet_m clamping to [0.015, 0.12]
+        BoardV4SessionConfig clamp_lo{}, clamp_hi{};
+        CHECK(LoadBoardV4SessionConfigFromJson(
+                  R"({"gs_config":{"board_v4":{"session":{"min_behind_sheet_m":0.002}}}})", clamp_lo) &&
+              std::abs(clamp_lo.ready_gate.min_behind_sheet_m - 0.015) < 1e-9,
+              "min_behind_sheet_m must clamp low to 0.015 m");
+        CHECK(LoadBoardV4SessionConfigFromJson(
+                  R"({"gs_config":{"board_v4":{"session":{"min_behind_sheet_m":0.50}}}})", clamp_hi) &&
+              std::abs(clamp_hi.ready_gate.min_behind_sheet_m - 0.12) < 1e-9,
+              "min_behind_sheet_m must clamp high to 0.12 m");
+
+        // Legacy require_ready_ball only -> maps cleanly to ReadyGateMode
+        BoardV4SessionConfig leg_off{}, leg_on{};
+        leg_on.ready_gate.SetMode(ReadyGateMode::kMatMarkBypass);
+        CHECK(LoadBoardV4SessionConfigFromJson(
+                  R"({"gs_config":{"board_v4":{"session":{"require_ready_ball":false}}}})", leg_off) &&
+              leg_off.ready_gate.mode == ReadyGateMode::kMatMarkBypass && !leg_off.ready_gate.require_ready_ball,
+              "Legacy require_ready_ball=false must map to kMatMarkBypass");
+        CHECK(LoadBoardV4SessionConfigFromJson(
+                  R"({"gs_config":{"board_v4":{"session":{"require_ready_ball":true}}}})", leg_on) &&
+              leg_on.ready_gate.mode == ReadyGateMode::kP6Required && leg_on.ready_gate.require_ready_ball,
+              "Legacy require_ready_ball=true must map to kP6Required");
+
+        // Invalid ready_gate string or non-string MUST be rejected fail-closed to kP6Required!
+        BoardV4SessionConfig bad_rg{};
+        bad_rg.ready_gate.SetMode(ReadyGateMode::kMatMarkBypass);
+        CHECK(!LoadBoardV4SessionConfigFromJson(
+                  R"({"gs_config":{"board_v4":{"session":{"mode":"live","require_ready_ball":false,"ready_gate":"always_arm"}}}})",
+                  bad_rg),
+              "Unknown ready_gate string must return false");
+        CHECK(bad_rg.ready_gate.mode == ReadyGateMode::kP6Required &&
+              bad_rg.ready_gate.require_ready_ball &&
+              bad_rg.ready_gate.IsP6Required(),
+              "Rejected ready_gate MUST fail closed to kP6Required");
+        BoardV4SessionConfig bad_type{};
+        bad_type.ready_gate.SetMode(ReadyGateMode::kMatMarkBypass);
+        CHECK(!LoadBoardV4SessionConfigFromJson(
+                  R"({"gs_config":{"board_v4":{"session":{"ready_gate":false}}}})", bad_type) &&
+              bad_type.ready_gate.IsP6Required(),
+              "Non-string ready_gate MUST fail closed to kP6Required");
+        CHECK(!LoadBoardV4SessionConfigFromJson(
+                  R"({"gs_config":{"board_v4":{"session":{"ready_gate":"mat_mark_bypass","require_ready_ball":true}}}})",
+                  bypass_cfg) && bypass_cfg.ready_gate.IsP6Required(),
+              "An inconsistent stored pair must not override the requirement for a ball");
+
+        ReadyBallGateConfig gate{};
+        CHECK(gate.ApplyEnvironment(nullptr, "False") && !gate.IsP6Required(),
+              "Legacy false token must still select bypass");
+        CHECK(gate.ApplyEnvironment("p6_required", "0") && gate.IsP6Required(),
+              "An explicit gate must take precedence over the legacy flag");
+        for (const char* bad : {"", "MAT_MARK_BYPASS", " mat_mark_bypass", "mat_mark_bypass "}) {
+            ReadyGateMode parsed_gate = ReadyGateMode::kMatMarkBypass;
+            CHECK(!TryParseReadyGateMode(bad, parsed_gate) && parsed_gate == ReadyGateMode::kP6Required,
+                  "Only the exact allowlist may opt out of P6");
+            CHECK(gate.ApplyEnvironment("mat_mark_bypass", "1") && !gate.IsP6Required() &&
+                  !gate.ApplyEnvironment(bad, "0") && gate.IsP6Required(),
+                  "Invalid explicit gate must override both a saved bypass and legacy false");
+        }
+        CHECK(!gate.ApplyEnvironment(nullptr, "foo") && gate.IsP6Required() &&
+              !gate.ApplyEnvironment(nullptr, "01") && gate.IsP6Required(),
+              "Legacy prefixes alone must not disable P6");
+    }
+
+    // --- Part 3: kMatMarkBypass skips P6, enforces >= 2000 ms cooldown in BOTH DRY & LIVE, preserves LIVE_ONCE ---
+    {
+        auto make_rig = []() {
+            StereoRigCalibration rig{};
+            rig.cam0.fx = rig.cam0.fy = 2380.0;
+            rig.cam0.cx = 800.0;
+            rig.cam0.cy = 700.0;
+            rig.cam0.width = 1600;
+            rig.cam0.height = 1400;
+            rig.cam0.validated = true;
+            rig.cam1 = rig.cam0;
+            rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+            rig.t_world_cam0 = {0.0, -0.70, 0.20};
+            rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+            rig.t_10 = {-0.23, 0.0, 0.0};
+            rig.world_registered = true;
+            return rig;
+        };
+        const StereoRigCalibration rig = make_rig();
+        const PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "F1", true};
+        const PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "F1", true};
+
+        // 3a. DRY mode with ONLY mode=kMatMarkBypass and post_live_shot_rearm_cooldown_ms=0:
+        //     skips kWaitingForReadyBall AND enforces mandatory >= 2000 ms post-shot cooldown!
+        {
+            auto v4l2 = std::make_unique<FakeV4L2Ops>();
+            auto* v4l2_raw = v4l2.get();
+            V4L2Mira220Backend be(std::move(v4l2), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+            std::string err;
+            CHECK(be.OpenAndCommission(c0, c1, err), err);
+            be.SetShotAnalogueGain(1);
+
+            FakeBoardClient board;
+            board.fw_version_str = "1.75";
+            int64_t clk = 5000;
+            uint32_t seq = 10;
+            v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(1, 500000000LL));
+            v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(1, 500000000LL));
+            board.arm_ack_ns = clk * 1000000LL;
+            board.on_arm = [&](bool, uint32_t gen) {
+                const uint32_t s = seq++;
+                const int64_t ts = board.arm_ack_ns + 4000000LL;
+                v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(s, ts));
+                v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(s, ts + 50000LL));
+                auto r = MakeCleanReport(board.ticket_session, gen, StrobeMode::kDry, TriggerKind::kDetected);
+                r.observed_monotonic_ns = ts + 200000LL;
+                r.scheduled_pulses = {{0, 0.0, 20.0, false}, {1, 2000.0, 20.0, false}};
+                board.reports.push_back(r);
+                board.mcu_armed = false;
+            };
+
+            BoardV4SessionConfig cfg{};
+            cfg.mode = SessionMode::kDry;
+            cfg.ready_gate.mode = ReadyGateMode::kMatMarkBypass;  // Deliberately leave require_ready_ball untouched!
+            cfg.post_live_shot_rearm_cooldown_ms = 0;             // Must still default to >= 2000 ms in bypass!
+            BoardV4SessionController ctrl(be, board, rig, cfg, {}, [&]() { return clk; });
+            CHECK(ctrl.Start(err), err);
+            CHECK(ctrl.State() == SessionState::kArmed,
+                  "kMatMarkBypass must skip kWaitingForReadyBall and enter kArmed directly");
+
+            auto s1 = ctrl.StepOnce();
+            CHECK(s1.armed_this_step && s1.shot_processed && board.arm_calls == 1,
+                  "First DRY mat_mark_bypass shot must arm & process immediately");
+
+            clk += 500;
+            board.arm_ack_ns = clk * 1000000LL;
+            auto s2 = ctrl.StepOnce();
+            CHECK(!s2.armed_this_step && board.arm_calls == 1 &&
+                  s2.detail.find("post_shot_cooldown") != std::string::npos,
+                  "DRY mat_mark_bypass MUST block re-arm at +500 ms (no busy-loop): " + s2.detail);
+
+            clk += 1499;
+            board.arm_ack_ns = clk * 1000000LL;
+            auto s3 = ctrl.StepOnce();
+            CHECK(!s3.armed_this_step && board.arm_calls == 1,
+                  "DRY mat_mark_bypass MUST still block re-arm at +1999 ms");
+
+            clk += 1;
+            board.arm_ack_ns = clk * 1000000LL;
+            auto s4 = ctrl.StepOnce();
+            CHECK(s4.armed_this_step && s4.shot_processed && board.arm_calls == 2,
+                  "DRY mat_mark_bypass MUST re-arm cleanly at +2000 ms: " + s4.detail);
+            ctrl.Stop();
+            be.Close();
+        }
+
+        // 3b. LIVE mode with kMatMarkBypass & cooldown=0: still enforces >= 2000 ms cooldown AND VerifyLiveReadiness!
+        {
+            auto v4l2 = std::make_unique<FakeV4L2Ops>();
+            auto* v4l2_raw = v4l2.get();
+            V4L2Mira220Backend be(std::move(v4l2), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+            std::string err;
+            CHECK(be.OpenAndCommission(c0, c1, err), err);
+            be.SetShotAnalogueGain(1);
+
+            FakeBoardClient board;
+            board.fw_version_str = "1.75";
+            board.live_attested = false;
+            int64_t clk = 8000;
+            uint32_t seq = 20;
+            v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(1, 500000000LL));
+            v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(1, 500000000LL));
+            board.arm_ack_ns = clk * 1000000LL;
+            board.on_arm = [&](bool, uint32_t gen) {
+                const uint32_t s = seq++;
+                const int64_t ts = board.arm_ack_ns + 4000000LL;
+                v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(s, ts));
+                v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(s, ts + 50000LL));
+                auto r = MakeCleanReport(board.ticket_session, gen, StrobeMode::kLive, TriggerKind::kDetected);
+                r.observed_monotonic_ns = ts + 200000LL;
+                r.scheduled_pulses = {{0, 0.0, 20.0, true}, {1, 2000.0, 20.0, true}};
+                board.reports.push_back(r);
+                board.mcu_armed = false;
+            };
+
+            BoardV4SessionConfig cfg{};
+            cfg.mode = SessionMode::kLive;
+            cfg.ready_gate.SetMode(ReadyGateMode::kMatMarkBypass);
+            cfg.post_live_shot_rearm_cooldown_ms = 0;
+            BoardV4SessionController ctrl(be, board, rig, cfg, {}, [&]() { return clk; });
+            CHECK(ctrl.Start(err), err);
+
+            // Unattested LIVE MUST still block!
+            auto blocked = ctrl.StepOnce();
+            CHECK(!blocked.armed_this_step && board.arm_calls == 0 &&
+                  blocked.detail.find("live_not_attested") != std::string::npos,
+                  "kMatMarkBypass MUST NOT bypass VerifyLiveReadiness gate");
+
+            board.live_attested = true;
+            auto l1 = ctrl.StepOnce();
+            CHECK(l1.armed_this_step && l1.shot_processed && board.arm_calls == 1,
+                  "Attested LIVE mat_mark_bypass shot 1 must arm");
+            clk += 1500;
+            board.arm_ack_ns = clk * 1000000LL;
+            auto l2 = ctrl.StepOnce();
+            CHECK(!l2.armed_this_step && board.arm_calls == 1 &&
+                  l2.detail.find("post_live_shot_cooldown") != std::string::npos,
+                  "LIVE mat_mark_bypass with cooldown=0 MUST enforce >= 2000 ms floor");
+            clk += 500;
+            board.arm_ack_ns = clk * 1000000LL;
+            auto l3 = ctrl.StepOnce();
+            CHECK(l3.armed_this_step && l3.shot_processed && board.arm_calls == 2,
+                  "LIVE mat_mark_bypass must re-arm at +2000 ms");
+
+            // A shot can complete before the post-arm status check fails. Recovery
+            // consumes that report without a terminal join, but cannot waive cooldown.
+            clk += 2000;
+            board.arm_ack_ns = clk * 1000000LL;
+            const auto fire = board.on_arm;
+            board.on_arm = [&](bool live, uint32_t gen) {
+                fire(live, gen);
+                ++board.transport_epoch;
+            };
+            const auto ambiguous = ctrl.StepOnce();
+            CHECK(ambiguous.recovered_this_step && !ambiguous.shot_processed &&
+                  board.arm_calls == 3 && board.reports.empty(),
+                  "Post-arm epoch change must disarm and retire the fired report: " + ambiguous.detail);
+            board.on_arm = fire;
+            clk += 1999;
+            board.arm_ack_ns = clk * 1000000LL;
+            CHECK(!ctrl.StepOnce().armed_this_step && board.arm_calls == 3,
+                  "Bypass must not rearm within 2000 ms after ambiguous arm recovery");
+            ++clk;
+            board.arm_ack_ns = clk * 1000000LL;
+            CHECK(ctrl.StepOnce().armed_this_step && board.arm_calls == 4,
+                  "Verified recovery must allow a fresh arm after cooldown");
+            ctrl.Stop();
+            be.Close();
+        }
+
+        // 3c. LIVE_ONCE with kMatMarkBypass passes require_ready_ball=false and preserves single-shot handover & disarm
+        {
+            auto v4l2 = std::make_unique<FakeV4L2Ops>();
+            auto* v4l2_raw = v4l2.get();
+            V4L2Mira220Backend be(std::move(v4l2), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+            std::string err;
+            CHECK(be.OpenAndCommission(c0, c1, err), err);
+            be.SetShotAnalogueGain(1);
+
+            FakeBoardClient board;
+            board.fw_version_str = "1.75";
+            board.live_attested = true;
+            v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(1, 500000000LL));
+            v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(1, 500000000LL));
+            BoardV4SessionConfig cfg{};
+            cfg.mode = SessionMode::kLiveOnce;
+            cfg.ready_gate.SetMode(ReadyGateMode::kMatMarkBypass);
+            BoardV4SessionController ctrl(be, board, rig, cfg);
+            CHECK(ctrl.Start(err), err);
+            CHECK(!board.last_once_require_ready_ball && ctrl.State() == SessionState::kWaitingForHandover,
+                  "LIVE_ONCE with kMatMarkBypass must register require_ready_ball=false and wait for handover");
+            ctrl.Stop();
+            be.Close();
+        }
+    }
+
+    // --- Part 4: meta.json & attempts.jsonl archival of ready_gate + require_ready_ball ---
+    {
+        JoinedShotBundle bundle{};
+        bundle.event_key = "rg:q1:g1";
+        bundle.generation = 1;
+        bundle.outcome = JoinOutcome::kJoinedClean;
+        bundle.trigger_kind = TriggerKind::kDetected;
+        bundle.strobe_mode = StrobeMode::kLive;
+        bundle.publish_eligible = true;
+        bundle.report = MakeCleanReport(0x1234u, 1u, StrobeMode::kLive, TriggerKind::kDetected);
+        bundle.report->scheduled_pulses = {{0, 0.0, 20.0, true}, {1, 2000.0, 20.0, true}};
+
+        V2ProcessedShot shot{};
+        shot.event_key = bundle.event_key;
+        shot.admissible = true;
+        shot.publish_eligible = true;
+
+        DatasetArchiveMetadata meta{};
+        meta.tag = "rg_test";
+        meta.captured_utc = "2026-12-15T20:00:00Z";
+        meta.flight_dir_horiz_world = Vec3d{1.0, 0.0, 0.0};
+        meta.beam_duty_pct = 25;
+        meta.enable_c4 = true;
+        meta.input_source = "raw12";
+        meta.ready_gate = ReadyGateModeName(ReadyGateMode::kMatMarkBypass);
+        meta.require_ready_ball = false;
+
+        const std::string meta_json = SerializeDatasetShotMetaJson(bundle, {}, {}, shot, {}, meta);
+        CHECK(meta_json.find("\"ready_gate\":\"mat_mark_bypass\"") != std::string::npos &&
+              meta_json.find("\"require_ready_ball\":false") != std::string::npos,
+              "meta.json MUST explicitly record ready_gate and require_ready_ball");
+
+        ReplayShotMetadata parsed{};
+        std::string perr;
+        CHECK(ParseDatasetShotMetaJson(meta_json, parsed, perr), "ParseDatasetShotMetaJson failed: " + perr);
+        CHECK(parsed.ready_gate == "mat_mark_bypass" &&
+              parsed.require_ready_ball.has_value() && !(*parsed.require_ready_ball) &&
+              parsed.legacy_missing_fields.empty(),
+              "ParseDatasetShotMetaJson must round-trip ready_gate and require_ready_ball cleanly");
+
+        // Fail-closed on unknown ready_gate inside meta.json
+        const std::string bad_meta = R"({"event_key":"bad_rg","ready_gate":"bogus_bypass","join":{"strobe_mode":"LIVE","trigger_kind":"DETECTED"}})";
+        ReplayShotMetadata bad_parsed{};
+        CHECK(!ParseDatasetShotMetaJson(bad_meta, bad_parsed, perr),
+              "ParseDatasetShotMetaJson must reject unknown ready_gate values fail-closed");
+        std::string conflict = meta_json;
+        const auto flag = conflict.find("false", conflict.find("\"require_ready_ball\":"));
+        conflict.replace(flag, 5, "true");
+        CHECK(!ParseDatasetShotMetaJson(conflict, bad_parsed, perr) &&
+              perr.find("ready_gate") != std::string::npos,
+              "Replay must reject contradictory P6 evidence on an otherwise valid shot");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -7239,7 +7867,9 @@ int main() {
         std::cout << "[PASS] TestFirmwareV175RefusedJoinDiagnosticsAndWatchWindow\n";
         TestSpinSolverSw1Sw2Sw3();
         std::cout << "[PASS] TestSpinSolverSw1Sw2Sw3\n";
-        std::cout << "ALL 32 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW REPLAY SUITES PASSED.\n";
+        TestRaw12LinearRefinerCropAndReadyGateMatMarkBypass();
+        std::cout << "[PASS] TestRaw12LinearRefinerCropAndReadyGateMatMarkBypass\n";
+        std::cout << "ALL 33 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW + RAW12-RG REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

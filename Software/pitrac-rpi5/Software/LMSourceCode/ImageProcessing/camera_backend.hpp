@@ -66,7 +66,8 @@ struct RawFrame {
     // Honest one-copy contiguous buffer (row stride = bytes_per_line)
     std::vector<uint8_t> data;
     // Optional tight-packed MIPI RAW12 (Y12P, width*3/2 bytes/row) retained alongside
-    // unpacked 8-bit `data` when lossless dataset archival is enabled (empty by default).
+    // unpacked 8-bit `data` when native 12-bit shot capture or lossless dataset archival
+    // is active (empty by default).
     std::vector<uint8_t> raw12_tight;
     int pedestal12 = -1;
     uint32_t digital_gain = 1;

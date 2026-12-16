@@ -35,6 +35,7 @@ struct BallRefinerConfig {
     double neighbor_exclude_scale = 1.06;
     double border_margin_px = 2.0;
     uint8_t saturation_dn = 252;
+    uint16_t raw12_saturation_dn = 4080;
     double max_saturated_fraction = 0.15;
 };
 
@@ -47,9 +48,19 @@ struct RefinedBallCircle {
     double saturated_fraction = 0.0;
 };
 
-// Refine a coarse YOLO26 ball bounding-box circle to sub-pixel precision on a
-// native 8-bit grayscale frame via radial bright-limb gradient localization +
-// Huber-trimmed algebraic circle fit. Populates clipped, texture_score, and blur_px.
+// Returns true when `frame` carries a valid tight-packed MIPI Y12P buffer alongside
+// valid pedestal12 (0..4095) and digital_gain (>= 1) metadata.
+bool HasValidRaw12(const RawFrame& frame);
+
+// Decode a single 12-bit pixel (0..4095) directly from tight-packed Y12P `frame.raw12_tight`.
+// Clamps (x, y) to image bounds; returns 0 if HasValidRaw12(frame) is false.
+uint16_t SampleRaw12Pixel(const RawFrame& frame, int x, int y);
+
+// Refine a coarse YOLO26 ball bounding-box circle to sub-pixel precision via radial
+// bright-limb gradient localization + Huber-trimmed algebraic circle fit. When valid
+// tight-packed RAW12 is present on `frame`, evaluates saturation against true 12-bit
+// `raw12_saturation_dn` and samples unclipped gain-matched linear DN; otherwise falls
+// back to native 8-bit `frame.data`. Populates clipped, texture_score, and blur_px.
 // When `neighbors` is provided, rays/annulus samples encroaching on adjacent balls
 // in the same multi-flash frame are excluded so overlapping strobes cannot pull the
 // center. On low-contrast, short-arc, or out-of-trust-region ROIs, preserves initial
@@ -70,6 +81,23 @@ bool ExtractSquareBallCrop(
     int& side_out,
     float& crop_radius_out,
     std::vector<uint8_t>& gray_out,
+    double crop_padding = 1.05);
+
+// Extract a sub-pixel-centered square linear float crop of size (side x side) for
+// SpinPredictor. With valid RAW12, each tap is gain-matched before interpolation:
+// max(0, (raw12 - ped12) * clamp(digital_gain, 1, 16) / 16.0) + 12.0, no 255 cap.
+// The difference from bilinear grey8 is <= 0.5 DN when all contributing taps are
+// at or above pedestal and below clipping. Sub-pedestal taps floor at 12 here
+// (grey8 can go lower); a clipped tap can affect even a result below 255.
+// Without RAW12, interpolate grey8 `frame.data` directly as float (0..255).
+bool ExtractSquareBallCropLinear(
+    const RawFrame& frame,
+    double cx_px,
+    double cy_px,
+    double radius_px,
+    int& side_out,
+    float& crop_radius_out,
+    std::vector<float>& linear_out,
     double crop_padding = 1.05);
 
 }  // namespace golf_sim::v4

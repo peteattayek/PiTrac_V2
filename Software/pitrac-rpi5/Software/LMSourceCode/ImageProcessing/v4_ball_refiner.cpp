@@ -15,6 +15,19 @@ namespace golf_sim::v4 {
 namespace {
 
 constexpr double kPi = 3.14159265358979323846;
+constexpr double kRaw12DarkFloorDn = 12.0;
+
+inline uint16_t DecodeRaw12RowPixel(const uint8_t* row, int x) {
+    const uint8_t* p = row + (static_cast<size_t>(x) / 2u) * 3u;
+    if ((x & 1) == 0) {
+        return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 4) | (p[2] & 0x0Fu));
+    }
+    return static_cast<uint16_t>((static_cast<uint16_t>(p[1]) << 4) | ((p[2] >> 4) & 0x0Fu));
+}
+
+inline double Raw12ToGainMatchedDn(uint16_t raw12, double ped12, double gain_scale) {
+    return std::max(0.0, (static_cast<double>(raw12) - ped12) * gain_scale) + kRaw12DarkFloorDn;
+}
 
 double SampleBilinearGray(const RawFrame& frame, double x, double y) {
     const int w = static_cast<int>(frame.width);
@@ -39,6 +52,33 @@ double SampleBilinearGray(const RawFrame& frame, double x, double y) {
     const double p10 = static_cast<double>(row0[x1]);
     const double p01 = static_cast<double>(row1[x0]);
     const double p11 = static_cast<double>(row1[x1]);
+
+    const double top = p00 + fx * (p10 - p00);
+    const double bot = p01 + fx * (p11 - p01);
+    return top + fy * (bot - top);
+}
+
+double SampleBilinearRaw12GainMatched(
+    const RawFrame& frame, double x, double y, double ped12, double gain_scale) {
+    const int w = static_cast<int>(frame.width);
+    const int h = static_cast<int>(frame.height);
+    const size_t row_bytes = (static_cast<size_t>(frame.width) * 3u) / 2u;
+
+    const double xc = std::clamp(x, 0.0, static_cast<double>(w - 1));
+    const double yc = std::clamp(y, 0.0, static_cast<double>(h - 1));
+    const int x0 = static_cast<int>(std::floor(xc));
+    const int y0 = static_cast<int>(std::floor(yc));
+    const int x1 = std::min(x0 + 1, w - 1);
+    const int y1 = std::min(y0 + 1, h - 1);
+    const double fx = xc - static_cast<double>(x0);
+    const double fy = yc - static_cast<double>(y0);
+
+    const uint8_t* row0 = frame.raw12_tight.data() + static_cast<size_t>(y0) * row_bytes;
+    const uint8_t* row1 = frame.raw12_tight.data() + static_cast<size_t>(y1) * row_bytes;
+    const double p00 = Raw12ToGainMatchedDn(DecodeRaw12RowPixel(row0, x0), ped12, gain_scale);
+    const double p10 = Raw12ToGainMatchedDn(DecodeRaw12RowPixel(row0, x1), ped12, gain_scale);
+    const double p01 = Raw12ToGainMatchedDn(DecodeRaw12RowPixel(row1, x0), ped12, gain_scale);
+    const double p11 = Raw12ToGainMatchedDn(DecodeRaw12RowPixel(row1, x1), ped12, gain_scale);
 
     const double top = p00 + fx * (p10 - p00);
     const double bot = p01 + fx * (p11 - p01);
@@ -149,6 +189,29 @@ double Percentile(std::vector<double>& vals, double q) {
 
 }  // namespace
 
+bool HasValidRaw12(const RawFrame& frame) {
+    if (!frame.valid || frame.width < 2u || (frame.width % 2u) != 0u || frame.height == 0u) {
+        return false;
+    }
+    if (frame.pedestal12 < 0 || frame.pedestal12 > 4095 || frame.digital_gain < 1u) {
+        return false;
+    }
+    const size_t row_bytes = (static_cast<size_t>(frame.width) * 3u) / 2u;
+    const size_t expected_bytes = row_bytes * static_cast<size_t>(frame.height);
+    return expected_bytes > 0u && frame.raw12_tight.size() == expected_bytes;
+}
+
+uint16_t SampleRaw12Pixel(const RawFrame& frame, int x, int y) {
+    if (!HasValidRaw12(frame)) return 0u;
+    const int w = static_cast<int>(frame.width);
+    const int h = static_cast<int>(frame.height);
+    const int xc = std::clamp(x, 0, w - 1);
+    const int yc = std::clamp(y, 0, h - 1);
+    const size_t row_bytes = (static_cast<size_t>(frame.width) * 3u) / 2u;
+    const uint8_t* row = frame.raw12_tight.data() + static_cast<size_t>(yc) * row_bytes;
+    return DecodeRaw12RowPixel(row, xc);
+}
+
 RefinedBallCircle RefineBallCircleSubpixel(
     const RawFrame& frame,
     const BallDetection2D& initial,
@@ -168,7 +231,8 @@ RefinedBallCircle RefineBallCircleSubpixel(
     result.detection.border_clipped = false;
     result.detection.saturated = false;
 
-    if (!frame.valid || frame.data.empty() || frame.width < 16 || frame.height < 16) {
+    const bool use_raw12 = HasValidRaw12(frame);
+    if (!frame.valid || frame.width < 16 || frame.height < 16) {
         return result;
     }
     if (!std::isfinite(initial.cx_px) || !std::isfinite(initial.cy_px) ||
@@ -179,9 +243,14 @@ RefinedBallCircle RefineBallCircleSubpixel(
     const int w = static_cast<int>(frame.width);
     const int h = static_cast<int>(frame.height);
     const size_t stride = frame.bytes_per_line >= frame.width ? frame.bytes_per_line : frame.width;
-    if (frame.data.size() < stride * static_cast<size_t>(h)) {
+    if (!use_raw12 && (frame.data.empty() || frame.data.size() < stride * static_cast<size_t>(h))) {
         return result;
     }
+    const double ped12 = use_raw12 ? static_cast<double>(frame.pedestal12) : 0.0;
+    const double gain_scale = use_raw12
+        ? (static_cast<double>(std::clamp<uint32_t>(frame.digital_gain, 1u, 16u)) / 16.0)
+        : 1.0;
+    const size_t raw12_row_bytes = use_raw12 ? ((static_cast<size_t>(frame.width) * 3u) / 2u) : 0u;
 
     // 1. Sample interior disk and exterior annulus to estimate fg, bg, texture, and saturation.
     const double r0 = initial.radius_px;
@@ -237,18 +306,37 @@ RefinedBallCircle RefineBallCircleSubpixel(
 
     for (int y = ymin; y <= ymax; ++y) {
         const double dy = static_cast<double>(y) - initial.cy_px;
-        const uint8_t* row = frame.data.data() + static_cast<size_t>(y) * stride;
-        for (int x = xmin; x <= xmax; ++x) {
-            const double dx = static_cast<double>(x) - initial.cx_px;
-            const double d2 = dx * dx + dy * dy;
-            const uint8_t px = row[x];
-            if (d2 <= r_in_sq) {
-                ++inner_total;
-                if (px >= cfg.saturation_dn) ++inner_sat;
-                inner_vals.push_back(static_cast<double>(px));
-            } else if (d2 >= r_bg_lo_sq && d2 <= r_bg_hi_sq) {
-                if (!inside_neighbor(static_cast<double>(x), static_cast<double>(y))) {
-                    outer_vals.push_back(static_cast<double>(px));
+        if (use_raw12) {
+            const uint8_t* raw_row = frame.raw12_tight.data() + static_cast<size_t>(y) * raw12_row_bytes;
+            for (int x = xmin; x <= xmax; ++x) {
+                const double dx = static_cast<double>(x) - initial.cx_px;
+                const double d2 = dx * dx + dy * dy;
+                const uint16_t raw12 = DecodeRaw12RowPixel(raw_row, x);
+                const double px_val = Raw12ToGainMatchedDn(raw12, ped12, gain_scale);
+                if (d2 <= r_in_sq) {
+                    ++inner_total;
+                    if (raw12 >= cfg.raw12_saturation_dn) ++inner_sat;
+                    inner_vals.push_back(px_val);
+                } else if (d2 >= r_bg_lo_sq && d2 <= r_bg_hi_sq) {
+                    if (!inside_neighbor(static_cast<double>(x), static_cast<double>(y))) {
+                        outer_vals.push_back(px_val);
+                    }
+                }
+            }
+        } else {
+            const uint8_t* row = frame.data.data() + static_cast<size_t>(y) * stride;
+            for (int x = xmin; x <= xmax; ++x) {
+                const double dx = static_cast<double>(x) - initial.cx_px;
+                const double d2 = dx * dx + dy * dy;
+                const uint8_t px = row[x];
+                if (d2 <= r_in_sq) {
+                    ++inner_total;
+                    if (px >= cfg.saturation_dn) ++inner_sat;
+                    inner_vals.push_back(static_cast<double>(px));
+                } else if (d2 >= r_bg_lo_sq && d2 <= r_bg_hi_sq) {
+                    if (!inside_neighbor(static_cast<double>(x), static_cast<double>(y))) {
+                        outer_vals.push_back(static_cast<double>(px));
+                    }
                 }
             }
         }
@@ -360,8 +448,11 @@ RefinedBallCircle RefineBallCircleSubpixel(
 
         for (int s = 0; s < n_steps; ++s) {
             const double rr = r_start + static_cast<double>(s) * dr;
-            prof[static_cast<size_t>(s)] =
-                SampleBilinearGray(frame, initial.cx_px + rr * ct, initial.cy_px + rr * st);
+            const double sx = initial.cx_px + rr * ct;
+            const double sy = initial.cy_px + rr * st;
+            prof[static_cast<size_t>(s)] = use_raw12
+                ? SampleBilinearRaw12GainMatched(frame, sx, sy, ped12, gain_scale)
+                : SampleBilinearGray(frame, sx, sy);
         }
 
         // Zero-phase [1, 2, 1] / 4 radial smoothing suppresses single-pixel read noise.
@@ -744,6 +835,57 @@ bool ExtractSquareBallCrop(
             const double sx = cx_px + (static_cast<double>(c) + 0.5 - center);
             const double v = SampleBilinearGray(frame, sx, sy);
             dst[c] = static_cast<uint8_t>(std::clamp(std::llround(v), 0LL, 255LL));
+        }
+    }
+
+    side_out = side;
+    crop_radius_out = static_cast<float>(radius_px);
+    return true;
+}
+
+bool ExtractSquareBallCropLinear(
+    const RawFrame& frame,
+    double cx_px,
+    double cy_px,
+    double radius_px,
+    int& side_out,
+    float& crop_radius_out,
+    std::vector<float>& linear_out,
+    double crop_padding) {
+
+    const bool use_raw12 = HasValidRaw12(frame);
+    if (!frame.valid || frame.width == 0 || frame.height == 0) {
+        return false;
+    }
+    const size_t stride = frame.bytes_per_line >= frame.width ? frame.bytes_per_line : frame.width;
+    if (!use_raw12 &&
+        (frame.data.empty() || frame.data.size() < stride * static_cast<size_t>(frame.height))) {
+        return false;
+    }
+    if (!std::isfinite(cx_px) || !std::isfinite(cy_px) ||
+        !std::isfinite(radius_px) || radius_px < 4.0 ||
+        !std::isfinite(crop_padding) || crop_padding < 1.0) {
+        return false;
+    }
+
+    const int half = std::max(8, static_cast<int>(std::llround(radius_px * crop_padding)));
+    const int side = 2 * half;
+    linear_out.assign(static_cast<size_t>(side) * static_cast<size_t>(side), 0.0f);
+
+    const double ped12 = use_raw12 ? static_cast<double>(frame.pedestal12) : 0.0;
+    const double gain_scale = use_raw12
+        ? (static_cast<double>(std::clamp<uint32_t>(frame.digital_gain, 1u, 16u)) / 16.0)
+        : 1.0;
+    const double center = static_cast<double>(side) * 0.5;
+    for (int r = 0; r < side; ++r) {
+        const double sy = cy_px + (static_cast<double>(r) + 0.5 - center);
+        float* dst = linear_out.data() + static_cast<size_t>(r) * static_cast<size_t>(side);
+        for (int c = 0; c < side; ++c) {
+            const double sx = cx_px + (static_cast<double>(c) + 0.5 - center);
+            const double v = use_raw12
+                ? SampleBilinearRaw12GainMatched(frame, sx, sy, ped12, gain_scale)
+                : SampleBilinearGray(frame, sx, sy);
+            dst[c] = static_cast<float>(std::max(0.0, v));
         }
     }
 

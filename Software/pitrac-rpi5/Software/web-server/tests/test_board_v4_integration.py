@@ -2956,6 +2956,232 @@ class TestBoardV4WebIntegration(unittest.TestCase):
             finally:
                 db.close()
 
+    def test_v4_ready_gate_config_live_session_and_live_once(self) -> None:
+        """ready_gate defaults fail-closed to p6_required, supports mat_mark_bypass with synced
+        require_ready_ball across /api/v2/session/config, /live-session/arm, and /live-once/{action},
+        and rejects unknown or contradictory ready_gate payloads with HTTP 400."""
+        import os
+        from unittest.mock import AsyncMock, patch
+        from fastapi.testclient import TestClient
+        import server as server_module
+        from config_manager import ConfigurationManager
+        from db.database import Database as DbCls
+        from v2_board_manager import V2BoardManager
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            db_path = root / "v4_rg.db"
+            prof_file = root / "hardware-profile.conf"
+            marker_file = root / "v4-provisioned"
+            prof_file.write_text("HARDWARE_PROFILE=board_v4\nBOARD_VERSION=4\nV2_POWER_CONTRACT=1\n", encoding="utf-8")
+            marker_file.write_text("1\n", encoding="utf-8")
+
+            db_init = DbCls(db_path)
+            ConfigurationManager(db_init).set_config("gs_config.strobing.kConnectionBoardVersion", "4")
+            db_init.close()
+
+            reservation = None
+            approvals = []
+
+            def rpc_fn(req: dict) -> dict:
+                op = req.get("op")
+                params = req.get("params") or {}
+                if op == "get_status":
+                    return {
+                        "ok": True,
+                        "data": {
+                            "reachable": True,
+                            "stale": False,
+                            "power_state": "RUNNING",
+                            "fault_code": 0,
+                            "live_once": reservation,
+                            "gates": {"reconcile_required": False, "can_arm_live": True},
+                        },
+                    }
+                if op == "set_beam_duty":
+                    return {"ok": True, "data": {"beam_duty_pct": params.get("beam_duty_pct", 25)}}
+                if op == "acquire_lease":
+                    return {"ok": True, "data": {"lease_id": "L-rg"}}
+                if op == "release_lease":
+                    return {"ok": True, "data": {"released": True}}
+                if op == "run_supervised_cli":
+                    cmd = params.get("command", "")
+                    if cmd == "beam off":
+                        out = "beam off"
+                    elif cmd == "adc 0 4096":
+                        out = "ch0 = 14  (0.0113 V at pin, n=4096)"
+                    elif cmd.startswith("strobe pulse"):
+                        out = "  pulse  1: 9.00 A plateau   peak 9.10 A"
+                    elif cmd.startswith("strobe cal"):
+                        out = (
+                            "SOLVED: level 437 (42.68 %) for 9.0 A.\n"
+                            "  confirmation mean 9.000 A over 3 pulses: every pulse within 5 % -- PASS\n"
+                            "  Gate left at level 437.\n"
+                            "  Session cap: level 462 (45.12 %).\n"
+                        )
+                    else:
+                        out = "OK"
+                    return {"ok": True, "data": {"status": 0, "outcome": "done", "complete": True, "flags": 0, "output": out}}
+                if op == "handover_live_session":
+                    return {
+                        "ok": True,
+                        "data": {
+                            "live_session_armed": True,
+                            "beam_duty_pct": 20,
+                            "proven_level": 437,
+                            "session_cap_level": 462,
+                        },
+                    }
+                if op == "disarm_live_session":
+                    return {"ok": True, "data": {"disarmed": True}}
+                if op == "confirm_live_once":
+                    approvals.append(params)
+                    return {"ok": True, "data": {"approved": True}}
+                return {"ok": False, "error": "UNKNOWN_OP"}
+
+            env = {
+                "PITRAC_HARDWARE_PROFILE_FILE": str(prof_file),
+                "PITRAC_V4_MARKER_FILE": str(marker_file),
+                "TESTING": "true",
+                "PITRAC_OPERATOR_TOKEN_FILE": str(root / "missing_op.token"),
+                "PITRAC_INTERNAL_TOKEN_FILE": str(root / "missing_int.token"),
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(server_module, "DB_PATH", db_path),
+                patch.object(server_module, "IMAGES_DIR", root / "images"),
+            ):
+                srv = server_module.PiTracServer()
+                try:
+                    srv.v2_board_manager = V2BoardManager(rpc_fn=rpc_fn)
+                    srv.strobe_calibration_manager.is_strobe_safe = lambda: {"safe": True, "reason": "ok"}
+                    srv.pitrac_manager.get_status = lambda: {"is_running": False}
+                    srv.pitrac_manager.stop = AsyncMock(return_value={"status": "stopped"})
+                    srv.pitrac_manager.start = AsyncMock(return_value={"status": "started"})
+                    client = TestClient(srv.app)
+
+                    # 1. Fail-closed default on GET /api/v2/session/config
+                    g0 = client.get("/api/v2/session/config")
+                    self.assertEqual(g0.status_code, 200)
+                    d0 = g0.json()["data"]
+                    self.assertEqual(d0["ready_gate"], "p6_required")
+                    self.assertIs(d0["require_ready_ball"], True)
+                    self.assertAlmostEqual(d0["min_behind_sheet_m"], 0.042, places=4)
+
+                    # Existing LM fixture uses "0"; don't show P6 ON when it will run OFF.
+                    srv.config_manager.set_config("gs_config.board_v4.session.require_ready_ball", "0")
+                    legacy = client.get("/api/v2/session/config").json()["data"]
+                    self.assertEqual(legacy["ready_gate"], "mat_mark_bypass")
+                    self.assertIs(legacy["require_ready_ball"], False)
+                    for name, required in (("typo", False), ("mat_mark_bypass", True), (False, False)):
+                        srv.config_manager.set_config("gs_config.board_v4.session.ready_gate", name)
+                        srv.config_manager.set_config("gs_config.board_v4.session.require_ready_ball", required)
+                        saved = client.get("/api/v2/session/config").json()["data"]
+                        self.assertEqual(saved["ready_gate"], "p6_required")
+                        self.assertIs(saved["require_ready_ball"], True)
+                        invalid_arm = client.post(
+                            "/api/v2/board/live-session/arm",
+                            json={"confirm_live_cal": True, "confirm_continuous_live": True},
+                        )
+                        self.assertEqual(invalid_arm.status_code, 400)
+                    srv.pitrac_manager.stop.assert_not_called()
+
+                    # 2. Opt-in mat_mark_bypass + bounded min_behind_sheet_m syncs require_ready_ball=False
+                    p1 = client.post(
+                        "/api/v2/session/config",
+                        json={"mode": "dry", "ready_gate": "mat_mark_bypass", "min_behind_sheet_m": 0.025},
+                    )
+                    self.assertEqual(p1.status_code, 200, p1.text)
+                    d1 = p1.json()["data"]
+                    self.assertEqual(d1["ready_gate"], "mat_mark_bypass")
+                    self.assertIs(d1["require_ready_ball"], False)
+                    self.assertAlmostEqual(d1["min_behind_sheet_m"], 0.025, places=4)
+                    self.assertEqual(srv.config_manager.get_config("gs_config.board_v4.session.ready_gate"), "mat_mark_bypass")
+                    self.assertIs(srv.config_manager.get_config("gs_config.board_v4.session.require_ready_ball"), False)
+
+                    # 3. Invalid or contradictory ready_gate MUST return HTTP 400 and leave saved state intact
+                    for bad_payload in (
+                        {"mode": "dry", "ready_gate": "bypass"},
+                        {"mode": "dry", "ready_gate": ""},
+                        {"mode": "dry", "ready_gate": True},
+                        {"mode": "dry", "ready_gate": "p6_required", "require_ready_ball": False},
+                        {"mode": "dry", "ready_gate": "mat_mark_bypass", "require_ready_ball": True},
+                        {"mode": "dry", "require_ready_ball": "false"},
+                    ):
+                        r_bad = client.post("/api/v2/session/config", json=bad_payload)
+                        self.assertEqual(r_bad.status_code, 400, f"Expected 400 for {bad_payload}, got {r_bad.status_code}")
+                        self.assertEqual(r_bad.json()["error"], "INVALID_READY_GATE")
+                    self.assertEqual(srv.config_manager.get_config("gs_config.board_v4.session.ready_gate"), "mat_mark_bypass")
+
+                    # Out-of-bounds min_behind_sheet_m rejected with 400
+                    for bad_mb in (0.005, 0.25, True):
+                        self.assertEqual(
+                            client.post("/api/v2/session/config", json={"mode": "dry", "min_behind_sheet_m": bad_mb}).status_code,
+                            400,
+                        )
+
+                    # 4. Legacy require_ready_ball=True syncs ready_gate="p6_required"
+                    p2 = client.post("/api/v2/session/config", json={"mode": "standby", "require_ready_ball": True})
+                    self.assertEqual(p2.status_code, 200)
+                    self.assertEqual(p2.json()["data"]["ready_gate"], "p6_required")
+                    self.assertIs(p2.json()["data"]["require_ready_ball"], True)
+
+                    # 5. POST /api/v2/board/live-session/arm rejects invalid ready_gate (400) and syncs valid mat_mark_bypass
+                    r_arm_bad = client.post(
+                        "/api/v2/board/live-session/arm",
+                        json={
+                            "confirm_live_cal": True,
+                            "confirm_continuous_live": True,
+                            "ready_gate": "invalid_mode",
+                        },
+                    )
+                    self.assertEqual(r_arm_bad.status_code, 400)
+                    r_arm_ok = client.post(
+                        "/api/v2/board/live-session/arm",
+                        json={
+                            "confirm_live_cal": True,
+                            "confirm_continuous_live": True,
+                            "target_amps": 9.0,
+                            "beam_duty_pct": 20,
+                            "ready_gate": "mat_mark_bypass",
+                        },
+                    )
+                    self.assertEqual(r_arm_ok.status_code, 200, r_arm_ok.text)
+                    da = r_arm_ok.json()["data"]
+                    self.assertEqual(da["ready_gate"], "mat_mark_bypass")
+                    self.assertIs(da["require_ready_ball"], False)
+                    self.assertEqual(srv.config_manager.get_config("gs_config.board_v4.session.ready_gate"), "mat_mark_bypass")
+
+                    # 6. POST /api/v2/board/live-once/{action} validates ready_gate strictly (400) & syncs response
+                    r_once_bad = client.post(
+                        "/api/v2/board/live-once/confirm",
+                        json={"confirm_one_shot": True, "request_id": "req-1", "ready_gate": "nope"},
+                    )
+                    self.assertEqual(r_once_bad.status_code, 400)
+                    self.assertEqual(r_once_bad.json()["error"], "INVALID_READY_GATE")
+                    # A valid request cannot change the policy registered by LM.
+                    token = "a" * 32
+                    reservation = {"phase": "confirm", "request_id": token, "require_ready_ball": False}
+                    denied = client.post(
+                        "/api/v2/board/live-once/confirm",
+                        json={"confirm_one_shot": True, "request_id": token, "ready_gate": "p6_required"},
+                    )
+                    self.assertEqual(denied.status_code, 409)
+                    self.assertEqual(denied.json()["error"], "READY_GATE_MISMATCH")
+                    self.assertEqual(approvals, [])
+                    r_once_ok = client.post(
+                        "/api/v2/board/live-once/confirm",
+                        json={"confirm_one_shot": True, "request_id": token, "ready_gate": "mat_mark_bypass"},
+                    )
+                    self.assertEqual(r_once_ok.status_code, 200, r_once_ok.text)
+                    self.assertEqual(approvals, [{"confirm_one_shot": True, "request_id": token}])
+                    do = r_once_ok.json()["data"]
+                    self.assertTrue(do["approved"])
+                    self.assertEqual(do["ready_gate"], "mat_mark_bypass")
+                    self.assertIs(do["require_ready_ball"], False)
+                finally:
+                    srv.db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

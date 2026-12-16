@@ -42,6 +42,8 @@ struct DatasetArchiveMetadata {
     std::optional<Vec3d> flight_dir_horiz_world;
     std::optional<int> beam_duty_pct;
     std::optional<bool> enable_c4;
+    std::string ready_gate;        // "p6_required" | "mat_mark_bypass" (empty = null)
+    std::optional<bool> require_ready_ball;
     std::string rig_file;          // Relative path from shot dir, e.g. "../rigs/rig_<hash16>.json"
     std::string rig_sha256;        // Full 64-hex-char SHA-256 of the immutable rig JSON payload
     // Finding 09 + 14 remaining capture provenance
@@ -58,6 +60,8 @@ struct ReplayShotMetadata {
     std::optional<bool> enable_c4;
     std::optional<int> beam_duty_pct;
     std::optional<int> live_applied_beam_duty_pct;
+    std::string ready_gate;
+    std::optional<bool> require_ready_ball;
     uint32_t shot_analogue_gain = 1;
     bool swap_cameras = false;
     std::string tag;
@@ -192,6 +196,15 @@ bool LoadRigCalibrationSnapshotJson(
     StereoRigCalibration& rig_out,
     std::string& actual_sha256_out,
     std::string& error_out);
+
+// Byte equality alone does not prove that corresponding pixels have the same (x,y).
+inline bool ReplayRaw12MatchesGrey8(const RawFrame& unpacked, const RawFrame& grey,
+                                    std::optional<int> archived_pedestal) {
+    return unpacked.valid && grey.valid &&
+           unpacked.width == grey.width && unpacked.height == grey.height &&
+           (!archived_pedestal || unpacked.pedestal12 == *archived_pedestal) &&
+           unpacked.data == grey.data;
+}
 
 bool ResolveReplayInputs(
     const std::string& shot_dir,

@@ -862,7 +862,10 @@ static void RunBoardV4SessionLoop() {
     // recreate a live_once reservation through systemd's failure restart.
     BoardV4SessionConfig scfg{};
     const std::string& raw_cfg_json = GolfSimConfiguration::GetRawConfigJson();
-    (void)LoadBoardV4SessionConfigFromJson(raw_cfg_json, scfg);
+    if (!raw_cfg_json.empty() && !LoadBoardV4SessionConfigFromJson(raw_cfg_json, scfg)) {
+        GS_LOG_MSG(warning, "Board v4 session config JSON absent or rejected (keeping fail-closed defaults, ready_gate=" +
+            std::string(ReadyGateModeName(scfg.ready_gate.EffectiveMode())) + ")");
+    }
     if (const char* mode_env = std::getenv("PITRAC_V4_SESSION_MODE"); mode_env && *mode_env) {
         scfg.mode = ParseSessionMode(mode_env);
     }
@@ -894,9 +897,9 @@ static void RunBoardV4SessionLoop() {
         " can_arm_dry=" + std::to_string(status.can_arm_dry) +
         " can_arm_live=" + std::to_string(status.can_arm_live));
 
-    const char* ready_env = std::getenv("PITRAC_V4_REQUIRE_READY_BALL");
-    if (ready_env && *ready_env) {
-        scfg.ready_gate.require_ready_ball = !(*ready_env == '0' || *ready_env == 'f' || *ready_env == 'F');
+    if (!scfg.ready_gate.ApplyEnvironment(std::getenv("PITRAC_V4_READY_GATE"),
+                                          std::getenv("PITRAC_V4_REQUIRE_READY_BALL"))) {
+        GS_LOG_MSG(error, "Board v4 invalid ready gate environment override; failing closed to p6_required");
     }
     const char* gain_env = std::getenv("PITRAC_V4_SHOT_GAIN");
     if (gain_env && *gain_env) {
@@ -928,6 +931,10 @@ static void RunBoardV4SessionLoop() {
     }
 
     backend.SetShotAnalogueGain(scfg.shot_analogue_gain);
+    // Always retain tight Y12P RAW12 whenever native 12-bit shot capture is active so
+    // ball circle refinement and spin surface preprocessing operate on unclipped linear DN,
+    // even when lossless dataset archival is off.
+    backend.SetRetainRaw12(scfg.shot_analogue_gain >= 2u);
     scfg.joiner_cfg.max_idle_wait_ms = 15000;
     scfg.post_live_shot_rearm_cooldown_ms = 2000;
     const char* cooldown_env = std::getenv("PITRAC_V4_POST_LIVE_COOLDOWN_MS");
@@ -955,7 +962,9 @@ static void RunBoardV4SessionLoop() {
         " cam1_valid=" + std::to_string(rig.cam1.validated) +
         " world_reg=" + std::to_string(rig.world_registered) +
         " session_mode=" + std::string(SessionModeName(scfg.mode)) +
-        " require_ready_ball=" + std::to_string(scfg.ready_gate.require_ready_ball) +
+        " ready_gate=" + std::string(ReadyGateModeName(scfg.ready_gate.EffectiveMode())) +
+        " require_ready_ball=" + std::to_string(scfg.ready_gate.IsP6Required()) +
+        " min_behind_sheet_m=" + std::to_string(scfg.ready_gate.min_behind_sheet_m) +
         " shot_gain=" + std::to_string(scfg.shot_analogue_gain) +
         " sheet_x_px=" + std::to_string(scfg.ready_gate.sheet_x_boundary_px) + ")");
 
@@ -969,7 +978,6 @@ static void RunBoardV4SessionLoop() {
         std::string rig_err;
         if (WriteRigSnapshotFile(dataset_dir, rig, cam0, cam1, cal_status, dataset_rig_ref, rig_err)) {
             dataset_archive_active = true;
-            backend.SetRetainRaw12(true);
             GS_LOG_MSG(info, "Board v4 lossless dataset archive ENABLED: dir=" + dataset_dir +
                 (dataset_tag.empty() ? "" : (" tag=" + dataset_tag)) +
                 " rig=" + dataset_rig_ref.abs_path +
@@ -981,7 +989,7 @@ static void RunBoardV4SessionLoop() {
             }
         } else {
             // Fail closed: never archive shots without a verified immutable rig snapshot!
-            backend.SetRetainRaw12(false);
+            // Keep retain_raw12 active for vision whenever native Y12P capture is enabled.
             dataset_dir.clear();
             GS_LOG_MSG(error, "Board v4 dataset archive DISABLED fail-closed (rig snapshot verification/write failed): " +
                 rig_err);
@@ -1262,30 +1270,34 @@ static void RunBoardV4SessionLoop() {
         const RawFrame& frame,
         const BallDetection2D& det1,
         const BallDetection2D& det2,
-        std::vector<uint8_t>& buf1,
-        std::vector<uint8_t>& buf2,
+        std::vector<float>& buf1,
+        std::vector<float>& buf2,
         cv::Mat& crop1,
         cv::Mat& crop2,
         float& r1,
         float& r2) -> bool {
         int side1 = 0;
         int side2 = 0;
-        if (!ExtractSquareBallCrop(frame, det1.cx_px, det1.cy_px, det1.radius_px, side1, r1, buf1) ||
-            !ExtractSquareBallCrop(frame, det2.cx_px, det2.cy_px, det2.radius_px, side2, r2, buf2)) {
+        if (!ExtractSquareBallCropLinear(frame, det1.cx_px, det1.cy_px, det1.radius_px, side1, r1, buf1) ||
+            !ExtractSquareBallCropLinear(frame, det2.cx_px, det2.cy_px, det2.radius_px, side2, r2, buf2)) {
             return false;
         }
-        crop1 = cv::Mat(side1, side1, CV_8UC1, buf1.data());
-        crop2 = cv::Mat(side2, side2, CV_8UC1, buf2.data());
+        crop1 = cv::Mat(side1, side1, CV_32FC1, buf1.data());
+        crop2 = cv::Mat(side2, side2, CV_32FC1, buf2.data());
         // Match SpinPredictor contract: square crops of equal size around ball center.
         if (side1 != side2) {
             const int target_side = std::max(side1, side2);
             if (side1 != target_side) {
                 r1 *= static_cast<float>(target_side) / static_cast<float>(side1);
-                cv::resize(crop1, crop1, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+                cv::Mat resized;
+                cv::resize(crop1, resized, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+                crop1 = std::move(resized);
             }
             if (side2 != target_side) {
                 r2 *= static_cast<float>(target_side) / static_cast<float>(side2);
-                cv::resize(crop2, crop2, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+                cv::Mat resized;
+                cv::resize(crop2, resized, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+                crop2 = std::move(resized);
             }
         }
         return true;
@@ -1314,7 +1326,7 @@ static void RunBoardV4SessionLoop() {
             (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
         if (!opt_frame.has_value() || !opt_frame->valid) return sp_out;
 
-        std::vector<uint8_t> buf1, buf2;
+        std::vector<float> buf1, buf2;
         cv::Mat crop1, crop2;
         float r1 = 0.0f, r2 = 0.0f;
         if (!prepare_equal_spin_crops(*opt_frame, det1, det2, buf1, buf2, crop1, crop2, r1, r2)) {
@@ -1356,7 +1368,7 @@ static void RunBoardV4SessionLoop() {
         const std::optional<RawFrame>& opt_frame =
             (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
         if (!opt_frame.has_value() || !opt_frame->valid) return u_out;
-        std::vector<uint8_t> buf1, buf2;
+        std::vector<float> buf1, buf2;
         cv::Mat crop1, crop2;
         float r1 = 0.0f, r2 = 0.0f;
         if (!prepare_equal_spin_crops(*opt_frame, det1, det2, buf1, buf2, crop1, crop2, r1, r2)) {
@@ -1391,7 +1403,7 @@ static void RunBoardV4SessionLoop() {
         const std::optional<RawFrame>& opt_frame =
             (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
         if (!opt_frame.has_value() || !opt_frame->valid) return scores;
-        std::vector<uint8_t> buf1, buf2;
+        std::vector<float> buf1, buf2;
         cv::Mat crop1, crop2;
         float r1 = 0.0f, r2 = 0.0f;
         if (!prepare_equal_spin_crops(*opt_frame, det1, det2, buf1, buf2, crop1, crop2, r1, r2)) {
@@ -1429,7 +1441,7 @@ static void RunBoardV4SessionLoop() {
             const std::optional<RawFrame>& opt_frame =
                 (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
             if (!opt_frame.has_value() || !opt_frame->valid) return sp_out;
-            std::vector<uint8_t> buf1, buf2;
+            std::vector<float> buf1, buf2;
             cv::Mat crop1, crop2;
             float r1 = 0.0f, r2 = 0.0f;
             if (!prepare_equal_spin_crops(*opt_frame, det1, det2, buf1, buf2, crop1, crop2, r1, r2)) {
@@ -1538,6 +1550,8 @@ static void RunBoardV4SessionLoop() {
         archive_meta.flight_dir_horiz_world = scfg.pipeline_cfg.flight_dir_horiz_world;
         archive_meta.beam_duty_pct = scfg.beam_duty_pct;
         archive_meta.enable_c4 = enable_c4;
+        archive_meta.ready_gate = ReadyGateModeName(scfg.ready_gate.EffectiveMode());
+        archive_meta.require_ready_ball = scfg.ready_gate.IsP6Required();
         archive_meta.rig_file = dataset_rig_ref.rel_path;
         archive_meta.rig_sha256 = dataset_rig_ref.sha256;
         archive_meta.session_id = scfg.session_id;

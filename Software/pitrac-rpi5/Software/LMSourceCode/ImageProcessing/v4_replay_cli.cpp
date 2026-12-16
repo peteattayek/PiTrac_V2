@@ -92,6 +92,10 @@ bool LoadRaw12ToRawFrame(
     uint32_t digital_gain,
     RawFrame& out,
     std::string& err_out) {
+    if (width == 0u || height == 0u || (width % 2u) != 0u) {
+        err_out = "Invalid .raw12 dimensions for " + raw12_path.string();
+        return false;
+    }
     bool ok = false;
     const std::string bytes = ReadFileBytes(raw12_path, ok);
     const uint32_t stride = (width * 3u) / 2u;
@@ -122,6 +126,9 @@ bool LoadRaw12ToRawFrame(
     out.digital_gain = digital_gain;
     out.valid = true;
     out.data = std::move(grey8);
+    out.raw12_tight.assign(
+        reinterpret_cast<const uint8_t*>(bytes.data()),
+        reinterpret_cast<const uint8_t*>(bytes.data()) + bytes.size());
     return true;
 }
 
@@ -150,28 +157,32 @@ bool PrepareEqualSpinCrops(
     const RawFrame& frame,
     const BallDetection2D& d1,
     const BallDetection2D& d2,
-    std::vector<uint8_t>& buf1,
-    std::vector<uint8_t>& buf2,
+    std::vector<float>& buf1,
+    std::vector<float>& buf2,
     cv::Mat& crop1,
     cv::Mat& crop2,
     float& rad1,
     float& rad2) {
     int side1 = 0, side2 = 0;
-    if (!ExtractSquareBallCrop(frame, d1.cx_px, d1.cy_px, d1.radius_px, side1, rad1, buf1) ||
-        !ExtractSquareBallCrop(frame, d2.cx_px, d2.cy_px, d2.radius_px, side2, rad2, buf2)) {
+    if (!ExtractSquareBallCropLinear(frame, d1.cx_px, d1.cy_px, d1.radius_px, side1, rad1, buf1) ||
+        !ExtractSquareBallCropLinear(frame, d2.cx_px, d2.cy_px, d2.radius_px, side2, rad2, buf2)) {
         return false;
     }
-    crop1 = cv::Mat(side1, side1, CV_8UC1, buf1.data());
-    crop2 = cv::Mat(side2, side2, CV_8UC1, buf2.data());
+    crop1 = cv::Mat(side1, side1, CV_32FC1, buf1.data());
+    crop2 = cv::Mat(side2, side2, CV_32FC1, buf2.data());
     if (side1 != side2) {
         const int target_side = std::max(side1, side2);
         if (side1 != target_side) {
             rad1 *= static_cast<float>(target_side) / static_cast<float>(side1);
-            cv::resize(crop1, crop1, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+            cv::Mat resized;
+            cv::resize(crop1, resized, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+            crop1 = std::move(resized);
         }
         if (side2 != target_side) {
             rad2 *= static_cast<float>(target_side) / static_cast<float>(side2);
-            cv::resize(crop2, crop2, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+            cv::Mat resized;
+            cv::resize(crop2, resized, cv::Size(target_side, target_side), 0, 0, cv::INTER_LINEAR);
+            crop2 = std::move(resized);
         }
     }
     return true;
@@ -433,10 +444,9 @@ int main(int argc, char** argv) {
             if (has_raw && !LoadRaw12ToRawFrame(sdir / rfile, role, w, h, dgain, raw_f, err)) return false;
 
             if (has_grey && has_raw) {
-                const bool ped_ok = !ped_opt.has_value() || (raw_f.pedestal12 == *ped_opt);
-                const bool px_ok = (raw_f.data == grey_f.data);
-                parity_out = (ped_ok && px_ok) ? "BIT_EXACT" : "MISMATCH";
-                if (!ped_ok || !px_ok) {
+                const bool match = ReplayRaw12MatchesGrey8(raw_f, grey_f, ped_opt);
+                parity_out = match ? "BIT_EXACT" : "MISMATCH";
+                if (!match) {
                     err = std::string(key) + " .raw12 -> _grey8.pgm parity mismatch!";
                     return false;
                 }
@@ -448,6 +458,16 @@ int main(int argc, char** argv) {
                 }
                 dst = std::move(raw_f);
             } else if (has_grey) {
+                if (has_raw) {
+                    // Retain bit-exact verified native linear RAW12 alongside grey8 so
+                    // ball refinement and spin use unclipped 12-bit DN while YOLO26 stays
+                    // bit-exact on frame.data (kGrey8, CV_8UC1).
+                    grey_f.raw12_tight = std::move(raw_f.raw12_tight);
+                    grey_f.pedestal12 = raw_f.pedestal12;
+                    grey_f.digital_gain = raw_f.digital_gain;
+                    grey_f.bit_depth = raw_f.bit_depth;
+                    grey_f.is_linear = raw_f.is_linear;
+                }
                 dst = std::move(grey_f);
             } else if (has_raw) {
                 dst = std::move(raw_f);
@@ -494,8 +514,9 @@ int main(int argc, char** argv) {
             const uint32_t h0 = rig.cam0.height > 0 ? static_cast<uint32_t>(rig.cam0.height) : 1400u;
             const uint32_t w1 = rig.cam1.width > 0 ? static_cast<uint32_t>(rig.cam1.width) : 1600u;
             const uint32_t h1 = rig.cam1.height > 0 ? static_cast<uint32_t>(rig.cam1.height) : 1400u;
-            if (!LoadRaw12ToRawFrame(cam0_arg, CameraRole::kCam0, w0, h0, 4u, f0, err) ||
-                !LoadRaw12ToRawFrame(cam1_arg, CameraRole::kCam1, w1, h1, 4u, f1, err)) {
+            shot_gain = 4u;
+            if (!LoadRaw12ToRawFrame(cam0_arg, CameraRole::kCam0, w0, h0, shot_gain, f0, err) ||
+                !LoadRaw12ToRawFrame(cam1_arg, CameraRole::kCam1, w1, h1, shot_gain, f1, err)) {
                 std::cerr << "ERROR: " << err << "\n";
                 return 1;
             }
@@ -629,7 +650,7 @@ int main(int argc, char** argv) {
             if (!opt_f.has_value() || !opt_f->valid) return sp_out;
 
             auto ts0 = std::chrono::steady_clock::now();
-            std::vector<uint8_t> buf1, buf2;
+            std::vector<float> buf1, buf2;
             cv::Mat crop1, crop2;
             float rad1 = 0.0f, rad2 = 0.0f;
             if (!PrepareEqualSpinCrops(*opt_f, d1, d2, buf1, buf2, crop1, crop2, rad1, rad2)) {
@@ -671,7 +692,7 @@ int main(int argc, char** argv) {
             const auto& opt_f = (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
             if (!opt_f.has_value() || !opt_f->valid) return u_out;
             auto ts0 = std::chrono::steady_clock::now();
-            std::vector<uint8_t> buf1, buf2;
+            std::vector<float> buf1, buf2;
             cv::Mat crop1, crop2;
             float rad1 = 0.0f, rad2 = 0.0f;
             if (!PrepareEqualSpinCrops(*opt_f, d1, d2, buf1, buf2, crop1, crop2, rad1, rad2)) {
@@ -706,7 +727,7 @@ int main(int argc, char** argv) {
             const auto& opt_f = (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
             if (!opt_f.has_value() || !opt_f->valid) return scores;
             auto ts0 = std::chrono::steady_clock::now();
-            std::vector<uint8_t> buf1, buf2;
+            std::vector<float> buf1, buf2;
             cv::Mat crop1, crop2;
             float rad1 = 0.0f, rad2 = 0.0f;
             if (!PrepareEqualSpinCrops(*opt_f, d1, d2, buf1, buf2, crop1, crop2, rad1, rad2)) {
@@ -744,7 +765,7 @@ int main(int argc, char** argv) {
                 const auto& opt_f = (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
                 if (!opt_f.has_value() || !opt_f->valid) return sp_out;
                 auto ts0 = std::chrono::steady_clock::now();
-                std::vector<uint8_t> buf1, buf2;
+                std::vector<float> buf1, buf2;
                 cv::Mat crop1, crop2;
                 float rad1 = 0.0f, rad2 = 0.0f;
                 if (!PrepareEqualSpinCrops(*opt_f, d1, d2, buf1, buf2, crop1, crop2, rad1, rad2)) {
@@ -828,6 +849,13 @@ int main(int argc, char** argv) {
               << "  flight_dir=[" << pcfg.flight_dir_horiz_world[0] << "," << pcfg.flight_dir_horiz_world[1] << "]"
               << "  raw12_parity: " << raw12_parity_note
               << "  pulses: " << report.scheduled_pulses.size() << "\n";
+    // The detector's source may be a PGM even when the measurement uses native RAW12.
+    const auto measurement_source = [](const std::optional<RawFrame>& frame) {
+        if (!frame || !frame->valid) return "absent";
+        return HasValidRaw12(*frame) ? "raw12" : "grey8";
+    };
+    std::cout << "refiner_spin:    cam0=" << measurement_source(bundle.cam0_frame)
+              << " cam1=" << measurement_source(bundle.cam1_frame) << "\n";
     if (!shot_meta.legacy_missing_fields.empty()) {
         std::cout << "legacy_missing: ";
         for (size_t i = 0; i < shot_meta.legacy_missing_fields.size(); ++i) {

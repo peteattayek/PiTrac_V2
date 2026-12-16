@@ -88,6 +88,62 @@ logger = logging.getLogger(__name__)
 
 MAX_TEST_IMAGE_BYTES = 20 * 1024 * 1024  # 20 MiB hard upload cap
 MAX_TEST_IMAGE_DIM = 8192
+
+_VALID_READY_GATES = ("p6_required", "mat_mark_bypass")
+_MIN_BEHIND_SHEET_M_MIN = 0.015
+_MIN_BEHIND_SHEET_M_MAX = 0.12
+_MIN_BEHIND_SHEET_M_DEFAULT = 0.042
+
+
+def _read_persisted_ready_gate(raw_sess: Dict[str, Any]) -> Tuple[str, bool]:
+    # Old LM configs also used string/number booleans (v4_rig_loader::AsBool).
+    # Show that bypass honestly on GET, but do not accept these forms on POST.
+    if "ready_gate" not in raw_sess:
+        legacy = raw_sess.get("require_ready_ball")
+        if ((type(legacy) is str and legacy.lower() in ("0", "false", "no", "off"))
+                or (type(legacy) in (int, float) and legacy == 0)):
+            return "mat_mark_bypass", False
+    try:
+        return _parse_ready_gate_request(raw_sess)
+    except ValueError:
+        # Never promote an invalid or partially written pair via legacy false.
+        return "p6_required", True
+
+
+def _parse_ready_gate_request(body: Dict[str, Any]) -> Tuple[str, bool]:
+    has_rg = "ready_gate" in body
+    has_req = "require_ready_ball" in body
+    if has_rg:
+        rg = body["ready_gate"]
+        if type(rg) is not str or rg not in _VALID_READY_GATES:
+            raise ValueError("ready_gate must be 'p6_required' or 'mat_mark_bypass'")
+        req = (rg == "p6_required")
+        if has_req:
+            raw_req = body["require_ready_ball"]
+            if type(raw_req) is not bool:
+                raise ValueError("require_ready_ball must be boolean")
+            if raw_req is not req:
+                raise ValueError("ready_gate and require_ready_ball must agree")
+        return rg, req
+    if has_req:
+        raw_req = body["require_ready_ball"]
+        if type(raw_req) is not bool:
+            raise ValueError("require_ready_ball must be boolean")
+        return ("p6_required" if raw_req else "mat_mark_bypass"), raw_req
+    return "p6_required", True
+
+
+def _read_persisted_min_behind_sheet_m(raw_sess: Dict[str, Any]) -> float:
+    raw = raw_sess.get("min_behind_sheet_m", _MIN_BEHIND_SHEET_M_DEFAULT)
+    if isinstance(raw, bool):
+        return _MIN_BEHIND_SHEET_M_DEFAULT
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return _MIN_BEHIND_SHEET_M_DEFAULT
+    if not math.isfinite(val):
+        return _MIN_BEHIND_SHEET_M_DEFAULT
+    return max(_MIN_BEHIND_SHEET_M_MIN, min(_MIN_BEHIND_SHEET_M_MAX, val))
 _IMAGE_FORMAT_EXT = {"PNG": ".png", "JPEG": ".jpg", "BMP": ".bmp", "WEBP": ".webp"}
 _STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
 _MULTIPART_UPLOAD_PATHS = frozenset({"/api/testing/upload-image", "/api/pico/flash"})
@@ -1124,6 +1180,33 @@ class PiTracServer:
                     or not isinstance(body.get("request_id"), str) or not body["request_id"]):
                 return JSONResponse(status_code=400, content={"ok": False, "error": "CONFIRMATION_REQUIRED"})
             try:
+                _, requested_p6 = _parse_ready_gate_request(body)
+            except ValueError as exc:
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "INVALID_READY_GATE", "message": str(exc)},
+                )
+            try:
+                # LM registered an immutable policy (possibly from an environment
+                # override). Neither the saved config nor the request can change it.
+                status = await asyncio.to_thread(self.v2_board_manager.get_status)
+                if status.get("reachable") is not True or status.get("stale") is not False:
+                    return JSONResponse(status_code=503, content={
+                        "ok": False, "error": "BOARD_UNAVAILABLE", "disarmed": False,
+                    })
+                run = status.get("live_once")
+                if (not isinstance(run, dict) or run.get("request_id") != body["request_id"]
+                        or run.get("phase") != ("waiting" if action == "calibrate" else "confirm")
+                        or type(run.get("require_ready_ball")) is not bool):
+                    return JSONResponse(status_code=409, content={
+                        "ok": False, "error": "CONFIRMATION_REQUIRED", "disarmed": False,
+                    })
+                effective_p6 = run["require_ready_ball"]
+                if ("ready_gate" in body or "require_ready_ball" in body) and requested_p6 != effective_p6:
+                    return JSONResponse(status_code=409, content={
+                        "ok": False, "error": "READY_GATE_MISMATCH", "disarmed": False,
+                        "message": "Ready gate differs from the LM reservation. Stop LM before changing it.",
+                    })
                 if action == "calibrate":
                     res = await asyncio.to_thread(
                         self.v2_board_manager.run_guided_strobe_calibration,
@@ -1139,6 +1222,12 @@ class PiTracServer:
                 return JSONResponse(status_code=503, content=res)
             if res.get("ok") is True:
                 self._record_power_activity("live_once", action)
+                if isinstance(res.get("data"), dict):
+                    return {**res, "data": {
+                        **res["data"],
+                        "ready_gate": "p6_required" if effective_p6 else "mat_mark_bypass",
+                        "require_ready_ball": effective_p6,
+                    }}
             return res
 
         @self.app.post("/api/v2/board/live-session/arm")
@@ -1180,10 +1269,10 @@ class PiTracServer:
                 beam_duty_pct = int(raw_duty)
                 if not (2 <= beam_duty_pct <= 25):
                     raise ValueError("beam_duty_pct must be 2..25")
-                raw_req_ready = body.get("require_ready_ball", raw_sess.get("require_ready_ball", True))
-                if type(raw_req_ready) is not bool:
-                    raise ValueError("require_ready_ball must be boolean")
-                require_ready_ball = raw_req_ready
+                if "ready_gate" in body or "require_ready_ball" in body:
+                    ready_gate, require_ready_ball = _parse_ready_gate_request(body)
+                else:
+                    ready_gate, require_ready_ball = _parse_ready_gate_request(raw_sess)
                 raw_gain = body.get("shot_analogue_gain", raw_sess.get("shot_analogue_gain", 4))
                 if isinstance(raw_gain, bool):
                     raise ValueError("shot_analogue_gain must be int 1..8")
@@ -1228,6 +1317,7 @@ class PiTracServer:
 
             updates = {
                 "gs_config.board_v4.session.mode": "live",
+                "gs_config.board_v4.session.ready_gate": ready_gate,
                 "gs_config.board_v4.session.require_ready_ball": require_ready_ball,
                 "gs_config.board_v4.session.shot_analogue_gain": gain,
                 "gs_config.board_v4.session.sheet_x_boundary_px": sheet_x,
@@ -1276,13 +1366,14 @@ class PiTracServer:
                 )
 
             self._wake_needs_live_rearm = False
-            self._record_power_activity("live_session_arm", f"amps={target_amps:.1f} duty={beam_duty_pct}% p6={require_ready_ball}")
+            self._record_power_activity("live_session_arm", f"amps={target_amps:.1f} duty={beam_duty_pct}% ready_gate={ready_gate}")
             data_out = dict(cal_res.get("data") or {})
             data_out.update(
                 {
                     "lm_started": True,
                     "mode": "live",
                     "beam_duty_pct": beam_duty_pct,
+                    "ready_gate": ready_gate,
                     "require_ready_ball": require_ready_ball,
                 }
             )
@@ -1450,11 +1541,15 @@ class PiTracServer:
             idle_sleep = max(0, min(3600, int(raw_sess.get("idle_sleep_sec", 0))))
             standby_duty = max(2, min(25, int(raw_sess.get("standby_beam_duty_pct", 5))))
             wake_prompt = bool(raw_sess.get("wake_live_prompt_ui_only", True))
+            ready_gate, require_ready_ball = _read_persisted_ready_gate(raw_sess)
+            min_behind_sheet_m = _read_persisted_min_behind_sheet_m(raw_sess)
             return {
                 "ok": True,
                 "data": {
                     "mode": str(raw_sess.get("mode", "standby")).lower(),
-                    "require_ready_ball": bool(raw_sess.get("require_ready_ball", True)),
+                    "ready_gate": ready_gate,
+                    "require_ready_ball": require_ready_ball,
+                    "min_behind_sheet_m": min_behind_sheet_m,
                     "shot_analogue_gain": int(raw_sess.get("shot_analogue_gain", 4)),
                     "sheet_x_boundary_px": float(raw_sess.get("sheet_x_boundary_px", 0.0)),
                     "tee_side_is_left": bool(raw_sess.get("tee_side_is_left", True)),
@@ -1491,19 +1586,34 @@ class PiTracServer:
                     status_code=400,
                     content={"ok": False, "error": "INVALID_MODE", "message": "mode must be standby, dry, live, or live_once"},
                 )
-            if mode == "live_once" and type(body.get("require_ready_ball", True)) is not bool:
-                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_READY_GATE"})
+            try:
+                ready_gate, require_ready_ball = _parse_ready_gate_request(body)
+            except ValueError as exc:
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "INVALID_READY_GATE", "message": str(exc)},
+                )
             # A service environment override can start live_once independently of SQLite.
             status = await asyncio.to_thread(self.v2_board_manager.get_status)
             if not status.get("reachable") or status.get("stale") or status.get("live_once"):
                 return JSONResponse(status_code=409, content={
                     "ok": False, "error": "SESSION_BUSY", "message": "Verify board availability and stop the single-shot LM before editing settings",
                 })
-            require_ready_ball = bool(body.get("require_ready_ball", True))
             try:
                 gain = max(1, min(8, int(body.get("shot_analogue_gain", 4))))
                 sheet_x = max(0.0, min(1600.0, float(body.get("sheet_x_boundary_px", 0.0))))
                 preview_exp = max(1000, min(150000, int(body.get("preview_exposure_us", 25000))))
+                if "min_behind_sheet_m" in body:
+                    raw_min_behind = body["min_behind_sheet_m"]
+                    if isinstance(raw_min_behind, bool):
+                        raise ValueError("min_behind_sheet_m must be a number within 0.015..0.12")
+                    min_behind_sheet_m = float(raw_min_behind)
+                    if not math.isfinite(min_behind_sheet_m) or not (
+                        _MIN_BEHIND_SHEET_M_MIN <= min_behind_sheet_m <= _MIN_BEHIND_SHEET_M_MAX
+                    ):
+                        raise ValueError("min_behind_sheet_m must be within 0.015..0.12 m")
+                else:
+                    min_behind_sheet_m = _read_persisted_min_behind_sheet_m(raw_sess)
                 raw_beam_duty = body.get("beam_duty_pct", raw_sess.get("beam_duty_pct", 25))
                 if isinstance(raw_beam_duty, bool):
                     raise ValueError("beam_duty_pct must be an integer within 2..25")
@@ -1539,7 +1649,9 @@ class PiTracServer:
 
             updates = {
                 "gs_config.board_v4.session.mode": mode,
+                "gs_config.board_v4.session.ready_gate": ready_gate,
                 "gs_config.board_v4.session.require_ready_ball": require_ready_ball,
+                "gs_config.board_v4.session.min_behind_sheet_m": min_behind_sheet_m,
                 "gs_config.board_v4.session.shot_analogue_gain": gain,
                 "gs_config.board_v4.session.sheet_x_boundary_px": sheet_x,
                 "gs_config.board_v4.session.tee_side_is_left": tee_left,
@@ -1604,7 +1716,9 @@ class PiTracServer:
                 "ok": True,
                 "data": {
                     "mode": mode,
+                    "ready_gate": ready_gate,
                     "require_ready_ball": require_ready_ball,
+                    "min_behind_sheet_m": min_behind_sheet_m,
                     "shot_analogue_gain": gain,
                     "sheet_x_boundary_px": sheet_x,
                     "tee_side_is_left": tee_left,
