@@ -22,7 +22,9 @@ exists to make this step boring.
 
 ---
 
-> ## FIRMWARE STATUS, audited 2026-08-25, updated 2026-11-02
+> ## FIRMWARE STATUS, audited 2026-08-25, updated 2026-12-16
+>
+> **Current status (2026-12-16):** `8.0`–`8.10` passed on Board 1; Board 5 (`pitrac2`) has run Protocol 5 (`1.46+`), supervised lifecycle (`0x07..0x0A`, `1.74+`), and A/B TBYB Pi OTA through `1.78`, and awaits a plain 24 V PSU power-cycle + OTA to `1.79` (which fixes the `0xEB` cont-read TBYB buy hang — see `PROGRESS.md` §0 and §10). The table below records the original Phase 8 baseline on `r5` (`8.11` below was written for `1.23` Protocol 4).
 >
 > | | Exists today? |
 > |---|---|

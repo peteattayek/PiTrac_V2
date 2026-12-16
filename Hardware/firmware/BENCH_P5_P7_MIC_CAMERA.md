@@ -4,25 +4,23 @@ Two independent phases sharing a document because neither is large.
 
 ---
 
-> ## 🟡 FIRMWARE STATUS, audited 2026-08-25, updated 2026-11-10
+> ## 🟡 FIRMWARE STATUS, audited 2026-08-25, updated 2026-12-16
 >
 > | | Exists today? |
 > |---|---|
 > | **Phase 5 bring-up** (`adc 7`, `capture 0x80`, `tools/scope.py`) | ✅ **yes — runnable now** |
-> | **`capture trig`** — hardware trigger with pre-trigger history | ✅ **added 2026-08-31** |
+> | **`capture trig`** — hardware trigger with pre-trigger history | ✅ **added 2026-08-31** (`15,360` samples from `1.77`; `1.79` fixes `CHAN_ABORT` `overran=0`) |
 > | `tools/scope.py --roll` / `--trig` | ✅ added 2026-08-31 |
-> | Mic onset detection (high-pass, energy window, trigger) | ❌ not written |
-> | Mic-as-veto logic in the firing path | ❌ not written |
-> | **Phase 7 handshake** (trigger, both strobes, `t_cam`, FIRE at max(first delay, t_cam), `CAM_TIMEOUT`) | 🟡 **written 2026-11-10; image 1.5** (1.4 failed its review, H7-F1/F2/F3; 1.5 fixes them): `cam`, `cam shot`, `cam trig` (7a/7b below). Host-tested; independent confirm review PASS. **On board 1 (image 1.11): 7a and 7b PASS, 2026-11-13** (7a Step 3's 5000 µs repeat not run); **7c.0 and 7c.1 PASS, 2026-11-18**, with the Mira220 (`t_cam` about 0.2 µs) (`PROGRESS.md` §6, §10) |
-> | PIO camera handshake (A3) | 🟡 `src/cam_handshake.pio` on **PIO1** (not PIO0 SM1 as planned: `ARCHITECTURE.md` A3), plus `src/strobe_gate.pio`, which holds the strobe burst until the handshake's FIRE |
-> | A shot from a detected pass (ball speed → schedule → first delay → fire) | ❌ not written. The test shots start at the handshake, with the first delay typed |
-> | The strobe fired with a Pi present, or with live current from the shot path | ❌ refused by design: camera-gated bursts are **dry only**. Every firing was also refused with a Pi present up to 1.7; image 1.11 lifts that (review PASS; `BENCH_P8_PI.md` §8.10 PASS on board 1, 2026-11-12; 1.8–1.10 failed their reviews) |
-> | I²S digital mic (J5) | ❌ not written, and deliberately deferred |
+> | Mic onset detection (high-pass, energy window, trigger) | ✅ diagnostic onset (`1.68`), opt-in backup (`1.72`), genuine beam-off `SHOT_MIC_ONLY` (`1.74+`), `shot mic` `max_dev` (`1.77+`) |
+> | Mic-as-veto logic in the firing path | ❌ not an optical veto (backup / `MIC_ONLY` only) |
+> | **Phase 7 handshake** (trigger, both strobes, `t_cam`, FIRE at max(first delay, t_cam), `CAM_TIMEOUT`) | ✅ **7a/7b PASS (2026-11-13)** and **7c.0/7c.1 PASS (2026-11-18)** on board 1; **7c.2 (dual Mira220) PASS on Board 5 (2026-12-09, `1.68`, `4–16 ns` skew, `12/12` pairs)** (`PROGRESS.md` §6, §10) |
+> | PIO camera handshake (A3) | ✅ `src/cam_handshake.pio` on **PIO1** + `src/strobe_gate.pio` (`ARCHITECTURE.md` A3) |
+> | A shot from a detected pass (ball speed → schedule → first delay → fire) | ✅ **implemented (`1.46` DRY, `1.63+` WP5 LIVE -> `1.79`)**; ran live shots on Board 5 through `1.74`–`1.77` (`PROGRESS.md` §0/§10) |
+> | The strobe fired with a Pi present, or with live current from the shot path | ✅ **lifted (`1.11` for Pi; `1.63+` `shot arm live` for WP5, 150 ms span / 30 ms watched, `strobe_tail.pio` `32/32` PIO0 slots)** |
+> | I²S digital mic (J5) | ❌ not written, and deliberately deferred (`0` free PIO0 slots since `1.76`) |
 >
-> **Phase 5's bring-up section runs on any image**, on USB power alone. ✅ **Bring-up is COMPLETE
-> on board 3 (2026-08-31)**: the measured results are below. **7a and 7b run on image 1.5 or later**
-> (board 1 runs 1.11 and needs no reflash: "Before 7a and 7b" below). If a command below is not in `help`, it does not exist
-> on the image you are running.
+> **Current status is in `PROGRESS.md` §0 and §10** (FW `1.79` verified on Board 1; Board 5 on `1.78` A / `1.77` B awaiting PSU power-cycle + OTA to `1.79`). ✅ **Phase 5 bring-up is COMPLETE
+> on board 3 (2026-08-31)**; 7c procedures below retain the historical Board 1 (`1.11`/`1.12`) bring-up tables for provenance.
 
 ## How to read the procedures below
 
@@ -119,7 +117,7 @@ python tools\scope.py --port COM7 --channel 7 --samples 8000 --volts
 > part a start-on-command capture can never contain. 25 % of the 15360-sample window (16384
 > minus 1024 ring slots of DMA stopping headroom from FW 1.77) is pre-trigger by
 > default: **7.7 ms at the 500 ksps default, 15.4 ms at 250 ksps.** `t = 0` is the trigger in
-> both the plot and the CSV. Use this `scope.py --trig` with **FW 1.77**: it rejects
+> both the plot and the CSV. Use this `scope.py --trig` from **FW 1.77 onward** (verified on FW 1.79 on Board 1): it rejects
 > the older 16384-sample triggered format. Require `overran=0` for measurements;
 > `overran=1` can also mean a conversion error in the returned window, not just
 > FIFO overflow. The stopping margin is finite: more than 1024 extra samples
@@ -150,7 +148,7 @@ Run the capture for each and keep the CSV (`--csv`):
 ⚠ **Keep the clipped/unclipped judgement.** The onset detector's threshold is meaningless if
 the signal it is tuned on was already railed.
 
-**Separate armed diagnostic (FW 1.77):** `shot mic` reports `max_dev` on `mic armed  :`
+**Separate armed diagnostic (from FW 1.77 onward):** `shot mic` reports `max_dev` on `mic armed  :`
 for backup and mic-only sessions, not for this USB-only capture. It is the largest
 absolute deviation in ADC codes from the running baseline among valid samples
 processed after mic tracker warmup, including subthreshold and rejected sounds.

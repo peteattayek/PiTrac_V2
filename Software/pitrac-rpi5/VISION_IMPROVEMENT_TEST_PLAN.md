@@ -47,8 +47,10 @@ are **per-experiment prerequisites** for later accuracy claims — NOT blockers 
      On `Dec9_q7 P(1→2)` (`130–159 DN`), `CAM0` (`3,580 RPM`) and `CAM1` (`3,546 RPM`) agreed to
      `34 RPM`. `Dec10_q1/q2` missed spin due to dim `47–55 DN` crops at `gain = 4` + chrome
      clubhead overlap (addressed by `shot_analogue_gain = 8` and optional `12°` rigid pod yaw).
-  4. **Watch `blur_px` on `gain = 8`:** `max_blur_px = 6.0` gave `12/12` separation (`10 µs`:
-     `2.50–5.88 px`; `35 µs`: `6.16–9.09 px`), with `Dec10_q2 CAM0` brushing `5.88 px`.
+  4. **Watch `blur_px` on `gain = 8`:** `max_blur_px = 6.0` initially gave `12/12` separation (`10 µs`:
+     `2.50–5.88 px`; `35 µs`: `6.16–9.09 px`), with `Dec10_q2 CAM0` brushing `5.88 px`. In `cc5f844`,
+     `SpinGateConfig::max_blur_px` is raised to **`10.0 px`** (implemented & unit-tested, awaiting live shots)
+     while keeping the widened radial search plateau in `v4_ball_refiner.cpp`.
 
 ### 1.2 Proprietary Model Boundary & Explicit Permission Scope ([`LICENSE.MODEL.md`](LICENSE.MODEL.md))
 - **Closed / Proprietary:** `yolo26-ball-detector` (`best.ncnn.param`/`.bin`) and `spin-predictor`
@@ -133,9 +135,10 @@ detection, metrology, or spin algorithms**:
 2. **Avoidable Image-Path Work on Critical Path:**
    - `v4_shot_session.cpp` runs `save_images` (2× JPEG encodes + disk writes + `PostImageReady` HTTP)
      **before** detection starts.
-   - `lm_main.cpp` converts monochrome `1600×1400` `CV_8UC1` → `CV_8UC3` (`GRAY2BGR`) and
-     `NCNNDetector::Letterbox` resizes 3 channels and runs `PIXEL_BGR2RGB`.
-3. **SpinPredictor Double Bilinear Resize & Crop Padding Drift:**
+   - *(Resolved by `A1a` `KEEP`, installed on `pitrac2`)*: `lm_main.cpp` previously converted monochrome
+     `1600×1400` `CV_8UC1` → `CV_8UC3` (`GRAY2BGR`) before `NCNNDetector::Letterbox`; bit-exact `CV11`
+     `NCNNDetector::DetectGray` now eliminates `GRAY2BGR` + `BGR2RGB`.
+3. **SpinPredictor Double Bilinear Resize, Crop Padding Drift & 8-Bit Clipping (`6307b22` status):**
    - In `lm_main.cpp`, when `side1 != side2` (depth change between pulses), the smaller crop is
      upscaled via `INTER_LINEAR` to `max(side1, side2)` and then resized *again* to `128×128` inside
      `MakeSurfaceInput`.
@@ -143,13 +146,20 @@ detection, metrology, or spin algorithms**:
      while `ExtractSquareBallCrop` rounds `half = llround(radius_px * 1.05)` to an integer.
    - `MakeSurfaceInput` scales `kFineSigma = 1.2` by `radius / 58.0`; for smaller balls
      (`r ≈ 25–35 px`), `fine_sigma` drops to `0.5–0.7 px` (passing read noise before upscaling).
+   - **`6307b22` linear RAW12 upgrade (implemented & unit-tested, deployed on `pitrac2`, awaiting live shots):**
+     `lm_main.cpp` now retains `raw12_tight` whenever `shot_analogue_gain >= 2`, `RefineBallCircleSubpixel`
+     evaluates saturation against true 12-bit `raw12_saturation_dn = 4080` DN on unclipped linear DN,
+     `ExtractSquareBallCropLinear` feeds `CV_32FC1` gain-matched linear crops (`max(0, (raw12 - ped12) * clamp(digital_gain, 1, 16) / 16.0) + 12.0`
+     without 255 cap) to `MakeSurfaceInput`, and `MakeSurfaceInput` caps extreme specular glints
+     pre-Gaussian at **`kPreSpecRatio = 2.0f * ball_median`**.
 
 ### 2.2 Photometry (`Y12P` Linear Digital Gain vs. `libcamera` ISP)
 1. **Tone Curve & 8-Bit Clipping:** PiTrac V1 IMX296 receives `libcamera` ISP gamma + denoise.
    Board v4 `UnpackRaw12PToScaledGrey8` applies black-subtracted **linear digital gain** (`4×–8×`).
    Linear Lambertian shading falls off faster toward the limb (`cos θ` vs. `cos^(1/2.2) θ`), and
-   fixed `8×` gain clips bright close balls (`>= 252 DN`, triggering `clipped = true` when
-   `sat_frac > 0.15`) while underexposing far balls — discarding 12-bit dynamic range.
+   in 8-bit fallback mode fixed `8×` gain clips bright close balls (`>= 252 DN`, triggering
+   `clipped = true` when `sat_frac > 0.15`) while underexposing far balls — motivating `6307b22`'s
+   always-on 12-bit `raw12_tight` refiner (`4080` DN) and `CV_32FC1` linear spin crops (`awaiting live shots`).
 2. **Unmasked Dark/Shadowed Limbs:** `MakeSurfaceInput` masks bright glare (`flat > 1.15`) but
    leaves dark shadowed limbs unmasked (`valid = 1.0`); dividing near-floor shadowed pixels by
    `max(local, 1.0)` amplifies read noise into fake dimple texture.
@@ -179,20 +189,18 @@ detection, metrology, or spin algorithms**:
    - At `30 m/s²` drag on a fast driver, mid-chord curvature ($\frac{1}{8} a T^2$) over `10–15 ms`
      is only **`0.38–0.84 mm`** — comparable to sub-pixel noise, so **free drag/lift parameters
      must NEVER be fit on individual short shots**.
-4. **Spin Pre-Gates, Caching & High-Spin Wrap / Thresholds:**
-   - `v2_shot_pipeline.cpp` currently invokes `spin_predict_fn` **before** checking cheap O(1)
-     pre-gates (`clipped`, `blur_px`, `overlap_fraction`, `texture_score`) and does not cache
-     prepared `SurfaceInput` crops across adjacent pairs (`0→1`, `1→2`).
-   - **Two separate angle limits exist today:** `SpinPredictor::Config::z_fallback_threshold = 60.0°`
-     sets `res.z_used_fallback = true` (which `lm_main.cpp` currently discards via
-     `sp_out.ok = std::isfinite(res.match_score) && !res.z_used_fallback` at `≥ 10,000 RPM` for
-     `1.0 ms`!), **before** `V2SpinEstimator`'s `65.0°` quality gate ever sees the candidate!
-     Neither `60°` nor `65°` is the `180°` SO(3) principal-rotation boundary — they are
-     conservative wrap-margin / quality gates. Breaking high-spin wrap requires (a) exposing
-     candidates past `z_fallback_threshold` into the multi-interval solver, (b) evaluating world
-     $\omega_{\text{world}}$ hypotheses across **genuinely different time intervals** (e.g.,
-     `dt_01` vs. `dt_12` or `dt_02` — note `CAM0` and `CAM1` observing the *same* pulse pair add
-     a second view, **not** a second interval!), and (c) abstaining when aliases remain close.
+4. **Spin Pre-Gates, Caching & High-Spin Wrap / Thresholds (`cc5f844` status):**
+   - `PassesSpinPreGates` (`C1-pregate` `KEEP`, `max_blur_px = 10.0`, `max_neighbor_overlap_fraction = 0.25`)
+     now checks cheap O(1) gates before invoking `spin_predict_fn`; caching prepared `SurfaceInput` crops
+     across adjacent pairs (`0→1`, `1→2`) remains open under `C1`.
+   - **High-spin wrap & 3-tier solver (`implemented & unit-tested in cc5f844, deployed on pitrac2, awaiting live shots`):**
+     `SpinPredictor::Config::z_fallback_threshold = 60.0°` previously caused `lm_main.cpp` to discard
+     `≥ 10,000 RPM` candidates at `1.0 ms` before `V2SpinEstimator` saw them. `cc5f844` exposes fallback
+     peaks via `extra_peaks`, widens asymmetric Z search to **`[-24, +108]°`** (mirrored for LH via
+     `ComputeCameraSpinZRangeDeg`), raises **`max_c4_stereo_pairs = 2`**, and deploys the **3-tier
+     `V2ShotPipeline` solver** (`Tier 1` Pass-1/Pass-2 stereo-agreed → `Tier 2` `SolveJointWorldOmegaSpin`
+     scoring world $\omega_{\text{world}}$ across genuinely distinct time intervals + stereo `E2` for
+     `dt >= 3.512 ms` → `Tier 3` Guard-C solo for `dt < 3.512 ms`, abstaining fail-closed when aliases stay close).
    - `RefineRotation` stops at **`1.0°` grid steps** (`167 RPM` quantization step at `dt = 1.0 ms`)
      and uses orthographic sphere projection. Note also that view-dependent glare/dark-limb masks
      change the active pixel support as $R$ changes, so a higher ZNCC `match_score` can still be a
@@ -416,31 +424,31 @@ gate passes without regressing valid-output rate or any other metric.
 | **B3a** | **Fixed-gravity 2D stereo trajectory reprojection fit** *(applied ONLY on `≥ 3` pulses where temporal redundancy exists; 2-pulse shots have 0 DoF)* | `v2_pulse_matcher.*`, `v2_shot_pipeline.cpp` | 1D, 1E | Lower leave-one-pulse-out error on `≥ 4`-pulse shots AND equal/better 1E accuracy (lower reprojection RMS alone is NOT sufficient). |
 | **B3b** | **Fixed physical-model aerodynamic extrapolation** *(never fit free drag/lift on short shots — chord sagitta is only `0.38–0.84 mm` over `10–15 ms`!)* with explicit contract defining velocity at **first flash (`t_0`)** vs. **impact (`t_impact`)** | `v2_pulse_matcher.*` | **1E (mandatory)** | Keep **only** if it measurably reduces independent **1E** reference speed/VLA bias without adding variance. |
 | **C2** | **Sub-degree `RefineRotation` *(sensor-agnostic)*** (`64×64` coarse + `128×128` sub-degree pass or inverse-compositional Gauss-Newton on `so(3)`) + **SNR-relative dark-limb mask** (relative to read noise / ball median signal, not fixed DN) + **exact pinhole ray-sphere mapping** (using calibrated `K`, `d`, `R_ball`) + **dimensionless DoG sigmas** (`0.021·r`, `0.069·r` with `≥ 0.8 px` Nyquist floor) | `spin_surface.*`, `spin_predictor.*` | 1B-stat, **1B-dyn**, 1D, 1E + Pi 5 | Must reduce 1B-stat & **1B-dyn** geodesic RMSE below `0.5°` **without** increasing wrong-lock rate under real motion blur or view-dependent mask support shifts! |
-| **C3** | **Photometry A/B *(sensor-agnostic via `frame.is_linear` & normalized float)*:** apply `γ = 1/2.2` LUT into NN Stage 1 only when `is_linear == true` + **decoupled normalized linear float DoG** in Stage-2 `RefineRotation` (works across 8/10/12/16-bit sensors; in live mode with archive OFF, unpacked directly without keeping a duplicate `raw12_tight` buffer) | `spin_surface.*`, `spin_predictor.*`, `lm_main.cpp` | 1B-stat, 1B-dyn, 1D | Lower NN basin-failure rate (`> 12°`) and higher valid-spin % / lower error on unmarked white balls. |
-| **C4** | **Bounded multi-view & distinct-interval world-frame spin hypothesis scoring *(100% sensor-agnostic)*:** (1) test a **bounded second view** (`CAM0` + `CAM1` on the same pair = second view for variance/outlier rejection, **not** a second interval!); (2) account for **`SpinPredictor::Config::z_fallback_threshold = 60.0°` + `lm_main.cpp`'s `!res.z_used_fallback` discard** (which drops `≥ 10,000 RPM` candidates before fusion sees them!); (3) score candidate world $\omega_{\text{world}}$ hypotheses across **genuinely different pulse intervals** (e.g. `dt_01` vs. `dt_12` or `dt_02`) to resolve aliases beyond the `65°` quality gate (not the `180°` SO(3) boundary); **abstain fail-closed** when alias peaks remain close | `v2_shot_pipeline.cpp`, `v2_spin_estimator.*`, `spin_predictor.*`, `lm_main.cpp` | **1B-dyn**, 1D, 1E | Recovers `> 9,000 RPM` high-spin wedges using distinct intervals while maintaining `0` alias wrap errors on 1B-dyn/1E and lowering paired 1E spin RMSE + `CAM0↔CAM1` disagreement. |
+| **C3** | **Photometry A/B *(sensor-agnostic via `frame.is_linear` & normalized float)*:** `6307b22` (`implemented & unit-tested, deployed on pitrac2, awaiting live shots`) turns on always-on `raw12_tight` (`gain >= 2`), 12-bit `RefineBallCircleSubpixel` (`4080` DN), `ExtractSquareBallCropLinear` (`CV_32FC1`), and `kPreSpecRatio = 2.0f * ball_median`; Stage-1 `γ = 1/2.2` LUT when `is_linear == true` remains open for paired A/B | `spin_surface.*`, `spin_predictor.*`, `v4_ball_refiner.*`, `lm_main.cpp` | 1B-stat, 1B-dyn, 1D | Lower NN basin-failure rate (`> 12°`) and higher valid-spin % / lower error on unmarked white balls. |
+| **C4** | **Bounded multi-view & distinct-interval world-frame spin hypothesis scoring *(100% sensor-agnostic)* — `IMPLEMENTED & UNIT-TESTED (`cc5f844`, `33/33` C++), DEPLOYED ON `pitrac2`, AWAITING LIVE SHOTS`:** Pass-2 wide search with asymmetric Z `[-24, +108]°` (mirrored for LH), `max_c4_stereo_pairs = 2`, `extra_peaks` handoff past `z_fallback_threshold = 60.0°`, 3D stereo seed transfer, and **3-tier `SolveJointWorldOmegaSpin`** ($E_2(\omega)$ across distinct intervals + stereo, abstaining fail-closed when alias peaks remain close; `C4` Pass-2 verified at `4/7` on `v1`, Tier 2 + Z `[-24, +108]°` awaiting live shots) | `v2_shot_pipeline.cpp`, `v2_spin_estimator.*`, `spin_predictor.*`, `lm_main.cpp` | **1B-dyn**, 1D, 1E | Recovers `> 9,000 RPM` high-spin wedges using distinct intervals while maintaining `0` alias wrap errors on 1B-dyn/1E and lowering paired 1E spin RMSE + `CAM0↔CAM1` disagreement. |
 | **A4** | *(Zero-Proprietary-Weights, Sensor-Agnostic)* **Classical strobe bright-blob + cone fit** (contrast thresholds relative to frame background/noise, radius bounds derived from calibrated `fx` & hitting-zone depth `[d_min, d_max]`) + **epipolar CAM1 strip search** (+ optional clean-room `32×32` crop classifier) | Offline prototype | 1C, 1D, 1E + Pi 5 | Recall `≥` YOLO26 on 1D, FP/frame `≤` YOLO26 on 1C, Pi 5 detection `< 5 ms`. |
 | **C5** | *(Zero-ML, 100% Sensor-Agnostic)* **Physics-bounded world-frame classical spin search (`48×48` → `128×128`)** parameterized in physical `(back, side, rifle)` RPM using calibrated `R_world_from_camera`, `v̂`, and `dt`, scored jointly across valid `CAM0 + CAM1` intervals | Offline prototype | 1B-stat, **1B-dyn**, 1D, 1E + Pi 5 | Must pass **1B-dyn** capture-range and repeated-dimple wrong-lock gate under real motion blur, match/beat C4 on **1E** RPM RMSE & valid-output rate, and run in `< 15 ms` on Pi 5. |
 | **C6** | *(Clean-Room Contingency only if C5 underperforms)* Open-weights Siamese 6D rotation CNN trained on **sensor-randomized** synthetic 3D dimpled ball renders (varying gamma/linear tone curves, read noise, blur, illumination angles, and resolution) + independent physical truth (encoder / protractor / manual / reference LM — **zero proprietary model labels**) | Offline training + NCNN | 1B-stat, **1B-dyn**, 1D, 1E + Pi 5 | Strictly beats C5 on unmarked-ball 1B-dyn & 1E accuracy with zero proprietary weights or training derivatives, and generalizes across camera changes. |
 
 ### Phase 3.5 — Trigger Architecture A/B: Optical-Only vs. Audio-Only Universal Schedule (`T1`)
 
-**0° camera / 12° uprange sheet optical pilot (`dataset_yaw0_v1`).** Keep the locked mono and rigid stereo calibration. Capture a new target-aligned world pair and use World-Only. The sheet angle is horizontal yaw from normal incidence, not camera yaw, vertical loft or the change between two world poses. The previous `39.90 mm` is an empirical FWHM interaction length, not the physical ball diameter. For a straight, level crossing, the initial path estimate is `39.90 / cos(12°) = 40.7914 mm` (`40.79 mm` at CLI precision). The expected speed bias from retaining `39.90 mm` is `−2.19%` for that crossing alone. This is a calibration hypothesis, not a universal correction for HLA/VLA, depth or clipping.
+**0° camera / 12° uprange sheet optical pilot (`dataset_yaw0_v1` / Step 2a & Step 2b).** Keep the locked mono and rigid stereo calibration. Capture a new target-aligned world pair and use World-Only. The sheet angle is horizontal yaw from normal incidence, not camera yaw, vertical loft or the change between two world poses. For `configure-optical-pilot` Step 2a, the default detection path is **`38.00 mm`** (`path_hundredths_mm = 3800`) and the default short-train optical pilot (`cc5f844`) is **`SHORT 5×20 µs` with `alt_56` (`[56, 98, 65, 79] mm`)** for shots `>= 4.5 mph` (`LUT` + `default` below `4.5 mph`). *(Earlier `39.90 mm` was an empirical FWHM length on `12°`; for straight, level crossing at `12°` uprange yaw `39.90 / cos(12°) = 40.79 mm`, a calibration hypothesis rather than a universal correction for HLA/VLA, depth, or clipping.)*
 
 - Have the firmware owner confirm the runtime path and optical-only mode before the pilot. The Pi does **not** program that path or rescale the measured stereo velocity. Retain the reported speed and transit unmodified. On clean, unsaturated, speed-valid optical reports, `v_beam_mps × adc_transit_ns / 1e6` estimates the path the controller used in mm. Compare `stereo_speed_mps × adc_transit_ns / 1e6` separately, stratified by HLA, VLA and depth. Do not apply the cosine factor twice.
-- Keep the LM stopped and in standby during setup. For the supervised out-of-view pilot only, explicitly deselect P6 in the cockpit at session launch; do not silently override a checked gate. Restore P6 and standby afterward. Keep the 12° datasets untouched. Record manual attempts separately; verify the first joined bundle, new world pose, both `3,360,000 B` RAW12 frames and actual pulse train before continuing. An unknown applied duty is **not** a verified sweep point.
+- Keep the LM stopped and in standby during setup. For the supervised out-of-view pilot only, explicitly select `ready_gate = "mat_mark_bypass"` (P6 off, enforcing `>= 2000 ms` cooldown cleanly) in the cockpit at session launch; do not silently override a checked gate. Restore `p6_required` and standby afterward. Keep the 12° datasets untouched. Record manual attempts separately; verify the first joined bundle, new world pose, both `3,360,000 B` RAW12 frames and actual pulse train before continuing. An unknown applied duty is **not** a verified sweep point.
 
-Evaluate whether removing the IR light sheet completely (BOM, PCB area, optical alignment, continuous beam power, and photodiode HPF recovery savings) can achieve daily-play parity for full shots (`14–80 m/s` / `31–179 mph`, chips through drivers) using only the onboard `U16` (`ch7`) acoustic trigger (`2.41 kHz` HPF) + a single speed-blind **ratio-barcoded chirped-geometric strobe pattern**. Firmware `1.73` supports acoustic **backup** with optical priority, not beam-off LIVE operation. Keep that cohort separate from a future true audio-only comparison.
+Evaluate whether removing the IR light sheet completely (BOM, PCB area, optical alignment, continuous beam power, and photodiode HPF recovery savings) can achieve daily-play parity for full shots (`14–80 m/s` / `31–179 mph`, chips through drivers) using only the onboard `U16` (`ch7`) acoustic trigger (`2.41 kHz` HPF) + a single speed-blind **ratio-barcoded chirped-geometric strobe pattern**. Firmware `1.73` supported acoustic **backup** with optical priority only; **Firmware `1.74+` (`CAP_F_MIC_ONLY_BEAM_OFF`) adds genuine beam-off `MIC_ONLY`** (`configure-mic-only`), keeping the `1.73` backup cohort separate from `1.74+` true beam-off Step 2b comparisons.
 
 - **Geometry & Scale-Invariance Physics (`0°`-yaw cameras, ball teed `~110 mm` uprange of FOV left edge):**
   - Sound transit (`~450 mm / 343 m/s ≈ 1.3 ms`) + `mic_grace` (`0.2 ms`) + trigger/camera overhead (`~0.5 ms`) gives `t_0 ≈ 2.0 ms` from impact to Pulse 0 — so even an `80 m/s` (`179 mph`) Tour driver enters the FOV (`x ≈ +50 mm`) while the clubhead stays uprange of the FOV!
   - A **strictly geometric** sequence (`t_k = c · r^k`) gives identical ball count and physical spacing across all speeds, **but creates exact `r×` shift ties** in `V2PulseMatcher` (`g[k+1]/g[k] = r` everywhere). Modulating consecutive gap ratios into a **non-repeating barcode** breaks every 4-ball shift tie cleanly (`worst-case 4-ball window mismatch = 8.07 mm RMS >> 0.5 mm tie gate`).
-  - **Candidate 13-Pulse Universal Audio-Only Pattern (`T1-A`, `10 µs` uniform widths = `130 µs` total ON time, `1.17 mC / 6.0 mC` cap, `34.86 ms` span):**
-    - `rise_intervals_us`: `[820, 810, 1060, 1200, 2010, 2530, 1820, 2350, 4640, 3420, 6960, 7240]`. Firmware custom gaps are **low time**, i.e. subtract the preceding pulse width from each interval. Using these intervals directly as low gaps would shift the final rise to `34.98 ms`.
+  - **Candidate 13-Pulse Universal Audio-Only Pattern (`T1-A` `10 µs` = `130 µs` ON, `34,870 µs` span; and Step 2b default `t1_a_20us` `13×20 µs` = `260 µs` ON, `34,880 µs` span, `2.34 mC / 6.0 mC` cap):**
+    - `rise_intervals_us`: `[820, 810, 1060, 1200, 2010, 2530, 1820, 2350, 4640, 3420, 6960, 7240]`. Firmware custom gaps are **low time**, i.e. subtract the preceding pulse width (`10 µs` for `t1_a` or `20 µs` for `t1_a_20us`) from each interval (`configure-mic-only` handles both automatically).
     - `t_rise_ms`: `[0.00, 0.82, 1.63, 2.69, 3.89, 5.90, 8.43, 10.25, 12.60, 17.24, 20.66, 27.62, 34.86]`
     - Simulated coverage (`500 mm` Mira220 FOV at `385 mm` depth, `x_tee = -110 mm`): **`4–6` clean non-overlapping balls (`>= 40 mm` sep) at EVERY speed from `14 m/s` (`31 mph` short chip) to `80 m/s` (`179 mph` Tour driver)**, with `< 65°` spin pairs from drivers through `9-iron` (note: slow high-spin `22 m/s / 8,500 RPM` lob wedges rotate `89°` per ball diameter on *any* single-frame capture regardless of optical vs. acoustic trigger).
     - Optional variant `T1-B` (keyed pulse width): mark every 4th pulse with a wider `25 µs` brightness/`blur_px` beacon while keeping other pulses `10 µs` sharp for spin so even 2–3 ball subsets carry an overlap-free slot landmark.
-  - **Optical-Only Candidate Schedule (`T1-OPT`, Speed-Scaled Front 1-Keyed Uniform Train — testable immediately on `1.73` via `shot pat gaps 40 58 58 58`):**
-    - `gaps_mm`: **`[40, 58, 58, 58] mm`** (`214 mm` span, 5 pulses scaled by `v_beam`) — outperforms both strictly uniform `[45, 45, 45, 45] mm` (`0.00 mm` `2×` speed ties, `0°` spin-wrap residual) and multi-key aperiodic `[39, 56, 82, 52] mm` (`0.86 mm` 3-ball near-ties): delivers **`7.69 mm`** worst-case 3-ball speed-alias separation across all 10 triplets (`0` ties `< 5 mm`), **`162.0°`** 1-turn (`360°`) spin-wrap disambiguation between gap 0 and gap 1, and a tight non-overlapping `40 mm` front spin pair (`6%` overlap).
+  - **Optical-Only Candidate Schedules (`SHORT 5×20 µs` `alt_56` `[56, 98, 65, 79] mm` + `T1-OPT` `[40, 58, 58, 58] mm`):**
+    - Step 2a defaults to `SHORT` `5×20 µs` with **`alt_56` (`[56, 98, 65, 79] mm`)** at `>= 4.5 mph` (`alt_53` `[53, 99, 64, 78] mm`, `wide_halfball` `[64, 72, 108, 68] mm`, `t1_opt` `[40, 58, 58, 58] mm`, and `default` also selectable via `configure-optical-pilot`; `LUT` + `default` below `4.5 mph`). `t1_opt` delivers **`7.69 mm`** worst-case 3-ball speed-alias separation across all 10 triplets (`0` ties `< 5 mm`), **`162.0°`** 1-turn (`360°`) spin-wrap disambiguation between gap 0 and gap 1, and a tight non-overlapping `40 mm` front spin pair (`6%` overlap).
 - **What `T1` Must Measure Head-to-Head Against Optical-Only (`Step 2`):**
   1. **Acoustic catch rate & threshold sensitivity** (`U16` `2.41 kHz` HPF, `thresh = 120` vs. tuned lower): soft chips (`10–18 m/s`), lob/pitching wedges, mid-irons, drivers, foam/practice balls, and putters (`1–6 m/s`, expected to miss or require a separate putter mode / dual-band mic).
   2. **False-trigger & recovery rate (`1C`):** practice swings, rubber-mat club taps (baseline `< 3.2 codes` vs. `247–2,044` real hits), fat turf-first hits, ambient garage noises (claps, door slams). Measure whether removing photodiode saturation reduces recovery from `2.2 s` (`HPF_TRACK`) to the proposed `< 200 ms`; include the cost of draining any extra frames.
@@ -606,9 +614,9 @@ Use `1A` for static geometry, `1B-dyn` for spin truth and `1E` for accuracy clai
 
 ---
 
-## 9. Empirical Decision Log & Current Status (Rev 8 — 2026-12-11)
+## 9. Empirical Decision Log & Current Status (Rev 8 — 2026-12-16)
 
-- **Capture stack frozen at Rev 7** (`23/23` C++20 MSVC `/W4 /WX` & ARM64 GCC `-Werror`, `13/13` web integration tests, `0` doc-link issues).
+- **Gate & Software Status (`2026-12-16`, `HEAD = 6307b22`):** Formal independent release review last completed at **Firmware `1.74` r2 (`PASS`)**, **Stage 1 `LIVE-once` R4 (`PASS`)**, and **Phase 2 `r3` (`GO — Supervised Prototype Data Collection`**, simulators off). Board 5 subsequently ran live prototyping shots through **`1.74`–`1.77`**, and commits **`cc5f844`** + **`6307b22`** (**`33/33` C++20 `v4_replay_tests`**, `77` `boardd`, `25` M0, `11` Node cockpit, `8` ChArUco, `890` web `def test_`, `0` doc-link issues) are **implemented, unit-tested, and deployed on `pitrac2`**. **Board 1 (`COM5`) is silicon-verified on Firmware `1.79` (`2026-12-16`)**, while **Board 5 currently holds bought `1.78` in Partition A (`1.77` bought fallback in B)** awaiting a plain PSU power-cycle + OTA to **`1.79`**; **live shots on `1.78`/`1.79` + `6307b22` have not yet been collected**. (Historical Rev 7 baseline at start of §9 was `23/23` C++20.)
 - **Phase 0 Live Replay Gate — `PASS` (5/5 `12°` `1.71` `mode=lut` `gain=8` lossless bundles in `dataset_yaw12_v1`, `rig_sha256=3e865e71b59128a5`):**
   - All 5 live shots (`q9_g1`..`q13_g5`) solved `5/5` matched 3D balls (`STEREO_SOLVED`, `publish_eligible=1`, 5-pulse ballistic 3D RMS `0.44–1.26 mm`, LOPO `0.71–1.81 mm`) with **first two live published 3D spin shots**:
     - `q9_g1`: `31.29 mph / VLA 21.52° / HLA +0.26°` · **Spin `1,892` back / `-121` side (`1,901 RPM`)** (`CAM0` `1,901` vs `CAM1` `2,020 RPM`).
@@ -628,11 +636,11 @@ Use `1A` for static geometry, `1B-dyn` for spin truth and `1E` for accuracy clai
   - Installed on `pitrac2` with SHA-256 parity (`pitrac_lm` `002e6667…b48e`, `pitrac_v4_replay` `d8777fa7…dba7`).
 - **Offline Evaluation — `A3a` Analytical Silhouette Inverse: `DEFERRED` pending Batch `1A` static 3D truth:**
   - Improved Sampson error on `20/25` real moving balls (`median 0.848 → 0.787 px`, RMS `1.458 → 1.424 px`), neutral on 5-pulse moving ballistic RMS (`0.749 → 0.749 mm`, LOPO `1.145 → 1.146 mm`) because limb-center jitter dominates. Re-evaluate once Batch `1A` static off-axis truth is collected.
-- **Experiment #3 — `A1a` Bit-Exact `CV11` `NCNNDetector::DetectGray` (`ncnn_detector.*`, `lm_main.cpp`, `v4_replay_cli.cpp`, `v4_camd_main.cpp`): `KEEP` (staged & A/B-proven on `pitrac2`; ready to install on next Pi power-on):**
+- **Experiment #3 — `A1a` Bit-Exact `CV11` `NCNNDetector::DetectGray` (`ncnn_detector.*`, `lm_main.cpp`, `v4_replay_cli.cpp`, `v4_camd_main.cpp`): `KEEP` (installed on `pitrac2`):**
   - Caught that OpenCV ARM64 NEON `cv::resize(CV_8UC1, ..., INTER_LINEAR)` differs by `max_diff = 2 DN` (`54,556` px) from `CV_8UC3` `INTER_LINEAR`, shifting a raw unrefined YOLO26 box on `q9_g1` by `1.28 px` and dropping Stage-1 spin!
   - Replaced with a cached 1-channel `11-bit` fixed-point bilinear resize matching OpenCV `CV_8UC3` `INTER_LINEAR` **bit-for-bit (`diff_px = 0, max_diff = 0` across all `337,824` pixels)** and fused `1/255.0f` plane emission + plane `memcpy` (zero `6.72 MB` `GRAY2BGR`, zero 3-channel resize, zero `BGR2RGB`).
   - Quiet-CPU warmed Pi 5 A/B (`warmup=2, runs=5`) across all 7 real `12°` stereo shots (`q9..q13, q20, q21`): **`7/7` (`100.000%`) `LIVE_PARITY: EXACT_MATCH`** (`0.000 mph`, `0.000°`, `0.000 RPM` delta) with **`2.20×–2.31×` faster preprocessing** (`11.4–11.9 ms → 5.07–5.19 ms` combined `cam0+cam1`), cutting end-to-end live 3D spin latency to **`173.5 ms` (`q9_g1`, `-5.9 ms`)** and **`176.4 ms` (`q13_g5`, `-7.4 ms`)**, and non-spin `q21_g10` to **`124.7 ms` (`-7.4 ms`)**.
-- **Operational Reliability Fix — `2.0 s` Post-Live-Shot Re-Arm Cooldown (`v4_shot_session.*`, `lm_main.cpp`, `test_v4_pipeline.cpp` Test `22d`): `KEEP` (local + ARM64 `23/23` PASS; ready to install on next Pi power-on):**
+- **Operational Reliability Fix — `2.0 s` Post-Live-Shot Re-Arm Cooldown (`v4_shot_session.*`, `lm_main.cpp`, `test_v4_pipeline.cpp` Test `22d`): `KEEP` (local + ARM64 PASS; installed on `pitrac2`):**
   - Multi-club `P6`-OFF session (`detect path 39.90 mm`, `q14..q22`) verified `detect path 39.9` matched stereo speed to **`1.5%–1.7%`** on wedges `q20`/`q21`, and uncovered an 11 s J7 Ready LED blackout (`4/4` times) caused by re-arming `~95 ms` after a `9 A` burst while Board 5's `HPF_TRACK` photodiode (`τ = 0.653 s`) was still pegged flat at `4095` → `SHOT_DISARM_SETTLE_ADC_INIT` (`shot.c:1578–1596`).
   - Added configurable `post_live_shot_rearm_cooldown_ms` (`2000 ms` default in `lm_main.cpp`, overridable via `PITRAC_V4_POST_LIVE_COOLDOWN_MS`, `0` default in unit tests) so photodiode HPF decays `~3τ` (`95%`) before `shot arm live` (J7 green in `~2.6 s` instead of `11.1 s`), plus a Firmware `1.72` rail-guard handoff spec.
 - **Experiment #4 — `C4` Pass-2 Stereo-Corroborated Wide Spherical Spin Fallback + 3D Stereo Seed Transfer (`spin_surface.*`, `spin_predictor.*`, `v2_shot_pipeline.*`, `v4_shot_session.*`, `lm_main.cpp`, `v4_replay_cli.cpp`, Test `22e`): `KEEP` (enabled by default & installed on `pitrac2`; override with `PITRAC_V4_ENABLE_C4_FALLBACK=0`):**
@@ -644,9 +652,13 @@ Use `1A` for static geometry, `1B-dyn` for spin truth and `1E` for accuracy clai
   - Adding `MaxSameFrameNeighborOverlap` (`max_neighbor_overlap_fraction = 0.25`) skipped 40–57% double-exposed Ball `1`s from `dt[0]=700 µs` bursts (`-27` to `-46 ms` faster on `q7`, `q16`, `q19`, `spin_calls_failing_pregate = 0` on `42/42` bundles) while preserving `4/4` `v1` spin locks (`q9 = 173.3 ms`, `q13 = 175.2 ms`).
   - Also empirically **disproved** two spin hypotheses before touching code: (a) `Z ∈ [-132°, +132°]` wide backspin search produced `0` new stereo locks on `v2`, and (b) clamping specular glare `flat <= 1.15` before DoG degraded `v1/q9` (`0.67 → 0.34`) and `v1/q13` (`0.69 → 0.46`) — `MakeSurfaceInput` remains 100% untouched. Direct visual crop inspection showed why `v2` low-launch shots missed spin: **`8×` accumulated strobe brightness on the astroturf mat behind low balls** + `dt[0]=700 µs` Ball `0`/`1` overlap + dim `10 µs` pulses `2–5` (`28–60 DN`) vs `35 µs` close-ball clipping at `gain=8` — giving exact inputs for `1.72`/`1.73` strobe pattern tuning & dark-backdrop geometry!
   - Synced proven `ATTR{power/control}="on"` + `ATTR{power/autosuspend_delay_ms}="10000"` into `packaging/udev/99-pitrac-mira220-pm.rules` (eliminating `mira220` `-121` → `rp1_cfe_downstream` Oops across `> 10 s` strobe-cal gaps).
+- **Experiment #6 — Post-`1.74` Prototyping + `cc5f844` & `6307b22` (`33/33` C++ `v4_replay_tests`, deployed on `pitrac2`, awaiting live shots on Board 5):**
+  - **Firmware & Trigger Alignment (`cc5f844`, prototyping shots run on Board 5 through `1.74`–`1.77`):** `28 ms` ADC0 watch window on FW `1.75+` (`kAdcWatchWindowV175Us` vs `30 ms` on `<= 1.74`), `pitrac_link.py` synced (`>28 ms`, opcodes `0x06..0x0A`), Step 2a default `configure-optical-pilot` `38.00 mm` + **`SHORT 5×20 µs` `alt_56` (`[56, 98, 65, 79] mm`)**, Step 2b default **`t1_a_20us` (`13×20 µs`, `34,880 µs` span)**, `SpinGateConfig::max_blur_px = 10.0`, asymmetric Z `[-24, +108]°` (mirrored for LH), `max_c4_stereo_pairs = 2`, 3-tier **`SolveJointWorldOmegaSpin`** ($E_2(\omega)$ multi-interval/stereo unwrapper + Guard-C solo), and 2-ball `STEREO_2BALL_ANGLES_ONLY` / `HLA_ONLY`.
+  - **`RAW12` Linear Refiner/Crops & `ready_gate` (`6307b22`):** Always-on `raw12_tight` (`shot_analogue_gain >= 2`), 12-bit `RefineBallCircleSubpixel` (`raw12_saturation_dn = 4080` DN), **`ExtractSquareBallCropLinear`** (`CV_32FC1` gain-matched linear crops), **`kPreSpecRatio = 2.0f * ball_median`** in `MakeSurfaceInput`, and explicit `ready_gate` (`p6_required` / `mat_mark_bypass` with `>= 2000 ms` cooldown + `min_behind_sheet_m = 0.042` m) persisted in `meta.json`/`attempts.jsonl`.
+  - **Hardware State (`2026-12-16`):** Board 1 (`COM5`) is silicon-verified on **`1.79`** (live TBYB buy PASS, `reset` persistence PASS, `adc ringtest` PASS, plain `capture` `4/4` PASS, `capture trig` `8/8` `ch7` + `1/1` `ch5` + `1/1` timeout PASS). Board 5 holds bought **`1.78` in Partition A (`1.77` bought fallback in B)** awaiting a plain PSU power-cycle + OTA to **`1.79`**; **live shots on `1.78`/`1.79` + `6307b22` have not yet been collected**.
 - **Key Operational & Next-Experiment Findings:**
   1. **`detect path 39.90 mm` verified on `12°` trigger mount:** Wedge shots `q20` (`31.8 mph / +22.9°`) and `q21` (`35.6 mph / +17.6°`) matched stereo speed to `+1.7%` and `+1.5%`.
-  2. **Next bench captures:** Collect **wedge** and **putter** (`1.72-C` `1–4 m/s` putter LUT) shots, test dark matte backdrop behind the hitting zone for higher spin contrast, and review tuned `1.72`/`1.73` grace/pattern parameters with the firmware agent (`iron 6500 µs`, `driver 4500 µs`, `dt[0] >= 1400 µs` non-overlapping driver burst, `15–20 µs` pulses).
+  2. **Next bench captures:** PSU power-cycle Board 5 to cold-boot `1.78` and OTA to `1.79`, then collect supervised **Step 2a** (`38.00 mm`, `SHORT 5×20 µs` `alt_56`, `RAW12` + `ready_gate`) and **Step 2b** (`MIC_ONLY` `t1_a_20us`) live shots on `1.79` + `6307b22`, plus wedge/putter (`1.72-C` `1–4 m/s` putter LUT) shots and a dark matte backdrop behind the hitting zone for higher spin contrast.
   3. **Next latency lever (`A1b` async JPEG + `A1c`/`A1d` YOLO26):** YOLO26 inference (`114 ms`, `66%` of the `173.3 ms` live-spin total) is now the dominant remaining cost.
 
 

@@ -10,14 +10,9 @@ anything.
 
 ---
 
-> ## FIRMWARE STATUS, 2026-10-16 — board 1 runs `Oct 15 2026 22:09:11` (live readback fix); dry and live re-checks PASS (2026-10-16). 6a/6b PASS; 6c Steps 1–2 PASS, Step 3 up to 24 %; 6d PASS
+> ## FIRMWARE STATUS, updated 2026-12-16 — Phase 6 complete on Board 1 (`2026-11-10`) and Board 5 (`2026-11-23`); for current firmware (`1.79` verified on Board 1 `COM5`, Board 5 on `1.78` A / `1.77` B awaiting PSU power-cycle + OTA to `1.79`) and WP5 live detected-shot updates (`1.63+`), see `PROGRESS.md` §0 and §10
 >
-> **2026-10-30: board 1 now runs r5** (`Oct 20 2026 14:59:52`, flashed for the Phase 8 no-Pi
-> checks, `PROGRESS.md` §6). The `id` lines below that name `Oct 15 2026 22:09:11` predate it.
-> **2026-11-10: board 1 runs 1.2** (`Nov 10 2026 09:47:13`), r5's code with only the version
-> changed, installed from the Pi (`BENCH_P8_PI.md` §8.9; `PROGRESS.md` §6).
-> **2026-11-10: 6c complete on board 1**: the session-cap check PASS and Step 6 (Step 4 below).
-> With them Phase 6 is complete on board 1.
+> *(Historical Phase 6 bring-up baseline below — Board 1 ran `Oct 15 2026 22:09:11`, then `r5` `Oct 20 2026 14:59:52`, then `1.2` `Nov 10 2026 09:47:13`, when 6c Steps 4/6 completed Phase 6 on Board 1.)*
 >
 > 🟡 **Image r5, 2026-10-20: r2 plus the Pi serial link and firmware updates from the
 > Pi, with the r3 and r4 reviews' update findings fixed; confirm review PASS, flashed on board 1 2026-10-30.**

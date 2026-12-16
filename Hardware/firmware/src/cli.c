@@ -33,6 +33,9 @@
 #include "hardware/clocks.h"   // clock_get_hz / clk_sys, for the `id` command
 #include "hardware/pwm.h"                 // beam hardware readback
 #include "hardware/structs/padsbank0.h"   // pad ISO bit (RP2350-specific)
+#if !defined(PITRAC_HOST_TEST) && !PICO_NO_HARDWARE
+#include "hardware/structs/qmi.h"         // live QMI M0 XIP readout in `id`
+#endif
 #include "pico/bootrom.h"
 
 #include <stdio.h>
@@ -187,7 +190,7 @@ static const char *k_help =
     "  strobe live [on [confirm]|off] ('on' prints checklist; ADC0 readback per firing) | cal [A] | wave\n"
     "  -- Camera (J4 3.3V: Mira220 via TXS0108E only, CR-09) & Shot --\n"
     "  cam [shot [first_us] [m/s] [tmo_us] | trig [first_us] [tmo_us]]\n"
-    "  shot [arm [live]|disarm|last|cfg ...|mic ...|pat ...|param ...|probe [5..15]]\n"
+    "  shot [arm [live]|disarm|last|stat|cfg ...|mic ...|pat ...|param ...|probe [5..15]]\n"
     "   mic: off|log|only <pat>|tap_reset|backup <us> <pat>|preset <club>|thresh <dev> [snr] [rise_us]\n"
     "   pat: custom [clear|add <g> <w>..|<w0> [g0 w1..]] | gaps [default|<mm>..] | default | <k> <v>\n"
     "   param: [list|default|tap_reset|<name> <val>] (runtime-only, SHOT_IDLE)\n"
@@ -230,6 +233,35 @@ static void cmd_id(void) {
     for (int i = 0; i < PICO_UNIQUE_BOARD_ID_SIZE_BYTES; i++) printf("%02x", uid.id[i]);
     printf("\n");
     printf("sysclk   : %u Hz\n", (unsigned)clock_get_hz(clk_sys));
+#if !defined(PITRAC_HOST_TEST) && !PICO_NO_HARDWARE
+    {
+        const uint32_t timing     = qmi_hw->m[0].timing;
+        const uint32_t rfmt       = qmi_hw->m[0].rfmt;
+        const uint32_t rcmd       = qmi_hw->m[0].rcmd;
+        const uint32_t clkdiv_raw = (timing & QMI_M0_TIMING_CLKDIV_BITS) >> QMI_M0_TIMING_CLKDIV_LSB;
+        const uint32_t clkdiv     = clkdiv_raw ? clkdiv_raw : 256u;
+        const uint32_t rxdelay    = (timing & QMI_M0_TIMING_RXDELAY_BITS) >> QMI_M0_TIMING_RXDELAY_LSB;
+        const uint32_t aw         = (rfmt & QMI_M0_RFMT_ADDR_WIDTH_BITS) >> QMI_M0_RFMT_ADDR_WIDTH_LSB;
+        const uint32_t dw         = (rfmt & QMI_M0_RFMT_DATA_WIDTH_BITS) >> QMI_M0_RFMT_DATA_WIDTH_LSB;
+        const uint32_t plen       = (rfmt & QMI_M0_RFMT_PREFIX_LEN_BITS) >> QMI_M0_RFMT_PREFIX_LEN_LSB;
+        const uint32_t slen       = (rfmt & QMI_M0_RFMT_SUFFIX_LEN_BITS) >> QMI_M0_RFMT_SUFFIX_LEN_LSB;
+        const uint32_t dlen       = (rfmt & QMI_M0_RFMT_DUMMY_LEN_BITS) >> QMI_M0_RFMT_DUMMY_LEN_LSB;
+        const uint32_t pfx        = (rcmd & QMI_M0_RCMD_PREFIX_BITS) >> QMI_M0_RCMD_PREFIX_LSB;
+        const uint32_t sfx        = (rcmd & QMI_M0_RCMD_SUFFIX_BITS) >> QMI_M0_RCMD_SUFFIX_LSB;
+        const char     w_ch[4]    = { 'S', 'D', 'Q', '?' };
+        const uint32_t sck_x10    = (uint32_t)(((uint64_t)clock_get_hz(clk_sys) * 10ull) /
+                                               ((uint64_t)clkdiv * 1000000ull));
+        printf("xip qmi  : timing=0x%08lx rfmt=0x%08lx rcmd=0x%08lx\n"
+               "           clkdiv=%lu (%lu.%lu MHz) rxdelay=%lu addr=%c data=%c pfx=%s(0x%02lx) sfx=%s(0x%02lx) dummy=%lub%s\n",
+               (unsigned long)timing, (unsigned long)rfmt, (unsigned long)rcmd,
+               (unsigned long)clkdiv, (unsigned long)(sck_x10 / 10u), (unsigned long)(sck_x10 % 10u),
+               (unsigned long)rxdelay, w_ch[aw & 3u], w_ch[dw & 3u],
+               plen ? "8b" : "0", (unsigned long)pfx,
+               slen == 2u ? "8b" : (slen ? "?" : "0"), (unsigned long)sfx,
+               (unsigned long)(dlen * 4u),
+               (!plen && slen == 2u && (sfx & 0xF0u) == 0xA0u) ? " [cont-read]" : "");
+    }
+#endif
     printf("NOTE: for the die revision, 'bootsel' and then 'picotool info -a' on the\n");
     printf("      host (USB can no longer reboot a running board). Erratum E9\n");
     printf("      (input+pulldown latching ~2.2V) affects GPIO0/8/9 here.\n");
@@ -4095,6 +4127,17 @@ static void cmd_shot(int argc, char **argv) {
             } else {
                 printf("  mic    : n/a%s\n", s->mic.conv_err ? " (ADC conv_err)" : "");
             }
+            {
+                const shot_stage_timing_t *st = shot_last_stage_timing();
+                if (st && st->seq == s->seq) {
+                    printf("  stage  : snap=%lu burst=%lu refine=%lu plan=%lu arm_cam=%lu gap=%lu",
+                           (unsigned long)st->snap_us, (unsigned long)st->burst_us,
+                           (unsigned long)st->refine_us, (unsigned long)st->plan_us,
+                           (unsigned long)st->arm_cam_us, (unsigned long)st->loop_gap_us);
+                    if (s->analysis_us == UINT32_MAX) printf(" total=n/a us\n");
+                    else                              printf(" total=%lu us\n", (unsigned long)s->analysis_us);
+                }
+            }
             if (s->profile.count > 0u) {
                 const uint32_t np = s->profile.count <= STROBE_PROFILE_MAX_PULSES
                                   ? s->profile.count : STROBE_PROFILE_MAX_PULSES;
@@ -4171,7 +4214,22 @@ static void cmd_shot(int argc, char **argv) {
                (unsigned long)tap.seq, (unsigned long)tap.last_tap_ms,
                tap.ready ? "" : " (warming)");
     }
-    printf("usage      : shot [arm [live] | disarm | last | cfg ... | mic ... | pat ... | param ... | probe [5..15]]\n");
+    {
+        const shot_result_t *lr = shot_last_ref();
+        const shot_stage_timing_t *st = shot_last_stage_timing();
+        if (lr && st && st->seq != 0u) {
+            printf("shot stage : #%lu snap=%lu burst=%lu refine=%lu plan=%lu arm_cam=%lu gap=%lu",
+                   (unsigned long)st->seq,
+                   (unsigned long)st->snap_us, (unsigned long)st->burst_us,
+                   (unsigned long)st->refine_us, (unsigned long)st->plan_us,
+                   (unsigned long)st->arm_cam_us, (unsigned long)st->loop_gap_us);
+            if (lr->analysis_us == UINT32_MAX) printf(" total=n/a us\n");
+            else                               printf(" total=%lu us\n", (unsigned long)lr->analysis_us);
+        } else {
+            printf("shot stage : none\n");
+        }
+    }
+    printf("usage      : shot [arm [live] | disarm | last | stat | cfg ... | mic ... | pat ... | param ... | probe [5..15]]\n");
 }
 
 static void cmd_cam(int argc, char **argv) {
@@ -5060,6 +5118,7 @@ static bool allowed_while_live(int argc, char **argv) {
         if (argc == 1) return true;                                             // `shot` status
         if (argc == 2 && (!strcmp(argv[1], "disarm") ||
                           !strcmp(argv[1], "last")   ||
+                          !strcmp(argv[1], "stat")   ||
                           !strcmp(argv[1], "cfg"))) return true;                // read-only / safe stop
         if (argc == 3 && !strcmp(argv[1], "arm") && !strcmp(argv[2], "live"))
             return true;                                                        // explicit `shot arm live`
@@ -5170,7 +5229,7 @@ static void dispatch_command(int argc, char **argv) {
         } else {
             printf("REFUSED: '%s' is not allowed while live strobe mode is armed.\n"
                    "  Allowed: help id stat pins hist adc5v fault off forceoff wdog strobe\n"
-                   "           shot [arm live | disarm | last | cfg | mic ... | pat ... | param ... | probe [us]].\n"
+                   "           shot [arm live | disarm | last | stat | cfg | mic ... | pat ... | param ... | probe [us]].\n"
                    "  'strobe live off' first.\n", c);
         }
         return;

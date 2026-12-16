@@ -77,9 +77,9 @@ explicit decision from the owner.
 2. 🔴 **`PULSE_LIMIT_DISABLE` (GPIO27) stays 0.** Written in exactly one place, `safe_state()`. No
    CLI path, no config flag. It defeats the strobe's hardware pulse-width watchdog.
 3. 🔴 **A Pi 5 on J8 only for Phase 8 and Phase 7c** (`BENCH_P8_PI.md` 8.0–8.5, 8.8, 8.9; 8.10,
-   live strobe current with a Pi, approved 2026-11-12 and passed on board 1 with image 1.11
-   the same day; and `BENCH_P5_P7_MIC_CAMERA.md` 7c, approved by the owner 2026-11-13,
-   `PROGRESS.md` §8). The owner relaxed
+   live strobe current with a Pi, approved 2026-11-12 and passed on board 1 the same day;
+   and `BENCH_P5_P7_MIC_CAMERA.md` 7c, approved by the owner 2026-11-13, `PROGRESS.md` §8 —
+   see `PROGRESS.md` §0 and §10 for current board roles and firmware). The owner relaxed
    "not before Phase 7c" on 2026-11-09 (`PROGRESS.md` §8). An RP2354 reset is a hard power cut
    to the Pi: SW2 taped over, no `reset force` or `bootsel force`, no SWD reset, and the Pi's
    own USB-C unplugged. Every other phase runs with the Pi off the board unless its procedure
@@ -190,7 +190,7 @@ $env:PATH = "$env:USERPROFILE\.pico-sdk\ninja\v1.13.2;$env:USERPROFILE\.pico-sdk
 arm-none-eabi-size build\pitrac.elf
 ```
 
-**Host tests** (native, MSVC, separate `tests/build`; 454 cases as of 2026-12-01, image 1.44). Run
+**Host tests** (native, MSVC, separate `tests/build`; 646 cases as of 2026-12-16, FW 1.79). Run
 them after any change to `power_fsm.c`, `strobe_plan.c`, `strobe_profile.c`, `strobe_lut.c`,
 `strobe_live.c`, `service.c`, `detect_shot.c`,
 `telemetry.c`, `config_store.c`, `cal_math.c`, `adc_ring_math.h`, `fw_update.c`, `link_frame.c`,
@@ -204,9 +204,9 @@ and `strobe wave` and their print-out, and `cal.c`'s model fit and carrier scan,
 `tests/extract_functions.py` (functions, and `#NAME` defines, `$NAME` statics and `@NAME`
 typedefs). From 1.17 its beam slices run in time and the carrier pin is traced; from 1.18
 it also runs `config_store.c`'s `cfg_apply_beam()`. Its
-`stop_test console` mode is the board's console end to end, for `tools/tests/test_scope.py`:
-`scope.py`'s own reader against it (CTest `scope.reader`, which needs Python; two of its 38
-cases need pyserial, and are skipped without it; 44 from 1.18). `pi_link_test`
+`stop_test console` mode is the board's console end to end, for `tools/tests/` (`52/52` as of
+FW 1.79: `46` `test_scope.py` + `6` `test_lut_from_controller.py`; `scope.py`'s own reader runs
+as CTest `scope.reader`, which needs Python; two pyserial cases skip without it). `pi_link_test`
 (1.15) compiles the unchanged `pi_link.c` against `tests/link_standin/`, a clock, UART and DMA
 ring in which a byte lands after the write index passes it. The camera tests run the PIO
 programs themselves: the test build calls the SDK's `pioasm` (`%USERPROFILE%\.pico-sdk\tools\2.3.0\pioasm`)
@@ -214,8 +214,8 @@ on the same `.pio` sources and runs the words in `tests/pio_sim.c`. Without pioa
 step warns and those tests are not built. `engine_test` also runs the unchanged `strobe.c`,
 `camera.c` and `shot.c` against a register model (`tests/sdk_standin/`), with the `gpio` command
 copied out of `cli.c` by a Python script at build time: no Python, no `engine_test`. The Pi's link tool has a Python suite, standard library only, any
-machine: `python -m unittest discover -s pi/tests -p test_pitrac_link.py` (141 tests, 1.23,
-about 2 min; the port-lock test, `cli-cancel` run as a process against a held port, a port
+machine: `python -m unittest discover -s pi/tests -p test_pitrac_link.py` (153 tests from 1.74+ —
+147 passed / 6 POSIX skips on Windows, 0 warnings, about 2 min; the port-lock test, `cli-cancel` run as a process against a held port, a port
 that is no tty, a process with no stdout or no stdin, and a write to a real tty that takes
 nothing need POSIX, so they run on the Pi and are skipped on Windows). Its `AsAProcess` tests
 run the tool as its own process, through `pi/tests/fake_board_process.py`, with OS pipes for
@@ -225,10 +225,10 @@ firmware's update state (UPD_STATUS, BEGIN refused while armed), and its port ru
 own bounded write, with a transport that can stall and resume (1.21).
 The suite puts a stand-in in for `systemctl poweroff` at import: it never shuts the machine
 down. The Pi's
-shutdown hook has its own POSIX-shell test, which runs under WSL here (on the Pi: `sh
+shutdown hook has its own POSIX-shell test (`32` cases as of 1.74+), which runs under WSL here (on the Pi: `sh
 pi/tests/test_shutdown_hook.sh`):
 `MSYS_NO_PATHCONV=1 wsl.exe -e sh /mnt/c/<repo>/Hardware/firmware/pi/tests/test_shutdown_hook.sh`.
-Git Bash rewrites the `/mnt/c/...` path without `MSYS_NO_PATHCONV=1`. A newly added test file or case needs a reconfigure
+Git Bash rewrites the `/mnt/c/...` path without `MSYS_NO_PATHCONV=1`. Also run `python tools/elf_audit.py build/pitrac.elf --map build/pitrac.elf.map` and `--self-test` (`11/11` PASS) on ELF changes, plus `Software/pitrac-rpi5/Software/boardd/tests/test_pitrac_boardd.py` (`77/77`). A newly added test file or case needs a reconfigure
 (`cmake tests -B tests\build`) before the build:
 
 ```powershell
@@ -252,7 +252,14 @@ box. Don't rebuild a handed-over image just to check it: a doc-only change needs
 the boot ROM compares it between the two A/B partitions. **Bump the minor for every image that
 leaves this PC.** An image no newer than the running one still installs, but buying it erases
 the other partition's image whenever the old one would otherwise win the next normal boot: always for an older version, and for an equal one when the old image is in A (equal versions boot A). Then there is no fallback.
-**1.74 r2 Candidate — Scopes A + B + C: Review 06/07 Saturation & Strict Optical CUSTOM, Firmware-Owned Supervised One-Shot Lifecycle (`0x07..0x0A`), and Genuine Beam-Off `SHOT_MIC_ONLY` + T1-A Fixture (2026-12-12/13, branch `feature/pitrac-rpi5-integration`, uncommitted under `Hardware/firmware/` off committed `1.73` `HEAD` `56c3e36f` — AWAITING MANDATORY FINAL INDEPENDENT REVIEW `INDEPENDENT_REVIEW_v1.74_r2.md`; prior r1 FAIL preserved verbatim; r2 closes F1–F3 and N1 with `src/` and C `tests/` byte-identical to r1; NOT YET FLASHED — zero hardware contact/acceptance on `1.74`; note `INDEPENDENT_REVIEW_v1.73_r3.md` records `1.73` r3 `VERDICT: PASS` and `CAPABILITY_MATRIX.md` records `1.73` in Partition B while older `PROGRESS.md` §10 still listed `1.72` in A — live state must be verified via preflight `version`/`stamp`/`bought`/`run_start`/`other_start` before any future OTA after PASS, stopping on any mismatch):**
+**FW 1.79 (`2026-12-16`, uncommitted prototyping build on `feature/pitrac-rpi5-integration` off `6307b22` / `cc5f844` / `5959907`, `Release`, `PITRAC_XIP_QSPI_EB=ON`, `PITRAC_TBYB=ON`, built `Dec 16 2026 09:25:22`) — SILICON-VERIFIED ON BOARD 1 (`COM5`) IN PARTITION B (`0x100000`, fallback `1.78` bought in A):**
+Note: `1.74 r2` (`INDEPENDENT_REVIEW_v1.74_r2.md`) was the last formal independent review `PASS` (`2026-12-13`, superseded); `1.75`–`1.79` are prototyping builds (`1.75`–`1.77` committed in `cc5f844`, `1.78` + `1.79` uncommitted).
+- **1.79 fixes:** Task 1 (`fw_layout.c`) runs `flash_safe_execute(explicit_buy_cb)` strictly from SRAM, exiting XIP cleanly before Boot ROM `'E','B'` and restoring via the `BOOTRAM_BASE` setup stub afterward (fixing the `1.78` TBYB hang under `0xEB` continuous-read XIP, working identically with `PITRAC_XIP_QSPI_EB` ON or OFF); Task 2 (`dma_safe.[ch]`, `adc_engine.c`) snapshots `dma_stop_t.remaining` (`CHx_TRANS_COUNT`) after `CTRL.EN=0` + `__dsb(); busy_wait_us_32(1u);` before RP2354B `CHAN_ABORT` zeroes it, and `adc_capture()` / `adc_capture_triggered()` call `adc_run(false)` strictly before `dma_stop_safely()` and check `st.remaining` (fixing `1.78`'s `0/8` `capture trig` `ADC_OVERRUN`).
+- **1.79 artifacts & gates (`2026-12-16`):** BIN `315,508 B` (`+3,980 B` raw headroom under `319,488 B` `FWU_STAGE_BYTES`), SHA-256 `1F7852766C7A6EF9538E454066A4E283B1AFA9758B5BCDE5878EF518F5A305D8`; UF2 `631,296 B` (`1,233` blocks = `315,648 B` payload, `+3,840 B` headroom), SHA-256 `7540249A27CAD4753C2464C43EEB92A31447E6DB0CA697250B4EFCBD476B15E9`; ELF `text 321,648 / data 0 / bss 476,888`; `free_above_heap = 13,120 B` (`>= 12,288 B`); Option A stack `3,160 / 4,096 B` (`936 B` margin). Verified `elf_audit.py` (`11/11` self-test), host CTest `646/646`, `tools/tests` `52/52` (`46` `test_scope.py` + `6` LUT), `test_pitrac_link.py` `153` (`147` PASS / `6` POSIX skips / `0` warnings), `test_shutdown_hook.sh` `32` cases, `test_pitrac_boardd.py` `77/77`, plus Board 1 `COM5` Tests A–D (`100%` PASS).
+- **1.78 (uncommitted):** VFP `float` parity in `detect_shot.c` + `shot.c`, `SHOT_LIVE_BURST_OVERLAP_MAX_CMP_US` `1500 -> 2500 us`, `cmd_id()` `xip qmi` readout (`D004`), `shot_stage_timing_t` (`shot stage` / `shot stat`), `PITRAC_XIP_QSPI_EB=ON` (`boot2_w25q080` `75.0 MHz` 4-bit `0xEB` continuous-read XIP). Board 5 hit the `0xEB` TBYB hang at `~550 ms` after `'E','B'` bought `1.78` into A (`1.77` in B) and awaits a plain 24 V PSU power-cycle + OTA to `1.79`.
+- **1.75–1.77 (`cc5f844`, prototyping builds):** `1.75` (`STROBE_LIVE_WATCH_MAX_US` `30,000 -> 28,000 us`, slow-putt/slow-chip `SHORT` routing); `1.76` (`strobe_tail.pio` `pre_wait:` filling `32/32` PIO0 slots, `6 ms` tail slack, `tail_cut`); `1.77` (`capture trig` `15,360` max samples / `1,024`-slot DMA stop headroom + `shot mic` `max_dev`).
+
+**1.74 r2 — Scopes A + B + C: Review 06/07 Saturation & Strict Optical CUSTOM, Firmware-Owned Supervised One-Shot Lifecycle (`0x07..0x0A`), and Genuine Beam-Off `SHOT_MIC_ONLY` + T1-A Fixture (2026-12-12/13, committed `5959907` — PASSED INDEPENDENT REVIEW [`INDEPENDENT_REVIEW_v1.74_r2.md`](captures/review_2026-12-12_v1.74/INDEPENDENT_REVIEW_v1.74_r2.md) `VERDICT: PASS` AND PREVIOUSLY BOUGHT ON BOARD 5; SUPERSEDED BY `1.75`–`1.79`):**
 Reclaims `-980 B` gross zero-loss static `.bss` scratch in `shot.c` (`-784 B` net `.bss` -> `13,188 B` free main RAM above `.heap`, `+900 B` over `12 KiB`), implements Review 06 event/generation-bound tri-state rail saturation history (`UNKNOWN`/`KNOWN_CLEAN`/`OBSERVED_CLIPPED`, `0xFFFF` unknown count) surviving `30.72 ms` ring wrap/loss (conservative 8-pulse driver fallback on `UNKNOWN` or unusable aged-out clipped peaks; retained-flank `OBSERVED_CLIPPED` obeys configured `clip_mode` `FALLBACK`/`HYBRID`/`ESTIMATE` eligibility rules while keeping `interval_rejected=1` — consumers inspect `profile_executed`, `fallback_reason`, shot outcome, and the pulse list), Review 07 strict optical `CUSTOM` validation across selection/clear/replace/reboot-restore (`shot_restore_cfg`)/API/arm/final-use with distinct `profile_requested`/`profile_executed`/`fallback_reason`, Scope B firmware-owned supervised single-detected-shot lifecycle via additive `LINK_CAPS (0x07)`, `LINK_SUP_STATUS (0x08)`, `LINK_SUP_CTL (0x09)`, `LINK_SHOT_EXT (0x0A)` (keeping `LINK_PING.proto = 5` and Protocol 1..5 unchanged, single-use `auth_nonce`, cooperative `link_sup_during_cli()` during cal, owner lease/TX-mux disconnect/TTL/cancel/fault autonomous teardown with distinct timing origins, controller postcondition `SAFE_OFF_PROVEN` after the `20 ms` `DAC_SETTLE_MS` RC settling allowance — not an analog voltage measurement), and Scope C genuine opt-in beam-off `SHOT_MIC_ONLY` (`ch5_dst == NULL`, bounded `2.0 s` railed-bias warmup + LIVE `100 ms` pacing hold + pre-READY edge discard, A9 `1,024`-group `ch7` snapshot pre-BURST, T1-A 13-pulse 10 µs CUSTOM last rise `34,860 µs`, observables, and `pi/pitrac_link.py` `0x07..0x0A` + `'custom'` closing `1.73` `N1` with self-contained `pi/tests/fixtures/golden_fixtures_v1.74.json`). Zero flash-schema, Protocol 1..5 wire, or locked-file changes. Candidate `build_v1.74/` r2 `Dec 13 2026 01:00:00` (`SOURCE_DATE_EPOCH=1797123600`), BIN `317,364 B` `61E31A88…FFD3921CDD` (`2,124 B` raw / `2,048 B` UF2-decoded headroom under `319,488 B` cap), UF2 `634,880 B` `1F26137D…60DBD424`, ELF `2,148,268 B` `764E3AB7…AFE76711` (`text 323,504 / data 0 / bss 476,820`; `13,188 B` free main RAM above `.heap`; Option A stack bound `3,380 B / 4,096 B`, `716 B` margin across `1,018` operational funcs, `cmd_strobe` `344 B` / `sub sp, #288 = True`; `633/633` x64 & Win32 `/W4 /WX` `0` warnings; `570/570` mutations `clean_ok=True`). After independent review `VERDICT: PASS` and owner approval (NOT flash approval), **reflash first** only after verifying live preflight (`version`, `stamp`, `bought`, `run_start`, `other_start`); `fw_update` installs strictly into inactive partner `L->other_start` preserving `L->run_start` as fallback.
 [review brief](captures/review_2026-12-12_v1.74/REVIEW_BRIEF_v1.74.md), [acceptance contract](captures/review_2026-12-12_v1.74/ACCEPTANCE.md), [interface contract](captures/review_2026-12-12_v1.74/INTERFACE_CONTRACT_v1.74.md).
 
@@ -919,6 +926,29 @@ Every one of these produced a confident wrong answer at least once.
   - Measure a supply where the load connects (the screw, not the pad), and inspect pour joints
     before power (`BRINGUP_NEW_BOARD.md` §1).
   - Zero current from a stage that should conduct is an open circuit until proven otherwise.
+
+**XIP, DMA & capture (1.77–1.79 silicon lessons)**
+- 🔴 **`0xEB` continuous-read XIP (`PITRAC_XIP_QSPI_EB=ON`) breaks in-place Boot ROM `'E','B'` (`explicit_buy`).**
+  With `boot2_w25q080` (`75.0 MHz`, `PREFIX_LEN=0`), calling Boot ROM `explicit_buy` directly
+  from Flash leaves W25Q16JV out of continuous-read while QMI M0 still omits the `0xEB` opcode
+  prefix, hanging Core 0 on the very first XIP fetch upon return (hit on Board 5 at `~550 ms`
+  on `1.78`, after Boot ROM `'E','B'` had already bought `1.78` and before `fwu_service()`'s
+  `1,000 ms` Pi repower). In `1.79`, `fw_layout.c` executes `explicit_buy_cb()` strictly from
+  SRAM via `flash_safe_execute()`: clean XIP cache, save `pads_qspi_hw->io[0..5]` and
+  `qmi_hw->m[1]`, copy `BOOTRAM_BASE` (`256 B`) to stack, call `connect_internal_flash()` +
+  `flash_exit_xip()` before `'E','B'`, flush cache, restore XIP via `boot2_buf`, and restore
+  pads/M1. Works identically with `PITRAC_XIP_QSPI_EB` ON or OFF.
+- 🔴 **RP2354B `CHAN_ABORT` zeroes `CHx_TRANS_COUNT`.** Reading `hw->transfer_count` after
+  asserting `dma_hw->abort` reads `0`, causing false `ADC_OVERRUN` (`overran=1`) on `capture trig`
+  (observed `0/8` on `1.78`). In `1.79`, `dma_stop_safely()` (`dma_safe.[ch]`) clears `CTRL.EN=0`,
+  waits `__dsb(); busy_wait_us_32(1u);`, and captures `dma_stop_t.remaining` *before* asserting
+  `CHAN_ABORT`; `adc_capture()` and `adc_capture_triggered()` (`adc_engine.c`) stop `adc_run(false)`
+  strictly before `dma_stop_safely()` and check `st.remaining` (`8/8 ch7` + `1/1 ch5` PASS).
+- **1.77 `capture trig` `15,360`-sample cap (`1,024`-slot DMA stop headroom):** `capture trig` caps
+  returned samples at `15,360` (`16,384 - 1,024`) so the ring cannot lap while stopping DMA.
+- **`xip qmi` SCK readout (`D004`):** `cmd_id()` computes `clk_sys / clkdiv` (SDR). This is exact
+  for `boot2_w25q080` (`QMI_M0_RFMT.DTR = 0`), but enabling a DTR read format halves SCK to
+  `clk_sys / (2 * clkdiv)`.
 
 ---
 

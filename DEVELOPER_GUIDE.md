@@ -12,14 +12,17 @@ This is the entry point to the repository. It covers:
 
 It is a map: it summarises, then links to the detailed records rather than repeating them.
 
-> **State as of 2026-11-16 (firmware baseline) / 2026-11-30 (Pi 5 integration)** — firmware baseline
-> after `b467166` (see [`CHANGELOG.md`](CHANGELOG.md) for images `1.11` → `1.23` and the
-> 2026-11-30 Board v4 PiTrac RPi 5 integration under [`Software/pitrac-rpi5/`](Software/pitrac-rpi5/README.md)).
-> The guide was first written for commit `a8e08b3` (2026-10-09), with the changes listed in
-> [Appendix D](#appendix-d-changes-made-alongside-this-guide).
+> **State as of 2026-12-16** — branch `feature/pitrac-rpi5-integration` (`HEAD = 6307b22` `RAW12`
+> linear refiner/crops + `ready_gate`; prior `cc5f844` prototyping FW `1.75–1.77` + `SHORT 5×20 µs`
+> `alt_56`, `t1_a_20us`, `max_blur_px=10.0`, 3-tier spin, 2-ball stereo angles-only; `5959907` FW
+> `1.74 r2` `PASS`; plus uncommitted FW `1.78 + 1.79` in the working tree with Board 1 silicon
+> verification on `1.79` and Board 5 awaiting PSU power-cycle from `1.78` OTA before OTA to `1.79`;
+> see [`CHANGELOG.md`](CHANGELOG.md)). The guide was first written for commit `a8e08b3` (2026-10-09),
+> with the changes listed in [Appendix D](#appendix-d-changes-made-alongside-this-guide).
 >
 > **Live status** is always [`Hardware/firmware/PROGRESS.md`](Hardware/firmware/PROGRESS.md)
-> §0 and the top block of §10 for firmware/boards, and
+> §0 and the top block of §10 for firmware/boards, [`BURNDOWN.md`](BURNDOWN.md) for active
+> bench sequencing, and
 > [`Software/pitrac-rpi5/CAPABILITY_MATRIX.md`](Software/pitrac-rpi5/CAPABILITY_MATRIX.md)
 > for the Pi 5 Board v4 integration gate. When this guide disagrees with those files, with
 > `board.h`, or with the netlist, **they win** ([§1.4](#14-sources-of-truth)).
@@ -100,36 +103,37 @@ procedures are in the `BENCH_*.md` files and the results in `PROGRESS.md`.
 | 1b | Pi soft-shutdown state machine against a *simulated* Pi | ✅ |
 | 1c | Panel indicators | ✅ |
 | 2 | Beam carrier and phase-locked demodulator | ✅ |
-| 3 | Photodiode chain and calibration | 🟡 §3.1–3.6 done on board 3, and the first real ball waveform was captured (3.102 V peak, ~22.7 ms wide). Still open: comparator edge timing, the 20-pass repeatability set, and the R98 gain decision |
-| 4 | Trigger-source experiment (comparator vs. ADC refinement) | 🟡 firmware written; the bench run is blocked by the acquisition window ([§12.1](#121-firmware-features)) |
-| 5 | Microphone | 🟡 analog front end validated. No onset/veto firmware, and no real ball impact captured yet (CR-18) |
-| 6 | High-current strobe | 🟡 **6a/6b dry tests PASS on board 1 (2026-10-06)** — U5 clamp 135 µs, PIO timing, schedule, A7, interlock, gate DAC. **6c/6d live-current firmware written 2026-10-07** (`strobe live on confirm`: staircase, 70 % ceiling, ADC0 readback per firing, overcurrent / stuck-on faults, pacing, watchdog, `strobe cal`); host-tested (78/78). **6c Steps 1–5 PASS on board 1 (2026-10-16)**, 9 A at level 439, after a gate-drive rework (CR-23); **6d PASS 2026-10-15**; the Phase 6 exit list is complete on board 1. A session cap from `strobe cal` is written (2026-10-19, under review) |
-| 7 | Cameras | ❌ **no firmware**; J4 needs a 1.8 V level translator first (CR-09) |
-| 8 | Real Pi integration | 🟡 the power/shutdown handshake is proven against a simulated Pi. Written 2026-10-19 and under review: halt telemetry (`hist`), J8.37 released unless a Pi's 3V3 is up, the USB reboot paths closed, and the Pi-side files ([`Hardware/firmware/pi/`](Hardware/firmware/pi/README.md)). Written 2026-10-20 and under review: **the serial link** (status requests) and **firmware updates from the Pi** into an A/B flash partition with automatic rollback ([§9.3](#93-the-uart-protocol), [§9.4](#94-firmware-updates-from-the-pi)). The Phase 8 shot messages are not written, and no real Pi has been seated |
+| 3 | Photodiode chain and calibration | 🟡 §3.1–3.6 done on Board 3 (and Board 5 brought up through §12); **Option B ADC-only software Schmitt trigger (`1.67`+)** retired `U15`/`PIO2 SM0` from `shot arm` / `shot arm live`, with `HPF_TRACK` default (`1.68`+) and `38.00 mm` optical path live-proven on Board 5 (`1.69`–`1.77`); comparator §3.7 20-pass remains bench-only |
+| 4 | Trigger-source experiment (comparator vs. ADC refinement) | 🟡 comparator-vs-ADC firmware exists (`detect log/stats/cond`); superseded on the live shot path by Option B (`detect_shot.c` ADC refinement) |
+| 5 | Microphone | 🟡 analog front end validated; `U16`/`ch7` onset scoring (`1.68`), club-aware `mic_backup` up to `99.8 mph` (`1.72`), genuine beam-off `SHOT_MIC_ONLY` + `T1-A` (`1.74 r2` `PASS`), and `max_dev` (`1.77`) implemented; live `2b` `T1-A` (`t1_a_20us`) shots pending ([CAPABILITY_MATRIX.md](Software/pitrac-rpi5/CAPABILITY_MATRIX.md)); `J5` I²S optional / unused |
+| 6 | High-current strobe | ✅ **Complete on Board 1 (2026-11-10)** (`6a/6b`, TP3 loop stability, CR-23 `1 µF` rework, `6d` clamp, `6c` to 9 A + session cap) and **live-proven in integrated shots on Board 5 (`1.63`–`1.77`)**: `WP5` two-phase `28 ms` ADC0 watch (`1.75`) + hardware-interlocked `strobe_tail.pio` up to `150 ms` (`1.76` `pre_wait:` + `6 ms` tail slack + `tail_cut`) |
+| 7 | Cameras | ✅ **Board 1 `7a/7b` (2026-11-13) and `7c.0/7c.1` (2026-11-18) PASS; Board 5 7c.2 formal LA PASS (2026-12-09, `1.68`, `4–16 ns` skew, `12/12` pairs, `CAM_TIMEOUT` PASS); 7c.3 desk geometry PASS (2026-11-20)** — two Mira220 cameras via `TXS0108E` (`CR-09`) |
+| 8 | Real Pi integration | ✅ **Board 1 `8.0b–8.10` PASS (2026-11-02..12); Board 5 live `1.12 → 1.77` zero-unplug Pi OTA, Protocol 5 (`0x01–0x06`, `0x10–0x15`, `0x20–0x23`) + `1.74+` supervised opcodes (`0x07–0x0A`), and Pi 5 `pitrac-boardd`/`pitrac-camd`/`pitrac-web`/`pitrac_lm` stack live on `pitrac2` (`6307b22`, [§9.3](#93-the-uart-protocol), [§9.4](#94-firmware-updates-from-the-pi))** |
 
-**Boards.**
-- **Board 3** is the optics board. It has a reworked TIA (Rf 116 kΩ, Cf 0.99 pF), is
-  calibrated, and has its calibration saved in flash.
-- **Board 2** has the stock TIA. A probe on R61 sparked on 2026-10-05; damage check pending.
-- ⚠ **One of boards 2/3 reads 10 Ω from R61 to GND** even with R62 removed — parked, R62 off;
-  which board is to be confirmed ([PROGRESS §6](Hardware/firmware/PROGRESS.md)).
-- **Board 1** is out of service **for optics** (foil across D12 destroyed U11B,
-  [PROGRESS §11](Hardware/firmware/PROGRESS.md)) and is the **strobe board** since 2026-10-06.
+**Boards & live state (see [PROGRESS §0/§10](Hardware/firmware/PROGRESS.md), [`BURNDOWN.md`](BURNDOWN.md), and [`CAPABILITY_MATRIX.md`](Software/pitrac-rpi5/CAPABILITY_MATRIX.md)).**
+- **Board 1** (UID `a764f5332ca5ac53`, `COM5`) — out of service for optics (foil across D12 destroyed U11B,
+  [PROGRESS §11](Hardware/firmware/PROGRESS.md)); **strobe board** and USB-only desk testbed.
+  Completed Phase 6 (`6a–6d`), `8.0b–8.10`, `7a/7b`, and `7c.0/7c.1`; verified **FW `1.79` bought in
+  Partition B (`0x100000`)** on **2026-12-16** (partner A = `1.78` bought; real TBYB, soft reset,
+  `adc ringtest` `6/6`, plain `capture` `4/4`, `capture trig` `8/8` `ch7` + `1/1` `ch5` + `1/1`
+  timeout PASS).
+- **Board 5** (UID `6093584a7790419d`, assembled launch monitor on `pitrac2`) — brought up through
+  §12 (`120 kΩ` TIA rework, `adc5v_scale 1.0688`), passed formal **7c.2** (`4–16 ns` skew), `P3`/`P4`
+  RAW12 ChArUco calibration, and live stereo/spin & optical-pilot shots through `1.74 r2`–`1.77`.
+  Its `1.78` OTA into Partition A (`1.77` bought fallback in B) hit the pre-repower `0xEB` TBYB hang
+  after buying `1.78` and awaits a plain PSU power-cycle before OTA to `1.79` (to capture the first
+  live shots on `1.79` + `6307b22` `RAW12` / `ready_gate` and measure `analysis_us`).
+- **Board 3** (`6d6fda754e367a40`, reworked `116 kΩ / 0.99 pF` TIA) and **Board 2** (stock TIA;
+  sparked on R61 2026-10-05; one of Boards 2/3 parked with `10 Ω` R61–GND): earlier optics/desk
+  boards ([PROGRESS §6](Hardware/firmware/PROGRESS.md)).
 
-**Next, per PROGRESS §0 (priority changed by owner 2026-10-02):**
-1. ✅ [`BENCH_P6_STROBE.md`](Hardware/firmware/BENCH_P6_STROBE.md) **6a and 6b passed on
-   board 1 (2026-10-06)** with the 2026-10-05 build, on the logic analyser, DMM and scope (Q10's
-   gate: ≈ 12 V, clean edges).
-2. **6c/6d on board 1**, on the 2026-10-12 build. The gate loop's stability check passed on
-   2026-10-08 and 6c Steps 1–2 on 2026-10-12. Step 3 found cold J3 joints and a gate-drive
-   overshoot, fixed on board 1 by a rework (CR-23, verified 2026-10-15). **6d passed at 24 %
-   (0.70 A) on 2026-10-15.** The ADC0 readback fix passed independent review and went onto
-   board 1 on 2026-10-16 (dry checks PASS). Next: the live re-check, then the staircase above
-   24 %, `strobe cal 9`, and bursts.
-3. Optical acquisition-window work ([§12.1](#121-firmware-features)), the §3.7 20-pass
-   comparison and Phase 4 remain open; they do not block strobe testing.
-
-The mic's real-ball-impact test (CR-18) can run in parallel.
+**Next (per [`BURNDOWN.md`](BURNDOWN.md) & [`CAPABILITY_MATRIX.md`](Software/pitrac-rpi5/CAPABILITY_MATRIX.md)):**
+1. PSU power-cycle Board 5 to cold-boot `1.78` + `pitrac2`, then OTA to Board 1-verified **`1.79`**.
+2. Collect the first live paired shots on `1.79` + `6307b22` (`Step 2a` `38.00 mm` `SHORT 5×20 µs` `alt_56`
+   vs. `Step 2b` beam-off `MIC_ONLY` `t1_a_20us`) and measure per-stage `analysis_us`.
+3. Complete Phase B `5%` wake / `1-hr` shutoff bench checks (`Step 3`), multi-club putter/LH &
+   50-shot reference LM accuracy certification (`P9`–`P11`), and finalize the Rev 2 architecture
+   decision (`Optical-Only CR-34/35` vs. `Audio-Only`).
 
 ### 1.3 How the work is organised
 
@@ -238,9 +242,9 @@ PiTrac_V2/
 │       ├── CMakeLists.txt           forces PICO_BOARD=pitrac_ltb_v1, PICO_PLATFORM=rp2350
 │       ├── pico_sdk_import.cmake
 │       ├── boards/pitrac_ltb_v1.h   SDK board header: RP2350B (48 GPIO), 2 MB flash, 12 MHz XOSC, UART1
-│       ├── src/                     26 C modules + 4 PIO programs (§7.4)
+│       ├── src/                     31 C modules + 5 PIO programs (§7.4)
 │       ├── tests/                   native host tests (CMake + CTest, mocks/), and pio_sim.c, which runs the PIO programs (§6.6)
-│       ├── tools/                   netlist_report.py, scope.py, la_phase.py, pilot_analysis.py, check_doc_links.py, openocd_pi5.cfg, flash_swd.sh, p8_cycles.ps1, strobe_focus.ps1, focus_meter.py, pulsegen/
+│       ├── tools/                   netlist_report.py, scope.py, la_phase.py, pilot_analysis.py, check_doc_links.py, elf_audit.py, lut_from_controller.py, openocd_pi5.cfg, flash_swd.sh, p8_cycles.ps1, strobe_focus.ps1, focus_meter.py, pulsegen/
 │       ├── pi/                      the Pi's side: RPI5_ON unit, shutdown hook, pitrac_link.py (serial link + updater)
 │       └── *.md                     bring-up record and procedures (§3.3)
 │
@@ -255,7 +259,7 @@ PiTrac_V2/
     │   └── versions.env             pinned driver commit, kernel and validation state (data, never sourced)
     └── pitrac-rpi5/                 Board v4 PiTracLM/PiTrac RPi 5 integration mirror (GPL-2.0-only, §11.2)
         ├── README.md                architecture, install, /board-v4 Cockpit, M5a RAW12 calibration, tests
-        ├── CAPABILITY_MATRIX.md     frozen firmware & live Board 5 (1.23) evidence gate (WP0-WP6 boundary)
+        ├── CAPABILITY_MATRIX.md     frozen firmware & live Board 5 evidence gate (1.23 -> 1.74+ / 6307b22)
         ├── UPSTREAM_SYNC.md         upstream feature/pico provenance, Option A dual-license, patch series
         ├── packaging/               build.sh (--profile=board_v4), hardware-profile.sh, systemd templates, polkit
         └── Software/
@@ -266,7 +270,7 @@ PiTrac_V2/
 
 **Generated vs. hand-written.**
 - Generated: `HARDWARE_REFERENCE.md` (by `netlist_report.py`); `build/` (CMake, gitignored); the
-  PIO headers `detect.pio.h`, `strobe_burst.pio.h`, `strobe_gate.pio.h` and
+  PIO headers `detect.pio.h`, `strobe_burst.pio.h`, `strobe_gate.pio.h`, `strobe_tail.pio.h` and
   `cam_handshake.pio.h` (by `pioasm`, inside `build/`; the host tests generate their own).
 - Hand-written: everything else.
 - Exported from KiCad, and not to be hand-edited: the netlists, BOM CSVs, SVGs and gerbers.
@@ -407,23 +411,27 @@ What matters to firmware:
 - **LED-to-photodiode crosstalk** (CR-15) is optical. It is mitigated by baffling (linear to 25 %
   duty), and it depends on the mechanics.
 
-### 4.3 The strobe driver (Phase 6; dry-test firmware written 2026-10-02, no current yet)
+### 4.3 The strobe driver (Phase 6)
 
 - **Current path.** VIR 36 V → external LED strings on J3 → **Q9 IRLR2905** (linear mode; current
-  set by gate voltage) → **Q10 AO3400A** (fast series switch) → R65 ∥ R66 = 0.135 Ω sense → GND.
+  set by gate voltage; Board 1 & Board 5 reworked with 1 µF gate-hold cap per CR-23) → **Q10 AO3400A**
+  (fast series switch) → R65 ∥ R66 = 0.135 Ω sense → GND.
 - **"How much".**
   - GPIO28 `Gate_PWM` (**PWM 6A**) drives a 2-pole RC, then an LM358 ×3 stage with an MMDT2227
     follower, which sets Q9's gate (0–9.9 V).
-  - There is **no analog current loop**. Current is calibrated in firmware against ADC0 at
-    135 mV/A, read through R32 4.7 kΩ. At 9 A, ADC0 reads 1.215 V.
-- **"When".** GPIO25 `Strobe_Pulse` (**PIO0**) → **U5** one-shot (hardware width clamp; its twin
-  U9 measured 122.68 µs) → MCP1416 → Q10 gate. GPIO27 drives Q8, which defeats U5 (test only;
-  invariant 1).
-- **Design point:** 2 strings × 4.5 A = 9 A pulses, about 10 per burst, width ≤ 100 µs
-  (`STROBE_SW_MAX_US`), ≤ 6 mC per burst (`BURST_CHARGE_MAX_MC`, not yet validated).
-- **Why the timing chain is hardware.** The PIO produces the pulse train and U5 clamps each pulse
-  regardless of firmware state. Firmware limits sit below the hardware limit, so the one-shot is a
-  backstop, not a pulse-shaper.
+  - There is **no analog current loop**. Current is calibrated in firmware (`strobe cal 9`) against
+    ADC0 at 135 mV/A, read through R32 4.7 kΩ. At 9 A, ADC0 reads 1.215 V.
+- **"When".** GPIO25 `Strobe_Pulse` (**PIO0**) → **U5** one-shot (hardware width clamp; measured
+  135 µs on Board 1, 134 µs on Board 5) → MCP1416 → Q10 gate. GPIO27 drives Q8, which defeats U5
+  (test only; invariant 1).
+- **Design point:** 2 strings × 4.5 A = 9 A pulses, width ≤ 100 µs (`STROBE_SW_MAX_US`), ≤ 6 mC per
+  burst (`BURST_CHARGE_MAX_MC`, validated in 6c on Board 1; VIR bank ~600 µF with boost hiccup after
+  ≥ 50 µs pulses, CR-25). Live detected shots (`WP5`, `1.63`–`1.79`) watch the first `28 ms` on ADC0
+  (`STROBE_LIVE_WATCH_MAX_US`, `1.75`) and optionally run a hardware-interlocked `strobe_tail.pio`
+  Phase B tail up to `150 ms` (`pre_wait:` + `6 ms` tail slack, `1.76`).
+- **Why the timing chain is hardware.** PIO0 produces the pulse train (including `mov pins, pins`
+  exposure veto in `strobe_tail.pio`) and U5 clamps each pulse regardless of firmware state.
+  Firmware limits sit below the hardware limit, so the one-shot is a backstop, not a pulse-shaper.
 
 ### 4.4 Cameras, audio, USB and indicators
 
@@ -433,22 +441,23 @@ What matters to firmware:
   - all through 220 Ω.
 
   The flow: trigger → wait for **both** strobe monitors → measure `t_cam` → fire the burst at
-  max(first delay, t_cam). Written 2026-11-10 (`cam`; image 1.5 after the independent review's
-  fixes, independent confirm review PASS), all of it in PIO1
-  ([ARCHITECTURE A3](Hardware/firmware/ARCHITECTURE.md)), for test shots with a dry burst; not
-  yet on a board. **The Mira220 I/O is 1.8 V with no 3.3 V tolerance.**
-  - The RP2350 cannot read a 1.8 V high: its VIH is about 2.15 V.
-  - Driving 3.3 V through 220 Ω injects about 3.6 mA into the sensor.
-
-  CR-09 needs a translator and a 1.8 V reference at J4. **Do not connect J4.**
+  max(first delay, t_cam). Implemented in PIO1 ([`cam_handshake.pio`](Hardware/firmware/src/cam_handshake.pio),
+  [ARCHITECTURE A3](Hardware/firmware/ARCHITECTURE.md)); passed **7a/7b** (2026-11-13) and **7c.0/7c.1**
+  (2026-11-18, `t_cam ≈ 0.2 µs`) on Board 1, and **7c.2 formal LA PASS** on Board 5 (2026-12-09,
+  `4–16 ns` inter-camera skew, `12/12` pairs). **The Mira220 I/O is 1.8 V with no 3.3 V tolerance.**
+  - The RP2350 cannot read a 1.8 V high directly (VIH ≈ 2.15 V), and driving 3.3 V through 220 Ω
+    injects ~3.6 mA into the sensor.
+  - **Only connect Mira220 cameras on J4 through a `TXS0108E` level-translator module (one per camera, CR-09).**
 - **Analog mic.**
   - Signal path: U16 MEMS → U17 LMV321 band-pass (~2.41–24 kHz, gain ≈ −6.7) → GPIO47/ADC7,
     biased at 1.65 V. It is on the always-on rail.
   - Measured: noise 0.5 mV σ (sub-LSB), clap/snap SNR 51–54 dB.
-  - **45 % of a clap's energy is below the 2.41 kHz corner** (CR-18). Whether that matters depends
-    on a real ball impact, which has not been captured yet.
-- **I2S mic header (J5).** Optional: GPIO4 SCK, GPIO5 WS, GPIO6 DATA, 220 Ω each. PIO1 is reserved
-  for it. No firmware yet.
+  - Firmware supports post-shot diagnostic onset scoring (`1.68`), club-aware `mic_backup` up to
+    `99.8 mph` (`1.72`), genuine beam-off `SHOT_MIC_ONLY` + `T1-A` (`1.74 r2` `PASS`), and post-warmup
+    `max_dev` diagnostics (`1.77`). **45 % of a clap's energy is below the 2.41 kHz corner** (CR-18),
+    being evaluated via Step 2b `T1-A` bench shots vs. Step 2a optical-only.
+- **I2S mic header (J5).** Optional: GPIO4 SCK, GPIO5 WS, GPIO6 DATA, 220 Ω each (`PIO0 SM1` reserved
+  in `pio_alloc.h`; note `PIO0` currently uses `32/32` instruction slots for strobe). No firmware.
 - **USB.**
   - J6 USB-C is a device port: CDC CLI plus BOOTSEL.
   - J9 USB-A is a switched accessory outlet (GPIO32 → Q6 → Q7). It is **not** a Pi power path.
@@ -756,25 +765,35 @@ arm-none-eabi-size build/pitrac.elf
 - **Pass `Release` explicitly.** `CMakeLists.txt` does not set a build type, and the VS Code
   extension can default to Debug. Check `CMAKE_BUILD_TYPE` in `build/CMakeCache.txt`.
 - **Outputs.** `pitrac.uf2` (to flash), `pitrac.elf` (gdb), plus `.bin/.hex/.dis/.elf.map`.
-  `pioasm` generates `detect.pio.h`, `strobe_burst.pio.h`, `strobe_gate.pio.h` and
-  `cam_handshake.pio.h` into `build/`. `strobe.c` loads the strobe program (since 2026-10-02) at
-  offset 20 with the gate at 19 (since 2026-11-10); `camera.c` loads the handshake into PIO1.
+  `pioasm` generates `detect.pio.h`, `strobe_burst.pio.h`, `strobe_gate.pio.h`, `strobe_tail.pio.h`
+  and `cam_handshake.pio.h` into `build/`. `strobe.c` loads all three strobe programs into PIO0
+  (`strobe_tail` at `0..18`, `strobe_gate` at `19`, `strobe_burst` at `20..31` — filling `32/32`
+  slots); `camera.c` loads `cam_handshake` (`29` instructions) into PIO1.
 - **Build settings.**
-  - Flags are `-Wall -Wextra -Wno-unused-parameter`; the build produces **zero warnings**.
+  - Flags are `-Wall -Wextra -Wno-unused-parameter` (Release builds `-Os` since `1.64` with `-O3`/`-O2`
+    pinned on hot shot/ADC/strobe units for OTA headroom); the build produces **zero warnings**.
   - stdio goes to **USB CDC only**, because UART1 carries the Pi link.
   - `pico_multicore` is **not** linked; core 1 is unused.
-  - **The image version** (`PITRAC_FW_VERSION_MAJOR/MINOR`, 1.1 from 2026-10-20) goes into the
-    IMAGE_DEF through `pico_set_binary_version()`. Bump the minor for every image that leaves
-    the PC ([§6.4](#64-flash)).
+  - `PICO_STACK_SIZE=0x1000` (4,096 B Core-0 stack, verified via `tools/elf_audit.py`), and
+    `tools/check_retained.cmake` enforces exact addresses/sizes of `s_mirror` and `s_notes`.
+  - **The image version** (`PITRAC_FW_VERSION_MAJOR/MINOR`, `1.79` in the 2026-12-16 working tree)
+    goes into the IMAGE_DEF through `pico_set_binary_version()`. Bump the minor for every image that
+    leaves the PC ([§6.4](#64-flash)).
+  - **`PITRAC_XIP_QSPI_EB` (default ON, added in `1.78`)** embeds `boot2_w25q080`
+    (`PICO_EMBED_XIP_SETUP=1`) for `75.0 MHz` (`CLKDIV=2`, `RXDELAY=2`) 4-bit `0xEB` continuous-read
+    XIP on the RP2354B internal W25Q16JV flash, copying the `256 B` setup stub to `BOOTRAM_BASE`
+    for flash/ROM restore (`-DPITRAC_XIP_QSPI_EB=OFF` builds a Boot-ROM-default XIP comparison).
   - **`PITRAC_TBYB` (default ON)** flags the image try-before-you-buy ([§9.4](#94-firmware-updates-from-the-pi)).
     **`PITRAC_TEST_TRIAL_HANG` (default OFF)** builds the rollback test image, in `build_hang/`
     only (BENCH_P8 §8.7).
   - The build also writes `pitrac_pt.uf2`, the partition table, with picotool.
-- **Size.** 222,424 B text, 0 data and 421,752 B bss (the 2026-10-20 r3 image), against 2 MB
-  flash and 520 KB SRAM. 288 KiB of the RAM was the r3 update staging buffer
-  ([§9.4](#94-firmware-updates-from-the-pi)); most of the rest is the 32 KB capture buffer, the
-  32 KB ADC ring, the 30 KB live-strobe ADC0 record, and the detect pass log and waveforms.
-  About 69 KB is free.
+- **Size (`1.79`, `Dec 16 2026 09:25:22`).** **`315,508 B` `pitrac.bin`** (`+3,980 B` headroom under the
+  `319,488 B` / **`312 KiB`** `FWU_STAGE_BYTES` OTA staging cap; `288 KiB` through `1.63`, raised to
+  `312 KiB` in `1.64`), `631,296 B` `pitrac.uf2`, against 2 MB flash and 520 KB SRAM; **`13,120 B`
+  free SRAM above `.heap`** (`3,160 / 4,096 B` Core-0 stack). Most of SRAM is the `312 KiB`
+  update staging buffer ([§9.4](#94-firmware-updates-from-the-pi)), the `32 KB` capture buffer, the
+  `32 KB` ADC ring + `2 KiB` `s_idle_ring`, the `30 KB` live-strobe ADC0 record, and the `shot`
+  snapshot buffers (`s_snap_ch5`/`ch7`).
 - **Config area.** The last 8 KB of flash hold the config record, outside both A/B partitions.
   `cfg_init()` falls back to defaults if the image ever reaches them.
 
@@ -863,10 +882,16 @@ ctest --test-dir build-tests -C Release        # CMake >= 3.20; otherwise cd bui
 - **Flags.** `-Wall -Wextra -Werror` (MSVC: `/W4 /WX`). It is not linked into the firmware.
   Relations between `board.h` constants are `_Static_assert`s in the test files (MSVC rejects a
   runtime check on a constant expression, C4127).
-- **Coverage: 349 cases as of 2026-11-27 (image 1.23).** At 265 (2026-11-10, image 1.5) they
-  were: power FSM 44, strobe plan 17, strobe live 59, service 9, ADC ring 8, telemetry 16,
-  config store 12, link framing and SHA-256 13, firmware update and link requests 51, camera
-  plan 4, camera PIO 15, engine 17.
+- **Coverage (`2026-12-16`, FW `1.79`):** **`646/646` native CTest cases** (`633/633` on reviewed
+  `1.74 r2`), plus **`52/52` in `Hardware/firmware/tools/tests`** (`46` `test_scope.py` + `6`
+  `test_lut_from_controller.py`), **`153` in `pi/tests/test_pitrac_link.py`** (`147` PASS / `6`
+  POSIX skips on Windows / `0` warnings, including `42` CRC-16 golden fixtures), **`32` cases in
+  `test_shutdown_hook.sh`**, **`11/11` in `elf_audit.py --self-test`**, and **`77/77` in
+  `Software/pitrac-rpi5/Software/boardd/tests/test_pitrac_boardd.py`**. CTest adds `detect_shot_test`,
+  `shot_live_test`, `shot_supply_test`, `adc_snap_test`, `cli_optical_test`, `strobe_profile_test`,
+  `cal_math`, `cam_plan`, `cam_pio`, `engine_test`, `strobe_fsm_test`, `stop_test`, and
+  `pi_link_test` on top of the earlier suites (at `1.23` on 2026-11-27 it was 349 C + 73 Pi cases;
+  at `1.5` on 2026-11-10 it was 265 C cases).
   - **The camera PIO tests run the assembled programs** (pioasm, run by the test build) in
     `tests/pio_sim.c`, a cycle-counting model of one PIO state machine, and check every timing
     constant in `cam_plan.h` against them.
@@ -880,12 +905,14 @@ ctest --test-dir build-tests -C Release        # CMake >= 3.20; otherwise cd bui
     way, and from 1.15 both captures' print-outs and `cal.c`'s model fit: does a stop stop.
     From 1.16 it also copies `cli.c`'s USB line editor and `strobe wave`, and `cal.c`'s carrier
     scan; `stop_test console` is the board's console end to end, which `tools/tests/test_scope.py`
-    drives `scope.py`'s reader against (CTest `scope.reader`). From 1.17 its beam slices run in
-    time, and the carrier pin is traced through every change made while the beam runs.
-    `pi_link_test` (1.15) compiles the unchanged `pi_link.c` against a clock, UART and DMA-ring
-    stand-in (`tests/link_standin/`). The update tests judge what a normal boot would launch with the
-  boot ROM's own block scanner, `s_varm_crit_next_block()` from pico-bootrom-rp2350, unchanged,
-  in `tests/rom_scan.c` (BSD-3-Clause, Raspberry Pi; test code only, never in the firmware). The Pi's link tool adds 73 Python tests (70 in the rejected 1.17, 66 in the rejected 1.16, 61 in the rejected 1.15, 49 in 1.14, 33 in 1.13, 23 before it)
+    drives `scope.py`'s reader against (`46` `test_scope.py` + `6` LUT tests = `52/52` in
+    `tools/tests`). From 1.17 its beam slices run in time, and the carrier pin is traced through
+    every change made while the beam runs. `pi_link_test` (1.15) compiles the unchanged `pi_link.c`
+    against a clock, UART and DMA-ring stand-in (`tests/link_standin/`). The update tests judge
+    what a normal boot would launch with the boot ROM's own block scanner, `s_varm_crit_next_block()`
+    from pico-bootrom-rp2350, unchanged, in `tests/rom_scan.c` (BSD-3-Clause, Raspberry Pi; test
+    code only, never in the firmware). The Pi's link tool runs `153` Python tests (`147` passed /
+    `6` POSIX-only skips on Windows / `0` warnings; `73` at `1.23`, `49` at `1.14`)
   (`python -m unittest discover -s Hardware/firmware/pi/tests -p test_pitrac_link.py`). The
   breakdown below is the 2026-10-07 set, kept for its history:
   - Power FSM (21): redundant `on`/`off`; requests during startup, shutdown and fault;
@@ -1038,31 +1065,29 @@ long "why" comment that is worth reading.
 | `board.h` | — | **Every pin and hardware constant**, with the reasoning ("HARDWARE FACTS", PWM slice map, supply thresholds, carrier, clamps, Pi timings). No logic | ✅ |
 | `safe_state.[ch]` | All pins at boot | Safe levels and pulls; `safe_state_now()` (safe + drop latch); `safe_state_reclaim_pins()`; the fault latch, where the **first fault wins** (`FAULT_USB_POWER_ONLY`, `RAIL_COLLAPSE`, `SUPPLY_LOST`, `NO_PI_DETECTED`, `PI_BOOT_TIMEOUT`, `PI_SHUTDOWN_TIMEOUT`, `ADC_OVERRUN`, `BEAM_BLOCKED`, `CAM_TIMEOUT`, `STROBE_OVERCURRENT`, `STROBE_CLAMP`, `INTERNAL`), and `fault_generation()`, which counts every latch | ✅ |
 | `pio_alloc.[ch]` | PIO bases | Declares block → base → SM ownership; `_Static_assert`s that each pin is inside its block's window | ✅ |
-| `adc_engine.[ch]` | ADC, 2 DMA channels | Modes OFF/IDLE/ARMED/BURST; the continuous ring and zero-copy views; disruptive one-shot reads for the CLI; blocking block capture and **triggered capture** (ring runs, trigger decides where to stop); +5V_IN in volts with scale; `adc_ring_freeze_copy()` (stop, copy the newest ch0 samples written in this mode, leave OFF) for the live strobe readback | ✅ |
+| `adc_engine.[ch]` | ADC, 2 DMA channels | Modes OFF/IDLE/ARMED/BURST (4-ch `{1,2,5,7}` @ 125 ksps/ch in IDLE/ARMED; 1-ch `{0}` @ 500 ksps in BURST with `<= 32 ms` hardware handoff to `1,024`-sample `s_idle_ring[]`); non-blocking cursor + snapshot (`adc_armed_read_ch5_ch7_since()`, `adc_armed_snapshot()`, `adc_ring_nb_copy()`); blocking `capture` (`16,384` max) and `capture trig` (`15,360` max reserving `1,024`-slot headroom); +5V_IN in volts with scale (`1.063`) | ✅ |
+| `dma_safe.[ch]` | DMA abort barrier | RP2350-E5 safe channel stop (`CTRL.EN=0`, `CHAIN_TO=ch`, `CHAN_ABORT`, poll); `dma_stop_t.remaining` snapshots `CHx_TRANS_COUNT` after `CTRL.EN=0` + `1 µs` settle *before* `CHAN_ABORT` zeroes it (`1.79`), plus non-blocking split | ✅ |
 | `power_fsm.[ch]` | GPIO15, GPIO14, GPIO24, GPIO0, GPIO43, GPIO2; when GPIO36/37 are connected | Latch, supply guards, Pi detect/boot/shutdown handshake, button debounce (25 ms) and 5 s long press, request API. Calls `strobe_safe_off()` and `camera_safe_off()` on every route to rail-down, and releases the UART lines before the latch drops. `power_pi_maybe_present()` (image 1.10): the FSM's Pi classification OR its 3V3 sensed now, for the guards that must not act against a Pi | ✅ proven vs. a simulated Pi, plus 46 host tests |
 | `panel.[ch]` | GPIO11 (PWM 5B), GPIO12 (SIO), GPIO18/19 | Ring patterns keyed to power state (breathing, solid, double-blink fault), plus on-board D5/D6. The ready LED is SIO on/off since A7 | ✅ (A4 outstanding) |
 | `beam.[ch]` | GPIO31 (7B), GPIO39 (11B) | Carrier + phase-locked demod clock. `beam_configure()` rounds to the nearest period, engages clkdiv below ~2.3 kHz, and **enforces the effective-duty ceiling**. Chop (for calibration), ramp, and hardware readback | ✅ |
-| `detect.[ch]` + `detect.pio` | GPIO44 (10A), GPIO33, GPIO46 (PIO2 SM0) | Threshold DAC (1024 steps, 146.5 kHz, 20 ms settle); HPF TRACK/HOLD and `hpf test`; the PIO transit timer, coalescing (2 ms) and fragment counting; ADC 50 %-of-peak refinement with quality flags; a pass log of 256 entries and 4 decimated waveforms; stats; threshold sweep | ✅ written. Arm/disarm smoke-tested on board 3; **comparator edge timing not yet bench-verified** |
-| `cal.[ch]` | (uses beam, ADC) | `level` (live % FS), `cal demod` (64-point chopped-beam phase sweep, commits `demod_phase_ticks`), `cal model` (phase-vs-frequency fit over 80–200 kHz; the pure-delay verdict), `scan carrier` (verification only), `cal gain` (R98 recommendation) | ✅ |
-| `config_store.[ch]` | Last 8 KB of flash | Versioned, CRC'd, dual-slot record ([Appendix B](#appendix-b-persistent-config-record)); `cfg_apply_beam()` split out of `cfg_init()` on purpose. Reads through the untranslated flash alias (A/B partitions) | ✅ 17 host tests |
-| `telemetry.[ch]` | no-init RAM mirror | Phase 8.6 halt telemetry: counters, a two-copy RAM mirror that survives a reset, saved through the config record | 🟡 written 2026-10-19, under review; 16 host tests |
-| `link_frame.[ch]` | none (pure) | The serial link's framing: `0xA5 len type seq payload crc16`, the byte decoder, and the RX ring's settle rule | 🟡 written 2026-10-20; 13 host tests (with SHA-256) |
-| `link_proto.[ch]` | none | The Pi's fixed requests and their answers, and protocol 4's message codes ([§9.3](#93-the-uart-protocol)) | 🟡 written 2026-10-20; host-tested |
-| `link_cli.[ch]` | none | The pure part of the Pi's CLI over the link (protocol 4, images 1.16–1.21; protocol 3 in 1.14 and 1.15): line checks, the ticket book (at most once, cancel, the record), the Pi-only power rule with the board's state, output chunks with offsets and a CRC, the abort scan and look-ahead; from 1.16 every answer names the session | 🟡 written 2026-11-24 (1.13's failed its review; rewritten for 1.14, which failed too); 1.15 failed confirm review on 2026-11-26 (V115-F1–F7), and 1.16 (V116-F1–F4), 1.17 (V117-F1–F3), 1.18 (V118-F1, F2), 1.19 (V119-F1–F3) and 1.20 (V120-F1–F4); 1.21 failed confirm review (V121-F1-F4); 1.22 NOT PASSED (V122-F1); 1.23 passed independent software review; hardware acceptance pending |
-| `pi_link.[ch]` | UART1, 1 DMA channel | 921600 8N1; RX into a 2 KB DMA ring, TX polled from the superloop; one request at a time. From 1.14 it runs the Pi's CLI requests under their tickets at the top of the superloop, streaming their output through a stdio driver enabled only then. From 1.15 a request's own cancel is looked for in everything already received, settled (V114-F2) | ✅ fixed requests on board 1 (§8.8–8.10); 🟡 the CLI: 1.13 failed independent review 2026-11-24; 1.14 failed independent review 2026-11-25; 1.15 to 1.18 failed confirm review 2026-11-26, 1.19 and 1.20 on 2026-11-27; 1.21 NOT PASSED; 1.22 NOT PASSED (V122-F1); 1.23 passed independent software review; hardware acceptance pending |
-| `fw_update.[ch]` | RAM staging buffer (288 KiB through 1.63; 312 KiB in 1.64), a no-init note | Updates from the Pi: staging and SHA-256 check, install into the other A/B partition, the trial and buy at boot, rollback reporting, the Pi's power after an update ([§9.4](#94-firmware-updates-from-the-pi)) | 🟡 written 2026-10-20; 27 host tests |
-| `fw_layout.[ch]` | boot ROM calls | Where this image runs (partition table, boot info), and the flash, buy and reboot calls behind `fw_update.c` | 🟡 written 2026-10-20; checked on the board by BENCH_P8 §8.7 |
+| `detect.[ch]` + `detect.pio` | GPIO44 (10A), GPIO33, GPIO46 (PIO2 SM0) | Threshold DAC (1024 steps, 146.5 kHz, 20 ms settle); HPF TRACK/HOLD and `hpf test`; the bench PIO transit timer, coalescing (2 ms) and fragment counting; stats (`detect log/stats/cond`). Note: `shot arm` / `shot arm live` retire `U15`/`PIO2 SM0` via Option B `detect_shot.[ch]` (`1.67`+) | ✅ |
+| `detect_shot.[ch]` | none (pure + ch5/ch7 cursor) | Option B ADC-only software Schmitt trigger on `ch5` (`1.67`+), `HPF_TRACK` support (`1.68`+), VFP `float` 50%-of-peak & 4:1 clipped-flank refinement (`1.78`), event-bound saturation history (`1.74`), `ch7` `mic_backup` / `SHOT_MIC_ONLY` streaming onset tracker + `max_dev` (`1.72`–`1.77`) | ✅ |
+| `cal.[ch]` + `cal_math.c` | (uses beam, ADC) | `level` (live % FS), `cal demod` (64-point chopped-beam phase sweep, commits `demod_phase_ticks`), `cal model` (phase-vs-frequency fit over 80–200 kHz; the pure-delay verdict), `scan carrier` (verification only), `cal gain` (R98 recommendation); pure maths host-tested in `cal_math.c` | ✅ |
+| `config_store.[ch]` | Last 8 KB of flash | Versioned, CRC'd, dual-slot record ([Appendix B](#appendix-b-persistent-config-record)); `cfg_apply_beam()` and `cfg_apply_shot()` split cleanly from `cfg_init()`. Reads through the untranslated flash alias | ✅ |
+| `telemetry.[ch]` | no-init RAM mirror (`s_mirror`) | Phase 8.6 halt telemetry: counters, two-copy retained RAM mirror surviving resets, persisted through the config record | ✅ |
+| `link_frame.[ch]` | none (pure) | Serial link framing (`0xA5 len type seq payload crc16`), byte decoder, and RX ring settle rule | ✅ |
+| `link_proto.[ch]` + `link_cli.[ch]` | none (pure) | Protocol 5 fixed requests (`0x01–0x06`), `1.74+` supervised opcodes (`LINK_CAPS 0x07`, `LINK_SUP_STATUS 0x08`, `LINK_SUP_CTL 0x09`, `LINK_SHOT_EXT 0x0A`), A/B OTA (`0x10–0x15`), and ticketed CLI (`0x20–0x23`) with session IDs and Pi power-cut `confirm` rules ([§9.3](#93-the-uart-protocol)) | ✅ |
+| `pi_link.[ch]` | UART1, 1 DMA channel | 921600 8N1; RX into 2 KB DMA ring, TX polled from superloop; runs ticketed CLI + binary shot reports + supervised session leases | ✅ live on Boards 1 & 5 |
+| `fw_update.[ch]` | `312 KiB` RAM staging (`1.64+`), no-init `s_notes` | Pi OTA staging, SHA-256 + TBYB image validation, sector-by-sector partner write, trial buy & rollback reporting ([§9.4](#94-firmware-updates-from-the-pi)) | ✅ live on Boards 1 & 5 |
+| `fw_layout.[ch]` | boot ROM + QMI/QSPI SRAM | A/B partition discovery, sector erase/program, and `explicit_buy_cb()` SRAM XIP exit/restore for `0xEB` continuous-read XIP (`1.79`) | ✅ live on Board 1 (`1.79`) |
 | `sha256.[ch]` | none (pure) | SHA-256 in software, for the staged image | ✅ FIPS 180-4 vectors |
-| `service.[ch]` | Watchdog | `pitrac_service()` (now also runs `strobe_live_service()`), `pitrac_yield_ms()`, the abort latch, fault detection by latch generation, conditional watchdog (1 s); from 1.14 a stoppable wait and the "stop taken" mark; from 1.15 a 0 ms stoppable wait still polls; from 1.16 the console's reader, with CR LF one Enter | ✅ 14 host tests |
-| `shot.[ch]` | ADC BURST transition (by contract) | Firing sequencer: IDLE → ARMED → TRIGGERED → ANALYSING → CAM_WAIT → FIRING → LOGGING, plus ABORT. Per-state deadlines (SHOT-01) | 🟡 **test shots real (2026-11-10)**: `cam shot` / `cam trig` run CAM_WAIT and FIRING (the handshake and a dry camera-gated burst). A detected pass ends `NOT_IMPLEMENTED` after ANALYSING (no ball speed; SHOT-02), and **nothing calls `shot_arm()` yet** |
-| `camera.[ch]` + `cam_handshake.pio` | GPIO10 (PIO1 SM0 during a handshake), GPIO8/9 | Phase 7 handshake engine: start (refused with the rail down, a fault, GPIO10 high or a strobe input already high), non-blocking poll, `camera_safe_off()` from every rail-down route, `camera_manual_trigger()` behind `gpio 10` (a high only with the rail up, no fault, no handshake), hardware readback for `cam` | 🟡 written 2026-11-10; image 1.5 after the review's fixes; host-tested (PIO model, engine model); on board 1 (1.11), 7a and 7b PASS 2026-11-13 |
-| `cam_plan.[ch]` | none (pure) | The handshake's arithmetic: µs → 5-cycle loop counts, the result words → t_cam and the FIRE time | 🟡 4 + 15 host tests |
-| `cli.[ch]` | USB CDC | 32 table-driven commands ([Appendix A](#appendix-a-cli-command-reference)), guarded `reset`/`bootsel`, and an allowlist while live strobe mode is armed. It was a 1,064-line if/else chain until 2026-08-28. Holds the image's one build stamp (`cli_build_stamp()`) | ✅ |
-| `strobe.[ch]` | GPIO25 (PIO0 SM0, DMA), GPIO28 (PWM 6A), ADC0 (live readback) | Dry (6a/6b): single pulses, uniform bursts, the U5 clamp test, the gate DAC, `strobe_safe_off()`, status with hardware readback. **Live (6c/6d)**: arm/disarm with watchdog ownership, ADC0 BURST readback around every firing, verdicts that latch `STROBE_OVERCURRENT` / `STROBE_CLAMP` and end live mode, hold checks and idle timeout from `pitrac_service()`, `strobe cal`. GPIO25 is SIO low except during an admitted burst | 🟡 dry: **6a/6b PASS on board 1 (2026-10-06)**; live: written 2026-10-07; 6c up to 24 % and **6d PASS** on board 1 (2026-10-15) |
-| `strobe_plan.[ch]` | none (pure) | §15 schedule, charge interlock, PIO word encoding, and both admission policies: **dry** (pulses only at gate 0 and ≥ 20 ms after it was lowered; gate raised only while no pulse can start) and **live** (arm from gate 0; staircase ≤ 31 levels above the highest measured level; 70 % ceiling; watchdog, beam, detector, ADC, interval and budget). From image 1.8 a Pi powered is not a refusal: a live session armed with a Pi runs without the watchdog, and a change of Pi state ends it. From 1.9 the Pi is observed fresh: its 3V3 sensed now and the FSM's classification, UNSETTLED when they disagree, which ends a session. Compiled into the host tests | ✅ 20 host tests, plus `strobe_fsm_test` with the real power FSM |
-| `strobe_live.[ch]` | none (pure) | 6c math: the ADC0 record of a firing (baseline, runs above a fixed ~72 mA floor, plateau / settled / held levels, a pulse-shape check, verdicts), the rolling charge budget, interval and idle timeout, the baseline/pulse split, `strobe cal` steps and interpolation | ✅ 57 host tests (2026-10-15) |
-| `strobe_gate.pio` | none (PIO0 SM0's PC) | Phase 7: one `wait 1 irq 4`, loaded just below the burst program, so a camera-gated burst starts on the handshake's FIRE. The burst program is unchanged | 🟡 written 2026-11-10; on board 1 the burst starts 4.0–4.9 µs after FIRE and stays shut on a timeout (7a and 7b, 2026-11-13) |
-| `strobe_burst.pio` | GPIO25 (PIO0 SM0) | Phase 6 burst engine. It consumes DMA-fed `width, gap, …, 0` words (µs at 1 MHz), raises IRQ0 at the end, and deliberately does **not** enforce a width limit, because U5 does that in hardware | ✅ loaded by `strobe.c` since 2026-10-02; overhead constants confirmed on the LA in 6a.2 (board 1, 2026-10-06) |
+| `service.[ch]` | Watchdog | `pitrac_service()` (incl. `strobe_live_service()`), `pitrac_yield_ms()`, abort latch, fault generation counter, conditional watchdog (1 s), stoppable waits & USB line editor | ✅ |
+| `shot.[ch]` | ADC `ARMED -> BURST`, `SYSTEM_READY`, `IRQ_OUT` | Complete `WP0–WP6` detected-shot & test-shot sequencer (`SHOT_SETTLING -> SHOT_ARMED -> ANALYSING -> CAM_WAIT -> FIRING -> LOGGING`): Option B `ch5`, `mic_backup`/`SHOT_MIC_ONLY` `ch7`, two-phase `28 ms` BURST + `150 ms` `strobe_tail.pio`, `shot_stage_timing_t` (`1.78`), supervised `0x07–0x0A` (`1.74+`), 36 runtime `shot param` knobs (`1.73`) | ✅ live on Board 5 (`1.63`–`1.77`) |
+| `camera.[ch]` + `cam_handshake.pio` | GPIO10 (PIO1 SM0), GPIO8/9 | Phase 7 handshake engine: trigger, coherent strobe-monitor wait, `t_cam` (~0.2 µs), `FIRE` at `max(first_delay, t_cam)`, `CAM_TIMEOUT`, `camera_safe_off()` | ✅ `7a/7b/7c.0/7c.1` PASS Board 1; **`7c.2` PASS Board 5** |
+| `cam_plan.[ch]` | none (pure) | Handshake loop arithmetic: µs → 5-cycle counts, result words → `t_cam` and `FIRE` | ✅ host + PIO-sim tested |
+| `cli.[ch]` | USB CDC | **34** table-driven commands ([Appendix A](#appendix-a-cli-command-reference)), guarded `reset`/`bootsel`, live-mode/acquiring allowlists, `xip qmi` readout (`1.78`), shared with Pi `CLI` tickets | ✅ |
+| `strobe.[ch]`, `strobe_plan.[ch]`, `strobe_live.[ch]`, `strobe_lut.[ch]`, `strobe_profile.[ch]` | GPIO25 (PIO0 SM0, DMA), GPIO28 (PWM 6A), ADC0 | Dry (`6a/6b`) + live (`6c/6d`) engine, `strobe cal 9`, `30%` open-load guard, aperiodic non-overlapping `12°` LUT (`strobe_lut`), 5 pattern modes (`lut`/`short`/`mixed`/`upstream`/`custom`), and two-phase `28 ms` watched + `150 ms` Phase B tail (`6 ms` slack) | ✅ Board 1 (`6a–6d`) + live shots on Board 5 |
+| `strobe_tail.pio`, `strobe_gate.pio`, `strobe_burst.pio` | GPIO25 (PIO0 SM0, `32/32` slots) | `strobe_tail.pio` (`0..18`, `pre_wait:` + single-cycle `mov pins, pins` exposure veto against `GPIO10`, `1.76`), `strobe_gate.pio` (`19`, `wait 1 irq 4`), and `strobe_burst.pio` (`20..31`, 1 µs µs-word burst) | ✅ Board 1 + Board 5 |
 
 ### 7.5 State machines
 
@@ -1099,16 +1124,16 @@ Rules that apply across states and are left out of the diagram:
 - **A Pi halting by itself** in RUNNING is counted and announced (halt telemetry, 2026-10-19), and
   the rail stays up ([§9.2](#92-the-power-contract-from-the-pis-point-of-view) item 4).
 
-**Shot sequencer** ([`shot.h`](Hardware/firmware/src/shot.h)). The states exist to make one
-ordering structural:
+**Shot sequencer** ([`shot.h`](Hardware/firmware/src/shot.h)). The states implement `WP0–WP6` and
+enforce the A9 ordering structurally:
 
 ```
-comparator edge → ANALYSING (ch5 refinement + ch7 mic) → CAM_WAIT → FIRING (only now: ADC BURST) → LOGGING
+SHOT_SETTLING -> SHOT_ARMED (ch5 Schmitt / ch7 mic) -> ANALYSING (copy ch5/ch7 snapshot before BURST) -> CAM_WAIT -> FIRING (28 ms ADC0 BURST + <=150 ms strobe_tail) -> LOGGING
 ```
 
-Because the BURST switch sits behind ANALYSING, the ADC cannot move to BURST before the shot's
-detect and mic samples have been read (invariant 13). Today the middle states only pass through;
-Phases 5–7 fill them in.
+Because the BURST switch (and A9 `ch5`/`ch7` static-BSS snapshot copy) sits behind or before
+analysis cleanly, the ADC never enters BURST until the shot's detect/mic samples are preserved
+(invariant 13). `1.78` instruments each stage in `shot_stage_timing_t` (`shot stage` / `shot stat`).
 
 **ADC modes and the ring** ([`adc_engine.h`](Hardware/firmware/src/adc_engine.h),
 [ARCHITECTURE A1/A9](Hardware/firmware/ARCHITECTURE.md)):
@@ -1117,24 +1142,29 @@ Phases 5–7 fill them in.
 |---|---|---|---|
 | OFF | — | — | |
 | IDLE | {1, 2, 5, 7} | 125 ksps | Supply monitor, health, detect, mic |
-| ARMED | {5, 7} | 250 ksps | Detect (8× oversampled vs. the 15.4 kHz LPF), mic (10×) |
-| BURST | {0} | 500 ksps | Per-pulse strobe current (Phase 6) |
+| ARMED | {1, 2, 5, 7} | 125 ksps | Same 4-ch stride & S/H order as IDLE (`ch1` stays fresh while `SHOT_ARMED`; `ch5` detect 8× vs. 15.4 kHz LPF; `ch7` mic 5.2× vs. 24 kHz) |
+| BURST | {0} | 500 ksps | Per-pulse strobe current (28 ms watched Phase A, with `<= 32 ms` hardware handoff to `1,024`-sample `s_idle_ring[]` so `ch1` resumes while freezing `s_ring[]` for `adc_ring_nb_copy()`) |
 
-- **The ring.** Every mode free-runs into a **16,384-sample (32 KB) ring**, filled by one DMA
-  channel in RP2350 **ENDLESS** mode with hardware address wrap. That gives **32.8 ms of history
-  per channel in every mode**, and costs zero CPU.
+- **The ring.** Every mode free-runs into a **16,384-sample (32 KB) ring** (`s_ring[]`), filled by
+  one DMA channel in RP2350 **ENDLESS** mode with hardware address wrap. That gives **32.768 ms
+  of history (`4,096` groups/ch in 4-ch IDLE/ARMED; `16,384` samples in 1-ch BURST)** at zero CPU
+  cost (`1.74` `SHOT_MIC_ONLY` preserves `1,024` `ch7` groups = `8.192 ms` pre-BURST).
 - **Reading it.**
   - `adc_ring_avg()` and `adc_ring_history()` read samples already captured.
-  - `adc_ring_view()` gives zero-copy access for the firing path, with `adc_ring_view_valid()` to
-    detect lapping.
-- **Channel 1 is not in the ARMED set.** While armed, the supply reading *holds* its last value,
-  and `stat` prints its age. It is re-checked automatically after every shot (ARMED → BURST →
-  IDLE).
+  - `adc_armed_read_ch5_ch7_since()` provides incremental non-blocking `ch5`/`ch7` cursor reads
+    while armed; `adc_armed_snapshot()` / `adc_ring_nb_copy()` preserve pre-BURST history.
+  - `adc_ring_view()` gives zero-copy access for blocking strobe verification, with
+    `adc_ring_view_valid()` to detect lapping.
+- **Supply continuity in `ARMED` & `BURST`.** Because `ARMED` keeps `{1, 2, 5, 7}`, `ch1` `+5V_IN`
+  stays `ADC_5VIN_FRESH` continuously while `SHOT_ARMED`. During `BURST` `{0}`, a pre-armed
+  hardware timer alarm freezes `s_ring[]` intact at `<= 31.5 ms` and transitions `ch1` onto
+  `2 KiB` `s_idle_ring[]` (`1,024` samples) so `+5V_IN` supervision resumes in hardware `<= 32 ms`.
 - **Changing mode restarts the ring with a new stride.** Every earlier sample becomes
   unreadable (A9).
-- **Captures bypass the ring.** `capture` uses a separate 32 KB buffer, blocks, and restores IDLE.
-  `capture trig` keeps its DMA running in a ring, so the buffer holds the pre-trigger baseline
-  and the leading edge.
+- **Captures bypass the ring.** Plain `capture` (`16,384` max samples) uses a separate `32 KB`
+  buffer, blocks, and restores IDLE. `capture trig` (`15,360` max samples reserving `1,024`-slot
+  DMA stop headroom in `1.77+`; `1.79` snapshots pre-abort `dma_stop_t.remaining`) keeps its DMA
+  running in a ring so the buffer holds the pre-trigger baseline and leading edge.
 
 ### 7.6 Hardware resource allocation
 
@@ -1142,18 +1172,18 @@ Phases 5–7 fill them in.
 |---|---|---|
 | PWM 7B / 11B | Beam carrier / demod clock, phase-locked | ✅ validated: 0.15-tick scatter across 6 reconfigurations |
 | PWM 10A | Threshold DAC | ✅ |
-| PWM 5B | Panel ring | ✅. The ready LED left PWM 6A on 2026-10-02 (A7) |
-| PWM 6A | Strobe gate DAC | 🟡 written 2026-10-02; bench check 6b |
-| PIO2 SM0 (base 16) | Comparator transit timer | ✅ |
-| PIO0 SM0 (base 0) | Strobe burst, and the camera gate in front of it | ✅ bench (6a–6d); the gate written 2026-11-10 |
-| PIO1 SM0 (base 0) | Camera handshake (A3) | 🟡 written 2026-11-10; image 1.5 passed its independent confirm review; on board 1, 7a and 7b PASS (2026-11-13) |
-| PIO0 SM1 (base 0) | I2S mic | ❌ optional |
-| DMA | 1 channel for the ADC ring, 1 for block capture, 1 for the UART RX ring | ✅. Planned: strobe schedule → PIO, burst current capture |
-| ADC | Continuous ring (see above) | ✅ |
-| Cores | Core 0: everything. Core 1: unused | Planned: core 1 takes the hot path |
-| UART1 | Pi link, 921600 8N1, framed binary ([§9.3](#93-the-uart-protocol)). RX by DMA ring; TX polled from the superloop (A5 had DMA both ways). GPIO36/37 connected only while a Pi is up | 🟡 written 2026-10-20, not yet run with a Pi |
-| SRAM | Update staging: 288 KiB through 1.63; 312 KiB in 1.64 ([§9.4](#94-firmware-updates-from-the-pi)) | 🟡 written 2026-10-20; ~69 KB left free in that build |
-| Flash | partition table, A, B, config ([§4.5](#45-clock-flash-debug)) | 🟡 the table is installed per board by BENCH_P8 §8.7 |
+| PWM 5B | Panel ring | ✅ (ready LED GPIO12 is SIO since A7) |
+| PWM 6A | Strobe gate DAC | ✅ validated (`6b`–`6d`, `strobe cal 9`, live shots) |
+| PIO2 SM0 (base 16) | Bench comparator transit timer (`detect.pio`) | ✅ (`shot arm` uses Option B software Schmitt on `ch5`) |
+| PIO0 SM0 (base 0) | `strobe_tail.pio` (`0..18`), `strobe_gate.pio` (`19`), `strobe_burst.pio` (`20..31`) | ✅ **`32/32` PIO0 slots used** (`6a–6d` + live `WP5`/`1.76` Phase B tail) |
+| PIO1 SM0 (base 0) | Camera handshake (`cam_handshake.pio`, `29` instructions, A3) | ✅ Board 1 (`7a/7b/7c.0/7c.1`) + **Board 5 `7c.2` formal LA PASS (`4–16 ns` skew)** |
+| PIO0 SM1 (base 0) | I2S mic (`J5`) | ❌ optional / deferred (`PIO0` currently full `32/32`) |
+| DMA | Continuous ADC ring, block/triggered `capture`, UART RX ring, PIO0 strobe feed | ✅ (`dma_safe.[ch]` pre-abort `remaining` fix in `1.79`) |
+| ADC | Continuous 4-ch `{1,2,5,7}` @ 125 ksps/ch (IDLE/ARMED); 1-ch `{0}` @ 500 ksps (BURST) | ✅ + `1,024`-sample `s_idle_ring[]` hardware handoff |
+| Cores | Core 0: everything (`150 MHz`). Core 1: unused | ✅ (`-Os` + `-O3`/`-O2` hot TUs + VFP `float` `1.78`) |
+| UART1 | Pi link, 921600 8N1, framed binary ([§9.3](#93-the-uart-protocol)). RX by 2 KB DMA ring; TX polled from superloop. GPIO36/37 connected only while Pi is up | ✅ live on Boards 1 & 5 (Protocol 5 + `1.74+` `0x07–0x0A`) |
+| SRAM | Update staging: **`312 KiB`** (`319,488 B`, `1.64+`; `288 KiB` through `1.63`), **`13,120 B` (`~13.1 KB`) free above `.heap`** (`3,160 / 4,096 B` stack in `1.79`) | ✅ verified by `elf_audit.py` + `check_retained.cmake` |
+| Flash | partition table, A, B, config ([§4.5](#45-clock-flash-debug)); **`~315 KB`** image (`315,508 B` `pitrac.bin` in `1.79`, `+3,980 B` OTA headroom); `75.0 MHz` 4-bit `0xEB` XIP (`1.78+`) | ✅ live A/B TBYB OTA on Boards 1 & 5 |
 
 ### 7.7 Persistent configuration
 
@@ -1410,27 +1440,35 @@ the shot messages would let one Pi-side driver serve both designs.
 
 ### 9.4 Firmware updates from the Pi
 
-**Written 2026-10-20 (r4, after two review rounds), under review, not yet run on a board**
-([`fw_update.h`](Hardware/firmware/src/fw_update.h), [`pi/README.md`](Hardware/firmware/pi/README.md)).
+**Live-proven on Board 1 (starting in `1.2` / `8.9`, and `1.79` TBYB on `2026-12-16`) and Board 5
+(`1.12 → 1.77` zero-unplug Pi OTAs)**
+([`fw_update.h`](Hardware/firmware/src/fw_update.h), [`fw_layout.c`](Hardware/firmware/src/fw_layout.c),
+[`pi/README.md`](Hardware/firmware/pi/README.md)).
 Any RP2354 reset opens the latch, so the board-powered Pi cannot flash the RP2354 by SWD or
 BOOTSEL: both end in a reset while the Pi runs. The firmware does it instead, with its one
 reset after the Pi is off:
 
 1. **Stage.** `pitrac-link update pitrac.bin` sends the image in 240-byte chunks into the running firmware's
-   RAM buffer (~3 s). The board checks its SHA-256 and that it is an RP2350 Arm executable
-   flagged try-before-you-buy (TBYB). No flash is written while the Pi is powered.
+   RAM buffer (`312 KiB` since `1.64`; `288 KiB` through `1.63`; ~3–4 s). The board checks its SHA-256
+   and that it is an RP2350 Arm executable flagged try-before-you-buy (TBYB). No flash is written
+   while the Pi is powered.
 2. **Shut down.** `UPD_APPLY` first records, in a note in no-init RAM, that the board owes the
    Pi its power back. Then it starts the board's normal orderly shutdown (J8.37, then wait for
    the Pi to read down; [§9.2](#92-the-power-contract-from-the-pis-point-of-view) item 3).
 3. **Install.** In STANDBY, with the latch read back open and `cfg save`'s guard clear, the
    board writes the other partition a sector per superloop pass, reading each back. Sector 0,
    which holds the IMAGE_DEF, is erased first and written last. Until the last step the
-   partition holds nothing bootable. ~3 s for 220 KB.
+   partition holds nothing bootable.
 4. **Reboot on trial.** A `FLASH_UPDATE` reboot into that partition. The boot ROM runs it once,
    under a 16.7 s watchdog.
 5. **Buy.** At the end of its init, if its config sectors are clear of it and the ADC ring
-   delivers fresh +5V_IN, the image calls `rom_explicit_buy()`. Then `main()` disarms the
-   watchdog, and ~1 s into STANDBY the board powers the Pi on.
+   delivers fresh +5V_IN, `fwu_port_buy()` (`fw_layout.c`) runs `explicit_buy_cb()` strictly from
+   SRAM via `flash_safe_execute()` — cleaning XIP cache, saving QSPI pads and `QMI M1`, copying the
+   `BOOTRAM_BASE` (`256 B`) setup stub to stack, exiting XIP (`connect_internal_flash()` +
+   `flash_exit_xip()`) before Boot ROM `'E','B'` (`rom_explicit_buy()`), flushing cache,
+   re-entering XIP via the `boot2` copyout, and restoring pads/`QMI M1` (**fixing the TBYB hang under
+   `PITRAC_XIP_QSPI_EB` `0xEB` continuous-read XIP in `1.79`**). Then `main()` disarms the watchdog,
+   and ~1 s into STANDBY the board powers the Pi on.
 6. **Or roll back.** An image that crashes, hangs or fails its check never buys itself, and the
    boot ROM will not launch an unbought image on a normal boot. The previous image runs again,
    reads the note and powers the Pi on. `pitrac-link upd-status` and `upd` at the CLI report
@@ -1613,12 +1651,14 @@ dual Mira220) end to end under `HARDWARE_PROFILE=board_v4` while preserving back
 compatibility with legacy V1–V3 / Pico installations.
 
 - **Three-user least-privilege architecture:**
-  - **`pitrac-boardd.service`** (`pitrac-board`, `dialout,gpio,pitrac-board-ipc`) — sole
-    serialized owner of `/dev/ttyAMA0` via the Option A dual-licensed copy of
+  - **`pitrac-boardd.service`** (`pitrac-board`, `dialout,gpio,pitrac-board-ipc`, `77/77` unit
+    tests) — sole serialized owner of `/dev/ttyAMA0` via the Option A dual-licensed copy of
     `pitrac_link.py`; serves `/run/pitrac-boardd/board.sock` (`0660`) with kernel
     `SO_PEERCRED` role leases (`SHOT_SESSION`, `MONITOR`, `SUPERVISED_CAL`, `OTA_UPDATE`),
-    pre-write `fsync` ticket journal, four-gate operational safety, and A/B TBYB OTA
-    ([`Software/boardd/README.md`](Software/pitrac-rpi5/Software/boardd/README.md)).
+    pre-write `fsync` ticket journal, `1.74+` supervised opcodes (`0x07–0x0A`),
+    `configure_optical_pilot` (`38.00 mm`, `SHORT 5×20 µs`, `alt_56`), `configure_mic_only`
+    (`t1_a_20us` / `t1_a`), Phase B `5%` standby wake + `1-hr` idle shutoff policy, and A/B
+    TBYB OTA ([`Software/boardd/README.md`](Software/pitrac-rpi5/Software/boardd/README.md)).
   - **`pitrac-camd.service`** (`pitrac-cam`, `video,i2c,pitrac-board-ipc,pitrac-web`) —
     on-demand native V4L2/RP1-CFE dual-Mira220 daemon (`GREY` + `Y12P` RAW12) with warm
     NCNN `yolo26-ball-detector` (`736×544`) and `/run/pitrac-camera/camera.lock` mutual
@@ -1626,23 +1666,25 @@ compatibility with legacy V1–V3 / Pico installations.
   - **`pitrac-web.service`** (`pitrac-web`, `pitrac-board-ipc` only — zero `video`, `i2c`,
     `dialout`, `gpio`, or `sudo`) — FastAPI dashboard, dedicated `/board-v4` Cockpit UI,
     narrow polkit control (`50-pitrac-web.rules`) for `pitrac-lm.service`, interactive M5a
-    RAW12 ChArUco capture/solve/import, and persist-first SQLite hit & per-connector
-    simulator deduplication (`005_board_v4_event_ledger.sql`).
+    RAW12 ChArUco capture/solve/import, Step 2a/2b trigger presets & `ready_gate` controls, and
+    persist-first SQLite hit & per-connector simulator deduplication (`005_board_v4_event_ledger.sql`).
   - **`pitrac-lm.service`** (`pitrac-cam`) — fail-closed `board_v4` startup (never claims
     legacy `BCM24/25` or SPI1), native dual-Mira220 I²C slave trigger (`0x1003`/`0x10F0`/
-    `0x1001`), and `V2ShotPipeline` (`ShotJoiner`, `V2PulseMatcher`, `StereoReconstructor`,
-    same-camera continuous Rodrigues `V2SpinEstimator`).
-- **Live Board 5 (`1.23`) verification (2026-11-29):** Deployed on `pitrac2` (Debian 13
-  Trixie ARM64, kernel `6.18.50+rpt-rpi-2712`, `libcamera 0.8.0`): verified A/B TBYB OTA
-  `1.12 → 1.23`, dry ADC0 pre-flight, 20/20 Board 5 `cam trig` dual-Mira220 hardware-triggered
-  pairing (`mean |dt| = 8.4 µs`, `0` drops), guarded live 850 nm flash (`33%`, `50 µs`,
-  `4.293–4.322 A` plateau, auto-disarmed to `DRY`) + real `YOLO26` (`96%`/`97%` conf) +
-  `SpinPredictor` (`0.17°` error on `+20°` rotation), and persist-first hit deduplication.
+    `0x1001`), synchronized **`ready_gate`** (`p6_required` vs. `mat_mark_bypass`), linear
+    **`RAW12` ball refiner/crops (`6307b22`)**, and `V2ShotPipeline` (`ShotJoiner`,
+    `V2PulseMatcher`, `StereoReconstructor`, 3-tier `V2SpinEstimator`, `max_blur_px = 10.0`,
+    2-ball stereo angles-only recovery, `C4` Pass-2 stereo-corroborated fallback).
+- **Live Board 5 + `pitrac2` state (`2026-12-16`):** Deployed on `pitrac2` (`HEAD = 6307b22`,
+  Debian 13 Trixie ARM64, kernel `6.18.50+rpt-rpi-2712`, `libcamera 0.8.0`): formal **7c.2**
+  dual-Mira220 LA skew PASS (`4–16 ns`, `12/12` pairs), strobe-lit RAW12 ChArUco P3/P4
+  validation (`0.120 px` stereo holdout / `0.108 mm` world 3D RMS), live P6 3D ready zone +
+  J7 LED, live stereo/spin (`173 ms` 3D spin) & optical-pilot shots through FW `1.74 r2`–`1.77`,
+  and `42+` lossless `.raw12` replay bundles (`dataset_yaw12_v1`/`v2`). Board 5's `1.78` OTA awaits
+  a plain PSU power-cycle before OTA to Board 1-verified `1.79` (`analysis_us`).
 - **Frozen firmware gate ([`CAPABILITY_MATRIX.md`](Software/pitrac-rpi5/CAPABILITY_MATRIX.md)):**
-  Protocol 4 (`1.23`) does not yet implement WP0–WP6 detected-pass arming or binary shot
-  reports; `pitrac-boardd` fails closed (`CAPABILITY_UNAVAILABLE`, `can_arm_live=false`) and
-  M4–M7 hardware detected shots remain honestly `BLOCKED` until reviewed WP0–WP6 firmware and
-  formal 7c.2 logic-analyzer skew verification pass.
+  `1.74 r2` (`PASS`) and `Stage 1 LIVE-once R4` / `Phase 2 r3` (`GO — Supervised Prototype Data
+  Collection`) govern active prototype captures (`P10` live simulator dispatch and `P11`
+  commercial accuracy certification remain `ON HOLD` until 50-shot reference validation).
 - **Licence:** `GPL-2.0-only` (Option A `GPL-2.0-only OR GPL-3.0-or-later` on
   `pitrac_link.py` copy only; zero ML weights or closed `.o` blobs committed — see
   [`LICENSING.md`](LICENSING.md) and [`UPSTREAM_SYNC.md`](Software/pitrac-rpi5/UPSTREAM_SYNC.md)).
@@ -1651,38 +1693,25 @@ compatibility with legacy V1–V3 / Pico installations.
 
 ## 12. TODO: what is not implemented or not done
 
-Most items name the document that already specifies them. "Depends on" gives the blocker, where
-there is one.
+**The live authoritative status and remaining bench/feature queues live in
+[`Hardware/firmware/PROGRESS.md`](Hardware/firmware/PROGRESS.md) (§0, §9, §10),
+[`BURNDOWN.md`](BURNDOWN.md), [`Software/pitrac-rpi5/CAPABILITY_MATRIX.md`](Software/pitrac-rpi5/CAPABILITY_MATRIX.md),
+and [`.github/prototype/DEFERRED.md`](.github/prototype/DEFERRED.md).** Items below track the
+architectural backlog remaining as of `2026-12-16`.
 
 ### 12.1 Firmware features
 
-| # | Item | Why it matters | Specified in | Depends on |
+| # | Item | Why it matters | Specified in | Status / depends on |
 |---:|---|---|---|---|
-| 1 | **Acquisition window for the ADC refinement.** The first real ball pulse was ~22.7 ms wide at half height. Refinement needs about `age + 2.5·T + 1.024 ms` ≈ **59.8 ms** of ring history, against the **32.768 ms** available, so passes flag `WINCLIP`. | It blocks the §3.7 20-pass set and Phase 4. Next optical step once the owner returns to optics (strobe 6a/6b took priority 2026-10-02) | BENCH_P3 §3.7 Step 2; PROGRESS §6 (2026-09-18) | An owner decision on the acquisition approach. Candidates include a deeper or decimated ARMED history and capture-based acquisition. RAM use is ~123 KB of 520 KB, and the ring must stay a power of two |
-| 2 | **Velocity reporting.** `detect path <mm>` stores a width, but nothing computes or reports speed; the CLI logs durations only | Speed is the product | `detect.h`; BENCH_P3 §3.7 Step 2 | A measured optical path width (§3.7). The lens-to-ball range is **not** the path width |
-| 3 | **Fill in the shot sequencer.** Nothing calls `shot_arm()` (`detect arm` starts only the PIO timer). ANALYSING, CAM_WAIT and FIRING are pass-throughs. `SYSTEM_READY` and `IRQ_OUT` are never asserted | It is where the A9 ordering is meant to live | [`shot.h`](Hardware/firmware/src/shot.h) | Items 5–7 |
-| 4 | **Phase 4 trigger-source experiment** (comparator vs. ADC-refined transit across reflectance conditions) | Quantifies the comparator's amplitude bias | BENCH_P3 Phase 4 | Firmware exists (`detect log/stats/cond`); needs item 1 |
-| 5 | **Phase 5 mic.** An onset detector on ch7 (timestamp the threshold *crossing*, not the peak), mic veto/confirmation of optical triggers, and an optional I2S PIO driver on J5 | Rejects false triggers; gives a strike timestamp | [BENCH_P5_P7 "Onset detection"](Hardware/firmware/BENCH_P5_P7_MIC_CAMERA.md) | A real ball-impact capture (CR-18) |
-| 6 | **Phase 6 strobe: dry (6a/6b) and live-current (6c/6d) bench firmware exist; the production firing path does not.** Done: PIO0 SM0 loaded with DMA and IRQ0; §15 schedule; charge interlock; gate DAC with the A7 fix; dry and live admission policies; status readback; **live mode (2026-10-07)** — pulses with a setpoint under the staircase, ceiling, pacing and charge guards, ADC0 BURST readback per firing with overcurrent/stuck-on faults, watchdog armed by the strobe, `strobe cal` (RAM LUT). Still needed: | The product's image capture | [`BENCH_P6_STROBE.md`](Hardware/firmware/BENCH_P6_STROBE.md); design doc §13.4, §13.8, §13.9 | 6c/6d done on board 1 (2026-10-15/16) |
-| | &nbsp;&nbsp;• persisting the current calibration (`cfg` has no field for it; a `CFG_VERSION` bump needs the migration path first); | | | |
-| | &nbsp;&nbsp;• per-shot trim between shots (design §13.8), from the readback; | | | |
-| | &nbsp;&nbsp;• the first-pulse delay: the handshake applies max(first delay, t_cam) since 2026-11-10, but the first delay itself (from the beam-to-FOV geometry and the ball speed) is not computed; | | | |
-| | &nbsp;&nbsp;• wire it into `SHOT_FIRING` and launch core 1, with `flash_safe_execute_core_init()`. | | | |
-| 7 | **Phase 7 cameras.** 🟡 **Written 2026-11-10. Image 1.4 failed its independent review (H7-F1/F2/F3); image 1.5 fixes all three and passed its independent confirm review. On board 1 (1.11), 7a and 7b PASS (2026-11-13); 7c allowed (owner, 2026-11-13), 7c.0 and 7c.1 PASS (2026-11-18), t_cam about 0.2 µs:** a PIO1 handshake (A3) that asserts the trigger, waits for both exposure monitors, measures `t_cam`, FIREs the strobe engine at max(first delay, t_cam) and raises `CAM_TIMEOUT` on a timeout; `cam shot` / `cam trig` test shots with a dry burst. Still needed: the shot from a detected pass, live current from the shot path, and optionally board-generated preview triggers (the strobe with a Pi present came in 1.11) | Closes the loop on trigger-to-exposure latency | BENCH_P5_P7 7a–7c; ARCHITECTURE A3 | 7a/7b: image 1.5 or later (board 1: 1.11). 7c: a TXS0108E module (**CR-09**: 1.8 V translation); from 7c.1, the Mira220 in external-trigger mode (the installed driver has none) |
-| 8 | **Phase 8 Pi integration.** Covers: | Shipping integration | [`BENCH_P8_PI.md`](Hardware/firmware/BENCH_P8_PI.md); design doc §13.7, §14 | The owner's sign-off on the framing ([§9.3](#93-the-uart-protocol)); Q4 and Q11 |
-| | &nbsp;&nbsp;• the UART protocol — 🟡 framing, status requests and firmware updates written 2026-10-20 ([§9.3](#93-the-uart-protocol), [§9.4](#94-firmware-updates-from-the-pi)); the shot messages (ARM, CONFIG, events) remain; | | | |
-| | &nbsp;&nbsp;• the Pi side: the `gpio-shutdown` overlay and a `RPI5_ON` systemd unit — ✅ written 2026-10-19 in `Hardware/firmware/pi/`, running on a seated Pi since Phase 8 (2026-11-09); | | | |
-| | &nbsp;&nbsp;• detect a Pi that halts on its own in RUNNING — 🟡 written 2026-10-19 (counted and announced, the rail stays up); | | | |
-| | &nbsp;&nbsp;• halt-telemetry counters in the config record — 🟡 written 2026-10-19 (`hist`; under review); | | | |
-| | &nbsp;&nbsp;• re-evaluate the watchdog policy next to the FSM transitions; | | | |
-| | &nbsp;&nbsp;• set `PI_DETECT_WINDOW_MS` from Q11. | | | |
-| 9 | **A4:** run `panel_update()` from a 50 Hz timer rather than the superloop | Patterns would stutter once core 0 gets busy | ARCHITECTURE A4 | — |
-| 10 | **`threshold_level` is saved by `cfg save` but never restored at boot.** The DAC starts at duty 0, so the comparator reads HIGH at rest | A saved threshold silently doesn't apply after a reset | `config_store.c` (`cfg_init()` restores the scale, coalesce and path only) | A decision: restore it, or drop the field |
-| 11 | **Small CLI inconsistencies:** | Misleading bench output. Any string change means a rebuild and reflash, so none was changed in this pass | `cli.c` | — |
-| | &nbsp;&nbsp;• `beam clamp` still prints the old 113 µs / 86 µs estimates (U9 measured 122.68 µs); | | | |
-| | &nbsp;&nbsp;• after `beam clamp` the duty stays at 50 %, so a bare `beam freq` runs at the 35 % ceiling, above the 25 % operating point; | | | |
-| | &nbsp;&nbsp;• `gpio 33 1` bypasses the rail-up check that `hpf hold` applies (about 22 µA of back-feed into an unpowered U14); | | | |
-| | &nbsp;&nbsp;• `threshold vref` works but is missing from the `help` text. | | | |
+| 1 | **Slow-pass / comparator acquisition window & Phase 4 §3.7 20-pass.** The `32.768 ms` 4-ch `ARMED` ring covers passes up to `28–32 ms` (and `1.73`+ `blocked_max_us = 80 ms` adds an unsaturated `cmp_transit_us` slow-putter fallback), while the old Board 3 pilot was `~22.7 ms` FWHM (`59.8 ms` for comparator refinement -> `WINCLIP`). | Comparator-vs-ADC experiment (`detect log/stats/cond`) | BENCH_P3 §3.7 Step 2 & Phase 4; PROGRESS §6 | Superseded on the live shot path by Option B `detect_shot.[ch]` (`1.67`+); bench-only if comparator timing is revisited |
+| 2 | **Velocity reporting & shot sequencer (`WP0–WP6`).** | Speed & live firing | [`shot.h`](Hardware/firmware/src/shot.h); [`SHOT_PATH_PLAN.md`](Hardware/firmware/SHOT_PATH_PLAN.md) | ✅ **Implemented & live-proven on Board 5 (`1.63`–`1.77`)**: `detect path <mm>` + `detect_shot_refine()` compute speed, `shot_arm()`/`shot_arm_live()` run the two-phase `28 ms` BURST + `150 ms` `strobe_tail.pio` sequencer, `SYSTEM_READY`/`IRQ_OUT` assert for live Pi, and `1.78` adds `shot_stage_timing_t` (`shot stage`) |
+| 3 | **Phase 5 mic (`U16`/`ch7` + `J5` I²S).** Onboard `ch7` onset scoring (`1.68`), `mic_backup` (`1.72`), genuine beam-off `SHOT_MIC_ONLY` + `T1-A` (`1.74 r2` `PASS`), and `max_dev` (`1.77`) are implemented. | Acoustic trigger vs. optical A/B (`CR-18`) | [BENCH_P5_P7 "Onset detection"](Hardware/firmware/BENCH_P5_P7_MIC_CAMERA.md); [`BURNDOWN.md`](BURNDOWN.md) Step 2b | Live `T1-A` (`t1_a_20us`) bench shots on `1.79` + `6307b22` (`Step 2b`). Optional `J5` I²S driver remains unimplemented (`PIO0` is `32/32` full) |
+| 4 | **Phase 6 strobe & per-shot persistence.** Two-phase live `WP5` bursts (`1.63`–`1.79`), `strobe cal 9`, session cap, and `30%` open-load guard are complete. Still open: persisting `strobe cal` across resets (`CFG_VERSION` migration path), optional inter-shot trim (design §13.8), and dual-core split (Core 1 unused; `-Os`/`-O3` + VFP `float` in `1.78` meet timing on Core 0). | Boot persistence & future headroom | [`BENCH_P6_STROBE.md`](Hardware/firmware/BENCH_P6_STROBE.md); [`BURNDOWN.md`](BURNDOWN.md) P5 | Safe session-start fast re-solve / flash migration design |
+| 5 | **Phase 7 cameras.** `cam` PIO1 handshake (`7a/7b/7c.0/7c.1` Board 1; **`7c.2` formal LA PASS Board 5**, `4–16 ns` skew) and live shot triggering are complete. | Stereo image sync | BENCH_P5_P7 7a–7c; ARCHITECTURE A3 | Complete on `TXS0108E` (`CR-09`); next PCB folds level translation onto `J4` |
+| 6 | **Phase 8 Pi integration.** Protocol 5 (`0x01–0x06`, `0x10–0x15`, `0x20–0x23`), `1.74+` supervised opcodes (`LINK_CAPS 0x07..LINK_SHOT_EXT 0x0A`), halt telemetry (`hist`), A/B TBYB OTA (`1.79` SRAM `explicit_buy_cb()`), and Pi units (`pitrac-boardd`) are complete. | Shipping Pi-to-board contract | [`BENCH_P8_PI.md`](Hardware/firmware/BENCH_P8_PI.md); [`CAPABILITY_MATRIX.md`](Software/pitrac-rpi5/CAPABILITY_MATRIX.md) | Formal owner §8.11 sign-off entry in `PROGRESS.md`; Board 5 PSU cycle (`1.78`) → OTA to `1.79` |
+| 7 | **A4:** run `panel_update()` from a 50 Hz timer rather than the superloop | Smooth LED patterns under busy load | ARCHITECTURE A4 | Low priority |
+| 8 | **`threshold_level` is saved by `cfg save` but never restored at boot.** | Comparator bench mode (`detect arm`) starts at DAC duty 0 | `config_store.c` (`cfg_init()`) | `shot arm` uses Option B ADC Schmitt (`thr_high`/`thr_low`) instead of U15; decision: restore or drop field |
+| 9 | **Small CLI / `xip qmi` notes:** `gpio 33 1` bypasses `hpf hold` rail check; `xip qmi` readout (`1.78`) assumes SDR `DTR=0` (`.github/prototype/DEFERRED.md` `D004`). | Bench safety / future DTR XIP | `cli.c`, `DEFERRED.md` `D004` | Revisit `D004` if DTR QMI XIP is ever enabled |
 
 ### 12.2 Open design questions
 
@@ -1709,25 +1738,22 @@ there is one.
 
 ### 12.3 Bench validation pending
 
-- **§3.7 in full:** the first PIO-timed comparator transit, chatter and fragment counts, 20-pass
-  repeatability, the comparator vs. ADC comparison, and the R98 decision.
-- **The mic:** a real ball impact (CR-18).
-- **With a Pi 5:**
-  - Q4 (does the header 3V3 drop at halt?);
-  - Q11 (+5 V to header-3V3 latency, which sets `PI_DETECT_WINDOW_MS`);
-  - the 20-cycle clean-shutdown acceptance;
-  - optionally the Q10 pull-up ([BENCH_P8](Hardware/firmware/BENCH_P8_PI.md)).
-- **Phase 6 (strobe):**
-  - 6a: the U5 clamp, PIO overhead and schedule math, all dry — ✅ board 1;
-  - 6b: the gate DAC — ✅ board 1 (TP3 loop stability ✅ 2026-10-08);
-  - 6c: the LED bank ramp — in progress on board 1 (up to 24 %);
-  - 6d: the clamp with current — ✅ board 1, 2026-10-15 (0.70 A).
-- **Phase 7 (cameras):** 7a loopback, 7b delayed simulation, 7c real cameras.
-- **Housekeeping:**
-  - Fix the scope ground: the §3.6b captures show a shared-ground artifact.
-  - §3.6 Check 1: find out whether the 801 kHz tone comes from L1 or L2.
-  - SWD from a Pi 5 (optional).
-  - **Log the Test 6 readings**; the pass was owner-reported without a log.
+Live status lives in [`Hardware/firmware/PROGRESS.md`](Hardware/firmware/PROGRESS.md) §0/§10,
+[`BURNDOWN.md`](BURNDOWN.md), and
+[`Software/pitrac-rpi5/CAPABILITY_MATRIX.md`](Software/pitrac-rpi5/CAPABILITY_MATRIX.md):
+
+- **Board 5 OTA & live `1.79` + `6307b22` collection:** PSU power-cycle Board 5 (`1.78` in A /
+  `1.77` in B) → OTA to Board 1-verified `1.79` → collect live paired Step 2a (`38.00 mm` `SHORT
+  5×20 µs` `alt_56`) vs. Step 2b (`MIC_ONLY` `t1_a_20us`) shots and measure `analysis_us`.
+- **Phase B & parity gates (`BURNDOWN.md` Steps 3–5, `P9`–`P11`):** `5%` optical standby wake +
+  `1-hr` shutoff bench test (`Step 3`), physical LH & slow putter (`1.0–6 m/s`) validation (`P9`),
+  50-shot auto-rearm soak + live simulator dispatch (`P10`), 50-shot commercial reference LM
+  accuracy benchmark (`P11`), 30-min closed-enclosure thermal soak + formal §8.11 / Step 6.3b logs
+  (`P2`), and Rev 2 architecture decision (`Optical-Only CR-34/35` vs. `Audio-Only`, `Step 5`).
+- **Completed prior milestones (closed):** Board 1 Phase 6 (`6a–6d` @ 9 A), `8.0b–8.10`, `7a/7b`,
+  `7c.0/7c.1`, and `1.79` TBYB + `capture trig` silicon checks (`2026-12-16`); Board 5 `7c.2` formal
+  LA (`4–16 ns` skew), `P3`/`P4` RAW12 ChArUco validation, and live `1.69–1.77` stereo/spin &
+  optical-pilot shots.
 
 ### 12.4 Next board revision (hardware change requests)
 
@@ -1773,16 +1799,14 @@ The full reasoning, options and verification steps are in
   - run `python Hardware/firmware/tools/netlist_report.py --check` (now deterministic,
     [Appendix D](#appendix-d-changes-made-alongside-this-guide));
   - run the camera-comparison bash, Python and node tests.
-- **Host tests: 228 as of 2026-10-20 (r5)** ([§6.6](#66-host-tests)), plus the Pi tools' own suites
-  (33 Python tests for `pitrac-link`, 21 shell cases for the shutdown hook). Pure logic that is
-  cheap to cover the same way, ranked in the code-audit backlog (PROGRESS §9):
+- **Host tests (`2026-12-16`, FW `1.79`):** **`646/646` CTest cases** ([§6.6](#66-host-tests)), plus
+  **`153` Python tests for `pitrac-link`** (`147` passed / `6` POSIX skips on Windows / `0` warnings),
+  **`32` cases for `test_shutdown_hook.sh`**, **`52/52` in `Hardware/firmware/tools/tests`** (`46`
+  `test_scope.py` + `6` LUT), **`11/11` `elf_audit.py` self-test**, and **`77/77` in
+  `test_pitrac_boardd.py`**. Open coverage/backlog items (PROGRESS §9):
   - a migration path before the first `CFG_VERSION` bump, since the loader rejects other
-    versions (record validation and slot selection are covered since 2026-10-19);
-  - the beam period/clkdiv plan and effective-duty math;
-  - detect coalescing and the refinement-window arithmetic (the `WINCLIP` condition);
-  - the phase-model fit.
-  Before `strobe.c`, `safe_state.c` or `panel.c` are host-tested, the mocks need to become a
-  small HAL state model (pin function/direction/level, PWM compare, µs clock).
+    versions;
+  - HAL state-model coverage for `safe_state.c` and `panel.c`.
 - **`CMakeLists.txt` duplicates a cache entry on every reconfigure.** `list(APPEND
   PICO_BOARD_HEADER_DIRS …)` adds one copy each time (20 were seen). It is harmless; guard it
   with `IN_LIST`.
@@ -1804,19 +1828,20 @@ The full reasoning, options and verification steps are in
 
 ## Appendix A: CLI command reference
 
-These are the 32 top-level commands in `k_cmds[]` ([`cli.c`](Hardware/firmware/src/cli.c)).
+These are the **34** top-level commands in `k_cmds[]` ([`cli.c`](Hardware/firmware/src/cli.c)).
 Type `help` on the board for the authoritative text.
 
 **Arguments are parsed strictly** (since 2026-10-05): every number must be a whole number
 (decimal, or hex with `0x`) or a finite decimal, inside the command's range. Anything else
 prints `ERR: <what> '<arg>' -- want <range>. Nothing was changed.` and does nothing. A line over
-95 characters or with more than 8 words is refused before anything runs.
+95 characters or (except `shot pat custom ...`) more than 8 words is refused before anything runs.
 
 **Blocking commands** are bench tools. They yield to the service loop while they run (checked
 2026-10-06: the longest unserviced stretch is `cal`'s 10 ms chopped-average window), and a
 keypress aborts the ones that poll for it. **One exception:** a block `capture` waits on its DMA
 for n / rate seconds without servicing, so with `wdog on` a capture slower than ~1 s resets the
-board. Live strobe mode refuses `capture` (and everything else below except `strobe cal`):
+board. Live strobe mode refuses `capture` (and everything else below except `strobe`, `shot`
+live/config/probe/status commands, and general status/power commands):
 
 | Command | Typical duration |
 |---|---|
@@ -1834,54 +1859,53 @@ board. Live strobe mode refuses `capture` (and everything else below except `str
 | Group | Command | What it does |
 |---|---|---|
 | General | `help` | Command list. Also flags dispatch-table entries the help text fails to document |
-| | `id` | Build stamp, image version and partition, board, chip UID, sysclk |
+| | `id` | Build stamp, image version and partition, board, chip UID, sysclk, and live **`xip qmi`** readout (`timing`, `rfmt`, `rcmd`, `clkdiv`, SCK MHz, `[cont-read]`, `1.78`) |
 | | `hist [clear confirm]` | Phase 8.6 halt telemetry: boots, Pi shutdowns, Pi down unrequested, power cuts to a Pi, faults |
-| | `link` | The Pi serial link: whether GPIO36/37 are connected, baud, frames, CRC errors, requests |
-| | `upd [abort]` | Image version, boot type and trial, the A/B layout and the partner image, a staged update from the Pi, the last update's result. `abort` drops a staged update |
-| | `stat` | Power state and time in state, fault, +5V_IN (with age when held), latch, rails-ready, Pi signals, button, ADC mode, watchdog |
+| | `link` | The Pi serial link: lines, baud, frames, CRC errors, requests, Pi CLI tickets |
+| | `upd [abort]` | Image version, boot type and trial, A/B layout and partner image, staged update, last update's result. `abort` drops a staged update |
+| | `stat [reset]` | Power state, time in state, superloop latency (`reset` clears), fault, +5V_IN, latch, rails-ready, Pi signals, button, ADC mode, watchdog |
 | | `pins` | Read every signal pin (the E9 check) |
-| | `gpio <n> [0\|1]` | Read a pin, or drive one from an allow-list. **GPIO15 and GPIO27 are refused by design**. GPIO10 (the camera trigger) goes through the camera's rules: a high only with the rail up, no fault and no handshake running (image 1.5) |
+| | `gpio <n> [0\|1]` | Read a pin, or drive one from an allow-list. **GPIO15 and GPIO27 are refused by design**. GPIO10 follows camera handshake rules |
 | | `led r\|y <0\|1>` | Override the on-board LEDs |
 | | `fault [clear]` | Show the latched fault. `clear` acknowledges it (FAULT → FORCE_OFF → STANDBY) |
 | | `reset [force]`, `bootsel [force]` | Soft reset, or reboot to USB mass storage. **Refused while a Pi is powered**; both disarm the watchdog |
-| | `wdog [on\|off]` | Hardware watchdog (1 s). Off by default. Live strobe mode arms it itself; `wdog off` is refused while live |
+| | `wdog [on\|off]` | Hardware watchdog (1 s). Off by default. Live strobe mode arms it itself when no Pi is powered; `wdog off` is refused while live without Pi |
 | Power | `on` | Request power-on. Accepted only from STANDBY; subject to the USB guard; never queued |
 | | `off` | Orderly shutdown (with a Pi), or drop the rail (bench) |
 | | `forceoff` | Drop the latch immediately |
 | | `pisim` | Show the simulated-Pi input levels (Phase 1b) |
-| ADC | `adc <ch> [n]` | Oversampled read (ch 0, 1, 2, 5, 7). **Stops and restarts the ring** |
+| ADC | `adc <ch> [n]` / `adc ringtest [n]` | Oversampled read (ch 0, 1, 2, 5, 7; **stops/restarts ring**); `ringtest` times IDLE → BURST and coverage pairs |
 | | `adc5v` / `adc5vcal <V>` | +5V_IN in volts / trim the scale against a DMM (persist with `cfg save`) |
 | | `adcmode off\|idle\|armed\|burst` | Force an ADC mode |
-| | `capture <mask> <n> <rate>` | Block capture to CSV (e.g. `capture 0x20 2000 250000` is ADC5 at 250 ksps). Rate 733–500000 Hz; the header gives the rate the ADC ran at |
-| | `capture trig <ch> [thr] [rate] [pre%] [tmo_s] [id=<n>]` | Triggered single shot with pre-trigger history (default: 80 codes, 500 ksps, 25 %, 30 s; rate 733–500000 Hz, pre 0–90 %, timeout 1–3600 s) |
+| | `capture <mask> <n> <rate> [id=<n>]` | Block capture to CSV (`16,384` max samples; rate 733–500000 Hz) |
+| | `capture trig <ch> [thr] [rate] [pre%] [tmo_s] [id=<n>]` | Triggered single shot with pre-trigger history (up to **`15,360` max samples** reserving `1,024`-slot DMA stop headroom in `1.77+`; default: 80 codes, 500 ksps, 25 %, 30 s) |
 | Panel | `panel pwr <0-100\|auto>`, `panel rdy <0-100\|auto>`, `panel test`, `panel pattern <p\|auto>`, `panel demo` | J7 LEDs. Needs the rail up. `rdy` is on/off (≥ 50 lights it) since A7 |
 | Beam | `beam` | State plus hardware register readback |
-| | `beam on\|off`, `beam freq <hz>`, `beam duty <pct>`, `beam ramp <pct> [step_ms]`, `beam phase <ticks>` | Carrier control. Use `beam freq 104166`. Ramp above ~5 %. Operating maximum 25 %; from 1.20 the carrier takes 1–200 kHz only |
-| | `beam clamp` | 1 kHz / 50 % (25 % in candidate 1.23), to measure the U9 clamp at TP5. **Follow it with `beam duty 2`** |
+| | `beam on\|off`, `beam freq <hz>`, `beam duty <pct>`, `beam ramp <pct> [step_ms]`, `beam phase <ticks>` | Carrier control (`1–200 kHz`, pin duty ceiling `25 %` on USB and Pi). Ramp above ~5 % |
+| | `beam clamp` | 1 kHz / 25 %, to measure the U9 clamp at TP5. **Follow it with `beam duty 2`** |
 | | `beam sweep <f0> <f1> <n> <dwell_ms>` | Duty-fidelity sweep (Q2) |
-| Detection | `threshold [duty <pct>\|volts <v>\|vref <v>\|sweep [lo] [hi] [steps]]` | Threshold DAC. The subcommand word is required (`threshold 5` is rejected). `vref` is RAM-only |
+| Detection | `threshold [duty <pct>\|volts <v>\|vref <v>\|sweep [lo] [hi] [steps]]` | Threshold DAC. Subcommand word is required (`vref` is RAM-only) |
 | | `hpf [track\|hold\|test [ms]]` | Gated-HPF mode, or the per-board polarity and leakage test |
-| | `detect [arm\|disarm\|coalesce <us>\|path <mm>\|cond <0\|1\|2>\|log\|stats\|clear\|wave [seq]]` | PIO transit timer, pass log, Phase 4 statistics, retained waveforms |
+| | `detect [arm\|disarm\|coalesce <us>\|path <mm>\|cond <0\|1\|2>\|log\|stats\|clear\|wave [seq]]` | Bench PIO transit timer, path width, pass log, Phase 4 statistics, retained waveforms |
 | Calibration | `level` | Live % of full scale, for aiming and attenuating (target 50–70 %) |
 | | `cal demod` | Chopped-beam phase sweep; commits `demod_phase_ticks` |
 | | `cal model [f0] [f1] [n]` | Phase-vs-frequency fit (default 80–200 kHz). Nothing may move during it |
 | | `cal gain <peak> [frac]` | Recommend R98 from a measured transit peak |
-| | `scan carrier [f0] [f1] [n] [force]` | **Verification only**; the carrier stays at 104166.67 Hz. Needs a fitted model, the final geometry, and a warm beam |
-| Config | `cfg`, `cfg save`, `cfg default` | Show the saved calibration; persist it (refused unless the machine is quiet); reset the RAM copy to defaults (flash untouched) |
-| Strobe — dry (6a/6b) by default | `strobe` | Dry or LIVE, rail, GPIO27, A7, gate DAC with readback, engine, limits, last run, whether a pulse / gate raise would be admitted, and the live state |
-| | `strobe pulse <us>`, `strobe burst <w> <gap> <n>` | 5–100 µs; gap 150–50000 µs; ≤ 16 pulses; burst charge ≤ 6.0 mC at 9 A. Dry: **refused unless the gate is at 0**. Live: fires at the setpoint and prints the ADC0 plateau of every pulse |
+| | `scan carrier [f0] [f1] [n] [force]` | **Verification only**; the carrier stays at 104166.67 Hz. Needs a fitted model and warm beam |
+| Config | `cfg`, `cfg save`, `cfg default` | Show saved calibration + `shot cfg`; persist when quiet; reset RAM defaults |
+| Strobe — dry (6a/6b) by default | `strobe` | Dry or LIVE, rail, GPIO27, A7, gate DAC with readback, engine, limits, last run (`tail_cut=%u` in `1.76+`), whether a pulse / gate raise would be admitted, and live state |
+| | `strobe pulse <us>`, `strobe burst <w> <gap> <n>` | 5–100 µs; gap 150–50000 µs; ≤ 16 pulses; burst charge ≤ 6.0 mC at 9 A. Dry: **refused unless gate is 0**. Live: fires within the **`28 ms`** (`1.75+`) watched window and prints ADC0 plateaus |
 | | `strobe clamptest <us>` | One pulse 101–2000 µs, to measure the U5 clamp (6a.1). Live (6d): only at a gate level whose last live firing measured 0.5–2.5 A |
-| | `strobe sched <m/s> [fire]` | §15 schedule (2–100 m/s); `fire` runs it (dry, or live if the span fits the 30 ms readback) |
-| Camera (Phase 7, image 1.5) | `cam` | The handshake engine (PIO1) read back: PC, FIFOs, pins; the strobe gate and the FIRE flag; the last shot |
-| | `cam shot [first_us] [m/s] [timeout_us]` | One test shot: trigger, both strobes, a **dry** burst (the §15 schedule at m/s) fired at max(first delay, t_cam). Defaults 200 µs, 70 m/s, 5000 µs. A timeout fires nothing and latches `CAM_TIMEOUT`. **No camera on J4** (CR-09) |
-| | `cam trig [first_us] [timeout_us]` | The handshake alone, no burst (trigger held 1000 µs after FIRE) |
-| | `strobe gate <pct>` | Gate DAC 0–100 %. Dry: raised only while no pulse can start. Live: ≤ 70 %, and ≤ 31 levels (3 %) above the highest level already fired and measured. 0 is always allowed |
+| | `strobe sched <m/s> [fire]`, `strobe prof <mode> ...` | §15 schedule (`2–100 m/s`); read-only `strobe prof` pattern planner (`lut\|short\|mixed\|driver\|putter`, never fires) |
+| | `strobe gate <pct>` | Gate DAC 0–100 %. Dry: only while no pulse can start. Live: ≤ 70 %, staircase ≤ 31 levels above proven (`<= 30 %` without detected current). 0 always allowed |
 | | `strobe off` | GPIO25 SIO low, engine stopped, gate 0, live mode off; dry pulses refused for 20 ms while Q9's gate decays |
-| Strobe — live (6c/6d) | `strobe live` | Live state: armed time, idle timeout, watchdog owner, staircase, budget, last cal, last firing's measurement |
-| | `strobe live on [confirm]` | `on` prints the checklist; `on confirm` arms live mode — from gate 0 only — and the watchdog. The CLI is then limited to `help id stat pins adc5v fault off forceoff wdog strobe` |
-| | `strobe live off` | Leave live mode: gate 0, engine stopped, watchdog restored |
-| | `strobe cal [A]` | Live: solve the gate level for 2.0–9.0 A (default 9.0) with one 20 µs pulse per step, then 3 confirmation pulses. RAM only |
-| | `strobe wave` | The last live ADC0 record as `# capture` CSV (500 ksps) |
+| Strobe — live (6c/6d) | `strobe live [on [confirm]\|off]`, `strobe cal [A]`, `strobe wave` | Arm/disarm live mode; solve gate level for `2.0–9.0 A` (RAM only + session cap); dump last live ADC0 record (`# capture` CSV at 500 ksps) |
+| Camera (Phase 7) | `cam`, `cam shot [first_us] [m/s] [timeout_us]`, `cam trig [first_us] [timeout_us]` | PIO1 handshake status; test shot with **dry** §15 burst (defaults `200 us`, `70 m/s`, `4000 us`); handshake alone. **Mira220 via `TXS0108E` only (`CR-09`)** |
+| Shot sequencer (`WP3–WP5`) | `shot`, `shot stat`, `shot last` | Show `shot state`, `shot disarm` diagnostics, `shot cfg`, supervised status (`shot sup`), idle tap counter (`shot tap`), and **`shot stage`** (`1.78` per-stage `snap`/`burst`/`refine`/`plan`/`arm_cam`/`gap`/`total` `analysis_us` timings); `shot last` prints full trigger/detect/plan/mic/stage/sched/`peak_ma` record |
+| | `shot arm [live]`, `shot disarm` | Arm detected-shot sequencer (`shot arm` = **DRY ONLY**; `shot arm live` = monitored settle + two-phase `28 ms` BURST + `150 ms` `strobe_tail.pio` live shot); `disarm` returns to IDLE |
+| | `shot cfg [...]` | Configure persistent/runtime shot settings (`hand rh\|lh`, `mode lut\|short\|mixed\|upstream\|custom`, `xref`, `quiet`, `min`, `tmo`, `thr_high`, `thr_low`, `hpf track\|hold`, `clip fallback\|hybrid\|estimate`, `clip_max`, `clip_derate`, `mic ...`) |
+| | `shot mic [...]` | Configure acoustic mode (`off\|log\|only <pat>\|backup <us> <pat>\|preset <driver\|iron\|wedge\|putter>\|thresh <dev> [snr] [rise_us]\|tap_reset`) and show armed/tap status including post-warmup **`max_dev`** (`1.77+`) |
+| | `shot pat [...]`, `shot param [...]`, `shot probe [5..15]` | Configure `shot pat custom`, runtime `gaps` (`4–9` gaps `30–200 mm`), and 36 runtime `shot param` knobs (`1.73+`); fire live hardware-synced camera calibration probe (`5–15 us`, `>= 1.5 s` rate limit, `1.72-D`) |
 
 ## Appendix B: Persistent config record
 

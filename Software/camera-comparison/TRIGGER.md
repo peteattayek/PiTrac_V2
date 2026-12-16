@@ -91,7 +91,7 @@ python3 -m conversion.triggered_frames --help
 
 ## Two cameras (7c.2)
 
-Added 2026-11-20 and tested against fakes; not yet run on a Pi.
+Added 2026-11-20; **formal 7c.2 logic-analyzer verification PASSED on Raspberry Pi 5 + Board 5 on 2026-12-09 (`4–16 ns` inter-camera exposure skew, `12/12` paired frames across `cam trig` and `cam shot`)** — see [`CAPABILITY_MATRIX.md`](../pitrac-rpi5/CAPABILITY_MATRIX.md).
 
 - **The Pi:** both overlays in the Pi 5 section of `config.txt`: `camera_auto_detect=0`,
   `dtoverlay=mira220-nir,cam0` and `dtoverlay=mira220-nir`.

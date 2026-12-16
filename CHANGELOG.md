@@ -11,6 +11,55 @@ Earlier history is in `git log`. This file starts with the commit after `b467166
 
 ---
 
+## Uncommitted (working tree as of 2026-12-16) — Firmware `1.78 + 1.79` & Board 1 silicon pass
+
+- **Firmware `1.79` (`Dec 16 2026 09:25:22`, Release `-Os` + `-O3`/`-O2` on hot TUs; uncommitted under `Hardware/firmware/`):**
+  - `pitrac.bin` **`315,508 B`** (`+3,980 B` headroom under `319,488 B` 312 KiB `FWU_STAGE_BYTES` cap, SHA-256 `1F7852766C7A6EF9538E454066A4E283B1AFA9758B5BCDE5878EF518F5A305D8`); `pitrac.uf2` **`631,296 B`** (SHA-256 `7540249A27CAD4753C2464C43EEB92A31447E6DB0CA697250B4EFCBD476B15E9`); `free_above_heap = 13,120 B`, Core-0 stack `3,160 / 4,096 B`.
+  - **`fw_layout.c` (`explicit_buy_cb()`):** Runs Boot ROM `'E','B'` (`rom_explicit_buy`) strictly inside SRAM via `flash_safe_execute()` — cleaning XIP cache, saving QSPI pads + `QMI M1`, copying `BOOTRAM_BASE` (`256 B`) setup stub to stack, exiting XIP (`connect_internal_flash()` + `flash_exit_xip()`) before `'E','B'`, flushing cache, re-entering XIP via the `boot2` copyout, and restoring pads/`QMI M1` — **fixing the TBYB hang under `0xEB` continuous-read XIP** (`PITRAC_XIP_QSPI_EB` ON or OFF).
+  - **`dma_safe.[ch]` + `adc_engine.c`:** Snapshots `CHx_TRANS_COUNT` into `dma_stop_t.remaining` after `CTRL.EN = 0` + `1 us` bus settle *before* RP2354B `CHAN_ABORT` zeroes it; moves `adc_run(false)` strictly before `dma_stop_safely()` and uses `st.remaining` in `adc_capture_triggered()` and `adc_capture()` (`W1-15`).
+  - **Verification (`1.79`):** `elf_audit.py` PASS (`11/11` self-test), CTest **`646/646`**, `Hardware/firmware/tools/tests` **`52/52`** (`46` `test_scope.py` + `6` LUT), `test_pitrac_link.py` **`153`** (`147` PASS / `6` POSIX skips on Windows / `0` warnings), `test_shutdown_hook.sh` **`32`** cases, `test_pitrac_boardd.py` **`77/77`**, `check_doc_links.py` `0` problems.
+- **Firmware `1.78` (uncommitted working tree):**
+  - Hardware Cortex-M33 VFP `float` parity in `detect_shot.c` (`refine_interval()`) and `shot.c` (`plan_interval_consistent()` / `step_analysing()`), eliminating `libm:s_nextafter.o` and reclaiming Flash + SRAM headroom; `SHOT_LIVE_BURST_OVERLAP_MAX_CMP_US` raised `1500 -> 2500 us`; live `xip qmi` readout in `cmd_id()` (`.github/prototype/DEFERRED.md` `D004`); `shot_stage_timing_t` (`shot stage` / `shot stat`); and `PITRAC_XIP_QSPI_EB=ON` (`boot2_w25q080` `75.0 MHz` 4-bit `0xEB` continuous-read XIP, `CLKDIV=2`, `RXDELAY=2`).
+- **Silicon checks (`2026-12-16`):**
+  - **Board 1 (`UID a764f5332ca5ac53`, USB-only desk testbed, `COM5`):** Verified **FW `1.79` bought in Partition B (`0x100000`)** (partner A = `1.78` bought): real TBYB `picotool load -p 1 -v -x` PASS in `+0.859 s` USB / `+1.085 s` `id`, soft `reset` persisted Partition B `1.79`, `adc ringtest` `6/6` (`17 <= 40` cyc), plain `capture` `4/4` PASS, `capture trig` `8/8` `ch7` + `1/1` `ch5` + `1/1` timeout PASS.
+  - **Board 5 (`UID 6093584a7790419d`, `pitrac2`):** `1.78` OTA into Partition A (`1.77` bought fallback in B) hit the pre-repower `0xEB` TBYB hang after buying `1.78` and before Pi repower — awaits a plain PSU power-cycle to cold-boot `1.78` + `pitrac2`, then OTA to `1.79` to capture the first live shots on `1.79` + `6307b22` and measure `analysis_us`.
+
+---
+
+## 2026-12-15 — `RAW12` crops & `ready_gate` (`6307b22`) + FW `1.75`–`1.77` & data-gathering SW (`cc5f844`)
+
+- **Commit `6307b22` (`sw bugfix`, branch `feature/pitrac-rpi5-integration`):**
+  - Deployed linear **`RAW12`** ball refiner/crop processing (`v4_ball_refiner`, `spin_surface`, `v4_dataset_archive`, `v4_replay_cli`) and synchronized **`ready_gate`** policy (`p6_required` vs. `mat_mark_bypass`) across `lm_main.cpp`, `v4_shot_session.cpp`, `server.py`, and `/board-v4`, with regression coverage across `test_v4_pipeline.cpp`, `test_board_v4_integration.py`, `test_wave2_remediation.py`, and `board_v4_status.test.cjs`.
+- **Commit `cc5f844` (`fw 1.77 and sw update for data gathering`):**
+  - **Prototyping FW `1.75`–`1.77` (live on Board 5):** `1.75` lowered `STROBE_LIVE_WATCH_MAX_US` `30,000 -> 28,000 us` and added `KNOWN_CLEAN` slow-putt/slow-chip `SHORT` routing; `1.76` added 3-instruction `pre_wait:` to `strobe_tail.pio` (offsets `0..18`, `32/32` PIO0 slots used), raised `STROBE_LIVE_TAIL_MIN_SLACK_US` `2000 -> 6000 us`, and added `tail_cut=%u` reporting; `1.77` reserved `1,024`-slot DMA stop headroom (`15,360` max samples for `capture trig`) and added independent post-warmup `shot mic` `max_dev` diagnostics.
+  - **Pi 5 data-gathering software:** Added Step 2a/2b trigger configuration presets (**`SHORT 5×20 µs` `alt_56`** `[56, 98, 65, 79] mm` at `38.00 mm` path, and **`t1_a_20us`** `13×20 µs` `34,880 µs` span), raised `max_blur_px = 10.0`, added 3-tier spin estimation and 2-ball stereo angles-only recovery (`v2_shot_pipeline.cpp`, `v2_spin_estimator.cpp`, `pitrac-boardd`, `/board-v4`), and ran live stereo/spin + optical-pilot shots on Board 5 through `1.77`.
+
+---
+
+## 2026-12-13 — FW `1.74 r2` `PASS` & Board 5 `1.63`–`1.73` rollup (`5959907`)
+
+- **Firmware `1.74 r2` (`5959907`) PASSED formal independent offline release review** ([`INDEPENDENT_REVIEW_v1.74_r2.md`](Hardware/firmware/captures/review_2026-12-12_v1.74/INDEPENDENT_REVIEW_v1.74_r2.md): `VERDICT: PASS`) and installed live on Board 5 via zero-unplug Pi OTA:
+  - **Scopes A + B + C:** Event/generation-bound saturation history (`UNKNOWN`/`KNOWN_CLEAN`/`OBSERVED_CLIPPED`), strict optical `CUSTOM` validation, firmware-owned supervised one-shot lifecycle via additive Protocol 5-compatible opcodes **`LINK_CAPS (0x07)`**, **`LINK_SUP_STATUS (0x08)`**, **`LINK_SUP_CTL (0x09)`**, and **`LINK_SHOT_EXT (0x0A)`** (`INTERFACE_CONTRACT_v1.74.md`, `42` golden fixtures), and genuine beam-off **`SHOT_MIC_ONLY`** + `T1-A` (`13×10 µs`, `34,860 µs` last rise).
+  - **Pi 5 Stage 1 `LIVE-once` R4 (`PASS`) & Phase 2 `r3` (`GO — Supervised Prototype Data Collection`):** Remediated metrology/web/simulator blockers (`F1–F12`, `P2-F1..F5`, `R2-F1..F3`), keeping `P10`/`P11` on hold until 50-shot reference validation.
+- **Rollup of `1.63`–`1.73` landed on `feature/pitrac-rpi5-integration` (`466d115`..`56c3e36`):**
+  - **`1.63` (`466d115`, 2026-12-03):** Checkpoint 3 (`WP5` live detected shot) `PASS` (see `2026-12-03` entry below).
+  - **`1.64`–`1.68` (`22f0ca5`..`d5c7c6c`):** `-Os` + `312 KiB` OTA staging (`1.64`), `WP0.1` `SHOT_ARMED` latency fix & 30% open-load guard (`1.65`), Wave 1 `W1-1..W1-16` (`1.66 r3` `PASS`), Option B ADC-only software Schmitt trigger retiring `U15`/`PIO2 SM0` from `shot arm` (`1.67 r2` `PASS`), and `HPF_TRACK` default + hybrid clipped-flank + diagnostic mic onset (`1.68 r2` `PASS`; formal **7c.2** dual-Mira220 LA skew `4–16 ns` PASS on Board 5 on 2026-12-09).
+  - **`1.69`–`1.73` (`e3b9292`..`56c3e36`):** Aperiodic `[54, 60, 96, 58] mm` schedule + first live `STEREO_SOLVED` 9-iron hits (`1.69 r3` `PASS`), `HPF_HOLD`-only drift-fault gating + `10.0 s` live settle (`1.70` `PASS`), `12°` rigid-pod LUT + `P3`/`P4` strobe-lit RAW12 ChArUco validation + `P6` live 3D ready zone (`1.71 r2` `PASS`), `4095` settle guard + `mic_backup` stereo solves up to `99.8 mph` + `shot probe` + `42` lossless `.raw12` bundles (`1.72 r2` `PASS`), and 36 runtime CLI `shot param`/`shot pat` knobs + `80 ms` slow-putter routing (`1.73 r3` `PASS`).
+
+---
+
+## 2026-12-03 — Checkpoint 3 (`WP5` live detected shot, `466d115`)
+
+- **Firmware image 1.63 — Checkpoint 3 (`WP5` live detected shot; Round 17) PASSED independent
+  offline confirm review (`0` blocking, 1 non-blocking reporting-label note `V163-N1`; landed in
+  `466d115` off `0e39ec0`):**
+  - **Independent review verdict:** **PASS** ([1.63 PASS report](Hardware/firmware/captures/review_2026-12-02_v1.63/INDEPENDENT_REVIEW_v1.63.md)) for controlled Board 5 prototype bring-up (closes `V162-F1`–`F2` and `V162-N1`–`N2` on top of `1.47`–`1.62` NOT PASSED rounds; branch `feature/fw-shot-path` off `0e39ec0`).
+  - **Key WP5 capabilities:** non-blocking live readback FSM (`src/strobe.[ch]`, `src/strobe_live.[ch]`, `src/strobe_tail.pio`, `src/shot.[ch]`), owner-approved D3 `150 ms` live span / `30 ms` watched window with immediate early-cut on watched-window faults, unconditionally $O(N)$-bounded single-pass integer waveform judgement + exact 2-pass 6-bit radix median + 4-sample 32-bit `adc_ring_nb_copy()` (`<= 3,464 us` modeled unconditional upper bound), `shot_busy()`-confined non-blocking `adc_5vin_read()` preserving full `524`-word reads for `PS_STANDBY` and keeping `src/{detect.pio,power_fsm.c,beam.c}` unchanged, explicit `shot arm live` (`cam shot` and dry `shot arm` remain strictly DRY ONLY), immediate `strobe_safe_off()` on Pi/USB emergency stops, and Protocol 5 `LINK_SHOT_REPORT` `LINK_SHOT_F_LIVE` + per-pulse `peak_ma` + `LINK_SHOT_PEAK_UNWATCHED = 0xFFFFu` (`pi/pitrac_link.py`).
+  - **Verification:** Deterministic Release ARM `1.63` (`SOURCE_DATE_EPOCH=1796268715`, `Dec  3 2026 03:31:55`), BIN `345,460 B` `3E09794E…6855D50A`, UF2 `691,200 B` `6CDE8FEC…CA6D72F4`, ELF `2,626,272 B` `4133697E…336A9A97` (all 3 byte-exact across path lengths 57 and 101; `text 351,600 / data 0 / bss 451,324`; stack bound independently cross-checked at `2,644 B / 4,096 B`, `1,452 B` margin across `761` functions); x64 `536/536`, Win32 `536/536`, `scope.py` `45/45` (`0` skips), `pitrac-link` `139/139` on Windows (`6` POSIX skips, `0` warnings), `303/303` verified mutations, `lut_from_controller.py --check` exit `0`, `check_doc_links.py` `0` problems ([review brief](Hardware/firmware/captures/review_2026-12-02_v1.63/REVIEW_BRIEF_v1.63.md)).
+- **Burndown update (`BURNDOWN.md`):** Marked **P1** offline firmware complete (`1.63` PASS) and added Parallel R&D Track **R2** (940 nm vs. 850 nm strobe & matched bandpass filter sunlight comparison).
+
+---
+
 ## 2026-11-30 — Board v4 PiTrac RPi 5 integration (`f0fd7a3`, branch `feature/pitrac-rpi5-integration`)
 
 - **Full Rev 3.1 Board v4 PiTrac RPi 5 software integration** landed under [`Software/pitrac-rpi5/`](Software/pitrac-rpi5/README.md) mirroring upstream `PiTracLM/PiTrac` (`feature/pico` @ `f198139`) without modifying `Hardware/firmware/`:
@@ -25,18 +74,6 @@ Earlier history is in `git log`. This file starts with the commit after `b467166
   - Guarded live 850 nm flash test (`33%`, `50 µs`, `4.293–4.322 A` plateau, `0.215 mC`, auto-disarmed to `DRY`) + real `YOLO26` (`736×544`, `96%`/`97%` conf on CAM0/CAM1) + `SpinPredictor` (`0.17°` error on synthetic `+20°` rotation, cross-camera refused) PASS.
   - **Tests:** `7/7` ARM64 C++20 `v4_replay_tests`, `21/21` Linux ARM64 Python tests, `19/19` Windows Python tests, `check_doc_links.py` (`0` problems).
   - **Frozen gate unchanged ([`CAPABILITY_MATRIX.md`](Software/pitrac-rpi5/CAPABILITY_MATRIX.md)):** M4–M7 hardware detected-pass and live-shot execution remain `BLOCKED` on future WP0–WP6 firmware and formal 7c.2 logic-analyzer review.
-
----
-
-## Not yet committed (firmware branch record)
-
-- **Firmware image 1.63 — Checkpoint 3 (`WP5` live detected shot; Round 17) PASSED independent
-  offline confirm review (`0` blocking, 1 non-blocking reporting-label note `V163-N1`; NOT
-  flashed, zero hardware acceptance yet):**
-  - **Independent review verdict:** **PASS** ([1.63 PASS report](Hardware/firmware/captures/review_2026-12-02_v1.63/INDEPENDENT_REVIEW_v1.63.md)) for controlled Board 5 prototype bring-up (closes `V162-F1`–`F2` and `V162-N1`–`N2` on top of `1.47`–`1.62` NOT PASSED rounds; branch `feature/fw-shot-path` off `0e39ec0`).
-  - **Key WP5 capabilities:** non-blocking live readback FSM (`src/strobe.[ch]`, `src/strobe_live.[ch]`, `src/strobe_tail.pio`, `src/shot.[ch]`), owner-approved D3 `150 ms` live span / `30 ms` watched window with immediate early-cut on watched-window faults, unconditionally $O(N)$-bounded single-pass integer waveform judgement + exact 2-pass 6-bit radix median + 4-sample 32-bit `adc_ring_nb_copy()` (`<= 3,464 us` modeled unconditional upper bound), `shot_busy()`-confined non-blocking `adc_5vin_read()` preserving full `524`-word reads for `PS_STANDBY` and keeping `src/{detect.pio,power_fsm.c,beam.c}` unchanged, explicit `shot arm live` (`cam shot` and dry `shot arm` remain strictly DRY ONLY), immediate `strobe_safe_off()` on Pi/USB emergency stops, and Protocol 5 `LINK_SHOT_REPORT` `LINK_SHOT_F_LIVE` + per-pulse `peak_ma` + `LINK_SHOT_PEAK_UNWATCHED = 0xFFFFu` (`pi/pitrac_link.py`).
-  - **Verification:** Deterministic Release ARM `1.63` (`SOURCE_DATE_EPOCH=1796268715`, `Dec  3 2026 03:31:55`), BIN `345,460 B` `3E09794E…6855D50A`, UF2 `691,200 B` `6CDE8FEC…CA6D72F4`, ELF `2,626,272 B` `4133697E…336A9A97` (all 3 byte-exact across path lengths 57 and 101; `text 351,600 / data 0 / bss 451,324`; stack bound independently cross-checked at `2,644 B / 4,096 B`, `1,452 B` margin across `761` functions); x64 `536/536`, Win32 `536/536`, `scope.py` `45/45` (`0` skips), `pitrac-link` `139/139` on Windows (`6` POSIX skips, `0` warnings), `303/303` verified mutations, `lut_from_controller.py --check` exit `0`, `check_doc_links.py` `0` problems ([review brief](Hardware/firmware/captures/review_2026-12-02_v1.63/REVIEW_BRIEF_v1.63.md)).
-- **Burndown update (`BURNDOWN.md`):** Marked **P1** offline firmware complete (`1.63` PASS) and added Parallel R&D Track **R2** (940 nm vs. 850 nm strobe & matched bandpass filter sunlight comparison).
 
 ## 2026-12-01 (commit `0e39ec0`)
 

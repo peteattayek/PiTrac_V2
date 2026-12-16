@@ -23,9 +23,12 @@
 #include <stdint.h>
 
 typedef struct {
-    bool completed;    // CHAN_ABORT and BUSY both cleared within the bound
-    bool read_error;   // CTRL.READ_ERROR was set (a bus error on a read)
-    bool write_error;  // CTRL.WRITE_ERROR was set (a bus error on a write)
+    bool     completed;   // CHAN_ABORT and BUSY both cleared within the bound
+    bool     read_error;  // CTRL.READ_ERROR was set (a bus error on a read)
+    bool     write_error; // CTRL.WRITE_ERROR was set (a bus error on a write)
+    uint32_t remaining;   // transfer_count captured after CTRL.EN=0 + settle and
+                          // before CHAN_ABORT zeroes TRANS_COUNT on RP2354B
+                          // (dma_stop_nb_poll() sets remaining = 0u)
 } dma_stop_t;
 
 // Steps 1-3 above, bounded (tens of us). The error flags are reported and left

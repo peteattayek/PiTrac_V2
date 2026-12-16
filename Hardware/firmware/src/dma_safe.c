@@ -3,6 +3,7 @@
 #include "dma_safe.h"
 
 #include "hardware/dma.h"
+#include "hardware/sync.h"
 #include "pico/stdlib.h"
 
 // "This generally takes only a few cycles" (12.6.8). 100 us is a generous bound
@@ -10,7 +11,7 @@
 #define DMA_STOP_TIMEOUT_US  100u
 
 dma_stop_t dma_stop_safely(unsigned ch) {
-    dma_stop_t r = { false, false, false };
+    dma_stop_t r = { false, false, false, 0u };
     if (ch >= NUM_DMA_CHANNELS) return r;
     dma_channel_hw_t *hw = dma_channel_hw_addr(ch);
 
@@ -22,6 +23,12 @@ dma_stop_t dma_stop_safely(unsigned ch) {
     ctrl &= ~(wc | DMA_CH0_CTRL_TRIG_EN_BITS | DMA_CH0_CTRL_TRIG_CHAIN_TO_BITS);
     ctrl |= (ch << DMA_CH0_CTRL_TRIG_CHAIN_TO_LSB) & DMA_CH0_CTRL_TRIG_CHAIN_TO_BITS;
     hw->al1_ctrl = ctrl;
+
+    // Allow any single in-flight AHB DMA beat to retire after EN=0, then capture
+    // TRANS_COUNT before CHAN_ABORT resets it to 0 on RP2354B silicon.
+    __dsb();
+    busy_wait_us_32(1u);
+    r.remaining = hw->transfer_count;
 
     // 2-3. Abort, then poll CHAN_ABORT (not just BUSY) until the channel's bit
     //      clears: in-flight transfers have then been flushed.
@@ -54,7 +61,12 @@ void dma_stop_nb_begin(unsigned ch) {
 
 bool dma_stop_nb_poll(unsigned ch, dma_stop_t *out) {
     if (ch >= NUM_DMA_CHANNELS) {
-        if (out) { out->completed = false; out->read_error = false; out->write_error = false; }
+        if (out) {
+            out->completed   = false;
+            out->read_error  = false;
+            out->write_error = false;
+            out->remaining   = 0u;
+        }
         return true;
     }
     dma_channel_hw_t *hw = dma_channel_hw_addr(ch);
@@ -67,6 +79,7 @@ bool dma_stop_nb_poll(unsigned ch, dma_stop_t *out) {
         out->completed   = true;
         out->read_error  = (after & DMA_CH0_CTRL_TRIG_READ_ERROR_BITS) != 0u;
         out->write_error = (after & DMA_CH0_CTRL_TRIG_WRITE_ERROR_BITS) != 0u;
+        out->remaining   = 0u;
     }
     return true;
 }

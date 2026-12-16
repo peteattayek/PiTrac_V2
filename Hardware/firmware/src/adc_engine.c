@@ -3119,7 +3119,7 @@ adc_nb_stop_t adc_ring_nb_stop_poll(void) {
     }
 
     // 4. Poll DMA CHAN_ABORT + BUSY completion non-blockingly (<= 100 us).
-    dma_stop_t st = { true, false, false };
+    dma_stop_t st = { true, false, false, 0u };
     if (s_ring_dma >= 0 && !dma_stop_nb_poll((uint)s_ring_dma, &st)) {
         const uint64_t ddt = (now >= s_nb_dma_t0_us) ? (now - s_nb_dma_t0_us) : 0u;
         if (ddt < 100u) return ADC_NB_STOP_WAIT;
@@ -4039,17 +4039,17 @@ size_t adc_capture(uint chan_mask, size_t n_samples, uint32_t rate_hz) {
             break;           // bounded RP2350-E5 abort below, quarantine if not stopped
         }
     }
-    // V131-F2: Explicitly disable capture DMA (EN=0, CHAIN_TO self, flushed)
-    // BEFORE re-enabling the ring so (capture.EN && ring.EN) is NEVER true.
-    const dma_stop_t st = dma_stop_safely((uint)s_dma_chan);
+    // V131-F2: Stop the ADC and explicitly disable capture DMA (EN=0, CHAIN_TO
+    // self, pre-abort TRANS_COUNT captured, flushed) BEFORE re-enabling the
+    // ring so (capture.EN && ring.EN) is NEVER true.
     adc_run(false);
+    const dma_stop_t st = dma_stop_safely((uint)s_dma_chan);
     adc_fifo_drain_bounded();
     if (!st.completed) {
         s_capture_dma_unsafe = true;
         lost = true;
         n_samples = 0u;  // W1-15: never publish or touch a buffer owned by live DMA
-    } else if (st.read_error || st.write_error ||
-               dma_channel_hw_addr(s_dma_chan)->transfer_count != 0u) {
+    } else if (st.read_error || st.write_error || st.remaining != 0u) {
         lost = true;
         n_samples = 0u;  // W1-15: bus error or incomplete transfer count -> never return full count
     }
@@ -4197,11 +4197,14 @@ adc_trig_result_t adc_capture_triggered(uint chan, size_t n_samples, uint32_t ra
         if (poll && poll()) { res = ADC_TRIG_ABORTED; break; }
     }
 
-    // The FIFO's sticky flags BEFORE the DMA stops: after it, the ADC fills a FIFO
-    // nobody drains and sets OVER without any loss in the capture.
+    // The FIFO's sticky flags BEFORE the ADC/DMA stops: after DMA stops draining,
+    // any extra conversion into a full FIFO would set OVER without real loss.
+    // Stop the ADC first so no new DREQ fires while dma_stop_safely() clears
+    // CTRL.EN and snapshots pre-abort TRANS_COUNT (CHAN_ABORT zeroes TRANS_COUNT
+    // on RP2354B silicon).
     const uint32_t fcs_run = adc_hw->fcs;
-    const dma_stop_t st = dma_stop_safely((uint)s_dma_chan);   // RP2350-E5 sequence
     adc_run(false);
+    const dma_stop_t st = dma_stop_safely((uint)s_dma_chan);   // RP2350-E5 sequence
     adc_fifo_drain_bounded();
 
     // An unfinished stop leaves the channel -- and so the buffer -- in an unknown
@@ -4213,10 +4216,12 @@ adc_trig_result_t adc_capture_triggered(uint chan, size_t n_samples, uint32_t ra
     } else if (st.read_error || st.write_error) {
         res = ADC_TRIG_ERROR;
     } else if (res == ADC_TRIG_OK) {
-        // W1-15: Prove from the final retired transfer count (after DMA stop)
-        // that [trig - pre, trig + post) was never overwritten by a ring wrap.
-        const uint64_t written_final = (uint64_t)COUNT0 - (uint64_t)dma_channel_hw_addr(s_dma_chan)->transfer_count;
-        if (written_final < trig + post || (written_final - (trig - pre)) > (uint64_t)CAP) {
+        // W1-15: Prove from the pre-abort retired transfer count (captured after
+        // CTRL.EN=0 + settle, before CHAN_ABORT zeroes TRANS_COUNT) that
+        // [trig - pre, trig + post) was never overwritten by a ring wrap.
+        const uint64_t written_final = (uint64_t)COUNT0 - (uint64_t)st.remaining;
+        if (st.remaining > COUNT0 || written_final < trig + post ||
+            (written_final - (trig - pre)) > (uint64_t)CAP) {
             s_overran = true;
             fault_raise(FAULT_ADC_OVERRUN);
             res = ADC_TRIG_ERROR;

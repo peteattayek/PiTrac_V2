@@ -59,7 +59,7 @@ typedef unsigned int uint;
 typedef struct { uint32_t cs; uint32_t result; uint32_t fcs; uint32_t fifo; } mock_adc_hw_t;
 typedef struct { uint32_t ctrl_trig; uint32_t transfer_count; } mock_dma_ch_t;
 typedef struct { mock_dma_ch_t ch[12]; } mock_dma_hw_t;
-typedef struct { bool completed; bool read_error; bool write_error; } dma_stop_t;
+typedef struct { bool completed; bool read_error; bool write_error; uint32_t remaining; } dma_stop_t;
 typedef struct { uint32_t ctrl; } dma_channel_config;
 
 static mock_adc_hw_t  mock_adc;
@@ -253,6 +253,7 @@ typedef struct {
     uint32_t  finite_leave_rem;     // W1-15: leave transfer_count == this when BUSY drops
     uint32_t  capture_err_on_stop;  // W1-15: inject DMA READ/WRITE_ERROR bits on capture stop
     uint32_t  trig_extra_on_stop;   // W1-15: advance triggered capture DMA count during stop
+    bool      capture_adc_running_on_stop; // 1.79: true if ADC START_MANY still set on capture stop
     uint16_t  direct_adc_code;
     unsigned  direct_adc_reads;
     bool      inject_cs_err_sticky;
@@ -435,6 +436,10 @@ static dma_stop_t dma_stop_safely(uint ch) {
         sc.ring_stop_calls++;
         fail = (sc.ring_stop_calls == sc.dma_stop_fail_on_call);
     }
+    uint32_t rem = 0u;
+    if (ch == (uint)s_dma_chan) {
+        sc.capture_adc_running_on_stop = (adc_hw->cs & ADC_CS_START_MANY_BITS) != 0u;
+    }
     if (!fail && ch < 12u) {
         sc.dma_en[ch]   = false;
         sc.dma_busy[ch] = false;
@@ -445,12 +450,17 @@ static dma_stop_t dma_stop_safely(uint ch) {
                 mock_dma.ch[ch].transfer_count -= sc.trig_extra_on_stop;
             }
         }
+        // 1.79: Record pre-abort TRANS_COUNT after CTRL.EN=0 + settle, then
+        // zero transfer_count to model RP2354B CHAN_ABORT hardware behavior.
+        rem = mock_dma.ch[ch].transfer_count;
+        mock_dma.ch[ch].transfer_count = 0u;
     }
     const uint32_t after = (ch < 12u) ? mock_dma.ch[ch].ctrl_trig : 0u;
     dma_stop_t st = {
         !fail,
         (after & DMA_CH0_CTRL_TRIG_READ_ERROR_BITS) != 0u,
         (after & DMA_CH0_CTRL_TRIG_WRITE_ERROR_BITS) != 0u,
+        rem,
     };
     return st;
 }
@@ -2753,11 +2763,13 @@ static bool w1_15_capture_integrity_and_count0_wrap(void) {
     CHECK(adc_capture(1u << ADC_CH_DETECT, 256u, 500000u) == 0u);
     CHECK(s_overran && pf_fault == FAULT_ADC_OVERRUN);
 
-    // 2. Plain adc_capture() with nonzero remaining transfer_count -> returns 0.
+    // 2. Plain adc_capture() with nonzero remaining transfer_count -> returns 0
+    //    even though CHAN_ABORT zeroes post-abort transfer_count to 0!
     sc.capture_err_on_stop = 0u;
     sc.finite_leave_rem    = 17u;
     pf_fault               = FAULT_NONE;
     CHECK(adc_capture(1u << ADC_CH_DETECT, 256u, 500000u) == 0u);
+    CHECK(mock_dma.ch[s_dma_chan].transfer_count == 0u);
     CHECK(s_overran && pf_fault == FAULT_ADC_OVERRUN);
     sc.finite_leave_rem    = 0u;
 
@@ -3277,6 +3289,80 @@ static bool v174_ch5_null_mic_only_read_and_snapshot(void) {
     return true;
 }
 
+// 1.79 Task 2: RP2354B CHAN_ABORT zeroes CHx_TRANS_COUNT inside dma_stop_safely().
+// Verify:
+//   1. adc_capture_triggered() succeeds across 31.25/125/250/500 ksps using
+//      pre-abort st.remaining even when post-abort transfer_count == 0, stops
+//      ADC before dma_stop_safely(), AND still trips FAULT_ADC_OVERRUN when
+//      trig_extra_on_stop pushes (written_final - (trig - pre)) > CAP.
+//   2. adc_capture() stops ADC before dma_stop_safely(), succeeds when
+//      pre-abort st.remaining == 0, and catches nonzero pre-abort st.remaining
+//      (W1-15: 1 and 17) even though post-abort transfer_count == 0.
+static bool v179_dma_abort_zeroes_trans_count(void) {
+    reset_fixture(true, 100u);
+    adc_engine_set_mode(ADC_MODE_IDLE);
+    sc.ring_auto_advance = true;
+    sc.ring_auto_step    = 64u;
+    sc.ring_auto_w       = 100u;
+    power_fsm_init();
+    sc.direct_adc_code   = 1234u;
+
+    // 1. Triggered capture across the 4 bench sample rates with CHAN_ABORT zeroing
+    //    mock_dma.ch[s_dma_chan].transfer_count inside dma_stop_safely().
+    const uint32_t rates[4] = { 31250u, 125000u, 250000u, 500000u };
+    uint16_t base = 0u;
+    size_t   trig = 0u;
+    for (size_t ri = 0u; ri < 4u; ri++) {
+        pf_fault = FAULT_NONE;
+        g_v177_err_idx = UINT32_MAX;
+        g_v177_poison_headroom = false;
+        sc.trig_extra_on_stop = 8u;
+        sc.capture_adc_running_on_stop = true;
+        CHECK(adc_capture_triggered(ADC_CH_MIC, ADC_CAPTURE_TRIG_MAX_SAMPLES, rates[ri],
+                                    100u, 0.25f, 2000u, v177_fw1_trig_poll, &base, &trig)
+              == ADC_TRIG_OK);
+        CHECK(!sc.capture_adc_running_on_stop);
+        CHECK(mock_dma.ch[s_dma_chan].transfer_count == 0u);
+        CHECK(!s_overran && pf_fault == FAULT_NONE);
+        CHECK(base == 1234u && trig == 3840u && s_buf_count == ADC_CAPTURE_TRIG_MAX_SAMPLES);
+    }
+
+    // Wrap overrun past CAP via trig_extra_on_stop MUST still fail with FAULT_ADC_OVERRUN.
+    pf_fault = FAULT_NONE;
+    sc.trig_extra_on_stop = ADC_CAPTURE_TRIG_HEADROOM + 1u;
+    sc.capture_adc_running_on_stop = true;
+    CHECK(adc_capture_triggered(ADC_CH_MIC, ADC_CAPTURE_TRIG_MAX_SAMPLES, 500000u,
+                                100u, 0.25f, 2000u, v177_fw1_trig_poll, &base, &trig)
+          == ADC_TRIG_ERROR);
+    CHECK(!sc.capture_adc_running_on_stop);
+    CHECK(mock_dma.ch[s_dma_chan].transfer_count == 0u);
+    CHECK(s_overran && pf_fault == FAULT_ADC_OVERRUN);
+    sc.trig_extra_on_stop = 0u;
+
+    // 2. Plain adc_capture(): clean completion passes; nonzero pre-abort st.remaining
+    //    (1 and 17) is caught by W1-15 even though post-abort transfer_count == 0.
+    pf_fault = FAULT_NONE;
+    sc.finite_leave_rem = 0u;
+    sc.capture_adc_running_on_stop = true;
+    CHECK(adc_capture(1u << ADC_CH_DETECT, 256u, 500000u) == 256u);
+    CHECK(!sc.capture_adc_running_on_stop);
+    CHECK(mock_dma.ch[s_dma_chan].transfer_count == 0u);
+    CHECK(!s_overran && pf_fault == FAULT_NONE);
+
+    const uint32_t bad_rems[2] = { 1u, 17u };
+    for (size_t bi = 0u; bi < 2u; bi++) {
+        pf_fault = FAULT_NONE;
+        sc.finite_leave_rem = bad_rems[bi];
+        sc.capture_adc_running_on_stop = true;
+        CHECK(adc_capture(1u << ADC_CH_DETECT, 256u, 500000u) == 0u);
+        CHECK(!sc.capture_adc_running_on_stop);
+        CHECK(mock_dma.ch[s_dma_chan].transfer_count == 0u);
+        CHECK(s_overran && pf_fault == FAULT_ADC_OVERRUN);
+    }
+    sc.finite_leave_rem = 0u;
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -3308,6 +3394,7 @@ int main(int argc, char **argv) {
         TEST(f2_usb_2851_and_alternating_boundary_veto),
         TEST(option_b_ch5_cursor_read_integrity_and_overrun),
         TEST(v174_ch5_null_mic_only_read_and_snapshot),
+        TEST(v179_dma_abort_zeroes_trans_count),
 #undef TEST
     };
     if (argc == 2) {

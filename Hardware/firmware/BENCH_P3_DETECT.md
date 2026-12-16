@@ -527,7 +527,7 @@ TARGET 50-70 % of full scale; 'cal demod' will not commit under 30 %.
 The banner's `TRUE peak` and `cal demod refuses` wording overstates this estimate. A clean,
 committable sweep can read above 30 % while `level` reads below 30 %. **Use the sweep's own
 peak and verdict for final acceptance**, including after adjusting the light.
-From image 1.11 (review pending; 1.8's wording, carried since) the banner calls `level` an approximate aiming aid. Its
+From image 1.11 onward (1.8's wording, carried since) the banner calls `level` an approximate aiming aid. Its
 verdicts read `very low` under 30 % and `aim OK -- 'cal demod' decides` from 50 to 70 %, and
 nothing predicts a refusal (V17-N1).
 
@@ -1695,13 +1695,13 @@ the status and raw no-ball record. Keep `detect` disarmed and `path 0.00 mm`; do
 > monitor allows at most **200 ms** for timeout plus capture. Even the shortest
 > CLI trigger timeout is 1 s. Both historical `capture trig 5 64 100000 25 10`
 > commands below now return `REFUSED: triggered capture (timeout 10 s + 153.6 ms window)`
-> on FW 1.77, **not** `armed:`, `NO TRIGGER` or a waveform. A refusal is not a
+> from FW 1.77 onward (verified on FW 1.79 on Board 1), **not** `armed:`, `NO TRIGGER` or a waveform. A refusal is not a
 > passed control. Do not bypass the guard or turn the rail off to run this pilot.
 
 The target is a **single ball waveform**, with a trigger chosen from the measured
 background, HPF HOLD immediately before release, and steady beam/rail/load.
-For comparison, **when capture is permitted**, FW 1.77 `capture trig` returns
-15360 samples (1024 of the 16384 ring slots reserved for DMA stopping). That is
+For comparison, **when capture is permitted**, FW 1.77+ `capture trig` returns
+15360 samples (1024 of the 16384 ring slots reserved for DMA stopping; `1.79` also fixes RP2354B `CHAN_ABORT` `dma_stop_t.remaining` so `overran=0` holds). That is
 **153.6 ms at 100 ksps** versus **30.72 ms at 500 ksps**. At 100 ksps and 25 %
 pre-trigger, the interval is **[−38.4, +115.2) ms** relative to sample 3840:
 
@@ -1724,7 +1724,7 @@ Capture-trigger thresholds are **ADC codes relative to baseline**,
 not TP8 volts or the comparator threshold. At nominal 3.3 V full scale, one code is
 **0.806 mV**. Select the actual trigger from the baseline, not an unexplained default.
 
-**Historical board 3 procedure only — not runnable with the rail up on FW 1.77.**
+**Historical board 3 procedure only — not runnable with the rail up from FW 1.77 onward.**
 Keep the comparator timer **disarmed** during this separate capture: it temporarily
 replaces the normal ADC ring. For channel 5 the CLI prints **"Trigger the event now (roll the
 ball)"** (builds before 2026-10-05 said "Make the sound" for every channel): release the ball,

@@ -3412,6 +3412,281 @@ static bool v177_fw2_mic_tracker_max_dev(void) {
     return true;
 }
 
+// ===========================================================================
+// 1.78 Task 1: Reference double-precision oracle vs hardware-VFP float
+//              refine_interval() parity across fast, medium, slow, low-SNR,
+//              clipped 4:1, multi-fragment, and wide 64-bit age boundaries.
+// ===========================================================================
+static bool ref_double_unclipped_fwhm_ns(const uint16_t *ch5, size_t len, uint32_t rate_hz,
+                                         size_t base_k, size_t base_n,
+                                         size_t k_lo, size_t k_hi,
+                                         double *nom_ns, double *in_ns, double *out_ns) {
+    uint32_t sum = 0u;
+    uint16_t bmin = 4095u, bmax = 0u;
+    for (size_t i = 0u; i < base_n && base_k + i < len; i++) {
+        const uint16_t v = ch5[base_k + i] & 0x0FFFu;
+        sum += v;
+        if (v < bmin) bmin = v;
+        if (v > bmax) bmax = v;
+    }
+    const uint16_t base = (uint16_t)(sum / base_n);
+    const uint16_t bspan = (uint16_t)(bmax - bmin);
+    size_t pk_k = k_lo;
+    uint16_t pk_v = 0u, pk_med = 0u;
+    for (size_t k = k_lo; k <= k_hi; k++) {
+        const uint16_t v = ch5[k] & 0x0FFFu;
+        if (v > pk_v) { pk_v = v; pk_k = k; }
+        if (k >= k_lo + 2u) {
+            uint16_t a = ch5[k - 2u] & 0x0FFFu, b = ch5[k - 1u] & 0x0FFFu, c = v;
+            if (a > b) { uint16_t t = a; a = b; b = t; }
+            if (b > c) { uint16_t t = b; b = c; c = t; }
+            if (a > b) { uint16_t t = a; a = b; b = t; }
+            if (b > pk_med) pk_med = b;
+        }
+    }
+    const uint16_t h_med = (uint16_t)(pk_med - base);
+    const uint16_t h_raw = (uint16_t)(pk_v - base);
+    const uint16_t thr50 = (uint16_t)(base + h_med / 2u);
+    const uint16_t thr50r = (uint16_t)(base + h_raw / 2u);
+    const uint16_t eb = (uint16_t)(bspan / 2u + 4u);
+    const uint16_t eh = (uint16_t)(h_med / 256u);
+    const uint16_t eps = eb > eh ? eb : eh;
+    const uint16_t tmin = thr50 < thr50r ? thr50 : thr50r;
+    const uint16_t tmax = thr50 > thr50r ? thr50 : thr50r;
+    const uint16_t exc_m = bspan > 8u ? (bspan < 32u ? bspan : 32u) : 8u;
+    const uint16_t exc_f = (uint16_t)(base + exc_m);
+    const uint16_t tlo = (tmin > (uint16_t)(exc_f + eps)) ? (uint16_t)(tmin - eps) : exc_f;
+    const uint16_t thi = ((uint32_t)tmax + eps < pk_v) ? (uint16_t)(tmax + eps) : pk_v;
+
+    double f50 = 0.0, fin = 0.0, fout = 0.0, r50 = 0.0, rin = 0.0, rout = 0.0;
+    bool f50_ok = false, fin_ok = false, fout_ok = false;
+    bool r50_ok = false, rin_ok = false, rout_ok = false;
+    uint16_t prev = pk_v;
+    for (size_t j = pk_k; j > k_lo; ) {
+        j--;
+        const uint16_t s = ch5[j] & 0x0FFFu;
+        if (!fin_ok && s < thi) { fin = (double)j + (double)(thi - s) / (double)(prev - s); fin_ok = true; }
+        if (!f50_ok && s < thr50) { f50 = (double)j + (double)(thr50 - s) / (double)(prev - s); f50_ok = true; }
+        if (prev >= tlo && s < tlo) { fout = (double)j + (double)(tlo - s) / (double)(prev - s); fout_ok = true; }
+        else if (s >= tlo) fout_ok = false;
+        prev = s;
+    }
+    prev = pk_v;
+    for (size_t j = pk_k; j < k_hi; ) {
+        j++;
+        const uint16_t s = ch5[j] & 0x0FFFu;
+        if (!rin_ok && s < thi) { rin = (double)j - (double)(thi - s) / (double)(prev - s); rin_ok = true; }
+        if (!r50_ok && s < thr50) { r50 = (double)j - (double)(thr50 - s) / (double)(prev - s); r50_ok = true; }
+        if (prev >= tlo && s < tlo) { rout = (double)j - (double)(tlo - s) / (double)(prev - s); rout_ok = true; }
+        else if (s >= tlo) rout_ok = false;
+        prev = s;
+    }
+    if (!f50_ok || !fin_ok || !fout_ok || !r50_ok || !rin_ok || !rout_ok) return false;
+    const double ns = 1.0e9 / (double)rate_hz;
+    const double w50 = r50 - f50;
+    double win = rin - fin; if (win > w50) win = w50;
+    double wout = rout - fout; if (wout < w50) wout = w50;
+    *nom_ns = w50 * ns;
+    *in_ns  = win * ns;
+    *out_ns = wout * ns;
+    return true;
+}
+
+static bool ref_double_clipped_4to1_ns(const uint16_t *ch5, size_t len, uint32_t rate_hz,
+                                       size_t base_k, size_t base_n,
+                                       size_t k_lo, size_t k_hi, double *nom_ns) {
+    uint32_t sum = 0u;
+    for (size_t i = 0u; i < base_n && base_k + i < len; i++) sum += ch5[base_k + i] & 0x0FFFu;
+    const uint16_t base = (uint16_t)(sum / base_n);
+    size_t sat_lo = k_hi, sat_hi = k_lo;
+    for (size_t k = k_lo; k <= k_hi; k++) {
+        if ((ch5[k] & 0x0FFFu) >= DETECT_SAT_CODE) {
+            if (k < sat_lo) sat_lo = k;
+            if (k > sat_hi) sat_hi = k;
+        }
+    }
+    if (sat_lo >= sat_hi) return false;
+    const uint16_t l1 = (uint16_t)(base + 800u);
+    const uint16_t l2 = (uint16_t)(base + 3200u);
+    double f1 = 0.0, f2 = 0.0, r1 = 0.0, r2 = 0.0;
+    bool f1_ok = false, f2_ok = false, r1_ok = false, r2_ok = false;
+    uint16_t prev = ch5[sat_lo] & 0x0FFFu;
+    for (size_t j = sat_lo; j > k_lo; ) {
+        j--;
+        const uint16_t s = ch5[j] & 0x0FFFu;
+        if (!f2_ok && s < l2) { f2 = (double)j + (double)(l2 - s) / (double)(prev - s); f2_ok = true; }
+        if (!f1_ok && s < l1) { f1 = (double)j + (double)(l1 - s) / (double)(prev - s); f1_ok = true; }
+        prev = s;
+    }
+    prev = ch5[sat_hi] & 0x0FFFu;
+    for (size_t j = sat_hi; j < k_hi; ) {
+        j++;
+        const uint16_t s = ch5[j] & 0x0FFFu;
+        if (!r2_ok && s < l2) { r2 = (double)j - (double)(l2 - s) / (double)(prev - s); r2_ok = true; }
+        if (!r1_ok && s < l1) { r1 = (double)j - (double)(l1 - s) / (double)(prev - s); r1_ok = true; }
+        prev = s;
+    }
+    if (!f1_ok || !f2_ok || !r1_ok || !r2_ok) return false;
+    const double w1 = r1 - f1, w2 = r2 - f2;
+    const double fwhm = sqrt(0.5 * (w1 * w1 - w2 * w2));
+    *nom_ns = fwhm * (1.0e9 / (double)rate_hz);
+    return true;
+}
+
+static bool v178_float_refine_double_parity(void) {
+    static uint16_t ch5[4096];
+    const uint32_t rate = 125000u; // 8 us / sample
+    const float path_mm = 40.0f;
+
+    // 1. Unclipped suite: fast (~65 m/s), medium (~25 m/s), slow (~4.5 m/s),
+    //    low-SNR (~30 m/s, 220-code peak + deterministic +/-10 code noise),
+    //    and multi-fragment chatter (fragments = 2).
+    const struct {
+        double   fwhm_s;
+        uint16_t amp;
+        uint16_t noise;
+        uint16_t fragments;
+        uint16_t exp_q;
+    } ucases[] = {
+        {   77.0, 2200u,  0u, 1u, DQ_OK      }, // ~65 m/s fast
+        {  200.0, 2000u,  0u, 1u, DQ_OK      }, // ~25 m/s medium
+        {  700.0, 1800u,  0u, 1u, DQ_OK      }, // ~7.1 m/s slow
+        {  166.5,  500u,  6u, 1u, DQ_OK      }, // ~30 m/s low-SNR (~12% FS) with noise
+        {  150.0, 1900u,  0u, 2u, DQ_CHATTER }, // multi-fragment pass
+    };
+    for (size_t ci = 0u; ci < sizeof ucases / sizeof ucases[0]; ci++) {
+        const double fwhm_s   = ucases[ci].fwhm_s;
+        const double fall_k   = (fwhm_s * 0.90 > 80.0) ? (fwhm_s * 0.90) : 80.0;
+        const double center_k = fall_k + 0.5 * fwhm_s;
+        make_gaussian(ch5, 3840u, 120u, ucases[ci].amp, center_k, fwhm_s);
+        if (ucases[ci].noise > 0u) {
+            uint32_t rng = 0x12345678u + (uint32_t)ci * 97u;
+            for (size_t k = 0u; k < 3840u; k++) {
+                rng = rng * 1664525u + 1013904223u;
+                const int32_t d = (int32_t)(rng % (2u * ucases[ci].noise + 1u)) - (int32_t)ucases[ci].noise;
+                int32_t v = (int32_t)ch5[k] + d;
+                if (v < 0) v = 0;
+                if (v > 4095) v = 4095;
+                ch5[k] = (uint16_t)v;
+            }
+        }
+        // Realistic Schmitt trigger sits slightly newer than 50% fall and wider than FWHM.
+        const double   schmitt_fall_k = fall_k - 0.15 * fwhm_s;
+        const uint32_t cmp_us = (uint32_t)llround(fwhm_s * 1.4 * 8.0);
+        const uint64_t age_us = (uint64_t)llround(schmitt_fall_k * 8.0);
+        detect_shot_snap_t snap = {
+            .ch5 = ch5, .len = 3840u, .rate_hz = rate, .decim = 1u,
+            .t_snap_us = 100000u, .t_newest_min_us = 100000u, .t_newest_max_us = 100000u,
+        };
+        detect_shot_event_t ev;
+        memset(&ev, 0, sizeof ev);
+        ev.cmp_transit_us      = cmp_us;
+        ev.fragments           = ucases[ci].fragments;
+        ev.t_last_fall_min_us  = 100000u - age_us;
+        ev.t_last_fall_max_us  = 100000u - age_us;
+        ev.t_last_fall_est_us  = 100000u - age_us;
+        ev.t_ref_us            = 100000u;
+        ev.age_us              = age_us;
+        ev.sat_history         = (uint8_t)DETECT_SAT_HIST_KNOWN_CLEAN;
+
+        detect_shot_refined_t out;
+        (void)detect_shot_refine_event(&snap, &ev, path_mm, &out);
+        CHECK(out.quality == ucases[ci].exp_q);
+        CHECK(out.speed_valid);
+
+        const uint64_t n_span = ((uint64_t)cmp_us * rate + 500000u) / 1000000u;
+        const uint64_t k_fall = ((uint64_t)age_us * rate + 500000u) / 1000000u;
+        const uint64_t guard  = (ucases[ci].fragments > 1u) ? n_span : (n_span / 2u);
+        const size_t k_lo = (size_t)((k_fall > guard) ? (k_fall - guard) : 0u);
+        size_t k_hi = (size_t)(k_fall + n_span + guard);
+        size_t base_k = (size_t)((uint64_t)k_hi + n_span);
+        if (base_k + 256u > 3840u) { base_k = 3840u - 256u; k_hi = base_k - 1u; }
+
+        double ref_nom_ns = 0.0, ref_in_ns = 0.0, ref_out_ns = 0.0;
+        CHECK(ref_double_unclipped_fwhm_ns(ch5, 3840u, rate, base_k, 256u, k_lo, k_hi,
+                                           &ref_nom_ns, &ref_in_ns, &ref_out_ns));
+        // Parity within <= 0.25 us (250 ns) AND strict certified outward enclosure!
+        CHECK(fabs((double)out.adc_transit_ns - ref_nom_ns) <= 250.0);
+        CHECK((double)out.adc_transit_lo_ns <= ref_in_ns + 1e-6);
+        CHECK((double)out.adc_transit_hi_ns >= ref_out_ns - 1e-6);
+        const double ref_v_nom = ((double)path_mm * 1.0e6) / ref_nom_ns;
+        const double ref_v_lo  = ((double)path_mm * 1.0e6) / ref_out_ns;
+        const double ref_v_hi  = ((double)path_mm * 1.0e6) / ref_in_ns;
+        CHECK(fabs((double)out.speed_mps - ref_v_nom) <= 0.005);
+        CHECK((double)out.speed_lo_mps <= ref_v_lo + 1e-6);
+        CHECK((double)out.speed_hi_mps >= ref_v_hi - 1e-6);
+        CHECK(out.speed_lo_mps <= out.speed_mps && out.speed_mps <= out.speed_hi_mps);
+    }
+
+    // 2. Clipped 4:1 saturated pulse (~28 m/s, 6500-code synthetic peak clipped at 4095).
+    {
+        const double fwhm_s = 178.5; // ~1428 us -> ~28 m/s
+        const double center_k = 40.0 + 1.2 * fwhm_s;
+        make_gaussian(ch5, 3840u, 120u, 6500u, center_k, fwhm_s);
+        // Find actual falling 800-code crossing so cmp_transit_us / age match real Schmitt.
+        size_t fall_k = 0u, rise_k = 0u;
+        for (size_t k = 0u; k < 1000u; k++) {
+            if (!fall_k && ch5[k] >= 210u) fall_k = k;
+            if (ch5[k] >= 300u) rise_k = k;
+        }
+        const uint32_t cmp_us = (uint32_t)((rise_k - fall_k) * 8u);
+        const uint64_t age_us = (uint64_t)fall_k * 8u;
+        detect_shot_snap_t snap = {
+            .ch5 = ch5, .len = 3840u, .rate_hz = rate, .decim = 1u,
+            .t_snap_us = 100000u, .t_newest_min_us = 100000u, .t_newest_max_us = 100000u,
+        };
+        detect_shot_event_t ev;
+        memset(&ev, 0, sizeof ev);
+        ev.cmp_transit_us     = cmp_us;
+        ev.fragments          = 1u;
+        ev.t_last_fall_min_us = 100000u - age_us;
+        ev.t_last_fall_max_us = 100000u - age_us;
+        ev.t_last_fall_est_us = 100000u - age_us;
+        ev.t_ref_us           = 100000u;
+        ev.age_us             = age_us;
+        ev.sat_history        = (uint8_t)DETECT_SAT_HIST_OBSERVED_CLIPPED;
+
+        detect_shot_refined_t out;
+        (void)detect_shot_refine_event(&snap, &ev, path_mm, &out);
+        CHECK(out.quality == DQ_SATURATED);
+        CHECK(out.speed_valid && out.adc_clip_frac_q8 > 0u);
+        CHECK(out.adc_transit_lo_ns == 0u && out.adc_transit_hi_ns == 0u);
+        CHECK(out.speed_lo_mps == 0.0f && out.speed_hi_mps == 0.0f);
+
+        double ref_clip_ns = 0.0;
+        CHECK(ref_double_clipped_4to1_ns(ch5, 3840u, rate, 3584u, 256u, 0u, 1200u, &ref_clip_ns));
+        CHECK(fabs((double)out.adc_transit_ns - ref_clip_ns) <= 250.0);
+        const double ref_v = ((double)path_mm * 1.0e6) / ref_clip_ns;
+        CHECK(fabs((double)out.speed_mps - ref_v) <= 0.005);
+    }
+
+    // 3. Exact 64-bit boundary guard: huge age (> 2^24 samples) MUST fail closed
+    //    (DQ_WINDOW_CLIP | DQ_NO_CROSSING) with zero 24-bit float rounding aliasing!
+    {
+        make_gaussian(ch5, 1024u, 120u, 2000u, 150.0, 100.0);
+        detect_shot_snap_t snap = {
+            .ch5 = ch5, .len = 1024u, .rate_hz = rate, .decim = 1u,
+            .t_snap_us = 200000000000ull,
+            .t_newest_min_us = 200000000000ull,
+            .t_newest_max_us = 200000000000ull,
+        };
+        detect_shot_event_t ev;
+        memset(&ev, 0, sizeof ev);
+        ev.cmp_transit_us     = 800u;
+        ev.fragments          = 1u;
+        ev.t_last_fall_min_us = 1000u;
+        ev.t_last_fall_max_us = 1000u;
+        ev.t_last_fall_est_us = 1000u;
+        ev.t_ref_us           = 200000000000ull;
+        ev.age_us             = 199999999000ull;
+        detect_shot_refined_t out;
+        (void)detect_shot_refine_event(&snap, &ev, path_mm, &out);
+        CHECK((out.quality & (DQ_WINDOW_CLIP | DQ_NO_CROSSING)) == (DQ_WINDOW_CLIP | DQ_NO_CROSSING));
+        CHECK(!out.speed_valid);
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -3449,6 +3724,7 @@ int main(int argc, char **argv) {
         TEST(v174_rev06_streaming_sat_history_and_wrap),
         TEST(v174_mic_railed_warmup_and_clipped_hit),
         TEST(v177_fw2_mic_tracker_max_dev),
+        TEST(v178_float_refine_double_parity),
 #undef TEST
     };
     if (argc == 2) {

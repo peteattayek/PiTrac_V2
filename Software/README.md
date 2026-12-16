@@ -19,7 +19,9 @@ base `f198139`):
 
 - **Three-user least-privilege architecture:**
   - `pitrac-boardd` (`pitrac-board`) — sole serialized owner of `/dev/ttyAMA0`
-    (`921.6 kbaud` Protocol 4 UART) with kernel `SO_PEERCRED` leases, pre-write
+    (`921.6 kbaud` Protocol 5 UART + Firmware `1.74` additive opcodes
+    `0x07..0x0A`: `LINK_CAPS`, `LINK_SUP_STATUS`, `LINK_SUP_CTL`, `LINK_SHOT_EXT`,
+    alongside `LINK_SHOT_MIC` `0x06`) with kernel `SO_PEERCRED` leases, pre-write
     `fsync` ticket journal, operational safety gates, and A/B TBYB OTA
     ([`Software/boardd/README.md`](pitrac-rpi5/Software/boardd/README.md)).
   - `pitrac-camd` (`pitrac-cam`) — on-demand native V4L2/RP1-CFE dual-Mira220
@@ -34,12 +36,19 @@ base `f198139`):
     trigger backend, and `V2ShotPipeline` (cross-generation `ShotJoiner`,
     `V2PulseMatcher`, `StereoReconstructor`, same-camera Rodrigues
     `V2SpinEstimator`).
-- **Live Board 5 (`1.23`) bring-up status & firmware gate:** See
+- **Live Board 5 bring-up status & Phase 2 `r3` gate (`2026-12-16`):** See
   [`pitrac-rpi5/CAPABILITY_MATRIX.md`](pitrac-rpi5/CAPABILITY_MATRIX.md) for
-  bench-verified results (A/B TBYB OTA `1.12 → 1.23`, 20/20 dual-Mira220
-  hardware trigger pairing at `8.4 µs` mean `|dt|`, guarded 850 nm flash +
-  `YOLO26` / `SpinPredictor`) and the frozen WP0–WP6 firmware gate keeping
-  unattended detected-pass live shots honestly `BLOCKED`.
+  the frozen capability matrix (**Firmware `1.74` r2** formal independent review
+  `PASS`; Stage 1 `LIVE-once` R4 `PASS`; Phase 2 `r3` **`GO — Supervised Prototype
+  Data Collection`** with simulators off), **7c.2 formal dual-Mira220
+  logic-analyzer PASS (`4–16 ns` skew, `12/12` pairs)**, calibrated `Y12P`
+  stereo/world metrology (`0.120 px` holdout / `0.108 mm` world 3D RMS on `12°`),
+  live stereo/spin prototype shots through **`1.74`–`1.77`**, and commits
+  `cc5f844` + `6307b22` (`RAW12` linear refiner/crops, `ready_gate`, `SHORT 5×20 µs`
+  `alt_56`, `t1_a_20us`, `max_blur_px = 10.0`, 3-tier spin, 2-ball angles-only)
+  deployed on `pitrac2`, awaiting live shots after Board 5 completes a plain PSU
+  power-cycle (cold-booting bought `1.78` in Partition A over `1.77` fallback
+  in B) and OTA to **`1.79`** (already silicon-verified on Board 1 on `2026-12-16`).
 - **Upstream export & licensing provenance:** See
   [`pitrac-rpi5/UPSTREAM_SYNC.md`](pitrac-rpi5/UPSTREAM_SYNC.md).
 
@@ -75,14 +84,16 @@ establish compatibility with every kernel or module revision.
 
 Two license boundaries apply under `Software/` (see [`../LICENSING.md`](../LICENSING.md)):
 
-- **`Software/camera-comparison/`** and this overview document are
-  **GPL-3.0-or-later** ([`../LICENSE`](../LICENSE)). Third-party drivers and
-  tools retain their own licenses.
-- **`Software/pitrac-rpi5/`** mirrors upstream `PiTracLM/PiTrac` and is
-  **GPL-2.0-only** ([`pitrac-rpi5/LICENSE`](pitrac-rpi5/LICENSE)), with an
-  explicit owner-approved dual license (`GPL-2.0-only OR GPL-3.0-or-later`)
-  exclusively on the packaging copy of `pitrac_link.py`
-  ([`pitrac-rpi5/UPSTREAM_SYNC.md`](pitrac-rpi5/UPSTREAM_SYNC.md)). Runtime ML
+- **`Software/camera-comparison/`**, standalone **`Software/pitrac-rpi5/Software/boardd/**`**
+  (including `pitrac_link.py`, isolated behind `/run/pitrac-boardd/board.sock`
+  AF_UNIX IPC), standalone **`Software/pitrac-rpi5/Software/LMSourceCode/ImageProcessing/CameraTools/raw12_charuco_calibrator.py`**,
+  and this overview document are strictly **`GPL-3.0-or-later`**
+  ([`../LICENSE`](../LICENSE)). Third-party drivers and tools retain their own licenses.
+- **`Software/pitrac-rpi5/`** upstream-linked binaries and modules (`pitrac_lm`,
+  `pitrac_v4_camd`, `Software/pitrac-rpi5/Software/web-server/`, and
+  `Software/pitrac-rpi5/packaging/`) mirror upstream `PiTracLM/PiTrac` and remain
+  strictly **`GPL-2.0-only`** ([`pitrac-rpi5/LICENSE`](pitrac-rpi5/LICENSE); see
+  [`pitrac-rpi5/UPSTREAM_SYNC.md`](pitrac-rpi5/UPSTREAM_SYNC.md)). Runtime ML
   weights are not committed to this repository and remain governed by
   [`pitrac-rpi5/LICENSE.MODEL.md`](pitrac-rpi5/LICENSE.MODEL.md).
 

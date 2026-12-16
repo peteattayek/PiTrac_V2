@@ -208,10 +208,8 @@ later (`BENCH_P8_PI.md` §8.7).
    again. Optional while the board is in BOOTSEL: `picotool info -a`, for the die revision.
 4. Copy the image onto the `RP2350` drive **by path**: `Copy-Item <image> E:\`, with that
    drive's letter.
-   - The image: r5 (`build\pitrac.uf2`, `Oct 20 2026 14:59:52`, version 1.1).
-   - Which image a board then runs its bring-up on is settled per board (`PROGRESS.md`
-     §10). 1.7 is the candidate: board 1 passed `BENCH_P8_PI.md` §8.9b with it on
-     2026-11-12.
+   - Use the current image settled in `PROGRESS.md` §0 and §10 (e.g. FW `1.79` as of
+     `2026-12-16`; originally `r5` `Oct 20 2026 14:59:52` / `1.7` at protocol writing).
    - It goes into **partition B**, the boot ROM's rule for the first image after the table.
    - **If this PC blocks writes to the drive,** use `picotool load -p 1 -v -x <image>` instead
      (`HANDOFF.md` §4). Do not use `picotool load` then `reboot -u`: that leaves the image
@@ -1752,10 +1750,9 @@ Step 13.4 is the sheet that travels with the board. Condensed from `BENCH_P8_PI.
   `%USERPROFILE%\.pico-sdk\picotool\2.3.0\picotool\picotool.exe`.
 - **Files:**
   - `build_hang\pitrac.uf2`, a test image that never buys itself, on purpose;
-  - the shipping image: **1.7**, `build_v1.7\pitrac.uf2`, built 2026-11-11 (`built : Nov 11
-    2026 16:41:14`, UF2 SHA256 `CCB7B931…BA15087B`). **Independent review PASS**
-    (`PROGRESS.md` §10; nonblocking wording note V17-N1). On board 1 since
-    2026-11-12, by an update from the Pi (`BENCH_P8_PI.md` §8.9b PASS). 1.6 failed its review (V16-F1) and is never loaded.
+  - the shipping image: use the current image in `PROGRESS.md` §0/§10 (e.g. FW `1.79` as of
+    `2026-12-16`; the historical Board 4 example below used **1.7**, `build_v1.7\pitrac.uf2`,
+    `Nov 11 2026 16:41:14`, UF2 SHA256 `CCB7B931…BA15087B`). 1.6 failed its review (V16-F1) and is never loaded.
 - **Board 4 shipped on 1.5** (partition A, with r5 in B). It takes 1.7 by this step, or as an
   update from the Pi (`pitrac-link update`).
 
@@ -1909,9 +1906,8 @@ the threshold applies from 1.7.
 >   board's switch says.
 > - **Tape over SW2 (RUN).** Any reset of the board's microcontroller cuts the Pi's power
 >   instantly: SW2, an SWD debugger, `reset force`, `bootsel force`. Plain `reset` and
->   `bootsel` have guards, but keep both commands out of Pi startup until a corrected
->   reviewed image is installed (`PROGRESS.md` §10). Rejected 1.10 still has a 50 ms
->   check-to-reset window; 1.11 (software confirm PASS; hardware acceptance pending) checks again just before the reset. Wait for PI_BOOTING or RUNNING before requesting normal `off`.
+>   `bootsel` have guards from `1.11` onward (see `PROGRESS.md` §0/§10 for the current image);
+>   wait for PI_BOOTING or RUNNING before requesting normal `off`.
 > - **The first time only, before the Pi is ever powered:**
 >   - clip a DMM across R39, the 1 kΩ 0402 about 25 mm from J8 toward the microcontroller,
 >     with the power off;
@@ -1958,14 +1954,10 @@ the threshold applies from 1.7.
 >   so with the camera unpowered that side is dead and the module passes nothing. (An earlier
 >   copy of this sheet asked for a 1.8 V high on A1 with no camera: that cannot happen.) The
 >   first check needs the camera powered by its Pi; it goes with `BENCH_P5_P7_MIC_CAMERA.md` 7c.
-> - The camera handshake (image 1.5 on) [has / has not] run on a bench yet.
+> - The camera handshake (image 1.5+, dual-Mira220 `7c.2` PASS on Board 5 2026-12-09) [has / has not] run on this board yet.
 >
 > **Strobe**
-> - **Every strobe firing is refused while a Pi is present** (this firmware). Strobe work is
->   done from the USB CLI, with J8 empty.
->   - A corrected image lifts this only after independent review and board 1's
->     `BENCH_P8_PI.md` §8.10 pass (`PROGRESS.md` §10). It comes as an update with
->     its own instructions; rejected 1.8, 1.9 and 1.10 are not that update.
+> - **Strobe firing with a Pi present:** refused before `1.11`; lifted from `1.11` onward (`BENCH_P8_PI.md` §8.10; current firmware in `PROGRESS.md` §0/§10). Without a live-admitted image, keep strobe work on the USB CLI with J8 empty.
 > - J3 (the LED bank, 36 V): connect and disconnect it only with the PSU and USB off.
 > - Probe grounds go on GND, never on J3 pin 2 (the LED return) or TP5.
 > - **Live current:**

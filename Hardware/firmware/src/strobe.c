@@ -213,7 +213,7 @@ static void engine_reset(void) {
 // polling up to 100 us before quarantining s_dma_unsafe = true.
 static bool engine_dma_nb_poll(void) {
     if (!s_strobe_dma_stopping) return !s_dma_unsafe;
-    dma_stop_t st = { true, false, false };
+    dma_stop_t st = { true, false, false, 0u };
     if (s_dma >= 0 && !dma_stop_nb_poll((uint)s_dma, &st)) {
         if (time_us_64() - s_strobe_dma_stop_t0_us < 100u) return false;
         s_dma_unsafe          = true;

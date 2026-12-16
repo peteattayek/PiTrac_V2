@@ -248,7 +248,7 @@ void dma_channel_configure(uint ch, const dma_channel_config *c, volatile void *
     (void)ch; (void)c; (void)w; (void)r;
     if (trig) g_pio_tx[0][0] = n < 8u ? n : 8u;
 }
-dma_stop_t dma_stop_safely(unsigned ch) { (void)ch; dma_stop_t s = { true, false, false }; return s; }
+dma_stop_t dma_stop_safely(unsigned ch) { (void)ch; dma_stop_t s = { true, false, false, 0u }; return s; }
 
 // Power, fault, ADC, detect stand-ins
 static bool         g_rails = true;
@@ -310,7 +310,7 @@ bool adc_ring_nb_stop_pending(void) { return false; }
 void adc_engine_ensure_idle_nb(void) { adc_engine_set_mode(ADC_MODE_IDLE); }
 void adc_engine_service(void) {}
 void dma_stop_nb_begin(unsigned ch) { (void)ch; }
-bool dma_stop_nb_poll(unsigned ch, dma_stop_t *o) { (void)ch; if (o) { o->completed = true; o->read_error = false; o->write_error = false; } return true; }
+bool dma_stop_nb_poll(unsigned ch, dma_stop_t *o) { (void)ch; if (o) { o->completed = true; o->read_error = false; o->write_error = false; o->remaining = 0u; } return true; }
 size_t adc_ring_nb_copy(unsigned c, uint64_t t, uint16_t *d, size_t n, bool *o, uint64_t *s, size_t *w) {
     (void)c; (void)t; (void)d; (void)n; if (o) *o = false; if (s) *s = 0u; if (w) *w = 0u; return 0u;
 }
@@ -2060,6 +2060,74 @@ static bool v174_rev07_custom_cli_and_mic_only_t1a(void) {
     return true;
 }
 
+// 1.78 Task 3: Verify per-stage trigger-to-launch timing line in `shot last`,
+// `shot`, and `shot stat`, plus `allowed_while_live()` admitting `shot stat`.
+static bool v178_cli_stage_timing_and_shot_stat(void) {
+    boot_all();
+    run_cli("shot");
+    CHECK(strstr(g_out, "shot stage : none") != NULL);
+
+    char *a_stat[] = { "shot", "stat" };
+    CHECK(allowed_while_live(2, a_stat));
+
+    run_cli("beam on");
+    run_cli("beam duty 5");
+    run_cli("shot arm");
+    CHECK(shot_state() == SHOT_ARMED);
+
+    memset(&g_det_ev_next, 0, sizeof g_det_ev_next);
+    g_det_ev_next.seq                 = 1u;
+    g_det_ev_next.t_last_fall_min_us  = g_now_us - 90u;
+    g_det_ev_next.t_last_fall_max_us  = g_now_us - 80u;
+    g_det_ev_next.t_last_fall_est_us  = g_now_us - 85u;
+    g_det_ev_next.fall_uncertainty_us = 10u;
+    g_det_ev_next.t_ref_us            = g_now_us;
+    g_det_ev_next.age_us              = 80u;
+    g_det_ev_next.cmp_transit_us      = 980u;
+    g_det_ev_next.fragments           = 1u;
+    g_det_ev_pending                  = true;
+    shot_step();
+    CHECK(shot_state() == SHOT_CAM_WAIT);
+
+    g_pio_rx[1][0][0] = 0u; g_pio_rx_n[1][0] = 1u;
+    shot_step();
+    g_pio_pc[0][0] = 32u - strobe_burst_program.length;
+    g_pio_irq[0] |= 1u;
+    shot_step();
+    g_pio_rx[1][0][0] = CAM_WORD_END; g_pio_rx_n[1][0] = 1u;
+    for (int i = 0; i < 8 && shot_state() != SHOT_IDLE; i++) shot_step();
+    CHECK(shot_state() == SHOT_IDLE);
+
+    run_cli("shot last");
+    CHECK(strstr(g_out, "  stage  : snap=") != NULL &&
+          strstr(g_out, " burst=") != NULL &&
+          strstr(g_out, " refine=") != NULL &&
+          strstr(g_out, " plan=") != NULL &&
+          strstr(g_out, " arm_cam=") != NULL &&
+          strstr(g_out, " gap=") != NULL &&
+          strstr(g_out, " total=") != NULL);
+
+    run_cli("shot stat");
+    CHECK(strstr(g_out, "shot stage : #1 snap=") != NULL &&
+          strstr(g_out, " arm_cam=") != NULL &&
+          strstr(g_out, " total=") != NULL);
+    run_cli("shot");
+    CHECK(strstr(g_out, "shot stage : #1 snap=") != NULL);
+
+    // A bench-only camera handshake never ran the detection/analysis stages.
+    // It must neither inherit #1 nor report a new, all-zero measurement.
+    shot_test_req_t req = { .timeout_us = 4000u, .hold_us = 1500u };
+    CHECK(shot_test_start(&req, NULL));
+    g_pio_rx[1][0][0] = 0u; g_pio_rx_n[1][0] = 1u;
+    shot_step();
+    g_pio_rx[1][0][0] = CAM_WORD_END; g_pio_rx_n[1][0] = 1u;
+    for (int i = 0; i < 8 && shot_state() != SHOT_IDLE; i++) shot_step();
+    CHECK(shot_state() == SHOT_IDLE && shot_last_ref()->test && shot_last_ref()->seq == 2u);
+    run_cli("shot stat");
+    CHECK(strstr(g_out, "shot stage : none") != NULL);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -2082,6 +2150,7 @@ int main(int argc, char **argv) {
         TEST(v173_custom_tail_admission),
         TEST(v173_unrepresentable_numeric_tokens),
         TEST(v174_rev07_custom_cli_and_mic_only_t1a),
+        TEST(v178_cli_stage_timing_and_shot_stat),
 #undef TEST
     };
     if (argc == 2) {

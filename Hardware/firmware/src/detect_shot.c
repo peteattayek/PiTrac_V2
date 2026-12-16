@@ -804,6 +804,9 @@ static float flank_band_weight(uint16_t v, uint16_t pk_med,
 // older/rising flank [pk_k+1 .. seg_hi]). Over stride `d = max(3, round(0.06*span))`,
 // each flank pair `(j, j + dir*d)` contributes `min(wb(j), wb(j_out)) * ws(drop)`
 // where `ws` ramps linearly from 1 (flat/non-dropping) to 0 at `slope_ref`.
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
 static float flank_flatness_score(const uint16_t *ch5, size_t seg_lo, size_t seg_hi,
                                   size_t pk_k, int dir, size_t stride,
                                   uint16_t pk_med, uint16_t top_lo, uint16_t top_hi,
@@ -870,25 +873,243 @@ static inline void clip_shelf_observe(clip_shelf_t *s, uint16_t v, uint16_t l1,
     }
 }
 
-static inline bool clip_shelf_ok(size_t samples, double limb_width,
+static inline bool clip_shelf_ok(size_t samples, float limb_width,
                                  uint16_t level_span, uint16_t noise) {
     if (samples <= 1u) return true;
     // For a Gaussian sampled between 4:1 levels with the required saturation
     // headroom, slope throughout the band is > 1/4 of its mean slope. Allow
     // the anchor deadband, endpoint noise and ADC quantization before vetoing
     // a prolonged shelf. The permitted run grows with slower/wider limbs.
-    return (double)(samples - 1u) * level_span <=
-           4.0 * limb_width * (2.0 * noise + 2.0);
+    return (float)(samples - 1u) * (float)level_span <=
+           4.0f * limb_width * (2.0f * (float)noise + 2.0f);
 }
 
-static bool rational_width_pq(size_t r_idx, uint16_t r_num, uint16_t r_den,
-                              size_t f_idx, uint16_t f_num, uint16_t f_den,
+// Exact 64x64 -> 128-bit product for overflow-free rational compare (zero uldivmod).
+static inline void mul_u64_u64(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo) {
+    const uint64_t a0 = (uint32_t)a, a1 = a >> 32;
+    const uint64_t b0 = (uint32_t)b, b1 = b >> 32;
+    const uint64_t p00 = a0 * b0;
+    const uint64_t p01 = a0 * b1;
+    const uint64_t p10 = a1 * b0;
+    const uint64_t p11 = a1 * b1;
+    const uint64_t mid = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
+    *lo = (p00 & 0xFFFFFFFFull) | (mid << 32);
+    *hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+
+// Exact rational comparison p1/q1 > p2/q2 for positive p1,q1,p2,q2 without
+// double or 64-bit overflow.
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static bool rational_gt_i64(int64_t p1, int64_t q1, int64_t p2, int64_t q2) {
+    uint64_t h1, l1, h2, l2;
+    mul_u64_u64((uint64_t)p1, (uint64_t)q2, &h1, &l1);
+    mul_u64_u64((uint64_t)p2, (uint64_t)q1, &h2, &l2);
+    return (h1 != h2) ? (h1 > h2) : (l1 > l2);
+}
+
+// Hardware-VFP positive rational p/q -> float (q <= 4095^2 < 2^24 exact in float;
+// p < 2^40 splits into two exact < 2^24 hardware vcvt.f32.u32 terms, bit-identical
+// to (float)p with zero __aeabi_l2f library calls).
+static inline float pq_to_f32(int64_t p, int64_t q) {
+    const uint64_t up = (uint64_t)p;
+    const float pf = (up < (1ull << 40))
+                   ? ((float)(uint32_t)(up >> 16) * 65536.0f + (float)(uint32_t)(up & 0xFFFFu))
+                   : ((float)(uint32_t)(up >> 32) * 4294967296.0f + (float)(uint32_t)up);
+    return pf / (float)(uint32_t)q;
+}
+
+// Exact IEEE-754 binary32 outward ULP step for positive finite floats (single
+// helper replaces out-of-line libm nextafterf calls & inlined boilerplate).
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static float f32_step_pos(float x, int32_t delta) {
+    if (!isfinite(x)) return x;
+    if (delta < 0 && x <= 0.0f) return x;
+    if (delta > 0 && x < 0.0f) return x;
+    uint32_t u;
+    memcpy(&u, &x, sizeof u);
+    if (delta < 0) {
+        const uint32_t step = (uint32_t)(-delta);
+        u = (u > step) ? (u - step) : 0u;
+    } else {
+        const uint32_t step = (uint32_t)delta;
+        u = (u < 0x7F800000u - step) ? (u + step) : 0x7F800000u;
+    }
+    memcpy(&x, &u, sizeof x);
+    return x;
+}
+
+typedef struct {
+    size_t   idx;
+    uint16_t num, den;
+    bool     ok;
+} flank_cross_t;
+
+static inline void cross_first(flank_cross_t *c, size_t j, uint16_t prev_s,
+                               uint16_t sj, uint16_t thr) {
+    if (!c->ok && sj < thr) {
+        c->idx = j;
+        c->num = (prev_s > sj) ? (uint16_t)(thr - sj) : 0u;
+        c->den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
+        c->ok  = true;
+    }
+}
+
+static inline void cross_outer(flank_cross_t *c, size_t j, uint16_t prev_s,
+                               uint16_t sj, uint16_t thr) {
+    if (prev_s >= thr && sj < thr) {
+        c->idx = j;
+        c->num = (prev_s > sj) ? (uint16_t)(thr - sj) : 0u;
+        c->den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
+        c->ok  = true;
+    } else if (sj >= thr) {
+        c->ok = false;
+    }
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static float cross_to_f32(const flank_cross_t *c, int dir, size_t fallback) {
+    if (!c->ok) return (float)fallback;
+    const float frac = (float)c->num / (float)c->den;
+    return (dir < 0) ? ((float)c->idx + frac) : ((float)c->idx - frac);
+}
+
+typedef struct {
+    flank_cross_t c2_in, c2, c2_out;
+    flank_cross_t cmid;
+    flank_cross_t c1_in, c1, c1_out;
+    size_t        shelf_longest;
+} clip_flank_res_t;
+
+typedef struct {
+    uint16_t thr_l1, thr_l1_lo, thr_l1_hi;
+    uint16_t thr_lmid;
+    uint16_t thr_l2, thr_l2_lo, thr_l2_hi;
+    uint16_t flank_rev_tol, dip_tol;
+} clip_flank_thr_t;
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void scan_clipped_flank(const uint16_t *ch5, size_t start_k, size_t end_k,
+                               size_t seg_bound, int dir, uint16_t pk_v,
+                               const clip_flank_thr_t *t, bool *unimodal,
+                               uint32_t *scan_ops, clip_flank_res_t *out) {
+    memset(out, 0, sizeof *out);
+    out->c2_in.idx = out->c2.idx = out->cmid.idx = out->c1_in.idx = out->c1.idx = start_k;
+    out->c2_out.idx = out->c1_out.idx = end_k;
+    out->c2_in.den = out->c2.den = out->c2_out.den = out->cmid.den = 1u;
+    out->c1_in.den = out->c1.den = out->c1_out.den = 1u;
+
+    clip_shelf_t shelf = {0};
+    uint16_t run_min = pk_v;
+    uint16_t prev_s  = read_ch5(ch5, start_k, scan_ops) & 0x0FFFu;
+    size_t j = start_k;
+    while ((dir < 0) ? (j > end_k) : (j < end_k)) {
+        j = (dir < 0) ? (j - 1u) : (j + 1u);
+        const uint16_t sj = read_ch5(ch5, j, scan_ops) & 0x0FFFu;
+        clip_shelf_observe(&shelf, sj, t->thr_l1, t->thr_l2, t->flank_rev_tol);
+        if ((dir < 0) ? (j >= seg_bound) : (j <= seg_bound)) {
+            if (sj < run_min) {
+                run_min = sj;
+            } else {
+                const uint16_t tol = (sj >= t->thr_l1_lo && prev_s <= t->thr_l2_hi)
+                                   ? t->flank_rev_tol : t->dip_tol;
+                if ((uint32_t)sj > (uint32_t)run_min + (uint32_t)tol) *unimodal = false;
+            }
+        }
+        cross_first(&out->c2_in,  j, prev_s, sj, t->thr_l2_hi);
+        cross_first(&out->c2,     j, prev_s, sj, t->thr_l2);
+        cross_outer(&out->c2_out, j, prev_s, sj, t->thr_l2_lo);
+        cross_first(&out->cmid,   j, prev_s, sj, t->thr_lmid);
+        cross_first(&out->c1_in,  j, prev_s, sj, t->thr_l1_hi);
+        cross_first(&out->c1,     j, prev_s, sj, t->thr_l1);
+        cross_outer(&out->c1_out, j, prev_s, sj, t->thr_l1_lo);
+        prev_s = sj;
+    }
+    out->shelf_longest = shelf.longest;
+}
+
+typedef struct {
+    flank_cross_t c75, c_in, c50, c_out, c25, c625;
+} unclip_flank_res_t;
+
+typedef struct {
+    uint16_t thr_75, thr_hi, thr_50, thr_lo, thr_25, thr_625;
+    uint16_t dip_tol;
+} unclip_flank_thr_t;
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void scan_unclipped_flank(const uint16_t *ch5, size_t pk_k, size_t end_k,
+                                 size_t seg_bound, int dir, uint16_t pk_v,
+                                 const unclip_flank_thr_t *t, bool *unimodal,
+                                 uint32_t *scan_ops, unclip_flank_res_t *out) {
+    memset(out, 0, sizeof *out);
+    out->c75.idx = out->c_in.idx = out->c50.idx = pk_k;
+    out->c_out.idx = out->c25.idx = out->c625.idx = end_k;
+    out->c75.den = out->c_in.den = out->c50.den = out->c_out.den = out->c25.den = out->c625.den = 1u;
+
+    uint16_t run_min = pk_v;
+    uint16_t prev_s  = pk_v;
+    size_t j = pk_k;
+    while ((dir < 0) ? (j > end_k) : (j < end_k)) {
+        j = (dir < 0) ? (j - 1u) : (j + 1u);
+        const uint16_t sj = read_ch5(ch5, j, scan_ops) & 0x0FFFu;
+        if ((dir < 0) ? (j >= seg_bound) : (j <= seg_bound)) {
+            if (sj < run_min) run_min = sj;
+            else if ((uint32_t)sj > (uint32_t)run_min + (uint32_t)t->dip_tol) *unimodal = false;
+        }
+        cross_first(&out->c75,   j, prev_s, sj, t->thr_75);
+        cross_first(&out->c_in,  j, prev_s, sj, t->thr_hi);
+        cross_first(&out->c50,   j, prev_s, sj, t->thr_50);
+        cross_outer(&out->c_out, j, prev_s, sj, t->thr_lo);
+        cross_first(&out->c25,   j, prev_s, sj, t->thr_25);
+        cross_first(&out->c625,  j, prev_s, sj, t->thr_625);
+        prev_s = sj;
+    }
+}
+
+// Exact comparisons of fractional sample crossings (idx + num/den or
+// idx - num/den, den > 0) against wide uint64_t bounds without 24-bit float
+// rounding of the 64-bit boundary.
+static inline bool frac_add_lt_u64(size_t idx, uint16_t num, uint16_t den, uint64_t bound) {
+    if ((uint64_t)idx >= bound) return false;
+    const uint64_t gap = bound - (uint64_t)idx;
+    if (gap > 0xFFFFu) return true;
+    return (uint64_t)num < gap * (uint64_t)den;
+}
+
+static inline bool frac_add_gt_u64(size_t idx, uint16_t num, uint16_t den, uint64_t bound) {
+    if ((uint64_t)idx > bound) return true;
+    const uint64_t gap = bound - (uint64_t)idx;
+    if (gap > 0xFFFFu) return false;
+    return (uint64_t)num > gap * (uint64_t)den;
+}
+
+static inline bool frac_sub_lt_u64(size_t idx, uint16_t num, uint16_t den, uint64_t bound) {
+    if ((uint64_t)idx < bound) return true;
+    const uint64_t gap = (uint64_t)idx - bound;
+    if (gap > 0xFFFFu) return false;
+    return (uint64_t)num > gap * (uint64_t)den;
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static bool rational_width_pq(const flank_cross_t *r, const flank_cross_t *f,
                               int64_t *p_out, int64_t *q_out) {
-    if (r_den == 0u || f_den == 0u || r_idx < f_idx) return false;
-    const int64_t q = (int64_t)r_den * (int64_t)f_den;
-    const int64_t p = ((int64_t)r_idx - (int64_t)f_idx) * q
-                    - (int64_t)r_num * (int64_t)f_den
-                    - (int64_t)f_num * (int64_t)r_den;
+    if (!r->ok || !f->ok || r->den == 0u || f->den == 0u || r->idx < f->idx) return false;
+    const int64_t q = (int64_t)r->den * (int64_t)f->den;
+    const int64_t p = ((int64_t)r->idx - (int64_t)f->idx) * q
+                    - (int64_t)r->num * (int64_t)f->den
+                    - (int64_t)f->num * (int64_t)r->den;
     if (p <= 0) return false;
     *p_out = p;
     *q_out = q;
@@ -1096,10 +1317,13 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
     size_t   win_seg_hi      = k_lo;
     uint16_t win_sat         = 0u;
     uint16_t win_sat_span    = 0u;
-    double   win_sat_mid_d   = 0.0;
-    double   win_rise_d      = 0.0;
-    double   win_fall_d      = 0.0;
-    double   win_span_d      = 0.0;
+    float    win_sat_mid_f   = 0.0f;
+    float    win_rise_f      = 0.0f;
+    float    win_fall_f      = 0.0f;
+    float    win_span_f      = 0.0f;
+    size_t   win_rise_idx    = k_lo;
+    uint16_t win_rise_num    = 0u;
+    uint16_t win_rise_den    = 1u;
     int64_t  win_p50         = 0, win_q50  = 1;
     int64_t  win_pin         = 0, win_qin  = 1;
     int64_t  win_pout        = 0, win_qout = 1;
@@ -1200,185 +1424,50 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
             }
 
             const uint16_t thr_l1    = (uint16_t)(baseline + l1_delta);
-            const uint16_t thr_l1_lo = (uint16_t)(thr_l1 - eps1);
-            const uint16_t thr_l1_hi = (uint16_t)(thr_l1 + eps1);
-            const uint16_t thr_lmid  = (uint16_t)(baseline + l1_delta * 2u);
             const uint16_t thr_l2    = (uint16_t)(baseline + l2_delta);
-            const uint16_t thr_l2_lo = (uint16_t)(thr_l2 - eps2);
-            const uint16_t thr_l2_hi = (uint16_t)(thr_l2 + eps2);
             // Scale limb reversal tolerance to empirical baseline peak-to-peak
             // noise (0 on noiseless waves, capped at 24 codes) so genuine limb
             // reversals fail closed while real 125 ksps slow clipped balls with
             // normal +/-2..4 code SAR noise do not suffer 100% false rejection.
             const uint16_t flank_rev_tol = (base_span < 24u) ? base_span : 24u;
+            const clip_flank_thr_t ct = {
+                .thr_l1        = thr_l1,
+                .thr_l1_lo     = (uint16_t)(thr_l1 - eps1),
+                .thr_l1_hi     = (uint16_t)(thr_l1 + eps1),
+                .thr_lmid      = (uint16_t)(baseline + l1_delta * 2u),
+                .thr_l2        = thr_l2,
+                .thr_l2_lo     = (uint16_t)(thr_l2 - eps2),
+                .thr_l2_hi     = (uint16_t)(thr_l2 + eps2),
+                .flank_rev_tol = flank_rev_tol,
+                .dip_tol       = dip_tol,
+            };
 
             bool unimodal = !sat_broken;
-            clip_shelf_t shelf = {0};
 
             // Newer-side (falling flank) scan: sat_lo down to fall_scan_lo.
             const size_t fall_scan_lo = (seg_lo > k_lo) ? (seg_lo - 1u) : k_lo;
-            bool     f2_in_ok = false, f2_ok = false, f2_out_ok = false;
-            bool     fmid_ok  = false;
-            bool     f1_in_ok = false, f1_ok = false, f1_out_ok = false;
-            size_t   f2_in_idx = sat_lo, f2_idx = sat_lo, f2_out_idx = fall_scan_lo;
-            size_t   fmid_idx  = sat_lo;
-            size_t   f1_in_idx = sat_lo, f1_idx = sat_lo, f1_out_idx = fall_scan_lo;
-            uint16_t f2_in_num = 0u, f2_in_den = 1u, f2_num = 0u, f2_den = 1u, f2_out_num = 0u, f2_out_den = 1u;
-            uint16_t fmid_num  = 0u, fmid_den  = 1u;
-            uint16_t f1_in_num = 0u, f1_in_den = 1u, f1_num = 0u, f1_den = 1u, f1_out_num = 0u, f1_out_den = 1u;
-            double   f2_d = (double)sat_lo, fmid_d = (double)sat_lo, f1_d = (double)sat_lo;
-            uint16_t run_min = pk_v;
-            uint16_t prev_s  = read_ch5(snap->ch5, sat_lo, &scan_ops) & 0x0FFFu;
-            for (size_t j = sat_lo; j > fall_scan_lo; ) {
-                j--;
-                const uint16_t sj = read_ch5(snap->ch5, j, &scan_ops) & 0x0FFFu;
-                clip_shelf_observe(&shelf, sj, thr_l1, thr_l2, flank_rev_tol);
-                if (j >= seg_lo) {
-                    if (sj < run_min) {
-                        run_min = sj;
-                    } else {
-                        const uint16_t tol = (sj >= thr_l1_lo && prev_s <= thr_l2_hi)
-                                           ? flank_rev_tol : dip_tol;
-                        if ((uint32_t)sj > (uint32_t)run_min + (uint32_t)tol) unimodal = false;
-                    }
-                }
-                if (!f2_in_ok && sj < thr_l2_hi) {
-                    f2_in_idx = j;
-                    f2_in_num = (prev_s > sj) ? (uint16_t)(thr_l2_hi - sj) : 0u;
-                    f2_in_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                    f2_in_ok  = true;
-                }
-                if (!f2_ok && sj < thr_l2) {
-                    f2_idx = j;
-                    f2_num = (prev_s > sj) ? (uint16_t)(thr_l2 - sj) : 0u;
-                    f2_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                    f2_d   = (double)f2_idx + (double)f2_num / (double)f2_den;
-                    f2_ok  = true;
-                }
-                if (prev_s >= thr_l2_lo && sj < thr_l2_lo) {
-                    f2_out_idx = j;
-                    f2_out_num = (prev_s > sj) ? (uint16_t)(thr_l2_lo - sj) : 0u;
-                    f2_out_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                    f2_out_ok  = true;
-                } else if (sj >= thr_l2_lo) {
-                    f2_out_ok = false;
-                }
-                if (!fmid_ok && sj < thr_lmid) {
-                    fmid_idx = j;
-                    fmid_num = (prev_s > sj) ? (uint16_t)(thr_lmid - sj) : 0u;
-                    fmid_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                    fmid_d   = (double)fmid_idx + (double)fmid_num / (double)fmid_den;
-                    fmid_ok  = true;
-                }
-                if (!f1_in_ok && sj < thr_l1_hi) {
-                    f1_in_idx = j;
-                    f1_in_num = (prev_s > sj) ? (uint16_t)(thr_l1_hi - sj) : 0u;
-                    f1_in_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                    f1_in_ok  = true;
-                }
-                if (!f1_ok && sj < thr_l1) {
-                    f1_idx = j;
-                    f1_num = (prev_s > sj) ? (uint16_t)(thr_l1 - sj) : 0u;
-                    f1_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                    f1_d   = (double)f1_idx + (double)f1_num / (double)f1_den;
-                    f1_ok  = true;
-                }
-                if (prev_s >= thr_l1_lo && sj < thr_l1_lo) {
-                    f1_out_idx = j;
-                    f1_out_num = (prev_s > sj) ? (uint16_t)(thr_l1_lo - sj) : 0u;
-                    f1_out_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                    f1_out_ok  = true;
-                } else if (sj >= thr_l1_lo) {
-                    f1_out_ok = false;
-                }
-                prev_s = sj;
-            }
+            clip_flank_res_t cf;
+            scan_clipped_flank(snap->ch5, sat_lo, fall_scan_lo, seg_lo, -1,
+                               pk_v, &ct, &unimodal, &scan_ops, &cf);
 
-            if (!f1_ok || f1_d < (double)fall_lo64 || f1_d > (double)fall_hi64) {
+            if (!cf.c1.ok ||
+                frac_add_lt_u64(cf.c1.idx, cf.c1.num, cf.c1.den, fall_lo64) ||
+                frac_add_gt_u64(cf.c1.idx, cf.c1.num, cf.c1.den, fall_hi64)) {
                 continue;
             }
 
-            const size_t fall_shelf = shelf.longest;
-            shelf = (clip_shelf_t){0};
-
             // Older-side (rising flank) scan: sat_hi up to rise_scan_hi.
             const size_t rise_scan_hi = (seg_hi < k_hi) ? (seg_hi + 1u) : k_hi;
-            bool     r2_in_ok = false, r2_ok = false, r2_out_ok = false;
-            bool     rmid_ok  = false;
-            bool     r1_in_ok = false, r1_ok = false, r1_out_ok = false;
-            size_t   r2_in_idx = sat_hi, r2_idx = sat_hi, r2_out_idx = rise_scan_hi;
-            size_t   rmid_idx  = sat_hi;
-            size_t   r1_in_idx = sat_hi, r1_idx = sat_hi, r1_out_idx = rise_scan_hi;
-            uint16_t r2_in_num = 0u, r2_in_den = 1u, r2_num = 0u, r2_den = 1u, r2_out_num = 0u, r2_out_den = 1u;
-            uint16_t rmid_num  = 0u, rmid_den  = 1u;
-            uint16_t r1_in_num = 0u, r1_in_den = 1u, r1_num = 0u, r1_den = 1u, r1_out_num = 0u, r1_out_den = 1u;
-            double   r2_d = (double)sat_hi, rmid_d = (double)sat_hi, r1_d = (double)sat_hi;
-            run_min = pk_v;
-            prev_s  = read_ch5(snap->ch5, sat_hi, &scan_ops) & 0x0FFFu;
-            for (size_t j = sat_hi; j < rise_scan_hi; ) {
-                j++;
-                const uint16_t sj = read_ch5(snap->ch5, j, &scan_ops) & 0x0FFFu;
-                clip_shelf_observe(&shelf, sj, thr_l1, thr_l2, flank_rev_tol);
-                if (j <= seg_hi) {
-                    if (sj < run_min) {
-                        run_min = sj;
-                    } else {
-                        const uint16_t tol = (sj >= thr_l1_lo && prev_s <= thr_l2_hi)
-                                           ? flank_rev_tol : dip_tol;
-                        if ((uint32_t)sj > (uint32_t)run_min + (uint32_t)tol) unimodal = false;
-                    }
-                }
-                if (!r2_in_ok && sj < thr_l2_hi) {
-                    r2_in_idx = j;
-                    r2_in_num = (prev_s > sj) ? (uint16_t)(thr_l2_hi - sj) : 0u;
-                    r2_in_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                    r2_in_ok  = true;
-                }
-                if (!r2_ok && sj < thr_l2) {
-                    r2_idx = j;
-                    r2_num = (prev_s > sj) ? (uint16_t)(thr_l2 - sj) : 0u;
-                    r2_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                    r2_d   = (double)r2_idx - (double)r2_num / (double)r2_den;
-                    r2_ok  = true;
-                }
-                if (prev_s >= thr_l2_lo && sj < thr_l2_lo) {
-                    r2_out_idx = j;
-                    r2_out_num = (prev_s > sj) ? (uint16_t)(thr_l2_lo - sj) : 0u;
-                    r2_out_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                    r2_out_ok  = true;
-                } else if (sj >= thr_l2_lo) {
-                    r2_out_ok = false;
-                }
-                if (!rmid_ok && sj < thr_lmid) {
-                    rmid_idx = j;
-                    rmid_num = (prev_s > sj) ? (uint16_t)(thr_lmid - sj) : 0u;
-                    rmid_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                    rmid_d   = (double)rmid_idx - (double)rmid_num / (double)rmid_den;
-                    rmid_ok  = true;
-                }
-                if (!r1_in_ok && sj < thr_l1_hi) {
-                    r1_in_idx = j;
-                    r1_in_num = (prev_s > sj) ? (uint16_t)(thr_l1_hi - sj) : 0u;
-                    r1_in_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                    r1_in_ok  = true;
-                }
-                if (!r1_ok && sj < thr_l1) {
-                    r1_idx = j;
-                    r1_num = (prev_s > sj) ? (uint16_t)(thr_l1 - sj) : 0u;
-                    r1_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                    r1_d   = (double)r1_idx - (double)r1_num / (double)r1_den;
-                    r1_ok  = true;
-                }
-                if (prev_s >= thr_l1_lo && sj < thr_l1_lo) {
-                    r1_out_idx = j;
-                    r1_out_num = (prev_s > sj) ? (uint16_t)(thr_l1_lo - sj) : 0u;
-                    r1_out_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                    r1_out_ok  = true;
-                } else if (sj >= thr_l1_lo) {
-                    r1_out_ok = false;
-                }
-                prev_s = sj;
-            }
+            clip_flank_res_t cr;
+            scan_clipped_flank(snap->ch5, sat_hi, rise_scan_hi, seg_hi, +1,
+                               pk_v, &ct, &unimodal, &scan_ops, &cr);
+
+            const float f2_f   = cross_to_f32(&cf.c2,   -1, sat_lo);
+            const float fmid_f = cross_to_f32(&cf.cmid, -1, sat_lo);
+            const float f1_f   = cross_to_f32(&cf.c1,   -1, sat_lo);
+            const float r2_f   = cross_to_f32(&cr.c2,   +1, sat_hi);
+            const float rmid_f = cross_to_f32(&cr.cmid, +1, sat_hi);
+            const float r1_f   = cross_to_f32(&cr.c1,   +1, sat_hi);
 
             eligible_count++;
             int64_t p1 = 0, q1 = 1, p1_in = 0, q1_in = 1, p1_out = 0, q1_out = 1;
@@ -1386,73 +1475,70 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
             int64_t pmid = 0, qmid = 1;
             const bool c_ok =
                 unimodal &&
-                f1_ok && f1_in_ok && f1_out_ok && r1_ok && r1_in_ok && r1_out_ok &&
-                f2_ok && f2_in_ok && f2_out_ok && r2_ok && r2_in_ok && r2_out_ok &&
-                fmid_ok && rmid_ok &&
-                (f1_d < fmid_d) && (fmid_d < f2_d) && (r2_d < rmid_d) && (rmid_d < r1_d) &&
-                ((f2_d - f1_d) >= 2.0) && ((r1_d - r2_d) >= 2.0) &&
-                clip_shelf_ok(fall_shelf, f2_d - f1_d, (uint16_t)(l2_delta - l1_delta), flank_rev_tol) &&
-                clip_shelf_ok(shelf.longest, r1_d - r2_d, (uint16_t)(l2_delta - l1_delta), flank_rev_tol) &&
-                rational_width_pq(r1_idx, r1_num, r1_den, f1_idx, f1_num, f1_den, &p1, &q1) &&
-                rational_width_pq(r1_in_idx, r1_in_num, r1_in_den, f1_in_idx, f1_in_num, f1_in_den, &p1_in, &q1_in) &&
-                rational_width_pq(r1_out_idx, r1_out_num, r1_out_den, f1_out_idx, f1_out_num, f1_out_den, &p1_out, &q1_out) &&
-                rational_width_pq(r2_idx, r2_num, r2_den, f2_idx, f2_num, f2_den, &p2, &q2) &&
-                rational_width_pq(r2_in_idx, r2_in_num, r2_in_den, f2_in_idx, f2_in_num, f2_in_den, &p2_in, &q2_in) &&
-                rational_width_pq(r2_out_idx, r2_out_num, r2_out_den, f2_out_idx, f2_out_num, f2_out_den, &p2_out, &q2_out) &&
-                rational_width_pq(rmid_idx, rmid_num, rmid_den, fmid_idx, fmid_num, fmid_den, &pmid, &qmid);
+                (f1_f < fmid_f) && (fmid_f < f2_f) && (r2_f < rmid_f) && (rmid_f < r1_f) &&
+                ((f2_f - f1_f) >= 2.0f) && ((r1_f - r2_f) >= 2.0f) &&
+                clip_shelf_ok(cf.shelf_longest, f2_f - f1_f, (uint16_t)(l2_delta - l1_delta), flank_rev_tol) &&
+                clip_shelf_ok(cr.shelf_longest, r1_f - r2_f, (uint16_t)(l2_delta - l1_delta), flank_rev_tol) &&
+                rational_width_pq(&cr.c1,     &cf.c1,     &p1,     &q1) &&
+                rational_width_pq(&cr.c1_in,  &cf.c1_in,  &p1_in,  &q1_in) &&
+                rational_width_pq(&cr.c1_out, &cf.c1_out, &p1_out, &q1_out) &&
+                rational_width_pq(&cr.c2,     &cf.c2,     &p2,     &q2) &&
+                rational_width_pq(&cr.c2_in,  &cf.c2_in,  &p2_in,  &q2_in) &&
+                rational_width_pq(&cr.c2_out, &cf.c2_out, &p2_out, &q2_out) &&
+                rational_width_pq(&cr.cmid,   &cf.cmid,   &pmid,   &qmid);
 
-            double fwhm_d = 0.0, fwhm_lo_d = 0.0, fwhm_hi_d = 0.0;
-            const double sat_mid_d = 0.5 * ((double)sat_lo + (double)sat_hi);
+            float fwhm_f = 0.0f, fwhm_lo_f = 0.0f, fwhm_hi_f = 0.0f;
+            const float sat_mid_f = 0.5f * ((float)sat_lo + (float)sat_hi);
             if (!c_ok) {
                 ambiguous = true;
             } else {
-                if ((double)p1_in  * (double)q1 > (double)p1 * (double)q1_in)  { p1_in  = p1; q1_in  = q1; }
-                if ((double)p1_out * (double)q1 < (double)p1 * (double)q1_out) { p1_out = p1; q1_out = q1; }
-                if ((double)p2_in  * (double)q2 > (double)p2 * (double)q2_in)  { p2_in  = p2; q2_in  = q2; }
-                if ((double)p2_out * (double)q2 < (double)p2 * (double)q2_out) { p2_out = p2; q2_out = q2; }
+                if (rational_gt_i64(p1_in,  q1_in,  p1, q1)) { p1_in  = p1; q1_in  = q1; }
+                if (rational_gt_i64(p1,     q1,     p1_out, q1_out)) { p1_out = p1; q1_out = q1; }
+                if (rational_gt_i64(p2_in,  q2_in,  p2, q2)) { p2_in  = p2; q2_in  = q2; }
+                if (rational_gt_i64(p2,     q2,     p2_out, q2_out)) { p2_out = p2; q2_out = q2; }
 
-                const double w1_d    = (double)p1 / (double)q1;
-                const double w1_lo_d = nextafter((double)p1_in  / (double)q1_in,  0.0);
-                const double w1_hi_d = nextafter((double)p1_out / (double)q1_out, HUGE_VAL);
-                const double w2_d    = (double)p2 / (double)q2;
-                const double w2_lo_d = nextafter((double)p2_in  / (double)q2_in,  0.0);
-                const double w2_hi_d = nextafter((double)p2_out / (double)q2_out, HUGE_VAL);
-                const double wmid_d  = (double)pmid / (double)qmid;
+                const float w1_f    = pq_to_f32(p1, q1);
+                const float w1_lo_f = f32_step_pos(pq_to_f32(p1_in,  q1_in),  -2);
+                const float w1_hi_f = f32_step_pos(pq_to_f32(p1_out, q1_out), +2);
+                const float w2_f    = pq_to_f32(p2, q2);
+                const float w2_lo_f = f32_step_pos(pq_to_f32(p2_in,  q2_in),  -2);
+                const float w2_hi_f = f32_step_pos(pq_to_f32(p2_out, q2_out), +2);
+                const float wmid_f  = pq_to_f32(pmid, qmid);
 
-                const double rad_nom = 0.5 * (w1_d * w1_d - w2_d * w2_d);
-                const double rad_lo  = nextafter(
-                    0.5 * (nextafter(w1_lo_d * w1_lo_d, 0.0) - nextafter(w2_hi_d * w2_hi_d, HUGE_VAL)),
-                    0.0);
-                const double rad_hi  = nextafter(
-                    0.5 * (nextafter(w1_hi_d * w1_hi_d, HUGE_VAL) - nextafter(w2_lo_d * w2_lo_d, 0.0)),
-                    HUGE_VAL);
+                const float rad_nom = 0.5f * (w1_f * w1_f - w2_f * w2_f);
+                const float rad_lo  = f32_step_pos(
+                    0.5f * (f32_step_pos(w1_lo_f * w1_lo_f, -1) - f32_step_pos(w2_hi_f * w2_hi_f, +1)),
+                    -1);
+                const float rad_hi  = f32_step_pos(
+                    0.5f * (f32_step_pos(w1_hi_f * w1_hi_f, +1) - f32_step_pos(w2_lo_f * w2_lo_f, -1)),
+                    +1);
 
-                if (!(w1_lo_d > w2_hi_d) || !(rad_nom > 0.0) || !(rad_lo > 0.0) || !(rad_hi > 0.0)) {
+                if (!(w1_lo_f > w2_hi_f) || !(rad_nom > 0.0f) || !(rad_lo > 0.0f) || !(rad_hi > 0.0f)) {
                     ambiguous = true;
                 } else {
-                    fwhm_d    = sqrt(rad_nom);
-                    fwhm_lo_d = nextafter(sqrt(rad_lo), 0.0);
-                    fwhm_hi_d = nextafter(sqrt(rad_hi), HUGE_VAL);
-                    if (fwhm_lo_d > fwhm_d) fwhm_lo_d = fwhm_d;
-                    if (fwhm_hi_d < fwhm_d) fwhm_hi_d = fwhm_d;
+                    fwhm_f    = sqrtf(rad_nom);
+                    fwhm_lo_f = f32_step_pos(sqrtf(rad_lo), -1);
+                    fwhm_hi_f = f32_step_pos(sqrtf(rad_hi), +1);
+                    if (fwhm_lo_f > fwhm_f) fwhm_lo_f = fwhm_f;
+                    if (fwhm_hi_f < fwhm_f) fwhm_hi_f = fwhm_f;
 
-                    const double df        = f2_d - f1_d;
-                    const double dr        = r1_d - r2_d;
-                    const double mid1      = 0.5 * (r1_d + f1_d);
-                    const double mid2      = 0.5 * (r2_d + f2_d);
-                    const double delta_sq  = w1_d * w1_d - w2_d * w2_d;
-                    const double exp_mid_sq = 0.5 * (w1_d * w1_d + w2_d * w2_d);
-                    const double wmid_sq   = wmid_d * wmid_d;
+                    const float df         = f2_f - f1_f;
+                    const float dr         = r1_f - r2_f;
+                    const float mid1       = 0.5f * (r1_f + f1_f);
+                    const float mid2       = 0.5f * (r2_f + f2_f);
+                    const float delta_sq   = w1_f * w1_f - w2_f * w2_f;
+                    const float exp_mid_sq = 0.5f * (w1_f * w1_f + w2_f * w2_f);
+                    const float wmid_sq    = wmid_f * wmid_f;
 
-                    if (!isfinite(fwhm_d) || !isfinite(fwhm_lo_d) || !isfinite(fwhm_hi_d) ||
-                        !(fwhm_lo_d > 0.0) ||
-                        df > 2.0 * dr + 2.0 || dr > 2.0 * df + 2.0 ||
+                    if (!isfinite(fwhm_f) || !isfinite(fwhm_lo_f) || !isfinite(fwhm_hi_f) ||
+                        !(fwhm_lo_f > 0.0f) ||
+                        df > 2.0f * dr + 2.0f || dr > 2.0f * df + 2.0f ||
                         // Board 5 seq 28: normalized midpoint residual 0.0534;
                         // a symmetric clipped linear ramp can exceed 0.15.
-                        fabs(wmid_sq - exp_mid_sq) > 0.08 * delta_sq ||
-                        fabs(mid1 - mid2) > 0.15 * fwhm_d + 2.0 ||
-                        fabs(mid1 - sat_mid_d) > 0.25 * w2_d + 2.0 ||
-                        (fwhm_hi_d - fwhm_lo_d) > 0.12 * fwhm_lo_d + 2.0) {
+                        fabsf(wmid_sq - exp_mid_sq) > 0.08f * delta_sq ||
+                        fabsf(mid1 - mid2) > 0.15f * fwhm_f + 2.0f ||
+                        fabsf(mid1 - sat_mid_f) > 0.25f * w2_f + 2.0f ||
+                        (fwhm_hi_f - fwhm_lo_f) > 0.12f * fwhm_lo_f + 2.0f) {
                         ambiguous = true;
                     }
                 }
@@ -1464,10 +1550,13 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
             win_seg_hi    = seg_hi;
             win_sat       = seg_sat;
             win_sat_span  = (uint16_t)(sat_hi - sat_lo + 1u);
-            win_sat_mid_d = sat_mid_d;
-            win_rise_d    = r1_d;
-            win_fall_d    = f1_d;
-            win_span_d    = fwhm_d;
+            win_sat_mid_f = sat_mid_f;
+            win_rise_f    = r1_f;
+            win_fall_f    = f1_f;
+            win_span_f    = fwhm_f;
+            win_rise_idx  = cr.c1.idx;
+            win_rise_num  = cr.c1.num;
+            win_rise_den  = cr.c1.den;
             continue;
         }
 
@@ -1492,151 +1581,69 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
         const uint16_t thr_hi      = ((uint32_t)t50_max + (uint32_t)thr_eps < (uint32_t)pk_v)
                                    ? (uint16_t)(t50_max + thr_eps) : pk_v;
         const float    lo_ramp     = ((float)h_med / 32.0f > 8.0f) ? ((float)h_med / 32.0f) : 8.0f;
+        const unclip_flank_thr_t ut = {
+            .thr_75  = thr_75,
+            .thr_hi  = thr_hi,
+            .thr_50  = thr_50,
+            .thr_lo  = thr_lo,
+            .thr_25  = thr_25,
+            .thr_625 = thr_625,
+            .dip_tol = dip_tol,
+        };
 
         bool unimodal = true;
 
         // Newer-side (falling edge) scan: pk_k down to fall_scan_lo.
         const size_t fall_scan_lo = (seg_lo > k_lo) ? (seg_lo - 1u) : k_lo;
-        bool     f75_ok = false, f50_ok = false, f25_ok = false, f625_ok = false;
-        bool     f_in_ok = false, f_out_ok = false;
-        double   f75 = (double)pk_k, f50 = (double)pk_k;
-        double   f25 = (double)fall_scan_lo, f625 = (double)fall_scan_lo;
-        size_t   f50_idx = pk_k, f_in_idx = pk_k, f_out_idx = fall_scan_lo;
-        uint16_t f50_num = 0u, f50_den = 1u;
-        uint16_t f_in_num = 0u, f_in_den = 1u;
-        uint16_t f_out_num = 0u, f_out_den = 1u;
-        uint16_t run_min = pk_v;
-        uint16_t prev_s  = pk_v;
-        for (size_t j = pk_k; j > fall_scan_lo; ) {
-            j--;
-            const uint16_t sj = read_ch5(snap->ch5, j, &scan_ops) & 0x0FFFu;
-            if (j >= seg_lo) {
-                if (sj < run_min) run_min = sj;
-                else if ((uint32_t)sj > (uint32_t)run_min + (uint32_t)dip_tol) unimodal = false;
-            }
-            if (!f75_ok && sj < thr_75) {
-                f75 = (prev_s > sj) ? ((double)j + (double)(thr_75 - sj) / (double)(prev_s - sj)) : (double)j;
-                f75_ok = true;
-            }
-            if (!f_in_ok && sj < thr_hi) {
-                f_in_idx = j;
-                f_in_num = (prev_s > sj) ? (uint16_t)(thr_hi - sj) : 0u;
-                f_in_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                f_in_ok  = true;
-            }
-            if (!f50_ok && sj < thr_50) {
-                f50_idx = j;
-                f50_num = (prev_s > sj) ? (uint16_t)(thr_50 - sj) : 0u;
-                f50_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                f50     = (double)f50_idx + (double)f50_num / (double)f50_den;
-                f50_ok  = true;
-            }
-            if (prev_s >= thr_lo && sj < thr_lo) {
-                f_out_idx = j;
-                f_out_num = (prev_s > sj) ? (uint16_t)(thr_lo - sj) : 0u;
-                f_out_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                f_out_ok  = true;
-            } else if (sj >= thr_lo) {
-                // V141-F3: A brief dip below thr_lo followed by reentry into [thr_lo, ...)
-                // leaves the outermost crossing open until a newer sample exits again.
-                f_out_ok = false;
-            }
-            if (!f25_ok && sj < thr_25) {
-                f25 = (prev_s > sj) ? ((double)j + (double)(thr_25 - sj) / (double)(prev_s - sj)) : (double)j;
-                f25_ok = true;
-            }
-            if (!f625_ok && sj < thr_625) {
-                f625 = (prev_s > sj) ? ((double)j + (double)(thr_625 - sj) / (double)(prev_s - sj)) : (double)j;
-                f625_ok = true;
-            }
-            prev_s = sj;
-        }
-        // V140-F2: NEVER extrapolate an unobserved outer crossing (f_out_ok == false)
+        unclip_flank_res_t uf;
+        scan_unclipped_flank(snap->ch5, pk_k, fall_scan_lo, seg_lo, -1,
+                             pk_v, &ut, &unimodal, &scan_ops, &uf);
+        // V140-F2: NEVER extrapolate an unobserved outer crossing (c_out.ok == false)
         // at j == 0; if ch5[0] has not crossed below thr_lo, treat as incomplete!
 
         // Only inspect the older side if this excursion's falling half-height
         // crossing lies in the feasible fall band [fall_lo64, fall_hi64].
-        if (!f50_ok || f50 < (double)fall_lo64 || f50 > (double)fall_hi64) {
+        if (!uf.c50.ok ||
+            frac_add_lt_u64(uf.c50.idx, uf.c50.num, uf.c50.den, fall_lo64) ||
+            frac_add_gt_u64(uf.c50.idx, uf.c50.num, uf.c50.den, fall_hi64)) {
             continue;
         }
 
         // Older-side (rising edge) scan: pk_k up to rise_scan_hi.
         const size_t rise_scan_hi = (seg_hi < k_hi) ? (seg_hi + 1u) : k_hi;
-        bool     r75_ok = false, r50_ok = false, r25_ok = false, r625_ok = false;
-        bool     r_in_ok = false, r_out_ok = false;
-        double   r75 = (double)pk_k, r50 = (double)pk_k;
-        double   r25 = (double)rise_scan_hi, r625 = (double)rise_scan_hi;
-        size_t   r50_idx = pk_k, r_in_idx = pk_k, r_out_idx = rise_scan_hi;
-        uint16_t r50_num = 0u, r50_den = 1u;
-        uint16_t r_in_num = 0u, r_in_den = 1u;
-        uint16_t r_out_num = 0u, r_out_den = 1u;
-        run_min = pk_v;
-        prev_s  = pk_v;
-        for (size_t j = pk_k; j < rise_scan_hi; ) {
-            j++;
-            const uint16_t sj = read_ch5(snap->ch5, j, &scan_ops) & 0x0FFFu;
-            if (j <= seg_hi) {
-                if (sj < run_min) run_min = sj;
-                else if ((uint32_t)sj > (uint32_t)run_min + (uint32_t)dip_tol) unimodal = false;
-            }
-            if (!r75_ok && sj < thr_75) {
-                r75 = (prev_s > sj) ? ((double)j - (double)(thr_75 - sj) / (double)(prev_s - sj)) : (double)j;
-                r75_ok = true;
-            }
-            if (!r_in_ok && sj < thr_hi) {
-                r_in_idx = j;
-                r_in_num = (prev_s > sj) ? (uint16_t)(thr_hi - sj) : 0u;
-                r_in_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                r_in_ok  = true;
-            }
-            if (!r50_ok && sj < thr_50) {
-                r50_idx = j;
-                r50_num = (prev_s > sj) ? (uint16_t)(thr_50 - sj) : 0u;
-                r50_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                r50     = (double)r50_idx - (double)r50_num / (double)r50_den;
-                r50_ok  = true;
-            }
-            if (prev_s >= thr_lo && sj < thr_lo) {
-                r_out_idx = j;
-                r_out_num = (prev_s > sj) ? (uint16_t)(thr_lo - sj) : 0u;
-                r_out_den = (prev_s > sj) ? (uint16_t)(prev_s - sj) : 1u;
-                r_out_ok  = true;
-            } else if (sj >= thr_lo) {
-                // V141-F3: Symmetric terminal reentry guard on the older flank.
-                r_out_ok = false;
-            }
-            if (!r25_ok && sj < thr_25) {
-                r25 = (prev_s > sj) ? ((double)j - (double)(thr_25 - sj) / (double)(prev_s - sj)) : (double)j;
-                r25_ok = true;
-            }
-            if (!r625_ok && sj < thr_625) {
-                r625 = (prev_s > sj) ? ((double)j - (double)(thr_625 - sj) / (double)(prev_s - sj)) : (double)j;
-                r625_ok = true;
-            }
-            prev_s = sj;
-        }
+        unclip_flank_res_t ur;
+        scan_unclipped_flank(snap->ch5, pk_k, rise_scan_hi, seg_hi, +1,
+                             pk_v, &ut, &unimodal, &scan_ops, &ur);
+
+        const float f75  = cross_to_f32(&uf.c75,  -1, pk_k);
+        const float f50  = cross_to_f32(&uf.c50,  -1, pk_k);
+        const float f25  = cross_to_f32(&uf.c25,  -1, fall_scan_lo);
+        const float f625 = cross_to_f32(&uf.c625, -1, fall_scan_lo);
+        const float r75  = cross_to_f32(&ur.c75,  +1, pk_k);
+        const float r50  = cross_to_f32(&ur.c50,  +1, pk_k);
+        const float r25  = cross_to_f32(&ur.c25,  +1, rise_scan_hi);
+        const float r625 = cross_to_f32(&ur.c625, +1, rise_scan_hi);
 
         eligible_count++;
         int64_t p50 = 0, q50 = 1, pin = 0, qin = 1, pout = 0, qout = 1;
         const bool widths_ok =
-            r50_ok && unimodal && f_in_ok && f_out_ok && r_in_ok && r_out_ok &&
-            rational_width_pq(r50_idx, r50_num, r50_den, f50_idx, f50_num, f50_den, &p50, &q50) &&
-            rational_width_pq(r_in_idx, r_in_num, r_in_den, f_in_idx, f_in_num, f_in_den, &pin, &qin) &&
-            rational_width_pq(r_out_idx, r_out_num, r_out_den, f_out_idx, f_out_num, f_out_den, &pout, &qout);
+            unimodal &&
+            rational_width_pq(&ur.c50,   &uf.c50,   &p50,  &q50) &&
+            rational_width_pq(&ur.c_in,  &uf.c_in,  &pin,  &qin) &&
+            rational_width_pq(&ur.c_out, &uf.c_out, &pout, &qout);
         if (!widths_ok) {
             ambiguous = true;
         } else {
             // Exact rational containment: pin/qin <= p50/q50 <= pout/qout
-            if ((double)pin * (double)q50 > (double)p50 * (double)qin) { pin = p50; qin = q50; }
-            if ((double)pout * (double)q50 < (double)p50 * (double)qout) { pout = p50; qout = q50; }
-            const double span_d   = (double)p50 / (double)q50;
-            const double w_in_d   = (double)pin / (double)qin;
-            const double w_out_d  = (double)pout / (double)qout;
-            const double w_spread = (w_out_d > w_in_d) ? (w_out_d - w_in_d) : 0.0;
-            const double w_lim    = 0.08 * w_in_d + 1.5;
-            const double q_lim    = 0.35 * span_d + 3.0;
-            const double tail_lim = 0.85 * span_d + 2.0;
-            const float  span     = (float)span_d;
+            if (rational_gt_i64(pin, qin, p50, q50))   { pin = p50; qin = q50; }
+            if (rational_gt_i64(p50, q50, pout, qout)) { pout = p50; qout = q50; }
+            const float  span     = pq_to_f32(p50, q50);
+            const float  w_in_f   = pq_to_f32(pin, qin);
+            const float  w_out_f  = pq_to_f32(pout, qout);
+            const float  w_spread = (w_out_f > w_in_f) ? (w_out_f - w_in_f) : 0.0f;
+            const float  w_lim    = 0.08f * w_in_f + 1.5f;
+            const float  q_lim    = 0.35f * span + 3.0f;
+            const float  tail_lim = 0.85f * span + 2.0f;
             const float  flat_lim = 0.16f * span + 3.0f;
             const size_t stride   = (0.06f * span + 0.5f > 3.0f)
                                   ? (size_t)(0.06f * span + 0.5f) : 3u;
@@ -1661,8 +1668,11 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
         win_seg_hi = seg_hi;
         win_sat    = seg_sat;
         win_sat_span = 0u;
-        win_rise_d = r50;
-        win_fall_d = f50;
+        win_rise_f = r50;
+        win_fall_f = f50;
+        win_rise_idx = ur.c50.idx;
+        win_rise_num = ur.c50.num;
+        win_rise_den = ur.c50.den;
         win_p50    = p50;  win_q50  = q50;
         win_pin    = pin;  win_qin  = qin;
         win_pout   = pout; win_qout = qout;
@@ -1692,32 +1702,34 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
     // must precede at least the latest possible falling edge (win_rise_d >=
     // k_fall_min64) and its own falling edge.
     const uint64_t rise_bound64 = (fragments == 1u) ? k_fall_max64 : k_fall_min64;
-    if (win_rise_d < (double)rise_bound64 ||
+    if (frac_sub_lt_u64(win_rise_idx, win_rise_num, win_rise_den, rise_bound64) ||
         (!win_clipped && (win_p50 <= 0 || win_pin <= 0 || win_pout <= 0))) {
         out->quality = (uint16_t)(q | DQ_NO_CROSSING);
         return out->quality;
     }
 
-    const double ns_per_sample = 1.0e9 / (double)snap->rate_hz;
-    const double span_samples = win_clipped ? win_span_d : (double)win_p50 / (double)win_q50;
-    const double transit_ns_d = span_samples * ns_per_sample;
-    if (!(transit_ns_d > 0.0) || !isfinite(transit_ns_d)) {
+    // 2^32 is exact in IEEE-754 float; every float < 2^32 is <= 2^32 - 256 <= UINT32_MAX.
+    const float u32_cap_f     = 4294967296.0f;
+    const float ns_per_sample = 1.0e9f / (float)snap->rate_hz;
+    const float span_samples  = win_clipped ? win_span_f : pq_to_f32(win_p50, win_q50);
+    const float transit_ns_f  = span_samples * ns_per_sample;
+    if (!(transit_ns_f > 0.0f) || !isfinite(transit_ns_f)) {
         out->quality = (uint16_t)(q | DQ_NO_CROSSING);
         return out->quality;
     }
-    out->adc_transit_ns = (transit_ns_d >= (double)UINT32_MAX)
-                        ? UINT32_MAX : (uint32_t)(transit_ns_d + 0.5);
-    const double mid     = (win_rise_d + win_fall_d) * 0.5;
-    const double mid_ref = win_clipped ? win_sat_mid_d : (double)win_peak_k;
-    out->adc_asym_q8     = (int16_t)(((mid - mid_ref) / span_samples) * 256.0);
+    out->adc_transit_ns = (transit_ns_f >= u32_cap_f)
+                        ? UINT32_MAX : (uint32_t)(transit_ns_f + 0.5f);
+    const float mid     = (win_rise_f + win_fall_f) * 0.5f;
+    const float mid_ref = win_clipped ? win_sat_mid_f : (float)win_peak_k;
+    out->adc_asym_q8    = (int16_t)(((mid - mid_ref) / span_samples) * 256.0f);
     if (win_clipped && win_sat_span > 0u) {
-        const double clip_q8_d = ((double)win_sat_span / span_samples) * 256.0;
-        if (!isfinite(clip_q8_d) || clip_q8_d <= 0.0) {
+        const float clip_q8_f = ((float)win_sat_span / span_samples) * 256.0f;
+        if (!isfinite(clip_q8_f) || clip_q8_f <= 0.0f) {
             out->adc_clip_frac_q8 = 0u;
-        } else if (clip_q8_d >= (double)UINT16_MAX) {
+        } else if (clip_q8_f >= (float)UINT16_MAX) {
             out->adc_clip_frac_q8 = UINT16_MAX;
         } else {
-            uint32_t rounded = (uint32_t)(clip_q8_d + 0.5);
+            uint32_t rounded = (uint32_t)(clip_q8_f + 0.5f);
             if (rounded == 0u) rounded = 1u;
             out->adc_clip_frac_q8 = (uint16_t)rounded;
         }
@@ -1730,7 +1742,7 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
         // Report the nominal Gaussian 4:1 estimate only. All four planning
         // endpoints stay zero (unavailable), never a fitted confidence range.
         if (path_mm > 0.0f && isfinite(path_mm) && out->adc_transit_ns > 0u && !(q & disqualifying)) {
-            const float nominal = (float)((double)path_mm * 1.0e6 / transit_ns_d);
+            const float nominal = (path_mm * 1.0e6f) / transit_ns_f;
             if (isfinite(nominal) && nominal > 0.0f) {
                 out->speed_mps = nominal;
                 out->speed_valid = true; // diagnostic value present for Protocol 5
@@ -1739,52 +1751,47 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
         return out->quality;
     }
 
-    // V141-F2 + V142-F1: Only the observed, unclipped half-height crossings
-    // yield a planning interval. Round outward through every conversion.
-    const double ns_lo         = nextafter(ns_per_sample, 0.0);
-    const double ns_hi         = nextafter(ns_per_sample, HUGE_VAL);
-    const double w_in_lo_d     = nextafter((double)win_pin / (double)win_qin, 0.0);
-    const double w_out_hi_d    = nextafter((double)win_pout / (double)win_qout, HUGE_VAL);
-    const double t_lo_ns_d     = nextafter(w_in_lo_d * ns_lo, 0.0);
-    const double t_hi_ns_d     = nextafter(w_out_hi_d * ns_hi, HUGE_VAL);
-    const double lo_fl         = floor(t_lo_ns_d);
-    const double hi_ce         = ceil(t_hi_ns_d);
-    out->adc_transit_lo_ns = (lo_fl >= (double)UINT32_MAX)
-                           ? UINT32_MAX : ((lo_fl < 1.0) ? 1u : (uint32_t)lo_fl);
-    out->adc_transit_hi_ns = (hi_ce >= (double)UINT32_MAX)
+    // V141-F2 + V142-F1 + 1.78: Only the observed, unclipped half-height crossings
+    // yield a planning interval. Round outward in VFP float through every step
+    // (2 ULPs on pq_to_f32 covers both p conversion and division).
+    const int32_t ns_ulps  = (snap->rate_hz > 0xFFFFFFu) ? 2 : 1;
+    const float ns_lo      = f32_step_pos(ns_per_sample, -ns_ulps);
+    const float ns_hi      = f32_step_pos(ns_per_sample, +ns_ulps);
+    const float w_in_lo_f  = f32_step_pos(pq_to_f32(win_pin,  win_qin),  -2);
+    const float w_out_hi_f = f32_step_pos(pq_to_f32(win_pout, win_qout), +2);
+    const float t_lo_ns_f  = f32_step_pos(w_in_lo_f * ns_lo, -1);
+    const float t_hi_ns_f  = f32_step_pos(w_out_hi_f * ns_hi, +1);
+    const float lo_fl      = floorf(t_lo_ns_f);
+    const float hi_ce      = ceilf(t_hi_ns_f);
+    out->adc_transit_lo_ns = (lo_fl >= u32_cap_f)
+                           ? UINT32_MAX : ((lo_fl < 1.0f) ? 1u : (uint32_t)lo_fl);
+    out->adc_transit_hi_ns = (hi_ce >= u32_cap_f)
                            ? UINT32_MAX : (uint32_t)hi_ce;
     if (out->adc_transit_lo_ns > out->adc_transit_ns) out->adc_transit_lo_ns = out->adc_transit_ns;
     if (out->adc_transit_hi_ns < out->adc_transit_ns) out->adc_transit_hi_ns = out->adc_transit_ns;
 
     if (path_mm > 0.0f && isfinite(path_mm) &&
         out->adc_transit_ns > 0u && out->adc_transit_lo_ns > 0u && out->adc_transit_hi_ns > 0u &&
-        transit_ns_d > 0.0 && t_lo_ns_d > 0.0 && t_hi_ns_d > 0.0 &&
+        transit_ns_f > 0.0f && t_lo_ns_f > 0.0f && t_hi_ns_f > 0.0f &&
         (q & disqualifying) == 0u) {
-        const double path_um    = (double)path_mm * 1.0e6;
-        const double path_um_lo = nextafter(path_um, 0.0);
-        const double path_um_hi = nextafter(path_um, HUGE_VAL);
-        const double v_d        = path_um / transit_ns_d;
-        const double t_hi_d     = (t_hi_ns_d > (double)out->adc_transit_hi_ns)
-                                ? t_hi_ns_d : (double)out->adc_transit_hi_ns;
-        const double t_lo_d     = (t_lo_ns_d < (double)out->adc_transit_lo_ns)
-                                ? t_lo_ns_d : (double)out->adc_transit_lo_ns;
-        const double v_lo_d     = nextafter(path_um_lo / t_hi_d, 0.0);
-        const double v_hi_d     = nextafter(path_um_hi / t_lo_d, HUGE_VAL);
-        if (isfinite(v_d) && v_d > 0.0 && isfinite(v_lo_d) && v_lo_d > 0.0 &&
-            isfinite(v_hi_d) && v_hi_d > 0.0) {
-            float v_nom_f = (float)v_d;
-            float v_lo_f  = (float)v_lo_d;
-            if ((double)v_lo_f > v_lo_d) v_lo_f = nextafterf(v_lo_f, 0.0f);
-            float v_hi_f  = (float)v_hi_d;
-            if ((double)v_hi_f < v_hi_d) v_hi_f = nextafterf(v_hi_f, HUGE_VALF);
+        const float path_um    = path_mm * 1.0e6f;
+        const float path_um_lo = f32_step_pos(path_um, -1);
+        const float path_um_hi = f32_step_pos(path_um, +1);
+        const float v_nom_f    = path_um / transit_ns_f;
+        const float t_hi_u32_f = f32_step_pos((float)out->adc_transit_hi_ns, +1);
+        const float t_lo_u32_f = f32_step_pos((float)out->adc_transit_lo_ns, -1);
+        const float t_hi_f     = (t_hi_ns_f > t_hi_u32_f) ? t_hi_ns_f : t_hi_u32_f;
+        const float t_lo_f     = (t_lo_ns_f < t_lo_u32_f) ? t_lo_ns_f : t_lo_u32_f;
+        float       v_lo_f     = f32_step_pos(path_um_lo / t_hi_f, -1);
+        float       v_hi_f     = f32_step_pos(path_um_hi / t_lo_f, +1);
+        if (isfinite(v_nom_f) && v_nom_f > 0.0f && isfinite(v_lo_f) && v_lo_f > 0.0f &&
+            isfinite(v_hi_f) && v_hi_f > 0.0f) {
             if (v_lo_f > v_nom_f) v_lo_f = v_nom_f;
             if (v_hi_f < v_nom_f) v_hi_f = v_nom_f;
-            if (isfinite(v_nom_f) && isfinite(v_lo_f) && isfinite(v_hi_f) && v_lo_f > 0.0f) {
-                out->speed_mps    = v_nom_f;
-                out->speed_lo_mps = v_lo_f;
-                out->speed_hi_mps = v_hi_f;
-                out->speed_valid  = true;
-            }
+            out->speed_mps    = v_nom_f;
+            out->speed_lo_mps = v_lo_f;
+            out->speed_hi_mps = v_hi_f;
+            out->speed_valid  = true;
         }
     }
     return out->quality;

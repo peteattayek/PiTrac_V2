@@ -338,6 +338,15 @@ bool shot_custom_restore_blocked(void);
 #define SHOT_SETTLE_CONSEC_MAX                8u   // max configurable settle_consec (1..8)
 #define SHOT_LIVE_SETTLE_MAX_US        10000000u   // 10.0 s (> 15.3 * tau) hard settle timeout
 
+// 1.78 (Task 2): Maximum Schmitt pulse transit width (us) for immediate
+// ARMED -> BURST overlap in step_triggered() so the 200 us 500 ksps ADC0
+// baseline fill runs concurrently with refine + mic + plan (D2(A)).
+// This is not a speed cutoff: Schmitt width depends on amplitude too.
+// Longer events stay in 4-ch ADC_MODE_ARMED through any pre-fire dwell.
+// If an early BURST needs DWELL_FOR_BUDGET, step_analysing() aborts it
+// and requires a +5V_IN refresh for re-entry.
+#define SHOT_LIVE_BURST_OVERLAP_MAX_CMP_US 2500u
+
 // 1.73: Runtime-only prototyping parameters (static BSS in shot.c, zero flash
 // schema change, zero stack growth in cfg_apply_shot(), mutable only in
 // SHOT_IDLE, preserved across `cfg default -> cfg save`, reset via `default`).
@@ -784,7 +793,22 @@ uint32_t shot_adc_blocked_discarded(void);
 // A shot is between its start and its log (not IDLE, not ARMED).
 bool shot_busy(void);
 
+// 1.78 (Task 3): Compact per-stage trigger-to-launch timing telemetry for the
+// last detected shot or probe (28 B per record, current + last in BSS).
+// These are selected stages, not a partition of analysis_us: e.g. delivery
+// time before step_triggered() is not included. Bench tests are not timed.
+typedef struct {
+    uint32_t seq;          // shot_result_t.seq this breakdown belongs to (0 = none)
+    uint32_t snap_us;      // adc_armed_snapshot() in step_triggered()
+    uint32_t burst_us;     // ARMED->BURST begin + nb_stop / RING_WAIT polls (or deferred serial BURST)
+    uint32_t refine_us;    // detect_shot_refine_event() + detect_shot_refine_mic_ex()
+    uint32_t plan_us;      // strobe_build_pattern() + plan_interval_consistent() + watch_plan()
+    uint32_t arm_cam_us;   // gated arm through IRQ-masked camera launch (or failed attempt)
+    uint32_t loop_gap_us;  // superloop gap between step_triggered/step_analysing passes
+} shot_stage_timing_t;
+
 bool shot_last(shot_result_t *out);
 const shot_result_t *shot_last_ref(void);
+const shot_stage_timing_t *shot_last_stage_timing(void);
 
 #endif // PITRAC_SHOT_H

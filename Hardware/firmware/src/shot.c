@@ -68,6 +68,65 @@ static shot_result_t     s_cur;              // the shot in progress
 static shot_result_t     s_last;
 static bool              s_have_last;
 
+// 1.78 (Task 3): Compact per-stage trigger-to-launch timing telemetry (BSS).
+static shot_stage_timing_t s_cur_stage;
+static shot_stage_timing_t s_last_stage;
+static uint64_t            s_stage_last_exit_us;
+static bool                s_stage_tracking;
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void stage_end_at(uint32_t *acc, uint64_t t0, uint64_t t1) {
+    if (t1 <= t0) return;
+    const uint64_t sum = (uint64_t)(*acc) + (t1 - t0);
+    *acc = (sum >= (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)sum;
+}
+
+static inline void stage_end(uint32_t *acc, uint64_t t0) {
+    stage_end_at(acc, t0, time_us_64());
+}
+
+static void stage_reset_cur(bool track) {
+    memset(&s_cur_stage, 0, sizeof s_cur_stage);
+    s_stage_last_exit_us = 0u;
+    s_stage_tracking     = track;
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static bool timed_burst_begin(void) {
+    const uint64_t t0 = time_us_64();
+    const bool ok = strobe_live_burst_begin(&s_cur.strobe);
+    stage_end(&s_cur_stage.burst_us, t0);
+    return ok;
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static strobe_ring_wait_t timed_ring_poll(void) {
+    const uint64_t t0 = time_us_64();
+    const strobe_ring_wait_t rw = strobe_live_ring_poll(&s_cur.strobe);
+    stage_end(&s_cur_stage.burst_us, t0);
+    return rw;
+}
+
+static inline float f32_step_signed(float x, int32_t delta) {
+    if (!isfinite(x) || delta == 0) return x;
+    uint32_t u;
+    memcpy(&u, &x, sizeof u);
+    const int32_t ord = (u & 0x80000000u) ? -(int32_t)(u & 0x7FFFFFFFu) : (int32_t)u;
+    const int64_t n   = (int64_t)ord + (int64_t)delta;
+    if (n >= 0x7F800000ll)       u = 0x7F800000u;
+    else if (n <= -0x7F800000ll) u = 0xFF800000u;
+    else if (n >= 0)             u = (uint32_t)n;
+    else                         u = 0x80000000u | (uint32_t)(-n);
+    memcpy(&x, &u, sizeof x);
+    return x;
+}
+
 // 1.74: Zero-loss static BSS deduplication (replaces separate bcfg/pcfg & bres/pres, -468 B;
 // s_settle_ch5[256] removed via s_snap_ch5[0..511] ping-pong, -512 B -> 980 B saved).
 static strobe_pattern_cfg_t    s_pat_cfg;
@@ -978,6 +1037,10 @@ void shot_init(void) {
     s_seq = 0;
     s_have_last = false;
     s_snap_ok = false;
+    memset(&s_cur_stage, 0, sizeof s_cur_stage);
+    memset(&s_last_stage, 0, sizeof s_last_stage);
+    s_stage_last_exit_us = 0u;
+    s_stage_tracking = false;
     s_shot_live = false;
     s_live_burst_started = false;
     s_live_burst_need_5vin_refresh = false;
@@ -1521,7 +1584,9 @@ bool shot_probe_start(uint32_t width_us, shot_probe_err_t *err_out, uint32_t *wa
 
     adc_engine_set_shot_owned(true);
     strobe_live_set_shot_armed(true);
-    if (!strobe_live_burst_begin(&s_cur.strobe)) {
+    stage_reset_cur(true);
+    if (!timed_burst_begin()) {
+        s_stage_tracking = false;
         strobe_live_set_shot_armed(false);
         adc_engine_set_shot_owned(false);
         adc_engine_ensure_idle_nb();
@@ -1543,6 +1608,7 @@ bool shot_probe_start(uint32_t width_us, shot_probe_err_t *err_out, uint32_t *wa
     s_idle_mic_have_gen            = false;
     gpio_put(PIN_SYSTEM_READY, 0);
     enter(SHOT_ANALYSING, STROBE_LIVE_RING_TIMEOUT_US + 5000u);
+    s_stage_last_exit_us           = time_us_64();
     if (err_out) *err_out = SHOT_PROBE_OK;
     return true;
 }
@@ -1638,6 +1704,7 @@ static void end_shot(shot_end_t e) {
     // The gate as the strobe engine recorded it when it stopped, on every path --
     // FIRED included -- so the shot and the strobe record never disagree.
     s_live_burst_need_5vin_refresh = false;
+    s_stage_tracking = false;
     if (s_cur.req.strobe) s_cur.gate = s_cur.strobe.gate;
     s_cur.end = e;
     s_cur.ended_in = s_state;
@@ -1681,6 +1748,7 @@ bool shot_test_start(const shot_test_req_t *req, shot_result_t *out) {
     // s_state == SHOT_IDLE: s_cur is idle and safe to populate in place.
     memset(&s_cur, 0, sizeof s_cur);
     init_cur_provenance_defaults();
+    stage_reset_cur(false);
     s_cur.test                 = true;
     s_cur.end                  = SHOT_END_REFUSED;
     s_cur.lut_bin              = STROBE_LUT_NO_BIN;
@@ -1920,12 +1988,12 @@ static bool plan_interval_consistent(const strobe_pattern_cfg_t *pcfg,
     //    launch-time equivalence below; V141-F1).
     if (pcfg->mode == STROBE_PAT_LUT) {
         if (nom->used_fallback || nom->lut_bin > STROBE_LUT_BIN_MAX) return false;
-        const double blo_d = floor((double)v_lo);
-        const double bhi_d = floor((double)v_hi);
-        if (blo_d < 0.0 || bhi_d > (double)STROBE_LUT_BIN_MAX) return false;
+        const float blo_f = floorf(v_lo);
+        const float bhi_f = floorf(v_hi);
+        if (blo_f < 0.0f || bhi_f > (float)STROBE_LUT_BIN_MAX) return false;
 
-        const uint32_t bin_lo = (uint32_t)blo_d;
-        const uint32_t bin_hi = (uint32_t)bhi_d;
+        const uint32_t bin_lo = (uint32_t)blo_f;
+        const uint32_t bin_hi = (uint32_t)bhi_f;
         const strobe_lut_bin_t *nom_entry = strobe_lut_get(pcfg->hand, nom->lut_bin);
         if (!nom_entry) return false;
         while (first_slot_idx < STROBE_LUT_SLOTS && nom_entry->width_us[first_slot_idx] == 0u) {
@@ -1953,10 +2021,10 @@ static bool plan_interval_consistent(const strobe_pattern_cfg_t *pcfg,
                 if (wd > max_wdiff_us) return false;
             }
             // Verify runtime profile build succeeds cleanly inside this bin too.
-            double v_eval = (double)b + 0.5;
-            if (v_eval < (double)v_lo) v_eval = (double)v_lo;
-            if (v_eval > (double)v_hi) v_eval = (double)v_hi;
-            if (strobe_build_pattern(pcfg, (float)v_eval, &probe) != STROBE_PLAN_OK ||
+            float v_eval = (float)b + 0.5f;
+            if (v_eval < v_lo) v_eval = v_lo;
+            if (v_eval > v_hi) v_eval = v_hi;
+            if (strobe_build_pattern(pcfg, v_eval, &probe) != STROBE_PLAN_OK ||
                 probe.used_fallback || probe.profile.count != nom->profile.count) {
                 return false;
             }
@@ -2012,19 +2080,29 @@ static bool plan_interval_consistent(const strobe_pattern_cfg_t *pcfg,
     const int64_t tdiff = (t_lo >= t_hi) ? (t_lo - t_hi) : (t_hi - t_lo);
     if (tdiff > max_tdiff_us) return false;
 
-    const double travel_coeff = ((double)s_proto.x_exit_mm - (double)s_cfg.x_ref_mm) * 1000.0;
-    const double slot_coeff   = (pcfg->mode == STROBE_PAT_LUT)
-                              ? (double)strobe_nonuniform_slot_pos_um(first_slot_idx) : 0.0;
-    if (slot_coeff > 0.0 && travel_coeff < 0.0) {
-        const double comb = travel_coeff + slot_coeff;
-        const double base = (double)STROBE_LUT_READINESS_US + (double)s_proto.lut_delay_us;
-        const double c1   = base + comb / (double)v_lo;
-        const double c2   = base + comb / (double)v_hi;
-        if (!isfinite(c1) || !isfinite(c2)) return false;
-        const double c_min_lo = nextafter(nextafter((c1 < c2) ? c1 : c2, -HUGE_VAL), -HUGE_VAL);
-        const double c_max_hi = nextafter(nextafter((c1 > c2) ? c1 : c2,  HUGE_VAL),  HUGE_VAL);
-        const int64_t t_min_bound = (int64_t)ceil(c_min_lo - 1.0);
-        const int64_t t_max_bound = (int64_t)floor(c_max_hi + 1.0);
+    if (first_slot_idx > 0u && s_proto.x_exit_mm < s_cfg.x_ref_mm) {
+        // The slot can nearly cancel travel, and base can nearly cancel the
+        // quotient. Widen each operation BEFORE cancellation, not just the
+        // final sum. Slot position (um) and base (us) are exact small integers.
+        const float slot = (float)strobe_nonuniform_slot_pos_um(first_slot_idx);
+        const float base = (float)STROBE_LUT_READINESS_US + (float)s_proto.lut_delay_us;
+        const float dx = s_proto.x_exit_mm - s_cfg.x_ref_mm;
+        const float travel_lo = f32_step_signed(f32_step_signed(dx, -1) * 1000.0f, -1);
+        const float travel_hi = f32_step_signed(f32_step_signed(dx, +1) * 1000.0f, +1);
+        const float comb_lo = f32_step_signed(travel_lo + slot, -1);
+        const float comb_hi = f32_step_signed(travel_hi + slot, +1);
+        // Both speeds are positive. Select the extremizing denominator
+        // independently, including when the coefficient straddles zero.
+        const float q_lo = f32_step_signed(comb_lo / (comb_lo < 0.0f ? v_lo : v_hi), -1);
+        const float q_hi = f32_step_signed(comb_hi / (comb_hi < 0.0f ? v_hi : v_lo), +1);
+        const float c_min_lo = f32_step_signed(base + q_lo, -1);
+        const float c_max_hi = f32_step_signed(base + q_hi, +1);
+        const float t_min_f = ceilf(c_min_lo - 1.0f);
+        const float t_max_f = floorf(c_max_hi + 1.0f);
+        if (!isfinite(t_min_f) || !isfinite(t_max_f) ||
+            t_min_f < -4.0e18f || t_max_f > 4.0e18f) return false;
+        const int64_t t_min_bound = (int64_t)t_min_f;
+        const int64_t t_max_bound = (int64_t)t_max_f;
         if ((t_max_bound - t_min_bound) > max_tdiff_us) return false;
     }
     return true;
@@ -2068,6 +2146,9 @@ static void apply_built_pattern_provenance(bool is_clip_plan, float clip_v_plan)
 }
 
 static void step_analysing(void) {
+    if (s_stage_tracking && s_stage_last_exit_us > 0u) {
+        stage_end(&s_cur_stage.loop_gap_us, s_stage_last_exit_us);
+    }
     if (!power_rails_ready() || fault_current() != FAULT_NONE ||
         (s_shot_live ? !strobe_live_armed() : strobe_live_armed())) {
         if (s_shot_live) strobe_live_burst_abort();
@@ -2075,14 +2156,14 @@ static void step_analysing(void) {
         return;
     }
 
-    // Fast-shot overlap fix (1.69): when step_triggered() initiated
-    // strobe_live_burst_begin() (cmp_transit_us <= 1500 us), finish the ~2-20 us
-    // non-blocking ARMED->BURST DMA stop and confirm ADC0 BURST has started
-    // writing samples via strobe_live_ring_poll() BEFORE running synchronous
-    // refine + mic + plan so the 200 us baseline fill genuinely overlaps Core 0
-    // analysis (restoring D2(A) instead of stalling BURST entry behind analysis).
+    // Fast-shot overlap fix (1.69 / 1.78): when step_triggered() initiated
+    // strobe_live_burst_begin() (cmp_transit_us <= SHOT_LIVE_BURST_OVERLAP_MAX_CMP_US,
+    // 2500 us), finish the ~2-20 us non-blocking ARMED->BURST DMA stop and confirm
+    // ADC0 BURST has started writing samples via strobe_live_ring_poll() BEFORE
+    // running synchronous refine + mic + plan so the 200 us baseline fill genuinely
+    // overlaps Core 0 analysis (restoring D2(A) instead of stalling BURST entry).
     if (s_shot_live && s_live_burst_started && !s_plan_ready) {
-        strobe_ring_wait_t rw = strobe_live_ring_poll(&s_cur.strobe);
+        strobe_ring_wait_t rw = timed_ring_poll();
         if (rw == STROBE_RING_FAIL) {
             s_live_burst_started = false;
             end_shot(SHOT_END_ABORTED);
@@ -2095,7 +2176,7 @@ static void step_analysing(void) {
                 s_live_burst_started = false;
                 end_shot(SHOT_END_ABORTED);
             }
-            return;
+            goto stay_analysing;
         }
     }
 
@@ -2122,7 +2203,9 @@ static void step_analysing(void) {
             // optical-priority MIC_BACKUP after grace_us expired). Refine immutable
             // pre-BURST ch7 snapshot (A9) and build the configured acoustic schedule.
             const bool is_only = s_cur.mic_only_triggered;
+            const uint64_t t_ref0 = time_us_64();
             refine_shot_mic(&snap, 0);
+            stage_end(&s_cur_stage.refine_us, t_ref0);
             s_cur.refined.quality     = is_only ? (uint16_t)DQ_MIC_ONLY : (uint16_t)DQ_MIC_BACKUP;
             s_cur.refined.sat_history = (uint8_t)DETECT_SAT_HIST_NOT_APPLICABLE;
             s_cur.refined.speed_valid = false;
@@ -2138,7 +2221,10 @@ static void step_analysing(void) {
             s_cur.used_fallback       = !is_only;
             s_cur.profile_requested   = mic_pat_to_prof_req(s_cur.mic_backup_pat);
             s_cur.first_delay_time_ref = (uint8_t)SHOT_DELAY_REF_MIC_ONSET;
-            if (!build_mic_backup_profile(s_cur.mic_backup_pat, &s_cur.profile)) {
+            const uint64_t t_pln0 = time_us_64();
+            const bool mic_pat_ok = build_mic_backup_profile(s_cur.mic_backup_pat, &s_cur.profile);
+            if (!mic_pat_ok) {
+                stage_end(&s_cur_stage.plan_us, t_pln0);
                 s_cur.profile_executed = (uint8_t)SHOT_PROF_EXEC_NONE;
                 if (s_cur.mic_backup_pat == SHOT_MIC_PAT_CUSTOM) {
                     s_cur.lut_flags       = STROBE_LUT_F_CUSTOM_INVALID;
@@ -2161,6 +2247,7 @@ static void step_analysing(void) {
             s_cur.req.strobe         = true;
             s_cur.cam_req.timeout_us = s_cfg.cam_timeout_us;
             s_cur.cam_req.hold_us    = strobe_profile_duration_us(&s_cur.profile) + CAM_HOLD_MARGIN_US;
+            stage_end(&s_cur_stage.plan_us, t_pln0);
             s_plan_ready             = true;
         } else {
         // 1.74 (Rev 06): Verify event saturation history belongs to the active
@@ -2171,6 +2258,7 @@ static void step_analysing(void) {
         }
         // V130-F6 + V131-F3: Bind refinement to the feasible fall interval against
         // the conservative [t_newest_min_us, t_newest_max_us] ch5 sample time range.
+        const uint64_t t_ref0 = time_us_64();
         (void)detect_shot_refine_event(&snap, &s_cur.det_ev, detect_path_mm(), &s_cur.refined);
         if (s_cur.det_ev.sat_ring_gen != 0u && s_cur.det_ev.sat_ring_gen == s_armed_ring_gen &&
             s_cur.det_ev.sat_history != (uint8_t)DETECT_SAT_HIST_UNKNOWN) {
@@ -2199,7 +2287,9 @@ static void step_analysing(void) {
             const int64_t ref_age_us = (t_new >= t_fall ? d : -d) + slot_us;
             refine_shot_mic(&snap, ref_age_us);
         }
+        stage_end(&s_cur_stage.refine_us, t_ref0);
 
+        const uint64_t t_pln0 = time_us_64();
         s_cur.hand                 = s_cfg.hand;
         s_cur.pattern_mode         = s_cfg.pattern_mode;
         s_cur.profile_requested    = opt_mode_to_prof_req(s_cfg.pattern_mode);
@@ -2225,6 +2315,7 @@ static void step_analysing(void) {
         // valid, apply the normal saturation & interval-consistency safety policy
         // below (deliberate safety fallback records distinct req/exec/fallback_reason).
         if (s_cfg.pattern_mode == STROBE_PAT_CUSTOM && !shot_custom_valid()) {
+            stage_end(&s_cur_stage.plan_us, t_pln0);
             s_cur.lut_flags        = STROBE_LUT_F_CUSTOM_INVALID;
             s_cur.profile_executed = (uint8_t)SHOT_PROF_EXEC_NONE;
             s_cur.fallback_reason  = (uint8_t)SHOT_FB_CUSTOM_REFUSED;
@@ -2251,8 +2342,8 @@ static void step_analysing(void) {
                                    (uint32_t)s_cfg.clip_max_pct * 256u);
             }
             if (allow_clip_plan) {
-                const float v_plan = (float)((double)s_cur.refined.speed_mps *
-                                     (double)(100u - (uint32_t)s_cfg.clip_derate_pct) / 100.0);
+                const float v_plan = s_cur.refined.speed_mps *
+                                     (float)(100u - (uint32_t)s_cfg.clip_derate_pct) / 100.0f;
                 if (isfinite(v_plan) && v_plan > 0.0f) {
                     shot_fill_pattern_cfg(&s_pat_cfg, s_cfg.pattern_mode);
                     if (strobe_build_pattern(&s_pat_cfg, v_plan, &s_pat_res) == STROBE_PLAN_OK) {
@@ -2318,11 +2409,11 @@ static void step_analysing(void) {
                         // 1.73/1.74/1.75: Genuinely unsaturated (KNOWN_CLEAN) slow putt exceeded
                         // the 30.72 ms ARMED snapshot ring; route via Schmitt transit width
                         // to the 6-pulse putter schedule (LUT and SHORT modes).
-                        const double v_cmp = ((double)detect_path_mm() * 1000.0) /
-                                             (double)s_cur.det_ev.cmp_transit_us;
+                        const float v_cmp = (detect_path_mm() * 1000.0f) /
+                                            (float)s_cur.det_ev.cmp_transit_us;
                         if (isfinite(v_cmp) &&
-                            v_cmp >= (double)s_proto.putter_vmin * 0.4 &&
-                            v_cmp < (double)s_proto.putter_vmax) {
+                            v_cmp >= s_proto.putter_vmin * 0.4f &&
+                            v_cmp < s_proto.putter_vmax) {
                             low_putt = true;
                             window_clip_putt = true;
                         }
@@ -2348,6 +2439,7 @@ static void step_analysing(void) {
                 const strobe_upstream_kind_t fb_kind = low_putt ? STROBE_UPSTREAM_PUTTER : STROBE_UPSTREAM_DRIVER;
                 const uint32_t fb_w = low_putt ? s_proto.putter_w : s_proto.driver_w;
                 if (strobe_build_upstream(fb_kind, fb_w, &s_cur.profile) != STROBE_BURST_OK) {
+                    stage_end(&s_cur_stage.plan_us, t_pln0);
                     s_cur.profile_executed = (uint8_t)SHOT_PROF_EXEC_NONE;
                     if (s_shot_live) strobe_live_burst_abort();
                     end_shot(SHOT_END_REFUSED);
@@ -2397,6 +2489,7 @@ static void step_analysing(void) {
         s_cur.req.strobe         = true;
         s_cur.cam_req.timeout_us = s_cfg.cam_timeout_us;
         s_cur.cam_req.hold_us    = strobe_profile_duration_us(&s_cur.profile) + CAM_HOLD_MARGIN_US;
+        stage_end(&s_cur_stage.plan_us, t_pln0);
         s_plan_ready             = true;
         }
     }
@@ -2408,10 +2501,13 @@ static void step_analysing(void) {
     //      32 ms budget minus freeze_rel_us (refusing before emission if < CAM_TIMEOUT_MIN_US).
     if (s_shot_live) {
         strobe_watch_plan_t wp;
-        if (!strobe_live_watch_plan(s_cur.profile.t_rise_us, s_cur.profile.width_us,
-                                    s_cur.profile.gap_us, s_cur.profile.count,
-                                    strobe_profile_duration_us(&s_cur.profile),
-                                    STROBE_LIVE_WATCH_MAX_US, &wp)) {
+        const uint64_t t_wp0 = time_us_64();
+        const bool wp_ok = strobe_live_watch_plan(s_cur.profile.t_rise_us, s_cur.profile.width_us,
+                                                  s_cur.profile.gap_us, s_cur.profile.count,
+                                                  strobe_profile_duration_us(&s_cur.profile),
+                                                  STROBE_LIVE_WATCH_MAX_US, &wp);
+        stage_end(&s_cur_stage.plan_us, t_wp0);
+        if (!wp_ok) {
             if (s_live_burst_started) strobe_live_burst_abort();
             s_live_burst_started = false;
             end_shot(SHOT_END_REFUSED);
@@ -2478,7 +2574,7 @@ static void step_analysing(void) {
                     s_live_burst_need_5vin_refresh = false;
                     end_shot(SHOT_END_ABORTED);
                 }
-                return; // dwell non-blockingly in ADC_MODE_ARMED / IDLE (+5V_IN fresh!)
+                goto stay_analysing; // dwell non-blockingly in ADC_MODE_ARMED / IDLE (+5V_IN fresh!)
             }
             if (need_dwell_for_budget ||
                 (need_dwell_for_cam && rem_to_fire >= (uint64_t)pre_fire_us + 1500u)) {
@@ -2496,12 +2592,12 @@ static void step_analysing(void) {
                     s_live_burst_need_5vin_refresh = false;
                     end_shot(SHOT_END_ABORTED);
                 }
-                return;
+                goto stay_analysing;
             }
             if (need_dwell_for_cam) {
                 // Short dwell (< 1.5 ms) inside the EXISTING BURST without extending
                 // its <= 31.5 ms hard stop or booking charge before camera admission.
-                strobe_ring_wait_t rw_d = strobe_live_ring_poll(&s_cur.strobe);
+                strobe_ring_wait_t rw_d = timed_ring_poll();
                 if (rw_d == STROBE_RING_FAIL) {
                     s_live_burst_started = false;
                     end_shot(SHOT_END_ABORTED);
@@ -2512,7 +2608,7 @@ static void step_analysing(void) {
                     s_live_burst_started = false;
                     end_shot(SHOT_END_ABORTED);
                 }
-                return;
+                goto stay_analysing;
             }
         }
 
@@ -2522,7 +2618,7 @@ static void step_analysing(void) {
                     s_live_burst_need_5vin_refresh = false;
                     end_shot(SHOT_END_ABORTED);
                 }
-                return;
+                goto stay_analysing;
             }
             if (s_live_burst_need_5vin_refresh) {
                 // Do not turn a missed re-prime window into a knowingly late flash.
@@ -2536,25 +2632,25 @@ static void step_analysing(void) {
                         s_live_burst_need_5vin_refresh = false;
                         end_shot(SHOT_END_ABORTED);
                     }
-                    return;
+                    goto stay_analysing;
                 }
                 s_live_burst_need_5vin_refresh = false;
             }
-            if (!strobe_live_burst_begin(&s_cur.strobe)) {
+            if (!timed_burst_begin()) {
                 end_shot(SHOT_END_ABORTED);
                 return;
             }
             s_live_burst_started = true;
         }
 
-        strobe_ring_wait_t rw = strobe_live_ring_poll(&s_cur.strobe);
+        strobe_ring_wait_t rw = timed_ring_poll();
         if (rw == STROBE_RING_WAIT) {
             if (past_deadline()) {
                 strobe_live_burst_abort();
                 s_live_burst_started = false;
                 end_shot(SHOT_END_ABORTED);
             }
-            return;
+            goto stay_analysing;
         }
         if (rw == STROBE_RING_FAIL) {
             s_live_burst_started = false;
@@ -2604,7 +2700,7 @@ static void step_analysing(void) {
                     if (s_plan_dwell != DWELL_NONE && rem_pre <= max_cam &&
                         rem_pre <= CAM_FIRST_DELAY_MAX_US && !past_deadline()) {
                         s_plan_dwell = DWELL_FOR_CAMERA;
-                        return;
+                        goto stay_analysing;
                     }
                     strobe_live_burst_abort();
                     s_live_burst_started = false;
@@ -2631,13 +2727,14 @@ static void step_analysing(void) {
                 if (past_deadline()) {
                     end_shot(SHOT_END_ABORTED);
                 }
-                return;
+                goto stay_analysing;
             }
         }
     }
 
     // V131-F6: Arm the gated strobe (non-blocking direct FIFO push + pre-armed
     // hardware burst stop) BEFORE reading the trigger-boundary clock.
+    const uint64_t t_ac0 = time_us_64();
     const bool armed_ok = s_shot_live
         ? strobe_gated_arm_profile_live(&s_cur.profile,
                                         s_cur.cam_req.timeout_us,
@@ -2645,58 +2742,59 @@ static void step_analysing(void) {
         : strobe_gated_arm_profile(&s_cur.profile,
                                    s_cur.cam_req.timeout_us + CAM_ENGINE_MARGIN_US,
                                    &s_cur.strobe);
+    shot_end_t ac_fail = SHOT_END_NONE;
+    uint32_t actual_delay_us = 0u;
+    bool     actual_late     = false;
+    uint64_t t_trig_launch   = 0u;
     if (!armed_ok) {
         s_cur.gate = s_cur.strobe.gate;
         if (s_cur.gate == STROBE_GATE_OPENED) {
             fault_raise(FAULT_INTERNAL);
-            end_shot(SHOT_END_ENGINE);
+            ac_fail = SHOT_END_ENGINE;
         } else if (s_shot_live && s_cur.strobe.outcome == STROBE_RUN_NO_ADC) {
-            end_shot(SHOT_END_ABORTED);
+            ac_fail = SHOT_END_ABORTED;
         } else {
-            end_shot(SHOT_END_REFUSED);
+            ac_fail = SHOT_END_REFUSED;
         }
-        return;
-    }
-
-    // F1: Validate capture budget right at actual camera trigger launch so a
-    // pre-camera pause (or already-expired hardware stop alarm) NEVER starts
-    // the camera with insufficient watch time remaining!
-    if (s_shot_live && !strobe_gated_budget_ok_at_launch(s_cur.cam_req.timeout_us)) {
+    } else if (s_shot_live && !strobe_gated_budget_ok_at_launch(s_cur.cam_req.timeout_us)) {
+        // F1: Validate capture budget right at actual camera trigger launch so a
+        // pre-camera pause (or already-expired hardware stop alarm) NEVER starts
+        // the camera with insufficient watch time remaining!
         s_cur.gate = strobe_gated_cancel(&s_cur.strobe);
-        end_shot(SHOT_END_ABORTED);
-        return;
-    }
-
-    uint32_t actual_delay_us = 0u;
-    bool     actual_late     = false;
-    uint64_t t_trig_launch   = 0u;
-    s_cur.plan_err  = CAM_PLAN_OK;
-    s_cur.cam_start = camera_start_for_deadline(
-        s_cur.cam_req.timeout_us, s_cur.cam_req.hold_us, clock_get_hz(clk_sys),
-        s_plan_has_deadline, s_plan_target_fire_us,
-        s_shot_live ? shot_live_pre_enable_ok : NULL,
-        s_shot_live ? (void *)&s_cur.cam_req.timeout_us : NULL,
-        &s_cur.plan_err, &actual_delay_us, &actual_late, &t_trig_launch);
-    if (s_cur.plan_err != CAM_PLAN_OK || s_cur.cam_start != CAM_START_OK) {
-        s_cur.gate = strobe_gated_cancel(&s_cur.strobe);
-        if (s_cur.gate == STROBE_GATE_OPENED) {
-            fault_raise(FAULT_INTERNAL);
-            end_shot(SHOT_END_ENGINE);
-        } else if (s_cur.cam_start == CAM_START_CAPTURE_EXPIRED) {
-            end_shot(SHOT_END_ABORTED);
-        } else {
-            end_shot(SHOT_END_REFUSED);
+        ac_fail = SHOT_END_ABORTED;
+    } else {
+        s_cur.plan_err  = CAM_PLAN_OK;
+        s_cur.cam_start = camera_start_for_deadline(
+            s_cur.cam_req.timeout_us, s_cur.cam_req.hold_us, clock_get_hz(clk_sys),
+            s_plan_has_deadline, s_plan_target_fire_us,
+            s_shot_live ? shot_live_pre_enable_ok : NULL,
+            s_shot_live ? (void *)&s_cur.cam_req.timeout_us : NULL,
+            &s_cur.plan_err, &actual_delay_us, &actual_late, &t_trig_launch);
+        if (s_cur.plan_err != CAM_PLAN_OK || s_cur.cam_start != CAM_START_OK) {
+            s_cur.gate = strobe_gated_cancel(&s_cur.strobe);
+            if (s_cur.gate == STROBE_GATE_OPENED) {
+                fault_raise(FAULT_INTERNAL);
+                ac_fail = SHOT_END_ENGINE;
+            } else if (s_cur.cam_start == CAM_START_CAPTURE_EXPIRED) {
+                ac_fail = SHOT_END_ABORTED;
+            } else {
+                ac_fail = SHOT_END_REFUSED;
+            }
+        } else if (s_shot_live &&
+                   !strobe_gated_budget_ok_after_launch(s_cur.cam_req.timeout_us, t_trig_launch)) {
+            // Revalidate the live capture now, but measure the whole handshake + watch
+            // from the trigger, not from this check. Once the handshake times out no
+            // new FIRE is possible, even if this foreground read was delayed.
+            stop_engines();
+            ac_fail = SHOT_END_ABORTED;
         }
-        return;
     }
-
-    // Revalidate the live capture now, but measure the whole handshake + watch
-    // from the trigger, not from this check. Once the handshake times out no
-    // new FIRE is possible, even if this foreground read was delayed.
-    if (s_shot_live &&
-        !strobe_gated_budget_ok_after_launch(s_cur.cam_req.timeout_us, t_trig_launch)) {
-        stop_engines();
-        end_shot(SHOT_END_ABORTED);
+    // Use the same IRQ-masked launch timestamp as analysis_us. An interrupt
+    // after camera enable, the post-launch budget check and any subsequent
+    // teardown are not launch latency. Pre-launch refusals have no timestamp.
+    stage_end_at(&s_cur_stage.arm_cam_us, t_ac0, t_trig_launch ? t_trig_launch : time_us_64());
+    if (ac_fail != SHOT_END_NONE) {
+        end_shot(ac_fail);
         return;
     }
 
@@ -2706,9 +2804,16 @@ static void step_analysing(void) {
     s_cur.analysis_us            = (t_trig_launch >= s_plan_t_fall_ref_us &&
                                     (t_trig_launch - s_plan_t_fall_ref_us) <= UINT32_MAX)
                                  ? (uint32_t)(t_trig_launch - s_plan_t_fall_ref_us) : UINT32_MAX;
+    s_stage_tracking             = false;
 
     camera_poll(&s_cur.cam);
     enter(SHOT_CAM_WAIT, s_cur.cam_req.timeout_us + CAM_ENGINE_MARGIN_US);
+    return;
+
+stay_analysing:
+    if (s_state == SHOT_ANALYSING && s_stage_tracking) {
+        s_stage_last_exit_us = time_us_64();
+    }
 }
 
 #if defined(__GNUC__)
@@ -2720,6 +2825,7 @@ static void step_triggered(void) {
     if (!s_cur.mic_only_triggered) {
         beam_enable(false);
     }
+    stage_reset_cur(true);
     s_ch5_cursor.synced = false;
 
     // V130-F2 (Option B): ARMED is 4-ch @ 125 ksps/ch (ADC_RATE_MAX_HZ / 4).
@@ -2741,11 +2847,13 @@ static void step_triggered(void) {
             age_max_us, ADC_RATE_MAX_HZ / 4u);
     }
     const size_t copy_groups = need < DETECT_SHOT_COPY_MAX_GROUPS ? need : DETECT_SHOT_COPY_MAX_GROUPS;
+    const uint64_t t_snap0 = time_us_64();
     s_snap_ok = adc_armed_snapshot(copy_groups,
                                    s_cur.mic_only_triggered ? NULL : s_snap_ch5,
                                    s_snap_ch7,
                                    DETECT_SHOT_SNAP_MAX_SAMPLES,
                                    &s_cur.snap_meta);
+    stage_end(&s_cur_stage.snap_us, t_snap0);
     if (copy_groups < need && s_snap_ok) s_cur.snap_meta.truncated = true;
     if ((s_cur.mic_only_triggered || s_cur.mic_backup_triggered) &&
         s_snap_ok && !s_cur.snap_meta.hw_err && !s_cur.snap_meta.lapped) {
@@ -2763,25 +2871,25 @@ static void step_triggered(void) {
             end_shot(SHOT_END_ABORTED);
             return;
         }
-        // F6 + V152-F2: For slow balls (cmp_transit_us > 1500 us -> travel > ~3 ms),
-        // keep the healthy 4-channel ADC_MODE_ARMED ring running continuously during
-        // pre-fire dwell (identical {1,2,5,7} 125 ksps/ch layout -> +5V_IN ch1 stays
-        // FRESH with ZERO unprotected ch1 stop!) until target_fire_us - 800 us, when
-        // strobe_live_burst_begin() arms its <= 31,500 us pre-BURST recovery alarm.
-        // Fast balls switch to BURST immediately so refine() + plan() overlap the
-        // 200 us RING_WAIT (D2(A)).
-        if (s_cur.det_ev.cmp_transit_us > 1500u) {
+        // F6 + V152-F2 + 1.78: Overlap the 200 us 500 ksps ADC0 BURST baseline
+        // fill with refine() + mic + plan() through 2500 us of Schmitt width
+        // (not FWHM). Slower passes stay in 4-ch ARMED through any dwell.
+        // step_analysing() releases an early BURST on a budget deficit or
+        // long camera wait and requires fresh +5V_IN before re-entry.
+        if (s_cur.det_ev.cmp_transit_us > SHOT_LIVE_BURST_OVERLAP_MAX_CMP_US) {
             s_live_burst_started = false;
             enter(SHOT_ANALYSING, CAM_FIRST_DELAY_MAX_US + STROBE_LIVE_RING_TIMEOUT_US + 5000u);
+            s_stage_last_exit_us = time_us_64();
             return;
         }
-        if (!strobe_live_burst_begin(&s_cur.strobe)) {
+        if (!timed_burst_begin()) {
             s_live_burst_started = false;
             end_shot(SHOT_END_ABORTED);
             return;
         }
         s_live_burst_started = true;
         enter(SHOT_ANALYSING, CAM_FIRST_DELAY_MAX_US + STROBE_LIVE_RING_TIMEOUT_US + 5000u);
+        s_stage_last_exit_us = time_us_64();
         return;
     }
 
@@ -2789,6 +2897,7 @@ static void step_triggered(void) {
     // Bounded SHOT_ANALYSING deadline (Audit SHOT-01) covers pre-launch dwell for skipped-slot LUTs.
     adc_engine_ensure_idle_nb();
     enter(SHOT_ANALYSING, CAM_FIRST_DELAY_MAX_US + 5000u);
+    s_stage_last_exit_us = time_us_64();
 }
 
 // 1.72-D: Lightweight O(1) idle ch7 mat-tap / ball-drop tap-to-wake tracker.
@@ -2949,6 +3058,20 @@ static void finalize_shot_evidence(shot_result_t *s) {
     }
 }
 
+// Supervised cancellation/fault can finish a detected shot without passing
+// through SHOT_LOGGING. Publish the same sequence-bound evidence on both paths.
+static void publish_current_shot(void) {
+    s_cur.seq = ++s_seq;
+    if (!s_cur.t_ms) s_cur.t_ms = now_ms();
+    s_cur.test = s_test;
+    finalize_shot_evidence(&s_cur);
+    s_last = s_cur;
+    s_last_stage = s_cur_stage;
+    s_last_stage.seq = s_cur.seq;
+    s_stage_tracking = false;
+    s_have_last = true;
+}
+
 static bool ms_reached(uint32_t now, uint32_t deadline) {
     return (int32_t)(now - deadline) >= 0;
 }
@@ -2971,11 +3094,7 @@ static void sup_terminate(shot_sup_term_t reason) {
                 s_cur.ended_in = s_state;
             }
             if (!s_test) {
-                s_cur.seq      = ++s_seq;
-                if (!s_cur.t_ms) s_cur.t_ms = now_ms();
-                finalize_shot_evidence(&s_cur);
-                s_last      = s_cur;
-                s_have_last = true;
+                publish_current_shot();
                 if (s_sup.state == (uint8_t)SHOT_SUP_AUTHORIZED && !s_cur.probe) {
                     s_sup.bound_shot_seq = s_cur.seq;
                     s_last_shot_end_ms = now_ms();
@@ -3559,12 +3678,7 @@ void shot_step(void) {
         break;
 
     case SHOT_LOGGING: {
-        s_cur.seq  = ++s_seq;
-        if (!s_cur.t_ms) s_cur.t_ms = now_ms();
-        s_cur.test = s_test;
-        finalize_shot_evidence(&s_cur);
-        s_last = s_cur;
-        s_have_last = true;
+        publish_current_shot();
         const bool was_sup_shot = (s_sup.state == (uint8_t)SHOT_SUP_AUTHORIZED) &&
                                   !s_test && !s_cur.probe;
         if (was_sup_shot) {
@@ -3627,6 +3741,10 @@ bool shot_last(shot_result_t *out) {
 
 const shot_result_t *shot_last_ref(void) {
     return s_have_last ? &s_last : NULL;
+}
+
+const shot_stage_timing_t *shot_last_stage_timing(void) {
+    return (s_have_last && !s_last.test && s_last_stage.seq == s_last.seq) ? &s_last_stage : NULL;
 }
 
 // ---------------------------------------------------------------------------

@@ -19,9 +19,9 @@ gate DAC owns slice 6), pending its bench check in Phase 6b; the board-level fix
 RP2350 gives us far more than this design needs, which means there is no reason to
 economise by doing things in software:
 
-| Resource | Total | Committed (2026-10-05) | Free |
+| Resource | Total | Committed (2026-12-16) | Free |
 |---|---|---|---|
-| **PIO blocks** | **3** (PIO0/1/2), 4 SMs each = 12 SMs; 32 instructions each | **3 in use** (strobe PIO0 SM0, camera PIO1 SM0 since 2026-11-10, detect PIO2 SM0) + 1 planned (I²S PIO0 SM1) | **8 SMs** after the planned one. Instructions: PIO0 13 of 32 used, PIO1 29, PIO2 8 |
+| **PIO blocks** | **3** (PIO0/1/2), 4 SMs each = 12 SMs; 32 instructions each | **3 in use** (strobe PIO0 SM0, camera PIO1 SM0 since 2026-11-10, detect PIO2 SM0) + 1 planned (I²S PIO0 SM1) | **8 SMs** after the planned one. Instructions: **PIO0 32 of 32 used (0 free)** since FW `1.76` (`strobe_tail.pio` 0..18 + `strobe_gate.pio` 19 + `strobe_burst.pio` 20..31), PIO1 29, PIO2 8 |
 | PWM slices | 12 | **5** (5, 6, 7, 10, 11 — slice 6 belongs to the gate DAC since A7's fix) | **7** |
 | DMA channels | 16 | 3 in use (capture + ring + strobe burst), ~5 planned | 10 |
 | ADC | 1 SAR, 500 ksps, round-robin + DMA | **continuous 32 KB ring** (A1 ✅) | — |
@@ -44,14 +44,14 @@ Status column: **bench** = proven on hardware; **built** = implemented, not yet 
 |---|---|---|---|
 | Beam carrier, GPIO31 | PWM slice **7B** | zero after setup | bench |
 | Demod clock, GPIO39 | PWM slice **11B**, phase-locked | zero after setup | bench |
-| Strobe current DAC, GPIO28 | PWM slice **6A** + 2-pole RC | zero | built (6b) |
+| Strobe current DAC, GPIO28 | PWM slice **6A** + 2-pole RC | zero | bench (6b/6c/6d PASS) |
 | Comparator threshold DAC, GPIO44 | PWM slice 10A + 2-pole RC | zero | bench |
-| Comparator edge timing, GPIO46 | **PIO2 SM0** (`detect.pio`), A2 | zero | built — arm/disarm proven; edge timing not yet |
+| Comparator edge timing, GPIO46 | **PIO2 SM0** (`detect.pio`), A2 | zero | bench (`detect`); shot path uses ADC5 software Schmitt (`1.67+`) |
 | Panel LED brightness, GPIO11 | PWM slice 5B | see A4. GPIO12 (ready) is SIO on/off since **A7** | bench |
 | ADC block capture | DMA, `DREQ_ADC` | zero during transfer | bench |
-| Strobe burst train, GPIO25 | **PIO0 SM0** + DMA-fed schedule | zero during burst | bench (6a–6d) |
-| Camera handshake, GPIO8/9/10 | **PIO1 SM0** (`cam_handshake.pio`); its FIRE starts the strobe burst through PIO0's flag 4 (`strobe_gate.pio`) | zero | built 2026-11-10 (A3); 7a and 7b PASS on board 1, 2026-11-13 |
-| I²S mic, GPIO4/5/6 | **PIO0 SM1** + DMA (moved from PIO1 SM0 on 2026-11-10: the camera fills PIO1) | zero | **planned** — optional header path, no firmware |
+| Strobe burst train, GPIO25 | **PIO0 SM0** + DMA-fed schedule (`strobe_burst.pio` + `strobe_gate.pio` + Phase B `strobe_tail.pio` = **32/32 PIO0 slots** since `1.76`) | zero during burst | bench (6a–6d; WP5 live) |
+| Camera handshake, GPIO8/9/10 | **PIO1 SM0** (`cam_handshake.pio`); its FIRE starts the strobe burst through PIO0's flag 4 (`strobe_gate.pio`) | zero | bench (7a/7b/7c.0/7c.1 PASS on board 1; **7c.2 PASS on Board 5, 2026-12-09**) |
+| I²S mic, GPIO4/5/6 | **PIO0 SM1** + DMA (moved from PIO1 SM0 on 2026-11-10: the camera fills PIO1) | zero | **planned** — optional header path, no firmware; PIO0 has **0 free slots** since `1.76` |
 
 > **Slice numbers corrected 2026-07-31.** This table previously said 3B / 7B / 2A. RP2350B
 > has 12 slices and the mapping is not the RP2040 formula — for GPIO ≥ 32 it is
@@ -161,12 +161,13 @@ performance trade — an allocation that violates it fails to configure, and the
 
 | Block | GPIOBASE | SM0 | SM1 |
 |---|---|---|---|
-| PIO0 | 0 | strobe (GPIO25), Ph6 — **built**; the camera gate (one instruction) just below it | I²S mic (GPIO4/5/6), Ph5 — *planned, optional* |
+| PIO0 | 0 | strobe (GPIO25), Ph6 — **built**: `strobe_tail.pio` (0..18) + `strobe_gate.pio` (19) + `strobe_burst.pio` (20..31) (**32/32 slots used, 0 free** since `1.76`) | I²S mic (GPIO4/5/6), Ph5 — *planned, optional (0 free PIO0 slots since 1.76)* |
 | PIO1 | 0 | **camera handshake (GPIO8/9/10), Ph7 — built 2026-11-10** (29 instructions) | free |
-| PIO2 | **16** | **detect (GPIO46) — built** | free |
+| PIO2 | **16** | **detect (GPIO46) — built** (shot path migrated to ADC5 software Schmitt in `1.67+`) | free |
 
 > **2026-11-10: the camera moved from PIO0 SM1 to PIO1 SM0, and the mic from PIO1 to PIO0.**
-> The handshake program is 29 instructions; PIO0 had 20 free next to the strobe's 12. RP2350's
+> The handshake program is 29 instructions; PIO0 had 20 free next to the strobe's 12 (later filled
+> to **32/32** by Phase B `strobe_tail.pio` in offsets 0..18, completed with `pre_wait:` in `1.76`). RP2350's
 > `irq prev` lets a state machine set a flag in the block numbered one below its own, so the
 > camera's FIRE still reaches the strobe engine in PIO0 with no CPU in between (A3). Both blocks
 > are base 0. `pio_alloc_init()` asserts that PIO1 is PIO0's next block.
@@ -538,16 +539,16 @@ which arms the watchdog itself, cannot reach it: its CLI allowlist refuses `capt
 |---|---|---|
 | Beam carrier | PWM **7B** | ✅ done — **validated on hardware**, see above |
 | Demod clock | PWM **11B**, phase-locked | ✅ done — **0.15 ticks across 6 reconfigurations** |
-| Gate DAC | PWM **6A** | ✅ written 2026-10-02 (`strobe gate`); bench check 6b |
+| Gate DAC | PWM **6A** | ✅ bench (`6b`/`6c`/`6d` PASS) |
 | Threshold DAC | PWM 10A | ✅ done |
 | Panel LEDs | PWR 5B + 50 Hz timer; **RDY off PWM entirely** | 🟢 A4; ✅ **A7** (RDY is SIO) |
-| Strobe burst | **PIO0 SM0** (base 0) + DMA | ✅ written 2026-10-02 (dry-test only); bench check 6a |
-| **Comparator transit timing** | **PIO2 SM0 (base 16)** | ✅ **A2 done** — *not* PIO0; see below |
-| **Camera trigger/strobe handshake** | **PIO1 SM0** (base 0); FIRE → PIO0 flag 4 | 🟡 A3 built 2026-11-10; 7a and 7b PASS on board 1 (2026-11-13); 7c.0 and 7c.1 PASS (2026-11-18), `t_cam` about 0.2 µs |
-| I²S mic | **PIO0 SM1** (base 0) + DMA | planned |
+| Strobe burst | **PIO0 SM0** (base 0) + DMA | ✅ bench (`6a`–`6d`; `32/32` PIO0 slots incl. Phase B `strobe_tail.pio` since `1.76`) |
+| **Comparator transit timing** | **PIO2 SM0 (base 16)** | ✅ **A2 done** — *not* PIO0; shot path uses ADC5 software Schmitt (`1.67+`) |
+| **Camera trigger/strobe handshake** | **PIO1 SM0** (base 0); FIRE → PIO0 flag 4 | ✅ **A3 bench** (`7a`/`7b`/`7c.0`/`7c.1` PASS on board 1; **`7c.2` PASS on Board 5, 2026-12-09**, `t_cam` ~0.2 µs) |
+| I²S mic | **PIO0 SM1** (base 0) + DMA | planned (**0 free PIO0 slots** since `1.76`) |
 | Detect + mic acquisition | ADC round-robin → **continuous DMA ring** | ✅ **A1 done** |
-| Strobe current capture | ADC ch0 → DMA, burst window | planned |
-| Pi UART | RX DMA ring; TX polled without blocking | 🟡 A5, written 2026-10-20 |
+| Strobe current capture | ADC ch0 → DMA, burst window | ✅ **done** (`6c` / WP5 live readback) |
+| Pi UART | RX DMA ring; TX polled without blocking | ✅ **A5 bench** (Protocol 4/5, `0x07..0x0A`) |
 | Power FSM, CLI, calibration, reporting | **CPU — correctly** | ✅ |
 
 ⚠ **This table previously said comparator timing goes on PIO0 SM1. That is not

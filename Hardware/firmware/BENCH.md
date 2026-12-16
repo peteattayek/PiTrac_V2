@@ -30,9 +30,10 @@ After shutdown, require `stat` **STANDBY / latch 0**; "requested shutdown" is no
 Board 3 needed a second `off` to reach that state. See PROGRESS §6/§10 for the live status
 and source trace; the earlier phase passes do not close this new finding.
 
-⚠ **Board 1 is out of service** — U11B died on 2026-08-17 (foil across D12; `PROGRESS.md` §11).
-The historical results below include board 2; **board 3 is currently active**. Use
-PROGRESS §10 for live state rather than the older inline measurement dates.
+⚠ **Board 1 is out of service for optics** — U11B died on 2026-08-17 (foil across D12; `PROGRESS.md` §11);
+it serves as the **strobe / USB-only desk testbed** (`COM5`, FW `1.79` as of `2026-12-16`).
+**Board 5** (`pitrac2`) is the assembled launch-monitor unit; see `PROGRESS.md` §0 and §10 for
+live board and firmware state rather than the older inline measurement dates below.
 
 > ### Bringing up a NEW board? Use `BRINGUP_NEW_BOARD.md` instead.
 >

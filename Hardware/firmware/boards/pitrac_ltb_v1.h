@@ -18,12 +18,19 @@
 #endif
 
 // --- Flash ------------------------------------------------------------------
-// RP2354B has 2 MB stacked internal flash.
+// RP2354B has 2 MB stacked internal flash (Winbond W25Q16JV die).
 #ifndef PICO_FLASH_SIZE_BYTES
 #define PICO_FLASH_SIZE_BYTES (2 * 1024 * 1024)
 #endif
 
-// Conservative default; the internal die is fine with the standard timings.
+// Select boot2_w25q080 (4-bit 0xEB Quad-I/O continuous-read XIP, SR2 QE bit,
+// RXDELAY=2 @ 75 MHz) for bs2_default. Embedded and executed via crt0 only when
+// PICO_EMBED_XIP_SETUP=1 (controlled by CMake option PITRAC_XIP_QSPI_EB).
+#ifndef PICO_BOOT_STAGE2_CHOOSE_W25Q080
+#define PICO_BOOT_STAGE2_CHOOSE_W25Q080 1
+#endif
+
+// 150 MHz clk_sys / 2 = 75 MHz QSPI SCK (paired with boot2_w25q080 RXDELAY=2).
 #ifndef PICO_FLASH_SPI_CLKDIV
 #define PICO_FLASH_SPI_CLKDIV 2
 #endif

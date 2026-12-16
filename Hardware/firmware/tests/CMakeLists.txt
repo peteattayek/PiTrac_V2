@@ -348,6 +348,7 @@ if(PITRAC_PIOASM)
             v173_custom_tail_admission
             v173_unrepresentable_numeric_tokens
             v174_rev07_custom_cli_and_mic_only_t1a
+            v178_cli_stage_timing_and_shot_stat
         )
             add_test(NAME cliopt.${test} COMMAND cli_optical_test ${test})
         endforeach()
@@ -400,6 +401,7 @@ if(PITRAC_PIOASM)
             f2_usb_2851_and_alternating_boundary_veto
             option_b_ch5_cursor_read_integrity_and_overrun
             v174_ch5_null_mic_only_read_and_snapshot
+            v179_dma_abort_zeroes_trans_count
         )
             add_test(NAME adcsnap.${test} COMMAND adc_snap_test ${test})
         endforeach()
@@ -595,6 +597,8 @@ if(PITRAC_PIOASM)
             v176_tail_feed_deadline
             v176_tail_cancel_witness
             v177_fw2_mic_max_dev_lifecycle
+            v178_task1_plan_interval_float_double_parity
+            v178_task2_burst_overlap_2500_dwell_and_stage_timing
         )
             add_test(NAME shotlive.${test} COMMAND shot_live_test ${test})
         endforeach()
@@ -1035,6 +1039,7 @@ foreach(test IN ITEMS
     v174_rev06_streaming_sat_history_and_wrap
     v174_mic_railed_warmup_and_clipped_hit
     v177_fw2_mic_tracker_max_dev
+    v178_float_refine_double_parity
 )
     add_test(NAME dshot.${test} COMMAND detect_shot_test ${test})
 endforeach()

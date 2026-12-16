@@ -10,6 +10,10 @@
 #include "pico/bootrom.h"
 #include "pico/flash.h"
 #include "hardware/flash.h"
+#include "hardware/xip_cache.h"
+#include "hardware/structs/pads_qspi.h"
+#include "hardware/structs/qmi.h"
+#include "hardware/sync.h"
 #include "boot/bootrom_constants.h"
 #include "boot/picobin.h"
 #include "boot/picoboot_constants.h"
@@ -195,11 +199,86 @@ const uint8_t *fwu_port_read(uint32_t offs) {
     return (const uint8_t *)(XIP_NOCACHE_NOALLOC_NOTRANSLATE_BASE + offs);
 }
 
+typedef struct {
+    uint8_t *buf;
+    uint32_t size;
+    int     *res;
+} explicit_buy_op_t;
+
+// Runs strictly from SRAM with interrupts disabled (via flash_safe_execute),
+// mirroring Pico SDK hardware_flash/flash.c. Under continuous-read QSPI XIP
+// (boot2_w25q080, 0xEB with PREFIX_LEN=0), calling Boot ROM explicit_buy ('E','B')
+// directly from Flash leaves W25Q16JV out of continuous-read while QMI M0 still
+// omits the opcode prefix, hanging Core 0 on the first XIP fetch upon return.
+// Exiting XIP cleanly before 'E','B' and restoring via the BOOTRAM_BASE setup
+// stub afterward works identically with PITRAC_XIP_QSPI_EB ON or OFF.
+static void __no_inline_not_in_flash_func(explicit_buy_cb)(void *p) {
+    const explicit_buy_op_t *op = (const explicit_buy_op_t *)p;
+
+    rom_connect_internal_flash_fn connect_internal_flash_fn =
+        (rom_connect_internal_flash_fn)rom_func_lookup_inline(ROM_FUNC_CONNECT_INTERNAL_FLASH);
+    rom_flash_exit_xip_fn flash_exit_xip_fn =
+        (rom_flash_exit_xip_fn)rom_func_lookup_inline(ROM_FUNC_FLASH_EXIT_XIP);
+    rom_explicit_buy_fn explicit_buy_fn =
+        (rom_explicit_buy_fn)rom_func_lookup_inline(ROM_FUNC_EXPLICIT_BUY);
+    rom_flash_flush_cache_fn flash_flush_cache_fn =
+        (rom_flash_flush_cache_fn)rom_func_lookup_inline(ROM_FUNC_FLASH_FLUSH_CACHE);
+    if (!connect_internal_flash_fn || !flash_exit_xip_fn ||
+        !explicit_buy_fn || !flash_flush_cache_fn) {
+        *op->res = BOOTROM_ERROR_NOT_FOUND;
+        return;
+    }
+
+    xip_cache_clean_all();
+
+    uint32_t qspi_pads[count_of(pads_qspi_hw->io)];
+    for (size_t i = 0u; i < count_of(pads_qspi_hw->io); ++i) {
+        qspi_pads[i] = pads_qspi_hw->io[i];
+    }
+    const uint32_t qmi_m1_timing = qmi_hw->m[1].timing;
+    const uint32_t qmi_m1_rcmd   = qmi_hw->m[1].rcmd;
+    const uint32_t qmi_m1_rfmt   = qmi_hw->m[1].rfmt;
+
+#if !PICO_NO_FLASH
+    uint32_t boot2_buf[64];
+    const volatile uint32_t *copy_from = (const volatile uint32_t *)BOOTRAM_BASE;
+    for (size_t i = 0u; i < 64u; ++i) {
+        boot2_buf[i] = copy_from[i];
+    }
+    __compiler_memory_barrier();
+    __dsb();
+    __isb();
+#else
+    __compiler_memory_barrier();
+#endif
+
+    connect_internal_flash_fn();
+    flash_exit_xip_fn();
+    *op->res = explicit_buy_fn(op->buf, op->size);
+    flash_flush_cache_fn();
+
+#if !PICO_NO_FLASH
+    ((void (*)(void))((uintptr_t)boot2_buf + 1u))();
+#else
+    rom_flash_enter_cmd_xip();
+#endif
+
+    for (size_t i = 0u; i < count_of(pads_qspi_hw->io); ++i) {
+        pads_qspi_hw->io[i] = qspi_pads[i];
+    }
+    qmi_hw->m[1].timing = qmi_m1_timing;
+    qmi_hw->m[1].rcmd   = qmi_m1_rcmd;
+    qmi_hw->m[1].rfmt   = qmi_m1_rfmt;
+}
+
 int fwu_port_buy(void) {
     size_t n = 0u;
     uint8_t *work = fwu_scratch(&n);
     if (!work || n < FLASH_SECTOR_SIZE) return BOOTROM_ERROR_BUFFER_TOO_SMALL;
-    return rom_explicit_buy(work, FLASH_SECTOR_SIZE);
+    int rc = BOOTROM_ERROR_NOT_FOUND;
+    explicit_buy_op_t params = { work, FLASH_SECTOR_SIZE, &rc };
+    const int flash_rc = flash_safe_execute(explicit_buy_cb, &params, UINT32_MAX);
+    return flash_rc != PICO_OK ? flash_rc : rc;
 }
 
 int fwu_port_reboot_update(uint32_t start) {

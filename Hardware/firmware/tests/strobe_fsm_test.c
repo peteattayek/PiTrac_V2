@@ -192,7 +192,7 @@ void dma_channel_configure(uint ch, const dma_channel_config *c, volatile void *
     g_dma_last_count = n;
     if (trig) g_sm[0][0].tx = n < 8u ? n : 8u;        // the feed's initial fill (TX joined, 8)
 }
-dma_stop_t dma_stop_safely(unsigned ch) { (void)ch; dma_stop_t s = { true, false, false }; return s; }
+dma_stop_t dma_stop_safely(unsigned ch) { (void)ch; dma_stop_t s = { true, false, false, 0u }; return s; }
 
 uint       pwm_gpio_to_slice_num(uint p) { return (p >> 1) & 7u; }
 uint       pwm_gpio_to_channel(uint p) { return p & 1u; }
@@ -347,7 +347,7 @@ bool     adc_ring_nb_stop_pending(void) { return false; }
 void     adc_engine_ensure_idle_nb(void) { adc_engine_set_mode(ADC_MODE_IDLE); }
 void     adc_engine_service(void) {}
 void     dma_stop_nb_begin(unsigned ch) { (void)ch; }
-bool     dma_stop_nb_poll(unsigned ch, dma_stop_t *o) { (void)ch; if (o) { o->completed = true; o->read_error = false; o->write_error = false; } return true; }
+bool     dma_stop_nb_poll(unsigned ch, dma_stop_t *o) { (void)ch; if (o) { o->completed = true; o->read_error = false; o->write_error = false; o->remaining = 0u; } return true; }
 size_t   adc_ring_nb_copy(unsigned c, uint64_t t, uint16_t *d, size_t n, bool *o, uint64_t *s, size_t *w) {
     (void)c; (void)t; (void)d; (void)n; if (o) *o = false; if (s) *s = 0u; if (w) *w = 0u; return 0u;
 }

@@ -544,12 +544,47 @@ target_link_libraries(pitrac
 #   microphone max_dev diagnostic (detect_mic_tracker_t / shot_mic_diag_t,
 #   reset on every arm attempt including SHOT_SETTLING entry, retained across
 #   shot completion and disarm, printed as max_dev=%u on `shot mic`).
+# 1.78: Trigger-to-launch latency reduction & XIP/stage telemetry:
+#   - Task 1: Converts refine_interval() (detect_shot.c) and
+#     plan_interval_consistent()/step_analysing() (shot.c) floating-point math
+#     from double to Cortex-M33 hardware VFP float while preserving exact
+#     uint64_t/int64_t integer boundary and rational cross-product checks,
+#     eliminating libm:s_nextafter.o and reclaiming Flash + SRAM headroom.
+#   - Task 2: Raises D2(A) fast-shot BURST-overlap threshold 1500 -> 2500 us
+#     (SHOT_LIVE_BURST_OVERLAP_MAX_CMP_US) while preserving DWELL_FOR_BUDGET
+#     abort + +5V_IN re-entry fallback.
+#   - Task 3: Adds live QMI M0 XIP register readout in `id` and compact
+#     per-stage trigger-to-launch timing telemetry (`shot last` / `shot`).
+#   - Task 4: Adds CMake option PITRAC_XIP_QSPI_EB (default ON) embedding
+#     boot2_w25q080 (PICO_EMBED_XIP_SETUP=1, 4-bit 0xEB QSPI XIP @ 75 MHz,
+#     RXDELAY=2, copied to BOOTRAM_BASE for hardware_flash/ROM restore).
+# 1.79: Bench silicon bugfixes on top of 1.78:
+#   - Task 1 (fw_layout.c): Replaces direct rom_explicit_buy() with an SRAM
+#     flash_safe_execute() callback (explicit_buy_cb) that cleans XIP cache,
+#     saves QSPI pads + QMI M1, copies BOOTRAM_BASE (256 B) to stack, calls
+#     connect_internal_flash() + flash_exit_xip() before Boot ROM 'E','B',
+#     flushes cache, re-enters XIP via the boot2 copyout, and restores pads/M1
+#     (fixes TBYB continuous-read XIP hang with PITRAC_XIP_QSPI_EB ON or OFF).
+#   - Task 2 (dma_safe.[ch], adc_engine.c): Preserves pre-abort CHx_TRANS_COUNT
+#     in dma_stop_t.remaining after CTRL.EN=0 + bus-settle and before CHAN_ABORT
+#     zeroes TRANS_COUNT on RP2354B silicon; stops ADC before dma_stop_safely()
+#     and uses st.remaining in adc_capture_triggered() and adc_capture() W1-15.
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 77)
+set(PITRAC_FW_VERSION_MINOR 79)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
+
+# 4-bit Quad-SPI 0xEB continuous-read XIP on RP2354B internal W25Q16JV flash
+# (75 MHz SCK with CLKDIV=2, RXDELAY=2). When ON, crt0 executes boot2_w25q080
+# on Core 0 stack and copies the 256 B setup stub to BOOTRAM_BASE (0x400e0000)
+# so hardware_flash and boot ROM flash operations restore 0xEB XIP cleanly.
+# Set -DPITRAC_XIP_QSPI_EB=OFF for a Boot-ROM-default XIP A/B comparison build.
+option(PITRAC_XIP_QSPI_EB "Embed boot2_w25q080 for 4-bit 0xEB QSPI XIP on RP2354B" ON)
+if (PITRAC_XIP_QSPI_EB)
+    target_compile_definitions(pitrac PRIVATE PICO_EMBED_XIP_SETUP=1)
+endif()
 
 # Try before you buy (fw_update.h): the boot ROM runs this image only on a
 # FLASH_UPDATE boot until it buys itself, and goes back to the previous image if

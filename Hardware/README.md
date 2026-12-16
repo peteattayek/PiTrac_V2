@@ -87,8 +87,9 @@ assumptions.
 ## Status
 
 Bring-up is staged, and each phase is independently provable on the bench before
-the next begins. **The live status is always `firmware/PROGRESS.md` §0 and the top
-block of §10** — this table is a summary as of 2026-11-16.
+the next begins. **The live status is always [`firmware/PROGRESS.md`](firmware/PROGRESS.md) §0 and the top
+block of §10, together with [`../Software/pitrac-rpi5/CAPABILITY_MATRIX.md`](../Software/pitrac-rpi5/CAPABILITY_MATRIX.md)** —
+this table is a summary as of **2026-12-16**.
 
 | Phase | |
 |---|---|
@@ -98,12 +99,12 @@ block of §10** — this table is a summary as of 2026-11-16.
 | 1b · Pi soft-shutdown vs. a simulated Pi | ✅ |
 | 1c · panel indicators | ✅ |
 | 2 · beam carrier + demod phase lock | ✅ |
-| 3 · photodiode chain and calibration | 🟡 §3.1–3.6 done on board 3; first real ball waveform passed; comparator timing and the 20-pass set are open |
-| 4 · trigger-source experiment | 🟡 firmware written, bench not started |
-| 5 · microphone | 🟡 front end validated; no onset-detection or veto firmware yet |
-| 6 · strobe | ✅ **Complete on board 1 (2026-11-10).** 6a/6b dry tests PASS (2026-10-06); TP3 loop stability PASS (2026-10-08); the CR-23 gate-drive rework; **6d PASS (2026-10-15)**; the ADC0 readback fix (2026-10-16); 6c to 9 A: `strobe cal 9`, bursts (the boost hiccups after 50 µs pulses, CR-25), the session cap. Another board needs its own 6a–6d |
-| 7 · cameras | 🟡 the handshake in PIO1 since image 1.5 (2026-11-10); on board 1, **7a and 7b PASS (2026-11-13)**; 7c allowed by the owner (2026-11-13), the camera only through a TXS0108E module (CR-09); **7c.0 and 7c.1 PASS (2026-11-18)**: the Mira220 in slave mode, triggered by the board, `t_cam` about 0.2 µs; 7c.2 (a second camera, a TXS0108E each) written 2026-11-20; **7c.3 (the geometry check, desk) PASS (2026-11-20)** |
-| 8 · Pi integration | 🟡 on board 1 with a real Pi, **first seating and 8.0b–8.10 PASS (2026-11-02 to 2026-11-12)**: the shutdown handshake, halt telemetry, the serial link, firmware updates from the Pi with A/B rollback, and the strobe with a Pi present; the shot messages not written |
+| 3 · photodiode chain and calibration | 🟡 §3.1–3.6 done on Board 3 (and Board 5 brought up through §12); Option B ADC-only software Schmitt trigger (`1.67`+), `HPF_TRACK` (`1.68`+), and `38.00 mm` optical path live-proven on Board 5 (`1.69`–`1.77`); comparator §3.7 20-pass remains bench-only (see [`firmware/PROGRESS.md`](firmware/PROGRESS.md) §0 & [`../Software/pitrac-rpi5/CAPABILITY_MATRIX.md`](../Software/pitrac-rpi5/CAPABILITY_MATRIX.md)) |
+| 4 · trigger-source experiment | 🟡 comparator-vs-ADC firmware written (`detect log/stats/cond`); superseded on the live shot path by Option B (`detect_shot.c`) |
+| 5 · microphone | 🟡 front end validated; `U16`/`ch7` onset scoring (`1.68`), `mic_backup` up to `99.8 mph` (`1.72`), `SHOT_MIC_ONLY` + `T1-A` (`1.74 r2` `PASS`), and `max_dev` (`1.77`) implemented; beam-off `2b` live shots pending (see [`../Software/pitrac-rpi5/CAPABILITY_MATRIX.md`](../Software/pitrac-rpi5/CAPABILITY_MATRIX.md)) |
+| 6 · strobe | ✅ **Complete on Board 1 (2026-11-10)** (`6a/6b`, TP3 stability, CR-23 rework, `6d` clamp, `6c` to 9 A + session cap) and **live-proven in integrated shots on Board 5 (`1.63`–`1.77`)**: `WP5` two-phase `28 ms` ADC0 watch + `strobe_tail.pio` up to `150 ms` (`1.76` `pre_wait:` + `6 ms` tail slack + `tail_cut`). Another board needs its own `6a`–`6d` |
+| 7 · cameras | ✅ **7a/7b (2026-11-13) and 7c.0/7c.1 (2026-11-18) PASS on Board 1; 7c.2 formal LA PASS on Board 5 (2026-12-09, `1.68`, `4–16 ns` skew, `12/12` pairs, `CAM_TIMEOUT` PASS); 7c.3 desk geometry PASS (2026-11-20)** (two Mira220 cameras via `TXS0108E`, `CR-09`; see [`firmware/PROGRESS.md`](firmware/PROGRESS.md) §0 & [`../Software/pitrac-rpi5/CAPABILITY_MATRIX.md`](../Software/pitrac-rpi5/CAPABILITY_MATRIX.md)) |
+| 8 · Pi integration | 🟡 **Board 1 `8.0b–8.10` PASS (2026-11-02..12); Board 5 live `1.12 → 1.77` zero-unplug Pi OTA, Protocol 5 (`0x01–0x06`, `0x10–0x15`, `0x20–0x23`) + `1.74+` supervised opcodes (`0x07–0x0A`), and Pi 5 `6307b22` (`RAW12` + `ready_gate`) stack live on `pitrac2`.** FW `1.79` silicon-verified on Board 1 (2026-12-16, bought Partition B); Board 5 `1.78` OTA in Partition A (`1.77` in B) awaits PSU power-cycle before OTA to `1.79` (see [`firmware/PROGRESS.md`](firmware/PROGRESS.md) §0/§10 & [`../Software/pitrac-rpi5/CAPABILITY_MATRIX.md`](../Software/pitrac-rpi5/CAPABILITY_MATRIX.md)) |
 
 ---
 

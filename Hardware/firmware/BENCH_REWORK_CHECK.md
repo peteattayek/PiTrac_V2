@@ -102,9 +102,10 @@ strobe
 ```
 
 Record label and UID. For powered testing use the image settled for that board in
-[PROGRESS.md](PROGRESS.md) section 10: Board 5 (COM10) runs 1.12 in A, with r5 in B
-(2026-11-23). When this was written the only reviewed image was **r5**, version 1.1, Release
-**`Oct 20 2026 14:59:52`**, 224720 text / 0 data / 422112 bss; UF2 SHA256:
+[PROGRESS.md](PROGRESS.md) §0 and §10 (as of `2026-12-16`: Board 1 runs `1.79` in B / `1.78` in A,
+and Board 5 runs `1.78` in A / `1.77` in B awaiting PSU power-cycle + OTA to `1.79`; when this
+checklist was written `2026-11-23`, Board 5 ran `1.12` in A with `r5` in B). Originally the baseline
+reviewed image was **r5**, version 1.1, Release **`Oct 20 2026 14:59:52`**, 224720 text / 0 data / 422112 bss; UF2 SHA256:
 `AC5F4493F5A4C7E8B9B1A387BE128F42055410AFADC9A5B58C092ADBC272ACF7`.
 If the board runs something else, **reflash first** by [HANDOFF.md](HANDOFF.md) section 4,
 after saving the old `id` and `cfg`; then repeat these checks. Do not rebuild or use `build_hang`. A partition-table

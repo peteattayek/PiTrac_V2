@@ -66,7 +66,7 @@ static const char *test_name;
 typedef struct { uint32_t cs; uint32_t result; uint32_t fcs; uint32_t fifo; } mock_adc_hw_t;
 typedef struct { uint32_t ctrl_trig; uint32_t transfer_count; } mock_dma_ch_t;
 typedef struct { mock_dma_ch_t ch[12]; } mock_dma_hw_t;
-typedef struct { bool completed; bool read_error; bool write_error; } dma_stop_t;
+typedef struct { bool completed; bool read_error; bool write_error; uint32_t remaining; } dma_stop_t;
 
 static mock_adc_hw_t  mock_adc;
 static mock_dma_hw_t  mock_dma;
@@ -361,7 +361,7 @@ static size_t ring_write_index(void) {
     }
     return ret;
 }
-static dma_stop_t dma_stop_safely(uint ch) { (void)ch; dma_stop_t st = { true, false, false }; return st; }
+static dma_stop_t dma_stop_safely(uint ch) { (void)ch; dma_stop_t st = { true, false, false, 0u }; return st; }
 static void dma_clear_errors(uint ch) { (void)ch; }
 dma_channel_config dma_channel_get_default_config(uint ch) { (void)ch; dma_channel_config c = { DMA_CH0_CTRL_TRIG_EN_BITS }; return c; }
 void channel_config_set_transfer_data_size(dma_channel_config *c, enum dma_channel_transfer_size sz) { (void)c; (void)sz; }

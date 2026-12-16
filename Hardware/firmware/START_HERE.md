@@ -99,7 +99,8 @@ at the bottom of the window.
 and a new file at `firmware/build/pitrac.uf2`.
 
 **The firmware builds clean** (SDK 2.3.0, toolchain 15_2_Rel1, no warnings) — roughly
-124 KB of 2 MB flash and 86 KB of 520 KB RAM as of 2026-08-24. If *your* first build throws
+315 KB of 2 MB flash and 477 KB static BSS (including the 312 KiB OTA staging buffer) as of
+FW 1.79 (2026-12-16). If *your* first build throws
 errors it is almost certainly the toolchain or the import step, not the code; see
 Troubleshooting at the bottom.
 
@@ -310,9 +311,9 @@ see the script's header.)
 | `SETUP.md` | Toolchain detail and the manual install path |
 
 **Current status lives in `PROGRESS.md` §0 and the top block of §10** — not here, so this file
-does not go stale. As of 2026-10-15 **strobe 6a/6b and 6d have passed on board 1**, and 6c is
-in progress there (up to 24 %, after a gate-drive rework) — see `PROGRESS.md` §10. The results index for Phase 3 is
-in `PROGRESS.md` §5. Older history is in `PROGRESS_ARCHIVE.md`.
+does not go stale. See `PROGRESS.md` §0 and §10 for current board state, firmware versions, and
+active bench work. The results index for Phase 3 is in `PROGRESS.md` §5. Older history is in
+`PROGRESS_ARCHIVE.md`.
 
 🔵 **Bringing up a newly assembled board? Use `BRINGUP_NEW_BOARD.md`, not this document.**
 This one teaches the toolchain from nothing; that one is the ordered per-board driver, and
