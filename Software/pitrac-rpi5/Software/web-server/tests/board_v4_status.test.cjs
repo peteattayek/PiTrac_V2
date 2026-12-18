@@ -568,3 +568,281 @@ test('Ready Gate selector defaults to p6_required, shows textContent-only warnin
     assert.equal(elements['v4-sess-ready-gate'].value, 'p6_required');
     assert.match(elements['v4-ready-gate-badge'].className, /\bhidden\b/);
 });
+
+test('Guided ChArUco UI updates 5 readiness pills, renders 5x4 heatmap canvas, handles Solve All weak regions & beforeunload stop', async () => {
+    const jsSrc = fs.readFileSync(path.join(__dirname, '../static/js/board_v4.js'), 'utf8');
+    const htmlSrc = fs.readFileSync(path.join(__dirname, '../templates/board_v4.html'), 'utf8');
+    for (const id of [
+        'guided-canvas-cam0', 'guided-canvas-cam1', 'guided-coaching-banner',
+        'guided-pill-world', 'guided-pill-stereo', 'guided-pill-cam0', 'guided-pill-cam1', 'guided-pill-diversity',
+        'guided-charge-bar', 'guided-solve-all-btn', 'guided-keep-intrinsics', 'raw12-cap-btn',
+        'guided-max-cell-hits', 'guided-max-frames',
+    ]) {
+        assert.match(htmlSrc, new RegExp(`id="${id}"`));
+    }
+    assert.match(htmlSrc, /id="guided-max-frames"[^>]*value="40"[^>]*max="60"/);
+    assert.match(htmlSrc, /id="guided-max-cell-hits"[^>]*value="4"[^>]*min="2"[^>]*max="8"/);
+    assert.doesNotMatch(jsSrc, /innerHTML/);
+
+    const canvasOps = [];
+    const mockCtx = {
+        clearRect: () => {},
+        fillRect: (...a) => canvasOps.push(['fillRect', a]),
+        strokeRect: (...a) => canvasOps.push(['strokeRect', a]),
+        fillText: (t) => canvasOps.push(['fillText', t]),
+        measureText: (t) => ({width: t.length * 8}),
+        save: () => {},
+        restore: () => {},
+        setLineDash: (d) => canvasOps.push(['setLineDash', d]),
+        beginPath: () => {},
+        moveTo: () => {},
+        lineTo: () => {},
+        closePath: () => {},
+        stroke: function() { canvasOps.push(['stroke', this.strokeStyle]); },
+        arc: () => {},
+        fill: () => {},
+    };
+    const winHandlers = {};
+    const docHandlers = {};
+    const weakClasses = new Set(['hidden']);
+    const elements = {
+        'guided-canvas-cam0': {width: 800, height: 700, getContext: () => mockCtx},
+        'guided-canvas-cam1': {width: 800, height: 700, getContext: () => mockCtx},
+        'guided-mode-strobe': {checked: true},
+        'guided-strobe-confirm': {checked: false},
+        'guided-amps': {value: '5.5'},
+        'guided-pulse-us': {value: '20'},
+        'guided-fps': {value: '7'},
+        'guided-max-frames': {value: '40'},
+        'guided-max-cell-hits': {value: '4'},
+        'guided-max-duration': {value: '45'},
+        'guided-keep-intrinsics': {checked: false},
+        'guided-resume-weak-btn': {classList: {add: c => weakClasses.add(c), remove: c => weakClasses.delete(c)}},
+        'raw12-world-placement': {value: 'vertical_facing_lm'},
+        'raw12-lens-id': {value: 'mira220-stock'},
+        'raw12-focus-mark': {value: '0.70m'},
+        'raw12-origin-x': {value: '0'},
+        'raw12-origin-y': {value: '0'},
+        'raw12-origin-z': {value: '0'},
+    };
+    const emergencyFetches = [];
+    let wsAccepted = false;
+    class GuidedSocket {
+        static OPEN = 1;
+        constructor() {
+            this.readyState = 1;
+            queueMicrotask(() => this.onopen());
+        }
+        send() {
+            queueMicrotask(() => {
+                if (!wsAccepted) this.close();
+                else this.onmessage({data: JSON.stringify({event: 'status', ws_id: 'ws1', status: {active: false}})});
+            });
+        }
+        close() {
+            if (this.readyState !== 1) return;
+            this.readyState = 3;
+            queueMicrotask(() => this.onclose());
+        }
+    }
+    const ctx = vm.createContext({
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        WebSocket: GuidedSocket,
+        window: {location: {protocol: 'http:', host: 'testserver'}, addEventListener: (e, fn) => { winHandlers[e] = fn; }},
+        document: {
+            visibilityState: 'visible',
+            addEventListener: (e, fn) => { docHandlers[e] = fn; },
+            getElementById: id => elements[id] ||= {},
+        },
+        fetch: (url, opts) => { emergencyFetches.push([url, opts]); return Promise.resolve({ok: true, status: 200, text: async () => '{}'}); },
+    });
+    vm.runInContext(jsSrc, ctx);
+
+    // Unchecked strobe safety confirmation blocks start without hitting API
+    let apiCalls = [];
+    ctx.fetchJson = async (url, opts) => {
+        apiCalls.push([url, opts ? JSON.parse(opts.body || '{}') : null]);
+        if (url === '/api/v2/calibration/raw12/guided/start') {
+            return {ok: true, status: 200, data: {ok: true, session_id: 'g1', data: {active: true, use_strobe: true, state: {readiness: {}, heatmaps: {cam0: [], cam1: []}}}}};
+        }
+        if (url === '/api/v2/calibration/raw12/solve-all') {
+            return {
+                ok: true, status: 200,
+                data: {
+                    ok: false, all_validated: false, failed_stage: 'cam0_mono',
+                    message: 'Holdout RMS exceeded', weak_regions: ['CAM0 top-right (0 hits)'],
+                    summary: {cam0_holdout_rms_px: 0.62, cam1_holdout_rms_px: 0.21},
+                },
+            };
+        }
+        return {ok: true, status: 200, data: {ok: true}};
+    };
+    ctx.refreshRaw12Status = async () => {};
+    ctx.refreshV4SessionConfig = async () => {};
+    ctx.refreshGuidedCalStatus = async () => {};
+    ctx.refreshBoardStatus = async () => {};
+
+    await ctx.startGuidedSweep(false);
+    assert.equal(apiCalls.length, 0);
+    assert.match(elements['guided-stream-status'].textContent, /safety confirmation/i);
+
+    // Confirmed strobe sweep starts and beforeunload fires keepalive emergency stop
+    elements['guided-strobe-confirm'].checked = true;
+    await ctx.startGuidedSweep(false);
+    assert.equal(apiCalls.length, 0, 'socket open alone is not operator authentication');
+    wsAccepted = true;
+    await ctx.startGuidedSweep(false);
+    assert.equal(apiCalls.length, 1);
+    assert.equal(apiCalls[0][0], '/api/v2/calibration/raw12/guided/start');
+    assert.equal(apiCalls[0][1].confirm_live_flash, true);
+    assert.equal(apiCalls[0][1].max_frames, 40);
+    assert.equal(apiCalls[0][1].max_cell_hits, 4);
+    assert.equal(apiCalls[0][1].ws_id, 'ws1');
+
+    winHandlers.beforeunload();
+    assert.equal(emergencyFetches.length, 1);
+    assert.equal(emergencyFetches[0][0], '/api/v2/calibration/raw12/guided/stop');
+    assert.equal(emergencyFetches[0][1].keepalive, true);
+
+    // Render heatmap + pulsing target cell + readiness pills
+    const sampleState = {
+        grid_rows: 4, grid_cols: 5, cell_target: 3,
+        heatmaps: {
+            cam0: [[0,1,2,3,0],[1,3,3,2,1],[1,2,3,3,1],[0,1,2,1,0]],
+            cam1: [[3,3,3,3,3],[3,3,3,3,3],[3,3,3,3,3],[3,3,3,3,3]],
+        },
+        readiness: {
+            world_pose_captured: true, stereo_pairs: 21, target_stereo_pairs: 20, stereo_pairs_ok: true,
+            cam0_fov_pct: 80, cam0_fov_ok: true, cam1_fov_pct: 100, cam1_fov_ok: true,
+            diversity_ok: true, diversity: {tilt_ok: true, scale_ratio: 1.35}, all_ready: true,
+        },
+        coaching: {camera: 'cam0', row: 0, col: 4, message: 'Move board to CAM0 top-right'},
+    };
+    ctx.renderGuidedFrame({
+        use_strobe: true, grab_id: 5, accepted: true, reason: 'ACCEPTED',
+        cam0: {corner_count: 24, max12: 2600, tilt_x_deg: 15, tilt_y_deg: -10, corners_px: [[400, 350]], board_outline_px: [[200,200],[600,200],[600,500],[200,500]]},
+        cam1: {corner_count: 22, max12: 2500, tilt_x_deg: 14, tilt_y_deg: -9, corners_px: [[410, 360]], board_outline_px: [[200,200],[600,200],[600,500],[200,500]]},
+        state: sampleState,
+        safety: {rolling_charge_mc: 4.4, charge_soft_cap_mc: 24, charge_hard_cap_mc: 30, strobe_pulses_fired: 40, gate_percent: 18, elapsed_s: 6.2, max_duration_s: 45},
+    });
+    assert.match(elements['guided-pill-world'].textContent, /LOCKED/);
+    assert.match(elements['guided-pill-stereo'].textContent, /21\/20/);
+    assert.match(elements['guided-charge-text'].textContent, /4\.40 \/ 30\.0 mC/);
+    assert.ok(canvasOps.some(o => o[0] === 'setLineDash'));
+
+    // REGION_FULL must be amber even during the preceding accept's 260 ms green flash.
+    canvasOps.length = 0;
+    vm.runInContext('_guidedFlashUntilMs = Date.now() + 260;', ctx);
+    ctx.renderGuidedFrame({
+        use_strobe: true, grab_id: 6, accepted: false, reason: 'REGION_FULL',
+        cam0: {corner_count: 42, max12: 2400, tilt_x_deg: 2, tilt_y_deg: 1, corners_px: [[400, 350]], board_outline_px: [[200,200],[600,200],[600,500],[200,500]]},
+        cam1: {corner_count: 40, max12: 2300, tilt_x_deg: 2, tilt_y_deg: 1, corners_px: [[410, 360]], board_outline_px: [[200,200],[600,200],[600,500],[200,500]]},
+        state: sampleState,
+        safety: {rolling_charge_mc: 4.58, charge_soft_cap_mc: 24, charge_hard_cap_mc: 30, strobe_pulses_fired: 41, gate_percent: 36, elapsed_s: 6.4, max_duration_s: 45},
+    });
+    assert.ok(canvasOps.some(o => o[0] === 'stroke' && o[1] === '#f59e0b'), 'REGION_FULL should use amber board outline');
+    assert.ok(canvasOps.some(o => o[0] === 'fillText' && String(o[1]).includes('Region full — move to a red cell')));
+    assert.match(elements['guided-stream-status'].textContent, /Region full — move to a red cell/);
+    assert.match(elements['guided-coaching-banner'].textContent, /Region full — Move board to CAM0 top-right/);
+    assert.match(elements['guided-coaching-banner'].className, /alert-warning/);
+
+    // Failed Solve All reveals Resume & Add Frames button and displays weak regions
+    await ctx.solveAllRaw12Calibration();
+    assert.equal(weakClasses.has('hidden'), false);
+    assert.match(elements['guided-solve-summary'].textContent, /NOT IMPORTED/);
+    assert.match(elements['guided-solve-summary'].textContent, /CAM0 top-right/);
+
+    // A hidden tab during a pending arm must stop; a late POST cannot re-enable the sweep.
+    let reply;
+    ctx.fetchJson = () => new Promise(resolve => { reply = resolve; });
+    const pendingStart = ctx.startGuidedSweep(true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(elements['guided-stop-btn'].disabled, false);
+    ctx.document.visibilityState = 'hidden';
+    docHandlers.visibilitychange();
+    assert.equal(JSON.parse(emergencyFetches.at(-1)[1].body).reason, 'TAB_HIDDEN');
+    reply({data: {ok: true, data: {active: true}}});
+    await pendingStart;
+    assert.doesNotMatch(elements['guided-stream-status'].textContent, /VIDEO ACTIVE/);
+    // Explicit Stop while the staircase POST is pending must also detach
+    // before closing. Even a failed POST should leave Stop available.
+    ctx.document.visibilityState = 'visible';
+    const beforePendingStop = emergencyFetches.length;
+    const pendingArm = ctx.startGuidedSweep(false);
+    await new Promise(resolve => setImmediate(resolve));
+    let stopPosts = 0;
+    ctx.fetchJson = async url => {
+        assert.match(url, /guided\/stop$/);
+        stopPosts++;
+        return {ok: false, data: {ok: false, error: 'NETWORK_ERROR'}};
+    };
+    await ctx.stopGuidedSweep('USER_STOP');
+    reply({data: {ok: true, data: {active: true}}});
+    await pendingArm;
+    assert.equal(stopPosts, 1);
+    assert.equal(emergencyFetches.length, beforePendingStop);
+    assert.equal(elements['guided-stop-btn'].disabled, false);
+    assert.match(elements['guided-stream-status'].textContent, /DISARM UNVERIFIED/);
+
+    ctx.fetchJson = async () => ({ok: false, data: {ok: false, error: 'NETWORK_ERROR'}});
+    const prevEmergencyCount = emergencyFetches.length;
+    // Simulate an active sweep with real connectGuidedWs() where Stop fails DISARM_UNVERIFIED:
+    // closing WS inside stopGuidedSweep must NOT trigger a duplicate WS_DISCONNECTED emergency stop.
+    assert.equal(await ctx.connectGuidedWs(), true);
+    vm.runInContext('_guidedActive = true; _guidedStarting = false;', ctx);
+    await ctx.stopGuidedSweep('USER_STOP');
+    await new Promise(resolve => setImmediate(resolve));
+    assert.match(elements['guided-stream-status'].textContent, /DISARM UNVERIFIED/);
+    assert.equal(emergencyFetches.length, prevEmergencyCount);
+
+    // Unlocking operator PIN must refresh guided calibration status so heatmaps/pills populate.
+    let guidedRefreshed = 0;
+    ctx.refreshGuidedCalStatus = async () => { guidedRefreshed += 1; };
+    elements['v4-auth-token-input'] = {value: 'pin-1234'};
+    ctx.fetchJson = async (url) => ({status: 200, ok: true, data: {ok: true, url}});
+    await ctx.applyOperatorToken();
+    assert.equal(guidedRefreshed, 1);
+});
+
+test('Delayed idle status cannot suppress live Stop; idle booked charge expires only on a fresh reading', async () => {
+    const elements = {'guided-strobe-confirm': {checked: true}, 'guided-mode-strobe': {checked: true}};
+    const handlers = {};
+    const emergency = [];
+    let tick = null;
+    const ctx = vm.createContext({
+        setTimeout: cb => { tick = cb; return 1; },
+        clearTimeout: () => { tick = null; },
+        window: {location: {host: 'testserver'}},
+        WebSocket: class { static OPEN = 1; },
+        document: {
+            visibilityState: 'visible',
+            getElementById: id => elements[id] ||= {},
+            addEventListener: (event, fn) => { handlers[event] = fn; },
+        },
+        fetch: async (url, opts) => { emergency.push(JSON.parse(opts.body).reason); return {ok: false}; },
+    });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../static/js/board_v4.js'), 'utf8'), ctx);
+    vm.runInContext('_guidedWs = {readyState: 1, close() {}}; _guidedWsId = "connected";', ctx);
+    const idle = charge => ({ok: true, data: {ok: true, active: false, rolling_charge_mc: charge, state: {}}});
+    ctx.fetchJson = async () => idle(23.94);
+    await ctx.refreshGuidedCalStatus();
+    assert.equal(elements['guided-charge-bar'].value, 23.94);
+    ctx.fetchJson = async () => idle(0);
+    tick();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(elements['guided-charge-bar'].value, 0);
+
+    let reply;
+    ctx.fetchJson = () => new Promise(resolve => { reply = resolve; });
+    const delayed = ctx.refreshGuidedCalStatus();
+    ctx.fetchJson = async () => ({ok: true, data: {ok: true, data: {active: true, use_strobe: true}}});
+    await ctx.startGuidedSweep(false);
+    reply(idle(0));
+    await delayed;
+    assert.equal(elements['guided-stop-btn'].disabled, false);
+    ctx.document.visibilityState = 'hidden';
+    handlers.visibilitychange();
+    assert.deepEqual(emergency, ['TAB_HIDDEN']);
+});

@@ -128,13 +128,14 @@ class ActiveLease:
     acquired_monotonic_ms: int
 
 
-# LINK_CAPS (0x07) cap_flags bits (Firmware 1.74+ INTERFACE_CONTRACT_v1.74.md §3.1).
+# LINK_CAPS (0x07) cap_flags bits (Firmware 1.74+ INTERFACE_CONTRACT_v1.74.md §3.1; 1.80+ multi-frame).
 CAP_F_SAT_HISTORY_06 = 0x01
 CAP_F_CUSTOM_STRICT_07 = 0x02
 CAP_F_SUPERVISED_ONESHOT = 0x04
 CAP_F_MIC_ONLY_BEAM_OFF = 0x08
 CAP_F_SHOT_EXT_EVIDENCE = 0x10
 CAP_F_APPLIED_BEAM_DUTY = 0x20
+CAP_F_MULTI_FRAME = 1 << 6
 
 
 @dataclass
@@ -162,6 +163,7 @@ class BoardCapabilities:
     mic_only_beam_off: bool = False
     shot_ext_evidence: bool = False
     applied_beam_duty: bool = False
+    multi_frame_shots: bool = False
     v174_limits: Optional[Dict[str, int]] = None
 
     def to_dict(self) -> Dict[str, Any]:
@@ -186,6 +188,7 @@ class BoardCapabilities:
             "mic_only_beam_off": self.mic_only_beam_off,
             "shot_ext_evidence": self.shot_ext_evidence,
             "applied_beam_duty": self.applied_beam_duty,
+            "multi_frame_shots": self.multi_frame_shots,
             "v174_limits": dict(self.v174_limits) if self.v174_limits is not None else None,
         }
 

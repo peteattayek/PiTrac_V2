@@ -52,6 +52,7 @@ Cross-references to `Q<n>` are open questions in `PROGRESS.md` §3. `A<n>` are f
 | **CR-34** | **Preferred Rev 2 Beam & Optical Layout:** `~2.0–2.4 A` separated ballast + `5–42 %` variable duty cycle (`U9` clamp `~4.2–4.4 µs`), `5 %` standby wake + `1 hr` auto-off, `0°`-yaw cameras with `~24°–28°` uprange light sheet, and **delete `U16` mic subsystem** | ⭐ **Preferred (owner, 2026-12-12)** — supersedes `CR-30` | Change `R73/R74` (`~0.78–0.94 Ω` off `D11` island) + `U9` RC + `CR-12` vias + local MLCCs + angled light-sheet mount; **remove `U16` mic circuit** | Eliminates CC-driver & mic BOM/board area, cools `D11` with higher photon efficiency & `-35 %` `+5 V` ripple, enables `5 %` RG0 eye-safe standby wake in total darkness, and gives constant-depth `0°`-yaw stereo imaging across `~500 mm` with clubhead separated uprange |
 | **CR-35** | **Fast `C81` HPF reset & strobe-blanking clamp on unused `U14.S2`** (cuts post-strobe / practice-swing / wake re-arm from `~2.5 s` to `< 0.4 s`) | ⭐ **Preferred (owner, 2026-12-12)** — pairs with `CR-34` & `CR-36` | **1 resistor (`1 kΩ` `0603` from `U14.S2` → `V_ped` per `CR-36`, or `GND` on Rev 1 rework)** — zero new ICs, zero new GPIOs! | `C81/R96` (`330 nF × 2 MΩ`, `τ = 0.66 s`, or `1 µF × 2 MΩ = 2.0 s`) forces a `2–6 s` settle after `beam on` or any `9 A` strobe burst (incl. practice swings); wiring `U14`'s unused `S2` throw through `1 kΩ` to `V_ped` gives `τ = 0.33–1.0 ms` (`2,000×` faster) reset/clamp using existing `GPIO33` (see `CR-36` if omitting `U14` altogether) |
 | **CR-36** | **Positive `~0.35–0.50 V` DC pedestal on `U12B` (`R96`, `R100`/`R98`) & `U14` (`HPF_HOLD`) disposition** | 🔴 **High — measured in Batches 2–5 on Board 5 (2026-12-14)** — pairs with `CR-35` | Low-Z `~0.35–0.50 V` `V_ped` buffer + re-tie `R96`/`R100` (`R98`, `CR-35` `1 kΩ`); optional `C81 → 1 µF` or omit `U14` | `R96`/`R100` to `GND` parks `U12B` at `+13.75 mV` (`8–9` codes, `< 1 mV` downward margin); a clearing address reflection drives `U12B` `~400–600` codes below `0 V`, clamping `ADC5` for `~0.7–1.5 s` and shrinking `L_eff_X` from `40.15 mm` to `23–31 mm` (`Partial r = +0.916, p = 5.9e-9`, `N = 27`). Armed-wide `HPF_HOLD` is unsuitable; `HPF_TRACK` (`τ = 0.66 s` or `2.0 s`) covers down to `0.5 m/s` putts cleanly, so `U14` is needed only for `CR-35` fast reset (or optional pulse-gated `< 1–2 m/s` `HOLD`) and can otherwise be omitted |
+| **CR-37** | **Investigate ribbon cable with alternating contacts between RP2354 PCB and strobe PCB** | 🟡 **Open investigation — requested 2026-12-18 (owner)** — relates to `CR-06`, `CR-11`, `CR-23` | Evaluate keyed IDC/FFC connector + alternating `VIR`/`Strobe_RET` pinout | Discrete strobe wires need bulky terminals (`CR-06`) and careful manual twisting (`CR-23` item 6) to keep `9 A` fast-edge loop inductance low inside a compact enclosure |
 
 *CR-10 was never assigned.*
 
@@ -3061,4 +3062,63 @@ which `C81`/`R96` settles across `τ = 0.66 s`) and then clears on the backswing
    undershoot (`<= 11.3 %` of peak at `τ = 0.66 s`, `<= 4.05 %` at `τ = 2.0 s`) and `v_beam` within
    `< 5 %` of stereo.
 
+---
 
+## CR-37 — 🟡 Investigate ribbon cable with alternating contacts between RP2354 PCB and strobe PCB
+
+> **Status: open investigation (requested by owner, 2026-12-18).** Cross-references `CR-06`
+> (strobe output terminal), `CR-11` (rename `Strobe_GND` → `Strobe_RET`), and `CR-23` item 6
+> (low-inductance LED-bank leads).
+
+### Why
+
+Connecting the RP2354 main PCB (`J3`) to the separate `IR_LED_Strobe` PCB with a flat ribbon
+cable (IDC or FFC/FPC) using **alternating forward/return contacts** (`VIR` / `Strobe_RET` /
+`VIR` / `Strobe_RET` / …) could solve three problems at once compared to heavy discrete leads on
+a screw terminal:
+
+1. **Lower loop inductance (`L_loop`):** Placing every `VIR` conductor directly between adjacent
+   `Strobe_RET` conductors cancels magnetic flux tightly across the full run length. In `CR-23`
+   (2026-10-13), simply twisting discrete LED-bank leads cut the turn-on edge spike from `72` to
+   `35 mV` and the turn-off lobe from `−74` to `−22 mV` (`PROGRESS.md` §6); an alternating-contact
+   ribbon cable makes that low-inductance geometry repeatable by construction.
+2. **Parallel peak-current sharing & low DCR:** Paralleling multiple conductors per rail spreads
+   the `9 A` peak pulse (`10–50 µs`, very low average current `≤ 3 mA` under the `30 mC / 10 s` cap)
+   across many contacts while keeping total harness resistance low.
+3. **Cleaner compact-enclosure routing:** A flat, keyed harness routes cleanly inside the tight
+   monolithic/protective enclosure (`MidB200` / `Sym ±12°`) without bulky screw terminals (`CR-06`)
+   or stiff heavy-gauge pairs straining `J3` solder joints (`CR-22`).
+
+### What to investigate
+
+1. **Candidate cable & connector families:** Compare shrouded/keyed `2.54 mm` or `1.27 mm` IDC
+   ribbon cable (e.g., `28 AWG` / `30 AWG`, `10`–`20` conductors) against `0.5 mm` / `1.0 mm`
+   pitch FFC/FPC with locking ZIF or clip connectors at the target enclosure run length.
+2. **Peak pulse current, contact resistance, and voltage clearance (`36 V`):**
+   - Confirm per-pin peak pulse margin (`9 A / (N/2)` per contact, e.g., `1.8 A/pin` for 10-way or
+     `0.9 A/pin` for 20-way) including derating if one or two contacts have higher resistance.
+   - Verify conductor-to-conductor and pin-to-pin voltage rating and creepage/clearance for
+     **`36 V` differential** (`VIR` vs `Strobe_RET` on adjacent contacts).
+3. **Short-circuit & mis-insertion safety:** Adjacent `VIR`/`Strobe_RET` contacts mean a skewed
+   unkeyed insertion or solder bridge shorts across the LED bank (putting full `36 V` into Q9/Q11
+   when fired). Require a **polarized/shrouded connector** (or FFC with ear-lock retention) and
+   consider placing `Strobe_RET` on both outer edges for mechanical/EMI margin.
+4. **Inductance & switching-edge comparison:** Compare estimated/measured loop inductance, DCR,
+   and inter-conductor capacitance against the current tightly twisted discrete pair (`CR-23`
+   item 6).
+5. **Scope disposition with `CR-06`:** If adopted, update `CR-06` so only the `+5 V` input (`J1`)
+   uses a larger screw terminal while `J3` moves to the selected ribbon connector (matched on
+   both the RP2354 PCB and the `IR_LED_Strobe` PCB).
+
+### Firmware impact
+
+None expected if `L_loop` and DCR stay equal to or lower than the current twisted pair; re-run
+`strobe cal 9` after any harness change since Q9 headroom and sense-node ringing can shift
+slightly.
+
+### Verify
+
+Bench-test the candidate ribbon harness on a `9 A` strobe bank (`10 µs` and `20 µs` pulses) and
+compare `TP4` turn-on spike, turn-off undershoot lobe, plateau flatness, and `strobe cal 9` gate
+level directly against the baseline tightly twisted discrete pair (`CR-23`). Inspect connector
+temperature and contact integrity after repeated mating cycles and full-rate bursts.

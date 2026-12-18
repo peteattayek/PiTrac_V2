@@ -380,10 +380,10 @@ public:
         }
 
         struct v4l2_requestbuffers req{};
-        req.count = 8;
+        req.count = 16;
         req.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
         req.memory = V4L2_MEMORY_MMAP;
-        if (::ioctl(st.fd, VIDIOC_REQBUFS, &req) < 0 || req.count < 2) {
+        if (::ioctl(st.fd, VIDIOC_REQBUFS, &req) < 0 || req.count < 4) {
             err = "VIDIOC_REQBUFS failed on " + video_dev;
             return false;
         }

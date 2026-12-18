@@ -3566,6 +3566,81 @@ class V174GoldenContract(Base):
         self.assertEqual(st10['strobe_gate_hw'], 0)
         self.assertEqual(st10['beam_applied_duty_pm'], 0)
 
+    def test_v180_shot_frames_0x0b_and_caps_bit(self):
+        self.assertEqual(pl.LINK_SHOT_FRAMES, 0x0B)
+        self.assertEqual(pl.SHOT_FRAMES, 0x0B)
+        self.assertEqual(pl.CAP_F_MULTI_FRAME, 1 << 6)
+        self.assertEqual(pl.SHOT_FRAMES_BYTES, 48)
+
+        # 1. No-shot defaults
+        no_shot = struct.pack(
+            pl.SHOT_FRAMES_FMT,
+            0, 1, 0x1800BEEF, 0, 0, 0, 0, 0, 0, 0, b'\x00' * 8, 0, 0, 0xFF, b'\x00' * 13
+        )
+        d0 = self._link_for(pl.LINK_SHOT_FRAMES, no_shot).shot_frames()
+        self.assertEqual(d0['boot_session_id'], 0x1800BEEF)
+        self.assertEqual((d0['seq'], d0['frame_count'], d0['strobe_frames'], d0['n_pulses']), (0, 0, 0, 0))
+        self.assertEqual(d0['pulse_frame_idx'], [])
+        self.assertIsNone(d0['bg_frame_index'])
+        self.assertFalse(d0['has_bg_frame'] or d0['piv_straddle'] or d0['movie_mode'])
+
+        # 2. 12-frame 87 fps movie + BG (11 pulses across frames 0..10, BG at 11)
+        nibs = bytearray(8)
+        for k in range(11):
+            nibs[k >> 1] |= (k & 0x0F) << ((k & 1) * 4)
+        movie = struct.pack(
+            pl.SHOT_FRAMES_FMT,
+            0, 1, 0x1800BEEF, 7, 12, 11, 0x07, 11, 100, 11500, bytes(nibs), 50, 11400, 11, b'\x00' * 13
+        )
+        dm = self._link_for(pl.LINK_SHOT_FRAMES, movie).shot_frames()
+        self.assertEqual(dm['seq'], 7)
+        self.assertEqual((dm['frame_count'], dm['strobe_frames'], dm['bg_frame_index']), (12, 11, 11))
+        self.assertTrue(dm['has_bg_frame'] and dm['piv_straddle'] and dm['movie_mode'])
+        self.assertEqual((dm['frame_gap_us'], dm['frame_period_us'], dm['hold0_us'], dm['hold_rest_us']),
+                         (100, 11500, 50, 11400))
+        self.assertEqual(dm['pulse_frame_idx'], list(range(11)))
+
+        # 3. 3-frame PIV straddle + BG (5 pulses [0,0,1,1,1], BG at 2)
+        piv_nibs = bytes([0x00, 0x11, 0x01, 0, 0, 0, 0, 0])
+        piv = struct.pack(
+            pl.SHOT_FRAMES_FMT,
+            0, 1, 0x1800BEEF, 8, 3, 2, 0x03, 5, 100, 11500, piv_nibs, 875, 11400, 2, b'\x00' * 13
+        )
+        dp = self._link_for(pl.LINK_SHOT_FRAMES, piv).shot_frames()
+        self.assertEqual(dp['pulse_frame_idx'], [0, 0, 1, 1, 1])
+        self.assertEqual(dp['bg_frame_index'], 2)
+        self.assertTrue(dp['has_bg_frame'] and dp['piv_straddle'] and not dp['movie_mode'])
+
+        # 4. Pre-1.80 E_LINK_UNKNOWN, bad length, bad version, malformed counts fail closed
+        with self.assertRaises(pl.LinkError):
+            self._link_for(pl.LINK_SHOT_FRAMES, bytes([pl.E_LINK_UNKNOWN])).shot_frames()
+        with self.assertRaises(pl.LinkError):
+            self._link_for(pl.LINK_SHOT_FRAMES, b'\x00' * 47).shot_frames()
+        bad_ver = bytearray(piv); bad_ver[1] = 2
+        with self.assertRaises(pl.LinkError):
+            self._link_for(pl.LINK_SHOT_FRAMES, bytes(bad_ver)).shot_frames()
+        bad_cnt = bytearray(piv); bad_cnt[11] = 5  # strobe_frames > frame_count
+        with self.assertRaises(pl.LinkError):
+            self._link_for(pl.LINK_SHOT_FRAMES, bytes(bad_cnt)).shot_frames()
+
+        # 5. CLI show_shot_frames text & --json output
+        out = []
+        orig_out, orig_decide = pl._out, pl.decide
+        try:
+            pl._out = out.append
+            pl.decide = lambda _rc: None
+            pl.show_shot_frames(self._link_for(pl.LINK_SHOT_FRAMES, piv),
+                                pl.argparse.Namespace(json=False))
+            self.assertTrue(any('frames   : #8 count=3 strobe=2 bg=2' in line for line in out))
+            out.clear()
+            pl.show_shot_frames(self._link_for(pl.LINK_SHOT_FRAMES, piv),
+                                pl.argparse.Namespace(json=True))
+            parsed = json.loads(out[0])
+            self.assertEqual(parsed['pulse_frame_idx'], [0, 0, 1, 1, 1])
+            self.assertEqual(parsed['bg_frame_index'], 2)
+        finally:
+            pl._out, pl.decide = orig_out, orig_decide
+
 
 
 @unittest.skipUnless(hasattr(os, 'openpty') and os.name == 'posix', 'needs a POSIX pty')

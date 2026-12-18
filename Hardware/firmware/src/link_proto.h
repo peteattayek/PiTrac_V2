@@ -139,6 +139,7 @@ enum {
     LINK_SUP_STATUS  = 0x08,   // 1.74: fresh read-only supervised + HW safe-state proof (58 B rsp)
     LINK_SUP_CTL     = 0x09,   // 1.74: supervised one-shot lifecycle control (59 B rsp)
     LINK_SHOT_EXT    = 0x0A,   // 1.74: extended per-attempt provenance & observables (72 B rsp)
+    LINK_SHOT_FRAMES = 0x0B,   // 1.80: multi-frame PIV + movie + BG layout (48 B rsp)
     LINK_UPD_BEGIN   = 0x10,
     LINK_UPD_DATA    = 0x11,
     LINK_UPD_END     = 0x12,
@@ -160,6 +161,8 @@ enum {
 #define LINK_SUP_STATUS_BYTES  58u     // 1.74: supervised status response
 #define LINK_SUP_CTL_RSP_BYTES 59u     // 1.74: status + action_outcome + 57 B status body
 #define LINK_SHOT_EXT_BYTES    72u     // 1.74: extended shot evidence response
+#define LINK_SHOT_FRAMES_BYTES 48u     // 1.80: multi-frame layout response
+#define LINK_SHOT_FRAMES_VER    1u     // 1.80: frames_version
 
 #define LINK_CAP_SAT_HISTORY_06     (1u << 0)
 #define LINK_CAP_CUSTOM_STRICT_07   (1u << 1)
@@ -167,7 +170,9 @@ enum {
 #define LINK_CAP_MIC_ONLY_BEAM_OFF  (1u << 3)
 #define LINK_CAP_SHOT_EXT_EVIDENCE  (1u << 4)
 #define LINK_CAP_APPLIED_BEAM_DUTY  (1u << 5)
+#define LINK_CAP_MULTI_FRAME        (1u << 6)
 #define LINK_CAPS_V174_ALL          0x0000003Fu
+#define LINK_CAPS_V180_ALL          (LINK_CAPS_V174_ALL | LINK_CAP_MULTI_FRAME)
 
 enum {
     LINK_SUP_OP_BEGIN     = 0x01,

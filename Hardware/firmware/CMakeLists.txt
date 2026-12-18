@@ -573,7 +573,7 @@ target_link_libraries(pitrac
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 79)
+set(PITRAC_FW_VERSION_MINOR 80)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # 4-bit Quad-SPI 0xEB continuous-read XIP on RP2354B internal W25Q16JV flash

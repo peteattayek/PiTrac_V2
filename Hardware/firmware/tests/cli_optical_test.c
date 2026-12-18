@@ -590,6 +590,7 @@ static void run_cli(const char *line) {
     if (!strcmp(argv[0], "beam"))      cmd_beam(argc, argv);
     else if (!strcmp(argv[0], "threshold")) cmd_threshold(argc, argv);
     else if (!strcmp(argv[0], "shot")) cmd_shot(argc, argv);
+    else if (!strcmp(argv[0], "cam")) cmd_cam(argc, argv);
     else if (!strcmp(argv[0], "gpio")) cmd_gpio(argc, argv);
     else if (!strcmp(argv[0], "help")) cmd_help(argc, argv);
     else if (!strcmp(argv[0], "adc5vcal")) cmd_adc5vcal(argc, argv);
@@ -1633,13 +1634,25 @@ static bool v172_cli_mic_backup_probe_and_live_allowlist(void) {
 static bool v173_cli_params_patterns_custom_and_guards(void) {
     boot_all();
 
-    // 1. `shot param` & `shot param list` print all 36 key=val entries.
+    // 1. `shot param` & `shot param list` print all 43 key=val entries (36 + 7 piv_*).
     run_cli("shot param");
     CHECK(strstr(g_out, "x_exit_mm=36.30") != NULL);
     CHECK(strstr(g_out, "blocked_max_us=80000") != NULL);
     CHECK(strstr(g_out, "tap_min_dev=80") != NULL);
     CHECK(strstr(g_out, "putter_vmax=4.00") != NULL);
-    CHECK(shot_param_count() == 36u);
+    CHECK(strstr(g_out, "piv_mode=1") != NULL);
+    CHECK(strstr(g_out, "piv_period_us=11500") != NULL);
+    CHECK(shot_param_count() == 43u);
+
+    // 1b. `shot pat piv [on|off]` friendly toggle and status!
+    run_cli("shot pat piv");
+    CHECK(strstr(g_out, "piv      : on") != NULL);
+    run_cli("shot pat piv off");
+    CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_mode == 0u);
+    run_cli("shot pat piv on");
+    CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_mode == 1u);
+    run_cli("shot pat piv maybe");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_proto()->piv_mode == 1u);
 
     // 2. Sweep EVERY descriptor in the table: valid min/max accepted (respecting paired guards),
     //    out-of-range, NaN, Inf, -Inf, negative, and malformed strings rejected WITHOUT mutation!
@@ -1919,6 +1932,34 @@ static bool v173_optical_transit_window(void) {
     return true;
 }
 
+static bool v180_cli_dry_frame_args(void) {
+    boot_all();
+    const char *bad[] = { "shot test 0", "shot test 17", "shot test 3 11199",
+        "shot test 3 11500 60x", "shot test 3 11500 100 extra",
+        "cam trig 0 4000 -1", "cam trig 0 4000 2 25001",
+        "cam trig 0 4000 2 11500 501", "cam trig 0 4000 2 11500 60 extra" };
+    for (size_t i = 0u; i < count_of(bad); ++i) {
+        run_cli(bad[i]);
+        CHECK(strstr(g_out, "usage:") && !shot_last_ref() && !camera_busy());
+    }
+    char *test[] = { "shot", "test", "3" };
+    char *trig[] = { "cam", "trig" };
+    CHECK(!allowed_while_live(3, test) && !allowed_while_live(2, trig));
+    run_cli("shot test 16 25000 500");
+    CHECK(shot_last_ref() && shot_last_ref()->plan_err == CAM_PLAN_HOLD && !camera_busy());
+    // Keep the rail down: reach camera admission without a simulated response.
+    g_rails = false;
+    run_cli("shot test");
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r && r->cam_start == CAM_START_RAIL && !r->req.strobe && r->frame_plan.frame_count == 3u);
+    run_cli("cam trig 0 4000 16 11200 60");
+    r = shot_last_ref();
+    CHECK(r && r->cam_start == CAM_START_RAIL && !r->req.strobe && r->frame_plan.frame_count == 16u);
+    CHECK(r->frame_plan.frame_period_us == 11200u && r->frame_plan.hold_rest_us == 11140u &&
+          r->cam_req.hold_us == CAM_TRIG_HOLD_US + 15u * 11200u);
+    return true;
+}
+
 static bool v173_inspector_uses_selected_train(void) {
     boot_all();
     run_cli("shot pat mix_n_short 1");
@@ -1930,6 +1971,7 @@ static bool v173_inspector_uses_selected_train(void) {
     run_cli("shot pat short_w 15");
     run_cli("shot pat short_spacing_mm 60");
     run_cli("strobe prof short 30");
+    CHECK(strstr(g_out, "not the PIV schedule"));
     CHECK(strstr(g_out, "pulses=4") && strstr(g_out, "t=  6000 us  w= 15 us"));
     run_cli("strobe prof short 30 20 54 3");
     CHECK(strstr(g_out, "pulses=3") && strstr(g_out, "t=  3600 us  w= 20 us"));
@@ -2151,6 +2193,7 @@ int main(int argc, char **argv) {
         TEST(v173_unrepresentable_numeric_tokens),
         TEST(v174_rev07_custom_cli_and_mic_only_t1a),
         TEST(v178_cli_stage_timing_and_shot_stat),
+        TEST(v180_cli_dry_frame_args),
 #undef TEST
     };
     if (argc == 2) {

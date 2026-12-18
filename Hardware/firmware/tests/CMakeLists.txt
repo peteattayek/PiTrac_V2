@@ -31,7 +31,7 @@ pitrac_host_test(telemetry_test telemetry_test.c ../src/telemetry.c)
 pitrac_host_test(config_store_test config_store_test.c ../src/config_store.c ../src/telemetry.c)
 pitrac_host_test(strobe_plan_test strobe_plan_test.c ../src/strobe_plan.c)
 pitrac_host_test(strobe_profile_test strobe_profile_test.c ../src/strobe_profile.c
-                 lut_test_shim.c ../src/strobe_plan.c)
+                 lut_test_shim.c ../src/strobe_plan.c ../src/strobe_live.c)
 pitrac_host_test(detect_shot_test detect_shot_test.c ../src/detect_shot.c)
 pitrac_host_test(strobe_live_test strobe_live_test.c ../src/strobe_live.c ../src/strobe_plan.c)
 pitrac_host_test(service_test service_test.c ../src/service.c)
@@ -114,6 +114,9 @@ if(PITRAC_PIOASM)
         v149_f7_pio_irq1_sticky_emission
         v151_f3_strobe_tail_hw_cam_trigger_veto
         v152_f1_strobe_tail_zero_gap_clock_sweep
+        v180_multiframe_2_3_12_segments
+        v180_piv_frame_clearance
+        v180_multiframe_timeout_and_midgap_failsafe
     )
         add_test(NAME campio.${test} COMMAND cam_pio_test ${test})
     endforeach()
@@ -315,7 +318,7 @@ if(PITRAC_PIOASM)
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
                     ${pio_gen}/cli_optical_extract.c
                     ${CMAKE_CURRENT_LIST_DIR}/../src/cli.c
-                    "#CFG_DEF_CARRIER,#CFG_DEF_PHASE,#CFG_DEF_THRESH,#CFG_DEF_COALESCE,#CFG_DEF_ADC5V,#CFG_DEF_PATH,#CFG_DEF_SHOT,#CFG_DEF_PHASE_MDL,#CFG_DEF_ALL,$s_cfg_default_mask,bad_arg,parse_u32,parse_u32_in,parse_i32,parse_float,parse_float_in,gpio_writable,cmd_gpio,cmd_help,cmd_adc5vcal,cmd_cfg,cmd_threshold,gate_dac_volts,gate_pct,gate_tp3_volts,coverage_residual,print_coverage,print_live_meas,print_strobe_result,cmd_strobe_prof,print_shot,parse_mic_backup_pat,print_mic_mode_field,cmd_shot_mic,cmd_shot_probe,print_shot_param_one,print_shot_params,set_shot_param_cli,print_custom_profile,print_pat_gaps,cmd_shot_param,cmd_shot_pat,cmd_shot,phase_carrier_ready,beam_sweep_steps,cmd_beam,allowed_while_live,allowed_while_shot_busy"
+                    "#CFG_DEF_CARRIER,#CFG_DEF_PHASE,#CFG_DEF_THRESH,#CFG_DEF_COALESCE,#CFG_DEF_ADC5V,#CFG_DEF_PATH,#CFG_DEF_SHOT,#CFG_DEF_PHASE_MDL,#CFG_DEF_ALL,$s_cfg_default_mask,bad_arg,parse_u32,parse_u32_in,parse_i32,parse_float,parse_float_in,gpio_writable,cmd_gpio,cmd_help,cmd_adc5vcal,cmd_cfg,cmd_threshold,gate_dac_volts,gate_pct,gate_tp3_volts,coverage_residual,print_coverage,print_live_meas,print_strobe_result,cmd_strobe_prof,print_shot,cam_status,run_test_shot,parse_mic_backup_pat,print_mic_mode_field,cmd_shot_mic,cmd_shot_probe,print_shot_param_one,print_shot_params,set_shot_param_cli,print_custom_profile,print_pat_gaps,cmd_shot_param,cmd_shot_pat,run_dry_multiframe,cmd_shot_test,cmd_shot,cmd_cam,phase_carrier_ready,beam_sweep_steps,cmd_beam,allowed_while_live,allowed_while_shot_busy"
             DEPENDS ${CMAKE_CURRENT_LIST_DIR}/../src/cli.c
                     ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
             VERBATIM
@@ -349,6 +352,7 @@ if(PITRAC_PIOASM)
             v173_unrepresentable_numeric_tokens
             v174_rev07_custom_cli_and_mic_only_t1a
             v178_cli_stage_timing_and_shot_stat
+            v180_cli_dry_frame_args
         )
             add_test(NAME cliopt.${test} COMMAND cli_optical_test ${test})
         endforeach()
@@ -599,6 +603,11 @@ if(PITRAC_PIOASM)
             v177_fw2_mic_max_dev_lifecycle
             v178_task1_plan_interval_float_double_parity
             v178_task2_burst_overlap_2500_dwell_and_stage_timing
+            v180_multiframe_piv_movie_live_and_wire_0x0b
+            v180_tx_pairs_and_stall
+            v180_dry_invalid_frames
+            v180_piv_interval_and_launch
+            v180_mic_backup_fixed
         )
             add_test(NAME shotlive.${test} COMMAND shot_live_test ${test})
         endforeach()
@@ -649,6 +658,7 @@ foreach(test IN ITEMS
     counts_round_trip
     conversions
     decode_words
+    multiframe_plan_limits_and_cycles
 )
     add_test(NAME camplan.${test} COMMAND cam_plan_test ${test})
 endforeach()
@@ -1000,6 +1010,7 @@ foreach(test IN ITEMS
     v171_rigid_pod_12deg_lut_invariants
     v172_c_low_speed_putter_lut_routing
     v173_aperiodic_gaps_force_uniform_and_putter_range
+    v180_multiframe_sweep_1_to_80_mps
 )
     add_test(NAME profile.${test} COMMAND strobe_profile_test ${test})
 endforeach()

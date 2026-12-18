@@ -19,6 +19,9 @@
 #include "v4_dataset_archive.hpp"
 #include "v4_shot_session.hpp"
 #include "v4l2_mira220_backend.hpp"
+#ifdef PITRAC_HAVE_OPENCV
+#include "spin_surface.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -101,6 +104,7 @@ public:
 class FakeV4L2Ops final : public IV4L2DeviceOps {
 public:
     std::map<std::string, std::deque<V4L2BufferMeta>> queues;
+    std::function<void(const std::string&, int)> on_empty_poll;
     std::map<std::string, CapturePixelFormat> open_formats;
     std::vector<std::string> call_log;
     int stream_on_count = 0;
@@ -141,8 +145,9 @@ public:
         queues[dev].clear();
         return true;
     }
-    bool DequeueFrame(const std::string& dev, int, V4L2BufferMeta& out) override {
+    bool DequeueFrame(const std::string& dev, int timeout_ms, V4L2BufferMeta& out) override {
         auto& q = queues[dev];
+        if (q.empty() && on_empty_poll) on_empty_poll(dev, timeout_ms);
         if (q.empty()) return false;
         out = std::move(q.front());
         q.pop_front();
@@ -4255,7 +4260,7 @@ void TestPhase2ClusterAReplayAmbiguityBounceRollAndVelRef() {
         ameta.spin_model_sha256 = std::string(64, 'b');
         ameta.session_id = "sess-09";
 
-        DatasetArchiveFileRefs frefs{"cam0.raw12", "cam1.raw12", "cam0_grey8.pgm", "cam1_grey8.pgm"};
+        DatasetArchiveFileRefs frefs{"cam0.raw12", "cam1.raw12", "cam0_grey8.pgm", "cam1_grey8.pgm", {}};
         const std::string meta_json = SerializeDatasetShotMetaJson(b, {}, {}, shot, frefs, ameta);
         ReplayShotMetadata parsed_meta{};
         CHECK(ParseDatasetShotMetaJson(meta_json, parsed_meta, err),
@@ -5672,7 +5677,7 @@ void TestBlurGateC4ShortestDtOrderAndTwoBallAngles() {
             return {true, {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}, 0.20f, 0.0f};
         };
 
-        // 1a. All 4 stereo pairs fail -> tries pair 0 (64mm) then pair 3 (68mm), STOPS after 2 stereo pairs!
+        // 1a. All 4 stereo pairs fail -> default max_c4_stereo_pairs=4 tries all 4 in shortest-dt order {0, 3, 1, 2}!
         std::vector<size_t> tried_order;
         SameCameraSpinWidePredictFn all_fail = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
                                                    const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
@@ -5682,11 +5687,56 @@ void TestBlurGateC4ShortestDtOrderAndTwoBallAngles() {
             }
             return {true, {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}, 0.30f, 0.02f};
         };
-        const V2ProcessedShot s_cap = ProcessJoinedShotBundle(
-            make_bundle("f3:cap2", wide_pulses), rig, d0, d1, {}, pass1_miss, {}, all_fail);
-        CHECK(s_cap.admissible && !s_cap.validity.spin &&
+        const V2ProcessedShot s_cap4 = ProcessJoinedShotBundle(
+            make_bundle("f3:cap4", wide_pulses), rig, d0, d1, {}, pass1_miss, {}, all_fail);
+        CHECK(s_cap4.admissible && !s_cap4.validity.spin &&
+              tried_order.size() == 4u &&
+              tried_order[0] == 0u && tried_order[1] == 3u &&
+              tried_order[2] == 1u && tried_order[3] == 2u,
+              "Default max_c4_stereo_pairs=4 must try all 4 stereo pairs in shortest-dt order {0, 3, 1, 2}");
+
+        // Explicit max_c4_stereo_pairs=2 cap still stops after {0, 3}.
+        tried_order.clear();
+        V2ShotPipelineConfig cap2_cfg{};
+        cap2_cfg.max_c4_stereo_pairs = 2u;
+        const V2ProcessedShot s_cap2 = ProcessJoinedShotBundle(
+            make_bundle("f3:cap2", wide_pulses), rig, d0, d1, cap2_cfg, pass1_miss, {}, all_fail);
+        CHECK(s_cap2.admissible && !s_cap2.validity.spin &&
               tried_order.size() == 2u && tried_order[0] == 0u && tried_order[1] == 3u,
-              "Pass-2 C4 must try shortest-dt stereo pairs (0,1) then (3,4) and stop after 2 stereo pairs");
+              "Explicit max_c4_stereo_pairs=2 must try shortest-dt stereo pairs (0,1) then (3,4) and stop after 2");
+
+        // Pair #3 (index 1, 72 mm) recovers PASS2_C4_STEREO_AGREED when pairs #1 (0) and #2 (3) fail,
+        // and early-exits before trying pair #4 (2, 108 mm).
+        const double dt12 = (wide_pulses[2].NominalMidpointUs() - wide_pulses[1].NominalMidpointUs()) * 1e-6;
+        const double omega_2900 = 2900.0 * (2.0 * kPi / 60.0);
+        const Mat3d R_w12 = RodriguesExp({0.0, -omega_2900 * dt12, 0.0});
+        const Mat3d R_wm0_12 = MatMul(rig.R_world_from_cam0, BuildCameraFromMidSpinBasis(to_cam0(wpts[1]), to_cam0(wpts[2])));
+        const Mat3d R_wm1_12 = MatMul(R_wc1, BuildCameraFromMidSpinBasis(to_cam1(to_cam0(wpts[1])), to_cam1(to_cam0(wpts[2]))));
+        const Mat3d R_mid0_12 = MatMul(MatMul(MatTranspose(R_wm0_12), R_w12), R_wm0_12);
+        const Mat3d R_mid1_12 = MatMul(MatMul(MatTranspose(R_wm1_12), R_w12), R_wm1_12);
+
+        tried_order.clear();
+        SameCameraSpinWidePredictFn pair1_agrees = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                       const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+            const size_t pidx = pair_idx_of(role, a);
+            if (tried_order.empty() || tried_order.back() != pidx) tried_order.push_back(pidx);
+            if (pidx == 0u || pidx == 3u) {
+                return {true, {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}, 0.30f, 0.02f};
+            }
+            SpinPredictionOutput sp{};
+            sp.ok = true;
+            sp.match_score = (role == CameraRole::kCam0) ? 0.58f : 0.46f;
+            sp.peak_margin = 0.14f;
+            sp.R_mid = (role == CameraRole::kCam0) ? R_mid0_12 : R_mid1_12;
+            return sp;
+        };
+        const V2ProcessedShot s_p1 = ProcessJoinedShotBundle(
+            make_bundle("f3:p1agree", wide_pulses), rig, d0, d1, {}, pass1_miss, {}, pair1_agrees);
+        CHECK(s_p1.validity.spin && s_p1.spin_source == "PASS2_C4_STEREO_AGREED" &&
+              s_p1.back_spin_rpm.has_value() && std::abs(*s_p1.back_spin_rpm - 2900) <= 20 &&
+              tried_order.size() == 3u &&
+              tried_order[0] == 0u && tried_order[1] == 3u && tried_order[2] == 1u,
+              "Pass-2 C4 must recover PASS2_C4_STEREO_AGREED on 3rd shortest pair (1,2) and early-exit before pair 2");
 
         // 1b. Pair 0 (64mm) fails to lock, Pair 3 (68mm) agrees -> succeeds as PASS2_C4_STEREO_AGREED!
         const double dt34 = (wide_pulses[4].NominalMidpointUs() - wide_pulses[3].NominalMidpointUs()) * 1e-6;
@@ -7799,6 +7849,1837 @@ void TestRaw12LinearRefinerCropAndReadyGateMatMarkBypass() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 34. Normalized DoG Surface Input, Wide XY 36 deg, Stage-C G1/G2 & Total Skip Cap
+// ---------------------------------------------------------------------------
+void TestNormalizedSurfaceWideXYStageCGuardsAndTotalSkipCap() {
+    // --- Part 1: MakeSurfaceInputNormalized vs MakeSurfaceInput (when OpenCV linked) ---
+#ifdef PITRAC_HAVE_OPENCV
+    {
+        constexpr int kSize = 128;
+        constexpr float kRadius = 56.0f;
+        const float cx = kSize / 2.0f;
+        const float cy = kSize / 2.0f;
+
+        // 1a. Uniform-albedo ball + 3 sharp strobe LED glare dots + smooth 1.24x diffuse highlight:
+        //     Verify kGlareLevel=1.35 keeps higher valid fraction AND normalized DoG eliminates
+        //     the stationary outer-limb (0.76r..0.86r) & glare-edge halo while MakeSurfaceInput stays unchanged.
+        cv::Mat uniform_crop(kSize, kSize, CV_32FC1, cv::Scalar(0.0f));
+        cv::Mat highlight_crop(kSize, kSize, CV_32FC1, cv::Scalar(0.0f));
+        const float dots[3][2] = {{cx - 12.0f, cy - 8.0f}, {cx + 10.0f, cy - 6.0f}, {cx, cy + 11.0f}};
+        for (int r = 0; r < kSize; ++r) {
+            float* u_row = uniform_crop.ptr<float>(r);
+            float* h_row = highlight_crop.ptr<float>(r);
+            const float dy = static_cast<float>(r) - cy;
+            for (int c = 0; c < kSize; ++c) {
+                const float dx = static_cast<float>(c) - cx;
+                const float d = std::hypot(dx, dy);
+                if (d <= kRadius) {
+                    float u_val = 400.0f;
+                    // Diffuse center highlight (fr in ~1.18..1.30 -> masked by legacy 1.15, kept by normalized 1.35)
+                    const float bump = 1.0f + 0.35f * std::exp(-(dx * dx + dy * dy) / (2.0f * 5.0f * 5.0f));
+                    float h_val = 400.0f * bump;
+                    for (int k = 0; k < 3; ++k) {
+                        if (std::hypot(static_cast<float>(c) - dots[k][0],
+                                       static_cast<float>(r) - dots[k][1]) <= 2.5f) {
+                            u_val = 2400.0f;
+                            h_val = 2400.0f;
+                        }
+                    }
+                    u_row[c] = u_val;
+                    h_row[c] = h_val;
+                }
+            }
+        }
+
+        const auto leg_h = golf_sim::spin_surface::MakeSurfaceInput(highlight_crop, kRadius, kSize);
+        const auto norm_h = golf_sim::spin_surface::MakeSurfaceInputNormalized(highlight_crop, kRadius, kSize);
+        int leg_valid = 0;
+        int norm_valid = 0;
+        for (int r = 0; r < kSize; ++r) {
+            for (int c = 0; c < kSize; ++c) {
+                if (leg_h.valid.at<float>(r, c) > 0.5f) ++leg_valid;
+                if (norm_h.valid.at<float>(r, c) > 0.5f) ++norm_valid;
+            }
+        }
+        CHECK(norm_valid > leg_valid,
+              "MakeSurfaceInputNormalized (kGlareLevel=1.35) must preserve more valid pixels than MakeSurfaceInput (1.15)");
+
+        const auto leg_u = golf_sim::spin_surface::MakeSurfaceInput(uniform_crop, kRadius, kSize);
+        const auto norm_u = golf_sim::spin_surface::MakeSurfaceInputNormalized(uniform_crop, kRadius, kSize);
+        float leg_limb_max = 0.0f;
+        float norm_limb_max = 0.0f;
+        float leg_glare_edge_max = 0.0f;
+        float norm_glare_edge_max = 0.0f;
+        for (int r = 0; r < kSize; ++r) {
+            for (int c = 0; c < kSize; ++c) {
+                const float d = std::hypot(static_cast<float>(c) - cx, static_cast<float>(r) - cy);
+                if (d >= 0.76f * kRadius && d <= 0.86f * kRadius) {
+                    if (leg_u.valid.at<float>(r, c) > 0.5f) {
+                        leg_limb_max = std::max(leg_limb_max, std::abs(leg_u.value.at<float>(r, c)));
+                    }
+                    if (norm_u.valid.at<float>(r, c) > 0.5f) {
+                        norm_limb_max = std::max(norm_limb_max, std::abs(norm_u.value.at<float>(r, c)));
+                    }
+                }
+                float min_dot_d = 1e9f;
+                for (int k = 0; k < 3; ++k) {
+                    min_dot_d = std::min(min_dot_d,
+                        std::hypot(static_cast<float>(c) - dots[k][0], static_cast<float>(r) - dots[k][1]));
+                }
+                if (min_dot_d >= 4.0f && min_dot_d <= 12.0f) {
+                    if (leg_u.valid.at<float>(r, c) > 0.5f) {
+                        leg_glare_edge_max = std::max(leg_glare_edge_max, std::abs(leg_u.value.at<float>(r, c)));
+                    }
+                    if (norm_u.valid.at<float>(r, c) > 0.5f) {
+                        norm_glare_edge_max = std::max(norm_glare_edge_max, std::abs(norm_u.value.at<float>(r, c)));
+                    }
+                }
+            }
+        }
+        CHECK(leg_limb_max >= 0.20f && norm_limb_max <= 0.05f,
+              "MakeSurfaceInputNormalized must eliminate outer-limb DoG halo while MakeSurfaceInput keeps legacy behavior (leg=" +
+              std::to_string(leg_limb_max) + ", norm=" + std::to_string(norm_limb_max) + ")");
+        CHECK(leg_glare_edge_max >= 0.12f && norm_glare_edge_max <= 0.05f,
+              "MakeSurfaceInputNormalized must eliminate glare-edge DoG moat while MakeSurfaceInput keeps legacy behavior (leg=" +
+              std::to_string(leg_glare_edge_max) + ", norm=" + std::to_string(norm_glare_edge_max) + ")");
+
+        // 1b. All-invalid (NaN), all-zero, and resized edge crops stay finite and zeroed on invalid pixels.
+        cv::Mat nan_crop(64, 64, CV_32FC1, cv::Scalar(std::numeric_limits<float>::quiet_NaN()));
+        const auto norm_nan = golf_sim::spin_surface::MakeSurfaceInputNormalized(nan_crop, 28.0f, 64);
+        for (int r = 0; r < 64; ++r) {
+            for (int c = 0; c < 64; ++c) {
+                CHECK(norm_nan.valid.at<float>(r, c) == 0.0f && norm_nan.value.at<float>(r, c) == 0.0f,
+                      "All-NaN crop must produce zeroed invalid normalized output");
+            }
+        }
+        cv::Mat zero_u8(64, 64, CV_8UC1, cv::Scalar(0));
+        const auto norm_zero = golf_sim::spin_surface::MakeSurfaceInputNormalized(zero_u8, 28.0f, 64);
+        for (int r = 0; r < 64; ++r) {
+            for (int c = 0; c < 64; ++c) {
+                const float v = norm_zero.value.at<float>(r, c);
+                const float m = norm_zero.valid.at<float>(r, c);
+                CHECK(std::isfinite(v) && v == 0.0f && (m == 0.0f || m == 1.0f),
+                      "All-zero crop must produce finite zero value");
+            }
+        }
+        const auto norm_tiny = golf_sim::spin_surface::MakeSurfaceInputNormalized(uniform_crop, 1.0f, 32);
+        for (int r = 0; r < 32; ++r) {
+            for (int c = 0; c < 32; ++c) {
+                const float v = norm_tiny.value.at<float>(r, c);
+                const float m = norm_tiny.valid.at<float>(r, c);
+                CHECK(std::isfinite(v) && std::abs(v) <= 1.0f && (m > 0.5f || v == 0.0f),
+                      "Tiny-radius resized crop must stay finite, bounded in [-1,1], and zeroed where invalid");
+            }
+        }
+    }
+#else
+    std::cout << "[INFO] Skipping OpenCV MakeSurfaceInputNormalized checks (host CMake built without OpenCV)\n";
+#endif
+
+    // --- Part 2: Widened XY coarse grid (24 deg default -> 36 deg wide search) ---
+    {
+        const auto g24 = BuildWideSearchCoarseEulerGridDeg(-24.0, 108.0, 24.0, 6.0, 8.0);
+        const auto g36 = BuildWideSearchCoarseEulerGridDeg(-24.0, 108.0, 36.0, 6.0, 8.0);
+        CHECK(g24.size() == 1127u, "Default xy_max_deg=24 must remain 23*7*7=1127 poses");
+        CHECK(g36.size() == 1863u, "Widened xy_max_deg=36 must produce 23*9*9=1863 poses");
+        double min_x = 1e9, max_x = -1e9, min_y = 1e9, max_y = -1e9;
+        for (const auto& e : g36) {
+            min_x = std::min(min_x, e[0]); max_x = std::max(max_x, e[0]);
+            min_y = std::min(min_y, e[1]); max_y = std::max(max_y, e[1]);
+        }
+        CHECK_NEAR(min_x, -32.0, 1e-9, "Widened XY grid min X must be -32 deg");
+        CHECK_NEAR(max_x, 32.0, 1e-9, "Widened XY grid max X must be +32 deg");
+        CHECK_NEAR(min_y, -32.0, 1e-9, "Widened XY grid min Y must be -32 deg");
+        CHECK_NEAR(max_y, 32.0, 1e-9, "Widened XY grid max Y must be +32 deg");
+    }
+
+    // --- Part 3: Stage-C anti-false-lock guards (G1 negative backspin & G2 near-identity alias) ---
+    {
+        StereoRigCalibration rig{};
+        rig.cam0.fx = rig.cam0.fy = 2400.0;
+        rig.cam0.cx = 800.0;
+        rig.cam0.cy = 700.0;
+        rig.cam0.width = 1600;
+        rig.cam0.height = 1400;
+        rig.cam0.validated = true;
+        rig.cam1 = rig.cam0;
+        rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+        rig.t_world_cam0 = {0.0, -0.70, 0.20};
+        rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+        rig.t_10 = {0.0, 0.18, 0.0};
+        rig.world_registered = true;
+
+        const Mat3d R_cam0_from_w = MatTranspose(rig.R_world_from_cam0);
+        const Mat3d R_wc1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+        auto to_cam0 = [&](const Vec3d& pw) -> Vec3d {
+            return MatMulVec(R_cam0_from_w, {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+        };
+        auto to_cam1 = [&](const Vec3d& pc0) -> Vec3d {
+            return {
+                rig.R_10[0][0] * pc0[0] + rig.R_10[0][1] * pc0[1] + rig.R_10[0][2] * pc0[2] + rig.t_10[0],
+                rig.R_10[1][0] * pc0[0] + rig.R_10[1][1] * pc0[1] + rig.R_10[1][2] * pc0[2] + rig.t_10[1],
+                rig.R_10[2][0] * pc0[0] + rig.R_10[2][1] * pc0[1] + rig.R_10[2][2] * pc0[2] + rig.t_10[2],
+            };
+        };
+        auto build_shot = [&](const std::string& key, const Vec3d& p_start, const Vec3d& v_shot,
+                              const std::vector<ScheduledPulse>& pulses,
+                              std::vector<Vec3d>& wpts_out,
+                              std::vector<BallDetection2D>& d0_out,
+                              std::vector<BallDetection2D>& d1_out) -> JoinedShotBundle {
+            wpts_out.resize(pulses.size());
+            d0_out.resize(pulses.size());
+            d1_out.resize(pulses.size());
+            constexpr double kBallR = 0.021335;
+            for (size_t k = 0; k < pulses.size(); ++k) {
+                const double t = (pulses[k].NominalMidpointUs() - pulses[0].NominalMidpointUs()) * 1e-6;
+                wpts_out[k] = {
+                    p_start[0] + v_shot[0] * t,
+                    p_start[1] + v_shot[1] * t,
+                    p_start[2] + v_shot[2] * t - 0.5 * 9.80665 * t * t,
+                };
+                const Vec3d pc0 = to_cam0(wpts_out[k]);
+                const Vec3d pc1 = to_cam1(pc0);
+                const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+                const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+                d0_out[k] = BallDetection2D{uv0[0], uv0[1], rig.cam0.fx * kBallR / pc0[2], 0.94f, false, false, 0.70, 1.5};
+                d1_out[k] = BallDetection2D{uv1[0], uv1[1], rig.cam1.fx * kBallR / pc1[2], 0.94f, false, false, 0.70, 1.5};
+            }
+            JoinedShotBundle b{};
+            b.event_key = key;
+            b.outcome = JoinOutcome::kJoinedClean;
+            b.trigger_kind = TriggerKind::kDetected;
+            b.strobe_mode = StrobeMode::kLive;
+            b.publish_eligible = true;
+            BoardShotReport r{};
+            r.trigger_kind = TriggerKind::kDetected;
+            r.strobe_mode = StrobeMode::kLive;
+            r.cam_outcome = CamHandshakeOutcome::kDone;
+            r.completion_state = BurstCompletionState::kComplete;
+            r.scheduled_pulses = pulses;
+            b.report = r;
+            return b;
+        };
+        auto world_omega_to_R_mid = [&](CameraRole role, const Vec3d& pA, const Vec3d& pB,
+                                        const Vec3d& omega_world_rad_s, double dt_sec) -> Mat3d {
+            const Vec3d pcA = (role == CameraRole::kCam0) ? to_cam0(pA) : to_cam1(to_cam0(pA));
+            const Vec3d pcB = (role == CameraRole::kCam0) ? to_cam0(pB) : to_cam1(to_cam0(pB));
+            const Mat3d R_wc = (role == CameraRole::kCam0) ? rig.R_world_from_cam0 : R_wc1;
+            const Mat3d R_wm = MatMul(R_wc, BuildCameraFromMidSpinBasis(pcA, pcB));
+            const Mat3d R_w = RodriguesExp({omega_world_rad_s[0] * dt_sec,
+                                            omega_world_rad_s[1] * dt_sec,
+                                            omega_world_rad_s[2] * dt_sec});
+            return MatMul(MatMul(MatTranspose(R_wm), R_w), R_wm);
+        };
+        auto has_reason = [](const V2ProcessedShot& s, const std::string& reason) {
+            return std::find(s.spin_rejection_reasons.begin(),
+                             s.spin_rejection_reasons.end(), reason) != s.spin_rejection_reasons.end();
+        };
+        SameCameraSpinPredictFn pass1_miss = [](CameraRole, const BallDetection2D&, const BallDetection2D&,
+                                                const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            return {true, {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}, 0.20f, 0.0f};
+        };
+        const double rpm_to_rad = 2.0 * kPi / 60.0;
+        const std::vector<ScheduledPulse> p5 = {
+            {0,    0.0, 20.0, true},
+            {1, 1500.0, 20.0, true},
+            {2, 3300.0, 20.0, true},
+            {3, 5600.0, 20.0, true},
+            {4, 7300.0, 20.0, true},
+        };
+
+        // 3a. G1: Forward airborne negative backspin stereo-agreed pair in Stage C is rejected
+        //     with PASS2_C4_NEGATIVE_BACKSPIN and does not fall back to Tier-3 solo.
+        {
+            std::vector<Vec3d> wpts;
+            std::vector<BallDetection2D> d0, d1;
+            const auto bundle = build_shot("g1:neg", {-0.12, 0.0, 0.04}, {35.0, 0.0, 8.0}, p5, wpts, d0, d1);
+            auto pair_of = [&](CameraRole role, const BallDetection2D& det1) -> size_t {
+                const auto& arr = (role == CameraRole::kCam0) ? d0 : d1;
+                for (size_t k = 0; k < arr.size(); ++k) {
+                    if (std::abs(det1.cx_px - arr[k].cx_px) < 1.5 && std::abs(det1.cy_px - arr[k].cy_px) < 1.5) return k;
+                }
+                return 99u;
+            };
+            // Backspin = -1200 rpm => omega_world_y = +1200 rpm (since backspin = dot(omega, (0,-1,0))).
+            const Vec3d neg_omega = {0.0, +1200.0 * rpm_to_rad, 0.0};
+            SameCameraSpinWidePredictFn all_neg = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                      const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+                const size_t k = pair_of(role, a);
+                const double dt = (p5[k + 1].NominalMidpointUs() - p5[k].NominalMidpointUs()) * 1e-6;
+                return {true, world_omega_to_R_mid(role, wpts[k], wpts[k + 1], neg_omega, dt), 0.62f, 0.18f};
+            };
+            const V2ProcessedShot s_neg = ProcessJoinedShotBundle(bundle, rig, d0, d1, {}, pass1_miss, {}, all_neg);
+            CHECK(s_neg.admissible && !s_neg.validity.spin &&
+                  has_reason(s_neg, "PASS2_C4_NEGATIVE_BACKSPIN"),
+                  "Stage-C G1 must reject forward airborne negative backspin stereo pair with PASS2_C4_NEGATIVE_BACKSPIN");
+
+            // G1 continues to next C4 pair when pair #1 is rejected and pair #2 has clean positive backspin.
+            const Vec3d pos_omega = {0.0, -3000.0 * rpm_to_rad, 0.0};
+            SameCameraSpinWidePredictFn p1_neg_p2_pos = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                            const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+                const size_t k = pair_of(role, a);
+                const double dt = (p5[k + 1].NominalMidpointUs() - p5[k].NominalMidpointUs()) * 1e-6;
+                const Vec3d w = (k == 0u) ? neg_omega : pos_omega;
+                return {true, world_omega_to_R_mid(role, wpts[k], wpts[k + 1], w, dt), 0.62f, 0.18f};
+            };
+            const V2ProcessedShot s_rec = ProcessJoinedShotBundle(bundle, rig, d0, d1, {}, pass1_miss, {}, p1_neg_p2_pos);
+            CHECK(s_rec.validity.spin && s_rec.spin_source == "PASS2_C4_STEREO_AGREED" &&
+                  s_rec.back_spin_rpm.has_value() && std::abs(*s_rec.back_spin_rpm - 3000) <= 25 &&
+                  has_reason(s_rec, "PASS2_C4_NEGATIVE_BACKSPIN"),
+                  "After Stage-C G1 rejects pair #1, Stage C must continue and lock clean positive pair #2");
+
+            // G1 single-camera rejection prevents peer seeding AND Tier-3 solo queueing.
+            int seed_calls = 0;
+            SameCameraSpinWidePredictFn single_neg = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                         const Vec3d&, const Vec3d&, const Mat3d* seed) -> SpinPredictionOutput {
+                if (seed != nullptr) ++seed_calls;
+                const size_t k = pair_of(role, a);
+                const double dt = (p5[k + 1].NominalMidpointUs() - p5[k].NominalMidpointUs()) * 1e-6;
+                if (role == CameraRole::kCam0) {
+                    return {true, world_omega_to_R_mid(role, wpts[k], wpts[k + 1], neg_omega, dt), 0.65f, 0.22f};
+                }
+                return {true, {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}, 0.25f, 0.02f};
+            };
+            const V2ProcessedShot s_sneg = ProcessJoinedShotBundle(bundle, rig, d0, d1, {}, pass1_miss, {}, single_neg);
+            CHECK(!s_sneg.validity.spin && seed_calls == 0 &&
+                  std::count(s_sneg.spin_rejection_reasons.begin(), s_sneg.spin_rejection_reasons.end(),
+                             "PASS2_C4_NEGATIVE_BACKSPIN") == 1 &&
+                  !has_reason(s_sneg, "SOLO_NEGATIVE_BACKSPIN"),
+                  "Stage-C G1 must record the single-camera veto once and block peer-seeding and Tier-3 solo");
+
+            // Fast airborne (35.9 m/s, VLA 12.9 deg): Stage-C G1 vetoes AND Stage-D Tier-2 G1
+            // ALSO vetoes negative backspin with TIER2_NEGATIVE_BACKSPIN (preventing q29 fallthrough).
+            V2SpinExtraCallbacks extra{};
+            extra.spin_batch_score_fn = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D& b,
+                                            const Vec3d&, const Vec3d&, const std::vector<Mat3d>& cands) {
+                const size_t ka = pair_of(role, a);
+                const size_t kb = pair_of(role, b);
+                const double dt = (p5[kb].NominalMidpointUs() - p5[ka].NominalMidpointUs()) * 1e-6;
+                const Mat3d R_target = world_omega_to_R_mid(role, wpts[ka], wpts[kb], neg_omega, dt);
+                std::vector<float> sc;
+                sc.reserve(cands.size());
+                for (const auto& R : cands) {
+                    sc.push_back(So3GeodesicAngleDeg(R, R_target) < 0.5 ? 0.78f : 0.05f);
+                }
+                return sc;
+            };
+            const V2ProcessedShot s_t2_fast = ProcessJoinedShotBundle(bundle, rig, d0, d1, {}, pass1_miss, {}, all_neg, extra);
+            CHECK(!s_t2_fast.validity.spin &&
+                  has_reason(s_t2_fast, "PASS2_C4_NEGATIVE_BACKSPIN") &&
+                  has_reason(s_t2_fast, "TIER2_NEGATIVE_BACKSPIN"),
+                  "Fast airborne Stage-C G1 fallthrough to Stage-D Tier-2 must also veto negative backspin with TIER2_NEGATIVE_BACKSPIN");
+
+            // Non-fast-airborne (35.0 m/s, VLA 1.96 deg < 3.0 deg): Stage-C G1 still rejects forward
+            // airborne negative backspin (vla >= 0, speed >= 5), while Stage-D Tier-2 remains allowed.
+            std::vector<Vec3d> wpts_low_vla;
+            std::vector<BallDetection2D> d0_lv, d1_lv;
+            const auto bundle_lv = build_shot("g1:neg_lowvla", {-0.12, 0.0, 0.04}, {35.0, 0.0, 1.20}, p5, wpts_low_vla, d0_lv, d1_lv);
+            auto pair_of_lv = [&](CameraRole role, const BallDetection2D& det1) -> size_t {
+                const auto& arr = (role == CameraRole::kCam0) ? d0_lv : d1_lv;
+                for (size_t k = 0; k < arr.size(); ++k) {
+                    if (std::abs(det1.cx_px - arr[k].cx_px) < 1.5 && std::abs(det1.cy_px - arr[k].cy_px) < 1.5) return k;
+                }
+                return 99u;
+            };
+            SameCameraSpinWidePredictFn all_neg_lv = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                         const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+                const size_t k = pair_of_lv(role, a);
+                const double dt = (p5[k + 1].NominalMidpointUs() - p5[k].NominalMidpointUs()) * 1e-6;
+                return {true, world_omega_to_R_mid(role, wpts_low_vla[k], wpts_low_vla[k + 1], neg_omega, dt), 0.62f, 0.18f};
+            };
+            V2SpinExtraCallbacks extra_lv{};
+            extra_lv.spin_batch_score_fn = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D& b,
+                                               const Vec3d&, const Vec3d&, const std::vector<Mat3d>& cands) {
+                const size_t ka = pair_of_lv(role, a);
+                const size_t kb = pair_of_lv(role, b);
+                const double dt = (p5[kb].NominalMidpointUs() - p5[ka].NominalMidpointUs()) * 1e-6;
+                const Mat3d R_target = world_omega_to_R_mid(role, wpts_low_vla[ka], wpts_low_vla[kb], neg_omega, dt);
+                std::vector<float> sc;
+                sc.reserve(cands.size());
+                for (const auto& R : cands) {
+                    sc.push_back(So3GeodesicAngleDeg(R, R_target) < 0.5 ? 0.78f : 0.05f);
+                }
+                return sc;
+            };
+            const V2ProcessedShot s_t2_lv = ProcessJoinedShotBundle(bundle_lv, rig, d0_lv, d1_lv, {}, pass1_miss, {}, all_neg_lv, extra_lv);
+            CHECK(s_t2_lv.validity.spin && s_t2_lv.spin_source == "TIER2_JOINT_OMEGA_STEREO" &&
+                  s_t2_lv.back_spin_rpm.has_value() && *s_t2_lv.back_spin_rpm < -1000 &&
+                  has_reason(s_t2_lv, "PASS2_C4_NEGATIVE_BACKSPIN"),
+                  "Low-VLA (<3 deg) Stage-C G1 rejection must still fall through cleanly to Stage-D Tier-2");
+        }
+
+        // 3b. G2: q2-like fast airborne shot (51.5 mph, VLA 14.5 deg) with R_local == I
+        //     produces identical view-shift fake ~340-450 rpm on both cameras -> rejected by G2!
+        {
+            const std::vector<ScheduledPulse> p5_q2 = {
+                {0,    0.0, 20.0, true},
+                {1, 2000.0, 20.0, true},
+                {2, 4300.0, 20.0, true},
+                {3, 7100.0, 20.0, true},
+                {4, 9200.0, 20.0, true},
+            };
+            std::vector<Vec3d> wpts;
+            std::vector<BallDetection2D> d0, d1;
+            const auto bundle = build_shot("g2:q2alias", {-0.10, 0.0, 0.04}, {22.3, 0.0, 5.77}, p5_q2, wpts, d0, d1);
+            const Mat3d I3 = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+            SameCameraSpinWidePredictFn local_id = [&](CameraRole role, const BallDetection2D&, const BallDetection2D&,
+                                                       const Vec3d& v1, const Vec3d& v2, const Mat3d*) -> SpinPredictionOutput {
+                const Mat3d R_mid_id = ComposeSpinAtMidpoint(I3, v1, v2);
+                return {true, R_mid_id, (role == CameraRole::kCam0) ? 0.54f : 0.43f, 0.22f};
+            };
+            const V2ProcessedShot s_q2 = ProcessJoinedShotBundle(bundle, rig, d0, d1, {}, pass1_miss, {}, local_id);
+            CHECK(s_q2.admissible && !s_q2.validity.spin &&
+                  has_reason(s_q2, "PASS2_C4_NEAR_IDENTITY_ALIAS"),
+                  "Stage-C G2 must reject q2-like fast airborne R_local=I view-shift alias with PASS2_C4_NEAR_IDENTITY_ALIAS");
+
+            // Single-camera G2 blocks peer-seeding AND Tier-3 solo queueing.
+            int seed_calls = 0;
+            SameCameraSpinWidePredictFn solo_id = [&](CameraRole role, const BallDetection2D&, const BallDetection2D&,
+                                                      const Vec3d& v1, const Vec3d& v2, const Mat3d* seed) -> SpinPredictionOutput {
+                if (seed != nullptr) ++seed_calls;
+                if (role == CameraRole::kCam0) {
+                    return {true, ComposeSpinAtMidpoint(I3, v1, v2), 0.62f, 0.25f};
+                }
+                return {true, I3, 0.25f, 0.02f};
+            };
+            const V2ProcessedShot s_sid = ProcessJoinedShotBundle(bundle, rig, d0, d1, {}, pass1_miss, {}, solo_id);
+            CHECK(!s_sid.validity.spin && seed_calls == 0 &&
+                  std::count(s_sid.spin_rejection_reasons.begin(), s_sid.spin_rejection_reasons.end(),
+                             "PASS2_C4_NEAR_IDENTITY_ALIAS") == 1,
+                  "Stage-C G2 must record the single-camera veto once and block peer-seeding and Tier-3 solo");
+
+            // Positive-backspin G2 trigger (600 <= total_spin < 1000 AND loc < 6 deg -> G2 ONLY, not G1).
+            const std::vector<ScheduledPulse> p5_short = {
+                {0,    0.0, 20.0, true},
+                {1,  640.0, 20.0, true},
+                {2, 1340.0, 20.0, true},
+                {3, 2160.0, 20.0, true},
+                {4, 2830.0, 20.0, true},
+            };
+            std::vector<Vec3d> wpts_s;
+            std::vector<BallDetection2D> d0_s, d1_s;
+            const auto b_s = build_shot("g2:sub1k", {-0.10, 0.0, 0.04}, {68.0, 0.0, 17.5}, p5_short, wpts_s, d0_s, d1_s);
+            auto pair_of_s = [&](CameraRole role, const BallDetection2D& det1) -> size_t {
+                const auto& arr = (role == CameraRole::kCam0) ? d0_s : d1_s;
+                for (size_t k = 0; k < arr.size(); ++k) {
+                    if (std::abs(det1.cx_px - arr[k].cx_px) < 1.5 && std::abs(det1.cy_px - arr[k].cy_px) < 1.5) return k;
+                }
+                return 99u;
+            };
+            // At 70.2 m/s & dt=0.64..0.82 ms (44.9..57.6 mm, 0% overlap), 650 rpm keeps loc < 5.7 deg on all 4 pairs & 600 <= tot < 1000.
+            const Vec3d omega_650 = {0.0, -650.0 * rpm_to_rad, 0.0};
+            SameCameraSpinWidePredictFn low650 = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                     const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+                const size_t k = pair_of_s(role, a);
+                const double dt = (p5_short[k + 1].NominalMidpointUs() - p5_short[k].NominalMidpointUs()) * 1e-6;
+                return {true, world_omega_to_R_mid(role, wpts_s[k], wpts_s[k + 1], omega_650, dt), 0.60f, 0.16f};
+            };
+            const V2ProcessedShot s_650 = ProcessJoinedShotBundle(b_s, rig, d0_s, d1_s, {}, pass1_miss, {}, low650);
+            CHECK(!s_650.validity.spin &&
+                  has_reason(s_650, "PASS2_C4_NEAR_IDENTITY_ALIAS") &&
+                  !has_reason(s_650, "PASS2_C4_NEGATIVE_BACKSPIN"),
+                  "Stage-C G2 must reject fast airborne loc<6 deg & total<1000 rpm even when backspin > 0");
+
+            // A clipped peer still triangulates, but only CAM0 passes spin pre-gates.
+            auto clipped_peer = d1_s;
+            for (auto& det : clipped_peer) det.clipped = true;
+            const auto s_650_solo = ProcessJoinedShotBundle(b_s, rig, d0_s, clipped_peer, {}, pass1_miss, {}, low650);
+            CHECK(s_650_solo.admissible && !s_650_solo.validity.spin &&
+                  has_reason(s_650_solo, "PASS2_C4_NEAR_IDENTITY_ALIAS") &&
+                  !has_reason(s_650_solo, "PASS2_C4_NEGATIVE_BACKSPIN"),
+                  "Stage-C G2 must also report the veto when only one camera passes spin pre-gates");
+
+            // Sub-600 rpm floor rejects fast airborne shot even when loc >= 6 deg (dt=2.6 ms, 500 rpm => loc ~ 9 deg).
+            const std::vector<ScheduledPulse> p5_sub600 = {
+                {0,     0.0, 20.0, true},
+                {1,  2600.0, 20.0, true},
+                {2,  5500.0, 20.0, true},
+                {3,  8700.0, 20.0, true},
+                {4, 11450.0, 20.0, true},
+            };
+            std::vector<Vec3d> wpts_6;
+            std::vector<BallDetection2D> d0_6, d1_6;
+            const auto b_6 = build_shot("g2:sub600", {-0.12, 0.0, 0.04}, {22.3, 0.0, 5.77}, p5_sub600, wpts_6, d0_6, d1_6);
+            const Vec3d omega_500 = {0.0, -500.0 * rpm_to_rad, 0.0};
+            SameCameraSpinWidePredictFn low500 = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                     const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+                const auto& arr = (role == CameraRole::kCam0) ? d0_6 : d1_6;
+                size_t k = 0;
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    if (std::abs(a.cx_px - arr[i].cx_px) < 1.5 && std::abs(a.cy_px - arr[i].cy_px) < 1.5) { k = i; break; }
+                }
+                const double dt = (p5_sub600[k + 1].NominalMidpointUs() - p5_sub600[k].NominalMidpointUs()) * 1e-6;
+                return {true, world_omega_to_R_mid(role, wpts_6[k], wpts_6[k + 1], omega_500, dt), 0.60f, 0.16f};
+            };
+            const V2ProcessedShot s_500 = ProcessJoinedShotBundle(b_6, rig, d0_6, d1_6, {}, pass1_miss, {}, low500);
+            CHECK(!s_500.validity.spin &&
+                  has_reason(s_500, "PASS2_C4_NEAR_IDENTITY_ALIAS") &&
+                  !has_reason(s_500, "PASS2_C4_NEGATIVE_BACKSPIN"),
+                  "Stage-C G2 must reject fast airborne total_spin < 600 rpm even when loc >= 6 deg");
+        }
+
+        // 3c. G2 exemptions: slow chip (< 10 m/s), low-VLA (< 3 deg), AND 160 mph / 1200 rpm knuckleball driver STILL pass!
+        {
+            // Slow chip: speed = 9.34 m/s (< 10 m/s), VLA = 15.5 deg, +300 rpm (< 600 rpm & loc < 6 deg) -> ALLOWED!
+            const std::vector<ScheduledPulse> p5_chip = {
+                {0,     0.0, 20.0, true},
+                {1,  3400.0, 20.0, true},
+                {2,  7500.0, 20.0, true},
+                {3, 12800.0, 20.0, true},
+                {4, 17100.0, 20.0, true},
+            };
+            std::vector<Vec3d> wpts;
+            std::vector<BallDetection2D> d0, d1;
+            const auto b_chip = build_shot("g2:chip", {-0.08, 0.0, 0.04}, {9.0, 0.0, 2.5}, p5_chip, wpts, d0, d1);
+            const Vec3d omega_300 = {0.0, -300.0 * rpm_to_rad, 0.0};
+            SameCameraSpinWidePredictFn chip_300 = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                       const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+                const auto& arr = (role == CameraRole::kCam0) ? d0 : d1;
+                size_t k = 0;
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    if (std::abs(a.cx_px - arr[i].cx_px) < 1.5 && std::abs(a.cy_px - arr[i].cy_px) < 1.5) { k = i; break; }
+                }
+                const double dt = (p5_chip[k + 1].NominalMidpointUs() - p5_chip[k].NominalMidpointUs()) * 1e-6;
+                return {true, world_omega_to_R_mid(role, wpts[k], wpts[k + 1], omega_300, dt), 0.58f, 0.16f};
+            };
+            V2ShotPipelineConfig chip_cfg{};
+            chip_cfg.spin_cfg.max_overlap_fraction = 0.35;
+            chip_cfg.spin_cfg.max_neighbor_overlap_fraction = 0.35;
+            const V2ProcessedShot s_chip = ProcessJoinedShotBundle(b_chip, rig, d0, d1, chip_cfg, pass1_miss, {}, chip_300);
+            CHECK(s_chip.speed_mps.has_value() && *s_chip.speed_mps < 10.0 &&
+                  s_chip.validity.spin && s_chip.spin_source == "PASS2_C4_STEREO_AGREED" &&
+                  s_chip.back_spin_rpm.has_value() && std::abs(*s_chip.back_spin_rpm - 300) <= 20,
+                  "Slow chip (< 10 m/s) with ~300 rpm low spin must STILL be accepted by Stage C");
+
+            // Low-VLA shot: speed = 15.0 m/s (>= 10), VLA = 1.9 deg (< 3 deg), dt=2.8 ms (42 mm, 1.5% overlap), +300 rpm -> ALLOWED!
+            const std::vector<ScheduledPulse> p5_lowvla = {
+                {0,     0.0, 20.0, true},
+                {1,  2800.0, 20.0, true},
+                {2,  5800.0, 20.0, true},
+                {3,  9200.0, 20.0, true},
+                {4, 12100.0, 20.0, true},
+            };
+            const auto b_lv = build_shot("g2:lowvla", {-0.08, 0.0, 0.06}, {15.0, 0.0, 0.50}, p5_lowvla, wpts, d0, d1);
+            SameCameraSpinWidePredictFn lv_300 = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                     const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+                const auto& arr = (role == CameraRole::kCam0) ? d0 : d1;
+                size_t k = 0;
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    if (std::abs(a.cx_px - arr[i].cx_px) < 1.5 && std::abs(a.cy_px - arr[i].cy_px) < 1.5) { k = i; break; }
+                }
+                const double dt = (p5_lowvla[k + 1].NominalMidpointUs() - p5_lowvla[k].NominalMidpointUs()) * 1e-6;
+                return {true, world_omega_to_R_mid(role, wpts[k], wpts[k + 1], omega_300, dt), 0.58f, 0.16f};
+            };
+            const V2ProcessedShot s_lv = ProcessJoinedShotBundle(b_lv, rig, d0, d1, {}, pass1_miss, {}, lv_300);
+            CHECK(s_lv.trajectory_model == TrajectoryModel::kAirborneBallistic &&
+                  s_lv.validity.vla && s_lv.vla_deg.has_value() && *s_lv.vla_deg < 3.0 &&
+                  s_lv.validity.spin && s_lv.spin_source == "PASS2_C4_STEREO_AGREED",
+                  "Low-VLA (< 3 deg) shot with ~300 rpm low spin must STILL be accepted by Stage C");
+
+            // High-speed 160 mph (71.5 m/s) knuckleball driver: VLA = 11 deg, dt = 0.56 ms, 1200 rpm (loc ~ 4.0 deg < 6 deg, tot >= 1000) -> ALLOWED!
+            const std::vector<ScheduledPulse> p5_drv = {
+                {0,    0.0, 20.0, true},
+                {1,  560.0, 20.0, true},
+                {2, 1340.0, 20.0, true},
+                {3, 2400.0, 20.0, true},
+                {4, 3100.0, 20.0, true},
+            };
+            const auto b_drv = build_shot("g2:drv1200", {-0.12, 0.0, 0.05}, {70.2, 0.0, 13.6}, p5_drv, wpts, d0, d1);
+            const Vec3d omega_1200 = {0.0, -1200.0 * rpm_to_rad, 0.0};
+            SameCameraSpinWidePredictFn drv_1200 = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                       const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+                const auto& arr = (role == CameraRole::kCam0) ? d0 : d1;
+                size_t k = 0;
+                for (size_t i = 0; i < arr.size(); ++i) {
+                    if (std::abs(a.cx_px - arr[i].cx_px) < 1.5 && std::abs(a.cy_px - arr[i].cy_px) < 1.5) { k = i; break; }
+                }
+                const double dt = (p5_drv[k + 1].NominalMidpointUs() - p5_drv[k].NominalMidpointUs()) * 1e-6;
+                return {true, world_omega_to_R_mid(role, wpts[k], wpts[k + 1], omega_1200, dt), 0.60f, 0.16f};
+            };
+            const V2ProcessedShot s_drv = ProcessJoinedShotBundle(b_drv, rig, d0, d1, {}, pass1_miss, {}, drv_1200);
+            CHECK(s_drv.validity.spin && s_drv.spin_source == "PASS2_C4_STEREO_AGREED" &&
+                  s_drv.back_spin_rpm.has_value() && std::abs(*s_drv.back_spin_rpm - 1200) <= 25,
+                  "High-speed 160 mph / 1200 rpm driver with short dt (loc ~ 4 deg, total >= 1000) must NOT be rejected by G2");
+        }
+    }
+
+    // --- Part 4: V2PulseMatcher max_total_interior_skips = 2 (q21 6-ball / 13-pulse ghost rescue) ---
+    {
+        // 13-pulse aperiodic slow schedule (~1.7-3.15 ms spacing, spanning 26.25 ms). True 6 observations
+        // lie on pulses [0, 1, 2, 3, 4, 5] at 33.9 mph (15.15 m/s). Because the 7-skip ghost
+        // [0, 2, 5, 7, 10, 12] (per-gap skips 1,2,1,2,1 <= max_interior_skips=2) scales [0..5] by 2.5x,
+        // disabling the cumulative skip cap reproduces the AMBIGUOUS_TIMING tie while default cap=2 rescues it!
+        const std::vector<ScheduledPulse> slow13 = {
+            {0,      0.0, 20.0, true},
+            {1,   1680.0, 20.0, true},
+            {2,   4200.0, 20.0, true},
+            {3,   5880.0, 20.0, true},
+            {4,   7980.0, 20.0, true},
+            {5,  10500.0, 20.0, true},
+            {6,  12600.0, 20.0, true},
+            {7,  14700.0, 20.0, true},
+            {8,  16450.0, 20.0, true},
+            {9,  18200.0, 20.0, true},
+            {10, 19950.0, 20.0, true},
+            {11, 23100.0, 20.0, true},
+            {12, 26250.0, 20.0, true},
+        };
+        const Vec3d p0 = {-0.05, 0.0, 0.03};
+        const Vec3d v_q21 = {14.6, 0.0, 4.0};  // 15.14 m/s ~ 33.9 mph
+        const double jitter_m[6][3] = {
+            { 0.0003, -0.0002,  0.0002},
+            {-0.0003,  0.0002, -0.0002},
+            { 0.0002,  0.0003,  0.0001},
+            {-0.0002, -0.0003, -0.0001},
+            { 0.0003,  0.0001,  0.0002},
+            {-0.0003, -0.0001, -0.0002},
+        };
+        std::vector<Vec3d> obs_q21(6);
+        for (size_t k = 0; k < 6u; ++k) {
+            const double t = (slow13[k].NominalMidpointUs() - slow13[0].NominalMidpointUs()) * 1e-6;
+            obs_q21[k] = {
+                p0[0] + v_q21[0] * t + jitter_m[k][0],
+                p0[1] + v_q21[1] * t + jitter_m[k][1],
+                p0[2] + v_q21[2] * t - 0.5 * 9.80665 * t * t + jitter_m[k][2],
+            };
+        }
+
+        // Disabling total skip cap (-1) reproduces the multi-skip ghost AMBIGUOUS_TIMING tie.
+        PulseMatchConfig uncapped{};
+        uncapped.max_total_interior_skips = -1;
+        const PulseMatchResult r_tie = MatchPulsesPhysical3D(obs_q21, slow13, uncapped);
+        CHECK(r_tie.status == PulseMatchStatus::kAmbiguousTiming,
+              "Disabling max_total_interior_skips (-1) must reproduce the multi-skip ghost tie on q21-like 6/13 schedule");
+
+        // Default max_total_interior_skips = 2 prunes the multi-skip ghost and recovers exact [0..5].
+        PulseMatchConfig def_cfg{};
+        CHECK(def_cfg.max_total_interior_skips == 2, "Default max_total_interior_skips must be 2");
+        const PulseMatchResult r_ok = MatchPulsesPhysical3D(obs_q21, slow13, def_cfg);
+        const std::vector<size_t> want_05 = {0, 1, 2, 3, 4, 5};
+        CHECK(r_ok.status == PulseMatchStatus::kMatchedExact &&
+              r_ok.matched_pulse_indices.has_value() && *r_ok.matched_pulse_indices == want_05 &&
+              std::abs(r_ok.speed_mps - 15.14) < 0.25,
+              "Default max_total_interior_skips=2 must recover kMatchedExact [0..5] on q21-like 6/13 schedule");
+
+        // Genuine 1-total-skip and 2-total-skip observations STILL match cleanly on an aperiodic schedule!
+        const std::vector<ScheduledPulse> aperiodic8 = {
+            {0,     0.0, 20.0, true},
+            {1,  1400.0, 20.0, true},
+            {2,  3900.0, 20.0, true},
+            {3,  5500.0, 20.0, true},
+            {4,  8800.0, 20.0, true},
+            {5, 10800.0, 20.0, true},
+            {6, 15100.0, 20.0, true},
+            {7, 17900.0, 20.0, true},
+        };
+        auto synth_obs = [&](const std::vector<size_t>& idxs) {
+            std::vector<Vec3d> pts;
+            pts.reserve(idxs.size());
+            const double t0 = aperiodic8[idxs[0]].NominalMidpointUs();
+            const Vec3d v_fast = {35.0, 0.5, 9.0};
+            for (size_t idx : idxs) {
+                const double t = (aperiodic8[idx].NominalMidpointUs() - t0) * 1e-6;
+                pts.push_back({
+                    -0.10 + v_fast[0] * t,
+                    0.0 + v_fast[1] * t,
+                    0.05 + v_fast[2] * t - 0.5 * 9.80665 * t * t,
+                });
+            }
+            return pts;
+        };
+        const std::vector<size_t> skip1 = {0, 1, 3, 4, 5, 6};        // 1 total interior skip
+        const std::vector<size_t> skip2_split = {0, 2, 3, 5, 6, 7};  // 1 + 1 = 2 total interior skips
+        const std::vector<size_t> skip2_one = {0, 3, 4, 5, 6, 7};    // 2 in one gap = 2 total interior skips
+        const auto r_s1 = MatchPulsesPhysical3D(synth_obs(skip1), aperiodic8, def_cfg);
+        const auto r_s2a = MatchPulsesPhysical3D(synth_obs(skip2_split), aperiodic8, def_cfg);
+        const auto r_s2b = MatchPulsesPhysical3D(synth_obs(skip2_one), aperiodic8, def_cfg);
+        CHECK(r_s1.status == PulseMatchStatus::kMatchedExact &&
+              r_s1.matched_pulse_indices.has_value() && *r_s1.matched_pulse_indices == skip1,
+              "Genuine 1-total-skip sequence must still match exact under max_total_interior_skips=2");
+        CHECK(r_s2a.status == PulseMatchStatus::kMatchedExact &&
+              r_s2a.matched_pulse_indices.has_value() && *r_s2a.matched_pulse_indices == skip2_split,
+              "Genuine 1+1=2 total-skip sequence must still match exact under max_total_interior_skips=2");
+        CHECK(r_s2b.status == PulseMatchStatus::kMatchedExact &&
+              r_s2b.matched_pulse_indices.has_value() && *r_s2b.matched_pulse_indices == skip2_one,
+              "Genuine single-gap 2-skip sequence must still match exact under max_total_interior_skips=2");
+
+        // Zero total skips rejects a 1-skip sequence.
+        PulseMatchConfig no_skips{};
+        no_skips.max_total_interior_skips = 0;
+        const auto r_no = MatchPulsesPhysical3D(synth_obs(skip1), aperiodic8, no_skips);
+        CHECK(r_no.status != PulseMatchStatus::kMatchedExact,
+              "max_total_interior_skips=0 must not allow a 1-skip assignment");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 35. Multi-Frame v1.80 Board Client JSON & ShotJoiner Burst / Skew / Guard Tests
+// ---------------------------------------------------------------------------
+void TestMultiFrameBoardClientAndShotJoiner() {
+    // --- Part 1: v4_board_client ParseBoardStatusResponseJson & ParseShotReportResponseJson ---
+    {
+        const std::string status_180 = R"({
+            "ok": true,
+            "data": {
+                "reachable": true, "stale": false, "observed_monotonic_ms": 1000, "age_ms": 5,
+                "transport_epoch": 2, "ticket_session": 12345, "fault_code": 0, "shot_armed": false,
+                "gates": {"can_arm_dry": true, "can_arm_live": true, "reconcile_required": false},
+                "capabilities": {
+                    "fw_version_str": "1.80", "detected_dry_pass_arm": true, "live_strobe_attestation": true,
+                    "binary_shot_report": true, "shot_mic_telemetry": true, "caps_discovered": true,
+                    "ext_contract_version": 1, "cap_flags": 127, "boot_session_id": 1511506048,
+                    "sat_history_truthful": true, "custom_profile_strict": true,
+                    "supervised_oneshot_v174": true, "mic_only_beam_off": true,
+                    "shot_ext_evidence": true, "applied_beam_duty": true, "multi_frame_shots": true
+                }
+            }
+        })";
+        BoardStatusSnapshot st180{};
+        CHECK(ParseBoardStatusResponseJson(status_180, st180) && st180.multi_frame_shots && st180.cap_flags == 0x7Fu,
+              "ParseBoardStatusResponseJson must decode multi_frame_shots=true on FW 1.80");
+
+        // 3-frame PIV+BG shot report with shot_frames & per-pulse frame_index
+        const std::string rep_piv = R"({
+            "ok": true,
+            "data": {
+                "seq": 21, "mcu_session": 1511506048, "host_generation": 3, "t_ms": 42000,
+                "live": true, "test": false, "end_name": "FIRED", "t_cam_ns": 150000,
+                "fw_version_str": "1.80",
+                "pulses": [
+                    {"t_rise_us": 0, "width_us": 20, "peak_ma": 9000, "unwatched": false, "frame_index": 0},
+                    {"t_rise_us": 1800, "width_us": 20, "peak_ma": 9000, "unwatched": false, "frame_index": 0},
+                    {"t_rise_us": 2050, "width_us": 20, "peak_ma": 9000, "unwatched": false, "frame_index": 1},
+                    {"t_rise_us": 3850, "width_us": 20, "peak_ma": 9000, "unwatched": false, "frame_index": 1},
+                    {"t_rise_us": 5650, "width_us": 20, "peak_ma": 9000, "unwatched": false, "frame_index": 1}
+                ],
+                "shot_frames": {
+                    "frames_version": 1, "boot_session_id": 1511506048, "seq": 21,
+                    "frame_count": 3, "strobe_frames": 2, "flags": 3, "n_pulses": 5,
+                    "frame_gap_us": 230, "frame_period_us": 11494,
+                    "hold0_us": 2500, "hold_rest_us": 10000, "bg_frame_index": 2,
+                    "pulse_frame_idx": [0, 0, 1, 1, 1]
+                }
+            }
+        })";
+        std::optional<BoardShotReport> parsed_piv;
+        std::string perr;
+        CHECK(ParseShotReportResponseJson(rep_piv, parsed_piv, perr) && parsed_piv.has_value(),
+              "ParseShotReportResponseJson must parse 3-frame PIV+BG shot_frames cleanly: " + perr);
+        CHECK(parsed_piv->frame_count == 3u && parsed_piv->strobe_frames == 2u &&
+              parsed_piv->frame_flags == 3u && parsed_piv->frame_gap_us == 230u &&
+              parsed_piv->frame_period_us == 11494u && parsed_piv->hold0_us == 2500u &&
+              parsed_piv->hold_rest_us == 10000u &&
+              parsed_piv->bg_frame_index.has_value() && *parsed_piv->bg_frame_index == 2u &&
+              parsed_piv->scheduled_pulses.size() == 5u &&
+              parsed_piv->scheduled_pulses[1].frame_index == 0u &&
+              parsed_piv->scheduled_pulses[2].frame_index == 1u,
+              "Parsed 3-frame PIV+BG metadata fields must match wire contract");
+
+        // Legacy 1-frame report without shot_frames or pulse frame_index defaults cleanly
+        const std::string rep_legacy = R"({
+            "ok": true,
+            "data": {
+                "seq": 22, "mcu_session": 1511506048, "host_generation": 4, "t_ms": 43000,
+                "live": true, "test": false, "end_name": "FIRED", "t_cam_ns": 150000,
+                "pulses": [
+                    {"t_rise_us": 0, "width_us": 20, "peak_ma": 9000, "unwatched": false},
+                    {"t_rise_us": 2000, "width_us": 20, "peak_ma": 9000, "unwatched": false}
+                ]
+            }
+        })";
+        std::optional<BoardShotReport> parsed_leg;
+        CHECK(ParseShotReportResponseJson(rep_legacy, parsed_leg, perr, "1.79") && parsed_leg.has_value(),
+              "Legacy 1.79 report must parse cleanly: " + perr);
+        CHECK(parsed_leg->frame_count == 1u && parsed_leg->strobe_frames == 1u &&
+              !parsed_leg->bg_frame_index.has_value() &&
+              parsed_leg->scheduled_pulses[0].frame_index == 0u &&
+              parsed_leg->scheduled_pulses[1].frame_index == 0u,
+              "Legacy report must default cleanly to 1-frame with frame_index=0");
+
+        // Fail-closed: shot_frames_join_error present -> rejected!
+        const std::string rep_jerr = R"({
+            "ok": true,
+            "data": {
+                "seq": 23, "mcu_session": 1511506048, "host_generation": 5, "t_ms": 44000,
+                "live": true, "test": false, "end_name": "FIRED", "t_cam_ns": 150000,
+                "pulses": [{"t_rise_us": 0, "width_us": 20, "peak_ma": 9000}],
+                "shot_frames_join_error": "LINK_SHOT_FRAMES correlation mismatch"
+            }
+        })";
+        std::optional<BoardShotReport> parsed_bad;
+        CHECK(!ParseShotReportResponseJson(rep_jerr, parsed_bad, perr) && !parsed_bad.has_value(),
+              "shot_frames_join_error MUST fail closed in ParseShotReportResponseJson");
+
+        // Fail-closed: pulse_frame_indices disagrees with pulses[].frame_index
+        const std::string rep_pfi_mm = R"({
+            "ok": true,
+            "data": {
+                "seq": 24, "mcu_session": 1511506048, "host_generation": 6, "t_ms": 45000,
+                "live": true, "test": false, "end_name": "FIRED", "t_cam_ns": 150000,
+                "pulses": [
+                    {"t_rise_us": 0, "width_us": 20, "peak_ma": 9000, "frame_index": 0},
+                    {"t_rise_us": 2000, "width_us": 20, "peak_ma": 9000, "frame_index": 0}
+                ],
+                "shot_frames": {
+                    "frames_version": 1, "boot_session_id": 1511506048, "seq": 24,
+                    "frame_count": 2, "strobe_frames": 2, "flags": 0, "n_pulses": 2,
+                    "frame_gap_us": 200, "frame_period_us": 11500,
+                    "hold0_us": 2000, "hold_rest_us": 10000, "bg_frame_index": null,
+                    "pulse_frame_indices": [0, 1]
+                }
+            }
+        })";
+        CHECK(!ParseShotReportResponseJson(rep_pfi_mm, parsed_bad, perr),
+              "Mismatched pulse_frame_indices vs pulses[].frame_index MUST fail closed");
+
+        auto change_field = [](std::string text, const std::string& field, const std::string& value) {
+            text.replace(text.find(field), field.size(), value);
+            return text;
+        };
+        CHECK(!ParseShotReportResponseJson(
+                  change_field(rep_piv, "\"boot_session_id\": 1511506048", "\"boot_session_id\": 42"),
+                  parsed_bad, perr), "Wrong shot_frames boot must fail even with shot_ext absent");
+        CHECK(!ParseShotReportResponseJson(
+                  change_field(rep_piv, "\"bg_frame_index\": 2", "\"bg_frame_index\": 1"),
+                  parsed_bad, perr), "A strobe pulse cannot be assigned to the background frame");
+        const auto no_map = change_field(rep_piv, "pulse_frame_idx", "omitted");
+        CHECK(!ParseShotReportResponseJson(
+                  change_field(no_map, "\"frame_index\": 1", "\"omitted\": 1"), parsed_bad, perr),
+              "Missing multi-frame pulse assignment must not silently become Frame 0");
+        CHECK(!ParseShotReportResponseJson(
+                  change_field(rep_legacy, "\"seq\": 22", "\"seq\": 22, \"frame_count\": 2"),
+                  parsed_bad, perr), "Top-level fields cannot replace correlated multi-frame metadata");
+    }
+
+    // --- Part 2: ShotJoiner multi-frame tests ---
+    {
+        auto v4l2_ptr = std::make_unique<FakeV4L2Ops>();
+        auto* v4l2 = v4l2_ptr.get();
+        V4L2Mira220Backend be(std::move(v4l2_ptr), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+        PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "f0", true};
+        PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "f1", true};
+        std::string err;
+        CHECK(be.OpenAndCommission(c0, c1, err), err);
+        CHECK(be.EnterSlaveTriggeredMode(err), err);
+
+        // Forwarding board client allowing delayed report arrival (frames arrive BEFORE report!)
+        struct DelayedReportBoard final : public IBoardControlClient {
+            FakeBoardClient inner;
+            std::optional<BoardShotReport> retained;
+            int polls_before_report = 0;
+            int poll_count = 0;
+            bool AcquireShotSessionLease(std::string& l, std::string& e) override { return inner.AcquireShotSessionLease(l, e); }
+            bool ReleaseShotSessionLease(const std::string& l, std::string& e) override { return inner.ReleaseShotSessionLease(l, e); }
+            bool SetCamerasReady(bool r, std::string& e) override { return inner.SetCamerasReady(r, e); }
+            bool VerifyLiveReadiness(bool& a, std::string& d) override { return inner.VerifyLiveReadiness(a, d); }
+            bool SetBeamDutyPct(int d, std::string& e) override { return inner.SetBeamDutyPct(d, e); }
+            bool DisarmLiveForSleep(std::string& e) override { return inner.DisarmLiveForSleep(e); }
+            bool ArmOneShot(bool l, uint32_t& g, int64_t& a, std::string& e) override { return inner.ArmOneShot(l, g, a, e); }
+            bool ArmOneShotWithBeamDuty(bool l, int d, uint32_t& g, int64_t& a, std::string& e) override { return inner.ArmOneShotWithBeamDuty(l, d, g, a, e); }
+            bool DisarmAndVerifyIdle(std::string& e) override { return inner.DisarmAndVerifyIdle(e); }
+            bool PollFreshStatus(BoardStatusSnapshot& s) override { return inner.PollFreshStatus(s); }
+            bool IsLeaseLost() const override { return inner.IsLeaseLost(); }
+            bool FetchRetainedReport(std::optional<BoardShotReport>& out, std::string& e) override {
+                e.clear();
+                ++poll_count;
+                if (poll_count <= polls_before_report) {
+                    out.reset();
+                    return true;
+                }
+                out = retained;
+                return true;
+            }
+        };
+
+        DelayedReportBoard board;
+        board.inner.fw_version_str = "1.80";
+        board.inner.ticket_session = 0x5EEDu;
+        int64_t clk_ms = 1000;
+        ShotJoinerConfig jcfg{};
+        jcfg.join_deadline_ms = 120;        // Tight 120 ms base deadline so 12-frame scaling is truly proven!
+        jcfg.heartbeat_interval_ms = 500;
+        jcfg.poll_step_ms = 10;
+        jcfg.max_pair_skew_ns = 5000000LL;  // 5 ms
+        jcfg.extra_frame_check_ms = 10;
+
+        ShotJoiner joiner(be, board, jcfg, [&]() {
+            clk_ms += 10;
+            return clk_ms;
+        });
+
+        // 2a. 3-frame PIV+BG clean join WITH frames arriving BEFORE report!
+        uint32_t gen = 0;
+        board.inner.arm_ack_ns = (clk_ms + 50) * 1000000LL;
+        board.polls_before_report = 0;
+        CHECK(joiner.ArmNextGeneration(true, gen, err), err);
+        const int64_t t0_ns = board.inner.arm_ack_ns + 5000000LL;
+        for (uint32_t k = 0; k < 3u; ++k) {
+            v4l2->queues["/dev/video8"].push_back(MakeValidMeta(10u + k, t0_ns + static_cast<int64_t>(k) * 11500000LL));
+            v4l2->queues["/dev/video0"].push_back(MakeValidMeta(20u + k, t0_ns + static_cast<int64_t>(k) * 11500000LL + 100000LL));
+        }
+        auto rep3 = MakeCleanReport(0x5EEDu, 101u, StrobeMode::kLive, TriggerKind::kDetected);
+        rep3.frame_count = 3;
+        rep3.strobe_frames = 2;
+        rep3.frame_flags = kShotFrameFlagHasBg | kShotFrameFlagPivStraddle;
+        rep3.bg_frame_index = static_cast<uint8_t>(2u);
+        rep3.hold0_us = 2500;
+        rep3.hold_rest_us = 10000;
+        board.retained = rep3;
+        board.poll_count = 0;
+        board.polls_before_report = 3;  // All 3 frames dequeue BEFORE report arrives!
+
+        auto j3 = joiner.WaitAndJoinGeneration();
+        CHECK(j3.outcome == JoinOutcome::kJoinedClean && j3.publish_eligible &&
+              j3.FrameCount() == 3u && j3.HasBgFrame() && j3.BgFrameIndex() == 2u &&
+              j3.cam0_frames.size() == 3u && j3.cam1_frames.size() == 3u &&
+              j3.cam0_frame.has_value() && j3.cam0_frame->sequence == 10u &&
+              j3.cam1_frame.has_value() && j3.cam1_frame->sequence == 20u &&
+              j3.cam0_frames[2].sequence == 12u && j3.cam1_frames[2].sequence == 22u,
+              "3-frame PIV+BG with frames arriving before report must join cleanly and sync Frame 0");
+
+        // 2b. 12-frame 87 fps movie join: with 10 ms per clock tick, 12 polls > 120 ms base deadline,
+        //     proving smooth deadline scaling (+ 11 * 25 = 395 ms) prevents false timeout!
+        board.polls_before_report = 0;
+        board.inner.arm_ack_ns = (clk_ms + 50) * 1000000LL;
+        CHECK(joiner.ArmNextGeneration(true, gen, err), err);
+        const int64_t t12_ns = board.inner.arm_ack_ns + 5000000LL;
+        for (uint32_t k = 0; k < 12u; ++k) {
+            v4l2->queues["/dev/video8"].push_back(MakeValidMeta(30u + k, t12_ns + static_cast<int64_t>(k) * 11494000LL));
+            v4l2->queues["/dev/video0"].push_back(MakeValidMeta(40u + k, t12_ns + static_cast<int64_t>(k) * 11494000LL + 50000LL));
+        }
+        auto rep12 = MakeCleanReport(0x5EEDu, 102u, StrobeMode::kLive, TriggerKind::kDetected);
+        rep12.frame_count = 12;
+        rep12.strobe_frames = 11;
+        rep12.frame_flags = kShotFrameFlagHasBg | kShotFrameFlagMovieMode;
+        rep12.bg_frame_index = static_cast<uint8_t>(11u);
+        board.retained = rep12;
+        auto j12 = joiner.WaitAndJoinGeneration();
+        CHECK(j12.outcome == JoinOutcome::kJoinedClean && j12.FrameCount() == 12u &&
+              j12.cam0_frames.size() == 12u && j12.cam1_frames.size() == 12u &&
+              j12.BgFrameIndex() == 11u && j12.cam0_frames[11].sequence == 41u,
+              "12-frame 87 fps movie burst must join cleanly with scaled deadline: " + j12.reason);
+
+        // 2c. Per-frame stereo skew rejection (Frame 0 & 1 good, Frame 2 skew = 12 ms > 5 ms)
+        board.inner.arm_ack_ns = (clk_ms + 50) * 1000000LL;
+        CHECK(joiner.ArmNextGeneration(true, gen, err), err);
+        const int64_t tskew_ns = board.inner.arm_ack_ns + 5000000LL;
+        for (uint32_t k = 0; k < 3u; ++k) {
+            const int64_t extra_skew = (k == 2u) ? 12000000LL : 50000LL;
+            v4l2->queues["/dev/video8"].push_back(MakeValidMeta(60u + k, tskew_ns + static_cast<int64_t>(k) * 11500000LL));
+            v4l2->queues["/dev/video0"].push_back(MakeValidMeta(70u + k, tskew_ns + static_cast<int64_t>(k) * 11500000LL + extra_skew));
+        }
+        auto rep_sk = rep3;
+        rep_sk.shot_seq = 103u;
+        board.retained = rep_sk;
+        auto j_sk = joiner.WaitAndJoinGeneration();
+        CHECK(j_sk.outcome == JoinOutcome::kStaleOrOutOfEpochFrame && !j_sk.publish_eligible &&
+              j_sk.cam0_frames.empty() && j_sk.cam1_frames.empty() && joiner.IsRecoveryRequired(),
+              "Per-frame stereo skew on Frame 2 must reject fail-closed and latch ambiguity");
+        CHECK(joiner.RecoverAfterAmbiguity(true, err), err);
+
+        // 2d. Non-monotonic sequence rejection (skipped sequence number 81 -> 83)
+        board.inner.arm_ack_ns = (clk_ms + 50) * 1000000LL;
+        CHECK(joiner.ArmNextGeneration(true, gen, err), err);
+        const int64_t tseq_ns = board.inner.arm_ack_ns + 5000000LL;
+        v4l2->queues["/dev/video8"].push_back(MakeValidMeta(81u, tseq_ns));
+        v4l2->queues["/dev/video8"].push_back(MakeValidMeta(83u, tseq_ns + 11500000LL));  // gap!
+        v4l2->queues["/dev/video0"].push_back(MakeValidMeta(91u, tseq_ns));
+        v4l2->queues["/dev/video0"].push_back(MakeValidMeta(92u, tseq_ns + 11500000LL));
+        auto rep_seq = rep3;
+        rep_seq.shot_seq = 104u;
+        board.retained = rep_seq;
+        auto j_seq = joiner.WaitAndJoinGeneration();
+        CHECK(j_seq.outcome == JoinOutcome::kStaleOrOutOfEpochFrame && joiner.IsRecoveryRequired(),
+              "Non-monotonic/skipped frame sequence in multi-frame burst must reject fail-closed");
+        CHECK(joiner.RecoverAfterAmbiguity(true, err), err);
+
+        // 2e. Missing Frame 2 timeout (only 2 of 3 frames arrive)
+        board.inner.arm_ack_ns = (clk_ms + 50) * 1000000LL;
+        CHECK(joiner.ArmNextGeneration(true, gen, err), err);
+        const int64_t tmiss_ns = board.inner.arm_ack_ns + 5000000LL;
+        for (uint32_t k = 0; k < 2u; ++k) {
+            v4l2->queues["/dev/video8"].push_back(MakeValidMeta(100u + k, tmiss_ns + static_cast<int64_t>(k) * 11500000LL));
+            v4l2->queues["/dev/video0"].push_back(MakeValidMeta(110u + k, tmiss_ns + static_cast<int64_t>(k) * 11500000LL));
+        }
+        auto rep_miss = rep3;
+        rep_miss.shot_seq = 105u;
+        board.retained = rep_miss;
+        auto j_miss = joiner.WaitAndJoinGeneration();
+        CHECK(j_miss.outcome == JoinOutcome::kTimeoutMissingInputs && j_miss.cam0_frames.empty() &&
+              joiner.IsRecoveryRequired(),
+              "Missing frame in 3-frame burst must fail closed as kTimeoutMissingInputs");
+        CHECK(joiner.RecoverAfterAmbiguity(true, err), err);
+
+        // 2f. Extra (expected_frames + 1)-th frame queued -> kExtraFrameAnomaly fail-closed!
+        board.inner.arm_ack_ns = (clk_ms + 50) * 1000000LL;
+        CHECK(joiner.ArmNextGeneration(true, gen, err), err);
+        const int64_t textra_ns = board.inner.arm_ack_ns + 5000000LL;
+        for (uint32_t k = 0; k < 4u; ++k) {  // 4 frames queued on CAM0 for a 3-frame shot!
+            v4l2->queues["/dev/video8"].push_back(MakeValidMeta(120u + k, textra_ns + static_cast<int64_t>(k) * 11500000LL));
+        }
+        for (uint32_t k = 0; k < 3u; ++k) {
+            v4l2->queues["/dev/video0"].push_back(MakeValidMeta(130u + k, textra_ns + static_cast<int64_t>(k) * 11500000LL));
+        }
+        auto rep_ext = rep3;
+        rep_ext.shot_seq = 106u;
+        board.retained = rep_ext;
+        auto j_ext = joiner.WaitAndJoinGeneration();
+        CHECK(j_ext.outcome == JoinOutcome::kExtraFrameAnomaly && !j_ext.publish_eligible &&
+              j_ext.cam0_frames.empty() && joiner.IsRecoveryRequired(),
+              "(expected_frames + 1)-th frame must reject as kExtraFrameAnomaly and latch ambiguity");
+        CHECK(joiner.RecoverAfterAmbiguity(true, err), err);
+
+        // 2g. Report with frame_count = 17 (> 16) fails closed as kBoardFaultOrSessionReset
+        board.inner.arm_ack_ns = (clk_ms + 50) * 1000000LL;
+        CHECK(joiner.ArmNextGeneration(true, gen, err), err);
+        auto rep_badfc = rep3;
+        rep_badfc.shot_seq = 107u;
+        rep_badfc.frame_count = 17u;
+        board.retained = rep_badfc;
+        auto j_badfc = joiner.WaitAndJoinGeneration();
+        CHECK(j_badfc.outcome == JoinOutcome::kBoardFaultOrSessionReset && joiner.IsRecoveryRequired(),
+              "Report frame_count > 16 must reject as kBoardFaultOrSessionReset");
+        CHECK(joiner.RecoverAfterAmbiguity(true, err), err);
+
+        // A valid movie can outlast the base window before its retained
+        // report is posted. The 17th input must still abort without a report.
+        for (const uint32_t count : {16u, 17u}) {
+            board.polls_before_report = 0;
+            board.inner.arm_ack_ns = (clk_ms + 50) * 1000000LL;
+            CHECK(joiner.ArmNextGeneration(true, gen, err), err);
+            for (uint32_t k = 0; k < count; ++k) {
+                const int64_t ts = board.inner.arm_ack_ns + 5000000LL + k * 11500000LL;
+                v4l2->queues["/dev/video8"].push_back(MakeValidMeta(count * 20u + k, ts));
+                v4l2->queues["/dev/video0"].push_back(MakeValidMeta(count * 20u + k, ts + 50000LL));
+            }
+            auto movie = rep12;
+            movie.shot_seq = 108u + count;
+            movie.frame_count = 16;
+            movie.strobe_frames = 15;
+            movie.bg_frame_index = static_cast<uint8_t>(15u);
+            board.retained = movie;
+            board.poll_count = 0;
+            board.polls_before_report = static_cast<int>(count);
+            const auto joined = joiner.WaitAndJoinGeneration();
+            if (count == 16u) {
+                CHECK(joined.outcome == JoinOutcome::kJoinedClean && joined.FrameCount() == 16u,
+                      "Full movie with report after last frame timed out: " + joined.reason);
+            } else {
+                CHECK(joined.outcome == JoinOutcome::kExtraFrameAnomaly && board.poll_count == 16 &&
+                      joined.FrameCount() == 0u && joiner.IsRecoveryRequired(),
+                      "Frame 17 must abort immediately, even before the report");
+                board.polls_before_report = 0;
+                CHECK(joiner.RecoverAfterAmbiguity(true, err), err);
+            }
+        }
+
+        board.inner.arm_ack_ns = (clk_ms + 50) * 1000000LL;
+        CHECK(joiner.ArmNextGeneration(true, gen, err), err);
+        auto late = rep3;
+        late.shot_seq = 126u;
+        board.retained = late;
+        const auto tlate = board.inner.arm_ack_ns + 5000000LL;
+        for (uint32_t k = 0; k < 3u; ++k) {
+            v4l2->queues["/dev/video8"].push_back(MakeValidMeta(400u + k, tlate + k * 11500000LL));
+            v4l2->queues["/dev/video0"].push_back(MakeValidMeta(400u + k, tlate + k * 11500000LL));
+        }
+        bool injected = false;
+        v4l2->on_empty_poll = [&](const std::string& dev, int timeout_ms) {
+            if (dev == "/dev/video0" && timeout_ms > 0 && !injected) {
+                injected = true;
+                v4l2->queues["/dev/video8"].push_back(MakeValidMeta(403u, tlate + 34500000LL));
+            }
+        };
+        const auto late_join = joiner.WaitAndJoinGeneration();
+        v4l2->on_empty_poll = {};
+        CHECK(injected && late_join.outcome == JoinOutcome::kExtraFrameAnomaly &&
+              late_join.FrameCount() == 0u && joiner.IsRecoveryRequired(),
+              "CAM0 queued during the CAM1 quiescence wait must prevent commit");
+        be.Close();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 36. Multi-Frame PIV+BG Pipeline, 87 fps Putt Movie, Compat Archive & Tier-2 G1
+// ---------------------------------------------------------------------------
+void TestMultiFramePipelineBgSubSpinArchiveAndTier2G1() {
+    auto pack_y12p = [](const std::vector<uint16_t>& img, uint32_t w, uint32_t h) {
+        const size_t row_bytes = (static_cast<size_t>(w) * 3u) / 2u;
+        std::vector<uint8_t> out(row_bytes * static_cast<size_t>(h), 0u);
+        for (uint32_t y = 0; y < h; ++y) {
+            uint8_t* dst = out.data() + static_cast<size_t>(y) * row_bytes;
+            const uint16_t* src = img.data() + static_cast<size_t>(y) * w;
+            for (uint32_t x = 0; x < w; x += 2u) {
+                const uint16_t r0 = std::min<uint16_t>(src[x], 4095u);
+                const uint16_t r1 = std::min<uint16_t>(src[x + 1u], 4095u);
+                dst[0] = static_cast<uint8_t>(r0 >> 4);
+                dst[1] = static_cast<uint8_t>(r1 >> 4);
+                dst[2] = static_cast<uint8_t>((r0 & 0x0Fu) | ((r1 & 0x0Fu) << 4));
+                dst += 3;
+            }
+        }
+        return out;
+    };
+
+    StereoRigCalibration rig{};
+    rig.cam0.fx = rig.cam0.fy = 2400.0;
+    rig.cam0.cx = 800.0;
+    rig.cam0.cy = 700.0;
+    rig.cam0.width = 1600;
+    rig.cam0.height = 1400;
+    rig.cam0.validated = true;
+    rig.cam1 = rig.cam0;
+    rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+    rig.t_world_cam0 = {0.0, -0.70, 0.20};
+    rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+    rig.t_10 = {0.0, 0.18, 0.0};
+    rig.world_registered = true;
+    const Mat3d R_w1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+    const Mat3d R_c0_w = MatTranspose(rig.R_world_from_cam0);
+    const Mat3d R_c1_w = MatTranspose(R_w1);
+    const Vec3d shift1 = MatMulVec(R_w1, rig.t_10);
+    const Vec3d t_w_cam1 = {
+        rig.t_world_cam0[0] - shift1[0],
+        rig.t_world_cam0[1] - shift1[1],
+        rig.t_world_cam0[2] - shift1[2],
+    };
+
+    auto project_det = [&](const CameraIntrinsics& cam, const Mat3d& R_cw, const Vec3d& t_wc,
+                           const Vec3d& pw, uint8_t fi) -> BallDetection2D {
+        const Vec3d pc = MatMulVec(R_cw, {pw[0] - t_wc[0], pw[1] - t_wc[1], pw[2] - t_wc[2]});
+        const Vec2d uv = ProjectDistortedPixel(cam, pc);
+        BallDetection2D d{};
+        d.cx_px = uv[0];
+        d.cy_px = uv[1];
+        d.radius_px = cam.fx * 0.021335 / pc[2];
+        d.confidence = 0.95f;
+        d.texture_score = 1.0;
+        d.blur_px = 1.8;
+        d.refined = true;
+        d.frame_index = fi;
+        return d;
+    };
+
+    auto world_omega_to_R_mid = [&](CameraRole role, const Vec3d& pw1, const Vec3d& pw2,
+                                    const Vec3d& omega_w, double dt) -> Mat3d {
+        const Mat3d& R_wc = (role == CameraRole::kCam0) ? rig.R_world_from_cam0 : R_w1;
+        const Mat3d& R_cw = (role == CameraRole::kCam0) ? R_c0_w : R_c1_w;
+        const Vec3d& t_wc = (role == CameraRole::kCam0) ? rig.t_world_cam0 : t_w_cam1;
+        const Vec3d pc1 = MatMulVec(R_cw, {pw1[0] - t_wc[0], pw1[1] - t_wc[1], pw1[2] - t_wc[2]});
+        const Vec3d pc2 = MatMulVec(R_cw, {pw2[0] - t_wc[0], pw2[1] - t_wc[1], pw2[2] - t_wc[2]});
+        const Mat3d R_wm = MatMul(R_wc, BuildCameraFromMidSpinBasis(pc1, pc2));
+        const Mat3d R_w = RodriguesExp({omega_w[0] * dt, omega_w[1] * dt, omega_w[2] * dt});
+        return MatMul(MatMul(MatTranspose(R_wm), R_w), R_wm);
+    };
+
+    const double rpm_to_rad = 2.0 * kPi / 60.0;
+
+    // --- Part 1: 3-frame PIV+BG shot with P1 (F0) & P2 (F1) ONLY 8 mm (0.19 D) apart! ---
+    {
+        // v = 32 m/s, VLA = 14 deg -> dt(P1->P2) = 250 us => 8.0 mm = 0.187 D separation!
+        const Vec3d p0_w = {-0.14, 0.0, 0.04};
+        const Vec3d v_w = {31.05, 0.40, 7.74};  // ~32.0 m/s, VLA ~14.0 deg
+        const std::vector<ScheduledPulse> piv_pulses = {
+            {0,    0.0, 20.0, true, 0},  // F0: P0
+            {1, 1800.0, 20.0, true, 0},  // F0: P1
+            {2, 2050.0, 20.0, true, 1},  // F1: P2 (only 250 us = 8.0 mm from P1!)
+            {3, 3850.0, 20.0, true, 1},  // F1: P3
+            {4, 5650.0, 20.0, true, 1},  // F1: P4
+        };
+
+        std::vector<Vec3d> wpts;
+        std::vector<BallDetection2D> det0, det1;
+        for (const auto& p : piv_pulses) {
+            const double t = (p.NominalMidpointUs() - piv_pulses[0].NominalMidpointUs()) * 1e-6;
+            const Vec3d pw = {
+                p0_w[0] + v_w[0] * t,
+                p0_w[1] + v_w[1] * t,
+                p0_w[2] + v_w[2] * t - 0.5 * 9.80665 * t * t,
+            };
+            wpts.push_back(pw);
+            det0.push_back(project_det(rig.cam0, R_c0_w, rig.t_world_cam0, pw, p.frame_index));
+            det1.push_back(project_det(rig.cam1, R_c1_w, t_w_cam1, pw, p.frame_index));
+        }
+
+        // Verify P1 and P2 really ARE ~8 mm (0.19 D) apart and spatially overlap > 75% in 2D!
+        const double dist_p1_p2_mm = VecNorm({wpts[2][0] - wpts[1][0], wpts[2][1] - wpts[1][1], wpts[2][2] - wpts[1][2]}) * 1000.0;
+        CHECK(dist_p1_p2_mm >= 7.5 && dist_p1_p2_mm <= 8.5,
+              "PIV P1->P2 physical separation must be ~8.0 mm (got " + std::to_string(dist_p1_p2_mm) + ")");
+        const double px_dist_0 = std::hypot(det0[2].cx_px - det0[1].cx_px, det0[2].cy_px - det0[1].cy_px);
+        CHECK(px_dist_0 < 0.35 * (det0[1].radius_px + det0[2].radius_px),
+              "P1 (F0) and P2 (F1) must strongly overlap in 2D pixel space (~0.19 D)");
+
+        // Add a stray detection on BG frame F2 and verify ProcessJoinedShotBundle ignores it,
+        // AND add a cross-frame distractor (F0 in cam0, F1 in cam1 at same 3D point) to prove zero cross-frame stereo ghosts!
+        const Vec3d ghost_w = {0.20, 0.05, 0.18};
+        det0.push_back(project_det(rig.cam0, R_c0_w, rig.t_world_cam0, ghost_w, 0));  // only in F0 cam0
+        det1.push_back(project_det(rig.cam1, R_c1_w, t_w_cam1, ghost_w, 1));        // only in F1 cam1
+        det0.push_back(project_det(rig.cam0, R_c0_w, rig.t_world_cam0, {0.10, 0.0, 0.10}, 2));  // stray BG F2
+        det1.push_back(project_det(rig.cam1, R_c1_w, t_w_cam1, {0.10, 0.0, 0.10}, 2));          // stray BG F2
+
+        // Build synthetic 3-frame RawFrames with bright static ambient (0.25x on F0, 1.0x on F1 and BG F2)
+        constexpr uint32_t kW = 64u, kH = 48u;
+        constexpr uint16_t kPed = 200u;
+        constexpr uint32_t kGain = 4u;
+        auto make_synth_frame = [&](CameraRole role, uint32_t seq, int64_t ts_ns,
+                                    uint16_t ambient_adu, uint16_t ball_adu) -> RawFrame {
+            std::vector<uint16_t> img12(static_cast<size_t>(kW) * kH, static_cast<uint16_t>(kPed + ambient_adu));
+            // Give the production p25 estimator a dark reference, rather than
+            // overwriting its result with a pedestal the CLI cannot reproduce.
+            std::fill(img12.begin() + 32u * kW, img12.end(), kPed);
+            if (ball_adu > 0u) {
+                for (uint32_t y = 16; y < 32; ++y) {
+                    for (uint32_t x = 24; x < 40; ++x) {
+                        img12[static_cast<size_t>(y) * kW + x] =
+                            static_cast<uint16_t>(std::min<uint32_t>(4095u, kPed + ambient_adu + ball_adu));
+                    }
+                }
+            }
+            const auto tight = pack_y12p(img12, kW, kH);
+            std::vector<uint8_t> grey8;
+            int ped_out = -1;
+            CHECK(V4L2Mira220Backend::UnpackRaw12PToScaledGrey8(
+                      tight.data(), kW, kH, (kW * 3u) / 2u, kGain, grey8, &ped_out) && ped_out == kPed,
+                  "Synthetic RAW12 must unpack with the same pedestal as live capture");
+            RawFrame f{};
+            f.role = role;
+            f.width = kW;
+            f.height = kH;
+            f.bytes_per_line = kW;
+            f.bytes_used = static_cast<uint32_t>(grey8.size());
+            f.format = CapturePixelFormat::kGrey8;
+            f.bit_depth = 12;
+            f.is_linear = true;
+            f.pedestal12 = ped_out;
+            f.digital_gain = kGain;
+            f.sequence = seq;
+            f.timestamp_monotonic_ns = ts_ns;
+            f.valid = true;
+            f.data = std::move(grey8);
+            f.raw12_tight = tight;
+            return f;
+        };
+
+        JoinedShotBundle piv_bundle{};
+        piv_bundle.outcome = JoinOutcome::kJoinedClean;
+        piv_bundle.generation = 7;
+        piv_bundle.event_key = "s180:q1:g7";
+        piv_bundle.trigger_kind = TriggerKind::kDetected;
+        piv_bundle.strobe_mode = StrobeMode::kLive;
+        piv_bundle.publish_eligible = true;
+        piv_bundle.report = MakeCleanReport(0x180u, 1u, StrobeMode::kLive, TriggerKind::kDetected);
+        piv_bundle.report->frame_count = 3;
+        piv_bundle.report->strobe_frames = 2;
+        piv_bundle.report->frame_flags = kShotFrameFlagHasBg | kShotFrameFlagPivStraddle;
+        piv_bundle.report->frame_gap_us = 230;
+        piv_bundle.report->frame_period_us = 11494;
+        piv_bundle.report->hold0_us = 2500;
+        piv_bundle.report->hold_rest_us = 10000;  // scale_0 = 0.25, scale_1 = 1.0
+        piv_bundle.report->bg_frame_index = static_cast<uint8_t>(2u);
+        piv_bundle.report->scheduled_pulses = piv_pulses;
+
+        // Ambient: 200 ADU on F0 (0.25x), 800 ADU on F1 (1.0x), 800 ADU on BG F2 (1.0x); strobe ball = 600 ADU
+        piv_bundle.cam0_frames = {
+            make_synth_frame(CameraRole::kCam0, 10, 1000000000LL, 200, 600),
+            make_synth_frame(CameraRole::kCam0, 11, 1011500000LL, 800, 600),
+            make_synth_frame(CameraRole::kCam0, 12, 1023000000LL, 800,   0),
+        };
+        piv_bundle.cam1_frames = {
+            make_synth_frame(CameraRole::kCam1, 20, 1000000000LL, 200, 600),
+            make_synth_frame(CameraRole::kCam1, 21, 1011500000LL, 800, 600),
+            make_synth_frame(CameraRole::kCam1, 22, 1023000000LL, 800,   0),
+        };
+        piv_bundle.cam0_frame = piv_bundle.cam0_frames[0];
+        piv_bundle.cam1_frame = piv_bundle.cam1_frames[0];
+
+        // Verify strobe frame selection NEVER includes BG frame F2!
+        const auto sframes = GetStrobeFrameIndices(piv_bundle);
+        CHECK((sframes == std::vector<uint8_t>{0u, 1u}),
+              "GetStrobeFrameIndices must return {0, 1} and NEVER include BG frame 2");
+
+        // Verify exposure-scaled BG subtraction cancels ambient on F0 (0.25x) and F1 (1.0x),
+        // preserves raw bundle bit-identically, and hold0==0 -> scale_0==0.0!
+        CHECK_NEAR(ComputeBgSubtractionScale(0, 2500, 10000), 0.25, 1e-9, "F0 scale must be 0.25");
+        CHECK_NEAR(ComputeBgSubtractionScale(1, 2500, 10000), 1.0, 1e-9, "F1 scale must be 1.0");
+        CHECK_NEAR(ComputeBgSubtractionScale(0, 0, 10000), 0.0, 1e-9, "hold0=0 must default F0 scale to 0.0");
+        CHECK_NEAR(ComputeBgSubtractionScale(1, 0, 10000), 1.0, 1e-9, "hold0=0 must keep F1 scale at 1.0");
+
+        const auto orig_f0_grey = piv_bundle.cam0_frames[0].data;
+        const auto orig_f1_raw12 = piv_bundle.cam0_frames[1].raw12_tight;
+        const JoinedShotBundle clean_bundle = BuildBgSubtractedBundle(piv_bundle, true);
+        CHECK(piv_bundle.cam0_frames[0].data == orig_f0_grey &&
+              piv_bundle.cam0_frames[1].raw12_tight == orig_f1_raw12,
+              "BuildBgSubtractedBundle must NEVER mutate raw JoinedShotBundle frames");
+
+        // Check static ambient pixel (x=4, y=4) and strobe ball pixel (x=32, y=24) in RAW12 & grey8!
+        const uint16_t f0_amb_clean = SampleRaw12Pixel(clean_bundle.cam0_frames[0], 4, 4);
+        const uint16_t f0_ball_clean = SampleRaw12Pixel(clean_bundle.cam0_frames[0], 32, 24);
+        const uint16_t f1_amb_clean = SampleRaw12Pixel(clean_bundle.cam0_frames[1], 4, 4);
+        const uint16_t f1_ball_clean = SampleRaw12Pixel(clean_bundle.cam0_frames[1], 32, 24);
+        CHECK(f0_amb_clean == kPed && f0_ball_clean == kPed + 600u &&
+              f1_amb_clean == kPed && f1_ball_clean == kPed + 600u,
+              "Exposure-scaled RAW12 BG subtraction must zero ambient on both F0 (0.25x) and F1 (1.0x) while preserving 600 ADU strobe signal");
+        CHECK(clean_bundle.cam0_frames[1].data[4u * kW + 4u] == 0u &&
+              clean_bundle.cam0_frames[1].data[24u * kW + 32u] == 150u &&
+              clean_bundle.cam0_frames[0].data[24u * kW + 32u] == 150u,
+              "Exposure-scaled grey8 BG subtraction must zero bright ambient and preserve strobe ball");
+        RawFrame grey_only = piv_bundle.cam0_frames[0];
+        grey_only.raw12_tight.clear();
+        const auto grey_clean = SubtractBackgroundFrame(grey_only, piv_bundle.cam0_frames[2], 0.25);
+        CHECK(grey_clean.data[24u * kW + 32u] == 159u && grey_only.data[24u * kW + 32u] == 212u,
+              "Grey-only fallback must subtract 0.25 * 212 DN without mutating the input");
+
+        // Run ProcessJoinedShotBundle on the 3-frame PIV+BG shot and prove:
+        //  (a) 5/5 stereo & pulse match (ignoring cross-frame distractor & stray BG detection)
+        //  (b) shortest-dt cross-frame PIV pair (P1[F0], P2[F1]) is invoked FIRST in spin callback!
+        //  (c) cross-frame PIV pair locks true 3D spin (6200 RPM backspin, -450 RPM sidespin) with 0 overlap penalty!
+        const Vec3d true_omega_piv = {0.0, -6200.0 * rpm_to_rad, -450.0 * rpm_to_rad};
+        std::vector<std::pair<uint8_t, uint8_t>> pass1_called_frame_pairs;
+        auto find_piv_idx = [&](CameraRole role, const BallDetection2D& d) -> size_t {
+            const auto& arr = (role == CameraRole::kCam0) ? det0 : det1;
+            for (size_t k = 0; k < 5u; ++k) {
+                if (arr[k].frame_index == d.frame_index &&
+                    std::abs(arr[k].cx_px - d.cx_px) < 1.5 && std::abs(arr[k].cy_px - d.cy_px) < 1.5) {
+                    return k;
+                }
+            }
+            return 99u;
+        };
+        SameCameraSpinPredictFn piv_spin_cb = [&](CameraRole role,
+                                                  const BallDetection2D& d1,
+                                                  const BallDetection2D& d2,
+                                                  const Vec3d&,
+                                                  const Vec3d&) -> SpinPredictionOutput {
+            if (role == CameraRole::kCam0) {
+                pass1_called_frame_pairs.emplace_back(d1.frame_index, d2.frame_index);
+            }
+            const size_t i = find_piv_idx(role, d1);
+            const size_t j = find_piv_idx(role, d2);
+            if (i >= 5u || j >= 5u) return {};
+            const double dt = (piv_pulses[j].NominalMidpointUs() - piv_pulses[i].NominalMidpointUs()) * 1e-6;
+            // Only return high match_score on the cross-frame PIV pair (i=1, j=2) to prove it locks!
+            const float score = (i == 1u && j == 2u) ? 0.88f : 0.25f;
+            return {true, world_omega_to_R_mid(role, wpts[i], wpts[j], true_omega_piv, dt), score, 0.25f};
+        };
+
+        const V2ProcessedShot piv_shot = ProcessJoinedShotBundle(
+            piv_bundle, rig, det0, det1, {}, piv_spin_cb);
+        const std::pair<uint8_t, uint8_t> expected_first_pair{static_cast<uint8_t>(0u), static_cast<uint8_t>(1u)};
+        CHECK(piv_shot.admissible && piv_shot.publish_eligible &&
+              piv_shot.matched_stereo_points == 5u &&
+              piv_shot.pulse_status == PulseMatchStatus::kMatchedExact &&
+              piv_shot.speed_mps.has_value() && std::abs(*piv_shot.speed_mps - 32.0) < 0.2 &&
+              !pass1_called_frame_pairs.empty() &&
+              pass1_called_frame_pairs[0] == expected_first_pair &&
+              piv_shot.validity.spin && piv_shot.spin_source == "PASS1_STEREO_AGREED" &&
+              piv_shot.back_spin_rpm.has_value() && std::abs(*piv_shot.back_spin_rpm - 6200) <= 25,
+              "3-frame PIV+BG shot with 8 mm (0.19 D) cross-frame pair must match 5/5, call (F0,F1) PIV pair FIRST, and lock 6200 RPM spin");
+
+        // End-to-end BoardV4SessionController check: BG frame F2 NEVER enters detect_balls,
+        // detect_balls & spin receive BG-subtracted frames, and archive_shot receives UNTOUCHED raw frames!
+        {
+            struct SynthMultiFrameBackend final : public ICameraCaptureBackend {
+                CameraOperatingMode mode = CameraOperatingMode::kClosed;
+                std::deque<RawFrame> q0, q1;
+                uint32_t last_seq0 = 0, last_seq1 = 0;
+                bool OpenAndCommission(const PhysicalCameraWitness&, const PhysicalCameraWitness&, std::string&) override { return true; }
+                bool EnterSlaveTriggeredMode(std::string&) override { mode = CameraOperatingMode::kSlaveTriggeredRaw8; return true; }
+                bool EnterFreeRunningMode(CapturePixelFormat, uint32_t, uint32_t, std::string&) override { mode = CameraOperatingMode::kFreeRunningPreview; return true; }
+                bool ResynchronizeToKnownIdle(bool, std::string&) override { q0.clear(); q1.clear(); return true; }
+                bool PollAndDequeue(CameraRole role, int, RawFrame& out) override {
+                    auto& q = (role == CameraRole::kCam0) ? q0 : q1;
+                    if (q.empty()) return false;
+                    out = std::move(q.front());
+                    q.pop_front();
+                    if (role == CameraRole::kCam0) last_seq0 = out.sequence;
+                    else last_seq1 = out.sequence;
+                    return true;
+                }
+                bool DrainToIdle(int, uint32_t& s0, uint32_t& s1, std::string&) override { s0 = last_seq0; s1 = last_seq1; return true; }
+                CameraOperatingMode GetMode() const override { return mode; }
+                void Close() override { mode = CameraOperatingMode::kClosed; }
+            };
+
+            SynthMultiFrameBackend sbe;
+            // Readiness probe frames for Start()
+            sbe.q0.push_back(make_synth_frame(CameraRole::kCam0, 1, 500000000LL, 0, 0));
+            sbe.q1.push_back(make_synth_frame(CameraRole::kCam1, 1, 500000000LL, 0, 0));
+
+            FakeBoardClient sboard;
+            sboard.fw_version_str = "1.80";
+            sboard.live_attested = true;
+            sboard.arm_ack_ns = 900000000LL;
+            sboard.on_arm = [&](bool, uint32_t) {
+                for (const auto& f : piv_bundle.cam0_frames) sbe.q0.push_back(f);
+                for (const auto& f : piv_bundle.cam1_frames) sbe.q1.push_back(f);
+                auto r = *piv_bundle.report;
+                r.mcu_session = sboard.ticket_session;
+                r.shot_seq = 55u;
+                sboard.reports.push_back(r);
+            };
+
+            int detect_calls = 0;
+            bool saw_bg_seq_in_detect = false;
+            bool saw_bg_sub_zero_amb_in_detect = false;
+            bool saw_clean_spin_bundle = false;
+            bool saw_raw_unmutated_archive = false;
+
+            BoardV4SessionConfig scfg{};
+            scfg.mode = SessionMode::kLive;
+            scfg.ready_gate.SetMode(ReadyGateMode::kMatMarkBypass);
+            scfg.pipeline_cfg.enable_bg_subtraction = true;
+
+            BoardV4SessionHooks shooks{};
+            shooks.detect_balls = [&](CameraRole role, const RawFrame& f) -> std::vector<BallDetection2D> {
+                ++detect_calls;
+                if (f.sequence == 12u || f.sequence == 22u) saw_bg_seq_in_detect = true;
+                if (f.sequence == 11u && SampleRaw12Pixel(f, 4, 4) == kPed &&
+                    SampleRaw12Pixel(f, 32, 24) == kPed + 600u) {
+                    saw_bg_sub_zero_amb_in_detect = true;
+                }
+                std::vector<BallDetection2D> out_d;
+                const uint8_t fi = (f.sequence == 10u || f.sequence == 20u) ? 0u : 1u;
+                const auto& src = (role == CameraRole::kCam0) ? det0 : det1;
+                for (size_t k = 0; k < 5u; ++k) {
+                    if (src[k].frame_index == fi) out_d.push_back(src[k]);
+                }
+                return out_d;
+            };
+            shooks.spin_predict_on_bundle = [&](const JoinedShotBundle& wb, CameraRole role,
+                                                const BallDetection2D& d1, const BallDetection2D& d2,
+                                                const Vec3d& v1, const Vec3d& v2) -> SpinPredictionOutput {
+                const RawFrame* wf1 = wb.GetCamFrame(role, d1.frame_index);
+                const RawFrame* wf2 = wb.GetCamFrame(role, d2.frame_index);
+                if (wf1 && wf2 && SampleRaw12Pixel(*wf1, 4, 4) == kPed && SampleRaw12Pixel(*wf2, 4, 4) == kPed) {
+                    saw_clean_spin_bundle = true;
+                }
+                return piv_spin_cb(role, d1, d2, v1, v2);
+            };
+            shooks.archive_shot = [&](const JoinedShotBundle& rb, const std::vector<BallDetection2D>&,
+                                      const std::vector<BallDetection2D>&, const V2ProcessedShot&,
+                                      const std::string&) {
+                if (rb.cam0_frames.size() == 3u &&
+                    SampleRaw12Pixel(rb.cam0_frames[0], 4, 4) == kPed + 200u &&
+                    SampleRaw12Pixel(rb.cam0_frames[1], 4, 4) == kPed + 800u &&
+                    SampleRaw12Pixel(rb.cam0_frames[2], 4, 4) == kPed + 800u) {
+                    saw_raw_unmutated_archive = true;
+                }
+            };
+
+            BoardV4SessionController sctrl(sbe, sboard, rig, scfg, std::move(shooks));
+            std::string serr;
+            CHECK(sctrl.Start(serr), serr);
+            const auto step = sctrl.StepOnce();
+            CHECK(step.shot_processed && step.processed_shot.has_value() &&
+                  step.processed_shot->matched_stereo_points == 5u &&
+                  step.processed_shot->validity.spin &&
+                  detect_calls == 4 && !saw_bg_seq_in_detect &&
+                  saw_bg_sub_zero_amb_in_detect && saw_clean_spin_bundle && saw_raw_unmutated_archive,
+                  "SessionController must skip BG frame in detect_balls (4 calls = 2 cams x 2 strobe frames), feed BG-subtracted frames to detect+spin, and archive raw untouched frames");
+            sctrl.Stop();
+        }
+
+        // --- Part 3: Backward-compatible archive write -> reload round-trip (3-frame PIV+BG AND 1-frame) ---
+        const std::filesystem::path tmp_root =
+            std::filesystem::temp_directory_path() / "pitrac_v4_multiframe_archive_test";
+        std::error_code rm_ec;
+        std::filesystem::remove_all(tmp_root, rm_ec);
+
+        DatasetArchiveMetadata arch_meta{};
+        arch_meta.tag = "mf_piv";
+        arch_meta.captured_utc = "2026-12-17T21:00:00Z";
+        arch_meta.shot_analogue_gain = kGain;
+        arch_meta.flight_dir_horiz_world = Vec3d{1.0, 0.0, 0.0};
+        arch_meta.beam_duty_pct = 25;
+        arch_meta.enable_c4 = true;
+        arch_meta.input_source = "raw12";
+        arch_meta.ready_gate = ReadyGateModeName(ReadyGateMode::kP6Required);
+        arch_meta.require_ready_ball = true;
+
+        std::string shot_dir_3, arch_err;
+        CHECK(ArchiveJoinedShotBundle(tmp_root.string(), piv_bundle, det0, det1, piv_shot, arch_meta, shot_dir_3, arch_err),
+              "ArchiveJoinedShotBundle 3-frame failed: " + arch_err);
+        const std::filesystem::path sd3(shot_dir_3);
+        for (const char* fname : {
+                 "cam0.raw12", "cam1.raw12", "cam0_grey8.pgm", "cam1_grey8.pgm",
+                 "cam0_f1.raw12", "cam1_f1.raw12", "cam0_f1_grey8.pgm", "cam1_f1_grey8.pgm",
+                 "cam0_f2.raw12", "cam1_f2.raw12", "cam0_f2_grey8.pgm", "cam1_f2_grey8.pgm",
+                 "meta.json"}) {
+            CHECK(std::filesystem::exists(sd3 / fname),
+                  std::string("Missing 3-frame compat archive file: ") + fname);
+        }
+
+        // Reload 3-frame meta.json & verify full round-trip + ResolveReplayInputs (--use-raw12 & --no-bg-sub)
+        std::ifstream ifs3(sd3 / "meta.json", std::ios::binary);
+        const std::string meta3_str((std::istreambuf_iterator<char>(ifs3)), std::istreambuf_iterator<char>());
+        ReplayShotMetadata rmeta3{};
+        CHECK(ParseDatasetShotMetaJson(meta3_str, rmeta3, arch_err), "ParseDatasetShotMetaJson 3-frame failed: " + arch_err);
+        CHECK(rmeta3.bundle.report.has_value() &&
+              rmeta3.bundle.report->frame_count == 3u &&
+              rmeta3.bundle.report->strobe_frames == 2u &&
+              rmeta3.bundle.report->bg_frame_index == 2u &&
+              rmeta3.bundle.report->hold0_us == 2500u &&
+              rmeta3.bundle.report->hold_rest_us == 10000u &&
+              rmeta3.frames.size() == 3u &&
+              rmeta3.frames[0].cam0_raw12_file == "cam0.raw12" &&
+              rmeta3.frames[1].cam0_raw12_file == "cam0_f1.raw12" &&
+              rmeta3.frames[2].cam1_grey8_file == "cam1_f2_grey8.pgm" &&
+              rmeta3.bundle.report->scheduled_pulses[2].frame_index == 1u &&
+              rmeta3.cam0_detections.size() == det0.size() &&
+              rmeta3.cam0_detections[2].frame_index == 1u,
+              "3-frame meta.json round-trip must preserve shot_frames, compat filenames, and pulse/det frame_index");
+
+        ReplayOverrideOptions ov3{};
+        ov3.use_raw12 = true;
+        ov3.enable_bg_sub_override = false;
+        ReplayResolvedInputs res3{};
+        CHECK(ResolveReplayInputs(shot_dir_3, rmeta3, ov3, res3, arch_err) &&
+              res3.input_source == "raw12" && !res3.enable_bg_subtraction,
+              "ResolveReplayInputs must resolve 3-frame raw12 and --no-bg-sub: " + arch_err);
+
+        // Check actual archived bytes through the CLI's unpack + parity path, not only filenames.
+        for (const auto& entry : rmeta3.frames) {
+            std::ifstream raw(sd3 / entry.cam0_raw12_file, std::ios::binary);
+            std::ifstream pgm(sd3 / entry.cam0_grey8_file, std::ios::binary);
+            const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(raw)), std::istreambuf_iterator<char>());
+            const auto& original = piv_bundle.cam0_frames[entry.frame_index];
+            CHECK(bytes == original.raw12_tight, "RAW12 archive content must be the uncleaned frame");
+            RawFrame unpacked = original;
+            CHECK(V4L2Mira220Backend::UnpackRaw12PToScaledGrey8(
+                      bytes.data(), entry.cam0_width, entry.cam0_height, kW * 3u / 2u,
+                      entry.cam0_digital_gain, unpacked.data, &unpacked.pedestal12),
+                  "RAW12 replay unpack failed");
+            RawFrame grey = original;
+            std::string magic;
+            unsigned max_dn = 0;
+            pgm >> magic >> grey.width >> grey.height >> max_dn;
+            CHECK(magic == "P5" && max_dn == 255u && pgm.get() == '\n', "Invalid archive PGM header");
+            grey.data.assign(std::istreambuf_iterator<char>(pgm), std::istreambuf_iterator<char>());
+            CHECK(ReplayRaw12MatchesGrey8(unpacked, grey, entry.cam0_pedestal12),
+                  "Replay would reject archived grey8/RAW12 parity");
+        }
+        auto incomplete = rmeta3;
+        incomplete.frames.pop_back();
+        CHECK(!ResolveReplayInputs(shot_dir_3, incomplete, ov3, res3, arch_err),
+              "Missing BG entry cannot silently disable subtraction, even with --use-raw12");
+        incomplete = rmeta3;
+        incomplete.frames[1].cam1_present = false;
+        CHECK(!ResolveReplayInputs(shot_dir_3, incomplete, {}, res3, arch_err),
+              "Missing camera in a clean movie cannot silently change the measurement");
+
+        auto altered_meta = [&](const std::string& field, const std::string& replacement) {
+            std::string text = meta3_str;
+            text.replace(text.find(field), field.size(), replacement);
+            return text;
+        };
+        ReplayShotMetadata parsed{};
+        CHECK(!ParseDatasetShotMetaJson(altered_meta("\"bg_frame_index\":2", "\"bg_frame_index\":1"),
+                                        parsed, arch_err), "Replay must reject a pulse on the BG frame");
+        CHECK(!ParseDatasetShotMetaJson(altered_meta("\"frame_index\":0", "\"missing\":0"), parsed, arch_err),
+              "Multi-frame replay requires an explicit frame_index on every pulse");
+        CHECK(!ParseDatasetShotMetaJson(altered_meta("\"hold0_us\":2500", "\"hold0_us\":4294967296"),
+                                        parsed, arch_err), "Exposure overflow cannot silently disable F0 subtraction");
+        CHECK(ParseDatasetShotMetaJson(altered_meta("\"pipeline_config\":null",
+                  "\"pipeline_config\":{\"enable_bg_subtraction\":false}"), parsed, arch_err) &&
+              ResolveReplayInputs(shot_dir_3, parsed, {}, res3, arch_err) && !res3.enable_bg_subtraction,
+              "Replay must restore the archived live BG setting by default");
+        ReplayOverrideOptions force_bg{};
+        force_bg.enable_bg_sub_override = true;
+        CHECK(ResolveReplayInputs(shot_dir_3, parsed, force_bg, res3, arch_err) && res3.enable_bg_subtraction,
+              "--bg-sub must override disabled live subtraction");
+        auto timing = piv_pulses;
+        for (auto& p : timing) p.frame_index = 0;
+        timing[2].t_start_us += 1.0;
+        CHECK(OverrideReplayPulseTiming(*parsed.bundle.report, timing, arch_err) &&
+              parsed.bundle.report->scheduled_pulses[2].frame_index == 1u &&
+              !parsed.bundle.report->scheduled_pulses[2].current_verified,
+              "A timing override must preserve frame identity without fabricating verification");
+        timing.pop_back();
+        CHECK(!OverrideReplayPulseTiming(*parsed.bundle.report, timing, arch_err),
+              "Reject pulse count overrides without a corresponding frame map");
+
+        // Removing cam0_f2.raw12 MUST fail closed under --use-raw12!
+        std::filesystem::remove(sd3 / "cam0_f2.raw12", rm_ec);
+        CHECK(!ResolveReplayInputs(shot_dir_3, rmeta3, ov3, res3, arch_err),
+              "Missing frame-2 .raw12 must fail closed under --use-raw12");
+
+        // 1-frame compat archive: ONLY cam0.* / cam1.* written (ZERO _f1 files!)
+        JoinedShotBundle one_bundle = piv_bundle;
+        one_bundle.event_key = "s180:q2:g8";
+        one_bundle.cam0_frames = {piv_bundle.cam0_frames[0]};
+        one_bundle.cam1_frames = {piv_bundle.cam1_frames[0]};
+        one_bundle.cam0_frame = one_bundle.cam0_frames[0];
+        one_bundle.cam1_frame = one_bundle.cam1_frames[0];
+        one_bundle.report->frame_count = 1;
+        one_bundle.report->strobe_frames = 1;
+        one_bundle.report->frame_flags = 0;
+        one_bundle.report->bg_frame_index.reset();
+        one_bundle.report->scheduled_pulses = {{0, 0.0, 20.0, true, 0}, {1, 2000.0, 20.0, true, 0}};
+
+        std::string shot_dir_1;
+        CHECK(ArchiveJoinedShotBundle(tmp_root.string(), one_bundle, {}, {}, piv_shot, arch_meta, shot_dir_1, arch_err),
+              "ArchiveJoinedShotBundle 1-frame failed: " + arch_err);
+        const std::filesystem::path sd1(shot_dir_1);
+        CHECK(std::filesystem::exists(sd1 / "cam0.raw12") &&
+              std::filesystem::exists(sd1 / "cam1_grey8.pgm") &&
+              !std::filesystem::exists(sd1 / "cam0_f1.raw12") &&
+              !std::filesystem::exists(sd1 / "cam0_f1_grey8.pgm"),
+              "1-frame archive must write ONLY cam0.*/cam1.* with zero _f1 files");
+        std::ifstream ifs1(sd1 / "meta.json", std::ios::binary);
+        const std::string meta1_str((std::istreambuf_iterator<char>(ifs1)), std::istreambuf_iterator<char>());
+        ReplayShotMetadata rmeta1{};
+        CHECK(ParseDatasetShotMetaJson(meta1_str, rmeta1, arch_err) &&
+              rmeta1.frames.size() == 1u && rmeta1.bundle.report->frame_count == 1u &&
+              !rmeta1.bundle.report->bg_frame_index.has_value(),
+              "1-frame archive round-trip must reload cleanly as 1-frame");
+
+        std::string legacy = meta1_str;
+        const size_t start = legacy.find(",\"shot_frames\":");
+        legacy.erase(start, legacy.find(",\"detections\":", start) - start);
+        const std::string frame_zero = ",\"frame_index\":0";
+        for (size_t pos = legacy.find(frame_zero); pos != std::string::npos; pos = legacy.find(frame_zero)) {
+            legacy.erase(pos, frame_zero.size());
+        }
+        ReplayShotMetadata legacy_meta{};
+        CHECK(ParseDatasetShotMetaJson(legacy, legacy_meta, arch_err) &&
+              ResolveReplayInputs(shot_dir_1, legacy_meta, ov3, res3, arch_err) &&
+              legacy_meta.frames.size() == 1u &&
+              legacy_meta.frames[0].cam0_raw12_file == rmeta1.frames[0].cam0_raw12_file &&
+              legacy_meta.frames[0].cam1_grey8_file == rmeta1.frames[0].cam1_grey8_file &&
+              legacy_meta.frames[0].cam1_pedestal12 == rmeta1.frames[0].cam1_pedestal12 &&
+              legacy_meta.bundle.report && legacy_meta.bundle.report->scheduled_pulses.size() == 2u &&
+              legacy_meta.bundle.report->scheduled_pulses[1].frame_index == 0u,
+              "Pre-1.80 archives without shot_frames or pulse indices must retain Frame 0 inputs");
+
+        std::filesystem::remove_all(tmp_root, rm_ec);
+    }
+
+    // --- Part 2: 7-frame 87 fps putt movie (6 single-ball strobe frames + 1 BG) ---
+    {
+        // Flat rolling putt at 2.8 m/s across 6 single-ball frames + 1 BG (F6):
+        // (P0[F0], P1[F1]) straddles the F0->F1 boundary at dt = 2.5 ms (< 3.512 ms unaliased,
+        // 7.0 mm apart with ZERO cross-frame overlap!), followed by 87 fps (11.494 ms) P2..P5.
+        const Vec3d p0_putt = {-0.15, 0.0, 0.021335};
+        const Vec3d v_putt = {2.80, -0.05, 0.0};
+        const double putt_t_us[6] = {0.0, 2500.0, 13994.0, 25488.0, 36982.0, 48476.0};
+        std::vector<ScheduledPulse> putt_pulses;
+        std::vector<Vec3d> wpts;
+        std::vector<BallDetection2D> det0, det1;
+        for (uint8_t f = 0; f < 6u; ++f) {
+            const double t_us = putt_t_us[f];
+            putt_pulses.push_back(ScheduledPulse{f, t_us, 40.0, t_us + 40.0 <= kAdcWatchWindowV175Us, f});
+            const double t_s = t_us * 1e-6;
+            const Vec3d pw = {p0_putt[0] + v_putt[0] * t_s, p0_putt[1] + v_putt[1] * t_s, p0_putt[2]};
+            wpts.push_back(pw);
+            det0.push_back(project_det(rig.cam0, R_c0_w, rig.t_world_cam0, pw, f));
+            det1.push_back(project_det(rig.cam1, R_c1_w, t_w_cam1, pw, f));
+        }
+
+        JoinedShotBundle putt_bundle{};
+        putt_bundle.outcome = JoinOutcome::kJoinedClean;
+        putt_bundle.generation = 9;
+        putt_bundle.event_key = "s180:q3:g9";
+        putt_bundle.trigger_kind = TriggerKind::kDetected;
+        putt_bundle.strobe_mode = StrobeMode::kLive;
+        putt_bundle.publish_eligible = true;
+        putt_bundle.report = MakeCleanReport(0x180u, 3u, StrobeMode::kLive, TriggerKind::kDetected);
+        putt_bundle.report->frame_count = 7;
+        putt_bundle.report->strobe_frames = 6;
+        putt_bundle.report->frame_flags = kShotFrameFlagHasBg | kShotFrameFlagMovieMode;
+        putt_bundle.report->frame_period_us = 11494;
+        putt_bundle.report->bg_frame_index = static_cast<uint8_t>(6u);
+        putt_bundle.report->scheduled_pulses = putt_pulses;
+
+        // Forward roll on a 2.8 m/s putt: omega = v / R = 131.2 rad/s ~ 1253 RPM topspin (backspin = -1253 RPM).
+        const Vec3d roll_omega = {0.0, +1253.0 * rpm_to_rad, 0.0};
+        std::vector<std::pair<uint8_t, uint8_t>> putt_spin_order;
+        SameCameraSpinPredictFn putt_p1 = [&](CameraRole role, const BallDetection2D& d1, const BallDetection2D& d2,
+                                              const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            if (role == CameraRole::kCam0) putt_spin_order.emplace_back(d1.frame_index, d2.frame_index);
+            const uint8_t i = d1.frame_index;
+            const uint8_t j = d2.frame_index;
+            const double dt = (putt_pulses[j].NominalMidpointUs() - putt_pulses[i].NominalMidpointUs()) * 1e-6;
+            return {true, world_omega_to_R_mid(role, wpts[i], wpts[j], roll_omega, dt), 0.78f, 0.25f};
+        };
+
+        const V2ProcessedShot putt_shot = ProcessJoinedShotBundle(
+            putt_bundle, rig, det0, det1, {}, putt_p1);
+        const std::pair<uint8_t, uint8_t> want_p0_p1{static_cast<uint8_t>(0u), static_cast<uint8_t>(1u)};
+        CHECK(putt_shot.admissible &&
+              putt_shot.matched_stereo_points == 6u &&
+              putt_shot.pulse_status == PulseMatchStatus::kMatchedExact &&
+              putt_shot.trajectory_model == TrajectoryModel::kMatRolling &&
+              putt_shot.speed_mps.has_value() && std::abs(*putt_shot.speed_mps - 2.80) < 0.05 &&
+              !putt_spin_order.empty() && putt_spin_order[0] == want_p0_p1 &&
+              putt_shot.validity.spin && putt_shot.spin_source == "PASS1_STEREO_AGREED" &&
+              putt_shot.back_spin_rpm.has_value() && std::abs(*putt_shot.back_spin_rpm - (-1253)) <= 30,
+              "7-frame 87 fps putt movie must lock 6/6 trajectory at 2.8 m/s and (P0, P1) ~-1253 RPM forward roll spin");
+
+        // FW movie: first two rises at 0/3000 us, then 100 us after each
+        // 11500 us frame opens (hold0=50 us, gap=100 us). Both the default
+        // 12-frame plan and a full 16-frame plan end in one background frame.
+        for (const int count : {12, 16}) {
+            std::vector<PulseMatchObservation> obs;
+            putt_bundle.report->scheduled_pulses.clear();
+            putt_bundle.report->frame_count = static_cast<uint8_t>(count);
+            putt_bundle.report->strobe_frames = static_cast<uint8_t>(count - 1);
+            putt_bundle.report->bg_frame_index = static_cast<uint8_t>(count - 1);
+            putt_bundle.report->frame_period_us = 11500;
+            det0.clear();
+            det1.clear();
+            for (int k = 0; k < count - 1; ++k) {
+                const auto fi = static_cast<uint8_t>(k);
+                const double rise = k == 0 ? 0.0 : (k == 1 ? 3000.0 : 250.0 + (k - 1) * 11500.0);
+                const Vec3d pw = {-0.15 + 2.0 * rise * 1e-6, 0.0, 0.021335};
+                putt_bundle.report->scheduled_pulses.push_back({fi, rise, 25.0, rise + 25.0 <= 28000.0, fi});
+                obs.push_back({pw, fi});
+                det0.push_back(project_det(rig.cam0, R_c0_w, rig.t_world_cam0, pw, fi));
+                det1.push_back(project_det(rig.cam1, R_c1_w, t_w_cam1, pw, fi));
+            }
+            const auto& pulses = putt_bundle.report->scheduled_pulses;
+            const auto roll = MatchPulsesPhysical3D(obs, pulses);
+            CHECK(roll.kinematics_valid && roll.status == PulseMatchStatus::kMatchedExact &&
+                  roll.trajectory_model == TrajectoryModel::kMatRolling && !roll.vla_supported &&
+                  roll.z_rms_ballistic_mm > 4.0 && roll.rms_residual_mm < 1e-6 &&
+                  std::abs(roll.p0_m[2] - 0.021335) < 1e-9,
+                  std::to_string(count) + "-frame flat putt: " + roll.reason +
+                  " RMS (mm)=" + std::to_string(roll.rms_residual_mm));
+            for (const bool stereo : {true, false}) {
+                const auto result = ProcessJoinedShotBundle(
+                    putt_bundle, rig, det0, stereo ? det1 : std::vector<BallDetection2D>{}, {}, {});
+                CHECK(result.admissible && !result.publish_eligible && !result.validity.vla &&
+                      result.validity.hla == stereo && result.validity.speed && result.speed_mps &&
+                      std::abs(*result.speed_mps - 2.0) < 1e-6,
+                      "Movie roll must retain 2 m/s speed and withhold VLA: " + result.reason);
+            }
+            obs[5].world_m[0] += 0.025;
+            CHECK(!MatchPulsesPhysical3D(obs, pulses).kinematics_valid,
+                  "A flat Z fit must not bypass the 4 mm 3D residual gate");
+            obs[5].world_m[0] -= 0.025;
+            for (size_t k = 0; k < obs.size(); ++k) {
+                const double t = pulses[k].t_start_us * 1e-6;
+                obs[k].world_m[2] += 0.85 * t - 0.5 * 9.80665 * t * t;
+            }
+            const auto flight = MatchPulsesPhysical3D(obs, pulses);
+            CHECK(flight.kinematics_valid && flight.trajectory_model == TrajectoryModel::kAirborneBallistic &&
+                  flight.vla_supported && std::abs(flight.velocity_mps[2] - 0.85) < 1e-6,
+                  "A real parabolic movie must retain its airborne solution");
+            for (auto& ob : obs) ob.world_m = {0.0, 0.0, 0.021335};
+            CHECK(!MatchPulsesPhysical3D(obs, pulses).kinematics_valid,
+                  "The discarded airborne fit cannot supply motion to a stationary ball");
+        }
+    }
+
+    // --- Part 4: Stage-D Tier-2 G1 regression test (q29: 72.4 mph, VLA 3.8 deg) ---
+    {
+        const std::vector<ScheduledPulse> q29_pulses = {
+            {0,    0.0, 20.0, true, 0},
+            {1, 1600.0, 20.0, true, 0},
+            {2, 3400.0, 20.0, true, 0},
+            {3, 5500.0, 20.0, true, 0},
+            {4, 7200.0, 20.0, true, 0},
+        };
+        auto run_tier2_neg_case = [&](const std::string& key, const Vec3d& vel_w, double backspin_rpm,
+                                      const std::vector<ScheduledPulse>& pulses) -> V2ProcessedShot {
+            std::vector<Vec3d> wpts;
+            std::vector<BallDetection2D> d0, d1;
+            const Vec3d p0 = {-0.12, 0.0, 0.04};
+            for (const auto& p : pulses) {
+                const double t = (p.NominalMidpointUs() - pulses[0].NominalMidpointUs()) * 1e-6;
+                const Vec3d pw = {p0[0] + vel_w[0] * t, p0[1] + vel_w[1] * t, p0[2] + vel_w[2] * t - 0.5 * 9.80665 * t * t};
+                wpts.push_back(pw);
+                d0.push_back(project_det(rig.cam0, R_c0_w, rig.t_world_cam0, pw, p.frame_index));
+                d1.push_back(project_det(rig.cam1, R_c1_w, t_w_cam1, pw, p.frame_index));
+            }
+            JoinedShotBundle b{};
+            b.outcome = JoinOutcome::kJoinedClean;
+            b.generation = 1;
+            b.event_key = key;
+            b.trigger_kind = TriggerKind::kDetected;
+            b.strobe_mode = StrobeMode::kLive;
+            b.publish_eligible = true;
+            b.report = MakeCleanReport(0x180u, 29u, StrobeMode::kLive, TriggerKind::kDetected);
+            uint8_t max_fi = 0u;
+            for (const auto& p : pulses) max_fi = std::max(max_fi, p.frame_index);
+            b.report->frame_count = static_cast<uint8_t>(max_fi + 1u);
+            b.report->strobe_frames = b.report->frame_count;
+            b.report->scheduled_pulses = pulses;
+
+            auto idx_of = [&](CameraRole role, const BallDetection2D& det) -> size_t {
+                const auto& arr = (role == CameraRole::kCam0) ? d0 : d1;
+                for (size_t k = 0; k < arr.size(); ++k) {
+                    if (arr[k].frame_index == det.frame_index &&
+                        std::abs(arr[k].cx_px - det.cx_px) < 1.5 && std::abs(arr[k].cy_px - det.cy_px) < 1.5) return k;
+                }
+                return 99u;
+            };
+            const Vec3d neg_w = {0.0, -backspin_rpm * rpm_to_rad, 0.0};
+            SameCameraSpinPredictFn p1_miss = [](CameraRole, const BallDetection2D&, const BallDetection2D&,
+                                                 const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+                return {true, {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}, 0.20f, 0.0f};
+            };
+            SameCameraSpinWidePredictFn c4_neg = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                     const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+                const size_t k = idx_of(role, a);
+                const double dt = (pulses[k + 1].NominalMidpointUs() - pulses[k].NominalMidpointUs()) * 1e-6;
+                // Force the negative-VLA control past C4 (a seed, not a stereo lock).
+                const float margin = vel_w[2] < 0.0 ? 0.02f : 0.18f;
+                return {true, world_omega_to_R_mid(role, wpts[k], wpts[k + 1], neg_w, dt), 0.62f, margin};
+            };
+            V2SpinExtraCallbacks t2_cb{};
+            t2_cb.spin_batch_score_fn = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D& b_det,
+                                            const Vec3d&, const Vec3d&, const std::vector<Mat3d>& cands) {
+                const size_t ka = idx_of(role, a);
+                const size_t kb = idx_of(role, b_det);
+                const double dt = (pulses[kb].NominalMidpointUs() - pulses[ka].NominalMidpointUs()) * 1e-6;
+                const Mat3d R_tgt = world_omega_to_R_mid(role, wpts[ka], wpts[kb], neg_w, dt);
+                std::vector<float> sc;
+                sc.reserve(cands.size());
+                for (const auto& R : cands) {
+                    sc.push_back(So3GeodesicAngleDeg(R, R_tgt) < 0.8 ? 0.78f : 0.05f);
+                }
+                return sc;
+            };
+            return ProcessJoinedShotBundle(b, rig, d0, d1, {}, p1_miss, {}, c4_neg, t2_cb);
+        };
+
+        auto has_rej = [](const V2ProcessedShot& s, const std::string& r) {
+            return std::count(s.spin_rejection_reasons.begin(), s.spin_rejection_reasons.end(), r) == 1;
+        };
+
+        // q29: 72.4 mph (32.366 m/s), VLA 3.8 deg, bogus -20 RPM backspin -> MUST withhold with TIER2_NEGATIVE_BACKSPIN!
+        const double q29_spd = 72.4 / 2.23693629;
+        const double q29_rad = 3.8 * kPi / 180.0;
+        const Vec3d v_q29 = {q29_spd * std::cos(q29_rad), 0.0, q29_spd * std::sin(q29_rad)};
+        const V2ProcessedShot s_q29 = run_tier2_neg_case("q29:neg20", v_q29, -20.0, q29_pulses);
+        CHECK(s_q29.admissible && !s_q29.validity.spin &&
+              has_rej(s_q29, "PASS2_C4_NEGATIVE_BACKSPIN") &&
+              has_rej(s_q29, "TIER2_NEGATIVE_BACKSPIN"),
+              "q29 (72.4 mph, VLA 3.8 deg, -20 RPM) MUST be rejected by Stage-D Tier-2 G1 with TIER2_NEGATIVE_BACKSPIN");
+
+        // Negative-VLA fast shot (32 m/s, VLA -2.0 deg): Tier-2 negative backspin MUST stay allowed!
+        const V2ProcessedShot s_neg_vla = run_tier2_neg_case("q29:negvla", {32.0, 0.0, -1.12}, -1200.0, q29_pulses);
+        CHECK(s_neg_vla.admissible && s_neg_vla.validity.spin &&
+              s_neg_vla.spin_source.starts_with("TIER2_JOINT_OMEGA_") &&
+              s_neg_vla.back_spin_rpm.has_value() && *s_neg_vla.back_spin_rpm < -1000,
+              "Negative-VLA fast shot must keep Tier-2 negative backspin allowed");
+
+        // Low-speed shot (6.5 m/s, VLA 8.0 deg, non-overlapping 8 ms pulse spacing): Tier-2 negative backspin MUST stay allowed!
+        const std::vector<ScheduledPulse> low_spd_pulses = {
+            {0,     0.0, 20.0, true, 0},
+            {1,  7500.0, 20.0, true, 0},
+            {2, 16000.0, 20.0, true, 0},
+            {3, 25500.0, 20.0, true, 0},
+        };
+        const V2ProcessedShot s_low_spd = run_tier2_neg_case("q29:lowspd", {6.44, 0.0, 0.90}, -1200.0, low_spd_pulses);
+        CHECK(s_low_spd.admissible && s_low_spd.validity.spin &&
+              s_low_spd.spin_source.starts_with("TIER2_JOINT_OMEGA_") &&
+              s_low_spd.back_spin_rpm.has_value() && *s_low_spd.back_spin_rpm < -1000,
+              "Low-speed shot (<10 m/s) must keep Tier-2 negative backspin allowed");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -7869,7 +9750,13 @@ int main() {
         std::cout << "[PASS] TestSpinSolverSw1Sw2Sw3\n";
         TestRaw12LinearRefinerCropAndReadyGateMatMarkBypass();
         std::cout << "[PASS] TestRaw12LinearRefinerCropAndReadyGateMatMarkBypass\n";
-        std::cout << "ALL 33 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW + RAW12-RG REPLAY SUITES PASSED.\n";
+        TestNormalizedSurfaceWideXYStageCGuardsAndTotalSkipCap();
+        std::cout << "[PASS] TestNormalizedSurfaceWideXYStageCGuardsAndTotalSkipCap\n";
+        TestMultiFrameBoardClientAndShotJoiner();
+        std::cout << "[PASS] TestMultiFrameBoardClientAndShotJoiner\n";
+        TestMultiFramePipelineBgSubSpinArchiveAndTier2G1();
+        std::cout << "[PASS] TestMultiFramePipelineBgSubSpinArchiveAndTier2G1\n";
+        std::cout << "ALL 36 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW + RAW12-RG + NORM-DOG-G1G2 + MULTI-FRAME-PIV-BG-T2G1 REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

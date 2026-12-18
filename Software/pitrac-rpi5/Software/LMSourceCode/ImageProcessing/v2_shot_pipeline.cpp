@@ -9,6 +9,8 @@
 #include <cmath>
 #include <iomanip>
 #include <limits>
+#include <map>
+#include <set>
 #include <sstream>
 
 namespace golf_sim::v4 {
@@ -86,6 +88,7 @@ Vec2d ToNativeUv(const BallDetection2D& d, const CameraIntrinsics& intr) {
 }
 
 double CircleOverlapFraction(const BallDetection2D& a, const BallDetection2D& b) {
+    if (a.frame_index != b.frame_index) return 0.0;
     const double dx = b.cx_px - a.cx_px;
     const double dy = b.cy_px - a.cy_px;
     const double dist = std::hypot(dx, dy);
@@ -95,7 +98,7 @@ double CircleOverlapFraction(const BallDetection2D& a, const BallDetection2D& b)
 }
 
 // Max 1D overlap of either ball in a same-camera pair (idx1, idx2) against any OTHER
-// detection k on the same multi-exposure frame (catches double-exposed Ball 1 from Ball 0).
+// detection k sharing the SAME frame_index (balls in different frames never overlap).
 double MaxSameFrameNeighborOverlap(
     const std::vector<BallDetection2D>& all_dets,
     size_t idx1,
@@ -114,8 +117,16 @@ double MaxSameFrameNeighborOverlap(
 struct MatchedStereoObs {
     size_t idx0 = 0;
     size_t idx1 = 0;
+    uint8_t frame_index = 0;
     TriangulatedPoint pt{};
 };
+
+bool HasValidTightRaw12(const RawFrame& f) {
+    if (!f.valid || f.width == 0u || f.height == 0u || (f.width % 2u) != 0u) return false;
+    if (f.pedestal12 < 0 || f.pedestal12 > 4095) return false;
+    const size_t expected_bytes = ((static_cast<size_t>(f.width) * 3u) / 2u) * static_cast<size_t>(f.height);
+    return f.raw12_tight.size() == expected_bytes;
+}
 
 struct BipartiteMatchResult {
     size_t cardinality = 0;
@@ -231,6 +242,155 @@ BipartiteMatchResult SolveMinCostMaxMatching(
 
 }  // namespace
 
+double ComputeBgSubtractionScale(uint8_t frame_index, uint32_t hold0_us, uint32_t hold_rest_us) {
+    if (frame_index == 0u) {
+        if (hold0_us > 0u && hold_rest_us > 0u) {
+            return std::clamp(static_cast<double>(hold0_us) / static_cast<double>(hold_rest_us), 0.0, 1.0);
+        }
+        return 0.0;
+    }
+    return 1.0;
+}
+
+std::vector<uint8_t> GetStrobeFrameIndices(const JoinedShotBundle& bundle) {
+    std::vector<uint8_t> out;
+    const size_t n_frames = bundle.FrameCount();
+    if (n_frames == 0u) return out;
+    const std::optional<uint8_t> bg_idx = bundle.BgFrameIndex();
+
+    if (bundle.report.has_value() && !bundle.report->scheduled_pulses.empty()) {
+        std::set<uint8_t> active;
+        for (const auto& p : bundle.report->scheduled_pulses) {
+            if (static_cast<size_t>(p.frame_index) < n_frames &&
+                (!bg_idx.has_value() || p.frame_index != *bg_idx)) {
+                active.insert(p.frame_index);
+            }
+        }
+        out.assign(active.begin(), active.end());
+        return out;
+    }
+
+    out.reserve(n_frames);
+    for (size_t fi = 0; fi < n_frames; ++fi) {
+        const auto fi_u8 = static_cast<uint8_t>(fi);
+        if (bg_idx.has_value() && fi_u8 == *bg_idx) continue;
+        out.push_back(fi_u8);
+    }
+    return out;
+}
+
+RawFrame SubtractBackgroundFrame(
+    const RawFrame& strobe_frame,
+    const RawFrame& bg_frame,
+    double scale_f) {
+
+    if (!strobe_frame.valid || !bg_frame.valid ||
+        strobe_frame.width == 0u || strobe_frame.height == 0u ||
+        strobe_frame.width != bg_frame.width || strobe_frame.height != bg_frame.height ||
+        strobe_frame.format != CapturePixelFormat::kGrey8 ||
+        bg_frame.format != CapturePixelFormat::kGrey8 ||
+        strobe_frame.bytes_per_line < strobe_frame.width ||
+        bg_frame.bytes_per_line < bg_frame.width) {
+        return strobe_frame;
+    }
+    const size_t req_f = static_cast<size_t>(strobe_frame.bytes_per_line) * static_cast<size_t>(strobe_frame.height);
+    const size_t req_bg = static_cast<size_t>(bg_frame.bytes_per_line) * static_cast<size_t>(bg_frame.height);
+    if (strobe_frame.data.size() < req_f || bg_frame.data.size() < req_bg) {
+        return strobe_frame;
+    }
+    const double scale = std::isfinite(scale_f) ? std::clamp(scale_f, 0.0, 1.0) : 0.0;
+    if (scale <= 0.0) {
+        return strobe_frame;
+    }
+
+    RawFrame out = strobe_frame;
+    if (HasValidTightRaw12(strobe_frame) && HasValidTightRaw12(bg_frame)) {
+        const int ped_f = strobe_frame.pedestal12;
+        const int ped_bg = bg_frame.pedestal12;
+        // Subtract before the detector's digital gain and 8-bit clipping.
+        // Two saturated GREY8 pixels can still differ by hundreds of RAW12
+        // counts. The clean image is signal above black (no +12 DN bias).
+        const int gain = static_cast<int>(std::clamp<uint32_t>(out.digital_gain, 1u, 16u));
+        auto to_grey = [gain, ped_f](uint16_t raw) {
+            return static_cast<uint8_t>(std::clamp(((raw - ped_f) * gain + 8) >> 4, 0, 255));
+        };
+        const size_t row_bytes = (static_cast<size_t>(out.width) * 3u) / 2u;
+        for (uint32_t y = 0; y < out.height; ++y) {
+            const uint8_t* pf = strobe_frame.raw12_tight.data() + static_cast<size_t>(y) * row_bytes;
+            const uint8_t* pb = bg_frame.raw12_tight.data() + static_cast<size_t>(y) * row_bytes;
+            uint8_t* pd = out.raw12_tight.data() + static_cast<size_t>(y) * row_bytes;
+            uint8_t* grey = out.data.data() + static_cast<size_t>(y) * out.bytes_per_line;
+            for (uint32_t x = 0; x < out.width; x += 2u) {
+                const uint16_t f0 = static_cast<uint16_t>((static_cast<uint16_t>(pf[0]) << 4) | (pf[2] & 0x0Fu));
+                const uint16_t f1 = static_cast<uint16_t>((static_cast<uint16_t>(pf[1]) << 4) | ((pf[2] >> 4) & 0x0Fu));
+                const uint16_t b0 = static_cast<uint16_t>((static_cast<uint16_t>(pb[0]) << 4) | (pb[2] & 0x0Fu));
+                const uint16_t b1 = static_cast<uint16_t>((static_cast<uint16_t>(pb[1]) << 4) | ((pb[2] >> 4) & 0x0Fu));
+                const double c0 = std::max(0.0,
+                    (static_cast<double>(f0) - static_cast<double>(ped_f)) -
+                    scale * std::max(0.0, static_cast<double>(b0) - static_cast<double>(ped_bg)));
+                const double c1 = std::max(0.0,
+                    (static_cast<double>(f1) - static_cast<double>(ped_f)) -
+                    scale * std::max(0.0, static_cast<double>(b1) - static_cast<double>(ped_bg)));
+                const uint16_t r0 = static_cast<uint16_t>(std::clamp<long long>(std::llround(c0) + ped_f, 0, 4095));
+                const uint16_t r1 = static_cast<uint16_t>(std::clamp<long long>(std::llround(c1) + ped_f, 0, 4095));
+                grey[x] = to_grey(r0);
+                grey[x + 1u] = to_grey(r1);
+                pd[0] = static_cast<uint8_t>(r0 >> 4);
+                pd[1] = static_cast<uint8_t>(r1 >> 4);
+                pd[2] = static_cast<uint8_t>((r0 & 0x0Fu) | ((r1 & 0x0Fu) << 4));
+                pf += 3;
+                pb += 3;
+                pd += 3;
+            }
+        }
+    } else {
+        for (uint32_t y = 0; y < out.height; ++y) {
+            const uint8_t* src_bg = bg_frame.data.data() + static_cast<size_t>(y) * bg_frame.bytes_per_line;
+            uint8_t* dst = out.data.data() + static_cast<size_t>(y) * out.bytes_per_line;
+            for (uint32_t x = 0; x < out.width; ++x) {
+                const int sub = static_cast<int>(std::llround(scale * static_cast<double>(src_bg[x])));
+                dst[x] = static_cast<uint8_t>(std::clamp(static_cast<int>(dst[x]) - sub, 0, 255));
+            }
+        }
+        // BG frame lacked valid RAW12; drop unsubtracted RAW12 on working copy so refiner/spin
+        // consistently consume the BG-subtracted grey8 working buffer.
+        out.raw12_tight.clear();
+    }
+    return out;
+}
+
+JoinedShotBundle BuildBgSubtractedBundle(
+    const JoinedShotBundle& raw_bundle,
+    bool enable_bg_subtraction) {
+
+    JoinedShotBundle work = raw_bundle;
+    if (!enable_bg_subtraction || !raw_bundle.HasBgFrame()) {
+        return work;
+    }
+    const uint8_t bg_idx = *raw_bundle.BgFrameIndex();
+    const uint32_t hold0_us = raw_bundle.report ? raw_bundle.report->hold0_us : 0u;
+    const uint32_t hold_rest_us = raw_bundle.report ? raw_bundle.report->hold_rest_us : 0u;
+
+    auto process_cam = [&](CameraRole role,
+                           std::vector<RawFrame>& dst_vec,
+                           std::optional<RawFrame>& dst_f0) {
+        const RawFrame* bg_f = raw_bundle.GetCamFrame(role, bg_idx);
+        if (!bg_f) return;
+        for (size_t fi = 0; fi < dst_vec.size(); ++fi) {
+            if (fi == static_cast<size_t>(bg_idx)) continue;
+            const double scale_f = ComputeBgSubtractionScale(static_cast<uint8_t>(fi), hold0_us, hold_rest_us);
+            dst_vec[fi] = SubtractBackgroundFrame(dst_vec[fi], *bg_f, scale_f);
+        }
+        if (!dst_vec.empty()) {
+            dst_f0 = dst_vec[0];
+        }
+    };
+
+    process_cam(CameraRole::kCam0, work.cam0_frames, work.cam0_frame);
+    process_cam(CameraRole::kCam1, work.cam1_frames, work.cam1_frame);
+    return work;
+}
+
 V2ProcessedShot ProcessJoinedShotBundle(
     const JoinedShotBundle& bundle,
     const StereoRigCalibration& rig,
@@ -271,67 +431,97 @@ V2ProcessedShot ProcessJoinedShotBundle(
     pcfg.flight_dir_horiz_world = cfg.flight_dir_horiz_world;
 
     const bool stereo_calibrated = rig.cam0.validated && rig.cam1.validated && rig.world_registered;
+    const std::optional<uint8_t> bg_idx = bundle.BgFrameIndex();
 
     if (stereo_calibrated && cam0_detections.size() >= 2 && cam1_detections.size() >= 2) {
-        const size_t n0 = cam0_detections.size();
-        const size_t n1 = cam1_detections.size();
-
-        // Protocol 5 permits 16 flashes. Allow another full burst of distractors,
-        // but never allocate a quadratic table for an unbounded cluttered frame.
-        if (n0 > 32 || n1 > 32) {
-            out.reason = "Too many stereo candidates for bounded assignment";
-            return out;
+        // Partition detections strictly by frame_index (never cross-frame stereo ghosts,
+        // and never include any detection tagged with bg_frame_index).
+        std::map<uint8_t, std::vector<size_t>> cam0_by_frame;
+        std::map<uint8_t, std::vector<size_t>> cam1_by_frame;
+        for (size_t i = 0; i < cam0_detections.size(); ++i) {
+            const uint8_t fi = cam0_detections[i].frame_index;
+            if (bg_idx.has_value() && fi == *bg_idx) continue;
+            cam0_by_frame[fi].push_back(i);
+        }
+        for (size_t j = 0; j < cam1_detections.size(); ++j) {
+            const uint8_t fi = cam1_detections[j].frame_index;
+            if (bg_idx.has_value() && fi == *bg_idx) continue;
+            cam1_by_frame[fi].push_back(j);
         }
 
-        // Build complete pairwise triangulation & cost table (100% permutation-invariant)
-        std::vector<std::vector<bool>> valid_edge(n0, std::vector<bool>(n1, false));
-        std::vector<std::vector<double>> edge_cost(n0, std::vector<double>(n1, 0.0));
-        std::vector<std::vector<TriangulatedPoint>> tri_table(n0, std::vector<TriangulatedPoint>(n1));
+        std::vector<MatchedStereoObs> matched;
+        bool any_frame_ambiguous = false;
 
-        for (size_t i = 0; i < n0; ++i) {
-            const Vec2d uv0 = ToNativeUv(cam0_detections[i], rig.cam0);
-            for (size_t j = 0; j < n1; ++j) {
-                const Vec2d uv1 = ToNativeUv(cam1_detections[j], rig.cam1);
-                TriangulatedPoint tp = TriangulateStereoPoint(
-                    rig, uv0, uv1, cfg.triangulation_mode, cfg.max_sampson_px, cfg.max_reproj_px);
-                if (tp.valid &&
-                    CheckPhysicalBallRadiusRatio(cam0_detections[i], rig.cam0, tp.point_cam0_m, cfg) &&
-                    CheckPhysicalBallRadiusRatio(cam1_detections[j], rig.cam1, tp.point_cam1_m, cfg)) {
-                    valid_edge[i][j] = true;
-                    edge_cost[i][j] = tp.sampson_px + 0.5 * (tp.reproj_cam0_px + tp.reproj_cam1_px);
-                    tri_table[i][j] = std::move(tp);
+        for (const auto& [fi, idxs0] : cam0_by_frame) {
+            const auto it1 = cam1_by_frame.find(fi);
+            if (it1 == cam1_by_frame.end() || it1->second.empty()) continue;
+            const auto& idxs1 = it1->second;
+            const size_t n0 = idxs0.size();
+            const size_t n1 = idxs1.size();
+
+            // Protocol 5 permits 16 flashes per frame. Allow another full burst of distractors,
+            // but never allocate a quadratic table for an unbounded cluttered frame.
+            if (n0 > 32 || n1 > 32) {
+                out.reason = "Too many stereo candidates for bounded assignment";
+                return out;
+            }
+
+            // Build complete pairwise triangulation & cost table within frame `fi` (100% permutation-invariant)
+            std::vector<std::vector<bool>> valid_edge(n0, std::vector<bool>(n1, false));
+            std::vector<std::vector<double>> edge_cost(n0, std::vector<double>(n1, 0.0));
+            std::vector<std::vector<TriangulatedPoint>> tri_table(n0, std::vector<TriangulatedPoint>(n1));
+
+            for (size_t a = 0; a < n0; ++a) {
+                const size_t orig_i = idxs0[a];
+                const Vec2d uv0 = ToNativeUv(cam0_detections[orig_i], rig.cam0);
+                for (size_t b = 0; b < n1; ++b) {
+                    const size_t orig_j = idxs1[b];
+                    const Vec2d uv1 = ToNativeUv(cam1_detections[orig_j], rig.cam1);
+                    TriangulatedPoint tp = TriangulateStereoPoint(
+                        rig, uv0, uv1, cfg.triangulation_mode, cfg.max_sampson_px, cfg.max_reproj_px);
+                    if (tp.valid &&
+                        CheckPhysicalBallRadiusRatio(cam0_detections[orig_i], rig.cam0, tp.point_cam0_m, cfg) &&
+                        CheckPhysicalBallRadiusRatio(cam1_detections[orig_j], rig.cam1, tp.point_cam1_m, cfg)) {
+                        valid_edge[a][b] = true;
+                        edge_cost[a][b] = tp.sampson_px + 0.5 * (tp.reproj_cam0_px + tp.reproj_cam1_px);
+                        tri_table[a][b] = std::move(tp);
+                    }
                 }
             }
-        }
 
-        // Exact maximum-cardinality minimum-cost bipartite matching
-        const BipartiteMatchResult best_match = SolveMinCostMaxMatching(n0, n1, valid_edge, edge_cost);
+            // Exact maximum-cardinality minimum-cost bipartite matching for frame `fi`
+            const BipartiteMatchResult best_match = SolveMinCostMaxMatching(n0, n1, valid_edge, edge_cost);
+            if (best_match.cardinality == 0) continue;
 
-        if (best_match.cardinality >= 2) {
-            // Murty 1-step second-best check: if ANY distinct cardinality-K matching achieves
-            // cost within stereo_ambiguity_margin_px, fail closed (never flip speed on reordering!).
-            for (const auto& [mi, mj] : best_match.pairs) {
+            // Murty 1-step second-best check within frame `fi`
+            for (const auto& [ma, mb] : best_match.pairs) {
                 const BipartiteMatchResult alt =
-                    SolveMinCostMaxMatching(n0, n1, valid_edge, edge_cost, mi, mj);
+                    SolveMinCostMaxMatching(n0, n1, valid_edge, edge_cost, ma, mb);
                 if (alt.cardinality == best_match.cardinality &&
                     (alt.total_cost - best_match.total_cost) <= cfg.stereo_ambiguity_margin_px) {
-                    out.admissible = false;
-                    out.publish_eligible = false;
-                    out.matched_stereo_points = 0;
-                    out.reason = "Ambiguous stereo correspondence (competing 1-to-1 epipolar assignments)";
-                    return out;
+                    any_frame_ambiguous = true;
+                    break;
                 }
             }
 
-            std::vector<MatchedStereoObs> matched;
-            matched.reserve(best_match.pairs.size());
-            for (const auto& [mi, mj] : best_match.pairs) {
-                matched.push_back(MatchedStereoObs{mi, mj, tri_table[mi][mj]});
+            for (const auto& [ma, mb] : best_match.pairs) {
+                matched.push_back(MatchedStereoObs{idxs0[ma], idxs1[mb], fi, tri_table[ma][mb]});
+            }
+        }
+
+        if (matched.size() >= 2) {
+            if (any_frame_ambiguous) {
+                out.admissible = false;
+                out.publish_eligible = false;
+                out.matched_stereo_points = 0;
+                out.reason = "Ambiguous stereo correspondence (competing 1-to-1 epipolar assignments)";
+                return out;
             }
 
-            // Order matched 3D observations monotonically along horizontal flight direction
-            // (+X for RH, -X for LH), with deterministic geometric tie-breaking.
+            // Order matched 3D observations by frame_index first, then monotonically along
+            // horizontal flight direction (+X for RH, -X for LH), with deterministic tie-breaking.
             std::sort(matched.begin(), matched.end(), [&](const MatchedStereoObs& a, const MatchedStereoObs& b) {
+                if (a.frame_index != b.frame_index) return a.frame_index < b.frame_index;
                 const double pa = a.pt.point_world_m[0] * cfg.flight_dir_horiz_world[0] +
                                   a.pt.point_world_m[1] * cfg.flight_dir_horiz_world[1];
                 const double pb = b.pt.point_world_m[0] * cfg.flight_dir_horiz_world[0] +
@@ -344,12 +534,14 @@ V2ProcessedShot ProcessJoinedShotBundle(
             });
 
             out.matched_stereo_points = matched.size();
-            std::vector<Vec3d> world_pts;
-            world_pts.reserve(matched.size());
-            for (const auto& m : matched) world_pts.push_back(m.pt.point_world_m);
+            std::vector<PulseMatchObservation> match_obs;
+            match_obs.reserve(matched.size());
+            for (const auto& m : matched) {
+                match_obs.push_back(PulseMatchObservation{m.pt.point_world_m, m.frame_index});
+            }
 
             PulseMatchResult pm = MatchPulsesPhysical3D(
-                world_pts, report.scheduled_pulses, pcfg, report.v_beam_mps);
+                match_obs, report.scheduled_pulses, pcfg, report.v_beam_mps);
             out.pulse_status = pm.status;
             out.trajectory_model = pm.trajectory_model;
             out.absolute_slot_resolved = pm.absolute_slot_resolved;
@@ -390,14 +582,18 @@ V2ProcessedShot ProcessJoinedShotBundle(
                         if (std::isfinite(dh) && std::isfinite(dist) && dh >= 0.015 && v_fwd > 0.0) {
                             const double hla_deg = std::atan2(v_right, v_fwd) * (180.0 / kPi);
                             const size_t n_pulses = report.scheduled_pulses.size();
-                            const int max_skips = std::max(0, pcfg.max_interior_skips);
+                            const int max_skips = (pcfg.max_total_interior_skips >= 0)
+                                ? std::min(std::max(0, pcfg.max_interior_skips), pcfg.max_total_interior_skips)
+                                : std::max(0, pcfg.max_interior_skips);
                             double vla_min = std::numeric_limits<double>::infinity();
                             double vla_max = -std::numeric_limits<double>::infinity();
                             int plausible_pairs = 0;
                             for (size_t a = 0; a < n_pulses; ++a) {
+                                if (report.scheduled_pulses[a].frame_index != matched[0].frame_index) continue;
                                 const double mid_a = report.scheduled_pulses[a].NominalMidpointUs();
                                 for (size_t b = a + 1u; b < n_pulses; ++b) {
                                     if (static_cast<int>(b - a - 1u) > max_skips) break;
+                                    if (report.scheduled_pulses[b].frame_index != matched[1].frame_index) continue;
                                     const double mid_b = report.scheduled_pulses[b].NominalMidpointUs();
                                     const double dt_s = (mid_b - mid_a) * 1e-6;
                                     if (!std::isfinite(dt_s) || dt_s <= 1e-6) continue;
@@ -490,6 +686,10 @@ V2ProcessedShot ProcessJoinedShotBundle(
                     std::isfinite(*out.vla_deg) && *out.vla_deg >= 0.0 &&
                     out.validity.speed && out.speed_mps.has_value() &&
                     std::isfinite(*out.speed_mps) && *out.speed_mps >= 5.0;
+                const bool is_fast_airborne_shot =
+                    is_forward_airborne_shot &&
+                    out.speed_mps.has_value() && std::isfinite(*out.speed_mps) && *out.speed_mps >= 10.0 &&
+                    out.vla_deg.has_value() && std::isfinite(*out.vla_deg) && *out.vla_deg >= 3.0;
 
                 struct CamSpinCand {
                     CameraRole role;
@@ -595,13 +795,31 @@ V2ProcessedShot ProcessJoinedShotBundle(
                 double conflict_diff_rpm = 0.0;
                 bool saw_aliased_pass1_unresolved = false;
 
-                // --- Stage A: Pass-1 Stage-1 CNN across ALL consecutive pairs ---
+                // --- Stage A: Pass-1 Stage-1 CNN across ALL consecutive pairs (shortest dt first) ---
                 // Never break early on an uncorroborated PASS1_SINGLE_VIEW hit (SW-1):
-                // evaluate all consecutive pairs so a later PASS1_STEREO_AGREED pair always wins.
+                // evaluate all consecutive pairs (shortest dt first so PIV pairs run first)
+                // so a later PASS1_STEREO_AGREED pair always wins.
                 if (spin_predict_fn) {
+                    struct Pass1PairOrder {
+                        size_t pair_idx = 0;
+                        double dt_sec = 0.0;
+                    };
+                    std::vector<Pass1PairOrder> pass1_pairs;
+                    pass1_pairs.reserve(matched.size() - 1u);
                     for (size_t pair_idx = 0; pair_idx + 1 < matched.size(); ++pair_idx) {
                         const double dt_sec = (pm.relative_dt_us[pair_idx + 1] - pm.relative_dt_us[pair_idx]) * 1e-6;
                         if (!std::isfinite(dt_sec) || dt_sec <= 1e-6) continue;
+                        pass1_pairs.push_back(Pass1PairOrder{pair_idx, dt_sec});
+                    }
+                    std::sort(pass1_pairs.begin(), pass1_pairs.end(),
+                              [](const Pass1PairOrder& a, const Pass1PairOrder& b) {
+                                  if (a.dt_sec != b.dt_sec) return a.dt_sec < b.dt_sec;
+                                  return a.pair_idx < b.pair_idx;
+                              });
+
+                    for (const auto& p1o : pass1_pairs) {
+                        const size_t pair_idx = p1o.pair_idx;
+                        const double dt_sec = p1o.dt_sec;
                         const bool aliased_dt = IsSingleIntervalSpinAliased(dt_sec, cfg.spin_cfg);
 
                         const CamSpinCand cands[2] = {
@@ -867,6 +1085,34 @@ V2ProcessedShot ProcessJoinedShotBundle(
                             eval_cam(ci, nullptr);
                         }
 
+                        auto local_rot_deg = [&](int ci) -> double {
+                            const Mat3d R_v1 = SpinEulerDegToMatrix(views[ci].first);
+                            const Mat3d R_v2 = SpinEulerDegToMatrix(views[ci].second);
+                            // Invert ComposeSpinAtMidpoint: R_mid = R_v2 * R_local * R_v1^T
+                            const Mat3d R_local = MatMul(MatMul(MatTranspose(R_v2), sps[ci].R_mid), R_v1);
+                            return So3GeodesicAngleDeg(R_local, Mat3d{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}});
+                        };
+                        auto push_stage_c_reason_once = [&](const std::string& r) {
+                            if (std::find(out.spin_rejection_reasons.begin(),
+                                          out.spin_rejection_reasons.end(), r) ==
+                                out.spin_rejection_reasons.end()) {
+                                out.spin_rejection_reasons.push_back(r);
+                            }
+                        };
+                        // Report actual vetoes, including a single lock blocked from seeding
+                        // its peer or entering Tier 3. Only stereo agreement uses both local angles.
+                        auto passes_stage_c_guards = [&](int ci, bool stereo_agreed) {
+                            const auto& est = ests[ci];
+                            const bool reject_g1 = is_forward_airborne_shot && est.back_spin_rpm < 0.0;
+                            const bool reject_g2 = is_fast_airborne_shot &&
+                                (est.total_spin_rpm < 600.0 ||
+                                 (est.total_spin_rpm < 1000.0 && local_rot_deg(ci) < 6.0 &&
+                                  (!stereo_agreed || local_rot_deg(1 - ci) < 6.0)));
+                            if (reject_g1) push_stage_c_reason_once("PASS2_C4_NEGATIVE_BACKSPIN");
+                            if (reject_g2) push_stage_c_reason_once("PASS2_C4_NEAR_IDENTITY_ALIAS");
+                            return !reject_g1 && !reject_g2;
+                        };
+
                         if (is_stereo_pair) {
                             ++tried_stereo_pairs;
                             double last_diff_3d = 0.0;
@@ -893,7 +1139,8 @@ V2ProcessedShot ProcessJoinedShotBundle(
                                     if (ests[src].valid && std::isfinite(sps[src].peak_margin) &&
                                         sps[src].peak_margin >= kMinWideMargin &&
                                         (!ests[dst].valid || !std::isfinite(sps[dst].peak_margin) ||
-                                         sps[dst].peak_margin < kMinWideMargin)) {
+                                         sps[dst].peak_margin < kMinWideMargin) &&
+                                        passes_stage_c_guards(src, /*stereo_agreed=*/false)) {
                                         const Mat3d R_world_src = MatMul(MatMul(R_wm[src], sps[src].R_mid), MatTranspose(R_wm[src]));
                                         const Mat3d seed_dst = MatMul(MatMul(MatTranspose(R_wm[dst]), R_world_src), R_wm[dst]);
                                         used_seed = true;
@@ -905,11 +1152,13 @@ V2ProcessedShot ProcessJoinedShotBundle(
 
                             if (check_stereo_agree()) {
                                 const int winner = (sps[0].match_score >= sps[1].match_score) ? 0 : 1;
-                                have_best = true;
-                                best_est = ests[winner];
-                                out.spin_stereo_diff_3d_rpm = last_diff_3d;
-                                out.spin_used_peer_seed = used_seed;
-                                out.spin_source = used_seed ? "PASS2_C4_STEREO_SEEDED" : "PASS2_C4_STEREO_AGREED";
+                                if (passes_stage_c_guards(winner, /*stereo_agreed=*/true)) {
+                                    have_best = true;
+                                    best_est = ests[winner];
+                                    out.spin_stereo_diff_3d_rpm = last_diff_3d;
+                                    out.spin_used_peer_seed = used_seed;
+                                    out.spin_source = used_seed ? "PASS2_C4_STEREO_SEEDED" : "PASS2_C4_STEREO_AGREED";
+                                }
                             } else {
                                 // Only queue a single-camera C4 lock for Tier 3 if the peer camera did
                                 // NOT also lock a distinct conflicting peak (preserving fail-closed s_dis).
@@ -919,19 +1168,21 @@ V2ProcessedShot ProcessJoinedShotBundle(
                                                      sps[1].peak_margin >= kMinWideMargin;
                                 if (locked0 != locked1) {
                                     const int ci = locked0 ? 0 : 1;
-                                    pass2_solo_candidates.push_back(SoloCandidate{
-                                        pair_idx, cands[ci].role, dt_sec, false,
-                                        sps[ci].match_score, sps[ci].peak_margin,
-                                        cands[ci].idx1, cands[ci].idx2,
-                                        views[ci].first, views[ci].second,
-                                        ins[ci], ests[ci], "PASS2_C4_SOLO"});
+                                    if (passes_stage_c_guards(ci, /*stereo_agreed=*/false)) {
+                                        pass2_solo_candidates.push_back(SoloCandidate{
+                                            pair_idx, cands[ci].role, dt_sec, false,
+                                            sps[ci].match_score, sps[ci].peak_margin,
+                                            cands[ci].idx1, cands[ci].idx2,
+                                            views[ci].first, views[ci].second,
+                                            ins[ci], ests[ci], "PASS2_C4_SOLO"});
+                                    }
                                 }
                             }
                         } else {
                             // Only one camera passed pre-gates: queue for Tier-3 Guard C evaluation.
                             tried_solo_pair = true;
                             const int ci = pre_ok[0] ? 0 : 1;
-                            if (ests[ci].valid) {
+                            if (ests[ci].valid && passes_stage_c_guards(ci, /*stereo_agreed=*/false)) {
                                 pass2_solo_candidates.push_back(SoloCandidate{
                                     pair_idx, cands[ci].role, dt_sec, false,
                                     sps[ci].match_score, sps[ci].peak_margin,
@@ -1078,15 +1329,24 @@ V2ProcessedShot ProcessJoinedShotBundle(
                         const JointOmegaResult t2 = SolveJointWorldOmegaSpin(
                             t2_obs, t2_seeds, spin_flight_dir, cfg.spin_cfg, jcfg, obs_score_batch);
                         if (t2.valid) {
-                            have_best = true;
-                            best_est = t2.estimate;
-                            out.spin_stereo_diff_3d_rpm = t2.stereo_diff_rpm;
-                            if (t2.unwrapped_aliased) {
-                                out.spin_source = "TIER2_JOINT_OMEGA_UNWRAPPED";
-                            } else if (t2.stereo_corroborated) {
-                                out.spin_source = "TIER2_JOINT_OMEGA_STEREO";
+                            if (is_fast_airborne_shot && t2.estimate.back_spin_rpm < 0.0) {
+                                if (std::find(out.spin_rejection_reasons.begin(),
+                                              out.spin_rejection_reasons.end(),
+                                              "TIER2_NEGATIVE_BACKSPIN") ==
+                                    out.spin_rejection_reasons.end()) {
+                                    out.spin_rejection_reasons.push_back("TIER2_NEGATIVE_BACKSPIN");
+                                }
                             } else {
-                                out.spin_source = "TIER2_JOINT_OMEGA_MULTI_INTERVAL";
+                                have_best = true;
+                                best_est = t2.estimate;
+                                out.spin_stereo_diff_3d_rpm = t2.stereo_diff_rpm;
+                                if (t2.unwrapped_aliased) {
+                                    out.spin_source = "TIER2_JOINT_OMEGA_UNWRAPPED";
+                                } else if (t2.stereo_corroborated) {
+                                    out.spin_source = "TIER2_JOINT_OMEGA_STEREO";
+                                } else {
+                                    out.spin_source = "TIER2_JOINT_OMEGA_MULTI_INTERVAL";
+                                }
                             }
                         } else if (!t2.rejection_reason.empty()) {
                             out.spin_rejection_reasons.push_back(t2.rejection_reason);
@@ -1226,10 +1486,12 @@ V2ProcessedShot ProcessJoinedShotBundle(
         struct MonoPlaneObs {
             Vec2d uv_native{};
             Vec3d pt_world{};
+            uint8_t frame_index = 0;
         };
         std::vector<MonoPlaneObs> projected;
         projected.reserve(cam0_detections.size());
         for (const auto& det : cam0_detections) {
+            if (bg_idx.has_value() && det.frame_index == *bg_idx) continue;
             const Vec2d uv = ToNativeUv(det, rig.cam0);
             const Vec2d n_ray = UndistortToNormalized(rig.cam0, uv);
             const Vec3d ray_world = MatMulVec(rig.R_world_from_cam0, {n_ray[0], n_ray[1], 1.0});
@@ -1241,12 +1503,13 @@ V2ProcessedShot ProcessJoinedShotBundle(
                 cfg.nominal_flight_plane_y_m,
                 rig.t_world_cam0[2] + lam * ray_world[2],
             };
-            projected.push_back(MonoPlaneObs{uv, pw});
+            projected.push_back(MonoPlaneObs{uv, pw, det.frame_index});
         }
 
         if (projected.size() >= 2 && projected.size() <= report.scheduled_pulses.size()) {
-            // Order spatially along horizontal flight direction (invariant to NMS confidence order).
+            // Order by frame_index first, then spatially along horizontal flight direction.
             std::sort(projected.begin(), projected.end(), [&](const MonoPlaneObs& a, const MonoPlaneObs& b) {
+                if (a.frame_index != b.frame_index) return a.frame_index < b.frame_index;
                 const double pa = a.pt_world[0] * cfg.flight_dir_horiz_world[0] +
                                   a.pt_world[1] * cfg.flight_dir_horiz_world[1];
                 const double pb = b.pt_world[0] * cfg.flight_dir_horiz_world[0] +
@@ -1255,17 +1518,17 @@ V2ProcessedShot ProcessJoinedShotBundle(
                 return a.pt_world[2] < b.pt_world[2];
             });
 
-            std::vector<Vec3d> plane_pts;
+            std::vector<PulseMatchObservation> plane_obs;
             std::vector<Vec2d> uv_obs;
-            plane_pts.reserve(projected.size());
+            plane_obs.reserve(projected.size());
             uv_obs.reserve(projected.size());
             for (const auto& p : projected) {
-                plane_pts.push_back(p.pt_world);
+                plane_obs.push_back(PulseMatchObservation{p.pt_world, p.frame_index});
                 uv_obs.push_back(p.uv_native);
             }
 
             PulseMatchResult pm = MatchPulsesPhysical3D(
-                plane_pts, report.scheduled_pulses, pcfg, report.v_beam_mps);
+                plane_obs, report.scheduled_pulses, pcfg, report.v_beam_mps);
             out.pulse_status = pm.status;
             out.trajectory_model = pm.trajectory_model;
             out.absolute_slot_resolved = pm.absolute_slot_resolved;

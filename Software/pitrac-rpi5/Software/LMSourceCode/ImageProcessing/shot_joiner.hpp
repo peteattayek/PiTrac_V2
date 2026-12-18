@@ -18,12 +18,14 @@
 #include "camera_backend.hpp"
 #include "v4_board_client.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <optional>
 #include <set>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace golf_sim::v4 {
 
@@ -55,8 +57,45 @@ struct JoinedShotBundle {
 
     std::optional<RawFrame> cam0_frame;
     std::optional<RawFrame> cam1_frame;
+    std::vector<RawFrame> cam0_frames;
+    std::vector<RawFrame> cam1_frames;
     std::optional<BoardShotReport> report;
     std::optional<int> live_applied_beam_duty_pct;
+
+    size_t FrameCount() const {
+        if (!cam0_frames.empty() || !cam1_frames.empty()) {
+            return std::max(cam0_frames.size(), cam1_frames.size());
+        }
+        if (cam0_frame.has_value() || cam1_frame.has_value()) {
+            return 1u;
+        }
+        return 0u;
+    }
+
+    std::optional<uint8_t> BgFrameIndex() const {
+        if (report.has_value() && report->bg_frame_index.has_value()) {
+            const uint8_t idx = *report->bg_frame_index;
+            const size_t n = std::max<size_t>(FrameCount(), static_cast<size_t>(report->frame_count));
+            if (static_cast<size_t>(idx) < n) {
+                return idx;
+            }
+        }
+        return std::nullopt;
+    }
+
+    bool HasBgFrame() const { return BgFrameIndex().has_value(); }
+
+    const RawFrame* GetCamFrame(CameraRole role, size_t frame_index) const {
+        const auto& vec = (role == CameraRole::kCam0) ? cam0_frames : cam1_frames;
+        if (frame_index < vec.size()) {
+            return vec[frame_index].valid ? &vec[frame_index] : nullptr;
+        }
+        if (frame_index == 0u) {
+            const auto& opt = (role == CameraRole::kCam0) ? cam0_frame : cam1_frame;
+            return (opt.has_value() && opt->valid) ? &(*opt) : nullptr;
+        }
+        return nullptr;
+    }
 };
 
 struct ShotJoinerConfig {
@@ -65,6 +104,7 @@ struct ShotJoinerConfig {
     int64_t max_idle_wait_ms = 5000;        // Poll slice timeout when waiting for next shot
     int poll_step_ms = 10;                  // Poll slice per camera/board iteration
     int64_t max_pair_skew_ns = 50000000LL;  // 50 ms pairing sanity guard (NOT proof of optical sync)
+    int extra_frame_check_ms = 0;           // Post-join quiescence poll for extra (expected+1)-th frame
 };
 
 class ShotJoiner {

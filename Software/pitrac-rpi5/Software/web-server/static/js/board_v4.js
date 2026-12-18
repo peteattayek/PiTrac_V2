@@ -76,6 +76,7 @@ async function applyOperatorToken() {
   if (v.status === 200 && v.data && v.data.ok) {
     inp.value = "";
     updateOperatorAuthBadge("Operator: UNLOCKED", "badge-success");
+    refreshGuidedCalStatus();
   } else if (v.status === 503) {
     updateOperatorAuthBadge("Server token unset", "badge-error");
   } else {
@@ -99,7 +100,7 @@ function updateExpLabel() {
 async function fetchJson(url, opts) {
   const reqOpts = Object.assign({}, opts || {});
   const method = String(reqOpts.method || "GET").toUpperCase();
-  if (method !== "GET" && method !== "HEAD") {
+  if ((method !== "GET" && method !== "HEAD") || url === "/api/v2/calibration/raw12/guided/status") {
     const hdrs = Object.assign({}, reqOpts.headers || {});
     const tok = _v4GetToken();
     if (tok && !hdrs["X-PiTrac-Token"] && !hdrs["Authorization"]) {
@@ -142,6 +143,7 @@ async function refreshBoardAll() {
     refreshShutdownCheck(),
     refreshCamStatus(),
     refreshRaw12Status(),
+    refreshGuidedCalStatus(),
     refreshOtaImages(),
     refreshV4SessionConfig(),
     refreshPowerPolicy(),
@@ -154,6 +156,7 @@ const _refreshSeq = {
   shutdownCheck: 0,
   camStatus: 0,
   raw12Status: 0,
+  guidedStatus: 0,
   v4Session: 0,
   powerPolicy: 0,
   otaImages: 0,
@@ -593,7 +596,7 @@ async function captureGuardedFlash() {
   }
   const btn = document.getElementById("v4-flash-btn");
   btn.disabled = true;
-  out.textContent = "Running guarded 3% staircase + single IR flash (auto-disarm guaranteed)…";
+  out.textContent = "Running guarded 3% / 1% staircase + single IR flash (auto-disarm guaranteed)…";
   out.className = "text-xs font-mono text-info";
   try {
     const target_amps = Number(document.getElementById("v4-flash-amps").value);
@@ -644,6 +647,7 @@ async function refreshRaw12Status() {
     return;
   }
   badge.textContent = `Pairs ${data.paired_frames ?? data.cam0_frames} / ${data.target_frames}${data.has_world_pose ? " · World OK" : ""}`;
+  _updateGuidedWorldBadge(Boolean(data.has_world_pose));
   const act = data.active_intrinsics || {};
   v4ActiveRig = act;
   _updateAlignInfoBadge();
@@ -873,7 +877,701 @@ async function solveRaw12WorldOnly() {
 
 async function resetRaw12Session() {
   await fetchJson("/api/v2/calibration/raw12/reset", { method: "POST" });
+  await Promise.all([refreshRaw12Status(), refreshGuidedCalStatus()]);
+}
+
+// =========================================================================
+// Guided 6-8 fps Strobe/Ambient Video Calibration, 5x4 Heatmap & Solve All
+// =========================================================================
+
+let _guidedWs = null;
+let _guidedWsId = null;
+let _guidedStarting = false;
+let _guidedActive = false;
+let _guidedUseStrobe = false;
+let _guidedLastState = null;
+let _guidedLastFrames = { cam0: null, cam1: null };
+let _guidedLastDet = { cam0: null, cam1: null, accepted: false, reason: "" };
+let _guidedFlashUntilMs = 0;
+let _guidedPulseAnimTimer = null;
+let _guidedChargeTimer = null;
+let _guidedAudioCtx = null;
+
+function _setBadgeState(el, text, cls) {
+  if (!el) return;
+  el.textContent = text;
+  if (typeof el.className === "string" || el.className === undefined) {
+    el.className = `badge badge-sm font-mono ${cls}`;
+  }
+}
+
+function _updateGuidedWorldBadge(locked) {
+  const wb = document.getElementById("guided-world-badge");
+  if (wb) {
+    _setBadgeState(wb, locked ? "World Pose Locked ✓" : "World Pose: pending", locked ? "badge-success" : "badge-outline");
+  }
+}
+
+function _isGuidedStrobeSelected() {
+  const strobeRadio = document.getElementById("guided-mode-strobe");
+  return strobeRadio ? Boolean(strobeRadio.checked) : true;
+}
+
+function onGuidedModeChange() {
+  const strobe = _isGuidedStrobeSelected();
+  const confirmRow = document.getElementById("guided-strobe-confirm-row");
+  const ampsWrap = document.getElementById("guided-amps-wrap");
+  const pulseWrap = document.getElementById("guided-pulse-wrap");
+  const fpsEl = document.getElementById("guided-fps");
+  const durEl = document.getElementById("guided-max-duration");
+  if (confirmRow && confirmRow.classList) confirmRow.classList.toggle("hidden", !strobe);
+  if (ampsWrap && ampsWrap.classList) ampsWrap.classList.toggle("hidden", !strobe);
+  if (pulseWrap && pulseWrap.classList) pulseWrap.classList.toggle("hidden", !strobe);
+  if (fpsEl) {
+    fpsEl.max = strobe ? "8" : "10";
+    fpsEl.value = strobe ? "7" : "8";
+  }
+  if (durEl) {
+    durEl.max = strobe ? "45" : "60";
+    if (strobe && Number(durEl.value) > 45) durEl.value = "45";
+  }
+}
+
+function _setGuidedRunningUI(running, useStrobe) {
+  // A status GET started before this transition must not disable Stop or
+  // hidden-tab cleanup (or restore a stale 'active' after confirmed OFF).
+  ++_refreshSeq.guidedStatus;
+  if (_guidedChargeTimer !== null) {
+    clearTimeout(_guidedChargeTimer);
+    _guidedChargeTimer = null;
+  }
+  _guidedActive = Boolean(running);
+  _guidedUseStrobe = Boolean(running && useStrobe);
+  const startBtn = document.getElementById("guided-start-btn");
+  const resumeBtn = document.getElementById("guided-resume-btn");
+  const stopBtn = document.getElementById("guided-stop-btn");
+  const tagBtn = document.getElementById("guided-tag-world-btn");
+  const solveBtn = document.getElementById("guided-solve-all-btn");
+  if (startBtn) startBtn.disabled = _guidedActive;
+  if (resumeBtn) resumeBtn.disabled = _guidedActive;
+  if (stopBtn) stopBtn.disabled = !_guidedActive;
+  if (tagBtn) tagBtn.disabled = !_guidedActive;
+  if (solveBtn) solveBtn.disabled = _guidedActive;
+
+  if (_guidedActive && !_guidedPulseAnimTimer && typeof setInterval === "function") {
+    _guidedPulseAnimTimer = setInterval(() => {
+      if (_guidedLastState) {
+        drawGuidedCanvas("cam0", _guidedLastFrames.cam0, _guidedLastDet.cam0, _guidedLastState, _guidedLastDet.accepted, _guidedLastDet.reason);
+        drawGuidedCanvas("cam1", _guidedLastFrames.cam1, _guidedLastDet.cam1, _guidedLastState, _guidedLastDet.accepted, _guidedLastDet.reason);
+      }
+    }, 180);
+  } else if (!_guidedActive && _guidedPulseAnimTimer && typeof clearInterval === "function") {
+    clearInterval(_guidedPulseAnimTimer);
+    _guidedPulseAnimTimer = null;
+  }
+}
+
+function playGuidedAcceptBeep() {
+  const chk = document.getElementById("guided-audio-beep");
+  if (chk && !chk.checked) return;
+  if (typeof window === "undefined") return;
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (typeof AudioCtx !== "function") return;
+  try {
+    if (!_guidedAudioCtx) _guidedAudioCtx = new AudioCtx();
+    if (_guidedAudioCtx.state === "suspended" && typeof _guidedAudioCtx.resume === "function") {
+      _guidedAudioCtx.resume();
+    }
+    const now = _guidedAudioCtx.currentTime;
+    const osc = _guidedAudioCtx.createOscillator();
+    const gain = _guidedAudioCtx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(880, now);
+    osc.frequency.exponentialRampToValueAtTime(1174.66, now + 0.08);
+    gain.gain.setValueAtTime(0.08, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
+    osc.connect(gain);
+    gain.connect(_guidedAudioCtx.destination);
+    osc.start(now);
+    osc.stop(now + 0.12);
+  } catch {
+    /* ignore WebAudio autoplay restrictions */
+  }
+}
+
+function updateGuidedReadinessUI(state, safety) {
+  if (!state) return;
+  _guidedLastState = state;
+  const r = state.readiness || {};
+  const coach = state.coaching || {};
+
+  _updateGuidedWorldBadge(Boolean(r.world_pose_captured));
+  _setBadgeState(
+    document.getElementById("guided-pill-world"),
+    `World Pose: ${r.world_pose_captured ? "LOCKED ✓" : "MISSING"}`,
+    r.world_pose_captured ? "badge-success" : "badge-warning",
+  );
+  _setBadgeState(
+    document.getElementById("guided-pill-stereo"),
+    `Stereo Pairs: ${r.stereo_pairs ?? 0}/${r.target_stereo_pairs ?? 20}`,
+    r.stereo_pairs_ok ? "badge-success" : ((r.stereo_pairs || 0) > 0 ? "badge-warning" : "badge-outline"),
+  );
+  _setBadgeState(
+    document.getElementById("guided-pill-cam0"),
+    `CAM0 FOV: ${Number(r.cam0_fov_pct || 0).toFixed(0)}%`,
+    r.cam0_fov_ok ? "badge-success" : ((r.cam0_fov_pct || 0) > 0 ? "badge-warning" : "badge-outline"),
+  );
+  _setBadgeState(
+    document.getElementById("guided-pill-cam1"),
+    `CAM1 FOV: ${Number(r.cam1_fov_pct || 0).toFixed(0)}%`,
+    r.cam1_fov_ok ? "badge-success" : ((r.cam1_fov_pct || 0) > 0 ? "badge-warning" : "badge-outline"),
+  );
+  const div = r.diversity || {};
+  const divTxt = r.diversity_ok
+    ? `Tilt & Depth: OK (${Number(div.scale_ratio || 1).toFixed(2)}×)`
+    : `Tilt ${div.tilt_ok ? "OK" : "need"} · Depth ${Number(div.scale_ratio || 1).toFixed(2)}×`;
+  _setBadgeState(
+    document.getElementById("guided-pill-diversity"),
+    divTxt,
+    r.diversity_ok ? "badge-success" : "badge-warning",
+  );
+
+  const banner = document.getElementById("guided-coaching-banner");
+  if (banner) {
+    banner.textContent = coach.message || "Sweep board smoothly across all red outer-rim cells.";
+    banner.className = r.all_ready
+      ? "alert alert-success py-2 px-3 text-xs font-semibold"
+      : "alert alert-info py-2 px-3 text-xs font-semibold";
+  }
+
+  if (safety) {
+    const rolling = Number(safety.rolling_charge_mc || 0);
+    const hardCap = Number(safety.charge_hard_cap_mc || 30.0);
+    const softCap = Number(safety.charge_soft_cap_mc || 24.0);
+    const bar = document.getElementById("guided-charge-bar");
+    const cTxt = document.getElementById("guided-charge-text");
+    const pTxt = document.getElementById("guided-pulse-text");
+    const tTxt = document.getElementById("guided-timer-text");
+    if (bar) {
+      bar.max = hardCap;
+      bar.value = Math.min(hardCap, rolling);
+      bar.className = rolling >= softCap * 0.8
+        ? "progress progress-error w-full h-2"
+        : "progress progress-warning w-full h-2";
+    }
+    if (cTxt) cTxt.textContent = `${rolling.toFixed(2)} / ${hardCap.toFixed(1)} mC`;
+    if (!_guidedActive && safety.active === false && rolling > 0 && _guidedChargeTimer === null) {
+      // After the last frame, ask the server when bookings age out; never
+      // assume the ledger is empty based on a browser clock.
+      _guidedChargeTimer = setTimeout(() => {
+        _guidedChargeTimer = null;
+        if (!_guidedActive) refreshGuidedCalStatus();
+      }, 1000);
+    }
+    if (pTxt) {
+      const gateStr = safety.gate_percent != null ? `${safety.gate_percent}%` : "—";
+      pTxt.textContent = `Pulses: ${safety.strobe_pulses_fired ?? 0} · Gate: ${gateStr}`;
+    }
+    if (tTxt) {
+      tTxt.textContent = `${Number(safety.elapsed_s || 0).toFixed(1)} s / ${Number(safety.max_duration_s || 45).toFixed(0)} s`;
+    }
+  }
+}
+
+function drawGuidedCanvas(role, imgObj, detInfo, state, accepted, reason) {
+  const canvas = document.getElementById(`guided-canvas-${role}`);
+  if (!canvas || typeof canvas.getContext !== "function") return;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  const cw = canvas.width || 800;
+  const ch = canvas.height || 700;
+
+  ctx.clearRect(0, 0, cw, ch);
+  ctx.fillStyle = "#111827";
+  ctx.fillRect(0, 0, cw, ch);
+
+  if (imgObj && imgObj.complete && imgObj.naturalWidth > 0) {
+    ctx.drawImage(imgObj, 0, 0, cw, ch);
+  }
+
+  // Draw semi-transparent 5x4 FOV Coverage Heatmap
+  const hm = state && state.heatmaps ? state.heatmaps[role] : null;
+  const rows = (state && state.grid_rows) || 4;
+  const cols = (state && state.grid_cols) || 5;
+  const target = (state && state.cell_target) || 3;
+  const cellW = cw / cols;
+  const cellH = ch / rows;
+
+  if (Array.isArray(hm)) {
+    ctx.font = "bold 15px monospace";
+    ctx.textAlign = "right";
+    ctx.textBaseline = "top";
+    for (let r = 0; r < rows; r++) {
+      const rowArr = hm[r] || [];
+      for (let c = 0; c < cols; c++) {
+        const hits = Number(rowArr[c] || 0);
+        if (hits === 0) ctx.fillStyle = "rgba(239, 68, 68, 0.22)";
+        else if (hits < target) ctx.fillStyle = "rgba(245, 158, 11, 0.20)";
+        else ctx.fillStyle = "rgba(34, 197, 94, 0.22)";
+        ctx.fillRect(c * cellW, r * cellH, cellW, cellH);
+
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.22)";
+        ctx.lineWidth = 1;
+        ctx.strokeRect(c * cellW + 0.5, r * cellH + 0.5, cellW - 1, cellH - 1);
+
+        ctx.fillStyle = hits === 0 ? "rgba(254, 202, 202, 0.9)" : (hits < target ? "rgba(253, 230, 138, 0.95)" : "rgba(187, 247, 208, 0.95)");
+        ctx.fillText(hits >= target ? `${hits}✓` : String(hits), (c + 1) * cellW - 6, r * cellH + 5);
+      }
+    }
+  }
+
+  // Pulsing dashed target box on suggested next coaching cell
+  const coach = state ? state.coaching : null;
+  if (coach && coach.camera === role && coach.row != null && coach.col != null) {
+    const pulse = 0.55 + 0.45 * Math.sin(Date.now() / 160);
+    ctx.save();
+    ctx.strokeStyle = `rgba(56, 189, 248, ${pulse.toFixed(2)})`;
+    ctx.lineWidth = 4;
+    ctx.setLineDash([10, 6]);
+    ctx.strokeRect(coach.col * cellW + 4, coach.row * cellH + 4, cellW - 8, cellH - 8);
+    ctx.restore();
+  }
+
+  // Draw detected board outline and ChArUco corners (native 1600x1400 -> canvas scale)
+  const sx = cw / 1600.0;
+  const sy = ch / 1400.0;
+  const isGreenFlash = reason !== "REGION_FULL" && (accepted || Date.now() < _guidedFlashUntilMs);
+  const isAmber = !isGreenFlash && (reason === "DUPLICATE_POSE" || reason === "REGION_FULL");
+  const strokeColor = isGreenFlash ? "#22c55e" : (isAmber ? "#f59e0b" : "#ef4444");
+
+  if (detInfo && Array.isArray(detInfo.board_outline_px) && detInfo.board_outline_px.length >= 4) {
+    ctx.save();
+    ctx.strokeStyle = strokeColor;
+    ctx.lineWidth = isGreenFlash ? 4 : 2.5;
+    ctx.beginPath();
+    detInfo.board_outline_px.forEach((pt, idx) => {
+      const px = pt[0] * sx;
+      const py = pt[1] * sy;
+      if (idx === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    });
+    ctx.closePath();
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  if (detInfo && Array.isArray(detInfo.corners_px)) {
+    ctx.fillStyle = strokeColor;
+    for (let i = 0; i < detInfo.corners_px.length; i++) {
+      const pt = detInfo.corners_px[i];
+      ctx.beginPath();
+      ctx.arc(pt[0] * sx, pt[1] * sy, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Brief green frame border flash on accepted keyframe
+  if (isGreenFlash && Date.now() < _guidedFlashUntilMs) {
+    ctx.save();
+    ctx.strokeStyle = "rgba(34, 197, 94, 0.95)";
+    ctx.lineWidth = 8;
+    ctx.strokeRect(4, 4, cw - 8, ch - 8);
+    ctx.restore();
+  }
+
+  // Top-left live status HUD
+  if (reason) {
+    const nCorners = detInfo ? (detInfo.corner_count || 0) : 0;
+    const reasonText = reason === "REGION_FULL"
+      ? "Region full — move to a red cell"
+      : reason;
+    const label = `${reasonText} · ${nCorners} corners`;
+    ctx.font = "bold 13px monospace";
+    const tw = ctx.measureText(label).width + 16;
+    ctx.fillStyle = "rgba(17, 24, 39, 0.82)";
+    ctx.fillRect(8, 8, tw, 24);
+    ctx.fillStyle = strokeColor;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(label, 16, 20);
+  }
+}
+
+function renderGuidedFrame(msg) {
+  if (!msg) return;
+  ++_refreshSeq.guidedStatus;
+  if (msg.accepted || msg.world_tagged) {
+    _guidedFlashUntilMs = Date.now() + 260;
+    playGuidedAcceptBeep();
+  }
+  _guidedLastDet = {
+    cam0: msg.cam0 || null,
+    cam1: msg.cam1 || null,
+    accepted: Boolean(msg.accepted || msg.world_tagged),
+    reason: msg.world_tagged ? "WORLD_TAGGED" : (msg.reason || ""),
+  };
+  updateGuidedReadinessUI(msg.state, msg.safety);
+
+  if (msg.reason === "REGION_FULL") {
+    const banner = document.getElementById("guided-coaching-banner");
+    if (banner) {
+      const coachMsg = msg.state?.coaching?.message || "";
+      banner.textContent = coachMsg
+        ? `Region full — ${coachMsg}`
+        : "Region full — move to a red cell";
+      banner.className = "alert alert-warning py-2 px-3 text-xs font-semibold";
+    }
+  }
+
+  const m0 = document.getElementById("guided-cam0-meta");
+  const m1 = document.getElementById("guided-cam1-meta");
+  if (m0 && msg.cam0) {
+    m0.textContent = `${msg.cam0.corner_count ?? 0} corners · max12=${msg.cam0.max12 ?? "—"} · tilt=(${msg.cam0.tilt_x_deg ?? 0}°,${msg.cam0.tilt_y_deg ?? 0}°)`;
+  }
+  if (m1 && msg.cam1) {
+    m1.textContent = `${msg.cam1.corner_count ?? 0} corners · max12=${msg.cam1.max12 ?? "—"} · tilt=(${msg.cam1.tilt_x_deg ?? 0}°,${msg.cam1.tilt_y_deg ?? 0}°)`;
+  }
+
+  const stEl = document.getElementById("guided-stream-status");
+  if (stEl) {
+    const modeLbl = msg.use_strobe ? "STROBE LIVE" : "AMBIENT";
+    const reasonLbl = msg.reason === "REGION_FULL"
+      ? "Region full — move to a red cell"
+      : (msg.reason || "");
+    const worldNote = msg.world_tag_pending ? " · HOLD STEADY FOR WORLD TAG" : "";
+    stEl.textContent = `${modeLbl} · grab #${msg.grab_id ?? 0} · ${reasonLbl}${worldNote}`;
+  }
+
+  for (const [role, b64] of [["cam0", msg.cam0_jpeg_b64], ["cam1", msg.cam1_jpeg_b64]]) {
+    if (b64 && typeof Image === "function") {
+      const img = new Image();
+      img.onload = () => {
+        _guidedLastFrames[role] = img;
+        drawGuidedCanvas(role, img, _guidedLastDet[role], _guidedLastState, _guidedLastDet.accepted, _guidedLastDet.reason);
+      };
+      img.src = `data:image/jpeg;base64,${b64}`;
+    } else {
+      drawGuidedCanvas(role, _guidedLastFrames[role], _guidedLastDet[role], _guidedLastState, _guidedLastDet.accepted, _guidedLastDet.reason);
+    }
+  }
+}
+
+function _closeGuidedWs() {
+  // Detach first: an intentional close must not re-enter emergency Stop.
+  const ws = _guidedWs;
+  _guidedWs = null;
+  _guidedWsId = null;
+  if (ws) ws.close();
+}
+
+function connectGuidedWs() {
+  if (typeof WebSocket !== "function" || typeof window === "undefined" || !window.location) {
+    return Promise.resolve(false);
+  }
+  if (_guidedWs && _guidedWs.readyState === WebSocket.OPEN && _guidedWsId) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(`${proto}//${window.location.host}/ws/v2/calibration/guided`);
+    _guidedWs = ws;
+    _guidedWsId = null;
+    let settled = false;
+    const finish = (ok) => {
+      if (!settled) {
+        settled = true;
+        if (timer) clearTimeout(timer);
+        if (!ok) ws.close();
+        resolve(ok);
+      }
+    };
+    const timer = typeof setTimeout === "function" ? setTimeout(() => finish(false), 15000) : null;
+    ws.onopen = () => {
+      ws.send(JSON.stringify({ operator_token: _v4GetToken() }));
+    };
+    ws.onerror = () => {
+      finish(false);
+    };
+    ws.onclose = () => {
+      if (_guidedWs === ws) {
+        _guidedWs = null;
+        _guidedWsId = null;
+        if (_guidedActive && !_guidedStarting) _sendGuidedEmergencyStop("WS_DISCONNECTED");
+      }
+      finish(false);
+    };
+    ws.onmessage = (evt) => {
+      if (_guidedWs !== ws) return;
+      try {
+        const msg = JSON.parse(evt.data);
+        if (msg.event === "frame") {
+          renderGuidedFrame(msg);
+        } else if (msg.event === "status" && msg.status) {
+          _guidedWsId = msg.ws_id;
+          finish(Boolean(_guidedWsId));
+          if (!_guidedStarting) _setGuidedRunningUI(Boolean(msg.status.active), Boolean(msg.status.use_strobe));
+          updateGuidedReadinessUI(msg.status.state, msg.status);
+          drawGuidedCanvas("cam0", _guidedLastFrames.cam0, null, msg.status.state, false, "");
+          drawGuidedCanvas("cam1", _guidedLastFrames.cam1, null, msg.status.state, false, "");
+        } else if (msg.event === "session_stopped" && msg.status) {
+          const wasStrobe = Boolean(msg.status.use_strobe);
+          _guidedStarting = false;
+          _setGuidedRunningUI(false, false);
+          updateGuidedReadinessUI(msg.status.state, msg.status);
+          const stEl = document.getElementById("guided-stream-status");
+          if (stEl) {
+            const disarmLbl = !wasStrobe ? "ambient" :
+              (msg.status.disarmed === true ? "verified DRY" : "DISARM UNVERIFIED — run Reconcile!");
+            stEl.textContent = `Stopped (${msg.status.stop_reason || "DONE"}) · ${disarmLbl}`;
+          }
+          refreshRaw12Status();
+          if (wasStrobe) refreshBoardStatus();
+        }
+      } catch {
+        /* ignore malformed ws frame */
+      }
+    };
+  });
+}
+
+async function refreshGuidedCalStatus() {
+  if (_guidedStarting) return;
+  const seq = ++_refreshSeq.guidedStatus;
+  const { ok, data } = await fetchJson("/api/v2/calibration/raw12/guided/status");
+  if (seq !== _refreshSeq.guidedStatus || !ok || !data || !data.ok || _guidedStarting) return;
+  _setGuidedRunningUI(Boolean(data.active), Boolean(data.use_strobe));
+  const status = document.getElementById("guided-stream-status");
+  if (status && data.active) {
+    status.textContent = data.use_strobe ? "STROBE SESSION ACTIVE" : "AMBIENT SESSION ACTIVE";
+  } else if (status && data.use_strobe && data.disarmed !== true) {
+    status.textContent = "DISARM UNVERIFIED — run Reconcile!";
+  }
+  updateGuidedReadinessUI(data.state, data);
+  drawGuidedCanvas("cam0", _guidedLastFrames.cam0, null, data.state, false, "");
+  drawGuidedCanvas("cam1", _guidedLastFrames.cam1, null, data.state, false, "");
+}
+
+async function startGuidedSweep(resume) {
+  if (_guidedStarting || _guidedActive) return;
+  const stEl = document.getElementById("guided-stream-status");
+  const banner = document.getElementById("guided-coaching-banner");
+  if (v4LmRunning) {
+    if (stEl) stEl.textContent = "Stop pitrac-lm before starting Guided Sweep (cameras owned by SHOT_SESSION).";
+    return;
+  }
+  const use_strobe = _isGuidedStrobeSelected();
+  const confirm_live_flash = Boolean(document.getElementById("guided-strobe-confirm")?.checked);
+  if (use_strobe && !confirm_live_flash) {
+    if (stEl) stEl.textContent = "Check the live 850 nm strobe video safety confirmation box first.";
+    if (banner) banner.textContent = "Check the live 850 nm strobe video safety box before starting strobe sweep.";
+    return;
+  }
+
+  const payload = {
+    use_strobe,
+    confirm_live_flash: use_strobe ? true : false,
+    target_amps: Number(document.getElementById("guided-amps")?.value || 5.5),
+    pulse_us: Number(document.getElementById("guided-pulse-us")?.value || 20),
+    fps: Number(document.getElementById("guided-fps")?.value || (use_strobe ? 7 : 8)),
+    max_frames: Number(document.getElementById("guided-max-frames")?.value || 40),
+    max_cell_hits: Number(document.getElementById("guided-max-cell-hits")?.value || 4),
+    max_duration_s: Number(document.getElementById("guided-max-duration")?.value || 45),
+    resume: Boolean(resume),
+  };
+
+  if (stEl) {
+    stEl.textContent = use_strobe
+      ? "Arming SUPERVISED_CAL staircase once & opening persistent camera stream…"
+      : "Opening persistent ambient RAW12 stream…";
+  }
+
+  // Enable Stop and unload handling before any await, including the staircase.
+  const attempt = Symbol("guidedStart");
+  _guidedStarting = attempt;
+  _setGuidedRunningUI(true, use_strobe);
+  const connected = await connectGuidedWs().catch(() => false);
+  if (_guidedStarting !== attempt) return;
+  if (!connected || !_guidedWsId || document.visibilityState === "hidden") {
+    _guidedStarting = false;
+    _setGuidedRunningUI(false, false);
+    if (stEl) stEl.textContent = "Not started: authenticated guided WebSocket and visible tab required.";
+    return;
+  }
+  payload.ws_id = _guidedWsId;
+  const { data } = await fetchJson("/api/v2/calibration/raw12/guided/start", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (_guidedStarting !== attempt) return;
+  _guidedStarting = false;
+  if (!data || !data.ok) {
+    if (!data || data.error === "NETWORK_ERROR") {
+      _sendGuidedEmergencyStop("START_UNCONFIRMED");
+      return;
+    }
+    _setGuidedRunningUI(false, false);
+    const disarmNote = use_strobe
+      ? (data.disarmed === true ? " [sweep inactive]" : " [DISARM UNVERIFIED — run Reconcile!]")
+      : "";
+    if (stEl) stEl.textContent = `Start failed${disarmNote}: ${(data && (data.message || data.error)) || "error"}`;
+    if (use_strobe) {
+      refreshBoardStatus();
+      // Camera startup can fail after the staircase has booked charge.
+      refreshGuidedCalStatus();
+    }
+    return;
+  }
+  if (!_guidedWsId || data.data?.active !== true) {
+    _sendGuidedEmergencyStop("START_UNCONFIRMED");
+    return;
+  }
+
+  const weakBtn = document.getElementById("guided-resume-weak-btn");
+  if (weakBtn && weakBtn.classList) weakBtn.classList.add("hidden");
+  _setGuidedRunningUI(true, use_strobe);
+  if (data.data) updateGuidedReadinessUI(data.data.state, data.data);
+  if (stEl) stEl.textContent = use_strobe ? "STROBE VIDEO ACTIVE — wave board smoothly!" : "AMBIENT VIDEO ACTIVE — wave board smoothly!";
+}
+
+async function stopGuidedSweep(reason) {
+  const stEl = document.getElementById("guided-stream-status");
+  if (stEl) stEl.textContent = "Stopping stream & verifying strobe DRY disarm…";
+  const wasStrobe = _guidedUseStrobe;
+  if (_guidedStarting) {
+    _guidedStarting = false;
+    _closeGuidedWs();
+  }
+  const { data } = await fetchJson("/api/v2/calibration/raw12/guided/stop", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ reason: reason || "USER_STOP" }),
+  });
+  const disarmed = data?.ok === true && data.disarmed === true;
+  if (disarmed) {
+    _setGuidedRunningUI(false, false);
+  } else {
+    _closeGuidedWs();
+  }
+  if (stEl) {
+    stEl.textContent = disarmed
+      ? (data.data?.use_strobe ? "Stopped · verified DRY" : (data.data ? "Stopped · ambient" : "No guided sweep running"))
+      : "DISARM UNVERIFIED — check status and run Reconcile!";
+  }
+  await Promise.all([refreshRaw12Status(), refreshGuidedCalStatus()]);
+  if (wasStrobe) refreshBoardStatus();
+}
+
+async function tagGuidedWorldFrame() {
+  const stEl = document.getElementById("guided-stream-status");
+  if (stEl) stEl.textContent = "Hold ChArUco board steady on target line — tagging World Pose…";
+  const { data } = await fetchJson("/api/v2/calibration/raw12/guided/tag-world", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ timeout_s: 5.0 }),
+  });
+  if (!data || !data.ok) {
+    if (stEl) stEl.textContent = `World tag failed: ${(data && (data.message || data.error)) || "error"}`;
+    return;
+  }
+  if (data.state) updateGuidedReadinessUI(data.state, null);
   await refreshRaw12Status();
+  if (stEl) stEl.textContent = `World Pose Locked ✓ (${data.common_stereo_corners ?? "?"} shared corners)`;
+}
+
+async function solveAllRaw12Calibration() {
+  const btn = document.getElementById("guided-solve-all-btn");
+  const summaryEl = document.getElementById("guided-solve-summary");
+  const weakBtn = document.getElementById("guided-resume-weak-btn");
+  const out = document.getElementById("raw12-output");
+  if (btn) btn.disabled = true;
+  if (summaryEl) summaryEl.textContent = "Solving CAM0 Mono + CAM1 Mono + Stereo Extrinsics + World Registration (atomic import)…";
+  try {
+    const payload = {
+      board_placement: document.getElementById("raw12-world-placement")?.value || "vertical_facing_lm",
+      origin_offset_world_m: [
+        Number(document.getElementById("raw12-origin-x")?.value || 0),
+        Number(document.getElementById("raw12-origin-y")?.value || 0),
+        Number(document.getElementById("raw12-origin-z")?.value || 0),
+      ],
+      keep_intrinsics: Boolean(document.getElementById("guided-keep-intrinsics")?.checked),
+      lens_id: (document.getElementById("raw12-lens-id")?.value || "").trim() || "mira220-stock",
+      focus_mark: (document.getElementById("raw12-focus-mark")?.value || "").trim(),
+    };
+    const { data } = await fetchJson("/api/v2/calibration/raw12/solve-all", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    await Promise.all([refreshRaw12Status(), refreshV4SessionConfig(), refreshGuidedCalStatus()]);
+    if (out) out.textContent += `\n\n--- Solve All result ---\n${JSON.stringify(data, null, 2)}`;
+    if (!summaryEl) return;
+
+    const s = (data && data.summary) || {};
+    const fmt = (v, u, d = 3) => (v == null ? "—" : `${Number(v).toFixed(d)} ${u}`);
+    const metricsLine =
+      `CAM0 RMS: ${fmt(s.cam0_holdout_rms_px, "px")} · CAM1 RMS: ${fmt(s.cam1_holdout_rms_px, "px")} · ` +
+      `Stereo Sampson: ${fmt(s.stereo_sampson_rms_px, "px")} · Baseline: ${fmt(s.baseline_mm, "mm", 1)} · ` +
+      `World 3D RMS: ${fmt(s.world_3d_rms_mm, "mm", 2)}`;
+
+    if (data && data.ok && data.all_validated) {
+      if (weakBtn && weakBtn.classList) weakBtn.classList.add("hidden");
+      const restartNote = data.lm_restart_required ? " · Restart pitrac-lm to load new rig!" : "";
+      summaryEl.textContent = `VALIDATED & IMPORTED ATOMICALLY ✓${restartNote}\n${metricsLine}`;
+    } else {
+      if (weakBtn && weakBtn.classList) weakBtn.classList.remove("hidden");
+      const weakList = Array.isArray(data && data.weak_regions) && data.weak_regions.length
+        ? `\nWeak regions: ${data.weak_regions.join(" | ")}`
+        : "";
+      const stage = (data && data.failed_stage) || "validation";
+      const msg = (data && (data.message || data.error)) || "Solve All failed";
+      summaryEl.textContent =
+        `NOT IMPORTED (active rig preserved) — failed stage: ${stage}\n${msg}\n${metricsLine}${weakList}`;
+    }
+  } finally {
+    if (btn) btn.disabled = _guidedActive;
+  }
+}
+
+function _sendGuidedEmergencyStop(reason) {
+  if (!_guidedActive) return;
+  _guidedStarting = false;
+  _setGuidedRunningUI(false, false);
+  _closeGuidedWs();
+  const stEl = document.getElementById("guided-stream-status");
+  if (stEl) stEl.textContent = `Stopping (${reason}) · DISARM UNVERIFIED until confirmed`;
+  if (typeof fetch !== "function") return;
+  const headers = { "Content-Type": "application/json" };
+  const tok = _v4GetToken();
+  if (tok) headers["X-PiTrac-Token"] = tok;
+  try {
+    fetch("/api/v2/calibration/raw12/guided/stop", {
+      method: "POST",
+      keepalive: true,
+      headers,
+      body: JSON.stringify({ reason }),
+    }).then(async (response) => {
+      if (!response.ok || !stEl || _guidedActive) return;
+      const result = await response.json();
+      if (!_guidedActive && result.ok === true && result.disarmed === true && result.data?.use_strobe) {
+        stEl.textContent = "Stopped · verified DRY";
+        updateGuidedReadinessUI(result.data.state, result.data);
+      }
+    }).catch(() => {});
+  } catch {
+    /* ignore */
+  }
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("beforeunload", () => _sendGuidedEmergencyStop("BEFORE_UNLOAD"));
+}
+if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden" && _guidedActive) {
+      _sendGuidedEmergencyStop("TAB_HIDDEN");
+    }
+  });
 }
 
 async function runSafeDiag(diagnostic) {

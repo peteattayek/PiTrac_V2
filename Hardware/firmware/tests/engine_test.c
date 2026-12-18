@@ -1148,9 +1148,11 @@ static bool wp3_detected_shot_dry_e2e(void) {
 // blocks live gated arming; CAM_TIMEOUT certifies STROBE_GATE_CLOSED; !power_pi_present
 // suppresses PIN_SYSTEM_READY and PIN_IRQ_OUT; rail/fault aborts SHOT_ARMED cleanly.
 static bool wp3_detected_shot_fallback_and_guards(void) {
-    // 1. Invalid speed (path_mm == 0) + no Pi -> D4 driver fallback (8 pulses, dry),
-    //    PIN_SYSTEM_READY and PIN_IRQ_OUT remain strictly 0 (never drive unpowered Pi).
+    // 1. Invalid speed (path_mm == 0) + no Pi -> D4 driver fallback (8 pulses in legacy
+    //    piv_mode=0, 5 pulses multi-frame in piv_mode=1), PIN_SYSTEM_READY and PIN_IRQ_OUT
+    //    remain strictly 0 (never drive unpowered Pi).
     boot();
+    CHECK(shot_param_set_u32(shot_param_find("piv_mode"), 0u) == SHOT_PARAM_OK);
     set_pi(false, false);
     g_path_mm = 0.0f;
     g_snap_fail = true;
@@ -1308,6 +1310,7 @@ static bool v130_f6_decoy_rejection_and_n2_custom_and_sentinel(void) {
     // 1. V130-F6: Delayed drain (fall_uncertainty_us = 4000 us >> cmp_transit_us/2)
     //    with a decoy bump present at k=5..30 -> MUST reject speed and use D4 fallback.
     boot();
+    CHECK(shot_param_set_u32(shot_param_find("piv_mode"), 0u) == SHOT_PARAM_OK);
     set_pi(true, true);
     g_path_mm = 42.0f;
     g_snap_provide_decoy = true;

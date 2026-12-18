@@ -53,6 +53,12 @@ std::string FormatReportTelemetry(const BoardShotReport& r) {
     }
     oss << " t_cam_us=" << std::setprecision(1) << r.t_cam_combined_us
         << " pulses=" << r.scheduled_pulses.size();
+    if (r.frame_count > 1u || r.bg_frame_index.has_value()) {
+        oss << " frames=" << static_cast<unsigned>(r.frame_count);
+        if (r.bg_frame_index.has_value()) {
+            oss << "(bg=" << static_cast<unsigned>(*r.bg_frame_index) << ")";
+        }
+    }
     if (r.cmp_transit_us.has_value()) {
         oss << " cmp_us=" << *r.cmp_transit_us;
     }
@@ -1035,13 +1041,35 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
             images = hooks_.save_images(bundle);
         }
 
+        // Build non-mutating exposure-scaled BG-subtracted working frames for detection & spin
+        // (untouched raw `bundle` stays preserved for save_images & lossless dataset archival).
+        const bool do_bg_sub = cfg_.pipeline_cfg.enable_bg_subtraction && bundle.HasBgFrame();
+        std::optional<JoinedShotBundle> clean_bundle_storage;
+        if (do_bg_sub) {
+            clean_bundle_storage = BuildBgSubtractedBundle(bundle, true);
+        }
+        const JoinedShotBundle& work_bundle = clean_bundle_storage ? *clean_bundle_storage : bundle;
+        const std::vector<uint8_t> strobe_frames = GetStrobeFrameIndices(bundle);
+
         std::vector<BallDetection2D> det0;
         std::vector<BallDetection2D> det1;
-        if (hooks_.detect_balls && bundle.cam0_frame.has_value()) {
-            det0 = hooks_.detect_balls(CameraRole::kCam0, *bundle.cam0_frame);
-        }
-        if (hooks_.detect_balls && bundle.cam1_frame.has_value()) {
-            det1 = hooks_.detect_balls(CameraRole::kCam1, *bundle.cam1_frame);
+        if (hooks_.detect_balls) {
+            for (uint8_t fi : strobe_frames) {
+                if (const RawFrame* f0 = work_bundle.GetCamFrame(CameraRole::kCam0, fi)) {
+                    auto fd0 = hooks_.detect_balls(CameraRole::kCam0, *f0);
+                    for (auto& d : fd0) {
+                        d.frame_index = fi;
+                        det0.push_back(std::move(d));
+                    }
+                }
+                if (const RawFrame* f1 = work_bundle.GetCamFrame(CameraRole::kCam1, fi)) {
+                    auto fd1 = hooks_.detect_balls(CameraRole::kCam1, *f1);
+                    for (auto& d : fd1) {
+                        d.frame_index = fi;
+                        det1.push_back(std::move(d));
+                    }
+                }
+            }
         }
 
         SameCameraSpinPredictFn spin_cb = hooks_.spin_predict;
@@ -1051,7 +1079,7 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                           const BallDetection2D& d2,
                           const Vec3d& v1_deg,
                           const Vec3d& v2_deg) {
-                return hooks_.spin_predict_on_bundle(bundle, role, d1, d2, v1_deg, v2_deg);
+                return hooks_.spin_predict_on_bundle(work_bundle, role, d1, d2, v1_deg, v2_deg);
             };
         }
 
@@ -1063,7 +1091,7 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                                const Vec3d& v1_deg,
                                const Vec3d& v2_deg,
                                const Mat3d* seed_R_mid) {
-                return hooks_.spin_wide_fallback_on_bundle(bundle, role, d1, d2, v1_deg, v2_deg, seed_R_mid);
+                return hooks_.spin_wide_fallback_on_bundle(work_bundle, role, d1, d2, v1_deg, v2_deg, seed_R_mid);
             };
         }
 
@@ -1077,7 +1105,7 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                                                     const Mat3d& cand_R_mid,
                                                     float cand_score) {
                 return hooks_.spin_uniqueness_on_bundle(
-                    bundle, role, d1, d2, v1_deg, v2_deg, cand_R_mid, cand_score);
+                    work_bundle, role, d1, d2, v1_deg, v2_deg, cand_R_mid, cand_score);
             };
         }
         if (hooks_.spin_batch_score_on_bundle) {
@@ -1088,7 +1116,7 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                                                      const Vec3d& v2_deg,
                                                      const std::vector<Mat3d>& R_mid_cands) {
                 return hooks_.spin_batch_score_on_bundle(
-                    bundle, role, d1, d2, v1_deg, v2_deg, R_mid_cands);
+                    work_bundle, role, d1, d2, v1_deg, v2_deg, R_mid_cands);
             };
         }
 

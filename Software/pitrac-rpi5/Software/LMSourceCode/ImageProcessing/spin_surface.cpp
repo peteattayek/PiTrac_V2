@@ -27,6 +27,7 @@ const float kMedianMaskFraction = 0.85f;   // interior radius used for robust di
 const float kLocalSigmaFraction = 0.22f;   // width of the local brightness average, relative to the radius
 const float kPreSpecRatio = 2.0f;          // pre-Gaussian specular cap relative to ball_median (diffuse p95/med <= 1.43)
 const float kGlareLevel = 1.15f;           // brightness over the local average that counts as glare
+const float kGlareLevelNormalized = 1.35f; // glare threshold for normalized-convolution classical ZNCC
 const float kReferenceRadius = 58.0f;      // radius the two band-pass sigmas are quoted for
 const float kFineSigma = 1.2f;
 const float kCoarseSigma = 4.0f;
@@ -163,9 +164,8 @@ float MatchScoreFast(const float* a_val, const float* a_valid, int rows, int col
     return (float)((sum_ab - n * mean_a * mean_b) / (std::sqrt(var_a) * std::sqrt(var_b) + 1e-6));
 }
 
-} // namespace
-
-SurfaceInput MakeSurfaceInput(const cv::Mat& raw_gray_crop, float radius, int size) {
+SurfaceInput MakeSurfaceInputImpl(const cv::Mat& raw_gray_crop, float radius, int size,
+                                  bool normalized_dog, float glare_level) {
     CV_Assert(raw_gray_crop.type() == CV_8UC1 || raw_gray_crop.type() == CV_32FC1);
     CV_Assert(size > 0 && raw_gray_crop.rows > 0 && raw_gray_crop.cols > 0);
     CV_Assert(std::isfinite(radius) && radius > 0.0f);
@@ -252,8 +252,8 @@ SurfaceInput MakeSurfaceInput(const cv::Mat& raw_gray_crop, float radius, int si
     cv::GaussianBlur(disk, coverage, cv::Size(k, k), local_sigma);
 
     // Compute uncapped `fr` for glare detection and continuously capped `flat_for_dog`
-    // in [0, kGlareLevel] across the full crop (preserving smooth natural off-disk falloff
-    // and avoiding discontinuous 1.15 -> 1.00 cliffs around glare_dilated before DoG).
+    // in [0, glare_level] across the full crop (preserving smooth natural off-disk falloff
+    // and avoiding discontinuous glare_level -> 1.00 cliffs around glare_dilated before DoG).
     cv::Mat glare(rows, cols, CV_8UC1, cv::Scalar(0));
     cv::Mat flat_for_dog(rows, cols, CV_32F);
     for (int r = 0; r < rows; ++r) {
@@ -268,10 +268,10 @@ SurfaceInput MakeSurfaceInput(const cv::Mat& raw_gray_crop, float radius, int si
             const float denom = std::max(loc, local_floor);
             const float raw_ratio = c_line[c] / denom;
             const float fr = std::isfinite(raw_ratio) ? raw_ratio : 0.0f;
-            if (d8_line[c] != 0 && fr > kGlareLevel) {
+            if (d8_line[c] != 0 && fr > glare_level) {
                 g_line[c] = 255;
             }
-            fd_line[c] = std::clamp(fr, 0.0f, kGlareLevel);
+            fd_line[c] = std::clamp(fr, 0.0f, glare_level);
         }
     }
 
@@ -288,12 +288,60 @@ SurfaceInput MakeSurfaceInput(const cv::Mat& raw_gray_crop, float radius, int si
     }
 
     const double scale = static_cast<double>(radius) / static_cast<double>(kReferenceRadius);
-    cv::Mat fine, coarse;
-    cv::GaussianBlur(flat_for_dog, fine, cv::Size(0, 0), std::max(0.1, static_cast<double>(kFineSigma) * scale));
-    cv::GaussianBlur(flat_for_dog, coarse, cv::Size(0, 0), std::max(0.1, static_cast<double>(kCoarseSigma) * scale));
-    cv::Mat detail = (fine - coarse) / kValueScale;
-    cv::min(detail, 1.0, detail);
-    cv::max(detail, -1.0, detail);
+    const double sigma_f = std::max(0.1, static_cast<double>(kFineSigma) * scale);
+    const double sigma_c = std::max(0.1, static_cast<double>(kCoarseSigma) * scale);
+    cv::Mat detail;
+    if (!normalized_dog) {
+        cv::Mat fine, coarse;
+        cv::GaussianBlur(flat_for_dog, fine, cv::Size(0, 0), sigma_f);
+        cv::GaussianBlur(flat_for_dog, coarse, cv::Size(0, 0), sigma_c);
+        detail = (fine - coarse) / kValueScale;
+        cv::min(detail, 1.0, detail);
+        cv::max(detail, -1.0, detail);
+    } else {
+        cv::Mat valid_f(rows, cols, CV_32F);
+        cv::Mat flat_masked(rows, cols, CV_32F);
+        for (int r = 0; r < rows; ++r) {
+            const uchar* vn_line = valid_native.ptr<uchar>(r);
+            const float* fd_line = flat_for_dog.ptr<float>(r);
+            float* vf_line = valid_f.ptr<float>(r);
+            float* fm_line = flat_masked.ptr<float>(r);
+            for (int c = 0; c < cols; ++c) {
+                if (vn_line[c] != 0) {
+                    vf_line[c] = 1.0f;
+                    fm_line[c] = fd_line[c];
+                } else {
+                    vf_line[c] = 0.0f;
+                    fm_line[c] = 0.0f;
+                }
+            }
+        }
+        cv::Mat fine_num, fine_den, coarse_num, coarse_den;
+        cv::GaussianBlur(flat_masked, fine_num, cv::Size(0, 0), sigma_f);
+        cv::GaussianBlur(valid_f, fine_den, cv::Size(0, 0), sigma_f);
+        cv::GaussianBlur(flat_masked, coarse_num, cv::Size(0, 0), sigma_c);
+        cv::GaussianBlur(valid_f, coarse_den, cv::Size(0, 0), sigma_c);
+
+        detail = cv::Mat(rows, cols, CV_32F);
+        for (int r = 0; r < rows; ++r) {
+            const uchar* vn_line = valid_native.ptr<uchar>(r);
+            const float* fn_line = fine_num.ptr<float>(r);
+            const float* fd_line = fine_den.ptr<float>(r);
+            const float* cn_line = coarse_num.ptr<float>(r);
+            const float* cd_line = coarse_den.ptr<float>(r);
+            float* det_line = detail.ptr<float>(r);
+            for (int c = 0; c < cols; ++c) {
+                if (vn_line[c] == 0) {
+                    det_line[c] = 0.0f;
+                    continue;
+                }
+                const float f_val = fn_line[c] / std::max(fd_line[c], 1e-3f);
+                const float c_val = cn_line[c] / std::max(cd_line[c], 1e-3f);
+                const float d = (f_val - c_val) / kValueScale;
+                det_line[c] = std::isfinite(d) ? std::clamp(d, -1.0f, 1.0f) : 0.0f;
+            }
+        }
+    }
 
     SurfaceInput input;
     cv::Mat valid_resized;
@@ -313,6 +361,16 @@ SurfaceInput MakeSurfaceInput(const cv::Mat& raw_gray_crop, float radius, int si
         }
     }
     return input;
+}
+
+} // namespace
+
+SurfaceInput MakeSurfaceInput(const cv::Mat& raw_gray_crop, float radius, int size) {
+    return MakeSurfaceInputImpl(raw_gray_crop, radius, size, /*normalized_dog=*/false, kGlareLevel);
+}
+
+SurfaceInput MakeSurfaceInputNormalized(const cv::Mat& raw_gray_crop, float radius, int size) {
+    return MakeSurfaceInputImpl(raw_gray_crop, radius, size, /*normalized_dog=*/true, kGlareLevelNormalized);
 }
 
 cv::Matx33d EulerToMatrix(double x_deg, double y_deg, double z_deg) {

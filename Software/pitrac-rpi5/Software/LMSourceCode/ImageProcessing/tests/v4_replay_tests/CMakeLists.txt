@@ -30,6 +30,14 @@ add_executable(test_v4_pipeline
 
 target_include_directories(test_v4_pipeline PRIVATE "${IMGPROC_DIR}")
 
+find_package(OpenCV QUIET COMPONENTS core imgproc)
+if(OpenCV_FOUND)
+    target_sources(test_v4_pipeline PRIVATE "${IMGPROC_DIR}/spin_surface.cpp")
+    target_include_directories(test_v4_pipeline SYSTEM PRIVATE ${OpenCV_INCLUDE_DIRS})
+    target_link_libraries(test_v4_pipeline PRIVATE ${OpenCV_LIBS})
+    target_compile_definitions(test_v4_pipeline PRIVATE PITRAC_HAVE_OPENCV=1)
+endif()
+
 if(MSVC)
     target_compile_options(test_v4_pipeline PRIVATE /W4 /WX /D_CRT_SECURE_NO_WARNINGS)
 else()

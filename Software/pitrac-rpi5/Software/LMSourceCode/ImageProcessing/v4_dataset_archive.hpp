@@ -54,10 +54,34 @@ struct DatasetArchiveMetadata {
     std::string session_id;
 };
 
+struct ReplayFrameEntry {
+    uint8_t frame_index = 0;
+    bool cam0_present = false;
+    uint32_t cam0_width = 1600;
+    uint32_t cam0_height = 1400;
+    uint32_t cam0_digital_gain = 1;
+    std::optional<int> cam0_pedestal12;
+    uint32_t cam0_seq = 0;
+    int64_t cam0_ts_ns = 0;
+    std::string cam0_raw12_file;
+    std::string cam0_grey8_file;
+
+    bool cam1_present = false;
+    uint32_t cam1_width = 1600;
+    uint32_t cam1_height = 1400;
+    uint32_t cam1_digital_gain = 1;
+    std::optional<int> cam1_pedestal12;
+    uint32_t cam1_seq = 0;
+    int64_t cam1_ts_ns = 0;
+    std::string cam1_raw12_file;
+    std::string cam1_grey8_file;
+};
+
 struct ReplayShotMetadata {
     JoinedShotBundle bundle{};
     std::optional<Vec3d> flight_dir_horiz_world;
     std::optional<bool> enable_c4;
+    std::optional<bool> enable_bg_subtraction;
     std::optional<int> beam_duty_pct;
     std::optional<int> live_applied_beam_duty_pct;
     std::string ready_gate;
@@ -73,7 +97,7 @@ struct ReplayShotMetadata {
     std::string rig_file;
     std::string rig_sha256;
 
-    // Frame metadata from meta.json
+    // Frame 0 metadata from meta.json (preserved for 1-frame backward compatibility)
     bool cam0_present = false;
     uint32_t cam0_width = 1600;
     uint32_t cam0_height = 1400;
@@ -90,6 +114,9 @@ struct ReplayShotMetadata {
     std::string cam1_raw12_file;
     std::string cam1_grey8_file;
 
+    // Per-frame archive entries (size 1 for legacy 1-frame bundles; 1..16 for multi-frame bursts)
+    std::vector<ReplayFrameEntry> frames;
+
     // Archived live detections & pipeline result for parity comparison
     std::vector<BallDetection2D> cam0_detections;
     std::vector<BallDetection2D> cam1_detections;
@@ -104,6 +131,7 @@ struct ReplayOverrideOptions {
     bool use_raw12 = false;
     std::optional<Vec3d> flight_dir_override;
     std::optional<bool> enable_c4_override;
+    std::optional<bool> enable_bg_sub_override;
 };
 
 struct ReplayResolvedInputs {
@@ -111,6 +139,7 @@ struct ReplayResolvedInputs {
     Vec3d flight_dir_horiz_world = {1.0, 0.0, 0.0};
     bool enable_c4 = false;
     std::vector<std::string> override_notes;
+    bool enable_bg_subtraction = true;
 };
 
 struct RigSnapshotRef {
@@ -119,11 +148,20 @@ struct RigSnapshotRef {
     std::string abs_path;          // Full path on disk
 };
 
+struct DatasetArchiveFrameFileRefs {
+    uint8_t frame_index = 0;
+    std::string cam0_raw12_file;
+    std::string cam1_raw12_file;
+    std::string cam0_grey8_file;
+    std::string cam1_grey8_file;
+};
+
 struct DatasetArchiveFileRefs {
     std::string cam0_raw12_file;
     std::string cam1_raw12_file;
     std::string cam0_grey8_file;
     std::string cam1_grey8_file;
+    std::vector<DatasetArchiveFrameFileRefs> frames;
 };
 
 // Pure C++20 FIPS 180-4 SHA-256 (lowercase 64-char hex).
@@ -212,6 +250,10 @@ bool ResolveReplayInputs(
     const ReplayOverrideOptions& opts,
     ReplayResolvedInputs& out,
     std::string& error_out);
+
+// --pulses specifies timing only; it has no frame map of its own.
+bool OverrideReplayPulseTiming(BoardShotReport& report, std::vector<ScheduledPulse> pulses,
+                               std::string& error_out);
 
 // P2-F3 shared replay truthfulness & parity helpers (used by pitrac_v4_replay and tests).
 bool ValidateStandaloneReplayImageArgs(

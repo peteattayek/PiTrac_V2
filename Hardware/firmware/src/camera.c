@@ -22,12 +22,17 @@
 
 #define CAM_PIO  PIO_BLK_CAMERA
 #define CAM_SM   PIO_SM_CAMERA
+#define CAM_TXSTALL (1u << (PIO_FDEBUG_TXSTALL_LSB + CAM_SM))
 
 static bool      s_inited;
 static bool      s_active;       // the state machine is running a handshake
 static unsigned  s_offset;
 static uint64_t  s_deadline_us;  // the CPU's backstop for this handshake
 static cam_run_t s_run;
+static uint32_t  s_seg_buf[2u * CAM_MAX_FRAMES]; // 128 B BSS multi-frame segment queue
+static uint8_t   s_seg_count;
+static uint8_t   s_seg_idx;
+static const cam_multi_t *s_pending_multi;
 
 // ---------------------------------------------------------------------------
 // Pin ownership, as strobe.c does it for GPIO25: GPIO10 is SIO driven low
@@ -48,6 +53,14 @@ static void engine_reset(void) {
     pio_sm_clear_fifos(CAM_PIO, CAM_SM);
     pio_sm_restart(CAM_PIO, CAM_SM);
     pio_sm_exec(CAM_PIO, CAM_SM, pio_encode_jmp(s_offset));
+    // TXSTALL survives restart and FIFO clear. Never attribute it to a new run.
+#if PICO_NO_HARDWARE
+    CAM_PIO->fdebug &= ~CAM_TXSTALL; // register stand-in has no write-one-to-clear
+#else
+    CAM_PIO->fdebug = CAM_TXSTALL;
+#endif
+    s_seg_count = 0u;
+    s_seg_idx   = 0u;
     s_active = false;
 }
 
@@ -105,15 +118,71 @@ const char *camera_run_text(cam_run_state_t s) {
 }
 
 // The latest the program can still be running: a late FIRE at the end of the
-// late window, then the whole hold. Plus CAM_ENGINE_MARGIN_US.
+// late window, then all trigger segments. Plus CAM_ENGINE_MARGIN_US.
 static uint64_t end_by_us(const cam_plan_t *p) {
-    uint64_t cyc = (uint64_t)cam_timeout_release_cycles(p) + CAM_PIO_FIRE_LATE_CYCLES
-                 + (uint64_t)CAM_PIO_LOOP_CYCLES * p->h + CAM_PIO_HOLD_RELEASE_CYCLES;
-    return cyc * 1000000u / p->sys_hz + 1u + CAM_ENGINE_MARGIN_US;
+    const uint64_t fire_max = (uint64_t)cam_timeout_release_cycles(p) + CAM_PIO_FIRE_LATE_CYCLES;
+    const uint64_t cyc      = (uint64_t)cam_release_after_fire_cycles(p, (uint32_t)fire_max);
+    return cyc * 1000000ULL / p->sys_hz + 1ULL + CAM_ENGINE_MARGIN_US;
+}
+
+static bool plan_segments_valid(const cam_plan_t *p) {
+    if (!p || p->h == 0u || p->h > CAM_COUNT_MAX || p->frame_count > CAM_MAX_FRAMES) return false;
+    if (p->frame_count > 1u && (p->g == 0u || p->g > CAM_COUNT_MAX ||
+                                p->h_rest == 0u || p->h_rest > CAM_COUNT_MAX)) {
+        return false;
+    }
+    return true;
+}
+
+// Preload the 4-deep TX FIFO before SM enable:
+//   - 1-frame:     [D, T, (h0<<1)|1, 0]       (zero CPU needed during shot)
+//   - Multi-frame: [D, T, (h0<<1)|1, (g<<1)|0], queuing remaining segments in s_seg_buf[].
+static void load_tx_segments(const cam_plan_t *p) {
+    pio_sm_put(CAM_PIO, CAM_SM, p->d);
+    pio_sm_put(CAM_PIO, CAM_SM, p->t);
+    if (p->frame_count <= 1u) {
+        s_seg_count = 0u;
+        s_seg_idx   = 0u;
+        pio_sm_put(CAM_PIO, CAM_SM, cam_seg_word(p->h, true));
+        pio_sm_put(CAM_PIO, CAM_SM, 0u);
+        return;
+    }
+    uint8_t n = 0u;
+    s_seg_buf[n++] = cam_seg_word(p->h, true);
+    for (uint8_t f = 1u; f < p->frame_count; f++) {
+        s_seg_buf[n++] = cam_seg_word(p->g, false);
+        s_seg_buf[n++] = cam_seg_word(p->h_rest, true);
+    }
+    s_seg_buf[n++] = 0u;
+    s_seg_count = n;
+    s_seg_idx   = 2u;
+    pio_sm_put(CAM_PIO, CAM_SM, s_seg_buf[0]);
+    pio_sm_put(CAM_PIO, CAM_SM, s_seg_buf[1]);
+}
+
+void camera_service_tx(void) {
+    if (!s_active || s_seg_idx >= s_seg_count) return;
+    // Feed HIGH + its following LOW (gap or DONE) as a pair. A single
+    // spare slot must not leave the SM parked HIGH if service stops.
+    while (s_seg_idx < s_seg_count && pio_sm_get_tx_fifo_level(CAM_PIO, CAM_SM) <= 2u) {
+        const uint32_t irq = save_and_disable_interrupts();
+        if (CAM_PIO->fdebug & CAM_TXSTALL) {
+            restore_interrupts(irq);
+            camera_safe_off(); // a delayed resume would invalidate pulse/frame assignments
+            return;
+        }
+        pio_sm_put(CAM_PIO, CAM_SM, s_seg_buf[s_seg_idx++]);
+        pio_sm_put(CAM_PIO, CAM_SM, s_seg_buf[s_seg_idx++]);
+        restore_interrupts(irq);
+        if (CAM_PIO->fdebug & CAM_TXSTALL) {
+            camera_safe_off(); // includes a stall racing the first store
+            return;
+        }
+    }
 }
 
 cam_start_t camera_start(const cam_plan_t *p) {
-    if (!s_inited) return CAM_START_NOT_INIT;
+    if (!s_inited || !plan_segments_valid(p)) return CAM_START_NOT_INIT;
     if (s_active)  return CAM_START_BUSY;
     if (!power_rails_ready()) return CAM_START_RAIL;
     if (fault_current() != FAULT_NONE) return CAM_START_FAULT;
@@ -127,10 +196,7 @@ cam_start_t camera_start(const cam_plan_t *p) {
     pio_sm_set_pins_with_mask(CAM_PIO, CAM_SM, 0u, trig);
     pio_sm_set_pindirs_with_mask(CAM_PIO, CAM_SM, trig, trig);
 
-    // The three counts, with the state machine stopped. The TX FIFO is 4 deep.
-    pio_sm_put(CAM_PIO, CAM_SM, p->d);
-    pio_sm_put(CAM_PIO, CAM_SM, p->t);
-    pio_sm_put(CAM_PIO, CAM_SM, p->h);
+    load_tx_segments(p);
 
     memset(&s_run, 0, sizeof s_run);
     s_run.valid = true;
@@ -141,10 +207,13 @@ cam_start_t camera_start(const cam_plan_t *p) {
     s_active = true;
     s_run.t_start_us = time_us_64();
     s_deadline_us    = s_run.t_start_us + end_by_us(p);
-    pio_sm_set_enabled(CAM_PIO, CAM_SM, true);    // pull, pull, trigger high
+    pio_sm_set_enabled(CAM_PIO, CAM_SM, true);    // pull, mov, pull, trigger high
     return CAM_START_OK;
 }
 
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
 cam_start_t camera_start_for_deadline(uint32_t timeout_us, uint32_t hold_us,
                                       uint32_t sys_hz,
                                       bool has_deadline, uint64_t target_fire_us,
@@ -154,6 +223,9 @@ cam_start_t camera_start_for_deadline(uint32_t timeout_us, uint32_t hold_us,
                                       uint32_t *out_actual_delay_us,
                                       bool *out_late,
                                       uint64_t *out_trig_us) {
+    const cam_multi_t *const multi = s_pending_multi;
+    s_pending_multi = NULL;
+
     if (out_plan_err)        *out_plan_err        = CAM_PLAN_OK;
     if (out_actual_delay_us) *out_actual_delay_us = 0u;
     if (out_late)            *out_late            = false;
@@ -166,15 +238,18 @@ cam_start_t camera_start_for_deadline(uint32_t timeout_us, uint32_t hold_us,
     if (gpio_get(PIN_CAM_TRIGGER) || gpio_get_out_level(PIN_CAM_TRIGGER)) return CAM_START_TRIGGER_HIGH;
     if (gpio_get(PIN_CAM_STROBE_0) || gpio_get(PIN_CAM_STROBE_1)) return CAM_START_STROBES_HIGH;
 
-    // Validate static timeout/hold/clock before touching hardware.
+    const cam_multi_t *use_multi = (multi && multi->frame_count > 1u) ? multi : NULL;
+    const uint32_t min_delay = use_multi ? CAM_PIV_MIN_FIRST_US : 0u;
+
+    // Validate static timeout/hold/clock/multi-frame span before touching hardware.
     {
         cam_req_t probe_req = {
-            .first_delay_us = 0u,
+            .first_delay_us = min_delay,
             .timeout_us     = timeout_us,
             .hold_us        = hold_us,
         };
         cam_plan_t probe_plan;
-        const cam_plan_err_t perr = cam_plan_make(&probe_req, sys_hz, &probe_plan);
+        const cam_plan_err_t perr = cam_plan_make_multi(&probe_req, use_multi, sys_hz, &probe_plan);
         if (perr != CAM_PLAN_OK) {
             if (out_plan_err) *out_plan_err = perr;
             return CAM_START_NOT_INIT;
@@ -225,13 +300,17 @@ cam_start_t camera_start_for_deadline(uint32_t timeout_us, uint32_t hold_us,
         }
     }
 
+    // PIV frame 0 starts at trigger rise, not FIRE. Even immediate acoustic
+    // and fallback schedules need this lead. The projection below still uses
+    // the original target, so a missed optical deadline stays visible.
+    if (delay_us < min_delay) delay_us = min_delay;
     cam_req_t req = {
         .first_delay_us = delay_us,
         .timeout_us     = timeout_us,
         .hold_us        = hold_us,
     };
     cam_plan_t plan;
-    const cam_plan_err_t perr = cam_plan_make(&req, sys_hz, &plan);
+    const cam_plan_err_t perr = cam_plan_make_multi(&req, use_multi, sys_hz, &plan);
     if (perr != CAM_PLAN_OK) {
         restore_interrupts(irq);
         engine_reset();
@@ -241,9 +320,7 @@ cam_start_t camera_start_for_deadline(uint32_t timeout_us, uint32_t hold_us,
         return CAM_START_NOT_INIT;
     }
 
-    pio_sm_put(CAM_PIO, CAM_SM, plan.d);
-    pio_sm_put(CAM_PIO, CAM_SM, plan.t);
-    pio_sm_put(CAM_PIO, CAM_SM, plan.h);
+    load_tx_segments(&plan);
     s_run.plan = plan;
     // F1: Final capture-budget gate INSIDE the IRQ-masked bracket immediately
     // before enabling CAM_PIO SM so an expired/stopped ADC capture NEVER
@@ -287,6 +364,25 @@ cam_start_t camera_start_for_deadline(uint32_t timeout_us, uint32_t hold_us,
     if (out_late)            *out_late            = late;
     if (out_trig_us)         *out_trig_us         = t_after;
     return CAM_START_OK;
+}
+
+cam_start_t camera_start_multi_for_deadline(uint32_t timeout_us, uint32_t hold_us,
+                                            const cam_multi_t *multi,
+                                            uint32_t sys_hz,
+                                            bool has_deadline, uint64_t target_fire_us,
+                                            cam_pre_enable_fn_t pre_enable_ok,
+                                            void *pre_enable_ctx,
+                                            cam_plan_err_t *out_plan_err,
+                                            uint32_t *out_actual_delay_us,
+                                            bool *out_late,
+                                            uint64_t *out_trig_us) {
+    s_pending_multi = multi;
+    const cam_start_t st = camera_start_for_deadline(
+        timeout_us, hold_us, sys_hz, has_deadline, target_fire_us,
+        pre_enable_ok, pre_enable_ctx, out_plan_err, out_actual_delay_us,
+        out_late, out_trig_us);
+    s_pending_multi = NULL;
+    return st;
 }
 
 cam_start_t camera_manual_trigger(bool high) {
@@ -338,8 +434,10 @@ static void take_word(uint32_t w) {
 
 cam_run_state_t camera_poll(cam_run_t *out) {
     if (s_active) {
+        camera_service_tx();
         while (s_active && !pio_sm_is_rx_fifo_empty(CAM_PIO, CAM_SM))
             take_word(pio_sm_get(CAM_PIO, CAM_SM));
+        if (s_active) camera_service_tx();
         if (s_active && time_us_64() > s_deadline_us) finish(CAM_RUN_NO_REPORT);
     }
     if (out) *out = s_run;
@@ -389,21 +487,22 @@ void camera_info(camera_info_t *o) {
 }
 
 // Labels for the program's addresses, in cam_handshake.pio's order. The host
-// tests check its encodings; this pins it at 29 instructions.
-_Static_assert(sizeof cam_handshake_program_instructions / sizeof cam_handshake_program_instructions[0] == 29u,
+// tests check its encodings; this pins it at 32 instructions.
+_Static_assert(sizeof cam_handshake_program_instructions / sizeof cam_handshake_program_instructions[0] == 32u,
                "cam_handshake.pio changed: update camera_pc_label()");
 
 const char *camera_pc_label(unsigned pc) {
-    static const char *const k[29] = {
+    static const char *const k[32] = {
         "load D", "load D", "load T", "trigger high",
         "poll", "poll", "poll", "poll", "poll",
         "first delay over", "timeout", "timeout", "timeout",
         "late window", "late window",
         "ready", "ready (late)", "ready (late)", "report",
-        "first delay", "FIRE", "load H", "load H", "hold",
-        "release", "release", "release",
+        "first delay", "FIRE",
+        "seg pull", "seg pin", "seg count", "seg check", "seg hold",
+        "done", "release", "release", "halt",
         "ready (early)", "ready (early)",
     };
     unsigned rel = (pc - s_offset) & 31u;
-    return rel < 29u ? k[rel] : "?";
+    return rel < 32u ? k[rel] : "?";
 }

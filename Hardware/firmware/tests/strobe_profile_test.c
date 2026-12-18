@@ -9,6 +9,7 @@
 
 #include "strobe_profile.h"
 #include "strobe_plan.h"
+#include "strobe_live.h"
 #include "strobe_lut.h"
 #include "lut_test_shim.h"
 #include "board.h"
@@ -981,6 +982,142 @@ static bool v173_aperiodic_gaps_force_uniform_and_putter_range(void) {
     return true;
 }
 
+static bool check_multiframe_invariants(const strobe_profile_t *p,
+                                        const strobe_frame_plan_t *fp) {
+    CHECK(p != NULL && fp != NULL);
+    // (a) Valid live strobe profile (widths, gaps, 6 mC charge, <= 150 ms span)
+    CHECK(strobe_validate_live_profile(p, STROBE_SW_MAX_US) == STROBE_BURST_OK);
+    // (b) Passes real strobe_live_watch_plan() (zero [28, 34) ms dead-zone hits!)
+    strobe_watch_plan_t wp;
+    CHECK(strobe_live_watch_plan(p->t_rise_us, p->width_us, p->gap_us, p->count,
+                                 strobe_profile_duration_us(p),
+                                 STROBE_LIVE_WATCH_MAX_US, &wp));
+    // (c) Use the FIRE time base for camera holds, accounting for the latest
+    // gated edge (5 us) and the allowed Phase B delay. Frame 0 opening is
+    // checked at camera launch, not inferable from the profile alone.
+    CHECK(fp->frame_count >= 2u && fp->frame_count <= STROBE_PIV_MAX_FRAMES_MAX);
+    CHECK(fp->strobe_frames >= 2u && fp->strobe_frames <= fp->frame_count);
+    CHECK(fp->hold_rest_us + fp->frame_gap_us == fp->frame_period_us);
+    for (uint32_t k = 0u; k < p->count; k++) {
+        const uint8_t f = fp->pulse_frame_idx[k];
+        CHECK(f < fp->strobe_frames);
+        if (k > 0u) CHECK(f >= fp->pulse_frame_idx[k - 1u]);
+        const uint32_t tr   = p->t_rise_us[k];
+        const uint32_t tend = tr + p->width_us[k] + 5u +
+            (k >= wp.n_watched ? STROBE_LIVE_TAIL_MAX_LATE_US : 0u);
+        CHECK(tr + 5u < 28000u || tr >= 34000u);
+        if (f == 0u) {
+            CHECK(tend + 15u <= fp->hold0_us);
+        } else {
+            const uint32_t t_open = fp->hold0_us + (uint32_t)(f - 1u) * fp->frame_period_us + fp->frame_gap_us;
+            const uint32_t t_fall = fp->hold0_us + (uint32_t)f * fp->frame_period_us;
+            CHECK(tr >= t_open + 80u);
+            CHECK(tend + 15u <= t_fall);
+        }
+    }
+    if ((fp->flags & SHOT_FRAME_F_HAS_BG_FRAME) != 0u) {
+        CHECK(fp->bg_frame_index == fp->strobe_frames &&
+              fp->frame_count == (uint8_t)(fp->strobe_frames + 1u));
+    } else {
+        CHECK(fp->bg_frame_index == 0xFFu && fp->frame_count == fp->strobe_frames);
+    }
+    // (d) Total camera span <= CAM_HOLD_MAX_US (250 ms)
+    const uint64_t cam_span = (uint64_t)fp->hold0_us
+                            + (uint64_t)(fp->frame_count - 1u) * (uint64_t)fp->frame_period_us;
+    CHECK(cam_span <= CAM_HOLD_MAX_US);
+    return true;
+}
+
+// 1.80: Full 1.0..80.0 m/s (0.5 m/s step) + fixed-time mic/fallback + non-default
+// cadence/gap/width sweep of strobe_plan_multiframe().
+static bool v180_multiframe_sweep_1_to_80_mps(void) {
+    strobe_multiframe_cfg_t cfg;
+    strobe_multiframe_cfg_default(&cfg);
+    strobe_profile_t prof;
+    strobe_frame_plan_t fp;
+
+    // Sweep every 0.5 m/s from 1.0 to 80.0 m/s (159 speeds) at default knobs.
+    for (int vi = 2; vi <= 160; vi++) {
+        const float v = (float)vi * 0.5f;
+        CHECK(strobe_plan_multiframe(v, &cfg, &prof, &fp) == STROBE_PLAN_OK);
+        if (!check_multiframe_invariants(&prof, &fp)) return false;
+
+        CHECK((fp.flags & SHOT_FRAME_F_PIV_STRADDLE) != 0u);
+        CHECK((fp.flags & SHOT_FRAME_F_HAS_BG_FRAME) != 0u);
+        if (v >= 18.0f) {
+            CHECK(prof.count == 5u);
+            CHECK((fp.flags & SHOT_FRAME_F_MOVIE_MODE) == 0u);
+            CHECK(fp.pulse_frame_idx[0] == 0u && fp.pulse_frame_idx[1] == 0u &&
+                  fp.pulse_frame_idx[2] == 1u);
+            CHECK(fp.hold0_us == prof.t_rise_us[1] + prof.width_us[1] + 21u);
+        } else if (v >= 7.0f) {
+            CHECK((fp.flags & SHOT_FRAME_F_MOVIE_MODE) != 0u);
+            CHECK(fp.hold0_us == 50u && prof.width_us[0] == 10u);
+            CHECK(fp.pulse_frame_idx[0] == 0u && fp.pulse_frame_idx[1] == 1u &&
+                  prof.t_rise_us[1] == 700u);
+        } else {
+            CHECK((fp.flags & SHOT_FRAME_F_MOVIE_MODE) != 0u);
+            CHECK(fp.hold0_us == 50u);
+            CHECK(prof.width_us[0] == (v < 4.0f ? 25u : 10u));
+            CHECK(fp.pulse_frame_idx[0] == 0u && fp.pulse_frame_idx[1] == 1u &&
+                  prof.t_rise_us[1] == 3000u);
+        }
+    }
+
+    // Fixed-time mic/saturated fallback (2 strobe + 1 BG = 3 frames, all Phase A watched).
+    CHECK(strobe_plan_multiframe_fixed(&cfg, &prof, &fp) == STROBE_PLAN_OK);
+    if (!check_multiframe_invariants(&prof, &fp)) return false;
+    CHECK(prof.count == 5u && fp.strobe_frames == 2u && fp.frame_count == 3u &&
+          fp.bg_frame_index == 2u && fp.flags == (SHOT_FRAME_F_PIV_STRADDLE | SHOT_FRAME_F_HAS_BG_FRAME));
+    CHECK(prof.t_rise_us[0] == 0u && prof.t_rise_us[1] == 850u &&
+          prof.t_rise_us[2] == 1250u && prof.t_rise_us[3] == 2550u && prof.t_rise_us[4] == 4350u);
+    CHECK(fp.pulse_frame_idx[0] == 0u && fp.pulse_frame_idx[1] == 0u &&
+          fp.pulse_frame_idx[2] == 1u && fp.pulse_frame_idx[3] == 1u && fp.pulse_frame_idx[4] == 1u);
+
+    // Non-default cadence/gap/width stress (including 11200/14000/15000/25000 us dead-zone edges!).
+    // period=13874, gap=101 yields 27999 us from P0, but >28 ms from FIRE.
+    const uint32_t periods[] = { 11200u, 11500u, 13874u, 14000u, 15000u, 20000u, 25000u };
+    const uint32_t gaps[]    = { 60u, 100u, 101u, 500u };
+    const uint32_t widths[]  = { 5u, 10u, 40u };
+    const float    speeds[]  = { 0.5f, 1.0f, 3.0f, 6.5f, 7.0f, 11.5f, 12.0f, 17.5f, 18.0f, 45.0f, 58.0f, 80.0f, 100.0f };
+    for (size_t pi = 0u; pi < sizeof(periods) / sizeof(periods[0]); pi++) {
+        for (size_t gi = 0u; gi < sizeof(gaps) / sizeof(gaps[0]); gi++) {
+            for (size_t wi = 0u; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
+                strobe_multiframe_cfg_t c = cfg;
+                c.period_us = periods[pi];
+                c.gap_us    = gaps[gi];
+                c.pulse_us  = widths[wi];
+                c.max_frames = 16u;
+                CHECK(strobe_plan_multiframe_fixed(&c, &prof, &fp) == STROBE_PLAN_OK);
+                if (!check_multiframe_invariants(&prof, &fp)) return false;
+                for (size_t si = 0u; si < sizeof(speeds) / sizeof(speeds[0]); si++) {
+                    CHECK(strobe_plan_multiframe(speeds[si], &c, &prof, &fp) == STROBE_PLAN_OK);
+                    if (!check_multiframe_invariants(&prof, &fp)) return false;
+                }
+            }
+        }
+    }
+
+    // BG disabled & max_frames=2 edge cases
+    {
+        strobe_multiframe_cfg_t c = cfg;
+        c.bg_frame = false;
+        CHECK(strobe_plan_multiframe(40.0f, &c, &prof, &fp) == STROBE_PLAN_OK);
+        CHECK((fp.flags & SHOT_FRAME_F_HAS_BG_FRAME) == 0u && fp.bg_frame_index == 0xFFu &&
+              fp.frame_count == 2u && fp.strobe_frames == 2u);
+        c.bg_frame = true; c.max_frames = 2u;
+        CHECK(strobe_plan_multiframe(3.0f, &c, &prof, &fp) == STROBE_PLAN_OK);
+        CHECK(fp.frame_count == 2u && fp.strobe_frames == 2u && fp.bg_frame_index == 0xFFu);
+    }
+
+    // Legacy 1-frame helper reproduces exact 1-frame metadata
+    strobe_frame_plan_single(5000u, 1u, &fp);
+    CHECK(fp.frame_count == 1u && fp.strobe_frames == 1u && fp.flags == 0u &&
+          fp.bg_frame_index == 0xFFu && fp.frame_gap_us == 0u && fp.frame_period_us == 0u &&
+          fp.hold0_us == 5000u && fp.hold_rest_us == 0u && fp.pulse_frame_idx[0] == 0u);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -999,6 +1136,7 @@ int main(int argc, char **argv) {
         TEST(v171_rigid_pod_12deg_lut_invariants),
         TEST(v172_c_low_speed_putter_lut_routing),
         TEST(v173_aperiodic_gaps_force_uniform_and_putter_range),
+        TEST(v180_multiframe_sweep_1_to_80_mps),
 #undef TEST
     };
     if (argc == 2) {

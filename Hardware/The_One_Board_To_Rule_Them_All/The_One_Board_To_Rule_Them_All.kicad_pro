@@ -798,7 +798,7 @@
         "uuid": "20e1d7b9-422e-4d51-857b-73abd59de3c9"
       }
     ],
-    "used_designators": "C1-90,D1-15,#PWR1-209,HS1,A1,CR1-2,FB1-2,H1-12,J1-11,R_{SNB}1,L1-2,NT1,Q1-13,#FLG1-6,R1-110,TP1-10,U1-18,SW1-3,Y1,S1,TIM1,68R1,C_{SNB}1,USB1-2",
+    "used_designators": "C1-90,#PWR1-209,D1-15,HS1,A1,CR1-2,FB1-2,H1-12,J1-11,L1-2,R_{SNB}1,NT1,Q1-13,R1-110,#FLG1-6,TP1-10,U1-18,SW1-3,Y1,S1,TIM1,68R1,C_{SNB}1,USB1-2",
     "variants": []
   },
   "sheets": [

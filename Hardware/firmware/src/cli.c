@@ -189,10 +189,10 @@ static const char *k_help =
     "  strobe clamptest <us> (live 6d: only at gate level measured 0.5-2.5 A) | sched <m/s> [fire] | prof <...>\n"
     "  strobe live [on [confirm]|off] ('on' prints checklist; ADC0 readback per firing) | cal [A] | wave\n"
     "  -- Camera (J4 3.3V: Mira220 via TXS0108E only, CR-09) & Shot --\n"
-    "  cam [shot [first_us] [m/s] [tmo_us] | trig [first_us] [tmo_us]]\n"
-    "  shot [arm [live]|disarm|last|stat|cfg ...|mic ...|pat ...|param ...|probe [5..15]]\n"
+    "  cam [shot [first_us] [m/s] [tmo_us] | trig [first_us] [tmo_us] [frames] [period_us] [gap_us]]\n"
+    "  shot [arm [live]|disarm|last|stat|cfg ...|mic ...|pat ...|param ...|probe [5..15]|test [frames] [period_us] [gap_us]]\n"
     "   mic: off|log|only <pat>|tap_reset|backup <us> <pat>|preset <club>|thresh <dev> [snr] [rise_us]\n"
-    "   pat: custom [clear|add <g> <w>..|<w0> [g0 w1..]] | gaps [default|<mm>..] | default | <k> <v>\n"
+    "   pat: piv [on|off] | custom [clear|add <g> <w>..|<w0> [g0 w1..]] | gaps [default|<mm>..] | default | <k> <v>\n"
     "   param: [list|default|tap_reset|<name> <val>] (runtime-only, SHOT_IDLE)\n"
     "  fault [clear] | reset [force] | bootsel [force] | wdog [on|off]\n"
     "   Any reset DROPS the +5V latch. Plain reset/bootsel are guarded; force bypasses the Pi guard.\n"
@@ -1617,20 +1617,11 @@ static void cmd_level(int argc, char **argv) {
         // version stepped the phase faster than the HPF settles and clipped; see
         // the note above CAL_LEVEL_CYCLES in cal.h (review finding V16-F1). From 1.8
         // it is worded as an aiming aid, not a verdict (1.7 review note V17-N1).
-        printf("live level: chopping at %u Hz, reading the peak at the CURRENT phase\n"
-               "  (%ld ticks, duty %.2f %%). An approximate aiming aid, not a verdict:\n"
-               "  one reading at one phase, which can sit below 'cal demod's sweep peak\n"
-               "  even after a phase is committed. On a board that has never committed\n"
-               "  a phase it can read near 0 beside a good target: to set the level from\n"
-               "  scratch, run 'cal demod' and follow its verdict.\n",
+        printf("live level: chop %u Hz at phase %ld ticks, duty %.2f %% (aiming aid only; 'cal demod' decides).\n"
+               "  Aim for 50-70 %% FS (min %.0f %%), then clamp target. Nothing conductive near D12 (36 V).\n"
+               "  Any key stops; timeout %u s.\n\n",
                (unsigned)CAL_CHOP_HZ_DEFAULT, (long)beam_phase_ticks(),
-               (double)(beam_duty() * 100.0f));
-        printf("AIM for 50-70 %% of full scale, then run 'cal demod': its sweep peak and\n"
-               "  verdict decide (it will not commit under %.0f %%).\n"
-               "  Too low: aim the board at a plain wall or a white card, ~2 m away, and\n"
-               "  move it closer. Too high: further away, or a card over D12. Then CLAMP\n"
-               "  IT -- a hand cannot hold still for the 128 s 'cal model' takes.\n"
-               "Any key stops; gives up after %u s.\n\n",
+               (double)(beam_duty() * 100.0f),
                (double)(CAL_PEAK_MIN_FRAC * 100.0f), (unsigned)(LEVEL_MAX_MS / 1000u));
 
         adc_engine_set_mode(ADC_MODE_ARMED);
@@ -2152,17 +2143,9 @@ static void cmd_hpf(int argc, char **argv) {
                        "         Use 'on' first.\n", power_state_name(power_fsm_state()));
                 return;
             }
-            printf("Establishing the GPIO33 polarity. Each level twice, alternating,\n"
-                   "%lu ms settle + %lu ms sample each -- about %lu s total.\n",
+            printf("hpf test: each GPIO33 level twice (%lu ms settle + %lu ms sample, ~%lu s).\n\n",
                    (unsigned long)HPF_TEST_SETTLE_MS, (unsigned long)w,
                    (unsigned long)(4u * (HPF_TEST_SETTLE_MS + w) / 1000u));
-            printf("  TRACK is DC-coupled to 0 V through R96 2M, so its SETTLED baseline\n"
-                   "  must sit at ~0. HOLD is a genuine open, so C81 integrates the switch\n"
-                   "  leakage and the baseline walks off. That rate is a PROPERTY OF THIS\n"
-                   "  BOARD -- 2.3 to 11 mV/s at ADC5 across the boards measured so far --\n"
-                   "  so it is reported below rather than assumed.\n");
-            printf("  Each level is measured TWICE so an ordering artifact shows up as a\n"
-                   "  disagreement between repeats instead of as a confident wrong answer.\n\n");
             hpf_test_t r;
             detect_hpf_test(&r, w);
             printf("  level     rep1 mean   rep2 mean    rep1 p-p   rep2 p-p\n");
@@ -2200,45 +2183,26 @@ static void cmd_hpf(int argc, char **argv) {
                 float i_a  = HPF_C81_F * rate_a / gain;
                 float i_b  = HPF_C81_F * rate_b / gain;
 
-                printf("  HOLD drift  %.2f mV/s (mean displacement)   %.2f mV/s (p-p)\n",
-                       (double)(rate_a * 1e3f), (double)(rate_b * 1e3f));
-                printf("  leakage     %.0f pA                        %.0f pA\n",
+                printf("  HOLD drift  %.2f mV/s (mean)   %.2f mV/s (p-p)\n"
+                       "  leakage     %.0f pA           %.0f pA\n",
+                       (double)(rate_a * 1e3f), (double)(rate_b * 1e3f),
                        (double)(i_a * 1e12f), (double)(i_b * 1e12f));
-                printf("              board 1 ~250 pA, board 2 ~52 pA. Leakage roughly\n"
-                       "              doubles per 10 C, so warm boards read higher.\n");
                 if (rate_a > 0.1e-3f)
-                    printf("  armed window ~%.0f s to walk 100 mV at ADC5. A 1-10 ms transit\n"
-                           "              walks ~%.0f uV, so detection is unaffected.\n",
+                    printf("  armed window ~%.0f s/100mV (~%.0f uV / 10ms)\n",
                            (double)(0.100f / rate_a), (double)(rate_a * 10e-3f * 1e6f));
             }
 
             if (r.order_effect) {
-                printf("\n  *** ORDER-DEPENDENT -- NO CONCLUSION DRAWN ***\n"
-                       "  The two repeats of one level disagree by more than the levels\n"
-                       "  differ from each other, so what is being measured is not a\n"
-                       "  property of the level. Settling or something external dominates.\n"
-                       "  Try a longer window. Do NOT change HPF_SEL_TRACK on this result --\n"
-                       "  an earlier version of this test had exactly this bug and reported\n"
-                       "  INVERTED twice, once for each value of the constant.\n");
+                printf("\n  *** ORDER-DEPENDENT -- NO CONCLUSION (repeats disagreed; try longer window) ***\n");
             } else if (!r.conclusive) {
-                printf("\n  INCONCLUSIVE -- the levels did not separate (%.1fx, need 3x).\n"
-                       "  That is a HARDWARE finding, not a firmware result. Scope TP9 and\n"
-                       "  the U14 pins directly rather than guessing a polarity.\n",
-                       (double)r.separation);
+                printf("\n  INCONCLUSIVE (separation %.1fx < 3x) -- scope TP9/U14.\n", (double)r.separation);
             } else if (r.polarity_ok) {
                 cfg_mut()->hpf_sel_track = (uint8_t)HPF_SEL_TRACK;
-                printf("\n  CONFIRMED: GPIO33=%d is TRACK, matching the compiled\n"
-                       "  HPF_SEL_TRACK. No change needed.\n", r.track_level);
-                printf("  The TMUX1219 datasheet agrees independently: SEL=0 selects S1,\n"
-                       "  and S1 is the R96/GND leg.\n");
-                printf("  Recorded in the config -- 'cfg save' to persist.\n");
+                printf("\n  CONFIRMED: GPIO33=%d is TRACK (matches HPF_SEL_TRACK). 'cfg save' to persist.\n",
+                       r.track_level);
             } else {
-                printf("\n  *** DISAGREES WITH THE DATASHEET -- INVESTIGATE, DO NOT FLIP ***\n"
-                       "  This measurement says GPIO33=%d is TRACK; HPF_SEL_TRACK is %d.\n"
-                       "  But the TMUX1219 truth table says SEL=0 selects S1, and S1 is the\n"
-                       "  R96/GND leg -- so 0 should be TRACK. Two independent sources\n"
-                       "  disagreeing means one is being misread. Scope TP9 and the U14\n"
-                       "  pins before changing anything.\n", r.track_level, HPF_SEL_TRACK);
+                printf("\n  *** MISMATCH: measured TRACK=%d vs HPF_SEL_TRACK=%d -- scope TP9/U14 before changing ***\n",
+                       r.track_level, HPF_SEL_TRACK);
             }
             return;
         }
@@ -2256,31 +2220,17 @@ static void cmd_hpf(int argc, char **argv) {
                 return;
             }
         }
-        printf("HPF baseline: %s   (GPIO33 = %d)\n",
+        printf("HPF baseline: %s (GPIO33=%d; TRACK=R96/C81 tau 0.66s, HOLD=open)\n",
                detect_hpf_name(detect_hpf_mode()), gpio_get_out_level(PIN_HPF_TOGGLE));
-        printf("  TRACK = S1 -> R96 2M -> GND, tau 0.66 s with C81 330 nF\n"
-               "  HOLD  = S2, NOT CONNECTED -- the node floats and C81 holds charge.\n"
-               "          Armed means HOLD, so the baseline is frozen AND drifting.\n");
-        // This used to print the HYPOTHESIS warning unconditionally, so it kept
-        // warning long after `hpf test` had confirmed the polarity and written it
-        // to the config -- the same failure as the hardcoded `id` banner and the
-        // stored pure_delay flag: a message that does not consult the state it is
-        // describing. Read the config instead.
         {
             uint8_t rec = cfg()->hpf_sel_track;
             if (rec == 0xffu)
-                printf("  *** polarity is a compiled HYPOTHESIS -- 'hpf test' has not run\n"
-                       "      on this board. Everything downstream (3.4, 3.6, and 3.6b\n"
-                       "      TRACK-vs-HOLD isolation) is wrong if it is inverted. ***\n");
+                printf("  polarity unconfirmed -- run 'hpf test'.\n");
             else if (rec == (uint8_t)HPF_SEL_TRACK)
-                printf("  polarity CONFIRMED on this board by 'hpf test' (TRACK = %d), and\n"
-                       "  it matches the compiled HPF_SEL_TRACK and the TMUX1219\n"
-                       "  truth table. Nothing to re-run.\n", rec);
+                printf("  polarity CONFIRMED (TRACK=%d == HPF_SEL_TRACK).\n", rec);
             else
-                printf("  *** CONFIG DISAGREES WITH THE BUILD: 'hpf test' recorded TRACK = %u,\n"
-                       "      this image compiles HPF_SEL_TRACK = %d. One of them is\n"
-                       "      wrong and the detect chain is unsafe until you know which.\n"
-                       "      Re-run 'hpf test'. ***\n", rec, HPF_SEL_TRACK);
+                printf("  *** CONFIG MISMATCH: recorded TRACK=%u != build %d -- re-run 'hpf test' ***\n",
+                       rec, HPF_SEL_TRACK);
         }
     
 }
@@ -2951,6 +2901,7 @@ static void cmd_strobe_prof(int argc, char **argv) {
     }
 
     strobe_pattern_result_t r;
+    if (shot_proto()->piv_mode) printf("1-frame preview only; not the PIV schedule.\n");
     strobe_plan_err_t pe = strobe_build_pattern(&cfg, v, &r);
     if (pe != STROBE_PLAN_OK) {
         printf("REFUSED: %s (plan err %d)\n", strobe_burst_err_text(r.burst_err), (int)pe);
@@ -3198,7 +3149,7 @@ static void print_shot(const shot_result_t *s) {
             printf("           AFTER the first delay (%lu us): FIRE at once, %.3f us\n"
                    "           (the delay clamped to zero -- no underflow)\n",
                    (unsigned long)s->cam_req.first_delay_us, (double)cyc_us(d->fire_cycles, hz));
-        printf("           trigger released at %.3f us (FIRE + the hold)\n",
+        printf("           planned final release at %.3f us (FIRE + hold)\n",
                (double)cyc_us(cam_release_after_fire_cycles(&c->plan, d->fire_cycles), hz));
     } else {
         printf("handshake: %s\n", cam_outcome_text(d->outcome));
@@ -3208,6 +3159,13 @@ static void print_shot(const shot_result_t *s) {
            camera_run_text(c->state), (unsigned long)c->word0, (unsigned long)c->word1,
            (unsigned long)c->cpu_ready_us, (unsigned long)c->cpu_end_us,
            c->trigger_low_after ? "yes" : "*** NO ***");
+    if (s->frame_plan.frame_count > 1u) {
+        printf("frames   : %u (%u strobe, bg=%u, gap=%u period=%u us, h0=%lu hr=%lu, fl=0x%02x)\n",
+               (unsigned)s->frame_plan.frame_count, (unsigned)s->frame_plan.strobe_frames,
+               (unsigned)s->frame_plan.bg_frame_index, (unsigned)s->frame_plan.frame_gap_us,
+               (unsigned)s->frame_plan.frame_period_us, (unsigned long)s->frame_plan.hold0_us,
+               (unsigned long)s->frame_plan.hold_rest_us, (unsigned)s->frame_plan.flags);
+    }
 
     if (s->req.strobe) {
         if (s->test) {
@@ -3222,7 +3180,7 @@ static void print_shot(const shot_result_t *s) {
             printf("strobe   : %s profile %lu pulses (p0=%lu us, span %lu us, %s%s) -- %s\n",
                    s->strobe.live ? "LIVE" : "DRY", (unsigned long)p->count, (unsigned long)w0, (unsigned long)dur,
                    strobe_pattern_mode_name(s->pattern_mode),
-                   s->used_fallback ? "/D4-fb" : "",
+                   s->used_fallback ? "/fallback" : "",
                    strobe_run_text(s->strobe.outcome));
         }
         if (s->end == SHOT_END_FIRED)
@@ -3282,8 +3240,14 @@ static void run_test_shot(const shot_test_req_t *q) {
         return;
     }
     // The shot's own deadlines end it; this bound only keeps the CLI from hanging.
-    const uint32_t hold = q->strobe ? strobe_burst_duration_us(&q->burst) + CAM_HOLD_MARGIN_US
-                                    : q->hold_us;
+    uint32_t hold = q->strobe ? strobe_burst_duration_us(&q->burst) + CAM_HOLD_MARGIN_US
+                              : q->hold_us;
+    if (q->multi.frame_count > 1u) {
+        const uint64_t mspan = (uint64_t)q->multi.hold0_us +
+            (uint64_t)(q->multi.frame_count - 1u) *
+            ((uint64_t)q->multi.gap_us + (uint64_t)q->multi.hold_rest_us);
+        hold = mspan > UINT32_MAX ? UINT32_MAX : (uint32_t)mspan;
+    }
     const uint64_t limit = t0 + (uint64_t)q->timeout_us + hold
                          + 3u * CAM_ENGINE_MARGIN_US + 1000000u;
     while (shot_busy() && time_us_64() < limit) (void)pitrac_yield_ms(1);
@@ -3769,17 +3733,75 @@ static void cmd_shot_pat(int argc, char **argv) {
         print_custom_profile(&shot_cfg()->custom);
         return;
     }
+    if (argc >= 3 && !strcmp(argv[2], "piv")) {
+        if (argc == 3) {
+            const shot_proto_t *p = shot_proto();
+            printf("piv      : %s (gap=%lu period=%lu bg=%u fov=%lu max=%u w=%lu)\n",
+                   p->piv_mode ? "on" : "off", (unsigned long)p->piv_gap_us,
+                   (unsigned long)p->piv_period_us, (unsigned)p->piv_bg_frame,
+                   (unsigned long)p->piv_fov_mm, (unsigned)p->piv_max_frames,
+                   (unsigned long)p->piv_pulse_us);
+            return;
+        }
+        if (argc == 4) {
+            if (!strcmp(argv[3], "on"))       set_shot_param_cli("piv_mode", "1", SHOT_PF_PAT);
+            else if (!strcmp(argv[3], "off")) set_shot_param_cli("piv_mode", "0", SHOT_PF_PAT);
+            else                              bad_arg("piv", argv[3], "on|off");
+            return;
+        }
+        printf("usage: shot pat piv [on|off]\n");
+        return;
+    }
     if (argc == 4) {
         set_shot_param_cli(argv[2], argv[3], SHOT_PF_PAT);
         return;
     }
-    printf("usage: shot pat [default | custom [clear|add <g> <w>..|<w0> [g0 w1..]] | gaps [default|<mm0>..] | <name> <val>]\n");
+    printf("usage: shot pat [default | piv [on|off] | custom [clear|add <g> <w>..|<w0> [g0 w1..]] | gaps [default|<mm0>..] | <name> <val>]\n");
+}
+
+static void run_dry_multiframe(uint32_t first_us, uint32_t timeout_us,
+                               uint32_t frames, uint32_t period_us, uint32_t gap_us) {
+    shot_test_req_t q;
+    memset(&q, 0, sizeof q);
+    q.first_delay_us = first_us;
+    q.timeout_us     = timeout_us;
+    q.hold_us        = CAM_TRIG_HOLD_US;
+    if (frames > 1u) {
+        q.multi.frame_count  = (uint8_t)frames;
+        q.multi.hold0_us     = CAM_TRIG_HOLD_US;
+        q.multi.gap_us       = gap_us;
+        q.multi.hold_rest_us = period_us - gap_us;
+    }
+    printf("dry trig : %lu frames (first %lu, tmo %lu, per %lu, gap %lu us). No burst.\n",
+           (unsigned long)frames, (unsigned long)first_us, (unsigned long)timeout_us,
+           (unsigned long)period_us, (unsigned long)gap_us);
+    run_test_shot(&q);
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static void cmd_shot_test(int argc, char **argv) {
+    const shot_proto_t *p = shot_proto();
+    uint32_t frames = 3u, period_us = p->piv_period_us, gap_us = p->piv_gap_us;
+    if (argc > 5 ||
+        (argc > 2 && !parse_u32_in(argv[2], 1u, CAM_MAX_FRAMES, &frames)) ||
+        (argc > 3 && !parse_u32_in(argv[3], STROBE_PIV_PERIOD_MIN_US, STROBE_PIV_PERIOD_MAX_US, &period_us)) ||
+        (argc > 4 && !parse_u32_in(argv[4], STROBE_PIV_GAP_MIN_US, STROBE_PIV_GAP_MAX_US, &gap_us))) {
+        printf("usage: shot test [frames 1-%u] [period_us] [gap_us]\n", (unsigned)CAM_MAX_FRAMES);
+        return;
+    }
+    run_dry_multiframe(CAM_SHOT_FIRST_DELAY_US, shot_cfg()->cam_timeout_us, frames, period_us, gap_us);
 }
 
 #if defined(__GNUC__)
 __attribute__((noinline))
 #endif
 static void cmd_shot(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "test")) {
+        cmd_shot_test(argc, argv);
+        return;
+    }
     if (argc >= 2 && !strcmp(argv[1], "probe")) {
         cmd_shot_probe(argc, argv);
         return;
@@ -4229,7 +4251,7 @@ static void cmd_shot(int argc, char **argv) {
             printf("shot stage : none\n");
         }
     }
-    printf("usage      : shot [arm [live] | disarm | last | stat | cfg ... | mic ... | pat ... | param ... | probe [5..15]]\n");
+    printf("usage      : shot [arm [live] | disarm | last | stat | cfg ... | mic ... | pat ... | param ... | probe [5..15] | test [frames]]\n");
 }
 
 static void cmd_cam(int argc, char **argv) {
@@ -4268,25 +4290,24 @@ static void cmd_cam(int argc, char **argv) {
         return;
     }
     if (!strcmp(sub, "trig")) {
-        if (argc > 4 ||
+        uint32_t frames = 1u;
+        uint32_t period_us = shot_proto()->piv_period_us;
+        uint32_t gap_us    = shot_proto()->piv_gap_us;
+        if (argc > 7 ||
             (argc > 2 && !parse_u32_in(argv[2], 0u, CAM_FIRST_DELAY_MAX_US, &q.first_delay_us)) ||
-            (argc > 3 && !parse_u32_in(argv[3], CAM_TIMEOUT_MIN_US, CAM_TIMEOUT_MAX_US, &q.timeout_us))) {
-            printf("usage: cam trig [first_us 0-%u] [timeout_us %u-%u]   (NOTHING DRIVEN)\n",
-                   (unsigned)CAM_FIRST_DELAY_MAX_US, (unsigned)CAM_TIMEOUT_MIN_US,
-                   (unsigned)CAM_TIMEOUT_MAX_US);
+            (argc > 3 && !parse_u32_in(argv[3], CAM_TIMEOUT_MIN_US, CAM_TIMEOUT_MAX_US, &q.timeout_us)) ||
+            (argc > 4 && !parse_u32_in(argv[4], 1u, CAM_MAX_FRAMES, &frames)) ||
+            (argc > 5 && !parse_u32_in(argv[5], STROBE_PIV_PERIOD_MIN_US, STROBE_PIV_PERIOD_MAX_US, &period_us)) ||
+            (argc > 6 && !parse_u32_in(argv[6], STROBE_PIV_GAP_MIN_US, STROBE_PIV_GAP_MAX_US, &gap_us))) {
+            printf("usage: cam trig [first_us] [timeout_us] [frames 1-%u] [period_us] [gap_us]\n",
+                   (unsigned)CAM_MAX_FRAMES);
             return;
         }
-        q.strobe  = false;
-        q.hold_us = CAM_TRIG_HOLD_US;
-        printf("cam trig : the handshake alone: first delay %lu us, timeout %lu us, hold %u us.\n"
-               "           No burst.\n",
-               (unsigned long)q.first_delay_us, (unsigned long)q.timeout_us,
-               (unsigned)CAM_TRIG_HOLD_US);
-        run_test_shot(&q);
+        run_dry_multiframe(q.first_delay_us, q.timeout_us, frames, period_us, gap_us);
         return;
     }
     printf("ERR: '%s' is not a cam subcommand -- NOTHING WAS DONE.\n"
-           "     cam | cam shot [first_us] [m/s] [timeout_us] | cam trig [first_us] [timeout_us]\n",
+           "     cam | cam shot [first_us] [m/s] [timeout_us] | cam trig [first_us] [timeout_us] [frames] [period_us] [gap_us]\n",
            sub);
 }
 
@@ -4308,16 +4329,8 @@ static void cmd_wdog(int argc, char **argv) {
             pitrac_watchdog_enable(false);
         } else { printf("usage: wdog [on|off]\n"); return; }
     }
-    printf("watchdog : %s\n", pitrac_watchdog_enabled() ? "ARMED (1 s)" : "off");
-    printf("  OFF by default. On this board a watchdog reset is a HARD POWER CUT,\n"
-           "  not a recovery -- GPIO15 goes high-Z, R12 pulls the latch open, and\n"
-           "  whatever was being measured dies with it. See service.h.\n");
-    printf("  Live strobe mode (6c/6d) arms it itself, where a hang with current through\n"
-           "  a linear-mode FET is a genuinely different risk, and disarms it again on\n"
-           "  exit -- unless it was already armed, or you type 'wdog on' while live.\n"
-           "  Not with a Pi powered (image 1.8): there the reset would cut the Pi's\n"
-           "  power, and U5 and the PIO already bound every pulse and burst.\n");
-    printf("  'bootsel' and 'reset' disarm it themselves; you do not need to.\n");
+    printf("watchdog : %s (expiry = HARD POWER CUT via GPIO15; live mode arms it without Pi)\n",
+           pitrac_watchdog_enabled() ? "ARMED (1 s)" : "off");
 }
 
 static void cmd_led(int argc, char **argv) {

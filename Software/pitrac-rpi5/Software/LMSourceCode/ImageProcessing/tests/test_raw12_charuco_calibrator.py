@@ -27,11 +27,13 @@ from raw12_charuco_calibrator import (
     _dehomogenize_triangulated_points,
     _load_frame_gray_u8,
     _mono_intrinsics_input_digest,
+    calibrate_all_mono_stereo_world,
     calibrate_stereo_and_world,
     calibrate_stereo_extrinsics,
     calibrate_with_pose_disjoint_holdout,
     create_v2_charuco_board,
     export_distortion_result_v1,
+    main as calibrator_main,
     recalibrate_world_only,
     solve_world_registration,
     unpack_y12p_to_u16,
@@ -710,6 +712,359 @@ class TestRaw12CharucoCalibratorM5a(unittest.TestCase):
         evidence["provenance"]["source_images"].pop()
         with self.assertRaises(ValidationError):
             export_distortion_result_v1(sample_mono, evidence=evidence)
+
+    def test_solve_all_mono_stereo_world_cli_keep_intrinsics_and_fail_closed(self) -> None:
+        import json
+        import tempfile
+
+        board, _ = create_v2_charuco_board()
+        sq_px = 90
+        margin_px = 40
+        w_b = CHARUCO_SQUARES_X * sq_px + 2 * margin_px
+        h_b = CHARUCO_SQUARES_Y * sq_px + 2 * margin_px
+        board_img = board.generateImage((w_b, h_b), marginSize=margin_px, borderBits=1)
+        px_per_m = sq_px / CHARUCO_SQUARE_LEN_M
+        m_margin = margin_px / px_per_m
+        obj_corners = np.array(
+            [
+                [-m_margin, -m_margin, 0.0],
+                [CHARUCO_SQUARES_X * CHARUCO_SQUARE_LEN_M + m_margin, -m_margin, 0.0],
+                [CHARUCO_SQUARES_X * CHARUCO_SQUARE_LEN_M + m_margin, CHARUCO_SQUARES_Y * CHARUCO_SQUARE_LEN_M + m_margin, 0.0],
+                [-m_margin, CHARUCO_SQUARES_Y * CHARUCO_SQUARE_LEN_M + m_margin, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        src_pts = np.array([[0, 0], [w_b - 1, 0], [w_b - 1, h_b - 1], [0, h_b - 1]], dtype=np.float32)
+
+        K0_true = np.array([[2350.0, 0.0, 800.0], [0.0, 2350.0, 700.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        D0_true = np.array([-0.05, 0.02, 0.0, 0.0, 0.0], dtype=np.float64)
+        K1_true = np.array([[2340.0, 0.0, 795.0], [0.0, 2340.0, 705.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        D1_true = np.array([-0.04, 0.01, 0.0, 0.0, 0.0], dtype=np.float64)
+
+        # Realistic rigid vertical-baseline Board v4 stereo rig (~185 mm baseline, converging inward).
+        ang = np.deg2rad(14.0)
+        R_10_true = np.array(
+            [[1.0, 0.0, 0.0], [0.0, np.cos(ang), -np.sin(ang)], [0.0, np.sin(ang), np.cos(ang)]],
+            dtype=np.float64,
+        )
+        t_10_true = np.array([0.005, 0.185, 0.010], dtype=np.float64)
+
+        def make_remap(K: np.ndarray, D: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            gx, gy = np.meshgrid(
+                np.arange(MIRA220_WIDTH, dtype=np.float32),
+                np.arange(MIRA220_HEIGHT, dtype=np.float32),
+            )
+            pts_d = np.stack([gx.ravel(), gy.ravel()], axis=-1).reshape(-1, 1, 2)
+            pts_u = cv2.undistortPoints(pts_d, K, D, P=K).reshape(MIRA220_HEIGHT, MIRA220_WIDTH, 2)
+            return pts_u[:, :, 0].astype(np.float32), pts_u[:, :, 1].astype(np.float32)
+
+        mx0, my0 = make_remap(K0_true, D0_true)
+        mx1, my1 = make_remap(K1_true, D1_true)
+
+        def render_view(rvec: np.ndarray, tvec: np.ndarray, K: np.ndarray, mx: np.ndarray, my: np.ndarray) -> np.ndarray:
+            proj, _ = cv2.projectPoints(obj_corners, rvec, tvec, K, np.zeros(5))
+            H = cv2.getPerspectiveTransform(src_pts, proj.reshape(4, 2).astype(np.float32))
+            ideal = cv2.warpPerspective(
+                board_img,
+                H,
+                (MIRA220_WIDTH, MIRA220_HEIGHT),
+                flags=cv2.INTER_LINEAR,
+                borderMode=cv2.BORDER_CONSTANT,
+                borderValue=200,
+            )
+            return cv2.remap(ideal, mx, my, interpolation=cv2.INTER_LINEAR, borderValue=200)
+
+        def pack_u8_to_y12p(gray8: np.ndarray) -> bytes:
+            u16 = (gray8.astype(np.uint16) << 4)
+            p0 = u16[:, 0::2]
+            p1 = u16[:, 1::2]
+            packed = np.empty((gray8.shape[0], gray8.shape[1] // 2, 3), dtype=np.uint8)
+            packed[:, :, 0] = (p0 >> 4) & 0xFF
+            packed[:, :, 1] = (p1 >> 4) & 0xFF
+            packed[:, :, 2] = (p0 & 0x0F) | ((p1 & 0x0F) << 4)
+            return packed.tobytes()
+
+        poses = [
+            (0.00, 0.00, 0.00, -0.11, -0.09, 0.62),
+            (0.24, 0.16, 0.05, -0.15, -0.11, 0.66),
+            (-0.24, 0.18, -0.04, -0.07, -0.07, 0.64),
+            (0.20, -0.22, 0.08, -0.12, -0.12, 0.72),
+            (-0.22, -0.20, -0.07, -0.09, -0.06, 0.68),
+            (0.30, 0.05, 0.11, -0.14, -0.10, 0.60),
+            (-0.28, 0.08, -0.10, -0.08, -0.10, 0.69),
+            (0.05, 0.28, 0.06, -0.11, -0.13, 0.71),
+            (0.08, -0.26, -0.06, -0.13, -0.07, 0.75),
+            (0.22, 0.24, 0.14, -0.16, -0.08, 0.63),
+            (-0.24, 0.22, -0.13, -0.06, -0.11, 0.67),
+            (0.18, -0.25, 0.10, -0.10, -0.05, 0.74),
+            (-0.18, -0.24, -0.12, -0.14, -0.12, 0.65),
+            (0.26, -0.12, -0.05, -0.07, -0.08, 0.70),
+            (-0.12, 0.25, 0.09, -0.13, -0.09, 0.61),
+            (0.15, 0.10, -0.08, -0.11, -0.08, 0.57),
+        ]
+
+        with tempfile.TemporaryDirectory(prefix="pitrac_solve_all_test_") as td:
+            root = pathlib.Path(td)
+            c0_dir = root / "cam0"
+            c1_dir = root / "cam1"
+            w_dir = root / "world"
+            c0_dir.mkdir()
+            c1_dir.mkdir()
+            w_dir.mkdir()
+
+            for idx, (rx, ry, rz, tx, ty, tz) in enumerate(poses, start=1):
+                r0 = np.array([rx, ry, rz], dtype=np.float64)
+                t0 = np.array([tx, ty, tz], dtype=np.float64)
+                R0, _ = cv2.Rodrigues(r0)
+                R1 = R_10_true @ R0
+                t1 = R_10_true @ t0 + t_10_true
+                r1, _ = cv2.Rodrigues(R1)
+                im0 = render_view(r0, t0, K0_true, mx0, my0)
+                im1 = render_view(r1.reshape(3), t1, K1_true, mx1, my1)
+                (c0_dir / f"frame_{idx:04d}.raw12").write_bytes(pack_u8_to_y12p(im0))
+                (c1_dir / f"frame_{idx:04d}.raw12").write_bytes(pack_u8_to_y12p(im1))
+
+            # Add one single-camera mono-edge frame in CAM0 only (helps CAM0 mono, excluded from stereo pairs).
+            r_mono = np.array([0.10, -0.18, 0.04], dtype=np.float64)
+            t_mono = np.array([-0.18, -0.13, 0.66], dtype=np.float64)
+            (c0_dir / "frame_0099.raw12").write_bytes(pack_u8_to_y12p(render_view(r_mono, t_mono, K0_true, mx0, my0)))
+
+            # World pose (synchronized CAM0 + CAM1).
+            rw0 = np.array([0.02, -0.02, 0.01], dtype=np.float64)
+            tw0 = np.array([-0.11, -0.09, 0.66], dtype=np.float64)
+            Rw0, _ = cv2.Rodrigues(rw0)
+            Rw1 = R_10_true @ Rw0
+            tw1 = R_10_true @ tw0 + t_10_true
+            rw1, _ = cv2.Rodrigues(Rw1)
+            w0_path = w_dir / "world_cam0.raw12"
+            w1_path = w_dir / "world_cam1.raw12"
+            w0_path.write_bytes(pack_u8_to_y12p(render_view(rw0, tw0, K0_true, mx0, my0)))
+            w1_path.write_bytes(pack_u8_to_y12p(render_view(rw1.reshape(3), tw1, K1_true, mx1, my1)))
+
+            # 1) Full CLI --mode solve-all round-trip (Mono CAM0 + Mono CAM1 + Stereo + World).
+            out_all = root / "solve_all.json"
+            out_c0 = root / "c0.json"
+            out_c1 = root / "c1.json"
+            out_st = root / "st.json"
+            rc = calibrator_main([
+                "--mode", "solve-all",
+                "--cam0-dir", str(c0_dir),
+                "--cam1-dir", str(c1_dir),
+                "--world-cam0", str(w0_path),
+                "--world-cam1", str(w1_path),
+                "--cam0-i2c-bus", "10",
+                "--cam0-module-id", "mira220-0",
+                "--cam1-i2c-bus", "11",
+                "--cam1-module-id", "mira220-1",
+                "--lens-id", "6mm-f14",
+                "--focus-mark", "0.66m",
+                "--board-placement", "vertical_facing_lm",
+                "--origin-offset-world-m", "0.05,-0.02,0.01",
+                "--cam0-output", str(out_c0),
+                "--cam1-output", str(out_c1),
+                "--stereo-output", str(out_st),
+                "--output", str(out_all),
+            ])
+            self.assertEqual(rc, 0)
+            res = json.loads(out_all.read_text(encoding="utf-8"))
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["all_validated"])
+            self.assertEqual(res["status"], "validated")
+            self.assertIsNone(res["failed_stage"])
+            self.assertEqual(res["summary"]["cam0_frames"], 17)
+            self.assertEqual(res["summary"]["cam1_frames"], 16)
+            self.assertEqual(res["summary"]["stereo_pairs"], 16)
+            self.assertLessEqual(res["summary"]["cam0_holdout_rms_px"], 0.50)
+            self.assertLessEqual(res["summary"]["cam1_holdout_rms_px"], 0.50)
+            self.assertLessEqual(res["summary"]["stereo_holdout_rms_px"], 0.50)
+            self.assertLessEqual(res["summary"]["world_3d_rms_mm"], 3.0)
+            self.assertAlmostEqual(res["summary"]["baseline_mm"], float(np.linalg.norm(t_10_true)) * 1000.0, delta=4.0)
+            self.assertTrue(out_c0.is_file() and out_c1.is_file() and out_st.is_file())
+
+            # Every solved artifact must clear strict v2_calibration_importer validation.
+            v_c0 = validate_v2_intrinsics_payload(res["cam0_mono"], expected_camera_role="CAM0")
+            v_c1 = validate_v2_intrinsics_payload(res["cam1_mono"], expected_camera_role="CAM1")
+            v_st = validate_v2_stereo_payload(res["stereo_world"])
+            self.assertEqual(v_c0["status"], "validated")
+            self.assertEqual(v_c1["status"], "validated")
+            self.assertEqual(v_st["status"], "validated")
+
+            # 2) --keep-intrinsics path reuses locked intrinsics and validates stereo + world.
+            out_keep = root / "solve_keep.json"
+            rc_keep = calibrator_main([
+                "--mode", "solve-all",
+                "--keep-intrinsics",
+                "--cam0-intrinsics", str(out_c0),
+                "--cam1-intrinsics", str(out_c1),
+                "--cam0-dir", str(c0_dir),
+                "--cam1-dir", str(c1_dir),
+                "--world-cam0", str(w0_path),
+                "--world-cam1", str(w1_path),
+                "--board-placement", "mat_flat",
+                "--output", str(out_keep),
+            ])
+            self.assertEqual(rc_keep, 0)
+            res_keep = json.loads(out_keep.read_text(encoding="utf-8"))
+            self.assertTrue(res_keep["all_validated"])
+            self.assertTrue(res_keep["keep_intrinsics"])
+            self.assertEqual(res_keep["stereo_world"]["board_placement"], "mat_flat")
+
+            # 3) Corrupted world pose (blank image) fails closed with exit code 2, no stage outputs written.
+            bad_w0 = w_dir / "bad_world.raw12"
+            bad_w0.write_bytes(pack_u8_to_y12p(np.full((MIRA220_HEIGHT, MIRA220_WIDTH), 30, dtype=np.uint8)))
+            out_bad = root / "solve_bad.json"
+            bad_st_out = root / "bad_st.json"
+            rc_bad = calibrator_main([
+                "--mode", "solve-all",
+                "--keep-intrinsics",
+                "--cam0-intrinsics", str(out_c0),
+                "--cam1-intrinsics", str(out_c1),
+                "--cam0-dir", str(c0_dir),
+                "--cam1-dir", str(c1_dir),
+                "--world-cam0", str(bad_w0),
+                "--world-cam1", str(w1_path),
+                "--stereo-output", str(bad_st_out),
+                "--output", str(out_bad),
+            ])
+            self.assertEqual(rc_bad, 2)
+            res_bad = json.loads(out_bad.read_text(encoding="utf-8"))
+            self.assertFalse(res_bad["all_validated"])
+            self.assertEqual(res_bad["status"], "fitted")
+            self.assertEqual(res_bad["failed_stage"], "world_registration")
+            self.assertIn("World Pose", res_bad["weak_regions"][0])
+            self.assertFalse(bad_st_out.exists())
+
+            # 4) Unvalidated locked intrinsics fail closed cleanly.
+            bad_intr = dict(res["cam0_mono"])
+            bad_intr["status"] = "fitted"
+            res_bad_lock = calibrate_all_mono_stereo_world(
+                cam0_dir=c0_dir,
+                cam1_dir=c1_dir,
+                world_cam0=w0_path,
+                world_cam1=w1_path,
+                keep_intrinsics=True,
+                cam0_intrinsics=bad_intr,
+                cam1_intrinsics=res["cam1_mono"],
+            )
+            self.assertFalse(res_bad_lock["all_validated"])
+            self.assertEqual(res_bad_lock["failed_stage"], "locked_intrinsics")
+
+            # Locked intrinsics from the DB carry a top-level pose_disjoint
+            # witness; a "validated" label alone cannot override bad RMS.
+            args = dict(cam0_dir=c0_dir, cam1_dir=c1_dir, world_cam0=w0_path,
+                        world_cam1=w1_path, keep_intrinsics=True,
+                        cam0_intrinsics=v_c0, cam1_intrinsics=v_c1)
+            for limit in ({"holdout_rms_limit_px": 0.51}, {"max_world_3d_rms_mm": 3.01}):
+                rejected = calibrate_all_mono_stereo_world(**args, **limit)
+                self.assertFalse(rejected["all_validated"])
+                self.assertEqual(rejected["failed_stage"], "validation")
+            invalid_lock = dict(v_c0, holdout_rms_px=0.51)
+            rejected = calibrate_all_mono_stereo_world(**dict(args, cam0_intrinsics=invalid_lock))
+            self.assertEqual(rejected["failed_stage"], "locked_intrinsics")
+            self.assertTrue(rejected["weak_regions"])
+
+            bad_w0.write_bytes(b"truncated")
+            truncated = calibrate_all_mono_stereo_world(**dict(args, world_cam0=bad_w0))
+            self.assertFalse(truncated["all_validated"])
+            self.assertEqual(truncated["failed_stage"], "world_registration")
+            self.assertIn("World Pose", truncated["weak_regions"][0])
+
+    def test_dim_raw12_affine_normalization_calibrates_and_ignores_dark_noise(self) -> None:
+        import tempfile
+        from raw12_charuco_calibrator import detect_charuco_corners_with_ids, u16_to_linear_u8
+
+        board, detector = create_v2_charuco_board()
+        sq_px, margin_px = 90, 40
+        w_b = CHARUCO_SQUARES_X * sq_px + 2 * margin_px
+        h_b = CHARUCO_SQUARES_Y * sq_px + 2 * margin_px
+        board_img = board.generateImage((w_b, h_b), marginSize=margin_px, borderBits=1)
+        K_true = np.array([[2350.0, 0.0, 800.0], [0.0, 2350.0, 700.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        px_per_m = sq_px / CHARUCO_SQUARE_LEN_M
+        m_margin = margin_px / px_per_m
+        obj_corners = np.array(
+            [
+                [-m_margin, -m_margin, 0.0],
+                [CHARUCO_SQUARES_X * CHARUCO_SQUARE_LEN_M + m_margin, -m_margin, 0.0],
+                [CHARUCO_SQUARES_X * CHARUCO_SQUARE_LEN_M + m_margin, CHARUCO_SQUARES_Y * CHARUCO_SQUARE_LEN_M + m_margin, 0.0],
+                [-m_margin, CHARUCO_SQUARES_Y * CHARUCO_SQUARE_LEN_M + m_margin, 0.0],
+            ],
+            dtype=np.float64,
+        )
+        src_pts = np.array([[0, 0], [w_b - 1, 0], [w_b - 1, h_b - 1], [0, h_b - 1]], dtype=np.float32)
+
+        def pack_u16_y12p(u16: np.ndarray) -> bytes:
+            u16c = np.clip(u16, 0, 4095).astype(np.uint16)
+            p0 = u16c[:, 0::2]
+            p1 = u16c[:, 1::2]
+            packed = np.empty((u16c.shape[0], u16c.shape[1] // 2, 3), dtype=np.uint8)
+            packed[:, :, 0] = (p0 >> 4) & 0xFF
+            packed[:, :, 1] = (p1 >> 4) & 0xFF
+            packed[:, :, 2] = (p0 & 0x0F) | ((p1 & 0x0F) << 4)
+            return packed.tobytes()
+
+        poses = [
+            (0.00, 0.00, 0.00, -0.11, -0.08, 0.56),
+            (0.24, 0.14, 0.05, -0.15, -0.10, 0.60),
+            (-0.24, 0.16, -0.04, -0.07, -0.06, 0.58),
+            (0.20, -0.20, 0.08, -0.12, -0.11, 0.64),
+            (-0.22, -0.18, -0.07, -0.09, -0.05, 0.62),
+            (0.30, 0.05, 0.11, -0.14, -0.09, 0.57),
+            (-0.28, 0.08, -0.10, -0.08, -0.09, 0.61),
+            (0.05, 0.28, 0.06, -0.11, -0.12, 0.63),
+            (0.08, -0.26, -0.06, -0.13, -0.06, 0.66),
+            (0.22, 0.22, 0.14, -0.16, -0.07, 0.57),
+            (-0.24, 0.20, -0.13, -0.06, -0.10, 0.60),
+            (0.18, -0.24, 0.10, -0.10, -0.04, 0.65),
+            (-0.18, -0.22, -0.11, -0.14, -0.11, 0.59),
+            (0.26, -0.12, -0.05, -0.07, -0.07, 0.62),
+            (-0.12, 0.24, 0.09, -0.13, -0.08, 0.58),
+        ]
+
+        with tempfile.TemporaryDirectory(prefix="pitrac_dim_raw12_") as td:
+            td_p = pathlib.Path(td)
+            loaded_frames = []
+            for i, (rx, ry, rz, tx, ty, tz) in enumerate(poses):
+                rvec = np.array([rx, ry, rz], dtype=np.float64)
+                tvec = np.array([tx, ty, tz], dtype=np.float64)
+                proj, _ = cv2.projectPoints(obj_corners, rvec, tvec, K_true, np.zeros(5))
+                H = cv2.getPerspectiveTransform(src_pts, proj.reshape(4, 2).astype(np.float32))
+                ideal = cv2.warpPerspective(
+                    board_img, H, (MIRA220_WIDTH, MIRA220_HEIGHT), flags=cv2.INTER_LINEAR, borderValue=15
+                )
+                # Dim 12-bit strobe-lit frame: black squares ~180 DN, white squares ~450 DN (raw >>4 is ~11..28!).
+                u16_dim = (180.0 + (ideal.astype(np.float32) / 255.0) * 270.0).astype(np.uint16)
+                raw_path = td_p / f"dim_{i:04d}.raw12"
+                raw_path.write_bytes(pack_u16_y12p(u16_dim))
+
+                # u16_to_linear_u8 remains pure backward-compatible >>4 shift.
+                if i == 0:
+                    np.testing.assert_array_equal(u16_to_linear_u8(u16_dim), (u16_dim >> 4).astype(np.uint8))
+
+                loaded = _load_frame_gray_u8(raw_path)
+                self.assertIsNotNone(loaded)
+                found = detect_charuco_corners_with_ids(loaded, board, detector, min_corners=12)
+                self.assertIsNotNone(found, f"Dim .raw12 frame {i} failed corner detection")
+                self.assertGreaterEqual(len(found[0]), 40, f"Expected >=40 corners on dim frame {i}, got {len(found[0])}")
+                loaded_frames.append(loaded)
+
+            # Full pose-disjoint mono calibration over dim .raw12 frames must validate cleanly!
+            res = calibrate_with_pose_disjoint_holdout(
+                loaded_frames,
+                camera_role="CAM0",
+                physical_witness={"i2c_bus": 10, "module_id": "m0", "lens_id": "6mm", "focus_mark": "F3"},
+            )
+            self.assertEqual(res["status"], "validated")
+            self.assertLessEqual(res["holdout_validation"]["rms_px"], 0.50)
+
+            # Empty/dark noise frame (~150 +- 10 DN, span < 80 DN) must NOT be stretched into noise or false corners!
+            rng = np.random.default_rng(42)
+            noise_u16 = np.clip(rng.normal(150.0, 10.0, size=(MIRA220_HEIGHT, MIRA220_WIDTH)), 120, 180).astype(np.uint16)
+            noise_path = td_p / "dark_noise.raw12"
+            noise_path.write_bytes(pack_u16_y12p(noise_u16))
+            noise_u8 = _load_frame_gray_u8(noise_path)
+            self.assertIsNotNone(noise_u8)
+            self.assertLessEqual(int(noise_u8.max()), 15)
+            self.assertIsNone(detect_charuco_corners_with_ids(noise_u8, board, detector, min_corners=4))
 
 
 if __name__ == "__main__":

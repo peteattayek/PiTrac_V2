@@ -25,25 +25,46 @@ struct CandidateFit {
 };
 
 void EnumerateAssignments(
-    size_t n_obs,
-    size_t n_pulses,
+    const std::vector<PulseMatchObservation>& observations,
+    const std::vector<ScheduledPulse>& scheduled_pulses,
     int max_interior_skips,
+    int max_total_interior_skips,
+    int total_skips_used,
     size_t start_idx,
     std::vector<size_t>& current,
     std::vector<std::vector<size_t>>& out) {
 
+    const size_t n_obs = observations.size();
+    const size_t n_pulses = scheduled_pulses.size();
     if (current.size() == n_obs) {
         out.push_back(current);
         return;
     }
-    const size_t remaining_obs = n_obs - current.size();
-    const size_t max_next = current.empty()
-        ? (n_pulses - remaining_obs)
-        : std::min<size_t>(n_pulses - remaining_obs, current.back() + 1u + static_cast<size_t>(max_interior_skips));
+    const size_t obs_pos = current.size();
+    const uint8_t want_frame = observations[obs_pos].frame_index;
+    const size_t remaining_obs = n_obs - obs_pos;
+    size_t max_next = n_pulses - remaining_obs;
+    if (!current.empty()) {
+        const int gap_cap = std::max(0, max_interior_skips);
+        const int remaining_total_skips = (max_total_interior_skips >= 0)
+            ? std::max(0, max_total_interior_skips - total_skips_used)
+            : gap_cap;
+        const int max_gap_skips = std::min(gap_cap, remaining_total_skips);
+        const size_t room = max_next - (current.back() + 1u);
+        max_next = current.back() + 1u + std::min(room, static_cast<size_t>(max_gap_skips));
+    }
 
     for (size_t i = start_idx; i <= max_next; ++i) {
+        if (scheduled_pulses[i].frame_index != want_frame) {
+            continue;
+        }
+        const int skips_here = current.empty()
+            ? 0
+            : static_cast<int>(i - current.back() - 1u);
         current.push_back(i);
-        EnumerateAssignments(n_obs, n_pulses, max_interior_skips, i + 1u, current, out);
+        EnumerateAssignments(
+            observations, scheduled_pulses, max_interior_skips, max_total_interior_skips,
+            total_skips_used + skips_here, i + 1u, current, out);
         current.pop_back();
     }
 }
@@ -359,13 +380,13 @@ double ComputeXYBallisticRmsMm(
 }  // namespace
 
 PulseMatchResult MatchPulsesPhysical3D(
-    const std::vector<Vec3d>& observations_world_m,
+    const std::vector<PulseMatchObservation>& observations,
     const std::vector<ScheduledPulse>& scheduled_pulses,
     const PulseMatchConfig& cfg,
     std::optional<double> v_beam_diagnostic_mps) {
 
     PulseMatchResult out{};
-    const size_t n_obs = observations_world_m.size();
+    const size_t n_obs = observations.size();
     const size_t n_pulses = scheduled_pulses.size();
 
     if (n_obs < 2 || n_pulses < n_obs) {
@@ -374,19 +395,38 @@ PulseMatchResult MatchPulsesPhysical3D(
         return out;
     }
 
-    // Verify scheduled pulse midpoints are strictly increasing
+    // Verify scheduled pulse midpoints are strictly increasing and frame indices non-decreasing
     for (size_t i = 1; i < n_pulses; ++i) {
         if (scheduled_pulses[i].NominalMidpointUs() <= scheduled_pulses[i - 1].NominalMidpointUs()) {
             out.status = PulseMatchStatus::kInsufficientData;
             out.reason = "Scheduled pulse midpoints are not strictly increasing";
             return out;
         }
+        if (scheduled_pulses[i].frame_index < scheduled_pulses[i - 1].frame_index) {
+            out.status = PulseMatchStatus::kInsufficientData;
+            out.reason = "Scheduled pulse frame indices are not non-decreasing";
+            return out;
+        }
+    }
+    for (size_t i = 1; i < n_obs; ++i) {
+        if (observations[i].frame_index < observations[i - 1].frame_index) {
+            out.status = PulseMatchStatus::kInsufficientData;
+            out.reason = "Observation frame indices are not non-decreasing";
+            return out;
+        }
+    }
+
+    std::vector<Vec3d> observations_world_m;
+    observations_world_m.reserve(n_obs);
+    for (const auto& ob : observations) {
+        observations_world_m.push_back(ob.world_m);
     }
 
     std::vector<std::vector<size_t>> assignments;
     std::vector<size_t> cur;
     cur.reserve(n_obs);
-    EnumerateAssignments(n_obs, n_pulses, cfg.max_interior_skips, 0, cur, assignments);
+    EnumerateAssignments(
+        observations, scheduled_pulses, cfg.max_interior_skips, cfg.max_total_interior_skips, 0, 0, cur, assignments);
     if (assignments.empty()) {
         out.status = PulseMatchStatus::kInsufficientData;
         out.reason = "No feasible pulse-to-observation assignment";
@@ -433,7 +473,34 @@ PulseMatchResult MatchPulsesPhysical3D(
     const double span_us = best.rel_dt_us.back() - best.rel_dt_us.front();
     out.observed_span_us = span_us;
 
-    if (best.rms_mm > cfg.max_rms_residual_mm) {
+    out.z_rms_ballistic_mm = Compute1DZBallisticRmsMm(
+        observations_world_m, dt_s, best.p0_m[2], best.v0_mps[2], cfg.gravity_mps2);
+    double z0_lin = 0.0, vz_lin = 0.0;
+    FitLinearZ(observations_world_m, dt_s, z0_lin, vz_lin, out.z_rms_linear_mm);
+    const double T_s = span_us * 1e-6;
+    const double gravity_drop_mm = 0.5 * cfg.gravity_mps2 * T_s * T_s * 1000.0;
+    const double horiz = std::hypot(best.v0_mps[0], best.v0_mps[1]);
+    const bool mat_roll = n >= 3u && gravity_drop_mm >= cfg.min_roll_gravity_drop_mm &&
+        out.z_rms_linear_mm <= 0.5 * out.z_rms_ballistic_mm &&
+        (out.z_rms_ballistic_mm - out.z_rms_linear_mm) >= 0.4 &&
+        std::abs(vz_lin) <= std::max(0.15, 0.05 * horiz);
+
+    // A flat 87 fps putt can exceed 4 mm RMS solely from fitting free fall.
+    // Only when the frames fix the assignment independently of that fit, gate
+    // the rolling model's actual 3D residual. Keep the bounce veto below.
+    const bool frame_resolved_roll = mat_roll && assignments.size() == 1u &&
+        observations.front().frame_index != observations.back().frame_index;
+    if (frame_resolved_roll && !(horiz > 0.2 && horiz < 130.0)) {
+        // Do not let the gravity term in the discarded airborne fit supply
+        // the minimum speed for a stationary object seen in every frame.
+        out.status = PulseMatchStatus::kResidualTooHigh;
+        out.reason = "No physically plausible rolling speed";
+        return out;
+    }
+    const double model_rms_mm = frame_resolved_roll
+        ? std::hypot(ComputeXYBallisticRmsMm(observations_world_m, dt_s, best), out.z_rms_linear_mm)
+        : best.rms_mm;
+    if (model_rms_mm > cfg.max_rms_residual_mm) {
         if (n >= 3u) {
             const double xy_rms_mm = ComputeXYBallisticRmsMm(observations_world_m, dt_s, best);
             double z_bal = 0.0, jump = 0.0, z_bounce = 0.0;
@@ -455,8 +522,9 @@ PulseMatchResult MatchPulsesPhysical3D(
             }
         }
         out.status = PulseMatchStatus::kResidualTooHigh;
-        out.rms_residual_mm = best.rms_mm;
-        out.reason = "Best ballistic 3D RMS residual exceeds gate";
+        out.rms_residual_mm = model_rms_mm;
+        out.reason = frame_resolved_roll ? "Rolling 3D RMS residual exceeds gate"
+                                         : "Best ballistic 3D RMS residual exceeds gate";
         return out;
     }
 
@@ -496,11 +564,6 @@ PulseMatchResult MatchPulsesPhysical3D(
         return out;
     }
 
-    out.z_rms_ballistic_mm = Compute1DZBallisticRmsMm(
-        observations_world_m, dt_s, best.p0_m[2], best.v0_mps[2], cfg.gravity_mps2);
-    double z0_lin = 0.0, vz_lin = 0.0;
-    FitLinearZ(observations_world_m, dt_s, z0_lin, vz_lin, out.z_rms_linear_mm);
-
     if (n >= 3u) {
         double z_bal = 0.0, jump = 0.0, z_bounce = 0.0;
         const bool bounced = EvaluateInteriorBounce(
@@ -523,28 +586,23 @@ PulseMatchResult MatchPulsesPhysical3D(
     out.relative_dt_us = best.rel_dt_us;
     out.p0_m = best.p0_m;
     out.velocity_mps = best.v0_mps;
-    out.rms_residual_mm = best.rms_mm;
+    out.rms_residual_mm = model_rms_mm;
 
     const double vx = best.v0_mps[0];
     const double vy = best.v0_mps[1];
     const double vz = best.v0_mps[2];
-    const double horiz = std::hypot(vx, vy);
     out.speed_mps = std::sqrt(vx * vx + vy * vy + vz * vz);
     out.vla_deg = std::atan2(vz, horiz) * (180.0 / kPi);
 
     if (n >= 2u) {
-        const double T_s = span_us * 1e-6;
-        const double gravity_drop_mm = 0.5 * cfg.gravity_mps2 * T_s * T_s * 1000.0;
         const double vla_lin_deg = std::atan2(vz_lin, horiz) * (180.0 / kPi);
         const double vla_gravity_shift_deg = std::abs(out.vla_deg - vla_lin_deg);
-        if (n >= 3u && gravity_drop_mm >= cfg.min_roll_gravity_drop_mm &&
-            out.z_rms_linear_mm <= 0.5 * out.z_rms_ballistic_mm &&
-            (out.z_rms_ballistic_mm - out.z_rms_linear_mm) >= 0.4 &&
-            std::abs(vz_lin) <= std::max(0.15, 0.05 * horiz)) {
+        if (mat_roll) {
             out.trajectory_model = TrajectoryModel::kMatRolling;
             out.vla_supported = false;
             out.speed_mps = horiz;
             out.velocity_mps[2] = vz_lin;
+            if (frame_resolved_roll) out.p0_m[2] = z0_lin;
             out.vla_deg = 0.0;
         } else if (std::abs(vz_lin) <= std::max(0.25, 0.06 * horiz) &&
                    (n == 2u || out.z_rms_linear_mm <= std::max(1.5, 1.5 * cfg.position_uncertainty_mm)) &&
@@ -604,6 +662,20 @@ PulseMatchResult MatchPulsesPhysical3D(
         }
     }
     return out;
+}
+
+PulseMatchResult MatchPulsesPhysical3D(
+    const std::vector<Vec3d>& observations_world_m,
+    const std::vector<ScheduledPulse>& scheduled_pulses,
+    const PulseMatchConfig& cfg,
+    std::optional<double> v_beam_diagnostic_mps) {
+
+    std::vector<PulseMatchObservation> obs;
+    obs.reserve(observations_world_m.size());
+    for (const auto& pt : observations_world_m) {
+        obs.push_back(PulseMatchObservation{pt, 0});
+    }
+    return MatchPulsesPhysical3D(obs, scheduled_pulses, cfg, v_beam_diagnostic_mps);
 }
 
 }  // namespace golf_sim::v4

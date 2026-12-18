@@ -396,6 +396,13 @@ static const shot_proto_t k_proto_default = {
     .mic_iron_v       = 35.0f,
     .mic_wedge_v      = 20.0f,
     .mic_short_v      = 20.0f,
+    .piv_mode         = 1u,
+    .piv_bg_frame     = 1u,
+    .piv_max_frames   = STROBE_PIV_MAX_FRAMES_DEFAULT,
+    .piv_gap_us       = STROBE_PIV_GAP_DEFAULT_US,
+    .piv_period_us    = STROBE_PIV_PERIOD_DEFAULT_US,
+    .piv_fov_mm       = STROBE_PIV_FOV_DEFAULT_MM,
+    .piv_pulse_us     = STROBE_PIV_PULSE_DEFAULT_US,
 };
 
 #define PF_DESC(nm, fld, ty, fl, lo_v, hi_v) \
@@ -438,6 +445,13 @@ static const shot_param_desc_t k_param_descs[] = {
     PF_DESC("mic_iron_v",       mic_iron_v,       SHOT_PT_F32,         SHOT_PF_PAT,  5.0f,    90.0f),
     PF_DESC("mic_wedge_v",      mic_wedge_v,      SHOT_PT_F32,         SHOT_PF_PAT,  5.0f,    90.0f),
     PF_DESC("mic_short_v",      mic_short_v,      SHOT_PT_F32,         SHOT_PF_PAT,  5.0f,    90.0f),
+    PF_DESC("piv_mode",         piv_mode,         SHOT_PT_U8,          SHOT_PF_PAT,  0.0f,     1.0f),
+    PF_DESC("piv_gap_us",       piv_gap_us,       SHOT_PT_U32,         SHOT_PF_PAT, 60.0f,   500.0f),
+    PF_DESC("piv_period_us",    piv_period_us,    SHOT_PT_U32,         SHOT_PF_PAT,11200.0f,25000.0f),
+    PF_DESC("piv_bg_frame",     piv_bg_frame,     SHOT_PT_U8,          SHOT_PF_PAT,  0.0f,     1.0f),
+    PF_DESC("piv_fov_mm",       piv_fov_mm,       SHOT_PT_U32,         SHOT_PF_PAT,150.0f,   600.0f),
+    PF_DESC("piv_max_frames",   piv_max_frames,   SHOT_PT_U8,          SHOT_PF_PAT,  2.0f,    16.0f),
+    PF_DESC("piv_pulse_us",     piv_pulse_us,     SHOT_PT_U32,         SHOT_PF_PAT,  5.0f,    40.0f),
 };
 #undef PF_DESC
 
@@ -1149,7 +1163,37 @@ static void record_disarm(shot_disarm_reason_t reason, uint16_t base_code) {
     s_last_disarm.base_code  = base_code;
 }
 
-static bool build_mic_backup_profile(shot_mic_backup_pat_t pat, strobe_profile_t *out);
+static void fill_multiframe_cfg(strobe_multiframe_cfg_t *c) {
+    ensure_proto_init();
+    c->gap_us     = s_proto.piv_gap_us;
+    c->period_us  = s_proto.piv_period_us;
+    c->fov_mm     = s_proto.piv_fov_mm;
+    c->pulse_us   = s_proto.piv_pulse_us;
+    c->max_frames = s_proto.piv_max_frames;
+    c->bg_frame   = (s_proto.piv_bg_frame != 0u);
+}
+
+static void sync_cam_hold_from_frame_plan(void) {
+    if (s_cur.frame_plan.frame_count > 1u) {
+        s_cur.cam_req.hold_us = s_cur.frame_plan.hold0_us
+            + (uint32_t)(s_cur.frame_plan.frame_count - 1u) * (uint32_t)s_cur.frame_plan.frame_period_us;
+    } else {
+        s_cur.cam_req.hold_us = strobe_profile_duration_us(&s_cur.profile) + CAM_HOLD_MARGIN_US;
+        strobe_frame_plan_single(s_cur.cam_req.hold_us, 1u, &s_cur.frame_plan);
+    }
+}
+
+static bool plan_piv_auto(bool fixed, float v_mps, strobe_profile_t *prof, strobe_frame_plan_t *fp) {
+    strobe_multiframe_cfg_t mf;
+    fill_multiframe_cfg(&mf);
+    const strobe_plan_err_t pe = fixed
+        ? strobe_plan_multiframe_fixed(&mf, prof, fp)
+        : strobe_plan_multiframe(v_mps, &mf, prof, fp);
+    return pe == STROBE_PLAN_OK;
+}
+
+static bool build_mic_backup_profile(shot_mic_backup_pat_t pat, strobe_profile_t *out,
+                                     strobe_frame_plan_t *fp_out);
 
 static uint8_t mic_pat_to_prof_req(shot_mic_backup_pat_t pat) {
     switch (pat) {
@@ -1198,6 +1242,7 @@ static void init_provenance_defaults(shot_result_t *r) {
     r->arm_beam_cfg_pm = r->arm_beam_applied_pm = r->trig_beam_applied_pm = UINT16_MAX;
     r->mic_rise_us = UINT16_MAX;
     r->mic_onset_t_ms = r->warmup_ms = r->trigger_latency_us = r->analysis_us = r->recovery_ms = UINT32_MAX;
+    r->frame_plan.bg_frame_index = 0xFFu;
 }
 
 static void init_cur_provenance_defaults(void) {
@@ -1215,7 +1260,7 @@ static bool arm_required_profiles_valid(void) {
         if (s_cfg.mic_mode == SHOT_MIC_ONLY) {
             // IDLE only. Keep the validated charge for the SETTLING readiness
             // check; a trigger starts a fresh s_cur before analysis.
-            if (!build_mic_backup_profile(s_cfg.mic_backup_pat, &s_cur.profile)) return false;
+            if (!build_mic_backup_profile(s_cfg.mic_backup_pat, &s_cur.profile, NULL)) return false;
         }
     }
     return true;
@@ -1571,6 +1616,7 @@ bool shot_probe_start(uint32_t width_us, shot_probe_err_t *err_out, uint32_t *wa
     s_cur.req.strobe           = true;
     s_cur.cam_req.timeout_us   = s_cfg.cam_timeout_us;
     s_cur.cam_req.hold_us      = s_proto.probe_hold_us;
+    strobe_frame_plan_single(s_cur.cam_req.hold_us, 1u, &s_cur.frame_plan);
     s_cur.trigger_source       = (uint8_t)SHOT_TRIG_SRC_PROBE;
     s_cur.profile_requested    = (uint8_t)SHOT_PROF_REQ_PROBE;
     s_cur.profile_executed     = (uint8_t)SHOT_PROF_EXEC_PROBE;
@@ -1648,46 +1694,64 @@ uint32_t shot_adc_blocked_discarded(void) {
     return s_adc_fsm.blocked_discarded;
 }
 
-// 1.72-B: Build a validated, speed-independent fallback strobe profile for the
+// 1.72-B / 1.80: Build a validated, speed-independent fallback strobe profile for the
 // configured club acoustic-backup pattern (strictly within all live strobe limits).
-static bool build_mic_backup_profile(shot_mic_backup_pat_t pat, strobe_profile_t *out) {
+static bool build_mic_backup_profile(shot_mic_backup_pat_t pat, strobe_profile_t *out,
+                                     strobe_frame_plan_t *fp_out) {
     if (!out) return false;
     ensure_proto_init();
+    strobe_frame_plan_t fp;
+    memset(&fp, 0, sizeof fp);
+    fp.bg_frame_index = 0xFFu;
     bool ok = false;
-    switch (pat) {
-    case SHOT_MIC_PAT_DRIVER:
-        ok = (strobe_build_upstream(STROBE_UPSTREAM_DRIVER, s_proto.driver_w, out) == STROBE_BURST_OK);
-        break;
-    case SHOT_MIC_PAT_IRON:
-    case SHOT_MIC_PAT_MIXED:
-        shot_fill_pattern_cfg(&s_pat_cfg, STROBE_PAT_MIXED);
-        ok = (strobe_build_pattern(&s_pat_cfg, s_proto.mic_iron_v, &s_pat_res) == STROBE_PLAN_OK);
-        if (ok) *out = s_pat_res.profile;
-        break;
-    case SHOT_MIC_PAT_WEDGE:
-        shot_fill_pattern_cfg(&s_pat_cfg, STROBE_PAT_MIXED);
-        ok = (strobe_build_pattern(&s_pat_cfg, s_proto.mic_wedge_v, &s_pat_res) == STROBE_PLAN_OK);
-        if (ok) *out = s_pat_res.profile;
-        break;
-    case SHOT_MIC_PAT_SHORT:
-        shot_fill_pattern_cfg(&s_pat_cfg, STROBE_PAT_SHORT);
-        s_pat_cfg.count = s_proto.mic_short_count;
-        ok = (strobe_build_pattern(&s_pat_cfg, s_proto.mic_short_v, &s_pat_res) == STROBE_PLAN_OK);
-        if (ok) *out = s_pat_res.profile;
-        break;
-    case SHOT_MIC_PAT_PUTTER:
-        ok = (strobe_build_upstream(STROBE_UPSTREAM_PUTTER, s_proto.putter_w, out) == STROBE_BURST_OK);
-        break;
-    case SHOT_MIC_PAT_CUSTOM:
+
+    if (pat == SHOT_MIC_PAT_CUSTOM) {
         if (!shot_custom_valid()) return false;
         *out = s_cfg.custom;
         strobe_profile_finalize(out);
         ok = true;
-        break;
-    default:
+    } else if (s_proto.piv_mode != 0u) {
+        if (pat >= SHOT_MIC_PAT__COUNT) return false;
+        // Acoustic triggers have no measured speed, including MIC_PAT_PUTTER.
+        // Only the optical UPSTREAM_PUTTER selection uses the movie schedule.
+        ok = plan_piv_auto(true, 0.0f, out, &fp);
+    } else {
+        switch (pat) {
+        case SHOT_MIC_PAT_DRIVER:
+            ok = (strobe_build_upstream(STROBE_UPSTREAM_DRIVER, s_proto.driver_w, out) == STROBE_BURST_OK);
+            break;
+        case SHOT_MIC_PAT_IRON:
+        case SHOT_MIC_PAT_MIXED:
+            shot_fill_pattern_cfg(&s_pat_cfg, STROBE_PAT_MIXED);
+            ok = (strobe_build_pattern(&s_pat_cfg, s_proto.mic_iron_v, &s_pat_res) == STROBE_PLAN_OK);
+            if (ok) *out = s_pat_res.profile;
+            break;
+        case SHOT_MIC_PAT_WEDGE:
+            shot_fill_pattern_cfg(&s_pat_cfg, STROBE_PAT_MIXED);
+            ok = (strobe_build_pattern(&s_pat_cfg, s_proto.mic_wedge_v, &s_pat_res) == STROBE_PLAN_OK);
+            if (ok) *out = s_pat_res.profile;
+            break;
+        case SHOT_MIC_PAT_SHORT:
+            shot_fill_pattern_cfg(&s_pat_cfg, STROBE_PAT_SHORT);
+            s_pat_cfg.count = s_proto.mic_short_count;
+            ok = (strobe_build_pattern(&s_pat_cfg, s_proto.mic_short_v, &s_pat_res) == STROBE_PLAN_OK);
+            if (ok) *out = s_pat_res.profile;
+            break;
+        case SHOT_MIC_PAT_PUTTER:
+            ok = (strobe_build_upstream(STROBE_UPSTREAM_PUTTER, s_proto.putter_w, out) == STROBE_BURST_OK);
+            break;
+        default:
+            return false;
+        }
+    }
+    if (!ok || strobe_validate_live_profile(out, (uint32_t)STROBE_SW_MAX_US) != STROBE_BURST_OK) {
         return false;
     }
-    return ok && (strobe_validate_live_profile(out, (uint32_t)STROBE_SW_MAX_US) == STROBE_BURST_OK);
+    if (fp.frame_count <= 1u) {
+        strobe_frame_plan_single(strobe_profile_duration_us(out) + CAM_HOLD_MARGIN_US, 1u, &fp);
+    }
+    if (fp_out) *fp_out = fp;
+    return true;
 }
 
 // Stop both engines now: the trigger to SIO low, the burst stopped with GPIO25
@@ -1763,16 +1827,36 @@ bool shot_test_start(const shot_test_req_t *req, shot_result_t *out) {
     s_cur.arm_beam_applied_pm  = shot_beam_applied_duty_permille();
     s_cur.trig_beam_applied_pm = s_cur.arm_beam_applied_pm;
 
-    // The handshake's hold covers the whole burst: it starts 4-5 us after FIRE
-    // and ends before its IRQ0, which strobe_burst_duration_us() already counts.
+    // The handshake's hold covers the whole burst (or multi-frame DRY test sequence).
+    const cam_multi_t *use_multi = (req->multi.frame_count > 1u) ? &req->multi : NULL;
     s_cur.cam_req.first_delay_us = req->first_delay_us;
     s_cur.cam_req.timeout_us     = req->timeout_us;
-    s_cur.cam_req.hold_us        = req->strobe
-                                 ? strobe_burst_duration_us(&req->burst) + CAM_HOLD_MARGIN_US
-                                 : req->hold_us;
     cam_plan_t plan;
-    s_cur.plan_err = cam_plan_make(&s_cur.cam_req, clock_get_hz(clk_sys), &plan);
-    if (s_cur.plan_err != CAM_PLAN_OK) goto refused;
+    if (use_multi) {
+        // The test CLI is trigger-only in multi-frame mode. A uniform burst
+        // has no frame assignments and may straddle a dark gap. Never truncate
+        // a cadence to fit LINK_SHOT_FRAMES or publish an invalid frame count.
+        const uint64_t per = (uint64_t)use_multi->gap_us + (uint64_t)use_multi->hold_rest_us;
+        if (req->strobe || per > UINT16_MAX) {
+            s_cur.plan_err = CAM_PLAN_HOLD;
+            goto refused;
+        }
+        s_cur.plan_err = cam_plan_make_multi(&s_cur.cam_req, use_multi, clock_get_hz(clk_sys), &plan);
+        if (s_cur.plan_err != CAM_PLAN_OK) goto refused;
+        s_cur.cam_req.hold_us = use_multi->hold0_us + (use_multi->frame_count - 1u) * (uint32_t)per;
+        s_cur.frame_plan.frame_count     = use_multi->frame_count;
+        s_cur.frame_plan.frame_gap_us    = (uint16_t)use_multi->gap_us;
+        s_cur.frame_plan.frame_period_us = (uint16_t)per;
+        s_cur.frame_plan.hold0_us        = use_multi->hold0_us;
+        s_cur.frame_plan.hold_rest_us    = use_multi->hold_rest_us;
+    } else {
+        s_cur.cam_req.hold_us = req->strobe
+                              ? strobe_burst_duration_us(&req->burst) + CAM_HOLD_MARGIN_US
+                              : req->hold_us;
+        s_cur.plan_err = cam_plan_make(&s_cur.cam_req, clock_get_hz(clk_sys), &plan);
+        if (s_cur.plan_err != CAM_PLAN_OK) goto refused;
+        strobe_frame_plan_single(s_cur.cam_req.hold_us, req->strobe ? 1u : 0u, &s_cur.frame_plan);
+    }
 
     // The strobe engine first, holding at its gate; then the camera, whose FIRE
     // opens it. In that order nothing can be missed: a FIRE before the gate was
@@ -1877,6 +1961,7 @@ static void step_cam_wait(void) {
 
     strobe_gated_t g = STROBE_GATED_IDLE;
     if (s_cur.req.strobe) g = strobe_gated_poll(&s_cur.strobe);
+    camera_service_tx();
 
     // The strobe engine ended while the camera still waits: the rail, safe-off,
     // a fault, continuous live supervision loss, or a live ring abort took it down.
@@ -1912,6 +1997,9 @@ static void step_firing(void) {
     }
 
     strobe_gated_t g = strobe_gated_poll(&s_cur.strobe);
+    // Top up PIO1 multi-frame TX FIFO right after strobe_gated_poll() (including
+    // Phase A -> Phase B freeze & strobe_live_measure_window() handoff).
+    camera_service_tx();
 
     // The camera has finished its hold -- so it passed its FIRE long ago -- and
     // the gate is still shut: the FIRE did not reach the strobe engine.
@@ -1939,7 +2027,7 @@ static void step_firing(void) {
             end_shot(SHOT_END_FIRED);
             return;
         }
-        // The burst is over; the hold still runs (by CAM_HOLD_MARGIN_US). Wait.
+        // The burst is over; the remaining hold (including any BG frame) still runs.
     }
     if (past_deadline()) engine_fault();
 }
@@ -1961,6 +2049,13 @@ static bool first_delay_target_us_s64(float speed_mps, uint32_t first_slot_offse
     return true;
 }
 
+// Shared interval-consistency scratch (mutually exclusive callers; keeps 208 B
+// strobe_profile_t off Core 0 stack without duplicating static BSS).
+static strobe_pattern_result_t s_iv_probe;
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
 static bool plan_interval_consistent(const strobe_pattern_cfg_t *pcfg,
                                      const detect_shot_refined_t *ref,
                                      const strobe_pattern_result_t *nom,
@@ -1975,7 +2070,7 @@ static bool plan_interval_consistent(const strobe_pattern_cfg_t *pcfg,
         return false;
     }
 
-    static strobe_pattern_result_t probe;
+    strobe_pattern_result_t *const probe = &s_iv_probe;
     const uint32_t max_wdiff_us  = s_proto.iv_wdiff_us;
     const int64_t  max_tdiff_us  = (int64_t)s_proto.iv_tdiff_us;
 
@@ -2024,40 +2119,40 @@ static bool plan_interval_consistent(const strobe_pattern_cfg_t *pcfg,
             float v_eval = (float)b + 0.5f;
             if (v_eval < v_lo) v_eval = v_lo;
             if (v_eval > v_hi) v_eval = v_hi;
-            if (strobe_build_pattern(pcfg, v_eval, &probe) != STROBE_PLAN_OK ||
-                probe.used_fallback || probe.profile.count != nom->profile.count) {
+            if (strobe_build_pattern(pcfg, v_eval, probe) != STROBE_PLAN_OK ||
+                probe->used_fallback || probe->profile.count != nom->profile.count) {
                 return false;
             }
         }
 
-        if (strobe_build_pattern(pcfg, v_lo, &probe) != STROBE_PLAN_OK ||
-            probe.used_fallback || probe.profile.count != nom->profile.count) {
+        if (strobe_build_pattern(pcfg, v_lo, probe) != STROBE_PLAN_OK ||
+            probe->used_fallback || probe->profile.count != nom->profile.count) {
             return false;
         }
-        off_lo = probe.first_slot_offset_us;
-        if (strobe_build_pattern(pcfg, v_hi, &probe) != STROBE_PLAN_OK ||
-            probe.used_fallback || probe.profile.count != nom->profile.count) {
+        off_lo = probe->first_slot_offset_us;
+        if (strobe_build_pattern(pcfg, v_hi, probe) != STROBE_PLAN_OK ||
+            probe->used_fallback || probe->profile.count != nom->profile.count) {
             return false;
         }
-        off_hi = probe.first_slot_offset_us;
+        off_hi = probe->first_slot_offset_us;
     } else if (pcfg->mode == STROBE_PAT_SHORT || pcfg->mode == STROBE_PAT_MIXED) {
-        if (strobe_build_pattern(pcfg, v_lo, &probe) != STROBE_PLAN_OK ||
-            probe.profile.count != nom->profile.count) {
+        if (strobe_build_pattern(pcfg, v_lo, probe) != STROBE_PLAN_OK ||
+            probe->profile.count != nom->profile.count) {
             return false;
         }
-        off_lo = probe.first_slot_offset_us;
+        off_lo = probe->first_slot_offset_us;
         for (uint32_t i = 0u; i < nom->profile.count; i++) {
-            const uint32_t wa = probe.profile.width_us[i];
+            const uint32_t wa = probe->profile.width_us[i];
             const uint32_t wb = nom->profile.width_us[i];
             if (((wa >= wb) ? (wa - wb) : (wb - wa)) > max_wdiff_us) return false;
         }
-        if (strobe_build_pattern(pcfg, v_hi, &probe) != STROBE_PLAN_OK ||
-            probe.profile.count != nom->profile.count) {
+        if (strobe_build_pattern(pcfg, v_hi, probe) != STROBE_PLAN_OK ||
+            probe->profile.count != nom->profile.count) {
             return false;
         }
-        off_hi = probe.first_slot_offset_us;
+        off_hi = probe->first_slot_offset_us;
         for (uint32_t i = 0u; i < nom->profile.count; i++) {
-            const uint32_t wa = probe.profile.width_us[i];
+            const uint32_t wa = probe->profile.width_us[i];
             const uint32_t wb = nom->profile.width_us[i];
             if (((wa >= wb) ? (wa - wb) : (wb - wa)) > max_wdiff_us) return false;
         }
@@ -2145,6 +2240,130 @@ static void apply_built_pattern_provenance(bool is_clip_plan, float clip_v_plan)
     }
 }
 
+static bool launch_interval_consistent(const detect_shot_refined_t *ref) {
+    if (!ref) return false;
+    ensure_proto_init();
+    const float v_lo  = ref->speed_lo_mps;
+    const float v_hi  = ref->speed_hi_mps;
+    const float v_nom = ref->speed_mps;
+    if (!isfinite(v_lo) || !isfinite(v_hi) || v_lo <= 0.0f ||
+        v_lo > v_nom || v_nom > v_hi) {
+        return false;
+    }
+    // Below 2 m/s there is no speed-based deadline. A range crossing
+    // that threshold cannot certify a consistent launch policy.
+    if (v_lo < STROBE_V_MIN_MPS) return v_hi < STROBE_V_MIN_MPS;
+    int64_t t_lo = 0, t_hi = 0;
+    if (!first_delay_target_us_s64(v_lo, 0u, &t_lo) ||
+        !first_delay_target_us_s64(v_hi, 0u, &t_hi)) {
+        return false;
+    }
+    const int64_t tdiff = (t_lo >= t_hi) ? (t_lo - t_hi) : (t_hi - t_lo);
+    return tdiff <= (int64_t)s_proto.iv_tdiff_us;
+}
+
+static bool plan_interval_consistent_piv(const strobe_multiframe_cfg_t *mf,
+                                         const detect_shot_refined_t *ref,
+                                         const strobe_frame_plan_t *nom) {
+    if (!mf || !ref || !launch_interval_consistent(ref)) return false;
+    // Preserve V140-F1: two legal profiles need not be equivalent. Check
+    // pulse count, assignment and width at both ends of the speed interval.
+    // The extra chip pulse at 12 m/s and the change to fast PIV at 18 m/s
+    // can mask count changes; the 7 m/s boundary changes the straddle gap.
+    const float lo = ref->speed_lo_mps, hi = ref->speed_hi_mps;
+    if ((lo < 7.0f && hi >= 7.0f) || (lo < 12.0f && hi >= 12.0f) ||
+        (lo < 18.0f && hi >= 18.0f)) return false;
+    strobe_frame_plan_t probe_fp;
+    for (unsigned i = 0u; i < 2u; ++i) {
+        const strobe_profile_t *p = &s_iv_probe.profile;
+        if (strobe_plan_multiframe(i ? hi : lo, mf, &s_iv_probe.profile, &probe_fp) != STROBE_PLAN_OK ||
+            p->count != s_pat_res.profile.count ||
+            memcmp(probe_fp.pulse_frame_idx, nom->pulse_frame_idx, p->count) != 0) return false;
+        // PIV uses a uniform width within each train.
+        const uint32_t a = p->width_us[0], b = s_pat_res.profile.width_us[0];
+        if ((a > b ? a - b : b - a) > s_proto.iv_wdiff_us) return false;
+    }
+    return true;
+}
+
+#if defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static bool plan_optical_for_speed(float v_plan, bool check_interval, bool is_clip_plan,
+                                   uint32_t *first_slot_offset_out) {
+    if (first_slot_offset_out) *first_slot_offset_out = 0u;
+    memset(&s_cur.frame_plan, 0, sizeof s_cur.frame_plan);
+    s_cur.frame_plan.bg_frame_index = 0xFFu;
+
+    if (s_proto.piv_mode != 0u) {
+        const strobe_pattern_mode_t m = s_cfg.pattern_mode;
+        const bool is_lut_putt = (m == STROBE_PAT_LUT &&
+                                  v_plan >= s_proto.putter_vmin && v_plan < s_proto.putter_vmax);
+        if (m == STROBE_PAT_SHORT || is_lut_putt || m == STROBE_PAT_UPSTREAM) {
+            const bool is_up_putt = (s_proto.upstream_kind == (uint8_t)STROBE_UPSTREAM_PUTTER);
+            const bool fixed = (m == STROBE_PAT_UPSTREAM && !is_up_putt);
+            const float v_use = (m == STROBE_PAT_UPSTREAM) ? 2.5f : v_plan;
+            strobe_frame_plan_t fp;
+            if (!plan_piv_auto(fixed, v_use, &s_pat_res.profile, &fp)) return false;
+
+            if (check_interval && !is_lut_putt) {
+                strobe_multiframe_cfg_t mf;
+                fill_multiframe_cfg(&mf);
+                const bool iv_ok = (m == STROBE_PAT_SHORT)
+                    ? plan_interval_consistent_piv(&mf, &s_cur.refined, &fp)
+                    : launch_interval_consistent(&s_cur.refined);
+                if (!iv_ok) { s_cur.interval_rejected = true; return false; }
+            }
+            s_cur.profile    = s_pat_res.profile;
+            s_cur.frame_plan = fp;
+            s_cur.lut_bin    = STROBE_LUT_NO_BIN;
+            if (is_lut_putt) {
+                const strobe_lut_bin_t *e = strobe_lut_get(s_cfg.hand, (uint32_t)floorf(v_plan));
+                const uint8_t fl = e ? e->flags : STROBE_LUT_F_MISSING;
+                s_cur.lut_flags        = fl;
+                s_cur.used_fallback    = true;
+                s_cur.profile_executed = (uint8_t)SHOT_PROF_EXEC_UPSTREAM_PUTTER;
+                s_cur.fallback_reason  = (fl & STROBE_LUT_F_MISSING)
+                                       ? (uint8_t)SHOT_FB_LUT_MISSING_BIN
+                                       : (uint8_t)SHOT_FB_LUT_FLAGGED_BIN;
+            } else {
+                s_cur.lut_flags        = STROBE_LUT_F_OK;
+                s_cur.used_fallback    = false;
+                s_cur.fallback_reason  = (uint8_t)SHOT_FB_NONE;
+                s_cur.profile_executed = (m == STROBE_PAT_SHORT) ? (uint8_t)SHOT_PROF_EXEC_SHORT
+                    : (is_up_putt ? (uint8_t)SHOT_PROF_EXEC_UPSTREAM_PUTTER
+                                  : (uint8_t)SHOT_PROF_EXEC_UPSTREAM_DRIVER);
+                if (is_clip_plan && m == STROBE_PAT_SHORT) {
+                    s_cur.clip_plan_used      = true;
+                    s_cur.clip_plan_speed_mps = v_plan;
+                }
+            }
+            return true;
+        }
+    }
+
+    shot_fill_pattern_cfg(&s_pat_cfg, s_cfg.pattern_mode);
+    if (strobe_build_pattern(&s_pat_cfg, v_plan, &s_pat_res) == STROBE_PLAN_OK) {
+        uint8_t interval_bad_flags = STROBE_LUT_F_OK;
+        if (check_interval && !s_pat_res.used_fallback &&
+            !plan_interval_consistent(&s_pat_cfg, &s_cur.refined, &s_pat_res, &interval_bad_flags)) {
+            s_cur.lut_flags         = (interval_bad_flags != STROBE_LUT_F_OK)
+                                    ? interval_bad_flags : s_pat_res.lut_flags;
+            s_cur.interval_rejected = true;
+            return false;
+        }
+        if (s_pat_res.used_fallback && s_proto.piv_mode != 0u) {
+            strobe_frame_plan_t fp;
+            if (plan_piv_auto(true, 0.0f, &s_pat_res.profile, &fp)) s_cur.frame_plan = fp;
+        }
+        if (first_slot_offset_out) *first_slot_offset_out = s_pat_res.first_slot_offset_us;
+        apply_built_pattern_provenance(is_clip_plan, v_plan);
+        return true;
+    }
+    s_cur.lut_flags = s_pat_res.lut_flags;
+    return false;
+}
+
 static void step_analysing(void) {
     if (s_stage_tracking && s_stage_last_exit_us > 0u) {
         stage_end(&s_cur_stage.loop_gap_us, s_stage_last_exit_us);
@@ -2222,7 +2441,8 @@ static void step_analysing(void) {
             s_cur.profile_requested   = mic_pat_to_prof_req(s_cur.mic_backup_pat);
             s_cur.first_delay_time_ref = (uint8_t)SHOT_DELAY_REF_MIC_ONSET;
             const uint64_t t_pln0 = time_us_64();
-            const bool mic_pat_ok = build_mic_backup_profile(s_cur.mic_backup_pat, &s_cur.profile);
+            const bool mic_pat_ok = build_mic_backup_profile(s_cur.mic_backup_pat,
+                                                             &s_cur.profile, &s_cur.frame_plan);
             if (!mic_pat_ok) {
                 stage_end(&s_cur_stage.plan_us, t_pln0);
                 s_cur.profile_executed = (uint8_t)SHOT_PROF_EXEC_NONE;
@@ -2234,7 +2454,11 @@ static void step_analysing(void) {
                 end_shot(SHOT_END_REFUSED);
                 return;
             }
-            s_cur.profile_executed   = mic_pat_to_prof_exec(s_cur.mic_backup_pat);
+            // Fixed PIV is the same driver schedule as the optical fallback;
+            // retain the requested club separately, not as an executed movie.
+            s_cur.profile_executed   = s_cur.frame_plan.frame_count > 1u
+                                     ? (uint8_t)SHOT_PROF_EXEC_UPSTREAM_DRIVER
+                                     : mic_pat_to_prof_exec(s_cur.mic_backup_pat);
             s_cur.fallback_reason    = is_only ? (uint8_t)SHOT_FB_NONE
                                                : (uint8_t)SHOT_FB_MIC_BACKUP_GRACE;
             // The streaming onset pre-dates the service pass which accepted
@@ -2246,7 +2470,7 @@ static void step_analysing(void) {
             s_plan_target_fire_us    = 0u;
             s_cur.req.strobe         = true;
             s_cur.cam_req.timeout_us = s_cfg.cam_timeout_us;
-            s_cur.cam_req.hold_us    = strobe_profile_duration_us(&s_cur.profile) + CAM_HOLD_MARGIN_US;
+            sync_cam_hold_from_frame_plan();
             stage_end(&s_cur_stage.plan_us, t_pln0);
             s_plan_ready             = true;
         } else {
@@ -2330,8 +2554,8 @@ static void step_analysing(void) {
             //   - Default SHOT_CLIP_FALLBACK uses the fixed D4/D8 driver fallback.
             //   - SHOT_CLIP_HYBRID uses a derated 4:1 plan only when speed_valid &&
             //     clip_frac <= clip_max_pct; SHOT_CLIP_ESTIMATE whenever speed_valid.
-            //   - First-pulse speed-based delay stays conservative (delay_us = 0) on
-            //     all saturated shots regardless of clip_mode.
+            //   - No speed-based delay on saturated shots. PIV still observes
+            //     CAM_PIV_MIN_FIRST_US at the camera launch boundary.
             s_cur.interval_rejected = true;
             bool allow_clip_plan = false;
             if (s_cur.refined.speed_valid && s_cfg.clip_mode == SHOT_CLIP_ESTIMATE) {
@@ -2345,52 +2569,27 @@ static void step_analysing(void) {
                 const float v_plan = s_cur.refined.speed_mps *
                                      (float)(100u - (uint32_t)s_cfg.clip_derate_pct) / 100.0f;
                 if (isfinite(v_plan) && v_plan > 0.0f) {
-                    shot_fill_pattern_cfg(&s_pat_cfg, s_cfg.pattern_mode);
-                    if (strobe_build_pattern(&s_pat_cfg, v_plan, &s_pat_res) == STROBE_PLAN_OK) {
-                        apply_built_pattern_provenance(true, v_plan);
-                        plan_ok = true;
-                    } else {
-                        s_cur.lut_flags = s_pat_res.lut_flags;
-                    }
+                    plan_ok = plan_optical_for_speed(v_plan, false, true, NULL);
                 }
             }
         } else if (s_cur.refined.speed_valid && !sat_unknown) {
             // Single-stage planning (N1: ordering overlaps refine + pattern
             // planning with ADC_MODE_BURST's measured 200 us baseline startup).
-            shot_fill_pattern_cfg(&s_pat_cfg, s_cfg.pattern_mode);
-            if (strobe_build_pattern(&s_pat_cfg, s_cur.refined.speed_mps, &s_pat_res) == STROBE_PLAN_OK) {
-                uint8_t interval_bad_flags = STROBE_LUT_F_OK;
-                if (!s_pat_res.used_fallback &&
-                    !plan_interval_consistent(&s_pat_cfg, &s_cur.refined, &s_pat_res, &interval_bad_flags)) {
-                    s_cur.lut_flags         = (interval_bad_flags != STROBE_LUT_F_OK)
-                                            ? interval_bad_flags : s_pat_res.lut_flags;
-                    s_cur.interval_rejected = true;
-                } else {
-                    first_slot_offset_us = s_pat_res.first_slot_offset_us;
-                    apply_built_pattern_provenance(false, 0.0f);
-                    plan_ok = true;
-                }
-            } else {
-                s_cur.lut_flags = s_pat_res.lut_flags;
-            }
+            plan_ok = plan_optical_for_speed(s_cur.refined.speed_mps, true, false,
+                                             &first_slot_offset_us);
         } else if (!sat_unknown && s_cfg.pattern_mode == STROBE_PAT_UPSTREAM) {
             // Deliberate speed-independent upstream selection (driver or putter).
-            shot_fill_pattern_cfg(&s_pat_cfg, STROBE_PAT_UPSTREAM);
-            if (strobe_build_pattern(&s_pat_cfg, 30.0f, &s_pat_res) == STROBE_PLAN_OK) {
-                s_cur.profile          = s_pat_res.profile;
-                s_cur.used_fallback    = false;
-                s_cur.profile_executed = (s_pat_cfg.upstream_kind == STROBE_UPSTREAM_PUTTER)
-                                       ? (uint8_t)SHOT_PROF_EXEC_UPSTREAM_PUTTER
-                                       : (uint8_t)SHOT_PROF_EXEC_UPSTREAM_DRIVER;
-                s_cur.fallback_reason  = (uint8_t)SHOT_FB_DELIBERATE_UPSTREAM;
-                plan_ok                = true;
-            }
+            plan_ok = plan_optical_for_speed(30.0f, false, false, NULL);
+            if (plan_ok) s_cur.fallback_reason = (uint8_t)SHOT_FB_DELIBERATE_UPSTREAM;
         }
 
         if (!plan_ok) {
             bool low_putt = false;
             bool window_clip_putt = false;
             bool short_slow_chip = false;
+            float v_cmp_putt = 2.5f;
+            memset(&s_cur.frame_plan, 0, sizeof s_cur.frame_plan);
+            s_cur.frame_plan.bg_frame_index = 0xFFu;
             // 1.74/1.75 (Rev 06): Slow-putter and slow-chip fallbacks require
             // KNOWN_CLEAN saturation history; OBSERVED_CLIPPED and UNKNOWN both
             // take the conservative upstream driver fallback.
@@ -2399,6 +2598,7 @@ static void step_analysing(void) {
                 if (s_cfg.pattern_mode == STROBE_PAT_LUT && s_cur.refined.speed_valid) {
                     low_putt = (s_cur.refined.speed_mps >= s_proto.putter_vmin &&
                                 s_cur.refined.speed_mps < s_proto.putter_vmax);
+                    if (low_putt) v_cmp_putt = s_cur.refined.speed_mps;
                 } else if ((s_cfg.pattern_mode == STROBE_PAT_LUT ||
                             s_cfg.pattern_mode == STROBE_PAT_SHORT) &&
                            !s_cur.refined.speed_valid &&
@@ -2408,7 +2608,7 @@ static void step_analysing(void) {
                         detect_path_mm() > 0.0f) {
                         // 1.73/1.74/1.75: Genuinely unsaturated (KNOWN_CLEAN) slow putt exceeded
                         // the 30.72 ms ARMED snapshot ring; route via Schmitt transit width
-                        // to the 6-pulse putter schedule (LUT and SHORT modes).
+                        // to the putter schedule (87 fps movie in piv_mode=1, 6-pulse in piv_mode=0).
                         const float v_cmp = (detect_path_mm() * 1000.0f) /
                                             (float)s_cur.det_ev.cmp_transit_us;
                         if (isfinite(v_cmp) &&
@@ -2416,16 +2616,21 @@ static void step_analysing(void) {
                             v_cmp < s_proto.putter_vmax) {
                             low_putt = true;
                             window_clip_putt = true;
+                            v_cmp_putt = v_cmp < STROBE_PIV_V_MIN_MPS ? STROBE_PIV_V_MIN_MPS : v_cmp;
                         }
                     } else if (s_cfg.pattern_mode == STROBE_PAT_SHORT &&
                                (s_cur.refined.quality & DQ_WINDOW_CLIP) == 0u &&
                                s_cur.det_ev.cmp_transit_us >= 5000u) {
-                        // 1.75 (FW-2): Non-clipped slow wedge-chip fallback in SHORT mode
-                        // uses configured SHORT spacing/width/count at 10.0 m/s to avoid
-                        // overlapping upstream driver pulses while preserving fallback provenance.
-                        shot_fill_pattern_cfg(&s_pat_cfg, STROBE_PAT_SHORT);
-                        if (strobe_build_pattern(&s_pat_cfg, 10.0f, &s_pat_res) == STROBE_PLAN_OK) {
-                            s_cur.profile          = s_pat_res.profile;
+                        // 1.75/1.80 (FW-2): Non-clipped slow wedge-chip fallback in SHORT mode.
+                        bool chip_ok = false;
+                        if (s_proto.piv_mode != 0u) {
+                            chip_ok = plan_piv_auto(false, 10.0f, &s_cur.profile, &s_cur.frame_plan);
+                        } else {
+                            shot_fill_pattern_cfg(&s_pat_cfg, STROBE_PAT_SHORT);
+                            chip_ok = (strobe_build_pattern(&s_pat_cfg, 10.0f, &s_pat_res) == STROBE_PLAN_OK);
+                            if (chip_ok) s_cur.profile = s_pat_res.profile;
+                        }
+                        if (chip_ok) {
                             s_cur.used_fallback    = true;
                             s_cur.lut_bin          = STROBE_LUT_NO_BIN;
                             s_cur.profile_executed = (uint8_t)SHOT_PROF_EXEC_SHORT;
@@ -2436,9 +2641,15 @@ static void step_analysing(void) {
                 }
             }
             if (!short_slow_chip) {
-                const strobe_upstream_kind_t fb_kind = low_putt ? STROBE_UPSTREAM_PUTTER : STROBE_UPSTREAM_DRIVER;
-                const uint32_t fb_w = low_putt ? s_proto.putter_w : s_proto.driver_w;
-                if (strobe_build_upstream(fb_kind, fb_w, &s_cur.profile) != STROBE_BURST_OK) {
+                bool fb_ok = false;
+                if (s_proto.piv_mode != 0u && s_cfg.pattern_mode != STROBE_PAT_CUSTOM) {
+                    fb_ok = plan_piv_auto(!low_putt, v_cmp_putt, &s_cur.profile, &s_cur.frame_plan);
+                } else {
+                    const strobe_upstream_kind_t fb_kind = low_putt ? STROBE_UPSTREAM_PUTTER : STROBE_UPSTREAM_DRIVER;
+                    const uint32_t fb_w = low_putt ? s_proto.putter_w : s_proto.driver_w;
+                    fb_ok = (strobe_build_upstream(fb_kind, fb_w, &s_cur.profile) == STROBE_BURST_OK);
+                }
+                if (!fb_ok) {
                     stage_end(&s_cur_stage.plan_us, t_pln0);
                     s_cur.profile_executed = (uint8_t)SHOT_PROF_EXEC_NONE;
                     if (s_shot_live) strobe_live_burst_abort();
@@ -2488,7 +2699,7 @@ static void step_analysing(void) {
 
         s_cur.req.strobe         = true;
         s_cur.cam_req.timeout_us = s_cfg.cam_timeout_us;
-        s_cur.cam_req.hold_us    = strobe_profile_duration_us(&s_cur.profile) + CAM_HOLD_MARGIN_US;
+        sync_cam_hold_from_frame_plan();
         stage_end(&s_cur_stage.plan_us, t_pln0);
         s_plan_ready             = true;
         }
@@ -2732,6 +2943,17 @@ static void step_analysing(void) {
         }
     }
 
+    // Check the effective timeout AFTER live budget clamping but BEFORE
+    // booking any charge: a shorter window cannot expose frame 0 safely.
+    if (s_cur.frame_plan.frame_count > 1u && s_cur.cam_req.timeout_us < CAM_PIV_MIN_FIRST_US) {
+        if (s_live_burst_started) strobe_live_burst_abort();
+        s_live_burst_started = false;
+        s_cur.plan_err = CAM_PLAN_TIMEOUT;
+        s_cur.cam_start = CAM_START_DELAY_EXCEEDS_TIMEOUT;
+        end_shot(SHOT_END_REFUSED);
+        return;
+    }
+
     // V131-F6: Arm the gated strobe (non-blocking direct FIFO push + pre-armed
     // hardware burst stop) BEFORE reading the trigger-boundary clock.
     const uint64_t t_ac0 = time_us_64();
@@ -2763,9 +2985,18 @@ static void step_analysing(void) {
         s_cur.gate = strobe_gated_cancel(&s_cur.strobe);
         ac_fail = SHOT_END_ABORTED;
     } else {
-        s_cur.plan_err  = CAM_PLAN_OK;
-        s_cur.cam_start = camera_start_for_deadline(
-            s_cur.cam_req.timeout_us, s_cur.cam_req.hold_us, clock_get_hz(clk_sys),
+        s_cur.plan_err = CAM_PLAN_OK;
+        cam_multi_t cm;
+        const cam_multi_t *cm_ptr = NULL;
+        if (s_cur.frame_plan.frame_count > 1u) {
+            cm.frame_count  = s_cur.frame_plan.frame_count;
+            cm.hold0_us     = s_cur.frame_plan.hold0_us;
+            cm.gap_us       = s_cur.frame_plan.frame_gap_us;
+            cm.hold_rest_us = s_cur.frame_plan.hold_rest_us;
+            cm_ptr          = &cm;
+        }
+        s_cur.cam_start = camera_start_multi_for_deadline(
+            s_cur.cam_req.timeout_us, s_cur.cam_req.hold_us, cm_ptr, clock_get_hz(clk_sys),
             s_plan_has_deadline, s_plan_target_fire_us,
             s_shot_live ? shot_live_pre_enable_ok : NULL,
             s_shot_live ? (void *)&s_cur.cam_req.timeout_us : NULL,
@@ -3939,7 +4170,7 @@ shot_sup_err_t shot_sup_begin(const shot_sup_begin_req_t *req,
     if (trig_mode == SHOT_MIC_ONLY) {
         if (beam_enabled()) { err = SHOT_SUP_E_DUTY_MISMATCH; goto refused; }
         strobe_profile_t chk;
-        if (!build_mic_backup_profile(mic_pat, &chk)) { err = SHOT_SUP_E_CUSTOM_INVALID; goto refused; }
+        if (!build_mic_backup_profile(mic_pat, &chk, NULL)) { err = SHOT_SUP_E_CUSTOM_INVALID; goto refused; }
     }
 
     // Apply requested mode/mic pattern into runtime shot config.

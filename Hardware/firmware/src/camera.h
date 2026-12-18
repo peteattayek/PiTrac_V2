@@ -89,6 +89,25 @@ cam_start_t camera_start_for_deadline(uint32_t timeout_us, uint32_t hold_us,
                                       bool *out_late,
                                       uint64_t *out_trig_us);
 
+// 1.80: Multi-frame variant of camera_start_for_deadline(). When `multi` is
+// NULL or `multi->frame_count <= 1`, behaves identically to 1-frame. Otherwise
+// leave at least 80 us trigger-to-FIRE before the first gated PIV pulse.
+#define CAM_PIV_MIN_FIRST_US 80u
+cam_start_t camera_start_multi_for_deadline(uint32_t timeout_us, uint32_t hold_us,
+                                            const cam_multi_t *multi,
+                                            uint32_t sys_hz,
+                                            bool has_deadline, uint64_t target_fire_us,
+                                            cam_pre_enable_fn_t pre_enable_ok,
+                                            void *pre_enable_ctx,
+                                            cam_plan_err_t *out_plan_err,
+                                            uint32_t *out_actual_delay_us,
+                                            bool *out_late,
+                                            uint64_t *out_trig_us);
+
+// Top up PIO1 SM0 TX FIFO with queued multi-frame segment words while active.
+// Called automatically by camera_poll() and explicitly around Phase A->B handoff.
+void camera_service_tx(void);
+
 // The trigger driven by hand (`gpio 10 <0|1>`; the 7a static loopback check).
 // LOW is always admitted: it stops any handshake and leaves GPIO10 SIO low
 // (camera_safe_off()). HIGH is admitted by the same rules as a handshake -- the

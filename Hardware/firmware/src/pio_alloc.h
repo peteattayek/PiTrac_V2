@@ -56,7 +56,7 @@
 #define PIO_SM_I2S        1u      // Phase 5, GPIO4/5/6 -- planned, no firmware
 
 // --- Block 1: base 0. The camera handshake (Phase 7, ARCHITECTURE.md A3). ---
-// cam_handshake.pio is 29 instructions, so it has the block to itself. Its
+// cam_handshake.pio is 32 instructions (exact 32/32 fit in PIO1). Its
 // FIRE reaches the strobe engine through `irq prev`, which names the block
 // numbered one below: PIO1 -> PIO0. pio_alloc_init() checks that relation.
 #define PIO_BLK_CAMERA    pio1

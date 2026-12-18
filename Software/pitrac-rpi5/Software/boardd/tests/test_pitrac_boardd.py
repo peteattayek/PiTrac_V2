@@ -1223,7 +1223,7 @@ class TestPitracBoarddM1(unittest.TestCase):
             self.assertEqual(len(d["pulses"]), 3)
             self.assertEqual(
                 d["pulses"][1],
-                {"t_rise_us": 789, "width_us": 10, "peak_ma": 0, "unwatched": False},
+                {"t_rise_us": 789, "width_us": 10, "peak_ma": 0, "unwatched": False, "frame_index": 0},
             )
             self.assertEqual(d["host_generation"], 1)
 
@@ -1368,10 +1368,13 @@ class TestPitracBoarddM1(unittest.TestCase):
             self.assertTrue(rep["ok"])
             d = rep["data"]
             self.assertTrue(d["live"])
-            self.assertEqual(d["pulses"][0], {"t_rise_us": 0, "width_us": 9, "peak_ma": 9015, "unwatched": False})
+            self.assertEqual(
+                d["pulses"][0],
+                {"t_rise_us": 0, "width_us": 9, "peak_ma": 9015, "unwatched": False, "frame_index": 0},
+            )
             self.assertEqual(
                 d["pulses"][2],
-                {"t_rise_us": 35000, "width_us": 9, "peak_ma": 0xFFFF, "unwatched": True},
+                {"t_rise_us": 35000, "width_us": 9, "peak_ma": 0xFFFF, "unwatched": True, "frame_index": 0},
             )
 
             # Disarm, take SUPERVISED_CAL, run `strobe live off` -> invalidates live attestation!
@@ -1486,6 +1489,46 @@ class TestPitracBoarddM1(unittest.TestCase):
                 self.assertTrue(core.leases.reconcile_required)
             board63.cli_overrides["strobe live"] = "live     : OFF -- last ended: cli"
             self.assertTrue(core.handle_request(conn_c, {"op": "reconcile"})["ok"])
+
+            # Fine +1%..+3% staircase steps are permitted after verified pulses, while
+            # jumping > +3%, repeating/reversing, skipping 30%, or exceeding 42% remain refused!
+            conn_d = PeerIdentity(uid=1002, gid=1002, pid=2003, role=PeerRole.WEB, conn_id=4)
+            self.assertTrue(core.handle_request(conn_d, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})["ok"])
+            board63.cli_overrides["strobe live off"] = "live OFF: gate 0, engine stopped\n"
+            board63.cli_overrides["strobe live"] = "live     : OFF -- last ended: cli\n"
+            self.assertTrue(core.handle_request(conn_d, {"op": "run_supervised_cli", "params": {"command": "strobe live on confirm"}})["ok"])
+            def step_d(cmd: str) -> Dict[str, Any]:
+                return core.handle_request(conn_d, {"op": "run_supervised_cli", "params": {"command": cmd}})
+            board63.cli_overrides["strobe pulse 20"] = "  2.500 A plateau, peak 2.700 A\n"
+            self.assertTrue(step_d("strobe gate 0")["ok"])
+            for pct in (3, 6, 9, 12, 15, 18, 21, 24, 27, 29):
+                self.assertTrue(step_d("strobe pulse 20")["ok"])
+                self.assertTrue(step_d(f"strobe gate {pct}")["ok"])
+            self.assertTrue(step_d("strobe pulse 20")["ok"])
+            # Cannot skip over 30% (29 -> 31 or 29 -> 32)!
+            self.assertEqual(step_d("strobe gate 31")["error"], "STAIRCASE_STOPPED")
+            self.assertEqual(step_d("strobe gate 32")["error"], "STAIRCASE_STOPPED")
+            # Must land on 30%, pulse with >= 0.1 A load proof, then +1% fine steps succeed!
+            self.assertTrue(step_d("strobe gate 30")["ok"])
+            self.assertEqual(step_d("strobe gate 31")["error"], "STAIRCASE_STOPPED")
+            self.assertTrue(step_d("strobe pulse 20")["ok"])
+            self.assertTrue(step_d("strobe gate 33")["ok"])
+            self.assertTrue(step_d("strobe pulse 20")["ok"])
+            self.assertEqual(step_d("strobe gate 37")["error"], "STAIRCASE_STOPPED")  # +4% refused
+            self.assertEqual(step_d("strobe gate 33")["error"], "STAIRCASE_STOPPED")  # repeat refused
+            self.assertEqual(step_d("strobe gate 32")["error"], "STAIRCASE_STOPPED")  # reverse refused
+            self.assertTrue(step_d("strobe gate 34")["ok"])
+            self.assertTrue(step_d("strobe pulse 20")["ok"])
+            self.assertTrue(step_d("strobe gate 35")["ok"])
+            self.assertTrue(step_d("strobe pulse 20")["ok"])
+            self.assertTrue(step_d("strobe gate 36")["ok"])
+            for pct in (39, 42):
+                self.assertTrue(step_d("strobe pulse 20")["ok"])
+                self.assertTrue(step_d(f"strobe gate {pct}")["ok"])
+            self.assertTrue(step_d("strobe pulse 20")["ok"])
+            self.assertEqual(step_d("strobe gate 43")["error"], "STAIRCASE_STOPPED")
+            core.on_client_disconnect(conn_d)
+            self.assertFalse(core.leases.reconcile_required)
 
     def test_w2_2_cli_pin_validation_diagnostics_and_ota_path_confinement(self) -> None:
         # Reject leading-zero, hex, signed, and shell-metacharacter CLI tokens
@@ -4023,8 +4066,10 @@ class V174FakeBoardPort(FakeBoardPort):
         ext_version: int = 1,
         cancel_delay_polls: int = 0,
         cancel_never_safe_off: bool = False,
+        version: int = (1 << 16) | 74,
     ) -> None:
-        super().__init__(proto=5, version=(1 << 16) | 74, partitioned=True)
+        super().__init__(proto=5, version=version, partitioned=True)
+        self.shot_frames_payload: Optional[bytes] = None
         self.boot_session_id = boot_session_id
         self.cap_flags = cap_flags
         self.ext_version = ext_version
@@ -4437,6 +4482,23 @@ class V174FakeBoardPort(FakeBoardPort):
                         0xFFFF, 0xFFFF, 0xFFFF, 0xFFFF, 0xFFFFFFFF,
                         0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF,
                         0, 0, 0, 0, 0, 0xFF, 0, 0,
+                    ),
+                )
+            return
+        if f.type == pl.SHOT_FRAMES:
+            if not (self.cap_flags & pl.CAP_F_MULTI_FRAME):
+                self._reply(f.type, f.seq, bytes([pl.E_LINK_UNKNOWN]))
+                return
+            if self.shot_frames_payload is not None:
+                self._reply(f.type, f.seq, self.shot_frames_payload)
+            else:
+                self._reply(
+                    f.type,
+                    f.seq,
+                    struct.pack(
+                        pl.SHOT_FRAMES_FMT,
+                        0, 1, self.boot_session_id, 0, 0, 0, 0, 0,
+                        0, 0, b"\x00" * 8, 0, 0, pl.SHOT_FRAMES_NO_BG, b"\x00" * 13,
                     ),
                 )
             return
@@ -5144,6 +5206,248 @@ class TestFirmwareV174AdditiveOpcodes(unittest.TestCase):
             self.assertEqual(refused["error"], "LEASE_BUSY")
             core3.handle_request(self.web, {"op": "release_lease", "params": {"lease_id": sup3}})
             core3.on_client_disconnect(self.cam)
+
+
+def _pack_shot_frames(
+    *,
+    status: int = 0,
+    frames_version: int = 1,
+    boot_session_id: int = 0x5A17C080,
+    seq: int = 1,
+    frame_count: int = 1,
+    strobe_frames: int = 1,
+    flags: int = 0,
+    pulse_frame_indices: Sequence[int] = (),
+    frame_gap_us: int = 0,
+    frame_period_us: int = 0,
+    hold0_us: int = 0,
+    hold_rest_us: int = 0,
+    bg_frame_index: Optional[int] = None,
+) -> bytes:
+    nib = bytearray(8)
+    for k, fi in enumerate(pulse_frame_indices):
+        nib[k >> 1] |= (fi & 0x0F) << ((k & 1) * 4)
+    bg_raw = pl.SHOT_FRAMES_NO_BG if bg_frame_index is None else bg_frame_index
+    payload = struct.pack(
+        pl.SHOT_FRAMES_FMT,
+        status,
+        frames_version,
+        boot_session_id,
+        seq,
+        frame_count,
+        strobe_frames,
+        flags,
+        len(pulse_frame_indices),
+        frame_gap_us,
+        frame_period_us,
+        bytes(nib),
+        hold0_us,
+        hold_rest_us,
+        bg_raw,
+        b"\x00" * 13,
+    )
+    assert len(payload) == 48
+    return payload
+
+
+class TestFirmwareV180MultiFrameShotFrames(unittest.TestCase):
+    """FW v1.80 LINK_SHOT_FRAMES (0x0B) 48 B codec, fail-closed join, RPC & legacy backward compat."""
+
+    def setUp(self) -> None:
+        self.cam = PeerIdentity(101, 101, 201, PeerRole.CAM, conn_id=41)
+        self.web = PeerIdentity(102, 102, 202, PeerRole.WEB, conn_id=42)
+        self.unknown = PeerIdentity(999, 999, 999, PeerRole.UNKNOWN, conn_id=43)
+
+    @staticmethod
+    def _make_shot_report_payload(seq: int, pulses: Sequence[Tuple[int, int, int]], t_ms: int = 50000) -> bytes:
+        hdr = struct.pack(
+            pl.SHOT_HDR,
+            0, seq, t_ms,
+            pl.SHOT_F_SPEED_VALID | pl.SHOT_F_LIVE,
+            1, 6, 0, 0, 0,
+            1000, 990000, 3000, 230, 0, 0, 35000, 20, 0, 200, 150, len(pulses),
+        )
+        return hdr + b"".join(struct.pack(pl.SHOT_PULSE, *p) for p in pulses)
+
+    def test_shot_frames_48b_decode_1frame_3frame_piv_and_12frame_movie(self) -> None:
+        class _OneShotPort:
+            def __init__(self, payload: bytes) -> None:
+                self.payload = payload
+                self.rx = bytearray()
+
+            def write(self, data: bytes, timeout: float = 1.0, stop=None) -> int:
+                dec = pl.Decoder()
+                for b in data:
+                    fr = dec.push(b, 0.0)
+                    if fr is not None:
+                        assert fr.type == pl.LINK_SHOT_FRAMES
+                        self.rx.extend(pl.encode(fr.type | pl.RESPONSE, fr.seq, self.payload))
+                return len(data)
+
+            def read(self, timeout: float) -> bytes:
+                out = bytes(self.rx)
+                self.rx.clear()
+                return out
+
+            def close(self) -> None:
+                pass
+
+        self.assertEqual(pl.LINK_SHOT_FRAMES, 0x0B)
+        self.assertEqual(pl.CAP_F_MULTI_FRAME, 0x40)
+        self.assertEqual(pl.SHOT_FRAMES_BYTES, 48)
+
+        # 1) 1-frame shot (no BG)
+        p1 = _pack_shot_frames(
+            seq=4, frame_count=1, strobe_frames=1, flags=0,
+            pulse_frame_indices=[0, 0, 0, 0, 0], hold0_us=8500, hold_rest_us=0, bg_frame_index=None,
+        )
+        d1 = pl.Link(_OneShotPort(p1)).shot_frames()
+        self.assertEqual(d1["frame_count"], 1)
+        self.assertEqual(d1["strobe_frames"], 1)
+        self.assertIsNone(d1["bg_frame_index"])
+        self.assertFalse(d1["has_bg_frame"])
+        self.assertEqual(d1["pulse_frame_idx"], [0, 0, 0, 0, 0])
+        self.assertEqual(d1["hold0_us"], 8500)
+
+        # 2) 3-frame PIV straddle + BG (F0: P0,P1; F1: P2,P3,P4; F2: BG)
+        p3 = _pack_shot_frames(
+            seq=5, frame_count=3, strobe_frames=2,
+            flags=pl.SHOT_FRAMES_F_HAS_BG | pl.SHOT_FRAMES_F_PIV_STRADDLE,
+            pulse_frame_indices=[0, 0, 1, 1, 1],
+            frame_gap_us=350, frame_period_us=11500,
+            hold0_us=2500, hold_rest_us=11000, bg_frame_index=2,
+        )
+        d3 = pl.Link(_OneShotPort(p3)).shot_frames()
+        self.assertEqual(d3["frame_count"], 3)
+        self.assertEqual(d3["strobe_frames"], 2)
+        self.assertEqual(d3["bg_frame_index"], 2)
+        self.assertTrue(d3["has_bg_frame"])
+        self.assertTrue(d3["piv_straddle"])
+        self.assertFalse(d3["movie_mode"])
+        self.assertEqual(d3["frame_gap_us"], 350)
+        self.assertEqual(d3["frame_period_us"], 11500)
+        self.assertEqual(d3["hold0_us"], 2500)
+        self.assertEqual(d3["hold_rest_us"], 11000)
+        self.assertEqual(d3["pulse_frame_idx"], [0, 0, 1, 1, 1])
+
+        # 3) 12-frame 87 fps movie (11 strobe frames + 1 BG at F11; exercises both low/high nibbles >= 10)
+        p12 = _pack_shot_frames(
+            seq=6, frame_count=12, strobe_frames=11,
+            flags=pl.SHOT_FRAMES_F_HAS_BG | pl.SHOT_FRAMES_F_MOVIE_MODE,
+            pulse_frame_indices=list(range(11)),
+            frame_gap_us=400, frame_period_us=11494,
+            hold0_us=11000, hold_rest_us=11000, bg_frame_index=11,
+        )
+        d12 = pl.Link(_OneShotPort(p12)).shot_frames()
+        self.assertEqual(d12["frame_count"], 12)
+        self.assertEqual(d12["strobe_frames"], 11)
+        self.assertEqual(d12["bg_frame_index"], 11)
+        self.assertTrue(d12["movie_mode"])
+        self.assertEqual(d12["pulse_frame_idx"], list(range(11)))
+
+        # Independent wire bytes: all 16 nibbles including index 15.
+        full = bytes.fromhex(
+            "00 01 efcdab89 78563412 10 10 04 10 6400 ec2c "
+            "1032547698badcfe 32000000 882c0000 ff"
+        ) + bytes(13)
+        d16 = pl.Link(_OneShotPort(full)).shot_frames()
+        self.assertEqual(d16["pulse_frame_idx"], list(range(16)))
+        self.assertEqual((d16["boot_session_id"], d16["seq"]), (0x89ABCDEF, 0x12345678))
+        self.assertEqual((d16["frame_period_us"], d16["hold_rest_us"]), (11500, 11400))
+
+        # 4) Fail-closed decode guards: wrong length, bad version, HAS_BG without index, out-of-range nibble
+        with self.assertRaises(pl.LinkError):
+            pl.Link(_OneShotPort(p1[:47])).shot_frames()
+        with self.assertRaises(pl.LinkError):
+            pl.Link(_OneShotPort(_pack_shot_frames(frames_version=2))).shot_frames()
+        with self.assertRaises(pl.LinkError):
+            pl.Link(_OneShotPort(_pack_shot_frames(frame_count=3, flags=pl.SHOT_FRAMES_F_HAS_BG, bg_frame_index=None))).shot_frames()
+        with self.assertRaises(pl.LinkError):
+            pl.Link(_OneShotPort(_pack_shot_frames(frame_count=3, bg_frame_index=3))).shot_frames()
+        with self.assertRaises(pl.LinkError):
+            pl.Link(_OneShotPort(_pack_shot_frames(frame_count=2, strobe_frames=2, pulse_frame_indices=[0, 2]))).shot_frames()
+
+    def test_daemon_shot_frames_join_mismatch_fail_closed_and_legacy_compat(self) -> None:
+        pulses_5 = [
+            (0, 20, 9000),
+            (1800, 20, 9000),
+            (2200, 20, 9000),
+            (4000, 20, 9000),
+            (5800, 20, 9000),
+        ]
+
+        # 1) v1.80 board with CAP_F_MULTI_FRAME: clean join + get_shot_frames RPC + mismatch fail-closed
+        with tempfile.TemporaryDirectory() as td:
+            b180 = V174FakeBoardPort(
+                boot_session_id=0x5A17C080,
+                cap_flags=0x3F | pl.CAP_F_MULTI_FRAME,
+                version=(1 << 16) | 80,
+            )
+            b180.shot_report_payload = self._make_shot_report_payload(seq=9, pulses=pulses_5)
+            b180.shot_frames_payload = _pack_shot_frames(
+                boot_session_id=0x5A17C080,
+                seq=9,
+                frame_count=3,
+                strobe_frames=2,
+                flags=pl.SHOT_FRAMES_F_HAS_BG | pl.SHOT_FRAMES_F_PIV_STRADDLE,
+                pulse_frame_indices=[0, 0, 1, 1, 1],
+                frame_gap_us=300,
+                frame_period_us=11500,
+                hold0_us=2400,
+                hold_rest_us=11000,
+                bg_frame_index=2,
+            )
+            core = BoardDaemonCore(lambda: pl.Link(b180, timeout=0.02, tries=2), pathlib.Path(td) / "v180")
+            conn = core.connect_and_reconcile()
+            self.assertTrue(conn["capabilities"]["multi_frame_shots"])
+
+            # Direct get_shot_frames RPC works for CAM/WEB and rejects UNKNOWN
+            rpc_ok = core.handle_request(self.cam, {"op": "get_shot_frames"})
+            self.assertTrue(rpc_ok["ok"], rpc_ok)
+            self.assertEqual(rpc_ok["data"]["frame_count"], 3)
+            self.assertEqual(rpc_ok["data"]["bg_frame_index"], 2)
+            self.assertEqual(core.handle_request(self.unknown, {"op": "get_shot_frames"})["error"], "PERMISSION_DENIED")
+
+            # Clean correlated join attaches shot_frames & per-pulse frame_index
+            rep_ok = core.handle_request(self.cam, {"op": "get_shot_report"})["data"]
+            self.assertIn("shot_frames", rep_ok)
+            self.assertNotIn("shot_frames_join_error", rep_ok)
+            self.assertEqual(rep_ok["frame_count"], 3)
+            self.assertEqual(rep_ok["strobe_frames"], 2)
+            self.assertEqual(rep_ok["bg_frame_index"], 2)
+            self.assertEqual([p["frame_index"] for p in rep_ok["pulses"]], [0, 0, 1, 1, 1])
+
+            # Mismatch on boot_session_id, seq, or n_pulses MUST fail closed (omit shot_frames + set join_error)
+            for label, bad_payload in (
+                ("boot_mismatch", _pack_shot_frames(boot_session_id=0xDEADBEEF, seq=9, frame_count=3, strobe_frames=2, pulse_frame_indices=[0, 0, 1, 1, 1], bg_frame_index=2, flags=1)),
+                ("seq_mismatch", _pack_shot_frames(boot_session_id=0x5A17C080, seq=10, frame_count=3, strobe_frames=2, pulse_frame_indices=[0, 0, 1, 1, 1], bg_frame_index=2, flags=1)),
+                ("n_pulses_mismatch", _pack_shot_frames(boot_session_id=0x5A17C080, seq=9, frame_count=3, strobe_frames=2, pulse_frame_indices=[0, 0, 1, 1], bg_frame_index=2, flags=1)),
+                ("pulse_on_bg", _pack_shot_frames(seq=9, frame_count=3, strobe_frames=2, pulse_frame_indices=[0, 0, 1, 1, 2], bg_frame_index=2, flags=1)),
+                ("bg_flag_missing", _pack_shot_frames(seq=9, frame_count=3, strobe_frames=2, pulse_frame_indices=[0, 0, 1, 1, 1], bg_frame_index=2, flags=0)),
+                ("reversed", _pack_shot_frames(seq=9, frame_count=3, strobe_frames=2, pulse_frame_indices=[0, 1, 0, 1, 1], bg_frame_index=2, flags=1)),
+            ):
+                with self.subTest(case=label):
+                    b180.shot_frames_payload = bad_payload
+                    rep_bad = core.handle_request(self.cam, {"op": "get_shot_report"})["data"]
+                    self.assertNotIn("shot_frames", rep_bad)
+                    self.assertIn("shot_frames_join_error", rep_bad)
+
+        # 2) Legacy FW 1.74..1.79 (CAP_F_MULTI_FRAME == 0): clean 1-frame defaults + RPC CAPABILITY_UNAVAILABLE
+        with tempfile.TemporaryDirectory() as td2:
+            b179 = V174FakeBoardPort(boot_session_id=0x5A17C079, cap_flags=0x3F, version=(1 << 16) | 79)
+            b179.shot_report_payload = self._make_shot_report_payload(seq=11, pulses=pulses_5)
+            core79 = BoardDaemonCore(lambda: pl.Link(b179, timeout=0.02, tries=2), pathlib.Path(td2) / "v179")
+            conn79 = core79.connect_and_reconcile()
+            self.assertFalse(conn79["capabilities"]["multi_frame_shots"])
+            self.assertEqual(core79.handle_request(self.cam, {"op": "get_shot_frames"})["error"], "CAPABILITY_UNAVAILABLE")
+
+            rep79 = core79.handle_request(self.cam, {"op": "get_shot_report"})["data"]
+            self.assertNotIn("shot_frames", rep79)
+            self.assertNotIn("shot_frames_join_error", rep79)
+            self.assertEqual(rep79["frame_count"], 1)
+            self.assertEqual(rep79["strobe_frames"], 1)
+            self.assertIsNone(rep79["bg_frame_index"])
+            self.assertEqual([p["frame_index"] for p in rep79["pulses"]], [0, 0, 0, 0, 0])
 
 
 if __name__ == "__main__":

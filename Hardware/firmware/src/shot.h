@@ -392,6 +392,15 @@ typedef struct {
     float    mic_iron_v;       // 5..90 m/s, def 35.0
     float    mic_wedge_v;      // 5..90 m/s, def 20.0
     float    mic_short_v;      // 5..90 m/s, def 20.0
+
+    // 1.80: Unified multi-frame 87 fps PIV + +1 BG frame scheduler knobs
+    uint8_t  piv_mode;         // 0=legacy 1-frame, 1=multi-frame PIV+movie (def 1)
+    uint8_t  piv_bg_frame;     // 0=off, 1=+1 zero-strobe BG frame (def 1)
+    uint8_t  piv_max_frames;   // 2..16 total frames incl. BG (def 12)
+    uint32_t piv_gap_us;       // 60..500 us REQ_EXP LOW gap (def 100)
+    uint32_t piv_period_us;    // 11200..25000 us frame cadence (def 11500)
+    uint32_t piv_fov_mm;       // 150..600 mm usable FOV travel after P0 (def 340)
+    uint32_t piv_pulse_us;     // 5..40 us sharp PIV/movie pulse width (def 10)
 } shot_proto_t;
 
 typedef enum {
@@ -525,10 +534,11 @@ const char *shot_end_text(shot_end_t e);
 typedef struct {
     uint32_t       first_delay_us;  // trigger -> FIRE when the cameras are already exposing
     uint32_t       timeout_us;      // trigger -> CAM_TIMEOUT
-    bool           strobe;          // false: the handshake alone (`cam trig`)
+    bool           strobe;          // false: the handshake alone (`cam trig` / `shot test`)
     strobe_burst_t burst;           // the dry burst, when strobe
     uint32_t       hold_us;         // FIRE -> trigger released, when !strobe (with a
                                     // burst: its duration + CAM_HOLD_MARGIN_US)
+    cam_multi_t    multi;           // 0/1 = single frame; >1 = trigger only, 16-bit period in us
 } shot_test_req_t;
 
 typedef struct {
@@ -601,6 +611,9 @@ typedef struct {
     uint16_t              unwatched_pulse_mask; // bit k = 1 iff pulse k was unwatched Phase B tail
     uint8_t               n_pulses_watched;
     uint8_t               n_pulses_unwatched;
+
+    // 1.80: Multi-frame PIV + movie + BG layout (reported via LINK_SHOT_FRAMES 0x0B)
+    strobe_frame_plan_t   frame_plan;
 } shot_result_t;
 
 // ---------------------------------------------------------------------------

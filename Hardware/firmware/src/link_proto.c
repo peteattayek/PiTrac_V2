@@ -24,8 +24,9 @@ _Static_assert(LINK_SHOT_HEADER_BYTES + LINK_SHOT_MAX_PULSES * LINK_SHOT_PULSE_B
 _Static_assert(LINK_CAPS_BYTES <= LINK_MAX_PAYLOAD &&
                LINK_SUP_STATUS_BYTES <= LINK_MAX_PAYLOAD &&
                LINK_SUP_CTL_RSP_BYTES <= LINK_MAX_PAYLOAD &&
-               LINK_SHOT_EXT_BYTES <= LINK_MAX_PAYLOAD,
-               "1.74 extended responses must fit in one link frame");
+               LINK_SHOT_EXT_BYTES <= LINK_MAX_PAYLOAD &&
+               LINK_SHOT_FRAMES_BYTES <= LINK_MAX_PAYLOAD,
+               "1.74/1.80 extended responses must fit in one link frame");
 _Static_assert(LINK_SHOT_PEAK_UNWATCHED == STROBE_PEAK_MA_UNWATCHED,
                "unwatched peak_ma wire sentinel must match strobe_live.h");
 
@@ -230,7 +231,7 @@ static size_t caps_rsp(uint8_t *r) {
     };
     size_t n = put8(r, 0u, FWU_OK);
     n = put16(r, n, (uint16_t)SHOT_SUP_EXT_VERSION);
-    n = put32(r, n, LINK_CAPS_V174_ALL);
+    n = put32(r, n, LINK_CAPS_V180_ALL);
     n = put32(r, n, shot_boot_session());
     n = put32(r, n, PITRAC_FW_VERSION);
     memcpy(r + n, k_tail, sizeof k_tail);
@@ -431,6 +432,54 @@ static size_t shot_ext_rsp(uint8_t *r) {
     return put8(r, n, 0u);
 }
 
+static size_t shot_frames_rsp(uint8_t *r) {
+    const shot_result_t *s = shot_last_ref();
+    memset(r, 0, LINK_SHOT_FRAMES_BYTES);
+    size_t n = put8(r, 0u, FWU_OK);
+    n = put8(r, n, (uint8_t)LINK_SHOT_FRAMES_VER);
+    n = put32(r, n, shot_boot_session());
+    if (!s) {
+        r[34] = 0xFFu; // bg_frame_index = 0xFF (none)
+        return LINK_SHOT_FRAMES_BYTES;
+    }
+
+    uint8_t n_pulses = 0u;
+    if (!s->test) {
+        n_pulses = (s->profile.count > LINK_SHOT_MAX_PULSES)
+                 ? (uint8_t)LINK_SHOT_MAX_PULSES : (uint8_t)s->profile.count;
+    } else if (s->req.strobe) {
+        n_pulses = (s->req.burst.count > LINK_SHOT_MAX_PULSES)
+                 ? (uint8_t)LINK_SHOT_MAX_PULSES : (uint8_t)s->req.burst.count;
+    }
+
+    const strobe_frame_plan_t *fp = &s->frame_plan;
+    const uint8_t fc = fp->frame_count ? fp->frame_count : (n_pulses ? 1u : 0u);
+    const uint8_t sf = fp->frame_count ? fp->strobe_frames : (n_pulses ? 1u : 0u);
+    const uint8_t fl = (fc > 1u) ? fp->flags : 0u;
+    const uint16_t fgap = (fc > 1u) ? fp->frame_gap_us : 0u;
+    const uint16_t fper = (fc > 1u) ? fp->frame_period_us : 0u;
+    const uint32_t h0   = fp->frame_count ? fp->hold0_us : s->cam_req.hold_us;
+    const uint32_t hr   = (fc > 1u) ? fp->hold_rest_us : 0u;
+    const uint8_t  bg   = (fc > 1u && (fl & SHOT_FRAME_F_HAS_BG_FRAME)) ? fp->bg_frame_index : 0xFFu;
+
+    n = put32(r, n, s->seq);          // [6..9]
+    n = put8(r,  n, fc);              // [10]
+    n = put8(r,  n, sf);              // [11]
+    n = put8(r,  n, fl);              // [12]
+    n = put8(r,  n, n_pulses);        // [13]
+    n = put16(r, n, fgap);            // [14..15]
+    n = put16(r, n, fper);            // [16..17]
+    for (uint8_t k = 0u; k < n_pulses; k++) {
+        const uint8_t fidx = (fc > 1u) ? (fp->pulse_frame_idx[k] & 0x0Fu) : 0u;
+        r[18u + (k >> 1)] |= (uint8_t)(fidx << ((k & 1u) * 4u));
+    }
+    n = 26u;
+    n = put32(r, n, h0);              // [26..29]
+    n = put32(r, n, hr);              // [30..33]
+    (void)put8(r, n, bg);             // [34]; [35..47] already zeroed
+    return LINK_SHOT_FRAMES_BYTES;
+}
+
 static size_t upd_status(uint8_t *r) {
     fwu_status_t st;
     fwu_status(&st);
@@ -463,6 +512,7 @@ size_t link_proto_handle(uint8_t type, const uint8_t *req, size_t req_len,
     case LINK_SUP_STATUS:  if (req_len) break; return sup_status_rsp(rsp);
     case LINK_SUP_CTL:     return sup_ctl_rsp(req, req_len, rsp);
     case LINK_SHOT_EXT:    if (req_len) break; return shot_ext_rsp(rsp);
+    case LINK_SHOT_FRAMES: if (req_len) break; return shot_frames_rsp(rsp);
     case LINK_UPD_STATUS:  if (req_len) break; return upd_status(rsp);
 
     case LINK_UPD_BEGIN: {

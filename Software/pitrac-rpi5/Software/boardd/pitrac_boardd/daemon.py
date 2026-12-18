@@ -45,6 +45,7 @@ from .leases import (
     CAP_F_APPLIED_BEAM_DUTY,
     CAP_F_CUSTOM_STRICT_07,
     CAP_F_MIC_ONLY_BEAM_OFF,
+    CAP_F_MULTI_FRAME,
     CAP_F_SAT_HISTORY_06,
     CAP_F_SHOT_EXT_EVIDENCE,
     CAP_F_SUPERVISED_ONESHOT,
@@ -681,6 +682,7 @@ class BoardDaemonCore:
             mic_only_beam_off=bool(cap_flags & CAP_F_MIC_ONLY_BEAM_OFF),
             shot_ext_evidence=bool(cap_flags & CAP_F_SHOT_EXT_EVIDENCE),
             applied_beam_duty=bool(cap_flags & CAP_F_APPLIED_BEAM_DUTY),
+            multi_frame_shots=bool(cap_flags & CAP_F_MULTI_FRAME),
             v174_limits=v174_limits,
         )
         reconciled: list[str] = []
@@ -1901,6 +1903,41 @@ class BoardDaemonCore:
                                 )
                         except pitrac_link.LinkError as exc:
                             rep["shot_ext_join_error"] = str(exc)
+                    if self._capabilities.multi_frame_shots and int(rep.get("seq", 0)) > 0:
+                        try:
+                            sf = link.shot_frames()
+                            pfi_list = sf.get("pulse_frame_idx")
+                            if pfi_list is None:
+                                pfi_list = sf.get("pulse_frame_indices", [])
+                            if (
+                                int(sf.get("seq", -1)) == int(rep["seq"])
+                                and self._capabilities.boot_session_id is not None
+                                and int(sf.get("boot_session_id", -1)) == int(self._capabilities.boot_session_id)
+                                and int(sf.get("n_pulses", -1)) == len(rep["pulses"])
+                                and len(pfi_list) == len(rep["pulses"])
+                            ):
+                                rep["shot_frames"] = sf
+                                rep["frame_count"] = int(sf["frame_count"])
+                                rep["strobe_frames"] = int(sf["strobe_frames"])
+                                rep["bg_frame_index"] = sf["bg_frame_index"]
+                                for idx, p in enumerate(rep["pulses"]):
+                                    p["frame_index"] = int(pfi_list[idx])
+                            else:
+                                rep["shot_frames_join_error"] = (
+                                    f"LINK_SHOT_FRAMES correlation mismatch "
+                                    f"(frames seq={sf.get('seq')} boot={sf.get('boot_session_id')} "
+                                    f"n={sf.get('n_pulses')}; "
+                                    f"report seq={rep.get('seq')} boot={self._capabilities.boot_session_id} "
+                                    f"n={len(rep['pulses'])})"
+                                )
+                        except pitrac_link.LinkError as exc:
+                            rep["shot_frames_join_error"] = str(exc)
+                    elif not self._capabilities.multi_frame_shots:
+                        rep["frame_count"] = 1
+                        rep["strobe_frames"] = 1
+                        rep["bg_frame_index"] = None
+                        for p in rep["pulses"]:
+                            p["frame_index"] = 0
                     return {"ok": True, "data": rep}
 
                 if op == "get_shot_mic":
@@ -1924,6 +1961,17 @@ class BoardDaemonCore:
                             "Extended shot evidence (LINK_SHOT_EXT 0x0A) requires Firmware 1.74+",
                         )
                     return {"ok": True, "data": link.shot_ext()}
+
+                if op == "get_shot_frames":
+                    if peer.role not in (PeerRole.CAM, PeerRole.WEB, PeerRole.BOARD):
+                        raise LeaseError("PERMISSION_DENIED", "Unauthorized peer for get_shot_frames")
+                    link = self._ensure_link_locked()
+                    if not self._capabilities.multi_frame_shots:
+                        raise LeaseError(
+                            "CAPABILITY_UNAVAILABLE",
+                            "Multi-frame shot metadata (LINK_SHOT_FRAMES 0x0B) requires Firmware 1.80+",
+                        )
+                    return {"ok": True, "data": link.shot_frames()}
 
                 if op == "get_sup_status":
                     if peer.role not in (PeerRole.CAM, PeerRole.WEB, PeerRole.BOARD):
@@ -2904,7 +2952,9 @@ class BoardDaemonCore:
                         level = int(gate[1])
                         if (self._workflow_gate is None or level > 42 or
                             not ((self._workflow_gate == -3 and level == 0) or
-                                 (level == self._workflow_gate + 3 and self._workflow_load is not None and
+                                 (1 <= (level - self._workflow_gate) <= 3 and
+                                  not (self._workflow_gate < 30 < level) and
+                                  self._workflow_load is not None and
                                   (self._workflow_gate < 30 or self._workflow_load >= 0.1)))):
                             raise LeaseError("STAIRCASE_STOPPED", "A verified preceding step is required")
                     if pulse and (self._workflow_gate is None or self._workflow_gate < 0 or not 10 <= int(pulse[1]) <= 80 or

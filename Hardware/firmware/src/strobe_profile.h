@@ -263,4 +263,66 @@ strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
                                        float speed_mps,
                                        strobe_pattern_result_t *out);
 
+// ---------------------------------------------------------------------------
+// 1.80: Unified Multi-Frame 87 fps PIV + +1 Background Frame Planner
+// ---------------------------------------------------------------------------
+#define SHOT_FRAME_F_HAS_BG_FRAME   0x01u
+#define SHOT_FRAME_F_PIV_STRADDLE   0x02u
+#define SHOT_FRAME_F_MOVIE_MODE     0x04u
+
+#define STROBE_PIV_GAP_DEFAULT_US     100u
+#define STROBE_PIV_GAP_MIN_US          60u
+#define STROBE_PIV_GAP_MAX_US         500u
+#define STROBE_PIV_PERIOD_DEFAULT_US 11500u
+#define STROBE_PIV_PERIOD_MIN_US     11200u
+#define STROBE_PIV_PERIOD_MAX_US     25000u
+#define STROBE_PIV_FOV_DEFAULT_MM     340u
+#define STROBE_PIV_FOV_MIN_MM         150u
+#define STROBE_PIV_FOV_MAX_MM         600u
+#define STROBE_PIV_MAX_FRAMES_DEFAULT  12u
+#define STROBE_PIV_MAX_FRAMES_MIN       2u
+#define STROBE_PIV_MAX_FRAMES_MAX      16u
+#define STROBE_PIV_PULSE_DEFAULT_US    10u
+#define STROBE_PIV_PULSE_MIN_US         5u
+#define STROBE_PIV_PULSE_MAX_US        40u
+#define STROBE_PIV_V_MIN_MPS          0.5f
+
+typedef struct {
+    uint32_t gap_us;       // 60..500 us (default 100)
+    uint32_t period_us;    // 11200..25000 us (default 11500)
+    uint32_t fov_mm;       // 150..600 mm (default 340)
+    uint32_t pulse_us;     // 5..40 us (default 10)
+    uint8_t  max_frames;   // 2..16 total frames incl. optional +1 BG (default 12)
+    bool     bg_frame;     // append +1 zero-strobe background frame (default true)
+} strobe_multiframe_cfg_t;
+
+typedef struct {
+    uint8_t  frame_count;                              // 1..16 (0 if no shot)
+    uint8_t  strobe_frames;                            // 0..frame_count
+    uint8_t  flags;                                    // SHOT_FRAME_F_*
+    uint8_t  bg_frame_index;                           // 0..15 or 0xFF if none
+    uint16_t frame_gap_us;                             // 0 for 1-frame
+    uint16_t frame_period_us;                          // 0 for 1-frame
+    uint32_t hold0_us;                                 // Frame 0 hold after FIRE (us)
+    uint32_t hold_rest_us;                             // Frame 1..N-1 hold (us; 0 for 1-frame)
+    uint8_t  pulse_frame_idx[STROBE_PROFILE_MAX_PULSES]; // 0..15 per pulse
+} strobe_frame_plan_t;
+
+void strobe_multiframe_cfg_default(strobe_multiframe_cfg_t *cfg);
+void strobe_frame_plan_single(uint32_t hold_us, uint8_t strobe_frames,
+                              strobe_frame_plan_t *out);
+
+// Speed-aware multi-frame planner (Fast/Medium >= 18 m/s, Chips 7..18 m/s,
+// Putts/slow < 7 m/s, plus optional +1 BG frame).
+strobe_plan_err_t strobe_plan_multiframe(float speed_mps,
+                                         const strobe_multiframe_cfg_t *cfg,
+                                         strobe_profile_t *prof_out,
+                                         strobe_frame_plan_t *fp_out);
+
+// Fixed-time 2-frame PIV straddle (+ optional +1 BG) for MIC_ONLY, MIC_BACKUP,
+// and saturated/speed-invalid fallbacks when piv_mode == 1.
+strobe_plan_err_t strobe_plan_multiframe_fixed(const strobe_multiframe_cfg_t *cfg,
+                                               strobe_profile_t *prof_out,
+                                               strobe_frame_plan_t *fp_out);
+
 #endif // PITRAC_STROBE_PROFILE_H

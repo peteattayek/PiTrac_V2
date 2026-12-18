@@ -35,6 +35,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <grp.h>
 #include <iomanip>
 #include <iostream>
@@ -366,12 +367,18 @@ bool RepackY12PToTight(const RawFrame& f, std::vector<uint8_t>& tight_out) {
     return true;
 }
 
-void ComputeRaw12PeakAndMean(const RawFrame& f, double& max12_out, double& mean12_out) {
+void ComputeRaw12Stats(
+    const RawFrame& f,
+    double& max12_out,
+    double& mean12_out,
+    double& sat_frac_out) {
     max12_out = 0.0;
     mean12_out = 0.0;
+    sat_frac_out = 0.0;
     if (!IsRaw12FrameBufferValid(f)) return;
     uint32_t mx = 0;
     uint64_t sum = 0;
+    uint64_t sat_count = 0;
     const uint32_t pairs = f.width / 2u;
     for (uint32_t y = 0; y < f.height; ++y) {
         const uint8_t* src = f.data.data() + static_cast<size_t>(y) * static_cast<size_t>(f.bytes_per_line);
@@ -382,13 +389,134 @@ void ComputeRaw12PeakAndMean(const RawFrame& f, double& max12_out, double& mean1
             const uint32_t p1 = (static_cast<uint32_t>(b1) << 4) | ((b2 >> 4) & 0x0Fu);
             if (p0 > mx) mx = p0;
             if (p1 > mx) mx = p1;
+            if (p0 >= 4080u) ++sat_count;
+            if (p1 >= 4080u) ++sat_count;
             sum += p0 + p1;
         }
     }
     const double count = static_cast<double>(f.width) * static_cast<double>(f.height);
     max12_out = static_cast<double>(mx);
     mean12_out = count > 0.0 ? (static_cast<double>(sum) / count) : 0.0;
+    sat_frac_out = count > 0.0 ? (static_cast<double>(sat_count) / count) : 0.0;
 }
+
+void ComputeRaw12PeakAndMean(const RawFrame& f, double& max12_out, double& mean12_out) {
+    double sat_unused = 0.0;
+    ComputeRaw12Stats(f, max12_out, mean12_out, sat_unused);
+}
+
+bool WriteAtomicBytes(
+    const std::string& final_path,
+    const std::vector<std::string>& allowed_roots,
+    const uint8_t* data,
+    size_t len,
+    mode_t file_mode = 0664) {
+
+    std::string root;
+    std::vector<std::string> parts;
+    if (!SplitSafeRelativeComponents(final_path, allowed_roots, root, parts) || parts.empty()) {
+        return false;
+    }
+    const std::string filename = parts.back();
+    parts.pop_back();
+    const gid_t web_gid = LookupGroupGid("pitrac-web");
+    ScopedFd dirfd;
+    if (!OpenDirNoFollowUnderRoot(root, parts, /*create_missing=*/true, 0775, web_gid, dirfd)) {
+        return false;
+    }
+    return WriteFileAtomicNoFollow(dirfd.fd, filename, data, len, file_mode, web_gid);
+}
+
+bool SendAllLine(int fd, const std::string& json_line) {
+    std::string framed = json_line;
+    framed.push_back('\n');
+    size_t off = 0;
+    while (off < framed.size()) {
+        ssize_t n = ::send(fd, framed.data() + off, framed.size() - off, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool ReadLineWithWatchdog(
+    int fd,
+    std::string& carry_buf,
+    std::string& line_out,
+    std::chrono::steady_clock::time_point deadline,
+    size_t max_bytes,
+    bool& eof_or_hup_out,
+    bool& timed_out_out) {
+
+    line_out.clear();
+    eof_or_hup_out = false;
+    timed_out_out = false;
+
+    char buf[4096];
+    while (g_running.load()) {
+        const auto nl = carry_buf.find('\n');
+        if (nl != std::string::npos) {
+            line_out = carry_buf.substr(0, nl);
+            carry_buf.erase(0, nl + 1);
+            if (!line_out.empty() && line_out.back() == '\r') {
+                line_out.pop_back();
+            }
+            return true;
+        }
+        if (carry_buf.size() >= max_bytes) {
+            return false;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            timed_out_out = true;
+            return false;
+        }
+        const int rem_ms = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count());
+        const int wait_ms = std::clamp(rem_ms, 1, 250);
+        struct pollfd pfd{fd, POLLIN, 0};
+        const int pr = ::poll(&pfd, 1, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            eof_or_hup_out = true;
+            return false;
+        }
+        if (pr == 0) {
+            continue;
+        }
+        if (pfd.revents & (POLLERR | POLLNVAL)) {
+            eof_or_hup_out = true;
+            return false;
+        }
+        if (pfd.revents & POLLIN) {
+            const size_t want = std::min<size_t>(sizeof(buf), max_bytes - carry_buf.size());
+            ssize_t n = ::recv(fd, buf, want, 0);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                eof_or_hup_out = true;
+                return false;
+            }
+            if (n == 0) {
+                eof_or_hup_out = true;
+                return false;
+            }
+            carry_buf.append(buf, static_cast<size_t>(n));
+        } else if (pfd.revents & POLLHUP) {
+            eof_or_hup_out = true;
+            return false;
+        }
+    }
+    return false;
+}
+
+struct ScopedBackendClose {
+    V4L2Mira220Backend& backend;
+    ~ScopedBackendClose() { backend.Close(); }
+};
 
 std::string SanitizeTagToken(const std::string& raw) {
     std::string out;
@@ -993,6 +1121,521 @@ public:
         return os.str();
     }
 
+    // Persistent dual-camera RAW12 (Y12P) guided calibration stream (6-8 fps strobe / 8-10 fps ambient).
+    // Opens both Mira220 cameras ONCE, establishes dark baseline, serves newline-delimited
+    // `grab`, `commit_last`, and `stop` commands under strict session-duration and 5s client-idle
+    // watchdogs, and unconditionally closes cameras and releases op_mutex_ on exit.
+    std::string HandleGuidedCalStream(int client_fd, const std::string& req) {
+        std::lock_guard<std::mutex> lk(op_mutex_);
+        const std::vector<std::string> guided_roots = {
+            "/var/lib/pitrac/images",
+            "/var/lib/pitrac/shots",
+            "/var/lib/pitrac/calibration",
+        };
+        const uint32_t exp_us = static_cast<uint32_t>(
+            std::clamp<int64_t>(JsonExtractInt(req, "exposure_us", 110000), 10000, 200000));
+        const uint32_t digital_gain = static_cast<uint32_t>(
+            std::clamp<int64_t>(JsonExtractInt(req, "digital_gain", 4), 1, 16));
+        const bool swap_cameras = JsonExtractBool(req, "swap_cameras", false);
+        const bool strobe_mode = JsonExtractBool(req, "strobe_mode", false);
+        const std::string stage_dir = JsonExtractString(req, "stage_dir", "/var/lib/pitrac/images/v4_guided_cal");
+        const int64_t dur_ceiling = strobe_mode ? 45 : 60;
+        const int64_t max_duration_s = std::clamp<int64_t>(
+            JsonExtractInt(req, "max_duration_s", 45), 5, dur_ceiling);
+        const auto session_deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(max_duration_s);
+
+        std::string stage_root;
+        std::vector<std::string> stage_parts;
+        if (!SplitSafeRelativeComponents(stage_dir, guided_roots, stage_root, stage_parts) ||
+            stage_parts.empty()) {
+            return "{\"ok\":false,\"error\":\"INVALID_PATH\",\"message\":\"stage_dir must be under /var/lib/pitrac/{images,shots,calibration}/\"}";
+        }
+        std::string stage_dir_clean = stage_root;
+        for (const auto& part : stage_parts) {
+            stage_dir_clean += "/" + part;
+        }
+        const gid_t web_gid = LookupGroupGid("pitrac-web");
+        {
+            ScopedFd stage_dirfd;
+            if (!OpenDirNoFollowUnderRoot(stage_root, stage_parts, /*create_missing=*/true, 0775, web_gid, stage_dirfd)) {
+                return "{\"ok\":false,\"error\":\"IO_ERROR\",\"message\":\"Failed preparing guided calibration stage_dir without symlinks\"}";
+            }
+        }
+
+        PhysicalCameraWitness cam0{}, cam1{};
+        std::string err;
+        if (!V4L2Mira220Backend::DiscoverDualMira220Witnesses(cam0, cam1, err, swap_cameras)) {
+            return "{\"ok\":false,\"error\":\"CAMERAS_NOT_FOUND\",\"message\":\"" + JsonEscape(err) + "\"}";
+        }
+
+        V4L2Mira220Backend backend(nullptr, nullptr, nullptr, lock_path_);
+        ScopedBackendClose close_guard{backend};
+        if (!backend.OpenAndCommission(cam0, cam1, err)) {
+            const std::string code = (err.find("held by another") != std::string::npos) ? "CAMERA_BUSY" : "OPEN_FAILED";
+            return "{\"ok\":false,\"error\":\"" + code + "\",\"message\":\"" + JsonEscape(err) + "\"}";
+        }
+        if (!backend.EnterFreeRunningMode(CapturePixelFormat::kRaw12P, exp_us, 0, err)) {
+            return "{\"ok\":false,\"error\":\"RAW12_STREAM_FAILED\",\"message\":\"" + JsonEscape(err) + "\"}";
+        }
+
+        // Bound send timeout tightly so a dead/wedged client cannot stall camera release.
+        struct timeval stv{3, 0};
+        ::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
+
+        // Dequeue 1 valid warmup Y12P pair in parallel and measure dark baseline.
+        RawFrame w0{}, w1{};
+        // Futures join during unwinding and propagate dequeue failures to the
+        // request owner (no joinable std::thread destructor on launch failure).
+        auto warm0 = std::async(std::launch::async, [&]() {
+            return backend.PollAndDequeue(CameraRole::kCam0, 2000, w0) && IsRaw12FrameBufferValid(w0);
+        });
+        if (!backend.PollAndDequeue(CameraRole::kCam1, 2000, w1) || !IsRaw12FrameBufferValid(w1) ||
+            !warm0.get() || std::chrono::steady_clock::now() >= session_deadline) {
+            return "{\"ok\":false,\"error\":\"WARMUP_FAILED\",\"message\":\"Failed verifying valid RAW12 warmup pair for guided_cal_stream\"}";
+        }
+
+        double base_max0 = 0.0, base_mean0 = 0.0, base_sat0 = 0.0;
+        double base_max1 = 0.0, base_mean1 = 0.0, base_sat1 = 0.0;
+        ComputeRaw12Stats(w0, base_max0, base_mean0, base_sat0);
+        ComputeRaw12Stats(w1, base_max1, base_mean1, base_sat1);
+
+        {
+            std::ostringstream ros;
+            ros.imbue(std::locale::classic());
+            ros << std::fixed << std::setprecision(2)
+                << "{\"event\":\"stream_ready\""
+                << ",\"exposure_us\":" << exp_us
+                << ",\"digital_gain\":" << digital_gain
+                << ",\"strobe_mode\":" << (strobe_mode ? "true" : "false")
+                << ",\"max_duration_s\":" << max_duration_s
+                << ",\"base_mean0\":" << base_mean0
+                << ",\"base_mean1\":" << base_mean1
+                << ",\"base_max0\":" << base_max0
+                << ",\"base_max1\":" << base_max1
+                << std::setprecision(6)
+                << ",\"base_sat0\":" << base_sat0
+                << ",\"base_sat1\":" << base_sat1
+                << ",\"cam0\":{\"i2c_bus\":" << cam0.i2c_bus
+                << ",\"module\":\"" << JsonEscape(cam0.module_id)
+                << "\",\"video\":\"" << JsonEscape(cam0.video_device) << "\"}"
+                << ",\"cam1\":{\"i2c_bus\":" << cam1.i2c_bus
+                << ",\"module\":\"" << JsonEscape(cam1.module_id)
+                << "\",\"video\":\"" << JsonEscape(cam1.video_device) << "\"}}";
+            if (!SendAllLine(client_fd, ros.str())) {
+                return "{\"ok\":false,\"error\":\"CLIENT_DISCONNECTED\",\"message\":\"Failed sending stream_ready event\"}";
+            }
+        }
+
+        constexpr auto kClientIdleTimeout = std::chrono::seconds(5);
+        constexpr size_t kMaxCmdBytes = 16384u;
+
+        std::string carry_buf;
+        bool has_last_pair = false;
+        std::vector<uint8_t> last_tight0, last_tight1;
+        RawFrame last_grey0{}, last_grey1{};
+        std::string close_reason = "stop";
+
+        auto drain = [&](CameraRole role) {
+            // The backend requests 16 buffers. At low sweep rates the entire
+            // queue can be stale. Allow for replenishment, but bound the work.
+            for (int i = 0; i < 32 && std::chrono::steady_clock::now() < session_deadline; ++i) {
+                RawFrame stale{};
+                if (!backend.PollAndDequeue(role, 0, stale)) return true;
+                if (!IsRaw12FrameBufferValid(stale)) return false;
+            }
+            return false;
+        };
+
+        auto unpack_y12p = [digital_gain](const RawFrame& src, RawFrame& dst) -> bool {
+            std::vector<uint8_t> g8;
+            int ped12 = -1;
+            if (!V4L2Mira220Backend::UnpackRaw12PToScaledGrey8(
+                    src.data.data(), src.width, src.height, src.bytes_per_line,
+                    digital_gain, g8, &ped12)) {
+                return false;
+            }
+            dst = src;
+            dst.format = CapturePixelFormat::kGrey8;
+            dst.bytes_per_line = src.width;
+            dst.bytes_used = static_cast<uint32_t>(g8.size());
+            dst.data = std::move(g8);
+            dst.bit_depth = 12;
+            dst.is_linear = true;
+            dst.pedestal12 = ped12;
+            dst.digital_gain = digital_gain;
+            return true;
+        };
+
+        while (g_running.load()) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= session_deadline) {
+                close_reason = "max_duration_expired";
+                break;
+            }
+            const auto cmd_deadline = std::min(session_deadline, now + kClientIdleTimeout);
+            std::string line;
+            bool eof_or_hup = false;
+            bool timed_out = false;
+            if (!ReadLineWithWatchdog(
+                    client_fd, carry_buf, line, cmd_deadline, kMaxCmdBytes, eof_or_hup, timed_out)) {
+                if (!g_running.load()) {
+                    close_reason = "signal";
+                } else if (eof_or_hup) {
+                    close_reason = "client_disconnected";
+                } else if (timed_out) {
+                    close_reason = (std::chrono::steady_clock::now() >= session_deadline)
+                                       ? "max_duration_expired"
+                                       : "client_idle_timeout";
+                } else {
+                    close_reason = "invalid_command_line";
+                }
+                break;
+            }
+            if (line.empty()) {
+                continue;
+            }
+
+            const std::string cmd = JsonExtractString(line, "cmd", "");
+            if (cmd == "stop") {
+                close_reason = "client_stop";
+                break;
+            }
+
+            if (cmd == "prepare_strobe") {
+                has_last_pair = false;
+                auto drained0 = std::async(std::launch::async, drain, CameraRole::kCam0);
+                const bool drained1 = drain(CameraRole::kCam1);
+                if (!drained0.get() || !drained1 || std::chrono::steady_clock::now() >= session_deadline) {
+                    return "{\"ok\":false,\"error\":\"DRAIN_FAILED\"}";
+                }
+                if (!SendAllLine(client_fd, "{\"ok\":true,\"ready\":true}")) {
+                    close_reason = "client_disconnected";
+                    break;
+                }
+                continue;
+            }
+            if (cmd == "grab") {
+                has_last_pair = false;
+                const int64_t req_id = JsonExtractInt(line, "id", 0);
+                const bool after_strobe = JsonExtractBool(line, "after_strobe", strobe_mode);
+                const std::string save_prefix = JsonExtractString(line, "save_raw12_prefix", "");
+
+                std::string prev0_path = stage_dir_clean + "/preview_cam0.jpg";
+                std::string prev1_path = stage_dir_clean + "/preview_cam1.jpg";
+                if (!save_prefix.empty()) {
+                    if (!IsPathAllowedUnder(save_prefix, guided_roots)) {
+                        if (!SendAllLine(
+                                client_fd,
+                                "{\"ok\":false,\"id\":" + std::to_string(req_id) +
+                                    ",\"error\":\"INVALID_PATH\",\"message\":\"save_raw12_prefix outside allowed roots\"}")) {
+                            close_reason = "client_disconnected";
+                            break;
+                        }
+                        continue;
+                    }
+                    prev0_path = save_prefix + "_preview_cam0.jpg";
+                    prev1_path = save_prefix + "_preview_cam1.jpg";
+                }
+
+                struct GrabSide {
+                    RawFrame best{};
+                    double mean12 = 0.0;
+                    double max12 = 0.0;
+                    double dmean12 = -1e9;
+                    double dmax12 = -1e9;
+                    double sat_frac = 0.0;
+                    bool valid = false;
+                    bool lit = false;
+                };
+                GrabSide s0{}, s1{};
+
+                auto grab_one = [&](CameraRole role, double base_mean, double base_max, GrabSide& out) {
+                    if (after_strobe) {
+                        // Dequeue up to 3 recent frames with tight <=250 ms timeout; stop immediately
+                        // once the strobe-illuminated frame arrives so steady-state runs at 6-8 fps.
+                        for (int i = 0; i < 3; ++i) {
+                            RawFrame f{};
+                            const int tmo = (i < 2) ? 250 : 200;
+                            if (!backend.PollAndDequeue(role, tmo, f) || !IsRaw12FrameBufferValid(f)) {
+                                continue;
+                            }
+                            double mx = 0.0, mv = 0.0, sf = 0.0;
+                            ComputeRaw12Stats(f, mx, mv, sf);
+                            const double dm = mv - base_mean;
+                            const double dx = mx - base_max;
+                            // A single hot pixel is not a flash. Bind the flag
+                            // to the actual selected buffer, not a later sample.
+                            const bool lit = dx >= 120.0 && dm >= 8.0;
+                            if (lit || !out.valid || dm > out.dmean12 + 1e-6 ||
+                                (std::abs(dm - out.dmean12) <= 1e-6 && dx > out.dmax12)) {
+                                out.valid = true;
+                                out.mean12 = mv;
+                                out.max12 = mx;
+                                out.dmean12 = dm;
+                                out.dmax12 = dx;
+                                out.sat_frac = sf;
+                                out.best = std::move(f);
+                            }
+                            if (lit) {
+                                out.lit = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        // Ambient mode: drain any stale queued buffers quickly, then capture 1 fresh pair.
+                        RawFrame latest{};
+                        if (drain(role) && backend.PollAndDequeue(role, 500, latest) &&
+                            IsRaw12FrameBufferValid(latest)) {
+                            double mx = 0.0, mv = 0.0, sf = 0.0;
+                            ComputeRaw12Stats(latest, mx, mv, sf);
+                            out.valid = true;
+                            out.mean12 = mv;
+                            out.max12 = mx;
+                            out.dmean12 = mv - base_mean;
+                            out.dmax12 = mx - base_max;
+                            out.sat_frac = sf;
+                            out.best = std::move(latest);
+                        }
+                    }
+                };
+
+                auto grab0 = std::async(std::launch::async, grab_one, CameraRole::kCam0,
+                                        base_mean0, base_max0, std::ref(s0));
+                grab_one(CameraRole::kCam1, base_mean1, base_max1, s1);
+                grab0.get();
+                if (std::chrono::steady_clock::now() >= session_deadline) {
+                    close_reason = "max_duration_expired";
+                    break;
+                }
+
+                if (!s0.valid || !s1.valid) {
+                    if (!SendAllLine(
+                            client_fd,
+                            "{\"ok\":false,\"id\":" + std::to_string(req_id) +
+                                ",\"error\":\"DEQUEUE_FAILED\",\"message\":\"Timed out waiting for dual RAW12 pair\"}")) {
+                        close_reason = "client_disconnected";
+                        break;
+                    }
+                    continue;
+                }
+
+                auto compute_overlap = [&]() -> bool {
+                    if (s0.best.timestamp_monotonic_ns <= 0 || s1.best.timestamp_monotonic_ns <= 0) {
+                        return false;
+                    }
+                    const double skew_ns = std::abs(static_cast<double>(s0.best.timestamp_monotonic_ns) -
+                                                    static_cast<double>(s1.best.timestamp_monotonic_ns));
+                    return skew_ns < static_cast<double>(exp_us) * 1000.0 * 0.85;
+                };
+
+                bool overlap = compute_overlap();
+                if (!after_strobe && !overlap &&
+                    s0.best.timestamp_monotonic_ns > 0 && s1.best.timestamp_monotonic_ns > 0 &&
+                    s0.best.timestamp_monotonic_ns != s1.best.timestamp_monotonic_ns &&
+                    std::chrono::steady_clock::now() < session_deadline) {
+                    // If an ambient grab straddled the two free-running EOFs, advance the
+                    // earlier-timestamp camera by one frame so adjacent overlapping frames pair.
+                    const bool cam0_earlier = s0.best.timestamp_monotonic_ns < s1.best.timestamp_monotonic_ns;
+                    const CameraRole lag_role = cam0_earlier ? CameraRole::kCam0 : CameraRole::kCam1;
+                    const double lag_base_mean = cam0_earlier ? base_mean0 : base_mean1;
+                    const double lag_base_max = cam0_earlier ? base_max0 : base_max1;
+                    GrabSide& lag_side = cam0_earlier ? s0 : s1;
+                    RawFrame next_f{};
+                    if (backend.PollAndDequeue(lag_role, 500, next_f) && IsRaw12FrameBufferValid(next_f)) {
+                        double mx = 0.0, mv = 0.0, sf = 0.0;
+                        ComputeRaw12Stats(next_f, mx, mv, sf);
+                        lag_side.mean12 = mv;
+                        lag_side.max12 = mx;
+                        lag_side.dmean12 = mv - lag_base_mean;
+                        lag_side.dmax12 = mx - lag_base_max;
+                        lag_side.sat_frac = sf;
+                        lag_side.best = std::move(next_f);
+                        overlap = compute_overlap();
+                    }
+                    if (std::chrono::steady_clock::now() >= session_deadline) {
+                        close_reason = "max_duration_expired";
+                        break;
+                    }
+                }
+                if (!after_strobe && !overlap) {
+                    if (!SendAllLine(client_fd, "{\"ok\":false,\"id\":" + std::to_string(req_id) +
+                                               ",\"error\":\"NO_EXPOSURE_OVERLAP\"}")) {
+                        close_reason = "client_disconnected";
+                        break;
+                    }
+                    continue;
+                }
+
+                std::vector<uint8_t> tight0, tight1;
+                RawFrame grey0{}, grey1{};
+                if (!RepackY12PToTight(s0.best, tight0) || !RepackY12PToTight(s1.best, tight1) ||
+                    !unpack_y12p(s0.best, grey0) || !unpack_y12p(s1.best, grey1)) {
+                    if (!SendAllLine(
+                            client_fd,
+                            "{\"ok\":false,\"id\":" + std::to_string(req_id) +
+                                ",\"error\":\"RAW12_UNPACK_ERROR\",\"message\":\"Failed unpacking or repacking RAW12 pair\"}")) {
+                        close_reason = "client_disconnected";
+                        break;
+                    }
+                    continue;
+                }
+
+                auto write_downscaled_preview = [&](const RawFrame& g, const std::string& path) -> bool {
+                    cv::Mat full(static_cast<int>(g.height), static_cast<int>(g.width), CV_8UC1,
+                                 const_cast<uint8_t*>(g.data.data()), g.bytes_per_line);
+                    const int pw = std::min<int>(800, full.cols);
+                    const int ph = std::min<int>(700, full.rows);
+                    cv::Mat small;
+                    if (full.cols != pw || full.rows != ph) {
+                        cv::resize(full, small, cv::Size(pw, ph), 0, 0, cv::INTER_AREA);
+                    } else {
+                        small = full;
+                    }
+                    return WriteAtomicJpeg(path, guided_roots, small, 80);
+                };
+
+                if (!write_downscaled_preview(grey0, prev0_path) ||
+                    !write_downscaled_preview(grey1, prev1_path)) {
+                    if (!SendAllLine(
+                            client_fd,
+                            "{\"ok\":false,\"id\":" + std::to_string(req_id) +
+                                ",\"error\":\"IO_ERROR\",\"message\":\"Failed writing guided preview JPEGs\"}")) {
+                        close_reason = "client_disconnected";
+                        break;
+                    }
+                    continue;
+                }
+
+                has_last_pair = true;
+                last_tight0 = std::move(tight0);
+                last_tight1 = std::move(tight1);
+                last_grey0 = std::move(grey0);
+                last_grey1 = std::move(grey1);
+
+                const bool strobe_detected = after_strobe && s0.lit && s1.lit && overlap;
+
+                auto append_cam_json = [](std::ostringstream& os, const GrabSide& s,
+                                          const RawFrame& g, const std::string& ppath) {
+                    os << "{\"width\":" << g.width
+                       << ",\"height\":" << g.height
+                       << ",\"sequence\":" << g.sequence
+                       << ",\"timestamp_ns\":" << g.timestamp_monotonic_ns
+                       << ",\"pedestal12\":" << g.pedestal12
+                       << std::fixed << std::setprecision(2)
+                       << ",\"mean12\":" << s.mean12
+                       << ",\"max12\":" << s.max12
+                       << ",\"dmean12\":" << s.dmean12
+                       << ",\"dmax12\":" << s.dmax12
+                       << std::setprecision(6)
+                       << ",\"sat_frac\":" << s.sat_frac
+                       << ",\"preview_path\":\"" << JsonEscape(ppath) << "\"}";
+                };
+
+                std::ostringstream os;
+                os.imbue(std::locale::classic());
+                os << "{\"ok\":true,\"id\":" << req_id
+                   << ",\"strobe_detected\":" << (strobe_detected ? "true" : "false")
+                   << ",\"cam0\":";
+                append_cam_json(os, s0, last_grey0, prev0_path);
+                os << ",\"cam1\":";
+                append_cam_json(os, s1, last_grey1, prev1_path);
+                os << "}";
+                if (!SendAllLine(client_fd, os.str())) {
+                    close_reason = "client_disconnected";
+                    break;
+                }
+            } else if (cmd == "commit_last") {
+                if (!has_last_pair) {
+                    if (!SendAllLine(
+                            client_fd,
+                            "{\"ok\":false,\"error\":\"NO_FRAME\",\"message\":\"No grabbed RAW12 pair held in memory\"}")) {
+                        close_reason = "client_disconnected";
+                        break;
+                    }
+                    continue;
+                }
+                const std::string c0_raw = JsonExtractString(line, "cam0_raw12", "");
+                const std::string c1_raw = JsonExtractString(line, "cam1_raw12", "");
+                const std::string c0_g8 = JsonExtractString(line, "cam0_grey8", "");
+                const std::string c1_g8 = JsonExtractString(line, "cam1_grey8", "");
+
+                if (c0_raw.empty() && c1_raw.empty()) {
+                    if (!SendAllLine(
+                            client_fd,
+                            "{\"ok\":false,\"error\":\"INVALID_PATH\",\"message\":\"At least one of cam0_raw12 or cam1_raw12 is required\"}")) {
+                        close_reason = "client_disconnected";
+                        break;
+                    }
+                    continue;
+                }
+                const bool paths_ok =
+                    (c0_raw.empty() || IsPathAllowedUnder(c0_raw, guided_roots)) &&
+                    (c1_raw.empty() || IsPathAllowedUnder(c1_raw, guided_roots)) &&
+                    (c0_g8.empty() || IsPathAllowedUnder(c0_g8, guided_roots)) &&
+                    (c1_g8.empty() || IsPathAllowedUnder(c1_g8, guided_roots));
+                if (!paths_ok) {
+                    if (!SendAllLine(
+                            client_fd,
+                            "{\"ok\":false,\"error\":\"INVALID_PATH\",\"message\":\"commit_last output path outside allowed roots\"}")) {
+                        close_reason = "client_disconnected";
+                        break;
+                    }
+                    continue;
+                }
+
+                bool wrote_ok = true;
+                if (!c0_raw.empty()) {
+                    wrote_ok = wrote_ok && WriteAtomicBytes(
+                        c0_raw, guided_roots, last_tight0.data(), last_tight0.size(), 0664);
+                }
+                if (wrote_ok && !c1_raw.empty()) {
+                    wrote_ok = wrote_ok && WriteAtomicBytes(
+                        c1_raw, guided_roots, last_tight1.data(), last_tight1.size(), 0664);
+                }
+                if (wrote_ok && !c0_g8.empty()) {
+                    std::vector<uint8_t> pgm0;
+                    wrote_ok = BuildGrey8PgmBytes(last_grey0, pgm0) &&
+                               WriteAtomicBytes(c0_g8, guided_roots, pgm0.data(), pgm0.size(), 0664);
+                }
+                if (wrote_ok && !c1_g8.empty()) {
+                    std::vector<uint8_t> pgm1;
+                    wrote_ok = BuildGrey8PgmBytes(last_grey1, pgm1) &&
+                               WriteAtomicBytes(c1_g8, guided_roots, pgm1.data(), pgm1.size(), 0664);
+                }
+
+                if (!wrote_ok) {
+                    if (!SendAllLine(
+                            client_fd,
+                            "{\"ok\":false,\"error\":\"IO_ERROR\",\"message\":\"Failed writing committed RAW12/PGM files safely\"}")) {
+                        close_reason = "client_disconnected";
+                        break;
+                    }
+                    continue;
+                }
+
+                std::ostringstream os;
+                os << "{\"ok\":true,\"committed\":true"
+                   << ",\"cam0_raw12_bytes\":" << (c0_raw.empty() ? 0u : last_tight0.size())
+                   << ",\"cam1_raw12_bytes\":" << (c1_raw.empty() ? 0u : last_tight1.size()) << "}";
+                if (!SendAllLine(client_fd, os.str())) {
+                    close_reason = "client_disconnected";
+                    break;
+                }
+            } else {
+                if (!SendAllLine(
+                        client_fd,
+                        "{\"ok\":false,\"error\":\"UNKNOWN_CMD\",\"message\":\"Unknown guided_cal_stream cmd '" +
+                            JsonEscape(cmd) + "'\"}")) {
+                    close_reason = "client_disconnected";
+                    break;
+                }
+            }
+        }
+
+        return "{\"ok\":true,\"event\":\"stream_closed\",\"reason\":\"" + JsonEscape(close_reason) + "\"}";
+    }
+
 private:
     void InitYoloIfAvailable() {
         const std::string param = yolo_dir_ + "/best.ncnn.param";
@@ -1247,6 +1890,13 @@ int main() {
                 resp = svc.HandleFlashCapture(cfd, req);
             } else if (op == "capture_raw12") {
                 resp = svc.HandleCaptureRaw12(req);
+            } else if (op == "guided_cal_stream") {
+                try {
+                    resp = svc.HandleGuidedCalStream(cfd, req);
+                } catch (const std::exception& e) {
+                    resp = "{\"ok\":false,\"error\":\"STREAM_FAILED\",\"message\":\"" +
+                           JsonEscape(e.what()) + "\"}";
+                }
             } else {
                 resp = "{\"ok\":false,\"error\":\"UNKNOWN_OP\",\"message\":\"Unknown op '" + JsonEscape(op) + "'\"}";
             }

@@ -313,6 +313,7 @@ const RpcJsonVal* DataOrRoot(const RpcJsonVal& root) {
 struct ParsedPulseMeta {
     double peak_ma = 0.0;
     bool unwatched_flag = false;
+    bool has_frame_index = false;
 };
 
 bool TryParseFwVersionMajorMinor(const std::string& s, uint32_t& major_out, uint32_t& minor_out) {
@@ -378,6 +379,16 @@ bool ParsePulsesArray(const RpcJsonVal* pulses_val,
         ParsedPulseMeta pm{};
         pm.peak_ma = GetDoubleVal(elem.Find("peak_ma"), 0.0);
         pm.unwatched_flag = GetBoolVal(elem.Find("unwatched"), false);
+        if (const RpcJsonVal* fi_node = elem.Find("frame_index");
+            fi_node && fi_node->type != RpcJsonVal::Type::kNull) {
+            int64_t fi_val = -1;
+            if (!TryGetInt64Val(fi_node, fi_val) || fi_val < 0 ||
+                fi_val >= static_cast<int64_t>(kMaxShotBurstFrames)) {
+                return false;
+            }
+            p.frame_index = static_cast<uint8_t>(fi_val);
+            pm.has_frame_index = true;
+        }
         p.current_verified = false;
         out.push_back(p);
         meta_out.push_back(pm);
@@ -390,12 +401,13 @@ bool TryReadReqUInt(
     const RpcJsonVal* obj,
     const char* field_name,
     UIntT& out,
-    std::string& err_out) {
+    std::string& err_out,
+    const char* prefix = "shot_ext.") {
     const RpcJsonVal* node = obj ? obj->Find(field_name) : nullptr;
     int64_t val = -1;
     if (!TryGetInt64Val(node, val) || val < 0 ||
         val > static_cast<int64_t>(std::numeric_limits<UIntT>::max())) {
-        err_out = std::string("Missing or out-of-range shot_ext.") + field_name;
+        err_out = std::string("Missing or out-of-range ") + prefix + field_name;
         return false;
     }
     out = static_cast<UIntT>(val);
@@ -408,14 +420,15 @@ bool TryReadOptUIntSentinel(
     const char* field_name,
     UIntT sentinel,
     std::optional<UIntT>& out,
-    std::string& err_out) {
+    std::string& err_out,
+    const char* prefix = "shot_ext.") {
     out.reset();
     const RpcJsonVal* node = obj ? obj->Find(field_name) : nullptr;
     if (!node || node->type == RpcJsonVal::Type::kNull) return true;
     int64_t val = -1;
     if (!TryGetInt64Val(node, val) || val < 0 ||
         val > static_cast<int64_t>(std::numeric_limits<UIntT>::max())) {
-        err_out = std::string("Invalid or out-of-range shot_ext.") + field_name;
+        err_out = std::string("Invalid or out-of-range ") + prefix + field_name;
         return false;
     }
     const auto uval = static_cast<UIntT>(val);
@@ -587,6 +600,8 @@ bool ParseBoardStatusResponseJson(const std::string& resp_json, BoardStatusSnaps
         caps ? caps->Find("shot_ext_evidence") : data->Find("shot_ext_evidence"), false);
     status_out.applied_beam_duty = GetBoolVal(
         caps ? caps->Find("applied_beam_duty") : data->Find("applied_beam_duty"), false);
+    status_out.multi_frame_shots = GetBoolVal(
+        caps ? caps->Find("multi_frame_shots") : data->Find("multi_frame_shots"), false);
     int64_t tap_seq = 0;
     if (TryGetInt64Val(data->Find("mic_tap_seq"), tap_seq) && tap_seq >= 0 &&
         tap_seq <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
@@ -792,6 +807,97 @@ bool ParseShotReportResponseJson(
             return false;
         }
         rep.shot_ext = std::move(ext);
+    }
+
+    if (const auto* sf_err = data->Find("shot_frames_join_error");
+        sf_err && sf_err->type != RpcJsonVal::Type::kNull) {
+        err_out = "shot_frames join error: " + GetStringVal(sf_err, "invalid");
+        return false;
+    }
+
+    if (const auto* sf_node = data->Find("shot_frames");
+        sf_node && sf_node->type != RpcJsonVal::Type::kNull) {
+        if (sf_node->type != RpcJsonVal::Type::kObject) {
+            err_out = "shot_frames must be a JSON object";
+            return false;
+        }
+        uint8_t frames_ver = 0;
+        uint32_t sf_boot_id = 0;
+        uint32_t sf_seq = 0;
+        uint8_t sf_n_pulses = 0;
+        if (!TryReadReqUInt<uint8_t>(sf_node, "frames_version", frames_ver, err_out, "shot_frames.") ||
+            frames_ver != 1u ||
+            !TryReadReqUInt<uint32_t>(sf_node, "boot_session_id", sf_boot_id, err_out, "shot_frames.") ||
+            !TryReadReqUInt<uint32_t>(sf_node, "seq", sf_seq, err_out, "shot_frames.") ||
+            !TryReadReqUInt<uint8_t>(sf_node, "frame_count", rep.frame_count, err_out, "shot_frames.") ||
+            !TryReadReqUInt<uint8_t>(sf_node, "strobe_frames", rep.strobe_frames, err_out, "shot_frames.") ||
+            !TryReadReqUInt<uint8_t>(sf_node, "flags", rep.frame_flags, err_out, "shot_frames.") ||
+            !TryReadReqUInt<uint8_t>(sf_node, "n_pulses", sf_n_pulses, err_out, "shot_frames.") ||
+            !TryReadReqUInt<uint16_t>(sf_node, "frame_gap_us", rep.frame_gap_us, err_out, "shot_frames.") ||
+            !TryReadReqUInt<uint16_t>(sf_node, "frame_period_us", rep.frame_period_us, err_out, "shot_frames.") ||
+            !TryReadReqUInt<uint32_t>(sf_node, "hold0_us", rep.hold0_us, err_out, "shot_frames.") ||
+            !TryReadReqUInt<uint32_t>(sf_node, "hold_rest_us", rep.hold_rest_us, err_out, "shot_frames.") ||
+            !TryReadOptUIntSentinel<uint8_t>(sf_node, "bg_frame_index", 0xFFu, rep.bg_frame_index, err_out, "shot_frames.")) {
+            if (err_out.empty()) err_out = "Unsupported shot_frames.frames_version";
+            return false;
+        }
+        // Firmware uses the CLI ticket session as shot_boot_session(). Before
+        // the first ticket boardd can legitimately report mcu_session == 0.
+        if (sf_boot_id == 0u || (rep.mcu_session != 0u && sf_boot_id != rep.mcu_session) ||
+            sf_seq != rep.shot_seq ||
+            static_cast<size_t>(sf_n_pulses) != rep.scheduled_pulses.size() ||
+            (rep.shot_ext.has_value() && sf_boot_id != rep.shot_ext->boot_session_id)) {
+            err_out = "shot_frames correlation mismatch against LINK_SHOT_REPORT";
+            return false;
+        }
+        const RpcJsonVal* pfi = sf_node->Find("pulse_frame_idx");
+        if (!pfi || pfi->type == RpcJsonVal::Type::kNull) {
+            pfi = sf_node->Find("pulse_frame_indices");
+        }
+        if (pfi && pfi->type != RpcJsonVal::Type::kNull) {
+            if (pfi->type != RpcJsonVal::Type::kArray ||
+                pfi->arr.size() != rep.scheduled_pulses.size()) {
+                err_out = "Invalid shot_frames.pulse_frame_indices length";
+                return false;
+            }
+            for (size_t k = 0; k < pfi->arr.size(); ++k) {
+                int64_t fi_val = -1;
+                if (!TryGetInt64Val(&pfi->arr[k], fi_val) || fi_val < 0 ||
+                    fi_val >= static_cast<int64_t>(rep.frame_count)) {
+                    err_out = "Invalid shot_frames.pulse_frame_indices element";
+                    return false;
+                }
+                const auto fi_u8 = static_cast<uint8_t>(fi_val);
+                if (pulse_meta[k].has_frame_index && rep.scheduled_pulses[k].frame_index != fi_u8) {
+                    err_out = "Pulse frame_index mismatch between pulses[] and shot_frames";
+                    return false;
+                }
+                rep.scheduled_pulses[k].frame_index = fi_u8;
+            }
+        } else if (rep.frame_count > 1u &&
+                   std::any_of(pulse_meta.begin(), pulse_meta.end(),
+                               [](const ParsedPulseMeta& pm) { return !pm.has_frame_index; })) {
+            err_out = "Missing multi-frame pulse assignment";
+            return false;
+        }
+    }
+
+    // Top-level aliases are not independently correlated evidence. They may
+    // confirm the joined layout or legacy one-frame defaults, never replace them.
+    auto matches_count = [&](const char* key, uint8_t expected) {
+        const auto* node = data->Find(key);
+        int64_t value = -1;
+        return !node || (TryGetInt64Val(node, value) && value == expected);
+    };
+    std::optional<uint8_t> top_bg;
+    if (!matches_count("frame_count", rep.frame_count) ||
+        !matches_count("strobe_frames", rep.strobe_frames) ||
+        (data->Find("bg_frame_index") &&
+         (!TryReadOptUIntSentinel<uint8_t>(data, "bg_frame_index", 0xFFu, top_bg, err_out, "") ||
+          top_bg != rep.bg_frame_index)) ||
+        !rep.HasConsistentFrameLayout()) {
+        err_out = "Inconsistent shot_frames layout or pulse frame_index";
+        return false;
     }
 
     // Resolve truthful ADC0 watched window (28 ms on FW 1.75+, 30 ms on FW <= 1.74).

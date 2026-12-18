@@ -126,6 +126,19 @@ BYTE_GAP_S = 0.050
 
 PING, INFO, STATUS, HIST, SHOT_REPORT, SHOT_MIC = 0x01, 0x02, 0x03, 0x04, 0x05, 0x06
 CAPS, SUP_STATUS, SUP_CTL, SHOT_EXT = 0x07, 0x08, 0x09, 0x0A
+SHOT_FRAMES = 0x0B
+LINK_SHOT_FRAMES = SHOT_FRAMES
+CAP_F_SAT_HISTORY_06     = 1 << 0
+CAP_F_CUSTOM_STRICT_07   = 1 << 1
+CAP_F_SUPERVISED_ONESHOT = 1 << 2
+CAP_F_MIC_ONLY_BEAM_OFF  = 1 << 3
+CAP_F_SHOT_EXT_EVIDENCE  = 1 << 4
+CAP_F_APPLIED_BEAM_DUTY  = 1 << 5
+CAP_F_MULTI_FRAME        = 1 << 6
+SHOT_FRAMES_VERSION      = 1
+SHOT_FRAME_F_HAS_BG_FRAME = 0x01
+SHOT_FRAME_F_PIV_STRADDLE = 0x02
+SHOT_FRAME_F_MOVIE_MODE   = 0x04
 UPD_BEGIN, UPD_DATA, UPD_END, UPD_APPLY, UPD_ABORT, UPD_STATUS = 0x10, 0x11, 0x12, 0x13, 0x14, 0x15
 CLI, CLI_OUT, CLI_ABORT, CLI_BEGIN = 0x20, 0x21, 0x22, 0x23
 PROTO_VERSION = 5
@@ -153,6 +166,8 @@ SUP_SIMPLE_FMT = '<BBII'
 SUP_CONFIRM_FMT = '<BBBBIIIHBB'
 SHOT_EXT_FMT = '<BBIIIIIBBBBHBBBBHHHHHIIIIIHHBBBBBB'
 SHOT_EXT_BYTES = struct.calcsize(SHOT_EXT_FMT)
+SHOT_FRAMES_FMT = '<BBIIBBBBHH8sIIB13s'
+SHOT_FRAMES_BYTES = struct.calcsize(SHOT_FRAMES_FMT)
 SUP_OP_BEGIN, SUP_OP_CAL_DONE, SUP_OP_CONFIRM, SUP_OP_HEARTBEAT, SUP_OP_CANCEL = 1, 2, 3, 4, 5
 SHOT_F_TEST, SHOT_F_SPEED_VALID, SHOT_F_FALLBACK, SHOT_F_LIVE, SHOT_F_LATE, SHOT_F_UNCERTAIN = (
     0x01, 0x02, 0x04, 0x08, 0x10, 0x20)
@@ -998,6 +1013,43 @@ class Link:
             'n_pulses_unwatched': nu,
             'hand': None if hand == 0xFF else ('LH' if hand == 1 else 'RH'),
             'speed_quality_code': sqc,
+        }
+
+    def shot_frames(self, stop=None):
+        """Fetch multi-frame PIV + movie + BG layout (LINK_SHOT_FRAMES 0x0B, image 1.80+)."""
+        r = self.request(SHOT_FRAMES, stop=stop)
+        if len(r) == 1 and r[0] == E_LINK_UNKNOWN:
+            raise LinkError('this board\'s firmware has no shot-frames command (requires image 1.80+)')
+        if len(r) != SHOT_FRAMES_BYTES:
+            raise LinkError('shot-frames length %d != %d' % (len(r), SHOT_FRAMES_BYTES))
+        (st, fver, boot_id, sseq, fcnt, sfrm, flg, npul,
+         fgap, fper, nibs, h0, hrest, bg_idx, _res) = struct.unpack_from(SHOT_FRAMES_FMT, r)
+        if st != 0:
+            raise LinkError('shot-frames status %s' % err_name(st))
+        if fver != SHOT_FRAMES_VERSION:
+            raise LinkError('unsupported shot-frames version %d' % fver)
+        if npul > SHOT_MAX_PULSES or fcnt > SHOT_MAX_PULSES or sfrm > fcnt:
+            raise LinkError('malformed shot-frames counts (frames=%d strobe=%d pulses=%d)'
+                            % (fcnt, sfrm, npul))
+        pulse_frame_idx = [(nibs[k >> 1] >> ((k & 1) * 4)) & 0x0F for k in range(npul)]
+        return {
+            'status': st,
+            'frames_version': fver,
+            'boot_session_id': boot_id,
+            'seq': sseq,
+            'frame_count': fcnt,
+            'strobe_frames': sfrm,
+            'flags': flg,
+            'has_bg_frame': bool(flg & SHOT_FRAME_F_HAS_BG_FRAME),
+            'piv_straddle': bool(flg & SHOT_FRAME_F_PIV_STRADDLE),
+            'movie_mode': bool(flg & SHOT_FRAME_F_MOVIE_MODE),
+            'n_pulses': npul,
+            'frame_gap_us': fgap,
+            'frame_period_us': fper,
+            'pulse_frame_idx': pulse_frame_idx,
+            'hold0_us': h0,
+            'hold_rest_us': hrest,
+            'bg_frame_index': None if bg_idx == 0xFF else bg_idx,
         }
 
     def upd_status(self, stop=None):
@@ -2027,6 +2079,18 @@ def show_shot_ext(link, args, stop=None):
             e['fallback_reason'], e['n_pulses_watched'], e['n_pulses_unwatched']))
 
 
+def show_shot_frames(link, args, stop=None):
+    f = link.shot_frames(stop=stop)
+    decide(0)
+    if getattr(args, 'json', False):
+        _out(json.dumps(f, sort_keys=True))
+        return
+    _out('frames   : #%d count=%d strobe=%d bg=%s flags=0x%02x gap=%d period=%d us h0=%d hr=%d pulses=%s'
+         % (f['seq'], f['frame_count'], f['strobe_frames'], f['bg_frame_index'],
+            f['flags'], f['frame_gap_us'], f['frame_period_us'], f['hold0_us'],
+            f['hold_rest_us'], f['pulse_frame_idx']))
+
+
 def do_abort(link, args, stop=None):
     """An abort is waited for, Ctrl-C or not: its answer says what the board did."""
     st = link.abort()
@@ -2318,6 +2382,8 @@ def main(argv=None):
     ss.add_argument('--json', action='store_true', help='emit machine-readable JSON')
     se = sub.add_parser('shot-ext', help='fetch extended shot provenance & observables (0x0A)')
     se.add_argument('--json', action='store_true', help='emit machine-readable JSON')
+    sf = sub.add_parser('shot-frames', help='fetch multi-frame PIV + movie + BG layout (0x0B)')
+    sf.add_argument('--json', action='store_true', help='emit machine-readable JSON')
     up = sub.add_parser('update', help='send, check and install a firmware image')
     up.add_argument('image', help='build/pitrac.bin (or build/pitrac.uf2)')
     up.add_argument('--yes', action='store_true', help='apply without asking')
@@ -2384,6 +2450,7 @@ def _run(args):
     handlers = {'ping': show_ping, 'info': show_info, 'status': show_status, 'hist': show_hist,
                 'shot-last': show_shot_last, 'shot-mic': show_shot_mic,
                 'caps': show_caps, 'sup-status': show_sup_status, 'shot-ext': show_shot_ext,
+                'shot-frames': show_shot_frames,
                 'upd-status': show_upd_status, 'abort': do_abort}
     try:
         if args.cmd == 'update':

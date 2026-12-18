@@ -42,6 +42,12 @@ struct BallDetection2D {
     double saturated_fraction = 0.0;
     bool border_clipped = false;
     bool saturated = false;
+    uint8_t frame_index = 0;  // Multi-frame burst frame index (0..15; 0 for legacy 1-frame shots)
+};
+
+struct V2BallObservation3D {
+    Vec3d point_world_m = {0.0, 0.0, 0.0};
+    uint8_t frame_index = 0;
 };
 
 struct SpinPredictionOutput {
@@ -129,13 +135,15 @@ struct V2ShotPipelineConfig {
     double spin_stereo_min_diff_rpm = 450.0;
     double spin_stereo_rel_diff_frac = 0.25;
     // Pass-2 C4 wide fallback attempts up to N stereo pairs (sorted shortest dt first); solo stays capped at 1.
-    size_t max_c4_stereo_pairs = 2;
+    size_t max_c4_stereo_pairs = 4;
     // Tier-2 work caps targeting < 750 ms on Pi 5; verify latency with warmed replay.
     double tier2_max_pair_dt_sec = 0.015;
     size_t tier2_max_observations = 12;
     size_t tier2_max_wide_seed_pairs = 2;
     // Flight direction unit vector in horizontal world plane (+X = target for RH, -X for LH)
     Vec3d flight_dir_horiz_world = {1.0, 0.0, 0.0};
+    // Enable exposure-scaled background subtraction when a +1 BG frame is present in the burst
+    bool enable_bg_subtraction = true;
 };
 
 struct V2MetricValidity {
@@ -189,6 +197,29 @@ struct V2ProcessedShot {
     std::vector<std::string> images;
     std::string reason;
 };
+
+// Compute exposure-scaled background subtraction factor for frame_index:
+// - Frame 0: clamp(hold0_us / hold_rest_us, 0, 1) when both > 0, else 0.0 (never over-subtract short F0).
+// - Frames > 0: 1.0.
+double ComputeBgSubtractionScale(uint8_t frame_index, uint32_t hold0_us, uint32_t hold_rest_us);
+
+// Return ascending strobe frame indices eligible for detection/refinement (NEVER includes bg_frame_index).
+// When scheduled_pulses are present, selects strobe frames with >= 1 pulse (excluding bg_frame_index);
+// otherwise selects all frames 0..FrameCount()-1 except bg_frame_index.
+std::vector<uint8_t> GetStrobeFrameIndices(const JoinedShotBundle& bundle);
+
+// Produce a non-mutating exposure-scaled background-subtracted copy of strobe_frame using bg_frame.
+// Subtracts both grey8 `data` and (when both carry valid tight Y12P `raw12_tight`) black-subtracted 12-bit ADU.
+RawFrame SubtractBackgroundFrame(
+    const RawFrame& strobe_frame,
+    const RawFrame& bg_frame,
+    double scale_f);
+
+// Return a non-mutating working copy of raw_bundle with exposure-scaled background subtraction
+// applied to strobe frames when enable_bg_subtraction && raw_bundle.HasBgFrame().
+JoinedShotBundle BuildBgSubtractedBundle(
+    const JoinedShotBundle& raw_bundle,
+    bool enable_bg_subtraction);
 
 // Run the full Board v4 multi-pulse metrology pipeline on a cleanly joined shot bundle.
 V2ProcessedShot ProcessJoinedShotBundle(

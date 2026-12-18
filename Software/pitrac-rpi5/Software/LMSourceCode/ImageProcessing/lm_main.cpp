@@ -1267,7 +1267,8 @@ static void RunBoardV4SessionLoop() {
         return out;
     };
     auto prepare_equal_spin_crops = [](
-        const RawFrame& frame,
+        const RawFrame& frame1,
+        const RawFrame& frame2,
         const BallDetection2D& det1,
         const BallDetection2D& det2,
         std::vector<float>& buf1,
@@ -1278,8 +1279,8 @@ static void RunBoardV4SessionLoop() {
         float& r2) -> bool {
         int side1 = 0;
         int side2 = 0;
-        if (!ExtractSquareBallCropLinear(frame, det1.cx_px, det1.cy_px, det1.radius_px, side1, r1, buf1) ||
-            !ExtractSquareBallCropLinear(frame, det2.cx_px, det2.cy_px, det2.radius_px, side2, r2, buf2)) {
+        if (!ExtractSquareBallCropLinear(frame1, det1.cx_px, det1.cy_px, det1.radius_px, side1, r1, buf1) ||
+            !ExtractSquareBallCropLinear(frame2, det2.cx_px, det2.cy_px, det2.radius_px, side2, r2, buf2)) {
             return false;
         }
         crop1 = cv::Mat(side1, side1, CV_32FC1, buf1.data());
@@ -1322,14 +1323,14 @@ static void RunBoardV4SessionLoop() {
         SpinPredictionOutput sp_out{};
         if (!spin_predictor || !spin_predictor->IsInitialized()) return sp_out;
 
-        const std::optional<RawFrame>& opt_frame =
-            (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
-        if (!opt_frame.has_value() || !opt_frame->valid) return sp_out;
+        const RawFrame* f1 = bundle.GetCamFrame(role, det1.frame_index);
+        const RawFrame* f2 = bundle.GetCamFrame(role, det2.frame_index);
+        if (!f1 || !f2) return sp_out;
 
         std::vector<float> buf1, buf2;
         cv::Mat crop1, crop2;
         float r1 = 0.0f, r2 = 0.0f;
-        if (!prepare_equal_spin_crops(*opt_frame, det1, det2, buf1, buf2, crop1, crop2, r1, r2)) {
+        if (!prepare_equal_spin_crops(*f1, *f2, det1, det2, buf1, buf2, crop1, crop2, r1, r2)) {
             return sp_out;
         }
 
@@ -1365,13 +1366,13 @@ static void RunBoardV4SessionLoop() {
         float candidate_score) -> SpinUniquenessOutput {
         SpinUniquenessOutput u_out{};
         if (!spin_predictor || !spin_predictor->IsInitialized()) return u_out;
-        const std::optional<RawFrame>& opt_frame =
-            (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
-        if (!opt_frame.has_value() || !opt_frame->valid) return u_out;
+        const RawFrame* f1 = bundle.GetCamFrame(role, det1.frame_index);
+        const RawFrame* f2 = bundle.GetCamFrame(role, det2.frame_index);
+        if (!f1 || !f2) return u_out;
         std::vector<float> buf1, buf2;
         cv::Mat crop1, crop2;
         float r1 = 0.0f, r2 = 0.0f;
-        if (!prepare_equal_spin_crops(*opt_frame, det1, det2, buf1, buf2, crop1, crop2, r1, r2)) {
+        if (!prepare_equal_spin_crops(*f1, *f2, det1, det2, buf1, buf2, crop1, crop2, r1, r2)) {
             return u_out;
         }
         cv::Matx33d cand_cv = cv::Matx33d::eye();
@@ -1400,13 +1401,13 @@ static void RunBoardV4SessionLoop() {
         const std::vector<Mat3d>& R_mid_candidates) -> std::vector<float> {
         std::vector<float> scores(R_mid_candidates.size(), -1.0f);
         if (!spin_predictor || !spin_predictor->IsInitialized() || R_mid_candidates.empty()) return scores;
-        const std::optional<RawFrame>& opt_frame =
-            (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
-        if (!opt_frame.has_value() || !opt_frame->valid) return scores;
+        const RawFrame* f1 = bundle.GetCamFrame(role, det1.frame_index);
+        const RawFrame* f2 = bundle.GetCamFrame(role, det2.frame_index);
+        if (!f1 || !f2) return scores;
         std::vector<float> buf1, buf2;
         cv::Mat crop1, crop2;
         float r1 = 0.0f, r2 = 0.0f;
-        if (!prepare_equal_spin_crops(*opt_frame, det1, det2, buf1, buf2, crop1, crop2, r1, r2)) {
+        if (!prepare_equal_spin_crops(*f1, *f2, det1, det2, buf1, buf2, crop1, crop2, r1, r2)) {
             return scores;
         }
         std::vector<cv::Matx33d> cv_cands;
@@ -1424,6 +1425,10 @@ static void RunBoardV4SessionLoop() {
             cv::Vec3d(view_offset_2_deg[0], view_offset_2_deg[1], view_offset_2_deg[2]),
             cv_cands);
     };
+    const char* bg_sub_env = std::getenv("PITRAC_V4_BG_SUB");
+    if (bg_sub_env && (*bg_sub_env == '0' || *bg_sub_env == 'f' || *bg_sub_env == 'F')) {
+        scfg.pipeline_cfg.enable_bg_subtraction = false;
+    }
     const char* c4_env = std::getenv("PITRAC_V4_ENABLE_C4_FALLBACK");
     const bool enable_c4 = !(c4_env && (*c4_env == '0' || *c4_env == 'f' || *c4_env == 'F'));
     if (enable_c4) {
@@ -1438,13 +1443,13 @@ static void RunBoardV4SessionLoop() {
             const Mat3d* seed_R_mid) -> SpinPredictionOutput {
             SpinPredictionOutput sp_out{};
             if (!spin_predictor || !spin_predictor->IsInitialized()) return sp_out;
-            const std::optional<RawFrame>& opt_frame =
-                (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
-            if (!opt_frame.has_value() || !opt_frame->valid) return sp_out;
+            const RawFrame* f1 = bundle.GetCamFrame(role, det1.frame_index);
+            const RawFrame* f2 = bundle.GetCamFrame(role, det2.frame_index);
+            if (!f1 || !f2) return sp_out;
             std::vector<float> buf1, buf2;
             cv::Mat crop1, crop2;
             float r1 = 0.0f, r2 = 0.0f;
-            if (!prepare_equal_spin_crops(*opt_frame, det1, det2, buf1, buf2, crop1, crop2, r1, r2)) {
+            if (!prepare_equal_spin_crops(*f1, *f2, det1, det2, buf1, buf2, crop1, crop2, r1, r2)) {
                 return sp_out;
             }
             cv::Matx33d seed_cv = cv::Matx33d::eye();
@@ -1541,7 +1546,8 @@ static void RunBoardV4SessionLoop() {
                 << ",\"max_reproj_px\":" << scfg.pipeline_cfg.max_reproj_px
                 << ",\"enable_physical_radius_gate\":" << (scfg.pipeline_cfg.enable_physical_radius_gate ? "true" : "false")
                 << ",\"position_uncertainty_mm\":" << scfg.pipeline_cfg.pulse_cfg.position_uncertainty_mm
-                << ",\"enable_c4\":" << (enable_c4 ? "true" : "false") << "}";
+                << ",\"enable_c4\":" << (enable_c4 ? "true" : "false")
+                << ",\"enable_bg_subtraction\":" << (scfg.pipeline_cfg.enable_bg_subtraction ? "true" : "false") << "}";
 
         DatasetArchiveMetadata archive_meta{};
         archive_meta.tag = dataset_tag;

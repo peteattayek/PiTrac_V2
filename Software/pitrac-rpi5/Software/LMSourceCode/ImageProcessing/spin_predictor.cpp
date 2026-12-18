@@ -203,9 +203,23 @@ SpinPredictor::Result SpinPredictor::PredictContinuous(
         return result;
     }
 
-    // The model gets the rotation roughly right; the search around its answer makes it precise
+    // The model gets the rotation roughly right; refine on normalized-convolution DoG so
+    // Pass-1 match_score and Guard-C EvaluateContinuousWideUniqueness share the exact same surface.
+    const spin_surface::SurfaceInput norm1 = spin_surface::MakeSurfaceInputNormalized(raw_ball_1, radius_1, s);
+    const spin_surface::SurfaceInput norm2 = spin_surface::MakeSurfaceInputNormalized(raw_ball_2, radius_2, s);
+    if (norm1.value.rows != s || norm1.value.cols != s || norm1.value.type() != CV_32FC1 || !norm1.value.isContinuous() ||
+        norm1.valid.rows != s || norm1.valid.cols != s || norm1.valid.type() != CV_32FC1 || !norm1.valid.isContinuous() ||
+        norm2.value.rows != s || norm2.value.cols != s || norm2.value.type() != CV_32FC1 || !norm2.value.isContinuous() ||
+        norm2.valid.rows != s || norm2.valid.cols != s || norm2.valid.type() != CV_32FC1 || !norm2.valid.isContinuous()) {
+        if (out_R_mid != nullptr) *out_R_mid = cv::Matx33d::eye();
+        result.match_score = -1.0f;
+        result.z_used_fallback = true;
+        GS_LOG_MSG(error, "SpinPredictor::PredictContinuous: normalized surface input tensor shape/continuity mismatch");
+        return result;
+    }
+
     const cv::Matx33d predicted = GramSchmidt((const float*)out.data);
-    const cv::Matx33d refined = spin_surface::RefineRotation(input1, input2, predicted, &result.match_score);
+    const cv::Matx33d refined = spin_surface::RefineRotation(norm1, norm2, predicted, &result.match_score);
 
     // Continuous double-precision perspective compensation (no integer truncation!)
     v4::Mat3d local{};
@@ -254,7 +268,8 @@ SpinPredictor::Result SpinPredictor::PredictContinuousWideFallback(
 
     Result result;
     if (out_peak_margin != nullptr) *out_peak_margin = 0.0f;
-    if (!initialized_ || !IsValidSpinCropPair(raw_ball_1, raw_ball_2) ||
+    const int s = config_.input_size;
+    if (!initialized_ || s <= 0 || !IsValidSpinCropPair(raw_ball_1, raw_ball_2) ||
         !std::isfinite(radius_1) || !std::isfinite(radius_2) ||
         radius_1 <= 0.0f || radius_2 <= 0.0f) {
         if (out_R_mid != nullptr) *out_R_mid = cv::Matx33d::eye();
@@ -264,9 +279,8 @@ SpinPredictor::Result SpinPredictor::PredictContinuousWideFallback(
     }
 
     auto t_start = std::chrono::high_resolution_clock::now();
-    const int s = config_.input_size;
-    const auto input1 = spin_surface::MakeSurfaceInput(raw_ball_1, radius_1, s);
-    const auto input2 = spin_surface::MakeSurfaceInput(raw_ball_2, radius_2, s);
+    const auto input1 = spin_surface::MakeSurfaceInputNormalized(raw_ball_1, radius_1, s);
+    const auto input2 = spin_surface::MakeSurfaceInputNormalized(raw_ball_2, radius_2, s);
 
     const auto R_v1 = spin_surface::EulerToMatrix(
         view_rotation_1_deg[0], view_rotation_1_deg[1], view_rotation_1_deg[2]);
@@ -286,7 +300,7 @@ SpinPredictor::Result SpinPredictor::PredictContinuousWideFallback(
         std::isfinite(z_max_deg) ? z_max_deg : static_cast<double>(config_.z_max_deg),
     };
     const auto ws = spin_surface::SearchRotationWide(
-        input1, input2, eff_range.z_min_deg, eff_range.z_max_deg, 24.0, 0.35f, 0.08f, local_seed_ptr);
+        input1, input2, eff_range.z_min_deg, eff_range.z_max_deg, 36.0, 0.35f, 0.08f, local_seed_ptr);
 
     v4::Mat3d local{};
     for (int r = 0; r < 3; ++r) for (int c = 0; c < 3; ++c) local[r][c] = ws.R(r, c);
@@ -340,8 +354,8 @@ bool SpinPredictor::EvaluateContinuousWideUniqueness(
         return false;
     }
 
-    const auto input1 = spin_surface::MakeSurfaceInput(raw_ball_1, radius_1, s);
-    const auto input2 = spin_surface::MakeSurfaceInput(raw_ball_2, radius_2, s);
+    const auto input1 = spin_surface::MakeSurfaceInputNormalized(raw_ball_1, radius_1, s);
+    const auto input2 = spin_surface::MakeSurfaceInputNormalized(raw_ball_2, radius_2, s);
     const auto R_v1 = spin_surface::EulerToMatrix(
         view_rotation_1_deg[0], view_rotation_1_deg[1], view_rotation_1_deg[2]);
     const auto R_v2 = spin_surface::EulerToMatrix(
@@ -354,7 +368,7 @@ bool SpinPredictor::EvaluateContinuousWideUniqueness(
     };
     const auto ws = spin_surface::EvaluateCandidateWideUniqueness(
         input1, input2, local_cand, candidate_score,
-        eff_range.z_min_deg, eff_range.z_max_deg, 24.0, 0.52f, 0.10f);
+        eff_range.z_min_deg, eff_range.z_max_deg, 36.0, 0.52f, 0.10f);
     if (out_peak_margin != nullptr) *out_peak_margin = ws.peak_margin;
     if (out_distinct_competitors != nullptr) *out_distinct_competitors = ws.distinct_competitors_evaluated;
     return ws.distinct_competitors_evaluated > 0;
@@ -375,8 +389,8 @@ std::vector<float> SpinPredictor::ScoreRotationsAtMidpointBatch(
         return out;
     }
 
-    const auto input1 = spin_surface::MakeSurfaceInput(raw_ball_1, radius_1, s);
-    const auto input2 = spin_surface::MakeSurfaceInput(raw_ball_2, radius_2, s);
+    const auto input1 = spin_surface::MakeSurfaceInputNormalized(raw_ball_1, radius_1, s);
+    const auto input2 = spin_surface::MakeSurfaceInputNormalized(raw_ball_2, radius_2, s);
     const auto R_v1 = spin_surface::EulerToMatrix(
         view_rotation_1_deg[0], view_rotation_1_deg[1], view_rotation_1_deg[2]);
     const auto R_v2 = spin_surface::EulerToMatrix(

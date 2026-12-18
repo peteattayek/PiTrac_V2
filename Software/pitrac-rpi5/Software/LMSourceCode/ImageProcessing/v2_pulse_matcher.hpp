@@ -48,6 +48,11 @@ enum class TrajectoryModel {
     kAmbiguousRollVsFlight = 3, // Slow/flat low trajectory where roll vs airborne VLA cannot be separated
 };
 
+struct PulseMatchObservation {
+    Vec3d world_m = {0.0, 0.0, 0.0};
+    uint8_t frame_index = 0;
+};
+
 struct PulseMatchCandidate {
     std::vector<size_t> pulse_indices;
     std::vector<double> rel_dt_us;
@@ -66,6 +71,7 @@ struct PulseMatchConfig {
     double ambiguous_noise_floor_scale_n4plus = 1.2; // Statistical noise floor multiplier for N>=4
     double dt_equality_tol_us = 1.0;        // Relative dt_ij considered identical within 1 us
     int max_interior_skips = 2;             // Max missed interior strobe detections between obs
+    int max_total_interior_skips = 2;       // Max cumulative interior skips across all gaps (< 0 disables)
     double timing_uncertainty_us = 10.0;    // Nominal scheduled midpoint timing uncertainty
     double min_roll_gravity_drop_mm = 4.0;  // Minimum 0.5*g*T^2 separation before testing linear roll vs flight
     // Target forward unit vector in horizontal world plane (+X for RH, -X for LH)
@@ -109,8 +115,15 @@ struct PulseMatchResult {
     std::string reason;
 };
 
-// Match ordered 3D world ball observations (meters, +X target, +Y depth, +Z up) to
-// the MCU report's scheduled pulses.
+// Match ordered 3D world ball observations (meters, +X target, +Y depth, +Z up) with
+// per-observation frame_index (enforcing scheduled_pulses[k].frame_index == obs[i].frame_index).
+PulseMatchResult MatchPulsesPhysical3D(
+    const std::vector<PulseMatchObservation>& observations,
+    const std::vector<ScheduledPulse>& scheduled_pulses,
+    const PulseMatchConfig& cfg = {},
+    std::optional<double> v_beam_diagnostic_mps = std::nullopt);
+
+// Legacy 1-frame overload (all observations assigned frame_index = 0).
 PulseMatchResult MatchPulsesPhysical3D(
     const std::vector<Vec3d>& observations_world_m,
     const std::vector<ScheduledPulse>& scheduled_pulses,

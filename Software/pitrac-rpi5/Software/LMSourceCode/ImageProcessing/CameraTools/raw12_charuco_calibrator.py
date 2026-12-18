@@ -17,6 +17,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -151,6 +152,35 @@ def u16_to_linear_u8(img16: np.ndarray) -> np.ndarray:
         return img16
     max_val = int(img16.max()) if img16.size else 4095
     if max_val <= 4095:
+        return np.clip(img16 >> 4, 0, 255).astype(np.uint8)
+    return np.clip(img16 >> 8, 0, 255).astype(np.uint8)
+
+
+def _u16_to_charuco_detect_u8(img16: np.ndarray) -> np.ndarray:
+    """Convert 12-bit/16-bit sensor data to 8-bit grayscale for ChArUco detection.
+
+    For dim 12-bit strobe-lit frames (p98 < 2000 DN and span p99.5 - p1 >= 80 DN),
+    applies a strictly linear affine stretch I' = a*I + b so chessboard saddle-point
+    and sub-pixel gradient zero crossings stay unbiased while far/edge frames detect
+    full corner counts. Dark/empty noise frames (span < 80 DN) are not stretched.
+    """
+    if img16.dtype == np.uint8:
+        return img16
+    if img16.size == 0:
+        return img16.astype(np.uint8)
+    max_val = int(img16.max())
+    if max_val <= 4095:
+        sample = (
+            img16[::8, ::8]
+            if (img16.ndim >= 2 and img16.shape[0] >= 64 and img16.shape[1] >= 64)
+            else img16
+        )
+        p1, p98, p99_5 = [float(v) for v in np.percentile(sample, [1.0, 98.0, 99.5])]
+        span = p99_5 - p1
+        if p98 < 2000.0 and span >= 80.0:
+            scale = 235.0 / max(1.0, span)
+            stretched = (img16.astype(np.float32) - p1) * scale + 8.0
+            return np.clip(stretched, 0.0, 255.0).astype(np.uint8)
         return np.clip(img16 >> 4, 0, 255).astype(np.uint8)
     return np.clip(img16 >> 8, 0, 255).astype(np.uint8)
 
@@ -1202,50 +1232,473 @@ def recalibrate_world_only(
     return result
 
 
+def _write_json_atomic(path: Path, payload: Dict[str, Any]) -> None:
+    """Atomically write strict RFC-8259 JSON (no NaN/Infinity) via sibling temp + os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, allow_nan=False)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _parse_origin_offset_arg(raw: Any) -> Tuple[float, float, float]:
+    if raw is None:
+        return (0.0, 0.0, 0.0)
+    if isinstance(raw, str):
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        if len(parts) != 3:
+            raise ValueError(f"origin_offset_world_m must have 3 comma-separated values (x,y,z); got {raw!r}")
+        vals = [float(p) for p in parts]
+    else:
+        vals = [float(v) for v in raw]
+        if len(vals) != 3:
+            raise ValueError(f"origin_offset_world_m must have length 3; got {raw!r}")
+    if not all(math.isfinite(v) for v in vals):
+        raise ValueError(f"origin_offset_world_m contains non-finite values: {raw!r}")
+    return (vals[0], vals[1], vals[2])
+
+
+def _analyze_session_weak_regions(
+    cam0_imgs: Sequence[np.ndarray],
+    cam1_imgs: Sequence[np.ndarray],
+    *,
+    grid_cols: int = 5,
+    grid_rows: int = 4,
+    cell_target: int = 3,
+) -> List[str]:
+    """Compute actionable weak-region diagnostics across 5x4 FOV grids and scale spread."""
+    row_lbls = ("top", "upper-mid", "lower-mid", "bottom")
+    col_lbls = ("far-left", "left", "center", "right", "far-right")
+    board, detector = create_v2_charuco_board()
+    weak: List[str] = []
+
+    for role_lbl, imgs in (("CAM0", cam0_imgs), ("CAM1", cam1_imgs)):
+        hm = np.zeros((grid_rows, grid_cols), dtype=np.int32)
+        scales: List[float] = []
+        valid_count = 0
+        for img in imgs:
+            g = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+            h, w = g.shape[:2]
+            if w <= 0 or h <= 0:
+                continue
+            found = detect_charuco_corners_with_ids(g, board, detector, min_corners=12)
+            if found is None:
+                continue
+            valid_count += 1
+            _, _, pts = found
+            cells = set()
+            for x, y in pts:
+                c = max(0, min(grid_cols - 1, int(math.floor((float(x) / float(w)) * grid_cols))))
+                r = max(0, min(grid_rows - 1, int(math.floor((float(y) / float(h)) * grid_rows))))
+                cells.add((r, c))
+            for r, c in cells:
+                hm[r, c] += 1
+            diag = math.hypot(
+                float(np.max(pts[:, 0]) - np.min(pts[:, 0])),
+                float(np.max(pts[:, 1]) - np.min(pts[:, 1])),
+            )
+            if diag > 1.0:
+                scales.append(diag / float(w))
+
+        if valid_count < 11:
+            weak.append(f"{role_lbl}: only {valid_count} valid ChArUco frames (need >= 11 distinct poses)")
+        zero_rim = []
+        for r in range(grid_rows):
+            for c in range(grid_cols):
+                if (r in (0, grid_rows - 1) or c in (0, grid_cols - 1)) and int(hm[r, c]) == 0:
+                    zero_rim.append(f"{row_lbls[r]} {col_lbls[c]}")
+        if zero_rim:
+            head = ", ".join(zero_rim[:4])
+            tail = f" (+{len(zero_rim) - 4} more)" if len(zero_rim) > 4 else ""
+            weak.append(f"{role_lbl} uncovered outer FOV: {head}{tail}")
+        elif int(np.count_nonzero(hm < cell_target)) > (grid_rows * grid_cols) // 2:
+            weak.append(f"{role_lbl} sparse cell density: add more varied tilted poses across outer edges")
+        if len(scales) >= 2 and (max(scales) / max(min(scales), 1e-6)) < 1.20:
+            weak.append(f"{role_lbl} narrow depth spread ({max(scales) / max(min(scales), 1e-6):.2f}x): capture closer & farther poses")
+    return weak
+
+
+def _validate_locked_intrinsics_dict(role: str, raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{role}: locked intrinsics must be a JSON object")
+    if raw.get("status") != "validated":
+        raise ValueError(f"{role}: locked intrinsics must have status=='validated' (got {raw.get('status')!r})")
+    if str(raw.get("camera_role") or "").upper() != role.upper():
+        raise ValueError(f"{role}: locked intrinsics camera_role mismatch ({raw.get('camera_role')!r})")
+    if raw.get("image_size") != [MIRA220_WIDTH, MIRA220_HEIGHT]:
+        raise ValueError(f"{role}: locked intrinsics must use native Mira220 pixels")
+    # CLI artifacts carry nested evidence; imported records retain the same
+    # pose-disjoint metric at top level. A status string alone is not evidence.
+    hold = raw.get("holdout_validation")
+    if hold is not None:
+        if not isinstance(hold, dict) or hold.get("passed") is not True or hold.get("pose_disjoint") is not True:
+            raise ValueError(f"{role}: invalid locked mono holdout")
+        rms = hold.get("rms_px")
+    else:
+        if raw.get("pose_disjoint") is not True:
+            raise ValueError(f"{role}: missing pose-disjoint mono holdout")
+        rms = raw.get("holdout_rms_px")
+    if (type(rms) not in (int, float) or not 0 <= rms <= HOLDOUT_RMS_RELEASE_LIMIT_PX
+            or raw.get("holdout_rms_px", rms) != rms):
+        raise ValueError(f"{role}: invalid locked mono holdout RMS")
+    K = np.asarray(raw.get("camera_matrix"), dtype=np.float64)
+    D = np.asarray(raw.get("dist_coeffs"), dtype=np.float64).reshape(-1)
+    if K.shape != (3, 3) or not np.all(np.isfinite(K)) or K[0, 0] <= 0.0 or K[1, 1] <= 0.0:
+        raise ValueError(f"{role}: invalid locked camera_matrix")
+    if len(D) not in (4, 5) or not np.all(np.isfinite(D)):
+        raise ValueError(f"{role}: invalid locked dist_coeffs (expected 4 or 5 finite terms)")
+    _mono_intrinsics_input_digest(role, raw)
+    return dict(raw)
+
+
+def calibrate_all_mono_stereo_world(
+    *,
+    cam0_dir: Path | str,
+    cam1_dir: Path | str,
+    world_cam0: Path | str,
+    world_cam1: Optional[Path | str] = None,
+    board_placement: str = "vertical_facing_lm",
+    origin_offset_world_m: Sequence[float] = (0.0, 0.0, 0.0),
+    keep_intrinsics: bool = False,
+    cam0_intrinsics: Optional[Dict[str, Any] | Path | str] = None,
+    cam1_intrinsics: Optional[Dict[str, Any] | Path | str] = None,
+    cam0_witness: Optional[Dict[str, Any]] = None,
+    cam1_witness: Optional[Dict[str, Any]] = None,
+    holdout_rms_limit_px: float = HOLDOUT_RMS_RELEASE_LIMIT_PX,
+    max_world_3d_rms_mm: float = WORLD_3D_RMS_RELEASE_LIMIT_MM,
+    stride_bytes: Optional[int] = None,
+    pose_map: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Unified one-click solver: CAM0 mono + CAM1 mono + Stereo extrinsics + World registration.
+
+    When `keep_intrinsics=False` (default): solves CAM0 and CAM1 mono intrinsics (using all
+    per-camera frames including mono-edge frames and the world pose when valid), then immediately
+    feeds validated intrinsics + matched stereo pairs + world pose into `calibrate_stereo_and_world`.
+    When `keep_intrinsics=True`: validates and reuses the provided locked intrinsics for stereo + world.
+    Returns a single structured payload with `all_validated`, per-stage metrics, `failed_stage`,
+    and actionable `weak_regions` diagnostics so callers perform atomic all-or-nothing import.
+    """
+    def rejected(stage: str, message: str, advice: str) -> Dict[str, Any]:
+        return {
+            "schema_version": "1.0", "mode": "solve-all", "status": "fitted",
+            "ok": False, "all_validated": False, "keep_intrinsics": keep_intrinsics,
+            "failed_stage": stage, "error": message, "weak_regions": [advice],
+            "cam0_mono": None, "cam1_mono": None, "stereo_world": None,
+            "summary": dict.fromkeys(("cam0_holdout_rms_px", "cam1_holdout_rms_px",
+                                      "stereo_holdout_rms_px", "world_3d_rms_mm")),
+        }
+
+    if not (0 < holdout_rms_limit_px <= HOLDOUT_RMS_RELEASE_LIMIT_PX
+            and 0 < max_world_3d_rms_mm <= WORLD_3D_RMS_RELEASE_LIMIT_MM):
+        return rejected("validation", "Invalid solve-all validation limits",
+                        "Use at most 0.50 native px and 3.0 mm")
+    origin_vec = _parse_origin_offset_arg(origin_offset_world_m)
+
+    c0_path = Path(cam0_dir)
+    c1_path = Path(cam1_dir)
+    c0_map: Dict[str, np.ndarray] = {}
+    c1_map: Dict[str, np.ndarray] = {}
+    for role, folder, frames in (("cam0", c0_path, c0_map), ("cam1", c1_path, c1_map)):
+        if not folder.is_dir():
+            continue
+        for p in sorted(folder.iterdir()):
+            if not p.is_file():
+                continue
+            try:
+                im = _load_frame_gray_u8(p, stride_bytes=stride_bytes)
+            except (OSError, ValueError, cv2.error) as exc:
+                return rejected(f"{role}_mono", f"{p.name}: {exc}", f"Re-capture {role} frame {p.name}")
+            if im is not None:
+                frames[p.name] = im
+
+    try:
+        w0_img = _load_frame_gray_u8(Path(world_cam0), stride_bytes=stride_bytes)
+        w1_img = _load_frame_gray_u8(Path(world_cam1), stride_bytes=stride_bytes) if world_cam1 else None
+    except (OSError, ValueError, cv2.error) as exc:
+        return rejected("world_registration", str(exc), "Re-capture synchronized CAM0+CAM1 World Pose")
+
+    cam0_mono: Optional[Dict[str, Any]] = None
+    cam1_mono: Optional[Dict[str, Any]] = None
+    stereo_world: Optional[Dict[str, Any]] = None
+    failed_stage: Optional[str] = None
+    error_msg = ""
+
+    def _resolve_pose_ids(names: Sequence[str]) -> Optional[List[str]]:
+        if pose_map is None:
+            return None
+        ids: List[str] = []
+        for nm in names:
+            pid = pose_map.get(nm)
+            if not isinstance(pid, str) or not pid.strip():
+                raise ValueError(f"pose_map missing physical pose ID for {nm}")
+            ids.append(pid)
+        return ids
+
+    # Stage 1 & 2: Mono Intrinsics (or validated locked intrinsics)
+    if keep_intrinsics:
+        try:
+            raw_c0 = (
+                json.loads(Path(cam0_intrinsics).read_text(encoding="utf-8"))
+                if isinstance(cam0_intrinsics, (Path, str))
+                else cam0_intrinsics
+            )
+            raw_c1 = (
+                json.loads(Path(cam1_intrinsics).read_text(encoding="utf-8"))
+                if isinstance(cam1_intrinsics, (Path, str))
+                else cam1_intrinsics
+            )
+            cam0_mono = _validate_locked_intrinsics_dict("CAM0", raw_c0)
+            cam1_mono = _validate_locked_intrinsics_dict("CAM1", raw_c1)
+        except Exception as exc:
+            failed_stage = "locked_intrinsics"
+            error_msg = str(exc)
+    else:
+        board, detector = create_v2_charuco_board()
+        for role, f_map, w_img, witness in (
+            ("CAM0", c0_map, w0_img, cam0_witness),
+            ("CAM1", c1_map, w1_img, cam1_witness),
+        ):
+            try:
+                if not isinstance(witness, dict):
+                    raise ValueError(f"{role}: physical_witness is required when keep_intrinsics=False")
+                names = sorted(f_map.keys())
+                imgs = [f_map[n] for n in names]
+                pids = _resolve_pose_ids(names)
+                # Include world pose in mono solve when valid (distinct physical pose bonus).
+                if w_img is not None and pids is None:
+                    if detect_charuco_corners_with_ids(w_img, board, detector, min_corners=12) is not None:
+                        imgs.append(w_img)
+                solved = calibrate_with_pose_disjoint_holdout(
+                    imgs,
+                    camera_role=role,
+                    physical_witness=witness,
+                    holdout_rms_limit_px=holdout_rms_limit_px,
+                    pose_ids=pids,
+                )
+            except Exception as exc:
+                solved = {"status": "failed", "camera_role": role, "error": str(exc)}
+            if role == "CAM0":
+                cam0_mono = solved
+            else:
+                cam1_mono = solved
+
+        c0_ok = isinstance(cam0_mono, dict) and cam0_mono.get("status") == "validated"
+        c1_ok = isinstance(cam1_mono, dict) and cam1_mono.get("status") == "validated"
+        if not c0_ok:
+            failed_stage = "cam0_mono"
+            if isinstance(cam0_mono, dict) and cam0_mono.get("error"):
+                error_msg = f"CAM0 mono solve failed: {cam0_mono['error']}"
+            else:
+                rms = ((cam0_mono or {}).get("holdout_validation") or {}).get("rms_px")
+                error_msg = f"CAM0 mono holdout validation failed (rms_px={rms}, limit={holdout_rms_limit_px})"
+        elif not c1_ok:
+            failed_stage = "cam1_mono"
+            if isinstance(cam1_mono, dict) and cam1_mono.get("error"):
+                error_msg = f"CAM1 mono solve failed: {cam1_mono['error']}"
+            else:
+                rms = ((cam1_mono or {}).get("holdout_validation") or {}).get("rms_px")
+                error_msg = f"CAM1 mono holdout validation failed (rms_px={rms}, limit={holdout_rms_limit_px})"
+
+    # Stage 3: Joint Stereo Extrinsics + World Registration (paired frames matched by filename)
+    common_names = sorted(set(c0_map.keys()) & set(c1_map.keys()))
+    if failed_stage is None:
+        if w0_img is None:
+            failed_stage = "world_registration"
+            error_msg = f"Unable to load world_cam0 image: {world_cam0}"
+        elif w1_img is None:
+            failed_stage = "world_registration"
+            error_msg = "Validated world registration requires a synchronized CAM1 World Pose"
+        elif _extract_common_stereo_corners(w0_img, w1_img, *create_v2_charuco_board()) is None:
+            failed_stage = "world_registration"
+            error_msg = "World Pose needs at least 10 shared ChArUco corners"
+        else:
+            try:
+                pairs = [(c0_map[n], c1_map[n]) for n in common_names]
+                pair_pids = _resolve_pose_ids(common_names)
+                stereo_world = calibrate_stereo_and_world(
+                    pairs,
+                    (w0_img, w1_img),
+                    cam0_mono,  # type: ignore[arg-type]
+                    cam1_mono,  # type: ignore[arg-type]
+                    board_placement=board_placement,
+                    origin_offset_world_m=origin_vec,
+                    holdout_rms_limit_px=holdout_rms_limit_px,
+                    max_world_3d_rms_mm=max_world_3d_rms_mm,
+                    pose_ids=pair_pids,
+                )
+                if stereo_world.get("status") != "validated":
+                    st_ok = bool((stereo_world.get("stereo_holdout_validation") or {}).get("passed"))
+                    w_reg = stereo_world.get("world_registration") or {}
+                    w_ok = bool(w_reg.get("passed")) and not bool(w_reg.get("provisional", False))
+                    if st_ok and not w_ok:
+                        failed_stage = "world_registration"
+                        error_msg = str(
+                            w_reg.get("error")
+                            or f"World registration failed (method={w_reg.get('method')}, rms_mm={w_reg.get('world_3d_rms_mm')})"
+                        )
+                    else:
+                        failed_stage = "stereo_world"
+                        error_msg = (
+                            f"Stereo holdout validation failed (rms_px={stereo_world.get('holdout_rms_px')}, "
+                            f"limit={holdout_rms_limit_px})"
+                        )
+            except Exception as exc:
+                stereo_world = {"status": "failed", "error": str(exc)}
+                failed_stage = "stereo_world"
+                error_msg = f"Stereo/World solve failed: {exc}"
+
+    all_validated = (
+        failed_stage is None
+        and isinstance(cam0_mono, dict)
+        and cam0_mono.get("status") == "validated"
+        and isinstance(cam1_mono, dict)
+        and cam1_mono.get("status") == "validated"
+        and isinstance(stereo_world, dict)
+        and stereo_world.get("status") == "validated"
+    )
+
+    weak_regions: List[str] = []
+    if not all_validated:
+        weak_regions = _analyze_session_weak_regions(list(c0_map.values()), list(c1_map.values()))
+        if failed_stage == "world_registration":
+            weak_regions.insert(0, "Re-capture synchronized CAM0+CAM1 World Pose with full board visible")
+        elif failed_stage == "locked_intrinsics":
+            weak_regions.insert(0, "Re-solve both mono cameras without Keep locked intrinsics")
+        elif not weak_regions:
+            weak_regions.append("Add sharp, distinct tilted poses at multiple depths in both cameras")
+
+    c0_rms = ((cam0_mono or {}).get("holdout_validation") or {}).get("rms_px")
+    if c0_rms is None and isinstance(cam0_mono, dict):
+        c0_rms = cam0_mono.get("holdout_rms_px")
+    c1_rms = ((cam1_mono or {}).get("holdout_validation") or {}).get("rms_px")
+    if c1_rms is None and isinstance(cam1_mono, dict):
+        c1_rms = cam1_mono.get("holdout_rms_px")
+
+    st_dict = stereo_world if isinstance(stereo_world, dict) else {}
+    baseline_m = st_dict.get("baseline_m")
+    summary = {
+        "cam0_holdout_rms_px": float(c0_rms) if isinstance(c0_rms, (int, float)) and math.isfinite(float(c0_rms)) else None,
+        "cam1_holdout_rms_px": float(c1_rms) if isinstance(c1_rms, (int, float)) and math.isfinite(float(c1_rms)) else None,
+        "stereo_holdout_rms_px": (
+            float(st_dict["holdout_rms_px"])
+            if isinstance(st_dict.get("holdout_rms_px"), (int, float)) and math.isfinite(float(st_dict["holdout_rms_px"]))
+            else None
+        ),
+        "stereo_sampson_rms_px": (
+            float(st_dict["sampson_rms_px"])
+            if isinstance(st_dict.get("sampson_rms_px"), (int, float)) and math.isfinite(float(st_dict["sampson_rms_px"]))
+            else None
+        ),
+        "baseline_mm": (
+            round(float(baseline_m) * 1000.0, 2)
+            if isinstance(baseline_m, (int, float)) and math.isfinite(float(baseline_m))
+            else None
+        ),
+        "world_3d_rms_mm": (
+            float(st_dict["world_3d_rms_mm"])
+            if isinstance(st_dict.get("world_3d_rms_mm"), (int, float)) and math.isfinite(float(st_dict["world_3d_rms_mm"]))
+            else None
+        ),
+        "cam0_frames": len(c0_map),
+        "cam1_frames": len(c1_map),
+        "stereo_pairs": len(common_names),
+        "holdout_rms_limit_px": float(holdout_rms_limit_px),
+        "max_world_3d_rms_mm": float(max_world_3d_rms_mm),
+    }
+
+    return {
+        "schema_version": "1.0",
+        "mode": "solve-all",
+        "ok": bool(all_validated),
+        "all_validated": bool(all_validated),
+        "status": "validated" if all_validated else "fitted",
+        "keep_intrinsics": bool(keep_intrinsics),
+        "failed_stage": failed_stage,
+        "error": error_msg,
+        "weak_regions": weak_regions,
+        "summary": summary,
+        "cam0_mono": cam0_mono,
+        "cam1_mono": cam1_mono,
+        "stereo_world": stereo_world,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 def _load_frame_gray_u8(path: Path, *, stride_bytes: Optional[int] = None) -> Optional[np.ndarray]:
     ext = path.suffix.lower()
     if ext in (".raw", ".raw12", ".y12p"):
         w, h, sidecar_stride = _read_y12p_sidecar_meta(path)
         eff_stride = stride_bytes if stride_bytes is not None else sidecar_stride
-        return u16_to_linear_u8(unpack_y12p_to_u16(path.read_bytes(), width=w, height=h, stride_bytes=eff_stride))
+        return _u16_to_charuco_detect_u8(
+            unpack_y12p_to_u16(path.read_bytes(), width=w, height=h, stride_bytes=eff_stride)
+        )
     if ext in (".png", ".tif", ".tiff"):
         img = cv2.imread(str(path), cv2.IMREAD_UNCHANGED)
         if img is not None:
-            return u16_to_linear_u8(img)
+            return _u16_to_charuco_detect_u8(img)
     return None
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Board v4 M5a/M6 offline RAW12 ChArUco calibrator")
+    ap.add_argument("--mode", choices=["mono", "stereo", "world-only", "solve-all"], default=None,
+                    help="Calibration mode (solve-all runs CAM0 mono + CAM1 mono + stereo + world atomically)")
     ap.add_argument("--stereo", action="store_true", help="Run joint stereo extrinsics + world registration")
     ap.add_argument("--world-only", action="store_true", help="Re-solve ONLY world registration while preserving validated rigid (R_10, t_10)")
+    ap.add_argument("--keep-intrinsics", action="store_true", help="Reuse locked validated CAM0/CAM1 intrinsics (--mode solve-all)")
     ap.add_argument("--existing-stereo", help="Path to existing validated stereo JSON (--world-only mode)")
     ap.add_argument("--stride-bytes", type=int, default=None, help="Explicit Y12P row stride in bytes for padded .raw12 files")
     ap.add_argument("--pose-map", help="JSON object mapping each input filename to its physical pose ID (repeats share one ID)")
+    ap.add_argument("--holdout-rms-limit-px", type=float, default=HOLDOUT_RMS_RELEASE_LIMIT_PX,
+                    help="Holdout reprojection RMS validation ceiling in native pixels")
+    ap.add_argument("--max-world-3d-rms-mm", type=float, default=WORLD_3D_RMS_RELEASE_LIMIT_MM,
+                    help="World 3D Kabsch RMS validation ceiling in millimeters")
     # Mono mode arguments
     ap.add_argument("--input-dir", help="Directory of .raw/.raw12 (Y12P) or .png frames (mono mode)")
     ap.add_argument("--camera-role", choices=["CAM0", "CAM1"], help="Camera role (mono mode)")
     ap.add_argument("--i2c-bus", type=int, help="I2C bus number (mono mode)")
     ap.add_argument("--module-id", help="Physical camera module ID (mono mode)")
-    ap.add_argument("--lens-id", help="Lens ID (mono mode)")
-    ap.add_argument("--focus-mark", default="", help="Focus mark annotation (mono mode)")
+    ap.add_argument("--lens-id", help="Lens ID (mono / solve-all mode)")
+    ap.add_argument("--focus-mark", default="", help="Focus mark annotation (mono / solve-all mode)")
+    ap.add_argument("--cam0-i2c-bus", type=int, help="CAM0 I2C bus number (--mode solve-all)")
+    ap.add_argument("--cam0-module-id", help="CAM0 physical module ID (--mode solve-all)")
+    ap.add_argument("--cam1-i2c-bus", type=int, help="CAM1 I2C bus number (--mode solve-all)")
+    ap.add_argument("--cam1-module-id", help="CAM1 physical module ID (--mode solve-all)")
+    ap.add_argument("--cam0-output", help="Optional atomic output path for CAM0 mono JSON (--mode solve-all)")
+    ap.add_argument("--cam1-output", help="Optional atomic output path for CAM1 mono JSON (--mode solve-all)")
+    ap.add_argument("--stereo-output", help="Optional atomic output path for stereo+world JSON (--mode solve-all)")
     ap.add_argument("--schema-v1-output", help="Optional path to also write result.schema.json v1 adapter output (mono mode)")
     ap.add_argument("--result-schema", type=Path, help="Path to the canonical result.schema.json when installed outside the repository")
     ap.add_argument("--schema-v1-evidence", help="Measured result-v1 evidence sections for this fit (required with --schema-v1-output)")
     # Stereo + world mode arguments
-    ap.add_argument("--cam0-dir", help="Directory of synchronized CAM0 frames (--stereo mode)")
-    ap.add_argument("--cam1-dir", help="Directory of synchronized CAM1 frames (--stereo mode)")
-    ap.add_argument("--world-cam0", help="Path to world-reference CAM0 frame (--stereo mode)")
-    ap.add_argument("--world-cam1", help="Optional path to world-reference CAM1 frame (--stereo mode)")
-    ap.add_argument("--cam0-intrinsics", help="Path to validated CAM0 intrinsics JSON (--stereo mode)")
-    ap.add_argument("--cam1-intrinsics", help="Path to validated CAM1 intrinsics JSON (--stereo mode)")
-    ap.add_argument("--board-placement", default="vertical_facing_lm", help="World board placement (--stereo mode)")
+    ap.add_argument("--cam0-dir", help="Directory of synchronized CAM0 frames (--stereo / --mode solve-all)")
+    ap.add_argument("--cam1-dir", help="Directory of synchronized CAM1 frames (--stereo / --mode solve-all)")
+    ap.add_argument("--world-cam0", help="Path to world-reference CAM0 frame (--stereo / --mode solve-all)")
+    ap.add_argument("--world-cam1", help="Optional path to world-reference CAM1 frame (--stereo / --mode solve-all)")
+    ap.add_argument("--cam0-intrinsics", help="Path to validated CAM0 intrinsics JSON (--stereo / --keep-intrinsics)")
+    ap.add_argument("--cam1-intrinsics", help="Path to validated CAM1 intrinsics JSON (--stereo / --keep-intrinsics)")
+    ap.add_argument("--board-placement", default="vertical_facing_lm", help="World board placement")
+    ap.add_argument("--origin-offset-world-m", default="0,0,0", help="World origin offset X,Y,Z in meters")
     ap.add_argument("--output", required=True, help="Output result.json path")
     args = ap.parse_args(list(argv) if argv is not None else None)
 
-    if args.stereo and args.world_only:
-        ap.error("--stereo and --world-only are mutually exclusive")
-    if bool(args.schema_v1_output) != bool(args.schema_v1_evidence) or ((args.stereo or args.world_only) and args.schema_v1_output):
+    eff_mode = args.mode
+    if eff_mode is None:
+        if args.stereo and args.world_only:
+            ap.error("--stereo and --world-only are mutually exclusive")
+        eff_mode = "stereo" if args.stereo else ("world-only" if args.world_only else "mono")
+    else:
+        if (args.stereo and eff_mode != "stereo") or (args.world_only and eff_mode != "world-only"):
+            ap.error("--mode conflicts with --stereo / --world-only")
+
+    if bool(args.schema_v1_output) != bool(args.schema_v1_evidence) or (eff_mode != "mono" and args.schema_v1_output):
         ap.error("--schema-v1-output and --schema-v1-evidence must be supplied together in mono mode")
 
     pose_map = json.loads(Path(args.pose_map).read_text(encoding="utf-8")) if args.pose_map else None
@@ -1264,8 +1717,81 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    origin_offset = _parse_origin_offset_arg(args.origin_offset_world_m)
 
-    if args.stereo:
+    if eff_mode == "solve-all":
+        req_flags = [
+            ("--cam0-dir", args.cam0_dir),
+            ("--cam1-dir", args.cam1_dir),
+            ("--world-cam0", args.world_cam0),
+        ]
+        if args.keep_intrinsics:
+            req_flags.extend([
+                ("--cam0-intrinsics", args.cam0_intrinsics),
+                ("--cam1-intrinsics", args.cam1_intrinsics),
+            ])
+        else:
+            req_flags.extend([
+                ("--cam0-i2c-bus", args.cam0_i2c_bus),
+                ("--cam0-module-id", args.cam0_module_id),
+                ("--cam1-i2c-bus", args.cam1_i2c_bus),
+                ("--cam1-module-id", args.cam1_module_id),
+                ("--lens-id", args.lens_id),
+            ])
+        missing = [flag for flag, val in req_flags if val is None or val == ""]
+        if missing:
+            ap.error(f"--mode solve-all requires: {', '.join(missing)}")
+
+        c0_wit = None
+        c1_wit = None
+        if not args.keep_intrinsics:
+            c0_wit = {
+                "i2c_bus": args.cam0_i2c_bus,
+                "module_id": args.cam0_module_id,
+                "lens_id": args.lens_id,
+                "focus_mark": args.focus_mark,
+            }
+            c1_wit = {
+                "i2c_bus": args.cam1_i2c_bus,
+                "module_id": args.cam1_module_id,
+                "lens_id": args.lens_id,
+                "focus_mark": args.focus_mark,
+            }
+
+        res = calibrate_all_mono_stereo_world(
+            cam0_dir=args.cam0_dir,
+            cam1_dir=args.cam1_dir,
+            world_cam0=args.world_cam0,
+            world_cam1=args.world_cam1,
+            board_placement=args.board_placement,
+            origin_offset_world_m=origin_offset,
+            keep_intrinsics=bool(args.keep_intrinsics),
+            cam0_intrinsics=args.cam0_intrinsics,
+            cam1_intrinsics=args.cam1_intrinsics,
+            cam0_witness=c0_wit,
+            cam1_witness=c1_wit,
+            holdout_rms_limit_px=float(args.holdout_rms_limit_px),
+            max_world_3d_rms_mm=float(args.max_world_3d_rms_mm),
+            stride_bytes=args.stride_bytes,
+            pose_map=pose_map,
+        )
+        _write_json_atomic(out_path, res)
+        if res["all_validated"]:
+            if args.cam0_output and isinstance(res.get("cam0_mono"), dict):
+                _write_json_atomic(Path(args.cam0_output), res["cam0_mono"])
+            if args.cam1_output and isinstance(res.get("cam1_mono"), dict):
+                _write_json_atomic(Path(args.cam1_output), res["cam1_mono"])
+            if args.stereo_output and isinstance(res.get("stereo_world"), dict):
+                _write_json_atomic(Path(args.stereo_output), res["stereo_world"])
+        s = res["summary"]
+        print(
+            f"Wrote {out_path} (mode=solve-all, all_validated={res['all_validated']}, "
+            f"cam0_rms={s['cam0_holdout_rms_px']}, cam1_rms={s['cam1_holdout_rms_px']}, "
+            f"stereo_rms={s['stereo_holdout_rms_px']}, world_3d_mm={s['world_3d_rms_mm']})"
+        )
+        return 0 if res["all_validated"] else 2
+
+    if eff_mode == "stereo":
         missing = [
             flag
             for flag, val in (
@@ -1306,9 +1832,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             c0_intr,
             c1_intr,
             board_placement=args.board_placement,
+            origin_offset_world_m=origin_offset,
+            holdout_rms_limit_px=float(args.holdout_rms_limit_px),
+            max_world_3d_rms_mm=float(args.max_world_3d_rms_mm),
             pose_ids=pose_ids,
         )
-        out_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        _write_json_atomic(out_path, res)
         w_rms_str = (
             f"{res['world_3d_rms_mm']:.3f}"
             if res["world_3d_rms_mm"] is not None
@@ -1320,7 +1849,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
         return 0 if res["status"] == "validated" else 2
 
-    if args.world_only:
+    if eff_mode == "world-only":
         missing = [
             flag
             for flag, val in (
@@ -1349,8 +1878,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             c0_intr,
             c1_intr,
             board_placement=args.board_placement,
+            origin_offset_world_m=origin_offset,
+            max_world_3d_rms_mm=float(args.max_world_3d_rms_mm),
         )
-        out_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
+        _write_json_atomic(out_path, res)
         w_rms_str = (
             f"{res['world_3d_rms_mm']:.3f}"
             if res["world_3d_rms_mm"] is not None

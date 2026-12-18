@@ -126,10 +126,42 @@ static bool decode_words(void) {
     return true;
 }
 
+static bool multiframe_plan_limits_and_cycles(void) {
+    const cam_req_t q = { 200u, 4000u, 100u };
+    cam_plan_t p;
+
+    // 1-frame via multi API matches cam_plan_make()
+    const cam_multi_t m1 = { 1u, 1000u, 0u, 0u };
+    CHECK(cam_plan_make_multi(&q, &m1, HZ, &p) == CAM_PLAN_OK);
+    CHECK(p.frame_count == 1u && p.g == 0u && p.h_rest == 0u && p.h >= 1u);
+
+    // 12-frame 87 fps movie (50 + 11 * 11500 = 126,550 us <= 250,000 us)
+    const cam_multi_t m12 = { 12u, 50u, 100u, 11400u };
+    CHECK(cam_plan_make_multi(&q, &m12, HZ, &p) == CAM_PLAN_OK);
+    CHECK(p.frame_count == 12u && p.h >= 1u && p.g >= 1u && p.h_rest >= 1u);
+    const uint32_t rel = cam_release_after_fire_cycles(&p, 0u);
+    const float rel_us = cam_cycles_to_us(rel, HZ);
+    CHECK(fabsf(rel_us - 126550.0f) < 1.0f);
+
+    // Invalid counts & span > CAM_HOLD_MAX_US (250 ms) rejected
+    const cam_multi_t m0 = { 0u, 50u, 100u, 11400u };
+    CHECK(cam_plan_make_multi(&q, &m0, HZ, &p) == CAM_PLAN_HOLD);
+    const cam_multi_t m17 = { 17u, 50u, 100u, 11400u };
+    CHECK(cam_plan_make_multi(&q, &m17, HZ, &p) == CAM_PLAN_HOLD);
+    const cam_multi_t mover = { 12u, 50u, 100u, 24900u }; // 50 + 11 * 25000 = 275,050 > 250,000
+    CHECK(cam_plan_make_multi(&q, &mover, HZ, &p) == CAM_PLAN_HOLD);
+
+    // Smallest legal hold at slowest clock still clamps segment count >= 1 (never DONE sentinel 0)
+    const cam_req_t qmin = { 0u, CAM_TIMEOUT_MIN_US, CAM_HOLD_MIN_US };
+    CHECK(cam_plan_make(&qmin, CAM_SYS_HZ_MIN, &p) == CAM_PLAN_OK && p.h >= 1u);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
         TEST(request_limits), TEST(counts_round_trip), TEST(conversions), TEST(decode_words),
+        TEST(multiframe_plan_limits_and_cycles),
 #undef TEST
     };
     if (argc == 2) {

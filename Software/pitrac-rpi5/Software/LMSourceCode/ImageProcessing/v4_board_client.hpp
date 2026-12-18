@@ -27,6 +27,10 @@ namespace golf_sim::v4 {
 
 constexpr double kAdcWatchWindowV175Us = 28000.0;
 constexpr double kAdcWatchWindowLegacyUs = 30000.0;
+constexpr uint8_t kMaxShotBurstFrames = 16;
+constexpr uint8_t kShotFrameFlagHasBg = 0x01;
+constexpr uint8_t kShotFrameFlagPivStraddle = 0x02;
+constexpr uint8_t kShotFrameFlagMovieMode = 0x04;
 
 enum class TriggerKind {
     kDetected = 0,
@@ -59,6 +63,7 @@ struct ScheduledPulse {
     double t_start_us = 0.0;        // Scheduled rising edge relative to burst time origin (us)
     double width_us = 0.0;          // Scheduled pulse width (us)
     bool current_verified = false;  // True ONLY if entire pulse fell inside ADC0 watched window (28 ms FW 1.75+, 30 ms <= 1.74) and verified by readback/shot_ext
+    uint8_t frame_index = 0;        // Multi-frame burst frame index (0..15; 0 for legacy 1-frame shots)
 
     // Nominal scheduled midpoint (NOT a measured optical center-of-light unless waveform proven!)
     double NominalMidpointUs() const { return t_start_us + 0.5 * width_us; }
@@ -163,12 +168,39 @@ struct BoardShotReport {
     std::optional<ShotMicTelemetry> mic;
     // Firmware 1.74+ additive LINK_SHOT_EXT (0x0A) provenance & observables
     std::optional<ShotExtTelemetry> shot_ext;
+    // Firmware 1.80+ additive LINK_SHOT_FRAMES (0x0B) multi-frame metadata (defaults to 1-frame)
+    uint8_t frame_count = 1;
+    uint8_t strobe_frames = 1;
+    uint8_t frame_flags = 0;
+    uint16_t frame_gap_us = 0;
+    uint16_t frame_period_us = 0;
+    uint32_t hold0_us = 0;
+    uint32_t hold_rest_us = 0;
+    std::optional<uint8_t> bg_frame_index;
 
     // Monotonic arrival timestamp when daemon/LM observed report
     int64_t observed_monotonic_ns = 0;
     // Optional MCU millisecond timestamp from LINK_SHOT_REPORT (helps identify unchanged retained reports)
     std::optional<uint32_t> mcu_timestamp_ms;
     std::vector<ScheduledPulse> scheduled_pulses;
+
+    // Same contract for live RPCs, join inputs and archived replay. A refused
+    // attempt can have zero frames; pulses can never target a background.
+    bool HasConsistentFrameLayout() const {
+        if (frame_count > kMaxShotBurstFrames || strobe_frames > frame_count ||
+            (!scheduled_pulses.empty() && strobe_frames == 0u) ||
+            ((frame_flags & kShotFrameFlagHasBg) != 0u) != bg_frame_index.has_value() ||
+            (bg_frame_index && (*bg_frame_index >= frame_count || strobe_frames >= frame_count))) {
+            return false;
+        }
+        uint8_t previous = 0;
+        for (const auto& pulse : scheduled_pulses) {
+            if (pulse.frame_index >= frame_count || pulse.frame_index < previous ||
+                pulse.frame_index == bg_frame_index) return false;
+            previous = pulse.frame_index;
+        }
+        return true;
+    }
 
     bool IsLiveEligibleByReport() const {
         return trigger_kind == TriggerKind::kDetected &&
@@ -213,6 +245,7 @@ struct BoardStatusSnapshot {
     bool mic_only_beam_off = false;
     bool shot_ext_evidence = false;
     bool applied_beam_duty = false;
+    bool multi_frame_shots = false;
     uint32_t mic_tap_seq = 0;
     uint32_t last_tap_ms = 0;
     int beam_duty_pct = 25;

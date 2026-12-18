@@ -522,6 +522,10 @@ class PiTracServer:
         return False
 
     def _setup_security_middleware(self) -> None:
+        # Serialize role mutation/reset with capture admission and the entire
+        # solve/import. Never queue a live start or put Stop behind this lock.
+        raw12_operation = asyncio.Lock()
+
         @self.app.middleware("http")
         async def security_guard(request: Request, call_next):
             path = request.url.path
@@ -558,6 +562,7 @@ class PiTracServer:
 
             # 2) State-changing operator API routes -> strict Origin/Referer + Content-Type CSRF + operator token
             privileged_read = path in {"/api/strobe-calibration/diagnostics", "/api/strobe-calibration/dac-start",
+                                       "/api/v2/calibration/raw12/guided/status",
                                        "/api/pico/rms-stream", "/api/update/check", "/api/update/branches"}
             if path.startswith("/api/") and (method in _STATE_CHANGING_METHODS or privileged_read):
                 sec_fetch = request.headers.get("sec-fetch-site", "").strip().lower()
@@ -636,6 +641,15 @@ class PiTracServer:
                         if not media_type:
                             return JSONResponse(status_code=415, content={"error": "UNSUPPORTED_MEDIA_TYPE"})
 
+            if method == "POST" and path in {
+                "/api/v2/cameras/swap", "/api/v2/session/config",
+                "/api/v2/calibration/raw12/guided/start", "/api/v2/calibration/raw12/solve-all",
+                "/api/v2/calibration/raw12/reset",
+            }:
+                if raw12_operation.locked():
+                    return JSONResponse(status_code=409, content={"ok": False, "error": "CALIBRATION_BUSY"})
+                async with raw12_operation:
+                    return await call_next(request)
             return await call_next(request)
 
     @asynccontextmanager
@@ -1647,6 +1661,10 @@ class PiTracServer:
             else:
                 swap_cameras = old_swap
 
+            if (swap_cameras != old_swap and self.v2_camera_manager is not None
+                    and self.v2_camera_manager.is_guided_session_active()):
+                return JSONResponse(status_code=409, content={"ok": False, "error": "GUIDED_SESSION_ACTIVE"})
+
             updates = {
                 "gs_config.board_v4.session.mode": mode,
                 "gs_config.board_v4.session.ready_gate": ready_gate,
@@ -1839,6 +1857,8 @@ class PiTracServer:
                     content={"ok": False, "error": "INVALID_VALUE", "message": "swap_cameras must be a literal boolean"},
                 )
             new_swap = body["swap_cameras"]
+            if self.v2_camera_manager.is_guided_session_active():
+                return JSONResponse(status_code=409, content={"ok": False, "error": "GUIDED_SESSION_ACTIVE"})
             old_swap = bool(self.config_manager.get_config("gs_config.board_v4.session.swap_cameras") or False)
             ok_set, msg_set, _ = self.config_manager.set_config("gs_config.board_v4.session.swap_cameras", new_swap)
             if not ok_set:
@@ -2038,6 +2058,191 @@ class PiTracServer:
             if self.v2_camera_manager is None:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
             return await asyncio.to_thread(self.v2_camera_manager.reset_charuco_session)
+
+        @self.app.post("/api/v2/calibration/raw12/guided/start")
+        async def v2_raw12_guided_start(request: Request):
+            if self.v2_camera_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            use_strobe = body.get("use_strobe", False)
+            if type(use_strobe) is not bool:
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_MODE"})
+            ws_id = body.get("ws_id")
+            if (use_strobe or ws_id is not None) and (not isinstance(ws_id, str) or not ws_id):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "GUIDED_WS_REQUIRED"})
+            if use_strobe and self.v2_board_manager is None:
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "BOARD_UNAVAILABLE", "message": "Board manager unavailable"},
+                )
+            kwargs: Dict[str, Any] = {
+                "use_strobe": use_strobe,
+                "ws_id": ws_id,
+                "confirm_live_flash": (body.get("confirm_live_flash") is True),
+                "target_amps": body.get("target_amps", 5.5),
+                "pulse_us": body.get("pulse_us", 20),
+                "fps": body.get("fps"),
+                "exposure_us": body.get("exposure_us"),
+                "digital_gain": body.get("digital_gain", 4),
+                "max_frames": body.get("max_frames", 40),
+                "max_cell_hits": body.get("max_cell_hits", 4),
+                "max_duration_s": body.get("max_duration_s", 45.0),
+                "resume": bool(body.get("resume", False)),
+            }
+            return await asyncio.to_thread(
+                self.v2_camera_manager.start_guided_cal_session,
+                self.v2_board_manager if use_strobe else None,
+                **kwargs,
+            )
+
+        @self.app.post("/api/v2/calibration/raw12/guided/stop")
+        async def v2_raw12_guided_stop(request: Request):
+            if self.v2_camera_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            raw_body = await request.body()
+            body = await request.json() if raw_body else {}
+            reason = str(body.get("reason") or "USER_STOP") if isinstance(body, dict) else "USER_STOP"
+            return await asyncio.to_thread(self.v2_camera_manager.stop_guided_cal_session, reason=reason)
+
+        @self.app.post("/api/v2/calibration/raw12/guided/tag-world")
+        async def v2_raw12_guided_tag_world(request: Request):
+            if self.v2_camera_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            raw_body = await request.body()
+            body = await request.json() if raw_body else {}
+            timeout_s = 5.0
+            if isinstance(body, dict) and body.get("timeout_s") is not None:
+                try:
+                    timeout_s = max(0.5, min(15.0, float(body["timeout_s"])))
+                except (TypeError, ValueError):
+                    return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_TIMEOUT"})
+            return await asyncio.to_thread(self.v2_camera_manager.tag_current_frame_as_world, timeout_s=timeout_s)
+
+        @self.app.get("/api/v2/calibration/raw12/guided/status")
+        async def v2_raw12_guided_status():
+            if self.v2_camera_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            return await asyncio.to_thread(self.v2_camera_manager.get_guided_cal_status)
+
+        @self.app.post("/api/v2/calibration/raw12/solve-all")
+        async def v2_raw12_solve_all(request: Request):
+            if self.v2_camera_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            lens_id = body.get("lens_id", "mira220-stock")
+            focus_mark = body.get("focus_mark", "")
+            if (
+                not isinstance(focus_mark, str)
+                or not isinstance(lens_id, str)
+                or not lens_id.strip()
+            ):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "Invalid lens_id or focus_mark"})
+            origin_raw = body.get("origin_offset_world_m", [0.0, 0.0, 0.0])
+            if not isinstance(origin_raw, (list, tuple)) or len(origin_raw) != 3:
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "origin_offset_world_m must be a 3-element list [x, y, z]"},
+                )
+            res = await asyncio.to_thread(
+                self.v2_camera_manager.solve_and_import_all_raw12,
+                self.config_manager,
+                board_placement=str(body.get("board_placement", "vertical_facing_lm")),
+                origin_offset_world_m=origin_raw,
+                keep_intrinsics=bool(body.get("keep_intrinsics", False)),
+                lens_id=lens_id,
+                focus_mark=focus_mark,
+            )
+            if isinstance(res, dict) and res.get("ok"):
+                lm_st = await asyncio.to_thread(self.pitrac_manager.get_status)
+                res["lm_restart_required"] = bool(lm_st.get("is_running", False))
+            return res
+
+        @self.app.websocket("/ws/v2/calibration/guided")
+        async def v2_guided_cal_ws(websocket: WebSocket) -> None:
+            await websocket.accept()
+            if self.v2_camera_manager is None:
+                await websocket.send_json({"error": "Not a Board v4 host"})
+                await websocket.close(code=1008)
+                return
+
+            try:
+                hello = await asyncio.wait_for(websocket.receive_json(), timeout=10)
+            except Exception:
+                await websocket.close(code=1008)
+                return
+
+            test_peer = self._testing_mode and _is_loopback_client(
+                websocket.client.host if websocket.client else None, allow_testclient=True
+            )
+            if self.require_operator_auth or not test_peer:
+                origin = websocket.headers.get("origin", "")
+                scheme = "https" if websocket.url.scheme == "wss" else "http"
+                provided = hello.get("operator_token") if isinstance(hello, dict) else None
+                if (
+                    not self.operator_token
+                    or not isinstance(provided, str)
+                    or not hmac.compare_digest(provided.encode(), self.operator_token.encode())
+                    or not self._is_origin_allowed(origin, websocket.headers.get("host", ""), scheme)
+                ):
+                    await websocket.close(code=1008)
+                    return
+
+            loop = asyncio.get_running_loop()
+            queue: asyncio.Queue = asyncio.Queue(maxsize=4)
+            sub_id = self.v2_camera_manager.register_guided_ws_subscriber(loop, queue)
+            try:
+                init_status = await asyncio.to_thread(self.v2_camera_manager.get_guided_cal_status)
+                await websocket.send_json({"event": "status", "status": init_status, "ws_id": sub_id})
+
+                async def _sender() -> None:
+                    while True:
+                        msg = await queue.get()
+                        await websocket.send_json(msg)
+
+                async def _receiver() -> None:
+                    while True:
+                        incoming = await websocket.receive_json()
+                        if not isinstance(incoming, dict):
+                            continue
+                        cmd = incoming.get("cmd")
+                        if cmd == "stop":
+                            await asyncio.to_thread(
+                                self.v2_camera_manager.stop_guided_cal_session,
+                                reason="WS_CLIENT_STOP",
+                            )
+                        elif cmd == "tag_world":
+                            tag_res = await asyncio.to_thread(
+                                self.v2_camera_manager.tag_current_frame_as_world,
+                                timeout_s=5.0,
+                            )
+                            await websocket.send_json({"event": "tag_world_result", "result": tag_res})
+                        elif cmd == "ping":
+                            await websocket.send_json({"event": "pong"})
+
+                send_task = asyncio.create_task(_sender())
+                recv_task = asyncio.create_task(_receiver())
+                try:
+                    done, pending = await asyncio.wait(
+                        {send_task, recv_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in pending:
+                        task.cancel()
+                    await asyncio.gather(*done, *pending, return_exceptions=True)
+                finally:
+                    for task in (send_task, recv_task):
+                        if not task.done():
+                            task.cancel()
+            except WebSocketDisconnect:
+                pass
+            except Exception as exc:
+                logger.debug(f"Guided calibration WebSocket ended: {exc}")
+            finally:
+                self.v2_camera_manager.unregister_guided_ws_subscriber(sub_id)
 
         @self.app.post("/api/v2/calibration/import/{camera_role}")
         async def v2_import_calibration(camera_role: str, request: Request):
@@ -3942,6 +4147,15 @@ class PiTracServer:
         logger.info("Shutting down PiTrac Web Server...")
 
         self.shutdown_flag = True
+
+        if self.v2_camera_manager is not None:
+            try:
+                await asyncio.to_thread(
+                    self.v2_camera_manager.stop_guided_cal_session,
+                    reason="SERVER_SHUTDOWN",
+                )
+            except Exception as exc:
+                logger.warning(f"Error stopping guided calibration session on shutdown: {exc}")
 
         await self.sim_manager.stop()
 

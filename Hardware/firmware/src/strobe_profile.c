@@ -853,3 +853,268 @@ strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
         return out->err;
     }
 }
+
+// ---------------------------------------------------------------------------
+// 1.80: Unified Multi-Frame 87 fps PIV + +1 Background Frame Planner
+// ---------------------------------------------------------------------------
+
+void strobe_multiframe_cfg_default(strobe_multiframe_cfg_t *cfg) {
+    if (!cfg) return;
+    cfg->gap_us     = STROBE_PIV_GAP_DEFAULT_US;
+    cfg->period_us  = STROBE_PIV_PERIOD_DEFAULT_US;
+    cfg->fov_mm     = STROBE_PIV_FOV_DEFAULT_MM;
+    cfg->pulse_us   = STROBE_PIV_PULSE_DEFAULT_US;
+    cfg->max_frames = STROBE_PIV_MAX_FRAMES_DEFAULT;
+    cfg->bg_frame   = true;
+}
+
+void strobe_frame_plan_single(uint32_t hold_us, uint8_t strobe_frames,
+                              strobe_frame_plan_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->frame_count    = 1u;
+    out->strobe_frames  = strobe_frames > 1u ? 1u : strobe_frames;
+    out->bg_frame_index = 0xFFu;
+    out->hold0_us       = hold_us;
+}
+
+static bool mf_cfg_valid(const strobe_multiframe_cfg_t *c) {
+    if (!c) return false;
+    if (c->gap_us < STROBE_PIV_GAP_MIN_US || c->gap_us > STROBE_PIV_GAP_MAX_US) return false;
+    if (c->period_us < STROBE_PIV_PERIOD_MIN_US || c->period_us > STROBE_PIV_PERIOD_MAX_US) return false;
+    if (c->fov_mm < STROBE_PIV_FOV_MIN_MM || c->fov_mm > STROBE_PIV_FOV_MAX_MM) return false;
+    if (c->pulse_us < STROBE_PIV_PULSE_MIN_US || c->pulse_us > STROBE_PIV_PULSE_MAX_US) return false;
+    if (c->max_frames < STROBE_PIV_MAX_FRAMES_MIN || c->max_frames > STROBE_PIV_MAX_FRAMES_MAX) return false;
+    return c->period_us > c->gap_us + 200u;
+}
+
+static uint32_t mf_total_cam_us(uint32_t hold0_us, uint32_t period_us, uint8_t fc) {
+    return hold0_us + (uint32_t)(fc - 1u) * period_us;
+}
+
+static uint32_t mf_round_div(uint32_t um, float v_mps) {
+    return (uint32_t)((float)um / v_mps + 0.5f);
+}
+
+// Frame holds run from FIRE, but profile timestamps run from GPIO25 rise.
+// Allow 4..5 us gate latency plus a microsecond for PIO loop quantization.
+#define MF_GATE_MAX_US (STROBE_PIO_GATE_TO_EDGE_US + 1u)
+#define MF_CLOSE_US    (15u + MF_GATE_MAX_US + 1u)
+
+// Minimum Phase B rising edge that strictly clears strobe_live_watch_plan()'s
+// [28000, freeze_rel + 6000) us tail-slack dead zone (+4 us safety margin).
+static uint32_t mf_min_phase_b_rise(const uint32_t *t, const uint32_t *w, uint32_t n) {
+    uint32_t last_w = 0u;
+    for (uint32_t i = 0u; i < n; i++) {
+        if (t[i] < (uint32_t)STROBE_LIVE_WATCH_MAX_US) last_w = i;
+        else break;
+    }
+    const uint32_t last_end = t[last_w] + 4u + w[last_w];
+    uint32_t freeze_rel = (uint32_t)STROBE_LIVE_WATCH_MAX_US;
+    if (last_end + (uint32_t)STROBE_LIVE_POST_US > freeze_rel) {
+        freeze_rel = last_end + (uint32_t)STROBE_LIVE_POST_US;
+    }
+    return freeze_rel + (uint32_t)STROBE_LIVE_TAIL_MIN_SLACK_US;
+}
+
+static strobe_plan_err_t mf_finalize(const strobe_multiframe_cfg_t *cfg,
+                                     const uint32_t *t, const uint32_t *w,
+                                     const uint8_t *pf, uint32_t n,
+                                     uint32_t hold0_us, uint8_t base_flags,
+                                     strobe_profile_t *prof_out,
+                                     strobe_frame_plan_t *fp_out) {
+    if (n < 1u || n > STROBE_PROFILE_MAX_PULSES) return STROBE_PLAN_OVER_CHARGE;
+    memset(prof_out, 0, sizeof(*prof_out));
+    memset(fp_out, 0, sizeof(*fp_out));
+
+    prof_out->count = n;
+    for (uint32_t i = 0u; i < n; i++) {
+        prof_out->width_us[i] = w[i];
+        if (i + 1u < n) {
+            if (t[i + 1u] <= t[i] + w[i]) return STROBE_PLAN_OVER_CHARGE;
+            prof_out->gap_us[i] = t[i + 1u] - t[i] - w[i];
+        }
+        fp_out->pulse_frame_idx[i] = pf[i];
+    }
+    profile_finalize_derived(prof_out);
+
+    if (strobe_validate_live_profile(prof_out, (uint32_t)STROBE_SW_MAX_US) != STROBE_BURST_OK) {
+        return STROBE_PLAN_OVER_CHARGE;
+    }
+
+    const uint8_t strobe_frames = (uint8_t)(pf[n - 1u] + 1u);
+    uint8_t frame_count = strobe_frames;
+    uint8_t flags = base_flags;
+    uint8_t bg_idx = 0xFFu;
+
+    if (cfg->bg_frame &&
+        frame_count < cfg->max_frames &&
+        frame_count < STROBE_PIV_MAX_FRAMES_MAX &&
+        mf_total_cam_us(hold0_us, cfg->period_us, (uint8_t)(frame_count + 1u)) <= CAM_HOLD_MAX_US) {
+        bg_idx = frame_count;
+        frame_count++;
+        flags |= SHOT_FRAME_F_HAS_BG_FRAME;
+    }
+    if (mf_total_cam_us(hold0_us, cfg->period_us, frame_count) > CAM_HOLD_MAX_US) {
+        return STROBE_PLAN_OVER_CHARGE;
+    }
+
+    fp_out->frame_count     = frame_count;
+    fp_out->strobe_frames   = strobe_frames;
+    fp_out->flags           = flags;
+    fp_out->bg_frame_index  = bg_idx;
+    fp_out->frame_gap_us    = (uint16_t)cfg->gap_us;
+    fp_out->frame_period_us = (uint16_t)cfg->period_us;
+    fp_out->hold0_us        = hold0_us;
+    fp_out->hold_rest_us    = cfg->period_us - cfg->gap_us;
+    return STROBE_PLAN_OK;
+}
+
+// Place pulse `k` into frame >= `f_start` with boundary and dead-zone guards.
+static bool mf_place_pulse(const strobe_multiframe_cfg_t *cfg,
+                           uint32_t hold0_us, uint8_t max_strobe,
+                           uint32_t *t, uint32_t *w, uint8_t *pf,
+                           uint32_t k, uint32_t cand_t, uint32_t pw, uint8_t f_start) {
+    uint32_t tr = cand_t;
+    uint8_t f = f_start < 1u ? 1u : f_start;
+    const uint32_t min_t = (k > 0u) ? (t[k - 1u] + w[k - 1u] + (uint32_t)STROBE_MIN_GAP_US) : 0u;
+    while (f < max_strobe) {
+        const uint32_t t_open = hold0_us + (uint32_t)(f - 1u) * cfg->period_us + cfg->gap_us;
+        const uint32_t t_fall = hold0_us + (uint32_t)f * cfg->period_us;
+        if (tr < t_open + 80u) tr = t_open + 100u;
+        if (tr < min_t)        tr = min_t;
+        if (tr + MF_GATE_MAX_US >= (uint32_t)STROBE_LIVE_WATCH_MAX_US) {
+            const uint32_t mb = mf_min_phase_b_rise(t, w, k);
+            if (tr < mb) tr = mb;
+        }
+        if (tr + pw > t_fall - 30u) {
+            f++;
+            continue;
+        }
+        if (tr + pw + PIO_STARTUP_US + STROBE_PIO_IRQ_AFTER_LAST_US > (uint32_t)STROBE_LIVE_SPAN_MAX_US) {
+            return false;
+        }
+        t[k]  = tr;
+        w[k]  = pw;
+        pf[k] = f;
+        return true;
+    }
+    return false;
+}
+
+static strobe_plan_err_t mf_plan_5pulse(const strobe_multiframe_cfg_t *cfg,
+                                        uint32_t pw, uint32_t p1, const uint32_t raw[3],
+                                        strobe_profile_t *prof_out,
+                                        strobe_frame_plan_t *fp_out) {
+    const uint32_t hold0 = p1 + pw + MF_CLOSE_US;
+    const uint8_t max_strobe = (cfg->bg_frame && cfg->max_frames >= 3u)
+                             ? (uint8_t)(cfg->max_frames - 1u) : cfg->max_frames;
+    uint32_t t[STROBE_PROFILE_MAX_PULSES];
+    uint32_t w[STROBE_PROFILE_MAX_PULSES];
+    uint8_t  pf[STROBE_PROFILE_MAX_PULSES];
+    t[0] = 0u; w[0] = pw; pf[0] = 0u;
+    t[1] = p1; w[1] = pw; pf[1] = 0u;
+    uint32_t n = 2u;
+    for (uint32_t j = 0u; j < 3u; j++) {
+        if (!mf_place_pulse(cfg, hold0, max_strobe, t, w, pf, n, raw[j], pw,
+                            (j == 0u) ? 1u : pf[n - 1u])) {
+            break;
+        }
+        n++;
+    }
+    return mf_finalize(cfg, t, w, pf, n, hold0, SHOT_FRAME_F_PIV_STRADDLE, prof_out, fp_out);
+}
+
+strobe_plan_err_t strobe_plan_multiframe_fixed(const strobe_multiframe_cfg_t *cfg,
+                                               strobe_profile_t *prof_out,
+                                               strobe_frame_plan_t *fp_out) {
+    if (!mf_cfg_valid(cfg) || !prof_out || !fp_out) return STROBE_PLAN_BAD_SPEED;
+    const uint32_t pw = cfg->pulse_us;
+    const uint32_t hold0 = 850u + pw + MF_CLOSE_US;
+    const uint32_t f1_min = hold0 + cfg->gap_us + 80u;
+    const uint32_t shift = (1250u < f1_min) ? ((hold0 + cfg->gap_us + 100u) - 1250u) : 0u;
+    const uint32_t raw[3] = { 1250u + shift, 2550u + shift, 4350u + shift };
+    return mf_plan_5pulse(cfg, pw, 850u, raw, prof_out, fp_out);
+}
+
+strobe_plan_err_t strobe_plan_multiframe(float speed_mps,
+                                         const strobe_multiframe_cfg_t *cfg,
+                                         strobe_profile_t *prof_out,
+                                         strobe_frame_plan_t *fp_out) {
+    if (!mf_cfg_valid(cfg) || !prof_out || !fp_out) return STROBE_PLAN_BAD_SPEED;
+    if (!isfinite(speed_mps) || speed_mps < STROBE_PIV_V_MIN_MPS ||
+        speed_mps > STROBE_V_MAX_MPS) {
+        return STROBE_PLAN_BAD_SPEED;
+    }
+
+    if (speed_mps >= 18.0f) {
+        const uint32_t pw = cfg->pulse_us;
+        const uint32_t dt_piv = (speed_mps <= 45.0f) ? 350u
+                              : ((speed_mps <= 58.0f) ? 550u : 900u);
+        const uint32_t p1 = mf_round_div(60000u, speed_mps);
+        const uint32_t p2 = p1 + dt_piv;
+        const uint32_t p3 = p2 + mf_round_div(75000u, speed_mps);
+        const uint32_t p4 = p3 + mf_round_div(105000u, speed_mps);
+        const uint32_t raw[3] = { p2, p3, p4 };
+        return mf_plan_5pulse(cfg, pw, p1, raw, prof_out, fp_out);
+    }
+
+    // Regime 2 (Chips 7..18 m/s) & Regime 3 (Putts / slow < 7 m/s).
+    uint32_t t[STROBE_PROFILE_MAX_PULSES];
+    uint32_t w[STROBE_PROFILE_MAX_PULSES];
+    uint8_t  pf[STROBE_PROFILE_MAX_PULSES];
+    const uint8_t max_strobe = (cfg->bg_frame && cfg->max_frames >= 3u)
+                             ? (uint8_t)(cfg->max_frames - 1u) : cfg->max_frames;
+    const uint32_t pw    = (speed_mps < 4.0f) ? 25u : cfg->pulse_us;
+    const uint32_t hold0 = (pw + 25u > 50u) ? (pw + 25u) : 50u;
+    const uint32_t dt_piv = (speed_mps < 7.0f) ? 3000u : 700u;
+    const float    fov_um = (float)cfg->fov_mm * 1000.0f;
+
+    t[0] = 0u; w[0] = pw; pf[0] = 0u;
+    uint32_t n = 1u;
+
+    if (!mf_place_pulse(cfg, hold0, max_strobe, t, w, pf, n, dt_piv, pw, 1u)) {
+        return STROBE_PLAN_OVER_CHARGE;
+    }
+    n++;
+    if (speed_mps >= 12.0f) {
+        const uint32_t t_fall1 = hold0 + cfg->period_us;
+        const uint32_t cand2   = t[1] + mf_round_div(75000u, speed_mps);
+        if (cand2 >= t[1] + pw + (uint32_t)STROBE_MIN_GAP_US && cand2 + pw <= t_fall1 - 30u) {
+            t[n] = cand2; w[n] = pw; pf[n] = 1u; n++;
+        }
+    }
+
+    for (uint8_t f = 2u; f < max_strobe && n < STROBE_PROFILE_MAX_PULSES; f++) {
+        const uint8_t need_fc = (uint8_t)(f + 1u + (cfg->bg_frame ? 1u : 0u));
+        if (mf_total_cam_us(hold0, cfg->period_us, need_fc) > CAM_HOLD_MAX_US) break;
+
+        const uint32_t t_open = hold0 + (uint32_t)(f - 1u) * cfg->period_us + cfg->gap_us;
+        const uint32_t t_fall = hold0 + (uint32_t)f * cfg->period_us;
+        uint32_t tr = t_open + 100u;
+        if (speed_mps * (float)tr >= fov_um) break;
+
+        if (tr + MF_GATE_MAX_US >= (uint32_t)STROBE_LIVE_WATCH_MAX_US) {
+            const uint32_t mb = mf_min_phase_b_rise(t, w, n);
+            if (tr < mb) {
+                if (mb + pw <= t_fall - 30u && mb >= t_open + 80u) tr = mb;
+                else continue;
+            }
+        }
+        if (speed_mps * (float)tr >= fov_um) break;
+        if (tr < t[n - 1u] + w[n - 1u] + (uint32_t)STROBE_MIN_GAP_US) continue;
+        // The tail's hardware interlock samples GPIO10 at the rising edge;
+        // also keep the full pulse inside the hold at worst launch lateness.
+        if (tr + pw + MF_CLOSE_US + STROBE_LIVE_TAIL_MAX_LATE_US > t_fall) continue;
+        if (tr + pw + PIO_STARTUP_US + STROBE_PIO_IRQ_AFTER_LAST_US > (uint32_t)STROBE_LIVE_SPAN_MAX_US)
+            break;
+        // 9 A * 1 us = 9 uC; 6.0 mC cap = 6000 uC.
+        if ((n + 1u) * pw * 9u > 6000u) break;
+
+        t[n] = tr; w[n] = pw; pf[n] = f; n++;
+    }
+
+    return mf_finalize(cfg, t, w, pf, n, hold0,
+                       (uint8_t)(SHOT_FRAME_F_PIV_STRADDLE | SHOT_FRAME_F_MOVIE_MODE),
+                       prof_out, fp_out);
+}

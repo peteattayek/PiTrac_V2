@@ -287,9 +287,25 @@ static bool g_cam_running = false;
 static bool g_strobe_armed = false;
 static uint8_t g_strobe_pulses = 0u;
 void camera_safe_off(void) { g_cam_running = false; }
+void camera_service_tx(void) {}
 bool camera_busy(void) { return g_cam_running; }
 bool camera_trigger_is_high(void) { return false; }
 cam_start_t camera_start(const cam_plan_t *plan) { (void)plan; g_cam_running = true; return CAM_START_OK; }
+cam_start_t camera_start_multi_for_deadline(uint32_t timeout_us, uint32_t hold_us,
+                                            const cam_multi_t *multi,
+                                            uint32_t sys_hz,
+                                            bool has_deadline, uint64_t target_fire_us,
+                                            cam_pre_enable_fn_t pre_enable_ok,
+                                            void *pre_enable_ctx,
+                                            cam_plan_err_t *out_plan_err,
+                                            uint32_t *out_actual_delay_us,
+                                            bool *out_late,
+                                            uint64_t *out_trig_us) {
+    (void)multi;
+    return camera_start_for_deadline(timeout_us, hold_us, sys_hz, has_deadline, target_fire_us,
+                                     pre_enable_ok, pre_enable_ctx, out_plan_err,
+                                     out_actual_delay_us, out_late, out_trig_us);
+}
 cam_start_t camera_start_for_deadline(uint32_t timeout_us, uint32_t hold_us,
                                       uint32_t sys_hz,
                                       bool has_deadline, uint64_t target_fire_us,
@@ -527,6 +543,8 @@ static void reset_all(void) {
     adc_engine_set_mode(ADC_MODE_IDLE);
     power_fsm_init();
     shot_init();
+    // Pre-1.80 supply & interval-rounding suite checks legacy 1-frame 8-pulse D4 fallback.
+    (void)shot_param_set_u32(shot_param_find("piv_mode"), 0u);
 }
 
 static bool bring_up_running_with_pi(void) {

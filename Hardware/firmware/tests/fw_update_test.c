@@ -1799,6 +1799,7 @@ static bool proto_shapes(void) {
     static const uint8_t no_payload[] = { LINK_PING, LINK_INFO, LINK_STATUS, LINK_HIST,
                                           LINK_SHOT_REPORT, LINK_SHOT_MIC,
                                           LINK_CAPS, LINK_SUP_STATUS, LINK_SHOT_EXT,
+                                          LINK_SHOT_FRAMES,
                                           LINK_UPD_END, LINK_UPD_APPLY, LINK_UPD_ABORT, LINK_UPD_STATUS };
     for (size_t k = 0; k < sizeof(no_payload); k++)
         CHECK(req(no_payload[k], p, 1, r) == 1u && r[0] == LINK_E_LENGTH);
@@ -1808,8 +1809,11 @@ static bool proto_shapes(void) {
     CHECK(req(LINK_SUP_CTL, p, 10, r) == LINK_SUP_CTL_RSP_BYTES && r[0] == LINK_E_LENGTH &&
           r[1] == SHOT_SUP_OUT_REFUSED && r[2] == SHOT_SUP_EXT_VERSION);
     CHECK(req(LINK_CAPS, NULL, 0, r) == LINK_CAPS_BYTES && r[0] == 0u);
+    CHECK(((uint32_t)r[3] | ((uint32_t)r[4] << 8) | ((uint32_t)r[5] << 16) | ((uint32_t)r[6] << 24)) == LINK_CAPS_V180_ALL);
     CHECK(req(LINK_SUP_STATUS, NULL, 0, r) == LINK_SUP_STATUS_BYTES && r[0] == 0u);
     CHECK(req(LINK_SHOT_EXT, NULL, 0, r) == LINK_SHOT_EXT_BYTES && r[0] == 0u);
+    CHECK(req(LINK_SHOT_FRAMES, NULL, 0, r) == LINK_SHOT_FRAMES_BYTES && r[0] == 0u &&
+          r[1] == LINK_SHOT_FRAMES_VER && r[10] == 0u && r[11] == 0u && r[34] == 0xFFu);
     CHECK(req(LINK_UPD_BEGIN, p, 35, r) == 1u && r[0] == LINK_E_LENGTH);
     CHECK(req(LINK_UPD_BEGIN, p, 37, r) == 1u && r[0] == LINK_E_LENGTH);
     CHECK(req(LINK_UPD_DATA, p, 4, r) == 1u && r[0] == LINK_E_LENGTH);

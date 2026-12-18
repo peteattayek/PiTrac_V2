@@ -9,6 +9,10 @@ over `/run/pitrac-camd/camd.sock` with kernel SO_PEERCRED and `/run/pitrac-camer
 
 from __future__ import annotations
 
+import asyncio
+import base64
+from collections import deque
+from contextlib import nullcontext
 import datetime
 import hashlib
 import json
@@ -24,12 +28,15 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 
+from guided_cal_coverage import GuidedStereoCoverageTracker
 from v2_board_manager import _PULSE_GUARD_MARKERS, is_verified_disarm_response
 from v2_calibration_importer import (
     CalibrationValidationError,
+    _save_calibration_updates_atomic,
     _verify_stereo_mono_bindings,
+    import_v2_stereo_through_config,
     is_v2_stereo_bound_to_active_mono,
     validate_v2_intrinsics_payload,
     validate_v2_stereo_payload,
@@ -407,6 +414,963 @@ def _parse_peak_amps(text: str) -> Optional[float]:
     return None
 
 
+def _parse_measured_charge_mc(text: str) -> Optional[float]:
+    """Extract measured charge in mC from firmware strobe pulse output when present."""
+    m = re.search(r"measured\s+charge\s*(?:=|:)?\s*([0-9]+(?:\.[0-9]+)?)\s*mC\b", text, re.I)
+    if m:
+        val = float(m.group(1))
+        if math.isfinite(val) and val >= 0.0:
+            return val
+    return None
+
+
+GUIDED_STROBE_MAX_DURATION_S = 45.0
+GUIDED_AMBIENT_MAX_DURATION_S = 60.0
+GUIDED_MAX_FRAMES_CAP = 60
+GUIDED_MIN_FRAMES_CAP = 10
+GUIDED_DEFAULT_MAX_CELL_HITS = 4
+GUIDED_MIN_CELL_HITS = 2
+GUIDED_MAX_CELL_HITS = 8
+GUIDED_ROLLING_CHARGE_WINDOW_S = 10.0
+GUIDED_ROLLING_CHARGE_SOFT_CAP_MC = 24.0
+GUIDED_ROLLING_CHARGE_HARD_CAP_MC = 30.0
+# strobe_plan.c:strobe_burst_charge_mc books at the design current, NOT the
+# measured plateau. Every guided width is below the hardware width clamp.
+GUIDED_BOOKING_AMPS = 9.0
+GUIDED_WS_DISCONNECT_GRACE_S = 3.0
+
+
+def _guarded_staircase_target_reached(amps: float, target_amps: float) -> bool:
+    """Stop on an already verified <= 6.0 A plateau, before risking another fine step."""
+    # cli.c rounds % to 1024 DAC levels: 34->35% is 10 levels, 35->36% is
+    # 11. Extrapolating just the last step can miss a >6 A pulse even at a
+    # 5.5 A target. Reserve 0.60 A for Board 5's ~0.54 A longer fine step.
+    return (amps >= target_amps or amps >= 6.0 - 0.60
+            or (target_amps >= 5.6 and amps >= target_amps - 0.35))
+
+
+def _next_guarded_staircase_pct(
+    pct: int,
+    last_amps: float,
+    target_amps: float,
+    fine_mode: bool,
+) -> Tuple[int, bool]:
+    """Advance +3% coarse until close to target_amps, then +1% fine (never skipping 30%)."""
+    # Stay coarse (+3%) while below LED conduction threshold (< 0.1 A) so open-load stops cleanly at 30%.
+    fine_threshold = max(0.1, target_amps - 1.8)
+    now_fine = fine_mode or (last_amps >= fine_threshold)
+    step = 1 if now_fine else 3
+    next_pct = pct + step
+    if pct < 30 < next_pct:
+        next_pct = 30
+    return next_pct, now_fine
+
+
+class _GuidedStop(RuntimeError):
+    """Admission refused before the next hardware operation."""
+
+
+class _UnixGuidedCamdStream:
+    """Persistent AF_UNIX newline-JSON stream client for pitrac-camd `guided_cal_stream`."""
+
+    def __init__(self, socket_path: str, open_req: Dict[str, Any], timeout_sec: float = 15.0,
+                 on_connected: Optional[Callable[["_UnixGuidedCamdStream"], None]] = None) -> None:
+        if not hasattr(socket, "AF_UNIX"):
+            raise CamDaemonUnavailableError("AF_UNIX socket unsupported on this host")
+        if not Path(socket_path).exists():
+            raise CamDaemonUnavailableError(f"pitrac-camd socket not found at {socket_path}")
+        self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._sock.settimeout(timeout_sec)
+        self._fp = None
+        self._closed = False
+        try:
+            self._sock.connect(socket_path)
+            if on_connected is not None:
+                on_connected(self)
+            self._sock.sendall((json.dumps(open_req) + "\n").encode("utf-8"))
+            self._fp = self._sock.makefile("r", encoding="utf-8")
+            ready_line = self._fp.readline()
+            if not ready_line:
+                raise CamDaemonUnavailableError("pitrac-camd closed before stream_ready")
+            ready_obj = json.loads(ready_line)
+            if not isinstance(ready_obj, dict) or ready_obj.get("event") != "stream_ready":
+                msg = (
+                    str(ready_obj.get("message") or ready_obj.get("error") or ready_obj)
+                    if isinstance(ready_obj, dict)
+                    else str(ready_obj)
+                )
+                code = str(ready_obj.get("error") or "STREAM_START_FAILED") if isinstance(ready_obj, dict) else "STREAM_START_FAILED"
+                raise CamDaemonUnavailableError(f"{code}: {msg}")
+            self.ready_event: Dict[str, Any] = ready_obj
+        except Exception:
+            self.close()
+            raise
+
+    def send_cmd(self, cmd: Dict[str, Any]) -> Dict[str, Any]:
+        if self._closed or self._fp is None:
+            raise CamDaemonUnavailableError("guided_cal_stream is closed")
+        try:
+            self._sock.sendall((json.dumps(cmd) + "\n").encode("utf-8"))
+            line = self._fp.readline()
+            if not line:
+                raise CamDaemonUnavailableError("pitrac-camd closed guided_cal_stream unexpectedly")
+            obj = json.loads(line)
+            if not isinstance(obj, dict):
+                raise CamDaemonUnavailableError("Invalid non-object JSON from pitrac-camd")
+            return obj
+        except (OSError, json.JSONDecodeError) as exc:
+            raise CamDaemonUnavailableError(f"guided_cal_stream IPC error: {exc}") from exc
+
+    def cancel(self) -> None:
+        # Interrupt a blocked read without racing the owner's close()/readline().
+        try:
+            self._sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._sock.settimeout(1.5)
+            self._sock.sendall(b'{"cmd":"stop"}\n')
+            if self._fp is not None:
+                self._fp.readline()
+        except Exception:
+            pass
+        finally:
+            try:
+                if self._fp is not None:
+                    self._fp.close()
+            except Exception:
+                pass
+            try:
+                self._sock.close()
+            except Exception:
+                pass
+
+
+class GuidedRaw12CalSession:
+    """Persistent 6-8 fps strobe-synced (or 8-10 fps ambient) guided ChArUco capture session.
+
+    Safety invariants:
+    - Single `SUPERVISED_CAL` lease + single coarse(+3%)/fine(+1%) staircase (<= 6.0 A, >= 30% open-load stop).
+    - Rolling 10 s software charge budget guard stopping cleanly before 24.0 mC (FW hard cap 30.0 mC).
+    - Hard caps: max 45 s in strobe mode (60 s ambient), max 60 accepted keyframes, pulse_us 10..40.
+    - Unconditional `finally` teardown: closes `v4_camd` stream, executes and verifies `strobe live off`,
+      releases `SUPERVISED_CAL` lease, and closes `boardd` socket on Stop, completion, timeout,
+      exception, or WebSocket disconnect.
+    """
+
+    def __init__(
+        self,
+        manager: "V2CameraManager",
+        board_manager: Any,
+        *,
+        use_strobe: bool,
+        target_amps: float,
+        pulse_us: int,
+        fps: float,
+        exposure_us: int,
+        digital_gain: int,
+        max_frames: int,
+        max_cell_hits: int = GUIDED_DEFAULT_MAX_CELL_HITS,
+        max_duration_s: float,
+        resume: bool,
+        ws_id: Optional[str] = None,
+        step_pause_sec: float = 0.10,
+        ws_disconnect_grace_s: float = GUIDED_WS_DISCONNECT_GRACE_S,
+        clock_fn: Optional[Callable[[], float]] = None,
+    ) -> None:
+        self.session_id = f"gcal_{uuid.uuid4().hex[:12]}"
+        self._manager = manager
+        self._board_manager = board_manager
+        self.use_strobe = bool(use_strobe)
+        self.target_amps = float(target_amps)
+        self.pulse_us = int(pulse_us)
+        self.fps = float(fps)
+        self.exposure_us = int(exposure_us)
+        self.digital_gain = int(digital_gain)
+        self.max_frames = int(max_frames)
+        if isinstance(max_cell_hits, bool):
+            raise ValueError("max_cell_hits must be an integer, not bool")
+        self.max_cell_hits = max(GUIDED_MIN_CELL_HITS, min(GUIDED_MAX_CELL_HITS, int(max_cell_hits)))
+        self.max_duration_s = float(max_duration_s)
+        self.resume = bool(resume)
+        self.ws_id = ws_id
+        self._step_pause_sec = max(0.0, min(0.25, float(step_pause_sec)))
+        self._ws_disconnect_grace_s = max(0.0, float(ws_disconnect_grace_s))
+        self._clock = clock_fn or time.monotonic
+
+        self.tracker = GuidedStereoCoverageTracker(max_cell_hits=self.max_cell_hits)
+        self._charge_window = manager._guided_charge_window
+        self._charge_lock = manager._guided_charge_lock
+        self._charge_high_water: Dict[int, float] = {}
+        self._next_flash_at = 0.0
+        self._lock = threading.Lock()
+        self._cleanup_lock = threading.Lock()
+        self._cleaned_up = False
+        self._stop_event = threading.Event()
+        self._done_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._deadline_timer: Optional[threading.Timer] = None
+
+        self._board_sock: Any = None
+        self._lease_id: Optional[str] = None
+        self._attempted_live_arm = False
+        self._reached_gate: Optional[int] = None
+        self._staircase: List[Dict[str, Any]] = []
+        self._camd_stream: Any = None
+
+        # Reserved before publication under _guided_lock, including startup.
+        self._active = True
+        self._started_monotonic = self._clock()
+        self._stopped_monotonic: Optional[float] = None
+        self._stop_reason: str = ""
+        self._error: Optional[str] = None
+        self._disarmed: bool = not self.use_strobe
+        self._disarm_error: str = ""
+        self._total_grabs: int = 0
+        self._strobe_pulses_fired: int = 0
+        self._total_charge_mc: float = 0.0
+        self._next_frame_index: int = 1
+        self._committed_frames = 0
+        self._last_telemetry: Optional[Dict[str, Any]] = None
+
+        self._tag_world_event = threading.Event()
+        self._tag_world_done = threading.Event()
+        self._tag_world_result: Optional[Dict[str, Any]] = None
+
+        self._ws_subs: Dict[str, Tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = {}
+        self._ws_had_subscriber = False
+        self._last_ws_disconnect_ts: Optional[float] = None
+
+    def _prune_and_sum_charge_locked(self, now: float) -> float:
+        cutoff = now - GUIDED_ROLLING_CHARGE_WINDOW_S
+        while self._charge_window and self._charge_window[0][0] < cutoff:
+            self._charge_window.popleft()
+        return sum(q for _, q in self._charge_window)
+
+    def _record_charge_locked(self, now: float, charge_mc: float) -> float:
+        q = max(0.0, float(charge_mc))
+        self._charge_window.append((now, q))
+        self._total_charge_mc += q
+        return self._prune_and_sum_charge_locked(now)
+
+    def _rolling_charge_mc(self) -> float:
+        return self._manager._rolling_guided_charge_mc()
+
+    def _check_running(self) -> None:
+        now = self._clock()
+        if self._stop_event.is_set():
+            raise _GuidedStop(self._stop_reason or "USER_STOP")
+        if now - self._started_monotonic >= self.max_duration_s:
+            raise _GuidedStop("MAX_DURATION_REACHED")
+        if self._ws_disconnect_expired(now):
+            raise _GuidedStop("WS_DISCONNECTED")
+
+    def _pulse(self, width_us: int, intent: str) -> Dict[str, Any]:
+        # One hardware owner; count even an uncertain ticket through 10 s
+        # after its reply/error. Stop/start and reset must not clear this ledger.
+        booked = GUIDED_BOOKING_AMPS * width_us / 1000.0
+        estimate = max(booked, self._charge_high_water.get(width_us, 0.0))
+        if self._rolling_charge_mc() + estimate > GUIDED_ROLLING_CHARGE_SOFT_CAP_MC:
+            raise _GuidedStop("CHARGE_BUDGET_GUARD")
+        self._check_running()
+        charge = booked
+        try:
+            reply = self._board_manager._call_on_socket(
+                self._board_sock, "run_supervised_cli",
+                {"command": f"strobe pulse {width_us}", "intent": intent},
+            )
+            out = str((reply.get("data") or {}).get("output", ""))
+            charge = max(booked, _parse_measured_charge_mc(out) or 0.0)
+            self._charge_high_water[width_us] = max(estimate, charge)
+        finally:
+            # The last staircase probe is also a firing. In particular a short
+            # warmup must not let the first video pulse race the FW 100 ms gate.
+            self._next_flash_at = time.monotonic() + 0.100
+            with self._charge_lock:
+                rolling = self._record_charge_locked(self._clock(), charge)
+        if rolling >= GUIDED_ROLLING_CHARGE_SOFT_CAP_MC:
+            raise _GuidedStop("CHARGE_BUDGET_GUARD")
+        return reply
+
+    def _connected(self, stream: _UnixGuidedCamdStream) -> None:
+        self._camd_stream = stream
+        self._check_running()
+
+    def register_ws_subscriber(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        queue: asyncio.Queue,
+    ) -> str:
+        sub_id = uuid.uuid4().hex[:12]
+        with self._lock:
+            self._ws_subs[sub_id] = (loop, queue)
+            self._ws_had_subscriber = True
+            self._last_ws_disconnect_ts = None
+        return sub_id
+
+    def unregister_ws_subscriber(self, sub_id: str) -> None:
+        with self._lock:
+            self._ws_subs.pop(sub_id, None)
+            if self._ws_had_subscriber and not self._ws_subs:
+                self._last_ws_disconnect_ts = self._clock()
+                if self.use_strobe and self._ws_disconnect_grace_s <= 0.0:
+                    if not self._stop_reason:
+                        self._stop_reason = "WS_DISCONNECTED"
+                    self._stop_event.set()
+
+    def _broadcast(self, payload: Dict[str, Any]) -> None:
+        with self._lock:
+            local_subs = list(self._ws_subs.values())
+        self._manager._broadcast_guided_ws(payload, extra_subs=local_subs)
+
+    def _ws_disconnect_expired(self, now: float) -> bool:
+        if self.ws_id is not None:
+            with self._manager._guided_ws_lock:
+                return self.ws_id not in self._manager._guided_ws_subs
+        with self._lock:
+            local_count = len(self._ws_subs)
+            local_had = self._ws_had_subscriber
+            local_disc = self._last_ws_disconnect_ts
+        mgr_count, mgr_had, mgr_disc = self._manager._guided_ws_state()
+        total_active = local_count + mgr_count
+        if total_active > 0:
+            return False
+        if not (local_had or mgr_had):
+            return False
+        disc_ts = max(
+            (t for t in (local_disc, mgr_disc) if t is not None),
+            default=None,
+        )
+        if disc_ts is None:
+            return False
+        return (now - disc_ts) >= self._ws_disconnect_grace_s
+
+    def _prepare_capture(self) -> None:
+        self._manager.charuco_dir.mkdir(parents=True, exist_ok=True)
+        with self._manager._capture_lock:
+            self._check_running()
+            if self.resume:
+                self.tracker.load_existing_session(self._manager.charuco_dir)
+                self._next_frame_index = self._manager._next_raw12_frame_index_locked()
+                if self._next_frame_index > GUIDED_MAX_FRAMES_CAP:
+                    raise _GuidedStop("FRAME_LIMIT_REACHED")
+            else:
+                w0 = self._manager.charuco_dir / "world" / "cam0" / "frame_0000.raw12"
+                w1 = self._manager.charuco_dir / "world" / "cam1" / "frame_0000.raw12"
+                self.tracker.set_world_pose_captured(w0.is_file() and w1.is_file())
+
+    def start(self) -> Dict[str, Any]:
+        """Startup owns teardown until the worker has actually started."""
+        startup_err: Optional[Dict[str, Any]] = None
+        handed_off = False
+        try:
+            self._deadline_timer = threading.Timer(self.max_duration_s, self.request_stop, ("MAX_DURATION_REACHED",))
+            self._deadline_timer.daemon = True
+            self._deadline_timer.start()
+            self._prepare_capture()
+            self._check_running()
+            if self.use_strobe:
+                startup_err = self._arm_and_walk_staircase_once()
+            if startup_err is None:
+                self._check_running()
+                stage_dir = str(self._manager.images_dir / "v4_guided_cal")
+                open_req = {
+                    "op": "guided_cal_stream",
+                    "exposure_us": self.exposure_us,
+                    "digital_gain": self.digital_gain,
+                    "swap_cameras": self._manager._swap_cameras(),
+                    "strobe_mode": self.use_strobe,
+                    "stage_dir": stage_dir,
+                    "max_duration_s": int(math.ceil(self.max_duration_s - (self._clock() - self._started_monotonic))),
+                }
+                try:
+                    self._camd_stream = self._manager._open_guided_stream(open_req, self._connected)
+                except CamDaemonUnavailableError as exc:
+                    err_txt = str(exc)
+                    code = "CAMERA_BUSY" if "CAMERA_BUSY" in err_txt else "CAMD_UNAVAILABLE"
+                    startup_err = {"ok": False, "error": code, "message": err_txt}
+                except Exception as exc:
+                    startup_err = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+            if startup_err is None:
+                self._check_running()
+                self._thread = threading.Thread(
+                    target=self._run_worker,
+                    name=f"pitrac-guided-cal-{self.session_id}",
+                    daemon=True,
+                )
+                self._thread.start()
+                handed_off = True
+        except _GuidedStop as exc:
+            startup_err = {"ok": False, "error": str(exc)}
+        except Exception as exc:
+            startup_err = {"ok": False, "error": type(exc).__name__, "message": str(exc)}
+        finally:
+            if not handed_off:
+                startup_err = startup_err or {"ok": False, "error": "START_FAILED"}
+                self._stop_reason = self._stop_reason or str(startup_err.get("error") or "START_FAILED")
+                self._error = str(startup_err.get("message") or self._stop_reason)
+                self._cleanup_hardware()
+                self._active = False
+                self._stopped_monotonic = self._clock()
+                self._done_event.set()
+        if startup_err is not None:
+            startup_err["disarmed"] = bool(self._disarmed)
+            if self._disarm_error:
+                startup_err["disarm_error"] = self._disarm_error
+            if self._staircase:
+                startup_err["staircase"] = list(self._staircase)
+            return startup_err
+        return {"ok": True, "session_id": self.session_id, "data": self.get_status_snapshot()}
+
+    def _arm_and_walk_staircase_once(self) -> Optional[Dict[str, Any]]:
+        bm = self._board_manager
+        self._board_sock = bm._open_session_socket()
+        lease_resp = bm._call_on_socket(self._board_sock, "acquire_lease", {"kind": "SUPERVISED_CAL"})
+        if not lease_resp.get("ok"):
+            return dict(lease_resp)
+        self._lease_id = lease_resp["data"]["lease_id"]
+
+        # Mark BEFORE arm RPC so any timeout/error guarantees mandatory `strobe live off`!
+        self._check_running()
+        self._attempted_live_arm = True
+        r_arm = bm._call_on_socket(
+            self._board_sock,
+            "run_supervised_cli",
+            {"command": "strobe live on confirm", "intent": "web_guided_cal_arm"},
+        )
+        arm_data = r_arm.get("data") if isinstance(r_arm, dict) else {}
+        arm_out = str((arm_data or {}).get("output", ""))
+        if (
+            not r_arm.get("ok")
+            or (arm_data or {}).get("status", 1) != 0
+            or (arm_data or {}).get("outcome") != "done"
+            or (arm_data or {}).get("complete") is not True
+            or "REFUSED" in arm_out
+            or "ERR:" in arm_out
+        ):
+            return {"ok": False, "error": "ARM_FAILED", "message": arm_out.strip() or str(r_arm)}
+
+        last_amps = 0.0
+        prev_pct = -1
+        pct = 0
+        fine_mode = False
+        while pct <= 42:
+            self._check_running()
+            params: Dict[str, Any] = {"command": f"strobe gate {pct}", "intent": "web_guided_cal_staircase"}
+            if prev_pct >= 30:
+                params["gate_percent"] = float(prev_pct)
+                params["measured_peak_amps"] = last_amps
+            r_g = bm._call_on_socket(self._board_sock, "run_supervised_cli", params)
+            g_data = r_g.get("data") if isinstance(r_g, dict) else {}
+            out_g = str((g_data or {}).get("output", str(r_g)))
+            if (
+                not r_g.get("ok")
+                or (g_data or {}).get("status", 1) != 0
+                or (g_data or {}).get("outcome") != "done"
+                or (g_data or {}).get("complete") is not True
+                or "REFUSED" in out_g
+                or "ERR:" in out_g
+            ):
+                return {"ok": False, "error": "STAIRCASE_STOPPED", "message": out_g.strip()}
+            if self._step_pause_sec > 0:
+                self._stop_event.wait(self._step_pause_sec)
+
+            r_p = self._pulse(20, "web_guided_cal_staircase_pulse")
+            p_data = r_p.get("data") if isinstance(r_p, dict) else {}
+            out_p = str((p_data or {}).get("output", str(r_p)))
+            amps = _parse_plateau_amps(out_p)
+            peak = _parse_peak_amps(out_p)
+            self._staircase.append({"gate_percent": pct, "amps": amps, "peak_amps": peak})
+
+            if (
+                not r_p.get("ok")
+                or (p_data or {}).get("status", 1) != 0
+                or (p_data or {}).get("outcome") != "done"
+                or (p_data or {}).get("complete") is not True
+                or any(b in out_p for b in _PULSE_GUARD_MARKERS)
+                or amps is None
+            ):
+                return {"ok": False, "error": "FIRMWARE_GUARD", "message": out_p.strip()}
+            if pct >= 30 and amps < 0.1:
+                return {
+                    "ok": False,
+                    "error": "OPEN_LOAD_STOP",
+                    "message": f"STOPPED at {pct}% gate: ADC0 plateau < 0.1 A (open/unconnected LED bank?).",
+                }
+            if amps > 6.0:
+                return {
+                    "ok": False,
+                    "error": "FLASH_CURRENT_CAP",
+                    "message": "Measured plateau exceeds 6.0 A guarded flash cap; refusing guided strobe sweep.",
+                }
+            if _guarded_staircase_target_reached(amps, self.target_amps):
+                self._reached_gate = pct
+                return None
+
+            last_amps = amps
+            prev_pct = pct
+            pct, fine_mode = _next_guarded_staircase_pct(pct, last_amps, self.target_amps, fine_mode)
+
+        return {
+            "ok": False,
+            "error": "TARGET_NOT_REACHED",
+            "message": f"Did not reach {self.target_amps:.1f} A within safe 42% gate ceiling.",
+        }
+
+    def _decode_preview(self, cam_meta: Dict[str, Any]) -> Tuple[Optional[Any], str]:
+        """Load preview JPEG from disk (or mocked base64) -> (gray ndarray, base64 jpeg str)."""
+        import cv2
+        import numpy as np
+
+        b64_in = cam_meta.get("preview_b64")
+        raw_bytes: Optional[bytes] = None
+        if isinstance(b64_in, str) and b64_in:
+            try:
+                raw_bytes = base64.b64decode(b64_in)
+            except Exception:
+                raw_bytes = None
+        if raw_bytes is None:
+            pp = cam_meta.get("preview_path")
+            if isinstance(pp, str) and pp:
+                try:
+                    raw_bytes = Path(pp).read_bytes()
+                except OSError:
+                    raw_bytes = None
+        if not raw_bytes:
+            return None, ""
+        arr = np.frombuffer(raw_bytes, dtype=np.uint8)
+        gray = cv2.imdecode(arr, cv2.IMREAD_GRAYSCALE)
+        b64_out = b64_in if isinstance(b64_in, str) and b64_in else base64.b64encode(raw_bytes).decode("ascii")
+        return gray, b64_out
+
+    def _commit_pair_to_disk(
+        self,
+        *,
+        dest_base: Path,
+        frame_index: int,
+        roles: Sequence[str],
+    ) -> Tuple[bool, str]:
+        """Request `commit_last` from pitrac-camd into isolated staging and publish atomically."""
+        staging_dir = self._manager.charuco_dir / f".guided_stage_{uuid.uuid4().hex}"
+        staging_dir.mkdir(mode=0o770, parents=True, exist_ok=True)
+        if os.name == "posix":
+            staging_dir.chmod(0o770)
+        for role in ("cam0", "cam1"):
+            child = staging_dir / role
+            child.mkdir(exist_ok=True)
+            if os.name == "posix":
+                child.chmod(0o770)
+        try:
+            fname = f"frame_{frame_index:04d}.raw12"
+            pgm_name = f"frame_{frame_index:04d}_grey8.pgm"
+            cmd: Dict[str, Any] = {"cmd": "commit_last"}
+            if "cam0" in roles:
+                cmd["cam0_raw12"] = str(staging_dir / "cam0" / fname)
+                cmd["cam0_grey8"] = str(staging_dir / "cam0" / pgm_name)
+            if "cam1" in roles:
+                cmd["cam1_raw12"] = str(staging_dir / "cam1" / fname)
+                cmd["cam1_grey8"] = str(staging_dir / "cam1" / pgm_name)
+
+            resp = self._camd_stream.send_cmd(cmd)
+            if resp.get("ok") is not True or resp.get("committed") is not True:
+                return False, str(resp.get("message") or resp.get("error") or "commit_last failed")
+
+            with self._manager._capture_lock:
+                for role in roles:
+                    src_raw = staging_dir / role / fname
+                    if not (src_raw.is_file() and src_raw.stat().st_size == 1600 * 1400 * 3 // 2):
+                        return False, f"commit_last missing or truncated {role} {fname}"
+                    if not (staging_dir / role / pgm_name).is_file():
+                        return False, f"commit_last missing {role} {pgm_name}"
+
+                if set(roles) == {"cam0", "cam1"}:
+                    self._manager._publish_raw12_staging_atomic(
+                        staging_dir=staging_dir,
+                        dest_base=dest_base,
+                        frame_index=frame_index,
+                    )
+                else:
+                    role = roles[0]
+                    role_dir = dest_base / role
+                    role_dir.mkdir(parents=True, exist_ok=True)
+                    os.replace(staging_dir / role / fname, role_dir / fname)
+                if frame_index != 0:
+                    try:
+                        for role in roles:
+                            os.replace(staging_dir / role / pgm_name, dest_base / role / pgm_name)
+                    except OSError:
+                        # Non-world indices are fresh. An auxiliary publication
+                        # failure must not leave uncounted RAWs for the solver.
+                        for role in roles:
+                            for name in (fname, pgm_name):
+                                (dest_base / role / name).unlink(missing_ok=True)
+                        raise
+            return True, ""
+        except Exception as exc:
+            return False, str(exc)
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+    def _run_worker(self) -> None:
+        frame_interval = 1.0 / max(1.0, self.fps)
+        grab_id = 0
+        consecutive_errors = 0
+        try:
+            self._check_running()
+            if not self.resume:
+                # Never destroy the previous sweep on lease/camera/thread startup failure.
+                with self._manager._capture_lock:
+                    self._check_running()
+                    for role in ("cam0", "cam1"):
+                        for pattern in ("*.raw12", "*_grey8.pgm"):
+                            for f in (self._manager.charuco_dir / role).glob(pattern):
+                                f.unlink(missing_ok=True)
+            while not self._stop_event.is_set():
+                iter_start = self._clock()
+                self._check_running()
+                if (self._committed_frames >= self.max_frames
+                        or self._next_frame_index > GUIDED_MAX_FRAMES_CAP):
+                    self._stop_reason = "TARGET_FRAMES_REACHED"
+                    break
+
+                pulse_amps: Optional[float] = None
+                if self.use_strobe:
+                    self._stop_event.wait(max(0.0, self._next_flash_at - time.monotonic()))
+                    self._check_running()
+                    # A free-running V4L2 queue can hold 16 frames. Drain BEFORE
+                    # firing, not after it, and never fire at a closed stream.
+                    ready = self._camd_stream.send_cmd({"cmd": "prepare_strobe"})
+                    if ready.get("ok") is not True or ready.get("ready") is not True:
+                        raise _GuidedStop("CAMD_NOT_READY")
+                    r_pulse = self._pulse(self.pulse_us, "web_guided_cal_pulse")
+                    p_data = r_pulse.get("data") if isinstance(r_pulse, dict) else {}
+                    p_out = str((p_data or {}).get("output", ""))
+                    measured_plateau = _parse_plateau_amps(p_out)
+                    guard_hit = any(b in p_out for b in _PULSE_GUARD_MARKERS)
+                    pulse_clean = (
+                        isinstance(r_pulse, dict)
+                        and r_pulse.get("ok") is True
+                        and (p_data or {}).get("status", 1) == 0
+                        and (p_data or {}).get("outcome") == "done"
+                        and (p_data or {}).get("complete") is True
+                        and not guard_hit
+                        and measured_plateau is not None
+                        and 0.1 <= measured_plateau <= 6.0
+                    )
+                    if not pulse_clean:
+                        self._stop_reason = "FIRMWARE_GUARD" if guard_hit else "PULSE_FAILED"
+                        self._error = f"Strobe pulse aborted: {p_out.strip() or r_pulse}"
+                        break
+
+                    pulse_amps = measured_plateau
+                    self._strobe_pulses_fired += 1
+
+                self._check_running()
+                grab_id += 1
+                grab_resp = self._camd_stream.send_cmd(
+                    {"cmd": "grab", "id": grab_id, "after_strobe": self.use_strobe}
+                )
+                self._check_running()
+                if grab_resp.get("id") != grab_id:
+                    raise _GuidedStop("CAMD_INVALID_GRAB")
+                if grab_resp.get("ok") is not True:
+                    consecutive_errors += 1
+                    if consecutive_errors >= 5:
+                        self._stop_reason = "CAMD_ERROR"
+                        self._error = str(grab_resp.get("message") or grab_resp.get("error") or "grab failed")
+                        break
+                    self._stop_event.wait(frame_interval)
+                    continue
+
+                consecutive_errors = 0
+                self._total_grabs += 1
+                c0_meta = grab_resp.get("cam0") if isinstance(grab_resp.get("cam0"), dict) else {}
+                c1_meta = grab_resp.get("cam1") if isinstance(grab_resp.get("cam1"), dict) else {}
+                img0, b64_0 = self._decode_preview(c0_meta)
+                img1, b64_1 = self._decode_preview(c1_meta)
+
+                strobe_detected = grab_resp.get("strobe_detected") is True
+                ev = self.tracker.evaluate_pair(
+                    img0,
+                    img1,
+                    c0_meta,
+                    c1_meta,
+                    strobe_expected=self.use_strobe,
+                    strobe_detected=strobe_detected,
+                    auto_commit=False,
+                )
+
+                world_tagged = False
+                committed_frame_index: Optional[int] = None
+
+                self._check_running()
+                if self._tag_world_event.is_set() and ev.get("world_candidate_ok"):
+                    ev.update(accepted=False, accept_kind=None, reason="WORLD_TAG")
+                    ok_w, w_err = self._commit_pair_to_disk(
+                        dest_base=self._manager.charuco_dir / "world",
+                        frame_index=0,
+                        roles=("cam0", "cam1"),
+                    )
+                    if ok_w:
+                        self._committed_frames += 1
+                        self.tracker.set_world_pose_captured(True)
+                        world_tagged = True
+                        ev["state"] = self.tracker.get_state()
+                        self._tag_world_result = {
+                            "ok": True,
+                            "common_stereo_corners": ev["common_stereo_corners"],
+                            "state": ev["state"],
+                        }
+                    else:
+                        self._tag_world_result = {"ok": False, "error": "COMMIT_FAILED", "message": w_err}
+                    self._tag_world_event.clear()
+                    self._tag_world_done.set()
+                elif ev.get("accepted"):
+                    kind = ev.get("accept_kind")
+                    roles: Tuple[str, ...] = (
+                        ("cam0", "cam1")
+                        if kind == "stereo"
+                        else (("cam0",) if kind == "mono_edge_cam0" else ("cam1",))
+                    )
+                    idx = self._next_frame_index
+                    ok_c, c_err = self._commit_pair_to_disk(
+                        dest_base=self._manager.charuco_dir,
+                        frame_index=idx,
+                        roles=roles,
+                    )
+                    if ok_c:
+                        self._committed_frames += 1
+                        self.tracker.commit_evaluation(ev)
+                        self._next_frame_index += 1
+                        committed_frame_index = idx
+                    else:
+                        ev["accepted"] = False
+                        ev["accept_kind"] = None
+                        ev["reason"] = "COMMIT_FAILED"
+                        ev["commit_error"] = c_err
+                        self._error = c_err
+                        raise _GuidedStop("COMMIT_FAILED")
+
+                now_ts = self._clock()
+                elapsed_now = max(0.0, now_ts - self._started_monotonic)
+                # Ambient frames update the same gauge as REST and stopped
+                # snapshots; switching modes does not clear earlier bookings.
+                rolling_mc = self._rolling_charge_mc()
+
+                telemetry = {
+                    "event": "frame",
+                    "session_id": self.session_id,
+                    "active": True,
+                    "use_strobe": self.use_strobe,
+                    "grab_id": grab_id,
+                    "strobe_detected": strobe_detected,
+                    "accepted": bool(ev.get("accepted")),
+                    "accept_kind": ev.get("accept_kind"),
+                    "committed_frame_index": committed_frame_index,
+                    "world_tagged": world_tagged,
+                    "world_tag_pending": self._tag_world_event.is_set(),
+                    "reason": ev.get("reason"),
+                    "common_stereo_corners": ev.get("common_stereo_corners", 0),
+                    "world_candidate_ok": bool(ev.get("world_candidate_ok")),
+                    "cam0": ev.get("cam0"),
+                    "cam1": ev.get("cam1"),
+                    "cam0_jpeg_b64": b64_0,
+                    "cam1_jpeg_b64": b64_1,
+                    "state": ev.get("state"),
+                    "safety": {
+                        "rolling_charge_mc": round(rolling_mc, 3),
+                        "charge_soft_cap_mc": GUIDED_ROLLING_CHARGE_SOFT_CAP_MC,
+                        "charge_hard_cap_mc": GUIDED_ROLLING_CHARGE_HARD_CAP_MC,
+                        "total_charge_mc": round(self._total_charge_mc, 3),
+                        "strobe_pulses_fired": self._strobe_pulses_fired,
+                        "gate_percent": self._reached_gate,
+                        "pulse_amps": pulse_amps,
+                        "pulse_us": self.pulse_us if self.use_strobe else 0,
+                        "elapsed_s": round(elapsed_now, 2),
+                        "max_duration_s": self.max_duration_s,
+                        "remaining_s": round(max(0.0, self.max_duration_s - elapsed_now), 2),
+                        "max_frames": self.max_frames,
+                        "max_cell_hits": self.max_cell_hits,
+                    },
+                }
+                with self._lock:
+                    self._last_telemetry = telemetry
+                self._broadcast(telemetry)
+
+                if (self._committed_frames >= self.max_frames
+                        or self._next_frame_index > GUIDED_MAX_FRAMES_CAP):
+                    self._stop_reason = "TARGET_FRAMES_REACHED"
+                    break
+
+                rem = frame_interval - (self._clock() - iter_start)
+                if rem > 0.0:
+                    self._stop_event.wait(rem)
+        except _GuidedStop as exc:
+            self._stop_reason = self._stop_reason or str(exc)
+        except Exception as exc:
+            self._stop_reason = self._stop_reason or "WORKER_EXCEPTION"
+            self._error = str(exc)
+        finally:
+            if not self._stop_reason:
+                self._stop_reason = "USER_STOP" if self._stop_event.is_set() else "STOPPED"
+            self._cleanup_hardware()
+            self._active = False
+            self._stopped_monotonic = self._clock()
+            if self._tag_world_event.is_set():
+                self._tag_world_event.clear()
+                self._tag_world_result = {
+                    "ok": False,
+                    "error": "SESSION_STOPPED",
+                    "message": f"Guided session stopped before a steady World Pose frame was tagged ({self._stop_reason}).",
+                }
+                self._tag_world_done.set()
+            self._done_event.set()
+            self._broadcast(
+                {
+                    "event": "session_stopped",
+                    "session_id": self.session_id,
+                    "status": self.get_status_snapshot(),
+                }
+            )
+
+    def _cleanup_hardware(self) -> None:
+        """Idempotent guaranteed teardown: close camd stream + verified `strobe live off` + release lease."""
+        with self._cleanup_lock:
+            if self._cleaned_up:
+                return
+            self._cleaned_up = True
+            if self._deadline_timer is not None:
+                self._deadline_timer.cancel()
+
+            # Do not wait on a camera socket before requesting verified OFF.
+            bm = self._board_manager
+            bsock = self._board_sock
+            lease_id = self._lease_id
+            self._board_sock = None
+            self._lease_id = None
+            can_call = bm is not None and (bsock is not None or getattr(bm, "_rpc_fn", None) is not None)
+
+            if self._attempted_live_arm:
+                disarmed_ok = False
+                detail = ""
+                if can_call:
+                    try:
+                        r_off = bm._call_on_socket(
+                            bsock,
+                            "run_supervised_cli",
+                            {"command": "strobe live off", "intent": "mandatory_guided_cal_disarm"},
+                        )
+                        disarmed_ok = is_verified_disarm_response(r_off)
+                        if not disarmed_ok:
+                            detail = str((r_off.get("data") or {}).get("output") or r_off.get("message") or r_off)
+                    except Exception as exc:
+                        disarmed_ok = False
+                        detail = str(exc)
+                else:
+                    detail = "boardd socket unavailable for mandatory disarm"
+                self._disarmed = bool(disarmed_ok)
+                self._disarm_error = detail.strip() if not disarmed_ok else ""
+            else:
+                self._disarmed = True
+
+            if lease_id is not None and can_call:
+                try:
+                    bm._call_on_socket(bsock, "release_lease", {"lease_id": lease_id})
+                except Exception:
+                    pass
+
+            if bsock is not None:
+                try:
+                    bsock.close()
+                except Exception:
+                    pass
+
+            stream = self._camd_stream
+            self._camd_stream = None
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+    def request_stop(self, reason: str) -> None:
+        with self._lock:
+            if not self._stop_reason:
+                self._stop_reason = reason
+        self._stop_event.set()
+        stream = self._camd_stream
+        if isinstance(stream, _UnixGuidedCamdStream):
+            stream.cancel()
+
+    def stop(self, *, reason: str = "USER_STOP", wait_timeout_s: float = 10.0) -> Dict[str, Any]:
+        self.request_stop(reason)
+        # Only the owner of the boardd socket may send OFF/read its reply.
+        # Never mark cleanup complete before startup has acquired its resources.
+        if threading.current_thread() is not self._thread:
+            self._done_event.wait(timeout=max(0.0, float(wait_timeout_s)))
+        return self.get_status_snapshot()
+
+    def request_tag_world(self, *, timeout_s: float = 5.0) -> Dict[str, Any]:
+        if not self._active:
+            return {
+                "ok": False,
+                "error": "NO_ACTIVE_SESSION",
+                "message": "No active guided sweep to tag; use Capture World Pose instead.",
+            }
+        self._tag_world_result = None
+        self._tag_world_done.clear()
+        self._tag_world_event.set()
+        if not self._tag_world_done.wait(timeout=max(0.2, float(timeout_s))):
+            self._tag_world_event.clear()
+            return {
+                "ok": False,
+                "error": "WORLD_TAG_TIMEOUT",
+                "message": "Timed out waiting for a clean, steady dual-camera ChArUco frame to tag as World Pose.",
+            }
+        return dict(self._tag_world_result or {"ok": False, "error": "WORLD_TAG_FAILED"})
+
+    def get_status_snapshot(self) -> Dict[str, Any]:
+        now = self._clock()
+        end_t = self._stopped_monotonic if self._stopped_monotonic is not None else now
+        elapsed = max(0.0, end_t - self._started_monotonic)
+        rolling_mc = self._rolling_charge_mc()
+        return {
+            "session_id": self.session_id,
+            "active": bool(self._active and not self._done_event.is_set()),
+            "use_strobe": self.use_strobe,
+            "target_amps": self.target_amps,
+            "pulse_us": self.pulse_us,
+            "fps": self.fps,
+            "exposure_us": self.exposure_us,
+            "digital_gain": self.digital_gain,
+            "max_frames": self.max_frames,
+            "max_cell_hits": self.max_cell_hits,
+            "max_duration_s": self.max_duration_s,
+            "resume": self.resume,
+            "reached_gate_percent": self._reached_gate,
+            "staircase_steps": len(self._staircase),
+            "total_grabs": self._total_grabs,
+            "committed_frames": self._committed_frames,
+            "strobe_pulses_fired": self._strobe_pulses_fired,
+            "rolling_charge_mc": round(rolling_mc, 3),
+            "charge_soft_cap_mc": GUIDED_ROLLING_CHARGE_SOFT_CAP_MC,
+            "charge_hard_cap_mc": GUIDED_ROLLING_CHARGE_HARD_CAP_MC,
+            "total_charge_mc": round(self._total_charge_mc, 3),
+            "elapsed_s": round(elapsed, 2),
+            "remaining_s": round(max(0.0, self.max_duration_s - elapsed), 2),
+            "stop_reason": self._stop_reason or None,
+            "error": self._error,
+            "disarmed": bool(self._disarmed),
+            "disarm_error": self._disarm_error or None,
+            "state": self.tracker.get_state(),
+        }
+
+
 def _compute_y12p_max12(raw_path: Path) -> Optional[int]:
     """Compute exact 12-bit peak pixel value from a tight MIPI Y12P .raw12 file."""
     try:
@@ -461,6 +1425,7 @@ class V2CameraManager:
         swap_cameras_fn: Optional[Callable[[], bool]] = None,
         shots_root: str = DEFAULT_SHOTS_ROOT,
         flash_timing_calibration_fn: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
+        guided_stream_factory: Optional[Callable[[Dict[str, Any]], Any]] = None,
     ) -> None:
         self.socket_path = socket_path or os.environ.get("PITRAC_CAMD_SOCKET") or DEFAULT_CAMD_SOCKET
         self.charuco_dir = Path(charuco_dir or os.environ.get("PITRAC_CHARUCO_DIR") or DEFAULT_CHARUCO_DIR)
@@ -469,11 +1434,21 @@ class V2CameraManager:
         self._flash_timing_calibration_fn = flash_timing_calibration_fn
         self._rpc_fn = rpc_fn
         self._flash_capture_fn = flash_capture_fn
+        self._guided_stream_factory = guided_stream_factory
         self.timeout_sec = timeout_sec
         self._calibrator_script = Path(calibrator_script) if calibrator_script is not None else None
         self.calibrator_timeout_sec = float(calibrator_timeout_sec)
         self._swap_cameras_fn = swap_cameras_fn
         self._capture_lock = threading.RLock()
+        self._guided_lock = threading.Lock()
+        self._guided_session: Optional[GuidedRaw12CalSession] = None
+        self._guided_charge_lock = threading.Lock()
+        self._guided_charge_window: Deque[Tuple[float, float]] = deque()
+        self._guided_charge_clock: Callable[[], float] = time.monotonic
+        self._guided_ws_lock = threading.Lock()
+        self._guided_ws_subs: Dict[str, Tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = {}
+        self._guided_ws_had_subscriber: bool = False
+        self._guided_ws_last_disconnect_ts: Optional[float] = None
 
     def _swap_cameras(self) -> bool:
         return bool(self._swap_cameras_fn()) if self._swap_cameras_fn is not None else False
@@ -645,7 +1620,7 @@ class V2CameraManager:
         Strictly enforces:
         - Strict literal boolean operator confirmation (`confirm_live_flash is True`).
         - Safe current cap (target_amps <= 6.0 A, pulse_us <= 80 us).
-        - 3%-stepped staircase with ADC0 plateau readback and 30% open-load stop checked AFTER pulsing 30%.
+        - Coarse(+3%)/fine(+1%) staircase with ADC0 plateau readback and 30% open-load stop checked AFTER pulsing 30%.
         - Completed clean board pulse ticket AND dual-camera flash evidence before admitting a dataset sample.
         - Mandatory `strobe live off` in `finally:` even if `strobe live on confirm` timed out;
           never reports `disarmed=True` without an affirmative verified OFF response.
@@ -748,12 +1723,14 @@ class V2CameraManager:
             ):
                 result = {"ok": False, "error": "ARM_FAILED", "message": arm_out.strip() or str(r_arm)}
             else:
-                # Safe 3%-stepped staircase up to target_a (hard stop at >= 30% open-load < 0.1 A or 42% cap)
+                # Safe coarse(+3%)/fine(+1%) staircase up to target_a (hard stop at >= 30% open-load < 0.1 A or 42% cap)
                 reached_gate: Optional[int] = None
                 last_amps = 0.0
                 prev_pct = -1
+                pct = 0
+                fine_mode = False
                 aborted = False
-                for pct in range(0, 45, 3):
+                while pct <= 42:
                     params: Dict[str, Any] = {"command": f"strobe gate {pct}", "intent": "web_flash_staircase"}
                     if prev_pct >= 30:
                         params["gate_percent"] = float(prev_pct)
@@ -783,7 +1760,6 @@ class V2CameraManager:
                     amps = _parse_plateau_amps(out_p)
                     peak = _parse_peak_amps(out_p)
                     staircase.append({"gate_percent": pct, "amps": amps, "peak_amps": peak})
-                    prev_pct = pct
                     if (
                         not r_p.get("ok")
                         or (p_data or {}).get("status", 1) != 0
@@ -793,8 +1769,6 @@ class V2CameraManager:
                         result = {"ok": False, "error": "FIRMWARE_GUARD", "message": out_p.strip(), "staircase": staircase}
                         aborted = True
                         break
-                    if amps is not None:
-                        last_amps = amps
                     if pct >= 30 and (amps is None or amps < 0.1):
                         result = {
                             "ok": False,
@@ -810,9 +1784,13 @@ class V2CameraManager:
                                   "staircase": staircase}
                         aborted = True
                         break
-                    if amps is not None and amps >= target_a:
+                    if amps is not None and _guarded_staircase_target_reached(amps, target_a):
                         reached_gate = pct
                         break
+                    if amps is not None:
+                        last_amps = amps
+                    prev_pct = pct
+                    pct, fine_mode = _next_guarded_staircase_pct(pct, last_amps, target_a, fine_mode)
 
                 if not aborted and reached_gate is None:
                     result = {
@@ -1376,7 +2354,7 @@ class V2CameraManager:
 
         Enforces the exact same hardware safety caps as `capture_guarded_flash_snapshot`
         (strict literal `confirm_live_flash is True`, target_amps <= 6.0 A, pulse_us <= 80 us,
-        3%-stepped staircase with >= 30% open-load stop, verified `strobe live off` in finally)
+        coarse(+3%)/fine(+1%) staircase with >= 30% open-load stop, verified `strobe live off` in finally)
         and only publishes into `charuco_v4/` after verifying pulse completion, dual-camera
         flash evidence, and verified disarm.
         """
@@ -1468,8 +2446,10 @@ class V2CameraManager:
                     reached_gate: Optional[int] = None
                     last_amps = 0.0
                     prev_pct = -1
+                    pct = 0
+                    fine_mode = False
                     aborted = False
-                    for pct in range(0, 45, 3):
+                    while pct <= 42:
                         params: Dict[str, Any] = {"command": f"strobe gate {pct}", "intent": "web_charuco_staircase"}
                         if prev_pct >= 30:
                             params["gate_percent"] = float(prev_pct)
@@ -1499,7 +2479,6 @@ class V2CameraManager:
                         amps = _parse_plateau_amps(out_p)
                         peak = _parse_peak_amps(out_p)
                         staircase.append({"gate_percent": pct, "amps": amps, "peak_amps": peak})
-                        prev_pct = pct
                         if (
                             not r_p.get("ok")
                             or (p_data or {}).get("status", 1) != 0
@@ -1509,8 +2488,6 @@ class V2CameraManager:
                             result = {"ok": False, "error": "FIRMWARE_GUARD", "message": out_p.strip(), "staircase": staircase}
                             aborted = True
                             break
-                        if amps is not None:
-                            last_amps = amps
                         if pct >= 30 and (amps is None or amps < 0.1):
                             result = {
                                 "ok": False,
@@ -1529,9 +2506,13 @@ class V2CameraManager:
                             }
                             aborted = True
                             break
-                        if amps is not None and amps >= target_a:
+                        if amps is not None and _guarded_staircase_target_reached(amps, target_a):
                             reached_gate = pct
                             break
+                        if amps is not None:
+                            last_amps = amps
+                        prev_pct = pct
+                        pct, fine_mode = _next_guarded_staircase_pct(pct, last_amps, target_a, fine_mode)
 
                     if not aborted and reached_gate is None:
                         result = {
@@ -1805,7 +2786,15 @@ class V2CameraManager:
         target_amps: float = 4.0,
         pulse_us: int = 70,
     ) -> Dict[str, Any]:
+        if self.is_guided_session_active():
+            return {
+                "ok": False,
+                "error": "GUIDED_SESSION_ACTIVE",
+                "message": "Stop the active guided sweep before manual RAW12 capture.",
+            }
         with self._capture_lock:
+            if self.is_guided_session_active():
+                return {"ok": False, "error": "GUIDED_SESSION_ACTIVE"}
             next_idx = self._next_raw12_frame_index_locked()
             if use_strobe:
                 return self._capture_raw12_flash_pair_atomic(
@@ -1834,7 +2823,15 @@ class V2CameraManager:
         pulse_us: int = 70,
     ) -> Dict[str, Any]:
         """Atomically capture and replace one synchronized RAW12 ChArUco pair for world-axis registration (M6)."""
+        if self.is_guided_session_active():
+            return {
+                "ok": False,
+                "error": "GUIDED_SESSION_ACTIVE",
+                "message": "Use Tag Live Frame as World or stop the active guided sweep first.",
+            }
         with self._capture_lock:
+            if self.is_guided_session_active():
+                return {"ok": False, "error": "GUIDED_SESSION_ACTIVE"}
             if use_strobe:
                 return self._capture_raw12_flash_pair_atomic(
                     board_manager,
@@ -1852,13 +2849,25 @@ class V2CameraManager:
             )
 
     def reset_charuco_session(self) -> Dict[str, Any]:
+        if self.is_guided_session_active():
+            return {
+                "ok": False,
+                "error": "GUIDED_SESSION_ACTIVE",
+                "message": "Stop the active guided sweep before resetting the ChArUco session.",
+            }
         with self._capture_lock:
+            with self._guided_lock:
+                if self._guided_session is not None and not self._guided_session._done_event.is_set():
+                    return {"ok": False, "error": "GUIDED_SESSION_ACTIVE"}
+                self._guided_session = None
             if self.charuco_dir.exists():
                 for base in (self.charuco_dir, self.charuco_dir / "world"):
                     for sub in ("cam0", "cam1"):
                         p = base / sub
                         if p.exists():
                             for f in p.glob("*.raw12"):
+                                f.unlink(missing_ok=True)
+                            for f in p.glob("*_grey8.pgm"):
                                 f.unlink(missing_ok=True)
             return {"ok": True, "session": self.get_charuco_session_status()}
 
@@ -1929,6 +2938,13 @@ class V2CameraManager:
         focus_mark: str = "",
     ) -> Dict[str, Any]:
         """Run standalone raw12_charuco_calibrator.py subprocess on captured CAM0/CAM1 frames and import if validated."""
+        if self.is_guided_session_active():
+            return {
+                "ok": False,
+                "error": "GUIDED_SESSION_ACTIVE",
+                "message": "Stop & disarm the active guided sweep before solving calibration.",
+                "session": self.get_charuco_session_status(),
+            }
         from v2_calibration_importer import CalibrationValidationError, import_v2_intrinsics_through_config, normalize_physical_witness
 
         cam_status = self.get_status()
@@ -2034,6 +3050,13 @@ class V2CameraManager:
         board_placement: str = "vertical_facing_lm",
     ) -> Dict[str, Any]:
         """Solve M6 joint stereo extrinsics (R_10, t_10) + world registration via standalone worker subprocess."""
+        if self.is_guided_session_active():
+            return {
+                "ok": False,
+                "error": "GUIDED_SESSION_ACTIVE",
+                "message": "Stop & disarm the active guided sweep before solving stereo calibration.",
+                "session": self.get_charuco_session_status(),
+            }
         from v2_calibration_importer import CalibrationValidationError, import_v2_stereo_through_config
 
         c0_intr = config_manager.get_config("gs_config.board_v4.calibration.cam0.intrinsics")
@@ -2149,6 +3172,13 @@ class V2CameraManager:
         board_placement: str = "vertical_facing_lm",
     ) -> Dict[str, Any]:
         """Re-solve ONLY world registration while preserving validated rigid (R_10, t_10) via standalone subprocess."""
+        if self.is_guided_session_active():
+            return {
+                "ok": False,
+                "error": "GUIDED_SESSION_ACTIVE",
+                "message": "Stop & disarm the active guided sweep before solving world registration.",
+                "session": self.get_charuco_session_status(),
+            }
         from v2_calibration_importer import (
             CalibrationValidationError,
             import_v2_stereo_through_config,
@@ -2232,6 +3262,621 @@ class V2CameraManager:
 
         return {
             "ok": True,
+            "solve": solved,
+            "imported": imported,
+            "session": self.get_charuco_session_status(),
+        }
+
+    # ------------------------------------------------------------------
+    # Guided 6-8 fps Video Calibration Session & Unified Solve-All
+    # ------------------------------------------------------------------
+
+    def _open_guided_stream(self, open_req: Dict[str, Any],
+                            on_connected: Callable[[_UnixGuidedCamdStream], None]) -> Any:
+        if self._guided_stream_factory is not None:
+            return self._guided_stream_factory(open_req)
+        return _UnixGuidedCamdStream(self.socket_path, open_req, timeout_sec=self.timeout_sec,
+                                     on_connected=on_connected)
+
+    def is_guided_session_active(self) -> bool:
+        with self._guided_lock:
+            sess = self._guided_session
+            return bool(sess is not None and not sess._done_event.is_set())
+
+    def register_guided_ws_subscriber(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        queue: asyncio.Queue,
+    ) -> str:
+        sub_id = uuid.uuid4().hex[:12]
+        with self._guided_ws_lock:
+            self._guided_ws_subs[sub_id] = (loop, queue)
+            self._guided_ws_had_subscriber = True
+            self._guided_ws_last_disconnect_ts = None
+        return sub_id
+
+    def unregister_guided_ws_subscriber(self, sub_id: str) -> None:
+        with self._guided_ws_lock:
+            self._guided_ws_subs.pop(sub_id, None)
+            if self._guided_ws_had_subscriber and not self._guided_ws_subs:
+                self._guided_ws_last_disconnect_ts = time.monotonic()
+        with self._guided_lock:
+            sess = self._guided_session
+        if sess is not None and sess.ws_id == sub_id:
+            sess.request_stop("WS_DISCONNECTED")
+        elif (
+            sess is not None
+            and sess.use_strobe
+            and sess._ws_disconnect_grace_s <= 0.0
+            and sess._ws_disconnect_expired(sess._clock())
+        ):
+            with sess._lock:
+                if not sess._stop_reason:
+                    sess._stop_reason = "WS_DISCONNECTED"
+            sess._stop_event.set()
+
+    def _guided_ws_state(self) -> Tuple[int, bool, Optional[float]]:
+        with self._guided_ws_lock:
+            return (
+                len(self._guided_ws_subs),
+                self._guided_ws_had_subscriber,
+                self._guided_ws_last_disconnect_ts,
+            )
+
+    def _broadcast_guided_ws(
+        self,
+        payload: Dict[str, Any],
+        *,
+        extra_subs: Sequence[Tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = (),
+    ) -> None:
+        with self._guided_ws_lock:
+            subs = list(self._guided_ws_subs.values())
+        if extra_subs:
+            subs.extend(extra_subs)
+        for loop, q in subs:
+            def _enqueue(queue_ref: asyncio.Queue = q, msg: Dict[str, Any] = payload) -> None:
+                try:
+                    if queue_ref.full():
+                        try:
+                            queue_ref.get_nowait()
+                        except asyncio.QueueEmpty:
+                            pass
+                    queue_ref.put_nowait(msg)
+                except Exception:
+                    pass
+            try:
+                if not loop.is_closed():
+                    loop.call_soon_threadsafe(_enqueue)
+            except RuntimeError:
+                pass
+
+    def start_guided_cal_session(
+        self,
+        board_manager: Any = None,
+        *,
+        use_strobe: bool = False,
+        confirm_live_flash: bool = False,
+        target_amps: float = 5.5,
+        pulse_us: int = 20,
+        fps: Optional[float] = None,
+        exposure_us: Optional[int] = None,
+        digital_gain: int = 4,
+        max_frames: int = 40,
+        max_cell_hits: int = GUIDED_DEFAULT_MAX_CELL_HITS,
+        max_duration_s: float = 45.0,
+        resume: bool = False,
+        ws_id: Optional[str] = None,
+        step_pause_sec: float = 0.10,
+        ws_disconnect_grace_s: float = GUIDED_WS_DISCONNECT_GRACE_S,
+        clock_fn: Optional[Callable[[], float]] = None,
+    ) -> Dict[str, Any]:
+        """Start singleton guided video ChArUco capture session (strobe 6-8 fps or ambient 8-10 fps)."""
+        strobe = bool(use_strobe)
+        if strobe:
+            if confirm_live_flash is not True:
+                return {
+                    "ok": False,
+                    "error": "CONFIRMATION_REQUIRED",
+                    "message": "Explicit literal confirm_live_flash=true required for strobe video calibration.",
+                    "disarmed": True,
+                }
+            if board_manager is None:
+                return {
+                    "ok": False,
+                    "error": "BOARD_UNAVAILABLE",
+                    "message": "Board manager unavailable for strobe-synced guided calibration.",
+                    "disarmed": True,
+                }
+
+        def _finite_float(val: Any, name: str) -> Tuple[Optional[float], Optional[str]]:
+            if isinstance(val, bool):
+                return None, f"{name} must be a number, not bool"
+            try:
+                f = float(val)
+            except (TypeError, ValueError):
+                return None, f"Invalid {name}: {val!r}"
+            if not math.isfinite(f):
+                return None, f"{name} must be finite"
+            return f, None
+
+        t_amps, err = _finite_float(target_amps, "target_amps")
+        if err is not None or t_amps is None:
+            return {"ok": False, "error": "INVALID_PARAMETER", "message": err or "invalid target_amps", "disarmed": True}
+        t_amps = max(0.5, min(6.0, t_amps))
+
+        raw_fps = (7.0 if strobe else 8.0) if fps is None else fps
+        fps_val, err = _finite_float(raw_fps, "fps")
+        if err is not None or fps_val is None:
+            return {"ok": False, "error": "INVALID_PARAMETER", "message": err or "invalid fps", "disarmed": True}
+        fps_val = max(2.0, min(8.0 if strobe else 10.0, fps_val))
+
+        dur_val, err = _finite_float(max_duration_s, "max_duration_s")
+        if err is not None or dur_val is None:
+            return {"ok": False, "error": "INVALID_PARAMETER", "message": err or "invalid max_duration_s", "disarmed": True}
+        dur_ceiling = GUIDED_STROBE_MAX_DURATION_S if strobe else GUIDED_AMBIENT_MAX_DURATION_S
+        dur_val = max(5.0, min(dur_ceiling, dur_val))
+
+        if (
+            isinstance(pulse_us, bool)
+            or isinstance(digital_gain, bool)
+            or isinstance(max_frames, bool)
+            or isinstance(max_cell_hits, bool)
+        ):
+            return {"ok": False, "error": "INVALID_PARAMETER", "message": "Numeric integer parameters cannot be bool", "disarmed": True}
+        try:
+            p_us = max(10, min(40, int(pulse_us)))
+            exp_default = 110000 if strobe else 25000
+            exp_raw = exp_default if exposure_us is None else exposure_us
+            if isinstance(exp_raw, bool):
+                raise ValueError("exposure_us cannot be bool")
+            exp_val = max(10000, min(200000, int(exp_raw)))
+            dgain = max(1, min(16, int(digital_gain)))
+            m_frames = max(GUIDED_MIN_FRAMES_CAP, min(GUIDED_MAX_FRAMES_CAP, int(max_frames)))
+            if isinstance(max_cell_hits, float) and (not math.isfinite(max_cell_hits) or not max_cell_hits.is_integer()):
+                raise ValueError("max_cell_hits must be an integer")
+            m_cell_hits = max(GUIDED_MIN_CELL_HITS, min(GUIDED_MAX_CELL_HITS, int(max_cell_hits)))
+        except (TypeError, ValueError, OverflowError) as exc:
+            return {"ok": False, "error": "INVALID_PARAMETER", "message": str(exc), "disarmed": True}
+
+        with self._guided_lock:
+            existing = self._guided_session
+            if existing is not None and not existing._done_event.is_set():
+                return {
+                    "ok": False,
+                    "error": "SESSION_ALREADY_ACTIVE",
+                    "message": f"Guided calibration session '{existing.session_id}' is already running.",
+                    "session_id": existing.session_id,
+                    "disarmed": bool(existing._disarmed),
+                }
+            with self._guided_ws_lock:
+                if ws_id is not None and ws_id not in self._guided_ws_subs:
+                    return {"ok": False, "error": "WS_DISCONNECTED"}
+                if not self._guided_ws_subs:
+                    self._guided_ws_had_subscriber = False
+                    self._guided_ws_last_disconnect_ts = None
+                else:
+                    self._guided_ws_had_subscriber = True
+                    self._guided_ws_last_disconnect_ts = None
+
+            sess = GuidedRaw12CalSession(
+                self,
+                board_manager if strobe else None,
+                use_strobe=strobe,
+                target_amps=t_amps,
+                pulse_us=p_us,
+                fps=fps_val,
+                exposure_us=exp_val,
+                digital_gain=dgain,
+                max_frames=m_frames,
+                max_cell_hits=m_cell_hits,
+                max_duration_s=dur_val,
+                resume=bool(resume),
+                ws_id=ws_id,
+                step_pause_sec=step_pause_sec,
+                ws_disconnect_grace_s=ws_disconnect_grace_s,
+                clock_fn=clock_fn,
+            )
+            if strobe:
+                self._guided_charge_clock = sess._clock
+            self._guided_session = sess
+
+        return sess.start()
+
+    def stop_guided_cal_session(
+        self,
+        *,
+        reason: str = "USER_STOP",
+        wait_timeout_s: float = 10.0,
+    ) -> Dict[str, Any]:
+        with self._guided_lock:
+            sess = self._guided_session
+        if sess is None:
+            return {
+                "ok": True,
+                "active": False,
+                "disarmed": True,
+                "message": "No guided calibration session active.",
+                "session": self.get_charuco_session_status(),
+            }
+        snap = sess.stop(reason=reason, wait_timeout_s=wait_timeout_s)
+        if not sess._done_event.is_set() or snap["active"] or not snap["disarmed"]:
+            return {
+                "ok": False,
+                "error": "STOP_PENDING" if snap["active"] else "DISARM_UNVERIFIED",
+                "disarmed": False,
+                "data": snap,
+            }
+        return {
+            "ok": True,
+            "disarmed": bool(snap.get("disarmed", True)),
+            "data": snap,
+            "session": self.get_charuco_session_status(),
+        }
+
+    def tag_current_frame_as_world(self, *, timeout_s: float = 5.0) -> Dict[str, Any]:
+        """Commit the next steady valid dual-camera frame from an active guided stream as `world/`."""
+        with self._guided_lock:
+            sess = self._guided_session
+        if sess is None or not (sess._active and not sess._done_event.is_set()):
+            return {
+                "ok": False,
+                "error": "NO_ACTIVE_SESSION",
+                "message": "No active guided sweep; use Capture World Pose to capture a standalone World Pose.",
+            }
+        res = sess.request_tag_world(timeout_s=timeout_s)
+        if res.get("ok"):
+            res["session"] = self.get_charuco_session_status()
+        return res
+
+    def _rolling_guided_charge_mc(self, now: Optional[float] = None) -> float:
+        ts = self._guided_charge_clock() if now is None else float(now)
+        cutoff = ts - GUIDED_ROLLING_CHARGE_WINDOW_S
+        with self._guided_charge_lock:
+            while self._guided_charge_window and self._guided_charge_window[0][0] < cutoff:
+                self._guided_charge_window.popleft()
+            return sum(q for _, q in self._guided_charge_window)
+
+    def get_guided_cal_status(self) -> Dict[str, Any]:
+        with self._guided_lock:
+            sess = self._guided_session
+        charuco_sess = self.get_charuco_session_status()
+        if sess is None:
+            tracker = GuidedStereoCoverageTracker()
+            if self.charuco_dir.exists():
+                tracker.load_existing_session(self.charuco_dir)
+            else:
+                tracker.set_world_pose_captured(bool(charuco_sess.get("has_world_pose")))
+            return {
+                "ok": True,
+                "active": False,
+                "disarmed": True,
+                "session_id": None,
+                "use_strobe": False,
+                "rolling_charge_mc": round(self._rolling_guided_charge_mc(), 3),
+                "charge_soft_cap_mc": GUIDED_ROLLING_CHARGE_SOFT_CAP_MC,
+                "charge_hard_cap_mc": GUIDED_ROLLING_CHARGE_HARD_CAP_MC,
+                "elapsed_s": 0.0,
+                "max_duration_s": GUIDED_STROBE_MAX_DURATION_S,
+                "remaining_s": GUIDED_STROBE_MAX_DURATION_S,
+                "max_cell_hits": tracker.max_cell_hits,
+                "state": tracker.get_state(),
+                "session": charuco_sess,
+            }
+        snap = sess.get_status_snapshot()
+        if not snap["active"]:
+            sess.tracker.set_world_pose_captured(bool(charuco_sess["has_world_pose"]))
+            snap["state"] = sess.tracker.get_state()
+        snap["ok"] = True
+        snap["session"] = charuco_sess
+        return snap
+
+    def solve_and_import_all_raw12(
+        self,
+        config_manager: Any,
+        *,
+        board_placement: str = "vertical_facing_lm",
+        origin_offset_world_m: Sequence[float] = (0.0, 0.0, 0.0),
+        keep_intrinsics: bool = False,
+        lens_id: str = "mira220-stock",
+        focus_mark: str = "",
+    ) -> Dict[str, Any]:
+        """Run unified `--mode solve-all` subprocess and atomically import CAM0+CAM1+Stereo+World (all-or-nothing)."""
+        from v2_calibration_importer import normalize_physical_witness
+
+        if self.is_guided_session_active():
+            return {
+                "ok": False,
+                "all_validated": False,
+                "error": "GUIDED_SESSION_ACTIVE",
+                "message": "Stop & disarm the active guided sweep before running Solve All.",
+                "session": self.get_charuco_session_status(),
+            }
+
+        try:
+            origin_vals = [float(v) for v in origin_offset_world_m]
+            if len(origin_vals) != 3 or not all(math.isfinite(v) for v in origin_vals):
+                raise ValueError("origin_offset_world_m must have 3 finite floats")
+        except (TypeError, ValueError) as exc:
+            return {
+                "ok": False,
+                "all_validated": False,
+                "error": "INVALID_ORIGIN_OFFSET",
+                "message": str(exc),
+                "session": self.get_charuco_session_status(),
+            }
+
+        script_path = self._resolve_calibrator_script()
+        if script_path is None:
+            return {
+                "ok": False,
+                "all_validated": False,
+                "error": "CALIBRATOR_UNAVAILABLE",
+                "message": "Standalone raw12_charuco_calibrator.py CLI not found",
+                "session": self.get_charuco_session_status(),
+            }
+
+        c0_witness: Optional[Dict[str, Any]] = None
+        c1_witness: Optional[Dict[str, Any]] = None
+        c0_locked: Optional[Dict[str, Any]] = None
+        c1_locked: Optional[Dict[str, Any]] = None
+
+        if keep_intrinsics:
+            c0_locked = config_manager.get_config("gs_config.board_v4.calibration.cam0.intrinsics")
+            c1_locked = config_manager.get_config("gs_config.board_v4.calibration.cam1.intrinsics")
+            if not (
+                isinstance(c0_locked, dict)
+                and c0_locked.get("status") == "validated"
+                and isinstance(c1_locked, dict)
+                and c1_locked.get("status") == "validated"
+            ):
+                return {
+                    "ok": False,
+                    "all_validated": False,
+                    "failed_stage": "locked_intrinsics",
+                    "error": "INTRINSICS_REQUIRED",
+                    "message": "Keep locked intrinsics requires active validated CAM0 and CAM1 intrinsics.",
+                    "session": self.get_charuco_session_status(),
+                }
+        else:
+            cam_status = self.get_status()
+            if not (cam_status.get("reachable") is True and cam_status.get("discovered") is True):
+                return {
+                    "ok": False,
+                    "all_validated": False,
+                    "failed_stage": "physical_witness",
+                    "error": "PHYSICAL_WITNESS_UNAVAILABLE",
+                    "message": (
+                        "Cannot solve & import intrinsics without verified physical camera discovery from pitrac-camd "
+                        f"(reachable={cam_status.get('reachable')}, discovered={cam_status.get('discovered')})."
+                    ),
+                    "session": self.get_charuco_session_status(),
+                }
+            try:
+                c0_info = cam_status.get("cam0")
+                c1_info = cam_status.get("cam1")
+                if not isinstance(c0_info, dict) or not isinstance(c1_info, dict):
+                    raise CalibrationValidationError("pitrac-camd missing CAM0/CAM1 witness metadata")
+                c0_witness = normalize_physical_witness(
+                    {
+                        "i2c_bus": c0_info.get("i2c_bus"),
+                        "module_id": c0_info.get("module"),
+                        "lens_id": lens_id,
+                        "focus_mark": focus_mark,
+                    },
+                    "CAM0",
+                )
+                c1_witness = normalize_physical_witness(
+                    {
+                        "i2c_bus": c1_info.get("i2c_bus"),
+                        "module_id": c1_info.get("module"),
+                        "lens_id": lens_id,
+                        "focus_mark": focus_mark,
+                    },
+                    "CAM1",
+                )
+            except CalibrationValidationError as exc:
+                return {
+                    "ok": False,
+                    "all_validated": False,
+                    "failed_stage": "physical_witness",
+                    "error": "PHYSICAL_WITNESS_UNAVAILABLE",
+                    "message": str(exc),
+                    "session": self.get_charuco_session_status(),
+                }
+
+        with tempfile.TemporaryDirectory(prefix="pitrac_cal_all_") as td:
+            td_path = Path(td)
+            stage_c0 = td_path / "cam0"
+            stage_c1 = td_path / "cam1"
+            stage_c0.mkdir()
+            stage_c1.mkdir()
+            staged_w0 = td_path / "world_cam0.raw12"
+            staged_w1 = td_path / "world_cam1.raw12"
+            has_w1 = False
+
+            with self._capture_lock:
+                w0_path = self.charuco_dir / "world" / "cam0" / "frame_0000.raw12"
+                w1_path = self.charuco_dir / "world" / "cam1" / "frame_0000.raw12"
+                if not w0_path.is_file():
+                    return {
+                        "ok": False,
+                        "all_validated": False,
+                        "failed_stage": "world_registration",
+                        "error": "WORLD_POSE_REQUIRED",
+                        "message": "Capture or tag a synchronized World-Reference Pose first before Solve All.",
+                        "weak_regions": ["Capture World Pose (Step 1)"],
+                        "session": self.get_charuco_session_status(),
+                    }
+                cam0_dir = self.charuco_dir / "cam0"
+                cam1_dir = self.charuco_dir / "cam1"
+                c0_files = sorted(cam0_dir.glob("*.raw12")) if cam0_dir.exists() else []
+                c1_files = sorted(cam1_dir.glob("*.raw12")) if cam1_dir.exists() else []
+                common_names = sorted({p.name for p in c0_files} & {p.name for p in c1_files})
+                if len(common_names) < 9:
+                    return {
+                        "ok": False,
+                        "all_validated": False,
+                        "failed_stage": "stereo_world",
+                        "error": "INSUFFICIENT_STEREO_PAIRS",
+                        "message": f"Found {len(common_names)} stereo RAW12 pairs (minimum 9 required; >= 20 recommended).",
+                        "weak_regions": [f"Capture more stereo pairs ({len(common_names)}/20)"],
+                        "session": self.get_charuco_session_status(),
+                    }
+                for p in c0_files:
+                    shutil.copy2(p, stage_c0 / p.name)
+                for p in c1_files:
+                    shutil.copy2(p, stage_c1 / p.name)
+                shutil.copy2(w0_path, staged_w0)
+                if w1_path.is_file():
+                    shutil.copy2(w1_path, staged_w1)
+                    has_w1 = True
+
+            out_json = td_path / "solve_all_result.json"
+            cli_args = [
+                "--mode",
+                "solve-all",
+                "--cam0-dir",
+                str(stage_c0),
+                "--cam1-dir",
+                str(stage_c1),
+                "--world-cam0",
+                str(staged_w0),
+                "--board-placement",
+                str(board_placement),
+                f"--origin-offset-world-m={origin_vals[0]},{origin_vals[1]},{origin_vals[2]}",
+                "--output",
+                str(out_json),
+            ]
+            if has_w1:
+                cli_args.extend(["--world-cam1", str(staged_w1)])
+
+            if keep_intrinsics:
+                c0_intr_path = td_path / "cam0_intrinsics.json"
+                c1_intr_path = td_path / "cam1_intrinsics.json"
+                c0_intr_path.write_text(json.dumps(c0_locked), encoding="utf-8")
+                c1_intr_path.write_text(json.dumps(c1_locked), encoding="utf-8")
+                cli_args.extend([
+                    "--keep-intrinsics",
+                    "--cam0-intrinsics",
+                    str(c0_intr_path),
+                    "--cam1-intrinsics",
+                    str(c1_intr_path),
+                ])
+            else:
+                assert c0_witness is not None and c1_witness is not None
+                cli_args.extend([
+                    "--cam0-i2c-bus",
+                    str(c0_witness["i2c_bus"]),
+                    "--cam0-module-id",
+                    c0_witness["module_id"],
+                    "--cam1-i2c-bus",
+                    str(c1_witness["i2c_bus"]),
+                    "--cam1-module-id",
+                    c1_witness["module_id"],
+                    "--lens-id",
+                    c0_witness["lens_id"],
+                    "--focus-mark",
+                    c0_witness["focus_mark"],
+                ])
+
+            solved, err = self._run_calibrator_subprocess(script_path, cli_args, output_path=out_json)
+
+        if solved is None:
+            return {
+                "ok": False,
+                "all_validated": False,
+                "failed_stage": "calibrator",
+                "error": "SOLVE_ALL_FAILED",
+                "message": err or "Unified calibrator subprocess failed",
+                "session": self.get_charuco_session_status(),
+            }
+
+        if solved.get("all_validated") is not True or solved.get("status") != "validated":
+            return {
+                "ok": False,
+                "all_validated": False,
+                "failed_stage": solved.get("failed_stage") or "validation",
+                "error": "VALIDATION_FAILED",
+                "message": solved.get("error") or "One or more calibration stages failed validation; nothing was imported.",
+                "weak_regions": list(solved.get("weak_regions") or []),
+                "summary": solved.get("summary") or {},
+                "solve": solved,
+                "session": self.get_charuco_session_status(),
+            }
+
+        # Atomic all-or-nothing import: validate ALL payloads before writing a single config key!
+        try:
+            if not callable(getattr(config_manager, "set_calibration_batch", None)):
+                raise CalibrationValidationError("Atomic calibration batch storage is required")
+            if not isinstance(solved.get("stereo_world"), dict):
+                raise CalibrationValidationError("Missing stereo + world result")
+            if keep_intrinsics:
+                imported_st = import_v2_stereo_through_config(config_manager, solved["stereo_world"])
+                imported: Dict[str, Any] = {
+                    "cam0": c0_locked,
+                    "cam1": c1_locked,
+                    "stereo": imported_st,
+                }
+            else:
+                with getattr(config_manager, "_lock", nullcontext()):
+                    if not all(isinstance(solved.get(key), dict) for key in ("cam0_mono", "cam1_mono")):
+                        raise CalibrationValidationError("Missing mono result")
+                    c0_val = validate_v2_intrinsics_payload(
+                        solved["cam0_mono"], expected_camera_role="CAM0", preserve_revision=False
+                    )
+                    c1_val = validate_v2_intrinsics_payload(
+                        solved["cam1_mono"], expected_camera_role="CAM1", preserve_revision=False
+                    )
+                    if c0_val["physical_witness"] != c0_witness or c1_val["physical_witness"] != c1_witness:
+                        raise CalibrationValidationError("Solver camera witnesses differ from camera discovery")
+                    st_val = validate_v2_stereo_payload(solved["stereo_world"])
+                    bindings = _verify_stereo_mono_bindings(
+                        solved["stereo_world"], c0_val, c1_val, require_explicit_revisions=False
+                    )
+                    st_val.update(bindings)
+
+                    updates: Dict[str, Any] = {}
+                    for active_k, prev_k, new_val in (
+                        (
+                            "gs_config.board_v4.calibration.cam0.intrinsics",
+                            "gs_config.board_v4.calibration.cam0.intrinsics_previous",
+                            c0_val,
+                        ),
+                        (
+                            "gs_config.board_v4.calibration.cam1.intrinsics",
+                            "gs_config.board_v4.calibration.cam1.intrinsics_previous",
+                            c1_val,
+                        ),
+                        (
+                            "gs_config.board_v4.calibration.stereo",
+                            "gs_config.board_v4.calibration.stereo_previous",
+                            st_val,
+                        ),
+                    ):
+                        prev = config_manager.get_config(active_k)
+                        if prev is not None:
+                            updates[prev_k] = prev
+                        updates[active_k] = new_val
+                    _save_calibration_updates_atomic(config_manager, updates)
+                    imported = {"cam0": c0_val, "cam1": c1_val, "stereo": st_val}
+        except CalibrationValidationError as exc:
+            return {
+                "ok": False,
+                "all_validated": False,
+                "failed_stage": "import",
+                "error": "VALIDATION_REJECTED",
+                "message": f"Atomic calibration import rejected (previous active calibration preserved): {exc}",
+                "weak_regions": list(solved.get("weak_regions") or []),
+                "summary": solved.get("summary") or {},
+                "solve": solved,
+                "session": self.get_charuco_session_status(),
+            }
+
+        return {
+            "ok": True,
+            "all_validated": True,
+            "keep_intrinsics": bool(keep_intrinsics),
+            "summary": solved.get("summary") or {},
             "solve": solved,
             "imported": imported,
             "session": self.get_charuco_session_status(),

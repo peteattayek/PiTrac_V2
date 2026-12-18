@@ -343,101 +343,282 @@
 
   <!-- Interactive M5a RAW12 ChArUco Calibration & Safe Diagnostics Row -->
   <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-    <!-- M5a/M6 RAW12 ChArUco Intrinsics, Stereo Extrinsics & World Registration -->
-    <div class="card bg-base-200 border border-base-300 shadow-sm">
-      <div class="card-body p-4 space-y-3">
-        <div class="flex items-center justify-between">
+    <!-- M5a/M6 Guided RAW12 ChArUco Video Calibration, 5x4 FOV Heatmap & Unified Solve All -->
+    <div class="card bg-base-200 border border-base-300 shadow-sm lg:col-span-2">
+      <div class="card-body p-4 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 class="text-lg font-semibold flex items-center gap-2">
               <i data-lucide="grid-3x3" class="w-5 h-5 text-primary"></i>
-              M5a / M6 RAW12 ChArUco Intrinsics &amp; Stereo World
+              M5a / M6 Guided RAW12 ChArUco Calibration (6–8 fps Video + Solve All)
             </h2>
-            <p class="text-xs opacity-70">Target: DICT_5X5_250 · 11×8 · 20/15 mm · Holdout ≤ 0.50 px · World 3D ≤ 3.0 mm</p>
+            <p class="text-xs opacity-70">Target: DICT_5X5_250 · 11×8 · 20/15 mm · Holdout ≤ 0.50 px · World 3D ≤ 3.0 mm · Atomic All-or-Nothing Import</p>
           </div>
-          <span id="raw12-count-badge" class="badge badge-outline font-mono">0 / 25</span>
+          <div class="flex items-center gap-2">
+            <span id="guided-world-badge" class="badge badge-outline badge-sm font-mono">World Pose: pending</span>
+            <span id="raw12-count-badge" class="badge badge-outline font-mono">0 / 25</span>
+          </div>
         </div>
 
-        <div class="grid grid-cols-3 gap-2 text-xs">
-          <label class="form-control">
-            <span class="label-text text-xs">Lens ID</span>
-            <input type="text" id="raw12-lens-id" value="mira220-stock" class="input input-xs input-bordered" />
-          </label>
-          <label class="form-control">
-            <span class="label-text text-xs">Focus Mark</span>
-            <input type="text" id="raw12-focus-mark" placeholder="e.g. 0.70m" class="input input-xs input-bordered" />
-          </label>
-          <label class="form-control">
-            <span class="label-text text-xs">World Pose Placement</span>
-            <select id="raw12-world-placement" class="select select-xs select-bordered">
-              <option value="vertical_facing_lm" selected>Upright facing PiTrac</option>
-              <option value="mat_flat">Flat face-up on mat</option>
-            </select>
-          </label>
-        </div>
-
-        <!-- Strobe-lit RAW12 ChArUco capture controls (for dark/overcast garage calibration) -->
-        <div class="bg-base-100 rounded-box p-2.5 border border-base-300 space-y-2 text-xs">
-          <div class="flex flex-wrap items-center gap-3">
-            <label class="label cursor-pointer gap-1.5 py-0">
-              <input type="checkbox" id="raw12-use-strobe" class="checkbox checkbox-xs checkbox-warning" onchange="onRaw12StrobeToggle()" />
-              <span class="label-text text-xs font-semibold">Use 850 nm Strobe</span>
+        <!-- Step 1 — World Pose & Session Metadata -->
+        <div class="bg-base-100 rounded-box p-3 border border-base-300 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="text-xs font-semibold uppercase tracking-wide text-info">Step 1 — World Pose &amp; Optics Metadata</div>
+            <div class="flex flex-wrap items-center gap-2">
+              <button type="button" class="btn btn-sm btn-info gap-1" id="raw12-world-btn" onclick="captureRaw12WorldPose()">
+                <i data-lucide="compass" class="w-4 h-4"></i> Capture World Pose
+              </button>
+              <button type="button" class="btn btn-sm btn-outline btn-info gap-1" id="guided-tag-world-btn" onclick="tagGuidedWorldFrame()" disabled
+                      title="Tag the next clean steady dual-camera frame during an active Guided Sweep as World Pose">
+                <i data-lucide="bookmark-check" class="w-4 h-4"></i> Tag Live Frame as World
+              </button>
+            </div>
+          </div>
+          <div class="grid grid-cols-2 md:grid-cols-6 gap-2 text-xs">
+            <label class="form-control">
+              <span class="label-text text-xs">Lens ID</span>
+              <input type="text" id="raw12-lens-id" value="mira220-stock" class="input input-xs input-bordered" />
             </label>
-            <label class="flex items-center gap-1">
-              Target A:
-              <input type="number" id="raw12-flash-amps" value="4.0" min="1.0" max="6.0" step="0.5"
-                     class="input input-xs input-bordered w-16 font-mono" disabled />
+            <label class="form-control">
+              <span class="label-text text-xs">Focus Mark</span>
+              <input type="text" id="raw12-focus-mark" placeholder="e.g. 0.70m" class="input input-xs input-bordered" />
             </label>
-            <label class="flex items-center gap-1">
-              Pulse µs:
-              <input type="number" id="raw12-flash-us" value="70" min="15" max="80" step="5"
-                     class="input input-xs input-bordered w-16 font-mono" disabled />
-            </label>
-            <label class="flex items-center gap-1" title="Optional countdown before capturing so you can hold the ChArUco board steady">
-              Delay:
-              <select id="raw12-delay-sec" class="select select-xs select-bordered font-mono">
-                <option value="0" selected>0 s</option>
-                <option value="2">2 s</option>
-                <option value="3">3 s</option>
-                <option value="5">5 s</option>
+            <label class="form-control">
+              <span class="label-text text-xs">World Pose Placement</span>
+              <select id="raw12-world-placement" class="select select-xs select-bordered">
+                <option value="vertical_facing_lm" selected>Upright facing PiTrac</option>
+                <option value="mat_flat">Flat face-up on mat</option>
               </select>
             </label>
+            <label class="form-control" title="World origin X offset in meters (+X target)">
+              <span class="label-text text-xs">Origin X (m)</span>
+              <input type="number" id="raw12-origin-x" value="0.000" step="0.005" class="input input-xs input-bordered font-mono" />
+            </label>
+            <label class="form-control" title="World origin Y offset in meters (+Y depth away from LM)">
+              <span class="label-text text-xs">Origin Y (m)</span>
+              <input type="number" id="raw12-origin-y" value="0.000" step="0.005" class="input input-xs input-bordered font-mono" />
+            </label>
+            <label class="form-control" title="World origin Z offset in meters (+Z vertical up)">
+              <span class="label-text text-xs">Origin Z (m)</span>
+              <input type="number" id="raw12-origin-z" value="0.000" step="0.005" class="input input-xs input-bordered font-mono" />
+            </label>
           </div>
-          <label class="label cursor-pointer justify-start gap-2 py-0 hidden" id="raw12-strobe-confirm-row">
-            <input type="checkbox" id="raw12-strobe-confirm" class="checkbox checkbox-xs checkbox-warning" />
+        </div>
+
+        <!-- Step 2 — Guided Live Sweep (6-8 fps Strobe Video or 8-10 fps Ambient Video) -->
+        <div class="bg-base-100 rounded-box p-3 border border-base-300 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="text-xs font-semibold uppercase tracking-wide text-primary">Step 2 — Guided Live Sweep (Auto-Keyframe + 5×4 FOV Heatmap)</div>
+            <label class="label cursor-pointer gap-1.5 py-0 text-xs">
+              <input type="checkbox" id="guided-audio-beep" class="checkbox checkbox-xs" checked />
+              <span class="label-text text-xs">Beep on keyframe accept</span>
+            </label>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-3 text-xs">
+            <label class="label cursor-pointer gap-1.5 py-0">
+              <input type="radio" name="guided-video-mode" id="guided-mode-strobe" value="strobe" class="radio radio-xs radio-warning" checked onchange="onGuidedModeChange()" />
+              <span class="label-text text-xs font-semibold">Strobe Video (20 µs, 5.5 A, 7 fps — Dark Garage)</span>
+            </label>
+            <label class="label cursor-pointer gap-1.5 py-0">
+              <input type="radio" name="guided-video-mode" id="guided-mode-ambient" value="ambient" class="radio radio-xs radio-primary" onchange="onGuidedModeChange()" />
+              <span class="label-text text-xs font-semibold">Ambient Video (8 fps — Lit Room)</span>
+            </label>
+          </div>
+
+          <div class="flex flex-wrap items-center gap-3 text-xs" id="guided-params-row">
+            <label class="flex items-center gap-1" id="guided-amps-wrap">
+              Target A:
+              <input type="number" id="guided-amps" value="5.5" min="0.5" max="6.0" step="0.1"
+                     class="input input-xs input-bordered w-16 font-mono" />
+            </label>
+            <label class="flex items-center gap-1" id="guided-pulse-wrap">
+              Pulse µs:
+              <input type="number" id="guided-pulse-us" value="20" min="10" max="40" step="5"
+                     class="input input-xs input-bordered w-16 font-mono" />
+            </label>
+            <label class="flex items-center gap-1">
+              FPS:
+              <input type="number" id="guided-fps" value="7" min="2" max="8" step="1"
+                     class="input input-xs input-bordered w-14 font-mono" />
+            </label>
+            <label class="flex items-center gap-1">
+              Max frames:
+              <input type="number" id="guided-max-frames" value="40" min="10" max="60" step="2"
+                     class="input input-xs input-bordered w-16 font-mono" />
+            </label>
+            <label class="flex items-center gap-1" title="Maximum accepted keyframes per 5×4 heatmap cell before prompting you to move to a red cell">
+              Max/cell:
+              <input type="number" id="guided-max-cell-hits" value="4" min="2" max="8" step="1"
+                     class="input input-xs input-bordered w-14 font-mono" />
+            </label>
+            <label class="flex items-center gap-1">
+              Duration s:
+              <input type="number" id="guided-max-duration" value="45" min="5" max="45" step="5"
+                     class="input input-xs input-bordered w-16 font-mono" />
+            </label>
+          </div>
+
+          <label class="label cursor-pointer justify-start gap-2 py-0" id="guided-strobe-confirm-row">
+            <input type="checkbox" id="guided-strobe-confirm" class="checkbox checkbox-xs checkbox-warning" />
             <span class="label-text text-xs">
-              Live 850 nm flash safety check: garage clear, eyes clear, heatsink verified (auto-disarms to DRY after every pair)
+              Live 850 nm strobe: Phase 6c board state verified, area clear, eyes away, heatsink monitored, GPIO27=0. Check verified DRY after Stop, timeout, charge guard or disconnect.
             </span>
           </label>
+
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" class="btn btn-sm btn-primary gap-1" id="guided-start-btn" onclick="startGuidedSweep(false)">
+              <i data-lucide="play" class="w-4 h-4"></i> Start Guided Sweep
+            </button>
+            <button type="button" class="btn btn-sm btn-outline btn-primary gap-1" id="guided-resume-btn" onclick="startGuidedSweep(true)">
+              <i data-lucide="plus-circle" class="w-4 h-4"></i> Resume Sweep
+            </button>
+            <button type="button" class="btn btn-sm btn-error gap-1" id="guided-stop-btn" onclick="stopGuidedSweep('USER_STOP')" disabled>
+              <i data-lucide="square" class="w-4 h-4"></i> Stop &amp; Disarm
+            </button>
+            <span id="guided-stream-status" class="text-xs font-mono opacity-75">Idle · DRY</span>
+          </div>
+
+          <!-- Live Coaching Banner -->
+          <div id="guided-coaching-banner" class="alert alert-info py-2 px-3 text-xs font-semibold">
+            <span>Position ChArUco board and click Start Guided Sweep — red cells need corner coverage.</span>
+          </div>
+
+          <!-- 5 Live Readiness Pills -->
+          <div class="flex flex-wrap items-center gap-2 text-xs font-mono">
+            <span id="guided-pill-world" class="badge badge-outline badge-sm">World Pose: NO</span>
+            <span id="guided-pill-stereo" class="badge badge-outline badge-sm">Stereo Pairs: 0/20</span>
+            <span id="guided-pill-cam0" class="badge badge-outline badge-sm">CAM0 FOV: 0%</span>
+            <span id="guided-pill-cam1" class="badge badge-outline badge-sm">CAM1 FOV: 0%</span>
+            <span id="guided-pill-diversity" class="badge badge-outline badge-sm">Tilt &amp; Depth: pending</span>
+          </div>
+
+          <!-- Live Strobe Safety Gauge (rolling 10s charge + countdown timer) -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-2 items-center text-xs font-mono bg-base-200 rounded-box p-2 border border-base-300">
+            <div class="space-y-1">
+              <div class="flex justify-between">
+                <span>Guided 10 s booked charge (9 A basis, soft stop 24.0 mC)</span>
+                <span id="guided-charge-text">0.00 / 30.0 mC</span>
+              </div>
+              <progress id="guided-charge-bar" class="progress progress-warning w-full h-2" value="0" max="30"></progress>
+            </div>
+            <div class="flex items-center justify-between md:justify-end gap-4">
+              <span id="guided-pulse-text">Pulses: 0 · Gate: —</span>
+              <span id="guided-timer-text" class="font-semibold">0.0 s / 45 s</span>
+            </div>
+          </div>
+
+          <!-- Side-by-side Live CAM0 & CAM1 Heatmap Canvases -->
+          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div class="space-y-1">
+              <div class="flex items-center justify-between text-xs font-mono">
+                <span class="font-semibold">CAM0 Live + 5×4 FOV Heatmap</span>
+                <span id="guided-cam0-meta" class="opacity-75">—</span>
+              </div>
+              <canvas id="guided-canvas-cam0" width="800" height="700"
+                      class="w-full rounded-box border border-base-300 bg-neutral"></canvas>
+            </div>
+            <div class="space-y-1">
+              <div class="flex items-center justify-between text-xs font-mono">
+                <span class="font-semibold">CAM1 Live + 5×4 FOV Heatmap</span>
+                <span id="guided-cam1-meta" class="opacity-75">—</span>
+              </div>
+              <canvas id="guided-canvas-cam1" width="800" height="700"
+                      class="w-full rounded-box border border-base-300 bg-neutral"></canvas>
+            </div>
+          </div>
         </div>
 
-        <div class="flex flex-wrap gap-2">
-          <button type="button" class="btn btn-sm btn-primary gap-1" id="raw12-cap-btn" onclick="captureRaw12Pair()">
-            <i data-lucide="camera" class="w-4 h-4"></i> 1. Capture Pair
-          </button>
-          <button type="button" class="btn btn-sm btn-success gap-1" id="raw12-solve-btn" onclick="solveRaw12Calibration()">
-            <i data-lucide="check-circle" class="w-4 h-4"></i> 2. Solve Intrinsics
-          </button>
-          <button type="button" class="btn btn-sm btn-outline btn-info gap-1" id="raw12-world-btn" onclick="captureRaw12WorldPose()">
-            <i data-lucide="compass" class="w-4 h-4"></i> 3. Capture World Pose
-          </button>
-          <button type="button" class="btn btn-sm btn-accent gap-1" id="raw12-stereo-btn" onclick="solveRaw12StereoAndWorld()">
-            <i data-lucide="box" class="w-4 h-4"></i> 4. Solve Stereo + World
-          </button>
-          <button type="button" class="btn btn-sm btn-outline btn-accent gap-1" id="raw12-world-only-btn" onclick="solveRaw12WorldOnly()"
-                  title="Update ONLY world frame (R_world_from_cam0, t_world_cam0) after rotating the rigid pod, preserving validated R_10/t_10">
-            <i data-lucide="rotate-cw" class="w-4 h-4"></i> 4b. World-Only (Keep Stereo)
-          </button>
-          <button type="button" class="btn btn-sm btn-ghost gap-1" onclick="resetRaw12Session()">
-            <i data-lucide="trash-2" class="w-4 h-4"></i> Reset
-          </button>
+        <!-- Step 3 — One-Click Unified Solve All (Mono + Stereo + World) -->
+        <div class="bg-base-100 rounded-box p-3 border border-base-300 space-y-2.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="text-xs font-semibold uppercase tracking-wide text-success">Step 3 — One-Click Unified Solve &amp; Atomic Import</div>
+            <label class="label cursor-pointer gap-1.5 py-0 text-xs">
+              <input type="checkbox" id="guided-keep-intrinsics" class="checkbox checkbox-xs checkbox-accent" />
+              <span class="label-text text-xs">Keep locked intrinsics (Stereo + World only)</span>
+            </label>
+          </div>
+          <div class="flex flex-wrap items-center gap-2">
+            <button type="button" class="btn btn-sm btn-success gap-1" id="guided-solve-all-btn" onclick="solveAllRaw12Calibration()">
+              <i data-lucide="sparkles" class="w-4 h-4"></i> Solve All (Mono + Stereo + World)
+            </button>
+            <button type="button" class="btn btn-sm btn-outline btn-warning gap-1 hidden" id="guided-resume-weak-btn" onclick="startGuidedSweep(true)">
+              <i data-lucide="plus-circle" class="w-4 h-4"></i> Resume &amp; Add Frames
+            </button>
+            <button type="button" class="btn btn-sm btn-ghost gap-1" onclick="resetRaw12Session()">
+              <i data-lucide="trash-2" class="w-4 h-4"></i> Reset Session
+            </button>
+          </div>
+          <div id="guided-solve-summary" class="text-xs font-mono bg-base-200 rounded-box p-2 border border-base-300">
+            Ready when World Pose + coverage pills turn green. Failed stages leave active calibration untouched.
+          </div>
         </div>
 
-        <pre id="raw12-output" class="bg-base-100 rounded-box p-2 text-xs font-mono border border-base-300 max-h-48 overflow-auto">Loading calibration status…</pre>
+        <!-- Collapsible Manual / Advanced RAW12 Controls (100% backward-compatible) -->
+        <details class="collapse collapse-arrow bg-base-100 border border-base-300 rounded-box">
+          <summary class="collapse-title text-xs font-semibold py-2 min-h-0">
+            Manual / Advanced RAW12 Single-Click Controls &amp; Raw Log
+          </summary>
+          <div class="collapse-content space-y-2.5 pt-1">
+            <!-- Strobe-lit RAW12 ChArUco capture controls (for dark/overcast garage calibration) -->
+            <div class="bg-base-200 rounded-box p-2.5 border border-base-300 space-y-2 text-xs">
+              <div class="flex flex-wrap items-center gap-3">
+                <label class="label cursor-pointer gap-1.5 py-0">
+                  <input type="checkbox" id="raw12-use-strobe" class="checkbox checkbox-xs checkbox-warning" onchange="onRaw12StrobeToggle()" />
+                  <span class="label-text text-xs font-semibold">Use 850 nm Strobe (manual single pair / World Pose)</span>
+                </label>
+                <label class="flex items-center gap-1">
+                  Target A:
+                  <input type="number" id="raw12-flash-amps" value="4.0" min="1.0" max="6.0" step="0.5"
+                         class="input input-xs input-bordered w-16 font-mono" disabled />
+                </label>
+                <label class="flex items-center gap-1">
+                  Pulse µs:
+                  <input type="number" id="raw12-flash-us" value="70" min="15" max="80" step="5"
+                         class="input input-xs input-bordered w-16 font-mono" disabled />
+                </label>
+                <label class="flex items-center gap-1" title="Optional countdown before capturing so you can hold the ChArUco board steady">
+                  Delay:
+                  <select id="raw12-delay-sec" class="select select-xs select-bordered font-mono">
+                    <option value="0" selected>0 s</option>
+                    <option value="2">2 s</option>
+                    <option value="3">3 s</option>
+                    <option value="5">5 s</option>
+                  </select>
+                </label>
+              </div>
+              <label class="label cursor-pointer justify-start gap-2 py-0 hidden" id="raw12-strobe-confirm-row">
+                <input type="checkbox" id="raw12-strobe-confirm" class="checkbox checkbox-xs checkbox-warning" />
+                <span class="label-text text-xs">
+                  Live 850 nm flash safety check: garage clear, eyes clear, heatsink verified (auto-disarms to DRY after every pair)
+                </span>
+              </label>
+            </div>
+
+            <div class="flex flex-wrap gap-2">
+              <button type="button" class="btn btn-sm btn-primary gap-1" id="raw12-cap-btn" onclick="captureRaw12Pair()">
+                <i data-lucide="camera" class="w-4 h-4"></i> 1. Capture Pair
+              </button>
+              <button type="button" class="btn btn-sm btn-success gap-1" id="raw12-solve-btn" onclick="solveRaw12Calibration()">
+                <i data-lucide="check-circle" class="w-4 h-4"></i> 2. Solve Intrinsics
+              </button>
+              <button type="button" class="btn btn-sm btn-accent gap-1" id="raw12-stereo-btn" onclick="solveRaw12StereoAndWorld()">
+                <i data-lucide="box" class="w-4 h-4"></i> 4. Solve Stereo + World
+              </button>
+              <button type="button" class="btn btn-sm btn-outline btn-accent gap-1" id="raw12-world-only-btn" onclick="solveRaw12WorldOnly()"
+                      title="Update ONLY world frame (R_world_from_cam0, t_world_cam0) after rotating the rigid pod, preserving validated R_10/t_10">
+                <i data-lucide="rotate-cw" class="w-4 h-4"></i> 4b. World-Only (Keep Stereo)
+              </button>
+            </div>
+
+            <pre id="raw12-output" class="bg-base-200 rounded-box p-2 text-xs font-mono border border-base-300 max-h-48 overflow-auto">Loading calibration status…</pre>
+          </div>
+        </details>
       </div>
     </div>
 
     <!-- Safe Board 5 Diagnostics CLI -->
-    <div class="card bg-base-200 border border-base-300 shadow-sm">
+    <div class="card bg-base-200 border border-base-300 shadow-sm lg:col-span-2">
       <div class="card-body p-4 space-y-3">
         <div>
           <h2 class="text-lg font-semibold flex items-center gap-2">

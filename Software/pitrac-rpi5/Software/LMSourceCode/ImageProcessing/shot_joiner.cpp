@@ -282,12 +282,80 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
 
     const int64_t start_ms = clock_ms_();
     int64_t last_heartbeat_ms = start_ms;
-    std::optional<int64_t> join_deadline_ms;
+    std::optional<int64_t> first_arrival_ms;
+    uint32_t expected_frames = 1u;
+    constexpr size_t kMaxBurstFrames = static_cast<size_t>(kMaxShotBurstFrames);
 
     auto start_deadline_if_unset = [&]() {
-        if (!join_deadline_ms.has_value()) {
-            join_deadline_ms = clock_ms_() + cfg_.join_deadline_ms;
+        if (!first_arrival_ms.has_value()) {
+            first_arrival_ms = clock_ms_();
         }
+    };
+
+    auto current_deadline_ms = [&]() -> std::optional<int64_t> {
+        if (!first_arrival_ms.has_value()) return std::nullopt;
+        // The retained report may only appear after the entire movie. Until
+        // then the longest continuous camera train is a lower bound, never
+        // authority to commit. A smaller eventual report still fails closed.
+        const size_t count = bundle.report ? expected_frames : std::max<size_t>(1u, bundle.FrameCount());
+        const int64_t extra_frames = static_cast<int64_t>(count - 1u);
+        const int64_t eff_window_ms = std::max<int64_t>(
+            cfg_.join_deadline_ms,
+            cfg_.join_deadline_ms + extra_frames * 25LL);
+        return *first_arrival_ms + eff_window_ms;
+    };
+
+    auto clear_bundle_frames = [&]() {
+        bundle.cam0_frame.reset();
+        bundle.cam1_frame.reset();
+        bundle.cam0_frames.clear();
+        bundle.cam1_frames.clear();
+    };
+
+    auto ingest_camera_frame = [&](RawFrame&& f,
+                                   uint32_t seq_base,
+                                   const char* cam_name,
+                                   std::vector<RawFrame>& dst_frames) -> bool {
+        start_deadline_if_unset();
+        if (dst_frames.size() >= kMaxBurstFrames ||
+            (bundle.report.has_value() && dst_frames.size() >= static_cast<size_t>(expected_frames))) {
+            bundle.outcome = JoinOutcome::kExtraFrameAnomaly;
+            bundle.reason = std::string("Extra ") + cam_name + " frame received beyond expected burst count";
+            bundle.requires_full_stream_reset = true;
+            clear_bundle_frames();
+            LatchAmbiguity(true);
+            return true;
+        }
+        std::string err;
+        if (!ValidateFrameForActiveGeneration(f, seq_base, err)) {
+            bundle.outcome = f.valid ? JoinOutcome::kStaleOrOutOfEpochFrame : JoinOutcome::kFrameIntegrityError;
+            bundle.reason = std::string(cam_name) + " rejected: " + err;
+            bundle.requires_full_stream_reset = true;
+            clear_bundle_frames();
+            LatchAmbiguity(true);
+            return true;
+        }
+        if (!dst_frames.empty()) {
+            const RawFrame& prev = dst_frames.back();
+            if (f.sequence != prev.sequence + 1u) {
+                bundle.outcome = JoinOutcome::kStaleOrOutOfEpochFrame;
+                bundle.reason = std::string(cam_name) + " rejected: non-monotonic or skipped frame sequence in burst";
+                bundle.requires_full_stream_reset = true;
+                clear_bundle_frames();
+                LatchAmbiguity(true);
+                return true;
+            }
+            if (f.timestamp_monotonic_ns <= prev.timestamp_monotonic_ns) {
+                bundle.outcome = JoinOutcome::kStaleOrOutOfEpochFrame;
+                bundle.reason = std::string(cam_name) + " rejected: non-monotonic frame timestamp in burst";
+                bundle.requires_full_stream_reset = true;
+                clear_bundle_frames();
+                LatchAmbiguity(true);
+                return true;
+            }
+        }
+        dst_frames.push_back(std::move(f));
+        return false;
     };
 
     auto accept_polled_report = [&](BoardShotReport&& rep, JoinedShotBundle& err_bundle) -> bool {
@@ -300,8 +368,7 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
             err_bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
             err_bundle.reason = "MCU shot report lacks stable non-zero (mcu_session, shot_seq) identity";
             err_bundle.requires_full_stream_reset = true;
-            err_bundle.cam0_frame.reset();
-            err_bundle.cam1_frame.reset();
+            clear_bundle_frames();
             LatchAmbiguity(true);
             return true;
         }
@@ -310,78 +377,68 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
             err_bundle.outcome = JoinOutcome::kDuplicateReport;
             err_bundle.reason = "Duplicate/replayed MCU shot report (already seen in prior generation)";
             err_bundle.requires_full_stream_reset = true;
-            err_bundle.cam0_frame.reset();
-            err_bundle.cam1_frame.reset();
+            clear_bundle_frames();
+            LatchAmbiguity(true);
+            return true;
+        }
+        if (!rep.HasConsistentFrameLayout() ||
+            (rep.frame_count == 0u && rep.cam_outcome == CamHandshakeOutcome::kDone)) {
+            err_bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+            err_bundle.reason = "MCU shot report violates frame layout or 16-frame burst limit";
+            err_bundle.requires_full_stream_reset = true;
+            clear_bundle_frames();
             LatchAmbiguity(true);
             return true;
         }
         start_deadline_if_unset();
         seen_reports_.insert(rep_key);
         rep.host_generation = active_generation_;
+        expected_frames = std::max<uint32_t>(1u, rep.frame_count);
         bundle.event_key = rep.BuildEventKey();
         bundle.trigger_kind = rep.trigger_kind;
         bundle.strobe_mode = rep.strobe_mode;
         bundle.report = std::move(rep);
+        if (bundle.cam0_frames.size() > static_cast<size_t>(expected_frames) ||
+            bundle.cam1_frames.size() > static_cast<size_t>(expected_frames)) {
+            err_bundle.outcome = JoinOutcome::kExtraFrameAnomaly;
+            err_bundle.reason = "Camera frames already exceeded report expected frame_count";
+            err_bundle.requires_full_stream_reset = true;
+            clear_bundle_frames();
+            LatchAmbiguity(true);
+            return true;
+        }
         return false;
     };
 
     while (true) {
-        if (!join_deadline_ms.has_value() && should_stop_ && should_stop_()) {
+        if (!first_arrival_ms.has_value() && should_stop_ && should_stop_()) {
             bundle.outcome = JoinOutcome::kTimeoutMissingInputs;
             bundle.reason = "Shutdown requested while armed";
             LatchAmbiguity(false);
             return bundle;
         }
         // 1. Poll CAM0
+        const int cam0_poll_ms =
+            (bundle.report.has_value() && bundle.cam0_frames.size() >= static_cast<size_t>(expected_frames))
+                ? 0
+                : cfg_.poll_step_ms;
         RawFrame f0{};
-        if (backend_.PollAndDequeue(CameraRole::kCam0, cfg_.poll_step_ms, f0)) {
-            start_deadline_if_unset();
-            std::string err;
-            if (!ValidateFrameForActiveGeneration(f0, seq0_base_, err)) {
-                bundle.outcome = f0.valid ? JoinOutcome::kStaleOrOutOfEpochFrame : JoinOutcome::kFrameIntegrityError;
-                bundle.reason = "CAM0 rejected: " + err;
-                bundle.requires_full_stream_reset = true;
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
-                LatchAmbiguity(true);
+        if (backend_.PollAndDequeue(CameraRole::kCam0, cam0_poll_ms, f0)) {
+            if (ingest_camera_frame(std::move(f0), seq0_base_, "CAM0", bundle.cam0_frames)) {
                 return bundle;
             }
-            if (bundle.cam0_frame.has_value()) {
-                bundle.outcome = JoinOutcome::kExtraFrameAnomaly;
-                bundle.reason = "Extra CAM0 frame received in single armed generation";
-                bundle.requires_full_stream_reset = true;
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
-                LatchAmbiguity(true);
-                return bundle;
-            }
-            bundle.cam0_frame = std::move(f0);
         }
 
         // 2. Poll CAM1
+        const int cam1_poll_ms =
+            (bundle.report.has_value() && bundle.cam1_frames.size() >= static_cast<size_t>(expected_frames))
+                ? 0
+                : cfg_.poll_step_ms;
         RawFrame f1{};
-        if (backend_.PollAndDequeue(CameraRole::kCam1, cfg_.poll_step_ms, f1)) {
-            start_deadline_if_unset();
-            std::string err;
-            if (!ValidateFrameForActiveGeneration(f1, seq1_base_, err)) {
-                bundle.outcome = f1.valid ? JoinOutcome::kStaleOrOutOfEpochFrame : JoinOutcome::kFrameIntegrityError;
-                bundle.reason = "CAM1 rejected: " + err;
-                bundle.requires_full_stream_reset = true;
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
-                LatchAmbiguity(true);
+        if (backend_.PollAndDequeue(CameraRole::kCam1, cam1_poll_ms, f1)) {
+            if (ingest_camera_frame(std::move(f1), seq1_base_, "CAM1", bundle.cam1_frames)) {
                 return bundle;
             }
-            if (bundle.cam1_frame.has_value()) {
-                bundle.outcome = JoinOutcome::kExtraFrameAnomaly;
-                bundle.reason = "Extra CAM1 frame received in single armed generation";
-                bundle.requires_full_stream_reset = true;
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
-                LatchAmbiguity(true);
-                return bundle;
-            }
-            bundle.cam1_frame = std::move(f1);
         }
 
         // 3. Poll retained board shot report (non-destructive register: pre-arm baseline
@@ -394,8 +451,7 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                     bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
                     bundle.reason = "Board SHOT_SESSION lease lost during report poll: " + fetch_err;
                     bundle.requires_full_stream_reset = true;
-                    bundle.cam0_frame.reset();
-                    bundle.cam1_frame.reset();
+                    clear_bundle_frames();
                     LatchAmbiguity(true);
                     return bundle;
                 }
@@ -406,21 +462,23 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
             }
         }
 
-        // 4. Check if all 3 inputs have arrived!
-        //    Enforce absolute deadline, mode/session identity, epoch heartbeat, and
-        //    no-extra-queued-frames BEFORE returning kJoinedClean!
-        if (bundle.cam0_frame.has_value() && bundle.cam1_frame.has_value() && bundle.report.has_value()) {
+        // 4. Check if all expected frames on CAM0/CAM1 and the report have arrived!
+        //    Enforce absolute deadline, mode/session identity, per-frame skew, epoch heartbeat,
+        //    and no-extra-queued-frames BEFORE returning kJoinedClean!
+        if (bundle.report.has_value() &&
+            bundle.cam0_frames.size() == static_cast<size_t>(expected_frames) &&
+            bundle.cam1_frames.size() == static_cast<size_t>(expected_frames)) {
             const auto& r = *bundle.report;
+            const auto commit_deadline_ms = current_deadline_ms();
 
             // 4a. A late DONE tuple cannot commit. A late non-DONE tuple still
             // needs the stronger reset in 4b, not a generic drain-only timeout.
             const int64_t commit_now_ms = clock_ms_();
             if (r.cam_outcome == CamHandshakeOutcome::kDone &&
-                join_deadline_ms.has_value() && commit_now_ms >= *join_deadline_ms) {
+                commit_deadline_ms.has_value() && commit_now_ms >= *commit_deadline_ms) {
                 bundle.outcome = JoinOutcome::kTimeoutMissingInputs;
                 bundle.reason = "Bounded join deadline expired before 3-input tuple completed";
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
+                clear_bundle_frames();
                 LatchAmbiguity(false);
                 return bundle;
             }
@@ -437,16 +495,14 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                     bundle.reason = "MCU reported " + end_label + " despite camera frames arriving";
                 }
                 bundle.requires_full_stream_reset = true;
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
+                clear_bundle_frames();
                 LatchAmbiguity(true);
                 return bundle;
             }
             if (r.completion_state != BurstCompletionState::kComplete || r.overcurrent_or_clamp_fault) {
                 bundle.outcome = JoinOutcome::kBurstNotComplete;
                 bundle.reason = "MCU burst did not complete cleanly or latched strobe fault";
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
+                clear_bundle_frames();
                 LatchAmbiguity(false);
                 return bundle;
             }
@@ -456,8 +512,7 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                 bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
                 bundle.reason = "MCU shot report strobe_mode does not match armed mode";
                 bundle.requires_full_stream_reset = true;
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
+                clear_bundle_frames();
                 LatchAmbiguity(true);
                 return bundle;
             }
@@ -465,8 +520,7 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                 bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
                 bundle.reason = "MCU shot report echoed_host_generation mismatch";
                 bundle.requires_full_stream_reset = true;
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
+                clear_bundle_frames();
                 LatchAmbiguity(true);
                 return bundle;
             }
@@ -475,8 +529,7 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                     bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
                     bundle.reason = "MCU shot report session does not match armed ticket_session";
                     bundle.requires_full_stream_reset = true;
-                    bundle.cam0_frame.reset();
-                    bundle.cam1_frame.reset();
+                    clear_bundle_frames();
                     LatchAmbiguity(true);
                     return bundle;
                 }
@@ -486,8 +539,7 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                     bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
                     bundle.reason = "MCU shot report session changed relative to pre-arm baseline";
                     bundle.requires_full_stream_reset = true;
-                    bundle.cam0_frame.reset();
-                    bundle.cam1_frame.reset();
+                    clear_bundle_frames();
                     LatchAmbiguity(true);
                     return bundle;
                 }
@@ -495,8 +547,7 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                     bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
                     bundle.reason = "MCU shot report session changed within same transport epoch";
                     bundle.requires_full_stream_reset = true;
-                    bundle.cam0_frame.reset();
-                    bundle.cam1_frame.reset();
+                    clear_bundle_frames();
                     LatchAmbiguity(true);
                     return bundle;
                 }
@@ -506,23 +557,25 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                 bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
                 bundle.reason = "MCU shot report board_uid changed relative to pre-arm baseline";
                 bundle.requires_full_stream_reset = true;
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
+                clear_bundle_frames();
                 LatchAmbiguity(true);
                 return bundle;
             }
 
-            // 4d. Pairing timestamp sanity window
-            const int64_t skew_ns = std::llabs(
-                bundle.cam0_frame->timestamp_monotonic_ns - bundle.cam1_frame->timestamp_monotonic_ns);
-            if (skew_ns > cfg_.max_pair_skew_ns) {
-                bundle.outcome = JoinOutcome::kStaleOrOutOfEpochFrame;
-                bundle.reason = "CAM0/CAM1 monotonic timestamp skew exceeds pairing sanity window";
-                bundle.requires_full_stream_reset = true;
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
-                LatchAmbiguity(true);
-                return bundle;
+            // 4d. Per-frame pairing timestamp sanity window across all 0..expected_frames-1
+            for (size_t fi = 0; fi < static_cast<size_t>(expected_frames); ++fi) {
+                const int64_t skew_ns = std::llabs(
+                    bundle.cam0_frames[fi].timestamp_monotonic_ns -
+                    bundle.cam1_frames[fi].timestamp_monotonic_ns);
+                if (skew_ns > cfg_.max_pair_skew_ns) {
+                    bundle.outcome = JoinOutcome::kStaleOrOutOfEpochFrame;
+                    bundle.reason = "CAM0/CAM1 monotonic timestamp skew exceeds pairing sanity window (frame " +
+                                    std::to_string(fi) + ")";
+                    bundle.requires_full_stream_reset = true;
+                    clear_bundle_frames();
+                    LatchAmbiguity(true);
+                    return bundle;
+                }
             }
 
             // 4e. Verify transport epoch, fault-free status, and session heartbeat BEFORE kJoinedClean!
@@ -533,8 +586,7 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                 bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
                 bundle.reason = "Pre-commit board heartbeat failed, stale, faulted, or lease lost";
                 bundle.requires_full_stream_reset = true;
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
+                clear_bundle_frames();
                 LatchAmbiguity(true);
                 return bundle;
             }
@@ -542,8 +594,7 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                 bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
                 bundle.reason = "Board transport epoch changed before join commit";
                 bundle.requires_full_stream_reset = true;
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
+                clear_bundle_frames();
                 LatchAmbiguity(true);
                 return bundle;
             }
@@ -551,39 +602,42 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                 bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
                 bundle.reason = "Board ticket_session does not match shot report mcu_session";
                 bundle.requires_full_stream_reset = true;
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
+                clear_bundle_frames();
                 LatchAmbiguity(true);
                 return bundle;
             }
 
-            // 4f. Probe non-blocking (0 ms) for any extra already-queued frames on CAM0 or CAM1
-            //     BEFORE committing kJoinedClean (catches double-trigger / queued-frame ambiguity).
+            // 4f. Check both queues immediately, then enforce optional quiescence.
+            // CAM0 can acquire a frame while we block on CAM1, so check it again.
+            const int q_ms = std::max(0, cfg_.extra_frame_check_ms);
             RawFrame extra0{}, extra1{};
             if (backend_.PollAndDequeue(CameraRole::kCam0, 0, extra0) ||
-                backend_.PollAndDequeue(CameraRole::kCam1, 0, extra1)) {
+                backend_.PollAndDequeue(CameraRole::kCam1, 0, extra1) ||
+                (q_ms > 0 && (backend_.PollAndDequeue(CameraRole::kCam0, q_ms, extra0) ||
+                              backend_.PollAndDequeue(CameraRole::kCam1, q_ms, extra1) ||
+                              backend_.PollAndDequeue(CameraRole::kCam0, 0, extra0)))) {
                 bundle.outcome = JoinOutcome::kExtraFrameAnomaly;
-                bundle.reason = "Extra frame already queued in CAM0/CAM1 during single armed generation";
+                bundle.reason = "Extra frame queued in CAM0/CAM1 beyond expected burst frame count";
                 bundle.requires_full_stream_reset = true;
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
+                clear_bundle_frames();
                 LatchAmbiguity(true);
                 return bundle;
             }
 
             // The status RPC and both queue probes can themselves consume the join budget.
-            if (clock_ms_() >= *join_deadline_ms) {
+            if (commit_deadline_ms.has_value() && clock_ms_() >= *commit_deadline_ms) {
                 bundle.outcome = JoinOutcome::kTimeoutMissingInputs;
                 bundle.reason = "Join deadline expired during final verification";
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
+                clear_bundle_frames();
                 LatchAmbiguity(false);
                 return bundle;
             }
 
-            // Clean 3-input join! Update baselines and disarm state (MCU is one-shot).
-            seq0_base_ = bundle.cam0_frame->sequence;
-            seq1_base_ = bundle.cam1_frame->sequence;
+            // Clean multi-frame join! Sync Frame 0 to legacy cam0_frame/cam1_frame and advance seq bases.
+            seq0_base_ = bundle.cam0_frames.back().sequence;
+            seq1_base_ = bundle.cam1_frames.back().sequence;
+            bundle.cam0_frame = bundle.cam0_frames[0];
+            bundle.cam1_frame = bundle.cam1_frames[0];
             last_known_report_session_ = r.mcu_session;
             pre_arm_report_ = r;
             armed_ = false;
@@ -594,10 +648,11 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
 
         // 5. Low-rate reconciliation heartbeat (closes missed-IRQ + zero-frames gap!)
         const int64_t now2_ms = clock_ms_();
+        const auto cur_deadline_ms = current_deadline_ms();
         // Don't infer a harmless refusal from a previous transport epoch. Check
         // immediately before the final queue probes, even on short join budgets.
-        const bool verify_refusal = join_deadline_ms && now2_ms >= *join_deadline_ms &&
-            !bundle.cam0_frame && !bundle.cam1_frame && bundle.report &&
+        const bool verify_refusal = cur_deadline_ms.has_value() && now2_ms >= *cur_deadline_ms &&
+            bundle.cam0_frames.empty() && bundle.cam1_frames.empty() && bundle.report &&
             bundle.report->cam_outcome == CamHandshakeOutcome::kAborted;
         if (verify_refusal || now2_ms - last_heartbeat_ms >= cfg_.heartbeat_interval_ms) {
             last_heartbeat_ms = now2_ms;
@@ -622,8 +677,7 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                     bundle.reason = "Board unreachable, stale, faulted, or requires reconcile during armed wait";
                 }
                 bundle.requires_full_stream_reset = true;
-                bundle.cam0_frame.reset();
-                bundle.cam1_frame.reset();
+                clear_bundle_frames();
                 LatchAmbiguity(true);
                 return bundle;
             }
@@ -637,21 +691,22 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                         return bundle;
                     }
                 }
-                if (!join_deadline_ms.has_value()) {
-                    join_deadline_ms = now2_ms + cfg_.join_deadline_ms;
+                if (!first_arrival_ms.has_value()) {
+                    first_arrival_ms = now2_ms;
                 }
             }
         }
 
         // 6. Check bounded join deadline (once ANY arrival or MCU disarm happened)
-        if (join_deadline_ms.has_value() && now2_ms >= *join_deadline_ms) {
+        const auto post_hb_deadline_ms = current_deadline_ms();
+        if (post_hb_deadline_ms.has_value() && now2_ms >= *post_hb_deadline_ms) {
             // Distinguish missed-IRQ + 0 frames vs partial arrival
-            if (!bundle.cam0_frame.has_value() && !bundle.cam1_frame.has_value() && !bundle.report.has_value()) {
+            if (bundle.cam0_frames.empty() && bundle.cam1_frames.empty() && !bundle.report.has_value()) {
                 bundle.outcome = JoinOutcome::kBoardDisarmedWithoutFrames;
                 bundle.reason = "Reconciliation heartbeat observed MCU disarmed with zero frames and no report";
             } else if (bundle.report.has_value() && bundle.report->cam_outcome != CamHandshakeOutcome::kDone) {
                 const auto& r = *bundle.report;
-                bool has_any_frame = bundle.cam0_frame.has_value() || bundle.cam1_frame.has_value();
+                bool has_any_frame = !bundle.cam0_frames.empty() || !bundle.cam1_frames.empty();
                 if (!has_any_frame && r.cam_outcome == CamHandshakeOutcome::kAborted) {
                     // Non-blocking final probe so a frame arriving right at deadline still escalates fail-safe.
                     RawFrame stray0{}, stray1{};
@@ -702,15 +757,14 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
                 bundle.reason = "Bounded join deadline expired with incomplete {CAM0, CAM1, Report} tuple";
             }
             // Never leak partial stale images out of a failed join!
-            bundle.cam0_frame.reset();
-            bundle.cam1_frame.reset();
+            clear_bundle_frames();
             LatchAmbiguity(bundle.requires_full_stream_reset);
             return bundle;
         }
 
         // 7. Overall idle slice expiry (allows caller loop to service shutdown / lease health /
         //    HTTP retries WITHOUT disarming a healthy armed golfer address > 15 s!).
-        if (!join_deadline_ms.has_value() && now2_ms - start_ms >= cfg_.max_idle_wait_ms) {
+        if (!first_arrival_ms.has_value() && now2_ms - start_ms >= cfg_.max_idle_wait_ms) {
             bundle.outcome = JoinOutcome::kIdleWaitSliceExpired;
             bundle.reason = "Armed wait slice expired with no shot activity (still armed)";
             return bundle;

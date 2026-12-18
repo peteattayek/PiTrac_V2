@@ -65,6 +65,11 @@ typedef struct {
     cam_model_t model;
     bool        trig_prev;
     int64_t     rise_pad, fall_pad;
+    uint64_t    trig_rises[CAM_MAX_FRAMES + 2u];
+    uint64_t    trig_falls[CAM_MAX_FRAMES + 2u];
+    unsigned    n_trig_rise, n_trig_fall;
+    uint32_t    cam_feed[2u * CAM_MAX_FRAMES];
+    size_t      cam_feed_n, cam_feed_i;
     uint32_t    words[8];
     uint64_t    word_cycle[8];
     unsigned    nwords;
@@ -83,12 +88,18 @@ typedef struct {
 static uint32_t rig_pins(uint64_t cycle, void *ctx) {
     rig_t *r = (rig_t *)ctx;
     bool trig = ((r->cam.out_level >> 10) & 1u) != 0u;
-    if (trig && !r->trig_prev) { r->rise_pad = (int64_t)cycle; r->fall_pad = -1; }
-    if (!trig && r->trig_prev) r->fall_pad = (int64_t)cycle;
+    if (trig && !r->trig_prev) {
+        if (r->rise_pad < 0) r->rise_pad = (int64_t)cycle;
+        if (r->n_trig_rise < count_of(r->trig_rises)) r->trig_rises[r->n_trig_rise++] = cycle;
+    }
+    if (!trig && r->trig_prev) {
+        r->fall_pad = (int64_t)cycle;
+        if (r->n_trig_fall < count_of(r->trig_falls)) r->trig_falls[r->n_trig_fall++] = cycle;
+    }
     r->trig_prev = trig;
 
     uint32_t v = trig ? 1u << 10 : 0u;
-    if (r->rise_pad >= 0 && r->fall_pad < 0) {
+    if (r->rise_pad >= 0 && trig) {
         uint64_t t = cycle - (uint64_t)r->rise_pad;
         if (r->model.lat0 != NEVER && t >= r->model.lat0 &&
             !(r->model.s0_width && t >= r->model.lat0 + r->model.s0_width)) v |= 1u << 8;
@@ -111,6 +122,7 @@ static void rig_init(rig_t *r, cam_model_t m) {
     s->wrap_bottom = CAM_OFFSET + cam_handshake_wrap_target;
     s->wrap_top    = CAM_OFFSET + cam_handshake_wrap;
     s->set_base = PIN_CAM_TRIGGER;  s->set_count = 1;
+    s->out_base = PIN_CAM_TRIGGER;  s->out_count = 1;
     s->in_base  = PIN_CAM_STROBE_0; s->in_count = 2;      // both strobes, one read
     s->in_shift_right = false;                            // `in null, 30` keeps the low bits
     s->out_shift_right = true;      s->pull_thresh = 32;
@@ -154,6 +166,8 @@ static void rig_step(rig_t *r) {
         if (!p && r->pulse_prev && r->n_fall < count_of(r->pulse_fall)) r->pulse_fall[r->n_fall++] = s->cycle;
         r->pulse_prev = p;
     }
+    while (r->cam_feed_i < r->cam_feed_n && pio_sim_tx_push(&r->cam, r->cam_feed[r->cam_feed_i]))
+        r->cam_feed_i++;
     pio_sim_step(&r->cam);
     uint32_t w;
     while (pio_sim_rx_pop(&r->cam, &w))
@@ -167,16 +181,34 @@ static int64_t fire_cycle(const rig_t *r) {
     return r->cam.irq_set_count[8u + 4u] ? (int64_t)r->cam.irq_set_cycle[8u + 4u] - set_cycle(r) : -1;
 }
 
-// One handshake: push the plan, run until the trigger drops (and a little after).
+// One handshake: push the plan, run until END/TIMEOUT (and a little after).
 static void rig_run(rig_t *r, const cam_plan_t *p, uint64_t max_cycles) {
     pio_sim_tx_push(&r->cam, p->d);
     pio_sim_tx_push(&r->cam, p->t);
-    pio_sim_tx_push(&r->cam, p->h);
+    if (p->frame_count <= 1u) {
+        r->cam_feed_n = r->cam_feed_i = 0u;
+        pio_sim_tx_push(&r->cam, cam_seg_word(p->h, true));
+        pio_sim_tx_push(&r->cam, 0u);
+    } else {
+        size_t n = 0u;
+        r->cam_feed[n++] = cam_seg_word(p->h, true);
+        for (uint8_t f = 1u; f < p->frame_count; f++) {
+            r->cam_feed[n++] = cam_seg_word(p->g, false);
+            r->cam_feed[n++] = cam_seg_word(p->h_rest, true);
+        }
+        r->cam_feed[n++] = 0u;
+        r->cam_feed_n = n;
+        r->cam_feed_i = 2u;
+        pio_sim_tx_push(&r->cam, r->cam_feed[0]);
+        pio_sim_tx_push(&r->cam, r->cam_feed[1]);
+    }
     r->cam.enabled = true;
     uint64_t end = r->cam.cycle + max_cycles;
     while (r->cam.cycle < end) {
         rig_step(r);
-        if (r->fall_pad >= 0 && r->cam.cycle > (uint64_t)r->fall_pad + 8u &&
+        bool done_rx = (r->nwords >= 2u) ||
+                       (r->nwords == 1u && r->words[0] == CAM_WORD_TIMEOUT);
+        if (done_rx && r->fall_pad >= 0 && r->cam.cycle > (uint64_t)r->fall_pad + 16u &&
             (!r->with_strobe || r->str.irq[0] || !r->gate_left)) break;
     }
 }
@@ -236,14 +268,19 @@ _Static_assert(32u - sizeof strobe_burst_program_instructions / 2u == 20u, "burs
 static bool encodings(void) {
     // Read through volatiles: MSVC rejects a check on a compile-time constant (C4127).
     volatile int wrap_target = cam_handshake_wrap_target, wrap = cam_handshake_wrap;
-    CHECK(count_of_cam() == 29u);
-    CHECK(wrap_target == 0 && wrap == 26);
+    CHECK(count_of_cam() == 32u);
+    CHECK(wrap_target == 21 && wrap == 25);
     CHECK(cam_handshake_program_instructions[3]  == 0xe001);  // set pins, 1
     CHECK(cam_handshake_program_instructions[4]  == 0xa0c8);  // mov isr, ~pins (one sample)
     CHECK(cam_handshake_program_instructions[5]  == 0x407e);  // in null, 30
     CHECK(cam_handshake_program_instructions[11] == 0xa0d1);  // mov isr, ::x
     CHECK(cam_handshake_program_instructions[13] == 0x6020);  // out x, 32
     CHECK(cam_handshake_program_instructions[20] == 0xc00c);  // irq prev nowait 4
+    CHECK(cam_handshake_program_instructions[21] == 0x80a0);  // pull block (seg)
+    CHECK(cam_handshake_program_instructions[22] == 0x6001);  // out pins, 1
+    CHECK(cam_handshake_program_instructions[23] == 0x603f);  // out x, 31
+    CHECK(cam_handshake_program_instructions[27] == 0xe000);  // set pins, 0 (release)
+    CHECK(cam_handshake_program_instructions[29] == 0x001d);  // jmp halt (29)
     CHECK(strobe_gate_program_instructions[0] == 0x20c4);     // wait 1 irq, 4
     return true;
 }
@@ -406,20 +443,31 @@ static bool first_delay_zero(void) {
     return check_fired(&r, &p, CAM_OUT_LATE);
 }
 
-// Two handshakes in a row on the same state machine: the second starts clean
-// (the phase flag, X, the FIFOs).
+// Two handshakes in a row on the same state machine: after halt, engine_reset()
+// returns PC to CAM_OFFSET and the second handshake starts clean.
 static bool back_to_back(void) {
     rig_t r;
     rig_init(&r, (cam_model_t){ 600u, 600u, 0u });
     cam_plan_t p = plan_us(20u, 200u, 5u);
     rig_run(&r, &p, 200000u);
     if (!check_fired(&r, &p, CAM_OUT_EARLY)) return false;
-    // Second: the strobes are late this time.
+    // Parked cleanly at halt (29) with GPIO10 low.
+    CHECK(r.cam.pc == CAM_OFFSET + 29u);
+    CHECK(((r.cam.out_level >> PIN_CAM_TRIGGER) & 1u) == 0u);
+    // Second: reset PC as camera.c engine_reset() does; strobes are late this time.
     uint64_t base = r.cam.cycle;
+    r.cam.enabled = false;
+    r.cam.tx.head = r.cam.tx.count = 0u;
+    r.cam.rx.head = r.cam.rx.count = 0u;
+    r.cam.osr = 0u; r.cam.osr_count = 32u;
+    r.cam.isr = 0u; r.cam.isr_count = 0u;
+    r.cam.delay_left = 0u;
+    pio_sim_set_pc(&r.cam, CAM_OFFSET);
     r.model.lat0 = r.model.lat1 = 40u * 150u;
     r.nwords = 0;
     r.cam.irq_set_count[12] = 0;
     r.rise_pad = r.fall_pad = -1;
+    r.n_trig_rise = r.n_trig_fall = 0u;
     rig_run(&r, &p, 200000u);
     CHECK(r.rise_pad > (int64_t)base);
     return check_fired(&r, &p, CAM_OUT_LATE);
@@ -1998,6 +2046,140 @@ static bool v152_f1_strobe_tail_zero_gap_clock_sweep(void) {
     return true;
 }
 
+// 1.80: Cycle-accurate multi-frame PIO1 verification for 2-frame PIV, 3-frame PIV+BG,
+// and 12-frame 87 fps movie against the real assembled 32-word cam_handshake.pio.
+static bool v180_multiframe_2_3_12_segments(void) {
+    const struct { uint8_t fc; uint32_t h0, g, hr; } cases[] = {
+        {  2u, 20u, 10u,  50u },  // 2-frame PIV straddle (fast cycle count)
+        {  3u, 50u, 15u,  80u },  // 3-frame PIV + BG
+        { 12u, 50u, 10u, 100u },  // 12-frame movie + BG (exercises continuous TX FIFO top-up)
+    };
+    for (size_t ci = 0u; ci < count_of(cases); ci++) {
+        const cam_req_t req = { 20u, 200u, 100u };
+        const cam_multi_t m = { cases[ci].fc, cases[ci].h0, cases[ci].g, cases[ci].hr };
+        cam_plan_t p;
+        CHECK(cam_plan_make_multi(&req, &m, SYS_HZ, &p) == CAM_PLAN_OK);
+        CHECK(p.frame_count == cases[ci].fc);
+
+        rig_t r;
+        rig_init(&r, (cam_model_t){ 150u, 150u, 0u, 0u });
+        const uint64_t total_cyc = (uint64_t)cam_release_after_fire_cycles(&p, cam_fire_early_cycles(&p));
+        rig_run(&r, &p, total_cyc + 20000u);
+
+        CHECK(!r.cam.error);
+        CHECK(r.nwords == 2u && r.words[1] == CAM_WORD_END);
+        CHECK(r.cam.irq_set_count[8u + 4u] == 1u); // FIRE exactly once
+        cam_decoded_t d = cam_decode(r.words[0], &p);
+        CHECK(d.outcome == CAM_OUT_EARLY && fire_cycle(&r) == (int64_t)d.fire_cycles);
+        CHECK(r.n_trig_rise == cases[ci].fc);
+        CHECK(r.n_trig_fall == cases[ci].fc);
+
+        // Verify EVERY rising & falling edge of GPIO10 to the exact clock cycle!
+        int64_t expect_fall = (int64_t)d.fire_cycles
+                            + (int64_t)CAM_PIO_LOOP_CYCLES * (int64_t)p.h
+                            + (int64_t)CAM_PIO_HOLD_RELEASE_CYCLES;
+        CHECK((int64_t)r.trig_falls[0] - 1 - set_cycle(&r) == expect_fall);
+        const int64_t gap_cyc  = (int64_t)CAM_PIO_LOOP_CYCLES * (int64_t)p.g
+                               + (int64_t)CAM_PIO_SEG_OVERHEAD_CYCLES;
+        const int64_t hold_cyc = (int64_t)CAM_PIO_LOOP_CYCLES * (int64_t)p.h_rest
+                               + (int64_t)CAM_PIO_SEG_OVERHEAD_CYCLES;
+        for (uint8_t f = 1u; f < cases[ci].fc; f++) {
+            int64_t expect_rise = expect_fall + gap_cyc;
+            CHECK((int64_t)r.trig_rises[f] - 1 - set_cycle(&r) == expect_rise);
+            expect_fall = expect_rise + hold_cyc;
+            CHECK((int64_t)r.trig_falls[f] - 1 - set_cycle(&r) == expect_fall);
+        }
+        CHECK(release_cycle(&r) == (int64_t)cam_release_after_fire_cycles(&p, d.fire_cycles));
+        CHECK(((r.cam.out_level >> PIN_CAM_TRIGGER) & 1u) == 0u);
+        CHECK(r.cam.pc == CAM_OFFSET + 29u); // parked at halt
+    }
+    return true;
+}
+
+// Frame metadata is relative to FIRE, but profile rises are relative to the
+// first GPIO25 edge. Check actual simulated pin edges, not just the two plans.
+static bool v180_piv_frame_clearance(void) {
+    strobe_multiframe_cfg_t cfg;
+    strobe_multiframe_cfg_default(&cfg);
+    strobe_profile_t prof;
+    strobe_frame_plan_t fp;
+    CHECK(strobe_plan_multiframe_fixed(&cfg, &prof, &fp) == STROBE_PLAN_OK);
+    const cam_req_t req = { 80u, 4000u, 0u };
+    const cam_multi_t m = { fp.frame_count, fp.hold0_us, fp.frame_gap_us, fp.hold_rest_us };
+    cam_plan_t plan;
+    CHECK(cam_plan_make_multi(&req, &m, SYS_HZ, &plan) == CAM_PLAN_OK);
+    const uint32_t ticks = SYS_HZ / 1000000u;
+    for (uint32_t phase = 0u; phase < ticks; phase += 37u) {
+        rig_t r;
+        rig_init(&r, (cam_model_t){ 30u, 36u, 0u, 0u });
+        const strobe_burst_t seed = { 10u, 500u, 2u };
+        CHECK(rig_add_strobe(&r, &seed, phase));
+        r.feed_n = strobe_encode_profile(&prof, r.feed, count_of(r.feed));
+        CHECK(r.feed_n > 0u);
+        rig_run(&r, &plan, 26000u * ticks);
+        CHECK(!r.cam.error && !r.str.error && r.str.irq[0]);
+        CHECK(r.n_rise == prof.count && r.n_fall == prof.count);
+        CHECK(r.n_trig_rise == 3u && r.n_trig_fall == 3u);
+        for (unsigned i = 0; i < prof.count; ++i) {
+            const unsigned f = fp.pulse_frame_idx[i];
+            CHECK(f < 2u);
+            CHECK(r.pulse_rise[i] >= r.trig_rises[f] + 80u * ticks);
+            CHECK(r.pulse_fall[i] + 15u * ticks <= r.trig_falls[f]);
+        }
+    }
+    return true;
+}
+
+// 1.80: Timeout with 4 preloaded words [D, T, seg0, seg1] MUST drop GPIO10, push
+// CAM_WORD_TIMEOUT, park at halt forever (zero spurious re-trigger, zero FIRE),
+// and mid-gap TX stall MUST park safely with GPIO10 == 0!
+static bool v180_multiframe_timeout_and_midgap_failsafe(void) {
+    // 1. Timeout with 4 preloaded TX words (multi-frame) + late camera strobes arriving
+    //    after timeout: must NEVER re-raise GPIO10 or fire irq prev 4!
+    {
+        const cam_req_t req = { 20u, 100u, 100u };
+        const cam_multi_t m = { 3u, 50u, 20u, 80u };
+        cam_plan_t p;
+        CHECK(cam_plan_make_multi(&req, &m, SYS_HZ, &p) == CAM_PLAN_OK);
+        rig_t r;
+        rig_init(&r, (cam_model_t){ NEVER, NEVER, 0u, 0u });
+        rig_run(&r, &p, 50000u);
+        // Run 20,000 extra cycles after timeout to prove SM stays parked at halt!
+        for (int i = 0; i < 20000; i++) rig_step(&r);
+        CHECK(!r.cam.error);
+        CHECK(r.nwords == 1u && r.words[0] == CAM_WORD_TIMEOUT);
+        CHECK(r.cam.irq_set_count[8u + 4u] == 0u);
+        CHECK(r.n_trig_rise == 1u && r.n_trig_fall == 1u);
+        CHECK(release_cycle(&r) == (int64_t)cam_timeout_release_cycles(&p));
+        CHECK(((r.cam.out_level >> PIN_CAM_TRIGGER) & 1u) == 0u);
+        CHECK(r.cam.pc == CAM_OFFSET + 29u);
+    }
+
+    // 2. Abort / CPU stall mid-gap: only [D, T, seg0=(h0<<1)|1, seg1=(g<<1)|0] loaded,
+    //    CPU stops feeding after seg1 -> GPIO10 MUST stay parked LOW (0) while stalled!
+    {
+        const cam_req_t req = { 10u, 100u, 100u };
+        const cam_multi_t m = { 4u, 20u, 10u, 50u };
+        cam_plan_t p;
+        CHECK(cam_plan_make_multi(&req, &m, SYS_HZ, &p) == CAM_PLAN_OK);
+        rig_t r;
+        rig_init(&r, (cam_model_t){ 0u, 0u, 0u, 0u });
+        pio_sim_tx_push(&r.cam, p.d);
+        pio_sim_tx_push(&r.cam, p.t);
+        pio_sim_tx_push(&r.cam, cam_seg_word(p.h, true));
+        pio_sim_tx_push(&r.cam, cam_seg_word(p.g, false));
+        r.cam.enabled = true;
+        // Run past D + h0 + g + extra stall time with empty TX FIFO.
+        for (int i = 0; i < 30000; i++) rig_step(&r);
+        CHECK(!r.cam.error);
+        CHECK(r.nwords == 1u); // READY only; stalled on seg pull with GPIO10 == 0
+        CHECK(r.n_trig_rise == 1u && r.n_trig_fall == 1u);
+        CHECK(((r.cam.out_level >> PIN_CAM_TRIGGER) & 1u) == 0u);
+        CHECK(r.cam.pc == CAM_OFFSET + 21u); // stalled safely at `seg: pull block` with pin LOW
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -2017,6 +2199,9 @@ int main(int argc, char **argv) {
         TEST(v149_f7_pio_irq1_sticky_emission),
         TEST(v151_f3_strobe_tail_hw_cam_trigger_veto),
         TEST(v152_f1_strobe_tail_zero_gap_clock_sweep),
+        TEST(v180_multiframe_2_3_12_segments),
+        TEST(v180_piv_frame_clearance),
+        TEST(v180_multiframe_timeout_and_midgap_failsafe),
 #undef TEST
     };
     if (argc == 2) {

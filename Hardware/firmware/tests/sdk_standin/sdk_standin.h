@@ -66,6 +66,7 @@ void            gpio_set_function(uint pin, gpio_function_t fn);
 // --- PIO ----------------------------------------------------------------------
 typedef struct {
     volatile uint32_t ctrl;      // SM_ENABLE in bits 3:0 (kept by the model)
+    volatile uint32_t fdebug;    // sticky FIFO stall evidence
     volatile uint32_t txf[4];    // DMA destination only
 } pio_hw_t;
 typedef pio_hw_t *PIO;
@@ -75,6 +76,7 @@ extern pio_hw_t standin_pio[3];
 #define pio2 (&standin_pio[2])
 #define PIO_INSTRUCTION_COUNT   32u
 #define PIO_CTRL_SM_ENABLE_LSB  0u
+#define PIO_FDEBUG_TXSTALL_LSB  24u
 
 typedef struct pio_program {
     const uint16_t *instructions;

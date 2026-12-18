@@ -154,7 +154,8 @@ std::vector<ScheduledPulse> ParsePulsesArg(const std::string& spec) {
 }
 
 bool PrepareEqualSpinCrops(
-    const RawFrame& frame,
+    const RawFrame& frame1,
+    const RawFrame& frame2,
     const BallDetection2D& d1,
     const BallDetection2D& d2,
     std::vector<float>& buf1,
@@ -164,8 +165,8 @@ bool PrepareEqualSpinCrops(
     float& rad1,
     float& rad2) {
     int side1 = 0, side2 = 0;
-    if (!ExtractSquareBallCropLinear(frame, d1.cx_px, d1.cy_px, d1.radius_px, side1, rad1, buf1) ||
-        !ExtractSquareBallCropLinear(frame, d2.cx_px, d2.cy_px, d2.radius_px, side2, rad2, buf2)) {
+    if (!ExtractSquareBallCropLinear(frame1, d1.cx_px, d1.cy_px, d1.radius_px, side1, rad1, buf1) ||
+        !ExtractSquareBallCropLinear(frame2, d2.cx_px, d2.cy_px, d2.radius_px, side2, rad2, buf2)) {
         return false;
     }
     crop1 = cv::Mat(side1, side1, CV_32FC1, buf1.data());
@@ -195,6 +196,7 @@ bool WouldFailSpinPreGate(
     const std::vector<BallDetection2D>& all_cam_dets,
     const SpinGateConfig& g) {
     auto circle_ov = [](const BallDetection2D& a, const BallDetection2D& b) {
+        if (a.frame_index != b.frame_index) return 0.0;
         const double dist = std::hypot(b.cx_px - a.cx_px, b.cy_px - a.cy_px);
         const double rsum = a.radius_px + b.radius_px;
         return (rsum > 1e-6 && dist < rsum) ? std::clamp((rsum - dist) / rsum, 0.0, 1.0) : 0.0;
@@ -271,6 +273,8 @@ void PrintUsage(const char* argv0) {
               << "  --spin-dir DIR     (default /etc/pitrac/models/spin-predictor)\n"
               << "  --rig PATH         (override rig.json path)\n"
               << "  --use-raw12        (require & unpack cam0/1.raw12; fails closed if missing)\n"
+              << "  --bg-sub           (force +1 BG subtraction on; default: archived setting or on)\n"
+              << "  --no-bg-sub        (force +1 BG frame subtraction off)\n"
               << "  --c4-fallback      (force C4 Pass-2 stereo-corroborated wide spin fallback on)\n"
               << "  --no-c4-fallback   (force C4 Pass-2 wide spin fallback off)\n"
               << "  --flight-dir FX,FY (override horizontal world target unit vector)\n"
@@ -287,6 +291,7 @@ int main(int argc, char** argv) {
     std::string spin_dir = "/etc/pitrac/models/spin-predictor";
     bool use_raw12 = false;
     std::optional<bool> enable_c4_override;
+    std::optional<bool> enable_bg_sub_override;
     std::optional<Vec3d> flight_dir_override;
     int runs = 5;
     int warmup = 2;
@@ -315,6 +320,10 @@ int main(int argc, char** argv) {
             if (!need_val(spin_dir)) { PrintUsage(argv[0]); return 2; }
         } else if (a == "--use-raw12") {
             use_raw12 = true;
+        } else if (a == "--bg-sub") {
+            enable_bg_sub_override = true;
+        } else if (a == "--no-bg-sub") {
+            enable_bg_sub_override = false;
         } else if (a == "--c4-fallback") {
             enable_c4_override = true;
         } else if (a == "--no-c4-fallback") {
@@ -390,6 +399,7 @@ int main(int argc, char** argv) {
         overrides.use_raw12 = use_raw12;
         overrides.flight_dir_override = flight_dir_override;
         overrides.enable_c4_override = enable_c4_override;
+        overrides.enable_bg_sub_override = enable_bg_sub_override;
         if (!ResolveReplayInputs(sdir.string(), shot_meta, overrides, resolved, err)) {
             std::cerr << "ERROR: " << err << "\n";
             return 1;
@@ -425,13 +435,15 @@ int main(int argc, char** argv) {
             return 1;
         }
 
-        auto load_cam = [&](const char* key,
+        auto load_cam = [&](const std::string& key,
                             CameraRole role,
                             bool present,
                             uint32_t w,
                             uint32_t h,
                             uint32_t dgain,
                             std::optional<int> ped_opt,
+                            uint32_t seq_num,
+                            int64_t ts_ns,
                             const std::string& rfile,
                             const std::string& gfile,
                             std::optional<RawFrame>& dst,
@@ -441,21 +453,27 @@ int main(int argc, char** argv) {
             const bool has_grey = !gfile.empty() && fs::exists(sdir / gfile);
             const bool has_raw = !rfile.empty() && fs::exists(sdir / rfile);
             if (has_grey && !LoadGreyImageToRawFrame(sdir / gfile, role, grey_f, err)) return false;
+            if (report.frame_count > 1u && has_grey && (grey_f.width != w || grey_f.height != h)) {
+                err = key + " grey8 dimensions differ from the archived movie";
+                return false;
+            }
             if (has_raw && !LoadRaw12ToRawFrame(sdir / rfile, role, w, h, dgain, raw_f, err)) return false;
 
             if (has_grey && has_raw) {
                 const bool match = ReplayRaw12MatchesGrey8(raw_f, grey_f, ped_opt);
                 parity_out = match ? "BIT_EXACT" : "MISMATCH";
                 if (!match) {
-                    err = std::string(key) + " .raw12 -> _grey8.pgm parity mismatch!";
+                    err = key + " .raw12 -> _grey8.pgm parity mismatch!";
                     return false;
                 }
             }
             if (resolved.input_source == "raw12") {
                 if (!has_raw) {
-                    err = std::string(key) + " raw12 input requested but missing";
+                    err = key + " raw12 input requested but missing";
                     return false;
                 }
+                raw_f.sequence = seq_num;
+                raw_f.timestamp_monotonic_ns = ts_ns;
                 dst = std::move(raw_f);
             } else if (has_grey) {
                 if (has_raw) {
@@ -468,27 +486,64 @@ int main(int argc, char** argv) {
                     grey_f.bit_depth = raw_f.bit_depth;
                     grey_f.is_linear = raw_f.is_linear;
                 }
+                grey_f.sequence = seq_num;
+                grey_f.timestamp_monotonic_ns = ts_ns;
                 dst = std::move(grey_f);
             } else if (has_raw) {
+                raw_f.sequence = seq_num;
+                raw_f.timestamp_monotonic_ns = ts_ns;
                 dst = std::move(raw_f);
             }
             return true;
         };
 
         std::string p0 = "N/A", p1 = "N/A";
-        if (!load_cam("cam0", CameraRole::kCam0, shot_meta.cam0_present, shot_meta.cam0_width,
-                      shot_meta.cam0_height, shot_meta.cam0_digital_gain, shot_meta.cam0_pedestal12,
-                      shot_meta.cam0_raw12_file, shot_meta.cam0_grey8_file, bundle.cam0_frame, p0) ||
-            !load_cam("cam1", CameraRole::kCam1, shot_meta.cam1_present, shot_meta.cam1_width,
-                      shot_meta.cam1_height, shot_meta.cam1_digital_gain, shot_meta.cam1_pedestal12,
-                      shot_meta.cam1_raw12_file, shot_meta.cam1_grey8_file, bundle.cam1_frame, p1)) {
-            std::cerr << "ERROR: " << err << "\n";
-            return 1;
+        const size_t n_meta_frames = shot_meta.frames.size();
+        if (n_meta_frames > 0u) {
+            size_t max_fi = 0u;
+            for (const auto& fe : shot_meta.frames) {
+                max_fi = std::max<size_t>(max_fi, static_cast<size_t>(fe.frame_index));
+            }
+            bundle.cam0_frames.resize(max_fi + 1u);
+            bundle.cam1_frames.resize(max_fi + 1u);
+            for (const auto& fe : shot_meta.frames) {
+                std::optional<RawFrame> f0_opt, f1_opt;
+                std::string fp0 = "N/A", fp1 = "N/A";
+                const std::string k0 = (fe.frame_index == 0u) ? "cam0" : ("cam0_f" + std::to_string(fe.frame_index));
+                const std::string k1 = (fe.frame_index == 0u) ? "cam1" : ("cam1_f" + std::to_string(fe.frame_index));
+                if (!load_cam(k0, CameraRole::kCam0, fe.cam0_present, fe.cam0_width,
+                              fe.cam0_height, fe.cam0_digital_gain, fe.cam0_pedestal12,
+                              fe.cam0_seq, fe.cam0_ts_ns, fe.cam0_raw12_file, fe.cam0_grey8_file, f0_opt, fp0) ||
+                    !load_cam(k1, CameraRole::kCam1, fe.cam1_present, fe.cam1_width,
+                              fe.cam1_height, fe.cam1_digital_gain, fe.cam1_pedestal12,
+                              fe.cam1_seq, fe.cam1_ts_ns, fe.cam1_raw12_file, fe.cam1_grey8_file, f1_opt, fp1)) {
+                    std::cerr << "ERROR: " << err << "\n";
+                    return 1;
+                }
+                if (f0_opt.has_value()) bundle.cam0_frames[fe.frame_index] = std::move(*f0_opt);
+                if (f1_opt.has_value()) bundle.cam1_frames[fe.frame_index] = std::move(*f1_opt);
+                if (fe.frame_index == 0u) {
+                    p0 = fp0;
+                    p1 = fp1;
+                } else {
+                    if (p0 != fp0) p0 = "PARTIAL";
+                    if (p1 != fp1) p1 = "PARTIAL";
+                }
+            }
+            if (!bundle.cam0_frames.empty() && bundle.cam0_frames[0].valid) {
+                bundle.cam0_frame = bundle.cam0_frames[0];
+            }
+            if (!bundle.cam1_frames.empty() && bundle.cam1_frames[0].valid) {
+                bundle.cam1_frame = bundle.cam1_frames[0];
+            }
         }
         raw12_parity_note = "cam0=" + p0 + " cam1=" + p1;
 
         if (!pulses_arg.empty()) {
-            report.scheduled_pulses = ParsePulsesArg(pulses_arg);
+            if (!OverrideReplayPulseTiming(report, ParsePulsesArg(pulses_arg), err)) {
+                std::cerr << "ERROR: " << err << "\n";
+                return 2;
+            }
             resolved.override_notes.push_back("scheduled_pulses overridden via --pulses");
         }
         bundle.report = report;
@@ -508,6 +563,7 @@ int main(int argc, char** argv) {
         }
         resolved.flight_dir_horiz_world = flight_dir_override.value_or(Vec3d{1.0, 0.0, 0.0});
         resolved.enable_c4 = enable_c4_override.value_or(false);
+        resolved.enable_bg_subtraction = enable_bg_sub_override.value_or(true);
         RawFrame f0{}, f1{};
         if (resolved.input_source == "raw12") {
             const uint32_t w0 = rig.cam0.width > 0 ? static_cast<uint32_t>(rig.cam0.width) : 1600u;
@@ -527,6 +583,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        bundle.cam0_frames = {f0};
+        bundle.cam1_frames = {f1};
         bundle.cam0_frame = std::move(f0);
         bundle.cam1_frame = std::move(f1);
         if (!pulses_arg.empty()) {
@@ -563,6 +621,7 @@ int main(int argc, char** argv) {
 
     V2ShotPipelineConfig pcfg{};
     pcfg.flight_dir_horiz_world = resolved.flight_dir_horiz_world;
+    pcfg.enable_bg_subtraction = resolved.enable_bg_subtraction;
     std::vector<double> t_cvt_pre0, t_inf0, t_post0, t_ref0;
     std::vector<double> t_cvt_pre1, t_inf1, t_post1, t_ref1;
     std::vector<double> t_pipe, t_spin, t_total;
@@ -606,6 +665,8 @@ int main(int argc, char** argv) {
         return out;
     };
 
+    const std::vector<uint8_t> strobe_frames = GetStrobeFrameIndices(bundle);
+    std::string source0, source1;
     const int total_iters = warmup + runs;
     for (int iter = 0; iter < total_iters; ++iter) {
         double cp0 = 0, i0 = 0, po0 = 0, r0 = 0;
@@ -615,12 +676,41 @@ int main(int argc, char** argv) {
         int spin_pregate_fails = 0;
 
         auto wall0 = std::chrono::steady_clock::now();
-        std::vector<BallDetection2D> det0, det1;
-        if (bundle.cam0_frame.has_value() && bundle.cam0_frame->valid) {
-            det0 = run_detect_and_refine(*bundle.cam0_frame, cp0, i0, po0, r0);
+        std::optional<JoinedShotBundle> clean_bundle_storage;
+        if (pcfg.enable_bg_subtraction && bundle.HasBgFrame()) {
+            clean_bundle_storage = BuildBgSubtractedBundle(bundle, true);
         }
-        if (bundle.cam1_frame.has_value() && bundle.cam1_frame->valid) {
-            det1 = run_detect_and_refine(*bundle.cam1_frame, cp1, i1, po1, r1);
+        const JoinedShotBundle& work_bundle = clean_bundle_storage ? *clean_bundle_storage : bundle;
+
+        // A missing RAW12 background can force a grey8 working copy even
+        // when the original frame 0 has RAW12. Report what the callbacks see.
+        auto record_source = [](std::string& source, const RawFrame& frame) {
+            const char* actual = HasValidRaw12(frame) ? "raw12" : "grey8";
+            if (source.empty()) source = actual;
+            else if (source != actual) source = "mixed";
+        };
+        std::vector<BallDetection2D> det0, det1;
+        for (uint8_t fi : strobe_frames) {
+            if (const RawFrame* f0 = work_bundle.GetCamFrame(CameraRole::kCam0, fi)) {
+                if (iter == 0) record_source(source0, *f0);
+                double fcp = 0, fi_ms = 0, fpo = 0, fr = 0;
+                auto fd0 = run_detect_and_refine(*f0, fcp, fi_ms, fpo, fr);
+                cp0 += fcp; i0 += fi_ms; po0 += fpo; r0 += fr;
+                for (auto& d : fd0) {
+                    d.frame_index = fi;
+                    det0.push_back(std::move(d));
+                }
+            }
+            if (const RawFrame* f1 = work_bundle.GetCamFrame(CameraRole::kCam1, fi)) {
+                if (iter == 0) record_source(source1, *f1);
+                double fcp = 0, fi_ms = 0, fpo = 0, fr = 0;
+                auto fd1 = run_detect_and_refine(*f1, fcp, fi_ms, fpo, fr);
+                cp1 += fcp; i1 += fi_ms; po1 += fpo; r1 += fr;
+                for (auto& d : fd1) {
+                    d.frame_index = fi;
+                    det1.push_back(std::move(d));
+                }
+            }
         }
 
         auto camera_spin_z_range = [&](CameraRole role) -> SpinZRangeDeg {
@@ -646,14 +736,15 @@ int main(int argc, char** argv) {
             }
             SpinPredictionOutput sp_out{};
             if (!spin_ok) return sp_out;
-            const auto& opt_f = (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
-            if (!opt_f.has_value() || !opt_f->valid) return sp_out;
+            const RawFrame* f1 = work_bundle.GetCamFrame(role, d1.frame_index);
+            const RawFrame* f2 = work_bundle.GetCamFrame(role, d2.frame_index);
+            if (!f1 || !f2) return sp_out;
 
             auto ts0 = std::chrono::steady_clock::now();
             std::vector<float> buf1, buf2;
             cv::Mat crop1, crop2;
             float rad1 = 0.0f, rad2 = 0.0f;
-            if (!PrepareEqualSpinCrops(*opt_f, d1, d2, buf1, buf2, crop1, crop2, rad1, rad2)) {
+            if (!PrepareEqualSpinCrops(*f1, *f2, d1, d2, buf1, buf2, crop1, crop2, rad1, rad2)) {
                 return sp_out;
             }
             const SpinZRangeDeg z_range = camera_spin_z_range(role);
@@ -689,13 +780,14 @@ int main(int argc, char** argv) {
                                                 float cand_score) -> SpinUniquenessOutput {
             SpinUniquenessOutput u_out{};
             if (!spin_ok) return u_out;
-            const auto& opt_f = (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
-            if (!opt_f.has_value() || !opt_f->valid) return u_out;
+            const RawFrame* f1 = work_bundle.GetCamFrame(role, d1.frame_index);
+            const RawFrame* f2 = work_bundle.GetCamFrame(role, d2.frame_index);
+            if (!f1 || !f2) return u_out;
             auto ts0 = std::chrono::steady_clock::now();
             std::vector<float> buf1, buf2;
             cv::Mat crop1, crop2;
             float rad1 = 0.0f, rad2 = 0.0f;
-            if (!PrepareEqualSpinCrops(*opt_f, d1, d2, buf1, buf2, crop1, crop2, rad1, rad2)) {
+            if (!PrepareEqualSpinCrops(*f1, *f2, d1, d2, buf1, buf2, crop1, crop2, rad1, rad2)) {
                 return u_out;
             }
             cv::Matx33d cand_cv = cv::Matx33d::eye();
@@ -724,13 +816,14 @@ int main(int argc, char** argv) {
                                                  const std::vector<Mat3d>& R_mid_cands) -> std::vector<float> {
             std::vector<float> scores(R_mid_cands.size(), -1.0f);
             if (!spin_ok || R_mid_cands.empty()) return scores;
-            const auto& opt_f = (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
-            if (!opt_f.has_value() || !opt_f->valid) return scores;
+            const RawFrame* f1 = work_bundle.GetCamFrame(role, d1.frame_index);
+            const RawFrame* f2 = work_bundle.GetCamFrame(role, d2.frame_index);
+            if (!f1 || !f2) return scores;
             auto ts0 = std::chrono::steady_clock::now();
             std::vector<float> buf1, buf2;
             cv::Mat crop1, crop2;
             float rad1 = 0.0f, rad2 = 0.0f;
-            if (!PrepareEqualSpinCrops(*opt_f, d1, d2, buf1, buf2, crop1, crop2, rad1, rad2)) {
+            if (!PrepareEqualSpinCrops(*f1, *f2, d1, d2, buf1, buf2, crop1, crop2, rad1, rad2)) {
                 return scores;
             }
             std::vector<cv::Matx33d> cv_cands;
@@ -762,13 +855,14 @@ int main(int argc, char** argv) {
                                const Mat3d* seed_R_mid) -> SpinPredictionOutput {
                 SpinPredictionOutput sp_out{};
                 if (!spin_ok) return sp_out;
-                const auto& opt_f = (role == CameraRole::kCam0) ? bundle.cam0_frame : bundle.cam1_frame;
-                if (!opt_f.has_value() || !opt_f->valid) return sp_out;
+                const RawFrame* f1 = work_bundle.GetCamFrame(role, d1.frame_index);
+                const RawFrame* f2 = work_bundle.GetCamFrame(role, d2.frame_index);
+                if (!f1 || !f2) return sp_out;
                 auto ts0 = std::chrono::steady_clock::now();
                 std::vector<float> buf1, buf2;
                 cv::Mat crop1, crop2;
                 float rad1 = 0.0f, rad2 = 0.0f;
-                if (!PrepareEqualSpinCrops(*opt_f, d1, d2, buf1, buf2, crop1, crop2, rad1, rad2)) {
+                if (!PrepareEqualSpinCrops(*f1, *f2, d1, d2, buf1, buf2, crop1, crop2, rad1, rad2)) {
                     return sp_out;
                 }
                 cv::Matx33d seed_cv = cv::Matx33d::eye();
@@ -846,16 +940,14 @@ int main(int argc, char** argv) {
                   (archived_spin_sha == spin_sha ? " MATCH" : " DIFF") + ")")) << "\n";
     std::cout << "input_source:    " << resolved.input_source
               << "  gain: " << shot_gain << "x  c4_fallback=" << (enable_c4_fallback ? 1 : 0)
+              << "  bg_sub=" << (pcfg.enable_bg_subtraction ? 1 : 0)
+              << "  frames=" << bundle.FrameCount()
+              << " (bg=" << (bundle.BgFrameIndex() ? std::to_string(*bundle.BgFrameIndex()) : "none") << ")"
               << "  flight_dir=[" << pcfg.flight_dir_horiz_world[0] << "," << pcfg.flight_dir_horiz_world[1] << "]"
               << "  raw12_parity: " << raw12_parity_note
               << "  pulses: " << report.scheduled_pulses.size() << "\n";
-    // The detector's source may be a PGM even when the measurement uses native RAW12.
-    const auto measurement_source = [](const std::optional<RawFrame>& frame) {
-        if (!frame || !frame->valid) return "absent";
-        return HasValidRaw12(*frame) ? "raw12" : "grey8";
-    };
-    std::cout << "refiner_spin:    cam0=" << measurement_source(bundle.cam0_frame)
-              << " cam1=" << measurement_source(bundle.cam1_frame) << "\n";
+    std::cout << "refiner_spin:    cam0=" << (source0.empty() ? "absent" : source0)
+              << " cam1=" << (source1.empty() ? "absent" : source1) << "\n";
     if (!shot_meta.legacy_missing_fields.empty()) {
         std::cout << "legacy_missing: ";
         for (size_t i = 0; i < shot_meta.legacy_missing_fields.size(); ++i) {

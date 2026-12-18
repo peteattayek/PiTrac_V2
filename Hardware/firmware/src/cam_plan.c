@@ -7,6 +7,7 @@
 #include "board.h"
 
 #include <stddef.h>
+#include <string.h>
 
 uint32_t cam_us_to_cycles(uint32_t us, uint32_t sys_hz) {
     uint64_t c = (uint64_t)us * (uint64_t)sys_hz / 1000000u;
@@ -25,16 +26,46 @@ static uint32_t loops_for(uint32_t cycles, uint32_t fixed) {
     return (cycles - fixed + CAM_PIO_LOOP_CYCLES / 2u) / CAM_PIO_LOOP_CYCLES;
 }
 
-cam_plan_err_t cam_plan_make(const cam_req_t *r, uint32_t sys_hz, cam_plan_t *out) {
+// Segment counts must be >= 1 because count == 0 is cam_handshake.pio's DONE sentinel.
+static uint32_t loops_for_seg(uint32_t cycles, uint32_t fixed) {
+    uint32_t n = loops_for(cycles, fixed);
+    return n < 1u ? 1u : n;
+}
+
+cam_plan_err_t cam_plan_make_multi(const cam_req_t *r, const cam_multi_t *m,
+                                   uint32_t sys_hz, cam_plan_t *out) {
     if (!r || !out) return CAM_PLAN_TIMEOUT;
     if (sys_hz < CAM_SYS_HZ_MIN || sys_hz > CAM_SYS_HZ_MAX) return CAM_PLAN_BAD_CLOCK;
     if (r->first_delay_us > CAM_FIRST_DELAY_MAX_US) return CAM_PLAN_FIRST_DELAY;
     if (r->timeout_us < CAM_TIMEOUT_MIN_US || r->timeout_us > CAM_TIMEOUT_MAX_US ||
         r->timeout_us < r->first_delay_us) return CAM_PLAN_TIMEOUT;
-    if (r->hold_us < CAM_HOLD_MIN_US || r->hold_us > CAM_HOLD_MAX_US) return CAM_PLAN_HOLD;
+
+    uint8_t  fc = 1u;
+    uint32_t h0_us = r->hold_us;
+    uint32_t g_us  = 0u;
+    uint32_t hr_us = 0u;
+
+    if (m) {
+        if (m->frame_count == 0u || m->frame_count > CAM_MAX_FRAMES) return CAM_PLAN_HOLD;
+        fc    = m->frame_count;
+        h0_us = m->hold0_us;
+        if (fc > 1u) {
+            g_us  = m->gap_us;
+            hr_us = m->hold_rest_us;
+            if (g_us < CAM_HOLD_MIN_US || g_us > CAM_HOLD_MAX_US ||
+                hr_us < CAM_HOLD_MIN_US || hr_us > CAM_HOLD_MAX_US) return CAM_PLAN_HOLD;
+        }
+    }
+    if (h0_us < CAM_HOLD_MIN_US || h0_us > CAM_HOLD_MAX_US) return CAM_PLAN_HOLD;
+
+    // Max possible value: 250000 + 15 * 500000 = 7.75e6 << UINT32_MAX.
+    const uint32_t total_us = h0_us + (uint32_t)(fc - 1u) * (g_us + hr_us);
+    if (total_us < CAM_HOLD_MIN_US || total_us > CAM_HOLD_MAX_US) return CAM_PLAN_HOLD;
 
     cam_plan_t p;
-    p.sys_hz = sys_hz;
+    memset(&p, 0, sizeof p);
+    p.sys_hz      = sys_hz;
+    p.frame_count = fc;
 
     // FIRE = 5D + 14: the first delay.
     p.d = loops_for(cam_us_to_cycles(r->first_delay_us, sys_hz), CAM_PIO_FIRE_EARLY_CYCLES);
@@ -42,17 +73,23 @@ cam_plan_err_t cam_plan_make(const cam_req_t *r, uint32_t sys_hz, cam_plan_t *ou
     uint32_t to_cycles = cam_us_to_cycles(r->timeout_us, sys_hz);
     uint32_t used      = CAM_PIO_LOOP_CYCLES * p.d + CAM_PIO_TIMEOUT_RELEASE_CYCLES;
     p.t = to_cycles > used ? loops_for(to_cycles - used, 0u) : 0u;
-    // Trigger released at FIRE + 5H + 9: the hold.
-    p.h = loops_for(cam_us_to_cycles(r->hold_us, sys_hz), CAM_PIO_HOLD_RELEASE_CYCLES);
+    // Frame 0 falls at FIRE + 5H + 11.
+    p.h = loops_for_seg(cam_us_to_cycles(h0_us, sys_hz), CAM_PIO_HOLD_RELEASE_CYCLES);
+    if (fc > 1u) {
+        p.g      = loops_for_seg(cam_us_to_cycles(g_us,  sys_hz), CAM_PIO_SEG_OVERHEAD_CYCLES);
+        p.h_rest = loops_for_seg(cam_us_to_cycles(hr_us, sys_hz), CAM_PIO_SEG_OVERHEAD_CYCLES);
+    }
 
-    // The limits above keep every count far below this at any clock in range
-    // (50 ms at 300 MHz is 3.75 M loops); checked anyway, because the word
-    // ranges in cam_decode() depend on it.
     if (p.d > CAM_COUNT_MAX) return CAM_PLAN_FIRST_DELAY;
     if (p.t > CAM_COUNT_MAX) return CAM_PLAN_TIMEOUT;
-    if (p.h > CAM_COUNT_MAX) return CAM_PLAN_HOLD;
+    if (p.h > CAM_COUNT_MAX || p.g > CAM_COUNT_MAX || p.h_rest > CAM_COUNT_MAX)
+        return CAM_PLAN_HOLD;
     *out = p;
     return CAM_PLAN_OK;
+}
+
+cam_plan_err_t cam_plan_make(const cam_req_t *r, uint32_t sys_hz, cam_plan_t *out) {
+    return cam_plan_make_multi(r, NULL, sys_hz, out);
 }
 
 const char *cam_plan_err_text(cam_plan_err_t e) {
@@ -75,7 +112,17 @@ uint32_t cam_timeout_release_cycles(const cam_plan_t *p) {
 }
 
 uint32_t cam_release_after_fire_cycles(const cam_plan_t *p, uint32_t fire_cycles) {
-    return fire_cycles + CAM_PIO_LOOP_CYCLES * p->h + CAM_PIO_HOLD_RELEASE_CYCLES;
+    if (!p) return fire_cycles;
+    uint64_t total = (uint64_t)fire_cycles
+                   + (uint64_t)CAM_PIO_LOOP_CYCLES * p->h
+                   + (uint64_t)CAM_PIO_HOLD_RELEASE_CYCLES;
+    if (p->frame_count > 1u) {
+        const uint64_t per_extra =
+            (uint64_t)CAM_PIO_LOOP_CYCLES * p->g      + (uint64_t)CAM_PIO_SEG_OVERHEAD_CYCLES +
+            (uint64_t)CAM_PIO_LOOP_CYCLES * p->h_rest + (uint64_t)CAM_PIO_SEG_OVERHEAD_CYCLES;
+        total += (uint64_t)(p->frame_count - 1u) * per_extra;
+    }
+    return total > UINT32_MAX ? UINT32_MAX : (uint32_t)total;
 }
 
 cam_decoded_t cam_decode(uint32_t word, const cam_plan_t *p) {

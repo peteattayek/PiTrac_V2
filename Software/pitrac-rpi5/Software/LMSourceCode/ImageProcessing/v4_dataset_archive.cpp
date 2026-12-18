@@ -6,6 +6,7 @@
 #include "v4_dataset_archive.hpp"
 #include "v4l2_mira220_backend.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cerrno>
@@ -587,6 +588,7 @@ void WriteDetectionsJson(std::ostringstream& os, const std::vector<BallDetection
         WriteJsonDouble(os, d.texture_score, 4);
         os << ",\"blur_px\":";
         WriteJsonDouble(os, d.blur_px, 4);
+        os << ",\"frame_index\":" << static_cast<unsigned int>(d.frame_index);
         os << "}";
     }
     os << "]";
@@ -1028,6 +1030,7 @@ std::string SerializeDatasetShotMetaJson(
             os << ",\"midpoint_us\":";
             WriteJsonDouble(os, p.NominalMidpointUs(), 3);
             os << ",\"current_verified\":" << (p.current_verified ? "true" : "false")
+               << ",\"frame_index\":" << static_cast<unsigned int>(p.frame_index)
                << "}";
         }
         os << "]}";
@@ -1039,6 +1042,89 @@ std::string SerializeDatasetShotMetaJson(
     os << ",\"cam1\":";
     WriteFrameMetaJson(os, bundle.cam1_frame, files.cam1_raw12_file, files.cam1_grey8_file);
     os << "}";
+
+    {
+        const size_t actual_n = bundle.FrameCount();
+        const uint8_t rep_fc = bundle.report.has_value() ? bundle.report->frame_count : 1u;
+        const uint8_t sf_count = static_cast<uint8_t>(std::min<size_t>(
+            static_cast<size_t>(kMaxShotBurstFrames),
+            std::max<size_t>({static_cast<size_t>(1u), static_cast<size_t>(rep_fc), actual_n, files.frames.size()})));
+        const uint8_t sf_strobe = bundle.report.has_value()
+            ? std::min<uint8_t>(bundle.report->strobe_frames, sf_count)
+            : sf_count;
+        const uint8_t sf_flags = bundle.report.has_value() ? bundle.report->frame_flags : 0u;
+        const uint16_t sf_gap = bundle.report.has_value() ? bundle.report->frame_gap_us : 0u;
+        const uint16_t sf_period = bundle.report.has_value() ? bundle.report->frame_period_us : 0u;
+        const uint32_t sf_hold0 = bundle.report.has_value() ? bundle.report->hold0_us : 0u;
+        const uint32_t sf_hold_rest = bundle.report.has_value() ? bundle.report->hold_rest_us : 0u;
+        const std::optional<uint8_t> sf_bg = bundle.BgFrameIndex();
+
+        auto write_opt_str = [&](const std::string& s) {
+            if (!s.empty()) os << "\"" << JsonEscape(s) << "\"";
+            else os << "null";
+        };
+
+        os << ",\"shot_frames\":{"
+           << "\"frame_count\":" << static_cast<unsigned int>(sf_count)
+           << ",\"strobe_frames\":" << static_cast<unsigned int>(sf_strobe)
+           << ",\"flags\":" << static_cast<unsigned int>(sf_flags)
+           << ",\"frame_gap_us\":" << sf_gap
+           << ",\"frame_period_us\":" << sf_period
+           << ",\"hold0_us\":" << sf_hold0
+           << ",\"hold_rest_us\":" << sf_hold_rest
+           << ",\"bg_frame_index\":";
+        if (sf_bg.has_value()) os << static_cast<unsigned int>(*sf_bg); else os << "null";
+        os << ",\"frames\":[";
+
+        const size_t entry_count = !files.frames.empty()
+            ? files.frames.size()
+            : std::max<size_t>(actual_n, (!files.cam0_raw12_file.empty() || !files.cam0_grey8_file.empty() ||
+                                          !files.cam1_raw12_file.empty() || !files.cam1_grey8_file.empty()) ? 1u : 0u);
+        for (size_t k = 0; k < entry_count; ++k) {
+            if (k > 0) os << ",";
+            const uint8_t fi = (k < files.frames.size()) ? files.frames[k].frame_index : static_cast<uint8_t>(k);
+            const std::string& c0_raw = (k < files.frames.size())
+                ? files.frames[k].cam0_raw12_file
+                : (k == 0 ? files.cam0_raw12_file : std::string{});
+            const std::string& c1_raw = (k < files.frames.size())
+                ? files.frames[k].cam1_raw12_file
+                : (k == 0 ? files.cam1_raw12_file : std::string{});
+            const std::string& c0_grey = (k < files.frames.size())
+                ? files.frames[k].cam0_grey8_file
+                : (k == 0 ? files.cam0_grey8_file : std::string{});
+            const std::string& c1_grey = (k < files.frames.size())
+                ? files.frames[k].cam1_grey8_file
+                : (k == 0 ? files.cam1_grey8_file : std::string{});
+            const RawFrame* f0 = bundle.GetCamFrame(CameraRole::kCam0, fi);
+            const RawFrame* f1 = bundle.GetCamFrame(CameraRole::kCam1, fi);
+
+            os << "{\"frame_index\":" << static_cast<unsigned int>(fi)
+               << ",\"cam0_raw12\":"; write_opt_str(c0_raw);
+            os << ",\"cam1_raw12\":"; write_opt_str(c1_raw);
+            os << ",\"cam0_grey8\":"; write_opt_str(c0_grey);
+            os << ",\"cam1_grey8\":"; write_opt_str(c1_grey);
+            os << ",\"cam0_ts_ns\":" << (f0 ? f0->timestamp_monotonic_ns : 0LL)
+               << ",\"cam1_ts_ns\":" << (f1 ? f1->timestamp_monotonic_ns : 0LL)
+               << ",\"cam0_seq\":" << (f0 ? f0->sequence : 0u)
+               << ",\"cam1_seq\":" << (f1 ? f1->sequence : 0u);
+            if (f0) {
+                os << ",\"cam0_width\":" << f0->width
+                   << ",\"cam0_height\":" << f0->height
+                   << ",\"cam0_digital_gain\":" << f0->digital_gain
+                   << ",\"cam0_pedestal12\":";
+                if (f0->pedestal12 >= 0) os << f0->pedestal12; else os << "null";
+            }
+            if (f1) {
+                os << ",\"cam1_width\":" << f1->width
+                   << ",\"cam1_height\":" << f1->height
+                   << ",\"cam1_digital_gain\":" << f1->digital_gain
+                   << ",\"cam1_pedestal12\":";
+                if (f1->pedestal12 >= 0) os << f1->pedestal12; else os << "null";
+            }
+            os << "}";
+        }
+        os << "]}";
+    }
 
     os << ",\"detections\":{\"cam0\":";
     WriteDetectionsJson(os, det0);
@@ -1160,14 +1246,14 @@ bool ArchiveJoinedShotBundle(
     }
 
     DatasetArchiveFileRefs files{};
-    auto write_camera = [&](const std::optional<RawFrame>& opt_f,
-                            const char* role,
+    auto write_camera = [&](const RawFrame* f_ptr,
+                            const std::string& prefix,
                             std::string& raw12_ref,
                             std::string& grey8_ref) -> bool {
-        if (!opt_f.has_value() || !opt_f->valid) {
+        if (!f_ptr || !f_ptr->valid) {
             return true;
         }
-        const RawFrame& f = *opt_f;
+        const RawFrame& f = *f_ptr;
         const size_t expected_raw12_bytes =
             ((f.width % 2u) == 0u)
                 ? (static_cast<size_t>((f.width * 3u) / 2u) * static_cast<size_t>(f.height))
@@ -1175,7 +1261,7 @@ bool ArchiveJoinedShotBundle(
 
         if (!f.raw12_tight.empty() && expected_raw12_bytes > 0u &&
             f.raw12_tight.size() == expected_raw12_bytes) {
-            const std::string fname = std::string(role) + ".raw12";
+            const std::string fname = prefix + ".raw12";
             if (!WriteBytesAtomic(shot_dir / fname, f.raw12_tight.data(), f.raw12_tight.size(), error_out)) {
                 return false;
             }
@@ -1194,7 +1280,7 @@ bool ArchiveJoinedShotBundle(
                 error_out = "Failed repacking raw12 frame for archival";
                 return false;
             }
-            const std::string fname = std::string(role) + ".raw12";
+            const std::string fname = prefix + ".raw12";
             if (!WriteBytesAtomic(shot_dir / fname, tight.data(), tight.size(), error_out)) {
                 return false;
             }
@@ -1202,7 +1288,7 @@ bool ArchiveJoinedShotBundle(
         }
 
         if (f.format == CapturePixelFormat::kGrey8) {
-            const std::string fname = std::string(role) + "_grey8.pgm";
+            const std::string fname = prefix + "_grey8.pgm";
             if (!WriteGrey8PgmAtomic(shot_dir / fname, f, error_out)) {
                 return false;
             }
@@ -1211,9 +1297,23 @@ bool ArchiveJoinedShotBundle(
         return true;
     };
 
-    if (!write_camera(bundle.cam0_frame, "cam0", files.cam0_raw12_file, files.cam0_grey8_file) ||
-        !write_camera(bundle.cam1_frame, "cam1", files.cam1_raw12_file, files.cam1_grey8_file)) {
-        return false;
+    const size_t n_frames = bundle.FrameCount();
+    for (size_t fi = 0; fi < n_frames; ++fi) {
+        DatasetArchiveFrameFileRefs fref{};
+        fref.frame_index = static_cast<uint8_t>(fi);
+        const std::string pfx0 = (fi == 0u) ? "cam0" : ("cam0_f" + std::to_string(fi));
+        const std::string pfx1 = (fi == 0u) ? "cam1" : ("cam1_f" + std::to_string(fi));
+        if (!write_camera(bundle.GetCamFrame(CameraRole::kCam0, fi), pfx0, fref.cam0_raw12_file, fref.cam0_grey8_file) ||
+            !write_camera(bundle.GetCamFrame(CameraRole::kCam1, fi), pfx1, fref.cam1_raw12_file, fref.cam1_grey8_file)) {
+            return false;
+        }
+        if (fi == 0u) {
+            files.cam0_raw12_file = fref.cam0_raw12_file;
+            files.cam1_raw12_file = fref.cam1_raw12_file;
+            files.cam0_grey8_file = fref.cam0_grey8_file;
+            files.cam1_grey8_file = fref.cam1_grey8_file;
+        }
+        files.frames.push_back(std::move(fref));
     }
 
     const std::string meta_json =
@@ -1694,6 +1794,9 @@ std::vector<BallDetection2D> ParseDetectionArray(const JsonValue* arr) {
                               .value_or(std::numeric_limits<double>::quiet_NaN());
         d.blur_px = JsonOptDouble(item, "blur_px")
                         .value_or(std::numeric_limits<double>::quiet_NaN());
+        if (auto fi = JsonOptInt64(item, "frame_index")) {
+            d.frame_index = static_cast<uint8_t>(std::clamp<int64_t>(*fi, 0, kMaxShotBurstFrames - 1));
+        }
         out.push_back(d);
     }
     return out;
@@ -1750,6 +1853,14 @@ bool ParseDatasetShotMetaJson(
     } else {
         out.legacy_missing_fields.push_back("enable_c4");
     }
+    if (const auto* config = root.Find("pipeline_config");
+        config && config->kind == JsonValue::Kind::kObject && config->Find("enable_bg_subtraction")) {
+        out.enable_bg_subtraction = JsonOptBool(*config, "enable_bg_subtraction");
+        if (!out.enable_bg_subtraction.has_value()) {
+            error_out = "Invalid pipeline_config.enable_bg_subtraction in meta.json";
+            return false;
+        }
+    }
 
     if (const JsonValue* rg = root.Find("ready_gate"); rg && rg->kind != JsonValue::Kind::kNull) {
         if (rg->kind != JsonValue::Kind::kString) {
@@ -1805,6 +1916,7 @@ bool ParseDatasetShotMetaJson(
                                                      : (tk == "DARK" ? TriggerKind::kDark : TriggerKind::kTest);
     }
 
+    bool missing_pulse_frame = false;
     if (const JsonValue* rn = root.Find("report"); rn && rn->kind == JsonValue::Kind::kObject) {
         BoardShotReport r{};
         r.mcu_session = static_cast<uint32_t>(std::max<int64_t>(0, JsonOptInt64(*rn, "mcu_session").value_or(0)));
@@ -1925,9 +2037,24 @@ bool ParseDatasetShotMetaJson(
                 p.t_start_us = *t_start;
                 p.width_us = *width;
                 p.current_verified = JsonOptBool(pv, "current_verified").value_or(false);
+                if (const JsonValue* fin = pv.Find("frame_index"); fin && fin->kind != JsonValue::Kind::kNull) {
+                    auto fiv = JsonOptInt64(pv, "frame_index");
+                    if (!fiv || *fiv < 0 || *fiv >= static_cast<int64_t>(kMaxShotBurstFrames)) {
+                        error_out = "Invalid scheduled_pulses.frame_index in meta.json";
+                        return false;
+                    }
+                    p.frame_index = static_cast<uint8_t>(*fiv);
+                } else {
+                    missing_pulse_frame = true;
+                }
                 if (!r.scheduled_pulses.empty() &&
                     p.NominalMidpointUs() <= r.scheduled_pulses.back().NominalMidpointUs()) {
                     error_out = "scheduled_pulses midpoints not strictly increasing in meta.json";
+                    return false;
+                }
+                if (!r.scheduled_pulses.empty() &&
+                    p.frame_index < r.scheduled_pulses.back().frame_index) {
+                    error_out = "scheduled_pulses frame_index not non-decreasing in meta.json";
                     return false;
                 }
                 r.scheduled_pulses.push_back(p);
@@ -1955,6 +2082,134 @@ bool ParseDatasetShotMetaJson(
             out.cam1_raw12_file = JsonOptString(*c1, "raw12_file").value_or("");
             out.cam1_grey8_file = JsonOptString(*c1, "grey8_file").value_or("");
         }
+    }
+
+    if (const JsonValue* sfn = root.Find("shot_frames"); sfn && sfn->kind != JsonValue::Kind::kNull) {
+        if (sfn->kind != JsonValue::Kind::kObject) {
+            error_out = "shot_frames must be an object or null in meta.json";
+            return false;
+        }
+        auto fc = JsonOptInt64(*sfn, "frame_count");
+        if (!fc || *fc < 1 || *fc > static_cast<int64_t>(kMaxShotBurstFrames)) {
+            error_out = "Invalid shot_frames.frame_count in meta.json";
+            return false;
+        }
+        const auto frame_count_u8 = static_cast<uint8_t>(*fc);
+        if (*fc > 1 && (!out.bundle.report || missing_pulse_frame)) {
+            error_out = "Multi-frame archive missing report or pulse frame_index";
+            return false;
+        }
+        auto read_uint = [&]<typename UInt>(const char* key, UInt& dest) {
+            if (!sfn->Find(key)) return true;
+            const auto value = JsonOptInt64(*sfn, key);
+            if (!value || *value < 0 || *value > static_cast<int64_t>(std::numeric_limits<UInt>::max())) {
+                error_out = std::string("Invalid shot_frames.") + key + " in meta.json";
+                return false;
+            }
+            dest = static_cast<UInt>(*value);
+            return true;
+        };
+        std::optional<uint8_t> bg_opt;
+        if (const JsonValue* bgn = sfn->Find("bg_frame_index"); bgn && bgn->kind != JsonValue::Kind::kNull) {
+            auto bgv = JsonOptInt64(*sfn, "bg_frame_index");
+            if (!bgv || *bgv < 0 || *bgv > 255) {
+                error_out = "Invalid shot_frames.bg_frame_index in meta.json";
+                return false;
+            }
+            if (*bgv != 0xFF) {
+                if (*bgv >= *fc) {
+                    error_out = "shot_frames.bg_frame_index out of range in meta.json";
+                    return false;
+                }
+                bg_opt = static_cast<uint8_t>(*bgv);
+            }
+        }
+        if (out.bundle.report.has_value()) {
+            auto& r = *out.bundle.report;
+            r.frame_count = frame_count_u8;
+            r.strobe_frames = frame_count_u8;
+            r.bg_frame_index = bg_opt;
+            if (!read_uint("strobe_frames", r.strobe_frames) || !read_uint("flags", r.frame_flags) ||
+                !read_uint("frame_gap_us", r.frame_gap_us) || !read_uint("frame_period_us", r.frame_period_us) ||
+                !read_uint("hold0_us", r.hold0_us) || !read_uint("hold_rest_us", r.hold_rest_us)) {
+                return false;
+            }
+        }
+        if (const JsonValue* farr = sfn->Find("frames"); farr && farr->kind != JsonValue::Kind::kNull) {
+            if (farr->kind != JsonValue::Kind::kArray || farr->arr_val.size() > static_cast<size_t>(kMaxShotBurstFrames)) {
+                error_out = "Invalid shot_frames.frames array in meta.json";
+                return false;
+            }
+            std::array<bool, kMaxShotBurstFrames> seen_fi{};
+            for (const auto& fe : farr->arr_val) {
+                if (fe.kind != JsonValue::Kind::kObject) {
+                    error_out = "shot_frames.frames element must be an object";
+                    return false;
+                }
+                auto fi_opt = JsonOptInt64(fe, "frame_index");
+                if (!fi_opt || *fi_opt < 0 || *fi_opt >= *fc) {
+                    error_out = "Invalid shot_frames.frames[].frame_index in meta.json";
+                    return false;
+                }
+                if (seen_fi[static_cast<size_t>(*fi_opt)]) {
+                    error_out = "Duplicate shot_frames.frames[].frame_index in meta.json";
+                    return false;
+                }
+                seen_fi[static_cast<size_t>(*fi_opt)] = true;
+                ReplayFrameEntry ent{};
+                ent.frame_index = static_cast<uint8_t>(*fi_opt);
+                ent.cam0_raw12_file = JsonOptString(fe, "cam0_raw12").value_or("");
+                ent.cam1_raw12_file = JsonOptString(fe, "cam1_raw12").value_or("");
+                ent.cam0_grey8_file = JsonOptString(fe, "cam0_grey8").value_or("");
+                ent.cam1_grey8_file = JsonOptString(fe, "cam1_grey8").value_or("");
+                ent.cam0_present = !ent.cam0_raw12_file.empty() || !ent.cam0_grey8_file.empty();
+                ent.cam1_present = !ent.cam1_raw12_file.empty() || !ent.cam1_grey8_file.empty();
+                ent.cam0_ts_ns = JsonOptInt64(fe, "cam0_ts_ns").value_or(0);
+                ent.cam1_ts_ns = JsonOptInt64(fe, "cam1_ts_ns").value_or(0);
+                ent.cam0_seq = static_cast<uint32_t>(std::max<int64_t>(0, JsonOptInt64(fe, "cam0_seq").value_or(0)));
+                ent.cam1_seq = static_cast<uint32_t>(std::max<int64_t>(0, JsonOptInt64(fe, "cam1_seq").value_or(0)));
+                ent.cam0_width = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(fe, "cam0_width").value_or(out.cam0_width)));
+                ent.cam0_height = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(fe, "cam0_height").value_or(out.cam0_height)));
+                ent.cam0_digital_gain = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(fe, "cam0_digital_gain").value_or(out.cam0_digital_gain)));
+                if (auto p0 = JsonOptInt64(fe, "cam0_pedestal12")) ent.cam0_pedestal12 = static_cast<int>(*p0);
+                else if (ent.frame_index == 0u) ent.cam0_pedestal12 = out.cam0_pedestal12;
+                ent.cam1_width = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(fe, "cam1_width").value_or(out.cam1_width)));
+                ent.cam1_height = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(fe, "cam1_height").value_or(out.cam1_height)));
+                ent.cam1_digital_gain = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(fe, "cam1_digital_gain").value_or(out.cam1_digital_gain)));
+                if (auto p1 = JsonOptInt64(fe, "cam1_pedestal12")) ent.cam1_pedestal12 = static_cast<int>(*p1);
+                else if (ent.frame_index == 0u) ent.cam1_pedestal12 = out.cam1_pedestal12;
+                out.frames.push_back(std::move(ent));
+            }
+            std::sort(out.frames.begin(), out.frames.end(),
+                      [](const ReplayFrameEntry& a, const ReplayFrameEntry& b) {
+                          return a.frame_index < b.frame_index;
+                      });
+        }
+    }
+
+    if (out.frames.empty() && (out.cam0_present || out.cam1_present)) {
+        ReplayFrameEntry f0{};
+        f0.frame_index = 0;
+        f0.cam0_present = out.cam0_present;
+        f0.cam0_width = out.cam0_width;
+        f0.cam0_height = out.cam0_height;
+        f0.cam0_digital_gain = out.cam0_digital_gain;
+        f0.cam0_pedestal12 = out.cam0_pedestal12;
+        f0.cam0_raw12_file = out.cam0_raw12_file;
+        f0.cam0_grey8_file = out.cam0_grey8_file;
+        f0.cam1_present = out.cam1_present;
+        f0.cam1_width = out.cam1_width;
+        f0.cam1_height = out.cam1_height;
+        f0.cam1_digital_gain = out.cam1_digital_gain;
+        f0.cam1_pedestal12 = out.cam1_pedestal12;
+        f0.cam1_raw12_file = out.cam1_raw12_file;
+        f0.cam1_grey8_file = out.cam1_grey8_file;
+        out.frames.push_back(std::move(f0));
+    }
+
+    if (out.bundle.report && !out.bundle.report->HasConsistentFrameLayout()) {
+        error_out = "Inconsistent shot_frames layout or pulse frame_index in meta.json";
+        return false;
     }
 
     if (const JsonValue* dn = root.Find("detections"); dn && dn->kind == JsonValue::Kind::kObject) {
@@ -2074,22 +2329,62 @@ bool ResolveReplayInputs(
     const bool grey0_ok = has_file(meta.cam0_present, meta.cam0_grey8_file);
     const bool grey1_ok = has_file(meta.cam1_present, meta.cam1_grey8_file);
 
+    // Never replay a partial stereo movie as if all inputs (especially the
+    // background) were present. Legacy single-frame mono captures remain valid.
+    if (meta.bundle.report && meta.bundle.report->frame_count > 1u) {
+        if (meta.frames.size() != meta.bundle.report->frame_count) {
+            error_out = "Incomplete shot_frames.frames array in " + shot_dir;
+            return false;
+        }
+        for (size_t k = 0; k < meta.frames.size(); ++k) {
+            const auto& fe = meta.frames[k];
+            if (fe.frame_index != k || !fe.cam0_present || !fe.cam1_present ||
+                fe.cam0_width != meta.cam0_width || fe.cam0_height != meta.cam0_height ||
+                fe.cam1_width != meta.cam1_width || fe.cam1_height != meta.cam1_height) {
+                error_out = "Incomplete or inconsistent stereo frame " + std::to_string(k) + " in " + shot_dir;
+                return false;
+            }
+        }
+    }
+
     if (opts.use_raw12) {
         if ((meta.cam0_present && !raw0_ok) || (meta.cam1_present && !raw1_ok) ||
             (!meta.cam0_present && !meta.cam1_present)) {
             error_out = "--use-raw12 requested but .raw12 capture file is missing in " + shot_dir;
             return false;
         }
+        for (const auto& fe : meta.frames) {
+            if ((fe.cam0_present && !has_file(true, fe.cam0_raw12_file)) ||
+                (fe.cam1_present && !has_file(true, fe.cam1_raw12_file))) {
+                error_out = "--use-raw12 requested but frame " + std::to_string(fe.frame_index) +
+                            " .raw12 capture file is missing in " + shot_dir;
+                return false;
+            }
+        }
         out.input_source = "raw12";
         if (!meta.input_source.empty() && meta.input_source != "raw12") {
             out.override_notes.push_back("input_source overridden: " + meta.input_source + " -> raw12 (--use-raw12)");
         }
     } else if (grey0_ok || grey1_ok) {
+        for (const auto& fe : meta.frames) {
+            if ((fe.cam0_present && !has_file(true, fe.cam0_grey8_file) && !has_file(true, fe.cam0_raw12_file)) ||
+                (fe.cam1_present && !has_file(true, fe.cam1_grey8_file) && !has_file(true, fe.cam1_raw12_file))) {
+                error_out = "Missing image file for frame " + std::to_string(fe.frame_index) + " in " + shot_dir;
+                return false;
+            }
+        }
         out.input_source = "grey8";
         if (!meta.input_source.empty() && meta.input_source != "grey8") {
             out.override_notes.push_back("input_source resolved as grey8 (archived: " + meta.input_source + ")");
         }
     } else if (raw0_ok || raw1_ok) {
+        for (const auto& fe : meta.frames) {
+            if ((fe.cam0_present && !has_file(true, fe.cam0_raw12_file)) ||
+                (fe.cam1_present && !has_file(true, fe.cam1_raw12_file))) {
+                error_out = "Missing .raw12 image file for frame " + std::to_string(fe.frame_index) + " in " + shot_dir;
+                return false;
+            }
+        }
         out.input_source = "raw12";
     } else {
         error_out = "No readable cam0/cam1 image files found in " + shot_dir;
@@ -2115,6 +2410,34 @@ bool ResolveReplayInputs(
         out.enable_c4 = false;
         out.override_notes.push_back("enable_c4 missing (legacy meta.json); defaulted to false");
     }
+
+    if (opts.enable_bg_sub_override.has_value()) {
+        out.enable_bg_subtraction = *opts.enable_bg_sub_override;
+        out.override_notes.push_back(std::string("enable_bg_subtraction explicitly overridden via CLI: ") +
+                                     (out.enable_bg_subtraction ? "on (--bg-sub)" : "off (--no-bg-sub)"));
+    } else {
+        out.enable_bg_subtraction = meta.enable_bg_subtraction.value_or(true);
+    }
+    return true;
+}
+
+bool OverrideReplayPulseTiming(BoardShotReport& report, std::vector<ScheduledPulse> pulses,
+                               std::string& error_out) {
+    if (report.frame_count > 1u) {
+        if (pulses.size() != report.scheduled_pulses.size()) {
+            error_out = "--pulses must preserve the archived multi-frame pulse count";
+            return false;
+        }
+        for (size_t k = 0; k < pulses.size(); ++k) {
+            const auto& original = report.scheduled_pulses[k];
+            auto& replacement = pulses[k];
+            replacement.slot_index = original.slot_index;
+            replacement.frame_index = original.frame_index;
+            replacement.current_verified = original.current_verified &&
+                replacement.t_start_us == original.t_start_us && replacement.width_us == original.width_us;
+        }
+    }
+    report.scheduled_pulses = std::move(pulses);
     return true;
 }
 
