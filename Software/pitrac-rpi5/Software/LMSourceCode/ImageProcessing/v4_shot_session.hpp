@@ -203,30 +203,33 @@ struct BoardV4SessionHooks {
     using ArchiveNonCleanJoinFn = std::function<void(const JoinedShotBundle&)>;
     using LogFn = std::function<void(const std::string& level, const std::string& message)>;
     using PowerEventFn = std::function<void(const std::string& event, const std::string& detail)>;
-    using BundleSpinPredictFn = std::function<SpinPredictionOutput(
+    using BundleSpinPredictFn = SpinHintCallback<
+        SpinPredictionOutput,
         const JoinedShotBundle&,
         CameraRole,
         const BallDetection2D&,
         const BallDetection2D&,
-        const Vec3d& view_offset_1_deg,
-        const Vec3d& view_offset_2_deg)>;
-    using BundleSpinWidePredictFn = std::function<SpinPredictionOutput(
+        const Vec3d&,
+        const Vec3d&>;
+    using BundleSpinWidePredictFn = SpinHintCallback<
+        SpinPredictionOutput,
         const JoinedShotBundle&,
         CameraRole,
         const BallDetection2D&,
         const BallDetection2D&,
-        const Vec3d& view_offset_1_deg,
-        const Vec3d& view_offset_2_deg,
-        const Mat3d* seed_R_mid)>;
-    using BundleSpinUniquenessFn = std::function<SpinUniquenessOutput(
+        const Vec3d&,
+        const Vec3d&,
+        const Mat3d*>;
+    using BundleSpinUniquenessFn = SpinHintCallback<
+        SpinUniquenessOutput,
         const JoinedShotBundle&,
         CameraRole,
         const BallDetection2D&,
         const BallDetection2D&,
-        const Vec3d& view_offset_1_deg,
-        const Vec3d& view_offset_2_deg,
-        const Mat3d& candidate_R_mid,
-        float candidate_score)>;
+        const Vec3d&,
+        const Vec3d&,
+        const Mat3d&,
+        float>;
     using BundleSpinBatchScoreFn = std::function<std::vector<float>(
         const JoinedShotBundle&,
         CameraRole,

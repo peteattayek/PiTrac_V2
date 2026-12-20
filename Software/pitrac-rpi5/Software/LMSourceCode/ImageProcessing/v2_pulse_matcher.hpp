@@ -43,7 +43,7 @@ enum class PulseMatchStatus {
 
 enum class TrajectoryModel {
     kAirborneBallistic = 0,     // Single continuous free-flight arc P(t) = p0 + v0*t - 0.5*g*t^2
-    kMatRolling = 1,            // Rolling/linear-Z trajectory over measurable gravity-drop span (VLA withheld)
+    kMatRolling = 1,            // Rolling/linear-Z trajectory over measurable gravity-drop span (ballistic VLA withheld; verified stereo multi-frame putts publish vla=0.0 in V2ShotPipeline)
     kBounceOrImpulse = 2,       // Non-ballistic floor/mat bounce or vertical impulse within burst
     kAmbiguousRollVsFlight = 3, // Slow/flat low trajectory where roll vs airborne VLA cannot be separated
 };
@@ -107,6 +107,8 @@ struct PulseMatchResult {
     double z_rms_ballistic_mm = 0.0;
     double z_rms_linear_mm = 0.0;
     double z_rms_bounce_mm = 0.0;
+    double gravity_drop_mm = 0.0;
+    double along_track_accel_mps2 = 0.0;
     double max_upward_vz_jump_mps = 0.0;
     std::optional<double> second_best_distinct_rms_mm;
     std::vector<PulseMatchCandidate> competing_candidates;

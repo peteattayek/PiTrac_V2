@@ -1959,14 +1959,33 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                 self.assertEqual(r_nan.status_code, 400)
                 self.assertEqual(srv.session_repo.list(), [])
 
-                # MONO_ESTIMATE and MAT_ROLLING return HTTP 200, persist in DB, and withhold from sims.
+                # MONO_ESTIMATE, unverified MAT_ROLLING (publish_eligible=False or vla=False),
+                # AMBIGUOUS_ROLL_VS_FLIGHT, and BOUNCE_OR_IMPULSE return HTTP 200, persist in DB,
+                # and strictly withhold from sims.
                 for key, extras in (
                     ("k-mono", {"reconstruction_mode": "MONO_ESTIMATE", "trajectory_model": "AIRBORNE_BALLISTIC"}),
-                    ("k-roll", {"reconstruction_mode": "STEREO", "trajectory_model": "MAT_ROLLING"}),
+                    ("k-roll-withheld", {
+                        "reconstruction_mode": "STEREO",
+                        "trajectory_model": "MAT_ROLLING",
+                        "publish_eligible": False,
+                        "launch_angle": None,
+                        "metric_validity": {"speed": True, "vla": False, "hla": True, "spin": True},
+                    }),
+                    ("k-roll-novla", {
+                        "reconstruction_mode": "STEREO",
+                        "trajectory_model": "MAT_ROLLING",
+                        "publish_eligible": True,
+                        "launch_angle": None,
+                        "metric_validity": {"speed": True, "vla": False, "hla": True, "spin": True},
+                    }),
+                    ("k-ambig", {"reconstruction_mode": "STEREO", "trajectory_model": "AMBIGUOUS_ROLL_VS_FLIGHT"}),
+                    ("k-bounce", {"reconstruction_mode": "STEREO", "trajectory_model": "BOUNCE_OR_IMPULSE"}),
                 ):
                     ok_body = {
                         "result_type": 7,
                         "event_key": key,
+                        "session_id": "sess-A",
+                        "captured_unix_ms": int(time.time() * 1000),
                         "speed_mps": 40.0,
                         "launch_angle": 12.0,
                         "side_angle": 0.0,
@@ -1982,9 +2001,52 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                     self.assertEqual(r_ok.status_code, 200, r_ok.text)
                     self.assertIsNotNone(srv.shot_repo.get_event(key))
                     ledger = {row["simulator_id"]: row for row in srv.sim_delivery_ledger.list_for_event(key)}
-                    self.assertEqual(ledger["sim-gspro"]["state"], "WITHHELD")
+                    self.assertEqual(ledger["sim-gspro"]["state"], "WITHHELD", key)
 
                 self.assertEqual(fake_sim.sent_shots, [])
+
+                # Option 1A: Verified live stereo MAT_ROLLING putt (launch_angle=0.0, vla=True,
+                # publish_eligible=True) persists with genuine 0.0 launch_angle AND delivers to sims!
+                roll_pub_body = {
+                    "result_type": 7,
+                    "event_key": "k-roll",
+                    "session_id": "sess-A",
+                    "captured_unix_ms": int(time.time() * 1000),
+                    "speed_mps": 2.42,
+                    "launch_angle": 0.0,
+                    "side_angle": 1.5,
+                    "back_spin": -1083,
+                    "side_spin": 25,
+                    "trigger_kind": "DETECTED",
+                    "strobe_mode": "LIVE",
+                    "reconstruction_mode": "STEREO",
+                    "trajectory_model": "MAT_ROLLING",
+                    "publish_eligible": True,
+                    "metric_validity": {"speed": True, "vla": True, "hla": True, "spin": True},
+                }
+                # Vary one field at a time on a fresh, otherwise deliverable putt. Legacy
+                # defaults must not turn missing producer attestations into permission.
+                for field in ("publish_eligible", "metric_validity", "trigger_kind", "strobe_mode"):
+                    key = f"k-roll-missing-{field}"
+                    incomplete = dict(roll_pub_body, event_key=key)
+                    del incomplete[field]
+                    response = client.post("/api/internal/shot-result", json=incomplete)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    rows = srv.sim_delivery_ledger.list_for_event(key)
+                    self.assertEqual([row["state"] for row in rows], ["WITHHELD"], field)
+                self.assertEqual(fake_sim.sent_shots, [])
+
+                r_roll = client.post("/api/internal/shot-result", json=roll_pub_body)
+                self.assertEqual(r_roll.status_code, 200, r_roll.text)
+                roll_ev = srv.shot_repo.get_event("k-roll")
+                self.assertIsNotNone(roll_ev)
+                self.assertEqual(roll_ev["vla_valid"], 1)
+                self.assertEqual(roll_ev["launch_angle_val"], 0.0)
+                roll_ledger = {row["simulator_id"]: row for row in srv.sim_delivery_ledger.list_for_event("k-roll")}
+                self.assertEqual(roll_ledger["sim-gspro"]["state"], "SENT")
+                self.assertEqual(len(fake_sim.sent_shots), 1)
+                self.assertEqual(fake_sim.sent_shots[0].launch_angle, 0.0)
+                self.assertEqual(fake_sim.sent_shots[0].trajectory_model, "MAT_ROLLING")
 
                 # Valid live shot under session_id="sess-A" delivers once; after LM stop/restart
                 # retires sess-A, a delayed retry with session_id="sess-A" persists as WITHHELD.
@@ -2007,14 +2069,14 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                 }
                 r_a1 = client.post("/api/internal/shot-result", json=valid_a)
                 self.assertEqual(r_a1.status_code, 200, r_a1.text)
-                self.assertEqual(len(fake_sim.sent_shots), 1)
+                self.assertEqual(len(fake_sim.sent_shots), 2)
                 srv._retire_active_lm_session()
                 r_a2 = client.post("/api/internal/shot-result", json=dict(valid_a, event_key="k-sess-a-delayed"))
                 self.assertEqual(r_a2.status_code, 200, r_a2.text)
                 self.assertIsNotNone(srv.shot_repo.get_event("k-sess-a-delayed"))
                 ledger_a2 = {row["simulator_id"]: row for row in srv.sim_delivery_ledger.list_for_event("k-sess-a-delayed")}
                 self.assertEqual(ledger_a2["sim-gspro"]["state"], "WITHHELD")
-                self.assertEqual(len(fake_sim.sent_shots), 1)
+                self.assertEqual(len(fake_sim.sent_shots), 2)
 
                 client.close()
                 srv.db.close()

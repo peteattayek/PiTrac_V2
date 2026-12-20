@@ -12945,10 +12945,10 @@ static bool v175_fw1_watch_28ms_500us_switch_latency_live_e2e(void) {
 }
 
 // ===========================================================================
-// 1.75 FW-2: Slow-chip & slow-putt fallback routing in STROBE_PAT_SHORT
+// 1.75 FW-2 (updated 1.81): Slow-chip & slow-putt fallback routing in STROBE_PAT_SHORT
 //            (while preserving Review 06 saturation, strict CUSTOM, and LUT):
-//   1. SHORT + KNOWN_CLEAN + DQ_NO_CROSSING + cmp_transit_us = 13079 ->
-//      SHORT @ 10.0 m/s (wide gaps: 4 watched + 1 tail, 3.2 ms slack;
+//   1. SHORT + KNOWN_CLEAN + DQ_NO_CROSSING + cmp_transit_us = 7500 (v_cmp ~= 5.07 m/s >= putter_vmax) ->
+//      SHORT @ 10.0 m/s (wide gaps: 4 watched + 1 tail, 6.0 ms slack;
 //      default gaps: all 5 pulses < 28 ms), used_fallback=true,
 //      profile_executed=SHORT, fallback_reason=SPEED_INVALID.
 //   2. SHORT + KNOWN_CLEAN + DQ_NO_CROSSING + cmp_transit_us = 317 (fast whiff) ->
@@ -13008,7 +13008,7 @@ static bool v175_fw2_short_slow_chip_and_slow_putt_fallback(void) {
     CHECK(strobe_build_upstream(STROBE_UPSTREAM_DRIVER, STROBE_D8_PULSE0_US, &drv) == STROBE_BURST_OK);
 
     // 1a. SHORT (wide gaps [64, 72, 108, 68] mm, 5x20 us) + KNOWN_CLEAN +
-    //     DQ_NO_CROSSING + cmp_transit_us ~= 13079 us -> SHORT @ 10.0 m/s!
+    //     DQ_NO_CROSSING + cmp_transit_us ~= 7500 us (v_cmp ~= 5.07 m/s >= putter_vmax) -> SHORT @ 10.0 m/s!
     {
         reset_all(true);
         g_path_mm = 38.0f;
@@ -13021,7 +13021,7 @@ static bool v175_fw2_short_slow_chip_and_slow_putt_fallback(void) {
         shot_set_cfg(&cfg);
         CHECK(arm_live_and_settle());
 
-        inject_bimodal_pass(13079u, 1200u, false);
+        inject_bimodal_pass(7500u, 1200u, false);
         pitrac_service();
         CHECK(pump_ring_wait_to_cam_wait());
 
@@ -13040,7 +13040,7 @@ static bool v175_fw2_short_slow_chip_and_slow_putt_fallback(void) {
         CHECK(!r->refined.speed_valid && (r->refined.quality & DQ_NO_CROSSING) != 0u &&
               (r->refined.quality & (DQ_WINDOW_CLIP | DQ_SATURATED | DQ_NO_ADC | DQ_RING_LAPPED)) == 0u);
         CHECK(r->refined.sat_history == DETECT_SAT_HIST_KNOWN_CLEAN && r->refined.adc_sat_samples == 0u);
-        CHECK(r->det_ev.cmp_transit_us >= 13000u && r->det_ev.cmp_transit_us <= 13200u);
+        CHECK(r->det_ev.cmp_transit_us >= 7400u && r->det_ev.cmp_transit_us <= 7600u);
         CHECK(r->used_fallback && r->lut_bin == STROBE_LUT_NO_BIN);
         CHECK(r->profile_requested == SHOT_PROF_REQ_SHORT &&
               r->profile_executed == SHOT_PROF_EXEC_SHORT &&
@@ -13053,7 +13053,7 @@ static bool v175_fw2_short_slow_chip_and_slow_putt_fallback(void) {
     }
 
     // 1b. SHORT (default gaps [54, 60, 96, 58] mm, 5x20 us) + KNOWN_CLEAN +
-    //     DQ_NO_CROSSING + cmp_transit_us ~= 13079 us -> all 5 pulses fit < 28 ms!
+    //     DQ_NO_CROSSING + cmp_transit_us ~= 7500 us (v_cmp ~= 5.07 m/s >= putter_vmax) -> all 5 pulses fit < 28 ms!
     {
         reset_all(true);
         g_path_mm = 38.0f;
@@ -13065,7 +13065,7 @@ static bool v175_fw2_short_slow_chip_and_slow_putt_fallback(void) {
         shot_set_cfg(&cfg);
         CHECK(arm_live_and_settle());
 
-        inject_bimodal_pass(13079u, 1200u, false);
+        inject_bimodal_pass(7500u, 1200u, false);
         pitrac_service();
         CHECK(pump_ring_wait_to_cam_wait());
 
@@ -13224,9 +13224,9 @@ static bool v175_fw2_short_slow_chip_and_slow_putt_fallback(void) {
 //   strobe_tail.pio (19 insns at PIO0 0..18, clkdiv = 150). Exact times
 //   below are SM-model times (zero register latency, pull on tick 0), NOT
 //   silicon edge measurements. Test nonzero TX latency separately below.
-//     1. SHORT @ 10.0 m/s (wide_halfball, cmp_us=17,411, q=DQ_NO_CROSSING) ->
+//     1. SHORT @ 10.0 m/s (wide_halfball, cmp_us=7,500 chip-speed, q=DQ_NO_CROSSING) ->
 //        Pulse 4 fires at EXACT t_fire + 34,000 us (+/- 0 us), 20 us width,
-//        SHOT_END_FIRED, tail_cut=0 (Board 5 q1:g1 fix).
+//        SHOT_END_FIRED, tail_cut=0.
 //     2. MIC_ONLY T1-A (12+1, 13x10 us) under 150 us worst-case superloop ->
 //        Pulse 13 fires at EXACT t_fire + 34,864 us (+/- 0 us), 10 us width,
 //        SHOT_END_FIRED, tail_cut=0 (Board 5 q10:g11 fix).
@@ -13371,7 +13371,7 @@ static bool v176_silicon_realistic_phase_b_pre_wait_and_tail_cut(void) {
     g_legacy_1frame = true;
     static const uint32_t k_wide_gaps_um[4] = { 64000u, 72000u, 108000u, 68000u };
 
-    // 1. Exact Board 5 q1:g1: SHORT @ 10.0 m/s (wide_halfball, cmp_us=17411,
+    // 1. Wide-gap SHORT @ 10.0 m/s (chip-speed cmp_us=7500 -> v_cmp=5.07 m/s >= putter_vmax,
     //    DQ_NO_CROSSING, KNOWN_CLEAN) under 3,500 us copy+analyse + 45/150 us superloop!
     {
         reset_all(true);
@@ -13385,7 +13385,7 @@ static bool v176_silicon_realistic_phase_b_pre_wait_and_tail_cut(void) {
         shot_set_cfg(&cfg);
         CHECK(arm_live_and_settle());
 
-        inject_bimodal_pass(17411u, 1200u, false);
+        inject_bimodal_pass(7500u, 1200u, false);
         pitrac_service();
         CHECK(pump_ring_wait_to_cam_wait());
 
@@ -14303,7 +14303,7 @@ static bool v180_piv_interval_and_launch(void) {
         CHECK(arm_live_and_settle());
         strobe_info_t before, after;
         strobe_info(&before);
-        if (i == 0u) inject_ball_pass_ex(4.0f, 2000.0); // 25 vs 10 us across the interval
+        if (i == 0u) inject_ball_pass_ex(7.0f, 2000.0); // 3000 vs 700 us PIV straddle across the interval
         else inject_ball_pass_ex(20.0f, 5000.0); // fixed-time saturation fallback
         pitrac_service();
         if (i == 2u) {
@@ -14320,7 +14320,7 @@ static bool v180_piv_interval_and_launch(void) {
         const shot_result_t *r = shot_last_ref();
         CHECK(r && r->end == SHOT_END_CAM_TIMEOUT);
         if (i == 0u) {
-            CHECK(r->refined.speed_lo_mps < 4.0f && r->refined.speed_hi_mps >= 4.0f);
+            CHECK(r->refined.speed_lo_mps < 7.0f && r->refined.speed_hi_mps >= 7.0f);
             CHECK(r->interval_rejected && r->fallback_reason == SHOT_FB_INTERVAL_UNCERTAIN);
             CHECK((r->evidence_flags & SHOT_EV_SPEED_CERTIFIED) == 0u);
         } else {
@@ -14692,6 +14692,194 @@ static bool v180_multiframe_piv_movie_live_and_wire_0x0b(void) {
     return true;
 }
 
+// 1.81: Non-clipped slow putts in SHORT fallback route to putter movie (keeping
+//       SHOT_FB_SPEED_INVALID distinct from WINDOW_CLIP_PUTTER) with 15 us pulses;
+//       ultra-slow drift (< 0.4 * putter_vmin), genuine chips (>= putter_vmax),
+//       and path <= 0 keep SHORT @ 10.0 m/s; narrow 4.0 m/s intervals plan cleanly.
+static bool v181_short_nonclipped_putt_and_15us_width(void) {
+    strobe_multiframe_cfg_t mf;
+    strobe_multiframe_cfg_default(&mf);
+
+    // 1. Board 5 q9_g9 reproduction: SHORT, piv_mode=1, path=37 mm, KNOWN_CLEAN,
+    //    DQ_NO_CROSSING without DQ_WINDOW_CLIP, cmp=27,488 us (v_cmp ~= 1.35 m/s) ->
+    //    12-frame 87 fps PIV putter movie (11 x 15 us, dt_piv=3000 us, 1.485 mC).
+    {
+        g_legacy_1frame = false;
+        reset_all(true);
+        g_path_mm = 37.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+
+        inject_bimodal_pass(27488u, 1200u, false);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+        CHECK(camera_last()->plan.frame_count == 12u);
+
+        strobe_profile_t exp_prof; strobe_frame_plan_t exp_fp;
+        CHECK(strobe_plan_multiframe(37000.0f / 27488.0f, &mf, &exp_prof, &exp_fp) == STROBE_PLAN_OK);
+        CHECK(exp_prof.count == 11u && exp_prof.width_us[0] == 15u &&
+              exp_prof.t_rise_us[1] == 3000u && exp_fp.frame_count == 12u &&
+              exp_fp.strobe_frames == 11u && exp_fp.bg_frame_index == 11u);
+        CHECK(exp_prof.count * exp_prof.width_us[0] * 9u == 1485u);
+
+        strobe_watch_plan_t wp;
+        CHECK(strobe_live_watch_plan(exp_prof.t_rise_us, exp_prof.width_us, exp_prof.gap_us,
+                                     exp_prof.count, strobe_profile_duration_us(&exp_prof),
+                                     STROBE_LIVE_WATCH_MAX_US, &wp));
+        CHECK(!wp.full_burst && wp.n_watched == 4u && wp.next_unwatched_rise_us >= 34000u);
+        CHECK(v180_movie_from_cam_wait(&exp_prof, &exp_fp, &wp));
+
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live_fired);
+        CHECK(!r->refined.speed_valid && (r->refined.quality & DQ_NO_CROSSING) != 0u &&
+              (r->refined.quality & (DQ_WINDOW_CLIP | DQ_SATURATED | DQ_NO_ADC | DQ_RING_LAPPED)) == 0u);
+        CHECK(r->refined.sat_history == DETECT_SAT_HIST_KNOWN_CLEAN);
+        CHECK(r->det_ev.cmp_transit_us >= 27400u && r->det_ev.cmp_transit_us <= 27600u);
+        CHECK(r->used_fallback && r->lut_bin == STROBE_LUT_NO_BIN);
+        CHECK(r->profile_requested == SHOT_PROF_REQ_SHORT &&
+              r->profile_executed == SHOT_PROF_EXEC_UPSTREAM_PUTTER &&
+              r->fallback_reason == SHOT_FB_SPEED_INVALID);
+        CHECK(r->pulses_fired == 11u && r->profile.t_rise_us[1] == 3000u);
+        for (uint32_t k = 0u; k < 11u; k++) CHECK(r->profile.width_us[k] == 15u);
+        CHECK(r->frame_plan.frame_count == 12u && r->frame_plan.strobe_frames == 11u &&
+              r->frame_plan.bg_frame_index == 11u);
+    }
+
+    // 2. Same non-clipped slow putt with piv_mode=0 -> legacy 6-pulse 35 us UPSTREAM_PUTTER.
+    {
+        g_legacy_1frame = true;
+        reset_all(true);
+        g_path_mm = 37.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+
+        inject_bimodal_pass(27488u, 1200u, false);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+
+        strobe_profile_t putter;
+        CHECK(strobe_build_upstream(STROBE_UPSTREAM_PUTTER, STROBE_PUTTER_WIDTH_US, &putter)
+              == STROBE_BURST_OK);
+        CHECK(complete_live_profile_from_cam_wait(&putter, WAVE_HEALTHY));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->used_fallback);
+        CHECK((r->refined.quality & DQ_WINDOW_CLIP) == 0u &&
+              r->profile_executed == SHOT_PROF_EXEC_UPSTREAM_PUTTER &&
+              r->fallback_reason == SHOT_FB_SPEED_INVALID);
+        CHECK(r->pulses_fired == 6u && r->profile.width_us[0] == 35u &&
+              r->frame_plan.frame_count == 1u);
+    }
+
+    // 3. Ultra-slow drift (v_cmp = 0.20 m/s < 0.4 * putter_vmin), genuine chip
+    //    (v_cmp = 5.0 m/s >= putter_vmax), and path <= 0 MUST NOT trigger a 12-frame
+    //    putter movie: all three stay on SHORT @ 10.0 m/s (4 x 10 us, 5 frames, dt_piv=700 us).
+    {
+        const struct { float path_mm; uint32_t dur_us; } chip_cases[3] = {
+            {  5.0f, 25000u }, // v_cmp = 0.20 m/s < 0.4 m/s (ultra-slow hand/club drift)
+            { 37.0f,  7400u }, // v_cmp = 5.00 m/s >= 4.0 m/s (genuine slow chip)
+            {  0.0f, 25000u }, // path_mm <= 0.0f guard
+        };
+        strobe_profile_t chip_prof; strobe_frame_plan_t chip_fp;
+        CHECK(strobe_plan_multiframe(10.0f, &mf, &chip_prof, &chip_fp) == STROBE_PLAN_OK);
+        CHECK(chip_prof.count == 4u && chip_prof.width_us[0] == 10u &&
+              chip_prof.t_rise_us[1] == 700u && chip_fp.frame_count == 5u);
+
+        for (unsigned ci = 0u; ci < 3u; ci++) {
+            g_legacy_1frame = false;
+            reset_all(true);
+            g_path_mm = chip_cases[ci].path_mm;
+            CHECK(arm_and_prove_live_gate(93u));
+            shot_cfg_t cfg; shot_cfg_default(&cfg);
+            cfg.pattern_mode = STROBE_PAT_SHORT;
+            shot_set_cfg(&cfg);
+            CHECK(arm_live_and_settle());
+
+            inject_bimodal_pass(chip_cases[ci].dur_us, 1200u, false);
+            pitrac_service();
+            CHECK(pump_ring_wait_to_cam_wait());
+            g_sm[1][0].tx = 0u;
+            CHECK(complete_live_profile_from_cam_wait(&chip_prof, WAVE_HEALTHY));
+
+            const shot_result_t *r = shot_last_ref();
+            CHECK(r && r->end == SHOT_END_FIRED && r->used_fallback);
+            CHECK((r->refined.quality & DQ_WINDOW_CLIP) == 0u &&
+                  (r->refined.quality & DQ_NO_CROSSING) != 0u);
+            CHECK(r->profile_requested == SHOT_PROF_REQ_SHORT &&
+                  r->profile_executed == SHOT_PROF_EXEC_SHORT &&
+                  r->fallback_reason == SHOT_FB_SPEED_INVALID);
+            CHECK(r->pulses_fired == 4u && r->profile.width_us[0] == 10u &&
+                  r->profile.t_rise_us[1] == 700u && r->frame_plan.frame_count == 5u);
+        }
+    }
+
+    // 4. v_cmp in [0.4 * putter_vmin, STROBE_PIV_V_MIN_MPS) clamps cleanly to 0.5 m/s.
+    {
+        g_legacy_1frame = false;
+        reset_all(true);
+        g_path_mm = 11.0f; // 11 mm / 25 ms = 0.44 m/s -> clamped to STROBE_PIV_V_MIN_MPS (0.5)
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+
+        inject_bimodal_pass(25000u, 1200u, false);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+
+        strobe_profile_t exp_prof; strobe_frame_plan_t exp_fp;
+        CHECK(strobe_plan_multiframe(STROBE_PIV_V_MIN_MPS, &mf, &exp_prof, &exp_fp) == STROBE_PLAN_OK);
+        strobe_watch_plan_t wp;
+        CHECK(strobe_live_watch_plan(exp_prof.t_rise_us, exp_prof.width_us, exp_prof.gap_us,
+                                     exp_prof.count, strobe_profile_duration_us(&exp_prof),
+                                     STROBE_LIVE_WATCH_MAX_US, &wp));
+        CHECK(v180_movie_from_cam_wait(&exp_prof, &exp_fp, &wp));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->used_fallback &&
+              r->profile_executed == SHOT_PROF_EXEC_UPSTREAM_PUTTER &&
+              r->fallback_reason == SHOT_FB_SPEED_INVALID &&
+              r->pulses_fired == 11u && r->profile.width_us[0] == 15u &&
+              r->frame_plan.frame_count == 12u);
+    }
+
+    // 5. Narrow interval crossing 4.0 m/s now plans cleanly (|15 - 10| = 5 <= iv_wdiff_us=10).
+    {
+        g_legacy_1frame = false;
+        reset_all(true);
+        g_path_mm = 25.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+
+        inject_ball_pass_ex(4.0f, 2000.0);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+        cam_rx_push(CAM_WORD_TIMEOUT);
+        pitrac_service(); pitrac_service();
+
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_CAM_TIMEOUT);
+        CHECK(r->refined.speed_valid &&
+              r->refined.speed_lo_mps < 4.0f && r->refined.speed_hi_mps >= 4.0f);
+        CHECK(!r->interval_rejected && !r->used_fallback &&
+              r->fallback_reason == SHOT_FB_NONE &&
+              r->profile_executed == SHOT_PROF_EXEC_NONE);
+        CHECK((r->evidence_flags & SHOT_EV_SPEED_CERTIFIED) != 0u);
+        CHECK(r->frame_plan.frame_count == 10u && r->profile.count == 9u &&
+              r->profile.t_rise_us[1] == 3000u &&
+              r->profile.width_us[0] == (r->refined.speed_mps < 4.0f ? 15u : 10u));
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -14812,6 +15000,7 @@ int main(int argc, char **argv) {
         TEST(v180_dry_invalid_frames),
         TEST(v180_piv_interval_and_launch),
         TEST(v180_mic_backup_fixed),
+        TEST(v181_short_nonclipped_putt_and_15us_width),
 #undef TEST
     };
     if (argc == 2) {

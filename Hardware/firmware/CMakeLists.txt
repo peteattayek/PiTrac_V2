@@ -569,11 +569,15 @@ target_link_libraries(pitrac
 #     in dma_stop_t.remaining after CTRL.EN=0 + bus-settle and before CHAN_ABORT
 #     zeroes TRANS_COUNT on RP2354B silicon; stops ADC before dma_stop_safely()
 #     and uses st.remaining in adc_capture_triggered() and adc_capture() W1-15.
+# 1.80: Unified multi-frame 87 fps PIV + +1 BG frame scheduler & LINK_SHOT_FRAMES (0x0B).
+# 1.81: Route non-clipped slow putts in SHORT fallback (v_cmp in [0.4*putter_vmin,
+#       putter_vmax)) to putter schedule (keeping SHOT_FB_SPEED_INVALID distinct from
+#       WINDOW_CLIP_PUTTER) and trim multi-frame < 4 m/s putter pulse width 25 -> 15 us.
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 80)
+set(PITRAC_FW_VERSION_MINOR 81)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # 4-bit Quad-SPI 0xEB continuous-read XIP on RP2354B internal W25Q16JV flash

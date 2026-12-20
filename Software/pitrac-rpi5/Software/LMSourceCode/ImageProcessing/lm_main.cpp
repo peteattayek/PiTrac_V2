@@ -1303,15 +1303,21 @@ static void RunBoardV4SessionLoop() {
         }
         return true;
     };
-    auto camera_spin_z_range = [&rig, &scfg](CameraRole role) -> SpinZRangeDeg {
+    auto camera_spin_z_range = [&rig, &scfg](CameraRole role, const SpinShotHint& spin_hint) -> SpinZRangeDeg {
         const Mat3d R_wc = (role == CameraRole::kCam0)
             ? rig.R_world_from_cam0
             : MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+        const double fwd = (std::isfinite(spin_hint.forward_z_deg) && spin_hint.forward_z_deg >= 0.0)
+            ? spin_hint.forward_z_deg
+            : kDefaultSpinForwardZDeg;
         if (!rig.world_registered || !IsValidProperRotationMatrix(R_wc)) {
-            return SpinZRangeDeg{-108.0, 108.0};
+            return SpinZRangeDeg{-fwd, fwd};
         }
         return ComputeCameraSpinZRangeDeg(
-            MatMul(R_wc, SpinSurfaceToOpticalBasis()), scfg.pipeline_cfg.flight_dir_horiz_world);
+            MatMul(R_wc, SpinSurfaceToOpticalBasis()),
+            scfg.pipeline_cfg.flight_dir_horiz_world,
+            spin_hint.reverse_z_deg,
+            fwd);
     };
     hooks.spin_predict_on_bundle = [&spin_predictor, prepare_equal_spin_crops, camera_spin_z_range](
         const JoinedShotBundle& bundle,
@@ -1319,7 +1325,8 @@ static void RunBoardV4SessionLoop() {
         const BallDetection2D& det1,
         const BallDetection2D& det2,
         const Vec3d& view_offset_1_deg,
-        const Vec3d& view_offset_2_deg) -> SpinPredictionOutput {
+        const Vec3d& view_offset_2_deg,
+        const SpinShotHint& spin_hint) -> SpinPredictionOutput {
         SpinPredictionOutput sp_out{};
         if (!spin_predictor || !spin_predictor->IsInitialized()) return sp_out;
 
@@ -1334,7 +1341,7 @@ static void RunBoardV4SessionLoop() {
             return sp_out;
         }
 
-        const SpinZRangeDeg z_range = camera_spin_z_range(role);
+        const SpinZRangeDeg z_range = camera_spin_z_range(role, spin_hint);
         cv::Matx33d R_mid = cv::Matx33d::eye();
         const SpinPredictor::Result res = spin_predictor->PredictContinuous(
             crop1, r1, crop2, r2,
@@ -1363,7 +1370,8 @@ static void RunBoardV4SessionLoop() {
         const Vec3d& view_offset_1_deg,
         const Vec3d& view_offset_2_deg,
         const Mat3d& candidate_R_mid,
-        float candidate_score) -> SpinUniquenessOutput {
+        float candidate_score,
+        const SpinShotHint& spin_hint) -> SpinUniquenessOutput {
         SpinUniquenessOutput u_out{};
         if (!spin_predictor || !spin_predictor->IsInitialized()) return u_out;
         const RawFrame* f1 = bundle.GetCamFrame(role, det1.frame_index);
@@ -1379,7 +1387,7 @@ static void RunBoardV4SessionLoop() {
         for (int r = 0; r < 3; ++r)
             for (int c = 0; c < 3; ++c)
                 cand_cv(r, c) = candidate_R_mid[static_cast<size_t>(r)][static_cast<size_t>(c)];
-        const SpinZRangeDeg z_range = camera_spin_z_range(role);
+        const SpinZRangeDeg z_range = camera_spin_z_range(role, spin_hint);
         float margin = 0.0f;
         int n_comp = 0;
         u_out.ok = spin_predictor->EvaluateContinuousWideUniqueness(
@@ -1440,7 +1448,8 @@ static void RunBoardV4SessionLoop() {
             const BallDetection2D& det2,
             const Vec3d& view_offset_1_deg,
             const Vec3d& view_offset_2_deg,
-            const Mat3d* seed_R_mid) -> SpinPredictionOutput {
+            const Mat3d* seed_R_mid,
+            const SpinShotHint& spin_hint) -> SpinPredictionOutput {
             SpinPredictionOutput sp_out{};
             if (!spin_predictor || !spin_predictor->IsInitialized()) return sp_out;
             const RawFrame* f1 = bundle.GetCamFrame(role, det1.frame_index);
@@ -1460,7 +1469,7 @@ static void RunBoardV4SessionLoop() {
                         seed_cv(r, c) = (*seed_R_mid)[static_cast<size_t>(r)][static_cast<size_t>(c)];
                 seed_ptr = &seed_cv;
             }
-            const SpinZRangeDeg z_range = camera_spin_z_range(role);
+            const SpinZRangeDeg z_range = camera_spin_z_range(role, spin_hint);
             cv::Matx33d R_mid = cv::Matx33d::eye();
             float margin = 0.0f;
             const SpinPredictor::Result res = spin_predictor->PredictContinuousWideFallback(

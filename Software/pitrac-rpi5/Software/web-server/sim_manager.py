@@ -9,6 +9,7 @@ import time
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple, Type
 
 from config_manager import HOST_ERROR, _is_valid_host, coerce
+from constants import MPS_TO_MPH
 from db.repositories import KeyValueRepository, SimulatorRepository
 from models import ShotData
 from sim_interface import (
@@ -340,11 +341,12 @@ class SimManager:
             return False, f"strobe_mode={strobe_mode} excluded from simulators"
         if recon_mode not in ("LEGACY", "STEREO"):
             return False, f"reconstruction_mode={recon_mode or 'UNSPECIFIED'} excluded from simulators"
-        if traj_model not in ("", "AIRBORNE_BALLISTIC"):
+        if traj_model not in ("", "AIRBORNE_BALLISTIC", "MAT_ROLLING"):
             return False, f"trajectory_model={traj_model} excluded from simulators"
         if getattr(shot, "stale_for_sim", False) is True:
             return False, "stale_for_sim=True excluded from simulators"
-        if getattr(shot, "publish_eligible", True) is not True:
+        rolling = traj_model == "MAT_ROLLING"
+        if getattr(shot, "publish_eligible", not rolling) is not True:
             return False, "publish_eligible=False"
 
         def _is_finite_num(v: Any) -> bool:
@@ -371,6 +373,15 @@ class SimManager:
         }
         if not metric_ok["speed"] or not metric_ok["vla"]:
             return False, "required speed/VLA metric UNAVAILABLE"
+        if rolling:
+            # Only the verified stereo putt exception can supply a zero VLA.
+            # ShotData carries mph, not the producer's m/s. No partial-shot opt-in.
+            if recon_mode != "STEREO" or shot.launch_angle != 0.0:
+                return False, "MAT_ROLLING requires stereo and zero VLA"
+            if not (0.2 * MPS_TO_MPH < float(shot.speed) <= 8.0 * MPS_TO_MPH):
+                return False, "MAT_ROLLING speed outside (0.2, 8.0] m/s"
+            if not all(mv.get(key) is True and valid for key, valid in metric_ok.items()):
+                return False, "MAT_ROLLING requires valid speed, VLA, HLA and spin"
         for m in required_metrics:
             if m == "hla" and allow_partial_metrics:
                 continue

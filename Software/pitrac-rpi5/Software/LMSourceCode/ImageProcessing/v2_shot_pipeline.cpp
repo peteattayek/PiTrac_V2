@@ -653,8 +653,23 @@ V2ProcessedShot ProcessJoinedShotBundle(
             out.hla_deg = pm.hla_deg;
             out.validity.speed = true;
             out.validity.hla = true;
+            // Option 1A: Verified multi-frame stereo MAT_ROLLING putts publish live with vla=0.0
+            // while sparse (n < 4), noisy (z_rms_linear > 1 mm), fast (> 8 m/s), non-live, or
+            // ambiguous roll trajectories strictly withhold VLA and simulator delivery.
+            const bool publishable_mat_rolling_putt =
+                bundle.publish_eligible &&
+                out.trajectory_model == TrajectoryModel::kMatRolling &&
+                out.matched_stereo_points >= 4u &&
+                std::isfinite(pm.gravity_drop_mm) && pm.gravity_drop_mm >= 4.0 &&
+                std::isfinite(pm.z_rms_linear_mm) && pm.z_rms_linear_mm <= 1.0 &&
+                out.validity.speed && out.speed_mps.has_value() && std::isfinite(*out.speed_mps) &&
+                out.validity.hla && out.hla_deg.has_value() && std::isfinite(*out.hla_deg) &&
+                *out.speed_mps > 0.2 && *out.speed_mps <= 8.0;
             if (pm.vla_supported) {
                 out.vla_deg = pm.vla_deg;
+                out.validity.vla = true;
+            } else if (publishable_mat_rolling_putt) {
+                out.vla_deg = 0.0;
                 out.validity.vla = true;
             } else {
                 out.vla_deg = std::nullopt;
@@ -680,6 +695,17 @@ V2ProcessedShot ProcessJoinedShotBundle(
             if ((spin_predict_fn || spin_wide_fallback_fn || spin_extra_cbs.spin_batch_score_fn) &&
                 matched.size() >= 2 && pm.relative_dt_us.size() == matched.size()) {
                 const Mat3d R_world_from_cam1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+                const bool allow_wide_forward_roll =
+                    (out.trajectory_model == TrajectoryModel::kMatRolling) ||
+                    (out.trajectory_model == TrajectoryModel::kAmbiguousRollVsFlight &&
+                     out.validity.speed && out.speed_mps.has_value() &&
+                     std::isfinite(*out.speed_mps) && *out.speed_mps < 5.0);
+                const SpinShotHint spin_hint{
+                    out.trajectory_model,
+                    allow_wide_forward_roll,
+                    allow_wide_forward_roll ? kRollingPuttSpinReverseZDeg : kDefaultSpinReverseZDeg,
+                    kDefaultSpinForwardZDeg,
+                };
                 const bool is_forward_airborne_shot =
                     (out.trajectory_model == TrajectoryModel::kAirborneBallistic) &&
                     out.validity.vla && out.vla_deg.has_value() &&
@@ -838,7 +864,8 @@ V2ProcessedShot ProcessJoinedShotBundle(
 
                             views[ci] = ComputeContinuousMidpointViewOffsetsDeg(cands[ci].pos1_m, cands[ci].pos2_m);
                             sps[ci] = spin_predict_fn(
-                                cands[ci].role, cands[ci].det1, cands[ci].det2, views[ci].first, views[ci].second);
+                                cands[ci].role, cands[ci].det1, cands[ci].det2,
+                                views[ci].first, views[ci].second, spin_hint);
                             // An out-of-range principal rotation can still seed an aliased
                             // 2*pi*k branch. It must never become a Pass-1 lock.
                             if (aliased_dt) {
@@ -1040,7 +1067,7 @@ V2ProcessedShot ProcessJoinedShotBundle(
                         auto eval_cam = [&](int ci, const Mat3d* seed_mid) {
                             sps[ci] = spin_wide_fallback_fn(
                                 cands[ci].role, cands[ci].det1, cands[ci].det2,
-                                views[ci].first, views[ci].second, seed_mid);
+                                views[ci].first, views[ci].second, seed_mid, spin_hint);
                             ests[ci] = {};
                             if (sps[ci].ok) {
                                 ins[ci].R_mid = sps[ci].R_mid;
@@ -1295,7 +1322,8 @@ V2ProcessedShot ProcessJoinedShotBundle(
                                 if (!already_pair) seeded_pairs.push_back(pij);
                                 const auto& dets = (m.obs.role == CameraRole::kCam0) ? cam0_detections : cam1_detections;
                                 const SpinPredictionOutput ws = spin_wide_fallback_fn(
-                                    m.obs.role, dets[m.det_idx1], dets[m.det_idx2], m.v1_deg, m.v2_deg, nullptr);
+                                    m.obs.role, dets[m.det_idx1], dets[m.det_idx2],
+                                    m.v1_deg, m.v2_deg, nullptr, spin_hint);
                                 ++wide_seed_calls;
                                 if (ws.ok && std::isfinite(ws.match_score) && IsValidProperRotationMatrix(ws.R_mid)) {
                                     t2_seeds.push_back(JointOmegaSeed{k, ws.R_mid, ws.match_score});
@@ -1392,14 +1420,14 @@ V2ProcessedShot ProcessJoinedShotBundle(
                             if (spin_extra_cbs.spin_uniqueness_fn) {
                                 const SpinUniquenessOutput u = spin_extra_cbs.spin_uniqueness_fn(
                                     c.role, dets[c.det_idx1], dets[c.det_idx2],
-                                    c.v1_deg, c.v2_deg, c.in.R_mid, c.match_score);
+                                    c.v1_deg, c.v2_deg, c.in.R_mid, c.match_score, spin_hint);
                                 if (u.ok && u.distinct_competitors_evaluated > 0 && std::isfinite(u.peak_margin)) {
                                     c.peak_margin = u.peak_margin;
                                 }
                             } else if (spin_wide_fallback_fn) {
                                 const SpinPredictionOutput ws = spin_wide_fallback_fn(
                                     c.role, dets[c.det_idx1], dets[c.det_idx2],
-                                    c.v1_deg, c.v2_deg, &c.in.R_mid);
+                                    c.v1_deg, c.v2_deg, &c.in.R_mid, spin_hint);
                                 if (ws.ok && std::isfinite(ws.peak_margin)) {
                                     if (So3GeodesicAngleDeg(ws.R_mid, c.in.R_mid) < 1e-4 &&
                                         ws.match_score == c.match_score) {
@@ -1459,11 +1487,16 @@ V2ProcessedShot ProcessJoinedShotBundle(
                 }
             }
 
-            // Simulator publish eligibility requires clean LIVE DETECTED bundle + full airborne stereo kinematics
-            out.publish_eligible = bundle.publish_eligible &&
-                                   out.trajectory_model == TrajectoryModel::kAirborneBallistic &&
-                                   out.validity.speed && out.validity.vla && out.validity.hla;
-            if (out.trajectory_model == TrajectoryModel::kMatRolling) {
+            // Simulator publish eligibility requires clean LIVE DETECTED bundle + full airborne
+            // stereo kinematics OR a verified multi-frame stereo MAT_ROLLING putt (Option 1A).
+            out.publish_eligible =
+                (bundle.publish_eligible &&
+                 out.trajectory_model == TrajectoryModel::kAirborneBallistic &&
+                 out.validity.speed && out.validity.vla && out.validity.hla) ||
+                publishable_mat_rolling_putt;
+            if (publishable_mat_rolling_putt) {
+                out.reason = "MAT_ROLLING_PUTT_SOLVED";
+            } else if (out.trajectory_model == TrajectoryModel::kMatRolling) {
                 out.reason = "MAT_ROLLING_VLA_WITHHELD";
             } else if (out.trajectory_model == TrajectoryModel::kAmbiguousRollVsFlight) {
                 out.reason = "AMBIGUOUS_ROLL_VS_FLIGHT_VLA_WITHHELD";

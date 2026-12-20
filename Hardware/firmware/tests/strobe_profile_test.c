@@ -1058,7 +1058,7 @@ static bool v180_multiframe_sweep_1_to_80_mps(void) {
         } else {
             CHECK((fp.flags & SHOT_FRAME_F_MOVIE_MODE) != 0u);
             CHECK(fp.hold0_us == 50u);
-            CHECK(prof.width_us[0] == (v < 4.0f ? 25u : 10u));
+            CHECK(prof.width_us[0] == (v < 4.0f ? 15u : 10u));
             CHECK(fp.pulse_frame_idx[0] == 0u && fp.pulse_frame_idx[1] == 1u &&
                   prof.t_rise_us[1] == 3000u);
         }

@@ -544,25 +544,69 @@ def test_old_keys_with_another_host_still_make_an_instance(db, repo):
 
 
 def test_phase2_eligibility_withholds_mono_non_airborne_stale_nonfinite_and_out_of_range(mgr):
+    from dataclasses import replace
+
+    from constants import MPS_TO_MPH
     from sims.gspro_sim import GSProSim
 
     base = dict(speed=115.0, launch_angle=12.0, side_angle=0.5, back_spin=2600, side_spin=-100)
     ok, _ = SimManager.evaluate_shot_eligibility(ShotData(**base, trajectory_model="AIRBORNE_BALLISTIC"))
     assert ok is True
 
+    # Option 1A: verified live stereo MAT_ROLLING putt (launch_angle=0.0, vla_valid=True,
+    # publish_eligible=True, forward-roll negative back_spin) MUST be eligible for sims!
+    rolling_putt = ShotData(
+        speed=5.4,
+        launch_angle=0.0,
+        side_angle=1.2,
+        back_spin=-1083,
+        side_spin=40,
+        reconstruction_mode="STEREO",
+        trajectory_model="MAT_ROLLING",
+        publish_eligible=True,
+        metric_validity={"speed": True, "vla": True, "hla": True, "spin": True},
+    )
+    ok_roll, roll_reason = SimManager.evaluate_shot_eligibility(rolling_putt)
+    assert ok_roll is True, roll_reason
+
+    # Rolling is a stereo-only exception, never a LEGACY or partial-metrics path.
+    for patch in (
+        {"reconstruction_mode": "LEGACY"},
+        {"launch_angle": 0.01},
+        {"speed": 0.2 * MPS_TO_MPH},
+        {"speed": 8.01 * MPS_TO_MPH},
+        {"metric_validity": {}},
+        {"side_angle": None},
+        {"side_spin": None},
+        {"back_spin": float("nan")},
+        {"stale_for_sim": True},
+        {"publish_eligible": False},
+    ):
+        allowed, reason = SimManager.evaluate_shot_eligibility(
+            replace(rolling_putt, **patch), allow_partial_metrics=True, required_metrics=("speed", "vla")
+        )
+        assert not allowed and reason, patch
+    assert SimManager.evaluate_shot_eligibility(replace(rolling_putt, speed=8.0 * MPS_TO_MPH))[0]
+
     for kwargs in (
         {"reconstruction_mode": "MONO_ESTIMATE"},
-        {"trajectory_model": "MAT_ROLLING"},
+        {"trajectory_model": "MAT_ROLLING", "publish_eligible": False},
+        {"trajectory_model": "MAT_ROLLING", "launch_angle": None, "metric_validity": {"speed": True, "vla": False, "hla": True, "spin": True}},
+        {"trajectory_model": "MAT_ROLLING", "launch_angle": 0.0, "metric_validity": {"speed": True, "vla": False, "hla": True, "spin": True}},
+        {"trajectory_model": "AMBIGUOUS_ROLL_VS_FLIGHT"},
         {"trajectory_model": "BOUNCE_OR_IMPULSE"},
         {"stale_for_sim": True},
         {"speed": float("nan")},
     ):
         allowed, reason = SimManager.evaluate_shot_eligibility(ShotData(**{**base, **kwargs}))
-        assert allowed is False and reason
+        assert allowed is False and reason, kwargs
 
     gspro = GSProSim(host="127.0.0.1", port=921)
     gspro._status = "connected"
     mgr._sims = {"gspro-1": gspro}
+    putt_targets = mgr.connected_targets_for_shot(rolling_putt)
+    assert putt_targets == [("gspro-1", True, "")]
+
     out_of_range = ShotData(**{**base, "speed": 230.0, "reconstruction_mode": "STEREO"})
     targets = mgr.connected_targets_for_shot(out_of_range)
     assert len(targets) == 1

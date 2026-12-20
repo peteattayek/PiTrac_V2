@@ -139,18 +139,23 @@ bool IsSingleIntervalSpinAliased(double dt_sec, const SpinGateConfig& gates = {}
 
 // Asymmetric in-plane Z rotation range (deg) for wide search & predictor fallback.
 // Default [-24, +108] deg matches right-handed side-on backspin (+Z toward camera);
-// ComputeCameraSpinZRangeDeg mirrors to [-108, +24] deg for LH or falls back to
-// symmetric [-108, +108] deg when camera viewing axis is near-orthogonal to backspin.
+// rolling/slow putts widen reverse_deg to 55 deg ([-55, +108] RH / [-108, +55] LH).
+// ComputeCameraSpinZRangeDeg mirrors for LH or falls back to symmetric [-fwd, +fwd] deg
+// when camera viewing axis is near-orthogonal to backspin.
+inline constexpr double kDefaultSpinReverseZDeg = 24.0;
+inline constexpr double kRollingPuttSpinReverseZDeg = 55.0;
+inline constexpr double kDefaultSpinForwardZDeg = 108.0;
+
 struct SpinZRangeDeg {
-    double z_min_deg = -24.0;
-    double z_max_deg = 108.0;
+    double z_min_deg = -kDefaultSpinReverseZDeg;
+    double z_max_deg = kDefaultSpinForwardZDeg;
 };
 
 SpinZRangeDeg ComputeCameraSpinZRangeDeg(
     const Mat3d& R_world_from_mid,
     const Vec3d& flight_dir_horiz_world,
-    double reverse_deg = 24.0,
-    double forward_deg = 108.0);
+    double reverse_deg = kDefaultSpinReverseZDeg,
+    double forward_deg = kDefaultSpinForwardZDeg);
 
 bool IsSpinZAngleInRange(double z_deg, const SpinZRangeDeg& range);
 

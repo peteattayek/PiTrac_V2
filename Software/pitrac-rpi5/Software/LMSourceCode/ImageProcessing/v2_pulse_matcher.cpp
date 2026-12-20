@@ -297,7 +297,9 @@ double FitMinUpwardBounceZRmsMm(
     return best_rms;
 }
 
-bool EvaluateInteriorBounce(
+enum class BounceEvidence { kNone, kInconclusive, kConfirmed };
+
+BounceEvidence EvaluateInteriorBounce(
     const std::vector<Vec3d>& obs,
     const std::vector<double>& dt_s,
     double z0_ballistic,
@@ -311,7 +313,7 @@ bool EvaluateInteriorBounce(
     z_rms_ballistic_mm_out = Compute1DZBallisticRmsMm(obs, dt_s, z0_ballistic, vz0_ballistic, gravity_mps2);
     max_upward_vz_jump_mps_out = 0.0;
     z_rms_bounce_mm_out = std::numeric_limits<double>::infinity();
-    if (n < 3u) return false;
+    if (n < 3u) return BounceEvidence::kNone;
 
     std::vector<double> vz_corr;
     std::vector<double> vz_raw;
@@ -343,7 +345,7 @@ bool EvaluateInteriorBounce(
     const bool is_flat_roll =
         (z_rms_linear_mm <= std::max(0.4, 0.4 * pos_unc)) && (max_raw_jump < 0.15);
     if (is_flat_roll) {
-        return false;
+        return BounceEvidence::kNone;
     }
 
     const double min_bal_rms_mm = (n >= 4u)
@@ -354,12 +356,24 @@ bool EvaluateInteriorBounce(
         : 0.35;
     const double min_fit_dvz_mps = (n >= 4u) ? 0.55 : min_jump_mps;
     const double min_improve_mm = (n >= 4u) ? 0.6 : 0.8;
+    const double min_linear_improve_mm = std::max(0.4, 0.4 * pos_unc);
     z_rms_bounce_mm_out = FitMinUpwardBounceZRmsMm(obs, dt_s, gravity_mps2, min_fit_dvz_mps);
 
-    return z_rms_ballistic_mm_out >= min_bal_rms_mm &&
-           max_upward_vz_jump_mps_out >= min_jump_mps &&
-           z_rms_bounce_mm_out <= 0.35 * z_rms_ballistic_mm_out &&
-           (z_rms_ballistic_mm_out - z_rms_bounce_mm_out) >= min_improve_mm;
+    // A genuine physical upward bounce must beat both the airborne parabola and a straight
+    // linear Z(t) roll by a real margin. On 8-12 frame 87 fps rolling movies, sub-mm stereo Z
+    // jitter can create >0.15 m/s pairwise raw vz spread while linear Z still fits far better
+    // than a single-hinge bounce (which carries -0.5*g*t^2 sag on both halves).
+    const bool beats_linear_roll =
+        (z_rms_bounce_mm_out < 0.75 * z_rms_linear_mm) &&
+        ((z_rms_linear_mm - z_rms_bounce_mm_out) >= min_linear_improve_mm);
+
+    const bool beats_ballistic =
+        z_rms_ballistic_mm_out >= min_bal_rms_mm &&
+        max_upward_vz_jump_mps_out >= min_jump_mps &&
+        z_rms_bounce_mm_out <= 0.35 * z_rms_ballistic_mm_out &&
+        (z_rms_ballistic_mm_out - z_rms_bounce_mm_out) >= min_improve_mm;
+    if (!beats_ballistic) return BounceEvidence::kNone;
+    return beats_linear_roll ? BounceEvidence::kConfirmed : BounceEvidence::kInconclusive;
 }
 
 double ComputeXYBallisticRmsMm(
@@ -375,6 +389,161 @@ double ComputeXYBallisticRmsMm(
         sq += dx * dx + dy * dy;
     }
     return std::sqrt(sq / static_cast<double>(n)) * 1000.0;
+}
+
+struct RollingDecelFit {
+    bool accepted = false;
+    Vec3d p0_xy_m = {0.0, 0.0, 0.0};
+    Vec3d v0_xy_mps = {0.0, 0.0, 0.0};
+    double v0_mps = 0.0;
+    double a_along_mps2 = 0.0;
+    double xy_rms_mm = std::numeric_limits<double>::infinity();
+};
+
+// Constrained along-track constant-deceleration model for long mat-rolling putts:
+//   s(t) = s0 + v_s0*t + 0.5*a_along*t^2  with a_along in [-8.0, 0.0] m/s^2, v_s0 > 0, v(T) >= 0
+//   c(t) = c0 + v_c*t                      (cross-track linear)
+// Recovers initial launch speed v0 at t = 0 and keeps long 100-150 ms putts within residual gates.
+RollingDecelFit FitRollingHorizontalDecel(
+    const std::vector<Vec3d>& obs,
+    const std::vector<double>& dt_s,
+    const CandidateFit& linear_fit,
+    double xy_rms_const_mm) {
+
+    constexpr double kMinDecelSpanSec = 0.040;
+    constexpr double kMinTurfAccelMps2 = -8.0;
+    constexpr double kMaxDecelRmsRatio = 0.85;
+    constexpr double kMinDecelRmsImproveMm = 0.15;
+
+    RollingDecelFit out{};
+    const size_t n = obs.size();
+    if (n < 4u || dt_s.size() != n || !std::isfinite(xy_rms_const_mm)) {
+        return out;
+    }
+    const double t0 = dt_s.front();
+    const double T_s = dt_s.back() - t0;
+    if (!std::isfinite(T_s) || T_s < kMinDecelSpanSec) {
+        return out;
+    }
+
+    const double vx_lin = linear_fit.v0_mps[0];
+    const double vy_lin = linear_fit.v0_mps[1];
+    const double horiz_lin = std::hypot(vx_lin, vy_lin);
+    if (!std::isfinite(horiz_lin) || horiz_lin <= 1e-6) {
+        return out;
+    }
+
+    const double ux = vx_lin / horiz_lin;
+    const double uy = vy_lin / horiz_lin;
+    const double wx = -uy;
+    const double wy = ux;
+
+    std::vector<double> s(n, 0.0);
+    std::vector<double> c(n, 0.0);
+    double ATA[3][3]{};
+    double ATb[3]{};
+    double sum_t = 0.0, sum_tt = 0.0, sum_c = 0.0, sum_tc = 0.0;
+
+    for (size_t i = 0; i < n; ++i) {
+        const double t = dt_s[i] - t0;
+        const double tau = t / T_s;
+        s[i] = obs[i][0] * ux + obs[i][1] * uy;
+        c[i] = obs[i][0] * wx + obs[i][1] * wy;
+        const double phi[3] = {1.0, tau, tau * tau};
+        for (int r = 0; r < 3; ++r) {
+            ATb[r] += phi[r] * s[i];
+            for (int col = 0; col < 3; ++col) {
+                ATA[r][col] += phi[r] * phi[col];
+            }
+        }
+        sum_t += t;
+        sum_tt += t * t;
+        sum_c += c[i];
+        sum_tc += t * c[i];
+    }
+
+    double beta[3]{};
+    if (!Solve3x3(ATA, ATb, beta)) {
+        return out;
+    }
+    const double dn = static_cast<double>(n);
+    const double det_lin = dn * sum_tt - sum_t * sum_t;
+    if (det_lin <= 1e-18) {
+        return out;
+    }
+
+    double s0 = beta[0];
+    double vs0 = beta[1] / T_s;
+    double a_along = 2.0 * beta[2] / (T_s * T_s);
+
+    // Unconstrained acceleration (>= 0) is non-physical for turf friction; fall back to constant velocity.
+    if (!std::isfinite(a_along) || a_along >= 0.0) {
+        return out;
+    }
+    if (a_along < kMinTurfAccelMps2) {
+        a_along = kMinTurfAccelMps2;
+        double sum_sa = 0.0, sum_tsa = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double t = dt_s[i] - t0;
+            const double sa = s[i] - 0.5 * a_along * t * t;
+            sum_sa += sa;
+            sum_tsa += t * sa;
+        }
+        s0 = (sum_tt * sum_sa - sum_t * sum_tsa) / det_lin;
+        vs0 = (dn * sum_tsa - sum_t * sum_sa) / det_lin;
+    }
+    if (vs0 < -a_along * T_s) {
+        // The optimum lies on the stopping boundary v(T) = 0. Refit the
+        // intercept and slope on s = s0 + v0 * (t - t^2/(2T)), rather than
+        // discarding a near-stop for a tiny negative terminal-speed error.
+        double sum_u = 0.0, sum_uu = 0.0, sum_s = 0.0, sum_us = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double t = dt_s[i] - t0;
+            const double u = t * (1.0 - 0.5 * t / T_s);
+            sum_u += u;
+            sum_uu += u * u;
+            sum_s += s[i];
+            sum_us += u * s[i];
+        }
+        const double det_stop = dn * sum_uu - sum_u * sum_u;
+        if (det_stop <= 1e-18) return out;
+        const double stop_speed = (dn * sum_us - sum_u * sum_s) / det_stop;
+        a_along = std::max(kMinTurfAccelMps2, -stop_speed / T_s);
+        vs0 = -a_along * T_s;
+        s0 = (sum_s - vs0 * sum_u) / dn;
+    }
+
+    const double c0 = (sum_tt * sum_c - sum_t * sum_tc) / det_lin;
+    const double vc = (dn * sum_tc - sum_t * sum_c) / det_lin;
+    const double v0 = std::hypot(vs0, vc);
+    if (!std::isfinite(s0) || !std::isfinite(vs0) || !std::isfinite(c0) || !std::isfinite(vc) ||
+        !std::isfinite(v0) || vs0 <= 0.0 || v0 <= 0.2 || v0 >= 130.0) {
+        return out;
+    }
+
+    double sq = 0.0;
+    for (size_t i = 0; i < n; ++i) {
+        const double t = dt_s[i] - t0;
+        const double s_pred = s0 + vs0 * t + 0.5 * a_along * t * t;
+        const double c_pred = c0 + vc * t;
+        const double dx = (s_pred * ux + c_pred * wx) - obs[i][0];
+        const double dy = (s_pred * uy + c_pred * wy) - obs[i][1];
+        sq += dx * dx + dy * dy;
+    }
+    const double xy_rms_mm = std::sqrt(sq / dn) * 1000.0;
+    if (!std::isfinite(xy_rms_mm) ||
+        !(xy_rms_mm < kMaxDecelRmsRatio * xy_rms_const_mm &&
+          (xy_rms_const_mm - xy_rms_mm) >= kMinDecelRmsImproveMm)) {
+        return out;
+    }
+
+    out.accepted = true;
+    out.p0_xy_m = {s0 * ux + c0 * wx, s0 * uy + c0 * wy, 0.0};
+    out.v0_xy_mps = {vs0 * ux + vc * wx, vs0 * uy + vc * wy, 0.0};
+    out.v0_mps = v0;
+    out.a_along_mps2 = a_along;
+    out.xy_rms_mm = xy_rms_mm;
+    return out;
 }
 
 }  // namespace
@@ -479,35 +648,43 @@ PulseMatchResult MatchPulsesPhysical3D(
     FitLinearZ(observations_world_m, dt_s, z0_lin, vz_lin, out.z_rms_linear_mm);
     const double T_s = span_us * 1e-6;
     const double gravity_drop_mm = 0.5 * cfg.gravity_mps2 * T_s * T_s * 1000.0;
+    out.gravity_drop_mm = gravity_drop_mm;
     const double horiz = std::hypot(best.v0_mps[0], best.v0_mps[1]);
     const bool mat_roll = n >= 3u && gravity_drop_mm >= cfg.min_roll_gravity_drop_mm &&
         out.z_rms_linear_mm <= 0.5 * out.z_rms_ballistic_mm &&
         (out.z_rms_ballistic_mm - out.z_rms_linear_mm) >= 0.4 &&
         std::abs(vz_lin) <= std::max(0.15, 0.05 * horiz);
 
-    // A flat 87 fps putt can exceed 4 mm RMS solely from fitting free fall.
-    // Only when the frames fix the assignment independently of that fit, gate
-    // the rolling model's actual 3D residual. Keep the bounce veto below.
-    const bool frame_resolved_roll = mat_roll && assignments.size() == 1u &&
-        observations.front().frame_index != observations.back().frame_index;
-    if (frame_resolved_roll && !(horiz > 0.2 && horiz < 130.0)) {
+    const double xy_rms_const_mm = ComputeXYBallisticRmsMm(observations_world_m, dt_s, best);
+    const RollingDecelFit roll_decel = mat_roll
+        ? FitRollingHorizontalDecel(observations_world_m, dt_s, best, xy_rms_const_mm)
+        : RollingDecelFit{};
+
+    // A flat 87 fps putt can exceed 4 mm RMS solely from fitting free fall or constant XY speed.
+    // A unique multi-frame assignment or a complete >=4-point pulse train
+    // fixes timing independently of the fit. Preserve the conservative gate
+    // for competing assignments and the separate bounce veto below.
+    const bool resolved_roll = mat_roll && assignments.size() == 1u &&
+        (n >= 4u || observations.front().frame_index != observations.back().frame_index);
+    const double roll_horiz_speed = roll_decel.accepted ? roll_decel.v0_mps : horiz;
+    if (resolved_roll && !(roll_horiz_speed > 0.2 && roll_horiz_speed < 130.0)) {
         // Do not let the gravity term in the discarded airborne fit supply
         // the minimum speed for a stationary object seen in every frame.
         out.status = PulseMatchStatus::kResidualTooHigh;
         out.reason = "No physically plausible rolling speed";
         return out;
     }
-    const double model_rms_mm = frame_resolved_roll
-        ? std::hypot(ComputeXYBallisticRmsMm(observations_world_m, dt_s, best), out.z_rms_linear_mm)
+    const double xy_rms_roll_mm = roll_decel.accepted ? roll_decel.xy_rms_mm : xy_rms_const_mm;
+    const double model_rms_mm = resolved_roll
+        ? std::hypot(xy_rms_roll_mm, out.z_rms_linear_mm)
         : best.rms_mm;
     if (model_rms_mm > cfg.max_rms_residual_mm) {
         if (n >= 3u) {
-            const double xy_rms_mm = ComputeXYBallisticRmsMm(observations_world_m, dt_s, best);
             double z_bal = 0.0, jump = 0.0, z_bounce = 0.0;
-            if (xy_rms_mm <= cfg.max_rms_residual_mm &&
+            if (xy_rms_const_mm <= cfg.max_rms_residual_mm &&
                 EvaluateInteriorBounce(observations_world_m, dt_s, best.p0_m[2], best.v0_mps[2],
                                        cfg.gravity_mps2, cfg.position_uncertainty_mm,
-                                       z_bal, jump, z_bounce) &&
+                                       z_bal, jump, z_bounce) == BounceEvidence::kConfirmed &&
                 z_bounce <= cfg.max_rms_residual_mm) {
                 out.z_rms_ballistic_mm = z_bal;
                 out.max_upward_vz_jump_mps = jump;
@@ -523,8 +700,8 @@ PulseMatchResult MatchPulsesPhysical3D(
         }
         out.status = PulseMatchStatus::kResidualTooHigh;
         out.rms_residual_mm = model_rms_mm;
-        out.reason = frame_resolved_roll ? "Rolling 3D RMS residual exceeds gate"
-                                         : "Best ballistic 3D RMS residual exceeds gate";
+        out.reason = resolved_roll ? "Rolling 3D RMS residual exceeds gate"
+                                   : "Best ballistic 3D RMS residual exceeds gate";
         return out;
     }
 
@@ -564,14 +741,15 @@ PulseMatchResult MatchPulsesPhysical3D(
         return out;
     }
 
+    bool uncertain_rebound = false;
     if (n >= 3u) {
         double z_bal = 0.0, jump = 0.0, z_bounce = 0.0;
-        const bool bounced = EvaluateInteriorBounce(
+        const auto evidence = EvaluateInteriorBounce(
             observations_world_m, dt_s, best.p0_m[2], best.v0_mps[2],
             cfg.gravity_mps2, cfg.position_uncertainty_mm, z_bal, jump, z_bounce);
         out.max_upward_vz_jump_mps = jump;
         out.z_rms_bounce_mm = z_bounce;
-        if (bounced) {
+        if (evidence == BounceEvidence::kConfirmed) {
             out.trajectory_model = TrajectoryModel::kBounceOrImpulse;
             out.status = PulseMatchStatus::kNonBallisticBounce;
             out.kinematics_valid = false;
@@ -580,6 +758,11 @@ PulseMatchResult MatchPulsesPhysical3D(
             out.reason = "Non-ballistic interior upward bounce/impulse detected";
             return out;
         }
+        // Missing the frame of contact can hide a real rebound below the
+        // absolute improvement margin. Don't promote a rejected flight fit
+        // to a verified putt unless the rolling model fits at least as well.
+        uncertain_rebound = evidence == BounceEvidence::kInconclusive &&
+            (!mat_roll || z_bounce < out.z_rms_linear_mm);
     }
 
     out.kinematics_valid = true;
@@ -598,17 +781,31 @@ PulseMatchResult MatchPulsesPhysical3D(
         const double vla_lin_deg = std::atan2(vz_lin, horiz) * (180.0 / kPi);
         const double vla_gravity_shift_deg = std::abs(out.vla_deg - vla_lin_deg);
         if (mat_roll) {
-            out.trajectory_model = TrajectoryModel::kMatRolling;
+            // Keep horizontal estimates consistent with the fitted residual
+            // even when the vertical evidence is insufficient to publish.
+            out.trajectory_model = uncertain_rebound ? TrajectoryModel::kAmbiguousRollVsFlight
+                                                    : TrajectoryModel::kMatRolling;
             out.vla_supported = false;
-            out.speed_mps = horiz;
+            if (roll_decel.accepted) {
+                out.p0_m[0] = roll_decel.p0_xy_m[0];
+                out.p0_m[1] = roll_decel.p0_xy_m[1];
+                out.velocity_mps[0] = roll_decel.v0_xy_mps[0];
+                out.velocity_mps[1] = roll_decel.v0_xy_mps[1];
+                out.speed_mps = roll_decel.v0_mps;
+                out.along_track_accel_mps2 = roll_decel.a_along_mps2;
+                out.rms_residual_mm = std::hypot(roll_decel.xy_rms_mm, out.z_rms_linear_mm);
+            } else {
+                out.speed_mps = horiz;
+            }
             out.velocity_mps[2] = vz_lin;
-            if (frame_resolved_roll) out.p0_m[2] = z0_lin;
+            out.p0_m[2] = z0_lin;
             out.vla_deg = 0.0;
-        } else if (std::abs(vz_lin) <= std::max(0.25, 0.06 * horiz) &&
+        } else if (uncertain_rebound ||
+                   (std::abs(vz_lin) <= std::max(0.25, 0.06 * horiz) &&
                    (n == 2u || out.z_rms_linear_mm <= std::max(1.5, 1.5 * cfg.position_uncertainty_mm)) &&
                    (n == 2u || (out.z_rms_linear_mm - out.z_rms_ballistic_mm) <
                                    std::max(0.4, 0.5 * cfg.position_uncertainty_mm)) &&
-                   vla_gravity_shift_deg >= 0.5) {
+                   vla_gravity_shift_deg >= 0.5)) {
             out.trajectory_model = TrajectoryModel::kAmbiguousRollVsFlight;
             out.vla_supported = false;
             out.speed_mps = horiz;
@@ -630,8 +827,10 @@ PulseMatchResult MatchPulsesPhysical3D(
         fx /= fnorm;
         fy /= fnorm;
     }
-    const double v_fwd = vx * fx + vy * fy;
-    const double v_right = vx * fy - vy * fx;
+    const double vx_init = out.velocity_mps[0];
+    const double vy_init = out.velocity_mps[1];
+    const double v_fwd = vx_init * fx + vy_init * fy;
+    const double v_right = vx_init * fy - vy_init * fx;
     out.hla_deg = std::atan2(v_right, v_fwd) * (180.0 / kPi);
 
     if (span_us > 1.0) {

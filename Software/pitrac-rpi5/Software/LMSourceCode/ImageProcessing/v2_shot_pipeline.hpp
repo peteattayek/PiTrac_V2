@@ -16,11 +16,14 @@
 #include "v2_pulse_matcher.hpp"
 #include "v2_spin_estimator.hpp"
 
+#include <concepts>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <optional>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace golf_sim::v4 {
@@ -71,34 +74,111 @@ struct SpinUniquenessOutput {
     int distinct_competitors_evaluated = 0;
 };
 
+struct SpinShotHint {
+    TrajectoryModel trajectory_model = TrajectoryModel::kAirborneBallistic;
+    bool allow_wide_forward_roll = false;
+    double reverse_z_deg = kDefaultSpinReverseZDeg;
+    double forward_z_deg = kDefaultSpinForwardZDeg;
+};
+
+// Stateless wrapper accepting either a legacy callable (Args...) or a hint-aware callable
+// (Args..., const SpinShotHint&), plus nullptr / default-empty construction.
+template <typename Ret, typename... Args>
+class SpinHintCallback {
+public:
+    using FullFn = std::function<Ret(Args..., const SpinShotHint&)>;
+    using LegacyFn = std::function<Ret(Args...)>;
+
+    SpinHintCallback() = default;
+    SpinHintCallback(std::nullptr_t) noexcept {}
+    SpinHintCallback(const SpinHintCallback&) = default;
+    SpinHintCallback(SpinHintCallback&&) noexcept = default;
+    SpinHintCallback& operator=(const SpinHintCallback&) = default;
+    SpinHintCallback& operator=(SpinHintCallback&&) noexcept = default;
+    SpinHintCallback& operator=(std::nullptr_t) noexcept {
+        fn_ = nullptr;
+        return *this;
+    }
+
+    SpinHintCallback(FullFn fn) : fn_(std::move(fn)) {}
+    SpinHintCallback(LegacyFn fn) {
+        if (fn) {
+            fn_ = [f = std::move(fn)](Args... args, const SpinShotHint&) -> Ret {
+                return f(std::forward<Args>(args)...);
+            };
+        }
+    }
+
+    template <typename F>
+    requires (!std::same_as<std::remove_cvref_t<F>, SpinHintCallback> &&
+              !std::same_as<std::remove_cvref_t<F>, std::nullptr_t> &&
+              !std::same_as<std::remove_cvref_t<F>, FullFn> &&
+              !std::same_as<std::remove_cvref_t<F>, LegacyFn> &&
+              std::is_invocable_r_v<Ret, F&, Args..., const SpinShotHint&>)
+    SpinHintCallback(F&& f) {
+        if constexpr (std::is_pointer_v<std::decay_t<F>>) {
+            if (f == nullptr) return;
+        }
+        fn_ = std::forward<F>(f);
+    }
+
+    template <typename F>
+    requires (!std::same_as<std::remove_cvref_t<F>, SpinHintCallback> &&
+              !std::same_as<std::remove_cvref_t<F>, std::nullptr_t> &&
+              !std::same_as<std::remove_cvref_t<F>, FullFn> &&
+              !std::same_as<std::remove_cvref_t<F>, LegacyFn> &&
+              !std::is_invocable_r_v<Ret, F&, Args..., const SpinShotHint&> &&
+              std::is_invocable_r_v<Ret, F&, Args...>)
+    SpinHintCallback(F&& f) {
+        if constexpr (std::is_pointer_v<std::decay_t<F>>) {
+            if (f == nullptr) return;
+        }
+        fn_ = [fn = std::forward<F>(f)](Args... args, const SpinShotHint&) mutable -> Ret {
+            return fn(std::forward<Args>(args)...);
+        };
+    }
+
+    explicit operator bool() const noexcept { return static_cast<bool>(fn_); }
+
+    Ret operator()(Args... args, const SpinShotHint& hint = {}) const {
+        return fn_(std::forward<Args>(args)..., hint);
+    }
+
+private:
+    FullFn fn_;
+};
+
 // Callback invoked by V2ShotPipeline to predict same-camera rotation R_mid between
 // two observations on the SAME camera using continuous double-precision view offsets.
-using SameCameraSpinPredictFn = std::function<SpinPredictionOutput(
-    CameraRole role,
-    const BallDetection2D& det1,
-    const BallDetection2D& det2,
-    const Vec3d& view_offset_1_deg,
-    const Vec3d& view_offset_2_deg)>;
+using SameCameraSpinPredictFn = SpinHintCallback<
+    SpinPredictionOutput,
+    CameraRole,
+    const BallDetection2D&,
+    const BallDetection2D&,
+    const Vec3d&,
+    const Vec3d&>;
 
 // Optional C4 Pass-2 wide spherical fallback callback accepting an optional peer-camera
 // 3D-projected midpoint rotation seed (nullptr for initial unseeded wide search).
-using SameCameraSpinWidePredictFn = std::function<SpinPredictionOutput(
-    CameraRole role,
-    const BallDetection2D& det1,
-    const BallDetection2D& det2,
-    const Vec3d& view_offset_1_deg,
-    const Vec3d& view_offset_2_deg,
-    const Mat3d* seed_R_mid)>;
+using SameCameraSpinWidePredictFn = SpinHintCallback<
+    SpinPredictionOutput,
+    CameraRole,
+    const BallDetection2D&,
+    const BallDetection2D&,
+    const Vec3d&,
+    const Vec3d&,
+    const Mat3d*>;
 
 // Optional Guard-C lightweight wide uniqueness check around a Stage-1 solo candidate.
-using SameCameraSpinUniquenessFn = std::function<SpinUniquenessOutput(
-    CameraRole role,
-    const BallDetection2D& det1,
-    const BallDetection2D& det2,
-    const Vec3d& view_offset_1_deg,
-    const Vec3d& view_offset_2_deg,
-    const Mat3d& candidate_R_mid,
-    float candidate_score)>;
+using SameCameraSpinUniquenessFn = SpinHintCallback<
+    SpinUniquenessOutput,
+    CameraRole,
+    const BallDetection2D&,
+    const BallDetection2D&,
+    const Vec3d&,
+    const Vec3d&,
+    const Mat3d&,
+    float>;
 
 // Optional Tier-2 batch surface-correlation scorer for a same-camera pair (det1, det2).
 using SameCameraSpinBatchScoreFn = std::function<std::vector<float>(

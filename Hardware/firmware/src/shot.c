@@ -2603,25 +2603,32 @@ static void step_analysing(void) {
                             s_cfg.pattern_mode == STROBE_PAT_SHORT) &&
                            !s_cur.refined.speed_valid &&
                            (s_cur.refined.quality & (DQ_NO_ADC | DQ_RING_LAPPED)) == 0u) {
-                    if ((s_cur.refined.quality & DQ_WINDOW_CLIP) != 0u &&
+                    const bool win_clip = (s_cur.refined.quality & DQ_WINDOW_CLIP) != 0u;
+                    const bool short_slow = (!win_clip &&
+                                             s_cfg.pattern_mode == STROBE_PAT_SHORT &&
+                                             s_cur.det_ev.cmp_transit_us >= 5000u);
+                    const float path_mm = detect_path_mm();
+                    if ((win_clip || short_slow) &&
                         s_cur.det_ev.cmp_transit_us > 0u &&
-                        detect_path_mm() > 0.0f) {
-                        // 1.73/1.74/1.75: Genuinely unsaturated (KNOWN_CLEAN) slow putt exceeded
-                        // the 30.72 ms ARMED snapshot ring; route via Schmitt transit width
-                        // to the putter schedule (87 fps movie in piv_mode=1, 6-pulse in piv_mode=0).
-                        const float v_cmp = (detect_path_mm() * 1000.0f) /
+                        path_mm > 0.0f) {
+                        // 1.73/1.74/1.75/1.81: Genuinely unsaturated (KNOWN_CLEAN) slow putt --
+                        // either exceeding the 30.72 ms ARMED snapshot ring (DQ_WINDOW_CLIP) or
+                        // non-clipped in SHORT mode with cmp_transit_us >= 5 ms -- routes via
+                        // Schmitt transit width to the putter schedule (87 fps movie in
+                        // piv_mode=1, 6-pulse in piv_mode=0). Keep WINDOW_CLIP_PUTTER distinct.
+                        const float v_cmp = (path_mm * 1000.0f) /
                                             (float)s_cur.det_ev.cmp_transit_us;
                         if (isfinite(v_cmp) &&
                             v_cmp >= s_proto.putter_vmin * 0.4f &&
                             v_cmp < s_proto.putter_vmax) {
                             low_putt = true;
-                            window_clip_putt = true;
+                            window_clip_putt = win_clip;
                             v_cmp_putt = v_cmp < STROBE_PIV_V_MIN_MPS ? STROBE_PIV_V_MIN_MPS : v_cmp;
                         }
-                    } else if (s_cfg.pattern_mode == STROBE_PAT_SHORT &&
-                               (s_cur.refined.quality & DQ_WINDOW_CLIP) == 0u &&
-                               s_cur.det_ev.cmp_transit_us >= 5000u) {
-                        // 1.75/1.80 (FW-2): Non-clipped slow wedge-chip fallback in SHORT mode.
+                    }
+                    if (short_slow && !low_putt) {
+                        // 1.75/1.80/1.81 (FW-2): Non-clipped slow wedge-chip fallback in SHORT mode
+                        // (also keeps SHORT @ 10 m/s for path<=0 or < 0.4*putter_vmin slow drift).
                         bool chip_ok = false;
                         if (s_proto.piv_mode != 0u) {
                             chip_ok = plan_piv_auto(false, 10.0f, &s_cur.profile, &s_cur.frame_plan);

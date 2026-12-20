@@ -4415,7 +4415,8 @@ void TestPhase2ClusterAReplayAmbiguityBounceRollAndVelRef() {
         CHECK(!res_roll.vla_supported, "Rolling putt MUST withhold VLA");
         CHECK_NEAR(res_roll.speed_mps, std::hypot(2.0, 0.05), 0.02, "Rolling putt horizontal speed expected");
 
-        // End-to-end stereo pipeline marks rolling putt publish_eligible=false & validity.vla=false
+        // Option 1A: 4-point live stereo MAT_ROLLING putt (n >= 4, gravity_drop >= 4 mm,
+        // z_rms_linear <= 1.0 mm, speed in (0.2, 8.0] m/s) publishes with vla=0.0!
         JoinedShotBundle rb{};
         rb.event_key = "s1:q2:roll";
         rb.outcome = JoinOutcome::kJoinedClean;
@@ -4436,10 +4437,12 @@ void TestPhase2ClusterAReplayAmbiguityBounceRollAndVelRef() {
             rd1.push_back(pr.second);
         }
         const V2ProcessedShot rshot = ProcessJoinedShotBundle(rb, rig, rd0, rd1);
-        CHECK(rshot.admissible && !rshot.publish_eligible &&
+        CHECK(rshot.admissible && rshot.publish_eligible &&
               rshot.trajectory_model == TrajectoryModel::kMatRolling &&
-              rshot.validity.speed && rshot.validity.hla && !rshot.validity.vla && !rshot.vla_deg.has_value(),
-              "Stereo rolling putt must withhold VLA & block simulator publish_eligible");
+              rshot.validity.speed && rshot.validity.hla && rshot.validity.vla &&
+              rshot.vla_deg.has_value() && *rshot.vla_deg == 0.0 &&
+              rshot.reason == "MAT_ROLLING_PUTT_SOLVED",
+              "Verified 4-pt live stereo rolling putt must publish with vla=0.0 under Option 1A");
 
         // 3b. Genuine +2.0 deg low airborne chip over [65, 95, 145] ms stays kAirborneBallistic!
         std::vector<ScheduledPulse> air_pulses = {
@@ -9507,14 +9510,17 @@ void TestMultiFramePipelineBgSubSpinArchiveAndTier2G1() {
             putt_bundle, rig, det0, det1, {}, putt_p1);
         const std::pair<uint8_t, uint8_t> want_p0_p1{static_cast<uint8_t>(0u), static_cast<uint8_t>(1u)};
         CHECK(putt_shot.admissible &&
+              putt_shot.publish_eligible &&
               putt_shot.matched_stereo_points == 6u &&
               putt_shot.pulse_status == PulseMatchStatus::kMatchedExact &&
               putt_shot.trajectory_model == TrajectoryModel::kMatRolling &&
+              putt_shot.validity.vla && putt_shot.vla_deg.has_value() && *putt_shot.vla_deg == 0.0 &&
+              putt_shot.reason == "MAT_ROLLING_PUTT_SOLVED" &&
               putt_shot.speed_mps.has_value() && std::abs(*putt_shot.speed_mps - 2.80) < 0.05 &&
               !putt_spin_order.empty() && putt_spin_order[0] == want_p0_p1 &&
               putt_shot.validity.spin && putt_shot.spin_source == "PASS1_STEREO_AGREED" &&
               putt_shot.back_spin_rpm.has_value() && std::abs(*putt_shot.back_spin_rpm - (-1253)) <= 30,
-              "7-frame 87 fps putt movie must lock 6/6 trajectory at 2.8 m/s and (P0, P1) ~-1253 RPM forward roll spin");
+              "7-frame 87 fps putt movie must lock 6/6 trajectory at 2.8 m/s, publish vla=0.0, and lock (P0, P1) ~-1253 RPM forward roll spin");
 
         // FW movie: first two rises at 0/3000 us, then 100 us after each
         // 11500 us frame opens (hold0=50 us, gap=100 us). Both the default
@@ -9548,10 +9554,16 @@ void TestMultiFramePipelineBgSubSpinArchiveAndTier2G1() {
             for (const bool stereo : {true, false}) {
                 const auto result = ProcessJoinedShotBundle(
                     putt_bundle, rig, det0, stereo ? det1 : std::vector<BallDetection2D>{}, {}, {});
-                CHECK(result.admissible && !result.publish_eligible && !result.validity.vla &&
+                CHECK(result.admissible &&
+                      result.trajectory_model == TrajectoryModel::kMatRolling &&
+                      result.publish_eligible == stereo &&
+                      result.validity.vla == stereo &&
+                      (stereo ? (result.vla_deg.has_value() && *result.vla_deg == 0.0 &&
+                                 result.reason == "MAT_ROLLING_PUTT_SOLVED")
+                              : !result.vla_deg.has_value()) &&
                       result.validity.hla == stereo && result.validity.speed && result.speed_mps &&
                       std::abs(*result.speed_mps - 2.0) < 1e-6,
-                      "Movie roll must retain 2 m/s speed and withhold VLA: " + result.reason);
+                      "Movie roll must publish stereo vla=0.0 and withhold monocular VLA: " + result.reason);
             }
             obs[5].world_m[0] += 0.025;
             CHECK(!MatchPulsesPhysical3D(obs, pulses).kinematics_valid,
@@ -9680,6 +9692,683 @@ void TestMultiFramePipelineBgSubSpinArchiveAndTier2G1() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 37. Option 1A Full Multi-Frame Putting Support
+//     (Flat-Roll Bounce Separation, Decel v0, Widened Spin Z-Range, Live Publish)
+// ---------------------------------------------------------------------------
+void TestOption1AMultiFramePuttingSupport() {
+    constexpr double kRpmToRad = 2.0 * kPi / 60.0;
+    StereoRigCalibration rig{};
+    rig.cam0.fx = rig.cam0.fy = 2400.0;
+    rig.cam0.cx = 800.0;
+    rig.cam0.cy = 700.0;
+    rig.cam0.width = 1600;
+    rig.cam0.height = 1400;
+    rig.cam0.validated = true;
+    rig.cam1 = rig.cam0;
+    rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+    rig.t_world_cam0 = {0.0, -0.70, 0.20};
+    rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+    rig.t_10 = {0.0, 0.18, 0.0};
+    rig.world_registered = true;
+    const Mat3d R_c0_w = MatTranspose(rig.R_world_from_cam0);
+    const Mat3d R_wc1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+    const Mat3d R_c1_w = MatTranspose(R_wc1);
+    const Vec3d shift1 = MatMulVec(R_wc1, rig.t_10);
+    const Vec3d t_w_cam1 = {
+        rig.t_world_cam0[0] - shift1[0],
+        rig.t_world_cam0[1] - shift1[1],
+        rig.t_world_cam0[2] - shift1[2],
+    };
+
+    auto project_det = [](const CameraIntrinsics& intr, const Mat3d& R_cw, const Vec3d& t_wc,
+                          const Vec3d& pw, uint8_t fi) -> BallDetection2D {
+        const Vec3d d = {pw[0] - t_wc[0], pw[1] - t_wc[1], pw[2] - t_wc[2]};
+        const Vec3d pc = MatMulVec(R_cw, d);
+        const Vec2d uv = ProjectDistortedPixel(intr, pc);
+        BallDetection2D det{};
+        det.cx_px = uv[0];
+        det.cy_px = uv[1];
+        det.radius_px = intr.fx * 0.021335 / pc[2];
+        det.confidence = 0.94f;
+        det.texture_score = 0.85;
+        det.blur_px = 1.5;
+        det.frame_index = fi;
+        return det;
+    };
+
+    auto world_omega_to_R_mid = [&](CameraRole role, const Vec3d& p1_w, const Vec3d& p2_w,
+                                    const Vec3d& omega_w, double dt_s) -> Mat3d {
+        const Mat3d& R_wc = (role == CameraRole::kCam0) ? rig.R_world_from_cam0 : R_wc1;
+        const Mat3d& R_cw = (role == CameraRole::kCam0) ? R_c0_w : R_c1_w;
+        const Vec3d& t_wc = (role == CameraRole::kCam0) ? rig.t_world_cam0 : t_w_cam1;
+        const Vec3d p1_c = MatMulVec(R_cw, {p1_w[0] - t_wc[0], p1_w[1] - t_wc[1], p1_w[2] - t_wc[2]});
+        const Vec3d p2_c = MatMulVec(R_cw, {p2_w[0] - t_wc[0], p2_w[1] - t_wc[1], p2_w[2] - t_wc[2]});
+        const Mat3d R_wm = MatMul(R_wc, BuildCameraFromMidSpinBasis(p1_c, p2_c));
+        const Mat3d R_w = RodriguesExp({omega_w[0] * dt_s, omega_w[1] * dt_s, omega_w[2] * dt_s});
+        return MatMul(MatMul(MatTranspose(R_wm), R_w), R_wm);
+    };
+
+    // --- Part 1: q10_g10-modeled 11-frame 103.75 ms flat decelerating putt ---
+    // v0 = 2.42 m/s, a_along = -3.1 m/s^2, HLA = +2.0 deg, +/-0.4 mm Z jitter creating
+    // pairwise raw vz jump ~ 0.17 m/s (> legacy 0.15 m/s gate) and z_rms_linear ~ 0.34 mm.
+    {
+        const double rises_us[11] = {
+            0.0, 3000.0, 11750.0, 23250.0, 34750.0, 46250.0,
+            57750.0, 69250.0, 80750.0, 92250.0, 103750.0,
+        };
+        // Alternating +/-0.4 mm Z jitter across 8.75-11.5 ms steps:
+        // seg(1->2): (-0.4 - +0.4)/0.00875 = -0.0914 m/s, seg(2->3): (+0.45 - -0.4)/0.0115 = +0.0739 m/s
+        // => max_raw_jump = 0.1653 m/s > 0.15 m/s, while z_rms_linear ~ 0.35 mm << z_rms_bounce!
+        const double z_jitter_m[11] = {
+            -0.00020, +0.00040, -0.00040, +0.00045, -0.00035, +0.00030,
+            -0.00035, +0.00040, -0.00030, +0.00035, -0.00025,
+        };
+        const double v0_true = 2.42;
+        const double a_true = -3.10;
+        const double hla_rad = 2.0 * kPi / 180.0;  // +2 deg right -> dir = (cos, -sin) for RH (+X target)
+        const double ux = std::cos(hla_rad);
+        const double uy = -std::sin(hla_rad);
+
+        std::vector<ScheduledPulse> pulses;
+        std::vector<PulseMatchObservation> obs;
+        std::vector<BallDetection2D> det0, det1;
+        for (uint8_t f = 0; f < 11u; ++f) {
+            const double t_us = rises_us[f];
+            const double t = t_us * 1e-6;
+            const double s = v0_true * t + 0.5 * a_true * t * t;
+            const Vec3d pw = {-0.15 + s * ux, s * uy, 0.021335 + z_jitter_m[f]};
+            pulses.push_back(ScheduledPulse{f, t_us, 25.0, t_us + 25.0 <= kAdcWatchWindowV175Us, f});
+            obs.push_back(PulseMatchObservation{pw, f});
+            det0.push_back(project_det(rig.cam0, R_c0_w, rig.t_world_cam0, pw, f));
+            det1.push_back(project_det(rig.cam1, R_c1_w, t_w_cam1, pw, f));
+        }
+
+        const PulseMatchResult pm = MatchPulsesPhysical3D(obs, pulses);
+        CHECK(pm.kinematics_valid && pm.status == PulseMatchStatus::kMatchedExact &&
+              pm.trajectory_model == TrajectoryModel::kMatRolling &&
+              pm.gravity_drop_mm > 50.0 && pm.z_rms_linear_mm <= 0.45 &&
+              std::isfinite(pm.z_rms_bounce_mm) && pm.z_rms_bounce_mm > pm.z_rms_linear_mm &&
+              std::abs(pm.speed_mps - v0_true) < 0.03 &&
+              std::abs(pm.along_track_accel_mps2 - a_true) < 0.20 &&
+              std::abs(pm.hla_deg - 2.0) < 0.10 &&
+              pm.rms_residual_mm < 0.8,
+              "q10_g10 flat decelerating putt must NOT falsely reject as bounce and must recover v0~2.42 m/s, RMS<0.8 mm: " +
+              pm.reason + " spd=" + std::to_string(pm.speed_mps) +
+              " rms=" + std::to_string(pm.rms_residual_mm));
+
+        JoinedShotBundle b{};
+        b.outcome = JoinOutcome::kJoinedClean;
+        b.generation = 10;
+        b.event_key = "s180:q10:g10";
+        b.trigger_kind = TriggerKind::kDetected;
+        b.strobe_mode = StrobeMode::kLive;
+        b.publish_eligible = true;
+        b.report = MakeCleanReport(0x180u, 10u, StrobeMode::kLive, TriggerKind::kDetected);
+        b.report->frame_count = 12;
+        b.report->strobe_frames = 11;
+        b.report->bg_frame_index = static_cast<uint8_t>(11u);
+        b.report->frame_flags = kShotFrameFlagHasBg | kShotFrameFlagMovieMode;
+        b.report->scheduled_pulses = pulses;
+
+        const V2ProcessedShot shot = ProcessJoinedShotBundle(b, rig, det0, det1);
+        CHECK(shot.admissible && shot.publish_eligible &&
+              shot.trajectory_model == TrajectoryModel::kMatRolling &&
+              shot.matched_stereo_points == 11u &&
+              shot.validity.speed && shot.speed_mps.has_value() && std::abs(*shot.speed_mps - v0_true) < 0.03 &&
+              shot.validity.hla && shot.hla_deg.has_value() && std::abs(*shot.hla_deg - 2.0) < 0.15 &&
+              shot.validity.vla && shot.vla_deg.has_value() && *shot.vla_deg == 0.0 &&
+              shot.reason == "MAT_ROLLING_PUTT_SOLVED",
+              "q10_g10 stereo pipeline must solve & publish as MAT_ROLLING_PUTT_SOLVED with vla=0.0");
+
+        const std::string json = SerializeShotResultJson(shot);
+        CHECK(json.find("\"trajectory_model\":\"MAT_ROLLING\"") != std::string::npos &&
+              json.find("\"publish_eligible\":true") != std::string::npos &&
+              json.find("\"launch_angle\":0.0000") != std::string::npos &&
+              json.find("\"vla\":true") != std::string::npos,
+              "Serialized Option 1A MAT_ROLLING JSON must carry launch_angle=0.0000, vla=true, publish_eligible=true");
+
+        // Control: genuine upward bounce inside an 11-frame movie MUST still reject as kNonBallisticBounce!
+        std::vector<PulseMatchObservation> bounce_obs = obs;
+        for (size_t f = 0; f < bounce_obs.size(); ++f) {
+            const double t = rises_us[f] * 1e-6;
+            const double tb = 0.045;
+            const double zb = 0.040 - 0.55 * t - 0.5 * 9.80665 * t * t + ((t > tb) ? 1.15 * (t - tb) : 0.0);
+            bounce_obs[f].world_m[2] = zb;
+        }
+        const PulseMatchResult pm_b = MatchPulsesPhysical3D(bounce_obs, pulses);
+        CHECK(!pm_b.kinematics_valid && pm_b.status == PulseMatchStatus::kNonBallisticBounce &&
+              pm_b.trajectory_model == TrajectoryModel::kBounceOrImpulse,
+              "Genuine 11-frame upward bounce MUST still fail closed as kNonBallisticBounce");
+
+        // Control: 150 ms slow decelerating putt (a=-4.5 m/s^2, v0=1.80 m/s) exceeds 4 mm const-vel RMS
+        // (~4.44 mm) but passes cleanly with the constrained decel model!
+        std::vector<ScheduledPulse> p15;
+        std::vector<PulseMatchObservation> o15;
+        for (uint8_t f = 0; f < 15u; ++f) {
+            const double t_us = (f == 0u) ? 0.0 : ((f == 1u) ? 3000.0 : 250.0 + (f - 1u) * 11500.0);
+            const double t = t_us * 1e-6;
+            const double x = -0.15 + 1.80 * t - 0.5 * 4.5 * t * t;
+            p15.push_back(ScheduledPulse{f, t_us, 25.0, t_us + 25.0 <= kAdcWatchWindowV175Us, f});
+            o15.push_back(PulseMatchObservation{{x, 0.0, 0.021335}, f});
+        }
+        const PulseMatchResult pm15 = MatchPulsesPhysical3D(o15, p15);
+        CHECK(pm15.kinematics_valid && pm15.observed_span_us == 149750.0 &&
+              pm15.trajectory_model == TrajectoryModel::kMatRolling &&
+              std::abs(pm15.speed_mps - 1.80) < 0.02 && pm15.rms_residual_mm < 0.2 &&
+              std::abs(pm15.along_track_accel_mps2 - (-4.5)) < 0.05,
+              "150 ms slow decelerating putt must pass 4 mm residual gate via decel fit and recover v0=1.80 m/s");
+
+        // Six samples from a ball stopping at 100 ms, with 0.05 mm of error at the
+        // last sample. The unconstrained v(T) is -0.00147 m/s; the optimum has v(T)=0.
+        std::vector<ScheduledPulse> stop_p;
+        std::vector<PulseMatchObservation> stop_obs;
+        for (uint8_t f = 0; f < 6u; ++f) {
+            const double t = f * 0.020;
+            stop_p.push_back({f, f * 20000.0, 20.0, f < 2u, f});
+            stop_obs.push_back({{0.60 * t - 3.0 * t * t, 0.0, 0.021335}, f});
+        }
+        stop_obs.back().world_m[0] -= 0.00005;
+        const auto stopped = MatchPulsesPhysical3D(stop_obs, stop_p);
+        CHECK(stopped.kinematics_valid && std::abs(stopped.speed_mps - 0.599517375) < 1e-6 &&
+              std::abs(stopped.velocity_mps[0] + stopped.along_track_accel_mps2 * 0.1) < 1e-9 &&
+              stopped.rms_residual_mm < 0.02,
+              "Constrained stop must recover v0, not mean speed: " + std::to_string(stopped.speed_mps));
+
+        // A full, unique pulse sequence also fixes the assignment in the one-frame overload.
+        std::vector<Vec3d> full_obs;
+        for (const auto& ob : o15) full_obs.push_back(ob.world_m);
+        for (auto& p : p15) p.frame_index = 0;
+        const auto full = MatchPulsesPhysical3D(full_obs, p15);
+        CHECK(full.kinematics_valid && std::abs(full.speed_mps - 1.80) < 0.02 &&
+              full.rms_residual_mm < 0.2 && std::abs(full.p0_m[2] - 0.021335) < 1e-9,
+              "Unique pulse train must gate and report the fitted rolling model: " + full.reason);
+
+        // The -8 m/s² bound must refit the intercept and slope. At 40 ms
+        // the constrained v0 is 1.96 m/s; one microsecond earlier use the mean.
+        for (const double span_us : {39999.0, 40000.0}) {
+            std::vector<ScheduledPulse> ps;
+            std::vector<PulseMatchObservation> pts;
+            for (uint8_t f = 0; f < 5u; ++f) {
+                const double t_us = span_us * f / 4.0;
+                const double t = t_us * 1e-6;
+                ps.push_back({f, t_us, 20.0, f < 3u, f});
+                pts.push_back({{2.0 * t - 5.0 * t * t, 0.0, 0.021335}, f});
+            }
+            const auto fit = MatchPulsesPhysical3D(pts, ps);
+            const bool long_enough = span_us >= 40000.0;
+            CHECK(fit.kinematics_valid && fit.trajectory_model == TrajectoryModel::kMatRolling &&
+                  fit.along_track_accel_mps2 == (long_enough ? -8.0 : 0.0) &&
+                  std::abs(fit.speed_mps - (long_enough ? 1.96 : 1.800005)) < 1e-6,
+                  "Deceleration must respect the inclusive 40 ms and -8 m/s^2 limits");
+        }
+
+        // Control: positive unconstrained acceleration (a > 0 noise) must fall back cleanly to constant velocity!
+        std::vector<ScheduledPulse> p_acc = {
+            {0, 0.0, 20.0, true, 0}, {1, 20000.0, 20.0, true, 1},
+            {2, 40000.0, 20.0, true, 2}, {3, 60000.0, 20.0, true, 3},
+        };
+        std::vector<PulseMatchObservation> o_acc;
+        for (uint8_t f = 0; f < 4u; ++f) {
+            const double t = p_acc[f].NominalMidpointUs() * 1e-6;
+            o_acc.push_back(PulseMatchObservation{{-0.10 + 2.0 * t + 0.5 * 1.5 * t * t, 0.0, 0.021335}, f});
+        }
+        const PulseMatchResult pm_acc = MatchPulsesPhysical3D(o_acc, p_acc);
+        CHECK(pm_acc.kinematics_valid && pm_acc.trajectory_model == TrajectoryModel::kMatRolling &&
+              pm_acc.along_track_accel_mps2 == 0.0,
+              "Unconstrained positive along-track acceleration must fall back to constant velocity");
+    }
+
+    // --- Part 2: Widened forward-roll spin Z-range (3.8 m/s putt over 3,000 us PIV straddle, RH & LH) ---
+    {
+        const Mat3d R_wm0 = MatMul(rig.R_world_from_cam0, SpinSurfaceToOpticalBasis());
+        const Mat3d R_wm1 = MatMul(R_wc1, SpinSurfaceToOpticalBasis());
+        const auto rh_wide0 = ComputeCameraSpinZRangeDeg(R_wm0, {1.0, 0.0, 0.0}, kRollingPuttSpinReverseZDeg);
+        const auto rh_wide1 = ComputeCameraSpinZRangeDeg(R_wm1, {1.0, 0.0, 0.0}, kRollingPuttSpinReverseZDeg);
+        const auto lh_wide0 = ComputeCameraSpinZRangeDeg(R_wm0, {-1.0, 0.0, 0.0}, kRollingPuttSpinReverseZDeg);
+        const auto lh_wide1 = ComputeCameraSpinZRangeDeg(R_wm1, {-1.0, 0.0, 0.0}, kRollingPuttSpinReverseZDeg);
+        const auto rh_def0 = ComputeCameraSpinZRangeDeg(R_wm0, {1.0, 0.0, 0.0});
+        const auto lh_def0 = ComputeCameraSpinZRangeDeg(R_wm0, {-1.0, 0.0, 0.0});
+        CHECK(rh_wide0.z_min_deg == -55.0 && rh_wide0.z_max_deg == 108.0 &&
+              rh_wide1.z_min_deg == -55.0 && rh_wide1.z_max_deg == 108.0 &&
+              lh_wide0.z_min_deg == -108.0 && lh_wide0.z_max_deg == 55.0 &&
+              lh_wide1.z_min_deg == -108.0 && lh_wide1.z_max_deg == 55.0,
+              "Widened rolling putt ComputeCameraSpinZRangeDeg must yield [-55,+108] RH and [-108,+55] LH");
+        CHECK(IsSpinZAngleInRange(-30.6, rh_wide0) && IsSpinZAngleInRange(+30.6, lh_wide0) &&
+              !IsSpinZAngleInRange(-24.5, rh_def0) && !IsSpinZAngleInRange(+24.5, lh_def0),
+              "3.8 m/s rolling Z (-30.6/+30.6 deg) must pass widened range while airborne still rejects +/-24.5 deg");
+
+        // End-to-end 3.8 m/s (8.5 mph) rolling putt over 3,000 us PIV straddle for BOTH RH (+X) and LH (-X)
+        const double v_putt = 3.80;
+        const double roll_rpm = v_putt / 0.021335 * (60.0 / (2.0 * kPi));  // ~1700.8 RPM forward roll
+        const double piv_rises[6] = {0.0, 3000.0, 14500.0, 26000.0, 37500.0, 49000.0};
+        for (const double dir_x : {+1.0, -1.0}) {
+            std::vector<ScheduledPulse> pulses;
+            std::vector<Vec3d> wpts;
+            std::vector<BallDetection2D> det0, det1;
+            for (uint8_t f = 0; f < 6u; ++f) {
+                const double t_us = piv_rises[f];
+                const double t = t_us * 1e-6;
+                const Vec3d pw = {-0.12 * dir_x + dir_x * v_putt * t, 0.0, 0.021335};
+                pulses.push_back(ScheduledPulse{f, t_us, 25.0, t_us + 25.0 <= kAdcWatchWindowV175Us, f});
+                wpts.push_back(pw);
+                det0.push_back(project_det(rig.cam0, R_c0_w, rig.t_world_cam0, pw, f));
+                det1.push_back(project_det(rig.cam1, R_c1_w, t_w_cam1, pw, f));
+            }
+
+            JoinedShotBundle pb{};
+            pb.outcome = JoinOutcome::kJoinedClean;
+            pb.generation = (dir_x > 0.0) ? 21 : 22;
+            pb.event_key = (dir_x > 0.0) ? "opt1a:spin:rh" : "opt1a:spin:lh";
+            pb.trigger_kind = TriggerKind::kDetected;
+            pb.strobe_mode = StrobeMode::kLive;
+            pb.publish_eligible = true;
+            pb.report = MakeCleanReport(0x180u, pb.generation, StrobeMode::kLive, TriggerKind::kDetected);
+            pb.report->frame_count = 7;
+            pb.report->strobe_frames = 6;
+            pb.report->bg_frame_index = static_cast<uint8_t>(6u);
+            pb.report->scheduled_pulses = pulses;
+
+            V2ShotPipelineConfig pcfg{};
+            pcfg.flight_dir_horiz_world = {dir_x, 0.0, 0.0};
+            // Pure forward roll: RH (+X) -> omega along +Y; LH (-X) -> omega along -Y (backspin = -1701 RPM in both!)
+            const Vec3d omega_w = {0.0, dir_x * roll_rpm * kRpmToRad, 0.0};
+
+            // Simulate exact lm_main / v4_replay_cli Z-range gate inside hint-aware Pass-1 & Pass-2 C4 callbacks
+            bool saw_wide_p1 = false;
+            bool saw_wide_c4 = false;
+            auto z_range_for = [&](CameraRole role, const SpinShotHint& hint) -> SpinZRangeDeg {
+                const Mat3d R_wm = (role == CameraRole::kCam0) ? R_wm0 : R_wm1;
+                return ComputeCameraSpinZRangeDeg(
+                    R_wm, pcfg.flight_dir_horiz_world, hint.reverse_z_deg, hint.forward_z_deg);
+            };
+            SameCameraSpinPredictFn p1_cb = [&](CameraRole role, const BallDetection2D& d1, const BallDetection2D& d2,
+                                                const Vec3d&, const Vec3d&, const SpinShotHint& hint) -> SpinPredictionOutput {
+                if (hint.allow_wide_forward_roll && hint.reverse_z_deg == kRollingPuttSpinReverseZDeg) {
+                    saw_wide_p1 = true;
+                }
+                const uint8_t i = d1.frame_index;
+                const uint8_t j = d2.frame_index;
+                const double dt = (pulses[j].NominalMidpointUs() - pulses[i].NominalMidpointUs()) * 1e-6;
+                const Mat3d R_mid = world_omega_to_R_mid(role, wpts[i], wpts[j], omega_w, dt);
+                const Vec3d eul = SpinMatrixToEulerDeg(R_mid);
+                const SpinZRangeDeg zr = z_range_for(role, hint);
+                const bool in_range = IsSpinZAngleInRange(eul[2], zr);
+                return {in_range, R_mid, 0.80f, 0.25f};
+            };
+            const V2ProcessedShot p1_shot = ProcessJoinedShotBundle(pb, rig, det0, det1, pcfg, p1_cb);
+            CHECK(saw_wide_p1 && p1_shot.admissible && p1_shot.publish_eligible &&
+                  p1_shot.validity.spin && p1_shot.spin_source == "PASS1_STEREO_AGREED" &&
+                  p1_shot.back_spin_rpm.has_value() && std::abs(*p1_shot.back_spin_rpm - (-1701)) <= 20,
+                  "3.8 m/s rolling putt Pass-1 must pass widened [-55,+108]/[-108,+55] Z-range for both RH and LH");
+
+            // Also verify Pass-2 C4 wide fallback receives the widened SpinShotHint when Pass-1 misses
+            SameCameraSpinPredictFn p1_miss = [](CameraRole, const BallDetection2D&, const BallDetection2D&,
+                                                 const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+                return {false, {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}, 0.10f, 0.0f};
+            };
+            SameCameraSpinWidePredictFn c4_cb = [&](CameraRole role, const BallDetection2D& d1, const BallDetection2D& d2,
+                                                    const Vec3d&, const Vec3d&, const Mat3d*,
+                                                    const SpinShotHint& hint) -> SpinPredictionOutput {
+                if (hint.allow_wide_forward_roll && hint.reverse_z_deg == kRollingPuttSpinReverseZDeg) {
+                    saw_wide_c4 = true;
+                }
+                const uint8_t i = d1.frame_index;
+                const uint8_t j = d2.frame_index;
+                const double dt = (pulses[j].NominalMidpointUs() - pulses[i].NominalMidpointUs()) * 1e-6;
+                const Mat3d R_mid = world_omega_to_R_mid(role, wpts[i], wpts[j], omega_w, dt);
+                const Vec3d eul = SpinMatrixToEulerDeg(R_mid);
+                const SpinZRangeDeg zr = z_range_for(role, hint);
+                return {IsSpinZAngleInRange(eul[2], zr), R_mid, 0.72f, 0.22f};
+            };
+            const V2ProcessedShot c4_shot = ProcessJoinedShotBundle(pb, rig, det0, det1, pcfg, p1_miss, {}, c4_cb);
+            CHECK(saw_wide_c4 && c4_shot.admissible && c4_shot.validity.spin &&
+                  c4_shot.spin_source == "PASS2_C4_STEREO_AGREED" &&
+                  c4_shot.back_spin_rpm.has_value() && std::abs(*c4_shot.back_spin_rpm - (-1701)) <= 20,
+                  "3.8 m/s rolling putt Pass-2 C4 must also receive widened Z-range for both RH and LH");
+        }
+
+        // Control: airborne shot MUST keep default reverse_z_deg=24.0 (rejecting -24.5 deg!)
+        std::vector<ScheduledPulse> air_p = {
+            {0, 0.0, 20.0, true, 0}, {1, 2000.0, 20.0, true, 0},
+            {2, 5000.0, 20.0, true, 0}, {3, 7500.0, 20.0, true, 0},
+        };
+        std::vector<BallDetection2D> ad0, ad1;
+        const double vla_12 = 12.0 * kPi / 180.0;
+        for (const auto& p : air_p) {
+            const double t = p.NominalMidpointUs() * 1e-6;
+            const Vec3d pw = {-0.12 + 25.0 * std::cos(vla_12) * t, 0.0,
+                              0.04 + 25.0 * std::sin(vla_12) * t - 0.5 * 9.80665 * t * t};
+            ad0.push_back(project_det(rig.cam0, R_c0_w, rig.t_world_cam0, pw, 0));
+            ad1.push_back(project_det(rig.cam1, R_c1_w, t_w_cam1, pw, 0));
+        }
+        JoinedShotBundle ab{};
+        ab.outcome = JoinOutcome::kJoinedClean;
+        ab.generation = 23;
+        ab.event_key = "opt1a:spin:air";
+        ab.trigger_kind = TriggerKind::kDetected;
+        ab.strobe_mode = StrobeMode::kLive;
+        ab.publish_eligible = true;
+        ab.report = MakeCleanReport(0x180u, 23u, StrobeMode::kLive, TriggerKind::kDetected);
+        ab.report->scheduled_pulses = air_p;
+
+        bool air_hint_checked = false;
+        SameCameraSpinPredictFn air_cb = [&](CameraRole role, const BallDetection2D&, const BallDetection2D&,
+                                             const Vec3d&, const Vec3d&, const SpinShotHint& hint) -> SpinPredictionOutput {
+            air_hint_checked = true;
+            CHECK(!hint.allow_wide_forward_roll && hint.reverse_z_deg == kDefaultSpinReverseZDeg &&
+                  hint.trajectory_model == TrajectoryModel::kAirborneBallistic,
+                  "Airborne shot must keep default reverse_z_deg = 24.0");
+            const Mat3d R_wm = (role == CameraRole::kCam0) ? R_wm0 : R_wm1;
+            const SpinZRangeDeg zr = ComputeCameraSpinZRangeDeg(R_wm, {1.0, 0.0, 0.0}, hint.reverse_z_deg, hint.forward_z_deg);
+            const Mat3d R_neg245 = SpinEulerDegToMatrix({0.0, 0.0, -24.5});
+            return {IsSpinZAngleInRange(-24.5, zr), R_neg245, 0.85f, 0.30f};
+        };
+        const V2ProcessedShot air_shot = ProcessJoinedShotBundle(ab, rig, ad0, ad1, {}, air_cb);
+        CHECK(air_hint_checked && air_shot.admissible && air_shot.publish_eligible && !air_shot.validity.spin,
+              "Airborne shot must keep -24.5 deg rejected under default [-24,+108] deg Z-range");
+
+        // Control: kAmbiguousRollVsFlight slow (< 5 m/s) widens to 55 deg, while >= 5 m/s keeps 24 deg!
+        for (const double ambig_v : {3.5, 6.0}) {
+            std::vector<ScheduledPulse> ap = {
+                {0, 0.0, 20.0, true, 0}, {1, 13000.0, 20.0, true, 0}, {2, 26000.0, 20.0, true, 0},
+            };
+            std::vector<BallDetection2D> md0, md1;
+            for (const auto& p : ap) {
+                const double t = p.NominalMidpointUs() * 1e-6;
+                const Vec3d pw = {-0.08 + ambig_v * t, 0.0, 0.021335};
+                md0.push_back(project_det(rig.cam0, R_c0_w, rig.t_world_cam0, pw, 0));
+                md1.push_back(project_det(rig.cam1, R_c1_w, t_w_cam1, pw, 0));
+            }
+            JoinedShotBundle amb{};
+            amb.outcome = JoinOutcome::kJoinedClean;
+            amb.generation = 24;
+            amb.event_key = ambig_v < 5.0 ? "opt1a:ambig:slow" : "opt1a:ambig:fast";
+            amb.trigger_kind = TriggerKind::kDetected;
+            amb.strobe_mode = StrobeMode::kLive;
+            amb.publish_eligible = true;
+            amb.report = MakeCleanReport(0x180u, 24u, StrobeMode::kLive, TriggerKind::kDetected);
+            amb.report->scheduled_pulses = ap;
+
+            bool checked = false;
+            SameCameraSpinPredictFn acb = [&](CameraRole, const BallDetection2D&, const BallDetection2D&,
+                                              const Vec3d&, const Vec3d&, const SpinShotHint& hint) -> SpinPredictionOutput {
+                checked = true;
+                const bool expect_wide = ambig_v < 5.0;
+                CHECK(hint.trajectory_model == TrajectoryModel::kAmbiguousRollVsFlight &&
+                      hint.allow_wide_forward_roll == expect_wide &&
+                      hint.reverse_z_deg == (expect_wide ? kRollingPuttSpinReverseZDeg : kDefaultSpinReverseZDeg),
+                      "Ambiguous roll spin hint must widen only for speed < 5.0 m/s");
+                return {false, {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}, 0.0f, 0.0f};
+            };
+            const V2ProcessedShot ashot = ProcessJoinedShotBundle(amb, rig, md0, md1, {}, acb);
+            CHECK(checked && ashot.admissible && !ashot.publish_eligible && !ashot.validity.vla &&
+                  ashot.trajectory_model == TrajectoryModel::kAmbiguousRollVsFlight &&
+                  ashot.reason == "AMBIGUOUS_ROLL_VS_FLIGHT_VLA_WITHHELD",
+                  "Ambiguous roll vs flight must stay strictly withheld");
+        }
+
+        // Control: BoardV4SessionController forwards SpinShotHint through spin_predict_on_bundle!
+        {
+            struct HintFakeBackend final : public ICameraCaptureBackend {
+                CameraOperatingMode mode = CameraOperatingMode::kClosed;
+                std::deque<RawFrame> q0, q1;
+                uint32_t s0 = 0, s1 = 0;
+                bool OpenAndCommission(const PhysicalCameraWitness&, const PhysicalCameraWitness&, std::string&) override { return true; }
+                bool EnterSlaveTriggeredMode(std::string&) override { mode = CameraOperatingMode::kSlaveTriggeredRaw8; return true; }
+                bool EnterFreeRunningMode(CapturePixelFormat, uint32_t, uint32_t, std::string&) override { mode = CameraOperatingMode::kFreeRunningPreview; return true; }
+                bool ResynchronizeToKnownIdle(bool, std::string&) override { q0.clear(); q1.clear(); return true; }
+                bool PollAndDequeue(CameraRole role, int, RawFrame& out) override {
+                    auto& q = (role == CameraRole::kCam0) ? q0 : q1;
+                    if (q.empty()) return false;
+                    out = std::move(q.front());
+                    q.pop_front();
+                    if (role == CameraRole::kCam0) s0 = out.sequence;
+                    else s1 = out.sequence;
+                    return true;
+                }
+                bool DrainToIdle(int, uint32_t& a, uint32_t& b, std::string&) override { a = s0; b = s1; return true; }
+                CameraOperatingMode GetMode() const override { return mode; }
+                void Close() override { mode = CameraOperatingMode::kClosed; }
+            };
+            auto make_empty_frame = [](CameraRole role, uint32_t seq, int64_t ts_ns) {
+                RawFrame f{};
+                f.role = role;
+                f.sequence = seq;
+                f.timestamp_monotonic_ns = ts_ns;
+                f.width = 16;
+                f.height = 16;
+                f.valid = true;
+                f.data.assign(256u, 0u);
+                return f;
+            };
+            std::vector<ScheduledPulse> sp;
+            std::vector<Vec3d> sw;
+            std::vector<BallDetection2D> sd0, sd1;
+            for (uint8_t f = 0; f < 4u; ++f) {
+                const double t_us = (f == 0u) ? 0.0 : ((f == 1u) ? 3000.0 : 14500.0 * (f - 1u));
+                const double t = t_us * 1e-6;
+                const Vec3d pw = {-0.12 + 3.80 * t, 0.0, 0.021335};
+                sp.push_back(ScheduledPulse{f, t_us, 25.0, t_us + 25.0 <= kAdcWatchWindowV175Us, f});
+                sw.push_back(pw);
+                sd0.push_back(project_det(rig.cam0, R_c0_w, rig.t_world_cam0, pw, f));
+                sd1.push_back(project_det(rig.cam1, R_c1_w, t_w_cam1, pw, f));
+            }
+            HintFakeBackend hbe;
+            hbe.q0.push_back(make_empty_frame(CameraRole::kCam0, 1, 500000000LL));
+            hbe.q1.push_back(make_empty_frame(CameraRole::kCam1, 1, 500000000LL));
+            FakeBoardClient hboard;
+            hboard.fw_version_str = "1.80";
+            hboard.live_attested = true;
+            hboard.arm_ack_ns = 900000000LL;
+            hboard.on_arm = [&](bool, uint32_t) {
+                for (uint8_t f = 0; f < 4u; ++f) {
+                    hbe.q0.push_back(make_empty_frame(CameraRole::kCam0, 10u + f, 1000000000LL + f * 11500000LL));
+                    hbe.q1.push_back(make_empty_frame(CameraRole::kCam1, 20u + f, 1000000000LL + f * 11500000LL));
+                }
+                BoardShotReport r = MakeCleanReport(hboard.ticket_session, 77u, StrobeMode::kLive, TriggerKind::kDetected);
+                r.frame_count = 4;
+                r.strobe_frames = 4;
+                r.scheduled_pulses = sp;
+                hboard.reports.push_back(r);
+            };
+            bool session_saw_wide_hint = false;
+            const Vec3d omega_rh = {0.0, roll_rpm * kRpmToRad, 0.0};
+            BoardV4SessionConfig hcfg{};
+            hcfg.mode = SessionMode::kLive;
+            hcfg.ready_gate.SetMode(ReadyGateMode::kMatMarkBypass);
+            BoardV4SessionHooks hhooks{};
+            hhooks.detect_balls = [&](CameraRole role, const RawFrame& f) -> std::vector<BallDetection2D> {
+                const uint32_t base_seq = (role == CameraRole::kCam0) ? 10u : 20u;
+                if (f.sequence < base_seq || f.sequence >= base_seq + 4u) return {};
+                const size_t idx = f.sequence - base_seq;
+                return {(role == CameraRole::kCam0) ? sd0[idx] : sd1[idx]};
+            };
+            hhooks.spin_predict_on_bundle = [&](const JoinedShotBundle&, CameraRole role,
+                                                const BallDetection2D& d1, const BallDetection2D& d2,
+                                                const Vec3d&, const Vec3d&,
+                                                const SpinShotHint& hint) -> SpinPredictionOutput {
+                if (hint.allow_wide_forward_roll && hint.reverse_z_deg == kRollingPuttSpinReverseZDeg) {
+                    session_saw_wide_hint = true;
+                }
+                const double dt = (sp[d2.frame_index].NominalMidpointUs() - sp[d1.frame_index].NominalMidpointUs()) * 1e-6;
+                const Mat3d R_mid = world_omega_to_R_mid(role, sw[d1.frame_index], sw[d2.frame_index], omega_rh, dt);
+                const Mat3d R_wm = (role == CameraRole::kCam0) ? R_wm0 : R_wm1;
+                const SpinZRangeDeg zr = ComputeCameraSpinZRangeDeg(R_wm, {1.0, 0.0, 0.0}, hint.reverse_z_deg, hint.forward_z_deg);
+                return {IsSpinZAngleInRange(SpinMatrixToEulerDeg(R_mid)[2], zr), R_mid, 0.80f, 0.25f};
+            };
+            BoardV4SessionController hctrl(hbe, hboard, rig, hcfg, std::move(hhooks));
+            std::string herr;
+            CHECK(hctrl.Start(herr), herr);
+            const auto hstep = hctrl.StepOnce();
+            CHECK(session_saw_wide_hint && hstep.shot_processed && hstep.processed_shot.has_value() &&
+                  hstep.processed_shot->publish_eligible &&
+                  hstep.processed_shot->trajectory_model == TrajectoryModel::kMatRolling &&
+                  hstep.processed_shot->validity.vla && *hstep.processed_shot->vla_deg == 0.0 &&
+                  hstep.processed_shot->validity.spin &&
+                  std::abs(*hstep.processed_shot->back_spin_rpm - (-1701)) <= 20,
+                  "BoardV4SessionController must forward widened SpinShotHint and publish rolling putt with spin");
+        }
+    }
+
+    // --- Part 3: Option 1A withholding boundaries (n == 3, speed > 8 m/s, z_rms_linear > 1 mm, DRY) ---
+    {
+        auto make_roll_bundle = [&](const std::string& key, const std::vector<ScheduledPulse>& ps,
+                                    bool live_pub) {
+            JoinedShotBundle jb{};
+            jb.outcome = JoinOutcome::kJoinedClean;
+            jb.generation = 30;
+            jb.event_key = key;
+            jb.trigger_kind = TriggerKind::kDetected;
+            jb.strobe_mode = live_pub ? StrobeMode::kLive : StrobeMode::kDry;
+            jb.publish_eligible = live_pub;
+            jb.report = MakeCleanReport(0x180u, 30u, jb.strobe_mode, TriggerKind::kDetected);
+            uint8_t max_f = 0;
+            for (const auto& p : ps) max_f = std::max(max_f, p.frame_index);
+            jb.report->frame_count = static_cast<uint8_t>(max_f + 1u);
+            jb.report->strobe_frames = jb.report->frame_count;
+            jb.report->scheduled_pulses = ps;
+            return jb;
+        };
+
+        // 3a. n == 3 sparse MAT_ROLLING -> MUST remain withheld!
+        {
+            std::vector<ScheduledPulse> ps = {
+                {0, 0.0, 20.0, true, 0}, {1, 30000.0, 20.0, true, 1}, {2, 60000.0, 20.0, true, 2},
+            };
+            std::vector<BallDetection2D> d0, d1;
+            for (uint8_t f = 0; f < 3u; ++f) {
+                const double t = ps[f].NominalMidpointUs() * 1e-6;
+                const Vec3d pw = {-0.09 + 3.0 * t, 0.0, 0.021335};
+                d0.push_back(project_det(rig.cam0, R_c0_w, rig.t_world_cam0, pw, f));
+                d1.push_back(project_det(rig.cam1, R_c1_w, t_w_cam1, pw, f));
+            }
+            const V2ProcessedShot s3 = ProcessJoinedShotBundle(
+                make_roll_bundle("opt1a:n3", ps, true), rig, d0, d1);
+            CHECK(s3.admissible && s3.trajectory_model == TrajectoryModel::kMatRolling &&
+                  s3.matched_stereo_points == 3u && !s3.publish_eligible &&
+                  !s3.validity.vla && !s3.vla_deg.has_value() &&
+                  s3.reason == "MAT_ROLLING_VLA_WITHHELD",
+                  "Sparse n==3 MAT_ROLLING must remain publish_eligible=false and vla=nullopt");
+        }
+
+        // D001: an early bounce can alias an airborne arc with sparse/wide
+        // timing. Neither the full nor the (0,2,4) trace is a rolling putt.
+        for (const bool wide : {false, true}) {
+            const std::vector<double> mm = wide
+                ? std::vector<double>{0, 64, 136, 244, 312}
+                : std::vector<double>{0, 54, 114, 210, 268};
+            std::vector<ScheduledPulse> ps;
+            std::vector<Vec3d> points;
+            for (uint8_t i = 0; i < 5u; ++i) {
+                const double t = mm[i] * 0.001 / 4.25;
+                ps.push_back({i, t * 1e6 - 10.0, 20.0, i < 2u});
+                const double dt = t - 0.003;
+                const double z = 0.021335 + (dt < 0.0 ? -0.95 : 0.745) * dt - 0.5 * 9.80665 * t * t
+                    + 0.5 * 9.80665 * 0.003 * 0.003;
+                points.push_back({4.25 * t, 0.0, z});
+            }
+            const std::vector<Vec3d> sparse = {points[0], points[2], points[4]};
+            const auto full = MatchPulsesPhysical3D(points, ps);
+            const auto partial = MatchPulsesPhysical3D(sparse, ps);
+            CHECK(full.trajectory_model != TrajectoryModel::kMatRolling &&
+                  partial.trajectory_model != TrajectoryModel::kMatRolling &&
+                  (wide || full.status == PulseMatchStatus::kNonBallisticBounce),
+                  "D001 must retain full default bounce veto and never enter the rolling publish path");
+        }
+
+        // A shallow physical rebound hidden in a missed 87 fps frame. The hinge
+        // beats free fall and fits much better than a line, but the *absolute*
+        // advantage is below 0.4 mm: neither a proven bounce nor a verified roll.
+        {
+            const double rises[] = {0.0, 3000.0, 11750.0, 23250.0, 34750.0, 46250.0};
+            std::vector<ScheduledPulse> ps;
+            std::vector<BallDetection2D> d0, d1;
+            for (uint8_t f = 0; f < 6u; ++f) {
+                ps.push_back({f, rises[f], 25.0, f < 4u, f});
+                if (f == 2u) continue;
+                const double t = rises[f] * 1e-6;
+                const double dt = t - 0.0117;
+                const double vz = (dt < 0.0 ? -1.0 : 0.8) * (0.56 / 1.8);
+                const Vec3d pw = {-0.10 + 4.25 * t, 0.0, 0.021335 + vz * dt - 0.5 * 9.80665 * dt * dt};
+                d0.push_back(project_det(rig.cam0, R_c0_w, rig.t_world_cam0, pw, f));
+                d1.push_back(project_det(rig.cam1, R_c1_w, t_w_cam1, pw, f));
+            }
+            const auto uncertain = ProcessJoinedShotBundle(
+                make_roll_bundle("opt1a:missed-contact", ps, true), rig, d0, d1);
+            CHECK(uncertain.matched_stereo_points == 5u && uncertain.admissible &&
+                  uncertain.trajectory_model == TrajectoryModel::kAmbiguousRollVsFlight &&
+                  !uncertain.publish_eligible && !uncertain.validity.vla && !uncertain.vla_deg,
+                  "Sub-margin rebound must not become a verified putt: " + uncertain.reason);
+        }
+
+        // 3b. Fast 9.0 m/s (> 8.0 m/s) 4-pt MAT_ROLLING -> MUST remain withheld!
+        {
+            std::vector<ScheduledPulse> ps = {
+                {0, 0.0, 20.0, true, 0}, {1, 12000.0, 20.0, true, 1},
+                {2, 24000.0, 20.0, true, 2}, {3, 36000.0, 20.0, true, 3},
+            };
+            std::vector<BallDetection2D> d0, d1;
+            for (uint8_t f = 0; f < 4u; ++f) {
+                const double t = ps[f].NominalMidpointUs() * 1e-6;
+                const Vec3d pw = {-0.16 + 9.0 * t, 0.0, 0.021335};
+                d0.push_back(project_det(rig.cam0, R_c0_w, rig.t_world_cam0, pw, f));
+                d1.push_back(project_det(rig.cam1, R_c1_w, t_w_cam1, pw, f));
+            }
+            const V2ProcessedShot sf = ProcessJoinedShotBundle(
+                make_roll_bundle("opt1a:fast9", ps, true), rig, d0, d1);
+            CHECK(sf.admissible && sf.trajectory_model == TrajectoryModel::kMatRolling &&
+                  sf.speed_mps.has_value() && *sf.speed_mps > 8.0 &&
+                  !sf.publish_eligible && !sf.validity.vla && !sf.vla_deg.has_value() &&
+                  sf.reason == "MAT_ROLLING_VLA_WITHHELD",
+                  "Fast 9.0 m/s MAT_ROLLING must remain publish_eligible=false and vla=nullopt");
+        }
+
+        // 3c. Noisy z_rms_linear > 1.0 mm 6-frame MAT_ROLLING -> MUST remain withheld!
+        {
+            std::vector<ScheduledPulse> ps;
+            std::vector<BallDetection2D> d0, d1;
+            // Alternating +/-1.3 mm Z noise over 100 ms (gravity_drop=49 mm -> z_rms_bal~7.3 mm,
+            // z_rms_linear~1.3 mm <= 0.5*7.3 mm so still kMatRolling, but > 1.0 mm publish gate!)
+            const double z_noisy[6] = {-0.0013, +0.0013, -0.0013, +0.0013, -0.0013, +0.0013};
+            for (uint8_t f = 0; f < 6u; ++f) {
+                const double t_us = f * 20000.0;
+                const double t = t_us * 1e-6;
+                const Vec3d pw = {-0.12 + 2.4 * t, 0.0, 0.021335 + z_noisy[f]};
+                ps.push_back(ScheduledPulse{f, t_us, 25.0, t_us + 25.0 <= kAdcWatchWindowV175Us, f});
+                d0.push_back(project_det(rig.cam0, R_c0_w, rig.t_world_cam0, pw, f));
+                d1.push_back(project_det(rig.cam1, R_c1_w, t_w_cam1, pw, f));
+            }
+            const V2ProcessedShot sn = ProcessJoinedShotBundle(
+                make_roll_bundle("opt1a:noisyz", ps, true), rig, d0, d1);
+            CHECK(sn.admissible && sn.trajectory_model == TrajectoryModel::kMatRolling &&
+                  !sn.publish_eligible && !sn.validity.vla && !sn.vla_deg.has_value() &&
+                  sn.reason == "MAT_ROLLING_VLA_WITHHELD",
+                  "Noisy z_rms_linear > 1.0 mm MAT_ROLLING must remain publish_eligible=false and vla=nullopt");
+        }
+
+        // 3d. DRY (!bundle.publish_eligible) 6-frame MAT_ROLLING -> MUST remain withheld!
+        {
+            std::vector<ScheduledPulse> ps;
+            std::vector<BallDetection2D> d0, d1;
+            for (uint8_t f = 0; f < 6u; ++f) {
+                const double t_us = f * 15000.0;
+                const double t = t_us * 1e-6;
+                const Vec3d pw = {-0.12 + 2.4 * t, 0.0, 0.021335};
+                ps.push_back(ScheduledPulse{f, t_us, 25.0, t_us + 25.0 <= kAdcWatchWindowV175Us, f});
+                d0.push_back(project_det(rig.cam0, R_c0_w, rig.t_world_cam0, pw, f));
+                d1.push_back(project_det(rig.cam1, R_c1_w, t_w_cam1, pw, f));
+            }
+            const V2ProcessedShot sd = ProcessJoinedShotBundle(
+                make_roll_bundle("opt1a:dry", ps, false), rig, d0, d1);
+            CHECK(sd.admissible && sd.trajectory_model == TrajectoryModel::kMatRolling &&
+                  !sd.publish_eligible && !sd.validity.vla && !sd.vla_deg.has_value() &&
+                  sd.reason == "MAT_ROLLING_VLA_WITHHELD",
+                  "DRY MAT_ROLLING (!bundle.publish_eligible) must remain publish_eligible=false and vla=nullopt");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -9756,7 +10445,9 @@ int main() {
         std::cout << "[PASS] TestMultiFrameBoardClientAndShotJoiner\n";
         TestMultiFramePipelineBgSubSpinArchiveAndTier2G1();
         std::cout << "[PASS] TestMultiFramePipelineBgSubSpinArchiveAndTier2G1\n";
-        std::cout << "ALL 36 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW + RAW12-RG + NORM-DOG-G1G2 + MULTI-FRAME-PIV-BG-T2G1 REPLAY SUITES PASSED.\n";
+        TestOption1AMultiFramePuttingSupport();
+        std::cout << "[PASS] TestOption1AMultiFramePuttingSupport\n";
+        std::cout << "ALL 37 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW + RAW12-RG + NORM-DOG-G1G2 + MULTI-FRAME-PIV-BG-T2G1 + OPTION1A-PUTT REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

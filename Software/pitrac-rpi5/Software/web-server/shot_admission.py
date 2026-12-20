@@ -269,8 +269,17 @@ def parse_hit_payload(
     default_recon = "UNSPECIFIED" if strict_board_v4 else "LEGACY"
     reconstruction_mode = str(body.get("reconstruction_mode") or default_recon).upper()
     trajectory_model = str(body.get("trajectory_model") or "AIRBORNE_BALLISTIC").upper()
-    # Literal boolean required when publish_eligible is supplied; omit keeps legacy True default.
-    publish_eligible = True if "publish_eligible" not in body else (body["publish_eligible"] is True)
+    # Only legacy hits can rely on inferred eligibility. Preserve display metrics
+    # but never manufacture affirmative Option 1A evidence from numeric defaults.
+    publish_eligible = body.get("publish_eligible", True) is True
+    if trajectory_model == "MAT_ROLLING":
+        publish_eligible = (
+            body.get("publish_eligible") is True
+            and bool(body.get("trigger_kind")) and trigger_kind == "DETECTED"
+            and bool(body.get("strobe_mode")) and strobe_mode == "LIVE"
+            and reconstruction_mode == "STEREO"
+            and all(key in raw_mv for key in ("speed", "vla", "hla", "spin"))
+        )
     stale_for_sim = body.get("stale_for_sim") is True
     session_id = str(body["session_id"]).strip() if isinstance(body.get("session_id"), str) and body["session_id"].strip() else None
     captured_unix_ms = _parse_optional_int(body, "captured_unix_ms", True)
@@ -346,8 +355,9 @@ async def admit_and_dispatch_hit(
        SQLite transaction BEFORE any simulator connector is invoked.
     2. Duplicate/retried HTTP POST with the same `event_key` returns `duplicate=True`
        without creating sessions or scheduling a second simulator swing.
-    3. DRY/TEST/DARK/REPLAY/FAULT, UNAVAILABLE-metric, MONO_ESTIMATE, non-airborne, or
-       stale/cross-session (> 15 s) events persist cleanly and record WITHHELD (0 swings).
+    3. DRY/TEST/DARK/REPLAY/FAULT, UNAVAILABLE-metric, MONO_ESTIMATE, bounce/ambiguous-roll,
+       non-publishable MAT_ROLLING, or stale/cross-session (> 15 s) events persist cleanly
+       and record WITHHELD (0 swings).
     """
     if strict_board_v4:
         validate_board_v4_hit_body(body)

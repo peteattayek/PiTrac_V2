@@ -608,6 +608,7 @@ if(PITRAC_PIOASM)
             v180_dry_invalid_frames
             v180_piv_interval_and_launch
             v180_mic_backup_fixed
+            v181_short_nonclipped_putt_and_15us_width
         )
             add_test(NAME shotlive.${test} COMMAND shot_live_test ${test})
         endforeach()

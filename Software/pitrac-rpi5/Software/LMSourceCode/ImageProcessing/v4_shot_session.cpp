@@ -1078,8 +1078,9 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                           const BallDetection2D& d1,
                           const BallDetection2D& d2,
                           const Vec3d& v1_deg,
-                          const Vec3d& v2_deg) {
-                return hooks_.spin_predict_on_bundle(work_bundle, role, d1, d2, v1_deg, v2_deg);
+                          const Vec3d& v2_deg,
+                          const SpinShotHint& spin_hint) {
+                return hooks_.spin_predict_on_bundle(work_bundle, role, d1, d2, v1_deg, v2_deg, spin_hint);
             };
         }
 
@@ -1090,8 +1091,10 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                                const BallDetection2D& d2,
                                const Vec3d& v1_deg,
                                const Vec3d& v2_deg,
-                               const Mat3d* seed_R_mid) {
-                return hooks_.spin_wide_fallback_on_bundle(work_bundle, role, d1, d2, v1_deg, v2_deg, seed_R_mid);
+                               const Mat3d* seed_R_mid,
+                               const SpinShotHint& spin_hint) {
+                return hooks_.spin_wide_fallback_on_bundle(
+                    work_bundle, role, d1, d2, v1_deg, v2_deg, seed_R_mid, spin_hint);
             };
         }
 
@@ -1103,9 +1106,10 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                                                     const Vec3d& v1_deg,
                                                     const Vec3d& v2_deg,
                                                     const Mat3d& cand_R_mid,
-                                                    float cand_score) {
+                                                    float cand_score,
+                                                    const SpinShotHint& spin_hint) {
                 return hooks_.spin_uniqueness_on_bundle(
-                    work_bundle, role, d1, d2, v1_deg, v2_deg, cand_R_mid, cand_score);
+                    work_bundle, role, d1, d2, v1_deg, v2_deg, cand_R_mid, cand_score, spin_hint);
             };
         }
         if (hooks_.spin_batch_score_on_bundle) {

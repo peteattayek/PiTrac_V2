@@ -1065,7 +1065,8 @@ strobe_plan_err_t strobe_plan_multiframe(float speed_mps,
     uint8_t  pf[STROBE_PROFILE_MAX_PULSES];
     const uint8_t max_strobe = (cfg->bg_frame && cfg->max_frames >= 3u)
                              ? (uint8_t)(cfg->max_frames - 1u) : cfg->max_frames;
-    const uint32_t pw    = (speed_mps < 4.0f) ? 25u : cfg->pulse_us;
+    // 1.81: 15 us (< 4.0 m/s) keeps MidB200 putter cores unclipped (1.485 mC @ 11 frames).
+    const uint32_t pw    = (speed_mps < 4.0f) ? 15u : cfg->pulse_us;
     const uint32_t hold0 = (pw + 25u > 50u) ? (pw + 25u) : 50u;
     const uint32_t dt_piv = (speed_mps < 7.0f) ? 3000u : 700u;
     const float    fov_um = (float)cfg->fov_mm * 1000.0f;
