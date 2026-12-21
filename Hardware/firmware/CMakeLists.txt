@@ -573,11 +573,13 @@ target_link_libraries(pitrac
 # 1.81: Route non-clipped slow putts in SHORT fallback (v_cmp in [0.4*putter_vmin,
 #       putter_vmax)) to putter schedule (keeping SHOT_FB_SPEED_INVALID distinct from
 #       WINDOW_CLIP_PUTTER) and trim multi-frame < 4 m/s putter pulse width 25 -> 15 us.
+# 1.82: Pre-edge rolling quiet ch5 baseline retention across slow transits (> 25 ms)
+#       and ROI-ready piv_period_us floor (4500 us) with dynamic PIV crossovers.
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 81)
+set(PITRAC_FW_VERSION_MINOR 82)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # 4-bit Quad-SPI 0xEB continuous-read XIP on RP2354B internal W25Q16JV flash

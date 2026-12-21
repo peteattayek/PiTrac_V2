@@ -6,6 +6,7 @@
 #include "board.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define BASELINE_SAMPLES_RAW 256u
@@ -149,10 +150,11 @@ static void emit_candidate(detect_shot_fsm_t *fsm, uint64_t now_us,
         out->raw_ticks           = fsm->raw_ticks;
         out->max_low_upper_us    = fsm->max_low_upper_us;
         out->fragments           = fsm->fragments;
-        out->adc_sat_samples     = DETECT_SAT_COUNT_UNKNOWN;
-        out->sat_history         = (uint8_t)DETECT_SAT_HIST_UNKNOWN;
-        out->_sat_pad            = 0u;
-        out->sat_ring_gen        = 0u;
+        out->adc_sat_samples         = DETECT_SAT_COUNT_UNKNOWN;
+        out->sat_history             = (uint8_t)DETECT_SAT_HIST_UNKNOWN;
+        out->pre_edge_baseline_valid = 0u;
+        out->pre_edge_baseline       = 0u;
+        out->sat_ring_gen            = 0u;
     }
 }
 
@@ -377,17 +379,29 @@ static void adc_clear_candidate(detect_adc_fsm_t *fsm) {
     fsm->fall_est_us         = 0u;
     fsm->t_first_fall_min_us = 0u;
     fsm->t_first_fall_max_us = 0u;
-    fsm->t_last_fall_min_us  = 0u;
-    fsm->t_last_fall_max_us  = 0u;
-    fsm->pulse_sat_samples   = 0u;
-    fsm->pulse_history_clean = false;
-    fsm->quiet_run_active    = false;
+    fsm->t_last_fall_min_us      = 0u;
+    fsm->t_last_fall_max_us      = 0u;
+    fsm->pulse_sat_samples       = 0u;
+    fsm->pulse_pre_edge_baseline = 0u;
+    fsm->pulse_history_clean     = false;
+    fsm->quiet_run_active        = false;
 }
 
 static void adc_reset_drift(detect_adc_fsm_t *fsm) {
     fsm->idle_blk_sum    = 0u;
     fsm->idle_blk_n      = 0u;
     fsm->idle_drift_blks = 0u;
+    fsm->quiet_blk_sum   = 0u;
+    fsm->quiet_blk_n     = 0u;
+}
+
+static void adc_resync_idle(detect_adc_fsm_t *fsm) {
+    adc_clear_candidate(fsm);
+    adc_reset_drift(fsm);
+    // No quiet evidence across a lost stream or a blocked-beam interval.
+    fsm->quiet_have_prev = false;
+    fsm->pre_edge_baseline = fsm->base_code;
+    fsm->state = DSHOT_ADC_IDLE;
 }
 
 bool detect_adc_init(detect_adc_fsm_t *fsm, const detect_adc_cfg_t *cfg, uint16_t base_code) {
@@ -416,12 +430,13 @@ bool detect_adc_init(detect_adc_fsm_t *fsm, const detect_adc_cfg_t *cfg, uint16_
         return false;
     }
 
-    fsm->cfg         = c;
-    fsm->base_code   = base_code;
-    fsm->thr_high    = (uint16_t)(base_code + c.thr_high_delta);
-    fsm->thr_low     = (uint16_t)(base_code + c.thr_low_delta);
-    fsm->state       = DSHOT_ADC_SYNC_QUIET;
-    fsm->initialized = true;
+    fsm->cfg               = c;
+    fsm->base_code         = base_code;
+    fsm->pre_edge_baseline = base_code;
+    fsm->thr_high          = (uint16_t)(base_code + c.thr_high_delta);
+    fsm->thr_low           = (uint16_t)(base_code + c.thr_low_delta);
+    fsm->state             = DSHOT_ADC_SYNC_QUIET;
+    fsm->initialized       = true;
     return true;
 }
 
@@ -497,48 +512,78 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
 
         switch (fsm->state) {
         case DSHOT_ADC_SYNC_QUIET:
-            if (v <= fsm->thr_low) {
-                adc_clear_candidate(fsm);
-                adc_reset_drift(fsm);
-                fsm->state = DSHOT_ADC_IDLE;
-            }
+            if (v <= fsm->thr_low) adc_resync_idle(fsm);
             break;
 
         case DSHOT_ADC_IDLE:
             if (v >= fsm->thr_high) {
                 adc_clear_candidate(fsm);
                 adc_reset_drift(fsm);
-                fsm->state               = DSHOT_ADC_IN_PULSE;
-                fsm->pulse_start_group   = g_k;
+                fsm->pulse_pre_edge_baseline = fsm->pre_edge_baseline;
+                fsm->state                   = DSHOT_ADC_IN_PULSE;
+                fsm->pulse_start_group       = g_k;
                 adc_start_segment(fsm, g_k, v, rate_hz);
-                fsm->pulse_peak          = v;
-                fsm->fragments           = 1u;
-                fsm->pulse_history_clean = true;
-                fsm->pulse_sat_samples   = (v >= DETECT_SAT_CODE) ? 1u : 0u;
-            } else if (fsm->cfg.check_drift) {
-                fsm->idle_blk_sum += (uint32_t)v;
-                fsm->idle_blk_n++;
-                if (fsm->idle_blk_n >= DETECT_ADC_DRIFT_BLOCK_SAMPLES) {
-                    const uint16_t blk_mean = (uint16_t)(fsm->idle_blk_sum / fsm->idle_blk_n);
-                    const uint16_t diff     = (blk_mean >= fsm->base_code)
-                                            ? (uint16_t)(blk_mean - fsm->base_code)
-                                            : (uint16_t)(fsm->base_code - blk_mean);
-                    fsm->idle_blk_sum = 0u;
-                    fsm->idle_blk_n   = 0u;
-                    if (diff >= drift_limit) {
-                        fsm->idle_drift_blks++;
-                        if (fsm->idle_drift_blks >= fsm->cfg.drift_blocks) {
-                            fsm->drift_faults++;
-                            fsm->v_prev         = v;
-                            fsm->t_prev_min_us  = t_k_min;
-                            fsm->t_prev_max_us  = t_k_max;
-                            fsm->expected_group = g_k + 1u;
-                            fsm->have_prev      = true;
-                            if (consumed_out) *consumed_out = k + 1u;
-                            return DSHOT_ADC_DRIFT_FAULT;
+                fsm->pulse_peak              = v;
+                fsm->fragments               = 1u;
+                fsm->pulse_history_clean     = true;
+                fsm->pulse_sat_samples       = (v >= DETECT_SAT_CODE) ? 1u : 0u;
+            } else {
+                // 1.82: Double-buffered quiet baseline tracking (runs regardless of
+                // check_drift). Accumulate only while v <= thr_low; any rising-foot
+                // sample resets the partial block. Require a repeat within two
+                // codes, preferring the adjacent block. Alternating ripple can
+                // recur two blocks back; promote only the matched block, not
+                // an intervening spike. A rising skirt matches neither.
+                if (v <= fsm->thr_low) {
+                    fsm->quiet_blk_sum += (uint32_t)v;
+                    fsm->quiet_blk_n++;
+                    if (fsm->quiet_blk_n >= DETECT_ADC_DRIFT_BLOCK_SAMPLES) {
+                        const uint16_t q_mean = (uint16_t)(
+                            (fsm->quiet_blk_sum + (DETECT_ADC_DRIFT_BLOCK_SAMPLES / 2u)) /
+                            DETECT_ADC_DRIFT_BLOCK_SAMPLES);
+                        fsm->quiet_blk_sum = 0u;
+                        fsm->quiet_blk_n   = 0u;
+                        if (!fsm->quiet_have_prev) {
+                            fsm->quiet_prev_mean = q_mean;
+                            fsm->quiet_have_prev = true;
                         }
-                    } else {
-                        fsm->idle_drift_blks = 0u;
+                        if (abs((int)q_mean - fsm->quiet_prev_mean) <= 2) {
+                            fsm->pre_edge_baseline = fsm->quiet_prev_mean;
+                        } else if (abs((int)q_mean - fsm->quiet_older_mean) <= 2) {
+                            fsm->pre_edge_baseline = fsm->quiet_older_mean;
+                        }
+                        fsm->quiet_older_mean = fsm->quiet_prev_mean;
+                        fsm->quiet_prev_mean = q_mean;
+                    }
+                } else {
+                    fsm->quiet_blk_sum = 0u;
+                    fsm->quiet_blk_n   = 0u;
+                }
+                if (fsm->cfg.check_drift) {
+                    fsm->idle_blk_sum += (uint32_t)v;
+                    fsm->idle_blk_n++;
+                    if (fsm->idle_blk_n >= DETECT_ADC_DRIFT_BLOCK_SAMPLES) {
+                        const uint16_t blk_mean = (uint16_t)(fsm->idle_blk_sum / fsm->idle_blk_n);
+                        const uint16_t diff     = (blk_mean >= fsm->base_code)
+                                                ? (uint16_t)(blk_mean - fsm->base_code)
+                                                : (uint16_t)(fsm->base_code - blk_mean);
+                        fsm->idle_blk_sum = 0u;
+                        fsm->idle_blk_n   = 0u;
+                        if (diff >= drift_limit) {
+                            fsm->idle_drift_blks++;
+                            if (fsm->idle_drift_blks >= fsm->cfg.drift_blocks) {
+                                fsm->drift_faults++;
+                                fsm->v_prev         = v;
+                                fsm->t_prev_min_us  = t_k_min;
+                                fsm->t_prev_max_us  = t_k_max;
+                                fsm->expected_group = g_k + 1u;
+                                fsm->have_prev      = true;
+                                if (consumed_out) *consumed_out = k + 1u;
+                                return DSHOT_ADC_DRIFT_FAULT;
+                            }
+                        } else {
+                            fsm->idle_drift_blks = 0u;
+                        }
                     }
                 }
             }
@@ -675,8 +720,9 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
                                 } else {
                                     ev_out->sat_history = (uint8_t)DETECT_SAT_HIST_UNKNOWN;
                                 }
-                                ev_out->_sat_pad      = 0u;
-                                ev_out->sat_ring_gen  = fsm->ring_gen;
+                                ev_out->pre_edge_baseline_valid = 1u;
+                                ev_out->pre_edge_baseline       = fsm->pulse_pre_edge_baseline;
+                                ev_out->sat_ring_gen            = fsm->ring_gen;
                             }
                         }
                         adc_clear_candidate(fsm);
@@ -703,9 +749,7 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
                 }
                 const uint64_t q_us = ((g_k - fsm->quiet_start_group) * 1000000ull) / (uint64_t)rate_hz;
                 if (q_us >= (uint64_t)fsm->cfg.quiet_us) {
-                    adc_clear_candidate(fsm);
-                    adc_reset_drift(fsm);
-                    fsm->state = DSHOT_ADC_IDLE;
+                    adc_resync_idle(fsm);
                 }
             } else {
                 fsm->quiet_run_active = false;
@@ -1122,6 +1166,7 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
                                 uint64_t age_min_us,
                                 uint64_t age_max_us,
                                 float path_mm,
+                                const detect_shot_event_t *ev,
                                 detect_shot_refined_t *out) {
     s_last_scan_ops = 0u;
     if (!out) return DQ_NO_ADC;
@@ -1175,6 +1220,7 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
     // below exc_floor strictly before base_k (otherwise DQ_WINDOW_CLIP).
     size_t k_lo = 0u, k_hi = 0u, base_k = 0u, base_n = 0u;
     bool   compact_full_ring = false;
+    bool   use_pre_edge_base = false;
     uint64_t compact_need64 = 0u;
     const bool compact_ok = !overflow && depth64 >= DETECT_SHOT_COPY_MAX_GROUPS &&
                             k_lo64 < depth64 &&
@@ -1200,9 +1246,15 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
             k_lo   = (size_t)k_lo64;
             k_hi   = (k_hi64 >= depth64) ? (depth - 1u) : (size_t)k_hi64;
             if (k_lo > k_hi) k_lo = k_hi;
-            base_k = k_hi;
-            base_n = (depth > k_hi + 1u) ? (depth - k_hi - 1u) : 1u;
-            if (base_n > BASELINE_SAMPLES_RAW) base_n = BASELINE_SAMPLES_RAW;
+            if (ev && ev->pre_edge_baseline_valid) {
+                // 1.82: Use the pre-rise quiet baseline latched by the ADC FSM
+                // instead of sampling tail words sitting inside the slow bump.
+                use_pre_edge_base = true;
+            } else {
+                base_k = k_hi;
+                base_n = (depth > k_hi + 1u) ? (depth - k_hi - 1u) : 1u;
+                if (base_n > BASELINE_SAMPLES_RAW) base_n = BASELINE_SAMPLES_RAW;
+            }
         }
     } else {
         k_lo   = (size_t)k_lo64;
@@ -1212,31 +1264,53 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
     }
 
     // V139-N1 + V140-N1: Exact snap->ch5[] read counter published on EVERY exit path.
-    uint32_t scan_ops = 0u;
+    uint32_t scan_ops  = 0u;
+    uint16_t baseline  = 0u;
+    uint16_t base_span = 0u;
 
-    // Defense-in-depth against callers passing raw ring words with bit 15
-    // (ADC conversion error / unwritten poison) set without setting conv_err.
-    // Track empirical baseline spread (base_max - base_min) for the noise-floor
-    // unimodality tolerance below (V134-F1).
-    uint32_t sum      = 0u;
-    uint16_t base_min = 0x0FFFu;
-    uint16_t base_max = 0u;
-    for (size_t i = 0; i < base_n && (base_k + i) < depth; i++) {
-        const uint16_t raw = read_ch5(snap->ch5, base_k + i, &scan_ops);
-        if (raw & 0x8000u) {
-            s_last_scan_ops = scan_ops;
-            out->quality = (uint16_t)(chatter_bit | DQ_NO_ADC);
-            return out->quality;
+    if (use_pre_edge_base) {
+        baseline = (ev->pre_edge_baseline <= 4095u) ? ev->pre_edge_baseline : 4095u;
+    } else {
+        // Defense-in-depth against callers passing raw ring words with bit 15
+        // (ADC conversion error / unwritten poison) set without setting conv_err.
+        // Track empirical baseline spread (base_max - base_min) for the noise-floor
+        // unimodality tolerance below (V134-F1).
+        uint32_t sum      = 0u;
+        uint16_t base_min = 0x0FFFu;
+        uint16_t base_max = 0u;
+        for (size_t i = 0; i < base_n && (base_k + i) < depth; i++) {
+            const uint16_t raw = read_ch5(snap->ch5, base_k + i, &scan_ops);
+            if (raw & 0x8000u) {
+                s_last_scan_ops = scan_ops;
+                out->quality = (uint16_t)(chatter_bit | DQ_NO_ADC);
+                return out->quality;
+            }
+            const uint16_t v = raw & 0x0FFFu;
+            sum += (uint32_t)v;
+            if (v < base_min) base_min = v;
+            if (v > base_max) base_max = v;
         }
-        const uint16_t v = raw & 0x0FFFu;
-        sum += (uint32_t)v;
-        if (v < base_min) base_min = v;
-        if (v > base_max) base_max = v;
+        size_t actual_base_n = (base_k + base_n <= depth) ? base_n : (depth - base_k);
+        baseline  = (uint16_t)(sum / (actual_base_n ? actual_base_n : 1u));
+        base_span = (actual_base_n > 0u && base_max >= base_min)
+                  ? (uint16_t)(base_max - base_min) : 0u;
+        if (compact_full_ring && ev && ev->pre_edge_baseline_valid) {
+            const uint16_t pre_base = (ev->pre_edge_baseline <= 4095u)
+                                    ? ev->pre_edge_baseline : 4095u;
+            // Beyond 25 ms even a bright pulse can lift the tail mean by
+            // less than 16 codes. Require agreement within the quiet-block
+            // tolerance there, retaining the normal compact margin otherwise.
+            const unsigned margin = cmp_transit_us > 25000u ? 2u : 16u;
+            if (baseline > pre_base + margin) {
+                q |= DQ_WINDOW_CLIP;
+                compact_full_ring = false;
+                baseline  = pre_base;
+                base_span = 0u;
+                k_hi = (k_hi64 >= depth64) ? (depth - 1u) : (size_t)k_hi64;
+                if (k_lo > k_hi) k_lo = k_hi;
+            }
+        }
     }
-    size_t actual_base_n = (base_k + base_n <= depth) ? base_n : (depth - base_k);
-    uint16_t baseline = (uint16_t)(sum / (actual_base_n ? actual_base_n : 1u));
-    const uint16_t base_span = (actual_base_n > 0u && base_max >= base_min)
-                             ? (uint16_t)(base_max - base_min) : 0u;
 
     // V131-F3 + V132-F2: Separate search padding [k_lo, k_hi] from identity /
     // acceptance, and evaluate every candidate excursion above baseline
@@ -1288,7 +1362,7 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
     //      [seg_lo, seg_hi] above the noise floor (baseline + exc_margin), computing
     //      both raw peak `pk_v` and 3-sample median peak `pk_med` in one pass.
     //   2. Compute crossing thresholds from robust median peak `h_med = pk_med - baseline`,
-    //      and require ALL FOUR crossings (`f_in`, `f_out`, `r_in`, `r_out`) across
+    //      and require ALL FOUR crossings (`f_in`, `f_out`, `r_in`, `r_out`) for bounds across
     //      `[thr_lo, thr_hi]` (`thr_eps = max(base_span/2 + 4, h_med/256)`) to be
     //      OBSERVED inside the snapshot. Export `[adc_transit_lo_ns, adc_transit_hi_ns]`
     //      and `[speed_lo_mps, speed_hi_mps]` into shot.c plan selection (V140-F1).
@@ -1626,11 +1700,18 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
 
         eligible_count++;
         int64_t p50 = 0, q50 = 1, pin = 0, qin = 1, pout = 0, qout = 1;
+        // The oldest retained sample may bracket 50% but not thr_lo. For
+        // an already window-clipped ADC event, keep the measured FWHM only.
+        // Test the observed spread up to r50; never extrapolate an outer
+        // crossing or export bounds/speed. Still require the newer outer
+        // crossing (V140-F2) and both nominal crossings.
+        const bool partial_rise = !ur.c_out.ok && ur.c_out.idx == depth - 1u &&
+                                  (q & DQ_WINDOW_CLIP) && ev && ev->pre_edge_baseline_valid;
         const bool widths_ok =
             unimodal &&
             rational_width_pq(&ur.c50,   &uf.c50,   &p50,  &q50) &&
             rational_width_pq(&ur.c_in,  &uf.c_in,  &pin,  &qin) &&
-            rational_width_pq(&ur.c_out, &uf.c_out, &pout, &qout);
+            rational_width_pq(partial_rise ? &ur.c50 : &ur.c_out, &uf.c_out, &pout, &qout);
         if (!widths_ok) {
             ambiguous = true;
         } else {
@@ -1675,7 +1756,7 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
         win_rise_den = ur.c50.den;
         win_p50    = p50;  win_q50  = q50;
         win_pin    = pin;  win_qin  = qin;
-        win_pout   = pout; win_qout = qout;
+        win_pout   = pout; win_qout = partial_rise ? 0 : qout;
     }
     s_last_scan_ops = scan_ops;
 
@@ -1750,6 +1831,8 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
         }
         return out->quality;
     }
+
+    if (!win_qout) return out->quality; // clipped diagnostic only, no outer bracket
 
     // V141-F2 + V142-F1 + 1.78: Only the observed, unclipped half-height crossings
     // yield a planning interval. Round outward in VFP float through every step
@@ -1859,7 +1942,7 @@ uint16_t detect_shot_refine(const detect_shot_snap_t *snap,
                             uint64_t age_us,
                             float path_mm,
                             detect_shot_refined_t *out) {
-    (void)refine_interval(snap, cmp_transit_us, fragments, age_us, age_us, path_mm, out);
+    (void)refine_interval(snap, cmp_transit_us, fragments, age_us, age_us, path_mm, NULL, out);
     finalize_sat_history(NULL, out);
     return out ? out->quality : DQ_NO_ADC;
 }
@@ -1918,7 +2001,7 @@ uint16_t detect_shot_refine_event(const detect_shot_snap_t *snap,
     }
 
     (void)refine_interval(snap, ev->cmp_transit_us, ev->fragments,
-                          age_min_us, age_max_us, path_mm, out);
+                          age_min_us, age_max_us, path_mm, ev, out);
     finalize_sat_history(ev, out);
     return out->quality;
 }

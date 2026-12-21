@@ -27,10 +27,10 @@ struct SurfaceInput {
 // CV_32FC1) with the ball centered, and radius is the ball radius in that crop's pixels.
 SurfaceInput MakeSurfaceInput(const cv::Mat& raw_gray_crop, float radius, int size);
 
-// Normalized-convolution DoG surface input (kGlareLevel = 1.35, 5x5 ellipse glare dilation)
-// for classical spherical ZNCC stages (RefineRotation, SearchRotationWide,
-// EvaluateCandidateWideUniqueness, EvaluateRotationScores). Keeps MakeSurfaceInput
-// bit-exact for pretrained Stage-1 NCNN in0/in1 tensors.
+// Normalized-convolution DoG surface input (kGlareLevel = 1.35, 5x5 ellipse glare dilation,
+// post-mask Anscombe sqrt tone-map) for classical spherical ZNCC stages (RefineRotation,
+// SearchRotationWide, EvaluateCandidateWideUniqueness, EvaluateRotationScores). Keeps
+// MakeSurfaceInput bit-exact for pretrained Stage-1 NCNN in0/in1 tensors.
 SurfaceInput MakeSurfaceInputNormalized(const cv::Mat& raw_gray_crop, float radius, int size);
 
 // Rotations follow the model's convention: p_b = R * p_a, with the image row as X

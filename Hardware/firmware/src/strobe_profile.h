@@ -274,7 +274,7 @@ strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
 #define STROBE_PIV_GAP_MIN_US          60u
 #define STROBE_PIV_GAP_MAX_US         500u
 #define STROBE_PIV_PERIOD_DEFAULT_US 11500u
-#define STROBE_PIV_PERIOD_MIN_US     11200u
+#define STROBE_PIV_PERIOD_MIN_US      4500u
 #define STROBE_PIV_PERIOD_MAX_US     25000u
 #define STROBE_PIV_FOV_DEFAULT_MM     340u
 #define STROBE_PIV_FOV_MIN_MM         150u
@@ -289,7 +289,7 @@ strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
 
 typedef struct {
     uint32_t gap_us;       // 60..500 us (default 100)
-    uint32_t period_us;    // 11200..25000 us (default 11500)
+    uint32_t period_us;    // 4500..25000 us (default 11500)
     uint32_t fov_mm;       // 150..600 mm (default 340)
     uint32_t pulse_us;     // 5..40 us (default 10)
     uint8_t  max_frames;   // 2..16 total frames incl. optional +1 BG (default 12)
@@ -312,8 +312,16 @@ void strobe_multiframe_cfg_default(strobe_multiframe_cfg_t *cfg);
 void strobe_frame_plan_single(uint32_t hold_us, uint8_t strobe_frames,
                               strobe_frame_plan_t *out);
 
-// Speed-aware multi-frame planner (Fast/Medium >= 18 m/s, Chips 7..18 m/s,
-// Putts/slow < 7 m/s, plus optional +1 BG frame).
+// Period-scaled multi-frame regime crossovers (1.82):
+//   scale = 11500 / period_us (0 -> default 11500 us)
+//   v_extra_f1 = 12.0 * scale  (extra F1 pulse crossover)
+//   v_fast     = 18.0 * scale  (5-pulse fast PIV crossover)
+void strobe_multiframe_crossovers(uint32_t period_us,
+                                  float *v_extra_f1_out,
+                                  float *v_fast_out);
+
+// Speed-aware multi-frame planner (Fast/Medium >= v_fast, Chips 7..v_fast,
+// Putts/slow < 7 m/s, plus optional +1 BG frame; v_fast = 18 m/s at 11500 us).
 strobe_plan_err_t strobe_plan_multiframe(float speed_mps,
                                          const strobe_multiframe_cfg_t *cfg,
                                          strobe_profile_t *prof_out,

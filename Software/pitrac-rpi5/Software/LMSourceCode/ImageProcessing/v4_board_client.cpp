@@ -733,6 +733,17 @@ bool ParseShotReportResponseJson(
         opt_val <= std::numeric_limits<uint16_t>::max()) {
         rep.adc_sat_samples = static_cast<uint16_t>(opt_val);
     }
+    if (const auto* asym_node = data->Find("adc_asym_q8");
+        asym_node && asym_node->type != RpcJsonVal::Type::kNull) {
+        // Require an integer token before TryGetInt64Val's tolerant float fallback.
+        if (!asym_node->is_int || !TryGetInt64Val(asym_node, opt_val) ||
+            opt_val < static_cast<int64_t>(std::numeric_limits<int16_t>::min()) ||
+            opt_val > static_cast<int64_t>(std::numeric_limits<int16_t>::max())) {
+            err_out = "adc_asym_q8 out of int16 [-32768..32767] range or non-integer";
+            return false;
+        }
+        rep.adc_asym_q8 = static_cast<int16_t>(opt_val);
+    }
     if (const auto* hand = data->Find("hand"); hand && hand->type == RpcJsonVal::Type::kString) {
         rep.hand = hand->str;
     }

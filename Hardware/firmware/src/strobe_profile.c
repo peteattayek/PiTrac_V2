@@ -878,6 +878,15 @@ void strobe_frame_plan_single(uint32_t hold_us, uint8_t strobe_frames,
     out->hold0_us       = hold_us;
 }
 
+void strobe_multiframe_crossovers(uint32_t period_us,
+                                  float *v_extra_f1_out,
+                                  float *v_fast_out) {
+    const uint32_t p = (period_us == 0u) ? (uint32_t)STROBE_PIV_PERIOD_DEFAULT_US : period_us;
+    const float scale = (float)STROBE_PIV_PERIOD_DEFAULT_US / (float)p;
+    if (v_extra_f1_out) *v_extra_f1_out = 12.0f * scale;
+    if (v_fast_out)     *v_fast_out     = 18.0f * scale;
+}
+
 static bool mf_cfg_valid(const strobe_multiframe_cfg_t *c) {
     if (!c) return false;
     if (c->gap_us < STROBE_PIV_GAP_MIN_US || c->gap_us > STROBE_PIV_GAP_MAX_US) return false;
@@ -983,11 +992,13 @@ static bool mf_place_pulse(const strobe_multiframe_cfg_t *cfg,
         const uint32_t t_fall = hold0_us + (uint32_t)f * cfg->period_us;
         if (tr < t_open + 80u) tr = t_open + 100u;
         if (tr < min_t)        tr = min_t;
+        uint32_t close_pad = 30u;
         if (tr + MF_GATE_MAX_US >= (uint32_t)STROBE_LIVE_WATCH_MAX_US) {
             const uint32_t mb = mf_min_phase_b_rise(t, w, k);
             if (tr < mb) tr = mb;
+            close_pad = (uint32_t)MF_CLOSE_US + (uint32_t)STROBE_LIVE_TAIL_MAX_LATE_US;
         }
-        if (tr + pw > t_fall - 30u) {
+        if (tr + pw + close_pad > t_fall) {
             f++;
             continue;
         }
@@ -1047,7 +1058,10 @@ strobe_plan_err_t strobe_plan_multiframe(float speed_mps,
         return STROBE_PLAN_BAD_SPEED;
     }
 
-    if (speed_mps >= 18.0f) {
+    float v_extra_f1 = 0.0f, v_fast = 0.0f;
+    strobe_multiframe_crossovers(cfg->period_us, &v_extra_f1, &v_fast);
+
+    if (speed_mps >= v_fast) {
         const uint32_t pw = cfg->pulse_us;
         const uint32_t dt_piv = (speed_mps <= 45.0f) ? 350u
                               : ((speed_mps <= 58.0f) ? 550u : 900u);
@@ -1059,7 +1073,7 @@ strobe_plan_err_t strobe_plan_multiframe(float speed_mps,
         return mf_plan_5pulse(cfg, pw, p1, raw, prof_out, fp_out);
     }
 
-    // Regime 2 (Chips 7..18 m/s) & Regime 3 (Putts / slow < 7 m/s).
+    // Regime 2 (Chips 7..v_fast m/s) & Regime 3 (Putts / slow < 7 m/s).
     uint32_t t[STROBE_PROFILE_MAX_PULSES];
     uint32_t w[STROBE_PROFILE_MAX_PULSES];
     uint8_t  pf[STROBE_PROFILE_MAX_PULSES];
@@ -1078,7 +1092,7 @@ strobe_plan_err_t strobe_plan_multiframe(float speed_mps,
         return STROBE_PLAN_OVER_CHARGE;
     }
     n++;
-    if (speed_mps >= 12.0f) {
+    if (speed_mps >= v_extra_f1) {
         const uint32_t t_fall1 = hold0 + cfg->period_us;
         const uint32_t cand2   = t[1] + mf_round_div(75000u, speed_mps);
         if (cand2 >= t[1] + pw + (uint32_t)STROBE_MIN_GAP_US && cand2 + pw <= t_fall1 - 30u) {

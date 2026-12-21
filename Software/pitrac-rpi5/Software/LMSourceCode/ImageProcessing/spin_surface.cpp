@@ -308,8 +308,10 @@ SurfaceInput MakeSurfaceInputImpl(const cv::Mat& raw_gray_crop, float radius, in
             float* fm_line = flat_masked.ptr<float>(r);
             for (int c = 0; c < cols; ++c) {
                 if (vn_line[c] != 0) {
+                    // Variance-stabilizing Anscombe square-root tone-map after exact linear glare masking.
+                    const float compressed = std::sqrt(std::clamp(fd_line[c], 0.0f, glare_level));
                     vf_line[c] = 1.0f;
-                    fm_line[c] = fd_line[c];
+                    fm_line[c] = compressed;
                 } else {
                     vf_line[c] = 0.0f;
                     fm_line[c] = 0.0f;

@@ -141,11 +141,12 @@ typedef struct detect_shot_event {
     uint32_t cmp_transit_us;      // Protocol 5 width: sampled HIGH (legacy PIO) or summed ADC Schmitt width
     uint32_t raw_ticks;           // cumulative raw PIO ticks (zero on ADC path)
     uint32_t max_low_upper_us;    // largest proven upper bound L_max on merged LOW gaps (< quiet_us)
-    uint16_t fragments;           // number of fragments merged in this pass
-    uint16_t adc_sat_samples;     // 1.74 (Rev 06): event-observed ch5 samples >= DETECT_SAT_CODE (0xFFFF unknown)
-    uint8_t  sat_history;         // 1.74 (Rev 06): detect_sat_history_t
-    uint8_t  _sat_pad;
-    uint32_t sat_ring_gen;        // 1.74 (Rev 06): ARMED ring generation bound to this event (0 if none)
+    uint16_t fragments;               // number of fragments merged in this pass
+    uint16_t adc_sat_samples;         // 1.74 (Rev 06): event-observed ch5 samples >= DETECT_SAT_CODE (0xFFFF unknown)
+    uint8_t  sat_history;             // 1.74 (Rev 06): detect_sat_history_t
+    uint8_t  pre_edge_baseline_valid; // 1.82: non-zero when pre_edge_baseline was latched by ADC FSM
+    uint16_t pre_edge_baseline;       // 1.82: pre-rise quiet ch5 baseline latched before pulse (codes)
+    uint32_t sat_ring_gen;            // 1.74 (Rev 06): ARMED ring generation bound to this event (0 if none)
 } detect_shot_event_t;
 
 typedef struct detect_shot_fsm {
@@ -285,6 +286,11 @@ bool detect_shot_poll_bounded(detect_shot_fsm_t *fsm,
 //     returns DSHOT_ADC_DRIFT_FAULT so shot.c cleanly disarms to SHOT_IDLE.
 //     When cfg.check_drift == false (HPF_TRACK), idle_blk_n and
 //     idle_drift_blks remain 0 and DSHOT_ADC_DRIFT_FAULT is never returned.
+//   - Pre-rise rolling quiet baseline (1.82): in DSHOT_ADC_IDLE (regardless of
+//     check_drift), 256-sample blocks are accumulated strictly while v <= thr_low
+//     (resetting the partial block if v > thr_low) and double-buffered into
+//     pre_edge_baseline. Compare up to two blocks back to tolerate alternating
+//     ripple without following a sustained rising skirt.
 // ---------------------------------------------------------------------------
 
 #define DETECT_ADC_THR_HIGH_DEFAULT     180u   // +145 mV above baseline
@@ -354,7 +360,8 @@ typedef struct {
     uint64_t           emitted_start_group; // first high group of most recent DSHOT_ADC_EMITTED
     uint64_t           quiet_start_group;
     uint64_t           seg_start_group;
-    uint32_t           rise_lead_ns;    // interpolated rise to first high sample
+    uint32_t           rise_lead_ns;      // interpolated rise to first high sample
+    uint32_t           quiet_blk_sum;     // 1.82: rolling quiet-block sum (v <= thr_low in IDLE)
     uint64_t           fall_est_us;
     uint64_t           t_prev_min_us;
     uint64_t           t_prev_max_us;
@@ -364,6 +371,12 @@ typedef struct {
     uint64_t           t_last_fall_max_us;
     uint32_t           pulse_sat_samples; // 1.74 (Rev 06): ch5 samples >= DETECT_SAT_CODE in active candidate
     uint32_t           ring_gen;          // 1.74 (Rev 06): bound ARMED ring generation
+    uint16_t           quiet_blk_n;       // 1.82: samples in current partial quiet block
+    uint16_t           quiet_prev_mean;   // 1.82: most recently completed 256-sample quiet block mean
+    uint16_t           quiet_older_mean;  // 1.82: previous comparison point for alternating ripple
+    uint16_t           pre_edge_baseline; // 1.82: double-buffered pre-rise quiet ch5 baseline (codes)
+    uint16_t           pulse_pre_edge_baseline; // 1.82: latched on IDLE -> IN_PULSE for ev_out
+    bool               quiet_have_prev;   // 1.82: at least one 256-sample quiet block completed
     bool               pulse_history_clean;
     bool               initialized;
     bool               have_prev;
@@ -416,7 +429,7 @@ typedef struct {
 typedef struct {
     uint16_t quality;          // detect_quality_t bitmask (DQ_*)
     uint32_t adc_transit_ns;   // measured FWHM or diagnostic 4:1 estimate when clipped; 0 if unavailable
-    uint32_t adc_transit_lo_ns;// inner crossing bound (ns); both width bounds zero if clipped
+    uint32_t adc_transit_lo_ns;// inner crossing bound (ns); bounds zero for saturation or missing outer bracket
     uint32_t adc_transit_hi_ns;// outer crossing bound (ns); not a bound on a hidden peak
     uint16_t adc_peak;         // peak above baseline (codes)
     uint16_t adc_baseline;     // pre-bump baseline (codes)

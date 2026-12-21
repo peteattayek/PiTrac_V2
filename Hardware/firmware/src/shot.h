@@ -398,7 +398,7 @@ typedef struct {
     uint8_t  piv_bg_frame;     // 0=off, 1=+1 zero-strobe BG frame (def 1)
     uint8_t  piv_max_frames;   // 2..16 total frames incl. BG (def 12)
     uint32_t piv_gap_us;       // 60..500 us REQ_EXP LOW gap (def 100)
-    uint32_t piv_period_us;    // 11200..25000 us frame cadence (def 11500)
+    uint32_t piv_period_us;    // 4500..25000 us frame cadence (def 11500)
     uint32_t piv_fov_mm;       // 150..600 mm usable FOV travel after P0 (def 340)
     uint32_t piv_pulse_us;     // 5..40 us sharp PIV/movie pulse width (def 10)
 } shot_proto_t;

@@ -979,6 +979,8 @@ std::string SerializeDatasetShotMetaJson(
         if (r.adc_baseline.has_value()) os << *r.adc_baseline; else os << "null";
         os << ",\"adc_sat_samples\":";
         if (r.adc_sat_samples.has_value()) os << static_cast<unsigned int>(*r.adc_sat_samples); else os << "null";
+        os << ",\"adc_asym_q8\":";
+        if (r.adc_asym_q8.has_value()) os << static_cast<int>(*r.adc_asym_q8); else os << "null";
         os << ",\"hand\":";
         if (r.hand) os << "\"" << JsonEscape(*r.hand) << "\""; else os << "null";
         os << ",\"pattern_mode\":";
@@ -1332,6 +1334,7 @@ struct JsonValue {
     enum class Kind { kNull, kBool, kNumber, kString, kArray, kObject };
     Kind kind = Kind::kNull;
     bool bool_val = false;
+    bool is_integer_token = false;
     double num_val = 0.0;
     std::string str_val;
     std::vector<JsonValue> arr_val;
@@ -1491,6 +1494,7 @@ private:
         } else {
             while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
         }
+        const size_t integer_end = pos_;
         if (pos_ < s_.size() && s_[pos_] == '.') {
             ++pos_;
             if (pos_ >= s_.size() || !std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
@@ -1518,6 +1522,8 @@ private:
         }
         out = JsonValue{};
         out.kind = JsonValue::Kind::kNumber;
+        // Preserve token type even when strtod rounds a fractional value to an integer.
+        out.is_integer_token = (pos_ == integer_end);
         out.num_val = v;
         return true;
     }
@@ -1970,6 +1976,16 @@ bool ParseDatasetShotMetaJson(
                 return false;
             }
             r.adc_sat_samples = static_cast<uint16_t>(*sat_i);
+        }
+        if (const JsonValue* asym_v = rn->Find("adc_asym_q8"); asym_v && asym_v->kind != JsonValue::Kind::kNull) {
+            auto asym_i = JsonOptInt64(*rn, "adc_asym_q8");
+            if (!asym_v->is_integer_token || !asym_i ||
+                *asym_i < static_cast<int64_t>(std::numeric_limits<int16_t>::min()) ||
+                *asym_i > static_cast<int64_t>(std::numeric_limits<int16_t>::max())) {
+                error_out = "adc_asym_q8 out of int16 [-32768..32767] range or non-integer in meta.json";
+                return false;
+            }
+            r.adc_asym_q8 = static_cast<int16_t>(*asym_i);
         }
         r.hand = JsonOptString(*rn, "hand");
         r.pattern_mode = JsonOptString(*rn, "pattern_mode");

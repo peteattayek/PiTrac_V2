@@ -3687,6 +3687,329 @@ static bool v178_float_refine_double_parity(void) {
     return true;
 }
 
+// 1.82: Double-buffered pre-rise quiet baseline retention across slow transits (> 25 ms):
+//   - Works under HPF_TRACK (check_drift = false) while keeping idle_blk_* == 0
+//   - Resets partial quiet block when v > thr_low and promotes previous completed block
+//     so sub-thr_low and thr_low..thr_high rising feet never contaminate adc_baseline
+//   - 27.6 ms slow putt (3 ms pre-rise foot, rising 50% still in [0..3839]) refines
+//     cleanly with true ~9-code baseline and zero spurious DQ_NO_CROSSING (both !compact_ok
+//     and contaminated compact_full_ring tail)
+//   - > 30.72 ms (~42.6 ms) transit whose rising 50% scrolled out reports true ~9-code
+//     adc_baseline AND honestly flags DQ_WINDOW_CLIP | DQ_NO_CROSSING
+//   - ev == NULL (detect_shot_refine) backward compatibility preserved.
+static bool v182_slow_transit_pre_edge_baseline(void) {
+    const uint32_t rate = 125000u;
+    const uint16_t base = 9u;
+    detect_adc_cfg_t acfg;
+    detect_adc_cfg_default(&acfg);
+    acfg.check_drift = false; // HPF_TRACK default
+
+    // 1. Double-buffer promotion & pre-rise foot guard in DSHOT_ADC_IDLE.
+    {
+        detect_adc_fsm_t fsm;
+        detect_shot_event_t ev;
+        uint16_t blk[256];
+        CHECK(detect_adc_init(&fsm, &acfg, base));
+        CHECK(fsm.pre_edge_baseline == base);
+        uint64_t g = 0u;
+
+        // Enter DSHOT_ADC_IDLE on first quiet sample -> 0 completed blocks => base_code.
+        blk[0] = base;
+        CHECK(detect_adc_feed_batch(&fsm, blk, 1u, g, 10000u, 10000u, rate, &ev, NULL) == DSHOT_ADC_NONE);
+        CHECK(fsm.state == DSHOT_ADC_IDLE && fsm.pre_edge_baseline == base);
+        g += 1u;
+
+        // Block 1 (mean 11): only 1 block completed -> fallback to latest completed block (11).
+        for (size_t i = 0u; i < 256u; i++) blk[i] = 11u;
+        CHECK(detect_adc_feed_batch(&fsm, blk, 256u, g, 10000u + g * 8u, 10000u + g * 8u, rate, &ev, NULL) == DSHOT_ADC_NONE);
+        CHECK(fsm.pre_edge_baseline == 11u && fsm.idle_blk_n == 0u && fsm.idle_drift_blks == 0u);
+        g += 256u;
+
+        // Block 2 (mean 10): promotes previous block (11), buffers 10.
+        for (size_t i = 0u; i < 256u; i++) blk[i] = 10u;
+        CHECK(detect_adc_feed_batch(&fsm, blk, 256u, g, 10000u + g * 8u, 10000u + g * 8u, rate, &ev, NULL) == DSHOT_ADC_NONE);
+        CHECK(fsm.pre_edge_baseline == 11u && fsm.quiet_prev_mean == 10u);
+        g += 256u;
+
+        // Block 3 & 4 (steady mean 9): promotes 10, then promotes 9.
+        for (size_t i = 0u; i < 256u; i++) blk[i] = 9u;
+        CHECK(detect_adc_feed_batch(&fsm, blk, 256u, g, 10000u + g * 8u, 10000u + g * 8u, rate, &ev, NULL) == DSHOT_ADC_NONE);
+        CHECK(fsm.pre_edge_baseline == 10u && fsm.quiet_prev_mean == 9u);
+        g += 256u;
+        CHECK(detect_adc_feed_batch(&fsm, blk, 256u, g, 10000u + g * 8u, 10000u + g * 8u, rate, &ev, NULL) == DSHOT_ADC_NONE);
+        CHECK(fsm.pre_edge_baseline == 9u && fsm.quiet_prev_mean == 9u);
+        g += 256u;
+
+        // Block 5 (gentle sub-thr_low foot rising 9..80, mean ~45): step > 2 holds pre_edge_baseline == 9!
+        for (size_t i = 0u; i < 256u; i++) blk[i] = (uint16_t)(9u + (i * 72u) / 255u);
+        CHECK(detect_adc_feed_batch(&fsm, blk, 256u, g, 10000u + g * 8u, 10000u + g * 8u, rate, &ev, NULL) == DSHOT_ADC_NONE);
+        CHECK(fsm.pre_edge_baseline == 9u && fsm.quiet_prev_mean > 40u);
+        g += 256u;
+
+        // Partial quiet block (100 samples at 90 <= thr_low) interrupted by 3 ms pre-rise foot
+        // (thr_low=99 < v < thr_high=189): MUST reset partial block and keep pre_edge_baseline == 9!
+        for (size_t i = 0u; i < 100u; i++) blk[i] = 90u;
+        CHECK(detect_adc_feed_batch(&fsm, blk, 100u, g, 10000u + g * 8u, 10000u + g * 8u, rate, &ev, NULL) == DSHOT_ADC_NONE);
+        CHECK(fsm.quiet_blk_n == 100u && fsm.pre_edge_baseline == 9u);
+        g += 100u;
+
+        for (size_t s = 0u; s < 375u; s++) {
+            uint16_t ramp = (uint16_t)(100u + (s * 88u) / 374u); // 100..188 (thr_low..thr_high)
+            CHECK(detect_adc_feed_batch(&fsm, &ramp, 1u, g, 10000u + g * 8u, 10000u + g * 8u, rate, &ev, NULL) == DSHOT_ADC_NONE);
+            CHECK(fsm.state == DSHOT_ADC_IDLE && fsm.quiet_blk_n == 0u && fsm.pre_edge_baseline == 9u);
+            g += 1u;
+        }
+        CHECK(fsm.idle_blk_n == 0u && fsm.idle_blk_sum == 0u && fsm.idle_drift_blks == 0u);
+
+        // Pulse crosses thr_high and closes -> latched event carries exact pre_edge_baseline == 9!
+        for (size_t i = 0u; i < 40u; i++) blk[i] = 800u;
+        for (size_t i = 40u; i < 64u; i++) blk[i] = 9u;
+        CHECK(detect_adc_feed_batch(&fsm, blk, 64u, g, 10000u + g * 8u, 10000u + g * 8u, rate, &ev, NULL) == DSHOT_ADC_EMITTED);
+        CHECK(ev.pre_edge_baseline_valid == 1u && ev.pre_edge_baseline == 9u);
+    }
+
+    // 2. 27.6 ms slow putt (sigma=960 samples, amp=650, ~3.0 ms pre-rise foot thr_low..thr_high,
+    //    rising 50% still inside [0..3839]): verify both !compact_ok (2 ms snapshot age) and
+    //    immediate snapshot (contaminated compact_full_ring tail) report true adc_baseline == 9
+    //    and refine cleanly without spurious DQ_NO_CROSSING!
+    {
+        static uint16_t chrono[9000];
+        static uint16_t snap_nf[DETECT_SHOT_COPY_MAX_GROUPS];
+        const double sigma = 960.0;
+        const double amp   = 650.0;
+        const double center = 5000.0; // > 40 ms of leading quiet & gentle Gaussian foot
+        for (size_t i = 0u; i < 9000u; i++) {
+            const double d = ((double)i - center) / sigma;
+            double v = (double)base + amp * exp(-0.5 * d * d);
+            if (v > 4095.0) v = 4095.0;
+            chrono[i] = (uint16_t)llround(v);
+        }
+
+        detect_adc_fsm_t fsm;
+        CHECK(detect_adc_init(&fsm, &acfg, base));
+        detect_shot_event_t ev;
+        memset(&ev, 0, sizeof ev);
+        bool emitted = false;
+        size_t consumed_total = 0u;
+        const uint64_t t0 = 100000u;
+        for (size_t pos = 0u; pos < 9000u && !emitted; pos += 128u) {
+            const size_t n = (9000u - pos < 128u) ? (9000u - pos) : 128u;
+            size_t c = 0u;
+            const uint64_t tp = t0 + (uint64_t)pos * 8u;
+            if (detect_adc_feed_batch(&fsm, chrono + pos, n, (uint64_t)pos, tp, tp, rate, &ev, &c) == DSHOT_ADC_EMITTED) {
+                consumed_total = pos + c;
+                emitted = true;
+            }
+        }
+        CHECK(emitted && ev.pre_edge_baseline_valid == 1u &&
+              ev.pre_edge_baseline >= base && ev.pre_edge_baseline <= (uint16_t)(base + 2u));
+        CHECK(ev.cmp_transit_us >= 27000u && ev.cmp_transit_us <= 28200u);
+        CHECK(ev.sat_history == DETECT_SAT_HIST_KNOWN_CLEAN);
+
+        const double exp_fwhm_ns = 2.0 * sqrt(2.0 * log(2.0)) * sigma * 8000.0;
+
+        // 2a. !compact_ok: snapshot ends 2.0 ms (250 samples) after ev.t_ref_us so
+        //     k_fall_max + n_span + 256 > 3840 AND snap_nf[3839] sits inside the >100-code foot!
+        const size_t end_2a = consumed_total + 250u;
+        CHECK(end_2a <= 9000u && end_2a >= DETECT_SHOT_COPY_MAX_GROUPS);
+        for (size_t k = 0u; k < DETECT_SHOT_COPY_MAX_GROUPS; k++) {
+            snap_nf[k] = chrono[end_2a - 1u - k];
+        }
+        CHECK(snap_nf[DETECT_SHOT_COPY_MAX_GROUPS - 1u] > 100u); // tail is inside pre-rise foot!
+
+        const uint64_t t_new_2a = t0 + (uint64_t)(end_2a - 1u) * 8u;
+        detect_shot_snap_t snap = {
+            .ch5 = snap_nf, .len = DETECT_SHOT_COPY_MAX_GROUPS, .rate_hz = rate, .decim = 1u,
+            .t_snap_us = t_new_2a, .t_newest_min_us = t_new_2a, .t_newest_max_us = t_new_2a,
+        };
+        detect_shot_refined_t ref;
+        uint16_t q = detect_shot_refine_event(&snap, &ev, 35.1f, &ref);
+        CHECK((q & DQ_WINDOW_CLIP) != 0u);
+        CHECK((q & DQ_NO_CROSSING) == 0u); // NO spurious DQ_NO_CROSSING!
+        CHECK(!ref.speed_valid);
+        CHECK(ref.adc_baseline == ev.pre_edge_baseline && ref.adc_baseline <= (uint16_t)(base + 2u));
+        CHECK(ref.adc_peak >= 645u && ref.adc_peak <= 655u);
+        CHECK(fabs((double)ref.adc_transit_ns - exp_fwhm_ns) < 50000.0); // within 50 us of 18.085 ms
+        CHECK(abs(ref.adc_asym_q8) <= 8);
+        CHECK(ref.sat_history == DETECT_SAT_HIST_KNOWN_CLEAN);
+
+        // Negative control (ev == NULL via detect_shot_refine): legacy tail sampling sees > 100 codes!
+        const uint64_t age_2a = t_new_2a - ev.t_last_fall_est_us;
+        detect_shot_refined_t ref_null;
+        uint16_t q_null = detect_shot_refine(&snap, ev.cmp_transit_us, ev.fragments, age_2a, 35.1f, &ref_null);
+        CHECK((q_null & DQ_WINDOW_CLIP) != 0u && !ref_null.speed_valid);
+        CHECK(ref_null.adc_baseline == snap_nf[DETECT_SHOT_COPY_MAX_GROUPS - 1u] &&
+              ref_null.adc_baseline > 100u);
+
+        // 2b. Immediate snapshot (age ~56 us, compact_ok initially true, [3584..3839] contaminated
+        //     at > 100 codes by the 3 ms pre-rise foot): demotes to DQ_WINDOW_CLIP with true quiet floor!
+        for (size_t k = 0u; k < DETECT_SHOT_COPY_MAX_GROUPS; k++) {
+            snap_nf[k] = chrono[consumed_total - 1u - k];
+        }
+        const uint64_t t_new_2b = t0 + (uint64_t)(consumed_total - 1u) * 8u;
+        snap.t_snap_us = t_new_2b; snap.t_newest_min_us = t_new_2b; snap.t_newest_max_us = t_new_2b;
+        q = detect_shot_refine_event(&snap, &ev, 35.1f, &ref);
+        CHECK((q & DQ_WINDOW_CLIP) != 0u && (q & DQ_NO_CROSSING) == 0u && !ref.speed_valid);
+        CHECK(ref.adc_baseline == ev.pre_edge_baseline && ref.adc_baseline <= (uint16_t)(base + 2u));
+        CHECK(ref.adc_peak >= 645u && ref.adc_peak <= 655u);
+        CHECK(fabs((double)ref.adc_transit_ns - exp_fwhm_ns) < 50000.0);
+        CHECK(abs(ref.adc_asym_q8) <= 8);
+    }
+
+    // 3. 42.6 ms very slow transit (> 30.72 ms, rising 50% scrolled out of ring):
+    //    MUST report true quiet adc_baseline (9) AND honestly flag DQ_WINDOW_CLIP | DQ_NO_CROSSING!
+    {
+        static uint16_t chrono[12000];
+        static uint16_t snap_nf[DETECT_SHOT_COPY_MAX_GROUPS];
+        const double sigma = 1450.0;
+        const double amp   = 700.0;
+        const double center = 7000.0;
+        for (size_t i = 0u; i < 12000u; i++) {
+            const double d = ((double)i - center) / sigma;
+            double v = (double)base + amp * exp(-0.5 * d * d);
+            if (v > 4095.0) v = 4095.0;
+            chrono[i] = (uint16_t)llround(v);
+        }
+
+        detect_adc_fsm_t fsm;
+        CHECK(detect_adc_init(&fsm, &acfg, base));
+        detect_shot_event_t ev;
+        memset(&ev, 0, sizeof ev);
+        bool emitted = false;
+        size_t consumed_total = 0u;
+        const uint64_t t0 = 200000u;
+        for (size_t pos = 0u; pos < 12000u && !emitted; pos += 128u) {
+            const size_t n = (12000u - pos < 128u) ? (12000u - pos) : 128u;
+            size_t c = 0u;
+            const uint64_t tp = t0 + (uint64_t)pos * 8u;
+            if (detect_adc_feed_batch(&fsm, chrono + pos, n, (uint64_t)pos, tp, tp, rate, &ev, &c) == DSHOT_ADC_EMITTED) {
+                consumed_total = pos + c;
+                emitted = true;
+            }
+        }
+        CHECK(emitted && ev.pre_edge_baseline_valid == 1u &&
+              ev.pre_edge_baseline >= base && ev.pre_edge_baseline <= (uint16_t)(base + 3u));
+        CHECK(ev.cmp_transit_us > 40000u && ev.sat_history == DETECT_SAT_HIST_KNOWN_CLEAN);
+
+        for (size_t k = 0u; k < DETECT_SHOT_COPY_MAX_GROUPS; k++) {
+            snap_nf[k] = chrono[consumed_total - 1u - k];
+        }
+        CHECK(snap_nf[DETECT_SHOT_COPY_MAX_GROUPS - 1u] > 400u); // rising 50% scrolled out!
+
+        const uint64_t t_new = t0 + (uint64_t)(consumed_total - 1u) * 8u;
+        detect_shot_snap_t snap = {
+            .ch5 = snap_nf, .len = DETECT_SHOT_COPY_MAX_GROUPS, .rate_hz = rate, .decim = 1u,
+            .t_snap_us = t_new, .t_newest_min_us = t_new, .t_newest_max_us = t_new,
+        };
+        detect_shot_refined_t ref;
+        uint16_t q = detect_shot_refine_event(&snap, &ev, 35.1f, &ref);
+        CHECK((q & (DQ_WINDOW_CLIP | DQ_NO_CROSSING)) == (DQ_WINDOW_CLIP | DQ_NO_CROSSING));
+        CHECK(ref.adc_baseline == ev.pre_edge_baseline && ref.adc_baseline <= (uint16_t)(base + 3u));
+        CHECK(!ref.speed_valid && ref.adc_transit_ns == 0u);
+        CHECK(ref.sat_history == DETECT_SAT_HIST_KNOWN_CLEAN);
+    }
+
+    return true;
+}
+
+// An interrupted stream must not compare a fresh quiet block to a pre-blockage
+// skirt. The next pulse starts after just ONE new 2.048 ms block.
+static bool v182_post_blocked_quiet(void) {
+    detect_adc_cfg_t cfg;
+    detect_adc_cfg_default(&cfg);
+    cfg.check_drift = false;
+    detect_adc_fsm_t fsm;
+    detect_shot_event_t ev;
+    CHECK(detect_adc_init(&fsm, &cfg, 9u));
+    static uint16_t a[11000];
+    size_t n = 0u;
+    for (size_t i = 0; i < 513u; i++) a[n++] = 9u;
+    for (size_t i = 0; i < 10002u; i++) a[n++] = 500u; // >80 ms
+    for (size_t i = 0; i < 8u + 256u; i++) a[n++] = 39u;
+    for (size_t i = 0; i < 40u; i++) a[n++] = 800u;
+    for (size_t i = 0; i < 8u; i++) a[n++] = 39u;
+    CHECK(detect_adc_feed_batch(&fsm, a, n, 0u, 0u, 0u, 125000u, &ev, NULL) == DSHOT_ADC_EMITTED);
+    CHECK(fsm.blocked_discarded == 1u && ev.pre_edge_baseline_valid);
+    CHECK(ev.pre_edge_baseline == 39u);
+    return true;
+}
+
+// +/-2 codes of ripple across blocks is quiet, but adjacent means differ
+// by four codes forever. A sustained new floor must displace the old one.
+static bool v182_quiet_ripple(void) {
+    detect_adc_cfg_t cfg;
+    detect_adc_cfg_default(&cfg);
+    cfg.check_drift = false;
+    detect_adc_fsm_t fsm;
+    CHECK(detect_adc_init(&fsm, &cfg, 9u));
+    uint16_t a[256] = { 9u };
+    CHECK(detect_adc_feed_batch(&fsm, a, 1u, 0u, 0u, 0u, 125000u, NULL, NULL) == DSHOT_ADC_NONE);
+    for (unsigned b = 0; b < 24u; ++b) {
+        const uint64_t g = 1u + 256u * b;
+        for (size_t i = 0; i < 256u; i++)
+            a[i] = (uint16_t)(b < 2u ? 9u : (b & 1u) ? 41u : 37u);
+        CHECK(detect_adc_feed_batch(&fsm, a, 256u, g, g * 8u, g * 8u, 125000u, NULL, NULL) == DSHOT_ADC_NONE);
+        if (b >= 4u) CHECK(fsm.pre_edge_baseline >= 37u && fsm.pre_edge_baseline <= 41u);
+    }
+    CHECK(fsm.idle_blk_n == 0u && fsm.idle_blk_sum == 0u && fsm.idle_drift_blks == 0u);
+    return true;
+}
+
+static bool v182_gaussian_edge(uint16_t amp, double sigma) {
+    static uint16_t a[13000], nf[DETECT_SHOT_COPY_MAX_GROUPS];
+    const double fwhm = sigma * 2.0 * sqrt(2.0 * log(2.0));
+    make_gaussian(a, 13000u, 9u, amp, 9000.0, fwhm);
+    detect_adc_cfg_t cfg;
+    detect_adc_cfg_default(&cfg);
+    cfg.check_drift = false;
+    detect_adc_fsm_t fsm;
+    detect_shot_event_t ev;
+    CHECK(detect_adc_init(&fsm, &cfg, 9u));
+    size_t end = 0u;
+    CHECK(detect_adc_feed_batch(&fsm, a, 13000u, 0u, 0u, 0u, 125000u, &ev, &end) == DSHOT_ADC_EMITTED);
+    CHECK(ev.pre_edge_baseline_valid && ev.pre_edge_baseline >= 9u && ev.pre_edge_baseline <= 12u);
+    CHECK(end >= DETECT_SHOT_COPY_MAX_GROUPS);
+    for (size_t i = 0; i < DETECT_SHOT_COPY_MAX_GROUPS; ++i) nf[i] = a[end - 1u - i];
+    const detect_shot_snap_t snap = {
+        .ch5 = nf, .len = DETECT_SHOT_COPY_MAX_GROUPS, .rate_hz = 125000u, .decim = 1u,
+        .t_snap_us = (end - 1u) * 8u,
+    };
+    detect_shot_refined_t r;
+    const uint16_t q = detect_shot_refine_event(&snap, &ev, 35.1f, &r);
+    CHECK(detect_shot_last_scan_ops() <= 6u * snap.len);
+    if (ev.cmp_transit_us < 25000u) {
+        // A quiet compact tail must give exactly the legacy refinement.
+        detect_shot_refined_t legacy;
+        ev.pre_edge_baseline_valid = 0u;
+        CHECK(detect_shot_refine_event(&snap, &ev, 35.1f, &legacy) == DQ_OK);
+        CHECK(r.speed_valid && memcmp(&legacy, &r, sizeof r) == 0);
+        return true;
+    }
+    CHECK(ev.cmp_transit_us <= 30720u);
+    if (amp == 3500u) {
+        // 25.256 ms: the compact tail rises from 16 to 35 codes. Its mean
+        // of 23 is only 14 above quiet, not enough to trip a +16 guard.
+        CHECK(nf[3839] == 16u && nf[3584] > 30u);
+    } else {
+        // 30.272 ms: observed 50% crossing, but the older OUTER uncertainty
+        // bracket has left the ring. Report only the diagnostic measurement.
+        CHECK(nf[3839] == 181u && nf[3839] < 9u + amp / 2u);
+        CHECK(r.adc_transit_lo_ns == 0u && r.adc_transit_hi_ns == 0u);
+    }
+    CHECK(q == DQ_WINDOW_CLIP && !r.speed_valid);
+    CHECK(r.adc_baseline == ev.pre_edge_baseline && r.adc_peak == 9u + amp - r.adc_baseline);
+    CHECK(fabs((double)r.adc_transit_ns - fwhm * 8000.0) < 100000.0 && abs(r.adc_asym_q8) <= 8);
+    return true;
+}
+
+static bool v182_compact_tail(void) {
+    return v182_gaussian_edge(1200u, 550.0) && v182_gaussian_edge(3500u, 614.0);
+}
+
+static bool v182_retained_half_height(void) {
+    return v182_gaussian_edge(350u, 1351.0);
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -3725,6 +4048,11 @@ int main(int argc, char **argv) {
         TEST(v174_mic_railed_warmup_and_clipped_hit),
         TEST(v177_fw2_mic_tracker_max_dev),
         TEST(v178_float_refine_double_parity),
+        TEST(v182_slow_transit_pre_edge_baseline),
+        TEST(v182_post_blocked_quiet),
+        TEST(v182_quiet_ripple),
+        TEST(v182_compact_tail),
+        TEST(v182_retained_half_height),
 #undef TEST
     };
     if (argc == 2) {

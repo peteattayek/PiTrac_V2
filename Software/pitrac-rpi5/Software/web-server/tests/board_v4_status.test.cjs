@@ -395,8 +395,9 @@ test('configureTriggerMode sends alt_56/t1_a_20us defaults, custom path/gaps/pre
 
     // Defaults: alt_56 + 38.00 mm for 2a, default gaps for 2a-LUT, t1_a_20us for 2b
     await ctx.configureTriggerMode('optical');
-    assert.match(elements['v4-diag-output'].textContent, /5×20 µs requested.*alt_56.*38\.00 mm.*scheduled pulses/);
+    assert.match(elements['v4-diag-output'].textContent, /5×20 µs requested.*alt_56.*38\.00 mm, mic=log.*scheduled pulses/);
     await ctx.configureTriggerMode('optical_lut');
+    assert.match(elements['v4-diag-output'].textContent, /mode=lut, default gaps, 38\.00 mm, mic=log/);
     await ctx.configureTriggerMode('mic_only');
     assert.match(elements['v4-diag-output'].textContent, /t1_a_20us/);
 

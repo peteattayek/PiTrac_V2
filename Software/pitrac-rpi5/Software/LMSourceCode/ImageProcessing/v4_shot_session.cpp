@@ -74,6 +74,9 @@ std::string FormatReportTelemetry(const BoardShotReport& r) {
     if (r.adc_sat_samples.has_value()) {
         oss << " sat=" << static_cast<unsigned>(*r.adc_sat_samples);
     }
+    if (r.adc_asym_q8.has_value()) {
+        oss << " asym_q8=" << static_cast<int>(*r.adc_asym_q8);
+    }
     if (r.detect_quality.has_value()) {
         oss << " q=0x" << std::hex << std::setfill('0') << std::setw(4) << *r.detect_quality
             << std::dec << std::setfill(' ');

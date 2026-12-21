@@ -1934,7 +1934,7 @@ static bool v173_optical_transit_window(void) {
 
 static bool v180_cli_dry_frame_args(void) {
     boot_all();
-    const char *bad[] = { "shot test 0", "shot test 17", "shot test 3 11199",
+    const char *bad[] = { "shot test 0", "shot test 17", "shot test 3 4499",
         "shot test 3 11500 60x", "shot test 3 11500 100 extra",
         "cam trig 0 4000 -1", "cam trig 0 4000 2 25001",
         "cam trig 0 4000 2 11500 501", "cam trig 0 4000 2 11500 60 extra" };
@@ -1942,6 +1942,17 @@ static bool v180_cli_dry_frame_args(void) {
         run_cli(bad[i]);
         CHECK(strstr(g_out, "usage:") && !shot_last_ref() && !camera_busy());
     }
+    // 1.82: ROI-ready piv_period_us floor 4500..25000 us via `shot pat piv_period_us`.
+    run_cli("shot pat piv_period_us 4499");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_proto()->piv_period_us == STROBE_PIV_PERIOD_DEFAULT_US);
+    run_cli("shot pat piv_period_us 8350");
+    CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_period_us == 8350u);
+    run_cli("shot pat piv_period_us 7550");
+    CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_period_us == 7550u);
+    run_cli("shot pat piv_period_us 4500");
+    CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_period_us == 4500u);
+    run_cli("shot pat piv_period_us 11500");
+    CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_period_us == 11500u);
     char *test[] = { "shot", "test", "3" };
     char *trig[] = { "cam", "trig" };
     CHECK(!allowed_while_live(3, test) && !allowed_while_live(2, trig));

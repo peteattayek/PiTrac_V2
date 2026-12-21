@@ -14880,6 +14880,177 @@ static bool v181_short_nonclipped_putt_and_15us_width(void) {
     return true;
 }
 
+// 1.82: ROI-ready piv_period_us parameter bounds (4500..25000), scaled crossovers in
+//       plan_interval_consistent_piv(), live 7550 us 20 m/s movie PIV + 2 m/s slow putt
+//       past ADC0 dead zone, and > 30.72 ms slow transit keeping quiet adc_baseline +
+//       SHOT_FB_WINDOW_CLIP_PUTTER routing.
+static bool v182_roi_piv_period_cli_interval_and_slow_putt(void) {
+    // 1. Parameter floor bounds: 8350 / 7550 / 4500 accepted; 4499 / 25001 rejected.
+    {
+        g_legacy_1frame = false;
+        reset_all(true);
+        const shot_param_desc_t *dp = shot_param_find("piv_period_us");
+        CHECK(dp != NULL);
+        CHECK(shot_param_set_u32(dp, 4499u) == SHOT_PARAM_ERR_RANGE);
+        CHECK(shot_param_set_u32(dp, 25001u) == SHOT_PARAM_ERR_RANGE);
+        CHECK(shot_proto()->piv_period_us == STROBE_PIV_PERIOD_DEFAULT_US);
+        CHECK(shot_param_set_u32(dp, 8350u) == SHOT_PARAM_OK && shot_proto()->piv_period_us == 8350u);
+        CHECK(shot_param_set_u32(dp, 7550u) == SHOT_PARAM_OK && shot_proto()->piv_period_us == 7550u);
+        CHECK(shot_param_set_u32(dp, 4500u) == SHOT_PARAM_OK && shot_proto()->piv_period_us == 4500u);
+    }
+
+    // 2. plan_interval_consistent_piv() at 7550 us (v_extra_f1=18.28, v_fast=27.42 m/s):
+    //    - 18.0 m/s straddles old 18.0 boundary -> NOW ACCEPTED (no regime change at 7550 us)!
+    //    - 20.0 m/s -> fires live multi-frame MOVIE PIV (4 strobe + 1 BG = 5 frames)!
+    //    - 18.28 m/s (v_extra_f1) and 27.42 m/s (v_fast) -> REJECTED as interval-uncertain!
+    {
+        g_legacy_1frame = false;
+        reset_all(true);
+        g_path_mm = 25.0f;
+        CHECK(shot_param_set_u32(shot_param_find("piv_period_us"), 7550u) == SHOT_PARAM_OK);
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+
+        inject_ball_pass_ex(18.0f, 2000.0);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+        cam_rx_push(CAM_WORD_TIMEOUT);
+        pitrac_service(); pitrac_service();
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_CAM_TIMEOUT);
+        CHECK(r->refined.speed_valid &&
+              r->refined.speed_lo_mps < 18.0f && r->refined.speed_hi_mps >= 18.0f);
+        CHECK(!r->interval_rejected && !r->used_fallback &&
+              (r->evidence_flags & SHOT_EV_SPEED_CERTIFIED) != 0u);
+        CHECK((r->frame_plan.flags & SHOT_FRAME_F_MOVIE_MODE) != 0u &&
+              r->frame_plan.frame_period_us == 7550u);
+    }
+
+    {
+        g_legacy_1frame = false;
+        reset_all(true);
+        g_path_mm = 25.0f;
+        CHECK(shot_param_set_u32(shot_param_find("piv_period_us"), 7550u) == SHOT_PARAM_OK);
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+
+        inject_ball_pass_ex(20.0f, 2000.0);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+        strobe_multiframe_cfg_t mf; strobe_multiframe_cfg_default(&mf);
+        mf.period_us = 7550u;
+        strobe_profile_t exp_prof; strobe_frame_plan_t exp_fp;
+        CHECK(strobe_plan_multiframe(20.0f, &mf, &exp_prof, &exp_fp) == STROBE_PLAN_OK);
+        CHECK((exp_fp.flags & SHOT_FRAME_F_MOVIE_MODE) != 0u && exp_fp.strobe_frames >= 3u);
+        g_sm[1][0].tx = 0u;
+        CHECK(complete_live_profile_from_cam_wait(&exp_prof, WAVE_HEALTHY));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && !r->used_fallback && !r->interval_rejected);
+        CHECK((r->frame_plan.flags & SHOT_FRAME_F_MOVIE_MODE) != 0u &&
+              r->frame_plan.frame_period_us == 7550u &&
+              r->frame_plan.strobe_frames >= 3u &&
+              r->pulses_fired == exp_prof.count);
+    }
+
+    {
+        float vf1 = 0.0f, vfast = 0.0f;
+        strobe_multiframe_crossovers(7550u, &vf1, &vfast);
+        const float crossings[2] = { vf1, vfast };
+        for (unsigned ci = 0u; ci < 2u; ci++) {
+            g_legacy_1frame = false;
+            reset_all(true);
+            g_path_mm = 25.0f;
+            CHECK(shot_param_set_u32(shot_param_find("piv_period_us"), 7550u) == SHOT_PARAM_OK);
+            CHECK(arm_and_prove_live_gate(93u));
+            shot_cfg_t cfg; shot_cfg_default(&cfg);
+            cfg.pattern_mode = STROBE_PAT_SHORT;
+            shot_set_cfg(&cfg);
+            CHECK(arm_live_and_settle());
+
+            inject_ball_pass_ex(crossings[ci], 2000.0);
+            pitrac_service();
+            CHECK(pump_ring_wait_to_cam_wait());
+            cam_rx_push(CAM_WORD_TIMEOUT);
+            pitrac_service(); pitrac_service();
+            const shot_result_t *r = shot_last_ref();
+            CHECK(r && r->end == SHOT_END_CAM_TIMEOUT);
+            CHECK(r->refined.speed_lo_mps < crossings[ci] &&
+                  r->refined.speed_hi_mps >= crossings[ci]);
+            CHECK(r->interval_rejected && r->fallback_reason == SHOT_FB_INTERVAL_UNCERTAIN);
+            CHECK((r->evidence_flags & SHOT_EV_SPEED_CERTIFIED) == 0u);
+        }
+    }
+
+    // 3. Live 7550 us slow putt (2.0 m/s) executes past ADC0 28-34 ms dead zone cleanly!
+    {
+        g_legacy_1frame = false;
+        reset_all(true);
+        g_path_mm = 35.1f;
+        g_idle_ch5_code = 9u;
+        CHECK(shot_param_set_u32(shot_param_find("piv_period_us"), 7550u) == SHOT_PARAM_OK);
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+        for (int i = 0; i < 6; i++) { sim_advance_us(2000u); pitrac_service(); }
+
+        inject_ball_pass_ex(2.0f, 1200.0);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+        strobe_multiframe_cfg_t mf; strobe_multiframe_cfg_default(&mf);
+        mf.period_us = 7550u;
+        strobe_profile_t exp_prof; strobe_frame_plan_t exp_fp;
+        CHECK(strobe_plan_multiframe(2.0f, &mf, &exp_prof, &exp_fp) == STROBE_PLAN_OK);
+        strobe_watch_plan_t wp;
+        CHECK(strobe_live_watch_plan(exp_prof.t_rise_us, exp_prof.width_us, exp_prof.gap_us,
+                                     exp_prof.count, strobe_profile_duration_us(&exp_prof),
+                                     STROBE_LIVE_WATCH_MAX_US, &wp));
+        CHECK(!wp.full_burst && wp.next_unwatched_rise_us >= 34000u);
+        CHECK(v180_movie_from_cam_wait(&exp_prof, &exp_fp, &wp));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->strobe.live_fired);
+        CHECK(r->refined.adc_baseline == 9u);
+        CHECK(r->frame_plan.frame_period_us == 7550u && r->pulses_fired == exp_prof.count);
+    }
+
+    // 4. Live > 30.72 ms very slow transit (1.0 m/s, HPF_TRACK, quiet floor = 9):
+    //    preserves SHOT_FB_WINDOW_CLIP_PUTTER routing AND reports true quiet adc_baseline == 9!
+    {
+        g_legacy_1frame = false;
+        reset_all(true);
+        g_path_mm = 35.1f;
+        g_idle_ch5_code = 9u;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+        for (int i = 0; i < 6; i++) { sim_advance_us(2000u); pitrac_service(); }
+
+        inject_ball_pass_ex(1.0f, 1200.0);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+        cam_rx_push(CAM_WORD_TIMEOUT);
+        pitrac_service(); pitrac_service();
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_CAM_TIMEOUT);
+        CHECK((r->refined.quality & (DQ_WINDOW_CLIP | DQ_NO_CROSSING)) ==
+              (DQ_WINDOW_CLIP | DQ_NO_CROSSING));
+        CHECK(r->refined.adc_baseline == 9u);
+        CHECK(r->refined.sat_history == DETECT_SAT_HIST_KNOWN_CLEAN);
+        CHECK(r->used_fallback && r->fallback_reason == SHOT_FB_WINDOW_CLIP_PUTTER &&
+              r->profile_executed == SHOT_PROF_EXEC_NONE); // CAM_TIMEOUT -> none executed
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -15001,6 +15172,7 @@ int main(int argc, char **argv) {
         TEST(v180_piv_interval_and_launch),
         TEST(v180_mic_backup_fixed),
         TEST(v181_short_nonclipped_putt_and_15us_width),
+        TEST(v182_roi_piv_period_cli_interval_and_slow_putt),
 #undef TEST
     };
     if (argc == 2) {

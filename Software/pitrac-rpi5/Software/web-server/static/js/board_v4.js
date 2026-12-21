@@ -1639,7 +1639,7 @@ async function configureTriggerMode(kind) {
         pattern_mode: "lut",
         gaps_preset: "default",
       };
-      label = `Step 2a-LUT Optical-Only (LUT, default gaps, ${pathMmStr} mm, mic=off)`;
+      label = `Step 2a-LUT Optical-Only (LUT, default gaps, ${pathMmStr} mm, mic=log)`;
     } else {
       const gapsEl = document.getElementById("v4-trig-opt-gaps");
       const rawGaps = gapsEl && typeof gapsEl.value === "string" && gapsEl.value ? gapsEl.value : "alt_56";
@@ -1652,7 +1652,7 @@ async function configureTriggerMode(kind) {
         short_count: 5,
         gaps_preset: gapsPreset,
       };
-      label = `Step 2a Optical-Only (SHORT 5×20 µs, ${V4_OPTICAL_GAPS_LABELS[gapsPreset]}, ${pathMmStr} mm, mic=off)`;
+      label = `Step 2a Optical-Only (SHORT 5×20 µs, ${V4_OPTICAL_GAPS_LABELS[gapsPreset]}, ${pathMmStr} mm, mic=log)`;
     }
   }
 
@@ -1673,8 +1673,8 @@ async function configureTriggerMode(kind) {
         isMicOnly
           ? `Configured 2b MIC_ONLY (${d.preset || micPreset}, beam_off=${Boolean(d.beam_off)}):`
           : isOpticalLut
-            ? `Configured 2a-LUT OPTICAL_ONLY (mode=lut, default gaps, ${pathMmStr} mm, mic=off):`
-            : `Configured 2a OPTICAL_ONLY (mode=short, 5×20 µs requested, ${V4_OPTICAL_GAPS_LABELS[gapsPreset]}, ${pathMmStr} mm, mic=off). Check scheduled pulses in the shot report:`,
+            ? `Configured 2a-LUT OPTICAL_ONLY (mode=lut, default gaps, ${pathMmStr} mm, mic=log):`
+            : `Configured 2a OPTICAL_ONLY (mode=short, 5×20 µs requested, ${V4_OPTICAL_GAPS_LABELS[gapsPreset]}, ${pathMmStr} mm, mic=log). Check scheduled pulses in the shot report:`,
         d.output || "",
       ];
       if (d.custom_output) lines.push(d.custom_output);

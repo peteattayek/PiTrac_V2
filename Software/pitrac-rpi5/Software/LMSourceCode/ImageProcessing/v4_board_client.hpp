@@ -154,6 +154,7 @@ struct BoardShotReport {
     std::optional<uint16_t> adc_peak;
     std::optional<uint16_t> adc_baseline;
     std::optional<uint16_t> adc_sat_samples;
+    std::optional<int16_t> adc_asym_q8;
     std::optional<std::string> hand;
     std::optional<std::string> pattern_mode;
     std::optional<uint32_t> first_delay_us;

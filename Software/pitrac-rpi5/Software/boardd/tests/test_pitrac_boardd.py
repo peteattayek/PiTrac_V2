@@ -708,13 +708,14 @@ class TestPitracBoarddM1(unittest.TestCase):
             "shot": "shot state : IDLE (dry)\n",
             "beam": "beam     : off\nfreq     : 104166 Hz\n",
             "shot cfg clip hybrid": "shot cfg updated (runtime-only; not persisted in flash).\n",
-            "shot mic off": "shot mic updated (runtime-only): off  thresh=120/3x/1500us\n",
+            "shot mic log": "shot mic updated (runtime-only): log  thresh=120/3x/1500us\n",
             "detect path 40.79": "beam path <- 40.79 mm\n",
-            "shot cfg": "shot cfg : hand=RH mode=lut hpf=track clip=hybrid clip_max=100% mic=off path=40.79 mm\n",
+            "shot cfg": "shot cfg : hand=RH mode=lut hpf=track clip=hybrid clip_max=100% mic=log path=40.79 mm\n",
         })
         for command, bad in (("strobe live", "live : *** ARMED ***"), ("shot", "shot state : ARMED (dry)"),
-                             ("beam", "beam : ON"), ("shot mic off", "REFUSED: busy"),
-                             ("shot cfg", "shot cfg : clip=hybrid mic=off path=0.00 mm")):
+                             ("beam", "beam : ON"), ("shot mic log", "REFUSED: busy"),
+                             ("shot cfg", "shot cfg : clip=hybrid mic=log path=0.00 mm"),
+                             ("shot cfg", "shot cfg : clip=hybrid mic=off path=40.79 mm")):
             previous = board.cli_overrides[command]
             board.cli_overrides[command] = bad
             board.executed_commands.clear()
@@ -724,9 +725,10 @@ class TestPitracBoarddM1(unittest.TestCase):
         board.executed_commands.clear()
         result = core.handle_request(self.web, req)
         self.assertTrue(result["ok"], result)
+        self.assertIn("mic=log", result["data"]["output"])
         self.assertIn("path=40.79 mm", result["data"]["output"])
         self.assertEqual(board.executed_commands, ["strobe live", "shot", "beam", "shot cfg clip hybrid",
-                                                   "shot mic off", "detect path 40.79", "shot cfg"])
+                                                   "shot mic log", "detect path 40.79", "shot cfg"])
 
     def test_optical_pilot_rejects_stale_gaps_and_wrong_field_ack(self) -> None:
         board = FakeBoardPort(proto=5, version=(1 << 16) | 74)
@@ -816,17 +818,19 @@ class TestPitracBoarddM1(unittest.TestCase):
                     "shot pat short_spacing_mm 0",
                     "shot cfg mode short",
                     "shot cfg clip hybrid",
-                    "shot mic off",
+                    "shot mic log",
                     "detect path 38.00",
                     "shot cfg",
                 ],
             )
             self.assertEqual(b174.gaps_mm, [64.0, 72.0, 108.0, 68.0])
             self.assertEqual(b174.pattern_mode, "short")
+            self.assertEqual(b174.mic_mode, "log")
             self.assertEqual(b174.short_count, 5)
             self.assertEqual(b174.short_w, 20)
             self.assertEqual(b174.short_spacing_mm, 0.0)
             self.assertIn("mode=short", res_short["data"]["output"])
+            self.assertIn("mic=log", res_short["data"]["output"])
             self.assertIn("path=38.00 mm", res_short["data"]["output"])
 
             # Daemon defaults also apply to direct IPC callers (38.00 mm, 5 x 20 us).
@@ -896,14 +900,50 @@ class TestPitracBoarddM1(unittest.TestCase):
                     "shot pat gaps default",
                     "shot cfg mode lut",
                     "shot cfg clip hybrid",
-                    "shot mic off",
+                    "shot mic log",
                     "detect path 38.00",
                     "shot cfg",
                 ],
             )
             self.assertEqual(b174.gaps_mm, [54.0, 60.0, 96.0, 58.0, 82.0, 64.0, 90.0, 56.0, 76.0])
             self.assertEqual(b174.pattern_mode, "lut")
+            self.assertEqual(b174.mic_mode, "log")
             self.assertIn("mode=lut", res_lut["data"]["output"])
+            self.assertIn("mic=log", res_lut["data"]["output"])
+
+            # Verify 2a OPTICAL_ONLY with mic=log keeps triggering strictly optical-only
+            # (beam turns ON during DRY arm_shot with enable_beam_for_dry=True, mic_only_beam_off is False)
+            # and explicit operator "shot mic off" over CLI still works unchanged.
+            self.assertTrue(
+                core.handle_request(self.web, {"op": "release_lease", "params": {"lease_id": lease["data"]["lease_id"]}})["ok"]
+            )
+            self.assertTrue(
+                core.handle_request(self.cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"]
+            )
+            shot_lease = core.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
+            self.assertTrue(shot_lease["ok"], shot_lease)
+            arm_res = core.handle_request(
+                self.cam,
+                {"op": "arm_shot", "params": {"strobe_live": False, "enable_beam_for_dry": True}},
+            )
+            self.assertTrue(arm_res["ok"], arm_res)
+            self.assertFalse(arm_res["data"]["mic_only_beam_off"])
+            self.assertTrue(b174.beam_on)
+            self.assertTrue(core.handle_request(self.cam, {"op": "disarm_shot", "params": {}})["ok"])
+            self.assertTrue(
+                core.handle_request(self.cam, {"op": "release_lease", "params": {"lease_id": shot_lease["data"]["lease_id"]}})["ok"]
+            )
+
+            # Explicit direct CLI "shot mic off" remains intact.
+            off_chunks = []
+            direct_off = pl.Link(b174, timeout=0.02, tries=2).cli("shot mic off", out=off_chunks.append)
+            self.assertEqual(direct_off.outcome, "done")
+            self.assertEqual(direct_off.status, 0)
+            self.assertIn("shot mic updated (runtime-only): off", "".join(off_chunks))
+            self.assertEqual(b174.mic_mode, "off")
+
+            lease = core.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})
+            self.assertTrue(lease["ok"], lease)
 
             # Mismatched mode in shot cfg readback must fail closed with PILOT_UNVERIFIED
             orig_sync = b174._sync_dynamic_cli_overrides
@@ -911,7 +951,7 @@ class TestPitracBoarddM1(unittest.TestCase):
             def stale_lut_sync() -> None:
                 orig_sync()
                 b174.cli_overrides["shot cfg"] = (
-                    "shot cfg : hand=RH mode=lut xref=45.00 mm hpf=track clip=hybrid mic=off path=38.00 mm\n"
+                    "shot cfg : hand=RH mode=lut xref=45.00 mm hpf=track clip=hybrid mic=log path=38.00 mm\n"
                 )
 
             b174._sync_dynamic_cli_overrides = stale_lut_sync  # type: ignore[method-assign]
@@ -4200,6 +4240,7 @@ class V174FakeBoardPort(FakeBoardPort):
                 "shot cfg mode short",
                 "shot cfg mode lut",
                 "shot mic off",
+                "shot mic log",
                 "shot pat gaps default",
                 "strobe live on confirm",
                 "strobe live off",
@@ -4265,6 +4306,9 @@ class V174FakeBoardPort(FakeBoardPort):
                 elif line == "shot mic off":
                     self.mic_mode = "off"
                     self.cli_overrides[line] = "shot mic updated (runtime-only): off\n"
+                elif line == "shot mic log":
+                    self.mic_mode = "log"
+                    self.cli_overrides[line] = "shot mic updated (runtime-only): log  thresh=120/3x/1500us\n"
                 elif line.startswith("shot mic only "):
                     pat = line.split()[-1]
                     if pat == "custom" and not self.custom_widths:

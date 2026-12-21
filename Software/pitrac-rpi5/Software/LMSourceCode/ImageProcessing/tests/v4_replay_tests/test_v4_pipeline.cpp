@@ -10369,6 +10369,622 @@ void TestOption1AMultiFramePuttingSupport() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 38. SW-2: Stage-C (C4) -> Tier-2 Seed Leak Fix (B4), 12-bit Anscombe sqrt
+//     Tone-Map (C2) in MakeSurfaceInputNormalized, and adc_asym_q8 End-to-End
+// ---------------------------------------------------------------------------
+void TestSw2StageCSeedLeakAnscombeAndAdcAsym() {
+    // --- Part 1: Stage-C (C4) -> Tier-2 Seed Leak Fix (B4) ---
+    {
+        constexpr double kRpmToRad = 2.0 * kPi / 60.0;
+        StereoRigCalibration rig{};
+        rig.cam0.fx = rig.cam0.fy = 2400.0;
+        rig.cam0.cx = 800.0;
+        rig.cam0.cy = 700.0;
+        rig.cam0.width = 1600;
+        rig.cam0.height = 1400;
+        rig.cam0.validated = true;
+        rig.cam1 = rig.cam0;
+        rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+        rig.t_world_cam0 = {0.0, -0.70, 0.20};
+        rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+        rig.t_10 = {0.0, 0.18, 0.0};
+        rig.world_registered = true;
+        const Mat3d R_c0_w = MatTranspose(rig.R_world_from_cam0);
+        const Mat3d R_wc1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+        const Mat3d R_c1_w = MatTranspose(R_wc1);
+        const Vec3d shift1 = MatMulVec(R_wc1, rig.t_10);
+        const Vec3d t_w_cam1 = {
+            rig.t_world_cam0[0] - shift1[0],
+            rig.t_world_cam0[1] - shift1[1],
+            rig.t_world_cam0[2] - shift1[2],
+        };
+
+        auto project_ball = [&](const CameraIntrinsics& cam, const Mat3d& R_cw, const Vec3d& t_wc,
+                                const Vec3d& pw, uint8_t frame_idx) {
+            const Vec3d pc = MatMulVec(R_cw, {pw[0] - t_wc[0], pw[1] - t_wc[1], pw[2] - t_wc[2]});
+            BallDetection2D det{};
+            det.cx_px = cam.fx * (pc[0] / pc[2]) + cam.cx;
+            det.cy_px = cam.fy * (pc[1] / pc[2]) + cam.cy;
+            det.radius_px = cam.fx * (0.021335 / pc[2]);
+            det.confidence = 0.96f;
+            det.blur_px = 1.8;
+            det.texture_score = 32.0;
+            det.clipped = false;
+            det.frame_index = frame_idx;
+            return det;
+        };
+        auto world_omega_to_R_mid = [&](CameraRole role, const Vec3d& p1_w, const Vec3d& p2_w,
+                                        const Vec3d& omega_w, double dt_sec) {
+            const Mat3d R_wc = (role == CameraRole::kCam0) ? rig.R_world_from_cam0 : R_wc1;
+            const Mat3d R_cw = (role == CameraRole::kCam0) ? R_c0_w : R_c1_w;
+            const Vec3d t_wc = (role == CameraRole::kCam0) ? rig.t_world_cam0 : t_w_cam1;
+            const Vec3d p1_c = MatMulVec(R_cw, {p1_w[0] - t_wc[0], p1_w[1] - t_wc[1], p1_w[2] - t_wc[2]});
+            const Vec3d p2_c = MatMulVec(R_cw, {p2_w[0] - t_wc[0], p2_w[1] - t_wc[1], p2_w[2] - t_wc[2]});
+            const Mat3d R_wm = MatMul(R_wc, BuildCameraFromMidSpinBasis(p1_c, p2_c));
+            const Vec3d om_mid = MatMulVec(MatTranspose(R_wm), omega_w);
+            const Vec3d rvec = {om_mid[0] * dt_sec, om_mid[1] * dt_sec, om_mid[2] * dt_sec};
+            const double ang = std::sqrt(rvec[0] * rvec[0] + rvec[1] * rvec[1] + rvec[2] * rvec[2]);
+            if (ang < 1e-12) return Mat3d{{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+            const double ux = rvec[0] / ang, uy = rvec[1] / ang, uz = rvec[2] / ang;
+            const double c = std::cos(ang), s = std::sin(ang), t = 1.0 - c;
+            return Mat3d{{
+                {t * ux * ux + c,      t * ux * uy - s * uz, t * ux * uz + s * uy},
+                {t * ux * uy + s * uz, t * uy * uy + c,      t * uy * uz - s * ux},
+                {t * ux * uz - s * uy, t * uy * uz + s * ux, t * uz * uz + c},
+            }};
+        };
+        auto build_airborne = [&](const std::string& key, const Vec3d& vel_w,
+                                  const std::vector<ScheduledPulse>& pulses,
+                                  std::vector<Vec3d>& wpts_out,
+                                  std::vector<BallDetection2D>& d0_out,
+                                  std::vector<BallDetection2D>& d1_out) {
+            wpts_out.clear();
+            d0_out.clear();
+            d1_out.clear();
+            for (const auto& p : pulses) {
+                const double t = p.NominalMidpointUs() * 1e-6;
+                const Vec3d pw = {-0.12 + vel_w[0] * t, vel_w[1] * t,
+                                  0.04 + vel_w[2] * t - 0.5 * 9.80665 * t * t};
+                wpts_out.push_back(pw);
+                d0_out.push_back(project_ball(rig.cam0, R_c0_w, rig.t_world_cam0, pw, p.frame_index));
+                d1_out.push_back(project_ball(rig.cam1, R_c1_w, t_w_cam1, pw, p.frame_index));
+            }
+            JoinedShotBundle jb{};
+            jb.outcome = JoinOutcome::kJoinedClean;
+            jb.generation = 80;
+            jb.event_key = key;
+            jb.trigger_kind = TriggerKind::kDetected;
+            jb.strobe_mode = StrobeMode::kLive;
+            jb.publish_eligible = true;
+            jb.report = MakeCleanReport(0x181u, 80u, StrobeMode::kLive, TriggerKind::kDetected);
+            jb.report->scheduled_pulses = pulses;
+            return jb;
+        };
+        SameCameraSpinPredictFn pass1_miss = [](CameraRole, const BallDetection2D&, const BallDetection2D&,
+                                                const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+            return {false, {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}, 0.15f, 0.0f};
+        };
+
+        // 1a. q5_g5-like low-VLA topspin (62.0 mph = 27.72 m/s, VLA = 2.93 deg < 3.0 deg):
+        //     - pair 0 (dt=1800 us): BOTH cameras agree on genuine -670 RPM topspin (G1 rejects in C4,
+        //       but stereo-agreed G1 MUST forward to Tier 2).
+        //     - pair 1 (dt=350 us, evaluated FIRST by shortest-dt): cam0 returns a single-cam G1-rejected
+        //       peak (-3500 RPM) with a bogus +1702.5 RPM extra_peak while cam1 misses -> non-agreed G1
+        //       MUST NOT leak cam0's R_mid or extra_peak into Tier 2!
+        {
+            // 2-frame PIV schedule (matching 180_mf): pulses 0,1 on frame 0 (dt=1800 us -> 50 mm,
+            // zero overlap), pulses 2,3 on frame 1 (dt=2250 us -> 62 mm, zero overlap), so pair 1
+            // crosses frame 0 -> frame 1 with dt=350 us and zero overlap (evaluated FIRST in Stage C).
+            const std::vector<ScheduledPulse> pulses = {
+                {0,    0.0, 20.0, true, 0},
+                {1, 1800.0, 20.0, true, 0},
+                {2, 2150.0, 20.0, true, 1},
+                {3, 4400.0, 20.0, true, 1},
+            };
+            const double spd = 62.0 / 2.23693629;
+            const double vla_rad = 2.93 * kPi / 180.0;
+            std::vector<Vec3d> wpts;
+            std::vector<BallDetection2D> d0, d1;
+            auto jb = build_airborne("sw2:b4:q5_g5",
+                                     {spd * std::cos(vla_rad), 0.0, spd * std::sin(vla_rad)},
+                                     pulses, wpts, d0, d1);
+            jb.report->frame_count = 2;
+            jb.report->strobe_frames = 2;
+            auto idx_of = [&](CameraRole role, const BallDetection2D& det) -> size_t {
+                const auto& arr = (role == CameraRole::kCam0) ? d0 : d1;
+                for (size_t k = 0; k < arr.size(); ++k) {
+                    if (std::abs(det.cx_px - arr[k].cx_px) < 1.5 && std::abs(det.cy_px - arr[k].cy_px) < 1.5) {
+                        return k;
+                    }
+                }
+                return 99u;
+            };
+
+            const Vec3d true_omega = {0.0, 670.0 * kRpmToRad, -1091.0 * kRpmToRad};
+            const Vec3d bad_g1_omega = {0.0, 3500.0 * kRpmToRad, 0.0};
+            const Vec3d leak_omega = {0.0, -1702.5 * kRpmToRad, 0.0};
+            const double dt1 = (pulses[2].NominalMidpointUs() - pulses[1].NominalMidpointUs()) * 1e-6;
+            const Mat3d R_bad_c0_p1 = world_omega_to_R_mid(CameraRole::kCam0, wpts[1], wpts[2], bad_g1_omega, dt1);
+            const Mat3d R_leak_c0_p1 = world_omega_to_R_mid(CameraRole::kCam0, wpts[1], wpts[2], leak_omega, dt1);
+
+            bool saw_pair1_c4_eval = false;
+            SameCameraSpinWidePredictFn c4_q5 = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                    const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+                const size_t k = idx_of(role, a);
+                const double dt = (pulses[k + 1].NominalMidpointUs() - pulses[k].NominalMidpointUs()) * 1e-6;
+                if (k == 1u) {
+                    saw_pair1_c4_eval = true;
+                    if (role == CameraRole::kCam0) {
+                        SpinPredictionOutput sp{};
+                        sp.ok = true;
+                        sp.R_mid = R_bad_c0_p1;
+                        sp.match_score = 0.64f;
+                        sp.peak_margin = 0.16f;
+                        sp.extra_peaks.push_back({R_leak_c0_p1, 0.61f});
+                        return sp;
+                    }
+                    return {false, {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}}, 0.20f, 0.0f};
+                }
+                return {true, world_omega_to_R_mid(role, wpts[k], wpts[k + 1], true_omega, dt), 0.66f, 0.20f};
+            };
+
+            bool saw_leaked_pair1_seed = false;
+            V2SpinExtraCallbacks extra{};
+            extra.spin_batch_score_fn = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D& b_det,
+                                            const Vec3d&, const Vec3d&, const std::vector<Mat3d>& cands) {
+                const size_t ka = idx_of(role, a);
+                const size_t kb = idx_of(role, b_det);
+                const double dt = (pulses[kb].NominalMidpointUs() - pulses[ka].NominalMidpointUs()) * 1e-6;
+                const Mat3d R_true = world_omega_to_R_mid(role, wpts[ka], wpts[kb], true_omega, dt);
+                const Mat3d R_bad = world_omega_to_R_mid(role, wpts[ka], wpts[kb], bad_g1_omega, dt);
+                const Mat3d R_leak = world_omega_to_R_mid(role, wpts[ka], wpts[kb], leak_omega, dt);
+                std::vector<float> sc;
+                sc.reserve(cands.size());
+                for (const auto& R : cands) {
+                    const bool hits_bad_or_leak = (dt >= 0.0015) &&
+                        (So3GeodesicAngleDeg(R, R_bad) < 1.0 || So3GeodesicAngleDeg(R, R_leak) < 1.0);
+                    if (hits_bad_or_leak) {
+                        saw_leaked_pair1_seed = true;
+                        sc.push_back(0.99f);
+                    } else if (So3GeodesicAngleDeg(R, R_true) < 1.0) {
+                        sc.push_back(0.76f);
+                    } else {
+                        sc.push_back(0.05f);
+                    }
+                }
+                return sc;
+            };
+
+            const V2ProcessedShot s_q5 = ProcessJoinedShotBundle(jb, rig, d0, d1, {}, pass1_miss, {}, c4_q5, extra);
+            CHECK(saw_pair1_c4_eval, "Stage C must actually evaluate pair 1 (dt=350 us)");
+            CHECK(!saw_leaked_pair1_seed,
+                  "Non-agreed Stage-C G1-rejected peak and its extra_peaks MUST NOT leak into Tier-2 seeds");
+            CHECK(s_q5.admissible && s_q5.validity.spin &&
+                  s_q5.spin_source == "TIER2_JOINT_OMEGA_STEREO" &&
+                  s_q5.back_spin_rpm.has_value() && std::abs(*s_q5.back_spin_rpm - (-670)) <= 20,
+                  "Blocking non-agreed Stage-C G1 seed leak must rescue stereo-agreed low-VLA topspin via Tier 2");
+        }
+
+        // 1b. G2 near-identity alias (fast airborne 62.6 mph, VLA 14.5 deg, all pairs non-aliased
+        //     < 3.512 ms so Stage D's aliased harvester does not run) MUST NOT leak R_mid or
+        //     extra_peaks into Tier 2 even when both cameras agree on the alias!
+        {
+            const std::vector<ScheduledPulse> pulses = {
+                {0,    0.0, 20.0, true, 0},
+                {1, 1600.0, 20.0, true, 0},
+                {2, 3400.0, 20.0, true, 0},
+            };
+            std::vector<Vec3d> wpts;
+            std::vector<BallDetection2D> d0, d1;
+            const auto jb = build_airborne("sw2:b4:g2_block", {27.1, 0.0, 7.0}, pulses, wpts, d0, d1);
+            const Mat3d I3 = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
+            const Vec3d g2_extra_omega = {800.0 * kRpmToRad, -2400.0 * kRpmToRad, 1500.0 * kRpmToRad};
+            auto idx_of = [&](CameraRole role, const BallDetection2D& det) -> size_t {
+                const auto& arr = (role == CameraRole::kCam0) ? d0 : d1;
+                for (size_t k = 0; k < arr.size(); ++k) {
+                    if (std::abs(det.cx_px - arr[k].cx_px) < 1.5 && std::abs(det.cy_px - arr[k].cy_px) < 1.5) {
+                        return k;
+                    }
+                }
+                return 99u;
+            };
+
+            bool saw_g2_c4_eval = false;
+            SameCameraSpinWidePredictFn c4_g2 = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                    const Vec3d& v1, const Vec3d& v2, const Mat3d*) -> SpinPredictionOutput {
+                saw_g2_c4_eval = true;
+                const size_t k = idx_of(role, a);
+                const double dt = (pulses[k + 1].NominalMidpointUs() - pulses[k].NominalMidpointUs()) * 1e-6;
+                SpinPredictionOutput sp{};
+                sp.ok = true;
+                sp.R_mid = ComposeSpinAtMidpoint(I3, v1, v2);
+                sp.match_score = (role == CameraRole::kCam0) ? 0.56f : 0.48f;
+                sp.peak_margin = 0.22f;
+                sp.extra_peaks.push_back({world_omega_to_R_mid(role, wpts[k], wpts[k + 1], g2_extra_omega, dt), 0.54f});
+                return sp;
+            };
+
+            size_t first_batch_size = 0;
+            bool saw_g2_extra_seed = false;
+            V2SpinExtraCallbacks extra{};
+            extra.spin_batch_score_fn = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D& b_det,
+                                            const Vec3d&, const Vec3d&, const std::vector<Mat3d>& cands) {
+                if (first_batch_size == 0u) first_batch_size = cands.size();
+                const size_t ka = idx_of(role, a);
+                const size_t kb = idx_of(role, b_det);
+                const double dt = (pulses[kb].NominalMidpointUs() - pulses[ka].NominalMidpointUs()) * 1e-6;
+                const Mat3d R_extra = world_omega_to_R_mid(role, wpts[ka], wpts[kb], g2_extra_omega, dt);
+                std::vector<float> sc;
+                sc.reserve(cands.size());
+                for (const auto& R : cands) {
+                    if (So3GeodesicAngleDeg(R, R_extra) < 1.5) {
+                        saw_g2_extra_seed = true;
+                        sc.push_back(0.92f);  // Would falsely lock Tier 2 if leaked!
+                    } else {
+                        sc.push_back(0.05f);
+                    }
+                }
+                return sc;
+            };
+            const V2ProcessedShot s_g2 = ProcessJoinedShotBundle(jb, rig, d0, d1, {}, pass1_miss, {}, c4_g2, extra);
+            CHECK(saw_g2_c4_eval, "Stage C must evaluate the G2 near-identity alias pairs");
+            CHECK(s_g2.admissible && !s_g2.validity.spin &&
+                  !saw_g2_extra_seed && first_batch_size == 27u &&
+                  std::find(s_g2.spin_rejection_reasons.begin(), s_g2.spin_rejection_reasons.end(),
+                            "PASS2_C4_NEAR_IDENTITY_ALIAS") != s_g2.spin_rejection_reasons.end(),
+                  "G2-rejected near-identity alias (and its extra_peaks) MUST NOT leak seeds into Tier 2");
+        }
+
+        // 1c. Invalid ests[ci] (match_score < 0.35 -> ests[ci].valid == false) MUST NOT leak seeds,
+        //     while a clean non-rejected valid Stage-C pair (low margin, !reject_g1 && !reject_g2) DOES seed Tier 2.
+        {
+            // Pair 0 must clear Tier 2's zero-overlap gate (44.8 mm travel vs 42.67 mm diameter).
+            const std::vector<ScheduledPulse> pulses = {
+                {0,    0.0, 20.0, true, 0},
+                {1, 1750.0, 20.0, true, 0},
+                {2, 3700.0, 20.0, true, 0},
+                {3, 6100.0, 20.0, true, 0},
+            };
+            std::vector<Vec3d> wpts;
+            std::vector<BallDetection2D> d0, d1;
+            const auto jb = build_airborne("sw2:b4:valid_vs_invalid", {25.0, 0.0, 5.5}, pulses, wpts, d0, d1);
+            auto idx_of = [&](CameraRole role, const BallDetection2D& det) -> size_t {
+                const auto& arr = (role == CameraRole::kCam0) ? d0 : d1;
+                for (size_t k = 0; k < arr.size(); ++k) {
+                    if (std::abs(det.cx_px - arr[k].cx_px) < 1.5 && std::abs(det.cy_px - arr[k].cy_px) < 1.5) {
+                        return k;
+                    }
+                }
+                return 99u;
+            };
+            const Vec3d good_omega = {0.0, -3200.0 * kRpmToRad, 0.0};
+            const Vec3d lowsc_omega = {0.0, -5800.0 * kRpmToRad, 0.0};
+            bool saw_lowsc_c4 = false;
+            bool saw_lowsc_obs = false;
+
+            SameCameraSpinWidePredictFn c4_low = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                                     const Vec3d&, const Vec3d&, const Mat3d*) -> SpinPredictionOutput {
+                const size_t k = idx_of(role, a);
+                const double dt = (pulses[k + 1].NominalMidpointUs() - pulses[k].NominalMidpointUs()) * 1e-6;
+                SpinPredictionOutput sp{};
+                sp.ok = true;
+                if (k == 0u && role == CameraRole::kCam1) {
+                    // Below kMinCorrobScore (0.35) -> ests[1].valid == false -> must not seed Tier 2.
+                    saw_lowsc_c4 = true;
+                    sp.R_mid = world_omega_to_R_mid(role, wpts[k], wpts[k + 1], lowsc_omega, dt);
+                    sp.match_score = 0.22f;
+                    sp.peak_margin = 0.02f;
+                    return sp;
+                }
+                // Valid forward backspin, low margin (< 0.08) -> fails Stage-C lock, MUST seed Tier 2.
+                sp.R_mid = world_omega_to_R_mid(role, wpts[k], wpts[k + 1], good_omega, dt);
+                sp.match_score = 0.56f;
+                sp.peak_margin = 0.03f;
+                return sp;
+            };
+
+            bool saw_lowsc_seed = false;
+            V2SpinExtraCallbacks extra{};
+            extra.spin_batch_score_fn = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D& b_det,
+                                            const Vec3d&, const Vec3d&, const std::vector<Mat3d>& cands) {
+                const size_t ka = idx_of(role, a);
+                const size_t kb = idx_of(role, b_det);
+                if (role == CameraRole::kCam1 && ka == 0u && kb == 1u) saw_lowsc_obs = true;
+                const double dt = (pulses[kb].NominalMidpointUs() - pulses[ka].NominalMidpointUs()) * 1e-6;
+                const Mat3d R_good = world_omega_to_R_mid(role, wpts[ka], wpts[kb], good_omega, dt);
+                const Mat3d R_low = world_omega_to_R_mid(role, wpts[ka], wpts[kb], lowsc_omega, dt);
+                std::vector<float> sc;
+                sc.reserve(cands.size());
+                for (const auto& R : cands) {
+                    if (So3GeodesicAngleDeg(R, R_low) < 1.5) saw_lowsc_seed = true;
+                    sc.push_back(So3GeodesicAngleDeg(R, R_good) < 1.0 ? 0.78f : 0.05f);
+                }
+                return sc;
+            };
+            const V2ProcessedShot s_ok = ProcessJoinedShotBundle(jb, rig, d0, d1, {}, pass1_miss, {}, c4_low, extra);
+            CHECK(saw_lowsc_c4 && saw_lowsc_obs,
+                  "Invalid-peak fixture must exercise the same cam1 pair in Stage C and Tier 2");
+            CHECK(!saw_lowsc_seed,
+                  "Invalid ests[ci] (match_score < 0.35) MUST NOT forward seeds into Tier 2");
+            CHECK(s_ok.admissible && s_ok.validity.spin &&
+                  s_ok.spin_source == "TIER2_JOINT_OMEGA_STEREO" &&
+                  s_ok.back_spin_rpm.has_value() && std::abs(*s_ok.back_spin_rpm - 3200) <= 30,
+                  "Valid non-rejected Stage-C peaks must continue seeding Tier 2 cleanly");
+        }
+    }
+
+    // --- Part 2: 12-bit sqrt Anscombe Tone-Map (C2) in MakeSurfaceInputNormalized ---
+#ifdef PITRAC_HAVE_OPENCV
+    {
+        constexpr int kSize = 128;
+        constexpr float kRadius = 56.0f;
+        const float cx = kSize / 2.0f;
+        const float cy = kSize / 2.0f;
+
+        // Synthetic crop containing:
+        // - Symmetric +14% bright highlight at (cx-16, cy) and -14% dark dip at (cx+16, cy)
+        //   (both strictly below legacy kGlareLevel=1.15 so MakeSurfaceInput stays valid & linear),
+        // - Clamped glare spike (> 1.35 * local) at (cx, cy-24),
+        // - Negative float pixel (-50.0f) at (cx, cy+24) and zero pixel (0.0f) at (cx+6, cy+24).
+        cv::Mat crop(kSize, kSize, CV_32FC1, cv::Scalar(0.0f));
+        for (int r = 0; r < kSize; ++r) {
+            float* row = crop.ptr<float>(r);
+            const float dy = static_cast<float>(r) - cy;
+            for (int c = 0; c < kSize; ++c) {
+                const float dx = static_cast<float>(c) - cx;
+                if (std::hypot(dx, dy) <= kRadius) {
+                    const float pos_d2 = (dx + 16.0f) * (dx + 16.0f) + dy * dy;
+                    const float neg_d2 = (dx - 16.0f) * (dx - 16.0f) + dy * dy;
+                    const float bump = 0.14f * std::exp(-pos_d2 / (2.0f * 2.5f * 2.5f))
+                                     - 0.14f * std::exp(-neg_d2 / (2.0f * 2.5f * 2.5f));
+                    float v = 400.0f * (1.0f + bump);
+                    if (std::hypot(dx, dy + 24.0f) <= 2.5f) {
+                        v = 2400.0f;  // glare (> 1.35)
+                    }
+                    row[c] = v;
+                }
+            }
+        }
+        crop.at<float>(static_cast<int>(cy + 24.0f), static_cast<int>(cx)) = -50.0f;
+        crop.at<float>(static_cast<int>(cy + 24.0f), static_cast<int>(cx + 6.0f)) = 0.0f;
+
+        const auto leg = golf_sim::spin_surface::MakeSurfaceInput(crop, kRadius, kSize);
+        const auto norm = golf_sim::spin_surface::MakeSurfaceInputNormalized(crop, kRadius, kSize);
+
+        for (int r = 0; r < kSize; ++r) {
+            for (int c = 0; c < kSize; ++c) {
+                const float nv = norm.value.at<float>(r, c);
+                const float nm = norm.valid.at<float>(r, c);
+                CHECK(std::isfinite(nv) && std::abs(nv) <= 1.0f && (nm == 0.0f || nm == 1.0f) &&
+                      (nm > 0.5f || nv == 0.0f),
+                      "MakeSurfaceInputNormalized must stay finite, bounded in [-1,1], and zeroed where invalid");
+            }
+        }
+        // Glare (> 1.35) remains strictly masked by exact linear glare detection.
+        CHECK(norm.valid.at<float>(static_cast<int>(cy - 24.0f), static_cast<int>(cx)) == 0.0f,
+              "Glare spike (> 1.35) must remain masked in MakeSurfaceInputNormalized");
+
+        const int pr = static_cast<int>(cy);
+        const int pc = static_cast<int>(cx - 16.0f);
+        const int nr = static_cast<int>(cy);
+        const int nc = static_cast<int>(cx + 16.0f);
+        const float leg_pos = leg.value.at<float>(pr, pc);
+        const float leg_neg = leg.value.at<float>(nr, nc);
+        const float norm_pos = norm.value.at<float>(pr, pc);
+        const float norm_neg = norm.value.at<float>(nr, nc);
+
+        // 1) MakeSurfaceInput remains strictly linear and unchanged (symmetric +/-0.73 on +/-14% bumps).
+        CHECK(leg.valid.at<float>(pr, pc) > 0.5f && leg.valid.at<float>(nr, nc) > 0.5f &&
+              leg_pos >= 0.68f && std::abs(leg_pos + leg_neg) <= (1.0f / 127.0f) + 1e-4f,
+              "MakeSurfaceInput must remain unchanged and linear (leg_pos=" +
+              std::to_string(leg_pos) + ", leg_neg=" + std::to_string(leg_neg) + ")");
+
+        // 2) MakeSurfaceInputNormalized compresses bright highlights relative to linear fr
+        //    and relative to equal-amplitude dark dips (strict concavity of sqrt).
+        CHECK(norm.valid.at<float>(pr, pc) > 0.5f && norm.valid.at<float>(nr, nc) > 0.5f &&
+              norm_pos > 0.15f && norm_pos < 0.60f * leg_pos && norm_pos < std::abs(norm_neg),
+              "MakeSurfaceInputNormalized Anscombe sqrt must compress bright highlights relative to linear fr (norm_pos=" +
+              std::to_string(norm_pos) + ", norm_neg=" + std::to_string(norm_neg) +
+              ", leg_pos=" + std::to_string(leg_pos) + ")");
+    }
+#else
+    std::cout << "[INFO] Skipping OpenCV SW-2 Anscombe sqrt checks (host CMake built without OpenCV)\n";
+#endif
+
+    // --- Part 3: adc_asym_q8 End-to-End (board client, telemetry log, meta.json round-trip) ---
+    {
+        const std::string base_rpc =
+            R"({"ok":true,"data":{"seq":11,"t_ms":2000100,"mcu_session":42,"host_generation":3,)"
+            R"("live":true,"test":false,"end_name":"FIRED","t_cam_ns":1800000,"speed_valid":true,"speed_mps":40.0,)"
+            R"("adc_peak":3500,"adc_baseline":55,"adc_sat_samples":12,)";
+        const std::string tail_rpc =
+            R"("pulses":[{"t_rise_us":0,"width_us":20,"peak_ma":9000}]}})";
+
+        std::optional<BoardShotReport> parsed;
+        std::string err;
+
+        // Signed int16 round-trip boundaries in ParseShotReportResponseJson
+        for (const int16_t val : {int16_t{-32768}, int16_t{-128}, int16_t{0}, int16_t{32767}}) {
+            const std::string rpc = base_rpc + "\"adc_asym_q8\":" + std::to_string(static_cast<int>(val)) + "," + tail_rpc;
+            CHECK(ParseShotReportResponseJson(rpc, parsed, err) && parsed.has_value() &&
+                  parsed->adc_asym_q8.has_value() && *parsed->adc_asym_q8 == val,
+                  "ParseShotReportResponseJson must accept int16 adc_asym_q8=" + std::to_string(val) + ": " + err);
+        }
+
+        // Absent and null in ParseShotReportResponseJson -> std::nullopt
+        CHECK(ParseShotReportResponseJson(base_rpc + tail_rpc, parsed, err) && parsed.has_value() &&
+              !parsed->adc_asym_q8.has_value(),
+              "Absent adc_asym_q8 must parse as std::nullopt");
+        CHECK(ParseShotReportResponseJson(base_rpc + "\"adc_asym_q8\":null," + tail_rpc, parsed, err) &&
+              parsed.has_value() && !parsed->adc_asym_q8.has_value(),
+              "Null adc_asym_q8 must parse as std::nullopt");
+
+        // Verify FormatReportTelemetry logs asym_q8=<val> when set and omits it when absent.
+        for (const std::optional<int16_t> asym_opt : {std::optional<int16_t>{int16_t{-128}}, std::optional<int16_t>{std::nullopt}}) {
+            auto v4l2_u = std::make_unique<FakeV4L2Ops>();
+            V4L2Mira220Backend backend(std::move(v4l2_u), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+            PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "f0", true};
+            PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "f1", true};
+            std::string serr;
+            CHECK(backend.OpenAndCommission(c0, c1, serr), serr);
+
+            FakeBoardClient fboard;
+            fboard.fw_version_str = "1.81";
+            fboard.ticket_session = 889001u;
+            fboard.arm_ack_ns = 1000000000LL;
+            int64_t sclock = 1000;
+            BoardV4SessionConfig scfg{};
+            scfg.mode = SessionMode::kLive;
+            scfg.ready_gate.require_ready_ball = false;
+            scfg.joiner_cfg.join_deadline_ms = 60;
+            scfg.joiner_cfg.heartbeat_interval_ms = 200;
+            scfg.joiner_cfg.max_idle_wait_ms = 500;
+
+            std::vector<std::string> warnings;
+            BoardV4SessionHooks shooks{};
+            shooks.log = [&](const std::string& lvl, const std::string& msg) {
+                if (lvl == "warning") warnings.push_back(msg);
+            };
+            StereoRigCalibration srig{};
+            srig.cam0.fx = srig.cam0.fy = 2380.0;
+            srig.cam0.cx = 800.0;
+            srig.cam0.cy = 700.0;
+            srig.cam0.validated = true;
+            srig.cam1 = srig.cam0;
+            srig.world_registered = true;
+            BoardV4SessionController ctrl(backend, fboard, srig, scfg, shooks,
+                                          [&]() { sclock += 20; return sclock; });
+            CHECK(ctrl.Start(serr), serr);
+            fboard.on_arm = [&](bool, uint32_t) {
+                if (!fboard.reports.empty()) return;
+                BoardShotReport r{};
+                r.mcu_session = fboard.ticket_session;
+                r.shot_seq = 77u;
+                r.trigger_kind = TriggerKind::kDetected;
+                r.strobe_mode = StrobeMode::kLive;
+                r.cam_outcome = CamHandshakeOutcome::kAborted;
+                r.completion_state = BurstCompletionState::kAborted;
+                r.mcu_end_name = "REFUSED";
+                r.adc_sat_samples = uint16_t{4};
+                r.adc_asym_q8 = asym_opt;
+                fboard.reports.push_back(r);
+                fboard.mcu_armed = false;
+            };
+            const SessionStepReport sr = ctrl.StepOnce();
+            CHECK(sr.join_outcome == JoinOutcome::kShotRefusedOrAborted,
+                  "Expected non-clean REFUSED join to emit FormatReportTelemetry warning");
+            bool found_warn = false;
+            for (const auto& w : warnings) {
+                if (w.find("Board v4 non-clean join") != std::string::npos && w.find("sat=4") != std::string::npos) {
+                    found_warn = true;
+                    if (asym_opt.has_value()) {
+                        CHECK(w.find(" asym_q8=-128") != std::string::npos,
+                              "FormatReportTelemetry must append asym_q8=-128 when present, got: " + w);
+                    } else {
+                        CHECK(w.find("asym_q8=") == std::string::npos,
+                              "FormatReportTelemetry must omit asym_q8 when std::nullopt, got: " + w);
+                    }
+                }
+            }
+            CHECK(found_warn, "Missing expected FormatReportTelemetry warning line");
+        }
+
+        // Out-of-range and non-integer non-null values MUST fail closed in ParseShotReportResponseJson
+        const char* const invalid_asym[] = {
+            "32768", "-32769", "12.0", "12e0", "12.0000001", "-32768.0000001", "32767.0000000000001",
+            "12.5", "1.5", "9223372036854775808", "-9223372036854775809", "1e500", "1e-500",
+            "\"12\"", "true", "{}", "[]"
+        };
+        for (const char* bad_asym : invalid_asym) {
+            const std::string bad_rpc = base_rpc + "\"adc_asym_q8\":" + bad_asym + "," + tail_rpc;
+            CHECK(!ParseShotReportResponseJson(bad_rpc, parsed, err) && !parsed.has_value() && !err.empty(),
+                  std::string("ParseShotReportResponseJson MUST fail closed on invalid adc_asym_q8=") + bad_asym);
+        }
+
+        // meta.json round-trip across [-32768, -128, 0, 32767], null, legacy-absent, and fail-closed OOB/type
+        auto make_meta_bundle = [&](std::optional<int16_t> asym) {
+            JoinedShotBundle jb{};
+            jb.outcome = JoinOutcome::kJoinedClean;
+            jb.generation = 5;
+            jb.event_key = "sw2:asym";
+            jb.trigger_kind = TriggerKind::kDetected;
+            jb.strobe_mode = StrobeMode::kLive;
+            jb.publish_eligible = true;
+            BoardShotReport r = MakeCleanReport(0x181u, 5u, StrobeMode::kLive, TriggerKind::kDetected);
+            r.adc_sat_samples = uint16_t{9};
+            r.adc_asym_q8 = asym;
+            r.scheduled_pulses = {{0, 0.0, 20.0, true}, {1, 1500.0, 20.0, true}};
+            jb.report = r;
+
+            V2ProcessedShot shot{};
+            shot.event_key = jb.event_key;
+            shot.admissible = true;
+            shot.publish_eligible = true;
+            shot.reconstruction_mode = ReconstructionMode::kStereo;
+            shot.trajectory_model = TrajectoryModel::kAirborneBallistic;
+            shot.reason = "STEREO_SOLVED";
+
+            DatasetArchiveMetadata ameta{};
+            ameta.tag = "sw2_asym";
+            ameta.captured_utc = "2026-12-20T00:00:00Z";
+            ameta.flight_dir_horiz_world = Vec3d{1.0, 0.0, 0.0};
+            ameta.enable_c4 = true;
+            ameta.input_source = "raw12";
+            ameta.session_id = "sess-sw2";
+            DatasetArchiveFileRefs frefs{"cam0.raw12", "cam1.raw12", "cam0_grey8.pgm", "cam1_grey8.pgm", {}};
+            return SerializeDatasetShotMetaJson(jb, {}, {}, shot, frefs, ameta);
+        };
+
+        for (const int16_t val : {int16_t{-32768}, int16_t{-128}, int16_t{0}, int16_t{32767}}) {
+            const std::string mj = make_meta_bundle(val);
+            CHECK(mj.find("\"adc_asym_q8\":" + std::to_string(static_cast<int>(val))) != std::string::npos,
+                  "meta.json must serialize adc_asym_q8=" + std::to_string(val));
+            ReplayShotMetadata pm{};
+            CHECK(ParseDatasetShotMetaJson(mj, pm, err) && pm.bundle.report.has_value() &&
+                  pm.bundle.report->adc_asym_q8.has_value() && *pm.bundle.report->adc_asym_q8 == val &&
+                  pm.legacy_missing_fields.empty(),
+                  "meta.json must round-trip adc_asym_q8=" + std::to_string(val) + ": " + err);
+        }
+
+        // Null adc_asym_q8 round-trip
+        const std::string mj_null = make_meta_bundle(std::nullopt);
+        CHECK(mj_null.find("\"adc_asym_q8\":null") != std::string::npos,
+              "meta.json must serialize absent adc_asym_q8 as null");
+        {
+            ReplayShotMetadata pm_null{};
+            CHECK(ParseDatasetShotMetaJson(mj_null, pm_null, err) && pm_null.bundle.report.has_value() &&
+                  !pm_null.bundle.report->adc_asym_q8.has_value() && pm_null.legacy_missing_fields.empty(),
+                  "meta.json null adc_asym_q8 must stay std::nullopt without legacy_missing_fields");
+        }
+
+        // Legacy meta.json without "adc_asym_q8" key at all -> std::nullopt AND NOT added to legacy_missing_fields
+        {
+            std::string mj_legacy = mj_null;
+            const std::string needle = ",\"adc_asym_q8\":null";
+            const size_t pos = mj_legacy.find(needle);
+            CHECK(pos != std::string::npos, "Expected ,\"adc_asym_q8\":null in meta.json");
+            mj_legacy.erase(pos, needle.size());
+            ReplayShotMetadata pm_leg{};
+            CHECK(ParseDatasetShotMetaJson(mj_legacy, pm_leg, err) && pm_leg.bundle.report.has_value() &&
+                  !pm_leg.bundle.report->adc_asym_q8.has_value() && pm_leg.legacy_missing_fields.empty(),
+                  "Legacy meta.json omitting adc_asym_q8 must parse cleanly with 0 legacy_missing_fields: " + err);
+        }
+
+        // Fail-closed rejection of 32768, -32769, fractional, and wrong types in meta.json
+        for (const char* bad_val : invalid_asym) {
+            std::string mj_bad = mj_null;
+            const std::string needle = "\"adc_asym_q8\":null";
+            const size_t pos = mj_bad.find(needle);
+            CHECK(pos != std::string::npos, "Expected adc_asym_q8:null token");
+            mj_bad.replace(pos, needle.size(), std::string("\"adc_asym_q8\":") + bad_val);
+            ReplayShotMetadata pm_bad{};
+            CHECK(!ParseDatasetShotMetaJson(mj_bad, pm_bad, err) && !err.empty(),
+                  std::string("ParseDatasetShotMetaJson MUST fail closed on adc_asym_q8=") + bad_val);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -10447,7 +11063,9 @@ int main() {
         std::cout << "[PASS] TestMultiFramePipelineBgSubSpinArchiveAndTier2G1\n";
         TestOption1AMultiFramePuttingSupport();
         std::cout << "[PASS] TestOption1AMultiFramePuttingSupport\n";
-        std::cout << "ALL 37 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW + RAW12-RG + NORM-DOG-G1G2 + MULTI-FRAME-PIV-BG-T2G1 + OPTION1A-PUTT REPLAY SUITES PASSED.\n";
+        TestSw2StageCSeedLeakAnscombeAndAdcAsym();
+        std::cout << "[PASS] TestSw2StageCSeedLeakAnscombeAndAdcAsym\n";
+        std::cout << "ALL 38 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW + RAW12-RG + NORM-DOG-G1G2 + MULTI-FRAME-PIV-BG-T2G1 + OPTION1A-PUTT + SW2 REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

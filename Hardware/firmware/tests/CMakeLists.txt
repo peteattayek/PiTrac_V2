@@ -31,7 +31,7 @@ pitrac_host_test(telemetry_test telemetry_test.c ../src/telemetry.c)
 pitrac_host_test(config_store_test config_store_test.c ../src/config_store.c ../src/telemetry.c)
 pitrac_host_test(strobe_plan_test strobe_plan_test.c ../src/strobe_plan.c)
 pitrac_host_test(strobe_profile_test strobe_profile_test.c ../src/strobe_profile.c
-                 lut_test_shim.c ../src/strobe_plan.c ../src/strobe_live.c)
+                 lut_test_shim.c ../src/strobe_plan.c ../src/strobe_live.c ../src/cam_plan.c)
 pitrac_host_test(detect_shot_test detect_shot_test.c ../src/detect_shot.c)
 pitrac_host_test(strobe_live_test strobe_live_test.c ../src/strobe_live.c ../src/strobe_plan.c)
 pitrac_host_test(service_test service_test.c ../src/service.c)
@@ -609,6 +609,7 @@ if(PITRAC_PIOASM)
             v180_piv_interval_and_launch
             v180_mic_backup_fixed
             v181_short_nonclipped_putt_and_15us_width
+            v182_roi_piv_period_cli_interval_and_slow_putt
         )
             add_test(NAME shotlive.${test} COMMAND shot_live_test ${test})
         endforeach()
@@ -1012,6 +1013,7 @@ foreach(test IN ITEMS
     v172_c_low_speed_putter_lut_routing
     v173_aperiodic_gaps_force_uniform_and_putter_range
     v180_multiframe_sweep_1_to_80_mps
+    v182_roi_piv_period_and_crossovers
 )
     add_test(NAME profile.${test} COMMAND strobe_profile_test ${test})
 endforeach()
@@ -1052,6 +1054,11 @@ foreach(test IN ITEMS
     v174_mic_railed_warmup_and_clipped_hit
     v177_fw2_mic_tracker_max_dev
     v178_float_refine_double_parity
+    v182_slow_transit_pre_edge_baseline
+    v182_post_blocked_quiet
+    v182_quiet_ripple
+    v182_compact_tail
+    v182_retained_half_height
 )
     add_test(NAME dshot.${test} COMMAND detect_shot_test ${test})
 endforeach()

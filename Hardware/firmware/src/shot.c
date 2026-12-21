@@ -447,7 +447,7 @@ static const shot_param_desc_t k_param_descs[] = {
     PF_DESC("mic_short_v",      mic_short_v,      SHOT_PT_F32,         SHOT_PF_PAT,  5.0f,    90.0f),
     PF_DESC("piv_mode",         piv_mode,         SHOT_PT_U8,          SHOT_PF_PAT,  0.0f,     1.0f),
     PF_DESC("piv_gap_us",       piv_gap_us,       SHOT_PT_U32,         SHOT_PF_PAT, 60.0f,   500.0f),
-    PF_DESC("piv_period_us",    piv_period_us,    SHOT_PT_U32,         SHOT_PF_PAT,11200.0f,25000.0f),
+    PF_DESC("piv_period_us",    piv_period_us,    SHOT_PT_U32,         SHOT_PF_PAT, 4500.0f,25000.0f),
     PF_DESC("piv_bg_frame",     piv_bg_frame,     SHOT_PT_U8,          SHOT_PF_PAT,  0.0f,     1.0f),
     PF_DESC("piv_fov_mm",       piv_fov_mm,       SHOT_PT_U32,         SHOT_PF_PAT,150.0f,   600.0f),
     PF_DESC("piv_max_frames",   piv_max_frames,   SHOT_PT_U8,          SHOT_PF_PAT,  2.0f,    16.0f),
@@ -2268,11 +2268,13 @@ static bool plan_interval_consistent_piv(const strobe_multiframe_cfg_t *mf,
     if (!mf || !ref || !launch_interval_consistent(ref)) return false;
     // Preserve V140-F1: two legal profiles need not be equivalent. Check
     // pulse count, assignment and width at both ends of the speed interval.
-    // The extra chip pulse at 12 m/s and the change to fast PIV at 18 m/s
+    // The extra chip pulse at v_extra_f1 and the change to fast PIV at v_fast
     // can mask count changes; the 7 m/s boundary changes the straddle gap.
+    float v_extra_f1 = 0.0f, v_fast = 0.0f;
+    strobe_multiframe_crossovers(mf->period_us, &v_extra_f1, &v_fast);
     const float lo = ref->speed_lo_mps, hi = ref->speed_hi_mps;
-    if ((lo < 7.0f && hi >= 7.0f) || (lo < 12.0f && hi >= 12.0f) ||
-        (lo < 18.0f && hi >= 18.0f)) return false;
+    if ((lo < 7.0f && hi >= 7.0f) || (lo < v_extra_f1 && hi >= v_extra_f1) ||
+        (lo < v_fast && hi >= v_fast)) return false;
     strobe_frame_plan_t probe_fp;
     for (unsigned i = 0u; i < 2u; ++i) {
         const strobe_profile_t *p = &s_iv_probe.profile;

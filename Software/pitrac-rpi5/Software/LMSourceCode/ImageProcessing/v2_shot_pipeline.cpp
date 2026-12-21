@@ -1072,18 +1072,6 @@ V2ProcessedShot ProcessJoinedShotBundle(
                             if (sps[ci].ok) {
                                 ins[ci].R_mid = sps[ci].R_mid;
                                 ins[ci].quality.match_score = sps[ci].match_score;
-                                if (std::isfinite(sps[ci].match_score) &&
-                                    IsValidProperRotationMatrix(sps[ci].R_mid)) {
-                                    pairwise_peak_seeds.push_back(PairwisePeakSeed{
-                                        cands[ci].role, pair_idx, pair_idx + 1,
-                                        sps[ci].R_mid, sps[ci].match_score});
-                                }
-                                for (const auto& ep : sps[ci].extra_peaks) {
-                                    if (std::isfinite(ep.score) && IsValidProperRotationMatrix(ep.R)) {
-                                        pairwise_peak_seeds.push_back(PairwisePeakSeed{
-                                            cands[ci].role, pair_idx, pair_idx + 1, ep.R, ep.score});
-                                    }
-                                }
                                 ests[ci] = EstimateSameCameraSpin(ins[ci], corrob_cfg);
 
                                 // Backfill peak_margin for any unmeasured Pass-1 solo candidate on this pair.
@@ -1126,20 +1114,29 @@ V2ProcessedShot ProcessJoinedShotBundle(
                                 out.spin_rejection_reasons.push_back(r);
                             }
                         };
-                        // Report actual vetoes, including a single lock blocked from seeding
-                        // its peer or entering Tier 3. Only stereo agreement uses both local angles.
-                        auto passes_stage_c_guards = [&](int ci, bool stereo_agreed) {
+                        struct StageCGuardFlags {
+                            bool reject_g1 = false;
+                            bool reject_g2 = false;
+                        };
+                        auto evaluate_stage_c_guards = [&](int ci, bool stereo_agreed) -> StageCGuardFlags {
                             const auto& est = ests[ci];
                             const bool reject_g1 = is_forward_airborne_shot && est.back_spin_rpm < 0.0;
                             const bool reject_g2 = is_fast_airborne_shot &&
                                 (est.total_spin_rpm < 600.0 ||
                                  (est.total_spin_rpm < 1000.0 && local_rot_deg(ci) < 6.0 &&
                                   (!stereo_agreed || local_rot_deg(1 - ci) < 6.0)));
-                            if (reject_g1) push_stage_c_reason_once("PASS2_C4_NEGATIVE_BACKSPIN");
-                            if (reject_g2) push_stage_c_reason_once("PASS2_C4_NEAR_IDENTITY_ALIAS");
-                            return !reject_g1 && !reject_g2;
+                            return {reject_g1, reject_g2};
+                        };
+                        // Report actual vetoes, including a single lock blocked from seeding
+                        // its peer or entering Tier 3. Only stereo agreement uses both local angles.
+                        auto passes_stage_c_guards = [&](int ci, bool stereo_agreed) {
+                            const StageCGuardFlags flags = evaluate_stage_c_guards(ci, stereo_agreed);
+                            if (flags.reject_g1) push_stage_c_reason_once("PASS2_C4_NEGATIVE_BACKSPIN");
+                            if (flags.reject_g2) push_stage_c_reason_once("PASS2_C4_NEAR_IDENTITY_ALIAS");
+                            return !flags.reject_g1 && !flags.reject_g2;
                         };
 
+                        bool pair_stereo_agreed = false;
                         if (is_stereo_pair) {
                             ++tried_stereo_pairs;
                             double last_diff_3d = 0.0;
@@ -1177,7 +1174,8 @@ V2ProcessedShot ProcessJoinedShotBundle(
                                 }
                             }
 
-                            if (check_stereo_agree()) {
+                            pair_stereo_agreed = check_stereo_agree();
+                            if (pair_stereo_agreed) {
                                 const int winner = (sps[0].match_score >= sps[1].match_score) ? 0 : 1;
                                 if (passes_stage_c_guards(winner, /*stereo_agreed=*/true)) {
                                     have_best = true;
@@ -1219,6 +1217,28 @@ V2ProcessedShot ProcessJoinedShotBundle(
                             }
                         }
                         if (have_best) break;
+
+                        // Forward Stage-C peaks to Tier 2 only after EstimateSameCameraSpin and
+                        // Stage-C guard evaluation (B4): block G2 near-identity aliases and
+                        // single-cam/stereo-disagreed G1 rejections while preserving stereo-agreed
+                        // G1 fallthrough to Tier 2.
+                        for (int ci = 0; ci < 2; ++ci) {
+                            if (!pre_ok[ci] || !sps[ci].ok || !ests[ci].valid) continue;
+                            const StageCGuardFlags flags = evaluate_stage_c_guards(ci, pair_stereo_agreed);
+                            if (flags.reject_g2 || (flags.reject_g1 && !pair_stereo_agreed)) continue;
+                            if (std::isfinite(sps[ci].match_score) &&
+                                IsValidProperRotationMatrix(sps[ci].R_mid)) {
+                                pairwise_peak_seeds.push_back(PairwisePeakSeed{
+                                    cands[ci].role, pair_idx, pair_idx + 1,
+                                    sps[ci].R_mid, sps[ci].match_score});
+                            }
+                            for (const auto& ep : sps[ci].extra_peaks) {
+                                if (std::isfinite(ep.score) && IsValidProperRotationMatrix(ep.R)) {
+                                    pairwise_peak_seeds.push_back(PairwisePeakSeed{
+                                        cands[ci].role, pair_idx, pair_idx + 1, ep.R, ep.score});
+                                }
+                            }
+                        }
                     }
                 }
 

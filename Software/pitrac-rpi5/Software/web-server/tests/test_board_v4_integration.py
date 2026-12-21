@@ -2543,7 +2543,7 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                     return {
                         "ok": True,
                         "data": {
-                            "output": "shot cfg : mode=short clip=hybrid mic=off path=38.00 mm",
+                            "output": "shot cfg : mode=short clip=hybrid mic=log path=38.00 mm",
                             "received_params": dict(params),
                         },
                     }

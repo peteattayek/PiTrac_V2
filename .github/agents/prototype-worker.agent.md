@@ -2,8 +2,8 @@
 name: prototype-worker
 description: "Optional bounded documentation, log analysis or mechanical fixture work for prototype-loop."
 target: github-copilot
-model: gemini-4-hydrogen
-reasoning-effort: xhigh
+model: gemini-helium
+reasoning-effort: high
 tools: ['read', 'search', 'edit', 'execute']
 user-invocable: false
 ---

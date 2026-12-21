@@ -11,6 +11,7 @@
 #include "strobe_plan.h"
 #include "strobe_live.h"
 #include "strobe_lut.h"
+#include "cam_plan.h"
 #include "lut_test_shim.h"
 #include "board.h"
 
@@ -1118,6 +1119,127 @@ static bool v180_multiframe_sweep_1_to_80_mps(void) {
     return true;
 }
 
+// 1.82: ROI-ready piv_period_us floor (4500..25000 us), dynamic crossover scaling,
+//       11500 us exact parity, cam_plan_make_multi() compatibility, and ADC0 dead-zone skip.
+static bool v182_roi_piv_period_and_crossovers(void) {
+    // 1. Exact 11500 us parity, period_us == 0 guard, and scaled ROI crossovers.
+    float vf1 = 0.0f, vfast = 0.0f;
+    strobe_multiframe_crossovers(11500u, &vf1, &vfast);
+    CHECK(vf1 == 12.0f && vfast == 18.0f);
+    strobe_multiframe_crossovers(0u, &vf1, &vfast);
+    CHECK(vf1 == 12.0f && vfast == 18.0f);
+    strobe_multiframe_crossovers(8350u, &vf1, &vfast);
+    CHECK(nearf(vf1, 12.0f * (11500.0f / 8350.0f)) && nearf(vfast, 18.0f * (11500.0f / 8350.0f)));
+    strobe_multiframe_crossovers(7550u, &vf1, &vfast);
+    CHECK(nearf(vf1, 12.0f * (11500.0f / 7550.0f)) && nearf(vfast, 18.0f * (11500.0f / 7550.0f)));
+    strobe_multiframe_crossovers(4500u, &vf1, &vfast);
+    CHECK(nearf(vf1, 12.0f * (11500.0f / 4500.0f)) && nearf(vfast, 46.0f));
+    // NULL-out safety
+    strobe_multiframe_crossovers(7550u, &vf1, NULL);
+    strobe_multiframe_crossovers(7550u, NULL, &vfast);
+
+    // 2. Period floor rejection (4499, 25001) & acceptance (4500, 7550, 8350).
+    strobe_multiframe_cfg_t cfg;
+    strobe_multiframe_cfg_default(&cfg);
+    strobe_profile_t prof;
+    strobe_frame_plan_t fp;
+    cfg.period_us = 4499u;
+    CHECK(strobe_plan_multiframe(20.0f, &cfg, &prof, &fp) == STROBE_PLAN_BAD_SPEED);
+    CHECK(strobe_plan_multiframe_fixed(&cfg, &prof, &fp) == STROBE_PLAN_BAD_SPEED);
+    cfg.period_us = 25001u;
+    CHECK(strobe_plan_multiframe(20.0f, &cfg, &prof, &fp) == STROBE_PLAN_BAD_SPEED);
+
+    // 3. 20 m/s at 7550 us stays in multi-frame movie PIV (v_fast = 27.42 m/s),
+    //    whereas 20 m/s at 11500 us is 2-frame 5-pulse fast mode, and 28 m/s at 7550 us
+    //    crosses into 5-pulse fast mode!
+    strobe_multiframe_cfg_default(&cfg);
+    cfg.period_us = 7550u;
+    CHECK(strobe_plan_multiframe(20.0f, &cfg, &prof, &fp) == STROBE_PLAN_OK);
+    if (!check_multiframe_invariants(&prof, &fp)) return false;
+    CHECK((fp.flags & SHOT_FRAME_F_MOVIE_MODE) != 0u);
+    CHECK(fp.strobe_frames >= 3u && fp.hold0_us == 50u && prof.t_rise_us[1] == 700u);
+    // 20 m/s >= v_extra_f1 (18.28 m/s) gets the extra F1 pulse (2 pulses in F1):
+    CHECK(fp.pulse_frame_idx[1] == 1u && fp.pulse_frame_idx[2] == 1u);
+
+    // 17.0 m/s at 7550 us (< v_extra_f1 = 18.28) has only 1 pulse in F1:
+    CHECK(strobe_plan_multiframe(17.0f, &cfg, &prof, &fp) == STROBE_PLAN_OK);
+    if (!check_multiframe_invariants(&prof, &fp)) return false;
+    CHECK((fp.flags & SHOT_FRAME_F_MOVIE_MODE) != 0u &&
+          fp.pulse_frame_idx[1] == 1u && fp.pulse_frame_idx[2] == 2u);
+
+    // 28.0 m/s at 7550 us (>= v_fast = 27.42) enters 5-pulse fast PIV:
+    CHECK(strobe_plan_multiframe(28.0f, &cfg, &prof, &fp) == STROBE_PLAN_OK);
+    if (!check_multiframe_invariants(&prof, &fp)) return false;
+    CHECK((fp.flags & SHOT_FRAME_F_MOVIE_MODE) == 0u && prof.count == 5u);
+
+    // 4. ADC0 28-34 ms dead-zone skip on 7550 us putts and 5600 us putts (full-frame skip):
+    cfg.period_us = 7550u;
+    CHECK(strobe_plan_multiframe(2.0f, &cfg, &prof, &fp) == STROBE_PLAN_OK);
+    if (!check_multiframe_invariants(&prof, &fp)) return false;
+    CHECK(prof.width_us[0] == 15u && prof.t_rise_us[1] == 3000u);
+    {
+        strobe_watch_plan_t wp;
+        CHECK(strobe_live_watch_plan(prof.t_rise_us, prof.width_us, prof.gap_us, prof.count,
+                                     strobe_profile_duration_us(&prof),
+                                     STROBE_LIVE_WATCH_MAX_US, &wp));
+        CHECK(!wp.full_burst && wp.next_unwatched_rise_us >= 34000u);
+    }
+    // 5600 us putt: F6 [28150..33650] lies completely inside [28, 34) ms and is skipped cleanly!
+    cfg.period_us = 5600u;
+    CHECK(strobe_plan_multiframe(1.5f, &cfg, &prof, &fp) == STROBE_PLAN_OK);
+    if (!check_multiframe_invariants(&prof, &fp)) return false;
+    {
+        bool saw_f5 = false, saw_f6 = false, saw_f7 = false;
+        for (uint32_t k = 0u; k < prof.count; k++) {
+            if (fp.pulse_frame_idx[k] == 5u) saw_f5 = true;
+            if (fp.pulse_frame_idx[k] == 6u) saw_f6 = true;
+            if (fp.pulse_frame_idx[k] == 7u) saw_f7 = true;
+        }
+        CHECK(saw_f5 && !saw_f6 && saw_f7);
+    }
+
+    // 5. Full ROI sweep [4500..25000] x gaps x widths x speeds [0.5..100] m/s:
+    //    both live strobe invariants AND cam_plan_make_multi() at 150 MHz hold!
+    const uint32_t periods[] = { 4500u, 5600u, 6750u, 7550u, 8350u, 11200u, 11500u, 13874u, 20000u, 25000u };
+    const uint32_t gaps[]    = { 60u, 100u, 500u };
+    const uint32_t widths[]  = { 5u, 10u, 40u };
+    const float    speeds[]  = { 0.5f, 1.5f, 3.9f, 4.0f, 6.9f, 7.0f, 8.3f, 12.0f, 16.5f,
+                                 18.0f, 18.3f, 20.0f, 24.8f, 27.4f, 27.5f, 30.7f, 45.0f, 46.0f, 80.0f, 100.0f };
+    for (size_t pi = 0u; pi < sizeof(periods) / sizeof(periods[0]); pi++) {
+        for (size_t gi = 0u; gi < sizeof(gaps) / sizeof(gaps[0]); gi++) {
+            for (size_t wi = 0u; wi < sizeof(widths) / sizeof(widths[0]); wi++) {
+                strobe_multiframe_cfg_t c;
+                strobe_multiframe_cfg_default(&c);
+                c.period_us  = periods[pi];
+                c.gap_us     = gaps[gi];
+                c.pulse_us   = widths[wi];
+                c.max_frames = 16u;
+                CHECK(strobe_plan_multiframe_fixed(&c, &prof, &fp) == STROBE_PLAN_OK);
+                if (!check_multiframe_invariants(&prof, &fp)) return false;
+                for (size_t si = 0u; si < sizeof(speeds) / sizeof(speeds[0]); si++) {
+                    CHECK(strobe_plan_multiframe(speeds[si], &c, &prof, &fp) == STROBE_PLAN_OK);
+                    if (!check_multiframe_invariants(&prof, &fp)) return false;
+                    cam_req_t req = {
+                        .first_delay_us = 80u,
+                        .timeout_us     = 4000u,
+                        .hold_us        = fp.hold0_us + (uint32_t)(fp.frame_count - 1u) * fp.frame_period_us,
+                    };
+                    cam_multi_t cm = {
+                        .frame_count  = fp.frame_count,
+                        .hold0_us     = fp.hold0_us,
+                        .gap_us       = fp.frame_gap_us,
+                        .hold_rest_us = fp.hold_rest_us,
+                    };
+                    cam_plan_t cp;
+                    CHECK(cam_plan_make_multi(&req, &cm, 150000000u, &cp) == CAM_PLAN_OK);
+                    CHECK(cp.frame_count == fp.frame_count && cp.h >= 1u && cp.g >= 1u && cp.h_rest >= 1u);
+                }
+            }
+        }
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -1137,6 +1259,7 @@ int main(int argc, char **argv) {
         TEST(v172_c_low_speed_putter_lut_routing),
         TEST(v173_aperiodic_gaps_force_uniform_and_putter_range),
         TEST(v180_multiframe_sweep_1_to_80_mps),
+        TEST(v182_roi_piv_period_and_crossovers),
 #undef TEST
     };
     if (argc == 2) {

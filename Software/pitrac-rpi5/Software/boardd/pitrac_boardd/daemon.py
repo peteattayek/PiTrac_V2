@@ -1260,15 +1260,15 @@ class BoardDaemonCore:
             # Firmware 1.74 stages mode in RAM as a saveable field, unlike clip. Never issue cfg save.
             checked(f"shot cfg mode {pattern_mode}", r"^shot cfg updated \(use 'cfg save' when quiet to persist\)\.\s*$")
         checked("shot cfg clip hybrid", r"^shot cfg updated \(runtime-only; not persisted in flash\)\.")
-        checked("shot mic off", r"^shot mic updated \(runtime-only\): off\b")
+        checked("shot mic log", r"^shot mic updated \(runtime-only\): log\b")
         checked(f"detect path {mm}", rf"^beam path <- {re.escape(mm)} mm\s*$")
         if pattern_mode is not None:
             cfg_pattern = (
                 rf"^shot cfg\s*:.*\bmode={re.escape(pattern_mode)}\b"
-                rf".*\bclip=hybrid\b.*\bmic=off path={re.escape(mm)} mm\s*$"
+                rf".*\bclip=hybrid\b.*\bmic=log path={re.escape(mm)} mm\s*$"
             )
         else:
-            cfg_pattern = rf"^shot cfg\s*:.*\bclip=hybrid\b.*\bmic=off path={re.escape(mm)} mm\s*$"
+            cfg_pattern = rf"^shot cfg\s*:.*\bclip=hybrid\b.*\bmic=log path={re.escape(mm)} mm\s*$"
         result = checked("shot cfg", cfg_pattern)
         data: Dict[str, Any] = {
             **result,
