@@ -28,6 +28,7 @@ Gerbers, PDFs, SVGs, JSON schemas, and data tables) is declared in
 |---|---|---|
 | `Hardware/The_One_Board_To_Rule_Them_All/` | `CERN-OHL-S-2.0` | Controller PCB, KiCad project, schematics, exports, JLCPCB package. See [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for Raspberry Pi RP2350 reference provenance (`BSD-3-Clause AND CERN-OHL-S-2.0`) and vendor footprint audit items. |
 | `Hardware/IR_LED_Strobe/` | `CERN-OHL-S-2.0` | External IR LED strobe emitter PCB, schematics, STEP, and JLCPCB package. |
+| `Hardware/Mira220/` | `CERN-OHL-S-2.0` | Pi 5 camera prototype, KiCad project, local libraries, exports and JLCPCB package. |
 | `Hardware/The_One_Board_To_Rule_Them_All.md` | `CERN-OHL-S-2.0` | Original controller hardware design document. |
 | `Hardware/Stand/` (`README.md`, `built/`, `reference_003/`) | `CERN-OHL-S-2.0` | Mechanical stand geometry, datums, and scene layout. |
 | `Hardware/Stand/tools/` | `GPL-3.0-or-later` | Geometry calculation scripts (`stand_geometry.py`). |
@@ -44,6 +45,7 @@ Gerbers, PDFs, SVGs, JSON schemas, and data tables) is declared in
 
 **Covers** the controller in [`Hardware/The_One_Board_To_Rule_Them_All/`](Hardware/The_One_Board_To_Rule_Them_All/README.md),
 the emitter board in [`Hardware/IR_LED_Strobe/`](Hardware/IR_LED_Strobe/README.md),
+the camera board in [`Hardware/Mira220/`](Hardware/Mira220/README.md),
 the board design document [`Hardware/The_One_Board_To_Rule_Them_All.md`](Hardware/The_One_Board_To_Rule_Them_All.md),
 and the mechanical stand geometry in [`Hardware/Stand/`](Hardware/Stand/README.md).
 
@@ -70,7 +72,7 @@ boards based on this design, provided they publish complete design sources for
 their version under CERN-OHL-S v2 and give recipients a working `Source location:`.
 Personal, non-distributed builds trigger no publication obligation.
 
-> **KiCad title blocks and silkscreen:** when revising either PCB project in KiCad,
+> **KiCad title blocks and silkscreen:** when revising a PCB project in KiCad,
 > include `CERN-OHL-S-2.0`, `Copyright (C) 2026 PiTrac contributors`, and
 > `https://github.com/peteattayek/PiTrac_V2` in schematic title blocks and board
 > silkscreen/notes so exported PDFs and physical PCBs carry the notice directly.

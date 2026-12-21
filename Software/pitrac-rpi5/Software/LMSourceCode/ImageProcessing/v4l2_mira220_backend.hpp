@@ -6,7 +6,7 @@
  *
  * Enforces Rev 3.1 §6 C1/C2:
  * - Machine-wide camera lease lock (/run/pitrac-camera/camera.lock, never $XDG_RUNTIME_DIR).
- * - Native 1600x1400 GREY (Y8_1X8) & Y12P (Y12_1X12) validation:
+ * - Native 1600xH GREY (Y8_1X8) & Y12P (Y12_1X12) validation (H defaults to 1400):
  *   bytesperline >= expected (16-byte aligned), bytesused >= bytesperline * height,
  *   V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC set, V4L2_BUF_FLAG_ERROR clear, monotonic sequence.
  * - Safe mode-switch sequence (STREAMOFF -> reconfigure -> STREAMON -> >=1 free-running
@@ -29,12 +29,34 @@ namespace golf_sim::v4 {
 
 constexpr uint32_t kMira220Width = 1600;
 constexpr uint32_t kMira220Height = 1400;
+constexpr uint32_t kMira220MinRoiHeight = 64;
+constexpr uint32_t kMira220RoiHeightStep = 4;
+constexpr uint32_t kMira220RoiYStep = 2;
+constexpr uint32_t kMira220PixelArrayLeft = 21;
+constexpr uint32_t kMira220PixelArrayTop = 32;
 constexpr uint16_t kMira220RegSlaveStatus = 0x1001;
 constexpr uint8_t kMira220SlaveVerifyMask = 0x41;  // (reg 0x1001 & 0x41) == 0 confirms slave mode
+
+struct Mira220VerticalRoi {
+    uint32_t roi_y = 0;
+    uint32_t roi_h = kMira220Height;
+};
+
+struct SubdevCropRect {
+    int32_t left = static_cast<int32_t>(kMira220PixelArrayLeft);
+    int32_t top = static_cast<int32_t>(kMira220PixelArrayTop);
+    uint32_t width = kMira220Width;
+    uint32_t height = kMira220Height;
+};
+
+// Validate Mira220 vertical ROI bounds and step alignment:
+//   roi_h in [64, 1400], roi_h % 4 == 0, roi_y % 2 == 0, roi_y + roi_h <= 1400.
+bool ValidateMira220VerticalRoi(uint32_t roi_y, uint32_t roi_h, std::string* err = nullptr);
 
 struct V4L2BufferMeta {
     uint32_t width = kMira220Width;
     uint32_t height = kMira220Height;
+    uint32_t roi_y = 0;
     uint32_t bytes_per_line = kMira220Width;
     uint32_t bytes_used = kMira220Width * kMira220Height;
     CapturePixelFormat format = CapturePixelFormat::kGrey8;
@@ -55,7 +77,13 @@ enum class DequeueStatus {
 class IV4L2DeviceOps {
 public:
     virtual ~IV4L2DeviceOps() = default;
-    virtual bool ConfigureMediaGraph(const std::string& media_dev, CapturePixelFormat fmt, std::string& err) = 0;
+    // Issue VIDIOC_SUBDEV_S_SELECTION (V4L2_SEL_TGT_CROP, V4L2_SUBDEV_FORMAT_ACTIVE) on the
+    // sensor subdev attached to media_dev. Returns 0 on success (updating rect_inout to the
+    // driver-applied rectangle) or a positive POSIX errno (e.g. ENOTTY/EINVAL on unpatched driver).
+    virtual int SetSensorCropSelection(const std::string& media_dev, SubdevCropRect& rect_inout) = 0;
+    virtual bool ConfigureMediaGraph(const std::string& media_dev, CapturePixelFormat fmt,
+                                     uint32_t width, uint32_t height, uint32_t roi_y,
+                                     std::string& err) = 0;
     virtual bool OpenStream(const std::string& video_dev, CapturePixelFormat fmt,
                             uint32_t width, uint32_t height, uint32_t& bytes_per_line_out, std::string& err) = 0;
     virtual bool SetFreeRunningExposure(const std::string& video_dev, uint32_t vblank,
@@ -120,7 +148,19 @@ public:
                                    CapturePixelFormat expected_fmt,
                                    bool has_prev_seq,
                                    uint32_t prev_seq,
-                                   std::string& error_out);
+                                   std::string& error_out,
+                                   uint32_t expected_height = kMira220Height);
+
+    // Configure shared vertical ROI height with either a shared roi_y or independent per-camera
+    // vertical offsets (cam0_roi_y, cam1_roi_y). Fails closed without mutating active ROI on invalid input.
+    bool SetVerticalRoi(uint32_t roi_y, uint32_t roi_h, std::string* err = nullptr);
+    bool SetVerticalRoi(uint32_t cam0_roi_y, uint32_t cam1_roi_y, uint32_t roi_h, std::string* err = nullptr);
+    uint32_t ActiveWidth() const { return kMira220Width; }
+    uint32_t ActiveHeight() const { return roi_h_; }
+    uint32_t ActiveRoiY() const { return cam0_roi_y_; }
+    uint32_t ActiveRoiY(CameraRole role) const {
+        return role == CameraRole::kCam0 ? cam0_roi_y_ : cam1_roi_y_;
+    }
 
     // Assign two bus-sorted Mira220 witnesses to logical CAM0 (Lower/Level) and CAM1 (Upper/-22 deg).
     // When swap_cameras is false: lower I2C bus -> CAM0, higher -> CAM1.
@@ -174,6 +214,10 @@ public:
                                           int* pedestal12_out = nullptr);
 
 private:
+    bool ConfigureCameraMediaAndCrop(const PhysicalCameraWitness& cam,
+                                     CapturePixelFormat fmt,
+                                     uint32_t roi_y,
+                                     std::string& error_out);
     bool SwitchOneCameraToSlave(const PhysicalCameraWitness& cam, std::string& error_out);
 
     std::unique_ptr<IV4L2DeviceOps> v4l2_ops_;
@@ -188,6 +232,9 @@ private:
     uint32_t shot_analogue_gain_ = 0;
     bool retain_raw12_ = false;
     bool slave_raw12_unpack_ = false;
+    uint32_t roi_h_ = kMira220Height;
+    uint32_t cam0_roi_y_ = 0;
+    uint32_t cam1_roi_y_ = 0;
 
     PhysicalCameraWitness cam0_{};
     PhysicalCameraWitness cam1_{};

@@ -129,10 +129,20 @@ function lineHtml(line) {
         </li>`;
 }
 
+function isBoardV4Host() {
+    if (typeof window !== 'undefined' && window.PITRAC_BOARD_V4 === true) return true;
+    return typeof document !== 'undefined' && document.body?.dataset?.boardV4 === '1';
+}
+
 function actionHtml(item, base) {
     const { action } = item;
     if (!action) return '';
-    const href = (camera) => escapeHtml(`${base}#${item.hash}${camera ? `-${camera}` : ''}`);
+    const v4Route = isBoardV4Host() && base === '/calibration';
+    const href = (camera) => escapeHtml(
+        v4Route
+            ? (item.step === 'strobe' ? '/board-v4' : '/board-v4#calibration')
+            : `${base}#${item.hash}${camera ? `-${camera}` : ''}`
+    );
     const aria = (verb, camera) => `${verb} ${item.noun}${verb === 'Calibrate' ? '' : ' calibration'}${camera ? `, ${cameraName(camera).toLowerCase()}` : ''}`;
     if (action.kind === 'go') {
         const verb = action.label.split(' ')[0];
@@ -186,8 +196,9 @@ function setupSummaryHtml(setup, cameraLabels) {
         ['Camera 1', camera(1)],
         ['Camera 2', camera(2)],
     ];
+    const changeHref = isBoardV4Host() ? '/board-v4' : '/config#setup';
     return pairs.map(([label, value], i) => `<span class="whitespace-nowrap"><span class="text-base-content/60">${label}:</span> <span class="font-semibold">${escapeHtml(value)}</span>${i < pairs.length - 1 ? ' <span class="text-base-content/40">&middot;</span>' : ''}</span>`).join(' ')
-        + ' <a href="/config#setup" class="link link-primary whitespace-nowrap ml-1">Change</a>';
+        + ` <a href="${changeHref}" class="link link-primary whitespace-nowrap ml-1">Change</a>`;
 }
 
 async function loadCameraLabels() {

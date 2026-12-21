@@ -5,15 +5,22 @@
 
 #include "v4_hardware_profile.hpp"
 
+#include <cctype>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <set>
 
 namespace golf_sim::v4 {
 
 namespace {
+
+constexpr uint32_t kProfileMira220MaxHeight = 1400u;
+constexpr uint32_t kProfileMira220MinHeight = 64u;
+constexpr uint32_t kProfileMira220HeightStep = 4u;
+constexpr uint32_t kProfileMira220RoiYStep = 2u;
 
 HardwareProfileResult g_active_profile{};
 
@@ -29,6 +36,39 @@ std::string Unquote(const std::string& s) {
         return s.substr(1, s.size() - 2);
     }
     return s;
+}
+
+bool ParseStrictUint32(const std::string& raw, uint32_t& out) {
+    const std::string s = Trim(raw);
+    if (s.empty()) return false;
+    uint64_t val = 0;
+    for (unsigned char c : s) {
+        if (!std::isdigit(c)) return false;
+        val = val * 10u + static_cast<uint64_t>(c - '0');
+        if (val > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) return false;
+    }
+    out = static_cast<uint32_t>(val);
+    return true;
+}
+
+bool ValidateRoiPair(uint32_t roi_y, uint32_t roi_h, const char* label, std::string& err_out) {
+    if (roi_h < kProfileMira220MinHeight || roi_h > kProfileMira220MaxHeight ||
+        (roi_h % kProfileMira220HeightStep) != 0u) {
+        err_out = "FAIL-CLOSED: invalid vertical ROI height=" + std::to_string(roi_h) +
+                  " (must be in [64, 1400] and divisible by 4)";
+        return false;
+    }
+    if ((roi_y % kProfileMira220RoiYStep) != 0u) {
+        err_out = std::string("FAIL-CLOSED: invalid ") + label + "=" + std::to_string(roi_y) +
+                  " (must be even)";
+        return false;
+    }
+    if (static_cast<uint64_t>(roi_y) + static_cast<uint64_t>(roi_h) > kProfileMira220MaxHeight) {
+        err_out = std::string("FAIL-CLOSED: ") + label + " (" + std::to_string(roi_y) +
+                  ") + roi_height (" + std::to_string(roi_h) + ") exceeds 1400";
+        return false;
+    }
+    return true;
 }
 
 std::string GetEnvOrDefault(const char* name, const char* fallback) {
@@ -66,6 +106,9 @@ HardwareProfileResult ResolveRuntimeHardwareProfile(
         std::string hp_name;
         std::string board_ver_str;
         std::string power_contract_str;
+        std::string roi_height_str;
+        std::string cam0_roi_y_str;
+        std::string cam1_roi_y_str;
         std::string line;
         int lineno = 0;
         std::set<std::string> keys;
@@ -92,6 +135,12 @@ HardwareProfileResult ResolveRuntimeHardwareProfile(
                 board_ver_str = val;
             } else if (key == "V2_POWER_CONTRACT") {
                 power_contract_str = val;
+            } else if (key == "PITRAC_V4_ROI_HEIGHT") {
+                roi_height_str = val;
+            } else if (key == "PITRAC_V4_CAM0_ROI_Y") {
+                cam0_roi_y_str = val;
+            } else if (key == "PITRAC_V4_CAM1_ROI_Y") {
+                cam1_roi_y_str = val;
             } else if (key == "PROVISIONED_AT" || key == "PROVISIONED_BY") {
                 // allowed metadata
             } else {
@@ -133,14 +182,46 @@ HardwareProfileResult ResolveRuntimeHardwareProfile(
                             std::to_string(*configured_board_version);
                 return out;
             }
+            uint32_t roi_h = kProfileMira220MaxHeight;
+            uint32_t y0 = 0u;
+            uint32_t y1 = 0u;
+            if (!roi_height_str.empty() && !ParseStrictUint32(roi_height_str, roi_h)) {
+                out.ok = false;
+                out.error = "FAIL-CLOSED: invalid PITRAC_V4_ROI_HEIGHT in " + profile_path;
+                return out;
+            }
+            if (!cam0_roi_y_str.empty() && !ParseStrictUint32(cam0_roi_y_str, y0)) {
+                out.ok = false;
+                out.error = "FAIL-CLOSED: invalid PITRAC_V4_CAM0_ROI_Y in " + profile_path;
+                return out;
+            }
+            if (!cam1_roi_y_str.empty() && !ParseStrictUint32(cam1_roi_y_str, y1)) {
+                out.ok = false;
+                out.error = "FAIL-CLOSED: invalid PITRAC_V4_CAM1_ROI_Y in " + profile_path;
+                return out;
+            }
+            if (!ValidateRoiPair(y0, roi_h, "PITRAC_V4_CAM0_ROI_Y", out.error) ||
+                !ValidateRoiPair(y1, roi_h, "PITRAC_V4_CAM1_ROI_Y", out.error)) {
+                out.ok = false;
+                return out;
+            }
             out.ok = true;
             out.kind = HardwareProfileKind::kBoardV4;
             out.board_version = 4;
             out.v2_power_contract = (power_contract_str.empty() || power_contract_str == "1");
+            out.roi_configured = !roi_height_str.empty() || !cam0_roi_y_str.empty() || !cam1_roi_y_str.empty();
+            out.roi_height = roi_h;
+            out.cam0_roi_y = y0;
+            out.cam1_roi_y = y1;
             return out;
         }
 
         if (hp_name == "legacy") {
+            if (!roi_height_str.empty() || !cam0_roi_y_str.empty() || !cam1_roi_y_str.empty()) {
+                out.ok = false;
+                out.error = "FAIL-CLOSED: Board v4 ROI keys are invalid in legacy profile " + profile_path;
+                return out;
+            }
             if (marker_exists) {
                 out.ok = false;
                 out.error = "FAIL-CLOSED: HARDWARE_PROFILE=legacy conflicts with Board v4 marker " + marker_path;
@@ -199,6 +280,51 @@ HardwareProfileResult ResolveRuntimeHardwareProfile(
     out.board_version = configured_board_version.value_or(3);
     out.v2_power_contract = false;
     return out;
+}
+
+bool ResolveBoardV4VerticalRoi(
+    const HardwareProfileResult& profile,
+    const char* env_roi_height,
+    const char* env_cam0_roi_y,
+    const char* env_cam1_roi_y,
+    uint32_t& roi_height_out,
+    uint32_t& cam0_roi_y_out,
+    uint32_t& cam1_roi_y_out,
+    std::string& error_out) {
+
+    error_out.clear();
+    uint32_t roi_h = profile.roi_height;
+    uint32_t y0 = profile.cam0_roi_y;
+    uint32_t y1 = profile.cam1_roi_y;
+
+    if (env_roi_height != nullptr) {
+        if (!ParseStrictUint32(env_roi_height, roi_h)) {
+            error_out = std::string("FAIL-CLOSED: invalid PITRAC_V4_ROI_HEIGHT='") + env_roi_height + "'";
+            return false;
+        }
+    }
+    if (env_cam0_roi_y != nullptr) {
+        if (!ParseStrictUint32(env_cam0_roi_y, y0)) {
+            error_out = std::string("FAIL-CLOSED: invalid PITRAC_V4_CAM0_ROI_Y='") + env_cam0_roi_y + "'";
+            return false;
+        }
+    }
+    if (env_cam1_roi_y != nullptr) {
+        if (!ParseStrictUint32(env_cam1_roi_y, y1)) {
+            error_out = std::string("FAIL-CLOSED: invalid PITRAC_V4_CAM1_ROI_Y='") + env_cam1_roi_y + "'";
+            return false;
+        }
+    }
+
+    if (!ValidateRoiPair(y0, roi_h, "PITRAC_V4_CAM0_ROI_Y", error_out) ||
+        !ValidateRoiPair(y1, roi_h, "PITRAC_V4_CAM1_ROI_Y", error_out)) {
+        return false;
+    }
+
+    roi_height_out = roi_h;
+    cam0_roi_y_out = y0;
+    cam1_roi_y_out = y1;
+    return true;
 }
 
 void SetActiveHardwareProfile(const HardwareProfileResult& profile) {

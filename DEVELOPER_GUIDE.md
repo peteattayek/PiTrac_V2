@@ -235,6 +235,7 @@ PiTrac_V2/
 │   │   └── jlcpcb/                                          gerber/, production_files/ (BOM, CPL and
 │   │                                                        gerber zip as sent to fab), project.db
 │   ├── IR_LED_Strobe/               separate J3 emitter PCB: 20 LED positions, middle 10 fitted
+│   ├── Mira220/                     Pi 5 camera prototype: KiCad 10, assembly drawings, JLCPCB package
 │   ├── Calibration/                 camera-distortion procedure, ChArUco targets, session records
 │   ├── Stand/                       the stand: each part's position relative to the ball, why the
 │   │                                optimizer chose it, the check against the built CAD

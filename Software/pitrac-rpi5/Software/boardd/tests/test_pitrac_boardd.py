@@ -969,6 +969,122 @@ class TestPitracBoarddM1(unittest.TestCase):
             self.assertEqual(res_mismatch["error"], "PILOT_UNVERIFIED")
             self.assertEqual(b174.executed_commands[-1], "shot cfg")
 
+    def test_optical_pilot_piv_period_us_and_roi_period_helper(self) -> None:
+        # Recommended FW 1.82 PIV period helper mapping exact Mira220 row-clock timing
+        self.assertEqual(daemon_mod.recommended_piv_period_us_for_roi_height(1400), 11500)
+        self.assertEqual(daemon_mod.recommended_piv_period_us_for_roi_height(1000), 8350)
+        self.assertEqual(daemon_mod.recommended_piv_period_us_for_roi_height(900), 7550)
+        self.assertEqual(daemon_mod.recommended_piv_period_us_for_roi_height(64), 4500)
+        for bad_h in (63, 902, 1404, 0, -900, True, 900.0):
+            with self.assertRaises(ValueError):
+                daemon_mod.recommended_piv_period_us_for_roi_height(bad_h)  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as td:
+            b182 = V174FakeBoardPort(version=(1 << 16) | 82, cap_flags=0x7F)
+            core = BoardDaemonCore(lambda: pl.Link(b182, timeout=0.02, tries=2), pathlib.Path(td))
+            core.connect_and_reconcile()
+            lease = core.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})
+            self.assertTrue(lease["ok"], lease)
+
+            # Reject invalid piv_period_us values without touching UART
+            b182.executed_commands.clear()
+            for bad_period in (None, 4499, 25001, 0, -7550, 7550.0, True, False, "7550"):
+                res_bad = core.handle_request(
+                    self.web,
+                    {
+                        "op": "configure_optical_pilot",
+                        "params": {
+                            "confirm_optical_pilot": True,
+                            "path_hundredths_mm": 3800,
+                            "piv_period_us": bad_period,
+                        },
+                    },
+                )
+                self.assertEqual(res_bad["error"], "INVALID_PARAMS", bad_period)
+            self.assertEqual(b182.executed_commands, [])
+
+            # Omitting piv_period_us preserves existing command list and leaves FW default untouched
+            res_omit = core.handle_request(
+                self.web,
+                {
+                    "op": "configure_optical_pilot",
+                    "params": {"confirm_optical_pilot": True, "path_hundredths_mm": 3800},
+                },
+            )
+            self.assertTrue(res_omit["ok"], res_omit)
+            self.assertNotIn("piv_period_us", res_omit["data"])
+            self.assertNotIn("shot pat piv", b182.executed_commands)
+            self.assertEqual(b182.piv_period_us, 11500)
+
+            # Valid piv_period_us values (7550, 8350, 4500, 25000) send command + readback verify
+            for period in (7550, 8350, 4500, 25000):
+                b182.executed_commands.clear()
+                res_ok = core.handle_request(
+                    self.web,
+                    {
+                        "op": "configure_optical_pilot",
+                        "params": {
+                            "confirm_optical_pilot": True,
+                            "path_hundredths_mm": 3800,
+                            "piv_period_us": period,
+                        },
+                    },
+                )
+                self.assertTrue(res_ok["ok"], (period, res_ok))
+                self.assertEqual(b182.piv_period_us, period)
+                self.assertEqual(res_ok["data"]["piv_period_us"], period)
+                self.assertIn(f"shot pat piv_period_us {period}", b182.executed_commands)
+                self.assertIn("shot pat piv", b182.executed_commands)
+                self.assertLess(
+                    b182.executed_commands.index(f"shot pat piv_period_us {period}"),
+                    b182.executed_commands.index("shot pat piv"),
+                )
+
+            # Fail closed if firmware rejects shot pat piv_period_us (e.g. older firmware)
+            orig_sync = b182._sync_dynamic_cli_overrides
+            def reject_piv_param() -> None:
+                orig_sync()
+                b182.cli_overrides["shot pat piv_period_us 7550"] = (
+                    "ERR: unknown param 'piv_period_us'. Nothing was changed.\n"
+                )
+            b182._sync_dynamic_cli_overrides = reject_piv_param  # type: ignore[method-assign]
+            b182.executed_commands.clear()
+            res_rej = core.handle_request(
+                self.web,
+                {
+                    "op": "configure_optical_pilot",
+                    "params": {
+                        "confirm_optical_pilot": True,
+                        "path_hundredths_mm": 3800,
+                        "piv_period_us": 7550,
+                    },
+                },
+            )
+            self.assertEqual(res_rej["error"], "PILOT_UNVERIFIED")
+            self.assertEqual(b182.executed_commands[-1], "shot pat piv_period_us 7550")
+
+            # Fail closed if shot pat piv readback reports a different period
+            def stale_piv_readback() -> None:
+                orig_sync()
+                b182.cli_overrides["shot pat piv"] = (
+                    "piv      : on (gap=100 period=11500 bg=1 fov=340 max=12 w=10)\n"
+                )
+            b182._sync_dynamic_cli_overrides = stale_piv_readback  # type: ignore[method-assign]
+            b182.executed_commands.clear()
+            res_stale = core.handle_request(
+                self.web,
+                {
+                    "op": "configure_optical_pilot",
+                    "params": {
+                        "confirm_optical_pilot": True,
+                        "path_hundredths_mm": 3800,
+                        "piv_period_us": 7550,
+                    },
+                },
+            )
+            self.assertEqual(res_stale["error"], "PILOT_UNVERIFIED")
+            self.assertEqual(b182.executed_commands[-1], "shot pat piv")
+
     def test_1_23_capability_gating_blocks_detected_arm_and_live_arm(self) -> None:
         st = self.core.handle_request(self.web, {"op": "get_status"})
         self.assertTrue(st["ok"])
@@ -4143,6 +4259,7 @@ class V174FakeBoardPort(FakeBoardPort):
         self.short_count = 5
         self.short_w = 10
         self.short_spacing_mm = 0.0
+        self.piv_period_us = 11500
         self.clip_mode = "lut"
         self.detect_path_mm = 39.90
         self.mic_mode = "off"
@@ -4187,6 +4304,9 @@ class V174FakeBoardPort(FakeBoardPort):
             f"duty     : {self.beam_duty_pct:.2f} %\n"
         )
         self.cli_overrides["shot pat custom"] = self._custom_summary()
+        self.cli_overrides["shot pat piv"] = (
+            f"piv      : on (gap=100 period={self.piv_period_us} bg=1 fov=340 max=12 w=10)\n"
+        )
         self.cli_overrides["shot mic"] = f"mic mode   : {self._mic_field()}\n"
         self.cli_overrides["shot cfg"] = (
             f"shot cfg : hand=RH mode={self.pattern_mode} xref=45.00 mm hpf=track clip={self.clip_mode} "
@@ -4236,6 +4356,7 @@ class V174FakeBoardPort(FakeBoardPort):
                 "shot cfg",
                 "shot mic",
                 "shot pat custom",
+                "shot pat piv",
                 "shot cfg clip hybrid",
                 "shot cfg mode short",
                 "shot cfg mode lut",
@@ -4252,6 +4373,7 @@ class V174FakeBoardPort(FakeBoardPort):
                 "shot pat short_count ",
                 "shot pat short_w ",
                 "shot pat short_spacing_mm ",
+                "shot pat piv_period_us ",
                 "shot mic only ",
                 "shot mic thresh ",
             )):
@@ -4303,6 +4425,9 @@ class V174FakeBoardPort(FakeBoardPort):
                 elif line.startswith("shot pat short_spacing_mm "):
                     self.short_spacing_mm = float(line.split()[-1])
                     self.cli_overrides[line] = f"shot param updated (runtime-only): short_spacing_mm={self.short_spacing_mm:.2f}\n"
+                elif line.startswith("shot pat piv_period_us "):
+                    self.piv_period_us = int(line.split()[-1])
+                    self.cli_overrides[line] = f"shot param updated (runtime-only): piv_period_us={self.piv_period_us}\n"
                 elif line == "shot mic off":
                     self.mic_mode = "off"
                     self.cli_overrides[line] = "shot mic updated (runtime-only): off\n"

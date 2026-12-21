@@ -1,0 +1,12 @@
+(version 1)
+
+(rule "Full-depth drilled through vias only"
+  (constraint disallow blind_via buried_via micro_via))
+
+(rule "SMT fabrication spacing"
+  (condition "A.Type == 'Pad' && B.Type == 'Pad' && A.Pad_Type == 'SMD' && B.Pad_Type == 'SMD'")
+  (constraint clearance (min 0.15mm)))
+
+(rule "CSI-2 paired-leg skew"
+  (condition "A.NetClass == 'CSI_100R'")
+  (constraint skew (max 0.1mm) (within_diff_pairs)))

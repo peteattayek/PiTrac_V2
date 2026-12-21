@@ -355,7 +355,8 @@ With those preconditions satisfied, run as the normal user:
 bash scripts/install-mira220.sh --install
 ```
 
-The installer fetches the exact pinned revision and builds it in a dedicated
+The installer fetches the exact pinned revision, checks and applies
+[`mira220-vertical-roi.patch`](patches/mira220-vertical-roi.patch), and builds it in a dedicated
 user cache under `${XDG_CACHE_HOME:-$HOME/.cache}/pitrac-mira220-nir`. It prints
 the retained per-attempt directory containing source, `build.log`, and
 `overlay.log`. The vendor build requires that cache path have no spaces or shell
@@ -400,8 +401,11 @@ Do **not** blacklist `mira220`: stock and external modules have the same module
 name, so blacklisting it can prevent the intended module from loading too.
 Keep the installation output, cache location and pin/compatibility information
 in [versions.env](versions.env) with the experiment evidence. The installer
-records ownership and hashes in `/var/lib/pitrac-mira220-nir/ownership.env`;
-do not edit or delete that record to bypass a failure.
+records ownership and hashes in `/var/lib/pitrac-mira220-nir/ownership.env`.
+`--check` requires the recorded `patch_sha` to match the local patch. A legacy
+seven-key record remains valid for `--remove`, not proof of crop support.
+Do not edit or delete that record to bypass a failure. Earlier full-frame
+capture evidence does not establish operation of the patched driver.
 
 Only the stock Trixie auto-initramfs layout is supported. Custom `initramfs` or
 `ramfsfile` directives, mismatched boot images, pending-kernel image mismatches,

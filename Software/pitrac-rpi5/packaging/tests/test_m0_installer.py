@@ -1227,6 +1227,96 @@ if PITRAC_BOARDD_READY_TIMEOUT_SEC=0 bash VERIFY --wait-boardd; then exit 1; fi
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
             self.assertEqual(tok_path.read_text(encoding="utf-8").strip(), first_tok)
 
+    def test_sw4_hardware_profile_sh_roi_allow_list_and_fail_closed(self) -> None:
+        hp = _to_shell_path(HARDWARE_PROFILE_SH)
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            profile = root / "hardware-profile.conf"
+            marker = root / "v4-provisioned"
+            db = root / "pitrac.db"
+            base = "HARDWARE_PROFILE=board_v4\nBOARD_VERSION=4\nV2_POWER_CONTRACT=1\n"
+            env = {
+                "PITRAC_PROFILE_PATH": _to_shell_path(profile),
+                "PITRAC_V4_MARKER_PATH": _to_shell_path(marker),
+                "PITRAC_DB_PATH": _to_shell_path(db),
+                "PITRAC_HARDWARE_PROFILE": "",
+                "PITRAC_BOARD_VERSION": "",
+                "PITRAC_ALLOW_OFFBOARD_REPROVISION": "0",
+            }
+            read_cmd = (
+                f"source {_sh_quote(hp)}\n"
+                "resolve_hardware_profile\n"
+                'printf "RESULT=%s:%s\\n" "$PITRAC_HARDWARE_PROFILE" "$PITRAC_BOARD_VERSION"\n'
+            )
+
+            # Valid ROI combinations (including quoted and leading-zero decimal) succeed
+            for h, y0, y1 in [
+                ('"900"', "260", "240"),
+                ("0900", "0260", "0240"),
+                ("1000", "0", "400"),
+                ("64", "1336", "2"),
+                ("1400", "0", "0"),
+            ]:
+                with self.subTest(valid=(h, y0, y1)):
+                    profile.write_text(
+                        base + f"PITRAC_V4_ROI_HEIGHT={h}\nPITRAC_V4_CAM0_ROI_Y={y0}\nPITRAC_V4_CAM1_ROI_Y={y1}\n",
+                        encoding="utf-8",
+                    )
+                    r = _run_bash(read_cmd, env=env)
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertIn("RESULT=board_v4:4", r.stdout)
+
+            # write_hardware_profile preserves valid ROI lines on board_v4 reinstall and strips on legacy reprovision
+            profile.write_text(
+                base + 'PITRAC_V4_ROI_HEIGHT="0900"\nPITRAC_V4_CAM0_ROI_Y=0260\nPITRAC_V4_CAM1_ROI_Y=240',
+                encoding="utf-8",
+            )
+            r_wr = _run_bash(f"source {_sh_quote(hp)}\nwrite_hardware_profile board_v4 4\n", env=env)
+            self.assertEqual(r_wr.returncode, 0, r_wr.stderr)
+            rewritten = profile.read_text(encoding="utf-8")
+            self.assertIn("PITRAC_V4_ROI_HEIGHT=900\n", rewritten)
+            self.assertIn("PITRAC_V4_CAM0_ROI_Y=260\n", rewritten)
+            self.assertIn("PITRAC_V4_CAM1_ROI_Y=240\n", rewritten)
+            r_leg_wr = _run_bash(
+                f"source {_sh_quote(hp)}\nwrite_hardware_profile legacy 3\n",
+                env={**env, "PITRAC_ALLOW_OFFBOARD_REPROVISION": "1"},
+            )
+            self.assertEqual(r_leg_wr.returncode, 0, r_leg_wr.stderr)
+            self.assertNotIn("PITRAC_V4_", profile.read_text(encoding="utf-8"))
+
+            # Invalid, duplicate, overflow, or legacy ROI entries must fail closed
+            if marker.exists():
+                marker.unlink()
+            for label, bad_text in (
+                ("height_not_mod4", base + "PITRAC_V4_ROI_HEIGHT=902\n"),
+                ("height_below_min", base + "PITRAC_V4_ROI_HEIGHT=60\n"),
+                ("height_above_max", base + "PITRAC_V4_ROI_HEIGHT=1404\n"),
+                ("y_plus_h_exceeds_1400", base + "PITRAC_V4_ROI_HEIGHT=900\nPITRAC_V4_CAM1_ROI_Y=502\n"),
+                ("y_without_h_exceeds_1400", base + "PITRAC_V4_CAM0_ROI_Y=200\n"),
+                ("odd_roi_y", base + "PITRAC_V4_ROI_HEIGHT=900\nPITRAC_V4_CAM0_ROI_Y=1\n"),
+                ("float_val", base + "PITRAC_V4_ROI_HEIGHT=900.0\n"),
+                ("empty_val", base + "PITRAC_V4_CAM0_ROI_Y=\n"),
+                ("negative_val", base + "PITRAC_V4_CAM1_ROI_Y=-2\n"),
+                ("duplicate_same_val", base + "PITRAC_V4_CAM1_ROI_Y=0\nPITRAC_V4_CAM1_ROI_Y=0\n"),
+                ("unmatched_quote", base + 'PITRAC_V4_ROI_HEIGHT="900\n'),
+                ("embedded_nul", base + "PITRAC_V4_ROI_HEIGHT=9\x0000\n"),
+                ("non_ascii", base + "PITRAC_V4_ROI_HEIGHT=\u0669\u0660\u0660\n"),
+                ("overflow_digits", base + "PITRAC_V4_ROI_HEIGHT=99999\n"),
+                ("uint64_wrap", base + "PITRAC_V4_ROI_HEIGHT=18446744073709552516\n"),
+                ("legacy_profile_with_roi", "HARDWARE_PROFILE=legacy\nBOARD_VERSION=3\nPITRAC_V4_ROI_HEIGHT=900\n"),
+            ):
+                with self.subTest(invalid=label):
+                    profile.write_text(bad_text, encoding="utf-8")
+                    r_bad = _run_bash(read_cmd, env=env)
+                    self.assertNotEqual(r_bad.returncode, 0, f"{label} must fail closed")
+                    self.assertIn("FAIL-CLOSED", r_bad.stderr)
+                    # A profile can change between early resolution and the reinstall write.
+                    before = profile.read_bytes()
+                    write = _run_bash(f"source {_sh_quote(hp)}\nwrite_hardware_profile board_v4 4\n", env=env)
+                    self.assertNotEqual(write.returncode, 0, f"{label} must not be silently reset")
+                    self.assertEqual(profile.read_bytes(), before)
+                    self.assertFalse(marker.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

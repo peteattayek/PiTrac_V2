@@ -32,6 +32,7 @@ Hardware/
 │   ├── legacy/                               inactive sheets and superseded export
 │   └── jlcpcb/production_files/              gerbers + BOM + CPL as sent to fab
 ├── IR_LED_Strobe/                           ← separate emitter PCB for controller J3
+├── Mira220/                                 ← Pi 5 camera PCB prototype, top-only assembly
 ├── Calibration/                             ← camera-distortion procedure and targets
 ├── Stand/                                   ← the stand: where each part sits relative to
 │                                              the ball, why, and the check against the CAD
@@ -42,6 +43,8 @@ Hardware/
 or [browse the board folder inventory](The_One_Board_To_Rule_Them_All/README.md).
 The [IR LED strobe project](IR_LED_Strobe/README.md) has 20 LED positions; the current
 assembly uses the middle two rows (10 LEDs).
+The [Mira220 camera project](Mira220/README.md) includes KiCad sources, assembly drawings
+and JLCPCB files. It is an unbuilt prototype, not the camera hardware used for the bench results.
 
 `../HARDWARE_REFERENCE.md` (repo root) is **generated** from the netlist by
 `firmware/tools/netlist_report.py`. Regenerate it rather than editing it.

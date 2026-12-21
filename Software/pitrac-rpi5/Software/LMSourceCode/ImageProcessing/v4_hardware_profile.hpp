@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -26,12 +27,30 @@ struct HardwareProfileResult {
     HardwareProfileKind kind = HardwareProfileKind::kLegacy;
     int board_version = 3;
     bool v2_power_contract = false;
+    bool roi_configured = false;
+    uint32_t roi_height = 1400;
+    uint32_t cam0_roi_y = 0;
+    uint32_t cam1_roi_y = 0;
     std::string error;
 
     bool IsBoardV4() const {
         return ok && kind == HardwareProfileKind::kBoardV4 && board_version == 4;
     }
 };
+
+// Resolve active Board v4 Mira220 vertical ROI from hardware profile defaults plus
+// optional environment overrides (PITRAC_V4_ROI_HEIGHT, PITRAC_V4_CAM0_ROI_Y,
+// PITRAC_V4_CAM1_ROI_Y). Fails closed on malformed, negative, unaligned, or
+// out-of-bounds values (roi_h in [64, 1400] mod 4, roi_y mod 2, roi_y + roi_h <= 1400).
+bool ResolveBoardV4VerticalRoi(
+    const HardwareProfileResult& profile,
+    const char* env_roi_height,
+    const char* env_cam0_roi_y,
+    const char* env_cam1_roi_y,
+    uint32_t& roi_height_out,
+    uint32_t& cam0_roi_y_out,
+    uint32_t& cam1_roi_y_out,
+    std::string& error_out);
 
 // Resolve /etc/pitrac/hardware-profile.conf (or env PITRAC_HARDWARE_PROFILE_FILE)
 // and cross-check against configured kConnectionBoardVersion (fetched over HTTP

@@ -269,6 +269,7 @@ v4_replay_exec = executable('pitrac_v4_replay',
 	[
 		'v4_replay_cli.cpp',
 		'v4_dataset_archive.cpp',
+		'v4_rig_loader.cpp',
 		'v4l2_mira220_backend.cpp',
 		'v4_ball_refiner.cpp',
 		'stereo_reconstructor.cpp',

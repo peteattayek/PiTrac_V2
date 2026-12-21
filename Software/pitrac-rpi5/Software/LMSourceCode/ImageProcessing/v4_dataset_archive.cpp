@@ -529,6 +529,7 @@ void WriteFrameMetaJson(
        << "\"present\":true"
        << ",\"width\":" << f->width
        << ",\"height\":" << f->height
+       << ",\"roi_y\":" << f->roi_y
        << ",\"bit_depth\":" << static_cast<unsigned int>(f->bit_depth)
        << ",\"is_linear\":" << (f->is_linear ? "true" : "false")
        << ",\"raw_pixel_format\":" << (!raw12_file.empty() ? "\"Y12P\"" : "null")
@@ -1112,6 +1113,7 @@ std::string SerializeDatasetShotMetaJson(
             if (f0) {
                 os << ",\"cam0_width\":" << f0->width
                    << ",\"cam0_height\":" << f0->height
+                   << ",\"cam0_roi_y\":" << f0->roi_y
                    << ",\"cam0_digital_gain\":" << f0->digital_gain
                    << ",\"cam0_pedestal12\":";
                 if (f0->pedestal12 >= 0) os << f0->pedestal12; else os << "null";
@@ -1119,6 +1121,7 @@ std::string SerializeDatasetShotMetaJson(
             if (f1) {
                 os << ",\"cam1_width\":" << f1->width
                    << ",\"cam1_height\":" << f1->height
+                   << ",\"cam1_roi_y\":" << f1->roi_y
                    << ",\"cam1_digital_gain\":" << f1->digital_gain
                    << ",\"cam1_pedestal12\":";
                 if (f1->pedestal12 >= 0) os << f1->pedestal12; else os << "null";
@@ -2079,11 +2082,43 @@ bool ParseDatasetShotMetaJson(
         out.bundle.report = std::move(r);
     }
 
+    auto parse_geometry = [&](const JsonValue& obj, const std::string& prefix,
+                              uint32_t default_w, uint32_t default_h,
+                              uint32_t& w, uint32_t& h, uint32_t& y) -> bool {
+        auto read = [&](const std::string& key, uint32_t fallback, uint32_t limit, uint32_t& dst) {
+            const JsonValue* node = obj.Find(key);
+            if (!node || node->kind == JsonValue::Kind::kNull) {
+                dst = fallback;
+                return true;
+            }
+            auto n = JsonOptInt64(obj, key);
+            if (!node->is_integer_token || !n || *n < 0 || *n > static_cast<int64_t>(limit)) {
+                error_out = "Invalid or out-of-bounds integer " + key + " in meta.json";
+                return false;
+            }
+            dst = static_cast<uint32_t>(*n);
+            return true;
+        };
+        // Never inherit an offset from a different frame. Legacy absent/null
+        // offsets mean zero; a mixed archive must trip the consistency check.
+        if (!read(prefix + "width", default_w, kMira220Width, w) ||
+            !read(prefix + "height", default_h, kMira220Height, h) ||
+            !read(prefix + "roi_y", 0u, kMira220Height, y)) return false;
+        if (w == kMira220Width) return ValidateMira220VerticalRoi(y, h, &error_out);
+        // Keep small, non-sensor fixtures readable, but never apply a sensor
+        // row offset in resized coordinates.
+        if (!w || !h || y != 0u) {
+            error_out = "Invalid " + prefix + "frame geometry in meta.json";
+            return false;
+        }
+        return true;
+    };
+
     if (const JsonValue* fn = root.Find("frames"); fn && fn->kind == JsonValue::Kind::kObject) {
         if (const JsonValue* c0 = fn->Find("cam0"); c0 && c0->kind == JsonValue::Kind::kObject) {
             out.cam0_present = JsonOptBool(*c0, "present").value_or(false);
-            out.cam0_width = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(*c0, "width").value_or(1600)));
-            out.cam0_height = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(*c0, "height").value_or(1400)));
+            if (!parse_geometry(*c0, "", kMira220Width, kMira220Height,
+                                out.cam0_width, out.cam0_height, out.cam0_roi_y)) return false;
             out.cam0_digital_gain = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(*c0, "digital_gain").value_or(out.shot_analogue_gain)));
             if (auto p0 = JsonOptInt64(*c0, "pedestal12")) out.cam0_pedestal12 = static_cast<int>(*p0);
             out.cam0_raw12_file = JsonOptString(*c0, "raw12_file").value_or("");
@@ -2091,8 +2126,8 @@ bool ParseDatasetShotMetaJson(
         }
         if (const JsonValue* c1 = fn->Find("cam1"); c1 && c1->kind == JsonValue::Kind::kObject) {
             out.cam1_present = JsonOptBool(*c1, "present").value_or(false);
-            out.cam1_width = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(*c1, "width").value_or(1600)));
-            out.cam1_height = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(*c1, "height").value_or(1400)));
+            if (!parse_geometry(*c1, "", kMira220Width, kMira220Height,
+                                out.cam1_width, out.cam1_height, out.cam1_roi_y)) return false;
             out.cam1_digital_gain = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(*c1, "digital_gain").value_or(out.shot_analogue_gain)));
             if (auto p1 = JsonOptInt64(*c1, "pedestal12")) out.cam1_pedestal12 = static_cast<int>(*p1);
             out.cam1_raw12_file = JsonOptString(*c1, "raw12_file").value_or("");
@@ -2184,13 +2219,13 @@ bool ParseDatasetShotMetaJson(
                 ent.cam1_ts_ns = JsonOptInt64(fe, "cam1_ts_ns").value_or(0);
                 ent.cam0_seq = static_cast<uint32_t>(std::max<int64_t>(0, JsonOptInt64(fe, "cam0_seq").value_or(0)));
                 ent.cam1_seq = static_cast<uint32_t>(std::max<int64_t>(0, JsonOptInt64(fe, "cam1_seq").value_or(0)));
-                ent.cam0_width = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(fe, "cam0_width").value_or(out.cam0_width)));
-                ent.cam0_height = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(fe, "cam0_height").value_or(out.cam0_height)));
+                if (!parse_geometry(fe, "cam0_", out.cam0_width, out.cam0_height,
+                                    ent.cam0_width, ent.cam0_height, ent.cam0_roi_y)) return false;
                 ent.cam0_digital_gain = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(fe, "cam0_digital_gain").value_or(out.cam0_digital_gain)));
                 if (auto p0 = JsonOptInt64(fe, "cam0_pedestal12")) ent.cam0_pedestal12 = static_cast<int>(*p0);
                 else if (ent.frame_index == 0u) ent.cam0_pedestal12 = out.cam0_pedestal12;
-                ent.cam1_width = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(fe, "cam1_width").value_or(out.cam1_width)));
-                ent.cam1_height = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(fe, "cam1_height").value_or(out.cam1_height)));
+                if (!parse_geometry(fe, "cam1_", out.cam1_width, out.cam1_height,
+                                    ent.cam1_width, ent.cam1_height, ent.cam1_roi_y)) return false;
                 ent.cam1_digital_gain = static_cast<uint32_t>(std::max<int64_t>(1, JsonOptInt64(fe, "cam1_digital_gain").value_or(out.cam1_digital_gain)));
                 if (auto p1 = JsonOptInt64(fe, "cam1_pedestal12")) ent.cam1_pedestal12 = static_cast<int>(*p1);
                 else if (ent.frame_index == 0u) ent.cam1_pedestal12 = out.cam1_pedestal12;
@@ -2209,6 +2244,7 @@ bool ParseDatasetShotMetaJson(
         f0.cam0_present = out.cam0_present;
         f0.cam0_width = out.cam0_width;
         f0.cam0_height = out.cam0_height;
+        f0.cam0_roi_y = out.cam0_roi_y;
         f0.cam0_digital_gain = out.cam0_digital_gain;
         f0.cam0_pedestal12 = out.cam0_pedestal12;
         f0.cam0_raw12_file = out.cam0_raw12_file;
@@ -2216,6 +2252,7 @@ bool ParseDatasetShotMetaJson(
         f0.cam1_present = out.cam1_present;
         f0.cam1_width = out.cam1_width;
         f0.cam1_height = out.cam1_height;
+        f0.cam1_roi_y = out.cam1_roi_y;
         f0.cam1_digital_gain = out.cam1_digital_gain;
         f0.cam1_pedestal12 = out.cam1_pedestal12;
         f0.cam1_raw12_file = out.cam1_raw12_file;
@@ -2327,6 +2364,65 @@ bool LoadRigCalibrationSnapshotJson(
     return true;
 }
 
+bool ApplyReplayShotRoiToRig(
+    const ReplayShotMetadata& meta,
+    StereoRigCalibration& rig_inout,
+    std::string& error_out) {
+
+    error_out.clear();
+    bool has_c0 = meta.cam0_present;
+    uint32_t c0_h = meta.cam0_present ? meta.cam0_height : kMira220Height;
+    uint32_t c0_y = meta.cam0_present ? meta.cam0_roi_y : 0u;
+
+    bool has_c1 = meta.cam1_present;
+    uint32_t c1_h = meta.cam1_present ? meta.cam1_height : kMira220Height;
+    uint32_t c1_y = meta.cam1_present ? meta.cam1_roi_y : 0u;
+
+    auto native_width = [&](const auto& entry) {
+        if ((entry.cam0_present && entry.cam0_width != kMira220Width) ||
+            (entry.cam1_present && entry.cam1_width != kMira220Width)) {
+            error_out = "Mira220 vertical ROI replay requires native 1600-pixel width";
+            return false;
+        }
+        return true;
+    };
+    if (!native_width(meta)) return false;
+    for (const auto& fe : meta.frames) {
+        if (!native_width(fe)) return false;
+        if (fe.cam0_present) {
+            if (!has_c0) {
+                has_c0 = true;
+                c0_h = fe.cam0_height;
+                c0_y = fe.cam0_roi_y;
+            } else if (fe.cam0_height != c0_h || fe.cam0_roi_y != c0_y) {
+                error_out = "Conflicting CAM0 vertical ROI across frames within shot (frame " +
+                            std::to_string(fe.frame_index) + ": h=" + std::to_string(fe.cam0_height) +
+                            " roi_y=" + std::to_string(fe.cam0_roi_y) + ", expected h=" +
+                            std::to_string(c0_h) + " roi_y=" + std::to_string(c0_y) + ")";
+                return false;
+            }
+        }
+        if (fe.cam1_present) {
+            if (!has_c1) {
+                has_c1 = true;
+                c1_h = fe.cam1_height;
+                c1_y = fe.cam1_roi_y;
+            } else if (fe.cam1_height != c1_h || fe.cam1_roi_y != c1_y) {
+                error_out = "Conflicting CAM1 vertical ROI across frames within shot (frame " +
+                            std::to_string(fe.frame_index) + ": h=" + std::to_string(fe.cam1_height) +
+                            " roi_y=" + std::to_string(fe.cam1_roi_y) + ", expected h=" +
+                            std::to_string(c1_h) + " roi_y=" + std::to_string(c1_y) + ")";
+                return false;
+            }
+        }
+    }
+
+    if (c0_y == 0u && c0_h == kMira220Height && c1_y == 0u && c1_h == kMira220Height) {
+        return true;
+    }
+    return ApplyRoiToRigCalibration(rig_inout, c0_y, c0_h, c1_y, c1_h, &error_out);
+}
+
 bool ResolveReplayInputs(
     const std::string& shot_dir,
     const ReplayShotMetadata& meta,
@@ -2356,7 +2452,9 @@ bool ResolveReplayInputs(
             const auto& fe = meta.frames[k];
             if (fe.frame_index != k || !fe.cam0_present || !fe.cam1_present ||
                 fe.cam0_width != meta.cam0_width || fe.cam0_height != meta.cam0_height ||
-                fe.cam1_width != meta.cam1_width || fe.cam1_height != meta.cam1_height) {
+                fe.cam0_roi_y != meta.cam0_roi_y ||
+                fe.cam1_width != meta.cam1_width || fe.cam1_height != meta.cam1_height ||
+                fe.cam1_roi_y != meta.cam1_roi_y) {
                 error_out = "Incomplete or inconsistent stereo frame " + std::to_string(k) + " in " + shot_dir;
                 return false;
             }

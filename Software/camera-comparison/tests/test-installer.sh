@@ -35,6 +35,16 @@ check_ownership() (
     )
     validate_ownership
 )
+check_ownership_patched() (
+    source "$SCRIPTS/install-mira220.sh"
+    ownership=(
+        [schema]=1 [kernel]="$fixture_kernel" [commit]="$COMMIT"
+        [patch_sha]="$2"
+        [module_sha]="$(printf '%064d' 0)" [overlay_sha]="$(printf '%064d' 0)"
+        [srcversion]="$1" [initramfs]=none
+    )
+    validate_ownership
+)
 
 bash -n "$SCRIPTS/install-mira220.sh"
 ((checks+=1))
@@ -78,7 +88,11 @@ for fingerprint in "$observed_srcversion" "${observed_srcversion,,}" 0123456789A
     ((checks+=1))
     check_ownership "$fingerprint" || die "A supported ownership fingerprint was rejected."
     ((checks+=1))
+    check_ownership_patched "$fingerprint" "$(printf '%064x' 1)" || die "A supported patched ownership manifest was rejected."
+    ((checks+=1))
 done
+fails check_ownership_patched "$observed_srcversion" "not-a-sha256"
+fails check_ownership_patched "$observed_srcversion" "$(printf '%063x' 1)"
 for fingerprint in "" "${observed_srcversion:0:22}" "${observed_srcversion}00" \
     "Z${observed_srcversion:1}" " $observed_srcversion" "$observed_srcversion"$'\n'; do
     fails check_srcversion "$fingerprint"

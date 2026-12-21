@@ -22,6 +22,7 @@
 #include "v4_ball_refiner.hpp"
 #include "v4_board_client.hpp"
 #include "v4_dataset_archive.hpp"
+#include "v4_rig_loader.hpp"
 #include "v4l2_mira220_backend.hpp"
 
 #include <opencv2/opencv.hpp>
@@ -278,6 +279,9 @@ void PrintUsage(const char* argv0) {
               << "  --c4-fallback      (force C4 Pass-2 stereo-corroborated wide spin fallback on)\n"
               << "  --no-c4-fallback   (force C4 Pass-2 wide spin fallback off)\n"
               << "  --flight-dir FX,FY (override horizontal world target unit vector)\n"
+              << "  --roi-height N     (standalone vertical ROI height in [64, 1400], step 4)\n"
+              << "  --cam0-roi-y N     (standalone CAM0 vertical ROI top offset, even)\n"
+              << "  --cam1-roi-y N     (standalone CAM1 vertical ROI top offset, even)\n"
               << "  --runs N           (timed iterations after warmup, default 5)\n"
               << "  --warmup W         (untimed warmup iterations, default 2)\n";
 }
@@ -293,6 +297,9 @@ int main(int argc, char** argv) {
     std::optional<bool> enable_c4_override;
     std::optional<bool> enable_bg_sub_override;
     std::optional<Vec3d> flight_dir_override;
+    std::optional<uint32_t> standalone_roi_h;
+    uint32_t standalone_cam0_roi_y = 0u;
+    uint32_t standalone_cam1_roi_y = 0u;
     int runs = 5;
     int warmup = 2;
 
@@ -336,6 +343,27 @@ int main(int argc, char** argv) {
                 return 2;
             }
             flight_dir_override = fd;
+        } else if (a == "--roi-height" || a == "--cam0-roi-y" || a == "--cam1-roi-y") {
+            std::string s;
+            if (!need_val(s) || s.empty()) {
+                PrintUsage(argv[0]);
+                return 2;
+            }
+            long long parsed = -1;
+            try {
+                size_t idx = 0;
+                parsed = std::stoll(s, &idx);
+                if (idx != s.size() || parsed < 0 || parsed > 1400) {
+                    std::cerr << "Invalid " << a << " value: " << s << "\n";
+                    return 2;
+                }
+            } catch (...) {
+                std::cerr << "Invalid " << a << " value: " << s << "\n";
+                return 2;
+            }
+            if (a == "--roi-height") standalone_roi_h = static_cast<uint32_t>(parsed);
+            else if (a == "--cam0-roi-y") standalone_cam0_roi_y = static_cast<uint32_t>(parsed);
+            else standalone_cam1_roi_y = static_cast<uint32_t>(parsed);
         } else if (a == "--runs") {
             std::string s;
             if (!need_val(s)) { PrintUsage(argv[0]); return 2; }
@@ -434,12 +462,17 @@ int main(int argc, char** argv) {
             std::cerr << "ERROR: " << err << "\n";
             return 1;
         }
+        if (!ApplyReplayShotRoiToRig(shot_meta, rig, err)) {
+            std::cerr << "ERROR: " << err << "\n";
+            return 1;
+        }
 
         auto load_cam = [&](const std::string& key,
                             CameraRole role,
                             bool present,
                             uint32_t w,
                             uint32_t h,
+                            uint32_t roi_y,
                             uint32_t dgain,
                             std::optional<int> ped_opt,
                             uint32_t seq_num,
@@ -453,11 +486,13 @@ int main(int argc, char** argv) {
             const bool has_grey = !gfile.empty() && fs::exists(sdir / gfile);
             const bool has_raw = !rfile.empty() && fs::exists(sdir / rfile);
             if (has_grey && !LoadGreyImageToRawFrame(sdir / gfile, role, grey_f, err)) return false;
-            if (report.frame_count > 1u && has_grey && (grey_f.width != w || grey_f.height != h)) {
-                err = key + " grey8 dimensions differ from the archived movie";
+            if (has_grey && (grey_f.width != w || grey_f.height != h)) {
+                err = key + " grey8 dimensions differ from archived frame ROI metadata";
                 return false;
             }
             if (has_raw && !LoadRaw12ToRawFrame(sdir / rfile, role, w, h, dgain, raw_f, err)) return false;
+            grey_f.roi_y = roi_y;
+            raw_f.roi_y = roi_y;
 
             if (has_grey && has_raw) {
                 const bool match = ReplayRaw12MatchesGrey8(raw_f, grey_f, ped_opt);
@@ -512,10 +547,10 @@ int main(int argc, char** argv) {
                 const std::string k0 = (fe.frame_index == 0u) ? "cam0" : ("cam0_f" + std::to_string(fe.frame_index));
                 const std::string k1 = (fe.frame_index == 0u) ? "cam1" : ("cam1_f" + std::to_string(fe.frame_index));
                 if (!load_cam(k0, CameraRole::kCam0, fe.cam0_present, fe.cam0_width,
-                              fe.cam0_height, fe.cam0_digital_gain, fe.cam0_pedestal12,
+                              fe.cam0_height, fe.cam0_roi_y, fe.cam0_digital_gain, fe.cam0_pedestal12,
                               fe.cam0_seq, fe.cam0_ts_ns, fe.cam0_raw12_file, fe.cam0_grey8_file, f0_opt, fp0) ||
                     !load_cam(k1, CameraRole::kCam1, fe.cam1_present, fe.cam1_width,
-                              fe.cam1_height, fe.cam1_digital_gain, fe.cam1_pedestal12,
+                              fe.cam1_height, fe.cam1_roi_y, fe.cam1_digital_gain, fe.cam1_pedestal12,
                               fe.cam1_seq, fe.cam1_ts_ns, fe.cam1_raw12_file, fe.cam1_grey8_file, f1_opt, fp1)) {
                     std::cerr << "ERROR: " << err << "\n";
                     return 1;
@@ -567,9 +602,11 @@ int main(int argc, char** argv) {
         RawFrame f0{}, f1{};
         if (resolved.input_source == "raw12") {
             const uint32_t w0 = rig.cam0.width > 0 ? static_cast<uint32_t>(rig.cam0.width) : 1600u;
-            const uint32_t h0 = rig.cam0.height > 0 ? static_cast<uint32_t>(rig.cam0.height) : 1400u;
+            const uint32_t h0 = standalone_roi_h.value_or(
+                rig.cam0.height > 0 ? static_cast<uint32_t>(rig.cam0.height) : 1400u);
             const uint32_t w1 = rig.cam1.width > 0 ? static_cast<uint32_t>(rig.cam1.width) : 1600u;
-            const uint32_t h1 = rig.cam1.height > 0 ? static_cast<uint32_t>(rig.cam1.height) : 1400u;
+            const uint32_t h1 = standalone_roi_h.value_or(
+                rig.cam1.height > 0 ? static_cast<uint32_t>(rig.cam1.height) : 1400u);
             shot_gain = 4u;
             if (!LoadRaw12ToRawFrame(cam0_arg, CameraRole::kCam0, w0, h0, shot_gain, f0, err) ||
                 !LoadRaw12ToRawFrame(cam1_arg, CameraRole::kCam1, w1, h1, shot_gain, f1, err)) {
@@ -579,6 +616,25 @@ int main(int argc, char** argv) {
         } else {
             if (!LoadGreyImageToRawFrame(cam0_arg, CameraRole::kCam0, f0, err) ||
                 !LoadGreyImageToRawFrame(cam1_arg, CameraRole::kCam1, f1, err)) {
+                std::cerr << "ERROR: " << err << "\n";
+                return 1;
+            }
+            if (standalone_roi_h.has_value() &&
+                (f0.height != *standalone_roi_h || f1.height != *standalone_roi_h)) {
+                std::cerr << "ERROR: standalone image height disagrees with --roi-height\n";
+                return 1;
+            }
+        }
+        f0.roi_y = standalone_cam0_roi_y;
+        f1.roi_y = standalone_cam1_roi_y;
+        if (standalone_cam0_roi_y != 0u || standalone_cam1_roi_y != 0u ||
+            f0.height != kMira220Height || f1.height != kMira220Height) {
+            if (f0.width != kMira220Width || f1.width != kMira220Width) {
+                std::cerr << "ERROR: standalone vertical ROI requires native 1600-pixel width\n";
+                return 1;
+            }
+            if (!ApplyRoiToRigCalibration(
+                    rig, standalone_cam0_roi_y, f0.height, standalone_cam1_roi_y, f1.height, &err)) {
                 std::cerr << "ERROR: " << err << "\n";
                 return 1;
             }

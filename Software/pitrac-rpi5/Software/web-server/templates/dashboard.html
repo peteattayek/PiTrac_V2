@@ -22,7 +22,7 @@
         </div>
         <div class="ml-auto flex flex-wrap items-center justify-end gap-2">
             <button class="btn btn-success btn-sm control-btn" id="strip-start-btn" hidden>Start PiTrac</button>
-            <a class="btn btn-primary btn-sm" id="strip-setup-btn" href="/calibration#strobe" hidden>Calibrate strobe</a>
+            <a class="btn btn-primary btn-sm" id="strip-setup-btn" href="{{ '/board-v4' if is_board_v4 else '/calibration#strobe' }}" hidden>Calibrate strobe</a>
             <button class="btn btn-ghost btn-xs uppercase tracking-wide font-semibold border border-base-300"
                     id="btn-reset" hidden>Reset</button>
         </div>

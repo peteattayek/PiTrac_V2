@@ -1,9 +1,16 @@
 {% from "_macros.html" import nav_item %}
 {# top: in the navbar from md up and in the menu below md. Other pages are always in the menu. #}
+{% if is_board_v4 %}
 {% set nav_pages = [
     ("/", "home", "Dashboard", true),
     ("/history", "list", "Shot History", true),
-] + ([("/board-v4", "circuit-board", "Board V2", true)] if is_board_v4 else []) + [
+    ("/board-v4", "circuit-board", "Board V2", true),
+    ("/logs", "file-text", "Logs", false),
+] %}
+{% else %}
+{% set nav_pages = [
+    ("/", "home", "Dashboard", true),
+    ("/history", "list", "Shot History", true),
     ("/config", "settings", "Configuration", false),
     ("/calibration", "crosshair", "Calibration", false),
     ("/pico", "cpu", "Pico", false),
@@ -11,6 +18,7 @@
     ("/testing", "flask-conical", "Testing", false),
     ("/update", "refresh-cw", "System update", false),
 ] %}
+{% endif %}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -27,7 +35,7 @@
     <meta http-equiv="Pragma" content="no-cache">
     <meta http-equiv="Expires" content="0">
 </head>
-<body class="bg-base-100 text-base-content min-h-screen p-2 sm:p-4">
+<body class="bg-base-100 text-base-content min-h-screen p-2 sm:p-4"{% if is_board_v4 %} data-board-v4="1"{% endif %}>
     <div class="max-w-[1400px] mx-auto animate-fade-in">
 
         <div class="navbar relative bg-base-200 rounded-box shadow-md border border-base-300 mb-4 px-3 min-h-0 py-2 gap-2">
@@ -82,6 +90,11 @@
                             <i data-lucide="rotate-cw" class="icon-menu"></i> Restart PiTrac
                         </button>
                     </li>
+                    {% if is_board_v4 %}
+                    <li class="menu-title">Advanced / Legacy</li>
+                    {{ nav_item("/config", "settings", "Settings", request.url.path == "/config") }}
+                    {{ nav_item("/update", "refresh-cw", "Update", request.url.path == "/update") }}
+                    {% endif %}
                     <li class="menu-title">Theme</li>
                     <li>
                         <div class="flex gap-2 p-1">
@@ -153,13 +166,15 @@
             </div>
             <h3 id="strobe-safety-title" class="text-lg font-semibold text-center">Strobe calibration required</h3>
             <p class="py-4 text-center opacity-60" id="strobe-safety-msg">
-                V3 board requires strobe calibration before use.
+                {{ 'Board v4 requires strobe readiness before use.' if is_board_v4 else 'V3 board requires strobe calibration before use.' }}
             </p>
+            {% if not is_board_v4 %}
             <p class="text-sm text-center">
                 Not a V3 board? <a href="/config#setup" class="link link-primary" onclick="this.closest('dialog').close()">Set the Connection Board Version</a>
             </p>
+            {% endif %}
             <div class="modal-action justify-center">
-                <a href="/calibration#strobe" class="btn btn-primary" onclick="this.closest('dialog').close()">Go to Calibration</a>
+                <a href="{{ '/board-v4' if is_board_v4 else '/calibration#strobe' }}" class="btn btn-primary" onclick="this.closest('dialog').close()">{{ 'Go to Board V2' if is_board_v4 else 'Go to Calibration' }}</a>
                 <form method="dialog"><button class="btn btn-ghost">Dismiss</button></form>
             </div>
         </div>

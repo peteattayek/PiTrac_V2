@@ -1,0 +1,4 @@
+(fp_lib_table
+  (version 7)
+  (lib (name "MiraCam") (type "KiCad") (uri "${KIPRJMOD}/MiraCam.pretty") (options "") (descr "Mira220 CSP-87, DCT-8, 3225 clock, 22-pin FFC, 0402 chips and test pad"))
+)

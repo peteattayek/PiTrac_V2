@@ -1,0 +1,221 @@
+diff --git a/mira220.c b/mira220.c
+index 4bf6b96..b2fa161 100644
+--- a/mira220.c
++++ b/mira220.c
+@@ -35,6 +35,9 @@
+ #define MIRA220_PIXEL_ARRAY_TOP		32U
+ #define MIRA220_PIXEL_ARRAY_WIDTH	1600U
+ #define MIRA220_PIXEL_ARRAY_HEIGHT	1400U
++#define MIRA220_MIN_ROI_HEIGHT		64U
++#define MIRA220_ROI_HEIGHT_STEP		4U
++#define MIRA220_ROI_TOP_STEP		2U
+ 
+ /* Mira220 does not support analog gain. */
+ #define MIRA220_ANALOG_GAIN_MIN		1
+@@ -1244,19 +1247,68 @@ static const struct v4l2_ctrl_ops mira220_ctrl_ops = {
+ 	.s_ctrl = mira220_set_ctrl,
+ };
+ 
++static u32 mira220_clamp_roi_height(u32 height)
++{
++	height = clamp_t(u32, height, MIRA220_MIN_ROI_HEIGHT,
++			 MIRA220_PIXEL_ARRAY_HEIGHT);
++	return height & ~(MIRA220_ROI_HEIGHT_STEP - 1U);
++}
++
++static u32 mira220_clamp_roi_top(s32 top, u32 height)
++{
++	u32 max_offset = MIRA220_PIXEL_ARRAY_HEIGHT - height;
++	u32 offset;
++
++	if (top <= (s32)MIRA220_PIXEL_ARRAY_TOP)
++		offset = 0;
++	else
++		offset = min_t(u32, (u32)(top - (s32)MIRA220_PIXEL_ARRAY_TOP),
++			       max_offset);
++
++	offset &= ~(MIRA220_ROI_TOP_STEP - 1U);
++	return MIRA220_PIXEL_ARRAY_TOP + offset;
++}
++
++static int mira220_update_ctrls_for_height(struct mira220 *mira220, u32 height)
++{
++	u32 min_vblank = mira220_calc_min_vblank(mira220);
++	u32 exposure_max, exposure_def;
++	int ret;
++
++	ret = __v4l2_ctrl_modify_range(mira220->vblank, min_vblank,
++				       MIRA220_MAX_VBLANK, 1, min_vblank);
++	if (ret)
++		return ret;
++
++	ret = __v4l2_ctrl_s_ctrl(mira220->vblank, min_vblank);
++	if (ret)
++		return ret;
++
++	/*
++	 * Always refresh exposure bounds for the active ROI height even when
++	 * vblank was already equal to min_vblank (where __v4l2_ctrl_s_ctrl
++	 * does not re-invoke mira220_set_ctrl).
++	 */
++	exposure_max = mira220_calc_exposure(mira220, height, min_vblank);
++	exposure_def = min_t(u32, exposure_max, MIRA220_DEFAULT_EXPOSURE);
++	return __v4l2_ctrl_modify_range(mira220->exposure,
++					mira220->exposure->minimum,
++					exposure_max,
++					mira220->exposure->step,
++					exposure_def);
++}
++
+ static void mira220_update_pad_format(struct mira220 *mira220,
+ 				      struct v4l2_mbus_framefmt *fmt, u32 code)
+ {
+ 	/* Bayer order varies with flips */
+ 	fmt->code = mira220_get_format_code(mira220, code);
+ 	/*
+-	 * The mira220 sensor doesn't support binning/skipping but only
+-	 * cropping to reduce the frame size so the correct API to configure
+-	 * windowing is the .set_selection one, while format is fixed to
+-	 * the full resolution 1600x1400 one.
++	 * Vertical ROI cropping supports heights in [64, 1400] (step 4)
++	 * while keeping the full 1600-pixel active width.
+ 	 */
+ 	fmt->width = MIRA220_PIXEL_ARRAY_WIDTH;
+-	fmt->height = MIRA220_PIXEL_ARRAY_HEIGHT;
++	fmt->height = mira220_clamp_roi_height(fmt->height);
+ 	fmt->field = V4L2_FIELD_NONE;
+ 	fmt->colorspace = V4L2_COLORSPACE_RAW;
+ 	fmt->ycbcr_enc = V4L2_YCBCR_ENC_601;
+@@ -1270,29 +1322,24 @@ static int mira220_set_pad_format(struct v4l2_subdev *sd,
+ {
+ 	struct mira220 *mira220 = to_mira220(sd);
+ 	struct v4l2_rect *crop;
+-	u32 min_vblank;
+-	int ret;
+ 
+ 	mira220_update_pad_format(mira220, &fmt->format, fmt->format.code);
+ 	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
+ 
++	/*
++	 * Preserve any active vertical crop offset configured via
++	 * .set_selection, clamping into [32, 32 + 1400 - height].
++	 */
+ 	crop = v4l2_subdev_state_get_crop(state, 0);
++	crop->left = MIRA220_PIXEL_ARRAY_LEFT;
+ 	crop->width = fmt->format.width;
+ 	crop->height = fmt->format.height;
+-	crop->left = MIRA220_PIXEL_ARRAY_LEFT;
+-	crop->top = MIRA220_PIXEL_ARRAY_TOP;
++	crop->top = mira220_clamp_roi_top(crop->top, crop->height);
+ 
+ 	if (fmt->which == V4L2_SUBDEV_FORMAT_TRY)
+ 		return 0;
+ 
+-	/* Update vblank based on new mode. */
+-	min_vblank = mira220_calc_min_vblank(mira220);
+-	ret = __v4l2_ctrl_modify_range(mira220->vblank, min_vblank,
+-				       MIRA220_MAX_VBLANK, 1, min_vblank);
+-	if (ret)
+-		return ret;
+-
+-	return __v4l2_ctrl_s_ctrl(mira220->vblank, min_vblank);
++	return mira220_update_ctrls_for_height(mira220, fmt->format.height);
+ }
+ 
+ static int mira220_enum_mbus_code(struct v4l2_subdev *sd,
+@@ -1334,8 +1381,8 @@ static int mira220_enum_frame_size(struct v4l2_subdev *sd,
+ 
+ 	fse->min_width = MIRA220_PIXEL_ARRAY_WIDTH;
+ 	fse->max_width = fse->min_width;
+-	fse->min_height = MIRA220_PIXEL_ARRAY_HEIGHT;
+-	fse->max_height = fse->min_height;
++	fse->min_height = MIRA220_MIN_ROI_HEIGHT;
++	fse->max_height = MIRA220_PIXEL_ARRAY_HEIGHT;
+ 
+ 	return 0;
+ }
+@@ -1375,10 +1422,12 @@ static int mira220_set_framefmt(struct mira220 *mira220,
+ 				struct v4l2_subdev_state *state)
+ {
+ 	const struct v4l2_mbus_framefmt *format;
++	const struct v4l2_rect *crop;
+ 	u32 top, left;
+ 	int ret = 0;
+ 
+ 	format = v4l2_subdev_state_get_format(state, 0);
++	crop = v4l2_subdev_state_get_crop(state, 0);
+ 
+ 	/* Program the image format bit order, bit depth and CSI-2 data type */
+ 
+@@ -1434,13 +1483,19 @@ static int mira220_set_framefmt(struct mira220 *mira220,
+ 		return ret;
+ 
+ 	/*
+-	 * Program the ROI area, centered in the sensor's pixel array.
+-	 *
+-	 * TODO: Use the crop rectangle sizes once the driver is ported to the
+-	 * new RAW camera sensor model.
++	 * Program the ROI area from the active V4L2 crop rectangle.
++	 * V4L2 crop coordinates are native-array-relative (origin top=32,
++	 * left=21), whereas hardware VSTART/HSTART registers are
++	 * active-array-relative (0 for full 1600x1400 frame).
+ 	 */
+-	top = (MIRA220_PIXEL_ARRAY_HEIGHT - format->height) / 2;
+-	left = (MIRA220_PIXEL_ARRAY_WIDTH - format->width) / 2;
++	top = (crop->top > (s32)MIRA220_PIXEL_ARRAY_TOP)
++		      ? min_t(u32, (u32)(crop->top - (s32)MIRA220_PIXEL_ARRAY_TOP),
++			      MIRA220_PIXEL_ARRAY_HEIGHT - format->height)
++		      : 0U;
++	left = (crop->left > (s32)MIRA220_PIXEL_ARRAY_LEFT)
++		       ? min_t(u32, (u32)(crop->left - (s32)MIRA220_PIXEL_ARRAY_LEFT),
++			       MIRA220_PIXEL_ARRAY_WIDTH - format->width)
++		       : 0U;
+ 
+ 	cci_write(mira220->regmap, MIRA220_VSTART_REG, top, &ret);
+ 	cci_write(mira220->regmap, MIRA220_HSTART_REG,
+@@ -1481,6 +1536,37 @@ static int mira220_get_selection(struct v4l2_subdev *sd,
+ 	return -EINVAL;
+ }
+ 
++static int mira220_set_selection(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_selection *sel)
++{
++	struct mira220 *mira220 = to_mira220(sd);
++	struct v4l2_mbus_framefmt *format;
++	struct v4l2_rect *crop;
++
++	if (sel->target != V4L2_SEL_TGT_CROP)
++		return -EINVAL;
++
++	if (sel->pad != 0)
++		return -EINVAL;
++
++	crop = v4l2_subdev_state_get_crop(state, 0);
++	crop->left = MIRA220_PIXEL_ARRAY_LEFT;
++	crop->width = MIRA220_PIXEL_ARRAY_WIDTH;
++	crop->height = mira220_clamp_roi_height(sel->r.height);
++	crop->top = mira220_clamp_roi_top(sel->r.top, crop->height);
++	sel->r = *crop;
++
++	format = v4l2_subdev_state_get_format(state, 0);
++	format->width = crop->width;
++	format->height = crop->height;
++
++	if (sel->which == V4L2_SUBDEV_FORMAT_TRY)
++		return 0;
++
++	return mira220_update_ctrls_for_height(mira220, format->height);
++}
++
+ /* OTP power on */
+ static int mira220_otp_power_on(struct mira220 *mira220)
+ {
+@@ -1749,6 +1835,7 @@ static const struct v4l2_subdev_pad_ops mira220_pad_ops = {
+ 	.get_fmt = v4l2_subdev_get_fmt,
+ 	.set_fmt = mira220_set_pad_format,
+ 	.get_selection = mira220_get_selection,
++	.set_selection = mira220_set_selection,
+ 	.enum_frame_size = mira220_enum_frame_size,
+ 	.enable_streams = mira220_enable_streams,
+ 	.disable_streams = mira220_disable_streams,

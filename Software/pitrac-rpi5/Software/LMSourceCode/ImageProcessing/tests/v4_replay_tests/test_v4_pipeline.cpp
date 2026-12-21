@@ -24,6 +24,7 @@
 #endif
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <deque>
 #include <filesystem>
@@ -56,10 +57,14 @@ constexpr double kPi = 3.14159265358979323846;
 // Fake V4L2 / I2C / Lock / Board fixtures for deterministic M2 & M3 tests
 // ---------------------------------------------------------------------------
 
-V4L2BufferMeta MakeValidMeta(uint32_t seq, int64_t ts_ns, CapturePixelFormat fmt = CapturePixelFormat::kGrey8) {
+V4L2BufferMeta MakeValidMeta(uint32_t seq, int64_t ts_ns,
+                             CapturePixelFormat fmt = CapturePixelFormat::kGrey8,
+                             uint32_t height = kMira220Height,
+                             uint32_t roi_y = 0) {
     V4L2BufferMeta m{};
     m.width = kMira220Width;
-    m.height = kMira220Height;
+    m.height = height;
+    m.roi_y = roi_y;
     m.format = fmt;
     m.bytes_per_line = (fmt == CapturePixelFormat::kRaw12P) ? 2400u : 1600u;
     m.bytes_used = m.bytes_per_line * m.height;
@@ -106,27 +111,53 @@ public:
     std::map<std::string, std::deque<V4L2BufferMeta>> queues;
     std::function<void(const std::string&, int)> on_empty_poll;
     std::map<std::string, CapturePixelFormat> open_formats;
+    std::map<std::string, uint32_t> open_heights;
+    std::map<std::string, uint32_t> last_vblank;
+    std::map<std::string, uint32_t> last_exp_lines;
+    std::map<std::string, uint32_t> media_roi_y;
+    std::map<std::string, uint32_t> media_height;
+    std::map<std::string, SubdevCropRect> requested_crops;
+    std::map<std::string, uint32_t> warmup_roi_y;
     std::vector<std::string> call_log;
     int stream_on_count = 0;
     int stream_off_count = 0;
     bool auto_warmup_on_streamon = true;
     uint32_t next_warmup_seq = 1;
+    int selection_errno = 0;
+    std::optional<SubdevCropRect> selection_override_rect;
 
-    bool ConfigureMediaGraph(const std::string& media_dev, CapturePixelFormat, std::string&) override {
+    int SetSensorCropSelection(const std::string& media_dev, SubdevCropRect& rect_inout) override {
+        call_log.push_back("sel:" + media_dev);
+        requested_crops[media_dev] = rect_inout;
+        if (selection_errno != 0) return selection_errno;
+        if (selection_override_rect.has_value()) {
+            rect_inout = *selection_override_rect;
+        }
+        return 0;
+    }
+    bool ConfigureMediaGraph(const std::string& media_dev, CapturePixelFormat,
+                             uint32_t width, uint32_t height, uint32_t roi_y, std::string&) override {
+        CHECK(width == kMira220Width, "Mira220 ConfigureMediaGraph width must be 1600");
+        media_height[media_dev] = height;
+        media_roi_y[media_dev] = roi_y;
         call_log.push_back("media:" + media_dev);
         return true;
     }
-    bool OpenStream(const std::string& dev, CapturePixelFormat fmt, uint32_t w, uint32_t,
+    bool OpenStream(const std::string& dev, CapturePixelFormat fmt, uint32_t w, uint32_t h,
                     uint32_t& stride_out, std::string&) override {
         open_formats[dev] = fmt;
+        open_heights[dev] = h;
         stride_out = (fmt == CapturePixelFormat::kRaw12P) ? (w * 3u / 2u) : w;
         call_log.push_back("open:" + dev);
         return true;
     }
     bool SetFreeRunningExposure(const std::string& dev, uint32_t vblank, uint32_t exp, uint32_t, std::string&) override {
-        // Mira220 sensor frame length is (1400 + vblank) lines, which must exceed exp + 7 with vblank >= 18.
-        CHECK(vblank >= 18u && (kMira220Height + vblank) >= (exp + 7u),
-              "Mira220 frame length (1400 + vblank) must cover exposure_lines + margin");
+        const uint32_t h = open_heights.count(dev) ? open_heights[dev] : kMira220Height;
+        last_vblank[dev] = vblank;
+        last_exp_lines[dev] = exp;
+        // Mira220 sensor frame length is (roi_h + vblank) lines, which must cover exp + 11 with vblank >= 18.
+        CHECK(vblank >= 18u && (h + vblank) >= (exp + 11u),
+              "Mira220 frame length (roi_h + vblank) must cover exposure_lines + 11 margin");
         call_log.push_back("exp:" + dev);
         return true;
     }
@@ -135,7 +166,8 @@ public:
         call_log.push_back("streamon:" + dev);
         if (auto_warmup_on_streamon) {
             const auto fmt = open_formats.count(dev) ? open_formats[dev] : CapturePixelFormat::kGrey8;
-            queues[dev].push_back(MakeValidMeta(next_warmup_seq++, 1000000LL, fmt));
+            const uint32_t h = open_heights.count(dev) ? open_heights[dev] : kMira220Height;
+            queues[dev].push_back(MakeValidMeta(next_warmup_seq++, 1000000LL, fmt, h, warmup_roi_y[dev]));
         }
         return true;
     }
@@ -2454,7 +2486,8 @@ void TestWave3ShotJoinerBaselineModeDeadlineDupsAndIdleRetry() {
             bool corrupt_warmup = false;
             bool inject_err_cam0 = false;
             std::map<std::string, std::deque<V4L2BufferMeta>> q;
-            bool ConfigureMediaGraph(const std::string&, CapturePixelFormat, std::string&) override { return true; }
+            int SetSensorCropSelection(const std::string&, SubdevCropRect&) override { return ENOTTY; }
+            bool ConfigureMediaGraph(const std::string&, CapturePixelFormat, uint32_t, uint32_t, uint32_t, std::string&) override { return true; }
             bool OpenStream(const std::string&, CapturePixelFormat, uint32_t w, uint32_t, uint32_t& s, std::string&) override { s = w; return true; }
             bool SetFreeRunningExposure(const std::string&, uint32_t, uint32_t, uint32_t, std::string&) override { return true; }
             bool StreamOn(const std::string& dev, std::string&) override {
@@ -10985,6 +11018,491 @@ void TestSw2StageCSeedLeakAnscombeAndAdcAsym() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Suite 39: SW-3 Configurable Mira220 Vertical ROI (H = 1400 | 1000 | 900)
+// ---------------------------------------------------------------------------
+void TestSw3VerticalRoiIntrinsicsBackendAndArchive() {
+    // 1. ApplyRoiToRigCalibration mathematical invariance (< 1e-9 mm 3D, < 1e-9 px projection/Sampson)
+    {
+        StereoRigCalibration full_rig{};
+        full_rig.cam0 = {1600, 1400, 1235.4, 1239.1, 804.2, 698.6, {-0.082, 0.031, 0.0004, -0.0006, -0.005}, true};
+        full_rig.cam1 = {1600, 1400, 1231.8, 1236.2, 793.5, 706.4, {-0.079, 0.028, -0.0003, 0.0005, -0.004}, true};
+        const double pitch = -21.9 * kPi / 180.0;
+        const double cp = std::cos(pitch), sp = std::sin(pitch);
+        full_rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, cp, sp}, {0.0, -sp, cp}}};
+        full_rig.t_10 = {0.0012, 0.2174, 0.0887};
+        full_rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+        full_rig.t_world_cam0 = {0.0, 0.0, 0.0616};
+        full_rig.world_registered = true;
+
+        // Default (0, 1400, 0, 1400) is an exact bit-identical no-op
+        {
+            StereoRigCalibration noop_rig = full_rig;
+            std::string err;
+            CHECK(ApplyRoiToRigCalibration(noop_rig, 0u, 1400u, 0u, 1400u, &err),
+                  "Default full-frame ROI must succeed as no-op: " + err);
+            CHECK(noop_rig.cam0.cy == full_rig.cam0.cy && noop_rig.cam0.height == 1400 &&
+                  noop_rig.cam1.cy == full_rig.cam1.cy && noop_rig.cam1.height == 1400,
+                  "Default ROI must leave rig bit-identical");
+        }
+
+        // Test asymmetric per-camera vertical offsets for both H=900 and H=1000
+        struct RoiCase { uint32_t y0, y1, h; };
+        for (const RoiCase rc : {RoiCase{260u, 240u, 900u}, RoiCase{180u, 220u, 1000u}}) {
+            StereoRigCalibration roi_rig = full_rig;
+            std::string err;
+            CHECK(ApplyRoiToRigCalibration(roi_rig, rc.y0, rc.h, rc.y1, rc.h, &err),
+                  "ApplyRoiToRigCalibration failed for valid ROI: " + err);
+            CHECK(roi_rig.cam0.height == static_cast<int>(rc.h) &&
+                  roi_rig.cam1.height == static_cast<int>(rc.h),
+                  "ROI rig heights must update");
+            CHECK(roi_rig.cam0.fx == full_rig.cam0.fx && roi_rig.cam0.fy == full_rig.cam0.fy &&
+                  roi_rig.cam0.cx == full_rig.cam0.cx && roi_rig.cam0.dist == full_rig.cam0.dist &&
+                  roi_rig.cam1.fx == full_rig.cam1.fx && roi_rig.cam1.fy == full_rig.cam1.fy &&
+                  roi_rig.cam1.cx == full_rig.cam1.cx && roi_rig.cam1.dist == full_rig.cam1.dist &&
+                  roi_rig.R_10 == full_rig.R_10 && roi_rig.t_10 == full_rig.t_10 &&
+                  roi_rig.R_world_from_cam0 == full_rig.R_world_from_cam0 &&
+                  roi_rig.t_world_cam0 == full_rig.t_world_cam0,
+                  "ApplyRoiToRigCalibration must leave fx/fy/cx/dist/R_10/t_10/world untouched");
+
+            // Double-applying to an already-cropped rig must fail closed without mutating
+            const double cy0_before = roi_rig.cam0.cy;
+            CHECK(!ApplyRoiToRigCalibration(roi_rig, rc.y0, rc.h, rc.y1, rc.h, &err) &&
+                  roi_rig.cam0.cy == cy0_before,
+                  "Double-applying ApplyRoiToRigCalibration must fail closed");
+
+            // Exact 3D world projection -> crop -> stereo reconstruction invariance
+            const Vec3d P_w = {0.072, 0.445, 0.085};
+            const Vec3d dw = {
+                P_w[0] - full_rig.t_world_cam0[0],
+                P_w[1] - full_rig.t_world_cam0[1],
+                P_w[2] - full_rig.t_world_cam0[2],
+            };
+            const Vec3d P_cam0 = MatMulVec(MatTranspose(full_rig.R_world_from_cam0), dw);
+            const Vec3d R10_P0 = MatMulVec(full_rig.R_10, P_cam0);
+            const Vec3d P_cam1 = {
+                R10_P0[0] + full_rig.t_10[0],
+                R10_P0[1] + full_rig.t_10[1],
+                R10_P0[2] + full_rig.t_10[2],
+            };
+
+            const Vec2d uv0_full = ProjectDistortedPixel(full_rig.cam0, P_cam0);
+            const Vec2d uv1_full = ProjectDistortedPixel(full_rig.cam1, P_cam1);
+            const Vec2d uv0_crop = {uv0_full[0], uv0_full[1] - static_cast<double>(rc.y0)};
+            const Vec2d uv1_crop = {uv1_full[0], uv1_full[1] - static_cast<double>(rc.y1)};
+
+            // ProjectDistortedPixel on shifted rig matches shifted pixel to < 1e-9 px
+            const Vec2d proj0_roi = ProjectDistortedPixel(roi_rig.cam0, P_cam0);
+            const Vec2d proj1_roi = ProjectDistortedPixel(roi_rig.cam1, P_cam1);
+            CHECK_NEAR(proj0_roi[0], uv0_crop[0], 1e-9, "CAM0 ROI u projection invariance");
+            CHECK_NEAR(proj0_roi[1], uv0_crop[1], 1e-9, "CAM0 ROI v projection invariance");
+            CHECK_NEAR(proj1_roi[0], uv1_crop[0], 1e-9, "CAM1 ROI u projection invariance");
+            CHECK_NEAR(proj1_roi[1], uv1_crop[1], 1e-9, "CAM1 ROI v projection invariance");
+
+            const TriangulatedPoint tri_full = TriangulateStereoPoint(full_rig, uv0_full, uv1_full);
+            const TriangulatedPoint tri_roi = TriangulateStereoPoint(roi_rig, uv0_crop, uv1_crop);
+            CHECK(tri_full.valid && tri_roi.valid, "Both full and ROI triangulations must succeed");
+            for (int axis = 0; axis < 3; ++axis) {
+                const double diff_mm = std::abs(tri_roi.point_world_m[axis] - P_w[axis]) * 1000.0;
+                CHECK(diff_mm < 1e-9, "ROI reconstructed 3D world point must match P_w to < 1e-9 mm");
+                const double delta_mm = std::abs(tri_roi.point_world_m[axis] - tri_full.point_world_m[axis]) * 1000.0;
+                CHECK(delta_mm < 1e-9, "ROI vs full 3D point must agree to < 1e-9 mm");
+            }
+            CHECK_NEAR(tri_roi.sampson_px, tri_full.sampson_px, 1e-9, "Sampson error must match to < 1e-9 px");
+            CHECK(tri_roi.reproj_cam0_px < 1e-9 && tri_roi.reproj_cam1_px < 1e-9,
+                  "ROI reprojection errors must be < 1e-9 px");
+        }
+
+        // Fail-closed invalid ROI inputs never mutate rig
+        for (const auto& [y0, h0, y1, h1] : std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>>{
+                 {0u, 63u, 0u, 63u},
+                 {0u, 902u, 0u, 902u},
+                 {501u, 900u, 0u, 900u},
+                 {504u, 900u, 0u, 900u},
+                 {0u, 1404u, 0u, 1404u},
+             }) {
+            StereoRigCalibration bad_rig = full_rig;
+            std::string err;
+            CHECK(!ApplyRoiToRigCalibration(bad_rig, y0, h0, y1, h1, &err) && !err.empty(),
+                  "Invalid ROI must fail closed in ApplyRoiToRigCalibration");
+            CHECK(bad_rig.cam0.cy == full_rig.cam0.cy && bad_rig.cam0.height == 1400 &&
+                  bad_rig.cam1.cy == full_rig.cam1.cy && bad_rig.cam1.height == 1400,
+                  "Rejected ApplyRoiToRigCalibration must leave rig unmutated");
+        }
+    }
+
+    // 2. V4L2Mira220Backend ROI validation, ValidateBufferMeta at H=900/1000, needed_vblank at H=900,
+    //    per-camera roi_y propagation, and unpatched-driver .set_selection fail-closed vs fallback.
+    {
+        auto v4l2_ptr = std::make_unique<FakeV4L2Ops>();
+        auto* v4l2 = v4l2_ptr.get();
+        V4L2Mira220Backend backend(
+            std::move(v4l2_ptr),
+            std::make_unique<FakeI2COps>(),
+            std::make_unique<FakeLockOps>(),
+            "/tmp/test_sw3_roi.lock");
+
+        PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "mira220 10-0054", "", "", true};
+        PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "mira220 11-0054", "", "", true};
+        std::string err;
+        CHECK(backend.OpenAndCommission(c0, c1, err), "Commission failed: " + err);
+
+        // Valid ROI values
+        CHECK(backend.SetVerticalRoi(0u, 1400u, &err) && backend.ActiveHeight() == 1400u && backend.ActiveRoiY() == 0u,
+              "1400 ROI valid");
+        CHECK(backend.SetVerticalRoi(200u, 1000u, &err) && backend.ActiveHeight() == 1000u && backend.ActiveRoiY() == 200u,
+              "1000 ROI valid");
+        CHECK(backend.SetVerticalRoi(260u, 240u, 900u, &err) &&
+              backend.ActiveWidth() == 1600u && backend.ActiveHeight() == 900u &&
+              backend.ActiveRoiY(CameraRole::kCam0) == 260u && backend.ActiveRoiY(CameraRole::kCam1) == 240u,
+              "900 asymmetric ROI valid");
+
+        // Fail-closed invalid ROI leaves previous (260, 240, 900) untouched
+        for (const auto& [ry, rh] : std::vector<std::pair<uint32_t, uint32_t>>{
+                 {0u, 63u}, {0u, 902u}, {501u, 900u}, {504u, 900u}, {0u, 1404u}}) {
+            err.clear();
+            CHECK(!backend.SetVerticalRoi(ry, rh, &err) && !err.empty(),
+                  "Invalid ROI must fail closed in SetVerticalRoi");
+            CHECK(backend.ActiveHeight() == 900u &&
+                  backend.ActiveRoiY(CameraRole::kCam0) == 260u &&
+                  backend.ActiveRoiY(CameraRole::kCam1) == 240u,
+                  "Failed SetVerticalRoi must not mutate active ROI");
+        }
+
+        // ValidateBufferMeta at H=900 and H=1000 (GREY8 and RAW12 2400*H)
+        for (const uint32_t h : {900u, 1000u}) {
+            const V4L2BufferMeta g8 = MakeValidMeta(1, 1000LL, CapturePixelFormat::kGrey8, h, 200u);
+            CHECK(V4L2Mira220Backend::ValidateBufferMeta(g8, CapturePixelFormat::kGrey8, false, 0, err, h),
+                  "Valid GREY8 cropped meta must pass: " + err);
+            const V4L2BufferMeta r12 = MakeValidMeta(2, 2000LL, CapturePixelFormat::kRaw12P, h, 200u);
+            CHECK(r12.bytes_used == 2400u * h, "RAW12 cropped bytes_used must be 2400 * roi_h");
+            CHECK(V4L2Mira220Backend::ValidateBufferMeta(r12, CapturePixelFormat::kRaw12P, false, 0, err, h),
+                  "Valid RAW12 cropped meta must pass: " + err);
+            V4L2BufferMeta trunc = r12;
+            trunc.bytes_used = 2400u * h - 1u;
+            CHECK(!V4L2Mira220Backend::ValidateBufferMeta(trunc, CapturePixelFormat::kRaw12P, false, 0, err, h),
+                  "Truncated RAW12 cropped buffer must fail");
+            V4L2BufferMeta wrong_h = MakeValidMeta(3, 3000LL, CapturePixelFormat::kGrey8, 1400u, 0u);
+            CHECK(!V4L2Mira220Backend::ValidateBufferMeta(wrong_h, CapturePixelFormat::kGrey8, false, 0, err, h),
+                  "1400-row buffer must fail when active ROI height is cropped");
+        }
+
+        // EnterFreeRunningMode needed_vblank at H=900: exposure_us=25000 -> exp_lines=3156 -> vblank=3156+11-900=2267
+        CHECK(backend.EnterFreeRunningMode(CapturePixelFormat::kRaw12P, 25000u, 0u, err),
+              "EnterFreeRunningMode at H=900 failed: " + err);
+        CHECK(v4l2->media_height["/dev/media0"] == 900u && v4l2->media_roi_y["/dev/media0"] == 260u &&
+              v4l2->media_height["/dev/media1"] == 900u && v4l2->media_roi_y["/dev/media1"] == 240u,
+              "Per-camera ROI height and roi_y must reach ConfigureMediaGraph");
+        const auto& crop0 = v4l2->requested_crops.at(c0.media_device);
+        const auto& crop1 = v4l2->requested_crops.at(c1.media_device);
+        CHECK(crop0.left == 21 && crop0.top == 292 && crop0.width == 1600 && crop0.height == 900 &&
+              crop1.left == 21 && crop1.top == 272 && crop1.width == 1600 && crop1.height == 900,
+              "S_SELECTION uses native top 32 + per-camera roi_y exactly once");
+        CHECK(v4l2->last_exp_lines["/dev/video8"] == 3156u &&
+              v4l2->last_vblank["/dev/video8"] == (3156u + 11u - 900u),
+              "EnterFreeRunningMode needed_vblank at H=900 must equal exp_lines + 11 - 900");
+
+        // Short exposure at H=900 clamps vblank cleanly to floor 18
+        CHECK(backend.EnterFreeRunningMode(CapturePixelFormat::kGrey8, 1000u, 0u, err),
+              "Short-exposure EnterFreeRunningMode at H=900 failed: " + err);
+        CHECK(v4l2->last_vblank["/dev/video8"] == 18u, "Short exposure at H=900 must clamp vblank to 18");
+
+        // The fake's initial zero-offset frames are NOT the requested crop.
+        RawFrame rf0{}, rf1{};
+        CHECK(backend.PollAndDequeue(CameraRole::kCam0, 50, rf0) && !rf0.valid &&
+              rf0.error.find("roi_y") != std::string::npos, "Offset zero must not be treated as missing");
+        CHECK(backend.PollAndDequeue(CameraRole::kCam1, 50, rf1) && !rf1.valid,
+              "CAM1 mismatched offset must fail closed");
+
+        // Dequeued frames populate per-camera RawFrame::roi_y
+        v4l2->queues["/dev/video8"].push_back(MakeValidMeta(100, 5000000LL, CapturePixelFormat::kGrey8, 900u, 260u));
+        v4l2->queues["/dev/video0"].push_back(MakeValidMeta(101, 5000000LL, CapturePixelFormat::kGrey8, 900u, 240u));
+        CHECK(backend.PollAndDequeue(CameraRole::kCam0, 50, rf0) && rf0.valid && rf0.sequence == 100u &&
+              rf0.height == 900u && rf0.roi_y == 260u,
+              "CAM0 dequeued frame must carry height=900 and roi_y=260");
+        CHECK(backend.PollAndDequeue(CameraRole::kCam1, 50, rf1) && rf1.valid && rf1.sequence == 101u &&
+              rf1.height == 900u && rf1.roi_y == 240u,
+              "CAM1 dequeued frame must carry height=900 and roi_y=240");
+        CHECK(!backend.EnterSlaveTriggeredMode(err) && err.find("roi_y") != std::string::npos,
+              "Reject mismatched warmup before switching to slave");
+        v4l2->warmup_roi_y[c0.video_device] = 260u;
+        v4l2->warmup_roi_y[c1.video_device] = 240u;
+        CHECK(backend.EnterSlaveTriggeredMode(err), "Asymmetric cropped slave warmup: " + err);
+        v4l2->warmup_roi_y.clear();
+
+        // Fail-closed unpatched driver (.set_selection returns ENOTTY/EINVAL) on non-default ROI
+        for (const int unpatched_err : {ENOTTY, EINVAL}) {
+            v4l2->selection_errno = unpatched_err;
+            CHECK(!backend.EnterSlaveTriggeredMode(err) && err.find("VIDIOC_SUBDEV_S_SELECTION") != std::string::npos,
+                  "Unpatched driver ENOTTY/EINVAL must fail closed on non-default ROI");
+            CHECK(!backend.EnterFreeRunningMode(CapturePixelFormat::kGrey8, 10000u, 0u, err),
+                  "Unpatched driver ENOTTY/EINVAL must fail closed in free-running mode on non-default ROI");
+        }
+        // Driver returning mismatched crop rect on non-default ROI must fail closed
+        v4l2->selection_errno = 0;
+        v4l2->selection_override_rect = SubdevCropRect{21, 32, 1600u, 1400u};
+        CHECK(!backend.EnterFreeRunningMode(CapturePixelFormat::kGrey8, 10000u, 0u, err) &&
+              err.find("mismatched crop") != std::string::npos,
+              "Driver ignoring crop selection must fail closed on non-default ROI");
+        v4l2->selection_override_rect.reset();
+
+        // Graceful fallback on default (roi_y=0, roi_h=1400) when unpatched driver returns ENOTTY/EINVAL
+        CHECK(backend.SetVerticalRoi(0u, 1400u, &err), "Restore default 1400 ROI");
+        for (const int unpatched_err : {ENOTTY, EINVAL}) {
+            v4l2->selection_errno = unpatched_err;
+            CHECK(backend.EnterFreeRunningMode(CapturePixelFormat::kGrey8, 10000u, 0u, err),
+                  "Default (0, 1400) must gracefully tolerate ENOTTY/EINVAL from unpatched stock mira220.ko: " + err);
+            CHECK(backend.EnterSlaveTriggeredMode(err),
+                  "Slave mode at default (0, 1400) must tolerate ENOTTY/EINVAL from unpatched stock mira220.ko: " + err);
+        }
+        // Unexpected transport error (EIO) fails closed even on default (0, 1400)
+        v4l2->selection_errno = EIO;
+        CHECK(!backend.EnterFreeRunningMode(CapturePixelFormat::kGrey8, 10000u, 0u, err),
+              "Unexpected EIO on S_SELECTION must fail closed even on (0, 1400)");
+        v4l2->selection_errno = 0;
+        backend.Close();
+    }
+
+    // 3. Hardware profile + env ROI resolution & IsBallInReadyZone with active cam_height=900
+    {
+        namespace fs = std::filesystem;
+        const fs::path tmp_prof = fs::temp_directory_path() / "pitrac_sw3_hw_profile_test.conf";
+        {
+            std::ofstream ofs(tmp_prof);
+            ofs << "HARDWARE_PROFILE=board_v4\nBOARD_VERSION=4\nV2_POWER_CONTRACT=1\n"
+                << "PITRAC_V4_ROI_HEIGHT=1000\nPITRAC_V4_CAM0_ROI_Y=180\nPITRAC_V4_CAM1_ROI_Y=200\n";
+        }
+        const auto hp = ResolveRuntimeHardwareProfile(4, tmp_prof.string());
+        fs::remove(tmp_prof);
+        CHECK(hp.ok && hp.IsBoardV4() && hp.roi_configured &&
+              hp.roi_height == 1000u && hp.cam0_roi_y == 180u && hp.cam1_roi_y == 200u,
+              "Hardware profile must parse optional vertical ROI keys: " + hp.error);
+
+        uint32_t rh = 0, y0 = 0, y1 = 0;
+        std::string err;
+        CHECK(ResolveBoardV4VerticalRoi(hp, nullptr, nullptr, nullptr, rh, y0, y1, err) &&
+              rh == 1000u && y0 == 180u && y1 == 200u,
+              "ResolveBoardV4VerticalRoi should inherit profile defaults");
+        CHECK(ResolveBoardV4VerticalRoi(hp, "900", "260", "240", rh, y0, y1, err) &&
+              rh == 900u && y0 == 260u && y1 == 240u,
+              "Env must override profile ROI values");
+        CHECK(!ResolveBoardV4VerticalRoi(hp, "902", "260", "240", rh, y0, y1, err),
+              "Invalid env roi_h=902 must fail closed");
+        CHECK(!ResolveBoardV4VerticalRoi(hp, "900", "501", "240", rh, y0, y1, err),
+              "Odd env roi_y=501 must fail closed");
+        CHECK(!ResolveBoardV4VerticalRoi(hp, "900", "502", "240", rh, y0, y1, err),
+              "OOB env roi_y+roi_h=1402 must fail closed");
+        CHECK(!ResolveBoardV4VerticalRoi(hp, "", nullptr, nullptr, rh, y0, y1, err) &&
+              !ResolveBoardV4VerticalRoi(hp, nullptr, "", nullptr, rh, y0, y1, err) &&
+              !ResolveBoardV4VerticalRoi(hp, nullptr, nullptr, "", rh, y0, y1, err),
+              "Empty ROI overrides are invalid, not absent");
+        CHECK(ResolveBoardV4VerticalRoi(hp, "64", "1336", "0", rh, y0, y1, err) &&
+              rh == 64u && y0 == 1336u && y1 == 0u, "Minimum height and last legal offset");
+        bool found = false;
+        const std::string prefix = R"({"ok":true,"data":{"roi_height":900,"cam0_roi_y":260,"cam1_roi_y":)";
+        CHECK(LoadCamdStatusRoiFromJson(prefix + "240}}\n", rh, y0, y1, found, err) &&
+              found && rh == 900u && y0 == 260u && y1 == 240u, "Adopt complete daemon ROI");
+        for (const char* suffix : {"2", "240.5}}", "-2}}", "241}}", "502}}", "null}}"}) {
+            CHECK(!LoadCamdStatusRoiFromJson(prefix + suffix, rh, y0, y1, found, err) &&
+                  !found && y1 == 240u, "Never adopt a partial or invalid daemon ROI");
+        }
+        CHECK(LoadCamdStatusRoiFromJson(R"({"ok":true,"data":{"discovered":true}})",
+                                       rh, y0, y1, found, err) && !found && rh == 900u,
+              "Legacy daemon must leave local configuration untouched");
+
+        ReadyBallGateConfig rg{};
+        BallDetection2D det{};
+        det.cx_px = 600.0;
+        det.cy_px = 870.0;
+        det.radius_px = 40.0;
+        det.confidence = 0.90f;
+        CHECK(IsBallInReadyZone(det, rg, 1400u), "Ball at y=870,r=40 fits in 1400");
+        CHECK(!IsBallInReadyZone(det, rg, 900u), "Ball at y=870,r=40 clips bottom of 900 ROI");
+        det.cy_px = 840.0;
+        CHECK(IsBallInReadyZone(det, rg, 900u), "Ball at y=840,r=40 fits cleanly inside 900 ROI");
+    }
+
+    // 4. meta.json round-trip (cam0_roi_y=260, cam1_roi_y=240, height=900), legacy absent/null compat,
+    //    fail-closed OOB/invalid roi_y, and ApplyReplayShotRoiToRig cross-frame disagreement fail-closed.
+    {
+        auto make_roi_bundle = [&](uint32_t h, uint32_t y0, uint32_t y1, bool multiframe) {
+            JoinedShotBundle jb{};
+            jb.outcome = JoinOutcome::kJoinedClean;
+            jb.generation = 7;
+            jb.event_key = "sw3:roi";
+            jb.trigger_kind = TriggerKind::kDetected;
+            jb.strobe_mode = StrobeMode::kLive;
+            jb.publish_eligible = true;
+
+            BoardShotReport r = MakeCleanReport(0x182u, 7u, StrobeMode::kLive, TriggerKind::kDetected);
+            r.frame_count = multiframe ? 2u : 1u;
+            r.strobe_frames = multiframe ? 2u : 1u;
+            r.frame_period_us = 7550u;
+            r.scheduled_pulses = {{0, 0.0, 15.0, true, 0}, {1, 7550.0, 15.0, true, multiframe ? uint8_t{1} : uint8_t{0}}};
+            jb.report = r;
+
+            auto mk_frame = [&](CameraRole role, uint32_t ry, uint32_t seq) {
+                RawFrame f{};
+                f.role = role;
+                f.width = 1600u;
+                f.height = h;
+                f.roi_y = ry;
+                f.bytes_per_line = 1600u;
+                f.bytes_used = 1600u * h;
+                f.format = CapturePixelFormat::kGrey8;
+                f.sequence = seq;
+                f.timestamp_monotonic_ns = 1000000LL * static_cast<int64_t>(seq);
+                f.bit_depth = 12;
+                f.is_linear = true;
+                f.pedestal12 = 228;
+                f.digital_gain = 4;
+                f.valid = true;
+                return f;
+            };
+            jb.cam0_frame = mk_frame(CameraRole::kCam0, y0, 10u);
+            jb.cam1_frame = mk_frame(CameraRole::kCam1, y1, 10u);
+            if (multiframe) {
+                jb.cam0_frames = {*jb.cam0_frame, mk_frame(CameraRole::kCam0, y0, 11u)};
+                jb.cam1_frames = {*jb.cam1_frame, mk_frame(CameraRole::kCam1, y1, 11u)};
+            }
+
+            V2ProcessedShot shot{};
+            shot.event_key = jb.event_key;
+            shot.admissible = true;
+            shot.publish_eligible = true;
+            shot.reconstruction_mode = ReconstructionMode::kStereo;
+            shot.trajectory_model = TrajectoryModel::kAirborneBallistic;
+            shot.reason = "STEREO_SOLVED";
+
+            DatasetArchiveMetadata ameta{};
+            ameta.tag = "sw3_roi";
+            ameta.captured_utc = "2026-12-20T20:00:00Z";
+            ameta.flight_dir_horiz_world = Vec3d{1.0, 0.0, 0.0};
+            ameta.enable_c4 = true;
+            ameta.input_source = "raw12";
+            ameta.session_id = "sess-sw3";
+
+            DatasetArchiveFileRefs frefs{};
+            frefs.cam0_raw12_file = "cam0.raw12";
+            frefs.cam1_raw12_file = "cam1.raw12";
+            frefs.cam0_grey8_file = "cam0_grey8.pgm";
+            frefs.cam1_grey8_file = "cam1_grey8.pgm";
+            if (multiframe) {
+                frefs.frames = {
+                    {0, "cam0.raw12", "cam1.raw12", "cam0_grey8.pgm", "cam1_grey8.pgm"},
+                    {1, "cam0_f1.raw12", "cam1_f1.raw12", "cam0_f1_grey8.pgm", "cam1_f1_grey8.pgm"},
+                };
+            }
+            return SerializeDatasetShotMetaJson(jb, {}, {}, shot, frefs, ameta);
+        };
+
+        // Round-trip cropped multi-frame shot (cam0_roi_y=260, cam1_roi_y=240, height=900)
+        const std::string mj_crop = make_roi_bundle(900u, 260u, 240u, true);
+        CHECK(mj_crop.find("\"roi_y\":260") != std::string::npos &&
+              mj_crop.find("\"roi_y\":240") != std::string::npos &&
+              mj_crop.find("\"cam0_roi_y\":260") != std::string::npos &&
+              mj_crop.find("\"cam1_roi_y\":240") != std::string::npos,
+              "Serialized meta.json must include roi_y and cam0_roi_y/cam1_roi_y");
+        ReplayShotMetadata pm_crop{};
+        std::string err;
+        CHECK(ParseDatasetShotMetaJson(mj_crop, pm_crop, err), "Parse cropped meta.json failed: " + err);
+        CHECK(pm_crop.cam0_height == 900u && pm_crop.cam0_roi_y == 260u &&
+              pm_crop.cam1_height == 900u && pm_crop.cam1_roi_y == 240u &&
+              pm_crop.frames.size() == 2u &&
+              pm_crop.frames[0].cam0_roi_y == 260u && pm_crop.frames[0].cam1_roi_y == 240u &&
+              pm_crop.frames[1].cam0_roi_y == 260u && pm_crop.frames[1].cam1_roi_y == 240u &&
+              pm_crop.legacy_missing_fields.empty(),
+              "Parsed cropped meta.json must round-trip all ROI fields with 0 legacy_missing_fields");
+
+        // ApplyReplayShotRoiToRig succeeds once and shifts cy cleanly
+        StereoRigCalibration replay_rig{};
+        replay_rig.cam0 = {1600, 1400, 1235.0, 1239.0, 800.0, 700.0, {}, true};
+        replay_rig.cam1 = {1600, 1400, 1232.0, 1236.0, 795.0, 705.0, {}, true};
+        CHECK(ApplyReplayShotRoiToRig(pm_crop, replay_rig, err), "ApplyReplayShotRoiToRig failed: " + err);
+        CHECK(replay_rig.cam0.height == 900 && replay_rig.cam0.cy == 440.0 &&
+              replay_rig.cam1.height == 900 && replay_rig.cam1.cy == 465.0,
+              "ApplyReplayShotRoiToRig must apply exact per-camera ROI shift");
+
+        // Cross-frame ROI disagreement within one shot fails closed
+        ReplayShotMetadata pm_conflict = pm_crop;
+        pm_conflict.frames[1].cam0_roi_y = 280u;
+        StereoRigCalibration conflict_rig{};
+        conflict_rig.cam0 = {1600, 1400, 1235.0, 1239.0, 800.0, 700.0, {}, true};
+        conflict_rig.cam1 = {1600, 1400, 1232.0, 1236.0, 795.0, 705.0, {}, true};
+        CHECK(!ApplyReplayShotRoiToRig(pm_conflict, conflict_rig, err) && !err.empty() &&
+              conflict_rig.cam0.height == 1400,
+              "Conflicting per-frame ROI within a single shot must fail closed");
+        for (const char* replacement : {"", ",\"cam1_roi_y\":null"}) {
+            std::string mixed = mj_crop;
+            const std::string field = ",\"cam1_roi_y\":240";
+            mixed.replace(mixed.rfind(field), field.size(), replacement);
+            ReplayShotMetadata parsed{};
+            CHECK(ParseDatasetShotMetaJson(mixed, parsed, err) && parsed.frames.size() == 2u &&
+                  parsed.frames[1].cam1_roi_y == 0u && parsed.legacy_missing_fields.empty(),
+                  "Missing/null per-frame offset must default to zero, not inherit another frame");
+            CHECK(!ApplyReplayShotRoiToRig(parsed, conflict_rig, err) && conflict_rig.cam1.height == 1400,
+                  "Missing nonzero offset must trip the cross-frame check before mutating the rig");
+        }
+        for (const char* bad_h : {"900.5", "902", "4294968196", "-900", "\"900\""}) {
+            std::string mixed = mj_crop;
+            const std::string field = "\"cam0_height\":900";
+            mixed.replace(mixed.rfind(field), field.size(), std::string("\"cam0_height\":") + bad_h);
+            ReplayShotMetadata parsed{};
+            CHECK(!ParseDatasetShotMetaJson(mixed, parsed, err),
+                  "Invalid frame height must not inherit the parent height or wrap to 900");
+        }
+        pm_conflict = pm_crop;
+        pm_conflict.frames[1].cam0_width = 800;
+        CHECK(!ApplyReplayShotRoiToRig(pm_conflict, conflict_rig, err),
+              "A resized view is not a full-width vertical ROI");
+
+        // Legacy 1600x1400 meta.json with absent or null roi_y -> defaults to 0 without legacy_missing_fields
+        const std::string mj_full = make_roi_bundle(1400u, 0u, 0u, false);
+        {
+            std::string mj_absent = mj_full;
+            for (const std::string needle : {",\"roi_y\":0", ",\"cam0_roi_y\":0", ",\"cam1_roi_y\":0"}) {
+                size_t p = 0;
+                while ((p = mj_absent.find(needle, p)) != std::string::npos) {
+                    mj_absent.erase(p, needle.size());
+                }
+            }
+            ReplayShotMetadata pm_leg{};
+            CHECK(ParseDatasetShotMetaJson(mj_absent, pm_leg, err) &&
+                  pm_leg.cam0_roi_y == 0u && pm_leg.cam1_roi_y == 0u &&
+                  pm_leg.cam0_height == 1400u && pm_leg.cam1_height == 1400u &&
+                  pm_leg.legacy_missing_fields.empty(),
+                  "Legacy meta.json omitting roi_y must default to 0 with 0 legacy_missing_fields: " + err);
+            StereoRigCalibration leg_rig{};
+            leg_rig.cam0 = {1600, 1400, 1235.0, 1239.0, 800.0, 700.0, {}, true};
+            leg_rig.cam1 = {1600, 1400, 1232.0, 1236.0, 795.0, 705.0, {}, true};
+            CHECK(ApplyReplayShotRoiToRig(pm_leg, leg_rig, err) &&
+                  leg_rig.cam0.cy == 700.0 && leg_rig.cam0.height == 1400,
+                  "Legacy 1600x1400 replay must be an exact no-op");
+        }
+        {
+            std::string mj_null_roi = mj_full;
+            size_t p = mj_null_roi.find("\"roi_y\":0");
+            CHECK(p != std::string::npos, "Expected roi_y:0 in serialized full meta.json");
+            mj_null_roi.replace(p, 9, "\"roi_y\":null");
+            ReplayShotMetadata pm_null{};
+            CHECK(ParseDatasetShotMetaJson(mj_null_roi, pm_null, err) &&
+                  pm_null.cam0_roi_y == 0u && pm_null.legacy_missing_fields.empty(),
+                  "null roi_y must default to 0 without legacy_missing_fields: " + err);
+        }
+
+        // Fail-closed OOB (roi_y + height > 1400), odd, negative, fractional, and non-integer roi_y
+        for (const char* bad_roi : {"502", "600", "261", "-2", "260.5", "\"260\"", "true"}) {
+            std::string mj_bad = mj_crop;
+            const size_t p = mj_bad.find("\"roi_y\":260");
+            CHECK(p != std::string::npos, "Expected roi_y:260");
+            mj_bad.replace(p, 11, std::string("\"roi_y\":") + bad_roi);
+            ReplayShotMetadata pm_bad{};
+            CHECK(!ParseDatasetShotMetaJson(mj_bad, pm_bad, err) && !err.empty(),
+                  std::string("ParseDatasetShotMetaJson MUST fail closed on roi_y=") + bad_roi);
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -11065,7 +11583,9 @@ int main() {
         std::cout << "[PASS] TestOption1AMultiFramePuttingSupport\n";
         TestSw2StageCSeedLeakAnscombeAndAdcAsym();
         std::cout << "[PASS] TestSw2StageCSeedLeakAnscombeAndAdcAsym\n";
-        std::cout << "ALL 38 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW + RAW12-RG + NORM-DOG-G1G2 + MULTI-FRAME-PIV-BG-T2G1 + OPTION1A-PUTT + SW2 REPLAY SUITES PASSED.\n";
+        TestSw3VerticalRoiIntrinsicsBackendAndArchive();
+        std::cout << "[PASS] TestSw3VerticalRoiIntrinsicsBackendAndArchive\n";
+        std::cout << "ALL 39 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW + RAW12-RG + NORM-DOG-G1G2 + MULTI-FRAME-PIV-BG-T2G1 + OPTION1A-PUTT + SW2 + SW3 REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

@@ -1,0 +1,4 @@
+(sym_lib_table
+  (version 7)
+  (lib (name "MiraCam") (type "KiCad") (uri "${KIPRJMOD}/MiraCam.kicad_sym") (options "") (descr "PiTrac Mira220 camera"))
+)

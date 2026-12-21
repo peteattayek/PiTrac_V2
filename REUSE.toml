@@ -14,6 +14,7 @@ SPDX-PackageDownloadLocation = "https://github.com/peteattayek/PiTrac_V2"
 path = [
     "Hardware/The_One_Board_To_Rule_Them_All/**",
     "Hardware/IR_LED_Strobe/**",
+    "Hardware/Mira220/**",
     "Hardware/The_One_Board_To_Rule_Them_All.md",
     "Hardware/Stand/README.md",
     "Hardware/Stand/built/**",

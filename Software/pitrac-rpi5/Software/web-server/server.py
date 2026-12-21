@@ -1067,6 +1067,12 @@ class PiTracServer:
                     status_code=400,
                     content={"ok": False, "error": "INVALID_PARAMS", "message": "short_count must be int 2..10"},
                 )
+            piv_period_us = body.get("piv_period_us")
+            if "piv_period_us" in body and (type(piv_period_us) is not int or not (4500 <= piv_period_us <= 25000)):
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "INVALID_PARAMS", "message": "piv_period_us must be int 4500..25000"},
+                )
             res = await asyncio.to_thread(
                 self.v2_board_manager.configure_optical_pilot,
                 path_hundredths_mm=path_hmm,
@@ -1075,6 +1081,7 @@ class PiTracServer:
                 pattern_mode=pattern_mode,
                 short_width_us=short_width_us,
                 short_count=short_count,
+                piv_period_us=piv_period_us,
             )
             if res.get("error") == "BOARD_UNAVAILABLE":
                 return JSONResponse(status_code=503, content=res)
@@ -1897,6 +1904,7 @@ class PiTracServer:
                 exposure_us=int(body.get("exposure_us", 25000)),
                 yolo=bool(body.get("yolo", False)),
                 quality=int(body.get("quality", 82)),
+                full_frame=bool(body.get("full_frame", False)),
             )
 
         @self.app.post("/api/v2/cameras/ambient-health")

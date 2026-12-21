@@ -55,6 +55,7 @@ struct RawFrame {
     CameraRole role = CameraRole::kCam0;
     uint32_t width = 0;
     uint32_t height = 0;
+    uint32_t roi_y = 0;
     uint32_t bytes_per_line = 0;
     uint32_t bytes_used = 0;
     CapturePixelFormat format = CapturePixelFormat::kGrey8;

@@ -158,20 +158,6 @@ const char* SessionStateName(SessionState state) {
     return "UNKNOWN";
 }
 
-SessionMode ParseSessionMode(const std::string& raw) {
-    std::string lower;
-    lower.reserve(raw.size());
-    for (unsigned char c : raw) {
-        if (!std::isspace(c)) {
-            lower.push_back(static_cast<char>(std::tolower(c)));
-        }
-    }
-    if (lower == "dry" || lower == "detected_dry") return SessionMode::kDry;
-    if (lower == "live" || lower == "detected_live" || lower == "wp5") return SessionMode::kLive;
-    if (lower == "live_once") return SessionMode::kLiveOnce;
-    return SessionMode::kStandby;
-}
-
 bool ReadyBallGateConfig::ApplyEnvironment(const char* ready_gate, const char* legacy_require) {
     if (ready_gate) {
         ReadyGateMode parsed{};
@@ -189,7 +175,9 @@ bool ReadyBallGateConfig::ApplyEnvironment(const char* ready_gate, const char* l
     return bypass || value == "1" || value == "true" || value == "t";
 }
 
-bool IsBallInReadyZone(const BallDetection2D& det, const ReadyBallGateConfig& cfg) {
+bool IsBallInReadyZone(const BallDetection2D& det,
+                       const ReadyBallGateConfig& cfg,
+                       uint32_t cam_height) {
     if (!std::isfinite(det.cx_px) || !std::isfinite(det.cy_px) || !std::isfinite(det.radius_px)) {
         return false;
     }
@@ -199,11 +187,12 @@ bool IsBallInReadyZone(const BallDetection2D& det, const ReadyBallGateConfig& cf
     if (det.radius_px < cfg.min_radius_px || det.radius_px > cfg.max_radius_px) {
         return false;
     }
-    // Keep ball wholly inside native Mira220 1600x1400 sensor FOV.
+    const uint32_t eff_height = (cam_height > 0u) ? cam_height : kMira220Height;
+    // Keep ball wholly inside active Mira220 sensor/ROI FOV.
     if (det.cx_px - det.radius_px < 0.0 ||
         det.cx_px + det.radius_px > static_cast<double>(kMira220Width) ||
         det.cy_px - det.radius_px < 0.0 ||
-        det.cy_px + det.radius_px > static_cast<double>(kMira220Height)) {
+        det.cy_px + det.radius_px > static_cast<double>(eff_height)) {
         return false;
     }
     // Optional P6 light-sheet boundary check: ball must sit behind the light sheet on the tee side.
@@ -326,15 +315,16 @@ bool IsBallInReadyZone3D(
         return finish(false, "edge");
     }
 
+    const uint32_t eff_h_u32 = (img_h > 0.0) ? static_cast<uint32_t>(std::llround(img_h)) : kMira220Height;
     if (!cfg.use_3d_physical_zone || !rig.world_registered ||
         !GetCameraPoseWorld(role, rig, intr, R_wc, t_wc)) {
-        const bool ok2d = IsBallInReadyZone(det, cfg);
+        const bool ok2d = IsBallInReadyZone(det, cfg, eff_h_u32);
         return finish(ok2d, ok2d ? "READY" : "past-sheet");
     }
 
     const SheetWorldBasis basis = BuildSheetWorldBasis(rig, cfg);
     if (!basis.valid || det.radius_px <= 1e-3 || cfg.ball_radius_m <= 1e-4) {
-        const bool ok2d = IsBallInReadyZone(det, cfg);
+        const bool ok2d = IsBallInReadyZone(det, cfg, eff_h_u32);
         return finish(ok2d, ok2d ? "READY" : "past-sheet");
     }
 
@@ -783,7 +773,7 @@ SessionStepReport BoardV4SessionController::StepWaitingForReadyBall() {
         for (const auto& d : dets) {
             const bool in_ready = cfg_.ready_gate.use_3d_physical_zone
                                       ? IsBallInReadyZone3D(d, role, rig_, cfg_.ready_gate)
-                                      : IsBallInReadyZone(d, cfg_.ready_gate);
+                                      : IsBallInReadyZone(d, cfg_.ready_gate, frame.height);
             if (in_ready) {
                 found_ready = true;
                 ready_frame_ms = frame_ms;

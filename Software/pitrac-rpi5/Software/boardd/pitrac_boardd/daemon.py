@@ -179,6 +179,23 @@ ALT_53_GAPS_COMMAND = "shot pat gaps 53 99 64 78"
 OPTICAL_GAPS_PRESETS = frozenset({"default", "t1_opt", "wide_halfball", "alt_56", "alt_53"})
 OPTICAL_PATTERN_MODES = frozenset({"lut", "short"})
 MIC_ONLY_PRESETS = frozenset({"t1_a", "t1_a_20us", "driver", "iron", "wedge", "short", "mixed", "putter"})
+PIV_PERIOD_MIN_US = 4500
+PIV_PERIOD_MAX_US = 25000
+PIV_PERIOD_DEFAULT_US = 11500
+
+
+def recommended_piv_period_us_for_roi_height(roi_h: int) -> int:
+    """Return recommended FW 1.82 PIV frame period (us) for Mira220 vertical ROI height.
+
+    Uses exact Mira220 row-clock timing T_fw(H) = ceil((5000 + 95 * H) / 12) us
+    (= ceil(416.6667 + 7.916667 * H) us), rounded up to 50 us and clamped to [4500, 25000]:
+      1400 -> 11500, 1000 -> 8350, 900 -> 7550.
+    """
+    if type(roi_h) is not int or roi_h < 64 or roi_h > 1400 or (roi_h % 4) != 0:
+        raise ValueError("roi_h must be an integer in [64, 1400] divisible by 4")
+    raw_us = (5000 + 95 * roi_h + 11) // 12
+    rounded_us = ((raw_us + 49) // 50) * 50
+    return max(PIV_PERIOD_MIN_US, min(PIV_PERIOD_MAX_US, rounded_us))
 _MIC_ONLY_LIVE_ACK_RE = re.compile(
     r"^shot SETTLING \(LIVE, mic warmup, detection beam OFF\)\.\s*$",
     re.MULTILINE,
@@ -1188,12 +1205,14 @@ class BoardDaemonCore:
             "pattern_mode",
             "short_width_us",
             "short_count",
+            "piv_period_us",
         }
         path = params.get("path_hundredths_mm", 3800)
         gaps_preset = params.get("gaps_preset")
         pattern_mode = params.get("pattern_mode")
         short_width_us = params.get("short_width_us")
         short_count = params.get("short_count")
+        piv_period_us = params.get("piv_period_us")
         if (not set(params).issubset(allowed_keys)
                 or params.get("confirm_optical_pilot") is not True
                 or type(path) is not int or not 1 <= path <= 100000):
@@ -1204,6 +1223,13 @@ class BoardDaemonCore:
             raise LeaseError("INVALID_PARAMS", "pattern_mode must be 'lut' or 'short'")
         if pattern_mode != "short" and (short_width_us is not None or short_count is not None):
             raise LeaseError("INVALID_PARAMS", "short_width_us and short_count are only valid when pattern_mode == 'short'")
+        if "piv_period_us" in params and (
+            type(piv_period_us) is not int or not (PIV_PERIOD_MIN_US <= piv_period_us <= PIV_PERIOD_MAX_US)
+        ):
+            raise LeaseError(
+                "INVALID_PARAMS",
+                f"piv_period_us must be integer {PIV_PERIOD_MIN_US}..{PIV_PERIOD_MAX_US} us",
+            )
         eff_short_w: Optional[int] = None
         eff_short_count: Optional[int] = None
         if pattern_mode == "short":
@@ -1259,9 +1285,21 @@ class BoardDaemonCore:
         if pattern_mode is not None:
             # Firmware 1.74 stages mode in RAM as a saveable field, unlike clip. Never issue cfg save.
             checked(f"shot cfg mode {pattern_mode}", r"^shot cfg updated \(use 'cfg save' when quiet to persist\)\.\s*$")
+        if piv_period_us is not None:
+            checked(
+                f"shot pat piv_period_us {piv_period_us}",
+                rf"^shot param updated \(runtime-only\):\s*piv_period_us={piv_period_us}\s*$",
+            )
         checked("shot cfg clip hybrid", r"^shot cfg updated \(runtime-only; not persisted in flash\)\.")
         checked("shot mic log", r"^shot mic updated \(runtime-only\): log\b")
         checked(f"detect path {mm}", rf"^beam path <- {re.escape(mm)} mm\s*$")
+        if piv_period_us is not None:
+            # FW 1.82 prints piv_period_us via `shot pat piv` (`piv : on/off (... period=<us> ...)`)
+            # rather than on the `shot cfg` summary line; verify live readback fail-closed.
+            checked(
+                "shot pat piv",
+                rf"^piv\s*:\s*(?:on|off)\s+\(.*\bperiod={piv_period_us}\b.*\)\s*$",
+            )
         if pattern_mode is not None:
             cfg_pattern = (
                 rf"^shot cfg\s*:.*\bmode={re.escape(pattern_mode)}\b"
@@ -1280,6 +1318,8 @@ class BoardDaemonCore:
             data["short_width_us"] = eff_short_w
             data["short_count"] = eff_short_count
             data["short_spacing_mm"] = 0
+        if piv_period_us is not None:
+            data["piv_period_us"] = piv_period_us
         return {"ok": True, "data": data}
 
     def _configure_mic_only_locked(self, params: Dict[str, Any]) -> Dict[str, Any]:

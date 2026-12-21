@@ -56,6 +56,12 @@
 #include <iomanip>
 #include <sstream>
 #include <thread>
+#ifdef __linux__
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <unistd.h>
+#endif
 
 
 namespace fs = std::filesystem;
@@ -856,6 +862,58 @@ static void RunBoardV4StillCapture() {
     GS_LOG_MSG(info, "Board v4 native V4L2 Mira220 still saved to " + save_file);
 }
 
+static bool QueryCamdStatusRoi(
+    uint32_t& roi_h_out,
+    uint32_t& cam0_roi_y_out,
+    uint32_t& cam1_roi_y_out,
+    bool& reached_out,
+    std::string& err_out) {
+    reached_out = false;
+    err_out.clear();
+#ifdef __linux__
+    const char* camd_env = std::getenv("PITRAC_CAMD_SOCKET");
+    const std::string camd_sock = (camd_env && *camd_env) ? camd_env : "/run/pitrac-camd/camd.sock";
+    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return true;
+    struct timeval tv{1, 0};
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (camd_sock.size() >= sizeof(addr.sun_path)) {
+        ::close(fd);
+        return true;
+    }
+    std::strncpy(addr.sun_path, camd_sock.c_str(), sizeof(addr.sun_path) - 1);
+    if (::connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return true;  // camd offline/absent; keep configured defaults
+    }
+    const std::string req = "{\"op\":\"status\"}\n";
+    if (::send(fd, req.data(), req.size(), MSG_NOSIGNAL) != static_cast<ssize_t>(req.size())) {
+        ::close(fd);
+        return true;
+    }
+    std::string resp;
+    char buf[4096];
+    while (resp.size() < 16384u) {
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        resp.append(buf, static_cast<size_t>(n));
+        if (resp.find('\n') != std::string::npos) break;
+    }
+    ::close(fd);
+    if (resp.empty()) return true;  // No camd reply; retain local configuration.
+    return golf_sim::v4::LoadCamdStatusRoiFromJson(
+        resp, roi_h_out, cam0_roi_y_out, cam1_roi_y_out, reached_out, err_out);
+#else
+    (void)roi_h_out;
+    (void)cam0_roi_y_out;
+    (void)cam1_roi_y_out;
+    return true;
+#endif
+}
+
 static void RunBoardV4SessionLoop() {
     using namespace golf_sim::v4;
     // Resolve mode before lease acquisition: even a failed startup must not
@@ -911,7 +969,44 @@ static void RunBoardV4SessionLoop() {
         scfg.swap_cameras = !(*swap_env == '0' || *swap_env == 'f' || *swap_env == 'F');
     }
 
+    const char* env_roi_h = std::getenv("PITRAC_V4_ROI_HEIGHT");
+    const char* env_cam0_y = std::getenv("PITRAC_V4_CAM0_ROI_Y");
+    const char* env_cam1_y = std::getenv("PITRAC_V4_CAM1_ROI_Y");
+    uint32_t active_roi_h = kMira220Height;
+    uint32_t active_cam0_roi_y = 0u;
+    uint32_t active_cam1_roi_y = 0u;
+    if (!ResolveBoardV4VerticalRoi(
+            GetActiveHardwareProfile(), env_roi_h, env_cam0_y, env_cam1_y,
+            active_roi_h, active_cam0_roi_y, active_cam1_roi_y, err)) {
+        GS_LOG_MSG(error, "Board v4 vertical ROI configuration failed closed: " + err);
+        (void)board.ReleaseShotSessionLease(lease_id, err);
+        run_exit_code = failure_exit;
+        return;
+    }
+    // An explicit full-frame setting must also win over a stale daemon.
+    if (!env_roi_h && !env_cam0_y && !env_cam1_y && !GetActiveHardwareProfile().roi_configured) {
+        bool camd_reached = false;
+        std::string camd_roi_err;
+        if (!QueryCamdStatusRoi(active_roi_h, active_cam0_roi_y, active_cam1_roi_y, camd_reached, camd_roi_err)) {
+            GS_LOG_MSG(error, "Board v4 pitrac-camd reported invalid vertical ROI (fail-closed): " + camd_roi_err);
+            (void)board.ReleaseShotSessionLease(lease_id, err);
+            run_exit_code = failure_exit;
+            return;
+        }
+        if (camd_reached && (active_roi_h != kMira220Height || active_cam0_roi_y != 0u || active_cam1_roi_y != 0u)) {
+            GS_LOG_MSG(info, "Board v4 adopted active vertical ROI from pitrac-camd status: roi_h=" +
+                std::to_string(active_roi_h) + " cam0_roi_y=" + std::to_string(active_cam0_roi_y) +
+                " cam1_roi_y=" + std::to_string(active_cam1_roi_y));
+        }
+    }
+
     V4L2Mira220Backend backend(nullptr, nullptr, nullptr, lock_path);
+    if (!backend.SetVerticalRoi(active_cam0_roi_y, active_cam1_roi_y, active_roi_h, &err)) {
+        GS_LOG_MSG(error, "Board v4 V4L2Mira220Backend::SetVerticalRoi failed closed: " + err);
+        (void)board.ReleaseShotSessionLease(lease_id, err);
+        run_exit_code = failure_exit;
+        return;
+    }
     PhysicalCameraWitness cam0{}, cam1{};
     if (!V4L2Mira220Backend::DiscoverDualMira220Witnesses(cam0, cam1, err, scfg.swap_cameras)) {
         GS_LOG_MSG(error, "Board v4 dual-Mira220 discovery failed: " + err);
@@ -993,6 +1088,31 @@ static void RunBoardV4SessionLoop() {
             dataset_dir.clear();
             GS_LOG_MSG(error, "Board v4 dataset archive DISABLED fail-closed (rig snapshot verification/write failed): " +
                 rig_err);
+        }
+    }
+
+    // Apply vertical ROI shift strictly to the in-memory runtime rig AFTER writing the
+    // immutable raw [1600, 1400] rig snapshot so stored rig.json and rig_sha256 never change.
+    {
+        std::string roi_rig_err;
+        if (!ApplyRoiToRigCalibration(
+                rig,
+                backend.ActiveRoiY(CameraRole::kCam0), backend.ActiveHeight(),
+                backend.ActiveRoiY(CameraRole::kCam1), backend.ActiveHeight(),
+                &roi_rig_err)) {
+            GS_LOG_MSG(error, "Board v4 ApplyRoiToRigCalibration failed closed: " + roi_rig_err);
+            backend.Close();
+            (void)board.ReleaseShotSessionLease(lease_id, err);
+            run_exit_code = failure_exit;
+            return;
+        }
+        if (backend.ActiveHeight() != kMira220Height ||
+            backend.ActiveRoiY(CameraRole::kCam0) != 0u ||
+            backend.ActiveRoiY(CameraRole::kCam1) != 0u) {
+            GS_LOG_MSG(info, "Board v4 active vertical ROI applied to runtime rig: H=" +
+                std::to_string(backend.ActiveHeight()) +
+                " cam0_roi_y=" + std::to_string(backend.ActiveRoiY(CameraRole::kCam0)) +
+                " cam1_roi_y=" + std::to_string(backend.ActiveRoiY(CameraRole::kCam1)));
         }
     }
 
@@ -1164,9 +1284,11 @@ static void RunBoardV4SessionLoop() {
                     cv::polylines(vis, pts, true, cv::Scalar(55, 255, 75), 4, cv::LINE_AA);
 
                     // Label near/far depth edges right on the trapezoid!
+                    const int max_lbl_y = std::max(16, H - 24);
+                    const int min_lbl_y = std::min(76, max_lbl_y);
                     const cv::Point lbl_pt(
                         std::clamp((pts[0].x + pts[1].x) / 2 - 220, 16, std::max(16, W - 360)),
-                        std::clamp(std::min(pts[1].y, pts[2].y) - 18, 76, H - 24));
+                        std::clamp(std::min(pts[1].y, pts[2].y) - 18, min_lbl_y, max_lbl_y));
                     cv::putText(vis, "3D HIT ZONE (270-530mm)", lbl_pt,
                                 cv::FONT_HERSHEY_SIMPLEX, 0.85, cv::Scalar(75, 255, 110), 2, cv::LINE_AA);
 
@@ -1176,9 +1298,10 @@ static void RunBoardV4SessionLoop() {
                         const cv::Point sp1(static_cast<int>(std::lround(sheet_seg[1][0])),
                                             static_cast<int>(std::lround(sheet_seg[1][1])));
                         cv::line(vis, sp0, sp1, cv::Scalar(0, 220, 255), 4, cv::LINE_AA);
+                        const int min_st_y = std::min(80, max_lbl_y);
                         const cv::Point st_pt(
                             std::clamp(sp1.x + 14, 16, std::max(16, W - 310)),
-                            std::clamp(sp1.y + 8, 80, H - 24));
+                            std::clamp(sp1.y + 8, min_st_y, max_lbl_y));
                         cv::putText(vis, "LIGHT SHEET", st_pt,
                                     cv::FONT_HERSHEY_SIMPLEX, 0.85, cv::Scalar(0, 220, 255), 2, cv::LINE_AA);
                     }
@@ -1206,7 +1329,8 @@ static void RunBoardV4SessionLoop() {
                         cv::line(vis, cv::Point(sx, 0), cv::Point(sx, H - 1),
                                  cv::Scalar(0, 220, 255), 4, cv::LINE_AA);
                         const int tx = std::clamp(sx + 12, 10, std::max(10, W - 320));
-                        cv::putText(vis, "SHEET LIMIT x=" + std::to_string(sx), cv::Point(tx, 92),
+                        const int ty = std::min(92, std::max(28, H - 16));
+                        cv::putText(vis, "SHEET LIMIT x=" + std::to_string(sx), cv::Point(tx, ty),
                                     cv::FONT_HERSHEY_SIMPLEX, 0.9, cv::Scalar(0, 220, 255), 2, cv::LINE_AA);
                     }
                 }
@@ -1216,7 +1340,7 @@ static void RunBoardV4SessionLoop() {
                     ReadyBall3DInfo b3d{};
                     const bool ok = rg.use_3d_physical_zone
                                         ? IsBallInReadyZone3D(b, role, rig, rg, &b3d)
-                                        : IsBallInReadyZone(b, rg);
+                                        : IsBallInReadyZone(b, rg, work_frame->height);
                     if (ok) any_ready = true;
                     const cv::Scalar color = ok ? cv::Scalar(40, 255, 60) : cv::Scalar(0, 165, 255);
                     const cv::Point ctr(static_cast<int>(std::lround(b.cx_px)),
@@ -1233,7 +1357,9 @@ static void RunBoardV4SessionLoop() {
                                " r=" + std::to_string(rad);
                     }
                     const int lx = std::clamp(ctr.x - rad, 10, std::max(10, W - 460));
-                    const int ly = std::clamp(ctr.y - rad - 12, 68, H - 16);
+                    const int max_ly = std::max(16, H - 16);
+                    const int min_ly = std::min(68, max_ly);
+                    const int ly = std::clamp(ctr.y - rad - 12, min_ly, max_ly);
                     cv::putText(vis, tag, cv::Point(lx, ly),
                                 cv::FONT_HERSHEY_SIMPLEX, 0.80, color, 2, cv::LINE_AA);
                 }

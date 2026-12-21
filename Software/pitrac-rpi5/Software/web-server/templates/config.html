@@ -26,6 +26,12 @@
 {% endcall %}
 
 <div class="flex flex-col gap-4">
+    {% if is_board_v4 %}
+    <div id="v4-config-banner" class="alert alert-info text-sm py-2.5 px-4 shadow-sm" role="note">
+        <i data-lucide="info" class="icon-sm shrink-0"></i>
+        <span>Active Board v4 session, camera, and trigger settings live in <a href="/board-v4" class="link font-semibold">Board V2 (/board-v4)</a>. This page shows legacy upstream settings.</span>
+    </div>
+    {% endif %}
     <section id="setup" class="card bg-base-200 border border-base-300 shadow-sm scroll-mt-4">
         <div class="card-body p-4 sm:p-6 gap-4">
             <div>

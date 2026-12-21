@@ -6,6 +6,7 @@
 #include "v4l2_mira220_backend.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -14,10 +15,10 @@
 #include <sstream>
 
 #ifdef __linux__
-#include <cerrno>
 #include <fcntl.h>
 #include <linux/i2c-dev.h>
 #include <linux/i2c.h>
+#include <linux/v4l2-subdev.h>
 #include <linux/videodev2.h>
 #include <poll.h>
 #include <sys/file.h>
@@ -249,6 +250,7 @@ public:
         int fd = -1;
         uint32_t width = kMira220Width;
         uint32_t height = kMira220Height;
+        uint32_t roi_y = 0;
         uint32_t bytes_per_line = kMira220Width;
         CapturePixelFormat fmt = CapturePixelFormat::kGrey8;
         std::vector<MmapSlot> buffers;
@@ -260,6 +262,7 @@ public:
             : fd(other.fd),
               width(other.width),
               height(other.height),
+              roi_y(other.roi_y),
               bytes_per_line(other.bytes_per_line),
               fmt(other.fmt),
               buffers(std::move(other.buffers)) {
@@ -272,6 +275,7 @@ public:
                 fd = other.fd;
                 width = other.width;
                 height = other.height;
+                roi_y = other.roi_y;
                 bytes_per_line = other.bytes_per_line;
                 fmt = other.fmt;
                 buffers = std::move(other.buffers);
@@ -314,10 +318,58 @@ public:
         }
     }
 
-    bool ConfigureMediaGraph(const std::string& media_dev, CapturePixelFormat fmt, std::string& err) override {
+    int SetSensorCropSelection(const std::string& media_dev, SubdevCropRect& rect_inout) override {
+        const bool is_default_full =
+            (rect_inout.left == static_cast<int32_t>(kMira220PixelArrayLeft) &&
+             rect_inout.top == static_cast<int32_t>(kMira220PixelArrayTop) &&
+             rect_inout.width == kMira220Width &&
+             rect_inout.height == kMira220Height);
+        if (media_dev.empty()) {
+            return is_default_full ? 0 : EINVAL;
+        }
+        auto cache_it = media_info_cache_.find(media_dev);
+        if (cache_it == media_info_cache_.end()) {
+            MediaMiraInfo probed{};
+            if (!ProbeMediaMira220(media_dev, probed)) {
+                return ENODEV;
+            }
+            cache_it = media_info_cache_.emplace(media_dev, std::move(probed)).first;
+        }
+        const MediaMiraInfo& info = cache_it->second;
+        video_to_subdev_[info.video_dev] = info.subdev;
+
+        ScopedFd sub_fd(::open(info.subdev.c_str(), O_RDWR | O_CLOEXEC));
+        if (sub_fd.Get() < 0) {
+            return errno ? errno : EIO;
+        }
+        struct v4l2_subdev_selection sel{};
+        sel.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+        sel.pad = 0;
+        sel.target = V4L2_SEL_TGT_CROP;
+        sel.r.left = rect_inout.left;
+        sel.r.top = rect_inout.top;
+        sel.r.width = rect_inout.width;
+        sel.r.height = rect_inout.height;
+        if (::ioctl(sub_fd.Get(), VIDIOC_SUBDEV_S_SELECTION, &sel) < 0) {
+            return errno ? errno : EIO;
+        }
+        rect_inout.left = sel.r.left;
+        rect_inout.top = sel.r.top;
+        rect_inout.width = sel.r.width;
+        rect_inout.height = sel.r.height;
+        return 0;
+    }
+
+    bool ConfigureMediaGraph(const std::string& media_dev, CapturePixelFormat fmt,
+                             uint32_t width, uint32_t height, uint32_t roi_y,
+                             std::string& err) override {
         // Bench-validated RP1-CFE Mira220 media graph (Software/camera-comparison/scripts/configure-cameras.sh).
         // Cache static per-media-device entity topology and collapse reset + links + 3 pad formats
         // into one media-ctl invocation to minimize preview <-> slave transition dead time.
+        if (width != kMira220Width || !ValidateMira220VerticalRoi(roi_y, height, &err)) {
+            if (err.empty()) err = "Invalid Mira220 width/ROI geometry";
+            return false;
+        }
         if (media_dev.empty()) return true;
         auto cache_it = media_info_cache_.find(media_dev);
         if (cache_it == media_info_cache_.end()) {
@@ -330,9 +382,11 @@ public:
         }
         const MediaMiraInfo& info = cache_it->second;
         video_to_subdev_[info.video_dev] = info.subdev;
+        video_to_roi_y_[info.video_dev] = roi_y;
 
         const std::string mbus = (fmt == CapturePixelFormat::kRaw12P) ? "Y12_1X12" : "Y8_1X8";
-        const std::string fmt_spec = "fmt:" + mbus + "/1600x1400 field:none";
+        const std::string fmt_spec =
+            "fmt:" + mbus + "/" + std::to_string(width) + "x" + std::to_string(height) + " field:none";
         const std::string cmd =
             "media-ctl -d " + media_dev +
             " -r"
@@ -345,6 +399,32 @@ public:
             media_info_cache_.erase(cache_it);
             err = "media-ctl step failed on " + media_dev + ": " + cmd;
             return false;
+        }
+        // When vertical ROI is active, confirm the subdev crop survived format propagation intact.
+        if (roi_y != 0u || height != kMira220Height) {
+            ScopedFd sub_fd(::open(info.subdev.c_str(), O_RDWR | O_CLOEXEC));
+            if (sub_fd.Get() < 0) {
+                err = "Failed opening sensor subdev " + info.subdev + " for crop readback: " + std::strerror(errno);
+                return false;
+            }
+            struct v4l2_subdev_selection gsel{};
+            gsel.which = V4L2_SUBDEV_FORMAT_ACTIVE;
+            gsel.pad = 0;
+            gsel.target = V4L2_SEL_TGT_CROP;
+            if (::ioctl(sub_fd.Get(), VIDIOC_SUBDEV_G_SELECTION, &gsel) < 0) {
+                err = "VIDIOC_SUBDEV_G_SELECTION failed on " + info.subdev + ": " + std::strerror(errno);
+                return false;
+            }
+            if (gsel.r.left != static_cast<int32_t>(kMira220PixelArrayLeft) ||
+                gsel.r.top != static_cast<int32_t>(kMira220PixelArrayTop + roi_y) ||
+                gsel.r.width != width ||
+                gsel.r.height != height) {
+                err = "Sensor subdev crop drifted after media-ctl format propagation on " + info.subdev +
+                      " (got top=" + std::to_string(gsel.r.top) + " h=" + std::to_string(gsel.r.height) +
+                      ", expected top=" + std::to_string(kMira220PixelArrayTop + roi_y) +
+                      " h=" + std::to_string(height) + ")";
+                return false;
+            }
         }
         return true;
     }
@@ -390,6 +470,8 @@ public:
 
         st.width = vfmt.fmt.pix.width;
         st.height = vfmt.fmt.pix.height;
+        auto roi_it = video_to_roi_y_.find(video_dev);
+        st.roi_y = (roi_it != video_to_roi_y_.end()) ? roi_it->second : 0u;
         st.bytes_per_line = vfmt.fmt.pix.bytesperline;
         st.fmt = fmt;
         st.buffers.resize(req.count);
@@ -544,6 +626,7 @@ public:
 
         out.width = st.width;
         out.height = st.height;
+        out.roi_y = st.roi_y;
         out.bytes_per_line = st.bytes_per_line;
         out.bytes_used = buf.bytesused;
         out.format = st.fmt;
@@ -585,13 +668,18 @@ public:
 private:
     std::unordered_map<std::string, StreamState> streams_;
     std::unordered_map<std::string, std::string> video_to_subdev_;
+    std::unordered_map<std::string, uint32_t> video_to_roi_y_;
     std::unordered_map<std::string, MediaMiraInfo> media_info_cache_;
 };
 #endif
 
 class StubFailClosedV4L2Ops final : public IV4L2DeviceOps {
 public:
-    bool ConfigureMediaGraph(const std::string&, CapturePixelFormat, std::string& err) override {
+    int SetSensorCropSelection(const std::string&, SubdevCropRect&) override {
+        return ENOTTY;
+    }
+    bool ConfigureMediaGraph(const std::string&, CapturePixelFormat,
+                             uint32_t, uint32_t, uint32_t, std::string& err) override {
         err = "Linux V4L2 backend unavailable on this platform";
         return false;
     }
@@ -735,15 +823,109 @@ bool V4L2Mira220Backend::DiscoverDualMira220Witnesses(
 #endif
 }
 
+bool ValidateMira220VerticalRoi(uint32_t roi_y, uint32_t roi_h, std::string* err) {
+    if (roi_h < kMira220MinRoiHeight || roi_h > kMira220Height ||
+        (roi_h % kMira220RoiHeightStep) != 0u) {
+        if (err) {
+            *err = "Invalid Mira220 roi_h=" + std::to_string(roi_h) +
+                   " (must be in [64, 1400] and divisible by 4)";
+        }
+        return false;
+    }
+    if ((roi_y % kMira220RoiYStep) != 0u) {
+        if (err) {
+            *err = "Invalid Mira220 roi_y=" + std::to_string(roi_y) + " (must be even)";
+        }
+        return false;
+    }
+    if (static_cast<uint64_t>(roi_y) + static_cast<uint64_t>(roi_h) > kMira220Height) {
+        if (err) {
+            *err = "Invalid Mira220 vertical ROI: roi_y (" + std::to_string(roi_y) +
+                   ") + roi_h (" + std::to_string(roi_h) + ") exceeds 1400";
+        }
+        return false;
+    }
+    return true;
+}
+
+bool V4L2Mira220Backend::SetVerticalRoi(uint32_t roi_y, uint32_t roi_h, std::string* err) {
+    return SetVerticalRoi(roi_y, roi_y, roi_h, err);
+}
+
+bool V4L2Mira220Backend::SetVerticalRoi(uint32_t cam0_roi_y, uint32_t cam1_roi_y, uint32_t roi_h, std::string* err) {
+    if (!ValidateMira220VerticalRoi(cam0_roi_y, roi_h, err) ||
+        !ValidateMira220VerticalRoi(cam1_roi_y, roi_h, err)) {
+        return false;
+    }
+    roi_h_ = roi_h;
+    cam0_roi_y_ = cam0_roi_y;
+    cam1_roi_y_ = cam1_roi_y;
+    return true;
+}
+
+bool V4L2Mira220Backend::ConfigureCameraMediaAndCrop(
+    const PhysicalCameraWitness& cam,
+    CapturePixelFormat fmt,
+    uint32_t roi_y,
+    std::string& error_out) {
+
+    if (!ValidateMira220VerticalRoi(roi_y, roi_h_, &error_out)) {
+        return false;
+    }
+    const bool is_default_full = (roi_y == 0u && roi_h_ == kMira220Height);
+    SubdevCropRect rect{};
+    rect.left = static_cast<int32_t>(kMira220PixelArrayLeft);
+    rect.top = static_cast<int32_t>(kMira220PixelArrayTop + roi_y);
+    rect.width = kMira220Width;
+    rect.height = roi_h_;
+
+    const int rc = v4l2_ops_->SetSensorCropSelection(cam.media_device, rect);
+    if (rc != 0) {
+        if (!(is_default_full && (rc == ENOTTY || rc == EINVAL))) {
+            error_out = "VIDIOC_SUBDEV_S_SELECTION failed on " + cam.media_device +
+                        " (roi_y=" + std::to_string(roi_y) + ", roi_h=" + std::to_string(roi_h_) +
+                        ", errno=" + std::to_string(rc) +
+                        "; patched mira220.ko with .set_selection is required for vertical ROI)";
+            return false;
+        }
+    } else if (!is_default_full) {
+        if (rect.left != static_cast<int32_t>(kMira220PixelArrayLeft) ||
+            rect.top != static_cast<int32_t>(kMira220PixelArrayTop + roi_y) ||
+            rect.width != kMira220Width ||
+            rect.height != roi_h_) {
+            error_out = "VIDIOC_SUBDEV_S_SELECTION returned mismatched crop rectangle on " +
+                        cam.media_device + " (got top=" + std::to_string(rect.top) +
+                        " height=" + std::to_string(rect.height) + ", expected top=" +
+                        std::to_string(kMira220PixelArrayTop + roi_y) +
+                        " height=" + std::to_string(roi_h_) + ")";
+            return false;
+        }
+    }
+
+    return v4l2_ops_->ConfigureMediaGraph(cam.media_device, fmt, kMira220Width, roi_h_, roi_y, error_out);
+}
+
 bool V4L2Mira220Backend::ValidateBufferMeta(
     const V4L2BufferMeta& meta,
     CapturePixelFormat expected_fmt,
     bool has_prev_seq,
     uint32_t prev_seq,
-    std::string& error_out) {
+    std::string& error_out,
+    uint32_t expected_height) {
 
-    if (meta.width != kMira220Width || meta.height != kMira220Height) {
-        error_out = "Unexpected frame geometry (expected 1600x1400)";
+    if (!ValidateMira220VerticalRoi(0u, expected_height, &error_out)) {
+        return false;
+    }
+    if (meta.width != kMira220Width || meta.height != expected_height) {
+        error_out = "Unexpected frame geometry (expected " + std::to_string(kMira220Width) + "x" +
+                    std::to_string(expected_height) + ", got " + std::to_string(meta.width) + "x" +
+                    std::to_string(meta.height) + ")";
+        return false;
+    }
+    if ((meta.roi_y % kMira220RoiYStep) != 0u ||
+        static_cast<uint64_t>(meta.roi_y) + static_cast<uint64_t>(meta.height) > kMira220Height) {
+        error_out = "Invalid V4L2 buffer roi_y=" + std::to_string(meta.roi_y) +
+                    " for height=" + std::to_string(meta.height);
         return false;
     }
     if (meta.format != expected_fmt) {
@@ -755,7 +937,7 @@ bool V4L2Mira220Backend::ValidateBufferMeta(
         error_out = "Invalid bytesperline (must be >= expected and 16-byte aligned)";
         return false;
     }
-    const uint64_t min_bytes = static_cast<uint64_t>(meta.bytes_per_line) * static_cast<uint64_t>(meta.height);
+    const uint64_t min_bytes = static_cast<uint64_t>(meta.bytes_per_line) * static_cast<uint64_t>(expected_height);
     if (meta.bytes_used < min_bytes ||
         meta.payload.size() < min_bytes ||
         static_cast<uint64_t>(meta.bytes_used) > meta.payload.size()) {
@@ -827,7 +1009,11 @@ bool V4L2Mira220Backend::SwitchOneCameraToSlave(const PhysicalCameraWitness& cam
                          : " produced no warmup free-running frame before slave switch");
         return false;
     }
-    if (!ValidateBufferMeta(warmup, active_format_, false, 0, error_out)) return false;
+    if (!ValidateBufferMeta(warmup, active_format_, false, 0, error_out, roi_h_)) return false;
+    if (warmup.roi_y != ActiveRoiY(cam.role)) {
+        error_out = "Camera " + cam.video_device + " warmup roi_y disagrees with configured crop";
+        return false;
+    }
     has_seq_[idx] = true;
     last_seq_[idx] = warmup.sequence;
 
@@ -979,10 +1165,10 @@ bool V4L2Mira220Backend::EnterSlaveTriggeredMode(std::string& error_out) {
     slave_raw12_unpack_ = (shot_analogue_gain_ >= 2u);
     active_format_ = slave_raw12_unpack_ ? CapturePixelFormat::kRaw12P : CapturePixelFormat::kGrey8;
     uint32_t stride0 = 0, stride1 = 0;
-    if (!v4l2_ops_->ConfigureMediaGraph(cam0_.media_device, active_format_, error_out) ||
-        !v4l2_ops_->ConfigureMediaGraph(cam1_.media_device, active_format_, error_out) ||
-        !v4l2_ops_->OpenStream(cam0_.video_device, active_format_, kMira220Width, kMira220Height, stride0, error_out) ||
-        !v4l2_ops_->OpenStream(cam1_.video_device, active_format_, kMira220Width, kMira220Height, stride1, error_out)) {
+    if (!ConfigureCameraMediaAndCrop(cam0_, active_format_, cam0_roi_y_, error_out) ||
+        !ConfigureCameraMediaAndCrop(cam1_, active_format_, cam1_roi_y_, error_out) ||
+        !v4l2_ops_->OpenStream(cam0_.video_device, active_format_, kMira220Width, roi_h_, stride0, error_out) ||
+        !v4l2_ops_->OpenStream(cam1_.video_device, active_format_, kMira220Width, roi_h_, stride1, error_out)) {
         v4l2_ops_->CloseStream(cam0_.video_device);
         v4l2_ops_->CloseStream(cam1_.video_device);
         slave_raw12_unpack_ = false;
@@ -1031,22 +1217,22 @@ bool V4L2Mira220Backend::EnterFreeRunningMode(
     slave_raw12_unpack_ = false;
     active_format_ = format;
     uint32_t stride0 = 0, stride1 = 0;
-    if (!v4l2_ops_->ConfigureMediaGraph(cam0_.media_device, format, error_out) ||
-        !v4l2_ops_->ConfigureMediaGraph(cam1_.media_device, format, error_out) ||
-        !v4l2_ops_->OpenStream(cam0_.video_device, format, kMira220Width, kMira220Height, stride0, error_out) ||
-        !v4l2_ops_->OpenStream(cam1_.video_device, format, kMira220Width, kMira220Height, stride1, error_out)) {
+    if (!ConfigureCameraMediaAndCrop(cam0_, format, cam0_roi_y_, error_out) ||
+        !ConfigureCameraMediaAndCrop(cam1_, format, cam1_roi_y_, error_out) ||
+        !v4l2_ops_->OpenStream(cam0_.video_device, format, kMira220Width, roi_h_, stride0, error_out) ||
+        !v4l2_ops_->OpenStream(cam1_.video_device, format, kMira220Width, roi_h_, stride1, error_out)) {
         v4l2_ops_->CloseStream(cam0_.video_device);
         v4l2_ops_->CloseStream(cam1_.video_device);
         mode_ = CameraOperatingMode::kClosed;
         return false;
     }
 
-    // Exact Mira220 sensor-unit conversion (Software/camera-comparison/preview/exposure.py):
-    // row = 304 / 38.4 us, offset = 18.095 us, height = 1400, minimum_blank = 18, margin = 7
+    // Exact Mira220 sensor-unit conversion (mira220.c MIRA220_MIN_VBLANK_MARGIN = 11):
+    // row = 304 / 38.4 us, offset = 18.095 us, active height = roi_h_, minimum_blank = 18, margin = 11.
     const double row_us = 304.0 / 38.4;
     const double raw_lines = (static_cast<double>(exposure_us) - 18.095) / row_us;
     const uint32_t exposure_lines = static_cast<uint32_t>(std::max<double>(1.0, std::floor(raw_lines + 0.5)));
-    const int64_t needed_vblank = static_cast<int64_t>(exposure_lines) + 7 - static_cast<int64_t>(kMira220Height);
+    const int64_t needed_vblank = static_cast<int64_t>(exposure_lines) + 11 - static_cast<int64_t>(roi_h_);
     const uint32_t vblank = static_cast<uint32_t>(std::max<int64_t>(18, needed_vblank));
     if (!v4l2_ops_->SetFreeRunningExposure(cam0_.video_device, vblank, exposure_lines, analogue_gain, error_out) ||
         !v4l2_ops_->SetFreeRunningExposure(cam1_.video_device, vblank, exposure_lines, analogue_gain, error_out) ||
@@ -1143,16 +1329,25 @@ bool V4L2Mira220Backend::PollAndDequeue(CameraRole role, int timeout_ms, RawFram
         return true;  // Transport/device error surfaced immediately as invalid frame!
     }
     std::string err;
-    if (!ValidateBufferMeta(meta, active_format_, has_seq_[idx], last_seq_[idx], err)) {
+    const uint32_t active_roi_y = ActiveRoiY(role);
+    if (!ValidateBufferMeta(meta, active_format_, has_seq_[idx], last_seq_[idx], err, roi_h_)) {
         frame_out.valid = false;
         frame_out.error = err;
         return true;  // frame arrived, but integrity check failed -> caller triggers resync!
     }
+    if (meta.roi_y != active_roi_y) {
+        frame_out.valid = false;
+        frame_out.error = "Dequeued V4L2 buffer roi_y (" + std::to_string(meta.roi_y) +
+                          ") disagrees with active camera roi_y (" + std::to_string(active_roi_y) + ")";
+        return true;
+    }
+
     has_seq_[idx] = true;
     last_seq_[idx] = meta.sequence;
 
     frame_out.width = meta.width;
     frame_out.height = meta.height;
+    frame_out.roi_y = meta.roi_y;
     frame_out.sequence = meta.sequence;
     frame_out.timestamp_monotonic_ns = meta.timestamp_monotonic_ns;
     frame_out.tstamp_src = meta.tstamp_src;

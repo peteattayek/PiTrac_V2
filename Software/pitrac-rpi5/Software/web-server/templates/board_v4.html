@@ -5,16 +5,16 @@
 
 {% block content %}
 <div class="space-y-4">
-  <!-- Top Header + Live RP2354B Status Bar -->
+  <!-- Top Header + Compact RP2354B Status Bar + Persistent Advanced Toggle -->
   <div class="card bg-base-200 border border-base-300 shadow-sm">
-    <div class="card-body p-4">
+    <div class="card-body p-3 sm:p-4 space-y-2.5">
       <div class="flex flex-wrap items-center justify-between gap-2">
         <div>
-          <h1 class="text-xl font-bold flex items-center gap-2">
+          <h1 class="text-lg sm:text-xl font-bold flex items-center gap-2">
             <i data-lucide="circuit-board" class="w-5 h-5 text-primary"></i>
             PiTrac V2 — Board v4 (RP2354B) &amp; Dual Mira220
           </h1>
-          <p class="text-xs opacity-70">Least-privilege 3-user architecture: pitrac-boardd · pitrac-camd · pitrac-web</p>
+          <p class="text-xs opacity-70 v4-advanced-only hidden">Least-privilege 3-user architecture: pitrac-boardd · pitrac-camd · pitrac-web</p>
         </div>
         <div class="flex flex-wrap items-center gap-2">
           <span id="v4-conn-badge" class="badge badge-neutral gap-1">Checking board…</span>
@@ -26,325 +26,422 @@
           <button type="button" class="btn btn-xs btn-outline btn-warning" onclick="reconcileBoard()">
             Reconcile
           </button>
+          <label class="label cursor-pointer gap-1.5 py-0.5 px-2 rounded-btn border border-base-300 bg-base-100"
+                 title="Reveal engineering tuning, diagnostics CLI, strobe staircase, and firmware OTA">
+            <input type="checkbox" id="v4-advanced-toggle" class="toggle toggle-xs toggle-primary" onchange="onV4AdvancedToggle()" />
+            <span class="label-text text-xs font-semibold">Advanced</span>
+          </label>
         </div>
       </div>
 
-      <!-- Operator Token / PIN Bar (Tailscale/LAN access protection) -->
-      <div id="v4-auth-bar" class="flex flex-wrap items-center justify-between gap-2 bg-base-100 rounded-box px-3 py-2 border border-base-300 mt-2 text-xs">
-        <div class="flex items-center gap-2">
+      <!-- Operator Token / PIN Bar (auto-collapses once unlocked or when auth disabled) -->
+      <div id="v4-auth-bar" class="flex flex-wrap items-center justify-between gap-2 bg-base-100 rounded-box px-3 py-1.5 border border-base-300 text-xs">
+        <div class="flex flex-wrap items-center gap-2">
           <span class="font-semibold">Operator Auth:</span>
           <span id="v4-auth-badge" class="badge badge-outline badge-xs">Checking…</span>
-          <span class="opacity-70">Required for mutating controls over Tailscale/LAN (`PITRAC_OPERATOR_TOKEN` or `/etc/pitrac/operator.token`)</span>
+          <span id="v4-auth-hint" class="opacity-70">Required for mutating controls over Tailscale/LAN (`PITRAC_OPERATOR_TOKEN` or `/etc/pitrac/operator.token`)</span>
         </div>
         <div class="flex items-center gap-1.5">
-          <input type="password" id="v4-auth-token-input" placeholder="Enter Operator PIN / Token"
-                 class="input input-xs input-bordered font-mono w-48" autocomplete="off" />
-          <button type="button" class="btn btn-xs btn-primary" onclick="applyOperatorToken()">Unlock</button>
-          <button type="button" class="btn btn-xs btn-ghost" onclick="clearOperatorToken()">Lock</button>
+          <div id="v4-auth-input-wrap" class="flex items-center gap-1.5">
+            <input type="password" id="v4-auth-token-input" placeholder="Enter Operator PIN / Token"
+                   class="input input-xs input-bordered font-mono w-48" autocomplete="off" />
+            <button type="button" class="btn btn-xs btn-primary" onclick="applyOperatorToken()">Unlock</button>
+          </div>
+          <button type="button" id="v4-auth-expand-btn" class="btn btn-xs btn-ghost hidden" onclick="expandOperatorAuthInput()">Unlock / Change</button>
+          <button type="button" id="v4-auth-lock-btn" class="btn btn-xs btn-ghost" onclick="clearOperatorToken()">Lock</button>
         </div>
       </div>
 
-      <!-- Operational Gates & Halt Telemetry -->
-      <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 mt-3" id="v4-gates-grid">
-        <div class="stat bg-base-100 rounded-box p-3 border border-base-300">
-          <div class="stat-title text-xs">Diagnostics Gate</div>
-          <div class="stat-value text-base" id="gate-diag">—</div>
-          <div class="stat-desc text-xs" id="gate-lease">Lease: none</div>
-        </div>
-        <div class="stat bg-base-100 rounded-box p-3 border border-base-300">
+      <!-- Operational Gates & Halt Telemetry (Arm Gate always visible; bring-up tiles Advanced-only) -->
+      <div class="flex flex-wrap gap-2" id="v4-gates-grid">
+        <div class="stat bg-base-100 rounded-box p-2.5 border border-base-300 flex-1 min-w-[200px]">
           <div class="stat-title text-xs">Detected-Pass Dry / Live</div>
           <div class="stat-value text-base" id="gate-arm">—</div>
           <div class="stat-desc text-xs" id="gate-caps">Protocol —</div>
         </div>
-        <div class="stat bg-base-100 rounded-box p-3 border border-base-300">
+        <div class="stat bg-base-100 rounded-box p-2.5 border border-base-300 flex-1 min-w-[180px] v4-advanced-only hidden">
+          <div class="stat-title text-xs">Diagnostics Gate</div>
+          <div class="stat-value text-base" id="gate-diag">—</div>
+          <div class="stat-desc text-xs" id="gate-lease">Lease: none</div>
+        </div>
+        <div class="stat bg-base-100 rounded-box p-2.5 border border-base-300 flex-1 min-w-[180px] v4-advanced-only hidden">
           <div class="stat-title text-xs">Halt Telemetry (LINK_HIST)</div>
           <div class="stat-value text-base" id="v4-hist-summary">—</div>
           <div class="stat-desc text-xs" id="v4-hist-detail">Boots / Shutdowns / Faults</div>
         </div>
-        <div class="stat bg-base-100 rounded-box p-3 border border-base-300">
+        <div class="stat bg-base-100 rounded-box p-2.5 border border-base-300 flex-1 min-w-[180px] v4-advanced-only hidden">
           <div class="stat-title text-xs">Shutdown Hook (RPI5_ON)</div>
           <div class="stat-value text-base" id="v4-shutdown-verdict">—</div>
           <div class="stat-desc text-xs truncate" id="v4-shutdown-raw">Checking…</div>
         </div>
       </div>
 
-      <!-- Board v4 Shot Session (`pitrac-lm.service`) Controls -->
-      <div class="bg-base-100 rounded-box p-3 border border-base-300 mt-3 space-y-2">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex flex-wrap items-center gap-2 text-xs">
-            <span class="font-semibold">Shot Session (pitrac-lm):</span>
-            <span id="v4-lm-badge" class="badge badge-neutral badge-sm">Checking…</span>
-            <span id="v4-rig-badge" class="badge badge-outline badge-sm">Rig: —</span>
-          </div>
-          <div class="flex flex-wrap items-center gap-1.5">
-            <button type="button" class="btn btn-xs btn-success btn-outline" id="v4-lm-start-btn" onclick="controlPitracLm('start')">
-              Start LM
-            </button>
-            <button type="button" class="btn btn-xs btn-error btn-outline" id="v4-lm-stop-btn" onclick="controlPitracLm('stop')">
-              Stop LM
-            </button>
-            <button type="button" class="btn btn-xs btn-primary" id="v4-sess-apply-btn" onclick="saveV4SessionConfig(true)">
-              Save &amp; Restart LM
-            </button>
-          </div>
-        </div>
-        <div class="flex flex-wrap items-center gap-3 text-xs">
-          <label class="flex items-center gap-1">
-            Mode:
-            <select id="v4-sess-mode" class="select select-xs select-bordered font-mono">
-              <option value="standby">STANDBY</option>
-              <option value="dry">DRY (Detected Pass)</option>
-              <option value="live_once">LIVE once (wait for supervision)</option>
-              <option value="live">LIVE continuous (auto-rearm)</option>
-            </select>
-          </label>
-          <label class="flex items-center gap-1" title="P6 Ready-for-Hit tee-ball gate policy (p6_required is fail-closed default; mat_mark_bypass skips P6 for out-of-FOV tee experiments with >= 2 s post-shot cooldown)">
-            Ready Gate:
-            <select id="v4-sess-ready-gate" class="select select-xs select-bordered font-mono" onchange="updateV4ReadyGateBadge()">
-              <option value="p6_required" selected>P6 Required (Default)</option>
-              <option value="mat_mark_bypass">Mat-Mark Bypass (Out-of-FOV Tee Experiment)</option>
-            </select>
-          </label>
-          <span id="v4-ready-gate-badge" class="badge badge-warning badge-sm hidden"></span>
-          <label class="flex items-center gap-1" title="Native 1600 px X boundary of IR light sheet (0 = disabled)">
-            Sheet X (px):
-            <input type="number" id="v4-sess-sheet-x" value="0" min="0" max="1600" step="10"
-                   class="input input-xs input-bordered w-16 font-mono" />
-          </label>
-          <label class="flex items-center gap-1">
-            Tee Side:
-            <select id="v4-sess-tee-side" class="select select-xs select-bordered">
-              <option value="left" selected>Left</option>
-              <option value="right">Right</option>
-            </select>
-          </label>
-          <label class="flex items-center gap-1" title="Mira220 shot gain: 1 = native RAW8; 2..8 = native RAW12 (Y12P) black-subtracted linear digital gain (4x recommended for 9 A x 9-15 us)">
-            Gain:
-            <input type="number" id="v4-sess-gain" value="4" min="1" max="8" step="1"
-                   class="input input-xs input-bordered w-14 font-mono" />
-          </label>
-          <label class="flex items-center gap-1" title="IR light-sheet duty cycle (5..25 %, hard-capped at CR-12 25 % limit)">
-            Beam Duty:
-            <select id="v4-sess-beam-duty" class="select select-xs select-bordered font-mono">
-              <option value="25" selected>25% (Max)</option>
-              <option value="20">20%</option>
-              <option value="15">15%</option>
-              <option value="10">10%</option>
-              <option value="5">5% (Low)</option>
-            </select>
-          </label>
-          <label class="flex items-center gap-1" title="Opt-in idle sleep: after idle timeout, disarms LIVE strobe and drops light sheet to 5 % DRY standby; waving a club wakes the unit">
-            Idle Sleep (5% Wake):
-            <select id="v4-sess-idle-sleep" class="select select-xs select-bordered font-mono">
-              <option value="0" selected>Off</option>
-              <option value="300">5 min</option>
-              <option value="600">10 min</option>
-              <option value="900">15 min</option>
-            </select>
-          </label>
-        </div>
-        <div id="v4-wake-rearm-banner" class="alert alert-warning py-2 px-3 text-xs hidden">
-          <div class="flex flex-wrap items-center justify-between gap-2 w-full">
-            <span><strong>Woke from 5% standby:</strong> LIVE strobe was disarmed during sleep (session parked in STANDBY, no auto 9 A flash). Re-arm LIVE strobe via your supervised bench procedure, then click <em>Verify Live &amp; Restart LM</em>.</span>
-            <div class="flex items-center gap-1.5">
-              <button type="button" class="btn btn-xs btn-primary" id="v4-wake-verify-btn" onclick="verifyLiveAndRestartLm()">Verify Live &amp; Restart LM</button>
-              <button type="button" class="btn btn-xs btn-outline" onclick="dismissWakeBanner()">Dismiss</button>
-            </div>
-          </div>
-        </div>
-        <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-base-300/60 text-xs">
-          <div class="flex flex-wrap items-center gap-2">
-            <span class="font-semibold">Auto-Shutoff:</span>
-            <span id="v4-power-badge" class="badge badge-info badge-sm">Debug Stay-On</span>
-            <label class="label cursor-pointer gap-1.5 py-0" title="Keep Raspberry Pi powered on for remote bench testing (overrides 1-hr auto-shutoff)">
-              <input type="checkbox" id="v4-power-debug" class="checkbox checkbox-xs checkbox-warning" checked />
-              <span class="label-text text-xs">Debug / Stay-On</span>
-            </label>
-            <label class="label cursor-pointer gap-1.5 py-0" title="Pause idle auto-shutoff countdown while an SSH session is connected">
-              <input type="checkbox" id="v4-power-pause-ssh" class="checkbox checkbox-xs checkbox-primary" checked />
-              <span class="label-text text-xs">Pause on SSH</span>
-            </label>
-            <label class="flex items-center gap-1">
-              Idle Limit:
-              <select id="v4-power-timeout" class="select select-xs select-bordered font-mono">
-                <option value="3600" selected>1 hr</option>
-                <option value="1800">30 min</option>
-                <option value="7200">2 hr</option>
-                <option value="0">Off</option>
-              </select>
-            </label>
-          </div>
-          <div class="flex flex-wrap items-center gap-1.5">
-            <button type="button" class="btn btn-xs btn-outline" id="v4-power-reset-btn" onclick="resetPowerTimer()">Reset Timer</button>
-            <button type="button" class="btn btn-xs btn-secondary btn-outline" id="v4-power-save-btn" onclick="savePowerPolicy()">Save Power</button>
-          </div>
-        </div>
-        <div id="v4-sess-msg" class="text-xs font-mono opacity-75 hidden"></div>
-      </div>
-    </div>
-  </div>
-
-  <!-- Dual Mira220 Native V4L2 Live Preview, Focus & YOLO26 Alignment -->
-  <div class="card bg-base-200 border border-base-300 shadow-sm">
-    <div class="card-body p-4">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div>
-          <h2 class="text-lg font-semibold flex items-center gap-2">
-            <i data-lucide="camera" class="w-5 h-5 text-primary"></i>
-            Dual Mira220 Native V4L2 Preview &amp; YOLO26 Alignment
-          </h2>
-          <p class="text-xs opacity-70" id="v4-cam-status-line">Checking pitrac-camd…</p>
-        </div>
-        <div class="flex flex-wrap items-center gap-3">
-          <span id="v4-swap-badge" class="badge badge-outline text-xs" title="CAM0 should be Lower (level) and CAM1 Upper (-22°)">Roles: Normal</span>
-          <button type="button" class="btn btn-sm btn-outline gap-1" id="v4-swap-cams-btn" onclick="toggleSwapCameras()"
-                  title="Swap CAM0 (Lower) and CAM1 (Upper) physical port mapping without rewiring CSI cables">
-            <i data-lucide="arrow-left-right" class="w-4 h-4"></i> Swap CAM0 ↔ CAM1
-          </button>
-          <span id="v4-nir-badge" class="badge badge-outline text-xs">Ambient NIR: —</span>
-          <button type="button" class="btn btn-sm btn-outline gap-1" id="v4-nir-btn" onclick="checkAmbientNir()">
-            <i data-lucide="sun" class="w-4 h-4"></i> Check Ambient NIR
-          </button>
-          <label class="flex items-center gap-2 text-xs">
-            <span>Exposure:</span>
-            <input type="range" id="v4-exp-slider" min="1000" max="150000" step="1000" value="25000"
-                   class="range range-xs range-primary w-28" oninput="updateExpLabel()" />
-            <span id="v4-exp-label" class="font-mono w-14">25 ms</span>
-          </label>
-          <label class="label cursor-pointer gap-1.5 py-0">
-            <input type="checkbox" id="v4-yolo-toggle" class="checkbox checkbox-xs checkbox-primary" checked />
-            <span class="label-text text-xs">YOLO26 Overlay</span>
-          </label>
-          <button type="button" class="btn btn-sm btn-primary gap-1" id="v4-snap-btn" onclick="capturePreviewSnapshot()">
-            <i data-lucide="aperture" class="w-4 h-4"></i> Snapshot
-          </button>
-          <button type="button" class="btn btn-sm btn-outline gap-1" id="v4-live-btn" onclick="toggleAutoRefresh()">
-            <i data-lucide="play" class="w-4 h-4"></i> Live Preview
-          </button>
-        </div>
-      </div>
-      <div id="v4-nir-detail" class="text-xs font-mono opacity-80 hidden mt-1"></div>
-
-      <!-- Guarded Single-Flash Preview Controls -->
-      <div class="flex flex-wrap items-center justify-between gap-2 bg-base-100 rounded-box p-3 border border-base-300 mt-2">
-        <div class="flex flex-wrap items-center gap-3">
-          <label class="label cursor-pointer gap-2 py-0">
-            <input type="checkbox" id="v4-flash-confirm" class="checkbox checkbox-xs checkbox-warning" />
-            <span class="label-text text-xs font-medium">
-              Live 850 nm flash safety check: garage clear, no eyes in beam, heatsink verified
-            </span>
-          </label>
-          <label class="flex items-center gap-1 text-xs">
-            Target A:
-            <input type="number" id="v4-flash-amps" value="3.5" min="1.0" max="5.5" step="0.5"
-                   class="input input-xs input-bordered w-16 font-mono" />
-          </label>
-          <label class="flex items-center gap-1 text-xs">
-            Pulse µs:
-            <input type="number" id="v4-flash-us" value="50" min="15" max="80" step="5"
-                   class="input input-xs input-bordered w-16 font-mono" />
-          </label>
-        </div>
-        <button type="button" class="btn btn-sm btn-warning gap-1" id="v4-flash-btn" onclick="captureGuardedFlash()">
-          <i data-lucide="zap" class="w-4 h-4"></i> Single-Flash Ball Snapshot
+      <!-- Workspace Tab Bar -->
+      <div role="tablist" id="v4-tabs" class="tabs tabs-box bg-base-100 border border-base-300 p-1 w-fit">
+        <button type="button" role="tab" id="v4-tab-btn-session" data-tab="session"
+                class="tab tab-sm font-semibold gap-1.5 tab-active" aria-selected="true"
+                onclick="setV4ActiveTab('session')">
+          <i data-lucide="play-circle" class="w-4 h-4"></i> Session
+        </button>
+        <button type="button" role="tab" id="v4-tab-btn-calibration" data-tab="calibration"
+                class="tab tab-sm font-semibold gap-1.5" aria-selected="false"
+                onclick="setV4ActiveTab('calibration')">
+          <i data-lucide="grid-3x3" class="w-4 h-4"></i> Calibration
+        </button>
+        <button type="button" role="tab" id="v4-tab-btn-bench" data-tab="bench"
+                class="tab tab-sm font-semibold gap-1.5 hidden" aria-selected="false"
+                onclick="setV4ActiveTab('bench')">
+          <i data-lucide="wrench" class="w-4 h-4"></i> Bench &amp; Firmware
         </button>
       </div>
-      <div id="v4-flash-result" class="text-xs font-mono opacity-80 hidden"></div>
-
-      <!-- Real-Time Focus Edge Meter Bar (10-90% Slanted-Edge px Overlay) -->
-      <div class="flex flex-wrap items-center justify-between gap-2 bg-base-100 rounded-box px-3 py-2 border border-base-300 mt-2 text-xs">
-        <div class="flex flex-wrap items-center gap-2">
-          <label class="label cursor-pointer gap-1.5 py-0">
-            <input type="checkbox" id="v4-focus-toggle" class="checkbox checkbox-xs checkbox-info" checked onchange="onFocusOverlayToggle()" />
-            <span class="label-text text-xs font-semibold">Live Focus Edge Meter (10–90% px)</span>
-          </label>
-          <span class="opacity-70">Smaller px = sharper · drag across any black/white slanted edge</span>
-        </div>
-        <div class="flex flex-wrap items-center gap-1.5">
-          <button type="button" class="btn btn-xs btn-outline btn-warning" id="v4-focus-draw-near" onclick="setFocusDrawMode('near')">Draw NEAR</button>
-          <button type="button" class="btn btn-xs btn-outline btn-info" id="v4-focus-draw-far" onclick="setFocusDrawMode('far')">Draw FAR</button>
-          <button type="button" class="btn btn-xs btn-ghost" onclick="resetFocusBest()">Reset Best</button>
-          <button type="button" class="btn btn-xs btn-ghost" onclick="resetFocusBoxes()">Default Boxes</button>
-        </div>
-      </div>
-
-      <!-- 0° Yaw & Parallax Alignment Guide Bar -->
-      <div class="bg-base-100 rounded-box px-3 py-2 border border-base-300 mt-2 text-xs space-y-1.5">
-        <div class="flex flex-wrap items-center justify-between gap-2">
-          <div class="flex flex-wrap items-center gap-3">
-            <label class="label cursor-pointer gap-1.5 py-0">
-              <input type="checkbox" id="v4-align-toggle" class="checkbox checkbox-xs checkbox-success" onchange="onAlignGuideChange()" />
-              <span class="label-text text-xs font-semibold">0° Yaw Alignment Lines (Parallax)</span>
-            </label>
-            <label class="flex items-center gap-1">
-              Ref:
-              <select id="v4-align-frame" class="select select-xs select-bordered font-mono" onchange="onAlignGuideChange()">
-                <option value="world" selected>World 0° (HLA = 0°)</option>
-                <option value="cam0">Camera 0° (CAM0 sensor)</option>
-              </select>
-            </label>
-            <label class="flex items-center gap-1" title="Horizontal alignment plane height relative to CAM0 lens center (-5.6 cm ≈ mat surface, -3.5 cm ≈ ball on mat)">
-              Plane Z vs CAM0 (cm):
-              <input type="number" id="v4-align-z-cm" value="-5.6" min="-25" max="30" step="0.1"
-                     class="input input-xs input-bordered w-16 font-mono" oninput="onAlignGuideChange()" onchange="onAlignGuideChange()" />
-            </label>
-            <div class="flex items-center gap-1">
-              <button type="button" class="btn btn-xs btn-outline btn-error" id="v4-align-snap-ball" disabled
-                      onclick="snapAlignZToBall('center')">Snap Z → Ball</button>
-              <button type="button" class="btn btn-xs btn-outline btn-success" id="v4-align-snap-mat" disabled
-                      onclick="snapAlignZToBall('mat')">Snap Z → Mat</button>
-            </div>
-            <label class="label cursor-pointer gap-1.5 py-0">
-              <input type="checkbox" id="v4-align-sheet-toggle" class="checkbox checkbox-xs checkbox-warning" checked onchange="onAlignGuideChange()" />
-              <span class="label-text text-xs">+12° Sheet &amp; X-ticks</span>
-            </label>
-          </div>
-          <span id="v4-align-info" class="font-mono opacity-75">Loading stereo calibration…</span>
-        </div>
-        <div id="v4-align-ball-readout" class="font-mono text-xs opacity-80">
-          Stereo Ball 3D: take a Snapshot / Flash with ball detected in both CAM0 and CAM1 to lock Z.
-        </div>
-      </div>
-
-      <!-- Side-by-side CAM0 & CAM1 Viewport -->
-      <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-2">
-        <div class="bg-base-100 rounded-box p-3 border border-base-300">
-          <div class="flex items-center justify-between text-xs mb-1">
-            <span class="font-semibold">CAM0 <span class="opacity-70 font-normal">(Lower / Level)</span> <span id="cam0-dev" class="opacity-60 font-mono"></span></span>
-            <span id="cam0-metrics" class="font-mono opacity-80">Waiting for capture…</span>
-          </div>
-          <div class="relative aspect-[8/7] bg-black rounded overflow-hidden flex items-center justify-center">
-            <img id="cam0-img" src="/images/v4_live_cam0_ball.png" alt="CAM0 preview"
-                 class="w-full h-full object-contain select-none"
-                 onerror="this.style.opacity='0.2'" onload="this.style.opacity='1'; updateFocusOverlay('cam0')" />
-            <canvas id="cam0-focus-canvas" width="1600" height="1400"
-                    class="absolute inset-0 w-full h-full pointer-events-none"></canvas>
-          </div>
-          <div id="cam0-yolo" class="text-xs font-mono mt-1 opacity-80"></div>
-        </div>
-
-        <div class="bg-base-100 rounded-box p-3 border border-base-300">
-          <div class="flex items-center justify-between text-xs mb-1">
-            <span class="font-semibold">CAM1 <span class="opacity-70 font-normal">(Upper / -22°)</span> <span id="cam1-dev" class="opacity-60 font-mono"></span></span>
-            <span id="cam1-metrics" class="font-mono opacity-80">Waiting for capture…</span>
-          </div>
-          <div class="relative aspect-[8/7] bg-black rounded overflow-hidden flex items-center justify-center">
-            <img id="cam1-img" src="/images/v4_live_cam1_ball.png" alt="CAM1 preview"
-                 class="w-full h-full object-contain select-none"
-                 onerror="this.style.opacity='0.2'" onload="this.style.opacity='1'; updateFocusOverlay('cam1')" />
-            <canvas id="cam1-focus-canvas" width="1600" height="1400"
-                    class="absolute inset-0 w-full h-full pointer-events-none"></canvas>
-          </div>
-          <div id="cam1-yolo" class="text-xs font-mono mt-1 opacity-80"></div>
-        </div>
-      </div>
     </div>
   </div>
 
-  <!-- Interactive M5a RAW12 ChArUco Calibration & Safe Diagnostics Row -->
-  <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-    <!-- M5a/M6 Guided RAW12 ChArUco Video Calibration, 5x4 FOV Heatmap & Unified Solve All -->
-    <div class="card bg-base-200 border border-base-300 shadow-sm lg:col-span-2">
+  <!-- Workspace Flex Container: Session(order-1) -> Shared Preview(order-2) -> Calibration(order-3) -> Bench(order-4) -->
+  <div id="v4-workspace" class="flex flex-col gap-4">
+
+    <!-- TAB 1: Unified Session & LIVE Control Card -->
+    <div id="v4-panel-session" role="tabpanel" class="order-1">
+      <div class="card bg-base-200 border border-base-300 shadow-sm">
+        <div class="card-body p-4 space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-2 text-xs">
+              <span class="text-base font-semibold">Shot Session &amp; LIVE Control</span>
+              <span id="v4-lm-badge" class="badge badge-neutral badge-sm">Checking…</span>
+              <span id="v4-rig-badge" class="badge badge-outline badge-sm">Rig: —</span>
+              <span id="v4-ready-gate-badge" class="badge badge-warning badge-sm hidden"></span>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button type="button" class="btn btn-sm btn-success btn-outline" id="v4-lm-start-btn" onclick="controlPitracLm('start')">
+                Start LM
+              </button>
+              <button type="button" class="btn btn-sm btn-error" id="v4-lm-stop-btn" onclick="controlPitracLm('stop')">
+                Stop LM &amp; Disarm
+              </button>
+              <button type="button" class="btn btn-sm btn-primary" id="v4-sess-apply-btn" onclick="saveV4SessionConfig(true)">
+                Save &amp; Restart LM
+              </button>
+            </div>
+          </div>
+
+          <!-- Core Session Controls (always visible) -->
+          <div class="flex flex-wrap items-center gap-3 text-xs bg-base-100 rounded-box p-3 border border-base-300">
+            <label class="flex items-center gap-1">
+              Mode:
+              <select id="v4-sess-mode" class="select select-xs select-bordered font-mono">
+                <option value="standby">STANDBY</option>
+                <option value="dry">DRY (Detected Pass)</option>
+                <option value="live_once">LIVE once (wait for supervision)</option>
+                <option value="live">LIVE continuous (auto-rearm)</option>
+              </select>
+            </label>
+            <label class="flex items-center gap-1">
+              Tee Side:
+              <select id="v4-sess-tee-side" class="select select-xs select-bordered">
+                <option value="left" selected>Left</option>
+                <option value="right">Right</option>
+              </select>
+            </label>
+            <label class="flex items-center gap-1" title="Opt-in idle sleep: after idle timeout, disarms LIVE strobe and drops light sheet to 5 % DRY standby; waving a club wakes the unit">
+              Idle Sleep (5% Wake):
+              <select id="v4-sess-idle-sleep" class="select select-xs select-bordered font-mono">
+                <option value="0" selected>Off</option>
+                <option value="300">5 min</option>
+                <option value="600">10 min</option>
+                <option value="900">15 min</option>
+              </select>
+            </label>
+          </div>
+
+          <!-- Advanced Engineering Tuning Row (Advanced: ON) -->
+          <div id="v4-session-advanced-row" class="flex flex-wrap items-center gap-3 text-xs bg-base-100 rounded-box p-3 border border-base-300 v4-advanced-only hidden">
+            <span class="font-semibold opacity-75">Engineering Tuning:</span>
+            <label class="flex items-center gap-1" title="P6 Ready-for-Hit tee-ball gate policy (p6_required is fail-closed default; mat_mark_bypass skips P6 for out-of-FOV tee experiments with >= 2 s post-shot cooldown)">
+              Ready Gate:
+              <select id="v4-sess-ready-gate" class="select select-xs select-bordered font-mono" onchange="updateV4ReadyGateBadge()">
+                <option value="p6_required" selected>P6 Required (Default)</option>
+                <option value="mat_mark_bypass">Mat-Mark Bypass (Out-of-FOV Tee Experiment)</option>
+              </select>
+            </label>
+            <label class="flex items-center gap-1" title="Native 1600 px X boundary of IR light sheet (0 = disabled)">
+              Sheet X (px):
+              <input type="number" id="v4-sess-sheet-x" value="0" min="0" max="1600" step="10"
+                     class="input input-xs input-bordered w-16 font-mono" />
+            </label>
+            <label class="flex items-center gap-1" title="Mira220 shot gain: 1 = native RAW8; 2..8 = native RAW12 (Y12P) black-subtracted linear digital gain (4x recommended for 9 A x 9-15 us)">
+              Gain:
+              <input type="number" id="v4-sess-gain" value="4" min="1" max="8" step="1"
+                     class="input input-xs input-bordered w-14 font-mono" />
+            </label>
+            <label class="flex items-center gap-1" title="IR light-sheet duty cycle (5..25 %, hard-capped at CR-12 25 % limit)">
+              Beam Duty:
+              <select id="v4-sess-beam-duty" class="select select-xs select-bordered font-mono">
+                <option value="25" selected>25% (Max)</option>
+                <option value="20">20%</option>
+                <option value="15">15%</option>
+                <option value="10">10%</option>
+                <option value="5">5% (Low)</option>
+              </select>
+            </label>
+          </div>
+
+          <div id="v4-wake-rearm-banner" class="alert alert-warning py-2 px-3 text-xs hidden">
+            <div class="flex flex-wrap items-center justify-between gap-2 w-full">
+              <span><strong>Woke from 5% standby:</strong> LIVE strobe was disarmed during sleep (session parked in STANDBY, no auto 9 A flash). Re-arm LIVE strobe via your supervised bench procedure, then click <em>Verify Live &amp; Restart LM</em>.</span>
+              <div class="flex items-center gap-1.5">
+                <button type="button" class="btn btn-xs btn-primary" id="v4-wake-verify-btn" onclick="verifyLiveAndRestartLm()">Verify Live &amp; Restart LM</button>
+                <button type="button" class="btn btn-xs btn-outline" onclick="dismissWakeBanner()">Dismiss</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Auto-Shutoff Power Policy (controls Advanced-only; countdown badge stays visible when actively counting down) -->
+          <div id="v4-power-bar" class="flex flex-wrap items-center justify-between gap-2 bg-base-100 rounded-box px-3 py-2 border border-base-300 text-xs hidden">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="font-semibold">Auto-Shutoff:</span>
+              <span id="v4-power-badge" class="badge badge-info badge-sm">Debug Stay-On</span>
+              <div id="v4-power-advanced-controls" class="flex flex-wrap items-center gap-2 v4-advanced-only hidden">
+                <label class="label cursor-pointer gap-1.5 py-0" title="Keep Raspberry Pi powered on for remote bench testing (overrides 1-hr auto-shutoff)">
+                  <input type="checkbox" id="v4-power-debug" class="checkbox checkbox-xs checkbox-warning" checked />
+                  <span class="label-text text-xs">Debug / Stay-On</span>
+                </label>
+                <label class="label cursor-pointer gap-1.5 py-0" title="Pause idle auto-shutoff countdown while an SSH session is connected">
+                  <input type="checkbox" id="v4-power-pause-ssh" class="checkbox checkbox-xs checkbox-primary" checked />
+                  <span class="label-text text-xs">Pause on SSH</span>
+                </label>
+                <label class="flex items-center gap-1">
+                  Idle Limit:
+                  <select id="v4-power-timeout" class="select select-xs select-bordered font-mono">
+                    <option value="3600" selected>1 hr</option>
+                    <option value="1800">30 min</option>
+                    <option value="7200">2 hr</option>
+                    <option value="0">Off</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button type="button" class="btn btn-xs btn-outline v4-advanced-only hidden" id="v4-power-reset-btn" onclick="resetPowerTimer()">Reset Timer</button>
+              <button type="button" class="btn btn-xs btn-secondary btn-outline v4-advanced-only hidden" id="v4-power-save-btn" onclick="savePowerPolicy()">Save Power</button>
+            </div>
+          </div>
+
+          <div id="v4-sess-msg" class="text-xs font-mono opacity-75 hidden"></div>
+
+          <!-- Supervised LIVE Session Controls (Core) -->
+          <div class="bg-base-100 rounded-box p-3 border border-base-300 space-y-3">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <label class="label cursor-pointer justify-start gap-2 py-0">
+                <input type="checkbox" id="v4-cal-confirm" class="checkbox checkbox-xs checkbox-warning" />
+                <span class="label-text text-xs font-medium">
+                  Live 850 nm calibration safety check: garage clear, no eyes in beam, heatsink verified, GPIO27=0
+                </span>
+              </label>
+              <label class="flex items-center gap-1 text-xs v4-advanced-only hidden">
+                Target A:
+                <input type="number" id="v4-cal-amps" value="9.0" min="2.0" max="9.0" step="0.5"
+                       class="input input-xs input-bordered w-16 font-mono" />
+              </label>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-base-300">
+              <div class="space-y-2">
+                <strong class="text-xs uppercase tracking-wide">Continuous LIVE Session (Auto-Rearm)</strong>
+                <p class="text-xs opacity-75">Calibrates 9 A, syncs Beam Duty &amp; Ready Gate, starts <code>pitrac-lm</code> in continuous auto-rearm, and disarms LIVE on Stop LM &amp; Disarm. Check physical J7 green LED before swinging.</p>
+                <div class="flex flex-wrap gap-2">
+                  <button type="button" class="btn btn-sm btn-error" id="v4-live-session-btn"
+                          onclick="startLiveContinuousSession()">Calibrate &amp; Start LIVE Auto-Rearm</button>
+                </div>
+                <pre id="v4-live-session-result" class="text-xs font-mono whitespace-pre-wrap"></pre>
+              </div>
+              <div class="space-y-2 md:border-l md:border-base-300 md:pl-3">
+                <strong class="text-xs uppercase tracking-wide">Supervised LIVE once</strong>
+                <p id="v4-once-status" class="text-xs">Select LIVE once and start the LM to prepare the cameras. No automatic arm.</p>
+                <div class="flex flex-wrap gap-2">
+                  <button type="button" class="btn btn-sm btn-warning" id="v4-once-calibrate" disabled
+                          onclick="runLiveOnce('calibrate')">Calibrate for one shot</button>
+                  <button type="button" class="btn btn-sm btn-error" id="v4-once-confirm" disabled
+                          onclick="runLiveOnce('confirm')">Arm one shot</button>
+                </div>
+                <p class="text-xs opacity-75">Calibration emits IR and holds LIVE for up to 30 s for a separate confirmation. No automatic rearm. Use Stop LM &amp; Disarm to cancel. Never swing on a browser indication alone.</p>
+                <pre id="v4-once-result" class="text-xs whitespace-pre-wrap"></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SHARED CARD: Dual Mira220 Native V4L2 Preview (visible on Session [below] and Calibration [top]; hidden on Bench) -->
+    <div id="v4-preview-card" class="card bg-base-200 border border-base-300 shadow-sm order-2">
+      <div class="card-body p-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-lg font-semibold flex items-center gap-2">
+              <i data-lucide="camera" class="w-5 h-5 text-primary"></i>
+              Dual Mira220 Native V4L2 Preview &amp; YOLO26 Alignment
+            </h2>
+            <p class="text-xs opacity-70" id="v4-cam-status-line">Checking pitrac-camd…</p>
+          </div>
+          <div class="flex flex-wrap items-center gap-3">
+            <div id="v4-preview-swap-wrap" class="flex flex-wrap items-center gap-2 hidden">
+              <span id="v4-swap-badge" class="badge badge-outline text-xs" title="CAM0 should be Lower (level) and CAM1 Upper (-22°)">Roles: Normal</span>
+              <button type="button" class="btn btn-sm btn-outline gap-1" id="v4-swap-cams-btn" onclick="toggleSwapCameras()"
+                      title="Swap CAM0 (Lower) and CAM1 (Upper) physical port mapping without rewiring CSI cables">
+                <i data-lucide="arrow-left-right" class="w-4 h-4"></i> Swap CAM0 ↔ CAM1
+              </button>
+            </div>
+            <div id="v4-preview-nir-wrap" class="flex flex-wrap items-center gap-2 hidden">
+              <span id="v4-nir-badge" class="badge badge-outline text-xs">Ambient NIR: —</span>
+              <button type="button" class="btn btn-sm btn-outline gap-1" id="v4-nir-btn" onclick="checkAmbientNir()">
+                <i data-lucide="sun" class="w-4 h-4"></i> Check Ambient NIR
+              </button>
+            </div>
+            <label id="v4-preview-exp-wrap" class="flex items-center gap-2 text-xs hidden">
+              <span>Exposure:</span>
+              <input type="range" id="v4-exp-slider" min="1000" max="150000" step="1000" value="25000"
+                     class="range range-xs range-primary w-28" oninput="updateExpLabel()" />
+              <span id="v4-exp-label" class="font-mono w-14">25 ms</span>
+            </label>
+            <label id="v4-preview-yolo-wrap" class="label cursor-pointer gap-1.5 py-0">
+              <input type="checkbox" id="v4-yolo-toggle" class="checkbox checkbox-xs checkbox-primary" checked />
+              <span class="label-text text-xs">YOLO26 Overlay</span>
+            </label>
+            <button type="button" class="btn btn-sm btn-primary gap-1" id="v4-snap-btn" onclick="capturePreviewSnapshot()">
+              <i data-lucide="aperture" class="w-4 h-4"></i> Snapshot
+            </button>
+            <button type="button" class="btn btn-sm btn-outline gap-1" id="v4-live-btn" onclick="toggleAutoRefresh()">
+              <i data-lucide="play" class="w-4 h-4"></i> Live Preview
+            </button>
+          </div>
+        </div>
+        <div id="v4-preview-nir-detail-wrap" class="hidden">
+          <div id="v4-nir-detail" class="text-xs font-mono opacity-80 hidden mt-1"></div>
+        </div>
+
+        <!-- Guarded Single-Flash Preview Controls (Session Advanced: ON, or Calibration Advanced: ON) -->
+        <div id="v4-preview-flash-wrap" class="v4-advanced-only hidden space-y-1">
+          <div class="flex flex-wrap items-center justify-between gap-2 bg-base-100 rounded-box p-3 border border-base-300 mt-2">
+            <div class="flex flex-wrap items-center gap-3">
+              <label class="label cursor-pointer gap-2 py-0">
+                <input type="checkbox" id="v4-flash-confirm" class="checkbox checkbox-xs checkbox-warning" />
+                <span class="label-text text-xs font-medium">
+                  Live 850 nm flash safety check: garage clear, no eyes in beam, heatsink verified
+                </span>
+              </label>
+              <label class="flex items-center gap-1 text-xs">
+                Target A:
+                <input type="number" id="v4-flash-amps" value="3.5" min="1.0" max="5.5" step="0.5"
+                       class="input input-xs input-bordered w-16 font-mono" />
+              </label>
+              <label class="flex items-center gap-1 text-xs">
+                Pulse µs:
+                <input type="number" id="v4-flash-us" value="50" min="15" max="80" step="5"
+                       class="input input-xs input-bordered w-16 font-mono" />
+              </label>
+            </div>
+            <button type="button" class="btn btn-sm btn-warning gap-1" id="v4-flash-btn" onclick="captureGuardedFlash()">
+              <i data-lucide="zap" class="w-4 h-4"></i> Single-Flash Ball Snapshot
+            </button>
+          </div>
+          <div id="v4-flash-result" class="text-xs font-mono opacity-80 hidden"></div>
+        </div>
+
+        <!-- Real-Time Focus Edge Meter Bar (Calibration tab only) -->
+        <div id="v4-preview-focus-bar" class="flex flex-wrap items-center justify-between gap-2 bg-base-100 rounded-box px-3 py-2 border border-base-300 mt-2 text-xs hidden">
+          <div class="flex flex-wrap items-center gap-2">
+            <label class="label cursor-pointer gap-1.5 py-0">
+              <input type="checkbox" id="v4-focus-toggle" class="checkbox checkbox-xs checkbox-info" checked onchange="onFocusOverlayToggle()" />
+              <span class="label-text text-xs font-semibold">Live Focus Edge Meter (10–90% px)</span>
+            </label>
+            <span class="opacity-70">Smaller px = sharper · drag across any black/white slanted edge</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5">
+            <button type="button" class="btn btn-xs btn-outline btn-warning" id="v4-focus-draw-near" onclick="setFocusDrawMode('near')">Draw NEAR</button>
+            <button type="button" class="btn btn-xs btn-outline btn-info" id="v4-focus-draw-far" onclick="setFocusDrawMode('far')">Draw FAR</button>
+            <button type="button" class="btn btn-xs btn-ghost" onclick="resetFocusBest()">Reset Best</button>
+            <button type="button" class="btn btn-xs btn-ghost" onclick="resetFocusBoxes()">Default Boxes</button>
+          </div>
+        </div>
+
+        <!-- 0° Yaw & Parallax Alignment Guide Bar (Calibration tab only) -->
+        <div id="v4-preview-align-bar" class="bg-base-100 rounded-box px-3 py-2 border border-base-300 mt-2 text-xs space-y-1.5 hidden">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-3">
+              <label class="label cursor-pointer gap-1.5 py-0">
+                <input type="checkbox" id="v4-align-toggle" class="checkbox checkbox-xs checkbox-success" onchange="onAlignGuideChange()" />
+                <span class="label-text text-xs font-semibold">0° Yaw Alignment Lines (Parallax)</span>
+              </label>
+              <label class="flex items-center gap-1">
+                Ref:
+                <select id="v4-align-frame" class="select select-xs select-bordered font-mono" onchange="onAlignGuideChange()">
+                  <option value="world" selected>World 0° (HLA = 0°)</option>
+                  <option value="cam0">Camera 0° (CAM0 sensor)</option>
+                </select>
+              </label>
+              <label class="flex items-center gap-1" title="Horizontal alignment plane height relative to CAM0 lens center (-5.6 cm ≈ mat surface, -3.5 cm ≈ ball on mat)">
+                Plane Z vs CAM0 (cm):
+                <input type="number" id="v4-align-z-cm" value="-5.6" min="-25" max="30" step="0.1"
+                       class="input input-xs input-bordered w-16 font-mono" oninput="onAlignGuideChange()" onchange="onAlignGuideChange()" />
+              </label>
+              <div class="flex items-center gap-1">
+                <button type="button" class="btn btn-xs btn-outline btn-error" id="v4-align-snap-ball" disabled
+                        onclick="snapAlignZToBall('center')">Snap Z → Ball</button>
+                <button type="button" class="btn btn-xs btn-outline btn-success" id="v4-align-snap-mat" disabled
+                        onclick="snapAlignZToBall('mat')">Snap Z → Mat</button>
+              </div>
+              <label class="label cursor-pointer gap-1.5 py-0">
+                <input type="checkbox" id="v4-align-sheet-toggle" class="checkbox checkbox-xs checkbox-warning" checked onchange="onAlignGuideChange()" />
+                <span class="label-text text-xs">+12° Sheet &amp; X-ticks</span>
+              </label>
+            </div>
+            <span id="v4-align-info" class="font-mono opacity-75">Loading stereo calibration…</span>
+          </div>
+          <div id="v4-align-ball-readout" class="font-mono text-xs opacity-80">
+            Stereo Ball 3D: take a Snapshot / Flash with ball detected in both CAM0 and CAM1 to lock Z.
+          </div>
+        </div>
+
+        <!-- Side-by-side CAM0 & CAM1 Viewport -->
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-2">
+          <div class="bg-base-100 rounded-box p-3 border border-base-300">
+            <div class="flex items-center justify-between text-xs mb-1">
+              <span class="font-semibold">CAM0 <span class="opacity-70 font-normal">(Lower / Level)</span> <span id="cam0-dev" class="opacity-60 font-mono"></span></span>
+              <span id="cam0-metrics" class="font-mono opacity-80">Waiting for capture…</span>
+            </div>
+            <div class="relative aspect-[8/7] bg-black rounded overflow-hidden flex items-center justify-center">
+              <img id="cam0-img" src="/images/v4_live_cam0_ball.png" alt="CAM0 preview"
+                   class="w-full h-full object-contain select-none"
+                   onerror="this.style.opacity='0.2'" onload="this.style.opacity='1'; updateFocusOverlay('cam0')" />
+              <!-- Match the centered, object-contain image, not the 8:7 letterbox. -->
+              <canvas id="cam0-focus-canvas" width="1600" height="1400"
+                      class="absolute w-full pointer-events-none"
+                      style="height:auto; top:50%; transform:translateY(-50%)"></canvas>
+            </div>
+            <div id="cam0-yolo" class="text-xs font-mono mt-1 opacity-80"></div>
+          </div>
+
+          <div class="bg-base-100 rounded-box p-3 border border-base-300">
+            <div class="flex items-center justify-between text-xs mb-1">
+              <span class="font-semibold">CAM1 <span class="opacity-70 font-normal">(Upper / -22°)</span> <span id="cam1-dev" class="opacity-60 font-mono"></span></span>
+              <span id="cam1-metrics" class="font-mono opacity-80">Waiting for capture…</span>
+            </div>
+            <div class="relative aspect-[8/7] bg-black rounded overflow-hidden flex items-center justify-center">
+              <img id="cam1-img" src="/images/v4_live_cam1_ball.png" alt="CAM1 preview"
+                   class="w-full h-full object-contain select-none"
+                   onerror="this.style.opacity='0.2'" onload="this.style.opacity='1'; updateFocusOverlay('cam1')" />
+              <canvas id="cam1-focus-canvas" width="1600" height="1400"
+                      class="absolute w-full pointer-events-none"
+                      style="height:auto; top:50%; transform:translateY(-50%)"></canvas>
+            </div>
+            <div id="cam1-yolo" class="text-xs font-mono mt-1 opacity-80"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 2: Guided RAW12 ChArUco Calibration (appears directly below Shared Preview on Calibration tab) -->
+    <div id="v4-panel-calibration" role="tabpanel" class="order-3 hidden">
+      <div class="card bg-base-200 border border-base-300 shadow-sm">
       <div class="card-body p-4 space-y-4">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -542,6 +639,10 @@
             <button type="button" class="btn btn-sm btn-success gap-1" id="guided-solve-all-btn" onclick="solveAllRaw12Calibration()">
               <i data-lucide="sparkles" class="w-4 h-4"></i> Solve All (Mono + Stereo + World)
             </button>
+            <button type="button" class="btn btn-sm btn-outline btn-accent gap-1" id="raw12-world-only-btn" onclick="solveRaw12WorldOnly()"
+                    title="Update ONLY world frame (R_world_from_cam0, t_world_cam0) after rotating the rigid pod, preserving validated R_10/t_10">
+              <i data-lucide="rotate-cw" class="w-4 h-4"></i> World-Only (Keep Stereo)
+            </button>
             <button type="button" class="btn btn-sm btn-outline btn-warning gap-1 hidden" id="guided-resume-weak-btn" onclick="startGuidedSweep(true)">
               <i data-lucide="plus-circle" class="w-4 h-4"></i> Resume &amp; Add Frames
             </button>
@@ -552,10 +653,12 @@
           <div id="guided-solve-summary" class="text-xs font-mono bg-base-200 rounded-box p-2 border border-base-300">
             Ready when World Pose + coverage pills turn green. Failed stages leave active calibration untouched.
           </div>
+          <p class="text-xs opacity-75">Origin offsets apply to Solve All only. World-Only uses the board center as origin.</p>
         </div>
 
-        <!-- Collapsible Manual / Advanced RAW12 Controls (100% backward-compatible) -->
-        <details class="collapse collapse-arrow bg-base-100 border border-base-300 rounded-box">
+        <!-- Collapsible Manual / Advanced RAW12 Controls (Advanced: ON) -->
+        <details id="raw12-manual-details" class="collapse collapse-arrow bg-base-100 border border-base-300 rounded-box v4-advanced-only hidden"
+                 ontoggle="if (!this.open) resetManualCapture()">
           <summary class="collapse-title text-xs font-semibold py-2 min-h-0">
             Manual / Advanced RAW12 Single-Click Controls &amp; Raw Log
           </summary>
@@ -605,10 +708,6 @@
               <button type="button" class="btn btn-sm btn-accent gap-1" id="raw12-stereo-btn" onclick="solveRaw12StereoAndWorld()">
                 <i data-lucide="box" class="w-4 h-4"></i> 4. Solve Stereo + World
               </button>
-              <button type="button" class="btn btn-sm btn-outline btn-accent gap-1" id="raw12-world-only-btn" onclick="solveRaw12WorldOnly()"
-                      title="Update ONLY world frame (R_world_from_cam0, t_world_cam0) after rotating the rigid pod, preserving validated R_10/t_10">
-                <i data-lucide="rotate-cw" class="w-4 h-4"></i> 4b. World-Only (Keep Stereo)
-              </button>
             </div>
 
             <pre id="raw12-output" class="bg-base-200 rounded-box p-2 text-xs font-mono border border-base-300 max-h-48 overflow-auto">Loading calibration status…</pre>
@@ -616,140 +715,125 @@
         </details>
       </div>
     </div>
-
-    <!-- Safe Board 5 Diagnostics CLI -->
-    <div class="card bg-base-200 border border-base-300 shadow-sm lg:col-span-2">
-      <div class="card-body p-4 space-y-3">
-        <div>
-          <h2 class="text-lg font-semibold flex items-center gap-2">
-            <i data-lucide="terminal" class="w-5 h-5 text-primary"></i>
-            RP2354B Supervised Diagnostics (DRY)
-          </h2>
-          <p class="text-xs opacity-70">Routed via pitrac-boardd ticketed Protocol 5 CLI (power-cut &amp; GPIO27 overrides blocked).</p>
-        </div>
-
-        <div class="flex flex-wrap items-center gap-1.5 text-xs">
-          <span class="font-semibold">Idle readback (no disarm):</span>
-          <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('shot_cfg')">shot cfg</button>
-          <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('shot_mic')">shot mic</button>
-          <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('shot_pat_custom')">shot pat custom</button>
-          <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('beam')">beam</button>
-        </div>
-        <div class="flex flex-wrap items-center gap-1.5 text-xs">
-          <span class="font-semibold">Trigger Mode A/B (RAM, LM stopped):</span>
-          <label class="inline-flex items-center gap-1">
-            <span class="opacity-75">path (mm)</span>
-            <input type="number" id="v4-trig-opt-path-mm" class="input input-bordered input-xs w-20 font-mono" value="38.0" min="20.0" max="60.0" step="0.5" title="Optical beam path length in mm (20.0..60.0)" />
-          </label>
-          <label class="inline-flex items-center gap-1">
-            <span class="opacity-75">gaps</span>
-            <select id="v4-trig-opt-gaps" class="select select-bordered select-xs font-mono" title="Optical SHORT gap table preset">
-              <option value="alt_56" selected>alt_56 [56,98,65,79]</option>
-              <option value="alt_53">alt_53 [53,99,64,78]</option>
-              <option value="wide_halfball">wide_halfball [64,72,108,68]</option>
-              <option value="default">default</option>
-            </select>
-          </label>
-          <button type="button" class="btn btn-xs btn-outline btn-primary" id="v4-trig-opt-btn" onclick="configureTriggerMode('optical')">
-            2a: Optical-Only (SHORT 5×20 µs)
-          </button>
-          <button type="button" class="btn btn-xs btn-outline" id="v4-trig-opt-lut-btn" onclick="configureTriggerMode('optical_lut')">
-            2a-LUT: Optical-Only (LUT, default gaps — slow putts &lt; 4.5 mph)
-          </button>
-          <label class="inline-flex items-center gap-1">
-            <span class="opacity-75">preset</span>
-            <select id="v4-trig-mic-preset" class="select select-bordered select-xs font-mono" title="Audio-only MIC_ONLY pattern preset">
-              <option value="t1_a_20us" selected>t1_a_20us (13×20 µs)</option>
-              <option value="t1_a">t1_a (13×10 µs)</option>
-            </select>
-          </label>
-          <button type="button" class="btn btn-xs btn-outline btn-secondary" id="v4-trig-mic-btn" onclick="configureTriggerMode('mic_only')">
-            2b: Audio-Only (1.74+ beam=off)
-          </button>
-        </div>
-        <p class="text-xs opacity-70">Use SHORT for ≥ 4.5 mph and 2a-LUT for slow putts (&lt; 4.5 mph). SHORT requests five pulses; firmware can adjust gaps or drop pulses to stay within 150 ms (four at 4.5 mph). Check the shot report for scheduled pulses. Read path, hand, pattern, HPF, clipping and mic mode with shot cfg. Beam shows the pin setting, not proof of LIVE duty. The supervised commands below can disarm.</p>
-        <div class="flex flex-wrap gap-1.5">
-          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('id')">id</button>
-          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('stat')">stat</button>
-          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('pins')">pins</button>
-          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('shot')">shot</button>
-          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('shot_last')">shot last</button>
-          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('strobe')">strobe</button>
-          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('strobe_live')">strobe live</button>
-          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('detect')">detect</button>
-          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('cam')">cam</button>
-          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('adc0')">adc 0</button>
-          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('adc_ringtest')">adc ringtest 100</button>
-          <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('upd')">upd</button>
-          <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('cam_trig_dry')">cam trig (dry)</button>
-        </div>
-
-        <pre id="v4-diag-output" class="bg-base-100 rounded-box p-2 text-xs font-mono border border-base-300 h-48 overflow-auto">Click any diagnostic command above to query Board 5…</pre>
-      </div>
     </div>
-  </div>
 
-  <!-- Guided Strobe Calibration (P5) & One-Click A/B TBYB Firmware OTA (P12) -->
-  <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
-    <!-- Guided Strobe Calibration & Pattern Planner -->
-    <div class="card bg-base-200 border border-base-300 shadow-sm">
-      <div class="card-body p-4 space-y-3">
-        <div class="flex items-center justify-between gap-2">
+    <!-- TAB 3: Bench & Firmware (visible ONLY when Advanced: ON) -->
+    <div id="v4-panel-bench" role="tabpanel" class="order-4 space-y-4 hidden">
+      <!-- Safe Board 5 Diagnostics CLI & Trigger Mode A/B -->
+      <div class="card bg-base-200 border border-base-300 shadow-sm">
+        <div class="card-body p-4 space-y-3">
           <div>
             <h2 class="text-lg font-semibold flex items-center gap-2">
-              <i data-lucide="activity" class="w-5 h-5 text-warning"></i>
-              Guided Strobe Calibration &amp; Pattern Planner
+              <i data-lucide="terminal" class="w-5 h-5 text-primary"></i>
+              RP2354B Supervised Diagnostics (DRY)
             </h2>
-            <p class="text-xs opacity-70">3% staircase with hard 30% open-load stop + `strobe cal` bisection (auto-disarms to DRY).</p>
+            <p class="text-xs opacity-70">Routed via pitrac-boardd ticketed Protocol 5 CLI (power-cut &amp; GPIO27 overrides blocked).</p>
           </div>
-          <span id="v4-cal-badge" class="badge badge-outline font-mono text-xs">DRY</span>
-        </div>
 
-        <div class="bg-base-100 rounded-box p-3 border border-base-300 space-y-2">
-          <label class="label cursor-pointer justify-start gap-2 py-0">
-            <input type="checkbox" id="v4-cal-confirm" class="checkbox checkbox-xs checkbox-warning" />
-            <span class="label-text text-xs font-medium">
-              Live 850 nm calibration safety check: garage clear, no eyes in beam, heatsink verified, GPIO27=0
-            </span>
-          </label>
-          <div class="flex flex-wrap items-center gap-2">
-            <label class="flex items-center gap-1 text-xs">
-              Target A:
-              <input type="number" id="v4-cal-amps" value="9.0" min="2.0" max="9.0" step="0.5"
-                     class="input input-xs input-bordered w-16 font-mono" />
+          <div class="flex flex-wrap items-center gap-1.5 text-xs">
+            <span class="font-semibold">Idle readback (no disarm):</span>
+            <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('shot_cfg')">shot cfg</button>
+            <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('shot_mic')">shot mic</button>
+            <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('shot_pat_custom')">shot pat custom</button>
+            <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('beam')">beam</button>
+          </div>
+          <div class="flex flex-wrap items-center gap-1.5 text-xs">
+            <span class="font-semibold">Trigger Mode A/B (RAM, LM stopped):</span>
+            <label class="inline-flex items-center gap-1">
+              <span class="opacity-75">path (mm)</span>
+              <input type="number" id="v4-trig-opt-path-mm" class="input input-bordered input-xs w-20 font-mono" value="38.0" min="20.0" max="60.0" step="0.5" title="Optical beam path length in mm (20.0..60.0)" />
             </label>
-            <button type="button" class="btn btn-sm btn-warning gap-1" id="v4-cal-btn" onclick="runGuidedStrobeCal()">
-              <i data-lucide="zap" class="w-4 h-4"></i> Run 3% Staircase + Calibrate
+            <label class="inline-flex items-center gap-1">
+              <span class="opacity-75">gaps</span>
+              <select id="v4-trig-opt-gaps" class="select select-bordered select-xs font-mono" title="Optical SHORT gap table preset">
+                <option value="alt_56" selected>alt_56 [56,98,65,79]</option>
+                <option value="alt_53">alt_53 [53,99,64,78]</option>
+                <option value="wide_halfball">wide_halfball [64,72,108,68]</option>
+                <option value="default">default</option>
+              </select>
+            </label>
+            <label class="inline-flex items-center gap-1">
+              <span class="opacity-75">PIV period</span>
+              <select id="v4-trig-opt-piv-period" class="select select-bordered select-xs font-mono" title="Optional Multi-Frame PIV period (ROI cadence) in microseconds">
+                <option value="" selected>Keep current period (no change)</option>
+                <option value="11500">11,500 µs (1600×1400 · 87 fps)</option>
+                <option value="8350">8,350 µs (1600×1000 · 120 fps)</option>
+                <option value="7550">7,550 µs (1600×900 · 133 fps)</option>
+              </select>
+            </label>
+            <button type="button" class="btn btn-xs btn-outline btn-primary" id="v4-trig-opt-btn" onclick="configureTriggerMode('optical')">
+              2a: Optical-Only (SHORT 5×20 µs)
             </button>
-            <button type="button" class="btn btn-sm btn-outline gap-1" id="v4-live-verify-btn" onclick="verifyLiveReadiness()">
-              <i data-lucide="shield-check" class="w-4 h-4"></i> Verify Live Gate
+            <label class="inline-flex items-center gap-1">
+              <span class="opacity-75">preset</span>
+              <select id="v4-trig-mic-preset" class="select select-bordered select-xs font-mono" title="Audio-only MIC_ONLY pattern preset">
+                <option value="t1_a_20us" selected>t1_a_20us (13×20 µs)</option>
+              </select>
+            </label>
+            <button type="button" class="btn btn-xs btn-outline btn-secondary" id="v4-trig-mic-btn" onclick="configureTriggerMode('mic_only')">
+              2b: Audio-Only (1.74+ beam=off)
             </button>
           </div>
-          <div class="border-t border-base-300 pt-2 space-y-2">
-            <strong>Supervised LIVE once</strong>
-            <p id="v4-once-status" class="text-xs">Select LIVE once and start the LM to prepare the cameras. No automatic arm.</p>
-            <div class="flex flex-wrap gap-2">
-              <button type="button" class="btn btn-sm btn-warning" id="v4-once-calibrate" disabled
-                      onclick="runLiveOnce('calibrate')">Calibrate for one shot</button>
-              <button type="button" class="btn btn-sm btn-error" id="v4-once-confirm" disabled
-                      onclick="runLiveOnce('confirm')">Arm one shot</button>
-              <button type="button" class="btn btn-sm btn-outline" onclick="controlPitracLm('stop')">Stop LM</button>
-            </div>
-            <p class="text-xs">Calibration emits IR and holds LIVE for up to 30 s for a separate confirmation. No automatic rearm. Stop LM to cancel. Never swing on a browser indication alone.</p>
-            <pre id="v4-once-result" class="text-xs whitespace-pre-wrap"></pre>
+          <p class="text-xs opacity-70">PIV periods are recommendations for the indicated camera ROI, not measured frame rates. Changing the period does not change the ROI.</p>
+          <p class="text-xs opacity-70">Multi-Frame SHORT (FW 1.80+) handles both full shots and slow putts. SHORT requests five pulses; firmware can adjust gaps or drop pulses to stay within 150 ms. Check the shot report for scheduled pulses. Read path, hand, pattern, HPF, clipping and mic mode with shot cfg. Beam shows the pin setting, not proof of LIVE duty. The supervised commands below can disarm.</p>
+          <div class="flex flex-wrap gap-1.5">
+            <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('id')">id</button>
+            <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('stat')">stat</button>
+            <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('pins')">pins</button>
+            <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('shot')">shot</button>
+            <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('shot_last')">shot last</button>
+            <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('strobe')">strobe</button>
+            <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('strobe_live')">strobe live</button>
+            <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('detect')">detect</button>
+            <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('cam')">cam</button>
+            <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('adc0')">adc 0</button>
+            <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('adc_ringtest')">adc ringtest 100</button>
+            <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('upd')">upd</button>
+            <button type="button" class="btn btn-xs btn-outline btn-info" onclick="runSafeDiag('cam_trig_dry')">cam trig (dry)</button>
           </div>
-          <div class="border-t border-base-300 pt-2 space-y-2">
-            <strong>Continuous LIVE Session (Auto-Rearm)</strong>
-            <p class="text-xs opacity-75">Calibrates 9 A, syncs Beam Duty &amp; P6 above, starts <code>pitrac-lm</code> in continuous auto-rearm, and disarms LIVE automatically on Stop LM or exit. Check physical J7 green LED before swinging.</p>
-            <div class="flex flex-wrap gap-2">
-              <button type="button" class="btn btn-sm btn-error" id="v4-live-session-btn"
-                      onclick="startLiveContinuousSession()">Calibrate &amp; Start LIVE Auto-Rearm</button>
-              <button type="button" class="btn btn-sm btn-outline" onclick="controlPitracLm('stop')">Stop LM &amp; Disarm LIVE</button>
-            </div>
-            <pre id="v4-live-session-result" class="text-xs font-mono whitespace-pre-wrap"></pre>
-          </div>
-          <div id="v4-cal-summary" class="text-xs font-mono opacity-80">Ordinary calibration ends in DRY.</div>
+
+          <pre id="v4-diag-output" class="bg-base-100 rounded-box p-2 text-xs font-mono border border-base-300 h-48 overflow-auto">Click any diagnostic command above to query Board 5…</pre>
         </div>
+      </div>
+
+      <!-- Guided Strobe Calibration (P5) & One-Click A/B TBYB Firmware OTA (P12) -->
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+        <!-- Guided Strobe Calibration & Pattern Planner -->
+        <div class="card bg-base-200 border border-base-300 shadow-sm">
+          <div class="card-body p-4 space-y-3">
+            <div class="flex items-center justify-between gap-2">
+              <div>
+                <h2 class="text-lg font-semibold flex items-center gap-2">
+                  <i data-lucide="activity" class="w-5 h-5 text-warning"></i>
+                  Guided Strobe Calibration &amp; Pattern Planner
+                </h2>
+                <p class="text-xs opacity-70">3% staircase with hard 30% open-load stop + `strobe cal` bisection (auto-disarms to DRY).</p>
+              </div>
+              <span id="v4-cal-badge" class="badge badge-outline font-mono text-xs">DRY</span>
+            </div>
+
+            <div class="bg-base-100 rounded-box p-3 border border-base-300 space-y-2">
+              <label class="label cursor-pointer justify-start gap-2 py-0">
+                <input type="checkbox" id="v4-bench-cal-confirm" class="checkbox checkbox-xs checkbox-warning" />
+                <span class="label-text text-xs font-medium">
+                  Live 850 nm calibration safety check: garage clear, no eyes in beam, heatsink verified, GPIO27=0
+                </span>
+              </label>
+              <div class="flex flex-wrap items-center gap-2">
+                <label class="flex items-center gap-1 text-xs">
+                  Target A:
+                  <input type="number" id="v4-bench-cal-amps" value="9.0" min="2.0" max="9.0" step="0.5"
+                         class="input input-xs input-bordered w-16 font-mono" />
+                </label>
+                <button type="button" class="btn btn-sm btn-warning gap-1" id="v4-cal-btn" onclick="runGuidedStrobeCal()">
+                  <i data-lucide="zap" class="w-4 h-4"></i> Run 3% Staircase + Calibrate
+                </button>
+                <button type="button" class="btn btn-sm btn-outline gap-1" id="v4-live-verify-btn" onclick="verifyLiveReadiness()">
+                  <i data-lucide="shield-check" class="w-4 h-4"></i> Verify Live Gate
+                </button>
+              </div>
+              <div id="v4-cal-summary" class="text-xs font-mono opacity-80">Ordinary calibration ends in DRY.</div>
+            </div>
 
         <div class="bg-base-100 rounded-box p-2 border border-base-300">
           <div class="text-xs opacity-70 mb-1">Measured Staircase I-V Curve (Gate % vs Plateau Amps)</div>
@@ -868,6 +952,8 @@
         </div>
 
         <pre id="v4-ota-output" class="bg-base-100 rounded-box p-2 text-xs font-mono border border-base-300 h-44 overflow-auto">Select or upload a reviewed pitrac.bin, then run Preflight first…</pre>
+      </div>
+    </div>
       </div>
     </div>
   </div>

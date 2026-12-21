@@ -618,8 +618,15 @@ cv::Mat UnpackY12PTo8BitPreview(const RawFrame& f, double& min12_out, double& me
 
 class CamDaemonService {
 public:
-    CamDaemonService(std::string lock_path, std::string yolo_dir)
-        : lock_path_(std::move(lock_path)), yolo_dir_(std::move(yolo_dir)) {
+    CamDaemonService(std::string lock_path, std::string yolo_dir,
+                     uint32_t roi_h = kMira220Height,
+                     uint32_t cam0_roi_y = 0,
+                     uint32_t cam1_roi_y = 0)
+        : lock_path_(std::move(lock_path)),
+          yolo_dir_(std::move(yolo_dir)),
+          roi_h_(roi_h),
+          cam0_roi_y_(cam0_roi_y),
+          cam1_roi_y_(cam1_roi_y) {
         InitYoloIfAvailable();
     }
 
@@ -638,16 +645,25 @@ public:
            << ",\"lock_busy\":" << (busy ? "true" : "false")
            << ",\"yolo_ready\":" << (yolo_ready_ ? "true" : "false")
            << ",\"swap_cameras\":" << (swap_cameras ? "true" : "false")
+           << ",\"roi_height\":" << roi_h_
+           << ",\"cam0_roi_y\":" << cam0_roi_y_
+           << ",\"cam1_roi_y\":" << cam1_roi_y_
            << ",\"error\":\"" << JsonEscape(discovered ? "" : err) << "\"";
         if (discovered) {
             os << ",\"cam0\":{\"module\":\"" << JsonEscape(cam0.module_id)
                << "\",\"media\":\"" << JsonEscape(cam0.media_device)
                << "\",\"video\":\"" << JsonEscape(cam0.video_device)
-               << "\",\"i2c_bus\":" << cam0.i2c_bus << ",\"width\":1600,\"height\":1400}"
+               << "\",\"i2c_bus\":" << cam0.i2c_bus
+               << ",\"width\":" << kMira220Width
+               << ",\"height\":" << roi_h_
+               << ",\"roi_y\":" << cam0_roi_y_ << "}"
                << ",\"cam1\":{\"module\":\"" << JsonEscape(cam1.module_id)
                << "\",\"media\":\"" << JsonEscape(cam1.media_device)
                << "\",\"video\":\"" << JsonEscape(cam1.video_device)
-               << "\",\"i2c_bus\":" << cam1.i2c_bus << ",\"width\":1600,\"height\":1400}";
+               << "\",\"i2c_bus\":" << cam1.i2c_bus
+               << ",\"width\":" << kMira220Width
+               << ",\"height\":" << roi_h_
+               << ",\"roi_y\":" << cam1_roi_y_ << "}";
         }
         os << "}}";
         return os.str();
@@ -659,6 +675,7 @@ public:
         const int64_t exp_raw = JsonExtractInt(req, "exposure_us", 25000);
         const uint32_t exp_us = static_cast<uint32_t>(std::clamp<int64_t>(exp_raw, 50, 250000));
         const bool run_yolo = JsonExtractBool(req, "yolo", false);
+        const bool full_frame = JsonExtractBool(req, "full_frame", false);
         const int quality = static_cast<int>(std::clamp<int64_t>(JsonExtractInt(req, "quality", 82), 40, 98));
         const std::string out_prefix = JsonExtractString(req, "out_prefix", "/var/lib/pitrac/images/v4_preview");
 
@@ -674,6 +691,9 @@ public:
         }
 
         V4L2Mira220Backend backend(nullptr, nullptr, nullptr, lock_path_);
+        if (!full_frame && !backend.SetVerticalRoi(cam0_roi_y_, cam1_roi_y_, roi_h_, &err)) {
+            return "{\"ok\":false,\"error\":\"INVALID_ROI\",\"message\":\"" + JsonEscape(err) + "\"}";
+        }
         if (!backend.OpenAndCommission(cam0, cam1, err)) {
             const std::string code = (err.find("held by another") != std::string::npos) ? "CAMERA_BUSY" : "OPEN_FAILED";
             return "{\"ok\":false,\"error\":\"" + code + "\",\"message\":\"" + JsonEscape(err) + "\"}";
@@ -733,6 +753,7 @@ public:
         const int nframes = static_cast<int>(std::clamp<int64_t>(JsonExtractInt(req, "nframes", 8), 3, 20));
         const bool run_yolo = JsonExtractBool(req, "yolo", true);
         const bool raw12 = JsonExtractBool(req, "raw12", false);
+        const bool full_frame = JsonExtractBool(req, "full_frame", false);
         const uint32_t digital_gain = static_cast<uint32_t>(
             std::clamp<int64_t>(JsonExtractInt(req, "digital_gain", 4), 1, 16));
         const std::string out_prefix = JsonExtractString(req, "out_prefix", "/var/lib/pitrac/images/v4_flash");
@@ -758,6 +779,9 @@ public:
             return "{\"ok\":false,\"error\":\"CAMERAS_NOT_FOUND\",\"message\":\"" + JsonEscape(err) + "\"}";
         }
         V4L2Mira220Backend backend(nullptr, nullptr, nullptr, lock_path_);
+        if (!full_frame && !backend.SetVerticalRoi(cam0_roi_y_, cam1_roi_y_, roi_h_, &err)) {
+            return "{\"ok\":false,\"error\":\"INVALID_ROI\",\"message\":\"" + JsonEscape(err) + "\"}";
+        }
         if (!backend.OpenAndCommission(cam0, cam1, err)) {
             const std::string code = (err.find("held by another") != std::string::npos) ? "CAMERA_BUSY" : "OPEN_FAILED";
             return "{\"ok\":false,\"error\":\"" + code + "\",\"message\":\"" + JsonEscape(err) + "\"}";
@@ -929,6 +953,7 @@ public:
                 ms << "{\"present\":true"
                    << ",\"width\":" << f.width
                    << ",\"height\":" << f.height
+                   << ",\"roi_y\":" << f.roi_y
                    << ",\"bit_depth\":" << static_cast<unsigned int>(f.bit_depth)
                    << ",\"is_linear\":" << (f.is_linear ? "true" : "false")
                    << ",\"raw_pixel_format\":" << (raw12 ? "\"Y12P\"" : "null")
@@ -1519,6 +1544,7 @@ public:
                                           const RawFrame& g, const std::string& ppath) {
                     os << "{\"width\":" << g.width
                        << ",\"height\":" << g.height
+                       << ",\"roi_y\":" << g.roi_y
                        << ",\"sequence\":" << g.sequence
                        << ",\"timestamp_ns\":" << g.timestamp_monotonic_ns
                        << ",\"pedestal12\":" << g.pedestal12
@@ -1682,6 +1708,7 @@ private:
            << "\",\"video\":\"" << JsonEscape(cam.video_device)
            << "\",\"width\":" << f.width
            << ",\"height\":" << f.height
+           << ",\"roi_y\":" << f.roi_y
            << ",\"sequence\":" << f.sequence
            << ",\"timestamp_ns\":" << f.timestamp_monotonic_ns
            << ",\"min\":" << mn << ",\"mean\":" << mean_v << ",\"max\":" << mx
@@ -1721,6 +1748,9 @@ private:
 
     std::string lock_path_;
     std::string yolo_dir_;
+    uint32_t roi_h_ = kMira220Height;
+    uint32_t cam0_roi_y_ = 0;
+    uint32_t cam1_roi_y_ = 0;
     std::mutex op_mutex_;
     std::unique_ptr<golf_sim::NCNNDetector> yolo_;
     bool yolo_ready_ = false;
@@ -1735,6 +1765,9 @@ int main() {
 
     const char* prof_env = std::getenv("PITRAC_HARDWARE_PROFILE_FILE");
     const std::string prof_path = (prof_env && *prof_env) ? prof_env : "/etc/pitrac/hardware-profile.conf";
+    uint32_t roi_h = kMira220Height;
+    uint32_t cam0_roi_y = 0;
+    uint32_t cam1_roi_y = 0;
     {
         // Strict hardware-profile parser (never substring search that matches comments/junk!).
         const auto hw_prof = golf_sim::v4::ResolveRuntimeHardwareProfile(std::nullopt, prof_path);
@@ -1742,6 +1775,16 @@ int main() {
             std::cerr << "pitrac_v4_camd FAIL-CLOSED: "
                       << (hw_prof.error.empty() ? (prof_path + " is not valid board_v4") : hw_prof.error)
                       << "\n";
+            return 2;
+        }
+        std::string roi_err;
+        if (!golf_sim::v4::ResolveBoardV4VerticalRoi(
+                hw_prof,
+                std::getenv("PITRAC_V4_ROI_HEIGHT"),
+                std::getenv("PITRAC_V4_CAM0_ROI_Y"),
+                std::getenv("PITRAC_V4_CAM1_ROI_Y"),
+                roi_h, cam0_roi_y, cam1_roi_y, roi_err)) {
+            std::cerr << "pitrac_v4_camd FAIL-CLOSED: " << roi_err << "\n";
             return 2;
         }
     }
@@ -1798,8 +1841,10 @@ int main() {
         return 1;
     }
 
-    CamDaemonService svc(lock_path, yolo_dir);
-    std::cout << "pitrac_v4_camd listening on " << sock_path << "\n" << std::flush;
+    CamDaemonService svc(lock_path, yolo_dir, roi_h, cam0_roi_y, cam1_roi_y);
+    std::cout << "pitrac_v4_camd listening on " << sock_path
+              << " (roi_h=" << roi_h << " cam0_roi_y=" << cam0_roi_y
+              << " cam1_roi_y=" << cam1_roi_y << ")\n" << std::flush;
 
     struct timeval tv{1, 0};
     ::setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));

@@ -121,6 +121,29 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         self.assertTrue(ok.is_board_v4)
         self.assertEqual(ok.board_version, 4)
 
+    def test_shared_camera_roi_hardware_profile(self) -> None:
+        profile = self.root / "hardware-profile.conf"
+        marker = self.root / "v4-provisioned"
+        base = "HARDWARE_PROFILE=board_v4\nBOARD_VERSION=4\nV2_POWER_CONTRACT=1\n"
+        for h, y0, y1 in [(900, 260, 240), (1000, 0, 400), (64, 1336, 2), (1400, 0, 0)]:
+            profile.write_text(base + f'PITRAC_V4_ROI_HEIGHT="{h}"\nPITRAC_V4_CAM0_ROI_Y={y0}\n'
+                               f'PITRAC_V4_CAM1_ROI_Y={y1}\n', encoding="utf-8")
+            self.assertTrue(resolve_runtime_hardware_profile(
+                profile_path=profile, v4_marker_path=marker).is_board_v4)
+        for text in (
+            base + "PITRAC_V4_ROI_HEIGHT=902",
+            base + "PITRAC_V4_ROI_HEIGHT=900\nPITRAC_V4_CAM1_ROI_Y=502",
+            base + "PITRAC_V4_ROI_HEIGHT=900\nPITRAC_V4_CAM0_ROI_Y=1",
+            base + "PITRAC_V4_ROI_HEIGHT=900.0",
+            base + "PITRAC_V4_CAM0_ROI_Y=",
+            base + "PITRAC_V4_CAM1_ROI_Y=-2",
+            base + "PITRAC_V4_CAM1_ROI_Y=0\nPITRAC_V4_CAM1_ROI_Y=0",
+            "HARDWARE_PROFILE=legacy\nPITRAC_V4_ROI_HEIGHT=900",
+        ):
+            profile.write_text(text, encoding="utf-8")
+            with self.assertRaises(HardwareProfileError, msg=text):
+                resolve_runtime_hardware_profile(profile_path=profile, v4_marker_path=marker)
+
     def test_strobe_manager_fake_io_isolation_and_strict_boolean_safe(self) -> None:
         cfg_v4 = StubConfigManager({"gs_config.strobing.kConnectionBoardVersion": "4"})
 
@@ -1132,6 +1155,7 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         self.assertIn("strobe pulse 70", board_cmds)
         self.assertEqual(board_cmds[-1], "strobe live off")
         self.assertTrue(cam_reqs[0]["raw12"])
+        self.assertIs(cam_reqs[0]["full_frame"], True)
         self.assertEqual(r_ok["data"]["cam0"]["max12"], 2565)
         self.assertEqual(r_ok["data"]["cam1"]["max12"], 2565)
         self.assertTrue((charuco_dir / "cam0" / "frame_0001.raw12").is_file())
@@ -2678,12 +2702,24 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                         {"confirm_optical_pilot": True, "pattern_mode": "short", "short_count": 1},
                         {"confirm_optical_pilot": True, "pattern_mode": "short", "short_count": 11},
                         {"confirm_optical_pilot": True, "pattern_mode": "short", "short_count": True},
+                        {"confirm_optical_pilot": True, "piv_period_us": 4499},
+                        {"confirm_optical_pilot": True, "piv_period_us": None},
+                        {"confirm_optical_pilot": True, "piv_period_us": 25001},
+                        {"confirm_optical_pilot": True, "piv_period_us": True},
+                        {"confirm_optical_pilot": True, "piv_period_us": 7550.0},
                     ):
                         self.assertEqual(
                             client.post("/api/v2/board/configure-optical-pilot", json=bad_opt).status_code,
                             400,
                             bad_opt,
                         )
+
+                    r_piv = client.post(
+                        "/api/v2/board/configure-optical-pilot",
+                        json={"confirm_optical_pilot": True, "path_hundredths_mm": 3800, "piv_period_us": 7550},
+                    )
+                    self.assertEqual(r_piv.status_code, 200)
+                    self.assertEqual(r_piv.json()["data"]["received_params"]["piv_period_us"], 7550)
 
                     r_opt = client.post(
                         "/api/v2/board/configure-optical-pilot",
@@ -3243,6 +3279,70 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                     self.assertIs(do["require_ready_ball"], False)
                 finally:
                     srv.db.close()
+
+    def test_sw3_camera_manager_roi_y_and_full_frame_propagation(self) -> None:
+        """V2CameraManager propagates per-camera roi_y from pitrac-camd status/snapshot and forwards full_frame."""
+        from v2_camera_manager import V2CameraManager
+
+        seen_reqs = []
+
+        def fake_camd(req):
+            seen_reqs.append(dict(req))
+            if req["op"] == "status":
+                return {
+                    "ok": True,
+                    "data": {
+                        "discovered": True,
+                        "lock_busy": False,
+                        "yolo_ready": True,
+                        "cam0": {"module": "mira220 11-0054", "video": "/dev/video8", "width": 1600, "height": 900, "roi_y": 260},
+                        "cam1": {"module": "mira220 10-0054", "video": "/dev/video0", "width": 1600, "height": 900, "roi_y": 240},
+                    },
+                }
+            if req["op"] == "snapshot":
+                full = bool(req.get("full_frame", False))
+                return {
+                    "ok": True,
+                    "data": {
+                        "cam0": {"path": "/var/lib/pitrac/images/v4_preview_cam0.jpg", "width": 1600, "height": 1400 if full else 900, "roi_y": 0 if full else 260},
+                        "cam1": {"path": "/var/lib/pitrac/images/v4_preview_cam1.jpg", "width": 1600, "height": 1400 if full else 900, "roi_y": 0 if full else 240},
+                    },
+                }
+            return {"ok": False, "error": "UNKNOWN"}
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = V2CameraManager(images_dir=td, rpc_fn=fake_camd)
+            st = mgr.get_status()
+            self.assertTrue(st["reachable"])
+            self.assertEqual(st["cam0"]["roi_y"], 260)
+            self.assertEqual(st["cam1"]["roi_y"], 240)
+            self.assertEqual(st["cam0_roi_y"], 260)
+            self.assertEqual(st["cam1_roi_y"], 240)
+
+            snap = mgr.capture_snapshot(camera="both", exposure_us=25000, yolo=False)
+            self.assertTrue(snap["ok"])
+            self.assertNotIn("full_frame", seen_reqs[-1])
+            self.assertEqual(snap["data"]["cam0"]["roi_y"], 260)
+            self.assertEqual(snap["data"]["cam1"]["roi_y"], 240)
+            self.assertEqual(snap["data"]["cam0_roi_y"], 260)
+            self.assertEqual(snap["data"]["cam1_roi_y"], 240)
+
+            snap_full = mgr.capture_snapshot(camera="both", exposure_us=25000, yolo=False, full_frame=True)
+            self.assertTrue(snap_full["ok"])
+            self.assertIs(seen_reqs[-1].get("full_frame"), True)
+            self.assertEqual(snap_full["data"]["cam0"]["roi_y"], 0)
+            self.assertEqual(snap_full["data"]["cam1"]["roi_y"], 0)
+
+            def flat_only(_req):
+                return {"ok": True, "data": {
+                    "cam0": {"height": 900}, "cam1": {"height": 900, "roi_y": None},
+                    "cam0_roi_y": 260, "cam1_roi_y": 240,
+                }}
+
+            ambient = V2CameraManager(images_dir=td, rpc_fn=flat_only).check_ambient_nir_health()["data"]
+            self.assertEqual(ambient["cam0"]["roi_y"], 260)
+            self.assertEqual(ambient["cam1"]["roi_y"], 240)
+            self.assertEqual(ambient["cam1"]["height"], 900)
 
 
 if __name__ == "__main__":

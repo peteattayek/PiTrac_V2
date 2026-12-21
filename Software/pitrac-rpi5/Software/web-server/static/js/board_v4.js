@@ -10,6 +10,18 @@ let v4SwapCameras = false;
 let v4ActiveRig = null;
 let v4LastBallDets = { cam0: null, cam1: null };
 let v4LastBall3D = null;
+let v4CamRoiY = { cam0: 0, cam1: 0 };
+let v4CamHeight = { cam0: 1400, cam1: 1400 };
+// A status reply describes configured previews, not a previously captured
+// still (especially a full-frame calibration pose).
+const v4PreviewGeometry = { cam0: {}, cam1: {} };
+const v4ShowingStill = { cam0: false, cam1: false };
+
+function _useCameraGeometry(role, info, still) {
+  v4ShowingStill[role] = still;
+  v4CamRoiY[role] = Math.max(0, Number(info.roi_y) || 0);
+  v4CamHeight[role] = Number(info.height) || 1400;
+}
 
 function _v4GetToken() {
   if (typeof getOperatorToken === "function") return getOperatorToken();
@@ -41,6 +53,22 @@ function updateOperatorAuthBadge(stateText, badgeClass) {
   b.textContent = stateText;
 }
 
+function _setOperatorAuthCollapsed(collapsed) {
+  if (typeof document === "undefined") return;
+  const wrap = document.getElementById("v4-auth-input-wrap");
+  const hint = document.getElementById("v4-auth-hint");
+  const expandBtn = document.getElementById("v4-auth-expand-btn");
+  _toggleHidden(wrap, collapsed);
+  _toggleHidden(hint, collapsed);
+  _toggleHidden(expandBtn, !collapsed);
+}
+
+function expandOperatorAuthInput() {
+  _setOperatorAuthCollapsed(false);
+  const inp = typeof document !== "undefined" ? document.getElementById("v4-auth-token-input") : null;
+  if (inp && typeof inp.focus === "function") inp.focus();
+}
+
 async function refreshOperatorAuthStatus() {
   const { ok, data } = await fetchJson("/api/auth/status");
   const bar = document.getElementById("v4-auth-bar");
@@ -49,22 +77,26 @@ async function refreshOperatorAuthStatus() {
     return;
   }
   if (!data.auth_required) {
-    if (bar) bar.classList.add("hidden");
+    _toggleHidden(bar, true);
+    _setOperatorAuthCollapsed(true);
     return;
   }
-  if (bar) bar.classList.remove("hidden");
+  _toggleHidden(bar, false);
   if (!data.configured) {
     updateOperatorAuthBadge("Auth: NOT CONFIGURED", "badge-error");
+    _setOperatorAuthCollapsed(false);
     return;
   }
   if (_v4GetToken()) {
     const v = await fetchJson("/api/auth/verify", { method: "POST" });
     if (v.status === 200 && v.data && v.data.ok) {
       updateOperatorAuthBadge("Operator: UNLOCKED", "badge-success");
+      _setOperatorAuthCollapsed(true);
       return;
     }
   }
   updateOperatorAuthBadge("Operator PIN required", "badge-warning");
+  _setOperatorAuthCollapsed(false);
 }
 
 async function applyOperatorToken() {
@@ -76,17 +108,21 @@ async function applyOperatorToken() {
   if (v.status === 200 && v.data && v.data.ok) {
     inp.value = "";
     updateOperatorAuthBadge("Operator: UNLOCKED", "badge-success");
+    _setOperatorAuthCollapsed(true);
     refreshGuidedCalStatus();
   } else if (v.status === 503) {
     updateOperatorAuthBadge("Server token unset", "badge-error");
+    _setOperatorAuthCollapsed(false);
   } else {
     updateOperatorAuthBadge("Invalid PIN/token", "badge-error");
+    _setOperatorAuthCollapsed(false);
   }
 }
 
 function clearOperatorToken() {
   _v4SetToken("");
   updateOperatorAuthBadge("Operator PIN required", "badge-warning");
+  _setOperatorAuthCollapsed(false);
 }
 
 function updateExpLabel() {
@@ -120,8 +156,10 @@ async function fetchJson(url, opts) {
     }
     if (r.status === 401) {
       updateOperatorAuthBadge("Operator PIN required", "badge-error");
+      _setOperatorAuthCollapsed(false);
     } else if (r.status === 503 && parsed && parsed.error === "OPERATOR_AUTH_NOT_CONFIGURED") {
       updateOperatorAuthBadge("Server token unset", "badge-error");
+      _setOperatorAuthCollapsed(false);
     }
     return { status: r.status, ok: r.ok, networkError: false, data: parsed };
   } catch (err) {
@@ -158,6 +196,7 @@ const _refreshSeq = {
   raw12Status: 0,
   guidedStatus: 0,
   v4Session: 0,
+  lmControl: 0,
   powerPolicy: 0,
   otaImages: 0,
   otaApproval: 0,
@@ -362,13 +401,18 @@ async function refreshCamStatus() {
       swapBadge.className = v4SwapCameras ? "badge badge-info text-xs" : "badge badge-outline text-xs";
     }
   }
-  if (data.cam0 && c0Dev) {
-    c0Dev.textContent = `(${data.cam0.module} · ${data.cam0.video}${v4SwapCameras ? " · SWAPPED" : ""})`;
-    c0Dev.className = v4SwapCameras ? "text-info font-semibold font-mono" : "opacity-60 font-mono";
-  }
-  if (data.cam1 && c1Dev) {
-    c1Dev.textContent = `(${data.cam1.module} · ${data.cam1.video}${v4SwapCameras ? " · SWAPPED" : ""})`;
-    c1Dev.className = v4SwapCameras ? "text-info font-semibold font-mono" : "opacity-60 font-mono";
+  for (const [role, dev] of [["cam0", c0Dev], ["cam1", c1Dev]]) {
+    const cam = data[role];
+    if (!cam) continue;
+    v4PreviewGeometry[role] = {
+      roi_y: cam.roi_y ?? data[`${role}_roi_y`] ?? 0,
+      height: cam.height ?? data.roi_height ?? 1400,
+    };
+    if (!v4ShowingStill[role]) _useCameraGeometry(role, v4PreviewGeometry[role], false);
+    if (dev) {
+      dev.textContent = `(${cam.module} · ${cam.video}${v4SwapCameras ? " · SWAPPED" : ""})`;
+      dev.className = v4SwapCameras ? "text-info font-semibold font-mono" : "opacity-60 font-mono";
+    }
   }
 }
 
@@ -410,6 +454,7 @@ async function toggleSwapCameras() {
 
 function renderCamResult(role, info) {
   if (!info) return;
+  _useCameraGeometry(role, info, true);
   const img = document.getElementById(`${role}-img`);
   const devEl = document.getElementById(`${role}-dev`);
   const metrics = document.getElementById(`${role}-metrics`);
@@ -529,6 +574,11 @@ function _refreshLmReadyFeedOnce() {
     return;
   }
   const ts = Date.now();
+  for (const role of ["cam0", "cam1"]) {
+    _useCameraGeometry(role, v4PreviewGeometry[role], false);
+    v4LastBallDets[role] = null;
+  }
+  if (v4LastBall3D) _updateDetectedBall3D();
   const c0 = document.getElementById("cam0-img");
   const c1 = document.getElementById("cam1-img");
   if (c0) c0.src = `/images/v4_ready_cam0.jpg?t=${ts}`;
@@ -678,14 +728,37 @@ function onRaw12StrobeToggle() {
   if (amps) amps.disabled = !on;
   if (us) us.disabled = !on;
   if (row) row.classList.toggle("hidden", !on);
+  const confirm = document.getElementById("raw12-strobe-confirm");
+  if (confirm) confirm.checked = false;
 }
 
-async function _waitRaw12Delay(outEl) {
+function resetManualCapture() {
+  const strobe = document.getElementById("raw12-use-strobe");
+  const delay = document.getElementById("raw12-delay-sec");
+  if (strobe) strobe.checked = false;
+  if (delay) delay.value = "0";
+  onRaw12StrobeToggle();
+}
+
+function _raw12FlashConfirmed() {
+  return v4AdvancedMode && v4ActiveTab === "calibration" && document.visibilityState !== "hidden"
+    && document.getElementById("raw12-manual-details")?.open
+    && document.getElementById("raw12-use-strobe")?.checked
+    && document.getElementById("raw12-strobe-confirm")?.checked;
+}
+
+async function _waitRaw12Delay(outEl, useStrobe) {
   const delaySec = Math.max(0, Math.min(10, Number(document.getElementById("raw12-delay-sec")?.value || 0)));
   for (let rem = delaySec; rem > 0; rem--) {
     if (outEl) outEl.textContent = `Hold ChArUco board steady… capturing in ${rem} s`;
     await new Promise((r) => setTimeout(r, 1000));
   }
+  // A tab or Advanced change can revoke confirmation during the countdown.
+  if (useStrobe && !_raw12FlashConfirmed()) {
+    if (outEl) outEl.textContent = "Flash cancelled: manual strobe confirmation no longer active.";
+    return false;
+  }
+  return true;
 }
 
 function _buildRaw12CapturePayload(outEl) {
@@ -694,9 +767,8 @@ function _buildRaw12CapturePayload(outEl) {
     const exposure_us = Number(document.getElementById("v4-exp-slider").value);
     return { ok: true, use_strobe: false, payload: { exposure_us, use_strobe: false } };
   }
-  const confirm_live_flash = Boolean(document.getElementById("raw12-strobe-confirm")?.checked);
-  if (!confirm_live_flash) {
-    if (outEl) outEl.textContent = "Check the live 850 nm flash safety confirmation box inside the ChArUco card first.";
+  if (!_raw12FlashConfirmed()) {
+    if (outEl) outEl.textContent = "Open Advanced → Manual RAW12 and confirm live 850 nm flash safety first.";
     return { ok: false, use_strobe: true, payload: null };
   }
   const target_amps = Number(document.getElementById("raw12-flash-amps")?.value || 4.0);
@@ -714,6 +786,16 @@ function _buildRaw12CapturePayload(outEl) {
   };
 }
 
+function _showCalibrationPair(c0, c1) {
+  for (const [role, frame] of [["cam0", c0], ["cam1", c1]]) {
+    v4LastBallDets[role] = null;
+    if (!frame || !frame.image_url) continue;
+    _useCameraGeometry(role, { roi_y: 0, height: 1400 }, true);
+    document.getElementById(`${role}-img`).src = frame.image_url;
+  }
+  _updateDetectedBall3D();
+}
+
 async function captureRaw12Pair() {
   const btn = document.getElementById("raw12-cap-btn");
   const wbtn = document.getElementById("raw12-world-btn");
@@ -727,7 +809,7 @@ async function captureRaw12Pair() {
   btn.disabled = true;
   if (wbtn) wbtn.disabled = true;
   try {
-    await _waitRaw12Delay(out);
+    if (!await _waitRaw12Delay(out, spec.use_strobe)) return;
     if (spec.use_strobe) {
       out.textContent = `Firing guarded ${spec.payload.target_amps.toFixed(1)} A / ${spec.payload.pulse_us} µs RAW12 ChArUco flash (auto-disarm to DRY)…`;
     }
@@ -746,8 +828,7 @@ async function captureRaw12Pair() {
     }
     const c0 = data.data.cam0;
     const c1 = data.data.cam1;
-    if (c0.image_url) document.getElementById("cam0-img").src = c0.image_url;
-    if (c1.image_url) document.getElementById("cam1-img").src = c1.image_url;
+    _showCalibrationPair(c0, c1);
     await refreshRaw12Status();
     if (spec.use_strobe) refreshBoardStatus();
     const fl = data.data.flash;
@@ -789,18 +870,29 @@ async function captureRaw12WorldPose() {
   const btn = document.getElementById("raw12-world-btn");
   const cbtn = document.getElementById("raw12-cap-btn");
   const out = document.getElementById("raw12-output");
+  const summary = document.getElementById("guided-solve-summary");
   if (v4LmRunning) {
-    if (out) out.textContent = "Stop pitrac-lm before capturing World-Line Reference Pose (cameras & board are owned by SHOT_SESSION).";
+    const busyMsg = "Stop pitrac-lm before capturing World-Line Reference Pose (cameras & board are owned by SHOT_SESSION).";
+    if (out) out.textContent = busyMsg;
+    if (summary) summary.textContent = busyMsg;
     return;
   }
   const spec = _buildRaw12CapturePayload(out);
-  if (!spec.ok) return;
+  if (!spec.ok) {
+    if (summary && out) summary.textContent = out.textContent;
+    return;
+  }
   if (btn) btn.disabled = true;
   if (cbtn) cbtn.disabled = true;
   try {
-    await _waitRaw12Delay(out);
+    if (!await _waitRaw12Delay(out, spec.use_strobe)) {
+      if (summary && out) summary.textContent = out.textContent;
+      return;
+    }
     if (spec.use_strobe) {
-      out.textContent = `Firing guarded ${spec.payload.target_amps.toFixed(1)} A / ${spec.payload.pulse_us} µs World-Pose flash (auto-disarm to DRY)…`;
+      const flashMsg = `Firing guarded ${spec.payload.target_amps.toFixed(1)} A / ${spec.payload.pulse_us} µs World-Pose flash (auto-disarm to DRY)…`;
+      if (out) out.textContent = flashMsg;
+      if (summary) summary.textContent = flashMsg;
     }
     const { data } = await fetchJson("/api/v2/calibration/raw12/capture-world", {
       method: "POST",
@@ -811,25 +903,32 @@ async function captureRaw12WorldPose() {
       const disarmNote = spec.use_strobe
         ? (data && data.disarmed === true ? " [verified DRY]" : " [DISARM UNVERIFIED — run Reconcile!]")
         : "";
-      out.textContent = `World-pose capture failed${disarmNote}: ` + ((data && data.message) || JSON.stringify(data));
+      const errLine = `World-pose capture failed${disarmNote}: ` + ((data && data.message) || JSON.stringify(data));
+      if (out) out.textContent = errLine;
+      if (summary) summary.textContent = errLine;
       if (spec.use_strobe) refreshBoardStatus();
       return;
     }
     const c0 = data.data.cam0;
     const c1 = data.data.cam1;
-    if (c0 && c0.image_url) document.getElementById("cam0-img").src = c0.image_url;
-    if (c1 && c1.image_url) document.getElementById("cam1-img").src = c1.image_url;
+    _showCalibrationPair(c0, c1);
     await refreshRaw12Status();
     if (spec.use_strobe) refreshBoardStatus();
     const fl = data.data.flash;
     const flLine = fl
       ? `  Strobe (verified DRY): gate ${fl.gate_percent}% · ${fl.measured_amps ?? "?"} A · ${fl.pulse_us} µs\n`
       : "";
-    out.textContent +=
-      `\n\nCaptured World-Line Reference Pose:\n` +
-      flLine +
-      `  CAM0: ChArUco corners=${c0?.charuco?.corners ?? 0} (12-bit max ${c0?.max12 ?? "?"})\n` +
-      `  CAM1: ChArUco corners=${c1?.charuco?.corners ?? 0} (12-bit max ${c1?.max12 ?? "?"})`;
+    if (out) {
+      out.textContent +=
+        `\n\nCaptured World-Line Reference Pose:\n` +
+        flLine +
+        `  CAM0: ChArUco corners=${c0?.charuco?.corners ?? 0} (12-bit max ${c0?.max12 ?? "?"})\n` +
+        `  CAM1: ChArUco corners=${c1?.charuco?.corners ?? 0} (12-bit max ${c1?.max12 ?? "?"})`;
+    }
+    if (summary) {
+      summary.textContent =
+        `World Pose captured: CAM0=${c0?.charuco?.corners ?? 0} corners, CAM1=${c1?.charuco?.corners ?? 0} corners.`;
+    }
   } finally {
     if (btn) btn.disabled = false;
     if (cbtn) cbtn.disabled = false;
@@ -858,8 +957,11 @@ async function solveRaw12StereoAndWorld() {
 async function solveRaw12WorldOnly() {
   const btn = document.getElementById("raw12-world-only-btn");
   const out = document.getElementById("raw12-output");
+  const summary = document.getElementById("guided-solve-summary");
   if (btn) btn.disabled = true;
-  out.textContent = "Solving World-Only registration (preserving rigid R_10 / t_10)…";
+  const startMsg = "Solving World-Only registration (preserving rigid R_10 / t_10)…";
+  if (out) out.textContent = startMsg;
+  if (summary) summary.textContent = startMsg;
   try {
     const board_placement = document.getElementById("raw12-world-placement")?.value || "vertical_facing_lm";
     const { data } = await fetchJson("/api/v2/calibration/raw12/solve-world-only", {
@@ -869,7 +971,16 @@ async function solveRaw12WorldOnly() {
     });
     await Promise.all([refreshRaw12Status(), refreshV4SessionConfig()]);
     const restartNote = data?.lm_restart_required ? "\nNOTE: pitrac-lm is running — restart LM to load the new world pose!" : "";
-    out.textContent += `\n\n--- World-Only result ---${restartNote}\n${JSON.stringify(data, null, 2)}`;
+    if (out) out.textContent += `\n\n--- World-Only result ---${restartNote}\n${JSON.stringify(data, null, 2)}`;
+    if (summary) {
+      if (data && data.ok) {
+        const rms = data.solve?.world_3d_rms_mm;
+        const rmsTxt = Number.isFinite(rms) ? ` (world 3D RMS ${rms.toFixed(3)} mm)` : "";
+        summary.textContent = `World-Only imported${rmsTxt}.${data.lm_restart_required ? " Restart LM to load new world pose." : ""}`;
+      } else {
+        summary.textContent = `World-Only failed: ${(data && (data.message || data.error)) || "see raw log"}`;
+      }
+    }
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -1340,6 +1451,8 @@ async function refreshGuidedCalStatus() {
   const { ok, data } = await fetchJson("/api/v2/calibration/raw12/guided/status");
   if (seq !== _refreshSeq.guidedStatus || !ok || !data || !data.ok || _guidedStarting) return;
   _setGuidedRunningUI(Boolean(data.active), Boolean(data.use_strobe));
+  // Refresh/unlock may discover a running sweep behind a persisted workspace.
+  if (data.active && v4ActiveTab !== "calibration") setV4ActiveTab("calibration");
   const status = document.getElementById("guided-stream-status");
   if (status && data.active) {
     status.textContent = data.use_strobe ? "STROBE SESSION ACTIVE" : "AMBIENT SESSION ACTIVE";
@@ -1599,13 +1712,11 @@ const V4_OPTICAL_GAPS_LABELS = {
 
 const V4_MIC_PRESET_LABELS = {
   t1_a_20us: "t1_a_20us (13×20 µs)",
-  t1_a: "t1_a (13×10 µs)",
 };
 
 async function configureTriggerMode(kind) {
   const out = document.getElementById("v4-diag-output");
   const isMicOnly = kind === "mic_only";
-  const isOpticalLut = kind === "optical_lut";
   const url = isMicOnly ? "/api/v2/board/configure-mic-only" : "/api/v2/board/configure-optical-pilot";
 
   let body;
@@ -1613,6 +1724,7 @@ async function configureTriggerMode(kind) {
   let pathMmStr = "38.00";
   let gapsPreset = "alt_56";
   let micPreset = "t1_a_20us";
+  let pivPeriodUs = null;
 
   if (isMicOnly) {
     const presetEl = document.getElementById("v4-trig-mic-preset");
@@ -1632,28 +1744,39 @@ async function configureTriggerMode(kind) {
     }
     const pathHmm = Math.round(rawPath * 100);
     pathMmStr = (pathHmm / 100).toFixed(2);
-    if (isOpticalLut) {
-      body = {
-        confirm_optical_pilot: true,
-        path_hundredths_mm: pathHmm,
-        pattern_mode: "lut",
-        gaps_preset: "default",
-      };
-      label = `Step 2a-LUT Optical-Only (LUT, default gaps, ${pathMmStr} mm, mic=log)`;
-    } else {
-      const gapsEl = document.getElementById("v4-trig-opt-gaps");
-      const rawGaps = gapsEl && typeof gapsEl.value === "string" && gapsEl.value ? gapsEl.value : "alt_56";
-      gapsPreset = Object.prototype.hasOwnProperty.call(V4_OPTICAL_GAPS_LABELS, rawGaps) ? rawGaps : "alt_56";
-      body = {
-        confirm_optical_pilot: true,
-        path_hundredths_mm: pathHmm,
-        pattern_mode: "short",
-        short_width_us: 20,
-        short_count: 5,
-        gaps_preset: gapsPreset,
-      };
-      label = `Step 2a Optical-Only (SHORT 5×20 µs, ${V4_OPTICAL_GAPS_LABELS[gapsPreset]}, ${pathMmStr} mm, mic=log)`;
+    const gapsEl = document.getElementById("v4-trig-opt-gaps");
+    const rawGaps = gapsEl && typeof gapsEl.value === "string" && gapsEl.value ? gapsEl.value : "alt_56";
+    gapsPreset = Object.prototype.hasOwnProperty.call(V4_OPTICAL_GAPS_LABELS, rawGaps) ? rawGaps : "alt_56";
+    body = {
+      confirm_optical_pilot: true,
+      path_hundredths_mm: pathHmm,
+      pattern_mode: "short",
+      short_width_us: 20,
+      short_count: 5,
+      gaps_preset: gapsPreset,
+    };
+    const pivEl = document.getElementById("v4-trig-opt-piv-period");
+    // A select with no matching option also exposes value="", but is not
+    // the explicit "Keep current" choice.
+    const rawPiv = pivEl?.selectedIndex === -1 ? null : (pivEl ? pivEl.value : "");
+    if (rawPiv !== "") {
+      if (typeof rawPiv !== "string" || !/^\d+$/.test(rawPiv)) {
+        if (out) {
+          out.textContent = "Trigger mode config ERROR: PIV period (µs) must be an integer between 4500 and 25000.";
+        }
+        return;
+      }
+      pivPeriodUs = parseInt(rawPiv, 10);
+      if (!Number.isInteger(pivPeriodUs) || pivPeriodUs < 4500 || pivPeriodUs > 25000) {
+        if (out) {
+          out.textContent = "Trigger mode config ERROR: PIV period (µs) must be an integer between 4500 and 25000.";
+        }
+        return;
+      }
+      body.piv_period_us = pivPeriodUs;
     }
+    const pivNote = pivPeriodUs !== null ? `, piv=${pivPeriodUs} µs` : "";
+    label = `Step 2a Optical-Only (SHORT 5×20 µs, ${V4_OPTICAL_GAPS_LABELS[gapsPreset]}, ${pathMmStr} mm${pivNote}, mic=log)`;
   }
 
   if (out) {
@@ -1669,12 +1792,11 @@ async function configureTriggerMode(kind) {
       out.textContent = `Trigger mode config ERROR: ${(data && data.message) || JSON.stringify(data)}`;
     } else {
       const d = data.data || {};
+      const pivNote = pivPeriodUs !== null ? `, piv=${pivPeriodUs} µs` : "";
       const lines = [
         isMicOnly
           ? `Configured 2b MIC_ONLY (${d.preset || micPreset}, beam_off=${Boolean(d.beam_off)}):`
-          : isOpticalLut
-            ? `Configured 2a-LUT OPTICAL_ONLY (mode=lut, default gaps, ${pathMmStr} mm, mic=log):`
-            : `Configured 2a OPTICAL_ONLY (mode=short, 5×20 µs requested, ${V4_OPTICAL_GAPS_LABELS[gapsPreset]}, ${pathMmStr} mm, mic=log). Check scheduled pulses in the shot report:`,
+          : `Configured 2a OPTICAL_ONLY (mode=short, 5×20 µs requested, ${V4_OPTICAL_GAPS_LABELS[gapsPreset]}, ${pathMmStr} mm${pivNote}, mic=log). Check scheduled pulses in the shot report:`,
         d.output || "",
       ];
       if (d.custom_output) lines.push(d.custom_output);
@@ -1763,6 +1885,10 @@ function _renderPowerPolicy(p) {
   if (wakeBanner) {
     wakeBanner.classList.toggle("hidden", !p.wake_needs_live_rearm);
   }
+  v4PowerCountdownActive = Boolean(
+    p && (p.auto_shutdown_uncertain || p.auto_shutdown_last_error || p.auto_shutdown_triggered || !p.pause_reason)
+  );
+  _updateV4PowerBarVisibility();
   if (!badge) return;
   if (p.auto_shutdown_uncertain || p.auto_shutdown_last_error) {
     badge.className = "badge badge-warning badge-sm";
@@ -1934,11 +2060,13 @@ async function saveV4SessionConfig(restartLm) {
 }
 
 async function controlPitracLm(action) {
+  const seq = ++_refreshSeq.lmControl;
   const startBtn = document.getElementById("v4-lm-start-btn");
   const stopBtn = document.getElementById("v4-lm-stop-btn");
   const msg = document.getElementById("v4-sess-msg");
   if (startBtn) startBtn.disabled = true;
-  if (stopBtn) stopBtn.disabled = true;
+  // This is now the only Stop control. Do not lock it behind a pending Start.
+  if (stopBtn) stopBtn.disabled = action === "stop";
   if (msg) {
     msg.classList.remove("hidden");
     msg.className = "text-xs font-mono text-info";
@@ -1946,15 +2074,18 @@ async function controlPitracLm(action) {
   }
   try {
     const { data } = await fetchJson(`/api/pitrac/${action}`, { method: "POST" });
-    if (msg) {
-      const ok = data && data.status && data.status !== "error";
+    if (seq === _refreshSeq.lmControl && msg) {
+      const ok = ["started", "already_running", "stopped"].includes(data?.status);
       msg.className = "text-xs font-mono " + (ok ? "text-success" : "text-error");
       msg.textContent = (data && data.message) || JSON.stringify(data);
     }
+    // Recheck actual service state even when a late Start reply follows Stop.
     await Promise.all([refreshV4SessionConfig(), refreshBoardStatus(), refreshCamStatus()]);
   } finally {
-    if (startBtn) startBtn.disabled = false;
-    if (stopBtn) stopBtn.disabled = false;
+    if (seq === _refreshSeq.lmControl) {
+      if (startBtn) startBtn.disabled = false;
+      if (stopBtn) stopBtn.disabled = false;
+    }
   }
 }
 
@@ -2171,7 +2302,12 @@ async function startLiveContinuousSession() {
     if (out) out.textContent = "Check the live 850 nm calibration safety box above first.";
     return;
   }
-  const targetAmps = Number(document.getElementById("v4-cal-amps")?.value ?? 9.0) || 9.0;
+  const targetAmps = Number(document.getElementById("v4-cal-amps")?.value);
+  if (!Number.isFinite(targetAmps) || targetAmps < 2 || targetAmps > 9) {
+    safety.checked = false;
+    if (out) out.textContent = "Set Target A between 2 and 9 A in Advanced before confirming LIVE.";
+    return;
+  }
   const beamDuty = Number(document.getElementById("v4-sess-beam-duty")?.value ?? 25);
   const readyGate = _selectedReadyGate();
   const reqReady = readyGate === "p6_required";
@@ -2226,23 +2362,29 @@ async function startLiveContinuousSession() {
 }
 
 async function runGuidedStrobeCal() {
-  const confirm = document.getElementById("v4-cal-confirm").checked;
+  const confirmEl = document.getElementById("v4-bench-cal-confirm");
   const summary = document.getElementById("v4-cal-summary");
   const out = document.getElementById("v4-cal-output");
   const badge = document.getElementById("v4-cal-badge");
   const btn = document.getElementById("v4-cal-btn");
-  if (!confirm) {
+  if (!confirmEl?.checked) {
     summary.textContent = "Check the live 850 nm calibration safety box first.";
     summary.className = "text-xs font-mono text-warning";
     return;
   }
-  const target_amps = Number(document.getElementById("v4-cal-amps").value) || 9.0;
+  const target_amps = Number(document.getElementById("v4-bench-cal-amps")?.value);
+  confirmEl.checked = false;
+  if (!Number.isFinite(target_amps) || target_amps < 2 || target_amps > 9) {
+    summary.textContent = "Enter a calibration target between 2 and 9 A.";
+    summary.className = "text-xs font-mono text-warning";
+    return;
+  }
   btn.disabled = true;
   if (badge) {
     badge.className = "badge badge-warning font-mono text-xs";
     badge.textContent = "LIVE CAL…";
   }
-  summary.textContent = `Running 3% staircase + strobe cal ${target_amps.toFixed(1)} A (auto-disarm to DRY guaranteed)…`;
+  summary.textContent = `Running 3% staircase + strobe cal ${target_amps.toFixed(1)} A. Wait for verified DRY…`;
   summary.className = "text-xs font-mono text-info";
   out.textContent = "Executing supervised staircase and bisection solve (up to ~15 s)…";
   try {
@@ -2620,6 +2762,7 @@ function _saveFocusRois() {
 }
 
 function _isFocusOverlayEnabled() {
+  if (_isElHidden("v4-preview-focus-bar")) return false;
   const el = typeof document !== "undefined" ? document.getElementById("v4-focus-toggle") : null;
   return !el || el.checked;
 }
@@ -2734,8 +2877,8 @@ function setFocusDrawMode(mode) {
     const cv = document.getElementById(`${role}-focus-canvas`);
     if (!cv) continue;
     cv.className = v4FocusDrawMode
-      ? "absolute inset-0 w-full h-full pointer-events-auto cursor-crosshair"
-      : "absolute inset-0 w-full h-full pointer-events-none";
+      ? "absolute w-full pointer-events-auto cursor-crosshair"
+      : "absolute w-full pointer-events-none";
   }
 }
 
@@ -2777,7 +2920,31 @@ function _mat3TVec(M, v) {
   ];
 }
 
-function _projectCamPoint(pCam, camCal, iw, ih) {
+function _resolveCamRoiScale(iw, ih, calW, calH, roiY) {
+  const cw = calW || iw || 1600;
+  const ch = calH || ih || 1400;
+  const w = iw || cw;
+  const h = ih || ch;
+  const ry = (roiY !== undefined && roiY !== null && Number.isFinite(Number(roiY)))
+    ? Math.max(0, Number(roiY))
+    : 0;
+  const sx = w / cw;
+  const isProportionalDownscale =
+    ry === 0 &&
+    w < cw &&
+    h < ch &&
+    Math.abs(sx - (h / ch)) <= 1e-3;
+  const isVerticalCrop =
+    ry > 0 ||
+    (w === cw && h < ch) ||
+    (!isProportionalDownscale && h < ch);
+  if (isVerticalCrop) {
+    return { sx, sy: sx, roiY: ry };
+  }
+  return { sx, sy: h / ch, roiY: 0 };
+}
+
+function _projectCamPoint(pCam, camCal, iw, ih, roiY = 0) {
   if (!pCam || !(pCam[2] > 0.05)) return null;
   const x = pCam[0] / pCam[2];
   const y = pCam[1] / pCam[2];
@@ -2796,19 +2963,21 @@ function _projectCamPoint(pCam, camCal, iw, ih) {
     xd = x * rad + 2.0 * p1 * x * y + p2 * (r2 + 2.0 * x * x);
     yd = y * rad + p1 * (r2 + 2.0 * y * y) + 2.0 * p2 * x * y;
   }
-  const fx = K ? Number(K[0][0]) : 1230.0 * (iw / 1600.0);
-  const fy = K ? Number(K[1][1]) : 1230.0 * (ih / 1400.0);
-  const cx = K ? Number(K[0][2]) : iw * 0.5;
-  const cy = K ? Number(K[1][2]) : ih * 0.5;
-  const calW = camCal && Array.isArray(camCal.image_size) ? Number(camCal.image_size[0] || iw) : iw;
-  const calH = camCal && Array.isArray(camCal.image_size) ? Number(camCal.image_size[1] || ih) : ih;
+  const calW = Number(camCal?.image_size?.[0] || 1600);
+  const calH = Number(camCal?.image_size?.[1] || 1400);
+  const scale = _resolveCamRoiScale(iw, ih, calW, calH, roiY);
+  const fx = K ? Number(K[0][0]) : 1230.0 * (calW / 1600.0);
+  const fy = K ? Number(K[1][1]) : 1230.0 * (calW / 1600.0);
+  const cx = K ? Number(K[0][2]) : calW * 0.5;
+  const cy = K ? Number(K[1][2]) : calH * 0.5;
+  const cyEff = cy - scale.roiY;
   return {
-    u: (fx * xd + cx) * (iw / (calW || iw)),
-    v: (fy * yd + cy) * (ih / (calH || ih)),
+    u: (fx * xd + cx) * scale.sx,
+    v: (fy * yd + cyEff) * scale.sy,
   };
 }
 
-function _projectAlignmentPoint(xM, dM, zRelCam0M, role, mode, rig, iw, ih) {
+function _projectAlignmentPoint(xM, dM, zRelCam0M, role, mode, rig, iw, ih, roiY) {
   const st = rig && rig.stereo ? rig.stereo : null;
   const hasWorld = Boolean(
     st &&
@@ -2847,18 +3016,20 @@ function _projectAlignmentPoint(xM, dM, zRelCam0M, role, mode, rig, iw, ih) {
       ];
     }
   }
-  return _projectCamPoint(pCam, rig ? rig[role] : null, iw, ih);
+  const effRoiY = roiY !== undefined ? roiY : (v4CamRoiY[role] || 0);
+  return _projectCamPoint(pCam, rig ? rig[role] : null, iw, ih, effRoiY);
 }
 
-function _undistortPixel(u, v, camCal, iw, ih) {
+function _undistortPixel(u, v, camCal, iw, ih, roiY = 0) {
   const K = camCal && Array.isArray(camCal.camera_matrix) ? camCal.camera_matrix : null;
   const D = camCal && Array.isArray(camCal.dist_coeffs) ? camCal.dist_coeffs : null;
-  const calW = camCal && Array.isArray(camCal.image_size) ? Number(camCal.image_size[0] || iw) : iw;
-  const calH = camCal && Array.isArray(camCal.image_size) ? Number(camCal.image_size[1] || ih) : ih;
-  const uc = u * ((calW || iw) / (iw || 1600));
-  const vc = v * ((calH || ih) / (ih || 1400));
+  const calW = Number(camCal?.image_size?.[0] || 1600);
+  const calH = Number(camCal?.image_size?.[1] || 1400);
+  const scale = _resolveCamRoiScale(iw, ih, calW, calH, roiY);
+  const uc = u / (scale.sx || 1.0);
+  const vc = (v / (scale.sy || 1.0)) + scale.roiY;
   const fx = K ? Number(K[0][0]) : 1230.0 * ((calW || 1600) / 1600.0);
-  const fy = K ? Number(K[1][1]) : 1230.0 * ((calH || 1400) / 1400.0);
+  const fy = K ? Number(K[1][1]) : 1230.0 * ((calW || 1600) / 1600.0);
   const cx = K ? Number(K[0][2]) : (calW || 1600) * 0.5;
   const cy = K ? Number(K[1][2]) : (calH || 1400) * 0.5;
   const xd = (uc - cx) / fx;
@@ -2884,7 +3055,7 @@ function _undistortPixel(u, v, camCal, iw, ih) {
   return [x / n, y / n, 1.0 / n];
 }
 
-function _triangulateStereoBall(det0, det1, mode, rig, iw, ih) {
+function _triangulateStereoBall(det0, det1, mode, rig, iw, ih, roiY0, roiY1) {
   if (!det0 || !det1 || !Number.isFinite(det0.cx) || !Number.isFinite(det1.cx)) return null;
   const st = rig && rig.stereo ? rig.stereo : null;
   const hasStereo = Boolean(
@@ -2897,8 +3068,10 @@ function _triangulateStereoBall(det0, det1, mode, rig, iw, ih) {
   if (!hasStereo) return null;
   const w = iw || 1600;
   const h = ih || 1400;
-  const d0 = _undistortPixel(det0.cx, det0.cy, rig.cam0, w, h);
-  const d1c = _undistortPixel(det1.cx, det1.cy, rig.cam1, w, h);
+  const ry0 = roiY0 !== undefined ? roiY0 : (v4CamRoiY.cam0 || 0);
+  const ry1 = roiY1 !== undefined ? roiY1 : (v4CamRoiY.cam1 || 0);
+  const d0 = _undistortPixel(det0.cx, det0.cy, rig.cam0, w, h, ry0);
+  const d1c = _undistortPixel(det1.cx, det1.cy, rig.cam1, w, h, ry1);
   const d1 = _mat3TVec(st.R_10, d1c);
   const negO1 = _mat3TVec(st.R_10, st.t_10);
   const O1 = [-negO1[0], -negO1[1], -negO1[2]];
@@ -2928,8 +3101,8 @@ function _triangulateStereoBall(det0, det1, mode, rig, iw, ih) {
     dM = pCam0[2];
     zM = -pCam0[1];
   }
-  const rp0 = _projectAlignmentPoint(xM, dM, zM, "cam0", mode, rig, w, h);
-  const rp1 = _projectAlignmentPoint(xM, dM, zM, "cam1", mode, rig, w, h);
+  const rp0 = _projectAlignmentPoint(xM, dM, zM, "cam0", mode, rig, w, h, ry0);
+  const rp1 = _projectAlignmentPoint(xM, dM, zM, "cam1", mode, rig, w, h, ry1);
   const err0 = rp0 ? Math.hypot(rp0.u - det0.cx, rp0.v - det0.cy) : 999;
   const err1 = rp1 ? Math.hypot(rp1.u - det1.cx, rp1.v - det1.cy) : 999;
   return {
@@ -2948,8 +3121,17 @@ function _updateDetectedBall3D() {
   const prefs = _readAlignGuidePrefsFromDom();
   const img0 = document.getElementById("cam0-img");
   const iw = (img0 && img0.naturalWidth >= 100) ? img0.naturalWidth : 1600;
-  const ih = (img0 && img0.naturalHeight >= 100) ? img0.naturalHeight : 1400;
-  v4LastBall3D = _triangulateStereoBall(v4LastBallDets.cam0, v4LastBallDets.cam1, prefs.mode, v4ActiveRig, iw, ih);
+  const ih = (img0 && img0.naturalHeight >= 64) ? img0.naturalHeight : (v4CamHeight.cam0 || 1400);
+  v4LastBall3D = _triangulateStereoBall(
+    v4LastBallDets.cam0,
+    v4LastBallDets.cam1,
+    prefs.mode,
+    v4ActiveRig,
+    iw,
+    ih,
+    v4CamRoiY.cam0,
+    v4CamRoiY.cam1
+  );
 
   const readout = document.getElementById("v4-align-ball-readout");
   const bBtn = document.getElementById("v4-align-snap-ball");
@@ -2983,6 +3165,7 @@ function snapAlignZToBall(which) {
 }
 
 function _isAlignGuideEnabled() {
+  if (_isElHidden("v4-preview-align-bar")) return false;
   const el = typeof document !== "undefined" ? document.getElementById("v4-align-toggle") : null;
   return Boolean(el && el.checked);
 }
@@ -3207,9 +3390,9 @@ function updateFocusOverlay(role) {
   const alignOn = _isAlignGuideEnabled();
   if (!focusOn && !alignOn) return;
 
-  const haveImg = Boolean(img.complete && img.naturalWidth >= 100 && img.naturalHeight >= 100);
+  const haveImg = Boolean(img.complete && img.naturalWidth >= 100 && img.naturalHeight >= 64);
   const iw = haveImg ? img.naturalWidth : (cv.width || 1600);
-  const ih = haveImg ? img.naturalHeight : (cv.height || 1400);
+  const ih = haveImg ? img.naturalHeight : (cv.height || v4CamHeight[role] || 1400);
   if (cv.width !== iw || cv.height !== ih) {
     cv.width = iw;
     cv.height = ih;
@@ -3370,9 +3553,185 @@ function _initFocusCanvasInteraction() {
   }
 }
 
+const V4_ADVANCED_STORAGE_KEY = "pitrac_v4_advanced_mode";
+const V4_TAB_STORAGE_KEY = "pitrac_v4_active_tab";
+let v4AdvancedMode = false;
+let v4ActiveTab = "session";
+let v4PowerCountdownActive = false;
+
+function _toggleHidden(el, hidden) {
+  if (!el || !el.classList || typeof el.classList.toggle !== "function") return;
+  el.classList.toggle("hidden", Boolean(hidden));
+}
+
+function _isElHidden(id) {
+  const el = typeof document !== "undefined" ? document.getElementById(id) : null;
+  return Boolean(el && el.classList && typeof el.classList.contains === "function" && el.classList.contains("hidden"));
+}
+
+function _updateV4PowerBarVisibility() {
+  const bar = typeof document !== "undefined" ? document.getElementById("v4-power-bar") : null;
+  _toggleHidden(bar, !(v4AdvancedMode || v4PowerCountdownActive));
+}
+
+function _updateV4PreviewToolbar() {
+  if (typeof document === "undefined") return;
+  const onCal = v4ActiveTab === "calibration";
+  const onSession = v4ActiveTab === "session";
+  _toggleHidden(document.getElementById("v4-preview-card"), !(onSession || onCal));
+  _toggleHidden(document.getElementById("v4-preview-swap-wrap"), !onCal);
+  _toggleHidden(document.getElementById("v4-preview-nir-wrap"), !onCal);
+  _toggleHidden(document.getElementById("v4-preview-nir-detail-wrap"), !onCal);
+  _toggleHidden(document.getElementById("v4-preview-exp-wrap"), !(onCal || v4AdvancedMode));
+  _toggleHidden(document.getElementById("v4-preview-flash-wrap"), !v4AdvancedMode);
+  _toggleHidden(document.getElementById("v4-preview-focus-bar"), !onCal);
+  _toggleHidden(document.getElementById("v4-preview-align-bar"), !onCal);
+}
+
+function setV4AdvancedMode(enabled, persist = true) {
+  v4AdvancedMode = Boolean(enabled);
+  if (typeof document !== "undefined") {
+    if (!v4AdvancedMode) {
+      resetManualCapture();
+      const flash = document.getElementById("v4-flash-confirm");
+      if (flash) flash.checked = false;
+    }
+    const toggle = document.getElementById("v4-advanced-toggle");
+    if (toggle) toggle.checked = v4AdvancedMode;
+    if (typeof document.querySelectorAll === "function") {
+      document.querySelectorAll(".v4-advanced-only").forEach((el) => {
+        _toggleHidden(el, !v4AdvancedMode);
+      });
+    }
+    _toggleHidden(document.getElementById("v4-tab-btn-bench"), !v4AdvancedMode);
+  }
+  if (persist) {
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(V4_ADVANCED_STORAGE_KEY, v4AdvancedMode ? "1" : "0");
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  _updateV4PowerBarVisibility();
+  if (!v4AdvancedMode && v4ActiveTab === "bench") {
+    setV4ActiveTab("session", persist);
+    return;
+  }
+  _updateV4PreviewToolbar();
+}
+
+function onV4AdvancedToggle() {
+  const toggle = typeof document !== "undefined" ? document.getElementById("v4-advanced-toggle") : null;
+  setV4AdvancedMode(Boolean(toggle && toggle.checked), true);
+}
+
+function setV4ActiveTab(tab, persist = true) {
+  let next = tab === "calibration" || tab === "bench" ? tab : "session";
+  if (next === "bench" && !v4AdvancedMode) {
+    next = "session";
+  }
+  if ((_guidedActive || _guidedStarting) && next !== "calibration") {
+    stopGuidedSweep("TAB_SWITCH");
+    next = "calibration";
+  }
+  const prevTab = v4ActiveTab;
+  v4ActiveTab = next;
+  if (typeof document !== "undefined") {
+    for (const name of ["session", "calibration", "bench"]) {
+      const btn = document.getElementById(`v4-tab-btn-${name}`);
+      const panel = document.getElementById(`v4-panel-${name}`);
+      const active = name === v4ActiveTab;
+      if (btn) {
+        if (btn.classList && typeof btn.classList.toggle === "function") {
+          btn.classList.toggle("tab-active", active);
+        }
+        if (typeof btn.setAttribute === "function") {
+          btn.setAttribute("aria-selected", active ? "true" : "false");
+        }
+      }
+      _toggleHidden(panel, !active);
+    }
+    if (prevTab !== v4ActiveTab) {
+      if (prevTab === "calibration") resetManualCapture();
+      if (v4ActiveTab === "bench" && v4LiveActive) toggleAutoRefresh();
+      for (const id of ["v4-cal-confirm", "v4-bench-cal-confirm", "v4-flash-confirm", "guided-strobe-confirm"]) {
+        const check = document.getElementById(id);
+        if (check) check.checked = false;
+      }
+    }
+  }
+  _updateV4PreviewToolbar();
+  if (v4ActiveTab !== "calibration" && v4FocusDrawMode) {
+    setFocusDrawMode(null);
+  }
+  updateFocusOverlay("cam0");
+  updateFocusOverlay("cam1");
+  if (persist) {
+    try {
+      if (typeof localStorage !== "undefined") {
+        localStorage.setItem(V4_TAB_STORAGE_KEY, v4ActiveTab);
+      }
+    } catch {
+      /* ignore */
+    }
+    try {
+      if (typeof window !== "undefined" && window.history && typeof window.history.replaceState === "function" && window.location) {
+        const hash = `#${v4ActiveTab}`;
+        if (window.location.hash !== hash) {
+          window.history.replaceState(null, "", hash);
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function _readV4TabFromHash() {
+  try {
+    const raw = (typeof window !== "undefined" && window.location && window.location.hash)
+      ? window.location.hash.replace(/^#/, "").trim().toLowerCase()
+      : "";
+    if (raw === "session" || raw === "calibration" || raw === "bench") return raw;
+  } catch {
+    /* ignore */
+  }
+  return "";
+}
+
+function _initV4Workspace() {
+  let savedAdv = false;
+  let savedTab = "session";
+  try {
+    if (typeof localStorage !== "undefined") {
+      savedAdv = localStorage.getItem(V4_ADVANCED_STORAGE_KEY) === "1";
+      const storedTab = localStorage.getItem(V4_TAB_STORAGE_KEY);
+      if (storedTab === "session" || storedTab === "calibration" || storedTab === "bench") {
+        savedTab = storedTab;
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  const hashTab = _readV4TabFromHash();
+  const initialTab = hashTab || savedTab;
+  setV4AdvancedMode(savedAdv, false);
+  setV4ActiveTab(initialTab, false);
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  window.addEventListener("hashchange", () => {
+    const h = _readV4TabFromHash();
+    if (h) setV4ActiveTab(h, true);
+  });
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   updateExpLabel();
   _loadAlignGuidePrefs();
+  _initV4Workspace();
   _initFocusCanvasInteraction();
   refreshBoardAll();
   setInterval(refreshBoardStatus, 4000);

@@ -4,6 +4,7 @@
  */
 
 #include "v4_rig_loader.hpp"
+#include "v4l2_mira220_backend.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -22,6 +23,7 @@ struct JsonVal {
     enum class Type { kNull, kBool, kNumber, kString, kArray, kObject };
     Type type = Type::kNull;
     bool b = false;
+    bool integer_token = false;
     double num = 0.0;
     std::string str;
     std::vector<JsonVal> arr;
@@ -133,6 +135,7 @@ private:
             digits = true;
         }
         if (!digits) return false;
+        const size_t integer_end = pos_;
         if (pos_ < s_.size() && s_[pos_] == '.') {
             ++pos_;
             while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) ++pos_;
@@ -147,6 +150,7 @@ private:
         const double val = std::strtod(tok.c_str(), &endp);
         if (endp == tok.c_str() || !std::isfinite(val)) return false;
         out.type = JsonVal::Type::kNumber;
+        out.integer_token = pos_ == integer_end;
         out.num = val;
         return true;
     }
@@ -713,6 +717,95 @@ bool LoadBoardV4SessionConfigFromJson(
 
     scfg_out = std::move(tmp);
     return any_found;
+}
+
+bool LoadCamdStatusRoiFromJson(const std::string& response, uint32_t& height,
+                               uint32_t& y0, uint32_t& y1, bool& found, std::string& err) {
+    found = false;
+    JsonVal root;
+    bool ok = false;
+    if (!MiniJsonParser(response).Parse(root) || !AsBool(root.Find("ok"), ok) || !ok) {
+        err = "Incomplete or unsuccessful camd status response";
+        return false;
+    }
+    const auto* data = root.Find("data");
+    if (!data || data->type != JsonVal::Type::kObject) {
+        err = "Missing camd status data";
+        return false;
+    }
+    const auto* h = data->Find("roi_height");
+    const auto* a = data->Find("cam0_roi_y");
+    const auto* b = data->Find("cam1_roi_y");
+    if (!h && !a && !b) return true;
+    auto valid = [](const JsonVal* v) {
+        return v && v->integer_token && v->num >= 0 && v->num <= kMira220Height;
+    };
+    if (!valid(h) || !valid(a) || !valid(b)) {
+        err = "Missing or invalid camd ROI integer";
+        return false;
+    }
+    const auto rh = static_cast<uint32_t>(h->num);
+    const auto r0 = static_cast<uint32_t>(a->num);
+    const auto r1 = static_cast<uint32_t>(b->num);
+    if (!ValidateMira220VerticalRoi(r0, rh, &err) || !ValidateMira220VerticalRoi(r1, rh, &err)) return false;
+    height = rh;
+    y0 = r0;
+    y1 = r1;
+    found = true;
+    return true;
+}
+
+bool ApplyRoiToRigCalibration(
+    StereoRigCalibration& rig,
+    uint32_t cam0_roi_y,
+    uint32_t cam0_roi_h,
+    uint32_t cam1_roi_y,
+    uint32_t cam1_roi_h,
+    std::string* err) {
+
+    constexpr uint32_t kFullHeight = 1400u;
+    constexpr uint32_t kMinRoiHeight = 64u;
+    auto fail = [&](const std::string& msg) {
+        if (err) *err = msg;
+        return false;
+    };
+
+    if (rig.cam0.height != static_cast<int>(kFullHeight) ||
+        rig.cam1.height != static_cast<int>(kFullHeight)) {
+        return fail("ApplyRoiToRigCalibration requires raw 1400-row base rig calibration (got cam0.height=" +
+                    std::to_string(rig.cam0.height) + ", cam1.height=" +
+                    std::to_string(rig.cam1.height) + ")");
+    }
+    auto check_cam = [&](const char* label, uint32_t roi_y, uint32_t roi_h) -> bool {
+        if (roi_h < kMinRoiHeight || roi_h > kFullHeight || (roi_h % 4u) != 0u) {
+            return fail(std::string(label) + ": invalid roi_h=" + std::to_string(roi_h) +
+                        " (must be in [64, 1400] and divisible by 4)");
+        }
+        if ((roi_y % 2u) != 0u) {
+            return fail(std::string(label) + ": invalid roi_y=" + std::to_string(roi_y) +
+                        " (must be even)");
+        }
+        if (static_cast<uint64_t>(roi_y) + static_cast<uint64_t>(roi_h) > kFullHeight) {
+            return fail(std::string(label) + ": roi_y (" + std::to_string(roi_y) +
+                        ") + roi_h (" + std::to_string(roi_h) + ") exceeds 1400");
+        }
+        return true;
+    };
+    if (!check_cam("cam0", cam0_roi_y, cam0_roi_h) ||
+        !check_cam("cam1", cam1_roi_y, cam1_roi_h)) {
+        return false;
+    }
+
+    if (cam0_roi_y == 0u && cam0_roi_h == kFullHeight &&
+        cam1_roi_y == 0u && cam1_roi_h == kFullHeight) {
+        return true;
+    }
+
+    rig.cam0.cy -= static_cast<double>(cam0_roi_y);
+    rig.cam0.height = static_cast<int>(cam0_roi_h);
+    rig.cam1.cy -= static_cast<double>(cam1_roi_y);
+    rig.cam1.height = static_cast<int>(cam1_roi_h);
+    return true;
 }
 
 }  // namespace golf_sim::v4

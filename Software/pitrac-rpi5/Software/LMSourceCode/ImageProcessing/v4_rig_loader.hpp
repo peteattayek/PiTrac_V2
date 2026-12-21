@@ -71,4 +71,21 @@ bool LoadBoardV4SessionConfigFromJson(
     const std::string& config_json,
     BoardV4SessionConfig& scfg_out);
 
+// Only adopt a complete camd status tuple. Legacy status has no ROI fields.
+bool LoadCamdStatusRoiFromJson(const std::string& response, uint32_t& height,
+                               uint32_t& y0, uint32_t& y1, bool& found, std::string& err);
+
+// Apply active Mira220 vertical ROI to an in-memory runtime StereoRigCalibration loaded
+// from a full raw [1600, 1400] rig.json. Shifts ONLY cy' = cy - roi_y and height' = roi_h
+// per camera; leaves fx, fy, cx, dist, R_10, t_10, R_world_from_cam0, t_world_cam0 untouched.
+// Exact no-op when (0, 1400, 0, 1400). Fails closed without mutating `rig` on invalid ROI
+// or if `rig` is not in raw 1400-row base coordinates. Never mutate on-disk rig.json!
+bool ApplyRoiToRigCalibration(
+    StereoRigCalibration& rig,
+    uint32_t cam0_roi_y,
+    uint32_t cam0_roi_h,
+    uint32_t cam1_roi_y,
+    uint32_t cam1_roi_h,
+    std::string* err = nullptr);
+
 }  // namespace golf_sim::v4

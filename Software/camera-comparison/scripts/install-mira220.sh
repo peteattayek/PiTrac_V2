@@ -9,6 +9,8 @@ umask 022
 
 readonly REPOSITORY=https://github.com/ams-OSRAM/mira220_v4l2_driver.git
 readonly COMMIT=aeedd655d12f6698000416aa6fd94b6f4dfa7b16
+readonly SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+readonly PATCH_FILE=$SCRIPT_DIR/../patches/mira220-vertical-roi.patch
 readonly STATE=/var/lib/pitrac-mira220-nir
 readonly MANIFEST=$STATE/ownership.env
 readonly LOCK=/run/pitrac-mira220-nir.lock
@@ -21,6 +23,7 @@ kernel=
 module=
 build=
 work=
+patch_hash=
 module_hash=
 overlay_hash=
 source_version=
@@ -53,15 +56,16 @@ Usage: install-mira220.sh --check | --install | --remove | --help
              No sudo, network, build, cache, depmod, or configuration writes.
   --install  Run as a NORMAL user on Pi 5, Linux aarch64, Trixie, a running
              Raspberry Pi 6.18.x rpi-2712 kernel and its matching headers.
-             Fetch/build the pinned vendor revision in a dedicated user cache.
+             Fetch the pinned revision, apply patches/mira220-vertical-roi.patch,
+             and build in a dedicated user cache.
              Use sudo only for scoped installation/dependency/initramfs writes.
   --remove   Explicitly remove checksum-matching owned files. First restore
              boot camera configuration and manually reboot so mira220 is not
              loaded. Run on the recorded kernel; headers are not needed.
   --help     Show this help without platform checks.
 
-The documented 6.18.50 profile passed dual-camera capture; see QUICKSTART.md
-for its buffering and explicitly reduced storage-headroom conditions.
+The documented 6.18.50 capture evidence predates the vertical ROI patch.
+See QUICKSTART.md for buffering and reduced storage-headroom conditions.
 This installer does not test capture. Other 6.18 releases remain candidates;
 6.12 and other kernel families are refused. No OS upgrades/reflash, libcamera replacement,
 packaged-file overwrite, module blacklist, config.txt edits, unload, or reboot.
@@ -272,7 +276,7 @@ read_ownership() {
         key=${BASH_REMATCH[1]}
         value=${BASH_REMATCH[2]}
         case $key in
-            schema|kernel|commit|module_sha|overlay_sha|srcversion|initramfs) ;;
+            schema|kernel|commit|patch_sha|module_sha|overlay_sha|srcversion|initramfs) ;;
             *) die "Unknown ownership key: $key" ;;
         esac
         [[ ! ${ownership[$key]+present} ]] || die "Duplicate ownership key: $key"
@@ -282,7 +286,15 @@ read_ownership() {
 }
 
 validate_ownership() {
-    [[ ${#ownership[@]} == 7 && ${ownership[schema]:-} == 1 &&
+    local count=${#ownership[@]}
+    if [[ ${ownership[patch_sha]+present} ]]; then
+        [[ $count == 8 && ${ownership[patch_sha]} =~ ^[a-f0-9]{64}$ ]] ||
+            die "Invalid/incompatible ownership manifest; manual audit required."
+    else
+        [[ $count == 7 ]] ||
+            die "Invalid/incompatible ownership manifest; manual audit required."
+    fi
+    [[ ${ownership[schema]:-} == 1 &&
        ${ownership[commit]:-} == "$COMMIT" &&
        ${ownership[module_sha]:-} =~ ^[a-f0-9]{64}$ &&
        ${ownership[overlay_sha]:-} =~ ^[a-f0-9]{64}$ &&
@@ -404,6 +416,12 @@ build_vendor() {
     git -C "$src" -c core.hooksPath=/dev/null -c core.autocrlf=false checkout --detach "$COMMIT"
     [[ $(git -C "$src" rev-parse HEAD) == "$COMMIT" &&
        -z $(git -C "$src" status --porcelain) ]] || die "Source checkout is not clean and pinned."
+    [[ -f $PATCH_FILE && ! -L $PATCH_FILE && -r $PATCH_FILE ]] ||
+        die "Required Mira220 vertical ROI patch is missing or unreadable: $PATCH_FILE"
+    patch_hash=$(hash_file "$PATCH_FILE")
+    git -C "$src" -c core.hooksPath=/dev/null apply --check "$PATCH_FILE" ||
+        die "Mira220 vertical ROI patch does not apply cleanly to $COMMIT: $PATCH_FILE"
+    git -C "$src" -c core.hooksPath=/dev/null apply "$PATCH_FILE"
     # Vendor Makefile: all -> make -C $(KDIR) M=$(SRC) modules. No overlay target.
     build_module "$src" "$build" "$kernel" 2>&1 | tee "$work/build.log"
     dtc -@ -I dts -O dtb -i "$src/dts/rpi" -o "$work/mira220-nir.dtbo" \
@@ -470,6 +488,14 @@ check_installation() {
         verify_owned_file "$OVERLAY" "${ownership[overlay_sha]}" no
         verify_precedence
         printf 'Owned module/overlay checksums and on-disk modinfo selection match.\n'
+        [[ -f $PATCH_FILE && ! -L $PATCH_FILE && -r $PATCH_FILE ]] ||
+            die "Required Mira220 vertical ROI patch is missing or unreadable: $PATCH_FILE"
+        local current_patch_sha
+        current_patch_sha=$(hash_file "$PATCH_FILE")
+        if [[ ${ownership[patch_sha]:-} != "$current_patch_sha" ]]; then
+            die "Recorded patch_sha (${ownership[patch_sha]:-none}) does not match current $PATCH_FILE ($current_patch_sha). Disable overlay, reboot, --remove, and --install to rebuild."
+        fi
+        printf 'Recorded vertical ROI patch SHA-256 matches %s.\n' "$PATCH_FILE"
         if [[ -r /sys/module/mira220/srcversion ]]; then
             [[ $(< /sys/module/mira220/srcversion) == "${ownership[srcversion]}" ]] ||
                 die "Loaded mira220 srcversion differs; on-disk modinfo alone does NOT identify the loaded module."
@@ -514,8 +540,8 @@ install_driver() {
     new_cache
     build_vendor
     phase=recording-ownership
-    printf 'schema=1\nkernel=%s\ncommit=%s\nmodule_sha=%s\noverlay_sha=%s\nsrcversion=%s\ninitramfs=%s\n' \
-        "$kernel" "$COMMIT" "$module_hash" "$overlay_hash" "$source_version" "$ramfs_mode" > "$work/ownership.env"
+    printf 'schema=1\nkernel=%s\ncommit=%s\npatch_sha=%s\nmodule_sha=%s\noverlay_sha=%s\nsrcversion=%s\ninitramfs=%s\n' \
+        "$kernel" "$COMMIT" "$patch_hash" "$module_hash" "$overlay_hash" "$source_version" "$ramfs_mode" > "$work/ownership.env"
     changed=1
     sudo -- mkdir -m 0755 -- "$STATE"
     write_new_root_file "$work/ownership.env" "$MANIFEST"

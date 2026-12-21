@@ -1481,6 +1481,20 @@ class V2CameraManager:
         finally:
             sock.close()
 
+    @staticmethod
+    def _with_camera_roi(data: Dict[str, Any]) -> Dict[str, Any]:
+        """Keep per-camera and flat capture offsets consistent, including legacy replies."""
+        result = dict(data)
+        for role in ("cam0", "cam1"):
+            if isinstance(data.get(role), dict):
+                camera = dict(data[role])
+                y = camera.get("roi_y")
+                if y is None:
+                    y = data.get(f"{role}_roi_y") or 0
+                camera["roi_y"] = result[f"{role}_roi_y"] = int(y)
+                result[role] = camera
+        return result
+
     def get_status(self) -> Dict[str, Any]:
         try:
             resp = self._call({"op": "status"})
@@ -1500,9 +1514,11 @@ class V2CameraManager:
                 "yolo_ready": False,
                 "error": resp.get("message", "pitrac-camd error"),
             }
-        data = dict(resp.get("data", {}))
+        data = self._with_camera_roi(resp.get("data", {}))
         data["reachable"] = True
         data.setdefault("swap_cameras", self._swap_cameras())
+        data.setdefault("cam0_roi_y", 0)
+        data.setdefault("cam1_roi_y", 0)
         return data
 
     def capture_snapshot(
@@ -1512,30 +1528,32 @@ class V2CameraManager:
         exposure_us: int = 25000,
         yolo: bool = False,
         quality: int = 82,
+        full_frame: bool = False,
     ) -> Dict[str, Any]:
         if camera not in ("cam0", "cam1", "both"):
             return {"ok": False, "error": "INVALID_CAMERA", "message": "camera must be cam0, cam1, or both"}
         exp = max(50, min(250000, int(exposure_us)))
         out_prefix = str(self.images_dir / "v4_preview")
+        req: Dict[str, Any] = {
+            "op": "snapshot",
+            "camera": camera,
+            "exposure_us": exp,
+            "yolo": bool(yolo),
+            "quality": max(40, min(98, int(quality))),
+            "out_prefix": out_prefix,
+        }
+        if full_frame:
+            req["full_frame"] = True
         try:
-            resp = self._call(
-                {
-                    "op": "snapshot",
-                    "camera": camera,
-                    "exposure_us": exp,
-                    "yolo": bool(yolo),
-                    "quality": max(40, min(98, int(quality))),
-                    "out_prefix": out_prefix,
-                }
-            )
+            resp = self._call(req)
         except CamDaemonUnavailableError as exc:
             return {"ok": False, "error": "CAMD_UNAVAILABLE", "message": str(exc)}
         if not resp.get("ok"):
             return resp
         ts = int(time.time() * 1000)
-        data = resp.get("data", {})
+        data = self._with_camera_roi(resp.get("data", {}))
         for role in ("cam0", "cam1"):
-            if role in data and "path" in data[role]:
+            if isinstance(data.get(role), dict) and "path" in data[role]:
                 fname = Path(data[role]["path"]).name
                 data[role]["image_url"] = f"/images/{fname}?t={ts}"
         return {"ok": True, "data": data}
@@ -1585,18 +1603,17 @@ class V2CameraManager:
         c1 = data.get("cam1", {})
         health = self.classify_ambient_nir(c0, c1)
         health["exposure_us"] = int(exposure_us)
-        health["cam0"] = {
-            "mean": c0.get("mean", 0.0),
-            "max": c0.get("max", 0.0),
-            "sharpness": c0.get("sharpness", 0.0),
-            "image_url": c0.get("image_url"),
-        }
-        health["cam1"] = {
-            "mean": c1.get("mean", 0.0),
-            "max": c1.get("max", 0.0),
-            "sharpness": c1.get("sharpness", 0.0),
-            "image_url": c1.get("image_url"),
-        }
+        for role, cam in (("cam0", c0), ("cam1", c1)):
+            health[f"{role}_roi_y"] = cam.get("roi_y", 0)
+            health[role] = {
+                "mean": cam.get("mean", 0.0),
+                "max": cam.get("max", 0.0),
+                "sharpness": cam.get("sharpness", 0.0),
+                "image_url": cam.get("image_url"),
+                "width": cam.get("width", 1600),
+                "height": cam.get("height", 1400),
+                "roi_y": health[f"{role}_roi_y"],
+            }
         return {"ok": True, "data": health}
 
     def capture_guarded_flash_snapshot(
@@ -1940,9 +1957,9 @@ class V2CameraManager:
                             }
                         else:
                             ts = int(time.time() * 1000)
-                            data = dict(cam_resp.get("data", {}))
+                            data = self._with_camera_roi(cam_resp.get("data", {}))
                             for role in ("cam0", "cam1"):
-                                if role in data and "path" in data[role]:
+                                if isinstance(data.get(role), dict) and "path" in data[role]:
                                     fname = Path(data[role]["path"]).name
                                     data[role]["image_url"] = f"/images/{fname}?t={ts}"
                             data["flash"] = {
@@ -2530,6 +2547,7 @@ class V2CameraManager:
                             "nframes": 8,
                             "yolo": False,
                             "raw12": True,
+                            "full_frame": True,
                             "digital_gain": dgain,
                             "out_prefix": str(self.images_dir / "v4_cal"),
                             "dataset_dir": str(flash_stage_root),

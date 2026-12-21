@@ -16,6 +16,7 @@ from typing import Any, Optional
 
 DEFAULT_PROFILE_PATH = Path("/etc/pitrac/hardware-profile.conf")
 DEFAULT_V4_MARKER_PATH = Path("/etc/pitrac/v4-provisioned")
+_V4_ROI_KEYS = ("PITRAC_V4_ROI_HEIGHT", "PITRAC_V4_CAM0_ROI_Y", "PITRAC_V4_CAM1_ROI_Y")
 
 
 class HardwareProfileError(RuntimeError):
@@ -45,15 +46,35 @@ def _parse_profile_file(path: Path) -> HardwareProfile:
             raise HardwareProfileError(f"Malformed line {lineno} in {path}: {line!r}")
         key, val = line.split("=", 1)
         key = key.strip()
-        val = val.strip().strip('"')
-        if key not in ("HARDWARE_PROFILE", "BOARD_VERSION", "PROVISIONED_AT", "PROVISIONED_BY", "V2_POWER_CONTRACT"):
+        val = val.strip()
+        if key in _V4_ROI_KEYS:
+            if len(val) >= 2 and val[0] == val[-1] == '"':
+                val = val[1:-1].strip()
+            if key in parsed or not val.isascii() or not val.isdecimal():
+                raise HardwareProfileError(f"Invalid or duplicate {key} at line {lineno} in {path}")
+            val = val.lstrip("0") or "0"
+            if len(val) > 4:
+                raise HardwareProfileError(f"Out-of-range {key} in {path}")
+        elif key not in ("HARDWARE_PROFILE", "BOARD_VERSION", "PROVISIONED_AT", "PROVISIONED_BY", "V2_POWER_CONTRACT"):
             raise HardwareProfileError(f"Unknown key {key!r} at line {lineno} in {path}")
+        else:
+            val = val.strip('"')
         if key in parsed and parsed[key] != val:
             raise HardwareProfileError(f"Conflicting values for {key} in {path}")
         parsed[key] = val
 
     name = parsed.get("HARDWARE_PROFILE", "")
     ver_str = parsed.get("BOARD_VERSION", "")
+    # The shared profile is also consumed by LM and camd. Validate it here,
+    # but use camd's actual capture metadata (including overrides) for display.
+    if any(key in parsed for key in _V4_ROI_KEYS):
+        height = int(parsed.get("PITRAC_V4_ROI_HEIGHT", "1400"))
+        if name != "board_v4" or not 64 <= height <= 1400 or height % 4:
+            raise HardwareProfileError(f"Invalid Board v4 vertical ROI in {path}")
+        for key in _V4_ROI_KEYS[1:]:
+            y = int(parsed.get(key, "0"))
+            if y % 2 or y + height > 1400:
+                raise HardwareProfileError(f"Invalid {key} for height {height} in {path}")
     if name == "board_v4":
         ver = int(ver_str) if ver_str else 4
         if ver != 4:

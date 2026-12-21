@@ -113,13 +113,22 @@ db_records_board_v4() {
 }
 
 # Parse /etc/pitrac/hardware-profile.conf strictly without executing shell code.
-# Echoes "<profile> <board_ver>" on stdout (board_ver may be empty for legacy),
-# or returns 2 if missing, 3 if corrupt/contradictory.
+# Echoes "<profile> <board_ver>" on stdout (board_ver may be empty for legacy).
+# With second argument "roi", emit only validated, normalized ROI assignments.
+# Returns 2 if missing, 3 if corrupt/contradictory.
 _read_profile_file_details() {
     local profile_path="${1:-$PITRAC_PROFILE_PATH}"
     [[ -f "$profile_path" ]] || return 2
 
-    local profile="" board_ver="" line key val
+    # Line-oriented Bash read silently drops NULs (e.g. 9<NUL>00 becomes 900).
+    # Read one snapshot up to NUL; only EOF is expected in this text file.
+    local contents="" roi_lines=""
+    if IFS= read -r -d '' contents < "$profile_path"; then
+        _hp_log_error "Unexpected NUL in ${profile_path}"
+        return 3
+    fi
+    local profile="" board_ver="" line key val raw_val
+    local has_roi=0 roi_h="" cam0_roi_y="" cam1_roi_y=""
     declare -A seen=()
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"
@@ -129,11 +138,45 @@ _read_profile_file_details() {
             return 3
         fi
         key="${BASH_REMATCH[1]}"
-        val="${BASH_REMATCH[2]}"
-        val="${val%\"}"
-        val="${val#\"}"
+        raw_val="${BASH_REMATCH[2]}"
         case "$key" in
-            HARDWARE_PROFILE|BOARD_VERSION|PROVISIONED_AT|PROVISIONED_BY|V2_POWER_CONTRACT) ;;
+            PITRAC_V4_ROI_HEIGHT|PITRAC_V4_CAM0_ROI_Y|PITRAC_V4_CAM1_ROI_Y)
+                if [[ -n "${seen[$key]+x}" ]]; then
+                    _hp_log_error "Duplicate key '${key}' in ${profile_path}"
+                    return 3
+                fi
+                val="$raw_val"
+                val="${val#"${val%%[![:space:]]*}"}"
+                val="${val%"${val##*[![:space:]]}"}"
+                if [[ ${#val} -ge 2 && "${val:0:1}" == '"' && "${val: -1}" == '"' ]]; then
+                    val="${val:1:${#val}-2}"
+                    val="${val#"${val%%[![:space:]]*}"}"
+                    val="${val%"${val##*[![:space:]]}"}"
+                fi
+                if [[ ! "$val" =~ ^[0123456789]+$ ]]; then
+                    _hp_log_error "Invalid ${key}='${raw_val}' in ${profile_path}"
+                    return 3
+                fi
+                val="${val#"${val%%[!0]*}"}"
+                val="${val:-0}"
+                if [[ ${#val} -gt 4 ]]; then
+                    _hp_log_error "Out-of-range ${key}='${raw_val}' in ${profile_path}"
+                    return 3
+                fi
+                seen[$key]="$val"
+                roi_lines+="${key}=${val}"$'\n'
+                has_roi=1
+                case "$key" in
+                    PITRAC_V4_ROI_HEIGHT) roi_h="$val" ;;
+                    PITRAC_V4_CAM0_ROI_Y) cam0_roi_y="$val" ;;
+                    PITRAC_V4_CAM1_ROI_Y) cam1_roi_y="$val" ;;
+                esac
+                continue
+                ;;
+            HARDWARE_PROFILE|BOARD_VERSION|PROVISIONED_AT|PROVISIONED_BY|V2_POWER_CONTRACT)
+                val="${raw_val%\"}"
+                val="${val#\"}"
+                ;;
             *)
                 _hp_log_error "Unknown key '${key}' in ${profile_path}"
                 return 3
@@ -148,18 +191,44 @@ _read_profile_file_details() {
             HARDWARE_PROFILE) profile="$val" ;;
             BOARD_VERSION)    board_ver="$val" ;;
         esac
-    done < "$profile_path"
+    done <<< "$contents"
 
-    if [[ "$profile" == "board_v4" && ( -z "$board_ver" || "$board_ver" == "4" ) ]]; then
-        printf 'board_v4 4\n'
-        return 0
-    elif [[ "$profile" == "legacy" && ( -z "$board_ver" || "$board_ver" =~ ^[123]$ ) ]]; then
-        printf 'legacy %s\n' "$board_ver"
-        return 0
+    if [[ $has_roi -eq 1 ]]; then
+        if [[ "$profile" != "board_v4" ]]; then
+            _hp_log_error "Board v4 ROI keys are invalid in profile '${profile}' (${profile_path})"
+            return 3
+        fi
+        local h_num=$(( 10#${roi_h:-1400} ))
+        local y0_num=$(( 10#${cam0_roi_y:-0} ))
+        local y1_num=$(( 10#${cam1_roi_y:-0} ))
+        if (( h_num < 64 || h_num > 1400 || (h_num % 4) != 0 )); then
+            _hp_log_error "Invalid PITRAC_V4_ROI_HEIGHT=${h_num} in ${profile_path}"
+            return 3
+        fi
+        if (( (y0_num % 2) != 0 || (y0_num + h_num) > 1400 )); then
+            _hp_log_error "Invalid PITRAC_V4_CAM0_ROI_Y=${y0_num} for height ${h_num} in ${profile_path}"
+            return 3
+        fi
+        if (( (y1_num % 2) != 0 || (y1_num + h_num) > 1400 )); then
+            _hp_log_error "Invalid PITRAC_V4_CAM1_ROI_Y=${y1_num} for height ${h_num} in ${profile_path}"
+            return 3
+        fi
     fi
 
-    _hp_log_error "Invalid or inconsistent profile in ${profile_path}: HARDWARE_PROFILE='${profile}' BOARD_VERSION='${board_ver}'"
-    return 3
+    if [[ "$profile" == "board_v4" && ( -z "$board_ver" || "$board_ver" == "4" ) ]]; then
+        board_ver=4
+    elif [[ "$profile" == "legacy" && ( -z "$board_ver" || "$board_ver" =~ ^[123]$ ) ]]; then
+        : # Legacy profiles can omit the board version.
+    else
+        _hp_log_error "Invalid or inconsistent profile in ${profile_path}: HARDWARE_PROFILE='${profile}' BOARD_VERSION='${board_ver}'"
+        return 3
+    fi
+
+    if [[ "${2:-}" == "roi" ]]; then
+        printf '%s' "$roi_lines"
+    else
+        printf '%s %s\n' "$profile" "$board_ver"
+    fi
 }
 
 # Parse /etc/pitrac/hardware-profile.conf strictly without executing shell code.
@@ -422,6 +491,13 @@ write_hardware_profile() {
     local dir
     dir="$(dirname "$profile_path")"
     mkdir -p "$dir"
+    local preserved_roi=""
+    if [[ "$profile" == "board_v4" && -f "$profile_path" ]]; then
+        if ! preserved_roi=$(_read_profile_file_details "$profile_path" roi); then
+            _hp_log_error "FAIL-CLOSED: refusing to overwrite invalid ${profile_path}"
+            return 1
+        fi
+    fi
     local tmp
     tmp=$(mktemp "${dir}/.hardware-profile.XXXXXX")
     cat > "$tmp" <<EOF
@@ -431,6 +507,9 @@ BOARD_VERSION=${board_ver}
 PROVISIONED_AT=$(date -Iseconds 2>/dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
 V2_POWER_CONTRACT=$( [[ "$profile" == "board_v4" ]] && echo "1" || echo "0" )
 EOF
+    if [[ -n "$preserved_roi" ]]; then
+        printf '%s\n' "$preserved_roi" >> "$tmp"
+    fi
     chmod 644 "$tmp"
     chown root:root "$tmp" 2>/dev/null || true
     mv -f "$tmp" "$profile_path"

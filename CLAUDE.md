@@ -17,11 +17,12 @@ the docs true.
    7c: 7c.0 and 7c.1 passed 2026-11-18 on Board 1; **7c.2 PASSED 2026-12-09 on Board 5** (`1.68`,
    `4–16 ns` inter-camera skew, `12/12` pairs, `CAM_TIMEOUT` PASS); 7c.3 passed 2026-11-20;
    `BENCH_P8_PI.md` §8.10 passed 2026-11-12; live stereo/spin and optical-pilot shots passed on
-   Board 5 (`1.69`–`1.81`); FW `1.79` passed TBYB + `capture trig` silicon checks on Board 1
-   on 2026-12-16; and **FW `1.81` (`1.80` Multi-Frame PIV + `1.81` slow-putt trim) + SW Option 1A
-   (`MAT_ROLLING`) are LIVE on Board 5 / `pitrac2` (`MidB200` rig + `1.5 mm` slit + `28.1°` light
-   sheet, 2026-12-19)**). Live board/SW status lives in `Hardware/firmware/PROGRESS.md` §0/§10 and
-   `Software/pitrac-rpi5/CAPABILITY_MATRIX.md`.
+   Board 5 (`1.69`–`1.82`); FW `1.79` passed TBYB + `capture trig` silicon checks on Board 1
+   on 2026-12-16; and **FW `1.82` (`1.80` Multi-Frame PIV + `1.81` slow-putt trim + `1.82`
+   pre-edge rolling quiet `adc_baseline` latch & ROI-ready `4500..25000 µs` PIV period) +
+   `SW-2`/`SW-3`/`SW-4` + patched `mira220.ko` are LIVE on Board 5 / `pitrac2` (`MidB200` rig
+   + `1.5 mm` slit + `28.1°` light sheet, 2026-12-21)**). Live board/SW status lives in
+   `Hardware/firmware/PROGRESS.md` §0/§10 and `Software/pitrac-rpi5/CAPABILITY_MATRIX.md`.
 4. For Pi 5 Board v4 integration work: **`Software/pitrac-rpi5/README.md`**,
    **`Software/pitrac-rpi5/CAPABILITY_MATRIX.md`** (binding firmware/evidence gate), and
    **`Software/pitrac-rpi5/UPSTREAM_SYNC.md`** (upstream mirror, Option A licensing, zero-weights

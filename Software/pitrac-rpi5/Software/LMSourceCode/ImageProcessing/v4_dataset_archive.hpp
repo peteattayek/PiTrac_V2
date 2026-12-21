@@ -59,6 +59,7 @@ struct ReplayFrameEntry {
     bool cam0_present = false;
     uint32_t cam0_width = 1600;
     uint32_t cam0_height = 1400;
+    uint32_t cam0_roi_y = 0;
     uint32_t cam0_digital_gain = 1;
     std::optional<int> cam0_pedestal12;
     uint32_t cam0_seq = 0;
@@ -69,6 +70,7 @@ struct ReplayFrameEntry {
     bool cam1_present = false;
     uint32_t cam1_width = 1600;
     uint32_t cam1_height = 1400;
+    uint32_t cam1_roi_y = 0;
     uint32_t cam1_digital_gain = 1;
     std::optional<int> cam1_pedestal12;
     uint32_t cam1_seq = 0;
@@ -101,6 +103,7 @@ struct ReplayShotMetadata {
     bool cam0_present = false;
     uint32_t cam0_width = 1600;
     uint32_t cam0_height = 1400;
+    uint32_t cam0_roi_y = 0;
     uint32_t cam0_digital_gain = 1;
     std::optional<int> cam0_pedestal12;
     std::string cam0_raw12_file;
@@ -109,6 +112,7 @@ struct ReplayShotMetadata {
     bool cam1_present = false;
     uint32_t cam1_width = 1600;
     uint32_t cam1_height = 1400;
+    uint32_t cam1_roi_y = 0;
     uint32_t cam1_digital_gain = 1;
     std::optional<int> cam1_pedestal12;
     std::string cam1_raw12_file;
@@ -233,6 +237,14 @@ bool LoadRigCalibrationSnapshotJson(
     const std::string& expected_sha256,
     StereoRigCalibration& rig_out,
     std::string& actual_sha256_out,
+    std::string& error_out);
+
+// Verify all frames within an archived shot agree on vertical ROI and apply
+// ApplyRoiToRigCalibration() once to the in-memory runtime rig when any frame
+// has roi_y != 0 or height != 1400. Exact no-op for legacy 1600x1400 shots.
+bool ApplyReplayShotRoiToRig(
+    const ReplayShotMetadata& meta,
+    StereoRigCalibration& rig_inout,
     std::string& error_out);
 
 // Byte equality alone does not prove that corresponding pixels have the same (x,y).

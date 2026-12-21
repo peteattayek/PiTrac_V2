@@ -431,6 +431,7 @@ class V2BoardManager:
         pattern_mode: Optional[str] = None,
         short_width_us: Optional[int] = None,
         short_count: Optional[int] = None,
+        piv_period_us: Optional[int] = None,
         timeout_sec: float = 25.0,
     ) -> Dict[str, Any]:
         """Configure OPTICAL_ONLY RAM detection settings on one SUPERVISED_CAL lease."""
@@ -473,6 +474,12 @@ class V2BoardManager:
                 "error": "INVALID_PARAMS",
                 "message": "short_count must be int 2..10",
             }
+        if piv_period_us is not None and (type(piv_period_us) is not int or not (4500 <= piv_period_us <= 25000)):
+            return {
+                "ok": False,
+                "error": "INVALID_PARAMS",
+                "message": "piv_period_us must be int 4500..25000",
+            }
         sock = None
         try:
             sock = self._open_session_socket(timeout_sec=timeout_sec)
@@ -493,6 +500,8 @@ class V2BoardManager:
                     params["short_width_us"] = short_width_us
                 if short_count is not None:
                     params["short_count"] = short_count
+                if piv_period_us is not None:
+                    params["piv_period_us"] = piv_period_us
                 return self._call_on_socket(sock, "configure_optical_pilot", params)
             finally:
                 try:

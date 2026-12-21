@@ -23,6 +23,7 @@
 #include "v2_shot_pipeline.hpp"
 #include "v4_board_client.hpp"
 
+#include <cctype>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -57,7 +58,20 @@ enum class ReadyGateMode {
 
 const char* SessionModeName(SessionMode mode);
 const char* SessionStateName(SessionState state);
-SessionMode ParseSessionMode(const std::string& raw);
+// Shared with v4_rig_loader (linked by pitrac_v4_replay without v4_shot_session.cpp).
+inline SessionMode ParseSessionMode(const std::string& raw) {
+    std::string lower;
+    lower.reserve(raw.size());
+    for (unsigned char c : raw) {
+        if (!std::isspace(c)) {
+            lower.push_back(static_cast<char>(std::tolower(c)));
+        }
+    }
+    if (lower == "dry" || lower == "detected_dry") return SessionMode::kDry;
+    if (lower == "live" || lower == "detected_live" || lower == "wp5") return SessionMode::kLive;
+    if (lower == "live_once") return SessionMode::kLiveOnce;
+    return SessionMode::kStandby;
+}
 // Shared with the offline archive parser, which does not link the session controller.
 constexpr const char* ReadyGateModeName(ReadyGateMode mode) {
     return mode == ReadyGateMode::kMatMarkBypass ? "mat_mark_bypass" : "p6_required";
@@ -138,7 +152,9 @@ struct ReadyBall3DInfo {
 
 // P6 Ready-for-Hit geometric check: ball in FOV with valid confidence, radius,
 // sensor-border clearance, and (when configured) positioned behind the light sheet.
-bool IsBallInReadyZone(const BallDetection2D& det, const ReadyBallGateConfig& cfg);
+bool IsBallInReadyZone(const BallDetection2D& det,
+                       const ReadyBallGateConfig& cfg,
+                       uint32_t cam_height = 1400u);
 
 // Sensor-agnostic 3D physical Ready-for-Hit check using calibrated rig intrinsics/extrinsics
 // and known physical ball radius (falls back to 2D IsBallInReadyZone if rig is uncalibrated).

@@ -2664,3 +2664,97 @@ async def test_phase_b_beam_duty_and_auto_shutoff_watchdog(monkeypatch, tmp_path
     finally:
         srv.db.close()
 
+
+def test_sw4_board_v4_navigation_hud_and_config_banner_hygiene(monkeypatch, tmp_path):
+    """SW-4 Change 1: Board v4 hides legacy V1-V3 nav items, keeps Simulators & routes intact,
+    adds /config V4 banner, and routes / strobe/setup links to /board-v4 without changing non-v4 hosts."""
+    import re as _re
+
+    def _dropdown_html(page_text: str) -> str:
+        m = _re.search(r'<details[^>]*id="nav-dropdown"[^>]*>(.*?)</details>', page_text, _re.S)
+        assert m, "nav-dropdown missing from rendered page"
+        return m.group(1)
+
+    def _modal_html(page_text: str) -> str:
+        m = _re.search(r'<dialog[^>]*id="strobe-safety-modal"[^>]*>(.*?)</dialog>', page_text, _re.S)
+        assert m, "strobe-safety-modal missing from rendered page"
+        return m.group(1)
+
+    # 1) Board v4 host
+    srv_v4 = _make_v4_server(monkeypatch, tmp_path / "v4", testing="true")
+    try:
+        c_v4 = TestClient(srv_v4.app)
+        dash_v4 = c_v4.get("/")
+        assert dash_v4.status_code == 200
+        body_v4 = dash_v4.text
+        assert 'data-board-v4="1"' in body_v4
+        assert 'id="sims-menu"' in body_v4
+        assert 'id="pitrac-btn"' in body_v4
+        assert 'href="/board-v4"' in body_v4
+
+        dd_v4 = _dropdown_html(body_v4)
+        for legacy_href in ('href="/calibration"', 'href="/pico"', 'href="/testing"'):
+            assert legacy_href not in dd_v4, f"{legacy_href} must be hidden from Board v4 #nav-dropdown"
+        assert 'href="/logs"' in dd_v4
+        assert "Advanced / Legacy" in dd_v4
+        assert 'href="/config"' in dd_v4
+        assert 'href="/update"' in dd_v4
+        assert dd_v4.index("Advanced / Legacy") < dd_v4.index('href="/config"') < dd_v4.index("Theme")
+
+        # Dashboard strip-setup-btn and strobe-safety-modal route to /board-v4
+        assert _re.search(r'id="strip-setup-btn"[^>]*href="/board-v4"', body_v4)
+        assert "/calibration#strobe" not in body_v4
+        modal_v4 = _modal_html(body_v4)
+        assert 'href="/board-v4"' in modal_v4
+        assert "/calibration#strobe" not in modal_v4
+
+        # /config renders V4 info banner right above <section id="setup">
+        cfg_v4 = c_v4.get("/config")
+        assert cfg_v4.status_code == 200
+        assert 'id="v4-config-banner"' in cfg_v4.text
+        assert cfg_v4.text.index('id="v4-config-banner"') < cfg_v4.text.index('<section id="setup"')
+        assert 'href="/board-v4"' in cfg_v4.text
+
+        # Legacy routes remain intact (not deleted)
+        for route in ("/calibration", "/pico", "/testing"):
+            assert c_v4.get(route).status_code == 200
+    finally:
+        srv_v4.db.close()
+
+    # 2) Non-v4 (legacy Board 3) host remains unchanged
+    leg_dir = tmp_path / "legacy"
+    leg_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("PITRAC_HARDWARE_PROFILE_FILE", str(leg_dir / "absent-profile.conf"))
+    monkeypatch.setenv("PITRAC_V4_MARKER_FILE", str(leg_dir / "absent-marker"))
+    monkeypatch.setenv("TESTING", "true")
+    monkeypatch.delenv("PITRAC_OPERATOR_TOKEN", raising=False)
+    monkeypatch.delenv("PITRAC_INTERNAL_TOKEN", raising=False)
+    monkeypatch.setenv("PITRAC_OPERATOR_TOKEN_FILE", str(leg_dir / "missing_op.token"))
+    monkeypatch.setenv("PITRAC_INTERNAL_TOKEN_FILE", str(leg_dir / "missing_int.token"))
+    monkeypatch.setattr(server_module, "DB_PATH", leg_dir / "legacy_test.db")
+    monkeypatch.setattr(server_module, "IMAGES_DIR", leg_dir / "images")
+    db_leg = Database(leg_dir / "legacy_test.db")
+    ConfigurationManager(db=db_leg).set_config("gs_config.strobing.kConnectionBoardVersion", "3")
+    db_leg.close()
+
+    srv_leg = server_module.PiTracServer()
+    try:
+        c_leg = TestClient(srv_leg.app)
+        dash_leg = c_leg.get("/")
+        assert dash_leg.status_code == 200
+        body_leg = dash_leg.text
+        assert 'data-board-v4="1"' not in body_leg
+        dd_leg = _dropdown_html(body_leg)
+        for legacy_href in ('href="/calibration"', 'href="/pico"', 'href="/testing"', 'href="/config"', 'href="/logs"', 'href="/update"'):
+            assert legacy_href in dd_leg
+        assert "Advanced / Legacy" not in dd_leg
+        assert 'href="/board-v4"' not in dd_leg
+        assert _re.search(r'id="strip-setup-btn"[^>]*href="/calibration#strobe"', body_leg)
+        assert 'href="/calibration#strobe"' in _modal_html(body_leg)
+
+        cfg_leg = c_leg.get("/config")
+        assert cfg_leg.status_code == 200
+        assert 'id="v4-config-banner"' not in cfg_leg.text
+    finally:
+        srv_leg.db.close()
+
