@@ -1240,6 +1240,159 @@ static bool v182_roi_piv_period_and_crossovers(void) {
     return true;
 }
 
+// 1.85 (FW-1): 12-frame slow-movie PIV putt planner across [5000, 14000] us
+// (especially 8350 us & 11500 us), BG on/off, pulse width clamp [10, 25] us,
+// and full Phase A/B tail-slack dead-zone & CAM_HOLD_MAX_US compliance.
+static bool v185_fw1_multiframe_putter_and_deadzone(void) {
+    strobe_multiframe_cfg_t cfg;
+    strobe_profile_t prof;
+    strobe_frame_plan_t fp;
+
+    // 1. Default 8350 us + BG=1 -> 11 strobe frames (15 us) + 1 BG = 12 frames, 1.485 mC.
+    strobe_multiframe_cfg_default(&cfg);
+    cfg.period_us = 8350u;
+    CHECK(strobe_plan_multiframe_putter(&cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(prof.count == 11u && prof.width_us[0] == 15u && prof.t_rise_us[0] == 0u);
+    CHECK(fabsf(prof.charge_mc - 1.485f) < 1e-4f);
+    CHECK(fp.frame_count == 12u && fp.strobe_frames == 11u && fp.bg_frame_index == 11u);
+    CHECK((fp.flags & (SHOT_FRAME_F_MOVIE_MODE | SHOT_FRAME_F_HAS_BG_FRAME)) ==
+          (SHOT_FRAME_F_MOVIE_MODE | SHOT_FRAME_F_HAS_BG_FRAME));
+    for (uint32_t i = 0u; i < prof.count; i++) {
+        CHECK(fp.pulse_frame_idx[i] == i && prof.width_us[i] == 15u);
+    }
+    if (!check_multiframe_invariants(&prof, &fp)) return false;
+
+    // 2. 11500 us + BG=1 -> exact 11 strobe frames + 1 BG = 12 frames, all invariants clean.
+    cfg.period_us = 11500u;
+    CHECK(strobe_plan_multiframe_putter(&cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(prof.count == 11u && fp.frame_count == 12u && fp.strobe_frames == 11u &&
+          fp.bg_frame_index == 11u);
+    if (!check_multiframe_invariants(&prof, &fp)) return false;
+
+    // 3. BG=0 -> 12 strobe frames (no BG); max_frames=16 still caps to 12.
+    cfg.bg_frame = false;
+    cfg.max_frames = 16u;
+    cfg.period_us = 8350u;
+    CHECK(strobe_plan_multiframe_putter(&cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(prof.count == 12u && fp.frame_count == 12u && fp.strobe_frames == 12u &&
+          fp.bg_frame_index == 0xFFu);
+    if (!check_multiframe_invariants(&prof, &fp)) return false;
+
+    // 4. Explicit pulse width > 10 us honoured & clamped to [10, 25] us.
+    cfg.bg_frame = true;
+    cfg.max_frames = 12u;
+    cfg.pulse_us = 20u;
+    CHECK(strobe_plan_multiframe_putter(&cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(prof.width_us[0] == 20u);
+    cfg.pulse_us = 40u;
+    CHECK(strobe_plan_multiframe_putter(&cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(prof.width_us[0] == 25u);
+    if (!check_multiframe_invariants(&prof, &fp)) return false;
+
+    // Include every integer cadence and the extremes of the frame opening/closing
+    // margins. A dark hole in the movie (e.g. f6 at 5600 us) is NOT a strobe frame.
+    for (uint32_t per = 5000u; per <= 14000u; per++) {
+        for (unsigned variant = 0u; variant < 6u; variant++) {
+            strobe_multiframe_cfg_default(&cfg);
+            cfg.period_us = per;
+            cfg.bg_frame  = (variant & 1u) != 0u;
+            if (variant >= 2u) {
+                cfg.gap_us = variant < 4u ? STROBE_PIV_GAP_MIN_US : STROBE_PIV_GAP_MAX_US;
+                cfg.pulse_us = variant < 4u ? 11u : 25u;
+            }
+            CHECK(strobe_plan_multiframe_putter(&cfg, &prof, &fp) == STROBE_PLAN_OK);
+            if (!check_multiframe_invariants(&prof, &fp)) return false;
+            CHECK(fp.frame_count == 12u && fp.frame_period_us == per);
+            CHECK(prof.count == (cfg.bg_frame ? 11u : 12u) && prof.count == fp.strobe_frames);
+            for (uint32_t k = 0u; k < prof.count; ++k) CHECK(fp.pulse_frame_idx[k] == k);
+            const uint32_t total_cam = fp.hold0_us + (uint32_t)(fp.frame_count - 1u) * fp.frame_period_us;
+            CHECK(total_cam <= CAM_HOLD_MAX_US);
+            cam_req_t req = { 80u, 4000u, total_cam };
+            cam_multi_t cm = { fp.frame_count, fp.hold0_us, fp.frame_gap_us, fp.hold_rest_us };
+            cam_plan_t cp;
+            CHECK(cam_plan_make_multi(&req, &cm, 150000000u, &cp) == CAM_PLAN_OK);
+        }
+    }
+    return true;
+}
+
+// 1.85 (FW-2): Opt-in dual flash pairs (0.7, piv_pair2_us) in multi-frame PIV:
+//   - piv_pair2_us = 0: exact byte-for-byte regression across all speeds
+//   - piv_pair2_us = 3000 at 35 mph (15.6 m/s): p0=0 (f0), p1=700 (f1), p2=3700 (f1), f2...
+//   - piv_pair2_us = 3000 at 150 mph (67 m/s): 3 balls [0, 700, 3700] in [0, 1, 1] + BG
+//   - piv_pair2_us = 3000 at < 32 mph (14.0 m/s): < 45 mm non-overlap suppresses p2
+//   - Frame-window guard suppresses p2 when period is too short for 700 + pair2 + pw + 30
+static bool v185_fw2_piv_pair2_dual_flash(void) {
+    strobe_multiframe_cfg_t cfg;
+    strobe_profile_t prof, ref_prof;
+    strobe_frame_plan_t fp, ref_fp;
+
+    // 1. Invalid pair2_us (1..999 or > 6000) rejected cleanly.
+    strobe_multiframe_cfg_default(&cfg);
+    cfg.pair2_us = 999u;
+    CHECK(strobe_plan_multiframe(20.0f, &cfg, &prof, &fp) == STROBE_PLAN_BAD_SPEED);
+    cfg.pair2_us = 6001u;
+    CHECK(strobe_plan_multiframe(20.0f, &cfg, &prof, &fp) == STROBE_PLAN_BAD_SPEED);
+
+    // 2. 35 mph (15.6 m/s) at 8350 us with pair2_us = 3000:
+    //    15.6 * 3000 = 46.8 mm >= 45 mm -> p0=0 (f0), p1=700 (f1), p2=3700 (f1), p3 in f2!
+    strobe_multiframe_cfg_default(&cfg);
+    cfg.period_us = 8350u;
+    cfg.pair2_us  = 3000u;
+    CHECK(strobe_plan_multiframe(15.6f, &cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(prof.count >= 4u);
+    CHECK(prof.t_rise_us[0] == 0u    && fp.pulse_frame_idx[0] == 0u);
+    CHECK(prof.t_rise_us[1] == 700u  && fp.pulse_frame_idx[1] == 1u);
+    CHECK(prof.t_rise_us[2] == 3700u && fp.pulse_frame_idx[2] == 1u);
+    CHECK(fp.pulse_frame_idx[3] == 2u);
+    if (!check_multiframe_invariants(&prof, &fp)) return false;
+
+    // 3. 150 mph (67.0 m/s) driver at 8350 us with pair2_us = 3000:
+    //    3 crisp balls [0, 700, 3700] in frames [0, 1, 1] + 1 BG frame (frame 2).
+    CHECK(strobe_plan_multiframe(67.0f, &cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(prof.count == 3u);
+    CHECK(prof.t_rise_us[0] == 0u    && fp.pulse_frame_idx[0] == 0u);
+    CHECK(prof.t_rise_us[1] == 700u  && fp.pulse_frame_idx[1] == 1u);
+    CHECK(prof.t_rise_us[2] == 3700u && fp.pulse_frame_idx[2] == 1u);
+    CHECK(fp.strobe_frames == 2u && fp.frame_count == 3u && fp.bg_frame_index == 2u);
+    if (!check_multiframe_invariants(&prof, &fp)) return false;
+
+    // 4. < 32 mph (14.0 m/s = 31.3 mph): 14.0 * 3000 = 42.0 mm < 45 mm -> p2 suppressed!
+    CHECK(strobe_plan_multiframe(14.0f, &cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(prof.count >= 3u);
+    CHECK(prof.t_rise_us[0] == 0u   && fp.pulse_frame_idx[0] == 0u);
+    CHECK(prof.t_rise_us[1] == 700u && fp.pulse_frame_idx[1] == 1u);
+    CHECK(fp.pulse_frame_idx[2] == 2u); // NO second pulse in f1
+    if (!check_multiframe_invariants(&prof, &fp)) return false;
+
+    // Exact boundary: 14.99 m/s suppressed, 15.0 m/s enabled.
+    CHECK(strobe_plan_multiframe(14.99f, &cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(fp.pulse_frame_idx[2] == 2u);
+    CHECK(strobe_plan_multiframe(15.0f, &cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(prof.t_rise_us[2] == 3700u && fp.pulse_frame_idx[2] == 1u);
+
+    // 5. Frame-window guard: period = 4500 us, pair2_us = 5000 us -> p2=5700 > t_fall1=4550 -> suppressed!
+    cfg.period_us = 4500u;
+    cfg.pair2_us  = 5000u;
+    CHECK(strobe_plan_multiframe(25.0f, &cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(prof.t_rise_us[1] == 700u && fp.pulse_frame_idx[1] == 1u);
+    CHECK(prof.count >= 3u && fp.pulse_frame_idx[2] == 2u);
+    if (!check_multiframe_invariants(&prof, &fp)) return false;
+
+    // 6. piv_pair2_us = 0 exact regression: 15.6 m/s at 8350 us has NO extra f1 pulse,
+    //    and 67.0 m/s uses the classic 5-pulse fast PIV straddle (pf = [0,0,1,1,1]).
+    strobe_multiframe_cfg_default(&cfg);
+    cfg.period_us = 8350u;
+    CHECK(cfg.pair2_us == 0u);
+    CHECK(strobe_plan_multiframe(15.6f, &cfg, &ref_prof, &ref_fp) == STROBE_PLAN_OK);
+    CHECK(ref_fp.pulse_frame_idx[0] == 0u && ref_fp.pulse_frame_idx[1] == 1u &&
+          ref_fp.pulse_frame_idx[2] == 2u);
+    CHECK(strobe_plan_multiframe(67.0f, &cfg, &ref_prof, &ref_fp) == STROBE_PLAN_OK);
+    CHECK(ref_prof.count == 5u && ref_fp.pulse_frame_idx[0] == 0u &&
+          ref_fp.pulse_frame_idx[1] == 0u && ref_fp.pulse_frame_idx[2] == 1u);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -1260,6 +1413,8 @@ int main(int argc, char **argv) {
         TEST(v173_aperiodic_gaps_force_uniform_and_putter_range),
         TEST(v180_multiframe_sweep_1_to_80_mps),
         TEST(v182_roi_piv_period_and_crossovers),
+        TEST(v185_fw1_multiframe_putter_and_deadzone),
+        TEST(v185_fw2_piv_pair2_dual_flash),
 #undef TEST
     };
     if (argc == 2) {

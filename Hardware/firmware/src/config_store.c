@@ -5,6 +5,7 @@
 #include "beam.h"
 #include "detect.h"
 #include "shot.h"
+#include "strobe.h"
 #include "power_fsm.h"
 #include "adc_engine.h"
 #include "telemetry.h"
@@ -38,16 +39,20 @@ static uint32_t     s_tele_saves, s_tele_failures;
 static bool         s_tele_retry;
 static uint32_t     s_tele_failed_ms;
 
-// Where the image ends, as a PHYSICAL flash offset. A macro only so the host
-// tests (tests/config_store_test.c) can place a fake flash; the firmware uses the
-// linker symbol. The symbol is a runtime address: with A/B partitions the image
-// runs translated, at XIP_BASE wherever it is stored, so the image's storage
-// start (fw_layout.c) is added to its length.
+// Last OCCUPIED physical byte, as used by the >= guard below. The SDK sets
+// __flash_binary_end just AFTER the embedded end block. Convert its runtime
+// length to an inclusive offset within the translated partition. In B a
+// full 1016 KiB image ends at 0x1fdfff, not the first byte of config.
+#define IMAGE_LAST_BYTE(start, length) ((start) + (length) - 1u)
+_Static_assert(IMAGE_LAST_BYTE(0x100000u, 1016u * 1024u) == CFG_FLASH_OFFSET - 1u,
+               "a full B image must stop before config");
+_Static_assert(IMAGE_LAST_BYTE(0x100000u, 1016u * 1024u + 1u) == CFG_FLASH_OFFSET,
+               "the first byte beyond B must trip the config guard");
 #ifndef CFG_IMAGE_END_OFFSET
 #include "fw_layout.h"
 extern char __flash_binary_end;            // linker symbol
 #define CFG_IMAGE_END_OFFSET() \
-    (fw_layout_image_start() + ((uintptr_t)&__flash_binary_end - XIP_BASE))
+    IMAGE_LAST_BYTE(fw_layout_image_start(), (uintptr_t)&__flash_binary_end - XIP_BASE)
 #endif
 
 // Reflected CRC-32, computed nibble-wise so there is no 1 KB table in flash.
@@ -195,6 +200,7 @@ const char *cfg_save_blocked_reason(void) {
     if (beam_enabled())    return "the beam is on";
     if (detect_armed())    return "the detector is armed";
     if (shot_state() != SHOT_IDLE) return "a shot is armed or in progress";
+    if (strobe_live_armed()) return "strobe live mode is armed";
     if (power_pi_maybe_present())
         return power_pi_present() ? "a Pi is present"
                                   : "a Pi's 3V3 is sensed (GPIO24), not yet classified";
@@ -214,6 +220,8 @@ const char *cfg_save_unblock_hint(void) {
     if (detect_armed())    return "send 'detect disarm', then 'cfg save'";
     if (shot_state() != SHOT_IDLE)
         return "send 'shot disarm' (or wait for the shot to finish), then 'cfg save'";
+    if (strobe_live_armed())
+        return "send 'strobe live off', then 'cfg save'";
     if (power_pi_maybe_present()) {
         if (power_pi_present())
             return "send 'off', wait until 'stat' shows STANDBY (the Pi is shut down "

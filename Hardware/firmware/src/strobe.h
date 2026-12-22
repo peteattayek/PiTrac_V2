@@ -365,6 +365,7 @@ typedef struct {
     float            confirm_mean_a;
     bool             confirm_ok;     // every confirmation within STROBE_CAL_CONFIRM_TOL
     uint16_t         session_cap;    // the cap this cal set (board.h); 0 unless SOLVED
+    uint16_t         hint_used;      // 1.85 (FW-3): warm-ramp hint level used, or 0 for cold sweep
 } strobe_cal_t;
 
 // Called after every measured step and confirmation pulse, for progress output.
@@ -379,6 +380,12 @@ typedef void (*strobe_cal_report_fn)(const strobe_cal_point_t *p, bool confirm);
 // the first point at or above the target. Cleared again by re-arming and by
 // leaving live mode.
 strobe_cal_t strobe_cal(float target_a, strobe_cal_report_fn report);
+// 1.85 (FW-3): Same as strobe_cal(), with force_full=true bypassing any warm hint.
+strobe_cal_t strobe_cal_ex(float target_a, bool force_full, strobe_cal_report_fn report);
+// 1.85 (FW-3): Clear RAM & g_cfg strobe-cal warm-ramp hints (no flash write).
+void         strobe_cal_clear_hint(void);
+// 1.85 (FW-3/FW-LED): True while strobe_cal()/strobe_cal_ex() is actively running.
+bool         strobe_cal_active(void);
 
 // The session cap in force now; 0 = none (no solved cal since live mode armed).
 uint16_t     strobe_live_session_cap(void);

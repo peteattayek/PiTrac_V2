@@ -33,6 +33,7 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -87,6 +88,8 @@ static pwm_hw_t g_pwm;
 pwm_hw_t *pwm_hw = &g_pwm;
 static bool g_complete_burst;
 static unsigned g_firings;
+static unsigned g_cal_sim_mode;   // 0=off, 1=Board-1 curve (9 A @ 439), 2=open load (0 A)
+static uint64_t g_cal_sim_en_us;
 static uint64_t g_now_us = 1000000u;
 static bool     g_pad25_sio_low_at_pc_read;   // GPIO25 SIO, driven low, at the last PIO0 SM0 PC read
 
@@ -130,7 +133,14 @@ int  pio_add_program(PIO p, const pio_program_t *prog) { (void)p; return 32 - (i
 int  pio_add_program_at_offset(PIO p, const pio_program_t *prog, uint off) { (void)p; (void)prog; return (int)off; }
 void pio_sm_set_enabled(PIO p, uint sm, bool en) {
     g_sm[blk(p)][sm].enabled = en;
-    if (g_complete_burst && p == pio0 && sm == 0u && en) { g_firings++; g_irq[0][0] = true; }
+    if (g_complete_burst && p == pio0 && sm == 0u && en) {
+        g_firings++;
+        if (g_cal_sim_mode != 0u) {
+            g_cal_sim_en_us = g_now_us;
+            g_now_us += 24u;
+        }
+        g_irq[0][0] = true;
+    }
     if (en) p->ctrl |= 1u << sm; else p->ctrl &= ~(1u << sm);
 }
 void pio_sm_clear_fifos(PIO p, uint sm) { g_sm[blk(p)][sm].tx = 0; g_sm[blk(p)][sm].rx_n = 0; }
@@ -306,8 +316,12 @@ bool adc_armed_read_ch5_ch7_since(adc_armed_cursor_t *cur, uint16_t *ch5_dst,
 }
 bool adc_ring_view(unsigned chan, adc_ring_view_t *v) { (void)chan; (void)v; return false; }
 bool adc_ring_view_valid(const adc_ring_view_t *v, size_t oldest_k) { (void)v; (void)oldest_k; return false; }
+static pitrac_cfg_t g_cfg_ram;
+const pitrac_cfg_t *cfg(void) { return &g_cfg_ram; }
+pitrac_cfg_t       *cfg_mut(void) { return &g_cfg_ram; }
+static bool g_panel_saw_cal_active;
 void panel_onboard_update(void) { }
-void panel_update(void) { }
+void panel_update(void) { if (strobe_cal_active()) g_panel_saw_cal_active = true; }
 void safe_state_pi_shutdown_line(pi_line_t mode) { (void)mode; }
 static bool g_uart_conn;
 void safe_state_pi_uart_lines(bool on) { g_uart_conn = on; }
@@ -322,7 +336,18 @@ void adc_engine_set_mode(adc_mode_t m) { g_adc_mode = m; }
 bool adc_ring_running(void) { return true; }
 size_t adc_ring_written(void) { return 200u; }
 bool adc_ring_snapshot(adc_ring_snap_t *s) {
-    memset(s, 0, sizeof(*s)); s->t_us = g_now_us; s->w = 200u; s->total_samples = 200u; return true;
+    memset(s, 0, sizeof(*s));
+    s->t_us = g_now_us;
+    if (g_cal_sim_mode != 0u) {
+        s->gen           = 1u;
+        s->w             = (size_t)(g_now_us / 2u);
+        s->total_samples = s->w;
+        s->tick_lo       = (uint32_t)(0x00FFFFFFu - ((g_now_us * 150u) & 0x00FFFFFFu));
+        s->bracket       = 2u;
+    } else {
+        s->w = 200u; s->total_samples = 200u;
+    }
+    return true;
 }
 bool     adc_ring_arm_burst_stop(uint64_t stop_at_us) { (void)stop_at_us; return true; }
 bool     adc_ring_arm_pre_burst_stop(uint64_t stop_at_us) { (void)stop_at_us; return true; }
@@ -354,7 +379,30 @@ size_t   adc_ring_nb_copy(unsigned c, uint64_t t, uint16_t *d, size_t n, bool *o
 uint64_t adc_ring_total_samples(void) { return 200u; }
 size_t adc_ring_freeze_copy(unsigned c, uint64_t since, uint16_t *dst, size_t cap,
                              bool *over, uint64_t *stop, size_t *w) {
-    (void)c; (void)since; (void)dst; (void)cap;
+    (void)c;
+    if (g_cal_sim_mode != 0u && dst && g_now_us > since) {
+        size_t got = (size_t)((g_now_us - since) / 2u);
+        if (got > cap) got = cap;
+        const uint16_t base = 10u;
+        uint16_t pulse_code = base;
+        if (g_cal_sim_mode == 1u) {
+            const uint16_t lv = strobe_gate_level();
+            const float amps = (lv <= 255u) ? 0.0f : 0.049f * (float)(lv - 255u);
+            if (amps > 0.0f) {
+                pulse_code = (uint16_t)(base + (uint16_t)(strobe_amps_to_code(amps) + 0.5f));
+            }
+        }
+        const uint64_t t_start = g_now_us - (uint64_t)got * 2u;
+        for (size_t i = 0u; i < got; i++) {
+            const uint64_t ti = t_start + (uint64_t)i * 2u;
+            const bool on = (ti >= g_cal_sim_en_us + 4u && ti < g_cal_sim_en_us + 24u);
+            dst[i] = on ? pulse_code : base;
+        }
+        if (over) *over = false;
+        if (stop) *stop = g_now_us;
+        if (w)    *w    = (size_t)(g_now_us / 2u);
+        return got;
+    }
     if (over) *over = true;
     if (stop) *stop = g_now_us;
     if (w) *w = 200u;
@@ -381,6 +429,9 @@ static void power_on_reset(bool pi) {
     g_pin[PIN_STROBE_PULSE].dir_out = true;
     g_pin[PIN_CAM_TRIGGER].dir_out = true;
     g_adc_mode = ADC_MODE_IDLE;
+    g_cal_sim_mode = 0u;
+    g_panel_saw_cal_active = false;
+    memset(&g_cfg_ram, 0, sizeof g_cfg_ram);
     strobe_init(); camera_init(); shot_init();
     telemetry_test_power_on(); telemetry_init(NULL, TELE_BOOT_POWER_ON);
     power_fsm_init(); pitrac_watchdog_enable(false); pitrac_abort_clear();
@@ -601,7 +652,7 @@ void reset_usb_boot(uint32_t gpio_mask, uint32_t disable_mask) {
 static bool s_overlap;          // config_store.c's: the image overlaps the config sectors
 
 // What the copied commands print, kept for the checks and passed on to stdout.
-static char g_out[2048];
+static char g_out[8192];
 // g_rise_in_print: the Pi's 3V3 rises while the command's own attempt message
 // ('resetting...' / 'rebooting to BOOTSEL...') is printed -- before its sleep
 // (image 1.12, V111-N2). One-shot.
@@ -1048,6 +1099,166 @@ static bool pi_off_orderly_only(void) {
     return true;
 }
 
+static bool g_cb_saw_active;
+static uint16_t g_cb_prev_lv;
+static bool g_cb_step_ok;
+static bool g_cb_hit_307;
+static unsigned g_cb_confirms;
+
+static void v185_cal_cb(const strobe_cal_point_t *p, bool confirm) {
+    if (strobe_cal_active()) g_cb_saw_active = true;
+    if (confirm) {
+        g_cb_confirms++;
+    } else {
+        if (p->level > g_cb_prev_lv &&
+            (uint32_t)(p->level - g_cb_prev_lv) > STROBE_LIVE_GATE_STEP_MAX) {
+            g_cb_step_ok = false;
+        }
+        if (p->level == STROBE_LIVE_OPEN_LOAD_GATE_MAX) g_cb_hit_307 = true;
+        g_cb_prev_lv = p->level;
+    }
+}
+
+// 1.85 (FW-3): End-to-end real strobe.c warm-ramp calibration:
+//   - Cold cal populates RAM g_cfg hint (no flash write; cfg_save refused while live)
+//   - Warm re-arm uses hint (<= 26 pts vs cold >= 40), every step <= 31, 3 real confirms,
+//     fresh session_cap, strobe_cal_active() true during cal and false on every exit
+//   - force_full=true ignores hint; strobe_cal_clear_hint() zeroes hint & reverts to cold
+//   - Open load with warm hint STILL lands on 307 and exits STROBE_LIVE_EXIT_OPEN_LOAD
+static bool v185_fw3_warm_cal_open_load_and_active(void) {
+    boot(false); // BENCH_RUNNING so cfg_save_blocked_reason() specifically tests strobe_live_armed()
+    CHECK(power_fsm_state() == PS_BENCH_RUNNING);
+    CHECK(cfg_save_blocked_reason() == NULL);
+    CHECK(strobe_live_arm() == STROBE_OK);
+    CHECK(cfg_save_blocked_reason() != NULL &&
+          has(cfg_save_blocked_reason(), "strobe live"));
+    CHECK(!strobe_cal_active());
+
+    g_complete_burst = true;
+    g_cal_sim_mode   = 1u;
+
+    // 1. Cold cal (no hint yet): solves ~439, 3 confirm pulses, populates RAM g_cfg hint.
+    g_cb_saw_active = false; g_cb_prev_lv = 0u; g_cb_step_ok = true; g_cb_confirms = 0u;
+    g_panel_saw_cal_active = false;
+    const strobe_cal_t c_cold = strobe_cal(9.0f, v185_cal_cb);
+    const size_t n_cold = strobe_cal_points(NULL);
+    CHECK(!strobe_cal_active());
+    CHECK(g_cb_saw_active && g_panel_saw_cal_active && g_cb_step_ok);
+    CHECK(c_cold.res == STROBE_CAL_RES_SOLVED && c_cold.confirm_ok &&
+          c_cold.n_confirm == STROBE_CAL_CONFIRM_PULSES && g_cb_confirms == 3u);
+    CHECK(c_cold.hint_used == 0u && n_cold >= 40u);
+    CHECK(c_cold.solved_level >= 435u && c_cold.solved_level <= 443u);
+    CHECK(c_cold.session_cap > c_cold.solved_level);
+    CHECK(cfg()->strobe_cal_hint_level == c_cold.solved_level);
+    CHECK(cfg()->strobe_cal_hint_target_ma == 9000u);
+
+    // 2. Warm re-arm (after disarm + re-arm): uses hint, strictly fewer pulses,
+    //    every step <= 31, fresh session_cap, 3 real confirm pulses!
+    strobe_live_disarm();
+    g_now_us += 15000000u; // let 10 s charge budget & DAC settle clear
+    CHECK(strobe_live_arm() == STROBE_OK);
+    CHECK(strobe_live_session_cap() == 0u);
+    g_cb_saw_active = false; g_cb_prev_lv = 0u; g_cb_step_ok = true; g_cb_confirms = 0u;
+    const strobe_cal_t c_warm = strobe_cal(9.0f, v185_cal_cb);
+    const size_t n_warm = strobe_cal_points(NULL);
+    CHECK(!strobe_cal_active());
+    CHECK(g_cb_saw_active && g_cb_step_ok && g_cb_confirms == 3u);
+    CHECK(c_warm.res == STROBE_CAL_RES_SOLVED && c_warm.confirm_ok);
+    CHECK(c_warm.hint_used == c_cold.solved_level);
+    CHECK(n_warm <= 25u && n_warm + 15u < n_cold);
+    CHECK(c_warm.session_cap > c_warm.solved_level &&
+          strobe_live_session_cap() == c_warm.session_cap);
+
+    // 3. force_full = true (`strobe cal 9.0 full`): ignores hint, runs cold 20/5 sweep.
+    strobe_live_disarm();
+    g_now_us += 15000000u;
+    CHECK(strobe_live_arm() == STROBE_OK);
+    const strobe_cal_t c_full = strobe_cal_ex(9.0f, true, NULL);
+    const size_t n_full = strobe_cal_points(NULL);
+    CHECK(!strobe_cal_active() && c_full.res == STROBE_CAL_RES_SOLVED &&
+          c_full.hint_used == 0u && n_full == n_cold);
+
+    // 4. strobe_cal_clear_hint() clears RAM & g_cfg hint; next strobe_cal() runs cold!
+    strobe_cal_clear_hint();
+    CHECK(cfg()->strobe_cal_hint_level == 0u && cfg()->strobe_cal_hint_target_ma == 0u);
+    strobe_live_disarm();
+    g_now_us += 15000000u;
+    CHECK(strobe_live_arm() == STROBE_OK);
+    const strobe_cal_t c_clr = strobe_cal(9.0f, NULL);
+    CHECK(!strobe_cal_active() && c_clr.res == STROBE_CAL_RES_SOLVED &&
+          c_clr.hint_used == 0u && strobe_cal_points(NULL) == n_cold);
+
+    // 5. Open load with warm hint active (hint now restored by c_clr):
+    //    blind steps land strictly on 307 and exit live mode with STROBE_LIVE_EXIT_OPEN_LOAD!
+    CHECK(cfg()->strobe_cal_hint_level == c_clr.solved_level);
+    strobe_live_disarm();
+    g_now_us += 15000000u;
+    CHECK(strobe_live_arm() == STROBE_OK);
+    g_cal_sim_mode = 2u; // open load: 0 A at every level
+    g_cb_prev_lv = 0u; g_cb_step_ok = true; g_cb_hit_307 = false;
+    const strobe_cal_t c_open = strobe_cal(9.0f, v185_cal_cb);
+    CHECK(!strobe_cal_active() && !strobe_live_armed() && strobe_gate_level() == 0u);
+    CHECK(c_open.res == STROBE_CAL_RES_LIVE_LOST && c_open.hint_used == c_clr.solved_level);
+    CHECK(g_cb_step_ok && g_cb_prev_lv == 300u && !g_cb_hit_307); // 307 fired & dropped live before report
+    strobe_info_t info;
+    strobe_info(&info);
+    CHECK(info.live_exit == STROBE_LIVE_EXIT_OPEN_LOAD);
+    CHECK(cfg_save_blocked_reason() == NULL);
+
+    // No solved s_cal after the open load. Check the inclusive 150 mA
+    // config-hint boundary separately from the in-RAM solution path.
+    g_now_us += 15000000u;
+    CHECK(strobe_live_arm() == STROBE_OK);
+    cfg_mut()->strobe_cal_hint_level = 355u;
+    cfg_mut()->strobe_cal_hint_target_ma = 3000u;
+    const strobe_cal_t edge = strobe_cal(3.15f, NULL);
+    CHECK(edge.hint_used == 355u && edge.res == STROBE_CAL_RES_LIVE_LOST);
+    CHECK(!strobe_cal_active() && cfg()->strobe_cal_hint_target_ma == 3000u);
+    g_now_us += 15000000u;
+    CHECK(strobe_live_arm() == STROBE_OK);
+    const strobe_cal_t outside = strobe_cal(3.151f, NULL);
+    CHECK(outside.hint_used == 0u && outside.res == STROBE_CAL_RES_LIVE_LOST);
+    return true;
+}
+
+// Emit the real CLI output, not a hand-written boardd response. A warm
+// solve still has to respect the confirmation-to-next-pulse interval.
+static bool v185_fw3_cli_solve(void) {
+    boot(true);
+    CHECK(strobe_live_arm() == STROBE_OK);
+    g_complete_burst = true;
+    g_cal_sim_mode = 1u;
+    cfg_mut()->strobe_cal_hint_level = 439u;
+    cfg_mut()->strobe_cal_hint_target_ma = 9000u;
+    char *cal[] = {"strobe", "cal", "9.0", "full"};
+    g_out[0] = '\0';
+    cmd_strobe_cal(3, cal);
+    CHECK(has(g_out, "SOLVED: level ") && has(g_out, "every pulse within 5 % -- PASS"));
+    CHECK(strobe_cal_last()->hint_used == 439u && !strobe_cal_active());
+    strobe_info_t info;
+    strobe_info(&info);
+    CHECK(strobe_live_may_fire(&info.snap, &info.live_in) == STROBE_REFUSE_INTERVAL);
+    step(200u);
+    strobe_info(&info);
+    g_out[0] = '\0';
+    live_status(&info);
+    CHECK(has(g_out, "may fire : yes") && has(g_out, "cal      : 9.00 A -> level "));
+    CHECK(has(g_out, "within 5 %.") && has(g_out, "cal hint : level "));
+    g_out[0] = '\0';
+    cmd_strobe_cal(4, cal);
+    CHECK(has(g_out, "SOLVED: level ") && strobe_cal_last()->hint_used == 0u);
+    char *clear[] = {"strobe", "cal", "clear-hint"};
+    cmd_strobe_cal(3, clear);
+    CHECK(cfg()->strobe_cal_hint_level == 0u && cfg()->strobe_cal_hint_target_ma == 0u);
+    // A modifier in the numeric argument slot must not initiate a 9 A sweep.
+    char *missing_amps[] = {"strobe", "cal", "full"};
+    g_out[0] = '\0';
+    const uint64_t before = g_cal_sim_en_us;
+    cmd_strobe_cal(3, missing_amps);
+    CHECK(g_cal_sim_en_us == before && has(g_out, "NOTHING FIRED"));
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -1058,6 +1269,8 @@ int main(int argc, char **argv) {
         TEST(reset_late_pi), TEST(reset_powering_on), TEST(reset_settled),
         TEST(reset_rise_in_wait), TEST(reset_rise_in_message),
         TEST(pi_power_in_fault), TEST(pi_off_orderly_only), TEST(cal_stop_marked_taken),
+        TEST(v185_fw3_warm_cal_open_load_and_active),
+        TEST(v185_fw3_cli_solve),
 #undef TEST
     };
     if (argc == 2) {

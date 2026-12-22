@@ -24,6 +24,7 @@
 #include "adc_ring_math.h"
 #include "beam.h"
 #include "board.h"
+#include "config_store.h"
 #include "cam_plan.h"
 #include "camera.h"
 #include "cli.h"
@@ -1307,6 +1308,9 @@ void     panel_onboard_update(void) {
     }
 }
 void     panel_update(void) {}
+static pitrac_cfg_t g_cfg_ram;
+const pitrac_cfg_t *cfg(void) { return &g_cfg_ram; }
+pitrac_cfg_t       *cfg_mut(void) { return &g_cfg_ram; }
 
 bool     beam_enabled(void) { return g_beam_on; }
 uint32_t beam_level(void)   { return g_beam_level; }
@@ -1611,6 +1615,7 @@ static void reset_all(bool pi_present) {
     g_pin[PIN_RPI5_ON].in = pi_present;
 
     telemetry_init(NULL, (tele_boot_t)0);
+    memset(&g_cfg_ram, 0, sizeof g_cfg_ram);
     adc_engine_set_mode(ADC_MODE_IDLE);
     sim_advance_us(1000u);
     power_fsm_init();
@@ -12671,6 +12676,11 @@ static bool v174_scope_c_mic_only_beam_off_t1a_and_matrix(void) {
     put32_le(&creq[4], 0x5A17C001u); put32_le(&creq[8], sup_dry); put32_le(&creq[12], nonce_dry);
     put16_le(&creq[16], 0u); creq[18] = 0xFFu; creq[19] = (uint8_t)SHOT_MIC_PAT_CUSTOM;
     CHECK(link_proto_handle(LINK_SUP_CTL, creq, sizeof creq, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES && rsp[0] == SHOT_SUP_OK);
+    // Tracker mode: a clipped warmup transient must not become the measured
+    // peak or the clip flag of the subsequent 800-code shot.
+    g_v174_mic_t0_us = g_ring_sim_us + 3000u;
+    g_v174_mic_amp = 2100u;
+    g_armed_ch7_fn = synth_v174_mic_ch7;
     for (int i = 0; i < 40 && shot_state() == SHOT_SETTLING; i++) {
         sim_advance_us(1000u); pitrac_service(); CHECK(!beam_enabled());
     }
@@ -12701,6 +12711,9 @@ static bool v174_scope_c_mic_only_beam_off_t1a_and_matrix(void) {
     CHECK(shot_last_ref()->end == SHOT_END_FIRED && !shot_last_ref()->strobe.live &&
           shot_last_ref()->mic_only_triggered && shot_last_ref()->profile.count == 13u &&
           shot_last_ref()->profile.t_rise_us[12] == 34860u);
+    CHECK(link_proto_handle(LINK_SHOT_FRAMES, NULL, 0u, rsp, sizeof rsp) == LINK_SHOT_FRAMES_BYTES);
+    CHECK(u16_le(&rsp[39]) >= 780u && u16_le(&rsp[39]) <= 820u);
+    CHECK((rsp[45] & DETECT_MIC_STALTA_F_CLIPPED) == 0u);
     CHECK(link_proto_handle(LINK_SUP_STATUS, NULL, 0u, rsp, sizeof rsp) == LINK_SUP_STATUS_BYTES);
     CHECK(rsp[14] == SHOT_SUP_TERMINAL && rsp[17] == SHOT_SUP_TERM_SHOT_COMPLETED &&
           (rsp[18] & SHOT_SUP_AF_SAFE_OFF_PROVEN) != 0u);
@@ -14339,7 +14352,7 @@ static bool v180_mic_backup_fixed(void) {
     shot_runtime_cfg_t rt;
     shot_get_runtime_cfg(&rt);
     rt.mic_mode = SHOT_MIC_BACKUP;
-    rt.mic_backup_pat = SHOT_MIC_PAT_PUTTER;
+    rt.mic_backup_pat = SHOT_MIC_PAT_IRON;
     shot_set_runtime_cfg(&rt);
     g_v172_mic_mode_sig = 0u;
     g_armed_ch7_fn = synth_v172_ch7;
@@ -14361,7 +14374,7 @@ static bool v180_mic_backup_fixed(void) {
     CHECK(complete_live_profile_from_cam_wait(&prof, WAVE_HEALTHY));
     const shot_result_t *r = shot_last_ref();
     CHECK(r && r->end == SHOT_END_FIRED && r->mic_backup_triggered && r->first_delay_us >= 80u);
-    CHECK(r->profile_requested == SHOT_PROF_REQ_MIC_PUTTER &&
+    CHECK(r->profile_requested == SHOT_PROF_REQ_MIC_IRON &&
           r->profile_executed == SHOT_PROF_EXEC_UPSTREAM_DRIVER &&
           r->pulses_fired == 5u && r->frame_plan.bg_frame_index == 2u);
     return true;
@@ -15322,6 +15335,267 @@ static bool v183_schmitt_cmp_piv_fallback_and_passive_stalta_wire(void) {
     return true;
 }
 
+static uint64_t g_v185_click_t0_us = 0u;
+static uint16_t g_v185_click_amp   = 0u;
+static uint16_t synth_v185_stalta_ch7(uint64_t t_us) {
+    const int16_t floor = ((t_us >> 3) & 1u) ? 4 : -4;
+    if (g_v185_click_amp > 0u && t_us >= g_v185_click_t0_us && t_us < g_v185_click_t0_us + 600u) {
+        const uint64_t k = (t_us - g_v185_click_t0_us) / 8u;
+        const int16_t sgn = ((k / 3u) & 1u) ? 1 : -1;
+        return (uint16_t)(2048 + sgn * (int16_t)g_v185_click_amp);
+    }
+    return (uint16_t)(2048 + floor);
+}
+
+// 1.85 (FW-1): Full end-to-end LIVE beam-off MIC_ONLY putt mode:
+//   - Strict beam-off enforcement (refuses arm with beam ON; disarms if beam turned ON)
+//   - Live STA/LTA warmup (~197 ms / 6 epochs), noise rejection (pk=15 < 20), soft putt
+//     trigger (pk=76, ratio>=3.0x)
+//   - 12-frame (11 strobe x 15 us + 1 BG) slow-movie PIV at 8350 us with Phase A/B tail
+//   - Populates LINK_SHOT_FRAMES (0x0B) mic_stalta telemetry cleanly on MIC_ONLY
+static bool v185_run_putter_movie(uint32_t period_us, uint32_t watched) {
+    g_legacy_1frame = false;
+    reset_all(true);
+    CHECK(arm_and_prove_live_gate(93u));
+    CHECK(shot_param_set_u32(shot_param_find("piv_period_us"), period_us) == SHOT_PARAM_OK);
+
+    shot_runtime_cfg_t rt;
+    shot_get_runtime_cfg(&rt);
+    rt.mic_mode       = SHOT_MIC_ONLY;
+    rt.mic_backup_pat = SHOT_MIC_PAT_PUTTER;
+    shot_set_runtime_cfg(&rt);
+    CHECK(shot_mic_det_effective() == SHOT_MIC_DET_STALTA);
+
+    // 1. Beam ON refuses arm cleanly.
+    beam_enable(true);
+    CHECK(!shot_arm_live() && shot_state() == SHOT_IDLE);
+    beam_enable(false);
+
+    // 2. Arm LIVE beam-off; verify beam turned ON mid-settling disarms immediately.
+    g_v185_click_amp = 0u;
+    g_armed_ch7_fn   = synth_v185_stalta_ch7;
+    CHECK(shot_arm_live() && shot_state() == SHOT_SETTLING && !beam_enabled());
+    beam_enable(true);
+    sim_advance_us(1000u);
+    pitrac_service();
+    CHECK(shot_state() == SHOT_IDLE &&
+          shot_last_disarm()->reason == SHOT_DISARM_SETTLE_HOLD_LOST);
+    CHECK(!beam_enabled() && !strobe_live_armed());
+    sim_advance_us(25000u);
+    pitrac_service();
+    CHECK(arm_and_prove_live_gate(93u));
+
+    // 3. Clean LIVE arm -> wait >= 6 epochs (~200 ms) quiet STA/LTA warmup.
+    CHECK(shot_arm_live() && shot_state() == SHOT_SETTLING && !beam_enabled());
+    for (int i = 0; i < 120 && shot_state() == SHOT_SETTLING; i++) {
+        sim_advance_us(1000u);
+        pitrac_service();
+    }
+    CHECK(shot_state() == SHOT_SETTLING); // still warming at 120 ms (< 6 epochs)!
+    for (int i = 0; i < 150 && shot_state() == SHOT_SETTLING; i++) {
+        sim_advance_us(1000u);
+        pitrac_service();
+    }
+    CHECK(shot_state() == SHOT_ARMED && shot_armed_live() && !beam_enabled());
+
+    // 4. Noise below min_dev (pk=15 < 20) does NOT trigger (8 us-aligned steps!).
+    g_v185_click_t0_us = g_ring_sim_us + 200u;
+    g_v185_click_amp   = 15u;
+    for (int i = 0; i < 15; i++) { sim_advance_us(504u); pitrac_service(); }
+    CHECK(shot_state() == SHOT_ARMED);
+
+    // 5. Soft putt click (pk=76, ratio >> 3.0x) triggers LIVE 12-frame 15 us slow-movie PIV!
+    g_v185_click_t0_us = g_ring_sim_us + 200u;
+    g_v185_click_amp   = 76u;
+    for (int i = 0; i < 20 && shot_state() == SHOT_ARMED; i++) {
+        sim_advance_us(504u);
+        pitrac_service();
+    }
+    CHECK(shot_state() != SHOT_ARMED);
+    CHECK(pump_ring_wait_to_cam_wait());
+    CHECK(!beam_enabled());
+
+    strobe_multiframe_cfg_t mf;
+    strobe_multiframe_cfg_default(&mf);
+    mf.period_us = period_us;
+    strobe_profile_t prof;
+    strobe_frame_plan_t fp;
+    CHECK(strobe_plan_multiframe_putter(&mf, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(prof.count == 11u && fp.frame_count == 12u && fp.bg_frame_index == 11u);
+    CHECK(camera_last()->plan.frame_count == 12u);
+
+    strobe_watch_plan_t wp;
+    CHECK(strobe_live_watch_plan(prof.t_rise_us, prof.width_us, prof.gap_us,
+                                 prof.count, strobe_profile_duration_us(&prof),
+                                 STROBE_LIVE_WATCH_MAX_US, &wp));
+    CHECK(!wp.full_burst && wp.n_watched == watched);
+    CHECK(v180_movie_from_cam_wait(&prof, &fp, &wp));
+
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r && r->end == SHOT_END_FIRED && r->mic_only_triggered);
+    CHECK(r->arm_beam_applied_pm == 0u && r->trig_beam_applied_pm == 0u);
+    CHECK(r->profile_requested == SHOT_PROF_REQ_MIC_PUTTER &&
+          r->profile_executed == SHOT_PROF_EXEC_UPSTREAM_PUTTER);
+    CHECK(r->pulses_fired == 11u && r->frame_plan.frame_count == 12u &&
+          r->frame_plan.strobe_frames == 11u && r->frame_plan.bg_frame_index == 11u);
+
+    // 6. Verify LINK_SHOT_FRAMES (0x0B) carries populated mic_stalta telemetry on MIC_ONLY!
+    uint8_t rsp[LINK_MAX_PAYLOAD];
+    const size_t n = link_proto_handle(LINK_SHOT_FRAMES, NULL, 0u, rsp, sizeof rsp);
+    CHECK(n == LINK_SHOT_FRAMES_BYTES);
+    CHECK(rsp[10] == 12u && rsp[11] == 11u && rsp[13] == 11u && rsp[34] == 11u);
+    const uint16_t m_q8  = (uint16_t)((uint16_t)rsp[37] | ((uint16_t)rsp[38] << 8));
+    const uint16_t m_pk  = (uint16_t)((uint16_t)rsp[39] | ((uint16_t)rsp[40] << 8));
+    const uint8_t  m_flg = rsp[45];
+    CHECK(m_q8 >= 768u && m_pk >= 76u);
+    CHECK((m_flg & (DETECT_MIC_STALTA_F_WARMED | DETECT_MIC_STALTA_F_HIT)) ==
+          (DETECT_MIC_STALTA_F_WARMED | DETECT_MIC_STALTA_F_HIT));
+
+    g_armed_ch7_fn = NULL;
+    return true;
+}
+
+static bool v185_fw1_mic_only_stalta_putter_movie(void) {
+    CHECK(v185_run_putter_movie(8350u, 5u));
+    CHECK(v185_run_putter_movie(5600u, 6u)); // adjusted hold0; first tail precisely at 34 ms
+    return true;
+}
+
+static bool v185_fw1_mic_capture_beam_loss(void) {
+    g_legacy_1frame = false;
+    reset_all(true);
+    shot_runtime_cfg_t rt;
+    shot_get_runtime_cfg(&rt);
+    rt.mic_mode = SHOT_MIC_ONLY;
+    rt.mic_backup_pat = SHOT_MIC_PAT_PUTTER;
+    shot_set_runtime_cfg(&rt);
+    CHECK(shot_param_set_u32(shot_param_find("mic_stalta_q8"), 384u) == SHOT_PARAM_OK);
+    g_v185_click_amp = 0u;
+    g_armed_ch7_fn = synth_v185_stalta_ch7;
+    CHECK(shot_arm(true));
+    for (int i = 0; i < 270 && shot_state() == SHOT_SETTLING; ++i) {
+        sim_advance_us(1000u); pitrac_service();
+    }
+    CHECK(shot_state() == SHOT_ARMED && !beam_enabled());
+    // Trigger in the first 256-sample batch of a 4.5 ms backlog. Only
+    // the first ~18 impact samples contribute to the causal measurement.
+    g_v185_click_t0_us = g_ring_sim_us + 1904u;
+    g_v185_click_amp = 21u;
+    sim_advance_us(4504u); pitrac_service();
+    CHECK(shot_state() == SHOT_CAM_WAIT);
+    beam_enable(true);
+    pitrac_service();
+    CHECK(!beam_enabled() && !camera_trigger_is_high());
+    pitrac_service();
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r && r->end == SHOT_END_ABORTED && (r->evidence_flags & SHOT_EV_BEAM_EVER_ON_ARMED));
+    uint8_t rsp[LINK_MAX_PAYLOAD];
+    CHECK(link_proto_handle(LINK_SHOT_FRAMES, NULL, 0u, rsp, sizeof rsp) == LINK_SHOT_FRAMES_BYTES);
+    CHECK(u16_le(&rsp[37]) >= 384u && u16_le(&rsp[37]) < DETECT_MIC_STALTA_HIT_Q8);
+    CHECK((rsp[45] & DETECT_MIC_STALTA_F_HIT) == 0u); // passive HIT is always >= 3x
+    // Count the service pass itself as well as the scheduled DMA backlog.
+    // The ratio grows through the last sample of the first batch, roughly
+    // 120 us after the click starts (within one group of the ADC timestamp).
+    const uint64_t click_age = r->det_ev.t_ref_us - g_v185_click_t0_us;
+    const uint32_t lead = u32_le(&rsp[41]);
+    CHECK(lead >= 2400u && click_age >= lead + 112u && click_age <= lead + 128u);
+    return true;
+}
+
+// 1.85 (FW-2): LIVE optical shot with piv_pair2_us = 3000 at 35 mph (15.6 m/s)
+// verifies LINK_SHOT_REPORT t_rise_us = [0, 700, 3700, ...] and LINK_SHOT_FRAMES
+// pulse_frame_idx = [0, 1, 1, 2, ...], plus no false interval rejection across
+// old v_fast = 24.79 m/s when pair2_us > 0.
+static bool v185_fw2_piv_pair2_wire_and_interval(void) {
+    g_legacy_1frame = false;
+    reset_all(true);
+    g_path_mm = 37.0f;
+    CHECK(arm_and_prove_live_gate(93u));
+    CHECK(shot_param_set_u32(shot_param_find("piv_period_us"), 8350u) == SHOT_PARAM_OK);
+    CHECK(shot_param_set_u32(shot_param_find("piv_pair2_us"), 3000u) == SHOT_PARAM_OK);
+
+    shot_cfg_t cfg;
+    shot_cfg_default(&cfg);
+    cfg.pattern_mode = STROBE_PAT_SHORT;
+    shot_set_cfg(&cfg);
+    CHECK(arm_live_and_settle());
+
+    // 1. 15.6 m/s (~34.9 mph) optical pass.
+    inject_ball_pass_ex(15.6f, 1800.0);
+    pitrac_service();
+    CHECK(pump_ring_wait_to_cam_wait());
+    strobe_multiframe_cfg_t mf;
+    strobe_multiframe_cfg_default(&mf);
+    mf.period_us = 8350u;
+    mf.pair2_us  = 3000u;
+    strobe_profile_t exp_prof;
+    strobe_frame_plan_t exp_fp;
+    CHECK(strobe_plan_multiframe(15.6f, &mf, &exp_prof, &exp_fp) == STROBE_PLAN_OK);
+    g_sm[1][0].tx = 0u;
+    CHECK(complete_live_profile_from_cam_wait(&exp_prof, WAVE_HEALTHY));
+
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r && r->end == SHOT_END_FIRED && !r->interval_rejected);
+    CHECK(r->profile.count >= 4u);
+    CHECK(r->profile.t_rise_us[0] == 0u && r->profile.t_rise_us[1] == 700u &&
+          r->profile.t_rise_us[2] == 3700u);
+
+    // Check LINK_SHOT_REPORT (0x04) t_rise_us & LINK_SHOT_FRAMES (0x0B) pulse_frame_idx!
+    uint8_t rsp[LINK_MAX_PAYLOAD];
+    const size_t n_rep = link_proto_handle(LINK_SHOT_REPORT, NULL, 0u, rsp, sizeof rsp);
+    CHECK(n_rep >= 47u + 8u * 4u && rsp[46] >= 4u);
+    CHECK(u32_le(&rsp[47u + 0u * 8u]) == 0u &&
+          u32_le(&rsp[47u + 1u * 8u]) == 700u &&
+          u32_le(&rsp[47u + 2u * 8u]) == 3700u);
+
+    const size_t n_fr = link_proto_handle(LINK_SHOT_FRAMES, NULL, 0u, rsp, sizeof rsp);
+    CHECK(n_fr == LINK_SHOT_FRAMES_BYTES);
+    // Packed 4-bit nibbles at rsp[18..25]: [0]=0, [1]=1, [2]=1, [3]=2
+    CHECK((rsp[18] & 0x0Fu) == 0u && ((rsp[18] >> 4) & 0x0Fu) == 1u);
+    CHECK((rsp[19] & 0x0Fu) == 1u && ((rsp[19] >> 4) & 0x0Fu) == 2u);
+
+    // 2. 24.8 m/s (~55.5 mph) straddling old v_fast = 24.79 m/s: MUST NOT be falsely
+    //    interval-rejected when piv_pair2_us = 3000!
+    sim_advance_us(150000u);
+    CHECK(arm_live_and_settle());
+    inject_ball_pass_ex(24.8f, 1800.0);
+    pitrac_service();
+    CHECK(pump_ring_wait_to_cam_wait());
+    CHECK(strobe_plan_multiframe(24.8f, &mf, &exp_prof, &exp_fp) == STROBE_PLAN_OK);
+    g_sm[1][0].tx = 0u;
+    CHECK(complete_live_profile_from_cam_wait(&exp_prof, WAVE_HEALTHY));
+    r = shot_last_ref();
+    CHECK(r && r->end == SHOT_END_FIRED && !r->interval_rejected);
+    CHECK(r->profile.t_rise_us[0] == 0u && r->profile.t_rise_us[1] == 700u &&
+          r->profile.t_rise_us[2] == 3700u);
+    CHECK(r->frame_plan.pulse_frame_idx[0] == 0u && r->frame_plan.pulse_frame_idx[1] == 1u &&
+          r->frame_plan.pulse_frame_idx[2] == 1u);
+
+    // 3. 5000 us crosses the overlap threshold at 9 m/s. A 4500 us
+    // frame cannot contain p2 at ANY speed, so both endpoints match.
+    // At 8350 us the same interval really does straddle two schedules.
+    for (unsigned fits = 0u; fits < 2u; ++fits) {
+        reset_all(true);
+        g_path_mm = 25.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_set_cfg(&cfg);
+        CHECK(shot_param_set_u32(shot_param_find("piv_max_frames"), 3u) == SHOT_PARAM_OK);
+        CHECK(shot_param_set_u32(shot_param_find("piv_period_us"), fits ? 8350u : 4500u) == SHOT_PARAM_OK);
+        CHECK(shot_param_set_u32(shot_param_find("piv_pair2_us"), 5000u) == SHOT_PARAM_OK);
+        CHECK(arm_live_and_settle());
+        inject_ball_pass_ex(9.0f, 2000.0);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+        cam_rx_push(CAM_WORD_TIMEOUT);
+        pitrac_service(); pitrac_service();
+        r = shot_last_ref();
+        CHECK(r && r->refined.speed_lo_mps < 9.0f && r->refined.speed_hi_mps >= 9.0f);
+        CHECK(r->interval_rejected == (fits != 0u));
+        if (!fits) CHECK(r->profile.count == 2u && r->profile.t_rise_us[1] == 700u);
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -15445,6 +15719,9 @@ int main(int argc, char **argv) {
         TEST(v181_short_nonclipped_putt_and_15us_width),
         TEST(v182_roi_piv_period_cli_interval_and_slow_putt),
         TEST(v183_schmitt_cmp_piv_fallback_and_passive_stalta_wire),
+        TEST(v185_fw1_mic_only_stalta_putter_movie),
+        TEST(v185_fw1_mic_capture_beam_loss),
+        TEST(v185_fw2_piv_pair2_wire_and_interval),
 #undef TEST
     };
     if (argc == 2) {

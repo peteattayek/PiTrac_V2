@@ -258,6 +258,8 @@ struct BoardStatusSnapshot {
     uint32_t last_tap_ms = 0;
     int beam_duty_pct = 25;
     std::optional<int> live_applied_beam_duty_pct;
+    std::optional<uint8_t> strobe_live_exit;
+    std::optional<uint8_t> shot_disarm_reason;
     std::string live_once_phase;
     std::string fw_version_str;
     std::string error;
@@ -293,6 +295,12 @@ public:
     }
     virtual bool DisarmLiveForSleep(std::string& err_out) {
         return DisarmAndVerifyIdle(err_out);
+    }
+    virtual bool RearmLiveFromSleep(double target_amps, int beam_duty_pct, std::string* err_out) {
+        (void)target_amps;
+        (void)beam_duty_pct;
+        if (err_out) *err_out = "rearm_live_from_sleep not implemented";
+        return false;
     }
     virtual bool ArmOneShot(bool strobe_live, uint32_t& generation_out, int64_t& arm_ack_monotonic_ns_out,
                             std::string& err_out) = 0;
@@ -352,6 +360,7 @@ public:
     bool RegisterLiveOnce(int duty_pct, bool require_ready_ball, std::string& err_out) override;
     bool SetBeamDutyPct(int duty_pct, std::string& err_out) override;
     bool DisarmLiveForSleep(std::string& err_out) override;
+    bool RearmLiveFromSleep(double target_amps, int beam_duty_pct, std::string* err_out) override;
     bool ArmOneShot(bool strobe_live, uint32_t& generation_out, int64_t& arm_ack_monotonic_ns_out,
                     std::string& err_out) override;
     bool ArmOneShotWithBeamDuty(bool strobe_live, int beam_duty_pct, uint32_t& generation_out,
@@ -365,7 +374,8 @@ public:
 private:
     bool EnsureConnected(std::string& err_out);
     void HandleTransportDrop();
-    bool SendRpc(const std::string& request_json, std::string& response_json, std::string& err_out);
+    bool SendRpc(const std::string& request_json, std::string& response_json, std::string& err_out,
+                 int timeout_sec = 10);
     std::string socket_path_;
     int fd_ = -1;
     bool lease_held_ = false;

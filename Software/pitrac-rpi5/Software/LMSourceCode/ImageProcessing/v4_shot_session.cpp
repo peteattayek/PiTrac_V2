@@ -461,23 +461,25 @@ void BoardV4SessionController::ExpireReadyBallObservation() {
     }
 }
 
+bool BoardV4SessionController::TryPublish(PendingPublish& item) {
+    const int64_t now_mono = clock_ms_();
+    const bool age_expired = (cfg_.max_sim_publish_age_ms > 0) &&
+        ((now_mono - item.captured_mono_ms) > cfg_.max_sim_publish_age_ms);
+    const bool cross_session = !item.shot.session_id.empty() && item.shot.session_id != session_id_;
+    if ((age_expired || cross_session) && (!item.shot.stale_for_sim || item.shot.publish_eligible)) {
+        item.shot.stale_for_sim = true;
+        item.shot.publish_eligible = false;
+        item.json_payload = SerializeShotResultJson(item.shot);
+    }
+    if (!hooks_.publish_result(item.shot, item.json_payload)) return false;
+    ++shots_published_;
+    return true;
+}
+
 bool BoardV4SessionController::FlushPendingPublishes() {
     if (!hooks_.publish_result) return true;
     while (!pending_publishes_.empty()) {
-        PendingPublish& front = pending_publishes_.front();
-        const int64_t now_mono = clock_ms_();
-        const bool age_expired = (cfg_.max_sim_publish_age_ms > 0) &&
-            ((now_mono - front.captured_mono_ms) > cfg_.max_sim_publish_age_ms);
-        const bool cross_session = !front.shot.session_id.empty() && front.shot.session_id != session_id_;
-        if ((age_expired || cross_session) && (!front.shot.stale_for_sim || front.shot.publish_eligible)) {
-            front.shot.stale_for_sim = true;
-            front.shot.publish_eligible = false;
-            front.json_payload = SerializeShotResultJson(front.shot);
-        }
-        if (!hooks_.publish_result(front.shot, front.json_payload)) {
-            return false;
-        }
-        ++shots_published_;
+        if (!TryPublish(pending_publishes_.front())) return false;
         pending_publishes_.pop_front();
     }
     return true;
@@ -1027,12 +1029,9 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
     // Retire the calibrated strobe before any image processing, publishing or disk IO.
     if (cfg_.mode == SessionMode::kLiveOnce) FinishLiveOnce(rep);
     if (bundle.outcome == JoinOutcome::kJoinedClean) {
+        const auto t_shot_start = std::chrono::steady_clock::now();
         last_activity_ms_ = clock_ms_();
         consecutive_recovery_failures_ = 0;
-        std::vector<std::string> images;
-        if (hooks_.save_images && state_ != SessionState::kDegraded) {
-            images = hooks_.save_images(bundle);
-        }
 
         // Build non-mutating exposure-scaled BG-subtracted working frames for detection & spin
         // (untouched raw `bundle` stays preserved for save_images & lossless dataset archival).
@@ -1044,6 +1043,7 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         const JoinedShotBundle& work_bundle = clean_bundle_storage ? *clean_bundle_storage : bundle;
         const std::vector<uint8_t> strobe_frames = GetStrobeFrameIndices(bundle);
 
+        const auto t_detect_start = std::chrono::steady_clock::now();
         std::vector<BallDetection2D> det0;
         std::vector<BallDetection2D> det1;
         if (hooks_.detect_balls) {
@@ -1064,16 +1064,46 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                 }
             }
         }
+        const double detect_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_detect_start).count();
 
-        SameCameraSpinPredictFn spin_cb = hooks_.spin_predict;
-        if (!spin_cb && hooks_.spin_predict_on_bundle) {
+        // Plan Shot History filenames AFTER detection (so only ball-bearing frames are listed in DB,
+        // with full-frame fallback when 0 detections) and BEFORE publish_result; JPEG encoding in
+        // save_images_post_publish stays strictly AFTER publish_result (zero publish latency impact).
+        const std::vector<uint8_t> detected_ball_frames =
+            CollectDetectedBallFrameIndices(bundle, det0, det1);
+        std::vector<std::string> images;
+        if (hooks_.save_images && state_ != SessionState::kDegraded) {
+            images = hooks_.save_images(bundle, detected_ball_frames);
+        }
+
+        double spin_ms = 0.0;
+        SameCameraSpinPredictFn raw_spin_cb = hooks_.spin_predict;
+        SameCameraSpinPredictFn spin_cb;
+        if (raw_spin_cb) {
+            spin_cb = [&, raw_spin_cb = std::move(raw_spin_cb)](
+                          CameraRole role,
+                          const BallDetection2D& d1,
+                          const BallDetection2D& d2,
+                          const Vec3d& v1_deg,
+                          const Vec3d& v2_deg,
+                          const SpinShotHint& spin_hint) {
+                const auto ts0 = std::chrono::steady_clock::now();
+                auto res = raw_spin_cb(role, d1, d2, v1_deg, v2_deg, spin_hint);
+                spin_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                return res;
+            };
+        } else if (hooks_.spin_predict_on_bundle) {
             spin_cb = [&](CameraRole role,
                           const BallDetection2D& d1,
                           const BallDetection2D& d2,
                           const Vec3d& v1_deg,
                           const Vec3d& v2_deg,
                           const SpinShotHint& spin_hint) {
-                return hooks_.spin_predict_on_bundle(work_bundle, role, d1, d2, v1_deg, v2_deg, spin_hint);
+                const auto ts0 = std::chrono::steady_clock::now();
+                auto res = hooks_.spin_predict_on_bundle(work_bundle, role, d1, d2, v1_deg, v2_deg, spin_hint);
+                spin_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                return res;
             };
         }
 
@@ -1086,8 +1116,11 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                                const Vec3d& v2_deg,
                                const Mat3d* seed_R_mid,
                                const SpinShotHint& spin_hint) {
-                return hooks_.spin_wide_fallback_on_bundle(
+                const auto ts0 = std::chrono::steady_clock::now();
+                auto res = hooks_.spin_wide_fallback_on_bundle(
                     work_bundle, role, d1, d2, v1_deg, v2_deg, seed_R_mid, spin_hint);
+                spin_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                return res;
             };
         }
 
@@ -1101,8 +1134,11 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                                                     const Mat3d& cand_R_mid,
                                                     float cand_score,
                                                     const SpinShotHint& spin_hint) {
-                return hooks_.spin_uniqueness_on_bundle(
+                const auto ts0 = std::chrono::steady_clock::now();
+                auto res = hooks_.spin_uniqueness_on_bundle(
                     work_bundle, role, d1, d2, v1_deg, v2_deg, cand_R_mid, cand_score, spin_hint);
+                spin_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                return res;
             };
         }
         if (hooks_.spin_batch_score_on_bundle) {
@@ -1112,8 +1148,11 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                                                      const Vec3d& v1_deg,
                                                      const Vec3d& v2_deg,
                                                      const std::vector<Mat3d>& R_mid_cands) {
-                return hooks_.spin_batch_score_on_bundle(
+                const auto ts0 = std::chrono::steady_clock::now();
+                auto res = hooks_.spin_batch_score_on_bundle(
                     work_bundle, role, d1, d2, v1_deg, v2_deg, R_mid_cands);
+                spin_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                return res;
             };
         }
 
@@ -1132,25 +1171,39 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         ++shots_processed_;
         rep.shot_processed = true;
         if (hooks_.publish_result && state_ != SessionState::kDegraded) {
-            if (pending_publishes_.size() >= kMaxPendingPublishes) {
-                Log("warning", "Board v4 pending publish queue full; dropping oldest undelivered event_key=" +
-                    pending_publishes_.front().shot.event_key);
-                pending_publishes_.pop_front();
-            }
-            pending_publishes_.push_back(PendingPublish{shot, json_payload, cap_mono_ms});
-            rep.shot_published = FlushPendingPublishes();
+            // StepOnce already tried the FIFO. A failed older retry must not
+            // put JPEG work ahead of this shot's first publish attempt.
+            PendingPublish current{shot, json_payload, cap_mono_ms};
+            rep.shot_published = TryPublish(current);
             if (!rep.shot_published) {
+                if (pending_publishes_.size() >= kMaxPendingPublishes) {
+                    Log("warning", "Board v4 pending publish queue full; dropping oldest undelivered event_key=" +
+                        pending_publishes_.front().shot.event_key);
+                    pending_publishes_.pop_front();
+                }
+                pending_publishes_.push_back(std::move(current));
                 Log("warning", "Board v4 transient HTTP publish failure for event_key=" + shot.event_key +
                     " (queued for retry with identical event_key, pending=" +
                     std::to_string(pending_publishes_.size()) + ")");
             }
         }
+        const double total_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_shot_start).count();
 
-        // Run opt-in lossless dataset archival strictly AFTER simulator publish so
-        // disk I/O never adds latency to the live shot-result path.
+        // Encode multi-frame Shot History JPEGs and run opt-in lossless dataset archival
+        // strictly AFTER simulator publish so disk I/O never adds latency to live shot delivery.
+        if (hooks_.publish_result && hooks_.save_images_post_publish && state_ != SessionState::kDegraded) {
+            hooks_.save_images_post_publish(bundle, detected_ball_frames);
+        }
         if (hooks_.archive_shot) {
             hooks_.archive_shot(bundle, det0, det1, shot, json_payload);
         }
+
+        std::ostringstream timing_os;
+        timing_os << std::fixed << std::setprecision(1)
+                  << " detect_ms=" << detect_ms
+                  << " spin_ms=" << spin_ms
+                  << " total_ms=" << total_ms;
 
         std::string report_diag;
         if (bundle.report.has_value()) {
@@ -1165,6 +1218,7 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
             " det0=" + std::to_string(det0.size()) +
             " det1=" + std::to_string(det1.size()) +
             " matched_3d=" + std::to_string(shot.matched_stereo_points) +
+            timing_os.str() +
             " reason=" + shot.reason + report_diag);
         if (state_ != SessionState::kDegraded) NotifyPowerEvent("shot", shot.event_key);
         rep.processed_shot = std::move(shot);
@@ -1214,6 +1268,30 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
 
     if (hooks_.should_stop && hooks_.should_stop()) {
         return rep;
+    }
+
+    // Fallback if firmware's 300 s STROBE_LIVE_IDLE_TIMEOUT_MS dead-man timer disarmed LIVE
+    // before host idle_sleep_sec elapsed: transition cleanly to 5% DRY sleep wake instead of
+    // spinning indefinitely on verify_live_readiness.
+    if (live_mode &&
+        bundle.outcome == JoinOutcome::kBoardDisarmedWithoutFrames &&
+        cfg_.idle_sleep_sec > 0) {
+        BoardStatusSnapshot fresh_st{};
+        constexpr uint8_t kStrobeLiveExitIdle = 4;      // strobe.h STROBE_LIVE_EXIT_IDLE
+        constexpr uint8_t kShotDisarmArmedHoldLost = 6; // shot.h SHOT_DISARM_ARMED_HOLD_LOST
+        if (board_.PollFreshStatus(fresh_st) &&
+            fresh_st.reachable && !fresh_st.stale &&
+            fresh_st.fault_code == 0 && !fresh_st.reconcile_required &&
+            (fresh_st.strobe_live_exit == kStrobeLiveExitIdle ||
+             fresh_st.shot_disarm_reason == kShotDisarmArmedHoldLost)) {
+            Log("info", "Board v4 MCU exited LIVE on idle timeout (strobe_live_exit=" +
+                (fresh_st.strobe_live_exit ? std::to_string(*fresh_st.strobe_live_exit) : "none") +
+                ", shot_disarm_reason=" +
+                (fresh_st.shot_disarm_reason ? std::to_string(*fresh_st.shot_disarm_reason) : "none") +
+                "); transitioning cleanly into 5% DRY wake standby");
+            (void)EnterSleepingWake(rep);
+            return rep;
+        }
     }
 
     std::string rec_err;
@@ -1343,11 +1421,11 @@ SessionStepReport BoardV4SessionController::StepSleepingWake() {
         return rep;
     }
 
-    bool wake_detected = (bundle.outcome == JoinOutcome::kJoinedClean);
-    if (!wake_detected) {
-        if (bundle.report.has_value() && bundle.report->trigger_kind == TriggerKind::kDetected) {
-            wake_detected = true;
-        }
+    const bool clean = bundle.outcome == JoinOutcome::kJoinedClean;
+    const bool wake_detected = bundle.report && bundle.report->trigger_kind == TriggerKind::kDetected &&
+        bundle.report->strobe_mode == StrobeMode::kDry &&
+        bundle.outcome != JoinOutcome::kBoardFaultOrSessionReset;
+    if (!clean || !wake_detected) {
         if (board_.IsLeaseLost()) {
             state_ = SessionState::kDegraded;
             rep.state = state_;
@@ -1380,29 +1458,98 @@ SessionStepReport BoardV4SessionController::StepSleepingWake() {
         return rep;
     }
 
-    // Optical wake detected! Never process/publish a shot from the wake gesture.
+    // Optical wake detected! Never process/publish a shot from the wake gesture
+    // and never fire a strobe flash on the wake wave itself.
     last_activity_ms_ = clock_ms_();
     rep.woke_from_sleep_this_step = true;
 
     const int active_duty = std::clamp(cfg_.beam_duty_pct, 2, 25);
+
+    if (effective_mode_ == SessionMode::kLive) {
+        auto park = [&](const std::string& reason) {
+            const std::string msg = "LIVE wake blocked (" + reason +
+                "); verify OFF before restarting LIVE in /board-v4";
+            Log("warning", "Board v4 " + msg);
+            wake_needs_live_rearm_ = true;
+            rep.wake_needs_live_rearm = true;
+            rep.lease_lost = board_.IsLeaseLost();
+            state_ = rep.lease_lost ? SessionState::kDegraded : SessionState::kStandby;
+            rep.state = state_;
+            rep.detail = "woke_from_sleep_live_rearm_failed: " + reason;
+            NotifyPowerEvent("wake_live_needs_rearm", msg);
+            return rep;
+        };
+        // A clean join retires only the joiner's arm. boardd retains shot_armed
+        // and the DRY beam until disarm_shot, even when SYSTEM_READY went low.
+        // Non-clean joins already performed this stop in RecoverAfterAmbiguity.
+        std::string rearm_err;
+        if (clean && !board_.DisarmAndVerifyIdle(rearm_err)) {
+            return park("DRY wake disarm unverified: " + rearm_err);
+        }
+        if (board_.IsLeaseLost() || (hooks_.should_stop && hooks_.should_stop())) return rep;
+        if (cfg_.wake_live_prompt_ui_only) {
+            std::string duty_err;
+            if (!board_.SetBeamDutyPct(active_duty, duty_err)) {
+                Log("warning", "Board v4 restore active beam_duty_pct(" + std::to_string(active_duty) +
+                    "%) after wake warning: " + duty_err);
+            }
+            wake_needs_live_rearm_ = true;
+            rep.wake_needs_live_rearm = true;
+            state_ = SessionState::kStandby;
+            rep.state = state_;
+            rep.detail = "woke_from_sleep_live_prompt_ui";
+            const std::string msg =
+                "Optical wake from " + std::to_string(sleep_duty) +
+                "% standby; confirm Live Strobe in /board-v4 to re-arm (no auto 9 A flash)";
+            Log("info", "Board v4 " + msg);
+            NotifyPowerEvent("wake_live_needs_rearm", msg);
+            return rep;
+        }
+
+        const double target_amps = cfg_.target_amps;
+        if (!std::isfinite(target_amps) || target_amps < 2.0 || target_amps > 9.0) {
+            return park("invalid calibration target");
+        }
+        std::ostringstream amps_os;
+        amps_os << std::fixed << std::setprecision(1) << target_amps;
+        const std::string rearming_msg =
+            "Optical wake from " + std::to_string(sleep_duty) +
+            "% standby; warm re-arming LIVE at " + amps_os.str() + " A (" +
+            std::to_string(active_duty) + "% beam duty)";
+        Log("info", "Board v4 " + rearming_msg);
+        NotifyPowerEvent("wake_rearming", rearming_msg);
+
+        // The heartbeat is synchronous HTTP. Stop may have arrived while it was in flight.
+        if (board_.IsLeaseLost() || (hooks_.should_stop && hooks_.should_stop())) return rep;
+        if (board_.RearmLiveFromSleep(target_amps, active_duty, &rearm_err)) {
+            wake_needs_live_rearm_ = false;
+            rep.wake_needs_live_rearm = false;
+            state_ = cfg_.ready_gate.IsP6Required()
+                ? SessionState::kWaitingForReadyBall
+                : SessionState::kArmed;
+            rep.state = state_;
+            rep.detail = "woke_from_sleep_live_resumed";
+            const std::string ok_msg =
+                "Warm LIVE re-arm succeeded (" + amps_os.str() + " A, " +
+                std::to_string(active_duty) + "% beam duty); resumed active LIVE session";
+            Log("info", "Board v4 " + ok_msg);
+            NotifyPowerEvent("wake_live_resumed", ok_msg);
+            return rep;
+        }
+
+        // Also cover an ambiguous/malformed IPC acknowledgement after a successful
+        // daemon-side arm. On transport loss boardd owns verified disconnect teardown.
+        std::string off_err;
+        if (!board_.IsLeaseLost() && !board_.DisarmLiveForSleep(off_err)) {
+            rearm_err += "; OFF unverified: " + off_err;
+        }
+        return park(rearm_err.empty() ? "unknown error" : rearm_err);
+    }
+
     std::string duty_err;
     if (!board_.SetBeamDutyPct(active_duty, duty_err)) {
         Log("warning", "Board v4 restore active beam_duty_pct(" + std::to_string(active_duty) +
             "%) after wake warning: " + duty_err);
-    }
-
-    if (effective_mode_ == SessionMode::kLive && cfg_.wake_live_prompt_ui_only) {
-        wake_needs_live_rearm_ = true;
-        rep.wake_needs_live_rearm = true;
-        state_ = SessionState::kStandby;
-        rep.state = state_;
-        rep.detail = "woke_from_sleep_live_prompt_ui";
-        const std::string msg =
-            "Optical wake from " + std::to_string(sleep_duty) +
-            "% standby; confirm Live Strobe in /board-v4 to re-arm (no auto 9 A flash)";
-        Log("info", "Board v4 " + msg);
-        NotifyPowerEvent("wake_live_needs_rearm", msg);
-        return rep;
     }
 
     state_ = cfg_.ready_gate.IsP6Required()

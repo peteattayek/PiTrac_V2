@@ -6,10 +6,10 @@
 	(paper "A2")
 	(title_block
 		(title "Mira220  |  Pi 5 monochrome CSI-2 camera")
-		(date "2026-12-21")
-		(rev "E")
+		(date "2026-12-22")
+		(rev "F")
 		(company "PiTrac")
-		(comment 1 "Prototype  /  50 x 50 mm  /  four layers  /  top assembly only  /  ENIG")
+		(comment 1 "Prototype  /  38 x 38 mm  /  four layers  /  top assembly only  /  ENIG")
 		(comment 2 "L1-L4: 0.30/0.45 mm ink-plugged vias off pads. Check CSP, stencil and reflow.")
 		(comment 3 "CERN-OHL-S-2.0  |  Copyright (C) 2026 PiTrac contributors")
 		(comment 4 "Source: https://github.com/peteattayek/PiTrac_V2")
@@ -6591,7 +6591,7 @@
 		)
 		(uuid "b820995f-31c4-51c3-b0a2-77dff4a5e269")
 	)
-	(text "50 x 50 mm. H1/2: 2.20 NPTH, 20 mm centres. CLA020-PCG: M1.6 self-tapping. H3-6: M3. S1 centre X25 Y24 from top left."
+	(text "38 x 38 mm. S1: X19 Y19. H1/2: 2.20 NPTH, 20 mm pitch, CLA020-PCG M1.6 self-tapping. H3-6: 3.20 NPTH, 30 mm square."
 		(exclude_from_sim no)
 		(at 20.32 394.97 0)
 		(effects
@@ -6665,7 +6665,7 @@
 		)
 		(uuid "f14fad77-1998-5854-b1dd-0a381403b751")
 	)
-	(text "CAMERA   01     |     CSI-2   2 x 1.5 Gb/s     |     REV  E"
+	(text "CAMERA   01     |     CSI-2   2 x 1.5 Gb/s     |     REV  F"
 		(exclude_from_sim no)
 		(at 576.58 21.59 0)
 		(effects

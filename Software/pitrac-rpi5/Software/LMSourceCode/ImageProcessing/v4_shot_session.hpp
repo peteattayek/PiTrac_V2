@@ -24,12 +24,14 @@
 #include "v4_board_client.hpp"
 
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace golf_sim::v4 {
@@ -192,23 +194,92 @@ struct BoardV4SessionConfig {
     int64_t post_live_shot_rearm_cooldown_ms = 0;
     // Active light-sheet duty cycle (2..25 %, hard-capped at CR-12 25 % operating limit).
     int beam_duty_pct = 25;
+    // Target strobe calibration current (2.0..9.0 A) used for same-boot warm LIVE re-arm after wake.
+    double target_amps = 9.0;
     // Opt-in idle sleep timeout (seconds, 0 = disabled). When idle for this duration,
     // disarms LIVE strobe (if active) and arms DRY at standby_beam_duty_pct (e.g. 5 %)
     // so waving a club across the light sheet wakes the session without publishing a shot.
     int idle_sleep_sec = 0;
     int standby_beam_duty_pct = 5;
-    // Safety policy when waking from sleep during a LIVE session: if true (default),
-    // enter STANDBY and raise wake_needs_live_rearm so the operator explicitly confirms
-    // Live Strobe in /board-v4 instead of surprise 9 A calibration pulses.
-    bool wake_live_prompt_ui_only = true;
+    // Safety policy when waking from sleep during a LIVE session: when false (default),
+    // waves automatically trigger verified same-boot warm LIVE re-arm (rearm_live_from_sleep),
+    // falling back to STANDBY + wake_needs_live_rearm on any error. When true, always parks
+    // in STANDBY and prompts in /board-v4.
+    bool wake_live_prompt_ui_only = false;
     // Finding 14 session ID & simulator publish staleness ceiling (ms).
     std::string session_id;
     int64_t max_sim_publish_age_ms = 15000;
 };
 
+struct SaveImagesCallback {
+    std::function<std::vector<std::string>(const JoinedShotBundle&, const std::vector<uint8_t>&)> fn;
+
+    SaveImagesCallback() = default;
+    SaveImagesCallback(std::nullptr_t) {}
+
+    template <
+        typename F,
+        std::enable_if_t<
+            !std::is_same_v<std::decay_t<F>, SaveImagesCallback> &&
+                std::is_invocable_r_v<std::vector<std::string>, F&, const JoinedShotBundle&, const std::vector<uint8_t>&>,
+            int> = 0>
+    SaveImagesCallback(F f) : fn(std::move(f)) {}
+
+    template <
+        typename F,
+        std::enable_if_t<
+            !std::is_same_v<std::decay_t<F>, SaveImagesCallback> &&
+                !std::is_invocable_r_v<std::vector<std::string>, F&, const JoinedShotBundle&, const std::vector<uint8_t>&> &&
+                std::is_invocable_r_v<std::vector<std::string>, F&, const JoinedShotBundle&>,
+            int> = 0>
+    SaveImagesCallback(F f)
+        : fn([cb = std::move(f)](const JoinedShotBundle& bundle, const std::vector<uint8_t>&) {
+              return cb(bundle);
+          }) {}
+
+    explicit operator bool() const { return static_cast<bool>(fn); }
+    std::vector<std::string> operator()(const JoinedShotBundle& bundle,
+                                        const std::vector<uint8_t>& detected_frames) const {
+        return fn(bundle, detected_frames);
+    }
+};
+
+struct SaveImagesPostPublishCallback {
+    std::function<void(const JoinedShotBundle&, const std::vector<uint8_t>&)> fn;
+
+    SaveImagesPostPublishCallback() = default;
+    SaveImagesPostPublishCallback(std::nullptr_t) {}
+
+    template <
+        typename F,
+        std::enable_if_t<
+            !std::is_same_v<std::decay_t<F>, SaveImagesPostPublishCallback> &&
+                std::is_invocable_r_v<void, F&, const JoinedShotBundle&, const std::vector<uint8_t>&>,
+            int> = 0>
+    SaveImagesPostPublishCallback(F f) : fn(std::move(f)) {}
+
+    template <
+        typename F,
+        std::enable_if_t<
+            !std::is_same_v<std::decay_t<F>, SaveImagesPostPublishCallback> &&
+                !std::is_invocable_r_v<void, F&, const JoinedShotBundle&, const std::vector<uint8_t>&> &&
+                std::is_invocable_r_v<void, F&, const JoinedShotBundle&>,
+            int> = 0>
+    SaveImagesPostPublishCallback(F f)
+        : fn([cb = std::move(f)](const JoinedShotBundle& bundle, const std::vector<uint8_t>&) {
+              cb(bundle);
+          }) {}
+
+    explicit operator bool() const { return static_cast<bool>(fn); }
+    void operator()(const JoinedShotBundle& bundle, const std::vector<uint8_t>& detected_frames) const {
+        fn(bundle, detected_frames);
+    }
+};
+
 struct BoardV4SessionHooks {
     using DetectBallsFn = std::function<std::vector<BallDetection2D>(CameraRole, const RawFrame&)>;
-    using SaveImagesFn = std::function<std::vector<std::string>(const JoinedShotBundle&)>;
+    using SaveImagesFn = SaveImagesCallback;
+    using SaveImagesPostPublishFn = SaveImagesPostPublishCallback;
     using PublishResultFn = std::function<bool(const V2ProcessedShot&, const std::string& json_payload)>;
     using ArchiveShotFn = std::function<void(
         const JoinedShotBundle&,
@@ -257,6 +328,7 @@ struct BoardV4SessionHooks {
 
     DetectBallsFn detect_balls;
     SaveImagesFn save_images;
+    SaveImagesPostPublishFn save_images_post_publish;
     PublishResultFn publish_result;
     ArchiveShotFn archive_shot;
     ArchiveNonCleanJoinFn archive_non_clean_join;
@@ -329,6 +401,7 @@ private:
     bool IsIdleSleepDue(int64_t now_ms) const;
     bool EnterSleepingWake(SessionStepReport& rep);
     void ExpireReadyBallObservation();
+    bool TryPublish(PendingPublish& item);
     bool FlushPendingPublishes();
     SessionStepReport StepStandby();
     SessionStepReport StepWaitingForReadyBall();

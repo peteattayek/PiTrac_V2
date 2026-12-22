@@ -92,7 +92,14 @@ typedef struct {
     uint8_t  shot_hand;            // 0 = RH, 1 = LH
     uint8_t  shot_pattern_mode;    // 0 = LUT .. 4 = CUSTOM
 
-    uint8_t  reserved[110];
+    // ---- 1.85 (FW-3): Fast strobe-cal warm-ramp hint (0 = none) ----
+    // Carved out of `reserved[110]` with 0 = default so existing v1 flash
+    // records survive upgrade untouched. Updated in RAM on solved+confirmed
+    // `strobe cal`; persisted only on explicit idle `cfg save`.
+    uint16_t strobe_cal_hint_level;      // 0 = none; valid 1..STROBE_LIVE_GATE_CEILING
+    uint16_t strobe_cal_hint_target_ma;  // 0 = none; e.g. 9000 for 9.0 A
+
+    uint8_t  reserved[106];
     uint32_t crc32;                // over the record up to this field
 } pitrac_cfg_t;
 

@@ -21,6 +21,7 @@
 
 #include "sdk_standin.h"
 #include "board.h"
+#include "config_store.h"
 #include "strobe.h"
 #include "camera.h"
 #include "cam_plan.h"
@@ -309,6 +310,9 @@ void    detect_hpf_safe_off(void) {
 }
 pstate_t power_fsm_state(void) { return g_rails ? PS_BENCH_RUNNING : PS_STANDBY; }
 const char *power_state_name(pstate_t s) { return s == PS_STANDBY ? "STANDBY" : "BENCH_RUNNING"; }
+static pitrac_cfg_t g_cfg_ram;
+const pitrac_cfg_t *cfg(void) { return &g_cfg_ram; }
+pitrac_cfg_t       *cfg_mut(void) { return &g_cfg_ram; }
 hpf_mode_t detect_hpf_mode(void) { return g_hpf_mode; }
 bool    detect_last_pass(detect_pass_t *out) { (void)out; return false; }
 adc_mode_t adc_engine_mode(void) { return g_adc_mode; }

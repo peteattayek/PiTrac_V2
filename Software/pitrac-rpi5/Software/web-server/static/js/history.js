@@ -280,14 +280,95 @@ async function expandShot(id) {
     renderDetail(inner, shot);
 }
 
-function renderDetail(inner, shot) {
-    const captured = new Date(shot.created_at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'medium' });
-    inner.replaceChildren(el('p', 'text-sm opacity-60', `Captured ${captured}`));
-    const images = shot.images || [];
-    if (!images.length) {
-        inner.append(el('p', 'text-sm opacity-60', 'Images expired or not available'));
-        return;
+const DUAL_CAM_IMAGE_RE = /(?:^|_)cam([01])(?:_(composite|bg|f(\d+)))?$/i;
+
+function parseShotImageEntry(image) {
+    const filePath = typeof image === 'string' ? image : String(image?.file_path || '');
+    const kind = typeof image === 'string' ? '' : String(image?.kind || '');
+    const baseName = filePath.split('/').pop() || '';
+    const stem = baseName.replace(/\.[^.]+$/, '') || kind;
+    const match = DUAL_CAM_IMAGE_RE.exec(stem) || DUAL_CAM_IMAGE_RE.exec(kind);
+    if (!match) return null;
+    const cam = `cam${match[1]}`;
+    const rawSuffix = match[2] ? match[2].toLowerCase() : '';
+    if (rawSuffix === 'composite') {
+        return { cam, slotKey: 'composite', label: 'Composite', order: 1000001, image };
     }
+    if (rawSuffix === 'bg') {
+        return { cam, slotKey: 'bg', label: 'bg', order: 1000000, image };
+    }
+    if (match[3] !== undefined) {
+        const frameIndex = parseInt(match[3], 10);
+        return { cam, slotKey: `f${frameIndex}`, label: `f${frameIndex}`, frameIndex, order: frameIndex, image };
+    }
+    return { cam, slotKey: 'shot', label: 'Shot', order: 0, image };
+}
+
+function groupShotImages(images) {
+    const list = Array.isArray(images) ? images : [];
+    const slotMap = new Map();
+    const otherImages = [];
+    for (const image of list) {
+        const parsed = parseShotImageEntry(image);
+        if (!parsed) {
+            otherImages.push(image);
+            continue;
+        }
+        let slot = slotMap.get(parsed.slotKey);
+        if (!slot) {
+            slot = {
+                key: parsed.slotKey,
+                label: parsed.label,
+                order: parsed.order,
+                cam0: null,
+                cam1: null,
+            };
+            slotMap.set(parsed.slotKey, slot);
+        }
+        if (parsed.cam === 'cam0' && !slot.cam0) slot.cam0 = parsed.image;
+        else if (parsed.cam === 'cam1' && !slot.cam1) slot.cam1 = parsed.image;
+        else otherImages.push(parsed.image);
+    }
+    const slots = Array.from(slotMap.values()).sort((a, b) => a.order - b.order);
+    const ballSlots = slots.filter(s => s.key !== 'composite' && s.key !== 'bg');
+    const compositeSlot = slots.find(s => s.key === 'composite') || null;
+    const bgSlot = slots.find(s => s.key === 'bg') || null;
+    return {
+        isDualCamera: slots.length > 0,
+        slots,
+        ballSlots,
+        compositeSlot,
+        bgSlot,
+        defaultSlotKey: ballSlots.length ? ballSlots[0].key : (slots.length ? slots[0].key : null),
+        otherImages,
+    };
+}
+
+function buildImageCard(image, heading, fallbackText = 'Image expired or not available') {
+    const fig = el('figure', 'm-0 flex flex-col items-stretch gap-1 min-w-0');
+    if (!image || !image.file_path) {
+        const empty = el('div', 'rounded-box border border-base-300 bg-base-300/60 aspect-[8/7] flex items-center justify-center p-2 text-xs opacity-60 text-center', fallbackText);
+        fig.append(empty, el('figcaption', 'text-xs opacity-70 truncate', heading));
+        return fig;
+    }
+    const src = `/images/${encodeURI(image.file_path)}`;
+    const link = el('a', 'block rounded-box border border-base-300 bg-black overflow-hidden aspect-[8/7]');
+    link.href = src;
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.setAttribute('aria-label', `Open ${heading} full size`);
+    const img = el('img', 'w-full h-full object-contain');
+    img.src = src;
+    img.alt = heading;
+    img.loading = 'lazy';
+    img.addEventListener('error', () => link.replaceChildren(
+        el('span', 'flex h-full items-center justify-center p-2 text-xs opacity-60 text-center', 'Image expired or not available')));
+    link.append(img);
+    fig.append(link, el('figcaption', 'text-xs opacity-70 truncate', heading));
+    return fig;
+}
+
+function buildLegacyImageGrid(images) {
     const grid = el('div', 'grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-4 gap-3');
     images.forEach(image => {
         const src = `/images/${encodeURI(image.file_path)}`;
@@ -308,7 +389,246 @@ function renderDetail(inner, shot) {
         fig.append(link, el('figcaption', 'text-xs opacity-70 truncate', label));
         grid.append(fig);
     });
-    inner.append(grid);
+    return grid;
+}
+
+function renderDetail(inner, shot) {
+    const captured = new Date(shot.created_at).toLocaleString([], { dateStyle: 'medium', timeStyle: 'medium' });
+    inner.replaceChildren(el('p', 'text-sm opacity-60', `Captured ${captured}`));
+    const images = shot.images || [];
+    if (!images.length) {
+        inner.append(el('p', 'text-sm opacity-60', 'Images expired or not available'));
+        return;
+    }
+
+    const grouped = groupShotImages(images);
+    if (!grouped.isDualCamera) {
+        inner.append(buildLegacyImageGrid(grouped.otherImages));
+        return;
+    }
+
+    const slots = grouped.slots;
+    const ballSlots = grouped.ballSlots;
+    const compositeSlot = grouped.compositeSlot;
+    const bgSlot = grouped.bgSlot;
+
+    // Default gallery shows ONLY individual ball-bearing fN frames side-by-side (excluding
+    // overlapping composite and dark bg until explicitly toggled).
+    let showAllFrames = true;
+    let showComposite = false;
+    let showBg = false;
+    let activeKey = grouped.defaultSlotKey;
+
+    const viewer = el('div', 'flex flex-col gap-3');
+    const viewport = el('div', 'flex flex-col gap-3');
+    let prevBtn = null;
+    let nextBtn = null;
+    let allBtn = null;
+    let singleBtn = null;
+    let compositeBtn = null;
+    let bgBtn = null;
+    const slotButtons = [];
+
+    const getVisibleSlots = () => {
+        const list = ballSlots.length ? [...ballSlots] : [...slots];
+        if (ballSlots.length) {
+            if (showComposite && compositeSlot) list.push(compositeSlot);
+            if (showBg && bgSlot) list.push(bgSlot);
+        }
+        return list;
+    };
+
+    const renderDualPair = (slot) => {
+        const pair = el('div', 'grid grid-cols-1 md:grid-cols-2 gap-3');
+        pair.dataset.slotKey = slot.key;
+        pair.append(
+            buildImageCard(slot.cam0, `Cam 0 · ${slot.label}`, `No Cam 0 image (${slot.label})`),
+            buildImageCard(slot.cam1, `Cam 1 · ${slot.label}`, `No Cam 1 image (${slot.label})`),
+        );
+        return pair;
+    };
+
+    const syncView = () => {
+        const visible = getVisibleSlots();
+        let activeIdx = visible.findIndex(s => s.key === activeKey);
+        if (activeIdx < 0) {
+            activeIdx = 0;
+            activeKey = visible.length ? visible[0].key : null;
+        }
+        slotButtons.forEach((btn) => {
+            const active = !showAllFrames && btn.dataset.slotKey === activeKey;
+            btn.className = active
+                ? 'btn btn-xs btn-primary font-mono'
+                : 'btn btn-xs btn-outline font-mono';
+            btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        });
+        if (prevBtn) prevBtn.disabled = showAllFrames || activeIdx <= 0;
+        if (nextBtn) nextBtn.disabled = showAllFrames || activeIdx >= visible.length - 1;
+        if (allBtn) {
+            allBtn.className = showAllFrames
+                ? 'btn btn-xs btn-primary'
+                : 'btn btn-xs btn-ghost';
+            allBtn.setAttribute('aria-pressed', showAllFrames ? 'true' : 'false');
+        }
+        if (singleBtn) {
+            singleBtn.className = !showAllFrames
+                ? 'btn btn-xs btn-primary'
+                : 'btn btn-xs btn-ghost';
+            singleBtn.setAttribute('aria-pressed', !showAllFrames ? 'true' : 'false');
+        }
+        if (compositeBtn) {
+            compositeBtn.className = showComposite
+                ? 'btn btn-xs btn-secondary'
+                : 'btn btn-xs btn-ghost';
+            compositeBtn.setAttribute('aria-pressed', showComposite ? 'true' : 'false');
+        }
+        if (bgBtn) {
+            bgBtn.className = showBg
+                ? 'btn btn-xs btn-secondary'
+                : 'btn btn-xs btn-ghost';
+            bgBtn.setAttribute('aria-pressed', showBg ? 'true' : 'false');
+        }
+        if (showAllFrames) {
+            if (visible.length === 1 && visible[0].key === 'shot') {
+                viewport.replaceChildren(renderDualPair(visible[0]));
+            } else {
+                const stack = el('div', 'flex flex-col gap-4');
+                visible.forEach(slot => {
+                    const section = el('div', 'flex flex-col gap-1.5');
+                    section.append(
+                        el('div', 'text-xs font-semibold uppercase tracking-wide opacity-70 font-mono', slot.label),
+                        renderDualPair(slot),
+                    );
+                    stack.append(section);
+                });
+                viewport.replaceChildren(stack);
+            }
+        } else if (visible.length) {
+            viewport.replaceChildren(renderDualPair(visible[activeIdx]));
+        }
+    };
+
+    if (slots.length > 1) {
+        const bar = el('div', 'flex flex-wrap items-center gap-1.5 bg-base-200 rounded-box p-2 border border-base-300');
+
+        allBtn = el('button', 'btn btn-xs btn-primary', 'Ball Frames (All)');
+        allBtn.type = 'button';
+        allBtn.dataset.role = 'frame-all-toggle';
+        allBtn.addEventListener('click', () => {
+            showAllFrames = true;
+            syncView();
+        });
+        bar.append(allBtn);
+
+        singleBtn = el('button', 'btn btn-xs btn-ghost', 'Single Frame');
+        singleBtn.type = 'button';
+        singleBtn.dataset.role = 'frame-single-toggle';
+        singleBtn.addEventListener('click', () => {
+            showAllFrames = false;
+            syncView();
+        });
+        bar.append(singleBtn);
+
+        prevBtn = el('button', 'btn btn-xs btn-outline', '←');
+        prevBtn.type = 'button';
+        prevBtn.dataset.role = 'frame-prev';
+        prevBtn.setAttribute('aria-label', 'Previous frame');
+        prevBtn.addEventListener('click', () => {
+            if (showAllFrames) return;
+            const visible = getVisibleSlots();
+            const idx = visible.findIndex(s => s.key === activeKey);
+            if (idx > 0) {
+                activeKey = visible[idx - 1].key;
+                syncView();
+            }
+        });
+
+        nextBtn = el('button', 'btn btn-xs btn-outline', '→');
+        nextBtn.type = 'button';
+        nextBtn.dataset.role = 'frame-next';
+        nextBtn.setAttribute('aria-label', 'Next frame');
+        nextBtn.addEventListener('click', () => {
+            if (showAllFrames) return;
+            const visible = getVisibleSlots();
+            const idx = visible.findIndex(s => s.key === activeKey);
+            if (idx >= 0 && idx < visible.length - 1) {
+                activeKey = visible[idx + 1].key;
+                syncView();
+            }
+        });
+
+        bar.append(prevBtn);
+        const pillSlots = ballSlots.length ? ballSlots : slots;
+        pillSlots.forEach((slot) => {
+            const btn = el('button', 'btn btn-xs btn-outline font-mono', slot.label);
+            btn.type = 'button';
+            btn.dataset.slotKey = slot.key;
+            btn.addEventListener('click', () => {
+                showAllFrames = false;
+                activeKey = slot.key;
+                syncView();
+            });
+            slotButtons.push(btn);
+            bar.append(btn);
+        });
+        bar.append(nextBtn);
+
+        if (compositeSlot && ballSlots.length) {
+            compositeBtn = el('button', 'btn btn-xs btn-ghost ml-auto', 'Show Composite');
+            compositeBtn.type = 'button';
+            compositeBtn.dataset.role = 'toggle-composite';
+            compositeBtn.addEventListener('click', () => {
+                showComposite = !showComposite;
+                if (!showAllFrames) {
+                    if (showComposite) activeKey = 'composite';
+                    else if (activeKey === 'composite') activeKey = grouped.defaultSlotKey;
+                }
+                syncView();
+            });
+            bar.append(compositeBtn);
+        }
+
+        if (bgSlot && ballSlots.length) {
+            bgBtn = el('button', compositeBtn ? 'btn btn-xs btn-ghost' : 'btn btn-xs btn-ghost ml-auto', 'Show BG');
+            bgBtn.type = 'button';
+            bgBtn.dataset.role = 'toggle-bg';
+            bgBtn.addEventListener('click', () => {
+                showBg = !showBg;
+                if (!showAllFrames) {
+                    if (showBg) activeKey = 'bg';
+                    else if (activeKey === 'bg') activeKey = grouped.defaultSlotKey;
+                }
+                syncView();
+            });
+            bar.append(bgBtn);
+        }
+
+        viewer.append(bar);
+
+        viewer.tabIndex = 0;
+        viewer.addEventListener('keydown', (e) => {
+            if (showAllFrames) return;
+            const visible = getVisibleSlots();
+            const idx = visible.findIndex(s => s.key === activeKey);
+            if (e.key === 'ArrowLeft' && idx > 0) {
+                e.preventDefault();
+                activeKey = visible[idx - 1].key;
+                syncView();
+            } else if (e.key === 'ArrowRight' && idx >= 0 && idx < visible.length - 1) {
+                e.preventDefault();
+                activeKey = visible[idx + 1].key;
+                syncView();
+            }
+        });
+    }
+
+    syncView();
+    viewer.append(viewport);
+    inner.append(viewer);
+
+    if (grouped.otherImages.length) {
+        inner.append(buildLegacyImageGrid(grouped.otherImages));
+    }
 }
 
 function toggleShot(tr) {
@@ -323,52 +643,58 @@ function toggleShot(tr) {
 
 // -- Init --
 
-byId('sessions-list').addEventListener('click', (e) => {
-    const row = e.target.closest('.session-row');
-    if (!row) return;
-    const id = Number(row.dataset.sessionId);
-    if (e.target.closest('.session-delete')) deleteSession(id);
-    else if (e.target.closest('.session-pick')) selectSession(id);
-});
-
-byId('sessions-more').addEventListener('click', () => loadSessions({ more: true }));
-
-byId('sessions-select').addEventListener('change', (e) => {
-    if (e.target.value === 'more') {
-        e.target.value = String(selectedId);
-        loadSessions({ more: true });
-    } else {
-        selectSession(Number(e.target.value));
-    }
-});
-
-byId('session-delete-phone').addEventListener('click', () => {
-    if (selectedId !== null) deleteSession(selectedId);
-});
-
-byId('shots-wrap').addEventListener('click', (e) => {
-    const tr = e.target.closest('.shot-row');
-    if (tr) toggleShot(tr);
-});
-
-byId('shots-wrap').addEventListener('keydown', (e) => {
-    const tr = e.target.closest('.shot-row');
-    if (tr && (e.key === 'Enter' || e.key === ' ')) {
-        e.preventDefault();
-        toggleShot(tr);
-    }
-});
-
-window.addEventListener('resize', fitDetail);
-
-openSocket('/ws', (msg) => {
-    if (msg.result_type !== 'Hit' || msg.type) return;
-    const before = selectedId;
-    loadSessions().then(() => {
-        if (before !== null && selectedId === before) loadShots();
+function initHistoryPage() {
+    byId('sessions-list').addEventListener('click', (e) => {
+        const row = e.target.closest('.session-row');
+        if (!row) return;
+        const id = Number(row.dataset.sessionId);
+        if (e.target.closest('.session-delete')) deleteSession(id);
+        else if (e.target.closest('.session-pick')) selectSession(id);
     });
-    loadStorageUsage();
-});
 
-loadStorageUsage();
-loadSessions();
+    byId('sessions-more').addEventListener('click', () => loadSessions({ more: true }));
+
+    byId('sessions-select').addEventListener('change', (e) => {
+        if (e.target.value === 'more') {
+            e.target.value = String(selectedId);
+            loadSessions({ more: true });
+        } else {
+            selectSession(Number(e.target.value));
+        }
+    });
+
+    byId('session-delete-phone').addEventListener('click', () => {
+        if (selectedId !== null) deleteSession(selectedId);
+    });
+
+    byId('shots-wrap').addEventListener('click', (e) => {
+        const tr = e.target.closest('.shot-row');
+        if (tr) toggleShot(tr);
+    });
+
+    byId('shots-wrap').addEventListener('keydown', (e) => {
+        const tr = e.target.closest('.shot-row');
+        if (tr && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault();
+            toggleShot(tr);
+        }
+    });
+
+    window.addEventListener('resize', fitDetail);
+
+    openSocket('/ws', (msg) => {
+        if (msg.result_type !== 'Hit' || msg.type) return;
+        const before = selectedId;
+        loadSessions().then(() => {
+            if (before !== null && selectedId === before) loadShots();
+        });
+        loadStorageUsage();
+    });
+
+    loadStorageUsage();
+    loadSessions();
+}
+
+if (typeof document !== 'undefined' && byId('sessions-list')) {
+    initHistoryPage();
+}

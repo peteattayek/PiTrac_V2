@@ -11,8 +11,11 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <iomanip>
 #include <limits>
+#include <locale>
 #include <map>
+#include <sstream>
 
 #ifdef __linux__
 #include <cerrno>
@@ -658,6 +661,18 @@ bool ParseBoardStatusResponseJson(const std::string& resp_json, BoardStatusSnaps
     if (TryGetInt64Val(data->Find("live_applied_beam_duty_pct"), duty_pct) && duty_pct >= 1 && duty_pct <= 25) {
         status_out.live_applied_beam_duty_pct = static_cast<int>(duty_pct);
     }
+    const RpcJsonVal* sup = data->Find("sup_status");
+    const RpcJsonVal* sup_obj = (sup && sup->type == RpcJsonVal::Type::kObject) ? sup : nullptr;
+    int64_t live_exit_val = -1;
+    if (TryGetInt64Val(sup_obj ? sup_obj->Find("strobe_live_exit") : data->Find("strobe_live_exit"), live_exit_val) &&
+        live_exit_val >= 0 && live_exit_val <= 255) {
+        status_out.strobe_live_exit = static_cast<uint8_t>(live_exit_val);
+    }
+    int64_t disarm_reason_val = -1;
+    if (TryGetInt64Val(sup_obj ? sup_obj->Find("shot_disarm_reason") : data->Find("shot_disarm_reason"), disarm_reason_val) &&
+        disarm_reason_val >= 0 && disarm_reason_val <= 255) {
+        status_out.shot_disarm_reason = static_cast<uint8_t>(disarm_reason_val);
+    }
     if (caps) status_out.fw_version_str = ReadFwVersion(*caps);
     if (status_out.fw_version_str.empty()) status_out.fw_version_str = ReadFwVersion(*data);
     if (const auto* run = data->Find("live_once"); run && run->type == RpcJsonVal::Type::kObject) {
@@ -1080,7 +1095,11 @@ bool UnixSocketBoardClient::EnsureConnected(std::string& err_out) {
 #endif
 }
 
-bool UnixSocketBoardClient::SendRpc(const std::string& request_json, std::string& response_json, std::string& err_out) {
+bool UnixSocketBoardClient::SendRpc(
+    const std::string& request_json,
+    std::string& response_json,
+    std::string& err_out,
+    int timeout_sec) {
 #ifdef __linux__
     response_json.clear();
     err_out.clear();
@@ -1092,7 +1111,8 @@ bool UnixSocketBoardClient::SendRpc(const std::string& request_json, std::string
         return false;
     }
 
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    const int eff_timeout_sec = std::max(1, timeout_sec);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(eff_timeout_sec);
     size_t sent = 0;
     while (sent < line.size()) {
         const auto now = std::chrono::steady_clock::now();
@@ -1192,6 +1212,7 @@ bool UnixSocketBoardClient::SendRpc(const std::string& request_json, std::string
     }
 #else
     (void)request_json;
+    (void)timeout_sec;
     response_json.clear();
     err_out = "AF_UNIX pitrac-boardd client requires Linux";
     return false;
@@ -1343,6 +1364,52 @@ bool UnixSocketBoardClient::DisarmLiveForSleep(std::string& err_out) {
     const RpcJsonVal* data = DataOrRoot(root);
     if (!GetBoolVal(root.Find("ok"), false) || !GetBoolVal(data->Find("verified"), false)) {
         err_out = GetStringVal(root.Find("message"), "disarm_live_for_sleep verification failed");
+        return false;
+    }
+    return true;
+}
+
+bool UnixSocketBoardClient::RearmLiveFromSleep(
+    double target_amps,
+    int beam_duty_pct,
+    std::string* err_out) {
+
+    auto set_err = [&](const std::string& msg) {
+        if (err_out) *err_out = msg;
+    };
+    if (err_out) err_out->clear();
+    if (!std::isfinite(target_amps) || target_amps < 2.0 || target_amps > 9.0) {
+        set_err("target_amps must be finite within [2.0, 9.0] A");
+        return false;
+    }
+    if (beam_duty_pct < 2 || beam_duty_pct > 25) {
+        set_err("beam_duty_pct must be within 2..25 (CR-12 operating limit)");
+        return false;
+    }
+    std::ostringstream amps_os;
+    amps_os.imbue(std::locale::classic());
+    amps_os << std::fixed << std::setprecision(1) << target_amps;
+    const std::string req =
+        "{\"op\":\"rearm_live_from_sleep\",\"params\":{\"target_amps\":" + amps_os.str() +
+        ",\"beam_duty_pct\":" + std::to_string(beam_duty_pct) + "}}";
+    std::string resp;
+    std::string rpc_err;
+    // Allow 25 s for warm re-arm across both FW 1.85 (~2.4 s) and FW 1.84 (~6 s).
+    if (!SendRpc(req, resp, rpc_err, 25)) {
+        set_err(rpc_err);
+        return false;
+    }
+    RpcJsonVal root;
+    RpcJsonParser parser(resp);
+    if (!parser.Parse(root) || root.type != RpcJsonVal::Type::kObject) {
+        set_err("Malformed JSON from rearm_live_from_sleep");
+        return false;
+    }
+    const RpcJsonVal* data = DataOrRoot(root);
+    if (!GetBoolVal(root.Find("ok"), false) || !GetBoolVal(data->Find("rearmed"), false)) {
+        const std::string code = GetStringVal(root.Find("error"), "");
+        const std::string msg = GetStringVal(root.Find("message"), "rearm_live_from_sleep refused");
+        set_err(code.empty() ? msg : (code + ": " + msg));
         return false;
     }
     return true;

@@ -660,7 +660,12 @@ class Images(Base):
         self.assertIsNone(pl.parse_image_def(bytes(bad)))
 
     def test_check_image(self):
+        self.assertEqual(pl.MAX_IMAGE_BYTES, 1016 * 1024)
+        self.assertEqual(pl.UPD_END_TIMEOUT_S, 3.0)
         pl.check_image(make_image(4096))
+        pl.check_image(make_image(pl.MAX_IMAGE_BYTES))
+        with self.assertRaises(pl.UpdateError):
+            pl.check_image(make_image(pl.MAX_IMAGE_BYTES + 1))
         with self.assertRaises(pl.UpdateError):
             pl.check_image(make_image(4096, 0x1021))          # not TBYB
         with self.assertRaises(pl.UpdateError):
@@ -819,6 +824,29 @@ class Update(Base):
             os.remove(path)
         self.assertEqual(rc, 1)
         self.assertEqual((board.applied, board.upd), (0, 'idle'))
+
+    def test_streaming_notice_before_destructive_begin(self):
+        clock = Clock()
+        board = FakeBoard(clock, version=(1, 84), capacity=1016 * 1024)
+        lines = []
+        path = os.path.join(HERE, '_test_image.bin')
+        with open(path, 'wb') as f:
+            f.write(make_image(5000, minor=85))
+        try:
+            rc = pl.cmd_update(pl.Link(board, clock=clock), Args(path, yes=False),
+                               out=lambda s: lines.append((s, board.upd)), ask=lambda q: 'n')
+        finally:
+            os.remove(path)
+        self.assertEqual((rc, board.upd, board.applied), (1, 'idle', 0))
+        self.assertNotIn(pl.UPD_BEGIN, board.counts)
+        self.assertTrue(any('fallback' in s and 'BEGIN' in s and state == 'idle'
+                            for s, state in lines))
+        rc, board, _, sent = self.run_update(make_image(5000, minor=85), version=(1, 84),
+                                             capacity=1016 * 1024)
+        self.assertEqual((rc, board.applied), (0, 1))
+        self.assertTrue(any('boot sector held in RAM' in s for s in sent))
+        self.assertEqual(pl.err_name(16), 'BUSY')
+        self.assertIn('disarm', pl.EXPLAIN[pl.err_name(16)])
 
 
 class Cli(Base):

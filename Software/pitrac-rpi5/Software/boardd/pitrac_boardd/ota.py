@@ -33,7 +33,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from . import pitrac_link
 from .ticket_journal import atomic_write_json
 
-MAX_OTA_IMAGE_BYTES = 512 * 1024  # 512 KiB hard read bound
+MAX_OTA_IMAGE_BYTES = 1016 * 1024  # 1,016 KiB (1,040,384 B: A/B slot minus 8 KiB config_store)
 DEFAULT_APPROVED_OTA_DIRS: Tuple[str, ...] = (
     "/var/lib/pitrac/ota_images",
     "/usr/lib/pitrac/boardd/ota_images",
@@ -198,7 +198,7 @@ def _read_confined_ota_image(
     *,
     max_bytes: int = MAX_OTA_IMAGE_BYTES,
 ) -> Tuple[pathlib.Path, bytes]:
-    """Read an OTA image strictly from an approved staging directory (regular file, O_NOFOLLOW, <= 512 KiB)."""
+    """Read an OTA image strictly from an approved staging directory (regular file, O_NOFOLLOW, <= 1016 KiB)."""
     raw_str = str(image_path or "").strip()
     if not raw_str:
         raise OtaError("INVALID_PATH", "OTA image path is empty")

@@ -740,27 +740,26 @@ duty in firmware (`panel pwr 40`); the patterns in `panel.c` scale linearly.
 
 ### 1c.2 Function test
 
+> **FW 1.85:** Only the GPIO11 ring indicates state. GPIO12 must stay SIO low;
+> `panel rdy` is refused. Bench overrides apply only in fault-free RUNNING /
+> BENCH_RUNNING. Release overrides before checking automatic indications.
+
 ```
 on                    # rail up — panel LEDs cannot work otherwise
-panel test            # ramps both 0->100->0, then returns to automatic
+panel test            # ramps the ring 0->100->0, then returns to automatic
 panel pwr 50          # fixed brightness
-panel rdy 100         # the separate ready indicator D7
+panel rdy 100         # FW 1.85: REFUSED; D7 remains dark
 panel pwr auto        # hand back to the state machine
 ```
 
-Then watch the automatic patterns through a full power cycle:
+Then watch the automatic patterns through a full power cycle (FW 1.85):
 
 | State | Power ring |
 |---|---|
 | STANDBY | dark (rail open — unavoidable) |
-| POWERING_ON | fast breath, 600 ms |
-| PI_BOOTING | slow breath, 2 s — "waiting on the Pi" |
-| RUNNING / BENCH_RUNNING | solid |
-| SHUTTING_DOWN | fast blink |
-| FAULT | double-blink, distinct at a glance |
-
-The breath patterns are the useful part: from across a room you can tell "booting" from
-"ready" without a terminal.
+| FAULT (outside standby) | double pulse, 0–120 and 240–360 ms every 1200 ms |
+| POWERING_ON / PI_BOOTING / SHUTTING_DOWN | 300 ms blink, 50 % |
+| RUNNING / BENCH_RUNNING | solid when armed LIVE or armed dry above 10 % applied beam duty; otherwise 800 ms blink (50 %) during settling or strobe calibration, 2500 ms breath at idle or low-duty dry arm |
 
 ### 1c.3 Testing every ring pattern without a Pi
 
@@ -776,28 +775,22 @@ panel pattern auto      # release, back to following the FSM
 panel pattern           # shows what is forced, and what the FSM would be doing
 ```
 
-`panel demo` is the quick one — it walks the whole set and prints what each is meant to
-convey, so you can check the breath rates and the fault double-blink read the way you
-want them to. Adjust the periods in `pattern_pct()` in `panel.c` if they don't.
+`panel demo` walks the forced patterns. Forced `running` is solid; use automatic
+mode to check the idle breath and settling blink.
 
 Forcing a pattern releases any fixed brightness set with `panel pwr <n>`, since the two
 would otherwise fight.
 
-### 1c.4 Why the automatic patterns only show "dark" and "solid" in bench mode
+### 1c.4 Bench mode without a Pi
 
-Not a bug — **those are the only states reachable without a Pi.** With no Pi present the
-FSM runs:
+With no Pi present the FSM runs:
 
 ```
-STANDBY --press--> POWERING_ON --250 ms--> BENCH_RUNNING --press--> FORCE_OFF --> STANDBY
+STANDBY --press--> POWERING_ON --3 s--> BENCH_RUNNING --press--> FORCE_OFF --> STANDBY
 ```
 
-- ~~**POWERING_ON lasts 250 ms**, so you see well under half a breath cycle.~~
-  **Changed 2026-07-31.** POWERING_ON now lasts up to `PI_DETECT_WINDOW_MS` (**3 s**) while
-  it looks for a Pi, so the fast breath is clearly visible — about five full cycles — before
-  it drops to `BENCH_RUNNING` and goes solid. Automatic patterns are also phase-aligned to
-  state entry now, so the breath always starts from zero instead of catching the waveform
-  at an arbitrary point.
+- **POWERING_ON** lasts up to `PI_DETECT_WINDOW_MS` (**3 s**) while looking for a Pi.
+  FW 1.85 uses time since boot for the ring patterns, not time since state entry.
 - **PI_BOOTING is never entered**, because it requires PI_3V3_SENSE asserted.
 - **SHUTTING_DOWN is never entered.** It is reachable only from `PS_RUNNING`, which needs
   a Pi. In `BENCH_RUNNING` a press goes straight to FORCE_OFF.
@@ -808,11 +801,11 @@ STANDBY --press--> POWERING_ON --250 ms--> BENCH_RUNNING --press--> FORCE_OFF --
 
 | Step | Shows |
 |---|---|
-| No jumpers, press | **POWERING_ON fast breath** for 3 s, then solid `BENCH_RUNNING`. Press again to drop the rail. |
-| Jumper **J5.2 → J8.1** only (PI_3V3_SENSE), then press | **PI_BOOTING slow breath**, held for a full 90 s |
+| No jumpers, press | **POWERING_ON fast blink** for 3 s, then idle breath in `BENCH_RUNNING`. Press again to drop the rail. |
+| Jumper **J5.2 → J8.1** only (PI_3V3_SENSE), then press | **PI_BOOTING fast blink**, held for a full 90 s |
 | Let it time out | **FAULT double-blink** — and `PI_BOOT_TIMEOUT` deliberately leaves the rail UP, so the panel LED can actually show it |
 | Add **J5.2 → J8.15** (RPI5_ON), then clear the fault | `fault clear` (or a press) — **both drop the rail and return to STANDBY** |
-| Press to power up | **POWERING_ON** briefly, then straight to **RUNNING, solid** |
+| Press to power up | **POWERING_ON** briefly, then straight to **RUNNING, idle breath** |
 | Press again | **SHUTTING_DOWN fast blink** for the full hold-off (10 s from image 1.3, 15 s before) |
 
 > **That is two presses, not one.** An earlier revision of this table said "clear fault,
@@ -864,8 +857,8 @@ on / off / forceoff         power requests (`on` only from STANDBY; USB guard)
 gpio <n> [0|1]              read/drive (writes are allowlisted)
 led r|y <0|1>               on-board D6/D5 — work in standby (+3V3)
 panel pwr <0-100|auto>      J7 power LED — needs the +5V rail latched
-panel rdy <0-100|auto>      J7 ready LED — on/off only (>= 50 lights it), A7
-panel test                  ramp both 0->100->0 for a current/thermal check
+panel rdy <0-100|auto>      retired in 1.85; refused, GPIO12 stays SIO low
+panel test                  ramp the ring 0->100->0 for a current/thermal check
 panel pattern <p|auto>      force a ring pattern (off powering booting running
                             shutdown fault) — testable without a Pi
 panel demo                  play all six patterns in turn, ~4 s each

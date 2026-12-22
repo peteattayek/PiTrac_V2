@@ -5,6 +5,7 @@
 #include "safe_state.h"
 #include "power_fsm.h"
 #include "shot.h"
+#include "strobe.h"
 
 #include "hardware/pwm.h"
 #include "hardware/gpio.h"
@@ -20,17 +21,11 @@
 
 static uint s_slice_pwr, s_chan_pwr;
 
-// The ready LED is plain SIO on/off, not PWM (ARCHITECTURE.md A7, 2026-10-02).
-// GPIO12 is slice 6 channel A, the SAME channel as GPIO28 Gate_PWM, so a PWM
-// ready LED would share its compare register with the strobe current setpoint.
-// strobe.c owns slice 6; strobe_init() panics if GPIO12 is ever found on PWM.
-// Percent requests map to on at >= READY_ON_PCT.
-#define READY_ON_PCT 50
-
+// The ready LED (GPIO12) is deprecated in FW 1.85 (FW-LED) and kept strictly
+// SIO OFF. GPIO12 is slice 6 channel A, the SAME channel as GPIO28 Gate_PWM,
+// so NEVER attach GPIO12 to PWM (ARCHITECTURE.md A7; strobe.c hard-asserts).
 static int  s_ovr_pwr   = -1;   // -1 = automatic
-static int  s_ovr_rdy   = -1;
 static int  s_force_pat = -1;   // -1 = follow the FSM
-static bool s_ready     = false;
 
 static const char *const k_pat_names[PANEL_PAT__COUNT] = {
     [PANEL_PAT_OFF]      = "off",
@@ -96,15 +91,15 @@ static int breathe(uint32_t t, uint32_t period_ms) {
 
 static int pattern_pct(panel_pattern_t pat, uint32_t t) {
     switch (pat) {
-        case PANEL_PAT_POWERING: return breathe(t, 600);
-        case PANEL_PAT_BOOTING:  return breathe(t, 2000);
+        case PANEL_PAT_POWERING:
+        case PANEL_PAT_BOOTING:
+        case PANEL_PAT_SHUTDOWN: return ((t % 300u) < 150u) ? 100 : 0;
         case PANEL_PAT_RUNNING:  return 100;
-        case PANEL_PAT_SHUTDOWN: return ((t % 300) < 150) ? 100 : 0;
         case PANEL_PAT_FAULT: {
             // Two quick pulses then a pause -- distinct at a glance from the
             // steady blink of a normal transition.
-            uint32_t p = t % 1200;
-            return (p < 120 || (p >= 240 && p < 360)) ? 100 : 0;
+            uint32_t p = t % 1200u;
+            return (p < 120u || (p >= 240u && p < 360u)) ? 100 : 0;
         }
         case PANEL_PAT_OFF:
         default:                 return 0;
@@ -112,11 +107,13 @@ static int pattern_pct(panel_pattern_t pat, uint32_t t) {
 }
 
 panel_pattern_t panel_pattern_for_state(void) {
+    const pstate_t ps = power_fsm_state();
+    // 1. PS_STANDBY: dark (switched +5 V rail is open).
+    if (ps == PS_STANDBY) return PANEL_PAT_OFF;
+    // 2. FAULT: highest active priority.
     if (fault_current() != FAULT_NONE) return PANEL_PAT_FAULT;
 
-    switch (power_fsm_state()) {
-        // Dark, and it cannot be otherwise -- the rail feeding it is open.
-        case PS_STANDBY:        return PANEL_PAT_OFF;
+    switch (ps) {
         case PS_POWERING_ON:    return PANEL_PAT_POWERING;
         case PS_PI_BOOTING:     return PANEL_PAT_BOOTING;
         case PS_RUNNING:
@@ -127,40 +124,33 @@ panel_pattern_t panel_pattern_for_state(void) {
 }
 
 void panel_update(void) {
-    uint32_t t = to_ms_since_boot(get_absolute_time());
+    const uint32_t t = to_ms_since_boot(get_absolute_time());
+    const panel_pattern_t pat = panel_pattern_for_state();
 
     int pwr;
-    if (s_ovr_pwr >= 0) {
-        pwr = s_ovr_pwr;                                   // explicit brightness wins
+    if (pat != PANEL_PAT_RUNNING) {
+        // Bench overrides must never mask a fault, standby or a rail transition.
+        pwr = pattern_pct(pat, t);
+    } else if (s_ovr_pwr >= 0) {
+        pwr = s_ovr_pwr;
     } else if (s_force_pat >= 0) {
         pwr = pattern_pct((panel_pattern_t)s_force_pat, t); // forced pattern
     } else {
-        // Automatic patterns run on time-since-state-entry, NOT free-running
-        // time, so every state starts its pattern at the beginning. Without
-        // this, a short-lived state shows an arbitrary slice of the waveform --
-        // POWERING_ON could be caught near zero brightness and look like
-        // nothing happened at all.
-        pwr = pattern_pct(panel_pattern_for_state(), power_state_elapsed_ms());
-    }
-
-    int rdy;
-    if (s_ovr_rdy >= 0) {
-        rdy = s_ovr_rdy;
-    } else if (fault_current() != FAULT_NONE) {
-        rdy = 0;
-    } else {
+        // 1.85 (FW-LED): Single power-button ring LED (GPIO11, PWM slice 5B).
         const shot_state_t st = shot_state();
-        if (st == SHOT_ARMED) {
-            rdy = 100;
-        } else if (st == SHOT_SETTLING) {
-            rdy = ((t % 500u) < 250u) ? 100 : 0;   // 2 Hz blink while settling
+        if (st == SHOT_ARMED &&
+            (shot_armed_live() || shot_beam_applied_duty_permille() > 100u)) {
+            pwr = 100;                                 // solid ON (LIVE or >10% DRY armed)
+        } else if (st == SHOT_SETTLING || strobe_cal_active()) {
+            pwr = ((t % 800u) < 400u) ? 100 : 0;       // slow blink (1.25 Hz)
         } else {
-            rdy = s_ready ? 100 : 0;
+            pwr = breathe(t, 2500u);                   // smooth breathing (idle / 5% sleep)
         }
     }
 
     set_pct(s_slice_pwr, s_chan_pwr, pwr);
-    gpio_put(PIN_READY_LED, rdy >= READY_ON_PCT);
+    // FW-LED: PIN_READY_LED (GPIO12) deprecated -> strictly SIO OFF always.
+    gpio_put(PIN_READY_LED, false);
 }
 
 // Sentinels: >=0 sets a fixed brightness, -1 hands the LED back to the state
@@ -174,10 +164,10 @@ static int apply_ovr(int cur, int req) {
 
 void panel_override(int pwr_pct, int rdy_pct) {
     s_ovr_pwr = apply_ovr(s_ovr_pwr, pwr_pct);
-    s_ovr_rdy = apply_ovr(s_ovr_rdy, rdy_pct);
+    (void)rdy_pct;
 }
 
-bool panel_override_active(void) { return s_ovr_pwr >= 0 || s_ovr_rdy >= 0; }
+bool panel_override_active(void) { return s_ovr_pwr >= 0; }
 
 void panel_force_pattern(int pattern) {
     s_force_pat = (pattern < 0 || pattern >= PANEL_PAT__COUNT) ? -1 : pattern;
@@ -188,7 +178,7 @@ void panel_force_pattern(int pattern) {
 
 int panel_forced_pattern(void) { return s_force_pat; }
 
-void panel_set_ready(bool ready) { s_ready = ready; }
+void panel_set_ready(bool ready) { (void)ready; }
 
 // ---------------------------------------------------------------------------
 // On-board D5/D6. See the note in panel.h for why these are not the J7 LEDs.

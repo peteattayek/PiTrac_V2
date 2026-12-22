@@ -599,12 +599,14 @@ bool detect_mic_tracker_feed_batch(detect_mic_tracker_t *tr,
 
 // ---------------------------------------------------------------------------
 // 1.83: Passive ~224 ms streaming O(1) causal STA/LTA + peak latch on ch7.
-// Strictly passive diagnostic tracker (never alters SHOT_MIC_BACKUP/ONLY).
+// Passive summary (also used by the 1.85 MIC_ONLY live wrapper below).
 // ---------------------------------------------------------------------------
 #define DETECT_MIC_STALTA_SLOTS        8u     // 8 x 32.768 ms = 262.144 ms epoch ring
 #define DETECT_MIC_STALTA_EPOCH_SHIFT  12u    // 4096 groups = 32.768 ms @ 125 ksps
 #define DETECT_MIC_STALTA_LOOKBACK_G   28000u // 224.0 ms @ 125 ksps
 #define DETECT_MIC_STALTA_HIT_Q8       768u   // 3.0x in Q8.8
+#define DETECT_MIC_STALTA_CLIP_LO      16u    // near-rail op-amp saturation lower bound
+#define DETECT_MIC_STALTA_CLIP_HI      4079u  // near-rail op-amp saturation upper bound (4095 - 16)
 
 #define DETECT_MIC_STALTA_F_WARMED     0x01u
 #define DETECT_MIC_STALTA_F_HIT        0x02u
@@ -651,6 +653,66 @@ void detect_mic_stalta_feed_batch(detect_mic_stalta_t *st,
 void detect_mic_stalta_summarize(const detect_mic_stalta_t *st,
                                  uint64_t fall_group,
                                  detect_mic_stalta_summary_t *out);
+
+// ---------------------------------------------------------------------------
+// 1.85 (FW-1): Live causal STA/LTA trigger wrapper over detect_mic_stalta_t
+// for beam-off MIC_ONLY putt mode. Requires >= 6 quiet epochs (~197 ms @ 125 ksps)
+// with in-range DC bias before firing on (stalta_q8 >= thr_q8 && peak_1ms >= min_dev).
+// ---------------------------------------------------------------------------
+#define DETECT_MIC_STALTA_THR_Q8_DEFAULT     DETECT_MIC_STALTA_HIT_Q8 // 768 (3.0x)
+#define DETECT_MIC_STALTA_THR_Q8_MIN         384u  // 1.5x in Q8.8
+#define DETECT_MIC_STALTA_THR_Q8_MAX        8192u  // 32.0x in Q8.8
+#define DETECT_MIC_STALTA_MIN_DEV_DEFAULT     20u  // codes (quiet RMS ~3-6, soft putt pk 76-83)
+#define DETECT_MIC_STALTA_MIN_DEV_MIN          8u
+#define DETECT_MIC_STALTA_MIN_DEV_MAX       2000u
+#define DETECT_MIC_STALTA_LIVE_WARMUP_EPOCHS   6u  // 6 x 32.768 ms = 196.6 ms quiet warmup
+#define DETECT_MIC_STALTA_LIVE_WARMUP_N     (DETECT_MIC_STALTA_LIVE_WARMUP_EPOCHS << DETECT_MIC_STALTA_EPOCH_SHIFT)
+#define DETECT_MIC_STALTA_LIVE_QUIET_TAIL_N 1024u  // 8.192 ms quiet tail after any warmup transient
+
+typedef struct {
+    uint16_t thr_q8;          // onset STA/LTA ratio in Q8.8 (384..8192, def 768 = 3.0x)
+    uint16_t min_dev;         // absolute peak deviation floor (codes, 8..2000, def 20)
+} detect_mic_stalta_live_cfg_t;
+
+typedef struct {
+    detect_mic_stalta_live_cfg_t cfg;
+    uint32_t warm_samples;    // valid quiet samples accumulated toward LIVE_WARMUP_N
+    uint16_t quiet_tail;      // consecutive quiet samples (< thr_q8 && < min_dev)
+    uint16_t quiet_rms_x16;   // RMS of last 256 consecutive quiet DC deviations, Q4
+    uint32_t quiet_sum_sq;
+    uint16_t quiet_n;
+    uint16_t cur_peak;        // current 64-sample (~0.512 ms) bucket max dev
+    uint16_t prev_peak;       // previous 64-sample bucket max dev
+    uint32_t last_bucket;     // group >> 6 of cur_peak
+    uint16_t last_peak_dev;   // peak dev of most recent trigger
+    uint16_t max_dev;         // max |s - dc| seen after ready==true
+    uint32_t onsets;          // total triggers emitted
+    bool     initialized;
+    bool     ready;           // true once warmup & quiet tail & DC bias satisfied
+    bool     have_bucket;
+    bool     sync_quiet;      // after arm resync or overrun: require quiet before firing
+    bool     conv_err;        // sticky bit-15 seen in stream
+} detect_mic_stalta_live_t;
+
+bool detect_mic_stalta_live_cfg_valid(const detect_mic_stalta_live_cfg_t *cfg);
+void detect_mic_stalta_live_cfg_default(detect_mic_stalta_live_cfg_t *cfg);
+bool detect_mic_stalta_live_init(detect_mic_stalta_live_t *lv,
+                                 detect_mic_stalta_t *st,
+                                 const detect_mic_stalta_live_cfg_t *cfg);
+void detect_mic_stalta_live_arm_sync(detect_mic_stalta_live_t *lv,
+                                     detect_mic_stalta_t *st);
+void detect_mic_stalta_live_note_overrun(detect_mic_stalta_live_t *lv,
+                                         detect_mic_stalta_t *st);
+// Pass NULL for onset_out while SETTLING: measure quiet through the LAST
+// sample of each batch, even while waiting for live pacing. Never emit.
+bool detect_mic_stalta_live_feed_batch(detect_mic_stalta_live_t *lv,
+                                       detect_mic_stalta_t *st,
+                                       const uint16_t *raw_samples,
+                                       size_t count,
+                                       uint64_t first_group,
+                                       uint64_t t_first_us,
+                                       uint32_t rate_hz,
+                                       detect_mic_onset_t *onset_out);
 
 // Compute how many raw ARMED-rate (125 ksps in 4-ch Option B) samples per
 // channel are needed to hold the bump plus its pre-bump baseline for a pass of

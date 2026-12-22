@@ -10,6 +10,7 @@
 
 #include <opencv2/calib3d/calib3d.hpp>
 
+#include <algorithm>
 #include <iostream>
 #include <cstring>
 #include <filesystem>
@@ -1626,29 +1627,89 @@ static void RunBoardV4SessionLoop() {
             return sp_out;
         };
     }
-    hooks.save_images = [&img_dir](const JoinedShotBundle& bundle) {
-        std::vector<std::string> saved;
-        std::string safe_key = bundle.event_key;
-        for (char& ch : safe_key) {
-            if (ch == ':' || ch == '/' || ch == ' ') ch = '_';
+    hooks.save_images = [](const JoinedShotBundle& bundle, const std::vector<uint8_t>& detected_frames) {
+        const auto plan = PlanShotHistoryImages(bundle, detected_frames);
+        std::vector<std::string> planned;
+        planned.reserve(plan.size());
+        for (const auto& entry : plan) {
+            planned.push_back(entry.filename);
         }
-        auto write_one = [&](const std::optional<RawFrame>& f, const char* role) {
-            if (!f.has_value() || !f->valid || f->data.empty() || f->bytes_per_line < f->width ||
-                f->data.size() < static_cast<size_t>(f->bytes_per_line) * static_cast<size_t>(f->height)) {
-                return;
+        return planned;
+    };
+    hooks.save_images_post_publish = [&img_dir](const JoinedShotBundle& bundle,
+                                                const std::vector<uint8_t>& detected_frames) {
+        const auto plan = PlanShotHistoryImages(bundle, detected_frames);
+        if (plan.empty()) {
+            return;
+        }
+        const std::vector<int> jpg_params = {cv::IMWRITE_JPEG_QUALITY, 85};
+        const std::optional<uint8_t> bg_idx = bundle.BgFrameIndex();
+        const size_t n_frames = bundle.FrameCount();
+
+        std::vector<uint8_t> composite_frames;
+        for (uint8_t fi : detected_frames) {
+            if (static_cast<size_t>(fi) >= n_frames) continue;
+            if (bg_idx.has_value() && fi == *bg_idx) continue;
+            composite_frames.push_back(fi);
+        }
+        std::sort(composite_frames.begin(), composite_frames.end());
+        composite_frames.erase(std::unique(composite_frames.begin(), composite_frames.end()), composite_frames.end());
+        if (composite_frames.empty()) {
+            for (size_t fi = 0; fi < n_frames; ++fi) {
+                if (bg_idx.has_value() && fi == static_cast<size_t>(*bg_idx)) continue;
+                composite_frames.push_back(static_cast<uint8_t>(fi));
             }
-            cv::Mat gray(static_cast<int>(f->height), static_cast<int>(f->width), CV_8UC1,
-                         const_cast<uint8_t*>(f->data.data()), static_cast<size_t>(f->bytes_per_line));
-            const std::string fname = "v4_shot_" + safe_key + "_" + role + ".jpg";
-            const std::string full = img_dir + "/" + fname;
-            if (cv::imwrite(full, gray)) {
-                saved.push_back(fname);
-                GsHttpClient::PostImageReady(fname);
+        }
+
+        auto build_cv_composite = [&](CameraRole role) -> cv::Mat {
+            cv::Mat composite;
+            size_t count = 0u;
+            for (uint8_t fi : composite_frames) {
+                const RawFrame* f = bundle.GetCamFrame(role, static_cast<size_t>(fi));
+                if (!f || !f->valid || f->data.empty() || f->width == 0u || f->height == 0u ||
+                    f->bytes_per_line < f->width ||
+                    f->data.size() < static_cast<size_t>(f->bytes_per_line) * static_cast<size_t>(f->height)) {
+                    continue;
+                }
+                cv::Mat gray(static_cast<int>(f->height), static_cast<int>(f->width), CV_8UC1,
+                             const_cast<uint8_t*>(f->data.data()), static_cast<size_t>(f->bytes_per_line));
+                if (composite.empty()) {
+                    composite = gray.clone();
+                    ++count;
+                } else if (gray.rows == composite.rows && gray.cols == composite.cols) {
+                    cv::max(composite, gray, composite);
+                    ++count;
+                }
             }
+            return (count >= 2u) ? composite : cv::Mat();
         };
-        write_one(bundle.cam0_frame, "cam0");
-        write_one(bundle.cam1_frame, "cam1");
-        return saved;
+
+        std::string hero_fname;
+        for (const auto& entry : plan) {
+            const std::string full = img_dir + "/" + entry.filename;
+            bool wrote = false;
+            if (entry.is_composite) {
+                cv::Mat comp = build_cv_composite(entry.role);
+                if (!comp.empty()) {
+                    wrote = cv::imwrite(full, comp, jpg_params);
+                }
+            } else if (entry.frame_index.has_value()) {
+                const RawFrame* f = bundle.GetCamFrame(entry.role, *entry.frame_index);
+                if (f && f->valid && !f->data.empty() && f->width > 0u && f->height > 0u &&
+                    f->bytes_per_line >= f->width &&
+                    f->data.size() >= static_cast<size_t>(f->bytes_per_line) * static_cast<size_t>(f->height)) {
+                    cv::Mat gray(static_cast<int>(f->height), static_cast<int>(f->width), CV_8UC1,
+                                 const_cast<uint8_t*>(f->data.data()), static_cast<size_t>(f->bytes_per_line));
+                    wrote = cv::imwrite(full, gray, jpg_params);
+                }
+            }
+            if (wrote && hero_fname.empty() && !entry.is_bg && !entry.is_composite) {
+                hero_fname = entry.filename;
+            }
+        }
+        if (!hero_fname.empty()) {
+            GsHttpClient::PostImageReady(hero_fname);
+        }
     };
     hooks.publish_result = [](const V2ProcessedShot&, const std::string& json_payload) {
         const std::string reply = GsHttpClient::PostResult(json_payload);

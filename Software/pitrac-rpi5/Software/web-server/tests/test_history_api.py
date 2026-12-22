@@ -132,6 +132,48 @@ class TestGetShotEndpoint:
         assert len(shot["images"]) == 2
         assert shot["images"][0]["file_path"].startswith("shots/")
 
+    def test_get_shot_preserves_multiframe_composite_image_order(self, history_client):
+        payload = make_hit_payload(3002)
+        payload["images"] = [
+            "v4_shot_g7_cam0_composite.jpg",
+            "v4_shot_g7_cam1_composite.jpg",
+            "v4_shot_g7_cam0_f0.jpg",
+            "v4_shot_g7_cam1_f0.jpg",
+            "v4_shot_g7_cam0_f1.jpg",
+            "v4_shot_g7_cam1_f1.jpg",
+            "v4_shot_g7_cam0_bg.jpg",
+            "v4_shot_g7_cam1_bg.jpg",
+        ]
+        history_client.post("/api/internal/shot-result", json=payload)
+
+        resp = history_client.get("/api/shots/3002")
+        assert resp.status_code == 200
+        imgs = resp.json()["images"]
+        assert [i["file_path"] for i in imgs] == payload["images"]
+        assert imgs[0]["kind"] == "v4_shot_g7_cam0_composite"
+        assert imgs[-1]["kind"] == "v4_shot_g7_cam1_bg"
+
+    def test_get_shot_preserves_ball_only_multiframe_image_order(self, history_client):
+        payload = make_hit_payload(3003)
+        payload["images"] = [
+            "v4_shot_g8_cam0_f0.jpg",
+            "v4_shot_g8_cam1_f0.jpg",
+            "v4_shot_g8_cam0_f2.jpg",
+            "v4_shot_g8_cam1_f2.jpg",
+            "v4_shot_g8_cam0_bg.jpg",
+            "v4_shot_g8_cam1_bg.jpg",
+            "v4_shot_g8_cam0_composite.jpg",
+            "v4_shot_g8_cam1_composite.jpg",
+        ]
+        history_client.post("/api/internal/shot-result", json=payload)
+
+        resp = history_client.get("/api/shots/3003")
+        assert resp.status_code == 200
+        imgs = resp.json()["images"]
+        assert [i["file_path"] for i in imgs] == payload["images"]
+        assert imgs[0]["kind"] == "v4_shot_g8_cam0_f0"
+        assert imgs[-1]["kind"] == "v4_shot_g8_cam1_composite"
+
     def test_get_shot_unknown_id_returns_404(self, history_client):
         resp = history_client.get("/api/shots/99999")
         assert resp.status_code == 404

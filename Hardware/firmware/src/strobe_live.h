@@ -349,8 +349,18 @@ typedef enum {
     STROBE_CAL_CEILING,
 } strobe_cal_step_t;
 
+// 1.85 (FW-3): Safe warm-ramp calibration parameters (all steps strictly <=
+// STROBE_LIVE_GATE_STEP_MAX = 31; blind phase still lands on 307 open-load check).
+#define STROBE_CAL_WARM_BLIND_STEP     30u
+#define STROBE_CAL_WARM_CLIMB_STEP     25u
+#define STROBE_CAL_WARM_MARGIN         15u
+#define STROBE_CAL_WARM_FINE_RATIO   0.65f
+#define STROBE_CAL_HINT_TOL_A        0.15f
+
 strobe_cal_step_t strobe_cal_next(uint16_t level, float amps, bool detected, float target_a,
                                   uint16_t *next_level);
+strobe_cal_step_t strobe_cal_next_ex(uint16_t level, float amps, bool detected, float target_a,
+                                     uint16_t hint_level, uint16_t *next_level);
 uint16_t strobe_cal_solve(uint16_t l0, float a0, uint16_t l1, float a1, float target_a);
 
 // The session cap a SOLVED cal sets (board.h, SESSION CAP): from the cal's first

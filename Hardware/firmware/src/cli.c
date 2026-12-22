@@ -175,7 +175,7 @@ static const char *k_help =
     "  adc <ch> [n] | adc ringtest [n] | adc5v | adc5vcal <V> | adcmode off|idle|armed|burst\n"
     "  capture <mask> <n> <rate> [id=<n>] | capture trig <ch> [thr] [rate] [pre%] [tmo_s] [id=<n>]\n"
     "  on (USB guard) | off (orderly in RUNNING) | forceoff (drops +5V latch) | pisim\n"
-    "  gpio <n> [0|1] | led r|y <0|1> | panel pwr|rdy <0-100|auto> | panel test|demo|pattern <p|auto>\n"
+    "  gpio <n> [0|1] | led r|y <0|1> | panel pwr <0-100|auto> | panel test|demo|pattern <p|auto>\n"
     "  -- Beam (<=25% pin duty, CR-12; +5V rail; use 'beam ramp' above ~5% & watch temps) --\n"
     "  beam [on|off|freq <hz>|duty <pct>|ramp <pct> [ms]|phase <t>|clamp|sweep <f0> <f1> <n> <ms>]\n"
     "  -- Detection & Calibration --\n"
@@ -187,11 +187,11 @@ static const char *k_help =
     "burst <w> <gap " CLI_XSTR(STROBE_MIN_GAP_US) "-" CLI_XSTR(STROBE_MAX_GAP_US) "> <n<="
     CLI_XSTR(STROBE_BURST_MAX_PULSES) ">]\n"
     "  strobe clamptest <us> (live 6d: only at gate level measured 0.5-2.5 A) | sched <m/s> [fire] | prof <...>\n"
-    "  strobe live [on [confirm]|off] ('on' prints checklist; ADC0 readback per firing) | cal [A] | wave\n"
+    "  strobe live [on [confirm]|off] ('on' prints checklist; ADC0 readback per firing) | cal [A [full]|clear-hint] | wave\n"
     "  -- Camera (J4 3.3V: Mira220 via TXS0108E only, CR-09) & Shot --\n"
     "  cam [shot [first_us] [m/s] [tmo_us] | trig [first_us] [tmo_us] [frames] [period_us] [gap_us]]\n"
     "  shot [arm [live]|disarm|last|stat|cfg ...|mic ...|pat ...|param ...|probe [5..15]|test [frames] [period_us] [gap_us]]\n"
-    "   mic: off|log|only <pat>|tap_reset|backup <us> <pat>|preset <club>|thresh <dev> [snr] [rise_us]\n"
+    "   mic: off|log|only <pat>|det <auto|stalta|tracker>|stalta <ratio|q8> [min_dev]|tap_reset|backup <us> <pat>|preset <club>|thresh ...\n"
     "   pat: piv [on|off] | custom [clear|add <g> <w>..|<w0> [g0 w1..]] | gaps [default|<mm>..] | default | <k> <v>\n"
     "   param: [list|default|tap_reset|<name> <val>] (runtime-only, SHOT_IDLE)\n"
     "  fault [clear] | reset [force] | bootsel [force] | wdog [on|off]\n"
@@ -743,11 +743,12 @@ static void cmd_capture(int argc, char **argv) {
 // refuses a high with the rail down, a fault latched, or a handshake running.
 // PIN_SYSTEM_READY and PIN_IRQ_OUT are not raw-writable (V130-F1): both are
 // Pi-facing lines owned exclusively by shot.c and driven high only when a live
-// powered Pi (PIN_PI_3V3_SENSE) and ready rails are present.
+// powered Pi (PIN_PI_3V3_SENSE) and ready rails are present. PIN_READY_LED is
+// permanently SIO low, even between panel updates.
 static bool gpio_writable(uint p) {
     switch (p) {
         case PIN_LED_RED: case PIN_LED_YELLOW:
-        case PIN_PWR_BTN_LED: case PIN_READY_LED:
+        case PIN_PWR_BTN_LED:
         case PIN_USB_ENABLE:
             return true;
         default:
@@ -1235,41 +1236,44 @@ static void cmd_pisim(int argc, char **argv) {
 static void cmd_panel(int argc, char **argv) {
 
         if (argc < 2) {
-            printf("usage: panel pwr <0-100|auto> | panel rdy <0-100|auto>  (rdy: on/off)\n"
+            printf("usage: panel pwr <0-100|auto>  (GPIO12 ready LED retired, always off)\n"
                    "       panel pattern <off|powering|booting|running|shutdown|fault|auto>\n"
                    "       panel test | panel demo\n");
             return;
         }
 
+        if (!strcmp(argv[1], "rdy")) {
+            printf("REFUSED: GPIO12 ready LED retired; always SIO off.\n");
+            return;
+        }
         if (!power_rails_ready())
-            printf("NOTE: +5V rail is open (state %s) -- the panel LEDs are fed from the\n"
+            printf("NOTE: +5V rail is open (state %s) -- the ring is fed from the\n"
                    "      SWITCHED rail and will stay dark. Use 'on' first.\n",
                    power_state_name(power_fsm_state()));
 
         // --- ramp, for a current / thermal check ---------------------------
         // Both of these stop on a key, or the Pi's CLI_ABORT, within 20 ms, and
-        // put the LEDs back to automatic either way (image 1.14, V113-F3: until
+        // put the ring back to automatic either way (image 1.14, V113-F3: until
         // 1.13 they ignored a stop, and the Pi was told "stopped" after the demo
         // had played all 24 s).
         if (!strcmp(argv[1], "test")) {
-            printf("ramping both panel LEDs 0->100->0 ... (RDY is on/off: it lights\n"
-                   "at >= 50 %%, since it gave up PWM for the strobe gate DAC -- A7)\n");
+            printf("ramping the ring 0->100->0 ... (GPIO12 stays off)\n");
             bool stop = false;
             for (int p = 0; p <= 100 && !stop; p += 5) {
-                panel_override(p, p);
+                panel_override(p, -2);
                 stop = pitrac_yield_stoppable_ms(80) == YIELD_ABORT_KEY;
             }
             for (int p = 100; p >= 0 && !stop; p -= 5) {
-                panel_override(p, p);
+                panel_override(p, -2);
                 stop = pitrac_yield_stoppable_ms(80) == YIELD_ABORT_KEY;
             }
             panel_override(-1, -1);
             if (stop) {
                 pitrac_abort_taken();
-                printf("STOPPED part-way -- both returned to automatic\n");
+                printf("STOPPED part-way -- ring returned to automatic\n");
                 return;
             }
-            printf("done -- both returned to automatic\n");
+            printf("done -- ring returned to automatic\n");
             return;
         }
 
@@ -1283,9 +1287,9 @@ static void cmd_panel(int argc, char **argv) {
             for (int p = 0; p < PANEL_PAT__COUNT && !stop; p++) {
                 printf("  %-9s %s\n", panel_pattern_name(p),
                        p == PANEL_PAT_OFF      ? "(dark -- what STANDBY looks like)"      :
-                       p == PANEL_PAT_POWERING ? "(fast breath -- rails coming up)"       :
-                       p == PANEL_PAT_BOOTING  ? "(slow breath -- waiting on the Pi)"     :
-                       p == PANEL_PAT_RUNNING  ? "(solid -- ready)"                       :
+                       p == PANEL_PAT_POWERING ? "(fast blink -- rails coming up)"        :
+                       p == PANEL_PAT_BOOTING  ? "(fast blink -- waiting on the Pi)"      :
+                       p == PANEL_PAT_RUNNING  ? "(solid -- armed; breathe when idle)"    :
                        p == PANEL_PAT_SHUTDOWN ? "(fast blink -- teardown)"               :
                                                  "(double-blink -- fault)");
                 panel_force_pattern(p);
@@ -1327,24 +1331,22 @@ static void cmd_panel(int argc, char **argv) {
             return;
         }
 
-        // --- fixed brightness on one LED -------------------------------------
-        if (strcmp(argv[1], "pwr") && strcmp(argv[1], "rdy")) {
+        // --- fixed ring brightness ------------------------------------------
+        if (strcmp(argv[1], "pwr")) {
             printf("ERR: '%s' is not a panel subcommand -- nothing was changed.\n"
-                   "usage: panel pwr <0-100|auto> | panel rdy <0-100|auto>\n"
+                   "usage: panel pwr <0-100|auto>\n"
                    "       panel pattern <p|auto> | panel test | panel demo\n", argv[1]);
             return;
         }
         if (argc < 3) { printf("usage: panel %s <0-100|auto>\n", argv[1]); return; }
-        bool is_pwr = !strcmp(argv[1], "pwr");
         int  pct    = -1;
         if (strcmp(argv[2], "auto")) {
             uint32_t v;
             if (!parse_u32_in(argv[2], 0u, 100u, &v)) { bad_arg("brightness", argv[2], "0-100 or auto"); return; }
             pct = (int)v;
         }
-        panel_override(is_pwr ? pct : -2, is_pwr ? -2 : pct);
-        printf("%s <- %s\n", is_pwr ? "PWR_LED(J7.2)" : "RDY_LED(J7.6)",
-               pct < 0 ? "auto" : argv[2]);
+        panel_override(pct, -2);
+        printf("PWR_LED(J7.2) <- %s\n", pct < 0 ? "auto" : argv[2]);
     
 }
 
@@ -1556,6 +1558,13 @@ static void cmd_cfg(int argc, char **argv) {
                    k->shot_hand == STROBE_HAND_LH ? "LH" : "RH",
                    strobe_pattern_mode_name(k->shot_pattern_mode < STROBE_PAT__COUNT
                        ? (strobe_pattern_mode_t)k->shot_pattern_mode : STROBE_PAT_LUT));
+            if (k->strobe_cal_hint_level > 0u) {
+                printf("cal hint : level %u (%.2f A)\n",
+                       (unsigned)k->strobe_cal_hint_level,
+                       (double)k->strobe_cal_hint_target_ma / 1000.0);
+            } else {
+                printf("cal hint : none\n");
+            }
             printf("hpf sel  : %s\n", k->hpf_sel_track == 0xff
                    ? "NEVER MEASURED -- run 'hpf test'"
                    : (k->hpf_sel_track ? "TRACK = 1" : "TRACK = 0"));
@@ -1719,44 +1728,34 @@ static void cmd_cal(int argc, char **argv) {
             // The tick count is an encoding; the delay is the measurement. It is
             // what compares across frequencies, against the netlist, and between
             // boards -- best_ticks does none of those things.
-            printf("delay    : %.0f ns from the PWM edge to the demod input\n"
-                   "           (best_ticks + duty/2 x (TOP+1), unwrapped -- the\n"
-                   "            duty term is geometry, not chain)\n",
+            printf("delay    : %.0f ns (best_ticks + duty/2*(TOP+1), unwrapped)\n",
                    (double)r.chain_delay_ns);
             printf("amplitude: %.0f codes fitted fundamental\n", (double)r.amplitude);
-            printf("peak     : %.0f codes = %.0f %% of full scale%s\n"
-                   "           (fundamental / %.3f, the 4*sinc(D)/pi trapezoid form\n"
-                   "            factor at %.2f %% duty -- the RAIL is hit by the peak)\n",
+            printf("peak     : %.0f codes = %.0f %% FS%s (form %.3f @ %.2f %% duty)\n",
                    (double)r.peak, (double)(r.peak / ADC_FULL_SCALE * 100.0f),
                    (r.peak > ADC_FULL_SCALE)
-                       ? "  *** ABOVE FULL SCALE -- impossible for a real signal ***"
+                       ? "  *** ABOVE FULL SCALE ***"
                    : r.too_small
-                       ? "  *** TOO SMALL -- under the floor below ***" : "",
+                       ? "  *** TOO SMALL ***" : "",
                    (double)r.form_factor, (double)(r.duty * 100.0f));
-            printf("floor    : %.0f %% of full scale to commit (target 50-70 %%)%s\n",
+            printf("floor    : %.0f %% FS to commit (target 50-70 %%)%s\n",
                    (double)(CAL_PEAK_MIN_FRAC * 100.0f),
                    r.too_small ? "  *** FAIL ***" : "");
-            printf("saturated: %.0f %% of sweep points against the rail  (limit %.0f %%)%s\n",
+            printf("saturated: %.0f %% of sweep points (limit %.0f %%)%s\n",
                    (double)(r.sat_frac * 100.0f), (double)(CAL_SAT_MAX * 100.0f),
                    (r.sat_frac >= CAL_SAT_MAX) ? "  *** FAIL ***" : "");
-            printf("quad null: %.1f codes  (want |null| < %.0f %% of amplitude = %.1f)%s\n",
+            printf("quad null: %.1f codes (want |null| < %.0f %% = %.1f)%s\n",
                    (double)r.quad_null, (double)(CAL_QUAD_NULL_MAX * 100.0f),
                    (double)(CAL_QUAD_NULL_MAX * r.amplitude),
                    (fabsf(r.quad_null) >= CAL_QUAD_NULL_MAX * r.amplitude) ? "  *** FAIL ***" : "");
-            printf("h2/h1    : %.3f  (DIAGNOSTIC ONLY, does not gate -- a 50 %% square\n"
-                   "           demod emits only ODD harmonics, so this cannot see the\n"
-                   "           optical path. High means the sweep outran the HPF.)\n",
+            printf("h2/h1    : %.3f (diag only; high => sweep outran HPF)\n",
                    (double)r.h2_ratio);
-            printf("h3/h1    : %.3f  (SYMMETRIC CLIPPING. A CLEAN response at %.2f %%\n"
-                   "           duty gives %.3f intrinsically, so the bar is %.3f;\n"
-                   "           square wave = 0.333)%s\n",
+            printf("h3/h1    : %.3f (clean @ %.2f %% duty = %.3f, limit %.3f)%s\n",
                    (double)r.h3_ratio, (double)(r.duty * 100.0f),
                    (double)r.h3_expected, (double)(r.h3_expected + CAL_H3_TOL),
                    (r.h3_ratio >= r.h3_expected + CAL_H3_TOL) ? "  *** FAIL ***" : "");
             if (r.duty < 0.15f)
-                printf("           !! below ~15 %% duty h3 cannot separate a clean\n"
-                       "              response from a clipped one -- both approach\n"
-                       "              0.333. Trust sat_frac here, not h3.\n");
+                printf("           !! <15 %% duty: trust sat_frac, not h3\n");
             printf("warm     : %s\n", r.warm ? "yes" : "NO -- see above");
             // Image 1.6: committed only if clean AND above the floor. `ok` alone
             // (cal_demod_phase()'s return) is the quality verdict; `cal model`
@@ -1776,26 +1775,17 @@ static void cmd_cal(int argc, char **argv) {
                 printf("phase <- %ld ticks. Record it in PROGRESS.md section 6.\n",
                        (long)r.best_ticks);
             } else {
-                printf("NOT COMMITTED -- see the *** FAIL *** lines above.\n");
+                printf("NOT COMMITTED -- see *** FAIL *** above.\n");
                 if (r.sat_frac >= CAL_SAT_MAX ||
                     r.h3_ratio >= r.h3_expected + CAL_H3_TOL ||
                     r.peak > ADC_FULL_SCALE) {
-                    printf("  THE SIGNAL IS TOO BIG. The response is clipping into a square\n"
-                           "  wave, so the peak is flat and its location is not measurable.\n"
-                           "  Reduce the LIGHT, not the gain -- U12B is already at its minimum\n"
-                           "  14.5 (R98 is DNP, and fitting it only raises gain). In order of\n"
-                           "  preference: move the reflector further away, use a darker one\n"
-                           "  (grey card, not white), or add an ND filter over D12.\n");
+                    printf("  SIGNAL TOO BIG (clipping): reduce light (move target back, darker card, or ND filter).\n");
                 } else if (r.too_small) {
-                    printf("  THE SIGNAL IS TOO SMALL. Add LIGHT: take any card off D12; then\n"
-                           "  aim the board at a plain wall or a white card, starting ~2 m away,\n"
-                           "  and move it closer or angle it. Clamp the target, then run\n"
-                           "  'cal demod' again: the aim is 50-70 %% of full scale.\n");
+                    printf("  SIGNAL TOO SMALL: add light (white card/wall closer; aim for 50-70 %% FS).\n");
                 } else {
-                    printf("  Check the reflector, the HPF mode and that the beam is on.\n");
+                    printf("  Check reflector, HPF TRACK, and beam on.\n");
                 }
-                printf("  The phase is back at %ld ticks, where it was before the sweep.\n",
-                       (long)beam_phase_ticks());
+                printf("  Phase restored to %ld ticks.\n", (long)beam_phase_ticks());
             }
             return;
         }
@@ -1841,14 +1831,8 @@ static void cmd_cal(int argc, char **argv) {
                    (s_phase_model.amp_spread >= CAL_MODEL_AMP_SPREAD_MAX)
                        ? "   *** THE SCENE MOVED ***" : "");
             if (s_phase_model.amp_spread >= CAL_MODEL_AMP_SPREAD_MAX)
-                printf("  Every point sees the same optics, so the amplitude should barely\n"
-                       "  move between them. This much spread means the target or the\n"
-                       "  operator moved during the run. USE A STATIC TARGET -- a card on a\n"
-                       "  stand, not a hand. The per-point checks cannot catch this: each\n"
-                       "  point is individually valid, they just describe different scenes.\n"
-                       "  Treat the fit as unusable and re-run.\n");
-            printf("  !! the coefficients are a LOCAL INTERPOLANT. a0 absorbs the 2*pi\n"
-                   "     wrap and is meaningless alone -- read the delay below instead.\n");
+                printf("  Target moved during sweep; use a static target and re-run.\n");
+            printf("  !! local interpolant only -- read chain delay below; do not extrapolate.\n");
 
             // The physical result. Stripping the geometric (duty/2)*(TOP+1) term
             // back off leaves the chain delay, which is what the fit is really
@@ -1859,23 +1843,15 @@ static void cmd_cal(int argc, char **argv) {
                    (double)((s_phase_model.delay_hi_ns / s_phase_model.delay_lo_ns - 1.0f)
                             * 100.0f));
             if (s_phase_model.pure_delay)
-                printf("PURE DELAY to within %.2f deg at %lu Hz. The chain is a fixed\n"
-                       "  time delay; one delay number covers the whole band.\n",
+                printf("PURE DELAY within %.2f deg at %lu Hz.\n",
                        (double)s_phase_model.span_err_deg,
                        (unsigned long)s_phase_model.f_hi);
             else
-                printf("DISPERSIVE: the delay drifts enough to cost %.2f deg at %lu Hz,\n"
-                       "  past the %.1f deg bar. The poles are contributing.\n",
+                printf("DISPERSIVE: %.2f deg drift at %lu Hz (limit %.1f deg).\n",
                        (double)s_phase_model.span_err_deg,
                        (unsigned long)s_phase_model.f_hi,
                        (double)CAL_PURE_DELAY_MAX_DEG);
-            // Either way the MODEL is still required, and for a reason that has
-            // nothing to do with dispersion: phase_ticks carries a geometric term
-            // that scales with the period. Holding one tick count across the band
-            // passes quadrature near mid-scan and INVERTS the correlation.
-            printf("  In both cases: never hold one TICK COUNT across a sweep. The\n"
-                   "  duty/2 x (TOP+1) term alone swings ~140 ticks over 80-200 kHz\n"
-                   "  and the error passes 90 deg mid-band, inverting the response.\n");
+            printf("  Never hold one tick count across a sweep (duty/2*(TOP+1) swings ~140 ticks).\n");
             printf("*** DO NOT EXTRAPOLATE outside %lu..%lu Hz. ***\n",
                    (unsigned long)s_phase_model.f_lo, (unsigned long)s_phase_model.f_hi);
             return;
@@ -2485,6 +2461,11 @@ static void live_status(const strobe_info_t *i) {
             printf("cal      : last run for %.2f A: %s\n", (double)c->target_a,
                    strobe_cal_res_text(c->res));
     }
+    if (cfg()->strobe_cal_hint_level > 0u) {
+        printf("cal hint : level %u (%.2f A; RAM -- 'cfg save' while idle persists)\n",
+               (unsigned)cfg()->strobe_cal_hint_level,
+               (double)cfg()->strobe_cal_hint_target_ma / 1000.0);
+    }
 
     const strobe_live_shot_t *s = strobe_live_last();
     if (s->valid) {
@@ -2500,7 +2481,9 @@ static uint32_t s_live_exit_shown;
 
 // Whatever told the operator live mode ended -- this notice, or a command's
 // own wording (`strobe live off`, `strobe off`) -- acknowledges it.
-static void live_exit_ack(void) { s_live_exit_shown = strobe_live_exit_count(); }
+static void live_exit_ack(void) {
+    s_live_exit_shown = strobe_live_exit_count();
+}
 
 // Live mode can end inside a command -- a verdict, a fault, the rail -- or in
 // the background. Say so where the operator is looking, not only in `strobe`.
@@ -2543,7 +2526,7 @@ static void strobe_status(void) {
            i.limit_out_level, i.limit_pad,
            limit_ok ? "U5 pulse limiter armed" : "*** LIMITER MAY BE DEFEATED -- STOP ***");
     printf("A7       : GPIO12 ready LED %s\n",
-           i.ready_led_sio ? "on SIO (on/off); slice 6 belongs to the gate DAC"
+           i.ready_led_sio ? "on SIO (always off); slice 6 belongs to the gate DAC"
                            : "*** NOT SIO -- the gate DAC is refused ***");
 
     float v = gate_dac_volts(i.gate_level);
@@ -2718,10 +2701,25 @@ static bool sup_cal_handle_failure(strobe_cal_res_t res, bool confirm_ok) {
 }
 
 static void cmd_strobe_cal(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[2], "clear-hint")) {
+        strobe_cal_clear_hint();
+        printf("cal hint cleared (RAM only; next 'strobe cal' runs full sweep).\n");
+        return;
+    }
     float a = STROBE_TARGET_CURRENT_A;
-    if (argc > 3 || (argc == 3 && !parse_float_in(argv[2], STROBE_CAL_MIN_A,
-                                                   STROBE_TARGET_CURRENT_A, &a))) {
-        printf("usage: strobe cal [amps]   %.1f-%.1f A, default %.1f. NOTHING FIRED.\n",
+    bool force_full = false;
+    bool bad = false;
+    if (argc == 3) {
+        bad = !parse_float_in(argv[2], STROBE_CAL_MIN_A, STROBE_TARGET_CURRENT_A, &a);
+    } else if (argc == 4) {
+        bad = !parse_float_in(argv[2], STROBE_CAL_MIN_A, STROBE_TARGET_CURRENT_A, &a) ||
+              strcmp(argv[3], "full") != 0;
+        force_full = !bad;
+    } else if (argc > 4) {
+        bad = true;
+    }
+    if (bad) {
+        printf("usage: strobe cal [amps [full] | clear-hint]   %.1f-%.1f A, default %.1f. NOTHING FIRED.\n",
                (double)STROBE_CAL_MIN_A, (double)STROBE_TARGET_CURRENT_A,
                (double)STROBE_TARGET_CURRENT_A);
         return;
@@ -2730,13 +2728,13 @@ static void cmd_strobe_cal(int argc, char **argv) {
         printf("REFUSED: %s\n", strobe_refusal_text(STROBE_REFUSE_NOT_LIVE));
         return;
     }
-    printf("CAL: solving the gate level for %.2f A -- one %u us pulse per step from gate 0,\n"
-           "  coarse %u levels until current shows, then %u. Stops above %.2f A.\n"
-           "  Watch TP4. Any key aborts (gate -> 0).\n"
+    printf("CAL: solving the gate level for %.2f A -- one %u us pulse per step from gate 0%s,\n"
+           "  stops above %.2f A. Watch TP4. Any key aborts (gate -> 0).\n"
            "           level   gate     TP3   current\n",
-           (double)a, (unsigned)STROBE_CAL_WIDTH_US, (unsigned)STROBE_CAL_COARSE_STEP,
-           (unsigned)STROBE_CAL_FINE_STEP, (double)(a * STROBE_CAL_ABORT_RATIO));
-    strobe_cal_t c = strobe_cal(a, cal_report);
+           (double)a, (unsigned)STROBE_CAL_WIDTH_US,
+           force_full ? " (forced full 20/5 sweep)" : "",
+           (double)(a * STROBE_CAL_ABORT_RATIO));
+    strobe_cal_t c = strobe_cal_ex(a, force_full, cal_report);
     if (sup_cal_handle_failure(c.res, c.confirm_ok)) return;
     if (c.res == STROBE_CAL_RES_SOLVED) {
         float err = 100.0f * (c.confirm_mean_a - a) / a;
@@ -2753,6 +2751,9 @@ static void cmd_strobe_cal(int argc, char **argv) {
                "  %.1f A stop, at %.3f A per level -- the steepest any board can have.\n",
                c.session_cap, gate_pct(c.session_cap), gate_tp3_volts(c.session_cap),
                (double)STROBE_LIVE_I_STOP_A, (double)STROBE_SESSION_CAP_A_PER_LEVEL);
+        printf("  Warm hint: used=%u  ram_hint=%u (%.2f A; 'cfg save' while idle persists).\n",
+               (unsigned)c.hint_used, (unsigned)cfg()->strobe_cal_hint_level,
+               (double)cfg()->strobe_cal_hint_target_ma / 1000.0);
     } else {
         printf("CAL FAILED: %s", strobe_cal_res_text(c.res));
         if (c.res == STROBE_CAL_RES_REFUSED) printf(" -- %s", strobe_refusal_text(c.refusal));
@@ -3301,6 +3302,15 @@ static void cmd_shot_mic(int argc, char **argv) {
                (unsigned)sc->mic_min_dev, (unsigned)sc->mic_snr_mult,
                (unsigned)sc->mic_rise_max_us);
         {
+            const shot_proto_t *p = shot_proto();
+            printf("mic det    : %s->%s  stalta=%u (%.2fx)  min_dev=%u codes\n",
+                   shot_mic_det_name((shot_mic_det_t)p->mic_det),
+                   shot_mic_det_name(shot_mic_det_effective()),
+                   (unsigned)p->mic_stalta_q8,
+                   (double)p->mic_stalta_q8 / 256.0,
+                   (unsigned)p->mic_stalta_min_dev);
+        }
+        {
             const uint32_t rms10 = ((uint32_t)md.quiet_rms_x16 * 10u + 8u) / 16u;
             printf("mic armed  : ready=%d grace=%d base=%u rms=%lu.%lu thr=%u pre=%u last_pk=%u onsets=%lu slow_rej=%lu max_dev=%u\n",
                    md.ready ? 1 : 0, md.grace_active ? 1 : 0,
@@ -3395,6 +3405,49 @@ static void cmd_shot_mic(int argc, char **argv) {
             bad_arg("preset", argv[3], "driver|iron|wedge|putter");
             return;
         }
+    } else if (argc == 4 && !strcmp(argv[2], "det")) {
+        uint32_t det = 0u;
+        if      (!strcmp(argv[3], "auto"))    det = (uint32_t)SHOT_MIC_DET_AUTO;
+        else if (!strcmp(argv[3], "tracker")) det = (uint32_t)SHOT_MIC_DET_TRACKER;
+        else if (!strcmp(argv[3], "stalta"))  det = (uint32_t)SHOT_MIC_DET_STALTA;
+        else {
+            bad_arg("det", argv[3], "auto|stalta|tracker");
+            return;
+        }
+        if (shot_param_set_u32(shot_param_find("mic_det"), det) != SHOT_PARAM_OK) {
+            printf("REFUSED: cannot set mic_det right now.\n");
+            return;
+        }
+        printf("shot mic det updated (runtime-only): %s->%s\n",
+               shot_mic_det_name((shot_mic_det_t)shot_proto()->mic_det),
+               shot_mic_det_name(shot_mic_det_effective()));
+        return;
+    } else if ((argc == 4 || argc == 5) && !strcmp(argv[2], "stalta")) {
+        uint32_t q8 = 0u;
+        float ratio = 0.0f;
+        if (parse_float_in(argv[3], 1.5f, 32.0f, &ratio)) {
+            q8 = (uint32_t)lroundf(ratio * 256.0f);
+        } else if (!parse_u32_in(argv[3], DETECT_MIC_STALTA_THR_Q8_MIN,
+                                 DETECT_MIC_STALTA_THR_Q8_MAX, &q8)) {
+            bad_arg("stalta", argv[3], "1.5..32.0x or 384..8192 q8");
+            return;
+        }
+        uint32_t mdev = shot_proto()->mic_stalta_min_dev;
+        if (argc == 5 && !parse_u32_in(argv[4], DETECT_MIC_STALTA_MIN_DEV_MIN,
+                                       DETECT_MIC_STALTA_MIN_DEV_MAX, &mdev)) {
+            bad_arg("min_dev", argv[4], "8..2000 codes");
+            return;
+        }
+        if (shot_param_set_u32(shot_param_find("mic_stalta_q8"), q8) != SHOT_PARAM_OK ||
+            shot_param_set_u32(shot_param_find("mic_stalta_min_dev"), mdev) != SHOT_PARAM_OK) {
+            printf("REFUSED: cannot set mic stalta right now.\n");
+            return;
+        }
+        printf("shot mic stalta updated (runtime-only): q8=%u (%.2fx) min_dev=%u codes\n",
+               (unsigned)shot_proto()->mic_stalta_q8,
+               (double)shot_proto()->mic_stalta_q8 / 256.0,
+               (unsigned)shot_proto()->mic_stalta_min_dev);
+        return;
     } else if ((argc >= 4 && argc <= 6) && !strcmp(argv[2], "thresh")) {
         uint32_t mdev = rt.mic_min_dev;
         uint32_t snr  = rt.mic_snr_mult;
@@ -3415,7 +3468,7 @@ static void cmd_shot_mic(int argc, char **argv) {
         rt.mic_snr_mult    = (uint8_t)snr;
         rt.mic_rise_max_us = (uint16_t)rise;
     } else {
-        printf("usage: shot mic [off|log|tap_reset|only <pat>|backup <200..25000> <driver|iron|wedge|short|mixed|putter|custom>|preset <driver|iron|wedge|putter>|thresh <12..2000> [3..32] [100..20000]]\n");
+        printf("usage: shot mic [off|log|tap_reset|det <auto|stalta|tracker>|stalta <ratio|q8> [min_dev]|only <pat>|backup <200..25000> <driver|iron|wedge|short|mixed|putter|custom>|preset <driver|iron|wedge|putter>|thresh <12..2000> [3..32] [100..20000]]\n");
         return;
     }
 
@@ -3736,11 +3789,11 @@ static void cmd_shot_pat(int argc, char **argv) {
     if (argc >= 3 && !strcmp(argv[2], "piv")) {
         if (argc == 3) {
             const shot_proto_t *p = shot_proto();
-            printf("piv      : %s (gap=%lu period=%lu bg=%u fov=%lu max=%u w=%lu)\n",
+            printf("piv      : %s (gap=%lu period=%lu bg=%u fov=%lu max=%u w=%lu pair2=%u)\n",
                    p->piv_mode ? "on" : "off", (unsigned long)p->piv_gap_us,
                    (unsigned long)p->piv_period_us, (unsigned)p->piv_bg_frame,
                    (unsigned long)p->piv_fov_mm, (unsigned)p->piv_max_frames,
-                   (unsigned long)p->piv_pulse_us);
+                   (unsigned long)p->piv_pulse_us, (unsigned)p->piv_pair2_us);
             return;
         }
         if (argc == 4) {
@@ -4778,9 +4831,8 @@ static void cmd_link(int argc, char **argv) {
 static void cmd_upd(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "abort")) {
         fwu_abort();
-        printf("staged update discarded (RAM). An install that had begun stops with no new\n"
-               "  image in the partner partition: sector 0 goes last. Any pending power-on\n"
-               "  for the Pi is cancelled: 'on' powers it.\n");
+        printf("Staging and pending Pi power-on cancelled. Abort does not restore the\n"
+               "  fallback or clear flash. Check 'upd' for partner and cleanup status.\n");
         return;
     }
     if (argc != 1) { printf("usage: upd | upd abort   (NOTHING WAS CHANGED)\n"); return; }
@@ -5177,7 +5229,8 @@ static bool allowed_on_usb_while_acquiring(int argc, char **argv) {
 static bool allowed_on_pi_while_supervised(int argc, char **argv) {
     if (allowed_on_usb_while_acquiring(argc, argv)) return true;
     return shot_sup_calibrating() && argc >= 2 && !strcmp(argv[0], "strobe") &&
-           ((!strcmp(argv[1], "cal") && argc <= 3) ||
+           ((!strcmp(argv[1], "cal") &&
+             (argc <= 3 || (argc == 4 && !strcmp(argv[3], "full")))) ||
             (argc == 4 && !strcmp(argv[1], "live") &&
              !strcmp(argv[2], "on") && !strcmp(argv[3], "confirm")));
 }

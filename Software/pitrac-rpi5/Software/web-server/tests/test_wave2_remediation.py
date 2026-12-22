@@ -542,16 +542,22 @@ def test_w2_2_auth_csrf_internal_isolation_typed_diag_and_uploads(monkeypatch, t
     assert client.post("/api/v2/board/ota/abort", headers=auth_hdr, json={"confirm_abort": "true"}).json()["ok"] is False
     assert client.post("/api/v2/board/ota/abort", headers=auth_hdr, json={"confirm_abort": True}).json()["ok"] is True
 
-    # 6) Streamed OTA upload rejects > 512 KiB with 413 and wrong Content-Type with 415
+    # 6) Streamed OTA upload accepts > 512 KiB up to 1,016 KiB, rejects > 1,016 KiB with 413, and wrong Content-Type with 415
     assert client.post(
         "/api/v2/board/ota/upload",
         headers={**auth_hdr, "Content-Type": "text/plain"},
         content=b"abc",
     ).status_code == 415
+    r_mid_up = client.post(
+        "/api/v2/board/ota/upload",
+        headers={**auth_hdr, "Content-Type": "application/octet-stream", "X-Firmware-Filename": "mid600k.bin"},
+        content=b"\x00" * (600 * 1024),
+    )
+    assert r_mid_up.status_code == 200
     assert client.post(
         "/api/v2/board/ota/upload",
         headers={**auth_hdr, "Content-Type": "application/octet-stream", "X-Firmware-Filename": "big.bin"},
-        content=b"\x00" * (512 * 1024 + 10),
+        content=b"\x00" * (1016 * 1024 + 10),
     ).status_code == 413
 
     # 7) upload_test_image: generates server-side filename (no traversal) & validates actual image bytes
@@ -2546,7 +2552,23 @@ async def test_phase_b_beam_duty_and_auto_shutoff_watchdog(monkeypatch, tmp_path
         assert sd["beam_duty_pct"] == 25
         assert sd["idle_sleep_sec"] == 0
         assert sd["standby_beam_duty_pct"] == 5
-        assert sd["wake_live_prompt_ui_only"] is True
+        assert sd["wake_live_prompt_ui_only"] is False
+
+        # Explicit wake_live_prompt_ui_only=True remains configurable via API
+        r_prompt_on = client.post(
+            "/api/v2/session/config",
+            headers=op_hdrs,
+            json={"mode": "standby", "wake_live_prompt_ui_only": True},
+        )
+        assert r_prompt_on.status_code == 200
+        assert r_prompt_on.json()["data"]["wake_live_prompt_ui_only"] is True
+        assert client.get("/api/v2/session/config").json()["data"]["wake_live_prompt_ui_only"] is True
+        assert client.post(
+            "/api/v2/session/config",
+            headers=op_hdrs,
+            json={"mode": "standby", "wake_live_prompt_ui_only": False},
+        ).json()["data"]["wake_live_prompt_ui_only"] is False
+        duty_calls.clear()
 
         pd = client.get("/api/v2/power/policy").json()["data"]
         assert pd["auto_shutdown_sec"] == 3600
@@ -2602,16 +2624,54 @@ async def test_phase_b_beam_duty_and_auto_shutoff_watchdog(monkeypatch, tmp_path
         assert w3["snapshot"]["pause_reason"] == "env_override"
         monkeypatch.delenv("PITRAC_DISABLE_AUTO_SHUTDOWN", raising=False)
 
-        # 6. Internal heartbeat: wake_live_needs_rearm resets timer + flags banner;
-        #    saving mode="live" alone does NOT clear banner; verify_live_readiness(attested=True) DOES clear it!
+        # 6. Internal heartbeat: enter_sleep -> wake_rearming -> wake_live_resumed -> wake_live_needs_rearm
+        #    exposes sleep_state on BOTH /api/v2/power/policy and /api/v2/board/status!
+        r_slp_0 = client.post(
+            "/api/internal/power-heartbeat",
+            headers=int_hdrs,
+            json={"event": "enter_sleep", "detail": "5% standby"},
+        )
+        assert r_slp_0.status_code == 200
+        assert r_slp_0.json()["data"]["sleep_state"] == "sleeping"
+        assert r_slp_0.json()["data"]["wake_needs_live_rearm"] is False
+        assert client.get("/api/v2/board/status").json()["sleep_state"] == "sleeping"
+
+        now_box[0] += 45.0
+        r_rearming = client.post(
+            "/api/internal/power-heartbeat",
+            headers=int_hdrs,
+            json={"event": "wake_rearming", "detail": "warming 9.0 A"},
+        )
+        assert r_rearming.status_code == 200
+        assert r_rearming.json()["data"]["sleep_state"] == "waking_rearming"
+        assert r_rearming.json()["data"]["idle_sec"] == 0
+        assert r_rearming.json()["data"]["wake_needs_live_rearm"] is False
+        assert client.get("/api/v2/board/status").json()["sleep_state"] == "waking_rearming"
+
+        r_resumed = client.post(
+            "/api/internal/power-heartbeat",
+            headers=int_hdrs,
+            json={"event": "wake_live_resumed", "detail": "re-armed 9.0 A"},
+        )
+        assert r_resumed.status_code == 200
+        assert r_resumed.json()["data"]["sleep_state"] == "awake"
+        assert r_resumed.json()["data"]["wake_needs_live_rearm"] is False
+        assert client.get("/api/v2/board/status").json()["sleep_state"] == "awake"
+        assert client.get("/api/v2/board/status").json()["last_power_event"] == "wake_live_resumed"
+
+        # Fallback wake_live_needs_rearm resets timer + flags banner;
+        # saving mode="live" alone does NOT clear banner; verify_live_readiness(attested=True) DOES clear it!
         r_wk = client.post(
             "/api/internal/power-heartbeat",
             headers=int_hdrs,
             json={"event": "wake_live_needs_rearm", "detail": "club wave at 5%"},
         )
         assert r_wk.status_code == 200
+        assert r_wk.json()["data"]["sleep_state"] == "needs_live_rearm"
         assert r_wk.json()["data"]["wake_needs_live_rearm"] is True
         assert r_wk.json()["data"]["idle_sec"] == 0
+        assert client.get("/api/v2/board/status").json()["sleep_state"] == "needs_live_rearm"
+        assert client.get("/api/v2/board/status").json()["wake_needs_live_rearm"] is True
 
         r_save_live = client.post("/api/v2/session/config", headers=op_hdrs, json={"mode": "live", "beam_duty_pct": 15})
         assert r_save_live.status_code == 200
@@ -2620,6 +2680,7 @@ async def test_phase_b_beam_duty_and_auto_shutoff_watchdog(monkeypatch, tmp_path
         r_att = client.post("/api/v2/board/verify-live-readiness", headers=op_hdrs, json={})
         assert r_att.status_code == 200 and r_att.json()["data"]["attested"] is True
         assert client.get("/api/v2/power/policy").json()["data"]["wake_needs_live_rearm"] is False
+        assert client.get("/api/v2/power/policy").json()["data"]["sleep_state"] == "awake"
 
         # 7. enter_sleep preserves idle timer; failed poweroff does NOT wedge watchdog (retries after 60 s backoff)
         now_box[0] += 300.0
@@ -2693,13 +2754,10 @@ def test_sw4_board_v4_navigation_hud_and_config_banner_hygiene(monkeypatch, tmp_
         assert 'href="/board-v4"' in body_v4
 
         dd_v4 = _dropdown_html(body_v4)
-        for legacy_href in ('href="/calibration"', 'href="/pico"', 'href="/testing"'):
+        for legacy_href in ('href="/calibration"', 'href="/pico"', 'href="/testing"', 'href="/config"', 'href="/update"'):
             assert legacy_href not in dd_v4, f"{legacy_href} must be hidden from Board v4 #nav-dropdown"
         assert 'href="/logs"' in dd_v4
-        assert "Advanced / Legacy" in dd_v4
-        assert 'href="/config"' in dd_v4
-        assert 'href="/update"' in dd_v4
-        assert dd_v4.index("Advanced / Legacy") < dd_v4.index('href="/config"') < dd_v4.index("Theme")
+        assert "Advanced / Legacy" not in dd_v4
 
         # Dashboard strip-setup-btn and strobe-safety-modal route to /board-v4
         assert _re.search(r'id="strip-setup-btn"[^>]*href="/board-v4"', body_v4)
@@ -2716,7 +2774,7 @@ def test_sw4_board_v4_navigation_hud_and_config_banner_hygiene(monkeypatch, tmp_
         assert 'href="/board-v4"' in cfg_v4.text
 
         # Legacy routes remain intact (not deleted)
-        for route in ("/calibration", "/pico", "/testing"):
+        for route in ("/calibration", "/pico", "/testing", "/update"):
             assert c_v4.get(route).status_code == 200
     finally:
         srv_v4.db.close()

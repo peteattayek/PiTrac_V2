@@ -4249,6 +4249,208 @@ static bool v183_mic_stalta_click_quiet_and_expiry(void) {
     return true;
 }
 
+// 1.84: Near-rail op-amp clipping triggers DETECT_MIC_STALTA_F_CLIPPED (<= 16 || >= 4079)
+// while loud non-clipped peaks (17, 100, 3995, 4078) and bit-15 error tags stay clear.
+static bool v184_mic_stalta_near_rail_clipped(void) {
+    detect_mic_stalta_t st;
+    detect_mic_stalta_summary_t sum;
+    uint16_t quiet[256];
+    for (size_t i = 0u; i < 256u; i++) quiet[i] = 2048u;
+
+    // 1. Loud non-clipped peaks (17, 100, 3995, 4078) and bit-15 tagged near-rail stay clear.
+    static const uint16_t clean_samples[] = {
+        17u, 100u, 3995u, 4078u, (uint16_t)(4u | 0x8000u), (uint16_t)(4091u | 0x8000u),
+    };
+    detect_mic_stalta_init(&st);
+    for (uint64_t g = 0u; g < 4096u; g += 256u)
+        detect_mic_stalta_feed_batch(&st, quiet, 256u, g);
+    for (size_t i = 0u; i < sizeof(clean_samples) / sizeof(clean_samples[0]); i++) {
+        const uint64_t g = 4096u + (uint64_t)i;
+        detect_mic_stalta_feed_batch(&st, &clean_samples[i], 1u, g);
+        detect_mic_stalta_summarize(&st, g, &sum);
+        CHECK((sum.flags & DETECT_MIC_STALTA_F_WARMED) != 0u);
+        CHECK((sum.flags & DETECT_MIC_STALTA_F_CLIPPED) == 0u);
+    }
+
+    // 2. Near-rail saturated samples (0, 4, 16, 4079, 4091, 4095) each set CLIPPED
+    //    and expire cleanly after DETECT_MIC_STALTA_LOOKBACK_G (28,000 groups).
+    static const uint16_t clipped_samples[] = { 0u, 4u, 16u, 4079u, 4091u, 4095u };
+    for (size_t i = 0u; i < sizeof(clipped_samples) / sizeof(clipped_samples[0]); i++) {
+        detect_mic_stalta_init(&st);
+        for (uint64_t g = 0u; g < 4096u; g += 256u)
+            detect_mic_stalta_feed_batch(&st, quiet, 256u, g);
+        detect_mic_stalta_feed_batch(&st, &clipped_samples[i], 1u, 4096u);
+        detect_mic_stalta_summarize(&st, 4096u, &sum);
+        CHECK((sum.flags & DETECT_MIC_STALTA_F_CLIPPED) != 0u);
+        CHECK((sum.flags & DETECT_MIC_STALTA_F_HIT) != 0u);
+        detect_mic_stalta_summarize(&st, 4096u + DETECT_MIC_STALTA_LOOKBACK_G, &sum);
+        CHECK((sum.flags & DETECT_MIC_STALTA_F_CLIPPED) == 0u);
+    }
+    return true;
+}
+
+// 1.85 (FW-1): Live causal STA/LTA trigger for beam-off MIC_ONLY putt mode:
+//   - Requires >= 6 quiet epochs (~197 ms) + in-range DC bias (rejects railed amp)
+//   - Arming transient during warmup never false-triggers and delays readiness cleanly
+//   - Soft putt click (pk=76, ratio>=3.0x) triggers promptly with valid onset metadata
+//   - Noise below min_dev (pk=15 < 20) OR below ratio (< 3.0x) is strictly rejected
+//   - Post-arm_sync / note_overrun requires quiet witness before accepting next click
+static bool v185_fw1_mic_stalta_live_trigger(void) {
+    detect_mic_stalta_t st;
+    detect_mic_stalta_live_t lv;
+    detect_mic_stalta_live_cfg_t cfg;
+    detect_mic_stalta_live_cfg_default(&cfg);
+    CHECK(cfg.thr_q8 == 768u && cfg.min_dev == 20u);
+    CHECK(detect_mic_stalta_live_cfg_valid(&cfg));
+    detect_mic_stalta_live_cfg_t bad = { 383u, 20u };
+    CHECK(!detect_mic_stalta_live_cfg_valid(&bad));
+    bad.thr_q8 = 768u; bad.min_dev = 7u;
+    CHECK(!detect_mic_stalta_live_cfg_valid(&bad));
+
+    uint16_t quiet[256], railed[256], loud_floor[256];
+    for (size_t i = 0u; i < 256u; i++) {
+        quiet[i]      = (uint16_t)(2048u + ((i & 1u) ? 4u : 0u) - ((i & 1u) ? 0u : 4u)); // ~4-code floor
+        railed[i]     = 4095u;
+        loud_floor[i] = (uint16_t)(2048u + ((i & 1u) ? 25u : 0u) - ((i & 1u) ? 0u : 25u));
+    }
+
+    // 1. Railed mic amp NEVER warms up.
+    CHECK(detect_mic_stalta_live_init(&lv, &st, &cfg));
+    uint64_t g = 0u;
+    for (unsigned b = 0u; b < 128u; b++, g += 256u) {
+        CHECK(!detect_mic_stalta_live_feed_batch(&lv, &st, railed, 256u, g, g * 8u, 125000u, NULL));
+    }
+    CHECK(!lv.ready);
+
+    // 2. Warmup guard: loud arming transient mid-warmup never fires, and requires
+    //    full >= 6 quiet epochs (~197 ms) before ready==true.
+    CHECK(detect_mic_stalta_live_init(&lv, &st, &cfg));
+    g = 0u;
+    for (unsigned b = 0u; b < 16u; b++, g += 256u) { // 1 epoch (32.7 ms)
+        CHECK(!detect_mic_stalta_live_feed_batch(&lv, &st, quiet, 256u, g, g * 8u, 125000u, NULL));
+    }
+    CHECK(!lv.ready);
+    uint16_t click[256];
+    memcpy(click, quiet, sizeof(click));
+    for (size_t i = 32u; i < 96u; i++) {
+        const int16_t sgn = ((i / 3u) & 1u) ? 1 : -1;
+        click[i] = (uint16_t)(2048 + sgn * 400);
+    }
+    // Loud transient during epoch 1 must NOT fire or declare ready.
+    CHECK(!detect_mic_stalta_live_feed_batch(&lv, &st, click, 256u, g, g * 8u, 125000u, NULL));
+    g += 256u;
+    CHECK(!lv.ready);
+    // Still not ready after 4 total epochs (~131 ms).
+    for (unsigned b = 0u; b < 48u; b++, g += 256u) {
+        CHECK(!detect_mic_stalta_live_feed_batch(&lv, &st, quiet, 256u, g, g * 8u, 125000u, NULL));
+    }
+    CHECK(!lv.ready);
+    // Complete >= 6 quiet epochs -> ready==true cleanly.
+    for (unsigned b = 0u; b < 64u && !lv.ready; b++, g += 256u) {
+        CHECK(!detect_mic_stalta_live_feed_batch(&lv, &st, quiet, 256u, g, g * 8u, 125000u, NULL));
+    }
+    CHECK(lv.ready);
+
+    // 3. Noise rejection A: pk < min_dev (15 < 20 codes) even on dead-quiet floor.
+    detect_mic_stalta_live_arm_sync(&lv, &st);
+    detect_mic_onset_t mon;
+    CHECK(!detect_mic_stalta_live_feed_batch(&lv, &st, quiet, 256u, g, g * 8u, 125000u, &mon));
+    g += 256u;
+    uint16_t tiny[256];
+    for (size_t i = 0u; i < 256u; i++) {
+        tiny[i] = (i >= 40u && i < 120u)
+                ? (uint16_t)(2048 + (((i & 1u) ? 1 : -1) * 15))
+                : 2048u;
+    }
+    CHECK(!detect_mic_stalta_live_feed_batch(&lv, &st, tiny, 256u, g, g * 8u, 125000u, &mon));
+    g += 256u;
+    CHECK(lv.onsets == 0u);
+
+    // 4. Soft putt trigger: AC click with pk = 76 codes (ratio >> 3.0x) fires cleanly!
+    uint16_t putt[256];
+    memcpy(putt, quiet, sizeof(putt));
+    for (size_t i = 64u; i < 128u; i++) {
+        // Oscillating 10-20 kHz click crossing zero every 3 samples, peak = 76
+        const int16_t sgn = ((i / 3u) & 1u) ? 1 : -1;
+        const int16_t amp = (i % 3u == 0u) ? 0 : 76;
+        putt[i] = (uint16_t)(2048 + sgn * amp);
+    }
+    CHECK(detect_mic_stalta_live_feed_batch(&lv, &st, putt, 256u, g, g * 8u, 125000u, &mon));
+    CHECK(lv.onsets == 1u && mon.peak_dev == 76u && mon.baseline >= 2044u && mon.baseline <= 2052u);
+    CHECK(mon.onset_group >= g + 64u && mon.onset_group < g + 128u);
+    detect_mic_stalta_summary_t sum;
+    detect_mic_stalta_summarize(&st, g + 255u, &sum);
+    CHECK((sum.flags & (DETECT_MIC_STALTA_F_WARMED | DETECT_MIC_STALTA_F_HIT)) ==
+          (DETECT_MIC_STALTA_F_WARMED | DETECT_MIC_STALTA_F_HIT));
+    CHECK(sum.stalta_q8 >= 768u && sum.peak_dev == 76u);
+
+    // 5. Noise rejection B: pk >= 20 (40 codes) but ratio < 3.0x on loud steady floor.
+    CHECK(detect_mic_stalta_live_init(&lv, &st, &cfg));
+    g = 0u;
+    // Lower min_dev? No, use min_dev=30 so loud_floor (25 codes) is quiet during warmup.
+    cfg.min_dev = 30u;
+    CHECK(detect_mic_stalta_live_init(&lv, &st, &cfg));
+    for (unsigned b = 0u; b < 120u && !lv.ready; b++, g += 256u) {
+        CHECK(!detect_mic_stalta_live_feed_batch(&lv, &st, loud_floor, 256u, g, g * 8u, 125000u, NULL));
+    }
+    CHECK(lv.ready);
+    uint16_t mild[256];
+    for (size_t i = 0u; i < 256u; i++) {
+        mild[i] = (uint16_t)(2048 + (((i & 1u) ? 1 : -1) * ((i >= 40u && i < 120u) ? 45 : 25)));
+    }
+    CHECK(!detect_mic_stalta_live_feed_batch(&lv, &st, mild, 256u, g, g * 8u, 125000u, &mon));
+    CHECK(lv.onsets == 0u);
+    return true;
+}
+
+static bool v185_fw1_stalta_quiet_boundary(void) {
+    detect_mic_stalta_t st;
+    detect_mic_stalta_live_t lv;
+    uint16_t quiet[256], noisy[256];
+    for (unsigned i = 0; i < 256u; ++i) {
+        quiet[i] = 2048u;
+        noisy[i] = (i & 1u) ? 2148u : 1948u;
+    }
+    // Loud first epoch with in-range DC: bias alone isn't quiet evidence.
+    CHECK(detect_mic_stalta_live_init(&lv, &st, NULL));
+    uint64_t g = 0u;
+    for (; g < 4096u; g += 256u)
+        CHECK(!detect_mic_stalta_live_feed_batch(&lv, &st, noisy, 256u, g, g * 8u, 125000u, NULL));
+    CHECK(lv.warm_samples < 2048u && !lv.ready);
+
+    // First quiet qualification mid-batch is followed by a click BEFORE READY.
+    CHECK(detect_mic_stalta_live_init(&lv, &st, NULL));
+    for (g = 0; g < DETECT_MIC_STALTA_LIVE_WARMUP_N - 256u; g += 256u)
+        CHECK(!detect_mic_stalta_live_feed_batch(&lv, &st, quiet, 256u, g, g * 8u, 125000u, NULL));
+    CHECK(!detect_mic_stalta_live_feed_batch(&lv, &st, quiet, 128u, g, g * 8u, 125000u, NULL));
+    g += 128u;
+    memcpy(noisy, quiet, 128u * sizeof(quiet[0]));
+    CHECK(!detect_mic_stalta_live_feed_batch(&lv, &st, noisy, 256u, g, g * 8u, 125000u, NULL));
+    CHECK(!lv.ready && lv.quiet_tail == 0u && lv.onsets == 0u);
+    g += 256u;
+    for (unsigned b = 0; b < 16u && !lv.ready; ++b, g += 256u)
+        CHECK(!detect_mic_stalta_live_feed_batch(&lv, &st, quiet, 256u, g, g * 8u, 125000u, NULL));
+    CHECK(lv.ready);
+    // Simulate waiting for live pacing: a discontinuity interrupts the tail.
+    detect_mic_stalta_live_note_overrun(&lv, &st);
+    CHECK(!detect_mic_stalta_live_feed_batch(&lv, &st, quiet, 256u, g, g * 8u, 125000u, NULL));
+    CHECK(!lv.ready && lv.quiet_tail <= 256u);
+
+    // Quiet codes 0,+8,0,-8 relative to DC: mean |dev| = 4, RMS = sqrt(32).
+    // LINK_SHOT_MIC's Q4 RMS must not accidentally report the LTA instead.
+    CHECK(detect_mic_stalta_live_init(&lv, &st, NULL));
+    for (unsigned i = 0u; i < 256u; ++i)
+        quiet[i] = (i & 1u) ? ((i & 2u) ? 2040u : 2056u) : 2048u;
+    for (g = 0u; g < 32768u; g += 256u)
+        CHECK(!detect_mic_stalta_live_feed_batch(&lv, &st, quiet, 256u, g, g * 8u, 125000u, NULL));
+    CHECK(lv.ready);
+    detect_mic_stalta_live_arm_sync(&lv, &st);
+    detect_mic_onset_t mon;
+    CHECK(detect_mic_stalta_live_feed_batch(&lv, &st, noisy, 256u, g, g * 8u, 125000u, &mon));
+    CHECK(mon.quiet_rms_x16 >= 90u && mon.quiet_rms_x16 <= 91u);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -4294,6 +4496,9 @@ int main(int argc, char **argv) {
         TEST(v182_retained_half_height),
         TEST(v183_refine_reject_mask_and_peak_dev),
         TEST(v183_mic_stalta_click_quiet_and_expiry),
+        TEST(v184_mic_stalta_near_rail_clipped),
+        TEST(v185_fw1_mic_stalta_live_trigger),
+        TEST(v185_fw1_stalta_quiet_boundary),
 #undef TEST
     };
     if (argc == 2) {

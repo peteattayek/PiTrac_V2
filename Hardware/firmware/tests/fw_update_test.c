@@ -18,10 +18,14 @@
 #include "fw_update.h"
 #include "link_proto.h"
 #include "link_frame.h"
+#include "beam.h"
+#include "detect.h"
 #include "shot.h"
+#include "strobe.h"
 #include "sha256.h"
 #include "board.h"
 #include "power_fsm.h"
+#include "service.h"
 #include "config_store.h"
 #include "adc_engine.h"
 #include "safe_state.h"
@@ -74,10 +78,20 @@ static unsigned     s_shutdown_reqs, s_on_reqs;
 static bool         s_on_accepts;
 static bool         s_req_on;           // a power-on accepted; fsm_step() acts on it
 static bool         s_on_faults;        // ...by faulting (the USB guard), not powering on
+static bool         s_beam_on;
+static bool         s_detect_armed;
+static shot_state_t s_shot_state;
+static bool         s_shot_busy;
+static uint32_t     s_sup_active_id;
+static bool         s_strobe_live;
+static unsigned     s_cache_invalidates;
+static unsigned     s_wdog_kicks;
+static unsigned     s_service_calls, s_trip_on_service;
+static bool         s_block_after_erase, s_block_after_zero, s_block_on_log;
 
 // Flash operations, in order: 'E' erase, 'P' program, with the sector offset.
 typedef struct { char op; uint32_t offs; } flash_op_t;
-static flash_op_t   s_ops[1200];
+static flash_op_t   s_ops[2048];
 static unsigned     s_nops;
 static int          s_stuck_sector = -1;   // a sector whose programs lose a bit
 static int          s_buy_rc;
@@ -123,6 +137,28 @@ uint32_t to_ms_since_boot(absolute_time_t t) { return (uint32_t)(t / 1000u); }
 fault_t  fault_current(void)            { return FAULT_NONE; }
 uint32_t telemetry_word(unsigned i)     { return 0x1000u + i; }
 const char *cli_build_stamp(void)       { return "Oct 19 2026 12:34:56"; }
+bool     beam_enabled(void)             { return s_beam_on; }
+bool     detect_armed(void)             { return s_detect_armed; }
+shot_state_t shot_state(void)           { return s_shot_state; }
+bool     shot_busy(void)                { return s_shot_busy; }
+uint32_t shot_sup_active_id(void)       { return s_sup_active_id; }
+bool     strobe_live_armed(void)        { return s_strobe_live; }
+void     fwu_port_cache_invalidate(void){ s_cache_invalidates++; }
+void     fwu_port_watchdog_kick(void)   { s_wdog_kicks++; }
+yield_t pitrac_service(void) {
+    if (++s_service_calls == s_trip_on_service) s_state = PS_FAULT;
+    return YIELD_OK;
+}
+
+static bool mock_hw_idle(void) {
+    return !s_beam_on && !s_detect_armed && s_shot_state == SHOT_IDLE
+        && !s_shot_busy && s_sup_active_id == 0u && !s_strobe_live;
+}
+
+static bool all_zero(const uint8_t *p, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) if (p[i] != 0u) return false;
+    return true;
+}
 
 static void must(bool ok, const char *what, uint32_t offs) {
     if (ok) return;
@@ -140,13 +176,18 @@ const fwu_layout_t *fwu_port_layout(void) { return &s_lay; }
 bool fwu_port_erase(uint32_t offs) {
     must(offs % FWU_SECTOR == 0u, "unaligned erase", offs);
     must(in_partner(offs, FWU_SECTOR), "erase outside the partner partition", offs);
-    must(s_state == PS_STANDBY && !s_latch && s_guard == NULL, "erase while not quiet", offs);
+    must(((s_state == PS_STANDBY && !s_latch && s_guard == NULL) || s_state == PS_RUNNING)
+         && mock_hw_idle(), "erase while unsafe", offs);
     if (s_nops < sizeof(s_ops) / sizeof(s_ops[0])) s_ops[s_nops++] = (flash_op_t){ 'E', offs };
     if (offs == s_lay.other_start) {
         const int k = (int)s_s0_erases++;
         if (s_dead_erases_from >= 0 && k >= s_dead_erases_from) return !s_dead_erases_fail;
     }
     memset(&s_flash[offs], 0xFF, FWU_SECTOR);
+    if (s_block_after_erase) {
+        if (s_state == PS_RUNNING) s_beam_on = true;
+        else s_guard = "Pi 3V3 sensed";
+    }
     return true;
 }
 
@@ -154,7 +195,13 @@ bool fwu_port_program(uint32_t offs, const uint8_t *src, uint32_t n) {
     must(n && n % FWU_PAGE == 0u && offs % FWU_PAGE == 0u && (offs % FWU_SECTOR) + n <= FWU_SECTOR,
          "bad program shape", offs);
     must(in_partner(offs, n), "program outside the partner partition", offs);
-    must(s_state == PS_STANDBY && !s_latch && s_guard == NULL, "program while not quiet", offs);
+    if (offs / FWU_SECTOR == s_lay.other_start / FWU_SECTOR && !all_zero(src, n)) {
+        must(s_state == PS_STANDBY && !s_latch && s_guard == NULL && mock_hw_idle(),
+             "sector 0 image program outside STANDBY", offs);
+    } else {
+        must(((s_state == PS_STANDBY && !s_latch && s_guard == NULL) || s_state == PS_RUNNING)
+             && mock_hw_idle(), "program while unsafe", offs);
+    }
     if (s_nops < sizeof(s_ops) / sizeof(s_ops[0])) s_ops[s_nops++] = (flash_op_t){ 'P', offs };
     uint32_t len = n;
     bool ok = true;
@@ -173,6 +220,7 @@ bool fwu_port_program(uint32_t offs, const uint8_t *src, uint32_t n) {
         }
     }
     for (uint32_t i = 0; i < len; i++) s_flash[offs + i] &= src[i];       // only clears bits
+    if (s_block_after_zero && all_zero(src, n)) s_guard = "Pi 3V3 sensed";
     if (s_flt_mask && s_flt_offs >= offs && s_flt_offs < offs + len) {
         s_flash[s_flt_offs] &= (uint8_t)~s_flt_mask;                    // stuck low, this once
         s_flt_mask = 0u;
@@ -218,6 +266,7 @@ int fwu_port_reboot_update(uint32_t start) {
 void fwu_port_reboot_normal(void) { s_normal_reboots++; s_last_jump = 2; longjmp(s_jmp, 2); }
 
 void fwu_port_log(const char *msg) {
+    if (s_block_on_log && strstr(msg, "rebooting into it")) s_guard = "Pi 3V3 sensed";
     s_last_log = msg;
     const size_t have = strlen(s_logs), n = strlen(msg);
     if (have + n + 2u <= sizeof(s_logs)) {
@@ -279,6 +328,12 @@ static void reset_fixture(void) {
     s_shutdown_reqs = s_on_reqs = 0u;
     s_on_accepts = true;
     s_req_on = s_on_faults = false;
+    s_beam_on = s_detect_armed = s_shot_busy = s_strobe_live = false;
+    s_shot_state = SHOT_IDLE;
+    s_sup_active_id = 0u;
+    s_cache_invalidates = s_wdog_kicks = 0u;
+    s_service_calls = s_trip_on_service = 0u;
+    s_block_after_erase = s_block_after_zero = s_block_on_log = false;
     s_nops = 0u;
     s_stuck_sector = -1;
     s_buy_rc = 0;
@@ -560,8 +615,10 @@ static bool begin_checks(void) {
     CHECK(fwu_begin(1000u, d) == FWU_E_NO_SLOT);
     run_from(PART_A, false);
 
-    _Static_assert(FWU_STAGE_BYTES == 312u * 1024u, "FWU_STAGE_BYTES must be 312 KiB");
-    CHECK(fwu_begin(288u * 1024u + 1u, d) == FWU_OK);
+    _Static_assert(FWU_STAGE_BYTES == 1016u * 1024u, "FWU_STAGE_BYTES must be 1016 KiB");
+    size_t scratch_sz = 0u;
+    CHECK(fwu_scratch(&scratch_sz) != NULL && scratch_sz >= FWU_SECTOR);
+    CHECK(fwu_begin(320u * 1024u + 1u, d) == FWU_OK);
     fwu_abort();
     CHECK(fwu_begin(FWU_STAGE_BYTES, d) == FWU_OK);
     CHECK(status().state == FWU_RECEIVING);
@@ -660,10 +717,12 @@ static bool apply_needs_running(void) {
     return true;
 }
 
-// Nothing is written until STANDBY, the latch read back open, the config guard
-// clear and FWU_INSTALL_QUIET_MS in STANDBY. (The fake flash also refuses.)
+// Sector 0 commit waits until STANDBY, the latch read back open, the config guard
+// clear, hardware idle, and FWU_INSTALL_QUIET_MS in STANDBY. (The fake flash also refuses.)
 static bool install_waits_for_quiet(void) {
     CHECK(stage_and_apply(9000, 2));
+    const unsigned ops_after_stage = s_nops;                     // E0 + E/P 1..2 streamed
+    CHECK(ops_after_stage == 5u && no_image_in_b());
     s_state = PS_SHUTTING_DOWN;
     for (unsigned i = 0; i < 20; i++) fwu_service();
     s_state = PS_STANDBY; s_state_ms = 5000; s_latch = true; s_guard = NULL;
@@ -672,7 +731,7 @@ static bool install_waits_for_quiet(void) {
     for (unsigned i = 0; i < 20; i++) fwu_service();
     s_guard = NULL; s_state_ms = FWU_INSTALL_QUIET_MS - 1u;
     for (unsigned i = 0; i < 20; i++) fwu_service();
-    CHECK(s_nops == 0u);
+    CHECK(s_nops == ops_after_stage);
     CHECK(status().state == FWU_ARMED);
     // STANDBY on its own terms: every other state is refused even with the latch
     // read open, the guard clear and the time served.
@@ -684,16 +743,17 @@ static bool install_waits_for_quiet(void) {
         CHECK(status().state == FWU_ARMED);
     }
     s_state = PS_STANDBY;
-    CHECK(s_nops == 0u);
+    CHECK(s_nops == ops_after_stage);
     s_state_ms = FWU_INSTALL_QUIET_MS;
     fwu_service();
-    CHECK(status().state == FWU_INSTALLING && s_nops == 0u);     // starts next pass
-    CHECK(s_on_reqs == 0u);                                      // never asked during the wait
+    CHECK(status().state == FWU_INSTALLING && s_nops == ops_after_stage);  // commits next pass
+    CHECK(s_on_reqs == 0u);                                                // never asked during wait
     return true;
 }
 
-// Sector 0 is erased first and programmed last; each other sector is erased,
-// programmed and read back; the note is written; the reboot names partition B.
+// Sector 0 is erased first (at UPD_BEGIN) and programmed last (in STANDBY);
+// each other sector is erased, programmed and read back during streaming;
+// the note is written; the reboot names partition B.
 static bool install_order(void) {
     const uint32_t n = 3u * FWU_SECTOR + 100u;                    // 4 sectors
     CHECK(stage_and_apply(n, 2));
@@ -719,54 +779,56 @@ static bool install_order(void) {
     return true;
 }
 
-// Until the last step, partition B holds no image the boot ROM could launch --
-// even if a valid older image was there before.
+// Until the last step (Sector 0 commit in STANDBY), partition B holds no image
+// the boot ROM could launch -- even if a valid older image was there before.
 static bool no_bootable_image_until_last_step(void) {
     // An older, bought image already in B.
     make_image(s_img, 2u * FWU_SECTOR, TYPE_ARM_S, 1, 0, 0x110);
     memcpy(&s_flash[PART_B], s_img, 2u * FWU_SECTOR);
     const uint32_t n = 5u * FWU_SECTOR;
     CHECK(stage_and_apply(n, 3));
+    CHECK(no_image_in_b());
     go_quiet(FWU_INSTALL_QUIET_MS);
     fwu_service();                                               // ARMED -> INSTALLING
-    for (unsigned step = 0; step < 5u; step++) {                 // erase 0, then sectors 1..4
-        fwu_service();
-        CHECK(no_image_in_b());
-    }
+    CHECK(no_image_in_b());
     CHECK(service_until_reboot(5));
     const rom_view_t v = rom_scan_partition(&s_flash[PART_B], PART_SIZE);
     CHECK(v.found && v.trial_only && !v.launchable);              // 1.3, TBYB-flagged
     return true;
 }
 
+// A body-sector verify failure during streaming aborts to IDLE and keeps
+// partner Sector 0 erased (0xFF), never accepting UPD_APPLY.
 static bool install_verify_fails(void) {
-    CHECK(stage_and_apply(4u * FWU_SECTOR, 2));
-    go_quiet(FWU_INSTALL_QUIET_MS);
+    const uint32_t n = 4u * FWU_SECTOR;
+    make_image(s_img, n, TYPE_ARM_S_TBYB, 1, 2, 0x110);
     s_stuck_sector = (int)((PART_B + 2u * FWU_SECTOR) / FWU_SECTOR);
-    CHECK(!service_until_reboot(50));
+    uint32_t v = 0u;
+    CHECK(stage(s_img, n, &v) == FWU_E_FLASH);
     fwu_status_t s = status();
-    CHECK(s.state == FWU_VERIFIED && s.last_error == FWU_E_FLASH);
-    CHECK(s.result == FWU_RESULT_INSTALL_FAILED && s.result_detail == FWU_E_FLASH);
+    CHECK(s.state == FWU_IDLE && s.last_error == FWU_E_FLASH);
     CHECK(no_image_in_b());
-    // Sector 0 was erased already; it is cleared all the same, as after any
-    // failed step (R3-F1): zeros, not the erased 0xFF.
-    for (uint32_t i = 0; i < FWU_SECTOR; i++) CHECK(s_flash[PART_B + i] == 0x00u);
-    // The board shut the Pi down for this: it powered it again, once, from the
-    // same superloop (already a second into STANDBY).
-    CHECK(s_on_reqs == 1u && !s.repower_pending);
+    for (uint32_t i = 0; i < FWU_SECTOR; i++) CHECK(s_flash[PART_B + i] == 0xFFu);
+    CHECK(fwu_apply() == FWU_E_STATE);
     return true;
 }
 
-// Sector 0, written last, is read back too: a bad one means no reboot, and the
-// sector cleared again.
+// Sector 0, written last in STANDBY, is read back too: a bad one means no
+// reboot, Sector 0 cleared to zeros, INSTALL_FAILED, and the Pi repowered.
 static bool install_verify_fails_sector0(void) {
     CHECK(stage_and_apply(4u * FWU_SECTOR, 2));
     go_quiet(FWU_INSTALL_QUIET_MS);
     s_stuck_sector = (int)(PART_B / FWU_SECTOR);
     CHECK(!service_until_reboot(50));
-    CHECK(status().state == FWU_VERIFIED && status().last_error == FWU_E_FLASH);
+    fwu_status_t s = status();
+    CHECK(s.state == FWU_VERIFIED && s.last_error == FWU_E_FLASH);
+    CHECK(s.result == FWU_RESULT_INSTALL_FAILED && s.result_detail == FWU_E_FLASH);
     CHECK(s_reboot_start == 0u);                                 // never rebooted
     CHECK(no_image_in_b());
+    // s_stuck_sector also corrupts zero-programming at +17, so partner_clear()
+    // falls back to erasing Sector 0 to all 0xFF.
+    for (uint32_t i = 0; i < FWU_SECTOR; i++) CHECK(s_flash[PART_B + i] == 0xFFu);
+    CHECK(s_on_reqs == 1u && !s.repower_pending);
     return true;
 }
 
@@ -775,11 +837,9 @@ static bool install_verify_fails_sector0(void) {
 static bool install_interrupted(void) {
     CHECK(stage_and_apply(6u * FWU_SECTOR, 2));
     go_quiet(FWU_INSTALL_QUIET_MS);
-    fwu_service();
-    fwu_service();
-    fwu_service();
+    fwu_service();                                               // ARMED -> INSTALLING
     const unsigned ops = s_nops;
-    CHECK(ops > 0u);
+    CHECK(ops > 0u && status().state == FWU_INSTALLING);
     s_state = PS_POWERING_ON;
     s_latch = true;
     fwu_service();
@@ -798,6 +858,7 @@ static bool install_interrupted(void) {
 // The board never reached STANDBY: the Pi never went down, so nothing is owed.
 static bool arm_timeout(void) {
     CHECK(stage_and_apply(9000, 2));
+    const unsigned ops_after_stage = s_nops;
     s_state = PS_SHUTTING_DOWN;
     s_clock_ms += FWU_ARM_TIMEOUT_MS;
     fwu_service();
@@ -810,7 +871,7 @@ static bool arm_timeout(void) {
     CHECK(!s.repower_pending);
     go_quiet(100000u);
     for (unsigned i = 0; i < 20; i++) fwu_service();
-    CHECK(s_nops == 0u && s_on_reqs == 0u);
+    CHECK(s_nops == ops_after_stage && s_on_reqs == 0u);
     return true;
 }
 
@@ -818,6 +879,7 @@ static bool arm_timeout(void) {
 // it is owed its power.
 static bool arm_timeout_in_standby_repowers(void) {
     CHECK(stage_and_apply(3u * FWU_SECTOR, 1));
+    const unsigned ops_after_stage = s_nops;
     go_quiet(5000u);
     s_guard = "the beam is on";
     passes(5);
@@ -827,7 +889,7 @@ static bool arm_timeout_in_standby_repowers(void) {
     fwu_status_t s = status();
     CHECK(s.state == FWU_VERIFIED && s.last_error == FWU_E_ARM_TIMEOUT);
     CHECK(s.result == FWU_RESULT_INSTALL_FAILED && s.result_detail == FWU_E_ARM_TIMEOUT);
-    CHECK(s_on_reqs == 1u && !s.repower_pending && s_nops == 0u);
+    CHECK(s_on_reqs == 1u && !s.repower_pending && s_nops == ops_after_stage);
     return true;
 }
 
@@ -852,8 +914,7 @@ static bool reboot_refused(void) {
 static bool abort_anytime(void) {
     CHECK(stage_and_apply(6u * FWU_SECTOR, 2));
     go_quiet(FWU_INSTALL_QUIET_MS);
-    fwu_service();
-    fwu_service();
+    fwu_service();                                               // ARMED -> INSTALLING
     const unsigned ops = s_nops;
     CHECK(fwu_abort() == FWU_OK);
     fwu_status_t s = status();
@@ -862,6 +923,8 @@ static bool abort_anytime(void) {
     CHECK(!s.repower_pending);                                   // `upd abort` cancels the power-on
     for (unsigned i = 0; i < 50; i++) fwu_service();
     CHECK(s_nops == ops && s_on_reqs == 0u);
+    s_state = PS_RUNNING;
+    s_latch = true;
     uint8_t d[32] = { 0 };
     CHECK(fwu_begin(100, d) == FWU_OK);
     CHECK(fwu_abort() == FWU_OK && status().state == FWU_IDLE);
@@ -933,18 +996,28 @@ static bool final_header_faults(void) {
         reset_fixture();
         place_running(PART_A, 1);
         const uint32_t outside = outside_partner();
-        CHECK(stage_and_apply(n, 2));
+        make_image(s_img, n, TYPE_ARM_S_TBYB, 1, 2, 0x110);
         // The lowest 1 bit there (a 0 cannot be lost); body bytes are random, so
         // the next byte that has one.
         uint32_t b = at[k];
         while (s_img[b] == 0u) b++;
         CHECK(b < n);
-        s_flt_offs = PART_B + b;
-        s_flt_mask = (uint8_t)(s_img[b] & (uint8_t)(0u - s_img[b]));
-        go_quiet(FWU_INSTALL_QUIET_MS);
-        CHECK(!service_until_reboot(60));
+        if (b < FWU_SECTOR) {
+            CHECK(stage_this_and_apply(n, FWU_VERSION(1, 2)));
+            s_flt_offs = PART_B + b;
+            s_flt_mask = (uint8_t)(s_img[b] & (uint8_t)(0u - s_img[b]));
+            go_quiet(FWU_INSTALL_QUIET_MS);
+            CHECK(!service_until_reboot(60));
+            CHECK(status().result == FWU_RESULT_INSTALL_FAILED);
+        } else {
+            s_flt_offs = PART_B + b;
+            s_flt_mask = (uint8_t)(s_img[b] & (uint8_t)(0u - s_img[b]));
+            uint32_t v = 0u;
+            CHECK(stage(s_img, n, &v) == FWU_E_FLASH);
+            CHECK(status().state == FWU_IDLE);
+        }
         CHECK(s_flt_mask == 0u);
-        CHECK(status().last_error == FWU_E_FLASH && status().result == FWU_RESULT_INSTALL_FAILED);
+        CHECK(status().last_error == FWU_E_FLASH);
         CHECK(no_image_in_b() && rom_pick_normal() == PART_A);
         CHECK(outside_partner() == outside && s_reboot_start == 0u);
     }
@@ -1089,18 +1162,19 @@ static bool two_faults_reported_honestly(void) {
     return true;
 }
 
-// Step 0's erase fails, over an older, bought image in B. The zeros take it out.
+// UPD_BEGIN's Sector 0 erase fails, over an older, bought image in B. The zeros take it out.
 static bool first_erase_fails(void) {
     place_running(PART_A, 1);
     make_image(s_img, 2u * FWU_SECTOR, TYPE_ARM_S, 1, 0, 0x110);
     memcpy(&s_flash[PART_B], s_img, 2u * FWU_SECTOR);
     CHECK(rom_pick_normal() == PART_A);
-    CHECK(stage_and_apply(3u * FWU_SECTOR, 2));
+    make_image(s_img, 3u * FWU_SECTOR, TYPE_ARM_S_TBYB, 1, 2, 0x110);
+    uint8_t d[32];
+    digest(s_img, 3u * FWU_SECTOR, d);
     s_dead_erases_from = 0;
     s_dead_erases_fail = true;
-    go_quiet(FWU_INSTALL_QUIET_MS);
-    CHECK(!service_until_reboot(60));
-    CHECK(status().last_error == FWU_E_FLASH);
+    CHECK(fwu_begin(3u * FWU_SECTOR, d) == FWU_E_FLASH);
+    CHECK(status().state == FWU_IDLE && status().last_error == FWU_E_FLASH);
     CHECK(no_image_in_b() && rom_pick_normal() == PART_A);
     return true;
 }
@@ -1612,12 +1686,13 @@ static bool abort_cancels_repower(void) {
     CHECK(fwu_abort() == FWU_OK);
     CHECK(one_commit > 0u && s_hook_calls == one_commit);
     fwu_test_store_hook = NULL;
+    const unsigned ops_after_abort = s_nops;
     fwu_status_t s = status();
     CHECK(s.result == FWU_RESULT_INSTALL_FAILED && s.result_detail == FWU_E_INTERRUPTED);
     CHECK(!s.repower_pending);
     go_quiet(100000u);
     passes(60);
-    CHECK(s_on_reqs == 0u && s_nops == 0u);
+    CHECK(s_on_reqs == 0u && s_nops == ops_after_abort);
     return true;
 }
 
@@ -1636,14 +1711,15 @@ static bool reset_during_shutdown_repowers(void) {
     return true;
 }
 
-// The same in the middle of an install; and B holds nothing the ROM would launch.
+// The same in the middle of an install (after ARMED->INSTALLING, before Sector 0 commit);
+// B holds nothing the ROM would launch because Sector 0 was erased at UPD_BEGIN.
 static bool reset_during_install_repowers(void) {
     place_running(PART_A, 1);
     CHECK(stage_and_apply(5u * FWU_SECTOR, 2));
     go_quiet(FWU_INSTALL_QUIET_MS);
-    passes(4);                                                   // INSTALLING; sector 0 erased
+    fwu_service();                                               // ARMED -> INSTALLING
     CHECK(status().state == FWU_INSTALLING && s_on_reqs == 0u);
-    CHECK(rom_pick_normal() == PART_A);
+    CHECK(rom_pick_normal() == PART_A && no_image_in_b());
     CHECK(boot_as(PART_A, false) == 0);
     fwu_status_t s = status();
     CHECK(s.result == FWU_RESULT_INSTALL_FAILED && s.result_detail == FWU_E_INTERRUPTED);
@@ -1673,7 +1749,7 @@ static const char *const k_owed[SC__COUNT] = {
 // later reset, as the board runs it.
 static bool scenario(scenario_t sc) {
     place_running(PART_A, 1);
-    if (sc == SC_FLASH_FAILS) s_stuck_sector = (int)((PART_B + FWU_SECTOR) / FWU_SECTOR);
+    if (sc == SC_FLASH_FAILS) s_stuck_sector = (int)(PART_B / FWU_SECTOR);
     CHECK(stage_and_apply(3u * FWU_SECTOR, 1));
     go_quiet(FWU_INSTALL_QUIET_MS);
     if (sc == SC_FLASH_FAILS) {
@@ -2092,6 +2168,410 @@ static bool w1_16_rom_boot_info_error_never_buys_or_settles(void) {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// v1.84: 2 x 4 KiB Deferred-Sector-0 Streaming OTA tests
+// ---------------------------------------------------------------------------
+
+// 1. Streaming OTA happy path: >320 KiB non-4K-multiple tail image (240 B chunks)
+//    AND exact 1,016 KiB (1,040,384 B) max partition image, verifying Sector 0
+//    stays erased until UPD_APPLY in STANDBY, SHA-256 checks s_sec0 + flash,
+//    and 0x1FE000 config_store + 0x000000 partition table are untouched.
+static bool v184_streaming_large_and_max_image(void) {
+    place_running(PART_A, 83);
+    const uint32_t outside0 = outside_partner();
+
+    // fwu_scratch() must provide >= 4096 B when idle.
+    size_t scratch_n = 0u;
+    CHECK(fwu_scratch(&scratch_n) != NULL && scratch_n >= FWU_SECTOR);
+
+    // 340 KiB + 137 B (> 320 KiB, non-4K-multiple tail), streamed in 240 B chunks.
+    const uint32_t n = 340u * 1024u + 137u;
+    make_image(s_img, n, TYPE_ARM_S_TBYB, 1, 84, 0x138);
+    uint8_t d[32];
+    digest(s_img, n, d);
+
+    CHECK(fwu_begin(n, d) == FWU_OK);
+    CHECK(fwu_scratch(NULL) == NULL);
+    CHECK(no_image_in_b());
+    for (uint32_t i = 0; i < FWU_SECTOR; i++) CHECK(s_flash[PART_B + i] == 0xFFu);
+
+    for (uint32_t at = 0; at < n; ) {
+        const uint32_t k = (n - at) < 240u ? (n - at) : 240u;
+        uint32_t next = 0u;
+        CHECK(fwu_data(at, &s_img[at], k, &next) == FWU_OK && next == at + k);
+        at = next;
+        // Partner Sector 0 MUST stay all 0xFF throughout streaming.
+        CHECK(s_flash[PART_B] == 0xFFu && s_flash[PART_B + 0x138u] == 0xFFu);
+    }
+    // Tail sector not yet flushed until UPD_END.
+    const uint32_t full_sectors = n / FWU_SECTOR;
+    CHECK(s_flash[PART_B + full_sectors * FWU_SECTOR] == 0xFFu);
+
+    s_cache_invalidates = 0u;
+    s_wdog_kicks = 0u;
+    uint32_t ver = 0u;
+    CHECK(fwu_end(&ver) == FWU_OK && ver == FWU_VERSION(1, 84));
+    CHECK(status().state == FWU_VERIFIED);
+    CHECK(s_cache_invalidates >= 1u && s_wdog_kicks >= full_sectors);
+    // Still NO bootable image in B until UPD_APPLY + STANDBY!
+    CHECK(no_image_in_b());
+    for (uint32_t i = 0; i < FWU_SECTOR; i++) CHECK(s_flash[PART_B + i] == 0xFFu);
+    // Body [4096..n) + 0xFF tail already landed in partner flash!
+    CHECK(memcmp(&s_flash[PART_B + FWU_SECTOR], &s_img[FWU_SECTOR], n - FWU_SECTOR) == 0);
+    for (uint32_t i = n; i < (full_sectors + 1u) * FWU_SECTOR; i++)
+        CHECK(s_flash[PART_B + i] == 0xFFu);
+
+    CHECK(fwu_apply() == FWU_OK);
+    const unsigned ops_before_standby = s_nops;
+    go_quiet(FWU_INSTALL_QUIET_MS);
+    CHECK(service_until_reboot(10) && s_last_jump == 1 && s_reboot_start == PART_B);
+    // ONLY Sector 0 was programmed in STANDBY (exactly 1 flash op!).
+    CHECK(s_nops == ops_before_standby + 1u);
+    CHECK(s_ops[ops_before_standby].op == 'P' && s_ops[ops_before_standby].offs == PART_B);
+    CHECK(memcmp(&s_flash[PART_B], s_img, n) == 0);
+    CHECK(outside_partner() == outside0);
+
+    // Exact 1,016 KiB (1,040,384 B) max partition image leaves 0x1FE000 config_store untouched.
+    reset_fixture();
+    place_running(PART_A, 83);
+    const uint32_t outside1 = outside_partner();
+    const uint32_t max_n = FWU_STAGE_BYTES;
+    CHECK(fwu_begin(max_n + 1u, d) == FWU_E_SIZE);
+    make_image(s_img, max_n, TYPE_ARM_S_TBYB, 1, 84, 0x138);
+    CHECK(stage_this_and_apply(max_n, FWU_VERSION(1, 84)));
+    CHECK(no_image_in_b());
+    go_quiet(FWU_INSTALL_QUIET_MS);
+    CHECK(service_until_reboot(10) && s_last_jump == 1 && s_reboot_start == PART_B);
+    CHECK(memcmp(&s_flash[PART_B], s_img, max_n) == 0);
+    CHECK(outside_partner() == outside1);
+    for (uint32_t i = 0; i < CFG_SIZE; i++) CHECK(s_flash[CFG_START + i] == 0xC3u);
+    return true;
+}
+
+// 2. Mid-stream abort, bad SHA-256, and post-write partner flash corruption all
+//    leave partner Sector 0 erased (unbootable) and refuse UPD_APPLY.
+static bool v184_midstream_abort_and_bad_sha_keep_s0_erased(void) {
+    place_running(PART_A, 83);
+    // Pre-populate partner B with an older bought image that MUST be erased at UPD_BEGIN.
+    make_image(s_img, 2u * FWU_SECTOR, TYPE_ARM_S, 1, 82, 0x110);
+    memcpy(&s_flash[PART_B], s_img, 2u * FWU_SECTOR);
+    CHECK(rom_scan_partition(&s_flash[PART_B], PART_SIZE).launchable);
+
+    // (a) Mid-stream abort after writing sectors 1..2: Sector 0 stays erased, APPLY refused.
+    const uint32_t n = 5u * FWU_SECTOR + 55u;
+    make_image(s_img, n, TYPE_ARM_S_TBYB, 1, 84, 0x110);
+    uint8_t d[32];
+    digest(s_img, n, d);
+    CHECK(fwu_begin(n, d) == FWU_OK);
+    CHECK(no_image_in_b());
+    uint32_t next = 0u;
+    CHECK(fwu_data(0u, s_img, 3u * FWU_SECTOR, &next) == FWU_OK && next == 3u * FWU_SECTOR);
+    CHECK(fwu_abort() == FWU_OK);
+    CHECK(status().state == FWU_IDLE);
+    CHECK(no_image_in_b() && rom_pick_normal() == PART_A);
+    for (uint32_t i = 0; i < FWU_SECTOR; i++) CHECK(s_flash[PART_B + i] == 0xFFu);
+    CHECK(fwu_apply() == FWU_E_STATE);
+
+    // (b) Bad SHA-256 digest: UPD_END fails, drops to IDLE, Sector 0 stays 0xFF, APPLY refused.
+    uint8_t bad_d[32];
+    memcpy(bad_d, d, 32u);
+    bad_d[31] ^= 0x80u;
+    CHECK(fwu_begin(n, bad_d) == FWU_OK);
+    CHECK(fwu_data(0u, s_img, n, &next) == FWU_OK && next == n);
+    uint32_t ver = 0u;
+    CHECK(fwu_end(&ver) == FWU_E_DIGEST);
+    CHECK(status().state == FWU_IDLE && status().last_error == FWU_E_DIGEST);
+    CHECK(no_image_in_b() && rom_pick_normal() == PART_A);
+    for (uint32_t i = 0; i < FWU_SECTOR; i++) CHECK(s_flash[PART_B + i] == 0xFFu);
+    CHECK(fwu_apply() == FWU_E_STATE);
+
+    // (c) Silent partner flash corruption in Sector 2 before UPD_END: uncached XIP
+    //     SHA-256 catches it and refuses UPD_APPLY!
+    CHECK(fwu_begin(n, d) == FWU_OK);
+    CHECK(fwu_data(0u, s_img, n, &next) == FWU_OK && next == n);
+    s_flash[PART_B + 2u * FWU_SECTOR + 123u] ^= 0x01u;
+    CHECK(fwu_end(&ver) == FWU_E_DIGEST);
+    CHECK(status().state == FWU_IDLE);
+    CHECK(no_image_in_b() && rom_pick_normal() == PART_A);
+    CHECK(fwu_apply() == FWU_E_STATE);
+    return true;
+}
+
+// 3. Strict idle safety gate refuses UPD_BEGIN, UPD_DATA (incl. before sector flush),
+//    UPD_END, UPD_APPLY, and STANDBY install whenever beam/detect/shot/sup/live-strobe
+//    or power state is not safe, with zero flash writes.
+static bool v184_safety_gate_refusals(void) {
+    const uint32_t n = 3u * FWU_SECTOR + 100u;
+    make_image(s_img, n, TYPE_ARM_S_TBYB, 1, 84, 0x110);
+    uint8_t d[32];
+    digest(s_img, n, d);
+
+    // Non-RUNNING power states refuse UPD_BEGIN with FWU_E_POWER and zero flash ops.
+    static const pstate_t bad_ps[] = { PS_STANDBY, PS_POWERING_ON, PS_PI_BOOTING,
+                                       PS_BENCH_RUNNING, PS_SHUTTING_DOWN, PS_FAULT };
+    for (size_t i = 0; i < sizeof(bad_ps) / sizeof(bad_ps[0]); i++) {
+        s_state = bad_ps[i];
+        CHECK(fwu_begin(n, d) == FWU_E_POWER && s_nops == 0u);
+    }
+    s_state = PS_RUNNING;
+
+    // Each active subsystem refuses UPD_BEGIN with FWU_E_BUSY and zero flash ops.
+    for (int gate = 0; gate < 6; gate++) {
+        s_beam_on       = (gate == 0);
+        s_detect_armed  = (gate == 1);
+        s_shot_state    = (gate == 2) ? SHOT_ARMED : SHOT_IDLE;
+        s_shot_busy     = (gate == 3);
+        s_sup_active_id = (gate == 4) ? 7u : 0u;
+        s_strobe_live   = (gate == 5);
+        CHECK(fwu_begin(n, d) == FWU_E_BUSY && s_nops == 0u && status().state == FWU_IDLE);
+    }
+    s_beam_on = s_detect_armed = s_shot_busy = s_strobe_live = false;
+    s_shot_state = SHOT_IDLE; s_sup_active_id = 0u;
+
+    // Start streaming cleanly, advance to just before Sector 1 flush (offset 8000).
+    CHECK(fwu_begin(n, d) == FWU_OK);
+    uint32_t next = 0u;
+    CHECK(fwu_data(0u, s_img, 8000u, &next) == FWU_OK && next == 8000u);
+    const unsigned ops_before = s_nops;
+
+    // Activating any gate right before the Sector 1 flush (8000..8240) refuses UPD_DATA
+    // with FWU_E_BUSY / FWU_E_POWER and performs zero flash ops.
+    for (int gate = 0; gate < 7; gate++) {
+        s_beam_on       = (gate == 0);
+        s_detect_armed  = (gate == 1);
+        s_shot_state    = (gate == 2) ? SHOT_SETTLING : SHOT_IDLE;
+        s_shot_busy     = (gate == 3);
+        s_sup_active_id = (gate == 4) ? 9u : 0u;
+        s_strobe_live   = (gate == 5);
+        s_state         = (gate == 6) ? PS_FAULT : PS_RUNNING;
+        const fwu_err_t want = (gate == 6) ? FWU_E_POWER : FWU_E_BUSY;
+        CHECK(fwu_data(8000u, &s_img[8000u], 240u, &next) == want);
+        CHECK(next == 8000u && s_nops == ops_before);
+    }
+    s_beam_on = s_detect_armed = s_shot_busy = s_strobe_live = false;
+    s_shot_state = SHOT_IDLE; s_sup_active_id = 0u; s_state = PS_RUNNING;
+
+    // Finish streaming the rest of the image, then gate UPD_END right before tail flush.
+    CHECK(fwu_data(8000u, &s_img[8000u], n - 8000u, &next) == FWU_OK && next == n);
+    const unsigned ops_pre_end = s_nops;
+    uint32_t ver = 0u;
+    s_beam_on = true;
+    CHECK(fwu_end(&ver) == FWU_E_BUSY && s_nops == ops_pre_end);
+    s_beam_on = false;
+    s_state = PS_SHUTTING_DOWN;
+    CHECK(fwu_end(&ver) == FWU_E_POWER && s_nops == ops_pre_end);
+    s_state = PS_RUNNING;
+    CHECK(fwu_end(&ver) == FWU_OK && ver == FWU_VERSION(1, 84));
+
+    // Gate UPD_APPLY while busy.
+    s_sup_active_id = 3u;
+    CHECK(fwu_end(&ver) == FWU_E_BUSY);
+    CHECK(fwu_apply() == FWU_E_BUSY && status().state == FWU_VERIFIED && s_shutdown_reqs == 0u);
+    s_sup_active_id = 0u;
+    CHECK(fwu_apply() == FWU_OK && status().state == FWU_ARMED && s_shutdown_reqs == 1u);
+    // Lost-ACK retry after power_fsm_step() entered PS_SHUTTING_DOWN repeats FWU_OK
+    // without a second shutdown request, while still enforcing busy and fault gates.
+    s_state = PS_SHUTTING_DOWN;
+    CHECK(fwu_apply() == FWU_OK && s_shutdown_reqs == 1u && status().repower_pending);
+    s_beam_on = true;
+    CHECK(fwu_apply() == FWU_E_BUSY && s_shutdown_reqs == 1u && status().repower_pending);
+    s_beam_on = false;
+    s_state = PS_FAULT;
+    CHECK(fwu_apply() == FWU_E_POWER && s_shutdown_reqs == 1u && status().repower_pending);
+    s_state = PS_SHUTTING_DOWN;
+
+    // In PS_STANDBY, hardware_idle() also holds off Sector 0 install until idle.
+    const unsigned ops_pre_install = s_nops;
+    go_quiet(FWU_INSTALL_QUIET_MS);
+    s_detect_armed = true;
+    for (int i = 0; i < 5; i++) fwu_service();
+    CHECK(status().state == FWU_ARMED && s_nops == ops_pre_install);
+    s_detect_armed = false;
+    CHECK(service_until_reboot(5) && s_last_jump == 1);
+    return true;
+}
+
+// 4. Duplicate chunk retry idempotency on UPD_DATA across Sector 0, Sector 0->1
+//    straddle, exact Sector 1 flush boundary, Sector 1->2 flush straddle, and tail.
+static bool v184_duplicate_chunk_retries_across_boundaries(void) {
+    const uint32_t n = 3u * FWU_SECTOR + 517u;                    // 12,805 B
+    make_image(s_img, n, TYPE_ARM_S_TBYB, 1, 84, 0x110);
+    uint8_t d[32];
+    digest(s_img, n, d);
+
+    // Idempotent UPD_BEGIN retry: zero duplicate Sector 0 erase.
+    CHECK(fwu_begin(n, d) == FWU_OK);
+    const unsigned ops_after_begin = s_nops;
+    CHECK(ops_after_begin == 1u);
+    CHECK(fwu_begin(n, d) == FWU_OK && s_nops == ops_after_begin);
+
+    // Stream in 240 B chunks, retrying key boundary chunks (including an exact
+    // 4096-boundary alignment chunk) and verifying zero extra flash ops.
+    uint32_t at = 0u;
+    uint32_t next = 0u;
+    while (at < n) {
+        uint32_t k = (n - at) < 240u ? (n - at) : 240u;
+        // Force an exact hit on 8192 (Sector 1 flush boundary) when approaching it.
+        if (at < 8192u && at + k > 8192u) k = 8192u - at;
+        CHECK(fwu_data(at, &s_img[at], k, &next) == FWU_OK && next == at + k);
+        const unsigned ops_now = s_nops;
+
+        // Retry exact same chunk at: inside s_sec0, s_sec0->s_page straddle,
+        // exact Sector 1 flush (from flash), Sector 2 flush straddle (flash+s_page),
+        // and final tail chunk!
+        const bool is_boundary = (at == 240u) || (at < 4096u && at + k > 4096u) ||
+                                 (at + k == 8192u) || (at < 12288u && at + k > 12288u) ||
+                                 (at + k == n);
+        if (is_boundary) {
+            CHECK(fwu_data(at, &s_img[at], k, &next) == FWU_OK && next == at + k);
+            CHECK(s_nops == ops_now);                            // no re-erase / re-program!
+
+            // Corrupted duplicate retry (flip 1st and last byte) MUST be refused.
+            uint8_t bad[240];
+            memcpy(bad, &s_img[at], k);
+            bad[0] ^= 0x01u;
+            CHECK(fwu_data(at, bad, k, &next) == FWU_E_OFFSET && next == at + k);
+            bad[0] ^= 0x01u;
+            bad[k - 1u] ^= 0x80u;
+            CHECK(fwu_data(at, bad, k, &next) == FWU_E_OFFSET && next == at + k);
+            CHECK(s_nops == ops_now);
+        }
+        at = next;
+    }
+
+    uint32_t ver = 0u;
+    CHECK(fwu_end(&ver) == FWU_OK && ver == FWU_VERSION(1, 84));
+    CHECK(fwu_apply() == FWU_OK);
+    go_quiet(FWU_INSTALL_QUIET_MS);
+    CHECK(service_until_reboot(10) && s_last_jump == 1);
+    CHECK(memcmp(&s_flash[PART_B], s_img, n) == 0);
+    return true;
+}
+
+// A sector erase can occupy a whole power-monitor interval. No following
+// program is allowed on the strength of the check made before that erase.
+static bool v184_gate_between_operations(void) {
+    const uint32_t n = 2u * FWU_SECTOR;
+    make_image(s_img, n, TYPE_ARM_S_TBYB, 1, 84, 0x110);
+    uint8_t d[32];
+    digest(s_img, n, d);
+    CHECK(fwu_begin(n, d) == FWU_OK);
+    s_block_after_erase = true;
+    CHECK(fwu_data(0u, s_img, n, NULL) == FWU_E_BUSY);
+    CHECK(s_nops == 2u && status().state == FWU_IDLE && no_image_in_b());
+
+    reset_fixture();
+    CHECK(fwu_begin(n - 1u, d) == FWU_OK);
+    CHECK(fwu_data(0u, s_img, n - 1u, NULL) == FWU_OK);
+    s_block_after_erase = true;
+    CHECK(fwu_end(NULL) == FWU_E_BUSY && s_nops == 2u && no_image_in_b());
+
+    // Fresh Pi sense changes partway through cleanup: stop, report unsafe.
+    reset_fixture();
+    CHECK(stage_and_apply(n, 84));
+    s_part_prog = 0;
+    s_part_pages = 3u;
+    s_block_after_zero = true;
+    go_quiet(FWU_INSTALL_QUIET_MS);
+    CHECK(!service_until_reboot(5));
+    CHECK(s_s0_progs == 2u && s_s0_erases == 1u && status().result_detail == FWU_E_CLEANUP);
+
+    // The USB log before a reboot can also outlast a fresh Pi-sense check.
+    reset_fixture();
+    CHECK(stage_and_apply(n, 84));
+    s_block_on_log = true;
+    go_quiet(FWU_INSTALL_QUIET_MS);
+    CHECK(!service_until_reboot(5));
+    CHECK(s_reboot_start == 0u && s_s0_progs == 1u && status().result_detail == FWU_E_CLEANUP);
+    return true;
+}
+
+// Feeding the watchdog alone does not run the 5 V monitor. Inject a trip
+// during the full-slot read, not in a final partial sector flush.
+static bool v184_monitor_during_sha(void) {
+    const uint32_t n = PART_SIZE;
+    run_from(PART_B, false);
+    place_running(PART_B, 83);
+    const uint32_t outside = outside_partner();
+    make_image(s_img, n, TYPE_ARM_S_TBYB, 1, 84, 0x138);
+    uint8_t d[32];
+    digest(s_img, n, d);
+    CHECK(fwu_begin(n, d) == FWU_OK);
+    for (uint32_t at = 0u; at < n; at += 240u)
+        CHECK(fwu_data(at, &s_img[at], n - at < 240u ? n - at : 240u, NULL) == FWU_OK);
+    const unsigned ops = s_nops;
+    s_trip_on_service = s_service_calls + 100u;
+    s_wdog_kicks = 0u;
+    CHECK(fwu_end(NULL) == FWU_E_POWER && s_state == PS_FAULT);
+    CHECK(s_wdog_kicks > 0u && s_wdog_kicks < n / FWU_SECTOR);
+    CHECK(s_nops == ops && status().state == FWU_IDLE && fwu_apply() == FWU_E_STATE);
+    CHECK(rom_pick_normal() == PART_B && outside_partner() == outside);
+    return true;
+}
+
+// boardd's reset interlock consumes result/detail, not last_error. Both Pi
+// clients skip ABORT on a refused BEGIN (nothing_staged). An explicit ABORT
+// would cancel a spurious power debt, so also exercise the real no-abort path.
+static bool v184_stream_cleanup_status(void) {
+    uint8_t p[36] = { 0 }, r[LINK_MAX_PAYLOAD];
+    put32le(p, 2u * FWU_SECTOR);
+    for (unsigned abort_first = 0u; abort_first < 2u; ++abort_first) {
+        reset_fixture();
+        place_running(PART_A, 83);
+        make_image(&s_flash[PART_B], 2u * FWU_SECTOR, TYPE_ARM_S, 1, 82, 0x110);
+        s_dead_erases_from = s_dead_progs_from = 0;
+        CHECK(req(LINK_UPD_BEGIN, p, sizeof(p), r) == 5u && r[0] == FWU_E_CLEANUP);
+        CHECK(!status().repower_pending && s_shutdown_reqs == 0u);
+        if (abort_first) {
+            CHECK(req(LINK_UPD_ABORT, NULL, 0, r) == 1u && r[0] == FWU_OK);
+        }
+        CHECK(req(LINK_UPD_STATUS, NULL, 0, r) == 25u && r[1] == FWU_IDLE);
+        CHECK(r[15] == FWU_RESULT_INSTALL_FAILED && r[24] == FWU_E_CLEANUP);
+        CHECK(boot_as(PART_A, false) == 0);
+        CHECK(status().result_detail == FWU_E_CLEANUP && !status().repower_pending);
+        s_state_ms = FWU_REPOWER_DELAY_MS;
+        passes(2u);  // one pass to request power and one for the FSM to act
+        CHECK(s_on_reqs == 0u && s_state == PS_STANDBY && !s_latch);
+    }
+    return true;
+}
+
+static bool v184_sector0_retry_only(void) {
+    CHECK(stage_and_apply(9000u, 84));
+    // Unexplained post-END change: never erase and silently install anyway.
+    s_flash[PART_B + 99u] = 0x7fu;
+    go_quiet(FWU_INSTALL_QUIET_MS);
+    CHECK(!service_until_reboot(5));
+    CHECK(status().result_detail == FWU_E_FLASH && s_s0_erases == 1u);
+    CHECK(all_zero(&s_flash[PART_B], FWU_SECTOR) && no_image_in_b());
+    // A retry may erase a known zero cleanup, but must check the guard again.
+    s_state = PS_RUNNING;
+    s_latch = true;
+    CHECK(fwu_apply() == FWU_OK);
+    go_quiet(FWU_INSTALL_QUIET_MS);
+    s_block_after_erase = true;
+    CHECK(!service_until_reboot(5));
+    CHECK(status().result_detail == FWU_E_INTERRUPTED && s_s0_erases == 2u);
+    CHECK(no_image_in_b());
+
+    reset_fixture();
+    CHECK(stage_and_apply(9000u, 84));
+    s_reboot_rc = -1;
+    go_quiet(FWU_INSTALL_QUIET_MS);
+    CHECK(!service_until_reboot(5) && status().result_detail == FWU_E_REBOOT);
+    CHECK(all_zero(&s_flash[PART_B], FWU_SECTOR));
+    s_reboot_rc = 0;
+    s_state = PS_RUNNING;
+    s_latch = true;
+    CHECK(fwu_apply() == FWU_OK);
+    go_quiet(FWU_INSTALL_QUIET_MS);
+    const unsigned ops = s_nops;
+    CHECK(service_until_reboot(5) && s_last_jump == 1 && s_nops == ops + 2u);
+    CHECK(s_ops[ops].op == 'E' && s_ops[ops + 1u].op == 'P');
+    CHECK(memcmp(&s_flash[PART_B], s_img, 9000u) == 0);
+    return true;
+}
+
 typedef bool (*test_fn)(void);
 typedef struct { const char *name; test_fn fn; } test_case;
 #define TEST(name) { #name, name }
@@ -2120,6 +2600,14 @@ int main(int argc, char **argv) {
         TEST(proto_shapes), TEST(proto_cli_requests), TEST(proto_info_fields), TEST(proto_update_flow),
         TEST(proto5_shot_report),
         TEST(w1_16_rom_boot_info_error_never_buys_or_settles),
+        TEST(v184_streaming_large_and_max_image),
+        TEST(v184_midstream_abort_and_bad_sha_keep_s0_erased),
+        TEST(v184_safety_gate_refusals),
+        TEST(v184_duplicate_chunk_retries_across_boundaries),
+        TEST(v184_gate_between_operations),
+        TEST(v184_monitor_during_sha),
+        TEST(v184_stream_cleanup_status),
+        TEST(v184_sector0_retry_only),
     };
     if (argc != 2) {
         fprintf(stderr, "usage: %s <test>\n", argv[0]);

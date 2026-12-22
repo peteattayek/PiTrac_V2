@@ -102,10 +102,18 @@ typedef enum {
     SHOT_MIC_PAT_WEDGE,     // aperiodic 5-pulse mixed @ 20 m/s (13.4 ms, 1.125 mC)
     SHOT_MIC_PAT_SHORT,     // aperiodic 5-pulse short @ 20 m/s (13.4 ms, 0.45 mC)
     SHOT_MIC_PAT_MIXED,     // aperiodic 5-pulse mixed @ 35 m/s (7.7 ms, 1.125 mC)
-    SHOT_MIC_PAT_PUTTER,    // upstream 6-pulse putter (145 ms, 35 us, 1.89 mC)
+    SHOT_MIC_PAT_PUTTER,    // slow-movie PIV putter (11+1 BG x 15 us) or legacy 6-pulse putter
     SHOT_MIC_PAT_CUSTOM,    // 1.73: explicit validated custom strobe_profile_t
     SHOT_MIC_PAT__COUNT
 } shot_mic_backup_pat_t;
+
+// 1.85 (FW-1): Acoustic trigger detector selector for SHOT_MIC_ONLY.
+typedef enum {
+    SHOT_MIC_DET_AUTO = 0,    // STALTA when mic_backup_pat == SHOT_MIC_PAT_PUTTER, else TRACKER
+    SHOT_MIC_DET_TRACKER = 1, // quiet-RMS rise FSM (detect_mic_tracker)
+    SHOT_MIC_DET_STALTA  = 2, // causal STA/LTA + min_dev live trigger (detect_mic_stalta)
+    SHOT_MIC_DET__COUNT
+} shot_mic_det_t;
 
 #define SHOT_MIC_GRACE_MIN_US          200u
 #define SHOT_MIC_GRACE_MAX_US        25000u // strictly < 30.72 ms ARMED snapshot depth
@@ -209,6 +217,8 @@ const char *shot_trig_source_name(uint8_t s);
 
 const char *shot_mic_mode_name(shot_mic_mode_t m);
 const char *shot_mic_backup_pat_name(shot_mic_backup_pat_t p);
+const char *shot_mic_det_name(shot_mic_det_t d);
+shot_mic_det_t shot_mic_det_effective(void);
 
 // 1.72-D: Hardware-synced dark-garage P6 stereo ready-probe (`shot probe`)
 // and idle ch7 tap-to-wake counter.
@@ -401,6 +411,12 @@ typedef struct {
     uint32_t piv_period_us;    // 4500..25000 us frame cadence (def 11500)
     uint32_t piv_fov_mm;       // 150..600 mm usable FOV travel after P0 (def 340)
     uint32_t piv_pulse_us;     // 5..40 us sharp PIV/movie pulse width (def 10)
+    uint16_t piv_pair2_us;     // 1.85 (FW-2): 0=off or 1000..6000 us second f1 pulse offset (def 0)
+
+    // 1.85 (FW-1): Live STA/LTA trigger knobs for SHOT_MIC_ONLY
+    uint8_t  mic_det;          // 0=auto (stalta for putter), 1=tracker, 2=stalta (def 0)
+    uint16_t mic_stalta_q8;    // 384..8192 Q8.8 onset ratio threshold (def 768 = 3.0x)
+    uint16_t mic_stalta_min_dev;// 8..2000 codes absolute peak floor (def 20)
 } shot_proto_t;
 
 typedef enum {

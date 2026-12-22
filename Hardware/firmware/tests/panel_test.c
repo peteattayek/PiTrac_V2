@@ -10,6 +10,7 @@
 #include "power_fsm.h"
 #include "safe_state.h"
 #include "shot.h"
+#include "strobe.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -27,13 +28,16 @@ static const char *test_name;
 
 #define NPINS 48u
 static struct { gpio_function_t fn; bool out, dir_out; } g_pin[NPINS];
-static uint64_t     g_now_us = 0u;
-static fault_t      g_fault  = FAULT_NONE;
-static pstate_t     g_pstate = PS_RUNNING;
-static uint32_t     g_pelap  = 0u;
-static shot_state_t g_sstate = SHOT_IDLE;
+static uint64_t     g_now_us    = 0u;
+static fault_t      g_fault     = FAULT_NONE;
+static pstate_t     g_pstate    = PS_RUNNING;
+static uint32_t     g_pelap     = 0u;
+static shot_state_t g_sstate    = SHOT_IDLE;
+static bool         g_armed_live = false;
+static uint16_t     g_beam_pm   = 0u;
+static bool         g_cal_act   = false;
 static pwm_hw_t     g_pwm;
-pwm_hw_t           *pwm_hw   = &g_pwm;
+pwm_hw_t           *pwm_hw      = &g_pwm;
 
 absolute_time_t get_absolute_time(void) { return g_now_us; }
 uint32_t        to_ms_since_boot(absolute_time_t t) { return (uint32_t)(t / 1000u); }
@@ -68,93 +72,186 @@ fault_t      fault_current(void) { return g_fault; }
 pstate_t     power_fsm_state(void) { return g_pstate; }
 uint32_t     power_state_elapsed_ms(void) { return g_pelap; }
 shot_state_t shot_state(void) { return g_sstate; }
+bool         shot_armed_live(void) { return g_armed_live; }
+uint16_t     shot_beam_applied_duty_permille(void) { return g_beam_pm; }
+bool         strobe_cal_active(void) { return g_cal_act; }
+
+static uint16_t pwr_pwm_level(void) {
+    const uint slice = pwm_gpio_to_slice_num(PIN_PWR_BTN_LED);
+    const uint chan  = pwm_gpio_to_channel(PIN_PWR_BTN_LED);
+    const uint32_t cc = g_pwm.slice[slice].cc;
+    return (uint16_t)(chan ? (cc >> 16) : (cc & 0xFFFFu));
+}
 
 static bool ready_led_states_and_a7(void) {
     memset(g_pin, 0, sizeof g_pin);
     memset(&g_pwm, 0, sizeof g_pwm);
-    g_now_us = 0u;
-    g_fault  = FAULT_NONE;
-    g_pstate = PS_RUNNING;
-    g_pelap  = 0u;
-    g_sstate = SHOT_IDLE;
+    g_now_us     = 0u;
+    g_fault      = FAULT_NONE;
+    g_pstate     = PS_RUNNING;
+    g_pelap      = 0u;
+    g_sstate     = SHOT_IDLE;
+    g_armed_live = false;
+    g_beam_pm    = 0u;
+    g_cal_act    = false;
 
     panel_init();
-    // A7: GPIO12 MUST stay SIO output (never PWM slice 6A shared with GPIO28).
+    panel_override(-1, -1);
+    panel_force_pattern(-1);
+
+    // A7: GPIO12 MUST stay SIO output OFF (never PWM slice 6A shared with GPIO28).
     CHECK(gpio_get_function(PIN_READY_LED) == GPIO_FUNC_SIO);
     CHECK(gpio_is_dir_out(PIN_READY_LED));
     CHECK(!gpio_get_out_level(PIN_READY_LED));
     CHECK(gpio_get_function(PIN_PWR_BTN_LED) == GPIO_FUNC_PWM);
+    CHECK(pwm_gpio_to_slice_num(PIN_PWR_BTN_LED) == 5u &&
+          pwm_gpio_to_channel(PIN_PWR_BTN_LED) == 1u);
 
-    // 1. SHOT_IDLE: dark by default; follows panel_set_ready().
-    panel_update();
-    CHECK(!gpio_get_out_level(PIN_READY_LED));
-    panel_set_ready(true);
-    panel_update();
-    CHECK(gpio_get_out_level(PIN_READY_LED));
-    panel_set_ready(false);
-    panel_update();
-    CHECK(!gpio_get_out_level(PIN_READY_LED));
-
-    // 2. SHOT_SETTLING: 2 Hz blink (500 ms period, 250 ms ON / 250 ms OFF).
-    g_sstate = SHOT_SETTLING;
-    g_now_us = 0u;
-    panel_update();
-    CHECK(gpio_get_out_level(PIN_READY_LED));
-    g_now_us = 249000u;
-    panel_update();
-    CHECK(gpio_get_out_level(PIN_READY_LED));
-    g_now_us = 250000u;
-    panel_update();
-    CHECK(!gpio_get_out_level(PIN_READY_LED));
-    g_now_us = 499000u;
-    panel_update();
-    CHECK(!gpio_get_out_level(PIN_READY_LED));
-    g_now_us = 500000u;
-    panel_update();
-    CHECK(gpio_get_out_level(PIN_READY_LED));
-
-    // 3. SHOT_ARMED: solid ON across all timestamps.
+    // 1. PS_STANDBY -> OFF (0%) even if fault or armed flags are set.
+    g_pstate = PS_STANDBY;
+    g_fault  = FAULT_SUPPLY_LOST;
     g_sstate = SHOT_ARMED;
-    for (uint32_t ms = 0u; ms < 1000u; ms += 125u) {
-        g_now_us = (uint64_t)ms * 1000u;
-        panel_update();
-        CHECK(gpio_get_out_level(PIN_READY_LED));
+    g_armed_live = true;
+    g_now_us = 50000u;
+    panel_update();
+    CHECK(pwr_pwm_level() == 0u && !gpio_get_out_level(PIN_READY_LED));
+    g_fault = FAULT_NONE;
+    g_sstate = SHOT_IDLE;
+    g_armed_live = false;
+
+    // 2. PS_POWERING_ON / PS_PI_BOOTING / PS_SHUTTING_DOWN -> fast blink (300 ms, 50%).
+    const pstate_t trans[3] = { PS_POWERING_ON, PS_PI_BOOTING, PS_SHUTTING_DOWN };
+    for (int i = 0; i < 3; i++) {
+        g_pstate = trans[i];
+        g_now_us = 0u;       panel_update(); CHECK(pwr_pwm_level() == 1000u);
+        g_now_us = 149000u;  panel_update(); CHECK(pwr_pwm_level() == 1000u);
+        g_now_us = 150000u;  panel_update(); CHECK(pwr_pwm_level() == 0u);
+        g_now_us = 299000u;  panel_update(); CHECK(pwr_pwm_level() == 0u);
+        g_now_us = 300000u;  panel_update(); CHECK(pwr_pwm_level() == 1000u);
+        CHECK(!gpio_get_out_level(PIN_READY_LED));
     }
 
-    // 4. Triggered/in-flight states turn Ready LED off when s_ready == false.
-    g_sstate = SHOT_TRIGGERED;
-    panel_update();
-    CHECK(!gpio_get_out_level(PIN_READY_LED));
-    g_sstate = SHOT_FIRING;
-    panel_update();
+    // 3. PS_RUNNING / PS_BENCH_RUNNING + SHOT_IDLE -> smooth breathing (2500 ms).
+    g_pstate = PS_RUNNING;
+    g_sstate = SHOT_IDLE;
+    g_armed_live = false;
+    g_beam_pm = 0u;
+    g_cal_act = false;
+    g_now_us = 0u;        panel_update(); CHECK(pwr_pwm_level() == 0u);
+    g_now_us = 625000u;   panel_update(); CHECK(pwr_pwm_level() == 500u);
+    g_now_us = 1250000u;  panel_update(); CHECK(pwr_pwm_level() == 1000u);
+    g_now_us = 1875000u;  panel_update(); CHECK(pwr_pwm_level() == 500u);
+    g_now_us = 2500000u;  panel_update(); CHECK(pwr_pwm_level() == 0u);
     CHECK(!gpio_get_out_level(PIN_READY_LED));
 
-    // 5. Any latched fault forces automatic Ready LED OFF even in ARMED/SETTLING/s_ready.
-    g_fault = FAULT_SUPPLY_LOST;
+    // 4. 5% DRY wake standby (SHOT_ARMED, !live, duty <= 100 pm) -> breathing (2500 ms).
     g_sstate = SHOT_ARMED;
-    panel_set_ready(true);
-    g_now_us = 0u;
-    panel_update();
-    CHECK(!gpio_get_out_level(PIN_READY_LED));
-    g_sstate = SHOT_SETTLING;
-    panel_update();
+    g_armed_live = false;
+    g_beam_pm = 50u;
+    g_now_us = 0u;        panel_update(); CHECK(pwr_pwm_level() == 0u);
+    g_now_us = 625000u;   panel_update(); CHECK(pwr_pwm_level() == 500u);
+    g_now_us = 1250000u;  panel_update(); CHECK(pwr_pwm_level() == 1000u);
+    // Exact 10% boundary (100 pm) still breathes; 101 pm (> 10%) goes solid.
+    g_beam_pm = 100u;
+    g_now_us = 0u;        panel_update(); CHECK(pwr_pwm_level() == 0u);
+    g_beam_pm = 101u;
+    g_now_us = 0u;        panel_update(); CHECK(pwr_pwm_level() == 1000u);
+    g_beam_pm = 250u;     // explicit 25% DRY bench session -> solid ON
+    g_now_us = 0u;        panel_update(); CHECK(pwr_pwm_level() == 1000u);
     CHECK(!gpio_get_out_level(PIN_READY_LED));
 
-    // 6. Explicit panel_override() wins over automatic/fault and -1 restores automatic.
+    // 5. SHOT_SETTLING -> slow blink (800 ms, 50% = 1.25 Hz).
+    g_sstate = SHOT_SETTLING;
+    g_armed_live = true;
+    g_beam_pm = 250u;
+    g_cal_act = false;
+    g_now_us = 0u;       panel_update(); CHECK(pwr_pwm_level() == 1000u);
+    g_now_us = 399000u;  panel_update(); CHECK(pwr_pwm_level() == 1000u);
+    g_now_us = 400000u;  panel_update(); CHECK(pwr_pwm_level() == 0u);
+    g_now_us = 799000u;  panel_update(); CHECK(pwr_pwm_level() == 0u);
+    g_now_us = 800000u;  panel_update(); CHECK(pwr_pwm_level() == 1000u);
+    CHECK(!gpio_get_out_level(PIN_READY_LED));
+
+    // 6. strobe_cal_active() while SHOT_IDLE -> slow blink (800 ms, 50%).
+    g_sstate = SHOT_IDLE;
+    g_armed_live = false;
+    g_beam_pm = 0u;
+    g_cal_act = true;
+    g_now_us = 0u;       panel_update(); CHECK(pwr_pwm_level() == 1000u);
+    g_now_us = 400000u;  panel_update(); CHECK(pwr_pwm_level() == 0u);
+    g_now_us = 800000u;  panel_update(); CHECK(pwr_pwm_level() == 1000u);
+    g_cal_act = false;
+
+    // 7. Optical LIVE armed -> solid ON (100%).
+    g_pstate = PS_RUNNING;
+    g_sstate = SHOT_ARMED;
+    g_armed_live = true;
+    g_beam_pm = 250u;
+    for (uint32_t ms = 0u; ms < 1200u; ms += 150u) {
+        g_now_us = (uint64_t)ms * 1000u;
+        panel_update();
+        CHECK(pwr_pwm_level() == 1000u && !gpio_get_out_level(PIN_READY_LED));
+    }
+
+    // 8. MIC_ONLY beam-off LIVE putt mode (shot_armed_live()==true, beam=0) -> solid ON (100%).
+    g_pstate = PS_BENCH_RUNNING;
+    g_sstate = SHOT_ARMED;
+    g_armed_live = true;
+    g_beam_pm = 0u;
+    for (uint32_t ms = 0u; ms < 1200u; ms += 150u) {
+        g_now_us = (uint64_t)ms * 1000u;
+        panel_update();
+        CHECK(pwr_pwm_level() == 1000u && !gpio_get_out_level(PIN_READY_LED));
+    }
+
+    // 9. FAULT (highest active priority over ARMED/SETTLING/cal) -> double-pulse
+    //    (0-120 ms, 240-360 ms per 1200 ms).
+    g_pstate = PS_RUNNING;
+    g_fault  = FAULT_SUPPLY_LOST;
+    g_sstate = SHOT_ARMED;
+    g_armed_live = true;
+    g_cal_act = true;
+    g_now_us = 0u;        panel_update(); CHECK(pwr_pwm_level() == 1000u);
+    g_now_us = 119000u;   panel_update(); CHECK(pwr_pwm_level() == 1000u);
+    g_now_us = 120000u;   panel_update(); CHECK(pwr_pwm_level() == 0u);
+    g_now_us = 239000u;   panel_update(); CHECK(pwr_pwm_level() == 0u);
+    g_now_us = 240000u;   panel_update(); CHECK(pwr_pwm_level() == 1000u);
+    g_now_us = 359000u;   panel_update(); CHECK(pwr_pwm_level() == 1000u);
+    g_now_us = 360000u;   panel_update(); CHECK(pwr_pwm_level() == 0u);
+    g_now_us = 1199000u;  panel_update(); CHECK(pwr_pwm_level() == 0u);
+    g_now_us = 1200000u;  panel_update(); CHECK(pwr_pwm_level() == 1000u);
+    CHECK(!gpio_get_out_level(PIN_READY_LED));
+
+    // 10. GPIO12 stays strictly SIO OFF even under panel_set_ready(true) & panel_override.
+    g_fault = FAULT_NONE;
+    g_cal_act = false;
+    panel_set_ready(true);
     panel_override(-2, 100);
     panel_update();
-    CHECK(gpio_get_out_level(PIN_READY_LED));
-    g_fault = FAULT_NONE;
-    g_sstate = SHOT_ARMED;
-    panel_override(-2, 0);
-    panel_update();
     CHECK(!gpio_get_out_level(PIN_READY_LED));
-    panel_override(-2, -1);
-    panel_set_ready(false);
-    panel_update();
-    CHECK(gpio_get_out_level(PIN_READY_LED));
+    CHECK(gpio_get_function(PIN_READY_LED) == GPIO_FUNC_SIO);
 
-    // A7 invariant still intact after all transitions.
+    // Explicit PWR brightness override still works and -1 returns to auto.
+    panel_override(42, -1);
+    panel_update();
+    CHECK(pwr_pwm_level() == 420u && !gpio_get_out_level(PIN_READY_LED));
+    // A forgotten bench override must not hide standby or a latched fault.
+    g_pstate = PS_STANDBY;
+    panel_update();
+    CHECK(pwr_pwm_level() == 0u);
+    g_pstate = PS_BENCH_RUNNING;
+    g_fault = FAULT_SUPPLY_LOST;
+    panel_update();
+    CHECK(pwr_pwm_level() == 1000u);
+    panel_force_pattern(PANEL_PAT_RUNNING);
+    g_now_us = 1350000u;
+    panel_update();
+    CHECK(pwr_pwm_level() == 0u);
+    panel_force_pattern(-1);
+    g_fault = FAULT_NONE;
+    panel_override(-1, -1);
+    panel_update();
+    CHECK(pwr_pwm_level() == 1000u && !gpio_get_out_level(PIN_READY_LED));
     CHECK(gpio_get_function(PIN_READY_LED) == GPIO_FUNC_SIO);
     return true;
 }

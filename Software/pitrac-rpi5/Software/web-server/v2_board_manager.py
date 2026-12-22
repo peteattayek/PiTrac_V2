@@ -27,7 +27,112 @@ DEFAULT_OTA_IMAGE_DIRS = (
     "/var/lib/pitrac/ota_images",
     "/usr/lib/pitrac/boardd/ota_images",
 )
-MAX_OTA_IMAGE_BYTES = 512 * 1024
+MAX_OTA_IMAGE_BYTES = 1016 * 1024  # 1,016 KiB (1,040,384 B: RP2354B A/B slot minus 8 KiB config_store)
+
+PIV_PERIOD_MIN_US = 4500
+PIV_PERIOD_MAX_US = 25000
+PIV_PERIOD_DEFAULT_US = 11500
+BEAM_PATH_MIN_MM = 0.01
+BEAM_PATH_MAX_MM = 1000.0
+BEAM_PATH_DEFAULT_MM = 38.0
+TARGET_A_DEFAULT = 9.0
+STROBE_CAL_REUSE_TOL_A = 0.05
+STROBE_CAL_WARM_REARM_TOL_A = 0.10
+
+_UNSET = object()
+
+
+def recommended_piv_period_us_for_roi_height(roi_h: int) -> int:
+    """Return recommended FW 1.82 PIV frame period (us) for Mira220 vertical ROI height.
+
+    Mirrors pitrac_boardd.daemon.recommended_piv_period_us_for_roi_height:
+      1400 -> 11500, 1000 -> 8350, 900 -> 7550, 64 -> 4500.
+    """
+    if type(roi_h) is not int or roi_h < 64 or roi_h > 1400 or (roi_h % 4) != 0:
+        raise ValueError("roi_h must be an integer in [64, 1400] divisible by 4")
+    raw_us = (5000 + 95 * roi_h + 11) // 12
+    rounded_us = ((raw_us + 49) // 50) * 50
+    return max(PIV_PERIOD_MIN_US, min(PIV_PERIOD_MAX_US, rounded_us))
+
+
+def is_in_ram_strobe_cal_valid(
+    strobe_cal: Any,
+    target_amps: float,
+    *,
+    tolerance_amps: float = STROBE_CAL_REUSE_TOL_A,
+) -> bool:
+    """Return True iff Board 5 status reports a valid, confirmed, live-ready calibration for target_amps."""
+    if not isinstance(strobe_cal, dict):
+        return False
+    if strobe_cal.get("confirm_ok") is not True:
+        return False
+    if strobe_cal.get("ready_for_live_shot") is not True or strobe_cal.get("live_armed") is not True:
+        return False
+    raw_cal_a = strobe_cal.get("target_a")
+    if raw_cal_a is None:
+        raw_cal_a = strobe_cal.get("cal_target_a")
+    if isinstance(raw_cal_a, bool) or raw_cal_a is None:
+        return False
+    try:
+        cal_a = float(raw_cal_a)
+        req_a = float(target_amps)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(cal_a) and math.isfinite(req_a)):
+        return False
+    return (2.0 <= req_a <= 9.0 and 0.0 <= tolerance_amps <= STROBE_CAL_REUSE_TOL_A
+            and abs(cal_a - req_a) <= (tolerance_amps + 1e-9))
+
+
+def is_same_boot_strobe_cal_warm_eligible(
+    status: Any,
+    target_amps: float,
+    *,
+    tolerance_amps: float = STROBE_CAL_WARM_REARM_TOL_A,
+) -> bool:
+    """Return True iff boardd status confirms a valid same-boot confirmed strobe_cal for warm re-arm."""
+    if not isinstance(status, dict):
+        return False
+    if status.get("reachable") is not True or status.get("stale") is True:
+        return False
+    if status.get("power_state") != "RUNNING" or status.get("fault_code") != 0:
+        return False
+    gates = status.get("gates")
+    if isinstance(gates, dict) and gates.get("reconcile_required") is True:
+        return False
+    strobe_cal = status.get("strobe_cal")
+    if not isinstance(strobe_cal, dict):
+        return False
+    if strobe_cal.get("valid") is not True or strobe_cal.get("confirm_ok") is not True:
+        return False
+    raw_lvl = strobe_cal.get("level")
+    if type(raw_lvl) is not int or raw_lvl <= 0:
+        return False
+    caps = status.get("capabilities")
+    cap_boot = caps.get("boot_session_id") if isinstance(caps, dict) else None
+    sup = status.get("sup_status")
+    if type(cap_boot) is not int or cap_boot <= 0 or strobe_cal.get("boot_session_id") != cap_boot:
+        return False
+    if not isinstance(sup, dict) or sup.get("boot_session_id") != cap_boot or sup.get("fault_code") != 0:
+        return False
+    raw_cal_a = strobe_cal.get("target_a")
+    if raw_cal_a is None:
+        raw_cal_a = strobe_cal.get("cal_target_a")
+    if isinstance(raw_cal_a, bool) or raw_cal_a is None:
+        return False
+    try:
+        cal_a = float(raw_cal_a)
+        req_a = float(target_amps)
+    except (TypeError, ValueError):
+        return False
+    if not (math.isfinite(cal_a) and math.isfinite(req_a)):
+        return False
+    return (
+        2.0 <= cal_a <= 9.0
+        and 2.0 <= req_a <= 9.0
+        and 0.0 <= tolerance_amps <= STROBE_CAL_WARM_REARM_TOL_A
+        and abs(cal_a - req_a) <= (tolerance_amps + 1e-9)
+    )
 
 ALLOWED_DIAGNOSTICS: Dict[str, str] = {
     "id": "id",
@@ -132,6 +237,7 @@ def _parse_strobe_cal_result(text: str) -> Dict[str, Any]:
         and "cal failed" not in text.lower()
     ):
         out["solved"] = True
+    out["confirm_ok"] = out["solved"]
     return out
 
 
@@ -297,6 +403,7 @@ class V2BoardManager:
             "capabilities": status.get("capabilities", {}),
             "power_state": status.get("power_state", "UNREACHABLE"),
             "fault": status.get("fault", "UNKNOWN"),
+            "strobe_cal": status.get("strobe_cal"),
         }
 
     def get_info(self) -> Dict[str, Any]:
@@ -422,6 +529,78 @@ class V2BoardManager:
         """Verify pending continuous LIVE session is disarmed if no LM lease owns it."""
         return self._call("disarm_live_session")
 
+    def sync_optical_timing(
+        self,
+        *,
+        piv_period_us: Any = _UNSET,
+        beam_path_mm: Any = _UNSET,
+        roi_height: Optional[int] = None,
+        apply_now: bool = True,
+    ) -> Dict[str, Any]:
+        """Sync persisted piv_period_us (None = ROI auto) and beam_path_mm to pitrac-boardd."""
+        params: Dict[str, Any] = {"apply_now": bool(apply_now)}
+        if roi_height is not None:
+            try:
+                recommended_piv_period_us_for_roi_height(roi_height)
+            except ValueError as exc:
+                return {"ok": False, "error": "INVALID_PARAMS", "message": str(exc)}
+            params["roi_height"] = roi_height
+        if piv_period_us is not _UNSET:
+            if piv_period_us is not None and (
+                type(piv_period_us) is not int
+                or not (PIV_PERIOD_MIN_US <= piv_period_us <= PIV_PERIOD_MAX_US)
+            ):
+                return {
+                    "ok": False,
+                    "error": "INVALID_PARAMS",
+                    "message": f"piv_period_us must be None or integer {PIV_PERIOD_MIN_US}..{PIV_PERIOD_MAX_US}",
+                }
+            params["piv_period_us"] = piv_period_us
+        if beam_path_mm is not _UNSET:
+            if beam_path_mm is not None:
+                if isinstance(beam_path_mm, bool):
+                    return {"ok": False, "error": "INVALID_PARAMS", "message": "beam_path_mm must be finite 0.01..1000.0"}
+                try:
+                    bp_f = float(beam_path_mm)
+                except (TypeError, ValueError, OverflowError):
+                    return {"ok": False, "error": "INVALID_PARAMS", "message": "beam_path_mm must be finite 0.01..1000.0"}
+                if not math.isfinite(bp_f) or not (BEAM_PATH_MIN_MM <= bp_f <= BEAM_PATH_MAX_MM):
+                    return {"ok": False, "error": "INVALID_PARAMS", "message": "beam_path_mm must be finite 0.01..1000.0"}
+                params["beam_path_mm"] = round(bp_f, 2)
+            else:
+                params["beam_path_mm"] = None
+        return self._call("sync_optical_timing", params)
+
+    def try_reuse_live_session(
+        self,
+        *,
+        confirm_continuous_live: bool = False,
+        target_amps: float = 9.0,
+        piv_period_us: Any = _UNSET,
+        beam_path_mm: Optional[float] = None,
+        roi_height: Optional[int] = None,
+        tolerance_amps: float = STROBE_CAL_REUSE_TOL_A,
+    ) -> Dict[str, Any]:
+        """Reuse a valid in-RAM Board 5 strobe calibration when confirm_ok matches target_amps."""
+        if confirm_continuous_live is not True:
+            return {
+                "ok": False,
+                "error": "CONFIRMATION_REQUIRED",
+                "message": "confirm_continuous_live=true required",
+            }
+        params: Dict[str, Any] = {
+            "confirm_continuous_live": True,
+            "target_amps": target_amps,
+            "tolerance_amps": tolerance_amps,
+        }
+        if roi_height is not None:
+            params["roi_height"] = roi_height
+        if piv_period_us is not _UNSET:
+            params["piv_period_us"] = piv_period_us
+        if beam_path_mm is not None:
+            params["beam_path_mm"] = beam_path_mm
+        return self._call("reuse_live_session", params)
+
     def configure_optical_pilot(
         self,
         *,
@@ -432,6 +611,7 @@ class V2BoardManager:
         short_width_us: Optional[int] = None,
         short_count: Optional[int] = None,
         piv_period_us: Optional[int] = None,
+        auto_piv_roi_height: Optional[int] = None,
         timeout_sec: float = 25.0,
     ) -> Dict[str, Any]:
         """Configure OPTICAL_ONLY RAM detection settings on one SUPERVISED_CAL lease."""
@@ -502,6 +682,8 @@ class V2BoardManager:
                     params["short_count"] = short_count
                 if piv_period_us is not None:
                     params["piv_period_us"] = piv_period_us
+                if auto_piv_roi_height is not None:
+                    params["auto_piv_roi_height"] = auto_piv_roi_height
                 return self._call_on_socket(sock, "configure_optical_pilot", params)
             finally:
                 try:
@@ -613,6 +795,8 @@ class V2BoardManager:
         step_pause_sec: float = 0.15,
         live_once_id: Optional[str] = None,
         hold_for_live_session: bool = False,
+        warm_rearm: bool = False,
+        stop_requested: Optional[Callable[[], bool]] = None,
     ) -> Dict[str, Any]:
         """Guided 6c 3%-staircase + `strobe cal <A>` on ONE SUPERVISED_CAL lease with verified DRY disarm.
 
@@ -667,7 +851,9 @@ class V2BoardManager:
         sock = self._open_session_socket(timeout_sec=45.0)
         lease_id: Optional[str] = None
         attempted_live_arm = False
+        attempted_live_handover = False
         handed_over = False
+        used_warm_rearm = False
         staircase: List[Dict[str, Any]] = []
         baseline_adc0 = ""
         result: Optional[Dict[str, Any]] = None
@@ -682,7 +868,20 @@ class V2BoardManager:
             if live_once_id is not None and lease_resp["data"].get("live_once") is not True:
                 return {"ok": False, "error": "HANDOVER_UNAVAILABLE", "message": "Daemon did not reserve LM"}
 
+            # Shared FW-3 contract: only skip Python's 3% staircase when warm_rearm=True,
+            # NOT in live_once, and boardd confirms a valid same-boot _last_strobe_cal.
+            if warm_rearm is True and live_once_id is None:
+                st_resp = self._call_on_socket(sock, "get_status", {})
+                if isinstance(st_resp, dict) and st_resp.get("ok") is True:
+                    used_warm_rearm = is_same_boot_strobe_cal_warm_eligible(
+                        st_resp.get("data"),
+                        target_a,
+                        tolerance_amps=STROBE_CAL_WARM_REARM_TOL_A,
+                    )
+
             def run_cli(cmd: str, intent: str, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+                if stop_requested and stop_requested():
+                    raise RuntimeError("Stop LM requested; cancelling calibration")
                 p: Dict[str, Any] = {"command": cmd, "intent": intent}
                 if extra:
                     p.update(extra)
@@ -750,99 +949,102 @@ class V2BoardManager:
             ):
                 result = {"ok": False, "error": "ARM_FAILED", "message": arm_out.strip() or str(r_arm)}
             else:
-                last_amps = 0.0
-                max_measured_amps = 0.0
-                prev_pct = -1
                 aborted = False
-                for pct in range(0, ceil_pct + 1, 3):
-                    extra: Dict[str, Any] = {}
-                    # Enforce daemon open-load check when stepping PAST an already-pulsed >= 30% step
-                    if prev_pct >= 30:
-                        extra["gate_percent"] = float(prev_pct)
-                        extra["measured_peak_amps"] = last_amps
-                    r_g = run_cli(f"strobe gate {pct}", "web_strobe_cal_gate", extra)
-                    g_data = r_g.get("data") if isinstance(r_g, dict) else {}
-                    out_g = str((g_data or {}).get("output", str(r_g)))
-                    if (
-                        not r_g.get("ok")
-                        or (g_data or {}).get("status", 1) != 0
-                        or (g_data or {}).get("outcome", "done") != "done"
-                        or "REFUSED" in out_g
-                        or "ERR:" in out_g
-                    ):
-                        result = {
-                            "ok": False,
-                            "error": "STAIRCASE_STOPPED",
-                            "message": out_g.strip(),
-                            "baseline_adc0": baseline_adc0,
-                            "staircase": staircase,
-                        }
-                        aborted = True
-                        break
-                    if step_pause_sec > 0:
-                        time.sleep(min(step_pause_sec, 0.25))
-                    r_p = run_cli("strobe pulse 20", "web_strobe_cal_pulse")
-                    p_data = r_p.get("data") if isinstance(r_p, dict) else {}
-                    out_p = str((p_data or {}).get("output", str(r_p)))
-                    if (
-                        not r_p.get("ok")
-                        or (p_data or {}).get("status", 1) != 0
-                        or (p_data or {}).get("outcome", "done") != "done"
-                        or any(b in out_p for b in _PULSE_GUARD_MARKERS)
-                    ):
-                        result = {
-                            "ok": False,
-                            "error": "FIRMWARE_GUARD",
-                            "message": out_p.strip(),
-                            "baseline_adc0": baseline_adc0,
-                            "staircase": staircase,
-                        }
-                        aborted = True
-                        break
-                    parsed = _parse_strobe_amps(out_p)
-                    pl_a = parsed["plateau_amps"]
-                    staircase.append(
-                        {
-                            "gate_percent": pct,
-                            "plateau_amps": pl_a,
-                            "peak_amps": parsed["peak_amps"],
-                            "charge_mc": parsed["charge_mc"],
-                        }
-                    )
-                    prev_pct = pct
-                    if pl_a is not None:
-                        last_amps = pl_a
-                        if pl_a > max_measured_amps:
-                            max_measured_amps = pl_a
-                    # Hard 30% open-load stop evaluated AFTER pulsing 30%!
-                    if pct >= 30 and (pl_a is None or pl_a < 0.1):
-                        result = {
-                            "ok": False,
-                            "error": "OPEN_LOAD_STOP",
-                            "message": f"Hard 30% open-load stop at {pct}% ({pl_a} A < 0.1 A).",
-                            "baseline_adc0": baseline_adc0,
-                            "staircase": staircase,
-                        }
-                        aborted = True
-                        break
-                    if pl_a is not None and pl_a >= target_a:
-                        break
+                if not used_warm_rearm:
+                    last_amps = 0.0
+                    max_measured_amps = 0.0
+                    prev_pct = -1
+                    for pct in range(0, ceil_pct + 1, 3):
+                        extra: Dict[str, Any] = {}
+                        # Enforce daemon open-load check when stepping PAST an already-pulsed >= 30% step
+                        if prev_pct >= 30:
+                            extra["gate_percent"] = float(prev_pct)
+                            extra["measured_peak_amps"] = last_amps
+                        r_g = run_cli(f"strobe gate {pct}", "web_strobe_cal_gate", extra)
+                        g_data = r_g.get("data") if isinstance(r_g, dict) else {}
+                        out_g = str((g_data or {}).get("output", str(r_g)))
+                        if (
+                            not r_g.get("ok")
+                            or (g_data or {}).get("status", 1) != 0
+                            or (g_data or {}).get("outcome", "done") != "done"
+                            or "REFUSED" in out_g
+                            or "ERR:" in out_g
+                        ):
+                            result = {
+                                "ok": False,
+                                "error": "STAIRCASE_STOPPED",
+                                "message": out_g.strip(),
+                                "baseline_adc0": baseline_adc0,
+                                "staircase": staircase,
+                            }
+                            aborted = True
+                            break
+                        if step_pause_sec > 0:
+                            time.sleep(min(step_pause_sec, 0.25))
+                        r_p = run_cli("strobe pulse 20", "web_strobe_cal_pulse")
+                        p_data = r_p.get("data") if isinstance(r_p, dict) else {}
+                        out_p = str((p_data or {}).get("output", str(r_p)))
+                        if (
+                            not r_p.get("ok")
+                            or (p_data or {}).get("status", 1) != 0
+                            or (p_data or {}).get("outcome", "done") != "done"
+                            or any(b in out_p for b in _PULSE_GUARD_MARKERS)
+                        ):
+                            result = {
+                                "ok": False,
+                                "error": "FIRMWARE_GUARD",
+                                "message": out_p.strip(),
+                                "baseline_adc0": baseline_adc0,
+                                "staircase": staircase,
+                            }
+                            aborted = True
+                            break
+                        parsed = _parse_strobe_amps(out_p)
+                        pl_a = parsed["plateau_amps"]
+                        staircase.append(
+                            {
+                                "gate_percent": pct,
+                                "plateau_amps": pl_a,
+                                "peak_amps": parsed["peak_amps"],
+                                "charge_mc": parsed["charge_mc"],
+                            }
+                        )
+                        prev_pct = pct
+                        if pl_a is not None:
+                            last_amps = pl_a
+                            if pl_a > max_measured_amps:
+                                max_measured_amps = pl_a
+                        # Hard 30% open-load stop evaluated AFTER pulsing 30%!
+                        if pct >= 30 and (pl_a is None or pl_a < 0.1):
+                            result = {
+                                "ok": False,
+                                "error": "OPEN_LOAD_STOP",
+                                "message": f"Hard 30% open-load stop at {pct}% ({pl_a} A < 0.1 A).",
+                                "baseline_adc0": baseline_adc0,
+                                "staircase": staircase,
+                            }
+                            aborted = True
+                            break
+                        if pl_a is not None and pl_a >= target_a:
+                            break
 
-                if not aborted and max_measured_amps < 0.1:
-                    result = {
-                        "ok": False,
-                        "error": "NO_LOAD_PROOF",
-                        "message": (
-                            f"Staircase ended at {prev_pct}% without positive LED load proof "
-                            f"(max measured {max_measured_amps:.3f} A < 0.10 A); refusing to run strobe cal."
-                        ),
-                        "baseline_adc0": baseline_adc0,
-                        "staircase": staircase,
-                    }
-                    aborted = True
+                    if not aborted and max_measured_amps < 0.1:
+                        result = {
+                            "ok": False,
+                            "error": "NO_LOAD_PROOF",
+                            "message": (
+                                f"Staircase ended at {prev_pct}% without positive LED load proof "
+                                f"(max measured {max_measured_amps:.3f} A < 0.10 A); refusing to run strobe cal."
+                            ),
+                            "baseline_adc0": baseline_adc0,
+                            "staircase": staircase,
+                        }
+                        aborted = True
 
                 if not aborted:
-                    r_cal = run_cli(f"strobe cal {target_a:.1f}", "web_strobe_cal_solve")
+                    cal_extra = {"warm_rearm": True} if used_warm_rearm else None
+                    cal_intent = "web_strobe_cal_solve_warm" if used_warm_rearm else "web_strobe_cal_solve"
+                    r_cal = run_cli(f"strobe cal {target_a:.1f}", cal_intent, cal_extra)
                     cal_data = r_cal.get("data") if isinstance(r_cal, dict) else {}
                     cal_out = str((cal_data or {}).get("output", str(r_cal)))
                     if (
@@ -863,7 +1065,7 @@ class V2BoardManager:
                         cal_parsed = _parse_strobe_cal_result(cal_out)
                         cal_parsed["target_amps"] = target_a
                         cal_parsed["raw_output"] = cal_out.strip()
-                        if cal_parsed.get("solved") is not True:
+                        if cal_parsed.get("solved") is not True or cal_parsed.get("confirm_ok") is not True:
                             result = {
                                 "ok": False,
                                 "error": "CAL_NOT_SOLVED",
@@ -879,6 +1081,7 @@ class V2BoardManager:
                                     "baseline_adc0": baseline_adc0,
                                     "staircase": staircase,
                                     "cal": cal_parsed,
+                                    "warm_rearm": used_warm_rearm,
                                 },
                             }
                             if live_once_id is not None:
@@ -894,6 +1097,9 @@ class V2BoardManager:
                                               "message": handover.get("message") or "Missing handover acknowledgement"}
                             elif hold_for_live_session:
                                 time.sleep(0.2)
+                                if stop_requested and stop_requested():
+                                    raise RuntimeError("Stop LM requested; cancelling LIVE handover")
+                                attempted_live_handover = True
                                 handover = self._call_on_socket(
                                     sock,
                                     "handover_live_session",
@@ -940,6 +1146,18 @@ class V2BoardManager:
                     pass
             if sock is not None:
                 sock.close()
+
+            # A lost handover reply can mean boardd has *already* released
+            # SUPERVISED_CAL. The lease-scoped stop above cannot then retire
+            # LIVE. Cancel the unclaimed handover on a fresh connection now.
+            if attempted_live_handover and not handed_over and not disarmed_verified:
+                try:
+                    pending_off = self.disarm_live_session()
+                    disarmed_verified = is_verified_disarm_response(pending_off)
+                    if not disarmed_verified:
+                        disarm_detail = str(pending_off)
+                except Exception as exc:
+                    disarm_detail = str(exc)
 
             if result is not None:
                 if handed_over:

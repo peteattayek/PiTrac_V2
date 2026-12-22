@@ -259,9 +259,15 @@ pitrac-link update pitrac.bin        # build/pitrac.bin (or build/pitrac.uf2) fr
    board's update state first: if the board already holds an update -- receiving, verified,
    armed or installing -- it stops there, sends none of the image and drops nothing, since
    that update is not this run's (`pitrac-link upd-status` shows it, `pitrac-link abort`
-   drops it). 1.20 could drop such an update (V120-F1). Then it sends the image in 240-byte
-   chunks into the board's RAM (312 KB at most as of 1.64; 288 KB on earlier images; ~3–4 s for a 220–285 KB image), and the board checks
-   its SHA-256 and the image's header. With one actual producer, the board may hold
+   drops it). 1.20 could drop such an update (V120-F1). **The running version controls
+   staging.** Through 1.83 it stages in RAM (312 KiB from 1.64, previously 288 KiB).
+   From 1.84 it requires RUNNING and idle hardware (beam off, detector, shot and live
+   strobe disarmed, no supervised session). **BEGIN erases the partner's boot sector.
+   Even an aborted transfer loses that fallback.** The tool asks before BEGIN on these
+   boards; `--yes` skips both questions. The running partition is untouched. The board
+   accepts up to 1,016 KiB in 240-byte chunks, holding sector 0 in RAM and streaming
+   the remainder to partner flash. END checks the SHA-256 against RAM and flash,
+   and checks the image header. With one actual producer, the board may hold
    this run's staging after BEGIN, or nothing (a cut frame, reset or USB abort).
    A stop, a 'no', a transfer failure or refused APPLY may trigger cleanup. If **any**
    APPLY attempt may have gone out and no conclusive answer was heard, nothing is
@@ -273,8 +279,8 @@ pitrac-link update pitrac.bin        # build/pitrac.bin (or build/pitrac.uf2) fr
    Then the board shuts this Pi down the normal way, through J8.37, and the tool also runs
    `systemctl poweroff`, before it prints anything (image 1.20): a terminal or pipe that does
    not take its output cannot hold the request up. `--no-poweroff` leaves it to the board.
-3. With the Pi off and the latch open, the board writes the image into its **other** A/B flash
-   partition, a sector at a time, reading each back, and reboots into it **on trial**.
+3. With the Pi off and the latch open, the board finishes the **other** A/B flash
+   partition (from 1.84 only sector 0 remains), verifies it and reboots into it **on trial**.
 4. The new image checks itself and buys itself (the boot ROM's "try before you buy"), then powers
    this Pi back on. If it never buys itself -- it crashed, hung, or failed its check -- the boot
    ROM runs the previous image again after at most 16.7 s, and that image powers the Pi back on.
@@ -286,11 +292,11 @@ pitrac-link update pitrac.bin        # build/pitrac.bin (or build/pitrac.uf2) fr
    - `ROLLED BACK`: the new image never bought itself, and why;
    - `INSTALL FAILED`: the install did not finish, and why.
 
-**`INSTALL FAILED ... CLEANUP`** means the board could not clear a failed install. Its other
+**`INSTALL FAILED ... CLEANUP`** means the board could not prove the partner clear,
+including a cleanup stopped by a safety gate during staging. Its other
 partition may hold an image that a reset would launch without a trial.
 - Do not reset or power-cycle the board, except into BOOTSEL to reflash it over USB
   ([`BENCH_P8_PI.md`](../BENCH_P8_PI.md) §8.9).
-- It needs flash that refuses both programming and erasing, so expect never to see it.
 
 Before the first update, each board needs its partition table, once, over USB
 ([`BENCH_P8_PI.md`](../BENCH_P8_PI.md) §8.7). Without it the board answers `NO_SLOT`.

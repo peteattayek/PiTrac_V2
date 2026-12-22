@@ -136,7 +136,8 @@ if(PITRAC_PIOASM)
             OUTPUT ${pio_gen}/fsm_guards_extract.c
             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_LIST_DIR}/extract_functions.py
                     ${pio_gen}/fsm_guards_extract.c
-                    ${CMAKE_CURRENT_LIST_DIR}/../src/cli.c reset_guard_ok,reset_still_ok,cmd_reset,cmd_bootsel,pi_power_now,pi_rule_admits,cmd_off,cmd_forceoff,cmd_fault
+                    ${CMAKE_CURRENT_LIST_DIR}/../src/cli.c
+                    "reset_guard_ok,reset_still_ok,cmd_reset,cmd_bootsel,pi_power_now,pi_rule_admits,cmd_off,cmd_forceoff,cmd_fault,parse_float,parse_float_in,gate_dac_volts,gate_pct,gate_tp3_volts,coverage_residual,print_coverage,print_live_meas,live_status,$s_live_exit_shown,live_exit_ack,print_live_ended,cal_report,sup_cal_handle_failure,cmd_strobe_cal"
                     ${CMAKE_CURRENT_LIST_DIR}/../src/config_store.c
                     cfg_save_blocked_reason,cfg_save_unblock_hint
             DEPENDS ${CMAKE_CURRENT_LIST_DIR}/../src/cli.c
@@ -169,6 +170,8 @@ if(PITRAC_PIOASM)
             pi_power_in_fault
             pi_off_orderly_only
             cal_stop_marked_taken
+            v185_fw3_warm_cal_open_load_and_active
+            v185_fw3_cli_solve
         )
             add_test(NAME fsm.${test} COMMAND strobe_fsm_test ${test})
         endforeach()
@@ -353,6 +356,8 @@ if(PITRAC_PIOASM)
             v174_rev07_custom_cli_and_mic_only_t1a
             v178_cli_stage_timing_and_shot_stat
             v180_cli_dry_frame_args
+            v185_cli_mic_stalta_and_piv_pair2
+            v185_cli_ready_pin_stays_low
         )
             add_test(NAME cliopt.${test} COMMAND cli_optical_test ${test})
         endforeach()
@@ -611,6 +616,9 @@ if(PITRAC_PIOASM)
             v181_short_nonclipped_putt_and_15us_width
             v182_roi_piv_period_cli_interval_and_slow_putt
             v183_schmitt_cmp_piv_fallback_and_passive_stalta_wire
+            v185_fw1_mic_only_stalta_putter_movie
+            v185_fw1_mic_capture_beam_loss
+            v185_fw2_piv_pair2_wire_and_interval
         )
             add_test(NAME shotlive.${test} COMMAND shot_live_test ${test})
         endforeach()
@@ -829,6 +837,14 @@ foreach(test IN ITEMS
     proto_update_flow
     proto5_shot_report
     w1_16_rom_boot_info_error_never_buys_or_settles
+    v184_streaming_large_and_max_image
+    v184_midstream_abort_and_bad_sha_keep_s0_erased
+    v184_safety_gate_refusals
+    v184_duplicate_chunk_retries_across_boundaries
+    v184_gate_between_operations
+    v184_monitor_during_sha
+    v184_stream_cleanup_status
+    v184_sector0_retry_only
 )
     add_test(NAME fwu.${test} COMMAND fw_update_test ${test})
 endforeach()
@@ -874,6 +890,7 @@ foreach(test IN ITEMS
     sensed_pi_blocks_writes
     wp4_shot_cfg_persistence_and_guard
     w1_2_and_w1_13_scale_coalesce_and_tele_crc
+    v185_fw3_cal_hint_and_live_guard
 )
     add_test(NAME cfg.${test} COMMAND config_store_test ${test})
 endforeach()
@@ -971,6 +988,7 @@ foreach(test IN ITEMS
     v161_f1_radix_median_and_descending_plateaus
     w1_3_schedule_matched_load_proof
     f1_near_edge_and_sample_boundary_match
+    v185_fw3_cal_warm_ramp_steps
 )
     add_test(NAME live.${test} COMMAND strobe_live_test ${test})
 endforeach()
@@ -1015,6 +1033,8 @@ foreach(test IN ITEMS
     v173_aperiodic_gaps_force_uniform_and_putter_range
     v180_multiframe_sweep_1_to_80_mps
     v182_roi_piv_period_and_crossovers
+    v185_fw1_multiframe_putter_and_deadzone
+    v185_fw2_piv_pair2_dual_flash
 )
     add_test(NAME profile.${test} COMMAND strobe_profile_test ${test})
 endforeach()
@@ -1062,6 +1082,9 @@ foreach(test IN ITEMS
     v182_retained_half_height
     v183_refine_reject_mask_and_peak_dev
     v183_mic_stalta_click_quiet_and_expiry
+    v184_mic_stalta_near_rail_clipped
+    v185_fw1_mic_stalta_live_trigger
+    v185_fw1_stalta_quiet_boundary
 )
     add_test(NAME dshot.${test} COMMAND detect_shot_test ${test})
 endforeach()

@@ -1951,6 +1951,75 @@ static bool f1_near_edge_and_sample_boundary_match(void) {
     return true;
 }
 
+// 1.85 (FW-3): Safe warm-ramp strobe_cal_next_ex():
+//   - Blind phase steps by 30 (<= 31) and lands strictly on OPEN_LOAD_GATE_MAX (307)
+//   - Warm climb steps by min(25, (H - 15) - level) while amps < 0.65 * target_a
+//   - Switches to fine step 5 immediately when amps >= 0.65 * target_a OR level >= H - 15
+//   - Never exceeds STROBE_LIVE_GATE_STEP_MAX (31), never underflows on low hints
+//   - Preserves OVERSHOOT / NaN / CEILING / cold hint=0 parity
+static bool v185_fw3_cal_warm_ramp_steps(void) {
+    uint16_t nx = 0u;
+    const uint16_t H = 437u;
+
+    // 1. Blind phase: 0 -> 30 -> ... -> 300 -> 307 (lands strictly on 307).
+    uint16_t lv = 0u;
+    unsigned blind_steps = 0u;
+    while (lv < STROBE_LIVE_OPEN_LOAD_GATE_MAX) {
+        CHECK(strobe_cal_next_ex(lv, 0.0f, false, 9.0f, H, &nx) == STROBE_CAL_STEP);
+        CHECK(nx > lv && (uint32_t)(nx - lv) <= STROBE_LIVE_GATE_STEP_MAX);
+        if (lv == 300u) CHECK(nx == STROBE_LIVE_OPEN_LOAD_GATE_MAX);
+        lv = nx;
+        blind_steps++;
+    }
+    CHECK(lv == 307u && blind_steps == 11u); // 12 blind pulses total (incl. 0 and 307)
+
+    // 2. Warm climb once detected below 0.65 * 9.0 (5.85 A): steps by 25 until H - 15 (422).
+    CHECK(strobe_cal_next_ex(307u, 1.5f, true, 9.0f, H, &nx) == STROBE_CAL_STEP && nx == 332u);
+    CHECK(strobe_cal_next_ex(407u, 4.0f, true, 9.0f, H, &nx) == STROBE_CAL_STEP && nx == 422u); // min(25, 15)=15
+    CHECK(strobe_cal_next_ex(417u, 4.0f, true, 9.0f, H, &nx) == STROBE_CAL_STEP && nx == 422u); // 417+5 == 422 -> fine 5
+    CHECK(strobe_cal_next_ex(422u, 4.0f, true, 9.0f, H, &nx) == STROBE_CAL_STEP && nx == 427u); // fine 5
+
+    // 3. Early switch to fine step 5 if current crosses 0.65 * target_a BEFORE H - 15!
+    CHECK(strobe_cal_next_ex(350u, 5.85f, true, 9.0f, H, &nx) == STROBE_CAL_STEP && nx == 355u);
+    CHECK(strobe_cal_next_ex(350u, 5.84f, true, 9.0f, H, &nx) == STROBE_CAL_STEP && nx == 375u);
+
+    // 4. Low hints (H = 10 <= 15, H = 200) never underflow or jump blindly past H - 15.
+    CHECK(strobe_cal_next_ex(0u, 0.0f, false, 2.0f, 10u, &nx) == STROBE_CAL_STEP && nx == 5u);
+    CHECK(strobe_cal_next_ex(180u, 0.0f, false, 2.0f, 200u, &nx) == STROBE_CAL_STEP && nx == 185u);
+
+    // 5. Safety aborts: overshoot, NaN, ceiling, cold hint=0 parity.
+    CHECK(strobe_cal_next_ex(400u, 9.0f * STROBE_CAL_ABORT_RATIO + 0.05f, true, 9.0f, H, &nx)
+          == STROBE_CAL_OVERSHOOT);
+    CHECK(strobe_cal_next_ex(400u, NAN, true, 9.0f, H, &nx) == STROBE_CAL_OVERSHOOT);
+    CHECK(strobe_cal_next_ex(STROBE_LIVE_GATE_CEILING, 5.0f, true, 9.0f, H, &nx) == STROBE_CAL_CEILING);
+    CHECK(strobe_cal_next_ex(0u, 0.0f, false, 9.0f, 0u, &nx) == STROBE_CAL_STEP && nx == STROBE_CAL_COARSE_STEP);
+    CHECK(strobe_cal_next_ex(307u, 1.5f, true, 9.0f, 0u, &nx) == STROBE_CAL_STEP && nx == 312u);
+
+    // 6. Full simulated convergence on Board 1 curve with hint=439: fewer steps & safe session cap.
+    uint16_t level = 0u, prev_l = 0u, solved = 0u, cap = 0u;
+    float prev_a = 0.0f;
+    unsigned warm_pts = 0u;
+    bool ok = false;
+    for (unsigned k = 0u; k < STROBE_CAL_MAX_POINTS; k++) {
+        const float a = board1_amps(level);
+        const bool det = a > 0.07f;
+        warm_pts++;
+        strobe_cal_step_t st = strobe_cal_next_ex(level, a, det, 9.0f, 439u, &nx);
+        if (st == STROBE_CAL_SOLVED) {
+            solved = strobe_cal_solve(prev_l, prev_a, level, a, 9.0f);
+            cap    = strobe_session_cap(level, a, solved);
+            ok     = true;
+            break;
+        }
+        CHECK(st == STROBE_CAL_STEP);
+        CHECK((uint32_t)(nx - level) <= STROBE_LIVE_GATE_STEP_MAX);
+        prev_l = level; prev_a = a; level = nx;
+    }
+    CHECK(ok && warm_pts <= 25u && solved >= 435u && solved <= 443u);
+    CHECK(cap >= solved && board1_amps(cap) <= STROBE_LIVE_I_STOP_A);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(name) {#name, name}
@@ -1980,7 +2049,8 @@ int main(int argc, char **argv) {
         TEST(v159_f1_4096_code_equivalence_and_2of3_edges),
         TEST(v161_f1_radix_median_and_descending_plateaus),
         TEST(w1_3_schedule_matched_load_proof),
-        TEST(f1_near_edge_and_sample_boundary_match)
+        TEST(f1_near_edge_and_sample_boundary_match),
+        TEST(v185_fw3_cal_warm_ramp_steps)
 #undef TEST
     };
     if (argc == 2) {

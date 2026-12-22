@@ -866,6 +866,10 @@ beam off
 
 ### Step 6.5 — The strobe's idle state, and the A7 fix (read-only)
 
+> **FW 1.85:** In place of the earlier on/off response below, expect
+> `GPIO12 ready LED on SIO (always off)`. All `panel rdy` commands must be
+> refused; the ready LED must stay off. The other pass criteria are unchanged.
+
 **State:** J3 (the LED bank) disconnected. Nothing fires.
 
 **Do:**

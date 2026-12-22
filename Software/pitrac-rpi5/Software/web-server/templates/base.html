@@ -90,11 +90,6 @@
                             <i data-lucide="rotate-cw" class="icon-menu"></i> Restart PiTrac
                         </button>
                     </li>
-                    {% if is_board_v4 %}
-                    <li class="menu-title">Advanced / Legacy</li>
-                    {{ nav_item("/config", "settings", "Settings", request.url.path == "/config") }}
-                    {{ nav_item("/update", "refresh-cw", "Update", request.url.path == "/update") }}
-                    {% endif %}
                     <li class="menu-title">Theme</li>
                     <li>
                         <div class="flex gap-2 p-1">
@@ -127,7 +122,7 @@
     <dialog id="confirm-dialog" class="modal" aria-labelledby="confirm-dialog-title">
         <div class="modal-box">
             <h3 id="confirm-dialog-title" class="text-lg font-semibold"></h3>
-            <p id="confirm-dialog-body" class="py-4"></p>
+            <p id="confirm-dialog-body" class="py-4 whitespace-pre-line"></p>
             <form method="dialog" class="modal-action">
                 <button value="cancel" class="btn btn-ghost">Cancel</button>
                 <button value="confirm" id="confirm-dialog-ok" class="btn btn-primary">Confirm</button>

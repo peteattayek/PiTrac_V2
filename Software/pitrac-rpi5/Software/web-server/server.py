@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import time
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -74,7 +75,19 @@ from sim_manager import SimManager, SimSettingsError, import_legacy_settings
 from strobe_calibration_manager import StrobeCalibrationManager
 from testing_tools_manager import TestingToolsManager
 from update_manager import UpdateManager
-from v2_board_manager import MAX_OTA_IMAGE_BYTES, BoardDaemonUnavailableError, V2BoardManager
+from v2_board_manager import (
+    BEAM_PATH_DEFAULT_MM,
+    BEAM_PATH_MAX_MM,
+    BEAM_PATH_MIN_MM,
+    MAX_OTA_IMAGE_BYTES,
+    PIV_PERIOD_MAX_US,
+    PIV_PERIOD_MIN_US,
+    STROBE_CAL_REUSE_TOL_A,
+    TARGET_A_DEFAULT,
+    BoardDaemonUnavailableError,
+    V2BoardManager,
+    recommended_piv_period_us_for_roi_height,
+)
 from v2_calibration_importer import (
     CalibrationValidationError,
     import_v2_intrinsics_through_config,
@@ -144,6 +157,91 @@ def _read_persisted_min_behind_sheet_m(raw_sess: Dict[str, Any]) -> float:
     if not math.isfinite(val):
         return _MIN_BEHIND_SHEET_M_DEFAULT
     return max(_MIN_BEHIND_SHEET_M_MIN, min(_MIN_BEHIND_SHEET_M_MAX, val))
+
+
+def _read_persisted_piv_period_us(raw_sess: Dict[str, Any]) -> Optional[int]:
+    raw = raw_sess.get("piv_period_us")
+    if raw is None or raw == "" or isinstance(raw, bool):
+        return None
+    if type(raw) is int and PIV_PERIOD_MIN_US <= raw <= PIV_PERIOD_MAX_US:
+        return raw
+    if isinstance(raw, str) and raw.strip().isdigit():
+        val = int(raw.strip())
+        if PIV_PERIOD_MIN_US <= val <= PIV_PERIOD_MAX_US:
+            return val
+    return None
+
+
+def _read_persisted_beam_path_mm(raw_sess: Dict[str, Any]) -> float:
+    raw = raw_sess.get("beam_path_mm", BEAM_PATH_DEFAULT_MM)
+    if isinstance(raw, bool) or raw is None:
+        return BEAM_PATH_DEFAULT_MM
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return BEAM_PATH_DEFAULT_MM
+    if not math.isfinite(val) or not (BEAM_PATH_MIN_MM <= val <= BEAM_PATH_MAX_MM):
+        return BEAM_PATH_DEFAULT_MM
+    return round(val, 2)
+
+
+def _read_persisted_target_a(raw_sess: Dict[str, Any]) -> float:
+    raw = raw_sess.get("target_a", TARGET_A_DEFAULT)
+    if isinstance(raw, bool) or raw is None:
+        return TARGET_A_DEFAULT
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return TARGET_A_DEFAULT
+    if not math.isfinite(val) or not (2.0 <= val <= 9.0):
+        return TARGET_A_DEFAULT
+    return round(val, 1)
+
+
+def _parse_optional_piv_period_us(raw: Any) -> Optional[int]:
+    if raw is None or raw == "":
+        return None
+    if type(raw) is not int or not (PIV_PERIOD_MIN_US <= raw <= PIV_PERIOD_MAX_US):
+        raise ValueError(f"piv_period_us must be null or integer {PIV_PERIOD_MIN_US}..{PIV_PERIOD_MAX_US}")
+    return raw
+
+
+def _parse_beam_path_mm(raw: Any) -> float:
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError(f"beam_path_mm must be a number within {BEAM_PATH_MIN_MM}..{BEAM_PATH_MAX_MM} mm")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"beam_path_mm must be a number within {BEAM_PATH_MIN_MM}..{BEAM_PATH_MAX_MM} mm") from exc
+    if not math.isfinite(val) or not (BEAM_PATH_MIN_MM <= val <= BEAM_PATH_MAX_MM):
+        raise ValueError(f"beam_path_mm must be within {BEAM_PATH_MIN_MM}..{BEAM_PATH_MAX_MM} mm")
+    return round(val, 2)
+
+
+def _parse_target_a(raw: Any) -> float:
+    if isinstance(raw, bool) or raw is None:
+        raise ValueError("target_a must be a number within 2.0..9.0 A")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("target_a must be a number within 2.0..9.0 A") from exc
+    if not math.isfinite(val) or not (2.0 <= val <= 9.0):
+        raise ValueError("target_a must be within 2.0..9.0 A")
+    return round(val, 1)
+
+
+def _effective_roi_height_from_profile(hardware_profile: Any) -> int:
+    env_raw = os.environ.get("PITRAC_V4_ROI_HEIGHT")
+    if env_raw is not None:
+        s = env_raw.strip().strip('"').strip()
+        if s.isascii() and s.isdecimal():
+            val = int(s)
+            if 64 <= val <= 1400 and (val % 4) == 0:
+                return val
+    prof_h = getattr(hardware_profile, "roi_height", 1400)
+    if type(prof_h) is int and 64 <= prof_h <= 1400 and (prof_h % 4) == 0:
+        return prof_h
+    return 1400
 _IMAGE_FORMAT_EXT = {"PNG": ".png", "JPEG": ".jpg", "BMP": ".bmp", "WEBP": ".webp"}
 _STATE_CHANGING_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
 _MULTIPART_UPLOAD_PATHS = frozenset({"/api/testing/upload-image", "/api/pico/flash"})
@@ -436,6 +534,7 @@ class PiTracServer:
         self._last_power_activity_iso: str = datetime.now().isoformat()
         self._last_power_event: str = "startup"
         self._last_power_event_detail: str = ""
+        self._sleep_state: str = "awake"
         self._wake_needs_live_rearm: bool = False
         self._auto_shutdown_triggered: bool = False
         self._auto_shutdown_uncertain: bool = False
@@ -472,6 +571,8 @@ class PiTracServer:
         if self._active_lm_session_id:
             self._retired_lm_sessions.add(self._active_lm_session_id)
             self._active_lm_session_id = None
+        if self._sleep_state in ("sleeping", "waking_rearming"):
+            self._sleep_state = "awake"
         self._session_epoch_retired_ms = int(datetime.now().timestamp() * 1000)
 
     def _activate_lm_session(self, session_id: str) -> bool:
@@ -916,7 +1017,14 @@ class PiTracServer:
         async def v2_board_status() -> Dict[str, Any]:
             if self.v2_board_manager is None:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
-            return await asyncio.to_thread(self.v2_board_manager.get_status)
+            res = await asyncio.to_thread(self.v2_board_manager.get_status)
+            if isinstance(res, dict):
+                out = dict(res)
+                out["sleep_state"] = self._sleep_state
+                out["last_power_event"] = self._last_power_event
+                out["wake_needs_live_rearm"] = self._wake_needs_live_rearm
+                return out
+            return res
 
         @self.app.get("/api/v2/board/supervised/status")
         async def v2_board_supervised_status():
@@ -1025,7 +1133,10 @@ class PiTracServer:
                     status_code=400,
                     content={"ok": False, "error": "CONFIRMATION_REQUIRED", "message": "confirm_optical_pilot=true required"},
                 )
-            path_hmm = body.get("path_hundredths_mm", 3800)
+            saved = self.config_manager.get_config("gs_config.board_v4.session") or {}
+            if not isinstance(saved, dict):
+                saved = {}
+            path_hmm = body.get("path_hundredths_mm", round(_read_persisted_beam_path_mm(saved) * 100))
             if type(path_hmm) is not int or not (1 <= path_hmm <= 100000):
                 return JSONResponse(
                     status_code=400,
@@ -1067,7 +1178,10 @@ class PiTracServer:
                     status_code=400,
                     content={"ok": False, "error": "INVALID_PARAMS", "message": "short_count must be int 2..10"},
                 )
-            piv_period_us = body.get("piv_period_us")
+            auto = body.get("auto_piv", False)
+            if type(auto) is not bool or (auto and "piv_period_us" in body):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_PARAMS"})
+            piv_period_us = None if auto else body.get("piv_period_us", _read_persisted_piv_period_us(saved))
             if "piv_period_us" in body and (type(piv_period_us) is not int or not (4500 <= piv_period_us <= 25000)):
                 return JSONResponse(
                     status_code=400,
@@ -1082,10 +1196,15 @@ class PiTracServer:
                 short_width_us=short_width_us,
                 short_count=short_count,
                 piv_period_us=piv_period_us,
+                auto_piv_roi_height=_effective_roi_height_from_profile(self.hardware_profile) if piv_period_us is None else None,
             )
             if res.get("error") == "BOARD_UNAVAILABLE":
                 return JSONResponse(status_code=503, content=res)
             if res.get("ok") is True:
+                for key, value in (("beam_path_mm", round(path_hmm / 100.0, 2)), ("piv_period_us", piv_period_us)):
+                    ok, msg, _ = self.config_manager.set_config("gs_config.board_v4.session." + key, value)
+                    if not ok:
+                        return JSONResponse(status_code=500, content={"ok": False, "error": "CONFIG_ERROR", "message": msg})
                 self._record_power_activity("configure_optical_pilot", f"path_hmm={path_hmm}")
             return res
 
@@ -1185,6 +1304,11 @@ class PiTracServer:
                 max_staircase_pct=int(body.get("max_staircase_pct", 36)),
             )
             if isinstance(res, dict) and res.get("ok"):
+                try:
+                    saved_a = _parse_target_a(body.get("target_amps", 9.0))
+                    self.config_manager.set_config("gs_config.board_v4.session.target_a", saved_a)
+                except ValueError:
+                    pass
                 self._record_power_activity("strobe_cal", f"target_amps={body.get('target_amps', 9.0)}")
             return res
 
@@ -1251,8 +1375,38 @@ class PiTracServer:
                     }}
             return res
 
+        # Stop must also cancel an arm still in progress, including the worker
+        # running the calibration staircase. Never start LM after acknowledging Stop.
+        live_control = asyncio.Lock()
+        live_stop = threading.Event()
+
+        async def verified_live_off() -> bool:
+            try:
+                res = await asyncio.to_thread(self.v2_board_manager.disarm_live_session)
+            except BoardDaemonUnavailableError:
+                return False
+            return bool(isinstance(res, dict) and res.get("ok") is True
+                        and (res.get("data") or {}).get("disarmed") is True)
+
+        async def stop_lm_service():
+            try:
+                return await self.pitrac_manager.stop()
+            except (OSError, subprocess.SubprocessError) as exc:
+                # A systemd timeout does not prove the process stopped. Still try OFF.
+                return {"status": "error", "message": f"LM stop not verified: {exc}"}
+
         @self.app.post("/api/v2/board/live-session/arm")
         async def v2_board_live_session_arm(request: Request):
+            if live_control.locked():
+                return JSONResponse(status_code=409, content={"ok": False, "error": "SESSION_BUSY"})
+            async with live_control:
+                live_stop.clear()
+                try:
+                    return await arm_continuous_live(request)
+                except BoardDaemonUnavailableError as exc:
+                    return JSONResponse(status_code=503, content={"ok": False, "error": "BOARD_UNAVAILABLE", "message": str(exc)})
+
+        async def arm_continuous_live(request: Request):
             if self.v2_board_manager is None:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
             raw_body = await request.body()
@@ -1270,19 +1424,29 @@ class PiTracServer:
                     content={"ok": False, "error": "CONFIRMATION_REQUIRED", "message": "confirm_live_cal=true and confirm_continuous_live=true required"},
                 )
 
-            raw_amps = body.get("target_amps", 9.0)
-            if isinstance(raw_amps, bool):
-                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_TARGET_AMPS"})
-            try:
-                target_amps = float(raw_amps)
-            except (TypeError, ValueError):
-                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_TARGET_AMPS"})
-            if not math.isfinite(target_amps) or not (2.0 <= target_amps <= 9.0):
-                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_TARGET_AMPS"})
+            raw_force = body.get("force_recalibrate", False)
+            if type(raw_force) is not bool:
+                return JSONResponse(
+                    status_code=400,
+                    content={"ok": False, "error": "INVALID_VALUE", "message": "force_recalibrate must be boolean"},
+                )
+            force_recalibrate = raw_force
 
             raw_sess = self.config_manager.get_config("gs_config.board_v4.session") or {}
             if not isinstance(raw_sess, dict):
                 raw_sess = {}
+
+            default_target_a = _read_persisted_target_a(raw_sess)
+            raw_amps = body["target_amps"] if "target_amps" in body else body.get("target_a", default_target_a)
+            if isinstance(raw_amps, bool):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_TARGET_AMPS"})
+            try:
+                target_amps = _parse_target_a(raw_amps)
+            except ValueError:
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_TARGET_AMPS"})
+
+            roi_h = _effective_roi_height_from_profile(self.hardware_profile)
+            recommended_piv = recommended_piv_period_us_for_roi_height(roi_h)
             try:
                 raw_duty = body.get("beam_duty_pct", raw_sess.get("beam_duty_pct", 25))
                 if isinstance(raw_duty, bool):
@@ -1316,8 +1480,19 @@ class PiTracServer:
                 if type(raw_tee) is not bool:
                     raise ValueError("tee_side_is_left must be boolean")
                 tee_left = raw_tee
+                if "piv_period_us" in body:
+                    piv_period_us = _parse_optional_piv_period_us(body["piv_period_us"])
+                else:
+                    piv_period_us = _read_persisted_piv_period_us(raw_sess)
+                if "beam_path_mm" in body:
+                    beam_path_mm = _parse_beam_path_mm(body["beam_path_mm"])
+                else:
+                    beam_path_mm = _read_persisted_beam_path_mm(raw_sess)
             except (TypeError, ValueError) as exc:
                 return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_VALUE", "message": str(exc)})
+
+            effective_piv_period_us = piv_period_us if piv_period_us is not None else recommended_piv
+            effective_fps = round(1_000_000.0 / effective_piv_period_us, 1)
 
             safety = await asyncio.to_thread(self.strobe_calibration_manager.is_strobe_safe)
             if not safety["safe"]:
@@ -1334,10 +1509,14 @@ class PiTracServer:
                 )
 
             self._retire_active_lm_session()
-            await self.pitrac_manager.stop()
+            stopped = await stop_lm_service()
+            if not isinstance(stopped, dict) or stopped.get("status") != "stopped" or live_stop.is_set():
+                await verified_live_off()
+                return JSONResponse(status_code=409, content={"ok": False, "error": "LM_STOP_FAILED", "message": str(stopped)})
 
             updates = {
-                "gs_config.board_v4.session.mode": "live",
+                # Do not expose LIVE to LM on partial config writes or failed preflights.
+                "gs_config.board_v4.session.mode": "standby",
                 "gs_config.board_v4.session.ready_gate": ready_gate,
                 "gs_config.board_v4.session.require_ready_ball": require_ready_ball,
                 "gs_config.board_v4.session.shot_analogue_gain": gain,
@@ -1345,6 +1524,9 @@ class PiTracServer:
                 "gs_config.board_v4.session.tee_side_is_left": tee_left,
                 "gs_config.board_v4.session.beam_duty_pct": beam_duty_pct,
                 "gs_config.board_v4.session.idle_sleep_sec": idle_sleep_sec,
+                "gs_config.board_v4.session.piv_period_us": piv_period_us,
+                "gs_config.board_v4.session.beam_path_mm": beam_path_mm,
+                "gs_config.board_v4.session.target_a": target_amps,
             }
             for k, v in updates.items():
                 ok_set, msg_set, _ = self.config_manager.set_config(k, v)
@@ -1359,22 +1541,102 @@ class PiTracServer:
                     content={"ok": False, "error": "BEAM_DUTY_SYNC_FAILED", "message": (beam_sync or {}).get("message") or "beam duty sync failed"},
                 )
 
-            cal_res = await asyncio.to_thread(
-                self.v2_board_manager.run_guided_strobe_calibration,
-                confirm_live_cal=True,
-                target_amps=target_amps,
-                max_staircase_pct=36,
-                hold_for_live_session=True,
-            )
-            if not isinstance(cal_res, dict) or cal_res.get("ok") is not True:
-                self.config_manager.set_config("gs_config.board_v4.session.mode", "standby")
-                if isinstance(cal_res, dict) and cal_res.get("error") == "BOARD_UNAVAILABLE":
-                    return JSONResponse(status_code=503, content=cal_res)
-                return cal_res
+            beam_sync_data = beam_sync.get("data") if isinstance(beam_sync.get("data"), dict) else {}
+            live_rearm_required = bool(beam_sync_data.get("live_rearm_required", False))
+            cal_reused = False
+            cal_res: Optional[Dict[str, Any]] = None
 
-            start_res = await self.pitrac_manager.start()
-            if not isinstance(start_res, dict) or start_res.get("status") != "started":
-                disarm_res = await asyncio.to_thread(self.v2_board_manager.disarm_live_session)
+            if not force_recalibrate and not live_rearm_required:
+                try:
+                    reuse_res = await asyncio.to_thread(
+                        self.v2_board_manager.try_reuse_live_session,
+                        confirm_continuous_live=True,
+                        target_amps=target_amps,
+                        piv_period_us=piv_period_us,
+                        beam_path_mm=beam_path_mm,
+                        roi_height=roi_h,
+                        tolerance_amps=STROBE_CAL_REUSE_TOL_A,
+                    )
+                except BoardDaemonUnavailableError as exc:
+                    return JSONResponse(status_code=503, content={"ok": False, "error": "BOARD_UNAVAILABLE",
+                                                                 "message": str(exc), "disarmed": await verified_live_off()})
+                if isinstance(reuse_res, dict) and reuse_res.get("ok") is True:
+                    rdata = reuse_res.get("data") or {}
+                    if rdata.get("reused") is True and rdata.get("live_session_armed") is True:
+                        cal_reused = True
+                        cal_res = reuse_res
+                else:
+                    # The pending watchdog may already be armed if the RPC reply was lost.
+                    err = reuse_res if isinstance(reuse_res, dict) else {"ok": False, "error": "INVALID_REUSE_REPLY"}
+                    return JSONResponse(status_code=503 if err.get("error") == "BOARD_UNAVAILABLE" else 502,
+                                        content={**err, "disarmed": await verified_live_off()})
+
+            if not cal_reused:
+                # If MCU already holds a LIVE state (e.g. force_recalibrate or changed target/path/duty),
+                # disarm cleanly to DRY before applying detect path + running fresh calibration sweep.
+                if not await verified_live_off():
+                    return JSONResponse(status_code=502, content={
+                        "ok": False, "error": "DISARM_UNVERIFIED", "message": "LIVE OFF not verified; no sweep started.",
+                    })
+
+                try:
+                    timing_sync = await asyncio.to_thread(
+                        self.v2_board_manager.sync_optical_timing,
+                        piv_period_us=piv_period_us,
+                        beam_path_mm=beam_path_mm,
+                        roi_height=roi_h,
+                        apply_now=True,
+                    )
+                except BoardDaemonUnavailableError as exc:
+                    self.config_manager.set_config("gs_config.board_v4.session.mode", "standby")
+                    return JSONResponse(status_code=503, content={"ok": False, "error": "BOARD_UNAVAILABLE", "message": str(exc)})
+                receipt = (timing_sync or {}).get("data") or {}
+                piv_receipt = receipt.get("piv_sync") or {}
+                path_receipt = receipt.get("beam_path_sync") or {}
+                if ((timing_sync or {}).get("ok") is not True
+                        or piv_receipt.get("synced") is not True or piv_receipt.get("piv_period_us") != effective_piv_period_us
+                        or path_receipt.get("synced") is not True or path_receipt.get("beam_path_mm") != beam_path_mm):
+                    return JSONResponse(
+                        status_code=502,
+                        content={
+                            "ok": False,
+                            "error": "OPTICAL_TIMING_SYNC_FAILED",
+                            "message": (timing_sync or {}).get("message") or "MCU timing or path not verified; no sweep started.",
+                            "timing_sync": timing_sync,
+                        },
+                    )
+
+                cal_res = await asyncio.to_thread(
+                    self.v2_board_manager.run_guided_strobe_calibration,
+                    confirm_live_cal=True,
+                    target_amps=target_amps,
+                    max_staircase_pct=36,
+                    hold_for_live_session=True,
+                    warm_rearm=(not force_recalibrate),
+                    stop_requested=live_stop.is_set,
+                )
+                if not isinstance(cal_res, dict) or cal_res.get("ok") is not True:
+                    self.config_manager.set_config("gs_config.board_v4.session.mode", "standby")
+                    if isinstance(cal_res, dict) and cal_res.get("error") == "BOARD_UNAVAILABLE":
+                        return JSONResponse(status_code=503, content=cal_res)
+                    return cal_res
+
+            start_res = None
+            try:
+                if live_stop.is_set():
+                    raise RuntimeError("Stop LM requested")
+                if ((cal_res or {}).get("data") or {}).get("beam_duty_pct") != beam_duty_pct:
+                    raise RuntimeError("LIVE handover duty mismatch")
+                ok_set, msg_set, _ = self.config_manager.set_config("gs_config.board_v4.session.mode", "live")
+                if not ok_set:
+                    raise RuntimeError(msg_set)
+                start_res = await self.pitrac_manager.start()
+            except Exception as exc:
+                start_res = {"status": "error", "message": str(exc)}
+            if not isinstance(start_res, dict) or start_res.get("status") != "started" or live_stop.is_set():
+                # A failed or timed-out start can still have acquired SHOT_SESSION.
+                await stop_lm_service()
+                disarmed = await verified_live_off()
                 self.config_manager.set_config("gs_config.board_v4.session.mode", "standby")
                 return JSONResponse(
                     status_code=500,
@@ -1382,18 +1644,31 @@ class PiTracServer:
                         "ok": False,
                         "error": "LM_START_FAILED",
                         "message": f"Calibration succeeded but pitrac-lm failed to start: {start_res}",
-                        "disarmed": bool((disarm_res or {}).get("ok") and ((disarm_res or {}).get("data") or {}).get("disarmed")),
+                        "disarmed": disarmed,
                     },
                 )
 
+            self._sleep_state = "awake"
             self._wake_needs_live_rearm = False
-            self._record_power_activity("live_session_arm", f"amps={target_amps:.1f} duty={beam_duty_pct}% ready_gate={ready_gate}")
-            data_out = dict(cal_res.get("data") or {})
+            self._record_power_activity(
+                "live_session_arm",
+                f"amps={target_amps:.1f} duty={beam_duty_pct}% piv={effective_piv_period_us} path={beam_path_mm:.2f} reused={cal_reused} ready_gate={ready_gate}",
+            )
+            data_out = dict((cal_res or {}).get("data") or {})
             data_out.update(
                 {
                     "lm_started": True,
                     "mode": "live",
+                    "cal_reused": cal_reused,
+                    "warm_rearm": bool(data_out.get("warm_rearm", False)),
+                    "target_a": target_amps,
                     "beam_duty_pct": beam_duty_pct,
+                    "piv_period_us": piv_period_us,
+                    "recommended_piv_period_us": recommended_piv,
+                    "effective_piv_period_us": effective_piv_period_us,
+                    "effective_fps": effective_fps,
+                    "roi_height": roi_h,
+                    "beam_path_mm": beam_path_mm,
                     "ready_gate": ready_gate,
                     "require_ready_ball": require_ready_ball,
                 }
@@ -1418,6 +1693,7 @@ class PiTracServer:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
             res = await asyncio.to_thread(self.v2_board_manager.verify_live_readiness)
             if isinstance(res, dict) and res.get("ok") and (res.get("data") or {}).get("attested") is True:
+                self._sleep_state = "awake"
                 self._wake_needs_live_rearm = False
                 self._record_power_activity("verify_live_readiness", "attested=true")
             return res
@@ -1561,9 +1837,15 @@ class PiTracServer:
             beam_duty = max(2, min(25, int(raw_sess.get("beam_duty_pct", 25))))
             idle_sleep = max(0, min(3600, int(raw_sess.get("idle_sleep_sec", 0))))
             standby_duty = max(2, min(25, int(raw_sess.get("standby_beam_duty_pct", 5))))
-            wake_prompt = bool(raw_sess.get("wake_live_prompt_ui_only", True))
+            wake_prompt = bool(raw_sess.get("wake_live_prompt_ui_only", False))
             ready_gate, require_ready_ball = _read_persisted_ready_gate(raw_sess)
             min_behind_sheet_m = _read_persisted_min_behind_sheet_m(raw_sess)
+            roi_h = _effective_roi_height_from_profile(self.hardware_profile)
+            recommended_piv = recommended_piv_period_us_for_roi_height(roi_h)
+            piv_period_us = _read_persisted_piv_period_us(raw_sess)
+            effective_piv_period_us = piv_period_us if piv_period_us is not None else recommended_piv
+            beam_path_mm = _read_persisted_beam_path_mm(raw_sess)
+            target_a = _read_persisted_target_a(raw_sess)
             return {
                 "ok": True,
                 "data": {
@@ -1577,6 +1859,13 @@ class PiTracServer:
                     "preview_exposure_us": int(raw_sess.get("preview_exposure_us", 25000)),
                     "swap_cameras": bool(raw_sess.get("swap_cameras", False)),
                     "beam_duty_pct": beam_duty,
+                    "piv_period_us": piv_period_us,
+                    "recommended_piv_period_us": recommended_piv,
+                    "effective_piv_period_us": effective_piv_period_us,
+                    "effective_fps": round(1_000_000.0 / effective_piv_period_us, 1),
+                    "roi_height": roi_h,
+                    "beam_path_mm": beam_path_mm,
+                    "target_a": target_a,
                     "idle_sleep_sec": idle_sleep,
                     "standby_beam_duty_pct": standby_duty,
                     "wake_live_prompt_ui_only": wake_prompt,
@@ -1591,6 +1880,8 @@ class PiTracServer:
 
         @self.app.post("/api/v2/session/config")
         async def v2_set_session_config(request: Request):
+            if live_control.locked():
+                return JSONResponse(status_code=409, content={"ok": False, "error": "SESSION_BUSY"})
             if self.v2_board_manager is None:
                 return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
             body = await request.json() if await request.body() else {}
@@ -1653,10 +1944,28 @@ class PiTracServer:
                 standby_beam_duty_pct = int(raw_standby_duty)
                 if not (2 <= standby_beam_duty_pct <= 25):
                     raise ValueError("standby_beam_duty_pct must be within 2..25 (CR-12 operating limit)")
+                if "piv_period_us" in body:
+                    piv_period_us = _parse_optional_piv_period_us(body["piv_period_us"])
+                else:
+                    piv_period_us = _read_persisted_piv_period_us(raw_sess)
+                if "beam_path_mm" in body:
+                    beam_path_mm = _parse_beam_path_mm(body["beam_path_mm"])
+                else:
+                    beam_path_mm = _read_persisted_beam_path_mm(raw_sess)
+                if "target_a" in body:
+                    target_a = _parse_target_a(body["target_a"])
+                elif "target_amps" in body:
+                    target_a = _parse_target_a(body["target_amps"])
+                else:
+                    target_a = _read_persisted_target_a(raw_sess)
             except (TypeError, ValueError) as exc:
                 return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_VALUE", "message": str(exc)})
+            roi_h = _effective_roi_height_from_profile(self.hardware_profile)
+            recommended_piv = recommended_piv_period_us_for_roi_height(roi_h)
+            effective_piv_period_us = piv_period_us if piv_period_us is not None else recommended_piv
+            effective_fps = round(1_000_000.0 / effective_piv_period_us, 1)
             tee_left = bool(body.get("tee_side_is_left", True))
-            wake_prompt = bool(body.get("wake_live_prompt_ui_only", raw_sess.get("wake_live_prompt_ui_only", True)))
+            wake_prompt = bool(body.get("wake_live_prompt_ui_only", raw_sess.get("wake_live_prompt_ui_only", False)))
             old_swap = bool(self.config_manager.get_config("gs_config.board_v4.session.swap_cameras") or False)
             if "swap_cameras" in body:
                 if not isinstance(body["swap_cameras"], bool):
@@ -1683,6 +1992,9 @@ class PiTracServer:
                 "gs_config.board_v4.session.preview_exposure_us": preview_exp,
                 "gs_config.board_v4.session.swap_cameras": swap_cameras,
                 "gs_config.board_v4.session.beam_duty_pct": beam_duty_pct,
+                "gs_config.board_v4.session.piv_period_us": piv_period_us,
+                "gs_config.board_v4.session.beam_path_mm": beam_path_mm,
+                "gs_config.board_v4.session.target_a": target_a,
                 "gs_config.board_v4.session.idle_sleep_sec": idle_sleep_sec,
                 "gs_config.board_v4.session.standby_beam_duty_pct": standby_beam_duty_pct,
                 "gs_config.board_v4.session.wake_live_prompt_ui_only": wake_prompt,
@@ -1723,11 +2035,36 @@ class PiTracServer:
             sync_data = board_beam_sync.get("data") if isinstance(board_beam_sync.get("data"), dict) else {}
             live_applied_duty = sync_data.get("live_applied_beam_duty_pct")
             live_rearm_required = bool(sync_data.get("live_rearm_required", False))
-            self._record_power_activity("session_config", f"mode={mode} beam_duty={beam_duty_pct}% sleep={idle_sleep_sec}s")
+            board_timing_sync = None
+            if "piv_period_us" in body or "beam_path_mm" in body:
+                try:
+                    board_timing_sync = await asyncio.to_thread(
+                        self.v2_board_manager.sync_optical_timing,
+                        piv_period_us=piv_period_us,
+                        beam_path_mm=beam_path_mm,
+                        roi_height=roi_h,
+                        apply_now=True,
+                    )
+                except BoardDaemonUnavailableError as exc:
+                    board_timing_sync = {"ok": False, "error": "BOARD_UNAVAILABLE", "message": str(exc)}
+                if board_timing_sync.get("ok") is not True:
+                    err_msg = board_timing_sync.get("message") or board_timing_sync.get("error") or "sync_optical_timing failed"
+                    return JSONResponse(
+                        status_code=502,
+                        content={
+                            "ok": False,
+                            "error": "OPTICAL_TIMING_SYNC_FAILED",
+                            "message": f"Session saved in DB, but pitrac-boardd failed to sync optical timing: {err_msg}",
+                            "board_timing_sync": board_timing_sync,
+                        },
+                    )
+            self._record_power_activity("session_config", f"mode={mode} beam_duty={beam_duty_pct}% piv={effective_piv_period_us} path={beam_path_mm:.2f} sleep={idle_sleep_sec}s")
             # Do NOT clear _wake_needs_live_rearm on config save alone; LIVE wake clears only
             # after verified live attestation (verify_live_readiness) or explicit operator dismiss.
             if mode == "dry":
                 self._wake_needs_live_rearm = False
+                if self._sleep_state == "needs_live_rearm":
+                    self._sleep_state = "awake"
 
             restart_result = None
             if bool(body.get("restart_lm", False)):
@@ -1750,12 +2087,20 @@ class PiTracServer:
                     "preview_exposure_us": preview_exp,
                     "swap_cameras": swap_cameras,
                     "beam_duty_pct": beam_duty_pct,
+                    "piv_period_us": piv_period_us,
+                    "recommended_piv_period_us": recommended_piv,
+                    "effective_piv_period_us": effective_piv_period_us,
+                    "effective_fps": effective_fps,
+                    "roi_height": roi_h,
+                    "beam_path_mm": beam_path_mm,
+                    "target_a": target_a,
                     "live_applied_beam_duty_pct": live_applied_duty,
                     "live_rearm_required": live_rearm_required,
                     "idle_sleep_sec": idle_sleep_sec,
                     "standby_beam_duty_pct": standby_beam_duty_pct,
                     "wake_live_prompt_ui_only": wake_prompt,
                     "board_beam_sync": board_beam_sync,
+                    "board_timing_sync": board_timing_sync,
                     "calibration_invalidated": calibration_invalidated,
                     "raw12_reset": raw12_reset,
                     "restart_result": restart_result,
@@ -1808,6 +2153,8 @@ class PiTracServer:
 
             if body.get("clear_wake_notice") is True:
                 self._wake_needs_live_rearm = False
+                if self._sleep_state == "needs_live_rearm":
+                    self._sleep_state = "awake"
             if body.get("reset_timer", True) is True:
                 self._record_power_activity("policy_updated", f"auto_shutdown_sec={updates.get('gs_config.board_v4.power.auto_shutdown_sec', cur['auto_shutdown_sec'])}")
 
@@ -1823,6 +2170,8 @@ class PiTracServer:
             reason = str(body.get("reason") or "operator_reset")[:64]
             if body.get("clear_wake_notice") is True:
                 self._wake_needs_live_rearm = False
+                if self._sleep_state == "needs_live_rearm":
+                    self._sleep_state = "awake"
             self._record_power_activity("operator_heartbeat", reason)
             return {"ok": True, "data": self._build_power_policy_snapshot()}
 
@@ -1834,17 +2183,31 @@ class PiTracServer:
             ev = str(body.get("event") or "heartbeat").strip()[:64]
             detail = str(body.get("detail") or "").strip()[:200]
             if ev == "session_start" and detail:
-                self._activate_lm_session(detail)
+                if self._activate_lm_session(detail):
+                    self._sleep_state = "awake"
+                    self._wake_needs_live_rearm = False
+                    self._last_power_event = ev
+                    self._last_power_event_detail = detail
             elif ev == "enter_sleep":
                 # Entering 5% optical standby does NOT reset the 1-hr idle auto-shutoff clock!
                 self._last_power_event = ev
                 self._last_power_event_detail = detail
+                self._sleep_state = "sleeping"
+                self._wake_needs_live_rearm = False
+            elif ev == "wake_rearming":
+                self._record_power_activity(ev, detail)
+                self._sleep_state = "waking_rearming"
+                self._wake_needs_live_rearm = False
+            elif ev == "wake_live_needs_rearm":
+                self._record_power_activity(ev, detail)
+                self._sleep_state = "needs_live_rearm"
+                self._wake_needs_live_rearm = True
+            elif ev in ("shot", "wake_dry_resumed", "wake_live_resumed"):
+                self._record_power_activity(ev, detail)
+                self._sleep_state = "awake"
+                self._wake_needs_live_rearm = False
             else:
                 self._record_power_activity(ev, detail)
-                if ev == "wake_live_needs_rearm":
-                    self._wake_needs_live_rearm = True
-                elif ev in ("shot", "wake_dry_resumed"):
-                    self._wake_needs_live_rearm = False
             return {"ok": True, "data": self._build_power_policy_snapshot()}
 
         @self.app.get("/api/v2/cameras/status")
@@ -2471,6 +2834,8 @@ class PiTracServer:
         @self.app.post("/api/pitrac/start")
         async def start_pitrac() -> Dict[str, Any]:
             """Start the PiTrac launch monitor process"""
+            if live_control.locked():
+                return {"status": "error", "message": "Session control already in progress"}
             safety = await asyncio.to_thread(self.strobe_calibration_manager.is_strobe_safe)
             if not safety["safe"]:
                 return {"status": "error", "message": safety["reason"]}
@@ -2489,13 +2854,19 @@ class PiTracServer:
         @self.app.post("/api/pitrac/stop")
         async def stop_pitrac() -> Dict[str, Any]:
             """Stop the PiTrac launch monitor process"""
-            self._retire_active_lm_session()
-            result = await self.pitrac_manager.stop()
-            if self.v2_board_manager is not None:
-                try:
-                    await asyncio.to_thread(self.v2_board_manager.disarm_live_session)
-                except BoardDaemonUnavailableError:
-                    pass
+            live_stop.set()
+            async with live_control:
+                self._retire_active_lm_session()
+                result = await stop_lm_service()
+                if self.v2_board_manager is not None and not await verified_live_off():
+                    return {"status": "error", "message": "LIVE OFF not verified. Check MCU status and reconcile.",
+                            "lm_stop": result, "disarmed": False}
+                if self.v2_board_manager is not None and result.get("status") == "stopped":
+                    # Replace any wake event received during stop, without resetting the idle clock.
+                    self._sleep_state = "awake"
+                    self._wake_needs_live_rearm = False
+                    self._last_power_event = "session_stop"
+                    self._last_power_event_detail = ""
             logger.info(f"PiTrac stop request: {result}")
             if result.get("status") == "stopped":
                 self.session_repo.close_open(datetime.now().isoformat())
@@ -2504,6 +2875,8 @@ class PiTracServer:
         @self.app.post("/api/pitrac/restart")
         async def restart_pitrac() -> Dict[str, Any]:
             """Restart the PiTrac launch monitor process"""
+            if live_control.locked():
+                return {"status": "error", "message": "Session control already in progress"}
             safety = await asyncio.to_thread(self.strobe_calibration_manager.is_strobe_safe)
             if not safety["safe"]:
                 return {"status": "error", "message": safety["reason"]}
@@ -4084,6 +4457,7 @@ class PiTracServer:
             "last_activity_iso": self._last_power_activity_iso,
             "last_event": self._last_power_event,
             "last_event_detail": self._last_power_event_detail,
+            "sleep_state": self._sleep_state,
             "wake_needs_live_rearm": self._wake_needs_live_rearm,
             "auto_shutdown_triggered": self._auto_shutdown_triggered,
             "auto_shutdown_uncertain": self._auto_shutdown_uncertain,

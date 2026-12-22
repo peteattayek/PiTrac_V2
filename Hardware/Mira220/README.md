@@ -10,10 +10,11 @@ global-shutter sensor, two CSI-2 data lanes and a separate 1.8 V trigger port.
 The existing PiTrac camera tests used other hardware; this PCB has not been
 fabricated or bench-tested.
 
-For the lower-cost **four-layer** layout with no via-in-pad and clearance
-for the Commonlands CLA020-PCG, see [Mira220-4L Rev E](../Mira220-4L/README.md).
-Its holder fit does not apply to this layout. Use each revision's own
-Gerbers, CPL and via treatment. Rev C still requires filled and capped vias.
+For the **38 x 38 mm four-layer** layout with no via-in-pad and clearance
+for the Commonlands CLA020-PCG, see [Mira220-4L Rev F](../Mira220-4L/README.md).
+Its mounting pattern and holder fit do not apply to this 50 mm board. Use
+each revision's own Gerbers, CPL and via treatment. Rev C still requires
+filled and capped vias.
 
 **Rev C uses the standard 0.30 mm drill option.** All 213 vias have 0.45 mm
 lands and pass through all six layers. None are on the sensor balls. This

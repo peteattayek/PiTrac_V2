@@ -6,12 +6,45 @@ const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
 
+function attachConfirmDialog(elements, getChoice) {
+    const titleEl = {textContent: ''};
+    const bodyEl = {textContent: '', classList: {add() {}, remove() {}}};
+    const okEl = {textContent: '', className: ''};
+    const log = [];
+    let closeListeners = [];
+    const dialog = {
+        returnValue: '',
+        addEventListener(ev, fn) {
+            if (ev === 'close') closeListeners.push(fn);
+        },
+        showModal() {
+            const choice = typeof getChoice === 'function' ? getChoice({
+                title: titleEl.textContent,
+                body: bodyEl.textContent,
+                okLabel: okEl.textContent,
+            }) : getChoice;
+            log.push({title: titleEl.textContent, body: bodyEl.textContent, okLabel: okEl.textContent, choice});
+            dialog.returnValue = choice === 'confirm' ? 'confirm' : (choice === 'esc' ? '' : 'cancel');
+            const fns = closeListeners;
+            closeListeners = [];
+            for (const fn of fns) fn();
+        },
+    };
+    elements['confirm-dialog'] = dialog;
+    elements['confirm-dialog-title'] = titleEl;
+    elements['confirm-dialog-body'] = bodyEl;
+    elements['confirm-dialog-ok'] = okEl;
+    return {dialog, titleEl, bodyEl, okEl, log};
+}
+
 test('LIVE once never auto-confirms, and a stale observation cannot authorize a shot', async () => {
     const elements = {};
+    let modalChoice = 'confirm';
+    const modal = attachConfirmDialog(elements, () => modalChoice);
     const ctx = vm.createContext({document: {
         addEventListener() {},
         getElementById: id => elements[id] ||= {},
-    }, window: {confirm: () => true}});
+    }});
     vm.runInContext(fs.readFileSync(path.join(__dirname, '../static/js/board_v4.js'), 'utf8'), ctx);
     const calls = [];
     ctx.refreshBoardStatus = async () => {};
@@ -21,7 +54,6 @@ test('LIVE once never auto-confirms, and a stale observation cannot authorize a 
         return {data: {ok: true, data: {awaiting_confirmation: true, cal: {confirm_mean_amps: 4}}}};
     };
     const state = {phase:'waiting', request_id:'first', remaining_ms:120000, beam_duty_pct:15, require_ready_ball:false};
-    elements['v4-cal-confirm'] = {checked:true};
     elements['v4-cal-amps'] = {value:'4'};
     elements['v4-sess-ready-gate'] = {value:'p6_required'};
     ctx.renderLiveOnce({...state, require_ready_ball:undefined});
@@ -30,12 +62,18 @@ test('LIVE once never auto-confirms, and a stale observation cannot authorize a 
     assert.match(elements['v4-ready-gate-badge'].textContent, /MAT-MARK BYPASS ACTIVE/);
     await ctx.runLiveOnce('confirm');
     assert.equal(calls.length, 0);
+    // Cancel modal aborts with zero API call
+    modalChoice = 'cancel';
+    await ctx.runLiveOnce('calibrate');
+    assert.equal(calls.length, 0);
+    // OK modal sends confirm_live_cal=true
+    modalChoice = 'confirm';
     await ctx.runLiveOnce('calibrate');
     assert.equal(calls.length, 1);
     assert.equal(calls[0][1].confirm_live_cal,true);
     assert.equal(calls[0][1].ready_gate, 'mat_mark_bypass');
     assert.equal(calls[0][1].require_ready_ball, false);
-    assert.equal(elements['v4-cal-confirm'].checked, false);
+    assert.equal(modal.log.at(-1).okLabel, 'OK');
     ctx.renderLiveOnce({...state, phase:'confirm', request_id:'second'});
     ctx._clearBoardStatusIndicators('stale');
     await ctx.runLiveOnce('confirm');
@@ -378,7 +416,7 @@ test('configureTriggerMode sends alt_56/t1_a_20us defaults, optional piv_period_
     assert.doesNotMatch(htmlSrc, /<option value="t1_a">/);
     const pivSelect = htmlSrc.match(/<select id="v4-trig-opt-piv-period"[^>]*>([\s\S]*?)<\/select>/)[1];
     assert.deepEqual([...pivSelect.matchAll(/<option value="([^"]*)"/g)].map(m => m[1]), ['', '11500', '8350', '7550']);
-    assert.match(pivSelect, /value="" selected>Keep current period/);
+    assert.match(pivSelect, /value="" id="v4-trig-opt-piv-auto-opt" selected>Auto \(ROI default\)/);
     assert.equal((htmlSrc.match(/controlPitracLm\('stop'\)/g) || []).length, 1);
     assert.match(htmlSrc, /id="v4-lm-stop-btn"[^>]*onclick="controlPitracLm\('stop'\)"/);
 
@@ -441,6 +479,7 @@ test('configureTriggerMode sends alt_56/t1_a_20us defaults, optional piv_period_
         {
             confirm_optical_pilot: true,
             path_hundredths_mm: 3800,
+            auto_piv: true,
             pattern_mode: 'short',
             short_width_us: 20,
             short_count: 5,
@@ -471,6 +510,11 @@ test('configureTriggerMode sends alt_56/t1_a_20us defaults, optional piv_period_
     elements['v4-trig-opt-piv-period'].value = '';
     await ctx.configureTriggerMode('optical');
     assert.equal('piv_period_us' in calls.at(-1)[1], false);
+    assert.equal(calls.at(-1)[1].auto_piv, true);
+    elements['v4-sess-beam-path'] = {id: 'v4-sess-beam-path', value: '39.91'};
+    ctx.syncV4BeamPathInput(elements['v4-sess-beam-path']);
+    await ctx.configureTriggerMode('optical');
+    assert.equal(calls.at(-1)[1].path_hundredths_mm, 3991);
 });
 
 test('common.js renders null speed cleanly as -- while preserving 2-ball VLA/HLA angles', () => {
@@ -512,14 +556,13 @@ test('Ready Gate selector defaults to p6_required, shows textContent-only warnin
         'v4-sess-beam-duty': {value: '25'},
         'v4-sess-idle-sleep': {value: '0'},
         'v4-sess-msg': {classList: {remove() {}, add() {}}, className: '', textContent: ''},
-        'v4-cal-confirm': {checked: true},
         'v4-cal-amps': {value: '9.0'},
     };
+    attachConfirmDialog(elements, 'confirm');
     const ctx = vm.createContext({
         AbortController,
         setTimeout,
         clearTimeout,
-        window: {confirm: () => true},
         document: {addEventListener() {}, getElementById: id => elements[id] ||= {}},
     });
     vm.runInContext(jsSrc, ctx);
@@ -1377,4 +1420,379 @@ test('SW-4 setup.js routes strobe and calibration checklist links to /board-v4 o
     sampleSetup.strobe.safe = true;
     assert.match(runRender('1').checklistHtml, /href="\/board-v4#calibration"/);
     assert.match(runRender(null).checklistHtml, /href="\/calibration#lens-camera1"/);
+});
+
+test('Session PIV/beam_path/target_a pre-fill, 850 nm OK/Cancel modal, <300 s idle sleep, sleep/wake badges & Target A sync', async () => {
+    const htmlSrc = fs.readFileSync(path.join(__dirname, '../templates/board_v4.html'), 'utf8');
+    // Primary Start LM button arms LIVE; Standby button lives in Advanced row; #v4-cal-confirm checkbox removed!
+    assert.match(htmlSrc, /id="v4-live-session-btn"[\s\S]*?startLiveContinuousSession\(false\)[\s\S]*?>\s*Start LM\s*</);
+    assert.match(htmlSrc, /id="v4-live-recal-btn"[\s\S]*?startLiveContinuousSession\(true\)/);
+    assert.match(htmlSrc, /id="v4-session-advanced-row"[\s\S]*?id="v4-lm-start-btn"[\s\S]*?Start LM \(Standby \/ No Light Sheet\)/);
+    assert.doesNotMatch(htmlSrc, /id="v4-cal-confirm"/);
+    assert.match(htmlSrc, /id="v4-sleep-badge"/);
+    // Idle sleep dropdown offers only safe < 300 s options: 0 / 60 / 120 / 240
+    const sleepSelMatch = htmlSrc.match(/<select id="v4-sess-idle-sleep"[\s\S]*?<\/select>/);
+    assert.ok(sleepSelMatch, 'idle sleep select must exist');
+    const sleepOptionVals = Array.from(sleepSelMatch[0].matchAll(/value="(\d+)"/g), m => Number(m[1]));
+    assert.deepEqual(sleepOptionVals, [0, 60, 120, 240]);
+
+    const ids = [
+        'v4-sess-mode', 'v4-sess-ready-gate', 'v4-ready-gate-badge', 'v4-sess-sheet-x',
+        'v4-sess-tee-side', 'v4-sess-gain', 'v4-sess-beam-duty', 'v4-sess-idle-sleep',
+        'v4-sess-piv-period', 'v4-sess-piv-effective', 'v4-piv-fps-badge', 'v4-sess-beam-path',
+        'v4-trig-opt-path-mm', 'v4-trig-opt-piv-period', 'v4-trig-opt-piv-auto-opt', 'v4-trig-piv-note',
+        'v4-cal-amps', 'v4-bench-cal-amps', 'v4-flash-amps', 'guided-amps', 'raw12-flash-amps',
+        'v4-live-session-btn', 'v4-live-recal-btn', 'v4-live-session-result', 'v4-sess-msg', 'v4-lm-badge',
+        'v4-sleep-badge', 'v4-wake-rearm-banner', 'v4-power-bar', 'v4-power-badge', 'v4-rig-badge',
+    ];
+    const els = Object.fromEntries(ids.map(id => [id, Object.assign(makeMockEl(), {id})]));
+    let modalChoice = 'confirm';
+    const modal = attachConfirmDialog(els, () => modalChoice);
+    const ctx = vm.createContext({
+        AbortController,
+        setTimeout,
+        clearTimeout,
+        document: {visibilityState: 'visible', addEventListener() {}, getElementById: id => els[id] || null},
+    });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, '../static/js/board_v4.js'), 'utf8'), ctx);
+    els['v4-flash-amps'].value = '3.5';
+    els['guided-amps'].value = '5.5';
+    els['raw12-flash-amps'].value = '4.0';
+
+    const calls = [];
+    let sessionConfigReply = {
+        mode: 'standby',
+        ready_gate: 'p6_required',
+        require_ready_ball: true,
+        shot_analogue_gain: 4,
+        beam_duty_pct: 25,
+        idle_sleep_sec: 120,
+        roi_height: 1000,
+        recommended_piv_period_us: 8350,
+        piv_period_us: null,
+        effective_piv_period_us: 8350,
+        effective_fps: 119.8,
+        beam_path_mm: 39.5,
+        target_a: 8.5,
+    };
+    ctx.renderStrobeCalSvg = () => {};
+    ctx.refreshBoardStatus = async () => {};
+    ctx.refreshPowerPolicy = async () => {};
+    ctx.refreshCamStatus = async () => {};
+    ctx.fetchJson = async (url, opts) => {
+        if (url === '/api/v2/session/config' && (!opts || !opts.method || opts.method === 'GET')) {
+            return {ok: true, data: {ok: true, data: sessionConfigReply}};
+        }
+        calls.push([url, opts?.body ? JSON.parse(opts.body) : null]);
+        if (url === '/api/v2/board/live-session/arm') {
+            const b = JSON.parse(opts.body);
+            return {
+                ok: true,
+                data: {
+                    ok: true,
+                    data: {
+                        cal_reused: !b.force_recalibrate,
+                        warm_rearm: false,
+                        beam_duty_pct: b.beam_duty_pct,
+                        effective_piv_period_us: b.piv_period_us ?? 8350,
+                        beam_path_mm: b.beam_path_mm,
+                        ready_gate: b.ready_gate,
+                        require_ready_ball: b.require_ready_ball,
+                        cal: {level: 430, confirm_mean_amps: b.target_amps},
+                        staircase: [],
+                    },
+                },
+            };
+        }
+        return {ok: true, data: {ok: true, data: {mode: 'standby', ready_gate: 'p6_required', require_ready_ball: true, shot_analogue_gain: 4, beam_duty_pct: 25, effective_piv_period_us: 8350, beam_path_mm: 39.5}}};
+    };
+
+    await ctx.refreshV4SessionConfig();
+    assert.equal(els['v4-sess-idle-sleep'].value, '120');
+    assert.equal(els['v4-sess-piv-period'].value, '');
+    assert.match(els['v4-sess-piv-effective'].textContent, /8350 µs \(~120 fps\)/);
+    assert.match(els['v4-piv-fps-badge'].textContent, /8350 µs \(~120 fps\)/);
+    assert.match(els['v4-trig-opt-piv-auto-opt'].textContent, /ROI 1000: 8350 µs \(~120 fps\)/);
+    assert.equal(els['v4-sess-beam-path'].value, '39.50');
+    assert.equal(els['v4-trig-opt-path-mm'].value, '39.50');
+    els['v4-sess-piv-period'].value = '8421';
+    ctx.updateV4PivFpsDisplay();
+    assert.equal(els['v4-trig-opt-piv-period'].value, '8421');
+    els['v4-trig-opt-piv-period'].value = '';
+    ctx.onV4TrigPivSelectChange();
+    assert.equal(els['v4-sess-piv-period'].value, '');
+    assert.equal(els['v4-cal-amps'].value, '8.5');
+    assert.equal(els['v4-bench-cal-amps'].value, '8.5');
+    // Safety-capped flash inputs must NEVER be raised above their default/cap!
+    assert.equal(els['v4-flash-amps'].value, '3.5');
+    assert.equal(els['guided-amps'].value, '5.5');
+    assert.equal(els['raw12-flash-amps'].value, '4.0');
+
+    // Legacy >= 300 s DB idle_sleep_sec clamps gracefully to 240 s with warning note
+    sessionConfigReply = {...sessionConfigReply, idle_sleep_sec: 600};
+    await ctx.refreshV4SessionConfig();
+    assert.equal(els['v4-sess-idle-sleep'].value, '240');
+    assert.match(els['v4-sess-idle-sleep'].title, /600 s.*240 s/);
+    sessionConfigReply = {...sessionConfigReply, idle_sleep_sec: 120};
+    await ctx.refreshV4SessionConfig();
+
+    // Sync Target A across Session & Bench; lowering below flash input clamps safely downward
+    els['v4-bench-cal-amps'].value = '3.0';
+    ctx.onV4TargetAmpsInput(els['v4-bench-cal-amps']);
+    assert.equal(els['v4-cal-amps'].value, '3.0');
+    assert.equal(els['v4-flash-amps'].value, '3.0');
+    assert.equal(els['guided-amps'].value, '3.0');
+    assert.equal(els['raw12-flash-amps'].value, '3.0');
+
+    // Do not prompt (or substitute defaults) for invalid settings in Advanced.
+    els['v4-cal-amps'].value = '8.5';
+    for (const [id, value] of [['v4-sess-gain', '0'], ['v4-sess-gain', '2.5'], ['v4-sess-sheet-x', '1601'],
+        ['v4-sess-beam-duty', '26'], ['v4-sess-idle-sleep', '300']]) {
+        const saved = els[id].value;
+        els[id].value = value;
+        await ctx.startLiveContinuousSession(false);
+        await ctx.startLiveContinuousSession(true);
+        assert.equal(modal.log.length, 0, id);
+        assert.equal(calls.length, 0);
+        els[id].value = saved;
+    }
+    // Start LM opens 850 nm modal directly (no pre-click checkbox!) -> Cancel & Esc make ZERO API calls
+    modalChoice = 'cancel';
+    await ctx.startLiveContinuousSession(false);
+    assert.equal(calls.length, 0);
+    assert.equal(modal.log.length, 1);
+    assert.equal(modal.log[0].okLabel, 'OK');
+    assert.match(modal.log[0].body, /850 nm/);
+    assert.match(modal.log[0].body, /8\.5 A/);
+    assert.match(modal.log[0].body, /GPIO27=0/);
+    assert.match(modal.log[0].body, /Warm reuse/i);
+    assert.match(modal.log[0].body, /wake.*calibration pulses/i);
+
+    modalChoice = 'esc';
+    await ctx.startLiveContinuousSession(false);
+    assert.equal(calls.length, 0);
+
+    // Clicking OK in modal POSTs confirm_live_cal: true + confirm_continuous_live: true
+    modalChoice = 'confirm';
+    await ctx.startLiveContinuousSession(false);
+    assert.equal(calls[0][0], '/api/v2/board/live-session/arm');
+    assert.equal(calls[0][1].confirm_live_cal, true);
+    assert.equal(calls[0][1].confirm_continuous_live, true);
+    assert.equal(calls[0][1].force_recalibrate, false);
+    assert.equal(calls[0][1].beam_path_mm, 39.5);
+    assert.equal(calls[0][1].piv_period_us, null);
+    assert.equal(calls[0][1].idle_sleep_sec, 120);
+    assert.match(els['v4-live-session-result'].textContent, /reused valid in-RAM cal/);
+
+    // Re-run Strobe Calibration modal shows forced full recalibration & sends force_recalibrate: true
+    await ctx.startLiveContinuousSession(true);
+    assert.match(modal.log.at(-1).body, /Full 3% staircase/i);
+    assert.equal(calls[1][0], '/api/v2/board/live-session/arm');
+    assert.equal(calls[1][1].confirm_live_cal, true);
+    assert.equal(calls[1][1].confirm_continuous_live, true);
+    assert.equal(calls[1][1].force_recalibrate, true);
+    assert.match(els['v4-live-session-result'].textContent, /solved level 430/);
+
+    // Sleep / Wake badge rendering via _renderPowerPolicy
+    ctx._renderPowerPolicy({sleep_state: 'sleeping', last_event: 'enter_sleep', wake_needs_live_rearm: false, pause_reason: 'debug_stay_on'});
+    assert.equal(els['v4-sleep-badge'].textContent, 'Sleeping (5% Wake)');
+    assert.equal(els['v4-wake-rearm-banner'].classList.contains('hidden'), true);
+
+    // Simulate a short wake during a blocked UART status poll.
+    const oldRefresh = ctx.refreshPowerPolicy;
+    ctx.refreshPowerPolicy = async wakeOnly => {
+        assert.equal(wakeOnly, true);
+        ctx._renderPowerPolicy({sleep_state: 'waking_rearming', last_event: 'wake_rearming', wake_needs_live_rearm: false}, wakeOnly);
+    };
+    await ctx.pollPowerPolicy();
+    ctx.refreshPowerPolicy = oldRefresh;
+    assert.equal(els['v4-sleep-badge'].textContent, 'Waking & Re-arming...');
+    assert.equal(els['v4-wake-rearm-banner'].classList.contains('hidden'), true);
+
+    ctx._renderPowerPolicy({sleep_state: 'awake', last_event: 'wake_live_resumed', wake_needs_live_rearm: false, pause_reason: 'debug_stay_on'});
+    assert.equal(els['v4-sleep-badge'].textContent, 'Armed LIVE');
+    assert.equal(els['v4-wake-rearm-banner'].classList.contains('hidden'), true);
+    ctx._renderSleepWakeBadge({armedLive: false, sleepState: 'awake', lastEvent: 'wake_live_resumed'});
+    assert.equal(els['v4-sleep-badge'].textContent, '', 'a prior wake event cannot overrule fresh disarmed status');
+
+    ctx._renderPowerPolicy({sleep_state: 'needs_live_rearm', last_event: 'wake_live_needs_rearm', wake_needs_live_rearm: true, pause_reason: 'debug_stay_on'});
+    assert.equal(els['v4-wake-rearm-banner'].classList.contains('hidden'), false);
+
+    // Standby must never start an earlier persisted LIVE mode after a failed save.
+    els['v4-sess-piv-period'].value = '4499';
+    await ctx.startStandbyLm();
+    assert.equal(calls.length, 2);
+    els['v4-sess-piv-period'].value = '';
+    ctx.fetchJson = async url => {
+        calls.push([url]);
+        return {data: {ok: false, message: 'save failed'}};
+    };
+    await ctx.startStandbyLm();
+    assert.deepEqual(calls.slice(2), [['/api/v2/session/config']]);
+});
+
+test('history.js defaults to All Ball Frames (excluding composite & bg until toggled), supports Single Frame pager & preserves legacy shots', () => {
+    const historySrc = fs.readFileSync(path.join(__dirname, '../static/js/history.js'), 'utf8');
+
+    function makeNode(tag) {
+        const attrs = {};
+        const listeners = {};
+        return {
+            tagName: tag.toUpperCase(),
+            className: '',
+            textContent: '',
+            dataset: {},
+            children: [],
+            disabled: false,
+            type: '',
+            src: '',
+            href: '',
+            alt: '',
+            target: '',
+            rel: '',
+            loading: '',
+            append(...nodes) { this.children.push(...nodes); },
+            replaceChildren(...nodes) { this.children = [...nodes]; },
+            setAttribute(k, v) { attrs[k] = String(v); },
+            getAttribute(k) { return attrs[k]; },
+            addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
+            click() { (listeners.click || []).forEach(fn => fn({preventDefault() {}})); },
+            dispatchKey(key) { (listeners.keydown || []).forEach(fn => fn({key, preventDefault() {}})); },
+        };
+    }
+    function findAll(root, pred, out = []) {
+        if (!root || typeof root !== 'object') return out;
+        if (pred(root)) out.push(root);
+        for (const c of (root.children || [])) findAll(c, pred, out);
+        return out;
+    }
+
+    const ctx = vm.createContext({
+        document: {
+            getElementById: () => null,
+            createElement: makeNode,
+        },
+        window: {addEventListener() {}},
+        Date,
+        encodeURI,
+    });
+    vm.runInContext(historySrc, ctx);
+
+    // 1) Archived 1.84 / new multi-frame burst with composite + f0, f2, f10 (numeric sort!) + bg
+    const multiImgs = [
+        {kind: 'v4_shot_k1_cam0_composite', file_path: 'v4_shot_k1_cam0_composite.jpg'},
+        {kind: 'v4_shot_k1_cam1_composite', file_path: 'v4_shot_k1_cam1_composite.jpg'},
+        {kind: 'v4_shot_k1_cam0_f10', file_path: 'v4_shot_k1_cam0_f10.jpg'},
+        {kind: 'v4_shot_k1_cam1_f10', file_path: 'v4_shot_k1_cam1_f10.jpg'},
+        {kind: 'v4_shot_k1_cam0_f0', file_path: 'v4_shot_k1_cam0_f0.jpg'},
+        {kind: 'v4_shot_k1_cam1_f0', file_path: 'v4_shot_k1_cam1_f0.jpg'},
+        {kind: 'v4_shot_k1_cam0_f2', file_path: 'v4_shot_k1_cam0_f2.jpg'},
+        {kind: 'v4_shot_k1_cam1_f2', file_path: 'v4_shot_k1_cam1_f2.jpg'},
+        {kind: 'v4_shot_k1_cam0_bg', file_path: 'v4_shot_k1_cam0_bg.jpg'},
+        {kind: 'v4_shot_k1_cam1_bg', file_path: 'v4_shot_k1_cam1_bg.jpg'},
+    ];
+    const gMulti = ctx.groupShotImages(multiImgs);
+    assert.equal(gMulti.isDualCamera, true);
+    assert.equal(gMulti.defaultSlotKey, 'f0');
+    assert.deepEqual(Array.from(gMulti.ballSlots, s => s.key), ['f0', 'f2', 'f10']);
+    assert.deepEqual(Array.from(gMulti.slots, s => s.key), ['f0', 'f2', 'f10', 'bg', 'composite']);
+
+    // Default renderDetail() -> All Ball Frames ONLY (f0, f2, f10 side-by-side; NO composite, NO bg!)
+    const inner = makeNode('div');
+    ctx.renderDetail(inner, {created_at: '2026-12-22T12:00:00Z', images: multiImgs});
+    let shownImgs = Array.from(findAll(inner, n => n.tagName === 'IMG'), n => n.src);
+    assert.deepEqual(shownImgs, [
+        '/images/v4_shot_k1_cam0_f0.jpg',
+        '/images/v4_shot_k1_cam1_f0.jpg',
+        '/images/v4_shot_k1_cam0_f2.jpg',
+        '/images/v4_shot_k1_cam1_f2.jpg',
+        '/images/v4_shot_k1_cam0_f10.jpg',
+        '/images/v4_shot_k1_cam1_f10.jpg',
+    ]);
+    const allBtn = findAll(inner, n => n.dataset?.role === 'frame-all-toggle')[0];
+    const singleBtn = findAll(inner, n => n.dataset?.role === 'frame-single-toggle')[0];
+    const compBtn = findAll(inner, n => n.dataset?.role === 'toggle-composite')[0];
+    const bgBtn = findAll(inner, n => n.dataset?.role === 'toggle-bg')[0];
+    const nextBtn = findAll(inner, n => n.dataset?.role === 'frame-next')[0];
+    const prevBtn = findAll(inner, n => n.dataset?.role === 'frame-prev')[0];
+    assert.equal(allBtn.getAttribute('aria-pressed'), 'true');
+    assert.equal(prevBtn.disabled, true);
+    assert.equal(nextBtn.disabled, true);
+
+    // Optional Show Composite & Show BG toggles add them to the gallery on demand
+    compBtn.click();
+    shownImgs = Array.from(findAll(inner, n => n.tagName === 'IMG'), n => n.src);
+    assert.equal(shownImgs.length, 8);
+    assert.ok(shownImgs.includes('/images/v4_shot_k1_cam0_composite.jpg'));
+    bgBtn.click();
+    shownImgs = Array.from(findAll(inner, n => n.tagName === 'IMG'), n => n.src);
+    assert.equal(shownImgs.length, 10);
+    assert.ok(shownImgs.includes('/images/v4_shot_k1_cam0_bg.jpg'));
+    // Toggle both back off -> back to 6 ball-only images
+    compBtn.click();
+    bgBtn.click();
+    assert.equal(findAll(inner, n => n.tagName === 'IMG').length, 6);
+
+    // Switching to Single Frame pager steps cleanly through f0 -> f2 -> f10 (via buttons & keyboard)
+    singleBtn.click();
+    assert.equal(singleBtn.getAttribute('aria-pressed'), 'true');
+    assert.deepEqual(
+        Array.from(findAll(inner, n => n.tagName === 'IMG'), n => n.src),
+        ['/images/v4_shot_k1_cam0_f0.jpg', '/images/v4_shot_k1_cam1_f0.jpg'],
+    );
+    assert.equal(prevBtn.disabled, true);
+    assert.equal(nextBtn.disabled, false);
+    nextBtn.click();
+    assert.deepEqual(
+        Array.from(findAll(inner, n => n.tagName === 'IMG'), n => n.src),
+        ['/images/v4_shot_k1_cam0_f2.jpg', '/images/v4_shot_k1_cam1_f2.jpg'],
+    );
+    const viewer = inner.children.find(n => n.tabIndex === 0);
+    viewer.dispatchKey('ArrowRight');
+    assert.deepEqual(
+        Array.from(findAll(inner, n => n.tagName === 'IMG'), n => n.src),
+        ['/images/v4_shot_k1_cam0_f10.jpg', '/images/v4_shot_k1_cam1_f10.jpg'],
+    );
+    assert.equal(nextBtn.disabled, true);
+    viewer.dispatchKey('ArrowLeft');
+    assert.equal(findAll(inner, n => n.tagName === 'IMG')[0].src, '/images/v4_shot_k1_cam0_f2.jpg');
+
+    // Ball-only new shot without composite/bg omits Show Composite & Show BG buttons cleanly
+    const ballOnlyImgs = [
+        {kind: 'v4_shot_n1_cam0_f0', file_path: 'v4_shot_n1_cam0_f0.jpg'},
+        {kind: 'v4_shot_n1_cam1_f0', file_path: 'v4_shot_n1_cam1_f0.jpg'},
+        {kind: 'v4_shot_n1_cam0_f1', file_path: 'v4_shot_n1_cam0_f1.jpg'},
+        {kind: 'v4_shot_n1_cam1_f1', file_path: 'v4_shot_n1_cam1_f1.jpg'},
+    ];
+    const innerBallOnly = makeNode('div');
+    ctx.renderDetail(innerBallOnly, {created_at: '2026-12-22T12:00:00Z', images: ballOnlyImgs});
+    assert.equal(findAll(innerBallOnly, n => n.tagName === 'IMG').length, 4);
+    assert.equal(findAll(innerBallOnly, n => n.dataset?.role === 'toggle-composite').length, 0);
+    assert.equal(findAll(innerBallOnly, n => n.dataset?.role === 'toggle-bg').length, 0);
+
+    // 2) Backward compatibility with legacy 2-image Board v4 shots (cam0.jpg / cam1.jpg)
+    const legacyV4 = [
+        {kind: 'v4_shot_old_cam0', file_path: 'v4_shot_old_cam0.jpg'},
+        {kind: 'v4_shot_old_cam1', file_path: 'v4_shot_old_cam1.jpg'},
+    ];
+    const gLegV4 = ctx.groupShotImages(legacyV4);
+    assert.equal(gLegV4.isDualCamera, true);
+    assert.equal(gLegV4.slots.length, 1);
+    assert.equal(gLegV4.defaultSlotKey, 'shot');
+    const innerLegV4 = makeNode('div');
+    ctx.renderDetail(innerLegV4, {created_at: '2026-12-22T12:00:00Z', images: legacyV4});
+    assert.deepEqual(
+        Array.from(findAll(innerLegV4, n => n.tagName === 'IMG'), n => n.src),
+        ['/images/v4_shot_old_cam0.jpg', '/images/v4_shot_old_cam1.jpg'],
+    );
+    assert.equal(findAll(innerLegV4, n => n.dataset?.role === 'frame-prev').length, 0);
+
+    // 3) Backward compatibility with legacy V1-V3 shots (spin_ball_1_gray_image1, etc.)
+    const legacyV3 = [
+        {kind: 'spin_ball_1_gray_image1', file_path: 'shots/1/spin_ball_1_gray_image1.png'},
+        {kind: 'log_cam2_last_strobed_img', file_path: 'shots/1/log_cam2_last_strobed_img.png'},
+    ];
+    const gLegV3 = ctx.groupShotImages(legacyV3);
+    assert.equal(gLegV3.isDualCamera, false);
+    assert.equal(gLegV3.otherImages.length, 2);
 });

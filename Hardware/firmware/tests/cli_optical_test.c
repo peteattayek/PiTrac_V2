@@ -1634,7 +1634,7 @@ static bool v172_cli_mic_backup_probe_and_live_allowlist(void) {
 static bool v173_cli_params_patterns_custom_and_guards(void) {
     boot_all();
 
-    // 1. `shot param` & `shot param list` print all 43 key=val entries (36 + 7 piv_*).
+    // 1. `shot param` & `shot param list` print all 47 key=val entries (36 + 8 piv_* + 3 mic_*).
     run_cli("shot param");
     CHECK(strstr(g_out, "x_exit_mm=36.30") != NULL);
     CHECK(strstr(g_out, "blocked_max_us=80000") != NULL);
@@ -1642,7 +1642,8 @@ static bool v173_cli_params_patterns_custom_and_guards(void) {
     CHECK(strstr(g_out, "putter_vmax=4.00") != NULL);
     CHECK(strstr(g_out, "piv_mode=1") != NULL);
     CHECK(strstr(g_out, "piv_period_us=11500") != NULL);
-    CHECK(shot_param_count() == 43u);
+    CHECK(strstr(g_out, "piv_pair2_us=0") != NULL);
+    CHECK(shot_param_count() == 47u);
 
     // 1b. `shot pat piv [on|off]` friendly toggle and status!
     run_cli("shot pat piv");
@@ -2181,6 +2182,68 @@ static bool v178_cli_stage_timing_and_shot_stat(void) {
     return true;
 }
 
+static bool v185_cli_ready_pin_stays_low(void) {
+    boot_all();
+    gpio_set_dir(PIN_READY_LED, true);
+    run_cli("gpio 12 1");
+    CHECK(!gpio_get_out_level(PIN_READY_LED) && !gpio_get(PIN_READY_LED));
+    CHECK(gpio_get_function(PIN_READY_LED) == GPIO_FUNC_SIO);
+    CHECK(strstr(g_out, "not CLI-writable") != NULL);
+    return true;
+}
+
+static bool v185_cli_mic_stalta_and_piv_pair2(void) {
+    boot_all();
+    // 1. Default mic det is auto (tracker for driver, stalta for putter).
+    run_cli("shot mic");
+    CHECK(strstr(g_out, "mic det    : auto->tracker  stalta=768 (3.00x)  min_dev=20 codes") != NULL);
+    run_cli("shot mic only putter");
+    CHECK(strstr(g_out, "only(putter,beam=off)") != NULL &&
+          shot_mic_det_effective() == SHOT_MIC_DET_STALTA);
+    run_cli("shot mic");
+    CHECK(strstr(g_out, "mic det    : auto->stalta") != NULL);
+
+    // 2. Explicit `shot mic det <auto|stalta|tracker>` + invalid rejected.
+    run_cli("shot mic det tracker");
+    CHECK(strstr(g_out, "tracker->tracker") != NULL &&
+          shot_mic_det_effective() == SHOT_MIC_DET_TRACKER);
+    run_cli("shot mic det stalta");
+    CHECK(strstr(g_out, "stalta->stalta") != NULL &&
+          shot_mic_det_effective() == SHOT_MIC_DET_STALTA);
+    run_cli("shot mic det bogus");
+    CHECK(strstr(g_out, "ERR:") != NULL &&
+          shot_mic_det_effective() == SHOT_MIC_DET_STALTA);
+    run_cli("shot mic det auto");
+    CHECK(strstr(g_out, "auto->stalta") != NULL);
+
+    // 3. `shot mic stalta <ratio|q8> [min_dev]` accepts float ratio or Q8 integer.
+    run_cli("shot mic stalta 2.5 25");
+    CHECK(strstr(g_out, "q8=640 (2.50x) min_dev=25 codes") != NULL &&
+          shot_proto()->mic_stalta_q8 == 640u && shot_proto()->mic_stalta_min_dev == 25u);
+    run_cli("shot mic stalta 1024");
+    CHECK(strstr(g_out, "q8=1024 (4.00x) min_dev=25 codes") != NULL &&
+          shot_proto()->mic_stalta_q8 == 1024u);
+    run_cli("shot mic stalta 0.5 20");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_proto()->mic_stalta_q8 == 1024u);
+    run_cli("shot mic stalta 3.0 5");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_proto()->mic_stalta_min_dev == 25u);
+
+    // 4. `shot pat piv_pair2_us` bounds (0 or 1000..6000) and `shot pat piv` readout.
+    run_cli("shot pat piv");
+    CHECK(strstr(g_out, "pair2=0") != NULL);
+    run_cli("shot pat piv_pair2_us 999");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_proto()->piv_pair2_us == 0u);
+    run_cli("shot pat piv_pair2_us 6001");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_proto()->piv_pair2_us == 0u);
+    run_cli("shot pat piv_pair2_us 3000");
+    CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_pair2_us == 3000u);
+    run_cli("shot pat piv");
+    CHECK(strstr(g_out, "pair2=3000") != NULL);
+    run_cli("shot pat piv_pair2_us 0");
+    CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_pair2_us == 0u);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -2205,6 +2268,8 @@ int main(int argc, char **argv) {
         TEST(v174_rev07_custom_cli_and_mic_only_t1a),
         TEST(v178_cli_stage_timing_and_shot_stat),
         TEST(v180_cli_dry_frame_args),
+        TEST(v185_cli_mic_stalta_and_piv_pair2),
+        TEST(v185_cli_ready_pin_stays_low),
 #undef TEST
     };
     if (argc == 2) {

@@ -278,6 +278,7 @@ void PrintUsage(const char* argv0) {
               << "  --no-bg-sub        (force +1 BG frame subtraction off)\n"
               << "  --c4-fallback      (force C4 Pass-2 stereo-corroborated wide spin fallback on)\n"
               << "  --no-c4-fallback   (force C4 Pass-2 wide spin fallback off)\n"
+              << "  --verbose-spin     (print per-pair Stage-1 / Pass-2 C4 spin diagnostics)\n"
               << "  --flight-dir FX,FY (override horizontal world target unit vector)\n"
               << "  --roi-height N     (standalone vertical ROI height in [64, 1400], step 4)\n"
               << "  --cam0-roi-y N     (standalone CAM0 vertical ROI top offset, even)\n"
@@ -294,6 +295,7 @@ int main(int argc, char** argv) {
     std::string yolo_dir = "/etc/pitrac/models/yolo26-ball-detector";
     std::string spin_dir = "/etc/pitrac/models/spin-predictor";
     bool use_raw12 = false;
+    bool verbose_spin = false;
     std::optional<bool> enable_c4_override;
     std::optional<bool> enable_bg_sub_override;
     std::optional<Vec3d> flight_dir_override;
@@ -335,6 +337,8 @@ int main(int argc, char** argv) {
             enable_c4_override = true;
         } else if (a == "--no-c4-fallback") {
             enable_c4_override = false;
+        } else if (a == "--verbose-spin") {
+            verbose_spin = true;
         } else if (a == "--flight-dir") {
             std::string s;
             Vec3d fd{};
@@ -723,8 +727,11 @@ int main(int argc, char** argv) {
 
     const std::vector<uint8_t> strobe_frames = GetStrobeFrameIndices(bundle);
     std::string source0, source1;
+    std::vector<std::string> verbose_spin_lines;
     const int total_iters = warmup + runs;
     for (int iter = 0; iter < total_iters; ++iter) {
+        const bool capture_verbose_spin = verbose_spin && (iter == total_iters - 1);
+        if (capture_verbose_spin) verbose_spin_lines.clear();
         double cp0 = 0, i0 = 0, po0 = 0, r0 = 0;
         double cp1 = 0, i1 = 0, po1 = 0, r1 = 0;
         double spin_acc_ms = 0.0;
@@ -830,10 +837,42 @@ int main(int argc, char** argv) {
                 IsValidProperRotationMatrix(sp_out.R_mid)) {
                 sp_out.extra_peaks.push_back(WidePeakCandidate{sp_out.R_mid, res.match_score, false});
             }
+            if (capture_verbose_spin) {
+                const Vec3d eul = SpinMatrixToEulerDeg(sp_out.R_mid);
+                const Vec3d rv = RodriguesLog(sp_out.R_mid);
+                const double step_deg = std::sqrt(rv[0] * rv[0] + rv[1] * rv[1] + rv[2] * rv[2]) * (180.0 / 3.14159265358979323846);
+                std::ostringstream vs;
+                vs << std::fixed << std::setprecision(2)
+                   << "  [STAGE1] " << (role == CameraRole::kCam0 ? "CAM0" : "CAM1")
+                   << " f" << static_cast<unsigned>(d1.frame_index) << "->f" << static_cast<unsigned>(d2.frame_index)
+                   << " ok=" << (sp_out.ok ? 1 : 0)
+                   << " score=" << sp_out.match_score
+                   << " margin=unmeasured"
+                   << " euler=(" << eul[0] << "," << eul[1] << "," << eul[2] << ")deg"
+                   << " step=" << step_deg << "deg"
+                   << " z_range=[" << z_range.z_min_deg << "," << z_range.z_max_deg << "]"
+                   << " z_fb=" << (res.z_used_fallback ? 1 : 0);
+                verbose_spin_lines.push_back(vs.str());
+            }
             return sp_out;
         };
 
         V2SpinExtraCallbacks spin_extra_cbs{};
+        if (capture_verbose_spin) {
+            spin_extra_cbs.trace_pair = [&](const char* stage, size_t pair, double dt_sec,
+                                            std::optional<double> diff, bool conflict) {
+                std::ostringstream vs;
+                vs << std::fixed << std::setprecision(2)
+                   << "  [" << stage << "] pair=" << pair << "->" << (pair + 1)
+                   << " dt_us=" << dt_sec * 1e6;
+                if (diff) {
+                    vs << " stereo_diff_3d_rpm=" << *diff << " conflict=" << (conflict ? 1 : 0);
+                } else {
+                    vs << " conflict=not_compared";
+                }
+                verbose_spin_lines.push_back(vs.str());
+            };
+        }
         spin_extra_cbs.spin_uniqueness_fn = [&](CameraRole role,
                                                 const BallDetection2D& d1,
                                                 const BallDetection2D& d2,
@@ -870,6 +909,14 @@ int main(int argc, char** argv) {
             spin_acc_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
             u_out.peak_margin = margin;
             u_out.distinct_competitors_evaluated = n_comp;
+            if (capture_verbose_spin) {
+                std::ostringstream vs;
+                vs << "  [SOLO_UNIQUENESS] " << (role == CameraRole::kCam0 ? "CAM0" : "CAM1")
+                   << " f" << static_cast<unsigned>(d1.frame_index) << "->f" << static_cast<unsigned>(d2.frame_index)
+                   << " score=" << cand_score << " comp=" << n_comp << " margin="
+                   << (u_out.ok && n_comp > 0 ? std::to_string(margin) : "unmeasured");
+                verbose_spin_lines.push_back(vs.str());
+            }
             return u_out;
         };
         spin_extra_cbs.spin_batch_score_fn = [&](CameraRole role,
@@ -966,6 +1013,25 @@ int main(int argc, char** argv) {
                             pm[static_cast<size_t>(r)][static_cast<size_t>(c)] = pk.first(r, c);
                     sp_out.extra_peaks.push_back(WidePeakCandidate{pm, pk.second, false});
                 }
+                if (capture_verbose_spin) {
+                    const Vec3d eul = SpinMatrixToEulerDeg(sp_out.R_mid);
+                    const Vec3d rv = RodriguesLog(sp_out.R_mid);
+                    const double step_deg = std::sqrt(rv[0] * rv[0] + rv[1] * rv[1] + rv[2] * rv[2]) * (180.0 / 3.14159265358979323846);
+                    std::ostringstream vs;
+                    vs << std::fixed << std::setprecision(2)
+                       << "  [PASS2_C4] " << (role == CameraRole::kCam0 ? "CAM0" : "CAM1")
+                       << " f" << static_cast<unsigned>(d1.frame_index) << "->f" << static_cast<unsigned>(d2.frame_index)
+                       << " ok=" << (sp_out.ok ? 1 : 0)
+                       << " score=" << sp_out.match_score
+                       << " margin=" << sp_out.peak_margin
+                       << " comp=" << sp_out.distinct_competitors_evaluated
+                       << " euler=(" << eul[0] << "," << eul[1] << "," << eul[2] << ")deg"
+                       << " step=" << step_deg << "deg"
+                       << " z_range=[" << z_range.z_min_deg << "," << z_range.z_max_deg << "]"
+                       << " seed=" << (seed_R_mid != nullptr ? 1 : 0)
+                       << " win_seed=" << (sp_out.winner_from_extra_seed ? 1 : 0);
+                    verbose_spin_lines.push_back(vs.str());
+                }
                 return sp_out;
             };
         }
@@ -1024,7 +1090,19 @@ int main(int argc, char** argv) {
     for (const auto& note : resolved.override_notes) {
         std::cout << "override_note:   " << note << "\n";
     }
-    std::cout << "detections:      cam0=" << last_det0.size() << "  cam1=" << last_det1.size()
+    size_t refined_cam0 = 0u;
+    size_t refined_cam1 = 0u;
+    for (const auto& d : last_det0) {
+        if (d.refined) ++refined_cam0;
+    }
+    for (const auto& d : last_det1) {
+        if (d.refined) ++refined_cam1;
+    }
+    const size_t refined_balls = refined_cam0 + refined_cam1;
+    const size_t total_balls = last_det0.size() + last_det1.size();
+    std::cout << "detections:      cam0=" << last_det0.size()
+              << "  cam1=" << last_det1.size()
+              << "  refined=" << refined_balls << "/" << total_balls
               << "  matched_3d=" << last_shot.matched_stereo_points << "\n";
     std::cout << "result:          admissible=" << (last_shot.admissible ? 1 : 0)
               << " publish_eligible=" << (last_shot.publish_eligible ? 1 : 0)
@@ -1049,6 +1127,17 @@ int main(int argc, char** argv) {
     }
     for (const auto& reason : last_shot.spin_rejection_reasons) {
         std::cout << "spin_rejection:  " << reason << "\n";
+    }
+    if (verbose_spin) {
+        std::cout << "\n--- Verbose Spin Diagnostics (last timed run includes trace overhead) ---\n";
+        std::cout << "  spin_reason: source=" << (last_shot.spin_source.empty() ? "NONE" : last_shot.spin_source)
+                  << " stereo_diff_3d_rpm="
+                  << (last_shot.spin_stereo_diff_3d_rpm ? std::to_string(*last_shot.spin_stereo_diff_3d_rpm) : "none")
+                  << " peer_seed=" << (last_shot.spin_used_peer_seed ? 1 : 0)
+                  << " rejections=" << last_shot.spin_rejection_reasons.size() << "\n";
+        for (const auto& line : verbose_spin_lines) {
+            std::cout << line << "\n";
+        }
     }
 
     std::cout << "\n--- Warmed Stage Timings (warmup=" << warmup << ", runs=" << runs << ", ms: median [min..max]) ---\n";

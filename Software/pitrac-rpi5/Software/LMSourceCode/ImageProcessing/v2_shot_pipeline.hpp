@@ -192,6 +192,9 @@ using SameCameraSpinBatchScoreFn = std::function<std::vector<float>(
 struct V2SpinExtraCallbacks {
     SameCameraSpinUniquenessFn spin_uniqueness_fn;
     SameCameraSpinBatchScoreFn spin_batch_score_fn;
+    // Optional replay observer: matched pair index (NOT frame index), dt in
+    // seconds, stereo distance in RPM (absent if not compared), disagreement.
+    std::function<void(const char*, size_t, double, std::optional<double>, bool)> trace_pair;
 };
 
 struct V2ShotPipelineConfig {
@@ -300,6 +303,43 @@ RawFrame SubtractBackgroundFrame(
 JoinedShotBundle BuildBgSubtractedBundle(
     const JoinedShotBundle& raw_bundle,
     bool enable_bg_subtraction);
+
+// Sanitize a shot event_key for safe flat JPEG filenames in /var/lib/pitrac/images.
+std::string SanitizeShotEventKeyForFilename(const std::string& event_key);
+
+// Build a combined stroboscopic composite frame for `role` using pixel-wise maximum
+// across all valid strobe frames (strictly excluding `bundle.BgFrameIndex()`).
+// Returns std::nullopt when fewer than 2 valid same-dimension strobe frames exist.
+std::optional<RawFrame> BuildStroboscopicCompositeFrame(
+    const JoinedShotBundle& bundle,
+    CameraRole role);
+
+struct ShotHistoryImageEntry {
+    std::string filename;
+    CameraRole role = CameraRole::kCam0;
+    std::string image_type;
+    std::optional<uint8_t> frame_index;
+    bool is_composite = false;
+    bool is_bg = false;
+};
+
+// Return sorted unique detected ball frame indices across det0 and det1,
+// excluding out-of-range indices and bundle.BgFrameIndex().
+std::vector<uint8_t> CollectDetectedBallFrameIndices(
+    const JoinedShotBundle& bundle,
+    const std::vector<BallDetection2D>& cam0_detections,
+    const std::vector<BallDetection2D>& cam1_detections);
+
+// Return deterministic ordered Shot History image entries:
+// - When detected_frame_indices is non-empty (after filtering valid non-bg indices):
+//   emits ONLY the ball-bearing strobe frames f{k} first (ascending k, cam0+cam1),
+//   followed by optional bg frame, followed by optional composite last (if >=2 ball frames).
+// - When detected_frame_indices is empty (0 detections / debug capture):
+//   falls back to all valid non-bg strobe frames f0..f{N-1}, then optional bg, then optional composite last.
+std::vector<ShotHistoryImageEntry> PlanShotHistoryImages(
+    const JoinedShotBundle& bundle,
+    const std::vector<uint8_t>& detected_frame_indices);
+std::vector<ShotHistoryImageEntry> PlanShotHistoryImages(const JoinedShotBundle& bundle);
 
 // Run the full Board v4 multi-pulse metrology pipeline on a cleanly joined shot bundle.
 V2ProcessedShot ProcessJoinedShotBundle(

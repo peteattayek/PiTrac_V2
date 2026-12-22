@@ -1102,7 +1102,7 @@ class Link:
         return st, nxt
 
     def end(self, stop=None):
-        st, ver = struct.unpack_from('<BI', self.request(UPD_END, timeout=1.0, stop=stop))
+        st, ver = struct.unpack_from('<BI', self.request(UPD_END, timeout=3.0, stop=stop))
         return st, ver
 
     def apply(self, stop=None):

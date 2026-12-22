@@ -206,6 +206,8 @@ SUP_ERRORS = {
 }
 DATA_MAX = 251            # LINK_DATA_MAX
 CHUNK = 240               # what this tool sends per UPD_DATA
+MAX_IMAGE_BYTES = 1016 * 1024  # 1,016 KiB A/B partition cap (FWU_STAGE_BYTES, v1.84+)
+UPD_END_TIMEOUT_S = 3.0        # UPD_END tail flush + uncached XIP SHA-256 across <= 1,016 KiB
 
 # The CLI (protocol 4, src/link_cli.h)
 RESULT = '<BBIIIH'        # the CLI family's answer: status, flags, session, ticket, output
@@ -224,7 +226,7 @@ ABORT_TRIES = 10          # ...this many times; then the outcome is UNKNOWN
 
 # fwu_err_t (src/fw_update.h), in order, then the link's own.
 ERRORS = ['ok', 'STATE', 'NO_SLOT', 'SIZE', 'OFFSET', 'LENGTH', 'INCOMPLETE', 'DIGEST', 'IMAGE',
-          'NOT_TBYB', 'POWER', 'ARM_TIMEOUT', 'INTERRUPTED', 'FLASH', 'REBOOT', 'CLEANUP']
+          'NOT_TBYB', 'POWER', 'ARM_TIMEOUT', 'INTERRUPTED', 'FLASH', 'REBOOT', 'CLEANUP', 'BUSY']
 E_LINK_BUSY, E_LINK_MISMATCH, E_LINK_STALE, E_LINK_SESSION = 0xF8, 0xF9, 0xFA, 0xFB
 E_LINK_PI_RULE, E_LINK_LENGTH, E_LINK_UNKNOWN = 0xFC, 0xFD, 0xFE
 
@@ -239,14 +241,13 @@ EXPLAIN = {
     'OFFSET': 'a chunk was not at the offset the board expected',
     'LENGTH': 'a chunk was empty or ran past the declared size',
     'INCOMPLETE': 'the board has not received every byte yet',
-    'DIGEST': 'the SHA-256 of what arrived does not match: nothing was kept',
+    'DIGEST': 'the SHA-256 does not match: staging failed; the image cannot be applied',
     'IMAGE': 'not an RP2350 Arm Secure executable (no valid IMAGE_DEF in the first 4 KB)',
     'NOT_TBYB': 'the image is not flagged try-before-you-buy: built with PITRAC_TBYB=OFF? '
                 'Without it there is no automatic rollback, so the board refuses it',
     'POWER': 'the board must be RUNNING this Pi (it shuts it down to install)',
     'ARM_TIMEOUT': 'the board did not get the Pi powered down in time',
-    'INTERRUPTED': 'the install was cut short: the board left STANDBY (the power button?) '
-                   'or reset; the old image stays',
+    'INTERRUPTED': 'the install was cut short: install guard closed, aborted or reset',
     'FLASH': 'a flash sector did not read back as written; the other partition was cleared '
              'and the old image stays',
     'REBOOT': 'the boot ROM refused the update reboot; the other partition was cleared and '
@@ -254,6 +255,8 @@ EXPLAIN = {
     'CLEANUP': 'a failed install could NOT clear the other partition: it may hold an image a '
                'reset would launch WITHOUT a trial. Do not reset or power-cycle the board, '
                'except into BOOTSEL to reflash it over USB (BENCH_P8_PI.md 8.9)',
+    'BUSY': 'the board is not idle (beam on, detector armed, shot active, live strobe armed, '
+            'or supervised session active): disarm and retry',
 }
 STATES = ['idle', 'receiving', 'verified', 'armed', 'installing']
 RESULTS = ['none', 'installed', 'ROLLED BACK', 'INSTALL FAILED']
@@ -1077,7 +1080,8 @@ class Link:
         return st, nxt
 
     def end(self, stop=None):
-        st, ver = struct.unpack_from('<BI', self.request(UPD_END, timeout=1.0, stop=stop))
+        st, ver = struct.unpack_from('<BI', self.request(UPD_END, timeout=UPD_END_TIMEOUT_S,
+                                                         stop=stop))
         return st, ver
 
     def apply(self, stop=None):
@@ -1736,8 +1740,9 @@ def check_image(data, cap=None):
     if not img['tbyb']:
         raise UpdateError('not flagged try-before-you-buy (built with PITRAC_TBYB=OFF?): the board '
                           'refuses it, because a broken image could not roll back')
-    if cap is not None and len(data) > cap:
-        raise UpdateError('%d B: the board can stage at most %d B' % (len(data), cap))
+    limit = MAX_IMAGE_BYTES if cap is None else cap
+    if len(data) > limit:
+        raise UpdateError('%d B: the board can stage at most %d B' % (len(data), limit))
     return img
 
 
@@ -1885,11 +1890,25 @@ def cmd_update(link, args, out=_out, ask=None, stop=None):
                 'normal boot: always for an older version, and for an equal one when the '
                 'running image is in A (equal versions boot A). Then there is no fallback.'
                 % (vstr(new), vstr(info['version'])))
+        streaming = info['version'] >= (1 << 16 | 84)
+        if streaming:
+            out('WARNING  : BEGIN erases the partner fallback before transfer. '
+                'Aborting or declining APPLY cannot restore it. The running image stays.')
+            if not args.yes:
+                if stop():
+                    raise Stopped()
+                try:
+                    a = ask('Erase the partner fallback and start transfer? [y/N] ')
+                except (EOFError, Interrupted, KeyboardInterrupt):
+                    a = ''
+                if a.strip().lower() not in ('y', 'yes'):
+                    return _not_applied(link, out, 'not applied', False)
         mark = link.bytes_out               # from the BEGIN's first byte, what it holds is ours
         ver = send_image(link, data, out, stop)
         if ver != new:
             raise UpdateError('the board read version %s, this file says %s' % (vstr(ver), vstr(new)))
-        out('ready    : version %s is staged in the board\'s RAM' % vstr(ver))
+        where = 'on the board (boot sector held in RAM)' if streaming else 'in the board\'s RAM'
+        out('ready    : version %s is staged %s' % (vstr(ver), where))
         if not args.yes:
             if stop():
                 raise Stopped()
@@ -1956,7 +1975,7 @@ def show_info(link, args, stop=None):
     else:
         _out('layout   : no partition table (flat at 0x%06X): updates need the one-time '
              'conversion over USB (BENCH_P8_PI.md 8.7)' % i['run_start'])
-    _out('staging  : %d KB of RAM' % (i['capacity'] // 1024))
+    _out('staging  : %d KiB maximum image' % (i['capacity'] // 1024))
 
 
 def show_status(link, args, stop=None):
@@ -2394,7 +2413,7 @@ def main(argv=None):
     sf.add_argument('--json', action='store_true', help='emit machine-readable JSON')
     up = sub.add_parser('update', help='send, check and install a firmware image')
     up.add_argument('image', help='build/pitrac.bin (or build/pitrac.uf2)')
-    up.add_argument('--yes', action='store_true', help='apply without asking')
+    up.add_argument('--yes', action='store_true', help='erase the fallback and apply without asking')
     up.add_argument('--no-poweroff', action='store_true',
                     help='leave the shutdown to the board\'s request (gpio-shutdown overlay)')
     cp = sub.add_parser('cli', help='run one board CLI command (image 1.23 on)')

@@ -8,16 +8,21 @@
 // Instead the running firmware takes the new image over the serial link, and the
 // one reset happens after the Pi has shut down:
 //
-//   1. UPD_BEGIN / UPD_DATA / UPD_END: the Pi sends the image (build/pitrac.bin)
-//      into a RAM staging buffer, and the board checks its SHA-256 and that it is
-//      an RP2350 Arm executable flagged try-before-you-buy (TBYB).
+//   1. UPD_BEGIN / UPD_DATA / UPD_END (2 x 4 KB Deferred-Sector-0 streaming,
+//      v1.84+): only when RUNNING and strictly idle (beam off, detector
+//      disarmed, shot IDLE & not busy, no supervised session, live strobe off).
+//      UPD_BEGIN erases partner sector 0 first so an aborted transfer can never
+//      leave a stale bootable header. UPD_DATA holds sector 0 [0..4095] in RAM
+//      (s_sec0) and streams sectors 1..n-1 through a 4 KB page buffer (s_page)
+//      directly into partner flash. UPD_END flushes any partial tail sector,
+//      invalidates XIP cache, checks IMAGE_DEF/TBYB, and verifies full SHA-256
+//      across s_sec0 + uncached XIP reads of partner flash [4096..size).
 //   2. UPD_APPLY: the board records in the NOTE (below) that it owes the Pi its
 //      power back, then starts its normal orderly shutdown of the Pi
 //      (RPI5_SHUTDOWN pulse, wait for the Pi to read down).
-//   3. Back in STANDBY with the latch open, the board writes the image into the
-//      OTHER partition of its A/B pair, one 4 KB sector per superloop pass, and
-//      reads each one back. Sector 0, which holds the IMAGE_DEF, is erased first
-//      and written last.
+//   3. Back in STANDBY with the latch open, the board programs and reads back
+//      ONLY sector 0 (4 KB) from s_sec0 into partner offset 0. Sector 0,
+//      which holds the IMAGE_DEF, was erased first and is written last.
 //   4. A FLASH_UPDATE reboot into that partition. The boot ROM runs the new
 //      image once, on trial, with a 16.7 s watchdog.
 //   5. The new image checks itself at the end of init and BUYS itself
@@ -45,12 +50,14 @@
 //     well-formed block assembled by chance from half-programmed cells is not
 //     excluded, only vanishingly unlikely: it needs a 32-bit start marker, valid
 //     items and a 32-bit end marker at once.
-//   - Any step that FAILS -- an erase or program reports an error, or a read-back
+//   - A flash operation that FAILS -- an erase or program reports an error, or a read-back
 //     differs; in the last step e.g. a flash fault that cleared the TBYB bit and
-//     left a valid image a normal boot WOULD launch: sector 0 is zeroed (16 page
+//     left a valid image a normal boot WOULD launch: unless already verified
+//     erased during streaming, sector 0 is zeroed (16 page
 //     programs, no erase needed) and, if any byte then reads back other than
 //     0x00, erased. It counts as cleared only if every byte reads back 0x00, or
-//     0xFF after the erase. Otherwise the install ends in FWU_E_CLEANUP: the
+//     0xFF after the erase. If clearing fails or is blocked by a closed safety
+//     gate, even before APPLY, report INSTALL_FAILED / FWU_E_CLEANUP: the
 //     partition may then hold an image a reset would launch without a trial, and
 //     the board must be reflashed over USB before any other reset.
 //   - The one window left: two faults together. A fault in the last write that
@@ -88,8 +95,10 @@
 // too. A power-on (cold) reset loses the note, and with it the obligation, like
 // any other state.
 //
-// No flash is written while a Pi is powered: the image waits in RAM, and the
-// install is gated exactly like `cfg save` (config_store.h, "THE GUARD").
+// Streaming flash writes during UPD_BEGIN/DATA/END run ONLY while PS_RUNNING
+// and strictly idle (sector 0 erase and failure cleanup, never image commit), and
+// sector 0's commit in STANDBY is gated strictly like `cfg save` plus idle
+// hardware checks (config_store.h, "THE GUARD").
 //
 // FLASH LAYOUT (partition_table.json, installed once per board over USB):
 //   0x000000  8 KB   partition table (unpartitioned)
@@ -137,11 +146,12 @@
 #define FWU_SECTOR             4096u
 #define FWU_PAGE               256u
 
-// RAM the image is staged in while the Pi runs. Bigger images are refused at
-// UPD_BEGIN. Originally 288 KB (2026-10-20 r4); raised to 312 KB (319,488 B)
-// in v1.64 for future OTA headroom while keeping >= 12 KB free main RAM above
-// .heap. Raise further only with the RAM to spare.
-#define FWU_STAGE_BYTES        (312u * 1024u)
+// Maximum OTA image size accepted by UPD_BEGIN and advertised in LINK_INFO.
+// With v1.84's 2 x 4 KB Deferred-Sector-0 streaming (s_sec0 + s_page), the cap
+// matches the full 1,016 KiB A/B partition slot (1,040,384 B) while leaving the
+// 8 KiB partition table (0x000000) and 8 KiB dual-slot config_store (0x1FE000)
+// strictly outside the OTA cap.
+#define FWU_STAGE_BYTES        (1016u * 1024u)
 
 // UPD_APPLY must reach STANDBY within this. The orderly shutdown it starts ends
 // by PI_SHUTDOWN_MAX_WAIT_MS (60 s) whatever the Pi does; this is a backstop.
@@ -154,10 +164,10 @@
 // ---------------------------------------------------------------------------
 typedef enum {
     FWU_IDLE = 0,       // nothing staged
-    FWU_RECEIVING,      // UPD_BEGIN accepted: UPD_DATA expected at `received`
-    FWU_VERIFIED,       // the whole image is in RAM; digest and image checked
-    FWU_ARMED,          // UPD_APPLY accepted: install once the Pi is powered down
-    FWU_INSTALLING,     // writing the other partition, one sector per pass
+    FWU_RECEIVING,      // UPD_BEGIN accepted: streaming sectors 1..n-1, holding sector 0 in RAM
+    FWU_VERIFIED,       // sectors 1..n-1 in partner flash + s_sec0 in RAM; SHA-256 & image checked
+    FWU_ARMED,          // UPD_APPLY accepted: commit sector 0 once the Pi is powered down
+    FWU_INSTALLING,     // programming & verifying partner sector 0 before TBYB reboot
     FWU__STATES
 } fwu_state_t;
 
@@ -173,12 +183,13 @@ typedef enum {
     FWU_E_DIGEST,       // the SHA-256 does not match UPD_BEGIN's
     FWU_E_IMAGE,        // no RP2350 Arm Secure executable IMAGE_DEF in the first 4 KB
     FWU_E_NOT_TBYB,     // not flagged try-before-you-buy: no rollback if it failed
-    FWU_E_POWER,        // UPD_APPLY needs the board RUNNING a Pi
+    FWU_E_POWER,        // UPD_BEGIN/DATA/END/APPLY need the board RUNNING a Pi
     FWU_E_ARM_TIMEOUT,  // the board did not reach STANDBY in FWU_ARM_TIMEOUT_MS
     FWU_E_INTERRUPTED,  // the install was cut short: the board left STANDBY, or reset
     FWU_E_FLASH,        // a sector did not read back as written (the partner was cleared)
     FWU_E_REBOOT,       // the boot ROM refused the update reboot (the partner was cleared)
     FWU_E_CLEANUP,      // a failed install's partner could NOT be cleared: reflash over USB
+    FWU_E_BUSY,         // board not idle: beam, detector, shot, live strobe, or sup active
     FWU_E__COUNT
 } fwu_err_t;
 
@@ -240,8 +251,10 @@ void fwu_boot_check(void);
 void fwu_service(void);
 
 // The link's commands. Each is idempotent for a retry of the same request:
-// BEGIN restarts, a repeated DATA chunk is accepted again, END and APPLY repeat
-// their answer.
+// BEGIN restarts, a repeated DATA chunk is accepted again, END repeats its
+// answer while RUNNING and idle, and APPLY repeats FWU_OK while RUNNING or
+// SHUTTING_DOWN and idle. A refusal after a lost APPLY answer does not undo
+// acceptance: reconcile with UPD_STATUS; never abort on that evidence.
 fwu_err_t fwu_begin(uint32_t size, const uint8_t digest[32]);
 fwu_err_t fwu_data(uint32_t offset, const uint8_t *p, uint32_t n, uint32_t *next);
 fwu_err_t fwu_end(uint32_t *version);
@@ -279,9 +292,9 @@ const char *fwu_result_name(fwu_result_t r);
 const char *fwu_trial_name(fwu_trial_t t);
 const char *fwu_detail_name(fwu_result_t r, uint32_t detail);
 
-// The staging buffer, for the boot ROM's 4 KB work area at boot (partition-table
-// load, explicit buy), when nothing can be staged yet. NULL once an update has
-// started.
+// 4 KB scratch buffer (s_sec0), for the boot ROM's work area at boot
+// (partition-table load, explicit buy) or other scratch callers when nothing is
+// staged yet. NULL once an update has started.
 uint8_t *fwu_scratch(size_t *size);
 
 // ---------------------------------------------------------------------------
@@ -306,6 +319,10 @@ bool fwu_port_erase(uint32_t offs);
 bool fwu_port_program(uint32_t offs, const uint8_t *src, uint32_t n);
 // Physical flash, uncached and untranslated: what is really there.
 const uint8_t *fwu_port_read(uint32_t offs);
+// Invalidate XIP cache + memory barrier before reading freshly-written flash.
+void fwu_port_cache_invalidate(void);
+// Feed the watchdog if armed (around flash erase/program and SHA-256 scan).
+void fwu_port_watchdog_kick(void);
 // rom_explicit_buy(). 0 on success.
 int  fwu_port_buy(void);
 // A FLASH_UPDATE reboot into the partition starting at `start`. Returns only on

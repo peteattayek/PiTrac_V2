@@ -108,18 +108,19 @@
             <div class="flex flex-wrap items-center gap-2 text-xs">
               <span class="text-base font-semibold">Shot Session &amp; LIVE Control</span>
               <span id="v4-lm-badge" class="badge badge-neutral badge-sm">Checking…</span>
+              <span id="v4-sleep-badge" class="badge badge-sm hidden"></span>
               <span id="v4-rig-badge" class="badge badge-outline badge-sm">Rig: —</span>
+              <span id="v4-piv-fps-badge" class="badge badge-outline badge-sm font-mono">PIV: —</span>
               <span id="v4-ready-gate-badge" class="badge badge-warning badge-sm hidden"></span>
             </div>
             <div class="flex flex-wrap items-center gap-1.5">
-              <button type="button" class="btn btn-sm btn-success btn-outline" id="v4-lm-start-btn" onclick="controlPitracLm('start')">
+              <button type="button" class="btn btn-sm btn-success" id="v4-live-session-btn"
+                      onclick="startLiveContinuousSession(false)"
+                      title="Arm LIVE auto-rearm (light sheet + strobe), reusing valid in-RAM strobe calibration when available">
                 Start LM
               </button>
               <button type="button" class="btn btn-sm btn-error" id="v4-lm-stop-btn" onclick="controlPitracLm('stop')">
                 Stop LM &amp; Disarm
-              </button>
-              <button type="button" class="btn btn-sm btn-primary" id="v4-sess-apply-btn" onclick="saveV4SessionConfig(true)">
-                Save &amp; Restart LM
               </button>
             </div>
           </div>
@@ -142,15 +143,18 @@
                 <option value="right">Right</option>
               </select>
             </label>
-            <label class="flex items-center gap-1" title="Opt-in idle sleep: after idle timeout, disarms LIVE strobe and drops light sheet to 5 % DRY standby; waving a club wakes the unit">
+            <label class="flex items-center gap-1" title="After idle timeout (&lt; 300 s FW dead-man limit), disarms LIVE strobe and drops light sheet to 5% DRY standby; waving a club wakes and auto-rearms LIVE">
               Idle Sleep (5% Wake):
               <select id="v4-sess-idle-sleep" class="select select-xs select-bordered font-mono">
                 <option value="0" selected>Off</option>
-                <option value="300">5 min</option>
-                <option value="600">10 min</option>
-                <option value="900">15 min</option>
+                <option value="60">1 min</option>
+                <option value="120">2 min</option>
+                <option value="240">4 min</option>
               </select>
             </label>
+            <button type="button" class="btn btn-xs btn-outline" id="v4-sess-save-btn" onclick="saveV4SessionConfig(false)">
+              Save Settings
+            </button>
           </div>
 
           <!-- Advanced Engineering Tuning Row (Advanced: ON) -->
@@ -168,7 +172,7 @@
               <input type="number" id="v4-sess-sheet-x" value="0" min="0" max="1600" step="10"
                      class="input input-xs input-bordered w-16 font-mono" />
             </label>
-            <label class="flex items-center gap-1" title="Mira220 shot gain: 1 = native RAW8; 2..8 = native RAW12 (Y12P) black-subtracted linear digital gain (4x recommended for 9 A x 9-15 us)">
+            <label class="flex items-center gap-1" title="Mira220 shot gain: 1 = RAW8; 2..8 = RAW12 (Y12P) linear digital gain (4x recommended)">
               Gain:
               <input type="number" id="v4-sess-gain" value="4" min="1" max="8" step="1"
                      class="input input-xs input-bordered w-14 font-mono" />
@@ -183,11 +187,32 @@
                 <option value="5">5% (Low)</option>
               </select>
             </label>
+            <label class="flex items-center gap-1" title="Optional PIV frame period override in us (4500..25000); leave blank for automatic ROI-derived default">
+              PIV (µs):
+              <input type="number" id="v4-sess-piv-period" value="" min="4500" max="25000" step="50"
+                     placeholder="Auto (ROI)" oninput="updateV4PivFpsDisplay()"
+                     class="input input-xs input-bordered w-24 font-mono" />
+              <span id="v4-sess-piv-effective" class="font-mono opacity-75"></span>
+            </label>
+            <label class="flex items-center gap-1" title="Optical beam path length in mm (0.01..1000.00 mm, persisted in session config)">
+              Beam Path (mm):
+              <input type="number" id="v4-sess-beam-path" value="38.00" min="0.01" max="1000.0" step="0.01"
+                     oninput="syncV4BeamPathInput(this)"
+                     class="input input-xs input-bordered w-20 font-mono" />
+            </label>
+            <div class="flex flex-wrap items-center gap-1.5 ml-auto">
+              <button type="button" class="btn btn-xs btn-outline" id="v4-lm-start-btn" onclick="startStandbyLm()">
+                Start LM (Standby / No Light Sheet)
+              </button>
+              <button type="button" class="btn btn-xs btn-primary btn-outline" id="v4-sess-apply-btn" onclick="saveV4SessionConfig(true)">
+                Save &amp; Restart LM
+              </button>
+            </div>
           </div>
 
           <div id="v4-wake-rearm-banner" class="alert alert-warning py-2 px-3 text-xs hidden">
             <div class="flex flex-wrap items-center justify-between gap-2 w-full">
-              <span><strong>Woke from 5% standby:</strong> LIVE strobe was disarmed during sleep (session parked in STANDBY, no auto 9 A flash). Re-arm LIVE strobe via your supervised bench procedure, then click <em>Verify Live &amp; Restart LM</em>.</span>
+              <span><strong>Wake needs LIVE re-arm.</strong> Calibration pulses may have fired. Keep eyes clear, verify OFF and resolve any fault before using <em>Start LM</em> to confirm LIVE again.</span>
               <div class="flex items-center gap-1.5">
                 <button type="button" class="btn btn-xs btn-primary" id="v4-wake-verify-btn" onclick="verifyLiveAndRestartLm()">Verify Live &amp; Restart LM</button>
                 <button type="button" class="btn btn-xs btn-outline" onclick="dismissWakeBanner()">Dismiss</button>
@@ -231,38 +256,38 @@
           <!-- Supervised LIVE Session Controls (Core) -->
           <div class="bg-base-100 rounded-box p-3 border border-base-300 space-y-3">
             <div class="flex flex-wrap items-center justify-between gap-2">
-              <label class="label cursor-pointer justify-start gap-2 py-0">
-                <input type="checkbox" id="v4-cal-confirm" class="checkbox checkbox-xs checkbox-warning" />
-                <span class="label-text text-xs font-medium">
-                  Live 850 nm calibration safety check: garage clear, no eyes in beam, heatsink verified, GPIO27=0
-                </span>
-              </label>
-              <label class="flex items-center gap-1 text-xs v4-advanced-only hidden">
+              <span class="text-xs opacity-75">
+                850 nm eye-safety confirmation opens automatically when clicking <strong>Start LM</strong> or <strong>Re-run Strobe Calibration</strong>.
+              </span>
+              <label class="flex items-center gap-1 text-xs v4-advanced-only hidden" title="Session strobe calibration target current (2.0..9.0 A, synced across Session and Bench)">
                 Target A:
-                <input type="number" id="v4-cal-amps" value="9.0" min="2.0" max="9.0" step="0.5"
+                <input type="number" id="v4-cal-amps" value="9.0" min="2.0" max="9.0" step="0.1"
+                       oninput="onV4TargetAmpsInput(this)"
                        class="input input-xs input-bordered w-16 font-mono" />
               </label>
             </div>
             <div class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-base-300">
               <div class="space-y-2">
-                <strong class="text-xs uppercase tracking-wide">Continuous LIVE Session (Auto-Rearm)</strong>
-                <p class="text-xs opacity-75">Calibrates 9 A, syncs Beam Duty &amp; Ready Gate, starts <code>pitrac-lm</code> in continuous auto-rearm, and disarms LIVE on Stop LM &amp; Disarm. Check physical J7 green LED before swinging.</p>
-                <div class="flex flex-wrap gap-2">
-                  <button type="button" class="btn btn-sm btn-error" id="v4-live-session-btn"
-                          onclick="startLiveContinuousSession()">Calibrate &amp; Start LIVE Auto-Rearm</button>
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <strong class="text-xs uppercase tracking-wide">Continuous LIVE (Auto-Rearm)</strong>
+                  <button type="button" class="btn btn-xs btn-warning btn-outline" id="v4-live-recal-btn"
+                          onclick="startLiveContinuousSession(true)"
+                          title="Force a fresh 3% staircase + strobe calibration sweep even if same-boot calibration is valid">
+                    Re-run Strobe Calibration
+                  </button>
                 </div>
+                <p class="text-xs opacity-75"><strong>Start LM</strong> confirms 850 nm eye safety in a modal, applies saved duty/PIV/beam path, reuses valid same-boot calibration (warm re-arm after Stop LM), and starts continuous auto-rearm. Verify solid J7 green LED before swinging.</p>
                 <pre id="v4-live-session-result" class="text-xs font-mono whitespace-pre-wrap"></pre>
               </div>
               <div class="space-y-2 md:border-l md:border-base-300 md:pl-3">
                 <strong class="text-xs uppercase tracking-wide">Supervised LIVE once</strong>
-                <p id="v4-once-status" class="text-xs">Select LIVE once and start the LM to prepare the cameras. No automatic arm.</p>
+                <p id="v4-once-status" class="text-xs">Select LIVE once and use Advanced → Save &amp; Restart LM to prepare cameras. Separate confirmation required; no auto-rearm.</p>
                 <div class="flex flex-wrap gap-2">
                   <button type="button" class="btn btn-sm btn-warning" id="v4-once-calibrate" disabled
                           onclick="runLiveOnce('calibrate')">Calibrate for one shot</button>
                   <button type="button" class="btn btn-sm btn-error" id="v4-once-confirm" disabled
                           onclick="runLiveOnce('confirm')">Arm one shot</button>
                 </div>
-                <p class="text-xs opacity-75">Calibration emits IR and holds LIVE for up to 30 s for a separate confirmation. No automatic rearm. Use Stop LM &amp; Disarm to cancel. Never swing on a browser indication alone.</p>
                 <pre id="v4-once-result" class="text-xs whitespace-pre-wrap"></pre>
               </div>
             </div>
@@ -325,11 +350,11 @@
               <label class="label cursor-pointer gap-2 py-0">
                 <input type="checkbox" id="v4-flash-confirm" class="checkbox checkbox-xs checkbox-warning" />
                 <span class="label-text text-xs font-medium">
-                  Live 850 nm flash safety check: garage clear, no eyes in beam, heatsink verified
+                  Live 850 nm flash safety check: area clear, eyes away, heatsink verified
                 </span>
               </label>
-              <label class="flex items-center gap-1 text-xs">
-                Target A:
+              <label class="flex items-center gap-1 text-xs" title="Single-flash preview current (capped <= 5.5 A; clamped to session Target A if lower)">
+                Flash A:
                 <input type="number" id="v4-flash-amps" value="3.5" min="1.0" max="5.5" step="0.5"
                        class="input input-xs input-bordered w-16 font-mono" />
               </label>
@@ -524,8 +549,8 @@
           </div>
 
           <div class="flex flex-wrap items-center gap-3 text-xs" id="guided-params-row">
-            <label class="flex items-center gap-1" id="guided-amps-wrap">
-              Target A:
+            <label class="flex items-center gap-1" id="guided-amps-wrap" title="Guided sweep strobe current (capped <= 6.0 A; clamped to session Target A if lower)">
+              Sweep A:
               <input type="number" id="guided-amps" value="5.5" min="0.5" max="6.0" step="0.1"
                      class="input input-xs input-bordered w-16 font-mono" />
             </label>
@@ -670,8 +695,8 @@
                   <input type="checkbox" id="raw12-use-strobe" class="checkbox checkbox-xs checkbox-warning" onchange="onRaw12StrobeToggle()" />
                   <span class="label-text text-xs font-semibold">Use 850 nm Strobe (manual single pair / World Pose)</span>
                 </label>
-                <label class="flex items-center gap-1">
-                  Target A:
+                <label class="flex items-center gap-1" title="Manual RAW12 flash current (capped <= 6.0 A; clamped to session Target A if lower)">
+                  Flash A:
                   <input type="number" id="raw12-flash-amps" value="4.0" min="1.0" max="6.0" step="0.5"
                          class="input input-xs input-bordered w-16 font-mono" disabled />
                 </label>
@@ -741,7 +766,7 @@
             <span class="font-semibold">Trigger Mode A/B (RAM, LM stopped):</span>
             <label class="inline-flex items-center gap-1">
               <span class="opacity-75">path (mm)</span>
-              <input type="number" id="v4-trig-opt-path-mm" class="input input-bordered input-xs w-20 font-mono" value="38.0" min="20.0" max="60.0" step="0.5" title="Optical beam path length in mm (20.0..60.0)" />
+              <input type="number" id="v4-trig-opt-path-mm" class="input input-bordered input-xs w-20 font-mono" value="38.0" min="20.0" max="60.0" step="0.5" oninput="syncV4BeamPathInput(this)" title="Optical beam path length in mm (20.0..60.0, synced with session beam_path_mm)" />
             </label>
             <label class="inline-flex items-center gap-1">
               <span class="opacity-75">gaps</span>
@@ -754,11 +779,11 @@
             </label>
             <label class="inline-flex items-center gap-1">
               <span class="opacity-75">PIV period</span>
-              <select id="v4-trig-opt-piv-period" class="select select-bordered select-xs font-mono" title="Optional Multi-Frame PIV period (ROI cadence) in microseconds">
-                <option value="" selected>Keep current period (no change)</option>
-                <option value="11500">11,500 µs (1600×1400 · 87 fps)</option>
-                <option value="8350">8,350 µs (1600×1000 · 120 fps)</option>
-                <option value="7550">7,550 µs (1600×900 · 133 fps)</option>
+              <select id="v4-trig-opt-piv-period" class="select select-bordered select-xs font-mono" onchange="onV4TrigPivSelectChange()" title="Multi-Frame PIV period (ROI cadence) in microseconds">
+                <option value="" id="v4-trig-opt-piv-auto-opt" selected>Auto (ROI default)</option>
+                <option value="11500">11,500 µs (ROI 1400 · ~87 fps)</option>
+                <option value="8350">8,350 µs (ROI 1000 · ~120 fps)</option>
+                <option value="7550">7,550 µs (ROI 900 · ~132 fps)</option>
               </select>
             </label>
             <button type="button" class="btn btn-xs btn-outline btn-primary" id="v4-trig-opt-btn" onclick="configureTriggerMode('optical')">
@@ -774,8 +799,7 @@
               2b: Audio-Only (1.74+ beam=off)
             </button>
           </div>
-          <p class="text-xs opacity-70">PIV periods are recommendations for the indicated camera ROI, not measured frame rates. Changing the period does not change the ROI.</p>
-          <p class="text-xs opacity-70">Multi-Frame SHORT (FW 1.80+) handles both full shots and slow putts. SHORT requests five pulses; firmware can adjust gaps or drop pulses to stay within 150 ms. Check the shot report for scheduled pulses. Read path, hand, pattern, HPF, clipping and mic mode with shot cfg. Beam shows the pin setting, not proof of LIVE duty. The supervised commands below can disarm.</p>
+          <p class="text-xs opacity-70" id="v4-trig-piv-note">Active PIV cadence follows ROI height unless overridden. Multi-Frame SHORT (FW 1.80+) handles full shots and putts within 150 ms; supervised commands below may disarm.</p>
           <div class="flex flex-wrap gap-1.5">
             <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('id')">id</button>
             <button type="button" class="btn btn-xs btn-outline" onclick="runSafeDiag('stat')">stat</button>
@@ -816,13 +840,14 @@
               <label class="label cursor-pointer justify-start gap-2 py-0">
                 <input type="checkbox" id="v4-bench-cal-confirm" class="checkbox checkbox-xs checkbox-warning" />
                 <span class="label-text text-xs font-medium">
-                  Live 850 nm calibration safety check: garage clear, no eyes in beam, heatsink verified, GPIO27=0
+                  Live 850 nm safety check: area clear, eyes away, heatsink verified, GPIO27=0
                 </span>
               </label>
               <div class="flex flex-wrap items-center gap-2">
-                <label class="flex items-center gap-1 text-xs">
+                <label class="flex items-center gap-1 text-xs" title="Session strobe calibration target current (2.0..9.0 A, synced with Session Target A)">
                   Target A:
                   <input type="number" id="v4-bench-cal-amps" value="9.0" min="2.0" max="9.0" step="0.5"
+                         oninput="onV4TargetAmpsInput(this)"
                          class="input input-xs input-bordered w-16 font-mono" />
                 </label>
                 <button type="button" class="btn btn-sm btn-warning gap-1" id="v4-cal-btn" onclick="runGuidedStrobeCal()">

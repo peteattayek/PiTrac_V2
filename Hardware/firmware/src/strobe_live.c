@@ -747,13 +747,49 @@ bool strobe_live_idle_expired(uint32_t now_ms, uint32_t touch_ms) {
 
 strobe_cal_step_t strobe_cal_next(uint16_t level, float amps, bool detected, float target_a,
                                   uint16_t *next_level) {
+    return strobe_cal_next_ex(level, amps, detected, target_a, 0u, next_level);
+}
+
+strobe_cal_step_t strobe_cal_next_ex(uint16_t level, float amps, bool detected, float target_a,
+                                     uint16_t hint_level, uint16_t *next_level) {
     if (next_level) *next_level = level;
     // Written so a NaN measurement aborts.
     if (!(amps <= target_a * STROBE_CAL_ABORT_RATIO)) return STROBE_CAL_OVERSHOOT;
     if (amps >= target_a) return STROBE_CAL_SOLVED;
     if (level >= STROBE_LIVE_GATE_CEILING) return STROBE_CAL_CEILING;
-    uint32_t step = detected ? STROBE_CAL_FINE_STEP : STROBE_CAL_COARSE_STEP;
+
+    uint32_t step;
+    const bool warm = (hint_level > 0u && hint_level <= STROBE_LIVE_GATE_CEILING);
+    if (!warm) {
+        step = detected ? STROBE_CAL_FINE_STEP : STROBE_CAL_COARSE_STEP;
+    } else if (!detected) {
+        step = STROBE_CAL_WARM_BLIND_STEP;
+        // Guard low-current hints (e.g. 2 A) against blindly jumping past H - 15.
+        if (hint_level <= STROBE_CAL_WARM_MARGIN ||
+            level >= (uint16_t)(hint_level - STROBE_CAL_WARM_MARGIN)) {
+            step = STROBE_CAL_FINE_STEP;
+        } else {
+            const uint32_t rem = (uint32_t)(hint_level - STROBE_CAL_WARM_MARGIN) - (uint32_t)level;
+            if (rem < step) step = (rem > STROBE_CAL_FINE_STEP) ? rem : STROBE_CAL_FINE_STEP;
+        }
+    } else {
+        const uint32_t stop_at = (hint_level > STROBE_CAL_WARM_MARGIN)
+                               ? (uint32_t)(hint_level - STROBE_CAL_WARM_MARGIN) : 0u;
+        if (amps < STROBE_CAL_WARM_FINE_RATIO * target_a &&
+            (uint32_t)level + STROBE_CAL_FINE_STEP < stop_at) {
+            const uint32_t rem = stop_at - (uint32_t)level;
+            step = (rem < STROBE_CAL_WARM_CLIMB_STEP) ? rem : STROBE_CAL_WARM_CLIMB_STEP;
+        } else {
+            step = STROBE_CAL_FINE_STEP;
+        }
+    }
+
+    if (step > STROBE_LIVE_GATE_STEP_MAX) step = STROBE_LIVE_GATE_STEP_MAX;
     uint32_t nx = (uint32_t)level + step;
+    if (warm && !detected && level < STROBE_LIVE_OPEN_LOAD_GATE_MAX &&
+        nx > STROBE_LIVE_OPEN_LOAD_GATE_MAX) {
+        nx = STROBE_LIVE_OPEN_LOAD_GATE_MAX;
+    }
     if (nx > STROBE_LIVE_GATE_CEILING) nx = STROBE_LIVE_GATE_CEILING;
     if (next_level) *next_level = (uint16_t)nx;
     return STROBE_CAL_STEP;

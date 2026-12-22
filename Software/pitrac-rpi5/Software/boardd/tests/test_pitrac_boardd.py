@@ -8,6 +8,7 @@ from contextlib import nullcontext
 import errno
 import hashlib
 import pathlib
+import re
 import struct
 import sys
 import tempfile
@@ -1003,7 +1004,8 @@ class TestPitracBoarddM1(unittest.TestCase):
                 self.assertEqual(res_bad["error"], "INVALID_PARAMS", bad_period)
             self.assertEqual(b182.executed_commands, [])
 
-            # Omitting piv_period_us preserves existing command list and leaves FW default untouched
+            # Even full-height auto must undo a stale runtime-only override.
+            b182.piv_period_us = 7550
             res_omit = core.handle_request(
                 self.web,
                 {
@@ -1012,8 +1014,8 @@ class TestPitracBoarddM1(unittest.TestCase):
                 },
             )
             self.assertTrue(res_omit["ok"], res_omit)
-            self.assertNotIn("piv_period_us", res_omit["data"])
-            self.assertNotIn("shot pat piv", b182.executed_commands)
+            self.assertEqual(res_omit["data"]["piv_period_us"], 11500)
+            self.assertIn("shot pat piv", b182.executed_commands)
             self.assertEqual(b182.piv_period_us, 11500)
 
             # Valid piv_period_us values (7550, 8350, 4500, 25000) send command + readback verify
@@ -1745,9 +1747,29 @@ class TestPitracBoarddM1(unittest.TestCase):
             )
             self.assertFalse(r_dir["ok"])
 
-            # >512 KiB file rejected before reading into RAM
+            # >512 KiB up to 1,016 KiB accepted by size cap; >1,016 KiB rejected before reading into RAM
+            mid = self.state_dir / "mid_600k.bin"
+            mid_img = build_fake_tbyb_image(1, 84) + (b"\x00" * (600 * 1024))
+            mid.write_bytes(mid_img)
+            mid_sha = hashlib.sha256(mid_img).hexdigest()
+            r_mid = self.core.handle_request(
+                self.web,
+                {"op": "ota_preflight", "params": {"image_path": str(mid), "expected_sha256": mid_sha}},
+            )
+            # Capacity on 1.23 mock is smaller than 600 KiB, so size read succeeds and hits IMAGE_TOO_LARGE (not INVALID_SIZE)
+            self.assertNotEqual(r_mid.get("error"), "INVALID_SIZE", r_mid)
+
+            exact_cap = self.state_dir / "exact_1016k.bin"
+            exact_cap.write_bytes(b"\x00" * (1016 * 1024))
+            r_exact = self.core.handle_request(
+                self.web,
+                {"op": "ota_preflight", "params": {"image_path": str(exact_cap), "expected_sha256": sha}},
+            )
+            # Exact 1,016 KiB passes size cap and fails on manifest SHA mismatch (not INVALID_SIZE)
+            self.assertEqual(r_exact.get("error"), "MANIFEST_MISMATCH")
+
             big = self.state_dir / "too_large.bin"
-            big.write_bytes(b"\x00" * (512 * 1024 + 1))
+            big.write_bytes(b"\x00" * (1016 * 1024 + 1))
             r_big = self.core.handle_request(
                 self.web,
                 {"op": "ota_preflight", "params": {"image_path": str(big), "expected_sha256": sha}},
@@ -4269,6 +4291,8 @@ class V174FakeBoardPort(FakeBoardPort):
         self.gaps_mm = [54.0, 60.0, 96.0, 58.0, 82.0, 64.0, 90.0, 56.0, 76.0]
         self.live_armed = False
         self.solved_level = 437
+        self.last_cal_target_a: Optional[float] = None
+        self.last_cal_confirm_ok: bool = False
         self.cli_overrides.update(
             {
                 "strobe live": "live     : OFF -- last ended: none\n",
@@ -4331,8 +4355,8 @@ class V174FakeBoardPort(FakeBoardPort):
             0,  # shot_state
             0,  # shot_disarm_reason
             1 if self.sup_state == 4 else 0,  # strobe_live_exit
-            0,  # strobe_gate_cmd
-            0,  # strobe_gate_hw
+            self.solved_level if self.live_armed else 0,  # strobe_gate_cmd
+            self.solved_level if self.live_armed else 0,  # strobe_gate_hw
             self.beam_cfg_duty_pm,
             self.beam_applied_duty_pm,
             self.uptime_ms,
@@ -4376,6 +4400,7 @@ class V174FakeBoardPort(FakeBoardPort):
                 "shot pat piv_period_us ",
                 "shot mic only ",
                 "shot mic thresh ",
+                "strobe cal ",
             )):
                 self._sync_dynamic_cli_overrides()
                 if line == "beam on":
@@ -4384,16 +4409,43 @@ class V174FakeBoardPort(FakeBoardPort):
                     self.beam_on = False
                 elif line.startswith("beam duty "):
                     self.beam_duty_pct = int(line.split()[-1])
+                    self.beam_cfg_duty_pm = self.beam_duty_pct * 10
                     self.cli_overrides[line] = f"duty <- {self.beam_duty_pct}.00 %  (level 216 of 1440, on the pin)\n"
+                elif line.startswith("strobe cal "):
+                    cal_a = float(line.split()[-1])
+                    if line not in self.cli_overrides:
+                        mean_a = round(cal_a - 0.001, 3)
+                        self.cli_overrides[line] = (
+                            f"SOLVED: level {self.solved_level} (42.68 %, TP3 nominal 5.29 V) for {cal_a:.2f} A.\n"
+                            f"  confirmation mean {mean_a:.3f} A (-0.0 %) over 3 pulses: every pulse within 5 % -- PASS\n"
+                            f"  Gate left at level {self.solved_level}. RAM only -- nothing is saved.\n"
+                            f"  Session cap: level 462 (45.12 %, TP3 nominal 5.60 V).\n"
+                        )
+                    cal_txt = self.cli_overrides[line]
+                    if "SOLVED:" in cal_txt and "within 5 % -- PASS" in cal_txt and "CAL FAILED" not in cal_txt:
+                        m_mean = re.search(r"confirmation mean ([0-9]+(?:\.[0-9]+)?) A", cal_txt)
+                        mean_disp = float(m_mean.group(1)) if m_mean else round(cal_a - 0.001, 3)
+                        self.last_cal_target_a = cal_a
+                        self.last_cal_confirm_ok = True
+                        if self.live_armed:
+                            self.cli_overrides["strobe live"] = (
+                                f"live     : *** ARMED *** for 12 s; idle exit in 288 s\n"
+                                f"watchdog : off: not armed with a Pi powered (a reset would cut its power)\n"
+                                f"staircase: proven to level {self.solved_level} (42.68 %); may raise to 462\n"
+                                f"cap      : level 462 (45.12 %), from 'strobe cal': where the\n"
+                                f"may fire : yes\n"
+                                f"cal      : {cal_a:.2f} A -> level {self.solved_level} (42.68 %), confirmation mean {mean_disp:.3f} A, within 5 %.\n"
+                            )
                 elif line == "strobe live on confirm":
                     self.live_armed = True
+                    cal_a_disp = self.last_cal_target_a if self.last_cal_target_a is not None else 9.0
                     live_status = (
                         f"live     : *** ARMED *** for 12 s; idle exit in 288 s\n"
                         f"watchdog : off: not armed with a Pi powered (a reset would cut its power)\n"
                         f"staircase: proven to level {self.solved_level} (42.68 %); may raise to 462\n"
                         f"cap      : level 462 (45.12 %), from 'strobe cal': where the\n"
                         f"may fire : yes\n"
-                        f"cal      : 9.00 A -> level {self.solved_level} (42.68 %), confirmation mean 8.999 A, within 5 %.\n"
+                        f"cal      : {cal_a_disp:.2f} A -> level {self.solved_level} (42.68 %), confirmation mean {cal_a_disp - 0.001:.3f} A, within 5 %.\n"
                     )
                     self.cli_overrides["strobe live"] = live_status
                     self.cli_overrides["strobe"] = (
@@ -4407,7 +4459,14 @@ class V174FakeBoardPort(FakeBoardPort):
                     )
                 elif line == "strobe live off":
                     self.live_armed = False
-                    self.cli_overrides["strobe live"] = "live     : OFF -- last ended: cli\n"
+                    off_status = "live     : OFF -- last ended: cli\n"
+                    if self.last_cal_target_a is not None:
+                        verdict = "within 5 %" if self.last_cal_confirm_ok else "*** NOT within 5 % ***"
+                        off_status += (
+                            f"cal      : {self.last_cal_target_a:.2f} A -> level {self.solved_level} (42.68 %), "
+                            f"confirmation mean {self.last_cal_target_a:.3f} A, {verdict}.\n"
+                        )
+                    self.cli_overrides["strobe live"] = off_status
                     self.cli_overrides["strobe"] = "strobe   : DRY -- live off\n"
                     self.cli_overrides[line] = "live OFF: gate 0, engine stopped, GPIO25 low. Watchdog now off.\n"
                 elif line == "shot cfg clip hybrid":
@@ -5792,6 +5851,404 @@ class TestFirmwareV180MultiFrameShotFrames(unittest.TestCase):
                     for k, v in expected.items():
                         self.assertEqual(sf_rpc["data"][k], v)
                         self.assertEqual(rep["data"]["shot_frames"][k], v)
+
+    def test_piv_period_roi_default_override_reconcile_and_in_ram_cal_reuse(self) -> None:
+        # 1) UPD_END timeout raised to 3.0 s for streaming OTA SHA-256 verification up to 1,016 KiB
+        seen_timeouts: list[float] = []
+        link_stub = pl.Link(V174FakeBoardPort(version=(1 << 16) | 84, cap_flags=0x7F), timeout=0.02, tries=2)
+        orig_req = link_stub.request
+
+        def spy_req(ftype, payload=b"", timeout=None, **kw):
+            if ftype == pl.UPD_END:
+                seen_timeouts.append(timeout)
+                return struct.pack("<BI", 0, (1 << 16) | 84)
+            return orig_req(ftype, payload, timeout=timeout, **kw)
+
+        link_stub.request = spy_req  # type: ignore[method-assign]
+        st_end, ver_end = link_stub.end()
+        self.assertEqual((st_end, ver_end), (0, (1 << 16) | 84))
+        self.assertEqual(seen_timeouts, [3.0])
+
+        # 2) parse_strobe_live_status extracts confirm_ok & cal_target_a cleanly
+        live_ok_txt = (
+            "live     : *** ARMED ***\n"
+            "staircase: proven to level 437 (42.68 %); may raise to 462 (45.12 %, TP3 5.60 V)\n"
+            "cap      : level 462 (45.12 %, TP3 5.60 V), from 'strobe cal'\n"
+            "may fire : yes\n"
+            "cal      : 9.00 A -> level 437 (42.68 %), confirmation mean 8.999 A, within 5 %.\n"
+        )
+        p_ok = daemon_mod.parse_strobe_live_status(live_ok_txt)
+        self.assertTrue(p_ok["ready_for_live_shot"])
+        self.assertTrue(p_ok["cal_valid"])
+        self.assertTrue(p_ok["confirm_ok"])
+        self.assertAlmostEqual(p_ok["cal_target_a"], 9.0, places=2)
+        self.assertEqual(p_ok["cal_level"], 437)
+
+        live_bad_cal_txt = live_ok_txt.replace("within 5 %.", "*** NOT within 5 % ***.")
+        p_bad = daemon_mod.parse_strobe_live_status(live_bad_cal_txt)
+        self.assertTrue(p_bad["cal_valid"])
+        self.assertFalse(p_bad["confirm_ok"])
+
+        # 3) ROI_HEIGHT=1000 auto-syncs 8350 us on connect_and_reconcile & configure_optical_pilot; never cfg save
+        with tempfile.TemporaryDirectory() as td:
+            b182 = V174FakeBoardPort(version=(1 << 16) | 82, cap_flags=0x7F)
+            core = BoardDaemonCore(
+                lambda: pl.Link(b182, timeout=0.02, tries=2),
+                pathlib.Path(td),
+                roi_height=1000,
+            )
+            boot = core.connect_and_reconcile()
+            self.assertEqual(b182.piv_period_us, 8350)
+            self.assertTrue(boot["piv_sync"]["synced"])
+            self.assertFalse(any("cfg save" in c for c in b182.executed_commands))
+
+            # Explicit override via sync_optical_timing persists across board reboot + daemon restart
+            res_sync = core.handle_request(
+                self.web,
+                {"op": "sync_optical_timing", "params": {"piv_period_us": 7550, "beam_path_mm": 40.5}},
+            )
+            self.assertTrue(res_sync["ok"], res_sync)
+            self.assertEqual(b182.piv_period_us, 7550)
+            self.assertAlmostEqual(b182.detect_path_mm, 40.50, places=2)
+
+            # Simulate Board 5 reboot (MCU resets back to 11500 us / 39.90 mm) and daemon restart
+            b182_rebooted = V174FakeBoardPort(version=(1 << 16) | 82, cap_flags=0x7F)
+            core2 = BoardDaemonCore(
+                lambda: pl.Link(b182_rebooted, timeout=0.02, tries=2),
+                pathlib.Path(td),
+                roi_height=1000,
+            )
+            core2.connect_and_reconcile()
+            self.assertEqual(b182_rebooted.piv_period_us, 7550)
+            self.assertAlmostEqual(b182_rebooted.detect_path_mm, 40.50, places=2)
+
+            # Clearing piv_period_us override (None) reverts to ROI-derived 8350 us
+            res_auto = core2.handle_request(
+                self.web,
+                {"op": "sync_optical_timing", "params": {"piv_period_us": None}},
+            )
+            self.assertTrue(res_auto["ok"], res_auto)
+            self.assertIsNone(res_auto["data"]["piv_period_us"])
+            self.assertEqual(res_auto["data"]["effective_piv_period_us"], 8350)
+            self.assertEqual(b182_rebooted.piv_period_us, 8350)
+
+            # 4) reuse_live_session reuses valid in-RAM strobe cal matching target_amps (within +-0.05 A)
+            b182_rebooted.cli_overrides["strobe live"] = live_ok_txt
+            b182_rebooted.live_armed = True
+            r_params = {"confirm_continuous_live": True, "target_amps": 9.0, "beam_path_mm": 40.5}
+
+            def reuse(**changes):
+                return core2.handle_request(self.web, {"op": "reuse_live_session", "params": {**r_params, **changes}})
+
+            self.assertEqual(reuse(tolerance_amps=0.051)["error"], "INVALID_PARAMS")
+            for duty_pm in (0xffff, 20):
+                b182_rebooted.beam_cfg_duty_pm = duty_pm
+                self.assertFalse(reuse()["data"]["reused"])
+            b182_rebooted.beam_cfg_duty_pm = core2._beam_duty_pct * 10
+            self.assertFalse(reuse(beam_path_mm=40.51)["data"]["reused"])
+            b182_rebooted.solved_level -= 1
+            self.assertFalse(reuse()["data"]["reused"])
+            b182_rebooted.solved_level += 1
+            b182_rebooted.cli_overrides["shot"] = "shot state : ARMED (live)\n"
+            self.assertEqual(reuse()["error"], "PILOT_UNVERIFIED")
+            self.assertFalse(core2._live_session_pending)
+            b182_rebooted.cli_overrides["shot"] = "shot state : IDLE (dry)\n"
+
+            # Mismatched target_a (8.5 vs 9.0) or just outside tolerance (8.94 vs 9.0) refuses reuse
+            r_miss = core2.handle_request(
+                self.web,
+                {"op": "reuse_live_session", "params": {"confirm_continuous_live": True, "target_amps": 8.94, "beam_path_mm": 40.5}},
+            )
+            self.assertTrue(r_miss["ok"], r_miss)
+            self.assertFalse(r_miss["data"]["reused"])
+            self.assertIn("target_amps_mismatch", r_miss["data"]["reason"])
+
+            # Changed beam_path_mm refuses reuse (detect path cannot run while strobe live is armed)
+            r_bp = core2.handle_request(
+                self.web,
+                {"op": "reuse_live_session", "params": {"confirm_continuous_live": True, "target_amps": 9.0, "beam_path_mm": 38.0}},
+            )
+            self.assertTrue(r_bp["ok"], r_bp)
+            self.assertFalse(r_bp["data"]["reused"])
+            self.assertIn("beam_path_changed", r_bp["data"]["reason"])
+
+            # Matching target_a (8.96 within 9.00 +- 0.05 A), beam_duty_pct, and beam_path_mm reuses cal & syncs piv_period_us
+            r_reuse = core2.handle_request(
+                self.web,
+                {
+                    "op": "reuse_live_session",
+                    "params": {
+                        "confirm_continuous_live": True,
+                        "target_amps": 8.96,
+                        "piv_period_us": 8350,
+                        "beam_path_mm": 40.5,
+                    },
+                },
+            )
+            self.assertTrue(r_reuse["ok"], r_reuse)
+            self.assertTrue(r_reuse["data"]["reused"])
+            self.assertTrue(r_reuse["data"]["live_session_armed"])
+            self.assertEqual(r_reuse["data"]["cal"]["level"], 437)
+            self.assertEqual(b182_rebooted.piv_period_us, 8350)
+            self.assertEqual(core2._live_applied_beam_duty_pct, core2._beam_duty_pct)
+            self.assertEqual(core2.handle_request(self.web, {
+                "op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"},
+            })["error"], "LEASE_BUSY")
+            self.assertTrue(core2._live_session_pending)
+            self.assertTrue(core2.handle_request(self.web, {"op": "disarm_live_session"})["ok"])
+            self.assertFalse(b182_rebooted.live_armed)
+            # No pending lease or cached duty: an externally armed MCU still needs verified OFF.
+            b182_rebooted.live_armed = True
+            b182_rebooted.cli_overrides["strobe live"] = live_bad_cal_txt
+            self.assertFalse(reuse()["data"]["reused"])
+            self.assertTrue(core2.handle_request(self.web, {"op": "disarm_live_session"})["ok"])
+            self.assertFalse(b182_rebooted.live_armed)
+
+            lease = core2.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})
+            self.assertTrue(lease["ok"], lease)
+            for params, period in (({"piv_period_us": 7550}, 7550), ({"auto_piv_roi_height": 1000}, 8350)):
+                pilot = core2.handle_request(self.web, {
+                    "op": "configure_optical_pilot", "params": {"confirm_optical_pilot": True, **params},
+                })
+                self.assertTrue(pilot["ok"], pilot)
+                self.assertEqual(b182_rebooted.piv_period_us, period)
+                self.assertEqual(b182_rebooted.detect_path_mm, 40.50)
+            self.assertIsNone(core2._piv_period_us)
+
+    def test_rearm_live_from_sleep_and_warm_cal_after_stop_lm(self) -> None:
+        """P12 Wave-to-Wake rearm_live_from_sleep + same-boot warm cal eligibility after Stop LM."""
+        with tempfile.TemporaryDirectory() as td:
+            port = V174FakeBoardPort(version=(1 << 16) | 85, cap_flags=0x7F)
+            pauses = []
+            core = BoardDaemonCore(
+                lambda: pl.Link(port, timeout=0.02, tries=2),
+                pathlib.Path(td) / "wake_rearm",
+                beam_duty_pct=20,
+                dry_beam_settle_s=0,
+                sleep_fn=lambda seconds: pauses.append((port.executed_commands[-1], seconds)),
+            )
+            core.connect_and_reconcile()
+
+            # 1) Cold boot (no same-boot _last_strobe_cal): rearm_live_from_sleep refuses fail-closed!
+            cam_lid = core.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["data"]["lease_id"]
+            self.assertTrue(core.handle_request(self.cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
+            r_cold = core.handle_request(
+                self.cam,
+                {"op": "rearm_live_from_sleep", "params": {"target_amps": 9.0, "beam_duty_pct": 20}},
+            )
+            self.assertFalse(r_cold["ok"])
+            self.assertEqual(r_cold["error"], "WARM_CAL_UNAVAILABLE")
+            self.assertNotIn("strobe live on confirm", port.executed_commands)
+            self.assertTrue(core.handle_request(self.cam, {"op": "release_lease", "params": {"lease_id": cam_lid}})["ok"])
+
+            # 2) Run full supervised calibration + handover -> SHOT_SESSION -> disarm_live_for_sleep -> rearm_live_from_sleep happy path
+            sup = core.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})["data"]["lease_id"]
+            for c in ("beam off", "adc 0 4096", "strobe live on confirm", "strobe gate 0", "strobe pulse 20", "strobe cal 9.0"):
+                self.assertTrue(
+                    core.handle_request(self.web, {"op": "run_supervised_cli", "params": {"command": c}})["ok"], c
+                )
+            self.assertTrue(
+                core.handle_request(
+                    self.web,
+                    {"op": "handover_live_session", "params": {"lease_id": sup, "confirm_continuous_live": True}},
+                )["ok"]
+            )
+            cam_lid = core.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["data"]["lease_id"]
+            self.assertTrue(core.handle_request(self.cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
+            self.assertTrue(core.handle_request(self.cam, {"op": "disarm_live_for_sleep"})["ok"])
+            self.assertFalse(port.live_armed)
+
+            # Non-owner / web peer refused
+            self.assertEqual(
+                core.handle_request(self.web, {"op": "rearm_live_from_sleep", "params": {"target_amps": 9.0}})["error"],
+                "PERMISSION_DENIED",
+            )
+            # Mismatched target_amps (> 0.1 A) and invalid params refused without live arm
+            before_cmds = len(port.executed_commands)
+            for bad_params, exp_err in (
+                ({"target_amps": 8.5, "beam_duty_pct": 20}, "WARM_CAL_UNAVAILABLE"),
+                ({"target_amps": 8.89, "beam_duty_pct": 20}, "WARM_CAL_UNAVAILABLE"),
+                ({"target_amps": True, "beam_duty_pct": 20}, "INVALID_PARAMS"),
+                ({"target_amps": 9.5, "beam_duty_pct": 20}, "INVALID_PARAMS"),
+                ({"target_amps": float("nan"), "beam_duty_pct": 20}, "INVALID_PARAMS"),
+                ({"target_amps": 9.0, "beam_duty_pct": 26}, "INVALID_PARAMS"),
+            ):
+                bad_res = core.handle_request(self.cam, {"op": "rearm_live_from_sleep", "params": bad_params})
+                self.assertFalse(bad_res["ok"], bad_params)
+                self.assertEqual(bad_res["error"], exp_err, bad_params)
+            self.assertEqual(len(port.executed_commands), before_cmds)
+
+            # Faulted board or safe_off_proven=False refuses fail-closed without arming
+            port.fault = 9
+            self.assertEqual(
+                core.handle_request(self.cam, {"op": "rearm_live_from_sleep", "params": {"target_amps": 9.0}})["error"],
+                "BOARD_NOT_READY",
+            )
+            port.fault = 0
+            port.auth_flags = 0x00  # safe_off_proven = False
+            self.assertEqual(
+                core.handle_request(self.cam, {"op": "rearm_live_from_sleep", "params": {"target_amps": 9.0}})["error"],
+                "BOARD_NOT_READY",
+            )
+            port.auth_flags = 0x80  # safe_off_proven = True
+
+            # Rebooted boot_session_id refuses fail-closed
+            orig_boot = port.boot_session_id
+            port.boot_session_id = orig_boot + 1
+            self.assertEqual(
+                core.handle_request(self.cam, {"op": "rearm_live_from_sleep", "params": {"target_amps": 9.0}})["error"],
+                "WARM_CAL_UNAVAILABLE",
+            )
+            port.boot_session_id = orig_boot
+
+            # A clean camera join does NOT release the daemon's arm/beam obligation.
+            wake = {"op": "rearm_live_from_sleep", "params": {"target_amps": 8.9, "beam_duty_pct": 15}}
+            self.assertTrue(core.handle_request(self.cam, {"op": "arm_shot", "params": {
+                "strobe_live": False, "beam_duty_pct": 5, "enable_beam_for_dry": True,
+            }})["ok"])
+            self.assertTrue(port.beam_on)
+            self.assertEqual(core.handle_request(self.cam, wake)["error"], "BOARD_NOT_READY")
+            self.assertTrue(core.handle_request(self.cam, {"op": "disarm_shot"})["data"]["verified"])
+            self.assertFalse(port.beam_on)
+
+            # Happy path: within +-0.1 A (8.9 A vs 9.0 A) re-arms LIVE directly with verified sequence!
+            port.executed_commands.clear()
+            rearm_ok = core.handle_request(self.cam, wake)
+            self.assertTrue(rearm_ok["ok"], rearm_ok)
+            self.assertTrue(any(cmd == "strobe cal 8.9" and sec >= 0.1 for cmd, sec in pauses),
+                            "strobe live must observe the 100 ms firmware pacing interval after confirmation")
+            self.assertTrue(rearm_ok["data"]["rearmed"])
+            self.assertEqual(rearm_ok["data"]["beam_duty_pct"], 15)
+            self.assertTrue(rearm_ok["data"]["strobe_cal"]["confirm_ok"])
+            self.assertTrue(port.live_armed)
+            self.assertEqual(
+                port.executed_commands,
+                ["shot disarm", "beam off", "adc 0 4096", "beam duty 15", "strobe live on confirm", "strobe cal 8.9", "strobe live"],
+            )
+            vr = core.handle_request(self.cam, {"op": "verify_live_readiness"})
+            self.assertTrue(vr["ok"] and vr["data"]["attested"], vr)
+            arm_after = core.handle_request(
+                self.cam,
+                {"op": "arm_shot", "params": {"strobe_live": True, "beam_duty_pct": 15}},
+            )
+            self.assertTrue(arm_after["ok"], arm_after)
+            self.assertTrue(core.handle_request(self.cam, {"op": "disarm_live_for_sleep"})["ok"])
+
+            # 3) Fail-safe verified disarm on precheck failure (no live arm) and cal failure (mandatory strobe live off!)
+            port.executed_commands.clear()
+            orig_adc = port.cli_overrides["adc 0 4096"]
+            port.cli_overrides["adc 0 4096"] = "ERR: adc busy\n"
+            r_pre_fail = core.handle_request(
+                self.cam,
+                {"op": "rearm_live_from_sleep", "params": {"target_amps": 8.9, "beam_duty_pct": 15}},
+            )
+            port.cli_overrides["adc 0 4096"] = orig_adc
+            self.assertFalse(r_pre_fail["ok"])
+            self.assertEqual(r_pre_fail["error"], "PRECHECK_FAILED")
+            self.assertNotIn("strobe live on confirm", port.executed_commands)
+
+            port.executed_commands.clear()
+            port.cli_overrides["strobe cal 8.9"] = "CAL FAILED: open load. Gate back to 0, still live.\n"
+            r_cal_fail = core.handle_request(
+                self.cam,
+                {"op": "rearm_live_from_sleep", "params": {"target_amps": 8.9, "beam_duty_pct": 15}},
+            )
+            del port.cli_overrides["strobe cal 8.9"]
+            self.assertFalse(r_cal_fail["ok"])
+            self.assertEqual(r_cal_fail["error"], "CAL_FAILED")
+            self.assertTrue(r_cal_fail.get("disarmed"), r_cal_fail)
+            self.assertFalse(port.live_armed)
+            self.assertIn("strobe live off", port.executed_commands)
+            self.assertFalse(core.leases.reconcile_required)
+            self.assertFalse(core._fresh_live_attestation_valid)
+
+            # Inject failures *after* the ticket ran, not just before sending.
+            run_ticket = core._run_ticketed_cli_locked
+            for failure in ("duty", "arm_timeout", "cal_timeout", "gate_mismatch"):
+                def inject(command, **kwargs):
+                    receipt = run_ticket(command, **kwargs)
+                    if failure == "duty" and command == "beam duty 15":
+                        receipt["output"] = "duty <- 5.00 %  (level 72 of 1440, on the pin)\n"
+                    if ((failure == "arm_timeout" and command == "strobe live on confirm") or
+                            (failure == "cal_timeout" and command == "strobe cal 8.9")):
+                        raise TimeoutError("reply lost")
+                    if failure == "gate_mismatch" and command == "strobe live" and port.live_armed:
+                        port.solved_level += 1  # SUP_STATUS no longer agrees with the CLI solve
+                    return receipt
+
+                with self.subTest(failure=failure), patch.object(core, "_run_ticketed_cli_locked", inject):
+                    port.executed_commands.clear()
+                    failed = core.handle_request(self.cam, wake)
+                    self.assertFalse(failed["ok"], failed)
+                    self.assertFalse(port.live_armed)
+                    self.assertFalse(core._fresh_live_attestation_valid)
+                    if failure == "duty":
+                        self.assertNotIn("strobe live on confirm", port.executed_commands)
+                    else:
+                        self.assertTrue(failed["disarmed"], failed)
+                        self.assertEqual(port.executed_commands[-3:], ["strobe live off", "strobe live", "shot disarm"])
+                    if failure == "gate_mismatch":
+                        port.solved_level -= 1
+
+            # Release SHOT_SESSION and verify Stop LM (disarm_live_session) keeps same-boot warm cal eligible
+            self.assertTrue(core.handle_request(self.cam, {"op": "release_lease", "params": {"lease_id": cam_lid}})["ok"])
+            self.assertTrue(core.handle_request(self.web, {"op": "disarm_live_session"})["ok"])
+            st_after_stop = core.handle_request(self.web, {"op": "get_status"})["data"]
+            self.assertIsNotNone(st_after_stop["strobe_cal"])
+            self.assertTrue(st_after_stop["strobe_cal"]["confirm_ok"])
+            self.assertEqual(st_after_stop["strobe_cal"]["boot_session_id"], port.boot_session_id)
+
+            # A new LM started with persisted LIVE settings has not received operator authorization.
+            other = core.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})
+            self.assertTrue(core.handle_request(self.cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
+            self.assertTrue(core.handle_request(self.cam, {"op": "disarm_live_for_sleep"})["ok"])
+            port.executed_commands.clear()
+            self.assertEqual(core.handle_request(self.cam, wake).get("error"), "CONFIRMATION_REQUIRED")
+            self.assertNotIn("strobe live on confirm", port.executed_commands)
+            self.assertTrue(core.handle_request(self.cam, {
+                "op": "release_lease", "params": {"lease_id": other["data"]["lease_id"]},
+            })["ok"])
+
+            # 4) Same-boot warm_rearm via SUPERVISED_CAL skips 3% staircase, while non-warm still demands load proof!
+            sup2 = core.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})["data"]["lease_id"]
+            self.assertTrue(core.handle_request(self.web, {"op": "run_supervised_cli", "params": {"command": "beam off"}})["ok"])
+            self.assertTrue(core.handle_request(self.web, {"op": "run_supervised_cli", "params": {"command": "adc 0 4096"}})["ok"])
+            self.assertTrue(core.handle_request(self.web, {"op": "run_supervised_cli", "params": {"command": "strobe live on confirm"}})["ok"])
+            # Without warm_rearm=True -> NO_LOAD_PROOF
+            no_warm = core.handle_request(self.web, {"op": "run_supervised_cli", "params": {"command": "strobe cal 8.9"}})
+            self.assertFalse(no_warm["ok"])
+            self.assertEqual(no_warm["error"], "NO_LOAD_PROOF")
+            # Mismatched target with warm_rearm=True -> NO_LOAD_PROOF
+            bad_warm = core.handle_request(
+                self.web,
+                {"op": "run_supervised_cli", "params": {"command": "strobe cal 7.0", "warm_rearm": True}},
+            )
+            self.assertFalse(bad_warm["ok"])
+            self.assertEqual(bad_warm["error"], "NO_LOAD_PROOF")
+            # Matching same-boot target with warm_rearm=True -> succeeds with zero staircase pulses!
+            port.executed_commands.clear()
+            ok_warm = core.handle_request(
+                self.web,
+                {"op": "run_supervised_cli", "params": {"command": "strobe cal 8.9", "warm_rearm": True}},
+            )
+            self.assertTrue(ok_warm["ok"], ok_warm)
+            self.assertEqual(port.executed_commands, ["strobe cal 8.9"])
+            self.assertTrue(
+                core.handle_request(
+                    self.web,
+                    {"op": "handover_live_session", "params": {"lease_id": sup2, "confirm_continuous_live": True}},
+                )["ok"]
+            )
+            with patch("threading.Timer.start", side_effect=RuntimeError("cannot create watchdog")) as start_timer:
+                retry = core.handle_request(self.web, {"op": "reuse_live_session", "params": {
+                    "confirm_continuous_live": True, "target_amps": 8.9, "beam_path_mm": port.detect_path_mm,
+                }})
+                start_timer.assert_called_once()
+            self.assertFalse(retry["ok"], retry)
+            self.assertFalse(port.live_armed)
+            self.assertFalse(core._live_session_pending)
+            self.assertEqual(port.executed_commands[-3:], ["strobe live off", "strobe live", "shot disarm"])
+            self.assertTrue(core.handle_request(self.web, {"op": "disarm_live_session"})["ok"])
 
 
 if __name__ == "__main__":

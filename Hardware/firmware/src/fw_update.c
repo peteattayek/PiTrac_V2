@@ -6,8 +6,13 @@
 #include "sha256.h"
 #include "board.h"
 #include "power_fsm.h"
+#include "service.h"
 #include "config_store.h"
 #include "adc_engine.h"
+#include "beam.h"
+#include "detect.h"
+#include "shot.h"
+#include "strobe.h"
 
 #include "hardware/gpio.h"
 #include "pico/stdlib.h"
@@ -93,25 +98,37 @@ bool fwu_parse_image(const uint8_t *p, size_t n, fwu_image_t *out) {
 }
 
 // ---------------------------------------------------------------------------
-// State
+// State (v1.84: 2 x 4 KB Deferred-Sector-0 streaming)
 // ---------------------------------------------------------------------------
 #if defined(PICO_ON_DEVICE) && PICO_ON_DEVICE
-static uint8_t s_stage[FWU_STAGE_BYTES] __attribute__((aligned(4)));
+static uint8_t s_sec0[FWU_SECTOR] __attribute__((aligned(4)));
+static uint8_t s_page[FWU_SECTOR] __attribute__((aligned(4)));
 #else
-static uint8_t s_stage[FWU_STAGE_BYTES];
+static uint8_t s_sec0[FWU_SECTOR];
+static uint8_t s_page[FWU_SECTOR];
 #endif
 // What clears a partner's sector 0. In RAM: a flash program's source may not be
 // in flash, which is not readable while it is being written.
 static uint8_t s_zero_page[FWU_PAGE];
 
-static fwu_state_t s_state;
-static fwu_err_t   s_last_error;
-static uint32_t    s_size, s_received, s_last_n;
-static uint8_t     s_digest[SHA256_BYTES];
-static sha256_t    s_sha;
-static uint32_t    s_version;            // the staged image's, once verified
-static uint32_t    s_t_armed;
-static uint32_t    s_step;               // install: the next step, 0..sectors
+typedef struct {
+    uint32_t size;
+    uint32_t received;
+    uint32_t last_n;
+    uint32_t flushed_end;        // partner bytes [FWU_SECTOR..flushed_end) written & verified
+    uint32_t page_used;          // bytes currently accumulated in s_page [0..FWU_SECTOR)
+    uint32_t target_base;        // partner flash offset latched at UPD_BEGIN
+    uint32_t version;            // the staged image's, once verified
+    uint32_t t_armed;
+    uint32_t step;               // install: 0 before sector 0 commit, 1 after
+    bool     zeroed;             // verified all-zero S0 cleanup of this staged install
+} fwu_stream_t;
+
+static fwu_state_t  s_state;
+static fwu_err_t    s_last_error;
+static fwu_stream_t s_st;
+static uint8_t      s_digest[SHA256_BYTES];
+static sha256_t     s_sha;                // static so fwu_end() keeps Core 0 stack tight
 
 // This boot.
 static bool s_trial, s_bought, s_settled_here;
@@ -244,97 +261,363 @@ static bool layout_ok(const fwu_layout_t *L) {
         && !overlap(L->other_start, L->other_size, L->cfg_start, L->cfg_size);
 }
 
+// Strict idle safety gate required before ANY flash erase/program during
+// streaming (UPD_BEGIN/DATA/END) or final Sector-0 commit (UPD_APPLY/install).
+static bool hardware_idle(void) {
+    return !beam_enabled()
+        && !detect_armed()
+        && shot_state() == SHOT_IDLE
+        && !shot_busy()
+        && shot_sup_active_id() == 0u
+        && !strobe_live_armed();
+}
+
+static fwu_err_t stream_gate(void) {
+    if (power_fsm_state() != PS_RUNNING) return FWU_E_POWER;
+    if (!hardware_idle()) return FWU_E_BUSY;
+    return FWU_OK;
+}
+
+// The watchdog alone cannot supervise +5V_IN. Return to the same background
+// work as main() between flash operations and once per sector of the END scan.
+// This neither dispatches another request nor re-enters the update service.
+static fwu_err_t stream_checkpoint(void) {
+    (void)pitrac_service();
+    return stream_gate();
+}
+
+static bool install_allowed(void) {
+    return power_fsm_state() == PS_STANDBY
+        && !gpio_get_out_level(PIN_LATCH_CONTROL)
+        && power_state_elapsed_ms() >= FWU_INSTALL_QUIET_MS
+        && cfg_save_blocked_reason() == NULL
+        && hardware_idle();
+}
+
+static void reset_stream_state(void) {
+    s_state = FWU_IDLE;
+    memset(&s_st, 0, sizeof(s_st));
+    s_st.flushed_end = FWU_SECTOR;
+}
+
+static fwu_err_t fail_reset(fwu_err_t e) {
+    reset_stream_state();
+    return fail_cmd(e);
+}
+
+static const fwu_layout_t *target_layout(void) {
+    const fwu_layout_t *L = fwu_port_layout();
+    if (!layout_ok(L) || L->other_start != s_st.target_base ||
+        sectors(s_st.size) * FWU_SECTOR > L->other_size) {
+        return NULL;
+    }
+    return L;
+}
+
+// Does the sector read back exactly as `want`? Unreadable counts as no.
+static bool sector_is(uint32_t offs, const uint8_t *want) {
+    const uint8_t *f = fwu_port_read(offs);
+    return f && memcmp(f, want, FWU_SECTOR) == 0;
+}
+
+// Does every byte of the sector read back as `v`? Unreadable counts as no.
+static bool sector_filled(uint32_t offs, uint8_t v) {
+    const uint8_t *f = fwu_port_read(offs);
+    if (!f) return false;
+    for (uint32_t i = 0; i < FWU_SECTOR; i++) if (f[i] != v) return false;
+    return true;
+}
+
+// A cleanup must not switch from an install to a streaming write (or
+// vice versa) just because the gate that admitted the operation closed.
+static bool cleanup_allowed(void) {
+    return s_state == FWU_INSTALLING ? install_allowed() : stream_checkpoint() == FWU_OK;
+}
+
+// Leave nothing in the partner's first sector from which the boot ROM could
+// start a block, and prove it from what is really there: every byte 0x00 after
+// the zeros, or every byte 0xFF after an erase. Neither holds a start marker
+// (0xffffded3), and the ROM looks for a partition's first block only in these
+// 4 KB; with none there it reads no further. "fwu_parse_image() finds no
+// IMAGE_DEF" would NOT be proof: that parser wants a whole block inside 4 KB,
+// while the ROM finishes a block that only STARTS here, reading on into the next
+// sector (review 2026-10-20, R4-F1). Nor are the programs' or the erase's own
+// results trusted, either way: only the bytes read back count.
+//
+// Zeros first: programming only takes bits to 0, so it needs no erase and works
+// on whatever a faulty write left. Then the erase, if any byte is not zero.
+static bool partner_clear(uint32_t base) {
+    s_st.zeroed = false;
+    for (uint32_t p = 0; p < FWU_SECTOR; p += FWU_PAGE) {
+        if (!cleanup_allowed()) return false;
+        (void)fwu_port_program(base + p, s_zero_page, FWU_PAGE);
+    }
+    if (sector_filled(base, 0x00u)) {
+        s_st.zeroed = true;
+        return true;
+    }
+    if (!cleanup_allowed()) return false;
+    (void)fwu_port_erase(base);
+    return sector_filled(base, 0xFFu);
+}
+
+static fwu_err_t stream_flash_failure(const fwu_layout_t *L) {
+    if (sector_filled(L->other_start, 0xFFu) || partner_clear(L->other_start)) return FWU_E_FLASH;
+    // A pre-APPLY failure has no ARMED note. Record the same persistent
+    // reset warning as install_failed(): UPD_ABORT clears last_error and
+    // boardd checks the terminal result/detail. No shutdown or power debt.
+    s_note.target_start   = L->other_start;
+    s_note.target_version = 0u;  // no verified version
+    s_note.from_start     = L->run_start;
+    s_note.from_version   = PITRAC_FW_VERSION;
+    s_note.repower        = 0u;
+    note_done(FWU_RESULT_INSTALL_FAILED, FWU_E_CLEANUP);
+    s_settled_here = true;
+    return FWU_E_CLEANUP;
+}
+
+// Compare `p[0..n)` against already-accepted bytes at `[offset .. offset + n)`
+// across s_sec0, already-flushed partner flash [4096..flushed_end), and the
+// active tail in s_page. Used for idempotent duplicate chunk retries.
+static bool staged_bytes_equal(const fwu_layout_t *L, uint32_t offset,
+                               const uint8_t *p, uint32_t n) {
+    uint32_t pos = offset;
+    uint32_t src_at = 0u;
+    while (src_at < n) {
+        const uint8_t *src = NULL;
+        uint32_t avail = 0u;
+        if (pos < FWU_SECTOR) {
+            src   = &s_sec0[pos];
+            avail = FWU_SECTOR - pos;
+        } else if (pos < s_st.flushed_end) {
+            src   = fwu_port_read(L->other_start + pos);
+            avail = s_st.flushed_end - pos;
+        } else {
+            const uint32_t page_off = pos - s_st.flushed_end;
+            if (page_off >= s_st.page_used) return false;
+            src   = &s_page[page_off];
+            avail = s_st.page_used - page_off;
+        }
+        uint32_t take = n - src_at;
+        if (take > avail) take = avail;
+        if (!src || memcmp(src, &p[src_at], take) != 0) return false;
+        pos    += take;
+        src_at += take;
+    }
+    return true;
+}
+
+// Erase + program + read-back-verify one 4 KB body sector (>= 1) from s_page
+// into partner flash at L->other_start + s_st.flushed_end.
+static fwu_err_t flush_page(const fwu_layout_t *L) {
+    if (s_st.flushed_end < FWU_SECTOR || s_st.flushed_end % FWU_SECTOR != 0u ||
+        s_st.flushed_end >= L->other_size) {
+        return FWU_E_NO_SLOT;
+    }
+    fwu_err_t ge = stream_gate();
+    if (ge != FWU_OK) return ge;
+
+    const uint32_t offs = L->other_start + s_st.flushed_end;
+    if (!fwu_port_erase(offs)) return stream_flash_failure(L);
+    ge = stream_checkpoint();
+    if (ge != FWU_OK) return ge;
+    if (!fwu_port_program(offs, s_page, FWU_SECTOR) || !sector_is(offs, s_page))
+        return stream_flash_failure(L);
+    s_st.flushed_end += FWU_SECTOR;
+    s_st.page_used = 0u;
+    memset(s_page, 0xFF, sizeof(s_page));
+    return stream_checkpoint();
+}
+
 // ---------------------------------------------------------------------------
-// The image from the Pi
+// The image from the Pi (2 x 4 KB Deferred-Sector-0 streaming)
 // ---------------------------------------------------------------------------
 fwu_err_t fwu_begin(uint32_t size, const uint8_t digest[32]) {
     // Once UPD_APPLY is accepted the update runs its course; UPD_ABORT stops it.
     if (s_state == FWU_ARMED || s_state == FWU_INSTALLING) return fail_cmd(FWU_E_STATE);
+    if (!digest) return fail_cmd(FWU_E_LENGTH);
     const fwu_layout_t *L = fwu_port_layout();
     if (!layout_ok(L)) return fail_cmd(FWU_E_NO_SLOT);
-    if (size == 0u || size > FWU_STAGE_BYTES || size > L->other_size) return fail_cmd(FWU_E_SIZE);
+    if (size == 0u || size > FWU_STAGE_BYTES || size > L->other_size ||
+        sectors(size) * FWU_SECTOR > L->other_size) {
+        return fail_cmd(FWU_E_SIZE);
+    }
+    fwu_err_t ge = stream_gate();
+    if (ge != FWU_OK) return fail_cmd(ge);
 
-    s_state    = FWU_RECEIVING;
-    s_size     = size;
-    s_received = 0u;
-    s_last_n   = 0u;
-    s_version  = 0u;
+    // Lost-ACK retry of an identical UPD_BEGIN before any data arrived.
+    if (s_state == FWU_RECEIVING && s_st.received == 0u && s_st.size == size &&
+        s_st.target_base == L->other_start && memcmp(s_digest, digest, SHA256_BYTES) == 0 &&
+        sector_filled(L->other_start, 0xFFu)) {
+        s_last_error = FWU_OK;
+        return FWU_OK;
+    }
+
+    // Invalidate any prior staged state and erase partner Sector 0 FIRST so an
+    // aborted or interrupted transfer can never leave a stale bootable header.
+    reset_stream_state();
+    if (!fwu_port_erase(L->other_start) || !sector_filled(L->other_start, 0xFFu)) {
+        return fail_cmd(stream_flash_failure(L));
+    }
+    ge = stream_checkpoint();
+    if (ge != FWU_OK) return fail_cmd(ge);
+
+    s_state          = FWU_RECEIVING;
+    s_st.size        = size;
+    s_st.target_base = L->other_start;
     memcpy(s_digest, digest, SHA256_BYTES);
-    sha256_init(&s_sha);
-    // The install writes whole sectors from here: the tail past the image is
-    // programmed as 0xFF, the erased state.
-    memset(s_stage, 0xFF, (size_t)sectors(size) * FWU_SECTOR);
+    // Tail bytes past the image stay 0xFF (erased state).
+    memset(s_sec0, 0xFF, sizeof(s_sec0));
+    memset(s_page, 0xFF, sizeof(s_page));
     s_last_error = FWU_OK;
     return FWU_OK;
 }
 
 fwu_err_t fwu_data(uint32_t offset, const uint8_t *p, uint32_t n, uint32_t *next) {
-    if (next) *next = s_received;
+    if (next) *next = s_st.received;
     if (s_state != FWU_RECEIVING) return fail_cmd(FWU_E_STATE);
-    if (n == 0u || offset > s_size || n > s_size - offset) return fail_cmd(FWU_E_LENGTH);
-    if (offset == s_received) {
-        memcpy(&s_stage[offset], p, n);
-        sha256_update(&s_sha, p, n);
-        s_received += n;
-        s_last_n = n;
-        if (next) *next = s_received;
-        s_last_error = FWU_OK;
-        return FWU_OK;
+    if (!p || n == 0u || offset > s_st.size || n > s_st.size - offset) return fail_cmd(FWU_E_LENGTH);
+    const fwu_layout_t *L = target_layout();
+    if (!L) return fail_cmd(FWU_E_NO_SLOT);
+    fwu_err_t ge = stream_gate();
+    if (ge != FWU_OK) return fail_cmd(ge);
+
+    // The chunk just taken, again (lost UART ACK on stop-and-wait retransmit):
+    // verify the exact bytes against s_sec0 / partner flash / s_page without
+    // re-erasing or re-programming flash.
+    if (s_st.last_n != 0u && n == s_st.last_n && offset <= s_st.received &&
+        s_st.received - offset == n) {
+        if (staged_bytes_equal(L, offset, p, n)) {
+            s_last_error = FWU_OK;
+            return FWU_OK;
+        }
+        return fail_cmd(FWU_E_OFFSET);
     }
-    // The chunk just taken, again: its answer was lost. The same bytes, or the
-    // Pi has lost track.
-    if (s_last_n && n == s_last_n && offset + n == s_received
-        && memcmp(&s_stage[offset], p, n) == 0) {
-        s_last_error = FWU_OK;
-        return FWU_OK;
+    if (offset != s_st.received) return fail_cmd(FWU_E_OFFSET);
+
+    uint32_t pos = offset;
+    uint32_t src_at = 0u;
+    while (src_at < n) {
+        const bool in_sec0 = pos < FWU_SECTOR;
+        uint8_t *dst  = in_sec0 ? &s_sec0[pos] : &s_page[s_st.page_used];
+        uint32_t room = in_sec0 ? (FWU_SECTOR - pos) : (FWU_SECTOR - s_st.page_used);
+        uint32_t take = n - src_at;
+        if (take > room) take = room;
+        memcpy(dst, &p[src_at], take);
+        pos    += take;
+        src_at += take;
+        if (!in_sec0) {
+            s_st.page_used += take;
+            if (s_st.page_used == FWU_SECTOR) {
+                fwu_err_t fe = flush_page(L);
+                if (fe != FWU_OK) {
+                    if (next) *next = 0u;
+                    return fail_reset(fe);
+                }
+            }
+        }
     }
-    return fail_cmd(FWU_E_OFFSET);
+
+    s_st.received += n;
+    s_st.last_n = n;
+    if (next) *next = s_st.received;
+    s_last_error = FWU_OK;
+    return FWU_OK;
 }
 
 fwu_err_t fwu_end(uint32_t *version) {
     if (s_state == FWU_VERIFIED || s_state == FWU_ARMED) {     // a retry
-        if (version) *version = s_version;
+        const fwu_err_t ge = stream_gate();
+        if (ge != FWU_OK) return fail_cmd(ge);
+        if (version) *version = s_st.version;
         s_last_error = FWU_OK;
         return FWU_OK;
     }
     if (s_state != FWU_RECEIVING) return fail_cmd(FWU_E_STATE);
-    if (s_received != s_size) return fail_cmd(FWU_E_INCOMPLETE);
+    if (s_st.received != s_st.size) return fail_cmd(FWU_E_INCOMPLETE);
 
+    const fwu_layout_t *L = target_layout();
+    if (!L) return fail_reset(FWU_E_NO_SLOT);
+    fwu_err_t ge = stream_gate();
+    if (ge != FWU_OK) return fail_cmd(ge);
+
+    // Flush any remaining partial tail sector (>= 1) to partner flash.
+    if (s_st.page_used > 0u) {
+        fwu_err_t fe = flush_page(L);
+        if (fe != FWU_OK) return fail_reset(fe);
+    }
+    if (s_st.size > FWU_SECTOR && s_st.flushed_end != sectors(s_st.size) * FWU_SECTOR) {
+        return fail_reset(FWU_E_FLASH);
+    }
+
+    // Explicit XIP cache invalidation before uncached partner flash reads.
+    fwu_port_cache_invalidate();
+
+    // Partner Sector 0 MUST remain erased until UPD_APPLY runs in STANDBY.
+    if (!sector_filled(L->other_start, 0xFFu)) {
+        return fail_reset(stream_flash_failure(L));
+    }
+
+    // Full SHA-256 across s_sec0[0..min(size, 4096)) followed by uncached XIP
+    // reads of partner flash [4096..size).
+    sha256_init(&s_sha);
+    const uint32_t sec0_n = s_st.size < FWU_SECTOR ? s_st.size : FWU_SECTOR;
+    sha256_update(&s_sha, s_sec0, sec0_n);
+    for (uint32_t offs = FWU_SECTOR; offs < s_st.size; ) {
+        fwu_port_watchdog_kick();
+        uint32_t chunk = s_st.size - offs;
+        if (chunk > FWU_SECTOR) chunk = FWU_SECTOR;
+        const uint8_t *fp = fwu_port_read(L->other_start + offs);
+        if (!fp) return fail_reset(FWU_E_FLASH);
+        sha256_update(&s_sha, fp, chunk);
+        offs += chunk;
+        ge = stream_checkpoint();
+        if (ge != FWU_OK) return fail_reset(ge);
+    }
     uint8_t d[SHA256_BYTES];
-    sha256_t c = s_sha;
-    sha256_final(&c, d);
+    sha256_final(&s_sha, d);
+
     fwu_image_t img;
     memset(&img, 0, sizeof(img));
     fwu_err_t e = FWU_OK;
-    if (memcmp(d, s_digest, SHA256_BYTES) != 0)                   e = FWU_E_DIGEST;
-    else if (!fwu_parse_image(s_stage, s_size, &img) || !img.exe_arm_s_rp2350) e = FWU_E_IMAGE;
-    else if (!img.tbyb)                                           e = FWU_E_NOT_TBYB;
-    if (e != FWU_OK) {
-        s_state = FWU_IDLE;
-        return fail_cmd(e);
-    }
-    s_version = img.version;
+    if (memcmp(d, s_digest, SHA256_BYTES) != 0)                               e = FWU_E_DIGEST;
+    else if (!fwu_parse_image(s_sec0, sec0_n, &img) || !img.exe_arm_s_rp2350) e = FWU_E_IMAGE;
+    else if (!img.tbyb)                                                       e = FWU_E_NOT_TBYB;
+    if (e != FWU_OK) return fail_reset(e);
+
+    s_st.version = img.version;
     s_state = FWU_VERIFIED;
     s_last_error = FWU_OK;
-    if (version) *version = s_version;
+    if (version) *version = s_st.version;
     return FWU_OK;
 }
 
 fwu_err_t fwu_apply(void) {
-    if (s_state == FWU_ARMED) { s_last_error = FWU_OK; return FWU_OK; }   // a retry
+    if (s_state == FWU_ARMED) {
+        // Lost-ACK retry after an accepted APPLY: power_fsm_step() enters
+        // PS_SHUTTING_DOWN on the next superloop pass (~50 us), long before
+        // the Pi's 300 ms retry arrives. Repeat FWU_OK while RUNNING or
+        // SHUTTING_DOWN and still idle; never re-arm or alter power debt.
+        const pstate_t ps = power_fsm_state();
+        if (ps != PS_RUNNING && ps != PS_SHUTTING_DOWN) return fail_cmd(FWU_E_POWER);
+        if (!hardware_idle()) return fail_cmd(FWU_E_BUSY);
+        s_last_error = FWU_OK;
+        return FWU_OK;
+    }
     if (s_state != FWU_VERIFIED) return fail_cmd(FWU_E_STATE);
-    // The board must be running the Pi that asks: the install needs that Pi
-    // shut down by the board's own orderly sequence.
-    if (power_fsm_state() != PS_RUNNING) return fail_cmd(FWU_E_POWER);
-    const fwu_layout_t *L = fwu_port_layout();
-    if (!layout_ok(L)) return fail_cmd(FWU_E_NO_SLOT);
+    // The board must be running the Pi that asks and strictly idle: the install
+    // needs that Pi shut down by the board's own orderly sequence.
+    fwu_err_t ge = stream_gate();
+    if (ge != FWU_OK) return fail_cmd(ge);
+    const fwu_layout_t *L = target_layout();
+    if (!L) return fail_cmd(FWU_E_NO_SLOT);
 
     // From here the board owes the Pi its power back, whatever happens next: the
     // note says so before the shutdown starts, and outlives any warm reset
     // (review 2026-10-20, R3-F2).
     s_note.phase          = NOTE_ARMED;
     s_note.target_start   = L->other_start;
-    s_note.target_version = s_version;
+    s_note.target_version = s_st.version;
     s_note.from_start     = L->run_start;
     s_note.from_version   = PITRAC_FW_VERSION;
     s_note.result         = FWU_RESULT_NONE;
@@ -345,7 +628,7 @@ fwu_err_t fwu_apply(void) {
     s_asked = false;
 
     s_state = FWU_ARMED;
-    s_t_armed = now_ms();
+    s_st.t_armed = now_ms();
     s_last_error = FWU_OK;
     power_request_shutdown();
     return FWU_OK;
@@ -364,59 +647,14 @@ fwu_err_t fwu_abort(void) {
         s_note.repower = 0u;
         note_commit();
     }
-    s_state = FWU_IDLE;
-    s_size = s_received = s_last_n = 0u;
-    s_version = 0u;
+    reset_stream_state();
     s_last_error = FWU_OK;
     return FWU_OK;
 }
 
 // ---------------------------------------------------------------------------
-// The install
+// The install (Sector 0 commit in PS_STANDBY after Pi shutdown)
 // ---------------------------------------------------------------------------
-
-// The same quiet as `cfg save`, and stricter: STANDBY only, the latch read back
-// open, and a moment in STANDBY first. No Pi can be powered.
-static bool install_allowed(void) {
-    return power_fsm_state() == PS_STANDBY
-        && !gpio_get_out_level(PIN_LATCH_CONTROL)
-        && power_state_elapsed_ms() >= FWU_INSTALL_QUIET_MS
-        && cfg_save_blocked_reason() == NULL;
-}
-
-// Does the sector read back exactly as `want`? Unreadable counts as no.
-static bool sector_is(uint32_t offs, const uint8_t *want) {
-    const uint8_t *f = fwu_port_read(offs);
-    return f && memcmp(f, want, FWU_SECTOR) == 0;
-}
-
-// Does every byte of the sector read back as `v`? Unreadable counts as no.
-static bool sector_filled(uint32_t offs, uint8_t v) {
-    const uint8_t *f = fwu_port_read(offs);
-    if (!f) return false;
-    for (uint32_t i = 0; i < FWU_SECTOR; i++) if (f[i] != v) return false;
-    return true;
-}
-
-// Leave nothing in the partner's first sector from which the boot ROM could
-// start a block, and prove it from what is really there: every byte 0x00 after
-// the zeros, or every byte 0xFF after an erase. Neither holds a start marker
-// (0xffffded3), and the ROM looks for a partition's first block only in these
-// 4 KB; with none there it reads no further. "fwu_parse_image() finds no
-// IMAGE_DEF" would NOT be proof: that parser wants a whole block inside 4 KB,
-// while the ROM finishes a block that only STARTS here, reading on into the next
-// sector (review 2026-10-20, R4-F1). Nor are the programs' or the erase's own
-// results trusted, either way: only the bytes read back count.
-//
-// Zeros first: programming only takes bits to 0, so it needs no erase and works
-// on whatever a faulty write left. Then the erase, if any byte is not zero.
-static bool partner_clear(uint32_t base) {
-    for (uint32_t p = 0; p < FWU_SECTOR; p += FWU_PAGE)
-        (void)fwu_port_program(base + p, s_zero_page, FWU_PAGE);
-    if (sector_filled(base, 0x00u)) return true;
-    (void)fwu_port_erase(base);
-    return sector_filled(base, 0xFFu);
-}
 
 // The install is over without an update: settled in the note, the image still
 // staged for another UPD_APPLY. The Pi's power stays owed: the board shut it down
@@ -440,8 +678,7 @@ static void install_end(fwu_err_t e) {
                      "nothing was installed, and this image stays the one that boots");
         break;
     case FWU_E_INTERRUPTED:
-        fwu_port_log("the board left STANDBY: the install stopped, with no new image in the "
-                     "other partition");
+        fwu_port_log("install guard closed: stopped with no new image in the other partition");
         break;
     default:
         fwu_port_log("no partition to install into: the install stopped");
@@ -456,51 +693,55 @@ static void install_failed(uint32_t base, fwu_err_t e) {
     install_end(partner_clear(base) ? e : FWU_E_CLEANUP);
 }
 
-// One step per pass. Sector 0 holds the IMAGE_DEF, so it is erased FIRST and
-// written LAST. fw_update.h, "WHAT THE OTHER PARTITION CAN HOLD", says what that
-// guarantees and what it does not.
+// Commit ONLY Sector 0 (4096 B) from s_sec0 into partner flash offset 0,
+// read-back verify it, and trigger the TBYB reboot. Sectors 1..n-1 were
+// streamed and SHA-256 verified during UPD_DATA/UPD_END, while Sector 0 stayed
+// erased since UPD_BEGIN. fw_update.h, "WHAT THE OTHER PARTITION CAN HOLD",
+// says what that guarantees and what it does not.
 static void install_step(void) {
-    const fwu_layout_t *L = fwu_port_layout();
-    if (!layout_ok(L) || sectors(s_size) * FWU_SECTOR > L->other_size) {
+    const fwu_layout_t *L = target_layout();
+    if (!L) {
         // Never in practice: UPD_BEGIN and UPD_APPLY checked both. Nothing is
         // written here, and with no partner there is nothing to clear.
         install_end(FWU_E_NO_SLOT);
         return;
     }
-    const uint32_t n = sectors(s_size);
     const uint32_t base = L->other_start;
 
-    if (s_step == 0u) {
-        // An erase only takes bits to 1, so it cannot clear a TBYB flag; the
-        // read-back, every byte 0xFF, proves there is no block start left.
-        if (!fwu_port_erase(base) || !sector_filled(base, 0xFFu)) { install_failed(base, FWU_E_FLASH); return; }
-    } else if (s_step < n) {
-        // Sector 0 is erased: with no block start in its 4 KB the boot ROM
-        // reads no further, so nothing here can make the partition bootable.
-        const uint32_t offs = base + s_step * FWU_SECTOR;
-        const uint8_t *src = &s_stage[s_step * FWU_SECTOR];
-        if (!fwu_port_erase(offs) || !fwu_port_program(offs, src, FWU_SECTOR) || !sector_is(offs, src)) {
+    // On the normal first apply, Sector 0 is already all 0xFF from UPD_BEGIN.
+    // On a retry after a prior failed apply (where partner_clear() zeroed
+    // Sector 0), erase Sector 0 first so programming can succeed.
+    if (!sector_filled(base, 0xFFu)) {
+        if (!s_st.zeroed || !sector_filled(base, 0x00u)) {
             install_failed(base, FWU_E_FLASH);
             return;
         }
-    } else {
-        // A failed write here may leave a valid image a normal boot WOULD launch
-        // (a cleared TBYB bit), so the read-back alone settles nothing.
-        if (!fwu_port_program(base, s_stage, FWU_SECTOR) || !sector_is(base, s_stage)) {
+        if (!install_allowed()) { install_end(FWU_E_INTERRUPTED); return; }
+        if (!fwu_port_erase(base) || !sector_filled(base, 0xFFu)) {
             install_failed(base, FWU_E_FLASH);
             return;
         }
-        // Read back whole, TBYB flag included: for the boots that follow, a trial.
-        s_note.phase = NOTE_TRYING;
-        note_commit();
-        fwu_port_log("installed and verified; rebooting into it on trial");
-        (void)fwu_port_reboot_update(base);
-        // Only on failure. The image is TBYB-flagged, so a normal boot would not
-        // launch it; it is cleared anyway, so a failed install leaves nothing.
-        install_failed(base, FWU_E_REBOOT);
+    }
+
+    // A failed write here may leave a valid image a normal boot WOULD launch
+    // (a cleared TBYB bit), so the read-back alone settles nothing.
+    s_st.zeroed = false;
+    if (!install_allowed()) { install_end(FWU_E_INTERRUPTED); return; }
+    if (!fwu_port_program(base, s_sec0, FWU_SECTOR) || !sector_is(base, s_sec0)) {
+        install_failed(base, FWU_E_FLASH);
         return;
     }
-    s_step++;
+    s_st.step = 1u;
+    // Read back whole, TBYB flag included: for the boots that follow, a trial.
+    s_note.phase = NOTE_TRYING;
+    note_commit();
+    fwu_port_log("installed and verified; rebooting into it on trial");
+    // USB output can block. Recheck live Pi sense before the reset as well.
+    if (!install_allowed()) { install_failed(base, FWU_E_INTERRUPTED); return; }
+    (void)fwu_port_reboot_update(base);
+    // Only on failure. The image is TBYB-flagged, so a normal boot would not
+    // launch it; it is cleared anyway, so a failed install leaves nothing.
+    install_failed(base, FWU_E_REBOOT);
 }
 
 void fwu_service(void) {
@@ -508,10 +749,10 @@ void fwu_service(void) {
     case FWU_ARMED:
         if (install_allowed()) {
             s_state = FWU_INSTALLING;
-            s_step = 0u;
+            s_st.step = 0u;
             s_last_error = FWU_OK;
             fwu_port_log("the Pi is off: installing into the other partition");
-        } else if (now_ms() - s_t_armed > FWU_ARM_TIMEOUT_MS) {
+        } else if (now_ms() - s_st.t_armed > FWU_ARM_TIMEOUT_MS) {
             // Never in STANDBY: the Pi never went down, so nothing is owed to it.
             // In STANDBY with the gate shut it did, and it is powered again.
             if (!s_seen_standby && power_fsm_state() != PS_STANDBY) s_note.repower = 0u;
@@ -647,12 +888,12 @@ void fwu_status(fwu_status_t *out) {
     memset(out, 0, sizeof(*out));
     out->state          = s_state;
     out->last_error     = s_last_error;
-    out->size           = s_size;
-    out->received       = s_received;
-    out->staged_version = s_version;
-    out->install_step   = s_step;
-    out->install_steps  = s_size ? sectors(s_size) + 1u : 0u;
-    out->armed_for_ms   = s_state == FWU_ARMED ? now_ms() - s_t_armed : 0u;
+    out->size           = s_st.size;
+    out->received       = s_st.received;
+    out->staged_version = s_st.version;
+    out->install_step   = s_st.step;
+    out->install_steps  = s_st.size ? 1u : 0u;
+    out->armed_for_ms   = s_state == FWU_ARMED ? now_ms() - s_st.t_armed : 0u;
     out->trial          = s_trial;
     out->bought         = s_bought;
     out->buy_rc         = s_buy_rc;
@@ -667,9 +908,9 @@ void fwu_status(fwu_status_t *out) {
 }
 
 uint8_t *fwu_scratch(size_t *size) {
-    if (s_state != FWU_IDLE || s_size != 0u) return NULL;
-    if (size) *size = sizeof(s_stage);
-    return s_stage;
+    if (s_state != FWU_IDLE || s_st.size != 0u) return NULL;
+    if (size) *size = sizeof(s_sec0);
+    return s_sec0;
 }
 
 const char *fwu_state_name(fwu_state_t s) {
@@ -687,7 +928,7 @@ const char *fwu_err_name(fwu_err_t e) {
         [FWU_E_INCOMPLETE] = "INCOMPLETE", [FWU_E_DIGEST] = "DIGEST", [FWU_E_IMAGE] = "IMAGE",
         [FWU_E_NOT_TBYB] = "NOT_TBYB", [FWU_E_POWER] = "POWER", [FWU_E_ARM_TIMEOUT] = "ARM_TIMEOUT",
         [FWU_E_INTERRUPTED] = "INTERRUPTED", [FWU_E_FLASH] = "FLASH", [FWU_E_REBOOT] = "REBOOT",
-        [FWU_E_CLEANUP] = "CLEANUP",
+        [FWU_E_CLEANUP] = "CLEANUP", [FWU_E_BUSY] = "BUSY",
     };
     return (unsigned)e < FWU_E__COUNT ? k[e] : "?";
 }
@@ -723,11 +964,12 @@ const char *fwu_detail_name(fwu_result_t r, uint32_t d) {
                                  : fwu_trial_name((fwu_trial_t)d);
     case FWU_RESULT_INSTALL_FAILED:
         switch ((fwu_err_t)d) {
-        case FWU_E_INTERRUPTED: return "cut short: the board left STANDBY, or reset";
+        case FWU_E_INTERRUPTED: return "cut short: install guard closed, aborted or reset";
         case FWU_E_ARM_TIMEOUT: return "the Pi was not powered down in time";
         case FWU_E_FLASH:       return "a flash sector did not read back as written";
         case FWU_E_REBOOT:      return "the boot ROM refused the update reboot";
         case FWU_E_CLEANUP:     return "the other partition could NOT be cleared: reflash over USB first";
+        case FWU_E_BUSY:        return "board not idle: disarm first";
         default:                return fwu_err_name((fwu_err_t)d);
         }
     case FWU_RESULT_NONE:
@@ -743,10 +985,11 @@ void fwu_test_power_on(void) {
 }
 
 void fwu_test_reboot(void) {
-    s_state = FWU_IDLE;
+    reset_stream_state();
     s_last_error = FWU_OK;
-    s_size = s_received = s_last_n = s_version = s_t_armed = s_step = 0u;
     memset(s_digest, 0, sizeof(s_digest));
+    memset(s_sec0, 0xFF, sizeof(s_sec0));
+    memset(s_page, 0xFF, sizeof(s_page));
     s_trial = s_bought = s_settled_here = s_seen_standby = s_asked = false;
     s_buy_rc = 0;
     memset(&s_note, 0, sizeof(s_note));

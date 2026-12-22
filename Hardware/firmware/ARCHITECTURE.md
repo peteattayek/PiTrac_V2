@@ -47,7 +47,7 @@ Status column: **bench** = proven on hardware; **built** = implemented, not yet 
 | Strobe current DAC, GPIO28 | PWM slice **6A** + 2-pole RC | zero | bench (6b/6c/6d PASS) |
 | Comparator threshold DAC, GPIO44 | PWM slice 10A + 2-pole RC | zero | bench |
 | Comparator edge timing, GPIO46 | **PIO2 SM0** (`detect.pio`), A2 | zero | bench (`detect`); shot path uses ADC5 software Schmitt (`1.67+`) |
-| Panel LED brightness, GPIO11 | PWM slice 5B | see A4. GPIO12 (ready) is SIO on/off since **A7** | bench |
+| Panel LED brightness, GPIO11 | PWM slice 5B | see A4. GPIO12 is SIO since **A7**, always low from FW 1.85 | bench |
 | ADC block capture | DMA, `DREQ_ADC` | zero during transfer | bench |
 | Strobe burst train, GPIO25 | **PIO0 SM0** + DMA-fed schedule (`strobe_burst.pio` + `strobe_gate.pio` + Phase B `strobe_tail.pio` = **32/32 PIO0 slots** since `1.76`) | zero during burst | bench (6a–6d; WP5 live) |
 | Camera handshake, GPIO8/9/10 | **PIO1 SM0** (`cam_handshake.pio`); its FIRE starts the strobe burst through PIO0's flag 4 (`strobe_gate.pio`) | zero | bench (7a/7b/7c.0/7c.1 PASS on board 1; **7c.2 PASS on Board 5, 2026-12-09**) |
@@ -434,7 +434,7 @@ bit `gpio&1` is unchanged. All three pairs on this board (12/28, 15/31, 11/27) a
 Slice 6 channel B (GPIO13/GPIO29) is unassigned — had the ready LED been routed to GPIO13,
 it and the gate DAC would have coexisted. This is a layout accident, not a firmware one.
 
-`panel.c` configures 6A today (wrap 999, div 150, for ~1 kHz). Phase 6b needs that same
+Before the fix, `panel.c` configured 6A (wrap 999, div 150, for ~1 kHz). Phase 6b needs that same
 channel for the strobe current setpoint DAC. **Whichever is configured second silently takes
 over both**, so the ready-LED brightness becomes the 9 A current setpoint, or the current
 setpoint becomes the LED brightness. Neither failure announces itself.
@@ -455,6 +455,9 @@ analog fault.
 > if GPIO12 is ever found on PWM, and every gate raise re-checks it. Landed in the same
 > change that added the gate DAC, as this section required. Bench proof: TP3 must not move
 > when `panel rdy` changes (6b Step 1).
+
+> **FW 1.85:** The ring on GPIO11 now carries readiness. GPIO12 stays SIO
+> low even under CLI overrides; neither `gpio` nor `panel rdy` can raise it.
 
 **Two more pairs collide but are currently safe**, and both are on safety-critical pins:
 

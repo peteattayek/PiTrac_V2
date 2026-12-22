@@ -5,11 +5,13 @@
 #include "fw_layout.h"
 #include "fw_update.h"
 #include "config_store.h"
+#include "service.h"
 
 #include "pico/stdlib.h"
 #include "pico/bootrom.h"
 #include "pico/flash.h"
 #include "hardware/flash.h"
+#include "hardware/watchdog.h"
 #include "hardware/xip_cache.h"
 #include "hardware/structs/pads_qspi.h"
 #include "hardware/structs/qmi.h"
@@ -181,17 +183,35 @@ typedef struct { uint32_t offs; const uint8_t *src; uint32_t n; } flash_op_t;
 static void erase_cb(void *p)   { const flash_op_t *o = p; flash_range_erase(o->offs, FLASH_SECTOR_SIZE); }
 static void program_cb(void *p) { const flash_op_t *o = p; flash_range_program(o->offs, o->src, o->n); }
 
+void fwu_port_cache_invalidate(void) {
+    xip_cache_invalidate_all();
+    __dsb();
+    __isb();
+}
+
+void fwu_port_watchdog_kick(void) {
+    if (pitrac_watchdog_enabled()) watchdog_update();
+}
+
 bool fwu_port_erase(uint32_t offs) {
     if (offs % FLASH_SECTOR_SIZE || !in_partner(offs, FLASH_SECTOR_SIZE)) return false;
+    fwu_port_watchdog_kick();
     flash_op_t o = { offs, NULL, FLASH_SECTOR_SIZE };
-    return flash_safe_execute(erase_cb, &o, 500) == PICO_OK;
+    const bool ok = flash_safe_execute(erase_cb, &o, 500) == PICO_OK;
+    fwu_port_watchdog_kick();
+    fwu_port_cache_invalidate();
+    return ok;
 }
 
 bool fwu_port_program(uint32_t offs, const uint8_t *src, uint32_t n) {
     if (n == 0u || n % FLASH_PAGE_SIZE || offs % FLASH_PAGE_SIZE
         || (offs % FLASH_SECTOR_SIZE) + n > FLASH_SECTOR_SIZE || !in_partner(offs, n)) return false;
+    fwu_port_watchdog_kick();
     flash_op_t o = { offs, src, n };
-    return flash_safe_execute(program_cb, &o, 500) == PICO_OK;
+    const bool ok = flash_safe_execute(program_cb, &o, 500) == PICO_OK;
+    fwu_port_watchdog_kick();
+    fwu_port_cache_invalidate();
+    return ok;
 }
 
 const uint8_t *fwu_port_read(uint32_t offs) {

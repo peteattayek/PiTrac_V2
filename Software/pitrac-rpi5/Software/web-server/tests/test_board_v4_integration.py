@@ -1327,11 +1327,13 @@ class TestBoardV4WebIntegration(unittest.TestCase):
         self.assertAlmostEqual(prof["data"]["charge_mc"], 0.281, places=3)
         self.assertIs(prof["data"]["lut_hit"], True)
 
-        # OTA image upload validation & listing
+        # OTA image upload validation & listing (1,016 KiB streaming-OTA cap)
         ota_dir = self.root / "ota_images"
         self.assertFalse(mgr.save_uploaded_ota_image("bad.txt", b"123", dest_dir=str(ota_dir))["ok"])
         self.assertFalse(mgr.save_uploaded_ota_image("empty.bin", b"", dest_dir=str(ota_dir))["ok"])
-        self.assertFalse(mgr.save_uploaded_ota_image("huge.bin", b"x" * (512 * 1024 + 1), dest_dir=str(ota_dir))["ok"])
+        self.assertTrue(mgr.save_uploaded_ota_image("streaming_600k.bin", b"x" * (600 * 1024), dest_dir=str(ota_dir))["ok"])
+        self.assertTrue(mgr.save_uploaded_ota_image("exact_1016k.bin", b"x" * (1016 * 1024), dest_dir=str(ota_dir))["ok"])
+        self.assertFalse(mgr.save_uploaded_ota_image("huge.bin", b"x" * (1016 * 1024 + 1), dest_dir=str(ota_dir))["ok"])
 
         payload = b"PITRAC_TEST_BIN" * 200
         saved = mgr.save_uploaded_ota_image("pitrac_v1.64.bin", payload, dest_dir=str(ota_dir))
@@ -1643,6 +1645,89 @@ class TestBoardV4WebIntegration(unittest.TestCase):
 
         cam_mgr.capture_snapshot(camera="both", exposure_us=25000, yolo=False)
         self.assertTrue(seen_reqs[-1]["swap_cameras"])
+
+    def test_continuous_live_timing_reuse_and_cancel_on_fake_uart(self):
+        from unittest.mock import patch
+
+        boardd = WEB_DIR.parent / "boardd"
+        with patch.object(sys, "path", [str(boardd), str(boardd / "tests"), *sys.path]):
+            from pitrac_boardd import daemon, leases, pitrac_link as pl
+            from test_pitrac_boardd import V174FakeBoardPort
+
+        board = V174FakeBoardPort(version=(1 << 16) | 84, cap_flags=0x7F)
+        core = daemon.BoardDaemonCore(lambda: pl.Link(board, timeout=0.02, tries=2), self.root / "live",
+                                      roi_height=1000)
+        core.connect_and_reconcile()
+        web = leases.PeerIdentity(102, 102, 202, leases.PeerRole.WEB, conn_id=9)
+        mgr = V2BoardManager(rpc_fn=lambda req: core.handle_request(web, req))
+        self.assertTrue(mgr.set_beam_duty(15)["ok"])
+        timing = mgr.sync_optical_timing(piv_period_us=None, beam_path_mm=39.91, roi_height=1000)
+        self.assertEqual(timing["data"]["piv_sync"]["piv_period_us"], 8350)
+        sweep = dict(confirm_live_cal=True, target_amps=9.0, step_pause_sec=0, hold_for_live_session=True)
+        cancelled = mgr.run_guided_strobe_calibration(**sweep, stop_requested=lambda: board.live_armed)
+        self.assertFalse(cancelled["ok"])
+        self.assertFalse(board.live_armed)
+        self.assertNotIn("strobe pulse 20", board.executed_commands)
+        self.assertTrue(mgr.run_guided_strobe_calibration(**sweep)["ok"])
+        try:
+            reused = mgr.try_reuse_live_session(confirm_continuous_live=True, target_amps=8.95,
+                                               beam_path_mm=39.91, piv_period_us=8400, roi_height=1000)
+            self.assertTrue(reused["data"]["reused"], reused)
+            self.assertEqual((board.piv_period_us, board.detect_path_mm, board.beam_duty_pct), (8400, 39.91, 15))
+            self.assertEqual(board.executed_commands.count("strobe cal 9.0"), 1)
+        finally:
+            self.assertTrue(mgr.disarm_live_session()["data"]["disarmed"])
+        self.assertFalse(board.live_armed)
+
+        # Shared FW-3 Stop LM -> Start LM warm_rearm fast path:
+        # After disarm_live_session (Stop LM), warm_rearm=True skips Python's duplicate 3% staircase!
+        board.executed_commands.clear()
+        warm = mgr.run_guided_strobe_calibration(**sweep, warm_rearm=True)
+        self.assertTrue(warm["ok"], warm)
+        self.assertTrue(warm["data"]["warm_rearm"])
+        self.assertEqual(warm["data"]["staircase"], [])
+        self.assertFalse(any(c.startswith("strobe gate ") for c in board.executed_commands))
+        self.assertNotIn("strobe pulse 20", board.executed_commands)
+        self.assertIn("strobe cal 9.0", board.executed_commands)
+        self.assertTrue(mgr.disarm_live_session()["data"]["disarmed"])
+
+        # Dropping the acknowledgement AFTER handover means the old SUPERVISED_CAL
+        # socket no longer owns the lease. Do not leave LIVE for the 60 s watchdog.
+        def lose_handover(req):
+            reply = core.handle_request(web, req)
+            if req["op"] == "handover_live_session" and reply["ok"]:
+                raise TimeoutError("lost LIVE handover reply")
+            return reply
+
+        board.executed_commands.clear()
+        lost = V2BoardManager(rpc_fn=lose_handover).run_guided_strobe_calibration(**sweep, warm_rearm=True)
+        self.assertFalse(lost["ok"])
+        self.assertTrue(lost["disarmed"], lost)
+        self.assertFalse(board.live_armed)
+        self.assertEqual(board.executed_commands[-3:], ["strobe live off", "strobe live", "shot disarm"])
+
+        # force_recalibrate (warm_rearm=False) STILL runs the full 3% staircase + strobe cal!
+        board.executed_commands.clear()
+        forced = mgr.run_guided_strobe_calibration(**sweep, warm_rearm=False)
+        self.assertTrue(forced["ok"], forced)
+        self.assertFalse(forced["data"]["warm_rearm"])
+        self.assertGreater(len(forced["data"]["staircase"]), 0)
+        self.assertIn("strobe gate 0", board.executed_commands)
+        self.assertIn("strobe pulse 20", board.executed_commands)
+        self.assertIn("strobe cal 9.0", board.executed_commands)
+        self.assertTrue(mgr.disarm_live_session()["data"]["disarmed"])
+
+        # Mismatched target_amps (7.0 vs 9.0) with warm_rearm=True safely falls back to full 3% staircase!
+        board.executed_commands.clear()
+        mismatch_warm = mgr.run_guided_strobe_calibration(
+            confirm_live_cal=True, target_amps=7.0, step_pause_sec=0,
+            hold_for_live_session=True, warm_rearm=True,
+        )
+        self.assertTrue(mismatch_warm["ok"], mismatch_warm)
+        self.assertFalse(mismatch_warm["data"]["warm_rearm"])
+        self.assertIn("strobe gate 0", board.executed_commands)
+        self.assertIn("strobe pulse 20", board.executed_commands)
+        self.assertTrue(mgr.disarm_live_session()["data"]["disarmed"])
 
     def test_live_once_full_calibration_to_original_camera_and_verified_off(self):
         boardd = WEB_DIR.parent / "boardd"
@@ -2644,7 +2729,7 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                     self.assertEqual(r_opt_def.status_code, 200)
                     self.assertEqual(
                         r_opt_def.json()["data"]["received_params"],
-                        {"confirm_optical_pilot": True, "path_hundredths_mm": 3800},
+                        {"confirm_optical_pilot": True, "path_hundredths_mm": 3800, "auto_piv_roi_height": 1400},
                     )
 
                     r_opt_short = client.post(
@@ -2662,6 +2747,7 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                     self.assertEqual(
                         r_opt_short.json()["data"]["received_params"],
                         {
+                            "auto_piv_roi_height": 1400,
                             "confirm_optical_pilot": True,
                             "path_hundredths_mm": 3800,
                             "gaps_preset": "wide_halfball",
@@ -2684,6 +2770,7 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                     self.assertEqual(
                         r_opt_lut.json()["data"]["received_params"],
                         {
+                            "auto_piv_roi_height": 1400,
                             "confirm_optical_pilot": True,
                             "path_hundredths_mm": 3800,
                             "gaps_preset": "default",
@@ -2727,6 +2814,13 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                     )
                     self.assertEqual(r_opt.status_code, 200)
                     self.assertTrue(r_opt.json()["ok"])
+                    self.assertEqual(r_opt.json()["data"]["received_params"]["piv_period_us"], 7550)
+                    r_auto = client.post("/api/v2/board/configure-optical-pilot",
+                                         json={"confirm_optical_pilot": True, "auto_piv": True})
+                    self.assertEqual(r_auto.json()["data"]["received_params"], {
+                        "confirm_optical_pilot": True, "path_hundredths_mm": 4079, "auto_piv_roi_height": 1400,
+                    })
+                    self.assertIsNone(srv.config_manager.get_config("gs_config.board_v4.session.piv_period_us"))
 
                     for alt_preset in ("alt_56", "alt_53"):
                         r_alt = client.post(
@@ -2788,6 +2882,14 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                 finally:
                     srv.db.close()
 
+    @staticmethod
+    def _timing_receipt(params):
+        effective = params["piv_period_us"] or {1400: 11500, 1000: 8350}[params["roi_height"]]
+        return {"ok": True, "data": {
+            "piv_sync": {"synced": True, "piv_period_us": effective},
+            "beam_path_sync": {"synced": True, "beam_path_mm": params["beam_path_mm"]},
+        }}
+
     def test_v174_continuous_live_session_arm_and_stop_rollback(self) -> None:
         import os
         from unittest.mock import AsyncMock, patch
@@ -2830,6 +2932,10 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                     }
                 if op == "set_beam_duty":
                     return {"ok": True, "data": {"beam_duty_pct": params.get("beam_duty_pct")}}
+                if op == "reuse_live_session":
+                    return {"ok": True, "data": {"reused": False, "live_armed": False}}
+                if op == "sync_optical_timing":
+                    return self._timing_receipt(params)
                 if op == "acquire_lease":
                     return {"ok": True, "data": {"lease_id": "sup-live"}}
                 if op == "release_lease":
@@ -2892,6 +2998,13 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                         client.post("/api/v2/board/live-session/arm", json={"confirm_live_cal": True}).status_code,
                         400,
                     )
+                    for key in ("confirm_live_cal", "confirm_continuous_live"):
+                        for invalid in (1, "true", False, None):
+                            body = {"confirm_live_cal": True, "confirm_continuous_live": True, key: invalid}
+                            refusal = client.post("/api/v2/board/live-session/arm", json=body)
+                            self.assertEqual(refusal.status_code, 400)
+                            self.assertEqual(refusal.json()["error"], "CONFIRMATION_REQUIRED")
+                    srv.pitrac_manager.stop.assert_not_awaited()
 
                     r_ok = client.post(
                         "/api/v2/board/live-session/arm",
@@ -2929,9 +3042,57 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                     self.assertGreaterEqual(disarm_called[0], 1)
 
                     # Stop LM also invokes disarm_live_session
+                    client.post("/api/internal/power-heartbeat", json={"event": "wake_live_resumed"})
+                    self.assertEqual(client.get("/api/v2/board/status").json()["last_power_event"], "wake_live_resumed")
                     before_stop = disarm_called[0]
                     self.assertEqual(client.post("/api/pitrac/stop").status_code, 200)
                     self.assertEqual(disarm_called[0], before_stop + 1)
+                    self.assertNotEqual(client.get("/api/v2/board/status").json()["last_power_event"], "wake_live_resumed")
+                    self.assertNotEqual(client.get("/api/v2/power/policy").json()["data"]["last_event"], "wake_live_resumed")
+                    arm = {"confirm_live_cal": True, "confirm_continuous_live": True, "force_recalibrate": True}
+                    with patch.object(srv.v2_board_manager, "disarm_live_session", return_value={"ok": False}):
+                        self.assertEqual(client.post("/api/pitrac/stop").json()["status"], "error")
+                        self.assertEqual(client.post("/api/v2/board/live-session/arm", json=arm).json()["error"],
+                                         "DISARM_UNVERIFIED")
+                    for receipt in ({"ok": False, "error": "UNKNOWN_OP"},
+                                    {"ok": True, "data": {"piv_sync": {"synced": False, "skipped": True}}},
+                                    {"ok": True, "data": {"piv_sync": {"synced": True, "piv_period_us": 11500},
+                                                          "beam_path_sync": {"synced": True, "beam_path_mm": 39.90}}}):
+                        with patch.object(srv.v2_board_manager, "sync_optical_timing", return_value=receipt):
+                            self.assertEqual(client.post("/api/v2/board/live-session/arm", json=arm).json()["error"],
+                                             "OPTICAL_TIMING_SYNC_FAILED")
+                    self.assertEqual(handover_called[0], 2)
+                    self.assertEqual(srv.config_manager.get_config("gs_config.board_v4.session.mode"), "standby")
+                    srv.pitrac_manager.start = AsyncMock(side_effect=RuntimeError("systemd failure"))
+                    fail = client.post("/api/v2/board/live-session/arm", json=arm)
+                    self.assertTrue(fail.json()["disarmed"])
+                    self.assertEqual(srv.config_manager.get_config("gs_config.board_v4.session.mode"), "standby")
+
+                    # A Stop during the worker sweep must win over a late positive handover.
+                    async def interrupt_arm():
+                        import httpx
+                        import threading
+
+                        entered = threading.Event()
+
+                        def pending_sweep(*, stop_requested, **kwargs):
+                            entered.set()
+                            deadline = time.monotonic() + 3.0
+                            while not stop_requested() and time.monotonic() < deadline:
+                                time.sleep(0.005)
+                            return {"ok": True, "data": {"live_session_armed": True, "beam_duty_pct": 15}}
+
+                        srv.pitrac_manager.start.reset_mock()
+                        with patch.object(srv.v2_board_manager, "run_guided_strobe_calibration", pending_sweep):
+                            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=srv.app),
+                                                         base_url="http://testserver") as ac:
+                                pending = asyncio.create_task(ac.post("/api/v2/board/live-session/arm", json=arm))
+                                self.assertTrue(await asyncio.to_thread(entered.wait, 3))
+                                stopped = await ac.post("/api/pitrac/stop")
+                                self.assertEqual(stopped.json()["status"], "stopped")
+                                self.assertFalse((await pending).json()["ok"])
+                                srv.pitrac_manager.start.assert_not_awaited()
+                    asyncio.run(interrupt_arm())
                 finally:
                     srv.db.close()
 
@@ -3098,6 +3259,10 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                     }
                 if op == "set_beam_duty":
                     return {"ok": True, "data": {"beam_duty_pct": params.get("beam_duty_pct", 25)}}
+                if op == "reuse_live_session":
+                    return {"ok": True, "data": {"reused": False, "live_armed": False}}
+                if op == "sync_optical_timing":
+                    return self._timing_receipt(params)
                 if op == "acquire_lease":
                     return {"ok": True, "data": {"lease_id": "L-rg"}}
                 if op == "release_lease":
@@ -3343,6 +3508,254 @@ class TestBoardV4WebIntegration(unittest.TestCase):
             self.assertEqual(ambient["cam0"]["roi_y"], 260)
             self.assertEqual(ambient["cam1"]["roi_y"], 240)
             self.assertEqual(ambient["cam1"]["height"], 900)
+
+    def test_session_piv_beam_path_target_a_persistence_and_live_cal_reuse(self) -> None:
+        """Persist piv_period_us (ROI default + explicit override), beam_path_mm & target_a,
+        propagate to live-session/arm, and reuse valid in-RAM strobe cal unless force_recalibrate or target_a changed."""
+        import os
+        from unittest.mock import AsyncMock, patch
+        from fastapi.testclient import TestClient
+        from config_manager import ConfigurationManager
+        from db.database import Database as DbCls
+        import server as server_module
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            prof = root / "hardware-profile.conf"
+            marker = root / "v4-provisioned"
+            db_path = root / "v4_piv_reuse.db"
+            prof.write_text(
+                "HARDWARE_PROFILE=board_v4\nBOARD_VERSION=4\nV2_POWER_CONTRACT=1\n"
+                "PITRAC_V4_ROI_HEIGHT=1000\nPITRAC_V4_CAM0_ROI_Y=200\nPITRAC_V4_CAM1_ROI_Y=200\n",
+                encoding="utf-8",
+            )
+            marker.write_text("1\n", encoding="utf-8")
+            db_init = DbCls(db_path)
+            ConfigurationManager(db_init).set_config("gs_config.strobing.kConnectionBoardVersion", "4")
+            db_init.close()
+
+            state = {
+                "cal_target_a": 9.0,
+                "cal_confirm_ok": True,
+                "cal_live_armed": True,
+                "sweep_calls": 0,
+                "reuse_calls": 0,
+                "timing_syncs": [],
+                "disarm_calls": 0,
+            }
+
+            def rpc_fn(req):
+                op = req.get("op")
+                params = req.get("params") or {}
+                if op == "get_status":
+                    return {
+                        "ok": True,
+                        "data": {
+                            "reachable": True,
+                            "stale": False,
+                            "power_state": "RUNNING",
+                            "fault_code": 0,
+                            "live_once": None,
+                            "strobe_cal": {
+                                "valid": True,
+                                "confirm_ok": state["cal_confirm_ok"],
+                                "target_a": state["cal_target_a"],
+                                "live_armed": state["cal_live_armed"],
+                                "ready_for_live_shot": state["cal_live_armed"] and state["cal_confirm_ok"],
+                            },
+                            "gates": {"reconcile_required": False, "can_arm_live": True},
+                        },
+                    }
+                if op == "set_beam_duty":
+                    return {"ok": True, "data": {"beam_duty_pct": params.get("beam_duty_pct"), "live_rearm_required": False}}
+                if op == "sync_optical_timing":
+                    state["timing_syncs"].append(dict(params))
+                    return self._timing_receipt(params)
+                if op == "reuse_live_session":
+                    state["reuse_calls"] += 1
+                    req_a = float(params.get("target_amps", 9.0))
+                    tol = float(params.get("tolerance_amps", 0.05))
+                    if (
+                        state["cal_live_armed"]
+                        and state["cal_confirm_ok"]
+                        and abs(state["cal_target_a"] - req_a) <= tol + 1e-9
+                    ):
+                        return {
+                            "ok": True,
+                            "data": {
+                                "reused": True,
+                                "live_session_armed": True,
+                                "beam_duty_pct": 25,
+                                "proven_level": 437,
+                                "session_cap_level": 462,
+                                "cal": {
+                                    "solved": True,
+                                    "confirm_ok": True,
+                                    "target_amps": state["cal_target_a"],
+                                    "level": 437,
+                                    "confirm_mean_amps": state["cal_target_a"],
+                                    "session_cap_level": 462,
+                                },
+                                "staircase": [],
+                            },
+                        }
+                    return {"ok": True, "data": {"reused": False, "live_armed": state["cal_live_armed"], "reason": "target_amps_mismatch"}}
+                if op == "disarm_live_session":
+                    state["disarm_calls"] += 1
+                    state["cal_live_armed"] = False
+                    return {"ok": True, "data": {"disarmed": True}}
+                if op == "acquire_lease":
+                    return {"ok": True, "data": {"lease_id": "sup-1"}}
+                if op == "release_lease":
+                    return {"ok": True, "data": {"released": True}}
+                if op == "run_supervised_cli":
+                    cmd = params.get("command", "")
+                    if cmd == "beam off":
+                        out = "beam off"
+                    elif cmd == "adc 0 4096":
+                        out = "ch0 = 14  (0.0113 V at pin, n=4096)"
+                    elif cmd.startswith("strobe pulse"):
+                        out = "  pulse  1: 9.00 A plateau   peak 9.10 A"
+                    elif cmd.startswith("strobe cal"):
+                        state["sweep_calls"] += 1
+                        solved_a = float(cmd.split()[-1])
+                        state["cal_target_a"] = solved_a
+                        state["cal_live_armed"] = True
+                        out = (
+                            f"SOLVED: level 420 (41.02 %) for {solved_a:.1f} A.\n"
+                            f"  confirmation mean {solved_a:.3f} A over 3 pulses: every pulse within 5 % -- PASS\n"
+                            "  Gate left at level 420.\n"
+                            "  Session cap: level 445 (43.46 %).\n"
+                        )
+                    else:
+                        out = "OK"
+                    return {"ok": True, "data": {"status": 0, "outcome": "done", "complete": True, "flags": 0, "output": out}}
+                if op == "handover_live_session":
+                    return {"ok": True, "data": {"live_session_armed": True, "beam_duty_pct": 25, "proven_level": 420, "session_cap_level": 445}}
+                return {"ok": False, "error": "UNKNOWN_OP"}
+
+            env = {
+                "PITRAC_HARDWARE_PROFILE_FILE": str(prof),
+                "PITRAC_V4_MARKER_FILE": str(marker),
+                "TESTING": "true",
+                "PITRAC_OPERATOR_TOKEN_FILE": str(root / "missing_op.token"),
+                "PITRAC_INTERNAL_TOKEN_FILE": str(root / "missing_int.token"),
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(server_module, "DB_PATH", db_path),
+                patch.object(server_module, "IMAGES_DIR", root / "images"),
+            ):
+                srv = server_module.PiTracServer()
+                try:
+                    srv.v2_board_manager = V2BoardManager(rpc_fn=rpc_fn)
+                    srv.strobe_calibration_manager.is_strobe_safe = lambda: {"safe": True, "reason": "ok"}
+                    srv.pitrac_manager.get_status = lambda: {"is_running": False}
+                    srv.pitrac_manager.stop = AsyncMock(return_value={"status": "stopped"})
+                    srv.pitrac_manager.start = AsyncMock(return_value={"status": "started"})
+                    client = TestClient(srv.app)
+
+                    # 1) ROI_HEIGHT=1000 default -> recommended & effective piv_period_us = 8350 (~119.8 fps)
+                    g0 = client.get("/api/v2/session/config").json()["data"]
+                    self.assertEqual(g0["roi_height"], 1000)
+                    self.assertIsNone(g0["piv_period_us"])
+                    self.assertEqual(g0["recommended_piv_period_us"], 8350)
+                    self.assertEqual(g0["effective_piv_period_us"], 8350)
+                    self.assertAlmostEqual(g0["effective_fps"], 119.8, places=1)
+                    self.assertAlmostEqual(g0["beam_path_mm"], 38.0, places=2)
+                    self.assertAlmostEqual(g0["target_a"], 9.0, places=1)
+
+                    # 2) Explicit override persistence & bounds validation
+                    for bad in (
+                        {"mode": "dry", "piv_period_us": 4499},
+                        {"mode": "dry", "piv_period_us": 25001},
+                        {"mode": "dry", "piv_period_us": True},
+                        {"mode": "dry", "beam_path_mm": 0.0},
+                        {"mode": "dry", "beam_path_mm": 1000.5},
+                        {"mode": "dry", "target_a": 1.9},
+                        {"mode": "dry", "target_a": 9.1},
+                    ):
+                        self.assertEqual(client.post("/api/v2/session/config", json=bad).status_code, 400, bad)
+
+                    p1 = client.post(
+                        "/api/v2/session/config",
+                        json={"mode": "dry", "piv_period_us": 7550, "beam_path_mm": 40.5, "target_a": 9.0},
+                    )
+                    self.assertEqual(p1.status_code, 200, p1.text)
+                    d1 = p1.json()["data"]
+                    self.assertEqual(d1["piv_period_us"], 7550)
+                    self.assertEqual(d1["effective_piv_period_us"], 7550)
+                    self.assertAlmostEqual(d1["beam_path_mm"], 40.5, places=2)
+                    self.assertEqual(state["timing_syncs"][-1]["piv_period_us"], 7550)
+                    self.assertAlmostEqual(state["timing_syncs"][-1]["beam_path_mm"], 40.5, places=2)
+
+                    # Clearing piv_period_us to null restores ROI default (8350)
+                    p2 = client.post("/api/v2/session/config", json={"mode": "dry", "piv_period_us": None})
+                    self.assertEqual(p2.status_code, 200)
+                    self.assertIsNone(p2.json()["data"]["piv_period_us"])
+                    self.assertEqual(p2.json()["data"]["effective_piv_period_us"], 8350)
+
+                    # 3) live-session/arm reuses valid in-RAM strobe cal when matching target_a & force_recalibrate=False
+                    r_reuse = client.post(
+                        "/api/v2/board/live-session/arm",
+                        json={
+                            "confirm_live_cal": True,
+                            "confirm_continuous_live": True,
+                            "target_amps": 9.0,
+                            "beam_duty_pct": 25,
+                            "beam_path_mm": 40.5,
+                        },
+                    )
+                    self.assertEqual(r_reuse.status_code, 200, r_reuse.text)
+                    dr = r_reuse.json()["data"]
+                    self.assertTrue(dr["cal_reused"])
+                    self.assertEqual(dr["effective_piv_period_us"], 8350)
+                    self.assertAlmostEqual(dr["beam_path_mm"], 40.5, places=2)
+                    self.assertEqual(state["sweep_calls"], 0)
+                    self.assertEqual(state["reuse_calls"], 1)
+
+                    # 4) force_recalibrate=True skips reuse and runs full calibration sweep
+                    r_force = client.post(
+                        "/api/v2/board/live-session/arm",
+                        json={
+                            "confirm_live_cal": True,
+                            "confirm_continuous_live": True,
+                            "force_recalibrate": True,
+                            "target_amps": 9.0,
+                            "beam_duty_pct": 25,
+                        },
+                    )
+                    self.assertEqual(r_force.status_code, 200, r_force.text)
+                    self.assertFalse(r_force.json()["data"]["cal_reused"])
+                    self.assertEqual(state["sweep_calls"], 1)
+                    self.assertEqual(state["reuse_calls"], 1)
+
+                    # 5) Changed target_a (8.0 vs 9.0) triggers fresh calibration sweep & persists target_a=8.0
+                    r_chg = client.post(
+                        "/api/v2/board/live-session/arm",
+                        json={
+                            "confirm_live_cal": True,
+                            "confirm_continuous_live": True,
+                            "target_amps": 8.0,
+                            "beam_duty_pct": 25,
+                        },
+                    )
+                    self.assertEqual(r_chg.status_code, 200, r_chg.text)
+                    self.assertFalse(r_chg.json()["data"]["cal_reused"])
+                    self.assertEqual(state["sweep_calls"], 2)
+                    self.assertAlmostEqual(srv.config_manager.get_config("gs_config.board_v4.session.target_a"), 8.0, places=1)
+
+                    # 6) Backend continues requiring literal confirm_live_cal=true & confirm_continuous_live=true
+                    for bad_conf in (
+                        {"confirm_live_cal": False, "confirm_continuous_live": True},
+                        {"confirm_live_cal": True, "confirm_continuous_live": False},
+                        {"confirm_live_cal": "true", "confirm_continuous_live": True},
+                    ):
+                        r_bad = client.post("/api/v2/board/live-session/arm", json=bad_conf)
+                        self.assertEqual(r_bad.status_code, 400, bad_conf)
+                        self.assertEqual(r_bad.json()["error"], "CONFIRMATION_REQUIRED")
+                finally:
+                    srv.db.close()
 
 
 if __name__ == "__main__":

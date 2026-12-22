@@ -684,6 +684,12 @@ bool LoadBoardV4SessionConfigFromJson(
             tmp.beam_duty_pct = std::clamp(static_cast<int>(std::llround(beam_duty_d)), 2, 25);
             any_found = true;
         }
+        double target_a_d = 0.0;
+        if ((AsDouble(sess->Find("target_a"), target_a_d) || AsDouble(sess->Find("target_amps"), target_a_d)) &&
+            std::isfinite(target_a_d) && target_a_d >= 2.0 && target_a_d <= 9.0) {
+            tmp.target_amps = std::round(target_a_d * 10.0) / 10.0;
+            any_found = true;
+        }
         double idle_sleep_d = 0.0;
         if (AsDouble(sess->Find("idle_sleep_sec"), idle_sleep_d)) {
             tmp.idle_sleep_sec = std::clamp(static_cast<int>(std::llround(idle_sleep_d)), 0, 3600);

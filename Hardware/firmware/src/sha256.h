@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 PiTrac contributors
 // sha256.h -- SHA-256 (FIPS 180-4) in software, for checking a firmware image
-// received from the Pi before it goes anywhere near flash.
+// received from the Pi before committing its boot sector.
 //
 // Software rather than the RP2350's SHA-256 block: that block needs a DMA
 // channel or the CPU feeding it word by word, and the boot ROM takes a lock on
-// it for its own partition-table calls. This runs in a few tens of ms over a
-// whole image, a chunk at a time as the image arrives. No SDK calls: compiled
+// it for its own partition-table calls. UPD_END hashes the first sector in
+// RAM and the remaining sectors from flash. No SDK calls: compiled
 // into the host tests against the FIPS 180-4 example vectors.
 
 #ifndef PITRAC_SHA256_H

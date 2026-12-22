@@ -285,6 +285,8 @@ strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
 #define STROBE_PIV_PULSE_DEFAULT_US    10u
 #define STROBE_PIV_PULSE_MIN_US         5u
 #define STROBE_PIV_PULSE_MAX_US        40u
+#define STROBE_PIV_PAIR2_MIN_US      1000u
+#define STROBE_PIV_PAIR2_MAX_US      6000u
 #define STROBE_PIV_V_MIN_MPS          0.5f
 
 typedef struct {
@@ -292,6 +294,7 @@ typedef struct {
     uint32_t period_us;    // 4500..25000 us (default 11500)
     uint32_t fov_mm;       // 150..600 mm (default 340)
     uint32_t pulse_us;     // 5..40 us (default 10)
+    uint16_t pair2_us;     // 0=off or 1000..6000 us second f1 pulse offset after p1 (FW-2)
     uint8_t  max_frames;   // 2..16 total frames incl. optional +1 BG (default 12)
     bool     bg_frame;     // append +1 zero-strobe background frame (default true)
 } strobe_multiframe_cfg_t;
@@ -332,5 +335,12 @@ strobe_plan_err_t strobe_plan_multiframe(float speed_mps,
 strobe_plan_err_t strobe_plan_multiframe_fixed(const strobe_multiframe_cfg_t *cfg,
                                                strobe_profile_t *prof_out,
                                                strobe_frame_plan_t *fp_out);
+
+// 1.85 (FW-1): 12-frame slow-movie PIV putt planner (up to min(max_frames, 12)
+// frames, 1 pulse/frame at period_us, 15 us default width clamped [10, 25] us,
+// immediate p0=0, Phase A/B tail-slack dead-zone safe across [4500, 25000] us).
+strobe_plan_err_t strobe_plan_multiframe_putter(const strobe_multiframe_cfg_t *cfg,
+                                                strobe_profile_t *prof_out,
+                                                strobe_frame_plan_t *fp_out);
 
 #endif // PITRAC_STROBE_PROFILE_H

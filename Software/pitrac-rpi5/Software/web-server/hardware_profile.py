@@ -29,6 +29,7 @@ class HardwareProfile:
     board_version: int  # 1, 2, 3, or 4
     source_path: Optional[Path]
     v2_power_contract: bool
+    roi_height: int = 1400
 
     @property
     def is_board_v4(self) -> bool:
@@ -67,6 +68,7 @@ def _parse_profile_file(path: Path) -> HardwareProfile:
     ver_str = parsed.get("BOARD_VERSION", "")
     # The shared profile is also consumed by LM and camd. Validate it here,
     # but use camd's actual capture metadata (including overrides) for display.
+    height = 1400
     if any(key in parsed for key in _V4_ROI_KEYS):
         height = int(parsed.get("PITRAC_V4_ROI_HEIGHT", "1400"))
         if name != "board_v4" or not 64 <= height <= 1400 or height % 4:
@@ -84,6 +86,7 @@ def _parse_profile_file(path: Path) -> HardwareProfile:
             board_version=4,
             source_path=path,
             v2_power_contract=(parsed.get("V2_POWER_CONTRACT", "1") == "1"),
+            roi_height=height,
         )
     if name == "legacy":
         ver = int(ver_str) if ver_str else 3

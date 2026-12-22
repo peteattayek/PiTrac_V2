@@ -600,6 +600,10 @@ strobe sched 10 fire
 
 ### Step 1 — A7: prove the ready LED and the gate DAC are independent
 
+> **FW 1.85:** Expect `GPIO12 ready LED on SIO (always off)` and `REFUSED` for
+> every `panel rdy` request below. D7 must remain dark and TP3 must still
+> stay within the same < 5 mV limit. The on/off expectations are for older images.
+
 **State:** rail up, gate 0.
 
 ```
@@ -1030,6 +1034,12 @@ rule in all cases, especially for an **intermittent** connection. Re-seating J3 
 unpowered, which ends live mode and restarts the staircase from 0.
 
 ### Step 4 — calibrate to 9 A
+
+> **FW 1.85:** For the original 20/5-level sweep below use `strobe cal 9 full`.
+> With a confirmed matching hint, `strobe cal 9` can use up to 30 blind levels
+> per step (still stops at 307 without matched current) and up to 25 levels
+> below 65 % of target before the fine climb. A hint never substitutes for a
+> new measurement, session cap or three confirmations. All stop rules still apply.
 
 Once the staircase has reached a few amps cleanly (and 6d has passed), let the firmware solve
 the level. FLIR on Q9 and HS1 throughout.

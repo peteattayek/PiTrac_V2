@@ -25,6 +25,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import math
 import os
 import pathlib
 import re
@@ -182,6 +183,10 @@ MIC_ONLY_PRESETS = frozenset({"t1_a", "t1_a_20us", "driver", "iron", "wedge", "s
 PIV_PERIOD_MIN_US = 4500
 PIV_PERIOD_MAX_US = 25000
 PIV_PERIOD_DEFAULT_US = 11500
+BEAM_PATH_MIN_MM = 0.01
+BEAM_PATH_MAX_MM = 1000.0
+BEAM_PATH_DEFAULT_MM = 38.0
+DEFAULT_ROI_HEIGHT = 1400
 
 
 def recommended_piv_period_us_for_roi_height(roi_h: int) -> int:
@@ -196,6 +201,44 @@ def recommended_piv_period_us_for_roi_height(roi_h: int) -> int:
     raw_us = (5000 + 95 * roi_h + 11) // 12
     rounded_us = ((raw_us + 49) // 50) * 50
     return max(PIV_PERIOD_MIN_US, min(PIV_PERIOD_MAX_US, rounded_us))
+
+
+def _parse_valid_roi_height(raw: Optional[str]) -> Optional[int]:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if len(s) >= 2 and s[0] == s[-1] == '"':
+        s = s[1:-1].strip()
+    if not s or not s.isascii() or not s.isdecimal():
+        return None
+    s = s.lstrip("0") or "0"
+    if len(s) > 4:
+        return None
+    val = int(s)
+    if 64 <= val <= 1400 and (val % 4) == 0:
+        return val
+    return None
+
+
+def _read_roi_height_from_profile(profile_file: Optional[pathlib.Path] = None) -> int:
+    """Read Board v4 vertical ROI height from PITRAC_V4_ROI_HEIGHT env or hardware-profile.conf."""
+    env_h = _parse_valid_roi_height(os.environ.get("PITRAC_V4_ROI_HEIGHT"))
+    if env_h is not None:
+        return env_h
+    if profile_file is not None and profile_file.exists():
+        try:
+            for raw_line in profile_file.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                if k.strip() == "PITRAC_V4_ROI_HEIGHT":
+                    parsed = _parse_valid_roi_height(v)
+                    if parsed is not None:
+                        return parsed
+        except OSError:
+            pass
+    return DEFAULT_ROI_HEIGHT
 _MIC_ONLY_LIVE_ACK_RE = re.compile(
     r"^shot SETTLING \(LIVE, mic warmup, detection beam OFF\)\.\s*$",
     re.MULTILINE,
@@ -317,23 +360,41 @@ _RE_LIVE_ARMED = re.compile(r"^\s*live\s*:\s*\*\*\*\s*ARMED\s*\*\*\*", re.MULTIL
 _RE_PROVEN_LEVEL = re.compile(r"staircase:\s*proven to level\s+(\d+)", re.IGNORECASE)
 _RE_SESSION_CAP = re.compile(r"^\s*cap\s*:\s*level\s+(\d+)", re.MULTILINE | re.IGNORECASE)
 _RE_MAY_FIRE_YES = re.compile(r"^\s*may fire\s*:\s*yes\s*$", re.MULTILINE | re.IGNORECASE)
+_RE_STROBE_CAL_SOLVED = re.compile(
+    r"^\s*cal\s*:\s*([0-9]+(?:\.[0-9]+)?)\s*A\s*->\s*level\s+(\d+)\s*\(([0-9]+(?:\.[0-9]+)?)\s*%\),\s*"
+    r"confirmation\s+mean\s+([0-9]+(?:\.[0-9]+)?)\s*A,\s*(within\s+5\s*%|\*{3}\s*NOT\s+within\s+5\s*%\s*\*{3})\.",
+    re.MULTILINE | re.IGNORECASE,
+)
 
 
 def parse_strobe_live_status(output: str) -> Dict[str, Any]:
-    """Parse `strobe live` CLI output (1.63 cli.c live_status()) fail-closed."""
+    """Parse `strobe live` CLI output (1.63+ cli.c live_status()) fail-closed."""
     live_armed = bool(_RE_LIVE_ARMED.search(output))
     m_prov = _RE_PROVEN_LEVEL.search(output)
     m_cap = _RE_SESSION_CAP.search(output)
+    m_cal = _RE_STROBE_CAL_SOLVED.search(output)
     proven_level = int(m_prov.group(1)) if m_prov else 0
     session_cap_level = int(m_cap.group(1)) if m_cap else 0
     may_fire = bool(_RE_MAY_FIRE_YES.search(output))
     ready = live_armed and proven_level > 0 and session_cap_level > 0 and may_fire
+    cal_valid = m_cal is not None
+    cal_target_a = float(m_cal.group(1)) if m_cal else None
+    cal_level = int(m_cal.group(2)) if m_cal else None
+    cal_gate_percent = float(m_cal.group(3)) if m_cal else None
+    cal_confirm_mean_a = float(m_cal.group(4)) if m_cal else None
+    confirm_ok = bool(m_cal and m_cal.group(5).lower().startswith("within"))
     return {
         "live_armed": live_armed,
         "proven_level": proven_level,
         "session_cap_level": session_cap_level,
         "may_fire": may_fire,
         "ready_for_live_shot": ready,
+        "cal_valid": cal_valid,
+        "confirm_ok": confirm_ok,
+        "cal_target_a": cal_target_a,
+        "cal_level": cal_level,
+        "cal_gate_percent": cal_gate_percent,
+        "cal_confirm_mean_a": cal_confirm_mean_a,
     }
 
 
@@ -469,9 +530,25 @@ class BoardDaemonCore:
         sleep_fn: Callable[[float], None] = time.sleep,
         read_system_ready_fn: Optional[Callable[[], Optional[bool]]] = None,
         live_session_start_timeout_s: float = 60.0,
+        roi_height: int = DEFAULT_ROI_HEIGHT,
+        piv_period_us: Optional[int] = None,
+        beam_path_mm: Optional[float] = None,
     ) -> None:
         if not isinstance(beam_duty_pct, int) or isinstance(beam_duty_pct, bool) or not (1 <= beam_duty_pct <= 25):
             raise ValueError("beam_duty_pct must be an integer within 1..25 (CR-12 operating limit)")
+        # Validate roi_height via recommended_piv_period_us_for_roi_height
+        recommended_piv_period_us_for_roi_height(roi_height)
+        if piv_period_us is not None and (
+            type(piv_period_us) is not int or not (PIV_PERIOD_MIN_US <= piv_period_us <= PIV_PERIOD_MAX_US)
+        ):
+            raise ValueError(f"piv_period_us must be None or integer {PIV_PERIOD_MIN_US}..{PIV_PERIOD_MAX_US} us")
+        if beam_path_mm is not None:
+            if isinstance(beam_path_mm, bool):
+                raise ValueError("beam_path_mm must be a finite number in 0.01..1000.0 mm")
+            bp_val = float(beam_path_mm)
+            if not math.isfinite(bp_val) or not (BEAM_PATH_MIN_MM <= bp_val <= BEAM_PATH_MAX_MM):
+                raise ValueError("beam_path_mm must be a finite number in 0.01..1000.0 mm")
+            beam_path_mm = round(bp_val, 2)
         self._link_factory = link_factory
         self._state_dir = pathlib.Path(state_dir)
         self._state_dir.mkdir(parents=True, exist_ok=True)
@@ -482,6 +559,12 @@ class BoardDaemonCore:
         self._camera_handover_pending = False
         self._poweroff_fn = poweroff_fn
         self._beam_duty_pct = beam_duty_pct
+        self._roi_height: int = roi_height
+        self._piv_period_us: Optional[int] = piv_period_us
+        self._beam_path_mm: Optional[float] = beam_path_mm
+        self._session_timing_path = self._state_dir / "session_timing.json"
+        if piv_period_us is None and beam_path_mm is None:
+            self._load_session_timing()
         self._dry_beam_settle_s = max(0.0, float(dry_beam_settle_s))
         self._sleep_fn = sleep_fn
         self._read_system_ready_fn = read_system_ready_fn
@@ -508,6 +591,8 @@ class BoardDaemonCore:
         self._capabilities = BoardCapabilities()
         self._last_status: Optional[Dict[str, Any]] = None
         self._last_status_ms: int = 0
+        self._last_strobe_cal: Optional[Dict[str, Any]] = None
+        self._last_strobe_cal_epoch: int = -1
         self._cameras_ready: bool = False
         self._cameras_ready_owner: Optional[PeerIdentity] = None
         self._fresh_live_attestation_valid: bool = False
@@ -516,6 +601,8 @@ class BoardDaemonCore:
         self._dry_beam_owned: bool = False
         self._live_applied_beam_duty_pct: Optional[int] = None
         self._live_session_pending: bool = False
+        # A calibration survives Stop LM; authorization to fire on wake must not.
+        self._continuous_live_lease_id: Optional[str] = None
         self._live_session_timer: Optional[threading.Timer] = None
         self._live_session_start_timeout_s: float = max(0.01, float(live_session_start_timeout_s))
         self._supervised_live_dirty: bool = False
@@ -559,6 +646,104 @@ class BoardDaemonCore:
         except (json.JSONDecodeError, OSError, TypeError, ValueError):
             pass
         return True, reason, may_own_beam
+
+    def _effective_piv_period_us(self) -> int:
+        if self._piv_period_us is not None:
+            return self._piv_period_us
+        return recommended_piv_period_us_for_roi_height(self._roi_height)
+
+    def _load_session_timing(self) -> None:
+        if not self._session_timing_path.exists():
+            return
+        try:
+            raw = json.loads(self._session_timing_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            return
+        if not isinstance(raw, dict):
+            return
+        piv = raw.get("piv_period_us")
+        if type(piv) is int and PIV_PERIOD_MIN_US <= piv <= PIV_PERIOD_MAX_US:
+            self._piv_period_us = piv
+        bp = raw.get("beam_path_mm")
+        if not isinstance(bp, bool) and isinstance(bp, (int, float)):
+            bp_f = float(bp)
+            if math.isfinite(bp_f) and BEAM_PATH_MIN_MM <= bp_f <= BEAM_PATH_MAX_MM:
+                self._beam_path_mm = round(bp_f, 2)
+
+    def _save_session_timing_locked(self) -> None:
+        with self._storage_io():
+            atomic_write_json(
+                self._session_timing_path,
+                {
+                    "version": 1,
+                    "piv_period_us": self._piv_period_us,
+                    "beam_path_mm": self._beam_path_mm,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+
+    def _record_strobe_cal_locked(self, parsed: Dict[str, Any]) -> Dict[str, Any]:
+        entry: Dict[str, Any] = {
+            "valid": bool(parsed.get("cal_valid", False)),
+            "confirm_ok": bool(parsed.get("confirm_ok", False)),
+            "target_a": parsed.get("cal_target_a"),
+            "level": parsed.get("cal_level") if parsed.get("cal_level") is not None else parsed.get("proven_level"),
+            "gate_percent": parsed.get("cal_gate_percent"),
+            "confirm_mean_a": parsed.get("cal_confirm_mean_a"),
+            "live_armed": bool(parsed.get("live_armed", False)),
+            "proven_level": int(parsed.get("proven_level") or 0),
+            "session_cap_level": int(parsed.get("session_cap_level") or 0),
+            "may_fire": bool(parsed.get("may_fire", False)),
+            "ready_for_live_shot": bool(parsed.get("ready_for_live_shot", False)),
+            "boot_session_id": self._capabilities.boot_session_id,
+            "observed_monotonic_ms": self._clock_ms(),
+        }
+        self._last_strobe_cal = entry
+        self._last_strobe_cal_epoch = self.leases.transport_epoch
+        return entry
+
+    def _check_same_boot_warm_cal_locked(
+        self,
+        target_a: float,
+        status: Dict[str, Any],
+        *,
+        tol_a: float = 0.1,
+    ) -> Tuple[bool, str]:
+        """Verify same-boot confirmed _last_strobe_cal eligibility for warm LIVE re-arm."""
+        if not math.isfinite(target_a) or not (2.0 <= target_a <= 9.0):
+            return False, "target_amps out of valid range [2.0, 9.0] A"
+        if not status.get("reachable") or status.get("stale"):
+            return False, "board status unreachable or stale"
+        if status.get("power_state") != "RUNNING" or status.get("fault_code", -1) != 0:
+            return False, "board is not fault-free RUNNING"
+        if self.leases.reconcile_required:
+            return False, "reconcile_required is set"
+        sc = self._last_strobe_cal
+        if sc is None or self._last_strobe_cal_epoch != self.leases.transport_epoch:
+            return False, "no same-epoch strobe calibration recorded"
+        cap_boot = self._capabilities.boot_session_id
+        sup = status.get("sup_status") if isinstance(status.get("sup_status"), dict) else None
+        if type(cap_boot) is not int or cap_boot <= 0 or sc.get("boot_session_id") != cap_boot:
+            return False, "no matching strobe calibration boot_session_id"
+        if not sup or sup.get("boot_session_id") != cap_boot or sup.get("fault_code") != 0:
+            return False, "fresh, fault-free same-boot SUP_STATUS required"
+        if sc.get("valid") is not True or sc.get("confirm_ok") is not True:
+            return False, "last strobe calibration is not confirmed within 5%"
+        raw_lvl = sc.get("level")
+        if type(raw_lvl) is not int or raw_lvl <= 0:
+            return False, "last strobe calibration lacks a positive solved level"
+        raw_cal_a = sc.get("target_a")
+        if isinstance(raw_cal_a, bool) or raw_cal_a is None:
+            return False, "last strobe calibration lacks target_a"
+        try:
+            cal_a = float(raw_cal_a)
+        except (TypeError, ValueError):
+            return False, "last strobe calibration target_a is invalid"
+        if not math.isfinite(cal_a) or not (2.0 <= cal_a <= 9.0):
+            return False, "last strobe calibration target_a out of [2.0, 9.0] A"
+        if abs(cal_a - target_a) > tol_a + 1e-9:
+            return False, f"last strobe calibration target ({cal_a:.2f} A) mismatches requested {target_a:.2f} A"
+        return True, ""
 
     @contextmanager
     def _storage_io(self) -> Iterator[None]:
@@ -616,6 +801,20 @@ class BoardDaemonCore:
             self._live_session_timer.cancel()
             self._live_session_timer = None
         self._live_session_pending = False
+
+    def _start_live_session_timer_locked(self) -> None:
+        self._cancel_live_session_timer_locked()
+        # No exclusive owner exists during handover. If the watchdog cannot
+        # start, never leave a live session waiting for a client to stop it.
+        try:
+            timer = threading.Timer(self._live_session_start_timeout_s, self._on_live_session_start_timeout)
+            timer.daemon = True
+            self._live_session_timer = timer
+            self._live_session_pending = True
+            timer.start()
+        except Exception:
+            self._disarm_supervised_cal_and_verify_locked()
+            raise
 
     def _on_live_session_start_timeout(self) -> None:
         with self._uart_lock:
@@ -741,8 +940,11 @@ class BoardDaemonCore:
 
     def _drop_link_locked(self) -> None:
         self._calibration_view = None
+        self._continuous_live_lease_id = None
         self._workflow_gate = self._workflow_load = None
         self._live_applied_beam_duty_pct = None
+        self._last_strobe_cal = None
+        self._last_strobe_cal_epoch = -1
         if self._v174_sup_active:
             self._v174_sup_dirty = True
         if self._link is not None:
@@ -753,8 +955,140 @@ class BoardDaemonCore:
             self._link = None
         self._invalidate_live_attestation_locked()
 
+    def _is_mcu_idle_for_timing_sync_locked(self, status: Dict[str, Any]) -> bool:
+        sup = status.get("sup_status")
+        return bool(
+            status.get("reachable")
+            and not status.get("stale")
+            and status.get("power_state") == "RUNNING"
+            and status.get("fault_code") == 0
+            and not self.leases.reconcile_required
+            and self.leases.exclusive_lease is None
+            and not self.leases.shot_armed
+            and not self.leases.armed_live
+            and not self._live_once
+            and not self._v174_sup_active
+            and not self._v174_sup_dirty
+            and not self._supervised_live_dirty
+            and not self.journal.unresolved_records()
+            and (not self._capabilities.supervised_oneshot_v174 or (
+                sup and sup.get("sup_state_name") in ("IDLE", "TERMINAL") and sup.get("shot_state") == 0
+            ))
+        )
+
+    def _sync_piv_period_if_idle_locked(
+        self,
+        status: Dict[str, Any],
+        *,
+        fail_closed: bool = False,
+    ) -> Dict[str, Any]:
+        target_piv = self._effective_piv_period_us()
+        if not (self._capabilities.ticketed_cli and self._capabilities.multi_frame_shots):
+            return {"synced": False, "skipped": True, "reason": "capability_unavailable", "piv_period_us": target_piv}
+        if not self._is_mcu_idle_for_timing_sync_locked(status):
+            return {"synced": False, "skipped": True, "reason": "mcu_not_idle", "piv_period_us": target_piv}
+        try:
+            # Verify shot sequencer is IDLE before modifying runtime shot params (never cfg save).
+            shot_chk = self._run_ticketed_cli_locked("shot", intent="piv_sync_check_idle")
+            if not _cli_result_ok_clean(shot_chk) or not re.search(
+                r"^shot state\s*:\s*IDLE\b", shot_chk["output"], re.MULTILINE
+            ):
+                return {"synced": False, "skipped": True, "reason": "shot_not_idle", "piv_period_us": target_piv}
+
+            cur_res = self._run_ticketed_cli_locked("shot pat piv", intent="piv_sync_readback")
+            if not _cli_result_ok_clean(cur_res):
+                raise LeaseError("PILOT_UNVERIFIED", "Could not read MCU PIV timing")
+            if re.search(
+                rf"^piv\s*:\s*(?:on|off)\s+\(.*\bperiod={target_piv}\b.*\)\s*$",
+                cur_res["output"],
+                re.MULTILINE,
+            ):
+                return {"synced": True, "changed": False, "piv_period_us": target_piv}
+
+            upd_res = self._run_ticketed_cli_locked(
+                f"shot pat piv_period_us {target_piv}",
+                intent="piv_sync_apply",
+            )
+            if not _cli_result_ok_clean(upd_res) or not re.search(
+                rf"^shot param updated \(runtime-only\):\s*piv_period_us={target_piv}\s*$",
+                upd_res["output"],
+                re.MULTILINE,
+            ):
+                msg = upd_res["output"].strip() or f"MCU rejected piv_period_us={target_piv}"
+                if fail_closed:
+                    raise LeaseError("PILOT_UNVERIFIED", msg)
+                return {"synced": False, "changed": False, "piv_period_us": target_piv, "error": msg}
+
+            ver_res = self._run_ticketed_cli_locked("shot pat piv", intent="piv_sync_verify")
+            if not _cli_result_ok_clean(ver_res) or not re.search(
+                rf"^piv\s*:\s*(?:on|off)\s+\(.*\bperiod={target_piv}\b.*\)\s*$",
+                ver_res["output"],
+                re.MULTILINE,
+            ):
+                msg = ver_res["output"].strip() or f"MCU readback mismatch for piv_period_us={target_piv}"
+                if fail_closed:
+                    raise LeaseError("PILOT_UNVERIFIED", msg)
+                return {"synced": False, "changed": False, "piv_period_us": target_piv, "error": msg}
+            return {"synced": True, "changed": True, "piv_period_us": target_piv}
+        except (pitrac_link.LinkError, pitrac_link.WriteFailure, OSError, LeaseError) as exc:
+            if fail_closed:
+                raise
+            return {"synced": False, "changed": False, "piv_period_us": target_piv, "error": str(exc)}
+
+    def _sync_beam_path_if_idle_locked(
+        self,
+        status: Dict[str, Any],
+        *,
+        fail_closed: bool = False,
+    ) -> Dict[str, Any]:
+        if self._beam_path_mm is None:
+            return {"synced": False, "skipped": True, "reason": "unset"}
+        path_hmm = int(round(self._beam_path_mm * 100.0))
+        mm = f"{path_hmm // 100}.{path_hmm % 100:02d}"
+        if not (self._capabilities.ticketed_cli and self._capabilities.shot_mic_telemetry):
+            return {"synced": False, "skipped": True, "reason": "capability_unavailable", "beam_path_mm": self._beam_path_mm}
+        if not self._is_mcu_idle_for_timing_sync_locked(status):
+            return {"synced": False, "skipped": True, "reason": "mcu_not_idle", "beam_path_mm": self._beam_path_mm}
+        try:
+            self._run_checked_config_cli_locked("shot", r"^shot state\s*:\s*IDLE\b", intent="beam_path_check_idle")
+            cfg_res = self._run_ticketed_cli_locked("shot cfg", intent="beam_path_readback")
+            if not _cli_result_ok_clean(cfg_res):
+                raise LeaseError("PILOT_UNVERIFIED", "Could not read MCU beam path")
+            if re.search(
+                rf"\bpath={re.escape(mm)} mm\s*$", cfg_res["output"], re.MULTILINE
+            ):
+                return {"synced": True, "changed": False, "beam_path_mm": self._beam_path_mm}
+
+            live_chk = self._run_ticketed_cli_locked("strobe live", intent="beam_path_check_live")
+            parsed_live = parse_strobe_live_status(live_chk["output"]) if _cli_result_ok_clean(live_chk) else {}
+            if parsed_live:
+                self._record_strobe_cal_locked(parsed_live)
+            if parsed_live.get("live_armed"):
+                return {
+                    "synced": False,
+                    "skipped": True,
+                    "reason": "live_armed_deferred",
+                    "beam_path_mm": self._beam_path_mm,
+                }
+            if not parsed_live or not re.search(r"^\s*live\s*:\s*OFF\b", live_chk["output"], re.MULTILINE):
+                raise LeaseError("PILOT_UNVERIFIED", "LIVE OFF not confirmed before changing beam path")
+
+            upd_res = self._run_ticketed_cli_locked(f"detect path {mm}", intent="beam_path_apply")
+            if not _cli_result_ok_clean(upd_res) or not re.search(
+                rf"^beam path <- {re.escape(mm)} mm\s*$", upd_res["output"], re.MULTILINE
+            ):
+                msg = upd_res["output"].strip() or f"MCU rejected detect path {mm}"
+                if fail_closed:
+                    raise LeaseError("PILOT_UNVERIFIED", msg)
+                return {"synced": False, "changed": False, "beam_path_mm": self._beam_path_mm, "error": msg}
+            return {"synced": True, "changed": True, "beam_path_mm": self._beam_path_mm}
+        except (pitrac_link.LinkError, pitrac_link.WriteFailure, OSError, LeaseError) as exc:
+            if fail_closed:
+                raise
+            return {"synced": False, "changed": False, "beam_path_mm": self._beam_path_mm, "error": str(exc)}
+
     def connect_and_reconcile(self) -> Dict[str, Any]:
-        """Connect UART, probe capabilities, and reconcile any unresolved pre-write tickets."""
+        """Connect UART, probe capabilities, reconcile unresolved tickets, and sync PIV/path if idle."""
         with self._uart_lock:
             already_open = self._link is not None
             link = self._ensure_link_locked()
@@ -764,11 +1098,23 @@ class BoardDaemonCore:
             else:
                 reconciled = list(self._last_reconciled_tickets)
             status = self._poll_status_locked(force_fresh=True)
-            return {
+            piv_sync: Optional[Dict[str, Any]] = None
+            beam_path_sync: Optional[Dict[str, Any]] = None
+            if self._is_mcu_idle_for_timing_sync_locked(status):
+                if self._capabilities.multi_frame_shots:
+                    piv_sync = self._sync_piv_period_if_idle_locked(status, fail_closed=False)
+                if self._beam_path_mm is not None:
+                    beam_path_sync = self._sync_beam_path_if_idle_locked(status, fail_closed=False)
+            out: Dict[str, Any] = {
                 "capabilities": self._capabilities.to_dict(),
                 "reconciled_tickets": reconciled,
                 "status": status,
             }
+            if piv_sync is not None:
+                out["piv_sync"] = piv_sync
+            if beam_path_sync is not None:
+                out["beam_path_sync"] = beam_path_sync
+            return out
 
     def _poll_status_locked(self, force_fresh: bool = True) -> Dict[str, Any]:
         board_reachable = False
@@ -840,6 +1186,25 @@ class BoardDaemonCore:
         effective_shot_armed = self._effective_shot_armed_locked(now_ms)
         if stale or not force_fresh:
             fresh_sup_status = None
+        strobe_cal_out: Optional[Dict[str, Any]] = None
+        if (
+            self._last_strobe_cal is not None
+            and self._last_strobe_cal_epoch == self.leases.transport_epoch
+            and not stale
+            and fault_code == 0
+            and not self.leases.reconcile_required
+            and (
+                self._capabilities.boot_session_id is None
+                or self._last_strobe_cal.get("boot_session_id") == self._capabilities.boot_session_id
+            )
+            and (
+                fresh_sup_status is None
+                or fresh_sup_status.get("boot_session_id") is None
+                or self._capabilities.boot_session_id is None
+                or fresh_sup_status.get("boot_session_id") == self._capabilities.boot_session_id
+            )
+        ):
+            strobe_cal_out = dict(self._last_strobe_cal)
         return {
             "reachable": board_reachable,
             "observed_monotonic_ms": self._last_status_ms if self._last_status else 0,
@@ -855,6 +1220,11 @@ class BoardDaemonCore:
             "armed_live": bool(self.leases.armed_live),
             "beam_duty_pct": int(self._beam_duty_pct),
             "live_applied_beam_duty_pct": self._live_applied_beam_duty_pct,
+            "roi_height": int(self._roi_height),
+            "piv_period_us": self._piv_period_us,
+            "effective_piv_period_us": self._effective_piv_period_us(),
+            "beam_path_mm": self._beam_path_mm,
+            "strobe_cal": strobe_cal_out,
             "live_once": self._once_status_locked(now_ms),
             "sup_status": fresh_sup_status,
             "mic_tap_seq": int(self._last_status.get("mic_tap_seq", 0)) if self._last_status else 0,
@@ -973,6 +1343,7 @@ class BoardDaemonCore:
 
     def _retire_shot_session_locked(self) -> bool:
         # Per-shot idle is intentionally not a manual OFF. End of ownership is.
+        self._continuous_live_lease_id = None
         if self._reconcile_latch_live_uncertain:
             return self._disarm_supervised_cal_and_verify_locked()
         return self._disarm_and_verify_mcu_locked()
@@ -1020,8 +1391,11 @@ class BoardDaemonCore:
                     if check["outcome"] == "unknown":
                         live_off = False
                         raise pitrac_link.LinkError(check["why"] or "strobe live readback transport outcome unknown")
-                    live_off = (_cli_result_ok_clean(check) and not parse_strobe_live_status(check["output"])["live_armed"]
+                    parsed_off = parse_strobe_live_status(check["output"]) if _cli_result_ok_clean(check) else None
+                    live_off = (_cli_result_ok_clean(check) and parsed_off is not None and not parsed_off["live_armed"]
                                 and bool(re.search(r"^\s*live\s*:\s*OFF\b", check["output"], re.MULTILINE)))
+                    if live_off and parsed_off is not None:
+                        self._record_strobe_cal_locked(parsed_off)
                 # Clean non-unknown refusal or storage failure: do not retry strobe live off blindly.
                 break
             except (pitrac_link.LinkError, pitrac_link.WriteFailure, OSError) as exc:
@@ -1206,8 +1580,10 @@ class BoardDaemonCore:
             "short_width_us",
             "short_count",
             "piv_period_us",
+            "auto_piv_roi_height",
         }
-        path = params.get("path_hundredths_mm", 3800)
+        default_path_hmm = int(round(self._beam_path_mm * 100.0)) if self._beam_path_mm is not None else 3800
+        path = params.get("path_hundredths_mm", default_path_hmm)
         gaps_preset = params.get("gaps_preset")
         pattern_mode = params.get("pattern_mode")
         short_width_us = params.get("short_width_us")
@@ -1230,6 +1606,16 @@ class BoardDaemonCore:
                 "INVALID_PARAMS",
                 f"piv_period_us must be integer {PIV_PERIOD_MIN_US}..{PIV_PERIOD_MAX_US} us",
             )
+        eff_piv_period_us = piv_period_us
+        if "auto_piv_roi_height" in params:
+            if piv_period_us is not None:
+                raise LeaseError("INVALID_PARAMS", "Choose an explicit PIV period or automatic ROI timing")
+            try:
+                eff_piv_period_us = recommended_piv_period_us_for_roi_height(params["auto_piv_roi_height"])
+            except ValueError as exc:
+                raise LeaseError("INVALID_PARAMS", str(exc)) from exc
+        elif piv_period_us is None and self._capabilities.multi_frame_shots:
+            eff_piv_period_us = self._effective_piv_period_us()
         eff_short_w: Optional[int] = None
         eff_short_count: Optional[int] = None
         if pattern_mode == "short":
@@ -1285,20 +1671,20 @@ class BoardDaemonCore:
         if pattern_mode is not None:
             # Firmware 1.74 stages mode in RAM as a saveable field, unlike clip. Never issue cfg save.
             checked(f"shot cfg mode {pattern_mode}", r"^shot cfg updated \(use 'cfg save' when quiet to persist\)\.\s*$")
-        if piv_period_us is not None:
+        if eff_piv_period_us is not None:
             checked(
-                f"shot pat piv_period_us {piv_period_us}",
-                rf"^shot param updated \(runtime-only\):\s*piv_period_us={piv_period_us}\s*$",
+                f"shot pat piv_period_us {eff_piv_period_us}",
+                rf"^shot param updated \(runtime-only\):\s*piv_period_us={eff_piv_period_us}\s*$",
             )
         checked("shot cfg clip hybrid", r"^shot cfg updated \(runtime-only; not persisted in flash\)\.")
         checked("shot mic log", r"^shot mic updated \(runtime-only\): log\b")
         checked(f"detect path {mm}", rf"^beam path <- {re.escape(mm)} mm\s*$")
-        if piv_period_us is not None:
+        if eff_piv_period_us is not None:
             # FW 1.82 prints piv_period_us via `shot pat piv` (`piv : on/off (... period=<us> ...)`)
             # rather than on the `shot cfg` summary line; verify live readback fail-closed.
             checked(
                 "shot pat piv",
-                rf"^piv\s*:\s*(?:on|off)\s+\(.*\bperiod={piv_period_us}\b.*\)\s*$",
+                rf"^piv\s*:\s*(?:on|off)\s+\(.*\bperiod={eff_piv_period_us}\b.*\)\s*$",
             )
         if pattern_mode is not None:
             cfg_pattern = (
@@ -1308,6 +1694,21 @@ class BoardDaemonCore:
         else:
             cfg_pattern = rf"^shot cfg\s*:.*\bclip=hybrid\b.*\bmic=log path={re.escape(mm)} mm\s*$"
         result = checked("shot cfg", cfg_pattern)
+        timing_changed = False
+        if "auto_piv_roi_height" in params:
+            self._roi_height = params["auto_piv_roi_height"]
+            self._piv_period_us = None
+            timing_changed = True
+        if "piv_period_us" in params and piv_period_us is not None:
+            self._piv_period_us = piv_period_us
+            timing_changed = True
+        if "path_hundredths_mm" in params:
+            new_bp = round(path / 100.0, 2)
+            if self._beam_path_mm != new_bp:
+                self._beam_path_mm = new_bp
+                timing_changed = True
+        if timing_changed:
+            self._save_session_timing_locked()
         data: Dict[str, Any] = {
             **result,
             "path_hundredths_mm": path,
@@ -1318,8 +1719,8 @@ class BoardDaemonCore:
             data["short_width_us"] = eff_short_w
             data["short_count"] = eff_short_count
             data["short_spacing_mm"] = 0
-        if piv_period_us is not None:
-            data["piv_period_us"] = piv_period_us
+        if eff_piv_period_us is not None:
+            data["piv_period_us"] = eff_piv_period_us
         return {"ok": True, "data": data}
 
     def _configure_mic_only_locked(self, params: Dict[str, Any]) -> Dict[str, Any]:
@@ -1812,6 +2213,8 @@ class BoardDaemonCore:
                         raise LeaseError("BOARD_NOT_READY", "Fresh, fault-free RUNNING board required")
                     cli_res = self._run_ticketed_cli_locked("strobe live", intent="handover_live_session")
                     parsed = parse_strobe_live_status(cli_res["output"])
+                    if _cli_result_ok_clean(cli_res):
+                        self._record_strobe_cal_locked(parsed)
                     if not (_cli_result_ok_clean(cli_res) and parsed["ready_for_live_shot"]):
                         raise LeaseError("HANDOVER_REFUSED", "Board did not report LIVE ready_for_live_shot")
                     # Preserve _reconcile_latch_live_uncertain=True and _live_applied_beam_duty_pct
@@ -1821,12 +2224,7 @@ class BoardDaemonCore:
                     self._live_attestation_ms = self._clock_ms()
                     self._supervised_live_dirty = False
                     self.leases.release(lease.lease_id, peer, supervised_live_dirty=False)
-                    self._cancel_live_session_timer_locked()
-                    self._live_session_pending = True
-                    timer = threading.Timer(self._live_session_start_timeout_s, self._on_live_session_start_timeout)
-                    timer.daemon = True
-                    self._live_session_timer = timer
-                    timer.start()
+                    self._start_live_session_timer_locked()
                     return {
                         "ok": True,
                         "data": {
@@ -1837,22 +2235,264 @@ class BoardDaemonCore:
                             "start_timeout_sec": self._live_session_start_timeout_s,
                         },
                     }
+                if op == "reuse_live_session":
+                    self.leases.authorize(peer, LeaseKind.SUPERVISED_CAL)
+                    if run:
+                        raise LeaseError("LEASE_BUSY", "Stop the one-shot session before starting continuous LIVE")
+                    if params.get("confirm_continuous_live") is not True:
+                        raise LeaseError("CONFIRMATION_REQUIRED", "confirm_continuous_live=true is required")
+                    raw_target_a = params.get("target_amps")
+                    if isinstance(raw_target_a, bool) or raw_target_a is None:
+                        raise LeaseError("INVALID_PARAMS", "target_amps must be a number in [2.0, 9.0]")
+                    try:
+                        target_a = float(raw_target_a)
+                    except (TypeError, ValueError) as exc:
+                        raise LeaseError("INVALID_PARAMS", "target_amps must be a number in [2.0, 9.0]") from exc
+                    if not math.isfinite(target_a) or not (2.0 <= target_a <= 9.0):
+                        raise LeaseError("INVALID_PARAMS", "target_amps must be within [2.0, 9.0] A")
+                    raw_tol = params.get("tolerance_amps", 0.05)
+                    if isinstance(raw_tol, bool):
+                        raise LeaseError("INVALID_PARAMS", "tolerance_amps must be numeric")
+                    try:
+                        tol_a = float(raw_tol)
+                    except (TypeError, ValueError) as exc:
+                        raise LeaseError("INVALID_PARAMS", "tolerance_amps must be numeric") from exc
+                    if not math.isfinite(tol_a) or not (0.0 <= tol_a <= 0.05):
+                        raise LeaseError("INVALID_PARAMS", "tolerance_amps must be within [0.0, 0.05] A")
+                    req_roi_h = params.get("roi_height")
+                    if "roi_height" in params and req_roi_h is not None:
+                        try:
+                            recommended_piv_period_us_for_roi_height(req_roi_h)
+                        except ValueError as exc:
+                            raise LeaseError("INVALID_PARAMS", str(exc)) from exc
+                    req_piv = params.get("piv_period_us")
+                    if "piv_period_us" in params and req_piv is not None and (
+                        type(req_piv) is not int or not (PIV_PERIOD_MIN_US <= req_piv <= PIV_PERIOD_MAX_US)
+                    ):
+                        raise LeaseError("INVALID_PARAMS", f"piv_period_us must be integer {PIV_PERIOD_MIN_US}..{PIV_PERIOD_MAX_US} us")
+                    req_bp = self._beam_path_mm if self._beam_path_mm is not None else BEAM_PATH_DEFAULT_MM
+                    if "beam_path_mm" in params and params["beam_path_mm"] is not None:
+                        raw_bp = params["beam_path_mm"]
+                        if isinstance(raw_bp, bool):
+                            raise LeaseError("INVALID_PARAMS", "beam_path_mm must be finite 0.01..1000.0")
+                        try:
+                            req_bp = float(raw_bp)
+                        except (TypeError, ValueError, OverflowError) as exc:
+                            raise LeaseError("INVALID_PARAMS", "beam_path_mm must be finite 0.01..1000.0") from exc
+                        if not math.isfinite(req_bp) or not (BEAM_PATH_MIN_MM <= req_bp <= BEAM_PATH_MAX_MM):
+                            raise LeaseError("INVALID_PARAMS", "beam_path_mm must be finite 0.01..1000.0")
+                        req_bp = round(req_bp, 2)
+                    if (
+                        self.leases.exclusive_lease is not None
+                        or self.leases.reconcile_required
+                        or self.leases.shot_armed
+                        or self.leases.armed_live
+                    ):
+                        raise LeaseError("BOARD_NOT_READY", "Idle, fault-free, unreconciled-clear board required")
+                    if not self._capabilities.live_strobe_attestation:
+                        raise LeaseError("CAPABILITY_UNAVAILABLE", "Live detected-shot readiness requires firmware 1.63+")
+                    status = self._poll_status_locked(force_fresh=True)
+                    if not self._is_mcu_idle_for_timing_sync_locked(status):
+                        raise LeaseError("BOARD_NOT_READY", "Idle, fault-free RUNNING board required")
+                    cli_res = self._run_ticketed_cli_locked("strobe live", intent="reuse_live_session_check")
+                    parsed = parse_strobe_live_status(cli_res["output"])
+                    if not _cli_result_ok_clean(cli_res) or not (
+                        parsed["live_armed"] or re.search(r"^\s*live\s*:\s*OFF\b", cli_res["output"], re.MULTILINE)
+                    ):
+                        raise LeaseError("BOARD_NOT_READY", "Could not verify fresh strobe live state")
+                    self._record_strobe_cal_locked(parsed)
+                    if not parsed["ready_for_live_shot"]:
+                        return {
+                            "ok": True,
+                            "data": {
+                                "reused": False,
+                                "live_armed": parsed["live_armed"],
+                                "reason": "not_live_ready",
+                                "parsed": parsed,
+                            },
+                        }
+                    if not parsed["confirm_ok"] or parsed["cal_target_a"] is None:
+                        return {
+                            "ok": True,
+                            "data": {
+                                "reused": False,
+                                "live_armed": True,
+                                "reason": "cal_not_confirmed",
+                                "parsed": parsed,
+                            },
+                        }
+                    if abs(parsed["cal_target_a"] - target_a) > tol_a + 1e-9:
+                        return {
+                            "ok": True,
+                            "data": {
+                                "reused": False,
+                                "live_armed": True,
+                                "reason": f"target_amps_mismatch ({parsed['cal_target_a']:.2f} A vs {target_a:.2f} A)",
+                                "parsed": parsed,
+                            },
+                        }
+                    # A RAM solve outlives gate changes. Check the actual setpoint and
+                    # configured duty (permille, not the currently-dark applied PWM).
+                    sup = status.get("sup_status") or {}
+                    if (sup.get("strobe_gate_cmd") != parsed["cal_level"]
+                            or sup.get("strobe_gate_hw") != parsed["cal_level"]
+                            or not 0 < parsed["cal_level"] <= min(parsed["proven_level"], parsed["session_cap_level"])):
+                        return {"ok": True, "data": {"reused": False, "live_armed": True, "reason": "gate_unverified"}}
+                    if (sup.get("beam_cfg_duty_pm") != 10 * self._beam_duty_pct
+                            or self._live_applied_beam_duty_pct not in (None, self._beam_duty_pct)):
+                        return {
+                            "ok": True,
+                            "data": {
+                                "reused": False,
+                                "live_armed": True,
+                                "reason": "beam_duty_changed_or_unverified",
+                                "parsed": parsed,
+                            },
+                        }
+                    if not self._capabilities.shot_mic_telemetry or not self._capabilities.multi_frame_shots:
+                        raise LeaseError("CAPABILITY_UNAVAILABLE", "Cannot verify LIVE optical timing")
+                    if req_bp is not None:
+                        cfg_res = self._run_ticketed_cli_locked("shot cfg", intent="reuse_live_session_path_check")
+                        m_path = re.search(r"\bpath=([0-9]+(?:\.[0-9]+)?)\s*mm\b", cfg_res["output"]) if _cli_result_ok_clean(cfg_res) else None
+                        mcu_path = float(m_path.group(1)) if m_path else None
+                        if mcu_path != req_bp:
+                            return {
+                                "ok": True,
+                                "data": {
+                                    "reused": False,
+                                    "live_armed": True,
+                                    "reason": f"beam_path_changed ({mcu_path} mm vs {req_bp:.2f} mm)",
+                                    "parsed": parsed,
+                                },
+                            }
+                    timing_changed = False
+                    if req_roi_h is not None:
+                        self._roi_height = req_roi_h
+                    if "piv_period_us" in params and self._piv_period_us != req_piv:
+                        self._piv_period_us = req_piv
+                        timing_changed = True
+                    if req_bp is not None and self._beam_path_mm != req_bp:
+                        self._beam_path_mm = req_bp
+                        timing_changed = True
+                    if timing_changed:
+                        self._save_session_timing_locked()
+                    piv_sync_res = self._sync_piv_period_if_idle_locked(status, fail_closed=True)
+                    if not piv_sync_res.get("synced"):
+                        raise LeaseError("PILOT_UNVERIFIED", "LIVE PIV sync not verified")
+                    # Record durable live teardown obligation so SHOT_SESSION owns disarm on exit.
+                    self._write_reconcile_latch_locked(
+                        "Reused valid in-RAM live strobe calibration for continuous LIVE session",
+                        live_uncertain=True,
+                    )
+                    self._fresh_live_attestation_valid = True
+                    self._live_applied_beam_duty_pct = self._beam_duty_pct
+                    self._live_attestation_epoch = self.leases.transport_epoch
+                    self._live_attestation_ms = self._clock_ms()
+                    self._supervised_live_dirty = False
+                    self._start_live_session_timer_locked()
+                    return {
+                        "ok": True,
+                        "data": {
+                            "reused": True,
+                            "live_session_armed": True,
+                            "beam_duty_pct": self._live_applied_beam_duty_pct,
+                            "proven_level": parsed["proven_level"],
+                            "session_cap_level": parsed["session_cap_level"],
+                            "piv_period_us": self._effective_piv_period_us(),
+                            "piv_sync": piv_sync_res,
+                            "beam_path_mm": req_bp if req_bp is not None else self._beam_path_mm,
+                            "start_timeout_sec": self._live_session_start_timeout_s,
+                            "cal": {
+                                "solved": True,
+                                "confirm_ok": True,
+                                "target_amps": parsed["cal_target_a"],
+                                "level": parsed["cal_level"] if parsed["cal_level"] is not None else parsed["proven_level"],
+                                "gate_percent": parsed["cal_gate_percent"],
+                                "confirm_mean_amps": parsed["cal_confirm_mean_a"],
+                                "session_cap_level": parsed["session_cap_level"],
+                            },
+                            "staircase": [],
+                        },
+                    }
+                if op == "sync_optical_timing":
+                    if peer.role not in (PeerRole.WEB, PeerRole.CAM, PeerRole.BOARD):
+                        raise LeaseError("PERMISSION_DENIED", "Unauthorized peer for sync_optical_timing")
+                    if run:
+                        raise LeaseError("LEASE_BUSY", "Stop the one-shot session before changing board timing")
+                    roi_height = self._roi_height
+                    piv = self._piv_period_us
+                    bp = self._beam_path_mm
+                    if "roi_height" in params and params["roi_height"] is not None:
+                        try:
+                            recommended_piv_period_us_for_roi_height(params["roi_height"])
+                        except ValueError as exc:
+                            raise LeaseError("INVALID_PARAMS", str(exc)) from exc
+                        roi_height = params["roi_height"]
+                    if "piv_period_us" in params:
+                        raw_piv = params["piv_period_us"]
+                        if raw_piv is not None and (
+                            type(raw_piv) is not int or not (PIV_PERIOD_MIN_US <= raw_piv <= PIV_PERIOD_MAX_US)
+                        ):
+                            raise LeaseError(
+                                "INVALID_PARAMS",
+                                f"piv_period_us must be None or integer {PIV_PERIOD_MIN_US}..{PIV_PERIOD_MAX_US} us",
+                            )
+                        piv = raw_piv
+                    if "beam_path_mm" in params:
+                        raw_bp = params["beam_path_mm"]
+                        if raw_bp is None:
+                            bp = None
+                        else:
+                            if isinstance(raw_bp, bool):
+                                raise LeaseError("INVALID_PARAMS", "beam_path_mm must be finite 0.01..1000.0")
+                            try:
+                                bp_f = float(raw_bp)
+                            except (TypeError, ValueError, OverflowError) as exc:
+                                raise LeaseError("INVALID_PARAMS", "beam_path_mm must be finite 0.01..1000.0") from exc
+                            if not math.isfinite(bp_f) or not (BEAM_PATH_MIN_MM <= bp_f <= BEAM_PATH_MAX_MM):
+                                raise LeaseError("INVALID_PARAMS", "beam_path_mm must be finite 0.01..1000.0")
+                            bp = round(bp_f, 2)
+                    self._roi_height, self._piv_period_us, self._beam_path_mm = roi_height, piv, bp
+                    self._save_session_timing_locked()
+                    apply_now = params.get("apply_now", True) is not False
+                    piv_sync_res = None
+                    bp_sync_res = None
+                    if apply_now:
+                        status = self._poll_status_locked(force_fresh=True)
+                        if self._is_mcu_idle_for_timing_sync_locked(status) and not self._live_session_pending:
+                            piv_sync_res = self._sync_piv_period_if_idle_locked(status, fail_closed=True)
+                            if self._beam_path_mm is not None and "beam_path_mm" in params:
+                                bp_sync_res = self._sync_beam_path_if_idle_locked(status, fail_closed=True)
+                    return {
+                        "ok": True,
+                        "data": {
+                            "roi_height": self._roi_height,
+                            "piv_period_us": self._piv_period_us,
+                            "effective_piv_period_us": self._effective_piv_period_us(),
+                            "beam_path_mm": self._beam_path_mm,
+                            "piv_sync": piv_sync_res,
+                            "beam_path_sync": bp_sync_res,
+                        },
+                    }
                 if op == "disarm_live_session":
                     if peer.role not in (PeerRole.WEB, PeerRole.BOARD):
                         raise LeaseError("PERMISSION_DENIED", "Only pitrac-web or board may disarm pending live session")
-                    self._cancel_live_session_timer_locked()
                     if self.leases.exclusive_lease is not None:
                         raise LeaseError("LEASE_BUSY", "Stop the active lease owner to disarm LIVE")
-                    if (
-                        self._reconcile_latch_live_uncertain
-                        or self._supervised_live_dirty
-                        or self._fresh_live_attestation_valid
-                    ):
-                        ok = self._disarm_supervised_cal_and_verify_locked()
-                        if not ok or self.leases.reconcile_required or self._supervised_live_dirty:
-                            raise LeaseError("DISARM_VERIFY_FAILED", "Could not verify LIVE strobe OFF")
-                        return {"ok": True, "data": {"disarmed": True}}
-                    return {"ok": True, "data": {"disarmed": True, "already_idle": True}}
+                    # No cached obligation does not mean DRY: the operator may have
+                    # armed via the bench CLI before daemon startup.
+                    if not (self._reconcile_latch_live_uncertain or self._supervised_live_dirty
+                            or self._fresh_live_attestation_valid or self._live_session_pending
+                            or self.leases.reconcile_required or self.leases.shot_armed):
+                        check = self._run_ticketed_cli_locked("strobe live", intent="check_already_off")
+                        if (_cli_result_ok_clean(check) and not _RE_LIVE_ARMED.search(check["output"])
+                                and re.search(r"^\s*live\s*:\s*OFF\b", check["output"], re.MULTILINE)):
+                            self._record_strobe_cal_locked(parse_strobe_live_status(check["output"]))
+                            return {"ok": True, "data": {"disarmed": True, "already_idle": True}}
+                    ok = self._disarm_supervised_cal_and_verify_locked()
+                    if not ok or self.leases.reconcile_required or self._supervised_live_dirty:
+                        raise LeaseError("DISARM_VERIFY_FAILED", "Could not verify LIVE strobe OFF")
+                    return {"ok": True, "data": {"disarmed": True}}
                 if run and op in ("set_beam_duty", "trigger_dry_test", "configure_optical_pilot", "configure_mic_only", "run_diagnostic"):
                     raise LeaseError("LEASE_BUSY", "Stop the one-shot session before changing board settings")
                 if run and op in ("reconcile", "disarm_shot", "disarm_live_for_sleep", "set_cameras_ready"):
@@ -2381,6 +3021,8 @@ class BoardDaemonCore:
                         }
                     cli_res = self._run_ticketed_cli_locked("strobe live", intent="verify_live_readiness")
                     parsed = parse_strobe_live_status(cli_res["output"])
+                    if _cli_result_ok_clean(cli_res):
+                        self._record_strobe_cal_locked(parsed)
                     ok_live = (
                         _cli_result_ok_clean(cli_res)
                         and parsed["ready_for_live_shot"]
@@ -2432,7 +3074,7 @@ class BoardDaemonCore:
                     elif run and kind != LeaseKind.MONITOR:
                         raise LeaseError("LEASE_BUSY", "Stop the one-shot session before switching owners")
                     if kind in (LeaseKind.SUPERVISED_CAL, LeaseKind.OTA_UPDATE) and self._live_session_pending:
-                        self._cancel_live_session_timer_locked()
+                        raise LeaseError("LEASE_BUSY", "Stop pending LIVE handover before acquiring maintenance lease")
                     prev_kind = self.leases.exclusive_lease.kind if self.leases.exclusive_lease else None
                     lease = self.leases.acquire(
                         peer,
@@ -2442,6 +3084,11 @@ class BoardDaemonCore:
                         require_camera_release=bool(params.get("require_camera_release", False)),
                     )
                     if lease.kind == LeaseKind.SHOT_SESSION:
+                        if self._live_session_pending:
+                            # Only handover_live_session / reuse_live_session set this
+                            # after explicit continuous confirmation. A persisted LIVE
+                            # mode or a new lease alone cannot authorize calibration.
+                            self._continuous_live_lease_id = lease.lease_id
                         self._cancel_live_session_timer_locked()
                     if lease.kind in (LeaseKind.SUPERVISED_CAL, LeaseKind.OTA_UPDATE) and prev_kind != lease.kind:
                         self._workflow_gate = self._workflow_load = None
@@ -2783,6 +3430,195 @@ class BoardDaemonCore:
                         raise LeaseError("DISARM_VERIFY_FAILED", "Could not verify live strobe OFF and MCU idle for sleep")
                     return {"ok": True, "data": {"disarmed": True, "live_off": True, "verified": True}}
 
+                if op == "rearm_live_from_sleep":
+                    self.leases.authorize(peer, LeaseKind.SHOT_SESSION)
+                    if (
+                        self.leases.exclusive_lease is None
+                        or self.leases.exclusive_lease.kind != LeaseKind.SHOT_SESSION
+                        or not self.leases.exclusive_lease.owner.same_connection(peer)
+                    ):
+                        raise LeaseError("LEASE_REQUIRED", "Caller must hold active SHOT_SESSION lease")
+                    if run:
+                        raise LeaseError("LEASE_BUSY", "Cannot warm-rearm continuous LIVE during LIVE once")
+                    if self.leases.reconcile_required:
+                        raise LeaseError("RECONCILE_REQUIRED", self.leases.reconcile_reason)
+                    if (
+                        self.leases.shot_armed
+                        or self.leases.armed_live
+                        or self._supervised_live_dirty
+                        or self._v174_sup_active
+                        or self._v174_sup_dirty
+                    ):
+                        raise LeaseError("BOARD_NOT_READY", "Idle, reconciled board required before rearm_live_from_sleep")
+                    if not self._capabilities.live_strobe_attestation or not self._capabilities.ticketed_cli:
+                        raise LeaseError("CAPABILITY_UNAVAILABLE", "Live warm re-arm requires Protocol 5 firmware 1.63+")
+
+                    raw_target_a = params.get("target_amps")
+                    if isinstance(raw_target_a, bool) or raw_target_a is None:
+                        raise LeaseError("INVALID_PARAMS", "target_amps must be a finite number in [2.0, 9.0]")
+                    try:
+                        target_a = float(raw_target_a)
+                    except (TypeError, ValueError) as exc:
+                        raise LeaseError("INVALID_PARAMS", "target_amps must be a finite number in [2.0, 9.0]") from exc
+                    if not math.isfinite(target_a) or not (2.0 <= target_a <= 9.0):
+                        raise LeaseError("INVALID_PARAMS", "target_amps must be within [2.0, 9.0] A")
+                    raw_duty = params.get("beam_duty_pct", self._beam_duty_pct)
+                    if type(raw_duty) is not int or not (2 <= raw_duty <= 25):
+                        raise LeaseError(
+                            "INVALID_PARAMS",
+                            "beam_duty_pct must be an integer within 2..25 (CR-12 operating limit)",
+                        )
+                    eff_duty_pct = raw_duty
+
+                    status = self._poll_status_locked(force_fresh=True)
+                    if (
+                        not status.get("reachable")
+                        or status.get("stale")
+                        or status.get("power_state") != "RUNNING"
+                        or status.get("fault_code", -1) != 0
+                    ):
+                        raise LeaseError("BOARD_NOT_READY", "Fresh, fault-free RUNNING board required for warm LIVE re-arm")
+                    sup = status.get("sup_status") if isinstance(status.get("sup_status"), dict) else None
+                    if sup is None or sup.get("safe_off_proven") is not True:
+                        raise LeaseError("BOARD_NOT_READY", "safe_off_proven=true required before warm LIVE re-arm")
+                    warm_ok, warm_reason = self._check_same_boot_warm_cal_locked(target_a, status, tol_a=0.1)
+                    if not warm_ok:
+                        raise LeaseError("WARM_CAL_UNAVAILABLE", f"Same-boot warm LIVE re-arm refused: {warm_reason}")
+                    if self._continuous_live_lease_id != self.leases.exclusive_lease.lease_id:
+                        raise LeaseError("CONFIRMATION_REQUIRED", "Start LM with continuous LIVE confirmation before wake re-arm")
+                    target_a = float(f"{target_a:.1f}")
+
+                    attempted_live_arm = False
+                    try:
+                        # 1. shot disarm
+                        if not self._disarm_and_verify_mcu_locked(force_cli_disarm=True):
+                            raise LeaseError("DISARM_VERIFY_FAILED", "Pre-rearm shot disarm verification failed")
+                        # 2. beam off (verify affirmative "beam off")
+                        r_beam = self._run_ticketed_cli_locked("beam off", intent="wake_rearm_beam_off")
+                        if not _cli_result_ok_clean(r_beam) or r_beam["output"].strip().lower() != "beam off":
+                            raise LeaseError(
+                                "PRECHECK_FAILED",
+                                f"beam off precheck failed: {r_beam['output'].strip()!r}",
+                            )
+                        # 3. adc 0 4096 quiescent baseline precheck
+                        r_adc = self._run_ticketed_cli_locked("adc 0 4096", intent="wake_rearm_adc0")
+                        adc_out = r_adc["output"].strip()
+                        m_adc = re.fullmatch(
+                            r"ch0 = ([0-9]{1,4})\s+\([0-9]+\.[0-9]+ V at pin, n=4096\)",
+                            adc_out,
+                        )
+                        if not _cli_result_ok_clean(r_adc) or not m_adc or int(m_adc[1]) > 4095:
+                            raise LeaseError(
+                                "PRECHECK_FAILED",
+                                f"adc 0 4096 baseline precheck failed: {adc_out!r}",
+                            )
+                        # Set operating beam duty BEFORE `strobe live on confirm` (cli.c locks `beam` once LIVE).
+                        r_duty = self._run_ticketed_cli_locked(
+                            f"beam duty {eff_duty_pct}",
+                            intent="wake_rearm_beam_duty",
+                        )
+                        if not _cli_result_ok_clean(r_duty) or not re.fullmatch(
+                            rf"duty <- {eff_duty_pct}\.00 %\s+\(level \d+ of \d+, on the pin\)",
+                            r_duty["output"].strip(),
+                        ):
+                            raise LeaseError(
+                                "PRECHECK_FAILED",
+                                r_duty["output"].strip() or f"MCU refused 'beam duty {eff_duty_pct}'",
+                            )
+                        self._beam_duty_pct = eff_duty_pct
+                        # 4. Durably record live obligation and mark attempted_live_arm BEFORE sending!
+                        self._invalidate_live_attestation_locked()
+                        self._write_reconcile_latch_locked(
+                            "Wake warm LIVE re-arm attempted; live OFF not yet verified",
+                            live_uncertain=True,
+                        )
+                        self._supervised_live_dirty = True
+                        attempted_live_arm = True
+                        r_arm = self._run_ticketed_cli_locked(
+                            "strobe live on confirm",
+                            intent="wake_rearm_live_on",
+                        )
+                        if (
+                            not _cli_result_ok_clean(r_arm)
+                            or not re.search(r"^LIVE: ARMED\. Gate 0;", r_arm["output"], re.MULTILINE)
+                        ):
+                            raise LeaseError(
+                                "ARM_FAILED",
+                                r_arm["output"].strip() or "strobe live on confirm refused",
+                            )
+                        # 5. strobe cal <target_amps:.1f> (FW 1.85 warm ramp ~2.4 s; FW 1.84 standard sweep)
+                        r_cal = self._run_ticketed_cli_locked(
+                            f"strobe cal {target_a:.1f}",
+                            intent="wake_rearm_strobe_cal",
+                        )
+                        cal_out = r_cal["output"]
+                        solved = re.search(r"^SOLVED: level (\d+) .* for (\d+\.\d+) A\.\s*$", cal_out, re.MULTILINE)
+                        if (
+                            not _cli_result_ok_clean(r_cal)
+                            or not solved or float(solved[2]) != target_a
+                            or "every pulse within 5 % -- PASS" not in cal_out
+                            or any(
+                                b in cal_out
+                                for b in ("FAULT", "OVERCURRENT", "CLAMP", "REFUSED", "ERR:", "CAL FAILED", "do not trust")
+                            )
+                        ):
+                            raise LeaseError("CAL_FAILED", cal_out.strip() or "strobe cal failed during wake re-arm")
+                        # strobe_info() includes the 100 ms inter-pulse guard in
+                        # "may fire". As on web handover, let confirmation settle.
+                        self._sleep_fn(0.2)
+                        # 6. Verify strobe live readback & attest fresh LIVE session state
+                        r_live = self._run_ticketed_cli_locked("strobe live", intent="wake_rearm_verify_live")
+                        if not _cli_result_ok_clean(r_live):
+                            raise LeaseError("VERIFY_FAILED", r_live["output"].strip() or "strobe live readback failed")
+                        parsed_live = parse_strobe_live_status(r_live["output"])
+                        solved_level = parsed_live["cal_level"]
+                        after = self._poll_status_locked(force_fresh=True)
+                        actual = after.get("sup_status") or {}
+                        if (
+                            not parsed_live["ready_for_live_shot"]
+                            or not parsed_live["confirm_ok"]
+                            or type(solved_level) is not int
+                            or not 0 < solved_level <= min(parsed_live["proven_level"], parsed_live["session_cap_level"])
+                            or solved_level != int(solved[1])
+                            or parsed_live["cal_target_a"] != target_a
+                            or after["stale"] or after["fault_code"] != 0 or after["power_state"] != "RUNNING"
+                            or actual.get("fault_code") != 0 or actual.get("boot_session_id") != sup["boot_session_id"]
+                            or actual.get("strobe_gate_cmd") != solved_level or actual.get("strobe_gate_hw") != solved_level
+                            or actual.get("beam_cfg_duty_pm") != 10 * eff_duty_pct
+                            or self.leases.reconcile_required
+                        ):
+                            raise LeaseError(
+                                "CAL_NOT_SOLVED",
+                                "LIVE solve, gate, duty or same-boot readiness not verified",
+                            )
+                        recorded = self._record_strobe_cal_locked(parsed_live)
+                        self._fresh_live_attestation_valid = True
+                        self._live_attestation_epoch = self.leases.transport_epoch
+                        self._live_attestation_ms = self._clock_ms()
+                        self._live_applied_beam_duty_pct = eff_duty_pct
+                        self._supervised_live_dirty = False
+                        return {
+                            "ok": True,
+                            "data": {
+                                "rearmed": True,
+                                "beam_duty_pct": eff_duty_pct,
+                                "baseline_adc0": adc_out,
+                                "strobe_cal": recorded,
+                            },
+                        }
+                    except Exception as exc:
+                        if attempted_live_arm:
+                            disarmed_ok = self._disarm_supervised_cal_and_verify_locked()
+                            err_code = exc.code if isinstance(exc, LeaseError) else type(exc).__name__
+                            err_msg = exc.message if isinstance(exc, LeaseError) else str(exc)
+                            return {
+                                "ok": False,
+                                "error": err_code,
+                                "message": err_msg,
+                                "disarmed": bool(disarmed_ok and not self.leases.reconcile_required),
+                            }
+                        raise
+
                 if op == "request_idle_poweroff":
                     if peer.role not in (PeerRole.WEB, PeerRole.BOARD):
                         raise LeaseError("PERMISSION_DENIED", "Only pitrac-web may request orderly idle poweroff")
@@ -3000,8 +3836,14 @@ class BoardDaemonCore:
                     if pulse and (self._workflow_gate is None or self._workflow_gate < 0 or not 10 <= int(pulse[1]) <= 80 or
                                   (int(pulse[1]) != 20 and not 0.5 <= (self._workflow_load or 0) <= 6.0)):
                         raise LeaseError("STAIRCASE_STOPPED", "A verified gate and load are required")
-                    if solve and ((self._workflow_load or 0) < 0.1 or float(solve[1]) > 9.0):
-                        raise LeaseError("NO_LOAD_PROOF", "No valid measured load at this gate")
+                    if solve:
+                        solve_a = float(solve[1])
+                        warm_allowed = False
+                        if params.get("warm_rearm") is True and not run and self._workflow_gate == -3:
+                            warm_status = self._poll_status_locked(force_fresh=True)
+                            warm_allowed, _ = self._check_same_boot_warm_cal_locked(solve_a, warm_status, tol_a=0.1)
+                        if (not warm_allowed and (self._workflow_load or 0) < 0.1) or solve_a > 9.0:
+                            raise LeaseError("NO_LOAD_PROOF", "No valid measured load at this gate")
                     if arm:
                         self._supervised_live_dirty = True
                         # Durably record live obligation BEFORE sending the first arm byte!
@@ -3379,6 +4221,7 @@ def main() -> int:
         else DEFAULT_APPROVED_OTA_DIRS
     )
 
+    roi_height = _read_roi_height_from_profile(profile_file)
     core = BoardDaemonCore(
         link_factory=lambda: pitrac_link.Link(pitrac_link.SerialPort(port_path)),
         state_dir=state_dir,
@@ -3386,11 +4229,16 @@ def main() -> int:
         stop_lm_fn=_stop_lm_and_verify_camera_release,
         poweroff_fn=pitrac_link.request_poweroff,
         read_system_ready_fn=_SystemReadyGpioReader().read,
+        roi_height=roi_height,
     )
     try:
-        core.connect_and_reconcile()
-    except Exception:
-        pass
+        startup = core.connect_and_reconcile()
+        for field in ("piv_sync", "beam_path_sync"):
+            sync = startup.get(field)
+            if sync is not None and not sync.get("synced"):
+                print(f"[pitrac-boardd] {field} unverified: {sync}", file=sys.stderr)
+    except Exception as exc:
+        print(f"[pitrac-boardd] startup reconciliation not verified: {exc}", file=sys.stderr)
     serve_unix_socket(core, socket_path=sock_path)
     return 0
 

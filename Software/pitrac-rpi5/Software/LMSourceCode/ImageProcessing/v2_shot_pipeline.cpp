@@ -12,6 +12,9 @@
 #include <map>
 #include <set>
 #include <sstream>
+#if defined(PITRAC_HAVE_OPENCV)
+#include <opencv2/core.hpp>
+#endif
 
 namespace golf_sim::v4 {
 
@@ -389,6 +392,245 @@ JoinedShotBundle BuildBgSubtractedBundle(
     process_cam(CameraRole::kCam0, work.cam0_frames, work.cam0_frame);
     process_cam(CameraRole::kCam1, work.cam1_frames, work.cam1_frame);
     return work;
+}
+
+namespace {
+
+bool IsValidGrey8FrameForHistory(const RawFrame& f) {
+    return f.valid &&
+           f.width > 0u &&
+           f.height > 0u &&
+           !f.data.empty() &&
+           f.bytes_per_line >= f.width &&
+           f.data.size() >= static_cast<size_t>(f.bytes_per_line) * static_cast<size_t>(f.height);
+}
+
+}  // namespace
+
+std::string SanitizeShotEventKeyForFilename(const std::string& event_key) {
+    std::string safe = event_key;
+    for (char& ch : safe) {
+        if (ch == ':' || ch == '/' || ch == '\\' || ch == ' ') {
+            ch = '_';
+        }
+    }
+    return safe;
+}
+
+std::optional<RawFrame> BuildStroboscopicCompositeFrame(
+    const JoinedShotBundle& bundle,
+    CameraRole role) {
+
+    const size_t n_frames = bundle.FrameCount();
+    if (n_frames < 2u) {
+        return std::nullopt;
+    }
+    const std::optional<uint8_t> bg_idx = bundle.BgFrameIndex();
+
+    std::vector<const RawFrame*> strobe_frames;
+    strobe_frames.reserve(n_frames);
+    uint32_t ref_w = 0u;
+    uint32_t ref_h = 0u;
+
+    for (size_t fi = 0; fi < n_frames; ++fi) {
+        if (bg_idx.has_value() && fi == static_cast<size_t>(*bg_idx)) {
+            continue;
+        }
+        const RawFrame* f = bundle.GetCamFrame(role, fi);
+        if (!f || !IsValidGrey8FrameForHistory(*f)) {
+            continue;
+        }
+        if (strobe_frames.empty()) {
+            ref_w = f->width;
+            ref_h = f->height;
+            strobe_frames.push_back(f);
+        } else if (f->width == ref_w && f->height == ref_h) {
+            strobe_frames.push_back(f);
+        }
+    }
+
+    if (strobe_frames.size() < 2u) {
+        return std::nullopt;
+    }
+
+    RawFrame composite{};
+    composite.role = role;
+    composite.width = ref_w;
+    composite.height = ref_h;
+    composite.roi_y = strobe_frames[0]->roi_y;
+    composite.bytes_per_line = ref_w;
+    composite.bytes_used = ref_w * ref_h;
+    composite.format = CapturePixelFormat::kGrey8;
+    composite.valid = true;
+    composite.data.assign(static_cast<size_t>(ref_w) * static_cast<size_t>(ref_h), 0u);
+
+#if defined(PITRAC_HAVE_OPENCV)
+    cv::Mat comp_mat(static_cast<int>(ref_h), static_cast<int>(ref_w), CV_8UC1, composite.data.data());
+    for (const RawFrame* f : strobe_frames) {
+        cv::Mat frame_mat(
+            static_cast<int>(f->height),
+            static_cast<int>(f->width),
+            CV_8UC1,
+            const_cast<uint8_t*>(f->data.data()),
+            static_cast<size_t>(f->bytes_per_line));
+        cv::max(comp_mat, frame_mat, comp_mat);
+    }
+#else
+    for (const RawFrame* f : strobe_frames) {
+        for (uint32_t y = 0; y < ref_h; ++y) {
+            const uint8_t* src = f->data.data() + static_cast<size_t>(y) * static_cast<size_t>(f->bytes_per_line);
+            uint8_t* dst = composite.data.data() + static_cast<size_t>(y) * static_cast<size_t>(ref_w);
+            for (uint32_t x = 0; x < ref_w; ++x) {
+                if (src[x] > dst[x]) {
+                    dst[x] = src[x];
+                }
+            }
+        }
+    }
+#endif
+    return composite;
+}
+
+std::vector<uint8_t> CollectDetectedBallFrameIndices(
+    const JoinedShotBundle& bundle,
+    const std::vector<BallDetection2D>& cam0_detections,
+    const std::vector<BallDetection2D>& cam1_detections) {
+    std::vector<uint8_t> indices;
+    const size_t n_frames = bundle.FrameCount();
+    if (n_frames == 0u) {
+        return indices;
+    }
+    const std::optional<uint8_t> bg_idx = bundle.BgFrameIndex();
+    auto collect = [&](const std::vector<BallDetection2D>& dets) {
+        for (const auto& d : dets) {
+            const size_t fi = static_cast<size_t>(d.frame_index);
+            if (fi >= n_frames) {
+                continue;
+            }
+            if (bg_idx.has_value() && d.frame_index == *bg_idx) {
+                continue;
+            }
+            indices.push_back(d.frame_index);
+        }
+    };
+    collect(cam0_detections);
+    collect(cam1_detections);
+    std::sort(indices.begin(), indices.end());
+    indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+    return indices;
+}
+
+std::vector<ShotHistoryImageEntry> PlanShotHistoryImages(
+    const JoinedShotBundle& bundle,
+    const std::vector<uint8_t>& detected_frame_indices) {
+    std::vector<ShotHistoryImageEntry> plan;
+    const size_t n_frames = bundle.FrameCount();
+    if (n_frames == 0u) {
+        return plan;
+    }
+
+    const std::string safe_key = SanitizeShotEventKeyForFilename(bundle.event_key);
+    const std::optional<uint8_t> bg_idx = bundle.BgFrameIndex();
+
+    std::vector<uint8_t> selected_frames;
+    for (uint8_t fi : detected_frame_indices) {
+        if (static_cast<size_t>(fi) >= n_frames) {
+            continue;
+        }
+        if (bg_idx.has_value() && fi == *bg_idx) {
+            continue;
+        }
+        selected_frames.push_back(fi);
+    }
+    std::sort(selected_frames.begin(), selected_frames.end());
+    selected_frames.erase(std::unique(selected_frames.begin(), selected_frames.end()), selected_frames.end());
+
+    // Empty-detection fallback: keep all non-bg strobe frames so rejected/debug shots stay inspectable.
+    if (selected_frames.empty()) {
+        for (size_t fi = 0; fi < n_frames; ++fi) {
+            if (bg_idx.has_value() && fi == static_cast<size_t>(*bg_idx)) {
+                continue;
+            }
+            selected_frames.push_back(static_cast<uint8_t>(fi));
+        }
+    }
+
+    auto count_valid_selected = [&](CameraRole role) -> size_t {
+        size_t cnt = 0u;
+        uint32_t ref_w = 0u;
+        uint32_t ref_h = 0u;
+        for (uint8_t fi : selected_frames) {
+            const RawFrame* f = bundle.GetCamFrame(role, static_cast<size_t>(fi));
+            if (!f || !IsValidGrey8FrameForHistory(*f)) {
+                continue;
+            }
+            if (cnt == 0u) {
+                ref_w = f->width;
+                ref_h = f->height;
+                ++cnt;
+            } else if (f->width == ref_w && f->height == ref_h) {
+                ++cnt;
+            }
+        }
+        return cnt;
+    };
+
+    const std::array<std::pair<CameraRole, const char*>, 2> roles = {{
+        {CameraRole::kCam0, "cam0"},
+        {CameraRole::kCam1, "cam1"},
+    }};
+
+    // 1. Individual ball-bearing strobe frames f{k} FIRST (ascending k, cam0 then cam1)
+    for (uint8_t fi : selected_frames) {
+        for (const auto& [role, tag] : roles) {
+            const RawFrame* f = bundle.GetCamFrame(role, static_cast<size_t>(fi));
+            if (!f || !IsValidGrey8FrameForHistory(*f)) {
+                continue;
+            }
+            ShotHistoryImageEntry e{};
+            e.filename = "v4_shot_" + safe_key + "_" + tag + "_f" + std::to_string(fi) + ".jpg";
+            e.role = role;
+            e.image_type = "f" + std::to_string(fi);
+            e.frame_index = fi;
+            plan.push_back(std::move(e));
+        }
+    }
+
+    // 2. Optional trailing dark background frame (if present)
+    if (bg_idx.has_value()) {
+        const size_t bi = static_cast<size_t>(*bg_idx);
+        for (const auto& [role, tag] : roles) {
+            const RawFrame* f = bundle.GetCamFrame(role, bi);
+            if (!f || !IsValidGrey8FrameForHistory(*f)) {
+                continue;
+            }
+            ShotHistoryImageEntry e{};
+            e.filename = "v4_shot_" + safe_key + "_" + tag + "_bg.jpg";
+            e.role = role;
+            e.image_type = "bg";
+            e.frame_index = *bg_idx;
+            e.is_bg = true;
+            plan.push_back(std::move(e));
+        }
+    }
+
+    // 3. Optional stroboscopic composite LAST (when >= 2 valid selected frames exist) so it is never hero.
+    for (const auto& [role, tag] : roles) {
+        if (count_valid_selected(role) >= 2u) {
+            ShotHistoryImageEntry e{};
+            e.filename = "v4_shot_" + safe_key + "_" + tag + "_composite.jpg";
+            e.role = role;
+            e.image_type = "composite";
+            e.is_composite = true;
+            plan.push_back(std::move(e));
+        }
+    }
+
+    return plan;
+}
+
+std::vector<ShotHistoryImageEntry> PlanShotHistoryImages(const JoinedShotBundle& bundle) {
+    return PlanShotHistoryImages(bundle, {});
 }
 
 V2ProcessedShot ProcessJoinedShotBundle(
@@ -895,7 +1137,11 @@ V2ProcessedShot ProcessJoinedShotBundle(
 
                         if (cam_valid[0] && cam_valid[1]) {
                             double diff_3d = 0.0;
-                            if (stereo_omega_agree(ests[0], ests[1], diff_3d)) {
+                            const bool agreed = stereo_omega_agree(ests[0], ests[1], diff_3d);
+                            if (spin_extra_cbs.trace_pair) {
+                                spin_extra_cbs.trace_pair("STAGE1", pair_idx, dt_sec, diff_3d, !agreed);
+                            }
+                            if (agreed) {
                                 if (!aliased_dt) {
                                     const int winner = (sps[0].match_score >= sps[1].match_score) ? 0 : 1;
                                     const float max_sc = std::max(sps[0].match_score, sps[1].match_score);
@@ -924,7 +1170,10 @@ V2ProcessedShot ProcessJoinedShotBundle(
                                 conflict_diff_rpm = diff_3d;
                                 out.spin_rejection_reasons.push_back("PASS1_STEREO_DISAGREEMENT");
                             }
-                        } else if (cam_valid[0] || cam_valid[1]) {
+                        } else if (spin_extra_cbs.trace_pair) {
+                            spin_extra_cbs.trace_pair("STAGE1", pair_idx, dt_sec, std::nullopt, false);
+                        }
+                        if (cam_valid[0] != cam_valid[1]) {
                             const int ci = cam_valid[0] ? 0 : 1;
                             pass1_solo_candidates.push_back(SoloCandidate{
                                 pair_idx, cands[ci].role, dt_sec, aliased_dt,
@@ -1140,12 +1389,14 @@ V2ProcessedShot ProcessJoinedShotBundle(
                         if (is_stereo_pair) {
                             ++tried_stereo_pairs;
                             double last_diff_3d = 0.0;
+                            bool compared = false;
                             bool used_seed = false;
                             auto check_stereo_agree = [&]() -> bool {
                                 const bool both_valid = ests[0].valid && ests[1].valid &&
                                     std::isfinite(sps[0].peak_margin) && sps[0].peak_margin >= kMinWideMargin &&
                                     std::isfinite(sps[1].peak_margin) && sps[1].peak_margin >= kMinWideMargin &&
                                     std::max(sps[0].match_score, sps[1].match_score) >= cfg.spin_cfg.min_match_score;
+                                compared = both_valid;
                                 if (!both_valid) return false;
                                 return stereo_omega_agree(ests[0], ests[1], last_diff_3d);
                             };
@@ -1175,6 +1426,11 @@ V2ProcessedShot ProcessJoinedShotBundle(
                             }
 
                             pair_stereo_agreed = check_stereo_agree();
+                            if (spin_extra_cbs.trace_pair) {
+                                spin_extra_cbs.trace_pair("PASS2_C4", pair_idx, dt_sec,
+                                    compared ? std::optional<double>(last_diff_3d) : std::nullopt,
+                                    compared && !pair_stereo_agreed);
+                            }
                             if (pair_stereo_agreed) {
                                 const int winner = (sps[0].match_score >= sps[1].match_score) ? 0 : 1;
                                 if (passes_stage_c_guards(winner, /*stereo_agreed=*/true)) {
@@ -1205,6 +1461,9 @@ V2ProcessedShot ProcessJoinedShotBundle(
                             }
                         } else {
                             // Only one camera passed pre-gates: queue for Tier-3 Guard C evaluation.
+                            if (spin_extra_cbs.trace_pair) {
+                                spin_extra_cbs.trace_pair("PASS2_C4", pair_idx, dt_sec, std::nullopt, false);
+                            }
                             tried_solo_pair = true;
                             const int ci = pre_ok[0] ? 0 : 1;
                             if (ests[ci].valid && passes_stage_c_guards(ci, /*stereo_agreed=*/false)) {

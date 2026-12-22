@@ -12,6 +12,230 @@ let v4LastBallDets = { cam0: null, cam1: null };
 let v4LastBall3D = null;
 let v4CamRoiY = { cam0: 0, cam1: 0 };
 let v4CamHeight = { cam0: 1400, cam1: 1400 };
+let v4SessionRoiHeight = 1400;
+let v4SessionRecommendedPivUs = 11500;
+let v4SessionPivOverrideUs = null;
+let v4SessionBeamPathMm = 38.0;
+let v4SessionTargetA = 9.0;
+let v4SessionLoaded = false;
+let v4ConfirmDialogBusy = false;
+let v4LastBoardArmedLive = null;
+let v4LastSleepState = "awake";
+let v4LastPowerEvent = "startup";
+let v4LastWakeNeedsRearm = false;
+
+function _renderSleepWakeBadge(opts = {}) {
+  if (typeof document === "undefined") return;
+  if ("armedLive" in opts) v4LastBoardArmedLive = Boolean(opts.armedLive);
+  if ("sleepState" in opts && typeof opts.sleepState === "string" && opts.sleepState) {
+    v4LastSleepState = opts.sleepState;
+  }
+  if ("lastEvent" in opts && typeof opts.lastEvent === "string" && opts.lastEvent) {
+    v4LastPowerEvent = opts.lastEvent;
+  }
+  if ("wakeNeedsLiveRearm" in opts) {
+    v4LastWakeNeedsRearm = Boolean(opts.wakeNeedsLiveRearm);
+  }
+  const badge = document.getElementById("v4-sleep-badge");
+  const wakeBanner = document.getElementById("v4-wake-rearm-banner");
+  const st = v4LastSleepState;
+  const ev = v4LastPowerEvent;
+  const isSleeping = st === "sleeping";
+  const isWaking = st === "waking_rearming";
+  const needsRearm = v4LastWakeNeedsRearm || st === "needs_live_rearm";
+
+  if (wakeBanner && wakeBanner.classList && typeof wakeBanner.classList.toggle === "function") {
+    wakeBanner.classList.toggle("hidden", !needsRearm);
+  }
+  if (!badge) return;
+  if (isSleeping) {
+    badge.className = "badge badge-info badge-sm";
+    badge.textContent = "Sleeping (5% Wake)";
+  } else if (isWaking) {
+    badge.className = "badge badge-warning badge-sm";
+    badge.textContent = "Waking & Re-arming...";
+  } else if (needsRearm) {
+    badge.className = "badge badge-warning badge-sm";
+    badge.textContent = "Standby (Re-arm Needed)";
+  } else if (ev !== "session_stop" && (v4LastBoardArmedLive || (v4LastBoardArmedLive === null && ev === "wake_live_resumed"))) {
+    badge.className = "badge badge-success badge-sm";
+    badge.textContent = "Armed LIVE";
+  } else {
+    badge.className = "badge badge-sm hidden";
+    badge.textContent = "";
+  }
+}
+
+function confirmLive850nmModal({ title, body, okLabel = "OK", danger = false }) {
+  if (typeof document === "undefined" || v4ConfirmDialogBusy) {
+    return Promise.resolve(false);
+  }
+  const dialog = document.getElementById("confirm-dialog");
+  const titleEl = document.getElementById("confirm-dialog-title");
+  const bodyEl = document.getElementById("confirm-dialog-body");
+  const okEl = document.getElementById("confirm-dialog-ok");
+  if (!dialog || typeof dialog.showModal !== "function" || !titleEl || !bodyEl || !okEl) {
+    return Promise.resolve(false);
+  }
+  v4ConfirmDialogBusy = true;
+  titleEl.textContent = String(title || "850 nm Eye-Safety Confirmation");
+  bodyEl.textContent = String(body || "");
+  if (bodyEl.classList && typeof bodyEl.classList.add === "function") {
+    bodyEl.classList.add("whitespace-pre-line");
+  }
+  okEl.textContent = String(okLabel || "OK");
+  okEl.className = `btn ${danger ? "btn-error" : "btn-primary"}`;
+  dialog.returnValue = "";
+  return new Promise((resolve) => {
+    const finish = () => {
+      v4ConfirmDialogBusy = false;
+      resolve(dialog.returnValue === "confirm");
+    };
+    if (typeof dialog.addEventListener === "function") {
+      dialog.addEventListener("close", finish, { once: true });
+    }
+    try {
+      dialog.showModal();
+    } catch {
+      v4ConfirmDialogBusy = false;
+      resolve(false);
+    }
+  });
+}
+
+function _recommendedPivForRoiHeight(roiH) {
+  const h = Number(roiH);
+  if (!Number.isInteger(h) || h < 64 || h > 1400 || (h % 4) !== 0) return 11500;
+  const rawUs = Math.floor((5000 + 95 * h + 11) / 12);
+  const roundedUs = Math.floor((rawUs + 49) / 50) * 50;
+  return Math.max(4500, Math.min(25000, roundedUs));
+}
+
+function _formatPivFps(pivUs) {
+  const p = Number(pivUs);
+  if (!Number.isFinite(p) || p <= 0) return "—";
+  return `${Math.round(p)} µs (~${Math.round(1000000 / p)} fps)`;
+}
+
+function _readSessionPivOverrideInput() {
+  const el = typeof document !== "undefined" ? document.getElementById("v4-sess-piv-period") : null;
+  if (!el || el.value === undefined || el.value === null) return { present: false, value: v4SessionPivOverrideUs, valid: true };
+  const raw = String(el.value).trim();
+  if (raw === "") return { present: true, value: null, valid: true };
+  if (!/^\d+$/.test(raw)) return { present: true, value: null, valid: false };
+  const parsed = parseInt(raw, 10);
+  if (!Number.isInteger(parsed) || parsed < 4500 || parsed > 25000) {
+    return { present: true, value: null, valid: false };
+  }
+  return { present: true, value: parsed, valid: true };
+}
+
+function _readSessionBeamPathInput() {
+  const el = typeof document !== "undefined" ? document.getElementById("v4-sess-beam-path") : null;
+  if (!el || el.value === undefined || el.value === null || String(el.value).trim() === "") {
+    return { present: false, value: v4SessionBeamPathMm, valid: true };
+  }
+  const parsed = Number(el.value);
+  if (!Number.isFinite(parsed) || parsed < 0.01 || parsed > 1000.0) {
+    return { present: true, value: NaN, valid: false };
+  }
+  return { present: true, value: Math.round(parsed * 100) / 100, valid: true };
+}
+
+function updateV4PivFpsDisplay() {
+  if (typeof document === "undefined") return;
+  const pivInfo = _readSessionPivOverrideInput();
+  const effPiv = (pivInfo.valid && pivInfo.value !== null) ? pivInfo.value : v4SessionRecommendedPivUs;
+  const isOverride = pivInfo.valid && pivInfo.value !== null;
+  const effLabel = _formatPivFps(effPiv);
+  const effSpan = document.getElementById("v4-sess-piv-effective");
+  if (effSpan) {
+    effSpan.textContent = pivInfo.valid
+      ? (isOverride ? `Override: ${effLabel}` : `Auto (ROI ${v4SessionRoiHeight}): ${effLabel}`)
+      : "Invalid (4500..25000 µs)";
+  }
+  const badge = document.getElementById("v4-piv-fps-badge");
+  if (badge) {
+    badge.textContent = `PIV: ${effLabel}`;
+    badge.title = isOverride
+      ? `Explicit PIV override (${effLabel})`
+      : `ROI ${v4SessionRoiHeight} automatic default (${effLabel})`;
+  }
+  const autoOpt = document.getElementById("v4-trig-opt-piv-auto-opt");
+  if (autoOpt) {
+    autoOpt.textContent = `Auto (ROI ${v4SessionRoiHeight}: ${_formatPivFps(v4SessionRecommendedPivUs)})`;
+  }
+  const select = document.getElementById("v4-trig-opt-piv-period");
+  if (select && pivInfo.present && pivInfo.valid) {
+    const value = isOverride ? String(effPiv) : "";
+    if (select.options && !Array.from(select.options).some(opt => opt.value === value)) {
+      const custom = document.getElementById("v4-trig-opt-piv-custom") || document.createElement("option");
+      custom.id = "v4-trig-opt-piv-custom";
+      custom.value = value;
+      custom.textContent = `Session: ${effLabel}`;
+      select.append(custom);
+    }
+    select.value = value;
+  }
+  const note = document.getElementById("v4-trig-piv-note");
+  if (note) {
+    note.textContent = `Effective PIV cadence: ${effLabel} (${isOverride ? "manual override" : `ROI ${v4SessionRoiHeight} auto`}). Multi-Frame SHORT (FW 1.80+) handles full shots and putts within 150 ms; supervised commands below may disarm.`;
+  }
+}
+
+function onV4TrigPivSelectChange() {
+  const sel = typeof document !== "undefined" ? document.getElementById("v4-trig-opt-piv-period") : null;
+  const sessInp = typeof document !== "undefined" ? document.getElementById("v4-sess-piv-period") : null;
+  if (!sel || !sessInp) return;
+  sessInp.value = sel.value || "";
+  updateV4PivFpsDisplay();
+}
+
+function syncV4BeamPathInput(sourceEl) {
+  if (!sourceEl || typeof document === "undefined") return;
+  const val = Number(sourceEl.value);
+  if (!Number.isFinite(val) || val < 0.01 || val > 1000.0) return;
+  if (sourceEl.id === "v4-trig-opt-path-mm" && (val < 20 || val > 60 || !Number.isInteger(val * 2))) return;
+  v4SessionBeamPathMm = Math.round(val * 100) / 100;
+  const otherId = sourceEl.id === "v4-sess-beam-path" ? "v4-trig-opt-path-mm" : "v4-sess-beam-path";
+  const other = document.getElementById(otherId);
+  if (other && other !== sourceEl) {
+    other.value = v4SessionBeamPathMm.toFixed(2);
+  }
+}
+
+function _applySessionTargetAToInputs(targetA, sourceId) {
+  if (typeof document === "undefined") return;
+  const val = Number(targetA);
+  if (!Number.isFinite(val) || val < 2.0 || val > 9.0) return;
+  v4SessionTargetA = Math.round(val * 10) / 10;
+  const formatted = v4SessionTargetA.toFixed(1);
+  for (const id of ["v4-cal-amps", "v4-bench-cal-amps"]) {
+    if (id === sourceId) continue;
+    const inp = document.getElementById(id);
+    if (inp && "value" in inp) inp.value = formatted;
+  }
+  // Never raise a safety-capped flash input; only clamp downward if session target_a is lower.
+  for (const [id, cap] of [["v4-flash-amps", 5.5], ["guided-amps", 6.0], ["raw12-flash-amps", 6.0]]) {
+    if (id === sourceId) continue;
+    const inp = document.getElementById(id);
+    if (!inp || !("value" in inp)) continue;
+    const cur = Number(inp.value);
+    const maxAllowed = Math.min(cap, v4SessionTargetA);
+    if (Number.isFinite(cur) && cur > maxAllowed) {
+      inp.value = maxAllowed.toFixed(1);
+    }
+  }
+}
+
+function onV4TargetAmpsInput(sourceEl) {
+  if (!sourceEl) return;
+  const raw = String(sourceEl.value ?? "").trim();
+  if (!raw) return;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 2.0 || parsed > 9.0) return;
+  _applySessionTargetAToInputs(parsed, sourceEl.id);
+}
 // A status reply describes configured previews, not a previously captured
 // still (especially a full-frame calibration pose).
 const v4PreviewGeometry = { cam0: {}, cam1: {} };
@@ -252,6 +476,14 @@ function _clearBoardStatusIndicators(reasonText) {
   if (micPresetSel) micPresetSel.disabled = true;
   const sessBtn = document.getElementById("v4-live-session-btn");
   if (sessBtn) sessBtn.disabled = true;
+  const recalBtn = document.getElementById("v4-live-recal-btn");
+  if (recalBtn) recalBtn.disabled = true;
+  v4LastBoardArmedLive = false;
+  const sleepBadge = document.getElementById("v4-sleep-badge");
+  if (sleepBadge) {
+    sleepBadge.className = "badge badge-sm hidden";
+    sleepBadge.textContent = "";
+  }
 }
 
 async function refreshBoardStatus() {
@@ -299,15 +531,16 @@ async function refreshBoardStatus() {
   rail.textContent = `+5V: ${mv}`;
 
   const gates = data.gates || {};
+  const liveSessionBlocked =
+    liveSessionBusy ||
+    Boolean(data.live_once) ||
+    data.power_state !== "RUNNING" ||
+    data.fault_code !== 0 ||
+    Boolean(gates.reconcile_required);
   const sessBtn = document.getElementById("v4-live-session-btn");
-  if (sessBtn) {
-    sessBtn.disabled =
-      liveSessionBusy ||
-      Boolean(data.live_once) ||
-      data.power_state !== "RUNNING" ||
-      data.fault_code !== 0 ||
-      Boolean(gates.reconcile_required);
-  }
+  if (sessBtn) sessBtn.disabled = liveSessionBlocked;
+  const recalBtn = document.getElementById("v4-live-recal-btn");
+  if (recalBtn) recalBtn.disabled = liveSessionBlocked;
   renderLiveOnce(data.power_state === "RUNNING" && data.fault_code === 0 && !gates.reconcile_required ? data.live_once : null);
   gDiag.textContent = gates.can_start_diagnostics ? "READY" : "BLOCKED";
   gDiag.className = "stat-value text-base " + (gates.can_start_diagnostics ? "text-success" : "text-warning");
@@ -315,8 +548,19 @@ async function refreshBoardStatus() {
 
   gArm.className = "stat-value text-base";
   gArm.textContent = `${gates.can_arm_dry ? "DRY OK" : "DRY GATED"} / ${gates.can_arm_live ? "LIVE OK" : "LIVE GATED"}`;
+  const sleepBadgeOpts = { armedLive: Boolean(data.shot_armed && data.armed_live &&
+    data.power_state === "RUNNING" && data.fault_code === 0 && !gates.reconcile_required) };
+  if (typeof data.sleep_state === "string") sleepBadgeOpts.sleepState = data.sleep_state;
+  if (typeof data.last_power_event === "string") sleepBadgeOpts.lastEvent = data.last_power_event;
+  if (typeof data.wake_needs_live_rearm === "boolean") sleepBadgeOpts.wakeNeedsLiveRearm = data.wake_needs_live_rearm;
+  _renderSleepWakeBadge(sleepBadgeOpts);
+
   if (data.live_once) {
     gCaps.textContent = `Supervised one-shot: ${data.live_once.phase} (check physical J7)`;
+  } else if (data.sleep_state === "sleeping") {
+    gCaps.textContent = "Sleeping (5% Wake) — wave club across light sheet to wake & re-arm";
+  } else if (data.sleep_state === "waking_rearming") {
+    gCaps.textContent = "Waking & Re-arming LIVE strobe…";
   } else if (data.shot_armed) {
     gCaps.textContent = data.armed_live ? "ARMED (LIVE shot mode)" : "ARMED (DRY shot mode)";
   } else if (caps.live_strobe_attestation) {
@@ -1736,7 +1980,10 @@ async function configureTriggerMode(kind) {
     const pathEl = document.getElementById("v4-trig-opt-path-mm");
     // These buttons do not submit a form, so native min/max/step validation never runs.
     const rawPath = pathEl ? Number(pathEl.value) : 38.0;
-    if (!Number.isFinite(rawPath) || rawPath < 20.0 || rawPath > 60.0 || !Number.isInteger(rawPath * 2)) {
+    // The manual bench preset is narrower than a calibrated session path (e.g. 39.90 mm).
+    const sessionPath = _readSessionBeamPathInput();
+    const fromSession = sessionPath.present && sessionPath.valid && rawPath === sessionPath.value;
+    if (!fromSession && (!Number.isFinite(rawPath) || rawPath < 20.0 || rawPath > 60.0 || !Number.isInteger(rawPath * 2))) {
       if (out) {
         out.textContent = "Trigger mode config ERROR: Optical path (mm) must be between 20.0 and 60.0 mm in 0.5 mm steps.";
       }
@@ -1756,8 +2003,7 @@ async function configureTriggerMode(kind) {
       gaps_preset: gapsPreset,
     };
     const pivEl = document.getElementById("v4-trig-opt-piv-period");
-    // A select with no matching option also exposes value="", but is not
-    // the explicit "Keep current" choice.
+    // A missing option also exposes value="", but is not the explicit Auto choice.
     const rawPiv = pivEl?.selectedIndex === -1 ? null : (pivEl ? pivEl.value : "");
     if (rawPiv !== "") {
       if (typeof rawPiv !== "string" || !/^\d+$/.test(rawPiv)) {
@@ -1774,6 +2020,8 @@ async function configureTriggerMode(kind) {
         return;
       }
       body.piv_period_us = pivPeriodUs;
+    } else {
+      body.auto_piv = true;
     }
     const pivNote = pivPeriodUs !== null ? `, piv=${pivPeriodUs} µs` : "";
     label = `Step 2a Optical-Only (SHORT 5×20 µs, ${V4_OPTICAL_GAPS_LABELS[gapsPreset]}, ${pathMmStr} mm${pivNote}, mic=log)`;
@@ -1818,6 +2066,7 @@ async function refreshV4SessionConfig() {
   const lmBadge = document.getElementById("v4-lm-badge");
   const rigBadge = document.getElementById("v4-rig-badge");
   if (!data || !data.ok || !data.data) {
+    v4SessionLoaded = false;
     if (rigBadge) {
       rigBadge.className = "badge badge-neutral badge-sm";
       rigBadge.textContent = "Rig: unknown";
@@ -1829,6 +2078,7 @@ async function refreshV4SessionConfig() {
     return;
   }
   const s = data.data;
+  v4SessionLoaded = true;
   v4LmRunning = Boolean(s.lm_running);
   v4ReadyGate = _normalizeReadyGate(s.ready_gate, s.require_ready_ball !== false);
   v4RequireReadyBall = v4ReadyGate === "p6_required";
@@ -1863,7 +2113,66 @@ async function refreshV4SessionConfig() {
   if (teeEl) teeEl.value = s.tee_side_is_left ? "left" : "right";
   if (gainEl) gainEl.value = String(Number(s.shot_analogue_gain || 4));
   if (dutyEl) dutyEl.value = String(Number(s.beam_duty_pct ?? 25));
-  if (sleepEl) sleepEl.value = String(Number(s.idle_sleep_sec ?? 0));
+  if (sleepEl) {
+    const savedSleep = Number(s.idle_sleep_sec ?? 0);
+    const stdSleepValues = [0, 60, 120, 240];
+    if (Number.isFinite(savedSleep) && savedSleep >= 300) {
+      sleepEl.value = "240";
+      const note = `Legacy idle_sleep_sec (${Math.round(savedSleep)} s) exceeds FW 300 s timer; clamped to 240 s (4 min) — click Save Settings or Start LM to persist.`;
+      sleepEl.title = note;
+      const msgEl = document.getElementById("v4-sess-msg");
+      if (msgEl && !msgEl.textContent) {
+        if (msgEl.classList && typeof msgEl.classList.remove === "function") msgEl.classList.remove("hidden");
+        msgEl.className = "text-xs font-mono text-warning";
+        msgEl.textContent = note;
+      }
+    } else if (Number.isFinite(savedSleep) && savedSleep > 0 && !stdSleepValues.includes(savedSleep)) {
+      const valStr = String(Math.round(savedSleep));
+      if (sleepEl.options && !Array.from(sleepEl.options).some(opt => opt.value === valStr) &&
+          typeof document.createElement === "function") {
+        const customOpt = document.getElementById("v4-sess-idle-sleep-custom") || document.createElement("option");
+        customOpt.id = "v4-sess-idle-sleep-custom";
+        customOpt.value = valStr;
+        customOpt.textContent = `${valStr} s (custom)`;
+        if (typeof sleepEl.append === "function") sleepEl.append(customOpt);
+      }
+      sleepEl.value = valStr;
+    } else {
+      sleepEl.value = String(Number.isFinite(savedSleep) && savedSleep >= 0 ? Math.round(savedSleep) : 0);
+    }
+  }
+
+  const roiH = Number(s.roi_height);
+  if (Number.isInteger(roiH) && roiH >= 64 && roiH <= 1400 && (roiH % 4) === 0) {
+    v4SessionRoiHeight = roiH;
+  }
+  const recPiv = Number(s.recommended_piv_period_us);
+  v4SessionRecommendedPivUs = (Number.isInteger(recPiv) && recPiv >= 4500 && recPiv <= 25000)
+    ? recPiv
+    : _recommendedPivForRoiHeight(v4SessionRoiHeight);
+  const savedPiv = s.piv_period_us;
+  v4SessionPivOverrideUs = (Number.isInteger(savedPiv) && savedPiv >= 4500 && savedPiv <= 25000)
+    ? savedPiv
+    : null;
+  const pivInp = document.getElementById("v4-sess-piv-period");
+  if (pivInp) {
+    pivInp.value = v4SessionPivOverrideUs !== null ? String(v4SessionPivOverrideUs) : "";
+    pivInp.placeholder = `Auto (${v4SessionRecommendedPivUs})`;
+  }
+  const savedBp = Number(s.beam_path_mm);
+  if (Number.isFinite(savedBp) && savedBp >= 0.01 && savedBp <= 1000.0) {
+    v4SessionBeamPathMm = Math.round(savedBp * 100) / 100;
+    const bpInp = document.getElementById("v4-sess-beam-path");
+    if (bpInp && "value" in bpInp) bpInp.value = v4SessionBeamPathMm.toFixed(2);
+    const trigBpInp = document.getElementById("v4-trig-opt-path-mm");
+    if (trigBpInp && "value" in trigBpInp) trigBpInp.value = v4SessionBeamPathMm.toFixed(2);
+  }
+
+  const savedTargetA = Number(s.target_a);
+  if (Number.isFinite(savedTargetA) && savedTargetA >= 2.0 && savedTargetA <= 9.0) {
+    _applySessionTargetAToInputs(savedTargetA, null);
+  }
+  updateV4PivFpsDisplay();
 }
 
 function _formatPowerCountdown(sec) {
@@ -1873,18 +2182,19 @@ function _formatPowerCountdown(sec) {
   return `${m}m ${String(r).padStart(2, "0")}s`;
 }
 
-function _renderPowerPolicy(p) {
+function _renderPowerPolicy(p, wakeOnly = false) {
+  const sleepOpts = { wakeNeedsLiveRearm: Boolean(p.wake_needs_live_rearm) };
+  if (typeof p.sleep_state === "string") sleepOpts.sleepState = p.sleep_state;
+  if (typeof p.last_event === "string") sleepOpts.lastEvent = p.last_event;
+  _renderSleepWakeBadge(sleepOpts);
+  if (wakeOnly) return;
   const badge = document.getElementById("v4-power-badge");
   const dbgEl = document.getElementById("v4-power-debug");
   const sshEl = document.getElementById("v4-power-pause-ssh");
   const toEl = document.getElementById("v4-power-timeout");
-  const wakeBanner = document.getElementById("v4-wake-rearm-banner");
   if (dbgEl) dbgEl.checked = Boolean(p.debug_stay_on);
   if (sshEl) sshEl.checked = Boolean(p.pause_on_ssh);
   if (toEl) toEl.value = String(Number(p.auto_shutdown_sec ?? 3600));
-  if (wakeBanner) {
-    wakeBanner.classList.toggle("hidden", !p.wake_needs_live_rearm);
-  }
   v4PowerCountdownActive = Boolean(
     p && (p.auto_shutdown_uncertain || p.auto_shutdown_last_error || p.auto_shutdown_triggered || !p.pause_reason)
   );
@@ -1914,12 +2224,27 @@ function _renderPowerPolicy(p) {
   }
 }
 
-async function refreshPowerPolicy() {
+async function refreshPowerPolicy(wakeOnly = false) {
   const seq = ++_refreshSeq.powerPolicy;
   const { ok, data } = await fetchJson("/api/v2/power/policy");
   if (seq !== _refreshSeq.powerPolicy) return;
   if (!ok || !data || !data.ok || !data.data) return;
-  _renderPowerPolicy(data.data);
+  _renderPowerPolicy(data.data, wakeOnly);
+}
+
+// Board status waits for the UART lock held throughout wake calibration.
+// Sample the independent power heartbeat faster than the ~2.4 s warm solve
+// without rewriting the operator's power settings on every wake poll.
+let powerPollTicks = 0;
+function pollPowerPolicy() {
+  if (++powerPollTicks >= 10) {
+    powerPollTicks = 0;
+    return refreshPowerPolicy();
+  }
+  if (document.visibilityState !== "hidden" &&
+      (v4LastSleepState === "sleeping" || v4LastSleepState === "waking_rearming")) {
+    return refreshPowerPolicy(true);
+  }
 }
 
 async function savePowerPolicy() {
@@ -2020,6 +2345,35 @@ async function saveV4SessionConfig(restartLm) {
   try {
     const readyGate = _selectedReadyGate();
     const requireReadyBall = readyGate === "p6_required";
+    const pivInfo = _readSessionPivOverrideInput();
+    if (!pivInfo.valid) {
+      if (msg) {
+        msg.className = "text-xs font-mono text-error";
+        msg.textContent = "Session update failed: PIV period (µs) must be blank (Auto) or integer 4500..25000.";
+      }
+      return;
+    }
+    const bpInfo = _readSessionBeamPathInput();
+    if (!bpInfo.valid) {
+      if (msg) {
+        msg.className = "text-xs font-mono text-error";
+        msg.textContent = "Session update failed: Beam Path (mm) must be between 0.01 and 1000.0 mm.";
+      }
+      return;
+    }
+    const targetAmpsEl = document.getElementById("v4-cal-amps");
+    let targetA = v4SessionTargetA;
+    if (targetAmpsEl && String(targetAmpsEl.value ?? "").trim() !== "") {
+      const parsedA = Number(targetAmpsEl.value);
+      if (!Number.isFinite(parsedA) || parsedA < 2.0 || parsedA > 9.0) {
+        if (msg) {
+          msg.className = "text-xs font-mono text-error";
+          msg.textContent = "Session update failed: Target A must be between 2.0 and 9.0 A.";
+        }
+        return;
+      }
+      targetA = Math.round(parsedA * 10) / 10;
+    }
     const payload = {
       mode: document.getElementById("v4-sess-mode").value,
       ready_gate: readyGate,
@@ -2028,6 +2382,9 @@ async function saveV4SessionConfig(restartLm) {
       tee_side_is_left: document.getElementById("v4-sess-tee-side").value === "left",
       shot_analogue_gain: Number(document.getElementById("v4-sess-gain").value) || 4,
       beam_duty_pct: Number(document.getElementById("v4-sess-beam-duty")?.value ?? 25),
+      piv_period_us: pivInfo.value,
+      beam_path_mm: bpInfo.value,
+      target_a: targetA,
       idle_sleep_sec: Number(document.getElementById("v4-sess-idle-sleep")?.value ?? 0),
       standby_beam_duty_pct: 5,
       restart_lm: Boolean(restartLm),
@@ -2047,15 +2404,29 @@ async function saveV4SessionConfig(restartLm) {
     if (msg) {
       const rstat = data.data?.restart_result?.status || "saved";
       const savedGate = _normalizeReadyGate(data.data?.ready_gate, data.data?.require_ready_ball !== false);
+      const effPiv = data.data?.effective_piv_period_us ?? (pivInfo.value ?? v4SessionRecommendedPivUs);
+      const bpVal = data.data?.beam_path_mm ?? bpInfo.value;
       const rearmWarn = data.data?.live_rearm_required
         ? ` — WARNING: LIVE strobe was armed at ${data.data.live_applied_beam_duty_pct ?? "?"}%; re-arm LIVE to apply ${data.data.beam_duty_pct}%`
         : "";
       msg.className = "text-xs font-mono " + (data.data?.live_rearm_required ? "text-warning" : "text-success");
-      msg.textContent = `Session saved: mode=${data.data.mode.toUpperCase()} ready_gate=${savedGate} gain=${data.data.shot_analogue_gain} beam=${data.data.beam_duty_pct}% sleep=${data.data.idle_sleep_sec}s (${rstat})${rearmWarn}`;
+      msg.textContent = `Session saved: mode=${data.data.mode.toUpperCase()} ready_gate=${savedGate} gain=${data.data.shot_analogue_gain} beam=${data.data.beam_duty_pct}% piv=${_formatPivFps(effPiv)} path=${Number(bpVal).toFixed(2)}mm (${rstat})${rearmWarn}`;
     }
     await Promise.all([refreshV4SessionConfig(), refreshPowerPolicy(), refreshBoardStatus(), refreshCamStatus()]);
+    return data.data?.mode;
   } finally {
     if (btn) btn.disabled = false;
+  }
+}
+
+async function startStandbyLm() {
+  const modeEl = document.getElementById("v4-sess-mode");
+  if (!modeEl) return;
+  modeEl.value = "standby";
+  const seq = _refreshSeq.lmControl;
+  const savedMode = await saveV4SessionConfig(false);
+  if (seq === _refreshSeq.lmControl && savedMode === "standby" && v4SessionLoaded && modeEl.value === "standby") {
+    await controlPitracLm(v4LmRunning ? "restart" : "start");
   }
 }
 
@@ -2246,7 +2617,7 @@ function renderLiveOnce(run) {
   };
   status.textContent = liveOnce
     ? `${labels[liveOnce.phase] || "Unavailable"} P6 ${liveOnce.require_ready_ball ? "ON (p6_required)" : "OFF (mat_mark_bypass)"} · beam setting ${liveOnce.beam_duty_pct}% · ${Math.ceil(liveOnce.remaining_ms / 1000)} s at last poll`
-    : "No current authorization. Select LIVE once and start the LM to prepare cameras.";
+    : "For one shot, select LIVE once and use Advanced → Save & Restart LM to prepare cameras.";
 }
 
 async function runLiveOnce(action) {
@@ -2256,23 +2627,29 @@ async function runLiveOnce(action) {
   const result = document.getElementById("v4-once-result");
   const body = { request_id: run.request_id };
   if (cal) {
-    const safety = document.getElementById("v4-cal-confirm");
-    if (!safety.checked) {
-      result.textContent = "Complete the calibration safety check first.";
+    const rawOnceAmps = String(document.getElementById("v4-cal-amps")?.value ?? "").trim();
+    const targetAmps = rawOnceAmps === "" ? NaN : Number(rawOnceAmps);
+    if (!Number.isFinite(targetAmps) || targetAmps < 2 || targetAmps > 9) {
+      if (result) result.textContent = "Set Target A between 2 and 9 A before calibrating.";
       return;
     }
     body.confirm_live_cal = true;
-    body.target_amps = Number(document.getElementById("v4-cal-amps").value);
-    safety.checked = false;
+    body.target_amps = targetAmps;
   } else {
     body.confirm_one_shot = true;
   }
   body.ready_gate = run.require_ready_ball ? "p6_required" : "mat_mark_bypass";
   body.require_ready_ball = run.require_ready_ball;
-  const prompt = cal
-    ? `Supervised IR calibration at ${body.target_amps} A will emit pulses and hold LIVE for separate shot approval. Area and eyes clear?`
-    : `Authorize ONE detected LIVE shot at ${run.beam_duty_pct}% beam duty? Ready Gate is ${run.require_ready_ball ? "p6_required (P6 ON)" : "mat_mark_bypass (P6 OFF: no visible ball required)"}. Area and eyes clear?`;
-  if (!window.confirm(prompt)) return;
+  const modalTitle = cal
+    ? "850 nm Eye-Safety Check — Supervised One-Shot Calibration"
+    : "850 nm Eye-Safety Check — Authorize One LIVE Shot";
+  const modalBody = cal
+    ? `850 nm IR strobe calibration will fire pulses at ${body.target_amps.toFixed(1)} A and hold LIVE for separate shot approval.\n` +
+      `Safety check: area clear, eyes away from emitters, heatsink verified, GPIO27=0.`
+    : `Authorize ONE detected LIVE shot at ${run.beam_duty_pct}% beam duty.\n` +
+      `Ready Gate: ${run.require_ready_ball ? "p6_required (P6 ON)" : "mat_mark_bypass (P6 OFF: no visible ball required)"}.\n` +
+      `Safety check: area clear, eyes away from 850 nm emitters.`;
+  if (!(await confirmLive850nmModal({ title: modalTitle, body: modalBody, okLabel: "OK", danger: !cal }))) return;
   liveOnceBusy = true;
   renderLiveOnce(null);
   result.textContent = cal ? "Calibrating; stay clear." : "Requesting approval; wait for hardware.";
@@ -2294,36 +2671,82 @@ async function runLiveOnce(action) {
   }
 }
 
-async function startLiveContinuousSession() {
-  const safety = document.getElementById("v4-cal-confirm");
+async function startLiveContinuousSession(forceRecalibrate = false) {
+  if (liveSessionBusy) return;
   const out = document.getElementById("v4-live-session-result");
+  const msg = document.getElementById("v4-sess-msg");
   const btn = document.getElementById("v4-live-session-btn");
-  if (!safety || !safety.checked) {
-    if (out) out.textContent = "Check the live 850 nm calibration safety box above first.";
+  const recalBtn = document.getElementById("v4-live-recal-btn");
+  const rawAmpsStr = String(document.getElementById("v4-cal-amps")?.value ?? "").trim();
+  const targetAmps = rawAmpsStr === "" ? NaN : Number(rawAmpsStr);
+  if (!Number.isInteger(targetAmps * 10) || targetAmps < 2 || targetAmps > 9) {
+    if (out) out.textContent = "Set Target A between 2 and 9 A in 0.1 A steps in Advanced before confirming LIVE.";
     return;
   }
-  const targetAmps = Number(document.getElementById("v4-cal-amps")?.value);
-  if (!Number.isFinite(targetAmps) || targetAmps < 2 || targetAmps > 9) {
-    safety.checked = false;
-    if (out) out.textContent = "Set Target A between 2 and 9 A in Advanced before confirming LIVE.";
+  const pivInfo = _readSessionPivOverrideInput();
+  if (!v4SessionLoaded) {
+    if (out) out.textContent = "Session settings unavailable. Refresh before arming LIVE.";
     return;
   }
+  if (!pivInfo.valid) {
+    if (out) out.textContent = "PIV period (µs) must be blank (Auto) or integer 4500..25000.";
+    return;
+  }
+  const bpInfo = _readSessionBeamPathInput();
+  if (!bpInfo.valid) {
+    if (out) out.textContent = "Beam Path (mm) must be between 0.01 and 1000.0 mm.";
+    return;
+  }
+  const effPiv = pivInfo.value !== null ? pivInfo.value : v4SessionRecommendedPivUs;
   const beamDuty = Number(document.getElementById("v4-sess-beam-duty")?.value ?? 25);
   const readyGate = _selectedReadyGate();
   const reqReady = readyGate === "p6_required";
-  const gain = Number(document.getElementById("v4-sess-gain")?.value ?? 4) || 4;
-  const sheetX = Number(document.getElementById("v4-sess-sheet-x")?.value ?? 0) || 0;
+  const gain = Number(document.getElementById("v4-sess-gain")?.value ?? 4);
+  const sheetInput = document.getElementById("v4-sess-sheet-x")?.value ?? "0";
+  const sheetX = Number(sheetInput);
   const teeLeft = (document.getElementById("v4-sess-tee-side")?.value ?? "left") === "left";
-  const idleSleep = Number(document.getElementById("v4-sess-idle-sleep")?.value ?? 0) || 0;
-  const prompt =
-    `Calibrate at ${targetAmps.toFixed(1)} A and start CONTINUOUS auto-rearm LIVE session?\n` +
-    `Beam Duty: ${beamDuty}% · Gain: ${gain}x · Ready Gate: ${readyGate === "mat_mark_bypass" ? "MAT-MARK BYPASS (P6 OFF)" : "P6 Required"}.\n` +
-    `Click Stop LM when finished. Area and eyes clear?`;
-  if (!window.confirm(prompt)) return;
-  safety.checked = false;
+  const idleSleep = Number(document.getElementById("v4-sess-idle-sleep")?.value ?? 0);
+  if (!Number.isInteger(beamDuty) || beamDuty < 2 || beamDuty > 25 ||
+      !Number.isInteger(gain) || gain < 1 || gain > 8 ||
+      String(sheetInput).trim() === "" || !Number.isFinite(sheetX) || sheetX < 0 || sheetX > 1600 ||
+      !Number.isInteger(idleSleep) || idleSleep < 0 || idleSleep >= 300) {
+    if (out) out.textContent = "Check beam duty (2–25%), gain (1–8), sheet boundary (0–1600 px) and idle sleep (0–299 s).";
+    return;
+  }
+  const modalTitle = forceRecalibrate
+    ? "850 nm Eye-Safety Check — Re-run Strobe Calibration"
+    : "850 nm Eye-Safety Check — Start LM (LIVE)";
+  const calPlanLine = forceRecalibrate
+    ? `Calibration: Full 3% staircase + strobe calibration sweep (forced)`
+    : `Calibration: Warm reuse of valid same-boot calibration if available; otherwise full 3% staircase and sweep.`;
+  const modalBody =
+    `850 nm IR Strobe & Light Sheet Eye-Safety Check:\n` +
+    `• Area clear and eyes away from 850 nm emitters\n` +
+    `• LED heatsink verified and GPIO27=0 pulse limiter armed\n\n` +
+    `Target current: ${targetAmps.toFixed(1)} A\n` +
+    `${calPlanLine}\n` +
+    (idleSleep > 0 ? `After ${idleSleep} s idle, a wake gesture may automatically start LIVE calibration pulses. Keep eyes clear.\n` : "") +
+    `Beam Duty: ${beamDuty}% · PIV: ${_formatPivFps(effPiv)} · Path: ${bpInfo.value.toFixed(2)} mm · Gain: ${gain}x · Ready Gate: ${readyGate === "mat_mark_bypass" ? "MAT-MARK BYPASS (P6 OFF)" : "P6 Required"}.`;
+  const confirmed = await confirmLive850nmModal({
+    title: modalTitle,
+    body: modalBody,
+    okLabel: "OK",
+    danger: false,
+  });
+  if (!confirmed) return;
+  const seq = ++_refreshSeq.lmControl;
   liveSessionBusy = true;
   if (btn) btn.disabled = true;
-  if (out) out.textContent = `Running 3% staircase + strobe cal ${targetAmps.toFixed(1)} A and starting pitrac-lm…`;
+  if (recalBtn) recalBtn.disabled = true;
+  const progressText = forceRecalibrate
+    ? `Running fresh 3% staircase + strobe cal ${targetAmps.toFixed(1)} A and starting pitrac-lm…`
+    : `Checking same-boot strobe cal (${targetAmps.toFixed(1)} A), syncing ${_formatPivFps(effPiv)} / ${bpInfo.value.toFixed(2)} mm, and starting pitrac-lm…`;
+  if (out) out.textContent = progressText;
+  if (msg) {
+    msg.classList?.remove?.("hidden");
+    msg.className = "text-xs font-mono text-info";
+    msg.textContent = progressText;
+  }
   try {
     const { data } = await fetchJson("/api/v2/board/live-session/arm", {
       method: "POST",
@@ -2331,8 +2754,11 @@ async function startLiveContinuousSession() {
       body: JSON.stringify({
         confirm_live_cal: true,
         confirm_continuous_live: true,
+        force_recalibrate: Boolean(forceRecalibrate),
         target_amps: targetAmps,
         beam_duty_pct: beamDuty,
+        piv_period_us: pivInfo.value,
+        beam_path_mm: bpInfo.value,
         ready_gate: readyGate,
         require_ready_ball: reqReady,
         shot_analogue_gain: gain,
@@ -2341,22 +2767,40 @@ async function startLiveContinuousSession() {
         idle_sleep_sec: idleSleep,
       }),
     });
+    if (seq !== _refreshSeq.lmControl) return;
     if (!data || !data.ok) {
       if (data && Array.isArray(data.staircase)) renderStrobeCalSvg(data.staircase, targetAmps, null);
-      if (out) out.textContent = `STOP. ${(data && (data.message || data.error)) || "Failed to start continuous LIVE"}. Verify DRY before retrying.`;
+      const errText = `STOP. ${(data && (data.message || data.error)) || "Failed to start continuous LIVE"}. Verify DRY before retrying.`;
+      if (out) out.textContent = errText;
+      if (msg) {
+        msg.className = "text-xs font-mono text-error";
+        msg.textContent = errText;
+      }
       return;
     }
     const d = data.data || {};
     const armedGate = _normalizeReadyGate(d.ready_gate, d.require_ready_ball !== false);
-    renderStrobeCalSvg(d.staircase || [], targetAmps, d.cal || null);
-    if (out) {
-      out.textContent =
-        `LIVE auto-rearm active: solved level ${d.cal?.level ?? "?"} (${d.cal?.confirm_mean_amps ?? "?"} A), ` +
-        `duty ${d.beam_duty_pct ?? beamDuty}%, Ready Gate ${armedGate === "mat_mark_bypass" ? "mat_mark_bypass (P6 OFF)" : "p6_required"}. Wait for solid J7 green LED before swinging.`;
+    if (Array.isArray(d.staircase) && d.staircase.length > 0) {
+      renderStrobeCalSvg(d.staircase, targetAmps, d.cal || null);
+    }
+    const calModeText = d.cal_reused
+      ? `reused valid in-RAM cal (level ${d.cal?.level ?? d.proven_level ?? "?"}, ${d.cal?.confirm_mean_amps ?? targetAmps.toFixed(1)} A)`
+      : d.warm_rearm
+        ? `warm re-armed level ${d.cal?.level ?? "?"} (${d.cal?.confirm_mean_amps ?? targetAmps.toFixed(1)} A)`
+        : `solved level ${d.cal?.level ?? "?"} (${d.cal?.confirm_mean_amps ?? "?"} A)`;
+    const okText =
+      `LIVE auto-rearm active: ${calModeText}, duty ${d.beam_duty_pct ?? beamDuty}%, ` +
+      `PIV ${_formatPivFps(d.effective_piv_period_us ?? effPiv)}, path ${Number(d.beam_path_mm ?? bpInfo.value).toFixed(2)} mm, ` +
+      `Ready Gate ${armedGate === "mat_mark_bypass" ? "mat_mark_bypass (P6 OFF)" : "p6_required"}. Wait for solid J7 green LED before swinging.`;
+    if (out) out.textContent = okText;
+    if (msg) {
+      msg.className = "text-xs font-mono text-success";
+      msg.textContent = okText;
     }
   } finally {
     liveSessionBusy = false;
     if (btn) btn.disabled = false;
+    if (recalBtn) recalBtn.disabled = false;
     await Promise.all([refreshBoardStatus(), refreshV4SessionConfig()]);
   }
 }
@@ -3656,7 +4100,7 @@ function setV4ActiveTab(tab, persist = true) {
     if (prevTab !== v4ActiveTab) {
       if (prevTab === "calibration") resetManualCapture();
       if (v4ActiveTab === "bench" && v4LiveActive) toggleAutoRefresh();
-      for (const id of ["v4-cal-confirm", "v4-bench-cal-confirm", "v4-flash-confirm", "guided-strobe-confirm"]) {
+      for (const id of ["v4-bench-cal-confirm", "v4-flash-confirm", "guided-strobe-confirm"]) {
         const check = document.getElementById(id);
         if (check) check.checked = false;
       }
@@ -3735,5 +4179,5 @@ document.addEventListener("DOMContentLoaded", () => {
   _initFocusCanvasInteraction();
   refreshBoardAll();
   setInterval(refreshBoardStatus, 4000);
-  setInterval(refreshPowerPolicy, 10000);
+  setInterval(pollPowerPolicy, 1000);
 });

@@ -578,11 +578,18 @@ target_link_libraries(pitrac
 # 1.83: Calibrated Schmitt-speed PIV fallback (750 <= cmp_transit_us < 5000 us),
 #       self-diagnosing refine_reject_mask + reject_peak_dev, passive ~224 ms
 #       O(1) streaming causal ch7 STA/LTA + peak latch, and LINK_SHOT_FRAMES[35..47].
+# 1.84: 2 x 4 KiB Deferred-Sector-0 streaming OTA (unlocks 1,016 KiB A/B slots,
+#       frees ~304 KiB SRAM, strict idle safety gate, uncached XIP SHA-256 verify)
+#       and near-rail ch7 STA/LTA CLIPPED saturation threshold (<= 16 || >= 4079).
+# 1.85: FW-1 mic-triggered beam-off putt mode (live causal STA/LTA trigger +
+#       12-frame 15 us slow-movie PIV), FW-2 opt-in dual flash pairs (0.7, pair2) ms
+#       in multi-frame PIV, FW-3 fast strobe-cal warm-ramp hint (RAM + v1 cfg),
+#       and FW-LED single power-button ring LED (GPIO11) state machine (GPIO12 off).
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 83)
+set(PITRAC_FW_VERSION_MINOR 85)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # 4-bit Quad-SPI 0xEB continuous-read XIP on RP2354B internal W25Q16JV flash

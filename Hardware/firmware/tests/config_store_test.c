@@ -70,7 +70,7 @@ int flash_safe_execute(void (*func)(void *), void *param, uint32_t timeout_ms) {
 // What config_store.c reads from the rest of the firmware.
 static pstate_t state;
 static uint32_t state_ms, clock_ms;
-static bool     beam_on, armed, pi_present, pi_sensed;
+static bool     beam_on, armed, pi_present, pi_sensed, s_strobe_live;
 static shot_state_t s_shot_state;
 static shot_cfg_t   s_shot_applied;
 static unsigned     s_shot_apply_calls;
@@ -83,6 +83,7 @@ bool     power_pi_maybe_present(void) { return pi_present || pi_sensed; }
 bool     beam_enabled(void)           { return beam_on; }
 bool     detect_armed(void)           { return armed; }
 shot_state_t shot_state(void)         { return s_shot_state; }
+bool     strobe_live_armed(void)      { return s_strobe_live; }
 void     shot_cfg_default(shot_cfg_t *out) {
     memset(out, 0, sizeof *out);
     out->x_ref_mm       = STROBE_EXIT_CENTER_MM;
@@ -502,8 +503,12 @@ static bool sensed_pi_blocks_writes(void) {
 }
 
 static bool overlap_refuses(void) {
+    mock_image_end = SLOTS_OFFSET - 1u;  // last occupied byte of a full B image
+    boot();
+    CHECK(!cfg_image_overlaps() && attempts == 0u && erases == 0u);
     mock_image_end = SLOTS_OFFSET;     // the image reaches the config sectors
     boot();
+    CHECK(cfg_image_overlaps());
     CHECK(strstr(cfg_source(), "OVERLAPS") != NULL);
     CHECK(!cfg_save());
     CHECK(cfg_save_blocked_reason() != NULL && cfg_save_unblock_hint() != NULL);
@@ -646,6 +651,46 @@ static bool w1_2_and_w1_13_scale_coalesce_and_tele_crc(void) {
     return true;
 }
 
+static bool v185_fw3_cal_hint_and_live_guard(void) {
+    _Static_assert(sizeof(pitrac_cfg_t) == 256u, "pitrac_cfg_t must stay 256 bytes");
+    _Static_assert(CFG_VERSION == 1u, "CFG_VERSION must stay v1");
+
+    // 1. Pre-1.85 v1 flash record (zeroed reserved bytes) loads with hint=0 & valid CRC.
+    s_strobe_live = false;
+    pitrac_cfg_t old;
+    cfg_defaults(&old);
+    old.seq = 7u;
+    old.adc5v_scale = 1.0688f;
+    old.strobe_cal_hint_level = 0u;
+    old.strobe_cal_hint_target_ma = 0u;
+    old.crc32 = crc32_ref(&old, sizeof(old) - sizeof(uint32_t));
+    memcpy(s_flash, &old, sizeof(old));
+    boot();
+    CHECK(strcmp(cfg_source(), "slot A") == 0);
+    CHECK(cfg()->strobe_cal_hint_level == 0u && cfg()->strobe_cal_hint_target_ma == 0u);
+
+    // 2. While strobe_live_armed() == true, cfg_save() MUST refuse (XIP stall risk).
+    state = PS_BENCH_RUNNING;
+    s_strobe_live = true;
+    cfg_mut()->strobe_cal_hint_level     = 437u;
+    cfg_mut()->strobe_cal_hint_target_ma = 9000u;
+    const unsigned before_live = attempts;
+    CHECK(cfg_save_blocked_reason() != NULL &&
+          strstr(cfg_save_blocked_reason(), "strobe live") != NULL);
+    CHECK(cfg_save_unblock_hint() != NULL &&
+          strstr(cfg_save_unblock_hint(), "strobe live off") != NULL);
+    CHECK(!cfg_save());
+    CHECK(attempts == before_live);
+
+    // 3. Once strobe_live_armed() == false (idle), cfg_save() persists hint cleanly.
+    s_strobe_live = false;
+    CHECK(cfg_save_blocked_reason() == NULL && cfg_save());
+    boot();
+    CHECK(cfg()->strobe_cal_hint_level == 437u && cfg()->strobe_cal_hint_target_ma == 9000u);
+    CHECK(fabsf(cfg()->adc5v_scale - 1.0688f) < 1e-4f);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(name) {#name, name}
@@ -657,7 +702,8 @@ int main(int argc, char **argv) {
         TEST(threshold_restored_at_boot), TEST(threshold_default_zero),
         TEST(threshold_out_of_range_ignored), TEST(unblock_hint_names_the_command),
         TEST(sensed_pi_blocks_writes), TEST(wp4_shot_cfg_persistence_and_guard),
-        TEST(w1_2_and_w1_13_scale_coalesce_and_tele_crc)
+        TEST(w1_2_and_w1_13_scale_coalesce_and_tele_crc),
+        TEST(v185_fw3_cal_hint_and_live_guard)
 #undef TEST
     };
     if (argc == 2) {

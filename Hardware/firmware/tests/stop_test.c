@@ -1659,6 +1659,27 @@ static bool f3_usb_console_armed_settling_backpressure_defer(void) {
     CHECK(!allowed_on_pi_while_supervised(4, live) && !allowed_on_pi_while_supervised(3, cal) &&
           allowed_on_pi_while_supervised(2, stop));
     g_supervised = false;
+    // 1.85 (FW-3): Verify supervised Pi cal allowlist permits `strobe cal <A>`,
+    // `strobe cal <A> full`, and `strobe cal clear-hint`, while refusing malformed args.
+    {
+        g_supervised  = true;
+        g_calibrating = true;
+        char *c_bare[]  = { "strobe", "cal" };
+        char *c_amps[]  = { "strobe", "cal", "9.0" };
+        char *c_full[]  = { "strobe", "cal", "9.0", "full" };
+        char *c_clr[]   = { "strobe", "cal", "clear-hint" };
+        char *c_bad4[]  = { "strobe", "cal", "9.0", "bogus" };
+        char *c_bad5[]  = { "strobe", "cal", "9.0", "full", "extra" };
+        CHECK(allowed_on_pi_while_supervised(2, c_bare));
+        CHECK(allowed_on_pi_while_supervised(3, c_amps));
+        CHECK(allowed_on_pi_while_supervised(4, c_full));
+        CHECK(allowed_on_pi_while_supervised(3, c_clr));
+        CHECK(!allowed_on_pi_while_supervised(4, c_bad4));
+        CHECK(!allowed_on_pi_while_supervised(5, c_bad5));
+        g_calibrating = false;
+        g_supervised  = false;
+        CHECK(!allowed_on_pi_while_supervised(4, c_full));
+    }
     const shot_state_t states[2] = { SHOT_ARMED, SHOT_SETTLING };
     for (int si = 0; si < 2; si++) {
         reset_fixture();

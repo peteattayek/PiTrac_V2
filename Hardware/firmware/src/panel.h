@@ -14,7 +14,7 @@
 //
 // The ring LED is driven by PWM so patterns can breathe rather than just blink:
 //   GPIO11 -> PWM slice 5 channel B
-// The ready LED is plain SIO on/off (any brightness >= 50 % is on). GPIO12 is
+// The retired ready LED stays SIO low (FW 1.85). GPIO12 is
 // PWM slice 6 channel A -- the SAME channel as GPIO28 Gate_PWM, the strobe
 // current DAC -- so it gave up PWM on 2026-10-02 (ARCHITECTURE.md A7,
 // NEXT_BOARD_REV.md CR-01). Never put it back on PWM: strobe.c owns slice 6 and
@@ -27,16 +27,18 @@
 
 #include <stdbool.h>
 
-// The ring-light patterns. Normally selected from the power FSM state, but each
-// can be forced from the CLI so they are all testable on the bench -- most of
-// these states are unreachable without a Pi (or a simulated one).
+// The ring-light patterns (GPIO11, PWM slice 5B). Normally driven by the
+// single-LED FW-LED state machine (STANDBY=off, FAULT=double-pulse,
+// POWERING/BOOTING/SHUTDOWN=fast blink, RUNNING=solid when LIVE or >10% DRY
+// armed / slow blink when settling or strobe-cal / breathe when idle or 5%
+// wake standby), and forceable from the CLI for bench testing.
 typedef enum {
-    PANEL_PAT_OFF = 0,      // dark
-    PANEL_PAT_POWERING,     // fast breath, 600 ms  -- rails coming up
-    PANEL_PAT_BOOTING,      // slow breath, 2 s     -- waiting on the Pi
-    PANEL_PAT_RUNNING,      // solid
-    PANEL_PAT_SHUTDOWN,     // fast blink           -- teardown in progress
-    PANEL_PAT_FAULT,        // double-blink         -- distinct at a glance
+    PANEL_PAT_OFF = 0,      // dark (STANDBY)
+    PANEL_PAT_POWERING,     // fast blink, 300 ms   -- rails coming up
+    PANEL_PAT_BOOTING,      // fast blink, 300 ms   -- waiting on the Pi
+    PANEL_PAT_RUNNING,      // solid (armed)        -- RUNNING/BENCH_RUNNING
+    PANEL_PAT_SHUTDOWN,     // fast blink, 300 ms   -- teardown in progress
+    PANEL_PAT_FAULT,        // double-pulse 1200 ms -- distinct at a glance
     PANEL_PAT__COUNT
 } panel_pattern_t;
 
@@ -48,14 +50,15 @@ int panel_pattern_from_name(const char *s);
 
 void panel_init(void);
 
-// Call from the core 0 superloop. Resolves brightness in this precedence order:
+// Call from the core 0 superloop. Outside fault-free RUNNING / BENCH_RUNNING
+// the power FSM always wins. While running, resolve brightness in this order:
 //   1. an explicit brightness override   (panel pwr <pct>)
 //   2. a forced pattern                  (panel pattern <name>)
 //   3. automatic, from the power FSM
 void panel_update(void);
 
 // Brightness override: 0..100 percent, -1 back to automatic, < -1 leave unchanged.
-// The ready LED is on/off: it lights at >= 50 %.
+// rdy_pct is ignored; GPIO12 is always off.
 void panel_override(int pwr_pct, int rdy_pct);
 bool panel_override_active(void);
 
@@ -66,10 +69,9 @@ int  panel_forced_pattern(void);
 // Which pattern the FSM state currently maps to (ignores any forcing).
 panel_pattern_t panel_pattern_for_state(void);
 
-// Ready LED (GPIO12, plain SIO on/off; A7). When not explicitly overridden via
-// panel_override(), panel_update() drives it automatically: forced OFF on any
-// latched fault, solid ON in SHOT_ARMED, 2 Hz blink in SHOT_SETTLING, and
-// otherwise mirrors panel_set_ready().
+// Ready LED (GPIO12, plain SIO; A7). Deprecated in FW 1.85 (FW-LED) in favour
+// of the single power-button ring LED (GPIO11): kept strictly SIO OFF always.
+// Retained as a no-op API for CLI/test source compatibility.
 void panel_set_ready(bool ready);
 
 // The ON-BOARD status LEDs: D6 red (GPIO18) and D5 yellow (GPIO19).

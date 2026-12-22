@@ -2515,6 +2515,93 @@ DETECT_SIZE_OPT void detect_mic_stalta_note_overrun(detect_mic_stalta_t *st) {
     st->state_flags |= STALTA_SF_PEND_OVERRUN;
 }
 
+static bool stalta_step_sample(detect_mic_stalta_t *st,
+                               uint16_t raw,
+                               uint32_t g,
+                               uint16_t *dc_out,
+                               uint16_t *dev_out,
+                               uint16_t *stalta_q8_out,
+                               bool *clipped_out) {
+    const uint8_t ep = (uint8_t)(g >> DETECT_MIC_STALTA_EPOCH_SHIFT);
+    const uint8_t si = ep & (DETECT_MIC_STALTA_SLOTS - 1u);
+    detect_mic_stalta_slot_t *sl = &st->slots[si];
+    // Retire on the group clock even for a whole epoch of bit-15 errors.
+    // A discontinuity spanning multiple epochs may skip a slot entirely.
+    if (ep != st->epoch_lo) {
+        if ((uint8_t)(ep - st->epoch_lo) >= DETECT_MIC_STALTA_SLOTS) {
+            memset(st->slots, 0, sizeof(st->slots));
+            st->state_flags &= STALTA_SF_PEND_OVERRUN;
+            st->epoch_lo = ep;
+        } else {
+            do {
+                st->epoch_lo++;
+                memset(&st->slots[st->epoch_lo & (DETECT_MIC_STALTA_SLOTS - 1u)], 0, sizeof(*sl));
+            } while (st->epoch_lo != ep);
+        }
+        if ((uint16_t)(g - st->clip_group_lo) >= 32768u)
+            st->state_flags = (uint8_t)(st->state_flags & ~DETECT_MIC_STALTA_F_CLIPPED);
+        if ((uint16_t)(g - st->overrun_group_lo) >= 32768u)
+            st->state_flags = (uint8_t)(st->state_flags & ~DETECT_MIC_STALTA_F_OVERRUN);
+    }
+    if (st->state_flags & STALTA_SF_PEND_OVERRUN) {
+        st->overrun_group_lo = (uint16_t)g;
+        st->state_flags = (uint8_t)((st->state_flags & ~STALTA_SF_PEND_OVERRUN) |
+                                     DETECT_MIC_STALTA_F_OVERRUN);
+    }
+    if (raw & 0x8000u) return false;
+    const uint16_t s = raw & 0x0FFFu;
+
+    if (st->warm_freeze == 0u) st->dc_q12 = (uint32_t)s << 12;
+
+    const uint16_t dc     = (uint16_t)((st->dc_q12 + 2048u) >> 12);
+    const uint16_t dev    = (s >= dc) ? (uint16_t)(s - dc) : (uint16_t)(dc - s);
+    const uint32_t dev_q4 = (uint32_t)dev << 4;
+    st->sta_q10 += dev_q4 - (st->sta_q10 >> 6);
+
+    const bool warmed = (st->warm_freeze >= STALTA_WARMUP);
+    uint16_t stalta_q8 = 0u;
+    bool update_slow = true;
+    if (!warmed) {
+        st->lta_q16 += dev_q4;
+        st->warm_freeze++;
+    } else {
+        const uint32_t lta_q10 = st->lta_q16 >> 6;
+        const uint32_t denom   = (lta_q10 > 512u) ? lta_q10 : 512u;
+        const uint32_t q8      = (st->sta_q10 << 8) / denom;
+        stalta_q8 = (q8 > 65535u) ? 65535u : (uint16_t)q8;
+        const bool high = (st->sta_q10 > (denom << 1));
+        if (high && st->warm_freeze < STALTA_WARMUP + 4096u) {
+            st->warm_freeze++;
+            update_slow = false;
+        } else {
+            if (!high) st->warm_freeze = STALTA_WARMUP;
+            st->lta_q16 += dev_q4 - (st->lta_q16 >> 12);
+        }
+    }
+    if (update_slow) {
+        st->dc_q12 = st->dc_q12 + (uint32_t)s - (st->dc_q12 >> 12);
+    }
+
+    const bool clipped = (s <= DETECT_MIC_STALTA_CLIP_LO || s >= DETECT_MIC_STALTA_CLIP_HI);
+    if (clipped) {
+        st->clip_group_lo = (uint16_t)g;
+        st->state_flags |= DETECT_MIC_STALTA_F_CLIPPED;
+    }
+    if (dev >= sl->peak_dev) {
+        sl->peak_dev = dev;
+        sl->peak_group_lo = (uint16_t)g;
+    }
+    if (warmed && stalta_q8 > sl->max_stalta_q8) {
+        sl->max_stalta_q8 = stalta_q8;
+        sl->stalta_group_lo = (uint16_t)g;
+    }
+    if (dc_out)        *dc_out        = dc;
+    if (dev_out)       *dev_out       = dev;
+    if (stalta_q8_out) *stalta_q8_out = stalta_q8;
+    if (clipped_out)   *clipped_out   = clipped;
+    return true;
+}
+
 DETECT_SIZE_OPT void detect_mic_stalta_feed_batch(detect_mic_stalta_t *st,
                                                   const uint16_t *raw_samples,
                                                   size_t count,
@@ -2523,81 +2610,201 @@ DETECT_SIZE_OPT void detect_mic_stalta_feed_batch(detect_mic_stalta_t *st,
 
     const uint32_t g0 = (uint32_t)first_group;
     for (size_t k = 0u; k < count; k++) {
-        const uint32_t g = g0 + (uint32_t)k;
-        const uint8_t ep = (uint8_t)(g >> DETECT_MIC_STALTA_EPOCH_SHIFT);
-        const uint8_t si = ep & (DETECT_MIC_STALTA_SLOTS - 1u);
-        detect_mic_stalta_slot_t *sl = &st->slots[si];
-        // Retire on the group clock even for a whole epoch of bit-15 errors.
-        // A discontinuity spanning multiple epochs may skip a slot entirely.
-        if (ep != st->epoch_lo) {
-            if ((uint8_t)(ep - st->epoch_lo) >= DETECT_MIC_STALTA_SLOTS) {
-                memset(st->slots, 0, sizeof(st->slots));
-                st->state_flags &= STALTA_SF_PEND_OVERRUN;
-                st->epoch_lo = ep;
+        (void)stalta_step_sample(st, raw_samples[k], g0 + (uint32_t)k, NULL, NULL, NULL, NULL);
+    }
+}
+
+DETECT_SIZE_OPT bool detect_mic_stalta_live_cfg_valid(const detect_mic_stalta_live_cfg_t *cfg) {
+    if (!cfg) return false;
+    return cfg->thr_q8 >= DETECT_MIC_STALTA_THR_Q8_MIN &&
+           cfg->thr_q8 <= DETECT_MIC_STALTA_THR_Q8_MAX &&
+           cfg->min_dev >= DETECT_MIC_STALTA_MIN_DEV_MIN &&
+           cfg->min_dev <= DETECT_MIC_STALTA_MIN_DEV_MAX;
+}
+
+DETECT_SIZE_OPT void detect_mic_stalta_live_cfg_default(detect_mic_stalta_live_cfg_t *cfg) {
+    if (!cfg) return;
+    cfg->thr_q8  = DETECT_MIC_STALTA_THR_Q8_DEFAULT;
+    cfg->min_dev = DETECT_MIC_STALTA_MIN_DEV_DEFAULT;
+}
+
+DETECT_SIZE_OPT bool detect_mic_stalta_live_init(detect_mic_stalta_live_t *lv,
+                                                 detect_mic_stalta_t *st,
+                                                 const detect_mic_stalta_live_cfg_t *cfg) {
+    if (!lv || !st) return false;
+    detect_mic_stalta_live_cfg_t use;
+    if (cfg) {
+        if (!detect_mic_stalta_live_cfg_valid(cfg)) return false;
+        use = *cfg;
+    } else {
+        detect_mic_stalta_live_cfg_default(&use);
+    }
+    memset(lv, 0, sizeof(*lv));
+    lv->cfg         = use;
+    lv->initialized = true;
+    detect_mic_stalta_init(st);
+    return true;
+}
+
+DETECT_SIZE_OPT void detect_mic_stalta_live_arm_sync(detect_mic_stalta_live_t *lv,
+                                                     detect_mic_stalta_t *st) {
+    if (lv && lv->initialized) {
+        lv->quiet_n     = 0u;
+        lv->quiet_sum_sq = 0u;
+        lv->cur_peak    = 0u;
+        lv->prev_peak   = 0u;
+        lv->have_bucket = false;
+        lv->sync_quiet  = true;
+    }
+    if (st) {
+        // Clear pre-READY warmup epoch latches so arming transients do not pollute
+        // post-trigger LINK_SHOT_FRAMES telemetry, while keeping warmed dc/lta intact.
+        memset(st->slots, 0, sizeof(st->slots));
+        st->state_flags = 0u;
+        // Tracker warmup can finish in the middle of an impact. Do not carry
+        // its fast envelope across the cursor discontinuity either.
+        if (!lv) st->sta_q10 = 0u;
+    }
+}
+
+DETECT_SIZE_OPT void detect_mic_stalta_live_note_overrun(detect_mic_stalta_live_t *lv,
+                                                         detect_mic_stalta_t *st) {
+    if (st) detect_mic_stalta_note_overrun(st);
+    if (lv && lv->initialized) {
+        lv->quiet_tail  = 0u;
+        lv->quiet_n     = 0u;
+        lv->quiet_sum_sq = 0u;
+        lv->cur_peak    = 0u;
+        lv->prev_peak   = 0u;
+        lv->have_bucket = false;
+        lv->sync_quiet  = true;
+    }
+}
+
+DETECT_SIZE_OPT bool detect_mic_stalta_live_feed_batch(detect_mic_stalta_live_t *lv,
+                                                       detect_mic_stalta_t *st,
+                                                       const uint16_t *raw_samples,
+                                                       size_t count,
+                                                       uint64_t first_group,
+                                                       uint64_t t_first_us,
+                                                       uint32_t rate_hz,
+                                                       detect_mic_onset_t *onset_out) {
+    if (!lv || !st || !raw_samples || count == 0u || !lv->initialized || rate_hz == 0u) {
+        return false;
+    }
+
+    bool emitted = false;
+    for (size_t k = 0u; k < count; k++) {
+        const uint64_t g64 = first_group + (uint64_t)k;
+        uint16_t dc = 0u, dev = 0u, stalta_q8 = 0u;
+        bool clipped = false;
+        if (!stalta_step_sample(st, raw_samples[k], (uint32_t)g64,
+                                &dc, &dev, &stalta_q8, &clipped)) {
+            lv->conv_err = true;
+            lv->quiet_tail = 0u;
+            lv->quiet_n = 0u;
+            lv->quiet_sum_sq = 0u;
+            if (!onset_out) lv->ready = false;
+            continue;
+        }
+
+        // 2-slot 64-sample (~0.512..1.024 ms) sliding peak so AC zero-crossings
+        // mid-click do not mask a real putt transient as STA integrates past thr_q8.
+        const uint32_t bkt = (uint32_t)(g64 >> 6);
+        if (!lv->have_bucket) {
+            lv->last_bucket = bkt;
+            lv->cur_peak    = dev;
+            lv->prev_peak   = 0u;
+            lv->have_bucket = true;
+        } else if (bkt != lv->last_bucket) {
+            if (bkt == lv->last_bucket + 1u) {
+                lv->prev_peak = lv->cur_peak;
+                lv->cur_peak  = dev;
             } else {
-                do {
-                    st->epoch_lo++;
-                    memset(&st->slots[st->epoch_lo & (DETECT_MIC_STALTA_SLOTS - 1u)], 0, sizeof(*sl));
-                } while (st->epoch_lo != ep);
+                lv->prev_peak = 0u;
+                lv->cur_peak  = dev;
             }
-            if ((uint16_t)(g - st->clip_group_lo) >= 32768u)
-                st->state_flags = (uint8_t)(st->state_flags & ~DETECT_MIC_STALTA_F_CLIPPED);
-            if ((uint16_t)(g - st->overrun_group_lo) >= 32768u)
-                st->state_flags = (uint8_t)(st->state_flags & ~DETECT_MIC_STALTA_F_OVERRUN);
+            lv->last_bucket = bkt;
+        } else if (dev > lv->cur_peak) {
+            lv->cur_peak = dev;
         }
-        if (st->state_flags & STALTA_SF_PEND_OVERRUN) {
-            st->overrun_group_lo = (uint16_t)g;
-            st->state_flags = (uint8_t)((st->state_flags & ~STALTA_SF_PEND_OVERRUN) |
-                                         DETECT_MIC_STALTA_F_OVERRUN);
-        }
-        const uint16_t raw = raw_samples[k];
-        if (raw & 0x8000u) continue;
-        const uint16_t s = raw & 0x0FFFu;
+        const uint16_t peak_1ms = (lv->cur_peak > lv->prev_peak) ? lv->cur_peak : lv->prev_peak;
 
-        if (st->warm_freeze == 0u) st->dc_q12 = (uint32_t)s << 12;
+        const bool bias_ok   = (dc >= DETECT_MIC_QUIET_BIAS_MIN && dc <= DETECT_MIC_QUIET_BIAS_MAX);
+        const bool is_warmed = (st->warm_freeze >= STALTA_WARMUP);
+        const bool is_quiet  = is_warmed && (st->warm_freeze == STALTA_WARMUP) &&
+                               (stalta_q8 < lv->cfg.thr_q8) && (dev < lv->cfg.min_dev);
 
-        const uint16_t dc     = (uint16_t)((st->dc_q12 + 2048u) >> 12);
-        const uint16_t dev    = (s >= dc) ? (uint16_t)(s - dc) : (uint16_t)(dc - s);
-        const uint32_t dev_q4 = (uint32_t)dev << 4;
-        st->sta_q10 += dev_q4 - (st->sta_q10 >> 6);
-
-        const bool warmed = (st->warm_freeze >= STALTA_WARMUP);
-        uint16_t stalta_q8 = 0u;
-        bool update_slow = true;
-        if (!warmed) {
-            st->lta_q16 += dev_q4;
-            st->warm_freeze++;
+        // STA and LTA are mean absolute deviations, NOT the Q4 RMS reported
+        // by `shot mic` and LINK_SHOT_MIC. For 256 samples sqrt(sum(dev^2))
+        // is already RMS * 16. Even 256 * 4095^2 fits in uint32_t.
+        if (bias_ok && is_quiet) {
+            lv->quiet_sum_sq += (uint32_t)dev * dev;
+            if (++lv->quiet_n == 256u) {
+                lv->quiet_rms_x16 = (uint16_t)isqrt_u64(lv->quiet_sum_sq);
+                lv->quiet_n = 0u;
+                lv->quiet_sum_sq = 0u;
+            }
         } else {
-            const uint32_t lta_q10 = st->lta_q16 >> 6;
-            const uint32_t denom   = (lta_q10 > 512u) ? lta_q10 : 512u;
-            const uint32_t q8      = (st->sta_q10 << 8) / denom;
-            stalta_q8 = (q8 > 65535u) ? 65535u : (uint16_t)q8;
-            const bool high = (st->sta_q10 > (denom << 1));
-            if (high && st->warm_freeze < STALTA_WARMUP + 4096u) {
-                st->warm_freeze++;
-                update_slow = false;
-            } else {
-                if (!high) st->warm_freeze = STALTA_WARMUP;
-                st->lta_q16 += dev_q4 - (st->lta_q16 >> 12);
-            }
-        }
-        if (update_slow) {
-            st->dc_q12 = st->dc_q12 + (uint32_t)s - (st->dc_q12 >> 12);
+            lv->quiet_n = 0u;
+            lv->quiet_sum_sq = 0u;
         }
 
-        if (s == 0u || s == 4095u) {
-            st->clip_group_lo = (uint16_t)g;
-            st->state_flags |= DETECT_MIC_STALTA_F_CLIPPED;
+        if (!onset_out || !lv->ready) {
+            // Readiness is a condition at the arm boundary, not a latch
+            // that survives subsequent noise in this batch or a pacing wait.
+            if (!is_warmed) {
+                if (bias_ok && dev < lv->cfg.min_dev) lv->warm_samples++;
+                lv->quiet_tail = 0u;
+            } else if (bias_ok && is_quiet) {
+                if (lv->warm_samples < DETECT_MIC_STALTA_LIVE_WARMUP_N) lv->warm_samples++;
+                if (lv->quiet_tail < DETECT_MIC_STALTA_LIVE_QUIET_TAIL_N) lv->quiet_tail++;
+            } else {
+                lv->quiet_tail = 0u;
+            }
+            lv->ready = lv->warm_samples >= DETECT_MIC_STALTA_LIVE_WARMUP_N &&
+                        lv->quiet_tail >= DETECT_MIC_STALTA_LIVE_QUIET_TAIL_N;
+            continue;
         }
-        if (dev >= sl->peak_dev) {
-            sl->peak_dev = dev;
-            sl->peak_group_lo = (uint16_t)g;
+
+        if (dev > lv->max_dev) lv->max_dev = dev;
+
+        if (emitted) {
+            if (dev > lv->last_peak_dev) lv->last_peak_dev = dev;
+            if (onset_out) {
+                if (dev > onset_out->peak_dev) onset_out->peak_dev = dev;
+                if (clipped) onset_out->clipped = true;
+            }
+            continue;
         }
-        if (warmed && stalta_q8 > sl->max_stalta_q8) {
-            sl->max_stalta_q8 = stalta_q8;
-            sl->stalta_group_lo = (uint16_t)g;
+
+        if (lv->sync_quiet) {
+            // A single AC zero crossing is not quiet if the adjoining peak
+            // bucket is still loud enough to qualify the next ratio sample.
+            if (bias_ok && is_quiet && peak_1ms < lv->cfg.min_dev) {
+                lv->sync_quiet = false;
+            }
+            continue;
+        }
+
+        if (stalta_q8 >= lv->cfg.thr_q8 && peak_1ms >= lv->cfg.min_dev) {
+            lv->onsets++;
+            lv->last_peak_dev = peak_1ms;
+            lv->sync_quiet    = true;
+            emitted           = true;
+            if (onset_out) {
+                onset_out->t_onset_us    = t_first_us + ((uint64_t)k * 1000000ull) / (uint64_t)rate_hz;
+                onset_out->onset_group   = g64;
+                onset_out->baseline      = dc;
+                onset_out->peak_dev      = peak_1ms;
+                onset_out->quiet_rms_x16 = lv->quiet_rms_x16;
+                onset_out->thr_peak      = lv->cfg.min_dev;
+                onset_out->rise_us       = 0u;
+                onset_out->clipped       = clipped;
+            }
         }
     }
+    return emitted;
 }
 
 DETECT_SIZE_OPT void detect_mic_stalta_summarize(const detect_mic_stalta_t *st,

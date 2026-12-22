@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -34,6 +35,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace golf_sim::v4;
@@ -210,6 +212,14 @@ public:
     int set_cameras_ready_calls = 0;
     int set_beam_duty_calls = 0;
     int disarm_live_for_sleep_calls = 0;
+    int rearm_live_from_sleep_calls = 0;
+    bool rearm_live_succeeds = true;
+    bool dry_beam_owned = false;
+    std::string rearm_live_fail_err = "WARM_CAL_UNAVAILABLE: test failure";
+    double last_rearm_target_amps = 0.0;
+    int last_rearm_beam_duty_pct = 0;
+    std::optional<uint8_t> strobe_live_exit;
+    std::optional<uint8_t> shot_disarm_reason;
     std::string once_phase;
     int beam_duty_pct = 25;
     std::optional<int> live_applied_beam_duty_pct;
@@ -256,6 +266,27 @@ public:
         live_attested = false;
         return DisarmAndVerifyIdle(err_out);
     }
+    bool RearmLiveFromSleep(double target_amps, int duty_pct, std::string* err_out) override {
+        ++rearm_live_from_sleep_calls;
+        if (dry_beam_owned) {
+            if (err_out) *err_out = "BOARD_NOT_READY: dry generation not retired";
+            return false;
+        }
+        last_rearm_target_amps = target_amps;
+        last_rearm_beam_duty_pct = duty_pct;
+        if (!rearm_live_succeeds) {
+            live_attested = false;
+            if (err_out) *err_out = rearm_live_fail_err;
+            return false;
+        }
+        beam_duty_pct = duty_pct;
+        live_applied_beam_duty_pct = duty_pct;
+        live_attested = true;
+        strobe_live_exit.reset();
+        shot_disarm_reason.reset();
+        if (err_out) err_out->clear();
+        return true;
+    }
     bool ArmOneShot(bool live, uint32_t& gen_out, int64_t& ack_ns_out, std::string&) override {
         ++arm_calls;
         last_arm_live = live;
@@ -276,6 +307,7 @@ public:
         last_arm_live = live;
         last_arm_beam_duty_pct = duty_pct;
         if (!live) beam_duty_pct = duty_pct;
+        if (!live) dry_beam_owned = true;  // Survives a clean join until boardd's disarm_shot.
         mcu_armed = true;
         gen_out = next_gen++;
         ack_ns_out = arm_ack_ns;
@@ -288,6 +320,7 @@ public:
             err_out = "UART lost during disarm verify";
             return false;
         }
+        dry_beam_owned = false;
         mcu_armed = false;
         return true;
     }
@@ -299,6 +332,8 @@ public:
         status_out.fault_code = fault_code;
         status_out.mcu_armed = mcu_armed;
         status_out.live_applied_beam_duty_pct = live_applied_beam_duty_pct;
+        status_out.strobe_live_exit = strobe_live_exit;
+        status_out.shot_disarm_reason = shot_disarm_reason;
         status_out.live_once_phase = once_phase;
         status_out.transport_epoch = transport_epoch;
         status_out.detected_dry_pass_arm = detected_dry_pass_arm;
@@ -3960,8 +3995,12 @@ void TestDatasetArchiveRaw12AndMetaSidecar() {
 // 24. Phase B: Beam Duty (2..25%), Opt-In Idle Sleep (5% DRY) & Safe Wake
 // ---------------------------------------------------------------------------
 void TestPhaseBBeamDutyIdleSleepAndWake() {
-    // 24a. Session config JSON parsing + CR-12 hard <= 25% clamp.
+    // 24a. Session config JSON parsing + CR-12 hard <= 25% clamp + P12 defaults + sup_status exit parsing.
     {
+        BoardV4SessionConfig defaults{};
+        CHECK(!defaults.wake_live_prompt_ui_only, "Default wake_live_prompt_ui_only must be false (P12 auto-rearm)");
+        CHECK(std::abs(defaults.target_amps - 9.0) < 1e-9, "Default target_amps must be 9.0 A");
+
         BoardV4SessionConfig parsed{};
         const std::string cfg_json = R"({
             "gs_config": {
@@ -3970,7 +4009,8 @@ void TestPhaseBBeamDutyIdleSleepAndWake() {
                         "mode": "dry",
                         "require_ready_ball": false,
                         "beam_duty_pct": 15,
-                        "idle_sleep_sec": 300,
+                        "target_a": 8.5,
+                        "idle_sleep_sec": 240,
                         "standby_beam_duty_pct": 5,
                         "wake_live_prompt_ui_only": true
                     }
@@ -3979,9 +4019,10 @@ void TestPhaseBBeamDutyIdleSleepAndWake() {
         })";
         CHECK(LoadBoardV4SessionConfigFromJson(cfg_json, parsed), "Failed to parse Phase B session JSON");
         CHECK(parsed.beam_duty_pct == 15, "Expected beam_duty_pct=15");
-        CHECK(parsed.idle_sleep_sec == 300, "Expected idle_sleep_sec=300");
+        CHECK(std::abs(parsed.target_amps - 8.5) < 1e-9, "Expected target_amps=8.5");
+        CHECK(parsed.idle_sleep_sec == 240, "Expected idle_sleep_sec=240");
         CHECK(parsed.standby_beam_duty_pct == 5, "Expected standby_beam_duty_pct=5");
-        CHECK(parsed.wake_live_prompt_ui_only, "Expected wake_live_prompt_ui_only=true");
+        CHECK(parsed.wake_live_prompt_ui_only, "Expected explicit wake_live_prompt_ui_only=true");
 
         BoardV4SessionConfig clamped{};
         CHECK(LoadBoardV4SessionConfigFromJson(
@@ -3989,6 +4030,22 @@ void TestPhaseBBeamDutyIdleSleepAndWake() {
             clamped), "Failed to parse out-of-range Phase B duty JSON");
         CHECK(clamped.beam_duty_pct == 25, "beam_duty_pct > 25 must clamp to CR-12 25% cap");
         CHECK(clamped.standby_beam_duty_pct == 2, "standby_beam_duty_pct < 2 must clamp to 2% floor");
+
+        BoardStatusSnapshot st_idle{};
+        const std::string st_json = R"({
+            "ok": true,
+            "data": {
+                "reachable": true,
+                "stale": false,
+                "transport_epoch": 3,
+                "fault_code": 0,
+                "shot_armed": false,
+                "sup_status": {"strobe_live_exit": 4, "shot_disarm_reason": 6}
+            }
+        })";
+        CHECK(ParseBoardStatusResponseJson(st_json, st_idle), "ParseBoardStatusResponseJson failed for sup_status");
+        CHECK(st_idle.strobe_live_exit == uint8_t{4}, "Expected strobe_live_exit=4 (STROBE_LIVE_EXIT_IDLE)");
+        CHECK(st_idle.shot_disarm_reason == uint8_t{6}, "Expected shot_disarm_reason=6 (ARMED_HOLD_LOST)");
     }
 
     auto make_rig = []() {
@@ -4175,6 +4232,267 @@ void TestPhaseBBeamDutyIdleSleepAndWake() {
         CHECK(ctrl.ShotsProcessed() == 0 && published_count == 0,
               "LIVE wake gesture must NEVER publish a shot");
         CHECK(power_events.back() == "wake_live_needs_rearm", "wake_live_needs_rearm power event expected");
+        ctrl.Stop();
+        backend.Close();
+    }
+
+    // 24d. P12 Wave-to-Wake LIVE auto-rearm (default wake_live_prompt_ui_only=false):
+    // idle -> DisarmLiveForSleep -> 5% DRY sleep -> club-wave wake -> wake_rearming ->
+    // RearmLiveFromSleep(target_amps, active_duty) -> wake_live_resumed -> kArmed with 0 wake-shot publish!
+    {
+        auto v4l2 = std::make_unique<FakeV4L2Ops>();
+        auto* v4l2_raw = v4l2.get();
+        V4L2Mira220Backend backend(std::move(v4l2), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+        PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "F1", true};
+        PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "F1", true};
+        std::string err;
+        CHECK(backend.OpenAndCommission(c0, c1, err), "P12 auto-rearm commission failed: " + err);
+        backend.SetShotAnalogueGain(1);
+
+        FakeBoardClient board;
+        board.fw_version_str = "1.85";
+        StereoRigCalibration rig = make_rig();
+        BoardV4SessionConfig cfg{};
+        cfg.mode = SessionMode::kLive;
+        cfg.ready_gate.require_ready_ball = false;
+        cfg.beam_duty_pct = 20;
+        cfg.target_amps = 8.5;
+        cfg.idle_sleep_sec = 120;
+        cfg.standby_beam_duty_pct = 5;
+        cfg.wake_live_prompt_ui_only = false;
+        cfg.joiner_cfg.max_idle_wait_ms = 20;
+        cfg.joiner_cfg.heartbeat_interval_ms = 50;
+        cfg.joiner_cfg.poll_step_ms = 5;
+
+        int64_t now_ms = 1000;
+        int published_count = 0;
+        int live_arm_count = 0;
+        std::vector<std::string> power_events;
+        BoardV4SessionHooks hooks{};
+        hooks.publish_result = [&](const V2ProcessedShot&, const std::string&) {
+            ++published_count;
+            return true;
+        };
+        hooks.on_power_event = [&](const std::string& ev, const std::string&) {
+            power_events.push_back(ev);
+        };
+
+        v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(1, 500000000LL, CapturePixelFormat::kGrey8));
+        v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(1, 500000000LL, CapturePixelFormat::kGrey8));
+
+        bool inject_wake_on_sleep_arm = false;
+        board.on_arm = [&](bool live, uint32_t gen) {
+            if (live) ++live_arm_count;
+            if (inject_wake_on_sleep_arm && !live) {
+                const int64_t ts = board.arm_ack_ns + 5000000LL;
+                v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(30u + gen, ts, CapturePixelFormat::kGrey8));
+                v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(30u + gen, ts + 100000LL, CapturePixelFormat::kGrey8));
+                auto r = MakeCleanReport(board.ticket_session, 300u + gen, StrobeMode::kDry, TriggerKind::kDetected);
+                r.scheduled_pulses = {{0, 0.0, 10.0, false}};
+                board.reports.push_back(r);
+                board.mcu_armed = false;
+            }
+        };
+
+        BoardV4SessionController ctrl(backend, board, rig, cfg, hooks, [&]() {
+            now_ms += 10;
+            return now_ms;
+        });
+        CHECK(ctrl.Start(err), "P12 auto-rearm Start failed: " + err);
+        CHECK(ctrl.StepOnce().armed_this_step && live_arm_count == 1, "Initial LIVE arm expected");
+
+        now_ms += 125000;
+        auto s_sleep = ctrl.StepOnce();
+        CHECK(s_sleep.entered_sleep_this_step && s_sleep.state == SessionState::kSleepingWake,
+              "LIVE session must enter kSleepingWake after 120 s idle");
+
+        inject_wake_on_sleep_arm = true;
+        auto s_wake = ctrl.StepOnce();
+        CHECK(s_wake.woke_from_sleep_this_step && !s_wake.wake_needs_live_rearm,
+              "Auto-rearm wake must succeed without wake_needs_live_rearm");
+        CHECK(s_wake.state == SessionState::kArmed && !ctrl.WakeNeedsLiveRearm(),
+              "Auto-rearm wake must return cleanly to kArmed");
+        CHECK(board.rearm_live_from_sleep_calls == 1, "Expected exactly 1 RearmLiveFromSleep call");
+        CHECK(std::abs(board.last_rearm_target_amps - 8.5) < 1e-9 && board.last_rearm_beam_duty_pct == 20,
+              "RearmLiveFromSleep must receive configured target_amps=8.5 and beam_duty_pct=20");
+        CHECK(live_arm_count == 1, "Wake wave itself must NOT fire or arm a LIVE flash");
+        CHECK(ctrl.ShotsProcessed() == 0 && published_count == 0,
+              "Wake gesture must NEVER process or publish a golf shot");
+        CHECK(power_events.size() >= 3 &&
+              power_events[power_events.size() - 2] == "wake_rearming" &&
+              power_events.back() == "wake_live_resumed",
+              "Expected wake_rearming followed by wake_live_resumed power events");
+
+        // Next step arms LIVE automatically after warm re-arm!
+        inject_wake_on_sleep_arm = false;
+        auto s_rearmed = ctrl.StepOnce();
+        CHECK(s_rearmed.armed_this_step && live_arm_count == 2 && board.last_arm_live,
+              "Following step after wake_live_resumed must arm LIVE cleanly");
+        ctrl.Stop();
+        backend.Close();
+    }
+
+    // 24e. Check failures and Stop racing a clean DRY join or its blocking heartbeat.
+    enum class WakeFailure { kCal, kDisarm, kStop, kTestTrigger };
+    for (auto failure : {WakeFailure::kCal, WakeFailure::kDisarm, WakeFailure::kStop, WakeFailure::kTestTrigger}) {
+        auto v4l2 = std::make_unique<FakeV4L2Ops>();
+        auto* v4l2_raw = v4l2.get();
+        V4L2Mira220Backend backend(std::move(v4l2), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+        PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "F1", true};
+        PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "F1", true};
+        std::string err;
+        CHECK(backend.OpenAndCommission(c0, c1, err), "P12 fallback commission failed: " + err);
+        backend.SetShotAnalogueGain(1);
+
+        FakeBoardClient board;
+        board.fw_version_str = "1.85";
+        board.rearm_live_succeeds = false;
+        board.rearm_live_fail_err = "CAL_FAILED: open load";
+        StereoRigCalibration rig = make_rig();
+        BoardV4SessionConfig cfg{};
+        cfg.mode = SessionMode::kLive;
+        cfg.ready_gate.require_ready_ball = false;
+        cfg.beam_duty_pct = 20;
+        cfg.idle_sleep_sec = 60;
+        cfg.standby_beam_duty_pct = 5;
+        cfg.wake_live_prompt_ui_only = false;
+        cfg.joiner_cfg.max_idle_wait_ms = 20;
+        cfg.joiner_cfg.heartbeat_interval_ms = 50;
+        cfg.joiner_cfg.poll_step_ms = 5;
+
+        int64_t now_ms = 1000;
+        int published_count = 0;
+        std::vector<std::string> power_events;
+        bool stopped = false;
+        BoardV4SessionHooks hooks{};
+        hooks.should_stop = [&]() { return stopped; };
+        hooks.publish_result = [&](const V2ProcessedShot&, const std::string&) {
+            ++published_count;
+            return true;
+        };
+        hooks.on_power_event = [&](const std::string& ev, const std::string&) {
+            power_events.push_back(ev);
+            if (failure == WakeFailure::kStop && ev == "wake_rearming") stopped = true;
+        };
+
+        v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(1, 500000000LL, CapturePixelFormat::kGrey8));
+        v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(1, 500000000LL, CapturePixelFormat::kGrey8));
+        bool inject_wake = false;
+        board.on_arm = [&](bool live, uint32_t gen) {
+            if (inject_wake && !live) {
+                const int64_t ts = board.arm_ack_ns + 5000000LL;
+                v4l2_raw->queues["/dev/video8"].push_back(MakeValidMeta(40u + gen, ts, CapturePixelFormat::kGrey8));
+                v4l2_raw->queues["/dev/video0"].push_back(MakeValidMeta(40u + gen, ts + 100000LL, CapturePixelFormat::kGrey8));
+                auto r = MakeCleanReport(board.ticket_session, 400u + gen, StrobeMode::kDry,
+                                         failure == WakeFailure::kTestTrigger ? TriggerKind::kTest : TriggerKind::kDetected);
+                r.scheduled_pulses = {{0, 0.0, 10.0, false}};
+                board.reports.push_back(r);
+                board.mcu_armed = false;
+            }
+        };
+
+        BoardV4SessionController ctrl(backend, board, rig, cfg, hooks, [&]() {
+            now_ms += 10;
+            return now_ms;
+        });
+        CHECK(ctrl.Start(err), "P12 fallback Start failed: " + err);
+        CHECK(ctrl.StepOnce().armed_this_step, "Initial LIVE arm expected");
+
+        now_ms += 65000;
+        CHECK(ctrl.StepOnce().entered_sleep_this_step, "Expected sleep entry");
+
+        inject_wake = true;
+        board.disarm_succeeds = failure != WakeFailure::kDisarm;
+        auto s_fail = ctrl.StepOnce();
+        CHECK(ctrl.ShotsProcessed() == 0 && published_count == 0, "Failed wake must never publish a shot");
+        if (failure != WakeFailure::kCal) {
+            CHECK(board.rearm_live_from_sleep_calls == 0, "No LIVE RPC on stop, test trigger or failed DRY teardown");
+            if (failure == WakeFailure::kDisarm) {
+                CHECK(s_fail.wake_needs_live_rearm && s_fail.state == SessionState::kStandby &&
+                      power_events.back() == "wake_live_needs_rearm", "Unverified DRY teardown requires intervention");
+            }
+            board.disarm_succeeds = true;
+            ctrl.Stop();
+            backend.Close();
+            continue;
+        }
+        CHECK(s_fail.woke_from_sleep_this_step && s_fail.wake_needs_live_rearm,
+              "Failed auto-rearm must raise wake_needs_live_rearm");
+        CHECK(s_fail.state == SessionState::kStandby && ctrl.WakeNeedsLiveRearm(),
+              "Failed auto-rearm must park safely in kStandby");
+        CHECK(board.rearm_live_from_sleep_calls == 1, "Expected 1 failed RearmLiveFromSleep attempt");
+        CHECK(power_events.size() >= 3 &&
+              power_events[power_events.size() - 2] == "wake_rearming" &&
+              power_events.back() == "wake_live_needs_rearm",
+              "Failed wake must emit wake_rearming then wake_live_needs_rearm");
+        ctrl.Stop();
+        backend.Close();
+    }
+
+    // 24f. Non-clean join kBoardDisarmedWithoutFrames (outcome=8) when FW drops LIVE on
+    // STROBE_LIVE_EXIT_IDLE (4) or ARMED_HOLD_LOST (6) transitions cleanly into kSleepingWake!
+    for (int variant = 0; variant < 2; ++variant) {
+        auto v4l2 = std::make_unique<FakeV4L2Ops>();
+        V4L2Mira220Backend backend(std::move(v4l2), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+        PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "F1", true};
+        PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "F1", true};
+        std::string err;
+        CHECK(backend.OpenAndCommission(c0, c1, err), "FW idle fallback commission failed: " + err);
+        backend.SetShotAnalogueGain(1);
+
+        FakeBoardClient board;
+        board.fw_version_str = "1.84";
+        StereoRigCalibration rig = make_rig();
+        BoardV4SessionConfig cfg{};
+        cfg.mode = SessionMode::kLive;
+        cfg.ready_gate.require_ready_ball = false;
+        cfg.beam_duty_pct = 25;
+        cfg.idle_sleep_sec = 240;
+        cfg.standby_beam_duty_pct = 5;
+        cfg.joiner_cfg.max_idle_wait_ms = 200;
+        cfg.joiner_cfg.join_deadline_ms = 30;
+        cfg.joiner_cfg.heartbeat_interval_ms = 15;
+        cfg.joiner_cfg.poll_step_ms = 5;
+
+        int64_t now_ms = 1000;
+        std::vector<std::string> power_events;
+        BoardV4SessionHooks hooks{};
+        hooks.on_power_event = [&](const std::string& ev, const std::string&) {
+            power_events.push_back(ev);
+        };
+
+        // Simulate FW 300 s dead-man timer dropping LIVE silently after arm: mcu_armed -> false,
+        // fault_code=0, strobe_live_exit=4 (or shot_disarm_reason=6), zero frames & zero report.
+        int polls_after_arm = 0;
+        board.on_arm = [&](bool, uint32_t) {
+            polls_after_arm = 0;
+        };
+        board.on_status = [&]() {
+            if (board.arm_calls > 0 && ++polls_after_arm >= 2) {
+                board.mcu_armed = false;
+                board.live_attested = false;
+                if (variant == 0) {
+                    board.strobe_live_exit = uint8_t{4};  // STROBE_LIVE_EXIT_IDLE
+                } else {
+                    board.shot_disarm_reason = uint8_t{6};  // SHOT_DISARM_ARMED_HOLD_LOST
+                }
+            }
+        };
+
+        BoardV4SessionController ctrl(backend, board, rig, cfg, hooks, [&]() {
+            now_ms += 10;
+            return now_ms;
+        });
+        CHECK(ctrl.Start(err), "FW idle fallback Start failed: " + err);
+        auto r_drop = ctrl.StepOnce();
+        CHECK(r_drop.join_outcome == JoinOutcome::kBoardDisarmedWithoutFrames,
+              "Expected kBoardDisarmedWithoutFrames (outcome=8) on silent FW idle drop");
+        CHECK(r_drop.entered_sleep_this_step && r_drop.state == SessionState::kSleepingWake,
+              "FW STROBE_LIVE_EXIT_IDLE / ARMED_HOLD_LOST drop must transition cleanly into kSleepingWake");
+        CHECK(board.disarm_live_for_sleep_calls == 1,
+              "FW idle fallback must call DisarmLiveForSleep before entering sleep");
+        CHECK(!power_events.empty() && power_events.back() == "enter_sleep",
+              "FW idle fallback must emit enter_sleep power event");
         ctrl.Stop();
         backend.Close();
     }
@@ -4853,7 +5171,16 @@ void TestPhase2ClusterBSpinRefinerAndStalePublish() {
             sp.R_mid = MatMul(MatMul(MatTranspose(R_wm), R_w), R_wm);
             return sp;
         };
-        const V2ProcessedShot sf04_bad = ProcessJoinedShotBundle(sb, rig, sd0, sd1, {}, rifle_disagree_cb);
+        V2SpinExtraCallbacks trace{};
+        bool saw_rifle_conflict = false;
+        trace.trace_pair = [&](const char* stage, size_t pair, double dt, std::optional<double> diff, bool conflict) {
+            if (std::string(stage) == "STAGE1" && pair == 0 && conflict && diff && *diff > 2800.0) {
+                saw_rifle_conflict = std::abs(dt * 1e6 -
+                    (pulses[1].NominalMidpointUs() - pulses[0].NominalMidpointUs())) < 0.01;
+            }
+        };
+        const V2ProcessedShot sf04_bad = ProcessJoinedShotBundle(sb, rig, sd0, sd1, {}, rifle_disagree_cb, {}, {}, trace);
+        CHECK(saw_rifle_conflict, "Replay must report the disagreeing matched pair, delta in seconds and 3D RPM");
         CHECK(!sf04_bad.validity.spin && sf04_bad.spin_source == "WITHHELD_STEREO_DISAGREEMENT" &&
               sf04_bad.spin_stereo_diff_3d_rpm.has_value() && *sf04_bad.spin_stereo_diff_3d_rpm > 2800.0,
               "Finding 04: Pass-1 pure rifle-spin disagreement MUST be withheld");
@@ -5767,8 +6094,16 @@ void TestBlurGateC4ShortestDtOrderAndTwoBallAngles() {
             sp.R_mid = (role == CameraRole::kCam0) ? R_mid0_12 : R_mid1_12;
             return sp;
         };
+        V2SpinExtraCallbacks trace_c4{};
+        bool saw_c4_agree = false;
+        trace_c4.trace_pair = [&](const char* stage, size_t pair, double dt, std::optional<double> diff, bool conflict) {
+            if (std::string(stage) == "PASS2_C4" && pair == 1 && dt > 0.0 && diff && !conflict) {
+                saw_c4_agree = true;
+            }
+        };
         const V2ProcessedShot s_p1 = ProcessJoinedShotBundle(
-            make_bundle("f3:p1agree", wide_pulses), rig, d0, d1, {}, pass1_miss, {}, pair1_agrees);
+            make_bundle("f3:p1agree", wide_pulses), rig, d0, d1, {}, pass1_miss, {}, pair1_agrees, trace_c4);
+        CHECK(saw_c4_agree, "Replay must label Pass-2 agreement with its matched pair index");
         CHECK(s_p1.validity.spin && s_p1.spin_source == "PASS2_C4_STEREO_AGREED" &&
               s_p1.back_spin_rpm.has_value() && std::abs(*s_p1.back_spin_rpm - 2900) <= 20 &&
               tried_order.size() == 3u &&
@@ -11776,6 +12111,274 @@ void TestFirmwareV183ShotFramesTelemetryRoundTrip() {
     }
 }
 
+void TestMultiFrameShotHistoryCompositeAndTimingLog() {
+    // 1) Multi-frame stroboscopic composite pixel-wise max strictly excludes bg_frame_index
+    auto make_frame = [](CameraRole role, uint32_t w, uint32_t h, uint8_t fill) {
+        RawFrame f{};
+        f.role = role;
+        f.width = w;
+        f.height = h;
+        f.bytes_per_line = w;
+        f.bytes_used = w * h;
+        f.format = CapturePixelFormat::kGrey8;
+        f.valid = true;
+        f.data.assign(static_cast<size_t>(w) * static_cast<size_t>(h), fill);
+        return f;
+    };
+
+    JoinedShotBundle multi{};
+    multi.outcome = JoinOutcome::kJoinedClean;
+    multi.event_key = "v4:s1:g9/0";
+    BoardShotReport rep = MakeCleanReport(0x182u, 9u, StrobeMode::kLive, TriggerKind::kDetected);
+    rep.frame_count = 4;
+    rep.strobe_frames = 3;
+    rep.bg_frame_index = uint8_t{3};
+    multi.report = rep;
+
+    RawFrame c0_f0 = make_frame(CameraRole::kCam0, 4u, 2u, 10u);
+    c0_f0.data[0] = 180u;
+    RawFrame c0_f1 = make_frame(CameraRole::kCam0, 4u, 2u, 12u);
+    c0_f1.data[3] = 210u;
+    RawFrame c0_f2 = make_frame(CameraRole::kCam0, 4u, 2u, 15u);
+    c0_f2.data[7] = 195u;
+    RawFrame c0_bg = make_frame(CameraRole::kCam0, 4u, 2u, 250u);  // Bright marker in BG must be excluded!
+    multi.cam0_frames = {c0_f0, c0_f1, c0_f2, c0_bg};
+    multi.cam0_frame = c0_f0;
+
+    RawFrame c1_f0 = make_frame(CameraRole::kCam1, 4u, 2u, 20u);
+    c1_f0.data[1] = 160u;
+    RawFrame c1_f1 = make_frame(CameraRole::kCam1, 4u, 2u, 25u);
+    c1_f1.data[5] = 220u;
+    RawFrame c1_f2 = make_frame(CameraRole::kCam1, 4u, 2u, 18u);
+    RawFrame c1_bg = make_frame(CameraRole::kCam1, 4u, 2u, 255u);
+    multi.cam1_frames = {c1_f0, c1_f1, c1_f2, c1_bg};
+    multi.cam1_frame = c1_f0;
+
+    const auto comp0 = BuildStroboscopicCompositeFrame(multi, CameraRole::kCam0);
+    CHECK(comp0.has_value() && comp0->valid && comp0->width == 4u && comp0->height == 2u,
+          "Multi-frame cam0 composite must be generated");
+    CHECK(comp0->data[0] == 180u && comp0->data[1] == 15u && comp0->data[3] == 210u && comp0->data[7] == 195u,
+          "cam0 composite must equal pixel-wise max of f0..f2 and exclude bg_frame_index=3 (250)");
+
+    const auto comp1 = BuildStroboscopicCompositeFrame(multi, CameraRole::kCam1);
+    CHECK(comp1.has_value() && comp1->data[1] == 160u && comp1->data[5] == 220u && comp1->data[0] == 25u,
+          "cam1 composite must equal pixel-wise max of f0..f2 and exclude bg_frame_index=3 (255)");
+
+    // PlanShotHistoryImages (empty-detection fallback): f0..fN first, then bg, then composite last
+    const auto plan = PlanShotHistoryImages(multi);
+    CHECK(plan.size() == 10u, "Expected 6 strobe frames + 2 bg frames + 2 composites");
+    CHECK(plan[0].filename == "v4_shot_v4_s1_g9_0_cam0_f0.jpg" && plan[0].frame_index == uint8_t{0} && !plan[0].is_composite,
+          "f0 cam0 must be first (never composite)");
+    CHECK(plan[1].filename == "v4_shot_v4_s1_g9_0_cam1_f0.jpg" && plan[1].frame_index == uint8_t{0},
+          "f0 cam1 must be second");
+    CHECK(plan[6].filename == "v4_shot_v4_s1_g9_0_cam0_bg.jpg" && plan[6].is_bg,
+          "bg cam0 must follow strobe frames");
+    CHECK(plan[7].filename == "v4_shot_v4_s1_g9_0_cam1_bg.jpg" && plan[7].is_bg,
+          "bg cam1 must follow bg cam0");
+    CHECK(plan[8].filename == "v4_shot_v4_s1_g9_0_cam0_composite.jpg" && plan[8].is_composite,
+          "Optional composite cam0 must be at tail");
+    CHECK(plan[9].filename == "v4_shot_v4_s1_g9_0_cam1_composite.jpg" && plan[9].is_composite,
+          "Optional composite cam1 must be last");
+
+    // Ball-frame filtering: detections on f0 (cam0) and f2 (cam1) + ignored bg=3 & out-of-range=9
+    BallDetection2D bd0{}; bd0.frame_index = 0;
+    BallDetection2D bd2{}; bd2.frame_index = 2;
+    BallDetection2D bd_bg{}; bd_bg.frame_index = 3;
+    BallDetection2D bd_oob{}; bd_oob.frame_index = 9;
+    const auto det_indices = CollectDetectedBallFrameIndices(multi, {bd0, bd_bg}, {bd2, bd0, bd_oob});
+    CHECK(det_indices.size() == 2u && det_indices[0] == uint8_t{0} && det_indices[1] == uint8_t{2},
+          "CollectDetectedBallFrameIndices must return sorted unique union excluding bg and OOB");
+
+    const auto ball_plan = PlanShotHistoryImages(multi, det_indices);
+    CHECK(ball_plan.size() == 8u, "Ball-filtered plan must omit blank f1 (4 ball + 2 bg + 2 composite)");
+    CHECK(ball_plan[0].filename == "v4_shot_v4_s1_g9_0_cam0_f0.jpg" && ball_plan[0].frame_index == uint8_t{0},
+          "First hero-eligible entry must be cam0_f0.jpg");
+    CHECK(ball_plan[2].filename == "v4_shot_v4_s1_g9_0_cam0_f2.jpg" && ball_plan[2].frame_index == uint8_t{2},
+          "Blank f1 must be omitted; f2 follows f0");
+    CHECK(ball_plan[4].is_bg && ball_plan[6].is_composite,
+          "bg precedes optional composite at tail");
+    for (const auto& entry : ball_plan) {
+        CHECK(entry.image_type != "f1", "Blank frame f1 must never appear in ball-filtered plan");
+    }
+
+    // Single ball-bearing frame omits redundant composite!
+    const auto one_ball_plan = PlanShotHistoryImages(multi, {1});
+    CHECK(one_ball_plan.size() == 4u &&
+          one_ball_plan[0].filename == "v4_shot_v4_s1_g9_0_cam0_f1.jpg" &&
+          one_ball_plan[1].filename == "v4_shot_v4_s1_g9_0_cam1_f1.jpg" &&
+          one_ball_plan[2].is_bg && one_ball_plan[3].is_bg,
+          "Single detected ball frame must emit only that frame pair + bg (no composite)");
+
+    // Single-frame shot skips duplicate composite
+    JoinedShotBundle single{};
+    single.outcome = JoinOutcome::kJoinedClean;
+    single.event_key = "v4:single";
+    single.cam0_frame = make_frame(CameraRole::kCam0, 4u, 2u, 40u);
+    single.cam1_frame = make_frame(CameraRole::kCam1, 4u, 2u, 50u);
+    CHECK(!BuildStroboscopicCompositeFrame(single, CameraRole::kCam0).has_value(),
+          "Single-frame shot must not produce duplicate composite");
+    const auto single_plan = PlanShotHistoryImages(single);
+    CHECK(single_plan.size() == 2u &&
+          single_plan[0].filename == "v4_shot_v4_single_cam0_f0.jpg" &&
+          single_plan[1].filename == "v4_shot_v4_single_cam1_f0.jpg",
+          "Single-frame plan must contain only f0 pair");
+
+    // 2) Session controller runs detect_balls -> save_images (with detected ball frames) ->
+    //    publish_result -> save_images_post_publish (with same detected ball frames, strictly post-publish)
+    auto v4l2 = std::make_unique<FakeV4L2Ops>();
+    auto* v4l2_raw = v4l2.get();
+    auto i2c = std::make_unique<FakeI2COps>();
+    auto lock = std::make_unique<FakeLockOps>();
+    V4L2Mira220Backend backend(std::move(v4l2), std::move(i2c), std::move(lock));
+    PhysicalCameraWitness w0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "F1", true};
+    PhysicalCameraWitness w1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "F1", true};
+    std::string init_err;
+    CHECK(backend.OpenAndCommission(w0, w1, init_err), "OpenAndCommission failed: " + init_err);
+
+    FakeBoardClient board;
+    board.ticket_session = 88;
+    int64_t now_ms = 50000;
+    uint32_t next_seq = 10;
+    board.on_arm = [&](bool live, uint32_t gen) {
+        board.arm_ack_ns = now_ms * 1000000LL;
+        const int64_t ts = board.arm_ack_ns + 5000000LL;
+        for (uint32_t fi = 0; fi < 3u; ++fi) {
+            v4l2_raw->queues["/dev/video8"].push_back(
+                MakeValidMeta(next_seq, ts + static_cast<int64_t>(fi) * 10000000LL, CapturePixelFormat::kGrey8));
+            v4l2_raw->queues["/dev/video0"].push_back(
+                MakeValidMeta(next_seq, ts + static_cast<int64_t>(fi) * 10000000LL + 100000LL, CapturePixelFormat::kGrey8));
+            ++next_seq;
+        }
+        auto rep = MakeCleanReport(88u, gen, live ? StrobeMode::kLive : StrobeMode::kDry);
+        rep.frame_count = 3;
+        rep.strobe_frames = 2;
+        rep.frame_flags = kShotFrameFlagHasBg;
+        rep.bg_frame_index = uint8_t{2};
+        rep.scheduled_pulses = {{0, 0.0, 20.0, false, 0}, {1, 8000.0, 20.0, false, 1}};
+        board.reports.push_back(std::move(rep));
+        board.mcu_armed = false;
+    };
+
+    StereoRigCalibration rig{};
+    rig.cam0.fx = 2380.0; rig.cam0.fy = 2380.0; rig.cam0.cx = 800.0; rig.cam0.cy = 700.0; rig.cam0.validated = true;
+    rig.cam1 = rig.cam0;
+    rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+    rig.t_world_cam0 = {0.0, -0.70, 0.20};
+    rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+    rig.t_10 = {-0.18, 0.0, 0.0};
+    rig.world_registered = true;
+
+    BoardV4SessionConfig cfg{};
+    cfg.mode = SessionMode::kDry;
+    cfg.ready_gate.SetRequireReadyBall(false);
+    cfg.joiner_cfg.max_idle_wait_ms = 50;
+    cfg.joiner_cfg.join_deadline_ms = 100;
+    cfg.joiner_cfg.poll_step_ms = 5;
+
+    std::vector<std::string> call_order;
+    std::vector<std::string> info_logs;
+    std::vector<uint8_t> planned_ball_frames;
+    std::vector<uint8_t> post_publish_ball_frames;
+    int detect_calls = 0;
+    bool publish_available = true;
+    std::vector<std::string> attempted_keys;
+    using Clock = std::chrono::steady_clock;
+    Clock::time_point before_post{};
+    double detector_elapsed_ms = 0.0;
+    BoardV4SessionHooks hooks{};
+    hooks.save_images = [&](const JoinedShotBundle& b, const std::vector<uint8_t>& ball_frames) {
+        call_order.push_back("save_images_plan");
+        planned_ball_frames = ball_frames;
+        std::vector<std::string> names;
+        for (const auto& e : PlanShotHistoryImages(b, ball_frames)) names.push_back(e.filename);
+        return names;
+    };
+    hooks.detect_balls = [&](CameraRole role, const RawFrame&) -> std::vector<BallDetection2D> {
+        call_order.push_back("detect_balls");
+        const auto begin = Clock::now();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        detector_elapsed_ms += std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+        const int idx = detect_calls++;
+        // Return a ball only on frame 1 (calls 2 & 3), leaving frame 0 blank!
+        if (idx >= 2 && role == CameraRole::kCam0) {
+            BallDetection2D d{};
+            d.cx_px = 800.0; d.cy_px = 700.0; d.radius_px = 45.0; d.confidence = 0.9f;
+            return {d};
+        }
+        return {};
+    };
+    hooks.publish_result = [&](const V2ProcessedShot& s, const std::string&) {
+        attempted_keys.push_back(s.event_key);
+        call_order.push_back("publish_result");
+        return publish_available;
+    };
+    hooks.save_images_post_publish = [&](const JoinedShotBundle& b, const std::vector<uint8_t>& ball_frames) {
+        CHECK(!attempted_keys.empty() && attempted_keys.back() == b.event_key,
+              "History JPEG work must follow a publish attempt for THIS shot, even behind a failed retry");
+        before_post = Clock::now();
+        post_publish_ball_frames = ball_frames;
+        call_order.push_back("save_images_post_publish");
+    };
+    hooks.log = [&](const std::string& level, const std::string& message) {
+        if (level == "info") info_logs.push_back(message);
+    };
+
+    BoardV4SessionController ctrl(backend, board, rig, cfg, hooks, [&]() { now_ms += 5; return now_ms; });
+    CHECK(ctrl.Start(init_err), "Session Start failed: " + init_err);
+    const auto before_step = Clock::now();
+    const auto r1 = ctrl.StepOnce();
+    CHECK(r1.shot_processed && r1.shot_published, "Expected clean joined and published shot");
+
+    auto it_det = std::find(call_order.begin(), call_order.end(), "detect_balls");
+    auto it_plan = std::find(call_order.begin(), call_order.end(), "save_images_plan");
+    auto it_pub = std::find(call_order.begin(), call_order.end(), "publish_result");
+    auto it_post = std::find(call_order.begin(), call_order.end(), "save_images_post_publish");
+    CHECK(it_det != call_order.end() && it_plan != call_order.end() && it_det < it_plan && it_plan < it_pub,
+          "save_images planning must run AFTER detect_balls and BEFORE publish_result");
+    CHECK(it_pub != call_order.end() && it_post != call_order.end() && it_pub < it_post,
+          "save_images_post_publish must execute strictly AFTER publish_result");
+    CHECK(planned_ball_frames.size() == 1u && planned_ball_frames[0] == uint8_t{1},
+          "save_images must receive exact detected ball frame index {1} (omitting blank f0)");
+    CHECK(post_publish_ball_frames == planned_ball_frames,
+          "save_images_post_publish must receive identical detected ball frame indices");
+    CHECK(r1.processed_shot.has_value() && r1.processed_shot->images.size() == 4u &&
+          r1.processed_shot->images[0].find("_cam0_f1.jpg") != std::string::npos,
+          "Published shot images must start with ball-bearing cam0_f1.jpg and omit blank f0");
+
+    bool saw_timing_log = false;
+    for (const auto& msg : info_logs) {
+        if (msg.find("Board v4 joined shot ") != std::string::npos &&
+            msg.find("detect_ms=") != std::string::npos &&
+            msg.find("spin_ms=") != std::string::npos &&
+            msg.find("total_ms=") != std::string::npos) {
+            const auto ms = [&](const std::string& key) {
+                return std::stod(msg.substr(msg.find(key) + key.size()));
+            };
+            CHECK(detector_elapsed_ms >= 3.9 && ms("detect_ms=") >= detector_elapsed_ms - 0.1,
+                  "detect_ms must include both camera callbacks, in milliseconds");
+            const double until_post_ms = std::chrono::duration<double, std::milli>(before_post - before_step).count();
+            CHECK(ms("spin_ms=") == 0.0 && ms("total_ms=") >= ms("detect_ms=") &&
+                  ms("total_ms=") <= until_post_ms + 0.1,
+                  "No spin work expected; total must end before post-publish encoding");
+            saw_timing_log = true;
+            break;
+        }
+    }
+    CHECK(saw_timing_log, "Board v4 joined shot log must include detect_ms, spin_ms, and total_ms");
+    publish_available = false;
+    for (size_t pending = 1; pending <= 2; ++pending) {
+        now_ms += 3000;
+        const auto shot = ctrl.StepOnce();
+        CHECK(shot.shot_processed && !shot.shot_published && ctrl.PendingPublishCount() == pending,
+              "Two consecutive shots during an HTTP outage must both be retained for retry");
+    }
+    CHECK(std::count(call_order.begin(), call_order.end(), "save_images_post_publish") == 3,
+          "Each shot must have exactly one post-publish save");
+    publish_available = true;
+    ctrl.Stop();
+    CHECK(ctrl.ShotsPublished() == 3 && ctrl.PendingPublishCount() == 0, "Restore pending publishes without losing shots");
+}
+
 }  // namespace
 
 int main() {
@@ -11860,7 +12463,9 @@ int main() {
         std::cout << "[PASS] TestSw3VerticalRoiIntrinsicsBackendAndArchive\n";
         TestFirmwareV183ShotFramesTelemetryRoundTrip();
         std::cout << "[PASS] TestFirmwareV183ShotFramesTelemetryRoundTrip\n";
-        std::cout << "ALL 40 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW + RAW12-RG + NORM-DOG-G1G2 + MULTI-FRAME-PIV-BG-T2G1 + OPTION1A-PUTT + SW2 + SW3 + V183-TELEM REPLAY SUITES PASSED.\n";
+        TestMultiFrameShotHistoryCompositeAndTimingLog();
+        std::cout << "[PASS] TestMultiFrameShotHistoryCompositeAndTimingLog\n";
+        std::cout << "ALL 41 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW + RAW12-RG + NORM-DOG-G1G2 + MULTI-FRAME-PIV-BG-T2G1 + OPTION1A-PUTT + SW2 + SW3 + V183-TELEM + HISTORY-COMPOSITE REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

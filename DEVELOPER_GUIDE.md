@@ -236,7 +236,7 @@ PiTrac_V2/
 │   │                                                        gerber zip as sent to fab), project.db
 │   ├── IR_LED_Strobe/               separate J3 emitter PCB: 20 LED positions, middle 10 fitted
 │   ├── Mira220/                     Pi 5 camera, six-layer Rev C: KiCad 10, drawings, JLCPCB package
-│   ├── Mira220-4L/                  four-layer Rev E: CLA020-PCG clearance, no via-in-pad, separate fab files
+│   ├── Mira220-4L/                  four-layer Rev F: 38 mm square, 30 mm M3 pattern, CLA020-PCG, no via-in-pad
 │   ├── Calibration/                 camera-distortion procedure, ChArUco targets, session records
 │   ├── Stand/                       the stand: each part's position relative to the ball, why the
 │   │                                optimizer chose it, the check against the built CAD
@@ -1929,7 +1929,7 @@ slots at `0x1FE000` and `0x1FF000`, and the newest valid `seq` wins.
 | `cal_warm`, `cal_duty` | u8, float | `cal demod` | used to warn when the live duty differs from the calibration duty |
 | `telemetry[16]` | u32 ×16 | `cfg save`, and the firmware itself after 10 s in STANDBY (since 2026-10-19) | the halt telemetry, unless a warm reset kept its RAM mirror (`telemetry.h`) |
 | `telemetry_only` | u8 | the firmware: 1 when it wrote the record on a board that never had a `cfg save` | the `cfg` source label (`defaults + halt telemetry only`) |
-| `reserved[123]` | u8 | — | New fields are carved from here; **never grow the struct** |
+| `reserved[110]` | u8 | — | New fields are carved from here (carved down from 123 by `1.30` WP4 fields in `config_store.h:90`); **never grow the struct** |
 | `crc32` | u32 | `cfg save` | validity |
 
 ## Appendix C: Glossary

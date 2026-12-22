@@ -184,12 +184,14 @@ static bool config_available(void) {
     return s_state == SHOT_IDLE && !shot_sup_active_id();
 }
 
-// 1.72-B: Armed ch7 streaming acoustic backup tracker & grace countdown (O(1) BSS).
-static detect_mic_tracker_t s_mic_tracker;
-static detect_mic_stalta_t  s_mic_stalta;
-static detect_mic_onset_t   s_mic_onset;
-static bool                 s_mic_armed_latch;
-static uint64_t             s_mic_first_late_group;
+// 1.72-B / 1.85: Armed ch7 streaming acoustic tracker & live STA/LTA state (O(1) BSS).
+static detect_mic_tracker_t     s_mic_tracker;
+static detect_mic_stalta_t      s_mic_stalta;
+static detect_mic_stalta_live_t s_mic_stalta_live;
+static bool                     s_mic_only_use_stalta;
+static detect_mic_onset_t       s_mic_onset;
+static bool                     s_mic_armed_latch;
+static uint64_t                 s_mic_first_late_group;
 
 // 1.72-D: Hardware-synced live probe rate limiter & idle ch7 tap-to-wake tracker (O(1) BSS).
 static bool                 s_have_probe;
@@ -355,6 +357,21 @@ const char *shot_mic_backup_pat_name(shot_mic_backup_pat_t p) {
     return lookup_name((uint32_t)p, k, sizeof(k) / sizeof(k[0]), "?");
 }
 
+const char *shot_mic_det_name(shot_mic_det_t d) {
+    static const char *const k[] = { "auto", "tracker", "stalta" };
+    return lookup_name((uint32_t)d, k, sizeof(k) / sizeof(k[0]), "?");
+}
+
+static void ensure_proto_init(void);
+
+shot_mic_det_t shot_mic_det_effective(void) {
+    ensure_proto_init();
+    if (s_proto.mic_det == (uint8_t)SHOT_MIC_DET_STALTA)  return SHOT_MIC_DET_STALTA;
+    if (s_proto.mic_det == (uint8_t)SHOT_MIC_DET_TRACKER) return SHOT_MIC_DET_TRACKER;
+    return (s_cfg.mic_backup_pat == SHOT_MIC_PAT_PUTTER)
+         ? SHOT_MIC_DET_STALTA : SHOT_MIC_DET_TRACKER;
+}
+
 // ---------------------------------------------------------------------------
 // 1.73: Table-driven runtime-only prototyping parameters (zero flash schema
 // change, zero Core-0 stack buffers, strict range & paired-invariant guards).
@@ -404,6 +421,10 @@ static const shot_proto_t k_proto_default = {
     .piv_period_us    = STROBE_PIV_PERIOD_DEFAULT_US,
     .piv_fov_mm       = STROBE_PIV_FOV_DEFAULT_MM,
     .piv_pulse_us     = STROBE_PIV_PULSE_DEFAULT_US,
+    .piv_pair2_us     = 0u,
+    .mic_det          = (uint8_t)SHOT_MIC_DET_AUTO,
+    .mic_stalta_q8    = DETECT_MIC_STALTA_THR_Q8_DEFAULT,
+    .mic_stalta_min_dev = DETECT_MIC_STALTA_MIN_DEV_DEFAULT,
 };
 
 #define PF_DESC(nm, fld, ty, fl, lo_v, hi_v) \
@@ -453,6 +474,10 @@ static const shot_param_desc_t k_param_descs[] = {
     PF_DESC("piv_fov_mm",       piv_fov_mm,       SHOT_PT_U32,         SHOT_PF_PAT,150.0f,   600.0f),
     PF_DESC("piv_max_frames",   piv_max_frames,   SHOT_PT_U8,          SHOT_PF_PAT,  2.0f,    16.0f),
     PF_DESC("piv_pulse_us",     piv_pulse_us,     SHOT_PT_U32,         SHOT_PF_PAT,  5.0f,    40.0f),
+    PF_DESC("piv_pair2_us",     piv_pair2_us,     SHOT_PT_U16_ZERO_OR, SHOT_PF_PAT,1000.0f, 6000.0f),
+    PF_DESC("mic_det",          mic_det,          SHOT_PT_U8,          0u,           0.0f,     2.0f),
+    PF_DESC("mic_stalta_q8",    mic_stalta_q8,    SHOT_PT_U16,         0u,         384.0f,  8192.0f),
+    PF_DESC("mic_stalta_min_dev",mic_stalta_min_dev,SHOT_PT_U16,       0u,           8.0f,  2000.0f),
 };
 #undef PF_DESC
 
@@ -1003,7 +1028,7 @@ static void record_streaming_onset(uint64_t ref_us) {
     s_cur.mic_onset_lead_us = s_cur.mic.onset_lead_us = lead;
     s_cur.mic.valid        = true;
     s_cur.mic.onset_valid  = true;
-    s_cur.mic.conv_err     = s_mic_tracker.conv_err;
+    s_cur.mic.conv_err     = s_mic_only_use_stalta ? s_mic_stalta_live.conv_err : s_mic_tracker.conv_err;
     s_cur.mic.clipped      = s_mic_onset.clipped;
     s_cur.mic.baseline     = s_mic_onset.baseline;
     s_cur.mic.peak_dev     = s_mic_onset.peak_dev;
@@ -1032,11 +1057,22 @@ static void refine_shot_mic(const detect_shot_snap_t *snap, int64_t ref_age_us) 
 }
 
 static void init_armed_mic_tracker(void) {
+    ensure_proto_init();
     clear_mic_latch();
     s_armed_mic_had_overrun = false;
     detect_mic_stalta_init(&s_mic_stalta);
     memset(&s_cur.mic_stalta, 0, sizeof s_cur.mic_stalta);
-    if (s_cfg.mic_mode == SHOT_MIC_BACKUP || s_cfg.mic_mode == SHOT_MIC_ONLY) {
+    memset(&s_mic_stalta_live, 0, sizeof s_mic_stalta_live);
+    s_mic_only_use_stalta = (s_cfg.mic_mode == SHOT_MIC_ONLY &&
+                             shot_mic_det_effective() == SHOT_MIC_DET_STALTA);
+    if (s_mic_only_use_stalta) {
+        const detect_mic_stalta_live_cfg_t scfg = {
+            .thr_q8  = s_proto.mic_stalta_q8,
+            .min_dev = s_proto.mic_stalta_min_dev,
+        };
+        (void)detect_mic_stalta_live_init(&s_mic_stalta_live, &s_mic_stalta, &scfg);
+        memset(&s_mic_tracker, 0, sizeof s_mic_tracker);
+    } else if (s_cfg.mic_mode == SHOT_MIC_BACKUP || s_cfg.mic_mode == SHOT_MIC_ONLY) {
         const detect_mic_cfg_t mcfg = {
             .min_dev     = s_cfg.mic_min_dev,
             .rise_max_us = s_cfg.mic_rise_max_us,
@@ -1104,6 +1140,8 @@ void shot_init(void) {
     memset(&s_cur, 0, sizeof s_cur);
     memset(&s_mic_tracker, 0, sizeof s_mic_tracker);
     detect_mic_stalta_init(&s_mic_stalta);
+    memset(&s_mic_stalta_live, 0, sizeof s_mic_stalta_live);
+    s_mic_only_use_stalta = false;
     clear_mic_latch();
     s_have_probe          = false;
     s_last_probe_us       = 0u;
@@ -1173,6 +1211,7 @@ static void fill_multiframe_cfg(strobe_multiframe_cfg_t *c) {
     c->period_us  = s_proto.piv_period_us;
     c->fov_mm     = s_proto.piv_fov_mm;
     c->pulse_us   = s_proto.piv_pulse_us;
+    c->pair2_us   = s_proto.piv_pair2_us;
     c->max_frames = s_proto.piv_max_frames;
     c->bg_frame   = (s_proto.piv_bg_frame != 0u);
 }
@@ -1681,7 +1720,17 @@ void shot_mic_diag_status(shot_mic_diag_t *out) {
     if (!out) return;
     memset(out, 0, sizeof *out);
     out->grace_active = s_mic_armed_latch;
-    if (s_mic_tracker.initialized) {
+    if (s_mic_only_use_stalta && s_mic_stalta_live.initialized) {
+        out->ready         = s_mic_stalta_live.ready;
+        out->baseline      = (uint16_t)((s_mic_stalta.dc_q12 + 2048u) >> 12);
+        out->quiet_rms_x16 = s_mic_stalta_live.quiet_rms_x16;
+        out->thr_peak      = s_mic_stalta_live.cfg.min_dev;
+        out->thr_pre       = 0u;
+        out->last_peak_dev = s_mic_stalta_live.last_peak_dev;
+        out->max_dev       = s_mic_stalta_live.max_dev;
+        out->onsets        = s_mic_stalta_live.onsets;
+        out->slow_rejected = 0u;
+    } else if (s_mic_tracker.initialized) {
         out->ready         = s_mic_tracker.ready;
         out->baseline      = (uint16_t)((s_mic_tracker.dc_mean_q4 + 8u) / 16u);
         out->quiet_rms_x16 = s_mic_tracker.quiet_rms_q4;
@@ -1716,9 +1765,14 @@ static bool build_mic_backup_profile(shot_mic_backup_pat_t pat, strobe_profile_t
         ok = true;
     } else if (s_proto.piv_mode != 0u) {
         if (pat >= SHOT_MIC_PAT__COUNT) return false;
-        // Acoustic triggers have no measured speed, including MIC_PAT_PUTTER.
-        // Only the optical UPSTREAM_PUTTER selection uses the movie schedule.
-        ok = plan_piv_auto(true, 0.0f, out, &fp);
+        if (pat == SHOT_MIC_PAT_PUTTER) {
+            // 1.85 (FW-1): 12-frame slow-movie PIV putt profile (11+1 BG x 15 us).
+            strobe_multiframe_cfg_t mf;
+            fill_multiframe_cfg(&mf);
+            ok = (strobe_plan_multiframe_putter(&mf, out, &fp) == STROBE_PLAN_OK);
+        } else {
+            ok = plan_piv_auto(true, 0.0f, out, &fp);
+        }
     } else {
         switch (pat) {
         case SHOT_MIC_PAT_DRIVER:
@@ -2277,8 +2331,15 @@ static bool plan_interval_consistent_piv(const strobe_multiframe_cfg_t *mf,
     float v_extra_f1 = 0.0f, v_fast = 0.0f;
     strobe_multiframe_crossovers(mf->period_us, &v_extra_f1, &v_fast);
     const float lo = ref->speed_lo_mps, hi = ref->speed_hi_mps;
-    if ((lo < 7.0f && hi >= 7.0f) || (lo < v_extra_f1 && hi >= v_extra_f1) ||
-        (lo < v_fast && hi >= v_fast)) return false;
+    if (lo < 7.0f && hi >= 7.0f) return false;
+    // With pair2 enabled the extra f1 pulse is monotonic above 7 m/s.
+    // If the window admits it, a crossing necessarily changes count or
+    // pulse_frame_idx[2] below. If it cannot fit, there is no crossover.
+    if (mf->pair2_us == 0u) {
+        if ((lo < v_extra_f1 && hi >= v_extra_f1) || (lo < v_fast && hi >= v_fast)) {
+            return false;
+        }
+    }
     strobe_frame_plan_t probe_fp;
     for (unsigned i = 0u; i < 2u; ++i) {
         const strobe_profile_t *p = &s_iv_probe.profile;
@@ -2461,8 +2522,9 @@ static void step_analysing(void) {
                 return;
             }
             // Fixed PIV is the same driver schedule as the optical fallback;
-            // retain the requested club separately, not as an executed movie.
-            s_cur.profile_executed   = s_cur.frame_plan.frame_count > 1u
+            // retain the requested club separately, except slow-movie putter PIV.
+            s_cur.profile_executed   = (s_cur.frame_plan.frame_count > 1u &&
+                                        !(s_cur.frame_plan.flags & SHOT_FRAME_F_MOVIE_MODE))
                                      ? (uint8_t)SHOT_PROF_EXEC_UPSTREAM_DRIVER
                                      : mic_pat_to_prof_exec(s_cur.mic_backup_pat);
             s_cur.fallback_reason    = is_only ? (uint8_t)SHOT_FB_NONE
@@ -3453,9 +3515,13 @@ static void step_mic_only(bool settling, uint64_t now_s) {
     const bool strobe_ok = s_shot_live
                          ? (strobe_live_armed() && strobe_live_shot_hold_ok())
                          : (!strobe_live_armed() && strobe_dry_gate_ready());
-    if (beam_enabled()) s_beam_seen_on_armed = true;
+    if (beam_enabled()) {
+        s_beam_seen_on_armed = true;
+        beam_enable(false);
+        if (s_shot_live) strobe_live_disarm();
+    }
     if (!power_rails_ready() || fault_current() != FAULT_NONE || !strobe_ok ||
-        camera_busy() || camera_trigger_is_high() || beam_enabled() ||
+        camera_busy() || camera_trigger_is_high() || s_beam_seen_on_armed ||
         adc_engine_mode() != ADC_MODE_ARMED || !adc_ring_running()) {
         disarm_armed_to_idle(settling ? SHOT_DISARM_SETTLE_HOLD_LOST : SHOT_DISARM_ARMED_HOLD_LOST, 0u);
         return;
@@ -3484,7 +3550,12 @@ static void step_mic_only(bool settling, uint64_t now_s) {
                 disarm_armed_to_idle(SHOT_DISARM_ARMED_HW_ERR, 0u);
             } else if (batch.overrun) {
                 s_armed_mic_had_overrun = true;
-                detect_mic_tracker_note_overrun(&s_mic_tracker);
+                if (s_mic_only_use_stalta) {
+                    detect_mic_stalta_live_note_overrun(&s_mic_stalta_live, &s_mic_stalta);
+                } else {
+                    detect_mic_stalta_note_overrun(&s_mic_stalta);
+                    detect_mic_tracker_note_overrun(&s_mic_tracker);
+                }
             }
             return;
         }
@@ -3495,9 +3566,23 @@ static void step_mic_only(bool settling, uint64_t now_s) {
         const uint64_t t_ch7 = batch.t_first_min_us +
             (batch.t_first_max_us - batch.t_first_min_us) / 2u + 2u;
         if (settling) {
-            (void)detect_mic_tracker_feed_batch(&s_mic_tracker, s_snap_ch7, batch.count,
-                                                batch.first_group, t_ch7, batch.rate_hz, NULL);
-            if (s_mic_tracker.ready && (!s_shot_live || live_pacing_ready())) {
+            bool det_ready = false;
+            if (s_mic_only_use_stalta) {
+                (void)detect_mic_stalta_live_feed_batch(&s_mic_stalta_live, &s_mic_stalta,
+                                                        s_snap_ch7, batch.count,
+                                                        batch.first_group, t_ch7,
+                                                        batch.rate_hz, NULL);
+                // A queued batch may contain a transient after qualification.
+                // Check the quiet tail at the head of the stream before sync.
+                det_ready = s_mic_stalta_live.ready && !batch.more_pending;
+            } else {
+                detect_mic_stalta_feed_batch(&s_mic_stalta, s_snap_ch7, batch.count,
+                                             batch.first_group);
+                (void)detect_mic_tracker_feed_batch(&s_mic_tracker, s_snap_ch7, batch.count,
+                                                    batch.first_group, t_ch7, batch.rate_hz, NULL);
+                det_ready = s_mic_tracker.ready;
+            }
+            if (det_ready && (!s_shot_live || live_pacing_ready())) {
                 // The oldest warmup batch can qualify readiness with older
                 // DMA groups still queued. A pre-READY impact must not be
                 // accepted by the next ARMED pass.
@@ -3506,7 +3591,11 @@ static void step_mic_only(bool settling, uint64_t now_s) {
                     disarm_armed_to_idle(SHOT_DISARM_ARMED_HW_ERR, 0u);
                     return;
                 }
-                detect_mic_tracker_note_overrun(&s_mic_tracker); // retain quiet bias; require a new edge
+                detect_mic_stalta_live_arm_sync(s_mic_only_use_stalta ? &s_mic_stalta_live : NULL,
+                                                &s_mic_stalta);
+                if (!s_mic_only_use_stalta) {
+                    detect_mic_tracker_note_overrun(&s_mic_tracker); // retain quiet bias; require a new edge
+                }
                 const uint64_t wu_ms = (now_s >= s_phase_start_us)
                                      ? ((now_s - s_phase_start_us) / 1000ull) : 0u;
                 s_last_warmup_ms   = (wu_ms <= UINT32_MAX) ? (uint32_t)wu_ms : UINT32_MAX;
@@ -3519,11 +3608,32 @@ static void step_mic_only(bool settling, uint64_t now_s) {
             }
         } else {
             detect_mic_onset_t mon;
-            if (detect_mic_tracker_feed_batch(&s_mic_tracker, s_snap_ch7, batch.count,
-                                              batch.first_group, t_ch7, batch.rate_hz, &mon)) {
+            bool fired = false;
+            if (s_mic_only_use_stalta) {
+                fired = detect_mic_stalta_live_feed_batch(&s_mic_stalta_live, &s_mic_stalta,
+                                                          s_snap_ch7, batch.count,
+                                                          batch.first_group, t_ch7,
+                                                          batch.rate_hz, &mon);
+            } else {
+                detect_mic_stalta_feed_batch(&s_mic_stalta, s_snap_ch7, batch.count,
+                                             batch.first_group);
+                fired = detect_mic_tracker_feed_batch(&s_mic_tracker, s_snap_ch7, batch.count,
+                                                      batch.first_group, t_ch7, batch.rate_hz, &mon);
+            }
+            if (fired) {
                 const uint64_t now_m = time_us_64();
+                detect_mic_stalta_summary_t mic_sum;
+                // MIC_ONLY's reference edge is the decision at now_m, not
+                // the end of a possibly backlogged DMA batch. Use the same
+                // 8 us group clock as summarize(). The passive wire HIT stays
+                // at 3x even when a lower threshold caused the live trigger.
+                const uint64_t age_g = now_m > t_ch7 ? (now_m - t_ch7) / 8u : 0u;
+                const uint64_t last = (uint64_t)batch.count - 1u;
+                detect_mic_stalta_summarize(&s_mic_stalta, batch.first_group +
+                                            (age_g > last ? age_g : last), &mic_sum);
                 memset(&s_cur, 0, sizeof s_cur);
                 init_cur_provenance_defaults();
+                s_cur.mic_stalta = mic_sum;
                 s_mic_onset = mon;
                 record_streaming_onset(now_m);
                 clear_mic_latch();
@@ -3566,6 +3676,20 @@ void shot_step(void) {
     shot_sup_step();
     if (s_state != SHOT_ARMED || !pi_lines_allowed()) {
         gpio_put(PIN_SYSTEM_READY, 0);
+    }
+
+    // Keep the beam-off invariant after leaving the MIC_ONLY sampling loop,
+    // including dry camera handshakes (which have no live interlock).
+    if (shot_busy() && s_state != SHOT_LOGGING && s_cur.mic_only_triggered && beam_enabled()) {
+        beam_enable(false);
+        s_cur.evidence_flags |= SHOT_EV_BEAM_EVER_ON_ARMED;
+        if (s_state == SHOT_CAM_WAIT || s_state == SHOT_FIRING) stop_engines();
+        if (s_shot_live) {
+            strobe_live_burst_abort();
+            strobe_live_disarm();
+        }
+        end_shot(SHOT_END_ABORTED);
+        return;
     }
 
     switch (s_state) {
