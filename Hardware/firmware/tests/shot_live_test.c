@@ -15051,6 +15051,277 @@ static bool v182_roi_piv_period_cli_interval_and_slow_putt(void) {
     return true;
 }
 
+static uint64_t g_v183_click_t0_us = 0u;
+static uint16_t synth_v183_soft_click_ch7(uint64_t t_us) {
+    const uint64_t idx = t_us / 8u;
+    const uint16_t quiet = (uint16_t)(2048u + ((idx & 1u) ? 1u : 0u) - ((idx & 1u) ? 0u : 1u));
+    if (g_v183_click_t0_us != 0u &&
+        t_us >= g_v183_click_t0_us && t_us < g_v183_click_t0_us + 512u) {
+        return (uint16_t)(2048u + ((idx & 1u) ? 11u : 0u) - ((idx & 1u) ? 0u : 11u));
+    }
+    return quiet;
+}
+
+// One actual pre-fall sample; a much louder rail during quiet confirmation
+// must not replace it, even when emission comes in a different batch.
+static unsigned g_v183_post_fall_samples;
+static uint16_t synth_v183_fall_ch7(uint64_t t_us) {
+    const uint64_t fall = g_v175_bimodal_t0_us + g_v175_bimodal_dur_us;
+    if (t_us >= fall + 8u) {
+        g_v183_post_fall_samples++;
+        return 4095u;
+    }
+    return (t_us < fall && t_us + 8u >= fall) ? 2176u : 2048u;
+}
+
+// 1.83: Calibrated Schmitt-speed PIV fallback (750 <= cmp_transit_us < 5000 us),
+//       boundary retention (< 750 us fast whiff -> UPSTREAM_DRIVER, OBSERVED_CLIPPED &
+//       piv_mode=0 unchanged), refine_reject_mask + reject_peak_dev + passive SHOT_MIC_LOG
+//       ~224 ms STA/LTA packed into LINK_SHOT_FRAMES[35..47] without firing mic backup.
+static bool v183_schmitt_cmp_piv_fallback_and_passive_stalta_wire(void) {
+    uint8_t rsp[LINK_MAX_PAYLOAD];
+
+    // 1. piv_mode=1 + SHORT + KNOWN_CLEAN + DQ_NO_CROSSING at cmp_transit_us ~= 4064 us (~14.4 m/s):
+    //    schedules multi-frame PIV (SHOT_PROF_EXEC_SHORT, used_fallback=true, SPEED_INVALID,
+    //    frame_count >= 4) instead of 2-frame UPSTREAM_DRIVER; LINK_SHOT_FRAMES[35..36, 46..47]
+    //    carry NOT_UNIMODAL and reject_peak_dev > 0 while adc_peak == 0.
+    {
+        g_legacy_1frame = false;
+        reset_all(true);
+        g_path_mm = 37.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(shot_proto()->piv_mode == 1u);
+        CHECK(arm_live_and_settle());
+
+        inject_bimodal_pass(4064u, 1200u, false);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+
+        const shot_result_t *r0 = NULL;
+        // Complete the planned multi-frame PIV schedule cleanly (Phase A + optional Phase B)
+        const uint32_t cmp_est = 4064u;
+        const float v_exp = (1.584f * 37.0f * 1000.0f) / (float)cmp_est;
+        strobe_multiframe_cfg_t mf; strobe_multiframe_cfg_default(&mf);
+        strobe_profile_t exp_prof; strobe_frame_plan_t exp_fp;
+        CHECK(strobe_plan_multiframe(v_exp, &mf, &exp_prof, &exp_fp) == STROBE_PLAN_OK);
+        CHECK(exp_fp.frame_count >= 4u);
+        strobe_watch_plan_t wp;
+        CHECK(strobe_live_watch_plan(exp_prof.t_rise_us, exp_prof.width_us, exp_prof.gap_us,
+                                     exp_prof.count, strobe_profile_duration_us(&exp_prof),
+                                     STROBE_LIVE_WATCH_MAX_US, &wp));
+        if (wp.full_burst) {
+            g_sm[1][0].tx = 0u;
+            CHECK(complete_live_profile_from_cam_wait(&exp_prof, WAVE_HEALTHY));
+        } else {
+            CHECK(v180_movie_from_cam_wait(&exp_prof, &exp_fp, &wp));
+        }
+        r0 = shot_last_ref();
+        CHECK(r0 && r0->end == SHOT_END_FIRED && r0->strobe.live_fired);
+        CHECK(!r0->refined.speed_valid && (r0->refined.quality & DQ_NO_CROSSING) != 0u);
+        CHECK(r0->refined.sat_history == DETECT_SAT_HIST_KNOWN_CLEAN);
+        CHECK(r0->refined.adc_peak == 0u);
+        CHECK((r0->refined.refine_reject_mask & DETECT_REJ_NOT_UNIMODAL) != 0u);
+        CHECK(r0->refined.reject_peak_dev >= 1100u);
+        CHECK(r0->det_ev.cmp_transit_us >= 3950u && r0->det_ev.cmp_transit_us <= 4150u);
+        CHECK(r0->used_fallback && r0->lut_bin == STROBE_LUT_NO_BIN);
+        CHECK(r0->profile_requested == SHOT_PROF_REQ_SHORT &&
+              r0->profile_executed == SHOT_PROF_EXEC_SHORT &&
+              r0->fallback_reason == SHOT_FB_SPEED_INVALID);
+        CHECK(r0->frame_plan.frame_count >= 4u);
+        CHECK((r0->frame_plan.flags & SHOT_FRAME_F_MOVIE_MODE) != 0u);
+
+        CHECK(link_proto_handle(LINK_SHOT_FRAMES, NULL, 0u, rsp, sizeof rsp) == LINK_SHOT_FRAMES_BYTES);
+        CHECK(u16_le(&rsp[35]) == r0->refined.refine_reject_mask &&
+              (u16_le(&rsp[35]) & DETECT_REJ_NOT_UNIMODAL) != 0u);
+        CHECK(u16_le(&rsp[46]) == r0->refined.reject_peak_dev && u16_le(&rsp[46]) >= 1100u);
+    }
+
+    // 2. Boundary: cmp_transit_us ~= 317 us (< 750 us fast whiff) with piv_mode=1
+    //    MUST still route to SHOT_PROF_EXEC_UPSTREAM_DRIVER (fixed 2-frame PIV + BG = 3 frames)!
+    {
+        g_legacy_1frame = false;
+        reset_all(true);
+        g_path_mm = 37.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+
+        inject_bimodal_pass(317u, 1200u, false);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+        strobe_multiframe_cfg_t mf; strobe_multiframe_cfg_default(&mf);
+        strobe_profile_t fixed_prof; strobe_frame_plan_t fixed_fp;
+        CHECK(strobe_plan_multiframe_fixed(&mf, &fixed_prof, &fixed_fp) == STROBE_PLAN_OK);
+        g_sm[1][0].tx = 0u;
+        CHECK(complete_live_profile_from_cam_wait(&fixed_prof, WAVE_HEALTHY));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->used_fallback);
+        CHECK(r->det_ev.cmp_transit_us >= 250u && r->det_ev.cmp_transit_us < 750u);
+        CHECK(r->profile_executed == SHOT_PROF_EXEC_UPSTREAM_DRIVER &&
+              r->fallback_reason == SHOT_FB_SPEED_INVALID &&
+              r->frame_plan.frame_count == 3u && r->frame_plan.strobe_frames == 2u);
+    }
+
+    // 2b. Split confirmation (256 us vs 160 us service steps), exact 8 us
+    // lead on the sample grid, 128 * 16 * 256 / 512 = 1024 Q8.
+    {
+        g_legacy_1frame = false;
+        reset_all(true);
+        g_path_mm = 37.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        cfg.mic_mode = SHOT_MIC_LOG;
+        cfg.mic_diag = true;
+        cfg.quiet_us = 256u;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+        for (int i = 0; i < 40; i++) {
+            sim_advance_us(1000u);
+            pitrac_service();
+        }
+        g_v183_post_fall_samples = 0u;
+        g_armed_ch7_fn = synth_v183_fall_ch7;
+        inject_bimodal_pass(317u, 1200u, false);
+        g_armed_ch7_fn = NULL;
+        CHECK(g_v183_post_fall_samples >= 32u);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+        strobe_multiframe_cfg_t mf; strobe_multiframe_cfg_default(&mf);
+        strobe_profile_t prof; strobe_frame_plan_t fp;
+        CHECK(strobe_plan_multiframe_fixed(&mf, &prof, &fp) == STROBE_PLAN_OK);
+        g_sm[1][0].tx = 0u;
+        CHECK(complete_live_profile_from_cam_wait(&prof, WAVE_HEALTHY));
+        CHECK(link_proto_handle(LINK_SHOT_FRAMES, NULL, 0u, rsp, sizeof rsp) == LINK_SHOT_FRAMES_BYTES);
+        CHECK(u16_le(&rsp[37]) == 1024u && u16_le(&rsp[39]) == 128u);
+        CHECK(u32_le(&rsp[41]) == 8u);
+        CHECK(rsp[45] == (DETECT_MIC_STALTA_F_WARMED | DETECT_MIC_STALTA_F_HIT));
+    }
+
+    // 3. Passive SHOT_MIC_LOG with soft 11-count 0.5 ms click at ~120 ms pre-t_fall:
+    //    populates LINK_SHOT_FRAMES[37..45] (WARMED|HIT, stalta_q8 >= 768, peak_dev >= 10,
+    //    lead_us ~= 120 ms) WITHOUT firing any acoustic backup trigger!
+    {
+        g_legacy_1frame = false;
+        reset_all(true);
+        g_path_mm = 37.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        cfg.mic_mode     = SHOT_MIC_LOG;
+        cfg.mic_diag     = true;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+
+        g_v183_click_t0_us = 0u;
+        g_armed_ch7_fn     = synth_v183_soft_click_ch7;
+        // Warm up STA/LTA for > 40 ms (> 4096 groups @ 125 ksps) while armed
+        for (int i = 0; i < 45; i++) {
+            sim_advance_us(1000u);
+            pitrac_service();
+        }
+        CHECK(shot_state() == SHOT_ARMED);
+        // Inject soft 11-count 0.5 ms click, wait ~120 ms -> MUST stay SHOT_ARMED (passive only!)
+        g_v183_click_t0_us = g_ring_sim_us + 200u;
+        for (int i = 0; i < 118; i++) {
+            sim_advance_us(1000u);
+            pitrac_service();
+            CHECK(shot_state() == SHOT_ARMED);
+        }
+        // Now trigger a clean optical ball pass (~120 ms after the click)
+        inject_ball_pass_ex(25.0f, 1800.0);
+        g_armed_ch7_fn     = NULL;
+        g_v183_click_t0_us = 0u;
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+        strobe_multiframe_cfg_t mf; strobe_multiframe_cfg_default(&mf);
+        strobe_profile_t exp_prof; strobe_frame_plan_t exp_fp;
+        CHECK(strobe_plan_multiframe(25.0f, &mf, &exp_prof, &exp_fp) == STROBE_PLAN_OK);
+        g_sm[1][0].tx = 0u;
+        CHECK(complete_live_profile_from_cam_wait(&exp_prof, WAVE_HEALTHY));
+
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && !r->mic_backup_triggered && !r->mic_only_triggered);
+        CHECK(r->trigger_source == SHOT_TRIG_SRC_OPTICAL &&
+              r->mic_decision == SHOT_MIC_DEC_DIAG_LOG_ONLY);
+        CHECK(r->refined.refine_reject_mask == 0u && r->refined.reject_peak_dev == 0u);
+        CHECK(link_proto_handle(LINK_SHOT_FRAMES, NULL, 0u, rsp, sizeof rsp) == LINK_SHOT_FRAMES_BYTES);
+        const uint16_t rej_m  = u16_le(&rsp[35]);
+        const uint16_t q8     = u16_le(&rsp[37]);
+        const uint16_t pdev   = u16_le(&rsp[39]);
+        const int32_t  lead   = (int32_t)u32_le(&rsp[41]);
+        const uint8_t  mflags = rsp[45];
+        const uint16_t rpk    = u16_le(&rsp[46]);
+        CHECK(rej_m == 0u && rpk == 0u);
+        CHECK(q8 >= DETECT_MIC_STALTA_HIT_Q8);
+        CHECK(pdev >= 10u && pdev <= 12u);
+        CHECK(lead >= 115000 && lead <= 126000);
+        CHECK((mflags & (DETECT_MIC_STALTA_F_WARMED | DETECT_MIC_STALTA_F_HIT)) ==
+              (DETECT_MIC_STALTA_F_WARMED | DETECT_MIC_STALTA_F_HIT));
+    }
+
+    // 4. OBSERVED_CLIPPED at cmp_transit_us ~= 4064 us still uses UPSTREAM_DRIVER (Review 06),
+    //    and piv_mode=0 at cmp_transit_us ~= 4064 us still uses legacy 1-frame UPSTREAM_DRIVER.
+    {
+        g_legacy_1frame = false;
+        reset_all(true);
+        g_path_mm = 37.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        cfg.mic_mode     = SHOT_MIC_OFF;
+        cfg.mic_diag     = false;
+        shot_set_cfg(&cfg);
+        CHECK(arm_live_and_settle());
+
+        inject_bimodal_pass(4064u, 4500u, false);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+        strobe_multiframe_cfg_t mf; strobe_multiframe_cfg_default(&mf);
+        strobe_profile_t fixed_prof; strobe_frame_plan_t fixed_fp;
+        CHECK(strobe_plan_multiframe_fixed(&mf, &fixed_prof, &fixed_fp) == STROBE_PLAN_OK);
+        g_sm[1][0].tx = 0u;
+        CHECK(complete_live_profile_from_cam_wait(&fixed_prof, WAVE_HEALTHY));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->used_fallback);
+        CHECK(r->profile_executed == SHOT_PROF_EXEC_UPSTREAM_DRIVER &&
+              r->fallback_reason == SHOT_FB_SATURATED_CLIP);
+        CHECK(link_proto_handle(LINK_SHOT_FRAMES, NULL, 0u, rsp, sizeof rsp) == LINK_SHOT_FRAMES_BYTES);
+        // SHOT_MIC_OFF leaves STA/LTA bytes [37..45] all zero
+        for (size_t i = 37u; i <= 45u; i++) CHECK(rsp[i] == 0u);
+    }
+
+    {
+        g_legacy_1frame = true;
+        reset_all(true);
+        g_path_mm = 37.0f;
+        CHECK(arm_and_prove_live_gate(93u));
+        shot_cfg_t cfg; shot_cfg_default(&cfg);
+        cfg.pattern_mode = STROBE_PAT_SHORT;
+        shot_set_cfg(&cfg);
+        CHECK(shot_proto()->piv_mode == 0u);
+        CHECK(arm_live_and_settle());
+
+        inject_bimodal_pass(4064u, 1200u, false);
+        pitrac_service();
+        CHECK(pump_ring_wait_to_cam_wait());
+        strobe_profile_t drv;
+        CHECK(strobe_build_upstream(STROBE_UPSTREAM_DRIVER, STROBE_D8_PULSE0_US, &drv) == STROBE_BURST_OK);
+        CHECK(complete_live_profile_from_cam_wait(&drv, WAVE_HEALTHY));
+        const shot_result_t *r = shot_last_ref();
+        CHECK(r && r->end == SHOT_END_FIRED && r->used_fallback && r->pulses_fired == 8u);
+        CHECK(r->profile_executed == SHOT_PROF_EXEC_UPSTREAM_DRIVER &&
+              r->fallback_reason == SHOT_FB_SPEED_INVALID);
+    }
+
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -15173,6 +15444,7 @@ int main(int argc, char **argv) {
         TEST(v180_mic_backup_fixed),
         TEST(v181_short_nonclipped_putt_and_15us_width),
         TEST(v182_roi_piv_period_cli_interval_and_slow_putt),
+        TEST(v183_schmitt_cmp_piv_fallback_and_passive_stalta_wire),
 #undef TEST
     };
     if (argc == 2) {

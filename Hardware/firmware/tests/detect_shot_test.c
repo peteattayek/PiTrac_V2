@@ -4010,6 +4010,245 @@ static bool v182_retained_half_height(void) {
     return v182_gaussian_edge(350u, 1351.0);
 }
 
+// 1.83 Task 2: Self-diagnosing refine_reject_mask + reject_peak_dev while keeping
+// out.adc_peak == 0 on DQ_NO_CROSSING returns and both fields 0 on clean refinement.
+static bool v183_refine_reject_mask_and_peak_dev(void) {
+    static uint16_t buf[2048];
+    const uint32_t rate_hz = 125000u;
+    const uint16_t base    = 100u;
+
+    // 1. Clean Gaussian -> DQ_OK, refine_reject_mask == 0, reject_peak_dev == 0
+    {
+        for (size_t k = 0u; k < 2048u; k++) {
+            const double d = ((double)k - 300.0) / 40.0;
+            buf[k] = (uint16_t)(base + (uint16_t)llround(1200.0 * exp(-0.5 * d * d)));
+        }
+        const detect_shot_snap_t snap = {
+            .ch5 = buf, .len = 2048u, .rate_hz = rate_hz, .decim = 1u,
+        };
+        detect_shot_refined_t r;
+        const uint16_t q = detect_shot_refine(&snap, 800u, 1u, 2000u, 37.0f, &r);
+        CHECK(q == DQ_OK && r.speed_valid && r.adc_peak == 1200u);
+        CHECK(r.refine_reject_mask == 0u && r.reject_peak_dev == 0u);
+    }
+
+    // 2. Bimodal valley -> DQ_NO_CROSSING, NOT_UNIMODAL set, adc_peak == 0, reject_peak_dev > 0
+    {
+        for (size_t k = 0u; k < 2048u; k++) {
+            const double d1 = ((double)k - 250.0) / 22.0;
+            const double d2 = ((double)k - 350.0) / 22.0;
+            double v = (double)base + 1100.0 * (exp(-0.5 * d1 * d1) + exp(-0.5 * d2 * d2));
+            if (k >= 230u && k <= 370u && v < (double)(base + 200u)) v = (double)(base + 200u);
+            buf[k] = (uint16_t)llround(v);
+        }
+        const detect_shot_snap_t snap = {
+            .ch5 = buf, .len = 2048u, .rate_hz = rate_hz, .decim = 1u,
+        };
+        detect_shot_refined_t r;
+        const uint16_t q = detect_shot_refine(&snap, 1600u, 1u, 1800u, 37.0f, &r);
+        CHECK((q & DQ_NO_CROSSING) != 0u && !r.speed_valid && r.adc_peak == 0u);
+        CHECK((r.refine_reject_mask & DETECT_REJ_NOT_UNIMODAL) != 0u);
+        CHECK(r.reject_peak_dev >= 1050u && r.reject_peak_dev <= 1250u);
+    }
+
+    // 3. Two disjoint eligible excursions in feasible fall band -> ELIG_MULTI set
+    {
+        for (size_t k = 0u; k < 2048u; k++) {
+            const double d1 = ((double)k - 220.0) / 8.0;
+            const double d2 = ((double)k - 300.0) / 8.0;
+            const double a1 = 900.0 * exp(-0.5 * d1 * d1);
+            const double a2 = 1350.0 * exp(-0.5 * d2 * d2);
+            buf[k] = (uint16_t)(base + (uint16_t)llround(a1 + a2));
+        }
+        const detect_shot_snap_t snap = {
+            .ch5 = buf, .len = 2048u, .rate_hz = rate_hz, .decim = 1u,
+        };
+        detect_shot_refined_t r;
+        // age_us = 2000 -> k_fall = 250; cmp_transit_us = 2000 -> n_span = 250
+        // fall band = [250 - 50, 250 + 100] = [200, 350] covers both falling edges!
+        const uint16_t q = detect_shot_refine(&snap, 2000u, 1u, 2000u, 37.0f, &r);
+        CHECK((q & DQ_NO_CROSSING) != 0u && !r.speed_valid && r.adc_peak == 0u);
+        CHECK((r.refine_reject_mask & DETECT_REJ_ELIG_MULTI) != 0u);
+        CHECK(r.reject_peak_dev >= 1300u && r.reject_peak_dev <= 1400u);
+    }
+
+    // 4. Flat shelf on falling flank + long tail -> F_FLAT and/or TAIL_LIM set
+    {
+        for (size_t k = 0u; k < 2048u; k++) buf[k] = base;
+        for (size_t k = 0u; k < 2048u; k++) {
+            double v = (double)base;
+            if (k >= 120u && k < 230u) {
+                // Slow linear skirt on falling (newer) side -> long tail & flat flank
+                v = (double)base + 60.0 + 480.0 * ((double)(k - 120u) / 110.0);
+            } else if (k >= 230u && k < 270u) {
+                // Horizontal mid-flank shelf around ~55% height -> F_FLAT
+                v = (double)base + 540.0;
+            } else if (k >= 270u && k <= 360u) {
+                const double d = ((double)k - 310.0) / 18.0;
+                v = (double)base + 1100.0 * exp(-0.5 * d * d);
+                if (k < 290u && v < (double)(base + 540u)) v = (double)(base + 540u);
+            }
+            buf[k] = (uint16_t)llround(v);
+        }
+        const detect_shot_snap_t snap = {
+            .ch5 = buf, .len = 2048u, .rate_hz = rate_hz, .decim = 1u,
+        };
+        detect_shot_refined_t r;
+        const uint16_t q = detect_shot_refine(&snap, 1600u, 1u, 1800u, 37.0f, &r);
+        CHECK((q & DQ_NO_CROSSING) != 0u && !r.speed_valid && r.adc_peak == 0u);
+        CHECK((r.refine_reject_mask & (DETECT_REJ_F_FLAT | DETECT_REJ_R_FLAT | DETECT_REJ_TAIL_LIM)) != 0u);
+        CHECK(r.reject_peak_dev >= 1050u && r.reject_peak_dev <= 1150u);
+    }
+
+    // 5. Flat baseline (zero excursions) -> ELIG_ZERO set, reject_peak_dev == 0
+    {
+        for (size_t k = 0u; k < 2048u; k++) buf[k] = base;
+        const detect_shot_snap_t snap = {
+            .ch5 = buf, .len = 2048u, .rate_hz = rate_hz, .decim = 1u,
+        };
+        detect_shot_refined_t r;
+        const uint16_t q = detect_shot_refine(&snap, 1000u, 1u, 2000u, 37.0f, &r);
+        CHECK((q & DQ_NO_CROSSING) != 0u && !r.speed_valid && r.adc_peak == 0u);
+        CHECK(r.refine_reject_mask == DETECT_REJ_ELIG_ZERO && r.reject_peak_dev == 0u);
+    }
+
+    return true;
+}
+
+// 1.83 Task 3: Passive ~224 ms streaming O(1) causal STA/LTA + peak latch.
+static bool v183_mic_stalta_click_quiet_and_expiry(void) {
+    detect_mic_stalta_t st;
+    detect_mic_stalta_summary_t sum;
+    uint16_t chunk[256];
+
+    detect_mic_stalta_init(&st);
+
+    // 1. Before warmup (< 4096 samples): !WARMED, stalta_q8 == 0, lead_us == 0
+    for (size_t i = 0u; i < 256u; i++) chunk[i] = (uint16_t)(2048u + ((i & 1u) ? 1u : 0u) - ((i & 1u) ? 0u : 1u));
+    for (uint64_t g = 0u; g < 2048u; g += 256u) {
+        detect_mic_stalta_feed_batch(&st, chunk, 256u, g);
+    }
+    detect_mic_stalta_summarize(&st, 2047u, &sum);
+    CHECK((sum.flags & DETECT_MIC_STALTA_F_WARMED) == 0u);
+    CHECK((sum.flags & DETECT_MIC_STALTA_F_HIT) == 0u);
+    CHECK(sum.stalta_q8 == 0u && sum.lead_us == 0 && sum.peak_dev >= 1u && sum.peak_dev <= 2u);
+
+    // 2. Complete warmup (reach 4096+ samples) with stationary +/-1 count noise -> stays quiet (< 768)
+    for (uint64_t g = 2048u; g < 10240u; g += 256u) {
+        detect_mic_stalta_feed_batch(&st, chunk, 256u, g);
+    }
+    detect_mic_stalta_summarize(&st, 10239u, &sum);
+    CHECK((sum.flags & DETECT_MIC_STALTA_F_WARMED) != 0u);
+    CHECK((sum.flags & DETECT_MIC_STALTA_F_HIT) == 0u);
+    CHECK((sum.flags & (DETECT_MIC_STALTA_F_CLIPPED | DETECT_MIC_STALTA_F_OVERRUN)) == 0u);
+    CHECK(sum.stalta_q8 > 0u && sum.stalta_q8 < DETECT_MIC_STALTA_HIT_Q8);
+    CHECK(sum.peak_dev >= 1u && sum.peak_dev <= 2u);
+
+    // 3. Soft 11-count 0.5 ms (64-sample) click at g = 10240..10303, then 120 ms (15000 groups) quiet
+    {
+        uint16_t click_buf[256];
+        for (size_t i = 0u; i < 256u; i++) {
+            if (i < 64u) click_buf[i] = (uint16_t)(2048u + ((i & 1u) ? 11u : 0u) - ((i & 1u) ? 0u : 11u));
+            else         click_buf[i] = chunk[i];
+        }
+        detect_mic_stalta_feed_batch(&st, click_buf, 256u, 10240u);
+        for (uint64_t g = 10496u; g < 25344u; g += 256u) {
+            detect_mic_stalta_feed_batch(&st, chunk, 256u, g);
+        }
+        const uint64_t fall_g = 10240u + 15000u; // 120.0 ms after click onset
+        detect_mic_stalta_summarize(&st, fall_g, &sum);
+        CHECK((sum.flags & (DETECT_MIC_STALTA_F_WARMED | DETECT_MIC_STALTA_F_HIT)) ==
+              (DETECT_MIC_STALTA_F_WARMED | DETECT_MIC_STALTA_F_HIT));
+        CHECK(sum.stalta_q8 >= DETECT_MIC_STALTA_HIT_Q8);
+        CHECK(sum.peak_dev == 11u);
+        // Peak STA lands near end of the 64-sample (512 us) click -> lead_us ~= 119,500 us
+        CHECK(sum.lead_us >= 119000 && sum.lead_us <= 120500);
+    }
+
+    // 4. Advance > 256 ms (~265 ms = 33,280 groups) of quiet +/-1 noise -> click expires cleanly!
+    for (uint64_t g = 25344u; g < 43520u; g += 256u) {
+        detect_mic_stalta_feed_batch(&st, chunk, 256u, g);
+    }
+    detect_mic_stalta_summarize(&st, 43519u, &sum);
+    CHECK((sum.flags & DETECT_MIC_STALTA_F_WARMED) != 0u);
+    CHECK((sum.flags & DETECT_MIC_STALTA_F_HIT) == 0u);
+    CHECK(sum.stalta_q8 < DETECT_MIC_STALTA_HIT_Q8 && sum.peak_dev == 1u);
+
+    // 5. Verify bit-15 skip, clipped flag (4095), overrun flag, and causal lead_us.
+    {
+        detect_mic_stalta_note_overrun(&st);
+        uint16_t post_buf[256];
+        for (size_t i = 0u; i < 256u; i++) post_buf[i] = chunk[i];
+        post_buf[10] = (uint16_t)(4095u | 0x8000u); // bit-15 conv_err MUST be skipped (not clipped!)
+        detect_mic_stalta_feed_batch(&st, post_buf, 256u, 43520u);
+        detect_mic_stalta_summarize(&st, 43775u, &sum);
+        CHECK((sum.flags & DETECT_MIC_STALTA_F_OVERRUN) != 0u);
+        CHECK((sum.flags & DETECT_MIC_STALTA_F_CLIPPED) == 0u);
+        CHECK(sum.peak_dev == 1u);
+
+        // A post-fall clip cannot be the winning latch for a pre-impact window.
+        for (size_t i = 20u; i < 84u; i++) post_buf[i] = 4095u;
+        detect_mic_stalta_feed_batch(&st, post_buf, 256u, 43776u);
+        detect_mic_stalta_summarize(&st, 43780u, &sum);
+        CHECK((sum.flags & (DETECT_MIC_STALTA_F_CLIPPED | DETECT_MIC_STALTA_F_HIT)) == 0u);
+        CHECK(sum.lead_us >= 0 && sum.peak_dev <= 1u);
+        detect_mic_stalta_summarize(&st, 44031u, &sum);
+        CHECK((sum.flags & (DETECT_MIC_STALTA_F_WARMED | DETECT_MIC_STALTA_F_HIT |
+                            DETECT_MIC_STALTA_F_CLIPPED | DETECT_MIC_STALTA_F_OVERRUN)) ==
+              (DETECT_MIC_STALTA_F_WARMED | DETECT_MIC_STALTA_F_HIT |
+               DETECT_MIC_STALTA_F_CLIPPED | DETECT_MIC_STALTA_F_OVERRUN));
+        CHECK(sum.lead_us > 0 && sum.peak_dev >= 2046u);
+    }
+
+    // 6. One rail sample just before group low-word and epoch rollovers.
+    // With a quiet DC of 2048 the denominator floor is 512: 2048*16*256/512.
+    const uint64_t hit = (1ull << 32) - 100u;
+    const uint16_t rail = 0u;
+    for (size_t i = 0u; i < 256u; i++) chunk[i] = 2048u;
+    detect_mic_stalta_init(&st);
+    for (uint64_t g = hit - 4096u; g < hit; g += 256u)
+        detect_mic_stalta_feed_batch(&st, chunk, 256u, g);
+    detect_mic_stalta_note_overrun(&st);
+    detect_mic_stalta_feed_batch(&st, &rail, 1u, hit);
+    detect_mic_stalta_summarize(&st, hit, &sum);
+    CHECK(sum.flags == 0x0fu && sum.peak_dev == 2048u && sum.stalta_q8 == 16384u && sum.lead_us == 0);
+    for (uint64_t g = hit + 1u; g < hit + 28000u; ) {
+        const size_t n = (hit + 28000u - g > 256u) ? 256u : (size_t)(hit + 28000u - g);
+        detect_mic_stalta_feed_batch(&st, chunk, n, g);
+        g += n;
+    }
+    detect_mic_stalta_summarize(&st, hit + 27999u, &sum);
+    CHECK(sum.flags == 0x0fu && sum.peak_dev == 2048u && sum.lead_us == 223992);
+    detect_mic_stalta_feed_batch(&st, chunk, 1u, hit + 28000u);
+    detect_mic_stalta_summarize(&st, hit + 28000u, &sum);
+    CHECK(!(sum.flags & (DETECT_MIC_STALTA_F_CLIPPED | DETECT_MIC_STALTA_F_OVERRUN)));
+    CHECK(sum.peak_dev == 0u && sum.stalta_q8 < 16384u && sum.lead_us < 224000);
+
+    // Even completely invalid epochs must retire old latches before modulo reuse.
+    for (size_t i = 0u; i < 256u; i++) chunk[i] = 0x8fffu;
+    for (uint64_t g = hit + 28001u; g <= hit + 65536u; g += 256u)
+        detect_mic_stalta_feed_batch(&st, chunk, 256u, g);
+    detect_mic_stalta_summarize(&st, hit + 65536u, &sum);
+    CHECK(sum.flags == DETECT_MIC_STALTA_F_WARMED && sum.stalta_q8 == 0u && sum.peak_dev == 0u);
+
+    // 7. Frozen for exactly 4096 high samples; slow updates resume on sample 4097.
+    detect_mic_stalta_init(&st);
+    for (size_t i = 0u; i < 256u; i++) chunk[i] = 2048u;
+    for (uint64_t g = 0u; g < 4096u; g += 256u)
+        detect_mic_stalta_feed_batch(&st, chunk, 256u, g);
+    for (size_t i = 0u; i < 256u; i++) chunk[i] = 4095u;
+    for (uint64_t g = 4096u; g < 8192u; g += 256u) {
+        detect_mic_stalta_feed_batch(&st, chunk, 256u, g);
+        CHECK(st.dc_q12 == (2048u << 12) && st.lta_q16 == 0u);
+    }
+    detect_mic_stalta_feed_batch(&st, chunk, 1u, 8192u);
+    CHECK(st.dc_q12 == (2048u << 12) + 2047u && st.lta_q16 == 2047u * 16u);
+    detect_mic_stalta_summarize(&st, 8192u, &sum);
+    CHECK(sum.stalta_q8 == UINT16_MAX);
+
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -4053,6 +4292,8 @@ int main(int argc, char **argv) {
         TEST(v182_quiet_ripple),
         TEST(v182_compact_tail),
         TEST(v182_retained_half_height),
+        TEST(v183_refine_reject_mask_and_peak_dev),
+        TEST(v183_mic_stalta_click_quiet_and_expiry),
 #undef TEST
     };
     if (argc == 2) {

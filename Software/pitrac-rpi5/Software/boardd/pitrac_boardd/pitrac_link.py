@@ -169,7 +169,7 @@ SUP_SIMPLE_FMT = '<BBII'
 SUP_CONFIRM_FMT = '<BBBBIIIHBB'
 SHOT_EXT_FMT = '<BBIIIIIBBBBHBBBBHHHHHIIIIIHHBBBBBB'
 SHOT_EXT_BYTES = struct.calcsize(SHOT_EXT_FMT)
-SHOT_FRAMES_FMT = '<BBIIBBBBHH8sIIB13s'
+SHOT_FRAMES_FMT = '<BBIIBBBBHH8sIIBHHHiBH'
 SHOT_FRAMES_BYTES = struct.calcsize(SHOT_FRAMES_FMT)
 SUP_OP_BEGIN, SUP_OP_CAL_DONE, SUP_OP_CONFIRM, SUP_OP_HEARTBEAT, SUP_OP_CANCEL = 1, 2, 3, 4, 5
 SHOT_F_TEST, SHOT_F_SPEED_VALID, SHOT_F_FALLBACK, SHOT_F_LIVE, SHOT_F_LATE, SHOT_F_UNCERTAIN = (
@@ -1027,7 +1027,8 @@ class Link:
             raise LinkError('shot-frames length %d != %d' % (len(r), SHOT_FRAMES_BYTES))
         (st, frames_ver, boot_id, seq, frame_count, strobe_frames, flags, n_pulses,
          frame_gap_us, frame_period_us, pulse_nibbles, hold0_us, hold_rest_us,
-         bg_idx, _res) = struct.unpack_from(SHOT_FRAMES_FMT, r)
+         bg_idx, refine_reject_mask, mic_stalta_q8, mic_200ms_peak_dev,
+         mic_200ms_lead_us, mic_200ms_flags, reject_peak_dev) = struct.unpack_from(SHOT_FRAMES_FMT, r)
         if st != 0:
             raise LinkError('shot-frames status %s' % err_name(st))
         if frames_ver != SHOT_FRAMES_VERSION:
@@ -1076,6 +1077,12 @@ class Link:
             'hold0_us': hold0_us,
             'hold_rest_us': hold_rest_us,
             'bg_frame_index': None if bg_idx == SHOT_FRAMES_NO_BG else bg_idx,
+            'refine_reject_mask': int(refine_reject_mask),
+            'mic_stalta_q8': int(mic_stalta_q8),
+            'mic_200ms_peak_dev': int(mic_200ms_peak_dev),
+            'mic_200ms_lead_us': int(mic_200ms_lead_us),
+            'mic_200ms_flags': int(mic_200ms_flags),
+            'reject_peak_dev': int(reject_peak_dev),
         }
 
     def upd_status(self, stop=None):

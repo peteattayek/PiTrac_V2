@@ -186,6 +186,7 @@ static bool config_available(void) {
 
 // 1.72-B: Armed ch7 streaming acoustic backup tracker & grace countdown (O(1) BSS).
 static detect_mic_tracker_t s_mic_tracker;
+static detect_mic_stalta_t  s_mic_stalta;
 static detect_mic_onset_t   s_mic_onset;
 static bool                 s_mic_armed_latch;
 static uint64_t             s_mic_first_late_group;
@@ -1033,6 +1034,8 @@ static void refine_shot_mic(const detect_shot_snap_t *snap, int64_t ref_age_us) 
 static void init_armed_mic_tracker(void) {
     clear_mic_latch();
     s_armed_mic_had_overrun = false;
+    detect_mic_stalta_init(&s_mic_stalta);
+    memset(&s_cur.mic_stalta, 0, sizeof s_cur.mic_stalta);
     if (s_cfg.mic_mode == SHOT_MIC_BACKUP || s_cfg.mic_mode == SHOT_MIC_ONLY) {
         const detect_mic_cfg_t mcfg = {
             .min_dev     = s_cfg.mic_min_dev,
@@ -1100,6 +1103,7 @@ void shot_init(void) {
     memset(&s_ch5_cursor, 0, sizeof s_ch5_cursor);
     memset(&s_cur, 0, sizeof s_cur);
     memset(&s_mic_tracker, 0, sizeof s_mic_tracker);
+    detect_mic_stalta_init(&s_mic_stalta);
     clear_mic_latch();
     s_have_probe          = false;
     s_last_probe_us       = 0u;
@@ -2610,6 +2614,12 @@ static void step_analysing(void) {
                                              s_cfg.pattern_mode == STROBE_PAT_SHORT &&
                                              s_cur.det_ev.cmp_transit_us >= 5000u);
                     const float path_mm = detect_path_mm();
+                    const bool short_cmp_piv = (!win_clip && !short_slow &&
+                                                s_proto.piv_mode != 0u &&
+                                                s_cfg.pattern_mode == STROBE_PAT_SHORT &&
+                                                s_cur.det_ev.cmp_transit_us >= 750u &&
+                                                s_cur.det_ev.cmp_transit_us < 5000u &&
+                                                path_mm > 0.0f);
                     if ((win_clip || short_slow) &&
                         s_cur.det_ev.cmp_transit_us > 0u &&
                         path_mm > 0.0f) {
@@ -2628,11 +2638,22 @@ static void step_analysing(void) {
                             v_cmp_putt = v_cmp < STROBE_PIV_V_MIN_MPS ? STROBE_PIV_V_MIN_MPS : v_cmp;
                         }
                     }
-                    if (short_slow && !low_putt) {
-                        // 1.75/1.80/1.81 (FW-2): Non-clipped slow wedge-chip fallback in SHORT mode
-                        // (also keeps SHORT @ 10 m/s for path<=0 or < 0.4*putter_vmin slow drift).
+                    if ((short_slow || short_cmp_piv) && !low_putt) {
+                        // 1.75/1.80/1.81 (FW-2) + 1.83: Non-clipped SHORT fallback:
+                        // - cmp_transit_us >= 5 ms: slow wedge-chip @ 10 m/s;
+                        // - 750 <= cmp_transit_us < 5000 us (piv_mode=1): calibrated
+                        //   k_schmitt = 1.584 speed-adaptive PIV clamped to [10, 80] m/s.
                         bool chip_ok = false;
-                        if (s_proto.piv_mode != 0u) {
+                        if (short_cmp_piv) {
+                            float v_cmp_fast = (1.584f * path_mm * 1000.0f) /
+                                               (float)s_cur.det_ev.cmp_transit_us;
+                            if (isfinite(v_cmp_fast)) {
+                                if (v_cmp_fast < 10.0f) v_cmp_fast = 10.0f;
+                                else if (v_cmp_fast > 80.0f) v_cmp_fast = 80.0f;
+                                chip_ok = plan_piv_auto(false, v_cmp_fast,
+                                                        &s_cur.profile, &s_cur.frame_plan);
+                            }
+                        } else if (s_proto.piv_mode != 0u) {
                             chip_ok = plan_piv_auto(false, 10.0f, &s_cur.profile, &s_cur.frame_plan);
                         } else {
                             shot_fill_pattern_cfg(&s_pat_cfg, STROBE_PAT_SHORT);
@@ -3749,7 +3770,8 @@ void shot_step(void) {
             uint16_t *dst = (s_diag_armed_batch == &s_snap_ch5[0])
                           ? &s_snap_ch5[SHOT_LIVE_SETTLE_WIN_SAMPLES] : &s_snap_ch5[0];
             const bool want_mic_backup = (s_cfg.mic_mode == SHOT_MIC_BACKUP);
-            uint16_t *ch7_dst = want_mic_backup ? s_snap_ch7 : NULL;
+            const bool want_mic_stream = (s_cfg.mic_mode != SHOT_MIC_OFF);
+            uint16_t *ch7_dst = want_mic_stream ? s_snap_ch7 : NULL;
             const bool read_ok = adc_armed_read_ch5_ch7_since(
                 &s_ch5_cursor, dst, ch7_dst, SHOT_LIVE_SETTLE_WIN_SAMPLES, &batch);
             if (!read_ok) {
@@ -3757,6 +3779,9 @@ void shot_step(void) {
                     disarm_armed_to_idle(SHOT_DISARM_ARMED_HW_ERR, s_adc_fsm.base_code);
                 } else if (batch.overrun || batch.conv_err) {
                     detect_adc_note_overrun(&s_adc_fsm);
+                    if (want_mic_stream) {
+                        detect_mic_stalta_note_overrun(&s_mic_stalta);
+                    }
                     if (want_mic_backup) {
                         // Missing ch5 evidence cannot certify an optical miss.
                         s_armed_mic_had_overrun = true;
@@ -3788,10 +3813,38 @@ void shot_step(void) {
                 }
             }
             detect_shot_event_t ev;
+            // After a prolonged outage no old latch is in range. Use the
+            // full cursor before feeding ch5 so even an epoch-tag wrap during
+            // the outage cannot resurrect old mic evidence.
+            if (want_mic_stream && !s_adc_fsm.have_prev && s_adc_fsm.overruns &&
+                batch.first_group - s_adc_fsm.expected_group >= DETECT_MIC_STALTA_LOOKBACK_G) {
+                detect_mic_stalta_init(&s_mic_stalta);
+                detect_mic_stalta_note_overrun(&s_mic_stalta);
+            }
+            size_t consumed = 0u;
             const detect_adc_step_t step = detect_adc_feed_batch(
                 &s_adc_fsm, dst, batch.count,
                 batch.first_group, batch.t_first_min_us, batch.t_first_max_us,
-                batch.rate_hz, &ev, NULL);
+                batch.rate_hz, &ev, &consumed);
+            if (want_mic_stream && consumed > 0u) {
+                // Quiet confirmation can span batches, restart in the deadband,
+                // or merge a re-crossing. Snapshot on each candidate's last
+                // actual falling group, not at confirmation or from a wall-clock
+                // bracket. A candidate lasts < 65536 groups even at max settings.
+                const size_t fall = (uint16_t)(s_adc_fsm.last_fall_group_lo - batch.first_group);
+                size_t fed = 0u;
+                if ((step == DSHOT_ADC_EMITTED || s_adc_fsm.state == DSHOT_ADC_QUIET_WAIT) &&
+                    fall < consumed) {
+                    fed = fall + 1u;
+                    detect_mic_stalta_feed_batch(&s_mic_stalta, ch7_dst, fed, batch.first_group);
+                    // s_cur is unused while SHOT_ARMED; stage pre-fall summary in place (0 B extra BSS).
+                    detect_mic_stalta_summarize(&s_mic_stalta, batch.first_group + fall, &s_cur.mic_stalta);
+                }
+                if (fed < consumed && step == DSHOT_ADC_NONE) {
+                    detect_mic_stalta_feed_batch(&s_mic_stalta, ch7_dst + fed, consumed - fed,
+                                                 batch.first_group + fed);
+                }
+            }
             if (step == DSHOT_ADC_DRIFT_FAULT) {
                 // Owner-confirmed 1.70 drift policy (HPF_HOLD only): cleanly disarm to SHOT_IDLE.
                 disarm_armed_to_idle(SHOT_DISARM_ARMED_DRIFT_FAULT, s_adc_fsm.base_code);
@@ -3802,8 +3855,10 @@ void shot_step(void) {
                 // Optical pass began before expiry (possibly finished after).
                 const uint64_t now_opt = time_us_64();
                 const bool had_mic = s_mic_armed_latch;
+                const detect_mic_stalta_summary_t mic_at_fall = s_cur.mic_stalta;
                 memset(&s_cur, 0, sizeof s_cur);
                 init_cur_provenance_defaults();
+                if (want_mic_stream) s_cur.mic_stalta = mic_at_fall;
                 if (had_mic && s_mic_onset.onset_group < s_adc_fsm.expected_group) {
                     record_streaming_onset(ev.t_last_fall_est_us);
                 }

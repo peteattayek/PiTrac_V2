@@ -575,11 +575,14 @@ target_link_libraries(pitrac
 #       WINDOW_CLIP_PUTTER) and trim multi-frame < 4 m/s putter pulse width 25 -> 15 us.
 # 1.82: Pre-edge rolling quiet ch5 baseline retention across slow transits (> 25 ms)
 #       and ROI-ready piv_period_us floor (4500 us) with dynamic PIV crossovers.
+# 1.83: Calibrated Schmitt-speed PIV fallback (750 <= cmp_transit_us < 5000 us),
+#       self-diagnosing refine_reject_mask + reject_peak_dev, passive ~224 ms
+#       O(1) streaming causal ch7 STA/LTA + peak latch, and LINK_SHOT_FRAMES[35..47].
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 82)
+set(PITRAC_FW_VERSION_MINOR 83)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # 4-bit Quad-SPI 0xEB continuous-read XIP on RP2354B internal W25Q16JV flash

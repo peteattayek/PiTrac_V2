@@ -474,9 +474,15 @@ static size_t shot_frames_rsp(uint8_t *r) {
         r[18u + (k >> 1)] |= (uint8_t)(fidx << ((k & 1u) * 4u));
     }
     n = 26u;
-    n = put32(r, n, h0);              // [26..29]
-    n = put32(r, n, hr);              // [30..33]
-    (void)put8(r, n, bg);             // [34]; [35..47] already zeroed
+    n = put32(r, n, h0);                                // [26..29]
+    n = put32(r, n, hr);                                // [30..33]
+    n = put8(r,  n, bg);                                // [34]
+    n = put16(r, n, s->refined.refine_reject_mask);     // [35..36]
+    n = put16(r, n, s->mic_stalta.stalta_q8);           // [37..38]
+    n = put16(r, n, s->mic_stalta.peak_dev);            // [39..40]
+    n = put32(r, n, (uint32_t)s->mic_stalta.lead_us);   // [41..44]
+    n = put8(r,  n, s->mic_stalta.flags);               // [45]
+    (void)put16(r, n, s->refined.reject_peak_dev);      // [46..47]
     return LINK_SHOT_FRAMES_BYTES;
 }
 

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CERN-OHL-S-2.0 -->
 <!-- Copyright (C) 2026 PiTrac contributors -->
 
-# Mira220 Rev B - Raspberry Pi 5 camera
+# Mira220 Rev C - Raspberry Pi 5 camera
 
 **Prototype for quotation, not an approved production build.** This is a new
 50 x 50 mm, six-layer board with **all 88 parts on top**. The back carries
@@ -10,10 +10,18 @@ global-shutter sensor, two CSI-2 data lanes and a separate 1.8 V trigger port.
 The existing PiTrac camera tests used other hardware; this PCB has not been
 fabricated or bench-tested.
 
-Use the **Rev B files together**. J1, X1, power sequencing and the sensor
-bypass layout have changed. Do not order Rev B with a Rev A BOM or CPL.
+For the lower-cost **four-layer** layout with no via-in-pad and clearance
+for the Commonlands CLA020-PCG, see [Mira220-4L Rev E](../Mira220-4L/README.md).
+Its holder fit does not apply to this layout. Use each revision's own
+Gerbers, CPL and via treatment. Rev C still requires filled and capped vias.
 
-| Purpose | Rev B files |
+**Rev C uses the standard 0.30 mm drill option.** All 213 vias have 0.45 mm
+lands and pass through all six layers. None are on the sensor balls. This
+removes the small-via charges in the [quote comparison](#quoting-at-jlcpcb)
+without changing the Rev B circuit, BOM, connectors or optical datum.
+**Use the new Gerbers and CPL together:** R13, C31 and C17 moved.
+
+| Purpose | Rev C files |
 | --- | --- |
 | Edit in KiCad 10 | [Project](Mira220.kicad_pro), [schematic](Mira220.kicad_sch), [PCB](Mira220.kicad_pcb), [design rules](Mira220.kicad_dru) |
 | Review | [A2 schematic](exports/Mira220-schematic.pdf), [two-page A3 assembly drawing](exports/Mira220-assembly.pdf), [top rendering](exports/Mira220-top.png) |
@@ -27,7 +35,7 @@ snapshot on 2026-12-21 listed all 21 coded lines for Economic PCBA. S1 is
 the only unmatched line and **must be fitted**. Counts are distinct part
 numbers / placements per board:
 
-| Economic PCBA | Rev A | Rev B |
+| Economic PCBA | Rev A | Rev B and C |
 | --- | ---: | ---: |
 | Basic | 5 / 43 | 13 / 71 |
 | Confirmed Preferred Extended | 0 / 0 | 0 / 0 |
@@ -70,50 +78,106 @@ Estimated USD **per module**, using each part's tier at fitted quantity
 times board count. The last two columns include the $3 per paid MPN
 spread over that batch. Savings use unrounded values.
 
-| Boards | A catalog parts | B catalog parts | B parts + feeders | Reduction vs A incl. feeders |
+| Boards | A catalog parts | B/C catalog parts | B/C parts + feeders | Reduction vs A incl. feeders |
 | ---: | ---: | ---: | ---: | ---: |
 | 5 | $9.50 | $4.36 | $9.16 | $9.94 |
 | 10 | $8.15 | $3.95 | $6.35 | $6.61 |
 | 30, U4 alternate | $7.28 | $4.15 | $4.95 | $3.93 |
 
 This is **not** an assembled-board quote. A uses listed pricing even for
-its unavailable U1 and omits its unmatched X1; B includes X1. Both omit
+its unavailable U1 and omits its unmatched X1; B and C include X1. All omit
 S1. As a scale check, the [WA sensor](https://www.digikey.com/en/products/detail/ams-osram-ag/MIRA220-2QM1WA-500U-FT-SE/21700153)
 alone was listed at about $35.06 each at ten by DigiKey, not by JLCPCB.
 Allow separately for minimum quantities, attrition, PCB/POFV, setup,
-stencil, placement, X-ray, freight and taxes. B adds 16 solder joints
+stencil, placement, X-ray, freight and taxes. B and C add 16 solder joints over A
 (about $0.03/board at $0.0016/joint). At ten, J1 alone drops from $1.91
 to $0.13; U4-U6 together save another $2.59 per board.
 
 ## Quoting at JLCPCB
 
-Select **Economic PCBA, top only**, single PCB, six-layer FR-4, nominal
-1.60 mm, green solder mask, white legend, **ENIG**, 1 oz outer and 0.5 oz
-inner copper. The [Economic options](https://jlcpcb.com/capabilities/pcb-assembly-capabilities)
-list 2-30 assembled pieces for this six-layer combination, a standard stack
-and ENIG, **not OSP**. All passives meet the imperial 0402 minimum:
-54 x 0402 (1005 metric) and 23 x 0603 (1608 metric). S1 is exactly at the
-0.50 mm BGA pitch limit. Meeting these dimensions does not guarantee a quote.
+**Start with the Rev C ZIP, not a repeat order of Rev B.** On the
+[quote form](https://cart.jlcpcb.com/quote), verify **Single PCB**, 50 x 50 mm,
+six-layer FR-4, 1.60 mm, green mask, white legend, 1 oz outer and 0.5 oz
+inner copper. Use the following settings:
+
+| Option | Rev C selection |
+| --- | --- |
+| Material | **FR4 TG135** |
+| Surface Finish | **ENIG, 1 microinch** |
+| Specify Stackup | Yes, `JLC06161H-3313` |
+| Via Covering | **Epoxy Filled & Capped** |
+| Min via hole size/diameter | **`0.3mm/(0.4/0.45mm)`** |
+| Electrical test | Flying probe, fully test |
+| Advanced Options > 4-Wire Kelvin Test | **No** |
+| PCB Assembly | **Economic > Top Side**, 2-30 pieces |
+
+**When requoting**, changing just the via option can leave TG155 and
+four-wire testing selected. Reset both as above, then wait for the charge
+breakdown to refresh. The [drilling table](https://jlcpcb.com/capabilities/pcb-capabilities)
+puts 0.30 mm drills on 0.45 mm lands outside the small-via surcharge.
+Do not select that option for **Rev B**: its plated drills really are 0.20 mm.
+
+**If Economic is disabled, check Surface Finish first.** The form can
+default to OSP. Select ENIG and wait for the price to refresh.
+The [Economic options](https://jlcpcb.com/capabilities/pcb-assembly-capabilities)
+list only 1.60 mm, green, ENIG, 2-30 pieces for six layers. OSP is not
+listed for four-layer Economic either. This is not a missing Gerber layer.
+Rev C also needs ENIG for its **0.20 mm BGA lands** under JLCPCB's
+[fabrication rules](https://jlcpcb.com/capabilities/pcb-capabilities),
+even if assembly changes to Standard. All passives meet the imperial
+0402 minimum: 54 x 0402 (1005 metric) and 23 x 0603 (1608 metric).
+S1 is exactly at the 0.50 mm BGA pitch limit. Meeting these dimensions
+does not guarantee acceptance.
 
 **Send these fabrication notes with the ZIP.** The drill file alone does not
 specify via treatment.
 
 ```text
-Mira220 B, 50 x 50 mm, 6L 1.60 mm green ENIG, top SMT only.
+Mira220 C, 50 x 50 mm, 6L 1.60 mm green ENIG, top SMT only.
 Target JLC06161H-3313. Confirm 100 ohm differential on L1/L2 and L6/L5.
-222 plated mechanical THROUGH vias L1-L6, 0.20 mm drill, 0.35/0.40 mm lands.
+213 plated mechanical THROUGH vias L1-L6, 0.30 mm drill, 0.45 mm lands.
 Epoxy fill, planarize and copper cap ALL vias (POFV). No open or tent-only
 via-in-pad, blind/buried vias, microvias or HDI. Six mounting holes are NPTH.
-S1 CSP-87: 0.50 pitch, 0.35 copper, 0.20 mask-defined openings, 0.20 nominal
-paste, all diameters in mm. Preserve mask openings. 44 vias in S1 lands.
+S1 CSP-87: 0.50 pitch, 0.20 copper, 0.20 mask, 0.20 nominal paste, in mm.
+Keep 1:1 LDI mask; no expansion. No vias on S1 lands. Keep 0.10 mm escapes.
 Confirm stencil release, optical handling, underfill, reflow and X-ray.
 Fit all 88 parts including S1 WA. Hold for review before substitutions or CAM changes.
 ```
 
 JLCPCB [advertises POFV on six layers](https://jlcpcb.com/news/free-via-in-pad-6-20-layer-pcbs-pofv).
-The smallest via lands meet its [drill + 0.15 mm rule](https://jlcpcb.com/help/article/via-in-pad-pofv-guide).
-Confirm the actual process and any small-via, extended-part, fixture or
-inspection charges. Do not downgrade to solder-mask plugging to reduce cost.
+All via lands meet its [drill + 0.15 mm rule](https://jlcpcb.com/help/article/via-in-pad-pofv-guide).
+**Keep POFV:** 138 via centers are still in other fitted components' lands.
+Do not substitute tenting or solder-mask plugging. Confirm the actual
+process and any parts, fixture or inspection charges.
+
+### Bare-board savings
+
+The initial **Calculated Price** is for the selected PCB quantity, not one
+assembled camera. These are **blank-form estimates** in USD (2026-12-21),
+not CAM approval or pricing of the uploaded design. Both use ENIG,
+the specified stack, regular lead time and no paid impedance test.
+Parts, assembly, freight, taxes and coupons are excluded.
+
+| Bare PCBs | Rev B lot | Rev C lot | Rev C per PCB | Lot saving | ENIG included per lot |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 5 | $85.83 | **$48.90** | $9.78 | **$36.93** | $16.90 |
+| 10 | $101.66 | **$64.20** | $6.42 | **$37.46** | $17.20 |
+| 30 | $100.61 | **$61.00** | $2.03 | **$39.61** | $18.30 |
+
+At five, Rev C was $32.00 plus $16.90 ENIG. Rev B's **minimum via size
+($16.85), material upgrade ($3.37) and Kelvin test ($16.71)** disappeared.
+Via covering was $0. Recheck the tiers: 30 was cheaper than 10 in this
+snapshot. Confirm impedance before manufacture; a paid tolerance/test
+can change the price.
+
+**OSP is not a drop-in alternative.** Earlier Rev B comparisons showed
+$38.93 for five OSP boards at 50 x 50 mm with a $2 base offer, versus
+$69.45 for five at the Standard assembly minimum of 70 x 70 mm. Neither
+was a quote for the actual panel or for Rev C's 0.20 mm sensor lands.
+At [published rates](https://jlcpcb.com/help/article/pcb-assembly-price),
+setup, stencil and the 21 catalog feeders cost $65.90 on Standard versus
+$34.27 on Economic (eight paid feeders), a $31.63 difference per batch
+before S1 or fixtures.
 
 ### Resolve before releasing the order
 
@@ -130,8 +194,9 @@ inspection charges. Do not downgrade to solder-mask plugging to reduce cost.
    includes a measured reflow example near 260 deg C on p. 8, not approval
    for every profile. Confirm time and peak at J1, J2, X1 and S1. S1's
    **package-body** limit is 260 deg C, three reflows maximum.
-3. **Qualify the CSP process.** Confirm mask registration, flat caps and paste
-   transfer. The [stencil area ratio](https://jlcpcb.com/blog/design-guidelines-for-industry-standard-stencils)
+3. **Qualify the CSP process.** Require approval of the 0.20 mm copper lands,
+   1:1 LDI mask registration, flat caps and paste transfer. The
+   [stencil area ratio](https://jlcpcb.com/blog/design-guidelines-for-industry-standard-stencils)
    for a circular opening is diameter / (4 x thickness). At 0.20 mm diameter
    it is only 0.50 for a 100 um stencil; 75 um would give 0.667. Ask for a
    qualified stencil/paste process, not a blind increase in aperture size.
@@ -169,8 +234,9 @@ in the CPL rather than the native (25.00, 46.70) anchor. Check the assembler's
 library orientation and pickup points against the numbered pads.
 
 S1's maximum body is 5.4726 x 5.4698 mm, maximum package height 0.7995 mm.
-The closest passive land starts 3.77 mm from the optical center, at least
-1.03 mm from the maximum package envelope. The nearest fitted land is
+The closest passive land starts 3.875 mm from the optical center. All
+other fitted lands clear the maximum S1 body by at least 1.055 mm.
+The nearest fitted land is
 2.84 mm from each M2 hole center. These are **not** guaranteed screw-head or
 lens-holder clearances. Provide relief for 0402 and 0603 parts around S1.
 Check the actual holder, spacers, lens and focus without loading the glass.
@@ -330,16 +396,25 @@ dielectric without checking the 100 ohm differential geometry.
 | L6 / B.Cu | 0.0350 | Signals, no assembly | - |
 
 The modeled materials including mask total 1.5584 mm; order **1.60 mm
-nominal**. Rev B uses common, continuous reference planes rather than the
+nominal**. Rev C uses common, continuous reference planes rather than the
 datasheet's suggested analog/digital ground split to avoid interrupting the
 CSI-2 returns. Check noise and image quality on hardware.
 
-All six CSI-2 conductors measure **20.8073 mm planar length** each in the
-Gerbers, with two L1-L6 transitions per conductor, 0.125 mm width and 0.220 mm
-nominal edge gap in coupled runs. L2 and L5 are the adjacent references.
-The estimated differential impedance is about 97-103 ohms depending on the
-finished material and copper. Neither planar matching nor that estimate
-constitutes a measured impedance or signal-integrity test.
+**Sensor escape:** Rev B put 44 vias directly on S1 balls. Rev C routes
+between the balls to the central vacancies and the perimeter instead.
+The 0.20 mm copper and paste diameters match the supplied reference plots.
+At 0.50 mm pitch this leaves a 0.30 mm channel: a 0.10 mm track plus
+0.10 mm on each side. Rev C uses **0.20 mm 1:1 LDI mask openings**, not
+the reference's 0.30 mm openings, to keep clearance to the adjacent
+tracks. See the [top copper detail on page 2](exports/Mira220-assembly.pdf).
+
+All six CSI-2 conductors measure **21.9206 mm planar length** each in the
+Gerbers, with two L1-L6 transitions per conductor. Coupled runs use
+0.125 mm width and 0.220 mm nominal edge gap. D0+/-, D1- and CLK- use
+short 0.100 mm sections on L1 at S1 (longest 1.865 mm or less).
+L2 and L5 are the adjacent ground references. The estimated 97-103 ohms
+is for the nominal coupled geometry, not the launches, bends or vias.
+Neither planar matching nor that estimate is a signal-integrity test.
 
 ## First article checks
 
@@ -378,24 +453,25 @@ constitutes a measured impedance or signal-integrity test.
 - KiCad 10.0.4 reported zero ERC and DRC violations, unconnected items and
   schematic parity issues. All 87 ball positions and 13 vacancies were
   compared to DS000642 Table 40, and 321 distinct schematic pin connections
-  to the PCB. Sampled CSI-2 centerlines had reference copper outside their
-  own via clearances. The [custom rules](Mira220.kicad_dru) prohibit blind,
-  buried and microvias and limit intra-pair skew to 0.10 mm.
+  to the PCB. All 321 pin assignments match Rev B. The sampled centerlines
+  and both edges of the CSI-2 and CLK_IN traces had ground copper outside
+  their own via clearances. The [custom rules](Mira220.kicad_dru) prohibit
+  blind, buried and microvias and limit intra-pair skew to 0.10 mm.
+  The project minimum via drill and land are now 0.30 and 0.45 mm.
 - The ZIP was checked against the saved board: six copper layers, six fills,
-  387 tracks, both masks and legends, top paste only (316 apertures), outline
-  and two metric drill files. There are 139 vias on 0.35 mm lands and 83 on
-  0.40 mm lands. The minimum nominal annulus is 0.075 mm, drill wall spacing
-  0.30 mm, foreign drill-to-plane clearance 0.20 mm and mask web 0.20 mm.
+  547 track segments, both masks and legends, top paste only (316 apertures),
+  outline and two metric drill files. The sole plated tool is `T1C0.300`;
+  all 213 centers match the copper exactly. Nominal annulus is 0.075 mm,
+  minimum wall spacing 0.2515 mm, drill wall to unrelated copper at least
+  0.20 mm and minimum mask web 0.20 mm. S1 openings clear unrelated
+  tracks by at least 0.10 mm.
   The minimum plotted legend stroke is 0.15 mm; text height is at least 1 mm.
-  All six CSI routes and their transitions are unchanged from Rev A.
   The smallest inter-component passive land gap is 0.36 mm; see the
   [SMT spacing table](https://jlcpcb.com/help/article/minimum-spacing-for-smd-components).
 - When replotting, use the auxiliary origin for plots, drills and placement.
-  Preserve all **87 circular 0.200 mm mask and paste openings** over S1's
-  0.350 mm copper lands. Automatic mask-web merging is off to keep the
-  openings circular. KiCad 10.0.4 emitted `BGAPad,CuDef`; the ZIP corrects
-  only that X2 attribute to `BGAPad,SMDef` on the aperture used solely by S1.
-  The plotted geometry is unchanged.
+  Preserve all **87 circular 0.200 mm S1 lands, mask and paste openings**.
+  Automatic mask-web merging is off. The ZIP contains the 14 unmodified
+  KiCad plots and drills; keep the native `BGAPad,CuDef` X2 attribute.
 - For [JLCPCB assembly exports](https://jlcpcb.com/help/article/how-to-generate-the-bom-and-centroid-file-from-kicad),
   expand BOM ranges, preserve S1, apply the J1/J2 body centers above,
   and check that BOM and CPL list the same 88 parts. Do not populate H1-H6,

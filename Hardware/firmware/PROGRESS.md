@@ -11625,6 +11625,12 @@ firmware/
 
 ## 10. Next session — start here
 
+> ### 2026-12-21 — Phase 2 (`1600×1000` @ `8,350 µs` / `120 fps` PIV) LIVE PASS + `fallback_reason=3` Root Cause
+>
+> - **Live state:** Board 5 **`FW 1.82`** (Partition A, `IDLE`, `fault_code=0`, `beam_duty=25%`), `pitrac2` configured at **`1600×1000`** (`cam0_roi_y=80, cam1_roi_y=80` in `/etc/pitrac/hardware-profile.conf`), active dataset `dataset_midb200_182_roi1000_v1` (`tag=midb200_182_roi1000`), `pitrac-lm` stopped.
+> - **Phase 2 (`1600×1000`, `8,350 µs` / `120 fps`) LIVE PASS (`q35–q46`):** **`12/12` published**, `0` drops/faults/clips, **`8.349 ± 0.004 ms`** (`cam1`) / **`8.349 ± 0.009 ms`** (`cam0`), epipolar Sampson **`0.837 px` med / `1.120 px` RMS** (`0.0 px` relative `VSTART`/ROI error vs full-frame `0.701 px` med on rig `afb3d0f2`), **`9/12` spin (`5/5` at `≥ 40 mph`)**. Phase 2b (`1600×900` @ `7,550 µs` / `132 fps` PIV) logged in `BURNDOWN.md` as queued bench test.
+> - **`fallback_reason = 3` (`SHOT_FB_SPEED_INVALID`, `dq = 2 = DQ_NO_CROSSING`) root cause (`q40`, `q41`, `q45`):** Exited at `detect_shot.c:1765` (`eligible_count != 1 || ambiguous`) before writing `adc_peak`/`adc_asym_q8`, and `shot.c:2609` discarded `cmp_transit_us < 5000 µs` into fixed 2-frame driver burst `{0, 850 | 1250, 2550, 4350} µs` (overlapping `32 mph` wedges `q40`/`q41` → `spin_source = ""`). Both queued for **`FW 1.83`**.
+
 > ### 2026-12-21 — FW `1.82` + Pi `SW-2` / `SW-3` / `SW-4` + Patched `mira220.ko` LIVE on Board 5 (`pitrac2`, `MidB200` rig)
 >
 > **Board 5 (`UID 6093584a7790419d`, assembled launch monitor on `pitrac2`):** **LIVE & BOUGHT on FW `1.82` (`Dec 20 2026 15:29:15`, deployed via UART OTA `2026-12-21`, TBYB bought itself) in Partition A (`0x002000`, prior `1.81` in Partition B `0x100000`), `boot_session_id = 1956368531`, `boots = 27`, cleanly `IDLE` (`fault_code = 0`, `safe_off_proven = true`, `pitrac-lm` inactive/stopped).** **Board 1 (`COM5`)** remains silicon-verified on FW `1.79` in Partition B.
@@ -11641,6 +11647,14 @@ firmware/
 >     - Real Mira220 silicon free-running frame timing (passive ambient, `N = 40` frames/cam, `0` drops, `0` errors, `±0.001 ms` jitter, zero strobe): `1600×1400` = `11.218 ms` (**`89.14 fps`**, `282 µs` slack under `11500`); `1600×1000` = `8.051 ms` (**`124.21 fps`**, `299 µs` slack under `8350`); `1600×900` = `7.259 ms` (**`137.76 fps`**, `291 µs` slack under `7550`).
 >     - Real-silicon `VSTART` (`0x107d`) row-shift proof (`pitrac_v4_camd`): `cam0` (`11-0054`) `best_dy = 260` vs expected `260` (`0 px` err); `cam1` (`10-0054`) `best_dy = 240` vs expected `240` (`0 px` err); `full_frame: true` (`1600×1400`) ChArUco fallback verified live. Default `pitrac-camd` restored to `1600×1400` (`roi_y = 0`).
 >   - **`SW-4`:** Cleaned Board v4 Web UI (`/board-v4` tabs `Session` | `Calibration` | `Bench & Firmware` + persistent `Advanced` toggle default OFF, single shared Dual Preview card, retired `2a-LUT` / `t1_a` 10 µs / duplicate `Stop LM` buttons, `#v4-trig-opt-piv-period` dropdown, hidden broken V1–V3 nav links on `is_board_v4`, `/` golfer HUD links routed to `/board-v4`), verified live on `:8080`.
+> - **2026-12-21 Phase 1 `1600×1400` live validation:** `22` captures, `17` published, `0` faults/timeouts, `4/4` putts `adc_baseline=9`, `13/17 = 76.5%` SW-2 spin locks, `15/15` airborne passive `ADC7` mic onset valid.
+> - **2026-12-21 Simultaneous Mic A/B (`CR-18` closed — Board 1 `C84 = 4.4 nF` / `1.21 kHz` / `50 ksps` vs Board 5 `C84 = 2.2 nF` / `2.41 kHz` / `125 ksps`):**
+>   - Putts (`N=4`, `2.28–8.12 mph`) & soft lofted chips (`N=3`, `9.37–12.24 mph`, `26–29°` VLA) are `< 0.65 ms` HF broadband clicks (`65–81%` putt / `53–74%` soft-chip energy in `10–25 kHz`; only `1.8–2.4% < 1.2 kHz` on putts, `5.8–7.9% < 2.4 kHz` on chips).
+>   - `4.4 nF` gave only `+2.9%..+8.4%` (`+0.3..+0.7 dB`) peak gain on real shots — offset by `+5.7%` higher noise floor (`~0 dB` net SNR) — while boosting floor tap `#02` (`20.6% < 2.4 kHz`) `+13.7%`. Stock Board 5 matched B1 on `q28` (`180` vs `184` counts, `lead = 24.06 ms`) and read `1.5–2.5×` louder on `q31`/`q33` (`27`/`17` vs `11`).
+>   - **PCB v5 decision:** **Keep stock `C84 = 2.2 nF` (`2.41 kHz` HPF) & current `U17` gain** (drivers reach `2,043–2,044 / 2,047` counts full scale on Board 5).
+> - **Next FW rev (`1.83+`) candidate backlog** *(slow-putt `q27` `3.87 mph` `102→4` & soft-chip `q31`/`q33` `27`/`17` vs `onset_thresh = 32` missed `onset_valid` strictly due to FW, not analog HPF)*:
+>   1. **Latch streaming `O(1)` mic tracker peak/timestamp over `~200 ms`** (or rolling history) so `< 10 mph` impacts (`40–175 ms` before `t_fall`) don't scroll off the `32.74 ms` DMA ring snapshot.
+>   2. **Replace/augment fixed `onset_thresh = 32` with a `0.5–1 ms / 30 ms` causal `STA/LTA` energy detector** (full-band or `> 4 kHz` HPF): quiet max `1.41`, `11`-count soft chips `4.3–5.4` (`3.1–3.9×`), `18–21`-count `2.3 mph` putts `9.6–10.6` (`6.8–7.5×`).
 > - **Next bench steps (when owner returns):**
 >   1. Run live **Step 1** (`MidB200` `2a` `SHORT`, `path = 37.0 mm`, default `1600×1400` @ `11,500 µs`) across slow putts (`1–4 mph`), wedges, irons, and driver to verify `FW 1.82` slow-putt quiet `adc_baseline`, `adc_asym_q8` & passive `ADC7` `mic_diag` logging in `meta.json`, and `SW-2` live spin locks.
 >   2. Test live high-FPS vertical ROI (`H = 1000` @ `piv_period_us = 8350` / `124 fps` or `H = 900` @ `piv_period_us = 7550` / `138 fps`) with independent `(cam0_roi_y, cam1_roi_y)` on real lit shots (fast irons/driver!).

@@ -31,7 +31,7 @@ Cross-references to `Q<n>` are open questions in `PROGRESS.md` §3. `A<n>` are f
 | **CR-14** | U15's input common-mode ceiling (~3.5 V) is below what U12B drives (~5.2 V) | 🟡 Med | Supply/clamp change *or* part swap | Large returns can push the LM393 outside its valid input range, where some parts invert; ADC saturation is the early warning |
 | **CR-16** | **Analog chain runs 0-5.2 V into a 3.3 V ADC** | 🔴 High | Rail or scale | **36 % of every signal is invisible to firmware**, and clipping corrupts the ADC reference |
 | **CR-17** | No test point on the comparator input node | 🟡 Med | 1 pad | The detection decision node cannot be probed; TP8 gives the threshold but not the signal |
-| **CR-18** | Mic high-pass corner may be too high at 2.41 kHz | 🟡 **Open — needs a ball** | 1 part (C84) | **45 % of a clap's energy sits below the corner** (measured 2026-08-31). If a ball impact looks like a clap rather than a snap, the front end is discarding the band the signal lives in. `BENCH_P5_P7_MIC_CAMERA.md` Phase 5 |
+| **CR-18** | Mic high-pass corner may be too high at 2.41 kHz | 🟢 **Closed — keep stock `C84 = 2.2 nF` (`2.41 kHz`) & `U17` gain (2026-12-21 A/B)** | 0 parts (no change) | Historical 2026-08-31 clap showed 45 % energy `< 2.41 kHz`, but **2026-12-21 Board 1 (`4.4 nF`) vs Board 5 (`2.2 nF`) A/B** proved real putts & soft chips are `< 0.65 ms` HF clicks (`~0 dB` net SNR gain from lowering `C84`). Missed slow-putt/soft-chip `onset_valid` is purely FW (`1.83+` backlog). |
 | **CR-15** | LED→PD crosstalk saturates the TIA | 🟡 **Mitigated** | Baffle (mech) | ✅ **Fixed on the bench 2026-08-19** — linear to 25 % duty with good baffles and hands clear. Board fix still wanted; the workaround relies on operator discipline |
 | **CR-12** | Beam LED thermal path caps sustained duty at ~20 % | 🔴 High | **Vias + bigger sink** (fanless target) | Beam runs at 2/3 optical power while armed → worse Phase 3 SNR |
 | **CR-19** | TIA feedback: 120 kΩ resistor and 1.5 pF capacitor | Requested 2026-09-30 | Feedback component values / BOM | Requested TIA feedback values are not incorporated |
@@ -1463,6 +1463,44 @@ ADC5 is this node **through R102 with a D14 clamp**, i.e. a copy truncated at 3.
 without this test point there is **no way to observe the true comparator input at all** - not
 by firmware, not on the bench. Every conclusion about detection margin currently rests on a
 clipped copy.
+
+---
+
+## CR-18 — 🟢 Closed: keep stock `C84 = 2.2 nF` (`2.41 kHz` HPF) & current `U17` gain
+
+### Historical question (2026-08-31)
+
+A clap test measured 45 % of its energy below `2.41 kHz`, raising the question of whether
+raising `C84` (`2.2 nF` → `4.4–10 nF`) would help soft putts and chips (`BENCH_P5_P7_MIC_CAMERA.md`
+Phase 5).
+
+### Silicon-verified A/B verdict (2026-12-21)
+
+Simultaneous A/B capture comparing **Board 1** (`C84 = 4.4 nF`, `1.21 kHz` HPF, `50 ksps`) vs
+**Board 5** (`C84 = 2.2 nF`, `2.41 kHz` HPF, `125 ksps`):
+
+- Putts (`N = 4`, `2.28–8.12 mph`) and soft lofted chips (`N = 3`, `9.37–12.24 mph`, `26–29°` VLA)
+  are all **`< 0.65 ms` high-frequency broadband clicks**: **`65–81 %`** of putt energy and
+  **`53–74 %`** of soft-chip energy sit in `10–25 kHz` (only `1.8–2.4 % < 1.2 kHz` on putts and
+  `5.8–7.9 % < 2.4 kHz` on chips).
+- Lowering `C84` from `2.2 nF` (`2.41 kHz`) → `4.4 nF` (`1.21 kHz`) gave only **`+2.9 %..+8.4 %`
+  (`+0.3..+0.7 dB`)** peak gain on real shots — offset by **`+5.7 %` higher noise floor (`~0 dB`
+  net SNR)** — while boosting a low-frequency floor tap (`#02`, `20.6 % < 2.4 kHz`) by **`+13.7 %`**.
+- Stock Board 5 (`2.41 kHz`, `125 ksps`) matched Board 1 on `q28` (`180` vs `184` counts,
+  `lead = 24.06 ms`) and read **`1.5–2.5×` louder** on chips `q31`/`q33` (`27`/`17` vs `11` counts).
+
+### PCB v5 decision & firmware follow-up
+
+- **No hardware change (if keeping `U16` per `CR-34`):** **keep stock `C84 = 2.2 nF` (`2.41 kHz`
+  HPF) and current `U17` gain** (drivers already reach `2,043–2,044 / 2,047` counts full scale on
+  Board 5).
+- **Firmware follow-up (`FW 1.83+` backlog, not analog HPF):** missed `onset_valid` on slow putts
+  (`q27` `3.87 mph`, `102` counts on B1 → `4` on B5) and soft chips (`q31`/`q33`, `27`/`17` counts
+  on B5 vs `onset_thresh = 32`) is purely firmware — (1) latch streaming `O(1)` mic peak/timestamp
+  over `~200 ms` so `< 10 mph` impacts (`40–175 ms` before `t_fall`) don't scroll off the
+  `32.74 ms` DMA ring snapshot, and (2) replace/augment `onset_thresh = 32` with a
+  `0.5–1 ms / 30 ms` causal `STA/LTA` energy detector (quiet max `1.41`, `11`-count chips
+  `4.3–5.4`, `18–21`-count `2.3 mph` putts `9.6–10.6`).
 
 ---
 

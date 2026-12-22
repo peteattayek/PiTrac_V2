@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cmath>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -11503,6 +11504,278 @@ void TestSw3VerticalRoiIntrinsicsBackendAndArchive() {
     }
 }
 
+void TestFirmwareV183ShotFramesTelemetryRoundTrip() {
+    std::string err;
+
+    auto make_rpc = [](const std::string& extra_sf_fields) {
+        return std::string(R"({
+            "ok": true,
+            "data": {
+                "seq": 31, "mcu_session": 1511506048, "host_generation": 7, "t_ms": 51000,
+                "live": true, "test": false, "end_name": "FIRED", "t_cam_ns": 150000,
+                "fw_version_str": "1.83",
+                "pulses": [
+                    {"t_rise_us": 0, "width_us": 20, "peak_ma": 9000, "unwatched": false, "frame_index": 0},
+                    {"t_rise_us": 1800, "width_us": 20, "peak_ma": 9000, "unwatched": false, "frame_index": 0},
+                    {"t_rise_us": 2100, "width_us": 20, "peak_ma": 9000, "unwatched": false, "frame_index": 1}
+                ],
+                "shot_frames": {
+                    "frames_version": 1, "boot_session_id": 1511506048, "seq": 31,
+                    "frame_count": 3, "strobe_frames": 2, "flags": 3, "n_pulses": 3,
+                    "frame_gap_us": 280, "frame_period_us": 11500,
+                    "hold0_us": 2400, "hold_rest_us": 10800, "bg_frame_index": 2,
+                    "pulse_frame_idx": [0, 0, 1])") +
+               extra_sf_fields +
+               R"(
+                }
+            }
+        })";
+    };
+
+    // 1) ParseShotReportResponseJson: positive lead_us, negative lead_us, extreme bounds
+    {
+        std::optional<BoardShotReport> rep;
+        const std::string rpc_pos = make_rpc(
+            R"(,"refine_reject_mask": 21, "mic_stalta_q8": 1280, "mic_200ms_peak_dev": 1840, )"
+            R"("mic_200ms_lead_us": 14250, "mic_200ms_flags": 3, "reject_peak_dev": 912)");
+        CHECK(ParseShotReportResponseJson(rpc_pos, rep, err) && rep.has_value(),
+              "ParseShotReportResponseJson must accept v1.83 shot_frames telemetry: " + err);
+        CHECK(rep->refine_reject_mask == 21u &&
+              rep->mic_stalta_q8 == 1280u &&
+              rep->mic_200ms_peak_dev == 1840u &&
+              rep->mic_200ms_lead_us == 14250 &&
+              rep->mic_200ms_flags == 3u &&
+              rep->reject_peak_dev == 912u,
+              "Parsed v1.83 positive telemetry fields must match exact values");
+
+        const std::string rpc_neg = make_rpc(
+            R"(,"refine_reject_mask": 65535, "mic_stalta_q8": 65535, "mic_200ms_peak_dev": 65535, )"
+            R"("mic_200ms_lead_us": -2147483648, "mic_200ms_flags": 255, "reject_peak_dev": 65535)");
+        CHECK(ParseShotReportResponseJson(rpc_neg, rep, err) && rep.has_value(),
+              "ParseShotReportResponseJson must accept v1.83 boundary & INT32_MIN lead_us: " + err);
+        CHECK(rep->refine_reject_mask == 65535u &&
+              rep->mic_stalta_q8 == 65535u &&
+              rep->mic_200ms_peak_dev == 65535u &&
+              rep->mic_200ms_lead_us == std::numeric_limits<int32_t>::min() &&
+              rep->mic_200ms_flags == 255u &&
+              rep->reject_peak_dev == 65535u,
+              "Parsed v1.83 boundary telemetry fields must match exact limits");
+
+        const std::string rpc_max_lead = make_rpc(R"(,"mic_200ms_lead_us": 2147483647)");
+        CHECK(ParseShotReportResponseJson(rpc_max_lead, rep, err) && rep.has_value() &&
+              rep->mic_200ms_lead_us == std::numeric_limits<int32_t>::max() &&
+              rep->refine_reject_mask == 0u && rep->mic_200ms_flags == 0u,
+              "ParseShotReportResponseJson must accept INT32_MAX lead_us and default omitted keys to 0");
+
+        // Legacy v1.80-v1.82 shot_frames JSON omitting all 6 keys -> clean 0 defaults
+        CHECK(ParseShotReportResponseJson(make_rpc(""), rep, err) && rep.has_value(),
+              "Legacy v1.80-v1.82 shot_frames omitting 1.83 keys must parse cleanly: " + err);
+        CHECK(rep->refine_reject_mask == 0u &&
+              rep->mic_stalta_q8 == 0u &&
+              rep->mic_200ms_peak_dev == 0u &&
+              rep->mic_200ms_lead_us == 0 &&
+              rep->mic_200ms_flags == 0u &&
+              rep->reject_peak_dev == 0u,
+              "Legacy shot_frames without v1.83 keys must default all 6 fields to 0");
+
+        // Fail-closed validation on out-of-range, negative unsigned, fractional, and wrong types
+        const std::pair<const char*, const char*> bad_cases[] = {
+            {"refine_reject_mask", "-1"},
+            {"refine_reject_mask", "65536"},
+            {"refine_reject_mask", "1.5"},
+            {"refine_reject_mask", "1.0"},
+            {"refine_reject_mask", "null"},
+            {"refine_reject_mask", "\"1\""},
+            {"mic_stalta_q8", "-1"},
+            {"mic_stalta_q8", "65536"},
+            {"mic_200ms_peak_dev", "65536"},
+            {"mic_200ms_lead_us", "-2147483649"},
+            {"mic_200ms_lead_us", "2147483648"},
+            {"mic_200ms_lead_us", "-12.5"},
+            {"mic_200ms_lead_us", "-01"},
+            {"mic_200ms_lead_us", "1e0"},
+            {"mic_200ms_lead_us", "null"},
+            {"mic_200ms_lead_us", "true"},
+            {"mic_200ms_flags", "01"},
+            {"mic_200ms_flags", "-1"},
+            {"mic_200ms_flags", "256"},
+            {"reject_peak_dev", "-1"},
+            {"reject_peak_dev", "65536"},
+        };
+        for (const auto& [field, val] : bad_cases) {
+            std::optional<BoardShotReport> bad_rep;
+            const std::string bad_rpc = make_rpc(std::string(",\"") + field + "\":" + val);
+            CHECK(!ParseShotReportResponseJson(bad_rpc, bad_rep, err) && !bad_rep.has_value() && !err.empty(),
+                  std::string("ParseShotReportResponseJson MUST fail closed on ") + field + "=" + val);
+        }
+    }
+
+    // 2) SerializeDatasetShotMetaJson + ParseDatasetShotMetaJson round-trip & legacy compat
+    {
+        auto make_meta = [](uint16_t rej_mask, uint16_t stalta, uint16_t peak_dev,
+                            int32_t lead_us, uint8_t mflags, uint16_t rej_peak) {
+            JoinedShotBundle jb{};
+            jb.outcome = JoinOutcome::kJoinedClean;
+            jb.generation = 8;
+            jb.event_key = "v183:telemetry";
+            jb.trigger_kind = TriggerKind::kDetected;
+            jb.strobe_mode = StrobeMode::kLive;
+            jb.publish_eligible = true;
+
+            BoardShotReport r = MakeCleanReport(0x183u, 8u, StrobeMode::kLive, TriggerKind::kDetected);
+            r.frame_count = 3;
+            r.strobe_frames = 2;
+            r.frame_flags = kShotFrameFlagHasBg | kShotFrameFlagPivStraddle;
+            r.frame_gap_us = 280;
+            r.frame_period_us = 11500;
+            r.hold0_us = 2400;
+            r.hold_rest_us = 10800;
+            r.bg_frame_index = uint8_t{2};
+            r.refine_reject_mask = rej_mask;
+            r.mic_stalta_q8 = stalta;
+            r.mic_200ms_peak_dev = peak_dev;
+            r.mic_200ms_lead_us = lead_us;
+            r.mic_200ms_flags = mflags;
+            r.reject_peak_dev = rej_peak;
+            r.scheduled_pulses = {
+                {0, 0.0, 20.0, true, 0},
+                {1, 1800.0, 20.0, true, 0},
+                {2, 2100.0, 20.0, true, 1},
+            };
+            jb.report = r;
+
+            V2ProcessedShot shot{};
+            shot.event_key = jb.event_key;
+            shot.admissible = true;
+            shot.publish_eligible = true;
+            shot.reconstruction_mode = ReconstructionMode::kStereo;
+            shot.trajectory_model = TrajectoryModel::kAirborneBallistic;
+            shot.reason = "STEREO_SOLVED";
+
+            DatasetArchiveMetadata ameta{};
+            ameta.tag = "v183_telem";
+            ameta.captured_utc = "2026-12-21T15:00:00Z";
+            ameta.flight_dir_horiz_world = Vec3d{1.0, 0.0, 0.0};
+            ameta.enable_c4 = true;
+            ameta.input_source = "raw12";
+            ameta.session_id = "sess-v183";
+            DatasetArchiveFileRefs frefs{"cam0.raw12", "cam1.raw12", "cam0_grey8.pgm", "cam1_grey8.pgm", {}};
+            return SerializeDatasetShotMetaJson(jb, {}, {}, shot, frefs, ameta);
+        };
+
+        struct Case {
+            uint16_t rej_mask;
+            uint16_t stalta;
+            uint16_t peak_dev;
+            int32_t lead_us;
+            uint8_t mflags;
+            uint16_t rej_peak;
+        };
+        const Case cases[] = {
+            {0x0015u, 1280u, 1840u, 14250, 0x03u, 912u},
+            {0x0123u, 0x0456u, 0x0789u, -123456, 0x07u, 0x0ABCu},
+            {65535u, 65535u, 65535u, std::numeric_limits<int32_t>::min(), 255u, 65535u},
+            {0u, 0u, 0u, std::numeric_limits<int32_t>::max(), 0u, 0u},
+            {0u, 0u, 0u, 0, 0u, 0u},
+        };
+        for (const auto& tc : cases) {
+            const std::string mj = make_meta(
+                tc.rej_mask, tc.stalta, tc.peak_dev, tc.lead_us, tc.mflags, tc.rej_peak);
+            CHECK(mj.find("\"refine_reject_mask\":" + std::to_string(tc.rej_mask)) != std::string::npos &&
+                  mj.find("\"mic_stalta_q8\":" + std::to_string(tc.stalta)) != std::string::npos &&
+                  mj.find("\"mic_200ms_peak_dev\":" + std::to_string(tc.peak_dev)) != std::string::npos &&
+                  mj.find("\"mic_200ms_lead_us\":" + std::to_string(tc.lead_us)) != std::string::npos &&
+                  mj.find("\"mic_200ms_flags\":" + std::to_string(static_cast<unsigned int>(tc.mflags))) != std::string::npos &&
+                  mj.find("\"reject_peak_dev\":" + std::to_string(tc.rej_peak)) != std::string::npos,
+                  "SerializeDatasetShotMetaJson must emit all 6 v1.83 telemetry keys under shot_frames");
+
+            ReplayShotMetadata pm{};
+            CHECK(ParseDatasetShotMetaJson(mj, pm, err) && pm.bundle.report.has_value() &&
+                  pm.legacy_missing_fields.empty(),
+                  "ParseDatasetShotMetaJson must reload v1.83 meta.json cleanly: " + err);
+            const auto& rr = *pm.bundle.report;
+            CHECK(rr.refine_reject_mask == tc.rej_mask &&
+                  rr.mic_stalta_q8 == tc.stalta &&
+                  rr.mic_200ms_peak_dev == tc.peak_dev &&
+                  rr.mic_200ms_lead_us == tc.lead_us &&
+                  rr.mic_200ms_flags == tc.mflags &&
+                  rr.reject_peak_dev == tc.rej_peak,
+                  "v1.83 meta.json round-trip must preserve all 6 telemetry fields exactly");
+        }
+
+        // Legacy pre-1.83 meta.json with shot_frames present but omitting all 6 new keys
+        const std::string mj_zero = make_meta(0u, 0u, 0u, 0, 0u, 0u);
+        const std::string block_6 =
+            ",\"refine_reject_mask\":0,\"mic_stalta_q8\":0,\"mic_200ms_peak_dev\":0,"
+            "\"mic_200ms_lead_us\":0,\"mic_200ms_flags\":0,\"reject_peak_dev\":0";
+        const size_t bpos = mj_zero.find(block_6);
+        CHECK(bpos != std::string::npos, "Expected exact 6-field v1.83 telemetry block in meta.json");
+        std::string mj_legacy_182 = mj_zero;
+        mj_legacy_182.erase(bpos, block_6.size());
+        {
+            ReplayShotMetadata pm_leg{};
+            CHECK(ParseDatasetShotMetaJson(mj_legacy_182, pm_leg, err) &&
+                  pm_leg.bundle.report.has_value() && pm_leg.legacy_missing_fields.empty(),
+                  "Pre-1.83 meta.json omitting v1.83 keys must load cleanly with 0 legacy_missing_fields: " + err);
+            const auto& rr = *pm_leg.bundle.report;
+            CHECK(rr.refine_reject_mask == 0u && rr.mic_stalta_q8 == 0u &&
+                  rr.mic_200ms_peak_dev == 0u && rr.mic_200ms_lead_us == 0 &&
+                  rr.mic_200ms_flags == 0u && rr.reject_peak_dev == 0u,
+                  "Pre-1.83 meta.json must default all 6 v1.83 telemetry fields to 0");
+        }
+
+        // Single-frame metadata can legitimately have no report. Its zero placeholders
+        // must stay readable, but invalid telemetry must not bypass validation.
+        ReplayShotMetadata no_report{};
+        const std::string no_report_prefix = R"({"report":null,"shot_frames":{"frame_count":1)";
+        CHECK(ParseDatasetShotMetaJson(no_report_prefix + block_6 + "}}", no_report, err) &&
+              !no_report.bundle.report, "Zero telemetry must not create a missing report");
+        CHECK(!ParseDatasetShotMetaJson(no_report_prefix + R"(,"mic_200ms_lead_us":42}})", no_report, err),
+              "Nonzero telemetry cannot be silently discarded when the report is missing");
+
+        // Fail-closed validation in ParseDatasetShotMetaJson for out-of-range / fractional / wrong types
+        const std::pair<const char*, const char*> bad_meta_cases[] = {
+            {"\"refine_reject_mask\":0", "\"refine_reject_mask\":-1"},
+            {"\"refine_reject_mask\":0", "\"refine_reject_mask\":65536"},
+            {"\"refine_reject_mask\":0", "\"refine_reject_mask\":1.0"},
+            {"\"refine_reject_mask\":0", "\"refine_reject_mask\":null"},
+            {"\"mic_stalta_q8\":0", "\"mic_stalta_q8\":65536"},
+            {"\"mic_200ms_peak_dev\":0", "\"mic_200ms_peak_dev\":-5"},
+            {"\"mic_200ms_lead_us\":0", "\"mic_200ms_lead_us\":-2147483649"},
+            {"\"mic_200ms_lead_us\":0", "\"mic_200ms_lead_us\":2147483648"},
+            {"\"mic_200ms_lead_us\":0", "\"mic_200ms_lead_us\":1.5"},
+            {"\"mic_200ms_lead_us\":0", "\"mic_200ms_lead_us\":1e0"},
+            {"\"mic_200ms_lead_us\":0", "\"mic_200ms_lead_us\":\"0\""},
+            {"\"mic_200ms_flags\":0", "\"mic_200ms_flags\":256"},
+            {"\"mic_200ms_flags\":0", "\"mic_200ms_flags\":-1"},
+            {"\"reject_peak_dev\":0", "\"reject_peak_dev\":65536"},
+        };
+        for (const auto& [needle, repl] : bad_meta_cases) {
+            std::string mj_bad = mj_zero;
+            const size_t pos = mj_bad.find(needle);
+            CHECK(pos != std::string::npos, std::string("Expected token in meta.json: ") + needle);
+            mj_bad.replace(pos, std::strlen(needle), repl);
+            ReplayShotMetadata pm_bad{};
+            CHECK(!ParseDatasetShotMetaJson(mj_bad, pm_bad, err) && !err.empty(),
+                  std::string("ParseDatasetShotMetaJson MUST fail closed on ") + repl);
+            err.clear();
+            CHECK(!ParseDatasetShotMetaJson(no_report_prefix + "," + repl + "}}", no_report, err) &&
+                  !err.empty(), std::string("Missing report must not hide invalid telemetry: ") + repl);
+        }
+
+        // The old layout reader accepted integral JSON numbers without requiring
+        // integer tokens. Only the new telemetry fields require the stricter syntax.
+        err.clear();
+        ReplayShotMetadata legacy{};
+        CHECK(ParseDatasetShotMetaJson(
+                  R"({"report":{},"shot_frames":{"frame_count":1,"strobe_frames":1.0,"hold0_us":2.4e3}})",
+                  legacy, err) &&
+              legacy.bundle.report && legacy.bundle.report->strobe_frames == 1u &&
+              legacy.bundle.report->hold0_us == 2400u && legacy.bundle.report->mic_200ms_lead_us == 0,
+              "Legacy frame layout must retain its pre-1.83 numeric compatibility: " + err);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -11585,7 +11858,9 @@ int main() {
         std::cout << "[PASS] TestSw2StageCSeedLeakAnscombeAndAdcAsym\n";
         TestSw3VerticalRoiIntrinsicsBackendAndArchive();
         std::cout << "[PASS] TestSw3VerticalRoiIntrinsicsBackendAndArchive\n";
-        std::cout << "ALL 39 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW + RAW12-RG + NORM-DOG-G1G2 + MULTI-FRAME-PIV-BG-T2G1 + OPTION1A-PUTT + SW2 + SW3 REPLAY SUITES PASSED.\n";
+        TestFirmwareV183ShotFramesTelemetryRoundTrip();
+        std::cout << "[PASS] TestFirmwareV183ShotFramesTelemetryRoundTrip\n";
+        std::cout << "ALL 40 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW + RAW12-RG + NORM-DOG-G1G2 + MULTI-FRAME-PIV-BG-T2G1 + OPTION1A-PUTT + SW2 + SW3 + V183-TELEM REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

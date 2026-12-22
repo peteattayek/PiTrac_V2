@@ -1061,6 +1061,12 @@ std::string SerializeDatasetShotMetaJson(
         const uint32_t sf_hold0 = bundle.report.has_value() ? bundle.report->hold0_us : 0u;
         const uint32_t sf_hold_rest = bundle.report.has_value() ? bundle.report->hold_rest_us : 0u;
         const std::optional<uint8_t> sf_bg = bundle.BgFrameIndex();
+        const uint16_t sf_refine_reject_mask = bundle.report.has_value() ? bundle.report->refine_reject_mask : 0u;
+        const uint16_t sf_mic_stalta_q8 = bundle.report.has_value() ? bundle.report->mic_stalta_q8 : 0u;
+        const uint16_t sf_mic_200ms_peak_dev = bundle.report.has_value() ? bundle.report->mic_200ms_peak_dev : 0u;
+        const int32_t sf_mic_200ms_lead_us = bundle.report.has_value() ? bundle.report->mic_200ms_lead_us : 0;
+        const uint8_t sf_mic_200ms_flags = bundle.report.has_value() ? bundle.report->mic_200ms_flags : 0u;
+        const uint16_t sf_reject_peak_dev = bundle.report.has_value() ? bundle.report->reject_peak_dev : 0u;
 
         auto write_opt_str = [&](const std::string& s) {
             if (!s.empty()) os << "\"" << JsonEscape(s) << "\"";
@@ -1077,7 +1083,13 @@ std::string SerializeDatasetShotMetaJson(
            << ",\"hold_rest_us\":" << sf_hold_rest
            << ",\"bg_frame_index\":";
         if (sf_bg.has_value()) os << static_cast<unsigned int>(*sf_bg); else os << "null";
-        os << ",\"frames\":[";
+        os << ",\"refine_reject_mask\":" << sf_refine_reject_mask
+           << ",\"mic_stalta_q8\":" << sf_mic_stalta_q8
+           << ",\"mic_200ms_peak_dev\":" << sf_mic_200ms_peak_dev
+           << ",\"mic_200ms_lead_us\":" << sf_mic_200ms_lead_us
+           << ",\"mic_200ms_flags\":" << static_cast<unsigned int>(sf_mic_200ms_flags)
+           << ",\"reject_peak_dev\":" << sf_reject_peak_dev
+           << ",\"frames\":[";
 
         const size_t entry_count = !files.frames.empty()
             ? files.frames.size()
@@ -2160,6 +2172,30 @@ bool ParseDatasetShotMetaJson(
             dest = static_cast<UInt>(*value);
             return true;
         };
+        // The serializer also emits zero placeholders when there is no report.
+        // Validate those fields without creating a report or discarding evidence.
+        auto read_telemetry = [&]<typename Int>(const char* key, Int BoardShotReport::*member) {
+            const JsonValue* node = sfn->Find(key);
+            if (!node) return true;
+            const auto value = JsonOptInt64(*sfn, key);
+            if (!node->is_integer_token || !value ||
+                *value < static_cast<int64_t>(std::numeric_limits<Int>::min()) ||
+                *value > static_cast<int64_t>(std::numeric_limits<Int>::max()) ||
+                (!out.bundle.report && *value != 0)) {
+                error_out = std::string("Invalid shot_frames.") + key + " in meta.json";
+                return false;
+            }
+            if (out.bundle.report) (*out.bundle.report).*member = static_cast<Int>(*value);
+            return true;
+        };
+        if (!read_telemetry("refine_reject_mask", &BoardShotReport::refine_reject_mask) ||
+            !read_telemetry("mic_stalta_q8", &BoardShotReport::mic_stalta_q8) ||
+            !read_telemetry("mic_200ms_peak_dev", &BoardShotReport::mic_200ms_peak_dev) ||
+            !read_telemetry("mic_200ms_lead_us", &BoardShotReport::mic_200ms_lead_us) ||
+            !read_telemetry("mic_200ms_flags", &BoardShotReport::mic_200ms_flags) ||
+            !read_telemetry("reject_peak_dev", &BoardShotReport::reject_peak_dev)) {
+            return false;
+        }
         std::optional<uint8_t> bg_opt;
         if (const JsonValue* bgn = sfn->Find("bg_frame_index"); bgn && bgn->kind != JsonValue::Kind::kNull) {
             auto bgv = JsonOptInt64(*sfn, "bg_frame_index");

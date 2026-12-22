@@ -610,6 +610,7 @@ if(PITRAC_PIOASM)
             v180_mic_backup_fixed
             v181_short_nonclipped_putt_and_15us_width
             v182_roi_piv_period_cli_interval_and_slow_putt
+            v183_schmitt_cmp_piv_fallback_and_passive_stalta_wire
         )
             add_test(NAME shotlive.${test} COMMAND shot_live_test ${test})
         endforeach()
@@ -1059,6 +1060,8 @@ foreach(test IN ITEMS
     v182_quiet_ripple
     v182_compact_tail
     v182_retained_half_height
+    v183_refine_reject_mask_and_peak_dev
+    v183_mic_stalta_click_quiet_and_expiry
 )
     add_test(NAME dshot.${test} COMMAND detect_shot_test ${test})
 endforeach()

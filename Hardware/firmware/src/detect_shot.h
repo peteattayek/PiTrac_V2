@@ -346,7 +346,7 @@ typedef struct {
     uint16_t           fragments;
     uint16_t           v_prev;
     uint16_t           idle_blk_n;
-    uint16_t           idle_drift_blks;
+    uint16_t           last_fall_group_lo; // group entering QUIET_WAIT; retained through emission
     uint32_t           idle_blk_sum;
     uint32_t           seq;
     uint32_t           glitches_rejected;
@@ -376,12 +376,16 @@ typedef struct {
     uint16_t           quiet_older_mean;  // 1.82: previous comparison point for alternating ripple
     uint16_t           pre_edge_baseline; // 1.82: double-buffered pre-rise quiet ch5 baseline (codes)
     uint16_t           pulse_pre_edge_baseline; // 1.82: latched on IDLE -> IN_PULSE for ev_out
+    uint8_t            idle_drift_blks;   // 0..DETECT_ADC_DRIFT_BLOCKS_MAX (<= 250)
     bool               quiet_have_prev;   // 1.82: at least one 256-sample quiet block completed
     bool               pulse_history_clean;
     bool               initialized;
     bool               have_prev;
     bool               quiet_run_active;
 } detect_adc_fsm_t;
+
+_Static_assert(DETECT_ADC_DRIFT_BLOCKS_MAX <= UINT8_MAX, "idle_drift_blks fits in uint8_t");
+_Static_assert(sizeof(detect_adc_fsm_t) == 200u, "detect_adc_fsm_t grew past 200 B");
 
 bool detect_adc_thresholds_valid(uint16_t base_code,
                                  uint16_t thr_high_delta,
@@ -426,21 +430,38 @@ typedef struct {
     uint64_t        t_newest_max_us; // conservative upper bound on ch5[0] sample time (0 => use t_snap_us)
 } detect_shot_snap_t;
 
+// 1.83: Self-diagnosing refine_interval() reject bitmask (reported in
+// LINK_SHOT_FRAMES[35..36]; stays 0 when refinement succeeds).
+#define DETECT_REJ_ELIG_ZERO     (1u << 0)  // eligible_count == 0
+#define DETECT_REJ_ELIG_MULTI    (1u << 1)  // eligible_count > 1
+#define DETECT_REJ_NOT_UNIMODAL  (1u << 2)  // !unimodal
+#define DETECT_REJ_WIDTHS_FAIL   (1u << 3)  // unimodal && !widths_ok (or clipped fit fail)
+#define DETECT_REJ_Q_LIM         (1u << 4)  // quartile span > q_lim
+#define DETECT_REJ_TAIL_LIM      (1u << 5)  // tail span > tail_lim
+#define DETECT_REJ_W_SPREAD      (1u << 6)  // w_spread > w_lim
+#define DETECT_REJ_F_FLAT        (1u << 7)  // f_flat > flat_lim
+#define DETECT_REJ_R_FLAT        (1u << 8)  // r_flat > flat_lim
+#define DETECT_REJ_SAT_UNCLIP    (1u << 9)  // (q & DQ_SATURATED) && !win_clipped
+#define DETECT_REJ_RISE_BOUND    (1u << 10) // post-adc_peak rise-bound / positive-width check
+#define DETECT_REJ_SPAN_BOUND    (1u << 11) // post-adc_peak non-finite / <=0 transit span
+
 typedef struct {
-    uint16_t quality;          // detect_quality_t bitmask (DQ_*)
-    uint32_t adc_transit_ns;   // measured FWHM or diagnostic 4:1 estimate when clipped; 0 if unavailable
-    uint32_t adc_transit_lo_ns;// inner crossing bound (ns); bounds zero for saturation or missing outer bracket
-    uint32_t adc_transit_hi_ns;// outer crossing bound (ns); not a bound on a hidden peak
-    uint16_t adc_peak;         // peak above baseline (codes)
-    uint16_t adc_baseline;     // pre-bump baseline (codes)
-    uint16_t adc_sat_samples;  // samples >= DETECT_SAT_CODE
-    uint16_t adc_clip_frac_q8; // saturated span / FWHM in Q8 (256 = 1.00x FWHM; 0 if unclipped/failed)
-    int16_t  adc_asym_q8;      // (midpoint - peak) / span, Q8
-    float    speed_mps;        // nominal speed when speed_valid, else 0; uncertified estimate if saturated
-    float    speed_lo_mps;     // lower planning bound; both speed bounds zero if unavailable/clipped
-    float    speed_hi_mps;     // upper planning bound from the observed unclipped crossings
-    bool     speed_valid;      // finite nominal speed available; does NOT certify a clipped interval
-    uint8_t  sat_history;      // 1.74 (Rev 06): detect_sat_history_t (UNKNOWN / KNOWN_CLEAN / OBSERVED_CLIPPED)
+    uint16_t quality;            // detect_quality_t bitmask (DQ_*)
+    uint16_t refine_reject_mask; // 1.83: DETECT_REJ_* bits on DQ_NO_CROSSING exit, else 0
+    uint32_t adc_transit_ns;     // measured FWHM or diagnostic 4:1 estimate when clipped; 0 if unavailable
+    uint32_t adc_transit_lo_ns;  // inner crossing bound (ns); bounds zero for saturation or missing outer bracket
+    uint32_t adc_transit_hi_ns;  // outer crossing bound (ns); not a bound on a hidden peak
+    uint16_t adc_peak;           // peak above baseline (codes)
+    uint16_t adc_baseline;       // pre-bump baseline (codes)
+    uint16_t adc_sat_samples;    // samples >= DETECT_SAT_CODE
+    uint16_t adc_clip_frac_q8;   // saturated span / FWHM in Q8 (256 = 1.00x FWHM; 0 if unclipped/failed)
+    int16_t  adc_asym_q8;        // (midpoint - peak) / span, Q8
+    float    speed_mps;          // nominal speed when speed_valid, else 0; uncertified estimate if saturated
+    float    speed_lo_mps;       // lower planning bound; both speed bounds zero if unavailable/clipped
+    float    speed_hi_mps;       // upper planning bound from the observed unclipped crossings
+    bool     speed_valid;        // finite nominal speed available; does NOT certify a clipped interval
+    uint8_t  sat_history;        // 1.74 (Rev 06): detect_sat_history_t (UNKNOWN / KNOWN_CLEAN / OBSERVED_CLIPPED)
+    uint16_t reject_peak_dev;    // 1.83: max scanned (pk_v - baseline) on DQ_NO_CROSSING exit, else 0
 } detect_shot_refined_t;
 
 // Diagnostic-only mic onset scoring on existing newest-first ch7[] snapshot.
@@ -575,6 +596,61 @@ bool detect_mic_tracker_feed_batch(detect_mic_tracker_t *tr,
                                    uint64_t t_first_us,
                                    uint32_t rate_hz,
                                    detect_mic_onset_t *onset_out);
+
+// ---------------------------------------------------------------------------
+// 1.83: Passive ~224 ms streaming O(1) causal STA/LTA + peak latch on ch7.
+// Strictly passive diagnostic tracker (never alters SHOT_MIC_BACKUP/ONLY).
+// ---------------------------------------------------------------------------
+#define DETECT_MIC_STALTA_SLOTS        8u     // 8 x 32.768 ms = 262.144 ms epoch ring
+#define DETECT_MIC_STALTA_EPOCH_SHIFT  12u    // 4096 groups = 32.768 ms @ 125 ksps
+#define DETECT_MIC_STALTA_LOOKBACK_G   28000u // 224.0 ms @ 125 ksps
+#define DETECT_MIC_STALTA_HIT_Q8       768u   // 3.0x in Q8.8
+
+#define DETECT_MIC_STALTA_F_WARMED     0x01u
+#define DETECT_MIC_STALTA_F_HIT        0x02u
+#define DETECT_MIC_STALTA_F_CLIPPED    0x04u
+#define DETECT_MIC_STALTA_F_OVERRUN    0x08u
+
+typedef struct {
+    uint16_t peak_dev;
+    uint16_t max_stalta_q8;
+    uint16_t peak_group_lo;
+    uint16_t stalta_group_lo;
+} detect_mic_stalta_slot_t;
+
+typedef struct {
+    uint16_t stalta_q8;        // strongest in-window epoch latch (0 if !warmed)
+    uint16_t peak_dev;         // strongest in-window |ch7 - dc| epoch latch
+    int32_t  lead_us;          // (fall_group - best_group) * 8 on the ARMED group clock
+    uint8_t  flags;            // DETECT_MIC_STALTA_F_*
+} detect_mic_stalta_summary_t;
+
+typedef struct {
+    uint32_t dc_q12;
+    uint32_t sta_q10;
+    uint32_t lta_q16;
+    uint16_t warm_freeze; // 0..4095 valid samples, then 4096 + consecutive freeze count
+    uint16_t clip_group_lo;
+    uint16_t overrun_group_lo;
+    uint8_t  epoch_lo;
+    uint8_t  state_flags;
+    detect_mic_stalta_slot_t slots[DETECT_MIC_STALTA_SLOTS];
+} detect_mic_stalta_t;
+
+_Static_assert(sizeof(detect_mic_stalta_t) == 84u, "detect_mic_stalta_t size changed");
+
+void detect_mic_stalta_init(detect_mic_stalta_t *st);
+void detect_mic_stalta_note_overrun(detect_mic_stalta_t *st);
+void detect_mic_stalta_feed_batch(detect_mic_stalta_t *st,
+                                  const uint16_t *raw_samples,
+                                  size_t count,
+                                  uint64_t first_group);
+// Summarize immediately after feeding fall_group, before quiet confirmation.
+// One latch per metric per epoch: an expired winner in the oldest partial
+// epoch can hide a smaller runner-up, but is never itself reported.
+void detect_mic_stalta_summarize(const detect_mic_stalta_t *st,
+                                 uint64_t fall_group,
+                                 detect_mic_stalta_summary_t *out);
 
 // Compute how many raw ARMED-rate (125 ksps in 4-ch Option B) samples per
 // channel are needed to hold the bump plus its pre-bump baseline for a pass of

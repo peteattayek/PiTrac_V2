@@ -4667,7 +4667,8 @@ class V174FakeBoardPort(FakeBoardPort):
                     struct.pack(
                         pl.SHOT_FRAMES_FMT,
                         0, 1, self.boot_session_id, 0, 0, 0, 0, 0,
-                        0, 0, b"\x00" * 8, 0, 0, pl.SHOT_FRAMES_NO_BG, b"\x00" * 13,
+                        0, 0, b"\x00" * 8, 0, 0, pl.SHOT_FRAMES_NO_BG,
+                        0, 0, 0, 0, 0, 0,
                     ),
                 )
             return
@@ -5392,6 +5393,12 @@ def _pack_shot_frames(
     hold0_us: int = 0,
     hold_rest_us: int = 0,
     bg_frame_index: Optional[int] = None,
+    refine_reject_mask: int = 0,
+    mic_stalta_q8: int = 0,
+    mic_200ms_peak_dev: int = 0,
+    mic_200ms_lead_us: int = 0,
+    mic_200ms_flags: int = 0,
+    reject_peak_dev: int = 0,
 ) -> bytes:
     nib = bytearray(8)
     for k, fi in enumerate(pulse_frame_indices):
@@ -5413,7 +5420,12 @@ def _pack_shot_frames(
         hold0_us,
         hold_rest_us,
         bg_raw,
-        b"\x00" * 13,
+        refine_reject_mask,
+        mic_stalta_q8,
+        mic_200ms_peak_dev,
+        mic_200ms_lead_us,
+        mic_200ms_flags,
+        reject_peak_dev,
     )
     assert len(payload) == 48
     return payload
@@ -5617,6 +5629,169 @@ class TestFirmwareV180MultiFrameShotFrames(unittest.TestCase):
             self.assertEqual(rep79["strobe_frames"], 1)
             self.assertIsNone(rep79["bg_frame_index"])
             self.assertEqual([p["frame_index"] for p in rep79["pulses"]], [0, 0, 0, 0, 0])
+
+    def test_v183_shot_frames_telemetry_unpack_and_daemon_forwarding(self) -> None:
+        """FW v1.83 LINK_SHOT_FRAMES [35..47] HHHiBH decode, signed lead_us, daemon forward & v1.82 zero compat."""
+        class _OneShotPort:
+            def __init__(self, payload: bytes) -> None:
+                self.payload = payload
+                self.rx = bytearray()
+
+            def write(self, data: bytes, timeout: float = 1.0, stop=None) -> int:
+                dec = pl.Decoder()
+                for b in data:
+                    fr = dec.push(b, 0.0)
+                    if fr is not None:
+                        assert fr.type == pl.LINK_SHOT_FRAMES
+                        self.rx.extend(pl.encode(fr.type | pl.RESPONSE, fr.seq, self.payload))
+                return len(data)
+
+            def read(self, timeout: float) -> bytes:
+                out = bytes(self.rx)
+                self.rx.clear()
+                return out
+
+            def close(self) -> None:
+                pass
+
+        self.assertEqual(pl.SHOT_FRAMES_BYTES, 48)
+        self.assertEqual(pl.SHOT_FRAMES_VERSION, 1)
+
+        # 1) Independent raw hex wire bytes for [35..47] little-endian HHHiBH:
+        #    [35..36] refine_reject_mask = 0x0123 (23 01)
+        #    [37..38] mic_stalta_q8      = 0x0456 (56 04)
+        #    [39..40] mic_200ms_peak_dev = 0x0789 (89 07)
+        #    [41..44] mic_200ms_lead_us  = -123456 = 0xFFFE1DC0 (c0 1d fe ff)
+        #    [45]     mic_200ms_flags    = 0x07   (07)
+        #    [46..47] reject_peak_dev    = 0x0ABC (bc 0a)
+        hdr35 = bytes.fromhex(
+            "00 01 80c0175a 0c000000 03 02 03 05 2c01 ec2c "
+            "0011010000000000 60090000 f82a0000 02"
+        )
+        self.assertEqual(len(hdr35), 35)
+        raw_v183_neg = hdr35 + bytes.fromhex("2301 5604 8907 c01dfeff 07 bc0a")
+        self.assertEqual(len(raw_v183_neg), 48)
+
+        d_neg = pl.Link(_OneShotPort(raw_v183_neg)).shot_frames()
+        self.assertEqual(d_neg["refine_reject_mask"], 0x0123)
+        self.assertEqual(d_neg["mic_stalta_q8"], 0x0456)
+        self.assertEqual(d_neg["mic_200ms_peak_dev"], 0x0789)
+        self.assertEqual(d_neg["mic_200ms_lead_us"], -123456)
+        self.assertEqual(d_neg["mic_200ms_flags"], 0x07)
+        self.assertEqual(d_neg["reject_peak_dev"], 0x0ABC)
+
+        # 2) Positive lead_us + extreme signed/unsigned boundaries
+        raw_bounds = _pack_shot_frames(
+            seq=13, frame_count=1, strobe_frames=1, pulse_frame_indices=[0],
+            refine_reject_mask=0xFFFF,
+            mic_stalta_q8=0xFFFF,
+            mic_200ms_peak_dev=0xFFFF,
+            mic_200ms_lead_us=2147483647,
+            mic_200ms_flags=0xFF,
+            reject_peak_dev=0xFFFF,
+        )
+        d_max = pl.Link(_OneShotPort(raw_bounds)).shot_frames()
+        self.assertEqual(d_max["refine_reject_mask"], 65535)
+        self.assertEqual(d_max["mic_stalta_q8"], 65535)
+        self.assertEqual(d_max["mic_200ms_peak_dev"], 65535)
+        self.assertEqual(d_max["mic_200ms_lead_us"], 2147483647)
+        self.assertEqual(d_max["mic_200ms_flags"], 255)
+        self.assertEqual(d_max["reject_peak_dev"], 65535)
+
+        raw_min_lead = _pack_shot_frames(
+            seq=14, frame_count=1, strobe_frames=1, pulse_frame_indices=[0],
+            mic_200ms_lead_us=-2147483648,
+        )
+        self.assertEqual(pl.Link(_OneShotPort(raw_min_lead)).shot_frames()["mic_200ms_lead_us"], -2147483648)
+
+        # 3) Legacy v1.80-v1.82 all-zero [35..47] backward compatibility
+        raw_v182_zero = hdr35 + (b"\x00" * 13)
+        d_zero = pl.Link(_OneShotPort(raw_v182_zero)).shot_frames()
+        for key in (
+            "refine_reject_mask",
+            "mic_stalta_q8",
+            "mic_200ms_peak_dev",
+            "mic_200ms_lead_us",
+            "mic_200ms_flags",
+            "reject_peak_dev",
+        ):
+            self.assertEqual(d_zero[key], 0)
+            self.assertIs(type(d_zero[key]), int)
+
+        # 4) daemon.get_shot_report & daemon.get_shot_frames forward all 6 keys verbatim
+        pulses_5 = [
+            (0, 20, 9000),
+            (1800, 20, 9000),
+            (2200, 20, 9000),
+            (4000, 20, 9000),
+            (5800, 20, 9000),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            b183 = V174FakeBoardPort(
+                boot_session_id=0x5A17C080,
+                cap_flags=0x3F | pl.CAP_F_MULTI_FRAME,
+                version=(1 << 16) | 83,
+            )
+            b183.shot_report_payload = self._make_shot_report_payload(seq=12, pulses=pulses_5)
+            core = BoardDaemonCore(lambda: pl.Link(b183, timeout=0.02, tries=2), pathlib.Path(td) / "v183")
+            core.connect_and_reconcile()
+
+            for label, payload, expected in (
+                (
+                    "v183_positive_lead",
+                    _pack_shot_frames(
+                        boot_session_id=0x5A17C080, seq=12, frame_count=3, strobe_frames=2,
+                        flags=pl.SHOT_FRAMES_F_HAS_BG | pl.SHOT_FRAMES_F_PIV_STRADDLE,
+                        pulse_frame_indices=[0, 0, 1, 1, 1], frame_gap_us=300, frame_period_us=11500,
+                        hold0_us=2400, hold_rest_us=11000, bg_frame_index=2,
+                        refine_reject_mask=0x0015, mic_stalta_q8=1024, mic_200ms_peak_dev=1840,
+                        mic_200ms_lead_us=14250, mic_200ms_flags=0x03, reject_peak_dev=912,
+                    ),
+                    {
+                        "refine_reject_mask": 0x0015,
+                        "mic_stalta_q8": 1024,
+                        "mic_200ms_peak_dev": 1840,
+                        "mic_200ms_lead_us": 14250,
+                        "mic_200ms_flags": 0x03,
+                        "reject_peak_dev": 912,
+                    },
+                ),
+                (
+                    "v183_negative_lead",
+                    raw_v183_neg,
+                    {
+                        "refine_reject_mask": 0x0123,
+                        "mic_stalta_q8": 0x0456,
+                        "mic_200ms_peak_dev": 0x0789,
+                        "mic_200ms_lead_us": -123456,
+                        "mic_200ms_flags": 0x07,
+                        "reject_peak_dev": 0x0ABC,
+                    },
+                ),
+                (
+                    "v182_all_zero",
+                    raw_v182_zero,
+                    {
+                        "refine_reject_mask": 0,
+                        "mic_stalta_q8": 0,
+                        "mic_200ms_peak_dev": 0,
+                        "mic_200ms_lead_us": 0,
+                        "mic_200ms_flags": 0,
+                        "reject_peak_dev": 0,
+                    },
+                ),
+            ):
+                with self.subTest(case=label):
+                    b183.shot_frames_payload = payload
+                    sf_rpc = core.handle_request(self.cam, {"op": "get_shot_frames"})
+                    self.assertTrue(sf_rpc["ok"], sf_rpc)
+                    rep = core.handle_request(self.cam, {"op": "get_shot_report"})
+                    self.assertTrue(rep["ok"], rep)
+                    self.assertIn("shot_frames", rep["data"])
+                    self.assertNotIn("shot_frames_join_error", rep["data"])
+                    for k, v in expected.items():
+                        self.assertEqual(sf_rpc["data"][k], v)
+                        self.assertEqual(rep["data"]["shot_frames"][k], v)
 
 
 if __name__ == "__main__":

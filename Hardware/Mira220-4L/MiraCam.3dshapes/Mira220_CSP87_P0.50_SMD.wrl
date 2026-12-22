@@ -1,0 +1,5 @@
+#VRML V2.0 utf8
+# PiTrac - nominal visual envelope in 0.1 inch units
+Transform { translation 0 0 0.086614 children [ Shape { appearance Appearance { material Material { diffuseColor 0.119 0.125 0.135 specularColor 0.25 0.25 0.25 shininess 0.42 } } geometry Box { size 2.144882 2.143701 0.086614 } } ] }
+Transform { translation 0 0 0.203543 children [ Shape { appearance Appearance { material Material { diffuseColor 0.135 0.25 0.23 specularColor 0.25 0.25 0.25 shininess 0.42 } } geometry Box { size 2.144882 2.143701 0.147244 } } ] }
+Transform { translation 0 0 0.284154 children [ Shape { appearance Appearance { material Material { diffuseColor 0.064 0.179 0.306 specularColor 0.25 0.25 0.25 shininess 0.42 } } geometry Box { size 1.830709 1.787402 0.013976 } } ] }

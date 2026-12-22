@@ -141,12 +141,12 @@ private:
         const size_t start = pos_;
         bool has_float = false;
         if (pos_ < s_.size() && s_[pos_] == '-') ++pos_;
-        bool digits = false;
+        const size_t first_digit = pos_;
         while (pos_ < s_.size() && std::isdigit(static_cast<unsigned char>(s_[pos_]))) {
             ++pos_;
-            digits = true;
         }
-        if (!digits) return false;
+        // strtoll accepts leading zeroes, but 01 and -01 are not JSON integers.
+        if (pos_ == first_digit || (s_[first_digit] == '0' && pos_ - first_digit > 1)) return false;
         if (pos_ < s_.size() && s_[pos_] == '.') {
             has_float = true;
             ++pos_;
@@ -435,6 +435,45 @@ bool TryReadOptUIntSentinel(
     if (uval != sentinel) {
         out = uval;
     }
+    return true;
+}
+
+template <typename UIntT>
+bool TryReadOptUInt(
+    const RpcJsonVal* obj,
+    const char* field_name,
+    UIntT& out,
+    std::string& err_out,
+    const char* prefix = "shot_frames.") {
+    const RpcJsonVal* node = obj ? obj->Find(field_name) : nullptr;
+    if (!node) return true;
+    int64_t val = -1;
+    if (!node->is_int || !TryGetInt64Val(node, val) || val < 0 ||
+        val > static_cast<int64_t>(std::numeric_limits<UIntT>::max())) {
+        err_out = std::string("Invalid or out-of-range ") + prefix + field_name;
+        return false;
+    }
+    out = static_cast<UIntT>(val);
+    return true;
+}
+
+template <typename IntT>
+bool TryReadOptInt(
+    const RpcJsonVal* obj,
+    const char* field_name,
+    IntT& out,
+    std::string& err_out,
+    const char* prefix = "shot_frames.") {
+    const RpcJsonVal* node = obj ? obj->Find(field_name) : nullptr;
+    if (!node) return true;
+    int64_t val = 0;
+    if (!node->is_int || !TryGetInt64Val(node, val) ||
+        val < static_cast<int64_t>(std::numeric_limits<IntT>::min()) ||
+        val > static_cast<int64_t>(std::numeric_limits<IntT>::max())) {
+        err_out = std::string("Invalid or out-of-range ") + prefix + field_name;
+        return false;
+    }
+    out = static_cast<IntT>(val);
     return true;
 }
 
@@ -848,7 +887,13 @@ bool ParseShotReportResponseJson(
             !TryReadReqUInt<uint16_t>(sf_node, "frame_period_us", rep.frame_period_us, err_out, "shot_frames.") ||
             !TryReadReqUInt<uint32_t>(sf_node, "hold0_us", rep.hold0_us, err_out, "shot_frames.") ||
             !TryReadReqUInt<uint32_t>(sf_node, "hold_rest_us", rep.hold_rest_us, err_out, "shot_frames.") ||
-            !TryReadOptUIntSentinel<uint8_t>(sf_node, "bg_frame_index", 0xFFu, rep.bg_frame_index, err_out, "shot_frames.")) {
+            !TryReadOptUIntSentinel<uint8_t>(sf_node, "bg_frame_index", 0xFFu, rep.bg_frame_index, err_out, "shot_frames.") ||
+            !TryReadOptUInt<uint16_t>(sf_node, "refine_reject_mask", rep.refine_reject_mask, err_out, "shot_frames.") ||
+            !TryReadOptUInt<uint16_t>(sf_node, "mic_stalta_q8", rep.mic_stalta_q8, err_out, "shot_frames.") ||
+            !TryReadOptUInt<uint16_t>(sf_node, "mic_200ms_peak_dev", rep.mic_200ms_peak_dev, err_out, "shot_frames.") ||
+            !TryReadOptInt<int32_t>(sf_node, "mic_200ms_lead_us", rep.mic_200ms_lead_us, err_out, "shot_frames.") ||
+            !TryReadOptUInt<uint8_t>(sf_node, "mic_200ms_flags", rep.mic_200ms_flags, err_out, "shot_frames.") ||
+            !TryReadOptUInt<uint16_t>(sf_node, "reject_peak_dev", rep.reject_peak_dev, err_out, "shot_frames.")) {
             if (err_out.empty()) err_out = "Unsupported shot_frames.frames_version";
             return false;
         }

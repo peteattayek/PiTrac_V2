@@ -636,6 +636,7 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
                 }
                 fsm->t_last_fall_min_us = f_min;
                 fsm->t_last_fall_max_us = f_max;
+                fsm->last_fall_group_lo = (uint16_t)g_k;
                 fsm->quiet_run_active   = true;
                 fsm->quiet_start_group  = g_k;
                 fsm->state              = DSHOT_ADC_QUIET_WAIT;
@@ -1385,6 +1386,8 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
 
     uint32_t eligible_count  = 0u;
     bool     ambiguous       = false;
+    uint16_t rej_mask        = 0u;
+    uint16_t max_scan_peak   = 0u;
     bool     win_clipped     = false;
     uint16_t win_peak        = 0u;
     size_t   win_peak_k      = k_lo;
@@ -1456,6 +1459,7 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
         const size_t seg_hi = k - 1u;
         if (k <= k_hi) k++; // already inspected snap->ch5[k] <= exc_floor
         if (seg_len < 3u) pk_med = pk_v;
+        if (pk_v > max_scan_peak) max_scan_peak = pk_v;
 
         const uint16_t h_med = (pk_med > baseline) ? (uint16_t)(pk_med - baseline) : 0u;
         if (h_med < dip_tol) continue;
@@ -1493,6 +1497,7 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
                 if ((uint64_t)seg_lo <= fall_hi64 && (uint64_t)sat_lo >= fall_lo64) {
                     eligible_count++;
                     ambiguous = true;
+                    rej_mask |= DETECT_REJ_WIDTHS_FAIL;
                 }
                 continue;
             }
@@ -1565,6 +1570,7 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
             const float sat_mid_f = 0.5f * ((float)sat_lo + (float)sat_hi);
             if (!c_ok) {
                 ambiguous = true;
+                rej_mask |= unimodal ? DETECT_REJ_WIDTHS_FAIL : DETECT_REJ_NOT_UNIMODAL;
             } else {
                 if (rational_gt_i64(p1_in,  q1_in,  p1, q1)) { p1_in  = p1; q1_in  = q1; }
                 if (rational_gt_i64(p1,     q1,     p1_out, q1_out)) { p1_out = p1; q1_out = q1; }
@@ -1589,6 +1595,7 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
 
                 if (!(w1_lo_f > w2_hi_f) || !(rad_nom > 0.0f) || !(rad_lo > 0.0f) || !(rad_hi > 0.0f)) {
                     ambiguous = true;
+                    rej_mask |= DETECT_REJ_WIDTHS_FAIL;
                 } else {
                     fwhm_f    = sqrtf(rad_nom);
                     fwhm_lo_f = f32_step_pos(sqrtf(rad_lo), -1);
@@ -1614,6 +1621,7 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
                         fabsf(mid1 - sat_mid_f) > 0.25f * w2_f + 2.0f ||
                         (fwhm_hi_f - fwhm_lo_f) > 0.12f * fwhm_lo_f + 2.0f) {
                         ambiguous = true;
+                        rej_mask |= DETECT_REJ_WIDTHS_FAIL;
                     }
                 }
             }
@@ -1714,6 +1722,7 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
             rational_width_pq(partial_rise ? &ur.c50 : &ur.c_out, &uf.c_out, &pout, &qout);
         if (!widths_ok) {
             ambiguous = true;
+            rej_mask |= unimodal ? DETECT_REJ_WIDTHS_FAIL : DETECT_REJ_NOT_UNIMODAL;
         } else {
             // Exact rational containment: pin/qin <= p50/q50 <= pout/qout
             if (rational_gt_i64(pin, qin, p50, q50))   { pin = p50; qin = q50; }
@@ -1737,10 +1746,16 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
             const float r_flat = flank_flatness_score(
                 snap->ch5, seg_lo, seg_hi, pk_k, +1, stride,
                 pk_med, top_lo, top_hi, thr_625, lo_ramp, slope_ref, &scan_ops);
-            if ((f75 - f50) > q_lim || (f50 - f25) > q_lim || (f50 - f625) > tail_lim ||
-                (r50 - r75) > q_lim || (r25 - r50) > q_lim || (r625 - r50) > tail_lim ||
-                w_spread > w_lim || f_flat > flat_lim || r_flat > flat_lim) {
+            uint16_t shape_rej = 0u;
+            if ((f75 - f50) > q_lim || (f50 - f25) > q_lim ||
+                (r50 - r75) > q_lim || (r25 - r50) > q_lim) shape_rej |= DETECT_REJ_Q_LIM;
+            if ((f50 - f625) > tail_lim || (r625 - r50) > tail_lim) shape_rej |= DETECT_REJ_TAIL_LIM;
+            if (w_spread > w_lim)  shape_rej |= DETECT_REJ_W_SPREAD;
+            if (f_flat > flat_lim) shape_rej |= DETECT_REJ_F_FLAT;
+            if (r_flat > flat_lim) shape_rej |= DETECT_REJ_R_FLAT;
+            if (shape_rej != 0u) {
                 ambiguous = true;
+                rej_mask |= shape_rej;
             }
         }
         win_clipped = false;
@@ -1760,11 +1775,17 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
     }
     s_last_scan_ops = scan_ops;
 
+    const uint16_t scan_peak_dev = (max_scan_peak > baseline)
+                                 ? (uint16_t)(max_scan_peak - baseline) : 0u;
+    const bool sat_unclip = ((q & DQ_SATURATED) != 0u) && !win_clipped;
+
     // A clipped search window cannot be certified by the 50% width of a
     // different, unclipped excursion. Keep SATURATED and use fallback.
-    if (eligible_count != 1u || ambiguous || ((q & DQ_SATURATED) && !win_clipped)) {
-        out->quality = (uint16_t)(q | DQ_NO_CROSSING);
-        return out->quality;
+    if (eligible_count != 1u || ambiguous || sat_unclip) {
+        if (eligible_count == 0u) rej_mask |= DETECT_REJ_ELIG_ZERO;
+        if (eligible_count > 1u)  rej_mask |= DETECT_REJ_ELIG_MULTI;
+        if (sat_unclip)           rej_mask |= DETECT_REJ_SAT_UNCLIP;
+        goto reject_no_crossing;
     }
 
     if (compact_full_ring && win_seg_hi >= k_hi) {
@@ -1785,8 +1806,8 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
     const uint64_t rise_bound64 = (fragments == 1u) ? k_fall_max64 : k_fall_min64;
     if (frac_sub_lt_u64(win_rise_idx, win_rise_num, win_rise_den, rise_bound64) ||
         (!win_clipped && (win_p50 <= 0 || win_pin <= 0 || win_pout <= 0))) {
-        out->quality = (uint16_t)(q | DQ_NO_CROSSING);
-        return out->quality;
+        rej_mask |= DETECT_REJ_RISE_BOUND;
+        goto reject_no_crossing;
     }
 
     // 2^32 is exact in IEEE-754 float; every float < 2^32 is <= 2^32 - 256 <= UINT32_MAX.
@@ -1795,8 +1816,8 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
     const float span_samples  = win_clipped ? win_span_f : pq_to_f32(win_p50, win_q50);
     const float transit_ns_f  = span_samples * ns_per_sample;
     if (!(transit_ns_f > 0.0f) || !isfinite(transit_ns_f)) {
-        out->quality = (uint16_t)(q | DQ_NO_CROSSING);
-        return out->quality;
+        rej_mask |= DETECT_REJ_SPAN_BOUND;
+        goto reject_no_crossing;
     }
     out->adc_transit_ns = (transit_ns_f >= u32_cap_f)
                         ? UINT32_MAX : (uint32_t)(transit_ns_f + 0.5f);
@@ -1877,6 +1898,12 @@ static uint16_t refine_interval(const detect_shot_snap_t *snap,
             out->speed_valid  = true;
         }
     }
+    return out->quality;
+
+reject_no_crossing:
+    out->refine_reject_mask = rej_mask;
+    out->reject_peak_dev    = scan_peak_dev;
+    out->quality = (uint16_t)(q | DQ_NO_CROSSING);
     return out->quality;
 }
 
@@ -2022,7 +2049,13 @@ static uint32_t isqrt_u64(uint64_t n) {
     return (uint32_t)res;
 }
 
-bool detect_shot_refine_mic_ex(const detect_shot_snap_t *snap,
+#if defined(__GNUC__) && !defined(__clang__)
+#define DETECT_SIZE_OPT __attribute__((optimize("Os")))
+#else
+#define DETECT_SIZE_OPT
+#endif
+
+DETECT_SIZE_OPT bool detect_shot_refine_mic_ex(const detect_shot_snap_t *snap,
                                int64_t ref_age_us,
                                uint16_t min_thresh,
                                detect_shot_mic_t *out) {
@@ -2169,7 +2202,7 @@ bool detect_shot_refine_mic(const detect_shot_snap_t *snap,
 // 1.72-B / 1.72-D: O(1)-state, O(1)-stack streaming ch7 mic onset tracker.
 // ---------------------------------------------------------------------------
 
-bool detect_mic_cfg_valid(const detect_mic_cfg_t *cfg) {
+DETECT_SIZE_OPT bool detect_mic_cfg_valid(const detect_mic_cfg_t *cfg) {
     if (!cfg) return false;
     if (cfg->min_dev < DETECT_MIC_STREAM_MIN_DEV_MIN ||
         cfg->min_dev > DETECT_MIC_STREAM_MIN_DEV_MAX) return false;
@@ -2215,7 +2248,7 @@ static void mic_reset_block(detect_mic_tracker_t *tr) {
     tr->blk_sum_sq = 0u;
 }
 
-bool detect_mic_tracker_init(detect_mic_tracker_t *tr, const detect_mic_cfg_t *cfg) {
+DETECT_SIZE_OPT bool detect_mic_tracker_init(detect_mic_tracker_t *tr, const detect_mic_cfg_t *cfg) {
     if (!tr) return false;
     memset(tr, 0, sizeof(*tr));
     detect_mic_cfg_t c;
@@ -2235,7 +2268,7 @@ bool detect_mic_tracker_init(detect_mic_tracker_t *tr, const detect_mic_cfg_t *c
     return true;
 }
 
-void detect_mic_tracker_note_overrun(detect_mic_tracker_t *tr) {
+DETECT_SIZE_OPT void detect_mic_tracker_note_overrun(detect_mic_tracker_t *tr) {
     if (!tr || !tr->initialized) return;
     tr->state         = (uint8_t)DMIC_SYNC_QUIET;
     tr->quiet_run     = 0u;
@@ -2255,7 +2288,7 @@ static uint16_t iir_shift_u16(uint16_t cur, uint16_t target, unsigned shift) {
     return (uint16_t)(cur - d);
 }
 
-static void mic_finish_block(detect_mic_tracker_t *tr) {
+DETECT_SIZE_OPT static void mic_finish_block(detect_mic_tracker_t *tr) {
     const uint64_t n      = (uint64_t)DETECT_MIC_STREAM_BLOCK_SAMPLES;
     const uint64_t sum    = (uint64_t)tr->blk_sum;
     const uint64_t lhs    = n * tr->blk_sum_sq;
@@ -2313,7 +2346,7 @@ static void mic_finish_block(detect_mic_tracker_t *tr) {
     mic_reset_block(tr);
 }
 
-bool detect_mic_tracker_feed_batch(detect_mic_tracker_t *tr,
+DETECT_SIZE_OPT bool detect_mic_tracker_feed_batch(detect_mic_tracker_t *tr,
                                    const uint16_t *raw_samples,
                                    size_t count,
                                    uint64_t first_group,
@@ -2459,4 +2492,142 @@ bool detect_mic_tracker_feed_batch(detect_mic_tracker_t *tr,
         tr->have_expected  = true;
     }
     return emitted;
+}
+
+// ---------------------------------------------------------------------------
+// 1.83: Passive ~224 ms streaming O(1) causal STA/LTA + peak latch on ch7.
+// ---------------------------------------------------------------------------
+
+#define STALTA_SF_PEND_OVERRUN 0x10u
+#define STALTA_WARMUP          4096u
+
+// The ring retires every latch within 32768 groups, so unsigned 16-bit
+// differences distinguish expired and future samples even across wrap.
+_Static_assert(DETECT_MIC_STALTA_LOOKBACK_G <= 32768u, "STA/LTA history too short");
+
+DETECT_SIZE_OPT void detect_mic_stalta_init(detect_mic_stalta_t *st) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+}
+
+DETECT_SIZE_OPT void detect_mic_stalta_note_overrun(detect_mic_stalta_t *st) {
+    if (!st) return;
+    st->state_flags |= STALTA_SF_PEND_OVERRUN;
+}
+
+DETECT_SIZE_OPT void detect_mic_stalta_feed_batch(detect_mic_stalta_t *st,
+                                                  const uint16_t *raw_samples,
+                                                  size_t count,
+                                                  uint64_t first_group) {
+    if (!st || !raw_samples || count == 0u) return;
+
+    const uint32_t g0 = (uint32_t)first_group;
+    for (size_t k = 0u; k < count; k++) {
+        const uint32_t g = g0 + (uint32_t)k;
+        const uint8_t ep = (uint8_t)(g >> DETECT_MIC_STALTA_EPOCH_SHIFT);
+        const uint8_t si = ep & (DETECT_MIC_STALTA_SLOTS - 1u);
+        detect_mic_stalta_slot_t *sl = &st->slots[si];
+        // Retire on the group clock even for a whole epoch of bit-15 errors.
+        // A discontinuity spanning multiple epochs may skip a slot entirely.
+        if (ep != st->epoch_lo) {
+            if ((uint8_t)(ep - st->epoch_lo) >= DETECT_MIC_STALTA_SLOTS) {
+                memset(st->slots, 0, sizeof(st->slots));
+                st->state_flags &= STALTA_SF_PEND_OVERRUN;
+                st->epoch_lo = ep;
+            } else {
+                do {
+                    st->epoch_lo++;
+                    memset(&st->slots[st->epoch_lo & (DETECT_MIC_STALTA_SLOTS - 1u)], 0, sizeof(*sl));
+                } while (st->epoch_lo != ep);
+            }
+            if ((uint16_t)(g - st->clip_group_lo) >= 32768u)
+                st->state_flags = (uint8_t)(st->state_flags & ~DETECT_MIC_STALTA_F_CLIPPED);
+            if ((uint16_t)(g - st->overrun_group_lo) >= 32768u)
+                st->state_flags = (uint8_t)(st->state_flags & ~DETECT_MIC_STALTA_F_OVERRUN);
+        }
+        if (st->state_flags & STALTA_SF_PEND_OVERRUN) {
+            st->overrun_group_lo = (uint16_t)g;
+            st->state_flags = (uint8_t)((st->state_flags & ~STALTA_SF_PEND_OVERRUN) |
+                                         DETECT_MIC_STALTA_F_OVERRUN);
+        }
+        const uint16_t raw = raw_samples[k];
+        if (raw & 0x8000u) continue;
+        const uint16_t s = raw & 0x0FFFu;
+
+        if (st->warm_freeze == 0u) st->dc_q12 = (uint32_t)s << 12;
+
+        const uint16_t dc     = (uint16_t)((st->dc_q12 + 2048u) >> 12);
+        const uint16_t dev    = (s >= dc) ? (uint16_t)(s - dc) : (uint16_t)(dc - s);
+        const uint32_t dev_q4 = (uint32_t)dev << 4;
+        st->sta_q10 += dev_q4 - (st->sta_q10 >> 6);
+
+        const bool warmed = (st->warm_freeze >= STALTA_WARMUP);
+        uint16_t stalta_q8 = 0u;
+        bool update_slow = true;
+        if (!warmed) {
+            st->lta_q16 += dev_q4;
+            st->warm_freeze++;
+        } else {
+            const uint32_t lta_q10 = st->lta_q16 >> 6;
+            const uint32_t denom   = (lta_q10 > 512u) ? lta_q10 : 512u;
+            const uint32_t q8      = (st->sta_q10 << 8) / denom;
+            stalta_q8 = (q8 > 65535u) ? 65535u : (uint16_t)q8;
+            const bool high = (st->sta_q10 > (denom << 1));
+            if (high && st->warm_freeze < STALTA_WARMUP + 4096u) {
+                st->warm_freeze++;
+                update_slow = false;
+            } else {
+                if (!high) st->warm_freeze = STALTA_WARMUP;
+                st->lta_q16 += dev_q4 - (st->lta_q16 >> 12);
+            }
+        }
+        if (update_slow) {
+            st->dc_q12 = st->dc_q12 + (uint32_t)s - (st->dc_q12 >> 12);
+        }
+
+        if (s == 0u || s == 4095u) {
+            st->clip_group_lo = (uint16_t)g;
+            st->state_flags |= DETECT_MIC_STALTA_F_CLIPPED;
+        }
+        if (dev >= sl->peak_dev) {
+            sl->peak_dev = dev;
+            sl->peak_group_lo = (uint16_t)g;
+        }
+        if (warmed && stalta_q8 > sl->max_stalta_q8) {
+            sl->max_stalta_q8 = stalta_q8;
+            sl->stalta_group_lo = (uint16_t)g;
+        }
+    }
+}
+
+DETECT_SIZE_OPT void detect_mic_stalta_summarize(const detect_mic_stalta_t *st,
+                                                 uint64_t fall_group,
+                                                 detect_mic_stalta_summary_t *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!st) return;
+
+    const uint16_t end = (uint16_t)fall_group;
+    uint8_t flags = st->warm_freeze >= STALTA_WARMUP ? DETECT_MIC_STALTA_F_WARMED : 0u;
+    if ((uint16_t)(end - st->clip_group_lo) < DETECT_MIC_STALTA_LOOKBACK_G)
+        flags |= st->state_flags & DETECT_MIC_STALTA_F_CLIPPED;
+    if ((uint16_t)(end - st->overrun_group_lo) < DETECT_MIC_STALTA_LOOKBACK_G)
+        flags |= st->state_flags & DETECT_MIC_STALTA_F_OVERRUN;
+    if (st->state_flags & STALTA_SF_PEND_OVERRUN) flags |= DETECT_MIC_STALTA_F_OVERRUN;
+
+    for (uint32_t back = 0u; back < DETECT_MIC_STALTA_SLOTS; back++) {
+        const uint32_t si = (st->epoch_lo - back) & (DETECT_MIC_STALTA_SLOTS - 1u);
+        const detect_mic_stalta_slot_t *sl = &st->slots[si];
+        if (sl->peak_dev > out->peak_dev &&
+            (uint16_t)(end - sl->peak_group_lo) < DETECT_MIC_STALTA_LOOKBACK_G)
+            out->peak_dev = sl->peak_dev;
+        const uint16_t age = (uint16_t)(end - sl->stalta_group_lo);
+        if (sl->max_stalta_q8 > out->stalta_q8 && age < DETECT_MIC_STALTA_LOOKBACK_G) {
+            out->stalta_q8 = sl->max_stalta_q8;
+            out->lead_us = age * 8;
+        }
+    }
+
+    if (out->stalta_q8 >= DETECT_MIC_STALTA_HIT_Q8) flags |= DETECT_MIC_STALTA_F_HIT;
+    out->flags = flags;
 }

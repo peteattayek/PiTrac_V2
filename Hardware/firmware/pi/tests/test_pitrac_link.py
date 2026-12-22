@@ -3575,7 +3575,7 @@ class V174GoldenContract(Base):
         # 1. No-shot defaults
         no_shot = struct.pack(
             pl.SHOT_FRAMES_FMT,
-            0, 1, 0x1800BEEF, 0, 0, 0, 0, 0, 0, 0, b'\x00' * 8, 0, 0, 0xFF, b'\x00' * 13
+            0, 1, 0x1800BEEF, 0, 0, 0, 0, 0, 0, 0, b'\x00' * 8, 0, 0, 0xFF, 0, 0, 0, 0, 0, 0
         )
         d0 = self._link_for(pl.LINK_SHOT_FRAMES, no_shot).shot_frames()
         self.assertEqual(d0['boot_session_id'], 0x1800BEEF)
@@ -3583,6 +3583,9 @@ class V174GoldenContract(Base):
         self.assertEqual(d0['pulse_frame_idx'], [])
         self.assertIsNone(d0['bg_frame_index'])
         self.assertFalse(d0['has_bg_frame'] or d0['piv_straddle'] or d0['movie_mode'])
+        self.assertEqual((d0['refine_reject_mask'], d0['mic_stalta_q8'], d0['mic_200ms_peak_dev'],
+                          d0['mic_200ms_lead_us'], d0['mic_200ms_flags'], d0['reject_peak_dev']),
+                         (0, 0, 0, 0, 0, 0))
 
         # 2. 12-frame 87 fps movie + BG (11 pulses across frames 0..10, BG at 11)
         nibs = bytearray(8)
@@ -3590,7 +3593,8 @@ class V174GoldenContract(Base):
             nibs[k >> 1] |= (k & 0x0F) << ((k & 1) * 4)
         movie = struct.pack(
             pl.SHOT_FRAMES_FMT,
-            0, 1, 0x1800BEEF, 7, 12, 11, 0x07, 11, 100, 11500, bytes(nibs), 50, 11400, 11, b'\x00' * 13
+            0, 1, 0x1800BEEF, 7, 12, 11, 0x07, 11, 100, 11500, bytes(nibs), 50, 11400, 11,
+            0, 0, 0, 0, 0, 0
         )
         dm = self._link_for(pl.LINK_SHOT_FRAMES, movie).shot_frames()
         self.assertEqual(dm['seq'], 7)
@@ -3604,7 +3608,8 @@ class V174GoldenContract(Base):
         piv_nibs = bytes([0x00, 0x11, 0x01, 0, 0, 0, 0, 0])
         piv = struct.pack(
             pl.SHOT_FRAMES_FMT,
-            0, 1, 0x1800BEEF, 8, 3, 2, 0x03, 5, 100, 11500, piv_nibs, 875, 11400, 2, b'\x00' * 13
+            0, 1, 0x1800BEEF, 8, 3, 2, 0x03, 5, 100, 11500, piv_nibs, 875, 11400, 2,
+            0, 0, 0, 0, 0, 0
         )
         dp = self._link_for(pl.LINK_SHOT_FRAMES, piv).shot_frames()
         self.assertEqual(dp['pulse_frame_idx'], [0, 0, 1, 1, 1])
@@ -3638,6 +3643,71 @@ class V174GoldenContract(Base):
             parsed = json.loads(out[0])
             self.assertEqual(parsed['pulse_frame_idx'], [0, 0, 1, 1, 1])
             self.assertEqual(parsed['bg_frame_index'], 2)
+        finally:
+            pl._out, pl.decide = orig_out, orig_decide
+
+    def test_v183_shot_frames_reject_and_mic_stalta(self):
+        self.assertEqual(pl.SHOT_FRAMES_FMT, '<BBIIBBBBHH8sIIBHHHiBH')
+        self.assertEqual(pl.SHOT_FRAMES_BYTES, 48)
+
+        # 1. Backward-compatible all-zero v1.82 payload (13 reserved bytes)
+        v182_raw = struct.pack(
+            '<BBIIBBBBHH8sIIB13s',
+            0, 1, 0x1820CAFE, 12, 3, 2, 0x03, 5, 100, 11500,
+            bytes([0x00, 0x11, 0x01, 0, 0, 0, 0, 0]), 875, 11400, 2, b'\x00' * 13
+        )
+        d_old = self._link_for(pl.LINK_SHOT_FRAMES, v182_raw).shot_frames()
+        self.assertEqual(d_old['refine_reject_mask'], 0)
+        self.assertEqual(d_old['mic_stalta_q8'], 0)
+        self.assertEqual(d_old['mic_200ms_peak_dev'], 0)
+        self.assertEqual(d_old['mic_200ms_lead_us'], 0)
+        self.assertEqual(d_old['mic_200ms_flags'], 0)
+        self.assertEqual(d_old['reject_peak_dev'], 0)
+
+        # 2. v1.83 payload with positive int32 mic_200ms_lead_us and nonzero reject fields
+        v183_pos = struct.pack(
+            pl.SHOT_FRAMES_FMT,
+            0, 1, 0x1830BEEF, 41, 5, 4, 0x07, 5, 100, 8350,
+            bytes([0x10, 0x21, 0x03, 0, 0, 0, 0, 0]), 50, 8250, 4,
+            0x0084, 1874, 11, 119504, 0x03, 1420
+        )
+        d_pos = self._link_for(pl.LINK_SHOT_FRAMES, v183_pos).shot_frames()
+        self.assertEqual(d_pos['refine_reject_mask'], 0x0084)
+        self.assertEqual(d_pos['mic_stalta_q8'], 1874)
+        self.assertEqual(d_pos['mic_200ms_peak_dev'], 11)
+        self.assertEqual(d_pos['mic_200ms_lead_us'], 119504)
+        self.assertEqual(d_pos['mic_200ms_flags'], 0x03)
+        self.assertEqual(d_pos['reject_peak_dev'], 1420)
+
+        # 3. v1.83 payload with negative signed int32 mic_200ms_lead_us (post-fall impact)
+        v183_neg = struct.pack(
+            pl.SHOT_FRAMES_FMT,
+            0, 1, 0x1830BEEF, 42, 3, 2, 0x03, 5, 100, 11500,
+            bytes([0x00, 0x11, 0x01, 0, 0, 0, 0, 0]), 875, 11400, 2,
+            0x0000, 2560, 450, -1240, 0x0F, 0
+        )
+        d_neg = self._link_for(pl.LINK_SHOT_FRAMES, v183_neg).shot_frames()
+        self.assertEqual(d_neg['refine_reject_mask'], 0)
+        self.assertEqual(d_neg['mic_stalta_q8'], 2560)
+        self.assertEqual(d_neg['mic_200ms_peak_dev'], 450)
+        self.assertEqual(d_neg['mic_200ms_lead_us'], -1240)
+        self.assertEqual(d_neg['mic_200ms_flags'], 0x0F)
+        self.assertEqual(d_neg['reject_peak_dev'], 0)
+
+        # 4. show_shot_frames --json exposes all 6 exact keys
+        out = []
+        orig_out, orig_decide = pl._out, pl.decide
+        try:
+            pl._out = out.append
+            pl.decide = lambda _rc: None
+            pl.show_shot_frames(self._link_for(pl.LINK_SHOT_FRAMES, v183_pos),
+                                pl.argparse.Namespace(json=True))
+            parsed = json.loads(out[0])
+            for k in ('refine_reject_mask', 'mic_stalta_q8', 'mic_200ms_peak_dev',
+                      'mic_200ms_lead_us', 'mic_200ms_flags', 'reject_peak_dev'):
+                self.assertIn(k, parsed)
+            self.assertEqual(parsed['mic_200ms_lead_us'], 119504)
+            self.assertEqual(parsed['reject_peak_dev'], 1420)
         finally:
             pl._out, pl.decide = orig_out, orig_decide
 

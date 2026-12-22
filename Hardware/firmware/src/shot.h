@@ -614,6 +614,9 @@ typedef struct {
 
     // 1.80: Multi-frame PIV + movie + BG layout (reported via LINK_SHOT_FRAMES 0x0B)
     strobe_frame_plan_t   frame_plan;
+
+    // 1.83: Passive ~224 ms streaming ch7 STA/LTA + peak latch summary (LINK_SHOT_FRAMES[37..45])
+    detect_mic_stalta_summary_t mic_stalta;
 } shot_result_t;
 
 // ---------------------------------------------------------------------------

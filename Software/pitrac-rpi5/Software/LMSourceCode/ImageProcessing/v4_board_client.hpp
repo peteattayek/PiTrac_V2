@@ -178,6 +178,13 @@ struct BoardShotReport {
     uint32_t hold0_us = 0;
     uint32_t hold_rest_us = 0;
     std::optional<uint8_t> bg_frame_index;
+    // Firmware 1.83+ additive LINK_SHOT_FRAMES (0x0B) [35..47] read-only telemetry (0 on <= 1.82)
+    uint16_t refine_reject_mask = 0;
+    uint16_t mic_stalta_q8 = 0;
+    uint16_t mic_200ms_peak_dev = 0;
+    int32_t mic_200ms_lead_us = 0;
+    uint8_t mic_200ms_flags = 0;
+    uint16_t reject_peak_dev = 0;
 
     // Monotonic arrival timestamp when daemon/LM observed report
     int64_t observed_monotonic_ns = 0;

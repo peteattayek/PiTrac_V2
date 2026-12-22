@@ -30,10 +30,10 @@
         "min_silk_clearance": 0.15,
         "min_text_height": 1.0,
         "min_text_thickness": 0.15,
-        "min_through_hole_diameter": 0.2,
+        "min_through_hole_diameter": 0.3,
         "min_track_width": 0.1,
         "min_via_annular_width": 0.075,
-        "min_via_diameter": 0.35,
+        "min_via_diameter": 0.45,
         "solder_mask_to_copper_clearance": 0.09,
         "use_height_for_length_calcs": true
       },
@@ -50,12 +50,8 @@
       ],
       "via_dimensions": [
         {
-          "diameter": 0.35,
-          "drill": 0.2
-        },
-        {
-          "diameter": 0.4,
-          "drill": 0.2
+          "diameter": 0.45,
+          "drill": 0.3
         }
       ]
     }
@@ -76,8 +72,8 @@
         "name": "Default",
         "priority": 2147483647,
         "track_width": 0.15,
-        "via_diameter": 0.4,
-        "via_drill": 0.2,
+        "via_diameter": 0.45,
+        "via_drill": 0.3,
         "wire_width": 6
       },
       {
