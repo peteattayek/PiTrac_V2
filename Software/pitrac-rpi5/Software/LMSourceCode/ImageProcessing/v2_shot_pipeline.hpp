@@ -275,6 +275,8 @@ struct V2ShotPipelineConfig {
 struct V2RefinedStereoPoint {
     int pulse_idx = -1;
     uint8_t frame_idx = 0;
+    int cam0_det_idx = -1;
+    int cam1_det_idx = -1;
     double cam0_cx = 0.0;
     double cam0_cy = 0.0;
     double cam0_r = 0.0;
@@ -357,6 +359,15 @@ struct V2ProcessedShot {
 // Called before accepting a joint lock when both cameras supplied observations.
 // Record the independent comparison (if available) and return false on veto.
 bool CheckZeroMlStereoAgreement(V2ProcessedShot& shot, double diff_rpm, double limit_rpm);
+
+// Compute exposure-scaled background subtraction factor for frame_index with configurable upper clamp:
+// - Frame 0: clamp(hold0_us / hold_rest_us, 0, max_scale) when both > 0, else 0.0.
+// - Frames > 0: 1.0.
+double ComputeBgSubtractionScaleRaw(
+    uint8_t frame_index,
+    uint32_t hold0_us,
+    uint32_t hold_rest_us,
+    double max_scale = 25.0);
 
 // Compute exposure-scaled background subtraction factor for frame_index:
 // - Frame 0: clamp(hold0_us / hold_rest_us, 0, 1) when both > 0, else 0.0 (never over-subtract short F0).

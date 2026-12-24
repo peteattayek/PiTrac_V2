@@ -126,6 +126,43 @@ float EstimateTrueBlackLevel(
     return std::clamp(bl, 0.0f, std::min(4095.0f, fallback_ped));
 }
 
+// Sensor-agnostic hardware black-level estimator for longer-exposure frames (sk > 1,
+// e.g., FW 1.86 outdoor f0 where hold0_us > hold_rest_us):
+// On mutually unsaturated pixels, sk * bg_raw - f_raw = (sk - 1) * bl - S_strobe.
+// Since S_strobe >= 0 on illuminated areas and ~0 across most of the frame, median p50
+// recovers true hardware black level without amplifying (pedestal12 - bl_true) by (sk - 1).
+float EstimateTrueBlackLevelScaleGt1(
+    const cv::Mat& f_raw,
+    const cv::Mat& f_max,
+    const cv::Mat& bg_raw,
+    const cv::Mat& bg_max,
+    float sk,
+    float sat_thresh,
+    float fallback_bl) {
+    const float upper_bl = std::clamp(fallback_bl, 0.0f, 4095.0f);
+    if (sk <= 1.001f) return upper_bl;
+    const int H2 = f_raw.rows;
+    const int W2 = f_raw.cols;
+    std::vector<float> samples;
+    samples.reserve(static_cast<size_t>((H2 / 4 + 1) * (W2 / 4 + 1)));
+    for (int y = 0; y < H2; y += 4) {
+        const float* fr = f_raw.ptr<float>(y);
+        const float* fm = f_max.ptr<float>(y);
+        const float* br = bg_raw.ptr<float>(y);
+        const float* bm = bg_max.ptr<float>(y);
+        for (int x = 0; x < W2; x += 4) {
+            if (bm[x] < sat_thresh && fm[x] < sat_thresh) {
+                samples.push_back(sk * br[x] - fr[x]);
+            }
+        }
+    }
+    if (samples.size() < 64u) return upper_bl;
+    const size_t idx = samples.size() / 2u;  // median p50
+    std::nth_element(samples.begin(), samples.begin() + static_cast<std::ptrdiff_t>(idx), samples.end());
+    const float bl = samples[idx] / (sk - 1.0f);
+    return std::clamp(bl, 0.0f, upper_bl);
+}
+
 // T3.1 / T3.3 ball-size morphological band-pass on a 2x-binned image:
 //   O_small(I) - O_large(I)
 // where O_large is computed at 4x downsampled from full-res (2x down from 2x)
@@ -209,15 +246,16 @@ void ComputeClean2xFramesForCam(
         const RawFrame* f = raw_bundle.GetCamFrame(role, fi);
         if (!f || !HasValidRaw12(*f) || f->width != bg_f->width || f->height != bg_f->height) return;
 
+        const float sk = static_cast<float>(ComputeBgSubtractionScaleRaw(fi, hold0_us, hold_rest_us, 25.0));
+
         cv::Mat f_raw, f_max;
         size_t f_sat_count = 0u;
-        const bool need_f_max = (bg_sat_count > 0u);
+        const bool need_f_max = (bg_sat_count > 0u) || (sk > 1.001f);
         if (!UnpackRaw12To2xRaw(*f, f_raw, need_f_max ? &f_max : nullptr,
                                 cfg.bg_sat_thresh_raw12, need_f_max ? &f_sat_count : nullptr)) {
             return;
         }
 
-        const float sk = static_cast<float>(ComputeBgSubtractionScale(fi, hold0_us, hold_rest_us));
         auto it = frame_energy.find(fi);
         E[si] = (it != frame_energy.end() && it->second > 0.0f) ? it->second : 1.0f;
         if (fi != 0u && std::abs(E[si] - 1.0f) < 1e-3f) {
@@ -227,10 +265,132 @@ void ComputeClean2xFramesForCam(
         D[si].create(H2, W2, CV_32FC1);
         const float f_ped = static_cast<float>(f->pedestal12);
 
-        if (bg_sat_count == 0u) {
+        if (sk > 1.001f) {
+            // Branch 5 (SW v1.87.1 / FW 1.86 outdoor longer f0 exposure, hold0_us > hold_rest_us):
+            // - Estimate true hardware black level on mutually unsaturated pixels so
+            //   (pedestal12 - bl_true) is never amplified by (sk - 1) into a fake floor.
+            // - Distinguish predicted ambient saturation (amb_sat) from bright strobe-lit
+            //   ball highlights clipping f0 over unsaturated ambient.
+            // - Zero dilated amb_sat && (f_max >= sat_thr) direct-sun/sky halos, apply
+            //   exact sk-scaled subtraction on !amb_sat pixels, and lazily fall back to
+            //   T3.1/T3.3 band-pass with adaptive p50/p90 floor on transient amb_sat && !mask pixels.
+            const float sat_thr = cfg.bg_sat_thresh_raw12;
+            const float fallback_bl = std::clamp(std::min(f_ped, bg_ped), 0.0f, 4095.0f);
+            const float bl = EstimateTrueBlackLevelScaleGt1(
+                f_raw, f_max, bg_raw, bg_max, sk, sat_thr, fallback_bl);
+
+            auto is_amb_sat = [sat_thr, bl, sk](float bm) -> bool {
+                return (bm >= sat_thr) || (bl + sk * std::max(0.0f, bm - bl) >= sat_thr);
+            };
+
+            cv::Mat amb_sat_mask(H2, W2, CV_8UC1, cv::Scalar(0));
+            bool has_amb_sat_mask = false;
+            if (f_sat_count > 0u) {
+                for (int y = 0; y < H2; ++y) {
+                    const float* fm = f_max.ptr<float>(y);
+                    const float* bm = bg_max.ptr<float>(y);
+                    uint8_t* sm = amb_sat_mask.ptr<uint8_t>(y);
+                    for (int x = 0; x < W2; ++x) {
+                        if (fm[x] >= sat_thr && is_amb_sat(bm[x])) {
+                            sm[x] = 255u;
+                            has_amb_sat_mask = true;
+                        }
+                    }
+                }
+                if (has_amb_sat_mask) {
+                    const cv::Mat se_sun = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(21, 21));
+                    cv::dilate(amb_sat_mask, amb_sat_mask, se_sun);
+                }
+            }
+
+            bool has_unsat_in_amb_sat = false;
+            bool has_any_amb_sat = has_amb_sat_mask;
+            for (int y = 0; y < H2 && !has_unsat_in_amb_sat; ++y) {
+                const float* bm = bg_max.ptr<float>(y);
+                const uint8_t* sm = amb_sat_mask.ptr<uint8_t>(y);
+                for (int x = 0; x < W2; ++x) {
+                    if (is_amb_sat(bm[x])) {
+                        has_any_amb_sat = true;
+                        if (sm[x] == 0u) {
+                            has_unsat_in_amb_sat = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (has_bg_sat_out && has_any_amb_sat) *has_bg_sat_out = true;
+
+            cv::Mat bp_fallback;
+            float bp_sat_floor = 0.0f;
+            if (has_unsat_in_amb_sat) {
+                cv::Mat i0(H2, W2, CV_32FC1);
+                #ifdef _OPENMP
+                #pragma omp parallel for schedule(static)
+                #endif
+                for (int y = 0; y < H2; ++y) {
+                    const float* fr = f_raw.ptr<float>(y);
+                    float* dst = i0.ptr<float>(y);
+                    for (int x = 0; x < W2; ++x) {
+                        const float v = fr[x] - bl;
+                        dst[x] = v > 0.0f ? v : 0.0f;
+                    }
+                }
+                ComputeT3BandPass2x(i0, cfg.t3_small_diam_2x, cfg.t3_large_diam_4x, bp_fallback);
+                std::vector<float> bp_sat_vals;
+                const size_t total_stride4 =
+                    static_cast<size_t>((H2 + 3) / 4) * static_cast<size_t>((W2 + 3) / 4);
+                bp_sat_vals.reserve(total_stride4);
+                for (int y = 0; y < H2; y += 4) {
+                    const float* bm = bg_max.ptr<float>(y);
+                    const uint8_t* sm = amb_sat_mask.ptr<uint8_t>(y);
+                    const float* bp = bp_fallback.ptr<float>(y);
+                    for (int x = 0; x < W2; x += 4) {
+                        if (is_amb_sat(bm[x]) && sm[x] == 0u) {
+                            bp_sat_vals.push_back(bp[x]);
+                        }
+                    }
+                }
+                if (bp_sat_vals.size() >= 64u) {
+                    const size_t pct_num = (bp_sat_vals.size() * 4u >= total_stride4) ? 90u : 50u;
+                    const size_t idx = std::min(bp_sat_vals.size() - 1u, (bp_sat_vals.size() * pct_num) / 100u);
+                    std::nth_element(bp_sat_vals.begin(),
+                                     bp_sat_vals.begin() + static_cast<std::ptrdiff_t>(idx),
+                                     bp_sat_vals.end());
+                    bp_sat_floor = bp_sat_vals[idx];
+                }
+            }
+
+            #ifdef _OPENMP
+            #pragma omp parallel for schedule(static)
+            #endif
+            for (int y = 0; y < H2; ++y) {
+                const float* fr = f_raw.ptr<float>(y);
+                const float* br = bg_raw.ptr<float>(y);
+                const float* bm = bg_max.ptr<float>(y);
+                const uint8_t* sm = amb_sat_mask.ptr<uint8_t>(y);
+                const float* bp = has_unsat_in_amb_sat ? bp_fallback.ptr<float>(y) : nullptr;
+                float* dr = D[si].ptr<float>(y);
+                for (int x = 0; x < W2; ++x) {
+                    if (sm[x] != 0u) {
+                        dr[x] = 0.0f;
+                    } else if (!is_amb_sat(bm[x])) {
+                        const float bv = br[x] - bl;
+                        const float v = (fr[x] - bl) - sk * (bv > 0.0f ? bv : 0.0f);
+                        dr[x] = v > 0.0f ? v : 0.0f;
+                    } else if (bp != nullptr) {
+                        const float v = bp[x] - bp_sat_floor;
+                        dr[x] = v > 0.0f ? v : 0.0f;
+                    } else {
+                        dr[x] = 0.0f;
+                    }
+                }
+            }
+        } else if (bg_sat_count == 0u) {
             // Unsaturated BG (all indoor shots & unsaturated matched-exposure outdoor shots):
             // exact pedestal-removed exposure-ratio subtraction removes both ambient and
             // per-frame dark/strobe-haze offset without inflating f1's background floor.
+            // Keep v1.87's unit cap in the (1, 1.001] tolerance band too.
+            const float legacy_sk = std::min(sk, 1.0f);
             #ifdef _OPENMP
             #pragma omp parallel for schedule(static)
             #endif
@@ -240,7 +400,7 @@ void ComputeClean2xFramesForCam(
                 float* dr = D[si].ptr<float>(y);
                 for (int x = 0; x < W2; ++x) {
                     const float bv = br[x] - bg_ped;
-                    const float v = (fr[x] - f_ped) - sk * (bv > 0.0f ? bv : 0.0f);
+                    const float v = (fr[x] - f_ped) - legacy_sk * (bv > 0.0f ? bv : 0.0f);
                     dr[x] = v > 0.0f ? v : 0.0f;
                 }
             }
@@ -320,7 +480,7 @@ void ComputeClean2xFramesForCam(
                     }
                 }
                 if (bp_sat_vals.size() >= 64u) {
-                    // Use p95 only when a large fraction (>= 25%) of the frame is unsat-in-satBG
+                    // Use p90 only when a large fraction (>= 25%) of the frame is unsat-in-satBG
                     // (e.g. cloud/sky shift); use median on smaller localized saturated BG patches
                     // so a real ball occupying > 5% of the patch is never self-subtracted.
                     const size_t pct_num = (bp_sat_vals.size() * 4u >= total_stride4) ? 90u : 50u;

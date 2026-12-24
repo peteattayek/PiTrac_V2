@@ -54,6 +54,8 @@ Cross-references to `Q<n>` are open questions in `PROGRESS.md` §3. `A<n>` are f
 | **CR-36** | **Positive `~0.35–0.50 V` DC pedestal on `U12B` (`R96`, `R100`/`R98`) & `U14` (`HPF_HOLD`) disposition** | 🔴 **High — measured in Batches 2–5 on Board 5 (2026-12-14)** — pairs with `CR-35` | Low-Z `~0.35–0.50 V` `V_ped` buffer + re-tie `R96`/`R100` (`R98`, `CR-35` `1 kΩ`); optional `C81 → 1 µF` or omit `U14` | `R96`/`R100` to `GND` parks `U12B` at `+13.75 mV` (`8–9` codes, `< 1 mV` downward margin); a clearing address reflection drives `U12B` `~400–600` codes below `0 V`, clamping `ADC5` for `~0.7–1.5 s` and shrinking `L_eff_X` from `40.15 mm` to `23–31 mm` (`Partial r = +0.916, p = 5.9e-9`, `N = 27`). Armed-wide `HPF_HOLD` is unsuitable; `HPF_TRACK` (`τ = 0.66 s` or `2.0 s`) covers down to `0.5 m/s` putts cleanly, so `U14` is needed only for `CR-35` fast reset (or optional pulse-gated `< 1–2 m/s` `HOLD`) and can otherwise be omitted |
 | **CR-37** | **Investigate ribbon cable with alternating contacts between RP2354 PCB and strobe PCB** | 🟡 **Open investigation — requested 2026-12-18 (owner)** — relates to `CR-06`, `CR-11`, `CR-23` | Evaluate keyed IDC/FFC connector + alternating `VIR`/`Strobe_RET` pinout | Discrete strobe wires need bulky terminals (`CR-06`) and careful manual twisting (`CR-23` item 6) to keep `9 A` fast-edge loop inductance low inside a compact enclosure |
 | **CR-38** | **Move `D11` and `D12` closer together: 40 → 30 mm** (smallest light-sheet trigger, for enclosure rev C) | 🟡 Med — requested 2026-12-23 (owner) | Layout only: move `D12` and its TIA 10 mm toward `D11`, clear a strip for the light baffle, turn `D12` 90° | Enclosure rev C still works at 40 mm, but its thinnest wall between two front openings stays at 5 mm instead of 10.5 mm |
+| **CR-39** | **Wide-input `9–24 V → 5.2 V` onboard buck + USB-C PD `20 V` sink** — with **Option A** (`LM5157` `36 V` boost from switched `V_BUS`) vs **Option B** (boost-free `20 V` direct `3`-LED strobe strings) | 🟡 Med — requested 2026-12-24 (owner) | `9–24 V` USB-C PD sink (`≥ 2.0 A` @ `20 V`, works w/ `45 W` Pi 5 brick) + optional DC/XT30 + `5.2 V` sync buck + `3.3 V` standby buck; optionally delete `LM5157` (`Option B`) | Unit stays tied to an external `5.2 V` Meanwell + heavy `14 AWG` cable indoors, needs an external `PD + 5.2 V buck` box for outdoor batteries, and keeps `CR-25`'s `0.33 V` boost droop on the Pi 5 `+5 V` rail |
+| **CR-40** | **Optional Pi 5 `SPI0` breakout header for a sunlight-readable onboard display** (E-Paper or Sharp Memory LCD) | 🟢 Low / Optional — requested 2026-12-24 (owner) | 1 keyed 10–12 pin header (`~$0.30`, `DNP`-able) + `33–100 Ω` series resistors; uses already-free `J8` `SPI0` + unused Pi GPIOs | Both Pi 5 `CAM/DISP` ports are occupied by the two Mira220 cameras, and `J8` is blocked by the seated board — without a routed `SPI0` header, adding an optional outdoor screen requires flying leads or micro-HDMI |
 
 *CR-10 was never assigned.*
 
@@ -3238,3 +3240,239 @@ new, so re-run `cal demod`, `cal model` and `detect path`.
    180 mm above the mat at 380 and 430 mm. Calculation says they should match to within 2 %.
 3. **Temperature:** `D11`'s base at 25 % duty must be no hotter than today (`CR-12`: 87.5–98 °C).
 4. **Alignment:** `D11` and `D12` within 0.1 mm sideways on the assembled board.
+
+---
+
+## CR-39 — 🟡 Wide-input `9–24 V → 5.2 V @ 10 A` onboard buck + USB-C PD `20 V` sink
+
+> **Status: requested by the owner, 2026-12-24.** Architecture & BOM vetted, schematic/layout
+> not started. Relates to `CR-03` (`+5V_IN` sense), `CR-06` (power input terminal), `CR-07`
+> (`12 V` rail), `CR-25` (`VIR` boost rail sag), `CR-29` (housekeeping ADC), and
+> `BURNDOWN.md` `R7` (outdoor field power).
+
+### Why
+
+Today `J1` accepts regulated **`5.2 V` directly** from an external Meanwell `LRS-75-5` (clamped at
+`6.0 V` by `D1` `SMBJ6.0A`). That carries the full Pi 5 + `36 V` boost + `3 A` beam current
+(`~4–6 A` peaks) over external cabling where even tens of milliohms of wire/connector drop pull
+the rail toward Pi 5's `4.64 V` brownout warning and the `LM5157` `4.52 V` UVLO.
+
+Moving regulation onto the board (`9–24 V` in → local `5.20 V` buck) solves indoor and outdoor
+power together for `~$6–$8` in added PCB BOM (and lets the exact same passives accept `20 V`
+USB-C PD, `20 V Max` tool batteries, and `18 V` tool batteries interchangeably — both `"20 V Max"`
+and `"18 V"` tool packs are identical `5S` Li-ion `15.0–21.0 V` batteries):
+- **Indoors:** runs from a standard **`45 W` Raspberry Pi 5 USB-C PD supply (`20 V @ 2.25 A`,
+  `RP-008438-DS`)**, any `65 W` USB-C PD brick, or a `$15` `19–20 V` laptop charger instead of an
+  open-frame Meanwell `LRS-75-5` and bulky `14 AWG` cable (roughly cost-neutral on total system
+  BOM).
+- **Outdoors (optional, `$0` extra for indoor-only users):** plugs straight into **any
+  off-the-shelf `45–100 W` USB-C PD laptop power bank** (`20 V` rail, airline-safe `≤ 100 Wh`,
+  `~5–6 h` runtime) or an **`18 V / 20 V Max` power-tool battery** (or `12 V` LiFePO4 pack under
+  Option A) with **zero external step-down box** and **zero internal lithium-battery
+  shipping/UN38.3 burden** if selling boards or kits.
+- **Electrical margin:** pulling `~0.5–1.5 A` at `12–20 V` cuts external cable current `3–4×`
+  and eliminates cable-drop brownouts at `J8`.
+
+### The change
+
+1. **Wide-input power entry (`9–24 V`, `V_BUS`):**
+   - **Dedicated USB-C PD Power-In port** (kept separate from `J6` MCU bench USB-C) with an
+     autonomous PD sink IC (e.g. `CH224K`, `HUSB238`, or `STUSB4500`) configured to request
+     **`20 V @ ≥ 2.0 A`** (fallback `15 V @ ≥ 2.5 A` or `12 V @ ≥ 3.0 A` — accepting `≥ 2.0 A`
+     at `20 V` ensures the official **`45 W` Pi 5 charger (`20 V / 2.25 A`)** negotiates `20 V`
+     cleanly). Gate the main buck `EN` on `V_BUS ≥ 9 V` (or `≥ 14 V` if using Option B) so a
+     plain `5 V` phone charger cannot attempt to boot the Pi.
+   - **Optional auxiliary DC barrel / XT30 input** (`9–24 V`, ideal-diode / dual-FET OR'd with
+     the USB-C PD port) for `18 V / 20 V Max` power-tool battery docks, `12 V` LiFePO4 packs
+     (Option A), or standard `19–20 V` laptop bricks.
+   - **Input protection:** `28–30 V` TVS and `≥ 30 V` reverse-polarity P-FET/ideal-diode on
+     `V_BUS`; move the `6.0 V` clamp (`SMBJ6.0A`) to the local `5.2 V` buck output.
+2. **Onboard synchronous `9–24 V → 5.20 V` main buck:**
+   - Place a high-efficiency synchronous buck (`5.15–5.20 V` output, short heavy pour straight to
+     `J8` pins 2/4 and the board's `+5 V` loads). Sizing: **`≥ 6–8 A`** suffices once the strobe
+     moves onto `V_BUS` (Options A or B below); size **`≥ 10 A`** only if the boost stays on
+     `+5 V`.
+   - Either feed `+5V_IN` ahead of `Q3` or use the buck's own `EN` pin as the soft latch
+     (eliminating `Q3`'s pass-FET drop while preserving fail-safe pull-down on `LATCH_CONTROL`
+     through MCU reset).
+3. **Wide-input `+3V3` standby micro-buck (replaces `U2` `NCP1117-3.3` on `V_BUS`):**
+   - Do **not** feed `NCP1117-3.3` from `20 V` (exceeds its `15 V` max rating and wastes standby
+     power). Use a small `30–40 V`-rated low-$I_q$ synchronous buck (`~100–300 mA`, e.g.
+     `LMR51406`/`TPS560430` class) from `V_BUS` → `+3V3` always-on, diode-OR'd with `J6` USB-C
+     (`D8` + `3.3 V` LDO) so bench flashing/CLI over `J6` still powers only the RP2354B and
+     refuses to latch the Pi or strobe rail.
+4. **Strobe / `VIR` rail architecture (two options to decide before schematic capture):**
+   - **Option A — Keep `LM5157` `36 V` boost, fed from switched `V_BUS` (`9–24 V → 36 V`):**
+     - **Mandatory safety gate:** place a `≥ 30 V` high-side disconnect P-FET / load switch
+       (driven by `LATCH_CONTROL`) **ahead of `L1`/`D2`**, because a boost converter's inductor
+       and rectifier diode pass `V_BUS` straight through to `VIR` even when `LM5157` is disabled;
+       without the upstream FET, `VIR` would stay live at `20 V` in standby (`safe_off_proven`
+       requires `VIR = 0 V`).
+     - Cuts boost step-up ratio from `7×` (`85.6 %` duty, `~82 %` eff) to `1.8–3×` (`44–67 %`
+       duty, **`~93–95 %` eff**), delivers `~3×` faster `VIR` refill at the same switch current
+       limit, and **completely isolates the Pi 5 `5.2 V` rail and `+5VA` from `CR-25`'s `0.33 V`
+       strobe-refill dips**.
+     - Reuses existing `5`-LED `IR_LED_Strobe` PCBs untouched, works with `12 V` LiFePO4 packs,
+       and uses `100 %` of an `18 V / 20 V Max` tool battery down to `15 V`. (Retune `LM5157`
+       `R3/R4` UVLO for `~8.5 V / 8.0 V`, check `L1` `6.8–10 µH`, and retune `R5/C2`.)
+   - **Option B — Delete the `36 V` boost completely (`20 V` direct-drive `3`-LED strobe strings):**
+     - **Why `3`-LED strings (and NOT `4`-LED strings):** Vishay `VSMA1085400X02` is `3.9 V` typ
+       (`4.4 V` max) at `4.5–5 A` pulsed (`100 µs`). A **`4`-LED string** needs `19.6 V` typ /
+       `21.6 V` max (drops out on `20 V` sag and fails on `18 V` batteries — **no-go**). A
+       **`3`-LED string** needs `11.7 V` typ (`13.2 V` max) + `1.2–1.5 V` ballast (`0.27–0.33 Ω`)
+       + `2.2–2.5 V` sink/sense (`0.068 Ω` sense at `13.5–18 A` + `Q10` + `Q9`) = **`~15.3 V`
+       typ / `~17.2 V` worst-case max**. (`940 nm` `VSMA1094400X02` has even more headroom.)
+     - **Strobe array geometry & `18 A` sink BOM updates (preserves `CR-38` 2-row height!):**
+       `4` parallel strings of `3` LEDs (`12` LEDs total, `+20 %` optical power vs. today's `10`
+       LEDs, **`18 A`** sink current at `4.5 A`/string; or `3 × 3 = 9` LEDs @ `13.5 A`) laid out
+       as **`2 rows × 6 LEDs`** (two `3`-LED strings side-by-side per row) so enclosure rev C's
+       two-row window height stays unchanged. Required BOM updates vs. Board v4 for `18 A`:
+       - **`Q9` (`IRLR2905`, D-PAK `55 V / 42 A`):** already fine (`V_DS` drops `~13.5 → ~5 V`,
+         cutting peak pulse power from `~122 W` to `~90 W`).
+       - **`Q10` (`AO3400A`, SOT-23) → `≤ 5–10 mΩ` `SO-8` / `DFN3×3` / `D-PAK` logic-level FET:**
+         `AO3400A` (`~28 mΩ`) drops `~0.50 V` and crowds SOT-23 bondwires at `18 A`; upgrading
+         (`~$0.15`) restores pulse margin and reclaims `~0.4 V` of headroom.
+       - **`R65 ∥ R66` (`0.135 Ω`) → `0.068 Ω`:** keeps the exact `1.22 V` `CurrentSense_ADC`
+         scale and saves `1.2 V` of headroom (`0.135 Ω × 18 A = 2.43 V` would eat into margin).
+       - **`D10` (`SS26` `2 A` SMA) → `3–5 A` Schottky (`SS54` / `B540C`):** harness inductive
+         energy ($\frac{1}{2} L I^2$) quadruples at `2×` current.
+       - **`18 A` harness / layout:** either pair with **`CR-37`** (alternating
+         `V_BUS`/`Strobe_RET` ribbon — e.g., `16`-pin = `8` pairs, `2.25 A`/pair) **or** move
+         `C_strobe + Q9/Q10/D10/R_sense` onto the `IR_LED_Strobe` PCB so the `18 A` loop stays
+         `~1 cm` long and the inter-board cable carries only `~1 A` DC refill + logic
+         `Gate`/`Pulse` signals.
+     - **Mandatory current-limited refill into `C_strobe`:** put **`~1,360–2,000 µF` `25 V`**
+       — e.g., **`2× Rubycon 25TPV820M10X10.5`** (`1,640 µF`, `0.33 J` at `20 V`, **exact drop-in
+       same-family / same `10 × 10.5 mm` footprint** as Board v4's `C13`/`C15`
+       `50TPV330M10X10.5` `660 µF / 0.43 J`), or **`2× 680 µF 25 V` solid-polymer** for `~3×`
+       lower ESR at `18 A`, plus upgrading the `8× 1206` local ceramics (`C16–C21/C23/C26`) from
+       `2.2 µF 50 V` (`~8 µF` derated) to `10 µF 35–50 V X7R` (`~30–40 µF` effective) — behind
+       the switched `V_BUS` latch FET, fed through a **`~0.8–1.0 A` current limiter (or `10 Ω`
+       resistor)** so startup inrush and post-burst refill never trip a `45 W` USB-C PD charger's
+       `2.25 A` OCP or sag the Pi 5 buck. Because Option B has no `CR-25` boost hiccup, `~1 A`
+       (`1 mC/ms`) fully refills the bank between slow-ball pulses (`PIV` `20 µs` @ `8.3 ms` gap =
+       `0.36 mC` → `0.18–0.26 V` sag; `PUTT` `35 µs` @ `20–35 ms` gap = `0.63 mC` →
+       `0.32–0.46 V` sag). The real un-refilled worst case is a fast `SHORT 5 × 20 µs` burst
+       (`1.80 mC` at `18 A`, or `1.35 mC` on `3 × 3`): **`0.90–1.32 V`** sag (plus
+       `~0.20–0.25 V` ESR step across `2` parallel cans; refills in `~2 ms`; average refill
+       dissipation `< 0.03 W`). *(Only add a 3rd `1,000 µF` can if zero-refill back-to-back
+       legacy `5 × 100 µs` `9 mC` bursts are required.)*
+     - **Benefits:** deletes `LM5157`, `8.5 A` `L1`, `D2`, `GNDA`, `1 MHz` boost EMI near the
+       TIA, `CR-25` hiccup, and the `36 V` hazard on `D12` (max board voltage drops to `21 V`;
+       `VBPW34FAS` capacitance at `15–20 V` is `~13–15 pF` vs `~10–12 pF` at `36 V`, fine with
+       `CR-19`'s `120 kΩ / 1.5 pF` TIA; `Q9` peak pulse power drops from `122 W` to `~90 W`;
+       `CR-07`'s `12 V` gate rail becomes a tiny `12 V` LDO off switched `V_BUS`).
+     - **Tradeoffs:** requires respinning the 2-layer `IR_LED_Strobe` PCB from `5`-LED to `3`-LED
+       strings, drops `12 V` battery support, and on `18 V / 20 V Max` `5S` tool batteries holds
+       full `100 µs` constant-current regulation over the top `~75–85 %` of the pack (`21 V → ~17 V`;
+       set firmware low-battery warning/cutoff near `16.5–16.8 V`, which also extends Li-ion life).
+
+### Firmware impact
+
+- Existing `ADC1` (`+5V_IN ÷ 2`, `CR-03`) continues sensing the regulated `5.2 V` output, so
+  existing rail-health checks and USB-only latch refusal remain intact.
+- Add a `V_BUS` resistor divider to a housekeeping ADC channel (`CR-29` I2C ADC) to report input
+  source / battery voltage in `stat` and `pitrac-web`, and trigger an orderly Pi shutdown
+  (`RPI5_SHUTDOWN`) if a battery pack drops below its configured low-voltage cutoff.
+- If `Q3` is replaced by the buck `EN` pin, verify `LATCH_CONTROL` polarity and pull-down so an
+  RP2354 reset still drops `+5 V` safely (unless `CR-26` hold is also implemented).
+
+### Verify
+
+1. **Full load across sources:** Run Pi 5 + dual Mira220 + armed `25 %` beam + `10×` live
+   `5×20 µs` and `5×100 µs` strobe bursts from (a) a **`45 W` Pi 5 USB-C PD brick (`20 V / 2.25 A`)**,
+   (b) a `65 W` USB-C PD power bank (`20 V`), and (c) an `18 V / 20 V Max` tool battery (or bench
+   PSU swept `16.5 → 21.0 V`, plus `12.0 V` for Option A). Confirm `J8.2/4` stays within
+   **`5.10–5.25 V`** with `< 100 mV` droop, zero USB-C PD OCP resets, and `0` Pi under-voltage
+   flags (`vcgencmd get_throttled == 0x0`).
+2. **Low-voltage / `5 V` charger interlock:** Plug a plain `5 V / 2 A` USB charger into the PD
+   power port; confirm the main `5.2 V` buck stays disabled and firmware reports under-voltage.
+3. **Thermal plateau:** 30-minute armed run (`Pi 5` + `25 %` beam + periodic shots) at `12 V` and
+   `20 V` input; confirm buck IC and inductor stay `< 70 °C` on FLIR at `25 °C` ambient.
+4. **Standby draw:** With Pi latched OFF, measure `V_BUS` quiescent draw (`< 5 mA` at `20 V` so a
+   left-connected battery pack does not drain overnight).
+
+---
+
+## CR-40 — 🟢 Optional Pi 5 `SPI0` breakout header for a sunlight-readable onboard display
+
+> **Status: requested by the owner, 2026-12-24.** Pin mapping verified against `J8` in
+> `The_One_Board_To_Rule_Them_All.md` and `HARDWARE_REFERENCE.md`; layout not started. Relates
+> to `CR-27` (`J8.17` 3V3 copper) and `BURNDOWN.md` `R7` (optional sunlight-readable display).
+
+### Why
+
+For outdoor driving-range sessions without staring at a glossy phone screen in direct sun, an
+optional small onboard display showing 6 large numbers (Ball Speed, Est. Carry, VLA, HLA,
+Backspin, Sidespin) + Ready/Battery/Wi-Fi QR code is a major usability win while costing
+**`$0` for indoor-only builds** (header left unpopulated or unused, enclosure fitted with a
+snap-in blank plate).
+
+Two Pi 5 / Board v4 constraints dictate the interface:
+1. **MIPI-DSI is unavailable:** both Pi 5 `CAM/DISP` ports (`0` and `1`) are occupied by the
+   two Mira220 cameras.
+2. **Default Waveshare/HAT display pinouts collide with Board v4:** standard Pi e-Paper HATs
+   default to `GPIO17` (`RST`), `GPIO24` (`BUSY`), and `GPIO25` (`DC`), which Board v4 already
+   uses on `J8` for `IRQ_OUT` (`GPIO17`), `SWDIO` (`GPIO24`), and `SWCLK` (`GPIO25`). Because
+   Board v4 occupies the entire `J8` 40-pin socket, a dedicated keyed header routing the
+   **collision-free** unused Pi `SPI0` and GPIO pins cleanly avoids flying leads or pin conflicts.
+
+Target off-the-shelf panels supported directly by this single header:
+- **`4.2"` fast partial-refresh E-Paper (`400×300`)**: e.g. Waveshare `4.2"` V2 SPI module or
+  frontlit Good Display `GDEY042T81-FL02` (`0.3–0.4 s` partial update, `~26 mW` refresh, `0 mW`
+  idle, noon-sunlight readable + indoor frontlight).
+- **`2.7"` Sharp Memory-in-Pixel LCD (`400×240`)**: e.g. `LS027B7DH01` (bare panel + ZIF or
+  Adafruit #4694 breakout; instant LCD refresh, `< 1 mW` static, noon-sunlight readable).
+
+### The change
+
+1. **Add one keyed `12-pin` (`2×6` IDC or `1×12` JST-GH / `2.54 mm`) optional display header**
+   (`J_DISP`, `DNP`-able for indoor-only builds) near the top/rear board edge for clean routing
+   to an enclosure lid/side bezel, carrying only **unused** `J8` Pi pins:
+
+   | Header Pin | Signal | Source (`J8` / Rail) | Pi GPIO | Display Role (E-Paper / Sharp MIP) |
+   |---:|---|---|---|---|
+   | 1 | `GND` | `GND` | — | Ground |
+   | 2 | `+3V3_PI` | `J8.1/17` *(Pi 3.3 V out)* | — | 3.3 V logic / E-Paper module power |
+   | 3 | `+5V` | Switched `+5V` rail | — | 5 V breakout power (e.g. Sharp #4694 / frontlight boost) |
+   | 4 | `SPI0_MOSI` | `J8.19` | `GPIO10` | SPI `DIN` / `SI` |
+   | 5 | `SPI0_MISO` | `J8.21` | `GPIO9` | Optional SPI readback (unused on most displays) |
+   | 6 | `SPI0_SCLK` | `J8.23` | `GPIO11` | SPI `CLK` / `SCLK` |
+   | 7 | `SPI0_CE0` | `J8.24` | `GPIO8` | SPI `CS` (`CE0`) |
+   | 8 | `DISP_DC` | `J8.29` | `GPIO5` | E-Paper `DC` (or Sharp `EXTCOMIN`) |
+   | 9 | `DISP_RST` | `J8.31` | `GPIO6` | E-Paper `RST` (or Sharp `DISP` enable) |
+   | 10 | `DISP_BUSY` | `J8.33` | `GPIO13` | E-Paper `BUSY` input |
+   | 11 | `DISP_BL_PWM` | `J8.32` | `GPIO12` | Optional frontlight / side-LED PWM dimmer (`PWM0`) |
+   | 12 | `GND` | `GND` | — | Ground return (pairs with clock/data in ribbon cable) |
+
+2. **Power-domain rule (critical):**
+   - Feed logic power from **`+3V3_PI` (`J8.1/17`, with `CR-27` routed) and switched `+5V`**,
+     **never** from the RP2354's always-on `+3V3` rail. That guarantees the display drops
+     cleanly when the Pi shuts down and cannot back-power unpowered Pi 5 GPIOs in standby.
+   - Keep total `+3V3_PI` draw well under `100 mA` (E-Paper refresh is `~10 mA`; drive any
+     high-current frontlight/backlight boost from switched `+5V`).
+3. **Signal integrity & clearance:**
+   - Place **`33–47 Ω` series resistors** at `J8` on `MOSI`, `SCLK`, and `CS0` to damp ringing
+     over a `100–200 mm` internal ribbon cable and protect Pi 5 RP1 pins.
+   - Route the header and cable path well clear of `VIR` (`36 V`), `J3` strobe harness
+     (`CR-37`), and `D12`'s high-impedance TIA/cathode zone (`CR-38`).
+   - Add a `100 nF` + `10 µF` local decoupling pair on `+3V3_PI` and `+5V` right at `J_DISP`.
+
+### Firmware impact
+
+- **RP2354B firmware: none.** All pins pass straight from Pi 5 `J8` to `J_DISP`; RP2354B never
+  touches them.
+- **Pi 5 software:** Enable `dtparam=spi=on` and run an optional lightweight display service
+  (subscribing to `pitrac-web` shot WebSocket / `/api/v2/board/status`) using `spidev0.0` +
+  `libgpiod` with explicit pin overrides (`DC=5`, `RST=6`, `BUSY=13`, `BL=12`) instead of
+  Waveshare's conflicting defaults (`17/24/25`).
+
+### Verify
+
+1. **Zero pin conflict:** With a Waveshare `4.2"` V2 E-Paper (or Sharp `LS027B7DH01`) connected
+   to `J_DISP`, verify `IRQ_OUT` (`GPIO17`), `SWD` (`GPIO24/25` OpenOCD probe), `System_Ready`
+   (`GPIO27`), and `UART1` (`GPIO14/15`) operate with zero errors while refreshing the display.
+2. **Standby isolation:** Latch the Pi OFF; confirm `J_DISP` `+3V3_PI`, `+5V`, and all SPI/GPIO
+   pins read `< 0.1 V` (zero back-powering from RP2354 always-on `+3V3`).
+3. **EMI / optical check:** Trigger continuous E-Paper/MIP partial refreshes while armed at
+   `25 %` beam duty; confirm zero added noise or false triggers on `ADC5` (`Detect_ADC`).

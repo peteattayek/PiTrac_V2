@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<!-- SPDX-FileCopyrightText: 2026 PiTrac contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0d131a">
+  <title>PiTrac V2 — Shot History</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/css/webui.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/static/icon.svg" width="26" height="26" alt="">
+      <span>PiTrac V2</span>
+    </div>
+    <nav class="topnav" aria-label="Primary navigation">
+      <a class="nav-link" href="/">Live</a>
+      <a class="nav-link active" href="/history">History</a>
+      <a class="nav-link" id="bench-link" href="http://127.0.0.1:8080/board-v4" target="_blank" rel="noopener">Bench (:8080)</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <section class="card" aria-label="History filters">
+      <div class="filter-bar">
+        <div class="field">
+          <label for="f-session">Session</label>
+          <select id="f-session">
+            <option value="">All sessions</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="f-dataset">Dataset Tag</label>
+          <select id="f-dataset">
+            <option value="">All datasets</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="f-club">Club</label>
+          <select id="f-club">
+            <option value="">All clubs</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="f-search">Search</label>
+          <input id="f-search" type="search" placeholder="Filter note, spin src, key...">
+        </div>
+        <button type="button" class="btn" id="btn-r6-mode" aria-pressed="false">R6 Range</button>
+        <a class="btn btn-primary" id="btn-export-csv" href="/api/export/csv">Export CSV</a>
+      </div>
+    </section>
+
+    <section class="table-wrap" aria-label="Shot history table">
+      <table class="shots-table">
+        <thead>
+          <tr>
+            <th>Time</th>
+            <th>Club</th>
+            <th>Speed</th>
+            <th>Carry</th>
+            <th>VLA</th>
+            <th>HLA</th>
+            <th>Back</th>
+            <th>Side</th>
+            <th>Total</th>
+            <th>Spin Src</th>
+            <th>Detector</th>
+            <th>e2e ms</th>
+            <th>Note</th>
+          </tr>
+        </thead>
+        <tbody id="shots-tbody">
+          <tr><td colspan="13" style="text-align:center;color:var(--muted);">Loading shots...</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+
+  <!-- Shot Detail Modal -->
+  <dialog class="modal" id="detail-modal">
+    <div class="modal-head">
+      <div>
+        <h2 style="margin:0;font-size:1.1rem;" id="detail-title">Shot Detail</h2>
+        <div style="color:var(--muted);font-size:0.82rem;font-family:var(--font-mono);" id="detail-subtitle"></div>
+      </div>
+      <button type="button" class="btn" id="btn-detail-close">Close</button>
+    </div>
+
+    <div class="traj-stack" style="margin-bottom:12px;">
+      <div id="detail-svg-side"></div>
+      <div id="detail-svg-top"></div>
+    </div>
+
+    <div class="cam-grid" style="margin-bottom:14px;">
+      <div class="cam-slot">
+        <div class="cam-caption">CAM0</div>
+        <img id="detail-cam0" class="hidden" alt="CAM0 shot frame">
+        <div id="detail-ph0" class="cam-placeholder">No CAM0 image</div>
+      </div>
+      <div class="cam-slot">
+        <div class="cam-caption">CAM1</div>
+        <img id="detail-cam1" class="hidden" alt="CAM1 shot frame">
+        <div id="detail-ph1" class="cam-placeholder">No CAM1 image</div>
+      </div>
+    </div>
+
+    <form id="detail-annot-form">
+      <div class="form-grid">
+        <div class="field">
+          <label for="da-club">Club</label>
+          <input id="da-club" name="club" maxlength="64">
+        </div>
+        <div class="field" style="grid-column: span 2;">
+          <label for="da-note">Note</label>
+          <input id="da-note" name="note" maxlength="2000">
+        </div>
+        <div class="field">
+          <label for="da-ref-speed">1E Ref Speed (mph)</label>
+          <input id="da-ref-speed" name="ref_speed_mph" type="number" step="0.1">
+        </div>
+        <div class="field">
+          <label for="da-ref-vla">1E Ref VLA (°)</label>
+          <input id="da-ref-vla" name="ref_vla_deg" type="number" step="0.1">
+        </div>
+        <div class="field">
+          <label for="da-ref-hla">1E Ref HLA (°)</label>
+          <input id="da-ref-hla" name="ref_hla_deg" type="number" step="0.1">
+        </div>
+        <div class="field">
+          <label for="da-ref-back">1E Ref Back Spin</label>
+          <input id="da-ref-back" name="ref_back_spin" type="number" step="1">
+        </div>
+        <div class="field">
+          <label for="da-ref-side">1E Ref Side Spin</label>
+          <input id="da-ref-side" name="ref_side_spin" type="number" step="1">
+        </div>
+        <div class="field">
+          <label for="da-ref-carry">1E Ref Carry (yd)</label>
+          <input id="da-ref-carry" name="ref_carry_yd" type="number" step="0.1">
+        </div>
+      </div>
+      <div class="control-row" style="margin-top:12px;">
+        <button type="submit" class="btn btn-primary">Save Annotation</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/static/js/rk4_ballistics.js"></script>
+  <script src="/static/js/svg_trajectory.js"></script>
+  <script src="/static/js/history.js"></script>
+</body>
+</html>

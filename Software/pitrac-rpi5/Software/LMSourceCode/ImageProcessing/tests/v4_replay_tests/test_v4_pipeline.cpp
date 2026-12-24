@@ -9540,6 +9540,104 @@ void TestMultiFramePipelineBgSubSpinArchiveAndTier2G1() {
         CHECK_NEAR(ComputeBgSubtractionScale(0, 0, 10000), 0.0, 1e-9, "hold0=0 must default F0 scale to 0.0");
         CHECK_NEAR(ComputeBgSubtractionScale(1, 0, 10000), 1.0, 1e-9, "hold0=0 must keep F1 scale at 1.0");
 
+        // SW v1.87.1: ComputeBgSubtractionScaleRaw supports outdoor hold0_us > hold_rest_us (capped at 25.0)
+        // while preserving ComputeBgSubtractionScale [0, 1] clamp for v4_ball_refiner callers.
+        CHECK_NEAR(ComputeBgSubtractionScaleRaw(0, 1500, 120), 12.5, 1e-9, "F0 raw scale must be 12.5");
+        CHECK_NEAR(ComputeBgSubtractionScaleRaw(0, 5000, 100), 25.0, 1e-9, "F0 raw scale must cap at 25.0");
+        CHECK_NEAR(ComputeBgSubtractionScaleRaw(1, 1500, 120), 1.0, 1e-9, "F1 raw scale must stay 1.0");
+        CHECK_NEAR(ComputeBgSubtractionScaleRaw(2, 5000, 100), 1.0, 1e-9, "F2 raw scale must stay 1.0");
+        CHECK_NEAR(ComputeBgSubtractionScaleRaw(0, 0, 120), 0.0, 1e-9, "hold0=0 raw scale must be 0.0");
+        CHECK_NEAR(ComputeBgSubtractionScaleRaw(0, 1500, 0), 0.0, 1e-9, "hold_rest=0 raw scale must be 0.0");
+        CHECK_NEAR(ComputeBgSubtractionScale(0, 1500, 120), 1.0, 1e-9, "ComputeBgSubtractionScale must stay clamped at 1.0");
+        CHECK_NEAR(ComputeBgSubtractionScale(0, 5000, 100), 1.0, 1e-9, "ComputeBgSubtractionScale must stay clamped at 1.0");
+
+        // SW v1.87.1: BuildBgSubtractedBundle & SubtractBackgroundFrame with sk = 12.5 (hold0=1500, hold_rest=120)
+        // cancel uniform outdoor ambient (bg=200 over ped=64 -> f0_bg=1764) while preserving 2000 ADU strobe ball.
+        {
+            constexpr uint16_t kOutPed = 64u;
+            auto make_outdoor_frame = [&](CameraRole role, uint32_t seq, int64_t ts_ns,
+                                          uint16_t ambient_adu, uint16_t ball_adu) -> RawFrame {
+                std::vector<uint16_t> img12(static_cast<size_t>(kW) * kH, static_cast<uint16_t>(kOutPed + ambient_adu));
+                std::fill(img12.begin() + 32u * kW, img12.end(), kOutPed);
+                if (ball_adu > 0u) {
+                    for (uint32_t y = 16; y < 32; ++y) {
+                        for (uint32_t x = 24; x < 40; ++x) {
+                            img12[static_cast<size_t>(y) * kW + x] =
+                                static_cast<uint16_t>(std::min<uint32_t>(4095u, kOutPed + ambient_adu + ball_adu));
+                        }
+                    }
+                }
+                const auto tight = pack_y12p(img12, kW, kH);
+                std::vector<uint8_t> grey8;
+                int ped_out = -1;
+                CHECK(V4L2Mira220Backend::UnpackRaw12PToScaledGrey8(
+                          tight.data(), kW, kH, (kW * 3u) / 2u, kGain, grey8, &ped_out) && ped_out == kOutPed,
+                      "Outdoor synthetic RAW12 must unpack with ped=64");
+                RawFrame f{};
+                f.role = role;
+                f.width = kW;
+                f.height = kH;
+                f.bytes_per_line = kW;
+                f.bytes_used = static_cast<uint32_t>(grey8.size());
+                f.format = CapturePixelFormat::kGrey8;
+                f.bit_depth = 12;
+                f.is_linear = true;
+                f.pedestal12 = ped_out;
+                f.digital_gain = kGain;
+                f.sequence = seq;
+                f.timestamp_monotonic_ns = ts_ns;
+                f.valid = true;
+                f.data = std::move(grey8);
+                f.raw12_tight = tight;
+                return f;
+            };
+
+            JoinedShotBundle out_b = piv_bundle;
+            out_b.report->hold0_us = 1500u;
+            out_b.report->hold_rest_us = 120u;  // sk = 12.5 on f0, 1.0 on f1
+            // bg = 200 (136 above ped=64), f0_bg = 64 + 12.5*136 = 1764, f0_ball = 1764 + 2000 = 3764
+            out_b.cam0_frames = {
+                make_outdoor_frame(CameraRole::kCam0, 30, 2000000000LL, 1700u, 2000u),
+                make_outdoor_frame(CameraRole::kCam0, 31, 2011500000LL,  136u, 2000u),
+                make_outdoor_frame(CameraRole::kCam0, 32, 2023000000LL,  136u,    0u),
+            };
+            out_b.cam1_frames = {
+                make_outdoor_frame(CameraRole::kCam1, 40, 2000000000LL, 1700u, 2000u),
+                make_outdoor_frame(CameraRole::kCam1, 41, 2011500000LL,  136u, 2000u),
+                make_outdoor_frame(CameraRole::kCam1, 42, 2023000000LL,  136u,    0u),
+            };
+            out_b.cam0_frame = out_b.cam0_frames[0];
+            out_b.cam1_frame = out_b.cam1_frames[0];
+
+            const auto orig_out_f0_raw12 = out_b.cam0_frames[0].raw12_tight;
+            const JoinedShotBundle out_clean = BuildBgSubtractedBundle(out_b, true);
+            CHECK(out_b.cam0_frames[0].raw12_tight == orig_out_f0_raw12,
+                  "BuildBgSubtractedBundle (sk=12.5) must never mutate raw frames");
+            CHECK(SampleRaw12Pixel(out_clean.cam0_frames[0], 4, 4) == kOutPed &&
+                  SampleRaw12Pixel(out_clean.cam0_frames[0], 32, 24) == kOutPed + 2000u &&
+                  out_clean.cam0_frames[0].data[4u * kW + 4u] == 0u,
+                  "sk=12.5 BuildBgSubtractedBundle must cancel outdoor ambient on f0 and preserve 2000 ADU ball");
+            CHECK(SampleRaw12Pixel(out_clean.cam0_frames[1], 4, 4) == kOutPed &&
+                  SampleRaw12Pixel(out_clean.cam0_frames[1], 32, 24) == kOutPed + 2000u,
+                  "sk=12.5 BuildBgSubtractedBundle must preserve 1:1 subtraction on f1");
+
+            // GREY8-only SubtractBackgroundFrame with sk > 1.0 (and cap at 25.0)
+            RawFrame g_f0 = out_b.cam0_frames[0];
+            RawFrame g_bg = out_b.cam0_frames[2];
+            g_f0.raw12_tight.clear();
+            g_bg.raw12_tight.clear();
+            g_f0.data[24u * kW + 32u] = 200u;
+            g_bg.data[24u * kW + 32u] = 10u;
+            const RawFrame g_sub_125 = SubtractBackgroundFrame(g_f0, g_bg, 12.5);
+            CHECK(g_sub_125.data[24u * kW + 32u] == 75u,
+                  "Grey8 SubtractBackgroundFrame must support sk=12.5 (200 - 125 = 75)");
+            g_f0.data[24u * kW + 32u] = 255u;
+            g_bg.data[24u * kW + 32u] = 10u;
+            const RawFrame g_sub_cap = SubtractBackgroundFrame(g_f0, g_bg, 40.0);
+            CHECK(g_sub_cap.data[24u * kW + 32u] == 5u,
+                  "Grey8 SubtractBackgroundFrame must cap scale at 25.0 (255 - 250 = 5)");
+        }
+
         const auto orig_f0_grey = piv_bundle.cam0_frames[0].data;
         const auto orig_f1_raw12 = piv_bundle.cam0_frames[1].raw12_tight;
         const JoinedShotBundle clean_bundle = BuildBgSubtractedBundle(piv_bundle, true);
@@ -9610,6 +9708,28 @@ void TestMultiFramePipelineBgSubSpinArchiveAndTier2G1() {
               piv_shot.validity.spin && piv_shot.spin_source == "PASS1_STEREO_AGREED" &&
               piv_shot.back_spin_rpm.has_value() && std::abs(*piv_shot.back_spin_rpm - 6200) <= 25,
               "3-frame PIV+BG shot with 8 mm (0.19 D) cross-frame pair must match 5/5, call (F0,F1) PIV pair FIRST, and lock 6200 RPM spin");
+        CHECK(piv_shot.refined_points.size() == 5u,
+              "3-frame PIV+BG shot must populate 5 refined_points with exact detection indices");
+        {
+            // Put the distractors at different positions on the two cameras. A pulse
+            // ordinal or frame-local offset is not an index into the dumped vectors.
+            auto perm0 = det0, perm1 = det1;
+            std::reverse(perm0.begin(), perm0.end());
+            std::rotate(perm1.begin(), perm1.begin() + 2, perm1.end());
+            V2ShotPipelineConfig index_cfg{};
+            index_cfg.enable_spin = false;
+            const auto perm_shot = ProcessJoinedShotBundle(piv_bundle, rig, perm0, perm1, index_cfg);
+            CHECK(perm_shot.refined_points.size() == 5u, "Permutation must retain all 5 matches");
+            for (size_t k = 0; k < 5u; ++k) {
+                const auto& rp = piv_shot.refined_points[k];
+                const auto& pr = perm_shot.refined_points[k];
+                CHECK(rp.cam0_det_idx == static_cast<int>(k) && rp.cam1_det_idx == static_cast<int>(k) &&
+                      pr.cam0_det_idx == static_cast<int>(det0.size() - 1u - k) &&
+                      pr.cam1_det_idx == static_cast<int>((k + det1.size() - 2u) % det1.size()) &&
+                      pr.frame_idx == det0[k].frame_index,
+                      "Stereo point must index the original per-camera detection, including across frames");
+            }
+        }
 
         // End-to-end BoardV4SessionController check: BG frame F2 NEVER enters detect_balls,
         // detect_balls & spin receive BG-subtracted frames, and archive_shot receives UNTOUCHED raw frames!
@@ -13874,6 +13994,303 @@ void TestV186ClassicalStrobeBgAndHybridFallback() {
                 CHECK(found_sat_ball0 && found_sat_ball1,
                       "D010: matched-exposure T3.1 fallback must recover ball inside BG>=3900 saturated region on both cameras");
             }
+
+            // SW v1.87.1: FW 1.86 Outdoor sk > 1.0 (hold0=1200, hold_rest=120 -> sk=10.0) with
+            // UNSATURATED BG (bg_sat_count == 0):
+            // - True hardware black level bl_true=60 (< ped=64) exercises EstimateTrueBlackLevelScaleGt1
+            //   (naive ped=64 would leave +36 DN fake background floor across the whole frame!).
+            // - Direct-sun patch (bg=500, f0=4095 -> amb_sat==true) must produce 0 false detections.
+            // - Bright strobe-lit ball over moderate grass (bg=200, amb_sat==false) whose center highlight
+            //   clips f0=4095 MUST be detected accurately in stereo (proving amb_sat does not erase balls!).
+            {
+                auto draw_clipped_highlight_sphere = [&](std::vector<uint16_t>& img, double cx, double cy, double r) {
+                    const int y0 = std::max(0, static_cast<int>(std::floor(cy - r - 2.0)));
+                    const int y1 = std::min(static_cast<int>(H) - 1, static_cast<int>(std::ceil(cy + r + 2.0)));
+                    const int x0 = std::max(0, static_cast<int>(std::floor(cx - r - 2.0)));
+                    const int x1 = std::min(static_cast<int>(W) - 1, static_cast<int>(std::ceil(cx + r + 2.0)));
+                    for (int y = y0; y <= y1; ++y) {
+                        for (int x = x0; x <= x1; ++x) {
+                            const double dx = static_cast<double>(x) - cx;
+                            const double dy = static_cast<double>(y) - cy;
+                            const double d2 = dx * dx + dy * dy;
+                            if (d2 <= r * r) {
+                                const double cos_th = std::sqrt(std::max(0.0, 1.0 - d2 / (r * r)));
+                                // Center highlight clips f0=4095 (1460 + 2800 -> 4095) while outer limb stays unsaturated.
+                                const int add = static_cast<int>(std::lround(2800.0 * (0.25 + 0.75 * cos_th)));
+                                img[static_cast<size_t>(y) * W + static_cast<size_t>(x)] =
+                                    static_cast<uint16_t>(std::min(4095, static_cast<int>(img[static_cast<size_t>(y) * W + static_cast<size_t>(x)]) + add));
+                            }
+                        }
+                    }
+                };
+
+                const std::vector<Vec3d> out10_pts = {
+                    {-0.06, 0.0, 0.12},  // f0: clipped-highlight strobe ball over moderate grass (bg=200)
+                    { 0.00, 0.0, 0.12},  // f0: normal strobe ball over moderate grass
+                    { 0.06, 0.0, 0.12},  // f1: normal strobe ball over moderate grass
+                };
+                const uint8_t out10_pfs[3] = {0u, 0u, 1u};
+                Vec2d clip_uv0{}, clip_uv1{};
+
+                auto build_sk10_unsat_bg = [&](bool include_balls) {
+                    JoinedShotBundle jb{};
+                    jb.outcome = JoinOutcome::kJoinedClean;
+                    jb.trigger_kind = TriggerKind::kDetected;
+                    jb.strobe_mode = StrobeMode::kLive;
+                    jb.publish_eligible = true;
+                    BoardShotReport r_out = MakeCleanReport(0x186u, 79u, StrobeMode::kLive, TriggerKind::kDetected);
+                    r_out.frame_count = 3u;
+                    r_out.strobe_frames = 2u;
+                    r_out.frame_flags = kShotFrameFlagHasBg;
+                    r_out.bg_frame_index = static_cast<uint8_t>(2u);
+                    r_out.hold0_us = 1200u;
+                    r_out.hold_rest_us = 120u;  // sk = 10.0 on f0, 1.0 on f1
+                    r_out.scheduled_pulses = {
+                        {0,    0.0, 10.0, true, 0u},
+                        {1, 1000.0, 10.0, true, 0u},
+                        {2, 2000.0, 10.0, true, 1u},
+                    };
+                    jb.report = r_out;
+
+                    constexpr int kBlTrue = 60;
+                    for (uint8_t fi = 0; fi < 3u; ++fi) {
+                        std::vector<uint16_t> im0(static_cast<size_t>(W) * static_cast<size_t>(H), 0u);
+                        std::vector<uint16_t> im1(static_cast<size_t>(W) * static_cast<size_t>(H), 0u);
+                        for (uint32_t y = 0; y < H; ++y) {
+                            for (uint32_t x = 0; x < W; ++x) {
+                                const bool sun_patch = (x >= 40u && x <= 100u && y >= 40u && y <= 100u);
+                                const int bg_dn = sun_patch ? 500 : 200;
+                                const int dn = (fi == 0u)
+                                    ? std::min(4095, kBlTrue + 10 * (bg_dn - kBlTrue))
+                                    : bg_dn;
+                                im0[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(dn);
+                                im1[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(dn);
+                            }
+                        }
+                        if (include_balls && fi < 2u) {
+                            for (size_t pi = 0; pi < out10_pts.size(); ++pi) {
+                                if (out10_pfs[pi] != fi) continue;
+                                const Vec3d pc0 = MatMulVec(R_c0_w, {out10_pts[pi][0] - rig.t_world_cam0[0],
+                                                                     out10_pts[pi][1] - rig.t_world_cam0[1],
+                                                                     out10_pts[pi][2] - rig.t_world_cam0[2]});
+                                const Vec3d R10_pc0 = MatMulVec(rig.R_10, pc0);
+                                const Vec3d pc1 = {R10_pc0[0] + rig.t_10[0], R10_pc0[1] + rig.t_10[1], R10_pc0[2] + rig.t_10[2]};
+                                const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+                                const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+                                const double rad0 = rig.cam0.fx * 0.021335 / pc0[2];
+                                const double rad1 = rig.cam1.fx * 0.021335 / pc1[2];
+                                if (pi == 0u) {
+                                    clip_uv0 = uv0;
+                                    clip_uv1 = uv1;
+                                    draw_clipped_highlight_sphere(im0, uv0[0], uv0[1], rad0);
+                                    draw_clipped_highlight_sphere(im1, uv1[0], uv1[1], rad1);
+                                } else {
+                                    draw_sphere(im0, uv0[0], uv0[1], rad0, false);
+                                    draw_sphere(im1, uv1[0], uv1[1], rad1, false);
+                                }
+                            }
+                        }
+                        jb.cam0_frames.push_back(make_raw12_frame(CameraRole::kCam0, W, H, im0, 240u + fi, 9700LL + fi));
+                        jb.cam1_frames.push_back(make_raw12_frame(CameraRole::kCam1, W, H, im1, 240u + fi, 9700LL + fi));
+                    }
+                    jb.cam0_frame = jb.cam0_frames[0];
+                    jb.cam1_frame = jb.cam1_frames[0];
+                    return jb;
+                };
+
+                // Empty frame with direct-sun patch -> 0 FPs
+                const JoinedShotBundle sk10_empty = build_sk10_unsat_bg(false);
+                const JoinedShotBundle sk10_empty_work = BuildBgSubtractedBundle(sk10_empty, true);
+                DetectBallsClassicalStrobeBg(sk10_empty, sk10_empty_work, rig, ClassicalDetectorConfig{}, sd0, sd1, srec0, srec1, stim);
+                CHECK(sd0.empty() && sd1.empty() && stim.raw_prop_cam0 == 0 && stim.raw_prop_cam1 == 0,
+                      "v1.87.1 sk=10.0 unsat-BG empty frame with direct-sun patch must produce 0 FPs");
+
+                // Clipped-highlight ball over moderate grass + direct-sun patch -> 3/3 balls, 0 sun FPs
+                const JoinedShotBundle sk10_balls = build_sk10_unsat_bg(true);
+                const JoinedShotBundle sk10_balls_work = BuildBgSubtractedBundle(sk10_balls, true);
+                DetectBallsClassicalStrobeBg(sk10_balls, sk10_balls_work, rig, ClassicalDetectorConfig{}, sd0, sd1, srec0, srec1, stim);
+                CHECK(sd0.size() == 3u && sd1.size() == 3u,
+                      "v1.87.1 sk=10.0 unsat-BG must detect all 3 balls (incl. 4095-clipped highlight) with 0 sun FPs");
+                bool found_clip0 = false, found_clip1 = false;
+                for (const auto& d : sd0) {
+                    CHECK(std::hypot(d.cx_px - 70.0, d.cy_px - 70.0) > 80.0,
+                          "v1.87.1 sk=10.0 unsat-BG must have 0 detections near direct-sun patch on CAM0");
+                    if (d.frame_index == 0u && std::hypot(d.cx_px - clip_uv0[0], d.cy_px - clip_uv0[1]) < 4.0) found_clip0 = true;
+                }
+                for (const auto& d : sd1) {
+                    CHECK(std::hypot(d.cx_px - 70.0, d.cy_px - 70.0) > 80.0,
+                          "v1.87.1 sk=10.0 unsat-BG must have 0 detections near direct-sun patch on CAM1");
+                    if (d.frame_index == 0u && std::hypot(d.cx_px - clip_uv1[0], d.cy_px - clip_uv1[1]) < 4.0) found_clip1 = true;
+                }
+                CHECK(found_clip0 && found_clip1,
+                      "v1.87.1 sk=10.0 unsat-BG must preserve and detect 4095-clipped strobe ball highlight in stereo");
+
+                // A bright sphere saturates proposal confidence at 0.99 even if the
+                // black-level estimate is wrong. A flat 100 DN disk measures the actual
+                // clean interior median via confidence = median / 150 (not clamped).
+                auto check_disk = [&](uint32_t hold0, uint32_t hold_rest, uint16_t bg_dn, uint16_t f0_dn,
+                                      bool sun_halo = false) {
+                    JoinedShotBundle disk = sk10_empty;
+                    disk.report->hold0_us = hold0;
+                    disk.report->hold_rest_us = hold_rest;
+                    for (CameraRole role : {CameraRole::kCam0, CameraRole::kCam1}) {
+                        const auto& center = role == CameraRole::kCam0 ? clip_uv0 : clip_uv1;
+                        auto& frames = role == CameraRole::kCam0 ? disk.cam0_frames : disk.cam1_frames;
+                        std::vector<uint16_t> bg(static_cast<size_t>(W) * H, bg_dn);
+                        std::vector<uint16_t> f0(bg.size(), f0_dn);
+                        for (uint32_t y = 0; y < H; ++y) {
+                            for (uint32_t x = 0; x < W; ++x) {
+                                const double dx = x - center[0], dy = y - center[1];
+                                if (dx * dx + dy * dy <= 57.0 * 57.0) f0[y * W + x] += 100u;
+                                // One clipped tap per 24 px: bm=445 predicts 3910 DN
+                                // although br is unsaturated. Only the dilated mask
+                                // removes the surrounding ball-shaped 100 DN halo.
+                                if (sun_halo && x % 24u == 0u && y % 24u == 0u && dx * dx + dy * dy <= 80.0 * 80.0) {
+                                    bg[y * W + x] = 445u;
+                                    f0[y * W + x] = 4095u;
+                                }
+                            }
+                        }
+                        frames[0] = make_raw12_frame(role, W, H, f0, 250u, 9800LL);
+                        frames[1] = make_raw12_frame(role, W, H, bg, 251u, 9801LL);
+                        frames[2] = make_raw12_frame(role, W, H, bg, 252u, 9802LL);
+                    }
+                    disk.cam0_frame = disk.cam0_frames[0];
+                    disk.cam1_frame = disk.cam1_frames[0];
+                    const auto work = BuildBgSubtractedBundle(disk, true);
+                    DetectBallsClassicalStrobeBg(disk, work, rig, ClassicalDetectorConfig{}, sd0, sd1, srec0, srec1, stim);
+                    if (sun_halo) {
+                        CHECK(stim.raw_prop_cam0 == 0 && stim.raw_prop_cam1 == 0 && sd0.empty() && sd1.empty(),
+                              "Predicted ambient saturation must suppress the halo before stereo filtering");
+                        return;
+                    }
+                    CHECK(srec0.size() == 1u && srec1.size() == 1u && srec0[0].fi == 0u && srec1[0].fi == 0u,
+                          "Flat disk must yield exactly one stereo proposal in f0");
+                    CHECK_NEAR(srec0[0].conf * 150.0, 100.0, 1e-4, "CAM0 clean disk median must be 100 DN");
+                    CHECK_NEAR(srec1[0].conf * 150.0, 100.0, 1e-4, "CAM1 clean disk median must be 100 DN");
+                };
+                check_disk(1001u, 1000u, 3064u, 3064u);  // legacy unit scale, not 1.001 (97 DN)
+                check_disk(1200u, 120u, 200u, 1460u);    // bl=60, not ped=64 (136 DN)
+                check_disk(1200u, 120u, 200u, 1460u, true);
+
+                // SW v1.87.1: FW 1.86 Outdoor sk > 1.0 (sk=10.0) with SATURATED BG (bg_sat_count > 0):
+                // - Gradient sunlit grass (bg=180..254, bl_true=60) proves it takes Branch 5 instead of
+                //   falling into D010 matched-exposure 1:1 branch.
+                // - Saturated-BG sun patch (bg=4095, f0=4095, f1=4095) AND unsaturated-BG sun patch
+                //   (bg=500, f0=4095, f1=500) must produce 0 FPs.
+                // - Transient bright BG patch (x>=500: bg=4050, f0=600) exercises lazy T3 band-pass fallback.
+                const std::vector<Vec3d> out10_sat_pts = {
+                    {-0.06, 0.0, 0.12},  // f0: clipped-highlight ball over gradient grass
+                    { 0.00, 0.0, 0.12},  // f1: ball over gradient grass
+                    { 0.08, 0.0, 0.12},  // f0: ball inside x>=500 transient saturated-BG patch
+                };
+                const uint8_t out10_sat_pfs[3] = {0u, 1u, 0u};
+                Vec2d sat_clip_uv0{}, sat_clip_uv1{}, sat_bp_uv0{}, sat_bp_uv1{};
+
+                auto build_sk10_sat_bg = [&](bool include_balls) {
+                    JoinedShotBundle jb{};
+                    jb.outcome = JoinOutcome::kJoinedClean;
+                    jb.trigger_kind = TriggerKind::kDetected;
+                    jb.strobe_mode = StrobeMode::kLive;
+                    jb.publish_eligible = true;
+                    BoardShotReport r_out = MakeCleanReport(0x186u, 80u, StrobeMode::kLive, TriggerKind::kDetected);
+                    r_out.frame_count = 3u;
+                    r_out.strobe_frames = 2u;
+                    r_out.frame_flags = kShotFrameFlagHasBg;
+                    r_out.bg_frame_index = static_cast<uint8_t>(2u);
+                    r_out.hold0_us = 1200u;
+                    r_out.hold_rest_us = 120u;  // sk = 10.0 on f0, 1.0 on f1
+                    r_out.scheduled_pulses = {
+                        {0,    0.0, 10.0, true, 0u},
+                        {1, 1000.0, 10.0, true, 0u},
+                        {2, 2000.0, 10.0, true, 1u},
+                    };
+                    jb.report = r_out;
+
+                    constexpr int kBlTrue = 60;
+                    for (uint8_t fi = 0; fi < 3u; ++fi) {
+                        std::vector<uint16_t> im0(static_cast<size_t>(W) * static_cast<size_t>(H), 0u);
+                        std::vector<uint16_t> im1(static_cast<size_t>(W) * static_cast<size_t>(H), 0u);
+                        for (uint32_t y = 0; y < H; ++y) {
+                            for (uint32_t x = 0; x < W; ++x) {
+                                int dn = 0;
+                                if (x >= 40u && x <= 100u && y >= 40u && y <= 100u) {
+                                    // Saturated-BG sun patch (bg=4095, f0=4095, f1=4095) -> bg_sat_count > 0
+                                    dn = 4095;
+                                } else if (x >= 40u && x <= 100u && y >= 480u && y <= 540u) {
+                                    // Unsaturated-BG direct-sun patch (bg=500, f0=4095, f1=500)
+                                    dn = (fi == 0u) ? 4095 : 500;
+                                } else if (x >= 500u) {
+                                    // Transient bright BG patch (bg=4050, f0=600, f1=220) -> exercises lazy T3 band-pass
+                                    dn = (fi == 2u) ? 4050 : ((fi == 0u) ? 600 : 220);
+                                } else {
+                                    const int bg_dn = 180 + static_cast<int>(y / 8u);
+                                    dn = (fi == 0u)
+                                        ? std::min(4095, kBlTrue + 10 * (bg_dn - kBlTrue))
+                                        : bg_dn;
+                                }
+                                im0[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(dn);
+                                im1[static_cast<size_t>(y) * W + x] = static_cast<uint16_t>(dn);
+                            }
+                        }
+                        if (include_balls && fi < 2u) {
+                            for (size_t pi = 0; pi < out10_sat_pts.size(); ++pi) {
+                                if (out10_sat_pfs[pi] != fi) continue;
+                                const Vec3d pc0 = MatMulVec(R_c0_w, {out10_sat_pts[pi][0] - rig.t_world_cam0[0],
+                                                                     out10_sat_pts[pi][1] - rig.t_world_cam0[1],
+                                                                     out10_sat_pts[pi][2] - rig.t_world_cam0[2]});
+                                const Vec3d R10_pc0 = MatMulVec(rig.R_10, pc0);
+                                const Vec3d pc1 = {R10_pc0[0] + rig.t_10[0], R10_pc0[1] + rig.t_10[1], R10_pc0[2] + rig.t_10[2]};
+                                const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+                                const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+                                const double rad0 = rig.cam0.fx * 0.021335 / pc0[2];
+                                const double rad1 = rig.cam1.fx * 0.021335 / pc1[2];
+                                if (pi == 0u) {
+                                    sat_clip_uv0 = uv0;
+                                    sat_clip_uv1 = uv1;
+                                    draw_clipped_highlight_sphere(im0, uv0[0], uv0[1], rad0);
+                                    draw_clipped_highlight_sphere(im1, uv1[0], uv1[1], rad1);
+                                } else {
+                                    if (pi == 2u) {
+                                        sat_bp_uv0 = uv0;
+                                        sat_bp_uv1 = uv1;
+                                    }
+                                    draw_sphere(im0, uv0[0], uv0[1], rad0, false);
+                                    draw_sphere(im1, uv1[0], uv1[1], rad1, false);
+                                }
+                            }
+                        }
+                        jb.cam0_frames.push_back(make_raw12_frame(CameraRole::kCam0, W, H, im0, 260u + fi, 9900LL + fi));
+                        jb.cam1_frames.push_back(make_raw12_frame(CameraRole::kCam1, W, H, im1, 260u + fi, 9900LL + fi));
+                    }
+                    jb.cam0_frame = jb.cam0_frames[0];
+                    jb.cam1_frame = jb.cam1_frames[0];
+                    return jb;
+                };
+
+                const JoinedShotBundle sk10_sat_empty = build_sk10_sat_bg(false);
+                const JoinedShotBundle sk10_sat_empty_work = BuildBgSubtractedBundle(sk10_sat_empty, true);
+                DetectBallsClassicalStrobeBg(sk10_sat_empty, sk10_sat_empty_work, rig, ClassicalDetectorConfig{}, sd0, sd1, srec0, srec1, stim);
+                CHECK(sd0.empty() && sd1.empty() && stim.raw_prop_cam0 == 0 && stim.raw_prop_cam1 == 0,
+                      "v1.87.1 sk=10.0 sat-BG empty frame must produce 0 FPs on gradient grass & both sun patches");
+
+                const JoinedShotBundle sk10_sat_balls = build_sk10_sat_bg(true);
+                const JoinedShotBundle sk10_sat_balls_work = BuildBgSubtractedBundle(sk10_sat_balls, true);
+                DetectBallsClassicalStrobeBg(sk10_sat_balls, sk10_sat_balls_work, rig, ClassicalDetectorConfig{}, sd0, sd1, srec0, srec1, stim);
+                CHECK(sd0.size() == 3u && sd1.size() == 3u,
+                      "v1.87.1 sk=10.0 sat-BG must detect all 3 balls with 0 sun FPs (must not fall into D010 1:1 branch)");
+                bool found_sc0 = false, found_sc1 = false, found_bp0 = false, found_bp1 = false;
+                for (const auto& d : sd0) {
+                    if (d.frame_index == 0u && std::hypot(d.cx_px - sat_clip_uv0[0], d.cy_px - sat_clip_uv0[1]) < 4.0) found_sc0 = true;
+                    if (d.frame_index == 0u && std::hypot(d.cx_px - sat_bp_uv0[0], d.cy_px - sat_bp_uv0[1]) < 4.0) found_bp0 = true;
+                }
+                for (const auto& d : sd1) {
+                    if (d.frame_index == 0u && std::hypot(d.cx_px - sat_clip_uv1[0], d.cy_px - sat_clip_uv1[1]) < 4.0) found_sc1 = true;
+                    if (d.frame_index == 0u && std::hypot(d.cx_px - sat_bp_uv1[0], d.cy_px - sat_bp_uv1[1]) < 4.0) found_bp1 = true;
+                }
+                CHECK(found_sc0 && found_sc1 && found_bp0 && found_bp1,
+                      "v1.87.1 sk=10.0 sat-BG must recover both clipped-highlight grass ball and transient-BG T3 band-pass ball in stereo");
+            }
         }
     }
 #else
@@ -14585,6 +15002,266 @@ void TestV187SlowPuttMatTroughAndBackendConfig() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 47. Configurable cam0_height_above_mat_m (Rev B / Rev C) & Unified Putt z_mat
+// ---------------------------------------------------------------------------
+void TestCam0HeightAboveMatAndUnifiedPuttZMat() {
+    // 1) JSON config parsing + bounds validation ([0.005, 0.50] m) preserving default 0.0616
+    {
+        BoardV4SessionConfig def_cfg{};
+        CHECK_NEAR(def_cfg.ready_gate.cam0_height_above_mat_m, 0.0616, 1e-9,
+                   "Default cam0_height_above_mat_m must remain 0.0616 m (MidB200)");
+
+        BoardV4SessionConfig rev_b{};
+        CHECK(LoadBoardV4SessionConfigFromJson(
+                  R"({"gs_config":{"board_v4":{"session":{"cam0_height_above_mat_m":0.0436}}}})",
+                  rev_b),
+              "Rev B cam0_height_above_mat_m=0.0436 must parse");
+        CHECK_NEAR(rev_b.ready_gate.cam0_height_above_mat_m, 0.0436, 1e-9, "Rev B height");
+
+        BoardV4SessionConfig rev_c{};
+        CHECK(LoadBoardV4SessionConfigFromJson(
+                  R"({"gs_config":{"board_v4":{"session":{"cam0_height_above_mat_m":0.0334}}}})",
+                  rev_c),
+              "Rev C cam0_height_above_mat_m=0.0334 must parse");
+        CHECK_NEAR(rev_c.ready_gate.cam0_height_above_mat_m, 0.0334, 1e-9, "Rev C height");
+
+        // Exact inclusive bounds 0.005 and 0.50
+        BoardV4SessionConfig lo_cfg{}, hi_cfg{};
+        CHECK(LoadBoardV4SessionConfigFromJson(
+                  R"({"gs_config":{"board_v4":{"session":{"cam0_height_above_mat_m":0.005}}}})",
+                  lo_cfg) &&
+              std::abs(lo_cfg.ready_gate.cam0_height_above_mat_m - 0.005) < 1e-9,
+              "Lower bound 0.005 m must be accepted");
+        CHECK(LoadBoardV4SessionConfigFromJson(
+                  R"({"gs_config":{"board_v4":{"session":{"cam0_height_above_mat_m":0.50}}}})",
+                  hi_cfg) &&
+              std::abs(hi_cfg.ready_gate.cam0_height_above_mat_m - 0.50) < 1e-9,
+              "Upper bound 0.50 m must be accepted");
+
+        // Invalid / out-of-range / non-finite JSON values must be ignored, preserving 0.0616
+        const char* bad_jsons[] = {
+            R"({"gs_config":{"board_v4":{"session":{"cam0_height_above_mat_m":-0.01}}}})",
+            R"({"gs_config":{"board_v4":{"session":{"cam0_height_above_mat_m":0.0}}}})",
+            R"({"gs_config":{"board_v4":{"session":{"cam0_height_above_mat_m":0.0049}}}})",
+            R"({"gs_config":{"board_v4":{"session":{"cam0_height_above_mat_m":0.5001}}}})",
+            R"({"gs_config":{"board_v4":{"session":{"cam0_height_above_mat_m":1.5}}}})",
+            R"({"gs_config":{"board_v4":{"session":{"cam0_height_above_mat_m":"NaN"}}}})",
+            R"({"gs_config":{"board_v4":{"session":{"cam0_height_above_mat_m":NaN}}}})",
+            R"({"gs_config":{"board_v4":{"session":{"cam0_height_above_mat_m":1e309}}}})",
+            R"({"gs_config":{"board_v4":{"session":{"cam0_height_above_mat_m":null}}}})",
+        };
+        for (const char* j : bad_jsons) {
+            BoardV4SessionConfig bad_cfg{};
+            (void)LoadBoardV4SessionConfigFromJson(j, bad_cfg);
+            CHECK_NEAR(bad_cfg.ready_gate.cam0_height_above_mat_m, 0.0616, 1e-9,
+                       std::string("Invalid cam0_height JSON must preserve 0.0616: ") + j);
+        }
+
+        // Mixed JSON with valid sibling field + out-of-range cam0_height preserves prior cam0_height
+        BoardV4SessionConfig mixed_cfg{};
+        CHECK(LoadBoardV4SessionConfigFromJson(
+                  R"({"gs_config":{"board_v4":{"session":{"beam_duty_pct":20,"cam0_height_above_mat_m":1.5}}}})",
+                  mixed_cfg),
+              "Valid sibling fields must still parse when cam0_height_above_mat_m is out of range");
+        CHECK(mixed_cfg.beam_duty_pct == 20, "Valid sibling beam_duty_pct must apply");
+        CHECK_NEAR(mixed_cfg.ready_gate.cam0_height_above_mat_m, 0.0616, 1e-9,
+                   "Out-of-range cam0_height_above_mat_m in mixed JSON must preserve default 0.0616");
+
+        // Environment override helper (PITRAC_V4_CAM0_HEIGHT_ABOVE_MAT_M)
+        ReadyBallGateConfig rg{};
+        CHECK(rg.ApplyCam0HeightEnvironment(nullptr) &&
+              rg.ApplyCam0HeightEnvironment("") &&
+              std::abs(rg.cam0_height_above_mat_m - 0.0616) < 1e-9,
+              "Unset/empty env must preserve default");
+        CHECK(rg.ApplyCam0HeightEnvironment("0.0436") &&
+              std::abs(rg.cam0_height_above_mat_m - 0.0436) < 1e-9,
+              "Valid Rev B env override must apply");
+        CHECK(rg.ApplyCam0HeightEnvironment(" 0.0334 ") &&
+              std::abs(rg.cam0_height_above_mat_m - 0.0334) < 1e-9,
+              "Valid Rev C env override with whitespace must apply");
+        for (const char* bad_env : {"-0.01", "0.0", "1.5", "NaN", "inf", "0.04m", "   ", "abc"}) {
+            CHECK(!rg.ApplyCam0HeightEnvironment(bad_env) &&
+                  std::abs(rg.cam0_height_above_mat_m - 0.0334) < 1e-9,
+                  std::string("Invalid env override must return false and preserve prior value: ") + bad_env);
+        }
+    }
+
+    // 2) IsBallInReadyZone3D: Rev C (0.0334 m) accepts high-teed driver (~92 mm above true mat)
+    //    that fails OFF MAT Z under hardcoded MidB200 0.0616 m.
+    {
+        StereoRigCalibration rig_revc{};
+        rig_revc.cam0 = {1600, 1400, 1230.0, 1230.0, 800.0, 700.0, {}, true};
+        rig_revc.cam1 = rig_revc.cam0;
+        const double yaw = 12.0 * kPi / 180.0;
+        rig_revc.R_world_from_cam0 = {{
+            { std::cos(yaw), 0.0, std::sin(yaw)},
+            {-std::sin(yaw), 0.0, std::cos(yaw)},
+            { 0.0,          -1.0, 0.0},
+        }};
+        // True mat at world Z = 0.0; Rev C CAM0 optical axis sits 33.4 mm above mat.
+        rig_revc.t_world_cam0 = {0.0, -0.37, 0.0334};
+        rig_revc.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+        rig_revc.t_10 = {0.0, 0.20, 0.0};
+        rig_revc.world_registered = true;
+
+        ReadyBallGateConfig g_default{};
+        g_default.use_3d_physical_zone = true;
+        g_default.sheet_x_boundary_px = 538.0;
+        g_default.tee_side_is_left = true;
+        g_default.min_depth_m = 0.27;
+        g_default.max_depth_m = 0.53;
+        g_default.min_behind_sheet_m = 0.042;
+        g_default.max_behind_sheet_m = 0.22;
+
+        // High-teed driver ball center at 92 mm above true mat (world Z = 0.092 m)
+        const Vec3d pw_driver = {-0.085, 0.02, 0.092};
+        const Mat3d R_cw = MatTranspose(rig_revc.R_world_from_cam0);
+        const Vec3d pc = MatMulVec(
+            R_cw,
+            {pw_driver[0] - rig_revc.t_world_cam0[0],
+             pw_driver[1] - rig_revc.t_world_cam0[1],
+             pw_driver[2] - rig_revc.t_world_cam0[2]});
+        const Vec2d uv = ProjectDistortedPixel(rig_revc.cam0, pc);
+        const double dist = VecNorm(pc);
+        const double cos_a = pc[2] / dist;
+        const double r_px = (1230.0 * g_default.ball_radius_m) / (dist * cos_a);
+        const BallDetection2D b_driver{uv[0], uv[1], r_px, 0.96f, false, false, 1.0, 0.0};
+
+        ReadyBall3DInfo info_default{};
+        CHECK(!IsBallInReadyZone3D(b_driver, CameraRole::kCam0, rig_revc, g_default, &info_default) &&
+              info_default.reason == "OFF MAT Z",
+              "High-teed driver on Rev C must fail OFF MAT Z under hardcoded 0.0616 m (got " +
+                  info_default.reason + ")");
+
+        ReadyBallGateConfig g_revc = g_default;
+        g_revc.cam0_height_above_mat_m = 0.0334;
+        ReadyBall3DInfo info_revc{};
+        CHECK(IsBallInReadyZone3D(b_driver, CameraRole::kCam0, rig_revc, g_revc, &info_revc) &&
+              info_revc.reason == "READY",
+              "High-teed driver on Rev C must pass READY when cam0_height_above_mat_m=0.0334 (got " +
+                  info_revc.reason + ")");
+        CHECK_NEAR(info_revc.height_above_mat_m, 0.092, 0.002, "Rev C driver height above mat");
+    }
+
+    // 3) TryAcquirePuttRestingBallLock / FindBestStereoBall3D uses z_mat = t_world_cam0[2] - cam0_height
+    {
+        auto v4l2_ptr = std::make_unique<FakeV4L2Ops>();
+        auto* v4l2 = v4l2_ptr.get();
+        V4L2Mira220Backend be(std::move(v4l2_ptr), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+        PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "f0", true};
+        PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "f1", true};
+        std::string err;
+        CHECK(be.OpenAndCommission(c0, c1, err), err);
+        be.SetShotAnalogueGain(8);
+        be.SetRetainRaw12(true);
+
+        StereoRigCalibration rig{};
+        rig.cam0 = {1600, 1400, 1235.0, 1235.0, 800.0, 700.0, {}, true};
+        rig.cam1 = rig.cam0;
+        rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+        // Shifted world Z origin: t_world_cam0[2] = -0.050, cam0_height = 0.0334 => z_mat = -0.0834
+        rig.t_world_cam0 = {0.0, -0.45, -0.050};
+        rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+        rig.t_10 = {0.0, 0.10, 0.0};
+        rig.world_registered = true;
+
+        const Mat3d R_c0_w = MatTranspose(rig.R_world_from_cam0);
+        auto project_ball = [&](CameraRole role, const Vec3d& pw) {
+            const Vec3d pc0 = MatMulVec(
+                R_c0_w,
+                {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+            const Vec3d R10_pc0 = MatMulVec(rig.R_10, pc0);
+            const Vec3d pc = (role == CameraRole::kCam0)
+                                 ? pc0
+                                 : Vec3d{R10_pc0[0] + rig.t_10[0], R10_pc0[1] + rig.t_10[1], R10_pc0[2] + rig.t_10[2]};
+            const auto& cam = (role == CameraRole::kCam0) ? rig.cam0 : rig.cam1;
+            const Vec2d uv = ProjectDistortedPixel(cam, pc);
+            BallDetection2D d{};
+            d.cx_px = uv[0];
+            d.cy_px = uv[1];
+            d.radius_px = cam.fx * 0.021335 / pc[2];
+            d.confidence = 0.96f;
+            d.texture_score = 0.9;
+            d.blur_px = 1.5;
+            d.frame_index = 0u;
+            return d;
+        };
+
+        FakeBoardClient board;
+        board.fw_version_str = "1.86";
+        board.ticket_session = 0x1862u;
+        board.live_applied_beam_duty_pct = 25;
+
+        int64_t clk_ms = 20000;
+        BoardV4SessionConfig scfg{};
+        scfg.mode = SessionMode::kLive;
+        scfg.ready_gate.SetMode(ReadyGateMode::kMatMarkBypass);
+        scfg.ready_gate.cam0_height_above_mat_m = 0.0334;
+        scfg.play_mode_poll_interval_ms = 0;
+        scfg.putt_probe_interval_ms = 100;
+        scfg.joiner_cfg.join_deadline_ms = 300;
+        scfg.joiner_cfg.max_idle_wait_ms = 40;
+        scfg.joiner_cfg.poll_step_ms = 10;
+
+        const double z_mat = -0.050 - 0.0334;  // -0.0834 m
+        const Vec3d P_off_mat = {-0.12, 0.0, 0.021335};              // 83.4 mm above true mat ball center (> 80 mm)
+        const Vec3d P_true_mat = {-0.12, 0.0, z_mat + 0.021335};     // -0.062065 m (0 mm error from true mat!)
+        Vec3d active_ball_pt = P_off_mat;
+
+        BoardV4SessionHooks hooks{};
+        hooks.poll_play_mode = [&]() -> std::optional<EffectivePlayMode> { return EffectivePlayMode::kPutt; };
+        hooks.detect_balls = [&](CameraRole role, const RawFrame&) {
+            return std::vector<BallDetection2D>{project_ball(role, active_ball_pt)};
+        };
+
+        BoardV4SessionController ctrl(be, board, rig, scfg, hooks, [&]() { clk_ms += 10; return clk_ms; });
+        CHECK(ctrl.Start(err), err);
+
+        uint32_t seq_num = 400u;
+        uint32_t rep_seq = 50u;
+        board.on_probe = [&](uint32_t width_us, uint32_t) {
+            const int64_t t_ns = board.arm_ack_ns + 2000000LL;
+            v4l2->queues["/dev/video8"].push_back(MakeValidMeta(seq_num, t_ns, CapturePixelFormat::kRaw12P));
+            v4l2->queues["/dev/video0"].push_back(MakeValidMeta(seq_num, t_ns + 5000LL, CapturePixelFormat::kRaw12P));
+            ++seq_num;
+            BoardShotReport pr = MakeCleanReport(board.ticket_session, rep_seq++, StrobeMode::kLive, TriggerKind::kDetected);
+            pr.is_probe = true;
+            pr.scheduled_pulses = {{0, 0.0, static_cast<double>(width_us), true, 0u}};
+            pr.frame_count = 1;
+            pr.strobe_frames = 1;
+            board.reports.push_back(pr);
+        };
+
+        // Step 0: Switch into Putt Mode
+        const SessionStepReport s_sw = ctrl.StepOnce();
+        CHECK(ctrl.ActivePlayMode() == EffectivePlayMode::kPutt &&
+              s_sw.detail == "switched_to_putt_mode",
+              "Expected initial transition to Putt Mode (got " + s_sw.detail + ")");
+
+        // Probe 1: ball at legacy Z=+0.021335 (>80 mm above shifted z_mat = -0.0834) -> MUST be rejected!
+        clk_ms += 2000;
+        board.arm_ack_ns = (clk_ms + 50) * 1000000LL;
+        const SessionStepReport s_reject = ctrl.StepOnce();
+        CHECK(!ctrl.PuttRestingBallWorldM().has_value() && s_reject.detail == "putt_probe_no_ball" &&
+              board.probe_calls == 1,
+              "Ball >80mm above shifted z_mat must be rejected by TryAcquirePuttRestingBallLock (got " +
+                  s_reject.detail + ")");
+
+        // Probe 2: true resting mat ball at world Z = z_mat + 0.021335 = -0.062065 -> MUST lock!
+        active_ball_pt = P_true_mat;
+        clk_ms += 2000;
+        board.arm_ack_ns = (clk_ms + 50) * 1000000LL;
+        const SessionStepReport s_lock = ctrl.StepOnce();
+        CHECK(ctrl.PuttRestingBallWorldM().has_value() && board.probe_calls == 2,
+              "Resting mat ball at world Z = z_mat + R_ball (-0.062065 m) must acquire putt lock (detail=" +
+                  s_lock.detail + ")");
+        CHECK_NEAR((*ctrl.PuttRestingBallWorldM())[0], P_true_mat[0], 0.002, "Shifted z_mat locked X");
+        CHECK_NEAR((*ctrl.PuttRestingBallWorldM())[1], P_true_mat[1], 0.002, "Shifted z_mat locked Y");
+        CHECK_NEAR((*ctrl.PuttRestingBallWorldM())[2], P_true_mat[2], 0.002, "Shifted z_mat locked Z");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -14681,7 +15358,9 @@ int main() {
         std::cout << "[PASS] TestExactSphereConeRefinerAndStage2Stereo\n";
         TestV187SlowPuttMatTroughAndBackendConfig();
         std::cout << "[PASS] TestV187SlowPuttMatTroughAndBackendConfig\n";
-        std::cout << "ALL 46 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW + RAW12-RG + NORM-DOG-G1G2 + MULTI-FRAME-PIV-BG-T2G1 + OPTION1A-PUTT + SW2 + SW3 + V183-TELEM + HISTORY-COMPOSITE + V186 + V187 REPLAY SUITES PASSED.\n";
+        TestCam0HeightAboveMatAndUnifiedPuttZMat();
+        std::cout << "[PASS] TestCam0HeightAboveMatAndUnifiedPuttZMat\n";
+        std::cout << "ALL 47 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW + RAW12-RG + NORM-DOG-G1G2 + MULTI-FRAME-PIV-BG-T2G1 + OPTION1A-PUTT + SW2 + SW3 + V183-TELEM + HISTORY-COMPOSITE + V186 + V187 + REV-BC-ZMAT REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

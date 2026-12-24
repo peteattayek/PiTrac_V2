@@ -974,6 +974,17 @@ static void RunBoardV4SessionLoop() {
     if (swap_env && *swap_env) {
         scfg.swap_cameras = !(*swap_env == '0' || *swap_env == 'f' || *swap_env == 'F');
     }
+    const char* cam0_height_env = std::getenv("PITRAC_V4_CAM0_HEIGHT_ABOVE_MAT_M");
+    if (cam0_height_env && *cam0_height_env) {
+        if (scfg.ready_gate.ApplyCam0HeightEnvironment(cam0_height_env)) {
+            GS_LOG_MSG(info, "Board v4 cam0_height_above_mat_m env override: " +
+                std::to_string(scfg.ready_gate.cam0_height_above_mat_m) + " m");
+        } else {
+            GS_LOG_MSG(warning, "Board v4 ignoring invalid PITRAC_V4_CAM0_HEIGHT_ABOVE_MAT_M='" +
+                std::string(cam0_height_env) + "' (expected finite meters in [0.005, 0.50]); keeping " +
+                std::to_string(scfg.ready_gate.cam0_height_above_mat_m) + " m");
+        }
+    }
 
     const char* env_roi_h = std::getenv("PITRAC_V4_ROI_HEIGHT");
     const char* env_cam0_y = std::getenv("PITRAC_V4_CAM0_ROI_Y");

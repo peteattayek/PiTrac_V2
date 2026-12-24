@@ -11,7 +11,43 @@ Earlier history is in `git log`. This file starts with the commit after `b467166
 
 ---
 
-## Uncommitted (working tree as of 2026-12-16) — Firmware `1.78 + 1.79` & Board 1 silicon pass
+## 2026-12-24 — FW `1.86` + SW `v1.87` Unified Zero-ML Vision Pipeline (`22912ab`)
+
+- **Firmware `1.86` (`Dec 23 2026 05:59:15`, LIVE & TBYB bought in Partition A `0x002000` on Board 5, `1.85` fallback intact in Partition B `0x100000`):**
+  - `pitrac.bin` **`325,308 B`** (`~698 KiB` free in `1,016 KiB` streaming-OTA A/B slot, `8.4 s`, `0` retries, SHA-256 `AF1986459BFCA34887A7A5204183499A0520351E436316010EC45585D8177D39`), `free_above_heap = 323,944 B` (`316.35 KiB`), `caps = 0x0000007f` (`CAPS_OUTDOOR_SHUTTER`), `mode = short` auto-synced by `boardd`, `effective_piv_period_us = 8350` (`119.8 fps`).
+  - Adds Outdoor Shutter Mode (`outdoor_hold_us = 120` [`110..500 µs`], `outdoor_max_hold0_us = 1500` [`110..2500 µs`], `strobe_profile.h:298-302` / `shot.h:416-417`) and `GPIO11` ring-LED trigger polish (`500 ms` OFF `0%` flash → `4,000 ms` `1.25 Hz` slow blink → armed solid; excluded on `shot_probe`/`shot_test`).
+- **Pi 5 SW `v1.87` Unified Zero-ML Vision Pipeline (deployed live on `pitrac2`, active dataset `/var/lib/pitrac/shots/dataset_midb200_187_roi1000_v1`, `pitrac-lm` stopped, simulators off):**
+  - **Track 4:** Hardened classical `strobe_bg` primary ball detector (`v4_classical_ball_detector.{hpp,cpp}`).
+  - **Sprint A:** Perspective sphere-cone tangent 3D subpixel limb refiner (`v4_ball_refiner.{hpp,cpp}`) + `185_q1` mat-trough `uncertain_rebound` fix (`v2_pulse_matcher.cpp`).
+  - **Sprint B:** Default **`ZERO_ML_RELIEF_STEREO`** 3D spin solver (`v4_zero_ml_spin_solver.hpp` + `v2_spin_estimator.{hpp,cpp}`, `spin_bin_sha256=none`), retaining lazy-loaded opt-in `--spin-backend spincnn` / `PITRAC_V4_SPIN_BACKEND=spincnn`.
+- **Verification & blind scorecard (`2026-12-24`):**
+  - **`704/704`** FW host CTests, `elf_audit.py` PASS, **`85/85`** `boardd`, **`24/24`** Cockpit JS, **`46/46`** `test_v4_pipeline`, **`9/9`** `test_cone_refiner`, **`7/7`** `test_zero_ml_spin`.
+  - Blind Tier-A scorecard (`21/24` golden): **`0.071 mph`** speed MAE, **`0.039°`** VLA, **`0.114°`** 3+p HLA, **`46.4 RPM`** 3D spin MAE (**`22.5 ms`** med spin vs `286.9 RPM` / `256.7 ms` for opt-in `spincnn`); `143`-bundle replay **`91/89/82`** MidB200, **`0/11`** outdoor FPs.
+
+---
+
+## 2026-12-22 — FW `1.84`–`1.85`: Streaming OTA, Outdoor Probe, `putt_12f` & Wave-to-Wake (`e049afe`, `773fab3`)
+
+- **FW `1.85` (`e049afe`, `Dec 22 2026 15:44:58`, intact Partition B fallback on Board 5):** First real-silicon streaming OTA `> 319,488 B` (`322,684 B`, `8.2 s`, `0` retries, `690/690` CTests); adds `FW-1` live `STA/LTA` + beam-off `putt_12f`, `FW-2` `(0.7, 3.0) ms` dual-pair flash spacing (`20–55 mph`), `FW-3` fast current-verified strobe-cal hint, and `FW-LED` unified `GPIO11` ring LED + SW Polish / `60 s` wave-to-wake auto-rearm.
+- **FW `1.84` (`773fab3`, `Dec 22 2026 12:09:01`):** Replaces the `319,488 B` static RAM staging buffer with `2 × 4 KiB` deferred-Sector-0 streaming flash-sector OTA (`1,016 KiB` A/B slots, freeing `~308 KiB` SRAM) + `CLIPPED` near-rail `<=16 / >=4079` fix; outdoor direct-sunlight probe `s1385287628` (`N = 11` throws, `adc_sat = 0`, `f0` `10 µs` froze dimples at `881 µs` vs `f1` `8.25 ms` smear) motivated FW `1.86` Outdoor shutter mode.
+
+---
+
+## 2026-12-20 → 2026-12-21 — FW `1.81`–`1.83`: MF-PIV, Mira220 ROI & Audio `STA/LTA` (`06783b8`, `24c6487`, `f36df0d`)
+
+- **FW `1.83` (`06783b8`, `Dec 21 2026 15:37:30`):** Adds `short_cmp_piv`, `refine_reject_mask` + `reject_peak_dev`, passive `~224 ms` mic streaming latch, and causal `STA/LTA` telemetry (`SHOT_FRAMES[35..47]`); live `q1–q25` (`19/19` airborne pub, `17/19 = 89.5%` spin, `18/19 = 94.7%` mic HIT). Also adds `SW-3` Mira220 vertical ROI (`1600×1000` @ `124.21 fps` / `1600×900` @ `137.76 fps` silicon-timed).
+- **FW `1.82` (`24c6487`, `Dec 20 2026 15:29:15`):** Adds pre-edge rolling quiet `adc_baseline` latch + ROI-ready `STROBE_PIV_PERIOD_MIN_US = 4500u` (`665/665` CTests).
+- **FW `1.81` (`f36df0d`, `Dec 18 2026 22:08:32`):** Slow `SHORT` putt fallback (`UPSTREAM_PUTTER`) + `< 4.0 m/s` multi-frame pulse trim (`25 µs → 15 µs`, `658/658` CTests).
+
+---
+
+## 2026-12-18 — FW `1.80`: Multi-Frame `87 fps` PIV (`0d72948`)
+
+- Unified Multi-Frame `87 fps` PIV scheduler (`2` strobe frames + `1` BG frame, `11.50 ms` period) and `LINK_SHOT_FRAMES (0x0B)`; live-verified on Board 5 `MidB200` rig (`dataset_midb200_180_mf_v1`, `26` shots, `17/18 = 94.4%` published spin).
+
+---
+
+## 2026-12-16 — Firmware `1.78 + 1.79` & Board 1 silicon pass (`9e8778a`)
 
 - **Firmware `1.79` (`Dec 16 2026 09:25:22`, Release `-Os` + `-O3`/`-O2` on hot TUs; uncommitted under `Hardware/firmware/`):**
   - `pitrac.bin` **`315,508 B`** (`+3,980 B` headroom under `319,488 B` 312 KiB `FWU_STAGE_BYTES` cap, SHA-256 `1F7852766C7A6EF9538E454066A4E283B1AFA9758B5BCDE5878EF518F5A305D8`); `pitrac.uf2` **`631,296 B`** (SHA-256 `7540249A27CAD4753C2464C43EEB92A31447E6DB0CA697250B4EFCBD476B15E9`); `free_above_heap = 13,120 B`, Core-0 stack `3,160 / 4,096 B`.

@@ -657,6 +657,14 @@ bool LoadBoardV4SessionConfigFromJson(
             tmp.ready_gate.min_behind_sheet_m = std::clamp(min_behind_m, 0.015, 0.12);
             any_found = true;
         }
+        double cam0_height_m = 0.0;
+        if (AsDouble(sess->Find("cam0_height_above_mat_m"), cam0_height_m) &&
+            std::isfinite(cam0_height_m) &&
+            cam0_height_m >= ReadyBallGateConfig::kMinCam0HeightAboveMatM &&
+            cam0_height_m <= ReadyBallGateConfig::kMaxCam0HeightAboveMatM) {
+            tmp.ready_gate.cam0_height_above_mat_m = cam0_height_m;
+            any_found = true;
+        }
         double gain_d = 0.0;
         if (AsDouble(sess->Find("shot_analogue_gain"), gain_d)) {
             const int g = std::clamp(static_cast<int>(std::llround(gain_d)), 0, 8);

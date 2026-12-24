@@ -106,6 +106,12 @@ struct ReadyBallGateConfig {
     }
     // nullptr means unset. An explicit invalid value forces P6, even if legacy says otherwise.
     bool ApplyEnvironment(const char* ready_gate, const char* legacy_require);
+    // Valid range for physical CAM0 optical-axis height above hitting mat (meters).
+    static constexpr double kMinCam0HeightAboveMatM = 0.005;
+    static constexpr double kMaxCam0HeightAboveMatM = 0.50;
+    // nullptr or empty string leaves cam0_height_above_mat_m unchanged and returns true.
+    // Valid finite value in [0.005, 0.50] updates cam0_height_above_mat_m; invalid returns false and keeps prior value.
+    bool ApplyCam0HeightEnvironment(const char* cam0_height_env);
     void SetRequireReadyBall(bool req) {
         require_ready_ball = req;
         mode = req ? ReadyGateMode::kP6Required : ReadyGateMode::kMatMarkBypass;

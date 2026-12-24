@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<!-- SPDX-FileCopyrightText: 2026 PiTrac contributors -->
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0d131a">
+  <title>PiTrac V2 — Live Hitting &amp; R6 Range</title>
+  <link rel="manifest" href="/manifest.json">
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/css/webui.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/static/icon.svg" width="26" height="26" alt="">
+      <span>PiTrac V2</span>
+    </div>
+    <nav class="topnav" aria-label="Primary navigation">
+      <a class="nav-link active" href="/">Live</a>
+      <a class="nav-link" href="/history">History</a>
+      <a class="nav-link" id="bench-link" href="http://127.0.0.1:8080/board-v4" target="_blank" rel="noopener">Bench (:8080)</a>
+    </nav>
+  </header>
+
+  <main class="container">
+    <!-- Status & Touch-First Control Bar -->
+    <section class="card" aria-label="Board status and controls">
+      <div class="status-strip">
+        <span class="pill" id="pill-ws"><span class="dot"></span><span id="txt-ws">Connecting...</span></span>
+        <span class="pill" id="pill-fw">FW —</span>
+        <span class="pill" id="pill-fault">Fault: —</span>
+        <span class="pill" id="pill-wake">Wake: —</span>
+        <span class="pill pill-info" id="pill-ready">Ready: —</span>
+        <span class="pill" id="pill-dataset">Dataset: —</span>
+      </div>
+
+      <div class="control-row">
+        <button type="button" class="btn btn-primary" id="btn-lm-toggle" disabled>LM: —</button>
+
+        <div class="segmented" role="group" aria-label="Play mode">
+          <button type="button" data-play-mode="auto">Auto</button>
+          <button type="button" data-play-mode="full_swing">Full</button>
+          <button type="button" data-play-mode="putt">Putt</button>
+        </div>
+
+        <div class="segmented" role="group" aria-label="Exposure mode">
+          <button type="button" data-exposure-mode="indoor">Indoor</button>
+          <button type="button" data-exposure-mode="outdoor">Outdoor</button>
+        </div>
+
+        <button type="button" class="btn" id="btn-r6-mode" aria-pressed="false">R6 Range</button>
+        <button type="button" class="btn" id="btn-speech" aria-pressed="false">Voice Off</button>
+        <button type="button" class="btn" id="btn-token-lock" title="Operator token (sessionStorage only)" aria-label="Operator token">
+          <span id="token-icon">&#128274;</span><span id="token-label">Locked</span>
+        </button>
+      </div>
+      <p id="control-error" role="alert" hidden></p>
+    </section>
+
+    <!-- Hero Shot Card -->
+    <section class="card" aria-label="Latest shot metrics">
+      <div class="hero-header">
+        <span class="hero-title" id="hero-shot-meta">No shot yet — waiting for live hit</span>
+        <span class="pill" id="hero-club-pill">Club: —</span>
+      </div>
+
+      <div class="hero-grid">
+        <div class="metric-box primary">
+          <span class="metric-label">Ball Speed</span>
+          <div class="metric-value"><span id="m-speed">—</span><span class="metric-unit">mph</span></div>
+        </div>
+        <div class="metric-box primary">
+          <span class="metric-label">RK4 Carry</span>
+          <div class="metric-value"><span id="m-carry">—</span><span class="metric-unit">yd</span></div>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">VLA</span>
+          <div class="metric-value"><span id="m-vla">—</span><span class="metric-unit">°</span></div>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">HLA</span>
+          <div class="metric-value"><span id="m-hla">—</span><span class="metric-unit">°</span></div>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">Back Spin</span>
+          <div class="metric-value"><span id="m-back">—</span><span class="metric-unit">rpm</span></div>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">Side Spin</span>
+          <div class="metric-value"><span id="m-side">—</span><span class="metric-unit">rpm</span></div>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">Total Spin</span>
+          <div class="metric-value"><span id="m-total-spin">—</span><span class="metric-unit">rpm</span></div>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">Apex</span>
+          <div class="metric-value"><span id="m-apex">—</span><span class="metric-unit">ft</span></div>
+        </div>
+        <div class="metric-box">
+          <span class="metric-label">Offline</span>
+          <div class="metric-value"><span id="m-offline">—</span><span class="metric-unit">yd</span></div>
+        </div>
+      </div>
+
+      <div class="telemetry-strip" id="telemetry-strip">
+        <span>e2e: —</span>
+        <span>·</span>
+        <span>Detector: —</span>
+        <span>·</span>
+        <span>Spin Src: —</span>
+        <span>·</span>
+        <span>Exposure: —</span>
+      </div>
+    </section>
+
+    <!-- Compact Trajectory & Dual-Cam Panel -->
+    <section class="split-panel">
+      <div class="card">
+        <div class="hero-title" style="margin-bottom:8px;">RK4 Ballistic Flight</div>
+        <div class="traj-stack">
+          <div id="svg-side"></div>
+          <div id="svg-top"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="hero-title" style="margin-bottom:8px;">Dual-Cam Capture</div>
+        <div class="cam-grid">
+          <div class="cam-slot">
+            <div class="cam-caption">CAM0 (Lower / Level)</div>
+            <img id="img-cam0" class="hidden" alt="CAM0 shot frame">
+            <div id="ph-cam0" class="cam-placeholder">No CAM0 image</div>
+          </div>
+          <div class="cam-slot">
+            <div class="cam-caption">CAM1 (Upper)</div>
+            <img id="img-cam1" class="hidden" alt="CAM1 shot frame">
+            <div id="ph-cam1" class="cam-placeholder">No CAM1 image</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Collapsible Club / Note / 1E Reference LM Entry Bar -->
+    <section class="card">
+      <details class="annot-box" id="quick-annot-details">
+        <summary>
+          <span>Club / Note / 1E Ref LM Annotation</span>
+          <span class="pill" id="annot-shot-key">No active shot</span>
+        </summary>
+        <form id="quick-annot-form">
+          <div class="form-grid">
+            <div class="field">
+              <label for="qa-club">Club</label>
+              <input id="qa-club" name="club" maxlength="64" placeholder="e.g. 7i, Driver, Putter">
+            </div>
+            <div class="field" style="grid-column: span 2;">
+              <label for="qa-note">Note</label>
+              <input id="qa-note" name="note" maxlength="2000" placeholder="Strike quality, ball model, outdoor notes...">
+            </div>
+            <div class="field">
+              <label for="qa-ref-speed">1E Ref Speed (mph)</label>
+              <input id="qa-ref-speed" name="ref_speed_mph" type="number" step="0.1">
+            </div>
+            <div class="field">
+              <label for="qa-ref-vla">1E Ref VLA (°)</label>
+              <input id="qa-ref-vla" name="ref_vla_deg" type="number" step="0.1">
+            </div>
+            <div class="field">
+              <label for="qa-ref-hla">1E Ref HLA (°)</label>
+              <input id="qa-ref-hla" name="ref_hla_deg" type="number" step="0.1">
+            </div>
+            <div class="field">
+              <label for="qa-ref-back">1E Ref Back Spin</label>
+              <input id="qa-ref-back" name="ref_back_spin" type="number" step="1">
+            </div>
+            <div class="field">
+              <label for="qa-ref-side">1E Ref Side Spin</label>
+              <input id="qa-ref-side" name="ref_side_spin" type="number" step="1">
+            </div>
+            <div class="field">
+              <label for="qa-ref-carry">1E Ref Carry (yd)</label>
+              <input id="qa-ref-carry" name="ref_carry_yd" type="number" step="0.1">
+            </div>
+          </div>
+          <div class="control-row" style="margin-top:12px;">
+            <button type="submit" class="btn btn-primary" id="btn-save-annot">Save Annotation</button>
+          </div>
+        </form>
+      </details>
+    </section>
+  </main>
+
+  <!-- Operator Token Dialog (sessionStorage only) -->
+  <dialog class="modal" id="token-modal">
+    <div class="modal-head">
+      <h2 style="margin:0;font-size:1.1rem;">Operator Token</h2>
+      <button type="button" class="btn" id="btn-token-close">Close</button>
+    </div>
+    <p style="margin-top:0;color:var(--muted);font-size:0.9rem;">
+      Stored strictly in browser <code>sessionStorage</code> for this tab and forwarded via
+      <code>X-PiTrac-Token</code> to legacy <code>:8080</code> for LM start/stop and mode controls.
+    </p>
+    <form id="token-form">
+      <div class="field">
+        <label for="token-input">X-PiTrac-Token</label>
+        <input id="token-input" type="password" autocomplete="off" placeholder="Paste operator token from Pi">
+      </div>
+      <div class="control-row" style="margin-top:12px;">
+        <button type="submit" class="btn btn-primary">Unlock Session</button>
+        <button type="button" class="btn btn-danger" id="btn-token-clear">Clear / Lock</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/static/js/rk4_ballistics.js"></script>
+  <script src="/static/js/svg_trajectory.js"></script>
+  <script src="/static/js/live.js"></script>
+</body>
+</html>

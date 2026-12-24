@@ -14,6 +14,7 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <ctime>
 #include <iomanip>
 #include <sstream>
@@ -32,7 +33,8 @@ bool FindBestStereoBall3D(
     double max_sampson_px,
     double max_reproj_px,
     bool require_mat_plane,
-    Vec3d& pt_world_out) {
+    Vec3d& pt_world_out,
+    double z_mat_m = 0.0) {
     if (!rig.world_registered || !rig.cam0.validated || !rig.cam1.validated ||
         det0.empty() || det1.empty()) {
         return false;
@@ -63,7 +65,9 @@ bool FindBestStereoBall3D(
             const double rat0 = d0.radius_px / r_exp0;
             const double rat1 = d1.radius_px / r_exp1;
             if (!(rat0 >= 0.74 && rat0 <= 1.30 && rat1 >= 0.74 && rat1 <= 1.30)) continue;
-            if (require_mat_plane && std::abs(tp.point_world_m[2] - kGolfBallRadiusM) > 0.080) {
+            if (require_mat_plane &&
+                (!std::isfinite(z_mat_m) ||
+                 std::abs(tp.point_world_m[2] - (z_mat_m + kGolfBallRadiusM)) > 0.080)) {
                 continue;
             }
             if (tp.sampson_px < best_sampson) {
@@ -234,6 +238,33 @@ bool ReadyBallGateConfig::ApplyEnvironment(const char* ready_gate, const char* l
     const bool bypass = value == "0" || value == "false" || value == "f";
     SetRequireReadyBall(!bypass);
     return bypass || value == "1" || value == "true" || value == "t";
+}
+
+bool ReadyBallGateConfig::ApplyCam0HeightEnvironment(const char* cam0_height_env) {
+    if (!cam0_height_env || *cam0_height_env == '\0') {
+        return true;
+    }
+    const char* p = cam0_height_env;
+    while (*p != '\0' && std::isspace(static_cast<unsigned char>(*p))) {
+        ++p;
+    }
+    if (*p == '\0') {
+        return false;
+    }
+    char* endp = nullptr;
+    const double parsed = std::strtod(p, &endp);
+    if (endp == p) {
+        return false;
+    }
+    while (*endp != '\0' && std::isspace(static_cast<unsigned char>(*endp))) {
+        ++endp;
+    }
+    if (*endp != '\0' || !std::isfinite(parsed) ||
+        parsed < kMinCam0HeightAboveMatM || parsed > kMaxCam0HeightAboveMatM) {
+        return false;
+    }
+    cam0_height_above_mat_m = parsed;
+    return true;
 }
 
 bool IsBallInReadyZone(const BallDetection2D& det,
@@ -942,11 +973,16 @@ bool BoardV4SessionController::TryAcquirePuttRestingBallLock(bool live_mode, Ses
     }
     const auto det0 = hooks_.detect_balls(CameraRole::kCam0, *probe.cam0_frame);
     const auto det1 = hooks_.detect_balls(CameraRole::kCam1, *probe.cam1_frame);
+    const double z_mat_m =
+        (rig_.world_registered && std::isfinite(rig_.t_world_cam0[2]) &&
+         std::isfinite(cfg_.ready_gate.cam0_height_above_mat_m))
+            ? (rig_.t_world_cam0[2] - cfg_.ready_gate.cam0_height_above_mat_m)
+            : 0.0;
     Vec3d pt_world{};
     if (FindBestStereoBall3D(
             rig_, det0, det1,
             cfg_.pipeline_cfg.max_sampson_px, cfg_.pipeline_cfg.max_reproj_px,
-            /*require_mat_plane=*/true, pt_world)) {
+            /*require_mat_plane=*/true, pt_world, z_mat_m)) {
         putt_rest_world_m_ = pt_world;
         putt_rest_locked_ms_ = after_ms;
         last_activity_ms_ = after_ms;

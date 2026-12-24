@@ -37,10 +37,12 @@
 #include <atomic>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <locale>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -280,6 +282,61 @@ const char* TrajectoryModelName(TrajectoryModel m) {
     return "AIRBORNE_BALLISTIC";
 }
 
+std::string EscapeJsonString(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8u);
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20u) {
+                    static constexpr char kHex[] = "0123456789abcdef";
+                    out += "\\u00";
+                    out += kHex[(c >> 4) & 0x0Fu];
+                    out += kHex[c & 0x0Fu];
+                } else {
+                    out += static_cast<char>(c);
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+void WriteJsonNumberOrNull(std::ostringstream& os, double v) {
+    if (!std::isfinite(v)) {
+        os << "null";
+        return;
+    }
+    if (v == 0.0) v = 0.0;  // normalize -0.0
+    os << v;
+}
+
+// POSIX paths can contain arbitrary bytes. Reject invalid UTF-8 before opening
+// the destination rather than writing invalid JSON or changing a capture path.
+bool IsValidUtf8(const std::string& text) {
+    for (size_t i = 0; i < text.size();) {
+        const auto first = static_cast<unsigned char>(text[i++]);
+        if (first < 0x80u) continue;
+        if (first < 0xc2u || first > 0xf4u) return false;
+        const size_t n = first < 0xe0u ? 1u : (first < 0xf0u ? 2u : 3u);
+        if (text.size() - i < n) return false;
+        const auto second = static_cast<unsigned char>(text[i]);
+        if ((first == 0xe0u && second < 0xa0u) || (first == 0xedu && second >= 0xa0u) ||
+            (first == 0xf0u && second < 0x90u) || (first == 0xf4u && second >= 0x90u)) return false;
+        for (size_t k = 0; k < n; ++k) {
+            if ((static_cast<unsigned char>(text[i++]) & 0xc0u) != 0x80u) return false;
+        }
+    }
+    return true;
+}
+
 void PrintUsage(const char* argv0) {
     std::cerr << "Usage:\n"
               << "  " << argv0 << " <shot_dir> [--runs 5] [--warmup 2] [--use-raw12]\n"
@@ -290,7 +347,7 @@ void PrintUsage(const char* argv0) {
               << "  --rig PATH         (override rig.json path)\n"
               << "  --use-raw12        (require & unpack cam0/1.raw12; fails closed if missing)\n"
               << "  --bg-sub           (force +1 BG subtraction on; default: archived setting or on)\n"
-              << "  --no-bg-sub        (force +1 BG frame subtraction off)\n"
+              << "  --no-bg-sub        (disable working-frame/refiner subtraction; classical proposals still use BG)\n"
               << "  --no-classical-bg  (disable st>=2 classical strobe_bg; alias for --detector yolo)\n"
               << "  --detector MODE    (hybrid|yolo|classical; default hybrid: classical on st>=2 with YOLO26 fallback)\n"
               << "                     (classical requires >=2 strobed frames + BG in RAW12; no YOLO fallback)\n"
@@ -304,6 +361,7 @@ void PrintUsage(const char* argv0) {
               << "  --roi-height N     (standalone vertical ROI height in [64, 1400], step 4)\n"
               << "  --cam0-roi-y N     (standalone CAM0 vertical ROI top offset, even)\n"
               << "  --cam1-roi-y N     (standalone CAM1 vertical ROI top offset, even)\n"
+              << "  --dump-detections-json PATH (write clean-room per-frame detections JSON to PATH)\n"
               << "  --runs N           (timed iterations after warmup, default 5)\n"
               << "  --warmup W         (untimed warmup iterations, default 2)\n";
 }
@@ -313,6 +371,7 @@ void PrintUsage(const char* argv0) {
 int main(int argc, char** argv) {
     std::string shot_dir_arg;
     std::string cam0_arg, cam1_arg, rig_arg, pulses_arg;
+    std::string dump_detections_json_path;
     std::string yolo_dir = "/etc/pitrac/models/yolo26-ball-detector";
     std::string spin_dir = "/etc/pitrac/models/spin-predictor";
     bool use_raw12 = false;
@@ -411,6 +470,12 @@ int main(int argc, char** argv) {
             if (a == "--roi-height") standalone_roi_h = static_cast<uint32_t>(parsed);
             else if (a == "--cam0-roi-y") standalone_cam0_roi_y = static_cast<uint32_t>(parsed);
             else standalone_cam1_roi_y = static_cast<uint32_t>(parsed);
+        } else if (a == "--dump-detections-json") {
+            if (!need_val(dump_detections_json_path) || dump_detections_json_path.empty() ||
+                dump_detections_json_path.starts_with("--") || dump_detections_json_path == "-h") {
+                PrintUsage(argv[0]);
+                return 2;
+            }
         } else if (a == "--runs") {
             std::string s;
             if (!need_val(s)) { PrintUsage(argv[0]); return 2; }
@@ -770,6 +835,7 @@ int main(int argc, char** argv) {
     int last_spin_calls = 0;
     int last_spin_pregate_fails = 0;
     bool last_classical_attempted = false;
+    bool last_yolo_invoked = false;
     std::string last_detector_used = "yolo";
     std::vector<BallDetection2D> last_det0, last_det1;
     V2ProcessedShot last_shot{};
@@ -787,6 +853,7 @@ int main(int argc, char** argv) {
         cv::Mat gray(static_cast<int>(frame.height), static_cast<int>(frame.width), CV_8UC1,
                      const_cast<uint8_t*>(frame.data.data()), static_cast<size_t>(frame.bytes_per_line));
         NCNNDetector::PerformanceMetrics pm{};
+        last_yolo_invoked = true;
         const auto raw_boxes = detector.DetectGray(gray, &pm);
         cvt_pre_ms = pm.preprocessing_ms;
         inf_ms = pm.inference_ms;
@@ -829,6 +896,7 @@ int main(int argc, char** argv) {
     std::vector<std::string> verbose_spin_lines;
     const int total_iters = warmup + runs;
     for (int iter = 0; iter < total_iters; ++iter) {
+        last_yolo_invoked = false;
         const bool capture_verbose_spin = verbose_spin && (iter == total_iters - 1);
         if (capture_verbose_spin) verbose_spin_lines.clear();
         double cp0 = 0, i0 = 0, po0 = 0, r0 = 0;
@@ -1439,6 +1507,7 @@ int main(int argc, char** argv) {
     std::cout << "  spin_calls=" << last_spin_calls
               << "  spin_calls_failing_pregate=" << last_spin_pregate_fails << "\n";
 
+    int exit_code = 0;
     if (shot_meta.has_pipeline_result) {
         const V2ProcessedShot& live_exp = shot_meta.live_result;
         std::string diff_detail;
@@ -1449,8 +1518,170 @@ int main(int argc, char** argv) {
                       << " | expected: admissible=" << live_exp.admissible
                       << " matched_3d=" << live_exp.matched_stereo_points
                       << " reason=" << live_exp.reason << "\n";
-            return 3;
+            exit_code = 3;
         }
     }
-    return 0;
+
+    if (!dump_detections_json_path.empty()) {
+        std::set<size_t> matched_det0_idxs;
+        std::set<size_t> matched_det1_idxs;
+        for (const auto& rp : last_shot.refined_points) {
+            if (rp.cam0_det_idx >= 0) matched_det0_idxs.insert(static_cast<size_t>(rp.cam0_det_idx));
+            if (rp.cam1_det_idx >= 0) matched_det1_idxs.insert(static_cast<size_t>(rp.cam1_det_idx));
+        }
+
+        auto lookup_raw12_path = [&](int cam, uint8_t fi) -> std::string {
+            if (!shot_dir_arg.empty()) {
+                for (const auto& fe : shot_meta.frames) {
+                    if (fe.frame_index == fi) {
+                        return (cam == 0) ? fe.cam0_raw12_file : fe.cam1_raw12_file;
+                    }
+                }
+                if (fi == 0u) {
+                    return (cam == 0) ? shot_meta.cam0_raw12_file : shot_meta.cam1_raw12_file;
+                }
+                return {};
+            }
+            if (resolved.input_source == "raw12" && fi == 0u) {
+                // No shot_dir to resolve against; the two inputs may even share a basename.
+                return (cam == 0) ? cam0_arg : cam1_arg;
+            }
+            return {};
+        };
+
+        const uint32_t dump_hold0_us = bundle.report ? bundle.report->hold0_us : 0u;
+        const uint32_t dump_hold_rest_us = bundle.report ? bundle.report->hold_rest_us : 0u;
+        const std::optional<uint8_t> dump_bg_idx = bundle.BgFrameIndex();
+        const bool dump_used_classical = (last_detector_used == "classical_strobe_bg");
+        // Classical proposals always consume the native RAW12 pair, even if
+        // the loader selected verified grey8 or --no-bg-sub disabled the working copy.
+        const bool dump_use_raw12 = dump_used_classical || resolved.input_source == "raw12";
+        const bool detector_uses_bg = dump_bg_idx.has_value() && (dump_used_classical || pcfg.enable_bg_subtraction);
+
+        std::ostringstream jos;
+        jos.imbue(std::locale::classic());
+        jos << std::setprecision(std::numeric_limits<double>::max_digits10);
+        jos << "{\n";
+        jos << "  \"shot_dir\": \"" << EscapeJsonString(shot_dir_arg) << "\",\n";
+        jos << "  \"event_key\": \"" << EscapeJsonString(bundle.event_key) << "\",\n";
+        jos << "  \"detector_mode\": \"" << EscapeJsonString(detector_mode) << "\",\n";
+        jos << "  \"used_classical_primary\": " << (dump_used_classical ? "true" : "false") << ",\n";
+        jos << "  \"yolo_invoked\": " << (last_yolo_invoked ? "true" : "false") << ",\n";
+        jos << "  \"input_source\": \"" << EscapeJsonString(resolved.input_source) << "\",\n";
+        jos << "  \"use_raw12\": " << (dump_use_raw12 ? "true" : "false") << ",\n";
+        jos << "  \"bg_sub_enabled\": " << (pcfg.enable_bg_subtraction ? "true" : "false") << ",\n";
+        jos << "  \"bg_frame_index\": ";
+        if (dump_bg_idx.has_value()) {
+            jos << static_cast<unsigned>(*dump_bg_idx);
+        } else {
+            jos << "null";
+        }
+        jos << ",\n";
+        jos << "  \"hold0_us\": " << dump_hold0_us << ",\n";
+        jos << "  \"hold_rest_us\": " << dump_hold_rest_us << ",\n";
+        jos << "  \"frame_count\": " << bundle.FrameCount() << ",\n";
+        jos << "  \"admissible\": " << (last_shot.admissible ? "true" : "false") << ",\n";
+        jos << "  \"publish_eligible\": " << (last_shot.publish_eligible ? "true" : "false") << ",\n";
+        jos << "  \"trajectory_model\": \"" << TrajectoryModelName(last_shot.trajectory_model) << "\",\n";
+        jos << "  \"reason\": \"" << EscapeJsonString(last_shot.reason) << "\",\n";
+        jos << "  \"matched_3d_count\": " << last_shot.matched_stereo_points << ",\n";
+        jos << "  \"frames\": [\n";
+
+        bool first_frame = true;
+        for (uint8_t fi : strobe_frames) {
+            const double bg_scale_raw = detector_uses_bg
+                ? ComputeBgSubtractionScaleRaw(fi, dump_hold0_us, dump_hold_rest_us, 25.0)
+                : 0.0;
+            for (int cam = 0; cam < 2; ++cam) {
+                const CameraRole role = (cam == 0) ? CameraRole::kCam0 : CameraRole::kCam1;
+                const RawFrame* rf = bundle.GetCamFrame(role, fi);
+                const uint32_t fw = rf ? rf->width : 0u;
+                const uint32_t fh = rf ? rf->height : 0u;
+                // A grey8 replay can succeed with stale raw12 filenames in meta.json.
+                const std::string raw12_path = rf && HasValidRaw12(*rf) ? lookup_raw12_path(cam, fi) : std::string{};
+                const auto& cam_dets = (cam == 0) ? last_det0 : last_det1;
+                const auto& matched_idxs = (cam == 0) ? matched_det0_idxs : matched_det1_idxs;
+
+                if (!first_frame) jos << ",\n";
+                first_frame = false;
+                jos << "    {\n";
+                jos << "      \"cam\": " << cam << ",\n";
+                jos << "      \"frame_index\": " << static_cast<unsigned>(fi) << ",\n";
+                jos << "      \"width\": " << fw << ",\n";
+                jos << "      \"height\": " << fh << ",\n";
+                jos << "      \"raw12_path\": ";
+                if (!raw12_path.empty()) {
+                    jos << "\"" << EscapeJsonString(raw12_path) << "\"";
+                } else {
+                    jos << "null";
+                }
+                jos << ",\n";
+                jos << "      \"bg_scale_raw\": ";
+                WriteJsonNumberOrNull(jos, bg_scale_raw);
+                jos << ",\n";
+                jos << "      \"detections\": [";
+
+                bool first_det = true;
+                for (size_t di = 0; di < cam_dets.size(); ++di) {
+                    const auto& d = cam_dets[di];
+                    if (d.frame_index != fi) continue;
+                    if (!first_det) jos << ",";
+                    first_det = false;
+                    const bool is_matched_3d = (matched_idxs.count(di) != 0u);
+                    jos << "\n        {\n";
+                    jos << "          \"cx_px\": "; WriteJsonNumberOrNull(jos, d.cx_px); jos << ",\n";
+                    jos << "          \"cy_px\": "; WriteJsonNumberOrNull(jos, d.cy_px); jos << ",\n";
+                    jos << "          \"radius_px\": "; WriteJsonNumberOrNull(jos, d.radius_px); jos << ",\n";
+                    jos << "          \"confidence\": "; WriteJsonNumberOrNull(jos, static_cast<double>(d.confidence)); jos << ",\n";
+                    jos << "          \"refined\": " << (d.refined ? "true" : "false") << ",\n";
+                    jos << "          \"matched_3d\": " << (is_matched_3d ? "true" : "false") << ",\n";
+                    jos << "          \"source\": \"" << EscapeJsonString(last_detector_used) << "\"\n";
+                    jos << "        }";
+                }
+                if (!first_det) jos << "\n      ";
+                jos << "]\n";
+                jos << "    }";
+            }
+        }
+        if (!first_frame) jos << "\n";
+        jos << "  ]\n";
+        jos << "}\n";
+
+        const std::string payload = jos.str();
+        if (!jos || !IsValidUtf8(payload)) {
+            std::cerr << "ERROR: cannot encode --dump-detections-json as UTF-8\n";
+            return 1;
+        }
+        // Do not truncate a capture, its calibration, or its metadata, even via an alias.
+        const fs::path dest(dump_detections_json_path);
+        const fs::path dir(shot_dir_arg);
+        const auto aliases = [&](const fs::path& input) {
+            std::error_code ec;
+            return !input.empty() && fs::equivalent(dest, input, ec);
+        };
+        if (aliases(rig_path) || aliases(cam0_arg) || aliases(cam1_arg) ||
+            (!dir.empty() && aliases(dir / "meta.json")) ||
+            std::any_of(shot_meta.frames.begin(), shot_meta.frames.end(), [&](const auto& fe) {
+                return aliases(dir / fe.cam0_raw12_file) || aliases(dir / fe.cam1_raw12_file) ||
+                       aliases(dir / fe.cam0_grey8_file) || aliases(dir / fe.cam1_grey8_file);
+            })) {
+            std::cerr << "ERROR: --dump-detections-json would overwrite a replay input: " << dest << "\n";
+            return 1;
+        }
+        std::ofstream jofs(dest, std::ios::binary | std::ios::trunc);
+        if (!jofs.is_open()) {
+            std::cerr << "ERROR: cannot open --dump-detections-json output file: "
+                      << dump_detections_json_path << "\n";
+            return 1;
+        }
+        jofs.write(payload.data(), static_cast<std::streamsize>(payload.size()));
+        jofs.close();  // Flush and check deferred write/close errors before returning parity.
+        if (!jofs.good()) {
+            std::cerr << "ERROR: failed writing --dump-detections-json output file: "
+                      << dump_detections_json_path << "\n";
+            return 1;
+        }
+    }
+
+    return exit_code;
 }

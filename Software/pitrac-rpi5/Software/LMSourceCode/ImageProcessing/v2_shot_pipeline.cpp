@@ -261,14 +261,23 @@ BipartiteMatchResult SolveMinCostMaxMatching(
 
 }  // namespace
 
-double ComputeBgSubtractionScale(uint8_t frame_index, uint32_t hold0_us, uint32_t hold_rest_us) {
+double ComputeBgSubtractionScaleRaw(
+    uint8_t frame_index,
+    uint32_t hold0_us,
+    uint32_t hold_rest_us,
+    double max_scale) {
     if (frame_index == 0u) {
         if (hold0_us > 0u && hold_rest_us > 0u) {
-            return std::clamp(static_cast<double>(hold0_us) / static_cast<double>(hold_rest_us), 0.0, 1.0);
+            const double cap = (std::isfinite(max_scale) && max_scale > 0.0) ? max_scale : 0.0;
+            return std::clamp(static_cast<double>(hold0_us) / static_cast<double>(hold_rest_us), 0.0, cap);
         }
         return 0.0;
     }
     return 1.0;
+}
+
+double ComputeBgSubtractionScale(uint8_t frame_index, uint32_t hold0_us, uint32_t hold_rest_us) {
+    return ComputeBgSubtractionScaleRaw(frame_index, hold0_us, hold_rest_us, 1.0);
 }
 
 std::vector<uint8_t> GetStrobeFrameIndices(const JoinedShotBundle& bundle) {
@@ -317,7 +326,7 @@ RawFrame SubtractBackgroundFrame(
     if (strobe_frame.data.size() < req_f || bg_frame.data.size() < req_bg) {
         return strobe_frame;
     }
-    const double scale = std::isfinite(scale_f) ? std::clamp(scale_f, 0.0, 1.0) : 0.0;
+    const double scale = std::isfinite(scale_f) ? std::clamp(scale_f, 0.0, 25.0) : 0.0;
     if (scale <= 0.0) {
         return strobe_frame;
     }
@@ -447,7 +456,7 @@ JoinedShotBundle BuildBgSubtractedBundle(
         if (!bg_f) return;
         for (size_t fi = 0; fi < dst_vec.size(); ++fi) {
             if (fi == static_cast<size_t>(bg_idx)) continue;
-            const double scale_f = ComputeBgSubtractionScale(static_cast<uint8_t>(fi), hold0_us, hold_rest_us);
+            const double scale_f = ComputeBgSubtractionScaleRaw(static_cast<uint8_t>(fi), hold0_us, hold_rest_us, 25.0);
             dst_vec[fi] = SubtractBackgroundFrame(dst_vec[fi], *bg_f, scale_f);
         }
         if (!dst_vec.empty()) {
@@ -1106,6 +1115,8 @@ V2ProcessedShot ProcessJoinedShotBundle(
                 rp.pulse_idx = (pm.matched_pulse_indices && k < pm.matched_pulse_indices->size())
                     ? static_cast<int>((*pm.matched_pulse_indices)[k]) : static_cast<int>(k);
                 rp.frame_idx = m.frame_index;
+                rp.cam0_det_idx = static_cast<int>(m.idx0);
+                rp.cam1_det_idx = static_cast<int>(m.idx1);
                 rp.cam0_cx = d0.cx_px;
                 rp.cam0_cy = d0.cy_px;
                 rp.cam0_r = d0.radius_px;

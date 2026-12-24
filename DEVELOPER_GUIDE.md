@@ -12,13 +12,17 @@ This is the entry point to the repository. It covers:
 
 It is a map: it summarises, then links to the detailed records rather than repeating them.
 
-> **State as of 2026-12-16** — branch `feature/pitrac-rpi5-integration` (`HEAD = 6307b22` `RAW12`
-> linear refiner/crops + `ready_gate`; prior `cc5f844` prototyping FW `1.75–1.77` + `SHORT 5×20 µs`
-> `alt_56`, `t1_a_20us`, `max_blur_px=10.0`, 3-tier spin, 2-ball stereo angles-only; `5959907` FW
-> `1.74 r2` `PASS`; plus uncommitted FW `1.78 + 1.79` in the working tree with Board 1 silicon
-> verification on `1.79` and Board 5 awaiting PSU power-cycle from `1.78` OTA before OTA to `1.79`;
-> see [`CHANGELOG.md`](CHANGELOG.md)). The guide was first written for commit `a8e08b3` (2026-10-09),
-> with the changes listed in [Appendix D](#appendix-d-changes-made-alongside-this-guide).
+> **State as of 2026-12-24** — branch `feature/pitrac-rpi5-integration` (`HEAD = 22912ab`):
+> Board 5 (`pitrac2`) is **LIVE & TBYB self-committed on FW `1.86`** (`Dec 23 2026 05:59:15`,
+> `325,308 B`, `caps = 0x0000007f` `CAPS_OUTDOOR_SHUTTER`, Partition A `0x002000` `1,016 KiB`
+> streaming OTA slot, `1.85` fallback intact in Partition B `0x100000`, `mode = short` auto-synced
+> by `boardd`, `119.8 fps` / `effective_piv_period_us = 8350`, `outdoor_hold_us = 120`,
+> `outdoor_max_hold0_us = 1500`) with **SW `v1.87` Unified Zero-ML Vision Pipeline** deployed
+> (`ZERO_ML_RELIEF_STEREO` default, opt-in `--spin-backend spincnn`, active dataset
+> `/var/lib/pitrac/shots/dataset_midb200_187_roi1000_v1`, `pitrac-lm` stopped, simulators off);
+> Board 1 (`COM5`) holds silicon-verified `1.79`; see [`CHANGELOG.md`](CHANGELOG.md)). The guide
+> was first written for commit `a8e08b3` (2026-10-09), with the changes listed in
+> [Appendix D](#appendix-d-changes-made-alongside-this-guide).
 >
 > **Live status** is always [`Hardware/firmware/PROGRESS.md`](Hardware/firmware/PROGRESS.md)
 > §0 and the top block of §10 for firmware/boards, [`BURNDOWN.md`](BURNDOWN.md) for active
@@ -103,12 +107,12 @@ procedures are in the `BENCH_*.md` files and the results in `PROGRESS.md`.
 | 1b | Pi soft-shutdown state machine against a *simulated* Pi | ✅ |
 | 1c | Panel indicators | ✅ |
 | 2 | Beam carrier and phase-locked demodulator | ✅ |
-| 3 | Photodiode chain and calibration | 🟡 §3.1–3.6 done on Board 3 (and Board 5 brought up through §12); **Option B ADC-only software Schmitt trigger (`1.67`+)** retired `U15`/`PIO2 SM0` from `shot arm` / `shot arm live`, with `HPF_TRACK` default (`1.68`+) and `38.00 mm` optical path live-proven on Board 5 (`1.69`–`1.77`); comparator §3.7 20-pass remains bench-only |
+| 3 | Photodiode chain and calibration | 🟡 §3.1–3.6 done on Board 3 (and Board 5 brought up through §12); **Option B ADC-only software Schmitt trigger (`1.67`+)** retired `U15`/`PIO2 SM0` from `shot arm` / `shot arm live`, with `HPF_TRACK` default (`1.68`+) and `38.00 mm` optical path live-proven on Board 5 (`1.69`–`1.86`); comparator §3.7 20-pass remains bench-only |
 | 4 | Trigger-source experiment (comparator vs. ADC refinement) | 🟡 comparator-vs-ADC firmware exists (`detect log/stats/cond`); superseded on the live shot path by Option B (`detect_shot.c` ADC refinement) |
-| 5 | Microphone | 🟡 analog front end validated; `U16`/`ch7` onset scoring (`1.68`), club-aware `mic_backup` up to `99.8 mph` (`1.72`), genuine beam-off `SHOT_MIC_ONLY` + `T1-A` (`1.74 r2` `PASS`), and `max_dev` (`1.77`) implemented; live `2b` `T1-A` (`t1_a_20us`) shots pending ([CAPABILITY_MATRIX.md](Software/pitrac-rpi5/CAPABILITY_MATRIX.md)); `J5` I²S optional / unused |
-| 6 | High-current strobe | ✅ **Complete on Board 1 (2026-11-10)** (`6a/6b`, TP3 loop stability, CR-23 `1 µF` rework, `6d` clamp, `6c` to 9 A + session cap) and **live-proven in integrated shots on Board 5 (`1.63`–`1.77`)**: `WP5` two-phase `28 ms` ADC0 watch (`1.75`) + hardware-interlocked `strobe_tail.pio` up to `150 ms` (`1.76` `pre_wait:` + `6 ms` tail slack + `tail_cut`) |
+| 5 | Microphone | 🟡 analog front end validated; `U16`/`ch7` onset scoring (`1.68`), club-aware `mic_backup` up to `99.8 mph` (`1.72`), genuine beam-off `SHOT_MIC_ONLY` + `T1-A` (`1.74 r2` `PASS`), `max_dev` (`1.77`), passive `~224 ms` `STA/LTA` (`1.83`), and live `STA/LTA` beam-off `putt_12f` (`1.85`) implemented; live `2b` `T1-A` (`t1_a_20us`) shots pending ([CAPABILITY_MATRIX.md](Software/pitrac-rpi5/CAPABILITY_MATRIX.md)); `J5` I²S optional / unused |
+| 6 | High-current strobe | ✅ **Complete on Board 1 (2026-11-10)** (`6a/6b`, TP3 loop stability, CR-23 `1 µF` rework, `6d` clamp, `6c` to 9 A + session cap) and **live-proven in integrated shots on Board 5 (`1.63`–`1.86`)**: `WP5` two-phase `28 ms` ADC0 watch (`1.75`) + hardware-interlocked `strobe_tail.pio` up to `150 ms` (`1.76` `pre_wait:` + `6 ms` tail slack + `tail_cut`), plus `1.86` Outdoor shutter mode (`outdoor_hold_us = 120`, `outdoor_max_hold0_us = 1500`) |
 | 7 | Cameras | ✅ **Board 1 `7a/7b` (2026-11-13) and `7c.0/7c.1` (2026-11-18) PASS; Board 5 7c.2 formal LA PASS (2026-12-09, `1.68`, `4–16 ns` skew, `12/12` pairs, `CAM_TIMEOUT` PASS); 7c.3 desk geometry PASS (2026-11-20)** — two Mira220 cameras via `TXS0108E` (`CR-09`) |
-| 8 | Real Pi integration | ✅ **Board 1 `8.0b–8.10` PASS (2026-11-02..12); Board 5 live `1.12 → 1.77` zero-unplug Pi OTA, Protocol 5 (`0x01–0x06`, `0x10–0x15`, `0x20–0x23`) + `1.74+` supervised opcodes (`0x07–0x0A`), and Pi 5 `pitrac-boardd`/`pitrac-camd`/`pitrac-web`/`pitrac_lm` stack live on `pitrac2` (`6307b22`, [§9.3](#93-the-uart-protocol), [§9.4](#94-firmware-updates-from-the-pi))** |
+| 8 | Real Pi integration | ✅ **Board 1 `8.0b–8.10` PASS (2026-11-02..12); Board 5 live `1.12 → 1.86` zero-unplug Pi OTA (`1.84+` `2 × 4 KiB` streaming OTA into `1,016 KiB` A/B slots), Protocol 5 (`0x01–0x06`, `0x10–0x15`, `0x20–0x23`) + `1.74+` supervised/MF-PIV opcodes (`0x07–0x0B`), and Pi 5 `pitrac-boardd`/`pitrac-camd`/`pitrac-web`/`pitrac_lm` stack live on `pitrac2` (`SW v1.87` Unified Zero-ML, [§9.3](#93-the-uart-protocol), [§9.4](#94-firmware-updates-from-the-pi))** |
 
 **Boards & live state (see [PROGRESS §0/§10](Hardware/firmware/PROGRESS.md), [`BURNDOWN.md`](BURNDOWN.md), and [`CAPABILITY_MATRIX.md`](Software/pitrac-rpi5/CAPABILITY_MATRIX.md)).**
 - **Board 1** (UID `a764f5332ca5ac53`, `COM5`) — out of service for optics (foil across D12 destroyed U11B,
@@ -119,20 +123,26 @@ procedures are in the `BENCH_*.md` files and the results in `PROGRESS.md`.
   timeout PASS).
 - **Board 5** (UID `6093584a7790419d`, assembled launch monitor on `pitrac2`) — brought up through
   §12 (`120 kΩ` TIA rework, `adc5v_scale 1.0688`), passed formal **7c.2** (`4–16 ns` skew), `P3`/`P4`
-  RAW12 ChArUco calibration, and live stereo/spin & optical-pilot shots through `1.74 r2`–`1.77`.
-  Its `1.78` OTA into Partition A (`1.77` bought fallback in B) hit the pre-repower `0xEB` TBYB hang
-  after buying `1.78` and awaits a plain PSU power-cycle before OTA to `1.79` (to capture the first
-  live shots on `1.79` + `6307b22` `RAW12` / `ready_gate` and measure `analysis_us`).
+  RAW12 ChArUco calibration, and live shots through `1.74 r2`–`1.85`; **LIVE & TBYB self-committed on
+  FW `1.86` (`Dec 23 2026 05:59:15`, `325,308 B`, `caps = 0x0000007f` `CAPS_OUTDOOR_SHUTTER`,
+  Partition A `0x002000` `1,016 KiB` slot, `1.85` fallback intact in Partition B `0x100000`,
+  `mode = short` auto-synced by `boardd`, `119.8 fps` / `effective_piv_period_us = 8350`,
+  `outdoor_hold_us = 120`, `outdoor_max_hold0_us = 1500`)** alongside **SW `v1.87` Unified Zero-ML
+  Vision Pipeline** (`ZERO_ML_RELIEF_STEREO` default, opt-in `--spin-backend spincnn`, active dataset
+  `/var/lib/pitrac/shots/dataset_midb200_187_roi1000_v1`, `pitrac-lm` stopped, simulators off).
 - **Board 3** (`6d6fda754e367a40`, reworked `116 kΩ / 0.99 pF` TIA) and **Board 2** (stock TIA;
   sparked on R61 2026-10-05; one of Boards 2/3 parked with `10 Ω` R61–GND): earlier optics/desk
   boards ([PROGRESS §6](Hardware/firmware/PROGRESS.md)).
 
 **Next (per [`BURNDOWN.md`](BURNDOWN.md) & [`CAPABILITY_MATRIX.md`](Software/pitrac-rpi5/CAPABILITY_MATRIX.md)):**
-1. PSU power-cycle Board 5 to cold-boot `1.78` + `pitrac2`, then OTA to Board 1-verified **`1.79`**.
-2. Collect the first live paired shots on `1.79` + `6307b22` (`Step 2a` `38.00 mm` `SHORT 5×20 µs` `alt_56`
-   vs. `Step 2b` beam-off `MIC_ONLY` `t1_a_20us`) and measure per-stage `analysis_us`.
-3. Complete Phase B `5%` wake / `1-hr` shutoff bench checks (`Step 3`), multi-club putter/LH &
-   50-shot reference LM accuracy certification (`P9`–`P11`), and finalize the Rev 2 architecture
+1. Run a live **`v1.87` indoor session** (`dataset_midb200_187_roi1000_v1`) verifying
+   `ZERO_ML_RELIEF_STEREO`, `<100 ms` airborne / `~250 ms` putt e2e latency, `Auto`/`Putt` mode,
+   `mode=short`, `FW 1.86` `GPIO11` ring-LED trigger polish, and `60 s` wave-to-wake auto-rearm.
+2. Run **`1E` commercial reference LM** side-by-side comparison and **outdoor `120 µs` shutter +
+   `940 nm` filter field A/B**, then gated **`1.88+`** (`FW-4` trigger-delay cut + `SW-3`/`FW-5`
+   mid-shot Mira220 expanding ROI).
+3. Complete 30-min garage soak (`P2`), `1-hr` shutoff / LH & putter checks (`P9`), 50-shot
+   auto-rearm soak + live sim dispatch (`P10`), 50-shot reference LM benchmark (`P11`), and Rev 2
    decision (`Optical-Only CR-34/35` vs. `Audio-Only`).
 
 ### 1.3 How the work is organised
@@ -261,7 +271,7 @@ PiTrac_V2/
     │   └── versions.env             pinned driver commit, kernel and validation state (data, never sourced)
     └── pitrac-rpi5/                 Board v4 PiTracLM/PiTrac RPi 5 integration mirror (GPL-2.0-only, §11.2)
         ├── README.md                architecture, install, /board-v4 Cockpit, M5a RAW12 calibration, tests
-        ├── CAPABILITY_MATRIX.md     frozen firmware & live Board 5 evidence gate (1.23 -> 1.74+ / 6307b22)
+        ├── CAPABILITY_MATRIX.md     frozen firmware & live Board 5 evidence gate (1.23 -> 1.86 / v1.87)
         ├── UPSTREAM_SYNC.md         upstream feature/pico provenance, Option A dual-license, patch series
         ├── packaging/               build.sh (--profile=board_v4), hardware-profile.sh, systemd templates, polkit
         └── Software/
@@ -778,7 +788,7 @@ arm-none-eabi-size build/pitrac.elf
   - `pico_multicore` is **not** linked; core 1 is unused.
   - `PICO_STACK_SIZE=0x1000` (4,096 B Core-0 stack, verified via `tools/elf_audit.py`), and
     `tools/check_retained.cmake` enforces exact addresses/sizes of `s_mirror` and `s_notes`.
-  - **The image version** (`PITRAC_FW_VERSION_MAJOR/MINOR`, `1.79` in the 2026-12-16 working tree)
+  - **The image version** (`PITRAC_FW_VERSION_MAJOR/MINOR`, `1.86` at `22912ab`)
     goes into the IMAGE_DEF through `pico_set_binary_version()`. Bump the minor for every image that
     leaves the PC ([§6.4](#64-flash)).
   - **`PITRAC_XIP_QSPI_EB` (default ON, added in `1.78`)** embeds `boot2_w25q080`
@@ -789,13 +799,13 @@ arm-none-eabi-size build/pitrac.elf
     **`PITRAC_TEST_TRIAL_HANG` (default OFF)** builds the rollback test image, in `build_hang/`
     only (BENCH_P8 §8.7).
   - The build also writes `pitrac_pt.uf2`, the partition table, with picotool.
-- **Size (`1.79`, `Dec 16 2026 09:25:22`).** **`315,508 B` `pitrac.bin`** (`+3,980 B` headroom under the
-  `319,488 B` / **`312 KiB`** `FWU_STAGE_BYTES` OTA staging cap; `288 KiB` through `1.63`, raised to
-  `312 KiB` in `1.64`), `631,296 B` `pitrac.uf2`, against 2 MB flash and 520 KB SRAM; **`13,120 B`
-  free SRAM above `.heap`** (`3,160 / 4,096 B` Core-0 stack). Most of SRAM is the `312 KiB`
-  update staging buffer ([§9.4](#94-firmware-updates-from-the-pi)), the `32 KB` capture buffer, the
-  `32 KB` ADC ring + `2 KiB` `s_idle_ring`, the `30 KB` live-strobe ADC0 record, and the `shot`
-  snapshot buffers (`s_snap_ch5`/`ch7`).
+- **Size (`1.86`, `Dec 23 2026 05:59:15`).** **`325,308 B` `pitrac.bin`** (**`~698 KiB` free** in
+  the `1,016 KiB` A/B streaming-OTA slot added in `1.84`, replacing the `312 KiB` RAM staging cap;
+  `288 KiB` through `1.63`, `312 KiB` in `1.64`–`1.83`), `650,752 B` `pitrac.uf2`, against 2 MB flash
+  and 520 KB SRAM; **`free_above_heap = 323,944 B` (`316.35 KiB`)** after `1.84` replaced the
+  `319,488 B` static RAM staging buffer with `2 × 4 KiB` streaming flash-sector OTA. Remaining SRAM
+  holds the `32 KB` capture buffer, the `32 KB` ADC ring + `2 KiB` `s_idle_ring`, the `30 KB`
+  live-strobe ADC0 record, and the `shot` snapshot buffers (`s_snap_ch5`/`ch7`).
 - **Config area.** The last 8 KB of flash hold the config record, outside both A/B partitions.
   `cfg_init()` falls back to defaults if the image ever reaches them.
 
@@ -884,12 +894,14 @@ ctest --test-dir build-tests -C Release        # CMake >= 3.20; otherwise cd bui
 - **Flags.** `-Wall -Wextra -Werror` (MSVC: `/W4 /WX`). It is not linked into the firmware.
   Relations between `board.h` constants are `_Static_assert`s in the test files (MSVC rejects a
   runtime check on a constant expression, C4127).
-- **Coverage (`2026-12-16`, FW `1.79`):** **`646/646` native CTest cases** (`633/633` on reviewed
-  `1.74 r2`), plus **`52/52` in `Hardware/firmware/tools/tests`** (`46` `test_scope.py` + `6`
+- **Coverage (`2026-12-24`, FW `1.86` + SW `v1.87`):** **`704/704` native CTest cases** (`633/633` on
+  reviewed `1.74 r2`), plus **`elf_audit.py` PASS** (`11/11` self-test), **`85/85` in
+  `Software/pitrac-rpi5/Software/boardd/tests/test_pitrac_boardd.py`**, **`24/24` Cockpit JS**,
+  **`46/46` `test_v4_pipeline`**, **`9/9` `test_cone_refiner`**, **`7/7` `test_zero_ml_spin`**,
+  **`52/52` in `Hardware/firmware/tools/tests`** (`46` `test_scope.py` + `6`
   `test_lut_from_controller.py`), **`153` in `pi/tests/test_pitrac_link.py`** (`147` PASS / `6`
-  POSIX skips on Windows / `0` warnings, including `42` CRC-16 golden fixtures), **`32` cases in
-  `test_shutdown_hook.sh`**, **`11/11` in `elf_audit.py --self-test`**, and **`77/77` in
-  `Software/pitrac-rpi5/Software/boardd/tests/test_pitrac_boardd.py`**. CTest adds `detect_shot_test`,
+  POSIX skips on Windows / `0` warnings, including `42` CRC-16 golden fixtures), and **`32` cases
+  in `test_shutdown_hook.sh`**. CTest adds `detect_shot_test`,
   `shot_live_test`, `shot_supply_test`, `adc_snap_test`, `cli_optical_test`, `strobe_profile_test`,
   `cal_math`, `cam_plan`, `cam_pio`, `engine_test`, `strobe_fsm_test`, `stop_test`, and
   `pi_link_test` on top of the earlier suites (at `1.23` on 2026-11-27 it was 349 C + 73 Pi cases;
@@ -1653,7 +1665,7 @@ dual Mira220) end to end under `HARDWARE_PROFILE=board_v4` while preserving back
 compatibility with legacy V1–V3 / Pico installations.
 
 - **Three-user least-privilege architecture:**
-  - **`pitrac-boardd.service`** (`pitrac-board`, `dialout,gpio,pitrac-board-ipc`, `77/77` unit
+  - **`pitrac-boardd.service`** (`pitrac-board`, `dialout,gpio,pitrac-board-ipc`, `85/85` unit
     tests) — sole serialized owner of `/dev/ttyAMA0` via the Option A dual-licensed copy of
     `pitrac_link.py`; serves `/run/pitrac-boardd/board.sock` (`0660`) with kernel
     `SO_PEERCRED` role leases (`SHOT_SESSION`, `MONITOR`, `SUPERVISED_CAL`, `OTA_UPDATE`),
@@ -1676,13 +1688,19 @@ compatibility with legacy V1–V3 / Pico installations.
     **`RAW12` ball refiner/crops (`6307b22`)**, and `V2ShotPipeline` (`ShotJoiner`,
     `V2PulseMatcher`, `StereoReconstructor`, 3-tier `V2SpinEstimator`, `max_blur_px = 10.0`,
     2-ball stereo angles-only recovery, `C4` Pass-2 stereo-corroborated fallback).
-- **Live Board 5 + `pitrac2` state (`2026-12-16`):** Deployed on `pitrac2` (`HEAD = 6307b22`,
-  Debian 13 Trixie ARM64, kernel `6.18.50+rpt-rpi-2712`, `libcamera 0.8.0`): formal **7c.2**
-  dual-Mira220 LA skew PASS (`4–16 ns`, `12/12` pairs), strobe-lit RAW12 ChArUco P3/P4
-  validation (`0.120 px` stereo holdout / `0.108 mm` world 3D RMS), live P6 3D ready zone +
-  J7 LED, live stereo/spin (`173 ms` 3D spin) & optical-pilot shots through FW `1.74 r2`–`1.77`,
-  and `42+` lossless `.raw12` replay bundles (`dataset_yaw12_v1`/`v2`). Board 5's `1.78` OTA awaits
-  a plain PSU power-cycle before OTA to Board 1-verified `1.79` (`analysis_us`).
+- **Live Board 5 + `pitrac2` state (`2026-12-24`, `22912ab`):** Board 5 is **LIVE & TBYB
+  self-committed on FW `1.86`** (`Dec 23 2026 05:59:15`, `325,308 B`, `caps = 0x0000007f`
+  `CAPS_OUTDOOR_SHUTTER`, Partition A `0x002000` `1,016 KiB` slot, `1.85` fallback in B,
+  `mode = short` auto-synced by `boardd`, `119.8 fps` / `effective_piv_period_us = 8350`,
+  `outdoor_hold_us = 120`, `outdoor_max_hold0_us = 1500`). `pitrac2` (Debian 13 Trixie ARM64,
+  kernel `6.18.50+rpt-rpi-2712`, `libcamera 0.8.0`) runs **SW `v1.87` Unified Zero-ML Vision
+  Pipeline** (`ZERO_ML_RELIEF_STEREO` default, opt-in `--spin-backend spincnn`, active dataset
+  `/var/lib/pitrac/shots/dataset_midb200_187_roi1000_v1`, `pitrac-lm` stopped, simulators off):
+  formal **7c.2** dual-Mira220 LA skew PASS (`4–16 ns`, `12/12` pairs), strobe-lit RAW12 ChArUco
+  P3/P4 validation (`0.120 px` stereo holdout / `0.108 mm` world 3D RMS), blind Tier-A scorecard
+  (`21/24` golden): **`0.071 mph`** speed MAE, **`0.039°`** VLA, **`0.114°`** 3+p HLA, **`46.4 RPM`**
+  3D spin MAE (`22.5 ms` med spin vs `286.9 RPM` / `256.7 ms` `spincnn`); `143`-bundle replay
+  **`91/89/82`** MidB200, **`0/11`** outdoor FPs.
 - **Frozen firmware gate ([`CAPABILITY_MATRIX.md`](Software/pitrac-rpi5/CAPABILITY_MATRIX.md)):**
   `1.74 r2` (`PASS`) and `Stage 1 LIVE-once R4` / `Phase 2 r3` (`GO — Supervised Prototype Data
   Collection`) govern active prototype captures (`P10` live simulator dispatch and `P11`
@@ -1744,18 +1762,22 @@ Live status lives in [`Hardware/firmware/PROGRESS.md`](Hardware/firmware/PROGRES
 [`BURNDOWN.md`](BURNDOWN.md), and
 [`Software/pitrac-rpi5/CAPABILITY_MATRIX.md`](Software/pitrac-rpi5/CAPABILITY_MATRIX.md):
 
-- **Board 5 OTA & live `1.79` + `6307b22` collection:** PSU power-cycle Board 5 (`1.78` in A /
-  `1.77` in B) → OTA to Board 1-verified `1.79` → collect live paired Step 2a (`38.00 mm` `SHORT
-  5×20 µs` `alt_56`) vs. Step 2b (`MIC_ONLY` `t1_a_20us`) shots and measure `analysis_us`.
-- **Phase B & parity gates (`BURNDOWN.md` Steps 3–5, `P9`–`P11`):** `5%` optical standby wake +
-  `1-hr` shutoff bench test (`Step 3`), physical LH & slow putter (`1.0–6 m/s`) validation (`P9`),
-  50-shot auto-rearm soak + live simulator dispatch (`P10`), 50-shot commercial reference LM
-  accuracy benchmark (`P11`), 30-min closed-enclosure thermal soak + formal §8.11 / Step 6.3b logs
-  (`P2`), and Rev 2 architecture decision (`Optical-Only CR-34/35` vs. `Audio-Only`, `Step 5`).
+- **Live `v1.87` indoor session & `1E` reference LM validation:** Run live indoor shots in
+  `dataset_midb200_187_roi1000_v1` verifying `ZERO_ML_RELIEF_STEREO`, `<100 ms` airborne /
+  `~250 ms` putt e2e latency, `Auto`/`Putt` mode, `mode=short`, `FW 1.86` `GPIO11` ring-LED
+  trigger polish, and `60 s` wave-to-wake auto-rearm, followed by `1E` commercial reference LM
+  side-by-side comparison and outdoor `120 µs` shutter + `940 nm` filter field A/B.
+- **Gated `1.88+` & parity gates (`BURNDOWN.md`, `P2`, `P9`–`P11`):** `FW-4` trigger-delay cut +
+  `SW-3`/`FW-5` mid-shot Mira220 expanding ROI (after Gates 1–2), `1-hr` shutoff bench test,
+  physical LH & slow putter (`1.0–6 m/s`) validation (`P9`), 50-shot auto-rearm soak + live
+  simulator dispatch (`P10`), 50-shot commercial reference LM accuracy benchmark (`P11`), 30-min
+  closed-enclosure thermal soak + formal §8.11 / Step 6.3b logs (`P2`), and Rev 2 architecture
+  decision (`Optical-Only CR-34/35` vs. `Audio-Only`).
 - **Completed prior milestones (closed):** Board 1 Phase 6 (`6a–6d` @ 9 A), `8.0b–8.10`, `7a/7b`,
   `7c.0/7c.1`, and `1.79` TBYB + `capture trig` silicon checks (`2026-12-16`); Board 5 `7c.2` formal
-  LA (`4–16 ns` skew), `P3`/`P4` RAW12 ChArUco validation, and live `1.69–1.77` stereo/spin &
-  optical-pilot shots.
+  LA (`4–16 ns` skew), `P3`/`P4` RAW12 ChArUco validation, live `1.69–1.85` sessions, streaming OTA
+  to `1.86` (`2026-12-23`), and `SW v1.87` Unified Zero-ML blind Tier-A / `143`-bundle verification
+  (`2026-12-24`).
 
 ### 12.4 Next board revision (hardware change requests)
 
@@ -1801,11 +1823,12 @@ The full reasoning, options and verification steps are in
   - run `python Hardware/firmware/tools/netlist_report.py --check` (now deterministic,
     [Appendix D](#appendix-d-changes-made-alongside-this-guide));
   - run the camera-comparison bash, Python and node tests.
-- **Host tests (`2026-12-16`, FW `1.79`):** **`646/646` CTest cases** ([§6.6](#66-host-tests)), plus
-  **`153` Python tests for `pitrac-link`** (`147` passed / `6` POSIX skips on Windows / `0` warnings),
-  **`32` cases for `test_shutdown_hook.sh`**, **`52/52` in `Hardware/firmware/tools/tests`** (`46`
-  `test_scope.py` + `6` LUT), **`11/11` `elf_audit.py` self-test**, and **`77/77` in
-  `test_pitrac_boardd.py`**. Open coverage/backlog items (PROGRESS §9):
+- **Host tests (`2026-12-24`, FW `1.86` + SW `v1.87`):** **`704/704` CTest cases** ([§6.6](#66-host-tests)),
+  **`elf_audit.py` PASS** (`11/11` self-test), **`85/85` in `test_pitrac_boardd.py`**,
+  **`24/24` Cockpit JS**, **`46/46` `test_v4_pipeline`**, **`9/9` `test_cone_refiner`**,
+  **`7/7` `test_zero_ml_spin`**, **`153` Python tests for `pitrac-link`** (`147` passed / `6` POSIX
+  skips on Windows / `0` warnings), **`32` cases for `test_shutdown_hook.sh`**, and **`52/52` in
+  `Hardware/firmware/tools/tests`** (`46` `test_scope.py` + `6` LUT). Open coverage/backlog items (PROGRESS §9):
   - a migration path before the first `CFG_VERSION` bump, since the loader rejects other
     versions;
   - HAL state-model coverage for `safe_state.c` and `panel.c`.

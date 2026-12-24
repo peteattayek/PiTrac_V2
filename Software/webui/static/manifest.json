@@ -1,0 +1,19 @@
+{
+  "_license": "SPDX-License-Identifier: AGPL-3.0-or-later | Copyright 2026 PiTrac contributors",
+  "name": "PiTrac V2 Live & Range",
+  "short_name": "PiTrac V2",
+  "description": "Standalone PiTrac V2 Live Hitting, R6 Outdoor Range & Shot History PWA",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#0d131a",
+  "theme_color": "#0d131a",
+  "icons": [
+    {
+      "src": "/static/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

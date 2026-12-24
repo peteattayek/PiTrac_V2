@@ -47,6 +47,7 @@ SPDX-License-Identifier = "BSD-3-Clause AND CERN-OHL-S-2.0"
 [[annotations]]
 path = [
     "Hardware/Calibration/index.html",
+    "Software/webui/**",
 ]
 precedence = "override"
 SPDX-FileCopyrightText = "2026 PiTrac contributors"
