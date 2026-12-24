@@ -20,6 +20,9 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
+
 #include "camera_backend.hpp"
 #include "stereo_reconstructor.hpp"
 
@@ -47,6 +50,15 @@ struct SpinGateConfig {
     // forward backspin up to +108 deg without falsely aliasing forward spins (which wrap only >= 4.0 ms).
     double single_interval_alias_step_deg = 65.0;
     double max_plausible_spin_rpm = 14000.0;       // Single-interval aliasing bound (Finding 03)
+    // Rolling putt prior, not a guarantee that every rotation is observable.
+    // 2500 RPM gives a nominal 19.67 ms interval cutoff. The measured angle
+    // must also pass the step and opposite-branch checks.
+    bool is_putt_mode = false;
+    double putt_max_plausible_spin_rpm = 2500.0;
+    double PuttRpmLimit() const {
+        if (!std::isfinite(putt_max_plausible_spin_rpm) || !std::isfinite(max_plausible_spin_rpm)) return 0.0;
+        return std::min({2500.0, putt_max_plausible_spin_rpm, max_plausible_spin_rpm});
+    }
     float min_match_score = 0.50f;
     // Guard C thresholds for uncorroborated single-view (Tier-3 solo) locks:
     float min_solo_match_score = 0.52f;
@@ -134,7 +146,8 @@ SpinEstimateResult EstimateSameCameraSpin(
     const SpinGateConfig& gates = {});
 
 // Finding 03: First nominal half-us interval where 6 * max_plausible_spin_rpm * dt
-// reaches (360 - single_interval_alias_step_deg), never later than 3.512 ms.
+// reaches (360 - single_interval_alias_step_deg). The 3.512 ms hard stop
+// applies outside putt mode. A false result alone cannot certify a rotation.
 bool IsSingleIntervalSpinAliased(double dt_sec, const SpinGateConfig& gates = {});
 
 // Asymmetric in-plane Z rotation range (deg) for wide search & predictor fallback.

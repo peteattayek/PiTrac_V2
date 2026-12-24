@@ -5,6 +5,8 @@
 
 #include "v4_shot_session.hpp"
 
+#include "v4_classical_ball_detector.hpp"
+#include <mutex>
 #include "v4l2_mira220_backend.hpp"
 
 #include <algorithm>
@@ -21,6 +23,65 @@ namespace golf_sim::v4 {
 namespace {
 
 constexpr size_t kMaxPendingPublishes = 32;
+constexpr double kGolfBallRadiusM = 0.021335;
+
+bool FindBestStereoBall3D(
+    const StereoRigCalibration& rig,
+    const std::vector<BallDetection2D>& det0,
+    const std::vector<BallDetection2D>& det1,
+    double max_sampson_px,
+    double max_reproj_px,
+    bool require_mat_plane,
+    Vec3d& pt_world_out) {
+    if (!rig.world_registered || !rig.cam0.validated || !rig.cam1.validated ||
+        det0.empty() || det1.empty()) {
+        return false;
+    }
+    const double f0_px = 0.5 * (rig.cam0.fx + rig.cam0.fy);
+    const double f1_px = 0.5 * (rig.cam1.fx + rig.cam1.fy);
+    if (!std::isfinite(f0_px) || f0_px <= 1.0 || !std::isfinite(f1_px) || f1_px <= 1.0) {
+        return false;
+    }
+    double best_sampson = std::numeric_limits<double>::infinity();
+    bool found = false;
+    for (const auto& d0 : det0) {
+        for (const auto& d1 : det1) {
+            const TriangulatedPoint tp = TriangulateStereoPoint(
+                rig,
+                Vec2d{d0.cx_px, d0.cy_px},
+                Vec2d{d1.cx_px, d1.cy_px},
+                TriangulationMode::kIdealPixel,
+                max_sampson_px,
+                max_reproj_px);
+            if (!tp.valid) continue;
+            const double z0 = tp.point_cam0_m[2];
+            const double z1 = tp.point_cam1_m[2];
+            if (z0 < 0.18 || z0 > 0.85 || z1 < 0.18 || z1 > 0.85) continue;
+            const double r_exp0 = f0_px * kGolfBallRadiusM / z0;
+            const double r_exp1 = f1_px * kGolfBallRadiusM / z1;
+            if (r_exp0 <= 0.0 || r_exp1 <= 0.0) continue;
+            const double rat0 = d0.radius_px / r_exp0;
+            const double rat1 = d1.radius_px / r_exp1;
+            if (!(rat0 >= 0.74 && rat0 <= 1.30 && rat1 >= 0.74 && rat1 <= 1.30)) continue;
+            if (require_mat_plane && std::abs(tp.point_world_m[2] - kGolfBallRadiusM) > 0.080) {
+                continue;
+            }
+            if (tp.sampson_px < best_sampson) {
+                best_sampson = tp.sampson_px;
+                pt_world_out = tp.point_world_m;
+                found = true;
+            }
+        }
+    }
+    return found;
+}
+
+double Vec3DistMm(const Vec3d& a, const Vec3d& b) {
+    const double dx = a[0] - b[0];
+    const double dy = a[1] - b[1];
+    const double dz = a[2] - b[2];
+    return std::sqrt(dx * dx + dy * dy + dz * dz) * 1000.0;
+}
 
 int64_t DefaultSessionClockMs() {
     using namespace std::chrono;
@@ -456,6 +517,10 @@ void BoardV4SessionController::ExpireReadyBallObservation() {
     ready_streak_ = 0;
     last_ready_frame_ms_.reset();
     ready_confirmed_ms_.reset();
+    if (active_play_mode_ == EffectivePlayMode::kPutt && effective_mode_ != SessionMode::kStandby) {
+        state_ = SessionState::kArmed;
+        return;
+    }
     if (cfg_.ready_gate.IsP6Required() && effective_mode_ != SessionMode::kStandby) {
         state_ = SessionState::kWaitingForReadyBall;
     }
@@ -540,6 +605,16 @@ bool BoardV4SessionController::Start(std::string& err_out) {
     session_id_ = cfg_.session_id.empty() ? ("v4-" + std::to_string(clock_ms_())) : cfg_.session_id;
 
     effective_mode_ = cfg_.mode;
+    active_play_mode_ = EffectivePlayMode::kFullSwing;
+    active_trigger_mode_ = st.live_trigger_mode == "mic_putter"
+        ? LiveTriggerMode::kMicPutter : LiveTriggerMode::kOpticalShort;
+    last_play_mode_poll_ms_.reset();
+    // Only inhibit arming before the first poll if the MCU is already in mic_putter
+    // (disagreeing with default kFullSwing); otherwise fail safe to unchanged on poll outage.
+    play_mode_pending_ = (active_trigger_mode_ != LiveTriggerMode::kOpticalShort);
+    trigger_mode_uncertain_ = false;
+    putt_rest_world_m_.reset();
+    putt_rest_locked_ms_.reset();
     if (cfg_.mode == SessionMode::kLiveOnce) {
         cfg_.idle_sleep_sec = 0;
         if (!rig_.world_registered || !rig_.cam0.validated || !rig_.cam1.validated ||
@@ -667,6 +742,14 @@ SessionStepReport BoardV4SessionController::StepOnce() {
     // A failed post-arm RPC may leave the MCU armed. Recover before switching
     // back to free-running preview, even when the ready observation expired.
     if (joiner_.IsRecoveryRequired()) return StepArmedCycle();
+
+    // SW-1 Play Mode polling (full_swing <-> putt) without strobe recalibration.
+    if (hooks_.poll_play_mode && cfg_.mode != SessionMode::kLiveOnce) {
+        if (PollAndApplyPlayModeChange(rep)) {
+            return rep;
+        }
+    }
+
     if (state_ == SessionState::kWaitingForReadyBall) {
         const int64_t now_ms = clock_ms_();
         if (!last_preview_heartbeat_ms_ || now_ms - *last_preview_heartbeat_ms_ >= cfg_.joiner_cfg.heartbeat_interval_ms) {
@@ -691,6 +774,194 @@ SessionStepReport BoardV4SessionController::StepOnce() {
         FinishLiveOnce(step);
     }
     return step;
+}
+
+bool BoardV4SessionController::PollAndApplyPlayModeChange(SessionStepReport& rep) {
+    if (!hooks_.poll_play_mode) return false;
+    const int64_t now_ms = clock_ms_();
+    const int64_t interval_ms = std::max<int64_t>(0, cfg_.play_mode_poll_interval_ms);
+    if (last_play_mode_poll_ms_.has_value() && (now_ms - *last_play_mode_poll_ms_) < interval_ms) {
+        return play_mode_pending_;
+    }
+    last_play_mode_poll_ms_ = now_ms;
+    const std::optional<EffectivePlayMode> polled = hooks_.poll_play_mode();
+    if (!polled.has_value()) {
+        return play_mode_pending_;
+    }
+    const EffectivePlayMode desired = *polled;
+    const LiveTriggerMode want_trig =
+        (desired == EffectivePlayMode::kPutt) ? LiveTriggerMode::kMicPutter : LiveTriggerMode::kOpticalShort;
+    if (desired == active_play_mode_ && want_trig == active_trigger_mode_ && !trigger_mode_uncertain_) {
+        play_mode_pending_ = false;
+        return false;
+    }
+
+    play_mode_pending_ = true;
+    // Disarm MCU shot cleanly without tearing down calibrated strobe live.
+    if (joiner_.IsArmed()) {
+        std::string disarm_err;
+        if (!joiner_.RecoverAfterAmbiguity(false, disarm_err)) {
+            Log("warning", "Board v4 play-mode switch disarm failed (staying in current mode): " + disarm_err);
+            rep.state = state_;
+            rep.lease_lost = board_.IsLeaseLost();
+            if (rep.lease_lost) {
+                state_ = SessionState::kDegraded;
+                rep.state = state_;
+            }
+            rep.detail = "play_mode_switch_disarm_failed: " + disarm_err;
+            return true;
+        }
+    }
+
+    putt_rest_world_m_.reset();
+    putt_rest_locked_ms_.reset();
+    std::string trig_err;
+    if (!board_.SetLiveTriggerMode(want_trig, trig_err)) {
+        trigger_mode_uncertain_ = true;
+        Log("warning", "Board v4 SetLiveTriggerMode failed (arm inhibited): " + trig_err);
+        rep.state = state_;
+        rep.lease_lost = board_.IsLeaseLost();
+        if (rep.lease_lost) {
+            state_ = SessionState::kDegraded;
+            rep.state = state_;
+        }
+        rep.detail = "play_mode_switch_refused: " + trig_err;
+        return true;
+    }
+
+    active_play_mode_ = desired;
+    active_trigger_mode_ = want_trig;
+    trigger_mode_uncertain_ = false;
+    play_mode_pending_ = false;
+    last_activity_ms_ = clock_ms_();
+    if (desired == EffectivePlayMode::kPutt) {
+        ready_streak_ = 0;
+        last_ready_frame_ms_.reset();
+        ready_confirmed_ms_.reset();
+        state_ = SessionState::kArmed;
+        Log("info", "Board v4 switched play mode -> PUTT (mic_putter, beam=off) with zero strobe recalibration");
+        rep.detail = "switched_to_putt_mode";
+    } else {
+        ExpireReadyBallObservation();
+        Log("info", "Board v4 switched play mode -> FULL_SWING (optical_short) with zero strobe recalibration");
+        rep.detail = "switched_to_full_swing_mode";
+    }
+    rep.state = state_;
+    return true;
+}
+
+bool BoardV4SessionController::TryAcquirePuttRestingBallLock(bool live_mode, SessionStepReport& rep) {
+    if (!live_mode) {
+        // Never fire live strobe probe flashes in DRY mode.
+        return true;
+    }
+    const int64_t now_ms = clock_ms_();
+    if (putt_rest_world_m_.has_value() && putt_rest_locked_ms_.has_value()) {
+        if ((now_ms - *putt_rest_locked_ms_) >= std::max<int64_t>(1000, cfg_.putt_rest_lock_ttl_ms)) {
+            Log("info", "Board v4 Putt Mode resting-ball lock expired; re-verifying ball via probe");
+            putt_rest_world_m_.reset();
+            putt_rest_locked_ms_.reset();
+        }
+    }
+    if (putt_rest_world_m_.has_value()) {
+        // Resting ball already locked: stop probing immediately and arm mic_putter.
+        return true;
+    }
+
+    if (IsIdleSleepDue(now_ms)) {
+        (void)EnterSleepingWake(rep);
+        return false;
+    }
+
+    if (putt_probe_not_before_ms_.has_value() && now_ms < *putt_probe_not_before_ms_) {
+        rep.state = state_;
+        rep.detail = "putt_probe_rate_limit_wait";
+        return false;
+    }
+    if (last_putt_probe_ms_.has_value() &&
+        (now_ms - *last_putt_probe_ms_) < std::max<int64_t>(1600, cfg_.putt_probe_interval_ms)) {
+        rep.state = state_;
+        rep.detail = "putt_probe_cooldown";
+        return false;
+    }
+
+    bool attested = false;
+    std::string att_detail;
+    if (!board_.VerifyLiveReadiness(attested, att_detail) || !attested) {
+        rep.state = state_;
+        rep.lease_lost = board_.IsLeaseLost();
+        if (rep.lease_lost) {
+            state_ = SessionState::kDegraded;
+            rep.state = state_;
+        }
+        rep.detail = "live_not_attested: " + att_detail;
+        return false;
+    }
+
+    if (backend_.GetMode() != CameraOperatingMode::kSlaveTriggeredRaw8) {
+        std::string cam_err;
+        if (!backend_.EnterSlaveTriggeredMode(cam_err)) {
+            Log("error", "Board v4 Putt Mode probe EnterSlaveTriggeredMode failed: " + cam_err);
+            rep.state = state_;
+            rep.detail = "slave_mode_failed: " + cam_err;
+            return false;
+        }
+    }
+
+    uint32_t wait_ms = 0;
+    const uint32_t width_us = std::clamp<uint32_t>(cfg_.putt_probe_width_us, 10u, 15u);
+    JoinedShotBundle probe = joiner_.FireAndJoinProbe(width_us, wait_ms);
+    const int64_t after_ms = clock_ms_();
+    last_putt_probe_ms_ = after_ms;
+
+    if (wait_ms > 0u) {
+        putt_probe_not_before_ms_ = after_ms + static_cast<int64_t>(wait_ms);
+        rep.state = state_;
+        rep.detail = "putt_probe_rate_limited_" + std::to_string(wait_ms) + "ms";
+        return false;
+    }
+    putt_probe_not_before_ms_.reset();
+
+    if (probe.outcome != JoinOutcome::kJoinedClean ||
+        !probe.cam0_frame.has_value() || !probe.cam1_frame.has_value()) {
+        Log("warning", "Board v4 Putt Mode resting-ball probe did not join cleanly: " + probe.reason);
+        rep.state = state_;
+        rep.lease_lost = board_.IsLeaseLost();
+        if (rep.lease_lost) {
+            state_ = SessionState::kDegraded;
+            rep.state = state_;
+        }
+        rep.detail = "putt_probe_failed: " + probe.reason;
+        return false;
+    }
+
+    if (!hooks_.detect_balls) {
+        rep.state = state_;
+        rep.detail = "putt_probe_no_detector";
+        return false;
+    }
+    const auto det0 = hooks_.detect_balls(CameraRole::kCam0, *probe.cam0_frame);
+    const auto det1 = hooks_.detect_balls(CameraRole::kCam1, *probe.cam1_frame);
+    Vec3d pt_world{};
+    if (FindBestStereoBall3D(
+            rig_, det0, det1,
+            cfg_.pipeline_cfg.max_sampson_px, cfg_.pipeline_cfg.max_reproj_px,
+            /*require_mat_plane=*/true, pt_world)) {
+        putt_rest_world_m_ = pt_world;
+        putt_rest_locked_ms_ = after_ms;
+        last_activity_ms_ = after_ms;
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(4)
+            << "Board v4 Putt Mode resting-ball 3D lock acquired at ("
+            << pt_world[0] << ", " << pt_world[1] << ", " << pt_world[2]
+            << ") m — stopping probe flashes and arming mic_putter";
+        Log("info", oss.str());
+        return true;
+    }
+
+    rep.state = state_;
+    rep.detail = "putt_probe_no_ball";
+    return false;
 }
 
 SessionStepReport BoardV4SessionController::StepStandby() {
@@ -877,13 +1148,14 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
     }
 
     const bool live_mode = (effective_mode_ == SessionMode::kLive);
+    const bool in_putt_mode = (active_play_mode_ == EffectivePlayMode::kPutt);
     uint32_t gen = joiner_.ActiveGeneration();
 
     // Only check ready-ball expiry, attest live, switch to slave, and arm when NOT already
     // cleanly armed (an idle wait slice expiry keeps the MCU armed for >15 s golfer addresses!).
     if (!joiner_.IsArmed()) {
-        // 1b. Expire stale ready-ball observation if arming was delayed past TTL.
-        if (cfg_.ready_gate.IsP6Required() && ready_confirmed_ms_.has_value()) {
+        // 1b. Expire stale ready-ball observation if arming was delayed past TTL (Full Swing only).
+        if (!in_putt_mode && cfg_.ready_gate.IsP6Required() && ready_confirmed_ms_.has_value()) {
             const int64_t age_ms = clock_ms_() - *ready_confirmed_ms_;
             if (age_ms >= cfg_.ready_gate.ready_observation_ttl_ms) {
                 Log("info", "Board v4 ready-ball observation expired before arm (" +
@@ -900,6 +1172,7 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         //   - Under mat_mark_bypass: mandatory >= 2000 ms in BOTH LIVE and DRY so DRY never busy-loops
         //     and LIVE photodiode HPF_TRACK (tau ~ 0.65 s) always decays off the 4095 rail.
         //   - Under p6_required: honors configured post_live_shot_rearm_cooldown_ms in LIVE.
+        // A trigger change must not erase the preceding burst's cooldown.
         const int64_t effective_cooldown_ms = mat_mark_bypass
             ? std::max<int64_t>(2000, cfg_.post_live_shot_rearm_cooldown_ms)
             : (live_mode ? cfg_.post_live_shot_rearm_cooldown_ms : 0);
@@ -920,6 +1193,13 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
             }
             last_shot_completed_ms_.reset();
             post_shot_cooldown_logged_ = false;
+        }
+
+        // 1d. SW-1 Putt Mode resting-ball stereo lock (low-rate probe, stops immediately once locked!).
+        if (in_putt_mode) {
+            if (!TryAcquirePuttRestingBallLock(live_mode, rep)) {
+                return rep;
+            }
         }
 
         // 2. Live mode requires fresh board attestation on the current transport epoch (fail-closed).
@@ -965,7 +1245,7 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         // 4. Arm next generation cleanly via ShotJoiner (verifies cameras idle + fresh MCU status + baseline).
         std::string arm_err;
         std::optional<int64_t> ready_until;
-        if (cfg_.ready_gate.IsP6Required()) {
+        if (!in_putt_mode && cfg_.ready_gate.IsP6Required()) {
             if (!ready_confirmed_ms_) {
                 ExpireReadyBallObservation();
                 rep.state = state_;
@@ -974,14 +1254,15 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
             ready_until = *ready_confirmed_ms_ + cfg_.ready_gate.ready_observation_ttl_ms;
         }
         const int clamped_duty = std::clamp(cfg_.beam_duty_pct, 2, 25);
-        // For DRY, always pass beam_duty_pct (boardd applies `beam duty N` before `beam on`).
-        // For LIVE, pass explicit beam_duty_pct whenever a reduced duty (< 25%) is requested
-        // so boardd refuses unverified duty sweeps; for default 25%, omit explicit override
-        // so externally-armed bench CLI sessions work while boardd still catches any mismatch
-        // against a boardd-applied live duty.
-        const std::optional<int> req_duty =
-            (!live_mode || clamped_duty != 25 || cfg_.mode == SessionMode::kLiveOnce)
-                ? std::optional<int>(clamped_duty) : std::nullopt;
+        // In Putt Mode (mic_putter), pass beam_duty_pct=0 so boardd keeps beam OFF!
+        // For DRY full-swing, pass beam_duty_pct (boardd applies `beam duty N` before `beam on`).
+        // For LIVE full-swing, pass explicit beam_duty_pct whenever a reduced duty (< 25%) is requested
+        // so boardd refuses unverified duty sweeps; for default 25%, omit explicit override.
+        const std::optional<int> req_duty = in_putt_mode
+            ? std::optional<int>(0)
+            : ((!live_mode || clamped_duty != 25 || cfg_.mode == SessionMode::kLiveOnce)
+                   ? std::optional<int>(clamped_duty)
+                   : std::nullopt);
         if (!joiner_.ArmNextGeneration(live_mode, gen, arm_err, ready_until, req_duty)) {
             Log("warning", "Board v4 ArmNextGeneration refused: " + arm_err);
             if (joiner_.IsRecoveryRequired() && !board_.IsLeaseLost()) {
@@ -1002,7 +1283,7 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         ready_confirmed_ms_.reset();
         rep.armed_this_step = true;
         Log("info", "Board v4 armed generation " + std::to_string(gen) + " (" +
-            (live_mode ? "LIVE" : "DRY") + ")");
+            (live_mode ? "LIVE" : "DRY") + (in_putt_mode ? ", mic_putter beam=off" : "") + ")");
     }
 
     // 5. Wait for 3-input join {CAM0, CAM1, BoardShotReport}.
@@ -1029,6 +1310,17 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
     // Retire the calibrated strobe before any image processing, publishing or disk IO.
     if (cfg_.mode == SessionMode::kLiveOnce) FinishLiveOnce(rep);
     if (bundle.outcome == JoinOutcome::kJoinedClean) {
+        auto retire_post_shot_arm = [&]() {
+            // A completed shot retires the joiner's generation, not boardd's arm/beam
+            // obligation. Verify IDLE strictly AFTER publish (zero publish latency cost)
+            // and before the next step can probe or switch play mode. Leaves LIVE strobe intact.
+            if (hooks_.poll_play_mode && cfg_.mode != SessionMode::kLiveOnce) {
+                std::string stop_err;
+                if (!joiner_.DisarmCleanForSleep(false, stop_err)) {
+                    Log("error", "Board v4 post-shot IDLE not verified: " + stop_err);
+                }
+            }
+        };
         const auto t_shot_start = std::chrono::steady_clock::now();
         last_activity_ms_ = clock_ms_();
         consecutive_recovery_failures_ = 0;
@@ -1046,38 +1338,218 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         const auto t_detect_start = std::chrono::steady_clock::now();
         std::vector<BallDetection2D> det0;
         std::vector<BallDetection2D> det1;
-        if (hooks_.detect_balls) {
-            for (uint8_t fi : strobe_frames) {
+        auto detect_yolo = [&](CameraRole role, uint8_t fi, const RawFrame& work) {
+            if (do_bg_sub && hooks_.detect_balls_with_bg) {
+                const RawFrame* raw = bundle.GetCamFrame(role, fi);
+                const RawFrame* bg = bundle.GetCamFrame(role, *bundle.BgFrameIndex());
+                if (raw && bg && raw->valid && bg->valid && (!HasValidRaw12(*raw) || HasValidRaw12(*bg))) {
+                    const auto& report = *bundle.report;
+                    const double scale = ComputeBgSubtractionScale(fi, report.hold0_us, report.hold_rest_us);
+                    return hooks_.detect_balls_with_bg(role, work, *raw, *bg, scale);
+                }
+            }
+            return hooks_.detect_balls(role, work);
+        };
+        auto run_yolo_frames = [&](const std::vector<uint8_t>& frame_indices,
+                                   std::vector<BallDetection2D>& out0,
+                                   std::vector<BallDetection2D>& out1) {
+            if (!hooks_.detect_balls) return;
+            for (uint8_t fi : frame_indices) {
                 if (const RawFrame* f0 = work_bundle.GetCamFrame(CameraRole::kCam0, fi)) {
-                    auto fd0 = hooks_.detect_balls(CameraRole::kCam0, *f0);
+                    auto fd0 = detect_yolo(CameraRole::kCam0, fi, *f0);
                     for (auto& d : fd0) {
                         d.frame_index = fi;
-                        det0.push_back(std::move(d));
+                        out0.push_back(std::move(d));
                     }
                 }
                 if (const RawFrame* f1 = work_bundle.GetCamFrame(CameraRole::kCam1, fi)) {
-                    auto fd1 = hooks_.detect_balls(CameraRole::kCam1, *f1);
+                    auto fd1 = detect_yolo(CameraRole::kCam1, fi, *f1);
                     for (auto& d : fd1) {
                         d.frame_index = fi;
-                        det1.push_back(std::move(d));
+                        out1.push_back(std::move(d));
                     }
                 }
             }
+        };
+
+        // Hybrid/Classical/YOLO detection dispatch: run hardened st >= 2 classical strobe_bg
+        // when eligible; in hybrid mode, fall back to YOLO26 if < 2 frames have stereo pairs.
+        if (hooks_.take_stage1_refine_ms) {
+            (void)hooks_.take_stage1_refine_ms();
         }
-        const double detect_ms =
+        const bool allow_classical =
+            cfg_.pipeline_cfg.enable_classical_strobe_bg &&
+            cfg_.pipeline_cfg.detector_mode != DetectorMode::kYolo;
+        const bool allow_yolo_fallback =
+            (cfg_.pipeline_cfg.detector_mode == DetectorMode::kHybrid);
+        bool putt_stationary_shortcircuit = false;
+        bool used_yolo = false;
+        bool classical_unavailable = false;
+        if (allow_classical &&
+            hooks_.detect_balls_classical &&
+            CanRunClassicalStrobeBg(bundle)) {
+            const bool detected = hooks_.detect_balls_classical(bundle, work_bundle, det0, det1);
+            const size_t stereo_frames = detected ? CountStereoConsistentBallFrames(det0, det1) : 0u;
+            if (allow_yolo_fallback && stereo_frames < 2u) {
+                Log("info", "classical strobe_bg found <2 stereo frames (" +
+                    std::to_string(stereo_frames) + "); falling back to YOLO26");
+                det0.clear();
+                det1.clear();
+                used_yolo = true;
+                if (in_putt_mode && stereo_frames == 0u && strobe_frames.size() >= 2u && hooks_.detect_balls) {
+                    // Only matching stationary endpoints can skip the interior.
+                    // A missed f0 and a ball outside the last frame do not prove an empty burst.
+                    const uint8_t fi_first = strobe_frames.front();
+                    const uint8_t fi_last = strobe_frames.back();
+                    run_yolo_frames({fi_first, fi_last}, det0, det1);
+
+                    std::vector<BallDetection2D> f0_d0, f0_d1, fl_d0, fl_d1;
+                    for (const auto& d : det0) {
+                        if (d.frame_index == fi_first) f0_d0.push_back(d);
+                        else if (d.frame_index == fi_last) fl_d0.push_back(d);
+                    }
+                    for (const auto& d : det1) {
+                        if (d.frame_index == fi_first) f0_d1.push_back(d);
+                        else if (d.frame_index == fi_last) fl_d1.push_back(d);
+                    }
+                    Vec3d p_first{}, p_last{};
+                    const bool ok_first = FindBestStereoBall3D(
+                        rig_, f0_d0, f0_d1, cfg_.pipeline_cfg.max_sampson_px, cfg_.pipeline_cfg.max_reproj_px, false, p_first);
+                    const bool ok_last = FindBestStereoBall3D(
+                        rig_, fl_d0, fl_d1, cfg_.pipeline_cfg.max_sampson_px, cfg_.pipeline_cfg.max_reproj_px, false, p_last);
+                    const double thr_mm = cfg_.putt_no_movement_threshold_mm;
+                    if (ok_first && ok_last &&
+                               Vec3DistMm(p_first, p_last) < thr_mm &&
+                               (!putt_rest_world_m_.has_value() ||
+                                (Vec3DistMm(p_first, *putt_rest_world_m_) < thr_mm &&
+                                 Vec3DistMm(p_last, *putt_rest_world_m_) < thr_mm))) {
+                        putt_stationary_shortcircuit = true;
+                    } else {
+                        std::vector<uint8_t> mid_frames;
+                        mid_frames.reserve(strobe_frames.size() > 2u ? strobe_frames.size() - 2u : 0u);
+                        for (size_t k = 1u; k + 1u < strobe_frames.size(); ++k) {
+                            mid_frames.push_back(strobe_frames[k]);
+                        }
+                        run_yolo_frames(mid_frames, det0, det1);
+                    }
+                } else {
+                    run_yolo_frames(strobe_frames, det0, det1);
+                }
+            }
+        } else {
+            if (allow_classical && cfg_.pipeline_cfg.detector_mode == DetectorMode::kClassical) {
+                // An unsupported burst is not a YOLO measurement or an empty putt.
+                classical_unavailable = true;
+            } else {
+                used_yolo = true;
+                run_yolo_frames(strobe_frames, det0, det1);
+            }
+        }
+        double detect_ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_detect_start).count();
 
-        // Plan Shot History filenames AFTER detection (so only ball-bearing frames are listed in DB,
-        // with full-frame fallback when 0 detections) and BEFORE publish_result; JPEG encoding in
-        // save_images_post_publish stays strictly AFTER publish_result (zero publish latency impact).
-        const std::vector<uint8_t> detected_ball_frames =
-            CollectDetectedBallFrameIndices(bundle, det0, det1);
-        std::vector<std::string> images;
-        if (hooks_.save_images && state_ != SessionState::kDegraded) {
-            images = hooks_.save_images(bundle, detected_ball_frames);
+        // SW-1 Putt Mode NO_MOVEMENT & empty-frame discard (practice strokes / floor bumps / mic false triggers).
+        if (in_putt_mode && !classical_unavailable) {
+            std::vector<Vec3d> putt_pts;
+            for (uint8_t fi : strobe_frames) {
+                std::vector<BallDetection2D> fd0, fd1;
+                for (const auto& d : det0) if (d.frame_index == fi) fd0.push_back(d);
+                for (const auto& d : det1) if (d.frame_index == fi) fd1.push_back(d);
+                Vec3d pt{};
+                if (FindBestStereoBall3D(
+                        rig_, fd0, fd1,
+                        cfg_.pipeline_cfg.max_sampson_px, cfg_.pipeline_cfg.max_reproj_px,
+                        false, pt)) {
+                    putt_pts.push_back(pt);
+                }
+            }
+            double max_disp_mm = 0.0;
+            for (size_t i = 0; i < putt_pts.size(); ++i) {
+                if (i > 0u) {
+                    max_disp_mm = std::max(max_disp_mm, Vec3DistMm(putt_pts[i], putt_pts[0]));
+                }
+                if (putt_rest_world_m_.has_value()) {
+                    max_disp_mm = std::max(max_disp_mm, Vec3DistMm(putt_pts[i], *putt_rest_world_m_));
+                }
+            }
+            const bool is_no_movement =
+                putt_stationary_shortcircuit ||
+                (!putt_pts.empty() && max_disp_mm < cfg_.putt_no_movement_threshold_mm);
+            const bool is_empty_trigger = putt_pts.empty() && det0.empty() && det1.empty();
+
+            if (is_no_movement || is_empty_trigger) {
+                V2ProcessedShot discard{};
+                discard.admissible = false;
+                discard.publish_eligible = false;
+                discard.event_key = bundle.event_key;
+                discard.trigger_kind = bundle.trigger_kind;
+                discard.strobe_mode = bundle.strobe_mode;
+                discard.is_putt_mode = true;
+                discard.resting_ball_world_m = putt_rest_world_m_;
+                discard.session_id = session_id_;
+                discard.captured_unix_ms = cap_unix_ms;
+                discard.captured_utc = FormatUtcIso8601(cap_unix_ms);
+                discard.reason = is_no_movement ? "NO_MOVEMENT" : "PUTT_EMPTY_TRIGGER";
+                const std::string discard_json = SerializeShotResultJson(discard);
+                if (hooks_.archive_shot) {
+                    hooks_.archive_shot(bundle, det0, det1, discard, discard_json);
+                }
+                ++shots_processed_;
+                rep.shot_processed = true;
+                rep.shot_published = false;
+                rep.processed_shot = discard;
+                if (live_mode || mat_mark_bypass) {
+                    last_shot_completed_ms_ = clock_ms_();
+                    post_shot_cooldown_logged_ = false;
+                }
+                if (is_no_movement) {
+                    // Retain the resting lock across cooldown; no new probe is needed.
+                    if (!putt_rest_world_m_.has_value() && !putt_pts.empty()) {
+                        putt_rest_world_m_ = putt_pts.front();
+                    }
+                    if (putt_rest_world_m_.has_value()) {
+                        putt_rest_locked_ms_ = clock_ms_();
+                    }
+                    std::ostringstream oss;
+                    oss << std::fixed << std::setprecision(1)
+                        << "Board v4 Putt Mode NO_MOVEMENT discarded (max_disp=" << max_disp_mm
+                        << " mm < " << cfg_.putt_no_movement_threshold_mm
+                        << " mm, detect_ms=" << detect_ms << "); retaining resting lock and re-arming mic_putter";
+                    Log("info", oss.str());
+                    rep.detail = "putt_no_movement_discarded";
+                } else {
+                    putt_rest_world_m_.reset();
+                    putt_rest_locked_ms_.reset();
+                    Log("info", "Board v4 Putt Mode empty trigger discarded (0 balls detected); re-verifying resting ball");
+                    rep.detail = "putt_empty_trigger_discarded";
+                }
+                retire_post_shot_arm();
+                rep.state = SessionState::kArmed;
+                return rep;
+            }
         }
 
-        double spin_ms = 0.0;
+        struct SpinWallTimer {
+            std::mutex mu;
+            int active = 0;
+            std::chrono::steady_clock::time_point t0{};
+            double total_ms = 0.0;
+            struct Guard {
+                SpinWallTimer& t;
+                explicit Guard(SpinWallTimer& timer) : t(timer) {
+                    std::lock_guard<std::mutex> lk(t.mu);
+                    if (t.active++ == 0) t.t0 = std::chrono::steady_clock::now();
+                }
+                ~Guard() {
+                    std::lock_guard<std::mutex> lk(t.mu);
+                    if (--t.active == 0) {
+                        t.total_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t.t0).count();
+                    }
+                }
+            };
+        };
+        SpinWallTimer spin_timer;
         SameCameraSpinPredictFn raw_spin_cb = hooks_.spin_predict;
         SameCameraSpinPredictFn spin_cb;
         if (raw_spin_cb) {
@@ -1088,10 +1560,8 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                           const Vec3d& v1_deg,
                           const Vec3d& v2_deg,
                           const SpinShotHint& spin_hint) {
-                const auto ts0 = std::chrono::steady_clock::now();
-                auto res = raw_spin_cb(role, d1, d2, v1_deg, v2_deg, spin_hint);
-                spin_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
-                return res;
+                SpinWallTimer::Guard g(spin_timer);
+                return raw_spin_cb(role, d1, d2, v1_deg, v2_deg, spin_hint);
             };
         } else if (hooks_.spin_predict_on_bundle) {
             spin_cb = [&](CameraRole role,
@@ -1100,10 +1570,8 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                           const Vec3d& v1_deg,
                           const Vec3d& v2_deg,
                           const SpinShotHint& spin_hint) {
-                const auto ts0 = std::chrono::steady_clock::now();
-                auto res = hooks_.spin_predict_on_bundle(work_bundle, role, d1, d2, v1_deg, v2_deg, spin_hint);
-                spin_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
-                return res;
+                SpinWallTimer::Guard g(spin_timer);
+                return hooks_.spin_predict_on_bundle(work_bundle, role, d1, d2, v1_deg, v2_deg, spin_hint);
             };
         }
 
@@ -1116,11 +1584,9 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                                const Vec3d& v2_deg,
                                const Mat3d* seed_R_mid,
                                const SpinShotHint& spin_hint) {
-                const auto ts0 = std::chrono::steady_clock::now();
-                auto res = hooks_.spin_wide_fallback_on_bundle(
+                SpinWallTimer::Guard g(spin_timer);
+                return hooks_.spin_wide_fallback_on_bundle(
                     work_bundle, role, d1, d2, v1_deg, v2_deg, seed_R_mid, spin_hint);
-                spin_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
-                return res;
             };
         }
 
@@ -1134,11 +1600,9 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                                                     const Mat3d& cand_R_mid,
                                                     float cand_score,
                                                     const SpinShotHint& spin_hint) {
-                const auto ts0 = std::chrono::steady_clock::now();
-                auto res = hooks_.spin_uniqueness_on_bundle(
+                SpinWallTimer::Guard g(spin_timer);
+                return hooks_.spin_uniqueness_on_bundle(
                     work_bundle, role, d1, d2, v1_deg, v2_deg, cand_R_mid, cand_score, spin_hint);
-                spin_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
-                return res;
             };
         }
         if (hooks_.spin_batch_score_on_bundle) {
@@ -1148,16 +1612,85 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
                                                      const Vec3d& v1_deg,
                                                      const Vec3d& v2_deg,
                                                      const std::vector<Mat3d>& R_mid_cands) {
-                const auto ts0 = std::chrono::steady_clock::now();
-                auto res = hooks_.spin_batch_score_on_bundle(
+                SpinWallTimer::Guard g(spin_timer);
+                return hooks_.spin_batch_score_on_bundle(
                     work_bundle, role, d1, d2, v1_deg, v2_deg, R_mid_cands);
-                spin_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
-                return res;
             };
         }
 
+        V2ShotPipelineConfig shot_pcfg = cfg_.pipeline_cfg;
+        shot_pcfg.is_putt_mode = in_putt_mode;
+        shot_pcfg.resting_ball_world_m = in_putt_mode ? putt_rest_world_m_ : std::nullopt;
+        const size_t n_sched_pulses = bundle.report ? bundle.report->scheduled_pulses.size() : 0u;
+        bool skipped_classical_spin = false;
+        V2ShotPipelineConfig first_pcfg = shot_pcfg;
+        if (allow_yolo_fallback && !used_yolo && hooks_.detect_balls && strobe_frames.size() == 2u) {
+            first_pcfg.skip_spin_if = [&](const V2ProcessedShot& s) {
+                const bool need_fb = ShouldAttemptPostPipelineYoloFallback(
+                    s, strobe_frames.size(), n_sched_pulses);
+                if (need_fb) skipped_classical_spin = true;
+                return need_fb;
+            };
+        }
         V2ProcessedShot shot = ProcessJoinedShotBundle(
-            bundle, rig_, det0, det1, cfg_.pipeline_cfg, spin_cb, images, spin_wide_cb, spin_extra_cbs);
+            bundle, rig_, det0, det1, first_pcfg, spin_cb, {}, spin_wide_cb, spin_extra_cbs);
+        if (classical_unavailable) shot.reason = "CLASSICAL_STROBE_BG_UNAVAILABLE";
+        // Honest fallback latency accounting: accumulate Stage-2 refiner and Zero-ML spin ms
+        // across ALL attempted detector passes (including early & unsuccessful fallbacks).
+        double total_s2_ref_ms = shot.refine_stage2_ms;
+        double total_zspin_ms = shot.spin_solve_ms;
+
+        // Post-pipeline Hybrid safety net: run YOLO26 and promote when YOLO strictly
+        // improves the outcome (or vetoes a steep-downward D001 bounce).
+        if (allow_yolo_fallback && !used_yolo && hooks_.detect_balls &&
+            ShouldAttemptPostPipelineYoloFallback(shot, strobe_frames.size(), n_sched_pulses)) {
+            Log("info", "classical strobe_bg post-pipeline fallback triggered (admissible=" +
+                std::to_string(shot.admissible) + " publish_eligible=" +
+                std::to_string(shot.publish_eligible) + " matched_3d=" +
+                std::to_string(shot.matched_stereo_points) + "); running YOLO26");
+            const auto t_fb_det0 = std::chrono::steady_clock::now();
+            std::vector<BallDetection2D> yolo_det0, yolo_det1;
+            run_yolo_frames(strobe_frames, yolo_det0, yolo_det1);
+            detect_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_fb_det0).count();
+            V2ProcessedShot yolo_shot = ProcessJoinedShotBundle(
+                bundle, rig_, yolo_det0, yolo_det1, shot_pcfg, spin_cb, {}, spin_wide_cb, spin_extra_cbs);
+            total_s2_ref_ms += yolo_shot.refine_stage2_ms;
+            total_zspin_ms += yolo_shot.spin_solve_ms;
+            if (ShouldPromoteYoloFallbackShot(shot, yolo_shot, strobe_frames.size(), n_sched_pulses)) {
+                Log("info", "classical strobe_bg post-pipeline YOLO26 fallback promoted (admissible=" +
+                    std::to_string(yolo_shot.admissible) + " publish_eligible=" +
+                    std::to_string(yolo_shot.publish_eligible) + " matched_3d=" +
+                    std::to_string(yolo_shot.matched_stereo_points) + ")");
+                det0 = std::move(yolo_det0);
+                det1 = std::move(yolo_det1);
+                shot = std::move(yolo_shot);
+            } else {
+                if (skipped_classical_spin && shot.admissible) {
+                    shot = ProcessJoinedShotBundle(
+                        bundle, rig_, det0, det1, shot_pcfg, spin_cb, {}, spin_wide_cb, spin_extra_cbs);
+                    total_s2_ref_ms += shot.refine_stage2_ms;
+                    total_zspin_ms += shot.spin_solve_ms;
+                }
+                Log("info", "classical strobe_bg post-pipeline YOLO26 fallback did not improve outcome; keeping classical result");
+            }
+        }
+        const double total_s1_ref_ms = hooks_.take_stage1_refine_ms ? hooks_.take_stage1_refine_ms() : 0.0;
+        shot.refine_stage2_ms = total_s2_ref_ms;
+        shot.spin_solve_ms = total_zspin_ms;
+
+        // Plan Shot History filenames AFTER any post-pipeline YOLO fallback completes (so DB lists
+        // the final winning detector's ball-bearing frames, with full-frame fallback on 0 dets)
+        // and strictly BEFORE publish_result; JPEG encoding in save_images_post_publish stays
+        // strictly AFTER publish_result (zero publish latency impact).
+        const std::vector<uint8_t> detected_ball_frames =
+            CollectDetectedBallFrameIndices(bundle, det0, det1);
+        std::vector<std::string> images;
+        if (hooks_.save_images && state_ != SessionState::kDegraded) {
+            images = hooks_.save_images(bundle, detected_ball_frames);
+        }
+        shot.images = std::move(images);
+
         shot.session_id = session_id_;
         shot.captured_unix_ms = cap_unix_ms;
         shot.captured_utc = FormatUtcIso8601(cap_unix_ms);
@@ -1198,12 +1731,26 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         if (hooks_.archive_shot) {
             hooks_.archive_shot(bundle, det0, det1, shot, json_payload);
         }
+        retire_post_shot_arm();
 
+        const double spin_ms = spin_timer.total_ms + total_zspin_ms;
         std::ostringstream timing_os;
         timing_os << std::fixed << std::setprecision(1)
                   << " detect_ms=" << detect_ms
+                  << " s1_ref_ms=" << total_s1_ref_ms
+                  << " s2_ref_ms=" << total_s2_ref_ms
+                  << " ref_ms=" << (total_s1_ref_ms + total_s2_ref_ms)
                   << " spin_ms=" << spin_ms
                   << " total_ms=" << total_ms;
+        if (shot.v_first_image_mps.has_value() && shot.v_impact_mps.has_value()) {
+            timing_os << std::setprecision(3)
+                      << " v_f0=" << *shot.v_first_image_mps
+                      << " v_impact=" << *shot.v_impact_mps;
+        }
+        if (shot.putt_roll_spin_ratio.has_value()) {
+            timing_os << std::setprecision(3)
+                      << " putt_roll_spin_ratio=" << *shot.putt_roll_spin_ratio;
+        }
 
         std::string report_diag;
         if (bundle.report.has_value()) {
@@ -1225,9 +1772,13 @@ SessionStepReport BoardV4SessionController::StepArmedCycle() {
         rep.detail = "shot_joined_clean";
         if (cfg_.mode == SessionMode::kLiveOnce) return rep;
 
-        // Auto-rearm cycle: reset ready streak if P6 ready gate is active, and record
-        // completion time after a LIVE burst or any mat_mark_bypass shot so photodiode HPF
-        // recovers and DRY bypass never busy-loops.
+        // Auto-rearm cycle: after a real moving putt, clear resting-ball lock so the next ball
+        // is verified via probe before re-arming mic_putter. For full swing, reset ready streak
+        // and record completion time so photodiode HPF recovers and DRY bypass never busy-loops.
+        if (in_putt_mode) {
+            putt_rest_world_m_.reset();
+            putt_rest_locked_ms_.reset();
+        }
         if (live_mode || mat_mark_bypass) {
             last_shot_completed_ms_ = clock_ms_();
             post_shot_cooldown_logged_ = false;
@@ -1345,6 +1896,23 @@ bool BoardV4SessionController::EnterSleepingWake(SessionStepReport& rep) {
         }
     }
     consecutive_recovery_failures_ = 0;
+    last_play_mode_poll_ms_.reset();
+    play_mode_pending_ = true;
+    putt_rest_world_m_.reset();
+    putt_rest_locked_ms_.reset();
+    if (active_trigger_mode_ == LiveTriggerMode::kMicPutter) {
+        std::string trig_err;
+        if (board_.SetLiveTriggerMode(LiveTriggerMode::kOpticalShort, trig_err)) {
+            active_trigger_mode_ = LiveTriggerMode::kOpticalShort;
+        } else {
+            state_ = SessionState::kDegraded;
+            rep.state = state_;
+            rep.lease_lost = board_.IsLeaseLost();
+            rep.detail = "sleep_trigger_restore_failed: " + trig_err;
+            Log("error", rep.detail);
+            return false;
+        }
+    }
     ExpireReadyBallObservation();
     state_ = SessionState::kSleepingWake;
     rep.state = state_;

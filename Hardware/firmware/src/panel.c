@@ -19,13 +19,21 @@
 #define PANEL_PWM_WRAP   999u
 #define PANEL_PWM_DIV    150.0f
 
+// 1.86: Post-trigger ring LED confirmation (500 ms dark flash + 4000 ms
+// phase-aligned 1.25 Hz slow-blink bridge before falling back to breathing).
+#define PANEL_TRIG_OFF_MS        500u
+#define PANEL_TRIG_BLINK_END_MS  4500u
+
 static uint s_slice_pwr, s_chan_pwr;
 
 // The ready LED (GPIO12) is deprecated in FW 1.85 (FW-LED) and kept strictly
 // SIO OFF. GPIO12 is slice 6 channel A, the SAME channel as GPIO28 Gate_PWM,
 // so NEVER attach GPIO12 to PWM (ARCHITECTURE.md A7; strobe.c hard-asserts).
-static int  s_ovr_pwr   = -1;   // -1 = automatic
-static int  s_force_pat = -1;   // -1 = follow the FSM
+static int      s_ovr_pwr        = -1;   // -1 = automatic
+static int      s_force_pat      = -1;   // -1 = follow the FSM
+static bool     s_trig_active    = false;
+static bool     s_prev_shot_busy = false;
+static uint32_t s_trig_t0_ms     = 0u;
 
 static const char *const k_pat_names[PANEL_PAT__COUNT] = {
     [PANEL_PAT_OFF]      = "off",
@@ -78,6 +86,25 @@ void panel_init(void) {
     set_pct(s_slice_pwr, s_chan_pwr, 0);
     pwm_init(s_slice_pwr, &c, true);
     set_pct(s_slice_pwr, s_chan_pwr, 0);
+    panel_clear_shot_trigger();
+    s_trig_t0_ms = 0u;
+}
+
+void panel_notify_shot_triggered(void) {
+    s_trig_active    = true;
+    s_prev_shot_busy = true;
+    s_trig_t0_ms     = to_ms_since_boot(get_absolute_time());
+}
+
+void panel_note_test_or_probe(void) {
+    // Consume this busy edge before the poll sees ANALYSING or CAM_WAIT.
+    // Leave any preceding detected shot's t0 and expiry alone.
+    s_prev_shot_busy = true;
+}
+
+void panel_clear_shot_trigger(void) {
+    s_trig_active    = false;
+    s_prev_shot_busy = false;
 }
 
 // Triangle wave 0..100..0 over period_ms. Cheap, and reads as a breath without a
@@ -130,21 +157,50 @@ void panel_update(void) {
     int pwr;
     if (pat != PANEL_PAT_RUNNING) {
         // Bench overrides must never mask a fault, standby or a rail transition.
+        panel_clear_shot_trigger();
         pwr = pattern_pct(pat, t);
     } else if (s_ovr_pwr >= 0) {
+        const shot_state_t st = shot_state();
+        s_prev_shot_busy = (st >= SHOT_TRIGGERED && st <= SHOT_LOGGING);
+        if (s_trig_active && (uint32_t)(t - s_trig_t0_ms) >= PANEL_TRIG_BLINK_END_MS) {
+            s_trig_active = false;
+        }
         pwr = s_ovr_pwr;
     } else if (s_force_pat >= 0) {
+        const shot_state_t st = shot_state();
+        s_prev_shot_busy = (st >= SHOT_TRIGGERED && st <= SHOT_LOGGING);
+        if (s_trig_active && (uint32_t)(t - s_trig_t0_ms) >= PANEL_TRIG_BLINK_END_MS) {
+            s_trig_active = false;
+        }
         pwr = pattern_pct((panel_pattern_t)s_force_pat, t); // forced pattern
     } else {
-        // 1.85 (FW-LED): Single power-button ring LED (GPIO11, PWM slice 5B).
+        // 1.85/1.86 (FW-LED): Single power-button ring LED (GPIO11, PWM slice 5B).
         const shot_state_t st = shot_state();
+        const bool shot_in_flight = (st >= SHOT_TRIGGERED && st <= SHOT_LOGGING);
+        if (shot_in_flight && !s_prev_shot_busy) {
+            s_trig_active = true;
+            s_trig_t0_ms  = t;
+        }
+        s_prev_shot_busy = shot_in_flight;
+
         if (st == SHOT_ARMED &&
             (shot_armed_live() || shot_beam_applied_duty_permille() > 100u)) {
+            s_trig_active = false;
             pwr = 100;                                 // solid ON (LIVE or >10% DRY armed)
-        } else if (st == SHOT_SETTLING || strobe_cal_active()) {
-            pwr = ((t % 800u) < 400u) ? 100 : 0;       // slow blink (1.25 Hz)
         } else {
-            pwr = breathe(t, 2500u);                   // smooth breathing (idle / 5% sleep)
+            if (s_trig_active && (uint32_t)(t - s_trig_t0_ms) >= PANEL_TRIG_BLINK_END_MS) {
+                s_trig_active = false;
+            }
+            if (s_trig_active && (uint32_t)(t - s_trig_t0_ms) < PANEL_TRIG_OFF_MS) {
+                pwr = 0;                               // 500 ms post-trigger dark confirmation
+            } else if (s_trig_active) {
+                const uint32_t blink_ms = (uint32_t)(t - (s_trig_t0_ms + PANEL_TRIG_OFF_MS));
+                pwr = ((blink_ms % 800u) < 400u) ? 100 : 0; // phase-aligned 1.25 Hz slow blink
+            } else if (st == SHOT_SETTLING || strobe_cal_active()) {
+                pwr = ((t % 800u) < 400u) ? 100 : 0;   // slow blink (1.25 Hz)
+            } else {
+                pwr = breathe(t, 2500u);               // smooth breathing (idle / 5% sleep)
+            }
         }
     }
 

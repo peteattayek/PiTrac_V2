@@ -60,6 +60,9 @@ struct StereoRigCalibration {
     Mat3d R_world_from_cam0 = {{{1, 0, 0}, {0, 1, 0}, {0, 0, 1}}};
     Vec3d t_world_cam0 = {0.0, 0.0, 0.0};
     bool world_registered = false;
+    // Optional rig-configured 3D IR strobe world position (m); when unset, derived from
+    // camera midpoint shifted +27 mm along mean camera +Z optical axis.
+    std::optional<Vec3d> strobe_world_m;
 
     Mat3d EssentialMatrix() const;
     Mat3d FundamentalMatrix() const;

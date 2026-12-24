@@ -79,9 +79,19 @@ from v2_board_manager import (
     BEAM_PATH_DEFAULT_MM,
     BEAM_PATH_MAX_MM,
     BEAM_PATH_MIN_MM,
+    EXPOSURE_MODES,
     MAX_OTA_IMAGE_BYTES,
+    OUTDOOR_HOLD_DEFAULT_US,
+    OUTDOOR_HOLD_MAX_US,
+    OUTDOOR_HOLD_MIN_US,
+    OUTDOOR_MAX_HOLD0_DEFAULT_US,
+    OUTDOOR_MAX_HOLD0_MAX_US,
+    OUTDOOR_MAX_HOLD0_MIN_US,
     PIV_PERIOD_MAX_US,
     PIV_PERIOD_MIN_US,
+    PLAY_MODES,
+    SHOT_GAIN_ALLOWED,
+    SHOT_GAIN_DEFAULT,
     STROBE_CAL_REUSE_TOL_A,
     TARGET_A_DEFAULT,
     BoardDaemonUnavailableError,
@@ -196,6 +206,35 @@ def _read_persisted_target_a(raw_sess: Dict[str, Any]) -> float:
     if not math.isfinite(val) or not (2.0 <= val <= 9.0):
         return TARGET_A_DEFAULT
     return round(val, 1)
+
+
+def _normalize_play_mode(raw: Any) -> str:
+    if isinstance(raw, str):
+        val = raw.strip().lower()
+        if val in PLAY_MODES:
+            return val
+    return "auto"
+
+
+def _compute_effective_play_mode(play_mode: str, sim_club: Optional[str]) -> str:
+    pm = _normalize_play_mode(play_mode)
+    if pm == "putt":
+        return "putt"
+    if pm == "full_swing":
+        return "full_swing"
+    if isinstance(sim_club, str) and sim_club.strip().lower() in ("putter", "pt"):
+        return "putt"
+    return "full_swing"
+
+
+def _read_persisted_exposure_settings(raw_sess: Dict[str, Any]) -> Tuple[str, int, int]:
+    exp_raw = raw_sess.get("exposure_mode", "indoor")
+    exp_mode = exp_raw.strip().lower() if isinstance(exp_raw, str) and exp_raw.strip().lower() in EXPOSURE_MODES else "indoor"
+    hold_raw = raw_sess.get("outdoor_hold_us", OUTDOOR_HOLD_DEFAULT_US)
+    hold_us = hold_raw if (type(hold_raw) is int and OUTDOOR_HOLD_MIN_US <= hold_raw <= OUTDOOR_HOLD_MAX_US) else OUTDOOR_HOLD_DEFAULT_US
+    h0_raw = raw_sess.get("outdoor_max_hold0_us", OUTDOOR_MAX_HOLD0_DEFAULT_US)
+    h0_us = h0_raw if (type(h0_raw) is int and OUTDOOR_MAX_HOLD0_MIN_US <= h0_raw <= OUTDOOR_MAX_HOLD0_MAX_US) else OUTDOOR_MAX_HOLD0_DEFAULT_US
+    return exp_mode, hold_us, h0_us
 
 
 def _parse_optional_piv_period_us(raw: Any) -> Optional[int]:
@@ -999,6 +1038,18 @@ class PiTracServer:
             """Merged config consumed by pitrac_lm at startup (replaces the generated JSON file)."""
             return await asyncio.to_thread(self.config_manager.build_generated_config)
 
+        @self.app.get("/api/internal/session-mode")
+        async def internal_session_mode() -> Dict[str, Any]:
+            """Read-only effective play mode polled by pitrac_lm for SW-1 Putt Mode switching."""
+            play_mode = _normalize_play_mode(self.config_manager.get_config("gs_config.board_v4.play_mode"))
+            sim_club = self.sim_manager.club
+            effective_mode = _compute_effective_play_mode(play_mode, sim_club)
+            return {
+                "play_mode": play_mode,
+                "sim_club": sim_club,
+                "effective_mode": effective_mode,
+            }
+
         # Operator auth status / verification helpers (never leak token value)
         @self.app.get("/api/auth/status")
         async def auth_status() -> Dict[str, Any]:
@@ -1023,8 +1074,143 @@ class PiTracServer:
                 out["sleep_state"] = self._sleep_state
                 out["last_power_event"] = self._last_power_event
                 out["wake_needs_live_rearm"] = self._wake_needs_live_rearm
+                play_mode = _normalize_play_mode(self.config_manager.get_config("gs_config.board_v4.play_mode"))
+                sim_club = self.sim_manager.club
+                out["play_mode"] = play_mode
+                out["sim_club"] = sim_club
+                out["effective_mode"] = _compute_effective_play_mode(play_mode, sim_club)
                 return out
             return res
+
+        @self.app.post("/api/v2/board/play-mode")
+        async def v2_board_play_mode(request: Request):
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            raw_pm = body.get("play_mode")
+            if not isinstance(raw_pm, str) or raw_pm.strip().lower() not in PLAY_MODES:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "ok": False,
+                        "error": "INVALID_VALUE",
+                        "message": "play_mode must be 'auto', 'full_swing', or 'putt'",
+                    },
+                )
+            play_mode = raw_pm.strip().lower()
+            ok_set, msg_set, _ = self.config_manager.set_config("gs_config.board_v4.play_mode", play_mode)
+            if not ok_set:
+                return JSONResponse(status_code=400, content={"ok": False, "error": "CONFIG_ERROR", "message": msg_set})
+            sim_club = self.sim_manager.club
+            effective_mode = _compute_effective_play_mode(play_mode, sim_club)
+            self._record_power_activity("play_mode", f"play_mode={play_mode} effective={effective_mode}")
+            return {
+                "ok": True,
+                "data": {
+                    "play_mode": play_mode,
+                    "sim_club": sim_club,
+                    "effective_mode": effective_mode,
+                },
+            }
+
+        @self.app.post("/api/v2/board/exposure-mode")
+        async def v2_board_exposure_mode(request: Request):
+            if self.v2_board_manager is None:
+                return JSONResponse(status_code=400, content={"error": "Not a Board v4 host"})
+            body = await request.json() if await request.body() else {}
+            if not isinstance(body, dict):
+                return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+            raw_sess = self.config_manager.get_config("gs_config.board_v4.session") or {}
+            if not isinstance(raw_sess, dict):
+                raw_sess = {}
+            cur_exp, cur_hold, cur_h0 = _read_persisted_exposure_settings(raw_sess)
+            raw_exp = body.get("exposure_mode", cur_exp)
+            if not isinstance(raw_exp, str) or raw_exp.strip().lower() not in EXPOSURE_MODES:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "ok": False,
+                        "error": "INVALID_VALUE",
+                        "message": "exposure_mode must be 'indoor' or 'outdoor'",
+                    },
+                )
+            exposure_mode = raw_exp.strip().lower()
+
+            raw_hold = body.get("outdoor_hold_us", cur_hold)
+            if type(raw_hold) is not int or not (OUTDOOR_HOLD_MIN_US <= raw_hold <= OUTDOOR_HOLD_MAX_US):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "ok": False,
+                        "error": "INVALID_VALUE",
+                        "message": f"outdoor_hold_us must be integer {OUTDOOR_HOLD_MIN_US}..{OUTDOOR_HOLD_MAX_US}",
+                    },
+                )
+            raw_h0 = body.get("outdoor_max_hold0_us", cur_h0)
+            if type(raw_h0) is not int or not (OUTDOOR_MAX_HOLD0_MIN_US <= raw_h0 <= OUTDOOR_MAX_HOLD0_MAX_US):
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "ok": False,
+                        "error": "INVALID_VALUE",
+                        "message": f"outdoor_max_hold0_us must be integer {OUTDOOR_MAX_HOLD0_MIN_US}..{OUTDOOR_MAX_HOLD0_MAX_US}",
+                    },
+                )
+
+            cur_gain_raw = raw_sess.get("shot_analogue_gain", SHOT_GAIN_DEFAULT)
+            cur_gain = int(cur_gain_raw) if (type(cur_gain_raw) is int and cur_gain_raw in SHOT_GAIN_ALLOWED) else SHOT_GAIN_DEFAULT
+            raw_gain = body.get("shot_gain", cur_gain)
+            if type(raw_gain) is not int or raw_gain not in SHOT_GAIN_ALLOWED:
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "ok": False,
+                        "error": "INVALID_VALUE",
+                        "message": "shot_gain must be integer 4 or 8",
+                    },
+                )
+
+            try:
+                res = await asyncio.to_thread(
+                    self.v2_board_manager.set_exposure_mode,
+                    exposure_mode=exposure_mode,
+                    outdoor_hold_us=raw_hold,
+                    outdoor_max_hold0_us=raw_h0,
+                    shot_gain=raw_gain,
+                )
+            except BoardDaemonUnavailableError as exc:
+                return JSONResponse(
+                    status_code=503,
+                    content={"ok": False, "error": "BOARD_UNAVAILABLE", "message": str(exc)},
+                )
+            if not isinstance(res, dict) or res.get("ok") is not True:
+                if isinstance(res, dict) and res.get("error") == "BOARD_UNAVAILABLE":
+                    return JSONResponse(status_code=503, content=res)
+                return res
+
+            old_persisted_gain = raw_sess.get("shot_analogue_gain", SHOT_GAIN_DEFAULT)
+            updates = {
+                "gs_config.board_v4.session.exposure_mode": exposure_mode,
+                "gs_config.board_v4.session.outdoor_hold_us": raw_hold,
+                "gs_config.board_v4.session.outdoor_max_hold0_us": raw_h0,
+                "gs_config.board_v4.session.shot_analogue_gain": raw_gain,
+            }
+            for k, v in updates.items():
+                ok_set, msg_set, _ = self.config_manager.set_config(k, v)
+                if not ok_set:
+                    return JSONResponse(status_code=500, content={"ok": False, "error": "CONFIG_ERROR", "message": msg_set})
+            lm_status = await asyncio.to_thread(self.pitrac_manager.get_status)
+            lm_running = bool(lm_status.get("is_running", False))
+            self._record_power_activity(
+                "exposure_mode",
+                f"exposure_mode={exposure_mode} hold={raw_hold}us gain={raw_gain}x",
+            )
+            data = dict(res.get("data") or {})
+            data["shot_analogue_gain"] = raw_gain
+            data["lm_restart_required"] = bool(lm_running and old_persisted_gain != raw_gain)
+            return {"ok": True, "data": data}
 
         @self.app.get("/api/v2/board/supervised/status")
         async def v2_board_supervised_status():
@@ -1458,7 +1644,7 @@ class PiTracServer:
                     ready_gate, require_ready_ball = _parse_ready_gate_request(body)
                 else:
                     ready_gate, require_ready_ball = _parse_ready_gate_request(raw_sess)
-                raw_gain = body.get("shot_analogue_gain", raw_sess.get("shot_analogue_gain", 4))
+                raw_gain = body.get("shot_analogue_gain", raw_sess.get("shot_analogue_gain", SHOT_GAIN_DEFAULT))
                 if isinstance(raw_gain, bool):
                     raise ValueError("shot_analogue_gain must be int 1..8")
                 gain = int(raw_gain)
@@ -1543,6 +1729,19 @@ class PiTracServer:
 
             beam_sync_data = beam_sync.get("data") if isinstance(beam_sync.get("data"), dict) else {}
             live_rearm_required = bool(beam_sync_data.get("live_rearm_required", False))
+            expected_mode, expected_hold, expected_h0 = _read_persisted_exposure_settings(raw_sess)
+
+            def shutter_verified(receipt: Any) -> bool:
+                if not isinstance(receipt, dict) or receipt.get("synced") is not True:
+                    return False
+                if receipt.get("exposure_mode") != expected_mode:
+                    return False
+                return expected_mode == "indoor" or (
+                    receipt.get("skipped") is False
+                    and receipt.get("outdoor_hold_us") == expected_hold
+                    and receipt.get("outdoor_max_hold0_us") == expected_h0
+                )
+
             cal_reused = False
             cal_res: Optional[Dict[str, Any]] = None
 
@@ -1555,6 +1754,9 @@ class PiTracServer:
                         piv_period_us=piv_period_us,
                         beam_path_mm=beam_path_mm,
                         roi_height=roi_h,
+                        exposure_mode=expected_mode,
+                        outdoor_hold_us=expected_hold,
+                        outdoor_max_hold0_us=expected_h0,
                         tolerance_amps=STROBE_CAL_REUSE_TOL_A,
                     )
                 except BoardDaemonUnavailableError as exc:
@@ -1563,6 +1765,13 @@ class PiTracServer:
                 if isinstance(reuse_res, dict) and reuse_res.get("ok") is True:
                     rdata = reuse_res.get("data") or {}
                     if rdata.get("reused") is True and rdata.get("live_session_armed") is True:
+                        # Older daemons may reuse calibration but ignore the new shutter fields.
+                        if not shutter_verified(rdata.get("exposure_sync")):
+                            return JSONResponse(status_code=502, content={
+                                "ok": False, "error": "OPTICAL_TIMING_SYNC_FAILED",
+                                "message": "Reused LIVE session did not verify the requested shutter settings.",
+                                "disarmed": await verified_live_off(),
+                            })
                         cal_reused = True
                         cal_res = reuse_res
                 else:
@@ -1585,6 +1794,9 @@ class PiTracServer:
                         piv_period_us=piv_period_us,
                         beam_path_mm=beam_path_mm,
                         roi_height=roi_h,
+                        exposure_mode=expected_mode,
+                        outdoor_hold_us=expected_hold,
+                        outdoor_max_hold0_us=expected_h0,
                         apply_now=True,
                     )
                 except BoardDaemonUnavailableError as exc:
@@ -1593,15 +1805,19 @@ class PiTracServer:
                 receipt = (timing_sync or {}).get("data") or {}
                 piv_receipt = receipt.get("piv_sync") or {}
                 path_receipt = receipt.get("beam_path_sync") or {}
+                pattern_receipt = receipt.get("pattern_mode_sync") or {}
+                exposure_receipt = receipt.get("exposure_sync") or {}
                 if ((timing_sync or {}).get("ok") is not True
                         or piv_receipt.get("synced") is not True or piv_receipt.get("piv_period_us") != effective_piv_period_us
+                        or pattern_receipt.get("synced") is not True
+                        or not shutter_verified(exposure_receipt)
                         or path_receipt.get("synced") is not True or path_receipt.get("beam_path_mm") != beam_path_mm):
                     return JSONResponse(
                         status_code=502,
                         content={
                             "ok": False,
                             "error": "OPTICAL_TIMING_SYNC_FAILED",
-                            "message": (timing_sync or {}).get("message") or "MCU timing or path not verified; no sweep started.",
+                            "message": (timing_sync or {}).get("message") or "MCU timing, pattern, shutter or path not verified; no sweep started.",
                             "timing_sync": timing_sync,
                         },
                     )
@@ -1846,14 +2062,24 @@ class PiTracServer:
             effective_piv_period_us = piv_period_us if piv_period_us is not None else recommended_piv
             beam_path_mm = _read_persisted_beam_path_mm(raw_sess)
             target_a = _read_persisted_target_a(raw_sess)
+            play_mode = _normalize_play_mode(self.config_manager.get_config("gs_config.board_v4.play_mode"))
+            sim_club = self.sim_manager.club
+            effective_mode = _compute_effective_play_mode(play_mode, sim_club)
+            exposure_mode, outdoor_hold_us, outdoor_max_hold0_us = _read_persisted_exposure_settings(raw_sess)
             return {
                 "ok": True,
                 "data": {
                     "mode": str(raw_sess.get("mode", "standby")).lower(),
+                    "play_mode": play_mode,
+                    "sim_club": sim_club,
+                    "effective_mode": effective_mode,
+                    "exposure_mode": exposure_mode,
+                    "outdoor_hold_us": outdoor_hold_us,
+                    "outdoor_max_hold0_us": outdoor_max_hold0_us,
                     "ready_gate": ready_gate,
                     "require_ready_ball": require_ready_ball,
                     "min_behind_sheet_m": min_behind_sheet_m,
-                    "shot_analogue_gain": int(raw_sess.get("shot_analogue_gain", 4)),
+                    "shot_analogue_gain": int(raw_sess.get("shot_analogue_gain", SHOT_GAIN_DEFAULT)),
                     "sheet_x_boundary_px": float(raw_sess.get("sheet_x_boundary_px", 0.0)),
                     "tee_side_is_left": bool(raw_sess.get("tee_side_is_left", True)),
                     "preview_exposure_us": int(raw_sess.get("preview_exposure_us", 25000)),
@@ -1912,7 +2138,7 @@ class PiTracServer:
                     "ok": False, "error": "SESSION_BUSY", "message": "Verify board availability and stop the single-shot LM before editing settings",
                 })
             try:
-                gain = max(1, min(8, int(body.get("shot_analogue_gain", 4))))
+                gain = max(1, min(8, int(body.get("shot_analogue_gain", raw_sess.get("shot_analogue_gain", SHOT_GAIN_DEFAULT)))))
                 sheet_x = max(0.0, min(1600.0, float(body.get("sheet_x_boundary_px", 0.0))))
                 preview_exp = max(1000, min(150000, int(body.get("preview_exposure_us", 25000))))
                 if "min_behind_sheet_m" in body:

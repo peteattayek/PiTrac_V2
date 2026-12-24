@@ -308,10 +308,12 @@ BounceEvidence EvaluateInteriorBounce(
     double position_uncertainty_mm,
     double& z_rms_ballistic_mm_out,
     double& max_upward_vz_jump_mps_out,
-    double& z_rms_bounce_mm_out) {
+    double& z_rms_bounce_mm_out,
+    double* max_raw_vz_jump_mps_out = nullptr) {
     const size_t n = obs.size();
     z_rms_ballistic_mm_out = Compute1DZBallisticRmsMm(obs, dt_s, z0_ballistic, vz0_ballistic, gravity_mps2);
     max_upward_vz_jump_mps_out = 0.0;
+    if (max_raw_vz_jump_mps_out) *max_raw_vz_jump_mps_out = 0.0;
     z_rms_bounce_mm_out = std::numeric_limits<double>::infinity();
     if (n < 3u) return BounceEvidence::kNone;
 
@@ -336,6 +338,7 @@ BounceEvidence EvaluateInteriorBounce(
         }
     }
     max_upward_vz_jump_mps_out = max_jump;
+    if (max_raw_vz_jump_mps_out) *max_raw_vz_jump_mps_out = max_raw_jump;
 
     double z0_lin = 0.0, vz_lin = 0.0, z_rms_linear_mm = 0.0;
     FitLinearZ(obs, dt_s, z0_lin, vz_lin, z_rms_linear_mm);
@@ -743,10 +746,10 @@ PulseMatchResult MatchPulsesPhysical3D(
 
     bool uncertain_rebound = false;
     if (n >= 3u) {
-        double z_bal = 0.0, jump = 0.0, z_bounce = 0.0;
+        double z_bal = 0.0, jump = 0.0, z_bounce = 0.0, max_raw_jump = 0.0;
         const auto evidence = EvaluateInteriorBounce(
             observations_world_m, dt_s, best.p0_m[2], best.v0_mps[2],
-            cfg.gravity_mps2, cfg.position_uncertainty_mm, z_bal, jump, z_bounce);
+            cfg.gravity_mps2, cfg.position_uncertainty_mm, z_bal, jump, z_bounce, &max_raw_jump);
         out.max_upward_vz_jump_mps = jump;
         out.z_rms_bounce_mm = z_bounce;
         if (evidence == BounceEvidence::kConfirmed) {
@@ -763,6 +766,16 @@ PulseMatchResult MatchPulsesPhysical3D(
         // to a verified putt unless the rolling model fits at least as well.
         uncertain_rebound = evidence == BounceEvidence::kInconclusive &&
             (!mat_roll || z_bounce < out.z_rms_linear_mm);
+        // Only exempt a gentle foam-mat trough (185_q1). Inconclusive
+        // evidence already failed the confirmed-bounce margin test: don't
+        // require that same margin again to veto a measured upward impulse.
+        if (uncertain_rebound && mat_roll && n >= 6u && gravity_drop_mm >= 10.0 &&
+            max_raw_jump < 0.35) {
+            const auto [lo, hi] = std::minmax_element(
+                observations_world_m.begin(), observations_world_m.end(),
+                [](const Vec3d& a, const Vec3d& b) { return a[2] < b[2]; });
+            if (((*hi)[2] - (*lo)[2]) * 1000.0 <= 4.0) uncertain_rebound = false;
+        }
     }
 
     out.kinematics_valid = true;

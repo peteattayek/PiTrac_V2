@@ -288,6 +288,9 @@ static bool g_strobe_armed = false;
 static uint8_t g_strobe_pulses = 0u;
 void camera_safe_off(void) { g_cam_running = false; }
 void camera_service_tx(void) {}
+void panel_notify_shot_triggered(void) {}
+void panel_note_test_or_probe(void) {}
+void panel_clear_shot_trigger(void) {}
 bool camera_busy(void) { return g_cam_running; }
 bool camera_trigger_is_high(void) { return false; }
 cam_start_t camera_start(const cam_plan_t *plan) { (void)plan; g_cam_running = true; return CAM_START_OK; }

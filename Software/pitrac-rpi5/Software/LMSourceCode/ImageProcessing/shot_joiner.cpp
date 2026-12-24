@@ -234,6 +234,9 @@ bool ShotJoiner::ArmNextGeneration(bool strobe_live, uint32_t& generation_out, s
 
     expected_strobe_mode_ = strobe_live ? StrobeMode::kLive : StrobeMode::kDry;
     live_applied_beam_duty_pct_ = strobe_live ? post_st.live_applied_beam_duty_pct : std::nullopt;
+    // The LIVE session retains its calibrated optical duty across mic-only
+    // generations. The affirmative beam-off arm receipt overrides it for this shot.
+    if (strobe_live && beam_duty_pct == 0) live_applied_beam_duty_pct_ = 0;
     active_generation_ = gen;
     arm_ack_monotonic_ns_ = arm_ack_ns;
     armed_ = true;
@@ -767,6 +770,211 @@ JoinedShotBundle ShotJoiner::WaitAndJoinGeneration() {
         if (!first_arrival_ms.has_value() && now2_ms - start_ms >= cfg_.max_idle_wait_ms) {
             bundle.outcome = JoinOutcome::kIdleWaitSliceExpired;
             bundle.reason = "Armed wait slice expired with no shot activity (still armed)";
+            return bundle;
+        }
+    }
+}
+
+JoinedShotBundle ShotJoiner::FireAndJoinProbe(uint32_t width_us, uint32_t& wait_ms_out) {
+    wait_ms_out = 0u;
+    JoinedShotBundle bundle{};
+    bundle.strobe_mode = StrobeMode::kLive;
+    bundle.publish_eligible = false;
+
+    if (recovery_required_ || armed_) {
+        bundle.outcome = JoinOutcome::kRecoveryRequiredBlocked;
+        bundle.reason = "ShotJoiner busy or recovery required before probe";
+        return bundle;
+    }
+    if (board_.IsLeaseLost()) {
+        bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+        bundle.reason = "SHOT_SESSION lease lost before probe";
+        LatchAmbiguity(true);
+        return bundle;
+    }
+
+    std::string err;
+    if (!backend_.DrainToIdle(50, seq0_base_, seq1_base_, err)) {
+        bundle.outcome = JoinOutcome::kFrameIntegrityError;
+        bundle.reason = "Pre-probe DrainToIdle failed: " + err;
+        LatchAmbiguity(false);
+        return bundle;
+    }
+
+    BoardStatusSnapshot st{};
+    if (!board_.PollFreshStatus(st) || !st.reachable || st.stale ||
+        st.reconcile_required || st.fault_code != 0) {
+        bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+        bundle.reason = "Pre-probe board status verification failed: " + st.error;
+        return bundle;
+    }
+    if (has_transport_epoch_ && st.transport_epoch != last_transport_epoch_) {
+        last_known_report_session_.reset();
+        seen_reports_.clear();
+    }
+    has_transport_epoch_ = true;
+    last_transport_epoch_ = st.transport_epoch;
+    expected_ticket_session_ = st.ticket_session;
+
+    std::optional<BoardShotReport> pre_rep;
+    if (!board_.FetchRetainedReport(pre_rep, err)) {
+        bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+        bundle.reason = "Pre-probe retained report baseline query failed: " + err;
+        return bundle;
+    }
+    pre_arm_report_ = pre_rep;
+    if (pre_rep.has_value()) {
+        seen_reports_.insert({pre_rep->mcu_session, pre_rep->shot_seq});
+    }
+
+    uint32_t gen = 0;
+    int64_t probe_ack_ns = 0;
+    if (should_stop_ && should_stop_()) {
+        bundle.outcome = JoinOutcome::kShotRefusedOrAborted;
+        bundle.reason = "Shutdown requested before probe";
+        return bundle;
+    }
+    if (!board_.FireShotProbe(width_us, gen, probe_ack_ns, wait_ms_out, err)) {
+        if (wait_ms_out > 0u) {
+            bundle.outcome = JoinOutcome::kShotRefusedOrAborted;
+            bundle.reason = "probe_rate_limited";
+            return bundle;
+        }
+        bundle.outcome = JoinOutcome::kShotRefusedOrAborted;
+        bundle.reason = "FireShotProbe failed: " + err;
+        // Unlike a rate-limit refusal, a failed RPC may still have fired.
+        LatchAmbiguity(true);
+        return bundle;
+    }
+
+    active_generation_ = gen;
+    arm_ack_monotonic_ns_ = probe_ack_ns;
+    bundle.generation = gen;
+
+    const int64_t start_ms = clock_ms_();
+    const int64_t deadline_ms = start_ms + std::max<int64_t>(200, cfg_.join_deadline_ms);
+
+    while (true) {
+        if (!bundle.cam0_frame.has_value()) {
+            RawFrame f0{};
+            if (backend_.PollAndDequeue(CameraRole::kCam0, cfg_.poll_step_ms, f0)) {
+                std::string verr;
+                if (!ValidateFrameForActiveGeneration(f0, seq0_base_, verr)) {
+                    bundle.outcome = f0.valid ? JoinOutcome::kStaleOrOutOfEpochFrame : JoinOutcome::kFrameIntegrityError;
+                    bundle.reason = "Probe CAM0 rejected: " + verr;
+                    bundle.requires_full_stream_reset = true;
+                    LatchAmbiguity(true);
+                    return bundle;
+                }
+                bundle.cam0_frame = std::move(f0);
+            }
+        }
+        if (!bundle.cam1_frame.has_value()) {
+            RawFrame f1{};
+            if (backend_.PollAndDequeue(CameraRole::kCam1, cfg_.poll_step_ms, f1)) {
+                std::string verr;
+                if (!ValidateFrameForActiveGeneration(f1, seq1_base_, verr)) {
+                    bundle.outcome = f1.valid ? JoinOutcome::kStaleOrOutOfEpochFrame : JoinOutcome::kFrameIntegrityError;
+                    bundle.reason = "Probe CAM1 rejected: " + verr;
+                    bundle.requires_full_stream_reset = true;
+                    LatchAmbiguity(true);
+                    return bundle;
+                }
+                bundle.cam1_frame = std::move(f1);
+            }
+        }
+        if (!bundle.report.has_value()) {
+            std::optional<BoardShotReport> rep;
+            std::string ferr;
+            if (board_.FetchRetainedReport(rep, ferr) && rep.has_value() && !MatchesPreArmBaseline(*rep)) {
+                const auto rep_key = std::make_pair(rep->mcu_session, rep->shot_seq);
+                if (rep->shot_seq == 0 || rep->mcu_session == 0 || seen_reports_.count(rep_key) != 0) {
+                    bundle.outcome = JoinOutcome::kDuplicateReport;
+                    bundle.reason = "Invalid or duplicate probe report";
+                    bundle.requires_full_stream_reset = true;
+                    LatchAmbiguity(true);
+                    return bundle;
+                }
+                seen_reports_.insert(rep_key);
+                rep->host_generation = gen;
+                bundle.event_key = rep->BuildEventKey();
+                bundle.trigger_kind = rep->trigger_kind;
+                bundle.strobe_mode = rep->strobe_mode;
+                bundle.report = std::move(*rep);
+            } else if (board_.IsLeaseLost()) {
+                bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+                bundle.reason = "SHOT_SESSION lease lost during probe report poll";
+                bundle.requires_full_stream_reset = true;
+                LatchAmbiguity(true);
+                return bundle;
+            }
+        }
+
+        if (bundle.cam0_frame.has_value() && bundle.cam1_frame.has_value() && bundle.report.has_value()) {
+            const auto& r = *bundle.report;
+            if (!r.is_probe || r.strobe_mode != StrobeMode::kLive ||
+                !r.HasConsistentFrameLayout() || r.frame_count != 1u || r.strobe_frames != 1u ||
+                r.scheduled_pulses.size() != 1u || r.scheduled_pulses.front().width_us != width_us ||
+                r.cam_outcome != CamHandshakeOutcome::kDone ||
+                r.completion_state != BurstCompletionState::kComplete || r.overcurrent_or_clamp_fault) {
+                bundle.outcome = JoinOutcome::kShotRefusedOrAborted;
+                bundle.reason = "Probe report was not a clean completed is_probe frame";
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
+                LatchAmbiguity(true);
+                return bundle;
+            }
+            BoardStatusSnapshot commit_st{};
+            if (board_.IsLeaseLost() || !board_.PollFreshStatus(commit_st) ||
+                !commit_st.reachable || commit_st.stale || commit_st.reconcile_required ||
+                commit_st.fault_code != 0 || commit_st.transport_epoch != last_transport_epoch_ ||
+                commit_st.ticket_session != r.mcu_session ||
+                (expected_ticket_session_.value_or(0) != 0u && r.mcu_session != *expected_ticket_session_)) {
+                bundle.outcome = JoinOutcome::kBoardFaultOrSessionReset;
+                bundle.reason = "Probe commit failed board status, epoch or ticket session check";
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
+                LatchAmbiguity(true);
+                return bundle;
+            }
+            const int64_t skew_ns = std::llabs(
+                bundle.cam0_frame->timestamp_monotonic_ns -
+                bundle.cam1_frame->timestamp_monotonic_ns);
+            if (skew_ns > cfg_.max_pair_skew_ns) {
+                bundle.outcome = JoinOutcome::kStaleOrOutOfEpochFrame;
+                bundle.reason = "Probe CAM0/CAM1 skew exceeded sanity window";
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
+                LatchAmbiguity(true);
+                return bundle;
+            }
+            RawFrame extra{};
+            if (backend_.PollAndDequeue(CameraRole::kCam0, 0, extra) ||
+                backend_.PollAndDequeue(CameraRole::kCam1, 0, extra) || clock_ms_() >= deadline_ms) {
+                bundle.outcome = JoinOutcome::kFrameIntegrityError;
+                bundle.reason = "Extra or late frame during probe join";
+                bundle.cam0_frame.reset();
+                bundle.cam1_frame.reset();
+                LatchAmbiguity(true);
+                return bundle;
+            }
+            seq0_base_ = bundle.cam0_frame->sequence;
+            seq1_base_ = bundle.cam1_frame->sequence;
+            bundle.cam0_frames = {*bundle.cam0_frame};
+            bundle.cam1_frames = {*bundle.cam1_frame};
+            last_known_report_session_ = r.mcu_session;
+            pre_arm_report_ = r;
+            bundle.outcome = JoinOutcome::kJoinedClean;
+            bundle.publish_eligible = false;  // Probes NEVER publish!
+            return bundle;
+        }
+
+        if (clock_ms_() >= deadline_ms) {
+            bundle.outcome = JoinOutcome::kTimeoutMissingInputs;
+            bundle.reason = "Probe join deadline expired before {CAM0, CAM1, Report} arrived";
+            bundle.cam0_frame.reset();
+            bundle.cam1_frame.reset();
+            LatchAmbiguity(false);
             return bundle;
         }
     }

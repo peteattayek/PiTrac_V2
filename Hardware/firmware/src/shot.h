@@ -372,7 +372,7 @@ typedef struct {
     uint8_t  settle_consec;    // 1..8 intervals, def 3
     uint16_t iv_wdiff_us;      // 0..50 us, def 10
     uint16_t iv_tdiff_us;      // 0..2000 us, def 200
-    uint32_t probe_hold_us;    // 500..25000 us, def 1500
+    uint32_t probe_hold_us;    // 100..25000 us, def 1500
     uint32_t blocked_max_us;   // 2000..100000 us, def 80000
     uint16_t drift_blocks;     // 5..250 blocks, def 25
     uint32_t cam_margin_us;    // 200..5000 us, def 1000
@@ -412,6 +412,9 @@ typedef struct {
     uint32_t piv_fov_mm;       // 150..600 mm usable FOV travel after P0 (def 340)
     uint32_t piv_pulse_us;     // 5..40 us sharp PIV/movie pulse width (def 10)
     uint16_t piv_pair2_us;     // 1.85 (FW-2): 0=off or 1000..6000 us second f1 pulse offset (def 0)
+    uint8_t  piv_exposure_mode;// 1.86: 0=indoor (def), 1=outdoor shutter
+    uint16_t piv_outdoor_hold_us;      // 1.86: 110..500 us outdoor f1..fN+BG hold (def 120)
+    uint16_t piv_outdoor_max_hold0_us; // 1.86: 110..2500 us outdoor max f0 hold (def 1500, >= piv_outdoor_hold_us)
 
     // 1.85 (FW-1): Live STA/LTA trigger knobs for SHOT_MIC_ONLY
     uint8_t  mic_det;          // 0=auto (stalta for putter), 1=tracker, 2=stalta (def 0)
@@ -427,6 +430,7 @@ typedef enum {
     SHOT_PT_U16_ZERO_OR,
     SHOT_PT_F32_ZERO_OR,
     SHOT_PT_UPSTREAM,
+    SHOT_PT_PIV_EXP,
 } shot_param_type_t;
 
 #define SHOT_PF_TAP  (1u << 0) // re-inits s_idle_tap_tracker on change

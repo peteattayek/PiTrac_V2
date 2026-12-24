@@ -4282,6 +4282,11 @@ class V174FakeBoardPort(FakeBoardPort):
         self.short_w = 10
         self.short_spacing_mm = 0.0
         self.piv_period_us = 11500
+        self.supports_outdoor_shutter = False
+        self.exposure_mode = "indoor"
+        self.outdoor_hold_us = 120
+        self.outdoor_max_hold0_us = 1500
+        self.probe_rate_limit_wait_ms: Optional[int] = None
         self.clip_mode = "lut"
         self.detect_path_mm = 39.90
         self.mic_mode = "off"
@@ -4328,9 +4333,15 @@ class V174FakeBoardPort(FakeBoardPort):
             f"duty     : {self.beam_duty_pct:.2f} %\n"
         )
         self.cli_overrides["shot pat custom"] = self._custom_summary()
-        self.cli_overrides["shot pat piv"] = (
-            f"piv      : on (gap=100 period={self.piv_period_us} bg=1 fov=340 max=12 w=10)\n"
-        )
+        if self.supports_outdoor_shutter:
+            self.cli_overrides["shot pat piv"] = (
+                f"piv      : on (gap=100 period={self.piv_period_us} bg=1 fov=340 max=12 w=10 pair2=0 "
+                f"exp={self.exposure_mode} out_hold={self.outdoor_hold_us} out_h0={self.outdoor_max_hold0_us})\n"
+            )
+        else:
+            self.cli_overrides["shot pat piv"] = (
+                f"piv      : on (gap=100 period={self.piv_period_us} bg=1 fov=340 max=12 w=10)\n"
+            )
         self.cli_overrides["shot mic"] = f"mic mode   : {self._mic_field()}\n"
         self.cli_overrides["shot cfg"] = (
             f"shot cfg : hand=RH mode={self.pattern_mode} xref=45.00 mm hpf=track clip={self.clip_mode} "
@@ -4398,6 +4409,10 @@ class V174FakeBoardPort(FakeBoardPort):
                 "shot pat short_w ",
                 "shot pat short_spacing_mm ",
                 "shot pat piv_period_us ",
+                "shot pat piv_exposure_mode ",
+                "shot pat piv_outdoor_hold_us ",
+                "shot pat piv_outdoor_max_hold0_us ",
+                "shot probe ",
                 "shot mic only ",
                 "shot mic thresh ",
                 "strobe cal ",
@@ -4487,6 +4502,48 @@ class V174FakeBoardPort(FakeBoardPort):
                 elif line.startswith("shot pat piv_period_us "):
                     self.piv_period_us = int(line.split()[-1])
                     self.cli_overrides[line] = f"shot param updated (runtime-only): piv_period_us={self.piv_period_us}\n"
+                elif line.startswith("shot pat piv_exposure_mode "):
+                    if not self.supports_outdoor_shutter:
+                        self.cli_overrides[line] = "ERR: unknown piv param 'piv_exposure_mode'.\n"
+                    else:
+                        self.exposure_mode = line.split()[-1]
+                        self.cli_overrides[line] = f"shot param updated (runtime-only): piv_exposure_mode={self.exposure_mode}\n"
+                elif line.startswith("shot pat piv_outdoor_hold_us "):
+                    if not self.supports_outdoor_shutter:
+                        self.cli_overrides[line] = "ERR: unknown piv param 'piv_outdoor_hold_us'.\n"
+                    else:
+                        new_hold = int(line.split()[-1])
+                        if new_hold > self.outdoor_max_hold0_us:
+                            self.cli_overrides[line] = (
+                                "REFUSED: piv_outdoor_hold_us exceeds piv_outdoor_max_hold0_us.\n"
+                            )
+                        else:
+                            self.outdoor_hold_us = new_hold
+                            self.cli_overrides[line] = (
+                                f"shot param updated (runtime-only): piv_outdoor_hold_us={self.outdoor_hold_us}\n"
+                            )
+                elif line.startswith("shot pat piv_outdoor_max_hold0_us "):
+                    if not self.supports_outdoor_shutter:
+                        self.cli_overrides[line] = "ERR: unknown piv param 'piv_outdoor_max_hold0_us'.\n"
+                    else:
+                        new_h0 = int(line.split()[-1])
+                        if new_h0 < self.outdoor_hold_us:
+                            self.cli_overrides[line] = (
+                                "REFUSED: piv_outdoor_max_hold0_us below piv_outdoor_hold_us.\n"
+                            )
+                        else:
+                            self.outdoor_max_hold0_us = new_h0
+                            self.cli_overrides[line] = (
+                                f"shot param updated (runtime-only): piv_outdoor_max_hold0_us={self.outdoor_max_hold0_us}\n"
+                            )
+                elif line.startswith("shot probe "):
+                    if self.probe_rate_limit_wait_ms is not None:
+                        self.cli_overrides[line] = (
+                            "REFUSED: probe rate-limited (min 1500 ms interval) "
+                            f"(wait {self.probe_rate_limit_wait_ms} ms).\n"
+                        )
+                    else:
+                        self.cli_overrides[line] = "shot probe accepted; poll shot-last for the result.\n"
                 elif line == "shot mic off":
                     self.mic_mode = "off"
                     self.cli_overrides[line] = "shot mic updated (runtime-only): off\n"
@@ -6249,6 +6306,388 @@ class TestFirmwareV180MultiFrameShotFrames(unittest.TestCase):
             self.assertFalse(core._live_session_pending)
             self.assertEqual(port.executed_commands[-3:], ["strobe live off", "strobe live", "shot disarm"])
             self.assertTrue(core.handle_request(self.web, {"op": "disarm_live_session"})["ok"])
+
+    def test_v186_live_trigger_mode_probe_exposure_mode_and_short_boot_sync(self) -> None:
+        """SW v1.86: set_live_trigger_mode, fire_shot_probe (OK+RATE_LIMITED), set_exposure_mode (1.86+1.85), short sync."""
+        with tempfile.TemporaryDirectory() as td:
+            # 1) Boot pattern_mode=short sync on FW 1.85 (no exp= in shot pat piv)
+            b185 = V174FakeBoardPort(version=(1 << 16) | 85, cap_flags=0x7F)
+            b185.supports_outdoor_shutter = False
+            b185.pattern_mode = "lut"
+            core185 = BoardDaemonCore(
+                lambda: pl.Link(b185, timeout=0.02, tries=2),
+                pathlib.Path(td) / "v185",
+                beam_duty_pct=25,
+                dry_beam_settle_s=0.0,
+            )
+            boot185 = core185.connect_and_reconcile()
+            self.assertEqual(b185.pattern_mode, "short")
+            self.assertTrue(boot185["pattern_mode_sync"]["synced"])
+            self.assertFalse(any("cfg save" in c for c in b185.executed_commands))
+            st185 = core185.handle_request(self.web, {"op": "get_status"})["data"]
+            self.assertFalse(st185["supports_outdoor_shutter"])
+            self.assertEqual(st185["exposure_mode"], "indoor")
+            self.assertEqual(st185["shot_gain"], 8)
+
+            # FW 1.85 graceful compatibility: Indoor succeeds with skipped=True; Outdoor -> CAPABILITY_UNAVAILABLE
+            r_in85 = core185.handle_request(
+                self.web,
+                {"op": "set_exposure_mode", "params": {"exposure_mode": "indoor", "shot_gain": 4}},
+            )
+            self.assertTrue(r_in85["ok"], r_in85)
+            self.assertTrue(r_in85["data"]["skipped"])
+            self.assertFalse(r_in85["data"]["supports_outdoor_shutter"])
+            self.assertEqual(r_in85["data"]["shot_gain"], 4)
+
+            r_out85 = core185.handle_request(
+                self.web,
+                {"op": "set_exposure_mode", "params": {"exposure_mode": "outdoor", "outdoor_hold_us": 140}},
+            )
+            self.assertFalse(r_out85["ok"])
+            self.assertEqual(r_out85["error"], "CAPABILITY_UNAVAILABLE")
+            self.assertIn("FW 1.86+", r_out85["message"])
+            self.assertEqual(core185.handle_request(self.web, {"op": "get_status"})["data"]["exposure_mode"], "indoor")
+
+            # Deferred PIV writes must not smuggle an unverified outdoor mode into the next boot.
+            timing_file = pathlib.Path(td) / "v185" / "session_timing.json"
+            before = timing_file.read_bytes()
+            deferred = core185.handle_request(self.web, {
+                "op": "sync_optical_timing", "params": {"apply_now": False, "exposure_mode": "outdoor"},
+            })
+            self.assertEqual(deferred["error"], "INVALID_PARAMS")
+            self.assertEqual(timing_file.read_bytes(), before)
+            self.assertTrue(core185.handle_request(self.web, {"op": "sync_optical_timing"})["ok"])
+
+            # Explicit operator choice of LUT is preserved across reconnect
+            sup185 = core185.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})["data"]["lease_id"]
+            r_lut = core185.handle_request(
+                self.web,
+                {"op": "configure_optical_pilot", "params": {"confirm_optical_pilot": True, "pattern_mode": "lut"}},
+            )
+            self.assertTrue(r_lut["ok"], r_lut)
+            self.assertTrue(core185.handle_request(self.web, {"op": "release_lease", "params": {"lease_id": sup185}})["ok"])
+            b185_re = V174FakeBoardPort(version=(1 << 16) | 85, cap_flags=0x7F)
+            b185_re.mic_mode = "only"
+            b185_re.mic_pat = "putter"
+            core185_re = BoardDaemonCore(
+                lambda: pl.Link(b185_re, timeout=0.02, tries=2),
+                pathlib.Path(td) / "v185",
+                beam_duty_pct=25,
+                dry_beam_settle_s=0.0,
+            )
+            core185_re.connect_and_reconcile()
+            self.assertEqual(b185_re.pattern_mode, "lut")
+            self.assertNotIn("shot cfg mode short", b185_re.executed_commands)
+            self.assertEqual(core185_re.handle_request(self.web, {"op": "get_status"})["data"]["live_trigger_mode"],
+                             "mic_putter")
+
+            # 2) FW 1.86: outdoor shutter detection, live-armed set_exposure_mode, set_live_trigger_mode & fire_shot_probe
+            b186 = V174FakeBoardPort(version=(1 << 16) | 86, cap_flags=0x7F)
+            b186.supports_outdoor_shutter = True
+            core186 = BoardDaemonCore(
+                lambda: pl.Link(b186, timeout=0.02, tries=2),
+                pathlib.Path(td) / "v186",
+                beam_duty_pct=25,
+                dry_beam_settle_s=0.0,
+                sleep_fn=lambda _s: None,
+            )
+            core186.connect_and_reconcile()
+            self.assertEqual(b186.pattern_mode, "short")
+            st186 = core186.handle_request(self.web, {"op": "get_status"})["data"]
+            self.assertTrue(st186["supports_outdoor_shutter"])
+            self.assertEqual(st186["exposure_mode"], "indoor")
+            self.assertEqual(st186["outdoor_hold_us"], 120)
+            self.assertEqual(st186["outdoor_max_hold0_us"], 1500)
+
+            # Arm LIVE strobe cleanly via supervised cal + handover -> SHOT_SESSION
+            sup = core186.handle_request(self.web, {"op": "acquire_lease", "params": {"kind": "SUPERVISED_CAL"}})["data"]["lease_id"]
+            for c in ("beam off", "adc 0 4096", "strobe live on confirm", "strobe gate 0", "strobe pulse 20", "strobe cal 9.0"):
+                self.assertTrue(core186.handle_request(self.web, {"op": "run_supervised_cli", "params": {"command": c}})["ok"], c)
+            self.assertTrue(
+                core186.handle_request(
+                    self.web,
+                    {"op": "handover_live_session", "params": {"lease_id": sup, "confirm_continuous_live": True}},
+                )["ok"]
+            )
+            cam_lid = core186.handle_request(self.cam, {"op": "acquire_lease", "params": {"kind": "SHOT_SESSION"}})["data"]["lease_id"]
+            self.assertTrue(core186.handle_request(self.cam, {"op": "set_cameras_ready", "params": {"ready": True}})["ok"])
+            self.assertTrue(b186.live_armed)
+
+            # set_exposure_mode works WHILE strobe live is armed (shot is IDLE) without disarming strobe live!
+            r_out = core186.handle_request(
+                self.web,
+                {
+                    "op": "set_exposure_mode",
+                    "params": {"exposure_mode": "outdoor", "outdoor_hold_us": 180, "outdoor_max_hold0_us": 1200, "shot_gain": 8},
+                },
+            )
+            self.assertTrue(r_out["ok"], r_out)
+            self.assertFalse(r_out["data"]["skipped"])
+            self.assertEqual(b186.exposure_mode, "outdoor")
+            self.assertEqual(b186.outdoor_hold_us, 180)
+            self.assertEqual(b186.outdoor_max_hold0_us, 1200)
+            self.assertTrue(b186.live_armed)
+            # Bounds validation
+            self.assertEqual(
+                core186.handle_request(self.web, {"op": "set_exposure_mode", "params": {"exposure_mode": "outdoor", "outdoor_hold_us": 109}})["error"],
+                "INVALID_PARAMS",
+            )
+            self.assertEqual(
+                core186.handle_request(self.web, {"op": "set_exposure_mode", "params": {"exposure_mode": "indoor", "shot_gain": 6}})["error"],
+                "INVALID_PARAMS",
+            )
+
+            # set_live_trigger_mode: optical_short -> mic_putter while LIVE armed (NEVER tears down strobe live!)
+            self.assertEqual(
+                core186.handle_request(self.web, {"op": "set_live_trigger_mode", "params": {"mode": "mic_putter"}})["error"],
+                "PERMISSION_DENIED",
+            )
+            r_putt = core186.handle_request(self.cam, {"op": "set_live_trigger_mode", "params": {"mode": "mic_putter"}})
+            self.assertTrue(r_putt["ok"], r_putt)
+            self.assertEqual(r_putt["data"]["mode"], "mic_putter")
+            self.assertTrue(r_putt["data"]["beam_off"])
+            self.assertEqual(b186.mic_mode, "only")
+            self.assertEqual(b186.mic_pat, "putter")
+            self.assertTrue(b186.live_armed)
+            self.assertNotIn("strobe live off", b186.executed_commands)
+
+            # fire_shot_probe: OK + RATE_LIMITED (without latching reconcile_required!)
+            r_prb_bad = core186.handle_request(self.cam, {"op": "fire_shot_probe", "params": {"width_us": 9}})
+            self.assertEqual(r_prb_bad["error"], "INVALID_PARAMS")
+            r_prb = core186.handle_request(self.cam, {"op": "fire_shot_probe", "params": {"width_us": 15}})
+            self.assertTrue(r_prb["ok"], r_prb)
+            self.assertGreater(r_prb["data"]["generation"], 0)
+            self.assertLessEqual(r_prb["data"]["arm_ack_monotonic_ns"], r_prb["data"]["probe_ack_monotonic_ns"])
+            self.assertIn("shot probe 15", b186.executed_commands)
+
+            b186.probe_rate_limit_wait_ms = 1230
+            r_rl = core186.handle_request(self.cam, {"op": "fire_shot_probe", "params": {"width_us": 15}})
+            self.assertFalse(r_rl["ok"])
+            self.assertEqual(r_rl["error"], "RATE_LIMITED")
+            self.assertEqual(r_rl["wait_ms"], 1230)
+            self.assertFalse(core186.leases.reconcile_required)
+            b186.probe_rate_limit_wait_ms = None
+
+            # Cached mode cannot authorize even a transient beam-on optical arm.
+            b186.mic_mode = "log"
+            n_cmd = len(b186.executed_commands)
+            stale_arm = core186.handle_request(
+                self.cam, {"op": "arm_shot", "params": {"strobe_live": True, "beam_duty_pct": 0}}
+            )
+            self.assertEqual(stale_arm["error"], "TRIGGER_MODE_UNVERIFIED")
+            self.assertNotIn("shot arm live", b186.executed_commands[n_cmd:])
+            self.assertNotIn("beam on", b186.executed_commands[n_cmd:])
+            b186.mic_mode = "only"
+
+            # Arm LIVE in mic_putter mode with beam_duty_pct=0 -> succeeds with beam OFF!
+            r_arm0 = core186.handle_request(
+                self.cam, {"op": "arm_shot", "params": {"strobe_live": True, "beam_duty_pct": 0}}
+            )
+            self.assertTrue(r_arm0["ok"], r_arm0)
+            self.assertTrue(r_arm0["data"]["mic_only_beam_off"])
+            self.assertEqual(r_arm0["data"]["beam_duty_pct"], 0)
+            # Refused while armed
+            self.assertEqual(
+                core186.handle_request(self.cam, {"op": "set_live_trigger_mode", "params": {"mode": "optical_short"}})["error"],
+                "BOARD_NOT_READY",
+            )
+            self.assertEqual(
+                core186.handle_request(self.web, {"op": "set_exposure_mode", "params": {"exposure_mode": "indoor"}})["error"],
+                "BOARD_NOT_READY",
+            )
+            self.assertTrue(core186.handle_request(self.cam, {"op": "disarm_shot"})["ok"])
+
+            # Switch back to optical_short without strobe recalibration!
+            r_opt = core186.handle_request(self.cam, {"op": "set_live_trigger_mode", "params": {"mode": "optical_short"}})
+            self.assertTrue(r_opt["ok"], r_opt)
+            self.assertEqual(b186.mic_mode, "log")
+            self.assertTrue(b186.live_armed)
+            # beam_duty_pct=0 refused in optical_short mode
+            self.assertEqual(
+                core186.handle_request(self.cam, {"op": "arm_shot", "params": {"strobe_live": True, "beam_duty_pct": 0}})["error"],
+                "INVALID_PARAMS",
+            )
+            # Normal 25% LIVE arm still works cleanly with preserved live_applied_beam_duty_pct
+            r_arm25 = core186.handle_request(
+                self.cam, {"op": "arm_shot", "params": {"strobe_live": True, "beam_duty_pct": 25}}
+            )
+            self.assertTrue(r_arm25["ok"], r_arm25)
+            self.assertTrue(core186.handle_request(self.cam, {"op": "disarm_shot"})["ok"])
+            self.assertTrue(core186.handle_request(self.cam, {"op": "release_lease", "params": {"lease_id": cam_lid}})["ok"])
+
+            # Rebooted FW 1.86 board + restarted daemon restores persisted outdoor mode + short mode automatically!
+            b186_re = V174FakeBoardPort(version=(1 << 16) | 86, cap_flags=0x7F)
+            b186_re.supports_outdoor_shutter = True
+            core186_re = BoardDaemonCore(
+                lambda: pl.Link(b186_re, timeout=0.02, tries=2),
+                pathlib.Path(td) / "v186",
+                beam_duty_pct=25,
+                dry_beam_settle_s=0.0,
+            )
+            core186_re.connect_and_reconcile()
+            self.assertEqual(b186_re.pattern_mode, "short")
+            self.assertEqual(b186_re.exposure_mode, "outdoor")
+            self.assertEqual(b186_re.outdoor_hold_us, 180)
+            self.assertEqual(b186_re.outdoor_max_hold0_us, 1200)
+
+            # Fresh daemon state dir with drifted indoor default syncs outdoor cleanly when passed via sync_optical_timing
+            b186_fresh = V174FakeBoardPort(version=(1 << 16) | 86, cap_flags=0x7F)
+            b186_fresh.supports_outdoor_shutter = True
+            core_fresh = BoardDaemonCore(
+                lambda: pl.Link(b186_fresh, timeout=0.02, tries=2),
+                pathlib.Path(td) / "v186_fresh",
+                beam_duty_pct=25,
+                dry_beam_settle_s=0.0,
+            )
+            core_fresh.connect_and_reconcile()
+            r_sync_out = core_fresh.handle_request(
+                self.web,
+                {
+                    "op": "sync_optical_timing",
+                    "params": {
+                        "piv_period_us": 8350,
+                        "beam_path_mm": 38.0,
+                        "exposure_mode": "outdoor",
+                        "outdoor_hold_us": 160,
+                        "outdoor_max_hold0_us": 1400,
+                        "apply_now": True,
+                    },
+                },
+            )
+            self.assertTrue(r_sync_out["ok"], r_sync_out)
+            self.assertEqual(r_sync_out["data"]["exposure_sync"]["exposure_mode"], "outdoor")
+            self.assertEqual(b186_fresh.exposure_mode, "outdoor")
+            self.assertEqual(b186_fresh.outdoor_hold_us, 160)
+            self.assertEqual(b186_fresh.outdoor_max_hold0_us, 1400)
+
+            # Warm reuse must re-read both the trigger and shutter even when
+            # daemon settings already match SQLite but MCU RAM has changed.
+            b186_fresh.live_armed = True
+            b186_fresh.beam_cfg_duty_pm = 250
+            b186_fresh.mic_mode = "only"
+            b186_fresh.mic_pat = "putter"
+            b186_fresh.exposure_mode = "indoor"
+            b186_fresh.outdoor_hold_us = 120
+            b186_fresh.cli_overrides["strobe live"] = (
+                "live     : *** ARMED ***\n"
+                "staircase: proven to level 437 (42.68 %); may raise to 462 (45.12 %, TP3 5.60 V)\n"
+                "cap      : level 462 (45.12 %, TP3 5.60 V), from 'strobe cal'\n"
+                "may fire : yes\n"
+                "cal      : 9.00 A -> level 437 (42.68 %), confirmation mean 8.999 A, within 5 %.\n"
+            )
+            reuse = core_fresh.handle_request(self.web, {"op": "reuse_live_session", "params": {
+                "confirm_continuous_live": True, "target_amps": 9.0, "beam_path_mm": 38.0,
+                "exposure_mode": "outdoor", "outdoor_hold_us": 160, "outdoor_max_hold0_us": 1400,
+            }})
+            self.assertTrue(reuse["ok"] and reuse["data"]["reused"], reuse)
+            self.assertEqual(reuse["data"]["exposure_sync"]["outdoor_hold_us"], 160)
+            self.assertEqual((b186_fresh.exposure_mode, b186_fresh.outdoor_hold_us), ("outdoor", 160))
+            self.assertEqual(core_fresh.handle_request(self.web, {"op": "get_status"})["data"]["live_trigger_mode"],
+                             "mic_putter")
+            self.assertTrue(core_fresh.handle_request(self.web, {"op": "disarm_live_session"})["ok"])
+
+            # A downgrade must not let the pre-live path attest a persisted outdoor session as indoor.
+            downgraded = BoardDaemonCore(
+                lambda: pl.Link(b185_re, timeout=0.02, tries=2),
+                pathlib.Path(td) / "v186", dry_beam_settle_s=0.0,
+            )
+            downgraded.connect_and_reconcile()
+            refused = downgraded.handle_request(self.web, {"op": "sync_optical_timing", "params": {"apply_now": True}})
+            self.assertEqual(refused["error"], "CAPABILITY_UNAVAILABLE")
+            self.assertNotIn("strobe live on confirm", b185_re.executed_commands)
+
+    def test_v1861_exposure_mode_order_safe_mcu_writes(self) -> None:
+        """Fix D: raising max_hold0 writes max_hold0 before hold; lowering writes hold before max_hold0."""
+        with tempfile.TemporaryDirectory() as td:
+            b186 = V174FakeBoardPort(version=(1 << 16) | 86, cap_flags=0x7F)
+            b186.supports_outdoor_shutter = True
+            b186.outdoor_hold_us = 120
+            b186.outdoor_max_hold0_us = 150
+            b186.exposure_mode = "indoor"
+            core = BoardDaemonCore(
+                lambda: pl.Link(b186, timeout=0.02, tries=2),
+                pathlib.Path(td) / "order_safe",
+                beam_duty_pct=25,
+                dry_beam_settle_s=0.0,
+            )
+            core.connect_and_reconcile()
+
+            # Reset MCU to a tight window (hold=120, max_hold0=150) and raise both to (250, 1500):
+            # writing hold=250 first would violate hold <= max_hold0 (250 > 150) and be refused!
+            b186.outdoor_hold_us = 120
+            b186.outdoor_max_hold0_us = 150
+            b186.exposure_mode = "indoor"
+            n0 = len(b186.executed_commands)
+            r_raise = core.handle_request(
+                self.web,
+                {
+                    "op": "set_exposure_mode",
+                    "params": {
+                        "exposure_mode": "outdoor",
+                        "outdoor_hold_us": 250,
+                        "outdoor_max_hold0_us": 1500,
+                    },
+                },
+            )
+            self.assertTrue(r_raise["ok"], r_raise)
+            raise_cmds = [c for c in b186.executed_commands[n0:] if c.startswith("shot pat piv_")]
+            self.assertEqual(
+                raise_cmds,
+                [
+                    "shot pat piv_outdoor_max_hold0_us 1500",
+                    "shot pat piv_outdoor_hold_us 250",
+                    "shot pat piv_exposure_mode outdoor",
+                ],
+            )
+            self.assertEqual((b186.outdoor_hold_us, b186.outdoor_max_hold0_us, b186.exposure_mode), (250, 1500, "outdoor"))
+
+            # Lowering from (250, 1500) -> (120, 200) MUST write hold=120 before max_hold0=200!
+            n1 = len(b186.executed_commands)
+            r_lower = core.handle_request(
+                self.web,
+                {
+                    "op": "set_exposure_mode",
+                    "params": {
+                        "exposure_mode": "indoor",
+                        "outdoor_hold_us": 120,
+                        "outdoor_max_hold0_us": 200,
+                    },
+                },
+            )
+            self.assertTrue(r_lower["ok"], r_lower)
+            lower_cmds = [c for c in b186.executed_commands[n1:] if c.startswith("shot pat piv_")]
+            self.assertEqual(
+                lower_cmds,
+                [
+                    "shot pat piv_outdoor_hold_us 120",
+                    "shot pat piv_outdoor_max_hold0_us 200",
+                    "shot pat piv_exposure_mode indoor",
+                ],
+            )
+            self.assertEqual((b186.outdoor_hold_us, b186.outdoor_max_hold0_us, b186.exposure_mode), (120, 200, "indoor"))
+
+            # Each field is legal by itself. Either write order could otherwise
+            # change the MCU on the first command before it refuses the second.
+            for hold, h0 in ((400, 300), (180, 150)):
+                with self.subTest(hold=hold, h0=h0):
+                    start = len(b186.executed_commands)
+                    refused = core.handle_request(self.web, {
+                        "op": "set_exposure_mode",
+                        "params": {"exposure_mode": "outdoor", "outdoor_hold_us": hold, "outdoor_max_hold0_us": h0},
+                    })
+                    self.assertEqual(refused.get("error"), "INVALID_PARAMS", refused)
+                    self.assertFalse(any(c.startswith("shot pat piv_") for c in b186.executed_commands[start:]))
+                    self.assertEqual((b186.outdoor_hold_us, b186.outdoor_max_hold0_us, b186.exposure_mode),
+                                     (120, 200, "indoor"))
+
+            # No safe ordering can be inferred from a missing ceiling.
+            start = len(b186.executed_commands)
+            with core._uart_lock:
+                result = core._apply_exposure_mode_to_mcu_locked(
+                    "outdoor", 250, 1500, cur_piv_output="piv : on (period=8350 exp=indoor out_hold=120)\n"
+                )
+            self.assertFalse(result["synced"])
+            self.assertEqual(b186.executed_commands[start:], [])
 
 
 if __name__ == "__main__":

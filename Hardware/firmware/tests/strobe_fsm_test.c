@@ -322,6 +322,9 @@ pitrac_cfg_t       *cfg_mut(void) { return &g_cfg_ram; }
 static bool g_panel_saw_cal_active;
 void panel_onboard_update(void) { }
 void panel_update(void) { if (strobe_cal_active()) g_panel_saw_cal_active = true; }
+void panel_notify_shot_triggered(void) { }
+void panel_note_test_or_probe(void) { }
+void panel_clear_shot_trigger(void) { }
 void safe_state_pi_shutdown_line(pi_line_t mode) { (void)mode; }
 static bool g_uart_conn;
 void safe_state_pi_uart_lines(bool on) { g_uart_conn = on; }

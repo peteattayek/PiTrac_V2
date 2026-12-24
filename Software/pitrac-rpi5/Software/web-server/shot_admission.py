@@ -97,6 +97,9 @@ def validate_board_v4_hit_body(body: Any) -> None:
 
     for num_key in (
         "speed_mps",
+        "v_first_image_mps",
+        "v_impact_mps",
+        "putt_roll_spin_ratio",
         "carry",
         "launch_angle",
         "side_angle",

@@ -30,8 +30,9 @@
 // The ring-light patterns (GPIO11, PWM slice 5B). Normally driven by the
 // single-LED FW-LED state machine (STANDBY=off, FAULT=double-pulse,
 // POWERING/BOOTING/SHUTDOWN=fast blink, RUNNING=solid when LIVE or >10% DRY
-// armed / slow blink when settling or strobe-cal / breathe when idle or 5%
-// wake standby), and forceable from the CLI for bench testing.
+// armed / 500 ms OFF then phase-aligned slow blink on shot trigger / slow
+// blink when settling or strobe-cal / breathe when idle or 5% wake standby),
+// and forceable from the CLI for bench testing.
 typedef enum {
     PANEL_PAT_OFF = 0,      // dark (STANDBY)
     PANEL_PAT_POWERING,     // fast blink, 300 ms   -- rails coming up
@@ -73,6 +74,17 @@ panel_pattern_t panel_pattern_for_state(void);
 // of the single power-button ring LED (GPIO11): kept strictly SIO OFF always.
 // Retained as a no-op API for CLI/test source compatibility.
 void panel_set_ready(bool ready);
+
+// Post-trigger ring LED confirmation (FW 1.86): latch a 500 ms dark flash
+// followed by a phase-aligned 1.25 Hz slow blink bridging SHOT_IDLE into
+// SHOT_SETTLING until SHOT_ARMED (4500 ms total cap), or clear early on
+// explicit disarm / non-running state.
+void panel_notify_shot_triggered(void);
+void panel_clear_shot_trigger(void);
+
+// An accepted camera test or resting-ball probe shares the busy states but
+// is not a detected pass. Do not start or restart the confirmation for it.
+void panel_note_test_or_probe(void);
 
 // The ON-BOARD status LEDs: D6 red (GPIO18) and D5 yellow (GPIO19).
 //

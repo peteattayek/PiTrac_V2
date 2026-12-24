@@ -1796,3 +1796,65 @@ test('history.js defaults to All Ball Frames (excluding composite & bg until tog
     assert.equal(gLegV3.isDualCamera, false);
     assert.equal(gLegV3.otherImages.length, 2);
 });
+
+test('v1.86 Play Mode 3-way selector and Indoor/Outdoor + Shot Gain controls handle FW 1.85 & 1.86 cleanly', async () => {
+    const htmlSrc = fs.readFileSync(path.join(__dirname, '../templates/board_v4.html'), 'utf8');
+    for (const id of [
+        'v4-play-mode-auto', 'v4-play-mode-full-swing', 'v4-play-mode-putt', 'v4-play-mode-badge',
+        'v4-env-indoor', 'v4-env-outdoor', 'v4-env-fw-hint', 'v4-shot-gain', 'v4-outdoor-hold-us',
+    ]) {
+        assert.match(htmlSrc, new RegExp(`id="${id}"`), `board_v4.html must include #${id}`);
+    }
+
+    const {ctx, els} = workspaceFixture([
+        'v4-play-mode-auto', 'v4-play-mode-full-swing', 'v4-play-mode-putt', 'v4-play-mode-badge',
+        'v4-env-indoor', 'v4-env-outdoor', 'v4-env-fw-hint', 'v4-shot-gain', 'v4-outdoor-hold-us',
+        'v4-outdoor-hold-wrap', 'v4-sess-gain', 'v4-sess-msg',
+    ]);
+    els['v4-shot-gain'].value = '8';
+    els['v4-outdoor-hold-us'].value = '120';
+
+    // 1) Auto + GSPro PT badge rendering
+    ctx._renderPlayModeControls('auto', 'putter', 'putt', 'optical_short');
+    assert.equal(els['v4-play-mode-badge'].textContent, 'Pending: Putt Mode (GSPro PT)');
+    ctx._renderPlayModeControls('auto', 'putter', 'putt', 'mic_putter');
+    assert.equal(els['v4-play-mode-badge'].textContent, 'Active: Putt Mode (GSPro PT)');
+    assert.match(els['v4-play-mode-auto'].className, /btn-primary/);
+
+    // 2) Clicking Putt Mode / Full Swing posts /api/v2/board/play-mode
+    const calls = [];
+    ctx.fetchJson = async (url, opts) => {
+        const body = opts && opts.body ? JSON.parse(opts.body) : {};
+        calls.push([url, body]);
+        if (url === '/api/v2/board/play-mode') {
+            return {data: {ok: true, data: {play_mode: body.play_mode, sim_club: 'driver', effective_mode: body.play_mode === 'putt' ? 'putt' : 'full_swing'}}};
+        }
+        return {data: {ok: true, data: {exposure_mode: body.exposure_mode, outdoor_hold_us: body.outdoor_hold_us, shot_gain: body.shot_gain, supports_outdoor_shutter: true, lm_restart_required: true}}};
+    };
+    assert.equal(await ctx.setV4PlayMode('putt'), true);
+    assert.deepEqual(calls[0], ['/api/v2/board/play-mode', {play_mode: 'putt'}]);
+    assert.equal(els['v4-play-mode-badge'].textContent, 'Active: Putt Mode (Manual)');
+
+    // 3) FW 1.85 disables Outdoor button with clear tooltip; FW 1.86 enables Outdoor & syncs #v4-sess-gain
+    ctx._renderExposureModeControls({exposureMode: 'indoor', outdoorHoldUs: 120, shotGain: 8, supportsOutdoorShutter: false});
+    assert.equal(els['v4-env-outdoor'].disabled, true);
+    assert.match(els['v4-env-outdoor'].title, /FW 1\.86\+/);
+    assert.equal(els['v4-env-fw-hint'].classList.contains('hidden'), false);
+
+    ctx._renderExposureModeControls({exposureMode: 'indoor', outdoorHoldUs: 120, shotGain: 8, supportsOutdoorShutter: true});
+    assert.equal(els['v4-env-outdoor'].disabled, false);
+    els['v4-shot-gain'].value = '4';
+    els['v4-outdoor-hold-us'].value = '160';
+    assert.equal(await ctx.applyV4ExposureMode('outdoor'), true);
+    assert.deepEqual(calls[1], ['/api/v2/board/exposure-mode', {exposure_mode: 'outdoor', outdoor_hold_us: 160, shot_gain: 4}]);
+    assert.equal(els['v4-sess-gain'].value, '4');
+    assert.equal(els['v4-outdoor-hold-wrap'].classList.contains('hidden'), false);
+    assert.match(els['v4-sess-msg'].textContent, /Restart LM/);
+
+    // Invalid hold rejected client-side without calling API
+    els['v4-outdoor-hold-us'].value = '50';
+    assert.equal(await ctx.applyV4ExposureMode('outdoor'), false);
+    els['v4-outdoor-hold-us'].value = '160.5';
+    assert.equal(await ctx.applyV4ExposureMode('outdoor'), false);
+    assert.equal(calls.length, 2);
+});

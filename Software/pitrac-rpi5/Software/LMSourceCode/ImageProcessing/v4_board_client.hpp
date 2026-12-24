@@ -43,6 +43,11 @@ enum class StrobeMode {
     kLive = 1,
 };
 
+enum class LiveTriggerMode {
+    kOpticalShort = 0,
+    kMicPutter = 1,
+};
+
 enum class BurstCompletionState {
     kUnknown = 0,
     kComplete = 1,
@@ -254,6 +259,9 @@ struct BoardStatusSnapshot {
     bool shot_ext_evidence = false;
     bool applied_beam_duty = false;
     bool multi_frame_shots = false;
+    bool supports_outdoor_shutter = false;
+    std::string exposure_mode = "indoor";
+    std::string live_trigger_mode = "optical_short";
     uint32_t mic_tap_seq = 0;
     uint32_t last_tap_ms = 0;
     int beam_duty_pct = 25;
@@ -306,11 +314,25 @@ public:
                             std::string& err_out) = 0;
     virtual bool ArmOneShotWithBeamDuty(bool strobe_live, int beam_duty_pct, uint32_t& generation_out,
                                         int64_t& arm_ack_monotonic_ns_out, std::string& err_out) {
-        if (beam_duty_pct < 2 || beam_duty_pct > 25) {
-            err_out = "beam_duty_pct must be within 2..25";
+        if (beam_duty_pct != 0 && (beam_duty_pct < 2 || beam_duty_pct > 25)) {
+            err_out = "beam_duty_pct must be 0 (mic_putter beam-off) or within 2..25";
             return false;
         }
         return ArmOneShot(strobe_live, generation_out, arm_ack_monotonic_ns_out, err_out);
+    }
+    virtual bool SetLiveTriggerMode(LiveTriggerMode mode, std::string& err_out) {
+        (void)mode;
+        err_out = "set_live_trigger_mode not implemented";
+        return false;
+    }
+    virtual bool FireShotProbe(uint32_t width_us, uint32_t& gen_out, int64_t& ack_ns_out,
+                               uint32_t& wait_ms_out, std::string& err_out) {
+        (void)width_us;
+        gen_out = 0;
+        ack_ns_out = 0;
+        wait_ms_out = 0;
+        err_out = "fire_shot_probe not implemented";
+        return false;
     }
     virtual bool DisarmAndVerifyIdle(std::string& err_out) = 0;
     virtual bool PollFreshStatus(BoardStatusSnapshot& status_out) = 0;
@@ -365,6 +387,9 @@ public:
                     std::string& err_out) override;
     bool ArmOneShotWithBeamDuty(bool strobe_live, int beam_duty_pct, uint32_t& generation_out,
                                 int64_t& arm_ack_monotonic_ns_out, std::string& err_out) override;
+    bool SetLiveTriggerMode(LiveTriggerMode mode, std::string& err_out) override;
+    bool FireShotProbe(uint32_t width_us, uint32_t& gen_out, int64_t& ack_ns_out,
+                       uint32_t& wait_ms_out, std::string& err_out) override;
     bool DisarmAndVerifyIdle(std::string& err_out) override;
     bool PollFreshStatus(BoardStatusSnapshot& status_out) override;
     bool FetchRetainedReport(std::optional<BoardShotReport>& report_out, std::string& err_out) override;

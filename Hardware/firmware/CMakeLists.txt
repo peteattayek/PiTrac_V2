@@ -585,11 +585,15 @@ target_link_libraries(pitrac
 #       12-frame 15 us slow-movie PIV), FW-2 opt-in dual flash pairs (0.7, pair2) ms
 #       in multi-frame PIV, FW-3 fast strobe-cal warm-ramp hint (RAM + v1 cfg),
 #       and FW-LED single power-button ring LED (GPIO11) state machine (GPIO12 off).
+# 1.86: Indoor / Outdoor Shutter Mode (piv_exposure_mode, piv_outdoor_hold_us,
+#       piv_outdoor_max_hold0_us), Outdoor Phase A/B clean period widening with
+#       zero dark holes, Outdoor STROBE_PAT_LUT multi-frame guard (D005), and
+#       Outdoor shot probe shutter clamp (probe_hold_us min 100 us).
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 85)
+set(PITRAC_FW_VERSION_MINOR 86)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # 4-bit Quad-SPI 0xEB continuous-read XIP on RP2354B internal W25Q16JV flash

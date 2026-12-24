@@ -45,6 +45,12 @@ double So3GeodesicDeg(const Mat3d& a, const Mat3d& b) {
     return std::acos(cos_theta) * (180.0 / kPi);
 }
 
+// Opposite rotations separated by a full turn give identical R in both
+// cameras. Compare the actual candidate, not the nominal 65-degree gate.
+bool HasOppositePuttBranch(double dt_sec, double candidate_rpm, double limit_rpm) {
+    return 6.0 * (candidate_rpm + limit_rpm) * dt_sec >= 360.0 - 1e-9;
+}
+
 // Build right-handed optical basis centered on unit viewing ray u_mid:
 // +z = u_mid, +x aligned as closely as possible with camera +x (1,0,0), +y = z x x.
 Mat3d BuildOpticalMidpointBasis(const Vec3d& u_mid_in) {
@@ -329,6 +335,17 @@ SpinEstimateResult EstimateSameCameraSpin(
         out.reason = "Non-finite or out-of-range spin RPM";
         return out;
     }
+    if (gates.is_putt_mode) {
+        const double limit = gates.PuttRpmLimit();
+        if (!(limit > 0.0) || out.total_spin_rpm > limit + 1e-6) {
+            out.reason = "Rotation exceeds putt alias bound";
+            return out;
+        }
+        if (HasOppositePuttBranch(input.dt_sec, out.total_spin_rpm, limit)) {
+            out.reason = "Opposite rotation also fits putt alias bound";
+            return out;
+        }
+    }
     out.valid = true;
     return out;
 }
@@ -366,6 +383,15 @@ bool IsSingleIntervalSpinAliased(double dt_sec, const SpinGateConfig& gates) {
         ? std::max(0.0, gates.single_interval_alias_step_deg)
         : 65.0;
     const double max_unwrapped_deg = std::max(0.0, 360.0 - alias_step);
+    if (gates.is_putt_mode) {
+        if (!std::isfinite(gates.putt_max_plausible_spin_rpm) || gates.putt_max_plausible_spin_rpm <= 0.0) {
+            return true;
+        }
+        const double eff_putt_rpm = gates.PuttRpmLimit();
+        const double first_aliased_putt_sec =
+            std::ceil(2e6 * max_unwrapped_deg / (6.0 * eff_putt_rpm)) / 2e6;
+        return dt_sec >= first_aliased_putt_sec;
+    }
     // Midpoints of integer-us pulses live on a half-us grid. The first ambiguous
     // midpoint interval is 3512 us, not the fractional 3511.904... us crossing.
     const double first_aliased_sec =
@@ -776,9 +802,10 @@ JointOmegaResult SolveJointWorldOmegaSpin(
         return out;
     }
 
-    const double max_rpm = (std::isfinite(config.max_plausible_spin_rpm) && config.max_plausible_spin_rpm > 0.0)
+    const double configured_max = (std::isfinite(config.max_plausible_spin_rpm) && config.max_plausible_spin_rpm > 0.0)
         ? config.max_plausible_spin_rpm
         : gates.max_plausible_spin_rpm;
+    const double max_rpm = gates.is_putt_mode ? std::min(configured_max, gates.PuttRpmLimit()) : configured_max;
     const double rpm_to_rad_s = (2.0 * kPi) / 60.0;
 
     static constexpr Vec3d kUp = {0.0, 0.0, 1.0};
@@ -991,6 +1018,7 @@ JointOmegaResult SolveJointWorldOmegaSpin(
     out.distinct_competitors_evaluated = distinct_count;
 
     // 4. Evaluate strict Tier-2 acceptance gates.
+    const double best_total_rpm = VecNorm(best_omega) * kRadPerSecToRpm;
     bool has_cam0 = false, has_cam1 = false, any_non_aliased = false;
     float max_agree_score = -1.0f;
     CameraRole best_obs_cam = CameraRole::kCam0;
@@ -1006,7 +1034,8 @@ JointOmegaResult SolveJointWorldOmegaSpin(
             ++agree_count;
             if (ci == 0) has_cam0 = true;
             else has_cam1 = true;
-            if (!IsSingleIntervalSpinAliased(observations[p].dt_sec, gates)) {
+            if (!IsSingleIntervalSpinAliased(observations[p].dt_sec, gates) &&
+                !(gates.is_putt_mode && HasOppositePuttBranch(observations[p].dt_sec, best_total_rpm, max_rpm))) {
                 any_non_aliased = true;
             }
             agree_dt_min = std::min(agree_dt_min, observations[p].dt_sec);
@@ -1025,7 +1054,6 @@ JointOmegaResult SolveJointWorldOmegaSpin(
         return out;
     }
 
-    const double best_total_rpm = VecNorm(best_omega) * kRadPerSecToRpm;
     const double stereo_tol_rpm = std::max(
         config.stereo_min_diff_rpm,
         config.stereo_rel_diff_frac * best_total_rpm);

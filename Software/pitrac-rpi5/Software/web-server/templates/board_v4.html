@@ -109,6 +109,7 @@
               <span class="text-base font-semibold">Shot Session &amp; LIVE Control</span>
               <span id="v4-lm-badge" class="badge badge-neutral badge-sm">Checking…</span>
               <span id="v4-sleep-badge" class="badge badge-sm hidden"></span>
+              <span id="v4-play-mode-badge" class="badge badge-outline badge-sm">Selected: Full Swing</span>
               <span id="v4-rig-badge" class="badge badge-outline badge-sm">Rig: —</span>
               <span id="v4-piv-fps-badge" class="badge badge-outline badge-sm font-mono">PIV: —</span>
               <span id="v4-ready-gate-badge" class="badge badge-warning badge-sm hidden"></span>
@@ -157,6 +158,54 @@
             </button>
           </div>
 
+          <!-- Play Mode (SW-1 Putt Mode) & Indoor/Outdoor Environment + Gain Controls -->
+          <div class="flex flex-wrap items-center gap-3 text-xs bg-base-100 rounded-box p-3 border border-base-300">
+            <div class="flex items-center gap-1.5" role="group" aria-label="Play Mode">
+              <span class="font-semibold opacity-80">Play Mode:</span>
+              <div class="join">
+                <button type="button" id="v4-play-mode-auto" class="btn btn-xs join-item btn-primary"
+                        onclick="setV4PlayMode('auto')" title="Automatically switch to Putt Mode when GSPro/E6 selects putter (PT)">
+                  Auto (Sim)
+                </button>
+                <button type="button" id="v4-play-mode-full-swing" class="btn btn-xs join-item btn-outline"
+                        onclick="setV4PlayMode('full_swing')" title="Force optical light-sheet Full Swing mode">
+                  Full Swing
+                </button>
+                <button type="button" id="v4-play-mode-putt" class="btn btn-xs join-item btn-outline"
+                        onclick="setV4PlayMode('putt')" title="Force beam-off acoustic Putt Mode (putt_12f + resting-ball stereo lock)">
+                  Putt Mode
+                </button>
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5" role="group" aria-label="Environment Shutter Mode">
+              <span class="font-semibold opacity-80">Environment:</span>
+              <div class="join">
+                <button type="button" id="v4-env-indoor" class="btn btn-xs join-item btn-primary"
+                        onclick="applyV4ExposureMode('indoor')" title="Indoor full-frame hold shutter mode">
+                  Indoor
+                </button>
+                <button type="button" id="v4-env-outdoor" class="btn btn-xs join-item btn-outline"
+                        onclick="applyV4ExposureMode('outdoor')" title="Outdoor short-shutter ambient rejection (requires FW 1.86+)">
+                  Outdoor
+                </button>
+              </div>
+              <span id="v4-env-fw-hint" class="text-xs opacity-65 hidden">FW 1.86+</span>
+            </div>
+            <label class="flex items-center gap-1" title="Mira220 RAW12 digital shot gain (8x default in both Indoor and Outdoor Mode; 4x for bright direct sun)">
+              Shot Gain:
+              <select id="v4-shot-gain" class="select select-xs select-bordered font-mono" onchange="applyV4ExposureMode()">
+                <option value="8" selected>8× (default)</option>
+                <option value="4">4× (bright sun)</option>
+              </select>
+            </label>
+            <label id="v4-outdoor-hold-wrap" class="flex items-center gap-1 hidden" title="Outdoor shutter hold window per strobe frame (110..500 us, FW 1.86+)">
+              Outdoor Hold (µs):
+              <input type="number" id="v4-outdoor-hold-us" value="120" min="110" max="500" step="10"
+                     onchange="applyV4ExposureMode()"
+                     class="input input-xs input-bordered w-20 font-mono" />
+            </label>
+          </div>
+
           <!-- Advanced Engineering Tuning Row (Advanced: ON) -->
           <div id="v4-session-advanced-row" class="flex flex-wrap items-center gap-3 text-xs bg-base-100 rounded-box p-3 border border-base-300 v4-advanced-only hidden">
             <span class="font-semibold opacity-75">Engineering Tuning:</span>
@@ -172,9 +221,9 @@
               <input type="number" id="v4-sess-sheet-x" value="0" min="0" max="1600" step="10"
                      class="input input-xs input-bordered w-16 font-mono" />
             </label>
-            <label class="flex items-center gap-1" title="Mira220 shot gain: 1 = RAW8; 2..8 = RAW12 (Y12P) linear digital gain (4x recommended)">
+            <label class="flex items-center gap-1" title="Mira220 shot gain: 1 = RAW8; 2..8 = RAW12 (Y12P) linear digital gain (8x default)">
               Gain:
-              <input type="number" id="v4-sess-gain" value="4" min="1" max="8" step="1"
+              <input type="number" id="v4-sess-gain" value="8" min="1" max="8" step="1"
                      class="input input-xs input-bordered w-14 font-mono" />
             </label>
             <label class="flex items-center gap-1" title="IR light-sheet duty cycle (5..25 %, hard-capped at CR-12 25 % limit)">

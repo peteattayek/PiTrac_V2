@@ -14,6 +14,7 @@
 #include "v4_ball_refiner.hpp"
 #include "v4_board_client.hpp"
 #include "v4_bounds_checks.hpp"
+#include "v4_classical_ball_detector.hpp"
 #include "v4_hardware_profile.hpp"
 #include "v4_rig_loader.hpp"
 #include "v4_dataset_archive.hpp"
@@ -36,6 +37,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace golf_sim::v4;
@@ -230,6 +232,13 @@ public:
     int fault_code = 0;
     std::deque<BoardShotReport> reports;
     std::function<void(bool, uint32_t)> on_arm;
+    int set_trigger_mode_calls = 0;
+    LiveTriggerMode last_trigger_mode = LiveTriggerMode::kOpticalShort;
+    bool set_trigger_mode_succeeds = true;
+    bool shot_obligation = false;  // boardd holds this beyond MCU auto-idle until disarm_shot
+    int probe_calls = 0;
+    uint32_t probe_rate_limit_wait_ms = 0;
+    std::function<void(uint32_t, uint32_t)> on_probe;
 
     bool AcquireShotSessionLease(std::string& lease_id_out, std::string&) override {
         lease_id_out = "shot-1";
@@ -291,6 +300,7 @@ public:
         ++arm_calls;
         last_arm_live = live;
         last_arm_beam_duty_pct = beam_duty_pct;
+        shot_obligation = true;
         mcu_armed = true;
         gen_out = next_gen++;
         ack_ns_out = arm_ack_ns;
@@ -299,19 +309,49 @@ public:
     }
     bool ArmOneShotWithBeamDuty(bool live, int duty_pct, uint32_t& gen_out, int64_t& ack_ns_out,
                                 std::string& err_out) override {
-        if (duty_pct < 2 || duty_pct > 25) {
+        if (duty_pct != 0 && (duty_pct < 2 || duty_pct > 25)) {
             err_out = "beam_duty_pct out of range";
             return false;
         }
         ++arm_calls;
         last_arm_live = live;
         last_arm_beam_duty_pct = duty_pct;
-        if (!live) beam_duty_pct = duty_pct;
-        if (!live) dry_beam_owned = true;  // Survives a clean join until boardd's disarm_shot.
+        shot_obligation = true;
+        if (!live && duty_pct > 0) beam_duty_pct = duty_pct;
+        if (!live && duty_pct > 0) dry_beam_owned = true;  // Survives a clean join until boardd's disarm_shot.
         mcu_armed = true;
         gen_out = next_gen++;
         ack_ns_out = arm_ack_ns;
         if (on_arm) on_arm(live, gen_out);
+        return true;
+    }
+    bool SetLiveTriggerMode(LiveTriggerMode mode, std::string& err_out) override {
+        ++set_trigger_mode_calls;
+        if (shot_obligation || !set_trigger_mode_succeeds) {
+            err_out = "set_live_trigger_mode refused";
+            return false;
+        }
+        last_trigger_mode = mode;
+        err_out.clear();
+        return true;
+    }
+    bool FireShotProbe(uint32_t width_us, uint32_t& gen_out, int64_t& ack_ns_out,
+                       uint32_t& wait_ms_out, std::string& err_out) override {
+        ++probe_calls;
+        wait_ms_out = 0;
+        if (shot_obligation) {
+            err_out = "BOARD_NOT_READY: previous shot not retired";
+            return false;
+        }
+        if (probe_rate_limit_wait_ms > 0u) {
+            wait_ms_out = probe_rate_limit_wait_ms;
+            err_out = "RATE_LIMITED: probe rate-limited";
+            return false;
+        }
+        gen_out = next_gen++;
+        ack_ns_out = arm_ack_ns;
+        if (on_probe) on_probe(width_us, gen_out);
+        err_out.clear();
         return true;
     }
     bool DisarmAndVerifyIdle(std::string& err_out) override {
@@ -321,6 +361,7 @@ public:
             return false;
         }
         dry_beam_owned = false;
+        shot_obligation = false;
         mcu_armed = false;
         return true;
     }
@@ -332,6 +373,7 @@ public:
         status_out.fault_code = fault_code;
         status_out.mcu_armed = mcu_armed;
         status_out.live_applied_beam_duty_pct = live_applied_beam_duty_pct;
+        status_out.live_trigger_mode = last_trigger_mode == LiveTriggerMode::kMicPutter ? "mic_putter" : "optical_short";
         status_out.strobe_live_exit = strobe_live_exit;
         status_out.shot_disarm_reason = shot_disarm_reason;
         status_out.live_once_phase = once_phase;
@@ -1414,6 +1456,7 @@ void TestBoardV4RigAndSessionConfigLoader() {
               "status": "validated",
               "holdout_rms_px": 0.31,
               "world_3d_rms_mm": 0.85,
+              "strobe_world_m": [0.125, -0.625, 0.25],
               "R_10": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
               "t_10": [-0.24, 0.0, 0.0],
               "R_world_from_cam0": [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0]],
@@ -1431,6 +1474,26 @@ void TestBoardV4RigAndSessionConfigLoader() {
     CHECK_NEAR(rig.cam0.fx, 2385.5, 1e-6, "CAM0 fx mismatch");
     CHECK_NEAR(rig.cam1.cx, 798.0, 1e-6, "CAM1 cx mismatch");
     CHECK_NEAR(rig.t_10[0], -0.24, 1e-6, "Stereo baseline mismatch");
+    {
+        const Vec3d light{0.125, -0.625, 0.25};
+        CHECK(rig.strobe_world_m == light, "Live rig must load configured strobe position");
+        const auto snapshot = SerializeRigCalibrationJson(rig, {}, {}, st);
+        StereoRigCalibration replay{};
+        std::string sha, error;
+        CHECK(LoadRigCalibrationSnapshotJson(snapshot, "", replay, sha, error) &&
+              replay.strobe_world_m == light, "Replay must use the same world-space light as live");
+        auto legacy = rig;
+        legacy.strobe_world_m.reset();
+        const auto old_snapshot = SerializeRigCalibrationJson(legacy, {}, {}, st);
+        CHECK(old_snapshot.find("strobe_world_m") == std::string::npos &&
+              LoadRigCalibrationSnapshotJson(old_snapshot, "", replay, sha, error) &&
+              !replay.strobe_world_m, "Legacy rig must still use the camera midpoint fallback");
+        auto bad = snapshot;
+        const auto light_start = bad.find('[', bad.find("\"strobe_world_m\""));
+        bad.replace(light_start, bad.find(']', light_start) - light_start + 1u, "[1,2]");
+        CHECK(!LoadRigCalibrationSnapshotJson(bad, "", replay, sha, error),
+              "Malformed archived light must not silently change the spin optics");
+    }
 
     BoardV4SessionConfig scfg{};
     CHECK(LoadBoardV4SessionConfigFromJson(valid_json, scfg), "Session config JSON must parse");
@@ -10436,6 +10499,11 @@ void TestOption1AMultiFramePuttingSupport() {
         const V2ProcessedShot air_shot = ProcessJoinedShotBundle(ab, rig, ad0, ad1, {}, air_cb);
         CHECK(air_hint_checked && air_shot.admissible && air_shot.publish_eligible && !air_shot.validity.spin,
               "Airborne shot must keep -24.5 deg rejected under default [-24,+108] deg Z-range");
+        V2ShotPipelineConfig mic_cfg{};
+        mic_cfg.is_putt_mode = true;
+        air_hint_checked = false;
+        const auto mic_air = ProcessJoinedShotBundle(ab, rig, ad0, ad1, mic_cfg, air_cb);
+        CHECK(air_hint_checked && !mic_air.validity.spin, "Mic trigger alone must not relax the airborne spin prior");
 
         // Control: kAmbiguousRollVsFlight slow (< 5 m/s) widens to 55 deg, while >= 5 m/s keeps 24 deg!
         for (const double ambig_v : {3.5, 6.0}) {
@@ -12379,6 +12447,2144 @@ void TestMultiFrameShotHistoryCompositeAndTimingLog() {
     CHECK(ctrl.ShotsPublished() == 3 && ctrl.PendingPublishCount() == 0, "Restore pending publishes without losing shots");
 }
 
+// ---------------------------------------------------------------------------
+// 42. SW v1.86 A3-C4: Pass-2 C4 Stereo-Agreed Resolves Pass-1 Conflict (Solo Stays Blocked)
+// ---------------------------------------------------------------------------
+void TestV186A3C4ConflictResolution() {
+    StereoRigCalibration rig{};
+    rig.cam0.fx = rig.cam0.fy = 1235.0;
+    rig.cam0.cx = 800.0;
+    rig.cam0.cy = 500.0;
+    rig.cam0.width = 1600;
+    rig.cam0.height = 1000;
+    rig.cam0.validated = true;
+    rig.cam1 = rig.cam0;
+    rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+    rig.t_world_cam0 = {0.0, -0.45, 0.12};
+    rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+    rig.t_10 = {0.0, 0.20, 0.0};
+    rig.world_registered = true;
+
+    const Mat3d R_w0 = rig.R_world_from_cam0;
+    const Mat3d R_w1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+    const Mat3d R_c0_w = MatTranspose(R_w0);
+
+    // Build 3-pulse stereo ballistic shot (dt = 1.5 ms, 2.0 ms — non-aliased)
+    const Vec3d p0_w = {-0.05, 0.0, 0.05};
+    const Vec3d v0_w = {25.0, 0.0, 8.0};
+    const std::vector<double> t_us = {0.0, 1500.0, 3500.0};
+
+    JoinedShotBundle jb{};
+    jb.outcome = JoinOutcome::kJoinedClean;
+    jb.generation = 1;
+    jb.event_key = "v186:a3c4";
+    jb.trigger_kind = TriggerKind::kDetected;
+    jb.strobe_mode = StrobeMode::kLive;
+    jb.publish_eligible = true;
+    BoardShotReport rep = MakeCleanReport(0x186u, 1u, StrobeMode::kLive, TriggerKind::kDetected);
+    rep.frame_count = 1;
+    rep.strobe_frames = 1;
+    rep.scheduled_pulses.clear();
+    std::vector<BallDetection2D> det0, det1;
+    std::vector<Vec3d> p_cam0, p_cam1;
+    for (size_t k = 0; k < t_us.size(); ++k) {
+        const double ts = t_us[k] * 1e-6;
+        rep.scheduled_pulses.push_back(ScheduledPulse{static_cast<uint8_t>(k), t_us[k], 20.0, true, 0u});
+        const Vec3d pw = {
+            p0_w[0] + v0_w[0] * ts,
+            p0_w[1] + v0_w[1] * ts,
+            p0_w[2] + v0_w[2] * ts - 0.5 * 9.80665 * ts * ts,
+        };
+        const Vec3d pc0 = MatMulVec(R_c0_w, {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+        const Vec3d R10_pc0 = MatMulVec(rig.R_10, pc0);
+        const Vec3d pc1 = {R10_pc0[0] + rig.t_10[0], R10_pc0[1] + rig.t_10[1], R10_pc0[2] + rig.t_10[2]};
+        p_cam0.push_back(pc0);
+        p_cam1.push_back(pc1);
+
+        auto mk_det = [&](const CameraIntrinsics& cam, const Vec3d& pc) {
+            const Vec2d uv = ProjectDistortedPixel(cam, pc);
+            BallDetection2D d{};
+            d.cx_px = uv[0];
+            d.cy_px = uv[1];
+            d.radius_px = cam.fx * 0.021335 / pc[2];
+            d.confidence = 0.95f;
+            d.texture_score = 0.8;
+            d.blur_px = 2.0;
+            d.frame_index = 0;
+            return d;
+        };
+        det0.push_back(mk_det(rig.cam0, pc0));
+        det1.push_back(mk_det(rig.cam1, pc1));
+    }
+    jb.report = rep;
+
+    auto make_R_mid_for_world_omega = [&](CameraRole role, size_t i, size_t j, double back_rpm) {
+        const double dt_s = (t_us[j] - t_us[i]) * 1e-6;
+        // World backspin axis for +X flight (+Z up): v_hat x up = (1,0,0) x (0,0,1) = (0, -1, 0)
+        const double omega_rad = back_rpm * (2.0 * kPi / 60.0);
+        const Mat3d R_w = RodriguesExp({0.0, -omega_rad * dt_s, 0.0});
+        const Mat3d R_wc = (role == CameraRole::kCam0) ? R_w0 : R_w1;
+        const Vec3d p1 = (role == CameraRole::kCam0) ? p_cam0[i] : p_cam1[i];
+        const Vec3d p2 = (role == CameraRole::kCam0) ? p_cam0[j] : p_cam1[j];
+        const Mat3d R_wm = MatMul(R_wc, BuildCameraFromMidSpinBasis(p1, p2));
+        return MatMul(MatMul(MatTranspose(R_wm), R_w), R_wm);
+    };
+
+    // Pass-1 creates a huge stereo disagreement on both pairs (CAM0=1000 RPM vs CAM1=6000 RPM).
+    SameCameraSpinPredictFn pass1_conflict_fn = [&](CameraRole role,
+                                                    const BallDetection2D& d1,
+                                                    const BallDetection2D& d2,
+                                                    const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+        const size_t i = (std::abs(d1.cx_px - det0[0].cx_px) < 15.0) ? 0u : 1u;
+        const size_t j = i + 1u;
+        (void)d2;
+        SpinPredictionOutput sp{};
+        sp.ok = true;
+        sp.match_score = 0.72f;
+        sp.R_mid = make_R_mid_for_world_omega(role, i, j, (role == CameraRole::kCam0) ? 1000.0 : 6000.0);
+        return sp;
+    };
+
+    V2ShotPipelineConfig pcfg{};
+    pcfg.flight_dir_horiz_world = {1.0, 0.0, 0.0};
+
+    // (a) Pass-1 conflict + Pass-2 C4 stereo agreement (both cameras agree on 2500 RPM) -> resolves PASS2_C4_STEREO_AGREED!
+    SameCameraSpinWidePredictFn c4_stereo_agree_fn = [&](CameraRole role,
+                                                         const BallDetection2D& d1,
+                                                         const BallDetection2D&,
+                                                         const Vec3d&, const Vec3d&,
+                                                         const Mat3d*) -> SpinPredictionOutput {
+        const size_t i = (std::abs(d1.cx_px - det0[0].cx_px) < 15.0) ? 0u : 1u;
+        SpinPredictionOutput sp{};
+        sp.ok = true;
+        sp.match_score = 0.76f;
+        sp.peak_margin = 0.22f;
+        sp.distinct_competitors_evaluated = 8;
+        sp.R_mid = make_R_mid_for_world_omega(role, i, i + 1u, 2500.0);
+        return sp;
+    };
+    const V2ProcessedShot resolved = ProcessJoinedShotBundle(
+        jb, rig, det0, det1, pcfg, pass1_conflict_fn, {}, c4_stereo_agree_fn);
+    CHECK(resolved.admissible && resolved.validity.spin && resolved.back_spin_rpm.has_value(),
+          "A3-C4 stereo agreement must resolve Pass-1 conflict");
+    CHECK(resolved.spin_source == "PASS2_C4_STEREO_AGREED",
+          "Expected PASS2_C4_STEREO_AGREED, got: " + resolved.spin_source);
+    CHECK_NEAR(static_cast<double>(*resolved.back_spin_rpm), 2500.0, 15.0, "Resolved backspin RPM");
+    CHECK(resolved.spin_stereo_diff_3d_rpm.has_value() && *resolved.spin_stereo_diff_3d_rpm < 5.0,
+          "Resolved stereo diff must be near zero");
+
+    V2ShotPipelineConfig putter = pcfg;
+    putter.is_putt_mode = true;
+    SameCameraSpinPredictFn wedge = [&](CameraRole role, const BallDetection2D& a, const BallDetection2D&,
+                                         const Vec3d&, const Vec3d&) {
+        const size_t i = std::abs(a.cx_px - det0[0].cx_px) < 15.0 ? 0u : 1u;
+        SpinPredictionOutput sp{};
+        sp.ok = true;
+        sp.match_score = 0.85f;
+        sp.R_mid = make_R_mid_for_world_omega(role, i, i + 1u, 3500.0);
+        return sp;
+    };
+    CHECK(ProcessJoinedShotBundle(jb, rig, det0, det1, pcfg, wedge).validity.spin &&
+          !ProcessJoinedShotBundle(jb, rig, det0, det1, putter, wedge).validity.spin,
+          "A 3500 RPM airborne wedge is valid in full swing, not putter mode");
+
+    SameCameraSpinWidePredictFn c4_seeded = [&](CameraRole role, const BallDetection2D& a,
+                                                const BallDetection2D& b, const Vec3d& v1,
+                                                const Vec3d& v2, const Mat3d* seed) {
+        if (role == CameraRole::kCam1 && !seed) return SpinPredictionOutput{};
+        auto sp = c4_stereo_agree_fn(role, a, b, v1, v2, seed);
+        if (seed) sp.R_mid = *seed;
+        return sp;
+    };
+    const auto seeded = ProcessJoinedShotBundle(jb, rig, det0, det1, pcfg, pass1_conflict_fn, {}, c4_seeded);
+    CHECK(seeded.validity.spin && seeded.spin_used_peer_seed && seeded.spin_source == "PASS2_C4_STEREO_SEEDED",
+          "A3-C4 must also allow a real peer-seeded stereo lock to resolve a conflict");
+
+    // (b1) Pass-1 conflict + Pass-2 C4 solo-only (only CAM0 locks, CAM1 fails) -> stays WITHHELD_STEREO_DISAGREEMENT!
+    SameCameraSpinWidePredictFn c4_solo_only_fn = [&](CameraRole role,
+                                                      const BallDetection2D& d1,
+                                                      const BallDetection2D&,
+                                                      const Vec3d&, const Vec3d&,
+                                                      const Mat3d*) -> SpinPredictionOutput {
+        const size_t i = (std::abs(d1.cx_px - det0[0].cx_px) < 15.0) ? 0u : 1u;
+        SpinPredictionOutput sp{};
+        if (role == CameraRole::kCam0) {
+            sp.ok = true;
+            sp.match_score = 0.85f;
+            sp.peak_margin = 0.30f;
+            sp.distinct_competitors_evaluated = 8;
+            sp.R_mid = make_R_mid_for_world_omega(role, i, i + 1u, 2500.0);
+        }
+        return sp;
+    };
+    const V2ProcessedShot withheld_b1 = ProcessJoinedShotBundle(
+        jb, rig, det0, det1, pcfg, pass1_conflict_fn, {}, c4_solo_only_fn);
+    CHECK(!withheld_b1.validity.spin && withheld_b1.spin_source == "WITHHELD_STEREO_DISAGREEMENT",
+          "A3-C4 must NEVER accept solo C4 on Pass-1 conflict (got: " + withheld_b1.spin_source + ")");
+    CHECK(withheld_b1.spin_stereo_diff_3d_rpm.has_value() && *withheld_b1.spin_stereo_diff_3d_rpm > 4500.0,
+          "Pass-1 conflict diff must be preserved when C4 finds no stereo agreement");
+
+    // (b2) Pass-1 conflict on pair 0->1 + only CAM0 passes pre-gates on pair 1->2 -> solo pair 1->2 never evaluated
+    auto det1_clip = det1;
+    det1_clip[2].clipped = true;  // Pair 1->2 becomes solo-only in Stage C
+    SameCameraSpinPredictFn pass1_conflict_p01_only_fn = [&](CameraRole role,
+                                                             const BallDetection2D& d1,
+                                                             const BallDetection2D& d2,
+                                                             const Vec3d&, const Vec3d&) -> SpinPredictionOutput {
+        (void)d2;
+        if (std::abs(d1.cx_px - det0[0].cx_px) >= 15.0) return SpinPredictionOutput{};
+        SpinPredictionOutput sp{};
+        sp.ok = true;
+        sp.match_score = 0.72f;
+        sp.R_mid = make_R_mid_for_world_omega(role, 0u, 1u, (role == CameraRole::kCam0) ? 1000.0 : 6000.0);
+        return sp;
+    };
+    int c4_pair12_calls = 0;
+    SameCameraSpinWidePredictFn c4_spy_fn = [&](CameraRole role,
+                                                const BallDetection2D& d1,
+                                                const BallDetection2D&,
+                                                const Vec3d&, const Vec3d&,
+                                                const Mat3d*) -> SpinPredictionOutput {
+        const bool is_pair12 = std::abs(d1.cx_px - det0[1].cx_px) < 15.0;
+        if (is_pair12) ++c4_pair12_calls;
+        (void)role;
+        return SpinPredictionOutput{};  // Pair 0->1 fails to agree
+    };
+    const V2ProcessedShot withheld_b2 = ProcessJoinedShotBundle(
+        jb, rig, det0, det1_clip, pcfg, pass1_conflict_p01_only_fn, {}, c4_spy_fn);
+    CHECK(c4_pair12_calls == 0 && !withheld_b2.validity.spin &&
+          withheld_b2.spin_source == "WITHHELD_STEREO_DISAGREEMENT",
+          "Solo C4 pair must be completely skipped when have_conflict is true (got: " + withheld_b2.spin_source + ")");
+}
+
+// ---------------------------------------------------------------------------
+// 43. SW v1.86 Hardened st>=3 Classical strobe_bg Detector & Hybrid Fallback
+// ---------------------------------------------------------------------------
+void TestV186ClassicalStrobeBgAndHybridFallback() {
+    auto pack_y12p = [](const std::vector<uint16_t>& img, uint32_t w, uint32_t h) {
+        const size_t row_bytes = (static_cast<size_t>(w) * 3u) / 2u;
+        std::vector<uint8_t> out(row_bytes * static_cast<size_t>(h), 0u);
+        for (uint32_t y = 0; y < h; ++y) {
+            uint8_t* dst = out.data() + static_cast<size_t>(y) * row_bytes;
+            const uint16_t* src = img.data() + static_cast<size_t>(y) * w;
+            for (uint32_t x = 0; x < w; x += 2u) {
+                const uint16_t r0 = std::min<uint16_t>(src[x], 4095u);
+                const uint16_t r1 = std::min<uint16_t>(src[x + 1u], 4095u);
+                dst[0] = static_cast<uint8_t>(r0 >> 4);
+                dst[1] = static_cast<uint8_t>(r1 >> 4);
+                dst[2] = static_cast<uint8_t>((r0 & 0x0Fu) | ((r1 & 0x0Fu) << 4));
+                dst += 3;
+            }
+        }
+        return out;
+    };
+
+    auto make_raw12_frame = [&](CameraRole role, uint32_t w, uint32_t h, const std::vector<uint16_t>& img,
+                                uint32_t seq, int64_t ts_ns) {
+        RawFrame f{};
+        f.role = role;
+        f.width = w;
+        f.height = h;
+        f.bytes_per_line = w;
+        f.bytes_used = w * h;
+        f.format = CapturePixelFormat::kGrey8;
+        f.bit_depth = 12;
+        f.is_linear = true;
+        f.pedestal12 = 64;
+        f.digital_gain = 8;
+        f.sequence = seq;
+        f.timestamp_monotonic_ns = ts_ns;
+        f.valid = true;
+        f.raw12_tight = pack_y12p(img, w, h);
+        f.data.resize(static_cast<size_t>(w) * static_cast<size_t>(h), 0u);
+        for (size_t i = 0; i < f.data.size(); ++i) {
+            const int v = (static_cast<int>(img[i]) - 64) * 8 / 16;
+            f.data[i] = static_cast<uint8_t>(std::clamp(v, 0, 255));
+        }
+        return f;
+    };
+
+    // These production primitives do not require the OpenCV SDK.
+    {
+        std::vector<ClassicalDetectTimings::IntervalMs> tasks{{8, 10}, {2, 6}, {3, 4}, {1, 5}};
+        CHECK_NEAR(ClassicalDetectTimings::ActiveWallMs(tasks), 7.0, 1e-9,
+                   "Parallel Stage-1 wall time is [1,6] + [8,10], not summed worker durations");
+
+        std::vector<uint16_t> pixels(64u * 64u, 200u);
+        pixels[32u * 64u + 32u] = 3900u;
+        auto frame = make_raw12_frame(CameraRole::kCam0, 64u, 64u, pixels, 1u, 1000);
+        auto bg = frame;  // Identical background erases the clipped tap without a pre-subtraction mask.
+        for (bool grey : {false, true}) {
+            if (grey) {
+                frame.raw12_tight.clear();
+                bg.raw12_tight.clear();
+                frame.data[32u * 64u + 32u] = 252u;
+            }
+            int side = 0;
+            float radius = 0.0f, threshold = 0.0f;
+            std::vector<float> crop;
+            CHECK(ExtractSquareBallCropLinearWithSat(frame, &bg, 1.0, 32.25, 32.25, 12.0,
+                                                     side, radius, threshold, crop),
+                  "Saturation boundary crop failed");
+            for (int y = 0; y < side; ++y) {
+                for (int x = 0; x < side; ++x) {
+                    // Pixel centers sample at 32.25 + (i + 0.5 - side/2);
+                    // 31.75 and 32.75 are the two footprints containing 32.
+                    const bool touches = (x == side / 2 - 1 || x == side / 2) &&
+                                         (y == side / 2 - 1 || y == side / 2);
+                    CHECK((crop[static_cast<size_t>(y * side + x)] >= threshold) == touches,
+                          "Exactly the four bilinear taps must preserve pre-subtraction saturation");
+                }
+            }
+        }
+    }
+
+    // 1) Eligibility gate CanRunClassicalStrobeBg: st>=2 with BG and RAW12.
+    {
+        const std::vector<uint16_t> flat(64u * 64u, 80u);
+        auto make_bundle = [&](uint8_t n_strobe, bool with_bg, bool with_raw12) {
+            JoinedShotBundle jb{};
+            BoardShotReport rep = MakeCleanReport(0x186u, 10u, StrobeMode::kLive, TriggerKind::kDetected);
+            rep.strobe_frames = n_strobe;
+            rep.frame_count = static_cast<uint8_t>(n_strobe + (with_bg ? 1u : 0u));
+            if (with_bg) {
+                rep.frame_flags = kShotFrameFlagHasBg;
+                rep.bg_frame_index = n_strobe;
+            }
+            rep.scheduled_pulses.clear();
+            for (uint8_t k = 0; k < n_strobe; ++k) {
+                rep.scheduled_pulses.push_back(ScheduledPulse{k, static_cast<double>(k) * 8350.0, 15.0, true, k});
+            }
+            jb.report = rep;
+            for (uint8_t k = 0; k < rep.frame_count; ++k) {
+                RawFrame f0 = make_raw12_frame(CameraRole::kCam0, 64u, 64u, flat, 1u + k, 1000LL + k);
+                RawFrame f1 = make_raw12_frame(CameraRole::kCam1, 64u, 64u, flat, 1u + k, 1000LL + k);
+                if (!with_raw12) {
+                    f0.raw12_tight.clear();
+                    f1.raw12_tight.clear();
+                }
+                jb.cam0_frames.push_back(std::move(f0));
+                jb.cam1_frames.push_back(std::move(f1));
+            }
+            return jb;
+        };
+        CHECK(!CanRunClassicalStrobeBg(make_bundle(1u, true, true)), "st==1 single-frame MUST stay on YOLO26");
+        CHECK(CanRunClassicalStrobeBg(make_bundle(2u, true, true)), "Track 4: st==2 + BG + RAW12 must be eligible");
+        auto inconsistent = make_bundle(3u, true, true);
+        inconsistent.report->strobe_frames = 2u;
+        CHECK(!CanRunClassicalStrobeBg(inconsistent), "A third pulse index cannot override a two-frame report");
+        auto truncated_bg = make_bundle(3u, true, true);
+        truncated_bg.cam1_frames.back().raw12_tight.pop_back();
+        CHECK(!CanRunClassicalStrobeBg(truncated_bg), "A single truncated background must disable classical");
+        CHECK(!CanRunClassicalStrobeBg(make_bundle(3u, false, true)), "Missing BG frame must disable classical");
+        CHECK(!CanRunClassicalStrobeBg(make_bundle(3u, true, false)), "Missing RAW12 must disable classical");
+        CHECK(CanRunClassicalStrobeBg(make_bundle(3u, true, true)), "st==3 + BG + RAW12 must be eligible");
+    }
+
+    // 2) Session Hybrid dispatch + automatic YOLO26 fallback when classical finds < 2 stereo frames
+    {
+        auto v4l2_ptr = std::make_unique<FakeV4L2Ops>();
+        auto* v4l2 = v4l2_ptr.get();
+        V4L2Mira220Backend be(std::move(v4l2_ptr), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+        PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "f0", true};
+        PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "f1", true};
+        std::string err;
+        CHECK(be.OpenAndCommission(c0, c1, err), err);
+        be.SetShotAnalogueGain(8);
+        be.SetRetainRaw12(true);
+
+        FakeBoardClient board;
+        board.fw_version_str = "1.86";
+        board.ticket_session = 0x1860u;
+        board.live_applied_beam_duty_pct = 25;
+
+        StereoRigCalibration rig{};
+        rig.cam0 = {1600, 1400, 1235.0, 1235.0, 800.0, 700.0, {}, true};
+        rig.cam1 = rig.cam0;
+        rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+        rig.t_world_cam0 = {0.0, -0.45, 0.12};
+        rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+        rig.t_10 = {0.0, 0.20, 0.0};
+        rig.world_registered = true;
+
+        const Mat3d R_c0_w = MatTranspose(rig.R_world_from_cam0);
+        auto proj_ball = [&](CameraRole role, const Vec3d& pw, uint8_t fi) {
+            const Vec3d pc0 = MatMulVec(
+                R_c0_w, {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+            Vec3d pc = pc0;
+            if (role == CameraRole::kCam1) {
+                const Vec3d r10 = MatMulVec(rig.R_10, pc0);
+                pc = {r10[0] + rig.t_10[0], r10[1] + rig.t_10[1], r10[2] + rig.t_10[2]};
+            }
+            const auto& cam = (role == CameraRole::kCam0) ? rig.cam0 : rig.cam1;
+            const Vec2d uv = ProjectDistortedPixel(cam, pc);
+            BallDetection2D b{};
+            b.cx_px = uv[0];
+            b.cy_px = uv[1];
+            b.radius_px = cam.fx * 0.021335 / pc[2];
+            b.confidence = 0.92f;
+            b.frame_index = fi;
+            return b;
+        };
+        // Valid 3-point moving ball trajectory (v ~= 12 m/s along +X, VLA ~= 15 deg, dt = 8.35 ms)
+        const std::vector<Vec3d> valid_traj = {
+            {-0.10, 0.0, 0.060},
+            { 0.00, 0.0, 0.086},
+            { 0.10, 0.0, 0.111},
+        };
+        // Realistic PIV multi-pulse f0 trajectory (2 pulses in f0 @ 0 & 2500 us, f1 @ 8350 us, f2 @ 16700 us):
+        // Missing one f0 ball + f2 degrades classical to admissible=1, publish_eligible=0, matched_3d=2
+        // (STEREO_2BALL_ANGLES_ONLY), while YOLO recovers all 4 points!
+        auto piv_pos_at_us = [](double t_us) -> Vec3d {
+            const double t = t_us * 1e-6;
+            constexpr double vx = 14.0;
+            constexpr double vz = 3.8;
+            return Vec3d{-0.11 + vx * t, 0.0, 0.055 + vz * t - 0.5 * 9.80665 * t * t};
+        };
+        const std::vector<ScheduledPulse> piv_double_f0_pulses = {
+            {0,     0.0, 15.0, true, 0u},
+            {1,  2500.0, 15.0, true, 0u},
+            {2,  8350.0, 15.0, true, 1u},
+            {3, 16700.0, 15.0, true, 2u},
+        };
+
+        int64_t clk_ms = 5000;
+        BoardV4SessionConfig scfg{};
+        scfg.mode = SessionMode::kLive;
+        scfg.ready_gate.SetMode(ReadyGateMode::kMatMarkBypass);
+        scfg.pipeline_cfg.enable_classical_strobe_bg = true;
+        scfg.joiner_cfg.join_deadline_ms = 200;
+        scfg.joiner_cfg.poll_step_ms = 10;
+
+        enum class HybridCase {
+            kClassicalValid3,
+            kClassicalOnly1Stereo,
+            kClassical3NonEpipolarYoloValid,
+            kClassicalDegraded2BallYoloValid,
+            kClassicalInadmissibleYoloAlsoEmpty,
+            kSt2DirectYolo,
+            kSt2SteepDownwardYoloEmpty,
+        };
+        HybridCase hcase = HybridCase::kClassicalValid3;
+        int classical_calls = 0;
+        int yolo_calls = 0;
+        int raw_bg_calls = 0;
+        double stage1_ms = 0.0;
+        int save_images_order = 0;
+        int publish_order = 0;
+        int save_post_order = 0;
+        int order_tick = 0;
+        std::vector<uint8_t> last_saved_frames;
+        std::vector<uint8_t> last_saved_post_frames;
+        std::vector<std::string> info_logs;
+
+        BoardV4SessionHooks hooks{};
+        hooks.take_stage1_refine_ms = [&]() { return std::exchange(stage1_ms, 0.0); };
+        hooks.log = [&](const std::string& lvl, const std::string& msg) {
+            if (lvl == "info") info_logs.push_back(msg);
+        };
+        hooks.save_images = [&](const JoinedShotBundle&, const std::vector<uint8_t>& ball_frames) {
+            save_images_order = ++order_tick;
+            last_saved_frames = ball_frames;
+            std::vector<std::string> names;
+            for (uint8_t fi : ball_frames) {
+                names.push_back("f" + std::to_string(fi) + ".jpg");
+            }
+            return names;
+        };
+        hooks.publish_result = [&](const V2ProcessedShot&, const std::string&) {
+            publish_order = ++order_tick;
+            return true;
+        };
+        hooks.save_images_post_publish = [&](const JoinedShotBundle&, const std::vector<uint8_t>& ball_frames) {
+            save_post_order = ++order_tick;
+            last_saved_post_frames = ball_frames;
+        };
+        hooks.detect_balls_classical = [&](const JoinedShotBundle&, const JoinedShotBundle&,
+                                           std::vector<BallDetection2D>& d0,
+                                           std::vector<BallDetection2D>& d1) {
+            ++classical_calls;
+            stage1_ms += 2.0;
+            if (hcase == HybridCase::kClassicalValid3) {
+                for (size_t f = 0; f < 3u; ++f) {
+                    d0.push_back(proj_ball(CameraRole::kCam0, valid_traj[f], static_cast<uint8_t>(f)));
+                    d1.push_back(proj_ball(CameraRole::kCam1, valid_traj[f], static_cast<uint8_t>(f)));
+                }
+            } else if (hcase == HybridCase::kClassicalOnly1Stereo) {
+                d0.push_back(proj_ball(CameraRole::kCam0, valid_traj[0], 0u));
+                d1.push_back(proj_ball(CameraRole::kCam1, valid_traj[0], 0u));
+            } else if (hcase == HybridCase::kClassical3NonEpipolarYoloValid ||
+                       hcase == HybridCase::kClassicalInadmissibleYoloAlsoEmpty) {
+                // >=2 stereo frame indices (f0, f1), non-epipolar AND zero displacement -> fails both stereo and mono (!admissible)!
+                for (uint8_t f : {uint8_t{0u}, uint8_t{1u}}) {
+                    BallDetection2D bad{};
+                    bad.cx_px = 600.0;
+                    bad.cy_px = 500.0;
+                    bad.radius_px = 55.0;
+                    bad.confidence = 0.9f;
+                    bad.frame_index = f;
+                    d0.push_back(bad);
+                    d1.push_back(bad);
+                }
+            } else if (hcase == HybridCase::kClassicalDegraded2BallYoloValid) {
+                // 2 valid stereo points (1 in f0 + 1 in f1) on a double-pulse-f0 schedule ->
+                // timing-ambiguous STEREO_2BALL_ANGLES_ONLY (admissible=1, publish_eligible=0, matched_3d=2)!
+                d0.push_back(proj_ball(CameraRole::kCam0, piv_pos_at_us(piv_double_f0_pulses[0].NominalMidpointUs()), 0u));
+                d1.push_back(proj_ball(CameraRole::kCam1, piv_pos_at_us(piv_double_f0_pulses[0].NominalMidpointUs()), 0u));
+                d0.push_back(proj_ball(CameraRole::kCam0, piv_pos_at_us(piv_double_f0_pulses[2].NominalMidpointUs()), 1u));
+                d1.push_back(proj_ball(CameraRole::kCam1, piv_pos_at_us(piv_double_f0_pulses[2].NominalMidpointUs()), 1u));
+            } else if (hcase == HybridCase::kSt2SteepDownwardYoloEmpty) {
+                // T4-R1-04: st==2 steep downward trajectory (VLA ~= -6 deg < -4 deg) across 3 pulses
+                // in f0/f1 (vx = 25 m/s, vz = -2.65 m/s at dt = 0, 2500, 8350 us) while YOLO returns empty.
+                const double ts_us[3] = {0.0, 2500.0, 8350.0};
+                const uint8_t fis[3]  = {0u, 0u, 1u};
+                for (int k = 0; k < 3; ++k) {
+                    const double t = ts_us[k] * 1e-6;
+                    const Vec3d pw{-0.10 + 25.0 * t, 0.0, 0.14 - 2.65 * t - 0.5 * 9.80665 * t * t};
+                    d0.push_back(proj_ball(CameraRole::kCam0, pw, fis[k]));
+                    d1.push_back(proj_ball(CameraRole::kCam1, pw, fis[k]));
+                }
+            }
+            return true;
+        };
+        hooks.detect_balls = [&](CameraRole role, const RawFrame& frame) {
+            ++yolo_calls;
+            stage1_ms += 0.5;
+            const uint8_t fi = static_cast<uint8_t>((frame.sequence - 100u) % 4u);
+            if (hcase == HybridCase::kClassical3NonEpipolarYoloValid) {
+                if (fi < valid_traj.size()) {
+                    return std::vector<BallDetection2D>{proj_ball(role, valid_traj[fi], fi)};
+                }
+            } else if (hcase == HybridCase::kClassicalDegraded2BallYoloValid) {
+                std::vector<BallDetection2D> out;
+                for (const auto& p : piv_double_f0_pulses) {
+                    if (p.frame_index == fi) {
+                        out.push_back(proj_ball(role, piv_pos_at_us(p.NominalMidpointUs()), fi));
+                    }
+                }
+                return out;
+            }
+            return std::vector<BallDetection2D>{};
+        };
+        hooks.detect_balls_with_bg = [&](CameraRole role, const RawFrame& work, const RawFrame& raw,
+                                         const RawFrame& bg, double scale) {
+            const uint32_t fi = (raw.sequence - 100u) % 4u;
+            CHECK(&work != &raw && work.sequence == raw.sequence && raw.role == role &&
+                  bg.role == role && bg.sequence > raw.sequence && HasValidRaw12(raw) && HasValidRaw12(bg),
+                  "YOLO fallback must retain the original strobe and background for Stage 1");
+            CHECK_NEAR(scale, fi == 0u ? 0.25 : 1.0, 1e-9, "Live YOLO Stage-1 exposure ratio mismatch");
+            ++raw_bg_calls;
+            return hooks.detect_balls(role, work);
+        };
+
+        BoardV4SessionController ctrl(be, board, rig, scfg, hooks, [&]() { clk_ms += 10; return clk_ms; });
+        CHECK(ctrl.Start(err), err);
+
+        uint32_t next_seq = 100u;
+        uint32_t shot_seq = 1u;
+        auto run_burst = [&](uint8_t n_strobe, bool double_f0_piv = false,
+                             BoardV4SessionController* other = nullptr) -> SessionStepReport {
+            info_logs.clear();
+            save_images_order = publish_order = save_post_order = 0;
+            last_saved_frames.clear();
+            last_saved_post_frames.clear();
+            clk_ms += 3000;
+            board.arm_ack_ns = (clk_ms + 50) * 1000000LL;
+            const uint32_t burst_base_seq = next_seq;
+            board.on_arm = [&](bool, uint32_t) {
+                const int64_t t0_ns = board.arm_ack_ns + 5000000LL;
+                const uint8_t total_f = static_cast<uint8_t>(n_strobe + 1u);
+                for (uint8_t k = 0; k < total_f; ++k) {
+                    const uint32_t seq_k = burst_base_seq + k;
+                    auto m0 = MakeValidMeta(seq_k, t0_ns + k * 8350000LL, CapturePixelFormat::kRaw12P);
+                    auto m1 = MakeValidMeta(seq_k, t0_ns + k * 8350000LL + 10000LL, CapturePixelFormat::kRaw12P);
+                    v4l2->queues["/dev/video8"].push_back(m0);
+                    v4l2->queues["/dev/video0"].push_back(m1);
+                }
+                next_seq = burst_base_seq + 4u;  // keep % 4u aligned with frame_index k
+                BoardShotReport r = MakeCleanReport(board.ticket_session, shot_seq++, StrobeMode::kLive, TriggerKind::kDetected);
+                r.frame_count = total_f;
+                r.strobe_frames = n_strobe;
+                r.hold0_us = 2000u;
+                r.hold_rest_us = 8000u;
+                r.frame_flags = kShotFrameFlagHasBg;
+                r.bg_frame_index = n_strobe;
+                r.scheduled_pulses.clear();
+                if (double_f0_piv) {
+                    for (const auto& sp : piv_double_f0_pulses) {
+                        if (sp.frame_index < n_strobe) r.scheduled_pulses.push_back(sp);
+                    }
+                } else {
+                    for (uint8_t k = 0; k < n_strobe; ++k) {
+                        r.scheduled_pulses.push_back(ScheduledPulse{k, k * 8350.0, 15.0, true, k});
+                    }
+                }
+                board.reports.push_back(r);
+                board.mcu_armed = false;
+            };
+            const auto rep = (other ? *other : ctrl).StepOnce();
+            CHECK(rep.join_outcome == JoinOutcome::kJoinedClean, "Expected clean join: " + rep.detail);
+            return rep;
+        };
+
+        // 2a: st==3 with clean admissible+publishable classical solve -> classical only, 0 YOLO calls!
+        hcase = HybridCase::kClassicalValid3;
+        const auto rep2a = run_burst(3u);
+        CHECK(classical_calls == 1 && yolo_calls == 0 && rep2a.processed_shot.has_value() &&
+              rep2a.processed_shot->admissible && rep2a.processed_shot->publish_eligible,
+              "st==3 with clean classical solve must not invoke YOLO");
+
+        // 2b: st==3 with only 1 classical stereo frame -> pre-pipeline YOLO26 fallback (6 cam-frames) + log!
+        hcase = HybridCase::kClassicalOnly1Stereo;
+        run_burst(3u);
+        CHECK(classical_calls == 2 && yolo_calls == 6, "st==3 with <2 stereo frames must fall back to YOLO26");
+        bool saw_fb_log = false;
+        for (const auto& l : info_logs) {
+            if (l.find("falling back to YOLO26") != std::string::npos) saw_fb_log = true;
+        }
+        CHECK(saw_fb_log, "Fallback to YOLO26 must be logged");
+
+        // 2c: Fix C post-pipeline fallback on inadmissible classical (>=2 stereo frames fail RunV2ShotPipeline):
+        //     YOLO recovers 3 points, is promoted, and Shot History filenames list YOLO's winning frames {0,1,2}
+        //     strictly BEFORE publish_result (while post-publish JPEG encoding runs AFTER publish_result)!
+        hcase = HybridCase::kClassical3NonEpipolarYoloValid;
+        const auto rep2c = run_burst(3u);
+        CHECK(classical_calls == 3 && yolo_calls == 12,
+              "Fix C: inadmissible classical (>=2 stereo frames) must trigger post-pipeline YOLO fallback");
+        CHECK(raw_bg_calls == 12, "Both pre- and post-pipeline fallbacks must preserve raw saturation");
+        CHECK(rep2c.processed_shot.has_value() && rep2c.processed_shot->admissible &&
+              rep2c.processed_shot->publish_eligible && rep2c.processed_shot->matched_stereo_points == 3u,
+              "Fix C: strictly better YOLO result must be promoted");
+        CHECK((last_saved_frames == std::vector<uint8_t>{0u, 1u, 2u}) &&
+              (last_saved_post_frames == std::vector<uint8_t>{0u, 1u, 2u}) &&
+              (rep2c.processed_shot->images == std::vector<std::string>{"f0.jpg", "f1.jpg", "f2.jpg"}),
+              "Fix C: Shot History filenames must reflect promoted YOLO ball frames {0,1,2}, not classical {0,1}");
+        CHECK(save_images_order > 0 && save_images_order < publish_order && publish_order < save_post_order,
+              "Fix C: save_images must run AFTER fallback and BEFORE publish_result; post-publish strictly AFTER");
+
+        // 2d: Fix C post-pipeline fallback on degraded 2-ball (!publish_eligible && matched_stereo_points < 3):
+        //     YOLO recovers all 4 points + speed -> strictly promoted and published!
+        hcase = HybridCase::kClassicalDegraded2BallYoloValid;
+        const auto rep2d = run_burst(3u, /*double_f0_piv=*/true);
+        CHECK(std::any_of(info_logs.begin(), info_logs.end(), [](const std::string& line) {
+                  return line.find("post-pipeline fallback triggered (admissible=1 publish_eligible=0 matched_3d=2)") !=
+                         std::string::npos;
+              }), "Fix C: the degraded fixture must exercise the admissible two-point branch, not !admissible");
+        CHECK(classical_calls == 4 && yolo_calls == 18,
+              "Fix C: degraded 2-ball on st>=3 must trigger post-pipeline YOLO fallback");
+        CHECK(rep2d.processed_shot.has_value() && rep2d.processed_shot->admissible &&
+              rep2d.processed_shot->publish_eligible && rep2d.processed_shot->matched_stereo_points == 4u &&
+              (last_saved_frames == std::vector<uint8_t>{0u, 1u, 2u}),
+              "Fix C: YOLO 4-point publishable result must replace classical 2-ball degradation");
+
+        // 2e: Fix C non-promotion when YOLO does NOT strictly improve outcome -> keeps classical result & frames {0,1}!
+        hcase = HybridCase::kClassicalInadmissibleYoloAlsoEmpty;
+        const auto rep2e = run_burst(3u);
+        CHECK(classical_calls == 5 && yolo_calls == 24 && rep2e.processed_shot.has_value() &&
+              !rep2e.processed_shot->admissible &&
+              (last_saved_frames == std::vector<uint8_t>{0u, 1u}),
+              "Fix C: non-improving YOLO fallback must keep classical result and detections intact");
+        CHECK(std::any_of(info_logs.begin(), info_logs.end(), [](const std::string& line) {
+                  return line.find(" s1_ref_ms=5.0 ") != std::string::npos;
+              }), "Stage-1 timing must include both classical (2 ms) and discarded YOLO (6 x 0.5 ms)");
+
+        // 2f: st==1 -> classical skipped completely (2 cam-frames); st==2 -> classical runs and falls back on empty (4 cam-frames)
+        hcase = HybridCase::kSt2DirectYolo;
+        run_burst(1u);
+        CHECK(classical_calls == 5 && yolo_calls == 26, "st==1 must bypass classical strobe_bg completely");
+        run_burst(2u);
+        CHECK(classical_calls == 6 && yolo_calls == 30, "Track 4: st==2 must dispatch classical and fall back to YOLO when empty");
+
+        // 2f-bis (T4-R1-04): st==2 steep-downward (VLA < -4 deg) classical acceptance with EMPTY YOLO
+        // fallback MUST fail closed (withhold/reject, never publish unconfirmed steep downward shot).
+        hcase = HybridCase::kSt2SteepDownwardYoloEmpty;
+        const auto rep2f_steep = run_burst(2u, /*double_f0_piv=*/true);
+        CHECK(classical_calls == 7 && yolo_calls == 34 &&
+              rep2f_steep.processed_shot.has_value() &&
+              !rep2f_steep.processed_shot->admissible &&
+              !rep2f_steep.processed_shot->publish_eligible,
+              "T4-R1-04: st==2 steep-downward classical shot must fail closed when YOLO fallback is empty");
+
+        ctrl.Stop();
+        scfg.pipeline_cfg.detector_mode = DetectorMode::kClassical;
+        BoardV4SessionController only(be, board, rig, scfg, hooks, [&]() { clk_ms += 10; return clk_ms; });
+        CHECK(only.Start(err), err);
+        hcase = HybridCase::kSt2DirectYolo;
+        const auto unsupported = run_burst(1u, false, &only);
+        CHECK(yolo_calls == 34 && classical_calls == 7 && unsupported.processed_shot &&
+              !unsupported.processed_shot->publish_eligible,
+              "Forced classical must not silently measure YOLO on an ineligible burst");
+        run_burst(2u, false, &only);
+        CHECK(yolo_calls == 34 && classical_calls == 8,
+              "Forced classical must not fall back to YOLO on an empty classical result");
+        only.Stop();
+        be.Close();
+
+        // 2g: v1.86.2 post-pipeline fallback predicate check:
+        //     MAT_ROLLING_VLA_WITHHELD on st >= 3 must trigger YOLO safety net even with >= 3 stereo points,
+        //     while DRY_PASS, TEST_TRIGGER, NO_MOVEMENT, and st == 2 must NOT trigger.
+        {
+            V2ProcessedShot putt_withheld{};
+            putt_withheld.admissible = true;
+            putt_withheld.publish_eligible = false;
+            putt_withheld.matched_stereo_points = 8u;
+            putt_withheld.reason = "MAT_ROLLING_VLA_WITHHELD";
+            CHECK(ShouldAttemptPostPipelineYoloFallback(putt_withheld, 3u),
+                  "v1.86.2: MAT_ROLLING_VLA_WITHHELD (st>=3, matched_3d=8) must attempt post-pipeline YOLO fallback");
+            CHECK(!ShouldAttemptPostPipelineYoloFallback(putt_withheld, 2u),
+                  "v1.86.2: st==2 must not trigger non-publishable post-pipeline fallback");
+
+            for (const char* no_fb_reason : {"DRY_PASS", "TEST_TRIGGER", "NO_MOVEMENT"}) {
+                V2ProcessedShot non_pub{};
+                non_pub.admissible = true;
+                non_pub.publish_eligible = false;
+                non_pub.matched_stereo_points = 8u;
+                non_pub.reason = no_fb_reason;
+                CHECK(!ShouldAttemptPostPipelineYoloFallback(non_pub, 11u),
+                      std::string("v1.86.2: must NOT trigger YOLO fallback on ") + no_fb_reason);
+            }
+
+            // Track 4 st == 2 fail-closed safety net:
+            V2ProcessedShot st2_incomplete{};
+            st2_incomplete.admissible = true;
+            st2_incomplete.publish_eligible = true;
+            st2_incomplete.matched_stereo_points = 4u;
+            st2_incomplete.vla_deg = 12.0;
+            CHECK(ShouldAttemptPostPipelineYoloFallback(st2_incomplete, 2u, 5u),
+                  "Track 4: st==2 with 4/5 matched pulses must trigger YOLO fallback");
+            CHECK(!ShouldAttemptPostPipelineYoloFallback(st2_incomplete, 2u, 4u),
+                  "Track 4: st==2 with complete positive-VLA match must NOT trigger YOLO fallback");
+
+            V2ProcessedShot st2_steep{};
+            st2_steep.admissible = true;
+            st2_steep.publish_eligible = true;
+            st2_steep.matched_stereo_points = 5u;
+            st2_steep.vla_deg = -5.0;
+            CHECK(ShouldAttemptPostPipelineYoloFallback(st2_steep, 2u, 5u),
+                  "Track 4: st==2 steep downward VLA < -4 deg must trigger D001 bounce double-check");
+            V2ProcessedShot yolo_bounce{};
+            yolo_bounce.admissible = false;
+            yolo_bounce.publish_eligible = false;
+            yolo_bounce.trajectory_model = TrajectoryModel::kBounceOrImpulse;
+            CHECK(ShouldPromoteYoloFallbackShot(st2_steep, yolo_bounce, 2u, 5u),
+                  "Track 4: YOLO BOUNCE_OR_IMPULSE must veto steep-downward classical accept");
+
+            V2ProcessedShot yolo_empty{};
+            yolo_empty.admissible = false;
+            yolo_empty.publish_eligible = false;
+            yolo_empty.matched_stereo_points = 0u;
+            CHECK(ShouldPromoteYoloFallbackShot(st2_steep, yolo_empty, 2u, 5u),
+                  "T4-R1-04: empty YOLO fallback must withhold unconfirmed steep-downward st==2 classical accept");
+
+            V2ProcessedShot yolo_2ball{};
+            yolo_2ball.admissible = true;
+            yolo_2ball.publish_eligible = false;
+            yolo_2ball.matched_stereo_points = 2u;
+            CHECK(ShouldPromoteYoloFallbackShot(st2_steep, yolo_2ball, 2u, 5u),
+                  "T4-R1-04: inconclusive 2-ball non-publishable YOLO must withhold steep-downward st==2 accept");
+
+            V2ProcessedShot cls_bounce{};
+            cls_bounce.admissible = false;
+            cls_bounce.publish_eligible = false;
+            cls_bounce.matched_stereo_points = 5u;
+            cls_bounce.trajectory_model = TrajectoryModel::kBounceOrImpulse;
+            CHECK(!ShouldAttemptPostPipelineYoloFallback(cls_bounce, 2u, 5u),
+                  "Track 4: 5-ball classical BOUNCE_OR_IMPULSE on st==2 must skip redundant YOLO fallback");
+            CHECK(ShouldAttemptPostPipelineYoloFallback(cls_bounce, 3u, 5u),
+                  "T4-R1-04: >=4-ball bounce shortcut must NOT alter st>=3 fallback behavior");
+        }
+
+        // 2h (T4-R1-02): Exact baseline residual rounding in SubtractBackgroundFrame on half-integer ties
+        //     (scale = 50 / 11400, bg - ped_bg = 114 -> scale * bd = 0.5; (241 - 240) - 0.5 = +0.5 -> llround = 1 -> 241).
+        {
+            const uint32_t rw = 16u, rh = 8u;
+            std::vector<uint16_t> s_img(rw * rh, 240u);
+            std::vector<uint16_t> b_img(rw * rh, 240u);
+            for (size_t i = 0; i < s_img.size(); ++i) {
+                s_img[i] = static_cast<uint16_t>(240u + (i % 17u));
+                b_img[i] = static_cast<uint16_t>(240u + ((i % 4u == 0u) ? 114u : (i * 37u) % 600u));
+            }
+            s_img[0] = 241u; b_img[0] = 354u;  // (241 - 240) - (50/11400)*114 = 0.5 -> 241, NOT 240!
+            s_img[1] = 242u; b_img[1] = 354u;  // (242 - 240) - 0.5 = 1.5 -> 242, NOT 241!
+            s_img[2] = 240u; b_img[2] = 354u;  // max(0, -0.5) = 0 -> 240
+            RawFrame sf = make_raw12_frame(CameraRole::kCam0, rw, rh, s_img, 1u, 1000LL);
+            RawFrame bf = make_raw12_frame(CameraRole::kCam0, rw, rh, b_img, 2u, 2000LL);
+            sf.pedestal12 = 240;
+            bf.pedestal12 = 240;
+            for (double sc : {50.0 / 11400.0, 881.0 / 8250.0, 1.0, 0.0}) {
+                const RawFrame out = SubtractBackgroundFrame(sf, bf, sc);
+                CHECK(out.raw12_tight.size() == (static_cast<size_t>(rw) * 3u / 2u) * rh,
+                      "T4-R1-02: output RAW12 size");
+                for (uint32_t y = 0; y < rh; ++y) {
+                    const uint8_t* pd = out.raw12_tight.data() + static_cast<size_t>(y) * (rw * 3u / 2u);
+                    for (uint32_t x = 0; x < rw; x += 2u) {
+                        const uint16_t got0 = static_cast<uint16_t>((static_cast<uint16_t>(pd[0]) << 4) | (pd[2] & 0x0Fu));
+                        const uint16_t got1 = static_cast<uint16_t>((static_cast<uint16_t>(pd[1]) << 4) | ((pd[2] >> 4) & 0x0Fu));
+                        auto ref_px = [&](uint16_t f, uint16_t b) {
+                            const double c = std::max(0.0,
+                                (static_cast<double>(f) - 240.0) - sc * std::max(0.0, static_cast<double>(b) - 240.0));
+                            return static_cast<uint16_t>(std::clamp<long long>(std::llround(c) + 240LL, 0, 4095));
+                        };
+                        const uint16_t exp0 = ref_px(s_img[y * rw + x], b_img[y * rw + x]);
+                        const uint16_t exp1 = ref_px(s_img[y * rw + x + 1u], b_img[y * rw + x + 1u]);
+                        CHECK(got0 == exp0 && got1 == exp1,
+                              "T4-R1-02: SubtractBackgroundFrame must be bit-exact with baseline residual rounding");
+                        pd += 3;
+                    }
+                }
+                if (sc == 50.0 / 11400.0) {
+                    const uint8_t* pd = out.raw12_tight.data();
+                    const uint16_t r0 = static_cast<uint16_t>((static_cast<uint16_t>(pd[0]) << 4) | (pd[2] & 0x0Fu));
+                    const uint16_t r1 = static_cast<uint16_t>((static_cast<uint16_t>(pd[1]) << 4) | ((pd[2] >> 4) & 0x0Fu));
+                    CHECK(r0 == 241u && r1 == 242u,
+                          "T4-R1-02: exact 0.5 residual tie at scale=50/11400 must produce 241 and 242");
+                }
+            }
+        }
+
+        // 2i (T4-R1-03): Parallel CAM0 || CAM1 spin exception safety in both Stage A and Stage C
+        //     (throwing callback on either camera must join th1 cleanly and propagate exception, never std::terminate).
+        {
+            JoinedShotBundle ex_jb{};
+            ex_jb.outcome = JoinOutcome::kJoinedClean;
+            ex_jb.trigger_kind = TriggerKind::kDetected;
+            ex_jb.strobe_mode = StrobeMode::kLive;
+            ex_jb.publish_eligible = true;
+            BoardShotReport ex_rep = MakeCleanReport(0x186u, 91u, StrobeMode::kLive, TriggerKind::kDetected);
+            ex_rep.frame_count = 3u;
+            ex_rep.strobe_frames = 3u;
+            ex_rep.scheduled_pulses = {
+                {0,    0.0, 10.0, true, 0u},
+                {1, 2500.0, 10.0, true, 1u},
+                {2, 5000.0, 10.0, true, 2u},
+            };
+            ex_jb.report = ex_rep;
+            std::vector<BallDetection2D> ex_d0, ex_d1;
+            for (int k = 0; k < 3; ++k) {
+                const double t = k * 0.0025;
+                const Vec3d pw{-0.08 + 22.0 * t, 0.0, 0.08 + 4.5 * t - 0.5 * 9.80665 * t * t};
+                auto b0 = proj_ball(CameraRole::kCam0, pw, static_cast<uint8_t>(k));
+                auto b1 = proj_ball(CameraRole::kCam1, pw, static_cast<uint8_t>(k));
+                b0.texture_score = 0.9; b0.blur_px = 1.0;
+                b1.texture_score = 0.9; b1.blur_px = 1.0;
+                ex_d0.push_back(b0);
+                ex_d1.push_back(b1);
+            }
+            V2ShotPipelineConfig ex_pcfg{};
+            ex_pcfg.enable_parallel_cam_spin = true;
+
+            for (CameraRole throw_role : {CameraRole::kCam0, CameraRole::kCam1}) {
+                bool caught_a = false;
+                try {
+                    (void)ProcessJoinedShotBundle(
+                        ex_jb, rig, ex_d0, ex_d1, ex_pcfg,
+                        [&](CameraRole role, const BallDetection2D&, const BallDetection2D&,
+                            const Vec3d&, const Vec3d&, const SpinShotHint&) -> SpinPredictionOutput {
+                            if (role == throw_role) {
+                                throw std::runtime_error("stageA_throw");
+                            }
+                            SpinPredictionOutput sp{};
+                            sp.ok = false;
+                            return sp;
+                        });
+                } catch (const std::runtime_error& e) {
+                    caught_a = (std::string(e.what()) == "stageA_throw");
+                }
+                CHECK(caught_a, "T4-R1-03: Stage A parallel spin must join cleanly and propagate camera exception");
+
+                bool caught_c = false;
+                try {
+                    (void)ProcessJoinedShotBundle(
+                        ex_jb, rig, ex_d0, ex_d1, ex_pcfg,
+                        [](CameraRole, const BallDetection2D&, const BallDetection2D&,
+                           const Vec3d&, const Vec3d&, const SpinShotHint&) -> SpinPredictionOutput {
+                            return SpinPredictionOutput{};  // Force Stage C wide fallback
+                        },
+                        {},
+                        [&](CameraRole role, const BallDetection2D&, const BallDetection2D&,
+                            const Vec3d&, const Vec3d&, const Mat3d*, const SpinShotHint&) -> SpinPredictionOutput {
+                            if (role == throw_role) {
+                                throw std::runtime_error("stageC_throw");
+                            }
+                            return SpinPredictionOutput{};
+                        });
+                } catch (const std::runtime_error& e) {
+                    caught_c = (std::string(e.what()) == "stageC_throw");
+                }
+                CHECK(caught_c, "T4-R1-03: Stage C parallel spin must join cleanly and propagate camera exception");
+            }
+        }
+    }
+
+#ifdef PITRAC_HAVE_OPENCV
+    // 3) Real OpenCV synthetic 4-frame (3 strobe + 1 BG) RAW12 test:
+    //    moving Lambertian sphere on bright static background, including:
+    //    - f0: clean interior ball,
+    //    - f1: bright mat-reflection lobe directly below ball (q18 guard),
+    //    - f2: border-clipped ball touching top image edge (q22 f4 guard),
+    //    - plus empty static BG control -> 0 FP!
+    {
+        const uint32_t W = 800u;
+        const uint32_t H = 600u;
+        StereoRigCalibration rig{};
+        rig.cam0 = {static_cast<int>(W), static_cast<int>(H), 1200.0, 1200.0, 400.0, 300.0, {}, true};
+        rig.cam1 = rig.cam0;
+        rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+        rig.t_world_cam0 = {0.0, -0.45, 0.12};
+        rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+        // 60 mm projects the interior CAM1 centers to y=460 (120 mm put them
+        // outside at y=620 and clipped away the mat lobe being measured).
+        rig.t_10 = {0.0, 0.06, 0.0};
+        rig.world_registered = true;
+
+        const Mat3d R_c0_w = MatTranspose(rig.R_world_from_cam0);
+        // Bright textured static background (ambient + strobe-lit turf stripes)
+        std::vector<uint16_t> static_bg(static_cast<size_t>(W) * static_cast<size_t>(H), 180u);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                static_bg[y * W + x] = static_cast<uint16_t>(180u + ((x / 20u + y / 20u) % 2u) * 140u);
+            }
+        }
+        auto draw_sphere = [&](std::vector<uint16_t>& img, double cx, double cy, double r,
+                               bool add_mat_glare, double glare_extent = 1.75) {
+            const int y0 = std::max(0, static_cast<int>(std::floor(cy - r - 2.0)));
+            const int y1 = std::min(static_cast<int>(H) - 1, static_cast<int>(std::ceil(cy + r + (add_mat_glare ? 0.85 * r : 2.0))));
+            const int x0 = std::max(0, static_cast<int>(std::floor(cx - r - 2.0)));
+            const int x1 = std::min(static_cast<int>(W) - 1, static_cast<int>(std::ceil(cx + r + 2.0)));
+            for (int y = y0; y <= y1; ++y) {
+                for (int x = x0; x <= x1; ++x) {
+                    const double dx = static_cast<double>(x) - cx;
+                    const double dy = static_cast<double>(y) - cy;
+                    const double d2 = dx * dx + dy * dy;
+                    if (d2 <= r * r) {
+                        const double cos_th = std::sqrt(std::max(0.0, 1.0 - d2 / (r * r)));
+                        const int add = static_cast<int>(std::lround(420.0 * (0.35 + 0.65 * cos_th)));
+                        img[static_cast<size_t>(y) * W + static_cast<size_t>(x)] =
+                            static_cast<uint16_t>(std::min(4095, static_cast<int>(img[static_cast<size_t>(y) * W + static_cast<size_t>(x)]) + add));
+                    } else if (add_mat_glare && dy > 0.6 * r && dy <= glare_extent * r && std::abs(dx) <= 0.78 * r) {
+                        // Dimmer mat-reflection lobe directly below ball (~46 DN, > 22 DN low thresh, < 72 DN high thresh)
+                        img[static_cast<size_t>(y) * W + static_cast<size_t>(x)] =
+                            static_cast<uint16_t>(std::min(4095, static_cast<int>(img[static_cast<size_t>(y) * W + static_cast<size_t>(x)]) + 46));
+                    }
+                }
+            }
+        };
+
+        // 3 ball world positions: f0 clean interior, f1 with mat glare lobe below, f2 touching top border!
+        const std::vector<Vec3d> pts_w = {
+            {-0.06, 0.0, 0.12},
+            { 0.01, 0.0, 0.12},
+            { 0.08, 0.0, 0.23175},  // y=2 px: half disk, aspect > 1.85, needs the border gate
+        };
+
+        JoinedShotBundle raw_b{};
+        BoardShotReport rep = MakeCleanReport(0x186u, 50u, StrobeMode::kLive, TriggerKind::kDetected);
+        rep.frame_count = 4;
+        rep.strobe_frames = 3;
+        rep.frame_flags = kShotFrameFlagHasBg;
+        rep.bg_frame_index = static_cast<uint8_t>(3u);
+        rep.hold0_us = 10000;
+        rep.hold_rest_us = 10000;
+        rep.scheduled_pulses = {
+            {0, 0.0, 15.0, true, 0u},
+            {1, 8350.0, 15.0, true, 1u},
+            {2, 16700.0, 15.0, true, 2u},
+        };
+        raw_b.report = rep;
+        std::vector<Vec2d> true_uv0, true_uv1;
+
+        for (size_t k = 0; k < 3u; ++k) {
+            std::vector<uint16_t> im0 = static_bg;
+            std::vector<uint16_t> im1 = static_bg;
+            const Vec3d pc0 = MatMulVec(R_c0_w, {pts_w[k][0] - rig.t_world_cam0[0], pts_w[k][1] - rig.t_world_cam0[1], pts_w[k][2] - rig.t_world_cam0[2]});
+            const Vec3d R10_pc0 = MatMulVec(rig.R_10, pc0);
+            const Vec3d pc1 = {R10_pc0[0] + rig.t_10[0], R10_pc0[1] + rig.t_10[1], R10_pc0[2] + rig.t_10[2]};
+            const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+            const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+            true_uv0.push_back(uv0);
+            true_uv1.push_back(uv1);
+            const double r0 = rig.cam0.fx * 0.021335 / pc0[2];
+            const double r1 = rig.cam1.fx * 0.021335 / pc1[2];
+            draw_sphere(im0, uv0[0], uv0[1], r0, /*add_mat_glare=*/(k == 1u));
+            draw_sphere(im1, uv1[0], uv1[1], r1, /*add_mat_glare=*/(k == 1u));
+            raw_b.cam0_frames.push_back(make_raw12_frame(CameraRole::kCam0, W, H, im0, 1u + static_cast<uint32_t>(k), 1000LL + static_cast<int64_t>(k)));
+            raw_b.cam1_frames.push_back(make_raw12_frame(CameraRole::kCam1, W, H, im1, 1u + static_cast<uint32_t>(k), 1000LL + static_cast<int64_t>(k)));
+        }
+        // Frame 3 = BG frame (ambient only: dark pedestal + static ambient)
+        std::vector<uint16_t> ambient_bg(static_cast<size_t>(W) * static_cast<size_t>(H), 90u);
+        raw_b.cam0_frames.push_back(make_raw12_frame(CameraRole::kCam0, W, H, ambient_bg, 4u, 1004LL));
+        raw_b.cam1_frames.push_back(make_raw12_frame(CameraRole::kCam1, W, H, ambient_bg, 4u, 1004LL));
+        const JoinedShotBundle work_b = BuildBgSubtractedBundle(raw_b, true);
+
+        std::vector<BallDetection2D> det0, det1;
+        std::vector<ClassicalDetRecord> rec0, rec1;
+        ClassicalDetectTimings tim{};
+        DetectBallsClassicalStrobeBg(raw_b, work_b, rig, ClassicalDetectorConfig{}, det0, det1, rec0, rec1, tim);
+        CHECK(CountStereoConsistentBallFrames(det0, det1) == 3u,
+              "Hardened classical strobe_bg must recover all 3 frames incl. q18 reflection & q22 border clip");
+        CHECK(det0.size() == 3u && det1.size() == 3u, "Reflection must not create a second ball");
+        CHECK(tim.raw_prop_cam0 == 3 && tim.raw_prop_cam1 == 3,
+              "A dim second distance peak below a bright ball must be removed before stereo matching");
+        for (const auto& d : det1) {
+            CHECK_NEAR(d.cy_px, true_uv1.at(d.frame_index)[1], 3.0, "CAM1 stereo mate Y");
+        }
+        for (const auto& d : det0) {
+            if (d.frame_index == 1u) {
+                CHECK_NEAR(d.cy_px, true_uv0[1][1], 3.0, "q18 mat-reflection guard must prevent downward pull on f1");
+            } else if (d.frame_index == 2u) {
+                CHECK_NEAR(d.cx_px, true_uv0[2][0], 5.0, "q22 border-clipping fix must recover clipped ball on f2");
+                CHECK_NEAR(d.cy_px, true_uv0[2][1], 3.0, "q22 clipped center Y");
+            }
+        }
+
+        // The long f1 lobe above can split at the distance-transform stage, leaving
+        // an already centered upper seed. A shorter lobe yields one stretched low
+        // seed below the high core. Check the proposal BEFORE subpixel refinement.
+        {
+            JoinedShotBundle lobe_b = raw_b;
+            auto im0 = static_bg;
+            auto im1 = static_bg;
+            const double radius = rig.cam0.fx * 0.021335 / 0.45;
+            draw_sphere(im0, true_uv0[0][0], true_uv0[0][1], radius, true, 1.50);
+            draw_sphere(im1, true_uv1[0][0], true_uv1[0][1], radius, true, 1.50);
+            lobe_b.cam0_frames[0] = make_raw12_frame(CameraRole::kCam0, W, H, im0, 1u, 1000LL);
+            lobe_b.cam1_frames[0] = make_raw12_frame(CameraRole::kCam1, W, H, im1, 1u, 1000LL);
+            const auto work = BuildBgSubtractedBundle(lobe_b, true);
+            DetectBallsClassicalStrobeBg(lobe_b, work, rig, ClassicalDetectorConfig{}, det0, det1, rec0, rec1, tim);
+            CHECK(tim.raw_prop_cam0 == 3 && tim.raw_prop_cam1 == 3 &&
+                  CountStereoConsistentBallFrames(det0, det1) == 3u,
+                  "Fix A: stretched reflection must yield just one proposal per frame and camera");
+            CHECK_NEAR(rec0.at(0).raw_cy, true_uv0[0][1], 2.0, "Fix A: stretched CAM0 low seed must yield to high core");
+            CHECK_NEAR(rec1.at(0).raw_cy, true_uv1[0][1], 2.0, "Fix A: stretched CAM1 low seed must yield to high core");
+        }
+
+        // Empty static background control -> 0 FP!
+        JoinedShotBundle empty_b = raw_b;
+        for (size_t k = 0; k < 3u; ++k) {
+            empty_b.cam0_frames[k] = make_raw12_frame(CameraRole::kCam0, W, H, static_bg, 10u + static_cast<uint32_t>(k), 2000LL + static_cast<int64_t>(k));
+            empty_b.cam1_frames[k] = make_raw12_frame(CameraRole::kCam1, W, H, static_bg, 10u + static_cast<uint32_t>(k), 2000LL + static_cast<int64_t>(k));
+        }
+        const JoinedShotBundle empty_work = BuildBgSubtractedBundle(empty_b, true);
+        DetectBallsClassicalStrobeBg(empty_b, empty_work, rig, ClassicalDetectorConfig{}, det0, det1, rec0, rec1, tim);
+        CHECK(det0.empty() && det1.empty(), "Empty static background must produce 0 false positives");
+
+        // 4) Fix A regression test: unstretched round ball with strong upper-hemisphere specular
+        //    high_seed (hs.cy < ls.cy - 0.12*ls.r) must NOT overwrite full-disk low_seed!
+        {
+            std::vector<uint16_t> dark_bg(static_cast<size_t>(W) * static_cast<size_t>(H), 94u);
+            auto draw_overhead_spec_ball = [&](std::vector<uint16_t>& img, double cx, double cy, double r) {
+                const int y0 = std::max(0, static_cast<int>(std::floor(cy - r - 2.0)));
+                const int y1 = std::min(static_cast<int>(H) - 1, static_cast<int>(std::ceil(cy + r + 2.0)));
+                const int x0 = std::max(0, static_cast<int>(std::floor(cx - r - 2.0)));
+                const int x1 = std::min(static_cast<int>(W) - 1, static_cast<int>(std::ceil(cx + r + 2.0)));
+                for (int y = y0; y <= y1; ++y) {
+                    for (int x = x0; x <= x1; ++x) {
+                        const double dx = static_cast<double>(x) - cx;
+                        const double dy = static_cast<double>(y) - cy;
+                        const double d2 = dx * dx + dy * dy;
+                        if (d2 <= r * r) {
+                            // Full round disk >= 46 DN (> 22 DN low thresh, < 72 DN high thresh) with
+                            // bright overhead specular cap (> 72 DN) strictly in the upper hemisphere
+                            // so hs.cy < ls.cy - 0.25*r while bb_height ~= bb_width (unstretched).
+                            const double cap_d2 = dx * dx + (dy + 0.36 * r) * (dy + 0.36 * r);
+                            const int dn = (cap_d2 <= (0.56 * r) * (0.56 * r)) ? 240 : 58;
+                            img[static_cast<size_t>(y) * W + static_cast<size_t>(x)] =
+                                static_cast<uint16_t>(90 + dn);
+                        }
+                    }
+                }
+            };
+
+            const std::vector<Vec3d> spec_pts = {
+                {-0.07, 0.0, 0.12},
+                { 0.00, 0.0, 0.12},
+                { 0.07, 0.0, 0.12},
+            };
+            JoinedShotBundle spec_b{};
+            spec_b.report = rep;
+            std::vector<Vec2d> suv0;
+            std::vector<double> sr0;
+            for (size_t k = 0; k < 3u; ++k) {
+                std::vector<uint16_t> im0 = dark_bg;
+                std::vector<uint16_t> im1 = dark_bg;
+                const Vec3d pc0 = MatMulVec(R_c0_w, {spec_pts[k][0] - rig.t_world_cam0[0], spec_pts[k][1] - rig.t_world_cam0[1], spec_pts[k][2] - rig.t_world_cam0[2]});
+                const Vec3d R10_pc0 = MatMulVec(rig.R_10, pc0);
+                const Vec3d pc1 = {R10_pc0[0] + rig.t_10[0], R10_pc0[1] + rig.t_10[1], R10_pc0[2] + rig.t_10[2]};
+                const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+                const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+                const double rad0 = rig.cam0.fx * 0.021335 / pc0[2];
+                const double rad1 = rig.cam1.fx * 0.021335 / pc1[2];
+                suv0.push_back(uv0);
+                sr0.push_back(rad0);
+                draw_overhead_spec_ball(im0, uv0[0], uv0[1], rad0);
+                draw_overhead_spec_ball(im1, uv1[0], uv1[1], rad1);
+                spec_b.cam0_frames.push_back(make_raw12_frame(CameraRole::kCam0, W, H, im0, 20u + static_cast<uint32_t>(k), 3000LL + static_cast<int64_t>(k)));
+                spec_b.cam1_frames.push_back(make_raw12_frame(CameraRole::kCam1, W, H, im1, 20u + static_cast<uint32_t>(k), 3000LL + static_cast<int64_t>(k)));
+            }
+            spec_b.cam0_frames.push_back(make_raw12_frame(CameraRole::kCam0, W, H, ambient_bg, 24u, 3004LL));
+            spec_b.cam1_frames.push_back(make_raw12_frame(CameraRole::kCam1, W, H, ambient_bg, 24u, 3004LL));
+            const JoinedShotBundle spec_work = BuildBgSubtractedBundle(spec_b, true);
+
+            std::vector<BallDetection2D> sd0, sd1;
+            std::vector<ClassicalDetRecord> srec0, srec1;
+            ClassicalDetectTimings stim{};
+            DetectBallsClassicalStrobeBg(spec_b, spec_work, rig, ClassicalDetectorConfig{}, sd0, sd1, srec0, srec1, stim);
+            CHECK(sd0.size() == 3u && sd1.size() == 3u && CountStereoConsistentBallFrames(sd0, sd1) == 3u,
+                  "Fix A: unstretched overhead-specular ball must recover all 3 frames");
+            for (const auto& r : srec0) {
+                CHECK_NEAR(r.raw_cy, suv0[r.fi][1], 2.5,
+                           "Fix A: overhead specular high_seed must NOT pull unstretched round ball upward");
+                CHECK_NEAR(r.raw_r, sr0[r.fi], 3.5,
+                           "Fix A: overhead specular high_seed must NOT shrink unstretched round ball radius");
+            }
+        }
+
+        // 5) v1.86.2 dim mat-reflection halo + frame-to-frame stability test (!seed.from_high):
+        //    A 14 DN (< 22 DN fg threshold, > 0.08*core_ref) mat-reflection halo extending 8 px
+        //    below the lower limb on f0 and f2 (absent on f1) must NOT pull raw_cy downward or
+        //    induce a frame-to-frame sawtooth (preventing putt HLA bias & f0->f1 spin disagreement).
+        //    At 140 DN the restored 0.18*core_ref scan rejects the halo even without the
+        //    from_high gate. At 76 DN the core median is ~65 DN, so the scan's 14 DN floor
+        //    admits the halo and an accidental radial pass on low seeds fails this check.
+        for (const double peak_dn : {140.0, 76.0}) {
+            std::vector<uint16_t> dark_bg(static_cast<size_t>(W) * static_cast<size_t>(H), 94u);
+            auto draw_ball_with_optional_halo = [&](std::vector<uint16_t>& img,
+                                                    double cx, double cy, double r, bool add_dim_halo) {
+                const int y0 = std::max(0, static_cast<int>(std::floor(cy - r - 2.0)));
+                const int y1 = std::min(static_cast<int>(H) - 1, static_cast<int>(std::ceil(cy + r + 10.0)));
+                const int x0 = std::max(0, static_cast<int>(std::floor(cx - r - 2.0)));
+                const int x1 = std::min(static_cast<int>(W) - 1, static_cast<int>(std::ceil(cx + r + 2.0)));
+                for (int y = y0; y <= y1; ++y) {
+                    for (int x = x0; x <= x1; ++x) {
+                        const double dx = static_cast<double>(x) - cx;
+                        const double dy = static_cast<double>(y) - cy;
+                        const double d2 = dx * dx + dy * dy;
+                        if (d2 <= r * r) {
+                            const double cos_th = std::sqrt(std::max(0.0, 1.0 - d2 / (r * r)));
+                            const int ball_dn = static_cast<int>(std::lround(peak_dn * (0.28 + 0.72 * cos_th)));
+                            img[static_cast<size_t>(y) * W + static_cast<size_t>(x)] =
+                                static_cast<uint16_t>(90 + ball_dn);
+                        } else if (add_dim_halo && dy > 0.55 * r && dy <= r + 8.0 && std::abs(dx) <= 0.85 * r) {
+                            // 14 DN above dark_bg (clean_2x = 14 DN: < 22 DN fg thresh, > 0.08*core_ref)
+                            img[static_cast<size_t>(y) * W + static_cast<size_t>(x)] =
+                                static_cast<uint16_t>(94 + 14);
+                        }
+                    }
+                }
+            };
+
+            const std::vector<Vec3d> halo_pts = {
+                {-0.07, 0.0, 0.12},
+                { 0.00, 0.0, 0.12},
+                { 0.07, 0.0, 0.12},
+            };
+            JoinedShotBundle halo_b{};
+            halo_b.report = rep;
+            std::vector<Vec2d> huv0;
+            for (size_t k = 0; k < 3u; ++k) {
+                std::vector<uint16_t> im0 = dark_bg;
+                std::vector<uint16_t> im1 = dark_bg;
+                const Vec3d pc0 = MatMulVec(R_c0_w, {halo_pts[k][0] - rig.t_world_cam0[0], halo_pts[k][1] - rig.t_world_cam0[1], halo_pts[k][2] - rig.t_world_cam0[2]});
+                const Vec3d R10_pc0 = MatMulVec(rig.R_10, pc0);
+                const Vec3d pc1 = {R10_pc0[0] + rig.t_10[0], R10_pc0[1] + rig.t_10[1], R10_pc0[2] + rig.t_10[2]};
+                const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+                const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+                const double rad0 = rig.cam0.fx * 0.021335 / pc0[2];
+                const double rad1 = rig.cam1.fx * 0.021335 / pc1[2];
+                huv0.push_back(uv0);
+                const bool halo_on = (k == 0u || k == 2u);
+                draw_ball_with_optional_halo(im0, uv0[0], uv0[1], rad0, halo_on);
+                draw_ball_with_optional_halo(im1, uv1[0], uv1[1], rad1, false);
+                halo_b.cam0_frames.push_back(make_raw12_frame(CameraRole::kCam0, W, H, im0, 30u + static_cast<uint32_t>(k), 4000LL + static_cast<int64_t>(k)));
+                halo_b.cam1_frames.push_back(make_raw12_frame(CameraRole::kCam1, W, H, im1, 30u + static_cast<uint32_t>(k), 4000LL + static_cast<int64_t>(k)));
+            }
+            halo_b.cam0_frames.push_back(make_raw12_frame(CameraRole::kCam0, W, H, ambient_bg, 34u, 4004LL));
+            halo_b.cam1_frames.push_back(make_raw12_frame(CameraRole::kCam1, W, H, ambient_bg, 34u, 4004LL));
+            const JoinedShotBundle halo_work = BuildBgSubtractedBundle(halo_b, true);
+
+            std::vector<BallDetection2D> hd0, hd1;
+            std::vector<ClassicalDetRecord> hrec0, hrec1;
+            ClassicalDetectTimings htim{};
+            DetectBallsClassicalStrobeBg(halo_b, halo_work, rig, ClassicalDetectorConfig{}, hd0, hd1, hrec0, hrec1, htim);
+            CHECK(hd0.size() == 3u && hd1.size() == 3u && CountStereoConsistentBallFrames(hd0, hd1) == 3u,
+                  "v1.86.2: dim mat-reflection halo fixture must recover all 3 frames");
+            double cy_err[3] = {0.0, 0.0, 0.0};
+            for (const auto& r : hrec0) {
+                const double err_y = r.raw_cy - huv0[r.fi][1];
+                CHECK(std::abs(err_y) <= 1.2,
+                      "v1.86.2: 14 DN mat-reflection halo must NOT pull !from_high raw_cy downward by >1.2 px");
+                cy_err[r.fi] = err_y;
+            }
+            CHECK(std::abs(cy_err[1] - cy_err[0]) <= 0.6 && std::abs(cy_err[2] - cy_err[1]) <= 0.6,
+                  "v1.86.2: toggling 14 DN halo across f0/f1/f2 must NOT induce >0.6 px frame-to-frame sawtooth");
+        }
+
+        // 6) v1.86.2 from_high radial expansion test:
+        //    When a stretched reflection lobe forces from_high == true on a ball whose high-threshold
+        //    core is shrunk (0.80*r, -11.4 px smaller than true_r), RefineSeedRadialOnClean2x must
+        //    still expand raw_r back out to within +-1.5 px of true_r!
+        {
+            std::vector<uint16_t> dark_bg(static_cast<size_t>(W) * static_cast<size_t>(H), 94u);
+            auto draw_shrunk_high_core_with_lobe = [&](std::vector<uint16_t>& img,
+                                                       double cx, double cy, double r, bool add_lobe) {
+                const int y0 = std::max(0, static_cast<int>(std::floor(cy - r - 2.0)));
+                const int y1 = std::min(static_cast<int>(H) - 1, static_cast<int>(std::ceil(cy + r + (add_lobe ? 0.60 * r : 2.0))));
+                const int x0 = std::max(0, static_cast<int>(std::floor(cx - r - 2.0)));
+                const int x1 = std::min(static_cast<int>(W) - 1, static_cast<int>(std::ceil(cx + r + 2.0)));
+                const double r_core_sq = (0.80 * r) * (0.80 * r);
+                for (int y = y0; y <= y1; ++y) {
+                    for (int x = x0; x <= x1; ++x) {
+                        const double dx = static_cast<double>(x) - cx;
+                        const double dy = static_cast<double>(y) - cy;
+                        const double d2 = dx * dx + dy * dy;
+                        if (d2 <= r_core_sq) {
+                            // High-threshold core (clean_2x = 180 DN >= 72 DN -> shrunk 0.80*r high_seed)
+                            img[static_cast<size_t>(y) * W + static_cast<size_t>(x)] = static_cast<uint16_t>(94 + 180);
+                        } else if (d2 <= r * r) {
+                            // Outer ball shell (clean_2x = 54 DN: > 22 DN low & > 32.4 DN limb_thr, < 72 DN high)
+                            img[static_cast<size_t>(y) * W + static_cast<size_t>(x)] = static_cast<uint16_t>(94 + 54);
+                        } else if (add_lobe && dy > 0.5 * r && dy <= 1.52 * r && std::abs(dx) <= 0.88 * r) {
+                            // Stretched lower mat-reflection lobe (clean_2x = 42 DN) forcing ls = hs (from_high=true)
+                            img[static_cast<size_t>(y) * W + static_cast<size_t>(x)] = static_cast<uint16_t>(94 + 42);
+                        }
+                    }
+                }
+            };
+
+            const std::vector<Vec3d> exp_pts = {
+                {-0.07, 0.0, 0.12},
+                { 0.00, 0.0, 0.12},
+                { 0.07, 0.0, 0.12},
+            };
+            JoinedShotBundle exp_b{};
+            exp_b.report = rep;
+            std::vector<Vec2d> euv0;
+            std::vector<double> er0;
+            for (size_t k = 0; k < 3u; ++k) {
+                std::vector<uint16_t> im0 = dark_bg;
+                std::vector<uint16_t> im1 = dark_bg;
+                const Vec3d pc0 = MatMulVec(R_c0_w, {exp_pts[k][0] - rig.t_world_cam0[0], exp_pts[k][1] - rig.t_world_cam0[1], exp_pts[k][2] - rig.t_world_cam0[2]});
+                const Vec3d R10_pc0 = MatMulVec(rig.R_10, pc0);
+                const Vec3d pc1 = {R10_pc0[0] + rig.t_10[0], R10_pc0[1] + rig.t_10[1], R10_pc0[2] + rig.t_10[2]};
+                const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+                const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+                const double rad0 = rig.cam0.fx * 0.021335 / pc0[2];
+                const double rad1 = rig.cam1.fx * 0.021335 / pc1[2];
+                euv0.push_back(uv0);
+                er0.push_back(rad0);
+                draw_shrunk_high_core_with_lobe(im0, uv0[0], uv0[1], rad0, /*add_lobe=*/(k == 1u));
+                draw_shrunk_high_core_with_lobe(im1, uv1[0], uv1[1], rad1, /*add_lobe=*/(k == 1u));
+                exp_b.cam0_frames.push_back(make_raw12_frame(CameraRole::kCam0, W, H, im0, 40u + static_cast<uint32_t>(k), 5000LL + static_cast<int64_t>(k)));
+                exp_b.cam1_frames.push_back(make_raw12_frame(CameraRole::kCam1, W, H, im1, 40u + static_cast<uint32_t>(k), 5000LL + static_cast<int64_t>(k)));
+            }
+            exp_b.cam0_frames.push_back(make_raw12_frame(CameraRole::kCam0, W, H, ambient_bg, 44u, 5004LL));
+            exp_b.cam1_frames.push_back(make_raw12_frame(CameraRole::kCam1, W, H, ambient_bg, 44u, 5004LL));
+            const JoinedShotBundle exp_work = BuildBgSubtractedBundle(exp_b, true);
+
+            std::vector<BallDetection2D> ed0, ed1;
+            std::vector<ClassicalDetRecord> erec0, erec1;
+            ClassicalDetectTimings etim{};
+            DetectBallsClassicalStrobeBg(exp_b, exp_work, rig, ClassicalDetectorConfig{}, ed0, ed1, erec0, erec1, etim);
+            CHECK(ed0.size() == 3u && ed1.size() == 3u && CountStereoConsistentBallFrames(ed0, ed1) == 3u,
+                  "v1.86.2: from_high radial expansion fixture must recover all 3 frames");
+            bool checked_f1 = false;
+            for (const auto& r : erec0) {
+                if (r.fi == 1u) {
+                    checked_f1 = true;
+                    CHECK_NEAR(r.raw_cy, euv0[1][1], 2.0,
+                               "v1.86.2: from_high replacement must stay centered on true ball Y");
+                    CHECK_NEAR(r.raw_r, er0[1], 1.5,
+                               "v1.86.2: RefineSeedRadialOnClean2x must expand shrunk from_high core back to +-1.5 px of true_r");
+                }
+            }
+            CHECK(checked_f1, "v1.86.2: expected f1 record in from_high expansion fixture");
+        }
+
+        // 4) Track 4 st == 2 Localized-Overlap (pf=[0,0,1,1,1] with ~75% p1 ? p2 overlap)
+        //    + Outdoor saturated-BG exposure-ratio + T3.1/T3.3 band-pass + direct-sun 0-FP check.
+        {
+            auto make_st2_bundle = [&](bool outdoor_sat, bool include_balls) {
+                JoinedShotBundle jb{};
+                jb.outcome = JoinOutcome::kJoinedClean;
+                jb.trigger_kind = TriggerKind::kDetected;
+                jb.strobe_mode = StrobeMode::kLive;
+                jb.publish_eligible = true;
+                BoardShotReport r2 = MakeCleanReport(0x186u, 77u, StrobeMode::kLive, TriggerKind::kDetected);
+                r2.frame_count = 3u;
+                r2.strobe_frames = 2u;
+                r2.frame_flags = kShotFrameFlagHasBg;
+                r2.bg_frame_index = static_cast<uint8_t>(2u);
+                r2.hold0_us = 881u;
+                r2.hold_rest_us = 8250u;
+                const uint8_t pfs[5] = {0u, 0u, 1u, 1u, 1u};
+                r2.scheduled_pulses.clear();
+                for (uint8_t k = 0; k < 5u; ++k) {
+                    r2.scheduled_pulses.push_back(ScheduledPulse{k, static_cast<double>(k) * 1000.0, 10.0, true, pfs[k]});
+                }
+                jb.report = r2;
+                const double r0 = static_cast<double>(r2.hold0_us) / static_cast<double>(r2.hold_rest_us);
+                const std::vector<Vec3d> ball_pts = {
+                    {-0.10, 0.0, 0.12}, // p0 in f0
+                    {-0.03, 0.0, 0.12}, // p1 in f0 (heavily overlaps p2 in f1!)
+                    {-0.02, 0.0, 0.12}, // p2 in f1 (~76% overlap with p1!)
+                    { 0.05, 0.0, 0.12}, // p3 in f1
+                    { 0.12, 0.0, 0.12}, // p4 in f1
+                };
+                for (uint8_t fi = 0; fi < 3u; ++fi) {
+                    std::vector<uint16_t> im0(static_cast<size_t>(W) * static_cast<size_t>(H), 240u);
+                    std::vector<uint16_t> im1(static_cast<size_t>(W) * static_cast<size_t>(H), 240u);
+                    const double amb_scale = (fi == 0u) ? r0 : 1.0;
+                    const double flash_e = (fi == 0u) ? 2.0 : ((fi == 1u) ? 3.0 : 0.0);
+                    for (uint32_t y = 0; y < H; ++y) {
+                        for (uint32_t x = 0; x < W; ++x) {
+                            double amb = 0.0;
+                            if (outdoor_sat) {
+                                amb = (x >= 600u) ? 5500.0 : (400.0 + 0.8 * static_cast<double>(y));
+                                if (x >= 680u && x <= 740u && y >= 80u && y <= 140u) amb = 50000.0;
+                            }
+                            const double turf = flash_e * (25.0 + 15.0 * (static_cast<double>(y) / static_cast<double>(H)));
+                            const uint16_t v = static_cast<uint16_t>(std::clamp(240.0 + amb_scale * amb + turf, 0.0, 4095.0));
+                            im0[static_cast<size_t>(y) * W + x] = v;
+                            im1[static_cast<size_t>(y) * W + x] = v;
+                        }
+                    }
+                    if (include_balls && fi < 2u) {
+                        for (size_t pi = 0; pi < ball_pts.size(); ++pi) {
+                            if (pfs[pi] != fi) continue;
+                            const Vec3d pc0 = MatMulVec(R_c0_w, {ball_pts[pi][0] - rig.t_world_cam0[0],
+                                                                 ball_pts[pi][1] - rig.t_world_cam0[1],
+                                                                 ball_pts[pi][2] - rig.t_world_cam0[2]});
+                            const Vec3d R10_pc0 = MatMulVec(rig.R_10, pc0);
+                            const Vec3d pc1 = {R10_pc0[0] + rig.t_10[0], R10_pc0[1] + rig.t_10[1], R10_pc0[2] + rig.t_10[2]};
+                            const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+                            const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+                            const double rad0 = rig.cam0.fx * 0.021335 / pc0[2];
+                            const double rad1 = rig.cam1.fx * 0.021335 / pc1[2];
+                            draw_sphere(im0, uv0[0], uv0[1], rad0, false);
+                            draw_sphere(im1, uv1[0], uv1[1], rad1, false);
+                        }
+                    }
+                    jb.cam0_frames.push_back(make_raw12_frame(CameraRole::kCam0, W, H, im0, 200u + fi, 9000LL + fi));
+                    jb.cam1_frames.push_back(make_raw12_frame(CameraRole::kCam1, W, H, im1, 200u + fi, 9000LL + fi));
+                }
+                jb.cam0_frame = jb.cam0_frames[0];
+                jb.cam1_frame = jb.cam1_frames[0];
+                return jb;
+            };
+
+            const JoinedShotBundle st2_in = make_st2_bundle(false, true);
+            const JoinedShotBundle st2_in_work = BuildBgSubtractedBundle(st2_in, true);
+            std::vector<BallDetection2D> sd0, sd1;
+            std::vector<ClassicalDetRecord> srec0, srec1;
+            ClassicalDetectTimings stim{};
+            DetectBallsClassicalStrobeBg(st2_in, st2_in_work, rig, ClassicalDetectorConfig{}, sd0, sd1, srec0, srec1, stim);
+            CHECK(sd0.size() == 5u && sd1.size() == 5u,
+                  "Track 4: st==2 Localized-Overlap must detect all 5 balls incl. ~76% p1/p2 overlap");
+
+            const JoinedShotBundle st2_sun_empty = make_st2_bundle(true, false);
+            const JoinedShotBundle st2_sun_empty_work = BuildBgSubtractedBundle(st2_sun_empty, true);
+            DetectBallsClassicalStrobeBg(st2_sun_empty, st2_sun_empty_work, rig, ClassicalDetectorConfig{}, sd0, sd1, srec0, srec1, stim);
+            CHECK(sd0.empty() && sd1.empty(),
+                  "Track 4: outdoor saturated-BG + direct sun disk empty frame must produce 0 FP");
+
+            const JoinedShotBundle st2_sun_balls = make_st2_bundle(true, true);
+            const JoinedShotBundle st2_sun_balls_work = BuildBgSubtractedBundle(st2_sun_balls, true);
+            DetectBallsClassicalStrobeBg(st2_sun_balls, st2_sun_balls_work, rig, ClassicalDetectorConfig{}, sd0, sd1, srec0, srec1, stim);
+            CHECK(sd0.size() >= 4u && sd1.size() >= 4u,
+                  "Track 4: outdoor exposure-ratio + T3.1 band-pass must recover strobe balls in direct sun");
+
+            // D010: Matched-exposure (ratio == 1.0, FW 1.86 Outdoor 120 us all frames) with
+            // saturated BG patch (BG >= 3900 DN) must STILL engage T3.1 band-pass to recover a
+            // strobe-lit ball over the saturated BG patch while suppressing a direct-sun disk (0 FP).
+            {
+                JoinedShotBundle d010_b{};
+                d010_b.outcome = JoinOutcome::kJoinedClean;
+                d010_b.trigger_kind = TriggerKind::kDetected;
+                d010_b.strobe_mode = StrobeMode::kLive;
+                d010_b.publish_eligible = true;
+                BoardShotReport r_out = MakeCleanReport(0x186u, 78u, StrobeMode::kLive, TriggerKind::kDetected);
+                r_out.frame_count = 3u;
+                r_out.strobe_frames = 2u;
+                r_out.frame_flags = kShotFrameFlagHasBg;
+                r_out.bg_frame_index = static_cast<uint8_t>(2u);
+                r_out.hold0_us = 120u;
+                r_out.hold_rest_us = 120u;  // ratio == 1.0 (matched exposure)
+                r_out.scheduled_pulses = {
+                    {0,    0.0, 10.0, true, 0u},
+                    {1, 1000.0, 10.0, true, 0u},
+                    {2, 2000.0, 10.0, true, 1u},
+                };
+                d010_b.report = r_out;
+                const std::vector<Vec3d> out_pts = {
+                    { 0.08, 0.0, 0.12},  // f0: projects inside x >= 500 saturated BG!
+                    {-0.06, 0.0, 0.12},  // f0: unsaturated BG
+                    {-0.01, 0.0, 0.12},  // f1: unsaturated BG
+                };
+                const uint8_t out_pfs[3] = {0u, 0u, 1u};
+                Vec2d p0_uv0{}, p0_uv1{};
+                for (uint8_t fi = 0; fi < 3u; ++fi) {
+                    std::vector<uint16_t> im0(static_cast<size_t>(W) * static_cast<size_t>(H), 420u);
+                    std::vector<uint16_t> im1(static_cast<size_t>(W) * static_cast<size_t>(H), 420u);
+                    for (uint32_t y = 0; y < H; ++y) {
+                        for (uint32_t x = 0; x < W; ++x) {
+                            uint16_t v = static_cast<uint16_t>(420u + (y / 4u));
+                            // Direct-sun disk saturating ALL frames (f0, f1, BG) in top-left corner -> 0 FP
+                            if (x >= 40u && x <= 100u && y >= 40u && y <= 100u) v = 4095u;
+                            // Saturated-BG patch on right side (x >= 500): clipped at 4050 DN in BG
+                            // while strobe frames are locally unsaturated (600 DN) so naive f - BG <= 0
+                            // would completely erase p0 without the D010 T3.1 fallback!
+                            if (x >= 500u) v = (fi == 2u) ? 4050u : 600u;
+                            im0[static_cast<size_t>(y) * W + x] = v;
+                            im1[static_cast<size_t>(y) * W + x] = v;
+                        }
+                    }
+                    if (fi < 2u) {
+                        for (size_t pi = 0; pi < out_pts.size(); ++pi) {
+                            if (out_pfs[pi] != fi) continue;
+                            const Vec3d pc0 = MatMulVec(R_c0_w, {out_pts[pi][0] - rig.t_world_cam0[0],
+                                                                 out_pts[pi][1] - rig.t_world_cam0[1],
+                                                                 out_pts[pi][2] - rig.t_world_cam0[2]});
+                            const Vec3d R10_pc0 = MatMulVec(rig.R_10, pc0);
+                            const Vec3d pc1 = {R10_pc0[0] + rig.t_10[0], R10_pc0[1] + rig.t_10[1], R10_pc0[2] + rig.t_10[2]};
+                            const Vec2d uv0 = ProjectDistortedPixel(rig.cam0, pc0);
+                            const Vec2d uv1 = ProjectDistortedPixel(rig.cam1, pc1);
+                            if (pi == 0u) { p0_uv0 = uv0; p0_uv1 = uv1; }
+                            const double rad0 = rig.cam0.fx * 0.021335 / pc0[2];
+                            const double rad1 = rig.cam1.fx * 0.021335 / pc1[2];
+                            draw_sphere(im0, uv0[0], uv0[1], rad0, false);
+                            draw_sphere(im1, uv1[0], uv1[1], rad1, false);
+                        }
+                    }
+                    d010_b.cam0_frames.push_back(make_raw12_frame(CameraRole::kCam0, W, H, im0, 220u + fi, 9500LL + fi));
+                    d010_b.cam1_frames.push_back(make_raw12_frame(CameraRole::kCam1, W, H, im1, 220u + fi, 9500LL + fi));
+                }
+                d010_b.cam0_frame = d010_b.cam0_frames[0];
+                d010_b.cam1_frame = d010_b.cam1_frames[0];
+                const JoinedShotBundle d010_work = BuildBgSubtractedBundle(d010_b, true);
+                DetectBallsClassicalStrobeBg(d010_b, d010_work, rig, ClassicalDetectorConfig{}, sd0, sd1, srec0, srec1, stim);
+                CHECK(sd0.size() == 3u && sd1.size() == 3u,
+                      "D010: ratio==1.0 matched exposure with saturated BG must recover all 3 balls and 0 sun FPs");
+                bool found_sat_ball0 = false, found_sat_ball1 = false;
+                for (const auto& d : sd0) {
+                    if (d.frame_index == 0u && std::hypot(d.cx_px - p0_uv0[0], d.cy_px - p0_uv0[1]) < 4.0) found_sat_ball0 = true;
+                }
+                for (const auto& d : sd1) {
+                    if (d.frame_index == 0u && std::hypot(d.cx_px - p0_uv1[0], d.cy_px - p0_uv1[1]) < 4.0) found_sat_ball1 = true;
+                }
+                CHECK(found_sat_ball0 && found_sat_ball1,
+                      "D010: matched-exposure T3.1 fallback must recover ball inside BG>=3900 saturated region on both cameras");
+            }
+        }
+    }
+#else
+    std::cout << "[INFO] Skipping OpenCV DetectBallsClassicalStrobeBg image checks (host CMake built without OpenCV)\n";
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// 44. SW v1.86 SW-1/SW-4 Putt Mode: Mode Switch, Probe Lock, NO_MOVEMENT, v_impact & Roll-Spin
+// ---------------------------------------------------------------------------
+void TestV186Sw1Sw4PuttModeAndMetrology() {
+    // 1) Putt-only spin-aliasing relaxation: 8.35 ms & 11.5 ms NOT aliased in putt mode, still aliased in full swing!
+    {
+        SpinGateConfig air_cfg{};
+        CHECK(IsSingleIntervalSpinAliased(0.003512, air_cfg), "Airborne 3.512 ms must stay aliased");
+        CHECK(IsSingleIntervalSpinAliased(0.008350, air_cfg), "Airborne 8.35 ms must stay aliased");
+
+        SpinGateConfig putt_cfg{};
+        putt_cfg.is_putt_mode = true;
+        CHECK(!IsSingleIntervalSpinAliased(0.008350, putt_cfg), "Putt 8.35 ms (<=2500 RPM) must NOT be aliased");
+        CHECK(!IsSingleIntervalSpinAliased(0.011500, putt_cfg), "Putt 11.5 ms (<=2500 RPM) must NOT be aliased");
+        CHECK(!IsSingleIntervalSpinAliased(0.016700, putt_cfg), "Putt 16.7 ms 1-skip must NOT be aliased");
+        CHECK(IsSingleIntervalSpinAliased(0.020000, putt_cfg), "Putt 20 ms (>19.67 ms) must alias");
+        SameCameraSpinInput sample{};
+        sample.dt_sec = 0.006;  // 2500 RPM -> 90 deg (< 115 deg step gate)
+        sample.R_mid = RodriguesExp({0.0, 2500.0 * (2.0 * kPi / 60.0) * sample.dt_sec, 0.0});
+        CHECK(EstimateSameCameraSpin(sample, putt_cfg).valid, "2500 RPM is within the putt prior");
+        sample.R_mid = RodriguesExp({0.0, 2501.0 * (2.0 * kPi / 60.0) * sample.dt_sec, 0.0});
+        CHECK(!EstimateSameCameraSpin(sample, putt_cfg).valid && EstimateSameCameraSpin(sample, air_cfg).valid,
+              "Relaxed intervals must not accept >2500 RPM, or change the full-swing estimator");
+        // The interval alone is eligible, but both +248.496 and -111.504 degrees
+        // are plausible under the same 2500 RPM bound. Stereo agrees on either.
+        sample.dt_sec = 0.0167;
+        sample.R_mid = RodriguesExp({0.0, 2480.0 * (2.0 * kPi / 60.0) * sample.dt_sec, 0.0});
+        CHECK(!EstimateSameCameraSpin(sample, putt_cfg).valid, "One skipped frame must not reverse the reported spin");
+        sample.R_mid = RodriguesExp({0.0, 895.0 * (2.0 * kPi / 60.0) * sample.dt_sec, 0.0});
+        CHECK(EstimateSameCameraSpin(sample, putt_cfg).valid, "Unambiguous one-skip putt remains usable");
+
+        // Tier 2 searches rotations above the single-pair step cap. At 14 ms
+        // +2000 and -2285.714 RPM have exactly the same R in both cameras.
+        auto joint = [&](double dt) {
+            std::vector<JointOmegaObservation> obs(2);
+            obs[1].role = CameraRole::kCam1;
+            obs[0].dt_sec = obs[1].dt_sec = dt;
+            const Mat3d target = RodriguesExp({0.0, 2000.0 * (2.0 * kPi / 60.0) * dt, 0.0});
+            return SolveJointWorldOmegaSpin(obs, {}, {1.0, 0.0, 0.0}, putt_cfg, {},
+                [&](size_t, const std::vector<Mat3d>& rotations) {
+                    std::vector<float> scores;
+                    for (const auto& r : rotations) {
+                        scores.push_back(So3GeodesicAngleDeg(r, target) < 0.01 ? 0.90f : 0.01f);
+                    }
+                    return scores;
+                });
+        };
+        CHECK(joint(0.0115).valid, "Unambiguous putter Tier 2 must remain usable");
+        CHECK(!joint(0.014).valid, "Tier 2 cannot resolve a plausible opposite branch using identical dt");
+    }
+
+    // 2) Full LIVE session Putt Mode state machine:
+    //    full_swing -> putt (zero strobe recal) -> rate-limited probe -> resting-ball 3D lock ->
+    //    stops probing immediately -> arm mic_putter beam_duty=0 -> NO_MOVEMENT (<25 mm) discard ->
+    //    real moving MAT_ROLLING putt with v_impact extrapolation & SW-4 roll-spin ratio -> back to full_swing!
+    {
+        auto v4l2_ptr = std::make_unique<FakeV4L2Ops>();
+        auto* v4l2 = v4l2_ptr.get();
+        V4L2Mira220Backend be(std::move(v4l2_ptr), std::make_unique<FakeI2COps>(), std::make_unique<FakeLockOps>());
+        PhysicalCameraWitness c0{CameraRole::kCam0, 10, 0x54, "/dev/video8", "/dev/media0", "m0", "l0", "f0", true};
+        PhysicalCameraWitness c1{CameraRole::kCam1, 11, 0x54, "/dev/video0", "/dev/media1", "m1", "l1", "f1", true};
+        std::string err;
+        CHECK(be.OpenAndCommission(c0, c1, err), err);
+        be.SetShotAnalogueGain(8);
+        be.SetRetainRaw12(true);
+
+        StereoRigCalibration rig{};
+        rig.cam0 = {1600, 1400, 1235.0, 1235.0, 800.0, 700.0, {}, true};
+        rig.cam1 = rig.cam0;
+        rig.R_world_from_cam0 = {{{1.0, 0.0, 0.0}, {0.0, 0.0, 1.0}, {0.0, -1.0, 0.0}}};
+        rig.t_world_cam0 = {0.0, -0.45, 0.12};
+        rig.R_10 = {{{1.0, 0.0, 0.0}, {0.0, 1.0, 0.0}, {0.0, 0.0, 1.0}}};
+        rig.t_10 = {0.0, 0.10, 0.0};  // keep the resting ball inside both sensors
+        rig.world_registered = true;
+
+        const Mat3d R_w0 = rig.R_world_from_cam0;
+        const Mat3d R_w1 = MatMul(rig.R_world_from_cam0, MatTranspose(rig.R_10));
+        const Mat3d R_c0_w = MatTranspose(R_w0);
+
+        auto project_ball = [&](CameraRole role, const Vec3d& pw, uint8_t fi = 0u) {
+            const Vec3d pc0 = MatMulVec(R_c0_w, {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+            const Vec3d R10_pc0 = MatMulVec(rig.R_10, pc0);
+            const Vec3d pc = (role == CameraRole::kCam0) ? pc0 : Vec3d{R10_pc0[0] + rig.t_10[0], R10_pc0[1] + rig.t_10[1], R10_pc0[2] + rig.t_10[2]};
+            const auto& cam = (role == CameraRole::kCam0) ? rig.cam0 : rig.cam1;
+            const Vec2d uv = ProjectDistortedPixel(cam, pc);
+            BallDetection2D d{};
+            d.cx_px = uv[0];
+            d.cy_px = uv[1];
+            d.radius_px = cam.fx * 0.021335 / pc[2];
+            d.confidence = 0.96f;
+            d.texture_score = 0.9;
+            d.blur_px = 1.5;
+            d.frame_index = fi;
+            return d;
+        };
+
+        FakeBoardClient board;
+        board.fw_version_str = "1.86";
+        board.ticket_session = 0x1861u;
+        board.live_applied_beam_duty_pct = 25;
+
+        int64_t clk_ms = 10000;
+        BoardV4SessionConfig scfg{};
+        scfg.mode = SessionMode::kLive;
+        scfg.ready_gate.SetMode(ReadyGateMode::kMatMarkBypass);
+        scfg.pipeline_cfg.enable_classical_strobe_bg = true;
+        scfg.play_mode_poll_interval_ms = 0;  // Poll every step for deterministic unit test
+        CHECK(scfg.shot_analogue_gain == 8u, "Default LM gain must agree with the cockpit and daemon");
+        scfg.putt_probe_interval_ms = 100;  // production floor still 1600 ms
+        scfg.putt_no_movement_threshold_mm = 25.0;
+        scfg.joiner_cfg.join_deadline_ms = 300;
+        scfg.joiner_cfg.max_idle_wait_ms = 40;
+        scfg.joiner_cfg.poll_step_ms = 10;
+
+        std::optional<EffectivePlayMode> desired_mode = std::nullopt;
+        const Vec3d P_rest_true = {-0.12, 0.0, 0.021335};
+
+        // Scenario switches what detections are emitted
+        enum class DetScenario { kProbeBall, kStationaryBall, kStationaryClassical, kMovingPutt };
+        DetScenario scenario = DetScenario::kProbeBall;
+        int yolo_calls = 0;
+        int published_count = 0;
+        int disarms_at_publish = -1;
+        V2ProcessedShot last_published{};
+        std::string last_published_json;
+
+        // Moving putt truth: 11 strobe frames @ 12 ms (120 ms span, matching putt_12f -> MAT_ROLLING + decel fit!),
+        // v0 = 2.00 m/s (~895 pure-roll RPM — exact SW-4 spec example!), a_x = -1.20 m/s^2, d_pre = 0.080 m
+        const Vec3d P_f0_putt = {-0.04, 0.0, 0.021335};
+        const double v_f0_true = 2.00;
+        const double a_x_true = -1.20;
+        const double putt_dt_us = 12000.0;  // 12 ms (> 3.512 ms full-swing cutoff, non-aliased in putt mode!)
+        std::vector<Vec3d> moving_putt_pts;
+        for (int k = 0; k < 11; ++k) {
+            const double ts = k * putt_dt_us * 1e-6;
+            const double x = P_f0_putt[0] + v_f0_true * ts + 0.5 * a_x_true * ts * ts;
+            moving_putt_pts.push_back({x, 0.0, 0.021335});
+        }
+
+        BoardV4SessionHooks hooks{};
+        hooks.poll_play_mode = [&]() -> std::optional<EffectivePlayMode> { return desired_mode; };
+        hooks.detect_balls_classical = [&](const JoinedShotBundle&, const JoinedShotBundle&,
+                                           std::vector<BallDetection2D>& d0,
+                                           std::vector<BallDetection2D>& d1) {
+            if (scenario == DetScenario::kStationaryBall) {
+                // Stationary ball subtracted out by strobe_bg median -> 0 moving detections!
+                return true;
+            }
+            if (scenario == DetScenario::kStationaryClassical) {
+                for (uint8_t fi : {uint8_t{0}, uint8_t{10}}) {
+                    const Vec3d pt = {P_rest_true[0] + 0.0002 * fi, P_rest_true[1], P_rest_true[2]};
+                    d0.push_back(project_ball(CameraRole::kCam0, pt, fi));
+                    d1.push_back(project_ball(CameraRole::kCam1, pt, fi));
+                }
+            }
+            if (scenario == DetScenario::kMovingPutt) {
+                for (size_t k = 0; k < moving_putt_pts.size(); ++k) {
+                    d0.push_back(project_ball(CameraRole::kCam0, moving_putt_pts[k], static_cast<uint8_t>(k)));
+                    d1.push_back(project_ball(CameraRole::kCam1, moving_putt_pts[k], static_cast<uint8_t>(k)));
+                }
+            }
+            return true;
+        };
+        hooks.detect_balls = [&](CameraRole role, const RawFrame&) {
+            ++yolo_calls;
+            if (scenario == DetScenario::kProbeBall) {
+                return std::vector<BallDetection2D>{project_ball(role, P_rest_true, 0u)};
+            }
+            if (scenario == DetScenario::kStationaryBall) {
+                // Tiny 2 mm jitter (< 25 mm NO_MOVEMENT threshold)
+                return std::vector<BallDetection2D>{project_ball(role, {P_rest_true[0] + 0.002, 0.0, P_rest_true[2]}, 0u)};
+            }
+            return std::vector<BallDetection2D>{};
+        };
+        hooks.spin_predict = [&](CameraRole role,
+                                 const BallDetection2D& d1,
+                                 const BallDetection2D& d2,
+                                 const Vec3d&, const Vec3d&, const SpinShotHint& hint) -> SpinPredictionOutput {
+            // Pure-roll topspin = negative backspin: omega_roll = (v_f0 / R_ball) rad/s
+            const double omega_roll_rad_s = v_f0_true / 0.021335;
+            const double dt_s = putt_dt_us * 1e-6;
+            // Pure forward roll for +X flight: backspin < 0 -> omega along +Y (+(0, +omega_roll, 0))
+            const Mat3d R_w = RodriguesExp({0.0, +omega_roll_rad_s * dt_s, 0.0});
+            const size_t i = d1.frame_index;
+            const size_t j = d2.frame_index;
+            const Mat3d R_wc = (role == CameraRole::kCam0) ? R_w0 : R_w1;
+            auto to_cam = [&](const Vec3d& pw) {
+                const Vec3d pc0 = MatMulVec(R_c0_w, {pw[0] - rig.t_world_cam0[0], pw[1] - rig.t_world_cam0[1], pw[2] - rig.t_world_cam0[2]});
+                if (role == CameraRole::kCam0) return pc0;
+                const Vec3d r10 = MatMulVec(rig.R_10, pc0);
+                return Vec3d{r10[0] + rig.t_10[0], r10[1] + rig.t_10[1], r10[2] + rig.t_10[2]};
+            };
+            const Mat3d R_wm = MatMul(R_wc, BuildCameraFromMidSpinBasis(to_cam(moving_putt_pts[i]), to_cam(moving_putt_pts[j])));
+            SpinPredictionOutput sp{};
+            sp.match_score = 0.80f;
+            sp.R_mid = MatMul(MatMul(MatTranspose(R_wm), R_w), R_wm);
+            // Mirror PredictContinuous and both production callers, not an
+            // unconstrained oracle: evaluate the actual midpoint Euler Z.
+            const auto range = ComputeCameraSpinZRangeDeg(
+                MatMul(R_wc, SpinSurfaceToOpticalBasis()), scfg.pipeline_cfg.flight_dir_horiz_world,
+                hint.reverse_z_deg, hint.forward_z_deg);
+            sp.ok = IsSpinZAngleInRange(SpinMatrixToEulerDeg(sp.R_mid)[2], range);
+            return sp;
+        };
+        hooks.publish_result = [&](const V2ProcessedShot& s, const std::string& j) {
+            ++published_count;
+            disarms_at_publish = board.disarm_calls;
+            last_published = s;
+            last_published_json = j;
+            return true;
+        };
+        hooks.archive_shot = [&](const JoinedShotBundle& bundle, const std::vector<BallDetection2D>& a,
+                                 const std::vector<BallDetection2D>& b, const V2ProcessedShot& shot,
+                                 const std::string&) {
+            CHECK(bundle.live_applied_beam_duty_pct == 0, "Mic putt must not archive the optical session duty");
+            if (!shot.publish_eligible) return;
+            CHECK(shot.velocity_reference == "IMPACT_EXTRAPOLATED", "Published speed is not f0");
+            ReplayShotMetadata loaded{};
+            const auto meta = SerializeDatasetShotMetaJson(bundle, a, b, shot, {}, {});
+            CHECK(ParseDatasetShotMetaJson(meta, loaded, err), err);
+            V2ShotPipelineConfig replay{};
+            replay.is_putt_mode = loaded.live_result.is_putt_mode;
+            replay.resting_ball_world_m = loaded.live_result.resting_ball_world_m;
+            CHECK(replay.is_putt_mode && replay.resting_ball_world_m && loaded.live_result.v_first_image_mps &&
+                  loaded.live_result.v_impact_mps && loaded.live_result.putt_roll_spin_ratio,
+                  "Archive must retain the putt inputs and diagnostics");
+            const auto reprocessed = ProcessJoinedShotBundle(bundle, rig, a, b, replay, hooks.spin_predict);
+            CHECK(CompareReplayParity(reprocessed, loaded.live_result, &err), err);
+            replay.is_putt_mode = false;
+            replay.resting_ball_world_m.reset();
+            const auto full = ProcessJoinedShotBundle(bundle, rig, a, b, replay, hooks.spin_predict);
+            CHECK(!full.validity.spin, "A full-swing roll cannot authorize relaxed 12 ms single-interval spin");
+            replay.is_putt_mode = true;
+            for (const double distance : {0.001, 0.30}) {
+                replay.resting_ball_world_m = Vec3d{P_f0_putt[0] - distance, 0.0, P_f0_putt[2]};
+                const auto bounded = ProcessJoinedShotBundle(bundle, rig, a, b, replay, {});
+                CHECK(bounded.speed_mps && bounded.v_first_image_mps, "Missing bounded speed");
+                const double delta = (distance < 0.002) ? 0.0 : 2.0 * 1.20 * 0.25;
+                CHECK_NEAR(*bounded.speed_mps, std::sqrt(v_f0_true * v_f0_true + delta), 0.001,
+                           "Sub-2 mm fallback and 250 mm cap");
+            }
+        };
+
+        BoardV4SessionController ctrl(be, board, rig, scfg, hooks, [&]() { clk_ms += 10; return clk_ms; });
+        CHECK(ctrl.Start(err), err);
+
+        // Step 0: Unavailable poll_play_mode (std::nullopt) at startup MUST fail safe to unchanged (arms Full Swing)!
+        board.arm_ack_ns = (clk_ms + 50) * 1000000LL;
+        const auto s_outage = ctrl.StepOnce();
+        CHECK(s_outage.armed_this_step && ctrl.ActivePlayMode() == EffectivePlayMode::kFullSwing &&
+              s_outage.join_outcome == JoinOutcome::kIdleWaitSliceExpired,
+              "Unavailable poll_play_mode at startup must fail safe and arm Full Swing: " + s_outage.detail);
+
+        // Step 1: Switches from armed Full Swing -> Putt Mode via SetLiveTriggerMode(kMicPutter) with ZERO strobe recal!
+        desired_mode = EffectivePlayMode::kPutt;
+        const auto s_sw = ctrl.StepOnce();
+        CHECK(ctrl.ActivePlayMode() == EffectivePlayMode::kPutt &&
+              ctrl.ActiveTriggerMode() == LiveTriggerMode::kMicPutter &&
+              board.set_trigger_mode_calls == 1 && board.last_trigger_mode == LiveTriggerMode::kMicPutter &&
+              board.disarm_live_for_sleep_calls == 0 && board.rearm_live_from_sleep_calls == 0,
+              "Switching to Putt Mode must call SetLiveTriggerMode(kMicPutter) with zero strobe recal: " + s_sw.detail);
+
+        // Step 2: Rate-limited probe backs off cleanly without latching recovery
+        board.probe_rate_limit_wait_ms = 1200;
+        const auto s_rl = ctrl.StepOnce();
+        CHECK(s_rl.detail.find("putt_probe_rate_limited") != std::string::npos &&
+              !ctrl.PuttRestingBallWorldM().has_value() && board.probe_calls == 1,
+              "Rate-limited probe must back off cleanly: " + s_rl.detail);
+        board.probe_rate_limit_wait_ms = 0;
+
+        clk_ms += 1510;
+        CHECK(ctrl.StepOnce().detail == "putt_probe_cooldown" && board.probe_calls == 1,
+              "Probe must wait >=1600 ms even after a shorter firmware backoff");
+        // Step 3: After cooldown, probe fires, locks P_rest_world, STOPS PROBING, and arms mic_putter with beam=0!
+        clk_ms += 2000;
+        uint32_t seq_num = 200u;
+        uint32_t rep_seq = 10u;
+        board.arm_ack_ns = (clk_ms + 50) * 1000000LL;
+        board.on_probe = [&](uint32_t width_us, uint32_t) {
+            const int64_t t_ns = board.arm_ack_ns + 2000000LL;
+            v4l2->queues["/dev/video8"].push_back(MakeValidMeta(seq_num, t_ns, CapturePixelFormat::kRaw12P));
+            v4l2->queues["/dev/video0"].push_back(MakeValidMeta(seq_num, t_ns + 5000LL, CapturePixelFormat::kRaw12P));
+            ++seq_num;
+            BoardShotReport pr = MakeCleanReport(board.ticket_session, rep_seq++, StrobeMode::kLive, TriggerKind::kDetected);
+            pr.is_probe = true;
+            pr.scheduled_pulses = {{0, 0.0, static_cast<double>(width_us), true, 0u}};
+            pr.frame_count = 1;
+            pr.strobe_frames = 1;
+            board.reports.push_back(pr);
+        };
+        board.on_arm = {};  // Idle slice first so we verify armed beam_duty_pct == 0 and no extra probe!
+        const auto s_lock = ctrl.StepOnce();
+        CHECK(ctrl.PuttRestingBallWorldM().has_value() && board.probe_calls == 2 &&
+              s_lock.armed_this_step && board.last_arm_beam_duty_pct == 0 &&
+              s_lock.join_outcome == JoinOutcome::kIdleWaitSliceExpired,
+              "Probe must acquire 3D lock, stop probing, and arm mic_putter with beam_duty=0: " + s_lock.detail);
+        CHECK_NEAR((*ctrl.PuttRestingBallWorldM())[0], P_rest_true[0], 0.002, "Locked P_rest_world X");
+
+        // Another idle step while locked & armed -> ZERO additional probe flashes!
+        clk_ms += 5000;
+        const auto s_idle2 = ctrl.StepOnce();
+        CHECK(board.probe_calls == 2 && s_idle2.join_outcome == JoinOutcome::kIdleWaitSliceExpired,
+              "Must NEVER fire probe flashes once resting ball is locked");
+
+        // Step 4: Stationary 11-frame putt_12f false trigger -> NO_MOVEMENT discard, 0 published, fast f0/f_last YOLO!
+        scenario = DetScenario::kStationaryBall;
+        yolo_calls = 0;
+        {
+            const int64_t t0_ns = board.arm_ack_ns + 5000000000LL;
+            for (uint8_t k = 0; k < 12u; ++k) {
+                v4l2->queues["/dev/video8"].push_back(MakeValidMeta(seq_num, t0_ns + k * 8350000LL, CapturePixelFormat::kRaw12P));
+                v4l2->queues["/dev/video0"].push_back(MakeValidMeta(seq_num, t0_ns + k * 8350000LL + 5000LL, CapturePixelFormat::kRaw12P));
+                ++seq_num;
+            }
+            BoardShotReport r = MakeCleanReport(board.ticket_session, rep_seq++, StrobeMode::kLive, TriggerKind::kDetected);
+            r.frame_count = 12;
+            r.strobe_frames = 11;
+            r.frame_flags = kShotFrameFlagHasBg | kShotFrameFlagMovieMode;
+            r.bg_frame_index = static_cast<uint8_t>(11u);
+            r.scheduled_pulses.clear();
+            for (uint8_t k = 0; k < 11u; ++k) {
+                r.scheduled_pulses.push_back(ScheduledPulse{k, k * 8350.0, 15.0, true, k});
+            }
+            board.reports.push_back(r);
+            board.mcu_armed = false;
+        }
+        const auto s_nomove = ctrl.StepOnce();
+        CHECK(s_nomove.shot_processed && !s_nomove.shot_published && published_count == 0 &&
+              s_nomove.processed_shot.has_value() && s_nomove.processed_shot->reason == "NO_MOVEMENT" &&
+              !s_nomove.processed_shot->publish_eligible &&
+              yolo_calls == 4 &&  // Fast f0 + f_last only (2 frames x 2 cams), NOT 22!
+              ctrl.PuttRestingBallWorldM().has_value() && board.probe_calls == 2,
+              "Stationary ball must discard as NO_MOVEMENT without publishing or clearing resting lock");
+
+        // Step 5: Real moving MAT_ROLLING putt -> re-arms with ZERO new probes, extrapolates v_impact,
+        //         relaxes putt spin aliasing at 12 ms, and computes SW-4 putt_roll_spin_ratio ~= 1.0!
+        CHECK(ctrl.StepOnce().detail.find("post_live_shot_cooldown") == 0u &&
+              ctrl.PuttRestingBallWorldM() && board.probe_calls == 2 && !board.shot_obligation,
+              "NO_MOVEMENT must not waive the mandatory bypass cooldown");
+        clk_ms += 2000;
+        board.arm_ack_ns = (clk_ms + 50) * 1000000LL;
+        board.on_arm = [&](bool, uint32_t) {
+            const int64_t t0_ns = board.arm_ack_ns + 5000000LL;
+            for (uint8_t k = 0; k < 12u; ++k) {
+                v4l2->queues["/dev/video8"].push_back(MakeValidMeta(seq_num, t0_ns + k * 12000000LL, CapturePixelFormat::kRaw12P));
+                v4l2->queues["/dev/video0"].push_back(MakeValidMeta(seq_num, t0_ns + k * 12000000LL + 5000LL, CapturePixelFormat::kRaw12P));
+                ++seq_num;
+            }
+            BoardShotReport r = MakeCleanReport(board.ticket_session, rep_seq++, StrobeMode::kLive, TriggerKind::kDetected);
+            r.frame_count = 12;
+            r.strobe_frames = 11;
+            r.frame_flags = kShotFrameFlagHasBg | kShotFrameFlagMovieMode;
+            r.bg_frame_index = static_cast<uint8_t>(11u);
+            r.scheduled_pulses.clear();
+            for (uint8_t k = 0; k < 11u; ++k) {
+                r.scheduled_pulses.push_back(ScheduledPulse{k, k * putt_dt_us, 15.0, true, k});
+            }
+            board.reports.push_back(r);
+            board.mcu_armed = false;
+        };
+        // Two stationary classical stereo frames clear the pre-pipeline gate.
+        // NO_MOVEMENT must still short-circuit before the post-pipeline retry.
+        scenario = DetScenario::kStationaryClassical;
+        yolo_calls = 0;
+        const auto s_static = ctrl.StepOnce();
+        CHECK(s_static.shot_processed && !s_static.shot_published && s_static.processed_shot &&
+              s_static.processed_shot->reason == "NO_MOVEMENT" && yolo_calls == 0 && published_count == 0 &&
+              ctrl.PuttRestingBallWorldM() && board.probe_calls == 2 && !board.shot_obligation,
+              "Fix C: a valid classical NO_MOVEMENT discard must not invoke YOLO or lose the lock");
+        clk_ms += 2000;
+        scenario = DetScenario::kMovingPutt;
+        board.arm_ack_ns = (clk_ms + 50) * 1000000LL;
+        const int disarms_before_putt = board.disarm_calls;
+        const auto s_putt = ctrl.StepOnce();
+        CHECK(disarms_at_publish == disarms_before_putt && board.disarm_calls == disarms_before_putt + 1 && !board.shot_obligation,
+              "Post-shot IDLE disarm must run strictly AFTER publish_result (zero publish latency overhead)");
+        CHECK(board.probe_calls == 2, "Re-arm after NO_MOVEMENT must reuse retained resting lock (0 new probes)");
+        CHECK(s_putt.shot_processed && s_putt.shot_published && published_count == 1 &&
+              last_published.trajectory_model == TrajectoryModel::kMatRolling &&
+              last_published.publish_eligible &&
+              last_published.v_first_image_mps.has_value() && last_published.v_impact_mps.has_value() &&
+              last_published.speed_mps.has_value(),
+              "Real moving putt must publish MAT_ROLLING with v_first_image & v_impact");
+        const double expected_v_imp = std::sqrt(v_f0_true * v_f0_true + 2.0 * 1.20 * 0.080);
+        CHECK_NEAR(*last_published.v_first_image_mps, v_f0_true, 0.03, "v_first_image_mps");
+        CHECK_NEAR(*last_published.v_impact_mps, expected_v_imp, 0.03, "v_impact_mps backward extrapolation");
+        CHECK_NEAR(*last_published.speed_mps, *last_published.v_impact_mps, 1e-9, "Published speed_mps == v_impact_mps");
+        CHECK(last_published.validity.spin && last_published.spin_source == "PASS1_STEREO_AGREED",
+              "Putt spin-aliasing relaxation must allow 12 ms PASS1_STEREO_AGREED (got: " + last_published.spin_source + ")");
+        CHECK(last_published.putt_roll_spin_ratio.has_value(), "SW-4 putt_roll_spin_ratio must be populated");
+        CHECK_NEAR(*last_published.putt_roll_spin_ratio, 1.0, 0.05, "SW-4 pure-roll spin ratio");
+        CHECK(last_published_json.find("\"v_first_image_mps\":") != std::string::npos &&
+              last_published_json.find("\"v_impact_mps\":") != std::string::npos &&
+              last_published_json.find("\"putt_roll_spin_ratio\":") != std::string::npos,
+              "Serialized shot JSON must include v_first_image_mps, v_impact_mps, and putt_roll_spin_ratio");
+        CHECK(!ctrl.PuttRestingBallWorldM().has_value(), "Resting lock must clear after real moving putt");
+        CHECK(!board.shot_obligation, "Clean putt must retire the boardd arm before probing again");
+
+        // Step 6: Switch back to Full Swing -> SetLiveTriggerMode(kOpticalShort) with ZERO strobe recal!
+        desired_mode = EffectivePlayMode::kFullSwing;
+        board.set_trigger_mode_succeeds = false;
+        CHECK(ctrl.StepOnce().detail.find("play_mode_switch_refused") != std::string::npos,
+              "Trigger change refusal must block the arm");
+        board.set_trigger_mode_succeeds = true;
+        const auto s_back = ctrl.StepOnce();
+        CHECK(ctrl.ActivePlayMode() == EffectivePlayMode::kFullSwing &&
+              ctrl.ActiveTriggerMode() == LiveTriggerMode::kOpticalShort &&
+              board.set_trigger_mode_calls == 3 && board.last_trigger_mode == LiveTriggerMode::kOpticalShort &&
+              board.disarm_live_for_sleep_calls == 0 && board.rearm_live_from_sleep_calls == 0,
+              "Switching back to Full Swing must call SetLiveTriggerMode(kOpticalShort) without strobe recal: " + s_back.detail);
+        CHECK(ctrl.StepOnce().detail.find("post_live_shot_cooldown") == 0u && !board.shot_obligation,
+              "Switching to optical must preserve the moving putt cooldown");
+        desired_mode = EffectivePlayMode::kPutt;
+        clk_ms += 2000;
+        CHECK(ctrl.StepOnce().detail == "switched_to_putt_mode", "Must allow a new putt cycle");
+        scenario = DetScenario::kProbeBall;
+        const auto good_probe = board.on_probe;
+        board.on_probe = [&](uint32_t width, uint32_t gen) {
+            good_probe(width, gen);
+            ++board.transport_epoch;
+        };
+        CHECK(ctrl.StepOnce().detail.find("putt_probe_failed") == 0u &&
+              !ctrl.PuttRestingBallWorldM() && !board.shot_obligation && board.probe_calls == 3,
+              "Never accept a stereo resting lock across a probe transport reset");
+        ctrl.Stop();
+
+        desired_mode.reset();
+        FakeBoardClient retained;
+        retained.last_trigger_mode = LiveTriggerMode::kMicPutter;
+        BoardV4SessionController restarted(be, retained, rig, scfg, hooks, [&]() { clk_ms += 10; return clk_ms; });
+        CHECK(restarted.Start(err), err);
+        CHECK(!restarted.StepOnce().armed_this_step && retained.arm_calls == 0 && retained.probe_calls == 0,
+              "An unavailable initial mode poll must not arm or probe a retained MCU putter session");
+        restarted.Stop();
+        be.Close();
+    }
+}
+
+
+void TestExactSphereConeRefinerAndStage2Stereo() {
+    // 1. Exact 3D sphere tangent-cone off-axis perspective ellipse (dx ~ +590 px -> aspect ~ 1.18):
+    //    legacy 2D circle fails/distorts while Stage-1 monocular cone recovers center < 0.15 px.
+    CameraIntrinsics cam{};
+    cam.width = 1600;
+    cam.height = 1400;
+    cam.fx = 1235.0;
+    cam.fy = 1235.0;
+    cam.cx = 800.0;
+    cam.cy = 700.0;
+    cam.dist = {-0.05, 0.01, 0.0, 0.0, 0.0};
+    cam.validated = true;
+
+    const double R_ball = 0.021335;
+    const Vec3d X_true = {0.20, 0.03, 0.42};  // ~+590 px off-axis!
+    const Vec2d uv_true = ProjectDistortedPixel(cam, X_true);
+
+    auto render_ball = [&](const CameraIntrinsics& c, const Vec3d& Xc, bool clip_bottom_40) {
+        RawFrame rf{};
+        rf.role = CameraRole::kCam0;
+        rf.width = c.width;
+        rf.height = c.height;
+        rf.bytes_per_line = c.width;
+        rf.bytes_used = c.width * c.height;
+        rf.format = CapturePixelFormat::kGrey8;
+        rf.valid = true;
+        rf.data.assign(rf.bytes_used, 12u);
+        const Vec2d ctr = ProjectDistortedPixel(c, Xc);
+        const double r_approx = c.fx * R_ball / Xc[2];
+        const int x0 = std::max(0, static_cast<int>(std::floor(ctr[0] - 1.6 * r_approx)));
+        const int x1 = std::min(static_cast<int>(c.width) - 1, static_cast<int>(std::ceil(ctr[0] + 1.6 * r_approx)));
+        const int y0 = std::max(0, static_cast<int>(std::floor(ctr[1] - 1.6 * r_approx)));
+        const int y1 = std::min(static_cast<int>(c.height) - 1, static_cast<int>(std::ceil(ctr[1] + 1.6 * r_approx)));
+        const double y_cut = clip_bottom_40 ? (ctr[1] + 0.20 * r_approx) : 1e9;
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0; x <= x1; ++x) {
+                double acc = 0.0;
+                for (int sy = 0; sy < 3; ++sy) {
+                    const double uy = static_cast<double>(y) + (static_cast<double>(sy) + 0.5) / 3.0 - 0.5;
+                    for (int sx = 0; sx < 3; ++sx) {
+                        const double ux = static_cast<double>(x) + (static_cast<double>(sx) + 0.5) / 3.0 - 0.5;
+                        if (uy >= y_cut) { acc += 75.0; continue; }
+                        const Vec2d nd = UndistortToNormalized(c, {ux, uy});
+                        const double inv = 1.0 / std::sqrt(nd[0] * nd[0] + nd[1] * nd[1] + 1.0);
+                        const Vec3d ray = {nd[0] * inv, nd[1] * inv, inv};
+                        const double b = ray[0] * Xc[0] + ray[1] * Xc[1] + ray[2] * Xc[2];
+                        const double ct = Xc[0] * Xc[0] + Xc[1] * Xc[1] + Xc[2] * Xc[2] - R_ball * R_ball;
+                        const double disc = b * b - ct;
+                        if (disc > 0.0) {
+                            const double t = b - std::sqrt(disc);
+                            const Vec3d n = {(t * ray[0] - Xc[0]) / R_ball, (t * ray[1] - Xc[1]) / R_ball, (t * ray[2] - Xc[2]) / R_ball};
+                            const double lx = 0.0 - t * ray[0], ly = -0.095 - t * ray[1], lz = 0.0 - t * ray[2];
+                            const double ln = std::sqrt(lx * lx + ly * ly + lz * lz);
+                            const double ndl = std::max(0.0, (n[0] * lx + n[1] * ly + n[2] * lz) / std::max(1e-9, ln));
+                            acc += 12.0 + 210.0 * (0.06 + 0.94 * ndl);
+                        } else {
+                            acc += 12.0;
+                        }
+                    }
+                }
+                rf.data[static_cast<size_t>(y) * c.width + static_cast<size_t>(x)] =
+                    static_cast<uint8_t>(std::clamp(std::llround(acc / 9.0), 0ll, 255ll));
+            }
+        }
+        // Apply separable 3-tap lens PSF [0.25, 0.50, 0.25] (~0.70 px sigma) inside the ball ROI
+        std::vector<double> tmp(rf.data.size(), 12.0);
+        for (int y = y0; y <= y1; ++y) {
+            for (int x = x0 + 1; x < x1; ++x) {
+                const size_t idx = static_cast<size_t>(y) * c.width + static_cast<size_t>(x);
+                tmp[idx] = 0.25 * rf.data[idx - 1] + 0.50 * rf.data[idx] + 0.25 * rf.data[idx + 1];
+            }
+        }
+        for (int y = y0 + 1; y < y1; ++y) {
+            for (int x = x0 + 1; x < x1; ++x) {
+                const size_t idx = static_cast<size_t>(y) * c.width + static_cast<size_t>(x);
+                const double v = 0.25 * tmp[idx - c.width] + 0.50 * tmp[idx] + 0.25 * tmp[idx + c.width];
+                rf.data[idx] = static_cast<uint8_t>(std::clamp(std::llround(v), 0ll, 255ll));
+            }
+        }
+        return rf;
+    };
+
+    const RawFrame f_off = render_ball(cam, X_true, false);
+    BallDetection2D coarse{};
+    coarse.cx_px = uv_true[0] + 2.5;
+    coarse.cy_px = uv_true[1] - 2.0;
+    coarse.radius_px = cam.fx * R_ball / X_true[2] + 2.0;
+    coarse.confidence = 0.95f;
+
+    // 1a. Stage-1 exact cone via RefineBallCircleSubpixel with CameraIntrinsics*
+    const RefinedBallCircle s1 = RefineBallCircleSubpixel(f_off, coarse, {}, nullptr, &cam);
+    CHECK(s1.refined, "Stage-1 cone must refine +590 px off-axis perspective sphere");
+    const double err_s1 = std::hypot(s1.detection.cx_px - uv_true[0], s1.detection.cy_px - uv_true[1]);
+    CHECK(err_s1 < 0.25, "Stage-1 off-axis cone center error must be < 0.25 px");
+    CHECK(s1.rms_radial_residual_px < 0.25, "Stage-1 off-axis cone radial RMS must be < 0.25 px");
+
+    // 1b. Backward-compatible RefineBallCircleSubpixel without CameraIntrinsics leaves cone fields untouched
+    const RefinedBallCircle leg = RefineBallCircleSubpixel(f_off, coarse);
+    CHECK(!leg.detection.refined_stereo, "Legacy 2D path must not set refined_stereo");
+
+    // 2. Stage-2 depth-locked 2-DOF exact cone recovers 40%-occluded ball with 5.5 px coarse shift
+    const RawFrame f_occ = render_ball(cam, X_true, true);
+    BallDetection2D coarse_occ{};
+    coarse_occ.cx_px = uv_true[0] + 0.5;
+    coarse_occ.cy_px = uv_true[1] - 5.5;
+    coarse_occ.radius_px = cam.fx * R_ball / X_true[2] - 4.0;
+    coarse_occ.confidence = 0.90f;
+    ConeRefinerConfig ccfg{};
+    ccfg.bias_px = 0.50;
+    ccfg.use_adaptive_limb_bias = true;
+    const RefinedBallCircle s2 = RefineBallConeDepthLocked(f_occ, coarse_occ, cam, X_true, ccfg);
+    CHECK(s2.refined && s2.detection.refined_stereo, "Stage-2 depth-locked cone must recover 40%-occluded ball");
+    const double err_s2 = std::hypot(s2.detection.cx_px - uv_true[0], s2.detection.cy_px - uv_true[1]);
+    CHECK(err_s2 < 0.25, "Stage-2 40%-occluded center error must be < 0.25 px");
+
+    // 3. Fail-closed on invalid depth / blank frame
+    RawFrame blank{};
+    blank.width = 64; blank.height = 64; blank.bytes_per_line = 64; blank.bytes_used = 4096;
+    blank.format = CapturePixelFormat::kGrey8; blank.valid = true; blank.data.assign(4096, 20u);
+    const RefinedBallCircle bad_depth = RefineBallConeDepthLocked(f_occ, coarse_occ, cam, {0.0, 0.0, 0.01}, ccfg);
+    CHECK(!bad_depth.refined && bad_depth.reject_reason == "bad_depth", "Stage-2 must fail-closed on bad depth");
+    const RefinedBallCircle bad_ctr = RefineBallConeMonocular(blank, {32.0, 32.0, 12.0, 0.9f}, cam, ccfg);
+    CHECK(!bad_ctr.refined && bad_ctr.reject_reason == "low_contrast", "Stage-1 must fail-closed on blank frame");
+}
+
+void TestV187SlowPuttMatTroughAndBackendConfig() {
+    // 1. 185_q1 slow-putt foam-mat trough recovery:
+    //    11-frame rolling putt (~2.2 m/s, 83.5 ms span -> gravity_drop = 34.2 mm >= 10 mm)
+    //    rolling across a genuine 2.6 mm foam-mat dip (z_range_mm = 2.6 <= 4.0, z_rms_linear ~ 0.78 mm,
+    //    small raw vz jump < 0.35 m/s) where EvaluateInteriorBounce returns kInconclusive with
+    //    z_bounce slightly < z_rms_linear. Must classify MAT_ROLLING (NOT kAmbiguousRollVsFlight!).
+    {
+        std::vector<ScheduledPulse> pulses;
+        std::vector<PulseMatchObservation> obs;
+        // Subtle 2.6 mm bowl dip across 11 frames @ 8.35 ms spacing (~83.5 ms total span)
+        const double z_dip_mm[11] = {0.0, -0.5, -1.2, -1.9, -2.4, -2.6, -2.3, -1.7, -1.1, -0.6, -0.2};
+        for (int k = 0; k < 11; ++k) {
+            const double t_s = k * 0.00835;
+            ScheduledPulse p{};
+            p.slot_index = static_cast<uint8_t>(k);
+            p.frame_index = static_cast<uint8_t>(k);
+            p.t_start_us = 1000.0 + t_s * 1e6;
+            p.width_us = 15.0;
+            p.current_verified = true;
+            pulses.push_back(p);
+            obs.push_back(PulseMatchObservation{
+                Vec3d{-0.08 + 2.2 * t_s - 0.25 * t_s * t_s, 0.0, -0.104 + z_dip_mm[k] * 1e-3},
+                static_cast<uint8_t>(k)});
+        }
+        PulseMatchConfig mcfg{};
+        const auto pm = MatchPulsesPhysical3D(obs, pulses, mcfg);
+        CHECK((pm.status == PulseMatchStatus::kMatchedExact ||
+               pm.status == PulseMatchStatus::kMatchedRelativeOnly) && pm.kinematics_valid,
+              "185_q1-like 2.6 mm foam-mat trough putt must match cleanly");
+        CHECK(pm.trajectory_model == TrajectoryModel::kMatRolling,
+              "185_q1-like strong rolling putt with 2.6 mm trough must stay MAT_ROLLING (not demoted)");
+        CHECK(pm.gravity_drop_mm >= 10.0 && pm.z_rms_linear_mm <= 1.0,
+              "185_q1-like putt satisfies Option 1A publish_eligible gates");
+        CHECK(pm.z_rms_bounce_mm < pm.z_rms_linear_mm,
+              "Trough fixture must exercise the exception to the better-bounce-fit veto");
+
+        // D001: same speed, cadence and number of frames, but contact occurs
+        // halfway between f4 and f5. A single +0.4 mm stereo error on f3
+        // leaves the bounce fit only slightly better than linear Z, despite
+        // a measured upward velocity jump of 0.416 m/s.
+        for (size_t k = 0; k < obs.size(); ++k) {
+            const double dt = (static_cast<double>(k) - 4.5) * 0.00835;
+            const double vz = dt < 0.0 ? -0.280 : 0.252;
+            obs[k].world_m[2] = -0.104 + vz * dt - 0.5 * mcfg.gravity_mps2 * dt * dt
+                                + (k == 3u ? 0.0004 : 0.0);
+        }
+        const auto rebound = MatchPulsesPhysical3D(obs, pulses, mcfg);
+        CHECK(rebound.z_rms_linear_mm < 1.0 && rebound.z_rms_bounce_mm < rebound.z_rms_linear_mm &&
+              rebound.z_rms_linear_mm - rebound.z_rms_bounce_mm < 0.4,
+              "Missed-contact fixture must fall inside the putt RMS gate with inconclusive bounce evidence");
+        CHECK(rebound.trajectory_model == TrajectoryModel::kAmbiguousRollVsFlight &&
+              !rebound.vla_supported, "D001: a shallow missed-contact rebound must not publish as a putt");
+    }
+
+    // 2. Genuine interior bounce (183_q19 / 184_q4 analog) with real upward velocity jump
+    //    MUST remain strictly rejected (kNonBallisticBounce / kBounceOrImpulse or kAmbiguousRollVsFlight)!
+    {
+        std::vector<ScheduledPulse> pulses;
+        std::vector<PulseMatchObservation> obs;
+        const double g = 9.80665;
+        // Ball hits mat at t = 0.020 s with vz = -1.8 m/s, rebounds with vz = +1.4 m/s (dvz = +3.2 m/s)
+        for (int k = 0; k < 7; ++k) {
+            const double t_s = k * 0.008;
+            ScheduledPulse p{};
+            p.slot_index = static_cast<uint8_t>(k);
+            p.frame_index = static_cast<uint8_t>(k);
+            p.t_start_us = 1000.0 + t_s * 1e6;
+            p.width_us = 12.0;
+            p.current_verified = true;
+            pulses.push_back(p);
+            double z = 0.0;
+            if (t_s <= 0.020) {
+                const double dt = t_s - 0.020;
+                z = -0.104 - 1.8 * dt - 0.5 * g * dt * dt;
+            } else {
+                const double dt = t_s - 0.020;
+                z = -0.104 + 1.4 * dt - 0.5 * g * dt * dt;
+            }
+            obs.push_back(PulseMatchObservation{Vec3d{-0.05 + 12.0 * t_s, 0.0, z}, static_cast<uint8_t>(k)});
+        }
+        const auto pm = MatchPulsesPhysical3D(obs, pulses, PulseMatchConfig{});
+        CHECK(pm.trajectory_model != TrajectoryModel::kMatRolling &&
+              pm.trajectory_model != TrajectoryModel::kAirborneBallistic,
+              "Real interior mat bounce must remain strictly rejected");
+        CHECK(!pm.kinematics_valid || !pm.vla_supported,
+              "Real interior mat bounce must never publish");
+    }
+
+    // 3. Shallow bounce with >= 5 mm z_range and real upward raw velocity jump (> 0.35 m/s)
+    //    must NOT be promoted to MAT_ROLLING even on n >= 6 points!
+    {
+        std::vector<ScheduledPulse> pulses;
+        std::vector<PulseMatchObservation> obs;
+        const double z_bnc_mm[7] = {3.2, 1.4, 0.0, 2.2, 4.1, 5.2, 5.4};
+        for (int k = 0; k < 7; ++k) {
+            const double t_s = k * 0.0085;
+            ScheduledPulse p{};
+            p.slot_index = static_cast<uint8_t>(k);
+            p.frame_index = static_cast<uint8_t>(k);
+            p.t_start_us = 1000.0 + t_s * 1e6;
+            p.width_us = 12.0;
+            p.current_verified = true;
+            pulses.push_back(p);
+            obs.push_back(PulseMatchObservation{
+                Vec3d{-0.05 + 3.0 * t_s, 0.0, -0.104 + z_bnc_mm[k] * 1e-3},
+                static_cast<uint8_t>(k)});
+        }
+        const auto pm = MatchPulsesPhysical3D(obs, pulses, PulseMatchConfig{});
+        CHECK(pm.trajectory_model != TrajectoryModel::kMatRolling,
+              "Shallow >5mm bounce with real upward vz jump must NOT promote to MAT_ROLLING");
+    }
+
+    // 4. Default V2ShotPipelineConfig backend & lazy SpinCNN opt-in checks
+    {
+        V2ShotPipelineConfig def_cfg{};
+        CHECK(def_cfg.spin_backend == SpinBackend::kZeroMl, "Default spin backend must be kZeroMl");
+        CHECK(def_cfg.detector_mode == DetectorMode::kHybrid, "Default detector mode must be kHybrid");
+        CHECK(def_cfg.enable_spin, "Default enable_spin must be true");
+        CHECK(std::abs(def_cfg.zero_ml_stereo_conflict_max_rpm - 650.0) < 1e-9,
+              "Default stereo-conflict veto threshold must be 650.0 RPM");
+        const double limit = def_cfg.zero_ml_stereo_conflict_max_rpm;
+        V2ProcessedShot at_limit{}, conflict{};
+        CHECK(CheckZeroMlStereoAgreement(at_limit, limit, limit) &&
+              at_limit.spin_stereo_diff_3d_rpm == limit, "Exactly 650 RPM is allowed");
+        CHECK(!CheckZeroMlStereoAgreement(conflict, 650.01, limit) &&
+              conflict.spin_source == "WITHHELD_ZERO_ML_STEREO_CONFLICT" &&
+              conflict.spin_stereo_diff_3d_rpm == 650.01, "Veto even slightly over 650 RPM");
+        for (double invalid : {-1.0, std::numeric_limits<double>::quiet_NaN(),
+                               std::numeric_limits<double>::infinity()}) {
+            V2ProcessedShot missing{}, bad_limit{};
+            CHECK(!CheckZeroMlStereoAgreement(missing, invalid, limit) &&
+                  !missing.spin_stereo_diff_3d_rpm && !missing.validity.spin &&
+                  missing.spin_source == "WITHHELD_ZERO_ML_STEREO_UNVERIFIED",
+                  "A failed independent fit is not stereo agreement");
+            CHECK(!CheckZeroMlStereoAgreement(bad_limit, 3193.9, invalid),
+                  "An invalid threshold cannot turn off the veto");
+        }
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -12465,7 +14671,17 @@ int main() {
         std::cout << "[PASS] TestFirmwareV183ShotFramesTelemetryRoundTrip\n";
         TestMultiFrameShotHistoryCompositeAndTimingLog();
         std::cout << "[PASS] TestMultiFrameShotHistoryCompositeAndTimingLog\n";
-        std::cout << "ALL 41 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW + RAW12-RG + NORM-DOG-G1G2 + MULTI-FRAME-PIV-BG-T2G1 + OPTION1A-PUTT + SW2 + SW3 + V183-TELEM + HISTORY-COMPOSITE REPLAY SUITES PASSED.\n";
+        TestV186A3C4ConflictResolution();
+        std::cout << "[PASS] TestV186A3C4ConflictResolution\n";
+        TestV186ClassicalStrobeBgAndHybridFallback();
+        std::cout << "[PASS] TestV186ClassicalStrobeBgAndHybridFallback\n";
+        TestV186Sw1Sw4PuttModeAndMetrology();
+        std::cout << "[PASS] TestV186Sw1Sw4PuttModeAndMetrology\n";
+        TestExactSphereConeRefinerAndStage2Stereo();
+        std::cout << "[PASS] TestExactSphereConeRefinerAndStage2Stereo\n";
+        TestV187SlowPuttMatTroughAndBackendConfig();
+        std::cout << "[PASS] TestV187SlowPuttMatTroughAndBackendConfig\n";
+        std::cout << "ALL 46 C++ M1/M2/M3/M4/M5 + WAVE 3 + 1.69 + DATASET + PHASE B + PHASE2 + 1.74 + V4-SW + 1.75 + SPIN-SW + RAW12-RG + NORM-DOG-G1G2 + MULTI-FRAME-PIV-BG-T2G1 + OPTION1A-PUTT + SW2 + SW3 + V183-TELEM + HISTORY-COMPOSITE + V186 + V187 REPLAY SUITES PASSED.\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

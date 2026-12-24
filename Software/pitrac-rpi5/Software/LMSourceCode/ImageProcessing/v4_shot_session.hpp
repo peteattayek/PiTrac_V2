@@ -58,6 +58,11 @@ enum class ReadyGateMode {
     kMatMarkBypass = 1,
 };
 
+enum class EffectivePlayMode {
+    kFullSwing = 0,
+    kPutt = 1,
+};
+
 const char* SessionModeName(SessionMode mode);
 const char* SessionStateName(SessionState state);
 // Shared with v4_rig_loader (linked by pitrac_v4_replay without v4_shot_session.cpp).
@@ -181,9 +186,8 @@ struct BoardV4SessionConfig {
     ShotJoinerConfig joiner_cfg{};
     V2ShotPipelineConfig pipeline_cfg{};
     // Shot digital gain (1 = native RAW8; 2..8 = native RAW12 Y12P black-subtracted linear gain).
-    // 4x is the conservative default; 8x is live-verified on the 12 deg pod (9 A x 10-13 us)
-    // for crisp dimple contrast and live 3D spin with <1% saturation.
-    uint32_t shot_analogue_gain = 4;
+    // Match boardd and the cockpit when no explicit gain has been saved.
+    uint32_t shot_analogue_gain = 8;
     // Swap physical CSI port / I2C bus assignment between logical CAM0 (Lower/Level) and CAM1 (Upper/-22 deg).
     bool swap_cameras = false;
     int max_consecutive_recovery_failures = 3;
@@ -209,6 +213,12 @@ struct BoardV4SessionConfig {
     // Finding 14 session ID & simulator publish staleness ceiling (ms).
     std::string session_id;
     int64_t max_sim_publish_age_ms = 15000;
+    // SW-1 Putt Mode polling, low-rate resting-ball probe & NO_MOVEMENT discard thresholds.
+    int64_t play_mode_poll_interval_ms = 500;
+    int64_t putt_probe_interval_ms = 1600;
+    uint32_t putt_probe_width_us = 15;
+    int64_t putt_rest_lock_ttl_ms = 120000;
+    double putt_no_movement_threshold_mm = 25.0;
 };
 
 struct SaveImagesCallback {
@@ -278,6 +288,12 @@ struct SaveImagesPostPublishCallback {
 
 struct BoardV4SessionHooks {
     using DetectBallsFn = std::function<std::vector<BallDetection2D>(CameraRole, const RawFrame&)>;
+    using DetectBallsClassicalFn = std::function<bool(
+        const JoinedShotBundle& raw_bundle,
+        const JoinedShotBundle& work_bundle,
+        std::vector<BallDetection2D>& det0_out,
+        std::vector<BallDetection2D>& det1_out)>;
+    using PlayModePollFn = std::function<std::optional<EffectivePlayMode>()>;
     using SaveImagesFn = SaveImagesCallback;
     using SaveImagesPostPublishFn = SaveImagesPostPublishCallback;
     using PublishResultFn = std::function<bool(const V2ProcessedShot&, const std::string& json_payload)>;
@@ -327,6 +343,14 @@ struct BoardV4SessionHooks {
         const std::vector<Mat3d>& R_mid_candidates)>;
 
     DetectBallsFn detect_balls;
+    // Optional shot-only variant: YOLO sees work, but the cone refiner
+    // needs the original pixels to recognize saturation before subtraction.
+    std::function<std::vector<BallDetection2D>(
+        CameraRole, const RawFrame& work, const RawFrame& raw, const RawFrame& bg, double bg_scale)>
+        detect_balls_with_bg;
+    DetectBallsClassicalFn detect_balls_classical;
+    std::function<double()> take_stage1_refine_ms;
+    PlayModePollFn poll_play_mode;
     SaveImagesFn save_images;
     SaveImagesPostPublishFn save_images_post_publish;
     PublishResultFn publish_result;
@@ -386,6 +410,9 @@ public:
     size_t PendingPublishCount() const { return pending_publishes_.size(); }
     int ConsecutiveRecoveryFailures() const { return consecutive_recovery_failures_; }
     bool WakeNeedsLiveRearm() const { return wake_needs_live_rearm_; }
+    EffectivePlayMode ActivePlayMode() const { return active_play_mode_; }
+    LiveTriggerMode ActiveTriggerMode() const { return active_trigger_mode_; }
+    const std::optional<Vec3d>& PuttRestingBallWorldM() const { return putt_rest_world_m_; }
     const std::string& SessionId() const { return session_id_; }
     const BoardStatusSnapshot& LastStatus() const { return last_status_; }
 
@@ -401,6 +428,8 @@ private:
     bool IsIdleSleepDue(int64_t now_ms) const;
     bool EnterSleepingWake(SessionStepReport& rep);
     void ExpireReadyBallObservation();
+    bool PollAndApplyPlayModeChange(SessionStepReport& rep);
+    bool TryAcquirePuttRestingBallLock(bool live_mode, SessionStepReport& rep);
     bool TryPublish(PendingPublish& item);
     bool FlushPendingPublishes();
     SessionStepReport StepStandby();
@@ -436,6 +465,15 @@ private:
     bool post_shot_cooldown_logged_ = false;
     std::optional<int64_t> last_activity_ms_;
     bool wake_needs_live_rearm_ = false;
+    EffectivePlayMode active_play_mode_ = EffectivePlayMode::kFullSwing;
+    LiveTriggerMode active_trigger_mode_ = LiveTriggerMode::kOpticalShort;
+    std::optional<int64_t> last_play_mode_poll_ms_;
+    bool play_mode_pending_ = false;
+    bool trigger_mode_uncertain_ = false;
+    std::optional<Vec3d> putt_rest_world_m_;
+    std::optional<int64_t> putt_rest_locked_ms_;
+    std::optional<int64_t> last_putt_probe_ms_;
+    std::optional<int64_t> putt_probe_not_before_ms_;
     std::string session_id_;
     std::deque<PendingPublish> pending_publishes_;
 };

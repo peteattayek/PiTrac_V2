@@ -45,11 +45,16 @@
 #include "v4l2_mira220_backend.hpp"
 #include "v4_shot_session.hpp"
 #include "v4_ball_refiner.hpp"
+#include "v4_classical_ball_detector.hpp"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 #include "v4_rig_loader.hpp"
 #include "v4_dataset_archive.hpp"
 #include "ncnn_detector.hpp"
 #include "spin_predictor.hpp"
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -1031,7 +1036,8 @@ static void RunBoardV4SessionLoop() {
     // ball circle refinement and spin surface preprocessing operate on unclipped linear DN,
     // even when lossless dataset archival is off.
     backend.SetRetainRaw12(scfg.shot_analogue_gain >= 2u);
-    scfg.joiner_cfg.max_idle_wait_ms = 15000;
+    // The controller polls play mode between idle slices, never mid-burst.
+    scfg.joiner_cfg.max_idle_wait_ms = scfg.play_mode_poll_interval_ms;
     scfg.post_live_shot_rearm_cooldown_ms = 2000;
     const char* cooldown_env = std::getenv("PITRAC_V4_POST_LIVE_COOLDOWN_MS");
     if (cooldown_env && *cooldown_env) {
@@ -1117,9 +1123,48 @@ static void RunBoardV4SessionLoop() {
         }
     }
 
-    // Initialize YOLO26 ball detector and SpinPredictor on demand when running dry/live shot loop.
+    // Parse PITRAC_V4_DETECTOR_MODE (hybrid|classical|yolo; default hybrid) and
+    // PITRAC_V4_SPIN_BACKEND (zero_ml|spincnn; default zero_ml — lazy SpinCNN opt-in).
+    std::string detector_mode_str = "hybrid";
+    if (const char* det_env = std::getenv("PITRAC_V4_DETECTOR_MODE"); det_env && *det_env) {
+        std::string v(det_env);
+        for (char& ch : v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (v == "hybrid" || v == "classical" || v == "yolo") {
+            detector_mode_str = v;
+        } else {
+            GS_LOG_MSG(warning, "Unknown PITRAC_V4_DETECTOR_MODE=" + v + "; defaulting to hybrid");
+        }
+    } else if (const char* classical_bg_env = std::getenv("PITRAC_V4_CLASSICAL_BG");
+               classical_bg_env && (*classical_bg_env == '0' || *classical_bg_env == 'f' || *classical_bg_env == 'F')) {
+        detector_mode_str = "yolo";
+    }
+    scfg.pipeline_cfg.detector_mode =
+        (detector_mode_str == "yolo") ? DetectorMode::kYolo
+      : (detector_mode_str == "classical") ? DetectorMode::kClassical
+      : DetectorMode::kHybrid;
+    scfg.pipeline_cfg.enable_classical_strobe_bg = (detector_mode_str != "yolo");
+
+    std::string spin_backend_str = "zero_ml";
+    if (const char* sb_env = std::getenv("PITRAC_V4_SPIN_BACKEND"); sb_env && *sb_env) {
+        std::string v(sb_env);
+        for (char& ch : v) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        if (v == "zero_ml" || v == "spincnn") {
+            spin_backend_str = v;
+        } else {
+            GS_LOG_MSG(warning, "Unknown PITRAC_V4_SPIN_BACKEND=" + v + "; defaulting to zero_ml");
+        }
+    }
+    const bool want_spincnn = (spin_backend_str == "spincnn");
+    scfg.pipeline_cfg.spin_backend = want_spincnn ? SpinBackend::kSpinCnn : SpinBackend::kZeroMl;
+
+    // Initialize YOLO26 ball detector (1x4 serial NCNN; A1d verified faster & -63 MB RSS vs 2x2).
+    // SpinPredictor is strictly lazy-loaded ONLY when PITRAC_V4_SPIN_BACKEND=spincnn!
     std::unique_ptr<NCNNDetector> detector;
     std::unique_ptr<SpinPredictor> spin_predictor;
+    std::unique_ptr<SpinPredictor> spin_predictor_cam1;
+    const char* par_spin_env = std::getenv("PITRAC_V4_PARALLEL_SPIN");
+    bool want_parallel_spin = !(par_spin_env && (*par_spin_env == '0' || *par_spin_env == 'f' || *par_spin_env == 'F'));
+    int spin_num_threads = want_parallel_spin ? 2 : 3;
     if (scfg.mode != SessionMode::kStandby) {
         NCNNDetector::Config dcfg{};
         dcfg.param_path = "/etc/pitrac/models/yolo26-ball-detector/best.ncnn.param";
@@ -1133,22 +1178,39 @@ static void RunBoardV4SessionLoop() {
         auto det = std::make_unique<NCNNDetector>(dcfg);
         if (det->Initialize()) {
             detector = std::move(det);
-            GS_LOG_MSG(info, "Board v4 YOLO26 NCNN detector (736x544) initialized for M4/M5 shot loop");
+            GS_LOG_MSG(info, "Board v4 YOLO26 NCNN detector (736x544, 1x4 threads) initialized for M4/M5 shot loop");
         } else {
             GS_LOG_MSG(warning, "Board v4 YOLO26 NCNN init failed; running without ML detections");
         }
 
-        SpinPredictor::Config spcfg{};
-        spcfg.param_path = "/etc/pitrac/models/spin-predictor/best.ncnn.param";
-        spcfg.bin_path = "/etc/pitrac/models/spin-predictor/best.ncnn.bin";
-        auto sp = std::make_unique<SpinPredictor>(spcfg);
-        if (sp->Initialize()) {
-            spin_predictor = std::move(sp);
-            GS_LOG_MSG(info, "Board v4 SpinPredictor NCNN model initialized for same-camera spin");
+        if (want_spincnn) {
+            SpinPredictor::Config spcfg{};
+            spcfg.param_path = "/etc/pitrac/models/spin-predictor/best.ncnn.param";
+            spcfg.bin_path = "/etc/pitrac/models/spin-predictor/best.ncnn.bin";
+            spcfg.num_threads = spin_num_threads;
+            auto sp = std::make_unique<SpinPredictor>(spcfg);
+            if (sp->Initialize()) {
+                spin_predictor = std::move(sp);
+                if (want_parallel_spin) {
+                    auto sp1 = std::make_unique<SpinPredictor>(spcfg);
+                    if (sp1->Initialize()) {
+                        spin_predictor_cam1 = std::move(sp1);
+                        GS_LOG_MSG(info, "Board v4 A1d 2x2 parallel CAM0||CAM1 SpinPredictor initialized (+10 MB RSS)");
+                    } else {
+                        want_parallel_spin = false;
+                    }
+                }
+                if (!spin_predictor_cam1) {
+                    GS_LOG_MSG(info, "Board v4 SpinPredictor NCNN model initialized for same-camera spin");
+                }
+            } else {
+                GS_LOG_MSG(warning, "Board v4 SpinPredictor init failed; spin will report UNAVAILABLE");
+            }
         } else {
-            GS_LOG_MSG(warning, "Board v4 SpinPredictor init failed; spin will report UNAVAILABLE");
+            GS_LOG_MSG(info, "Board v4 Zero-ML 4-ori anisotropic DFT dimple-relief spin backend active (SpinCNN not loaded)");
         }
     }
+    scfg.pipeline_cfg.enable_parallel_cam_spin = (want_spincnn && want_parallel_spin && spin_predictor && spin_predictor_cam1);
 
     if (scfg.shot_analogue_gain >= 2u) {
         // Use native 12-bit Y12P for free-running Ready-for-Hit preview so dim indoor
@@ -1164,7 +1226,13 @@ static void RunBoardV4SessionLoop() {
 
     const std::string img_dir = "/var/lib/pitrac/images";
     std::array<int64_t, 2> last_ready_preview_ms{0, 0};
+    double s1_refine_ms_acc = 0.0;
     BoardV4SessionHooks hooks{};
+    hooks.take_stage1_refine_ms = [&s1_refine_ms_acc]() -> double {
+        const double v = s1_refine_ms_acc;
+        s1_refine_ms_acc = 0.0;
+        return v;
+    };
     hooks.should_stop = []() { return !GolfSimGlobals::golf_sim_running_; };
     hooks.log = [](const std::string& level, const std::string& msg) {
         if (level == "error") {
@@ -1175,8 +1243,8 @@ static void RunBoardV4SessionLoop() {
             GS_LOG_MSG(info, msg);
         }
     };
-    hooks.detect_balls = [&detector, &backend, &rig, &scfg, &img_dir, &last_ready_preview_ms](
-        CameraRole role, const RawFrame& frame) {
+    auto detect_yolo = [&detector, &backend, &rig, &scfg, &img_dir, &last_ready_preview_ms, &s1_refine_ms_acc](
+        CameraRole role, const RawFrame& frame, const RawFrame* raw_frame, const RawFrame* bg_frame, double bg_scale) {
         std::vector<BallDetection2D> out;
         if (!detector || !frame.valid || frame.data.empty()) {
             return out;
@@ -1221,14 +1289,25 @@ static void RunBoardV4SessionLoop() {
             b.confidence = d.confidence;
             raw_dets.push_back(b);
         }
-        out.reserve(raw_dets.size());
-        for (const auto& b : raw_dets) {
-            if (is_preview) {
-                out.push_back(b);
-            } else {
-                const RefinedBallCircle refined = RefineBallCircleSubpixel(*work_frame, b, {}, &raw_dets);
-                out.push_back(refined.detection);
+        if (is_preview) {
+            out = std::move(raw_dets);
+        } else {
+            const auto t_s1_0 = std::chrono::steady_clock::now();
+            const size_t n_raw = raw_dets.size();
+            out.resize(n_raw);
+            const CameraIntrinsics* cam_intr = (role == CameraRole::kCam0) ? &rig.cam0 : &rig.cam1;
+            const RawFrame& ref_src = raw_frame ? *raw_frame : *work_frame;
+#if defined(_OPENMP)
+            #pragma omp parallel for schedule(dynamic) if(n_raw >= 2u)
+#endif
+            for (int bi = 0; bi < static_cast<int>(n_raw); ++bi) {
+                const RefinedBallCircle refined =
+                    RefineBallCircleSubpixel(ref_src, raw_dets[static_cast<size_t>(bi)], {}, &raw_dets,
+                                             cam_intr, bg_frame, bg_scale);
+                out[static_cast<size_t>(bi)] = refined.detection;
             }
+            s1_refine_ms_acc += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t_s1_0).count();
         }
 
         // Only write annotated Ready-Zone live preview JPEGs while in free-running preview
@@ -1393,6 +1472,13 @@ static void RunBoardV4SessionLoop() {
         }
         return out;
     };
+    hooks.detect_balls = [detect_yolo](CameraRole role, const RawFrame& frame) {
+        return detect_yolo(role, frame, nullptr, nullptr, 0.0);
+    };
+    hooks.detect_balls_with_bg = [detect_yolo](CameraRole role, const RawFrame& work,
+                                               const RawFrame& raw, const RawFrame& bg, double scale) {
+        return detect_yolo(role, work, &raw, &bg, scale);
+    };
     auto prepare_equal_spin_crops = [](
         const RawFrame& frame1,
         const RawFrame& frame2,
@@ -1446,7 +1532,8 @@ static void RunBoardV4SessionLoop() {
             spin_hint.reverse_z_deg,
             fwd);
     };
-    hooks.spin_predict_on_bundle = [&spin_predictor, prepare_equal_spin_crops, camera_spin_z_range](
+    if (want_spincnn) {
+    hooks.spin_predict_on_bundle = [&spin_predictor, &spin_predictor_cam1, &scfg, spin_num_threads, prepare_equal_spin_crops, camera_spin_z_range](
         const JoinedShotBundle& bundle,
         CameraRole role,
         const BallDetection2D& det1,
@@ -1455,11 +1542,32 @@ static void RunBoardV4SessionLoop() {
         const Vec3d& view_offset_2_deg,
         const SpinShotHint& spin_hint) -> SpinPredictionOutput {
         SpinPredictionOutput sp_out{};
-        if (!spin_predictor || !spin_predictor->IsInitialized()) return sp_out;
+        SpinPredictor* sp_inst =
+            (scfg.pipeline_cfg.enable_parallel_cam_spin && spin_predictor_cam1 && role == CameraRole::kCam1)
+                ? spin_predictor_cam1.get()
+                : spin_predictor.get();
+        if (!sp_inst || !sp_inst->IsInitialized()) return sp_out;
 
         const RawFrame* f1 = bundle.GetCamFrame(role, det1.frame_index);
         const RawFrame* f2 = bundle.GetCamFrame(role, det2.frame_index);
         if (!f1 || !f2) return sp_out;
+
+        struct ScopedOmpGuard {
+            int prev = 0;
+            bool on = false;
+            ScopedOmpGuard(bool en, int n) : on(en && n > 0) {
+                #ifdef _OPENMP
+                if (on) { prev = omp_get_max_threads(); omp_set_num_threads(n); }
+                #else
+                (void)n;
+                #endif
+            }
+            ~ScopedOmpGuard() {
+                #ifdef _OPENMP
+                if (on && prev > 0) omp_set_num_threads(prev);
+                #endif
+            }
+        } omp_guard(scfg.pipeline_cfg.enable_parallel_cam_spin, spin_num_threads);
 
         std::vector<float> buf1, buf2;
         cv::Mat crop1, crop2;
@@ -1470,7 +1578,7 @@ static void RunBoardV4SessionLoop() {
 
         const SpinZRangeDeg z_range = camera_spin_z_range(role, spin_hint);
         cv::Matx33d R_mid = cv::Matx33d::eye();
-        const SpinPredictor::Result res = spin_predictor->PredictContinuous(
+        const SpinPredictor::Result res = sp_inst->PredictContinuous(
             crop1, r1, crop2, r2,
             cv::Vec3d(view_offset_1_deg[0], view_offset_1_deg[1], view_offset_1_deg[2]),
             cv::Vec3d(view_offset_2_deg[0], view_offset_2_deg[1], view_offset_2_deg[2]),
@@ -1560,15 +1668,54 @@ static void RunBoardV4SessionLoop() {
             cv::Vec3d(view_offset_2_deg[0], view_offset_2_deg[1], view_offset_2_deg[2]),
             cv_cands);
     };
+    }  // if (want_spincnn)
     const char* bg_sub_env = std::getenv("PITRAC_V4_BG_SUB");
     if (bg_sub_env && (*bg_sub_env == '0' || *bg_sub_env == 'f' || *bg_sub_env == 'F')) {
         scfg.pipeline_cfg.enable_bg_subtraction = false;
     }
+    if (scfg.pipeline_cfg.enable_classical_strobe_bg) {
+        GS_LOG_MSG(info, "Board v4 st>=2 classical strobe_bg detector ENABLED (mode=" + detector_mode_str + ")");
+        hooks.detect_balls_classical = [&rig, &s1_refine_ms_acc](
+            const JoinedShotBundle& raw_bundle,
+            const JoinedShotBundle& work_bundle,
+            std::vector<BallDetection2D>& det0_out,
+            std::vector<BallDetection2D>& det1_out) -> bool {
+            std::vector<ClassicalDetRecord> rec0, rec1;
+            ClassicalDetectTimings timings{};
+            DetectBallsClassicalStrobeBg(
+                raw_bundle, work_bundle, rig, ClassicalDetectorConfig{},
+                det0_out, det1_out, rec0, rec1, timings);
+            s1_refine_ms_acc += timings.refine_ms;
+            return true;
+        };
+    }
+    hooks.poll_play_mode = []() -> std::optional<EffectivePlayMode> {
+#ifdef __unix__
+        const std::string body = GsHttpClient::GetInternalJson("/api/internal/session-mode");
+        if (body.empty()) return std::nullopt;
+        const std::string key = "\"effective_mode\"";
+        const size_t kpos = body.find(key);
+        if (kpos == std::string::npos) return std::nullopt;
+        size_t pos = kpos + key.size();
+        while (pos < body.size() && std::isspace(static_cast<unsigned char>(body[pos]))) ++pos;
+        if (pos >= body.size() || body[pos] != ':') return std::nullopt;
+        ++pos;
+        while (pos < body.size() && std::isspace(static_cast<unsigned char>(body[pos]))) ++pos;
+        if (pos >= body.size() || body[pos] != '"') return std::nullopt;
+        ++pos;
+        const size_t end = body.find('"', pos);
+        if (end == std::string::npos) return std::nullopt;
+        const std::string val = body.substr(pos, end - pos);
+        if (val == "putt") return EffectivePlayMode::kPutt;
+        if (val == "full_swing") return EffectivePlayMode::kFullSwing;
+#endif
+        return std::nullopt;
+    };
     const char* c4_env = std::getenv("PITRAC_V4_ENABLE_C4_FALLBACK");
-    const bool enable_c4 = !(c4_env && (*c4_env == '0' || *c4_env == 'f' || *c4_env == 'F'));
+    const bool enable_c4 = want_spincnn && !(c4_env && (*c4_env == '0' || *c4_env == 'f' || *c4_env == 'F'));
     if (enable_c4) {
         GS_LOG_MSG(info, "Board v4 C4 Pass-2 stereo-corroborated wide spin fallback ENABLED");
-        hooks.spin_wide_fallback_on_bundle = [&spin_predictor, prepare_equal_spin_crops, camera_spin_z_range](
+        hooks.spin_wide_fallback_on_bundle = [&spin_predictor, &spin_predictor_cam1, &scfg, spin_num_threads, prepare_equal_spin_crops, camera_spin_z_range](
             const JoinedShotBundle& bundle,
             CameraRole role,
             const BallDetection2D& det1,
@@ -1578,10 +1725,30 @@ static void RunBoardV4SessionLoop() {
             const Mat3d* seed_R_mid,
             const SpinShotHint& spin_hint) -> SpinPredictionOutput {
             SpinPredictionOutput sp_out{};
-            if (!spin_predictor || !spin_predictor->IsInitialized()) return sp_out;
+            SpinPredictor* sp_inst =
+                (scfg.pipeline_cfg.enable_parallel_cam_spin && spin_predictor_cam1 && role == CameraRole::kCam1)
+                    ? spin_predictor_cam1.get()
+                    : spin_predictor.get();
+            if (!sp_inst || !sp_inst->IsInitialized()) return sp_out;
             const RawFrame* f1 = bundle.GetCamFrame(role, det1.frame_index);
             const RawFrame* f2 = bundle.GetCamFrame(role, det2.frame_index);
             if (!f1 || !f2) return sp_out;
+            struct ScopedOmpGuard {
+                int prev = 0;
+                bool on = false;
+                ScopedOmpGuard(bool en, int n) : on(en && n > 0) {
+                    #ifdef _OPENMP
+                    if (on) { prev = omp_get_max_threads(); omp_set_num_threads(n); }
+                    #else
+                    (void)n;
+                    #endif
+                }
+                ~ScopedOmpGuard() {
+                    #ifdef _OPENMP
+                    if (on && prev > 0) omp_set_num_threads(prev);
+                    #endif
+                }
+            } omp_guard(scfg.pipeline_cfg.enable_parallel_cam_spin, spin_num_threads);
             std::vector<float> buf1, buf2;
             cv::Mat crop1, crop2;
             float r1 = 0.0f, r2 = 0.0f;
@@ -1599,7 +1766,7 @@ static void RunBoardV4SessionLoop() {
             const SpinZRangeDeg z_range = camera_spin_z_range(role, spin_hint);
             cv::Matx33d R_mid = cv::Matx33d::eye();
             float margin = 0.0f;
-            const SpinPredictor::Result res = spin_predictor->PredictContinuousWideFallback(
+            const SpinPredictor::Result res = sp_inst->PredictContinuousWideFallback(
                 crop1, r1, crop2, r2,
                 cv::Vec3d(view_offset_1_deg[0], view_offset_1_deg[1], view_offset_1_deg[2]),
                 cv::Vec3d(view_offset_2_deg[0], view_offset_2_deg[1], view_offset_2_deg[2]),
@@ -1743,7 +1910,9 @@ static void RunBoardV4SessionLoop() {
                 << ",\"enable_physical_radius_gate\":" << (scfg.pipeline_cfg.enable_physical_radius_gate ? "true" : "false")
                 << ",\"position_uncertainty_mm\":" << scfg.pipeline_cfg.pulse_cfg.position_uncertainty_mm
                 << ",\"enable_c4\":" << (enable_c4 ? "true" : "false")
-                << ",\"enable_bg_subtraction\":" << (scfg.pipeline_cfg.enable_bg_subtraction ? "true" : "false") << "}";
+                << ",\"enable_bg_subtraction\":" << (scfg.pipeline_cfg.enable_bg_subtraction ? "true" : "false")
+                << ",\"detector_mode\":\"" << detector_mode_str << "\""
+                << ",\"spin_backend\":\"" << spin_backend_str << "\"}";
 
         DatasetArchiveMetadata archive_meta{};
         archive_meta.tag = dataset_tag;
@@ -1759,7 +1928,9 @@ static void RunBoardV4SessionLoop() {
         archive_meta.session_id = scfg.session_id;
         archive_meta.input_source = (scfg.shot_analogue_gain >= 2u) ? "raw12" : "grey8";
         archive_meta.yolo_model_sha256 = file_sha256_or_empty("/etc/pitrac/models/yolo26-ball-detector/best.ncnn.bin");
-        archive_meta.spin_model_sha256 = file_sha256_or_empty("/etc/pitrac/models/spin-predictor/best.ncnn.bin");
+        archive_meta.spin_model_sha256 = want_spincnn
+            ? file_sha256_or_empty("/etc/pitrac/models/spin-predictor/best.ncnn.bin")
+            : std::string();
         archive_meta.pipeline_config_json = pcfg_os.str();
         hooks.archive_shot = [dataset_dir, archive_meta](
             const JoinedShotBundle& bundle,

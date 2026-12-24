@@ -180,6 +180,19 @@ ALT_53_GAPS_COMMAND = "shot pat gaps 53 99 64 78"
 OPTICAL_GAPS_PRESETS = frozenset({"default", "t1_opt", "wide_halfball", "alt_56", "alt_53"})
 OPTICAL_PATTERN_MODES = frozenset({"lut", "short"})
 MIC_ONLY_PRESETS = frozenset({"t1_a", "t1_a_20us", "driver", "iron", "wedge", "short", "mixed", "putter"})
+LIVE_TRIGGER_MODES = frozenset({"optical_short", "mic_putter"})
+SHOT_PROBE_MIN_WIDTH_US = 10
+SHOT_PROBE_MAX_WIDTH_US = 15
+SHOT_PROBE_DEFAULT_WIDTH_US = 15
+EXPOSURE_MODES = frozenset({"indoor", "outdoor"})
+OUTDOOR_HOLD_MIN_US = 110
+OUTDOOR_HOLD_MAX_US = 500
+OUTDOOR_HOLD_DEFAULT_US = 120
+OUTDOOR_MAX_HOLD0_MIN_US = 110
+OUTDOOR_MAX_HOLD0_MAX_US = 2500
+OUTDOOR_MAX_HOLD0_DEFAULT_US = 1500
+SHOT_GAIN_ALLOWED = frozenset({4, 8})
+SHOT_GAIN_DEFAULT = 8
 PIV_PERIOD_MIN_US = 4500
 PIV_PERIOD_MAX_US = 25000
 PIV_PERIOD_DEFAULT_US = 11500
@@ -562,9 +575,18 @@ class BoardDaemonCore:
         self._roi_height: int = roi_height
         self._piv_period_us: Optional[int] = piv_period_us
         self._beam_path_mm: Optional[float] = beam_path_mm
+        self._pattern_mode: str = "short"
+        self._exposure_mode: str = "indoor"
+        self._outdoor_hold_us: int = OUTDOOR_HOLD_DEFAULT_US
+        self._outdoor_max_hold0_us: int = OUTDOOR_MAX_HOLD0_DEFAULT_US
+        self._shot_gain: int = SHOT_GAIN_DEFAULT
+        self._supports_outdoor_shutter: bool = False
+        self._live_trigger_mode: str = "optical_short"
         self._session_timing_path = self._state_dir / "session_timing.json"
-        if piv_period_us is None and beam_path_mm is None:
-            self._load_session_timing()
+        self._load_session_timing(
+            load_piv=(piv_period_us is None and beam_path_mm is None),
+            load_bp=(piv_period_us is None and beam_path_mm is None),
+        )
         self._dry_beam_settle_s = max(0.0, float(dry_beam_settle_s))
         self._sleep_fn = sleep_fn
         self._read_system_ready_fn = read_system_ready_fn
@@ -652,7 +674,7 @@ class BoardDaemonCore:
             return self._piv_period_us
         return recommended_piv_period_us_for_roi_height(self._roi_height)
 
-    def _load_session_timing(self) -> None:
+    def _load_session_timing(self, *, load_piv: bool = True, load_bp: bool = True) -> None:
         if not self._session_timing_path.exists():
             return
         try:
@@ -661,23 +683,45 @@ class BoardDaemonCore:
             return
         if not isinstance(raw, dict):
             return
-        piv = raw.get("piv_period_us")
-        if type(piv) is int and PIV_PERIOD_MIN_US <= piv <= PIV_PERIOD_MAX_US:
-            self._piv_period_us = piv
-        bp = raw.get("beam_path_mm")
-        if not isinstance(bp, bool) and isinstance(bp, (int, float)):
-            bp_f = float(bp)
-            if math.isfinite(bp_f) and BEAM_PATH_MIN_MM <= bp_f <= BEAM_PATH_MAX_MM:
-                self._beam_path_mm = round(bp_f, 2)
+        if load_piv:
+            piv = raw.get("piv_period_us")
+            if type(piv) is int and PIV_PERIOD_MIN_US <= piv <= PIV_PERIOD_MAX_US:
+                self._piv_period_us = piv
+        if load_bp:
+            bp = raw.get("beam_path_mm")
+            if not isinstance(bp, bool) and isinstance(bp, (int, float)):
+                bp_f = float(bp)
+                if math.isfinite(bp_f) and BEAM_PATH_MIN_MM <= bp_f <= BEAM_PATH_MAX_MM:
+                    self._beam_path_mm = round(bp_f, 2)
+        pm = raw.get("pattern_mode")
+        if isinstance(pm, str) and pm in OPTICAL_PATTERN_MODES:
+            self._pattern_mode = pm
+        exp_mode = raw.get("exposure_mode")
+        if isinstance(exp_mode, str) and exp_mode in EXPOSURE_MODES:
+            self._exposure_mode = exp_mode
+        out_hold = raw.get("outdoor_hold_us")
+        if type(out_hold) is int and OUTDOOR_HOLD_MIN_US <= out_hold <= OUTDOOR_HOLD_MAX_US:
+            self._outdoor_hold_us = out_hold
+        out_h0 = raw.get("outdoor_max_hold0_us")
+        if type(out_h0) is int and OUTDOOR_MAX_HOLD0_MIN_US <= out_h0 <= OUTDOOR_MAX_HOLD0_MAX_US:
+            self._outdoor_max_hold0_us = out_h0
+        sg = raw.get("shot_gain")
+        if type(sg) is int and sg in SHOT_GAIN_ALLOWED:
+            self._shot_gain = sg
 
     def _save_session_timing_locked(self) -> None:
         with self._storage_io():
             atomic_write_json(
                 self._session_timing_path,
                 {
-                    "version": 1,
+                    "version": 2,
                     "piv_period_us": self._piv_period_us,
                     "beam_path_mm": self._beam_path_mm,
+                    "pattern_mode": self._pattern_mode,
+                    "exposure_mode": self._exposure_mode,
+                    "outdoor_hold_us": self._outdoor_hold_us,
+                    "outdoor_max_hold0_us": self._outdoor_max_hold0_us,
+                    "shot_gain": self._shot_gain,
                     "updated_at": datetime.now(timezone.utc).isoformat(),
                 },
             )
@@ -945,6 +989,8 @@ class BoardDaemonCore:
         self._live_applied_beam_duty_pct = None
         self._last_strobe_cal = None
         self._last_strobe_cal_epoch = -1
+        self._supports_outdoor_shutter = False
+        self._live_trigger_mode = "optical_short"
         if self._v174_sup_active:
             self._v174_sup_dirty = True
         if self._link is not None:
@@ -976,6 +1022,244 @@ class BoardDaemonCore:
             ))
         )
 
+    def _parse_piv_readback_locked(self, output: str) -> Dict[str, Any]:
+        """Parse `shot pat piv` output and update `_supports_outdoor_shutter` from `exp=`."""
+        m_exp = re.search(r"\bexp=(indoor|outdoor)\b", output)
+        m_hold = re.search(r"\bout_hold=(\d+)\b", output)
+        m_h0 = re.search(r"\bout_h0=(\d+)\b", output)
+        m_per = re.search(r"\bperiod=(\d+)\b", output)
+        self._supports_outdoor_shutter = m_exp is not None
+        return {
+            "period": int(m_per.group(1)) if m_per else None,
+            "exp": m_exp.group(1) if m_exp else None,
+            "out_hold": int(m_hold.group(1)) if m_hold else None,
+            "out_h0": int(m_h0.group(1)) if m_h0 else None,
+            "supports_outdoor_shutter": self._supports_outdoor_shutter,
+        }
+
+    def _apply_exposure_mode_to_mcu_locked(
+        self,
+        target_mode: str,
+        target_hold: int,
+        target_h0: int,
+        *,
+        cur_piv_output: Optional[str] = None,
+        fail_closed: bool = False,
+    ) -> Dict[str, Any]:
+        """Probe `exp=` in `shot pat piv` and apply exposure_mode/outdoor_hold/outdoor_max_hold0."""
+        if not (self._capabilities.ticketed_cli and self._capabilities.multi_frame_shots):
+            self._supports_outdoor_shutter = False
+            if target_mode == "outdoor":
+                if fail_closed:
+                    raise LeaseError("CAPABILITY_UNAVAILABLE", "Outdoor shutter mode requires FW 1.86+")
+                return {
+                    "synced": False,
+                    "skipped": True,
+                    "reason": "capability_unavailable",
+                    "supports_outdoor_shutter": False,
+                }
+            return {
+                "synced": True,
+                "skipped": True,
+                "changed": False,
+                "exposure_mode": "indoor",
+                "supports_outdoor_shutter": False,
+            }
+        try:
+            piv_out = cur_piv_output
+            if piv_out is None:
+                cur_res = self._run_ticketed_cli_locked("shot pat piv", intent="exposure_mode_readback")
+                if not _cli_result_ok_clean(cur_res):
+                    msg = cur_res["output"].strip() or "Could not read MCU PIV exposure settings"
+                    if fail_closed:
+                        raise LeaseError("PILOT_UNVERIFIED", msg)
+                    return {"synced": False, "skipped": False, "changed": False, "error": msg}
+                piv_out = cur_res["output"]
+            parsed = self._parse_piv_readback_locked(piv_out)
+            if not re.search(r"^piv\s*:\s*(?:on|off)\s+\(.*\bperiod=\d+\b.*\)\s*$", piv_out, re.MULTILINE) or (
+                not self._supports_outdoor_shutter and re.search(r"\bexp=", piv_out)
+            ):
+                raise LeaseError("PILOT_UNVERIFIED", "Invalid MCU PIV exposure readback")
+            if not self._supports_outdoor_shutter:
+                if target_mode == "outdoor":
+                    if fail_closed:
+                        raise LeaseError("CAPABILITY_UNAVAILABLE", "Outdoor shutter mode requires FW 1.86+")
+                    return {
+                        "synced": False,
+                        "skipped": True,
+                        "reason": "capability_unavailable",
+                        "supports_outdoor_shutter": False,
+                    }
+                return {
+                    "synced": True,
+                    "skipped": True,
+                    "changed": False,
+                    "exposure_mode": "indoor",
+                    "outdoor_hold_us": target_hold,
+                    "outdoor_max_hold0_us": target_h0,
+                    "supports_outdoor_shutter": False,
+                    "output": piv_out,
+                }
+            # Both target values can be individually in range but impossible
+            # together. Reject before the first write can partially change a shot.
+            if target_hold > target_h0:
+                raise LeaseError("INVALID_PARAMS", "outdoor_hold_us must not exceed outdoor_max_hold0_us")
+            cur_h0 = parsed["out_h0"]
+            if cur_h0 is None or parsed["out_hold"] is None or parsed["out_hold"] > cur_h0:
+                raise LeaseError("PILOT_UNVERIFIED", "Invalid MCU PIV outdoor hold readback")
+            if (
+                parsed["exp"] == target_mode
+                and parsed["out_hold"] == target_hold
+                and parsed["out_h0"] == target_h0
+            ):
+                return {
+                    "synced": True,
+                    "skipped": False,
+                    "changed": False,
+                    "exposure_mode": target_mode,
+                    "outdoor_hold_us": target_hold,
+                    "outdoor_max_hold0_us": target_h0,
+                    "supports_outdoor_shutter": True,
+                    "output": piv_out,
+                }
+            # Keep hold <= max_hold0 across every intermediate CLI step: raise max_hold0
+            # before hold when increasing max_hold0, and lower hold before max_hold0 otherwise.
+            if target_h0 > cur_h0:
+                param_steps = (
+                    ("piv_outdoor_max_hold0_us", target_h0, cur_h0),
+                    ("piv_outdoor_hold_us", target_hold, parsed["out_hold"]),
+                    ("piv_exposure_mode", target_mode, parsed["exp"]),
+                )
+            else:
+                param_steps = (
+                    ("piv_outdoor_hold_us", target_hold, parsed["out_hold"]),
+                    ("piv_outdoor_max_hold0_us", target_h0, cur_h0),
+                    ("piv_exposure_mode", target_mode, parsed["exp"]),
+                )
+            for param_name, val, cur_val in param_steps:
+                if cur_val == val:
+                    continue
+                upd = self._run_ticketed_cli_locked(
+                    f"shot pat {param_name} {val}",
+                    intent=f"exposure_sync_{param_name}",
+                )
+                if not _cli_result_ok_clean(upd) or not re.search(
+                    rf"^shot param updated \(runtime-only\):\s*{re.escape(param_name)}={re.escape(str(val))}\s*$",
+                    upd["output"],
+                    re.MULTILINE,
+                ):
+                    msg = upd["output"].strip() or f"MCU rejected {param_name}={val}"
+                    if fail_closed:
+                        raise LeaseError("PILOT_UNVERIFIED", msg)
+                    return {"synced": False, "skipped": False, "changed": False, "error": msg}
+            ver_res = self._run_ticketed_cli_locked("shot pat piv", intent="exposure_mode_verify")
+            if not _cli_result_ok_clean(ver_res):
+                msg = ver_res["output"].strip() or "Could not verify MCU PIV exposure settings"
+                if fail_closed:
+                    raise LeaseError("PILOT_UNVERIFIED", msg)
+                return {"synced": False, "skipped": False, "changed": False, "error": msg}
+            ver_parsed = self._parse_piv_readback_locked(ver_res["output"])
+            if (
+                ver_parsed["exp"] != target_mode
+                or ver_parsed["out_hold"] != target_hold
+                or ver_parsed["out_h0"] != target_h0
+            ):
+                msg = ver_res["output"].strip() or "MCU readback mismatch for PIV exposure settings"
+                if fail_closed:
+                    raise LeaseError("PILOT_UNVERIFIED", msg)
+                return {"synced": False, "skipped": False, "changed": False, "error": msg}
+            return {
+                "synced": True,
+                "skipped": False,
+                "changed": True,
+                "exposure_mode": target_mode,
+                "outdoor_hold_us": target_hold,
+                "outdoor_max_hold0_us": target_h0,
+                "supports_outdoor_shutter": True,
+                "output": ver_res["output"],
+            }
+        except (pitrac_link.LinkError, pitrac_link.WriteFailure, OSError, LeaseError) as exc:
+            if fail_closed:
+                raise
+            return {"synced": False, "skipped": False, "changed": False, "error": str(exc)}
+
+    def _observe_live_trigger_mode_locked(self, cfg_output: str) -> None:
+        # A daemon restart need not reset the MCU's runtime-only microphone mode.
+        if re.search(r"^shot cfg\s*:.*\bmic=only\(putter,beam=off\)", cfg_output, re.MULTILINE):
+            self._live_trigger_mode = "mic_putter"
+        elif re.search(r"^shot cfg\s*:.*\bmic=(log|off)\b", cfg_output, re.MULTILINE):
+            self._live_trigger_mode = "optical_short"
+
+    def _sync_pattern_mode_if_idle_locked(
+        self,
+        status: Dict[str, Any],
+        *,
+        fail_closed: bool = False,
+    ) -> Dict[str, Any]:
+        """Prevent reboot reversion to legacy 45 ms LUT by syncing mode=short while IDLE and LIVE OFF."""
+        if not (self._capabilities.ticketed_cli and self._capabilities.multi_frame_shots):
+            return {"synced": False, "skipped": True, "reason": "capability_unavailable", "pattern_mode": self._pattern_mode}
+        if not self._is_mcu_idle_for_timing_sync_locked(status):
+            return {"synced": False, "skipped": True, "reason": "mcu_not_idle", "pattern_mode": self._pattern_mode}
+        try:
+            shot_chk = self._run_ticketed_cli_locked("shot", intent="pattern_mode_check_idle")
+            if not _cli_result_ok_clean(shot_chk) or not re.search(
+                r"^shot state\s*:\s*IDLE\b", shot_chk["output"], re.MULTILINE
+            ):
+                return {"synced": False, "skipped": True, "reason": "shot_not_idle", "pattern_mode": self._pattern_mode}
+            # `shot cfg` is read-only, including while LIVE. Skipping a pattern
+            # write must not skip the trigger readback used by LM at startup.
+            cfg_res = self._run_ticketed_cli_locked("shot cfg", intent="pattern_mode_readback")
+            if not _cli_result_ok_clean(cfg_res):
+                msg = cfg_res["output"].strip() or "Could not read shot cfg for pattern_mode sync"
+                raise LeaseError("PILOT_UNVERIFIED", msg)
+            self._observe_live_trigger_mode_locked(cfg_res["output"])
+            if self._pattern_mode == "lut":
+                return {"synced": True, "skipped": True, "reason": "explicit_lut", "pattern_mode": "lut"}
+            live_chk = self._run_ticketed_cli_locked("strobe live", intent="pattern_mode_check_live")
+            parsed_live = parse_strobe_live_status(live_chk["output"]) if _cli_result_ok_clean(live_chk) else {}
+            if parsed_live:
+                self._record_strobe_cal_locked(parsed_live)
+            if parsed_live.get("live_armed"):
+                return {
+                    "synced": False,
+                    "skipped": True,
+                    "reason": "live_armed_deferred",
+                    "pattern_mode": self._pattern_mode,
+                }
+            if not parsed_live or not re.search(r"^\s*live\s*:\s*OFF\b", live_chk["output"], re.MULTILINE):
+                msg = "LIVE OFF not confirmed before syncing pattern_mode"
+                if fail_closed:
+                    raise LeaseError("PILOT_UNVERIFIED", msg)
+                return {"synced": False, "skipped": True, "reason": "live_unknown", "pattern_mode": self._pattern_mode}
+            if re.search(r"\bmode=short\b", cfg_res["output"]):
+                return {"synced": True, "changed": False, "pattern_mode": "short"}
+            if not re.search(r"\bmode=lut\b", cfg_res["output"]):
+                if not re.search(r"^shot cfg\s*:.*\bmode=\w+", cfg_res["output"], re.MULTILINE):
+                    raise LeaseError("PILOT_UNVERIFIED", "Missing MCU shot pattern mode")
+                return {"synced": True, "skipped": True, "reason": "non_lut_mode", "pattern_mode": self._pattern_mode}
+            upd_res = self._run_ticketed_cli_locked("shot cfg mode short", intent="pattern_mode_sync_short")
+            if not _cli_result_ok_clean(upd_res) or not re.search(
+                r"^shot cfg updated \(use 'cfg save' when quiet to persist\)\.\s*$",
+                upd_res["output"],
+                re.MULTILINE,
+            ):
+                msg = upd_res["output"].strip() or "MCU rejected shot cfg mode short"
+                if fail_closed:
+                    raise LeaseError("PILOT_UNVERIFIED", msg)
+                return {"synced": False, "changed": False, "pattern_mode": "short", "error": msg}
+            ver_res = self._run_ticketed_cli_locked("shot cfg", intent="pattern_mode_verify_short")
+            if not _cli_result_ok_clean(ver_res) or not re.search(r"\bmode=short\b", ver_res["output"]):
+                msg = ver_res["output"].strip() or "MCU readback mismatch for shot cfg mode short"
+                if fail_closed:
+                    raise LeaseError("PILOT_UNVERIFIED", msg)
+                return {"synced": False, "changed": False, "pattern_mode": "short", "error": msg}
+            return {"synced": True, "changed": True, "pattern_mode": "short"}
+        except (pitrac_link.LinkError, pitrac_link.WriteFailure, OSError, LeaseError) as exc:
+            if fail_closed:
+                raise
+            return {"synced": False, "changed": False, "pattern_mode": self._pattern_mode, "error": str(exc)}
+
     def _sync_piv_period_if_idle_locked(
         self,
         status: Dict[str, Any],
@@ -998,12 +1282,13 @@ class BoardDaemonCore:
             cur_res = self._run_ticketed_cli_locked("shot pat piv", intent="piv_sync_readback")
             if not _cli_result_ok_clean(cur_res):
                 raise LeaseError("PILOT_UNVERIFIED", "Could not read MCU PIV timing")
+            self._parse_piv_readback_locked(cur_res["output"])
             if re.search(
                 rf"^piv\s*:\s*(?:on|off)\s+\(.*\bperiod={target_piv}\b.*\)\s*$",
                 cur_res["output"],
                 re.MULTILINE,
             ):
-                return {"synced": True, "changed": False, "piv_period_us": target_piv}
+                return {"synced": True, "changed": False, "piv_period_us": target_piv, "output": cur_res["output"]}
 
             upd_res = self._run_ticketed_cli_locked(
                 f"shot pat piv_period_us {target_piv}",
@@ -1029,7 +1314,8 @@ class BoardDaemonCore:
                 if fail_closed:
                     raise LeaseError("PILOT_UNVERIFIED", msg)
                 return {"synced": False, "changed": False, "piv_period_us": target_piv, "error": msg}
-            return {"synced": True, "changed": True, "piv_period_us": target_piv}
+            self._parse_piv_readback_locked(ver_res["output"])
+            return {"synced": True, "changed": True, "piv_period_us": target_piv, "output": ver_res["output"]}
         except (pitrac_link.LinkError, pitrac_link.WriteFailure, OSError, LeaseError) as exc:
             if fail_closed:
                 raise
@@ -1099,12 +1385,24 @@ class BoardDaemonCore:
                 reconciled = list(self._last_reconciled_tickets)
             status = self._poll_status_locked(force_fresh=True)
             piv_sync: Optional[Dict[str, Any]] = None
+            pattern_mode_sync: Optional[Dict[str, Any]] = None
+            exposure_sync: Optional[Dict[str, Any]] = None
             beam_path_sync: Optional[Dict[str, Any]] = None
             if self._is_mcu_idle_for_timing_sync_locked(status):
                 if self._capabilities.multi_frame_shots:
                     piv_sync = self._sync_piv_period_if_idle_locked(status, fail_closed=False)
+                    if piv_sync.get("synced"):
+                        exposure_sync = self._apply_exposure_mode_to_mcu_locked(
+                            self._exposure_mode,
+                            self._outdoor_hold_us,
+                            self._outdoor_max_hold0_us,
+                            cur_piv_output=piv_sync["output"],
+                            fail_closed=False,
+                        )
+                    pattern_mode_sync = self._sync_pattern_mode_if_idle_locked(status, fail_closed=False)
                 if self._beam_path_mm is not None:
                     beam_path_sync = self._sync_beam_path_if_idle_locked(status, fail_closed=False)
+                status = self._poll_status_locked(force_fresh=False)
             out: Dict[str, Any] = {
                 "capabilities": self._capabilities.to_dict(),
                 "reconciled_tickets": reconciled,
@@ -1112,6 +1410,10 @@ class BoardDaemonCore:
             }
             if piv_sync is not None:
                 out["piv_sync"] = piv_sync
+            if pattern_mode_sync is not None:
+                out["pattern_mode_sync"] = pattern_mode_sync
+            if exposure_sync is not None:
+                out["exposure_sync"] = exposure_sync
             if beam_path_sync is not None:
                 out["beam_path_sync"] = beam_path_sync
             return out
@@ -1224,6 +1526,13 @@ class BoardDaemonCore:
             "piv_period_us": self._piv_period_us,
             "effective_piv_period_us": self._effective_piv_period_us(),
             "beam_path_mm": self._beam_path_mm,
+            "pattern_mode": self._pattern_mode,
+            "live_trigger_mode": self._live_trigger_mode,
+            "exposure_mode": self._exposure_mode,
+            "outdoor_hold_us": int(self._outdoor_hold_us),
+            "outdoor_max_hold0_us": int(self._outdoor_max_hold0_us),
+            "supports_outdoor_shutter": bool(self._supports_outdoor_shutter),
+            "shot_gain": int(self._shot_gain),
             "strobe_cal": strobe_cal_out,
             "live_once": self._once_status_locked(now_ms),
             "sup_status": fresh_sup_status,
@@ -1707,6 +2016,10 @@ class BoardDaemonCore:
             if self._beam_path_mm != new_bp:
                 self._beam_path_mm = new_bp
                 timing_changed = True
+        if pattern_mode is not None and self._pattern_mode != pattern_mode:
+            self._pattern_mode = pattern_mode
+            timing_changed = True
+        self._live_trigger_mode = "optical_short"
         if timing_changed:
             self._save_session_timing_locked()
         data: Dict[str, Any] = {
@@ -1784,6 +2097,8 @@ class BoardDaemonCore:
             checked(thresh_cmd, r"^shot mic updated \(runtime-only\):")
 
         cfg_res = checked("shot cfg", rf"^shot cfg\s*:.*\bmic=only\({re.escape(pat_name)},beam=off\)")
+        if preset == "putter":
+            self._live_trigger_mode = "mic_putter"
         if preset == "t1_a":
             cust_res = checked(
                 "shot pat custom",
@@ -2351,8 +2666,8 @@ class BoardDaemonCore:
                         }
                     if not self._capabilities.shot_mic_telemetry or not self._capabilities.multi_frame_shots:
                         raise LeaseError("CAPABILITY_UNAVAILABLE", "Cannot verify LIVE optical timing")
+                    cfg_res = self._run_ticketed_cli_locked("shot cfg", intent="reuse_live_session_path_check")
                     if req_bp is not None:
-                        cfg_res = self._run_ticketed_cli_locked("shot cfg", intent="reuse_live_session_path_check")
                         m_path = re.search(r"\bpath=([0-9]+(?:\.[0-9]+)?)\s*mm\b", cfg_res["output"]) if _cli_result_ok_clean(cfg_res) else None
                         mcu_path = float(m_path.group(1)) if m_path else None
                         if mcu_path != req_bp:
@@ -2365,6 +2680,34 @@ class BoardDaemonCore:
                                     "parsed": parsed,
                                 },
                             }
+                    if not _cli_result_ok_clean(cfg_res) or not re.search(r"^shot cfg\s*:.*\bmode=\w+", cfg_res["output"], re.MULTILINE):
+                        raise LeaseError("PILOT_UNVERIFIED", "Cannot verify LIVE shot pattern mode")
+                    self._observe_live_trigger_mode_locked(cfg_res["output"])
+                    if self._pattern_mode == "short" and re.search(r"\bmode=lut\b", cfg_res["output"]):
+                        return {
+                            "ok": True,
+                            "data": {
+                                "reused": False,
+                                "live_armed": True,
+                                "reason": "pattern_mode_lut_requires_short_sync",
+                                "parsed": parsed,
+                            },
+                        }
+                    req_exp_mode = params.get("exposure_mode", self._exposure_mode)
+                    if not isinstance(req_exp_mode, str) or req_exp_mode not in EXPOSURE_MODES:
+                        raise LeaseError("INVALID_PARAMS", "exposure_mode must be 'indoor' or 'outdoor'")
+                    req_out_hold = params.get("outdoor_hold_us", self._outdoor_hold_us)
+                    if type(req_out_hold) is not int or not (OUTDOOR_HOLD_MIN_US <= req_out_hold <= OUTDOOR_HOLD_MAX_US):
+                        raise LeaseError(
+                            "INVALID_PARAMS",
+                            f"outdoor_hold_us must be integer {OUTDOOR_HOLD_MIN_US}..{OUTDOOR_HOLD_MAX_US}",
+                        )
+                    req_out_h0 = params.get("outdoor_max_hold0_us", self._outdoor_max_hold0_us)
+                    if type(req_out_h0) is not int or not (OUTDOOR_MAX_HOLD0_MIN_US <= req_out_h0 <= OUTDOOR_MAX_HOLD0_MAX_US):
+                        raise LeaseError(
+                            "INVALID_PARAMS",
+                            f"outdoor_max_hold0_us must be integer {OUTDOOR_MAX_HOLD0_MIN_US}..{OUTDOOR_MAX_HOLD0_MAX_US}",
+                        )
                     timing_changed = False
                     if req_roi_h is not None:
                         self._roi_height = req_roi_h
@@ -2379,6 +2722,19 @@ class BoardDaemonCore:
                     piv_sync_res = self._sync_piv_period_if_idle_locked(status, fail_closed=True)
                     if not piv_sync_res.get("synced"):
                         raise LeaseError("PILOT_UNVERIFIED", "LIVE PIV sync not verified")
+                    exp_sync_res = self._apply_exposure_mode_to_mcu_locked(
+                        req_exp_mode, req_out_hold, req_out_h0,
+                        cur_piv_output=piv_sync_res["output"], fail_closed=True,
+                    )
+                    if (
+                        self._exposure_mode != req_exp_mode
+                        or self._outdoor_hold_us != req_out_hold
+                        or self._outdoor_max_hold0_us != req_out_h0
+                    ):
+                        self._exposure_mode = req_exp_mode
+                        self._outdoor_hold_us = req_out_hold
+                        self._outdoor_max_hold0_us = req_out_h0
+                        self._save_session_timing_locked()
                     # Record durable live teardown obligation so SHOT_SESSION owns disarm on exit.
                     self._write_reconcile_latch_locked(
                         "Reused valid in-RAM live strobe calibration for continuous LIVE session",
@@ -2400,6 +2756,7 @@ class BoardDaemonCore:
                             "session_cap_level": parsed["session_cap_level"],
                             "piv_period_us": self._effective_piv_period_us(),
                             "piv_sync": piv_sync_res,
+                            "exposure_sync": exp_sync_res,
                             "beam_path_mm": req_bp if req_bp is not None else self._beam_path_mm,
                             "start_timeout_sec": self._live_session_start_timeout_s,
                             "cal": {
@@ -2452,15 +2809,65 @@ class BoardDaemonCore:
                             if not math.isfinite(bp_f) or not (BEAM_PATH_MIN_MM <= bp_f <= BEAM_PATH_MAX_MM):
                                 raise LeaseError("INVALID_PARAMS", "beam_path_mm must be finite 0.01..1000.0")
                             bp = round(bp_f, 2)
+                    exp_mode = self._exposure_mode
+                    out_hold = self._outdoor_hold_us
+                    out_h0 = self._outdoor_max_hold0_us
+                    if "exposure_mode" in params and params["exposure_mode"] is not None:
+                        raw_exp = params["exposure_mode"]
+                        if not isinstance(raw_exp, str) or raw_exp not in EXPOSURE_MODES:
+                            raise LeaseError("INVALID_PARAMS", "exposure_mode must be 'indoor' or 'outdoor'")
+                        exp_mode = raw_exp
+                    if "outdoor_hold_us" in params and params["outdoor_hold_us"] is not None:
+                        raw_hold = params["outdoor_hold_us"]
+                        if type(raw_hold) is not int or not (OUTDOOR_HOLD_MIN_US <= raw_hold <= OUTDOOR_HOLD_MAX_US):
+                            raise LeaseError(
+                                "INVALID_PARAMS",
+                                f"outdoor_hold_us must be integer {OUTDOOR_HOLD_MIN_US}..{OUTDOOR_HOLD_MAX_US}",
+                            )
+                        out_hold = raw_hold
+                    if "outdoor_max_hold0_us" in params and params["outdoor_max_hold0_us"] is not None:
+                        raw_h0 = params["outdoor_max_hold0_us"]
+                        if type(raw_h0) is not int or not (OUTDOOR_MAX_HOLD0_MIN_US <= raw_h0 <= OUTDOOR_MAX_HOLD0_MAX_US):
+                            raise LeaseError(
+                                "INVALID_PARAMS",
+                                f"outdoor_max_hold0_us must be integer {OUTDOOR_MAX_HOLD0_MIN_US}..{OUTDOOR_MAX_HOLD0_MAX_US}",
+                            )
+                        out_h0 = raw_h0
+                    apply_now = params.get("apply_now", True) is not False
+                    if not apply_now and any(params.get(k) is not None for k in (
+                        "exposure_mode", "outdoor_hold_us", "outdoor_max_hold0_us"
+                    )):
+                        raise LeaseError("INVALID_PARAMS", "Exposure settings require apply_now=true and MCU verification")
                     self._roi_height, self._piv_period_us, self._beam_path_mm = roi_height, piv, bp
                     self._save_session_timing_locked()
-                    apply_now = params.get("apply_now", True) is not False
                     piv_sync_res = None
+                    pattern_mode_sync_res = None
+                    exposure_sync_res = None
                     bp_sync_res = None
                     if apply_now:
                         status = self._poll_status_locked(force_fresh=True)
                         if self._is_mcu_idle_for_timing_sync_locked(status) and not self._live_session_pending:
                             piv_sync_res = self._sync_piv_period_if_idle_locked(status, fail_closed=True)
+                            if piv_sync_res.get("synced"):
+                                exposure_sync_res = self._apply_exposure_mode_to_mcu_locked(
+                                    exp_mode,
+                                    out_hold,
+                                    out_h0,
+                                    cur_piv_output=piv_sync_res["output"],
+                                    fail_closed=True,
+                                )
+                                if (
+                                    self._exposure_mode != exp_mode
+                                    or self._outdoor_hold_us != out_hold
+                                    or self._outdoor_max_hold0_us != out_h0
+                                ):
+                                    self._exposure_mode = exp_mode
+                                    self._outdoor_hold_us = out_hold
+                                    self._outdoor_max_hold0_us = out_h0
+                                    self._save_session_timing_locked()
+                                pattern_mode_sync_res = self._sync_pattern_mode_if_idle_locked(
+                                    status, fail_closed=True
+                                )
                             if self._beam_path_mm is not None and "beam_path_mm" in params:
                                 bp_sync_res = self._sync_beam_path_if_idle_locked(status, fail_closed=True)
                     return {
@@ -2470,8 +2877,269 @@ class BoardDaemonCore:
                             "piv_period_us": self._piv_period_us,
                             "effective_piv_period_us": self._effective_piv_period_us(),
                             "beam_path_mm": self._beam_path_mm,
+                            "pattern_mode": self._pattern_mode,
                             "piv_sync": piv_sync_res,
+                            "pattern_mode_sync": pattern_mode_sync_res,
+                            "exposure_sync": exposure_sync_res,
                             "beam_path_sync": bp_sync_res,
+                        },
+                    }
+                if op == "set_exposure_mode":
+                    if peer.role not in (PeerRole.WEB, PeerRole.CAM, PeerRole.BOARD):
+                        raise LeaseError("PERMISSION_DENIED", "Unauthorized peer for set_exposure_mode")
+                    if run:
+                        raise LeaseError("LEASE_BUSY", "Stop the one-shot session before changing exposure mode")
+                    if self.leases.reconcile_required:
+                        raise LeaseError("RECONCILE_REQUIRED", self.leases.reconcile_reason)
+                    cur_lease = self.leases.exclusive_lease
+                    if (
+                        cur_lease is not None
+                        and cur_lease.kind in (LeaseKind.SUPERVISED_CAL, LeaseKind.OTA_UPDATE)
+                        and not cur_lease.owner.same_connection(peer)
+                    ):
+                        raise LeaseError("LEASE_BUSY", f"Board busy under {cur_lease.kind.value} lease")
+                    if self.leases.shot_armed or self.leases.armed_live or self._v174_sup_active or self._v174_sup_dirty:
+                        raise LeaseError("BOARD_NOT_READY", "MCU shot must be IDLE before changing exposure mode")
+
+                    raw_mode = params.get("exposure_mode", self._exposure_mode)
+                    if not isinstance(raw_mode, str) or raw_mode not in EXPOSURE_MODES:
+                        raise LeaseError("INVALID_PARAMS", "exposure_mode must be 'indoor' or 'outdoor'")
+                    raw_hold = params.get("outdoor_hold_us", self._outdoor_hold_us)
+                    if type(raw_hold) is not int or not (OUTDOOR_HOLD_MIN_US <= raw_hold <= OUTDOOR_HOLD_MAX_US):
+                        raise LeaseError(
+                            "INVALID_PARAMS",
+                            f"outdoor_hold_us must be integer {OUTDOOR_HOLD_MIN_US}..{OUTDOOR_HOLD_MAX_US}",
+                        )
+                    raw_h0 = params.get("outdoor_max_hold0_us", self._outdoor_max_hold0_us)
+                    if type(raw_h0) is not int or not (OUTDOOR_MAX_HOLD0_MIN_US <= raw_h0 <= OUTDOOR_MAX_HOLD0_MAX_US):
+                        raise LeaseError(
+                            "INVALID_PARAMS",
+                            f"outdoor_max_hold0_us must be integer {OUTDOOR_MAX_HOLD0_MIN_US}..{OUTDOOR_MAX_HOLD0_MAX_US}",
+                        )
+                    raw_gain = params.get("shot_gain", self._shot_gain)
+                    if type(raw_gain) is not int or raw_gain not in SHOT_GAIN_ALLOWED:
+                        raise LeaseError("INVALID_PARAMS", "shot_gain must be integer 4 or 8")
+
+                    status = self._poll_status_locked(force_fresh=True)
+                    if (
+                        not status.get("reachable")
+                        or status.get("stale")
+                        or status.get("power_state") != "RUNNING"
+                        or status.get("fault_code", -1) != 0
+                        or self.leases.reconcile_required
+                    ):
+                        raise LeaseError("BOARD_NOT_READY", "Fresh, fault-free RUNNING board required")
+                    # Allowed while strobe live is armed as long as MCU shot sequencer is IDLE.
+                    if self._capabilities.ticketed_cli and self._capabilities.detected_dry_pass_arm:
+                        shot_chk = self._run_ticketed_cli_locked("shot", intent="set_exposure_mode_check_idle")
+                        if not _cli_result_ok_clean(shot_chk) or not re.search(
+                            r"^shot state\s*:\s*IDLE\b", shot_chk["output"], re.MULTILINE
+                        ):
+                            raise LeaseError(
+                                "BOARD_NOT_READY",
+                                f"MCU shot must be IDLE before changing exposure mode ({shot_chk['output'].strip() or 'busy'})",
+                            )
+                    apply_res = self._apply_exposure_mode_to_mcu_locked(
+                        raw_mode,
+                        raw_hold,
+                        raw_h0,
+                        fail_closed=True,
+                    )
+                    self._exposure_mode = raw_mode
+                    self._outdoor_hold_us = raw_hold
+                    self._outdoor_max_hold0_us = raw_h0
+                    self._shot_gain = raw_gain
+                    self._save_session_timing_locked()
+                    return {
+                        "ok": True,
+                        "data": {
+                            "exposure_mode": self._exposure_mode,
+                            "outdoor_hold_us": self._outdoor_hold_us,
+                            "outdoor_max_hold0_us": self._outdoor_max_hold0_us,
+                            "shot_gain": self._shot_gain,
+                            "supports_outdoor_shutter": bool(self._supports_outdoor_shutter),
+                            "skipped": bool(apply_res.get("skipped", False)),
+                            "changed": bool(apply_res.get("changed", False)),
+                            "output": apply_res.get("output", ""),
+                        },
+                    }
+                if op == "set_live_trigger_mode":
+                    self.leases.authorize(peer, LeaseKind.SHOT_SESSION)
+                    if (
+                        self.leases.exclusive_lease is None
+                        or self.leases.exclusive_lease.kind != LeaseKind.SHOT_SESSION
+                        or not self.leases.exclusive_lease.owner.same_connection(peer)
+                    ):
+                        raise LeaseError("LEASE_REQUIRED", "Caller must hold active SHOT_SESSION lease")
+                    if run:
+                        raise LeaseError("LEASE_BUSY", "Cannot change live trigger mode during LIVE once")
+                    if self.leases.reconcile_required:
+                        raise LeaseError("RECONCILE_REQUIRED", self.leases.reconcile_reason)
+                    if self.leases.shot_armed or self.leases.armed_live:
+                        raise LeaseError("BOARD_NOT_READY", "Disarm shot before switching live trigger mode")
+                    mode = params.get("mode")
+                    if not isinstance(mode, str) or mode not in LIVE_TRIGGER_MODES:
+                        raise LeaseError("INVALID_PARAMS", "mode must be 'optical_short' or 'mic_putter'")
+                    status = self._poll_status_locked(force_fresh=True)
+                    if (
+                        not status.get("reachable")
+                        or status.get("stale")
+                        or status.get("power_state") != "RUNNING"
+                        or status.get("fault_code", -1) != 0
+                        or self.leases.reconcile_required
+                    ):
+                        raise LeaseError("BOARD_NOT_READY", "Fresh, fault-free RUNNING board required")
+                    if mode == "mic_putter":
+                        if not self._capabilities.mic_only_beam_off:
+                            raise LeaseError(
+                                "CAPABILITY_UNAVAILABLE",
+                                "mic_putter trigger mode requires FW 1.74+ (CAP_F_MIC_ONLY_BEAM_OFF)",
+                            )
+                    else:
+                        if not self._capabilities.shot_mic_telemetry:
+                            raise LeaseError(
+                                "CAPABILITY_UNAVAILABLE",
+                                "optical_short trigger mode requires FW 1.72+",
+                            )
+                    shot_chk = self._run_ticketed_cli_locked("shot", intent="set_live_trigger_mode_check_idle")
+                    if not _cli_result_ok_clean(shot_chk) or not re.search(
+                        r"^shot state\s*:\s*IDLE\b", shot_chk["output"], re.MULTILINE
+                    ):
+                        raise LeaseError(
+                            "BOARD_NOT_READY",
+                            f"MCU shot must be IDLE before switching live trigger mode ({shot_chk['output'].strip() or 'busy'})",
+                        )
+                    if mode == "mic_putter":
+                        res = self._run_ticketed_cli_locked(
+                            "shot mic only putter", intent="set_live_trigger_mode_putter"
+                        )
+                        if not _cli_result_ok_clean(res) or not re.search(
+                            r"^shot mic updated \(runtime-only\):\s*only\(putter,beam=off\)",
+                            res["output"],
+                            re.MULTILINE,
+                        ):
+                            raise LeaseError(
+                                "TRIGGER_MODE_UNVERIFIED",
+                                res["output"].strip() or "MCU refused 'shot mic only putter'",
+                            )
+                    else:
+                        res = self._run_ticketed_cli_locked(
+                            "shot mic log", intent="set_live_trigger_mode_optical"
+                        )
+                        if not _cli_result_ok_clean(res) or not re.search(
+                            r"^shot mic updated \(runtime-only\):\s*log\b",
+                            res["output"],
+                            re.MULTILINE,
+                        ):
+                            raise LeaseError(
+                                "TRIGGER_MODE_UNVERIFIED",
+                                res["output"].strip() or "MCU refused 'shot mic log'",
+                            )
+                    self._live_trigger_mode = mode
+                    return {
+                        "ok": True,
+                        "data": {
+                            "mode": mode,
+                            "beam_off": (mode == "mic_putter"),
+                            "cli_ident": res["ident"],
+                            "output": res["output"],
+                        },
+                    }
+                if op == "fire_shot_probe":
+                    self.leases.authorize(peer, LeaseKind.SHOT_SESSION)
+                    if (
+                        self.leases.exclusive_lease is None
+                        or self.leases.exclusive_lease.kind != LeaseKind.SHOT_SESSION
+                        or not self.leases.exclusive_lease.owner.same_connection(peer)
+                    ):
+                        raise LeaseError("LEASE_REQUIRED", "Caller must hold active SHOT_SESSION lease")
+                    if run:
+                        raise LeaseError("LEASE_BUSY", "Cannot fire shot probe during LIVE once")
+                    if self.leases.reconcile_required:
+                        raise LeaseError("RECONCILE_REQUIRED", self.leases.reconcile_reason)
+                    if self.leases.shot_armed or self.leases.armed_live:
+                        raise LeaseError("BOARD_NOT_READY", "MCU shot must be IDLE before firing shot probe")
+                    width_us = params.get("width_us", SHOT_PROBE_DEFAULT_WIDTH_US)
+                    if type(width_us) is not int or not (SHOT_PROBE_MIN_WIDTH_US <= width_us <= SHOT_PROBE_MAX_WIDTH_US):
+                        raise LeaseError(
+                            "INVALID_PARAMS",
+                            f"width_us must be integer {SHOT_PROBE_MIN_WIDTH_US}..{SHOT_PROBE_MAX_WIDTH_US}",
+                        )
+                    self._ensure_link_locked()
+                    if not (
+                        self._capabilities.live_strobe_attestation
+                        and self._capabilities.binary_shot_report
+                        and self._capabilities.ticketed_cli
+                    ):
+                        raise LeaseError("CAPABILITY_UNAVAILABLE", "shot probe requires LIVE-capable Protocol 5 firmware")
+                    if not self._cameras_ready or self._cameras_ready_owner is None or not self._cameras_ready_owner.same_connection(peer):
+                        raise LeaseError("CAMERAS_NOT_READY", "Cameras must report ready before firing shot probe")
+                    st_fresh = self._poll_status_locked(force_fresh=True)
+                    if (
+                        not st_fresh["reachable"]
+                        or st_fresh["stale"]
+                        or st_fresh["fault_code"] != 0
+                        or st_fresh["power_state"] != "RUNNING"
+                        or self.leases.reconcile_required
+                    ):
+                        raise LeaseError("BOARD_NOT_READY", "Fresh, fault-free RUNNING board required for shot probe")
+                    if not (
+                        self._is_live_attestation_fresh_locked(self._clock_ms())
+                        and st_fresh["gates"]["can_arm_live"]
+                    ):
+                        raise LeaseError(
+                            "LIVE_NOT_ATTESTED",
+                            "fire_shot_probe requires fresh live strobe attestation",
+                        )
+                    shot_chk = self._run_ticketed_cli_locked("shot", intent="fire_shot_probe_check_idle")
+                    if not _cli_result_ok_clean(shot_chk) or not re.search(
+                        r"^shot state\s*:\s*IDLE\b", shot_chk["output"], re.MULTILINE
+                    ):
+                        raise LeaseError(
+                            "BOARD_NOT_READY",
+                            f"MCU shot must be IDLE before firing shot probe ({shot_chk['output'].strip() or 'busy'})",
+                        )
+                    probe_start_ns = [time.monotonic_ns()]
+
+                    def _mark_probe_send(_sess: int, _tkt: int) -> None:
+                        probe_start_ns[0] = time.monotonic_ns()
+
+                    cli_res = self._run_ticketed_cli_locked(
+                        f"shot probe {width_us}",
+                        intent="fire_shot_probe",
+                        pre_send_hook=_mark_probe_send,
+                    )
+                    out_text = str(cli_res.get("output", ""))
+                    # Firmware appends the remaining wait to shot_probe_err_text(),
+                    # which already contains "(min 1500 ms interval)".
+                    m_rl = re.fullmatch(
+                        r"REFUSED: probe rate-limited(?: \(min \d+ ms interval\))? \(wait (\d+) ms\)\.",
+                        out_text.strip(),
+                    )
+                    if (m_rl and cli_res["complete"] and cli_res["outcome"] == "done"
+                            and cli_res["status"] == 0
+                            and not cli_res["flags"] & (pitrac_link.F_STOPPED | pitrac_link.F_CANCELLED)):
+                        return {
+                            "ok": False,
+                            "error": "RATE_LIMITED",
+                            "wait_ms": int(m_rl.group(1)),
+                            "message": out_text.strip(),
+                        }
+                    if not _cli_result_ok_clean(cli_res) or out_text.strip() != "shot probe accepted; poll shot-last for the result.":
+                        raise LeaseError(
+                            "PROBE_FAILED",
+                            out_text.strip() or f"MCU refused 'shot probe {width_us}' (outcome={cli_res['outcome']})",
+                        )
+                    self.leases.armed_generation += 1
+                    return {
+                        "ok": True,
+                        "data": {
+                            "generation": self.leases.armed_generation,
+                            "arm_ack_monotonic_ns": probe_start_ns[0],
+                            "probe_ack_monotonic_ns": time.monotonic_ns(),
+                            "width_us": width_us,
+                            "cli_ident": cli_res["ident"],
+                            "output": out_text,
                         },
                     }
                 if op == "disarm_live_session":
@@ -3209,6 +3877,51 @@ class BoardDaemonCore:
                         )
                     enable_beam_for_dry = (not live) and params.get("enable_beam_for_dry") is True
                     mic_only_beam_off_dry = False
+                    mic_only_requested = False
+                    explicit_duty = "beam_duty_pct" in params and params["beam_duty_pct"] is not None
+                    eff_duty_pct = self._beam_duty_pct
+                    if explicit_duty:
+                        raw_duty = params["beam_duty_pct"]
+                        if type(raw_duty) is not int:
+                            raise LeaseError(
+                                "INVALID_PARAMS",
+                                "beam_duty_pct must be an integer within 2..25 (or 0 in mic_putter mode)",
+                            )
+                        if raw_duty == 0:
+                            if self._live_trigger_mode != "mic_putter":
+                                raise LeaseError(
+                                    "INVALID_PARAMS",
+                                    "beam_duty_pct=0 is only valid in mic_putter trigger mode",
+                                )
+                            if not self._capabilities.mic_only_beam_off:
+                                raise LeaseError(
+                                    "CAPABILITY_UNAVAILABLE",
+                                    "beam_duty_pct=0 requires FW 1.74+ CAP_F_MIC_ONLY_BEAM_OFF",
+                                )
+                            eff_duty_pct = 0
+                            enable_beam_for_dry = False
+                            mic_only_beam_off_dry = (not live)
+                            mic_only_requested = True
+                        elif not (2 <= raw_duty <= 25):
+                            raise LeaseError(
+                                "INVALID_PARAMS",
+                                "beam_duty_pct must be an integer within 2..25 (CR-12 operating limit)",
+                            )
+                        else:
+                            eff_duty_pct = raw_duty
+                    elif self._live_trigger_mode == "mic_putter" and self._capabilities.mic_only_beam_off:
+                        enable_beam_for_dry = False
+                        mic_only_beam_off_dry = (not live)
+                        mic_only_requested = True
+                        eff_duty_pct = 0
+                    if mic_only_requested:
+                        # An optical LIVE arm lights the beam *before* its ack. Never rely
+                        # solely on the cached mode (e.g. after a USB runtime change).
+                        cfg_res = self._run_ticketed_cli_locked("shot cfg", intent="verify_putter_before_arm")
+                        if not _cli_result_ok_clean(cfg_res) or not re.search(
+                            r"^shot cfg\s*:.*\bmic=only\(putter,beam=off\)(?:\s|$)", cfg_res["output"], re.MULTILINE
+                        ):
+                            raise LeaseError("TRIGGER_MODE_UNVERIFIED", "Beam-off putter mode not confirmed before arm")
                     if enable_beam_for_dry and self._capabilities.mic_only_beam_off:
                         cfg_res = self._run_ticketed_cli_locked("shot cfg", intent="arm_shot_check_mic_mode")
                         cfg_out = str(cfg_res.get("output", ""))
@@ -3220,17 +3933,7 @@ class BoardDaemonCore:
                         if re.search(r"\bmic=only\(", cfg_out):
                             enable_beam_for_dry = False
                             mic_only_beam_off_dry = True
-                    explicit_duty = "beam_duty_pct" in params and params["beam_duty_pct"] is not None
-                    eff_duty_pct = self._beam_duty_pct
-                    if explicit_duty:
-                        raw_duty = params["beam_duty_pct"]
-                        if type(raw_duty) is not int or not (2 <= raw_duty <= 25):
-                            raise LeaseError(
-                                "INVALID_PARAMS",
-                                "beam_duty_pct must be an integer within 2..25 (CR-12 operating limit)",
-                            )
-                        eff_duty_pct = raw_duty
-                    if live:
+                    if live and not mic_only_requested:
                         # Firmware blocks `beam duty` while `strobe live` is armed (cli.c).
                         # Never claim or arm an inconsistent/unverified LIVE beam duty.
                         if (explicit_duty or eff_duty_pct != 25) and self._live_applied_beam_duty_pct != eff_duty_pct:
@@ -3309,6 +4012,16 @@ class BoardDaemonCore:
                         and self._capabilities.mic_only_beam_off
                         and _MIC_ONLY_LIVE_ACK_RE.search(out_text)
                     )
+                    if live and mic_only_requested and _cli_result_ok_clean(cli_res) and not mic_only_live_ack:
+                        # Fail closed if MCU unexpectedly armed optical beam when beam-off mic_putter was requested.
+                        if not self._disarm_and_verify_mcu_locked(force_cli_disarm=True):
+                            self.leases.flag_reconcile_required(
+                                "mic_putter beam-off arm mismatch and disarm verification failed"
+                            )
+                        raise LeaseError(
+                            "ARM_UNVERIFIED",
+                            f"Expected beam-off mic_putter LIVE ack, got: {out_text.strip()!r}",
+                        )
                     if run and (self._clock_ms() >= run.deadline_ms or not _cli_result_ok_clean(cli_res)
                                 or cli_res["session"] != run.session
                                 or not (

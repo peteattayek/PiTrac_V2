@@ -53,6 +53,7 @@ Cross-references to `Q<n>` are open questions in `PROGRESS.md` §3. `A<n>` are f
 | **CR-35** | **Fast `C81` HPF reset & strobe-blanking clamp on unused `U14.S2`** (cuts post-strobe / practice-swing / wake re-arm from `~2.5 s` to `< 0.4 s`) | ⭐ **Preferred (owner, 2026-12-12)** — pairs with `CR-34` & `CR-36` | **1 resistor (`1 kΩ` `0603` from `U14.S2` → `V_ped` per `CR-36`, or `GND` on Rev 1 rework)** — zero new ICs, zero new GPIOs! | `C81/R96` (`330 nF × 2 MΩ`, `τ = 0.66 s`, or `1 µF × 2 MΩ = 2.0 s`) forces a `2–6 s` settle after `beam on` or any `9 A` strobe burst (incl. practice swings); wiring `U14`'s unused `S2` throw through `1 kΩ` to `V_ped` gives `τ = 0.33–1.0 ms` (`2,000×` faster) reset/clamp using existing `GPIO33` (see `CR-36` if omitting `U14` altogether) |
 | **CR-36** | **Positive `~0.35–0.50 V` DC pedestal on `U12B` (`R96`, `R100`/`R98`) & `U14` (`HPF_HOLD`) disposition** | 🔴 **High — measured in Batches 2–5 on Board 5 (2026-12-14)** — pairs with `CR-35` | Low-Z `~0.35–0.50 V` `V_ped` buffer + re-tie `R96`/`R100` (`R98`, `CR-35` `1 kΩ`); optional `C81 → 1 µF` or omit `U14` | `R96`/`R100` to `GND` parks `U12B` at `+13.75 mV` (`8–9` codes, `< 1 mV` downward margin); a clearing address reflection drives `U12B` `~400–600` codes below `0 V`, clamping `ADC5` for `~0.7–1.5 s` and shrinking `L_eff_X` from `40.15 mm` to `23–31 mm` (`Partial r = +0.916, p = 5.9e-9`, `N = 27`). Armed-wide `HPF_HOLD` is unsuitable; `HPF_TRACK` (`τ = 0.66 s` or `2.0 s`) covers down to `0.5 m/s` putts cleanly, so `U14` is needed only for `CR-35` fast reset (or optional pulse-gated `< 1–2 m/s` `HOLD`) and can otherwise be omitted |
 | **CR-37** | **Investigate ribbon cable with alternating contacts between RP2354 PCB and strobe PCB** | 🟡 **Open investigation — requested 2026-12-18 (owner)** — relates to `CR-06`, `CR-11`, `CR-23` | Evaluate keyed IDC/FFC connector + alternating `VIR`/`Strobe_RET` pinout | Discrete strobe wires need bulky terminals (`CR-06`) and careful manual twisting (`CR-23` item 6) to keep `9 A` fast-edge loop inductance low inside a compact enclosure |
+| **CR-38** | **Move `D11` and `D12` closer together: 40 → 30 mm** (smallest light-sheet trigger, for enclosure rev C) | 🟡 Med — requested 2026-12-23 (owner) | Layout only: move `D12` and its TIA 10 mm toward `D11`, clear a strip for the light baffle, turn `D12` 90° | Enclosure rev C still works at 40 mm, but its thinnest wall between two front openings stays at 5 mm instead of 10.5 mm |
 
 *CR-10 was never assigned.*
 
@@ -2889,6 +2890,7 @@ and widening the allowed duty ceiling from `25 %` to **`40–42 %`** improves ev
      `104.17 kHz`) so a stuck-high `GPIO31` still hardware-clamps cleanly below `50 %` and can
      never run DC current through `D11`.
 3. **Optical / mechanical geometry:**
+   - *Enclosure rev C (2026-12-23) uses a straight light sheet (`0°`) instead of the angled one below. That is a mounting choice; the board layout for both is in `CR-38`.*
    - Mount both Mira220 cameras at **`0°` yaw** (parallel to target line) and angle the light-sheet
      emitter/photodiode optics (`D11`/`D12` + baffle) **`~24°–28°` uprange** so the vertical fan
      intersects the left edge (`x ≈ 150–250 px`) of `CAM0`'s FOV.
@@ -3160,3 +3162,79 @@ Bench-test the candidate ribbon harness on a `9 A` strobe bank (`10 µs` and `20
 compare `TP4` turn-on spike, turn-off undershoot lobe, plateau flatness, and `strobe cal 9` gate
 level directly against the baseline tightly twisted discrete pair (`CR-23`). Inspect connector
 temperature and contact integrity after repeated mating cycles and full-rate bursts.
+
+---
+
+## CR-38 — 🟡 Move `D11` and `D12` closer together: 40 → 30 mm
+
+> **Status: requested by the owner, 2026-12-23.** Calculated and checked in CAD, not built or
+> bench-tested. Relates to `CR-12` (LED cooling), `CR-15` (LED light leaking into the photodiode),
+> `CR-28` (temperature sensor at `D11`) and `CR-34` (beam drive and light-sheet direction).
+
+### Why
+
+**Enclosure rev C stays upright for both hands** and is turned around its vertical axis. Its
+optics therefore sit on one vertical line: lower camera, `D11`, `D12`, strobe, upper camera. The
+light sheet points straight ahead and the strobe is level.
+
+**The `D11`–`D12` spacing decides how much plastic is left between the front openings**, and
+that plastic takes the golf-ball hits. With the strobe level at 135 mm, cameras at ±13.3° and
+two rows of strobe LEDs:
+
+| Spacing | Thinnest wall between two front openings | Baffle between the two lenses |
+|---:|---:|---:|
+| 40 mm (today) | 5 mm | 15.7 mm |
+| **30 mm** | **10.5 mm** | **6.4 mm** |
+| 27 mm | 12 mm | 3.6 mm |
+| 26.4 mm | 12 mm | 3.0 mm (the minimum) |
+
+**Why stop at 30 mm:** going to 27 mm adds only 1.5 mm to the walls, but nearly halves the baffle.
+Leaking LED light is a proven problem here: before the bench was baffled, 2 % duty pulled the TIA
+2.58 V below an off-level of 2.59 V (`CR-15`). A 30 mm board also still fits a box that is flipped
+upside down, which needs at least 28.3 mm.
+
+### The change
+
+1. **Place `D12` 30.0 mm above `D11`, on the same vertical line** (40.0 mm today).
+   - Never side by side. The LED and photodiode sheets would then cross at only one distance, and
+     the beam speed would depend on where the ball is.
+   - Move `D12` and its TIA down, not `D11` up. `D11` is 12.6 mm from the board's lower edge; keep
+     it within 17 mm, to clear the lower camera.
+2. **Keep a strip free for the baffle:** 12.5 to 19.5 mm above `D11` and 14 mm to either side. No
+   parts and no test points, only flat solder mask, so an opaque, non-conductive wall can sit on
+   the board.
+   - `R73`, `R74`, `Q11` and `C60` are in or next to that strip today, and `R77` and `C67` are
+     where `D12` will go. Move them to the sides.
+   - Moving `R73`/`R74` away from `D11` is also what `CR-12` and `CR-34` ask for.
+3. **Turn `D12` (`VBPW34FAS`) by 90°**, so its 36 V cathode pad points sideways. Today that pad is
+   3.2 mm below `D12`'s centre, on the side facing `D11`.
+4. **Keep these as they are:**
+   - the domed ±28° emitter for `D11`. The lens does not focus vertically, so a flat, wide-angle
+     LED would waste its light above and below the ball;
+   - `D11`'s 21 × 21 mm rear heatsink, which still fits, with the thermal vias from `CR-12`;
+   - at least 10 mm without metal fasteners around `D12`'s cathode pad;
+   - the four M2 holes around the pair. They hold the lenses and the photodiode slit in line with
+     the diodes to within 0.2 mm sideways.
+
+**The strobe board has to be the two-row version** (owner, 2026-12-23). Four rows need 11.5 mm
+more height.
+
+**Lenses that go with it:** two 1-inch acrylic half-rods, each cut to 21.6 mm, flat side toward the
+board and about 17.3 mm from the diodes. In rev C the trigger sits low, so the LED rod is centred
+1.9 mm above `D11` and the photodiode rod on `D12`. A trigger centred at 135 mm needs different
+offsets: 1.3 mm below `D11` and 3.2 mm below `D12`.
+
+### Firmware impact
+
+None in code: no pin or timing changes, and the beam duty limits stay the same. The optics are
+new, so re-run `cal demod`, `cal model` and `detect path`.
+
+### Verify
+
+1. **Leaking light:** fit the lenses, the slit and the baffle, keep hands clear and repeat
+   `CR-15`'s duty sweep (`capture 0x04 400 500000` at 2, 4, 8, 12 and 25 %). The TIA must not reach
+   either rail, and the swing at 25 % must not exceed the 1530 codes measured at 40 mm.
+2. **Signal:** compare with a 40 mm board in the same enclosure, with a ball centred 21, 100 and
+   180 mm above the mat at 380 and 430 mm. Calculation says they should match to within 2 %.
+3. **Temperature:** `D11`'s base at 25 % duty must be no hotter than today (`CR-12`: 87.5–98 °C).
+4. **Alignment:** `D11` and `D12` within 0.1 mm sideways on the assembled board.

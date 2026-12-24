@@ -21,6 +21,7 @@
 #include "v2_spin_estimator.hpp"
 #include "v4_ball_refiner.hpp"
 #include "v4_board_client.hpp"
+#include "v4_classical_ball_detector.hpp"
 #include "v4_dataset_archive.hpp"
 #include "v4_rig_loader.hpp"
 #include "v4l2_mira220_backend.hpp"
@@ -33,13 +34,19 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <atomic>
 #include <iomanip>
 #include <iostream>
 #include <locale>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace fs = std::filesystem;
 using namespace golf_sim;
@@ -213,8 +220,16 @@ bool WouldFailSpinPreGate(
             : std::min(d1.texture_score, d2.texture_score);
     in.quality.overlap_fraction = circle_ov(d1, d2);
     double max_nb = 0.0;
+    // Exclude d1/d2 geometrically rather than by pointer identity because
+    // ProcessJoinedShotBundle passes Stage-2 refined work_det0/work_det1 copies.
+    auto is_same_det = [](const BallDetection2D& a, const BallDetection2D& b) {
+        if (a.frame_index != b.frame_index) return false;
+        const double d = std::hypot(b.cx_px - a.cx_px, b.cy_px - a.cy_px);
+        const double rmin = std::min(a.radius_px, b.radius_px);
+        return rmin > 0.0 && d < 0.45 * rmin;
+    };
     for (const auto& other : all_cam_dets) {
-        if (&other == &d1 || &other == &d2) continue;
+        if (is_same_det(other, d1) || is_same_det(other, d2)) continue;
         max_nb = std::max(max_nb, circle_ov(d1, other));
         max_nb = std::max(max_nb, circle_ov(d2, other));
     }
@@ -276,6 +291,12 @@ void PrintUsage(const char* argv0) {
               << "  --use-raw12        (require & unpack cam0/1.raw12; fails closed if missing)\n"
               << "  --bg-sub           (force +1 BG subtraction on; default: archived setting or on)\n"
               << "  --no-bg-sub        (force +1 BG frame subtraction off)\n"
+              << "  --no-classical-bg  (disable st>=2 classical strobe_bg; alias for --detector yolo)\n"
+              << "  --detector MODE    (hybrid|yolo|classical; default hybrid: classical on st>=2 with YOLO26 fallback)\n"
+              << "                     (classical requires >=2 strobed frames + BG in RAW12; no YOLO fallback)\n"
+              << "  --spin-backend M   (zero_ml|spincnn; default zero_ml: Zero-ML relief_dft_aniso c48/f80 without loading SpinCNN)\n"
+              << "  --no-spin          (disable spin estimation completely)\n"
+              << "  --no-parallel-spin (disable A1d 2x2 parallel CAM0||CAM1 SpinPredictor)\n"
               << "  --c4-fallback      (force C4 Pass-2 stereo-corroborated wide spin fallback on)\n"
               << "  --no-c4-fallback   (force C4 Pass-2 wide spin fallback off)\n"
               << "  --verbose-spin     (print per-pair Stage-1 / Pass-2 C4 spin diagnostics)\n"
@@ -296,6 +317,10 @@ int main(int argc, char** argv) {
     std::string spin_dir = "/etc/pitrac/models/spin-predictor";
     bool use_raw12 = false;
     bool verbose_spin = false;
+    bool enable_parallel_spin = true;
+    bool enable_spin = true;
+    std::string detector_mode = "hybrid";
+    std::string spin_backend = "zero_ml";
     std::optional<bool> enable_c4_override;
     std::optional<bool> enable_bg_sub_override;
     std::optional<Vec3d> flight_dir_override;
@@ -333,12 +358,30 @@ int main(int argc, char** argv) {
             enable_bg_sub_override = true;
         } else if (a == "--no-bg-sub") {
             enable_bg_sub_override = false;
+        } else if (a == "--no-classical-bg") {
+            detector_mode = "yolo";
+        } else if (a == "--detector") {
+            if (!need_val(detector_mode) ||
+                (detector_mode != "hybrid" && detector_mode != "yolo" && detector_mode != "classical")) {
+                std::cerr << "Invalid --detector (expected hybrid|yolo|classical)\n";
+                return 2;
+            }
+        } else if (a == "--spin-backend") {
+            if (!need_val(spin_backend) ||
+                (spin_backend != "zero_ml" && spin_backend != "spincnn")) {
+                std::cerr << "Invalid --spin-backend (expected zero_ml|spincnn)\n";
+                return 2;
+            }
+        } else if (a == "--no-spin") {
+            enable_spin = false;
         } else if (a == "--c4-fallback") {
             enable_c4_override = true;
         } else if (a == "--no-c4-fallback") {
             enable_c4_override = false;
         } else if (a == "--verbose-spin") {
             verbose_spin = true;
+        } else if (a == "--no-parallel-spin") {
+            enable_parallel_spin = false;
         } else if (a == "--flight-dir") {
             std::string s;
             Vec3d fd{};
@@ -652,7 +695,13 @@ int main(int argc, char** argv) {
         }
         bundle.report = report;
     }
-    const bool enable_c4_fallback = resolved.enable_c4;
+    const bool want_spincnn = enable_spin && (spin_backend == "spincnn");
+    const bool enable_c4_fallback = want_spincnn && resolved.enable_c4;
+    const bool classical_only = detector_mode == "classical";
+    if (classical_only && !CanRunClassicalStrobeBg(bundle)) {
+        std::cerr << "ERROR: --detector classical requires >=2 strobed frames and a valid RAW12 background in both cameras\n";
+        return 1;
+    }
 
     // Initialize production NCNNDetector + SpinPredictor matching lm_main.cpp identically!
     NCNNDetector::Config dcfg{};
@@ -665,7 +714,7 @@ int main(int argc, char** argv) {
     dcfg.is_single_class_model = true;
     dcfg.num_classes = 1;
     NCNNDetector detector(dcfg);
-    if (!detector.Initialize()) {
+    if (!classical_only && !detector.Initialize()) {
         std::cerr << "ERROR: failed initializing YOLO26 NCNNDetector from " << yolo_dir << "\n";
         return 1;
     }
@@ -673,24 +722,63 @@ int main(int argc, char** argv) {
     SpinPredictor::Config spcfg{};
     spcfg.param_path = spin_dir + "/best.ncnn.param";
     spcfg.bin_path = spin_dir + "/best.ncnn.bin";
-    SpinPredictor spin_predictor(spcfg);
-    const bool spin_ok = spin_predictor.Initialize();
+    spcfg.num_threads = enable_parallel_spin ? 2 : 3;
+    std::unique_ptr<SpinPredictor> spin_predictor_cam0;
+    std::unique_ptr<SpinPredictor> spin_predictor_cam1;
+    bool spin_ok = false;
+    if (want_spincnn) {
+        spin_predictor_cam0 = std::make_unique<SpinPredictor>(spcfg);
+        const bool spin_ok0 = spin_predictor_cam0->Initialize();
+        bool spin_ok1 = spin_ok0;
+        if (enable_parallel_spin && spin_ok0) {
+            spin_predictor_cam1 = std::make_unique<SpinPredictor>(spcfg);
+            spin_ok1 = spin_predictor_cam1->Initialize();
+            if (!spin_ok1) {
+                spin_predictor_cam1.reset();
+                enable_parallel_spin = false;
+                spin_ok1 = spin_ok0;
+            }
+        }
+        spin_ok = spin_ok0 && spin_ok1;
+    }
+    auto get_spin_predictor = [&](CameraRole role) -> SpinPredictor& {
+        if (enable_parallel_spin && spin_predictor_cam1 && role == CameraRole::kCam1) {
+            return *spin_predictor_cam1;
+        }
+        return *spin_predictor_cam0;
+    };
 
-    const std::string yolo_sha = FileSha256OrMissing(dcfg.bin_path);
-    const std::string spin_sha = FileSha256OrMissing(spcfg.bin_path);
+    const std::string yolo_sha = classical_only ? "none" : FileSha256OrMissing(dcfg.bin_path);
+    const std::string spin_sha = want_spincnn ? FileSha256OrMissing(spcfg.bin_path) : std::string();
 
     V2ShotPipelineConfig pcfg{};
     pcfg.flight_dir_horiz_world = resolved.flight_dir_horiz_world;
     pcfg.enable_bg_subtraction = resolved.enable_bg_subtraction;
+    pcfg.enable_classical_strobe_bg = (detector_mode != "yolo");
+    pcfg.detector_mode = (detector_mode == "yolo") ? DetectorMode::kYolo
+                       : (detector_mode == "classical") ? DetectorMode::kClassical
+                       : DetectorMode::kHybrid;
+    pcfg.spin_backend = want_spincnn ? SpinBackend::kSpinCnn : SpinBackend::kZeroMl;
+    pcfg.enable_spin = enable_spin;
+    pcfg.enable_parallel_cam_spin = want_spincnn && enable_parallel_spin && spin_ok;
+    pcfg.is_putt_mode = shot_meta.live_result.is_putt_mode;
+    pcfg.resting_ball_world_m = shot_meta.live_result.resting_ball_world_m;
     std::vector<double> t_cvt_pre0, t_inf0, t_post0, t_ref0;
     std::vector<double> t_cvt_pre1, t_inf1, t_post1, t_ref1;
-    std::vector<double> t_pipe, t_spin, t_total;
+    std::vector<double> t_cls_bg, t_cls_prop, t_cls_ref, t_cls_stereo;
+    std::vector<double> t_pipe, t_spin, t_s2ref, t_ref_all, t_total;
     int last_spin_calls = 0;
     int last_spin_pregate_fails = 0;
+    bool last_classical_attempted = false;
+    std::string last_detector_used = "yolo";
     std::vector<BallDetection2D> last_det0, last_det1;
     V2ProcessedShot last_shot{};
 
     auto run_detect_and_refine = [&](const RawFrame& frame,
+                                     const CameraIntrinsics& cam_intr,
+                                     const RawFrame* raw_frame,
+                                     const RawFrame* bg_frame,
+                                     double bg_scale,
                                      double& cvt_pre_ms,
                                      double& inf_ms,
                                      double& post_ms,
@@ -704,7 +792,6 @@ int main(int argc, char** argv) {
         inf_ms = pm.inference_ms;
         post_ms = pm.postprocessing_ms;
 
-        auto tr0 = std::chrono::steady_clock::now();
         std::vector<BallDetection2D> raw_dets;
         raw_dets.reserve(raw_boxes.size());
         for (const auto& d : raw_boxes) {
@@ -715,10 +802,22 @@ int main(int argc, char** argv) {
             b.confidence = d.confidence;
             raw_dets.push_back(b);
         }
-        out.reserve(raw_dets.size());
-        for (const auto& b : raw_dets) {
-            const RefinedBallCircle refined = RefineBallCircleSubpixel(frame, b, {}, &raw_dets);
-            out.push_back(refined.detection);
+        const auto tr0 = std::chrono::steady_clock::now();
+        const size_t n_raw = raw_dets.size();
+        out.resize(n_raw);
+        const bool can_raw_bg =
+            (raw_frame != nullptr && bg_frame != nullptr && raw_frame->valid && bg_frame->valid &&
+             (!HasValidRaw12(*raw_frame) || HasValidRaw12(*bg_frame)));
+        const RawFrame& ref_src = can_raw_bg ? *raw_frame : frame;
+        const RawFrame* ref_bg = can_raw_bg ? bg_frame : nullptr;
+        const double ref_sc = can_raw_bg ? bg_scale : 0.0;
+#if defined(_OPENMP)
+        #pragma omp parallel for schedule(dynamic) if(n_raw >= 2u)
+#endif
+        for (int bi = 0; bi < static_cast<int>(n_raw); ++bi) {
+            const RefinedBallCircle refined = RefineBallCircleSubpixel(
+                ref_src, raw_dets[static_cast<size_t>(bi)], {}, &raw_dets, &cam_intr, ref_bg, ref_sc);
+            out[static_cast<size_t>(bi)] = refined.detection;
         }
         auto tr1 = std::chrono::steady_clock::now();
         ref_ms = std::chrono::duration<double, std::milli>(tr1 - tr0).count();
@@ -734,9 +833,49 @@ int main(int argc, char** argv) {
         if (capture_verbose_spin) verbose_spin_lines.clear();
         double cp0 = 0, i0 = 0, po0 = 0, r0 = 0;
         double cp1 = 0, i1 = 0, po1 = 0, r1 = 0;
-        double spin_acc_ms = 0.0;
-        int spin_calls = 0;
-        int spin_pregate_fails = 0;
+        struct SpinWallTimer {
+            std::mutex mu;
+            int active = 0;
+            std::chrono::steady_clock::time_point t0{};
+            double total_ms = 0.0;
+            struct Guard {
+                SpinWallTimer& t;
+                explicit Guard(SpinWallTimer& timer) : t(timer) {
+                    std::lock_guard<std::mutex> lk(t.mu);
+                    if (t.active++ == 0) t.t0 = std::chrono::steady_clock::now();
+                }
+                ~Guard() {
+                    std::lock_guard<std::mutex> lk(t.mu);
+                    if (--t.active == 0) {
+                        t.total_ms += std::chrono::duration<double, std::milli>(
+                            std::chrono::steady_clock::now() - t.t0).count();
+                    }
+                }
+            };
+        };
+        struct ScopedOmpThreads {
+            int prev = 0;
+            bool active = false;
+            explicit ScopedOmpThreads(bool en, int n) : active(en && n > 0) {
+                #ifdef _OPENMP
+                if (active) {
+                    prev = omp_get_max_threads();
+                    omp_set_num_threads(n);
+                }
+                #else
+                (void)n;
+                #endif
+            }
+            ~ScopedOmpThreads() {
+                #ifdef _OPENMP
+                if (active && prev > 0) omp_set_num_threads(prev);
+                #endif
+            }
+        };
+        SpinWallTimer spin_timer;
+        std::mutex verbose_mu;
+        std::atomic<int> spin_calls{0};
+        std::atomic<int> spin_pregate_fails{0};
 
         auto wall0 = std::chrono::steady_clock::now();
         std::optional<JoinedShotBundle> clean_bundle_storage;
@@ -753,28 +892,76 @@ int main(int argc, char** argv) {
             else if (source != actual) source = "mixed";
         };
         std::vector<BallDetection2D> det0, det1;
-        for (uint8_t fi : strobe_frames) {
-            if (const RawFrame* f0 = work_bundle.GetCamFrame(CameraRole::kCam0, fi)) {
-                if (iter == 0) record_source(source0, *f0);
-                double fcp = 0, fi_ms = 0, fpo = 0, fr = 0;
-                auto fd0 = run_detect_and_refine(*f0, fcp, fi_ms, fpo, fr);
-                cp0 += fcp; i0 += fi_ms; po0 += fpo; r0 += fr;
-                for (auto& d : fd0) {
-                    d.frame_index = fi;
-                    det0.push_back(std::move(d));
+        ClassicalDetectTimings ctim{};
+        std::string detector_used = "yolo";
+        const bool classical_eligible =
+            pcfg.enable_classical_strobe_bg && CanRunClassicalStrobeBg(bundle);
+        bool run_yolo = !classical_only;
+        if (classical_eligible) {
+            if (iter == 0) {
+                for (uint8_t fi : strobe_frames) {
+                    if (const RawFrame* f0 = work_bundle.GetCamFrame(CameraRole::kCam0, fi)) record_source(source0, *f0);
+                    if (const RawFrame* f1 = work_bundle.GetCamFrame(CameraRole::kCam1, fi)) record_source(source1, *f1);
                 }
             }
-            if (const RawFrame* f1 = work_bundle.GetCamFrame(CameraRole::kCam1, fi)) {
-                if (iter == 0) record_source(source1, *f1);
-                double fcp = 0, fi_ms = 0, fpo = 0, fr = 0;
-                auto fd1 = run_detect_and_refine(*f1, fcp, fi_ms, fpo, fr);
-                cp1 += fcp; i1 += fi_ms; po1 += fpo; r1 += fr;
-                for (auto& d : fd1) {
-                    d.frame_index = fi;
-                    det1.push_back(std::move(d));
+            std::vector<ClassicalDetRecord> rec0, rec1;
+            DetectBallsClassicalStrobeBg(
+                bundle, work_bundle, rig, ClassicalDetectorConfig{},
+                det0, det1, rec0, rec1, ctim);
+            const size_t stereo_frames = CountStereoConsistentBallFrames(det0, det1);
+            if (detector_mode == "hybrid" && stereo_frames < 2u) {
+                if (iter == total_iters - 1) {
+                    std::cerr << "classical strobe_bg found <2 stereo frames ("
+                              << stereo_frames << "); falling back to YOLO26\n";
                 }
+                det0.clear();
+                det1.clear();
+                detector_used = "yolo_fallback";
+                run_yolo = true;
+            } else {
+                detector_used = "classical_strobe_bg";
+                run_yolo = false;
             }
         }
+        auto run_yolo_on_strobe = [&](std::vector<BallDetection2D>& out0,
+                                      std::vector<BallDetection2D>& out1) {
+            const std::optional<uint8_t> rbg_idx = pcfg.enable_bg_subtraction ? bundle.BgFrameIndex() : std::nullopt;
+            const RawFrame* rbg0 = rbg_idx ? bundle.GetCamFrame(CameraRole::kCam0, *rbg_idx) : nullptr;
+            const RawFrame* rbg1 = rbg_idx ? bundle.GetCamFrame(CameraRole::kCam1, *rbg_idx) : nullptr;
+            const uint32_t rh0 = bundle.report ? bundle.report->hold0_us : 0u;
+            const uint32_t rhr = bundle.report ? bundle.report->hold_rest_us : 0u;
+            for (uint8_t fi : strobe_frames) {
+                const double rsc = rbg_idx ? ComputeBgSubtractionScale(fi, rh0, rhr) : 0.0;
+                if (const RawFrame* f0 = work_bundle.GetCamFrame(CameraRole::kCam0, fi)) {
+                    if (iter == 0) record_source(source0, *f0);
+                    double fcp = 0, fi_ms = 0, fpo = 0, fr = 0;
+                    const RawFrame* rf0 = bundle.GetCamFrame(CameraRole::kCam0, fi);
+                    auto fd0 = run_detect_and_refine(*f0, rig.cam0, rf0, rbg0, rsc, fcp, fi_ms, fpo, fr);
+                    cp0 += fcp; i0 += fi_ms; po0 += fpo; r0 += fr;
+                    for (auto& d : fd0) {
+                        d.frame_index = fi;
+                        out0.push_back(std::move(d));
+                    }
+                }
+                if (const RawFrame* f1 = work_bundle.GetCamFrame(CameraRole::kCam1, fi)) {
+                    if (iter == 0) record_source(source1, *f1);
+                    double fcp = 0, fi_ms = 0, fpo = 0, fr = 0;
+                    const RawFrame* rf1 = bundle.GetCamFrame(CameraRole::kCam1, fi);
+                    auto fd1 = run_detect_and_refine(*f1, rig.cam1, rf1, rbg1, rsc, fcp, fi_ms, fpo, fr);
+                    cp1 += fcp; i1 += fi_ms; po1 += fpo; r1 += fr;
+                    for (auto& d : fd1) {
+                        d.frame_index = fi;
+                        out1.push_back(std::move(d));
+                    }
+                }
+            }
+        };
+        if (run_yolo) {
+            run_yolo_on_strobe(det0, det1);
+        }
+
+        const std::vector<BallDetection2D>* active_det0 = &det0;
+        const std::vector<BallDetection2D>* active_det1 = &det1;
 
         auto camera_spin_z_range = [&](CameraRole role, const SpinShotHint& spin_hint) -> SpinZRangeDeg {
             const Mat3d R_wc = (role == CameraRole::kCam0)
@@ -799,10 +986,10 @@ int main(int argc, char** argv) {
                                               const Vec3d& v1_deg,
                                               const Vec3d& v2_deg,
                                               const SpinShotHint& spin_hint) -> SpinPredictionOutput {
-            ++spin_calls;
-            const auto& cam_dets = (role == CameraRole::kCam0) ? det0 : det1;
+            spin_calls.fetch_add(1, std::memory_order_relaxed);
+            const auto& cam_dets = (role == CameraRole::kCam0) ? *active_det0 : *active_det1;
             if (WouldFailSpinPreGate(role, d1, d2, cam_dets, pcfg.spin_cfg)) {
-                ++spin_pregate_fails;
+                spin_pregate_fails.fetch_add(1, std::memory_order_relaxed);
             }
             SpinPredictionOutput sp_out{};
             if (!spin_ok) return sp_out;
@@ -810,7 +997,8 @@ int main(int argc, char** argv) {
             const RawFrame* f2 = work_bundle.GetCamFrame(role, d2.frame_index);
             if (!f1 || !f2) return sp_out;
 
-            auto ts0 = std::chrono::steady_clock::now();
+            ScopedOmpThreads omp_guard(pcfg.enable_parallel_cam_spin, spcfg.num_threads);
+            SpinWallTimer::Guard wall_guard(spin_timer);
             std::vector<float> buf1, buf2;
             cv::Mat crop1, crop2;
             float rad1 = 0.0f, rad2 = 0.0f;
@@ -819,13 +1007,11 @@ int main(int argc, char** argv) {
             }
             const SpinZRangeDeg z_range = camera_spin_z_range(role, spin_hint);
             cv::Matx33d R_mid = cv::Matx33d::eye();
-            const SpinPredictor::Result res = spin_predictor.PredictContinuous(
+            const SpinPredictor::Result res = get_spin_predictor(role).PredictContinuous(
                 crop1, rad1, crop2, rad2,
                 cv::Vec3d(v1_deg[0], v1_deg[1], v1_deg[2]),
                 cv::Vec3d(v2_deg[0], v2_deg[1], v2_deg[2]),
                 &R_mid, z_range.z_min_deg, z_range.z_max_deg);
-            auto ts1 = std::chrono::steady_clock::now();
-            spin_acc_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
 
             for (int r = 0; r < 3; ++r)
                 for (int c = 0; c < 3; ++c)
@@ -852,6 +1038,7 @@ int main(int argc, char** argv) {
                    << " step=" << step_deg << "deg"
                    << " z_range=[" << z_range.z_min_deg << "," << z_range.z_max_deg << "]"
                    << " z_fb=" << (res.z_used_fallback ? 1 : 0);
+                std::lock_guard<std::mutex> lk(verbose_mu);
                 verbose_spin_lines.push_back(vs.str());
             }
             return sp_out;
@@ -886,7 +1073,7 @@ int main(int argc, char** argv) {
             const RawFrame* f1 = work_bundle.GetCamFrame(role, d1.frame_index);
             const RawFrame* f2 = work_bundle.GetCamFrame(role, d2.frame_index);
             if (!f1 || !f2) return u_out;
-            auto ts0 = std::chrono::steady_clock::now();
+            SpinWallTimer::Guard wall_guard(spin_timer);
             std::vector<float> buf1, buf2;
             cv::Mat crop1, crop2;
             float rad1 = 0.0f, rad2 = 0.0f;
@@ -900,13 +1087,11 @@ int main(int argc, char** argv) {
             const SpinZRangeDeg z_range = camera_spin_z_range(role, spin_hint);
             float margin = 0.0f;
             int n_comp = 0;
-            u_out.ok = spin_predictor.EvaluateContinuousWideUniqueness(
+            u_out.ok = get_spin_predictor(role).EvaluateContinuousWideUniqueness(
                 crop1, rad1, crop2, rad2,
                 cv::Vec3d(v1_deg[0], v1_deg[1], v1_deg[2]),
                 cv::Vec3d(v2_deg[0], v2_deg[1], v2_deg[2]),
                 cand_cv, cand_score, &margin, &n_comp, z_range.z_min_deg, z_range.z_max_deg);
-            auto ts1 = std::chrono::steady_clock::now();
-            spin_acc_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
             u_out.peak_margin = margin;
             u_out.distinct_competitors_evaluated = n_comp;
             if (capture_verbose_spin) {
@@ -930,7 +1115,7 @@ int main(int argc, char** argv) {
             const RawFrame* f1 = work_bundle.GetCamFrame(role, d1.frame_index);
             const RawFrame* f2 = work_bundle.GetCamFrame(role, d2.frame_index);
             if (!f1 || !f2) return scores;
-            auto ts0 = std::chrono::steady_clock::now();
+            SpinWallTimer::Guard wall_guard(spin_timer);
             std::vector<float> buf1, buf2;
             cv::Mat crop1, crop2;
             float rad1 = 0.0f, rad2 = 0.0f;
@@ -946,13 +1131,11 @@ int main(int argc, char** argv) {
                         m(r, c) = rm[static_cast<size_t>(r)][static_cast<size_t>(c)];
                 cv_cands.push_back(m);
             }
-            scores = spin_predictor.ScoreRotationsAtMidpointBatch(
+            scores = get_spin_predictor(role).ScoreRotationsAtMidpointBatch(
                 crop1, rad1, crop2, rad2,
                 cv::Vec3d(v1_deg[0], v1_deg[1], v1_deg[2]),
                 cv::Vec3d(v2_deg[0], v2_deg[1], v2_deg[2]),
                 cv_cands);
-            auto ts1 = std::chrono::steady_clock::now();
-            spin_acc_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
             return scores;
         };
 
@@ -970,7 +1153,8 @@ int main(int argc, char** argv) {
                 const RawFrame* f1 = work_bundle.GetCamFrame(role, d1.frame_index);
                 const RawFrame* f2 = work_bundle.GetCamFrame(role, d2.frame_index);
                 if (!f1 || !f2) return sp_out;
-                auto ts0 = std::chrono::steady_clock::now();
+                ScopedOmpThreads omp_guard(pcfg.enable_parallel_cam_spin, spcfg.num_threads);
+                SpinWallTimer::Guard wall_guard(spin_timer);
                 std::vector<float> buf1, buf2;
                 cv::Mat crop1, crop2;
                 float rad1 = 0.0f, rad2 = 0.0f;
@@ -988,13 +1172,11 @@ int main(int argc, char** argv) {
                 const SpinZRangeDeg z_range = camera_spin_z_range(role, spin_hint);
                 cv::Matx33d R_mid = cv::Matx33d::eye();
                 float margin = 0.0f;
-                const SpinPredictor::Result res = spin_predictor.PredictContinuousWideFallback(
+                const SpinPredictor::Result res = get_spin_predictor(role).PredictContinuousWideFallback(
                     crop1, rad1, crop2, rad2,
                     cv::Vec3d(v1_deg[0], v1_deg[1], v1_deg[2]),
                     cv::Vec3d(v2_deg[0], v2_deg[1], v2_deg[2]),
                     &R_mid, &margin, seed_ptr, z_range.z_min_deg, z_range.z_max_deg);
-                auto ts1 = std::chrono::steady_clock::now();
-                spin_acc_ms += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
                 for (int r = 0; r < 3; ++r)
                     for (int c = 0; c < 3; ++c)
                         sp_out.R_mid[static_cast<size_t>(r)][static_cast<size_t>(c)] = R_mid(r, c);
@@ -1030,26 +1212,112 @@ int main(int argc, char** argv) {
                        << " z_range=[" << z_range.z_min_deg << "," << z_range.z_max_deg << "]"
                        << " seed=" << (seed_R_mid != nullptr ? 1 : 0)
                        << " win_seed=" << (sp_out.winner_from_extra_seed ? 1 : 0);
+                    std::lock_guard<std::mutex> lk(verbose_mu);
                     verbose_spin_lines.push_back(vs.str());
                 }
                 return sp_out;
             };
         }
 
+        const size_t n_sched_pulses = bundle.report ? bundle.report->scheduled_pulses.size() : 0u;
+        // Pass SpinCNN callbacks ONLY when --spin-backend spincnn is active; in default
+        // zero_ml mode (or --no-spin), ProcessJoinedShotBundle runs the built-in Zero-ML
+        // relief_dft_aniso solver without ever loading SpinPredictor.
+        SameCameraSpinPredictFn active_spin_cb = want_spincnn ? spin_cb : SameCameraSpinPredictFn{};
+        SameCameraSpinWidePredictFn active_wide_cb = want_spincnn ? spin_wide_cb : SameCameraSpinWidePredictFn{};
+        V2SpinExtraCallbacks active_extra_cbs = want_spincnn ? spin_extra_cbs : V2SpinExtraCallbacks{};
+
+        // On st==2 hybrid classical shots, evaluate fallback eligibility right after Stage-2
+        // and kinematics via skip_spin_if so normal shots run Stage-2 + spin ONCE while
+        // uncertain/bounce trajectories skip spin BEFORE falling back to YOLO26.
+        bool skipped_classical_spin = false;
+        V2ShotPipelineConfig pass_pcfg = pcfg;
+        if (detector_mode == "hybrid" && !run_yolo && strobe_frames.size() == 2u) {
+            pass_pcfg.skip_spin_if = [&](const V2ProcessedShot& s) {
+                const bool need_fb = ShouldAttemptPostPipelineYoloFallback(
+                    s, strobe_frames.size(), n_sched_pulses);
+                if (need_fb) skipped_classical_spin = true;
+                return need_fb;
+            };
+        }
+
         auto tp0 = std::chrono::steady_clock::now();
         V2ProcessedShot shot = ProcessJoinedShotBundle(
-            bundle, rig, det0, det1, pcfg, spin_cb, {}, spin_wide_cb, spin_extra_cbs);
+            bundle, rig, det0, det1, pass_pcfg, active_spin_cb, {}, active_wide_cb, active_extra_cbs);
+        double pipe_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp0).count();
+        // Honest fallback latency accounting: accumulate Stage-2 refiner and Zero-ML spin ms
+        // across ALL attempted detector passes (including early & unsuccessful fallbacks).
+        double s2_ref_acc_ms = shot.refine_stage2_ms;
+        double zspin_acc_ms = shot.spin_solve_ms;
+
+        // Post-pipeline Hybrid safety net (aligned with v4_shot_session.cpp; hybrid mode only).
+        if (detector_mode == "hybrid" && !run_yolo &&
+            ShouldAttemptPostPipelineYoloFallback(shot, strobe_frames.size(), n_sched_pulses)) {
+            if (iter == total_iters - 1) {
+                std::cerr << "classical strobe_bg post-pipeline fallback triggered (admissible="
+                          << (shot.admissible ? 1 : 0)
+                          << " publish_eligible=" << (shot.publish_eligible ? 1 : 0)
+                          << " matched_3d=" << shot.matched_stereo_points
+                          << "); running YOLO26\n";
+            }
+            std::vector<BallDetection2D> yolo_det0, yolo_det1;
+            run_yolo_on_strobe(yolo_det0, yolo_det1);
+            const size_t verbose_before = verbose_spin_lines.size();
+            if (capture_verbose_spin) {
+                verbose_spin_lines.push_back("  [POST_PIPELINE_YOLO_FALLBACK]");
+            }
+            active_det0 = &yolo_det0;
+            active_det1 = &yolo_det1;
+            const auto tp_fb0 = std::chrono::steady_clock::now();
+            V2ProcessedShot yolo_shot = ProcessJoinedShotBundle(
+                bundle, rig, yolo_det0, yolo_det1, pcfg, active_spin_cb, {}, active_wide_cb, active_extra_cbs);
+            pipe_ms += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tp_fb0).count();
+            s2_ref_acc_ms += yolo_shot.refine_stage2_ms;
+            zspin_acc_ms += yolo_shot.spin_solve_ms;
+            if (ShouldPromoteYoloFallbackShot(shot, yolo_shot, strobe_frames.size(), n_sched_pulses)) {
+                det0 = std::move(yolo_det0);
+                det1 = std::move(yolo_det1);
+                shot = std::move(yolo_shot);
+                detector_used = "yolo_fallback";
+            } else {
+                if (skipped_classical_spin && shot.admissible) {
+                    const auto tp_cs0 = std::chrono::steady_clock::now();
+                    active_det0 = &det0;
+                    active_det1 = &det1;
+                    shot = ProcessJoinedShotBundle(
+                        bundle, rig, det0, det1, pcfg, active_spin_cb, {}, active_wide_cb, active_extra_cbs);
+                    pipe_ms += std::chrono::duration<double, std::milli>(
+                        std::chrono::steady_clock::now() - tp_cs0).count();
+                    s2_ref_acc_ms += shot.refine_stage2_ms;
+                    zspin_acc_ms += shot.spin_solve_ms;
+                } else if (capture_verbose_spin) {
+                    verbose_spin_lines.resize(verbose_before);
+                }
+            }
+            active_det0 = &det0;
+            active_det1 = &det1;
+        }
         auto wall1 = std::chrono::steady_clock::now();
 
         if (iter >= warmup) {
             t_cvt_pre0.push_back(cp0); t_inf0.push_back(i0); t_post0.push_back(po0); t_ref0.push_back(r0);
             t_cvt_pre1.push_back(cp1); t_inf1.push_back(i1); t_post1.push_back(po1); t_ref1.push_back(r1);
-            t_pipe.push_back(std::chrono::duration<double, std::milli>(wall1 - tp0).count());
-            t_spin.push_back(spin_acc_ms);
+            t_cls_bg.push_back(ctim.bg_unpack_ms);
+            t_cls_prop.push_back(ctim.propose_ms);
+            t_cls_ref.push_back(ctim.refine_ms);
+            t_cls_stereo.push_back(ctim.stereo_filt_ms);
+            t_pipe.push_back(pipe_ms);
+            t_s2ref.push_back(s2_ref_acc_ms);
+            t_ref_all.push_back(ctim.refine_ms + r0 + r1 + s2_ref_acc_ms);
+            t_spin.push_back(spin_timer.total_ms + zspin_acc_ms);
             t_total.push_back(std::chrono::duration<double, std::milli>(wall1 - wall0).count());
         }
-        last_spin_calls = spin_calls;
-        last_spin_pregate_fails = spin_pregate_fails;
+        last_spin_calls = spin_calls.load();
+        last_spin_pregate_fails = spin_pregate_fails.load();
+        last_classical_attempted = classical_eligible;
+        last_detector_used = detector_used;
         last_det0 = std::move(det0);
         last_det1 = std::move(det1);
         last_shot = std::move(shot);
@@ -1057,20 +1325,22 @@ int main(int argc, char** argv) {
 
     const auto s_pre0 = Summarize(t_cvt_pre0), s_inf0 = Summarize(t_inf0), s_post0 = Summarize(t_post0), s_ref0 = Summarize(t_ref0);
     const auto s_pre1 = Summarize(t_cvt_pre1), s_inf1 = Summarize(t_inf1), s_post1 = Summarize(t_post1), s_ref1 = Summarize(t_ref1);
-    const auto s_pipe = Summarize(t_pipe), s_spin = Summarize(t_spin), s_tot = Summarize(t_total);
+    const auto s_cls_bg = Summarize(t_cls_bg), s_cls_prop = Summarize(t_cls_prop), s_cls_ref = Summarize(t_cls_ref), s_cls_st = Summarize(t_cls_stereo);
+    const auto s_pipe = Summarize(t_pipe), s_s2ref = Summarize(t_s2ref), s_ref_all = Summarize(t_ref_all), s_spin = Summarize(t_spin), s_tot = Summarize(t_total);
 
     std::cout << std::fixed << std::setprecision(3);
     std::cout << "=== PiTrac Board v4 Real-Model Offline Replay ===\n";
     std::cout << "event_key:       " << bundle.event_key << (tag.empty() ? "" : ("  tag=" + tag)) << "\n";
     std::cout << "rig:             " << rig_path.string() << "  sha256=" << actual_rig_sha.substr(0, 16) << "\n";
     std::cout << "yolo_bin_sha256: " << yolo_sha.substr(0, 16)
-              << (archived_yolo_sha.empty() ? "" : (" (archived=" + archived_yolo_sha.substr(0, std::min<size_t>(16, archived_yolo_sha.size())) +
+              << (classical_only || archived_yolo_sha.empty() ? "" : (" (archived=" + archived_yolo_sha.substr(0, std::min<size_t>(16, archived_yolo_sha.size())) +
                   (archived_yolo_sha == yolo_sha ? " MATCH" : " DIFF") + ")"))
-              << "  spin_bin_sha256=" << spin_sha.substr(0, 16)
-              << (archived_spin_sha.empty() ? "" : (" (archived=" + archived_spin_sha.substr(0, std::min<size_t>(16, archived_spin_sha.size())) +
-                  (archived_spin_sha == spin_sha ? " MATCH" : " DIFF") + ")")) << "\n";
+              << "  spin_bin_sha256=" << (spin_sha.empty() ? std::string("none") : spin_sha.substr(0, 16))
+              << ((!spin_sha.empty() && !archived_spin_sha.empty()) ? (" (archived=" + archived_spin_sha.substr(0, std::min<size_t>(16, archived_spin_sha.size())) +
+                  (archived_spin_sha == spin_sha ? " MATCH" : " DIFF") + ")") : "") << "\n";
     std::cout << "input_source:    " << resolved.input_source
-              << "  gain: " << shot_gain << "x  c4_fallback=" << (enable_c4_fallback ? 1 : 0)
+              << "  gain: " << shot_gain << "x  spin_backend=" << (enable_spin ? spin_backend : "disabled")
+              << "  c4_fallback=" << (enable_c4_fallback ? 1 : 0)
               << "  bg_sub=" << (pcfg.enable_bg_subtraction ? 1 : 0)
               << "  frames=" << bundle.FrameCount()
               << " (bg=" << (bundle.BgFrameIndex() ? std::to_string(*bundle.BgFrameIndex()) : "none") << ")"
@@ -1078,7 +1348,8 @@ int main(int argc, char** argv) {
               << "  raw12_parity: " << raw12_parity_note
               << "  pulses: " << report.scheduled_pulses.size() << "\n";
     std::cout << "refiner_spin:    cam0=" << (source0.empty() ? "absent" : source0)
-              << " cam1=" << (source1.empty() ? "absent" : source1) << "\n";
+              << " cam1=" << (source1.empty() ? "absent" : source1)
+              << "  detector=" << last_detector_used << " (mode=" << detector_mode << ")\n";
     if (!shot_meta.legacy_missing_fields.empty()) {
         std::cout << "legacy_missing: ";
         for (size_t i = 0; i < shot_meta.legacy_missing_fields.size(); ++i) {
@@ -1145,6 +1416,13 @@ int main(int argc, char** argv) {
         std::cout << "  " << std::left << std::setw(22) << name << std::right
                   << std::setw(8) << st.med << " ms  [" << st.mn << " .. " << st.mx << "]\n";
     };
+    if (last_classical_attempted || last_detector_used != "yolo") {
+        std::cout << "  classical_propose and classical_refine are active wall times and may overlap\n";
+        pr_row("classical_bg_unpack", s_cls_bg);
+        pr_row("classical_propose",   s_cls_prop);
+        pr_row("classical_refine",    s_cls_ref);
+        pr_row("classical_stereo",    s_cls_st);
+    }
     pr_row("cam0_cvt+letterbox", s_pre0);
     pr_row("cam0_yolo_inf",      s_inf0);
     pr_row("cam0_yolo_post",     s_post0);
@@ -1154,7 +1432,9 @@ int main(int argc, char** argv) {
     pr_row("cam1_yolo_post",     s_post1);
     pr_row("cam1_refine",        s_ref1);
     pr_row("pipeline_total",     s_pipe);
+    pr_row("  of_which_s2_ref",  s_s2ref);
     pr_row("  of_which_spin",    s_spin);
+    pr_row("refiner_s1_plus_s2", s_ref_all);
     pr_row("END_TO_END_TOTAL",   s_tot);
     std::cout << "  spin_calls=" << last_spin_calls
               << "  spin_calls_failing_pregate=" << last_spin_pregate_fails << "\n";

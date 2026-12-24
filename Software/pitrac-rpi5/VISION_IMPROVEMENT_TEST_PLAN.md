@@ -618,7 +618,7 @@ Use `1A` for static geometry, `1B-dyn` for spin truth and `1E` for accuracy clai
 
 ---
 
-## 9. Empirical Decision Log & Current Status (Rev 8 — 2026-12-22)
+## 9. Empirical Decision Log & Current Status (Rev 10 — 2026-12-24)
 
 - **Gate & Software Status (`2026-12-19`, post-`0d72948` + uncommitted `1.81` / Option 1A):** Formal independent release review last completed at **Firmware `1.74` r2 (`PASS`)**, **Stage 1 `LIVE-once` R4 (`PASS`)**, and **Phase 2 `r3` (`GO — Supervised Prototype Data Collection`**, simulators off). Board 5 is **LIVE & BOUGHT on FW `1.81`** (`Dec 18 2026 22:08:32`) in Partition B (`1.80` intact in Partition A; `cap_flags = 0x7F` / `127`, `multi_frame_shots = true`) with **`0d72948`** (`1.80` Multi-Frame 87 fps PIV + `LINK_SHOT_FRAMES 0x0B`) + uncommitted **SW Option 1A (`MAT_ROLLING`)** deployed live on `pitrac2` (backup `/var/backups/pitrac-pre-opt1a-181-20261219T130332Z/`), verified across **`658/658` FW host CTests, `elf_audit.py` PASS, `77` `boardd`, `25` M0, `11` Node cockpit, `8` ChArUco, `33+` C++20 `v4_replay_tests`, and `890+` web `def test_`** tests. **Board 1 (`COM5`)** remains silicon-verified on FW `1.79`. Live captures span `yaw12_v1/v2` (`42`), `yaw0_179_raw12_alt56_v1` (`21`), and **`MidB200` `dataset_midb200_180_mf_v1` (`26` shots, `1.80` MF-PIV)**. (Historical Rev 7 baseline at start of §9 was `23/23` C++20.)
 - **Phase 0 Live Replay Gate — `PASS` (5/5 `12°` `1.71` `mode=lut` `gain=8` lossless bundles in `dataset_yaw12_v1`, `rig_sha256=3e865e71b59128a5`):**
@@ -749,5 +749,36 @@ Use `1A` for static geometry, `1B-dyn` for spin truth and `1E` for accuracy clai
   - **Board 5:** FW **`1.85`** (`Dec 22 2026 15:44:58`, `322,684 B` — first real-silicon streaming OTA `> 319,488 B`! `8.2 s`, `0` retries, SHA-256 `193AA227193FB0F071AE98752752DB0C11FBCBA935E09B4D3F960A1A3450C521`, `690/690` CTests) TBYB self-committed on Partition B (`0x100000`; `1.84` fallback on A), `boot_session_id = 4073110522`, `IDLE`, `fault_code = 0`, `safe_off_proven = true`, `mv = 5180 mV`, `effective_piv_period_us = 8350`.
   - **`pitrac2` SW:** Backup `/var/backups/pitrac-pre-185-20261222T213855Z`; rebuilt & tested on ARM64 (`41/41` `test_v4_pipeline`, `83/83` `boardd`, `961/961` `web-server`, `23/23` JS); active dataset `/var/lib/pitrac/shots/dataset_midb200_185_roi1000_v1` (`midb200_185_roi1000`).
 
+### 2026-12-23 — `FW 1.86` + `SW v1.86.2` Deployed Live & `112+2` Shot ARM64 Classical Detector Gate PASS
 
+- **`1.85` live bench catch (`mode=lut` in flash):** Owner bench smoke on `1.85` caught dimmed first 2 balls + overexposed later balls because Board 5 flash still held `mode=lut` (`10/10/20/26/36 µs` pulse widths). Fixed cleanly in `v1.86` `boardd` via boot-time `mode=short` auto-sync (`_sync_pattern_mode_if_idle_locked`) and `mode=lut` live-arm refusal (`cfg save` remains intentionally gated out of `PS_RUNNING` by the flash-erase safety interlock).
+- **`SW v1.86.2` ARM64 verification & `112+2` shot real-data A/B gate PASS (`/tmp/ab_186_2_results.json`):**
+  - Native Pi 5 ARM64 build (`ninja -C build_user`, `0` warnings), **`44/44`** `test_v4_pipeline` (`-Werror`), **`85/85`** `boardd`.
+  - **112-shot A/B gate (`V4_only_from_high` classical `strobe_bg` `st >= 3` + `A3-C4` + `MAT_ROLLING_VLA_WITHHELD` fallback predicate vs YOLO26 baseline):**
+    - **`adm = 83/112` (`+1`, `0` drops vs YOLO `82`)**, **`pub = 81/112` (`+1`, `0` drops vs YOLO `80`)**, **`spin = 73/112`** (`+7` vs `v1.86.0` `66`; indoor `n=97` beats YOLO `72` vs `71`), `classical = 52`.
+    - **Latency:** `med_det = 234.9 ms` (**`2.06×` faster** than YOLO `483.1 ms`), `med_e2e = 754.1 ms` vs `970.5 ms`.
+    - **Accuracy vs YOLO26:** `MAT_ROLLING` putts (`n=17`) `dHLA signed_med = +0.136°`, `med_abs = 0.207°`, `max_abs = 0.761°`, `dSpeed med_abs = 0.010 m/s`; airborne (`n=63`) `dSpeed% med = 0.02%` (`max 0.55%`), `dVLA med = 0.003°`, `dHLA med = 0.043°`, `dSpin (n=53) med = 5.3 RPM`.
+  - **Live `1.85` multi-frame putts (`dataset_midb200_185_roi1000_v1` `q1`/`q2`):** `11/11` `PASS1_STEREO_AGREED`, `dHLA = +0.150° / +0.108°`, `q2` speed `1.851` vs `1.855 m/s` & spin `247.5` vs `246.2 RPM`, total latency **`1,315 / 1,305 ms`** (`~2.0×` faster than YOLO `2,623 / 2,541 ms`).
+- **Live deployment (`2026-12-23`, Board 5 + `pitrac2`):**
+  - **Board 5:** FW **`1.86`** (`Dec 23 2026 05:59:15`, `325,308 B`, `8.4 s`, `0` retries, SHA-256 `AF1986459BFCA34887A7A5204183499A0520351E436316010EC45585D8177D39`, `704/704` CTests, `elf_audit.py` PASS) TBYB self-committed on Partition A (`0x002000`; `1.85` fallback intact on Partition B `0x100000`), `boot_session_id = 1523910319`, `caps = 0x0000007f` (`CAPS_OUTDOOR_SHUTTER`), `IDLE`, `fault_code = 0`, `safe_off_proven = true`, `mode = short` auto-synced, `effective_piv_period_us = 8350`. Adds Outdoor shutter mode (`outdoor_hold_us = 120`, `outdoor_max_hold0_us = 1500`) + `GPIO11` ring-LED `500 ms` dark trigger flash → `4 s` slow blink polish.
+  - **`pitrac2` SW `v1.86.2`:** Backup `/var/backups/pitrac-pre-186-20261223T113035Z`; active dataset `/var/lib/pitrac/shots/dataset_midb200_186_roi1000_v1` (`midb200_186_roi1000`); `pitrac.db` `wake_live_prompt_ui_only = false`, `idle_sleep_sec = 60`; ships `SW-1`/`SW-4` Auto/Full Swing/Putt Mode, Indoor/Outdoor shutter selector, `A3-C4`, and classical `strobe_bg` detector.
+  - **Next (`1.87`):** `1.86` bench check + Outdoor `120 µs` & `940 nm` field A/B → gated `FW-4` trigger-delay cut + `SW-3`/`FW-5` mid-shot Mira220 expanding ROI.
+
+### 2026-12-24 — `SW v1.87` Unified Zero-ML Vision Pipeline Deployed Live (`46.4 RPM` Blind 3D Spin MAE, `87.5 ms` e2e)
+
+- **Unified Zero-ML integration (Track 4 + Sprint A + Sprint B):**
+  - **Track 4 (`v4_classical_ball_detector.{hpp,cpp}`):** Hardened classical `strobe_bg` primary ball detector with stereo epipolar confirmation (YOLO26 invoked only on classical fallback).
+  - **Sprint A (`v4_ball_refiner.{hpp,cpp}` + `v2_pulse_matcher.cpp`):** Exact perspective sphere-cone tangent 3D subpixel limb refiner (`[0.52, 0.88]·r`, `σ_g = 1.6`, 3-point parabolic gradient peak, iterative IRLS Huber with radial-vs-tangent foreshortening `k_cone`) + `185_q1` mat-trough `uncertain_rebound` fix.
+  - **Sprint B (`v4_zero_ml_spin_solver.hpp` + `v2_spin_estimator.{hpp,cpp}`):** Default **`zero_ml`** 3D spin backend (`c48` relief-filtered spherical ZNCC + `SA_traj` + independent `cam0`+`cam1` stereo-conflict veto, `ZERO_ML_RELIEF_STEREO`), with lazy-loaded opt-in `--spin-backend spincnn` / `PITRAC_V4_SPIN_BACKEND=spincnn` retained (`spin_bin_sha256=none` in default `zero_ml` mode).
+- **Independent blind verification on Pi 5 ARM64 release binary (`PROTOTYPE_READY`, `2/4` reviews `CLEAN`):**
+  - **Unit tests:** `test_v4_pipeline` `46/46`, `test_cone_refiner` `9/9`, `test_zero_ml_spin` `7/7` (`OMP=1` & `4`, ARM64 `-Werror` + Windows MSVC), `boardd` `85/85`, Cockpit JS `24/24`.
+  - **Blind Tier-A scorecard (`21/24` human-verified golden shots, nominal unmodified rig):**
+    - **Kinematics:** Speed MAE **`0.071 mph`** (`max 0.194 mph`, Clean-16 `+0.088%`), **VLA MAE `0.039°`** (`max 0.192°`), **3+p HLA MAE `0.114°`**, 2-ball shank HLA `0.825°` (`3.6×` tighter than `v1.86.2`).
+    - **Spin (`zero_ml` default, `19/19` Tier-A airborne + `183_q2` putt):** **3D MAE `46.4 RPM`** (`37.2` med, `91.6` p95, `133.3` max; Back/Side/Rifle `21.3 / 26.7 / 21.2 RPM`, Side bias `-11.5 RPM`), putt `183_q2` **`21.6 RPM`** (`22.3 ms`), median spin compute **`22.5 ms`** (`max 38.9 ms`).
+    - **Same-binary opt-in `--spin-backend spincnn` A/B (`18/19` Tier-A locked, `q14` unlocked):** 3D MAE `286.9 RPM` (`243.1` med, `684.3` max; Side bias `-93.6 RPM`), median spin compute `256.7 ms` (`max 1,302 ms`) — Zero-ML is **`6.2×` more accurate** and **`11.4×` faster** with zero ML spin weights loaded.
+  - **Full 143-bundle archived corpus:** MidB200 (`122` shots) `adm/pub/spin = 91 / 89 / 82` (up from `88 / 86 / 74` archived live), **`0/11` outdoor FPs**, `0/143` `WITHHELD_ZERO_ML_STEREO_UNVERIFIED`, `185_q1` recovered `MAT_ROLLING_PUTT_SOLVED` (`247.4 ms` e2e, `-350 RPM` roll), `185_q7` vetoed (`3,194 RPM` stereo conflict); live `184_q3` smoke **`87.5 ms` end-to-end**.
+- **Live deployment (`2026-12-24`, `pitrac2` + Board 5 `FW 1.86`):**
+  - Backup: `/var/backups/pitrac-pre-187-20261224T113357Z`.
+  - Installed `/usr/lib/pitrac/pitrac_lm` (`8,490,320 B`, SHA-256 `27268aba…324f`) and `/usr/lib/pitrac/pitrac_v4_replay` (`5,529,184 B`, SHA-256 `0af9fd8d…224f`); active dataset `/var/lib/pitrac/shots/dataset_midb200_187_roi1000_v1` (`midb200_187_roi1000`).
+  - **Next:** Live `v1.87` indoor session + **`1E` commercial reference LM side-by-side validation** + Outdoor `120 µs` / `940 nm` field A/B.
 

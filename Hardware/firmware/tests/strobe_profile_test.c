@@ -983,8 +983,10 @@ static bool v173_aperiodic_gaps_force_uniform_and_putter_range(void) {
     return true;
 }
 
-static bool check_multiframe_invariants(const strobe_profile_t *p,
-                                        const strobe_frame_plan_t *fp) {
+static bool check_multiframe_invariants_ex(const strobe_profile_t *p,
+                                           const strobe_frame_plan_t *fp,
+                                           uint32_t open_pad_us,
+                                           bool require_no_dark_holes) {
     CHECK(p != NULL && fp != NULL);
     // (a) Valid live strobe profile (widths, gaps, 6 mC charge, <= 150 ms span)
     CHECK(strobe_validate_live_profile(p, STROBE_SW_MAX_US) == STROBE_BURST_OK);
@@ -999,10 +1001,16 @@ static bool check_multiframe_invariants(const strobe_profile_t *p,
     CHECK(fp->frame_count >= 2u && fp->frame_count <= STROBE_PIV_MAX_FRAMES_MAX);
     CHECK(fp->strobe_frames >= 2u && fp->strobe_frames <= fp->frame_count);
     CHECK(fp->hold_rest_us + fp->frame_gap_us == fp->frame_period_us);
+    uint8_t prev_f = 0u;
     for (uint32_t k = 0u; k < p->count; k++) {
         const uint8_t f = fp->pulse_frame_idx[k];
         CHECK(f < fp->strobe_frames);
-        if (k > 0u) CHECK(f >= fp->pulse_frame_idx[k - 1u]);
+        if (k == 0u) CHECK(f == 0u);
+        else {
+            CHECK(f >= prev_f);
+            if (require_no_dark_holes) CHECK(f <= (uint8_t)(prev_f + 1u));
+        }
+        prev_f = f;
         const uint32_t tr   = p->t_rise_us[k];
         const uint32_t tend = tr + p->width_us[k] + 5u +
             (k >= wp.n_watched ? STROBE_LIVE_TAIL_MAX_LATE_US : 0u);
@@ -1012,10 +1020,11 @@ static bool check_multiframe_invariants(const strobe_profile_t *p,
         } else {
             const uint32_t t_open = fp->hold0_us + (uint32_t)(f - 1u) * fp->frame_period_us + fp->frame_gap_us;
             const uint32_t t_fall = fp->hold0_us + (uint32_t)f * fp->frame_period_us;
-            CHECK(tr >= t_open + 80u);
+            CHECK(tr >= t_open + open_pad_us);
             CHECK(tend + 15u <= t_fall);
         }
     }
+    if (require_no_dark_holes) CHECK((uint8_t)(prev_f + 1u) == fp->strobe_frames);
     if ((fp->flags & SHOT_FRAME_F_HAS_BG_FRAME) != 0u) {
         CHECK(fp->bg_frame_index == fp->strobe_frames &&
               fp->frame_count == (uint8_t)(fp->strobe_frames + 1u));
@@ -1027,6 +1036,11 @@ static bool check_multiframe_invariants(const strobe_profile_t *p,
                             + (uint64_t)(fp->frame_count - 1u) * (uint64_t)fp->frame_period_us;
     CHECK(cam_span <= CAM_HOLD_MAX_US);
     return true;
+}
+
+static bool check_multiframe_invariants(const strobe_profile_t *p,
+                                        const strobe_frame_plan_t *fp) {
+    return check_multiframe_invariants_ex(p, fp, 80u, false);
 }
 
 // 1.80: Full 1.0..80.0 m/s (0.5 m/s step) + fixed-time mic/fallback + non-default
@@ -1393,6 +1407,260 @@ static bool v185_fw2_piv_pair2_dual_flash(void) {
     return true;
 }
 
+// 1.86: Indoor Mode exact regression + Outdoor Shutter Mode sweep across
+// strobe_plan_multiframe(), strobe_plan_multiframe_fixed(), and
+// strobe_plan_multiframe_putter() (with clean Phase A/B period widening and zero dark holes).
+static bool v186_indoor_regression_and_outdoor_multiframe(void) {
+    strobe_multiframe_cfg_t cfg;
+    strobe_profile_t prof;
+    strobe_frame_plan_t fp;
+
+    // 1. Indoor defaults and selected 1.85 timing anchors for fast/chip/putt/fixed/putt_12f.
+    strobe_multiframe_cfg_default(&cfg);
+    CHECK(cfg.exposure_mode == (uint8_t)STROBE_PIV_EXP_INDOOR);
+    CHECK(cfg.outdoor_hold_us == STROBE_PIV_OUTDOOR_HOLD_DEFAULT_US);
+    CHECK(cfg.outdoor_max_hold0_us == STROBE_PIV_OUTDOOR_MAX_HOLD0_DEF_US);
+    cfg.period_us = 8350u;
+
+    // Fast 40 m/s indoor -> 5-pulse PIV straddle [0,0,1,1,1], gap=100, hold_rest=8250.
+    CHECK(strobe_plan_multiframe(40.0f, &cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(prof.count == 5u && prof.t_rise_us[0] == 0u && prof.t_rise_us[1] == 1500u);
+    CHECK(fp.frame_count == 3u && fp.strobe_frames == 2u && fp.bg_frame_index == 2u);
+    CHECK(fp.frame_gap_us == 100u && fp.hold_rest_us == 8250u && fp.hold0_us == 1531u);
+    CHECK((fp.flags & SHOT_FRAME_F_PIV_STRADDLE) != 0u);
+    if (!check_multiframe_invariants(&prof, &fp)) return false;
+
+    // Chip 10 m/s & putt 2 m/s indoor -> unchanged straddle + movie flags.
+    CHECK(strobe_plan_multiframe(10.0f, &cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(fp.frame_gap_us == 100u && fp.hold_rest_us == 8250u && fp.hold0_us == 50u);
+    CHECK(prof.t_rise_us[1] == 700u && fp.pulse_frame_idx[1] == 1u);
+    CHECK(strobe_plan_multiframe(2.0f, &cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(fp.frame_gap_us == 100u && fp.hold_rest_us == 8250u && prof.width_us[0] == 15u);
+
+    // Fixed & putt_12f indoor -> unchanged.
+    CHECK(strobe_plan_multiframe_fixed(&cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(prof.count == 5u && fp.frame_gap_us == 100u && fp.hold_rest_us == 8250u &&
+          fp.hold0_us == 881u && fp.frame_count == 3u);
+    CHECK(strobe_plan_multiframe_putter(&cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(prof.count == 11u && fp.frame_count == 12u && fp.frame_gap_us == 100u &&
+          fp.hold_rest_us == 8250u && fp.hold0_us == 50u);
+
+    // 2. Outdoor config validation rejections.
+    strobe_multiframe_cfg_default(&cfg);
+    cfg.exposure_mode = 2u;
+    CHECK(strobe_plan_multiframe(30.0f, &cfg, &prof, &fp) == STROBE_PLAN_BAD_SPEED);
+    cfg.exposure_mode = (uint8_t)STROBE_PIV_EXP_OUTDOOR;
+    cfg.outdoor_hold_us = 109u;
+    CHECK(strobe_plan_multiframe(30.0f, &cfg, &prof, &fp) == STROBE_PLAN_BAD_SPEED);
+    cfg.outdoor_hold_us = 501u;
+    CHECK(strobe_plan_multiframe(30.0f, &cfg, &prof, &fp) == STROBE_PLAN_BAD_SPEED);
+    cfg.outdoor_hold_us = 200u;
+    cfg.outdoor_max_hold0_us = 199u;
+    CHECK(strobe_plan_multiframe(30.0f, &cfg, &prof, &fp) == STROBE_PLAN_BAD_SPEED);
+    cfg.outdoor_max_hold0_us = 2501u;
+    CHECK(strobe_plan_multiframe(30.0f, &cfg, &prof, &fp) == STROBE_PLAN_BAD_SPEED);
+
+    // 3. Outdoor strobe_plan_multiframe sweep: {2, 5, 10, 20, 30, 40, 50, 65} m/s at 8350 & 11500 us.
+    const uint32_t out_periods[] = { 8350u, 11500u };
+    const float    out_speeds[]  = { 2.0f, 5.0f, 10.0f, 20.0f, 30.0f, 40.0f, 50.0f, 65.0f };
+    for (size_t pi = 0u; pi < sizeof(out_periods) / sizeof(out_periods[0]); pi++) {
+        for (size_t si = 0u; si < sizeof(out_speeds) / sizeof(out_speeds[0]); si++) {
+            const float v = out_speeds[si];
+            strobe_multiframe_cfg_default(&cfg);
+            cfg.exposure_mode = (uint8_t)STROBE_PIV_EXP_OUTDOOR;
+            cfg.period_us     = out_periods[pi];
+            cfg.pair2_us      = 3000u; // Indoor-only knob must never stuff a 2nd pulse into 120 us f1!
+
+            CHECK(strobe_plan_multiframe(v, &cfg, &prof, &fp) == STROBE_PLAN_OK);
+            if (!check_multiframe_invariants_ex(&prof, &fp, STROBE_PIV_OUTDOOR_OPEN_PAD_US, true)) {
+                return false;
+            }
+            CHECK(fp.frame_period_us == out_periods[pi]);
+            CHECK(fp.hold_rest_us == cfg.outdoor_hold_us);
+            CHECK(fp.frame_gap_us == (uint16_t)(fp.frame_period_us - cfg.outdoor_hold_us));
+            CHECK(fp.hold0_us <= cfg.outdoor_max_hold0_us);
+            CHECK((fp.flags & SHOT_FRAME_F_MOVIE_MODE) != 0u);
+            CHECK((fp.flags & SHOT_FRAME_F_PIV_STRADDLE) == 0u);
+            CHECK((fp.flags & SHOT_FRAME_F_HAS_BG_FRAME) != 0u);
+
+            // Count pulses per frame: f1..f(strobe_frames-1) must have EXACTLY 1 pulse each!
+            uint32_t per_frame[STROBE_PIV_MAX_FRAMES_MAX];
+            memset(per_frame, 0, sizeof per_frame);
+            for (uint32_t k = 0u; k < prof.count; k++) per_frame[fp.pulse_frame_idx[k]]++;
+            for (uint8_t f = 1u; f < fp.strobe_frames; f++) CHECK(per_frame[f] == 1u);
+
+            if (v >= 40.0f) {
+                CHECK(per_frame[0] == 2u);
+                CHECK(fp.strobe_frames == 2u && fp.frame_count == 3u && fp.bg_frame_index == 2u);
+                CHECK(prof.count == 3u);
+            } else {
+                CHECK(per_frame[0] == 1u);
+                if (v >= 10.0f || out_periods[pi] == 11500u) {
+                    CHECK(fp.hold0_us == cfg.outdoor_hold_us);
+                } else {
+                    CHECK(fp.hold0_us <= 666u);
+                }
+            }
+
+            // cam_plan_make_multi() must accept Outdoor gap/hold_rest cleanly!
+            const uint32_t total_cam = fp.hold0_us + (uint32_t)(fp.frame_count - 1u) * fp.frame_period_us;
+            cam_req_t req = { 80u, 4000u, total_cam };
+            cam_multi_t cm = { fp.frame_count, fp.hold0_us, fp.frame_gap_us, fp.hold_rest_us };
+            cam_plan_t cp;
+            CHECK(cam_plan_make_multi(&req, &cm, 150000000u, &cp) == CAM_PLAN_OK);
+            CHECK(cp.frame_count == fp.frame_count && cp.h >= 1u && cp.g >= 1u && cp.h_rest >= 1u);
+        }
+    }
+
+    // 4. Outdoor strobe_plan_multiframe_fixed: 2p f0 (881 us) + 1p f1 (120) + 1p f2 (120) + BG (120).
+    strobe_multiframe_cfg_default(&cfg);
+    cfg.exposure_mode = (uint8_t)STROBE_PIV_EXP_OUTDOOR;
+    cfg.period_us     = 8350u;
+    CHECK(strobe_plan_multiframe_fixed(&cfg, &prof, &fp) == STROBE_PLAN_OK);
+    if (!check_multiframe_invariants_ex(&prof, &fp, STROBE_PIV_OUTDOOR_OPEN_PAD_US, true)) return false;
+    CHECK(prof.count == 4u && prof.t_rise_us[0] == 0u && prof.t_rise_us[1] == 850u);
+    CHECK(fp.hold0_us == 881u && fp.hold_rest_us == 120u && fp.frame_gap_us == 8230u);
+    CHECK(fp.strobe_frames == 3u && fp.frame_count == 4u && fp.bg_frame_index == 3u);
+    CHECK(fp.pulse_frame_idx[0] == 0u && fp.pulse_frame_idx[1] == 0u &&
+          fp.pulse_frame_idx[2] == 1u && fp.pulse_frame_idx[3] == 2u);
+    {
+        const uint32_t total_cam = fp.hold0_us + (uint32_t)(fp.frame_count - 1u) * fp.frame_period_us;
+        cam_req_t req = { 80u, 4000u, total_cam };
+        cam_multi_t cm = { fp.frame_count, fp.hold0_us, fp.frame_gap_us, fp.hold_rest_us };
+        cam_plan_t cp;
+        CHECK(cam_plan_make_multi(&req, &cm, 150000000u, &cp) == CAM_PLAN_OK);
+    }
+
+    // Tight outdoor_max_hold0_us clamps p1 cleanly (500 us) or drops to 1p f0 (120 us).
+    cfg.outdoor_max_hold0_us = 500u;
+    CHECK(strobe_plan_multiframe_fixed(&cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(prof.count == 4u && fp.hold0_us == 500u && prof.t_rise_us[1] == 469u);
+    if (!check_multiframe_invariants_ex(&prof, &fp, STROBE_PIV_OUTDOOR_OPEN_PAD_US, true)) return false;
+
+    cfg.outdoor_max_hold0_us = 120u;
+    CHECK(strobe_plan_multiframe_fixed(&cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(prof.count == 3u && fp.hold0_us == 120u && fp.pulse_frame_idx[0] == 0u &&
+          fp.pulse_frame_idx[1] == 1u && fp.pulse_frame_idx[2] == 2u);
+    if (!check_multiframe_invariants_ex(&prof, &fp, STROBE_PIV_OUTDOOR_OPEN_PAD_US, true)) return false;
+
+    // Extreme pw = 40 us with outdoor_hold_us = 110 us cleanly raises hold_rest to 116 us for Phase B.
+    strobe_multiframe_cfg_default(&cfg);
+    cfg.exposure_mode        = (uint8_t)STROBE_PIV_EXP_OUTDOOR;
+    cfg.period_us            = 8350u;
+    cfg.pulse_us             = 40u;
+    cfg.outdoor_hold_us      = 110u;
+    cfg.outdoor_max_hold0_us = 1500u;
+    CHECK(strobe_plan_multiframe(5.0f, &cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(fp.hold_rest_us == 116u && fp.frame_gap_us == (uint16_t)(fp.frame_period_us - 116u));
+    if (!check_multiframe_invariants_ex(&prof, &fp, STROBE_PIV_OUTDOOR_OPEN_PAD_US, true)) return false;
+
+    // 5. Outdoor strobe_plan_multiframe_putter (putt_12f) period sweep:
+    //    {5500, 6750, 7550, 8350, 9500, 11500} -> canonical clean periods, all 11+1 = 12 frames,
+    //    zero dark holes, hold0 <= 666 us, Phase A/B legal, cam_plan_make_multi() == OK!
+    const struct { uint32_t req_per; uint32_t exp_per; uint32_t max_h0; } putt_sweep[] = {
+        {  5500u,  6750u, 316u },
+        {  6750u,  6750u, 316u },
+        {  7550u,  8350u, 666u },
+        {  8350u,  8350u, 666u },
+        {  9500u, 11500u, 120u },
+        { 11500u, 11500u, 120u },
+    };
+    for (size_t i = 0u; i < sizeof(putt_sweep) / sizeof(putt_sweep[0]); i++) {
+        strobe_multiframe_cfg_default(&cfg);
+        cfg.exposure_mode = (uint8_t)STROBE_PIV_EXP_OUTDOOR;
+        cfg.period_us     = putt_sweep[i].req_per;
+        CHECK(strobe_plan_multiframe_putter(&cfg, &prof, &fp) == STROBE_PLAN_OK);
+        if (!check_multiframe_invariants_ex(&prof, &fp, STROBE_PIV_OUTDOOR_OPEN_PAD_US, true)) return false;
+        CHECK(fp.frame_period_us == putt_sweep[i].exp_per);
+        CHECK(fp.hold0_us == putt_sweep[i].max_h0);
+        CHECK(fp.hold_rest_us == cfg.outdoor_hold_us);
+        CHECK(fp.frame_gap_us == (uint16_t)(fp.frame_period_us - cfg.outdoor_hold_us));
+        CHECK(prof.count == 11u && fp.strobe_frames == 11u &&
+              fp.frame_count == 12u && fp.bg_frame_index == 11u);
+        for (uint32_t k = 0u; k < prof.count; k++) CHECK(fp.pulse_frame_idx[k] == k);
+        const uint32_t total_cam = fp.hold0_us + (uint32_t)(fp.frame_count - 1u) * fp.frame_period_us;
+        cam_req_t req = { 80u, 4000u, total_cam };
+        cam_multi_t cm = { fp.frame_count, fp.hold0_us, fp.frame_gap_us, fp.hold_rest_us };
+        cam_plan_t cp;
+        CHECK(cam_plan_make_multi(&req, &cm, 150000000u, &cp) == CAM_PLAN_OK);
+    }
+
+    // Also verify out-of-band periods (4500, 15000, 25000) stay zero-dark-hole & valid.
+    const uint32_t extra_pers[] = { 4500u, 15000u, 25000u };
+    for (size_t i = 0u; i < sizeof(extra_pers) / sizeof(extra_pers[0]); i++) {
+        strobe_multiframe_cfg_default(&cfg);
+        cfg.exposure_mode = (uint8_t)STROBE_PIV_EXP_OUTDOOR;
+        cfg.period_us     = extra_pers[i];
+        CHECK(strobe_plan_multiframe_putter(&cfg, &prof, &fp) == STROBE_PLAN_OK);
+        if (!check_multiframe_invariants_ex(&prof, &fp, STROBE_PIV_OUTDOOR_OPEN_PAD_US, true)) return false;
+        CHECK(fp.hold0_us <= cfg.outdoor_max_hold0_us);
+        CHECK(fp.frame_period_us >= extra_pers[i] && fp.frame_period_us <= STROBE_PIV_PERIOD_MAX_US);
+        const uint32_t total_cam = fp.hold0_us + (uint32_t)(fp.frame_count - 1u) * fp.frame_period_us;
+        cam_req_t req = { 80u, 4000u, total_cam };
+        cam_multi_t cm = { fp.frame_count, fp.hold0_us, fp.frame_gap_us, fp.hold_rest_us };
+        cam_plan_t cp;
+        CHECK(cam_plan_make_multi(&req, &cm, 150000000u, &cp) == CAM_PLAN_OK);
+    }
+    return true;
+}
+
+static bool v186_outdoor_hold0_cap(void) {
+    strobe_multiframe_cfg_t cfg;
+    strobe_multiframe_cfg_default(&cfg);
+    cfg.exposure_mode = STROBE_PIV_EXP_OUTDOOR;
+    cfg.outdoor_hold_us = 110u;
+    cfg.outdoor_max_hold0_us = 110u;
+    cfg.pulse_us = 40u;
+    // The Phase B lateness allowance needs 116 us on f1..N only. It
+    // cannot extend the single watched pulse's f0 past the user's cap.
+    for (unsigned fixed = 0u; fixed < 2u; ++fixed) {
+        strobe_profile_t p;
+        strobe_frame_plan_t fp;
+        const strobe_plan_err_t pe = fixed ? strobe_plan_multiframe_fixed(&cfg, &p, &fp)
+                                            : strobe_plan_multiframe(5.0f, &cfg, &p, &fp);
+        CHECK(pe == STROBE_PLAN_OK);
+        CHECK(fp.hold0_us == 110u && fp.hold_rest_us == 116u);
+        CHECK(fp.pulse_frame_idx[1] == 1u);
+        CHECK(check_multiframe_invariants_ex(&p, &fp, 25u, true));
+    }
+    return true;
+}
+
+static bool v186_outdoor_phase_boundary(void) {
+    strobe_multiframe_cfg_t cfg;
+    strobe_multiframe_cfg_default(&cfg);
+    cfg.exposure_mode = STROBE_PIV_EXP_OUTDOOR;
+    cfg.period_us = 6932u; // f4 closes at 27848, f5 safely after 34000
+    for (uint32_t width = 5u; width <= 40u; width += 5u) {
+        strobe_profile_t p;
+        strobe_frame_plan_t fp;
+        cfg.pulse_us = width;
+        CHECK(strobe_plan_multiframe(5.0f, &cfg, &p, &fp) == STROBE_PLAN_OK);
+        CHECK(fp.frame_period_us == 6932u && p.count > 5u);
+        CHECK(p.t_rise_us[4] < 27781u && p.t_rise_us[5] >= 34000u);
+        CHECK(p.t_rise_us[4] + 5u + width + STROBE_LIVE_POST_US <= STROBE_LIVE_WATCH_MAX_US);
+        CHECK(check_multiframe_invariants_ex(&p, &fp, 25u, true));
+    }
+    return true;
+}
+
+static bool v186_outdoor_minimal_period(void) {
+    strobe_multiframe_cfg_t cfg;
+    strobe_multiframe_cfg_default(&cfg);
+    cfg.exposure_mode = STROBE_PIV_EXP_OUTDOOR;
+    cfg.period_us = 15000u;
+    strobe_profile_t p;
+    strobe_frame_plan_t fp;
+    // Beyond the canonical cadences, f2 needs to close at 34000+15+51.
+    // With h0 <= 1500 the first clean period is 16283. Waiting until
+    // 16973 (h0=120) would lose f9 to the 150 ms strobe span limit.
+    CHECK(strobe_plan_multiframe_putter(&cfg, &p, &fp) == STROBE_PLAN_OK);
+    CHECK(fp.frame_period_us == 16283u && fp.hold0_us == 1500u);
+    CHECK(p.count == 10u && p.t_rise_us[2] == 34000u && fp.bg_frame_index == 10u);
+    CHECK(check_multiframe_invariants_ex(&p, &fp, 25u, true));
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -1415,6 +1683,10 @@ int main(int argc, char **argv) {
         TEST(v182_roi_piv_period_and_crossovers),
         TEST(v185_fw1_multiframe_putter_and_deadzone),
         TEST(v185_fw2_piv_pair2_dual_flash),
+        TEST(v186_indoor_regression_and_outdoor_multiframe),
+        TEST(v186_outdoor_hold0_cap),
+        TEST(v186_outdoor_phase_boundary),
+        TEST(v186_outdoor_minimal_period),
 #undef TEST
     };
     if (argc == 2) {

@@ -23,6 +23,181 @@ let v4LastBoardArmedLive = null;
 let v4LastSleepState = "awake";
 let v4LastPowerEvent = "startup";
 let v4LastWakeNeedsRearm = false;
+let v4PlayMode = "auto";
+let v4SimClub = null;
+let v4EffectivePlayMode = "full_swing";
+let v4AppliedTrigger = null;
+let v4ExposureMode = "indoor";
+let v4OutdoorHoldUs = 120;
+let v4ShotGain = 8;
+let v4SupportsOutdoorShutter = null;
+
+function _renderPlayModeControls(playMode, simClub, effectiveMode, appliedTrigger) {
+  if (appliedTrigger !== undefined) v4AppliedTrigger = appliedTrigger;
+  if (typeof playMode === "string" && (playMode === "auto" || playMode === "full_swing" || playMode === "putt")) {
+    v4PlayMode = playMode;
+  }
+  if (simClub !== undefined) {
+    v4SimClub = simClub;
+  }
+  if (typeof effectiveMode === "string" && (effectiveMode === "putt" || effectiveMode === "full_swing")) {
+    v4EffectivePlayMode = effectiveMode;
+  } else {
+    const clubLo = typeof v4SimClub === "string" ? v4SimClub.trim().toLowerCase() : "";
+    v4EffectivePlayMode = (v4PlayMode === "putt" || (v4PlayMode === "auto" && (clubLo === "putter" || clubLo === "pt")))
+      ? "putt"
+      : "full_swing";
+  }
+  if (typeof document === "undefined") return;
+  for (const [m, id] of [
+    ["auto", "v4-play-mode-auto"],
+    ["full_swing", "v4-play-mode-full-swing"],
+    ["putt", "v4-play-mode-putt"],
+  ]) {
+    const el = document.getElementById(id);
+    if (!el) continue;
+    el.className = `btn btn-xs join-item ${v4PlayMode === m ? "btn-primary" : "btn-outline"}`;
+  }
+  const badge = document.getElementById("v4-play-mode-badge");
+  if (badge) {
+    const requestedTrigger = v4EffectivePlayMode === "putt" ? "mic_putter" : "optical_short";
+    const prefix = !v4AppliedTrigger ? "Selected" : v4AppliedTrigger === requestedTrigger ? "Active" : "Pending";
+    if (v4EffectivePlayMode === "putt") {
+      badge.className = prefix === "Active" ? "badge badge-info badge-sm" : "badge badge-outline badge-sm";
+      const src = v4PlayMode === "auto" ? "GSPro PT" : "Manual";
+      badge.textContent = `${prefix}: Putt Mode (${src})`;
+    } else {
+      badge.className = "badge badge-outline badge-sm";
+      badge.textContent = `${prefix}: Full Swing`;
+    }
+  }
+}
+
+function _renderExposureModeControls({ exposureMode, outdoorHoldUs, shotGain, supportsOutdoorShutter } = {}) {
+  if (typeof exposureMode === "string" && (exposureMode === "indoor" || exposureMode === "outdoor")) {
+    v4ExposureMode = exposureMode;
+  }
+  if (Number.isInteger(outdoorHoldUs) && outdoorHoldUs >= 110 && outdoorHoldUs <= 500) {
+    v4OutdoorHoldUs = outdoorHoldUs;
+  }
+  if (shotGain === 4 || shotGain === 8) {
+    v4ShotGain = shotGain;
+  }
+  if (typeof supportsOutdoorShutter === "boolean") {
+    v4SupportsOutdoorShutter = supportsOutdoorShutter;
+  }
+  if (typeof document === "undefined") return;
+  const inBtn = document.getElementById("v4-env-indoor");
+  const outBtn = document.getElementById("v4-env-outdoor");
+  const fwHint = document.getElementById("v4-env-fw-hint");
+  if (inBtn) {
+    inBtn.className = `btn btn-xs join-item ${v4ExposureMode === "indoor" ? "btn-primary" : "btn-outline"}`;
+  }
+  if (outBtn) {
+    outBtn.className = `btn btn-xs join-item ${v4ExposureMode === "outdoor" ? "btn-primary" : "btn-outline"}`;
+    const unsupported = v4SupportsOutdoorShutter === false;
+    outBtn.disabled = unsupported;
+    outBtn.title = unsupported
+      ? "Outdoor shutter mode requires FW 1.86+"
+      : "Outdoor short-shutter ambient rejection (FW 1.86+)";
+  }
+  if (fwHint && fwHint.classList && typeof fwHint.classList.toggle === "function") {
+    fwHint.classList.toggle("hidden", v4SupportsOutdoorShutter !== false);
+  }
+  const gainSel = document.getElementById("v4-shot-gain");
+  if (gainSel && (v4ShotGain === 4 || v4ShotGain === 8)) {
+    gainSel.value = String(v4ShotGain);
+  }
+  const holdInp = document.getElementById("v4-outdoor-hold-us");
+  if (holdInp && "value" in holdInp && document.activeElement !== holdInp) {
+    holdInp.value = String(v4OutdoorHoldUs);
+  }
+  const holdWrap = document.getElementById("v4-outdoor-hold-wrap");
+  if (holdWrap && holdWrap.classList && typeof holdWrap.classList.toggle === "function") {
+    const showHold = v4ExposureMode === "outdoor" || (typeof v4AdvancedMode !== "undefined" && v4AdvancedMode);
+    holdWrap.classList.toggle("hidden", !showHold);
+  }
+}
+
+async function setV4PlayMode(playMode) {
+  const msg = document.getElementById("v4-sess-msg");
+  const { data } = await fetchJson("/api/v2/board/play-mode", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ play_mode: playMode }),
+  });
+  if (!data || !data.ok) {
+    if (msg) {
+      if (msg.classList && typeof msg.classList.remove === "function") msg.classList.remove("hidden");
+      msg.className = "text-xs font-mono text-error";
+      msg.textContent = "Play mode update failed: " + ((data && data.message) || "error");
+    }
+    return false;
+  }
+  const d = data.data || {};
+  _renderPlayModeControls(d.play_mode, d.sim_club, d.effective_mode);
+  if (msg) {
+    if (msg.classList && typeof msg.classList.remove === "function") msg.classList.remove("hidden");
+    msg.className = "text-xs font-mono text-success";
+    msg.textContent = `Play Mode: ${d.play_mode} (requested: ${d.effective_mode})`;
+  }
+  return true;
+}
+
+async function applyV4ExposureMode(modeOverride) {
+  const msg = document.getElementById("v4-sess-msg");
+  const nextMode = (modeOverride === "indoor" || modeOverride === "outdoor") ? modeOverride : v4ExposureMode;
+  const gainEl = document.getElementById("v4-shot-gain");
+  const parsedGain = gainEl ? parseInt(String(gainEl.value), 10) : v4ShotGain;
+  const shotGain = (parsedGain === 4 || parsedGain === 8) ? parsedGain : v4ShotGain;
+  const holdEl = document.getElementById("v4-outdoor-hold-us");
+  const rawHold = holdEl ? Number(holdEl.value) : v4OutdoorHoldUs;
+  if (!Number.isInteger(rawHold) || rawHold < 110 || rawHold > 500) {
+    if (msg) {
+      if (msg.classList && typeof msg.classList.remove === "function") msg.classList.remove("hidden");
+      msg.className = "text-xs font-mono text-error";
+      msg.textContent = "Exposure update failed: Outdoor Hold (µs) must be integer 110..500.";
+    }
+    return false;
+  }
+  const { data } = await fetchJson("/api/v2/board/exposure-mode", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      exposure_mode: nextMode,
+      outdoor_hold_us: rawHold,
+      shot_gain: shotGain,
+    }),
+  });
+  if (!data || !data.ok) {
+    if (msg) {
+      if (msg.classList && typeof msg.classList.remove === "function") msg.classList.remove("hidden");
+      msg.className = "text-xs font-mono text-error";
+      msg.textContent = "Exposure update failed: " + ((data && data.message) || "error");
+    }
+    _renderExposureModeControls();
+    return false;
+  }
+  const d = data.data || {};
+  _renderExposureModeControls({
+    exposureMode: d.exposure_mode,
+    outdoorHoldUs: d.outdoor_hold_us,
+    shotGain: d.shot_gain ?? shotGain,
+    supportsOutdoorShutter: d.supports_outdoor_shutter,
+  });
+  const advGainEl = document.getElementById("v4-sess-gain");
+  if (advGainEl && "value" in advGainEl) {
+    advGainEl.value = String(v4ShotGain);
+  }
+  if (msg) {
+    if (msg.classList && typeof msg.classList.remove === "function") msg.classList.remove("hidden");
+    const restartNote = d.lm_restart_required ? " · Restart LM to apply new Shot Gain" : "";
+    const skipNote = d.skipped ? " (FW 1.85 indoor default)" : "";
+    msg.className = "text-xs font-mono " + (d.lm_restart_required ? "text-warning" : "text-success");
+    msg.textContent = `Environment: ${d.exposure_mode} · Hold ${d.outdoor_hold_us} µs · Shot Gain ${v4ShotGain}×${skipNote}${restartNote}`;
+  }
+  return true;
+}
 
 function _renderSleepWakeBadge(opts = {}) {
   if (typeof document === "undefined") return;
@@ -442,6 +617,7 @@ function clearOtaSlot() {
 
 function _clearBoardStatusIndicators(reasonText) {
   renderLiveOnce(null);
+  _renderPlayModeControls(v4PlayMode, v4SimClub, v4EffectivePlayMode, null);
   _refreshSeq.otaImages += 1;
   clearOtaSlot();
   const info = document.getElementById("v4-ota-info");
@@ -554,6 +730,21 @@ async function refreshBoardStatus() {
   if (typeof data.last_power_event === "string") sleepBadgeOpts.lastEvent = data.last_power_event;
   if (typeof data.wake_needs_live_rearm === "boolean") sleepBadgeOpts.wakeNeedsLiveRearm = data.wake_needs_live_rearm;
   _renderSleepWakeBadge(sleepBadgeOpts);
+  if (typeof data.play_mode === "string" || typeof data.effective_mode === "string") {
+    const applied = data.busy_lease === "SHOT_SESSION" && !data.live_once &&
+      data.fault_code === 0 && !gates.reconcile_required ? data.live_trigger_mode : null;
+    _renderPlayModeControls(data.play_mode, data.sim_club, data.effective_mode, applied || null);
+  }
+  if (typeof data.exposure_mode === "string" || typeof data.supports_outdoor_shutter === "boolean") {
+    _renderExposureModeControls({
+      exposureMode: data.exposure_mode,
+      outdoorHoldUs: data.outdoor_hold_us,
+      // Start LM reads the saved web session gain, which can differ from
+      // boardd's default on upgraded installations.
+      shotGain: document.getElementById("v4-sess-gain") ? undefined : data.shot_gain,
+      supportsOutdoorShutter: data.supports_outdoor_shutter,
+    });
+  }
 
   if (data.live_once) {
     gCaps.textContent = `Supervised one-shot: ${data.live_once.phase} (check physical J7)`;
@@ -2111,7 +2302,16 @@ async function refreshV4SessionConfig() {
   updateV4ReadyGateBadge(v4ReadyGate);
   if (sheetEl) sheetEl.value = String(Number(s.sheet_x_boundary_px || 0));
   if (teeEl) teeEl.value = s.tee_side_is_left ? "left" : "right";
-  if (gainEl) gainEl.value = String(Number(s.shot_analogue_gain || 4));
+  const savedGain = Number(s.shot_analogue_gain ?? 8);
+  if (gainEl) gainEl.value = String(savedGain);
+  if (typeof s.play_mode === "string" || typeof s.effective_mode === "string") {
+    _renderPlayModeControls(s.play_mode, s.sim_club, s.effective_mode);
+  }
+  _renderExposureModeControls({
+    exposureMode: s.exposure_mode,
+    outdoorHoldUs: s.outdoor_hold_us,
+    shotGain: (savedGain === 4 || savedGain === 8) ? savedGain : undefined,
+  });
   if (dutyEl) dutyEl.value = String(Number(s.beam_duty_pct ?? 25));
   if (sleepEl) {
     const savedSleep = Number(s.idle_sleep_sec ?? 0);
@@ -2380,7 +2580,7 @@ async function saveV4SessionConfig(restartLm) {
       require_ready_ball: requireReadyBall,
       sheet_x_boundary_px: Number(document.getElementById("v4-sess-sheet-x").value) || 0,
       tee_side_is_left: document.getElementById("v4-sess-tee-side").value === "left",
-      shot_analogue_gain: Number(document.getElementById("v4-sess-gain").value) || 4,
+      shot_analogue_gain: Number(document.getElementById("v4-sess-gain").value) || 8,
       beam_duty_pct: Number(document.getElementById("v4-sess-beam-duty")?.value ?? 25),
       piv_period_us: pivInfo.value,
       beam_path_mm: bpInfo.value,
@@ -2701,7 +2901,7 @@ async function startLiveContinuousSession(forceRecalibrate = false) {
   const beamDuty = Number(document.getElementById("v4-sess-beam-duty")?.value ?? 25);
   const readyGate = _selectedReadyGate();
   const reqReady = readyGate === "p6_required";
-  const gain = Number(document.getElementById("v4-sess-gain")?.value ?? 4);
+  const gain = Number(document.getElementById("v4-sess-gain")?.value ?? 8);
   const sheetInput = document.getElementById("v4-sess-sheet-x")?.value ?? "0";
   const sheetX = Number(sheetInput);
   const teeLeft = (document.getElementById("v4-sess-tee-side")?.value ?? "left") === "left";
@@ -4048,6 +4248,7 @@ function setV4AdvancedMode(enabled, persist = true) {
       });
     }
     _toggleHidden(document.getElementById("v4-tab-btn-bench"), !v4AdvancedMode);
+    _renderExposureModeControls();
   }
   if (persist) {
     try {

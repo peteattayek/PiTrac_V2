@@ -256,12 +256,209 @@ static bool ready_led_states_and_a7(void) {
     return true;
 }
 
+static bool check_ready_off(void) {
+    CHECK(gpio_get_function(PIN_READY_LED) == GPIO_FUNC_SIO);
+    CHECK(gpio_is_dir_out(PIN_READY_LED));
+    CHECK(!gpio_get_out_level(PIN_READY_LED));
+    return true;
+}
+
+static bool post_trigger_ring_led_timeline(void) {
+    memset(g_pin, 0, sizeof g_pin);
+    memset(&g_pwm, 0, sizeof g_pwm);
+    g_now_us     = 0u;
+    g_fault      = FAULT_NONE;
+    g_pstate     = PS_RUNNING;
+    g_pelap      = 0u;
+    g_sstate     = SHOT_ARMED;
+    g_armed_live = true;
+    g_beam_pm    = 250u;
+    g_cal_act    = false;
+
+    panel_init();
+    panel_override(-1, -1);
+    panel_force_pattern(-1);
+    CHECK(check_ready_off());
+
+    // 1. LIVE armed -> solid ON, then trigger -> 0..499 ms OFF, 500..899 ms ON,
+    //    900..1299 ms OFF (phase-aligned 1.25 Hz slow blink, no breathing),
+    //    seamlessly through SHOT_SETTLING, snapping solid on SHOT_ARMED (LIVE).
+    g_now_us = 1234000ull; // t0 = 1234 ms (deliberately non-aligned to 800 ms / 2500 ms)
+    panel_update();
+    CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+
+    panel_notify_shot_triggered();
+    g_sstate     = SHOT_IDLE;
+    g_armed_live = false;
+    g_now_us = 1234000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_now_us = 1484000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_now_us = 1733000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+
+    // At t0+500..899 ms: clean 100% ON (first half of 1.25 Hz slow blink).
+    g_now_us = 1734000ull; panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+    g_now_us = 1934000ull; panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+    g_now_us = 2133000ull; panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+
+    // At t0+900..1299 ms: 0% OFF (second half of slow blink, never breathing).
+    g_now_us = 2134000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_now_us = 2533000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+
+    // Cycle 2 ON at t0+1300 ms, continuing seamlessly into SHOT_SETTLING at t0+1500 ms.
+    g_now_us = 2534000ull; panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+    g_sstate     = SHOT_SETTLING;
+    g_armed_live = true;
+    g_now_us = 2734000ull; panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+    g_now_us = 2933000ull; panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+    g_now_us = 2934000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+
+    // Re-entering SHOT_ARMED (LIVE) during a blink-OFF half immediately snaps solid ON
+    // and clears the trigger latch (verified by subsequent SHOT_IDLE breathing).
+    g_sstate     = SHOT_ARMED;
+    g_armed_live = true;
+    g_now_us = 3034000ull; panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+    g_sstate     = SHOT_IDLE;
+    g_armed_live = false;
+    g_now_us = 3125000ull; // 3125 % 2500 = 625 -> breathe = 50% (500 PWM)
+    panel_update();
+    CHECK(pwr_pwm_level() == 500u && check_ready_off());
+
+    // 2. Fallback to breathing if Pi never re-arms past t0 + 4500 ms.
+    g_now_us = 1000000ull;
+    panel_notify_shot_triggered();
+    g_sstate = SHOT_IDLE;
+    g_now_us = 5499000ull; // elapsed = 4499 ms (last ms of blink cycle 4 OFF)
+    panel_update();
+    CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_now_us = 5500000ull; // elapsed = 4500 ms -> clears latch, breathe(5500, 2500) = 40%
+    panel_update();
+    CHECK(pwr_pwm_level() == 400u && check_ready_off());
+    g_now_us = 6250000ull; panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+    g_now_us = 6875000ull; panel_update(); CHECK(pwr_pwm_level() == 500u && check_ready_off());
+    g_now_us = 7500000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+
+    // 3. Early SHOT_SETTLING at t0 + 200 ms STILL holds 0% OFF through t0 + 499 ms,
+    //    blinks ON cleanly at t0 + 500 ms, and continues slow blink past t0 + 4500 ms.
+    g_now_us = 2000000ull;
+    panel_notify_shot_triggered();
+    g_sstate = SHOT_SETTLING;
+    g_now_us = 2200000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_now_us = 2499000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_now_us = 2500000ull; panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+    g_now_us = 2899000ull; panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+    g_now_us = 2900000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    // Past 4500 ms while still in SHOT_SETTLING: latch clears, normal (t % 800) < 400 blinks.
+    g_now_us = 6500000ull; panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+    g_now_us = 6800000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_now_us = 7200000ull; panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+    g_sstate = SHOT_IDLE;
+    g_now_us = 7500000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+
+    // 4. Standalone panel_update() polling catches SHOT_TRIGGERED..SHOT_LOGGING
+    //    without panel_notify_shot_triggered(), keeping t0 pinned at initial trigger.
+    g_sstate = SHOT_TRIGGERED;
+    g_now_us = 3000000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_sstate = SHOT_ANALYSING;
+    g_now_us = 3020000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_sstate = SHOT_FIRING;
+    g_now_us = 3100000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_sstate = SHOT_LOGGING;
+    g_now_us = 3150000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_sstate = SHOT_IDLE;
+    g_now_us = 3499000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_now_us = 3500000ull; panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+
+    // 5. 5% DRY wake-standby trigger gets OFF->blink, and panel_clear_shot_trigger()
+    //    immediately restores breathing.
+    panel_clear_shot_trigger();
+    g_sstate     = SHOT_ARMED;
+    g_armed_live = false;
+    g_beam_pm    = 50u;
+    g_now_us = 625000ull; panel_update(); CHECK(pwr_pwm_level() == 500u && check_ready_off());
+    panel_notify_shot_triggered();
+    g_sstate = SHOT_IDLE;
+    g_now_us = 1124000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_now_us = 1125000ull; panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+    panel_clear_shot_trigger();
+    g_now_us = 1325000ull; // breathe(1325, 2500) = 94% -> 940 PWM
+    panel_update();
+    CHECK(pwr_pwm_level() == 940u && check_ready_off());
+
+    // 6. PS_STANDBY and FAULT override the post-trigger timer AND clear the latch.
+    g_now_us = 10000000ull;
+    panel_notify_shot_triggered();
+    g_sstate = SHOT_IDLE;
+    g_pstate = PS_STANDBY;
+    g_now_us = 10600000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_pstate = PS_RUNNING;
+    g_now_us = 10700000ull; // breathe(10700, 2500) = 56% -> 560 PWM (NOT slow-blink 1000!)
+    panel_update();
+    CHECK(pwr_pwm_level() == 560u && check_ready_off());
+
+    g_now_us = 20000000ull;
+    panel_notify_shot_triggered();
+    g_fault  = FAULT_SUPPLY_LOST;
+    g_now_us = 20400000ull; // elapsed=400<500 (would be OFF), 20400%1200=0 -> FAULT pulse ON!
+    panel_update();
+    CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+    g_fault  = FAULT_NONE;
+    g_now_us = 20600000ull; // breathe(20600, 2500) = 48% -> 480 PWM (latch cleared by FAULT!)
+    panel_update();
+    CHECK(pwr_pwm_level() == 480u && check_ready_off());
+
+    // 7. Wrap-safe uint32_t millisecond subtraction across 0xFFFFFFFF -> 0x00000000.
+    const uint64_t wrap_t0 = (uint64_t)0xFFFFFF00u;
+    g_now_us = wrap_t0 * 1000ull;
+    panel_notify_shot_triggered();
+    g_sstate = SHOT_IDLE;
+    g_now_us = (wrap_t0 + 499ull) * 1000ull;  panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_now_us = (wrap_t0 + 500ull) * 1000ull;  panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+    g_now_us = (wrap_t0 + 900ull) * 1000ull;  panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_now_us = (wrap_t0 + 4500ull) * 1000ull; panel_update(); CHECK(pwr_pwm_level() == 600u && check_ready_off());
+
+    // 8. Delayed first poll and bench masks must not move the real trigger.
+    // Choose t0 so the boot-relative calibration blink is opposite at 500/900 ms.
+    g_now_us = 1000000ull;
+    panel_notify_shot_triggered();
+    g_sstate = SHOT_ANALYSING;
+    g_now_us = 1100000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    panel_override(42, -1);
+    g_sstate = SHOT_LOGGING;
+    g_now_us = 1200000ull; panel_update(); CHECK(pwr_pwm_level() == 420u && check_ready_off());
+    panel_force_pattern(PANEL_PAT_RUNNING);
+    g_sstate = SHOT_IDLE;
+    g_cal_act = true;
+    g_now_us = 1499000ull; panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+    panel_force_pattern(-1);
+    g_now_us = 1500000ull; panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+    g_now_us = 1900000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_now_us = 5500000ull; panel_update(); CHECK(pwr_pwm_level() == 0u && check_ready_off());
+    g_now_us = 5600000ull; panel_update(); CHECK(pwr_pwm_level() == 1000u && check_ready_off());
+    g_cal_act = false;
+
+    // Releasing an override during a bench shot must not manufacture a new edge.
+    panel_override(42, -1);
+    panel_note_test_or_probe();
+    g_sstate = SHOT_CAM_WAIT;
+    g_now_us = 5624000ull; panel_update(); CHECK(pwr_pwm_level() == 420u && check_ready_off());
+    panel_override(-1, -1);
+    g_now_us = 5625000ull; panel_update(); CHECK(pwr_pwm_level() == 500u && check_ready_off());
+
+    return true;
+}
+
 int main(int argc, char **argv) {
-    if (argc == 2 && strcmp(argv[1], "ready_led_states_and_a7") == 0) {
-        test_name = argv[1];
-        if (!ready_led_states_and_a7()) return 1;
-        printf("PASS %s\n", test_name);
-        return 0;
+    static const struct { const char *name; bool (*run)(void); } cases[] = {
+        { "ready_led_states_and_a7", ready_led_states_and_a7 },
+        { "post_trigger_ring_led_timeline", post_trigger_ring_led_timeline },
+    };
+    if (argc == 2) {
+        for (size_t i = 0u; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            if (strcmp(argv[1], cases[i].name) != 0) continue;
+            test_name = cases[i].name;
+            if (!cases[i].run()) return 1;
+            printf("PASS %s\n", test_name);
+            return 0;
+        }
     }
     fprintf(stderr, "Expected one registered test name\n");
     return 2;

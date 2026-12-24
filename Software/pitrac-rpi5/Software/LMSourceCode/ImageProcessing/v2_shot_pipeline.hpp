@@ -39,6 +39,7 @@ struct BallDetection2D {
     double blur_px = 0.0;
     // Finding 20 (F10) per-detection subpixel refinement & saturation provenance
     bool refined = false;
+    bool refined_stereo = false;
     double center_uncertainty_px = 0.0;
     double radial_rms_px = 0.0;
     double inlier_fraction = 0.0;
@@ -197,6 +198,19 @@ struct V2SpinExtraCallbacks {
     std::function<void(const char*, size_t, double, std::optional<double>, bool)> trace_pair;
 };
 
+enum class DetectorMode {
+    kHybrid = 0,
+    kClassical = 1,
+    kYolo = 2,
+};
+
+enum class SpinBackend {
+    kZeroMl = 0,
+    kSpinCnn = 1,
+};
+
+struct V2ProcessedShot;
+
 struct V2ShotPipelineConfig {
     // Calibrated across 42 real dual-Mira220 stereo bundles (dataset_yaw12_v1 + v2):
     // 736x544 YOLO26 quantization (2.17 px/model-px) + close-ball phase-angle limb shift
@@ -227,6 +241,56 @@ struct V2ShotPipelineConfig {
     Vec3d flight_dir_horiz_world = {1.0, 0.0, 0.0};
     // Enable exposure-scaled background subtraction when a +1 BG frame is present in the burst
     bool enable_bg_subtraction = true;
+    // Enable Hybrid st >= 2 hardened classical strobe_bg detector (automatic YOLO26 fallback on uncertainty)
+    bool enable_classical_strobe_bg = true;
+    // Explicit detector dispatch mode (default kHybrid; enable_classical_strobe_bg == false forces kYolo).
+    DetectorMode detector_mode = DetectorMode::kHybrid;
+    // Spin estimation backend (default kZeroMl: Zero-ML 4-ori anisotropic DFT dimple-relief solver;
+    // kSpinCnn opts into lazy-loaded legacy SpinCNN callbacks for A/B comparison).
+    SpinBackend spin_backend = SpinBackend::kZeroMl;
+    // Master spin switch (false disables both Zero-ML and SpinCNN, e.g. --no-spin).
+    bool enable_spin = true;
+    // Optional A1d parallel CAM0 || CAM1 SpinPredictor evaluation (requires thread-safe / per-camera callbacks)
+    bool enable_parallel_cam_spin = false;
+    // Optional predicate evaluated right after Stage-2 + kinematics (before spin): when it returns
+    // true, spin is skipped cleanly without re-running Stage 2 (used by st==2 hybrid fallback check).
+    std::function<bool(const V2ProcessedShot&)> skip_spin_if;
+    // Optional explicit 3D IR strobe world position (m) overriding rig.strobe_world_m and camera midpoint.
+    std::optional<Vec3d> strobe_world_m;
+    // Stereo-conflict veto threshold for Zero-ML independent cam0 vs cam1 check (RPM, default 650.0).
+    double zero_ml_stereo_conflict_max_rpm = 650.0;
+    // Putt Mode context (SW-1): only a compatible measured roll can use SpinGateConfig's putt prior.
+    bool is_putt_mode = false;
+    // Optional locked 3D resting-ball world position (m) for MAT_ROLLING v_impact extrapolation
+    std::optional<Vec3d> resting_ball_world_m;
+    // Stage 2 post-stereo depth-locked 2-DOF exact 3D sphere tangent-cone rim refinement
+    bool enable_stereo_cone_refinement = true;
+    double cone_refiner_bias_px = 0.50;
+    bool cone_refiner_adaptive_bias = true;
+    // Optional explicit world turf Z height (m, +Z up). When unset, uses resting_ball_world_m->z - R_ball
+    // if available, otherwise fails open so any rig height works cleanly.
+    std::optional<double> turf_world_z_m;
+};
+
+struct V2RefinedStereoPoint {
+    int pulse_idx = -1;
+    uint8_t frame_idx = 0;
+    double cam0_cx = 0.0;
+    double cam0_cy = 0.0;
+    double cam0_r = 0.0;
+    bool cam0_refined = false;
+    bool cam0_refined_stereo = false;
+    double cam0_rms_px = 0.0;
+    double cam1_cx = 0.0;
+    double cam1_cy = 0.0;
+    double cam1_r = 0.0;
+    bool cam1_refined = false;
+    bool cam1_refined_stereo = false;
+    double cam1_rms_px = 0.0;
+    Vec3d point_world_m = {0.0, 0.0, 0.0};
+    double sampson_px = 0.0;
+    double reproj_cam0_px = 0.0;
+    double reproj_cam1_px = 0.0;
 };
 
 struct V2MetricValidity {
@@ -252,7 +316,12 @@ struct V2ProcessedShot {
     std::string captured_utc;
     bool stale_for_sim = false;
 
+    // Capture-time inputs needed to reproduce putt metrology in offline replay.
+    bool is_putt_mode = false;
+    std::optional<Vec3d> resting_ball_world_m;
     std::optional<double> speed_mps;
+    std::optional<double> v_first_image_mps;    // Fitted speed at first observed pulse midpoint (f0, t=0)
+    std::optional<double> v_impact_mps;         // Backward-extrapolated impact speed for MAT_ROLLING putts
     std::optional<double> vla_deg;
     std::optional<double> hla_deg;
     std::optional<int> back_spin_rpm;
@@ -260,6 +329,7 @@ struct V2ProcessedShot {
     std::optional<int> rifle_spin_rpm;          // Finding 10 / F8
     std::optional<double> total_spin_rpm;       // True 3D L2 norm sqrt(back^2 + side^2 + rifle^2)
     std::optional<double> effective_2d_spin_rpm;// sqrt(back^2 + side^2)
+    std::optional<double> putt_roll_spin_ratio; // SW-4 diagnostic: (-back_spin_rpm) / pure_roll_rpm on MAT_ROLLING
     std::optional<Vec3d> omega_world_rad_s;     // Finding 10 / F8 full 3D angular velocity vector
     std::string spin_projection_basis;          // "MEASURED_HORIZONTAL_VELOCITY" vs "TARGET_HEADING_FALLBACK"
     std::string spin_source;                    // Provenance (e.g. PASS1_STEREO_AGREED, PASS1_SINGLE_VIEW, WITHHELD_*)
@@ -278,8 +348,15 @@ struct V2ProcessedShot {
     PulseMatchStatus pulse_status = PulseMatchStatus::kInsufficientData;
     bool absolute_slot_resolved = false;
     std::vector<std::string> images;
+    double refine_stage2_ms = 0.0;
+    double spin_solve_ms = 0.0;
+    std::vector<V2RefinedStereoPoint> refined_points;
     std::string reason;
 };
+
+// Called before accepting a joint lock when both cameras supplied observations.
+// Record the independent comparison (if available) and return false on veto.
+bool CheckZeroMlStereoAgreement(V2ProcessedShot& shot, double diff_rpm, double limit_rpm);
 
 // Compute exposure-scaled background subtraction factor for frame_index:
 // - Frame 0: clamp(hold0_us / hold_rest_us, 0, 1) when both > 0, else 0.0 (never over-subtract short F0).

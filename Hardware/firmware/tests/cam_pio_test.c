@@ -2180,6 +2180,46 @@ static bool v180_multiframe_timeout_and_midgap_failsafe(void) {
     return true;
 }
 
+// 1.86: Verify real assembled cam_handshake.pio + strobe_burst.pio execute
+// Outdoor Shutter Mode (long LOW gap = 8230 us, short HIGH hold = 120 us) with
+// every strobe pulse clearing [trig_rise + 25 us, trig_fall - 15 us]!
+static bool v186_outdoor_shutter_pio_clearance(void) {
+    strobe_multiframe_cfg_t cfg;
+    strobe_multiframe_cfg_default(&cfg);
+    cfg.exposure_mode = (uint8_t)STROBE_PIV_EXP_OUTDOOR;
+    cfg.period_us     = 8350u;
+    strobe_profile_t prof;
+    strobe_frame_plan_t fp;
+    CHECK(strobe_plan_multiframe_fixed(&cfg, &prof, &fp) == STROBE_PLAN_OK);
+    CHECK(fp.frame_count == 4u && fp.frame_gap_us == 8230u && fp.hold_rest_us == 120u);
+
+    const cam_req_t req = { 80u, 4000u, 0u };
+    const cam_multi_t m = { fp.frame_count, fp.hold0_us, fp.frame_gap_us, fp.hold_rest_us };
+    cam_plan_t plan;
+    CHECK(cam_plan_make_multi(&req, &m, SYS_HZ, &plan) == CAM_PLAN_OK);
+
+    const uint32_t ticks = SYS_HZ / 1000000u;
+    rig_t r;
+    rig_init(&r, (cam_model_t){ 35u, 36u, 0u, 0u }); // ~240 ns measured Mira220 t_cam!
+    const strobe_burst_t seed = { 10u, 500u, 2u };
+    CHECK(rig_add_strobe(&r, &seed, 0u));
+    r.feed_n = strobe_encode_profile(&prof, r.feed, count_of(r.feed));
+    CHECK(r.feed_n > 0u);
+    rig_run(&r, &plan, 27000u * ticks);
+
+    CHECK(!r.cam.error && !r.str.error && r.str.irq[0]);
+    CHECK(r.n_rise == prof.count && r.n_fall == prof.count);
+    CHECK(r.n_trig_rise == 4u && r.n_trig_fall == 4u);
+    for (unsigned i = 0u; i < prof.count; ++i) {
+        const unsigned f = fp.pulse_frame_idx[i];
+        CHECK(f < 3u);
+        const uint32_t min_open = (f == 0u) ? 80u : (uint32_t)STROBE_PIV_OUTDOOR_OPEN_PAD_US;
+        CHECK(r.pulse_rise[i] >= r.trig_rises[f] + min_open * ticks);
+        CHECK(r.pulse_fall[i] + 15u * ticks <= r.trig_falls[f]);
+    }
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -2202,6 +2242,7 @@ int main(int argc, char **argv) {
         TEST(v180_multiframe_2_3_12_segments),
         TEST(v180_piv_frame_clearance),
         TEST(v180_multiframe_timeout_and_midgap_failsafe),
+        TEST(v186_outdoor_shutter_pio_clearance),
 #undef TEST
     };
     if (argc == 2) {

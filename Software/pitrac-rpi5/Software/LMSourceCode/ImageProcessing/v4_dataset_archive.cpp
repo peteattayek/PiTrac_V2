@@ -728,6 +728,11 @@ std::string SerializeRigCalibrationJson(
     WriteJsonMat3(os, rig.R_world_from_cam0);
     os << ",\"t_world_cam0\":";
     WriteJsonVec3(os, rig.t_world_cam0);
+    // Keep legacy snapshots byte-identical when the midpoint default is used.
+    if (rig.strobe_world_m) {
+        os << ",\"strobe_world_m\":";
+        WriteJsonVec3(os, *rig.strobe_world_m);
+    }
     os << "}}\n";
     return os.str();
 }
@@ -1169,9 +1174,19 @@ std::string SerializeDatasetShotMetaJson(
     os << ",\"p0_world_m\":";
     if (shot.p0_world_m.has_value()) WriteJsonVec3(os, *shot.p0_world_m);
     else os << "null";
+    os << ",\"is_putt_mode\":" << (shot.is_putt_mode ? "true" : "false")
+       << ",\"resting_ball_world_m\":";
+    if (shot.resting_ball_world_m) WriteJsonVec3(os, *shot.resting_ball_world_m);
+    else os << "null";
     os << ",\"matched_stereo_points\":" << shot.matched_stereo_points
        << ",\"speed_mps\":";
     if (shot.validity.speed && shot.speed_mps.has_value()) WriteJsonDouble(os, *shot.speed_mps, 4); else os << "null";
+    os << ",\"v_first_image_mps\":";
+    if (shot.validity.speed && shot.v_first_image_mps.has_value()) WriteJsonDouble(os, *shot.v_first_image_mps, 4); else os << "null";
+    os << ",\"v_impact_mps\":";
+    if (shot.validity.speed && shot.v_impact_mps.has_value()) WriteJsonDouble(os, *shot.v_impact_mps, 4); else os << "null";
+    os << ",\"putt_roll_spin_ratio\":";
+    if (shot.putt_roll_spin_ratio.has_value()) WriteJsonDouble(os, *shot.putt_roll_spin_ratio, 4); else os << "null";
     os << ",\"vla_deg\":";
     if (shot.validity.vla && shot.vla_deg.has_value()) WriteJsonDouble(os, *shot.vla_deg, 4); else os << "null";
     os << ",\"hla_deg\":";
@@ -2324,6 +2339,18 @@ bool ParseDatasetShotMetaJson(
         out.live_result.matched_stereo_points =
             static_cast<size_t>(std::max<int64_t>(0, JsonOptInt64(*pr, "matched_stereo_points").value_or(0)));
         out.live_result.speed_mps = JsonOptDouble(*pr, "speed_mps");
+        out.live_result.v_first_image_mps = JsonOptDouble(*pr, "v_first_image_mps");
+        out.live_result.v_impact_mps = JsonOptDouble(*pr, "v_impact_mps");
+        out.live_result.putt_roll_spin_ratio = JsonOptDouble(*pr, "putt_roll_spin_ratio");
+        out.live_result.is_putt_mode = JsonOptBool(*pr, "is_putt_mode").value_or(false);
+        if (const auto* rest = pr->Find("resting_ball_world_m"); rest && rest->kind != JsonValue::Kind::kNull) {
+            Vec3d point{};
+            if (!JsonParseVec3(*rest, point)) {
+                error_out = "Invalid resting_ball_world_m in meta.json";
+                return false;
+            }
+            out.live_result.resting_ball_world_m = point;
+        }
         out.live_result.vla_deg = JsonOptDouble(*pr, "vla_deg");
         out.live_result.hla_deg = JsonOptDouble(*pr, "hla_deg");
         if (auto bs = JsonOptInt64(*pr, "back_spin_rpm")) out.live_result.back_spin_rpm = static_cast<int>(*bs);
@@ -2396,6 +2423,14 @@ bool LoadRigCalibrationSnapshotJson(
         !st->Find("t_world_cam0") || !JsonParseVec3(*st->Find("t_world_cam0"), rig_out.t_world_cam0)) {
         error_out = "Failed parsing stereo/world transforms from rig JSON";
         return false;
+    }
+    if (const auto* light = st->Find("strobe_world_m"); light && light->kind != JsonValue::Kind::kNull) {
+        Vec3d position{};
+        if (!JsonParseVec3(*light, position)) {
+            error_out = "Invalid stereo.strobe_world_m in rig JSON";
+            return false;
+        }
+        rig_out.strobe_world_m = position;
     }
     return true;
 }
@@ -2692,6 +2727,15 @@ bool CompareReplayParity(
         diffs.push_back("p0_world_m");
     }
     if (!opt_double_close(replayed.speed_mps, live_exp.speed_mps, 1e-2)) diffs.push_back("speed_mps");
+    if (live_exp.v_first_image_mps && !opt_double_close(replayed.v_first_image_mps, live_exp.v_first_image_mps, 1e-2)) {
+        diffs.push_back("v_first_image_mps");
+    }
+    if (live_exp.v_impact_mps && !opt_double_close(replayed.v_impact_mps, live_exp.v_impact_mps, 1e-2)) {
+        diffs.push_back("v_impact_mps");
+    }
+    if (live_exp.putt_roll_spin_ratio && !opt_double_close(replayed.putt_roll_spin_ratio, live_exp.putt_roll_spin_ratio, 1e-2)) {
+        diffs.push_back("putt_roll_spin_ratio");
+    }
     if (!opt_double_close(replayed.vla_deg, live_exp.vla_deg, 1e-2)) diffs.push_back("vla_deg");
     if (!opt_double_close(replayed.hla_deg, live_exp.hla_deg, 1e-2)) diffs.push_back("hla_deg");
     if (replayed.back_spin_rpm != live_exp.back_spin_rpm) diffs.push_back("back_spin_rpm");

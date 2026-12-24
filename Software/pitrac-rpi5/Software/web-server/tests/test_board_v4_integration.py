@@ -2885,8 +2885,16 @@ class TestBoardV4WebIntegration(unittest.TestCase):
     @staticmethod
     def _timing_receipt(params):
         effective = params["piv_period_us"] or {1400: 11500, 1000: 8350}[params["roi_height"]]
+        exp_mode = params.get("exposure_mode") or "indoor"
+        exp_sync = {"synced": True, "exposure_mode": exp_mode, "skipped": exp_mode == "indoor"}
+        if "outdoor_hold_us" in params:
+            exp_sync["outdoor_hold_us"] = params["outdoor_hold_us"]
+        if "outdoor_max_hold0_us" in params:
+            exp_sync["outdoor_max_hold0_us"] = params["outdoor_max_hold0_us"]
         return {"ok": True, "data": {
             "piv_sync": {"synced": True, "piv_period_us": effective},
+            "pattern_mode_sync": {"synced": True, "pattern_mode": "short"},
+            "exposure_sync": exp_sync,
             "beam_path_sync": {"synced": True, "beam_path_mm": params["beam_path_mm"]},
         }}
 
@@ -3063,6 +3071,16 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                                              "OPTICAL_TIMING_SYNC_FAILED")
                     self.assertEqual(handover_called[0], 2)
                     self.assertEqual(srv.config_manager.get_config("gs_config.board_v4.session.mode"), "standby")
+                    for key in ("pattern_mode_sync", "exposure_sync"):
+                        def incomplete_timing(**params):
+                            response = self._timing_receipt(params)
+                            response["data"][key] = {"synced": False, "skipped": True}
+                            return response
+
+                        with patch.object(srv.v2_board_manager, "sync_optical_timing", side_effect=incomplete_timing):
+                            self.assertEqual(client.post("/api/v2/board/live-session/arm", json=arm).json()["error"],
+                                             "OPTICAL_TIMING_SYNC_FAILED")
+                    self.assertEqual(handover_called[0], 2)
                     srv.pitrac_manager.start = AsyncMock(side_effect=RuntimeError("systemd failure"))
                     fail = client.post("/api/v2/board/live-session/arm", json=arm)
                     self.assertTrue(fail.json()["disarmed"])
@@ -3573,6 +3591,7 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                     return self._timing_receipt(params)
                 if op == "reuse_live_session":
                     state["reuse_calls"] += 1
+                    state["reuse_params"] = dict(params)
                     req_a = float(params.get("target_amps", 9.0))
                     tol = float(params.get("tolerance_amps", 0.05))
                     if (
@@ -3585,6 +3604,7 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                             "data": {
                                 "reused": True,
                                 "live_session_armed": True,
+                                "exposure_sync": self._timing_receipt(params)["data"]["exposure_sync"],
                                 "beam_duty_pct": 25,
                                 "proven_level": 437,
                                 "session_cap_level": 462,
@@ -3696,6 +3716,9 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                     self.assertEqual(p2.json()["data"]["effective_piv_period_us"], 8350)
 
                     # 3) live-session/arm reuses valid in-RAM strobe cal when matching target_a & force_recalibrate=False
+                    shutter = {"exposure_mode": "outdoor", "outdoor_hold_us": 170, "outdoor_max_hold0_us": 1350}
+                    for key, value in shutter.items():
+                        self.assertTrue(srv.config_manager.set_config(f"gs_config.board_v4.session.{key}", value)[0])
                     r_reuse = client.post(
                         "/api/v2/board/live-session/arm",
                         json={
@@ -3709,6 +3732,7 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                     self.assertEqual(r_reuse.status_code, 200, r_reuse.text)
                     dr = r_reuse.json()["data"]
                     self.assertTrue(dr["cal_reused"])
+                    self.assertEqual({k: state["reuse_params"][k] for k in shutter}, shutter)
                     self.assertEqual(dr["effective_piv_period_us"], 8350)
                     self.assertAlmostEqual(dr["beam_path_mm"], 40.5, places=2)
                     self.assertEqual(state["sweep_calls"], 0)
@@ -3727,6 +3751,7 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                     )
                     self.assertEqual(r_force.status_code, 200, r_force.text)
                     self.assertFalse(r_force.json()["data"]["cal_reused"])
+                    self.assertEqual({k: state["timing_syncs"][-1][k] for k in shutter}, shutter)
                     self.assertEqual(state["sweep_calls"], 1)
                     self.assertEqual(state["reuse_calls"], 1)
 
@@ -3754,7 +3779,205 @@ class TestBoardV4WebIntegration(unittest.TestCase):
                         r_bad = client.post("/api/v2/board/live-session/arm", json=bad_conf)
                         self.assertEqual(r_bad.status_code, 400, bad_conf)
                         self.assertEqual(r_bad.json()["error"], "CONFIRMATION_REQUIRED")
+                    # A stale daemon might return a valid solve and no shutter receipt,
+                    # or report a different hold. Neither may start LM.
+                    for receipt in (None, {**shutter, "synced": True, "skipped": False, "outdoor_hold_us": 120}):
+                        stale_reuse = {"ok": True, "data": {
+                            "reused": True, "live_session_armed": True, "beam_duty_pct": 25,
+                            "exposure_sync": receipt,
+                        }}
+                        with patch.object(srv.v2_board_manager, "try_reuse_live_session", return_value=stale_reuse):
+                            before = srv.pitrac_manager.start.await_count
+                            failed = client.post("/api/v2/board/live-session/arm", json={
+                                "confirm_live_cal": True, "confirm_continuous_live": True,
+                            })
+                            self.assertEqual(failed.json()["error"], "OPTICAL_TIMING_SYNC_FAILED")
+                            self.assertTrue(failed.json()["disarmed"])
+                            self.assertEqual(srv.pitrac_manager.start.await_count, before)
                 finally:
+                    srv.db.close()
+
+    def test_v186_play_mode_internal_session_mode_and_exposure_mode_routes(self) -> None:
+        """SW v1.86: /api/internal/session-mode, /api/v2/board/play-mode, /api/v2/board/exposure-mode (1.86 + 1.85)."""
+        import os
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        import server as server_module
+        from db.database import Database as DbCls
+        from config_manager import ConfigurationManager
+
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            prof = root / "hardware-profile.conf"
+            marker = root / "v4-provisioned"
+            db_path = root / "v4_v186.db"
+            prof.write_text("HARDWARE_PROFILE=board_v4\nBOARD_VERSION=4\nV2_POWER_CONTRACT=1\n", encoding="utf-8")
+            marker.write_text("1\n", encoding="utf-8")
+            db_init = DbCls(db_path)
+            ConfigurationManager(db_init).set_config("gs_config.strobing.kConnectionBoardVersion", "4")
+            db_init.close()
+            env = {
+                "PITRAC_HARDWARE_PROFILE_FILE": str(prof),
+                "PITRAC_V4_MARKER_FILE": str(marker),
+                "TESTING": "true",
+                "PITRAC_OPERATOR_TOKEN_FILE": str(root / "missing_op.token"),
+                "PITRAC_INTERNAL_TOKEN_FILE": str(root / "missing_int.token"),
+            }
+            with (
+                patch.dict(os.environ, env, clear=False),
+                patch.object(server_module, "DB_PATH", db_path),
+                patch.object(server_module, "IMAGES_DIR", root / "images"),
+            ):
+                srv = server_module.PiTracServer()
+                fake_board_state = {
+                    "supports_outdoor_shutter": True,
+                    "exposure_mode": "indoor",
+                    "outdoor_hold_us": 120,
+                    "outdoor_max_hold0_us": 1500,
+                    "shot_gain": 8,
+                    "lm_running": False,
+                }
+
+                def fake_set_exposure_mode(
+                    *,
+                    exposure_mode="indoor",
+                    outdoor_hold_us=None,
+                    outdoor_max_hold0_us=None,
+                    shot_gain=None,
+                ):
+                    if not fake_board_state["supports_outdoor_shutter"] and exposure_mode == "outdoor":
+                        return {
+                            "ok": False,
+                            "error": "CAPABILITY_UNAVAILABLE",
+                            "message": "Outdoor shutter mode requires FW 1.86+",
+                        }
+                    fake_board_state["exposure_mode"] = exposure_mode
+                    if outdoor_hold_us is not None:
+                        fake_board_state["outdoor_hold_us"] = outdoor_hold_us
+                    if outdoor_max_hold0_us is not None:
+                        fake_board_state["outdoor_max_hold0_us"] = outdoor_max_hold0_us
+                    if shot_gain is not None:
+                        fake_board_state["shot_gain"] = shot_gain
+                    return {
+                        "ok": True,
+                        "data": {
+                            "exposure_mode": fake_board_state["exposure_mode"],
+                            "outdoor_hold_us": fake_board_state["outdoor_hold_us"],
+                            "outdoor_max_hold0_us": fake_board_state["outdoor_max_hold0_us"],
+                            "shot_gain": fake_board_state["shot_gain"],
+                            "supports_outdoor_shutter": fake_board_state["supports_outdoor_shutter"],
+                            "skipped": not fake_board_state["supports_outdoor_shutter"],
+                            "changed": fake_board_state["supports_outdoor_shutter"],
+                        },
+                    }
+
+                def fake_get_status():
+                    return {
+                        "reachable": True,
+                        "stale": False,
+                        "power_state": "RUNNING",
+                        "fault": "none",
+                        "fault_code": 0,
+                        "exposure_mode": fake_board_state["exposure_mode"],
+                        "outdoor_hold_us": fake_board_state["outdoor_hold_us"],
+                        "outdoor_max_hold0_us": fake_board_state["outdoor_max_hold0_us"],
+                        "supports_outdoor_shutter": fake_board_state["supports_outdoor_shutter"],
+                        "shot_gain": fake_board_state["shot_gain"],
+                        "gates": {"can_arm_dry": True, "can_arm_live": True, "reconcile_required": False},
+                    }
+
+                srv.v2_board_manager.set_exposure_mode = fake_set_exposure_mode
+                srv.v2_board_manager.get_status = fake_get_status
+                srv.pitrac_manager.get_status = lambda: {"is_running": fake_board_state["lm_running"]}
+
+                client = TestClient(srv.app)
+                try:
+                    # 1) Default play_mode=auto maps sim_club=None -> full_swing, "putter" -> putt, "driver" -> full_swing
+                    r0 = client.get("/api/internal/session-mode")
+                    self.assertEqual(r0.status_code, 200)
+                    self.assertEqual(r0.json(), {"play_mode": "auto", "sim_club": None, "effective_mode": "full_swing"})
+
+                    srv.sim_manager.set_club("sim-gspro", "putter")
+                    r_pt = client.get("/api/internal/session-mode")
+                    self.assertEqual(r_pt.json(), {"play_mode": "auto", "sim_club": "putter", "effective_mode": "putt"})
+                    # Reflected live in /api/v2/board/status too
+                    st_pt = client.get("/api/v2/board/status").json()
+                    self.assertEqual(st_pt["effective_mode"], "putt")
+                    self.assertEqual(st_pt["sim_club"], "putter")
+
+                    # Explicit full_swing overrides GSPro putter
+                    r_fs = client.post("/api/v2/board/play-mode", json={"play_mode": "full_swing"})
+                    self.assertEqual(r_fs.status_code, 200)
+                    self.assertEqual(r_fs.json()["data"]["effective_mode"], "full_swing")
+                    self.assertEqual(client.get("/api/internal/session-mode").json()["effective_mode"], "full_swing")
+
+                    # Explicit putt overrides driver
+                    srv.sim_manager.set_club("sim-gspro", "driver")
+                    r_pm = client.post("/api/v2/board/play-mode", json={"play_mode": "putt"})
+                    self.assertEqual(r_pm.status_code, 200)
+                    self.assertEqual(r_pm.json()["data"]["effective_mode"], "putt")
+                    self.assertEqual(srv.config_manager.get_config("gs_config.board_v4.play_mode"), "putt")
+                    # Invalid play_mode rejected 400
+                    self.assertEqual(client.post("/api/v2/board/play-mode", json={"play_mode": "chip"}).status_code, 400)
+
+                    # 2) Exposure Mode & Shot Gain on FW 1.86 -> persists into gs_config for pitrac-lm (/api/internal/config)
+                    fake_board_state["lm_running"] = True
+                    r_exp = client.post(
+                        "/api/v2/board/exposure-mode",
+                        json={"exposure_mode": "outdoor", "outdoor_hold_us": 160, "shot_gain": 4},
+                    )
+                    self.assertEqual(r_exp.status_code, 200, r_exp.text)
+                    ed = r_exp.json()["data"]
+                    self.assertEqual(ed["exposure_mode"], "outdoor")
+                    self.assertEqual(ed["outdoor_hold_us"], 160)
+                    self.assertEqual(ed["shot_gain"], 4)
+                    self.assertTrue(ed["lm_restart_required"])
+                    icfg = client.get("/api/internal/config").json()
+                    self.assertEqual(icfg["gs_config"]["board_v4"]["session"]["shot_analogue_gain"], 4)
+                    self.assertEqual(icfg["gs_config"]["board_v4"]["session"]["exposure_mode"], "outdoor")
+
+                    # Default 8x gain in Outdoor mode
+                    r_g8 = client.post("/api/v2/board/exposure-mode", json={"exposure_mode": "outdoor", "shot_gain": 8})
+                    self.assertEqual(r_g8.status_code, 200)
+                    self.assertEqual(r_g8.json()["data"]["shot_gain"], 8)
+
+                    # Validation errors return 400
+                    self.assertEqual(client.post("/api/v2/board/exposure-mode", json={"exposure_mode": "sunny"}).status_code, 400)
+                    self.assertEqual(client.post("/api/v2/board/exposure-mode", json={"exposure_mode": "outdoor", "outdoor_hold_us": 90}).status_code, 400)
+                    self.assertEqual(client.post("/api/v2/board/exposure-mode", json={"exposure_mode": "indoor", "shot_gain": 6}).status_code, 400)
+
+                    # 3) Graceful FW 1.85 compatibility: Indoor succeeds skipped=True; Outdoor returns CAPABILITY_UNAVAILABLE
+                    fake_board_state["supports_outdoor_shutter"] = False
+                    r_in85 = client.post("/api/v2/board/exposure-mode", json={"exposure_mode": "indoor", "shot_gain": 8})
+                    self.assertEqual(r_in85.status_code, 200)
+                    self.assertTrue(r_in85.json()["data"]["skipped"])
+                    r_out85 = client.post("/api/v2/board/exposure-mode", json={"exposure_mode": "outdoor", "outdoor_hold_us": 120})
+                    self.assertEqual(r_out85.status_code, 200)
+                    self.assertFalse(r_out85.json()["ok"])
+                    self.assertEqual(r_out85.json()["error"], "CAPABILITY_UNAVAILABLE")
+                    # Persisted indoor mode NOT overwritten on refusal!
+                    self.assertEqual(srv.config_manager.get_config("gs_config.board_v4.session.exposure_mode"), "indoor")
+
+                    # 4) shot_admission validates new optional putt metrology fields (v_first_image_mps, v_impact_mps, putt_roll_spin_ratio)
+                    from shot_admission import validate_board_v4_hit_body, InvalidShotPayloadError
+                    valid_putt = {
+                        "event_key": "putt:1",
+                        "trigger_kind": "DETECTED",
+                        "strobe_mode": "LIVE",
+                        "reconstruction_mode": "STEREO",
+                        "trajectory_model": "MAT_ROLLING",
+                        "speed_mps": 2.10,
+                        "v_first_image_mps": 2.02,
+                        "v_impact_mps": 2.10,
+                        "putt_roll_spin_ratio": 0.96,
+                        "launch_angle": 0.0,
+                        "side_angle": 0.4,
+                    }
+                    validate_board_v4_hit_body(valid_putt)
+                    with self.assertRaises(InvalidShotPayloadError):
+                        validate_board_v4_hit_body(dict(valid_putt, v_impact_mps=float("nan")))
+                finally:
+                    client.close()
                     srv.db.close()
 
 

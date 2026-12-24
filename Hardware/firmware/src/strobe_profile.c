@@ -860,13 +860,16 @@ strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
 
 void strobe_multiframe_cfg_default(strobe_multiframe_cfg_t *cfg) {
     if (!cfg) return;
-    cfg->gap_us     = STROBE_PIV_GAP_DEFAULT_US;
-    cfg->period_us  = STROBE_PIV_PERIOD_DEFAULT_US;
-    cfg->fov_mm     = STROBE_PIV_FOV_DEFAULT_MM;
-    cfg->pulse_us   = STROBE_PIV_PULSE_DEFAULT_US;
-    cfg->pair2_us   = 0u;
-    cfg->max_frames = STROBE_PIV_MAX_FRAMES_DEFAULT;
-    cfg->bg_frame   = true;
+    cfg->gap_us               = STROBE_PIV_GAP_DEFAULT_US;
+    cfg->period_us            = STROBE_PIV_PERIOD_DEFAULT_US;
+    cfg->fov_mm               = STROBE_PIV_FOV_DEFAULT_MM;
+    cfg->pulse_us             = STROBE_PIV_PULSE_DEFAULT_US;
+    cfg->pair2_us             = 0u;
+    cfg->max_frames           = STROBE_PIV_MAX_FRAMES_DEFAULT;
+    cfg->bg_frame             = true;
+    cfg->exposure_mode        = (uint8_t)STROBE_PIV_EXP_INDOOR;
+    cfg->outdoor_hold_us      = STROBE_PIV_OUTDOOR_HOLD_DEFAULT_US;
+    cfg->outdoor_max_hold0_us = STROBE_PIV_OUTDOOR_MAX_HOLD0_DEF_US;
 }
 
 void strobe_frame_plan_single(uint32_t hold_us, uint8_t strobe_frames,
@@ -888,8 +891,13 @@ void strobe_multiframe_crossovers(uint32_t period_us,
     if (v_fast_out)     *v_fast_out     = 18.0f * scale;
 }
 
+static bool mf_is_outdoor(const strobe_multiframe_cfg_t *c) {
+    return c && c->exposure_mode == (uint8_t)STROBE_PIV_EXP_OUTDOOR;
+}
+
 static bool mf_cfg_valid(const strobe_multiframe_cfg_t *c) {
     if (!c) return false;
+    if (c->exposure_mode > (uint8_t)STROBE_PIV_EXP_OUTDOOR) return false;
     if (c->gap_us < STROBE_PIV_GAP_MIN_US || c->gap_us > STROBE_PIV_GAP_MAX_US) return false;
     if (c->period_us < STROBE_PIV_PERIOD_MIN_US || c->period_us > STROBE_PIV_PERIOD_MAX_US) return false;
     if (c->fov_mm < STROBE_PIV_FOV_MIN_MM || c->fov_mm > STROBE_PIV_FOV_MAX_MM) return false;
@@ -899,7 +907,21 @@ static bool mf_cfg_valid(const strobe_multiframe_cfg_t *c) {
         return false;
     }
     if (c->max_frames < STROBE_PIV_MAX_FRAMES_MIN || c->max_frames > STROBE_PIV_MAX_FRAMES_MAX) return false;
-    return c->period_us > c->gap_us + 200u;
+    if (c->period_us <= c->gap_us + 200u) return false;
+    if (mf_is_outdoor(c)) {
+        if (c->outdoor_hold_us < STROBE_PIV_OUTDOOR_HOLD_MIN_US ||
+            c->outdoor_hold_us > STROBE_PIV_OUTDOOR_HOLD_MAX_US) {
+            return false;
+        }
+        if ((uint32_t)c->outdoor_hold_us >= c->period_us - (uint32_t)STROBE_PIV_GAP_MIN_US) {
+            return false;
+        }
+        if (c->outdoor_max_hold0_us < c->outdoor_hold_us ||
+            c->outdoor_max_hold0_us > STROBE_PIV_OUTDOOR_MAX_HOLD0_MAX_US) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static uint32_t mf_total_cam_us(uint32_t hold0_us, uint32_t period_us, uint8_t fc) {
@@ -932,6 +954,7 @@ static uint32_t mf_min_phase_b_rise(const uint32_t *t, const uint32_t *w, uint32
 }
 
 static strobe_plan_err_t mf_finalize(const strobe_multiframe_cfg_t *cfg,
+                                     uint32_t eff_gap_us,
                                      const uint32_t *t, const uint32_t *w,
                                      const uint8_t *pf, uint32_t n,
                                      uint32_t hold0_us, uint8_t base_flags,
@@ -977,11 +1000,199 @@ static strobe_plan_err_t mf_finalize(const strobe_multiframe_cfg_t *cfg,
     fp_out->strobe_frames   = strobe_frames;
     fp_out->flags           = flags;
     fp_out->bg_frame_index  = bg_idx;
-    fp_out->frame_gap_us    = (uint16_t)cfg->gap_us;
+    fp_out->frame_gap_us    = (uint16_t)eff_gap_us;
     fp_out->frame_period_us = (uint16_t)cfg->period_us;
     fp_out->hold0_us        = hold0_us;
-    fp_out->hold_rest_us    = cfg->period_us - cfg->gap_us;
+    fp_out->hold_rest_us    = cfg->period_us - eff_gap_us;
     return STROBE_PLAN_OK;
+}
+
+// 1.86 Outdoor Shutter Mode helpers:
+// Ensure Phase B pulse fit even at extreme (outdoor_hold_us=110, pw=35..40 us)
+// by raising eff_hold_rest_us only up to 76 + pw (<= 116 us; untouched at 120 us).
+static uint32_t mf_outdoor_eff_hold_rest(const strobe_multiframe_cfg_t *c, uint32_t pw) {
+    const uint32_t close_pad_b = (uint32_t)MF_CLOSE_US + (uint32_t)STROBE_LIVE_TAIL_MAX_LATE_US;
+    const uint32_t min_hold    = (uint32_t)STROBE_PIV_OUTDOOR_OPEN_PAD_US + pw + close_pad_b;
+    uint32_t h = (uint32_t)c->outdoor_hold_us;
+    if (h < min_hold) h = min_hold;
+    if (h > (uint32_t)STROBE_PIV_OUTDOOR_HOLD_MAX_US) h = (uint32_t)STROBE_PIV_OUTDOOR_HOLD_MAX_US;
+    return h;
+}
+
+// Exclude [27781, 34000) even for narrow pulses. Wider pulses must also
+// leave the full POST window at the latest (5 us) gated edge.
+static uint32_t mf_outdoor_last_phase_a_rise(uint32_t pw) {
+    const uint32_t reserved_width = pw > 15u ? pw : 15u;
+    return STROBE_LIVE_WATCH_MAX_US - STROBE_LIVE_POST_US - MF_GATE_MAX_US - reserved_width;
+}
+
+// Check if `per` avoids the Phase A/B dead zone (a_lim, b_min) for all frames
+// f = 1..max_strobe-1 using hold0 in [base_hold0, max_hold0].
+static bool mf_outdoor_try_clean_period(uint32_t per, uint32_t base_hold0, uint32_t max_hold0,
+                                        uint32_t a_lim, uint32_t b_min, uint8_t max_strobe,
+                                        uint32_t *hold0_out) {
+    for (uint8_t f = 1u; f < max_strobe; f++) {
+        const uint32_t fall = base_hold0 + (uint32_t)f * per;
+        if (fall >= b_min) {
+            *hold0_out = base_hold0;
+            return true;
+        }
+        if (fall > a_lim) {
+            if (per < b_min - a_lim) return false;
+            const uint32_t need_h0 = b_min - (uint32_t)f * per;
+            if (need_h0 > max_hold0) return false;
+            *hold0_out = (need_h0 > base_hold0) ? need_h0 : base_hold0;
+            return true;
+        }
+    }
+    *hold0_out = base_hold0;
+    return true;
+}
+
+// Check that at least the first Phase B frame at (per, h0) fits within
+// CAM_HOLD_MAX_US, max_span, and optional FOV cap (fov_um == 0 => no FOV cap).
+static bool mf_outdoor_fits_phase_b(uint32_t per, uint32_t h0, uint32_t eff_hold_rest,
+                                    uint32_t pw, uint32_t b_min, uint8_t max_strobe,
+                                    bool bg_frame, uint32_t max_span,
+                                    float speed_mps, float fov_um) {
+    const uint32_t close_pad_b = (uint32_t)MF_CLOSE_US + (uint32_t)STROBE_LIVE_TAIL_MAX_LATE_US;
+    for (uint8_t f = 1u; f < max_strobe; f++) {
+        const uint32_t fall = h0 + (uint32_t)f * per;
+        if (fall < b_min) continue;
+        const uint8_t need_fc = (uint8_t)(f + 1u + (bg_frame ? 1u : 0u));
+        if (mf_total_cam_us(h0, per, need_fc) > (uint32_t)CAM_HOLD_MAX_US) return false;
+        const uint32_t t_lo = fall - eff_hold_rest + (uint32_t)STROBE_PIV_OUTDOOR_OPEN_PAD_US;
+        if (t_lo > max_span) return false;
+        if (fov_um > 0.0f) {
+            const uint32_t max_in = fall - pw - close_pad_b;
+            const uint32_t tr = (max_in <= max_span) ? max_in : max_span;
+            if (speed_mps * (float)tr >= fov_um) return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+// Resolve (eff_period, hold0) for Outdoor frames that cross the Phase A/B
+// tail-slack dead zone (pa_clean, first_tail):
+//   1. Keep requested period_us when clean within [base_hold0, max_hold0]
+//      (6750/8350/11500 us stay untouched with hold0 <= 666 us at default pw).
+//   2. Otherwise widen to the next clean canonical cadence {6750, 8350, 11500}
+//      (5500->6750, 7550->8350, 9500->11500) so Mira220 readout slack grows
+//      strictly and zero dark holes occur.
+//   3. Otherwise pick the exact smallest clean period > req_per (<= 25000 us)
+//      within the allowed hold0 range.
+//   4. Otherwise keep (req_per, base_hold0) and stop cleanly in Phase A.
+static void mf_outdoor_resolve_period_and_hold0(uint32_t req_per, uint32_t base_hold0,
+                                                uint32_t max_hold0, uint32_t eff_hold_rest,
+                                                uint32_t pw, uint8_t max_strobe,
+                                                bool bg_frame, uint32_t max_span,
+                                                float speed_mps, float fov_um,
+                                                uint32_t *per_out, uint32_t *hold0_out) {
+    const uint32_t close_pad_b = (uint32_t)MF_CLOSE_US + (uint32_t)STROBE_LIVE_TAIL_MAX_LATE_US;
+    const uint32_t pa_clean    = mf_outdoor_last_phase_a_rise(pw);
+    const uint32_t first_tail  = (uint32_t)STROBE_LIVE_WATCH_MAX_US
+                               + (uint32_t)STROBE_LIVE_TAIL_MIN_SLACK_US;
+    const uint32_t a_lim = pa_clean + eff_hold_rest - (uint32_t)STROBE_PIV_OUTDOOR_OPEN_PAD_US;
+    const uint32_t b_min = first_tail + pw + close_pad_b;
+
+    uint32_t h0 = base_hold0;
+    if (mf_outdoor_try_clean_period(req_per, base_hold0, max_hold0, a_lim, b_min, max_strobe, &h0)) {
+        if (h0 == base_hold0 ||
+            mf_outdoor_fits_phase_b(req_per, h0, eff_hold_rest, pw, b_min, max_strobe,
+                                    bg_frame, max_span, speed_mps, fov_um)) {
+            *per_out   = req_per;
+            *hold0_out = h0;
+            return;
+        }
+        *per_out   = req_per;
+        *hold0_out = base_hold0;
+        return;
+    }
+
+    static const uint32_t k_clean[] = { 6750u, 8350u, 11500u };
+    for (size_t i = 0u; i < sizeof(k_clean) / sizeof(k_clean[0]); i++) {
+        const uint32_t cand = k_clean[i];
+        if (cand <= req_per || cand > (uint32_t)STROBE_PIV_PERIOD_MAX_US) continue;
+        uint32_t ch0 = base_hold0;
+        if (mf_outdoor_try_clean_period(cand, base_hold0, max_hold0, a_lim, b_min, max_strobe, &ch0) &&
+            mf_outdoor_fits_phase_b(cand, ch0, eff_hold_rest, pw, b_min, max_strobe,
+                                    bg_frame, max_span, speed_mps, fov_um)) {
+            *per_out   = cand;
+            *hold0_out = ch0;
+            return;
+        }
+    }
+
+    const uint32_t min_per = b_min - a_lim;
+    for (uint32_t f = 5u; f >= 1u; f--) {
+        if (f >= (uint32_t)max_strobe) continue;
+        uint32_t lo = min_per;
+        // Frame f can just reach B at max_hold0; frame f-1 must still
+        // fit A at base_hold0. try_clean_period chooses the least hold
+        // that bridges the gap at that cadence.
+        if (b_min > max_hold0) {
+            const uint32_t need = (b_min - max_hold0 + f - 1u) / f;
+            if (need > lo) lo = need;
+        }
+        uint32_t hi = (uint32_t)STROBE_PIV_PERIOD_MAX_US;
+        if (f >= 2u) {
+            if (a_lim <= base_hold0) continue;
+            const uint32_t lim = (a_lim - base_hold0) / (f - 1u);
+            if (lim < hi) hi = lim;
+        }
+        if (lo > hi) continue;
+        const uint32_t cand = (req_per >= lo) ? req_per : lo;
+        uint32_t ch0 = base_hold0;
+        if (cand <= hi &&
+            mf_outdoor_try_clean_period(cand, base_hold0, max_hold0, a_lim, b_min, max_strobe, &ch0) &&
+            mf_outdoor_fits_phase_b(cand, ch0, eff_hold_rest, pw, b_min, max_strobe,
+                                    bg_frame, max_span, speed_mps, fov_um)) {
+            *per_out   = cand;
+            *hold0_out = ch0;
+            return;
+        }
+    }
+
+    *per_out   = req_per;
+    *hold0_out = base_hold0;
+}
+
+// Fill frames f = 1..max_strobe-1 with strictly 1 pulse/frame in Outdoor Mode
+// and zero dark holes (stops cleanly via break on dead-zone, FOV, span, or charge).
+static uint32_t mf_outdoor_fill_frames(const strobe_multiframe_cfg_t *c_use,
+                                       uint32_t eff_gap, uint32_t hold0,
+                                       uint32_t pw, uint8_t max_strobe,
+                                       float speed_mps, float fov_um,
+                                       uint32_t *t, uint32_t *w, uint8_t *pf,
+                                       uint32_t n) {
+    const uint32_t close_pad_b = (uint32_t)MF_CLOSE_US + (uint32_t)STROBE_LIVE_TAIL_MAX_LATE_US;
+    const uint32_t max_span    = (uint32_t)STROBE_LIVE_SPAN_MAX_US
+                               - pw - PIO_STARTUP_US - STROBE_PIO_IRQ_AFTER_LAST_US;
+    const uint32_t pa_clean    = mf_outdoor_last_phase_a_rise(pw);
+    const uint32_t first_tail  = (uint32_t)STROBE_LIVE_WATCH_MAX_US
+                               + (uint32_t)STROBE_LIVE_TAIL_MIN_SLACK_US;
+
+    for (uint8_t f = 1u; f < max_strobe && n < STROBE_PROFILE_MAX_PULSES; f++) {
+        const uint8_t need_fc = (uint8_t)(f + 1u + (c_use->bg_frame ? 1u : 0u));
+        if (mf_total_cam_us(hold0, c_use->period_us, need_fc) > (uint32_t)CAM_HOLD_MAX_US) break;
+
+        const uint32_t t_open = hold0 + (uint32_t)(f - 1u) * c_use->period_us + eff_gap;
+        const uint32_t t_fall = hold0 + (uint32_t)f * c_use->period_us;
+        const uint32_t t_lo   = t_open + (uint32_t)STROBE_PIV_OUTDOOR_OPEN_PAD_US;
+        if (t_lo > max_span) break;
+
+        const uint32_t max_in_frame = t_fall - pw - close_pad_b;
+        uint32_t tr = (max_in_frame <= max_span) ? max_in_frame : max_span;
+        if (tr > pa_clean && tr < first_tail) tr = pa_clean;
+        if (tr < t_lo) break;
+        if (f >= 2u && fov_um > 0.0f && speed_mps * (float)tr >= fov_um) break;
+        if (tr < t[n - 1u] + w[n - 1u] + (uint32_t)STROBE_MIN_GAP_US) break;
+        if ((n + 1u) * pw * 9u > 6000u) break;
+
+        t[n] = tr; w[n] = pw; pf[n] = f; n++;
+    }
+    return n;
 }
 
 // Place pulse `k` into frame >= `f_start` with boundary and dead-zone guards.
@@ -1038,7 +1249,7 @@ static strobe_plan_err_t mf_plan_5pulse(const strobe_multiframe_cfg_t *cfg,
         }
         n++;
     }
-    return mf_finalize(cfg, t, w, pf, n, hold0, SHOT_FRAME_F_PIV_STRADDLE, prof_out, fp_out);
+    return mf_finalize(cfg, cfg->gap_us, t, w, pf, n, hold0, SHOT_FRAME_F_PIV_STRADDLE, prof_out, fp_out);
 }
 
 strobe_plan_err_t strobe_plan_multiframe_fixed(const strobe_multiframe_cfg_t *cfg,
@@ -1046,6 +1257,51 @@ strobe_plan_err_t strobe_plan_multiframe_fixed(const strobe_multiframe_cfg_t *cf
                                                strobe_frame_plan_t *fp_out) {
     if (!mf_cfg_valid(cfg) || !prof_out || !fp_out) return STROBE_PLAN_BAD_SPEED;
     const uint32_t pw = cfg->pulse_us;
+
+    if (mf_is_outdoor(cfg)) {
+        strobe_multiframe_cfg_t c_use = *cfg;
+        const uint32_t eff_hold_rest = mf_outdoor_eff_hold_rest(cfg, pw);
+        const uint8_t max_strobe_all = (cfg->bg_frame && cfg->max_frames >= 3u)
+                                     ? (uint8_t)(cfg->max_frames - 1u) : cfg->max_frames;
+        const uint8_t target_strobe  = (max_strobe_all > 3u) ? 3u : max_strobe_all;
+        const uint32_t max_span      = (uint32_t)STROBE_LIVE_SPAN_MAX_US
+                                     - pw - PIO_STARTUP_US - STROBE_PIO_IRQ_AFTER_LAST_US;
+
+        uint32_t t[STROBE_PROFILE_MAX_PULSES];
+        uint32_t w[STROBE_PROFILE_MAX_PULSES];
+        uint8_t  pf[STROBE_PROFILE_MAX_PULSES];
+        t[0] = 0u; w[0] = pw; pf[0] = 0u;
+        uint32_t n = 1u;
+        // f0 is watched; only f1..N need the Phase B lateness allowance.
+        uint32_t base_hold0 = cfg->outdoor_hold_us;
+
+        const uint32_t min_p1    = pw + (uint32_t)STROBE_MIN_GAP_US;
+        const uint32_t min_h0_2p = min_p1 + pw + (uint32_t)MF_CLOSE_US;
+        if ((uint32_t)cfg->outdoor_max_hold0_us >= min_h0_2p) {
+            uint32_t p1 = 850u;
+            if (p1 + pw + (uint32_t)MF_CLOSE_US > (uint32_t)cfg->outdoor_max_hold0_us) {
+                p1 = (uint32_t)cfg->outdoor_max_hold0_us - pw - (uint32_t)MF_CLOSE_US;
+            }
+            t[1] = p1; w[1] = pw; pf[1] = 0u;
+            n = 2u;
+            base_hold0 = p1 + pw + (uint32_t)MF_CLOSE_US;
+            if (base_hold0 < cfg->outdoor_hold_us) base_hold0 = cfg->outdoor_hold_us;
+        }
+
+        const uint32_t max_h0 = cfg->outdoor_max_hold0_us;
+        uint32_t eff_period = c_use.period_us;
+        uint32_t hold0      = base_hold0;
+        mf_outdoor_resolve_period_and_hold0(c_use.period_us, base_hold0, max_h0, eff_hold_rest,
+                                            pw, target_strobe, c_use.bg_frame, max_span,
+                                            0.0f, 0.0f, &eff_period, &hold0);
+        c_use.period_us = eff_period;
+        const uint32_t eff_gap = eff_period - eff_hold_rest;
+        n = mf_outdoor_fill_frames(&c_use, eff_gap, hold0, pw, target_strobe,
+                                   0.0f, 0.0f, t, w, pf, n);
+        return mf_finalize(&c_use, eff_gap, t, w, pf, n, hold0,
+                           SHOT_FRAME_F_MOVIE_MODE, prof_out, fp_out);
+    }
+
     const uint32_t hold0 = 850u + pw + MF_CLOSE_US;
     const uint32_t f1_min = hold0 + cfg->gap_us + 80u;
     const uint32_t shift = (1250u < f1_min) ? ((hold0 + cfg->gap_us + 100u) - 1250u) : 0u;
@@ -1065,6 +1321,51 @@ strobe_plan_err_t strobe_plan_multiframe(float speed_mps,
 
     float v_extra_f1 = 0.0f, v_fast = 0.0f;
     strobe_multiframe_crossovers(cfg->period_us, &v_extra_f1, &v_fast);
+
+    if (mf_is_outdoor(cfg)) {
+        strobe_multiframe_cfg_t c_use = *cfg;
+        const uint8_t max_strobe = (cfg->bg_frame && cfg->max_frames >= 3u)
+                                 ? (uint8_t)(cfg->max_frames - 1u) : cfg->max_frames;
+        const uint32_t pw            = (speed_mps < 4.0f) ? 15u : cfg->pulse_us;
+        const uint32_t eff_hold_rest = mf_outdoor_eff_hold_rest(cfg, pw);
+        const float    fov_um        = (float)cfg->fov_mm * 1000.0f;
+        const uint32_t max_span      = (uint32_t)STROBE_LIVE_SPAN_MAX_US
+                                     - pw - PIO_STARTUP_US - STROBE_PIO_IRQ_AFTER_LAST_US;
+        const uint32_t first_tail    = (uint32_t)STROBE_LIVE_WATCH_MAX_US
+                                     + (uint32_t)STROBE_LIVE_TAIL_MIN_SLACK_US;
+
+        uint32_t t[STROBE_PROFILE_MAX_PULSES];
+        uint32_t w[STROBE_PROFILE_MAX_PULSES];
+        uint8_t  pf[STROBE_PROFILE_MAX_PULSES];
+        t[0] = 0u; w[0] = pw; pf[0] = 0u;
+        uint32_t n = 1u;
+        uint32_t base_hold0 = cfg->outdoor_hold_us;
+
+        uint32_t p1 = mf_round_div(54000u, speed_mps);
+        const uint32_t min_p1 = pw + (uint32_t)STROBE_MIN_GAP_US;
+        if (p1 < min_p1) p1 = min_p1;
+        const uint32_t hold0_2p = p1 + pw + (uint32_t)MF_CLOSE_US;
+        if (speed_mps >= v_fast && hold0_2p <= (uint32_t)cfg->outdoor_max_hold0_us) {
+            t[1] = p1; w[1] = pw; pf[1] = 0u;
+            n = 2u;
+            if (hold0_2p > base_hold0) base_hold0 = hold0_2p;
+        }
+
+        uint32_t eff_period = c_use.period_us;
+        uint32_t hold0      = base_hold0;
+        const uint32_t max_h0 = cfg->outdoor_max_hold0_us;
+        if (max_strobe >= 3u && speed_mps * (float)first_tail < fov_um) {
+            mf_outdoor_resolve_period_and_hold0(c_use.period_us, base_hold0, max_h0, eff_hold_rest,
+                                                pw, max_strobe, c_use.bg_frame, max_span,
+                                                speed_mps, fov_um, &eff_period, &hold0);
+        }
+        c_use.period_us = eff_period;
+        const uint32_t eff_gap = eff_period - eff_hold_rest;
+        n = mf_outdoor_fill_frames(&c_use, eff_gap, hold0, pw, max_strobe,
+                                   speed_mps, fov_um, t, w, pf, n);
+        return mf_finalize(&c_use, eff_gap, t, w, pf, n, hold0,
+                           SHOT_FRAME_F_MOVIE_MODE, prof_out, fp_out);
+    }
 
     if (cfg->pair2_us == 0u && speed_mps >= v_fast) {
         const uint32_t pw = cfg->pulse_us;
@@ -1148,7 +1449,7 @@ strobe_plan_err_t strobe_plan_multiframe(float speed_mps,
         t[n] = tr; w[n] = pw; pf[n] = f; n++;
     }
 
-    return mf_finalize(cfg, t, w, pf, n, hold0,
+    return mf_finalize(cfg, cfg->gap_us, t, w, pf, n, hold0,
                        (uint8_t)(SHOT_FRAME_F_PIV_STRADDLE | SHOT_FRAME_F_MOVIE_MODE),
                        prof_out, fp_out);
 }
@@ -1169,10 +1470,33 @@ strobe_plan_err_t strobe_plan_multiframe_putter(const strobe_multiframe_cfg_t *c
     if (pw < 10u) pw = 10u;
     if (pw > 25u) pw = 25u;
 
-    uint32_t hold0             = (pw + 25u > 50u) ? (pw + 25u) : 50u;
     const uint32_t close_pad_b = (uint32_t)MF_CLOSE_US + (uint32_t)STROBE_LIVE_TAIL_MAX_LATE_US;
     const uint32_t max_span    = (uint32_t)STROBE_LIVE_SPAN_MAX_US
                                - pw - PIO_STARTUP_US - STROBE_PIO_IRQ_AFTER_LAST_US;
+
+    if (mf_is_outdoor(&c_use)) {
+        const uint32_t eff_hold_rest = mf_outdoor_eff_hold_rest(&c_use, pw);
+        const uint32_t base_hold0    = c_use.outdoor_hold_us;
+        const uint32_t max_h0        = c_use.outdoor_max_hold0_us;
+        uint32_t eff_period = c_use.period_us;
+        uint32_t hold0      = base_hold0;
+        mf_outdoor_resolve_period_and_hold0(c_use.period_us, base_hold0, max_h0, eff_hold_rest,
+                                            pw, max_strobe, c_use.bg_frame, max_span,
+                                            0.0f, 0.0f, &eff_period, &hold0);
+        c_use.period_us = eff_period;
+        const uint32_t eff_gap = eff_period - eff_hold_rest;
+
+        uint32_t t[STROBE_PROFILE_MAX_PULSES];
+        uint32_t w[STROBE_PROFILE_MAX_PULSES];
+        uint8_t  pf[STROBE_PROFILE_MAX_PULSES];
+        t[0] = 0u; w[0] = pw; pf[0] = 0u;
+        const uint32_t n = mf_outdoor_fill_frames(&c_use, eff_gap, hold0, pw, max_strobe,
+                                                  0.0f, 0.0f, t, w, pf, 1u);
+        return mf_finalize(&c_use, eff_gap, t, w, pf, n, hold0,
+                           SHOT_FRAME_F_MOVIE_MODE, prof_out, fp_out);
+    }
+
+    uint32_t hold0             = (pw + 25u > 50u) ? (pw + 25u) : 50u;
     const uint32_t pa_clean    = (uint32_t)STROBE_LIVE_WATCH_MAX_US
                                - (uint32_t)STROBE_LIVE_POST_US - 4u - pw;
     const uint32_t first_tail  = (uint32_t)STROBE_LIVE_WATCH_MAX_US
@@ -1217,5 +1541,5 @@ strobe_plan_err_t strobe_plan_multiframe_putter(const strobe_multiframe_cfg_t *c
         t[n] = tr; w[n] = pw; pf[n] = f; n++;
     }
 
-    return mf_finalize(&c_use, t, w, pf, n, hold0, SHOT_FRAME_F_MOVIE_MODE, prof_out, fp_out);
+    return mf_finalize(&c_use, c_use.gap_us, t, w, pf, n, hold0, SHOT_FRAME_F_MOVIE_MODE, prof_out, fp_out);
 }

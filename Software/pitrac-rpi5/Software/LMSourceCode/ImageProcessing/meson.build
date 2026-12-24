@@ -26,6 +26,7 @@ add_global_arguments('-DBOOST_LOG_DYN_LINK', language : 'cpp')
 add_global_arguments('-DBOOST_BIND_GLOBAL_PLACEHOLDERS', language : 'cpp')
 # NCNN is the primary inference backend
 add_global_arguments('-DHAS_NCNN', language : 'cpp')
+add_global_arguments('-DPITRAC_HAVE_OPENCV=1', language : 'cpp')
 
 
 fs = import('fs')
@@ -221,6 +222,7 @@ pitrac_lm_sources += ([
                         'v2_shot_pipeline.cpp',
                         'v4_shot_session.cpp',
                         'v4_ball_refiner.cpp',
+                        'v4_classical_ball_detector.cpp',
                         'v4_rig_loader.cpp',
                         'v4_dataset_archive.cpp',
 ])
@@ -272,6 +274,7 @@ v4_replay_exec = executable('pitrac_v4_replay',
 		'v4_rig_loader.cpp',
 		'v4l2_mira220_backend.cpp',
 		'v4_ball_refiner.cpp',
+		'v4_classical_ball_detector.cpp',
 		'stereo_reconstructor.cpp',
 		'v2_pulse_matcher.cpp',
 		'v2_spin_estimator.cpp',

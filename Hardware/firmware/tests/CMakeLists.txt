@@ -62,6 +62,7 @@ pitrac_host_test(cal_math_test cal_math_test.c ../src/cal_math.c)
 pitrac_host_test(panel_test panel_test.c ../src/panel.c)
 target_include_directories(panel_test BEFORE PRIVATE sdk_standin)
 add_test(NAME panel.ready_led_states_and_a7 COMMAND panel_test ready_led_states_and_a7)
+add_test(NAME panel.post_trigger_ring_led_timeline COMMAND panel_test post_trigger_ring_led_timeline)
 
 # Phase 7: the camera handshake's PIO programs, run in a cycle-counting model
 # (pio_sim.c). The words come from pioasm -- the SAME program text the firmware
@@ -117,6 +118,7 @@ if(PITRAC_PIOASM)
         v180_multiframe_2_3_12_segments
         v180_piv_frame_clearance
         v180_multiframe_timeout_and_midgap_failsafe
+        v186_outdoor_shutter_pio_clearance
     )
         add_test(NAME campio.${test} COMMAND cam_pio_test ${test})
     endforeach()
@@ -358,6 +360,7 @@ if(PITRAC_PIOASM)
             v180_cli_dry_frame_args
             v185_cli_mic_stalta_and_piv_pair2
             v185_cli_ready_pin_stays_low
+            v186_cli_outdoor_shutter_params_and_guards
         )
             add_test(NAME cliopt.${test} COMMAND cli_optical_test ${test})
         endforeach()
@@ -619,6 +622,13 @@ if(PITRAC_PIOASM)
             v185_fw1_mic_only_stalta_putter_movie
             v185_fw1_mic_capture_beam_loss
             v185_fw2_piv_pair2_wire_and_interval
+            v186_outdoor_lut_guard_probe_clamp_and_wire
+            v186_outdoor_lut_putt_interval
+            v186_outdoor_lut_width_crossover
+            v186_outdoor_lut_out_of_range
+            v186_outdoor_mic_backup_fixed
+            v186_panel_bench_handshake
+            v186_panel_putt_probe
         )
             add_test(NAME shotlive.${test} COMMAND shot_live_test ${test})
         endforeach()
@@ -1035,6 +1045,10 @@ foreach(test IN ITEMS
     v182_roi_piv_period_and_crossovers
     v185_fw1_multiframe_putter_and_deadzone
     v185_fw2_piv_pair2_dual_flash
+    v186_indoor_regression_and_outdoor_multiframe
+    v186_outdoor_hold0_cap
+    v186_outdoor_phase_boundary
+    v186_outdoor_minimal_period
 )
     add_test(NAME profile.${test} COMMAND strobe_profile_test ${test})
 endforeach()

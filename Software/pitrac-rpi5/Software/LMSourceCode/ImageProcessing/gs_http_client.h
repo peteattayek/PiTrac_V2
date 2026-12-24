@@ -18,6 +18,7 @@ class GsHttpClient {
 public:
     static void Init(const std::string& host = "localhost", int port = 8080);
     static std::string FetchConfig();  // GET /api/internal/config; returns body or "" on failure
+    static std::string GetInternalJson(const std::string& path);  // GET /api/internal/...; returns body or "" on failure
     static std::string PostResult(const std::string& json_body);  // returns the reply body or "" on failure
     static bool PostInternalJson(const std::string& path, const std::string& json_body);
     static void PostImageReady(const std::string& filename);

@@ -644,6 +644,9 @@ bool ParseBoardStatusResponseJson(const std::string& resp_json, BoardStatusSnaps
         caps ? caps->Find("applied_beam_duty") : data->Find("applied_beam_duty"), false);
     status_out.multi_frame_shots = GetBoolVal(
         caps ? caps->Find("multi_frame_shots") : data->Find("multi_frame_shots"), false);
+    status_out.supports_outdoor_shutter = GetBoolVal(data->Find("supports_outdoor_shutter"), false);
+    status_out.exposure_mode = GetStringVal(data->Find("exposure_mode"), "indoor");
+    status_out.live_trigger_mode = GetStringVal(data->Find("live_trigger_mode"), "optical_short");
     int64_t tap_seq = 0;
     if (TryGetInt64Val(data->Find("mic_tap_seq"), tap_seq) && tap_seq >= 0 &&
         tap_seq <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
@@ -1450,14 +1453,16 @@ bool UnixSocketBoardClient::ArmOneShotWithBeamDuty(
     uint32_t& generation_out,
     int64_t& arm_ack_monotonic_ns_out,
     std::string& err_out) {
-    if (beam_duty_pct < 2 || beam_duty_pct > 25) {
-        err_out = "beam_duty_pct must be within 2..25 (CR-12 operating limit)";
+    if (beam_duty_pct != 0 && (beam_duty_pct < 2 || beam_duty_pct > 25)) {
+        err_out = "beam_duty_pct must be 0 (mic_putter beam-off) or within 2..25 (CR-12 operating limit)";
         return false;
     }
     std::string resp;
+    const std::string dry_beam = (beam_duty_pct == 0) ? "false" : "true";
     const std::string req = strobe_live
         ? "{\"op\":\"arm_shot\",\"params\":{\"strobe_live\":true,\"beam_duty_pct\":" + std::to_string(beam_duty_pct) + "}}"
-        : "{\"op\":\"arm_shot\",\"params\":{\"strobe_live\":false,\"enable_beam_for_dry\":true,\"beam_duty_pct\":" + std::to_string(beam_duty_pct) + "}}";
+        : "{\"op\":\"arm_shot\",\"params\":{\"strobe_live\":false,\"enable_beam_for_dry\":" + dry_beam +
+          ",\"beam_duty_pct\":" + std::to_string(beam_duty_pct) + "}}";
     if (!SendRpc(req, resp, err_out)) {
         return false;
     }
@@ -1472,9 +1477,84 @@ bool UnixSocketBoardClient::ArmOneShotWithBeamDuty(
         return false;
     }
     const RpcJsonVal* data = DataOrRoot(root);
+    if (beam_duty_pct == 0 && (!GetBoolVal(data->Find("mic_only_beam_off"), false) ||
+                               !GetBoolVal(data->Find("beam_duty_verified"), false) ||
+                               GetInt64Val(data->Find("beam_duty_pct"), -1) != 0)) {
+        err_out = "arm_shot did not verify beam-off mic_putter";
+        return false;
+    }
     generation_out = static_cast<uint32_t>(std::max<int64_t>(0, GetInt64Val(data->Find("generation"), 0)));
     arm_ack_monotonic_ns_out = GetInt64Val(data->Find("arm_ack_monotonic_ns"), 0);
     return generation_out > 0 && arm_ack_monotonic_ns_out > 0;
+}
+
+bool UnixSocketBoardClient::SetLiveTriggerMode(LiveTriggerMode mode, std::string& err_out) {
+    err_out.clear();
+    const char* mode_str = (mode == LiveTriggerMode::kMicPutter) ? "mic_putter" : "optical_short";
+    std::string resp;
+    const std::string req =
+        std::string("{\"op\":\"set_live_trigger_mode\",\"params\":{\"mode\":\"") + mode_str + "\"}}";
+    if (!SendRpc(req, resp, err_out)) {
+        return false;
+    }
+    RpcJsonVal root;
+    RpcJsonParser parser(resp);
+    if (!parser.Parse(root) || root.type != RpcJsonVal::Type::kObject) {
+        err_out = "Malformed JSON from set_live_trigger_mode";
+        return false;
+    }
+    if (!GetBoolVal(root.Find("ok"), false)) {
+        err_out = GetStringVal(root.Find("error"), "") + ": " + GetStringVal(root.Find("message"), "");
+        return false;
+    }
+    return true;
+}
+
+bool UnixSocketBoardClient::FireShotProbe(
+    uint32_t width_us,
+    uint32_t& gen_out,
+    int64_t& ack_ns_out,
+    uint32_t& wait_ms_out,
+    std::string& err_out) {
+
+    gen_out = 0;
+    ack_ns_out = 0;
+    wait_ms_out = 0;
+    err_out.clear();
+    if (width_us < 10u || width_us > 15u) {
+        err_out = "width_us must be within 10..15";
+        return false;
+    }
+    std::string resp;
+    const std::string req =
+        "{\"op\":\"fire_shot_probe\",\"params\":{\"width_us\":" + std::to_string(width_us) + "}}";
+    if (!SendRpc(req, resp, err_out)) {
+        return false;
+    }
+    RpcJsonVal root;
+    RpcJsonParser parser(resp);
+    if (!parser.Parse(root) || root.type != RpcJsonVal::Type::kObject) {
+        err_out = "Malformed JSON from fire_shot_probe";
+        return false;
+    }
+    if (!GetBoolVal(root.Find("ok"), false)) {
+        const std::string code = GetStringVal(root.Find("error"), "");
+        if (code == "RATE_LIMITED") {
+            int64_t w = 0;
+            if (TryGetInt64Val(root.Find("wait_ms"), w) && w > 0 &&
+                w <= static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+                wait_ms_out = static_cast<uint32_t>(w);
+            } else {
+                wait_ms_out = 1500u;
+            }
+        }
+        err_out = code + ": " + GetStringVal(root.Find("message"), "");
+        return false;
+    }
+    const RpcJsonVal* data = DataOrRoot(root);
+    gen_out = static_cast<uint32_t>(std::max<int64_t>(0, GetInt64Val(data->Find("generation"), 0)));
+    ack_ns_out = GetInt64Val(data->Find("arm_ack_monotonic_ns"), 0);
+    return gen_out > 0 && ack_ns_out > 0;
 }
 
 bool UnixSocketBoardClient::DisarmAndVerifyIdle(std::string& err_out) {

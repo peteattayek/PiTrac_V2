@@ -3526,6 +3526,11 @@ static void print_shot_param_one(const shot_param_desc_t *d, const shot_proto_t 
         printf("%s=%s", d->name, v == (uint8_t)STROBE_UPSTREAM_PUTTER ? "putter" : "driver");
         break;
     }
+    case SHOT_PT_PIV_EXP: {
+        uint8_t v = 0u; memcpy(&v, src, sizeof v);
+        printf("%s=%s", d->name, v == (uint8_t)STROBE_PIV_EXP_OUTDOOR ? "outdoor" : "indoor");
+        break;
+    }
     case SHOT_PT_U16:
     case SHOT_PT_U16_ZERO_OR: {
         uint16_t v = 0u; memcpy(&v, src, sizeof v);
@@ -3580,6 +3585,10 @@ static void set_shot_param_cli(const char *name, const char *val_str, uint8_t re
         if      (!strcmp(val_str, "driver")) err = shot_param_set_u32(d, (uint32_t)STROBE_UPSTREAM_DRIVER);
         else if (!strcmp(val_str, "putter")) err = shot_param_set_u32(d, (uint32_t)STROBE_UPSTREAM_PUTTER);
         else { bad_arg(name, val_str, "driver|putter"); return; }
+    } else if (d->type == SHOT_PT_PIV_EXP) {
+        if      (!strcmp(val_str, "indoor"))  err = shot_param_set_u32(d, (uint32_t)STROBE_PIV_EXP_INDOOR);
+        else if (!strcmp(val_str, "outdoor")) err = shot_param_set_u32(d, (uint32_t)STROBE_PIV_EXP_OUTDOOR);
+        else { bad_arg(name, val_str, "indoor|outdoor"); return; }
     } else if (d->type == SHOT_PT_F32 || d->type == SHOT_PT_F32_ZERO_OR) {
         float f = 0.0f;
         if (!parse_float(val_str, &f)) {
@@ -3789,11 +3798,13 @@ static void cmd_shot_pat(int argc, char **argv) {
     if (argc >= 3 && !strcmp(argv[2], "piv")) {
         if (argc == 3) {
             const shot_proto_t *p = shot_proto();
-            printf("piv      : %s (gap=%lu period=%lu bg=%u fov=%lu max=%u w=%lu pair2=%u)\n",
+            printf("piv      : %s (gap=%lu period=%lu bg=%u fov=%lu max=%u w=%lu pair2=%u exp=%s out_hold=%u out_h0=%u)\n",
                    p->piv_mode ? "on" : "off", (unsigned long)p->piv_gap_us,
                    (unsigned long)p->piv_period_us, (unsigned)p->piv_bg_frame,
                    (unsigned long)p->piv_fov_mm, (unsigned)p->piv_max_frames,
-                   (unsigned long)p->piv_pulse_us, (unsigned)p->piv_pair2_us);
+                   (unsigned long)p->piv_pulse_us, (unsigned)p->piv_pair2_us,
+                   p->piv_exposure_mode == (uint8_t)STROBE_PIV_EXP_OUTDOOR ? "outdoor" : "indoor",
+                   (unsigned)p->piv_outdoor_hold_us, (unsigned)p->piv_outdoor_max_hold0_us);
             return;
         }
         if (argc == 4) {

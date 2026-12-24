@@ -289,14 +289,30 @@ strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
 #define STROBE_PIV_PAIR2_MAX_US      6000u
 #define STROBE_PIV_V_MIN_MPS          0.5f
 
+// 1.86: Outdoor Shutter Mode (swaps f1..fN+BG to long LOW gap + short HIGH hold)
+typedef enum {
+    STROBE_PIV_EXP_INDOOR  = 0,
+    STROBE_PIV_EXP_OUTDOOR = 1,
+} strobe_piv_exp_mode_t;
+
+#define STROBE_PIV_OUTDOOR_HOLD_DEFAULT_US     120u
+#define STROBE_PIV_OUTDOOR_HOLD_MIN_US         110u
+#define STROBE_PIV_OUTDOOR_HOLD_MAX_US         500u
+#define STROBE_PIV_OUTDOOR_MAX_HOLD0_DEF_US   1500u
+#define STROBE_PIV_OUTDOOR_MAX_HOLD0_MAX_US   2500u
+#define STROBE_PIV_OUTDOOR_OPEN_PAD_US          25u
+
 typedef struct {
-    uint32_t gap_us;       // 60..500 us (default 100)
-    uint32_t period_us;    // 4500..25000 us (default 11500)
-    uint32_t fov_mm;       // 150..600 mm (default 340)
-    uint32_t pulse_us;     // 5..40 us (default 10)
-    uint16_t pair2_us;     // 0=off or 1000..6000 us second f1 pulse offset after p1 (FW-2)
-    uint8_t  max_frames;   // 2..16 total frames incl. optional +1 BG (default 12)
-    bool     bg_frame;     // append +1 zero-strobe background frame (default true)
+    uint32_t gap_us;               // 60..500 us (default 100; Indoor LOW gap)
+    uint32_t period_us;            // 4500..25000 us (default 11500)
+    uint32_t fov_mm;               // 150..600 mm (default 340)
+    uint32_t pulse_us;             // 5..40 us (default 10)
+    uint16_t pair2_us;             // 0=off or 1000..6000 us second f1 pulse offset after p1 (FW-2, Indoor)
+    uint8_t  max_frames;           // 2..16 total frames incl. optional +1 BG (default 12)
+    bool     bg_frame;             // append +1 zero-strobe background frame (default true)
+    uint8_t  exposure_mode;        // STROBE_PIV_EXP_INDOOR (0) or STROBE_PIV_EXP_OUTDOOR (1)
+    uint16_t outdoor_hold_us;      // 110..500 us (default 120; Outdoor f1..fN+BG HIGH hold)
+    uint16_t outdoor_max_hold0_us; // 110..2500 us (default 1500, >= outdoor_hold_us)
 } strobe_multiframe_cfg_t;
 
 typedef struct {
@@ -330,14 +346,15 @@ strobe_plan_err_t strobe_plan_multiframe(float speed_mps,
                                          strobe_profile_t *prof_out,
                                          strobe_frame_plan_t *fp_out);
 
-// Fixed-time 2-frame PIV straddle (+ optional +1 BG) for MIC_ONLY, MIC_BACKUP,
-// and saturated/speed-invalid fallbacks when piv_mode == 1.
+// Fixed-time Indoor 2-frame straddle or Outdoor 3-strobe-frame movie
+// (+ optional BG, subject to max_frames) for non-putter MIC_ONLY/MIC_BACKUP
+// and driver fallbacks when piv_mode == 1.
 strobe_plan_err_t strobe_plan_multiframe_fixed(const strobe_multiframe_cfg_t *cfg,
                                                strobe_profile_t *prof_out,
                                                strobe_frame_plan_t *fp_out);
 
 // 1.85 (FW-1): 12-frame slow-movie PIV putt planner (up to min(max_frames, 12)
-// frames, 1 pulse/frame at period_us, 15 us default width clamped [10, 25] us,
+// frames, 1 pulse/frame at the returned period, 15 us default width clamped [10, 25] us,
 // immediate p0=0, Phase A/B tail-slack dead-zone safe across [4500, 25000] us).
 strobe_plan_err_t strobe_plan_multiframe_putter(const strobe_multiframe_cfg_t *cfg,
                                                 strobe_profile_t *prof_out,

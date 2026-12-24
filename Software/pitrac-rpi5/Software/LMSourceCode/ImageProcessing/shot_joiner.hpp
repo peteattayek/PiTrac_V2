@@ -134,6 +134,12 @@ public:
     // generation CANNOT arm until RecoverAfterAmbiguity() succeeds!
     JoinedShotBundle WaitAndJoinGeneration();
 
+    // Fire one low-rate 1-frame resting-ball probe (`shot probe <width_us>`, is_probe == true)
+    // and join {CAM0, CAM1, BoardShotReport}. Never marks publish_eligible = true.
+    // Records probe (mcu_session, shot_seq) in seen_reports_ so subsequent shot arms cannot collide.
+    // On firmware rate-limit, populates wait_ms_out > 0 without latching recovery_required.
+    JoinedShotBundle FireAndJoinProbe(uint32_t width_us, uint32_t& wait_ms_out);
+
     bool IsArmed() const { return armed_; }
     bool IsRecoveryRequired() const { return recovery_required_; }
     bool IsFullStreamResetRequired() const { return full_reset_required_; }

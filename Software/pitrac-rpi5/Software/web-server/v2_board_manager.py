@@ -38,6 +38,16 @@ BEAM_PATH_DEFAULT_MM = 38.0
 TARGET_A_DEFAULT = 9.0
 STROBE_CAL_REUSE_TOL_A = 0.05
 STROBE_CAL_WARM_REARM_TOL_A = 0.10
+PLAY_MODES = frozenset({"auto", "full_swing", "putt"})
+EXPOSURE_MODES = frozenset({"indoor", "outdoor"})
+OUTDOOR_HOLD_MIN_US = 110
+OUTDOOR_HOLD_MAX_US = 500
+OUTDOOR_HOLD_DEFAULT_US = 120
+OUTDOOR_MAX_HOLD0_MIN_US = 110
+OUTDOOR_MAX_HOLD0_MAX_US = 2500
+OUTDOOR_MAX_HOLD0_DEFAULT_US = 1500
+SHOT_GAIN_ALLOWED = frozenset({4, 8})
+SHOT_GAIN_DEFAULT = 8
 
 _UNSET = object()
 
@@ -535,9 +545,12 @@ class V2BoardManager:
         piv_period_us: Any = _UNSET,
         beam_path_mm: Any = _UNSET,
         roi_height: Optional[int] = None,
+        exposure_mode: Optional[str] = None,
+        outdoor_hold_us: Optional[int] = None,
+        outdoor_max_hold0_us: Optional[int] = None,
         apply_now: bool = True,
     ) -> Dict[str, Any]:
-        """Sync persisted piv_period_us (None = ROI auto) and beam_path_mm to pitrac-boardd."""
+        """Sync persisted piv_period_us (None = ROI auto), beam_path_mm, and shutter exposure to pitrac-boardd."""
         params: Dict[str, Any] = {"apply_now": bool(apply_now)}
         if roi_height is not None:
             try:
@@ -569,7 +582,63 @@ class V2BoardManager:
                 params["beam_path_mm"] = round(bp_f, 2)
             else:
                 params["beam_path_mm"] = None
+        if exposure_mode is not None:
+            if not isinstance(exposure_mode, str) or exposure_mode not in EXPOSURE_MODES:
+                return {"ok": False, "error": "INVALID_PARAMS", "message": "exposure_mode must be 'indoor' or 'outdoor'"}
+            params["exposure_mode"] = exposure_mode
+        if outdoor_hold_us is not None:
+            if type(outdoor_hold_us) is not int or not (OUTDOOR_HOLD_MIN_US <= outdoor_hold_us <= OUTDOOR_HOLD_MAX_US):
+                return {"ok": False, "error": "INVALID_PARAMS", "message": f"outdoor_hold_us must be integer {OUTDOOR_HOLD_MIN_US}..{OUTDOOR_HOLD_MAX_US}"}
+            params["outdoor_hold_us"] = outdoor_hold_us
+        if outdoor_max_hold0_us is not None:
+            if type(outdoor_max_hold0_us) is not int or not (OUTDOOR_MAX_HOLD0_MIN_US <= outdoor_max_hold0_us <= OUTDOOR_MAX_HOLD0_MAX_US):
+                return {"ok": False, "error": "INVALID_PARAMS", "message": f"outdoor_max_hold0_us must be integer {OUTDOOR_MAX_HOLD0_MIN_US}..{OUTDOOR_MAX_HOLD0_MAX_US}"}
+            params["outdoor_max_hold0_us"] = outdoor_max_hold0_us
         return self._call("sync_optical_timing", params)
+
+    def set_exposure_mode(
+        self,
+        *,
+        exposure_mode: str = "indoor",
+        outdoor_hold_us: Optional[int] = None,
+        outdoor_max_hold0_us: Optional[int] = None,
+        shot_gain: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Apply Indoor/Outdoor shutter exposure mode (FW 1.86+) and shot gain via pitrac-boardd."""
+        if not isinstance(exposure_mode, str) or exposure_mode not in EXPOSURE_MODES:
+            return {
+                "ok": False,
+                "error": "INVALID_PARAMS",
+                "message": "exposure_mode must be 'indoor' or 'outdoor'",
+            }
+        params: Dict[str, Any] = {"exposure_mode": exposure_mode}
+        if outdoor_hold_us is not None:
+            if type(outdoor_hold_us) is not int or not (OUTDOOR_HOLD_MIN_US <= outdoor_hold_us <= OUTDOOR_HOLD_MAX_US):
+                return {
+                    "ok": False,
+                    "error": "INVALID_PARAMS",
+                    "message": f"outdoor_hold_us must be integer {OUTDOOR_HOLD_MIN_US}..{OUTDOOR_HOLD_MAX_US}",
+                }
+            params["outdoor_hold_us"] = outdoor_hold_us
+        if outdoor_max_hold0_us is not None:
+            if type(outdoor_max_hold0_us) is not int or not (
+                OUTDOOR_MAX_HOLD0_MIN_US <= outdoor_max_hold0_us <= OUTDOOR_MAX_HOLD0_MAX_US
+            ):
+                return {
+                    "ok": False,
+                    "error": "INVALID_PARAMS",
+                    "message": f"outdoor_max_hold0_us must be integer {OUTDOOR_MAX_HOLD0_MIN_US}..{OUTDOOR_MAX_HOLD0_MAX_US}",
+                }
+            params["outdoor_max_hold0_us"] = outdoor_max_hold0_us
+        if shot_gain is not None:
+            if type(shot_gain) is not int or shot_gain not in SHOT_GAIN_ALLOWED:
+                return {
+                    "ok": False,
+                    "error": "INVALID_PARAMS",
+                    "message": "shot_gain must be integer 4 or 8",
+                }
+            params["shot_gain"] = shot_gain
+        return self._call("set_exposure_mode", params)
 
     def try_reuse_live_session(
         self,
@@ -579,6 +648,9 @@ class V2BoardManager:
         piv_period_us: Any = _UNSET,
         beam_path_mm: Optional[float] = None,
         roi_height: Optional[int] = None,
+        exposure_mode: Optional[str] = None,
+        outdoor_hold_us: Optional[int] = None,
+        outdoor_max_hold0_us: Optional[int] = None,
         tolerance_amps: float = STROBE_CAL_REUSE_TOL_A,
     ) -> Dict[str, Any]:
         """Reuse a valid in-RAM Board 5 strobe calibration when confirm_ok matches target_amps."""
@@ -599,6 +671,12 @@ class V2BoardManager:
             params["piv_period_us"] = piv_period_us
         if beam_path_mm is not None:
             params["beam_path_mm"] = beam_path_mm
+        if exposure_mode is not None:
+            params["exposure_mode"] = exposure_mode
+        if outdoor_hold_us is not None:
+            params["outdoor_hold_us"] = outdoor_hold_us
+        if outdoor_max_hold0_us is not None:
+            params["outdoor_max_hold0_us"] = outdoor_max_hold0_us
         return self._call("reuse_live_session", params)
 
     def configure_optical_pilot(

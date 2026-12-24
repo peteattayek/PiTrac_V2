@@ -518,6 +518,10 @@ BoardV4CalibrationLoadStatus LoadBoardV4CalibrationFromJson(
                 rig_out.R_world_from_cam0 = Rw0;
                 rig_out.t_world_cam0 = tw0;
                 rig_out.world_registered = true;
+                Vec3d st_w{};
+                if (ReadVec3(stereo->Find("strobe_world_m"), st_w)) {
+                    rig_out.strobe_world_m = st_w;
+                }
                 st.stereo_world_loaded = true;
             }
         }

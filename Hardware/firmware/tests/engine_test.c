@@ -310,6 +310,9 @@ void    detect_hpf_safe_off(void) {
 }
 pstate_t power_fsm_state(void) { return g_rails ? PS_BENCH_RUNNING : PS_STANDBY; }
 const char *power_state_name(pstate_t s) { return s == PS_STANDBY ? "STANDBY" : "BENCH_RUNNING"; }
+void panel_notify_shot_triggered(void) { }
+void panel_note_test_or_probe(void) { }
+void panel_clear_shot_trigger(void) { }
 static pitrac_cfg_t g_cfg_ram;
 const pitrac_cfg_t *cfg(void) { return &g_cfg_ram; }
 pitrac_cfg_t       *cfg_mut(void) { return &g_cfg_ram; }

@@ -13,6 +13,7 @@
 #include "detect.h"
 #include "detect_shot.h"
 #include "adc_engine.h"
+#include "panel.h"
 #include "power_fsm.h"
 #include "safe_state.h"
 #include "service.h"
@@ -232,6 +233,8 @@ static void enter(shot_state_t s, uint32_t deadline_us) {
     if (s == SHOT_ARMED) {
         s_diag_armed_count = 0u;
         s_diag_last_drift = 0u;  // the arm baseline is the reference from here
+    } else if (s == SHOT_TRIGGERED) {
+        panel_notify_shot_triggered();
     }
     s_deadline_us = deadline_us ? time_us_64() + deadline_us : 0u;
 }
@@ -422,6 +425,9 @@ static const shot_proto_t k_proto_default = {
     .piv_fov_mm       = STROBE_PIV_FOV_DEFAULT_MM,
     .piv_pulse_us     = STROBE_PIV_PULSE_DEFAULT_US,
     .piv_pair2_us     = 0u,
+    .piv_exposure_mode        = (uint8_t)STROBE_PIV_EXP_INDOOR,
+    .piv_outdoor_hold_us      = STROBE_PIV_OUTDOOR_HOLD_DEFAULT_US,
+    .piv_outdoor_max_hold0_us = STROBE_PIV_OUTDOOR_MAX_HOLD0_DEF_US,
     .mic_det          = (uint8_t)SHOT_MIC_DET_AUTO,
     .mic_stalta_q8    = DETECT_MIC_STALTA_THR_Q8_DEFAULT,
     .mic_stalta_min_dev = DETECT_MIC_STALTA_MIN_DEV_DEFAULT,
@@ -441,7 +447,7 @@ static const shot_param_desc_t k_param_descs[] = {
     PF_DESC("settle_consec",    settle_consec,    SHOT_PT_U8,          0u,          1.0f,      8.0f),
     PF_DESC("iv_wdiff_us",      iv_wdiff_us,      SHOT_PT_U16,         0u,          0.0f,     50.0f),
     PF_DESC("iv_tdiff_us",      iv_tdiff_us,      SHOT_PT_U16,         0u,          0.0f,   2000.0f),
-    PF_DESC("probe_hold_us",    probe_hold_us,    SHOT_PT_U32,         0u,        500.0f,  25000.0f),
+    PF_DESC("probe_hold_us",    probe_hold_us,    SHOT_PT_U32,         0u,        100.0f,  25000.0f),
     PF_DESC("blocked_max_us",   blocked_max_us,   SHOT_PT_U32,         0u,       2000.0f, 100000.0f),
     PF_DESC("drift_blocks",     drift_blocks,     SHOT_PT_U16,         0u,          5.0f,    250.0f),
     PF_DESC("cam_margin_us",    cam_margin_us,    SHOT_PT_U32,         0u,        200.0f,   5000.0f),
@@ -475,6 +481,9 @@ static const shot_param_desc_t k_param_descs[] = {
     PF_DESC("piv_max_frames",   piv_max_frames,   SHOT_PT_U8,          SHOT_PF_PAT,  2.0f,    16.0f),
     PF_DESC("piv_pulse_us",     piv_pulse_us,     SHOT_PT_U32,         SHOT_PF_PAT,  5.0f,    40.0f),
     PF_DESC("piv_pair2_us",     piv_pair2_us,     SHOT_PT_U16_ZERO_OR, SHOT_PF_PAT,1000.0f, 6000.0f),
+    PF_DESC("piv_exposure_mode",        piv_exposure_mode,        SHOT_PT_PIV_EXP, SHOT_PF_PAT,   0.0f,    1.0f),
+    PF_DESC("piv_outdoor_hold_us",      piv_outdoor_hold_us,      SHOT_PT_U16,     SHOT_PF_PAT, 110.0f,  500.0f),
+    PF_DESC("piv_outdoor_max_hold0_us", piv_outdoor_max_hold0_us, SHOT_PT_U16,     SHOT_PF_PAT, 110.0f, 2500.0f),
     PF_DESC("mic_det",          mic_det,          SHOT_PT_U8,          0u,           0.0f,     2.0f),
     PF_DESC("mic_stalta_q8",    mic_stalta_q8,    SHOT_PT_U16,         0u,         384.0f,  8192.0f),
     PF_DESC("mic_stalta_min_dev",mic_stalta_min_dev,SHOT_PT_U16,       0u,           8.0f,  2000.0f),
@@ -499,6 +508,7 @@ static bool proto_paired_ok(const shot_proto_t *p) {
     // still time out. Never shorten the separation between observed windows.
     const uint32_t step_ms = SHOT_LIVE_SETTLE_STEP_US / 1000u;
     if (p->settle_min_ms + (uint32_t)p->settle_consec * step_ms >= p->settle_max_ms) return false;
+    if (p->piv_outdoor_max_hold0_us < p->piv_outdoor_hold_us) return false;
     return true;
 }
 
@@ -537,7 +547,8 @@ const shot_param_desc_t *shot_param_find(const char *name) {
 static size_t param_field_size(uint8_t type) {
     switch ((shot_param_type_t)type) {
         case SHOT_PT_U8:
-        case SHOT_PT_UPSTREAM:    return sizeof(uint8_t);
+        case SHOT_PT_UPSTREAM:
+        case SHOT_PT_PIV_EXP:     return sizeof(uint8_t);
         case SHOT_PT_U16:
         case SHOT_PT_U16_ZERO_OR: return sizeof(uint16_t);
         case SHOT_PT_U32:         return sizeof(uint32_t);
@@ -559,6 +570,7 @@ shot_param_err_t shot_param_set_u32(const shot_param_desc_t *d, uint32_t v) {
     case SHOT_PT_U16:
     case SHOT_PT_U32:
     case SHOT_PT_UPSTREAM:
+    case SHOT_PT_PIV_EXP:
         if (v < lo || v > hi) return SHOT_PARAM_ERR_RANGE;
         break;
     case SHOT_PT_U16_ZERO_OR:
@@ -570,7 +582,7 @@ shot_param_err_t shot_param_set_u32(const shot_param_desc_t *d, uint32_t v) {
 
     shot_proto_t cand = s_proto;
     uint8_t *dst = (uint8_t *)&cand + d->off;
-    if (d->type == SHOT_PT_U8 || d->type == SHOT_PT_UPSTREAM) {
+    if (d->type == SHOT_PT_U8 || d->type == SHOT_PT_UPSTREAM || d->type == SHOT_PT_PIV_EXP) {
         uint8_t x = (uint8_t)v;
         memcpy(dst, &x, sizeof x);
     } else if (d->type == SHOT_PT_U16 || d->type == SHOT_PT_U16_ZERO_OR) {
@@ -1207,13 +1219,16 @@ static void record_disarm(shot_disarm_reason_t reason, uint16_t base_code) {
 
 static void fill_multiframe_cfg(strobe_multiframe_cfg_t *c) {
     ensure_proto_init();
-    c->gap_us     = s_proto.piv_gap_us;
-    c->period_us  = s_proto.piv_period_us;
-    c->fov_mm     = s_proto.piv_fov_mm;
-    c->pulse_us   = s_proto.piv_pulse_us;
-    c->pair2_us   = s_proto.piv_pair2_us;
-    c->max_frames = s_proto.piv_max_frames;
-    c->bg_frame   = (s_proto.piv_bg_frame != 0u);
+    c->gap_us               = s_proto.piv_gap_us;
+    c->period_us            = s_proto.piv_period_us;
+    c->fov_mm               = s_proto.piv_fov_mm;
+    c->pulse_us             = s_proto.piv_pulse_us;
+    c->pair2_us             = s_proto.piv_pair2_us;
+    c->max_frames           = s_proto.piv_max_frames;
+    c->bg_frame             = (s_proto.piv_bg_frame != 0u);
+    c->exposure_mode        = s_proto.piv_exposure_mode;
+    c->outdoor_hold_us      = s_proto.piv_outdoor_hold_us;
+    c->outdoor_max_hold0_us = s_proto.piv_outdoor_max_hold0_us;
 }
 
 static void sync_cam_hold_from_frame_plan(void) {
@@ -1337,6 +1352,7 @@ static void release_shot_hw_idle_nb(void) {
 static void disarm_armed_to_idle(shot_disarm_reason_t reason, uint16_t base_code) {
     if (s_shot_live && s_armed_trig_mode != SHOT_MIC_ONLY) beam_enable(false);
     gpio_put(PIN_SYSTEM_READY, 0);
+    panel_clear_shot_trigger();
     record_disarm(reason, base_code);
     release_shot_hw_idle_nb();
 }
@@ -1494,6 +1510,7 @@ bool shot_arm(bool on) {
     const bool was_live = s_shot_live;
     if (was_live && s_armed_trig_mode != SHOT_MIC_ONLY) beam_enable(false);
     gpio_put(PIN_SYSTEM_READY, 0);
+    panel_clear_shot_trigger();
     record_disarm(SHOT_DISARM_USER, disarm_base);
     clear_mic_latch();
     adc_engine_set_shot_owned(false);
@@ -1658,7 +1675,12 @@ bool shot_probe_start(uint32_t width_us, shot_probe_err_t *err_out, uint32_t *wa
     s_cur.profile              = prof;
     s_cur.req.strobe           = true;
     s_cur.cam_req.timeout_us   = s_cfg.cam_timeout_us;
-    s_cur.cam_req.hold_us      = s_proto.probe_hold_us;
+    uint32_t probe_hold        = s_proto.probe_hold_us;
+    if (s_proto.piv_exposure_mode == (uint8_t)STROBE_PIV_EXP_OUTDOOR &&
+        probe_hold > (uint32_t)s_proto.piv_outdoor_hold_us) {
+        probe_hold = (uint32_t)s_proto.piv_outdoor_hold_us;
+    }
+    s_cur.cam_req.hold_us      = probe_hold;
     strobe_frame_plan_single(s_cur.cam_req.hold_us, 1u, &s_cur.frame_plan);
     s_cur.trigger_source       = (uint8_t)SHOT_TRIG_SRC_PROBE;
     s_cur.profile_requested    = (uint8_t)SHOT_PROF_REQ_PROBE;
@@ -1697,6 +1719,7 @@ bool shot_probe_start(uint32_t width_us, shot_probe_err_t *err_out, uint32_t *wa
     s_idle_mic_have_gen            = false;
     gpio_put(PIN_SYSTEM_READY, 0);
     enter(SHOT_ANALYSING, STROBE_LIVE_RING_TIMEOUT_US + 5000u);
+    panel_note_test_or_probe();
     s_stage_last_exit_us           = time_us_64();
     if (err_out) *err_out = SHOT_PROBE_OK;
     return true;
@@ -1945,6 +1968,7 @@ bool shot_test_start(const shot_test_req_t *req, shot_result_t *out) {
     s_cur.end = SHOT_END_NONE;
     s_test    = true;
     enter(SHOT_CAM_WAIT, req->timeout_us + CAM_ENGINE_MARGIN_US);
+    panel_note_test_or_probe();
     if (out) *out = s_cur;
     return true;
 
@@ -2328,29 +2352,53 @@ static bool plan_interval_consistent_piv(const strobe_multiframe_cfg_t *mf,
     // pulse count, assignment and width at both ends of the speed interval.
     // The extra chip pulse at v_extra_f1 and the change to fast PIV at v_fast
     // can mask count changes; the 7 m/s boundary changes the straddle gap.
-    float v_extra_f1 = 0.0f, v_fast = 0.0f;
-    strobe_multiframe_crossovers(mf->period_us, &v_extra_f1, &v_fast);
+    // Outdoor Mode uses 1 pulse/frame on f1..fN without those Indoor straddle
+    // discontinuities (its 1-vs-2 pulse f0 transition changes pulse_frame_idx).
     const float lo = ref->speed_lo_mps, hi = ref->speed_hi_mps;
-    if (lo < 7.0f && hi >= 7.0f) return false;
-    // With pair2 enabled the extra f1 pulse is monotonic above 7 m/s.
-    // If the window admits it, a crossing necessarily changes count or
-    // pulse_frame_idx[2] below. If it cannot fit, there is no crossover.
-    if (mf->pair2_us == 0u) {
-        if ((lo < v_extra_f1 && hi >= v_extra_f1) || (lo < v_fast && hi >= v_fast)) {
-            return false;
+    float speeds[4] = { lo, hi };
+    unsigned probes = 2u;
+    if (mf->exposure_mode == (uint8_t)STROBE_PIV_EXP_INDOOR) {
+        float v_extra_f1 = 0.0f, v_fast = 0.0f;
+        strobe_multiframe_crossovers(mf->period_us, &v_extra_f1, &v_fast);
+        if (lo < 7.0f && hi >= 7.0f) return false;
+        // With pair2 enabled the extra f1 pulse is monotonic above 7 m/s.
+        // If the window admits it, a crossing necessarily changes count or
+        // pulse_frame_idx[2] below. If it cannot fit, there is no crossover.
+        if (mf->pair2_us == 0u) {
+            if ((lo < v_extra_f1 && hi >= v_extra_f1) || (lo < v_fast && hi >= v_fast)) {
+                return false;
+            }
         }
+    } else if (lo < 4.0f && hi >= 4.0f && mf->pulse_us != 15u) {
+        // Outdoor pulses are placed relative to frame close. The width
+        // change can move a pulse back inside the FOV at 4 m/s, hiding a
+        // frame-count change between otherwise equivalent endpoints.
+        speeds[probes++] = f32_step_signed(4.0f, -1);
+        speeds[probes++] = 4.0f;
     }
     strobe_frame_plan_t probe_fp;
-    for (unsigned i = 0u; i < 2u; ++i) {
+    for (unsigned i = 0u; i < probes; ++i) {
         const strobe_profile_t *p = &s_iv_probe.profile;
-        if (strobe_plan_multiframe(i ? hi : lo, mf, &s_iv_probe.profile, &probe_fp) != STROBE_PLAN_OK ||
+        if (strobe_plan_multiframe(speeds[i], mf, &s_iv_probe.profile, &probe_fp) != STROBE_PLAN_OK ||
             p->count != s_pat_res.profile.count ||
+            probe_fp.frame_period_us != nom->frame_period_us ||
             memcmp(probe_fp.pulse_frame_idx, nom->pulse_frame_idx, p->count) != 0) return false;
         // PIV uses a uniform width within each train.
         const uint32_t a = p->width_us[0], b = s_pat_res.profile.width_us[0];
         if ((a > b ? a - b : b - a) > s_proto.iv_wdiff_us) return false;
     }
     return true;
+}
+
+// D005: keep LUT as the recorded request, but use SHORT PIV for the entire
+// Outdoor planning decision. In particular, the Indoor LUT putter shortcut
+// must not bypass interval checks or retry a rejected speed on fallback.
+static strobe_pattern_mode_t optical_planning_mode(void) {
+    if (s_cfg.pattern_mode == STROBE_PAT_LUT && s_proto.piv_mode != 0u &&
+        s_proto.piv_exposure_mode == (uint8_t)STROBE_PIV_EXP_OUTDOOR) {
+        return STROBE_PAT_SHORT;
+    }
+    return s_cfg.pattern_mode;
 }
 
 #if defined(__GNUC__)
@@ -2363,7 +2411,7 @@ static bool plan_optical_for_speed(float v_plan, bool check_interval, bool is_cl
     s_cur.frame_plan.bg_frame_index = 0xFFu;
 
     if (s_proto.piv_mode != 0u) {
-        const strobe_pattern_mode_t m = s_cfg.pattern_mode;
+        const strobe_pattern_mode_t m = optical_planning_mode();
         const bool is_lut_putt = (m == STROBE_PAT_LUT &&
                                   v_plan >= s_proto.putter_vmin && v_plan < s_proto.putter_vmax);
         if (m == STROBE_PAT_SHORT || is_lut_putt || m == STROBE_PAT_UPSTREAM) {
@@ -2371,7 +2419,14 @@ static bool plan_optical_for_speed(float v_plan, bool check_interval, bool is_cl
             const bool fixed = (m == STROBE_PAT_UPSTREAM && !is_up_putt);
             const float v_use = (m == STROBE_PAT_UPSTREAM) ? 2.5f : v_plan;
             strobe_frame_plan_t fp;
-            if (!plan_piv_auto(fixed, v_use, &s_pat_res.profile, &fp)) return false;
+            if (!plan_piv_auto(fixed, v_use, &s_pat_res.profile, &fp)) {
+                // A valid optical estimate can be outside the PIV domain.
+                // No interval was certified and no LUT bin was consulted.
+                if (check_interval && s_proto.piv_exposure_mode == (uint8_t)STROBE_PIV_EXP_OUTDOOR) {
+                    s_cur.interval_rejected = true;
+                }
+                return false;
+            }
 
             if (check_interval && !is_lut_putt) {
                 strobe_multiframe_cfg_t mf;
@@ -2397,7 +2452,8 @@ static bool plan_optical_for_speed(float v_plan, bool check_interval, bool is_cl
                 s_cur.lut_flags        = STROBE_LUT_F_OK;
                 s_cur.used_fallback    = false;
                 s_cur.fallback_reason  = (uint8_t)SHOT_FB_NONE;
-                s_cur.profile_executed = (m == STROBE_PAT_SHORT) ? (uint8_t)SHOT_PROF_EXEC_SHORT
+                s_cur.profile_executed = (m == STROBE_PAT_SHORT)
+                    ? (uint8_t)SHOT_PROF_EXEC_SHORT
                     : (is_up_putt ? (uint8_t)SHOT_PROF_EXEC_UPSTREAM_PUTTER
                                   : (uint8_t)SHOT_PROF_EXEC_UPSTREAM_DRIVER);
                 if (is_clip_plan && m == STROBE_PAT_SHORT) {
@@ -2522,9 +2578,10 @@ static void step_analysing(void) {
                 return;
             }
             // Fixed PIV is the same driver schedule as the optical fallback;
-            // retain the requested club separately, except slow-movie putter PIV.
+            // retain the requested club separately. Both fixed and putter
+            // plans carry MOVIE_MODE outdoors, so use the actual planner choice.
             s_cur.profile_executed   = (s_cur.frame_plan.frame_count > 1u &&
-                                        !(s_cur.frame_plan.flags & SHOT_FRAME_F_MOVIE_MODE))
+                                        s_cur.mic_backup_pat != SHOT_MIC_PAT_PUTTER)
                                      ? (uint8_t)SHOT_PROF_EXEC_UPSTREAM_DRIVER
                                      : mic_pat_to_prof_exec(s_cur.mic_backup_pat);
             s_cur.fallback_reason    = is_only ? (uint8_t)SHOT_FB_NONE
@@ -2663,22 +2720,22 @@ static void step_analysing(void) {
             // take the conservative upstream driver fallback.
             if (!is_saturated && !sat_unknown &&
                 s_cur.refined.sat_history == (uint8_t)DETECT_SAT_HIST_KNOWN_CLEAN) {
-                if (s_cfg.pattern_mode == STROBE_PAT_LUT && s_cur.refined.speed_valid) {
+                const strobe_pattern_mode_t m = optical_planning_mode();
+                if (m == STROBE_PAT_LUT && s_cur.refined.speed_valid) {
                     low_putt = (s_cur.refined.speed_mps >= s_proto.putter_vmin &&
                                 s_cur.refined.speed_mps < s_proto.putter_vmax);
                     if (low_putt) v_cmp_putt = s_cur.refined.speed_mps;
-                } else if ((s_cfg.pattern_mode == STROBE_PAT_LUT ||
-                            s_cfg.pattern_mode == STROBE_PAT_SHORT) &&
+                } else if ((m == STROBE_PAT_LUT || m == STROBE_PAT_SHORT) &&
                            !s_cur.refined.speed_valid &&
                            (s_cur.refined.quality & (DQ_NO_ADC | DQ_RING_LAPPED)) == 0u) {
                     const bool win_clip = (s_cur.refined.quality & DQ_WINDOW_CLIP) != 0u;
                     const bool short_slow = (!win_clip &&
-                                             s_cfg.pattern_mode == STROBE_PAT_SHORT &&
+                                             m == STROBE_PAT_SHORT &&
                                              s_cur.det_ev.cmp_transit_us >= 5000u);
                     const float path_mm = detect_path_mm();
                     const bool short_cmp_piv = (!win_clip && !short_slow &&
                                                 s_proto.piv_mode != 0u &&
-                                                s_cfg.pattern_mode == STROBE_PAT_SHORT &&
+                                                m == STROBE_PAT_SHORT &&
                                                 s_cur.det_ev.cmp_transit_us >= 750u &&
                                                 s_cur.det_ev.cmp_transit_us < 5000u &&
                                                 path_mm > 0.0f);
@@ -3424,6 +3481,9 @@ static void sup_terminate(shot_sup_term_t reason) {
                     s_have_last_shot_end = true;
                 }
             }
+            // Active-session CANCEL bypasses the legacy wildcard abort.
+            // Normal completion reaches sup_terminate already in IDLE.
+            if (reason == SHOT_SUP_TERM_CANCELLED_BY_OWNER) panel_clear_shot_trigger();
             release_shot_hw_idle_nb();
             s_test = false;
         } else {
@@ -3734,6 +3794,9 @@ void shot_step(void) {
             s_armed_hpf = HPF_TRACK;
             s_armed_ring_gen = 0u;
             s_idle_mic_have_gen = false;
+            // A live OFF during optical settling disarms here, before a
+            // subsequent shot disarm (now an IDLE no-op) can clear the ring.
+            panel_clear_shot_trigger();
             enter(SHOT_IDLE, 0u);
             break;
         }
@@ -4543,6 +4606,7 @@ shot_sup_err_t shot_sup_cancel(uint8_t ext_ver, uint32_t boot_id, uint32_t sup_i
             if (power_rails_ready()) detect_hpf_set(HPF_TRACK);
             if (s_shot_live) strobe_live_set_shot_armed(false);
             s_shot_live = false;
+            panel_clear_shot_trigger();
             enter(SHOT_IDLE, 0u);
         } else {
             (void)shot_arm(false);

@@ -69,6 +69,22 @@ std::string GsHttpClient::FetchConfig() {
     }
 }
 
+std::string GsHttpClient::GetInternalJson(const std::string& path) {
+    try {
+        httplib::Client cli(host_, port_);
+        cli.set_connection_timeout(1);
+        cli.set_read_timeout(1);
+
+        auto res = cli.Get(path, BuildInternalAuthHeaders());
+        if (!res || res->status != 200) {
+            return "";
+        }
+        return res->body;
+    } catch (const std::exception&) {
+        return "";
+    }
+}
+
 std::string GsHttpClient::PostResult(const std::string& json_body) {
     try {
         httplib::Client cli(host_, port_);

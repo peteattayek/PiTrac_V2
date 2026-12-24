@@ -275,6 +275,9 @@ pstate_t power_fsm_state(void) { return g_rails ? PS_RUNNING : PS_STANDBY; }
 const char *power_state_name(pstate_t s) { return s == PS_RUNNING ? "RUNNING" : "STANDBY"; }
 void panel_update(void) {}
 void panel_onboard_update(void) {}
+void panel_notify_shot_triggered(void) {}
+void panel_note_test_or_probe(void) {}
+void panel_clear_shot_trigger(void) {}
 absolute_time_t make_timeout_time_ms(uint32_t ms) { return g_now_us + (uint64_t)ms * 1000u; }
 int64_t absolute_time_diff_us(absolute_time_t from, absolute_time_t to) { return (int64_t)to - (int64_t)from; }
 typedef struct { uint32_t ctrl; } mock_wd_t;
@@ -1634,7 +1637,7 @@ static bool v172_cli_mic_backup_probe_and_live_allowlist(void) {
 static bool v173_cli_params_patterns_custom_and_guards(void) {
     boot_all();
 
-    // 1. `shot param` & `shot param list` print all 47 key=val entries (36 + 8 piv_* + 3 mic_*).
+    // 1. `shot param` & `shot param list` print all 50 key=val entries (36 + 8 piv_* + 3 outdoor + 3 mic_*).
     run_cli("shot param");
     CHECK(strstr(g_out, "x_exit_mm=36.30") != NULL);
     CHECK(strstr(g_out, "blocked_max_us=80000") != NULL);
@@ -1643,7 +1646,10 @@ static bool v173_cli_params_patterns_custom_and_guards(void) {
     CHECK(strstr(g_out, "piv_mode=1") != NULL);
     CHECK(strstr(g_out, "piv_period_us=11500") != NULL);
     CHECK(strstr(g_out, "piv_pair2_us=0") != NULL);
-    CHECK(shot_param_count() == 47u);
+    CHECK(strstr(g_out, "piv_exposure_mode=indoor") != NULL);
+    CHECK(strstr(g_out, "piv_outdoor_hold_us=120") != NULL);
+    CHECK(strstr(g_out, "piv_outdoor_max_hold0_us=1500") != NULL);
+    CHECK(shot_param_count() == 50u);
 
     // 1b. `shot pat piv [on|off]` friendly toggle and status!
     run_cli("shot pat piv");
@@ -1681,6 +1687,16 @@ static bool v173_cli_params_patterns_custom_and_guards(void) {
             snprintf(cmd, sizeof cmd, "shot param %s driver", d->name);
             run_cli(cmd);
             CHECK(strstr(g_out, "updated") != NULL && shot_proto()->upstream_kind == STROBE_UPSTREAM_DRIVER);
+            snprintf(cmd, sizeof cmd, "shot param %s 0", d->name);
+            run_cli(cmd);
+            CHECK(strstr(g_out, "ERR:") != NULL);
+        } else if (d->type == SHOT_PT_PIV_EXP) {
+            snprintf(cmd, sizeof cmd, "shot param %s outdoor", d->name);
+            run_cli(cmd);
+            CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_exposure_mode == STROBE_PIV_EXP_OUTDOOR);
+            snprintf(cmd, sizeof cmd, "shot param %s indoor", d->name);
+            run_cli(cmd);
+            CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_exposure_mode == STROBE_PIV_EXP_INDOOR);
             snprintf(cmd, sizeof cmd, "shot param %s 0", d->name);
             run_cli(cmd);
             CHECK(strstr(g_out, "ERR:") != NULL);
@@ -1733,6 +1749,10 @@ static bool v173_cli_params_patterns_custom_and_guards(void) {
             run_cli(cmd);
             CHECK(strstr(g_out, "ERR:") != NULL && memcmp(&snap_hi, shot_proto(), sizeof snap_hi) == 0);
 
+            if (strcmp(d->name, "piv_outdoor_max_hold0_us") == 0) {
+                run_cli("shot param piv_outdoor_hold_us 110");
+                CHECK(strstr(g_out, "updated") != NULL);
+            }
             snprintf(cmd, sizeof cmd, "shot param %s %lu", d->name, (unsigned long)(uint32_t)d->lo);
             run_cli(cmd);
             CHECK(strstr(g_out, "updated") != NULL);
@@ -2244,6 +2264,81 @@ static bool v185_cli_mic_stalta_and_piv_pair2(void) {
     return true;
 }
 
+// 1.86: Outdoor Shutter Mode CLI contract (`shot pat piv_exposure_mode`,
+// `piv_outdoor_hold_us`, `piv_outdoor_max_hold0_us`, exact `shot pat piv`
+// readback, paired invariant, `probe_hold_us` 100 us floor, live allowlist,
+// and armed refusal).
+static bool v186_cli_outdoor_shutter_params_and_guards(void) {
+    boot_all();
+
+    // 1. Default `shot pat piv` readback includes exp=indoor out_hold=120 out_h0=1500.
+    run_cli("shot pat piv");
+    CHECK(strstr(g_out, "piv      : on (gap=100 period=11500 bg=1 fov=340 max=12 w=10 pair2=0 exp=indoor out_hold=120 out_h0=1500)") != NULL);
+
+    // 2. `shot pat piv_exposure_mode indoor|outdoor` exact readback + invalid token rejection.
+    run_cli("shot pat piv_exposure_mode outdoor");
+    CHECK(strstr(g_out, "shot param updated (runtime-only): piv_exposure_mode=outdoor") != NULL);
+    CHECK(shot_proto()->piv_exposure_mode == (uint8_t)STROBE_PIV_EXP_OUTDOOR);
+
+    run_cli("shot pat piv_exposure_mode sunlight");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_proto()->piv_exposure_mode == (uint8_t)STROBE_PIV_EXP_OUTDOOR);
+
+    // 3. `piv_outdoor_hold_us` [110..500] and `piv_outdoor_max_hold0_us` [110..2500] + paired invariant.
+    run_cli("shot pat piv_outdoor_hold_us 109");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_proto()->piv_outdoor_hold_us == 120u);
+    run_cli("shot pat piv_outdoor_hold_us 501");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_proto()->piv_outdoor_hold_us == 120u);
+    run_cli("shot pat piv_outdoor_hold_us 150");
+    CHECK(strstr(g_out, "shot param updated (runtime-only): piv_outdoor_hold_us=150") != NULL);
+    CHECK(shot_proto()->piv_outdoor_hold_us == 150u);
+
+    // Paired invariant: piv_outdoor_max_hold0_us < piv_outdoor_hold_us refused cleanly.
+    run_cli("shot pat piv_outdoor_max_hold0_us 149");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_proto()->piv_outdoor_max_hold0_us == 1500u);
+    run_cli("shot pat piv_outdoor_max_hold0_us 150");
+    CHECK(strstr(g_out, "shot param updated (runtime-only): piv_outdoor_max_hold0_us=150") != NULL);
+    // Raising piv_outdoor_hold_us above piv_outdoor_max_hold0_us also violates paired invariant.
+    run_cli("shot pat piv_outdoor_hold_us 151");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_proto()->piv_outdoor_hold_us == 150u);
+
+    run_cli("shot pat piv_outdoor_max_hold0_us 1800");
+    CHECK(strstr(g_out, "shot param updated (runtime-only): piv_outdoor_max_hold0_us=1800") != NULL);
+    run_cli("shot pat piv");
+    CHECK(strstr(g_out, "exp=outdoor out_hold=150 out_h0=1800)") != NULL);
+
+    // 4. `probe_hold_us` floor lowered to 100 us (99 refused, 100 accepted).
+    run_cli("shot param probe_hold_us 99");
+    CHECK(strstr(g_out, "ERR:") != NULL && shot_proto()->probe_hold_us == 1500u);
+    run_cli("shot param probe_hold_us 100");
+    CHECK(strstr(g_out, "shot param updated (runtime-only): probe_hold_us=100") != NULL &&
+          shot_proto()->probe_hold_us == 100u);
+
+    // 5. All new commands allowed while live strobe mode is armed (when SHOT_IDLE).
+    char *av_exp[] = { "shot", "pat", "piv_exposure_mode", "outdoor" };
+    char *av_h[]   = { "shot", "pat", "piv_outdoor_hold_us", "120" };
+    char *av_h0[]  = { "shot", "pat", "piv_outdoor_max_hold0_us", "1500" };
+    char *av_piv[] = { "shot", "pat", "piv" };
+    CHECK(allowed_while_live(4, av_exp));
+    CHECK(allowed_while_live(4, av_h));
+    CHECK(allowed_while_live(4, av_h0));
+    CHECK(allowed_while_live(3, av_piv));
+
+    // 6. Refused when shot_state() != SHOT_IDLE.
+    run_cli("beam duty 10");
+    run_cli("beam on");
+    CHECK(shot_arm(true) && shot_state() == SHOT_ARMED);
+    run_cli("shot pat piv_exposure_mode indoor");
+    CHECK(strstr(g_out, "REFUSED:") != NULL &&
+          shot_proto()->piv_exposure_mode == (uint8_t)STROBE_PIV_EXP_OUTDOOR);
+    CHECK(shot_arm(false) && shot_state() == SHOT_IDLE);
+    run_cli("beam off");
+
+    run_cli("shot pat piv_exposure_mode indoor");
+    CHECK(strstr(g_out, "shot param updated (runtime-only): piv_exposure_mode=indoor") != NULL &&
+          shot_proto()->piv_exposure_mode == (uint8_t)STROBE_PIV_EXP_INDOOR);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -2270,6 +2365,7 @@ int main(int argc, char **argv) {
         TEST(v180_cli_dry_frame_args),
         TEST(v185_cli_mic_stalta_and_piv_pair2),
         TEST(v185_cli_ready_pin_stays_low),
+        TEST(v186_cli_outdoor_shutter_params_and_guards),
 #undef TEST
     };
     if (argc == 2) {

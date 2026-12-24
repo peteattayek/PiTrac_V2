@@ -7,7 +7,7 @@
 //   - src/strobe.c (real)
 //   - src/camera.c (real)
 //   - src/power_fsm.c (real UNCHANGED)
-//   - src/service.c (real)
+//   - src/service.c, src/panel.c (real, with panel hook counters below)
 //   - src/strobe_live.c, src/strobe_plan.c, src/strobe_profile.c, src/strobe_lut.c
 //   - src/cam_plan.c, src/detect_shot.c, src/telemetry.c
 //   - src/link_proto.c, src/link_frame.c
@@ -1235,11 +1235,12 @@ bool adc_ring_snapshot(adc_ring_snap_t *s) {
     return true;
 }
 
-// PWM (gate DAC)
+// PWM (gate DAC and power-button ring)
 uint       pwm_gpio_to_slice_num(uint pin) { return (pin >> 1) & 7u; }
 uint       pwm_gpio_to_channel(uint pin)   { return pin & 1u; }
 pwm_config pwm_get_default_config(void)    { pwm_config c = {0, 0, 0}; return c; }
 void       pwm_config_set_wrap(pwm_config *c, uint16_t wrap) { c->top = wrap; }
+void       pwm_config_set_clkdiv(pwm_config *c, float div) { c->div = (uint32_t)div; }
 void       pwm_config_set_clkdiv_int(pwm_config *c, uint div) { c->div = div; }
 void       pwm_init(uint slice, const pwm_config *c, bool start) {
     pwm_hw->slice[slice].top = c->top;
@@ -1283,7 +1284,7 @@ void cam_handshake_program_init(PIO pio, uint sm, uint offset, uint trig, uint s
     (void)pio; (void)sm; (void)offset; (void)trig; (void)s0; (void)s1;
 }
 
-// Board module stubs (beam, detect, safe_state, panel, link/fwu)
+// Board module stubs (beam, detect, safe_state, link/fwu)
 fault_t  fault_current(void) { return g_fault; }
 uint32_t fault_generation(void) { return g_fault_gen; }
 void     fault_raise(fault_t f) { if (g_fault == FAULT_NONE) { g_fault = f; g_fault_gen++; } }
@@ -1299,15 +1300,45 @@ void     safe_state_all_off(void) {
     gpio_put(PIN_IRQ_OUT, 0);
 }
 void     pi_link_uart_enable(bool on) { (void)on; }
+
+// Keep the staircase simulator and count shot.c calls, but drive the real
+// panel on every service pass: polling can latch even with zero notify calls.
+#define panel_onboard_update        panel_onboard_update_impl
+#define panel_notify_shot_triggered panel_notify_shot_triggered_impl
+#define panel_clear_shot_trigger    panel_clear_shot_trigger_impl
+void panel_clear_shot_trigger_impl(void);
+#include "../src/panel.c"
+#undef panel_clear_shot_trigger
+#undef panel_notify_shot_triggered
+#undef panel_onboard_update
+
 static uint32_t g_staircase_auto_dur_us = 32u;
 void     panel_onboard_update(void) {
+    panel_onboard_update_impl();
     if (g_staircase_auto_irq0 && g_sm[0][0].enabled && !g_irq[0][0]) {
         g_wave_fire_us = g_now_us;
         sim_advance_us(g_staircase_auto_dur_us);
         g_irq[0][0] = true;
     }
 }
-void     panel_update(void) {}
+static uint32_t g_panel_trig_notify_count = 0u;
+static uint32_t g_panel_trig_clear_count  = 0u;
+void panel_notify_shot_triggered(void) {
+    g_panel_trig_notify_count++;
+    panel_notify_shot_triggered_impl();
+}
+void panel_clear_shot_trigger(void) {
+    g_panel_trig_clear_count++;
+    panel_clear_shot_trigger_impl();
+}
+static uint16_t ring_pwm(void) { return (uint16_t)(g_pwm.slice[5].cc >> 16); } // GPIO11 = 5B
+
+static bool ring_is_breathing(void) {
+    const uint32_t phase = (uint32_t)(g_now_us / 1000u) % 2500u;
+    const uint32_t ramp = (phase < 1250u) ? phase : (2500u - phase);
+    return ring_pwm() == (ramp * 100u / 1250u) * 10u;
+}
+
 static pitrac_cfg_t g_cfg_ram;
 const pitrac_cfg_t *cfg(void) { return &g_cfg_ram; }
 pitrac_cfg_t       *cfg_mut(void) { return &g_cfg_ram; }
@@ -1619,6 +1650,7 @@ static void reset_all(bool pi_present) {
     adc_engine_set_mode(ADC_MODE_IDLE);
     sim_advance_us(1000u);
     power_fsm_init();
+    panel_init();
     strobe_init();
     camera_init();
     shot_init();
@@ -2558,7 +2590,9 @@ static bool wp5_f8_settling_phase_and_unwind(void) {
     CHECK(!detect_armed() && gpio_get_out_level(PIN_SYSTEM_READY));
 
     // (b) Clean unwind on Pi drop mid-settle!
+    const uint32_t before_disarm = g_panel_trig_clear_count;
     CHECK(shot_arm(false) && shot_state() == SHOT_IDLE);
+    CHECK(g_panel_trig_clear_count == before_disarm + 1u);
     CHECK(shot_last_disarm()->reason == SHOT_DISARM_USER);
     CHECK(shot_arm_live() && shot_state() == SHOT_SETTLING);
     sim_advance_us(15000u);
@@ -2579,6 +2613,17 @@ static bool wp5_f8_settling_phase_and_unwind(void) {
     CHECK(shot_state() == SHOT_IDLE && !beam_enabled() && !detect_armed());
     CHECK(adc_engine_mode() == ADC_MODE_IDLE && strobe_live_armed());
     CHECK(shot_last_disarm()->reason == SHOT_DISARM_USER);
+
+    // (d) boardd can stop LIVE first, then issue shot disarm after the
+    // sequencer has already left SETTLING. It is the first stop that matters.
+    panel_notify_shot_triggered();
+    CHECK(shot_arm_live() && shot_state() == SHOT_SETTLING);
+    const uint32_t before_stop = g_panel_trig_clear_count;
+    strobe_live_disarm();
+    pitrac_service();
+    CHECK(shot_state() == SHOT_IDLE && shot_last_disarm()->reason == SHOT_DISARM_SETTLE_HOLD_LOST);
+    CHECK(shot_arm(false) && g_panel_trig_clear_count == before_stop + 1u);
+    CHECK(ring_is_breathing());
     return true;
 }
 
@@ -12166,6 +12211,7 @@ static bool v174_scope_b_supervised_oneshot_fault_injection(void) {
         }
     }
     CHECK(shot_state() == SHOT_ARMED);
+    const uint32_t before_completion = g_panel_trig_clear_count;
     inject_ball_pass(30.0f);
     pitrac_service();
     CHECK(pump_ring_wait_to_cam_wait());
@@ -12182,6 +12228,7 @@ static bool v174_scope_b_supervised_oneshot_fault_injection(void) {
           shot_state() == SHOT_IDLE && !gpio_get_out_level(PIN_SYSTEM_READY));
     CHECK(link_proto_handle(LINK_SUP_STATUS, NULL, 0u, rsp, sizeof rsp) == LINK_SUP_STATUS_BYTES);
     CHECK(rsp[14] == SHOT_SUP_TERMINAL && rsp[17] == SHOT_SUP_TERM_SHOT_COMPLETED);
+    CHECK(g_panel_trig_clear_count == before_completion && ring_pwm() == 0u);
     CHECK((rsp[18] & SHOT_SUP_AF_AUTH_ACTIVE) == 0u && (rsp[18] & SHOT_SUP_AF_SAFE_OFF_PROVEN) == 0u);
     CHECK((u16_le(&rsp[19]) & SHOT_SUP_HW_STROBE_GATE_NZ) != 0u); // honest RC discharge!
     sim_advance_us((uint64_t)DAC_SETTLE_MS * 1000u + 1000u);
@@ -12318,15 +12365,18 @@ static bool v174_scope_b_supervised_oneshot_fault_injection(void) {
     inject_ball_pass(30.0f); pitrac_service();
     CHECK(pump_ring_wait_to_cam_wait());
     CHECK(shot_state() == SHOT_CAM_WAIT && shot_busy());
+    const uint32_t before_cancel = g_panel_trig_clear_count;
     req[0] = LINK_SUP_OP_CANCEL; req[1] = 1u; put32_le(&req[2], 0x5A17C001u); put32_le(&req[6], sup6);
     CHECK(link_proto_handle(LINK_SUP_CTL, req, LINK_SUP_SIMPLE_REQ_BYTES, rsp, sizeof rsp) == LINK_SUP_CTL_RSP_BYTES);
     CHECK(rsp[0] == SHOT_SUP_OK && rsp[1] == SHOT_SUP_OUT_ACCEPTED &&
           rsp[15] == SHOT_SUP_TERMINAL && rsp[18] == SHOT_SUP_TERM_CANCELLED_BY_OWNER);
     CHECK(shot_state() == SHOT_IDLE && !shot_busy() && !strobe_live_armed() && !beam_enabled());
+    CHECK(g_panel_trig_clear_count == before_cancel + 1u);
     CHECK(shot_last_ref() && shot_last_ref()->profile_executed == SHOT_PROF_EXEC_NONE);
     CHECK(shot_last_stage_timing() && shot_last_stage_timing()->seq == shot_last_ref()->seq &&
           shot_last_stage_timing()->refine_us == 37u);
     for (int i = 0; i < 5; i++) { sim_advance_us(5000u); pitrac_service(); }
+    CHECK(ring_is_breathing());
     CHECK(link_proto_handle(LINK_SUP_STATUS, NULL, 0u, rsp, sizeof rsp) == LINK_SUP_STATUS_BYTES);
     CHECK((rsp[18] & SHOT_SUP_AF_SAFE_OFF_PROVEN) != 0u);
 
@@ -14345,9 +14395,14 @@ static bool v180_piv_interval_and_launch(void) {
     return true;
 }
 
-static bool v180_mic_backup_fixed(void) {
+static bool mic_backup_fixed(bool outdoor) {
     g_legacy_1frame = false;
     reset_all(true);
+    strobe_multiframe_cfg_t mf; strobe_multiframe_cfg_default(&mf);
+    if (outdoor) {
+        mf.exposure_mode = STROBE_PIV_EXP_OUTDOOR;
+        CHECK(shot_param_set_u32(shot_param_find("piv_exposure_mode"), mf.exposure_mode) == SHOT_PARAM_OK);
+    }
     CHECK(arm_and_prove_live_gate(93u));
     shot_runtime_cfg_t rt;
     shot_get_runtime_cfg(&rt);
@@ -14365,8 +14420,7 @@ static bool v180_mic_backup_fixed(void) {
         pitrac_service();
     }
     CHECK(pump_ring_wait_to_cam_wait());
-    CHECK(camera_last()->plan.frame_count == 3u);
-    strobe_multiframe_cfg_t mf; strobe_multiframe_cfg_default(&mf);
+    CHECK(camera_last()->plan.frame_count == (outdoor ? 4u : 3u));
     strobe_profile_t prof;
     strobe_frame_plan_t fp;
     CHECK(strobe_plan_multiframe_fixed(&mf, &prof, &fp) == STROBE_PLAN_OK);
@@ -14374,10 +14428,18 @@ static bool v180_mic_backup_fixed(void) {
     CHECK(complete_live_profile_from_cam_wait(&prof, WAVE_HEALTHY));
     const shot_result_t *r = shot_last_ref();
     CHECK(r && r->end == SHOT_END_FIRED && r->mic_backup_triggered && r->first_delay_us >= 80u);
-    CHECK(r->profile_requested == SHOT_PROF_REQ_MIC_IRON &&
-          r->profile_executed == SHOT_PROF_EXEC_UPSTREAM_DRIVER &&
-          r->pulses_fired == 5u && r->frame_plan.bg_frame_index == 2u);
+    CHECK(r->profile_requested == SHOT_PROF_REQ_MIC_IRON);
+    CHECK(r->pulses_fired == (outdoor ? 4u : 5u) && r->frame_plan.bg_frame_index == (outdoor ? 3u : 2u));
+    CHECK(r->profile_executed == SHOT_PROF_EXEC_UPSTREAM_DRIVER);
     return true;
+}
+
+static bool v180_mic_backup_fixed(void) {
+    return mic_backup_fixed(false);
+}
+
+static bool v186_outdoor_mic_backup_fixed(void) {
+    return mic_backup_fixed(true);
 }
 
 // Drive the register model with the actual four-deep PIO1 FIFO. Step the
@@ -14437,7 +14499,10 @@ static bool v180_movie_from_cam_wait(const strobe_profile_t *prof, const strobe_
                 const uint32_t prev = tail.out_level;
                 pio_sim_step(&tail);
                 if (tail.out_level) {
-                    CHECK(trigger.level && cam.cycle >= opened + 80u * 150u);
+                    const uint64_t min_open =
+                        (shot_proto()->piv_exposure_mode == (uint8_t)STROBE_PIV_EXP_OUTDOOR)
+                        ? (uint64_t)STROBE_PIV_OUTDOOR_OPEN_PAD_US : 80u;
+                    CHECK(trigger.level && cam.cycle >= opened + min_open * 150u);
                     if (!prev) {
                         CHECK(pulse < prof->count && frames == fp->pulse_frame_idx[pulse] + 1u);
                         pulse++;
@@ -15596,6 +15661,310 @@ static bool v185_fw2_piv_pair2_wire_and_interval(void) {
     return true;
 }
 
+// 1.86: Outdoor Shutter Mode end-to-end live sequencer checks:
+//   - STROBE_PAT_LUT + piv_mode=1 + outdoor NEVER emits a 42-45 ms 1-frame LUT
+//     burst (routes to multi-frame Outdoor with hold_rest_us == 120 and exact
+//     LINK_SHOT_FRAMES 0x0B wire values);
+//   - STROBE_PAT_LUT + piv_mode=1 + indoor preserves 1-frame compiled LUT bin;
+//   - piv_outdoor_max_hold0_us < piv_outdoor_hold_us returns SHOT_PARAM_ERR_PAIRED;
+//   - shot_probe_start(15) clamps hold0_us to 120 us in Outdoor Mode (1500 us Indoor);
+//   - Outdoor MIC_ONLY putt_12f at 7550 us widens to 8350 us (11+1 frames, zero dark holes).
+static bool v186_outdoor_lut_guard_probe_clamp_and_wire(void) {
+    reset_all(true);
+    g_path_mm = 37.0f;
+    CHECK(arm_and_prove_live_gate(93u));
+
+    // 1. Paired invariant: piv_outdoor_max_hold0_us < piv_outdoor_hold_us -> SHOT_PARAM_ERR_PAIRED.
+    CHECK(shot_param_set_u32(shot_param_find("piv_outdoor_hold_us"), 200u) == SHOT_PARAM_OK);
+    CHECK(shot_param_set_u32(shot_param_find("piv_outdoor_max_hold0_us"), 199u) == SHOT_PARAM_ERR_PAIRED);
+    CHECK(shot_proto()->piv_outdoor_max_hold0_us == STROBE_PIV_OUTDOOR_MAX_HOLD0_DEF_US);
+    CHECK(shot_param_set_u32(shot_param_find("piv_outdoor_hold_us"), 120u) == SHOT_PARAM_OK);
+
+    // 2. shot_probe_start(15) in Indoor Mode -> hold0_us == 1500 us.
+    shot_probe_err_t perr = SHOT_PROBE_OK;
+    CHECK(shot_probe_start(15u, &perr, NULL) && perr == SHOT_PROBE_OK);
+    CHECK(pump_ring_wait_to_cam_wait());
+    {
+        strobe_profile_t p1;
+        memset(&p1, 0, sizeof p1);
+        p1.count = 1u; p1.width_us[0] = 15u; strobe_profile_finalize(&p1);
+        CHECK(complete_live_short_burst_from_cam_wait(&p1));
+    }
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r && r->end == SHOT_END_FIRED && r->probe);
+    CHECK(r->frame_plan.hold0_us == 1500u && r->cam_req.hold_us == 1500u);
+
+    // 3. shot_probe_start(15) in Outdoor Mode -> clamped to piv_outdoor_hold_us (120 us)!
+    CHECK(shot_param_set_u32(shot_param_find("piv_exposure_mode"), STROBE_PIV_EXP_OUTDOOR) == SHOT_PARAM_OK);
+    sim_advance_us(1600000u);
+    CHECK(shot_probe_start(15u, &perr, NULL) && perr == SHOT_PROBE_OK);
+    CHECK(pump_ring_wait_to_cam_wait());
+    {
+        strobe_profile_t p1;
+        memset(&p1, 0, sizeof p1);
+        p1.count = 1u; p1.width_us[0] = 15u; strobe_profile_finalize(&p1);
+        CHECK(complete_live_short_burst_from_cam_wait(&p1));
+    }
+    r = shot_last_ref();
+    CHECK(r && r->end == SHOT_END_FIRED && r->probe);
+    CHECK(r->frame_plan.hold0_us == 120u && r->cam_req.hold_us == 120u);
+
+    // Explicit probe_hold_us = 100 us (< outdoor_hold_us) stays 100 us in Outdoor Mode.
+    CHECK(shot_param_set_u32(shot_param_find("probe_hold_us"), 100u) == SHOT_PARAM_OK);
+    sim_advance_us(1600000u);
+    CHECK(shot_probe_start(15u, &perr, NULL) && perr == SHOT_PROBE_OK);
+    CHECK(pump_ring_wait_to_cam_wait());
+    {
+        strobe_profile_t p1;
+        memset(&p1, 0, sizeof p1);
+        p1.count = 1u; p1.width_us[0] = 15u; strobe_profile_finalize(&p1);
+        CHECK(complete_live_short_burst_from_cam_wait(&p1));
+    }
+    r = shot_last_ref();
+    CHECK(r && r->end == SHOT_END_FIRED && r->probe && r->frame_plan.hold0_us == 100u);
+    CHECK(shot_param_set_u32(shot_param_find("probe_hold_us"), SHOT_PROBE_CAM_HOLD_US) == SHOT_PARAM_OK);
+
+    // 4. Outdoor LUT guard (D005): mode == STROBE_PAT_LUT + piv_mode=1 + outdoor at 40 m/s
+    //    MUST route to multi-frame Outdoor (3 frames, hold_rest_us == 120, gap == 8230),
+    //    NEVER 1-frame 45 ms LUT! Also verify shot.c panel trigger/disarm hooks.
+    CHECK(shot_param_set_u32(shot_param_find("piv_period_us"), 8350u) == SHOT_PARAM_OK);
+    shot_cfg_t cfg = *shot_cfg();
+    cfg.pattern_mode = STROBE_PAT_LUT;
+    shot_set_cfg(&cfg);
+    sim_advance_us(150000u);
+    CHECK(arm_live_and_settle());
+    const uint32_t trig_before = g_panel_trig_notify_count;
+    inject_ball_pass_ex(40.0f, 1800.0);
+    pitrac_service();
+    CHECK(g_panel_trig_notify_count == trig_before + 1u);
+    CHECK(pump_ring_wait_to_cam_wait());
+
+    strobe_multiframe_cfg_t mf;
+    strobe_multiframe_cfg_default(&mf);
+    mf.exposure_mode = (uint8_t)STROBE_PIV_EXP_OUTDOOR;
+    mf.period_us     = 8350u;
+    strobe_profile_t exp_prof;
+    strobe_frame_plan_t exp_fp;
+    CHECK(strobe_plan_multiframe(40.0f, &mf, &exp_prof, &exp_fp) == STROBE_PLAN_OK);
+    g_sm[1][0].tx = 0u;
+    CHECK(complete_live_profile_from_cam_wait(&exp_prof, WAVE_HEALTHY));
+
+    r = shot_last_ref();
+    CHECK(r && r->end == SHOT_END_FIRED && !r->interval_rejected);
+    CHECK(r->frame_plan.frame_count == 3u && r->frame_plan.strobe_frames == 2u &&
+          r->frame_plan.bg_frame_index == 2u);
+    CHECK(r->frame_plan.hold_rest_us == 120u && r->frame_plan.frame_gap_us == 8230u &&
+          r->frame_plan.frame_period_us == 8350u && r->frame_plan.hold0_us <= 1500u);
+    CHECK(r->profile.count == 3u && r->frame_plan.pulse_frame_idx[0] == 0u &&
+          r->frame_plan.pulse_frame_idx[1] == 0u && r->frame_plan.pulse_frame_idx[2] == 1u);
+
+    // Check LINK_SHOT_FRAMES (0x0B) wire encoding for Outdoor Mode!
+    uint8_t rsp[LINK_MAX_PAYLOAD];
+    const size_t n_fr = link_proto_handle(LINK_SHOT_FRAMES, NULL, 0u, rsp, sizeof rsp);
+    CHECK(n_fr == LINK_SHOT_FRAMES_BYTES);
+    CHECK(rsp[10] == 3u && rsp[11] == 2u && rsp[13] == 3u);
+    CHECK((uint16_t)(rsp[14] | ((uint16_t)rsp[15] << 8)) == 8230u);
+    CHECK((uint16_t)(rsp[16] | ((uint16_t)rsp[17] << 8)) == 8350u);
+    CHECK(u32_le(&rsp[26]) == r->frame_plan.hold0_us);
+    CHECK(u32_le(&rsp[30]) == 120u);
+    CHECK(rsp[34] == 2u);
+
+    // 5. Indoor regression check: same STROBE_PAT_LUT + piv_mode=1 + indoor at 40 m/s
+    //    still executes compiled 1-frame LUT bin 40 (5 pulses, frame_count == 1).
+    CHECK(shot_param_set_u32(shot_param_find("piv_exposure_mode"), STROBE_PIV_EXP_INDOOR) == SHOT_PARAM_OK);
+    sim_advance_us(150000u);
+    CHECK(arm_live_and_settle());
+    inject_ball_pass_ex(40.0f, 1800.0);
+    pitrac_service();
+    CHECK(pump_ring_wait_to_cam_wait());
+    {
+        strobe_pattern_cfg_t lcfg;
+        strobe_pattern_result_t lres;
+        shot_fill_pattern_cfg(&lcfg, STROBE_PAT_LUT);
+        CHECK(strobe_build_pattern(&lcfg, 40.0f, &lres) == STROBE_PLAN_OK);
+        CHECK(complete_live_profile_from_cam_wait(&lres.profile, WAVE_HEALTHY));
+    }
+    r = shot_last_ref();
+    CHECK(r && r->end == SHOT_END_FIRED && !r->used_fallback && r->lut_bin == 40u);
+    CHECK(r->frame_plan.frame_count == 1u && r->profile.count == 5u);
+
+    // 6. Outdoor MIC_ONLY putt_12f at 7550 us widens cleanly to 8350 us (11+1 frames,
+    //    hold0 = 666 us, hold_rest = 120 us, gap = 8230 us, zero dark holes!).
+    reset_all(true);
+    beam_enable(false);
+    CHECK(shot_param_set_u32(shot_param_find("piv_exposure_mode"), STROBE_PIV_EXP_OUTDOOR) == SHOT_PARAM_OK);
+    CHECK(shot_param_set_u32(shot_param_find("piv_period_us"), 7550u) == SHOT_PARAM_OK);
+    {
+        shot_runtime_cfg_t rt;
+        shot_get_runtime_cfg(&rt);
+        rt.mic_mode       = SHOT_MIC_ONLY;
+        rt.mic_backup_pat = SHOT_MIC_PAT_PUTTER;
+        shot_set_runtime_cfg(&rt);
+    }
+    g_v185_click_amp = 0u;
+    g_armed_ch7_fn   = synth_v185_stalta_ch7;
+    sim_advance_us(150000u);
+    pitrac_service();
+    CHECK(arm_and_prove_live_gate(93u));
+    CHECK(shot_arm_live() && shot_state() == SHOT_SETTLING);
+    for (int i = 0; i < 270 && shot_state() == SHOT_SETTLING; i++) {
+        sim_advance_us(1000u);
+        pitrac_service();
+    }
+    CHECK(shot_state() == SHOT_ARMED);
+    g_v185_click_t0_us = g_ring_sim_us + 200u;
+    g_v185_click_amp   = 76u;
+    for (int i = 0; i < 20 && shot_state() == SHOT_ARMED; i++) {
+        sim_advance_us(504u);
+        pitrac_service();
+    }
+    CHECK(shot_state() != SHOT_ARMED);
+    CHECK(pump_ring_wait_to_cam_wait());
+
+    strobe_multiframe_cfg_default(&mf);
+    mf.exposure_mode = (uint8_t)STROBE_PIV_EXP_OUTDOOR;
+    mf.period_us     = 7550u;
+    CHECK(strobe_plan_multiframe_putter(&mf, &exp_prof, &exp_fp) == STROBE_PLAN_OK);
+    CHECK(exp_fp.frame_period_us == 8350u && exp_fp.hold0_us == 666u &&
+          exp_fp.hold_rest_us == 120u && exp_fp.frame_gap_us == 8230u);
+    strobe_watch_plan_t wp;
+    CHECK(strobe_live_watch_plan(exp_prof.t_rise_us, exp_prof.width_us, exp_prof.gap_us,
+                                 exp_prof.count, strobe_profile_duration_us(&exp_prof),
+                                 STROBE_LIVE_WATCH_MAX_US, &wp));
+    CHECK(!wp.full_burst && wp.n_watched == 4u);
+    CHECK(v180_movie_from_cam_wait(&exp_prof, &exp_fp, &wp));
+    r = shot_last_ref();
+    CHECK(r && r->end == SHOT_END_FIRED && r->mic_only_triggered);
+    CHECK(r->pulses_fired == 11u && r->frame_plan.frame_count == 12u &&
+          r->frame_plan.strobe_frames == 11u && r->frame_plan.bg_frame_index == 11u);
+    CHECK(r->frame_plan.frame_period_us == 8350u && r->frame_plan.frame_gap_us == 8230u &&
+          r->frame_plan.hold0_us == 666u && r->frame_plan.hold_rest_us == 120u);
+
+    // Verify shot_arm(false) from SHOT_IDLE does NOT clear panel trigger latch
+    // (preserves wake-rearm confirmation), while disarm from SHOT_SETTLING/ARMED DOES.
+    const uint32_t clr0 = g_panel_trig_clear_count;
+    CHECK(shot_state() == SHOT_IDLE && shot_arm(false));
+    CHECK(g_panel_trig_clear_count == clr0);
+    sim_advance_us(150000u);
+    CHECK(shot_arm_live() && shot_state() == SHOT_SETTLING);
+    CHECK(shot_arm(false) && shot_state() == SHOT_IDLE);
+    CHECK(g_panel_trig_clear_count == clr0 + 1u);
+
+    g_armed_ch7_fn = NULL;
+    return true;
+}
+
+// Inspect the actual detected-shot decision and report, not an expected
+// profile fed back into the simulation. Stop before emission on timeout.
+static bool outdoor_lut_interval_case(float path, float v, uint32_t period,
+                                     uint32_t fov, uint32_t pw, bool reject) {
+    reset_all(true);
+    g_path_mm = path;
+    CHECK(arm_and_prove_live_gate(93u));
+    CHECK(shot_cfg()->pattern_mode == STROBE_PAT_LUT && shot_proto()->piv_mode);
+    CHECK(shot_param_set_u32(shot_param_find("piv_exposure_mode"), STROBE_PIV_EXP_OUTDOOR) == SHOT_PARAM_OK);
+    CHECK(shot_param_set_u32(shot_param_find("piv_period_us"), period) == SHOT_PARAM_OK);
+    CHECK(shot_param_set_u32(shot_param_find("piv_fov_mm"), fov) == SHOT_PARAM_OK);
+    CHECK(shot_param_set_u32(shot_param_find("piv_pulse_us"), pw) == SHOT_PARAM_OK);
+    CHECK(arm_live_and_settle());
+    inject_ball_pass_ex(v, 2000.0);
+    pitrac_service();
+    CHECK(pump_ring_wait_to_cam_wait());
+    cam_rx_push(CAM_WORD_TIMEOUT);
+    pitrac_service(); pitrac_service();
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r && r->end == SHOT_END_CAM_TIMEOUT && r->refined.speed_valid);
+    CHECK(r->frame_plan.hold_rest_us == 120u && r->lut_bin == STROBE_LUT_NO_BIN);
+    CHECK(r->interval_rejected == reject);
+    CHECK(((r->evidence_flags & SHOT_EV_SPEED_CERTIFIED) != 0u) == !reject);
+    CHECK(r->used_fallback == reject);
+    CHECK(r->fallback_reason == (reject ? SHOT_FB_INTERVAL_UNCERTAIN : SHOT_FB_NONE));
+    if (reject) CHECK(r->frame_plan.strobe_frames == 3u && r->profile.t_rise_us[1] == 850u);
+    uint8_t rsp[LINK_MAX_PAYLOAD];
+    CHECK(link_proto_handle(LINK_SHOT_REPORT, NULL, 0u, rsp, sizeof rsp) >= LINK_SHOT_HEADER_BYTES);
+    CHECK(((rsp[9] & LINK_SHOT_F_UNCERTAIN) != 0u) == reject);
+    return true;
+}
+
+static bool v186_outdoor_lut_putt_interval(void) {
+    // At 3 m/s f10 is just outside the 340 mm FOV for a period of 11328 us
+    // (t=113334 us). The measured interval straddles the frame-count change.
+    // 8350 us is the control: the full interval fits the same movie.
+    CHECK(outdoor_lut_interval_case(25.0f, 3.0f, 11328u, 340u, 10u, true));
+    const shot_result_t *r = shot_last_ref();
+    CHECK(r->refined.speed_lo_mps * 113334.0f < 340000.0f &&
+          r->refined.speed_hi_mps * 113334.0f >= 340000.0f);
+    CHECK(outdoor_lut_interval_case(25.0f, 3.0f, 8350u, 340u, 10u, false));
+    CHECK(shot_last_ref()->frame_plan.strobe_frames == 11u);
+    return true;
+}
+
+static bool v186_outdoor_lut_width_crossover(void) {
+    // f2 shifts from 37502 to 37492 us at 4 m/s. Both endpoints and
+    // nominal keep f2, but just below 4 m/s the 15 us pulse misses it.
+    CHECK(outdoor_lut_interval_case(25.0f, 3.9805f, 18724u, 150u, 25u, true));
+    const detect_shot_refined_t *r = &shot_last_ref()->refined;
+    CHECK(r->speed_lo_mps <= r->speed_mps && r->speed_mps * 37502.0f < 150000.0f);
+    CHECK(r->speed_hi_mps >= 4.0f && r->speed_hi_mps * 37492.0f < 150000.0f);
+    CHECK(outdoor_lut_interval_case(25.0f, 3.9805f, 18700u, 150u, 25u, false));
+    return true;
+}
+
+static bool v186_outdoor_lut_out_of_range(void) {
+    // A clean optical estimate can still lie outside the planner's domain.
+    CHECK(outdoor_lut_interval_case(37.0f, 105.0f, 8350u, 340u, 10u, true));
+    CHECK(shot_last_ref()->refined.speed_lo_mps > STROBE_V_MAX_MPS);
+    return true;
+}
+
+static bool v186_panel_bench_handshake(void) {
+    // A bench camera handshake visits CAM_WAIT without a detected pass.
+    // Choose an unambiguous 50% point on the normal idle breath.
+    reset_all(true);
+    sim_advance_serviced_until((g_now_us / 2500000u + 1u) * 2500000u + 625000u);
+    shot_test_req_t q = {0};
+    q.timeout_us = 4000u;
+    q.hold_us = 1500u;
+    CHECK(shot_test_start(&q, NULL));
+    pitrac_service();
+    CHECK(shot_state() == SHOT_CAM_WAIT);
+    CHECK(ring_pwm() == 500u);
+    return true;
+}
+
+static bool v186_panel_putt_probe(void) {
+    // A Putt Mode resting-ball probe during a real shot's first ON half
+    // must neither start another dark flash nor extend the 4500 ms cap.
+    CHECK(wp5_live_short_burst_e2e());
+    CHECK(shot_state() == SHOT_IDLE && ring_pwm() == 0u);
+    const uint64_t t0_us = (uint64_t)shot_last_ref()->t_ms * 1000u;
+    CHECK(shot_arm(false)); // wake-rearm no-op
+    sim_advance_serviced_until(t0_us + 499000u);
+    pitrac_service();
+    CHECK(ring_pwm() == 0u);
+    sim_advance_serviced_until(t0_us + 500000u);
+    pitrac_service();
+    CHECK(ring_pwm() == 1000u);
+    sim_advance_serviced_until(t0_us + 600000u);
+    pitrac_service();
+    CHECK(ring_pwm() == 1000u);
+    CHECK(shot_probe_start(10u, NULL, NULL));
+    CHECK(pump_ring_wait_to_cam_wait());
+    CHECK(ring_pwm() == 1000u);
+    strobe_profile_t p10 = {0};
+    p10.count = 1u; p10.width_us[0] = 10u; p10.span_us = 10u;
+    CHECK(complete_live_short_burst_from_cam_wait(&p10));
+    sim_advance_serviced_until(t0_us + 1000000u);
+    pitrac_service();
+    CHECK(shot_state() == SHOT_IDLE && ring_pwm() == 0u);
+    sim_advance_serviced_until(t0_us + 4500000u);
+    pitrac_service();
+    CHECK(ring_is_breathing());
+    CHECK(gpio_get_function(PIN_READY_LED) == GPIO_FUNC_SIO &&
+          gpio_is_dir_out(PIN_READY_LED) && !gpio_get_out_level(PIN_READY_LED));
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -15722,6 +16091,13 @@ int main(int argc, char **argv) {
         TEST(v185_fw1_mic_only_stalta_putter_movie),
         TEST(v185_fw1_mic_capture_beam_loss),
         TEST(v185_fw2_piv_pair2_wire_and_interval),
+        TEST(v186_outdoor_lut_guard_probe_clamp_and_wire),
+        TEST(v186_outdoor_lut_putt_interval),
+        TEST(v186_outdoor_lut_width_crossover),
+        TEST(v186_outdoor_lut_out_of_range),
+        TEST(v186_outdoor_mic_backup_fixed),
+        TEST(v186_panel_bench_handshake),
+        TEST(v186_panel_putt_probe),
 #undef TEST
     };
     if (argc == 2) {
