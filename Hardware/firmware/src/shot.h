@@ -46,10 +46,10 @@
 // restarts it and changes the stride, so every ch5 and ch7 sample already
 // captured becomes UNREADABLE -- not stale, unreadable.
 //
-// So the firing path MUST copy the immutable ch5/ch7 snapshot into static BSS
-// buffers BEFORE leaving ADC_MODE_ARMED (to IDLE in dry WP3, or to BURST in
-// future live WP5). Analysis runs on that immutable copy while ADC is already
-// in IDLE/BURST. The test shot fires DRY and never touches the ADC mode.
+// Any required snapshot MUST be copied to static BSS BEFORE leaving ARMED.
+// Normal optical mic diagnostics use that copy at publication. Fast SHORT
+// takes no snapshot and uses only the already observed Schmitt event; its
+// speed estimate has no certified interval. Test shots never touch ADC mode.
 // ---------------------------------------------------------------------------
 
 #ifndef PITRAC_SHOT_H
@@ -71,6 +71,15 @@
 #define SHOT_IRQ_PULSE_US         1000u
 #define SHOT_CAM_TIMEOUT_DEFAULT  4000u   // default camera strobe wait timeout (us; Mira220 handshake ~0.23 us)
 #define SHOT_LIVE_CAM_BUDGET_MARGIN_US 1000u // live BURST launch headroom margin for max_cam clamp (us)
+
+// 1.87 (FW-4): Calibrated optical Schmitt-to-FWHM speed multiplier and fast-trigger
+// bypass window for SHORT multi-frame PIV optical shots (skips ARMED snapshot and
+// FWHM refinement, starting the 200 us ADC0 safety baseline immediately).
+#define SHOT_CMP_K_SCHMITT        1.584f
+#define SHOT_FAST_CMP_MIN_US       350u
+#define SHOT_FAST_CMP_MAX_US      3000u
+#define SHOT_FAST_V_MIN_MPS       10.0f
+#define SHOT_FAST_V_MAX_MPS       80.0f
 
 // Clipped-flank strobe planning policy (runtime-only; mutable only in SHOT_IDLE).
 typedef enum {
@@ -291,6 +300,7 @@ typedef struct {
     uint16_t              mic_min_dev;    // runtime-only: onset min deviation floor (12..2000 codes)
     uint16_t              mic_rise_max_us;// runtime-only: max pre->peak rise time (100..20000 us)
     uint8_t               mic_snr_mult;   // runtime-only: SNR multiplier over quiet RMS (3..32)
+    bool                  fast_trigger;   // 1.87 (FW-4) runtime-only: fast optical SHORT bypass (default true)
     strobe_profile_t      custom;         // explicit profile when pattern_mode == CUSTOM
 } shot_cfg_t;
 
@@ -309,6 +319,7 @@ typedef struct {
     uint16_t              mic_min_dev;
     uint16_t              mic_rise_max_us;
     uint8_t               mic_snr_mult;
+    bool                  fast_trigger;
 } shot_runtime_cfg_t;
 
 void shot_cfg_default(shot_cfg_t *out);
@@ -408,7 +419,7 @@ typedef struct {
     uint8_t  piv_bg_frame;     // 0=off, 1=+1 zero-strobe BG frame (def 1)
     uint8_t  piv_max_frames;   // 2..16 total frames incl. BG (def 12)
     uint32_t piv_gap_us;       // 60..500 us REQ_EXP LOW gap (def 100)
-    uint32_t piv_period_us;    // 4500..25000 us frame cadence (def 11500)
+    uint32_t piv_period_us;    // 2500..25000 us frame cadence (def 11500)
     uint32_t piv_fov_mm;       // 150..600 mm usable FOV travel after P0 (def 340)
     uint32_t piv_pulse_us;     // 5..40 us sharp PIV/movie pulse width (def 10)
     uint16_t piv_pair2_us;     // 1.85 (FW-2): 0=off or 1000..6000 us second f1 pulse offset (def 0)
@@ -495,8 +506,8 @@ const shot_disarm_info_t *shot_last_disarm(void);
 typedef enum {
     SHOT_IDLE = 0,     // nothing running. Nothing is watching ch5.
     SHOT_ARMED,        // HPF in configured mode (default TRACK), ch5 Schmitt armed, waiting for pass
-    SHOT_TRIGGERED,    // a pass closed; copy ch5/ch7 snapshot before leaving ARMED
-    SHOT_ANALYSING,    // ch5 refinement + profile planning + strobe gate arm before trigger
+    SHOT_TRIGGERED,    // a pass closed; copy any required channels before leaving ARMED
+    SHOT_ANALYSING,    // optional refinement + profile planning + strobe gate arm before trigger
     SHOT_CAM_WAIT,     // trigger high, waiting on both strobe returns (camera.h)
     SHOT_FIRING,       // FIRE given or due; the burst and the hold running
     SHOT_LOGGING,      // record the shot, then ALWAYS return to SHOT_IDLE (never auto-rearms)
@@ -507,6 +518,13 @@ typedef enum {
 
 const char *shot_state_name(shot_state_t s);
 shot_state_t shot_state(void);
+// Called once after each superloop service pass. Defers non-urgent I/O
+// during optical exit or ADC0 priming for at most one 3 ms window until
+// a non-urgent pass resets the timer, regardless of ADC progress.
+bool shot_fast_poll_active(void);
+// 1.87 (FW-4): Precomputed multi-frame schedule LUT observability (for tests/diag).
+uint32_t shot_fast_lut_rebuild_count(void);
+bool     shot_fast_lut_valid(void);
 
 void shot_init(void);
 
@@ -587,7 +605,7 @@ typedef struct {
     uint8_t               lut_bin;        // 0..100, or 0xFF if none/fallback
     uint8_t               lut_flags;      // STROBE_LUT_F_* (actual table/custom flags; never overloaded for interval uncertainty)
     bool                  used_fallback;  // D4 upstream driver fallback used
-    bool                  interval_rejected; // V141-N1: clipped peak (uncertified) or non-equivalent unclipped speed interval
+    bool                  interval_rejected; // uncertified (incl. Schmitt-only) or non-equivalent speed interval
     bool                  late;           // true if target fire deadline was missed at PIO trigger-rise boundary
     uint32_t              first_delay_us; // actual delay programmed at PIO trigger-rise boundary (ref: physical fall midpoint)
     uint32_t              analysis_us;    // physical fall ref -> PIO trigger-rise launch elapsed (incl. delivery, refine, plan, strobe arm, cam setup)
@@ -837,7 +855,7 @@ typedef struct {
     uint32_t seq;          // shot_result_t.seq this breakdown belongs to (0 = none)
     uint32_t snap_us;      // adc_armed_snapshot() in step_triggered()
     uint32_t burst_us;     // ARMED->BURST begin + nb_stop / RING_WAIT polls (or deferred serial BURST)
-    uint32_t refine_us;    // detect_shot_refine_event() + detect_shot_refine_mic_ex()
+    uint32_t refine_us;    // pre-launch optical or acoustic refinement; excludes deferred mic diagnostics
     uint32_t plan_us;      // strobe_build_pattern() + plan_interval_consistent() + watch_plan()
     uint32_t arm_cam_us;   // gated arm through IRQ-masked camera launch (or failed attempt)
     uint32_t loop_gap_us;  // superloop gap between step_triggered/step_analysing passes

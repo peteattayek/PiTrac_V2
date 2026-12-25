@@ -31,6 +31,7 @@
         <span class="pill" id="pill-ws"><span class="dot"></span><span id="txt-ws">Connecting...</span></span>
         <span class="pill" id="pill-fw">FW —</span>
         <span class="pill" id="pill-fault">Fault: —</span>
+        <span class="pill" id="pill-strobe-cal">Strobe: —</span>
         <span class="pill" id="pill-wake">Wake: —</span>
         <span class="pill pill-info" id="pill-ready">Ready: —</span>
         <span class="pill" id="pill-dataset">Dataset: —</span>
@@ -38,6 +39,8 @@
 
       <div class="control-row">
         <button type="button" class="btn btn-primary" id="btn-lm-toggle" disabled>LM: —</button>
+        <button type="button" class="btn btn-subtle hidden" id="btn-recal-arm" disabled>Re-Cal &amp; Arm</button>
+        <button type="button" class="btn btn-danger hidden" id="btn-live-stop" disabled>Stop LM &amp; Disarm</button>
 
         <div class="segmented" role="group" aria-label="Play mode">
           <button type="button" data-play-mode="auto">Auto</button>
@@ -194,7 +197,7 @@
   </main>
 
   <!-- Operator Token Dialog (sessionStorage only) -->
-  <dialog class="modal" id="token-modal">
+  <dialog class="modal modal-sm" id="token-modal">
     <div class="modal-head">
       <h2 style="margin:0;font-size:1.1rem;">Operator Token</h2>
       <button type="button" class="btn" id="btn-token-close">Close</button>
@@ -211,6 +214,37 @@
       <div class="control-row" style="margin-top:12px;">
         <button type="submit" class="btn btn-primary">Unlock Session</button>
         <button type="button" class="btn btn-danger" id="btn-token-clear">Clear / Lock</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- 1-Step Live Strobe Calibration & Arm Confirmation Dialog -->
+  <dialog class="modal modal-sm" id="live-arm-modal" aria-labelledby="live-arm-title">
+    <div class="modal-head">
+      <h2 style="margin:0;font-size:1.1rem;" id="live-arm-title">Live Strobe Calibration &amp; Arm</h2>
+      <button type="button" class="btn" id="btn-live-arm-close">Close</button>
+    </div>
+    <p id="live-arm-prompt" style="margin:0 0 8px;font-weight:700;">
+      Allow calibration pulses and continuous LIVE capture using Bench settings (target 2–9 A)?
+    </p>
+    <p>
+      Confirm Phase 6c setup, heatsink monitoring and GPIO27=0. Clear the area and
+      keep eyes away from the 850 nm strobe and light sheet. Stop if no LED current
+      is detected by 30% gate.
+    </p>
+    <p>
+      Check the ready-ball gate on Bench (:8080): it may be bypassed. Waking from
+      sleep can restart LIVE pulses automatically. Verify LIVE OFF after stopping.
+    </p>
+    <p id="live-arm-note" style="margin:0 0 12px;color:var(--muted);font-size:0.88rem;"></p>
+    <form id="live-arm-form">
+      <label class="check-row hidden" id="live-arm-force-wrap" for="live-arm-force">
+        <input id="live-arm-force" type="checkbox">
+        <span>Force re-calibrate (full staircase sweep)</span>
+      </label>
+      <div class="control-row" style="margin-top:14px;">
+        <button type="submit" class="btn btn-primary" id="btn-live-arm-confirm">Confirm &amp; Arm LIVE</button>
+        <button type="button" class="btn" id="btn-live-arm-cancel">Cancel</button>
       </div>
     </form>
   </dialog>

@@ -1955,7 +1955,7 @@ static bool v173_optical_transit_window(void) {
 
 static bool v180_cli_dry_frame_args(void) {
     boot_all();
-    const char *bad[] = { "shot test 0", "shot test 17", "shot test 3 4499",
+    const char *bad[] = { "shot test 0", "shot test 17", "shot test 3 2499",
         "shot test 3 11500 60x", "shot test 3 11500 100 extra",
         "cam trig 0 4000 -1", "cam trig 0 4000 2 25001",
         "cam trig 0 4000 2 11500 501", "cam trig 0 4000 2 11500 60 extra" };
@@ -1963,8 +1963,8 @@ static bool v180_cli_dry_frame_args(void) {
         run_cli(bad[i]);
         CHECK(strstr(g_out, "usage:") && !shot_last_ref() && !camera_busy());
     }
-    // 1.82: ROI-ready piv_period_us floor 4500..25000 us via `shot pat piv_period_us`.
-    run_cli("shot pat piv_period_us 4499");
+    // 1.82 / 1.87: ROI-ready piv_period_us floor 2500..25000 us via `shot pat piv_period_us`.
+    run_cli("shot pat piv_period_us 2499");
     CHECK(strstr(g_out, "ERR:") != NULL && shot_proto()->piv_period_us == STROBE_PIV_PERIOD_DEFAULT_US);
     run_cli("shot pat piv_period_us 8350");
     CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_period_us == 8350u);
@@ -1972,6 +1972,10 @@ static bool v180_cli_dry_frame_args(void) {
     CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_period_us == 7550u);
     run_cli("shot pat piv_period_us 4500");
     CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_period_us == 4500u);
+    run_cli("shot pat piv_period_us 3300");
+    CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_period_us == 3300u);
+    run_cli("shot pat piv_period_us 2500");
+    CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_period_us == 2500u);
     run_cli("shot pat piv_period_us 11500");
     CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_period_us == 11500u);
     char *test[] = { "shot", "test", "3" };
@@ -2339,6 +2343,70 @@ static bool v186_cli_outdoor_shutter_params_and_guards(void) {
     return true;
 }
 
+// 1.87 (FW-4): `shot cfg fast on|off` runtime toggle, defaults, persistence across
+// `cfg default -> cfg save`, armed refusal, invalid tokens, and `2500` us PIV floor.
+static bool v187_cli_fast_cfg_and_piv_2500(void) {
+    boot_all();
+
+    // 1. Default fast_trigger is ON and printed in both `shot cfg` and `shot`.
+    CHECK(shot_cfg()->fast_trigger);
+    run_cli("shot cfg");
+    CHECK(strstr(g_out, "fast=on") != NULL);
+    // boardd's optical configuration verifies an anchored "mic=log path=... mm"
+    // suffix, with or without an explicit pattern_mode.
+    run_cli("shot cfg clip hybrid");
+    run_cli("shot mic log");
+    run_cli("shot cfg");
+    CHECK(strstr(g_out, "clip=hybrid") && strstr(g_out, " mic=log path=42.00 mm\n"));
+    run_cli("shot");
+    CHECK(strstr(g_out, "fast=on") != NULL);
+
+    // 2. Toggle off / on + reject invalid tokens without modifying state.
+    run_cli("shot cfg fast off");
+    CHECK(strstr(g_out, "runtime-only") != NULL && !shot_cfg()->fast_trigger);
+    run_cli("shot cfg");
+    CHECK(strstr(g_out, "fast=off") != NULL);
+    run_cli("shot cfg fast bogus");
+    CHECK(strstr(g_out, "updated") == NULL && !shot_cfg()->fast_trigger);
+    run_cli("shot cfg fast 1");
+    CHECK(strstr(g_out, "updated") == NULL && !shot_cfg()->fast_trigger);
+    run_cli("shot cfg fast on extra");
+    CHECK(strstr(g_out, "updated") == NULL && !shot_cfg()->fast_trigger);
+
+    // 3. Survives `cfg default -> cfg save` (runtime-only).
+    run_cli("cfg default");
+    run_cli("cfg save");
+    CHECK(strstr(g_out, "saved:") != NULL && !shot_cfg()->fast_trigger);
+
+    // 4. Refused while SHOT_ARMED.
+    run_cli("beam duty 10");
+    run_cli("beam on");
+    CHECK(shot_arm(true) && shot_state() == SHOT_ARMED);
+    run_cli("shot cfg fast on");
+    CHECK(strstr(g_out, "REFUSED") != NULL && !shot_cfg()->fast_trigger);
+    CHECK(shot_arm(false) && shot_state() == SHOT_IDLE);
+    run_cli("beam off");
+
+    run_cli("shot cfg fast on");
+    CHECK(strstr(g_out, "runtime-only") != NULL && shot_cfg()->fast_trigger);
+
+    // 5. High-FPS Driver Outdoor ROI `piv_period_us` = 2500 / 3300 accepted, 2499 rejected.
+    run_cli("shot pat piv_period_us 2499");
+    CHECK(strstr(g_out, "ERR:") != NULL);
+    run_cli("shot pat piv_period_us 2500");
+    CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_period_us == 2500u);
+    run_cli("shot pat piv_period_us 3300");
+    CHECK(strstr(g_out, "updated") != NULL && shot_proto()->piv_period_us == 3300u);
+    g_rails = false;
+    run_cli("shot test 3 2500 100");
+    CHECK(shot_last_ref() && shot_last_ref()->cam_start == CAM_START_RAIL &&
+          shot_last_ref()->frame_plan.frame_period_us == 2500u);
+    run_cli("cam trig 0 4000 3 3300 100");
+    CHECK(shot_last_ref() && shot_last_ref()->cam_start == CAM_START_RAIL &&
+          shot_last_ref()->frame_plan.frame_period_us == 3300u);
+    return true;
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *name; bool (*run)(void); } cases[] = {
 #define TEST(n) { #n, n }
@@ -2366,6 +2434,7 @@ int main(int argc, char **argv) {
         TEST(v185_cli_mic_stalta_and_piv_pair2),
         TEST(v185_cli_ready_pin_stays_low),
         TEST(v186_cli_outdoor_shutter_params_and_guards),
+        TEST(v187_cli_fast_cfg_and_piv_2500),
 #undef TEST
     };
     if (argc == 2) {

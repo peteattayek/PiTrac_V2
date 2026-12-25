@@ -808,4 +808,308 @@ def test_control_does_not_retarget_client_token(env_fixture):
     with TestClient(create_app(cfg, http_client=env_fixture["http_client"])) as client:
         resp = client.post("/api/control/lm/start", headers={**SAME_ORIGIN_HEADERS, "X-PiTrac-Token": "test"}, json={})
         assert resp.status_code == 503
+        resp = client.post("/api/control/live-arm", headers={**SAME_ORIGIN_HEADERS, "X-PiTrac-Token": "test"},
+                           json={"confirm_live_cal": True, "confirm_continuous_live": True})
+        assert resp.status_code == 503
         assert not env_fixture["recorded_requests"]
+
+
+def test_merged_status_forwards_strobe_cal_when_fresh_and_nulls_when_stale():
+    cal_payload = {
+        "valid": True,
+        "confirm_ok": True,
+        "live_armed": True,
+        "ready_for_live_shot": True,
+        "target_a": 9.0,
+        "confirm_mean_a": 9.02,
+        "level": 14,
+        "boot_session_id": 1523910319,
+    }
+    fresh_status = legacy_bridge._build_merged_status(
+        legacy_reachable=True,
+        upstream_ws_connected=True,
+        board_data={
+            "reachable": True,
+            "stale": False,
+            "power_state": "RUNNING",
+            "fault_code": 0,
+            "strobe_cal": cal_payload,
+        },
+        lm_data={"is_running": False, "pid": None},
+        ready_state="",
+        ready_message="",
+        dataset_tag="midb200",
+        dataset_dir="/tmp/midb200",
+    )
+    assert fresh_status["strobe_cal"] == cal_payload
+
+    # Stale board status MUST hide/null strobe_cal even if present in payload.
+    stale_status = legacy_bridge._build_merged_status(
+        legacy_reachable=True,
+        upstream_ws_connected=True,
+        board_data={
+            "reachable": True,
+            "stale": True,
+            "power_state": "RUNNING",
+            "fault_code": 0,
+            "strobe_cal": cal_payload,
+        },
+        lm_data={"is_running": False, "pid": None},
+        ready_state="",
+        ready_message="",
+        dataset_tag="midb200",
+        dataset_dir="/tmp/midb200",
+    )
+    assert stale_status["strobe_cal"] is None
+
+    # Unreachable board or missing strobe_cal also yields None.
+    uncal_status = legacy_bridge._build_merged_status(
+        legacy_reachable=True,
+        upstream_ws_connected=True,
+        board_data={"reachable": True, "stale": False, "power_state": "RUNNING", "fault_code": 0, "strobe_cal": None},
+        lm_data={"is_running": False, "pid": None},
+        ready_state="",
+        ready_message="",
+        dataset_tag="",
+        dataset_dir="",
+    )
+    assert uncal_status["strobe_cal"] is None
+
+    malformed = legacy_bridge._build_merged_status(
+        legacy_reachable=True, upstream_ws_connected=True, lm_data=None, ready_state="",
+        ready_message="", dataset_tag="", dataset_dir="",
+        board_data={"reachable": True, "stale": False, "strobe_cal": {
+            "valid": "false", "confirm_ok": 1, "ready_for_live_shot": "false",
+        }},
+    )["strobe_cal"]
+    assert not malformed["valid"] and not malformed["confirm_ok"] and not malformed["ready_for_live_shot"]
+    assert malformed["live_armed"] is None  # not evidence of disarm
+
+
+def test_older_poll_cannot_undo_post_arm_refresh(env_fixture):
+    async def scenario():
+        waiting, release = asyncio.Event(), asyncio.Event()
+
+        async def handler(request):
+            running = waiting.is_set()
+            if request.url.path == "/api/pitrac/status":
+                if not running:
+                    waiting.set()
+                    await release.wait()
+                return httpx.Response(200, json={"is_running": running})
+            return httpx.Response(200, json={
+                "reachable": True, "stale": False, "fault_code": 0,
+                "strobe_cal": {"live_armed": running, "ready_for_live_shot": running},
+            })
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            bridge = create_app(env_fixture["settings"], http_client=http).state.bridge
+            background = asyncio.create_task(bridge.poll_once())
+            await waiting.wait()
+            await bridge.poll_once()
+            release.set()
+            await background
+            assert bridge.current_status["lm_running"] is True
+            assert bridge.current_status["strobe_cal"]["live_armed"] is True
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=3))
+
+
+def test_control_live_arm_validation_timeout_forwarding_and_ws_refresh(env_fixture, monkeypatch):
+    state = {"armed": False, "mode": "ok"}
+    recorded: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        recorded.append(
+            {
+                "method": request.method,
+                "path": request.url.path,
+                "headers": dict(request.headers),
+                "body": request.content.decode("utf-8", errors="replace"),
+                "timeout": request.extensions.get("timeout"),
+            }
+        )
+        if request.url.path == "/api/v2/board/live-session/arm":
+            if state["mode"] == "http200_refusal":
+                return httpx.Response(200, json={"ok": False, "error": "OPEN_LOAD", "message": "Strobe open load detected"})
+            if state["mode"] == "unavailable":
+                return httpx.Response(503, json={"ok": False, "error": "BOARD_UNAVAILABLE", "message": "boardd offline"})
+            if state["mode"] == "off_unknown":
+                return httpx.Response(502, json={"ok": False, "error": "DISARM_UNVERIFIED"})
+            if state["mode"] == "start_failed":
+                return httpx.Response(500, json={"ok": False, "error": "LM_START_FAILED", "disarmed": False})
+            state["armed"] = True
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "data": {
+                        "cal_reused": False,
+                        "warm_rearm": not json.loads(request.content)["force_recalibrate"],
+                        "disarmed": False,  # intentional handover inside the successful :8080 data
+                        "target_a": 9.0,
+                        "effective_fps": 119.8,
+                        "lm_started": True,
+                    },
+                },
+            )
+        if request.url.path == "/api/v2/board/status":
+            return httpx.Response(
+                200,
+                json={
+                    "reachable": True,
+                    "stale": False,
+                    "power_state": "RUNNING",
+                    "fault_code": 0,
+                    "sleep_state": "awake",
+                    "wake_needs_live_rearm": False,
+                    "capabilities": {"fw_version_str": "1.86"},
+                    "gates": {"can_arm_dry": True, "can_arm_live": state["armed"], "reconcile_required": False},
+                    "strobe_cal": (
+                        {
+                            "valid": True,
+                            "confirm_ok": True,
+                            "live_armed": True,
+                            "ready_for_live_shot": True,
+                            "target_a": 9.0,
+                            "confirm_mean_a": 9.02,
+                            "level": 14,
+                            "boot_session_id": 1523910319,
+                        }
+                        if state["armed"]
+                        else None
+                    ),
+                },
+            )
+        if request.url.path == "/api/pitrac/status":
+            return httpx.Response(200, json={"is_running": state["armed"], "pid": 5150 if state["armed"] else None})
+        return httpx.Response(404, json={"ok": False, "error": "NOT_FOUND"})
+
+    client_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    seen_timeouts: list[Any] = []
+    orig_post = client_http.post
+
+    async def spy_post(*args, **kwargs):
+        seen_timeouts.append(kwargs.get("timeout"))
+        return await orig_post(*args, **kwargs)
+
+    monkeypatch.setattr(client_http, "post", spy_post)
+    app = create_app(env_fixture["settings"], http_client=client_http)
+    auth_headers = {**SAME_ORIGIN_HEADERS, "X-PiTrac-Token": "live-arm-tok-99"}
+
+    with TestClient(app) as client:
+        # 1) Missing token -> 401; bad CSRF -> 403 / 415; zero upstream calls.
+        assert client.post(
+            "/api/control/live-arm",
+            headers=SAME_ORIGIN_HEADERS,
+            json={"confirm_live_cal": True, "confirm_continuous_live": True},
+        ).status_code == 401
+        assert client.post(
+            "/api/control/live-arm",
+            headers={"Content-Type": "application/json", "X-PiTrac-Token": "live-arm-tok-99"},
+            json={"confirm_live_cal": True, "confirm_continuous_live": True},
+        ).status_code == 403
+        assert client.post(
+            "/api/control/live-arm",
+            headers={**auth_headers, "Origin": "http://evil.example:8081"},
+            json={"confirm_live_cal": True, "confirm_continuous_live": True},
+        ).status_code == 403
+        assert client.post(
+            "/api/control/live-arm",
+            headers={**auth_headers, "Content-Type": "text/plain"},
+            content="{}",
+        ).status_code == 415
+
+        # 2) Missing, false, or non-bool confirmations / force_recalibrate -> 400; zero upstream calls.
+        for bad_body in (
+            {},
+            {"confirm_live_cal": True},
+            {"confirm_continuous_live": True},
+            {"confirm_live_cal": True, "confirm_continuous_live": False},
+            {"confirm_live_cal": "true", "confirm_continuous_live": True},
+            {"confirm_live_cal": True, "confirm_continuous_live": True, "force_recalibrate": "yes"},
+            {"confirm_live_cal": True, "confirm_continuous_live": True, "force_recalibrate": 1},
+        ):
+            r_bad = client.post("/api/control/live-arm", headers=auth_headers, json=bad_body)
+            assert r_bad.status_code == 400, f"Expected 400 for {bad_body}, got {r_bad.status_code}"
+        assert len(recorded) == 0
+
+        # 3) Upstream HTTP-200 {ok: false} maps cleanly to 409.
+        state["mode"] = "http200_refusal"
+        r_refuse = client.post(
+            "/api/control/live-arm",
+            headers=auth_headers,
+            json={"confirm_live_cal": True, "confirm_continuous_live": True},
+        )
+        assert r_refuse.status_code == 409
+        assert r_refuse.json()["ok"] is False
+        assert r_refuse.json()["error"] == "OPEN_LOAD"
+        assert seen_timeouts == [65.0]
+        assert json.loads(recorded[0]["body"])["force_recalibrate"] is False
+
+        # 4) These failures can occur after LM stop. Preserve the refusal and refresh immediately.
+        for mode, code, error in (
+            ("unavailable", 503, "BOARD_UNAVAILABLE"),
+            ("off_unknown", 502, "DISARM_UNVERIFIED"),
+            ("start_failed", 500, "LM_START_FAILED"),
+        ):
+            state["mode"] = mode
+            recorded.clear()
+            failure = client.post(
+                "/api/control/live-arm", headers=auth_headers,
+                json={"confirm_live_cal": True, "confirm_continuous_live": True},
+            )
+            assert failure.status_code == code and failure.json()["error"] == error
+            if mode == "start_failed":
+                assert failure.json()["disarmed"] is False
+            assert [r["path"] for r in recorded] == [
+                "/api/v2/board/live-session/arm", "/api/v2/board/status", "/api/pitrac/status",
+            ]
+
+        # 5) Success on 200 forwards token + Origin + payload with timeout >= 60s and immediately refreshes /ws clients.
+        recorded.clear()
+        seen_timeouts.clear()
+        state["mode"] = "ok"
+        with client.websocket_connect("/ws") as ws:
+            _init_status = ws.receive_json()
+            _init_shot = ws.receive_json()
+
+            r_ok = client.post(
+                "/api/control/live-arm",
+                headers=auth_headers,
+                json={"confirm_live_cal": True, "confirm_continuous_live": True, "force_recalibrate": True},
+            )
+            assert r_ok.status_code == 200
+            assert r_ok.json() == {
+                "ok": True,
+                "cal_reused": False,
+                "warm_rearm": False,
+                "target_a": 9.0,
+                "effective_fps": 119.8,
+                "lm_started": True,
+            }
+            assert seen_timeouts == [65.0]
+
+            arm_reqs = [req for req in recorded if req["path"] == "/api/v2/board/live-session/arm"]
+            assert len(arm_reqs) == 1
+            hdrs = {k.lower(): v for k, v in arm_reqs[0]["headers"].items()}
+            assert hdrs["x-pitrac-token"] == "live-arm-tok-99"
+            assert hdrs["origin"] == "http://127.0.0.1:8080"
+            assert hdrs["content-type"].startswith("application/json")
+            assert json.loads(arm_reqs[0]["body"]) == {
+                "confirm_live_cal": True,
+                "confirm_continuous_live": True,
+                "force_recalibrate": True,
+            }
+
+            # Immediate status refresh pushed over /ws with fresh strobe_cal + lm_running=True.
+            ws_msg = ws.receive_json()
+            assert ws_msg["type"] == "board_status"
+            assert ws_msg["status"]["lm_running"] is True
+            assert ws_msg["status"]["strobe_cal"]["valid"] is True
+            assert ws_msg["status"]["strobe_cal"]["ready_for_live_shot"] is True
+            assert ws_msg["status"]["strobe_cal"]["confirm_mean_a"] == pytest.approx(9.02)
+
+        warm = client.post("/api/control/live-arm", headers=auth_headers,
+                           json={"confirm_live_cal": True, "confirm_continuous_live": True})
+        assert warm.status_code == 200 and warm.json()["warm_rearm"] is True

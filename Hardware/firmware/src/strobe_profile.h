@@ -274,8 +274,9 @@ strobe_plan_err_t strobe_build_pattern(const strobe_pattern_cfg_t *cfg,
 #define STROBE_PIV_GAP_MIN_US          60u
 #define STROBE_PIV_GAP_MAX_US         500u
 #define STROBE_PIV_PERIOD_DEFAULT_US 11500u
-#define STROBE_PIV_PERIOD_MIN_US      4500u
+#define STROBE_PIV_PERIOD_MIN_US      2500u
 #define STROBE_PIV_PERIOD_MAX_US     25000u
+#define STROBE_PIV_CROSSOVER_REF_MIN_US 4500u
 #define STROBE_PIV_FOV_DEFAULT_MM     340u
 #define STROBE_PIV_FOV_MIN_MM         150u
 #define STROBE_PIV_FOV_MAX_MM         600u
@@ -304,7 +305,7 @@ typedef enum {
 
 typedef struct {
     uint32_t gap_us;               // 60..500 us (default 100; Indoor LOW gap)
-    uint32_t period_us;            // 4500..25000 us (default 11500)
+    uint32_t period_us;            // 2500..25000 us (default 11500)
     uint32_t fov_mm;               // 150..600 mm (default 340)
     uint32_t pulse_us;             // 5..40 us (default 10)
     uint16_t pair2_us;             // 0=off or 1000..6000 us second f1 pulse offset after p1 (FW-2, Indoor)
@@ -331,10 +332,11 @@ void strobe_multiframe_cfg_default(strobe_multiframe_cfg_t *cfg);
 void strobe_frame_plan_single(uint32_t hold_us, uint8_t strobe_frames,
                               strobe_frame_plan_t *out);
 
-// Period-scaled multi-frame regime crossovers (1.82):
-//   scale = 11500 / period_us (0 -> default 11500 us)
-//   v_extra_f1 = 12.0 * scale  (extra F1 pulse crossover)
-//   v_fast     = 18.0 * scale  (5-pulse fast PIV crossover)
+// Period-scaled multi-frame regime crossovers (1.82 / 1.87):
+//   p_eff = max(period_us, STROBE_PIV_CROSSOVER_REF_MIN_US)  (0 -> default 11500 us)
+//   scale = 11500 / p_eff
+//   v_extra_f1 = 12.0 * scale  (extra F1 pulse crossover, <= 30.67 m/s)
+//   v_fast     = 18.0 * scale  (fast PIV / Outdoor 2p-f0 crossover, <= 46.0 m/s)
 void strobe_multiframe_crossovers(uint32_t period_us,
                                   float *v_extra_f1_out,
                                   float *v_fast_out);
@@ -355,9 +357,61 @@ strobe_plan_err_t strobe_plan_multiframe_fixed(const strobe_multiframe_cfg_t *cf
 
 // 1.85 (FW-1): 12-frame slow-movie PIV putt planner (up to min(max_frames, 12)
 // frames, 1 pulse/frame at the returned period, 15 us default width clamped [10, 25] us,
-// immediate p0=0, Phase A/B tail-slack dead-zone safe across [4500, 25000] us).
+// immediate p0=0, Phase A/B tail-slack dead-zone safe across [2500, 25000] us).
 strobe_plan_err_t strobe_plan_multiframe_putter(const strobe_multiframe_cfg_t *cfg,
                                                 strobe_profile_t *prof_out,
                                                 strobe_frame_plan_t *fp_out);
+
+// ---------------------------------------------------------------------------
+// 1.87 (FW-4): Compact speed-binned precomputed multi-frame schedule cache
+// (2 m/s bins across [10, 80] m/s + fixed fallback, < 4 KiB in .bss).
+// ---------------------------------------------------------------------------
+#define STROBE_MF_LUT_V_MIN_MPS   10u
+#define STROBE_MF_LUT_V_MAX_MPS   80u
+#define STROBE_MF_LUT_V_STEP_MPS   2u
+#define STROBE_MF_LUT_BINS        (((STROBE_MF_LUT_V_MAX_MPS - STROBE_MF_LUT_V_MIN_MPS) / STROBE_MF_LUT_V_STEP_MPS) + 1u)
+
+typedef struct {
+    strobe_multiframe_cfg_t mf;
+    uint32_t                path_mm_bits;
+    uint8_t                 pattern_mode;
+    uint8_t                 piv_mode;
+    uint8_t                 _pad[2];
+} strobe_mf_lut_key_t;
+
+typedef struct {
+    uint32_t t_rise_us[STROBE_PROFILE_MAX_PULSES];
+    uint32_t hold0_us;
+    uint32_t hold_rest_us;
+    uint16_t frame_gap_us;
+    uint16_t frame_period_us;
+    uint8_t  pulse_frame_idx[STROBE_PROFILE_MAX_PULSES];
+    uint8_t  count;
+    uint8_t  width_us;
+    uint8_t  frame_count;
+    uint8_t  strobe_frames;
+    uint8_t  flags;
+    uint8_t  bg_frame_index;
+    uint8_t  valid;
+    uint8_t  _pad;
+} strobe_mf_lut_bin_t;
+
+typedef struct {
+    strobe_mf_lut_key_t key;
+    strobe_mf_lut_bin_t bins[STROBE_MF_LUT_BINS];
+    strobe_mf_lut_bin_t fixed;
+    uint32_t            rebuild_count;
+    bool                ready;
+} strobe_mf_lut_t;
+
+_Static_assert(sizeof(strobe_mf_lut_t) <= 4096u, "strobe_mf_lut_t must stay <= 4 KiB");
+
+void strobe_mf_lut_invalidate(strobe_mf_lut_t *lut);
+bool strobe_mf_lut_matches(const strobe_mf_lut_t *lut, const strobe_mf_lut_key_t *key);
+void strobe_mf_lut_build(strobe_mf_lut_t *lut, const strobe_mf_lut_key_t *key,
+                         strobe_profile_t *scratch_prof,
+                         strobe_frame_plan_t *scratch_fp);
+bool strobe_mf_lut_lookup(const strobe_mf_lut_t *lut, bool fixed, float speed_mps,
+                          strobe_profile_t *prof_out, strobe_frame_plan_t *fp_out);
 
 #endif // PITRAC_STROBE_PROFILE_H

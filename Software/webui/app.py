@@ -476,6 +476,68 @@ def create_app(
         )
         return JSONResponse(status_code=status_code, content=data)
 
+    @app.post("/api/control/live-arm")
+    async def api_control_live_arm(request: Request) -> Response:
+        token, err = await _require_control_auth(request)
+        if err is not None:
+            return err
+        try:
+            body = await request.json()
+        except ValueError:
+            return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_JSON"})
+        if not isinstance(body, dict):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "INVALID_BODY"})
+        if body.get("confirm_live_cal") is not True or body.get("confirm_continuous_live") is not True:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "error": "CONFIRMATION_REQUIRED",
+                    "message": "confirm_live_cal=true and confirm_continuous_live=true required",
+                },
+            )
+        raw_force = body.get("force_recalibrate", False)
+        if type(raw_force) is not bool:
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "ok": False,
+                    "error": "INVALID_FORCE_RECALIBRATE",
+                    "message": "force_recalibrate must be a boolean",
+                },
+            )
+        status_code, data = await bridge.proxy_control(
+            "/api/v2/board/live-session/arm",
+            client_token=token or "",
+            payload={
+                "confirm_live_cal": True,
+                "confirm_continuous_live": True,
+                "force_recalibrate": raw_force,
+            },
+            timeout_sec=65.0,
+            trigger_refresh=False,
+        )
+        # Even a 502/503 can follow a service stop, sweep or failed disarm.
+        if status_code not in (401, 403) and data.get("error") != "CONTROL_REQUIRES_LOOPBACK":
+            try:
+                await bridge.poll_once()
+            except Exception:
+                pass
+        if status_code == 200 and data.get("ok") is True:
+            inner = data.get("data") if isinstance(data.get("data"), dict) else data
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "ok": True,
+                    "cal_reused": inner.get("cal_reused") is True,
+                    "warm_rearm": inner.get("warm_rearm") is True,
+                    "target_a": inner.get("target_a"),
+                    "effective_fps": inner.get("effective_fps"),
+                    "lm_started": inner.get("lm_started") is True,
+                },
+            )
+        return JSONResponse(status_code=status_code, content=data)
+
     return app
 
 

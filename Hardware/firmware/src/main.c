@@ -200,6 +200,12 @@ int main(void) {
     for (;;) {
         pitrac_loop_mark();
         pitrac_service();
+        // FW-4: Defer CLI/UART polling during optical exit or live baseline
+        // priming, up to 3 ms across consecutive passes. Never skip service.
+        if (shot_fast_poll_active()) {
+            tight_loop_contents();
+            continue;
+        }
         cli_service();     // NOT in pitrac_service() -- it would re-enter dispatch
         // The Pi's requests, here for the same reason: one can start an update
         // or a shutdown, which must not happen inside a blocking command.

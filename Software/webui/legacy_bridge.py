@@ -48,6 +48,10 @@ def _finite_float(val: Any) -> float | None:
 
 
 def _finite_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
     f = _finite_float(val)
     return int(round(f)) if f is not None else None
 
@@ -164,6 +168,24 @@ def _build_merged_status(
     running = lm.get("is_running") if isinstance(lm.get("is_running"), bool) else None
     ready_known = fresh and fault_code == 0 and running and upstream_ws_connected
 
+    raw_cal = bd.get("strobe_cal") if fresh else None
+    if isinstance(raw_cal, dict):
+        raw_target_a = raw_cal.get("target_a")
+        if raw_target_a is None:
+            raw_target_a = raw_cal.get("cal_target_a")
+        strobe_cal: dict[str, Any] | None = {
+            "valid": raw_cal.get("valid") is True,
+            "confirm_ok": raw_cal.get("confirm_ok") is True,
+            "live_armed": raw_cal.get("live_armed") if isinstance(raw_cal.get("live_armed"), bool) else None,
+            "ready_for_live_shot": raw_cal.get("ready_for_live_shot") is True,
+            "target_a": _finite_float(raw_target_a),
+            "confirm_mean_a": _finite_float(raw_cal.get("confirm_mean_a")),
+            "level": _finite_int(raw_cal.get("level")),
+            "boot_session_id": _finite_int(raw_cal.get("boot_session_id")),
+        }
+    else:
+        strobe_cal = None
+
     return {
         "legacy_reachable": bool(legacy_reachable),
         "upstream_ws_connected": bool(upstream_ws_connected),
@@ -182,6 +204,7 @@ def _build_merged_status(
         "outdoor_hold_us": _finite_int(bd.get("outdoor_hold_us")),
         "supports_outdoor_shutter": bool(bd.get("supports_outdoor_shutter", False)),
         "live_trigger_mode": str(bd.get("live_trigger_mode") or ""),
+        "strobe_cal": strobe_cal,
         "lm_running": running,
         "lm_pid": _finite_int(lm.get("pid")),
         "ready_state": ready_state if ready_known else "",
@@ -224,6 +247,8 @@ class LegacyBridge:
         self._last_board_data: dict[str, Any] | None = None
         self._last_lm_data: dict[str, Any] | None = None
         self._legacy_reachable = False
+        self._poll_seq = 0
+        self._published_poll_seq = 0
         self._ready_state = "Waiting for ball..."
         self._ready_message = ""
         tag, ddir = read_active_dataset(settings.dataset_conf_path, settings.shots_dir)
@@ -305,6 +330,8 @@ class LegacyBridge:
 
     async def poll_once(self) -> dict[str, Any]:
         """Poll :8080 board & LM status once and broadcast only if meaningfully changed."""
+        self._poll_seq += 1
+        seq = self._poll_seq
         board_data: dict[str, Any] | None = None
         lm_data: dict[str, Any] | None = None
         any_ok = False
@@ -329,6 +356,10 @@ class LegacyBridge:
         except Exception:
             pass
 
+        # A slow background poll must not undo a newer post-control refresh.
+        if seq < self._published_poll_seq:
+            return self.current_status
+        self._published_poll_seq = seq
         self._legacy_reachable = any_ok
         self._last_board_data = board_data
         self._last_lm_data = lm_data
@@ -486,6 +517,8 @@ class LegacyBridge:
         *,
         client_token: str,
         payload: dict[str, Any] | None = None,
+        timeout_sec: float = 20.0,
+        trigger_refresh: bool = True,
     ) -> tuple[int, dict[str, Any]]:
         """Forward a validated control POST to :8080 with client X-PiTrac-Token and loopback Origin."""
         if self.settings.legacy_url != "http://127.0.0.1:8080":
@@ -498,8 +531,8 @@ class LegacyBridge:
         url = f"{self.settings.legacy_url}{upstream_path}"
         body = payload if payload is not None else {}
         try:
-            # :8080 can wait up to 15 seconds on service control, then verify LIVE OFF.
-            resp = await self._http_client.post(url, headers=headers, json=body, timeout=20.0)
+            # :8080 can wait up to 15 s on service control or 45+ s on live strobe cal & arm.
+            resp = await self._http_client.post(url, headers=headers, json=body, timeout=float(timeout_sec))
         except httpx.HTTPError:
             return 502, {
                 "ok": False,
@@ -516,7 +549,7 @@ class LegacyBridge:
 
         if 200 <= resp.status_code < 300:
             # Legacy service refusals (including an unverified disarm) can be HTTP 200.
-            if self.settings.enable_background_bridge:
+            if trigger_refresh and self.settings.enable_background_bridge:
                 asyncio.create_task(self.poll_once())
             accepted = data.get("ok") is True or data.get("status") in ("started", "stopped", "already_running")
             if (not accepted or data.get("ok") is False or data.get("disarmed") is False

@@ -49,16 +49,52 @@
     });
   }
 
-  function fmt(val, digits) {
-    if (val === null || val === undefined || val === "") return "—";
+  function toFinite(val) {
+    if (val === null || val === undefined || val === "" || typeof val === "boolean") return null;
     const n = Number(val);
-    return Number.isFinite(n) ? n.toFixed(digits) : "—";
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function fmt(val, digits) {
+    const n = toFinite(val);
+    return n !== null ? n.toFixed(digits) : "—";
   }
 
   function fmtInt(val) {
-    if (val === null || val === undefined || val === "") return "—";
-    const n = Number(val);
-    return Number.isFinite(n) ? Math.round(n).toLocaleString("en-US") : "—";
+    const n = toFinite(val);
+    return n !== null ? Math.round(n).toLocaleString("en-US") : "—";
+  }
+
+  function setSignedFloatMetric(valId, unitId, rawVal, digits, baseUnit) {
+    const valEl = $(valId);
+    const unitEl = $(unitId);
+    const n = toFinite(rawVal);
+    if (n === null) {
+      if (valEl) valEl.textContent = "—";
+      if (unitEl) unitEl.textContent = baseUnit;
+      return;
+    }
+    const absVal = Math.abs(n);
+    const threshold = 0.5 * Math.pow(10, -digits);
+    const isZero = absVal < threshold;
+    const dir = isZero ? "" : n > 0 ? " R" : " L";
+    if (valEl) valEl.textContent = isZero ? (0).toFixed(digits) : absVal.toFixed(digits);
+    if (unitEl) unitEl.textContent = `${baseUnit}${dir}`;
+  }
+
+  function setSignedIntMetric(valId, unitId, rawVal, baseUnit) {
+    const valEl = $(valId);
+    const unitEl = $(unitId);
+    const n = toFinite(rawVal);
+    if (n === null) {
+      if (valEl) valEl.textContent = "—";
+      if (unitEl) unitEl.textContent = baseUnit;
+      return;
+    }
+    const r = Math.round(n);
+    const dir = r === 0 ? "" : r > 0 ? " R" : " L";
+    if (valEl) valEl.textContent = Math.abs(r).toLocaleString("en-US");
+    if (unitEl) unitEl.textContent = `${baseUnit}${dir}`;
   }
 
   function populateSelect(sel, options, placeholder) {
@@ -183,10 +219,75 @@
 
   function openDetailModal(sh) {
     activeDetailShot = sh;
-    $("detail-title").textContent = `Shot #${sh.shot_id ?? "—"} · ${fmt(sh.speed_mph, 1)} mph`;
-    $("detail-subtitle").textContent = `${sh.event_key || "no-event-key"} · ${sh.dataset_tag || "no-dataset"} · ${sh.spin_source || "—"}`;
+    const mv = sh.metric_validity || {};
+    const speedValid = mv.speed !== false;
+    const vlaValid = mv.vla !== false;
+    const hlaValid = mv.hla !== false;
+    const spinValid = mv.spin !== false;
 
+    const speedVal = speedValid ? toFinite(sh.speed_mph) : null;
+    const vlaVal = vlaValid ? toFinite(sh.vla_deg) : null;
+    const hlaVal = hlaValid ? toFinite(sh.hla_deg) : null;
+    const backSpinVal = spinValid ? toFinite(sh.back_spin) : null;
+    const sideSpinVal = spinValid ? toFinite(sh.side_spin) : null;
+    const totalSpinVal = spinValid ? toFinite(sh.total_spin) : null;
+    const rifleSpinVal = spinValid ? toFinite(sh.rifle_spin) : null;
+
+    $("detail-title").textContent = `Shot #${sh.shot_id ?? "—"} · ${fmt(speedVal, 1)} mph`;
+    const parsedDate = sh.created_at ? new Date(sh.created_at) : null;
+    const ts = parsedDate && !Number.isNaN(parsedDate.getTime())
+      ? parsedDate.toLocaleString()
+      : (sh.created_at || "");
+    const subParts = [
+      ts || null,
+      sh.event_key || "no-event-key",
+      sh.club ? `Club: ${sh.club}` : null,
+    ].filter(Boolean);
+    $("detail-subtitle").textContent = subParts.join(" · ");
+
+    // Compact telemetry pills
+    const setTxt = (id, text) => {
+      const el = $(id);
+      if (el) el.textContent = text;
+    };
+    setTxt("dp-spin-source", `Spin Src: ${sh.spin_source || "—"}`);
+    setTxt("dp-detector", `Detector: ${sh.detector || "—"}`);
+    setTxt(
+      "dp-timing",
+      `E2E / Det / Spin: ${fmt(sh.e2e_ms, 1)} / ${fmt(sh.detect_ms, 1)} / ${fmt(sh.spin_ms, 1)} ms`
+    );
+    setTxt("dp-exposure", `Exposure: ${sh.exposure_mode || "—"}`);
+    setTxt("dp-traj-model", `Model: ${sh.trajectory_model || "—"}`);
+    setTxt("dp-matched-3d", `Matched 3D: ${sh.matched_3d != null ? sh.matched_3d : "—"}`);
+    setTxt("dp-dataset", `Dataset: ${sh.dataset_tag || "—"}`);
+
+    // Group 1: Launch & Spin Parameters
+    setTxt("dm-speed", fmt(speedVal, 1));
+    setTxt("dm-vla", fmt(vlaVal, 1));
+    setSignedFloatMetric("dm-hla", "dm-hla-unit", hlaVal, 1, "°");
+    setTxt("dm-back", fmtInt(backSpinVal));
+    setSignedIntMetric("dm-side", "dm-side-unit", sideSpinVal, "rpm");
+    if (totalSpinVal !== null) {
+      setTxt("dm-total-spin", fmtInt(totalSpinVal));
+      setTxt("dm-total-spin-unit", "rpm");
+    } else if (backSpinVal !== null && sideSpinVal !== null) {
+      setTxt("dm-total-spin", fmtInt(Math.hypot(backSpinVal, sideSpinVal)));
+      setTxt("dm-total-spin-unit", "rpm (2D)");
+    } else {
+      setTxt("dm-total-spin", "—");
+      setTxt("dm-total-spin-unit", "rpm");
+    }
+    setTxt("dm-rifle", fmtInt(rifleSpinVal));
+
+    // Group 2: RK4 Ballistic Flight Data
     const flight = window.PiTracBallistics.computeShotFlight(sh);
+    setTxt("dm-carry", flight ? fmt(flight.carry_yd, 1) : "—");
+    setTxt("dm-total", flight ? fmt(flight.total_yd, 1) : "—");
+    setTxt("dm-apex", flight ? fmt(flight.apex_ft, 1) : "—");
+    setSignedFloatMetric("dm-offline", "dm-offline-unit", flight ? flight.offline_yd : null, 1, "yd");
+    setTxt("dm-landing", flight ? fmt(flight.landing_angle_deg, 1) : "—");
+    setTxt("dm-flight-time", flight ? fmt(flight.flight_time_s, 2) : "—");
+
     if (window.PiTracTrajectorySvg) {
       $("detail-svg-side").innerHTML = window.PiTracTrajectorySvg.renderSideViewSvg(flight);
       $("detail-svg-top").innerHTML = window.PiTracTrajectorySvg.renderTopDownSvg(flight);

@@ -81,13 +81,89 @@
   </main>
 
   <!-- Shot Detail Modal -->
-  <dialog class="modal" id="detail-modal">
+  <dialog class="modal modal-detail" id="detail-modal">
     <div class="modal-head">
       <div>
         <h2 style="margin:0;font-size:1.1rem;" id="detail-title">Shot Detail</h2>
         <div style="color:var(--muted);font-size:0.82rem;font-family:var(--font-mono);" id="detail-subtitle"></div>
       </div>
       <button type="button" class="btn" id="btn-detail-close">Close</button>
+    </div>
+
+    <div class="detail-pills" id="detail-telemetry-pills" aria-label="Shot telemetry metadata">
+      <span class="pill pill-mono" id="dp-spin-source">Spin Src: —</span>
+      <span class="pill pill-mono" id="dp-detector">Detector: —</span>
+      <span class="pill pill-mono" id="dp-timing">E2E / Det / Spin: — / — / — ms</span>
+      <span class="pill pill-mono" id="dp-exposure">Exposure: —</span>
+      <span class="pill pill-mono" id="dp-traj-model">Model: —</span>
+      <span class="pill pill-mono" id="dp-matched-3d">Matched 3D: —</span>
+      <span class="pill pill-mono" id="dp-dataset">Dataset: —</span>
+    </div>
+
+    <div class="detail-params" aria-label="Shot launch, spin, and ballistic parameters">
+      <section class="detail-param-group" aria-label="Launch and spin parameters">
+        <div class="detail-group-title">Launch &amp; Spin Parameters</div>
+        <div class="detail-metric-grid">
+          <div class="detail-metric-box primary">
+            <span class="detail-metric-label">Ball Speed</span>
+            <div class="detail-metric-value"><span id="dm-speed">—</span><span class="detail-metric-unit">mph</span></div>
+          </div>
+          <div class="detail-metric-box">
+            <span class="detail-metric-label">Launch Angle (VLA)</span>
+            <div class="detail-metric-value"><span id="dm-vla">—</span><span class="detail-metric-unit">°</span></div>
+          </div>
+          <div class="detail-metric-box">
+            <span class="detail-metric-label">Side Angle (HLA)</span>
+            <div class="detail-metric-value"><span id="dm-hla">—</span><span class="detail-metric-unit" id="dm-hla-unit">°</span></div>
+          </div>
+          <div class="detail-metric-box">
+            <span class="detail-metric-label">Back Spin</span>
+            <div class="detail-metric-value"><span id="dm-back">—</span><span class="detail-metric-unit">rpm</span></div>
+          </div>
+          <div class="detail-metric-box">
+            <span class="detail-metric-label">Side Spin</span>
+            <div class="detail-metric-value"><span id="dm-side">—</span><span class="detail-metric-unit" id="dm-side-unit">rpm</span></div>
+          </div>
+          <div class="detail-metric-box">
+            <span class="detail-metric-label">Total Spin</span>
+            <div class="detail-metric-value"><span id="dm-total-spin">—</span><span class="detail-metric-unit" id="dm-total-spin-unit">rpm</span></div>
+          </div>
+          <div class="detail-metric-box">
+            <span class="detail-metric-label">Rifle Spin</span>
+            <div class="detail-metric-value"><span id="dm-rifle">—</span><span class="detail-metric-unit">rpm</span></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="detail-param-group" aria-label="RK4 ballistic flight data">
+        <div class="detail-group-title">RK4 Ballistic Flight Data</div>
+        <div class="detail-metric-grid">
+          <div class="detail-metric-box primary">
+            <span class="detail-metric-label">Carry</span>
+            <div class="detail-metric-value"><span id="dm-carry">—</span><span class="detail-metric-unit">yd</span></div>
+          </div>
+          <div class="detail-metric-box">
+            <span class="detail-metric-label">Total</span>
+            <div class="detail-metric-value"><span id="dm-total">—</span><span class="detail-metric-unit">yd</span></div>
+          </div>
+          <div class="detail-metric-box">
+            <span class="detail-metric-label">Apex</span>
+            <div class="detail-metric-value"><span id="dm-apex">—</span><span class="detail-metric-unit">ft</span></div>
+          </div>
+          <div class="detail-metric-box">
+            <span class="detail-metric-label">Offline</span>
+            <div class="detail-metric-value"><span id="dm-offline">—</span><span class="detail-metric-unit" id="dm-offline-unit">yd</span></div>
+          </div>
+          <div class="detail-metric-box">
+            <span class="detail-metric-label">Landing Angle</span>
+            <div class="detail-metric-value"><span id="dm-landing">—</span><span class="detail-metric-unit">°</span></div>
+          </div>
+          <div class="detail-metric-box">
+            <span class="detail-metric-label">Flight Time</span>
+            <div class="detail-metric-value"><span id="dm-flight-time">—</span><span class="detail-metric-unit">s</span></div>
+          </div>
+        </div>
+      </section>
     </div>
 
     <div class="traj-stack" style="margin-bottom:12px;">

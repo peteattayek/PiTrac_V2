@@ -589,11 +589,19 @@ target_link_libraries(pitrac
 #       piv_outdoor_max_hold0_us), Outdoor Phase A/B clean period widening with
 #       zero dark holes, Outdoor STROBE_PAT_LUT multi-frame guard (D005), and
 #       Outdoor shot probe shutter clamp (probe_hold_us min 100 us).
+# 1.87: FW-4 Fast-Trigger Path (optical SHORT cmp_transit_us in [350, 3000] us
+#       bypasses ARMED snapshot/refinement and starts ADC0 BURST immediately with
+#       truthful live ev.sat_history + O(1) speed-binned schedule cache, runtime
+#       `shot cfg fast on|off` default on, post-burst deferred optical
+#       refine_shot_mic(), ch7 snapshot skip when mic off, integer-grid
+#       detect_adc_feed_batch() + bounded fast-poll loop) and
+#       STROBE_PIV_PERIOD_MIN_US = 2500 us with capped crossovers for high-FPS
+#       Driver Outdoor ROI.
 # Images before
 # 1.1 carry no version and do not run from a partition: never load one onto a
 # converted board.
 set(PITRAC_FW_VERSION_MAJOR 1)
-set(PITRAC_FW_VERSION_MINOR 86)
+set(PITRAC_FW_VERSION_MINOR 87)
 pico_set_binary_version(pitrac MAJOR ${PITRAC_FW_VERSION_MAJOR} MINOR ${PITRAC_FW_VERSION_MINOR})
 
 # 4-bit Quad-SPI 0xEB continuous-read XIP on RP2354B internal W25Q16JV flash

@@ -361,6 +361,7 @@ if(PITRAC_PIOASM)
             v185_cli_mic_stalta_and_piv_pair2
             v185_cli_ready_pin_stays_low
             v186_cli_outdoor_shutter_params_and_guards
+            v187_cli_fast_cfg_and_piv_2500
         )
             add_test(NAME cliopt.${test} COMMAND cli_optical_test ${test})
         endforeach()
@@ -629,6 +630,12 @@ if(PITRAC_PIOASM)
             v186_outdoor_mic_backup_fixed
             v186_panel_bench_handshake
             v186_panel_putt_probe
+            v187_fw4_fast_path_live_sat_stage_and_safety
+            v187_fw4_normal_fallback_deferred_mic_and_lut_invalidation
+            v187_fast_poll_deadband_and_glitches
+            v187_fast_abort_preserves_clipping
+            v187_fast_unbound_generation
+            v187_fast_trigger_clock_and_speed_clamp
         )
             add_test(NAME shotlive.${test} COMMAND shot_live_test ${test})
         endforeach()
@@ -1049,6 +1056,8 @@ foreach(test IN ITEMS
     v186_outdoor_hold0_cap
     v186_outdoor_phase_boundary
     v186_outdoor_minimal_period
+    v187_piv_period_2500_crossover_cap_and_outdoor_driver
+    v187_mf_lut_build_lookup_and_invalidation
 )
     add_test(NAME profile.${test} COMMAND strobe_profile_test ${test})
 endforeach()

@@ -29,7 +29,7 @@ Cross-references to `Q<n>` are open questions in `PROGRESS.md` §3. `A<n>` are f
 | **CR-11** | Net `Strobe_GND` is not ground — rename it | 🟢 Low | Rename | A name that invites clipping a scope ground to Q11's drain |
 | **CR-13** | U15 comparator has no hysteresis → chatters on every slow edge | 🔴 High (respin) | 1 resistor | One ball gives several edge pairs; the comparator transit becomes a lower bound and the ADC path has to carry those passes (firmware coalesces and flags them) |
 | **CR-14** | U15's input common-mode ceiling (~3.5 V) is below what U12B drives (~5.2 V) | 🟡 Med | Supply/clamp change *or* part swap | Large returns can push the LM393 outside its valid input range, where some parts invert; ADC saturation is the early warning |
-| **CR-16** | **Analog chain runs 0-5.2 V into a 3.3 V ADC** | 🔴 High | Rail or scale | **36 % of every signal is invisible to firmware**, and clipping corrupts the ADC reference |
+| **CR-16** | **Analog chain runs 0-5.2 V into a 3.3 V ADC** *(2026-12-24: evaluate dedicated switched `3.3 V` LDO `+3.3VA_SW` now that `U15` is retired & `CR-15`/`CR-19` are in)* | 🔴 High | Dedicated `3.3 V` LDO + `1.65 V` Vref *or* ADC dividers | **36 % of every signal is invisible to firmware**, and clipping corrupts the ADC reference (`~53 mV` droop on `ADC_AVDD`) |
 | **CR-17** | No test point on the comparator input node | 🟡 Med | 1 pad | The detection decision node cannot be probed; TP8 gives the threshold but not the signal |
 | **CR-18** | Mic high-pass corner may be too high at 2.41 kHz | 🟢 **Closed — keep stock `C84 = 2.2 nF` (`2.41 kHz`) & `U17` gain (2026-12-21 A/B)** | 0 parts (no change) | Historical 2026-08-31 clap showed 45 % energy `< 2.41 kHz`, but **2026-12-21 Board 1 (`4.4 nF`) vs Board 5 (`2.2 nF`) A/B** proved real putts & soft chips are `< 0.65 ms` HF clicks (`~0 dB` net SNR gain from lowering `C84`). Missed slow-putt/soft-chip `onset_valid` is purely FW (`1.83+` backlog). |
 | **CR-15** | LED→PD crosstalk saturates the TIA | 🟡 **Mitigated** | Baffle (mech) | ✅ **Fixed on the bench 2026-08-19** — linear to 25 % duty with good baffles and hands clear. Board fix still wanted; the workaround relies on operator discipline |
@@ -1412,10 +1412,56 @@ and therefore reaches only **0 - 3.3 V**, while the signal it is compared agains
 
 | Option | Cost |
 |---|---|
-| **Run the detect chain from +3V3** instead of +5VA | Cleanest match to the ADC, but reduces headroom for the crosstalk that CR-15 is already fighting |
+| **Run the detect chain from a dedicated quiet `3.3 V` LDO (`+3.3VA_SW`)** *(re-evaluated 2026-12-24 — see below)* | Cleanest match to the `3.3 V` ADC, kills `D13`/`D14` reference droop, adds `60–80 dB` PSRR over `+5 V`; now very attractive with `U15` retired, `CR-15` baffling, and `CR-19` `120 kΩ` |
 | **Scale the ADC taps** - a divider ahead of ADC2 and ADC5 | Two resistors each. Costs signal-to-noise and needs the firmware scale factors updated in the same commit |
 | **Reference the ADC to a higher rail** | Not available; ADC_AVDD is tied to +3V3 |
 | **Accept it and document the ceiling** | What we do today, but it must then be stated everywhere a measurement is taken |
+
+### Option to evaluate (2026-12-24): dedicated switched `3.3 V` analog rail (`+3.3VA_SW`)
+
+*Added 2026-12-24 (owner):* With hardware comparator `U15` (`LM393`) retired in firmware `1.67`,
+`CR-15` optical baffling solved, and `CR-19` lowering TIA `R80` from `470 kΩ` to `120 kΩ`, moving
+the photodiode analog chain (`U11`, `U12`, `U13`, `U14`) from `+5VA` to a **dedicated switched
+`3.3 V` analog rail** is worth evaluating as the cleanest `CR-16` fix:
+
+- **Drop-in IC compatibility:** `OPA4323` (`U11`/`U12`) is rated `1.7–5.5 V` rail-to-rail (`20 MHz`
+  GBW, `30 V/µs` slew); `TMUX1219` (`U13`/`U14`) is rated `1.08–5.5 V` (`R_ON` `~2 Ω → ~3–4 Ω`,
+  negligible against `10 kΩ` / `1 kΩ` / `2 MΩ`).
+- **Wins:** Eliminates `D13`/`D14` overdrive and the `~53 mV` `ADC_AVDD` reference droop; exposes
+  `100 %` of `TIA_Out` on `ADC2` centered at `~1.65 V` (`~2048` codes); preserves the full
+  `0.35–3.3 V` `ADC5` (`U12B`) output range (with `CR-36`'s pedestal); and feeding a dedicated
+  low-noise `3.3 V` LDO (e.g., `TPS7A2033` / `LP5907-3.3`, `~$0.30`) from **switched `+5 V`** adds
+  `60–80 dB` PSRR against beam/strobe/Pi `+5 V` ripple while keeping standby draw at `0 µA`.
+- **Repercussions & required design adjustments:**
+  1. **Do not share digital `+3V3`:** Sharing RP2354's always-on `+3V3` couples MCU/USB/LED rail
+     steps into the `×14.5` chain (`CR-02`) and wastes `~13 mA` (`8 × 1.6 mA`) in standby. Keep a
+     dedicated switched low-noise LDO and drive `U11C` from a real **`1.65 V` (or `1.50 V`) voltage
+     reference** (`CR-02`). `V_ref` must stay symmetric near mid-rail because `U12A` is a `±1`
+     sign-flipper around `V_ref`.
+  2. **`−34 %` upstream headroom (`±2.5 V → ±1.65 V`):** With `CR-19` (`R80 = 120 kΩ`), `30 %`-duty
+     asymmetric swing (`0.70 × ΔV` downward) still handles **`2.36 Vpp` (`~19.5 µA` peak)** —
+     `2.6×` more photocurrent headroom than stock `470 kΩ` on `5 V` (`±5.3 µA`), against `~0.31 Vpp`
+     baffled crosstalk. `TP9` (`+1.64 V` above `V_ref`) still sits `8×` above `ADC5`'s `~0.20 V`
+     `ΔTP9` clip ceiling at `×14.5` gain (only slightly tighter if ever tapping `TP9` directly for
+     extreme close shanks per `CR-31`).
+  3. **DC servo sunlight ceiling drops `25 µA → 16.5 µA`** with stock `R78 = 100 kΩ`
+     (`1.65 V / 100 kΩ`). Pair with **`CR-32`** (`850 nm` narrowband filter + smaller `R78` or
+     transistor/FET current-sink servo, which sinks `> 1 mA` cleanly on `3.3 V`).
+  4. **`D12` (`VBPW34FAS`) cathode reverse bias (separate decision from op-amp rail):** Because
+     `D12`'s anode sits at `V_ref = 1.65 V`, tying `D12`'s cathode to `+3.3VA_SW` gives only
+     **`V_R = 1.65 V`** across the photodiode:
+     - **If biasing `D12` from `3.3 V`:** `C_D` rises from `~12 pF` (`36 V`) to **`~35–40 pF` typ
+       (`~55 pF` max)** → raise `CR-19` `C_f` from `1.5 pF` to **`2.2–2.7 pF`** (`~500–600 kHz`
+       TIA BW, `+0.5 dB` dark noise, fine at `104 kHz`), and **shrink `R77` from `10 kΩ` to
+       `220–470 Ω` + `10 µF` bypass** (otherwise `165 µA` of sunlight across `10 kΩ` collapses
+       `V_R` to `0 V` and forward-biases `D12`).
+     - **Recommended sweet spot:** run `U11`/`U12`/`U13`/`U14` on **`+3.3VA_SW`**, and bias `D12`
+       cathode from **switched `+5.2 V`** via **`470 Ω` + `10 µF` RC filter**. Gives
+       **`V_R = 3.55 V`** (`C_D ≈ 22 pF`, `C_f = 1.8–2.2 pF`, handles `> 3 mA` direct sun),
+       **completely removes `36 V` / `20 V` `VIR` from the analog corner**, and limits fault
+       current on a shorted `D12` to `3.4 mA` (inside `OPA4323`'s `±10 mA` input clamp).
+  5. **Firmware impact:** Update `ADC2` (`TIA_Out`) idle/health checks from `~2.59 V` (`~3215`
+     codes) to **`~1.65 V` (`~2048` codes)**; `ADC5` thresholds and `CR-36` pedestal stay unchanged.
 
 ⚠ **Whichever is chosen, `detect.h`'s DETECT_SAT_CODE and the dTP9 clip table in
 BENCH_P3_DETECT.md must change in the same commit**, or the firmware will keep flagging

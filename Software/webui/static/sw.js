@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 PiTrac contributors
 // SPDX-License-Identifier: AGPL-3.0-or-later
-const CACHE_NAME = "pitrac-webui-v2";
+const CACHE_NAME = "pitrac-webui-v3";
 const SHELL_ASSETS = [
   "/",
   "/history",

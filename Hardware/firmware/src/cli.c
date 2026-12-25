@@ -3948,7 +3948,7 @@ static void cmd_shot(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "cfg")) {
         shot_cfg_t c = *shot_cfg();
         if (argc == 2) {
-            printf("shot cfg : hand=%s mode=%s xref=%.2f mm quiet=%lu us min=%lu us tmo=%lu us thr_high=%u thr_low=%u hpf=%s clip=%s clip_max=%u%% clip_derate=%u%% mic=",
+            printf("shot cfg : hand=%s mode=%s xref=%.2f mm quiet=%lu us min=%lu us tmo=%lu us thr_high=%u thr_low=%u hpf=%s fast=%s clip=%s clip_max=%u%% clip_derate=%u%% mic=",
                    c.hand == STROBE_HAND_LH ? "LH" : "RH",
                    strobe_pattern_mode_name(c.pattern_mode),
                    (double)c.x_ref_mm,
@@ -3958,10 +3958,12 @@ static void cmd_shot(int argc, char **argv) {
                    (unsigned)c.thr_high_delta,
                    (unsigned)c.thr_low_delta,
                    c.armed_hpf_mode == HPF_HOLD ? "hold" : "track",
+                   c.fast_trigger ? "on" : "off",
                    shot_clip_mode_name(c.clip_mode),
                    (unsigned)c.clip_max_pct,
                    (unsigned)c.clip_derate_pct);
             print_mic_mode_field(&c);
+            // boardd verifies the contiguous "mic=log path=... mm" suffix.
             printf(" path=%.2f mm\n", (double)detect_path_mm());
             return;
         }
@@ -3976,7 +3978,8 @@ static void cmd_shot(int argc, char **argv) {
         const bool runtime_field = !strcmp(argv[2], "thr_high") || !strcmp(argv[2], "thr_low") ||
                                    !strcmp(argv[2], "tmo") || !strcmp(argv[2], "hpf") ||
                                    !strcmp(argv[2], "clip") || !strcmp(argv[2], "clip_max") ||
-                                   !strcmp(argv[2], "clip_derate") || !strcmp(argv[2], "mic");
+                                   !strcmp(argv[2], "clip_derate") || !strcmp(argv[2], "mic") ||
+                                   !strcmp(argv[2], "fast");
         if (!runtime_field && (s_cfg_default_mask & CFG_DEF_SHOT)) {
             shot_cfg_default(&c);
             c.custom = shot_cfg()->custom;
@@ -4098,8 +4101,12 @@ static void cmd_shot(int argc, char **argv) {
             c.mic_mode       = SHOT_MIC_ONLY;
             c.mic_diag       = true;
             c.mic_backup_pat = pat;
+        } else if (argc == 4 && !strcmp(argv[2], "fast")) {
+            if      (!strcmp(argv[3], "on"))  c.fast_trigger = true;
+            else if (!strcmp(argv[3], "off")) c.fast_trigger = false;
+            else { bad_arg("fast", argv[3], "on or off"); return; }
         } else {
-            printf("usage: shot cfg [hand rh|lh | mode lut|short|mixed|upstream|custom | xref <mm> | quiet <us> | min <us> | tmo <us> | thr_high <codes> | thr_low <codes> | hpf track|hold | clip fallback|hybrid|estimate | clip_max <0..200> | clip_derate <0..30> | mic off|log|only <pat>|backup <grace_us> <pat>]\n");
+            printf("usage: shot cfg [hand rh|lh | mode lut|short|mixed|upstream|custom | xref <mm> | quiet <us> | min <us> | tmo <us> | thr_high <codes> | thr_low <codes> | hpf track|hold | clip fallback|hybrid|estimate | clip_max <0..200> | clip_derate <0..30> | mic off|log|only <pat>|backup <grace_us> <pat> | fast on|off]\n");
             return;
         }
         if (!runtime_field) {
@@ -4127,6 +4134,7 @@ static void cmd_shot(int argc, char **argv) {
             saved_rt.mic_mode        = c.mic_mode;
             saved_rt.mic_backup_pat  = c.mic_backup_pat;
             saved_rt.mic_grace_us    = c.mic_grace_us;
+            saved_rt.fast_trigger    = c.fast_trigger;
             shot_set_runtime_cfg(&saved_rt);
             printf("shot cfg updated (runtime-only; not persisted in flash).\n");
         }
@@ -4172,6 +4180,7 @@ static void cmd_shot(int argc, char **argv) {
             const char *v_note = !s->refined.speed_valid ? "INVALID" :
                                  (s->refined.quality & DQ_SATURATED)
                                  ? (s->clip_plan_used ? "clipped est, derated plan" : "clipped estimate only")
+                                 : !s->refined.adc_transit_ns ? "Schmitt estimate, uncertified"
                                  : "valid";
             printf("  plan   : v=%.2f m/s (%s)",
                    (double)s->refined.speed_mps, v_note);
@@ -4263,7 +4272,7 @@ static void cmd_shot(int argc, char **argv) {
             printf("shot disarm: none\n");
         }
     }
-    printf("shot cfg   : hand=%s mode=%s xref=%.2f mm quiet=%lu us min=%lu us tmo=%lu us thr_high=%u thr_low=%u hpf=%s clip=%s clip_max=%u%% clip_derate=%u%% mic=",
+    printf("shot cfg   : hand=%s mode=%s xref=%.2f mm quiet=%lu us min=%lu us tmo=%lu us thr_high=%u thr_low=%u hpf=%s fast=%s clip=%s clip_max=%u%% clip_derate=%u%% mic=",
            shot_cfg()->hand == STROBE_HAND_LH ? "LH" : "RH",
            strobe_pattern_mode_name(shot_cfg()->pattern_mode),
            (double)shot_cfg()->x_ref_mm,
@@ -4273,6 +4282,7 @@ static void cmd_shot(int argc, char **argv) {
            (unsigned)shot_cfg()->thr_high_delta,
            (unsigned)shot_cfg()->thr_low_delta,
            shot_cfg()->armed_hpf_mode == HPF_HOLD ? "hold" : "track",
+           shot_cfg()->fast_trigger ? "on" : "off",
            shot_clip_mode_name(shot_cfg()->clip_mode),
            (unsigned)shot_cfg()->clip_max_pct,
            (unsigned)shot_cfg()->clip_derate_pct);

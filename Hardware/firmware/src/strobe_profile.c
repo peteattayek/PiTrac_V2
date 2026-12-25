@@ -885,7 +885,10 @@ void strobe_frame_plan_single(uint32_t hold_us, uint8_t strobe_frames,
 void strobe_multiframe_crossovers(uint32_t period_us,
                                   float *v_extra_f1_out,
                                   float *v_fast_out) {
-    const uint32_t p = (period_us == 0u) ? (uint32_t)STROBE_PIV_PERIOD_DEFAULT_US : period_us;
+    uint32_t p = (period_us == 0u) ? (uint32_t)STROBE_PIV_PERIOD_DEFAULT_US : period_us;
+    if (p < (uint32_t)STROBE_PIV_CROSSOVER_REF_MIN_US) {
+        p = (uint32_t)STROBE_PIV_CROSSOVER_REF_MIN_US;
+    }
     const float scale = (float)STROBE_PIV_PERIOD_DEFAULT_US / (float)p;
     if (v_extra_f1_out) *v_extra_f1_out = 12.0f * scale;
     if (v_fast_out)     *v_fast_out     = 18.0f * scale;
@@ -1388,7 +1391,9 @@ strobe_plan_err_t strobe_plan_multiframe(float speed_mps,
     // 1.81: 15 us (< 4.0 m/s) keeps MidB200 putter cores unclipped (1.485 mC @ 11 frames).
     const uint32_t pw    = (speed_mps < 4.0f) ? 15u : cfg->pulse_us;
     const uint32_t hold0 = (pw + 25u > 50u) ? (pw + 25u) : 50u;
-    const uint32_t dt_piv = (speed_mps < 7.0f) ? 3000u : 700u;
+    uint32_t dt_piv      = (speed_mps < 7.0f) ? 3000u : 700u;
+    const uint32_t f1_max_tr = hold0 + cfg->period_us - pw - 30u;
+    if (dt_piv > f1_max_tr) dt_piv = f1_max_tr;
     const float    fov_um = (float)cfg->fov_mm * 1000.0f;
 
     t[0] = 0u; w[0] = pw; pf[0] = 0u;
@@ -1512,7 +1517,11 @@ strobe_plan_err_t strobe_plan_multiframe_putter(const strobe_multiframe_cfg_t *c
         const uint32_t fall = hold0 + (uint32_t)f * c_use.period_us;
         if (fall >= first_tail + pw + close_pad_b) break;
         if (fall - c_use.period_us + c_use.gap_us + 80u > pa_clean) {
-            hold0 += first_tail + pw + close_pad_b - fall;
+            const uint32_t need_h0 = hold0 + (first_tail + pw + close_pad_b - fall);
+            if (f == 1u ||
+                need_h0 + (uint32_t)(f - 2u) * c_use.period_us + c_use.gap_us + 80u <= pa_clean) {
+                hold0 = need_h0;
+            }
             break;
         }
     }
@@ -1542,4 +1551,130 @@ strobe_plan_err_t strobe_plan_multiframe_putter(const strobe_multiframe_cfg_t *c
     }
 
     return mf_finalize(&c_use, c_use.gap_us, t, w, pf, n, hold0, SHOT_FRAME_F_MOVIE_MODE, prof_out, fp_out);
+}
+
+// ---------------------------------------------------------------------------
+// 1.87 (FW-4): Compact speed-binned precomputed multi-frame schedule cache
+// ---------------------------------------------------------------------------
+
+static bool mf_cfg_equal(const strobe_multiframe_cfg_t *a, const strobe_multiframe_cfg_t *b) {
+    return a->gap_us               == b->gap_us &&
+           a->period_us            == b->period_us &&
+           a->fov_mm               == b->fov_mm &&
+           a->pulse_us             == b->pulse_us &&
+           a->pair2_us             == b->pair2_us &&
+           a->max_frames           == b->max_frames &&
+           a->bg_frame             == b->bg_frame &&
+           a->exposure_mode        == b->exposure_mode &&
+           a->outdoor_hold_us      == b->outdoor_hold_us &&
+           a->outdoor_max_hold0_us == b->outdoor_max_hold0_us;
+}
+
+static void mf_lut_pack(strobe_mf_lut_bin_t *dst,
+                        const strobe_profile_t *prof,
+                        const strobe_frame_plan_t *fp) {
+    memset(dst, 0, sizeof(*dst));
+    if (!prof || !fp || prof->count < 1u || prof->count > STROBE_PROFILE_MAX_PULSES) return;
+    const uint32_t w0 = prof->width_us[0];
+    if (w0 < STROBE_MIN_WIDTH_US || w0 > UINT8_MAX) return;
+    for (uint32_t i = 0u; i < prof->count; i++) {
+        if (prof->width_us[i] != w0) return;
+        dst->t_rise_us[i]       = prof->t_rise_us[i];
+        dst->pulse_frame_idx[i] = fp->pulse_frame_idx[i];
+    }
+    dst->hold0_us        = fp->hold0_us;
+    dst->hold_rest_us    = fp->hold_rest_us;
+    dst->frame_gap_us    = fp->frame_gap_us;
+    dst->frame_period_us = fp->frame_period_us;
+    dst->count           = (uint8_t)prof->count;
+    dst->width_us        = (uint8_t)w0;
+    dst->frame_count     = fp->frame_count;
+    dst->strobe_frames   = fp->strobe_frames;
+    dst->flags           = fp->flags;
+    dst->bg_frame_index  = fp->bg_frame_index;
+    dst->valid           = 1u;
+}
+
+void strobe_mf_lut_invalidate(strobe_mf_lut_t *lut) {
+    if (!lut) return;
+    lut->ready = false;
+}
+
+bool strobe_mf_lut_matches(const strobe_mf_lut_t *lut, const strobe_mf_lut_key_t *key) {
+    if (!lut || !key || !lut->ready) return false;
+    return lut->key.path_mm_bits == key->path_mm_bits &&
+           lut->key.pattern_mode == key->pattern_mode &&
+           lut->key.piv_mode     == key->piv_mode &&
+           mf_cfg_equal(&lut->key.mf, &key->mf);
+}
+
+void strobe_mf_lut_build(strobe_mf_lut_t *lut, const strobe_mf_lut_key_t *key,
+                         strobe_profile_t *scratch_prof,
+                         strobe_frame_plan_t *scratch_fp) {
+    if (!lut || !key || !scratch_prof || !scratch_fp) return;
+    lut->ready = false;
+    lut->key   = *key;
+    memset(lut->bins, 0, sizeof(lut->bins));
+    memset(&lut->fixed, 0, sizeof(lut->fixed));
+
+    for (uint32_t b = 0u; b < STROBE_MF_LUT_BINS; b++) {
+        const float v = (float)(STROBE_MF_LUT_V_MIN_MPS + b * STROBE_MF_LUT_V_STEP_MPS);
+        if (strobe_plan_multiframe(v, &key->mf, scratch_prof, scratch_fp) == STROBE_PLAN_OK) {
+            mf_lut_pack(&lut->bins[b], scratch_prof, scratch_fp);
+        }
+    }
+    if (strobe_plan_multiframe_fixed(&key->mf, scratch_prof, scratch_fp) == STROBE_PLAN_OK) {
+        mf_lut_pack(&lut->fixed, scratch_prof, scratch_fp);
+    }
+    lut->rebuild_count++;
+    lut->ready = true;
+}
+
+bool strobe_mf_lut_lookup(const strobe_mf_lut_t *lut, bool fixed, float speed_mps,
+                          strobe_profile_t *prof_out, strobe_frame_plan_t *fp_out) {
+    if (!lut || !lut->ready || !prof_out || !fp_out) return false;
+
+    const strobe_mf_lut_bin_t *src = NULL;
+    if (fixed) {
+        src = &lut->fixed;
+    } else {
+        if (!isfinite(speed_mps)) return false;
+        float v = speed_mps;
+        if (v < (float)STROBE_MF_LUT_V_MIN_MPS) v = (float)STROBE_MF_LUT_V_MIN_MPS;
+        if (v > (float)STROBE_MF_LUT_V_MAX_MPS) v = (float)STROBE_MF_LUT_V_MAX_MPS;
+        uint32_t idx = (uint32_t)((v - (float)STROBE_MF_LUT_V_MIN_MPS) /
+                                  (float)STROBE_MF_LUT_V_STEP_MPS + 0.5f);
+        if (idx >= STROBE_MF_LUT_BINS) idx = STROBE_MF_LUT_BINS - 1u;
+        src = &lut->bins[idx];
+    }
+    if (!src->valid || src->count < 1u || src->count > STROBE_PROFILE_MAX_PULSES) return false;
+
+    memset(prof_out, 0, sizeof(*prof_out));
+    memset(fp_out, 0, sizeof(*fp_out));
+
+    const uint32_t n  = (uint32_t)src->count;
+    const uint32_t pw = (uint32_t)src->width_us;
+    prof_out->count = n;
+    for (uint32_t i = 0u; i < n; i++) {
+        prof_out->width_us[i]    = pw;
+        fp_out->pulse_frame_idx[i] = src->pulse_frame_idx[i];
+        if (i + 1u < n) {
+            if (src->t_rise_us[i + 1u] <= src->t_rise_us[i] + pw) return false;
+            prof_out->gap_us[i] = src->t_rise_us[i + 1u] - src->t_rise_us[i] - pw;
+        }
+    }
+    profile_finalize_derived(prof_out);
+    if (strobe_validate_live_profile(prof_out, (uint32_t)STROBE_SW_MAX_US) != STROBE_BURST_OK) {
+        return false;
+    }
+
+    fp_out->frame_count     = src->frame_count;
+    fp_out->strobe_frames   = src->strobe_frames;
+    fp_out->flags           = src->flags;
+    fp_out->bg_frame_index  = src->bg_frame_index;
+    fp_out->frame_gap_us    = src->frame_gap_us;
+    fp_out->frame_period_us = src->frame_period_us;
+    fp_out->hold0_us        = src->hold0_us;
+    fp_out->hold_rest_us    = src->hold_rest_us;
+    return true;
 }

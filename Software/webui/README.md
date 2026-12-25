@@ -11,8 +11,11 @@ Standalone clean-room (`AGPL-3.0-or-later`) FastAPI + offline PWA providing **Li
 
 ## Design & Security Invariants
 
-- **Zero edits to `:8080`:** Calibration, guided ChArUco, strobe staircase, and A/B TBYB OTA
-  stay on `:8080/board-v4` (linked directly from the top navigation bar).
+- **Zero edits to `:8080`:** Guided ChArUco, calibration settings and OTA stay on Bench.
+  **Cal & Arm LIVE** on `:8081` asks `:8080` to run the guarded continuous session using
+  its saved settings. Even a warm re-arm can fall back to a full staircase. **Stop LM &
+  Disarm** also requests cancellation during a sweep; verify LIVE OFF on Bench after
+  a stop, timeout or disconnect. The calibration pill is not proof of hardware readiness.
 - **Strictly read-only `pitrac.db`:** Opened via SQLite URI `file:<path>?mode=ro` (WAL-safe,
   `PRAGMA query_only = ON`). Per-shot `club`, `note`, and `1E` reference LM readings live in
   the standalone WAL database `PITRAC_WEBUI_SIDECAR_DB` (`/var/lib/pitrac/webui_notes.db`).
@@ -35,8 +38,9 @@ Standalone clean-room (`AGPL-3.0-or-later`) FastAPI + offline PWA providing **Li
   detector. Its timings are logged, not serialized. The reader uses per-shot timing
   fields when present and leaves missing values blank. Exposure uses explicit mode
   or the recorded multi-frame shutter holds, never the current board setting.
-- Unknown rifle spin is not zero. Total spin needs a reported total or all three
-  components. Airborne RK4 estimates require valid speed, launch angles and spin.
+- Unknown rifle spin is not zero. A 3D total needs a reported total or all three
+  components. When unavailable, History detail labels the magnitude of valid back
+  and side spin **rpm (2D)**. Airborne RK4 estimates require valid speed, launch angles and spin.
   CSV `carry_yd` is the stored measurement, not a browser estimate.
 - History displays the latest 250 matches; search narrows the displayed rows.
   CSV applies the filters and search to the full history.
@@ -82,6 +86,9 @@ history queries and mutations require connectivity to the Pi.
 ```bash
 # Backend API, read-only SQLite, enrichment, path-traversal, CSV, WS, and proxy header tests
 pytest Software/webui/tests/test_webui_backend.py
+
+# Optional offline DOM checks with Playwright >= 1.48 and its Chromium browser installed
+pytest Software/webui/tests/test_webui_browser.py
 
 # Pure-JS 3D RK4 ballistic flight model tests
 node --test Software/webui/tests/test_rk4_ballistics.test.js

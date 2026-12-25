@@ -1777,27 +1777,32 @@ static void ring_cad_read_window_locked(uint64_t t_open_before,
     int64_t hist_p_hi_min = 0;
     int64_t hist_p_hi_max = 0;
     int64_t hist_p_lo_min = 0;
-    size_t  hist_start_k  = 0u;
-    for (size_t hk = 0u; hk < s_ring_cad_count; hk++) {
-        const adc_cad_entry_t *e = &s_ring_cad_hist[(s_ring_cad_head + hk) % ADC_CAD_HIST_LEN];
+    size_t  hk            = 0u;
+    while (hk + 1u < s_ring_cad_count) {
+        const adc_cad_entry_t *e =
+            &s_ring_cad_hist[(s_ring_cad_head + hk) % ADC_CAD_HIST_LEN];
         if (t_open_before < e->t_first_a) {
             hist_rollback = true;
             break;
         }
+        const adc_cad_entry_t *next =
+            &s_ring_cad_hist[(s_ring_cad_head + hk + 1u) % ADC_CAD_HIST_LEN];
+        if (t_open_before > next->t_last_b &&
+            (t_open_before - next->t_last_b) > (uint64_t)ADC_ARMED_HISTORY_FLUSH_US) {
+            hk++;
+        } else {
+            break;
+        }
     }
     if (!hist_rollback) {
-        while (hist_start_k + 1u < s_ring_cad_count) {
-            const adc_cad_entry_t *next =
-                &s_ring_cad_hist[(s_ring_cad_head + hist_start_k + 1u) % ADC_CAD_HIST_LEN];
-            if (t_open_before > next->t_last_b &&
-                (t_open_before - next->t_last_b) > (uint64_t)ADC_ARMED_HISTORY_FLUSH_US) {
-                hist_start_k++;
-            } else {
+        for (; hk < s_ring_cad_count; hk++) {
+            const adc_cad_entry_t *e =
+                &s_ring_cad_hist[(s_ring_cad_head + hk) % ADC_CAD_HIST_LEN];
+            if (t_open_before < e->t_first_a) {
+                hist_rollback = true;
+                hist_active   = 0u;
                 break;
             }
-        }
-        for (size_t hk = hist_start_k; hk < s_ring_cad_count; hk++) {
-            const adc_cad_entry_t *e = &s_ring_cad_hist[(s_ring_cad_head + hk) % ADC_CAD_HIST_LEN];
             if (hist_active == 0u) {
                 hist_p_lo_max = e->p_lo_max;
                 hist_p_hi_min = e->p_hi_min;

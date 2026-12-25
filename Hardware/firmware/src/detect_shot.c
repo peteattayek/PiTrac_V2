@@ -490,6 +490,7 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
     }
 
     const uint16_t drift_limit = (uint16_t)(((uint32_t)fsm->cfg.thr_low_delta * 3u) / 4u);
+    const uint32_t us_per_group = ((1000000u % rate_hz) == 0u) ? (1000000u / rate_hz) : 0u;
 
     for (size_t k = 0u; k < count; k++) {
         const uint16_t raw = samples[k];
@@ -500,8 +501,12 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
         }
         const uint16_t v = raw & 0x0FFFu;
         const uint64_t g_k = first_group + (uint64_t)k;
-        const uint64_t off_min = ((uint64_t)k * 1000000ull) / (uint64_t)rate_hz;
-        const uint64_t off_max = ((uint64_t)k * 1000000ull + (uint64_t)rate_hz - 1ull) / (uint64_t)rate_hz;
+        const uint64_t off_min = us_per_group
+                               ? ((uint64_t)k * (uint64_t)us_per_group)
+                               : (((uint64_t)k * 1000000ull) / (uint64_t)rate_hz);
+        const uint64_t off_max = us_per_group
+                               ? off_min
+                               : (((uint64_t)k * 1000000ull + (uint64_t)rate_hz - 1ull) / (uint64_t)rate_hz);
         uint64_t t_k_min = 0u, t_k_max = 0u;
         if (!add_u64_checked(t_first_min_us, off_min, &t_k_min) ||
             !add_u64_checked(t_first_max_us, off_max, &t_k_max)) {
@@ -594,7 +599,10 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
             if (v >= DETECT_SAT_CODE && fsm->pulse_sat_samples < UINT32_MAX) {
                 fsm->pulse_sat_samples++;
             }
-            const uint64_t span_us = ((g_k - fsm->pulse_start_group) * 1000000ull) / (uint64_t)rate_hz;
+            const uint64_t dg_pulse = g_k - fsm->pulse_start_group;
+            const uint64_t span_us  = us_per_group
+                                    ? (dg_pulse * (uint64_t)us_per_group)
+                                    : ((dg_pulse * 1000000ull) / (uint64_t)rate_hz);
             if (span_us > (uint64_t)fsm->cfg.blocked_max_us) {
                 fsm->blocked_discarded++;
                 adc_clear_candidate(fsm);
@@ -645,7 +653,10 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
         }
 
         case DSHOT_ADC_QUIET_WAIT: {
-            const uint64_t span_us = ((g_k - fsm->pulse_start_group) * 1000000ull) / (uint64_t)rate_hz;
+            const uint64_t dg_pulse = g_k - fsm->pulse_start_group;
+            const uint64_t span_us  = us_per_group
+                                    ? (dg_pulse * (uint64_t)us_per_group)
+                                    : ((dg_pulse * 1000000ull) / (uint64_t)rate_hz);
             // An already-ended pass does not become a blockage merely because
             // its configured quiet confirmation extends past the pulse ceiling.
             if (span_us > (uint64_t)fsm->cfg.blocked_max_us &&
@@ -680,7 +691,10 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
                     fsm->quiet_run_active  = true;
                     fsm->quiet_start_group = g_k;
                 }
-                const uint64_t q_us = ((g_k - fsm->quiet_start_group) * 1000000ull) / (uint64_t)rate_hz;
+                const uint64_t dg_quiet = g_k - fsm->quiet_start_group;
+                const uint64_t q_us     = us_per_group
+                                        ? (dg_quiet * (uint64_t)us_per_group)
+                                        : ((dg_quiet * 1000000ull) / (uint64_t)rate_hz);
                 if (q_us >= (uint64_t)fsm->cfg.quiet_us) {
                     const uint32_t active_us = fsm->active_high_ns / 1000u;
                     if (active_us < fsm->cfg.min_transit_us) {
@@ -748,7 +762,10 @@ detect_adc_step_t detect_adc_feed_batch(detect_adc_fsm_t *fsm,
                     fsm->quiet_run_active  = true;
                     fsm->quiet_start_group = g_k;
                 }
-                const uint64_t q_us = ((g_k - fsm->quiet_start_group) * 1000000ull) / (uint64_t)rate_hz;
+                const uint64_t dg_blk = g_k - fsm->quiet_start_group;
+                const uint64_t q_us   = us_per_group
+                                      ? (dg_blk * (uint64_t)us_per_group)
+                                      : ((dg_blk * 1000000ull) / (uint64_t)rate_hz);
                 if (q_us >= (uint64_t)fsm->cfg.quiet_us) {
                     adc_resync_idle(fsm);
                 }
